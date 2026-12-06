@@ -2413,8 +2413,10 @@ static void test_jobs(void)
     CHECK(QueryInformationJobObject(NULL, JobObjectBasicAccountingInformation, &acc, sizeof acc, &rl) && acc.TotalProcesses == 0);   /* the caller's job: none */
     SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(j1, (JOBOBJECTINFOCLASS)0, &acc, sizeof acc, &rl) && GetLastError() == ERROR_INVALID_PARAMETER);
 
-    /* TerminateJobObject ends every member with the code */
-    CHECK(TerminateJobObject(j4, 5));
+    /* TerminateJobObject ends every member with the code (j4 only has JOB_OBJECT_QUERY -> ACCESS_DENIED) */
+    SetLastError(0xdeadbeef);
+    CHECK(!TerminateJobObject(j4, 5) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(TerminateJobObject(j3, 5));
     CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 5);
     CHECK(WaitForSingleObject(pi2.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi2.hProcess, &code) && code == 5);
     CHECK(IsProcessInJob(pi.hProcess, j1, &in) && in);                                 /* ended members still name the job */
@@ -2477,6 +2479,343 @@ static void test_jobs(void)
     CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     CHECK(pNtOpenJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa) == (NTSTATUS_)0xC0000034);
+
+    /* Job access rights (B8), pseudo-handle type mismatch (C13), and zero-syscall pointer probes (A16) */
+    {
+        NTSTATUS_ (WINAPI *pNtQueryObject)(HANDLE, ULONG, void *, ULONG, ULONG *) = ntp("NtQueryObject");
+        WCHAR rnb[] = L"\\BaseNamedObjects\\tt-job-rights-374";
+        USTR_ rus = { sizeof rnb - 2, sizeof rnb, rnb };
+        OA_ roa = { sizeof roa, NULL, &rus, 0, NULL, NULL };
+        HANDLE jall = NULL, jzero = NULL, jro = NULL, jwo = NULL, jterm = NULL;
+        CHECK(pNtCreateJobObject(&jall, JOB_OBJECT_ALL_ACCESS, &roa) == 0 && jall);
+        CHECK(pNtOpenJobObject(&jzero, 0, &roa) == 0 && jzero);
+        CHECK(pNtOpenJobObject(&jro, GENERIC_READ, &roa) == 0 && jro);
+        CHECK(pNtOpenJobObject(&jwo, GENERIC_WRITE, &roa) == 0 && jwo);
+        CHECK(pNtOpenJobObject(&jterm, JOB_OBJECT_TERMINATE, &roa) == 0 && jterm);
+
+        /* desired_access == 0 must stay tracked-empty (GrantedAccess == 0, all ops denied) */
+        if (pNtQueryObject) {
+            struct { ULONG Attr, GrantedAccess, HandleCount, PointerCount, Paged, NonPaged, R[3], NameInfo, TypeInfo, SecDesc; LARGE_INTEGER CreateTime; } obi;
+            memset(&obi, 0xCC, sizeof obi);
+            CHECK(pNtQueryObject(jzero, 0, &obi, sizeof obi, NULL) == 0 && obi.GrantedAccess == 0);
+            memset(&obi, 0xCC, sizeof obi);
+            CHECK(pNtQueryObject(jall, 0, &obi, sizeof obi, NULL) == 0 && (obi.GrantedAccess & JOB_OBJECT_ALL_ACCESS) == JOB_OBJECT_ALL_ACCESS);
+        }
+        CHECK(pNtQueryInformationJobObject(jzero, JobObjectBasicAccountingInformation, &acc, sizeof acc, &nrl) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtSetInformationJobObject(jzero, JobObjectBasicUIRestrictions, &ui, sizeof ui) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtAssignProcessToJobObject(jzero, GetCurrentProcess()) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtTerminateJobObject(jzero, 1) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtIsProcessInJob(GetCurrentProcess(), jzero) == (NTSTATUS_)0xC0000022);
+
+        /* GENERIC_READ -> QUERY only; GENERIC_WRITE -> ASSIGN|SET|TERMINATE; TERMINATE only -> no query/set/assign */
+        CHECK(pNtQueryInformationJobObject(jro, JobObjectBasicAccountingInformation, &acc, sizeof acc, &nrl) == 0);
+        CHECK(pNtIsProcessInJob(GetCurrentProcess(), jro) == 0x123);
+        ui.UIRestrictionsClass = 0;
+        CHECK(pNtSetInformationJobObject(jro, JobObjectBasicUIRestrictions, &ui, sizeof ui) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtAssignProcessToJobObject(jro, GetCurrentProcess()) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtTerminateJobObject(jro, 1) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtQueryInformationJobObject(jwo, JobObjectBasicAccountingInformation, &acc, sizeof acc, &nrl) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtSetInformationJobObject(jwo, JobObjectBasicUIRestrictions, &ui, sizeof ui) == 0);
+        CHECK(pNtQueryInformationJobObject(jterm, JobObjectBasicAccountingInformation, &acc, sizeof acc, &nrl) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtSetInformationJobObject(jterm, JobObjectBasicUIRestrictions, &ui, sizeof ui) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtAssignProcessToJobObject(jterm, GetCurrentProcess()) == (NTSTATUS_)0xC0000022);
+        CHECK(pNtIsProcessInJob(GetCurrentProcess(), jterm) == (NTSTATUS_)0xC0000022);
+
+        /* Process handle access checks in AssignProcessToJobObject (SET_QUOTA | TERMINATE) and IsProcessInJob (QUERY_(LIMITED_)) */
+        CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+        HANDLE p_term = OpenProcess(PROCESS_TERMINATE, FALSE, pi.dwProcessId);
+        HANDLE p_quota = OpenProcess(PROCESS_SET_QUOTA, FALSE, pi.dwProcessId);
+        HANDLE p_sync = OpenProcess(SYNCHRONIZE, FALSE, pi.dwProcessId);
+        HANDLE p_qlim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+        HANDLE p_both = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pi.dwProcessId);
+        CHECK(p_term && p_quota && p_sync && p_qlim && p_both);
+        if (p_term && p_quota && p_sync && p_qlim && p_both) {
+            CHECK(pNtAssignProcessToJobObject(jall, p_term) == (NTSTATUS_)0xC0000022);
+            CHECK(pNtAssignProcessToJobObject(jall, p_quota) == (NTSTATUS_)0xC0000022);
+            SetLastError(0xdeadbeef);
+            CHECK(!AssignProcessToJobObject(jall, p_term) && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pNtAssignProcessToJobObject(jwo, p_both) == 0);
+            CHECK(pNtIsProcessInJob(p_sync, jro) == (NTSTATUS_)0xC0000022);
+            CHECK(pNtIsProcessInJob(p_sync, NULL) == (NTSTATUS_)0xC0000022);
+            CHECK(pNtIsProcessInJob(p_qlim, jro) == 0x124);
+            CHECK(pNtIsProcessInJob(p_qlim, NULL) == 0x124);
+        }
+        CHECK(pNtTerminateJobObject(jterm, 9) == 0);
+        CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+        if (p_term) CloseHandle(p_term);
+        if (p_quota) CloseHandle(p_quota);
+        if (p_sync) CloseHandle(p_sync);
+        if (p_qlim) CloseHandle(p_qlim);
+        if (p_both) CloseHandle(p_both);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+
+        /* Pseudo-handle type mismatch (C13): -1/-2/-4/-5/-6 as JobHandle, -2/-4/-5/-6 as ProcessHandle, -1..-6 as RootDirectory */
+        const HANDLE pseudos[5] = { (HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6 };
+        for (int i = 0; i < 5; i++) {
+            HANDLE ph = pseudos[i];
+            CHECK(pNtAssignProcessToJobObject(ph, GetCurrentProcess()) == (NTSTATUS_)0xC0000024);
+            CHECK(pNtQueryInformationJobObject(ph, JobObjectBasicAccountingInformation, &acc, sizeof acc, &nrl) == (NTSTATUS_)0xC0000024);
+            CHECK(pNtSetInformationJobObject(ph, JobObjectBasicUIRestrictions, &ui, sizeof ui) == (NTSTATUS_)0xC0000024);
+            CHECK(pNtTerminateJobObject(ph, 1) == (NTSTATUS_)0xC0000024);
+            CHECK(pNtIsProcessInJob(GetCurrentProcess(), ph) == (NTSTATUS_)0xC0000024);
+            if (i > 0) {
+                CHECK(pNtAssignProcessToJobObject(jall, ph) == (NTSTATUS_)0xC0000024);
+                CHECK(pNtIsProcessInJob(ph, jall) == (NTSTATUS_)0xC0000024);
+                CHECK(pNtIsProcessInJob(ph, NULL) == (NTSTATUS_)0xC0000024);
+            }
+            WCHAR rel[] = L"tt-job-bad-root";
+            USTR_ rel_us = { sizeof rel - 2, sizeof rel, rel };
+            OA_ bad_root = { sizeof bad_root, ph, &rel_us, 0, NULL, NULL };
+            HANDLE tmp = NULL;
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &bad_root) == (NTSTATUS_)0xC0000024);
+            CHECK(pNtOpenJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &bad_root) == (NTSTATUS_)0xC0000024);
+        }
+
+        /* Zero-syscall pointer probes (A16): RO, NOACCESS, kernel, PAGE_GUARD, and SD SE_DACL_PRESENT / SE_SACL_PRESENT */
+        void *ro_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        void *na_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        void *gd_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        void *kptr = sizeof(void *) == 8 ? (void *)(ULONG_PTR)0x7FFFFFFF0000ULL : (void *)(ULONG_PTR)0xFFFF0000UL;
+        CHECK(ro_pg && na_pg && gd_pg);
+        if (ro_pg && na_pg && gd_pg) {
+            DWORD oldp = 0;
+            HANDLE tmp = NULL;
+            CHECK(pNtCreateJobObject((HANDLE *)ro_pg, JOB_OBJECT_ALL_ACCESS, NULL) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtCreateJobObject((HANDLE *)na_pg, JOB_OBJECT_ALL_ACCESS, NULL) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtCreateJobObject((HANDLE *)kptr, JOB_OBJECT_ALL_ACCESS, NULL) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtCreateJobObject((HANDLE *)gd_pg, JOB_OBJECT_ALL_ACCESS, NULL) == (NTSTATUS_)0x80000001);
+
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, (OA_ *)na_pg) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, (OA_ *)kptr) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, (OA_ *)gd_pg) == (NTSTATUS_)0x80000001);
+
+            OA_ bad_oa = { sizeof bad_oa, NULL, (USTR_ *)na_pg, 0, NULL, NULL };
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &bad_oa) == (NTSTATUS_)0xC0000005);
+            USTR_ bad_us = { 8, 8, (WCHAR *)na_pg };
+            bad_oa.ObjectName = &bad_us;
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &bad_oa) == (NTSTATUS_)0xC0000005);
+
+            /* SecurityDescriptor probed on NtCreateJobObject (respecting SE_DACL_PRESENT / SE_SACL_PRESENT), ignored on NtOpenJobObject */
+            OA_ sd_oa = { sizeof sd_oa, NULL, NULL, 0, na_pg, NULL };
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            sd_oa.SD = gd_pg;
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == (NTSTATUS_)0x80000001);
+
+            SECURITY_DESCRIPTOR abs_sd;
+            memset(&abs_sd, 0, sizeof abs_sd);
+            abs_sd.Revision = 1;
+            abs_sd.Control = SE_DACL_PRESENT;
+            abs_sd.Dacl = (PACL)na_pg;
+            sd_oa.SD = &abs_sd;
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == (NTSTATUS_)0xC0000005);
+            abs_sd.Control = 0;   /* SE_DACL_PRESENT cleared -> garbage Dacl ignored */
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == 0 && tmp);
+            if (tmp) { CloseHandle(tmp); tmp = NULL; }
+            abs_sd.Control = SE_SACL_PRESENT;
+            abs_sd.Sacl = (PACL)na_pg;
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == (NTSTATUS_)0xC0000005);
+            abs_sd.Control = 0;   /* SE_SACL_PRESENT cleared -> garbage Sacl ignored */
+            CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == 0 && tmp);
+            if (tmp) { CloseHandle(tmp); tmp = NULL; }
+
+            /* NtOpenJobObject probes out & oa, ignores SecurityDescriptor */
+            CHECK(pNtOpenJobObject((HANDLE *)ro_pg, JOB_OBJECT_QUERY, &roa) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtOpenJobObject((HANDLE *)na_pg, JOB_OBJECT_QUERY, &roa) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtOpenJobObject((HANDLE *)kptr, JOB_OBJECT_QUERY, &roa) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtOpenJobObject((HANDLE *)gd_pg, JOB_OBJECT_QUERY, &roa) == (NTSTATUS_)0x80000001);
+            CHECK(pNtOpenJobObject(&tmp, JOB_OBJECT_QUERY, (OA_ *)na_pg) == (NTSTATUS_)0xC0000005);
+            OA_ open_bad_sd = roa;
+            open_bad_sd.SD = na_pg;
+            CHECK(pNtOpenJobObject(&tmp, JOB_OBJECT_QUERY, &open_bad_sd) == 0 && tmp);
+            if (tmp) { CloseHandle(tmp); tmp = NULL; }
+
+            /* NtQueryInformationJobObject / NtSetInformationJobObject probes */
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, ro_pg, sizeof acc, &nrl) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, na_pg, sizeof acc, &nrl) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, kptr, sizeof acc, &nrl) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, gd_pg, sizeof acc, &nrl) == (NTSTATUS_)0x80000001);
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, &acc, sizeof acc, (ULONG *)ro_pg) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, &acc, sizeof acc, (ULONG *)na_pg) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, &acc, sizeof acc, (ULONG *)kptr) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtQueryInformationJobObject(jall, JobObjectBasicAccountingInformation, &acc, sizeof acc, (ULONG *)gd_pg) == (NTSTATUS_)0x80000001);
+
+            CHECK(pNtSetInformationJobObject(jall, JobObjectExtendedLimitInformation, na_pg, sizeof li) == (NTSTATUS_)0xC0000005);
+            CHECK(pNtSetInformationJobObject(jall, JobObjectExtendedLimitInformation, kptr, sizeof li) == (NTSTATUS_)0xC0000005);
+            CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtSetInformationJobObject(jall, JobObjectExtendedLimitInformation, gd_pg, sizeof li) == (NTSTATUS_)0x80000001);
+            CHECK(pNtSetInformationJobObject(jall, JobObjectBasicUIRestrictions, na_pg, sizeof ui) == (NTSTATUS_)0xC0000005);
+        }
+        if (ro_pg) VirtualFree(ro_pg, 0, MEM_RELEASE);
+        if (na_pg) VirtualFree(na_pg, 0, MEM_RELEASE);
+        if (gd_pg) VirtualFree(gd_pg, 0, MEM_RELEASE);
+        CloseHandle(jall); CloseHandle(jzero); CloseHandle(jro); CloseHandle(jwo); CloseHandle(jterm);
+    }
+}
+
+/* Topic 374: A19 (NtQuerySystemTime / NtQueryPerformanceCounter) & A20 (NtQueryTimerResolution / NtSetTimerResolution) probes */
+static void test_time_timer_probes(void)
+{
+    NTSTATUS_ (WINAPI *pNtQuerySystemTime)(LARGE_INTEGER *) = ntp("NtQuerySystemTime");
+    NTSTATUS_ (WINAPI *pNtQpc)(LARGE_INTEGER *, LARGE_INTEGER *) = ntp("NtQueryPerformanceCounter");
+    NTSTATUS_ (WINAPI *pNtQueryRes)(ULONG *, ULONG *, ULONG *) = ntp("NtQueryTimerResolution");
+    NTSTATUS_ (WINAPI *pNtSetRes)(ULONG, BOOLEAN, ULONG *) = ntp("NtSetTimerResolution");
+    CHECK(pNtQuerySystemTime && pNtQpc && pNtQueryRes && pNtSetRes);
+    if (!pNtQuerySystemTime || !pNtQpc || !pNtQueryRes || !pNtSetRes) return;
+
+    void *ro_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    void *na_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    void *gd_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void *kptr = sizeof(void *) == 8 ? (void *)(ULONG_PTR)0x7FFFFFFF0000ULL : (void *)(ULONG_PTR)0xFFFF0000UL;
+    CHECK(ro_pg && na_pg && gd_pg);
+    if (!ro_pg || !na_pg || !gd_pg) {
+        if (ro_pg) VirtualFree(ro_pg, 0, MEM_RELEASE);
+        if (na_pg) VirtualFree(na_pg, 0, MEM_RELEASE);
+        if (gd_pg) VirtualFree(gd_pg, 0, MEM_RELEASE);
+        return;
+    }
+    DWORD oldp = 0;
+
+    /* A19: NtQuerySystemTime */
+    LARGE_INTEGER t = { 0 };
+    CHECK(pNtQuerySystemTime(&t) == 0 && t.QuadPart > 0);
+    CHECK(pNtQuerySystemTime(NULL) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtQuerySystemTime((LARGE_INTEGER *)ro_pg) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtQuerySystemTime((LARGE_INTEGER *)na_pg) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtQuerySystemTime((LARGE_INTEGER *)kptr) == (NTSTATUS_)0xC0000005);
+    CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+    CHECK(pNtQuerySystemTime((LARGE_INTEGER *)gd_pg) == (NTSTATUS_)0x80000001);
+
+    /* A19: NtQueryPerformanceCounter (both c and optional f probed before writing either) */
+    LARGE_INTEGER c = { 0 }, f = { 0 };
+    CHECK(pNtQpc(&c, &f) == 0 && c.QuadPart > 0 && f.QuadPart == 10000000);
+    f.QuadPart = 0x5555;
+    CHECK(pNtQpc((LARGE_INTEGER *)ro_pg, &f) == (NTSTATUS_)0xC0000005 && f.QuadPart == 0x5555);
+    CHECK(pNtQpc((LARGE_INTEGER *)na_pg, &f) == (NTSTATUS_)0xC0000005 && f.QuadPart == 0x5555);
+    CHECK(pNtQpc((LARGE_INTEGER *)kptr, &f) == (NTSTATUS_)0xC0000005 && f.QuadPart == 0x5555);
+    CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+    CHECK(pNtQpc((LARGE_INTEGER *)gd_pg, &f) == (NTSTATUS_)0x80000001 && f.QuadPart == 0x5555);
+    c.QuadPart = 0x7777;
+    CHECK(pNtQpc(&c, (LARGE_INTEGER *)ro_pg) == (NTSTATUS_)0xC0000005 && c.QuadPart == 0x7777);
+    CHECK(pNtQpc(&c, (LARGE_INTEGER *)na_pg) == (NTSTATUS_)0xC0000005 && c.QuadPart == 0x7777);
+    CHECK(pNtQpc(&c, (LARGE_INTEGER *)kptr) == (NTSTATUS_)0xC0000005 && c.QuadPart == 0x7777);
+    CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+    CHECK(pNtQpc(&c, (LARGE_INTEGER *)gd_pg) == (NTSTATUS_)0x80000001 && c.QuadPart == 0x7777);
+
+    /* A20: NtQueryTimerResolution & NtSetTimerResolution */
+    ULONG mn = 0xAA, mx = 0xBB, cur = 0xCC;
+    CHECK(pNtQueryRes((ULONG *)ro_pg, &mx, &cur) == (NTSTATUS_)0xC0000005 && mx == 0xBB && cur == 0xCC);
+    CHECK(pNtQueryRes(&mn, (ULONG *)na_pg, &cur) == (NTSTATUS_)0xC0000005 && mn == 0xAA && cur == 0xCC);
+    CHECK(pNtQueryRes(&mn, &mx, (ULONG *)kptr) == (NTSTATUS_)0xC0000005 && mn == 0xAA && mx == 0xBB);
+    CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+    CHECK(pNtQueryRes(&mn, &mx, (ULONG *)gd_pg) == (NTSTATUS_)0x80000001 && mn == 0xAA && mx == 0xBB);
+    CHECK(pNtQueryRes(&mn, &mx, &cur) == 0 && mn == 156250 && mx <= 10000 && cur >= mx && cur <= mn);
+
+    /* NtSetTimerResolution: bad cur returns AV/GUARD without mutating timer state */
+    pNtSetRes(0, FALSE, &cur); /* ensure clean initial state */
+    CHECK(pNtSetRes(10000, TRUE, (ULONG *)ro_pg) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtSetRes(10000, TRUE, (ULONG *)na_pg) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtSetRes(10000, TRUE, (ULONG *)kptr) == (NTSTATUS_)0xC0000005);
+    CHECK(VirtualProtect(gd_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+    CHECK(pNtSetRes(10000, TRUE, (ULONG *)gd_pg) == (NTSTATUS_)0x80000001);
+    CHECK(pNtSetRes(0, FALSE, &cur) == (NTSTATUS_)0xC0000245); /* still unset -> nothing mutated */
+
+    VirtualFree(ro_pg, 0, MEM_RELEASE);
+    VirtualFree(na_pg, 0, MEM_RELEASE);
+    VirtualFree(gd_pg, 0, MEM_RELEASE);
+}
+
+/* Topic 374: B12 + AION 2 Run 8 QueryFullProcessImageNameW/A parity */
+static void test_query_full_image_name(void)
+{
+    WCHAR wbuf[MAX_PATH * 2];
+    char abuf[MAX_PATH * 2];
+    DWORD sz;
+
+    /* Invalid handles, non-process handles, and non-process pseudo-handles must fail with ERROR_INVALID_HANDLE (never fallback to self) */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    HANDLE bads[] = { NULL, (HANDLE)(ULONG_PTR)0xdead0, ev, job, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6 };
+    for (size_t i = 0; i < sizeof bads / sizeof bads[0]; i++) {
+        sz = MAX_PATH * 2; SetLastError(0xdeadbeef);
+        CHECK(!QueryFullProcessImageNameW(bads[i], 0, wbuf, &sz) && GetLastError() == ERROR_INVALID_HANDLE);
+        sz = MAX_PATH * 2; SetLastError(0xdeadbeef);
+        CHECK(!QueryFullProcessImageNameA(bads[i], 0, abuf, &sz) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
+    CloseHandle(job);
+    CloseHandle(ev);
+
+    /* Access rights: SYNCHRONIZE-only -> ERROR_ACCESS_DENIED; QUERY_LIMITED_INFORMATION / QUERY_INFORMATION -> TRUE */
+    HANDLE h_sync = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+    HANDLE h_qlim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    HANDLE h_qfull = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(h_sync && h_qlim && h_qfull);
+    if (h_sync && h_qlim && h_qfull) {
+        sz = MAX_PATH * 2; SetLastError(0xdeadbeef);
+        CHECK(!QueryFullProcessImageNameW(h_sync, 0, wbuf, &sz) && GetLastError() == ERROR_ACCESS_DENIED);
+        sz = MAX_PATH * 2; SetLastError(0xdeadbeef);
+        CHECK(!QueryFullProcessImageNameA(h_sync, 0, abuf, &sz) && GetLastError() == ERROR_ACCESS_DENIED);
+
+        sz = MAX_PATH * 2;
+        CHECK(QueryFullProcessImageNameW(h_qlim, 0, wbuf, &sz) && sz == wcslen(self) && !wcscmp(wbuf, self));
+        sz = MAX_PATH * 2;
+        CHECK(QueryFullProcessImageNameW(h_qfull, 0, wbuf, &sz) && sz == wcslen(self) && !wcscmp(wbuf, self));
+        sz = MAX_PATH * 2;
+        CHECK(QueryFullProcessImageNameA(h_qlim, 0, abuf, &sz) && sz == strlen(abuf) && sz > 4 && abuf[1] == ':');
+    }
+    if (h_sync) CloseHandle(h_sync);
+    if (h_qlim) CloseHandle(h_qlim);
+    if (h_qfull) CloseHandle(h_qfull);
+
+    /* Unknown flags -> ERROR_INVALID_PARAMETER */
+    sz = MAX_PATH * 2; SetLastError(0xdeadbeef);
+    CHECK(!QueryFullProcessImageNameW(GetCurrentProcess(), 2, wbuf, &sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+    sz = MAX_PATH * 2; SetLastError(0xdeadbeef);
+    CHECK(!QueryFullProcessImageNameA(GetCurrentProcess(), 0x80000000u, abuf, &sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* PROCESS_NAME_NATIVE (0x1) returns \Device\HarddiskVolumeN\... matching NtQueryInformationProcess(27) */
+    WCHAR nbuf[MAX_PATH * 2];
+    DWORD nsz = MAX_PATH * 2;
+    CHECK(QueryFullProcessImageNameW(GetCurrentProcess(), PROCESS_NAME_NATIVE, nbuf, &nsz));
+    CHECK(nsz > 20 && !wcsncmp(nbuf, L"\\Device\\HarddiskVolume", 22));
+    CHECK(nsz > wcslen(self) - 2 && !wcscmp(nbuf + nsz - (wcslen(self) - 2), self + 2));
+    sz = MAX_PATH * 2;
+    CHECK(QueryFullProcessImageNameA(GetCurrentProcess(), PROCESS_NAME_NATIVE, abuf, &sz));
+    CHECK(sz > 20 && !strncmp(abuf, "\\Device\\HarddiskVolume", 22));
+    /* exact-length-minus-NUL buffer -> ERROR_INSUFFICIENT_BUFFER */
+    DWORD tiny = nsz; SetLastError(0xdeadbeef);
+    CHECK(!QueryFullProcessImageNameW(GetCurrentProcess(), PROCESS_NAME_NATIVE, nbuf, &tiny) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+
+    NTSTATUS_ (WINAPI *pNtQip)(HANDLE, int, void *, ULONG, ULONG *) = ntp("NtQueryInformationProcess");
+    if (pNtQip) {
+        union { USTR_ u; BYTE b[sizeof(USTR_) + MAX_PATH * 4]; } qbuf;
+        ULONG ret = 0;
+        CHECK(pNtQip(GetCurrentProcess(), 27, &qbuf, sizeof qbuf, &ret) == 0);
+        CHECK(qbuf.u.Length == nsz * 2 && !wcsncmp(qbuf.u.Buffer, nbuf, nsz));
+
+        /* Non-Titania live Linux parent parity with NtQueryInformationProcess(43/27) */
+        struct { LONG Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } spbi;
+        memset(&spbi, 0, sizeof spbi);
+        if (pNtQip(GetCurrentProcess(), 0, &spbi, sizeof spbi, NULL) == 0 && spbi.Parent) {
+            HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)spbi.Parent);
+            if (ph) {
+                if (pNtQip(ph, 43, &qbuf, sizeof qbuf, &ret) == 0 && qbuf.u.Buffer && qbuf.u.Length > 4) {
+                    sz = MAX_PATH * 2;
+                    CHECK(QueryFullProcessImageNameW(ph, 0, wbuf, &sz) && sz * 2 == qbuf.u.Length && !wcsncmp(wbuf, qbuf.u.Buffer, sz));
+                    sz = MAX_PATH * 2;
+                    CHECK(QueryFullProcessImageNameA(ph, 0, abuf, &sz) && sz > 4 && abuf[1] == ':');
+                    nsz = MAX_PATH * 2;
+                    CHECK(QueryFullProcessImageNameW(ph, PROCESS_NAME_NATIVE, nbuf, &nsz) && nsz > 20 && !wcsncmp(nbuf, L"\\Device\\HarddiskVolume", 22));
+                }
+                CloseHandle(ph);
+            }
+        }
+    }
 }
 
 /* A child's PEB and its ProcessParameters, read through ReadProcessMemory right after CreateProcess returned (no wait
@@ -5198,6 +5537,8 @@ int wmain(int argc, wchar_t **argv)
     test_exit_flush_suspended_holder();
     test_robust_shared();
     test_jobs();
+    test_time_timer_probes();
+    test_query_full_image_name();
     test_nt_create_user_process();
     test_immutable_parent_pid();
     test_globalroot_paths();
