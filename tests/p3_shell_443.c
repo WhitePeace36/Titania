@@ -742,12 +742,537 @@ static void test_url_dll(void)
     FreeLibrary(u);
 }
 
+/* ---- Helpers for Round 1 review regression tests (H4, H5, M3, M6) ---- */
+typedef struct {
+    IStream iface;
+    LONG refs;
+    BYTE data[16];
+    ULONG len;
+    ULONG pos;
+} NoCopyToStream;
+
+static HRESULT WINAPI nct_qi(IStream *s, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_ISequentialStream) || IsEqualIID(r, &IID_IStream)) {
+        *p = s; InterlockedIncrement(&((NoCopyToStream *)s)->refs); return S_OK;
+    }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI nct_addref(IStream *s) { return (ULONG)InterlockedIncrement(&((NoCopyToStream *)s)->refs); }
+static ULONG WINAPI nct_release(IStream *s) { return (ULONG)InterlockedDecrement(&((NoCopyToStream *)s)->refs); }
+static HRESULT WINAPI nct_read(IStream *s, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    NoCopyToStream *o = (NoCopyToStream *)s;
+    ULONG avail = o->pos < o->len ? o->len - o->pos : 0;
+    ULONG take = cb < avail ? cb : avail;
+    if (take) memcpy(pv, o->data + o->pos, take);
+    o->pos += take;
+    if (pcbRead) *pcbRead = take;
+    return take < cb ? S_FALSE : S_OK;
+}
+static HRESULT WINAPI nct_write(IStream *s, const void *pv, ULONG cb, ULONG *w) { (void)s; (void)pv; (void)cb; (void)w; return E_NOTIMPL; }
+static HRESULT WINAPI nct_seek(IStream *s, LARGE_INTEGER m, DWORD o, ULARGE_INTEGER *n) { (void)s; (void)m; (void)o; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI nct_setsize(IStream *s, ULARGE_INTEGER n) { (void)s; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI nct_copyto(IStream *s, IStream *d, ULARGE_INTEGER c, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)s; (void)d; (void)c; (void)r; (void)w; return E_NOTIMPL; }
+static HRESULT WINAPI nct_commit(IStream *s, DWORD f) { (void)s; (void)f; return S_OK; }
+static HRESULT WINAPI nct_revert(IStream *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI nct_lock(IStream *s, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { (void)s; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI nct_unlock(IStream *s, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { (void)s; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI nct_stat(IStream *s, STATSTG *st, DWORD f) { (void)s; (void)st; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI nct_clone(IStream *s, IStream **p) { (void)s; (void)p; return E_NOTIMPL; }
+static IStreamVtbl g_nct_vtbl = { nct_qi, nct_addref, nct_release, nct_read, nct_write, nct_seek, nct_setsize, nct_copyto, nct_commit, nct_revert, nct_lock, nct_unlock, nct_stat, nct_clone };
+
+/* H5: Completed handler that releases the last external reference to the op inside Invoke() */
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *Invoke)(void *, void *, int);
+} ICompletedHandlerVtbl_t;
+
+typedef struct {
+    const ICompletedHandlerVtbl_t *vtbl;
+    LONG refs;
+    void **op_slot;
+    int invoked;
+    int got_status;
+} SelfReleasingHandler;
+
+static HRESULT WINAPI srh_qi(void *s, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown)) { *p = s; InterlockedIncrement(&((SelfReleasingHandler *)s)->refs); return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI srh_addref(void *s) { return (ULONG)InterlockedIncrement(&((SelfReleasingHandler *)s)->refs); }
+static ULONG WINAPI srh_release(void *s) { return (ULONG)InterlockedDecrement(&((SelfReleasingHandler *)s)->refs); }
+static HRESULT WINAPI srh_invoke(void *s, void *op, int st)
+{
+    SelfReleasingHandler *h = (SelfReleasingHandler *)s;
+    h->invoked++;
+    h->got_status = st;
+    /* Release the caller's last external ref to `op` right inside Invoke()! */
+    if (h->op_slot && *h->op_slot) {
+        void *p = *h->op_slot;
+        *h->op_slot = NULL;
+        (*(const IAsyncOpProgVtbl_t **)p)->Release(p);
+    }
+    (void)op;
+    return S_OK;
+}
+static const ICompletedHandlerVtbl_t g_srh_vtbl = { srh_qi, srh_addref, srh_release, srh_invoke };
+
+/* M3: External guest IRandomAccessStream (NOT created by Titania) to test StreamOverRas adapter */
+typedef struct GuestRas GuestRas;
+typedef struct {
+    const IAsyncOpProgVtbl_t *vtbl;
+    const IAsyncInfoVtbl_t *ai_vtbl;
+    LONG refs;
+    void *res_buf;
+} GuestReadOp;
+
+static HRESULT WINAPI gro_qi(void *s, REFIID r, void **p)
+{
+    GuestReadOp *o = (GuestReadOp *)s;
+    if (!p) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown)) { *p = &o->vtbl; InterlockedIncrement(&o->refs); return S_OK; }
+    if (IsEqualIID(r, &IID_IAsyncInfo_t)) { *p = &o->ai_vtbl; InterlockedIncrement(&o->refs); return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI gro_addref(void *s) { return (ULONG)InterlockedIncrement(&((GuestReadOp *)s)->refs); }
+static ULONG WINAPI gro_release(void *s)
+{
+    GuestReadOp *o = (GuestReadOp *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&o->refs);
+    if (!r) {
+        if (o->res_buf) (*(const IBufVtbl_t **)o->res_buf)->Release(o->res_buf);
+        HeapFree(GetProcessHeap(), 0, o);
+    }
+    return r;
+}
+static HRESULT WINAPI gro_iids(void *s, ULONG *c, GUID **i) { (void)s; *c = 0; *i = NULL; return S_OK; }
+static HRESULT WINAPI gro_name(void *s, void **n) { (void)s; *n = NULL; return S_OK; }
+static HRESULT WINAPI gro_trust(void *s, int *l) { (void)s; *l = 0; return S_OK; }
+static HRESULT WINAPI gro_pp(void *s, void *h) { (void)s; (void)h; return S_OK; }
+static HRESULT WINAPI gro_gp(void *s, void **h) { (void)s; *h = NULL; return S_OK; }
+static HRESULT WINAPI gro_pc(void *s, void *h) { (void)s; (void)h; return S_OK; }
+static HRESULT WINAPI gro_gc(void *s, void **h) { (void)s; *h = NULL; return S_OK; }
+static HRESULT WINAPI gro_res(void *s, void *out)
+{
+    GuestReadOp *o = (GuestReadOp *)s;
+    void **pp = (void **)out;
+    *pp = o->res_buf;
+    if (o->res_buf) (*(const IBufVtbl_t **)o->res_buf)->AddRef(o->res_buf);
+    return S_OK;
+}
+static GuestReadOp *gro_from_ai(void *p) { return (GuestReadOp *)((BYTE *)p - offsetof(GuestReadOp, ai_vtbl)); }
+static HRESULT WINAPI gro_ai_qi(void *s, REFIID r, void **p) { return gro_qi(gro_from_ai(s), r, p); }
+static ULONG WINAPI gro_ai_ar(void *s) { return gro_addref(gro_from_ai(s)); }
+static ULONG WINAPI gro_ai_rl(void *s) { return gro_release(gro_from_ai(s)); }
+static HRESULT WINAPI gro_ai_id(void *s, UINT32 *id) { (void)s; *id = 1; return S_OK; }
+static HRESULT WINAPI gro_ai_st(void *s, int *st) { (void)s; *st = 1 /* Completed */; return S_OK; }
+static HRESULT WINAPI gro_ai_ec(void *s, HRESULT *ec) { (void)s; *ec = S_OK; return S_OK; }
+static HRESULT WINAPI gro_ai_can(void *s) { (void)s; return S_OK; }
+static HRESULT WINAPI gro_ai_cls(void *s) { (void)s; return S_OK; }
+static const IAsyncOpProgVtbl_t g_gro_vtbl = { gro_qi, gro_addref, gro_release, gro_iids, gro_name, gro_trust, gro_pp, gro_gp, gro_pc, gro_gc, gro_res };
+static const IAsyncInfoVtbl_t g_gro_ai_vtbl = { gro_ai_qi, gro_ai_ar, gro_ai_rl, gro_iids, gro_name, gro_trust, gro_ai_id, gro_ai_st, gro_ai_ec, gro_ai_can, gro_ai_cls };
+
+struct GuestRas {
+    const IRasVtbl_t *vtbl;
+    const IInStrmVtbl_t *in_vtbl;
+    LONG refs;
+    BYTE data[16];
+    UINT64 len, pos;
+};
+
+static HRESULT WINAPI gras_qi(void *s, REFIID r, void **p)
+{
+    GuestRas *g = (GuestRas *)s;
+    if (!p) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IRandomAccessStream_t)) { *p = &g->vtbl; InterlockedIncrement(&g->refs); return S_OK; }
+    if (IsEqualIID(r, &IID_IInputStream_t)) { *p = &g->in_vtbl; InterlockedIncrement(&g->refs); return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI gras_ar(void *s) { return (ULONG)InterlockedIncrement(&((GuestRas *)s)->refs); }
+static ULONG WINAPI gras_rl(void *s) { return (ULONG)InterlockedDecrement(&((GuestRas *)s)->refs); }
+static HRESULT WINAPI gras_gsz(void *s, UINT64 *v) { *v = ((GuestRas *)s)->len; return S_OK; }
+static HRESULT WINAPI gras_psz(void *s, UINT64 v) { (void)s; (void)v; return E_ACCESSDENIED; }
+static HRESULT WINAPI gras_gia(void *s, UINT64 pos, void **out) { (void)s; (void)pos; *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI gras_goa(void *s, UINT64 pos, void **out) { (void)s; (void)pos; *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI gras_gpos(void *s, UINT64 *v) { *v = ((GuestRas *)s)->pos; return S_OK; }
+static HRESULT WINAPI gras_seek(void *s, UINT64 v) { ((GuestRas *)s)->pos = v; return S_OK; }
+static HRESULT WINAPI gras_clone(void *s, void **out) { (void)s; *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI gras_cr(void *s, BYTE *v) { (void)s; *v = 1; return S_OK; }
+static HRESULT WINAPI gras_cw(void *s, BYTE *v) { (void)s; *v = 0; return S_OK; }
+
+static GuestRas *gras_from_in(void *p) { return (GuestRas *)((BYTE *)p - offsetof(GuestRas, in_vtbl)); }
+static HRESULT WINAPI gras_in_qi(void *s, REFIID r, void **p) { return gras_qi(gras_from_in(s), r, p); }
+static ULONG WINAPI gras_in_ar(void *s) { return gras_ar(gras_from_in(s)); }
+static ULONG WINAPI gras_in_rl(void *s) { return gras_rl(gras_from_in(s)); }
+static HRESULT WINAPI gras_in_read(void *s, void *buf, UINT32 cnt, UINT32 opt, void **op_out)
+{
+    (void)opt;
+    GuestRas *g = gras_from_in(s);
+    const IBufVtbl_t *bv = *(const IBufVtbl_t **)buf;
+    void *ba = NULL;
+    BYTE *dst = NULL;
+    bv->QueryInterface(buf, &IID_IBufferByteAccess_t, &ba);
+    if (ba) {
+        (*(const IBufAccessVtbl_t **)ba)->Buffer(ba, &dst);
+        (*(const IBufAccessVtbl_t **)ba)->Release(ba);
+    }
+    UINT64 avail = g->pos < g->len ? g->len - g->pos : 0;
+    UINT32 take = cnt < avail ? cnt : (UINT32)avail;
+    if (take && dst) memcpy(dst, g->data + g->pos, take);
+    g->pos += take;
+    bv->put_Length(buf, take);
+    GuestReadOp *op = (GuestReadOp *)HeapAlloc(GetProcessHeap(), 0, sizeof(GuestReadOp));
+    op->vtbl = &g_gro_vtbl;
+    op->ai_vtbl = &g_gro_ai_vtbl;
+    op->refs = 1;
+    op->res_buf = buf;
+    bv->AddRef(buf);
+    *op_out = &op->vtbl;
+    return S_OK;
+}
+static const IRasVtbl_t g_gras_vtbl = { gras_qi, gras_ar, gras_rl, gro_iids, gro_name, gro_trust, gras_gsz, gras_psz, gras_gia, gras_goa, gras_gpos, gras_seek, gras_clone, gras_cr, gras_cw };
+static const IInStrmVtbl_t g_gras_in_vtbl = { gras_in_qi, gras_in_ar, gras_in_rl, gro_iids, gro_name, gro_trust, gras_in_read };
+
+/* H4: Verify MTA COM initialization on SHCreateThreadWithHandle(..., CTF_COINIT_MTA) */
+static DWORD WINAPI mta_check_proc(void *p)
+{
+    HRESULT *out_hr = (HRESULT *)p;
+    /* Calling CoInitializeEx(COINIT_APARTMENTTHREADED) on an already-MTA thread returns RPC_E_CHANGED_MODE */
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr)) CoUninitialize();
+    *out_hr = hr;
+    return 0;
+}
+
+static void test_review_regressions(void)
+{
+    HMODULE shl = LoadLibraryW(L"shlwapi.dll");
+    HMODULE shc = LoadLibraryW(L"shcore.dll");
+    HMODULE u   = LoadLibraryW(L"url.dll");
+    CHECK(shl && shc && u, "LoadLibrary shlwapi/shcore/url");
+    if (!shl || !shc || !u) return;
+
+    /* H1: MLClearMLHInstance with high >4GiB HMODULE on x64 */
+    typedef BOOL  (WINAPI *pMLIs)(HMODULE);
+    typedef DWORD (WINAPI *pMLSet)(HMODULE, HANDLE);
+    typedef DWORD (WINAPI *pMLClr)(HMODULE);
+    pMLIs  fnMLIs  = (pMLIs)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)429);
+    pMLSet fnMLSet = (pMLSet)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)430);
+    pMLClr fnMLClr = (pMLClr)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)431);
+    if (fnMLIs && fnMLSet && fnMLClr) {
+        HMODULE hi_mod = (HMODULE)(uintptr_t)(sizeof(void *) == 8 ? 0x123456789000ULL : 0x12340000U);
+        CHECK(fnMLSet(hi_mod, NULL) == S_OK, "H1 MLSetMLHInstance");
+        CHECK(fnMLIs(hi_mod) == TRUE, "H1 MLIsMLHInstance TRUE");
+        fnMLClr(hi_mod);
+        CHECK(fnMLIs(hi_mod) == FALSE, "H1 MLClearMLHInstance cleared full-width HMODULE");
+    }
+
+    /* H2: CreateAllAccessSecurityAttributes on exact-size SECURITY_DESCRIPTOR at end of page before guard */
+    typedef LPSECURITY_ATTRIBUTES (WINAPI *pCreateAASA)(LPSECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR, DWORD);
+    pCreateAASA fnAASA = (pCreateAASA)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)356);
+    if (fnAASA) {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(pages != NULL, "VirtualAlloc");
+        if (pages) {
+            DWORD old_p = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old_p);
+            void *sd_edge = pages + 4096 - sizeof(SECURITY_DESCRIPTOR);
+            SECURITY_ATTRIBUTES sa = {0};
+            LPSECURITY_ATTRIBUTES res = fnAASA(&sa, sd_edge, 0);
+            CHECK(res == &sa && sa.lpSecurityDescriptor == sd_edge,
+                  "H2 CreateAllAccessSecurityAttributes at page edge (sizeof SD=%u)", (unsigned)sizeof(SECURITY_DESCRIPTOR));
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    /* H3 + M4 + M5: Registry-backed PropertyBag with VT_BOOL, negative VT_I4, VT_I8, REG_EXPAND_SZ, E_NOINTERFACE */
+    typedef HRESULT (WINAPI *pSHGetVSPB)(LPCVOID, LPCWSTR, DWORD, REFIID, void **);
+    typedef HRESULT (WINAPI *pSHRegPB)(HKEY, LPCWSTR, DWORD, REFIID, void **);
+    pSHGetVSPB fnVspb  = (pSHGetVSPB)GetProcAddress(shl, "SHGetViewStatePropertyBag");
+    pSHRegPB   fnRegPb = (pSHRegPB)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)471);
+    if (fnVspb && fnRegPb) {
+        /* M4: unsupported IID returns E_NOINTERFACE without creating key or falling back */
+        void *bad_iface = (void *)0x1;
+        CHECK(fnVspb(NULL, L"ShouldNotCreate443", SHGVSPB_FOLDER, &IID_IDispatch, &bad_iface) == E_NOINTERFACE && bad_iface == NULL,
+              "M4 SHGetViewStatePropertyBag E_NOINTERFACE");
+
+        IPropertyBag *rbag = NULL;
+        HRESULT hr = fnRegPb(HKEY_CURRENT_USER, L"Software\\TitaniaTest443\\PB", STGM_READWRITE | STGM_CREATE, &IID_IPropertyBag, (void **)&rbag);
+        CHECK(hr == S_OK && rbag != NULL, "H3 SHCreatePropertyBagOnRegKey hr=0x%lx", (unsigned long)hr);
+        if (rbag) {
+            VARIANT wv, rv;
+            /* VT_BOOL VARIANT_TRUE (-1) */
+            VariantInit(&wv); VariantInit(&rv);
+            wv.vt = VT_BOOL; wv.boolVal = VARIANT_TRUE;
+            CHECK(IPropertyBag_Write(rbag, L"Flag", &wv) == S_OK, "H3 Write VT_BOOL TRUE");
+            rv.vt = VT_BOOL;
+            CHECK(IPropertyBag_Read(rbag, L"Flag", &rv, NULL) == S_OK && rv.vt == VT_BOOL && rv.boolVal == VARIANT_TRUE,
+                  "H3 Read VT_BOOL TRUE");
+            /* Negative VT_I4 */
+            VariantInit(&wv); VariantInit(&rv);
+            wv.vt = VT_I4; wv.lVal = -42;
+            CHECK(IPropertyBag_Write(rbag, L"Neg", &wv) == S_OK, "H3 Write negative VT_I4");
+            rv.vt = VT_I4;
+            CHECK(IPropertyBag_Read(rbag, L"Neg", &rv, NULL) == S_OK && rv.vt == VT_I4 && rv.lVal == -42,
+                  "H3 Read negative VT_I4=%ld", rv.lVal);
+            /* Negative VT_I8 */
+            VariantInit(&wv); VariantInit(&rv);
+            wv.vt = VT_I8; wv.llVal = -10000000000LL;
+            CHECK(IPropertyBag_Write(rbag, L"Neg64", &wv) == S_OK, "H3 Write negative VT_I8");
+            rv.vt = VT_I8;
+            CHECK(IPropertyBag_Read(rbag, L"Neg64", &rv, NULL) == S_OK && rv.vt == VT_I8 && rv.llVal == -10000000000LL,
+                  "H3 Read negative VT_I8");
+            IPropertyBag_Release(rbag);
+
+            /* M5 + H7: REG_EXPAND_SZ & non-NUL-terminated REG_SZ in SHLoadRegUIStringW + PropertyBag */
+            HKEY hk = NULL;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest443\\PB", 0, KEY_READ | KEY_WRITE, &hk) == ERROR_SUCCESS) {
+                const WCHAR exp_val[] = L"%SystemRoot%\\Web";
+                RegSetValueExW(hk, L"Exp", 0, REG_EXPAND_SZ, (const BYTE *)exp_val, sizeof(exp_val));
+                const WCHAR nonul[4] = { L'T', L'e', L's', L't' }; /* intentionally no trailing NUL */
+                RegSetValueExW(hk, L"NoNul", 0, REG_SZ, (const BYTE *)nonul, sizeof(nonul));
+
+                typedef HRESULT (WINAPI *pLoadRegUI)(HKEY, LPCWSTR, LPWSTR, DWORD);
+                pLoadRegUI fnLoadUI = (pLoadRegUI)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)439);
+                if (fnLoadUI) {
+                    WCHAR out[128];
+                    wmemset(out, L'X', 128);
+                    CHECK(fnLoadUI(hk, L"NoNul", out, 128) == S_OK && wcscmp(out, L"Test") == 0,
+                          "H7 SHLoadRegUIStringW non-NUL REG_SZ got=%ls", out);
+                    memset(out, 0, sizeof(out));
+                    CHECK(fnLoadUI(hk, L"Exp", out, 128) == S_OK && wcschr(out, L'%') == NULL && wcsstr(out, L"\\Web") != NULL,
+                          "M5 SHLoadRegUIStringW expanded=%ls", out);
+                }
+                IPropertyBag *rbag2 = NULL;
+                if (fnRegPb(hk, NULL, STGM_READ, &IID_IPropertyBag, (void **)&rbag2) == S_OK && rbag2) {
+                    VARIANT rv2;
+                    VariantInit(&rv2);
+                    rv2.vt = VT_BSTR;
+                    CHECK(IPropertyBag_Read(rbag2, L"Exp", &rv2, NULL) == S_OK && rv2.bstrVal && wcschr(rv2.bstrVal, L'%') == NULL,
+                          "M5 PropertyBag expanded REG_EXPAND_SZ");
+                    VariantClear(&rv2);
+                    IPropertyBag_Release(rbag2);
+                }
+                RegCloseKey(hk);
+            }
+            SHDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaTest443");
+        }
+    }
+
+    /* H8 + L2: SHGetWebFolderFilePathA huge len + MLBuildResURLA/W dest_len==0 consistency */
+    typedef HRESULT (WINAPI *pWebA)(LPCSTR, LPSTR, DWORD);
+    typedef HRESULT (WINAPI *pMLBuildA)(LPCSTR, HMODULE, DWORD, LPCSTR, LPSTR, DWORD);
+    typedef HRESULT (WINAPI *pMLBuildW)(LPCWSTR, HMODULE, DWORD, LPCWSTR, LPWSTR, DWORD);
+    pWebA fnWebA = (pWebA)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)440);
+    pMLBuildA fnMLB_A = (pMLBuildA)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)405);
+    pMLBuildW fnMLB_W = (pMLBuildW)GetProcAddress(shl, (LPCSTR)(ULONG_PTR)406);
+    if (fnWebA) {
+        char *big = (char *)VirtualAlloc(NULL, 1024 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (big) {
+            CHECK(fnWebA("folder.htt", big, 1024 * 1024) == S_OK && strstr(big, "\\Web\\folder.htt") != NULL,
+                  "H8 SHGetWebFolderFilePathA huge len");
+            VirtualFree(big, 0, MEM_RELEASE);
+        }
+    }
+    if (fnMLB_A && fnMLB_W) {
+        char ba[4] = {0}; WCHAR bw[4] = {0};
+        CHECK(fnMLB_A("kernel32.dll", GetModuleHandleW(NULL), 0, "1", ba, 0) == E_FAIL, "L2 MLBuildResURLA dest_len=0");
+        CHECK(fnMLB_W(L"kernel32.dll", GetModuleHandleW(NULL), 0, L"1", bw, 0) == E_FAIL, "L2 MLBuildResURLW dest_len=0");
+    }
+
+    /* M1: SHRegisterValidateTemplate with dwFlags == 0 must NOT register into TemplateRegistry */
+    typedef HRESULT (WINAPI *pSHRegValTmpl)(LPCWSTR, DWORD);
+    pSHRegValTmpl fnTmpl = (pSHRegValTmpl)GetProcAddress(shl, "SHRegisterValidateTemplate");
+    if (fnTmpl) {
+        WCHAR tmp_dir[MAX_PATH] = {0}, tmp_file[MAX_PATH] = {0};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        GetTempFileNameW(tmp_dir, L"m1t", 0, tmp_file);
+        HANDLE hf = CreateFileW(tmp_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hf, "unregistered-m1-template", 24, &wr, NULL);
+            CloseHandle(hf);
+            CHECK(fnTmpl(tmp_file, 0) == E_INVALIDARG, "M1 dwFlags=0 rejected");
+            CHECK(fnTmpl(tmp_file, 2 /* SHRVT_VALIDATE */) == S_FALSE, "M1 dwFlags=0 did not write registry");
+            DeleteFileW(tmp_file);
+        }
+    }
+
+    /* L1: SHCreateStreamWrapper::Clone shares underlying byte store */
+    typedef HRESULT (WINAPI *pSHCreateStreamWrapper)(BYTE *, DWORD, DWORD, IStream **);
+    pSHCreateStreamWrapper fnWrap = (pSHCreateStreamWrapper)GetProcAddress(shl, "SHCreateStreamWrapper");
+    if (fnWrap) {
+        IStream *s1 = NULL, *s2 = NULL;
+        BYTE init[] = "ABCD";
+        if (fnWrap(init, 4, 0, &s1) == S_OK && s1) {
+            if (IStream_Clone(s1, &s2) == S_OK && s2) {
+                ULONG wr = 0, rd = 0;
+                BYTE ch = 'Z', got = 0;
+                IStream_Write(s2, &ch, 1, &wr);
+                IStream_Read(s1, &got, 1, &rd);
+                CHECK(rd == 1 && got == 'Z', "L1 Clone shares backing buffer got=%c", got);
+                IStream_Release(s2);
+            }
+            IStream_Release(s1);
+        }
+    }
+
+    /* H4: SHCreateThreadWithHandle CTF_COINIT_MTA (0x1000) initializes MTA COM */
+    typedef BOOL (WINAPI *pThreadH)(LPTHREAD_START_ROUTINE, void *, DWORD, LPTHREAD_START_ROUTINE, HANDLE *);
+    pThreadH fnThH = (pThreadH)GetProcAddress(shc, "SHCreateThreadWithHandle");
+    if (fnThH) {
+        HRESULT mta_hr = S_OK;
+        HANDLE th = NULL;
+        CHECK(fnThH(mta_check_proc, &mta_hr, 0x1000 /* CTF_COINIT_MTA */, NULL, &th) == TRUE && th != NULL, "H4 CTF_COINIT_MTA");
+        if (th) {
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+        }
+        CHECK(mta_hr == RPC_E_CHANGED_MODE, "H4 worker thread must be MTA (hr=0x%lx)", (unsigned long)mta_hr);
+    }
+
+    /* H5 + H6 + M2 + M3: WinRT async self-release + Close, GetInputStreamAt cursor isolation,
+     * read-only enforcement + INT64_MAX seek + count>cap E_INVALIDARG, external guest RAS adapter */
+    typedef HRESULT (WINAPI *pCreateRas)(IStream *, int, REFIID, void **);
+    typedef HRESULT (WINAPI *pCreateRasFile)(LPCWSTR, DWORD, REFIID, void **);
+    typedef HRESULT (WINAPI *pCreateStmOverRas)(IUnknown *, REFIID, void **);
+    pCreateRas fnCreateRas = (pCreateRas)GetProcAddress(shc, "CreateRandomAccessStreamOverStream");
+    pCreateRasFile fnCreateRasFile = (pCreateRasFile)GetProcAddress(shc, "CreateRandomAccessStreamOnFile");
+    pCreateStmOverRas fnStmOverRas = (pCreateStmOverRas)GetProcAddress(shc, "CreateStreamOverRandomAccessStream");
+    if (fnCreateRas && fnCreateRasFile && fnStmOverRas) {
+        IStream *mem = SHCreateMemStream((const BYTE *)"0123456789", 10);
+        void *ras = NULL;
+        if (mem && fnCreateRas(mem, 0, &IID_IRandomAccessStream_t, &ras) == S_OK && ras) {
+            const IRasVtbl_t *rv = *(const IRasVtbl_t **)ras;
+            /* M2: Seek > INT64_MAX returns E_INVALIDARG */
+            CHECK(rv->Seek(ras, (UINT64)-1) == E_INVALIDARG, "M2 Seek > INT64_MAX");
+            CHECK(rv->Seek(ras, 5) == S_OK, "Seek to 5");
+            /* H6: GetInputStreamAt(0) + ReadAsync must NOT clobber parent Position (5) */
+            void *inp0 = NULL;
+            CHECK(rv->GetInputStreamAt(ras, 0, &inp0) == S_OK && inp0 != NULL, "H6 GetInputStreamAt(0)");
+            if (inp0) {
+                const IInStrmVtbl_t *iv = *(const IInStrmVtbl_t **)inp0;
+                TestBuf tb = { &g_tb_vtbl, &g_tba_vtbl, 1, 4, 0, {0} };
+                void *op = NULL;
+                /* M2: count > cap must return E_INVALIDARG */
+                CHECK(iv->ReadAsync(inp0, &tb, 10, 0, &op) == E_INVALIDARG && op == NULL, "M2 count > cap E_INVALIDARG");
+                /* H5: valid ReadAsync + self-releasing put_Completed handler */
+                CHECK(iv->ReadAsync(inp0, &tb, 3, 0, &op) == S_OK && op != NULL, "H5/H6 ReadAsync(3)");
+                if (op) {
+                    const IAsyncOpProgVtbl_t *ov = *(const IAsyncOpProgVtbl_t **)op;
+                    SelfReleasingHandler srh = { &g_srh_vtbl, 1, &op, 0, -1 };
+                    CHECK(ov->put_Completed(op, &srh) == S_OK && srh.invoked == 1 && srh.got_status == 1 && op == NULL,
+                          "H5 self-releasing put_Completed");
+                }
+                CHECK(tb.len == 3 && memcmp(tb.bytes, "012", 3) == 0, "H6 ReadAsync at 0");
+                /* H5: test IAsyncInfo::Close() -> RO_E_CLOSED */
+                void *op2 = NULL;
+                if (iv->ReadAsync(inp0, &tb, 2, 0, &op2) == S_OK && op2) {
+                    const IAsyncOpProgVtbl_t *ov2 = *(const IAsyncOpProgVtbl_t **)op2;
+                    void *ai = NULL;
+                    if (ov2->QueryInterface(op2, &IID_IAsyncInfo_t, &ai) == S_OK && ai) {
+                        const IAsyncInfoVtbl_t *aiv = *(const IAsyncInfoVtbl_t **)ai;
+                        CHECK(aiv->Close(ai) == S_OK, "H5 IAsyncInfo::Close");
+                        int st = 0;
+                        CHECK(aiv->get_Status(ai, &st) == (HRESULT)0x80000013, "H5 closed get_Status RO_E_CLOSED");
+                        aiv->Release(ai);
+                    }
+                    void *rb = NULL;
+                    CHECK(ov2->GetResults(op2, &rb) == (HRESULT)0x80000013, "H5 closed GetResults RO_E_CLOSED");
+                    ov2->Release(op2);
+                }
+                iv->Release(inp0);
+            }
+            UINT64 pos_after = 99;
+            CHECK(rv->get_Position(ras, &pos_after) == S_OK && pos_after == 5,
+                  "H6 parent Position preserved=%llu", (unsigned long long)pos_after);
+            rv->Release(ras);
+        }
+        if (mem) IStream_Release(mem);
+
+        /* M2: Read-only CreateRandomAccessStreamOnFile rejects writes with E_ACCESSDENIED */
+        WCHAR tmp_dir[MAX_PATH] = {0}, tmp_file[MAX_PATH] = {0};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        GetTempFileNameW(tmp_dir, L"m2r", 0, tmp_file);
+        HANDLE hf = CreateFileW(tmp_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, "RODATA", 6, &wr, NULL); CloseHandle(hf); }
+        void *ro_ras = NULL;
+        if (fnCreateRasFile(tmp_file, 0 /* Read */, &IID_IRandomAccessStream_t, &ro_ras) == S_OK && ro_ras) {
+            const IRasVtbl_t *rv = *(const IRasVtbl_t **)ro_ras;
+            BYTE cw = 1;
+            CHECK(rv->get_CanWrite(ro_ras, &cw) == S_OK && cw == 0, "M2 RO CanWrite=0");
+            CHECK(rv->put_Size(ro_ras, 10) == E_ACCESSDENIED, "M2 RO put_Size E_ACCESSDENIED");
+            void *outp = NULL;
+            CHECK(rv->GetOutputStreamAt(ro_ras, 0, &outp) == E_ACCESSDENIED, "M2 RO GetOutputStreamAt E_ACCESSDENIED");
+            rv->Release(ro_ras);
+        }
+        DeleteFileW(tmp_file);
+
+        /* M3: External guest IRandomAccessStream wrapped via CreateStreamOverRandomAccessStream */
+        GuestRas gras = { &g_gras_vtbl, &g_gras_in_vtbl, 1, "GuestRAS!", 9, 0 };
+        IStream *wrapped = NULL;
+        HRESULT hr = fnStmOverRas((IUnknown *)&gras.vtbl, &IID_IStream, (void **)&wrapped);
+        CHECK(hr == S_OK && wrapped != NULL, "M3 StreamOverRas on guest RAS hr=0x%lx", (unsigned long)hr);
+        if (wrapped) {
+            STATSTG st = {0};
+            CHECK(IStream_Stat(wrapped, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == 9, "M3 Stat");
+            char rbuf[16] = {0};
+            ULONG got = 0;
+            CHECK(IStream_Read(wrapped, rbuf, 9, &got) == S_OK && got == 9 && memcmp(rbuf, "GuestRAS!", 9) == 0,
+                  "M3 Read=%s", rbuf);
+            IStream_Release(wrapped);
+        }
+    }
+
+    /* M6: IStream_Copy fallback when source IStream::CopyTo returns E_NOTIMPL */
+    typedef HRESULT (WINAPI *pCopy)(IStream *, IStream *, DWORD);
+    pCopy fnCopy = (pCopy)GetProcAddress(shc, "IStream_Copy");
+    if (fnCopy) {
+        NoCopyToStream src = { { &g_nct_vtbl }, 1, "FallbackCopy", 12, 0 };
+        IStream *dst = SHCreateMemStream(NULL, 0);
+        if (dst) {
+            CHECK(fnCopy(&src.iface, dst, 64) == S_OK, "M6 IStream_Copy fallback on E_NOTIMPL");
+            LARGE_INTEGER z = {{0, 0}};
+            IStream_Seek(dst, z, STREAM_SEEK_SET, NULL);
+            char buf[16] = {0};
+            ULONG got = 0;
+            IStream_Read(dst, buf, 12, &got);
+            CHECK(got == 12 && memcmp(buf, "FallbackCopy", 12) == 0, "M6 copied=%s", buf);
+            IStream_Release(dst);
+        }
+    }
+
+    /* L5: TranslateURLA with near-4096 char URL */
+    typedef HRESULT (WINAPI *pTA)(LPCSTR, DWORD, LPSTR *);
+    pTA fnTA = (pTA)GetProcAddress(u, "TranslateURLA");
+    if (fnTA) {
+        char long_url[4096];
+        memcpy(long_url, "www.example.com/", 16);
+        memset(long_url + 16, 'a', 4060);
+        long_url[4076] = '\0';
+        LPSTR out = NULL;
+        HRESULT hr = fnTA(long_url, TRANSLATEURL_FL_GUESS_PROTOCOL, &out);
+        CHECK(hr == S_OK && out != NULL && strncmp(out, "http://www.example.com/", 23) == 0 && strlen(out) == 4076 + 7,
+              "L5 TranslateURLA near-4096 hr=0x%lx len=%u", (unsigned long)hr, out ? (unsigned)strlen(out) : 0u);
+        if (out) LocalFree(out);
+    }
+
+    FreeLibrary(u);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_shlwapi();
     test_shcore();
     test_url_dll();
+    test_review_regressions();
     CoUninitialize();
     if (fails) {
         printf("P3_SHELL_443 FAILED (%d failures)\n", fails);

@@ -156,7 +156,7 @@ static WINAPI HRESULT tt_TranslateURLA(const char *pcszURL, DWORD dwInFlags, cha
     if (dwInFlags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_) apply_flags |= URL_APPLY_DEFAULT_;
     if (!apply_flags) return S_FALSE;
 
-    char out_buf[4096] = {};
+    char out_buf[4160] = {};
     DWORD cch = sizeof(out_buf);
     auto uas = URL_API("shlwapi", UrlApplySchemeA, HRESULT, const char *, char *, DWORD *, DWORD);
     if (!uas) return E_FAIL;
@@ -165,7 +165,9 @@ static WINAPI HRESULT tt_TranslateURLA(const char *pcszURL, DWORD dwInFlags, cha
     if (hr < 0) return hr;
 
     size_t len = strlen(out_buf);
-    char *copy = (char *)URL_API("kernel32", LocalAlloc, void *, UINT, size_t)(0 /* LMEM_FIXED */, len + 1);
+    auto la = URL_API("kernel32", LocalAlloc, void *, UINT, size_t);
+    if (!la) return E_FAIL;
+    char *copy = (char *)la(0 /* LMEM_FIXED */, len + 1);
     if (!copy) return E_OUTOFMEMORY;
     memcpy(copy, out_buf, len + 1);
     *ppszTranslatedURL = copy;
@@ -184,8 +186,8 @@ static WINAPI HRESULT tt_TranslateURLW(const WCHAR *pcszURL, DWORD dwInFlags, WC
     if (dwInFlags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_) apply_flags |= URL_APPLY_DEFAULT_;
     if (!apply_flags) return S_FALSE;
 
-    WCHAR out_buf[4096] = {};
-    DWORD cch = 4096;
+    WCHAR out_buf[4160] = {};
+    DWORD cch = 4160;
     auto uas = URL_API("shlwapi", UrlApplySchemeW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
     if (!uas) return E_FAIL;
     HRESULT hr = uas(url.c_str(), out_buf, &cch, apply_flags);
@@ -193,7 +195,9 @@ static WINAPI HRESULT tt_TranslateURLW(const WCHAR *pcszURL, DWORD dwInFlags, WC
     if (hr < 0) return hr;
 
     size_t len = tt_wcslen(out_buf);
-    WCHAR *copy = (WCHAR *)URL_API("kernel32", LocalAlloc, void *, UINT, size_t)(0 /* LMEM_FIXED */, (len + 1) * sizeof(WCHAR));
+    auto la = URL_API("kernel32", LocalAlloc, void *, UINT, size_t);
+    if (!la) return E_FAIL;
+    WCHAR *copy = (WCHAR *)la(0 /* LMEM_FIXED */, (len + 1) * sizeof(WCHAR));
     if (!copy) return E_OUTOFMEMORY;
     memcpy(copy, out_buf, (len + 1) * sizeof(WCHAR));
     *ppszTranslatedURL = copy;

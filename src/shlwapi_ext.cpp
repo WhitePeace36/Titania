@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -137,6 +138,40 @@ wstr wlower(const wstr &s)
     return r;
 }
 
+wstr expand_env_w(const wstr &in)
+{
+    if (in.empty()) return in;
+    DWORD need = K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(in.c_str(), nullptr, 0);
+    if (!need || need > 32768u) return in;
+    std::vector<WCHAR> out(need, 0);
+    DWORD got = K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(in.c_str(), out.data(), need);
+    if (!got || got > need) return in;
+    size_t len = got;
+    while (len > 0 && out[len - 1] == 0) len--;
+    return wstr(out.data(), len);
+}
+
+bool reg_query_wstr(HKEY root, const WCHAR *subkey, const WCHAR *val_name, wstr &out)
+{
+    HKEY hk = nullptr;
+    if (ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
+            root, subkey, 0, KEY_READ_, &hk) != 0)
+        return false;
+    WCHAR buf[512] = {};
+    DWORD type = 0, cb = (DWORD)(sizeof(buf) - sizeof(WCHAR));
+    LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+        hk, val_name, nullptr, &type, (BYTE *)buf, &cb);
+    ADV(RegCloseKey, LONG, HKEY)(hk);
+    if (rc != 0 || (type != REG_SZ_ && type != REG_EXPAND_SZ_)) return false;
+    size_t chars = std::min<size_t>(cb / sizeof(WCHAR), 511u);
+    buf[chars] = 0;
+    while (chars > 0 && buf[chars - 1] == 0) chars--;
+    wstr s(buf, chars);
+    if (type == REG_EXPAND_SZ_) s = expand_env_w(s);
+    out = std::move(s);
+    return true;
+}
+
 /* ------------------------------------------------------------------ MUI module loader */
 struct MlState {
     std::mutex mu;
@@ -245,16 +280,23 @@ const InverseCmapTables &inverse_cmap()
 }
 
 /* ------------------------------------------------------------------ SHCreateStreamWrapper */
-struct WrapperStream final : IStream_ {
-    std::atomic<LONG> refs{1};
+struct WrapperStreamBuf {
     std::mutex mu;
     std::vector<BYTE> data;
+};
+
+struct WrapperStream final : IStream_ {
+    std::atomic<LONG> refs{1};
+    std::shared_ptr<WrapperStreamBuf> shared;
+    std::mutex pos_mu;
     uint64_t pos = 0;
 
-    WrapperStream(const BYTE *init, DWORD len)
+    WrapperStream(const BYTE *init, DWORD len) : shared(std::make_shared<WrapperStreamBuf>())
     {
-        if (init && len) data.assign(init, init + len);
+        if (init && len) shared->data.assign(init, init + len);
     }
+    WrapperStream(std::shared_ptr<WrapperStreamBuf> buf, uint64_t start_pos)
+        : shared(std::move(buf)), pos(start_pos) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -283,11 +325,11 @@ struct WrapperStream final : IStream_ {
             *pcbRead = 0;
         }
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        std::lock_guard<std::mutex> g(mu);
-        if (pos >= data.size()) return cb ? S_FALSE : S_OK;
-        uint64_t avail = data.size() - pos;
+        std::scoped_lock lk(pos_mu, shared->mu);
+        if (pos >= shared->data.size()) return cb ? S_FALSE : S_OK;
+        uint64_t avail = shared->data.size() - pos;
         ULONG take = (ULONG)((uint64_t)cb < avail ? cb : avail);
-        if (take) memcpy(pv, data.data() + pos, take);
+        if (take) memcpy(pv, shared->data.data() + pos, take);
         pos += take;
         if (pcbRead) *pcbRead = take;
         return take < cb ? S_FALSE : S_OK;
@@ -300,12 +342,12 @@ struct WrapperStream final : IStream_ {
             *pcbWritten = 0;
         }
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        std::lock_guard<std::mutex> g(mu);
+        std::scoped_lock lk(pos_mu, shared->mu);
         uint64_t end = 0;
         if (!tt::checked_add(pos, (uint64_t)cb, &end) || end > 0x10000000ULL /* 256 MiB cap */)
             return E_OUTOFMEMORY;
-        if (end > data.size()) data.resize((size_t)end, 0);
-        if (cb) memcpy(data.data() + pos, pv, cb);
+        if (end > shared->data.size()) shared->data.resize((size_t)end, 0);
+        if (cb) memcpy(shared->data.data() + pos, pv, cb);
         pos = end;
         if (pcbWritten) *pcbWritten = cb;
         return S_OK;
@@ -315,11 +357,11 @@ struct WrapperStream final : IStream_ {
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
             return STG_E_INVALIDPOINTER_;
-        std::lock_guard<std::mutex> g(mu);
+        std::scoped_lock lk(pos_mu, shared->mu);
         int64_t base = 0;
         if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
         else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos;
-        else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (int64_t)data.size();
+        else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (int64_t)shared->data.size();
         else return STG_E_INVALIDFUNCTION_;
         int64_t target = 0;
         if (__builtin_add_overflow(base, dlibMove, &target) || target < 0)
@@ -332,8 +374,8 @@ struct WrapperStream final : IStream_ {
     HRESULT WINAPI SetSize(uint64_t libNewSize) override
     {
         if (libNewSize > 0x10000000ULL) return E_OUTOFMEMORY;
-        std::lock_guard<std::mutex> g(mu);
-        data.resize((size_t)libNewSize, 0);
+        std::lock_guard<std::mutex> g(shared->mu);
+        shared->data.resize((size_t)libNewSize, 0);
         return S_OK;
     }
 
@@ -344,12 +386,12 @@ struct WrapperStream final : IStream_ {
         if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         std::vector<BYTE> chunk;
         {
-            std::lock_guard<std::mutex> g(mu);
-            if (pos < data.size()) {
-                uint64_t avail = data.size() - pos;
+            std::scoped_lock lk(pos_mu, shared->mu);
+            if (pos < shared->data.size()) {
+                uint64_t avail = shared->data.size() - pos;
                 uint64_t take = cb < avail ? cb : avail;
                 if (take > 0x10000000ULL) take = 0x10000000ULL;
-                chunk.assign(data.data() + pos, data.data() + pos + (size_t)take);
+                chunk.assign(shared->data.data() + pos, shared->data.data() + pos + (size_t)take);
                 pos += take;
             }
         }
@@ -380,8 +422,8 @@ struct WrapperStream final : IStream_ {
         memset(pstatstg, 0, sizeof(STATSTG_));
         pstatstg->type = 2 /* STGTY_STREAM */;
         pstatstg->grfMode = STGM_READWRITE_;
-        std::lock_guard<std::mutex> g(mu);
-        pstatstg->cbSize = (uint64_t)data.size();
+        std::lock_guard<std::mutex> g(shared->mu);
+        pstatstg->cbSize = (uint64_t)shared->data.size();
         return S_OK;
     }
 
@@ -389,10 +431,8 @@ struct WrapperStream final : IStream_ {
     {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         *ppstm = nullptr;
-        std::lock_guard<std::mutex> g(mu);
-        auto *c = new WrapperStream(data.empty() ? nullptr : data.data(), (DWORD)data.size());
-        c->pos = pos;
-        *ppstm = c;
+        std::lock_guard<std::mutex> g(pos_mu);
+        *ppstm = new WrapperStream(shared, pos);
         return S_OK;
     }
 };
@@ -453,19 +493,41 @@ struct PropertyBag final : IPropertyBag_ {
         if (type == REG_DWORD_ && cb2 >= 4) {
             DWORD v = 0;
             memcpy(&v, buf.data(), 4);
-            tmp.vt = VT_UI4;
-            tmp.ulVal = v;
+            if (want == VT_I4 || want == VT_INT) {
+                out->vt = want;
+                out->lVal = (LONG)v;
+                return S_OK;
+            }
+            if (want == VT_BOOL) {
+                out->vt = VT_BOOL;
+                out->boolVal = v ? VARIANT_TRUE : VARIANT_FALSE;
+                return S_OK;
+            }
+            if (want == VT_I2 || want == VT_I1) {
+                tmp.vt = VT_I4;
+                tmp.lVal = (LONG)v;
+            } else {
+                tmp.vt = VT_UI4;
+                tmp.ulVal = v;
+            }
         } else if (type == REG_QWORD_ && cb2 >= 8) {
             ULONGLONG v = 0;
             memcpy(&v, buf.data(), 8);
+            if (want == VT_I8) {
+                out->vt = VT_I8;
+                out->llVal = (LONGLONG)v;
+                return S_OK;
+            }
             tmp.vt = VT_UI8;
             tmp.ullVal = v;
         } else if (type == REG_SZ_ || type == REG_EXPAND_SZ_) {
             size_t chars = cb2 / sizeof(WCHAR);
             const WCHAR *ws = (const WCHAR *)buf.data();
             while (chars > 0 && ws[chars - 1] == 0) chars--;
+            wstr s(ws, chars);
+            if (type == REG_EXPAND_SZ_) s = expand_env_w(s);
             tmp.vt = VT_BSTR;
-            tmp.bstrVal = tt_SysAllocStringLen(ws, (UINT)chars);
+            tmp.bstrVal = tt_SysAllocStringLen(s.c_str(), (UINT)s.size());
             if (!tmp.bstrVal) return E_OUTOFMEMORY;
         } else {
             return E_FAIL;
@@ -522,9 +584,24 @@ struct PropertyBag final : IPropertyBag_ {
                 rc = ADV(RegDeleteValueW, LONG, HKEY, const WCHAR *)(reg_key, name.c_str());
                 return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? S_OK : hr_from_win32((DWORD)rc);
             }
-            if (pVar->vt == VT_I4 || pVar->vt == VT_UI4 || pVar->vt == VT_INT || pVar->vt == VT_UINT ||
-                pVar->vt == VT_I2 || pVar->vt == VT_UI2 || pVar->vt == VT_I1 || pVar->vt == VT_UI1 ||
-                pVar->vt == VT_BOOL) {
+            if (pVar->vt == VT_BOOL) {
+                DWORD v = pVar->boolVal ? 1u : 0u;
+                rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
+                    reg_key, name.c_str(), 0, REG_DWORD_, (const BYTE *)&v, sizeof(v));
+                return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
+            }
+            if (pVar->vt == VT_I4 || pVar->vt == VT_INT || pVar->vt == VT_I2 || pVar->vt == VT_I1) {
+                VARIANT conv;
+                memset(&conv, 0, sizeof(conv));
+                HRESULT hr = tt_VariantChangeType(&conv, pVar, 0, VT_I4);
+                if (hr < 0) return hr;
+                DWORD v = (DWORD)conv.lVal;
+                tt_VariantClear(&conv);
+                rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
+                    reg_key, name.c_str(), 0, REG_DWORD_, (const BYTE *)&v, sizeof(v));
+                return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
+            }
+            if (pVar->vt == VT_UI4 || pVar->vt == VT_UINT || pVar->vt == VT_UI2 || pVar->vt == VT_UI1) {
                 VARIANT conv;
                 memset(&conv, 0, sizeof(conv));
                 HRESULT hr = tt_VariantChangeType(&conv, pVar, 0, VT_UI4);
@@ -629,6 +706,17 @@ struct SECURITY_ATTRIBUTES_ {
     BOOL bInheritHandle;
 };
 
+struct SECURITY_DESCRIPTOR_ {
+    BYTE Revision;
+    BYTE Sbz1;
+    WORD Control;
+    void *Owner;
+    void *Group;
+    void *Sacl;
+    void *Dacl;
+};
+static_assert(sizeof(SECURITY_DESCRIPTOR_) == (TT_64 ? 40 : 20));
+
 struct SYSTEM_POWER_STATUS_ {
     BYTE ACLineStatus;
     BYTE BatteryFlag;
@@ -636,14 +724,6 @@ struct SYSTEM_POWER_STATUS_ {
     BYTE SystemStatusFlag;
     DWORD BatteryLifeTime;
     DWORD BatteryFullLifeTime;
-};
-
-struct TEXTMETRICW_ {
-    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading;
-    LONG tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang;
-    LONG tmDigitizedAspectX, tmDigitizedAspectY;
-    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
-    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
 };
 
 struct SIZE_ { LONG cx, cy; };
@@ -730,11 +810,25 @@ static WINAPI DWORD tt_MLSetMLHInstance(HMODULE mod, HANDLE /*heap*/)
     return (DWORD)S_OK;
 }
 
-static WINAPI DWORD tt_MLClearMLHInstance(DWORD x)
+static WINAPI DWORD tt_MLClearMLHInstance(HMODULE mod)
 {
-    if (!x) return 0;
-    ml_record_dec((HMODULE)(uintptr_t)x);
+    if (!mod) return 0;
+    ml_record_dec(mod);
     return 0;
+}
+
+static HRESULT build_res_url_w(const wstr &wlib, HMODULE mod, DWORD flags, const wstr &wres, wstr &url_out)
+{
+    if (!mod || mod == INVALID_HANDLE_VALUE || (flags && flags != 2u))
+        return E_INVALIDARG;
+    HMODULE loaded = tt_MLLoadLibraryW(wlib.c_str(), mod, flags);
+    if (!loaded) return E_FAIL;
+    WCHAR mod_path[1024];
+    DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(loaded, mod_path, 1024);
+    tt_MLFreeLibrary(loaded);
+    if (!len || len >= 1024) return E_FAIL;
+    url_out = wstr(W_("res://")) + wstr(mod_path, len) + W_("/") + wres;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MLBuildResURLW(const WCHAR *lib_name, HMODULE mod, DWORD flags,
@@ -749,13 +843,9 @@ static WINAPI HRESULT tt_MLBuildResURLW(const WCHAR *lib_name, HMODULE mod, DWOR
     wstr wlib, wres;
     if (!read_guest_wstr(lib_name, 1024, wlib) || !read_guest_wstr(res, 1024, wres))
         return E_INVALIDARG;
-    HMODULE loaded = tt_MLLoadLibraryW(wlib.c_str(), mod, flags);
-    if (!loaded) return E_FAIL;
-    WCHAR mod_path[1024];
-    DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(loaded, mod_path, 1024);
-    tt_MLFreeLibrary(loaded);
-    if (!len || len >= 1024) return E_FAIL;
-    wstr url = wstr(W_("res://")) + wstr(mod_path, len) + W_("/") + wres;
+    wstr url;
+    HRESULT hr = build_res_url_w(wlib, mod, flags, wres, url);
+    if (hr < 0) return hr;
     if (url.size() + 1 > dest_len) return E_FAIL;
     memcpy(dest, url.c_str(), (url.size() + 1) * sizeof(WCHAR));
     return S_OK;
@@ -764,17 +854,17 @@ static WINAPI HRESULT tt_MLBuildResURLW(const WCHAR *lib_name, HMODULE mod, DWOR
 static WINAPI HRESULT tt_MLBuildResURLA(const char *lib_name, HMODULE mod, DWORD flags,
                                         const char *res, char *dest, DWORD dest_len)
 {
-    if (!lib_name || !res || !dest) return E_INVALIDARG;
-    if (!dest_len || !tt_mem_writable(dest, dest_len)) return E_INVALIDARG;
+    if (!lib_name || !mod || mod == INVALID_HANDLE_VALUE || !res || !dest || (flags && flags != 2u))
+        return E_INVALIDARG;
+    if (!dest_len) return E_FAIL;
+    if (!tt_mem_writable(dest, dest_len)) return E_INVALIDARG;
     std::string alib, ares;
     if (!read_guest_astr(lib_name, 1024, alib) || !read_guest_astr(res, 1024, ares))
         return E_INVALIDARG;
-    wstr wlib = to_w(alib.c_str());
-    wstr wres = to_w(ares.c_str());
-    std::vector<WCHAR> wdest(dest_len, 0);
-    HRESULT hr = tt_MLBuildResURLW(wlib.c_str(), mod, flags, wres.c_str(), wdest.data(), dest_len);
+    wstr url;
+    HRESULT hr = build_res_url_w(to_w(alib.c_str()), mod, flags, to_w(ares.c_str()), url);
     if (hr < 0) return hr;
-    std::string out = to_a(wdest.data());
+    std::string out = to_a(url.c_str());
     if (out.size() + 1 > dest_len) return E_FAIL;
     memcpy(dest, out.c_str(), out.size() + 1);
     return S_OK;
@@ -872,6 +962,7 @@ static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *sub
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!hKey || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!(*riid == IID_IUnknown || *riid == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
     wstr sub;
     if (subkey && !read_guest_wstr(subkey, 2048, sub)) return E_INVALIDARG;
 
@@ -905,6 +996,7 @@ static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!(*riid == IID_IUnknown || *riid == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
     wstr wbag;
     if (bag_name) {
         if (!read_guest_wstr(bag_name, 512, wbag)) return E_INVALIDARG;
@@ -914,8 +1006,9 @@ static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR
     HKEY root = (HKEY)(uintptr_t)((flags & SHGVSPB_ALLUSERS_) ? HKEY_LOCAL_MACHINE_ : HKEY_CURRENT_USER_);
     HRESULT hr = tt_SHCreatePropertyBagOnRegKey(root, path.c_str(), STGM_READWRITE_ | STGM_CREATE_, riid, ppv);
     if (hr >= 0) return hr;
-    /* Fallback to in-memory bag if registry write access was denied (e.g. HKLM) */
-    return tt_SHCreatePropertyBagOnMemory(STGM_READWRITE_, riid, ppv);
+    if (hr == E_ACCESSDENIED_)
+        return tt_SHCreatePropertyBagOnMemory(STGM_READWRITE_, riid, ppv);
+    return hr;
 }
 
 static WINAPI HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_ *pbag)
@@ -949,7 +1042,7 @@ static WINAPI HMODULE tt_SHPinDllOfCLSID(const GUID *clsid)
     if (!sfg || sfg(clsid, guid_str, 64) <= 0) return nullptr;
     wstr sub = wstr(W_("CLSID\\")) + guid_str + W_("\\InprocServer32");
     WCHAR dll_path[1024] = {};
-    DWORD type = 0, cb = sizeof(dll_path);
+    DWORD type = 0, cb = (DWORD)(sizeof(dll_path) - sizeof(WCHAR));
     HKEY hk = nullptr;
     if (ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
             (HKEY)(uintptr_t)HKEY_CLASSES_ROOT_, sub.c_str(), 0, KEY_READ_, &hk) != 0)
@@ -957,14 +1050,13 @@ static WINAPI HMODULE tt_SHPinDllOfCLSID(const GUID *clsid)
     LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
         hk, nullptr, nullptr, &type, (BYTE *)dll_path, &cb);
     ADV(RegCloseKey, LONG, HKEY)(hk);
-    if (rc != 0 || (type != REG_SZ_ && type != REG_EXPAND_SZ_) || !dll_path[0]) return nullptr;
-    WCHAR expanded[1024] = {};
-    const WCHAR *target = dll_path;
-    if (type == REG_EXPAND_SZ_) {
-        DWORD n = K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(dll_path, expanded, 1024);
-        if (n > 0 && n < 1024) target = expanded;
-    }
-    return K32(LoadLibraryW, HMODULE, const WCHAR *)(target);
+    if (rc != 0 || (type != REG_SZ_ && type != REG_EXPAND_SZ_)) return nullptr;
+    size_t chars = std::min<size_t>(cb / sizeof(WCHAR), 1023u);
+    dll_path[chars] = 0;
+    if (!dll_path[0]) return nullptr;
+    wstr target_s(dll_path);
+    if (type == REG_EXPAND_SZ_) target_s = expand_env_w(target_s);
+    return K32(LoadLibraryW, HMODULE, const WCHAR *)(target_s.c_str());
 }
 
 /* ================================================================== Template registration */
@@ -975,31 +1067,44 @@ static WINAPI HRESULT tt_SHRegisterValidateTemplate(const WCHAR *filename, DWORD
     if (dwFlags & ~SHRVT_VALID_) return E_INVALIDARG;
 
     HANDLE hf = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
-        path.c_str(), 0x80000000u /* GENERIC_READ */, 0x00000001u /* FILE_SHARE_READ */,
+        path.c_str(), 0x80000000u /* GENERIC_READ */, 0x00000007u /* FILE_SHARE_READ|WRITE|DELETE */,
         nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return hr_last_err();
 
     int64_t fsize = 0;
-    if (!K32(GetFileSizeEx, BOOL, HANDLE, int64_t *)(hf, &fsize) || fsize < 0 || fsize > 16 * 1024 * 1024) {
+    if (!K32(GetFileSizeEx, BOOL, HANDLE, int64_t *)(hf, &fsize)) {
+        HRESULT hr = hr_last_err();
         K32(CloseHandle, BOOL, HANDLE)(hf);
-        return fsize > 16 * 1024 * 1024 ? E_OUTOFMEMORY : hr_last_err();
+        return hr;
+    }
+    if (fsize < 0 || fsize > 16 * 1024 * 1024) {
+        K32(CloseHandle, BOOL, HANDLE)(hf);
+        return fsize > 16 * 1024 * 1024 ? E_OUTOFMEMORY : E_FAIL;
     }
     std::vector<BYTE> content((size_t)fsize, 0);
-    DWORD got = 0;
-    if (fsize > 0) {
+    size_t total = 0;
+    while (total < (size_t)fsize) {
+        DWORD want = (DWORD)std::min<size_t>((size_t)fsize - total, 65536u);
+        DWORD got = 0;
         if (!K32(ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *)(
-                hf, content.data(), (DWORD)fsize, &got, nullptr)) {
+                hf, content.data() + total, want, &got, nullptr)) {
             HRESULT hr = hr_last_err();
             K32(CloseHandle, BOOL, HANDLE)(hf);
             return hr;
         }
+        if (got == 0) break;
+        total += got;
     }
     K32(CloseHandle, BOOL, HANDLE)(hf);
 
-    wstr digest = hash_template_bytes(content.empty() ? nullptr : content.data(), got);
+    bool do_register = (dwFlags & (SHRVT_REGISTER_ | SHRVT_REGISTERIFEMPTY_)) != 0;
+    bool do_validate = (dwFlags & SHRVT_VALIDATE_) != 0;
+    if (!do_register && !do_validate) return E_INVALIDARG;
+
+    wstr digest = hash_template_bytes(content.empty() ? nullptr : content.data(), total);
     const WCHAR *reg_path = W_("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TemplateRegistry");
 
-    if ((dwFlags & SHRVT_VALIDATE_) && !(dwFlags & (SHRVT_REGISTER_ | SHRVT_REGISTERIFEMPTY_))) {
+    if (!do_register) {
         HKEY hk = nullptr;
         LONG rc = ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
             (HKEY)(uintptr_t)HKEY_CURRENT_USER_, reg_path, 0, KEY_READ_, &hk);
@@ -1036,7 +1141,7 @@ static WINAPI HRESULT tt_SHLoadRegUIStringW(HKEY hkey, const WCHAR *value, WCHAR
 {
     if (!hkey || !buf || !size) return E_INVALIDARG;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+    if (!tt::checked_mul((size_t)size, sizeof(WCHAR), &bytes) || bytes > 0xFFFFFFFFu || !tt_mem_writable(buf, bytes))
         return E_INVALIDARG;
     wstr val_name;
     if (value && !read_guest_wstr(value, 2048, val_name)) return E_INVALIDARG;
@@ -1045,10 +1150,14 @@ static WINAPI HRESULT tt_SHLoadRegUIStringW(HKEY hkey, const WCHAR *value, WCHAR
         hkey, value ? val_name.c_str() : nullptr, nullptr, &type, (BYTE *)buf, &cb);
     if (rc != 0) return E_FAIL;
     if (type != REG_SZ_ && type != REG_EXPAND_SZ_) return E_FAIL;
-    buf[size - 1] = 0;
+    size_t term = std::min<size_t>(cb / sizeof(WCHAR), (size_t)size - 1u);
+    buf[term] = 0;
     wstr raw(buf);
+    if (type == REG_EXPAND_SZ_) raw = expand_env_w(raw);
     auto lis = SHL_API("shlwapi", SHLoadIndirectString, HRESULT, const WCHAR *, WCHAR *, UINT, void **);
-    return lis ? lis(raw.c_str(), buf, size, nullptr) : S_OK;
+    if (lis) return lis(raw.c_str(), buf, size, nullptr);
+    put(buf, raw.c_str(), raw.size(), size);
+    return S_OK;
 }
 
 static WINAPI BOOL tt_SHAboutInfoW(WCHAR *dest, DWORD dest_len)
@@ -1057,8 +1166,14 @@ static WINAPI BOOL tt_SHAboutInfoW(WCHAR *dest, DWORD dest_len)
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)dest_len, sizeof(WCHAR), &bytes) || !tt_mem_writable(dest, bytes))
         return FALSE;
-    const WCHAR *ver = W_("11.0.19041.0~~~~");
-    put(dest, ver, slen(ver), dest_len);
+    HKEY hklm = (HKEY)(uintptr_t)HKEY_LOCAL_MACHINE_;
+    wstr ver, owner, org;
+    if (!reg_query_wstr(hklm, W_("SOFTWARE\\Microsoft\\Internet Explorer"), W_("Version"), ver) || ver.empty())
+        ver = W_("11.0.19041.0");
+    reg_query_wstr(hklm, W_("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), W_("RegisteredOwner"), owner);
+    reg_query_wstr(hklm, W_("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), W_("RegisteredOrganization"), org);
+    wstr info = ver + W_("~~") + owner + W_("~") + org + W_("~");
+    put(dest, info.c_str(), info.size(), dest_len);
     return TRUE;
 }
 
@@ -1138,7 +1253,7 @@ static WINAPI HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, 
 static WINAPI SECURITY_ATTRIBUTES_ *tt_CreateAllAccessSecurityAttributes(SECURITY_ATTRIBUTES_ *sa, void *sd, DWORD)
 {
     if (!sa || !sd) return nullptr;
-    if (!tt_mem_writable(sa, sizeof(SECURITY_ATTRIBUTES_)) || !tt_mem_writable(sd, 40)) return nullptr;
+    if (!tt_mem_writable(sa, sizeof(SECURITY_ATTRIBUTES_)) || !tt_mem_writable(sd, sizeof(SECURITY_DESCRIPTOR_))) return nullptr;
     if (!ADV(InitializeSecurityDescriptor, BOOL, void *, DWORD)(sd, 1)) return nullptr;
     if (!ADV(SetSecurityDescriptorDacl, BOOL, void *, BOOL, void *, BOOL)(sd, TRUE, nullptr, FALSE)) return nullptr;
     sa->nLength = sizeof(SECURITY_ATTRIBUTES_);
@@ -1155,6 +1270,18 @@ static WINAPI void tt_SHChangeNotifyWrap(LONG ev, UINT flags, const void *item1,
 
 static WINAPI BOOL tt_SHFlushSFCacheWrap(void) { return TRUE; }
 
+static HRESULT build_web_folder_path_w(const wstr &wf, wstr &full_out)
+{
+    WCHAR win_dir[512] = {};
+    UINT n = K32(GetWindowsDirectoryW, UINT, WCHAR *, UINT)(win_dir, 512);
+    if (!n || n >= 512) return E_FAIL;
+    full_out.assign(win_dir, n);
+    if (full_out.back() != (WCHAR)'\\') full_out.push_back((WCHAR)'\\');
+    full_out += W_("Web\\");
+    full_out += wf;
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_SHGetWebFolderFilePathW(const WCHAR *file, WCHAR *path, DWORD path_len)
 {
     if (!file || !path || !path_len) return E_INVALIDARG;
@@ -1163,13 +1290,9 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathW(const WCHAR *file, WCHAR *path,
         return E_INVALIDARG;
     wstr wf;
     if (!read_guest_wstr(file, 1024, wf) || wf.empty()) return E_INVALIDARG;
-    WCHAR win_dir[512] = {};
-    UINT n = K32(GetWindowsDirectoryW, UINT, WCHAR *, UINT)(win_dir, 512);
-    if (!n || n >= 512) return E_FAIL;
-    wstr full(win_dir, n);
-    if (full.back() != (WCHAR)'\\') full.push_back((WCHAR)'\\');
-    full += W_("Web\\");
-    full += wf;
+    wstr full;
+    HRESULT hr = build_web_folder_path_w(wf, full);
+    if (hr < 0) return hr;
     if (full.size() + 1 > path_len) return E_FAIL;
     memcpy(path, full.c_str(), (full.size() + 1) * sizeof(WCHAR));
     return S_OK;
@@ -1180,11 +1303,10 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathA(const char *file, char *path, D
     if (!file || !path || !path_len || !tt_mem_writable(path, path_len)) return E_INVALIDARG;
     std::string af;
     if (!read_guest_astr(file, 1024, af) || af.empty()) return E_INVALIDARG;
-    wstr wf = to_w(af.c_str());
-    std::vector<WCHAR> wpath(path_len, 0);
-    HRESULT hr = tt_SHGetWebFolderFilePathW(wf.c_str(), wpath.data(), path_len);
+    wstr full;
+    HRESULT hr = build_web_folder_path_w(to_w(af.c_str()), full);
     if (hr < 0) return hr;
-    std::string out = to_a(wpath.data());
+    std::string out = to_a(full.c_str());
     if (out.size() + 1 > path_len) return E_FAIL;
     memcpy(path, out.c_str(), out.size() + 1);
     return S_OK;

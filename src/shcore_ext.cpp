@@ -15,7 +15,9 @@
 #include "winrt.h"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -123,9 +125,40 @@ using namespace shcore_ext;
 #define U32(name, ret, ...) SHL_API("user32", name, ret __VA_OPT__(,) __VA_ARGS__)
 #define OLE(name, ret, ...) SHL_API("ole32", name, ret __VA_OPT__(,) __VA_ARGS__)
 
-constexpr HRESULT RO_E_CLOSED_ = (HRESULT)0x80000013;
+constexpr HRESULT RO_E_CLOSED_           = (HRESULT)0x80000013;
+constexpr HRESULT E_ACCESSDENIED_        = (HRESULT)0x80070005;
+constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001;
+constexpr HRESULT STG_E_INVALIDPOINTER_  = (HRESULT)0x80030009;
+constexpr int ASYNC_STARTED_   = 0;
 constexpr int ASYNC_COMPLETED_ = 1;
+constexpr int ASYNC_CANCELED_  = 2;
 constexpr int ASYNC_ERROR_     = 3;
+
+/* Windows SDK shlwapi.h CTF_* thread creation flags */
+constexpr DWORD CTF_INSIST_        = 0x0001u;
+constexpr DWORD CTF_THREAD_REF_    = 0x0002u;
+constexpr DWORD CTF_PROCESS_REF_   = 0x0004u;
+constexpr DWORD CTF_COINIT_STA_    = 0x0008u;
+constexpr DWORD CTF_OLEINITIALIZE_ = 0x0800u;
+constexpr DWORD CTF_COINIT_MTA_    = 0x1000u;
+
+/* Refcounted holder so COM AddRef/Release never run while holding an internal mutex */
+template <class T>
+struct ComRef {
+    T *ptr;
+    explicit ComRef(T *p) : ptr(p) {} /* adopts caller's AddRef */
+    ~ComRef() { if (ptr) ptr->Release(); }
+    ComRef(const ComRef &) = delete;
+    ComRef &operator=(const ComRef &) = delete;
+};
+
+template <class T>
+std::shared_ptr<ComRef<T>> wrap_com_addref(T *p)
+{
+    if (!p) return nullptr;
+    p->AddRef();
+    return std::make_shared<ComRef<T>>(p);
+}
 
 inline HRESULT hr_from_win32(DWORD e)
 {
@@ -199,23 +232,26 @@ struct AsyncInfoTearOff final : IAsyncInfo_ {
     HRESULT WINAPI get_Id(uint32_t *id) override
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+        if (parent->is_closed()) return RO_E_CLOSED_;
         *id = parent->id;
         return S_OK;
     }
     HRESULT WINAPI get_Status(int *st) override
     {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
+        if (parent->is_closed()) return RO_E_CLOSED_;
         *st = parent->hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_;
         return S_OK;
     }
     HRESULT WINAPI get_ErrorCode(HRESULT *ec) override
     {
         if (!ec || !tt_mem_writable(ec, sizeof(*ec))) return E_POINTER;
+        if (parent->is_closed()) return RO_E_CLOSED_;
         *ec = parent->hr;
         return S_OK;
     }
-    HRESULT WINAPI Cancel() override { return S_OK; }
-    HRESULT WINAPI Close() override { return S_OK; }
+    HRESULT WINAPI Cancel() override { return parent->is_closed() ? RO_E_CLOSED_ : S_OK; }
+    HRESULT WINAPI Close() override { parent->close_op(); return S_OK; }
 };
 
 struct CompletedBoolOp final : IAsyncOpBool_ {
@@ -224,11 +260,27 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     uint32_t id = g_async_id.fetch_add(1, std::memory_order_relaxed);
     HRESULT hr;
     BYTE result;
-    IAsyncCompletedHandler_ *completed = nullptr;
+    bool closed = false;
+    bool completed_set = false;
+    std::shared_ptr<ComRef<IAsyncCompletedHandler_>> completed;
     AsyncInfoTearOff<CompletedBoolOp> info{this};
 
     CompletedBoolOp(HRESULT h, BYTE r) : hr(h), result(r) {}
-    ~CompletedBoolOp() { if (completed) completed->Release(); }
+
+    bool is_closed()
+    {
+        std::lock_guard<std::mutex> g(mu);
+        return closed;
+    }
+    void close_op()
+    {
+        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> rel_c;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            closed = true;
+            rel_c.swap(completed);
+        }
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -255,29 +307,42 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
 
     HRESULT WINAPI put_Completed(IAsyncCompletedHandler_ *h) override
     {
-        IAsyncCompletedHandler_ *old = nullptr;
+        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
+        auto holder = wrap_com_addref(h);
         {
             std::lock_guard<std::mutex> g(mu);
-            if (completed) return (HRESULT)0x80000018 /* E_ILLEGAL_DELEGATE_ASSIGNMENT */;
-            old = completed;
-            completed = h;
-            if (completed) completed->AddRef();
+            if (closed) return RO_E_CLOSED_;
+            if (completed_set) return (HRESULT)0x80000018 /* E_ILLEGAL_DELEGATE_ASSIGNMENT */;
+            completed_set = true;
+            completed = holder;
         }
-        if (old) old->Release();
-        if (h) h->Invoke(static_cast<IAsyncOpBool_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+        if (holder) {
+            AddRef();
+            holder->ptr->Invoke(static_cast<IAsyncOpBool_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+            Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
-        std::lock_guard<std::mutex> g(mu);
-        *h = completed;
-        if (completed) completed->AddRef();
+        *h = nullptr;
+        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> holder;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (closed) return RO_E_CLOSED_;
+            holder = completed;
+        }
+        if (holder) {
+            holder->ptr->AddRef();
+            *h = holder->ptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults(BYTE *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        if (is_closed()) return RO_E_CLOSED_;
         if (hr < 0) return hr;
         *r = result;
         return S_OK;
@@ -289,17 +354,32 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     std::mutex mu;
     uint32_t id = g_async_id.fetch_add(1, std::memory_order_relaxed);
     HRESULT hr;
-    IBuffer_ *result;
-    tt::IUnknown *progress = nullptr;
-    IAsyncCompletedHandler_ *completed = nullptr;
+    bool closed = false;
+    bool completed_set = false;
+    std::shared_ptr<ComRef<IBuffer_>> result;
+    std::shared_ptr<ComRef<tt::IUnknown>> progress;
+    std::shared_ptr<ComRef<IAsyncCompletedHandler_>> completed;
     AsyncInfoTearOff<CompletedBufOp> info{this};
 
-    CompletedBufOp(HRESULT h, IBuffer_ *b) : hr(h), result(b) { if (result) result->AddRef(); }
-    ~CompletedBufOp()
+    CompletedBufOp(HRESULT h, IBuffer_ *b) : hr(h), result(wrap_com_addref(b)) {}
+
+    bool is_closed()
     {
-        if (result) result->Release();
-        if (progress) progress->Release();
-        if (completed) completed->Release();
+        std::lock_guard<std::mutex> g(mu);
+        return closed;
+    }
+    void close_op()
+    {
+        std::shared_ptr<ComRef<IBuffer_>> rel_r;
+        std::shared_ptr<ComRef<tt::IUnknown>> rel_p;
+        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> rel_c;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            closed = true;
+            rel_r.swap(result);
+            rel_p.swap(progress);
+            rel_c.swap(completed);
+        }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -327,50 +407,82 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
 
     HRESULT WINAPI put_Progress(tt::IUnknown *h) override
     {
-        tt::IUnknown *old = nullptr;
+        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
+        auto holder = wrap_com_addref(h);
+        std::shared_ptr<ComRef<tt::IUnknown>> old;
         {
             std::lock_guard<std::mutex> g(mu);
-            old = progress;
-            progress = h;
-            if (progress) progress->AddRef();
+            if (closed) return RO_E_CLOSED_;
+            old = std::move(progress);
+            progress = std::move(holder);
         }
-        if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI get_Progress(tt::IUnknown **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
-        std::lock_guard<std::mutex> g(mu);
-        *h = progress;
-        if (progress) progress->AddRef();
+        *h = nullptr;
+        std::shared_ptr<ComRef<tt::IUnknown>> holder;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (closed) return RO_E_CLOSED_;
+            holder = progress;
+        }
+        if (holder) {
+            holder->ptr->AddRef();
+            *h = holder->ptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI put_Completed(IAsyncCompletedHandler_ *h) override
     {
+        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
+        auto holder = wrap_com_addref(h);
         {
             std::lock_guard<std::mutex> g(mu);
-            if (completed) return (HRESULT)0x80000018;
-            completed = h;
-            if (completed) completed->AddRef();
+            if (closed) return RO_E_CLOSED_;
+            if (completed_set) return (HRESULT)0x80000018;
+            completed_set = true;
+            completed = holder;
         }
-        if (h) h->Invoke(static_cast<IAsyncOpProgBuf_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+        if (holder) {
+            AddRef();
+            holder->ptr->Invoke(static_cast<IAsyncOpProgBuf_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+            Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
-        std::lock_guard<std::mutex> g(mu);
-        *h = completed;
-        if (completed) completed->AddRef();
+        *h = nullptr;
+        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> holder;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (closed) return RO_E_CLOSED_;
+            holder = completed;
+        }
+        if (holder) {
+            holder->ptr->AddRef();
+            *h = holder->ptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults(IBuffer_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
-        if (hr < 0) return hr;
-        *r = result;
-        if (result) result->AddRef();
+        std::shared_ptr<ComRef<IBuffer_>> holder;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (closed) return RO_E_CLOSED_;
+            if (hr < 0) return hr;
+            holder = result;
+        }
+        if (holder) {
+            holder->ptr->AddRef();
+            *r = holder->ptr;
+        }
         return S_OK;
     }
 };
@@ -381,15 +493,29 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     uint32_t id = g_async_id.fetch_add(1, std::memory_order_relaxed);
     HRESULT hr;
     uint32_t result;
-    tt::IUnknown *progress = nullptr;
-    IAsyncCompletedHandler_ *completed = nullptr;
+    bool closed = false;
+    bool completed_set = false;
+    std::shared_ptr<ComRef<tt::IUnknown>> progress;
+    std::shared_ptr<ComRef<IAsyncCompletedHandler_>> completed;
     AsyncInfoTearOff<CompletedU32Op> info{this};
 
     CompletedU32Op(HRESULT h, uint32_t v) : hr(h), result(v) {}
-    ~CompletedU32Op()
+
+    bool is_closed()
     {
-        if (progress) progress->Release();
-        if (completed) completed->Release();
+        std::lock_guard<std::mutex> g(mu);
+        return closed;
+    }
+    void close_op()
+    {
+        std::shared_ptr<ComRef<tt::IUnknown>> rel_p;
+        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> rel_c;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            closed = true;
+            rel_p.swap(progress);
+            rel_c.swap(completed);
+        }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -417,46 +543,71 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
 
     HRESULT WINAPI put_Progress(tt::IUnknown *h) override
     {
-        tt::IUnknown *old = nullptr;
+        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
+        auto holder = wrap_com_addref(h);
+        std::shared_ptr<ComRef<tt::IUnknown>> old;
         {
             std::lock_guard<std::mutex> g(mu);
-            old = progress;
-            progress = h;
-            if (progress) progress->AddRef();
+            if (closed) return RO_E_CLOSED_;
+            old = std::move(progress);
+            progress = std::move(holder);
         }
-        if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI get_Progress(tt::IUnknown **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
-        std::lock_guard<std::mutex> g(mu);
-        *h = progress;
-        if (progress) progress->AddRef();
+        *h = nullptr;
+        std::shared_ptr<ComRef<tt::IUnknown>> holder;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (closed) return RO_E_CLOSED_;
+            holder = progress;
+        }
+        if (holder) {
+            holder->ptr->AddRef();
+            *h = holder->ptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI put_Completed(IAsyncCompletedHandler_ *h) override
     {
+        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
+        auto holder = wrap_com_addref(h);
         {
             std::lock_guard<std::mutex> g(mu);
-            if (completed) return (HRESULT)0x80000018;
-            completed = h;
-            if (completed) completed->AddRef();
+            if (closed) return RO_E_CLOSED_;
+            if (completed_set) return (HRESULT)0x80000018;
+            completed_set = true;
+            completed = holder;
         }
-        if (h) h->Invoke(static_cast<IAsyncOpProgU32_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+        if (holder) {
+            AddRef();
+            holder->ptr->Invoke(static_cast<IAsyncOpProgU32_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+            Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
-        std::lock_guard<std::mutex> g(mu);
-        *h = completed;
-        if (completed) completed->AddRef();
+        *h = nullptr;
+        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> holder;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (closed) return RO_E_CLOSED_;
+            holder = completed;
+        }
+        if (holder) {
+            holder->ptr->AddRef();
+            *h = holder->ptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults(uint32_t *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        if (is_closed()) return RO_E_CLOSED_;
         if (hr < 0) return hr;
         *r = result;
         return S_OK;
@@ -469,6 +620,7 @@ struct RandomAccessStreamObj;
 struct PositionedInputStream final : IInputStream_ {
     std::atomic<LONG> refs{1};
     IStream_ *stm;
+    std::shared_ptr<std::mutex> shared_io_mu; /* non-null only when Clone() failed and parent stream is shared */
     uint64_t pos;
     bool closed = false;
     std::mutex mu;
@@ -496,7 +648,11 @@ struct PositionedInputStream final : IInputStream_ {
         }
     } closable{this};
 
-    PositionedInputStream(IStream_ *s, uint64_t off) : stm(s), pos(off) { if (stm) stm->AddRef(); }
+    PositionedInputStream(IStream_ *s, uint64_t off, std::shared_ptr<std::mutex> io_mu)
+        : stm(s), shared_io_mu(std::move(io_mu)), pos(off)
+    {
+        if (stm) stm->AddRef();
+    }
     ~PositionedInputStream() { if (stm) stm->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -540,6 +696,10 @@ struct PositionedInputStream final : IInputStream_ {
 
         uint32_t cap = 0;
         HRESULT hr = buffer->get_Capacity(&cap);
+        if (hr >= 0 && count > cap) {
+            s->Release();
+            return E_INVALIDARG;
+        }
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
@@ -551,19 +711,31 @@ struct PositionedInputStream final : IInputStream_ {
         }
         ULONG got = 0;
         if (hr >= 0) {
-            uint32_t want = count < cap ? count : cap;
-            if (want > 0 && (!dst || !tt_mem_writable(dst, want))) {
+            if (cur_pos > (uint64_t)INT64_MAX) {
+                hr = E_INVALIDARG;
+            } else if (count > 0 && (!dst || !tt_mem_writable(dst, count))) {
                 hr = E_POINTER;
+            } else if (shared_io_mu) {
+                std::lock_guard<std::mutex> ig(*shared_io_mu);
+                uint64_t saved = 0;
+                bool have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
+                hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+                if (hr >= 0) hr = s->Read(dst, count, &got);
+                if (have_saved && saved <= (uint64_t)INT64_MAX) s->Seek((int64_t)saved, 0, nullptr);
             } else {
                 hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr);
-                if (hr >= 0) hr = s->Read(dst, want, &got);
-                if (hr >= 0) hr = buffer->put_Length(got);
+                if (hr >= 0) hr = s->Read(dst, count, &got);
             }
+            if (hr >= 0) hr = buffer->put_Length(got);
         }
         s->Release();
         if (hr >= 0) {
-            std::lock_guard<std::mutex> g(mu);
-            pos = cur_pos + got;
+            uint64_t next_pos = cur_pos;
+            if (!tt::checked_add(cur_pos, (uint64_t)got, &next_pos)) hr = E_BOUNDS;
+            else {
+                std::lock_guard<std::mutex> g(mu);
+                pos = next_pos;
+            }
         }
         *op = new CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
         return S_OK;
@@ -573,6 +745,7 @@ struct PositionedInputStream final : IInputStream_ {
 struct PositionedOutputStream final : IOutputStream_ {
     std::atomic<LONG> refs{1};
     IStream_ *stm;
+    std::shared_ptr<std::mutex> shared_io_mu;
     uint64_t pos;
     bool closed = false;
     std::mutex mu;
@@ -600,7 +773,11 @@ struct PositionedOutputStream final : IOutputStream_ {
         }
     } closable{this};
 
-    PositionedOutputStream(IStream_ *s, uint64_t off) : stm(s), pos(off) { if (stm) stm->AddRef(); }
+    PositionedOutputStream(IStream_ *s, uint64_t off, std::shared_ptr<std::mutex> io_mu)
+        : stm(s), shared_io_mu(std::move(io_mu)), pos(off)
+    {
+        if (stm) stm->AddRef();
+    }
     ~PositionedOutputStream() { if (stm) stm->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -641,8 +818,13 @@ struct PositionedOutputStream final : IOutputStream_ {
             s->AddRef();
             cur_pos = pos;
         }
-        uint32_t len = 0;
+        uint32_t len = 0, cap = 0;
         HRESULT hr = buffer->get_Length(&len);
+        if (hr >= 0) hr = buffer->get_Capacity(&cap);
+        if (hr >= 0 && len > cap) {
+            s->Release();
+            return E_INVALIDARG;
+        }
         BYTE *src = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
@@ -654,8 +836,17 @@ struct PositionedOutputStream final : IOutputStream_ {
         }
         ULONG written = 0;
         if (hr >= 0) {
-            if (len > 0 && (!src || !tt_mem_readable(src, len))) {
+            if (cur_pos > (uint64_t)INT64_MAX) {
+                hr = E_INVALIDARG;
+            } else if (len > 0 && (!src || !tt_mem_readable(src, len))) {
                 hr = E_POINTER;
+            } else if (shared_io_mu) {
+                std::lock_guard<std::mutex> ig(*shared_io_mu);
+                uint64_t saved = 0;
+                bool have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
+                hr = s->Seek((int64_t)cur_pos, 0, nullptr);
+                if (hr >= 0) hr = s->Write(src, len, &written);
+                if (have_saved && saved <= (uint64_t)INT64_MAX) s->Seek((int64_t)saved, 0, nullptr);
             } else {
                 hr = s->Seek((int64_t)cur_pos, 0, nullptr);
                 if (hr >= 0) hr = s->Write(src, len, &written);
@@ -663,8 +854,12 @@ struct PositionedOutputStream final : IOutputStream_ {
         }
         s->Release();
         if (hr >= 0) {
-            std::lock_guard<std::mutex> g(mu);
-            pos = cur_pos + written;
+            uint64_t next_pos = cur_pos;
+            if (!tt::checked_add(cur_pos, (uint64_t)written, &next_pos)) hr = E_BOUNDS;
+            else {
+                std::lock_guard<std::mutex> g(mu);
+                pos = next_pos;
+            }
         }
         *op = new CompletedU32Op(hr < 0 ? hr : S_OK, written);
         return S_OK;
@@ -691,6 +886,7 @@ struct PositionedOutputStream final : IOutputStream_ {
 struct RandomAccessStreamObj final : IRandomAccessStream_ {
     std::atomic<LONG> refs{1};
     std::mutex mu;
+    std::shared_ptr<std::mutex> io_mu = std::make_shared<std::mutex>();
     IStream_ *stm;
     bool can_read = true;
     bool can_write = true;
@@ -755,12 +951,11 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI GetUnderlyingStream(IStream_ **out) override
         {
-            if (!out) return E_POINTER;
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = nullptr;
-            std::lock_guard<std::mutex> g(p->mu);
-            if (p->closed || !p->stm) return RO_E_CLOSED_;
-            *out = p->stm;
-            p->stm->AddRef();
+            IStream_ *s = p->acquire_stream();
+            if (!s) return RO_E_CLOSED_;
+            *out = s;
             return S_OK;
         }
     } unwrap{this};
@@ -829,9 +1024,14 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     }
     HRESULT WINAPI put_Size(uint64_t value) override
     {
+        if (!can_write) return E_ACCESSDENIED_;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        HRESULT hr = s->SetSize(value);
+        HRESULT hr;
+        {
+            std::lock_guard<std::mutex> ig(*io_mu);
+            hr = s->SetSize(value);
+        }
         s->Release();
         return hr;
     }
@@ -839,9 +1039,17 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     {
         if (!stream || !tt_mem_writable(stream, sizeof(void *))) return E_POINTER;
         *stream = nullptr;
+        if (!can_read) return E_ACCESSDENIED_;
+        if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        *stream = new PositionedInputStream(s, position);
+        IStream_ *cloned = nullptr;
+        if (s->Clone(&cloned) >= 0 && cloned) {
+            *stream = new PositionedInputStream(cloned, position, nullptr);
+            cloned->Release();
+        } else {
+            *stream = new PositionedInputStream(s, position, io_mu);
+        }
         s->Release();
         return S_OK;
     }
@@ -849,9 +1057,17 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     {
         if (!stream || !tt_mem_writable(stream, sizeof(void *))) return E_POINTER;
         *stream = nullptr;
+        if (!can_write) return E_ACCESSDENIED_;
+        if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        *stream = new PositionedOutputStream(s, position);
+        IStream_ *cloned = nullptr;
+        if (s->Clone(&cloned) >= 0 && cloned) {
+            *stream = new PositionedOutputStream(cloned, position, nullptr);
+            cloned->Release();
+        } else {
+            *stream = new PositionedOutputStream(s, position, io_mu);
+        }
         s->Release();
         return S_OK;
     }
@@ -861,16 +1077,25 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
         uint64_t cur = 0;
-        HRESULT hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur);
+        HRESULT hr;
+        {
+            std::lock_guard<std::mutex> ig(*io_mu);
+            hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur);
+        }
         s->Release();
         if (hr >= 0) *value = cur;
         return hr;
     }
     HRESULT WINAPI Seek(uint64_t position) override
     {
+        if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        HRESULT hr = s->Seek((int64_t)position, 0 /* STREAM_SEEK_SET */, nullptr);
+        HRESULT hr;
+        {
+            std::lock_guard<std::mutex> ig(*io_mu);
+            hr = s->Seek((int64_t)position, 0 /* STREAM_SEEK_SET */, nullptr);
+        }
         s->Release();
         return hr;
     }
@@ -884,7 +1109,10 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         HRESULT hr = s->Clone(&cloned);
         s->Release();
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        *stream = new RandomAccessStreamObj(cloned);
+        auto *obj = new RandomAccessStreamObj(cloned);
+        obj->can_read = can_read;
+        obj->can_write = can_write;
+        *stream = obj;
         cloned->Release();
         return S_OK;
     }
@@ -910,10 +1138,15 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_INVALIDARG;
+        if (!can_read) return E_ACCESSDENIED_;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
         uint32_t cap = 0;
         HRESULT hr = buffer->get_Capacity(&cap);
+        if (hr >= 0 && count > cap) {
+            s->Release();
+            return E_INVALIDARG;
+        }
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
@@ -924,12 +1157,14 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             }
         }
         if (hr >= 0) {
-            uint32_t want = count < cap ? count : cap;
-            if (want > 0 && (!dst || !tt_mem_writable(dst, want))) {
+            if (count > 0 && (!dst || !tt_mem_writable(dst, count))) {
                 hr = E_POINTER;
             } else {
                 ULONG got = 0;
-                hr = s->Read(dst, want, &got);
+                {
+                    std::lock_guard<std::mutex> ig(*io_mu);
+                    hr = s->Read(dst, count, &got);
+                }
                 if (hr >= 0) hr = buffer->put_Length(got);
             }
         }
@@ -943,10 +1178,16 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_INVALIDARG;
+        if (!can_write) return E_ACCESSDENIED_;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        uint32_t len = 0;
+        uint32_t len = 0, cap = 0;
         HRESULT hr = buffer->get_Length(&len);
+        if (hr >= 0) hr = buffer->get_Capacity(&cap);
+        if (hr >= 0 && len > cap) {
+            s->Release();
+            return E_INVALIDARG;
+        }
         BYTE *src = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
@@ -959,7 +1200,10 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         ULONG written = 0;
         if (hr >= 0) {
             if (len > 0 && (!src || !tt_mem_readable(src, len))) hr = E_POINTER;
-            else hr = s->Write(src, len, &written);
+            else {
+                std::lock_guard<std::mutex> ig(*io_mu);
+                hr = s->Write(src, len, &written);
+            }
         }
         s->Release();
         *op = new CompletedU32Op(hr < 0 ? hr : S_OK, written);
@@ -970,11 +1214,321 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
+        if (!can_write) return E_ACCESSDENIED_;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        HRESULT hr = s->Commit(0);
+        HRESULT hr;
+        {
+            std::lock_guard<std::mutex> ig(*io_mu);
+            hr = s->Commit(0);
+        }
         s->Release();
         *op = new CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ StreamOverRandomAccessStream (for arbitrary guest RAS) */
+struct MemWinRtBuffer final : IBuffer_ {
+    std::atomic<LONG> refs{1};
+    std::vector<BYTE> data;
+    uint32_t len = 0;
+
+    struct ByteAccessTearOff final : IBufferByteAccess_ {
+        MemWinRtBuffer *p;
+        explicit ByteAccessTearOff(MemWinRtBuffer *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI Buffer(BYTE **value) override
+        {
+            if (!value || !tt_mem_writable(value, sizeof(void *))) return E_POINTER;
+            *value = p->data.empty() ? nullptr : p->data.data();
+            return S_OK;
+        }
+    } ba{this};
+
+    explicit MemWinRtBuffer(uint32_t cap) : data(cap ? cap : 1, 0) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IBuffer) {
+            AddRef(); *out = static_cast<IBuffer_ *>(this); return S_OK;
+        }
+        if (iid == IID_IBufferByteAccess) {
+            AddRef(); *out = static_cast<IBufferByteAccess_ *>(&ba); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IBuffer }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.Streams.Buffer", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    HRESULT WINAPI get_Capacity(uint32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = (uint32_t)data.size(); return S_OK; }
+    HRESULT WINAPI get_Length(uint32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = len; return S_OK; }
+    HRESULT WINAPI put_Length(uint32_t v) override { if (v > data.size()) return E_INVALIDARG; len = v; return S_OK; }
+};
+
+struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
+    std::atomic<LONG> refs{1};
+    HANDLE ev;
+    std::atomic<int> status{ASYNC_STARTED_};
+    explicit SyncCompletedWaiter(HANDLE e) : ev(e) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IAgileObject) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Invoke(void *, int st) override
+    {
+        status.store(st, std::memory_order_release);
+        if (ev) K32(SetEvent, BOOL, HANDLE)(ev);
+        return S_OK;
+    }
+};
+
+template <class OpT>
+HRESULT wait_winrt_op(OpT *op)
+{
+    void *ai_p = nullptr;
+    int st = ASYNC_COMPLETED_;
+    HRESULT err_code = S_OK;
+    if (op->QueryInterface(IID_IAsyncInfo, &ai_p) >= 0 && ai_p) {
+        auto *ai = static_cast<IAsyncInfo_ *>(ai_p);
+        ai->get_Status(&st);
+        if (st == ASYNC_STARTED_) {
+            HANDLE ev = K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr);
+            if (ev) {
+                auto *waiter = new SyncCompletedWaiter(ev);
+                if (op->put_Completed(waiter) >= 0) {
+                    K32(WaitForSingleObject, DWORD, HANDLE, DWORD)(ev, 30000u);
+                    st = waiter->status.load(std::memory_order_acquire);
+                }
+                waiter->Release();
+                K32(CloseHandle, BOOL, HANDLE)(ev);
+            }
+            ai->get_Status(&st);
+        }
+        if (st == ASYNC_ERROR_) ai->get_ErrorCode(&err_code);
+        ai->Release();
+    }
+    if (st == ASYNC_ERROR_) return err_code < 0 ? err_code : E_FAIL;
+    if (st == ASYNC_CANCELED_) return (HRESULT)0x800704C7 /* E_ABORT / ERROR_CANCELLED */;
+    return S_OK;
+}
+
+struct StreamOverRas final : IStream_ {
+    std::atomic<LONG> refs{1};
+    IRandomAccessStream_ *ras;
+
+    explicit StreamOverRas(IRandomAccessStream_ *r) : ras(r) { if (ras) ras->AddRef(); }
+    ~StreamOverRas() { if (ras) ras->Release(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IUnknown || iid == IID_ISequentialStream || iid == IID_IStream_) {
+            AddRef(); *out = static_cast<IStream_ *>(this); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead) {
+            if (!tt_mem_writable(pcbRead, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+            *pcbRead = 0;
+        }
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        if (!cb) return S_OK;
+        void *in_p = nullptr;
+        HRESULT hr = ras->QueryInterface(IID_IInputStream, &in_p);
+        if (hr < 0 || !in_p) return hr < 0 ? hr : E_NOINTERFACE;
+        auto *inp = static_cast<IInputStream_ *>(in_p);
+        ULONG total = 0;
+        while (total < cb) {
+            uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
+            auto *buf = new MemWinRtBuffer(step);
+            IAsyncOpProgBuf_ *op = nullptr;
+            hr = inp->ReadAsync(buf, step, 0, &op);
+            if (hr < 0 || !op) { buf->Release(); break; }
+            hr = wait_winrt_op(op);
+            IBuffer_ *res = nullptr;
+            if (hr >= 0) hr = op->GetResults(&res);
+            op->Release();
+            uint32_t got = 0;
+            if (hr >= 0 && res) {
+                res->get_Length(&got);
+                if (got > step) got = step;
+                if (got > 0) {
+                    void *ba_p = nullptr;
+                    BYTE *src = nullptr;
+                    if (res->QueryInterface(IID_IBufferByteAccess, &ba_p) >= 0 && ba_p) {
+                        if (static_cast<IBufferByteAccess_ *>(ba_p)->Buffer(&src) >= 0 && src && tt_mem_readable(src, got))
+                            memcpy((BYTE *)pv + total, src, got);
+                        static_cast<tt::IUnknown *>(ba_p)->Release();
+                    }
+                }
+                res->Release();
+            }
+            buf->Release();
+            if (hr < 0 || got == 0) break;
+            total += got;
+            if (got < step) break;
+        }
+        inp->Release();
+        if (pcbRead) *pcbRead = total;
+        if (hr < 0) return hr;
+        return total < cb ? S_FALSE : S_OK;
+    }
+
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten) {
+            if (!tt_mem_writable(pcbWritten, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+            *pcbWritten = 0;
+        }
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        if (!cb) return S_OK;
+        void *out_p = nullptr;
+        HRESULT hr = ras->QueryInterface(IID_IOutputStream, &out_p);
+        if (hr < 0 || !out_p) return hr < 0 ? hr : E_NOINTERFACE;
+        auto *outp = static_cast<IOutputStream_ *>(out_p);
+        ULONG total = 0;
+        while (total < cb) {
+            uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
+            auto *buf = new MemWinRtBuffer(step);
+            memcpy(buf->data.data(), (const BYTE *)pv + total, step);
+            buf->len = step;
+            IAsyncOpProgU32_ *op = nullptr;
+            hr = outp->WriteAsync(buf, &op);
+            buf->Release();
+            if (hr < 0 || !op) break;
+            hr = wait_winrt_op(op);
+            uint32_t wr = 0;
+            if (hr >= 0) hr = op->GetResults(&wr);
+            op->Release();
+            if (hr < 0) break;
+            total += wr;
+            if (wr < step) break;
+        }
+        outp->Release();
+        if (pcbWritten) *pcbWritten = total;
+        return hr < 0 ? hr : S_OK;
+    }
+
+    HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override
+    {
+        if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
+            return STG_E_INVALIDPOINTER_;
+        uint64_t base_u = 0;
+        if (dwOrigin == 0) base_u = 0;
+        else if (dwOrigin == 1) { HRESULT hr = ras->get_Position(&base_u); if (hr < 0) return hr; }
+        else if (dwOrigin == 2) { HRESULT hr = ras->get_Size(&base_u); if (hr < 0) return hr; }
+        else return STG_E_INVALIDFUNCTION_;
+        if (base_u > (uint64_t)INT64_MAX) return STG_E_INVALIDFUNCTION_;
+        int64_t target = 0;
+        if (__builtin_add_overflow((int64_t)base_u, dlibMove, &target) || target < 0)
+            return STG_E_INVALIDFUNCTION_;
+        HRESULT hr = ras->Seek((uint64_t)target);
+        if (hr >= 0 && plibNewPosition) *plibNewPosition = (uint64_t)target;
+        return hr;
+    }
+
+    HRESULT WINAPI SetSize(uint64_t libNewSize) override { return ras->put_Size(libNewSize); }
+
+    HRESULT WINAPI CopyTo(IStream_ *pstm, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
+        if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        uint64_t total_rd = 0, total_wr = 0;
+        BYTE tmp[16384];
+        HRESULT hr = S_OK;
+        while (total_rd < cb) {
+            ULONG want = (ULONG)std::min<uint64_t>(cb - total_rd, sizeof(tmp));
+            ULONG got = 0, wr = 0;
+            hr = Read(tmp, want, &got);
+            if (hr < 0 || got == 0) break;
+            total_rd += got;
+            hr = pstm->Write(tmp, got, &wr);
+            total_wr += wr;
+            if (hr < 0 || wr < got) break;
+        }
+        if (pcbRead) *pcbRead = total_rd;
+        if (pcbWritten) *pcbWritten = total_wr;
+        return hr < 0 ? hr : S_OK;
+    }
+
+    HRESULT WINAPI Commit(DWORD) override
+    {
+        void *out_p = nullptr;
+        if (ras->QueryInterface(IID_IOutputStream, &out_p) < 0 || !out_p) return S_OK;
+        auto *outp = static_cast<IOutputStream_ *>(out_p);
+        IAsyncOpBool_ *op = nullptr;
+        HRESULT hr = outp->FlushAsync(&op);
+        outp->Release();
+        if (hr >= 0 && op) {
+            hr = wait_winrt_op(op);
+            op->Release();
+        }
+        return hr;
+    }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
+        memset(st, 0, sizeof(STATSTG_));
+        st->type = 2 /* STGTY_STREAM */;
+        uint64_t sz = 0;
+        HRESULT hr = ras->get_Size(&sz);
+        if (hr < 0) return hr;
+        st->cbSize = sz;
+        BYTE cr = 1, cw = 0;
+        ras->get_CanRead(&cr);
+        ras->get_CanWrite(&cw);
+        if (cr && cw) st->grfMode = 2u /* STGM_READWRITE */;
+        else if (cw) st->grfMode = 1u /* STGM_WRITE */;
+        else st->grfMode = 0u /* STGM_READ */;
+        return S_OK;
+    }
+
+    HRESULT WINAPI Clone(IStream_ **ppstm) override
+    {
+        if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        *ppstm = nullptr;
+        IRandomAccessStream_ *cloned = nullptr;
+        HRESULT hr = ras->CloneStream(&cloned);
+        if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
+        *ppstm = new StreamOverRas(cloned);
+        cloned->Release();
         return S_OK;
     }
 };
@@ -986,6 +1540,8 @@ struct ThreadWithHandleArgs {
     void *data;
     DWORD flags;
     HANDLE ready;
+    tt::IUnknown *tref;
+    tt::IUnknown *pref;
 };
 
 static WINAPI DWORD sh_thread_with_handle_entry(void *param)
@@ -996,17 +1552,25 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
     void *data = a->data;
     DWORD flags = a->flags;
     HANDLE ready = a->ready;
+    tt::IUnknown *tref = a->tref;
+    tt::IUnknown *pref = a->pref;
     delete a;
 
+    bool ole_init = false;
     bool co_init = false;
-    if (flags & (0x0008u /* CTF_COINIT */ | 0x0080u /* CTF_COINIT_STA */ | 0x0100u /* CTF_COINIT_MTA */)) {
-        DWORD co_flags = (flags & 0x0100u) ? 0u /* COINIT_MULTITHREADED */ : 2u /* COINIT_APARTMENTTHREADED */;
+    if (flags & CTF_OLEINITIALIZE_) {
+        if (OLE(OleInitialize, HRESULT, void *)(nullptr) >= 0) ole_init = true;
+    } else if (flags & (CTF_COINIT_STA_ | CTF_COINIT_MTA_)) {
+        DWORD co_flags = (flags & CTF_COINIT_MTA_) ? 0u /* COINIT_MULTITHREADED */ : 2u /* COINIT_APARTMENTTHREADED */;
         if (OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags) >= 0) co_init = true;
     }
     if (sync) sync(data);
     if (ready) K32(SetEvent, BOOL, HANDLE)(ready);
     DWORD ret = proc ? proc(data) : 0;
-    if (co_init) OLE(CoUninitialize, void, void)();
+    if (ole_init) OLE(OleUninitialize, void, void)();
+    else if (co_init) OLE(CoUninitialize, void, void)();
+    if (tref) tref->Release();
+    if (pref) pref->Release();
     return ret;
 }
 
@@ -1137,8 +1701,12 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (!create_fn) return E_FAIL;
     HRESULT hr = create_fn(filePath, mode, 0x80 /* FILE_ATTRIBUTE_NORMAL */, FALSE, nullptr, &stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-    hr = tt_CreateRandomAccessStreamOverStream(stm, 0, riid, ppv);
+    auto *obj = new RandomAccessStreamObj(stm);
+    obj->can_read = true;
+    obj->can_write = (accessMode == 1u);
     stm->Release();
+    hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
     return hr;
 }
 
@@ -1159,12 +1727,15 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
         stm->Release();
         return hr;
     }
-    /* Verify the caller passed a real IRandomAccessStream */
+    /* Wrap any external/guest IRandomAccessStream in a real IStream adapter */
     void *ras_p = nullptr;
     HRESULT hr = ras->QueryInterface(IID_IRandomAccessStream, &ras_p);
     if (hr < 0 || !ras_p) return E_NOINTERFACE;
+    auto *adapter = new StreamOverRas(static_cast<IRandomAccessStream_ *>(ras_p));
     static_cast<tt::IUnknown *>(ras_p)->Release();
-    return E_NOINTERFACE;
+    hr = adapter->QueryInterface(*riid, ppv);
+    adapter->Release();
+    return hr;
 }
 
 /* ================================================================== Feature staging API */
@@ -1226,7 +1797,22 @@ static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
     if (!tt_mem_readable(from, sizeof(void *)) || !tt_mem_readable(to, sizeof(void *))) return E_INVALIDARG;
     uint64_t rd = 0, wr = 0;
     HRESULT hr = from->CopyTo(to, (uint64_t)cb, &rd, &wr);
-    if (hr < 0) return hr;
+    if (hr != E_NOTIMPL) return hr < 0 ? hr : S_OK;
+    /* Fallback chunked Read/Write loop for IStream implementations where CopyTo returns E_NOTIMPL */
+    BYTE buf[16384];
+    DWORD remaining = cb;
+    while (remaining > 0) {
+        ULONG want = remaining < sizeof(buf) ? remaining : (ULONG)sizeof(buf);
+        ULONG got = 0, put_n = 0;
+        hr = from->Read(buf, want, &got);
+        if (hr < 0) return hr;
+        if (got == 0) break;
+        hr = to->Write(buf, got, &put_n);
+        if (hr < 0) return hr;
+        if (put_n < got) return E_FAIL;
+        remaining -= got;
+        if (got < want) break;
+    }
     return S_OK;
 }
 
@@ -1284,14 +1870,35 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         *pHandle = nullptr;
     }
     if (!proc) return FALSE;
-    HANDLE ready = sync ? K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    auto *args = new ThreadWithHandleArgs{ proc, sync, data, flags, ready };
+    HANDLE ready = nullptr;
+    if (sync) {
+        ready = K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr);
+        if (!ready) {
+            if (!(flags & CTF_INSIST_)) return FALSE;
+            sync(data);
+            proc(data);
+            return TRUE;
+        }
+    }
+    tt::IUnknown *tref = nullptr;
+    tt::IUnknown *pref = nullptr;
+    if (flags & CTF_THREAD_REF_) {
+        auto gtr = SHL_API("shlwapi", SHGetThreadRef, HRESULT, tt::IUnknown **);
+        if (gtr) gtr(&tref);
+    }
+    if (flags & CTF_PROCESS_REF_) {
+        auto gpr = SHL_API("shcore", GetProcessReference, HRESULT, tt::IUnknown **);
+        if (gpr) gpr(&pref);
+    }
+    auto *args = new ThreadWithHandleArgs{ proc, sync, data, flags, ready, tref, pref };
     HANDLE h = K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(
         nullptr, 0, sh_thread_with_handle_entry, args, 0, nullptr);
     if (!h) {
         delete args;
         if (ready) K32(CloseHandle, BOOL, HANDLE)(ready);
-        if (!(flags & 0x0001u /* CTF_INSIST */)) return FALSE;
+        if (tref) tref->Release();
+        if (pref) pref->Release();
+        if (!(flags & CTF_INSIST_)) return FALSE;
         if (sync) sync(data);
         proc(data);
         return TRUE;
