@@ -10,6 +10,7 @@
  */
 #include "oaidl.h"
 #include <math.h>
+#include <new>
 #include <wchar.h>
 #include <wctype.h>
 
@@ -798,26 +799,214 @@ static WINAPI HRESULT tt_SafeArrayGetRecordInfo(SAFEARRAY *psa, IUnknown **ri)
 
 /* ------------------------------------------------------------------ error info, type libraries */
 
-static thread_local IUnknown *thread_error_info;
+namespace {
+TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+TT_GUID(IID_ICreateErrorInfo_, 0x22F03340, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+TT_GUID(IID_ISupportErrorInfo_, 0xDF0B3D60, 0x548F, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+
+struct ICreateErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetGUID(const GUID *rguid) = 0;
+    virtual HRESULT WINAPI SetSource(const WCHAR *szSource) = 0;
+    virtual HRESULT WINAPI SetDescription(const WCHAR *szDescription) = 0;
+    virtual HRESULT WINAPI SetHelpFile(const WCHAR *szHelpFile) = 0;
+    virtual HRESULT WINAPI SetHelpContext(DWORD dwHelpContext) = 0;
+};
+struct ISupportErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID *riid) = 0;
+};
+
+struct ErrorInfoImpl;
+struct CreateErrorInfoTearOff final : ICreateErrorInfo_ {
+    ErrorInfoImpl *outer;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetGUID(const GUID *rguid) override;
+    HRESULT WINAPI SetSource(const WCHAR *szSource) override;
+    HRESULT WINAPI SetDescription(const WCHAR *szDescription) override;
+    HRESULT WINAPI SetHelpFile(const WCHAR *szHelpFile) override;
+    HRESULT WINAPI SetHelpContext(DWORD dwHelpContext) override;
+};
+struct SupportErrorInfoTearOff final : ISupportErrorInfo_ {
+    ErrorInfoImpl *outer;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID *riid) override;
+};
+
+struct ErrorInfoImpl final : IErrorInfo {
+    LONG refs = 1;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    GUID guid = {};
+    BSTR source = NULL;
+    BSTR desc = NULL;
+    BSTR help_file = NULL;
+    DWORD help_ctx = 0;
+    CreateErrorInfoTearOff create_tear;
+    SupportErrorInfoTearOff support_tear;
+
+    ErrorInfoImpl()
+    {
+        create_tear.outer = this;
+        support_tear.outer = this;
+    }
+    ~ErrorInfoImpl()
+    {
+        tt_SysFreeString(source);
+        tt_SysFreeString(desc);
+        tt_SysFreeString(help_file);
+        pthread_mutex_destroy(&lock);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IErrorInfo_) {
+            AddRef();
+            *out = static_cast<IErrorInfo *>(this);
+            return S_OK;
+        }
+        if (iid == IID_ICreateErrorInfo_) {
+            AddRef();
+            *out = static_cast<ICreateErrorInfo_ *>(&create_tear);
+            return S_OK;
+        }
+        if (iid == IID_ISupportErrorInfo_) {
+            AddRef();
+            *out = static_cast<ISupportErrorInfo_ *>(&support_tear);
+            return S_OK;
+        }
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT set_bstr(BSTR *slot, const WCHAR *s)
+    {
+        BSTR copy = NULL;
+        if (s) {
+            copy = tt_SysAllocString(s);
+            if (!copy) return E_OUTOFMEMORY;
+        }
+        BSTR old;
+        {
+            tt::ScopedLock l(lock);
+            old = *slot;
+            *slot = copy;
+        }
+        tt_SysFreeString(old);
+        return S_OK;
+    }
+    HRESULT get_bstr(BSTR *slot, BSTR *out)
+    {
+        if (!out) return E_POINTER;
+        *out = NULL;
+        tt::ScopedLock l(lock);
+        if (!*slot) return S_OK;
+        BSTR copy = tt_SysAllocStringLen(*slot, tt_SysStringLen(*slot));
+        if (!copy) return E_OUTOFMEMORY;
+        *out = copy;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetGUID(GUID *pguid) override
+    {
+        if (!pguid) return E_POINTER;
+        tt::ScopedLock l(lock);
+        *pguid = guid;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSource(BSTR *out) override { return get_bstr(&source, out); }
+    HRESULT WINAPI GetDescription(BSTR *out) override { return get_bstr(&desc, out); }
+    HRESULT WINAPI GetHelpFile(BSTR *out) override { return get_bstr(&help_file, out); }
+    HRESULT WINAPI GetHelpContext(DWORD *out) override
+    {
+        if (!out) return E_POINTER;
+        tt::ScopedLock l(lock);
+        *out = help_ctx;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI CreateErrorInfoTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
+ULONG WINAPI CreateErrorInfoTearOff::AddRef() { return outer->AddRef(); }
+ULONG WINAPI CreateErrorInfoTearOff::Release() { return outer->Release(); }
+HRESULT WINAPI CreateErrorInfoTearOff::SetGUID(const GUID *rguid)
+{
+    if (!rguid) return E_INVALIDARG;
+    tt::ScopedLock l(outer->lock);
+    outer->guid = *rguid;
+    return S_OK;
+}
+HRESULT WINAPI CreateErrorInfoTearOff::SetSource(const WCHAR *s) { return outer->set_bstr(&outer->source, s); }
+HRESULT WINAPI CreateErrorInfoTearOff::SetDescription(const WCHAR *s) { return outer->set_bstr(&outer->desc, s); }
+HRESULT WINAPI CreateErrorInfoTearOff::SetHelpFile(const WCHAR *s) { return outer->set_bstr(&outer->help_file, s); }
+HRESULT WINAPI CreateErrorInfoTearOff::SetHelpContext(DWORD ctx)
+{
+    tt::ScopedLock l(outer->lock);
+    outer->help_ctx = ctx;
+    return S_OK;
+}
+
+HRESULT WINAPI SupportErrorInfoTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
+ULONG WINAPI SupportErrorInfoTearOff::AddRef() { return outer->AddRef(); }
+ULONG WINAPI SupportErrorInfoTearOff::Release() { return outer->Release(); }
+HRESULT WINAPI SupportErrorInfoTearOff::InterfaceSupportsErrorInfo(const GUID *riid)
+{
+    if (!riid) return E_INVALIDARG;
+    return (*riid == IID_IErrorInfo_ || *riid == IID_ICreateErrorInfo_) ? S_OK : S_FALSE;
+}
+
+struct ThreadErrorSlot {
+    IUnknown *ei = NULL;
+    ~ThreadErrorSlot()
+    {
+        if (ei) {
+            IUnknown *p = ei;
+            ei = NULL;
+            p->Release();
+        }
+    }
+};
+static thread_local ThreadErrorSlot thread_error_slot;
+} // namespace
+
 static WINAPI HRESULT tt_SetErrorInfo(ULONG reserved, IUnknown *ei)
 {
-    (void)reserved;
+    if (reserved != 0) return E_INVALIDARG;
     if (ei) ei->AddRef();
-    IUnknown *old = thread_error_info;
-    thread_error_info = ei;
+    IUnknown *old = thread_error_slot.ei;
+    thread_error_slot.ei = ei;
     if (old) old->Release();
     return S_OK;
 }
 /* ownership moves to the caller; S_FALSE when there is none */
 static WINAPI HRESULT tt_GetErrorInfo(ULONG reserved, IUnknown **out)
 {
-    (void)reserved;
     if (!out) return E_INVALIDARG;
-    *out = thread_error_info;
-    thread_error_info = NULL;
+    *out = NULL;
+    if (reserved != 0) return E_INVALIDARG;
+    *out = thread_error_slot.ei;
+    thread_error_slot.ei = NULL;
     return *out ? S_OK : S_FALSE;
 }
-static WINAPI HRESULT tt_CreateErrorInfo(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static WINAPI HRESULT tt_CreateErrorInfo(void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    ErrorInfoImpl *obj = new (std::nothrow) ErrorInfoImpl();
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(IID_ICreateErrorInfo_, out);
+    obj->Release();
+    return hr;
+}
 static WINAPI ULONG tt_OaBuildVersion(void) { return 0x000A0000 | 22000; }
 
 TT_EXPORTS("oleaut32", oleaut32,
