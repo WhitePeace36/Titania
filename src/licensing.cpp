@@ -208,9 +208,11 @@ struct SLPolicyCtxEntry {
 };
 
 struct SLEventRegEntry {
+    HSLC hSLC;
     std::u16string event_id;
     SLID app_id;
-    HANDLE hEvent;
+    HANDLE client_handle;
+    HANDLE dup_handle;
 };
 
 struct SLGenuineValue {
@@ -224,6 +226,7 @@ struct SLPluginEntry {
 };
 
 pthread_mutex_t sl_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t sl_ev_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<uintptr_t> sl_handles;
 uint32_t sl_next_id = 1;
 
@@ -274,6 +277,42 @@ SLID sl_derive_guid(uint64_t domain_seed, const void *data, size_t len)
     SLID g = {};
     memcpy(&g, raw, 16);
     return g;
+}
+
+void sl_close_handles_unlocked(const std::vector<HANDLE> &handles)
+{
+    if (handles.empty()) return;
+    /* Brief wrlock/unlock barrier ensures no concurrent SLFireEvent (holding rdlock)
+     * is still using any of these duplicated handles before CloseHandle. */
+    pthread_rwlock_wrlock(&sl_ev_rwlock);
+    pthread_rwlock_unlock(&sl_ev_rwlock);
+    typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
+    static const CloseHandle_t close_handle = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (close_handle) {
+        DWORD saved = tt_get_last_error();
+        for (HANDLE h : handles) {
+            if (h && h != INVALID_HANDLE_VALUE) close_handle(h);
+        }
+        tt_set_last_error(saved);
+    }
+}
+
+bool sl_duplicate_event_handle(HANDLE src, HANDLE *out_dup)
+{
+    typedef BOOL (WINAPI *DuplicateHandle_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+    static const DuplicateHandle_t dup_handle = (DuplicateHandle_t)tt_builtin_lookup("kernel32", "DuplicateHandle");
+    if (!dup_handle) {
+        *out_dup = src;
+        return true;
+    }
+    HANDLE self = (HANDLE)(intptr_t)-1;
+    HANDLE dup = nullptr;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = dup_handle(self, src, self, &dup, 0x0002u /* EVENT_MODIFY_STATE */, FALSE, 0);
+    tt_set_last_error(saved);
+    if (!ok || !dup) return false;
+    *out_dup = dup;
+    return true;
 }
 
 bool is_valid_event_handle(HANDLE h)
@@ -490,11 +529,23 @@ static WINAPI HRESULT tt_SLOpen(HSLC *phSLC)
 static WINAPI HRESULT tt_SLClose(HSLC hSLC)
 {
     if (!hSLC) return E_INVALIDARG;
+    std::vector<HANDLE> to_close;
     pthread_mutex_lock(&sl_lock);
     size_t erased = sl_handles.erase((uintptr_t)hSLC);
-    if (erased) sl_auth_data.erase((uintptr_t)hSLC);
+    if (erased) {
+        sl_auth_data.erase((uintptr_t)hSLC);
+        for (auto it = sl_events.begin(); it != sl_events.end(); ) {
+            if (it->hSLC == hSLC) {
+                if (it->dup_handle) to_close.push_back(it->dup_handle);
+                it = sl_events.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     pthread_mutex_unlock(&sl_lock);
     if (!erased) return E_INVALIDARG;
+    sl_close_handles_unlocked(to_close);
     TT_TRACE("slc: SLClose(%p)\n", hSLC);
     return S_OK;
 }
@@ -1349,18 +1400,33 @@ static HRESULT sl_register_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID
     if (!read_wstr(pwszEventId, ev_id)) return E_POINTER;
     if (ev_id.empty()) return E_INVALIDARG;
 
+    HANDLE dup = nullptr;
+    if (!sl_duplicate_event_handle(hEvent, &dup)) return SL_HRESULT_INVALID_HANDLE;
+
     std::u16string key = ascii_lower(ev_id);
+    std::vector<HANDLE> to_close;
+    HRESULT hr = S_OK;
     pthread_mutex_lock(&sl_lock);
-    bool exists = false;
-    for (const auto &e : sl_events) {
-        if (e.event_id == key && e.app_id == app_id && e.hEvent == hEvent) {
-            exists = true;
-            break;
+    if (hSLC && sl_handles.find((uintptr_t)hSLC) == sl_handles.end()) {
+        to_close.push_back(dup);
+        hr = E_INVALIDARG;
+    } else {
+        bool exists = false;
+        for (auto &e : sl_events) {
+            if (e.event_id == key && e.app_id == app_id && e.client_handle == hEvent && e.hSLC == hSLC) {
+                /* Replace duplicated handle in case client recycled the numeric handle value. */
+                if (e.dup_handle) to_close.push_back(e.dup_handle);
+                e.dup_handle = dup;
+                exists = true;
+                break;
+            }
         }
+        if (!exists)
+            sl_events.push_back(SLEventRegEntry{ hSLC, std::move(key), app_id, hEvent, dup });
     }
-    if (!exists) sl_events.push_back(SLEventRegEntry{ std::move(key), app_id, hEvent });
     pthread_mutex_unlock(&sl_lock);
-    return S_OK;
+    sl_close_handles_unlocked(to_close);
+    return hr;
 }
 
 static HRESULT sl_unregister_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
@@ -1375,16 +1441,20 @@ static HRESULT sl_unregister_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SL
     if (ev_id.empty()) return E_INVALIDARG;
 
     std::u16string key = ascii_lower(ev_id);
+    std::vector<HANDLE> to_close;
     bool removed = false;
     pthread_mutex_lock(&sl_lock);
     for (auto it = sl_events.begin(); it != sl_events.end(); ++it) {
-        if (it->event_id == key && it->app_id == app_id && it->hEvent == hEvent) {
+        if (it->event_id == key && it->app_id == app_id && it->client_handle == hEvent &&
+            (!hSLC || it->hSLC == hSLC || it->hSLC == nullptr)) {
+            if (it->dup_handle) to_close.push_back(it->dup_handle);
             sl_events.erase(it);
             removed = true;
             break;
         }
     }
     pthread_mutex_unlock(&sl_lock);
+    sl_close_handles_unlocked(to_close);
     return removed ? S_OK : SL_E_VALUE_NOT_FOUND;
 }
 
@@ -1421,14 +1491,18 @@ static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID 
 
     std::u16string key = ascii_lower(ev_id);
     std::vector<HANDLE> to_signal;
+
+    /* Hold sl_ev_rwlock rdlock across snapshot + SetEvent so SLUnregisterEvent/SLClose
+     * cannot CloseHandle any dup_handle while we are signaling it. Lock order:
+     * sl_ev_rwlock -> sl_lock (never reversed). */
+    pthread_rwlock_rdlock(&sl_ev_rwlock);
     pthread_mutex_lock(&sl_lock);
     for (const auto &e : sl_events) {
-        if (e.event_id == key && e.app_id == app_id)
-            to_signal.push_back(e.hEvent);
+        if (e.event_id == key && e.app_id == app_id && e.dup_handle)
+            to_signal.push_back(e.dup_handle);
     }
     pthread_mutex_unlock(&sl_lock);
 
-    /* Signal registered Win32 event handles OUTSIDE sl_lock. */
     typedef BOOL (WINAPI *SetEvent_t)(HANDLE);
     static const SetEvent_t set_event = (SetEvent_t)tt_builtin_lookup("kernel32", "SetEvent");
     if (set_event && !to_signal.empty()) {
@@ -1436,6 +1510,7 @@ static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID 
         for (HANDLE h : to_signal) set_event(h);
         tt_set_last_error(saved);
     }
+    pthread_rwlock_unlock(&sl_ev_rwlock);
     return S_OK;
 }
 

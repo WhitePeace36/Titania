@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <strings.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -145,6 +146,29 @@ constexpr cl_int CL_INVALID_OPERATION        = -59;
 constexpr cl_int CL_INVALID_PROPERTY         = -64;
 constexpr cl_int CL_PLATFORM_NOT_FOUND_KHR   = -1001;
 
+constexpr cl_platform_info CL_PLATFORM_EXTENSIONS              = 0x0904u;
+constexpr cl_platform_info CL_PLATFORM_EXTENSIONS_WITH_VERSION = 0x0907u;
+constexpr cl_device_info   CL_DEVICE_EXTENSIONS                = 0x1030u;
+constexpr cl_device_info   CL_DEVICE_EXTENSIONS_WITH_VERSION   = 0x1060u;
+
+constexpr cl_context_properties CL_CONTEXT_PLATFORM = 0x1084;
+
+constexpr cl_device_partition_property CL_DEVICE_PARTITION_EQUALLY            = 0x1086;
+constexpr cl_device_partition_property CL_DEVICE_PARTITION_BY_COUNTS          = 0x1087;
+constexpr cl_device_partition_property CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN = 0x1088;
+
+constexpr cl_device_partition_property_ext CL_DEVICE_PARTITION_EQUALLY_EXT            = 0x4050ULL;
+constexpr cl_device_partition_property_ext CL_DEVICE_PARTITION_BY_COUNTS_EXT          = 0x4051ULL;
+constexpr cl_device_partition_property_ext CL_DEVICE_PARTITION_BY_NAMES_EXT           = 0x4052ULL;
+constexpr cl_device_partition_property_ext CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN_EXT = 0x4053ULL;
+constexpr cl_device_partition_property_ext CL_PARTITION_BY_NAMES_LIST_END_EXT         = (cl_device_partition_property_ext)(-1LL);
+
+struct cl_name_version {
+    cl_uint version;
+    char    name[64];
+};
+static_assert(sizeof(cl_name_version) == 68, "cl_name_version ABI size");
+
 /* Windows callback typedefs (WINAPI / __stdcall on i386, MS x64 ABI on x86_64) */
 typedef void (WINAPI *win_cl_context_notify_fn)(const char *, const void *, size_t, void *);
 typedef void (WINAPI *win_cl_program_notify_fn)(cl_program, void *);
@@ -254,17 +278,240 @@ static bool probe_zero_term_pairs(const T *props, size_t max_pairs = 128)
     return false;
 }
 
-template <typename T>
-static bool probe_zero_term_list(const T *arr, size_t max_elems = 256)
+static bool is_unsupported_interop_ctx_prop(cl_context_properties key)
 {
-    if (!arr) return true;
-    for (size_t i = 0; i < max_elems; i++) {
-        if (!tt_mem_readable(arr + i, sizeof(T))) return false;
-        T v = 0;
-        memcpy(&v, arr + i, sizeof(T));
-        if (v == 0) return true;
+    /* Reject unbridged GL/WGL/EGL/GLX/CGL, D3D9/10/11, DXVA, VA-API, and terminate keys
+     * so Windows HGLRC/HDC/ID3D* handles never reach a Linux ICD untranslated. */
+    if (key >= 0x2008 && key <= 0x200C) return true; /* GL/EGL/GLX/WGL/CGL sharing */
+    if (key >= 0x2023 && key <= 0x2025) return true; /* DX9/DXVA sharing */
+    if (key == 0x2032) return true;                  /* CL_CONTEXT_TERMINATE_KHR */
+    if (key >= 0x4010 && key <= 0x402F) return true; /* D3D10/D3D11/NV/INTEL sharing */
+    if (key >= 0x4094 && key <= 0x4099) return true; /* VA-API sharing */
+    if (key == 0x10000000) return true;              /* APPLE CGL sharegroup */
+    return false;
+}
+
+static cl_int validate_context_properties(const cl_context_properties *props)
+{
+    if (!props) return CL_SUCCESS;
+    for (size_t i = 0; i < 128; i++) {
+        if (!tt_mem_readable(props + 2 * i, sizeof(cl_context_properties)))
+            return CL_INVALID_PROPERTY;
+        cl_context_properties key = 0;
+        memcpy(&key, props + 2 * i, sizeof(key));
+        if (key == 0) return CL_SUCCESS;
+        if (!tt_mem_readable(props + 2 * i + 1, sizeof(cl_context_properties)))
+            return CL_INVALID_PROPERTY;
+        cl_context_properties val = 0;
+        memcpy(&val, props + 2 * i + 1, sizeof(val));
+        if (is_unsupported_interop_ctx_prop(key))
+            return CL_INVALID_PROPERTY;
+        if (key == CL_CONTEXT_PLATFORM && val != 0 && !valid_cl_obj((const void *)(uintptr_t)val))
+            return CL_INVALID_PLATFORM;
+    }
+    return CL_INVALID_PROPERTY;
+}
+
+static bool is_unsupported_mem_prop(cl_properties key)
+{
+    /* External memory / Win32 / D3D11 / D3D12 / DMA-BUF / ARM / QCOM import keys */
+    if (key >= 0x2050ULL && key <= 0x206FULL) return true;
+    if (key >= 0x40A0ULL && key <= 0x40BFULL) return true;
+    return false;
+}
+
+template <typename T>
+static cl_int validate_object_properties(const T *props)
+{
+    if (!props) return CL_SUCCESS;
+    for (size_t i = 0; i < 128; i++) {
+        if (!tt_mem_readable(props + 2 * i, sizeof(T))) return CL_INVALID_PROPERTY;
+        T key = 0;
+        memcpy(&key, props + 2 * i, sizeof(key));
+        if (key == 0) return CL_SUCCESS;
+        if (!tt_mem_readable(props + 2 * i + 1, sizeof(T))) return CL_INVALID_PROPERTY;
+        uint64_t ukey = (uint64_t)key;
+        if ((ukey >= 0x2008ULL && ukey <= 0x200CULL) ||
+            is_unsupported_mem_prop(ukey) ||
+            (ukey >= 0x4010ULL && ukey <= 0x402FULL) ||
+            (ukey >= 0x4094ULL && ukey <= 0x4099ULL))
+            return CL_INVALID_PROPERTY;
+    }
+    return CL_INVALID_PROPERTY;
+}
+
+static bool probe_partition_props(const cl_device_partition_property *props, size_t max_elems = 256)
+{
+    if (!props) return false;
+    size_t i = 0;
+    while (i < max_elems) {
+        if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+        cl_device_partition_property key = 0;
+        memcpy(&key, props + i, sizeof(key));
+        i++;
+        if (key == 0) return true;
+        if (key == CL_DEVICE_PARTITION_EQUALLY || key == CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN) {
+            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+            i++;
+        } else if (key == CL_DEVICE_PARTITION_BY_COUNTS) {
+            bool found_end = false;
+            while (i < max_elems) {
+                if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+                cl_device_partition_property cnt = 0;
+                memcpy(&cnt, props + i, sizeof(cnt));
+                i++;
+                if (cnt == 0) { found_end = true; break; } /* CL_DEVICE_PARTITION_BY_COUNTS_LIST_END */
+            }
+            if (!found_end) return false;
+        } else {
+            /* Unknown property key: still require at least one following slot or terminator. */
+            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+            i++;
+        }
     }
     return false;
+}
+
+static bool probe_partition_props_ext(const cl_device_partition_property_ext *props, size_t max_elems = 256)
+{
+    if (!props) return false;
+    size_t i = 0;
+    while (i < max_elems) {
+        if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+        cl_device_partition_property_ext key = 0;
+        memcpy(&key, props + i, sizeof(key));
+        i++;
+        if (key == 0) return true; /* CL_PROPERTIES_LIST_END_EXT */
+        if (key == CL_DEVICE_PARTITION_EQUALLY_EXT || key == CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN_EXT) {
+            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+            i++;
+        } else if (key == CL_DEVICE_PARTITION_BY_COUNTS_EXT) {
+            bool found_end = false;
+            while (i < max_elems) {
+                if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+                cl_device_partition_property_ext cnt = 0;
+                memcpy(&cnt, props + i, sizeof(cnt));
+                i++;
+                if (cnt == 0) { found_end = true; break; } /* CL_PARTITION_BY_COUNTS_LIST_END_EXT */
+            }
+            if (!found_end) return false;
+        } else if (key == CL_DEVICE_PARTITION_BY_NAMES_EXT) {
+            bool found_end = false;
+            while (i < max_elems) {
+                if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+                cl_device_partition_property_ext name = 0;
+                memcpy(&name, props + i, sizeof(name));
+                i++;
+                if (name == CL_PARTITION_BY_NAMES_LIST_END_EXT) { found_end = true; break; }
+            }
+            if (!found_end) return false;
+        } else {
+            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+            i++;
+        }
+    }
+    return false;
+}
+
+/* Wine-parity blocklist of unbridged / OS-specific / raw-callback / sharing extensions. */
+static bool extension_is_supported(const char *name, size_t len)
+{
+    static const char *const unsupported[] = {
+        "cl_apple_contextloggingfunctions",
+        "cl_apple_setmemobjectdestructor",
+        "cl_arm_import_memory",
+        "cl_arm_shared_virtual_memory",
+        "cl_ext_device_fission",
+        "cl_ext_migrate_memobject",
+        "cl_img_generate_mipmap",
+        "cl_img_use_gralloc_ptr",
+        "cl_intel_accelerator",
+        "cl_intel_create_buffer_with_properties",
+        "cl_intel_d3d11_nv12_media_sharing",
+        "cl_intel_dx9_media_sharing",
+        "cl_intel_sharing_format_query",
+        "cl_intel_unified_shared_memory",
+        "cl_intel_va_api_media_sharing",
+        "cl_khr_create_command_queue",
+        "cl_khr_d3d10_sharing",
+        "cl_khr_d3d11_sharing",
+        "cl_khr_dx9_media_sharing",
+        "cl_khr_egl_event",
+        "cl_khr_egl_image",
+        "cl_khr_external_memory",
+        "cl_khr_external_memory_dma_buf",
+        "cl_khr_external_memory_opaque_fd",
+        "cl_khr_external_memory_win32",
+        "cl_khr_external_semaphore",
+        "cl_khr_external_semaphore_opaque_fd",
+        "cl_khr_external_semaphore_sync_fd",
+        "cl_khr_external_semaphore_win32",
+        "cl_khr_gl_depth_images",
+        "cl_khr_gl_event",
+        "cl_khr_gl_msaa_sharing",
+        "cl_khr_gl_sharing",
+        "cl_khr_icd",
+        "cl_khr_il_program",
+        "cl_khr_subgroups",
+        "cl_khr_terminate_context",
+        "cl_loader_layers",
+        "cl_nv_d3d10_sharing",
+        "cl_nv_d3d11_sharing",
+        "cl_nv_d3d9_sharing",
+        "cl_qcom_ext_host_ptr",
+    };
+    if (len == 0) return false;
+    for (const char *u : unsupported) {
+        if (strlen(u) == len && strncasecmp(name, u, len) == 0)
+            return false;
+    }
+    return true;
+}
+
+static cl_int filter_extension_string(const char *host_exts, size_t param_value_size,
+                                      void *param_value, size_t *param_value_size_ret)
+{
+    std::string out;
+    const char *p = host_exts;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != ' ') end++;
+        size_t len = (size_t)(end - p);
+        if (extension_is_supported(p, len)) {
+            if (!out.empty()) out.push_back(' ');
+            out.append(p, len);
+        }
+        p = end;
+    }
+    size_t need = out.size() + 1;
+    if (param_value_size_ret) memcpy(param_value_size_ret, &need, sizeof(need));
+    if (!param_value) return CL_SUCCESS;
+    if (param_value_size < need) return CL_INVALID_VALUE;
+    memcpy(param_value, out.c_str(), need);
+    return CL_SUCCESS;
+}
+
+static cl_int filter_extensions_with_version(const cl_name_version *raw, size_t count,
+                                             size_t param_value_size, void *param_value,
+                                             size_t *param_value_size_ret)
+{
+    std::vector<cl_name_version> kept;
+    kept.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        size_t nlen = strnlen(raw[i].name, sizeof(raw[i].name));
+        if (extension_is_supported(raw[i].name, nlen))
+            kept.push_back(raw[i]);
+    }
+    size_t need = 0;
+    if (__builtin_mul_overflow(kept.size(), sizeof(cl_name_version), &need))
+        return CL_OUT_OF_HOST_MEMORY;
+    if (param_value_size_ret) memcpy(param_value_size_ret, &need, sizeof(need));
+    if (!param_value) return CL_SUCCESS;
+    if (param_value_size < need) return CL_INVALID_VALUE;
+    if (need > 0) memcpy(param_value, kept.data(), need);
+    return CL_SUCCESS;
 }
 
 static bool probe_cstr(const char *s, size_t max_len = 65536)
@@ -710,8 +957,14 @@ static void attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
         /* OpenCL 3.0 destructor callback owns cleanup of cl_ctx_notify_cbs[notify_id]. */
         return;
     }
-    /* Fallback for OpenCL < 3.0 drivers: track external refcount by (ctx, notify_id). */
+    /* Fallback for OpenCL < 3.0 drivers: track external refcount by (ctx, notify_id).
+     * Note: external refcount drops to 0 when the guest releases its last handle (even if
+     * internal driver objects still hold refs), safely dropping any late reports without UAF.
+     * Erase any stale record for a reused context address before overwriting. */
     pthread_mutex_lock(&cl_cb_lock);
+    auto old_it = cl_ctx_tracks.find(ctx);
+    if (old_it != cl_ctx_tracks.end())
+        cl_ctx_notify_cbs.erase(old_it->second.notify_id);
     cl_ctx_tracks[ctx] = ContextNotifyTrack{ notify_id, 1 };
     pthread_mutex_unlock(&cl_cb_lock);
 }
@@ -831,6 +1084,30 @@ static WINAPI cl_int tt_clGetPlatformInfo(cl_platform_id platform, cl_platform_i
     cl_ensure_host();
     if (!host_clGetPlatformInfo || !valid_cl_obj(platform))
         return CL_INVALID_PLATFORM;
+    if (param_name == CL_PLATFORM_EXTENSIONS) {
+        size_t unix_size = 0;
+        cl_int r = host_clGetPlatformInfo(platform, param_name, 0, nullptr, &unix_size);
+        if (r != CL_SUCCESS) return r;
+        std::vector<char> raw(unix_size + 1, 0);
+        if (unix_size > 0) {
+            r = host_clGetPlatformInfo(platform, param_name, unix_size, raw.data(), nullptr);
+            if (r != CL_SUCCESS) return r;
+        }
+        return filter_extension_string(raw.data(), param_value_size, param_value, param_value_size_ret);
+    }
+    if (param_name == CL_PLATFORM_EXTENSIONS_WITH_VERSION) {
+        size_t unix_size = 0;
+        cl_int r = host_clGetPlatformInfo(platform, param_name, 0, nullptr, &unix_size);
+        if (r != CL_SUCCESS) return r;
+        if (unix_size % sizeof(cl_name_version) != 0) return CL_INVALID_VALUE;
+        size_t count = unix_size / sizeof(cl_name_version);
+        std::vector<cl_name_version> raw(count);
+        if (unix_size > 0) {
+            r = host_clGetPlatformInfo(platform, param_name, unix_size, raw.data(), nullptr);
+            if (r != CL_SUCCESS) return r;
+        }
+        return filter_extensions_with_version(raw.data(), count, param_value_size, param_value, param_value_size_ret);
+    }
     size_t sz_ret = 0;
     cl_int r = host_clGetPlatformInfo(platform, param_name, param_value_size, param_value,
                                       param_value_size_ret ? &sz_ret : nullptr);
@@ -876,6 +1153,30 @@ static WINAPI cl_int tt_clGetDeviceInfo(cl_device_id device, cl_device_info para
     cl_ensure_host();
     if (!host_clGetDeviceInfo || !valid_cl_obj(device))
         return CL_INVALID_DEVICE;
+    if (param_name == CL_DEVICE_EXTENSIONS) {
+        size_t unix_size = 0;
+        cl_int r = host_clGetDeviceInfo(device, param_name, 0, nullptr, &unix_size);
+        if (r != CL_SUCCESS) return r;
+        std::vector<char> raw(unix_size + 1, 0);
+        if (unix_size > 0) {
+            r = host_clGetDeviceInfo(device, param_name, unix_size, raw.data(), nullptr);
+            if (r != CL_SUCCESS) return r;
+        }
+        return filter_extension_string(raw.data(), param_value_size, param_value, param_value_size_ret);
+    }
+    if (param_name == CL_DEVICE_EXTENSIONS_WITH_VERSION) {
+        size_t unix_size = 0;
+        cl_int r = host_clGetDeviceInfo(device, param_name, 0, nullptr, &unix_size);
+        if (r != CL_SUCCESS) return r;
+        if (unix_size % sizeof(cl_name_version) != 0) return CL_INVALID_VALUE;
+        size_t count = unix_size / sizeof(cl_name_version);
+        std::vector<cl_name_version> raw(count);
+        if (unix_size > 0) {
+            r = host_clGetDeviceInfo(device, param_name, unix_size, raw.data(), nullptr);
+            if (r != CL_SUCCESS) return r;
+        }
+        return filter_extensions_with_version(raw.data(), count, param_value_size, param_value, param_value_size_ret);
+    }
     size_t sz_ret = 0;
     cl_int r = host_clGetDeviceInfo(device, param_name, param_value_size, param_value,
                                     param_value_size_ret ? &sz_ret : nullptr);
@@ -889,7 +1190,7 @@ static WINAPI cl_int tt_clCreateSubDevices(cl_device_id in_device, const cl_devi
 {
     if (num_devices_ret && !tt_mem_writable(num_devices_ret, sizeof(cl_uint))) return CL_INVALID_VALUE;
     if (out_devices && !probe_array_write(out_devices, num_devices, sizeof(cl_device_id))) return CL_INVALID_VALUE;
-    if (!properties || !probe_zero_term_list(properties)) return CL_INVALID_VALUE;
+    if (!properties || !probe_partition_props(properties)) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clCreateSubDevices || !valid_cl_obj(in_device)) return CL_INVALID_DEVICE;
     cl_uint n = 0;
@@ -966,8 +1267,9 @@ static WINAPI cl_context tt_clCreateContext(const cl_context_properties *propert
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
-    if (!probe_zero_term_pairs(properties)) {
-        set_err_safe(errcode_ret, CL_INVALID_PROPERTY);
+    cl_int prop_err = validate_context_properties(properties);
+    if (prop_err != CL_SUCCESS) {
+        set_err_safe(errcode_ret, prop_err);
         return nullptr;
     }
     for (cl_uint i = 0; i < num_devices; i++) {
@@ -1017,8 +1319,9 @@ static WINAPI cl_context tt_clCreateContextFromType(const cl_context_properties 
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
-    if (!probe_zero_term_pairs(properties)) {
-        set_err_safe(errcode_ret, CL_INVALID_PROPERTY);
+    cl_int prop_err = validate_context_properties(properties);
+    if (prop_err != CL_SUCCESS) {
+        set_err_safe(errcode_ret, prop_err);
         return nullptr;
     }
 
@@ -1144,7 +1447,8 @@ static WINAPI cl_command_queue tt_clCreateCommandQueueWithProperties(cl_context 
                                                                      cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
+    cl_int prop_err = validate_object_properties(properties);
+    if (prop_err != CL_SUCCESS) { set_err_safe(errcode_ret, prop_err); return nullptr; }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
     if (!valid_cl_obj(device)) { set_err_safe(errcode_ret, CL_INVALID_DEVICE); return nullptr; }
@@ -1224,7 +1528,8 @@ static WINAPI cl_mem tt_clCreateBufferWithProperties(cl_context context, const c
                                                      cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
+    cl_int prop_err = validate_object_properties(properties);
+    if (prop_err != CL_SUCCESS) { set_err_safe(errcode_ret, prop_err); return nullptr; }
     if ((flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) && host_ptr && size > 0 &&
         !tt_mem_readable(host_ptr, size)) {
         set_err_safe(errcode_ret, CL_INVALID_HOST_PTR);
@@ -1281,7 +1586,8 @@ static WINAPI cl_mem tt_clCreateImageWithProperties(cl_context context, const cl
                                                     cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
+    cl_int prop_err = validate_object_properties(properties);
+    if (prop_err != CL_SUCCESS) { set_err_safe(errcode_ret, prop_err); return nullptr; }
     if (!image_format || !tt_mem_readable(image_format, sizeof(cl_image_format)) ||
         !image_desc || !tt_mem_readable(image_desc, sizeof(cl_image_desc))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
@@ -1339,7 +1645,13 @@ static WINAPI cl_mem tt_clCreatePipe(cl_context context, cl_mem_flags flags, cl_
                                      cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
+    if (properties) {
+        if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
+        cl_pipe_properties first = 0;
+        memcpy(&first, properties, sizeof(first));
+        /* Per OpenCL 2.0-3.0 spec, no pipe properties are defined; non-empty list is invalid. */
+        if (first != 0) { set_err_safe(errcode_ret, CL_INVALID_VALUE); return nullptr; }
+    }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
     if (!host_clCreatePipe) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
@@ -1466,7 +1778,8 @@ static WINAPI cl_sampler tt_clCreateSamplerWithProperties(cl_context context, co
                                                           cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
+    cl_int prop_err = validate_object_properties(properties);
+    if (prop_err != CL_SUCCESS) { set_err_safe(errcode_ret, prop_err); return nullptr; }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
     if (!host_clCreateSamplerWithProperties) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
@@ -2836,7 +3149,7 @@ static WINAPI cl_int tt_ext_clCreateSubDevicesEXT(cl_device_id in_device, const 
 {
     if (num_devices && !tt_mem_writable(num_devices, sizeof(cl_uint))) return CL_INVALID_VALUE;
     if (out_devices && !probe_array_write(out_devices, num_entries, sizeof(cl_device_id))) return CL_INVALID_VALUE;
-    if (!props || !probe_zero_term_list(props)) return CL_INVALID_VALUE;
+    if (!props || !probe_partition_props_ext(props)) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!valid_cl_obj(in_device)) return CL_INVALID_DEVICE;
     auto fn = host_clCreateSubDevicesEXT.load();
@@ -2869,15 +3182,10 @@ static WINAPI cl_int tt_ext_clGetGLContextInfoKHR(const cl_context_properties *p
                                                   size_t param_value_size, void *param_value, size_t *param_value_size_ret)
 {
     if (!probe_info_out(param_value_size, param_value, param_value_size_ret)) return CL_INVALID_VALUE;
-    if (!probe_zero_term_pairs(properties)) return CL_INVALID_PROPERTY;
-    cl_ensure_host();
-    auto fn = host_clGetGLContextInfoKHR.load();
-    if (!fn) return CL_INVALID_OPERATION;
-    size_t sz_ret = 0;
-    cl_int r = fn(properties, param_name, param_value_size, param_value,
-                  param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
-    return r;
+    cl_int prop_err = validate_context_properties(properties);
+    if (prop_err != CL_SUCCESS) return prop_err;
+    /* WGL/GL context sharing is not bridged onto Linux EGL/GLX ICDs. */
+    return CL_INVALID_PROPERTY;
 }
 
 static WINAPI cl_event tt_ext_clCreateEventFromGLsyncKHR(cl_context context, cl_GLsync sync, cl_int *errcode_ret)
@@ -2916,6 +3224,9 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
 
 namespace {
 
+/* Invariant: every entry in this allowlist is an ICD-loader-dispatched entry point
+ * (not a vendor-private non-dispatched pointer), so a single process-wide AtomicFn
+ * slot safely serves all platforms without cross-ICD misdispatch. */
 struct ExtThunkEntry {
     const char *name;
     void       *win_fn;
@@ -3033,12 +3344,15 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     const ExtThunkEntry *entry = lookup_known_ext_entry(name.c_str());
     if (!entry) return nullptr; /* Never expose raw SysV host pointers to guest PE code */
 
+    /* clIcdGetPlatformIDsKHR is always implemented by our ICD loader bridge. */
+    if (!entry->host_slot) return entry->win_fn;
+
     cl_ensure_host();
     if (!host_clGetExtensionFunctionAddressForPlatform)
         return nullptr;
     void *host_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name.c_str());
     if (!host_fn) return nullptr;
-    if (entry->host_slot) entry->bind_fn(entry->host_slot, host_fn);
+    entry->bind_fn(entry->host_slot, host_fn);
     return entry->win_fn;
 }
 

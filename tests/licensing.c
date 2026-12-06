@@ -1582,6 +1582,39 @@ static void test_slc_sppc_extended(void *bad)
         CloseHandle(hev);
     }
 
+    /* M2 regression: DuplicateHandle isolates event registry from closed/recycled guest handles,
+     * and SLClose automatically unregisters & closes duplicated handles owned by that HSLC. */
+    {
+        HSLC h_ev = NULL;
+        CHECK(pSLOpen(&h_ev) == S_OK && h_ev != NULL);
+        HANDLE hev_orig = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(hev_orig != NULL);
+        if (h_ev && hev_orig) {
+            CHECK(pRegEvent(h_ev, L"msft:sl/event/dup-recycle", &WINDOWS_APP_ID_, hev_orig) == S_OK);
+            CloseHandle(hev_orig); /* close guest handle without unregistering */
+            HANDLE hev_new = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(hev_new != NULL);
+            if (hev_new) {
+                /* Firing the event must signal the duplicated original kernel object, NOT hev_new */
+                CHECK(pFireEvent(h, L"msft:sl/event/dup-recycle", &WINDOWS_APP_ID_) == S_OK);
+                CHECK(WaitForSingleObject(hev_new, 0) == WAIT_TIMEOUT);
+                CloseHandle(hev_new);
+            }
+            /* Closing h_ev cleans up its event registrations */
+            HANDLE hev_owned = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(hev_owned != NULL);
+            if (hev_owned) {
+                CHECK(pRegEvent(h_ev, L"msft:sl/event/slclose-drop", &WINDOWS_APP_ID_, hev_owned) == S_OK);
+                CHECK(pSLClose(h_ev) == S_OK);
+                CHECK(pFireEvent(h, L"msft:sl/event/slclose-drop", &WINDOWS_APP_ID_) == S_OK);
+                CHECK(WaitForSingleObject(hev_owned, 0) == WAIT_TIMEOUT);
+                CloseHandle(hev_owned);
+            } else {
+                pSLClose(h_ev);
+            }
+        }
+    }
+
     /* 5. Offline installation ID, confirmation ID, migration blobs, store token */
     LPWSTR iid = NULL;
     CHECK(pGenIID(h, &WINDOWS_PRO_SKU_ID_, &iid) == S_OK && iid != NULL && wcslen(iid) == 63);
@@ -1852,6 +1885,22 @@ static void test_opencl(void *bad)
         CHECK(pGetPlatformInfo(plats[0], CL_PLATFORM_VENDOR_, 0, NULL, &sz) == CL_SUCCESS_ && sz > 1);
         CHECK(pGetPlatformInfo(plats[0], CL_PLATFORM_VERSION_, 0, NULL, &sz) == CL_SUCCESS_ && sz > 1);
 
+        /* M1 regression: CL_PLATFORM_EXTENSIONS filters unbridged GL/EGL/D3D/ICD extensions */
+        size_t ext_sz = 0;
+        CHECK(pGetPlatformInfo(plats[0], 0x0904u /* CL_PLATFORM_EXTENSIONS */, 0, NULL, &ext_sz) == CL_SUCCESS_ && ext_sz >= 1);
+        if (ext_sz > 1) {
+            char tiny[1] = {0};
+            CHECK(pGetPlatformInfo(plats[0], 0x0904u, sizeof(tiny), tiny, NULL) == CL_INVALID_VALUE_);
+        }
+        char exts[4096] = {0};
+        if (ext_sz <= sizeof(exts)) {
+            CHECK(pGetPlatformInfo(plats[0], 0x0904u, sizeof(exts), exts, &ext_sz) == CL_SUCCESS_);
+            CHECK(strstr(exts, "cl_khr_gl_sharing") == NULL);
+            CHECK(strstr(exts, "cl_khr_egl_image") == NULL);
+            CHECK(strstr(exts, "cl_khr_icd") == NULL);
+            CHECK(strstr(exts, "cl_khr_d3d11_sharing") == NULL);
+        }
+
         cl_uint_ ndev = 0;
         cl_int_ dr = pGetDeviceIDs(plats[0], CL_DEVICE_TYPE_ALL_, 0, NULL, &ndev);
         CHECK(dr == CL_SUCCESS_ || dr == CL_DEVICE_NOT_FOUND_);
@@ -1890,6 +1939,31 @@ static void test_opencl(void *bad)
     CHECK(pCreateContext((const cl_context_properties_ *)bad, 1, &null_dev, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
     CHECK(pCreateContextFromType(NULL, CL_DEVICE_TYPE_ALL_, NULL, &cookie, &err) == NULL && err == CL_INVALID_VALUE_);
     CHECK(pCreateContextFromType((const cl_context_properties_ *)bad, CL_DEVICE_TYPE_ALL_, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+
+    /* M1 regression: raw WGL/GL/D3D/DX9 sharing context properties & external-memory buffer properties rejected */
+    {
+        const cl_context_properties_ wgl_props[] = { 0x2008 /* CL_GL_CONTEXT_KHR */, 0x1234, 0x200B /* CL_WGL_HDC_KHR */, 0x5678, 0 };
+        const cl_context_properties_ d3d11_props[] = { 0x401D /* CL_CONTEXT_D3D11_DEVICE_KHR */, 0x1234, 0 };
+        const cl_context_properties_ dx9_props[] = { 0x2023 /* CL_CONTEXT_ADAPTER_D3D9_KHR */, 0x1234, 0 };
+        CHECK(pCreateContext(wgl_props, 1, &null_dev, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+        CHECK(pCreateContextFromType(wgl_props, CL_DEVICE_TYPE_ALL_, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+        CHECK(pCreateContextFromType(d3d11_props, CL_DEVICE_TYPE_ALL_, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+        CHECK(pCreateContextFromType(dx9_props, CL_DEVICE_TYPE_ALL_, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+
+        cl_mem_ (WINAPI *pCreateBufProps)(cl_context_, const cl_ulong_ *, cl_bitfield_, size_t, void *, cl_int_ *) =
+            (void *)GetProcAddress(hcl, "clCreateBufferWithProperties");
+        cl_mem_ (WINAPI *pCreatePipe)(cl_context_, cl_bitfield_, cl_uint_, cl_uint_, const intptr_t *, cl_int_ *) =
+            (void *)GetProcAddress(hcl, "clCreatePipe");
+        CHECK(pCreateBufProps != NULL && pCreatePipe != NULL);
+        if (pCreateBufProps) {
+            const cl_ulong_ ext_mem_props[] = { 0x2061ULL /* CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR */, 0x44ULL, 0ULL };
+            CHECK(pCreateBufProps(NULL, ext_mem_props, 1ULL, 64, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+        }
+        if (pCreatePipe) {
+            const intptr_t bad_pipe_props[] = { 0x1234, 1, 0 };
+            CHECK(pCreatePipe(NULL, 1ULL, 16, 4, bad_pipe_props, &err) == NULL && err == CL_INVALID_VALUE_);
+        }
+    }
 
     CHECK(pCreateBuffer(NULL, 1ULL, 64, NULL, &err) == NULL && err == CL_INVALID_CONTEXT_);
     CHECK(pReleaseContext(NULL) == CL_INVALID_CONTEXT_);
