@@ -186,6 +186,16 @@ struct IUri_ : tt::IUnknown {
     virtual HRESULT WINAPI IsEqual(IUri_ *pUri, BOOL *pfEqual) = 0;
 };
 
+struct IUriPriv_ : IUri_ {
+    virtual HRESULT WINAPI GetPropertyRaw(DWORD uriProp, const WCHAR **ppwzProperty, DWORD *pcchProperty, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetPropertyLengthRaw(DWORD uriProp, DWORD *pcchProperty, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetPropertyDWORDPriv(DWORD uriProp, DWORD *pdwProperty, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetPropertiesEffect(DWORD *pdwFlags) = 0;
+    virtual HRESULT WINAPI GetDomainName(const WCHAR **ppwzDomain, DWORD *pcchDomain) = 0;
+    virtual HRESULT WINAPI GetHash(DWORD *pdwHash) = 0;
+    virtual HRESULT WINAPI GetCreateFlags(DWORD *pdwCreateFlags) = 0;
+};
+
 struct IUriBuilder_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateUriSimple(DWORD dwAllowEncodingPropertyMask, ULONG_PTR dwReserved, IUri_ **ppIUri) = 0;
     virtual HRESULT WINAPI CreateUri(DWORD dwCreateFlags, DWORD dwAllowEncodingPropertyMask, ULONG_PTR dwReserved, IUri_ **ppIUri) = 0;
@@ -336,6 +346,7 @@ TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 TT_GUID(IID_IMoniker_, 0x0000000F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IStream_, 0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IUri_, 0xA39EE748, 0x6A27, 0x4817, 0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90);
+TT_GUID(IID_IUriPriv_, 0x50295B0C, 0x6B79, 0x4935, 0xAE, 0xD8, 0x05, 0xD8, 0x0E, 0xC8, 0x6A, 0x60);
 TT_GUID(IID_IUriBuilder_, 0x4221B2E1, 0x8955, 0x46C0, 0xBD, 0x5B, 0xDE, 0x98, 0x97, 0x56, 0x5D, 0xE7);
 TT_GUID(IID_IUriContainer_, 0xA158A630, 0xED6F, 0x45FB, 0xB9, 0x87, 0xF6, 0x86, 0x76, 0xF5, 0x77, 0x52);
 TT_GUID(IID_IBinding_, 0x79EAC9C0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -373,6 +384,7 @@ constexpr HRESULT STG_E_READFAULT_ = (HRESULT)0x8003001E;
 constexpr HRESULT INET_E_INVALID_URL_ = (HRESULT)0x800C0002;
 constexpr HRESULT INET_E_CANNOT_CONNECT_ = (HRESULT)0x800C0004;
 constexpr HRESULT INET_E_RESOURCE_NOT_FOUND_ = (HRESULT)0x800C0005;
+constexpr HRESULT INET_E_DOWNLOAD_FAILURE_ = (HRESULT)0x800C0008;
 constexpr HRESULT INET_E_UNKNOWN_PROTOCOL_ = (HRESULT)0x800C000D;
 constexpr HRESULT INET_E_DEFAULT_ACTION_ = (HRESULT)0x800C0011;
 constexpr HRESULT INET_E_QUERYOPTION_UNKNOWN_ = (HRESULT)0x800C0013;
@@ -1551,25 +1563,33 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
     return S_OK;
 }
 
-class UriObj final : public tt::Com<UriObj, IUri_> {
+class UriObj final : public tt::Com<UriObj, IUriPriv_> {
     ParsedUri u_;
+    std::u16string display_no_frag_;
 
     std::u16string get_str_val(DWORD prop, DWORD dwFlags) const
     {
-        if (prop == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) && u_.has(Uri_PROPERTY_FRAGMENT_)) {
-            const auto &d = u_.str[Uri_PROPERTY_DISPLAY_URI_];
-            const auto &f = u_.str[Uri_PROPERTY_FRAGMENT_];
-            if (d.size() >= f.size() && d.compare(d.size() - f.size(), f.size(), f) == 0)
-                return d.substr(0, d.size() - f.size());
-        }
+        if (prop == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) && u_.has(Uri_PROPERTY_FRAGMENT_))
+            return display_no_frag_;
         return u_.str[prop];
     }
 
 public:
-    explicit UriObj(ParsedUri u) : u_(std::move(u)) {}
+    explicit UriObj(ParsedUri u) : u_(std::move(u))
+    {
+        if (u_.has(Uri_PROPERTY_DISPLAY_URI_)) {
+            const auto &d = u_.str[Uri_PROPERTY_DISPLAY_URI_];
+            const auto &f = u_.str[Uri_PROPERTY_FRAGMENT_];
+            if (u_.has(Uri_PROPERTY_FRAGMENT_) && d.size() >= f.size() &&
+                d.compare(d.size() - f.size(), f.size(), f) == 0)
+                display_no_frag_ = d.substr(0, d.size() - f.size());
+            else
+                display_no_frag_ = d;
+        }
+    }
     const ParsedUri &parsed() const { return u_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IUri_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IUri_, &IID_IUriPriv_ }); }
 
     HRESULT WINAPI GetPropertyBSTR(DWORD uriProp, BSTR *pbstrProperty, DWORD dwFlags) override
     {
@@ -1680,6 +1700,73 @@ public:
         if (a) tt_SysFreeString(a);
         if (b) tt_SysFreeString(b);
         memcpy(pfEqual, &eq, sizeof eq);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetPropertyRaw(DWORD uriProp, const WCHAR **ppwzProperty, DWORD *pcchProperty, DWORD dwFlags) override
+    {
+        if (ppwzProperty) {
+            if (!tt_mem_writable(ppwzProperty, sizeof(const WCHAR *))) return E_POINTER;
+            *ppwzProperty = nullptr;
+        }
+        if (pcchProperty) {
+            if (!tt_mem_writable(pcchProperty, sizeof(DWORD))) return E_POINTER;
+            DWORD z = 0;
+            memcpy(pcchProperty, &z, sizeof z);
+        }
+        if (!ppwzProperty || !pcchProperty) return E_POINTER;
+        if (uriProp > Uri_PROPERTY_USER_NAME_) return E_INVALIDARG_;
+        if (uriProp != Uri_PROPERTY_DISPLAY_URI_ && dwFlags != 0) return E_INVALIDARG_;
+        if (!u_.has(uriProp)) return S_FALSE;
+        const std::u16string &s = (uriProp == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) &&
+                                   u_.has(Uri_PROPERTY_FRAGMENT_))
+                                      ? display_no_frag_
+                                      : u_.str[uriProp];
+        *ppwzProperty = (const WCHAR *)s.c_str();
+        DWORD len = (DWORD)s.size();
+        memcpy(pcchProperty, &len, sizeof len);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetPropertyLengthRaw(DWORD uriProp, DWORD *pcchProperty, DWORD dwFlags) override
+    {
+        return GetPropertyLength(uriProp, pcchProperty, dwFlags);
+    }
+
+    HRESULT WINAPI GetPropertyDWORDPriv(DWORD uriProp, DWORD *pdwProperty, DWORD dwFlags) override
+    {
+        return GetPropertyDWORD(uriProp, pdwProperty, dwFlags);
+    }
+
+    HRESULT WINAPI GetPropertiesEffect(DWORD *pdwFlags) override
+    {
+        return GetProperties(pdwFlags);
+    }
+
+    HRESULT WINAPI GetDomainName(const WCHAR **ppwzDomain, DWORD *pcchDomain) override
+    {
+        return GetPropertyRaw(Uri_PROPERTY_DOMAIN_, ppwzDomain, pcchDomain, 0);
+    }
+
+    HRESULT WINAPI GetHash(DWORD *pdwHash) override
+    {
+        if (!pdwHash || !tt_mem_writable(pdwHash, sizeof(DWORD))) return E_POINTER;
+        const std::u16string &s = u_.has(Uri_PROPERTY_ABSOLUTE_URI_) ? u_.str[Uri_PROPERTY_ABSOLUTE_URI_]
+                                                                     : u_.str[Uri_PROPERTY_DISPLAY_URI_];
+        DWORD h = 2166136261u;
+        for (char16_t c : s) {
+            h ^= (DWORD)c;
+            h *= 16777619u;
+        }
+        memcpy(pdwHash, &h, sizeof h);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetCreateFlags(DWORD *pdwCreateFlags) override
+    {
+        if (!pdwCreateFlags || !tt_mem_writable(pdwCreateFlags, sizeof(DWORD))) return E_POINTER;
+        DWORD f = u_.flags;
+        memcpy(pdwCreateFlags, &f, sizeof f);
         return S_OK;
     }
 };
@@ -3186,6 +3273,174 @@ public:
                 bsc->Release();
             }
 
+            *ppvObj = stm;
+            return S_OK;
+        }
+        if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
+            u->Release();
+            auto iopen = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
+            auto iopenurl = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
+            auto hquery = api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoW");
+            auto iread = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
+            auto iclose = api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
+            auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
+            auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+            auto gu = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+            auto gf = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
+            auto csh = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_um **)>("ole32", "CreateStreamOnHGlobal");
+            if (!iopen || !iopenurl || !iread || !iclose || !ga || !gl || !gu || !gf || !csh)
+                return INET_E_CANNOT_CONNECT_;
+
+            IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
+            SimpleBinding *bind = nullptr;
+            if (bsc) {
+                bind = new SimpleBinding();
+                HRESULT sh = bsc->OnStartBinding(0, bind);
+                if (FAILED(sh) || bind->is_aborted()) {
+                    HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
+                    bsc->OnStopBinding(err, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                    return err;
+                }
+                bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
+                if (bind->is_aborted()) {
+                    bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                    return (HRESULT)0x80004004;
+                }
+            }
+
+            static const char16_t ua[] = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
+            HANDLE hInet = iopen((const WCHAR *)ua, 0 /* INTERNET_OPEN_TYPE_PRECONFIG */, nullptr, nullptr, 0);
+            if (!hInet) {
+                if (bsc) {
+                    bsc->OnStopBinding(INET_E_CANNOT_CONNECT_, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return INET_E_CANNOT_CONNECT_;
+            }
+            HANDLE hUrl = iopenurl(hInet, (const WCHAR *)url_str.c_str(), nullptr, 0,
+                                   0x80000000u /* INTERNET_FLAG_RELOAD */, 0);
+            if (!hUrl) {
+                iclose(hInet);
+                if (bsc) {
+                    bsc->OnStopBinding(INET_E_RESOURCE_NOT_FOUND_, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return INET_E_RESOURCE_NOT_FOUND_;
+            }
+
+            if (hquery) {
+                DWORD status = 0, cb = sizeof status;
+                if (hquery(hUrl, 0x20000013u /* HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER */, &status, &cb, nullptr) &&
+                    status >= 400) {
+                    iclose(hUrl);
+                    iclose(hInet);
+                    HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
+                    if (bsc) {
+                        bsc->OnStopBinding(err, nullptr);
+                        bind->Release();
+                        bsc->Release();
+                    }
+                    return err;
+                }
+            }
+
+            constexpr size_t MAX_HTTP_BYTES = 0x4000000; /* 64 MiB */
+            std::vector<BYTE> body;
+            BYTE chunk[16384];
+            bool aborted = false;
+            bool overflow = false;
+            bool read_err = false;
+            for (;;) {
+                DWORD got = 0;
+                if (!iread(hUrl, chunk, sizeof chunk, &got)) {
+                    read_err = true;
+                    break;
+                }
+                if (got == 0) break;
+                size_t next_sz = 0;
+                if (!tt::checked_add(body.size(), (size_t)got, &next_sz) || next_sz > MAX_HTTP_BYTES) {
+                    overflow = true;
+                    break;
+                }
+                body.insert(body.end(), chunk, chunk + got);
+                if (bsc) {
+                    bsc->OnProgress((ULONG)body.size(), 0, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_str.c_str());
+                    if (bind->is_aborted()) { aborted = true; break; }
+                }
+            }
+            iclose(hUrl);
+            iclose(hInet);
+
+            if (aborted || overflow || read_err) {
+                HRESULT err = aborted ? (HRESULT)0x80004004 : (overflow ? E_OUTOFMEMORY_ : INET_E_DOWNLOAD_FAILURE_);
+                if (bsc) {
+                    bsc->OnStopBinding(err, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return err;
+            }
+
+            HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, body.empty() ? 1 : body.size());
+            if (!hMem) {
+                if (bsc) {
+                    bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return E_OUTOFMEMORY_;
+            }
+            if (!body.empty()) {
+                void *ptr = gl(hMem);
+                if (!ptr) {
+                    gf(hMem);
+                    if (bsc) {
+                        bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
+                        bind->Release();
+                        bsc->Release();
+                    }
+                    return E_OUTOFMEMORY_;
+                }
+                memcpy(ptr, body.data(), body.size());
+                gu(hMem);
+            }
+            IStream_um *stm = nullptr;
+            HRESULT hr = csh(hMem, TRUE, &stm);
+            if (FAILED(hr) || !stm) {
+                gf(hMem);
+                if (bsc) {
+                    bsc->OnStopBinding(FAILED(hr) ? hr : E_OUTOFMEMORY_, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return FAILED(hr) ? hr : E_OUTOFMEMORY_;
+            }
+            if (body.empty()) stm->SetSize(0);
+            if (bsc) {
+                bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                if (bind->is_aborted()) {
+                    bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                    stm->Release();
+                    return (HRESULT)0x80004004;
+                }
+                FORMATETC_ fe = {};
+                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+                STGMEDIUM_ stg = {};
+                stg.tymed = TYMED_ISTREAM_;
+                stg.h = stm;
+                bsc->OnDataAvailable(0x1 | 0x4 | 0x8, (DWORD)body.size(), &fe, &stg);
+                bsc->OnStopBinding(S_OK, nullptr);
+                bind->Release();
+                bsc->Release();
+            }
             *ppvObj = stm;
             return S_OK;
         }
@@ -4930,16 +5185,49 @@ static WINAPI HRESULT tt_FaultInIEFeature(HWND hWnd, uCLSSPEC_ *pClassSpec, void
     return HRESULT_MOD_NOT_FOUND_;
 }
 
-static WINAPI BOOL tt_IsLoggingEnabledA(const char *pszUrl)
+static bool read_reg_dword_um(HANDLE root, const char16_t *subkey, const char16_t *val_name, DWORD *out)
 {
-    (void)pszUrl;
-    return FALSE;
+    auto regget = api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    if (!regget) return false;
+    DWORD v = 0, cb = sizeof v;
+    LONG r = regget(root, (const WCHAR *)subkey, (const WCHAR *)val_name, 0x00000010 /* RRF_RT_REG_DWORD */, nullptr, &v, &cb);
+    if (r == 0 && cb == sizeof v) {
+        *out = v;
+        return true;
+    }
+    return false;
 }
 
 static WINAPI BOOL tt_IsLoggingEnabledW(const WCHAR *pwszUrl)
 {
-    (void)pwszUrl;
+    if (!pwszUrl) return FALSE;
+    std::u16string url;
+    if (!read_guest_wstr(pwszUrl, url) || url.empty()) return FALSE;
+
+    DWORD val = 0;
+    const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
+    const HANDLE hklm = (HANDLE)(ULONG_PTR)0x80000002u;
+    static const char16_t kInet[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    if (read_reg_dword_um(hkcu, kInet, u"UrlLogging", &val) ||
+        read_reg_dword_um(hkcu, kInet, u"EnableLogging", &val) ||
+        read_reg_dword_um(hklm, kInet, u"UrlLogging", &val) ||
+        read_reg_dword_um(hklm, kInet, u"EnableLogging", &val))
+        return val != 0 ? TRUE : FALSE;
     return FALSE;
+}
+
+static WINAPI BOOL tt_IsLoggingEnabledA(const char *pszUrl)
+{
+    if (!pszUrl) return FALSE;
+    std::string a;
+    if (!read_guest_astr(pszUrl, a) || a.empty()) return FALSE;
+    auto mb2wc = api<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    if (!mb2wc) return FALSE;
+    int need = mb2wc(0 /* CP_ACP */, 0, a.c_str(), -1, nullptr, 0);
+    if (need <= 0) return FALSE;
+    std::u16string w((size_t)need, 0);
+    if (mb2wc(0, 0, a.c_str(), -1, (WCHAR *)w.data(), need) <= 0) return FALSE;
+    return tt_IsLoggingEnabledW((const WCHAR *)w.c_str());
 }
 
 static WINAPI HRESULT tt_AsyncInstallDistributionUnit(const WCHAR *szDistUnit, const WCHAR *szTYPE, const WCHAR *szExt,
@@ -4972,8 +5260,320 @@ static WINAPI HRESULT tt_Extract(void *dest, const char *szCabName)
 
 static WINAPI BOOL tt_ShouldShowIntranetWarningSecband(DWORD dwReserved)
 {
-    (void)dwReserved;
+    DWORD val = 0;
+    const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
+    const HANDLE hklm = (HANDLE)(ULONG_PTR)0x80000002u;
+    static const char16_t kMain[] = u"Software\\Microsoft\\Internet Explorer\\Main";
+    static const char16_t kZoneMap[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap";
+    if (read_reg_dword_um(hkcu, kMain, u"WarnOnIntranet", &val) ||
+        read_reg_dword_um(hklm, kMain, u"WarnOnIntranet", &val))
+        return val != 0 ? TRUE : FALSE;
+    if (dwReserved == 0 && read_reg_dword_um(hkcu, kZoneMap, u"AutoDetect", &val))
+        return val != 0 ? TRUE : FALSE;
     return FALSE;
+}
+
+static WINAPI HRESULT tt_GetIUriPriv(IUri_ *pIUri, void **ppIUriPriv)
+{
+    if (!ppIUriPriv || !tt_mem_writable(ppIUriPriv, sizeof(void *))) return E_POINTER;
+    *ppIUriPriv = nullptr;
+    if (!pIUri) return E_INVALIDARG_;
+    return pIUri->QueryInterface(IID_IUriPriv_, ppIUriPriv);
+}
+
+/* Proxy IBindStatusCallback used by URLOpenBlockingStream / URLOpenStream / URLOpenPullStream */
+class ProxyUrlBsc final : public tt::Com<ProxyUrlBsc, IBindStatusCallback_> {
+    IBindStatusCallback_ *inner_;
+    DWORD bindf_;
+public:
+    ProxyUrlBsc(IBindStatusCallback_ *inner, DWORD bindf) : inner_(inner), bindf_(bindf)
+    {
+        if (inner_) inner_->AddRef();
+    }
+    ~ProxyUrlBsc() { if (inner_) inner_->Release(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IBindStatusCallback_ });
+    }
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override
+    {
+        return inner_ ? inner_->OnStartBinding(dwReserved, pib) : S_OK;
+    }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override
+    {
+        return inner_ ? inner_->GetPriority(pnPriority) : S_OK;
+    }
+    HRESULT WINAPI OnLowResource(DWORD reserved) override
+    {
+        return inner_ ? inner_->OnLowResource(reserved) : S_OK;
+    }
+    HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
+    {
+        return inner_ ? inner_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText) : S_OK;
+    }
+    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override
+    {
+        return inner_ ? inner_->OnStopBinding(hresult, szError) : S_OK;
+    }
+    HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
+    {
+        if (inner_) return inner_->GetBindInfo(grfBINDF, pbindinfo);
+        if (grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
+            memcpy(grfBINDF, &bindf_, sizeof bindf_);
+        }
+        if (pbindinfo && tt_mem_readable(pbindinfo, sizeof(ULONG))) {
+            ULONG sz = 0;
+            memcpy(&sz, &pbindinfo->cbSize, sizeof sz);
+            if (sz >= sizeof(ULONG) && sz <= sizeof(BINDINFO_) && tt_mem_writable(pbindinfo, sz)) {
+                memset(pbindinfo, 0, sz);
+                memcpy(&pbindinfo->cbSize, &sz, sizeof sz);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
+    {
+        return inner_ ? inner_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
+    }
+    HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
+    {
+        return inner_ ? inner_->OnObjectAvailable(riid, punk) : S_OK;
+    }
+};
+
+static bool acp_to_u16_um(const char *s, std::u16string &out)
+{
+    std::string a;
+    if (!read_guest_astr(s, a)) return false;
+    if (a.empty()) { out.clear(); return true; }
+    auto mb2wc = api<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    if (!mb2wc) return false;
+    int need = mb2wc(0 /* CP_ACP */, 0, a.c_str(), (int)a.size(), nullptr, 0);
+    if (need <= 0) return false;
+    out.resize((size_t)need);
+    if (mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need) <= 0) return false;
+    return true;
+}
+
+static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatusCallback_ *lpfnCB, IStream_um **ppStream)
+{
+    *ppStream = nullptr;
+    std::u16string url_s;
+    if (!read_guest_wstr(szURL, url_s) || url_s.empty()) return E_INVALIDARG_;
+
+    ttcom::IMoniker *mk = nullptr;
+    HRESULT hr = tt_CreateURLMonikerEx(nullptr, (const WCHAR *)url_s.c_str(), &mk, URL_MK_LEGACY_);
+    if (FAILED(hr) || !mk) return FAILED(hr) ? hr : E_FAIL_;
+
+    auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+    if (!cbc) { mk->Release(); return E_FAIL_; }
+    ttcom::IBindCtx *pbc = nullptr;
+    hr = cbc(0, &pbc);
+    if (FAILED(hr) || !pbc) { mk->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
+
+    ProxyUrlBsc *proxy = new ProxyUrlBsc(lpfnCB, bindf);
+    hr = tt_RegisterBindStatusCallback(pbc, proxy, nullptr, 0);
+    proxy->Release();
+    if (FAILED(hr)) {
+        pbc->Release();
+        mk->Release();
+        return hr;
+    }
+
+    hr = mk->BindToStorage(pbc, nullptr, IID_IStream_, (void **)ppStream);
+    pbc->Release();
+    mk->Release();
+    if (hr == (HRESULT)0x8000000A /* E_PENDING */) hr = S_OK;
+    return hr;
+}
+
+static WINAPI HRESULT tt_URLOpenBlockingStreamW(tt::IUnknown *pCaller, const WCHAR *szURL, IStream_um **ppStream,
+                                                DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    (void)pCaller; (void)dwReserved;
+    if (!ppStream || !tt_mem_writable(ppStream, sizeof(IStream_um *))) return E_INVALIDARG_;
+    *ppStream = nullptr;
+    if (!szURL) return E_INVALIDARG_;
+    return url_open_stream_impl(szURL, 0, lpfnCB, ppStream);
+}
+
+static WINAPI HRESULT tt_URLOpenBlockingStreamA(tt::IUnknown *pCaller, const char *szURL, IStream_um **ppStream,
+                                                DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    if (!ppStream || !tt_mem_writable(ppStream, sizeof(IStream_um *))) return E_INVALIDARG_;
+    *ppStream = nullptr;
+    if (!szURL) return E_INVALIDARG_;
+    std::u16string wurl;
+    if (!acp_to_u16_um(szURL, wurl)) return E_INVALIDARG_;
+    return tt_URLOpenBlockingStreamW(pCaller, (const WCHAR *)wurl.c_str(), ppStream, dwReserved, lpfnCB);
+}
+
+static WINAPI HRESULT tt_URLOpenStreamW(tt::IUnknown *pCaller, const WCHAR *szURL, DWORD dwReserved,
+                                        IBindStatusCallback_ *lpfnCB)
+{
+    (void)pCaller; (void)dwReserved;
+    if (!szURL) return E_INVALIDARG_;
+    IStream_um *stm = nullptr;
+    HRESULT hr = url_open_stream_impl(szURL, 0x1 /* BINDF_ASYNCHRONOUS */, lpfnCB, &stm);
+    if (stm) stm->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_URLOpenStreamA(tt::IUnknown *pCaller, const char *szURL, DWORD dwReserved,
+                                        IBindStatusCallback_ *lpfnCB)
+{
+    if (!szURL) return E_INVALIDARG_;
+    std::u16string wurl;
+    if (!acp_to_u16_um(szURL, wurl)) return E_INVALIDARG_;
+    return tt_URLOpenStreamW(pCaller, (const WCHAR *)wurl.c_str(), dwReserved, lpfnCB);
+}
+
+static WINAPI HRESULT tt_URLOpenPullStreamW(tt::IUnknown *pCaller, const WCHAR *szURL, DWORD dwReserved,
+                                            IBindStatusCallback_ *lpfnCB)
+{
+    (void)pCaller; (void)dwReserved;
+    if (!szURL) return E_INVALIDARG_;
+    IStream_um *stm = nullptr;
+    HRESULT hr = url_open_stream_impl(szURL, 0x1 | 0x80 /* BINDF_ASYNCHRONOUS | BINDF_PULLDATA */, lpfnCB, &stm);
+    if (stm) stm->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *szURL, const WCHAR *szFileName,
+                                            DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    (void)pCaller; (void)dwReserved;
+    if (!szURL || !szFileName) return E_INVALIDARG_;
+    std::u16string url_s, file_s;
+    if (!read_guest_wstr(szURL, url_s) || url_s.empty()) return E_INVALIDARG_;
+    if (!read_guest_wstr(szFileName, file_s) || file_s.empty()) return E_INVALIDARG_;
+
+    IStream_um *stm = nullptr;
+    HRESULT hr = url_open_stream_impl((const WCHAR *)url_s.c_str(), 0, lpfnCB, &stm);
+    if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL_;
+
+    auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    if (!cf || !wf || !ch) { stm->Release(); return E_FAIL_; }
+
+    HANDLE hFile = cf((const WCHAR *)file_s.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
+                      2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (hFile == (HANDLE)(LONG_PTR)-1) {
+        stm->Release();
+        return INET_E_CANNOT_CONNECT_;
+    }
+
+    /* Reset stream to start in case a callback read from it */
+    stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    BYTE buf[16384];
+    ULONG rd = 0;
+    HRESULT write_hr = S_OK;
+    for (;;) {
+        rd = 0;
+        HRESULT rhr = stm->Read(buf, sizeof buf, &rd);
+        if (FAILED(rhr)) { write_hr = rhr; break; }
+        if (rd == 0) break;
+        DWORD wr = 0;
+        if (!wf(hFile, buf, rd, &wr, nullptr) || wr != rd) {
+            write_hr = E_FAIL_;
+            break;
+        }
+    }
+    ch(hFile);
+    stm->Release();
+    if (FAILED(write_hr)) {
+        if (df) df((const WCHAR *)file_s.c_str());
+        return write_hr;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_URLDownloadToFileA(tt::IUnknown *pCaller, const char *szURL, const char *szFileName,
+                                            DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    if (!szURL || !szFileName) return E_INVALIDARG_;
+    std::u16string wurl, wfile;
+    if (!acp_to_u16_um(szURL, wurl) || !acp_to_u16_um(szFileName, wfile)) return E_INVALIDARG_;
+    return tt_URLDownloadToFileW(pCaller, (const WCHAR *)wurl.c_str(), (const WCHAR *)wfile.c_str(), dwReserved, lpfnCB);
+}
+
+static WINAPI HRESULT tt_URLDownloadToCacheFileW(tt::IUnknown *pCaller, const WCHAR *szURL, WCHAR *szFileName,
+                                                 DWORD cchFileName, DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    if (!szURL || !szFileName || cchFileName == 0) return E_INVALIDARG_;
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)cchFileName, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(szFileName, out_bytes))
+        return E_POINTER;
+
+    std::u16string url_s;
+    if (!read_guest_wstr(szURL, url_s) || url_s.empty()) return E_INVALIDARG_;
+
+    auto create_cache = api<BOOL (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, WCHAR *, DWORD)>("wininet", "CreateUrlCacheEntryW");
+    auto commit_cache = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, FILETIME, FILETIME, DWORD, WCHAR *, DWORD, const WCHAR *, const WCHAR *)>("wininet", "CommitUrlCacheEntryW");
+    auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+
+    /* Extract optional extension from URL path */
+    std::u16string ext;
+    size_t qpos = url_s.find_first_of(u"?#");
+    size_t endp = qpos == std::u16string::npos ? url_s.size() : qpos;
+    size_t slash = url_s.rfind('/', endp);
+    size_t bslash = url_s.rfind('\\', endp);
+    size_t sep = slash == std::u16string::npos ? bslash : (bslash == std::u16string::npos ? slash : (slash > bslash ? slash : bslash));
+    size_t dot = url_s.rfind('.', endp);
+    if (dot != std::u16string::npos && (sep == std::u16string::npos || dot > sep) && dot + 1 < endp && endp - dot <= 16)
+        ext = url_s.substr(dot + 1, endp - dot - 1);
+
+    WCHAR cache_path[1024] = {};
+    bool have_cache = false;
+    if (create_cache && create_cache((const WCHAR *)url_s.c_str(), 0, ext.empty() ? nullptr : (const WCHAR *)ext.c_str(), cache_path, 0))
+        have_cache = true;
+    if (!have_cache) {
+        auto gtp = api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+        auto gtfn = api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
+        WCHAR tmpdir[512] = {};
+        if (!gtp || !gtfn) return E_FAIL_;
+        DWORD tlen = gtp(512, tmpdir);
+        if (tlen == 0 || tlen >= 512 || !gtfn(tmpdir, (const WCHAR *)u"url", 0, cache_path))
+            return E_FAIL_;
+    }
+
+    HRESULT hr = tt_URLDownloadToFileW(pCaller, (const WCHAR *)url_s.c_str(), cache_path, dwReserved, lpfnCB);
+    if (FAILED(hr)) {
+        if (df) df(cache_path);
+        return hr;
+    }
+
+    if (have_cache && commit_cache) {
+        FILETIME z = {};
+        WCHAR hdr[] = { 'H','T','T','P','/','1','.','0',' ','2','0','0',' ','O','K','\r','\n','\r','\n',0 };
+        commit_cache((const WCHAR *)url_s.c_str(), cache_path, z, z, 1 /* NORMAL_CACHE_ENTRY */, hdr, 19, nullptr, nullptr);
+    }
+
+    size_t len = tt_wcslen(cache_path);
+    if (len + 1 > (size_t)cchFileName) return HRESULT_INSUF_BUF_;
+    memcpy(szFileName, cache_path, (len + 1) * sizeof(WCHAR));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_URLDownloadToCacheFileA(tt::IUnknown *pCaller, const char *szURL, char *szFileName,
+                                                 DWORD cchFileName, DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    if (!szURL || !szFileName || cchFileName == 0) return E_INVALIDARG_;
+    if (!tt_mem_writable(szFileName, cchFileName)) return E_POINTER;
+    std::u16string wurl;
+    if (!acp_to_u16_um(szURL, wurl)) return E_INVALIDARG_;
+    WCHAR wpath[1024] = {};
+    HRESULT hr = tt_URLDownloadToCacheFileW(pCaller, (const WCHAR *)wurl.c_str(), wpath, 1024, dwReserved, lpfnCB);
+    if (FAILED(hr)) return hr;
+    auto wc2mb = api<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
+    if (!wc2mb) return E_FAIL_;
+    int need = wc2mb(0 /* CP_ACP */, 0, wpath, -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 0 || (DWORD)need > cchFileName) return HRESULT_INSUF_BUF_;
+    if (wc2mb(0, 0, wpath, -1, szFileName, (int)cchFileName, nullptr, nullptr) <= 0) return E_FAIL_;
+    return S_OK;
 }
 
 /* ================================================================== COM Class & Export Registrations */
@@ -5042,4 +5642,14 @@ TT_EXPORTS("urlmon", urlmon_mime,
     TT_X(AsyncInstallDistributionUnit),
     TT_X(GetSoftwareUpdateInfo),
     TT_X(Extract),
-    TT_X(ShouldShowIntranetWarningSecband))
+    TT_X(ShouldShowIntranetWarningSecband),
+    TT_X(GetIUriPriv),
+    TT_X(URLOpenBlockingStreamA),
+    TT_X(URLOpenBlockingStreamW),
+    TT_X(URLOpenStreamA),
+    TT_X(URLOpenStreamW),
+    TT_X(URLOpenPullStreamW),
+    TT_X(URLDownloadToFileA),
+    TT_X(URLDownloadToFileW),
+    TT_X(URLDownloadToCacheFileA),
+    TT_X(URLDownloadToCacheFileW))

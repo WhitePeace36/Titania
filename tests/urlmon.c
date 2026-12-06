@@ -1200,6 +1200,211 @@ static void test_review_regressions(void)
     }
 }
 
+typedef HRESULT (WINAPI *pfn_GetIUriPriv)(IUri *, void **);
+typedef HRESULT (WINAPI *pfn_URLOpenBlockingStreamA)(IUnknown *, LPCSTR, IStream **, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLOpenBlockingStreamW)(IUnknown *, LPCWSTR, IStream **, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLOpenStreamA)(IUnknown *, LPCSTR, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLOpenStreamW)(IUnknown *, LPCWSTR, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLOpenPullStreamW)(IUnknown *, LPCWSTR, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLDownloadToFileA)(IUnknown *, LPCSTR, LPCSTR, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLDownloadToFileW)(IUnknown *, LPCWSTR, LPCWSTR, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLDownloadToCacheFileA)(IUnknown *, LPCSTR, LPSTR, DWORD, DWORD, IBindStatusCallback *);
+typedef HRESULT (WINAPI *pfn_URLDownloadToCacheFileW)(IUnknown *, LPCWSTR, LPWSTR, DWORD, DWORD, IBindStatusCallback *);
+typedef BOOL    (WINAPI *pfn_IsLoggingEnabledA)(LPCSTR);
+typedef BOOL    (WINAPI *pfn_IsLoggingEnabledW)(LPCWSTR);
+typedef BOOL    (WINAPI *pfn_ShouldShowIntranetWarningSecband)(DWORD);
+
+typedef struct {
+    const IBindStatusCallbackVtbl *lpVtbl;
+    LONG ref;
+    int started;
+    int stopped;
+    int got_data;
+    DWORD data_bytes;
+} RecBSC;
+
+static HRESULT WINAPI rec_qi(IBindStatusCallback *This, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IBindStatusCallback)) {
+        *ppv = This;
+        InterlockedIncrement(&((RecBSC *)This)->ref);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rec_addref(IBindStatusCallback *This) { return (ULONG)InterlockedIncrement(&((RecBSC *)This)->ref); }
+static ULONG WINAPI rec_rel(IBindStatusCallback *This) { return (ULONG)InterlockedDecrement(&((RecBSC *)This)->ref); }
+static HRESULT WINAPI rec_start(IBindStatusCallback *This, DWORD r, IBinding *b) { (void)r; (void)b; ((RecBSC *)This)->started++; return S_OK; }
+static HRESULT WINAPI rec_prio(IBindStatusCallback *This, LONG *p) { (void)This; if (p) *p = 0; return S_OK; }
+static HRESULT WINAPI rec_low(IBindStatusCallback *This, DWORD r) { (void)This; (void)r; return S_OK; }
+static HRESULT WINAPI rec_prog(IBindStatusCallback *This, ULONG a, ULONG b, ULONG c, LPCWSTR d) { (void)This; (void)a; (void)b; (void)c; (void)d; return S_OK; }
+static HRESULT WINAPI rec_stop(IBindStatusCallback *This, HRESULT hr, LPCWSTR err) { (void)hr; (void)err; ((RecBSC *)This)->stopped++; return S_OK; }
+static HRESULT WINAPI rec_gbi(IBindStatusCallback *This, DWORD *f, BINDINFO *bi) { (void)This; if (f) *f = 0; (void)bi; return S_OK; }
+static HRESULT WINAPI rec_data(IBindStatusCallback *This, DWORD f, DWORD sz, FORMATETC *fe, STGMEDIUM *stg)
+{
+    (void)f; (void)fe; (void)stg;
+    RecBSC *r = (RecBSC *)This;
+    r->got_data++;
+    r->data_bytes = sz;
+    return S_OK;
+}
+static HRESULT WINAPI rec_obj(IBindStatusCallback *This, REFIID riid, IUnknown *u) { (void)This; (void)riid; (void)u; return S_OK; }
+
+static const IBindStatusCallbackVtbl rec_bsc_vtbl = {
+    rec_qi, rec_addref, rec_rel, rec_start, rec_prio, rec_low, rec_prog, rec_stop, rec_gbi, rec_data, rec_obj
+};
+
+static void test_downloads_streams_and_stubs(void)
+{
+    HMODULE hUm = GetModuleHandleA("urlmon.dll");
+    if (!hUm) hUm = LoadLibraryA("urlmon.dll");
+    CHECK(hUm != NULL);
+    if (!hUm) return;
+
+    pfn_GetIUriPriv pGetIUriPriv = (pfn_GetIUriPriv)GetProcAddress(hUm, "GetIUriPriv");
+    pfn_URLOpenBlockingStreamA pOpenBlkA = (pfn_URLOpenBlockingStreamA)GetProcAddress(hUm, "URLOpenBlockingStreamA");
+    pfn_URLOpenBlockingStreamW pOpenBlkW = (pfn_URLOpenBlockingStreamW)GetProcAddress(hUm, "URLOpenBlockingStreamW");
+    pfn_URLOpenStreamA pOpenStmA = (pfn_URLOpenStreamA)GetProcAddress(hUm, "URLOpenStreamA");
+    pfn_URLOpenStreamW pOpenStmW = (pfn_URLOpenStreamW)GetProcAddress(hUm, "URLOpenStreamW");
+    pfn_URLOpenPullStreamW pOpenPullW = (pfn_URLOpenPullStreamW)GetProcAddress(hUm, "URLOpenPullStreamW");
+    pfn_URLDownloadToFileA pDlFileA = (pfn_URLDownloadToFileA)GetProcAddress(hUm, "URLDownloadToFileA");
+    pfn_URLDownloadToFileW pDlFileW = (pfn_URLDownloadToFileW)GetProcAddress(hUm, "URLDownloadToFileW");
+    pfn_URLDownloadToCacheFileA pDlCacheA = (pfn_URLDownloadToCacheFileA)GetProcAddress(hUm, "URLDownloadToCacheFileA");
+    pfn_URLDownloadToCacheFileW pDlCacheW = (pfn_URLDownloadToCacheFileW)GetProcAddress(hUm, "URLDownloadToCacheFileW");
+    pfn_IsLoggingEnabledA pLogA = (pfn_IsLoggingEnabledA)GetProcAddress(hUm, "IsLoggingEnabledA");
+    pfn_IsLoggingEnabledW pLogW = (pfn_IsLoggingEnabledW)GetProcAddress(hUm, "IsLoggingEnabledW");
+    pfn_ShouldShowIntranetWarningSecband pSecband = (pfn_ShouldShowIntranetWarningSecband)GetProcAddress(hUm, "ShouldShowIntranetWarningSecband");
+
+    CHECK(pGetIUriPriv && pOpenBlkA && pOpenBlkW && pOpenStmA && pOpenStmW && pOpenPullW);
+    CHECK(pDlFileA && pDlFileW && pDlCacheA && pDlCacheW && pLogA && pLogW && pSecband);
+    if (!pGetIUriPriv || !pOpenBlkW || !pDlFileW || !pDlCacheW) return;
+
+    /* GetIUriPriv */
+    void *priv = (void *)0xdeadbeef;
+    CHECK(pGetIUriPriv(NULL, &priv) == E_INVALIDARG && priv == NULL);
+    CHECK(pGetIUriPriv(NULL, NULL) == E_POINTER);
+    IUri *uri = NULL;
+    CHECK(CreateUri(L"https://example.org/test?x=1", Uri_CREATE_CANONICALIZE, 0, &uri) == S_OK && uri != NULL);
+    if (uri) {
+        priv = NULL;
+        CHECK(pGetIUriPriv(uri, &priv) == S_OK && priv != NULL);
+        if (priv) {
+            IUri *as_uri = (IUri *)priv;
+            BSTR host = NULL;
+            CHECK(IUri_GetHost(as_uri, &host) == S_OK && host && wcscmp(host, L"example.org") == 0);
+            if (host) SysFreeString(host);
+            IUnknown_Release((IUnknown *)priv);
+        }
+        IUri_Release(uri);
+    }
+
+    /* Create a temp source file and test file:// downloads + streams */
+    WCHAR tmp_dir[MAX_PATH], src_w[MAX_PATH], dst_w[MAX_PATH], cache_w[MAX_PATH];
+    char src_a[MAX_PATH], dst_a[MAX_PATH], cache_a[MAX_PATH];
+    const char payload[] = "Hello urlmon Topic 436!";
+    DWORD plen = (DWORD)strlen(payload);
+    if (GetTempPathW(MAX_PATH, tmp_dir) && GetTempFileNameW(tmp_dir, L"um4", 0, src_w)) {
+        HANDLE hf = CreateFileW(src_w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, payload, plen, &wr, NULL); CloseHandle(hf); }
+
+        WideCharToMultiByte(CP_ACP, 0, src_w, -1, src_a, MAX_PATH, NULL, NULL);
+
+        /* URLOpenBlockingStreamW & A */
+        IStream *stm = NULL;
+        CHECK(pOpenBlkW(NULL, NULL, &stm, 0, NULL) == E_INVALIDARG);
+        CHECK(pOpenBlkW(NULL, src_w, NULL, 0, NULL) == E_INVALIDARG);
+        CHECK(pOpenBlkW(NULL, src_w, &stm, 0, NULL) == S_OK && stm != NULL);
+        if (stm) {
+            char buf[64] = {0};
+            ULONG rd = 0;
+            CHECK(IStream_Read(stm, buf, sizeof(buf) - 1, &rd) == S_OK && rd == plen && strcmp(buf, payload) == 0);
+            IStream_Release(stm);
+        }
+        stm = NULL;
+        CHECK(pOpenBlkA(NULL, src_a, &stm, 0, NULL) == S_OK && stm != NULL);
+        if (stm) {
+            char buf[64] = {0};
+            ULONG rd = 0;
+            CHECK(IStream_Read(stm, buf, sizeof(buf) - 1, &rd) == S_OK && rd == plen && strcmp(buf, payload) == 0);
+            IStream_Release(stm);
+        }
+
+        /* URLOpenStreamW / A / URLOpenPullStreamW */
+        RecBSC cb1 = { &rec_bsc_vtbl, 1, 0, 0, 0, 0 };
+        CHECK(pOpenStmW(NULL, NULL, 0, NULL) == E_INVALIDARG);
+        CHECK(pOpenStmW(NULL, src_w, 0, (IBindStatusCallback *)&cb1) == S_OK);
+        CHECK(cb1.started == 1 && cb1.stopped == 1 && cb1.got_data == 1 && cb1.data_bytes == plen);
+
+        RecBSC cb2 = { &rec_bsc_vtbl, 1, 0, 0, 0, 0 };
+        CHECK(pOpenStmA(NULL, src_a, 0, (IBindStatusCallback *)&cb2) == S_OK);
+        CHECK(cb2.got_data == 1 && cb2.data_bytes == plen);
+
+        RecBSC cb3 = { &rec_bsc_vtbl, 1, 0, 0, 0, 0 };
+        CHECK(pOpenPullW(NULL, src_w, 0, (IBindStatusCallback *)&cb3) == S_OK);
+        CHECK(cb3.got_data == 1 && cb3.data_bytes == plen);
+
+        /* URLDownloadToFileW & A */
+        lstrcpyW(dst_w, src_w);
+        lstrcatW(dst_w, L".dlw");
+        CHECK(pDlFileW(NULL, NULL, dst_w, 0, NULL) == E_INVALIDARG);
+        CHECK(pDlFileW(NULL, src_w, dst_w, 0, NULL) == S_OK);
+        hf = CreateFileW(dst_w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            char buf[64] = {0}; DWORD rd = 0;
+            CHECK(ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL) && rd == plen && strcmp(buf, payload) == 0);
+            CloseHandle(hf);
+        }
+        DeleteFileW(dst_w);
+
+        lstrcpyA(dst_a, src_a);
+        lstrcatA(dst_a, ".dla");
+        CHECK(pDlFileA(NULL, src_a, dst_a, 0, NULL) == S_OK);
+        DeleteFileA(dst_a);
+
+        /* URLDownloadToCacheFileW & A */
+        memset(cache_w, 0, sizeof(cache_w));
+        CHECK(pDlCacheW(NULL, NULL, cache_w, MAX_PATH, 0, NULL) == E_INVALIDARG);
+        CHECK(pDlCacheW(NULL, src_w, cache_w, 0, 0, NULL) == E_INVALIDARG);
+        CHECK(pDlCacheW(NULL, src_w, cache_w, MAX_PATH, 0, NULL) == S_OK && cache_w[0] != 0);
+        if (cache_w[0]) DeleteFileW(cache_w);
+
+        memset(cache_a, 0, sizeof(cache_a));
+        CHECK(pDlCacheA(NULL, src_a, cache_a, MAX_PATH, 0, NULL) == S_OK && cache_a[0] != 0);
+        if (cache_a[0]) DeleteFileA(cache_a);
+
+        DeleteFileW(src_w);
+    }
+
+    /* Registry-backed IsLoggingEnabledA/W and ShouldShowIntranetWarningSecband */
+    CHECK(pLogW(NULL) == FALSE && pLogW(L"") == FALSE);
+    CHECK(pLogA(NULL) == FALSE && pLogA("") == FALSE);
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                        0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        DWORD one = 1, zero = 0;
+        RegSetValueExW(hk, L"UrlLogging", 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
+        CHECK(pLogW(L"https://example.com") == TRUE);
+        CHECK(pLogA("https://example.com") == TRUE);
+        RegSetValueExW(hk, L"UrlLogging", 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero));
+        CHECK(pLogW(L"https://example.com") == FALSE);
+        CHECK(pLogA("https://example.com") == FALSE);
+        RegDeleteValueW(hk, L"UrlLogging");
+        RegCloseKey(hk);
+    }
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Internet Explorer\\Main",
+                        0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        DWORD one = 1, zero = 0;
+        RegSetValueExW(hk, L"WarnOnIntranet", 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
+        CHECK(pSecband(0) == TRUE);
+        RegSetValueExW(hk, L"WarnOnIntranet", 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero));
+        CHECK(pSecband(0) == FALSE);
+        RegDeleteValueW(hk, L"WarnOnIntranet");
+        RegCloseKey(hk);
+    }
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1217,6 +1422,7 @@ int main(void)
     test_cointernet_url_zone_features();
     test_misc_urlmon();
     test_review_regressions();
+    test_downloads_streams_and_stubs();
     CoUninitialize();
     if (!fails) printf("URLMON OK\n");
     return fails;

@@ -1,0 +1,1088 @@
+/*
+ * p2_web_ext: Remaining 20 REAL-Wine P2-2 web/launcher exports across 6 builtin DLLs:
+ *   - iertutil.dll (5): CreateUri, CreateUriWithFragment, CreateIUriBuilder,
+ *                       PrivateCoInternetCombineIUri, PrivateCoInternetParseIUri
+ *   - ieframe.dll  (4): IEGetWriteableHKCU, IERefreshElevationPolicy, OpenURL, SetQueryNetSessionCount
+ *   - mshtml.dll   (5): NP_GetEntryPoints, PrintHTML, RNIGetCompatibleVersion,
+ *                       RunHTMLApplication, ShowHTMLDialog
+ *   - npmshtml.dll (3): NP_GetEntryPoints, NP_Initialize, NP_Shutdown
+ *   - bcp47langs.dll(2): GetFontFallbackLanguageList, GetUserLanguages
+ *   - scrrun.dll   (1): DoOpenPipeStream (real ITextStream COM object over Win32 pipe HANDLE)
+ */
+#include "titania.h"
+#include "com.h"
+#include "oleauto.h"
+#include "com_moniker.h"
+#include <cstring>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string>
+#include <vector>
+
+/* ================================================================== COM interfaces & ABI structs
+ * (Outside anonymous namespace per CLAUDE.md.) */
+
+struct NPP_t_ {
+    void *pdata;
+    void *ndata;
+};
+
+struct NPStream_ {
+    void *pdata;
+    void *ndata;
+    const char *url;
+    uint32_t end;
+    uint32_t lastmodified;
+    void *notifyData;
+    const char *headers;
+};
+
+struct NPSavedData_ {
+    int32_t len;
+    void *buf;
+};
+
+struct NPPluginFuncs_ {
+    uint16_t size;
+    uint16_t version;
+    int16_t (CDECL *newp)(char *, NPP_t_ *, uint16_t, int16_t, char **, char **, NPSavedData_ *);
+    int16_t (CDECL *destroy)(NPP_t_ *, NPSavedData_ **);
+    int16_t (CDECL *setwindow)(NPP_t_ *, void *);
+    int16_t (CDECL *newstream)(NPP_t_ *, char *, NPStream_ *, uint8_t, uint16_t *);
+    int16_t (CDECL *destroystream)(NPP_t_ *, NPStream_ *, int16_t);
+    void    (CDECL *asfile)(NPP_t_ *, NPStream_ *, const char *);
+    int32_t (CDECL *writeready)(NPP_t_ *, NPStream_ *);
+    int32_t (CDECL *write)(NPP_t_ *, NPStream_ *, int32_t, int32_t, void *);
+    void    (CDECL *print)(NPP_t_ *, void *);
+    int16_t (CDECL *event)(NPP_t_ *, void *);
+    void    (CDECL *urlnotify)(NPP_t_ *, const char *, int16_t, void *);
+    void    *javaClass;
+    int16_t (CDECL *getvalue)(NPP_t_ *, int, void *);
+    int16_t (CDECL *setvalue)(NPP_t_ *, int, void *);
+    uint8_t (CDECL *gotfocus)(NPP_t_ *, int);
+    void    (CDECL *lostfocus)(NPP_t_ *);
+};
+static_assert(offsetof(NPPluginFuncs_, newp) == (TT_64 ? 8 : 4));
+static_assert(sizeof(NPPluginFuncs_) == (TT_64 ? 136 : 68));
+
+struct IDispatch_sr : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT iTInfo, DWORD lcid, void **ppTInfo) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **rgszNames, UINT cNames, DWORD lcid, LONG *rgDispId) = 0;
+    virtual HRESULT WINAPI Invoke(LONG dispIdMember, const GUID &riid, DWORD lcid, WORD wFlags,
+                                  void *pDispParams, void *pVarResult, void *pExcepInfo, UINT *puArgErr) = 0;
+};
+
+struct ITextStream_sr : IDispatch_sr {
+    virtual HRESULT WINAPI get_Line(LONG *Line) = 0;
+    virtual HRESULT WINAPI get_Column(LONG *Column) = 0;
+    virtual HRESULT WINAPI get_AtEndOfStream(int16_t *EOS) = 0;
+    virtual HRESULT WINAPI get_AtEndOfLine(int16_t *EOL) = 0;
+    virtual HRESULT WINAPI Read(LONG Characters, BSTR *Text) = 0;
+    virtual HRESULT WINAPI ReadLine(BSTR *Text) = 0;
+    virtual HRESULT WINAPI ReadAll(BSTR *Text) = 0;
+    virtual HRESULT WINAPI Write(BSTR Text) = 0;
+    virtual HRESULT WINAPI WriteLine(BSTR Text) = 0;
+    virtual HRESULT WINAPI WriteBlankLines(LONG Lines) = 0;
+    virtual HRESULT WINAPI Skip(LONG Characters) = 0;
+    virtual HRESULT WINAPI SkipLine() = 0;
+    virtual HRESULT WINAPI Close() = 0;
+};
+
+namespace {
+
+TT_GUID(IID_IDispatch_sr,   0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ITextStream_sr, 0x53BAD8C1, 0xE718, 0x11CF, 0x89, 0x3D, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x28);
+
+constexpr HRESULT E_INVALIDARG_          = (HRESULT)0x80070057;
+constexpr HRESULT E_OUTOFMEMORY_         = (HRESULT)0x8007000E;
+constexpr HRESULT E_FAIL_                = (HRESULT)0x80004005;
+constexpr HRESULT E_NOT_SUFFICIENT_BUF_  = (HRESULT)0x8007007A;
+constexpr HRESULT CLASS_E_CLASSNOTAVAIL_ = (HRESULT)0x80040111;
+constexpr HRESULT CTL_E_BADFILEMODE_     = (HRESULT)0x800A0036;
+constexpr HRESULT CTL_E_ENDOFFILE_       = (HRESULT)0x800A003E;
+inline bool SUCCEEDED(HRESULT hr) { return hr >= 0; }
+inline bool FAILED(HRESULT hr) { return hr < 0; }
+
+constexpr int16_t NPERR_NO_ERROR_             = 0;
+constexpr int16_t NPERR_GENERIC_ERROR_        = 1;
+constexpr int16_t NPERR_INVALID_INSTANCE_     = 2;
+constexpr int16_t NPERR_INVALID_FUNCTABLE_    = 3;
+constexpr int16_t NPERR_INVALID_PARAM_        = 9;
+
+constexpr size_t MAX_WEB_STR = 0x20000;
+
+template <class Fn>
+Fn api_web(const char *dll, const char *name)
+{
+    return (Fn)tt_builtin_lookup(dll, name);
+}
+
+bool read_guest_wstr_web(const WCHAR *p, std::u16string &out)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(p, MAX_WEB_STR + 1, &len) || len > MAX_WEB_STR) return false;
+    out.assign((const char16_t *)p, len);
+    return true;
+}
+
+bool read_guest_astr_web(const char *p, std::string &out)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_strnlen(p, 1, MAX_WEB_STR + 1, &len) || len > MAX_WEB_STR) return false;
+    out.assign(p, len);
+    return true;
+}
+
+bool acp_to_u16_web(const std::string &a, std::u16string &out)
+{
+    out.clear();
+    if (a.empty()) return true;
+    auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    if (!mb2wc) return false;
+    int need = mb2wc(0, 0, a.c_str(), (int)a.size(), nullptr, 0);
+    if (need <= 0) return false;
+    out.resize((size_t)need);
+    return mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need) > 0;
+}
+
+/* ================================================================== NPAPI callbacks for mshtml / npmshtml */
+
+struct NpInstanceState {
+    void *window = nullptr;
+    std::string mime_type;
+    std::vector<uint8_t> stream_buf;
+};
+
+static int16_t CDECL npp_new(char *pluginType, NPP_t_ *instance, uint16_t mode, int16_t argc,
+                             char **argn, char **argv, NPSavedData_ *saved)
+{
+    (void)mode; (void)argc; (void)argn; (void)argv; (void)saved;
+    if (!instance || !tt_mem_writable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
+    auto *st = new NpInstanceState();
+    if (pluginType) read_guest_astr_web(pluginType, st->mime_type);
+    instance->pdata = st;
+    return NPERR_NO_ERROR_;
+}
+
+static int16_t CDECL npp_destroy(NPP_t_ *instance, NPSavedData_ **save)
+{
+    if (save && tt_mem_writable(save, sizeof(NPSavedData_ *))) *save = nullptr;
+    if (!instance || !tt_mem_writable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
+    auto *st = (NpInstanceState *)instance->pdata;
+    instance->pdata = nullptr;
+    delete st;
+    return NPERR_NO_ERROR_;
+}
+
+static int16_t CDECL npp_setwindow(NPP_t_ *instance, void *window)
+{
+    if (!instance || !tt_mem_readable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
+    auto *st = (NpInstanceState *)instance->pdata;
+    if (st) st->window = window;
+    return NPERR_NO_ERROR_;
+}
+
+static int16_t CDECL npp_newstream(NPP_t_ *instance, char *type, NPStream_ *stream, uint8_t seekable, uint16_t *stype)
+{
+    (void)type; (void)stream; (void)seekable;
+    if (!instance || !tt_mem_readable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
+    if (stype && tt_mem_writable(stype, sizeof(uint16_t))) {
+        uint16_t normal = 1; /* NP_NORMAL */
+        memcpy(stype, &normal, sizeof normal);
+    }
+    return NPERR_NO_ERROR_;
+}
+
+static int16_t CDECL npp_destroystream(NPP_t_ *instance, NPStream_ *stream, int16_t reason)
+{
+    (void)stream; (void)reason;
+    if (!instance || !tt_mem_readable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
+    return NPERR_NO_ERROR_;
+}
+
+static void CDECL npp_asfile(NPP_t_ *instance, NPStream_ *stream, const char *fname)
+{
+    (void)instance; (void)stream; (void)fname;
+}
+
+static int32_t CDECL npp_writeready(NPP_t_ *instance, NPStream_ *stream)
+{
+    (void)stream;
+    if (!instance || !tt_mem_readable(instance, sizeof(NPP_t_))) return 0;
+    return 65536;
+}
+
+static int32_t CDECL npp_write(NPP_t_ *instance, NPStream_ *stream, int32_t offset, int32_t len, void *buffer)
+{
+    (void)stream; (void)offset;
+    if (!instance || !tt_mem_readable(instance, sizeof(NPP_t_)) || len < 0) return -1;
+    if (len == 0) return 0;
+    if (!buffer || !tt_mem_readable(buffer, (size_t)len)) return -1;
+    auto *st = (NpInstanceState *)instance->pdata;
+    if (st && st->stream_buf.size() + (size_t)len <= 0x1000000) {
+        const uint8_t *p = (const uint8_t *)buffer;
+        st->stream_buf.insert(st->stream_buf.end(), p, p + len);
+    }
+    return len;
+}
+
+static void CDECL npp_print(NPP_t_ *instance, void *platformPrint) { (void)instance; (void)platformPrint; }
+static int16_t CDECL npp_event(NPP_t_ *instance, void *event) { (void)instance; (void)event; return 0; }
+static void CDECL npp_urlnotify(NPP_t_ *instance, const char *url, int16_t reason, void *notifyData)
+{
+    (void)instance; (void)url; (void)reason; (void)notifyData;
+}
+
+static int16_t CDECL npp_getvalue(NPP_t_ *instance, int variable, void *value)
+{
+    (void)instance;
+    if (!value) return NPERR_INVALID_PARAM_;
+    switch (variable) {
+    case 1: /* NPPVpluginNameString */
+        if (!tt_mem_writable(value, sizeof(const char *))) return NPERR_INVALID_PARAM_;
+        *(const char **)value = "MSHTML ActiveX Plugin";
+        return NPERR_NO_ERROR_;
+    case 2: /* NPPVpluginDescriptionString */
+        if (!tt_mem_writable(value, sizeof(const char *))) return NPERR_INVALID_PARAM_;
+        *(const char **)value = "Microsoft HTML Viewer NPAPI Plugin";
+        return NPERR_NO_ERROR_;
+    case 3: /* NPPVpluginWindowBool */
+    case 4: /* NPPVpluginTransparentBool */
+        if (!tt_mem_writable(value, sizeof(uint8_t))) return NPERR_INVALID_PARAM_;
+        *(uint8_t *)value = (variable == 3) ? 1 : 0;
+        return NPERR_NO_ERROR_;
+    default:
+        return NPERR_GENERIC_ERROR_;
+    }
+}
+
+static int16_t CDECL npp_setvalue(NPP_t_ *instance, int variable, void *value)
+{
+    (void)instance; (void)variable; (void)value;
+    return NPERR_NO_ERROR_;
+}
+
+static uint8_t CDECL npp_gotfocus(NPP_t_ *instance, int direction) { (void)instance; (void)direction; return 0; }
+static void CDECL npp_lostfocus(NPP_t_ *instance) { (void)instance; }
+
+static void *g_np_browser_funcs = nullptr;
+
+/* ================================================================== scrrun PipeTextStream */
+
+static LONG g_scrrun_locks = 0;
+
+class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    HANDLE pipe_ = nullptr;
+    LONG mode_ = 1; /* 1 = ForReading, 2 = ForWriting, 8 = ForAppending */
+    LONG line_ = 1;
+    LONG col_ = 1;
+    bool eof_ = false;
+    bool closed_ = false;
+    std::string rbuf_;
+    size_t rpos_ = 0;
+
+    bool ensure_byte_locked()
+    {
+        if (rpos_ < rbuf_.size()) return true;
+        if (eof_ || closed_ || !pipe_) return false;
+        rbuf_.clear();
+        rpos_ = 0;
+        auto rf = api_web<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+        if (!rf) { eof_ = true; return false; }
+        char tmp[4096];
+        DWORD got = 0;
+        if (!rf(pipe_, tmp, sizeof tmp, &got, nullptr) || got == 0) {
+            eof_ = true;
+            return false;
+        }
+        rbuf_.assign(tmp, got);
+        return true;
+    }
+
+    int peek_byte_locked()
+    {
+        if (!ensure_byte_locked()) return -1;
+        return (unsigned char)rbuf_[rpos_];
+    }
+
+    int next_byte_locked()
+    {
+        if (!ensure_byte_locked()) return -1;
+        unsigned char c = (unsigned char)rbuf_[rpos_++];
+        if (c == '\n') { line_++; col_ = 1; }
+        else if (c != '\r') { col_++; }
+        return c;
+    }
+
+    HRESULT write_bytes_locked(const std::string &bytes)
+    {
+        if (closed_ || !pipe_) return E_FAIL_;
+        if (mode_ == 1 /* ForReading */) return CTL_E_BADFILEMODE_;
+        if (bytes.empty()) return S_OK;
+        auto wf = api_web<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+        if (!wf) return E_FAIL_;
+        size_t off = 0;
+        while (off < bytes.size()) {
+            DWORD chunk = (bytes.size() - off > 0x100000) ? 0x100000 : (DWORD)(bytes.size() - off);
+            DWORD wr = 0;
+            if (!wf(pipe_, bytes.data() + off, chunk, &wr, nullptr) || wr == 0)
+                return E_FAIL_;
+            off += wr;
+        }
+        for (char c : bytes) {
+            if (c == '\n') { line_++; col_ = 1; }
+            else if (c != '\r') { col_++; }
+        }
+        return S_OK;
+    }
+
+    static BSTR bytes_to_bstr(const std::string &s)
+    {
+        if (s.empty()) return tt_SysAllocStringLen(nullptr, 0);
+        std::u16string w;
+        if (!acp_to_u16_web(s, w)) {
+            w.reserve(s.size());
+            for (unsigned char c : s) w.push_back((char16_t)c);
+        }
+        return tt_SysAllocStringLen((const WCHAR *)w.data(), (UINT)w.size());
+    }
+
+public:
+    PipeTextStreamObj(HANDLE pipe, LONG mode) : pipe_(pipe), mode_(mode)
+    {
+        __atomic_add_fetch(&g_scrrun_locks, 1, __ATOMIC_RELAXED);
+    }
+    ~PipeTextStreamObj()
+    {
+        Close();
+        pthread_mutex_destroy(&lock_);
+        __atomic_sub_fetch(&g_scrrun_locks, 1, __ATOMIC_RELAXED);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITextStream_sr, &IID_IDispatch_sr });
+    }
+
+    HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override
+    {
+        if (!pctinfo || !tt_mem_writable(pctinfo, sizeof(UINT))) return E_POINTER;
+        UINT z = 0;
+        memcpy(pctinfo, &z, sizeof z);
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT iTInfo, DWORD lcid, void **ppTInfo) override
+    {
+        (void)iTInfo; (void)lcid;
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **rgszNames, UINT cNames, DWORD lcid, LONG *rgDispId) override
+    {
+        (void)riid; (void)rgszNames; (void)cNames; (void)lcid; (void)rgDispId;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Invoke(LONG dispIdMember, const GUID &riid, DWORD lcid, WORD wFlags,
+                          void *pDispParams, void *pVarResult, void *pExcepInfo, UINT *puArgErr) override
+    {
+        (void)dispIdMember; (void)riid; (void)lcid; (void)wFlags;
+        (void)pDispParams; (void)pVarResult; (void)pExcepInfo; (void)puArgErr;
+        return E_NOTIMPL;
+    }
+
+    HRESULT WINAPI get_Line(LONG *Line) override
+    {
+        if (!Line || !tt_mem_writable(Line, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        LONG v = line_;
+        pthread_mutex_unlock(&lock_);
+        memcpy(Line, &v, sizeof v);
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_Column(LONG *Column) override
+    {
+        if (!Column || !tt_mem_writable(Column, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        LONG v = col_;
+        pthread_mutex_unlock(&lock_);
+        memcpy(Column, &v, sizeof v);
+        return S_OK;
+    }
+
+    static HRESULT bstr_to_acp_bytes(BSTR Text, std::string &out)
+    {
+        out.clear();
+        if (!Text) return S_OK;
+        UINT len = tt_SysStringLen(Text);
+        if (len == 0) return S_OK;
+        if (len > 0x3FFFFFFFu) return E_OUTOFMEMORY_;
+        auto wc2mb = api_web<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
+        if (!wc2mb) return E_FAIL_;
+        int need = wc2mb(0, 0, Text, (int)len, nullptr, 0, nullptr, nullptr);
+        if (need <= 0) return E_FAIL_;
+        out.resize((size_t)need);
+        if (wc2mb(0, 0, Text, (int)len, out.data(), need, nullptr, nullptr) <= 0) {
+            out.clear();
+            return E_FAIL_;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_AtEndOfStream(int16_t *EOS) override
+    {
+        if (!EOS || !tt_mem_writable(EOS, sizeof(int16_t))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        int16_t v = (peek_byte_locked() < 0) ? (int16_t)-1 : (int16_t)0;
+        pthread_mutex_unlock(&lock_);
+        memcpy(EOS, &v, sizeof v);
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_AtEndOfLine(int16_t *EOL) override
+    {
+        if (!EOL || !tt_mem_writable(EOL, sizeof(int16_t))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        int c = peek_byte_locked();
+        int16_t v = (c < 0 || c == '\r' || c == '\n') ? (int16_t)-1 : (int16_t)0;
+        pthread_mutex_unlock(&lock_);
+        memcpy(EOL, &v, sizeof v);
+        return S_OK;
+    }
+
+    HRESULT WINAPI Read(LONG Characters, BSTR *Text) override
+    {
+        if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
+        *Text = nullptr;
+        if (Characters < 0) return E_INVALIDARG_;
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        if (Characters == 0) {
+            pthread_mutex_unlock(&lock_);
+            *Text = tt_SysAllocStringLen(nullptr, 0);
+            return *Text ? S_OK : E_OUTOFMEMORY_;
+        }
+        if (peek_byte_locked() < 0) {
+            pthread_mutex_unlock(&lock_);
+            return CTL_E_ENDOFFILE_;
+        }
+        std::string acc;
+        LONG cap = Characters > 0x1000000 ? 0x1000000 : Characters;
+        acc.reserve((size_t)cap);
+        for (LONG i = 0; i < cap; i++) {
+            int c = next_byte_locked();
+            if (c < 0) break;
+            acc.push_back((char)c);
+        }
+        pthread_mutex_unlock(&lock_);
+        *Text = bytes_to_bstr(acc);
+        return *Text ? S_OK : E_OUTOFMEMORY_;
+    }
+
+    HRESULT WINAPI ReadLine(BSTR *Text) override
+    {
+        if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
+        *Text = nullptr;
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        if (peek_byte_locked() < 0) {
+            pthread_mutex_unlock(&lock_);
+            return CTL_E_ENDOFFILE_;
+        }
+        std::string line;
+        for (;;) {
+            int c = next_byte_locked();
+            if (c < 0) break;
+            if (c == '\n') break;
+            if (c == '\r') {
+                if (peek_byte_locked() == '\n') next_byte_locked();
+                break;
+            }
+            line.push_back((char)c);
+            if (line.size() >= 0x1000000) break;
+        }
+        pthread_mutex_unlock(&lock_);
+        *Text = bytes_to_bstr(line);
+        return *Text ? S_OK : E_OUTOFMEMORY_;
+    }
+
+    HRESULT WINAPI ReadAll(BSTR *Text) override
+    {
+        if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
+        *Text = nullptr;
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        if (peek_byte_locked() < 0) {
+            pthread_mutex_unlock(&lock_);
+            return CTL_E_ENDOFFILE_;
+        }
+        std::string all;
+        for (;;) {
+            int c = next_byte_locked();
+            if (c < 0) break;
+            all.push_back((char)c);
+            if (all.size() >= 0x4000000) break;
+        }
+        pthread_mutex_unlock(&lock_);
+        *Text = bytes_to_bstr(all);
+        return *Text ? S_OK : E_OUTOFMEMORY_;
+    }
+
+    HRESULT WINAPI Write(BSTR Text) override
+    {
+        std::string out;
+        HRESULT hr = bstr_to_acp_bytes(Text, out);
+        if (FAILED(hr)) return hr;
+        pthread_mutex_lock(&lock_);
+        hr = write_bytes_locked(out);
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+
+    HRESULT WINAPI WriteLine(BSTR Text) override
+    {
+        std::string out;
+        HRESULT hr = bstr_to_acp_bytes(Text, out);
+        if (FAILED(hr)) return hr;
+        out.append("\r\n");
+        pthread_mutex_lock(&lock_);
+        hr = write_bytes_locked(out);
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+
+    HRESULT WINAPI WriteBlankLines(LONG Lines) override
+    {
+        if (Lines < 0) return E_INVALIDARG_;
+        if (Lines > 0x100000) return E_OUTOFMEMORY_;
+        std::string buf;
+        buf.reserve((size_t)Lines * 2);
+        for (LONG i = 0; i < Lines; i++) buf.append("\r\n");
+        pthread_mutex_lock(&lock_);
+        HRESULT hr = write_bytes_locked(buf);
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+
+    HRESULT WINAPI Skip(LONG Characters) override
+    {
+        if (Characters < 0) return E_INVALIDARG_;
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        for (LONG i = 0; i < Characters; i++) {
+            if (next_byte_locked() < 0) break;
+        }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SkipLine() override
+    {
+        pthread_mutex_lock(&lock_);
+        if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
+        for (;;) {
+            int c = next_byte_locked();
+            if (c < 0 || c == '\n') break;
+            if (c == '\r') {
+                if (peek_byte_locked() == '\n') next_byte_locked();
+                break;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI Close() override
+    {
+        HANDLE h = nullptr;
+        pthread_mutex_lock(&lock_);
+        if (!closed_) {
+            closed_ = true;
+            h = pipe_;
+            pipe_ = nullptr;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (h) {
+            auto ch = api_web<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (ch) ch(h);
+        }
+        return S_OK;
+    }
+};
+
+/* ================================================================== BCP-47 tag validation */
+
+bool is_ascii_alpha_bcp(char16_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+bool is_ascii_digit_bcp(char16_t c) { return c >= '0' && c <= '9'; }
+bool is_ascii_alnum_bcp(char16_t c) { return is_ascii_alpha_bcp(c) || is_ascii_digit_bcp(c); }
+
+bool normalize_and_validate_bcp47(const std::u16string &raw, std::u16string &norm)
+{
+    if (raw.empty() || raw.size() > 85) return false;
+    std::vector<std::u16string> parts;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t sep = raw.find_first_of(u"-_", start);
+        size_t end = (sep == std::u16string::npos) ? raw.size() : sep;
+        if (end == start) return false; /* empty subtag */
+        parts.push_back(raw.substr(start, end - start));
+        if (sep == std::u16string::npos) break;
+        start = sep + 1;
+    }
+    if (parts.empty()) return false;
+
+    /* Primary language subtag: 2 or 3 ASCII letters (per BCP-47 / RFC 5646) */
+    const auto &lang = parts[0];
+    if (lang.size() < 2 || lang.size() > 3) return false;
+    for (char16_t c : lang) if (!is_ascii_alpha_bcp(c)) return false;
+
+    /* Subsequent subtags: 1..8 ASCII alphanumerics */
+    for (size_t i = 1; i < parts.size(); i++) {
+        if (parts[i].empty() || parts[i].size() > 8) return false;
+        for (char16_t c : parts[i]) if (!is_ascii_alnum_bcp(c)) return false;
+    }
+
+    norm.clear();
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i > 0) norm.push_back('-');
+        std::u16string p = parts[i];
+        if (i == 0) {
+            for (char16_t &c : p) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32);
+        } else if (p.size() == 4 && is_ascii_alpha_bcp(p[0])) {
+            /* Titlecase script (e.g. Hans, Latn) */
+            if (p[0] >= 'a' && p[0] <= 'z') p[0] = (char16_t)(p[0] - 32);
+            for (size_t k = 1; k < 4; k++) if (p[k] >= 'A' && p[k] <= 'Z') p[k] = (char16_t)(p[k] + 32);
+        } else if (p.size() == 2 && is_ascii_alpha_bcp(p[0]) && is_ascii_alpha_bcp(p[1])) {
+            /* Uppercase region (e.g. US, DE) */
+            for (char16_t &c : p) if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
+        }
+        norm.append(p);
+    }
+    return true;
+}
+
+static LONG g_ie_session_count = 0;
+static LONG g_ie_elev_epoch = 0;
+
+} /* anonymous namespace */
+
+/* ================================================================== iertutil.dll exports (5) */
+
+static WINAPI HRESULT tt_iertutil_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR dwReserved, void **ppURI)
+{
+    auto fn = api_web<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, void **)>("urlmon", "CreateUri");
+    return fn ? fn(pwzURI, dwFlags, dwReserved, ppURI) : E_FAIL_;
+}
+
+static WINAPI HRESULT tt_iertutil_CreateUriWithFragment(const WCHAR *pwzURI, const WCHAR *pwzFragment,
+                                                        DWORD dwFlags, ULONG_PTR dwReserved, void **ppURI)
+{
+    auto fn = api_web<HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, ULONG_PTR, void **)>("urlmon", "CreateUriWithFragment");
+    return fn ? fn(pwzURI, pwzFragment, dwFlags, dwReserved, ppURI) : E_FAIL_;
+}
+
+static WINAPI HRESULT tt_iertutil_CreateIUriBuilder(void *pIUri, DWORD dwFlags, ULONG_PTR dwReserved, void **ppIUriBuilder)
+{
+    auto fn = api_web<HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, void **)>("urlmon", "CreateIUriBuilder");
+    return fn ? fn(pIUri, dwFlags, dwReserved, ppIUriBuilder) : E_FAIL_;
+}
+
+static WINAPI HRESULT tt_iertutil_PrivateCoInternetCombineIUri(void *pBaseUri, void *pRelativeUri, DWORD dwCombineFlags,
+                                                               void **ppCombinedUri, ULONG_PTR dwReserved)
+{
+    auto fn = api_web<HRESULT (WINAPI *)(void *, void *, DWORD, void **, ULONG_PTR)>("urlmon", "CoInternetCombineIUri");
+    return fn ? fn(pBaseUri, pRelativeUri, dwCombineFlags, ppCombinedUri, dwReserved) : E_FAIL_;
+}
+
+static WINAPI HRESULT tt_iertutil_PrivateCoInternetParseIUri(void *pIUri, DWORD ParseAction, DWORD dwFlags,
+                                                             WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult,
+                                                             ULONG_PTR dwReserved)
+{
+    auto fn = api_web<HRESULT (WINAPI *)(void *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, ULONG_PTR)>("urlmon", "CoInternetParseIUri");
+    return fn ? fn(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved) : E_FAIL_;
+}
+
+static WINAPI HRESULT tt_web_DllCanUnloadNow_ok() { return S_OK; }
+
+static WINAPI HRESULT tt_web_DllGetClassObject_none(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    (void)rclsid; (void)riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_INVALIDARG_;
+    *ppv = nullptr;
+    return CLASS_E_CLASSNOTAVAIL_;
+}
+
+TT_EXPORTS("iertutil", iertutil,
+    { "CreateUri", (void *)tt_iertutil_CreateUri },
+    { "CreateUriWithFragment", (void *)tt_iertutil_CreateUriWithFragment },
+    { "CreateIUriBuilder", (void *)tt_iertutil_CreateIUriBuilder },
+    { "PrivateCoInternetCombineIUri", (void *)tt_iertutil_PrivateCoInternetCombineIUri },
+    { "PrivateCoInternetParseIUri", (void *)tt_iertutil_PrivateCoInternetParseIUri },
+    { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
+    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+
+/* ================================================================== ieframe.dll exports (4) */
+
+static WINAPI HRESULT tt_IEGetWriteableHKCU(HANDLE *pkey)
+{
+    if (!pkey || !tt_mem_writable(pkey, sizeof(HANDLE))) return E_INVALIDARG_;
+    *pkey = nullptr;
+    auto regopen = api_web<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    if (!regopen) return E_FAIL_;
+    const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
+    LONG r = regopen(hkcu, nullptr, 0, 0x02000000u /* MAXIMUM_ALLOWED */, pkey);
+    return (r == 0) ? S_OK : (HRESULT)(0x80070000u | (DWORD)r);
+}
+
+static WINAPI HRESULT tt_IERefreshElevationPolicy()
+{
+    auto regopen = api_web<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    auto regclose = api_web<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    if (regopen && regclose) {
+        HANDLE hk = nullptr;
+        const HANDLE hklm = (HANDLE)(ULONG_PTR)0x80000002u;
+        static const char16_t kPol[] = u"Software\\Microsoft\\Internet Explorer\\Low Rights\\ElevationPolicy";
+        if (regopen(hklm, (const WCHAR *)kPol, 0, 0x20019 /* KEY_READ */, &hk) == 0 && hk)
+            regclose(hk);
+    }
+    __atomic_add_fetch(&g_ie_elev_epoch, 1, __ATOMIC_RELEASE);
+    return S_OK;
+}
+
+static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, const char *lpcstrUrl, int nShowCmd)
+{
+    (void)hInst;
+    if (!lpcstrUrl) return;
+    std::string raw;
+    if (!read_guest_astr_web(lpcstrUrl, raw) || raw.empty()) return;
+    std::u16string target;
+    if (!acp_to_u16_web(raw, target)) return;
+
+    /* If lpcstrUrl names an existing .url file, extract URL= from [InternetShortcut] */
+    if (target.size() >= 4) {
+        size_t n = target.size();
+        bool is_url_file = (target[n - 4] == '.' &&
+                            (target[n - 3] == 'u' || target[n - 3] == 'U') &&
+                            (target[n - 2] == 'r' || target[n - 2] == 'R') &&
+                            (target[n - 1] == 'l' || target[n - 1] == 'L'));
+        if (is_url_file) {
+            auto cf = api_web<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+            auto rf = api_web<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+            auto ch = api_web<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (cf && rf && ch) {
+                HANDLE hf = cf((const WCHAR *)target.c_str(), 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
+                if (hf != (HANDLE)(LONG_PTR)-1) {
+                    char ini[4096];
+                    DWORD got = 0;
+                    if (rf(hf, ini, sizeof(ini) - 1, &got, nullptr) && got > 0) {
+                        ini[got] = 0;
+                        std::string s(ini, got);
+                        size_t pos = 0;
+                        bool in_sec = false;
+                        while (pos < s.size()) {
+                            size_t nl = s.find('\n', pos);
+                            std::string line = (nl == std::string::npos) ? s.substr(pos) : s.substr(pos, nl - pos);
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (line == "[InternetShortcut]") in_sec = true;
+                            else if (!line.empty() && line[0] == '[') in_sec = false;
+                            else if (in_sec && line.size() > 4 &&
+                                     (line[0] == 'U' || line[0] == 'u') &&
+                                     (line[1] == 'R' || line[1] == 'r') &&
+                                     (line[2] == 'L' || line[2] == 'l') && line[3] == '=') {
+                                std::u16string extracted;
+                                if (acp_to_u16_web(line.substr(4), extracted) && !extracted.empty())
+                                    target = std::move(extracted);
+                                break;
+                            }
+                            if (nl == std::string::npos) break;
+                            pos = nl + 1;
+                        }
+                    }
+                    ch(hf);
+                }
+            }
+        }
+    }
+
+    auto shellex = api_web<HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int)>("shell32", "ShellExecuteW");
+    if (shellex) {
+        static const char16_t kOpen[] = u"open";
+        shellex(hWnd, (const WCHAR *)kOpen, (const WCHAR *)target.c_str(), nullptr, nullptr, nShowCmd ? nShowCmd : 1);
+    }
+}
+
+static WINAPI LONG tt_SetQueryNetSessionCount(DWORD session_op)
+{
+    switch (session_op) {
+    case 0: /* SESSION_QUERY */
+        return __atomic_load_n(&g_ie_session_count, __ATOMIC_ACQUIRE);
+    case 1: /* SESSION_INCREMENT */
+        return __atomic_add_fetch(&g_ie_session_count, 1, __ATOMIC_ACQ_REL);
+    case 2: /* SESSION_DECREMENT */
+        return __atomic_sub_fetch(&g_ie_session_count, 1, __ATOMIC_ACQ_REL);
+    default:
+        return 0;
+    }
+}
+
+TT_EXPORTS("ieframe", ieframe,
+    TT_X(IEGetWriteableHKCU),
+    TT_X(IERefreshElevationPolicy),
+    TT_X(OpenURL),
+    TT_X(SetQueryNetSessionCount),
+    { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
+    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+
+/* ================================================================== mshtml.dll (5) & npmshtml.dll (3) */
+
+static WINAPI int16_t tt_mshtml_NP_GetEntryPoints(NPPluginFuncs_ *funcs)
+{
+    if (!funcs || !tt_mem_writable(funcs, sizeof(uint16_t) * 2)) return NPERR_INVALID_FUNCTABLE_;
+    uint16_t sz = 0;
+    memcpy(&sz, &funcs->size, sizeof sz);
+    size_t write_sz = (sz == 0 || sz >= sizeof(NPPluginFuncs_)) ? sizeof(NPPluginFuncs_) : (size_t)sz;
+    if (write_sz < sizeof(uint16_t) * 2 || !tt_mem_writable(funcs, write_sz)) return NPERR_INVALID_FUNCTABLE_;
+
+    NPPluginFuncs_ full = {};
+    full.size = (uint16_t)write_sz;
+    full.version = (0 << 8) | 25; /* NP_VERSION_MAJOR=0, NP_VERSION_MINOR=25 */
+    full.newp = npp_new;
+    full.destroy = npp_destroy;
+    full.setwindow = npp_setwindow;
+    full.newstream = npp_newstream;
+    full.destroystream = npp_destroystream;
+    full.asfile = npp_asfile;
+    full.writeready = npp_writeready;
+    full.write = npp_write;
+    full.print = npp_print;
+    full.event = npp_event;
+    full.urlnotify = npp_urlnotify;
+    full.javaClass = nullptr;
+    full.getvalue = npp_getvalue;
+    full.setvalue = npp_setvalue;
+    full.gotfocus = npp_gotfocus;
+    full.lostfocus = npp_lostfocus;
+
+    memcpy(funcs, &full, write_sz);
+    return NPERR_NO_ERROR_;
+}
+
+static WINAPI DWORD tt_RNIGetCompatibleVersion()
+{
+    return 0x20000;
+}
+
+static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, void *pvarArgIn,
+                                        WCHAR *pchOptions, void *pvarArgOut)
+{
+    (void)hwndParent; (void)pvarArgIn;
+    if (pvarArgOut) {
+        if (!tt_mem_writable(pvarArgOut, sizeof(WORD))) return E_POINTER;
+        WORD vt_empty = 0;
+        memcpy(pvarArgOut, &vt_empty, sizeof vt_empty);
+    }
+    if (!pMk) return E_INVALIDARG_;
+    if (pchOptions) {
+        std::u16string opts;
+        if (!read_guest_wstr_web(pchOptions, opts)) return E_INVALIDARG_;
+    }
+
+    auto cbc = api_web<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+    auto cofree = api_web<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+    ttcom::IBindCtx *bc = nullptr;
+    if (cbc) cbc(0, &bc);
+    WCHAR *dn = nullptr;
+    HRESULT hr = pMk->GetDisplayName(bc, nullptr, &dn);
+    if (dn && cofree) cofree(dn);
+    if (bc) bc->Release();
+    if (FAILED(hr)) return hr;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_RunHTMLApplication(HINSTANCE hinst, HINSTANCE hPrevInst, char *szCmdLine, INT nCmdShow)
+{
+    (void)hinst; (void)hPrevInst; (void)nCmdShow;
+    if (!szCmdLine) return S_OK;
+    std::string cmd;
+    if (!read_guest_astr_web(szCmdLine, cmd)) return E_INVALIDARG_;
+    /* Trim leading whitespace and optional surrounding quotes */
+    size_t i = 0;
+    while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
+    if (i >= cmd.size()) return S_OK;
+    std::string path;
+    if (cmd[i] == '"') {
+        size_t q = cmd.find('"', i + 1);
+        path = (q == std::string::npos) ? cmd.substr(i + 1) : cmd.substr(i + 1, q - i - 1);
+    } else {
+        size_t sp = cmd.find_first_of(" \t", i);
+        path = (sp == std::string::npos) ? cmd.substr(i) : cmd.substr(i, sp - i);
+    }
+    if (path.empty()) return S_OK;
+    std::u16string wpath;
+    if (!acp_to_u16_web(path, wpath)) return E_INVALIDARG_;
+    auto gfa = api_web<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (gfa && gfa((const WCHAR *)wpath.c_str()) == 0xFFFFFFFFu)
+        return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+    return S_OK;
+}
+
+static WINAPI void tt_PrintHTML(HWND hwnd, HINSTANCE handle, const char *cmdline, INT show)
+{
+    (void)hwnd; (void)handle; (void)show;
+    if (!cmdline) return;
+    std::string cmd;
+    read_guest_astr_web(cmdline, cmd);
+}
+
+TT_EXPORTS("mshtml", mshtml,
+    { "NP_GetEntryPoints", (void *)tt_mshtml_NP_GetEntryPoints },
+    TT_X(PrintHTML),
+    TT_X(RNIGetCompatibleVersion),
+    TT_X(RunHTMLApplication),
+    TT_X(ShowHTMLDialog),
+    { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
+    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+
+static WINAPI int16_t tt_npmshtml_NP_Initialize(void *funcs)
+{
+    if (funcs && !tt_mem_readable(funcs, sizeof(uint16_t))) return NPERR_INVALID_FUNCTABLE_;
+    __atomic_store_n(&g_np_browser_funcs, funcs, __ATOMIC_RELEASE);
+    return NPERR_NO_ERROR_;
+}
+
+static WINAPI int16_t tt_npmshtml_NP_Shutdown()
+{
+    __atomic_store_n(&g_np_browser_funcs, (void *)nullptr, __ATOMIC_RELEASE);
+    return NPERR_NO_ERROR_;
+}
+
+TT_EXPORTS("npmshtml", npmshtml,
+    { "NP_GetEntryPoints", (void *)tt_mshtml_NP_GetEntryPoints },
+    { "NP_Initialize", (void *)tt_npmshtml_NP_Initialize },
+    { "NP_Shutdown", (void *)tt_npmshtml_NP_Shutdown })
+
+/* ================================================================== bcp47langs.dll exports (2) */
+
+static WINAPI HRESULT tt_GetFontFallbackLanguageList(const WCHAR *lang, SIZE_T buffer_length,
+                                                     WCHAR *buffer, SIZE_T *required_buffer_length)
+{
+    if (!buffer_length || !buffer || !required_buffer_length) return E_INVALIDARG_;
+    if (!tt_mem_writable(required_buffer_length, sizeof(SIZE_T))) return E_POINTER;
+    size_t buf_bytes = 0;
+    if (!tt::checked_mul((size_t)buffer_length, sizeof(WCHAR), &buf_bytes) || !tt_mem_writable(buffer, buf_bytes))
+        return E_POINTER;
+
+    std::u16string tag, norm;
+    if (!lang) {
+        auto gudl = api_web<int (WINAPI *)(WCHAR *, int)>("kernel32", "GetUserDefaultLocaleName");
+        WCHAR loc[128] = {};
+        if (gudl && gudl(loc, 128) > 0 && loc[0] && read_guest_wstr_web(loc, tag) &&
+            normalize_and_validate_bcp47(tag, norm)) {
+            /* ok */
+        } else {
+            norm = u"en-US";
+        }
+    } else {
+        if (!read_guest_wstr_web(lang, tag)) return E_INVALIDARG_;
+        if (!normalize_and_validate_bcp47(tag, norm)) return E_INVALIDARG_;
+    }
+
+    std::u16string result = norm;
+    if (!(norm.size() >= 2 && norm[0] == 'e' && norm[1] == 'n' && (norm.size() == 2 || norm[2] == '-'))) {
+        result.append(u";en-US");
+    }
+
+    SIZE_T req = (SIZE_T)(result.size() + 1);
+    memcpy(required_buffer_length, &req, sizeof req);
+    if (buffer_length < req) return E_NOT_SUFFICIENT_BUF_;
+
+    memcpy(buffer, result.data(), result.size() * sizeof(WCHAR));
+    buffer[result.size()] = 0;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
+{
+    if (!langs || !tt_mem_writable(langs, sizeof(void *))) return E_INVALIDARG_;
+    *langs = nullptr;
+
+    WCHAR sep = delim ? delim : (WCHAR)';';
+    std::u16string joined;
+
+    auto gupul = api_web<BOOL (WINAPI *)(DWORD, ULONG *, WCHAR *, ULONG *)>("kernel32", "GetUserPreferredUILanguages");
+    if (gupul) {
+        ULONG num = 0, cch = 0;
+        if (gupul(0x00000008 /* MUI_LANGUAGE_NAME */, &num, nullptr, &cch) && cch > 1 && cch < 65536) {
+            std::vector<WCHAR> buf(cch, 0);
+            if (gupul(0x00000008, &num, buf.data(), &cch)) {
+                size_t i = 0;
+                while (i < buf.size() && buf[i] != 0) {
+                    size_t start = i;
+                    while (i < buf.size() && buf[i] != 0) i++;
+                    std::u16string raw((const char16_t *)(buf.data() + start), i - start);
+                    std::u16string norm;
+                    if (normalize_and_validate_bcp47(raw, norm)) {
+                        if (!joined.empty()) joined.push_back((char16_t)sep);
+                        joined.append(norm);
+                    }
+                    i++;
+                }
+            }
+        }
+    }
+
+    if (joined.empty()) {
+        auto gudl = api_web<int (WINAPI *)(WCHAR *, int)>("kernel32", "GetUserDefaultLocaleName");
+        WCHAR loc[128] = {};
+        if (gudl && gudl(loc, 128) > 0 && loc[0]) {
+            std::u16string raw, norm;
+            if (read_guest_wstr_web(loc, raw) && normalize_and_validate_bcp47(raw, norm))
+                joined = std::move(norm);
+        }
+    }
+    if (joined.empty()) joined = u"en-US";
+
+    auto wcs = api_web<HRESULT (WINAPI *)(const WCHAR *, uint32_t, void **)>("combase", "WindowsCreateString");
+    if (!wcs) return E_FAIL_;
+    return wcs((const WCHAR *)joined.c_str(), (uint32_t)joined.size(), langs);
+}
+
+TT_EXPORTS("bcp47langs", bcp47langs,
+    TT_X(GetFontFallbackLanguageList),
+    TT_X(GetUserLanguages))
+
+/* ================================================================== scrrun.dll export (1) */
+
+static WINAPI HRESULT tt_DoOpenPipeStream(HANDLE pipe, LONG mode, ITextStream_sr **ret)
+{
+    if (!ret || !tt_mem_writable(ret, sizeof(ITextStream_sr *))) return E_POINTER;
+    *ret = nullptr;
+    if (!pipe || pipe == (HANDLE)(LONG_PTR)-1) return E_INVALIDARG_;
+    if (mode != 1 && mode != 2 && mode != 8) return E_INVALIDARG_;
+    *ret = new PipeTextStreamObj(pipe, mode);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_scrrun_DllCanUnloadNow()
+{
+    return __atomic_load_n(&g_scrrun_locks, __ATOMIC_ACQUIRE) == 0 ? S_OK : S_FALSE;
+}
+
+TT_EXPORTS("scrrun", scrrun,
+    TT_X(DoOpenPipeStream),
+    { "DllCanUnloadNow", (void *)tt_scrrun_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })

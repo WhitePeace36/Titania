@@ -240,3 +240,7 @@ tests/p1_closure_434.c  ^p1_closure_434\b
 src/wic_proxy.cpp       ^(p2_ui_435|wic|export_parity|builtin)\b
 src/shdocvw.cpp         ^(p2_ui_435|export_parity|builtin)\b
 tests/p2_ui_435.c       ^p2_ui_435\b
+src/xmllite.cpp         ^(p2_web_436|export_parity|builtin)\b
+src/hlink.cpp           ^(p2_web_436|urlmon|export_parity|builtin)\b
+src/p2_web_ext.cpp      ^(p2_web_436|urlmon|export_parity|builtin)\b
+tests/p2_web_436.c      ^p2_web_436\b
