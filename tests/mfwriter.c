@@ -1091,6 +1091,149 @@ static void test_writer_lows(void)
     }
 }
 
+/* Topic 394: FFmpeg-backed archive media sinks muxed via MFCreateSinkWriterFromMediaSink */
+static void test_archive_sinks_media(void)
+{
+    HMODULE hmf = GetModuleHandleA("mf.dll");
+    if (!hmf) hmf = LoadLibraryA("mf.dll");
+    onstream_t onstream = (onstream_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateMFByteStreamOnStream");
+    typedef HRESULT (WINAPI *av_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaType *, IMFMediaSink **);
+    typedef HRESULT (WINAPI *aud_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaSink **);
+    av_sink_t pMPEG4 = hmf ? (av_sink_t)(void *)GetProcAddress(hmf, "MFCreateMPEG4MediaSink") : NULL;
+    av_sink_t pFMPEG4 = hmf ? (av_sink_t)(void *)GetProcAddress(hmf, "MFCreateFMPEG4MediaSink") : NULL;
+    av_sink_t p3GP = hmf ? (av_sink_t)(void *)GetProcAddress(hmf, "MFCreate3GPMediaSink") : NULL;
+    aud_sink_t pADTS = hmf ? (aud_sink_t)(void *)GetProcAddress(hmf, "MFCreateADTSMediaSink") : NULL;
+    CHECK(onstream && pMPEG4 && pFMPEG4 && p3GP && pADTS);
+    if (!onstream || !pMPEG4 || !pFMPEG4 || !p3GP || !pADTS) return;
+
+    IMFMediaType *h264 = h264_type(), *aac = aac_type();
+    IMFMediaType *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+    IMFMediaType *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+
+    /* 1. MFCreateMPEG4MediaSink (video + audio) -> read back with SourceReader */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pMPEG4(bs, h264, aac, &sink) == S_OK && sink);
+        if (sink) {
+            CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+            if (w) {
+                CHECK(IMFSinkWriter_SetInputMediaType(w, 0, nv12, NULL) == S_OK);
+                CHECK(IMFSinkWriter_SetInputMediaType(w, 1, pcm, NULL) == S_OK);
+                CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+                for (int k = 0; k < 8; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK); IMFSample_Release(s); }
+                for (int k = 0; k < 4; k++) { IMFSample *s = tone(k, 4410); CHECK(IMFSinkWriter_WriteSample(w, 1, s) == S_OK); IMFSample_Release(s); }
+                CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+                IMFSinkWriter_Release(w);
+            }
+            IMFMediaSink_Shutdown(sink);
+            IMFMediaSink_Release(sink);
+        }
+        QWORD len = 0;
+        CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len > 500);
+        IMFSourceReader *r = NULL;
+        IMFByteStream_SetCurrentPosition(bs, 0);
+        CHECK(MFCreateSourceReaderFromByteStream(bs, NULL, &r) == S_OK && r);
+        if (r) {
+            CHECK(count_samples(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL) >= 6);
+            IMFSourceReader_Release(r);
+        }
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    /* 2. MFCreateFMPEG4MediaSink (fragmented MP4 with moof atom) */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pFMPEG4(bs, h264, NULL, &sink) == S_OK && sink);
+        if (sink) {
+            CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+            if (w) {
+                CHECK(IMFSinkWriter_SetInputMediaType(w, 0, nv12, NULL) == S_OK);
+                CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+                for (int k = 0; k < 6; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK); IMFSample_Release(s); }
+                CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+                IMFSinkWriter_Release(w);
+            }
+            IMFMediaSink_Shutdown(sink);
+            IMFMediaSink_Release(sink);
+        }
+        QWORD len = 0;
+        CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len > 200);
+        if (len > 200 && len < 2 * 1024 * 1024) {
+            BYTE *buf = malloc((size_t)len);
+            ULONG got = 0;
+            IMFByteStream_SetCurrentPosition(bs, 0);
+            CHECK(IMFByteStream_Read(bs, buf, (ULONG)len, &got) == S_OK && got == (ULONG)len);
+            BOOL has_moof = FALSE;
+            for (ULONG i = 0; i + 4 <= got; i++) if (!memcmp(buf + i, "moof", 4)) { has_moof = TRUE; break; }
+            CHECK(has_moof);
+            free(buf);
+        }
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    /* 3. MFCreate3GPMediaSink & MFCreateADTSMediaSink */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(p3GP(bs, h264, aac, &sink) == S_OK && sink);
+        if (sink) {
+            CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+            if (w) {
+                CHECK(IMFSinkWriter_SetInputMediaType(w, 0, nv12, NULL) == S_OK);
+                CHECK(IMFSinkWriter_SetInputMediaType(w, 1, pcm, NULL) == S_OK);
+                CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+                for (int k = 0; k < 5; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK); IMFSample_Release(s); }
+                for (int k = 0; k < 3; k++) { IMFSample *s = tone(k, 4410); CHECK(IMFSinkWriter_WriteSample(w, 1, s) == S_OK); IMFSample_Release(s); }
+                CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+                IMFSinkWriter_Release(w);
+            }
+            IMFMediaSink_Shutdown(sink);
+            IMFMediaSink_Release(sink);
+        }
+        QWORD len = 0;
+        CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len > 200);
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pADTS(bs, aac, &sink) == S_OK && sink);
+        if (sink) {
+            CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+            if (w) {
+                CHECK(IMFSinkWriter_SetInputMediaType(w, 0, pcm, NULL) == S_OK);
+                CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+                for (int k = 0; k < 4; k++) { IMFSample *s = tone(k, 4410); CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK); IMFSample_Release(s); }
+                CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+                IMFSinkWriter_Release(w);
+            }
+            IMFMediaSink_Shutdown(sink);
+            IMFMediaSink_Release(sink);
+        }
+        QWORD len = 0;
+        CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len > 100);
+        if (len >= 2) {
+            BYTE hdr[2] = { 0 }; ULONG got = 0;
+            IMFByteStream_SetCurrentPosition(bs, 0);
+            CHECK(IMFByteStream_Read(bs, hdr, 2, &got) == S_OK && got == 2 && hdr[0] == 0xFF && (hdr[1] & 0xF0) == 0xF0);
+        }
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    IMFMediaType_Release(h264); IMFMediaType_Release(aac);
+    IMFMediaType_Release(nv12); IMFMediaType_Release(pcm);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE mfplat = LoadLibraryA("mfplat.dll"), evr = LoadLibraryA("evr.dll");
@@ -1123,6 +1266,7 @@ int main(int argc, char **argv)
             test_writer_passthrough_dts();
             test_writer_audio_gaps();
             test_writer_lows();
+            test_archive_sinks_media();
         }
         if (!have_mp4) skip = have_wav ? "this FFmpeg has no mp4 muxer (only the sample grabber sink was tested)"
                                        : "this FFmpeg has no mp4 or wav muxer (only the sample grabber sink was tested)";

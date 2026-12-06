@@ -20,6 +20,7 @@
 #include <mftransform.h>
 #include <evr.h>
 #include <wmcodecdsp.h>
+#include <propsys.h>
 
 static int fails;
 /* not in mingw's headers */
@@ -2685,6 +2686,398 @@ static void test_audit_a4b_media(void)
     }
 }
 
+/* ================================================================== Topic 394: archive sinks, sequencer source, named property store */
+
+DEFINE_GUID(IID_IMFSequencerSource_t, 0x197cd219, 0x19cb, 0x4de1, 0xa6, 0x4c, 0xac, 0xf2, 0xed, 0xcb, 0xe5, 0x9e);
+DEFINE_GUID(MFAudioFormat_Dolby_AC3_t, 0xe06d802c, 0xdb46, 0x11cf, 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea);
+
+typedef struct IMFSequencerSource_t IMFSequencerSource_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IMFSequencerSource_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IMFSequencerSource_t *);
+    ULONG   (WINAPI *Release)(IMFSequencerSource_t *);
+    HRESULT (WINAPI *AppendTopology)(IMFSequencerSource_t *, IMFTopology *, DWORD, MFSequencerElementId *);
+    HRESULT (WINAPI *DeleteTopology)(IMFSequencerSource_t *, MFSequencerElementId);
+    HRESULT (WINAPI *GetPresentationContext)(IMFSequencerSource_t *, IMFPresentationDescriptor *, MFSequencerElementId *, IMFTopology **);
+    HRESULT (WINAPI *UpdateTopology)(IMFSequencerSource_t *, MFSequencerElementId, IMFTopology *);
+    HRESULT (WINAPI *UpdateTopologyFlags)(IMFSequencerSource_t *, MFSequencerElementId, DWORD);
+} IMFSequencerSourceVtbl_t;
+struct IMFSequencerSource_t { const IMFSequencerSourceVtbl_t *lpVtbl; };
+
+static IMFByteStream *make_mem_bytestream(IStream **out_stm)
+{
+    typedef HRESULT (WINAPI *onstream_t)(IStream *, IMFByteStream **);
+    IStream *stm = NULL;
+    IMFByteStream *bs = NULL;
+    onstream_t fn = (onstream_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateMFByteStreamOnStream");
+    if (!fn || CreateStreamOnHGlobal(NULL, TRUE, &stm) != S_OK || !stm) return NULL;
+    if (fn(stm, &bs) != S_OK || !bs) { IStream_Release(stm); return NULL; }
+    *out_stm = stm;
+    return bs;
+}
+
+static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_streams, BOOL expect_initial_type, const GUID *first_major, IMFMediaType *set_type)
+{
+    DWORD caps = 0, n = 0, id = 99;
+    IMFStreamSink *ss = NULL, *ss2 = NULL;
+    IMFMediaSink *back = NULL;
+    IMFMediaTypeHandler *h = NULL;
+    IMFMediaType *mt = NULL;
+    IMFPresentationClock *clock = NULL, *got_clock = NULL;
+    IMFFinalizableMediaSink *fin = NULL;
+    GUID major = { 0 };
+
+    CHECK(IMFMediaSink_GetCharacteristics(sink, NULL) == E_POINTER);
+    CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK &&
+          (caps & MEDIASINK_FIXED_STREAMS) && (caps & MEDIASINK_RATELESS));
+    CHECK(IMFMediaSink_AddStreamSink(sink, 9, NULL, &ss) == MF_E_STREAMSINKS_FIXED && !ss);
+    CHECK(IMFMediaSink_RemoveStreamSink(sink, 0) == MF_E_STREAMSINKS_FIXED);
+    CHECK(IMFMediaSink_GetStreamSinkCount(sink, NULL) == E_POINTER);
+    CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == expected_streams);
+    CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, expected_streams, &ss) == MF_E_INVALIDINDEX && !ss);
+    CHECK(IMFMediaSink_GetStreamSinkById(sink, 99, &ss) == MF_E_INVALIDSTREAMNUMBER && !ss);
+    CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+    if (!ss) return;
+
+    CHECK(IMFStreamSink_GetIdentifier(ss, NULL) == E_POINTER);
+    CHECK(IMFStreamSink_GetIdentifier(ss, &id) == S_OK && id == 0);
+    CHECK(IMFMediaSink_GetStreamSinkById(sink, id, &ss2) == S_OK && ss2 == ss);
+    if (ss2) IMFStreamSink_Release(ss2);
+    CHECK(IMFStreamSink_GetMediaSink(ss, &back) == S_OK && back == sink);
+    if (back) IMFMediaSink_Release(back);
+
+    CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &h) == S_OK && h);
+    if (h) {
+        DWORD mcount = 0;
+        CHECK(IMFMediaTypeHandler_GetMajorType(h, &major) == S_OK && IsEqualGUID(&major, first_major));
+        CHECK(IMFMediaTypeHandler_GetMediaTypeCount(h, &mcount) == S_OK && mcount >= 1);
+        CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 0, &mt) == S_OK && mt);
+        if (mt) { IMFMediaType_Release(mt); mt = NULL; }
+        CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, mcount, &mt) == MF_E_NO_MORE_TYPES && !mt);
+        if (expect_initial_type) {
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &mt) == S_OK && mt);
+            if (mt) { IMFMediaType_Release(mt); mt = NULL; }
+        } else {
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &mt) == MF_E_NOT_INITIALIZED && !mt);
+            if (set_type) {
+                CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, set_type, NULL) == S_OK);
+                CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, set_type) == S_OK);
+                CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &mt) == S_OK && mt);
+                if (mt) { IMFMediaType_Release(mt); mt = NULL; }
+            }
+        }
+        IMFMediaTypeHandler_Release(h);
+    }
+
+    CHECK(IMFMediaSink_GetPresentationClock(sink, &got_clock) == MF_E_NO_CLOCK && !got_clock);
+    CHECK(MFCreatePresentationClock(&clock) == S_OK && clock);
+    if (clock) {
+        IMFPresentationTimeSource *ts = NULL;
+        MFCreateSystemTimeSource(&ts);
+        if (ts) { IMFPresentationClock_SetTimeSource(clock, ts); IMFPresentationTimeSource_Release(ts); }
+        CHECK(IMFMediaSink_SetPresentationClock(sink, clock) == S_OK);
+        CHECK(IMFMediaSink_GetPresentationClock(sink, &got_clock) == S_OK && got_clock == clock);
+        if (got_clock) IMFPresentationClock_Release(got_clock);
+        CHECK(IMFPresentationClock_Start(clock, 0) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)ss, MEStreamSinkStarted, 2000, NULL) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)ss, MEStreamSinkRequestSample, 2000, NULL) == S_OK);
+        PROPVARIANT ctx, got_ctx;
+        PropVariantInit(&ctx); PropVariantInit(&got_ctx);
+        ctx.vt = VT_UI4; ctx.ulVal = 0x55AA;
+        CHECK(IMFStreamSink_PlaceMarker(ss, MFSTREAMSINK_MARKER_ENDOFSEGMENT, NULL, &ctx) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)ss, MEStreamSinkMarker, 2000, &got_ctx) == S_OK);
+        CHECK(got_ctx.vt == VT_UI4 && got_ctx.ulVal == 0x55AA);
+        PropVariantClear(&got_ctx);
+        CHECK(IMFStreamSink_Flush(ss) == S_OK);
+        CHECK(IMFPresentationClock_Stop(clock) == S_OK);
+        IMFPresentationClock_Release(clock);
+    }
+
+    CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin) == S_OK && fin);
+    if (fin) {
+        AsyncCb cb = { { &ac_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+        CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, NULL, NULL) == E_POINTER);
+        CHECK(IMFFinalizableMediaSink_EndFinalize(fin, NULL) == E_POINTER);
+        CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
+        CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.result != NULL);
+        if (cb.result) {
+            CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.result) == S_OK);
+            IMFAsyncResult_Release(cb.result);
+            cb.result = NULL;
+        }
+        CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == MF_E_INVALIDREQUEST);
+        CHECK(ac_idle(&cb));
+        CloseHandle(cb.done);
+        IMFFinalizableMediaSink_Release(fin);
+    }
+
+    CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
+    CHECK(IMFMediaSink_Shutdown(sink) == MF_E_SHUTDOWN);
+    CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == MF_E_SHUTDOWN);
+    CHECK(IMFStreamSink_Flush(ss) == MF_E_STREAMSINK_REMOVED);
+    IMFStreamSink_Release(ss);
+}
+
+static void test_archive_sinks_basic(void)
+{
+    HMODULE hmf = GetModuleHandleA("mf.dll");
+    if (!hmf) hmf = LoadLibraryA("mf.dll");
+    CHECK(hmf != NULL);
+    if (!hmf) return;
+
+    typedef HRESULT (WINAPI *av_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaType *, IMFMediaSink **);
+    typedef HRESULT (WINAPI *mp3_sink_t)(IMFByteStream *, IMFMediaSink **);
+    typedef HRESULT (WINAPI *aud_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaSink **);
+
+    av_sink_t pMPEG4 = (av_sink_t)(void *)GetProcAddress(hmf, "MFCreateMPEG4MediaSink");
+    av_sink_t pFMPEG4 = (av_sink_t)(void *)GetProcAddress(hmf, "MFCreateFMPEG4MediaSink");
+    av_sink_t p3GP = (av_sink_t)(void *)GetProcAddress(hmf, "MFCreate3GPMediaSink");
+    mp3_sink_t pMP3 = (mp3_sink_t)(void *)GetProcAddress(hmf, "MFCreateMP3MediaSink");
+    aud_sink_t pAC3 = (aud_sink_t)(void *)GetProcAddress(hmf, "MFCreateAC3MediaSink");
+    aud_sink_t pADTS = (aud_sink_t)(void *)GetProcAddress(hmf, "MFCreateADTSMediaSink");
+    CHECK(pMPEG4 && pFMPEG4 && p3GP && pMP3 && pAC3 && pADTS);
+    if (!pMPEG4 || !pFMPEG4 || !p3GP || !pMP3 || !pAC3 || !pADTS) return;
+
+    IStream *stm = NULL;
+    IMFByteStream *bs = make_mem_bytestream(&stm);
+    CHECK(bs != NULL);
+    if (!bs) return;
+
+    IMFMediaType *h264 = video_type(&MFVideoFormat_H264, 64, 48);
+    IMFMediaType *rgb = video_type(&MFVideoFormat_RGB32, 64, 48);
+    IMFMediaType *aac = audio_type(&MFAudioFormat_AAC, 44100, 2, 16);
+    IMFMediaType *mp3 = audio_type(&MFAudioFormat_MP3, 44100, 2, 16);
+    IMFMediaType *ac3 = audio_type(&MFAudioFormat_Dolby_AC3_t, 48000, 2, 16);
+    IMFMediaType *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+    IMFMediaSink *sink = (IMFMediaSink *)1;
+
+    /* invalid argument checks */
+    CHECK(pMPEG4(bs, h264, aac, NULL) == E_POINTER);
+    CHECK(pMPEG4(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+    CHECK(pFMPEG4(bs, h264, NULL, NULL) == E_POINTER);
+    CHECK(p3GP(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
+    CHECK(pMP3(bs, NULL) == E_POINTER);
+    CHECK(pMP3(NULL, &sink) == E_INVALIDARG && !sink);
+    CHECK(pAC3(bs, ac3, NULL) == E_POINTER);
+    CHECK(pAC3(bs, NULL, &sink) == E_INVALIDARG && !sink);
+    CHECK(pAC3(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+    CHECK(pADTS(bs, aac, NULL) == E_POINTER);
+    CHECK(pADTS(bs, NULL, &sink) == E_INVALIDARG && !sink);
+    CHECK(pADTS(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+
+    /* MPEG4 (video + audio) */
+    CHECK(pMPEG4(bs, h264, aac, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 2, TRUE, &MFMediaType_Video, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+
+    /* FMPEG4 (video only) */
+    CHECK(pFMPEG4(bs, h264, NULL, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Video, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+
+    /* 3GP (video + audio) */
+    CHECK(p3GP(bs, h264, aac, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 2, TRUE, &MFMediaType_Video, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+
+    /* MP3 (media type set via handler) */
+    CHECK(pMP3(bs, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 1, FALSE, &MFMediaType_Audio, mp3); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+
+    /* AC3 */
+    CHECK(pAC3(bs, ac3, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+
+    /* ADTS */
+    CHECK(pADTS(bs, aac, &sink) == S_OK && sink);
+    if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
+
+    IMFMediaType_Release(h264);
+    IMFMediaType_Release(rgb);
+    IMFMediaType_Release(aac);
+    IMFMediaType_Release(mp3);
+    IMFMediaType_Release(ac3);
+    IMFMediaType_Release(pcm);
+    IMFByteStream_Release(bs);
+    IStream_Release(stm);
+}
+
+static void test_sequencer_source(void)
+{
+    HMODULE hmf = GetModuleHandleA("mf.dll");
+    if (!hmf) hmf = LoadLibraryA("mf.dll");
+    CHECK(hmf != NULL);
+    if (!hmf) return;
+
+    typedef HRESULT (WINAPI *create_seq_t)(IUnknown *, IMFSequencerSource_t **);
+    create_seq_t pSeq = (create_seq_t)(void *)GetProcAddress(hmf, "MFCreateSequencerSource");
+    CHECK(pSeq != NULL);
+    if (!pSeq) return;
+
+    IMFSequencerSource_t *seq = (IMFSequencerSource_t *)1;
+    CHECK(pSeq(NULL, NULL) == E_POINTER);
+    CHECK(pSeq((IUnknown *)1, &seq) == E_INVALIDARG && !seq);
+    CHECK(pSeq(NULL, &seq) == S_OK && seq);
+    if (!seq) return;
+
+    IMFMediaSource *ms = NULL;
+    IMFMediaEventGenerator *gen = NULL;
+    IUnknown *u1 = NULL, *u2 = NULL;
+    CHECK(seq->lpVtbl->QueryInterface(seq, &IID_IMFMediaSource, (void **)&ms) == S_OK && ms);
+    CHECK(seq->lpVtbl->QueryInterface(seq, &IID_IMFMediaEventGenerator, (void **)&gen) == S_OK && gen);
+    CHECK(seq->lpVtbl->QueryInterface(seq, &IID_IUnknown, (void **)&u1) == S_OK && u1);
+    CHECK(IMFMediaSource_QueryInterface(ms, &IID_IUnknown, (void **)&u2) == S_OK && u2 == u1);
+    IUnknown_Release(u1); IUnknown_Release(u2);
+
+    DWORD caps = 0;
+    CHECK(IMFMediaSource_GetCharacteristics(ms, &caps) == S_OK && (caps & MFMEDIASOURCE_HAS_MULTIPLE_PRESENTATIONS));
+    IMFPresentationDescriptor *pd = (IMFPresentationDescriptor *)1;
+    CHECK(IMFMediaSource_CreatePresentationDescriptor(ms, &pd) == MF_E_NOT_INITIALIZED && !pd);
+
+    IMFTopology *t1 = NULL, *t2 = NULL, *t3 = NULL, *got_topo = NULL;
+    MFCreateTopology(&t1); MFCreateTopology(&t2); MFCreateTopology(&t3);
+    MFSequencerElementId id1 = 0, id2 = 0, id3 = 0, got_id = 0;
+    CHECK(seq->lpVtbl->AppendTopology(seq, NULL, 0, &id1) == E_POINTER);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t1, 0, NULL) == E_POINTER);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t1, 0xFF, &id1) == E_INVALIDARG);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t1, 0, &id1) == S_OK && id1 != 0);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t2, 0, &id2) == S_OK && id2 > id1);
+
+    pd = NULL;
+    CHECK(IMFMediaSource_CreatePresentationDescriptor(ms, &pd) == S_OK && pd);
+    if (pd) {
+        CHECK(seq->lpVtbl->GetPresentationContext(seq, NULL, &got_id, NULL) == E_POINTER);
+        CHECK(seq->lpVtbl->GetPresentationContext(seq, pd, &got_id, &got_topo) == S_OK && got_id == id1 && got_topo == t1);
+        if (got_topo) { IMFTopology_Release(got_topo); got_topo = NULL; }
+        IMFPresentationDescriptor *other_pd = NULL;
+        IMFMediaType *omt = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+        IMFStreamDescriptor *osd = NULL;
+        if (MFCreateStreamDescriptor(0, 1, &omt, &osd) == S_OK && osd) {
+            MFCreatePresentationDescriptor(1, &osd, &other_pd);
+            IMFStreamDescriptor_Release(osd);
+        }
+        IMFMediaType_Release(omt);
+        CHECK(other_pd != NULL);
+        if (other_pd) {
+            CHECK(seq->lpVtbl->GetPresentationContext(seq, other_pd, &got_id, &got_topo) == MF_E_NOT_FOUND && !got_topo);
+            IMFPresentationDescriptor_Release(other_pd);
+        }
+    }
+
+    CHECK(seq->lpVtbl->UpdateTopology(seq, 99999, t3) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
+    CHECK(seq->lpVtbl->UpdateTopology(seq, id2, NULL) == E_POINTER);
+    CHECK(seq->lpVtbl->UpdateTopology(seq, id2, t3) == S_OK);
+    CHECK(wait_event(gen, MESequencerSourceTopologyUpdated, 2000, NULL) == S_OK);
+
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, 99999, 0) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, 0x2) == E_INVALIDARG);
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, SequencerTopologyFlags_Last) == S_OK);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t3, 0, &id3) == MF_E_INVALIDREQUEST);
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, 0) == S_OK);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t3, SequencerTopologyFlags_Last, &id3) == S_OK && id3 > id2);
+
+    CHECK(seq->lpVtbl->DeleteTopology(seq, 99999) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
+    CHECK(seq->lpVtbl->DeleteTopology(seq, id1) == S_OK);
+    CHECK(seq->lpVtbl->DeleteTopology(seq, id1) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
+
+    if (pd) {
+        PROPVARIANT start; PropVariantInit(&start); start.vt = VT_I8; start.hVal.QuadPart = 0;
+        CHECK(IMFMediaSource_Start(ms, pd, &GUID_NULL, &start) == S_OK);
+        CHECK(wait_event(gen, MESourceStarted, 2000, NULL) == S_OK);
+        CHECK(IMFMediaSource_Pause(ms) == S_OK);
+        CHECK(wait_event(gen, MESourcePaused, 2000, NULL) == S_OK);
+        CHECK(IMFMediaSource_Stop(ms) == S_OK);
+        CHECK(wait_event(gen, MESourceStopped, 2000, NULL) == S_OK);
+        IMFPresentationDescriptor_Release(pd);
+    }
+
+    CHECK(IMFMediaSource_Shutdown(ms) == S_OK);
+    CHECK(IMFMediaSource_Shutdown(ms) == MF_E_SHUTDOWN);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t1, 0, &id1) == MF_E_SHUTDOWN);
+    CHECK(seq->lpVtbl->DeleteTopology(seq, id2) == MF_E_SHUTDOWN);
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, 0) == MF_E_SHUTDOWN);
+
+    IMFTopology_Release(t1); IMFTopology_Release(t2); IMFTopology_Release(t3);
+    IMFMediaEventGenerator_Release(gen);
+    IMFMediaSource_Release(ms);
+    CHECK(seq->lpVtbl->Release(seq) == 0);
+}
+
+static void test_named_property_store(void)
+{
+    HMODULE hmf = GetModuleHandleA("mf.dll");
+    if (!hmf) hmf = LoadLibraryA("mf.dll");
+    CHECK(hmf != NULL);
+    if (!hmf) return;
+
+    typedef HRESULT (WINAPI *create_nps_t)(INamedPropertyStore **);
+    create_nps_t pNPS = (create_nps_t)(void *)GetProcAddress(hmf, "CreateNamedPropertyStore");
+    CHECK(pNPS != NULL);
+    if (!pNPS) return;
+
+    INamedPropertyStore *nps = NULL;
+    CHECK(pNPS(NULL) == E_POINTER);
+    CHECK(pNPS(&nps) == S_OK && nps);
+    if (!nps) return;
+
+    DWORD count = 99;
+    BSTR bname = NULL;
+    PROPVARIANT pv, out;
+    PropVariantInit(&pv); PropVariantInit(&out);
+
+    CHECK(INamedPropertyStore_GetNameCount(nps, NULL) == E_POINTER);
+    CHECK(INamedPropertyStore_GetNameAt(nps, 0, NULL) == E_POINTER);
+    CHECK(INamedPropertyStore_GetNamedValue(nps, L"x", NULL) == E_POINTER);
+    CHECK(INamedPropertyStore_SetNamedValue(nps, L"x", NULL) == E_POINTER);
+    CHECK(INamedPropertyStore_GetNamedValue(nps, NULL, &out) == E_INVALIDARG);
+    CHECK(INamedPropertyStore_SetNamedValue(nps, NULL, &pv) == E_INVALIDARG);
+    CHECK(INamedPropertyStore_GetNameCount(nps, &count) == S_OK && count == 0);
+    CHECK(INamedPropertyStore_GetNameAt(nps, 0, &bname) == E_INVALIDARG && !bname);
+
+    /* Missing property -> S_OK + VT_EMPTY */
+    out.vt = VT_UI4; out.ulVal = 123;
+    CHECK(INamedPropertyStore_GetNamedValue(nps, L"DoesNotExist", &out) == S_OK && out.vt == VT_EMPTY);
+
+    /* Set UI4, LPWSTR, and VT_UNKNOWN */
+    pv.vt = VT_UI4; pv.ulVal = 42;
+    CHECK(INamedPropertyStore_SetNamedValue(nps, L"Answer", &pv) == S_OK);
+    pv.vt = VT_LPWSTR; pv.pwszVal = L"Titania";
+    CHECK(INamedPropertyStore_SetNamedValue(nps, L"Name", &pv) == S_OK);
+    IMFAttributes *unk_obj = NULL;
+    MFCreateAttributes(&unk_obj, 0);
+    pv.vt = VT_UNKNOWN; pv.punkVal = (IUnknown *)unk_obj;
+    CHECK(INamedPropertyStore_SetNamedValue(nps, L"Obj", &pv) == S_OK);
+
+    CHECK(INamedPropertyStore_GetNameCount(nps, &count) == S_OK && count == 3);
+    CHECK(INamedPropertyStore_GetNameAt(nps, 0, &bname) == S_OK && bname && !wcscmp(bname, L"Answer"));
+    if (bname) { SysFreeString(bname); bname = NULL; }
+    CHECK(INamedPropertyStore_GetNameAt(nps, 1, &bname) == S_OK && bname && !wcscmp(bname, L"Name"));
+    if (bname) { SysFreeString(bname); bname = NULL; }
+
+    /* Case-insensitive get */
+    CHECK(INamedPropertyStore_GetNamedValue(nps, L"answer", &out) == S_OK && out.vt == VT_UI4 && out.ulVal == 42);
+    PropVariantClear(&out);
+    CHECK(INamedPropertyStore_GetNamedValue(nps, L"NAME", &out) == S_OK && out.vt == VT_LPWSTR && out.pwszVal && !wcscmp(out.pwszVal, L"Titania"));
+    PropVariantClear(&out);
+
+    /* Overwrite & delete via VT_EMPTY */
+    pv.vt = VT_UI4; pv.ulVal = 99;
+    CHECK(INamedPropertyStore_SetNamedValue(nps, L"ANSWER", &pv) == S_OK);
+    CHECK(INamedPropertyStore_GetNameCount(nps, &count) == S_OK && count == 3);
+    CHECK(INamedPropertyStore_GetNamedValue(nps, L"Answer", &out) == S_OK && out.vt == VT_UI4 && out.ulVal == 99);
+    PropVariantClear(&out);
+
+    PropVariantInit(&pv);
+    CHECK(INamedPropertyStore_SetNamedValue(nps, L"obj", &pv) == S_OK);
+    CHECK(INamedPropertyStore_GetNameCount(nps, &count) == S_OK && count == 2);
+    CHECK(INamedPropertyStore_GetNamedValue(nps, L"Obj", &out) == S_OK && out.vt == VT_EMPTY);
+    /* unk_obj should now only have our local reference */
+    CHECK(IMFAttributes_Release(unk_obj) == 0);
+
+    CHECK(INamedPropertyStore_Release(nps) == 0);
+}
+
 int main(int argc, char **argv)
 {
     BOOL media = argc > 1 && !strcmp(argv[1], "media");
@@ -2707,6 +3100,9 @@ int main(int argc, char **argv)
     test_device_sources();
     test_mf_parity();
     test_audit_a4b_basic();
+    test_archive_sinks_basic();
+    test_sequencer_source();
+    test_named_property_store();
     if (media) {
         test_resolver_files();
         test_media_source();
