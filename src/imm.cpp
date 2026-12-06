@@ -522,7 +522,7 @@ static WINAPI DWORD tt_ImmGetCandidateListW(void *himc, DWORD index, void *buf, 
 static WINAPI DWORD tt_ImmGetCandidateListA(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
 static DWORD candidate_list_count(void *himc, DWORD *count)
 {
-    if (count) *count = 0;
+    if (count && tt_mem_writable(count, sizeof(DWORD))) *count = 0;
     imc_ref c = ctx_of(himc);
     if (!c || !count) return 0;
     return 0;

@@ -172,15 +172,61 @@ static void test_ber(void)
     ldap_value_freeA(out_v);
     ber_free(dec, 1);
 
-    /* ber_first_element / ber_next_element iteration */
-    BerElement *iter = ber_init(flat);
-    char *cookie = NULL;
-    ULONG elen = 0;
-    ULONG t1 = ber_first_element(iter, &elen, &cookie);
-    CHECK(t1 == 0x02);
-    ULONG t2 = ber_next_element(iter, &elen, cookie);
-    CHECK(t2 == 0x04);
-    ber_free(iter, 1);
+    /* H2: standard ber_first_element + ber_scanf + ber_next_element multi-element loop */
+    {
+        BerElement *e2 = ber_alloc_t(LBER_USE_DER);
+        CHECK(e2 && ber_printf(e2, "{isbi}", 11, "mid", 1, 99) >= 0);
+        struct berval *f2 = NULL;
+        CHECK(ber_flatten(e2, &f2) == 0 && f2 != NULL);
+        ber_free(e2, 1);
+        BerElement *iter = ber_init(f2);
+        char *cookie = NULL;
+        ULONG elen = 0;
+        ULONG tags[4] = { 0 };
+        int n = 0, v0 = 0, v2 = 0, v3 = 0;
+        char *v1 = NULL;
+        for (ULONG t = ber_first_element(iter, &elen, &cookie); t != LBER_DEFAULT && n < 4; t = ber_next_element(iter, &elen, cookie)) {
+            tags[n] = t;
+            if (n == 0) CHECK(ber_scanf(iter, "i", &v0) != LBER_ERROR);
+            else if (n == 1) CHECK(ber_scanf(iter, "a", &v1) != LBER_ERROR);
+            else if (n == 2) CHECK(ber_scanf(iter, "b", &v2) != LBER_ERROR);
+            else if (n == 3) CHECK(ber_scanf(iter, "i", &v3) != LBER_ERROR);
+            n++;
+        }
+        CHECK(n == 4 && tags[0] == 0x02 && tags[1] == 0x04 && tags[2] == 0x01 && tags[3] == 0x02);
+        CHECK(v0 == 11 && v1 && strcmp(v1, "mid") == 0 && v2 == 1 && v3 == 99);
+        CHECK(ber_next_element(iter, &elen, cookie) == LBER_DEFAULT);
+        ldap_memfreeA(v1);
+        ldap_memfreeA(v1); /* H1: double-free safe */
+        ber_free(iter, 1);
+        ber_free(iter, 1); /* H1: double-free safe */
+        ber_bvfree(f2);
+        ber_bvfree(f2);    /* H1: double-free safe */
+    }
+
+    /* M2: multi-byte constructed tag sets 0x20 on leading octet (0x5F1F -> 0x7F1F) */
+    {
+        BerElement *mb = ber_alloc_t(LBER_USE_DER);
+        CHECK(mb && ber_printf(mb, "t{i}", (ULONG)0x5F1F, 7) >= 0);
+        struct berval *mbv = NULL;
+        CHECK(ber_flatten(mb, &mbv) == 0 && mbv && mbv->bv_len >= 2);
+        if (mbv && mbv->bv_len >= 2) {
+            CHECK((unsigned char)mbv->bv_val[0] == 0x7F && (unsigned char)mbv->bv_val[1] == 0x1F);
+        }
+        ber_free(mb, 1);
+        ber_bvfree(mbv);
+    }
+
+    /* M2: truncated BER in 'v' must return LBER_ERROR */
+    {
+        unsigned char bad[] = { 0x30, 0x04, 0x04, 0x10, 'a', 'b' };
+        struct berval bv_bad = { sizeof(bad), (char *)bad };
+        BerElement *db = ber_init(&bv_bad);
+        char **vec = NULL;
+        CHECK(ber_scanf(db, "{v}", &vec) == LBER_ERROR && vec == NULL);
+        ber_free(db, 1);
+    }
+
     ber_bvfree(flat);
 }
 
@@ -196,6 +242,18 @@ static void test_utf8_and_dn_helpers(void)
     CHECK(an == 6);
     char abuf[16] = { 0 };
     CHECK(LdapUnicodeToUTF8(wbuf, -1, abuf, 16) == 6 && strcmp(abuf, u8) == 0);
+
+    /* M4: invalid params and ERROR_INSUFFICIENT_BUFFER */
+    SetLastError(0);
+    CHECK(LdapUTF8ToUnicode(u8, -1, wbuf, -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(LdapUTF8ToUnicode(u8, -1, NULL, 4) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(LdapUTF8ToUnicode(u8, -1, wbuf, 2) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0);
+    CHECK(LdapUnicodeToUTF8(wbuf, -1, abuf, -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(LdapUnicodeToUTF8(wbuf, -1, abuf, 2) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
 
     /* ldap_explode_dn / ldap_dn2ufn / ldap_ufn2dn */
     char **parts = ldap_explode_dnA("cn=Alice, ou=Eng, dc=example, dc=com", 0);
@@ -253,6 +311,59 @@ static void test_controls_and_options(void)
     CHECK(ldap_set_option(ld, LDAP_OPT_SIZELIMIT, &sl) == LDAP_SUCCESS);
     CHECK(ldap_get_option(ld, LDAP_OPT_SIZELIMIT, &got_sl) == LDAP_SUCCESS && got_sl == 50);
 
+    /* C1: 4-byte ULONG writes for flag options (canary verifies zero x64 8-byte overflow) */
+    {
+        struct { ULONG val; ULONG canary; } opt = { 0, 0xCAFEBABEu };
+        CHECK(ldap_set_option(ld, LDAP_OPT_SSL, LDAP_OPT_ON) == LDAP_SUCCESS);
+        CHECK(ldap_get_option(ld, LDAP_OPT_SSL, &opt.val) == LDAP_SUCCESS && opt.val == 1 && opt.canary == 0xCAFEBABEu);
+        CHECK(ldap_set_option(ld, LDAP_OPT_RESTART, LDAP_OPT_ON) == LDAP_SUCCESS);
+        opt.val = 0;
+        CHECK(ldap_get_option(ld, LDAP_OPT_RESTART, &opt.val) == LDAP_SUCCESS && opt.val == 1 && opt.canary == 0xCAFEBABEu);
+        CHECK(ldap_set_option(ld, LDAP_OPT_AUTO_RECONNECT, LDAP_OPT_OFF) == LDAP_SUCCESS);
+        opt.val = 99;
+        CHECK(ldap_get_option(ld, LDAP_OPT_AUTO_RECONNECT, &opt.val) == LDAP_SUCCESS && opt.val == 0 && opt.canary == 0xCAFEBABEu);
+        /* H4: LDAP_OPT_REFERRALS accepts direct LDAP_CHASE_* flag constants */
+        CHECK(ldap_set_option(ld, LDAP_OPT_REFERRALS, (void *)(ULONG_PTR)LDAP_CHASE_EXTERNAL_REFERRALS) == LDAP_SUCCESS);
+        opt.val = 0;
+        CHECK(ldap_get_option(ld, LDAP_OPT_REFERRALS, &opt.val) == LDAP_SUCCESS && opt.val == LDAP_CHASE_EXTERNAL_REFERRALS && opt.canary == 0xCAFEBABEu);
+    }
+
+    /* C3 + L4: LDAP_OPT_HOST_NAME direct string in set_option, session-owned string in get_option */
+    {
+        CHECK(ldap_set_option(ld, LDAP_OPT_HOST_NAME, (void *)"ldap.example.test") == LDAP_SUCCESS);
+        char *h1 = NULL, *h2 = NULL;
+        CHECK(ldap_get_option(ld, LDAP_OPT_HOST_NAME, &h1) == LDAP_SUCCESS && h1 && strcmp(h1, "ldap.example.test") == 0);
+        CHECK(ldap_get_option(ld, LDAP_OPT_HOST_NAME, &h2) == LDAP_SUCCESS && h2 == h1);
+        ldap_memfreeA(h1); /* H1: freeing session-owned pointer is a safe no-op */
+        CHECK(strcmp(h1, "ldap.example.test") == 0);
+    }
+
+    /* M1: LDAP_OPT_SSL_INFO on inactive TLS returns LDAP_LOCAL_ERROR cleanly */
+    {
+        unsigned char ssl_info[28];
+        memset(ssl_info, 0x55, sizeof(ssl_info));
+        CHECK(ldap_get_option(ld, LDAP_OPT_SSL_INFO, ssl_info) == LDAP_LOCAL_ERROR);
+    }
+
+    /* C4: non-simple auth methods reject cleanly WITHOUT dereferencing cred as string */
+    CHECK(ldap_bind_sA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_NEGOTIATE) == LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    CHECK(ldap_bind_sW(ld, L"cn=u", (PWCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_NTLM) == LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    CHECK(ldap_bindA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_DIGEST) == ~0u && LdapGetLastError() == LDAP_AUTH_METHOD_NOT_SUPPORTED);
+
+    /* H1: foreign/static pointer free safety */
+    ldap_memfreeA(ldap_err2stringA(LDAP_SUCCESS));
+    ldap_memfreeW(ldap_err2stringW(LDAP_SERVER_DOWN));
+    {
+        LDAPSortKeyA sk = { "cn", NULL, FALSE };
+        PLDAPSortKeyA sks[] = { &sk, NULL };
+        LDAPControlA stack_ctrl;
+        memset(&stack_ctrl, 0, sizeof(stack_ctrl));
+        CHECK(ldap_encode_sort_controlA(ld, sks, &stack_ctrl, TRUE) == LDAP_SUCCESS);
+        ldap_control_freeA(&stack_ctrl); /* H1: stack-owned control must NOT be freed */
+        ldap_memfreeA(stack_ctrl.ldctl_oid);
+        ldap_memfreeA(stack_ctrl.ldctl_value.bv_val);
+    }
+
     CHECK(ldap_err2stringA(LDAP_SUCCESS) && strcmp(ldap_err2stringA(LDAP_SUCCESS), "Success") == 0);
     CHECK(ldap_err2stringW(LDAP_SERVER_DOWN) && wcscmp(ldap_err2stringW(LDAP_SERVER_DOWN), L"Server Down") == 0);
     CHECK(LdapMapErrorToWin32(LDAP_SUCCESS) == ERROR_SUCCESS);
@@ -270,9 +381,11 @@ static void test_controls_and_options(void)
         CHECK(total == 25 && ck_out && ck_out->bv_len == 3 && memcmp(ck_out->bv_val, "CK1", 3) == 0);
         ber_bvfree(ck_out);
         ldap_control_freeA(pctrl);
+        ldap_control_freeA(pctrl); /* H1: double-free safe */
     }
 
     CHECK(ldap_unbind_s(ld) == LDAP_SUCCESS);
+    CHECK(ldap_unbind_s(ld) == LDAP_PARAM_ERROR); /* C2: double-unbind rejected safely */
 }
 
 static void test_network_and_wire(void)
@@ -360,6 +473,10 @@ static void test_network_and_wire(void)
             }
             ULONG errc = 99;
             CHECK(ldap_parse_resultA(ld, res, &errc, NULL, NULL, NULL, NULL, FALSE) == LDAP_SUCCESS && errc == LDAP_SUCCESS);
+            /* H1: freeing a non-head chain node is a safe no-op; double-freeing chain head is a safe no-op */
+            if (res->lm_chain) ldap_msgfree(res->lm_chain);
+            CHECK(ldap_count_entries(ld, res) == 1);
+            ldap_msgfree(res);
             ldap_msgfree(res);
         }
         CHECK(ldap_unbind_s(ld) == LDAP_SUCCESS);

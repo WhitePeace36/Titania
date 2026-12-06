@@ -1089,11 +1089,27 @@ bool resolve_driver_store_inf(const ustr &name, ustr &resolved)
 WINAPI BOOL tt_SetupGetInfDriverStoreLocationW(const WCHAR *file, const void *alt_platform, const WCHAR *locale, WCHAR *buf, DWORD size, DWORD *req)
 {
     (void)locale;
-    if (!file || !file[0] || (!buf && size > 0)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (alt_platform && *(const DWORD *)alt_platform < 20) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    size_t flen = 0;
+    if (!file || !tt_safe_wcsnlen(file, 32768, &flen) || flen == 0 || flen >= 32768 || (!buf && size > 0)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (alt_platform && (!tt_mem_readable(alt_platform, sizeof(DWORD)) || *(const DWORD *)alt_platform < 20)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (req && !tt_mem_writable(req, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    size_t buf_bytes = 0;
+    if (buf && size > 0 && (!tt::checked_mul((size_t)size, sizeof(WCHAR), &buf_bytes) || !tt_mem_writable(buf, buf_bytes))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     ustr resolved;
     if (!resolve_driver_store_inf(wz(file), resolved)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
-    if (!out_w(resolved, buf, size, req)) return FALSE;
+    DWORD needed = (DWORD)resolved.size() + 1;
+    if (req) *req = needed;
+    if (!buf || size < needed) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, resolved.c_str(), (size_t)needed * sizeof(WCHAR));
     set_error(0);
     return TRUE;
 }
@@ -1101,11 +1117,24 @@ WINAPI BOOL tt_SetupGetInfDriverStoreLocationW(const WCHAR *file, const void *al
 WINAPI BOOL tt_SetupGetInfDriverStoreLocationA(const char *file, const void *alt_platform, const char *locale, char *buf, DWORD size, DWORD *req)
 {
     (void)locale;
-    if (!file || !file[0] || (!buf && size > 0)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (alt_platform && *(const DWORD *)alt_platform < 20) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    size_t flen = 0;
+    if (!file || !tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0 || flen >= 32768 || (!buf && size > 0)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (alt_platform && (!tt_mem_readable(alt_platform, sizeof(DWORD)) || *(const DWORD *)alt_platform < 20)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (req && !tt_mem_writable(req, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (buf && size > 0 && !tt_mem_writable(buf, size)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     ustr resolved;
     if (!resolve_driver_store_inf(from_a(file), resolved)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
-    if (!out_a(resolved, buf, size, req)) return FALSE;
+    std::string a = u16_to_ansi(resolved);
+    DWORD needed = (DWORD)a.size() + 1;
+    if (req) *req = needed;
+    if (!buf || size < needed) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, a.c_str(), needed);
     set_error(0);
     return TRUE;
 }

@@ -2351,18 +2351,21 @@ static void test_driver_store_location(void)
     SetLastError(0);
     CHECK(!locA("C:\\setupapi_test\\no_such_ds.inf", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_FILE_NOT_FOUND);
 
-    /* Existing INF (wide): sizing query, insufficient buffer, success */
+    /* Existing INF (wide): MSDN sizing query returns FALSE + ERROR_INSUFFICIENT_BUFFER, then success */
     req = 0;
-    CHECK(locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, NULL, 0, &req) && req > 10);
+    SetLastError(0);
+    CHECK(!locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req > 10);
     WCHAR wbuf[MAX_PATH] = { 0 };
     SetLastError(0);
     CHECK(!locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, wbuf, 4, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, wbuf, MAX_PATH, &req));
     CHECK(wcsstr(wbuf, L"ds_test.inf") != NULL);
 
-    /* Existing INF (ANSI) */
+    /* Existing INF (ANSI): sizing query + success */
     char abuf[MAX_PATH] = { 0 };
     req = 0;
+    SetLastError(0);
+    CHECK(!locA("C:\\setupapi_test\\ds_test.inf", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req > 10);
     CHECK(locA("C:\\setupapi_test\\ds_test.inf", NULL, NULL, abuf, MAX_PATH, &req));
     CHECK(strstr(abuf, "ds_test.inf") != NULL);
 
