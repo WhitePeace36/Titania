@@ -223,7 +223,7 @@ src/hhctrl.cpp          ^(WinINet|export_parity|builtin)\b
 src/loadperf.cpp        ^(msi|perflib|export_parity|builtin)\b
 src/newdev.cpp          ^(msi|setupapi|export_parity|builtin)\b
 src/msi_ext.cpp         ^(msi|Authenticode|export_parity|builtin)\b
-src/msctf.cpp           ^(msctf_scard|ime|comrt|export_parity|builtin)\b
+src/msctf.cpp           ^(msctf_scard|p2_ui_435|ime|comrt|export_parity|builtin)\b
 src/winscard.cpp        ^(msctf_scard|export_parity|builtin)\b
 src/avicap32.cpp        ^(msctf_scard|export_parity|builtin)\b
 tests/msctf_scard.c     ^msctf_scard\b
@@ -237,3 +237,6 @@ src/mm_drivers.cpp      ^(p1_closure_434|msacm|winmm|midi|mci|export_parity|buil
 src/vfw_codecs.cpp      ^(p1_closure_434|wmvcore|export_parity|builtin)\b
 src/dplay.cpp           ^(p1_closure_434|export_parity|builtin)\b
 tests/p1_closure_434.c  ^p1_closure_434\b
+src/wic_proxy.cpp       ^(p2_ui_435|wic|export_parity|builtin)\b
+src/shdocvw.cpp         ^(p2_ui_435|export_parity|builtin)\b
+tests/p2_ui_435.c       ^p2_ui_435\b

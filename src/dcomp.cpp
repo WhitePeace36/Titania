@@ -60,6 +60,16 @@ TT_GUID(IID_IDCompositionSurface, 0xbb8a4953, 0x2c99, 0x4f5a, 0x96, 0xf5, 0x48, 
 TT_GUID(IID_IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0);
 TT_GUID(IID_IDCompositionClip, 0x64ac3703, 0x9d3f, 0x45ec, 0xa1, 0x09, 0x7c, 0xac, 0x0e, 0x7a, 0x13, 0xa7);
 TT_GUID(IID_IDCompositionRectangleClip, 0x9842ad7d, 0xd9cf, 0x4908, 0xae, 0xd7, 0x48, 0xb5, 0x1d, 0xa5, 0xe7, 0xc2);
+TT_GUID(IID_tt_dcomp_surface_handle, 0x44435348, 0x1234, 0x4567, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67);
+constexpr int DCOMP_SURFACE_HANDLE_KIND = 0x44435348;   /* "DCSH": TT_OBJ_CUSTOM kind for DCompositionCreateSurfaceHandle */
+constexpr DWORD COMPOSITIONOBJECT_READ_ = 0x0001;
+constexpr DWORD COMPOSITIONOBJECT_WRITE_ = 0x0002;
+constexpr DWORD COMPOSITIONOBJECT_ALL_ACCESS_ = COMPOSITIONOBJECT_READ_ | COMPOSITIONOBJECT_WRITE_;
+struct DcompSurfaceHandleState {
+    DWORD access;
+    uint64_t id;
+};
+uint64_t next_surface_handle_id = 1;
 /* ours: which object a pointer the program hands back really is (never answered to anyone else) */
 TT_GUID(IID_tt_dcomp_object, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x01);
 
@@ -702,6 +712,7 @@ HRESULT core_visual(Core *c, IDCompVisual **out);
 HRESULT core_surface(Core *c, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);
 HRESULT core_clip(Core *c, IDCompRectClip **out);
 HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
+HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
 HRESULT nimpl(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
 
 #define TT_DEV2_COMMON \
@@ -734,7 +745,7 @@ struct DeviceDesktop final : IDCompDesktopDevice {
     HRESULT WINAPI CreateVisual(IDCompVisual **out) override { return core_visual(core, out); }
     HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *, void **out) override { return nimpl(out); }
     HRESULT WINAPI CreateTargetForHwnd(HWND h, BOOL top, IDCompTarget **out) override { return core_target(core, h, top, out); }
-    HRESULT WINAPI CreateSurfaceFromHandle(HANDLE, tt::IUnknown **out) override { return nimpl((void **)out); }
+    HRESULT WINAPI CreateSurfaceFromHandle(HANDLE h, tt::IUnknown **out) override { return core_surface_from_handle(core, h, out); }
     HRESULT WINAPI CreateSurfaceFromHwnd(HWND, tt::IUnknown **out) override { return nimpl((void **)out); }
 };
 struct DeviceV3 final : IDCompDevice3 {
@@ -754,7 +765,7 @@ struct DeviceV1 final : IDCompDevice1 {
     TT_DEV2_COMMON
     HRESULT WINAPI CreateVisual(IDCompVisual **out) override { return core_visual(core, out); }
     HRESULT WINAPI CreateTargetForHwnd(HWND h, BOOL top, IDCompTarget **out) override { return core_target(core, h, top, out); }
-    HRESULT WINAPI CreateSurfaceFromHandle(HANDLE, tt::IUnknown **out) override { return nimpl((void **)out); }
+    HRESULT WINAPI CreateSurfaceFromHandle(HANDLE h, tt::IUnknown **out) override { return core_surface_from_handle(core, h, out); }
     HRESULT WINAPI CreateSurfaceFromHwnd(HWND, tt::IUnknown **out) override { return nimpl((void **)out); }
     HRESULT WINAPI CheckDeviceState(BOOL *valid) override { if (!valid) return E_INVALIDARG; *valid = TRUE; return S_OK; }
 };
@@ -895,12 +906,28 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     return S_OK;
 }
 
+struct SurfaceHandleContent final : Obj<tt::IUnknown> {
+    tt_object *obj = NULL;
+    SurfaceHandleContent(Core *c, tt_object *o) : Obj(c), obj(o) {}
+    void destroy() override
+    {
+        tt_object *o = obj;
+        { Lock l; touch(); obj = NULL; }
+        if (o) tt_object_release(o);
+        delete this;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return answer(iid, out, { &IID_tt_dcomp_surface_handle });
+    }
+};
+
 struct Visual final : Obj<IDCompVisual> {
     float ox = 0, oy = 0;
     M3x2 m = { 1, 0, 0, 1, 0, 0 };
     bool has_clip = false; RectF clip = {};
     RectClip *clipobj = NULL;
-    tt::IUnknown *content = NULL; bool content_sc = false;   /* a composition swapchain of ours (SwapChain) or one of our surfaces */
+    tt::IUnknown *content = NULL; bool content_sc = false, content_handle = false;   /* a composition swapchain, surface, or surface handle */
     Visual *parent = NULL;
     std::vector<Visual *> kids;   /* bottom to top; each holds a reference */
     Target *target = NULL;        /* the root of this target */
@@ -1022,19 +1049,41 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 }
 HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
-    Lock l; touch();
-    bool sc = false;
+    bool sc = false, sh = false;
     if (c) {
         void *x = NULL;
         Surface *s = NULL;
-        if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) { ((tt::IUnknown *)x)->Release(); s = static_cast<Surface *>(ours<IDCompVirtualSurface>(c)); if (!s || s->core != core) return E_INVALIDARG; }   /* (R-L5) */
-        else if (as_swapchain(c)) sc = true;
-        else return E_INVALIDARG;   /* a swapchain not made for composition (a window's, or another DXGI's): shown by nobody (review 107 H2) */
+        if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) {
+            ((tt::IUnknown *)x)->Release();
+            s = static_cast<Surface *>(ours<IDCompVirtualSurface>(c));
+            if (!s || s->core != core) return E_INVALIDARG;   /* (R-L5) */
+        } else if (c->QueryInterface(IID_tt_dcomp_surface_handle, &x) >= 0 && x) {
+            SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(x);
+            bool ok = hc->core == core;
+            hc->Release();
+            if (!ok) return E_INVALIDARG;
+            sh = true;
+        } else if (as_swapchain(c)) {
+            sc = true;
+        } else {
+            return E_INVALIDARG;   /* a swapchain not made for composition (a window's, or another DXGI's): shown by nobody (review 107 H2) */
+        }
+        c->AddRef();
     }
-    if (c == content) return S_OK;
-    if (c) c->AddRef();
-    if (content) content->Release();
-    content = c; content_sc = sc;
+    tt::IUnknown *old = NULL;
+    {
+        Lock l;
+        if (c == content) {
+            old = c;   /* release our extra ref outside the lock */
+        } else {
+            old = content;
+            content = c;
+            content_sc = sc;
+            content_handle = sh;
+            touch();
+        }
+    }
+    if (old) old->Release();
     return S_OK;
 }
 bool is_ancestor(Visual *a, Visual *v) { for (int d = 0; v && d < 4096; d++, v = v->parent) if (v == a) return true; return false; }
@@ -1127,7 +1176,7 @@ void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector
                 /* the swapchain's own scale and translation (SetMatrixTransform) come first */
                 m = then(Aff{ sc->matrix.m11, 0, 0, sc->matrix.m22, sc->matrix.dx, sc->matrix.dy }, g);
             }
-        } else {
+        } else if (!v->content_handle) {
             Surface *s = static_cast<Surface *>(ours<IDCompVirtualSurface>(v->content));
             if (s && s->drawing) *busy = true;
             else if (s && s->tex) { tex = s->tex; ref(tex); d = s->core->d3d; ref(d); opaque = s->alpha == 3 /* IGNORE */; w = s->w; h = s->h; }
@@ -1624,6 +1673,20 @@ HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
     *out = t;
     return S_OK;
 }
+HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = NULL;
+    if (!h) return (HRESULT)0x80070006;   /* E_HANDLE */
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != DCOMP_SURFACE_HANDLE_KIND || !o->u.custom.data)
+        return (HRESULT)0x80070006;       /* E_HANDLE */
+    SurfaceHandleContent *hc = new (std::nothrow) SurfaceHandleContent(c, o.get());
+    if (!hc) return E_OUTOFMEMORY;
+    o.release();   /* ownership of the object reference transferred to hc */
+    *out = hc;
+    return S_OK;
+}
 
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
 HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out)
@@ -1673,5 +1736,31 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
 static WINAPI HRESULT tt_DCompositionCreateDevice(tt::IUnknown *dxgi_device, const GUID *iid, void **out) { return create(dxgi_device, iid, out); }
 static WINAPI HRESULT tt_DCompositionCreateDevice2(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out); }
 static WINAPI HRESULT tt_DCompositionCreateDevice3(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out); }
-static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD access, void *sa, HANDLE *out) { (void)access; (void)sa; if (out) *out = NULL; return E_NOTIMPL; }
+struct DcompSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, void *securityAttributes, HANDLE *surfaceHandle)
+{
+    if (!surfaceHandle || !tt_mem_writable(surfaceHandle, sizeof(HANDLE))) return E_INVALIDARG;
+    *surfaceHandle = NULL;
+    if (!desiredAccess || (desiredAccess & ~COMPOSITIONOBJECT_ALL_ACCESS_) != 0) return E_INVALIDARG;
+    if (securityAttributes) {
+        if (!tt_mem_readable(securityAttributes, sizeof(DcompSecAttr))) return E_INVALIDARG;
+        DcompSecAttr sa {};
+        memcpy(&sa, securityAttributes, sizeof(sa));
+        if (sa.nLength < sizeof(DcompSecAttr)) return E_INVALIDARG;
+        if (tt_sa_check(securityAttributes) != 0) return E_INVALIDARG;
+    }
+    DcompSurfaceHandleState *st = new (std::nothrow) DcompSurfaceHandleState {
+        desiredAccess, __atomic_fetch_add(&next_surface_handle_id, 1, __ATOMIC_RELAXED)
+    };
+    if (!st) return E_OUTOFMEMORY;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete st; return E_OUTOFMEMORY; }
+    o->u.custom.kind = DCOMP_SURFACE_HANDLE_KIND;
+    o->u.custom.data = st;
+    o->u.custom.destroy = [](void *p) { delete (DcompSurfaceHandleState *)p; };
+    HANDLE h = tt_handle_alloc_sa(o, securityAttributes);
+    if (!h) { tt_object_release(o); return E_OUTOFMEMORY; }
+    *surfaceHandle = h;
+    return S_OK;
+}
 TT_EXPORTS("dcomp", dcomp, TT_X(DCompositionCreateDevice), TT_X(DCompositionCreateDevice2), TT_X(DCompositionCreateDevice3), TT_X(DCompositionCreateSurfaceHandle), TT_X(TitaniaDcompTest))

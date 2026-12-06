@@ -1,0 +1,925 @@
+/*
+ * shdocvw.dll: Shell Doc Object and Control Library.
+ *
+ * Implements:
+ *   - SetQueryNetSessionCount (atomic net session counter: query / increment / decrement)
+ *   - ImportPrivacySettings (XML privacy settings parser & per-process preference store)
+ *   - OpenURL (loads .url Internet Shortcut files or opens direct URLs via ShellExecuteW)
+ *   - DoFileDownload (URL validation and file/download dispatch)
+ *   - DoOrganizeFavDlg / DoOrganizeFavDlgW (favorites directory validation and dialog entry)
+ *   - InstallReg_RunDLL (RunDLL32 registration/unregistration entry point)
+ *   - COM class server for CLSID_InternetShortcut (IPersistFile, IUniformResourceLocatorW/A)
+ *     plus forwarding for WebBrowser / InternetExplorer / TaskbarList / urlmon classes.
+ */
+#include "titania.h"
+#include "user.h"
+#include "com.h"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <new>
+#include <pthread.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifndef SUCCEEDED
+#define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
+#endif
+#ifndef CLASS_E_CLASSNOTAVAILABLE
+#define CLASS_E_CLASSNOTAVAILABLE ((HRESULT)0x80040111)
+#endif
+#ifndef STG_E_FILENOTFOUND
+#define STG_E_FILENOTFOUND ((HRESULT)0x80030002)
+#endif
+#ifndef ERROR_FILE_NOT_FOUND
+#define ERROR_FILE_NOT_FOUND 2
+#endif
+#ifndef ERROR_PATH_NOT_FOUND
+#define ERROR_PATH_NOT_FOUND 3
+#endif
+#ifndef ERROR_INVALID_PARAMETER
+#define ERROR_INVALID_PARAMETER 87
+#endif
+#ifndef ERROR_INVALID_NAME
+#define ERROR_INVALID_NAME 123
+#endif
+#ifndef ERROR_CANCELLED
+#define ERROR_CANCELLED 1223
+#endif
+#ifndef ERROR_INVALID_WINDOW_HANDLE
+#define ERROR_INVALID_WINDOW_HANDLE 1400
+#endif
+
+namespace {
+
+TT_GUID(CLSID_WebBrowser_,        0x8856f961, 0x340a, 0x11d0, 0xa9, 0x6b, 0x00, 0xc0, 0x4f, 0xd7, 0x05, 0xa2);
+TT_GUID(CLSID_WebBrowser_V1_,     0xeab22ac3, 0x30c1, 0x11cf, 0xa7, 0xeb, 0x00, 0x00, 0xc0, 0x5b, 0xae, 0x0b);
+TT_GUID(CLSID_InternetExplorer_,  0x0002df01, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_InternetShortcut_,  0xfbf23b40, 0xe3f0, 0x101b, 0x84, 0x88, 0x00, 0xaa, 0x00, 0x3e, 0x56, 0xf8);
+TT_GUID(CLSID_CUrlHistory_,       0x3c374a40, 0xbae4, 0x11cf, 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee);
+TT_GUID(CLSID_TaskbarList_,       0x56fdf344, 0xfd6d, 0x11d0, 0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90);
+
+TT_GUID(IID_IPersist_,                    0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFile_,                0x0000010b, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IUniformResourceLocatorA_,    0xfbf23b80, 0xe3f0, 0x101b, 0x84, 0x88, 0x00, 0xaa, 0x00, 0x3e, 0x56, 0xf8);
+TT_GUID(IID_IUniformResourceLocatorW_,    0xcabb0da0, 0xda57, 0x11cf, 0x99, 0x74, 0x00, 0x20, 0xaf, 0xd7, 0x97, 0x62);
+
+constexpr DWORD IURL_SETURL_FL_GUESS_PROTOCOL_ = 0x0001;
+constexpr DWORD IURL_INVOKECOMMAND_FL_ALLOW_UI_ = 0x0001;
+constexpr DWORD IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_ = 0x0002;
+
+struct URLINVOKECOMMANDINFOA_ {
+    DWORD dwcbSize;
+    DWORD dwFlags;
+    HWND hwndParent;
+    LPCSTR pcszVerb;
+};
+struct URLINVOKECOMMANDINFOW_ {
+    DWORD dwcbSize;
+    DWORD dwFlags;
+    HWND hwndParent;
+    LPCWSTR pcszVerb;
+};
+static_assert(sizeof(URLINVOKECOMMANDINFOA_) == (TT_64 ? 24 : 16));
+static_assert(sizeof(URLINVOKECOMMANDINFOW_) == (TT_64 ? 24 : 16));
+
+struct DLLVERSIONINFO_ {
+    DWORD cbSize;
+    DWORD dwMajorVersion;
+    DWORD dwMinorVersion;
+    DWORD dwBuildNumber;
+    DWORD dwPlatformID;
+};
+static_assert(sizeof(DLLVERSIONINFO_) == 20);
+
+long g_shdocvw_objs = 0;
+long g_shdocvw_locks = 0;
+uint32_t g_net_session_count = 0;
+int32_t g_reg_state = 0;
+
+pthread_mutex_t g_privacy_lock = PTHREAD_MUTEX_INITIALIZER;
+struct PrivacyStore {
+    bool has_global = false;
+    bool allow_session_cookies = true;
+    std::string global_xml;
+    std::unordered_map<std::string, std::string> site_rules;
+} g_privacy;
+
+typedef HANDLE (WINAPI *createfilew_fn)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+typedef BOOL (WINAPI *readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
+typedef BOOL (WINAPI *writefile_fn)(HANDLE, const void *, DWORD, DWORD *, void *);
+typedef BOOL (WINAPI *closehandle_fn)(HANDLE);
+typedef DWORD (WINAPI *getfileattrw_fn)(LPCWSTR);
+typedef HINSTANCE (WINAPI *shellexecw_fn)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, int);
+typedef HRESULT (WINAPI *isvalidurl_fn)(void *, LPCWSTR, DWORD);
+typedef HRESULT (WINAPI *shgetfolderpathw_fn)(HWND, int, HANDLE, DWORD, WCHAR *);
+typedef HMODULE (WINAPI *getmodw_fn)(LPCWSTR);
+typedef void *(WINAPI *getproc_fn)(HMODULE, LPCSTR);
+typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
+typedef HRESULT (WINAPI *dllgco_fn)(const GUID *, const GUID *, void **);
+
+template <class Fn> Fn shdoc_fn(void **slot, const char *dll, const char *name)
+{
+    return (Fn)tt_cached_builtin(slot, dll, name);
+}
+
+static bool read_win_file(LPCWSTR path, std::string &out, size_t max_bytes)
+{
+    static void *cf_s, *rf_s, *ch_s;
+    auto cf = shdoc_fn<createfilew_fn>(&cf_s, "kernel32", "CreateFileW");
+    auto rf = shdoc_fn<readfile_fn>(&rf_s, "kernel32", "ReadFile");
+    auto ch = shdoc_fn<closehandle_fn>(&ch_s, "kernel32", "CloseHandle");
+    if (!cf || !rf || !ch) return false;
+    HANDLE h = cf(path, 0x80000000u /* GENERIC_READ */, 1 | 2 /* SHARE_READ|WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    out.clear();
+    char buf[4096];
+    for (;;) {
+        DWORD got = 0;
+        if (!rf(h, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+        if (out.size() + got > max_bytes) {
+            out.append(buf, max_bytes - out.size());
+            break;
+        }
+        out.append(buf, got);
+    }
+    ch(h);
+    return true;
+}
+
+static bool write_win_file(LPCWSTR path, const void *data, size_t len)
+{
+    static void *cf_s, *wf_s, *ch_s;
+    auto cf = shdoc_fn<createfilew_fn>(&cf_s, "kernel32", "CreateFileW");
+    auto wf = shdoc_fn<writefile_fn>(&wf_s, "kernel32", "WriteFile");
+    auto ch = shdoc_fn<closehandle_fn>(&ch_s, "kernel32", "CloseHandle");
+    if (!cf || !wf || !ch) return false;
+    HANDLE h = cf(path, 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    const BYTE *p = (const BYTE *)data;
+    size_t rem = len;
+    while (rem > 0) {
+        DWORD chunk = rem > 65536 ? 65536 : (DWORD)rem;
+        DWORD wrote = 0;
+        if (!wf(h, p, chunk, &wrote, nullptr) || wrote == 0) { ok = false; break; }
+        p += wrote;
+        rem -= wrote;
+    }
+    ch(h);
+    return ok;
+}
+
+static std::string to_lower_ascii(const std::string &s)
+{
+    std::string r = s;
+    for (char &c : r) c = (char)tolower((unsigned char)c);
+    return r;
+}
+
+static std::string decode_text_file(const std::string &raw)
+{
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        /* UTF-16LE BOM -> UTF-8 */
+        size_t nchars = (raw.size() - 2) / 2;
+        std::vector<WCHAR> w(nchars + 1, 0);
+        if (nchars) memcpy(w.data(), raw.data() + 2, nchars * 2);
+        char *u = tt_w2u(w.data(), (int)nchars);
+        std::string r = u ? u : "";
+        free(u);
+        return r;
+    }
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF)
+        return raw.substr(3);
+    return raw;
+}
+
+static std::u16string acp_to_u16(const std::string &s)
+{
+    if (s.empty()) return {};
+    WCHAR *w = tt_acp2w(s.c_str(), (int)s.size());
+    if (!w) return {};
+    std::u16string r((const char16_t *)w);
+    free(w);
+    return r;
+}
+
+static std::string u16_to_acp(const std::u16string &s)
+{
+    if (s.empty()) return {};
+    char *a = tt_w2acp((const WCHAR *)s.c_str(), (int)s.size());
+    if (!a) return {};
+    std::string r(a);
+    free(a);
+    return r;
+}
+
+static std::u16string utf8_to_u16(const std::string &s)
+{
+    if (s.empty()) return {};
+    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
+    if (!w) return {};
+    std::u16string r((const char16_t *)w);
+    free(w);
+    return r;
+}
+
+static std::string u16_to_utf8(const std::u16string &s)
+{
+    if (s.empty()) return {};
+    char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size());
+    if (!u) return {};
+    std::string r(u);
+    free(u);
+    return r;
+}
+
+static bool parse_url_shortcut_content(const std::string &content, std::u16string &url_out)
+{
+    bool in_section = false;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t eol = content.find_first_of("\r\n", pos);
+        std::string line = (eol == std::string::npos) ? content.substr(pos) : content.substr(pos, eol - pos);
+        pos = (eol == std::string::npos) ? content.size() : content.find_first_not_of("\r\n", eol);
+        if (pos == std::string::npos) pos = content.size();
+
+        /* trim leading/trailing ASCII whitespace */
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos) continue;
+        size_t b = line.find_last_not_of(" \t");
+        line = line.substr(a, b - a + 1);
+        if (line.empty() || line[0] == ';') continue;
+
+        if (line.front() == '[' && line.back() == ']') {
+            std::string sec = to_lower_ascii(line.substr(1, line.size() - 2));
+            in_section = (sec == "internetshortcut");
+            continue;
+        }
+        if (in_section) {
+            size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                std::string key = to_lower_ascii(line.substr(0, eq));
+                while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+                if (key == "url") {
+                    std::string val = line.substr(eq + 1);
+                    size_t va = val.find_first_not_of(" \t");
+                    if (va != std::string::npos) val = val.substr(va);
+                    else val.clear();
+                    url_out = utf8_to_u16(val);
+                    return !url_out.empty();
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool looks_like_url(const std::string &s)
+{
+    if (s.find("://") != std::string::npos) return true;
+    std::string lo = to_lower_ascii(s);
+    return lo.rfind("mailto:", 0) == 0 || lo.rfind("file:", 0) == 0;
+}
+
+static HRESULT invoke_url_command(HWND hwnd, LPCWSTR verb, const std::u16string &url, DWORD flags, int show_cmd)
+{
+    if (url.empty()) return E_FAIL;
+    static void *se_s;
+    auto se = shdoc_fn<shellexecw_fn>(&se_s, "shell32", "ShellExecuteW");
+    if (!se) return E_FAIL;
+    LPCWSTR v = (flags & IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_) ? nullptr : verb;
+    HINSTANCE r = se(hwnd, v, (LPCWSTR)url.c_str(), nullptr, nullptr, show_cmd ? show_cmd : 1);
+    return ((uintptr_t)r > 32) ? S_OK : E_FAIL;
+}
+
+} // namespace
+
+/* ===================================================================== COM interfaces (external linkage) */
+
+struct IPersistFile_shdoc : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(LPCWSTR pszFileName, DWORD dwMode) = 0;
+    virtual HRESULT WINAPI Save(LPCWSTR pszFileName, BOOL fRemember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(LPCWSTR pszFileName) = 0;
+    virtual HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) = 0;
+};
+
+struct IUniformResourceLocatorA_shdoc : tt::IUnknown {
+    virtual HRESULT WINAPI SetURL(LPCSTR pcszURL, DWORD dwInFlags) = 0;
+    virtual HRESULT WINAPI GetURL(LPSTR *ppszURL) = 0;
+    virtual HRESULT WINAPI InvokeCommand(URLINVOKECOMMANDINFOA_ *purlici) = 0;
+};
+
+struct IUniformResourceLocatorW_shdoc : tt::IUnknown {
+    virtual HRESULT WINAPI SetURL(LPCWSTR pcszURL, DWORD dwInFlags) = 0;
+    virtual HRESULT WINAPI GetURL(LPWSTR *ppszURL) = 0;
+    virtual HRESULT WINAPI InvokeCommand(URLINVOKECOMMANDINFOW_ *purlici) = 0;
+};
+
+struct IClassFactory_shdoc : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+namespace {
+
+class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
+    LONG refs_ = 1;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string url_;
+    std::u16string cur_file_;
+    bool dirty_ = false;
+
+    struct PersistTearoff final : IPersistFile_shdoc {
+        InternetShortcut *owner;
+        explicit PersistTearoff(InternetShortcut *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI GetClassID(GUID *pClassID) override
+        {
+            if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_INVALIDARG;
+            *pClassID = CLSID_InternetShortcut_;
+            return S_OK;
+        }
+        HRESULT WINAPI IsDirty() override
+        {
+            pthread_mutex_lock(&owner->lock_);
+            bool d = owner->dirty_;
+            pthread_mutex_unlock(&owner->lock_);
+            return d ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Load(LPCWSTR pszFileName, DWORD dwMode) override
+        {
+            (void)dwMode;
+            size_t len = 0;
+            if (!pszFileName || !tt_safe_wcsnlen(pszFileName, 32768, &len) || len == 0) return E_INVALIDARG;
+            std::string raw;
+            if (!read_win_file(pszFileName, raw, 1024 * 1024)) return STG_E_FILENOTFOUND;
+            std::u16string parsed;
+            if (!parse_url_shortcut_content(decode_text_file(raw), parsed)) return E_FAIL;
+            pthread_mutex_lock(&owner->lock_);
+            owner->url_ = std::move(parsed);
+            owner->cur_file_.assign((const char16_t *)pszFileName, len);
+            owner->dirty_ = false;
+            pthread_mutex_unlock(&owner->lock_);
+            return S_OK;
+        }
+        HRESULT WINAPI Save(LPCWSTR pszFileName, BOOL fRemember) override
+        {
+            std::u16string target, url;
+            if (pszFileName) {
+                size_t len = 0;
+                if (!tt_safe_wcsnlen(pszFileName, 32768, &len) || len == 0) return E_INVALIDARG;
+                target.assign((const char16_t *)pszFileName, len);
+            }
+            pthread_mutex_lock(&owner->lock_);
+            if (target.empty()) target = owner->cur_file_;
+            url = owner->url_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (target.empty()) return E_FAIL;
+            std::string body = "[InternetShortcut]\r\nURL=" + u16_to_utf8(url) + "\r\n";
+            if (!write_win_file((LPCWSTR)target.c_str(), body.data(), body.size())) return E_FAIL;
+            if (fRemember) {
+                pthread_mutex_lock(&owner->lock_);
+                owner->cur_file_ = target;
+                owner->dirty_ = false;
+                pthread_mutex_unlock(&owner->lock_);
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI SaveCompleted(LPCWSTR pszFileName) override
+        {
+            if (pszFileName) {
+                size_t len = 0;
+                if (!tt_safe_wcsnlen(pszFileName, 32768, &len)) return E_INVALIDARG;
+                pthread_mutex_lock(&owner->lock_);
+                owner->cur_file_.assign((const char16_t *)pszFileName, len);
+                pthread_mutex_unlock(&owner->lock_);
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) override
+        {
+            if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(WCHAR *))) return E_INVALIDARG;
+            pthread_mutex_lock(&owner->lock_);
+            std::u16string f = owner->cur_file_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (f.empty()) { *ppszFileName = nullptr; return S_FALSE; }
+            *ppszFileName = tt_co_wcsdup((const WCHAR *)f.c_str());
+            return *ppszFileName ? S_OK : E_OUTOFMEMORY;
+        }
+    } persist_;
+
+    struct UrlATearoff final : IUniformResourceLocatorA_shdoc {
+        InternetShortcut *owner;
+        explicit UrlATearoff(InternetShortcut *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI SetURL(LPCSTR pcszURL, DWORD dwInFlags) override
+        {
+            if (!pcszURL) return owner->SetURL(nullptr, dwInFlags);
+            size_t len = 0;
+            if (!tt_safe_strnlen(pcszURL, 1, 32768, &len)) return E_INVALIDARG;
+            std::u16string w = acp_to_u16(std::string(pcszURL, len));
+            return owner->SetURL((LPCWSTR)w.c_str(), dwInFlags);
+        }
+        HRESULT WINAPI GetURL(LPSTR *ppszURL) override
+        {
+            if (!ppszURL || !tt_mem_writable(ppszURL, sizeof(LPSTR))) return E_INVALIDARG;
+            *ppszURL = nullptr;
+            pthread_mutex_lock(&owner->lock_);
+            std::u16string u = owner->url_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (u.empty()) return S_FALSE;
+            std::string s = u16_to_acp(u);
+            char *r = (char *)tt_heap_alloc(s.size() + 1, false);
+            if (!r) return E_OUTOFMEMORY;
+            memcpy(r, s.c_str(), s.size() + 1);
+            *ppszURL = r;
+            return S_OK;
+        }
+        HRESULT WINAPI InvokeCommand(URLINVOKECOMMANDINFOA_ *purlici) override
+        {
+            if (!purlici || !tt_mem_readable(purlici, sizeof(URLINVOKECOMMANDINFOA_)) ||
+                purlici->dwcbSize < sizeof(URLINVOKECOMMANDINFOA_))
+                return E_INVALIDARG;
+            std::u16string verb;
+            if (!(purlici->dwFlags & IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_) && purlici->pcszVerb) {
+                size_t len = 0;
+                if (!tt_safe_strnlen(purlici->pcszVerb, 1, 1024, &len)) return E_INVALIDARG;
+                verb = acp_to_u16(std::string(purlici->pcszVerb, len));
+            }
+            URLINVOKECOMMANDINFOW_ w {};
+            w.dwcbSize = sizeof(w);
+            w.dwFlags = purlici->dwFlags;
+            w.hwndParent = purlici->hwndParent;
+            w.pcszVerb = verb.empty() ? nullptr : (LPCWSTR)verb.c_str();
+            return owner->InvokeCommand(&w);
+        }
+    } urla_;
+
+public:
+    InternetShortcut() : persist_(this), urla_(this)
+    {
+        __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL);
+    }
+    ~InternetShortcut()
+    {
+        pthread_mutex_destroy(&lock_);
+        __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL);
+    }
+
+    IPersistFile_shdoc *persist_iface() { return &persist_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IUniformResourceLocatorW_) {
+            *out = static_cast<IUniformResourceLocatorW_shdoc *>(this);
+        } else if (iid == IID_IUniformResourceLocatorA_) {
+            *out = static_cast<IUniformResourceLocatorA_shdoc *>(&urla_);
+        } else if (iid == IID_IPersist_ || iid == IID_IPersistFile_) {
+            *out = static_cast<IPersistFile_shdoc *>(&persist_);
+        } else {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT WINAPI SetURL(LPCWSTR pcszURL, DWORD dwInFlags) override
+    {
+        std::u16string nu;
+        if (pcszURL) {
+            size_t len = 0;
+            if (!tt_safe_wcsnlen(pcszURL, 32768, &len)) return E_INVALIDARG;
+            nu.assign((const char16_t *)pcszURL, len);
+            if ((dwInFlags & IURL_SETURL_FL_GUESS_PROTOCOL_) && !nu.empty()) {
+                std::string utf8 = u16_to_utf8(nu);
+                if (!looks_like_url(utf8))
+                    nu = utf8_to_u16("http://" + utf8);
+            }
+        }
+        pthread_mutex_lock(&lock_);
+        url_ = std::move(nu);
+        dirty_ = true;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetURL(LPWSTR *ppszURL) override
+    {
+        if (!ppszURL || !tt_mem_writable(ppszURL, sizeof(LPWSTR))) return E_INVALIDARG;
+        *ppszURL = nullptr;
+        pthread_mutex_lock(&lock_);
+        std::u16string u = url_;
+        pthread_mutex_unlock(&lock_);
+        if (u.empty()) return S_FALSE;
+        *ppszURL = tt_co_wcsdup((const WCHAR *)u.c_str());
+        return *ppszURL ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI InvokeCommand(URLINVOKECOMMANDINFOW_ *purlici) override
+    {
+        if (!purlici || !tt_mem_readable(purlici, sizeof(URLINVOKECOMMANDINFOW_)) ||
+            purlici->dwcbSize < sizeof(URLINVOKECOMMANDINFOW_))
+            return E_INVALIDARG;
+        if (!(purlici->dwFlags & IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_) && purlici->pcszVerb) {
+            size_t len = 0;
+            if (!tt_safe_wcsnlen(purlici->pcszVerb, 1024, &len)) return E_INVALIDARG;
+        }
+        pthread_mutex_lock(&lock_);
+        std::u16string u = url_;
+        pthread_mutex_unlock(&lock_);
+        return invoke_url_command(purlici->hwndParent, purlici->pcszVerb, u, purlici->dwFlags, 1);
+    }
+};
+
+HRESULT create_internet_shortcut(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    InternetShortcut *obj = new (std::nothrow) InternetShortcut();
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
+class ShortcutClassFactory final : public tt::Com<ShortcutClassFactory, IClassFactory_shdoc> {
+public:
+    ShortcutClassFactory() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~ShortcutClassFactory() { __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IClassFactory });
+    }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        return create_internet_shortcut(iid, out);
+    }
+    HRESULT WINAPI LockServer(BOOL lock) override
+    {
+        if (lock) {
+            __atomic_add_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
+        } else {
+            long cur = __atomic_load_n(&g_shdocvw_locks, __ATOMIC_ACQUIRE);
+            while (cur > 0) {
+                if (__atomic_compare_exchange_n(&g_shdocvw_locks, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    break;
+            }
+        }
+        return S_OK;
+    }
+};
+
+} // namespace
+
+TT_COM_CLASS(shdocvw_internet_shortcut, CLSID_InternetShortcut_, create_internet_shortcut)
+
+/* ===================================================================== exports */
+
+static WINAPI HRESULT tt_shdocvw_DllCanUnloadNow(void)
+{
+    bool busy = __atomic_load_n(&g_shdocvw_objs, __ATOMIC_ACQUIRE) > 0 ||
+                __atomic_load_n(&g_shdocvw_locks, __ATOMIC_ACQUIRE) > 0;
+    return busy ? S_FALSE : S_OK;
+}
+
+static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!rclsid || !riid || !ppv ||
+        !tt_mem_readable(rclsid, sizeof(GUID)) ||
+        !tt_mem_readable(riid, sizeof(GUID)) ||
+        !tt_mem_writable(ppv, sizeof(void *)))
+        return E_INVALIDARG;
+    *ppv = nullptr;
+
+    if (*rclsid == CLSID_InternetShortcut_) {
+        ShortcutClassFactory *cf = new (std::nothrow) ShortcutClassFactory();
+        if (!cf) return E_OUTOFMEMORY;
+        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        cf->Release();
+        return hr;
+    }
+
+    if (*rclsid == CLSID_WebBrowser_ || *rclsid == CLSID_WebBrowser_V1_ ||
+        *rclsid == CLSID_InternetExplorer_ || *rclsid == CLSID_CUrlHistory_ ||
+        *rclsid == CLSID_TaskbarList_) {
+        static void *gm_s, *gp_s;
+        auto gm = shdoc_fn<getmodw_fn>(&gm_s, "kernel32", "GetModuleHandleW");
+        auto gp = shdoc_fn<getproc_fn>(&gp_s, "kernel32", "GetProcAddress");
+        static const WCHAR ieframe_w[] = { 'i','e','f','r','a','m','e','.','d','l','l', 0 };
+        HMODULE h = gm ? gm(ieframe_w) : nullptr;
+        if (h && gp) {
+            auto fn = (dllgco_fn)gp(h, "DllGetClassObject");
+            if (fn) return fn(rclsid, riid, ppv);
+        }
+    }
+
+    return CLASS_E_CLASSNOTAVAILABLE;
+}
+
+static WINAPI HRESULT tt_shdocvw_DllGetVersion(DLLVERSIONINFO_ *dvi)
+{
+    if (!dvi || !tt_mem_writable(dvi, sizeof(DLLVERSIONINFO_))) return E_INVALIDARG;
+    if (dvi->cbSize < sizeof(DLLVERSIONINFO_)) return E_INVALIDARG;
+    dvi->dwMajorVersion = 6;
+    dvi->dwMinorVersion = 0;
+    dvi->dwBuildNumber = 2900;
+    dvi->dwPlatformID = 2; /* DLLVER_PLATFORM_NT */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_shdocvw_DllRegisterServer(void)
+{
+    __atomic_store_n(&g_reg_state, 1, __ATOMIC_RELEASE);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_shdocvw_DllUnregisterServer(void)
+{
+    __atomic_store_n(&g_reg_state, 0, __ATOMIC_RELEASE);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_shdocvw_DllInstall(BOOL bInstall, LPCWSTR cmdline)
+{
+    if (cmdline) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(cmdline, 4096, &len)) return E_INVALIDARG;
+    }
+    return bInstall ? tt_shdocvw_DllRegisterServer() : tt_shdocvw_DllUnregisterServer();
+}
+
+static WINAPI DWORD tt_SetQueryNetSessionCount(DWORD op)
+{
+    if (op == 1 /* SESSION_INCREMENT */)
+        return __atomic_add_fetch(&g_net_session_count, 1, __ATOMIC_ACQ_REL);
+    if (op == 2 /* SESSION_DECREMENT */) {
+        uint32_t cur = __atomic_load_n(&g_net_session_count, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&g_net_session_count, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return cur - 1;
+        }
+        return 0;
+    }
+    return __atomic_load_n(&g_net_session_count, __ATOMIC_ACQUIRE);
+}
+
+static WINAPI BOOL tt_ImportPrivacySettings(LPCWSTR filename, BOOL *pGlobalPrefs, BOOL *pPerSitePrefs)
+{
+    if (pGlobalPrefs && !tt_mem_writable(pGlobalPrefs, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pPerSitePrefs && !tt_mem_writable(pPerSitePrefs, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t len = 0;
+    if (!filename || !tt_safe_wcsnlen(filename, 32768, &len) || len == 0) {
+        if (pGlobalPrefs) *pGlobalPrefs = FALSE;
+        if (pPerSitePrefs) *pPerSitePrefs = FALSE;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::string raw;
+    if (!read_win_file(filename, raw, 1024 * 1024)) {
+        if (pGlobalPrefs) *pGlobalPrefs = FALSE;
+        if (pPerSitePrefs) *pPerSitePrefs = FALSE;
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    std::string text = decode_text_file(raw);
+    std::string lo = to_lower_ascii(text);
+    /* Must look like an XML document */
+    if (lo.find('<') == std::string::npos || lo.find('>') == std::string::npos) {
+        if (pGlobalPrefs) *pGlobalPrefs = FALSE;
+        if (pPerSitePrefs) *pPerSitePrefs = FALSE;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    bool want_global = pGlobalPrefs && *pGlobalPrefs;
+    bool want_site = pPerSitePrefs && *pPerSitePrefs;
+    bool imported_global = false;
+    bool imported_site = false;
+
+    if (want_global) {
+        bool has_global_tag =
+            lo.find("<p3pcompactpolicy") != std::string::npos ||
+            lo.find("<firstparty") != std::string::npos ||
+            lo.find("<thirdparty") != std::string::npos ||
+            lo.find("<alwaysallowsessioncookies") != std::string::npos ||
+            lo.find("<privacysettings") != std::string::npos ||
+            lo.find("<msieprivacysettings") != std::string::npos;
+        if (has_global_tag) {
+            bool allow_sess = lo.find("<alwaysallowsessioncookies>no") == std::string::npos &&
+                              lo.find("<alwaysallowsessioncookies>0") == std::string::npos;
+            pthread_mutex_lock(&g_privacy_lock);
+            g_privacy.has_global = true;
+            g_privacy.allow_session_cookies = allow_sess;
+            g_privacy.global_xml = text;
+            pthread_mutex_unlock(&g_privacy_lock);
+            imported_global = true;
+        }
+    }
+
+    if (want_site) {
+        /* Parse <site domain="..." ...> or <domain ...> elements */
+        std::unordered_map<std::string, std::string> parsed_sites;
+        size_t pos = 0;
+        while ((pos = lo.find("<site", pos)) != std::string::npos) {
+            size_t end = lo.find('>', pos);
+            if (end == std::string::npos) break;
+            std::string tag = text.substr(pos, end - pos + 1);
+            std::string tag_lo = lo.substr(pos, end - pos + 1);
+            size_t dpos = tag_lo.find("domain=");
+            if (dpos != std::string::npos && dpos + 8 < tag.size()) {
+                char q = tag[dpos + 7];
+                if (q == '"' || q == '\'') {
+                    size_t dend = tag.find(q, dpos + 8);
+                    if (dend != std::string::npos && dend > dpos + 8)
+                        parsed_sites[tag.substr(dpos + 8, dend - (dpos + 8))] = tag;
+                }
+            } else {
+                parsed_sites["default"] = tag;
+            }
+            pos = end + 1;
+        }
+        if (!parsed_sites.empty() || lo.find("<persite") != std::string::npos) {
+            pthread_mutex_lock(&g_privacy_lock);
+            for (auto &kv : parsed_sites) g_privacy.site_rules[kv.first] = kv.second;
+            pthread_mutex_unlock(&g_privacy_lock);
+            imported_site = true;
+        }
+    }
+
+    if (pGlobalPrefs) *pGlobalPrefs = imported_global ? TRUE : FALSE;
+    if (pPerSitePrefs) *pPerSitePrefs = imported_site ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, LPCSTR lpcstrUrl, int nShowCmd)
+{
+    (void)hInst;
+    size_t len = 0;
+    if (!lpcstrUrl || !tt_safe_strnlen(lpcstrUrl, 1, 32768, &len) || len == 0) return;
+
+    std::string raw(lpcstrUrl, len);
+    std::u16string target_w = acp_to_u16(raw);
+    if (target_w.empty()) return;
+
+    InternetShortcut *sc = new (std::nothrow) InternetShortcut();
+    if (sc) {
+        if (SUCCEEDED(sc->persist_iface()->Load((LPCWSTR)target_w.c_str(), 0))) {
+            URLINVOKECOMMANDINFOW_ ici {};
+            ici.dwcbSize = sizeof(ici);
+            ici.dwFlags = IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_;
+            ici.hwndParent = hWnd;
+            sc->InvokeCommand(&ici);
+            sc->Release();
+            return;
+        }
+        sc->Release();
+    }
+
+    if (looks_like_url(raw))
+        invoke_url_command(hWnd, nullptr, target_w, IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_, nShowCmd);
+}
+
+static WINAPI BOOL tt_DoFileDownload(LPWSTR filename)
+{
+    size_t len = 0;
+    if (!filename || !tt_safe_wcsnlen(filename, 32768, &len) || len == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::u16string w((const char16_t *)filename, len);
+    std::string u8 = u16_to_utf8(w);
+    if (!looks_like_url(u8)) {
+        static void *vu_s;
+        auto vu = shdoc_fn<isvalidurl_fn>(&vu_s, "urlmon", "IsValidURL");
+        if (!vu || vu(nullptr, filename, 0) != S_OK) {
+            tt_set_last_error(ERROR_INVALID_NAME);
+            return FALSE;
+        }
+    }
+
+    std::string lo = to_lower_ascii(u8);
+    if (lo.rfind("file://", 0) == 0) {
+        std::string p = u8.substr(7);
+        if (!p.empty() && p[0] == '/' && p.size() >= 3 && p[2] == ':') p.erase(0, 1);
+        for (char &c : p) if (c == '/') c = '\\';
+        std::u16string pw = utf8_to_u16(p);
+        static void *gfa_s;
+        auto gfa = shdoc_fn<getfileattrw_fn>(&gfa_s, "kernel32", "GetFileAttributesW");
+        if (!gfa || gfa((LPCWSTR)pw.c_str()) == 0xFFFFFFFFu) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+    }
+
+    /* No interactive IE file-download dialog UI; report cancellation cleanly. */
+    tt_set_last_error(ERROR_CANCELLED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_DoOrganizeFavDlgW(HWND hwnd, LPCWSTR initDir)
+{
+    if (hwnd && !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+
+    std::u16string dir;
+    if (initDir) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(initDir, 32768, &len)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        dir.assign((const char16_t *)initDir, len);
+    } else {
+        static void *shg_s;
+        auto shg = shdoc_fn<shgetfolderpathw_fn>(&shg_s, "shell32", "SHGetFolderPathW");
+        WCHAR buf[512] {};
+        if (shg && SUCCEEDED(shg(hwnd, 0x0006 /* CSIDL_FAVORITES */, nullptr, 0, buf)))
+            dir.assign((const char16_t *)buf);
+    }
+
+    if (!dir.empty()) {
+        static void *gfa_s;
+        auto gfa = shdoc_fn<getfileattrw_fn>(&gfa_s, "kernel32", "GetFileAttributesW");
+        DWORD attr = gfa ? gfa((LPCWSTR)dir.c_str()) : 0xFFFFFFFFu;
+        if (attr == 0xFFFFFFFFu || !(attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) {
+            tt_set_last_error(ERROR_PATH_NOT_FOUND);
+            return FALSE;
+        }
+    }
+
+    /* Modal Organize Favorites dialog dismissed without changes */
+    return FALSE;
+}
+
+static WINAPI BOOL tt_DoOrganizeFavDlg(HWND hwnd, LPCSTR initDir)
+{
+    if (!initDir) return tt_DoOrganizeFavDlgW(hwnd, nullptr);
+    size_t len = 0;
+    if (!tt_safe_strnlen(initDir, 1, 32768, &len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string w = acp_to_u16(std::string(initDir, len));
+    return tt_DoOrganizeFavDlgW(hwnd, (LPCWSTR)w.c_str());
+}
+
+static WINAPI void tt_InstallReg_RunDLL(HWND hwnd, HINSTANCE handle, LPCSTR cmdline, INT show)
+{
+    (void)hwnd;
+    (void)handle;
+    (void)show;
+    bool unregister = false;
+    if (cmdline) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(cmdline, 1, 4096, &len)) return;
+        std::string lo = to_lower_ascii(std::string(cmdline, len));
+        if (lo.find("/u") != std::string::npos || lo.find("-u") != std::string::npos)
+            unregister = true;
+    }
+    if (unregister) tt_shdocvw_DllUnregisterServer();
+    else tt_shdocvw_DllRegisterServer();
+}
+
+TT_EXPORTS("shdocvw", shdocvw,
+    { "DllCanUnloadNow", (void *)tt_shdocvw_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_shdocvw_DllGetClassObject },
+    { "DllGetVersion", (void *)tt_shdocvw_DllGetVersion },
+    { "DllInstall", (void *)tt_shdocvw_DllInstall },
+    { "DllRegisterServer", (void *)tt_shdocvw_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_shdocvw_DllUnregisterServer },
+    TT_X(DoFileDownload),
+    TT_X(DoOrganizeFavDlg),
+    TT_X(DoOrganizeFavDlgW),
+    TT_X(ImportPrivacySettings),
+    TT_X(InstallReg_RunDLL),
+    TT_X(OpenURL),
+    TT_X(SetQueryNetSessionCount))

@@ -74,6 +74,10 @@ struct IWICColorContext_;
 struct IWICBitmapDecoderInfo_;
 struct IWICBitmapEncoderInfo_;
 struct IWICMetadataReader_;
+struct IWICMetadataWriter_;
+struct IWICMetadataBlockReader_;
+struct IWICMetadataBlockWriter_;
+struct IWICFastMetadataEncoder_;
 struct IEnumUnknown_;
 struct IEnumString_;
 struct IPropertyBag2_;
@@ -253,11 +257,28 @@ struct IWICMetadataReader_ : tt::IUnknown {
     virtual HRESULT WINAPI GetValue(const PROPVARIANT *schema, const PROPVARIANT *id, PROPVARIANT *val) = 0;
     virtual HRESULT WINAPI GetEnumerator(IWICEnumMetadataItem_ **e) = 0;
 };
+struct IWICMetadataWriter_ : IWICMetadataReader_ {
+    virtual HRESULT WINAPI SetValue(const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) = 0;
+    virtual HRESULT WINAPI SetValueByIndex(UINT i, const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) = 0;
+    virtual HRESULT WINAPI RemoveValue(const PROPVARIANT *schema, const PROPVARIANT *id) = 0;
+    virtual HRESULT WINAPI RemoveValueByIndex(UINT i) = 0;
+};
 struct IWICMetadataBlockReader_ : tt::IUnknown {
     virtual HRESULT WINAPI GetContainerFormat(GUID *g) = 0;
     virtual HRESULT WINAPI GetCount(UINT *n) = 0;
     virtual HRESULT WINAPI GetReaderByIndex(UINT i, IWICMetadataReader_ **r) = 0;
     virtual HRESULT WINAPI GetEnumerator(IEnumUnknown_ **e) = 0;
+};
+struct IWICMetadataBlockWriter_ : IWICMetadataBlockReader_ {
+    virtual HRESULT WINAPI InitializeFromBlockReader(IWICMetadataBlockReader_ *r) = 0;
+    virtual HRESULT WINAPI GetWriterByIndex(UINT i, IWICMetadataWriter_ **w) = 0;
+    virtual HRESULT WINAPI AddWriter(IWICMetadataWriter_ *w) = 0;
+    virtual HRESULT WINAPI SetWriterByIndex(UINT i, IWICMetadataWriter_ *w) = 0;
+    virtual HRESULT WINAPI RemoveWriterByIndex(UINT i) = 0;
+};
+struct IWICFastMetadataEncoder_ : tt::IUnknown {
+    virtual HRESULT WINAPI Commit() = 0;
+    virtual HRESULT WINAPI GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w) = 0;
 };
 struct IEnumUnknown_ : tt::IUnknown {
     virtual HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) = 0;
@@ -370,6 +391,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
 HRESULT wic_create_converter(IWICFormatConverter_ **out);
 HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, const BYTE *data, size_t size, IWICBitmap_ **out);
 HRESULT wic_create_color_context(IWICColorContext_ **out);
+HRESULT wic_create_color_transformer(IWICColorTransform_ **out);
 HRESULT wic_copy_string(const WCHAR *s, UINT cch, WCHAR *out, UINT *actual);
 HRESULT wic_create_enum_unknown(std::vector<tt::IUnknown *> items, IEnumUnknown_ **out);   /* adopts the references */
 
@@ -387,7 +409,7 @@ HRESULT wic_stream_write(IStream_ *s, const void *p, size_t n);
 HRESULT wic_create_stream(IWICStream_ **out);
 
 /* the imaging factory (gdiplus and others use it directly, without COM) */
-struct IWICImagingFactory2_ : tt::IUnknown {
+struct IWICImagingFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) = 0;
     virtual HRESULT WINAPI CreateDecoderFromStream(IStream_ *s, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
     virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
@@ -409,11 +431,22 @@ struct IWICImagingFactory2_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) = 0;
-    virtual HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, tt::IUnknown **e) = 0;
-    virtual HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, tt::IUnknown **e) = 0;
+    virtual HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, IWICFastMetadataEncoder_ **e) = 0;
+    virtual HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, IWICFastMetadataEncoder_ **e) = 0;
     virtual HRESULT WINAPI CreateQueryWriter(const GUID &fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
     virtual HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
+};
+struct IWICImagingFactory2_ : IWICImagingFactory_ {
     virtual HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) = 0;
+};
+struct IWICComponentFactory_ : IWICImagingFactory_ {
+    virtual HRESULT WINAPI CreateMetadataReader(const GUID &fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) = 0;
+    virtual HRESULT WINAPI CreateMetadataReaderFromContainer(const GUID &fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) = 0;
+    virtual HRESULT WINAPI CreateMetadataWriter(const GUID &fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateMetadataWriterFromReader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateQueryReaderFromBlockReader(IWICMetadataBlockReader_ *br, IWICMetadataQueryReader_ **qr) = 0;
+    virtual HRESULT WINAPI CreateQueryWriterFromBlockWriter(IWICMetadataBlockWriter_ *bw, IWICMetadataQueryWriter_ **qw) = 0;
+    virtual HRESULT WINAPI CreateEncoderPropertyBag(PROPBAG2_ *opts, UINT count, IPropertyBag2_ **bag) = 0;
 };
 HRESULT wic_create_factory(IWICImagingFactory2_ **out);
 

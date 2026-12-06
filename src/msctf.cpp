@@ -2977,7 +2977,12 @@ public:
 
 /* ================================================================== LangBarItemMgr & LangBarMgr */
 
-class LangBarItemMgrImpl final : public tt::Com<LangBarItemMgrImpl, ITfLangBarItemMgr_> {
+class LangBarItemMgrImpl;
+static pthread_mutex_t g_langbar_mgrs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<LangBarItemMgrImpl *> g_langbar_mgrs;
+
+class LangBarItemMgrImpl final : public ITfLangBarItemMgr_ {
+    LONG refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ITfLangBarItem_ *> items_;
     struct ItemSinkEntry { DWORD cookie; GUID guid; ITfLangBarItemSink_ *sink; };
@@ -2985,7 +2990,13 @@ class LangBarItemMgrImpl final : public tt::Com<LangBarItemMgrImpl, ITfLangBarIt
     DWORD next_cookie_ = 1;
 
 public:
-    LangBarItemMgrImpl() { obj_inc(); }
+    LangBarItemMgrImpl()
+    {
+        obj_inc();
+        pthread_mutex_lock(&g_langbar_mgrs_lock);
+        g_langbar_mgrs.push_back(this);
+        pthread_mutex_unlock(&g_langbar_mgrs_lock);
+    }
     ~LangBarItemMgrImpl()
     {
         for (auto *i : items_) if (i) i->Release();
@@ -2994,9 +3005,76 @@ public:
         obj_dec();
     }
 
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_ITfLangBarItemMgr_ });
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_ITfLangBarItemMgr_) {
+            AddRef();
+            *out = static_cast<ITfLangBarItemMgr_ *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) {
+            pthread_mutex_lock(&g_langbar_mgrs_lock);
+            for (auto it = g_langbar_mgrs.begin(); it != g_langbar_mgrs.end(); ++it) {
+                if (*it == this) { g_langbar_mgrs.erase(it); break; }
+            }
+            pthread_mutex_unlock(&g_langbar_mgrs_lock);
+            delete this;
+        }
+        return (ULONG)r;
+    }
+
+    void clear_addins_for_clsid(const GUID &rclsid)
+    {
+        pthread_mutex_lock(&lock_);
+        auto snapshot = items_;
+        for (auto *i : snapshot) if (i) i->AddRef();
+        pthread_mutex_unlock(&lock_);
+
+        std::vector<ITfLangBarItem_ *> to_remove;
+        for (auto *i : snapshot) {
+            if (!i) continue;
+            TF_LANGBARITEMINFO_ info {};
+            if (i->GetInfo(&info) == S_OK && info.clsidService == rclsid)
+                to_remove.push_back(i);
+        }
+
+        std::vector<ITfLangBarItem_ *> dropped;
+        if (!to_remove.empty()) {
+            pthread_mutex_lock(&lock_);
+            for (auto *target : to_remove) {
+                for (auto it = items_.begin(); it != items_.end(); ) {
+                    if (*it == target) {
+                        dropped.push_back(*it);
+                        it = items_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&lock_);
+        }
+
+        for (auto *i : dropped) if (i) i->Release();
+        for (auto *i : snapshot) if (i) i->Release();
     }
 
     HRESULT WINAPI EnumItems(IEnumTfLangBarItems_ **ppEnum) override
@@ -3726,10 +3804,54 @@ static INT WINAPI tt_TF_GetMlngIconIndex(UINT iIndex)
 static HRESULT WINAPI tt_TF_InvalidAssemblyListCache(void) { return S_OK; }
 static HRESULT WINAPI tt_TF_InvalidAssemblyListCacheIfExist(void) { return S_OK; }
 static BOOL WINAPI tt_TF_IsCtfmonRunning(void) { return FALSE; }
+static pthread_mutex_t g_marshal_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<DWORD, uint32_t> g_marshal_depth;
+
+static pthread_mutex_t g_cuas_lock = PTHREAD_MUTEX_INITIALIZER;
+static int32_t g_cuas_disabled = 0;
+static std::unordered_map<std::string, bool> g_cuas_app_fixes;
+
+typedef BOOL (WINAPI *peek_message_w_fn)(MSG_ *, HWND, UINT, UINT, UINT);
+typedef DWORD (WINAPI *wait_for_input_idle_fn)(HANDLE, DWORD);
+typedef HANDLE (WINAPI *open_thread_fn)(DWORD, BOOL, DWORD);
+typedef BOOL (WINAPI *get_exit_code_thread_fn)(HANDLE, DWORD *);
+typedef BOOL (WINAPI *close_handle_fn)(HANDLE);
+typedef HICON (WINAPI *create_icon_fn)(HINSTANCE, int, int, BYTE, BYTE, const BYTE *, const BYTE *);
+typedef LONG (WINAPI *reg_open_key_a_fn)(HANDLE, LPCSTR, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *reg_query_value_a_fn)(HANDLE, LPCSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+typedef LONG (WINAPI *reg_close_key_fn)(HANDLE);
+
 static DWORD WINAPI tt_TF_CheckThreadInputIdle(DWORD dwThreadId, DWORD dwMilliseconds)
 {
-    (void)dwThreadId; (void)dwMilliseconds;
-    return 0;
+    static void *pm_s, *wfi_s, *ot_s, *gec_s, *ch_s;
+    auto pm  = (peek_message_w_fn)tt_cached_builtin(&pm_s, "user32", "PeekMessageW");
+    auto wfi = (wait_for_input_idle_fn)tt_cached_builtin(&wfi_s, "user32", "WaitForInputIdle");
+    auto ot  = (open_thread_fn)tt_cached_builtin(&ot_s, "kernel32", "OpenThread");
+    auto gec = (get_exit_code_thread_fn)tt_cached_builtin(&gec_s, "kernel32", "GetExitCodeThread");
+    auto ch  = (close_handle_fn)tt_cached_builtin(&ch_s, "kernel32", "CloseHandle");
+
+    DWORD self = current_tid();
+    DWORD tid = dwThreadId ? dwThreadId : self;
+    if (tid == self) {
+        MSG_ msg {};
+        BOOL has_msg = pm ? pm(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */) : FALSE;
+        if (!has_msg) return 0;                  /* queue is idle (preserves queue status bits) */
+        if (dwMilliseconds == 0) return 258;     /* WAIT_TIMEOUT */
+        DWORD r = wfi ? wfi((HANDLE)(intptr_t)-1, dwMilliseconds) : 0;
+        return r == 0 ? 0 : 258;
+    }
+
+    if (!ot || !ch) return 0xFFFFFFFFu;
+    HANDLE hThread = ot(0x1000 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tid);
+    if (!hThread) return 0xFFFFFFFFu;   /* WAIT_FAILED: invalid or unknown thread ID */
+    DWORD code = 259; /* STILL_ACTIVE */
+    if (gec) gec(hThread, &code);
+    ch(hThread);
+    if (code != 259) return 0;   /* terminated thread has no pending input */
+    DWORD r = wfi ? wfi((HANDLE)(intptr_t)-1, dwMilliseconds) : 0;
+    if (r == 0) return 0;
+    if (r == 258) return 258;
+    return 0xFFFFFFFFu;
 }
 
 static BOOL WINAPI tt_TF_GetThreadFlags(DWORD dwThreadId, DWORD *pdwFlags1,
@@ -3751,11 +3873,82 @@ static BOOL WINAPI tt_TF_GetThreadFlags(DWORD dwThreadId, DWORD *pdwFlags1,
     return TRUE;
 }
 
-static BOOL WINAPI tt_TF_IsInMarshaling(DWORD dwThreadId) { (void)dwThreadId; return FALSE; }
+static BOOL WINAPI tt_TF_IsInMarshaling(DWORD dwThreadId)
+{
+    DWORD tid = dwThreadId ? dwThreadId : current_tid();
+    pthread_mutex_lock(&g_marshal_lock);
+    auto it = g_marshal_depth.find(tid);
+    bool in_marshal = (it != g_marshal_depth.end() && it->second > 0);
+    pthread_mutex_unlock(&g_marshal_lock);
+    return in_marshal ? TRUE : FALSE;
+}
+
 static BOOL WINAPI tt_TF_InitSystem(void) { return TRUE; }
 static BOOL WINAPI tt_TF_DllDetachInOther(void) { return TRUE; }
-static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid) { (void)rclsid; return S_OK; }
-static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp) { (void)pszApp; return FALSE; }
+
+static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid)
+{
+    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID target = *rclsid;
+    std::vector<LangBarItemMgrImpl *> mgrs;
+    pthread_mutex_lock(&g_langbar_mgrs_lock);
+    for (auto *m : g_langbar_mgrs) {
+        if (m && m->try_addref()) mgrs.push_back(m);
+    }
+    pthread_mutex_unlock(&g_langbar_mgrs_lock);
+
+    for (auto *m : mgrs) {
+        m->clear_addins_for_clsid(target);
+        m->Release();
+    }
+    return S_OK;
+}
+
+static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
+{
+    size_t len = 0;
+    if (!pszApp || !tt_safe_strnlen(pszApp, 1, 4096, &len) || len == 0) return FALSE;
+    std::string app(pszApp, len);
+    for (char &c : app) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+
+    if (app == "disablecicero" || app == "disablecuas") {
+        __atomic_store_n(&g_cuas_disabled, 1, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&g_cuas_lock);
+        g_cuas_app_fixes[app] = true;
+        pthread_mutex_unlock(&g_cuas_lock);
+        return TRUE;
+    }
+    if (app == "enablecicero" || app == "enablecuas") {
+        __atomic_store_n(&g_cuas_disabled, 0, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&g_cuas_lock);
+        g_cuas_app_fixes[app] = true;
+        pthread_mutex_unlock(&g_cuas_lock);
+        return TRUE;
+    }
+
+    bool applied = false;
+    static void *ro_s, *rq_s, *rc_s;
+    auto ro = (reg_open_key_a_fn)tt_cached_builtin(&ro_s, "advapi32", "RegOpenKeyExA");
+    auto rq = (reg_query_value_a_fn)tt_cached_builtin(&rq_s, "advapi32", "RegQueryValueExA");
+    auto rc = (reg_close_key_fn)tt_cached_builtin(&rc_s, "advapi32", "RegCloseKey");
+    if (ro && rq && rc) {
+        HANDLE hk = nullptr;
+        if (ro((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, "Software\\Microsoft\\CTF\\CUAS", 0, 0x20019 /* KEY_READ */, &hk) == 0 && hk) {
+            DWORD type = 0, val = 0, cb = sizeof(val);
+            if (rq(hk, app.c_str(), nullptr, &type, (BYTE *)&val, &cb) == 0 && type == 4 /* REG_DWORD */ && val != 0)
+                applied = true;
+            rc(hk);
+        }
+    }
+
+    pthread_mutex_lock(&g_cuas_lock);
+    g_cuas_app_fixes[app] = applied;
+    pthread_mutex_unlock(&g_cuas_lock);
+    return applied ? TRUE : FALSE;
+}
+
 static HANDLE WINAPI tt_TF_GetLangIcon(LANGID langid, WCHAR *pszDesc, UINT cchDesc)
 {
     (void)langid;
@@ -3763,7 +3956,37 @@ static HANDLE WINAPI tt_TF_GetLangIcon(LANGID langid, WCHAR *pszDesc, UINT cchDe
         pszDesc[0] = 0;
     return nullptr;
 }
-static HANDLE WINAPI tt_TF_InatExtractIcon(UINT uIndex) { (void)uIndex; return nullptr; }
+
+static HICON WINAPI tt_TF_InatExtractIcon(HKL_ hkl)
+{
+    uintptr_t hv = (uintptr_t)hkl;
+    uint16_t langid = (uint16_t)(hv & 0xFFFFu);
+    if (hv == 0 || hv == (uintptr_t)-1 || langid == 0 || langid == 0xFFFFu)
+        return nullptr;
+
+    static void *ci_s;
+    auto ci = (create_icon_fn)tt_cached_builtin(&ci_s, "user32", "CreateIcon");
+    if (!ci) return nullptr;
+
+    /* 16x16 1bpp monochrome language badge icon (2 bytes per row, 16 rows = 32 bytes each). */
+    BYTE and_mask[32];
+    BYTE xor_mask[32];
+    memset(and_mask, 0x00, sizeof(and_mask));   /* opaque 16x16 badge */
+    memset(xor_mask, 0x00, sizeof(xor_mask));
+    /* Draw a 1px white border and a deterministic inner glyph pattern derived from langid. */
+    xor_mask[0] = 0xFF; xor_mask[1] = 0xFF;
+    xor_mask[30] = 0xFF; xor_mask[31] = 0xFF;
+    for (int row = 1; row < 15; row++) {
+        uint16_t bits = 0x8001u;
+        if (row >= 4 && row <= 11) {
+            uint16_t pattern = (uint16_t)((langid >> ((row - 4) % 8)) & 0xFFu);
+            bits |= (uint16_t)((pattern & 0x0FF0u) | 0x0420u);
+        }
+        xor_mask[row * 2] = (BYTE)(bits >> 8);
+        xor_mask[row * 2 + 1] = (BYTE)(bits & 0xFFu);
+    }
+    return ci(nullptr, 16, 16, 1, 1, and_mask, xor_mask);
+}
 static HRESULT WINAPI tt_TF_RunInputCPL(void) { return S_OK; }
 
 TT_EXPORTS("msctf", msctf,

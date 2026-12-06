@@ -1005,8 +1005,20 @@ static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m)
     if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
     return m ? S_OK : E_INVALIDARG;
 }
-/* MMCSS scheduling of the compositor's own thread: Titania does not run the compositor, so there is nothing to boost */
-static WINAPI LONG tt_DwmEnableMMCSS(BOOL e) { (void)e; return S_OK; }
+/* MMCSS scheduling state of the process's DWM client: record per-process atomic MMCSS state for API parity
+ * without mutating host Linux thread priorities/scheduling (left to the host scheduler). */
+static int32_t g_dwm_mmcss_enabled = 0;
+static uint32_t g_dwm_mmcss_transitions = 0;
+static WINAPI LONG tt_DwmEnableMMCSS(BOOL fEnableMMCSS)
+{
+    int32_t want = fEnableMMCSS ? 1 : 0;
+    int32_t prev = __atomic_exchange_n(&g_dwm_mmcss_enabled, want, __ATOMIC_ACQ_REL);
+    if (prev != want) {
+        uint32_t n = __atomic_add_fetch(&g_dwm_mmcss_transitions, 1, __ATOMIC_RELAXED);
+        TT_TRACE("DwmEnableMMCSS(%d): state %d -> %d (transitions=%u)\n", (int)fEnableMMCSS, (int)prev, (int)want, n);
+    }
+    return S_OK;
+}
 /* DWM_TIMING_INFO (pack 1, 292 bytes): the vblank grid DwmFlush waits on (dwm_monitor) as QPC
  * values. The grid is kept on CLOCK_MONOTONIC (the compositor's clock, vblank.cpp); QPC is CLOCK_BOOTTIME
  * and counts host suspend, so the times are shifted by the suspended time (tt_suspend_bias_ns_at: checked

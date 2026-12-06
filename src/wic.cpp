@@ -1230,6 +1230,15 @@ public:
 }
 
 HRESULT wic_create_color_context(IWICColorContext_ **out) { if (!out) return E_INVALIDARG; *out = new ColorContext(); return S_OK; }
+HRESULT wic_create_color_transformer(IWICColorTransform_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = nullptr;
+    ColorTransform *t = new (std::nothrow) ColorTransform();
+    if (!t) return E_OUTOFMEMORY;
+    *out = t;
+    return S_OK;
+}
 HRESULT wic_create_enum_unknown(std::vector<tt::IUnknown *> items, IEnumUnknown_ **out)
 {
     EnumUnknown *e = new EnumUnknown();
@@ -1515,13 +1524,13 @@ public:
         }
         return wic_create_enum_unknown(std::move(items), e);
     }
-    HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, tt::IUnknown **e) override
+    HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, IWICFastMetadataEncoder_ **e) override
     {
         if (!d || !e) return E_INVALIDARG;
         *e = nullptr;
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
-    HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, tt::IUnknown **e) override
+    HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, IWICFastMetadataEncoder_ **e) override
     {
         if (!f || !e) return E_INVALIDARG;
         *e = nullptr;
@@ -1589,8 +1598,11 @@ TT_COM_CLASS(wic_converter_hc, CLSID_WICFormatConverterHighColor, create_convert
 static WINAPI HRESULT tt_WICCreateImagingFactory_Proxy(UINT sdk, IWICImagingFactory2_ **out)
 {
     (void)sdk;
-    if (!out) return E_INVALIDARG;
-    *out = new Factory();
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = nullptr;
+    Factory *f = new (std::nothrow) Factory();
+    if (!f) return E_OUTOFMEMORY;
+    *out = f;
     return S_OK;
 }
 
@@ -1713,67 +1725,10 @@ static WINAPI HRESULT tt_wic_DllGetClassObject(const GUID *clsid, const GUID *ii
 static WINAPI HRESULT tt_wic_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wic_DllRegisterServer(void) { return S_OK; }
 
-/* IWIC*_Proxy: the MIDL wrappers windowscodecs exports are plain calls through one vtable slot, so a
- * thunk per slot serves them all (the arguments stay where the caller put them) */
-template <int N> __attribute__((naked)) static void wic_slot()
-{
-#ifdef __x86_64__
-    __asm__ volatile("movq (%%rcx), %%rax\n\tjmp *%c0(%%rax)" :: "i"(N * 8));
-#else
-    __asm__ volatile("movl 4(%%esp), %%eax\n\tmovl (%%eax), %%eax\n\tjmp *%c0(%%eax)" :: "i"(N * 4));
-#endif
-}
-#define P(name, slot) { #name "_Proxy", (void *)wic_slot<slot> }
+/* IWIC*_Proxy and windowscodecsext exports live in src/wic_proxy.cpp */
 TT_EXPORTS("windowscodecs", windowscodecs,
     TT_X(WICCreateImagingFactory_Proxy), TT_X(WICConvertBitmapSource), TT_X(WICCreateBitmapFromSection), TT_X(WICCreateBitmapFromSectionEx),
     TT_X(WICMapGuidToShortName), TT_X(WICMapShortNameToGuid), TT_X(WICMapSchemaToName), TT_X(WICGetMetadataContentSize),
     TT_X(WICMatchMetadataContent), TT_X(WICSerializeMetadataContent), TT_X(WICSetEncoderFormat_Proxy),
     { "DllGetClassObject", (void *)tt_wic_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_wic_DllCanUnloadNow },
-    { "DllRegisterServer", (void *)tt_wic_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_wic_DllRegisterServer },
-    { "WICCreateColorContext_Proxy", (void *)wic_slot<15> },
-    { "IEnumString_Next_WIC_Proxy", (void *)wic_slot<3> }, { "IEnumString_Reset_WIC_Proxy", (void *)wic_slot<5> },
-    P(IPropertyBag2_Write, 4), P(IWICBitmapClipper_Initialize, 8),
-    P(IWICBitmapCodecInfo_DoesSupportAnimation, 18), P(IWICBitmapCodecInfo_DoesSupportLossless, 20),
-    P(IWICBitmapCodecInfo_DoesSupportMultiframe, 21), P(IWICBitmapCodecInfo_GetContainerFormat, 11),
-    P(IWICBitmapCodecInfo_GetDeviceManufacturer, 14), P(IWICBitmapCodecInfo_GetDeviceModels, 15),
-    P(IWICBitmapCodecInfo_GetFileExtensions, 17), P(IWICBitmapCodecInfo_GetMimeTypes, 16),
-    P(IWICBitmapDecoder_CopyPalette, 7), P(IWICBitmapDecoder_GetColorContexts, 10), P(IWICBitmapDecoder_GetDecoderInfo, 6),
-    P(IWICBitmapDecoder_GetFrameCount, 12), P(IWICBitmapDecoder_GetFrame, 13), P(IWICBitmapDecoder_GetMetadataQueryReader, 8),
-    P(IWICBitmapDecoder_GetPreview, 9), P(IWICBitmapDecoder_GetThumbnail, 11),
-    P(IWICBitmapEncoder_Commit, 11), P(IWICBitmapEncoder_CreateNewFrame, 10), P(IWICBitmapEncoder_GetEncoderInfo, 5),
-    P(IWICBitmapEncoder_GetMetadataQueryWriter, 12), P(IWICBitmapEncoder_Initialize, 3), P(IWICBitmapEncoder_SetPalette, 7),
-    P(IWICBitmapEncoder_SetThumbnail, 8), P(IWICBitmapFlipRotator_Initialize, 8),
-    P(IWICBitmapFrameDecode_GetColorContexts, 9), P(IWICBitmapFrameDecode_GetMetadataQueryReader, 8), P(IWICBitmapFrameDecode_GetThumbnail, 10),
-    P(IWICBitmapFrameEncode_Commit, 12), P(IWICBitmapFrameEncode_GetMetadataQueryWriter, 13), P(IWICBitmapFrameEncode_Initialize, 3),
-    P(IWICBitmapFrameEncode_SetColorContexts, 7), P(IWICBitmapFrameEncode_SetResolution, 5), P(IWICBitmapFrameEncode_SetSize, 4),
-    P(IWICBitmapFrameEncode_SetThumbnail, 9), P(IWICBitmapFrameEncode_WriteSource, 11),
-    P(IWICBitmapLock_GetDataPointer_STA, 5), P(IWICBitmapLock_GetStride, 4), P(IWICBitmapScaler_Initialize, 8),
-    P(IWICBitmapSource_CopyPalette, 6), P(IWICBitmapSource_CopyPixels, 7), P(IWICBitmapSource_GetPixelFormat, 4),
-    P(IWICBitmapSource_GetResolution, 5), P(IWICBitmapSource_GetSize, 3),
-    P(IWICBitmap_Lock, 8), P(IWICBitmap_SetPalette, 9), P(IWICBitmap_SetResolution, 10),
-    P(IWICColorContext_InitializeFromMemory, 4),
-    P(IWICComponentFactory_CreateMetadataWriterFromReader, 31), P(IWICComponentFactory_CreateQueryWriterFromBlockWriter, 33),
-    P(IWICComponentInfo_GetAuthor, 6), P(IWICComponentInfo_GetCLSID, 4), P(IWICComponentInfo_GetFriendlyName, 10),
-    P(IWICComponentInfo_GetSpecVersion, 9), P(IWICComponentInfo_GetVersion, 8),
-    P(IWICFastMetadataEncoder_Commit, 3), P(IWICFastMetadataEncoder_GetMetadataQueryWriter, 4),
-    P(IWICFormatConverter_Initialize, 8),
-    P(IWICImagingFactory_CreateBitmapClipper, 12), P(IWICImagingFactory_CreateBitmapFlipRotator, 13),
-    P(IWICImagingFactory_CreateBitmapFromHBITMAP, 21), P(IWICImagingFactory_CreateBitmapFromHICON, 22),
-    P(IWICImagingFactory_CreateBitmapFromMemory, 20), P(IWICImagingFactory_CreateBitmapFromSource, 18),
-    P(IWICImagingFactory_CreateBitmapScaler, 11), P(IWICImagingFactory_CreateBitmap, 17),
-    P(IWICImagingFactory_CreateComponentInfo, 6), P(IWICImagingFactory_CreateDecoderFromFileHandle, 5),
-    P(IWICImagingFactory_CreateDecoderFromFilename, 3), P(IWICImagingFactory_CreateDecoderFromStream, 4),
-    P(IWICImagingFactory_CreateEncoder, 8), P(IWICImagingFactory_CreateFastMetadataEncoderFromDecoder, 24),
-    P(IWICImagingFactory_CreateFastMetadataEncoderFromFrameDecode, 25), P(IWICImagingFactory_CreateFormatConverter, 10),
-    P(IWICImagingFactory_CreatePalette, 9), P(IWICImagingFactory_CreateQueryWriterFromReader, 27),
-    P(IWICImagingFactory_CreateQueryWriter, 26), P(IWICImagingFactory_CreateStream, 14),
-    P(IWICMetadataBlockReader_GetCount, 4), P(IWICMetadataBlockReader_GetReaderByIndex, 5),
-    P(IWICMetadataQueryReader_GetContainerFormat, 3), P(IWICMetadataQueryReader_GetEnumerator, 6),
-    P(IWICMetadataQueryReader_GetLocation, 4), P(IWICMetadataQueryReader_GetMetadataByName, 5),
-    P(IWICMetadataQueryWriter_RemoveMetadataByName, 8), P(IWICMetadataQueryWriter_SetMetadataByName, 7),
-    P(IWICPalette_GetColorCount, 8), P(IWICPalette_GetColors, 9), P(IWICPalette_GetType, 7), P(IWICPalette_HasAlpha, 12),
-    P(IWICPalette_InitializeCustom, 4), P(IWICPalette_InitializeFromBitmap, 5), P(IWICPalette_InitializeFromPalette, 6),
-    P(IWICPalette_InitializePredefined, 3),
-    P(IWICPixelFormatInfo_GetBitsPerPixel, 13), P(IWICPixelFormatInfo_GetChannelCount, 14), P(IWICPixelFormatInfo_GetChannelMask, 15),
-    P(IWICStream_InitializeFromIStream, 14), P(IWICStream_InitializeFromMemory, 16))
-#undef P
+    { "DllRegisterServer", (void *)tt_wic_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_wic_DllRegisterServer })
