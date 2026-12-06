@@ -1401,10 +1401,67 @@ static void test_no_decoder(void)
     CHECK(IGraphBuilder_Release(g) == 0);
 }
 
+/* Topic 387 (Part 3 Perf #6): DirectShow Splitter audio decode across multiple Stop/Seek/Run
+ * restarts reusing persistent SplitOut::frame_ and audio_tmp_. */
+static void test_audio_splitter_restart(void)
+{
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *src = NULL, *sgf = NULL, *nr = NULL;
+    ISampleGrabber *sg = NULL;
+    IMediaControl *mc = NULL; IMediaEventEx *me = NULL; IMediaFilter *mf = NULL; IMediaSeeking *ms = NULL;
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"dshow.wav", L"src", &src), S_OK);
+    CHECK_HR(CoCreateInstance(&CLSID_SampleGrabber, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&sgf), S_OK);
+    CHECK_HR(CoCreateInstance(&CLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&nr), S_OK);
+    if (!src || !sgf || !nr) {
+        if (src) IBaseFilter_Release(src);
+        if (sgf) IBaseFilter_Release(sgf);
+        if (nr) IBaseFilter_Release(nr);
+        IGraphBuilder_Release(g);
+        return;
+    }
+    IGraphBuilder_AddFilter(g, sgf, L"sg");
+    IGraphBuilder_AddFilter(g, nr, L"nr");
+    IBaseFilter_QueryInterface(sgf, &IID_ISampleGrabber, (void **)&sg);
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Audio;
+    mt.subtype = MEDIASUBTYPE_PCM;
+    CHECK_HR(ISampleGrabber_SetMediaType(sg, &mt), S_OK);
+    Grab grab = { { &cb_vtbl }, 0 };
+    CHECK_HR(ISampleGrabber_SetCallback(sg, &grab.iface, 0), S_OK);
+    IPin *sout = find_pin(src, PINDIR_OUTPUT, 0), *gin = find_pin(sgf, PINDIR_INPUT, 0),
+         *gout = find_pin(sgf, PINDIR_OUTPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    CHECK_HR(IGraphBuilder_Connect(g, sout, gin), S_OK);
+    CHECK_HR(IGraphBuilder_Connect(g, gout, nin), S_OK);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaSeeking, (void **)&ms);
+    IMediaFilter_SetSyncSource(mf, NULL);
+    LONG run1 = 0, run2 = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        LONGLONG pos = 0;
+        CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning), S_OK);
+        grab.frames = 0;
+        CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+        CHECK(wait_end(me, 3000) == EC_COMPLETE);
+        CHECK_HR(IMediaControl_Stop(mc), S_OK);
+        if (pass == 0) run1 = grab.frames;
+        else run2 = grab.frames;
+    }
+    CHECK(run1 >= 2 && run2 == run1);
+    ISampleGrabber_SetCallback(sg, NULL, 0);
+    IPin_Release(sout); IPin_Release(gin); IPin_Release(gout); IPin_Release(nin);
+    ISampleGrabber_Release(sg); IMediaSeeking_Release(ms);
+    IMediaFilter_Release(mf); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    IBaseFilter_Release(src); IBaseFilter_Release(sgf); IBaseFilter_Release(nr);
+    CHECK(IGraphBuilder_Release(g) == 0);
+}
+
 static void test_media(void)
 {
     test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0);
     test_renderfile(L"dshow.wav", FALSE, TRUE, 0.5);
+    test_audio_splitter_restart();
     test_grabber(&MEDIASUBTYPE_RGB24, 24);
     test_grabber(&MEDIASUBTYPE_RGB32, 32);
     test_grabber(&MEDIASUBTYPE_I420, 12);

@@ -3756,6 +3756,204 @@ static void test_dxgi_buffer_staging_fastpath(void)
     CHECK(tex.refs == 1 && dev.refs == 1 && ctx.refs == 1);
 }
 
+/* Topic 387 (Part 3 Perf #6): zero-alloc MF audio MFT direct-to-FIFO drain, head-offset
+ * compaction, exact tail reset, MF_E_BUFFERTOOSMALL preservation, flush, and compressed AAC decode. */
+static const GUID CLSID_CResamplerMediaObject_387 = { 0xf447b69e, 0x1884, 0x4a7e, { 0x80, 0x55, 0x34, 0x6f, 0x74, 0xd6, 0xed, 0xb3 } };
+static const GUID CLSID_MSAACDecMFT_387           = { 0x32d186a7, 0x218f, 0x4c75, { 0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99 } };
+
+static IMFMediaType *make_pcm_type_387(const GUID *sub, UINT32 rate, UINT32 ch, UINT32 bits)
+{
+    IMFMediaType *t = NULL;
+    MFCreateMediaType(&t);
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, sub);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_NUM_CHANNELS, ch);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT, ch * bits / 8);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * ch * bits / 8);
+    return t;
+}
+
+static IMFSample *make_audio_sample_387(const BYTE *data, DWORD len, LONGLONG ts, LONGLONG dur)
+{
+    IMFSample *s = NULL;
+    IMFMediaBuffer *b = NULL;
+    BYTE *p = NULL;
+    MFCreateSample(&s);
+    MFCreateMemoryBuffer(len, &b);
+    IMFMediaBuffer_Lock(b, &p, NULL, NULL);
+    if (len) memcpy(p, data, len);
+    IMFMediaBuffer_Unlock(b);
+    IMFMediaBuffer_SetCurrentLength(b, len);
+    IMFSample_AddBuffer(s, b);
+    IMFMediaBuffer_Release(b);
+    IMFSample_SetSampleTime(s, ts);
+    if (dur > 0) IMFSample_SetSampleDuration(s, dur);
+    return s;
+}
+
+static HRESULT pull_audio_chunk_387(IMFTransform *mft, DWORD buf_cap, BYTE *dst, DWORD *got_len,
+                                    DWORD *out_flags, LONGLONG *ts_out, LONGLONG *dur_out)
+{
+    MFT_OUTPUT_DATA_BUFFER odb = { 0 };
+    DWORD status = 0;
+    IMFMediaBuffer *mb = NULL;
+    if (buf_cap > 0) {
+        MFCreateSample(&odb.pSample);
+        MFCreateMemoryBuffer(buf_cap, &mb);
+        IMFSample_AddBuffer(odb.pSample, mb);
+        IMFMediaBuffer_Release(mb);
+    }
+    HRESULT hr = IMFTransform_ProcessOutput(mft, 0, 1, &odb, &status);
+    if (out_flags) *out_flags = odb.dwStatus;
+    if (hr == S_OK && odb.pSample) {
+        IMFMediaBuffer *cb = NULL;
+        BYTE *p = NULL;
+        DWORD cur = 0;
+        IMFSample_ConvertToContiguousBuffer(odb.pSample, &cb);
+        IMFMediaBuffer_Lock(cb, &p, NULL, &cur);
+        if (dst && cur) memcpy(dst, p, cur);
+        IMFMediaBuffer_Unlock(cb);
+        IMFMediaBuffer_Release(cb);
+        if (got_len) *got_len = cur;
+        if (ts_out) IMFSample_GetSampleTime(odb.pSample, ts_out);
+        if (dur_out) IMFSample_GetSampleDuration(odb.pSample, dur_out);
+    } else if (got_len) {
+        *got_len = 0;
+    }
+    if (odb.pSample) IMFSample_Release(odb.pSample);
+    return hr;
+}
+
+static void test_audio_mft_fifo_edges(void)
+{
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+
+    /* 1. CResamplerMediaObject pass-through PCM: head-offset drain, >=size/2 compaction,
+     * exact tail drain, MF_E_BUFFERTOOSMALL preservation, flush, and transform-provided output. */
+    IMFTransform *res = NULL;
+    CHECK(CoCreateInstance(&CLSID_CResamplerMediaObject_387, NULL, CLSCTX_INPROC_SERVER,
+                           &IID_IMFTransform, (void **)&res) == S_OK && res);
+    if (res) {
+        IMFMediaType *pcm = make_pcm_type_387(&MFAudioFormat_PCM, 48000, 2, 16);
+        CHECK(IMFTransform_SetInputType(res, 0, pcm, 0) == S_OK);
+        CHECK(IMFTransform_SetOutputType(res, 0, pcm, 0) == S_OK);
+
+        /* 256 stereo 16-bit frames = 1024 bytes with deterministic ramp */
+        SHORT in_pcm[512];
+        for (int i = 0; i < 512; i++) in_pcm[i] = (SHORT)(i * 17 - 12345);
+        IMFSample *in_s = make_audio_sample_387((const BYTE *)in_pcm, sizeof in_pcm, 1000000, 53333);
+        CHECK(IMFTransform_ProcessInput(res, 0, in_s, 0) == S_OK);
+        IMFSample_Release(in_s);
+
+        /* Buffer smaller than block alignment (2 < 4): MF_E_BUFFERTOOSMALL without losing FIFO data */
+        DWORD got = 0, oflags = 0;
+        BYTE scratch[1024];
+        CHECK(pull_audio_chunk_387(res, 2, scratch, &got, &oflags, NULL, NULL) == MF_E_BUFFERTOOSMALL);
+
+        /* Drain in 200-byte (50-frame) chunks: exercises pre-compact advance (200, 400),
+         * compaction at >= size/2 (600 -> rem 424), second compaction (400 -> rem 24),
+         * and exact tail reset (24 -> empty). */
+        BYTE collected[1024];
+        DWORD total = 0;
+        int chunks = 0;
+        LONGLONG prev_ts = -1;
+        while (total < sizeof in_pcm && chunks < 16) {
+            LONGLONG ts = 0, dur = 0;
+            HRESULT hr = pull_audio_chunk_387(res, 200, collected + total, &got, &oflags, &ts, &dur);
+            CHECK(hr == S_OK && got > 0);
+            if (hr != S_OK) break;
+            CHECK(prev_ts < 0 ? ts == 1000000 : ts > prev_ts);
+            CHECK(dur > 0);
+            prev_ts = ts;
+            total += got;
+            chunks++;
+            if (total < sizeof in_pcm) CHECK(oflags == MFT_OUTPUT_DATA_BUFFER_INCOMPLETE);
+            else CHECK(oflags == 0);
+        }
+        CHECK(chunks == 6 && total == sizeof in_pcm);
+        CHECK(memcmp(collected, in_pcm, sizeof in_pcm) == 0);
+        CHECK(pull_audio_chunk_387(res, 200, scratch, &got, &oflags, NULL, NULL) == MF_E_TRANSFORM_NEED_MORE_INPUT);
+
+        /* Partial drain + FLUSH must clear FIFO cleanly */
+        in_s = make_audio_sample_387((const BYTE *)in_pcm, 512, 2000000, 26666);
+        CHECK(IMFTransform_ProcessInput(res, 0, in_s, 0) == S_OK);
+        IMFSample_Release(in_s);
+        CHECK(pull_audio_chunk_387(res, 100, scratch, &got, &oflags, NULL, NULL) == S_OK && got == 100 && oflags == MFT_OUTPUT_DATA_BUFFER_INCOMPLETE);
+        CHECK(IMFTransform_ProcessMessage(res, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK);
+        CHECK(pull_audio_chunk_387(res, 200, scratch, &got, &oflags, NULL, NULL) == MF_E_TRANSFORM_NEED_MORE_INPUT);
+
+        /* Partial drain + transform-provided sample (pSample == NULL) returns exact tail */
+        for (int i = 0; i < 256; i++) in_pcm[i] = (SHORT)(i * 31 + 77);
+        in_s = make_audio_sample_387((const BYTE *)in_pcm, 512, 3000000, 26666);
+        CHECK(IMFTransform_ProcessInput(res, 0, in_s, 0) == S_OK);
+        IMFSample_Release(in_s);
+        CHECK(pull_audio_chunk_387(res, 100, collected, &got, &oflags, NULL, NULL) == S_OK && got == 100 && oflags == MFT_OUTPUT_DATA_BUFFER_INCOMPLETE);
+        CHECK(pull_audio_chunk_387(res, 0, collected + 100, &got, &oflags, NULL, NULL) == S_OK && got == 412 && oflags == 0);
+        CHECK(memcmp(collected, in_pcm, 512) == 0);
+
+        /* Clearing output type while FIFO has data must fail safely with MF_E_TRANSFORM_TYPE_NOT_SET */
+        in_s = make_audio_sample_387((const BYTE *)in_pcm, 512, 4000000, 26666);
+        CHECK(IMFTransform_ProcessInput(res, 0, in_s, 0) == S_OK);
+        IMFSample_Release(in_s);
+        CHECK(pull_audio_chunk_387(res, 100, scratch, &got, &oflags, NULL, NULL) == S_OK && got == 100);
+        CHECK(IMFTransform_SetOutputType(res, 0, NULL, 0) == S_OK);
+        CHECK(pull_audio_chunk_387(res, 100, scratch, &got, &oflags, NULL, NULL) == MF_E_TRANSFORM_TYPE_NOT_SET);
+
+        IMFMediaType_Release(pcm);
+        IMFTransform_Release(res);
+    }
+
+    /* 2. MSAACDecMFT compressed audio decoder direct-to-FIFO small-chunk drain on mftest.mp4 */
+    IMFSourceReader *r = NULL;
+    IMFTransform *aac = NULL;
+    if (MFCreateSourceReaderFromURL(L"mftest.mp4", NULL, &r) == S_OK && r &&
+        CoCreateInstance(&CLSID_MSAACDecMFT_387, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&aac) == S_OK && aac) {
+        IMFMediaType *nat = NULL, *out_t = NULL;
+        CHECK(IMFSourceReader_GetNativeMediaType(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &nat) == S_OK && nat);
+        if (nat) {
+            CHECK(IMFTransform_SetInputType(aac, 0, nat, 0) == S_OK);
+            CHECK(IMFTransform_GetOutputAvailableType(aac, 0, 0, &out_t) == S_OK && out_t);
+            if (out_t) {
+                CHECK(IMFTransform_SetOutputType(aac, 0, out_t, 0) == S_OK);
+                IMFMediaType_Release(out_t);
+            }
+            DWORD total_bytes = 0, incomplete_hits = 0, got = 0, oflags = 0;
+            BYTE chunk[512];
+            LONGLONG last_ts = -1;
+            int monotonic_ok = 1;
+            for (int k = 0; k < 200; k++) {
+                HRESULT hr;
+                while ((hr = pull_audio_chunk_387(aac, sizeof chunk, chunk, &got, &oflags, &last_ts, NULL)) == S_OK) {
+                    total_bytes += got;
+                    if (oflags & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) incomplete_hits++;
+                }
+                CHECK(hr == MF_E_TRANSFORM_NEED_MORE_INPUT);
+                DWORD act = 0, flags = 0; LONGLONG ts = 0; IMFSample *in = NULL;
+                if (IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &act, &flags, &ts, &in) != S_OK || !in) {
+                    CHECK(IMFTransform_ProcessMessage(aac, MFT_MESSAGE_COMMAND_DRAIN, 0) == S_OK);
+                    while (pull_audio_chunk_387(aac, sizeof chunk, chunk, &got, &oflags, &ts, NULL) == S_OK) {
+                        if (ts < last_ts) monotonic_ok = 0;
+                        last_ts = ts;
+                        total_bytes += got;
+                        if (oflags & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) incomplete_hits++;
+                    }
+                    break;
+                }
+                CHECK(IMFTransform_ProcessInput(aac, 0, in, 0) == S_OK);
+                IMFSample_Release(in);
+            }
+            /* ~1 s of 44.1 kHz stereo float = ~352800 bytes, drained in 512-byte chunks */
+            CHECK(total_bytes > 200000 && incomplete_hits > 50 && monotonic_ok);
+            IMFMediaType_Release(nat);
+        }
+    }
+    if (aac) IMFTransform_Release(aac);
+    if (r) IMFSourceReader_Release(r);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -3778,7 +3976,7 @@ int main(int argc, char **argv)
     test_mfplat_parity();
     test_sample_copy_to_buffer_safety();
     test_dxgi_buffer_staging_fastpath();
-    if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); test_reader_unread_stream(); }
+    if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); test_reader_unread_stream(); test_audio_mft_fifo_edges(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
     return fails;
