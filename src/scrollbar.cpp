@@ -45,14 +45,36 @@ using namespace tt_ui;
 #define SBS_SIZEGRIP 0x10
 #define WM_HSCROLL_ 0x0114
 #define WM_VSCROLL_ 0x0115
+#define WSB_PROP_CYVSCROLL 0x00000001u
+#define WSB_PROP_CXHSCROLL 0x00000002u
+#define WSB_PROP_CYHSCROLL 0x00000004u
+#define WSB_PROP_CXVSCROLL 0x00000008u
+#define WSB_PROP_CXHTHUMB  0x00000010u
+#define WSB_PROP_CYVTHUMB  0x00000020u
+#define WSB_PROP_VBKGCOLOR 0x00000040u
+#define WSB_PROP_HBKGCOLOR 0x00000080u
+#define WSB_PROP_VSTYLE    0x00000100u
+#define WSB_PROP_HSTYLE    0x00000200u
+#define WSB_PROP_WINSTYLE  0x00000400u
+#define WSB_PROP_PALETTE   0x00000800u
+#define WSB_PROP_MASK      0x00000FFFu
 enum { SB_LINEUP, SB_LINEDOWN, SB_PAGEUP, SB_PAGEDOWN, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_BOTTOM, SB_ENDSCROLL };
 enum { HIT_NOWHERE, HIT_TOP_ARROW, HIT_TOP_RECT, HIT_THUMB, HIT_BOTTOM_RECT, HIT_BOTTOM_ARROW };
 
 namespace {
 struct sb_info { int min = 0, max = 100, page = 0, pos = 0; UINT flags = 0; };
 struct sb_win { sb_info bar[3]; bool std = false, ctl = false; };
+struct flat_sb {
+    int cyvscroll = 0, cxhscroll = 0, cyhscroll = 0, cxvscroll = 0;
+    int cxhthumb = 0, cyvthumb = 0;
+    int vbkgcolor = 0, hbkgcolor = 0;
+    int vstyle = 0, hstyle = 0;
+    int winstyle = 0;
+    INT_PTR palette = 0;
+};
 std::mutex sb_lock;
 std::unordered_map<HWND, sb_win> sb_map;
+std::unordered_map<HWND, flat_sb> flat_map;
 
 /* the bar being tracked (one mouse, one at a time) */
 struct tracking { HWND hwnd = nullptr; int bar = -1, hit = HIT_NOWHERE, val = 0; bool pressed = false; };
@@ -339,12 +361,13 @@ void track_bar(HWND h, int bar, POINT pt)
 
 /* ------------------------------------------------------------------ for user32 */
 
-void tt_scroll_forget(HWND h) { std::lock_guard<std::mutex> l(sb_lock); sb_map.erase(h); }
+void tt_scroll_forget(HWND h) { std::lock_guard<std::mutex> l(sb_lock); sb_map.erase(h); flat_map.erase(h); }
 /* a window created with WS_HSCROLL or WS_VSCROLL has its bars' state from the start */
 void tt_scroll_created(HWND h, DWORD style)
 {
     std::lock_guard<std::mutex> l(sb_lock);
     sb_map.erase(h);   /* nothing left from an earlier window with this handle */
+    flat_map.erase(h);
     if (style & (WS_HSCROLL_ | WS_VSCROLL_)) info_of(h, SB_VERT, true);
 }
 void tt_scroll_paint_nc(HWND h, HDC dc) { draw(h, dc, SB_HORZ); draw(h, dc, SB_VERT); }
@@ -648,9 +671,42 @@ WNDPROC tt_scrollbar_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     return (WNDPROC)scrollbar_proc;
 }
 
-/* comctl32 flat scroll bars: plain scroll bars */
-static WINAPI BOOL tt_InitializeFlatSB(HWND h) { (void)h; return TRUE; }
-static WINAPI LONG tt_UninitializeFlatSB(HWND h) { (void)h; return 0; }
+/* comctl32 flat scroll bars: per-HWND property storage over the standard scroll bar state */
+static WINAPI BOOL tt_InitializeFlatSB(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return FALSE;
+    DWORD st = w->style;
+    {
+        std::lock_guard<std::mutex> l(sb_lock);
+        if (flat_map.find(h) != flat_map.end()) return TRUE;
+    }
+    flat_sb f;
+    f.cyvscroll = metric(20 /* SM_CYVSCROLL */);
+    f.cxhscroll = metric(21 /* SM_CXHSCROLL */);
+    f.cyhscroll = metric(3 /* SM_CYHSCROLL */);
+    f.cxvscroll = metric(2 /* SM_CXVSCROLL */);
+    f.cxhthumb = metric(10 /* SM_CXHTHUMB */);
+    f.cyvthumb = metric(9 /* SM_CYVTHUMB */);
+    f.vbkgcolor = f.hbkgcolor = (int)syscolor(0 /* COLOR_SCROLLBAR */);
+    f.vstyle = f.hstyle = 0;   /* FSB_REGULAR_MODE */
+    f.winstyle = (int)(st & (WS_HSCROLL_ | WS_VSCROLL_));
+    f.palette = 0;
+    std::lock_guard<std::mutex> l(sb_lock);
+    if (!tt_window_get(h)) return FALSE;
+    flat_map.emplace(h, f);
+    return TRUE;
+}
+static WINAPI LONG tt_UninitializeFlatSB(HWND h)
+{
+    if (!tt_window_get(h)) return (LONG)0x80004005;   /* E_FAIL */
+    std::lock_guard<std::mutex> l(sb_lock);
+    if (track.hwnd == h) return (LONG)0x80004005;     /* E_FAIL: bar currently in use */
+    auto it = flat_map.find(h);
+    if (it == flat_map.end()) return 1;               /* S_FALSE: InitializeFlatSB not called */
+    flat_map.erase(it);
+    return 0;                                         /* S_OK */
+}
 static WINAPI int tt_FlatSB_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL r) { return tt_SetScrollInfo(h, bar, si, r); }
 static WINAPI BOOL tt_FlatSB_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si) { return tt_GetScrollInfo(h, bar, si); }
 static WINAPI int tt_FlatSB_SetScrollPos(HWND h, int bar, int pos, BOOL r) { return tt_SetScrollPos(h, bar, pos, r); }
@@ -659,8 +715,62 @@ static WINAPI int tt_FlatSB_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL
 static WINAPI BOOL tt_FlatSB_GetScrollRange(HWND h, int bar, int *lo, int *hi) { return tt_GetScrollRange(h, bar, lo, hi); }
 static WINAPI BOOL tt_FlatSB_ShowScrollBar(HWND h, int bar, BOOL s) { return tt_ShowScrollBar(h, bar, s); }
 static WINAPI BOOL tt_FlatSB_EnableScrollBar(HWND h, int bar, UINT a) { return tt_EnableScrollBar(h, (UINT)bar, a); }
-static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r) { (void)h; (void)p; (void)v; (void)r; return TRUE; }
-static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v) { (void)h; (void)p; if (v) *v = 0; return TRUE; }
+static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
+{
+    if (!tt_window_get(h) || !p || (p & ~WSB_PROP_MASK)) return FALSE;
+    int def_cyv = 0, def_cxh = 0, def_cyh = 0, def_cxv = 0, def_cxht = 0, def_cyvt = 0;
+    if (v < 0) {
+        if (p & WSB_PROP_CYVSCROLL) def_cyv = metric(20);
+        if (p & WSB_PROP_CXHSCROLL) def_cxh = metric(21);
+        if (p & WSB_PROP_CYHSCROLL) def_cyh = metric(3);
+        if (p & WSB_PROP_CXVSCROLL) def_cxv = metric(2);
+        if (p & WSB_PROP_CXHTHUMB)  def_cxht = metric(10);
+        if (p & WSB_PROP_CYVTHUMB)  def_cyvt = metric(9);
+    }
+    {
+        std::lock_guard<std::mutex> l(sb_lock);
+        auto it = flat_map.find(h);
+        if (it == flat_map.end()) return FALSE;
+        flat_sb &f = it->second;
+        if (p & WSB_PROP_CYVSCROLL) f.cyvscroll = v < 0 ? def_cyv : (int)v;
+        if (p & WSB_PROP_CXHSCROLL) f.cxhscroll = v < 0 ? def_cxh : (int)v;
+        if (p & WSB_PROP_CYHSCROLL) f.cyhscroll = v < 0 ? def_cyh : (int)v;
+        if (p & WSB_PROP_CXVSCROLL) f.cxvscroll = v < 0 ? def_cxv : (int)v;
+        if (p & WSB_PROP_CXHTHUMB)  f.cxhthumb  = v < 0 ? def_cxht : (int)v;
+        if (p & WSB_PROP_CYVTHUMB)  f.cyvthumb  = v < 0 ? def_cyvt : (int)v;
+        if (p & WSB_PROP_VBKGCOLOR) f.vbkgcolor = (int)v;
+        if (p & WSB_PROP_HBKGCOLOR) f.hbkgcolor = (int)v;
+        if (p & WSB_PROP_VSTYLE)    f.vstyle    = (int)v;
+        if (p & WSB_PROP_HSTYLE)    f.hstyle    = (int)v;
+        if (p & WSB_PROP_WINSTYLE)  f.winstyle  = (int)(v & (WS_HSCROLL_ | WS_VSCROLL_));
+        if (p & WSB_PROP_PALETTE)   f.palette   = v;
+    }
+    if (r) { redraw(h, SB_HORZ); redraw(h, SB_VERT); }
+    return TRUE;
+}
+static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
+{
+    if (!v || !tt_window_get(h)) return FALSE;
+    std::lock_guard<std::mutex> l(sb_lock);
+    auto it = flat_map.find(h);
+    if (it == flat_map.end()) return FALSE;
+    const flat_sb &f = it->second;
+    switch (p) {
+    case WSB_PROP_CYVSCROLL: *v = f.cyvscroll; return TRUE;
+    case WSB_PROP_CXHSCROLL: *v = f.cxhscroll; return TRUE;
+    case WSB_PROP_CYHSCROLL: *v = f.cyhscroll; return TRUE;
+    case WSB_PROP_CXVSCROLL: *v = f.cxvscroll; return TRUE;
+    case WSB_PROP_CXHTHUMB:  *v = f.cxhthumb;  return TRUE;
+    case WSB_PROP_CYVTHUMB:  *v = f.cyvthumb;  return TRUE;
+    case WSB_PROP_VBKGCOLOR: *v = f.vbkgcolor; return TRUE;
+    case WSB_PROP_HBKGCOLOR: *v = f.hbkgcolor; return TRUE;
+    case WSB_PROP_VSTYLE:    *v = f.vstyle;    return TRUE;
+    case WSB_PROP_HSTYLE:    *v = f.hstyle;    return TRUE;
+    case WSB_PROP_WINSTYLE:  *v = f.winstyle;  return TRUE;
+    case WSB_PROP_PALETTE:   *v = (int)f.palette; return TRUE;
+    default: return FALSE;
+    }
+}
 
 TT_EXPORTS("user32", scrollbar,
     TT_X(SetScrollInfo), TT_X(GetScrollInfo), TT_X(SetScrollPos), TT_X(GetScrollPos), TT_X(SetScrollRange), TT_X(GetScrollRange),

@@ -61,7 +61,9 @@ static void register_classes(void)
 }
 static WINAPI void tt_InitCommonControls(void) { pthread_once(&classes_once, register_classes); }
 static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (icc && icc[0] < 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }
-static WINAPI void tt_InitMUILanguage(WORD lang) { (void)lang; }
+static WORD mui_lang;
+static WINAPI void tt_InitMUILanguage(WORD lang) { __atomic_store_n(&mui_lang, lang, __ATOMIC_RELEASE); }
+static WINAPI WORD tt_GetMUILanguage(void) { return __atomic_load_n(&mui_lang, __ATOMIC_ACQUIRE); }
 
 /* ================================================================== subclassing */
 
@@ -597,13 +599,111 @@ static WINAPI void *tt_ImageList_Duplicate(void *h)
     for (image &im : c->images) if (im.icon && ci) im.icon = ci(im.icon);
     return c;
 }
-/* dragging shows nothing yet; the state calls succeed */
-static WINAPI BOOL tt_ImageList_BeginDrag(void *h, int i, int x, int y) { (void)x; (void)y; return il(h) && i >= 0; }
-static WINAPI BOOL tt_ImageList_DragEnter(HWND w, int x, int y) { (void)w; (void)x; (void)y; return TRUE; }
-static WINAPI BOOL tt_ImageList_DragMove(int x, int y) { (void)x; (void)y; return TRUE; }
-static WINAPI BOOL tt_ImageList_DragLeave(HWND w) { (void)w; return TRUE; }
-static WINAPI BOOL tt_ImageList_DragShowNolock(BOOL show) { (void)show; return TRUE; }
-static WINAPI void tt_ImageList_EndDrag(void) {}
+/* image list dragging: tracks the active temporary drag image list, coordinates, hotspot, lock window and visibility */
+namespace {
+struct drag_state {
+    imagelist *himl = nullptr;
+    HWND hwnd = nullptr;
+    int x = 0, y = 0;
+    int dx_hot = 0, dy_hot = 0;
+    bool active = false;
+    bool visible = false;
+};
+pthread_mutex_t drag_lock = PTHREAD_MUTEX_INITIALIZER;
+drag_state drag;
+}
+static WINAPI BOOL tt_ImageList_BeginDrag(void *h, int i, int x, int y)
+{
+    imagelist *src = il(h);
+    if (!src || i < 0 || (size_t)i >= src->images.size()) return FALSE;
+    imagelist *tmp = (imagelist *)tt_ImageList_Create(src->cx, src->cy, src->flags, 1, 1);
+    if (!tmp) return FALSE;
+    tmp->bk = src->bk;
+    image im = src->images[(size_t)i];
+    if (im.icon) {
+        typedef HANDLE (WINAPI *ci_t)(HANDLE);
+        static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
+        if (ci) im.icon = ci(im.icon);
+    }
+    tmp->images.push_back(im);
+    bool busy = false;
+    {
+        tt::ScopedLock l(drag_lock);
+        if (drag.active) {
+            busy = true;
+        } else {
+            drag.himl = tmp;
+            drag.hwnd = nullptr;
+            drag.x = 0;
+            drag.y = 0;
+            drag.dx_hot = x;
+            drag.dy_hot = y;
+            drag.active = true;
+            drag.visible = false;
+        }
+    }
+    if (busy) {
+        tt_ImageList_Destroy(tmp);
+        return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_ImageList_DragEnter(HWND w, int x, int y)
+{
+    if (!w) {
+        typedef HWND (WINAPI *gdw_t)(void);
+        static void *gdw_slot_; gdw_t const gdw = (gdw_t)tt_cached_builtin(&gdw_slot_, "user32", "GetDesktopWindow");
+        if (gdw) w = gdw();
+    }
+    tt::ScopedLock l(drag_lock);
+    if (!drag.active || !drag.himl) return FALSE;
+    drag.hwnd = w;
+    drag.x = x;
+    drag.y = y;
+    drag.visible = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImageList_DragMove(int x, int y)
+{
+    tt::ScopedLock l(drag_lock);
+    if (!drag.active || !drag.himl) return FALSE;
+    drag.x = x;
+    drag.y = y;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImageList_DragLeave(HWND w)
+{
+    (void)w;
+    tt::ScopedLock l(drag_lock);
+    if (!drag.active || !drag.himl) return FALSE;
+    drag.visible = false;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImageList_DragShowNolock(BOOL show)
+{
+    tt::ScopedLock l(drag_lock);
+    if (!drag.active || !drag.himl) return FALSE;
+    drag.visible = (show != FALSE);
+    return TRUE;
+}
+static WINAPI void tt_ImageList_EndDrag(void)
+{
+    imagelist *old = nullptr;
+    {
+        tt::ScopedLock l(drag_lock);
+        old = drag.himl;
+        drag = drag_state{};
+    }
+    if (old) tt_ImageList_Destroy(old);
+}
+static WINAPI void *tt_ImageList_GetDragImage(POINT *pt, POINT *hotspot)
+{
+    tt::ScopedLock l(drag_lock);
+    if (!drag.active || !drag.himl) return NULL;
+    if (pt) { pt->x = drag.x; pt->y = drag.y; }
+    if (hotspot) { hotspot->x = drag.dx_hot; hotspot->y = drag.dy_hot; }
+    return drag.himl;
+}
 
 /* ================================================================== misc */
 
@@ -670,14 +770,14 @@ static WINAPI LONG tt_TaskDialog(HWND parent, HINSTANCE inst, const WCHAR *title
 }
 
 TT_EXPORTS("comctl32", comctl32,
-    TT_X(InitCommonControls), { "#17", (void *)tt_InitCommonControls }, TT_X(InitCommonControlsEx), TT_X(InitMUILanguage),
+    TT_X(InitCommonControls), { "#17", (void *)tt_InitCommonControls }, TT_X(InitCommonControlsEx), TT_X(InitMUILanguage), TT_X(GetMUILanguage),
     TT_X(SetWindowSubclass), TT_X(GetWindowSubclass), TT_X(RemoveWindowSubclass), TT_X(DefSubclassProc),
     { "#410", (void *)tt_SetWindowSubclass }, { "#411", (void *)tt_GetWindowSubclass }, { "#412", (void *)tt_RemoveWindowSubclass }, { "#413", (void *)tt_DefSubclassProc },
     TT_X(ImageList_Create), TT_X(ImageList_Destroy), TT_X(ImageList_GetImageCount), TT_X(ImageList_SetImageCount), TT_X(ImageList_Add),
     TT_X(ImageList_AddMasked), TT_X(ImageList_ReplaceIcon), TT_X(ImageList_Replace), TT_X(ImageList_Remove), TT_X(ImageList_GetIcon),
     TT_X(ImageList_GetIconSize), TT_X(ImageList_SetIconSize), TT_X(ImageList_GetImageInfo), TT_X(ImageList_SetBkColor), TT_X(ImageList_GetBkColor),
     TT_X(ImageList_Draw), TT_X(ImageList_DrawEx), TT_X(ImageList_Duplicate), TT_X(ImageList_BeginDrag), TT_X(ImageList_DragEnter),
-    TT_X(ImageList_DragMove), TT_X(ImageList_DragLeave), TT_X(ImageList_DragShowNolock), TT_X(ImageList_EndDrag),
+    TT_X(ImageList_DragMove), TT_X(ImageList_DragLeave), TT_X(ImageList_DragShowNolock), TT_X(ImageList_EndDrag), TT_X(ImageList_GetDragImage),
     TT_X(ImageList_AddIcon), TT_X(ImageList_GetImageRect), TT_X(ImageList_GetFlags), TT_X(ImageList_SetFlags), TT_X(ImageList_SetOverlayImage),
     TT_X(ImageList_DrawIndirect), TT_X(ImageList_Copy), TT_X(ImageList_LoadImageW), TT_X(ImageList_LoadImageA), { "ImageList_LoadImage", (void *)tt_ImageList_LoadImageA },
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric), { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },

@@ -2455,6 +2455,140 @@ int main(void)
     test_dpa_dsa();
     test_syslink();
 
+    /* Topic 393: InitMUILanguage/GetMUILanguage, ImageList_Drag*, FlatSB_* */
+    {
+        HMODULE cc_mod = GetModuleHandleW(L"comctl32.dll");
+        if (!cc_mod) cc_mod = LoadLibraryW(L"comctl32.dll");
+        typedef void (WINAPI *init_mui_t)(LANGID);
+        typedef LANGID (WINAPI *get_mui_t)(void);
+        init_mui_t pInitMUI = (init_mui_t)GetProcAddress(cc_mod, "InitMUILanguage");
+        get_mui_t pGetMUI = (get_mui_t)GetProcAddress(cc_mod, "GetMUILanguage");
+        CHECK(pInitMUI && pGetMUI);
+        if (pInitMUI && pGetMUI) {
+            CHECK(pGetMUI() == 0);
+            pInitMUI(0x0409);
+            CHECK(pGetMUI() == 0x0409);
+            pInitMUI(0x0407);
+            CHECK(pGetMUI() == 0x0407);
+            pInitMUI(0);
+            CHECK(pGetMUI() == 0);
+        }
+
+        /* ImageList_Drag* state tracking + ImageList_GetDragImage */
+        typedef HIMAGELIST (WINAPI *get_drag_t)(POINT *, POINT *);
+        get_drag_t pGetDrag = (get_drag_t)GetProcAddress(cc_mod, "ImageList_GetDragImage");
+        CHECK(pGetDrag != NULL);
+        POINT dpt = { -1, -1 }, dhot = { -1, -1 };
+        if (pGetDrag) CHECK(pGetDrag(&dpt, &dhot) == NULL);
+        CHECK(!ImageList_DragEnter(ccparent, 10, 20));
+        CHECK(!ImageList_DragMove(30, 40));
+        CHECK(!ImageList_DragLeave(ccparent));
+        CHECK(!ImageList_DragShowNolock(TRUE));
+
+        HIMAGELIST dil = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 1);
+        HICON dicon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+        CHECK(dil && ImageList_ReplaceIcon(dil, -1, dicon) == 0);
+        CHECK(!ImageList_BeginDrag(NULL, 0, 0, 0));
+        CHECK(!ImageList_BeginDrag(dil, -1, 0, 0));
+        CHECK(!ImageList_BeginDrag(dil, 1, 0, 0));
+        CHECK(ImageList_BeginDrag(dil, 0, 5, 7));
+        CHECK(!ImageList_BeginDrag(dil, 0, 1, 2));   /* already dragging: must fail and preserve hotspot */
+        if (pGetDrag) {
+            HIMAGELIST dh = pGetDrag(&dpt, &dhot);
+            int dcx = 0, dcy = 0;
+            CHECK(dh != NULL && dh != dil && ImageList_GetImageCount(dh) == 1 && ImageList_GetIconSize(dh, &dcx, &dcy) && dcx == 16 && dcy == 16);
+            CHECK(dpt.x == 0 && dpt.y == 0 && dhot.x == 5 && dhot.y == 7);
+        }
+        CHECK(ImageList_DragEnter(ccparent, 42, 84));
+        if (pGetDrag) {
+            CHECK(pGetDrag(&dpt, &dhot) != NULL && dpt.x == 42 && dpt.y == 84 && dhot.x == 5 && dhot.y == 7);
+        }
+        CHECK(ImageList_DragMove(123, 456));
+        if (pGetDrag) {
+            CHECK(pGetDrag(&dpt, NULL) != NULL && dpt.x == 123 && dpt.y == 456);
+        }
+        CHECK(ImageList_DragShowNolock(FALSE));
+        CHECK(ImageList_DragShowNolock(TRUE));
+        CHECK(ImageList_DragLeave(ccparent));
+        ImageList_EndDrag();
+        if (pGetDrag) CHECK(pGetDrag(&dpt, &dhot) == NULL);
+        CHECK(!ImageList_DragMove(1, 2));
+        ImageList_Destroy(dil);
+
+        /* FlatSB_* per-HWND property storage and validation */
+        typedef BOOL (WINAPI *init_fsb_t)(HWND);
+        typedef HRESULT (WINAPI *uninit_fsb_t)(HWND);
+        typedef BOOL (WINAPI *set_fsb_t)(HWND, UINT, INT_PTR, BOOL);
+        typedef BOOL (WINAPI *get_fsb_t)(HWND, UINT, LPINT);
+        init_fsb_t pInitFSB = (init_fsb_t)GetProcAddress(cc_mod, "InitializeFlatSB");
+        uninit_fsb_t pUninitFSB = (uninit_fsb_t)GetProcAddress(cc_mod, "UninitializeFlatSB");
+        set_fsb_t pSetFSB = (set_fsb_t)GetProcAddress(cc_mod, "FlatSB_SetScrollProp");
+        get_fsb_t pGetFSB = (get_fsb_t)GetProcAddress(cc_mod, "FlatSB_GetScrollProp");
+        CHECK(pInitFSB && pUninitFSB && pSetFSB && pGetFSB);
+        if (pInitFSB && pUninitFSB && pSetFSB && pGetFSB) {
+            int val = -999;
+            CHECK(!pInitFSB(NULL));
+            CHECK(!pInitFSB((HWND)(ULONG_PTR)0x12345));
+            CHECK(pUninitFSB(NULL) == E_FAIL);
+            CHECK(pUninitFSB((HWND)(ULONG_PTR)0x12345) == E_FAIL);
+            CHECK(!pGetFSB(NULL, WSB_PROP_VSTYLE, &val));
+            CHECK(!pSetFSB(NULL, WSB_PROP_VSTYLE, FSB_FLAT_MODE, FALSE));
+
+            HWND fw = CreateWindowExW(0, L"STATIC", L"fsb", WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL, 0, 0, 200, 150, NULL, NULL, NULL, NULL);
+            CHECK(fw != NULL);
+            if (fw) {
+                CHECK(!pGetFSB(fw, WSB_PROP_VSTYLE, &val));
+                CHECK(!pSetFSB(fw, WSB_PROP_VSTYLE, FSB_FLAT_MODE, FALSE));
+                CHECK(pUninitFSB(fw) == S_FALSE);
+
+                CHECK(pInitFSB(fw));
+                CHECK(pInitFSB(fw));   /* idempotent */
+                CHECK(!pGetFSB(fw, WSB_PROP_VSTYLE, NULL));
+                CHECK(!pGetFSB(fw, 0, &val));
+                CHECK(!pGetFSB(fw, 0x10000, &val));
+                CHECK(!pSetFSB(fw, 0, 1, FALSE));
+                CHECK(!pSetFSB(fw, 0x10000, 1, FALSE));
+
+                CHECK(pGetFSB(fw, WSB_PROP_WINSTYLE, &val) && val == (WS_VSCROLL | WS_HSCROLL));
+                CHECK(pGetFSB(fw, WSB_PROP_VSTYLE, &val) && val == FSB_REGULAR_MODE);
+
+                const struct { UINT prop; INT_PTR setv; int expect; } props[] = {
+                    { WSB_PROP_CYVSCROLL, 22, 22 },
+                    { WSB_PROP_CXHSCROLL, 23, 23 },
+                    { WSB_PROP_CYHSCROLL, 24, 24 },
+                    { WSB_PROP_CXVSCROLL, 25, 25 },
+                    { WSB_PROP_CXHTHUMB,  31, 31 },
+                    { WSB_PROP_CYVTHUMB,  32, 32 },
+                    { WSB_PROP_VBKGCOLOR, (INT_PTR)RGB(10, 20, 30), (int)RGB(10, 20, 30) },
+                    { WSB_PROP_HBKGCOLOR, (INT_PTR)RGB(40, 50, 60), (int)RGB(40, 50, 60) },
+                    { WSB_PROP_VSTYLE,    FSB_FLAT_MODE,    FSB_FLAT_MODE },
+                    { WSB_PROP_HSTYLE,    FSB_ENCARTA_MODE, FSB_ENCARTA_MODE },
+                    { WSB_PROP_WINSTYLE,  WS_VSCROLL,       WS_VSCROLL },
+                    { WSB_PROP_PALETTE,   0x1234,           0x1234 },
+                };
+                for (size_t k = 0; k < sizeof(props) / sizeof(props[0]); k++) {
+                    CHECK(pSetFSB(fw, props[k].prop, props[k].setv, FALSE));
+                    val = -999;
+                    CHECK(pGetFSB(fw, props[k].prop, &val) && val == props[k].expect);
+                }
+                /* negative metric resets to system default */
+                CHECK(pSetFSB(fw, WSB_PROP_CXVSCROLL, -1, TRUE));
+                CHECK(pGetFSB(fw, WSB_PROP_CXVSCROLL, &val) && val == GetSystemMetrics(SM_CXVSCROLL));
+
+                CHECK(pUninitFSB(fw) == S_OK);
+                CHECK(pUninitFSB(fw) == S_FALSE);
+                CHECK(!pGetFSB(fw, WSB_PROP_VSTYLE, &val));
+                CHECK(!pSetFSB(fw, WSB_PROP_VSTYLE, FSB_FLAT_MODE, FALSE));
+
+                /* re-init then DestroyWindow cleans up cleanly */
+                CHECK(pInitFSB(fw));
+                CHECK(pSetFSB(fw, WSB_PROP_HSTYLE, FSB_FLAT_MODE, FALSE));
+                DestroyWindow(fw);
+                CHECK(!pGetFSB(fw, WSB_PROP_HSTYLE, &val));
+            }
+        }
+    }
+
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
     if (!cc) cc = LoadLibraryW(L"comctl32.dll");
