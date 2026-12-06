@@ -690,13 +690,18 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     pthread_mutex_unlock(&pointer_lock);
 
     /* Post messages outside pointer_lock so we never hold pointer_lock across queue locks. */
+    uint8_t src_dev = dev_snap.pointerType == PT_TOUCH_ ? IMDT_TOUCH_ :
+                      dev_snap.pointerType == PT_PEN_ ? IMDT_PEN_ :
+                      dev_snap.pointerType == PT_MOUSE_ ? IMDT_MOUSE_ :
+                      dev_snap.pointerType == PT_TOUCHPAD_ ? IMDT_TOUCHPAD_ : IMDT_UNAVAILABLE_;
+    uint16_t ptr_src = input_src_pack(src_dev, IMO_INJECTED_);
     for (const auto &pm : ptr_msgs) {
         if (tt_window *w = tt_window_get(pm.hwnd))
-            queue_post(w->thread, pm.hwnd, pm.msg, pm.wp, pm.lp, false, QS_POINTER_, 0, fid);
+            queue_post(w->thread, pm.hwnd, pm.msg, pm.wp, pm.lp, false, QS_POINTER_, 0, fid, ptr_src);
     }
     for (const auto &tm : touch_msgs) {
         tt_window *w = tt_window_get(tm.hwnd);
-        if (!w || !queue_post(w->thread, tm.hwnd, WM_TOUCH_, (WPARAM)(tm.count & 0xFFFFu), (LPARAM)tm.hTouch, false, QS_TOUCH_))
+        if (!w || !queue_post(w->thread, tm.hwnd, WM_TOUCH_, (WPARAM)(tm.count & 0xFFFFu), (LPARAM)tm.hTouch, false, QS_TOUCH_, 0, 0, ptr_src))
             pointer_defwndproc_touch((LPARAM)tm.hTouch);
     }
     return TRUE;
@@ -1223,6 +1228,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
                 q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
                 q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
                 q->extra[w] = q->extra[r];
+                q->input_src[w] = q->input_src[r];
             }
             w = (w + 1) % QMAX;
         }

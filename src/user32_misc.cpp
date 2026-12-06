@@ -793,8 +793,7 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
         uint8_t vk = (uint8_t)wp;
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) set_key_state(vk, true);
         else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) set_key_state(vk, false);
-        if (queue_input(f->thread, f->hwnd, msg, wp, lp, false, m->stamp))
-            input_source_enqueue(f->thread, TT_SRC_KEYBOARD, IMDT_KEYBOARD_, IMO_HARDWARE_);
+        queue_input(f->thread, f->hwnd, msg, wp, lp, false, m->stamp);
         return;
     }
     UINT msg = m->id;
@@ -815,15 +814,13 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     if (wheel) {   /* to the focus under E, else the window under the pointer */
         tt_window *t = tt_window_get(focus_hwnd);
         if (!t || embed_root(t) != eh) t = deepest_child(e, pt);
-        if (queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF))))
-            input_source_enqueue(t->thread, TT_SRC_MOUSEBTN, IMDT_MOUSE_, IMO_HARDWARE_);
+        queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)));
         return;
     }
     tt_window *t = tt_window_get(capture_hwnd);
     if (!t) t = deepest_child(e, pt);
     LONG cx, cy; client_origin(t, &cx, &cy);
-    if (queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true))
-        input_source_enqueue(t->thread, msg == WM_MOUSEMOVE ? TT_SRC_MOUSEMOVE : TT_SRC_MOUSEBTN, IMDT_MOUSE_, IMO_HARDWARE_);
+    queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true);
     if (msg == WM_MOUSEMOVE) track_motion();
 }
 /* the parent's process took the keyboard focus back: the focus under E goes (on its thread) */
@@ -933,41 +930,33 @@ static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } 
  * and WM_MOUSEACTIVATE (MA_* decides about activation and whether the click is eaten), and every
  * message is preceded by WM_SETCURSOR(hwnd, MAKELONG(hit, message)). HTNOWHERE and HTERROR only get
  * WM_SETCURSOR. False: the input is dropped. */
-bool tt_user32::hit_test_input(MSG *m, bool remove)
+bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src)
 {
     UINT msg = m->message;
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
-    uint16_t src_kind = msg == WM_MOUSEMOVE ? TT_SRC_MOUSEMOVE : TT_SRC_MOUSEBTN;
-    auto drop_src = [&]() -> bool {
-        if (remove) input_source_pop(tt_ensure_thread(), src_kind, NULL, NULL);
-        return false;
-    };
     tt_window *w = tt_window_get(m->hwnd);
-    if (!w) return drop_src();
+    if (!w) return false;
     if (tt_window *c = tt_window_get(capture_hwnd)) { retarget(m, c); return true; }   /* captured since it was queued */
     struct src_guard {
         uint32_t dev, org;
-        src_guard(uint16_t kind_) : dev(cur_input_src_device), org(cur_input_src_origin)
+        src_guard(uint16_t s) : dev(cur_input_src_device), org(cur_input_src_origin)
         {
-            uint8_t d = IMDT_UNAVAILABLE_, o = IMO_UNAVAILABLE_;
-            if (input_source_peek(tt_ensure_thread(), kind_, &d, &o)) {
-                cur_input_src_device = d;
-                cur_input_src_origin = o;
-            }
+            cur_input_src_device = s & 0xFFu;
+            cur_input_src_origin = (s >> 8) & 0xFFu;
         }
         ~src_guard() { cur_input_src_device = dev; cur_input_src_origin = org; }
-    } sg(src_kind);
+    } sg(input_src);
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
     for (int depth = 0;; depth++) {
-        if (depth >= 64) return drop_src();
+        if (depth >= 64) return false;
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
-        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL; if (!p) return drop_src(); w = p; continue; }
+        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
         break;
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
         send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
-        return drop_src();
+        return false;
     }
     UINT out = msg;   /* the message delivered: double clicks, then the client or non-client form */
     bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
@@ -995,7 +984,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove)
     bool eat = false;
     if (press) {
         send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
-        if (!tt_window_get(w->hwnd)) return drop_src();
+        if (!tt_window_get(w->hwnd)) return false;
         if (w->hwnd != active_hwnd) {
             tt_window *top = w;
             while ((tt_is_child(top)) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
@@ -1010,11 +999,10 @@ bool tt_user32::hit_test_input(MSG *m, bool remove)
             }
         }
     }
-    if (!tt_window_get(w->hwnd)) return drop_src();
+    if (!tt_window_get(w->hwnd)) return false;
     /* the raw message, even for non-client input */
     send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
-    if (eat) return drop_src();
-    return true;
+    return !eat;
 }
 static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
 static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }
@@ -1284,11 +1272,11 @@ static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
         pt.x < ix0 ? ix0 : (pt.x >= ix1 ? ix1 - 1 : pt.x),
         pt.y < iy0 ? iy0 : (pt.y >= iy1 ? iy1 - 1 : pt.y),
     };
-    double dx = (double)(adj.x - pt.x);
-    double dy = (double)(adj.y - pt.y);
+    double dx = (double)((int64_t)adj.x - (int64_t)pt.x);
+    double dy = (double)((int64_t)adj.y - (int64_t)pt.y);
     double dist = sqrt(dx * dx + dy * dy);
-    double rx = (double)(tb.right - tb.left) * 0.5;
-    double ry = (double)(tb.bottom - tb.top) * 0.5;
+    double rx = (double)((int64_t)tb.right - (int64_t)tb.left) * 0.5;
+    double ry = (double)((int64_t)tb.bottom - (int64_t)tb.top) * 0.5;
     double radius = sqrt(rx * rx + ry * ry);
     int score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
     if (radius > 0.0) {

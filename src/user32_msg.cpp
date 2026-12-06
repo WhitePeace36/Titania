@@ -224,6 +224,40 @@ static uint64_t key_chars_take(const MSG *m)
     return 0;
 }
 
+struct msg_src_stash_ent { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; uint16_t src; };
+static __thread msg_src_stash_ent msg_src_stashes[8];
+static __thread unsigned msg_src_stash_next;
+static bool msg_src_match(const msg_src_stash_ent &e, const MSG *m)
+{
+    if (e.hwnd != m->hwnd || e.msg != m->message || e.lp != m->lParam || e.time != m->time) return false;
+    /* PeekMessageA may translate wParam on character messages after retrieval */
+    if (m->message == WM_CHAR || m->message == WM_SYSCHAR || m->message == 0x0103 || m->message == 0x0107) return true;
+    return e.wp == m->wParam;
+}
+static void msg_src_stash(const MSG *m, uint16_t src)
+{
+    for (msg_src_stash_ent &e : msg_src_stashes) {
+        if (e.src && msg_src_match(e, m)) { e.src = src; return; }
+    }
+    if (src) msg_src_stashes[msg_src_stash_next++ & 7] = { m->hwnd, m->message, m->wParam, m->lParam, m->time, src };
+}
+static uint16_t msg_src_peek(const MSG *m)
+{
+    for (unsigned k = 1; k <= 8; k++) {
+        const msg_src_stash_ent &e = msg_src_stashes[(msg_src_stash_next - k) & 7];
+        if (e.src && msg_src_match(e, m)) return e.src;
+    }
+    return 0;
+}
+static uint16_t msg_src_take(const MSG *m)
+{
+    for (unsigned k = 1; k <= 8; k++) {
+        msg_src_stash_ent &e = msg_src_stashes[(msg_src_stash_next - k) & 7];
+        if (e.src && msg_src_match(e, m)) { uint16_t s = e.src; e.src = 0; return s; }
+    }
+    return 0;
+}
+
 /* PeekMessage's hWnd: NULL any, -1 only thread messages (no window), else the window or one of its children */
 bool tt_user32::hwnd_matches(HWND filter, HWND h)
 {
@@ -237,7 +271,7 @@ static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax
 static void remove_entry(struct tt_msgq *q, int i)
 {
     /* remove entry i, keeping order */
-    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; j = p; }
+    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; q->input_src[j] = q->input_src[p]; j = p; }
     q->head = (q->head + 1) % QMAX;
 }
 /* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
@@ -255,10 +289,11 @@ static void internal_left_locked(struct tt_msgq *q, uint16_t qs)
  * quit flag, hardware input, WM_PAINT, WM_TIMER (sent messages are handled before any of them).
  * qsmask (PeekMessage's PM_QS_* high word, 0: all) picks the classes; Titania's internal messages
  * pass any filter. Looking clears the "changed" bits of the classes looked for (GetQueueStatus). */
-static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra)
+static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src)
 {
     if (hw) *hw = false;
     if (extra) *extra = 0;
+    if (in_src) *in_src = 0;
     struct tt_msgq *q = my_queue();
     uint32_t mask = qsmask ? qsmask : 0xFFFF;
     if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
@@ -302,6 +337,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             *out = *m;
             if (hw) *hw = q->hw[i];
             if (extra) *extra = q->extra[i];
+            if (in_src) *in_src = q->input_src[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
             if (remove) {
                 if ((c & QS_POINTER_) && q->pointer_frame_id[i])
@@ -366,10 +402,10 @@ static bool paint_pending(struct tt_msgq *q)
     FOR_WINDOWS(w) if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
     return false;
 }
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0, LPARAM *extra = nullptr)
+static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0, LPARAM *extra = nullptr, uint16_t *in_src = nullptr)
 {
     bool hwl = false;
-    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra);
+    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
         if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
@@ -601,12 +637,13 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *m, HWND h,
     for (;;) {
         bool hw;
         LPARAM extra = 0;
+        uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
-        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra)) return FALSE;
+        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); handle_internal(m); continue; }
         if (m->message == TT_WM_CALL) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
-        if (hw && !hit_test_input(m, flags & PM_REMOVE)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); continue; }   /* nowhere to go: dropped */
-        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; }
+        if (hw && !hit_test_input(m, flags & PM_REMOVE, src)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); continue; }   /* nowhere to go: dropped */
+        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src); }
         return TRUE;
     }
 }
@@ -797,8 +834,9 @@ WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
     UINT msg = dead ? (sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */) : (sys ? WM_SYSCHAR : WM_CHAR);
     LPARAM lp = m->lParam & ~((LPARAM)1 << 31);
     if (n > 0) {
+        uint16_t src = msg_src_peek(m);
         tt_window *w = tt_window_get(m->hwnd);
-        if (w) post_chars(w, msg, c, n, lp);   /* an ANSI window: the ANSI code page */
+        if (w) post_chars(w, msg, c, n, lp, src);   /* an ANSI window: the ANSI code page */
         else for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], lp);
     }
     return TRUE;
@@ -825,7 +863,16 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
     }
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return 0;
-    if (m->message != WM_PAINT) return call_wndproc_from(w, m->message, m->wParam, m->lParam, unicode, MAP_DISPATCH);
+    if (m->message != WM_PAINT) {
+        uint16_t src = msg_src_take(m);
+        uint32_t prev_dev = cur_input_src_device, prev_org = cur_input_src_origin;
+        cur_input_src_device = src & 0xFFu;
+        cur_input_src_origin = (src >> 8) & 0xFFu;
+        LRESULT r = call_wndproc_from(w, m->message, m->wParam, m->lParam, unicode, MAP_DISPATCH);
+        cur_input_src_device = prev_dev;
+        cur_input_src_origin = prev_org;
+        return r;
+    }
     uint32_t seq = paint_seq;
     LRESULT r = call_wndproc(w, m->message, m->wParam, m->lParam);
     if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */

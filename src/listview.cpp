@@ -463,8 +463,10 @@ int list_col_width(listview *v)
             gdi g(d.dc);
             HANDLE of = g.select(v->font ? v->font : default_font());
             for (int i = 0; i < lim; i++) {
-                if (can_cache && v->items[(size_t)i].cb) can_cache = false;
+                if (v->dead || !valid(v, i)) break;
+                if (can_cache && !owner_data(v) && v->items[(size_t)i].cb) can_cache = false;
                 int tw = g.width(item_text(v, i, 0));
+                if (v->dead) break;
                 if (tw > w) w = tw;
             }
             g.select(of);
@@ -818,13 +820,25 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
     if (!li || !valid(v, li->iItem)) return false;
     int i = li->iItem, sub = li->iSubItem;
     if (sub < 0 || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
-    if (li->mask & LVIF_TEXT) { std::u16string t = item_text(v, i, sub); text_out(t, li->pszText, li->cchTextMax, ansi); }
-    if (li->mask & LVIF_IMAGE) li->iImage = item_image(v, i, sub);
+    if (li->mask & LVIF_TEXT) {
+        std::u16string t = item_text(v, i, sub);
+        text_out(t, li->pszText, li->cchTextMax, ansi);
+        if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
+    }
+    if (li->mask & LVIF_IMAGE) {
+        li->iImage = item_image(v, i, sub);
+        if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
+    }
     if (sub == 0) {
         if (li->mask & LVIF_PARAM) li->lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
         if (li->mask & LVIF_STATE) {
             UINT st = state_ref(v, i);
-            if (v->cbmask) { UINT cs = 0; dispinfo(v, i, 0, LVIF_STATE, nullptr, nullptr, &cs, nullptr); st = (st & ~v->cbmask) | (cs & v->cbmask); }
+            if (v->cbmask) {
+                UINT cs = 0;
+                dispinfo(v, i, 0, LVIF_STATE, nullptr, nullptr, &cs, nullptr);
+                if (v->dead || !valid(v, i)) return false;
+                st = (st & ~v->cbmask) | (cs & v->cbmask);
+            }
             li->state = st & li->stateMask;
         }
         if (li->mask & LVIF_INDENT) li->iIndent = owner_data(v) ? 0 : v->items[(size_t)i].indent;
@@ -909,7 +923,9 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *fi, bool ansi)
         if (i >= n) { if (!(fi->flags & 0x20 /* LVFI_WRAP */)) break; i -= n; }
         if (fi->flags & 0x1 /* LVFI_PARAM */) { if (!owner_data(v) && v->items[(size_t)i].lparam == fi->lParam) return i; continue; }
         if (fi->flags & (0x2 | 0x8)) {
+            if (v->dead || !valid(v, i)) return -1;
             std::u16string t = item_text(v, i, 0);
+            if (v->dead) return -1;
             if ((fi->flags & 0x8 /* LVFI_PARTIAL */) ? ci_prefix(t, s) : ci_compare(t, s) == 0) return i;
         }
     }
@@ -935,6 +951,7 @@ int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
         HDITEMW_ hi = {}; hi.mask = HDI_WIDTH | HDI_TEXT | HDI_FORMAT; hi.cxy = c.cx; hi.pszText = (void *)c.text.c_str(); hi.fmt = HDF_STRING | (c.fmt & 3);
         if (lc->mask & LVCF_ORDER) { hi.mask |= HDI_ORDER; hi.iOrder = lc->iOrder; }
         send(v->header, 0x120A /* HDM_INSERTITEMW */, (WPARAM)at, (LPARAM)&hi);
+        if (v->dead) return at;
     }
     update_scroll(v); redraw(v);
     return at;
@@ -961,7 +978,10 @@ bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi)
     if (lc->mask & LVCF_TEXT) { c.text = text_in(lc->pszText, ansi); hi.mask |= HDI_TEXT; hi.pszText = (void *)c.text.c_str(); }
     if (lc->mask & LVCF_SUBITEM) c.sub = lc->iSubItem;
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
-    if (v->header && hi.mask) send(v->header, 0x120C /* HDM_SETITEMW */, (WPARAM)i, (LPARAM)&hi);
+    if (v->header && hi.mask) {
+        send(v->header, 0x120C /* HDM_SETITEMW */, (WPARAM)i, (LPARAM)&hi);
+        if (v->dead) return true;
+    }
     update_scroll(v); redraw(v);
     return true;
 }
@@ -975,7 +995,13 @@ bool set_column_width(listview *v, int i, int cx)
         if (d.dc) {
             gdi g(d.dc);
             HANDLE of = g.select(v->font ? v->font : default_font());
-            for (int k = 0; k < n; k++) { int tw = g.width(item_text(v, k, i)); if (tw > w) w = tw; }
+            for (int k = 0; k < n; k++) {
+                if (v->dead || !valid(v, k) || (i > 0 && (size_t)i >= v->cols.size())) break;
+                int tw = g.width(item_text(v, k, i));
+                if (v->dead) break;
+                if (tw > w) w = tw;
+            }
+            if (v->dead || i >= (int)v->cols.size()) { g.select(of); return false; }
             w += 12 + (i == 0 ? small_w(v) + state_w(v) : 0);
             if (cx == -2) {
                 int hw = g.width(v->cols[(size_t)i].text) + 12;
@@ -1029,11 +1055,12 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     COLORREF selfg = syscolor(v->focused ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
     int ncols = view(v) == LV_REPORT ? (v->cols.empty() ? 1 : (int)v->cols.size()) : 1;
     for (int sub = 0; sub < ncols; sub++) {
+        if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return;
         COLORREF sfg = fg, sbk = bk;
         if (sub > 0 && cd_items && (r & 0x20 /* CDRF_NOTIFYSUBITEMDRAW */)) {
             cd.nmcd.dwDrawStage = 0x30001 /* CDDS_SUBITEM | CDDS_ITEMPREPAINT */; cd.iSubItem = sub; cd.nmcd.rc = sub_rect(v, i, sub, 0);
             LRESULT rs = lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
-            if (v->dead || !valid(v, i)) return;
+            if (v->dead || !valid(v, i) || (size_t)sub >= v->cols.size()) return;
             if (rs & 4) continue;
             if (cd.clrText != CLR_DEFAULT_) sfg = cd.clrText;
             if (cd.clrTextBk != CLR_DEFAULT_) sbk = cd.clrTextBk;
@@ -1050,16 +1077,19 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
                 if (v->il[2] && simg) il_draw(v->il[2], simg - 1, dc, sr.left, sr.top + (sr.bottom - sr.top - il_size(v->il[2]).cy) / 2, 0);
                 else if ((v->ex & LVS_EX_CHECKBOXES) && simg) draw_check(dc, sr, simg == 2);
             }
-            HANDLE il = view(v) == LV_ICON ? v->il[0] : v->il[1];
             int img = item_image(v, i, 0);
+            if (v->dead || !valid(v, i)) return;
+            HANDLE il = view(v) == LV_ICON ? v->il[0] : v->il[1];
             RECT ir = part(v, i, 1);
             if (il && img >= 0) il_draw(il, img, dc, ir.left, ir.top + (ir.bottom - ir.top - il_size(il).cy) / 2, (sel ? 0x4 /* ILD_SELECTED */ : 0) | (st & LVIS_OVERLAYMASK));
         } else if ((v->ex & LVS_EX_SUBITEMIMAGES) && v->il[1]) {
             int img = item_image(v, i, sub);
+            if (v->dead || !valid(v, i) || (size_t)sub >= v->cols.size()) return;
             RECT ir = sub_rect(v, i, sub, 1);
-            if (img >= 0) il_draw(v->il[1], img, dc, ir.left, ir.top + (ir.bottom - ir.top - il_size(v->il[1]).cy) / 2, 0);
+            if (v->il[1] && img >= 0) il_draw(v->il[1], img, dc, ir.left, ir.top + (ir.bottom - ir.top - il_size(v->il[1]).cy) / 2, 0);
         }
         std::u16string t = item_text(v, i, sub);
+        if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return;
         RECT tr = { lab.left + 2, lab.top, lab.right - 2, lab.bottom };
         if (hl) {
             RECT hr = full ? (sub == 0 ? RECT{ part(v, i, 3).left, cell.top, cell.right, cell.bottom } : cell) : RECT{ tr.left - 2, tr.top, tr.left + g.width(t) + 4, tr.bottom };
@@ -1081,7 +1111,13 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     }
     if ((st & LVIS_FOCUSED) && v->focused) {
         RECT fr = full ? RECT{ part(v, i, 3).left, bounds(v, i).top, bounds(v, i).right, bounds(v, i).bottom } : part(v, i, view(v) == LV_ICON ? 2 : 3);
-        if (!full && view(v) != LV_ICON) { RECT l = part(v, i, 2); int tw = g.width(item_text(v, i, 0)) + 4; if (l.left + tw < l.right) fr.right = l.left + tw; }
+        if (!full && view(v) != LV_ICON) {
+            RECT l = part(v, i, 2);
+            std::u16string ft = item_text(v, i, 0);
+            if (v->dead || !valid(v, i)) return;
+            int tw = g.width(ft) + 4;
+            if (l.left + tw < l.right) fr.right = l.left + tw;
+        }
         g.focus(fr);
     }
     if (cd_items && (r & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) { cd.nmcd.dwDrawStage = 0x10002 /* CDDS_ITEMPOSTPAINT */; cd.iSubItem = 0; cd.nmcd.rc = bounds(v, i); lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
@@ -1259,7 +1295,10 @@ void type_ahead(listview *v, WCHAR ch)
     std::u16string want = same ? v->search.substr(0, 1) : v->search;
     for (int k = 0; k < n; k++) {
         int i = (start + (same || v->search.size() == 1 ? 1 : 0) + k + n) % n;
-        if (ci_prefix(item_text(v, i, 0), want)) { select_only(v, i); v->mark = i; ensure_visible(v, i, false); return; }
+        if (v->dead || !valid(v, i)) return;
+        std::u16string t = item_text(v, i, 0);
+        if (v->dead || !valid(v, i)) return;
+        if (ci_prefix(t, want)) { select_only(v, i); if (!v->dead) { v->mark = i; ensure_visible(v, i, false); } return; }
     }
 }
 
@@ -1326,7 +1365,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;
     case 0x0005: layout_header(v); update_scroll(v); redraw(v); return 0;   /* WM_SIZE */
     case 0x007D: if (wp == (WPARAM)-16) style_changed(v); return 0;        /* WM_STYLECHANGED */
-    case 0x0030: v->font = (HANDLE)wp; v->cached_list_cx = -1; v->cached_font_h = -1; if (v->header) send(v->header, 0x0030, wp, lp); layout_header(v); update_scroll(v); if (lp) redraw(v); return 0;
+    case 0x0030: v->font = (HANDLE)wp; v->cached_list_cx = -1; v->cached_font_h = -1; if (v->header) { send(v->header, 0x0030, wp, lp); if (v->dead) return 0; } layout_header(v); update_scroll(v); if (lp) redraw(v); return 0;
     case 0x0031: return (LRESULT)v->font;
     case 0x000B: v->redraw = wp != 0; if (wp) { if (v->scroll_dirty) { v->scroll_dirty = false; update_scroll(v); } invalidate(h); } return 0;      /* WM_SETREDRAW */
     case 0x0087: return 0x1 | 0x80;                                         /* WM_GETDLGCODE: DLGC_WANTARROWS | DLGC_WANTCHARS */
@@ -1525,7 +1564,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         v->cols.erase(v->cols.begin() + i);
         if (i > 0) for (lv_item &it : v->items) if (it.subs.size() >= (size_t)i) it.subs.erase(it.subs.begin() + (i - 1));
         if (i == 0) { v->cached_list_cx = -1; for (lv_item &it : v->items) { if (!it.subs.empty()) { it.text = it.subs[0].text; it.cb = it.subs[0].cb; it.subs.erase(it.subs.begin()); } } }
-        if (v->header) send(v->header, 0x1202 /* HDM_DELETEITEM */, wp, 0);
+        if (v->header) { send(v->header, 0x1202 /* HDM_DELETEITEM */, wp, 0); if (v->dead) return TRUE; }
         update_scroll(v); redraw(v);
         return TRUE;
     }
@@ -1599,7 +1638,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x102B: {                                                                             /* LVM_SETITEMSTATE (-1: all) */
         const LVITEMW_ *li = (const LVITEMW_ *)lp;
         if (!li) return FALSE;
-        if ((int)wp == -1) { for (int k = 0; k < count(v); k++) set_state(v, k, li->state, li->stateMask); return TRUE; }
+        if ((int)wp == -1) { for (int k = 0; k < count(v); k++) { set_state(v, k, li->state, li->stateMask); if (v->dead) return TRUE; } return TRUE; }
         if (!valid(v, (int)wp)) return FALSE;
         set_state(v, (int)wp, li->state, li->stateMask);
         return TRUE;
@@ -1654,7 +1693,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         *r = sub_rect(v, (int)wp, sub, code == 3 ? 0 : code);
         return TRUE;
     }
-    case 0x103A: if (!v->header) return FALSE; { LRESULT r = send(v->header, 0x1212, wp, lp); redraw(v); return r; }   /* LVM_SETCOLUMNORDERARRAY */
+    case 0x103A: if (!v->header) return FALSE; { LRESULT r = send(v->header, 0x1212, wp, lp); if (!v->dead) redraw(v); return r; }   /* LVM_SETCOLUMNORDERARRAY */
     case 0x103B: return v->header ? send(v->header, 0x1211, wp, lp) : FALSE;                   /* LVM_GETCOLUMNORDERARRAY */
     case 0x103C: { int o = v->hot; v->hot = (int)wp; return o; }                               /* LVM_SETHOTITEM */
     case 0x103D: return v->hot;                                                                /* LVM_GETHOTITEM */

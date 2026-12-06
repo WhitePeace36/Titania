@@ -195,7 +195,7 @@ RECT text_rect(treeview *t, node *n, int row)
             w = g.width(text_of(t, n)) + 4;
             g.select(o);
             if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
-            if (!n->cb) n->cached_w = w;
+            if (!t->dead && item_of(t, n) && !n->cb) n->cached_w = w;
         }
     }
     return { x, y, x + w, y + h };
@@ -237,12 +237,15 @@ void update_scroll(treeview *t)
             orig = g.select(base);
             for (int r = 0; r < lim; r++) {
                 node *nd = v[(size_t)r];
+                if (!item_of(t, nd)) continue;
                 int w = (!nd->cb && nd->cached_w >= 0) ? nd->cached_w : -1;
                 if (w < 0) {
                     bool is_bold = (nd->state & TVIS_BOLD) != 0;
                     if (is_bold && !bold) bold = make_bold_font(base);
                     if (is_bold != cur_bold) { g.select(is_bold && bold ? bold : base); cur_bold = is_bold; }
                     w = g.width(text_of(t, nd)) + 4;
+                    if (t->dead) break;
+                    if (!item_of(t, nd)) continue;
                     if (!nd->cb) nd->cached_w = w;
                 }
                 int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + w;
@@ -252,6 +255,7 @@ void update_scroll(treeview *t)
             if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
         }
     }
+    if (t->dead) { t->in_scroll = false; return; }
     RECT c; client_rect(t->hwnd, &c);
     if (t->xoff > maxw - c.right) t->xoff = maxw - c.right > 0 ? maxw - c.right : 0;
     SCROLLINFO_ hs = { sizeof hs, 0x7, 0, maxw ? maxw - 1 : 0, (UINT)(c.right > 0 ? c.right : 1), t->xoff, 0 };
@@ -416,23 +420,32 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
 }
 node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
 {
-    if (!is) return nullptr;
+    if (!is || t->dead) return nullptr;
     node *parent = !is->hParent || is->hParent == TVI_ROOT_ ? &t->root : item_of(t, is->hParent);
-    if (!parent) return nullptr;
+    if (!parent || parent->deleting) return nullptr;
     node *n = new node();
     n->children = -2;
     if (tv_style(t) & TVS_CHECKBOXES) n->state = 0x1000;   /* unchecked */
     apply(t, n, &is->item, ansi);
     if (is->item.mask & TVIF_STATE) n->state &= ~(UINT)TVIS_SELECTED;
     n->parent = parent;
-    auto &k = parent->kids;
-    if (is->hInsertAfter == TVI_FIRST_) k.insert(k.begin(), n);
+    if (is->hInsertAfter == TVI_FIRST_) parent->kids.insert(parent->kids.begin(), n);
     else if (is->hInsertAfter == TVI_SORT_) {
         std::u16string s = text_of(t, n);
-        auto it = k.begin();
-        while (it != k.end() && ci_compare(text_of(t, *it), s) <= 0) ++it;
+        if (t->dead || (parent != &t->root && (!item_of(t, parent) || parent->deleting))) { delete n; return nullptr; }
+        std::vector<node *> snap = parent->kids;
+        node *before = nullptr;
+        for (node *cand : snap) {
+            if (!item_of(t, cand) || cand->parent != parent) continue;
+            std::u16string cs = text_of(t, cand);
+            if (t->dead || (parent != &t->root && (!item_of(t, parent) || parent->deleting))) { delete n; return nullptr; }
+            if (ci_compare(cs, s) > 0 && item_of(t, cand) && cand->parent == parent) { before = cand; break; }
+        }
+        auto &k = parent->kids;
+        auto it = before ? std::find(k.begin(), k.end(), before) : k.end();
         k.insert(it, n);
     } else {
+        auto &k = parent->kids;
         auto it = std::find(k.begin(), k.end(), (node *)is->hInsertAfter);
         if (is->hInsertAfter != TVI_LAST_ && it != k.end()) k.insert(it + 1, n);
         else k.push_back(n);
@@ -448,7 +461,11 @@ bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
 {
     node *n = it ? item_of(t, it->hItem) : nullptr;
     if (!n) return false;
-    if (it->mask & TVIF_TEXT) { std::u16string s = text_of(t, n); text_out(s, it->pszText, it->cchTextMax, ansi); }
+    if (it->mask & TVIF_TEXT) {
+        std::u16string s = text_of(t, n);
+        text_out(s, it->pszText, it->cchTextMax, ansi);
+        if (t->dead || !item_of(t, n)) return false;
+    }
     if (it->mask & TVIF_IMAGE) it->iImage = n->image;
     if (it->mask & TVIF_SELECTEDIMAGE) it->iSelectedImage = n->selimage;
     if (it->mask & TVIF_CHILDREN) it->cChildren = n->children == -2 ? (n->kids.empty() ? 0 : 1) : n->children;
@@ -487,10 +504,56 @@ node *next_item(treeview *t, UINT flag, node *n)
 }
 void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
 {
-    std::stable_sort(p->kids.begin(), p->kids.end(), [&](node *a, node *b) {
-        return cmp ? cmp(a->lparam, b->lparam, data) < 0 : ci_compare(text_of(t, a), text_of(t, b)) < 0;
-    });
-    if (recurse) for (node *k : p->kids) sort_kids(t, k, cmp, data, true);
+    if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
+    std::vector<node *> snap = p->kids;
+    if (snap.size() > 1) {
+        std::vector<node *> ordered;
+        if (cmp) {
+            std::vector<std::pair<node *, LPARAM>> pairs;
+            pairs.reserve(snap.size());
+            for (node *k : snap) pairs.push_back({ k, k->lparam });
+            std::stable_sort(pairs.begin(), pairs.end(), [&](const auto &a, const auto &b) {
+                return t->dead ? false : cmp(a.second, b.second, data) < 0;
+            });
+            if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
+            ordered.reserve(pairs.size());
+            for (const auto &pr : pairs) ordered.push_back(pr.first);
+        } else {
+            std::vector<std::pair<node *, std::u16string>> keys;
+            keys.reserve(snap.size());
+            for (node *k : snap) {
+                if (t->dead) return;
+                if (!item_of(t, k)) continue;
+                std::u16string s = text_of(t, k);
+                if (t->dead) return;
+                if (item_of(t, k)) keys.push_back({ k, std::move(s) });
+            }
+            if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
+            std::stable_sort(keys.begin(), keys.end(), [](const auto &a, const auto &b) {
+                return ci_compare(a.second, b.second) < 0;
+            });
+            ordered.reserve(keys.size());
+            for (const auto &kv : keys) ordered.push_back(kv.first);
+        }
+        std::vector<node *> merged;
+        merged.reserve(p->kids.size());
+        for (node *k : ordered) {
+            if (item_of(t, k) && k->parent == p && std::find(p->kids.begin(), p->kids.end(), k) != p->kids.end())
+                merged.push_back(k);
+        }
+        for (node *k : p->kids) {
+            if (std::find(merged.begin(), merged.end(), k) == merged.end())
+                merged.push_back(k);
+        }
+        p->kids.swap(merged);
+    }
+    if (recurse) {
+        std::vector<node *> rec = p->kids;
+        for (node *k : rec) {
+            if (t->dead) return;
+            if (item_of(t, k) && !k->deleting) sort_kids(t, k, cmp, data, true);
+        }
+    }
 }
 node *hittest(treeview *t, POINT pt, UINT *flags)
 {
@@ -588,13 +651,21 @@ void paint(treeview *t, HDC dc)
             else if ((st & TVS_CHECKBOXES) && simg) { RECT b = { cx + 1, mid - 6, cx + 14, mid + 7 }; g.fctl(b, 4 /* DFC_BUTTON */, (simg == 2 ? 0x400 : 0) | 0x4000); }
             cx += sw;
         }
-        if (t->il[0]) { int img = image_of(t, n, sel); if (img >= 0) il_draw(t->il[0], img, dc, cx, y + (h - il_size(t->il[0]).cy) / 2, 0); cx += iw; }
+        if (t->il[0]) {
+            int img = image_of(t, n, sel);
+            if (t->dead) break;
+            if (!item_of(t, n)) continue;
+            if (img >= 0 && t->il[0]) il_draw(t->il[0], img, dc, cx, y + (h - il_size(t->il[0]).cy) / 2, 0);
+            cx += iw;
+        }
         HANDLE ob = nullptr;
         if (n->state & TVIS_BOLD) {
             if (!bold_font) bold_font = make_bold_font(base);
             if (bold_font) ob = g.select(bold_font);
         }
         std::u16string txt_str = text_of(t, n);
+        if (t->dead) { if (ob) g.select(ob); break; }
+        if (!item_of(t, n)) { if (ob) g.select(ob); continue; }
         int tw = (!n->cb && n->cached_w >= 0) ? n->cached_w : -1;
         if (tw < 0) {
             tw = g.width(txt_str) + 4;
@@ -618,9 +689,11 @@ void paint(treeview *t, HDC dc)
         int row = row_of(t, t->mark);
         if (row >= 0) {
             RECT tr = text_rect(t, t->mark, row);
-            int yy = t->mark_after ? tr.bottom : tr.top;
-            RECT mr = { item_x(t, t->mark), yy - 1, tr.right, yy + 1 };
-            g.fill_color(mr, t->mark_color);
+            if (!t->dead && t->mark && item_of(t, t->mark)) {
+                int yy = t->mark_after ? tr.bottom : tr.top;
+                RECT mr = { item_x(t, t->mark), yy - 1, tr.right, yy + 1 };
+                g.fill_color(mr, t->mark_color);
+            }
         }
     }
     if (!t->dead && (r & 0x10)) { cd.nmcd.dwDrawStage = 2 /* CDDS_POSTPAINT */; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
@@ -668,13 +741,17 @@ HWND edit_label(treeview *t, node *n)
     if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) return nullptr;
     if (t->dead || !item_of(t, n)) return nullptr;
     ensure_visible(t, n);
+    if (t->dead || !item_of(t, n)) return nullptr;
     int row = row_of(t, n);
     if (row < 0) return nullptr;
     RECT r = text_rect(t, n, row);
+    if (t->dead || !item_of(t, n)) return nullptr;
     RECT c; client_rect(t->hwnd, &c);
     if (r.right < r.left + 80) r.right = std::min((int)c.right, (int)r.left + 80);   /* room to type */
-    t->edit = label_edit_create(t->hwnd, s, r, t->font, false);
-    t->edit_item = t->edit ? n : nullptr;
+    HWND ed = label_edit_create(t->hwnd, s, r, t->font, false);
+    if (t->dead) return nullptr;
+    t->edit = ed;
+    t->edit_item = t->edit && item_of(t, n) ? n : nullptr;
     return t->edit;
 }
 
@@ -740,7 +817,12 @@ void type_ahead(treeview *t, WCHAR ch)
     int n = (int)v.size(), start = t->sel ? row_of(t, t->sel) : -1;
     for (int k = 0; k < n; k++) {
         int i = (start + (t->search.size() == 1 ? 1 : 0) + k + n) % n;
-        if (ci_prefix(text_of(t, v[(size_t)i]), t->search)) { select(t, v[(size_t)i], TVC_BYKEYBOARD); return; }
+        node *cand = v[(size_t)i];
+        if (!item_of(t, cand)) continue;
+        std::u16string s = text_of(t, cand);
+        if (t->dead) return;
+        if (!item_of(t, cand)) continue;
+        if (ci_prefix(s, t->search)) { select(t, cand, TVC_BYKEYBOARD); return; }
     }
 }
 
@@ -906,7 +988,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             t->drop = n; if (n) n->state |= TVIS_DROPHILITED;
             redraw(t);
             return TRUE;
-        case 5: if (!n) return FALSE; expand_parents(t, n); scroll_to(t, row_of(t, n), t->xoff); return TRUE;   /* TVGN_FIRSTVISIBLE */
+        case 5: if (!n) return FALSE; expand_parents(t, n); if (t->dead || !item_of(t, n)) return FALSE; scroll_to(t, row_of(t, n), t->xoff); return TRUE;   /* TVGN_FIRSTVISIBLE */
         }
         return FALSE;
     }
@@ -937,7 +1019,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1113: {                                                                                    /* TVM_SORTCHILDREN */
         node *p = !lp || (void *)lp == TVI_ROOT_ ? &t->root : item_of(t, (void *)lp);
         if (!p) return FALSE;
-        sort_kids(t, p, nullptr, 0, wp != 0); changed(t);
+        sort_kids(t, p, nullptr, 0, wp != 0);
+        if (!t->dead) changed(t);
         return TRUE;
     }
     case 0x1114: { node *n = item_of(t, (void *)lp); if (!n) return FALSE; ensure_visible(t, n); return TRUE; }   /* TVM_ENSUREVISIBLE */
@@ -946,7 +1029,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!s || !s->lpfnCompare) return FALSE;
         node *p = !s->hParent || s->hParent == TVI_ROOT_ ? &t->root : item_of(t, s->hParent);
         if (!p) return FALSE;
-        sort_kids(t, p, s->lpfnCompare, s->lParam, wp != 0); changed(t);
+        sort_kids(t, p, s->lpfnCompare, s->lParam, wp != 0);
+        if (!t->dead) changed(t);
         return TRUE;
     }
     case 0x111A: {   /* TVM_SETINSERTMARK: wParam TRUE after the item; no item removes the mark */

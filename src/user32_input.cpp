@@ -737,7 +737,7 @@ void tt_user32::mouse_move_record(LONG x, LONG y, ULONG_PTR extra)
 static int scale_hires_coord(int coord, LONG origin, int64_t extent)
 {
     if (extent <= 1) return 0;
-    int64_t r = ((int64_t)(coord - origin) * 65535 + (extent - 1) / 2) / (extent - 1);
+    int64_t r = (((int64_t)coord - (int64_t)origin) * 65535 + (extent - 1) / 2) / (extent - 1);
     if (r < 0) r = 0;
     if (r > 65535) r = 65535;
     return (int)r;
@@ -745,11 +745,11 @@ static int scale_hires_coord(int coord, LONG origin, int64_t extent)
 
 static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MOUSEMOVEPOINT_ *lpptBuf, int nBufPoints, DWORD resolution)
 {
-    if (cbSize != sizeof(MOUSEMOVEPOINT_) || nBufPoints < 0 || nBufPoints > MMOVE_RING) {
+    if (cbSize != sizeof(MOUSEMOVEPOINT_) || nBufPoints <= 0 || nBufPoints > MMOVE_RING) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
-    if (!lppt || (nBufPoints > 0 && !lpptBuf)) {
+    if (!lppt || !lpptBuf) {
         tt_set_last_error(ERROR_NOACCESS);
         return -1;
     }
@@ -775,12 +775,14 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
         if (m.right > v.right) v.right = m.right;
         if (m.bottom > v.bottom) v.bottom = m.bottom;
     }
-    int64_t vw = (int64_t)v.right - v.left;
-    int64_t vh = (int64_t)v.bottom - v.top;
+    int64_t vw = (int64_t)v.right - (int64_t)v.left;
+    int64_t vh = (int64_t)v.bottom - (int64_t)v.top;
 
     int match = -1;
     for (uint32_t age = 0; age < cnt; age++) {
-        if (snap[age].x == lppt->x && snap[age].y == lppt->y && (!lppt->time || snap[age].time == lppt->time)) {
+        int wx = snap[age].x & 0xFFFF;
+        int wy = snap[age].y & 0xFFFF;
+        if (wx == lppt->x && wy == lppt->y && (!lppt->time || snap[age].time == lppt->time)) {
             match = (int)age;
             break;
         }
@@ -806,6 +808,9 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
         if (resolution == GMMP_USE_HIGH_RESOLUTION_POINTS_) {
             pt.x = scale_hires_coord(pt.x, v.left, vw);
             pt.y = scale_hires_coord(pt.y, v.top, vh);
+        } else {
+            pt.x &= 0xFFFF;
+            pt.y &= 0xFFFF;
         }
         lpptBuf[i] = pt;
     }

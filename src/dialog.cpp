@@ -551,12 +551,11 @@ INT_PTR modal_loop(HWND h, HWND owner)
     dlg_ref dr = info(h);
     dialog *d = dr.get();
     if (!d) return -1;
-    HWND top = nullptr, disabled_owner = nullptr;
+    HWND top = nullptr;
     if (owner) { FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor); top = GetAncestor_(owner, 2 /* GA_ROOT */); }
     if (top && enabled(top) && top != h) {
         enable_window(top, false);
-        disabled_owner = top;
-        if (d->dead || !is_window(h)) { if (is_window(disabled_owner)) enable_window(disabled_owner, true); return d->ended ? d->result : -1; }
+        if (d->dead || !is_window(h)) { if (is_window(top)) enable_window(top, true); return d->ended ? d->result : -1; }
         d->owner_disabled = true; d->owner = top;
     }
     if (!d->ended) show_window(h, 5);
@@ -581,9 +580,8 @@ INT_PTR modal_loop(HWND h, HWND owner)
     }
     INT_PTR r = d->ended ? d->result : -1;
     HWND reenable = nullptr;
-    if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; disabled_owner = nullptr; }
-    else if (disabled_owner && is_window(disabled_owner)) reenable = disabled_owner;
-    if (reenable) enable_window(reenable, true);
+    if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; }
+    if (reenable && is_window(reenable)) enable_window(reenable, true);
     if (is_window(h)) destroy_window(h);
     return r;
 }

@@ -239,7 +239,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
             }
         }
         if (keep) {
-            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; }
+            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r]; }
             w = (w + 1) % QMAX;
         }
     }

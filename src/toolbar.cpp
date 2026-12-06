@@ -474,6 +474,7 @@ int hit_test(toolbar *t, POINT p, bool *is_button)
 }
 void set_hot(toolbar *t, int i, DWORD reason)
 {
+    if (t->hot >= (int)t->buttons.size()) t->hot = -1;
     if (i == t->hot) return;
     if (i >= 0 && (i >= (int)t->buttons.size() || is_sep(t->buttons[(size_t)i]) || !(t->buttons[(size_t)i].state & TBSTATE_ENABLED))) i = -1;
     if (i == t->hot) return;
@@ -482,7 +483,8 @@ void set_hot(toolbar *t, int i, DWORD reason)
     nm.idNew = i >= 0 ? t->buttons[(size_t)i].id : 0;
     nm.dwFlags = reason | (t->hot < 0 ? 0x10 /* HICF_ENTERING */ : 0) | (i < 0 ? HICF_LEAVING : 0);
     if (tb_notify(t, &nm.hdr, TBN_HOTITEMCHANGE) || t->dead) return;   /* refused or destroyed */
-    int old = t->hot;
+    if (i >= (int)t->buttons.size()) i = -1;
+    int old = t->hot < (int)t->buttons.size() ? t->hot : -1;
     t->hot = i;
     invalidate_button(t, old); invalidate_button(t, i);
 }
@@ -833,9 +835,9 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             UI("user32", TrackMouseEvent, BOOL (WINAPI *)(void *));
             struct { DWORD cb, flags; HWND h; DWORD hover; } tme = { sizeof tme, 2 /* TME_LEAVE */, h, 0 };
             TrackMouseEvent_(&tme);
-            if (!t->anchor || is_button) set_hot(t, is_button ? hit : -1, HICF_MOUSE);
+            if (!t->anchor || is_button) { set_hot(t, is_button ? hit : -1, HICF_MOUSE); if (t->dead) return 0; }
         }
-        if (t->captured && t->down >= 0) {   /* pressed while the pointer stays on the button */
+        if (t->captured && t->down >= 0 && t->down < (int)t->buttons.size()) {   /* pressed while the pointer stays on the button */
             button &b = t->buttons[(size_t)t->down];
             bool on = hit == t->down;
             bool was = b.state & TBSTATE_PRESSED;
@@ -846,7 +848,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x02A3: if (!t->anchor) set_hot(t, -1, HICF_MOUSE); return 0;   /* WM_MOUSELEAVE */
     case 0x0215:   /* WM_CAPTURECHANGED */
         if ((HWND)lp == h) return 0;
-        if (t->down >= 0) { t->buttons[(size_t)t->down].state &= ~TBSTATE_PRESSED; invalidate_button(t, t->down); }
+        if (t->down >= 0 && t->down < (int)t->buttons.size()) { t->buttons[(size_t)t->down].state &= ~TBSTATE_PRESSED; invalidate_button(t, t->down); }
         t->down = -1; t->captured = false;
         return 0;
     case 0x0084: return 1;   /* WM_NCHITTEST: HTCLIENT */

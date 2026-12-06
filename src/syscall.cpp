@@ -252,6 +252,7 @@ static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtUserPostThreadMessage", "user32", "PostThreadMessageW" }, { "NtUserPrintWindow", "user32", "PrintWindow" },
     { "NtUserRedrawWindow", "user32", "RedrawWindow" }, { "NtUserRegisterHotKey", "user32", "RegisterHotKey" },
     { "NtUserRegisterRawInputDevices", "user32", "RegisterRawInputDevices" },
+    { "NtUserRegisterTouchHitTestingWindow", "user32", "RegisterTouchHitTestingWindow" },
     { "NtUserReleaseCapture", "user32", "ReleaseCapture" }, { "NtUserReleaseDC", "user32", "ReleaseDC" },
     { "NtUserRemoveClipboardFormatListener", "user32", "RemoveClipboardFormatListener" },
     { "NtUserRemoveMenu", "user32", "RemoveMenu" }, { "NtUserReplyMessage", "user32", "ReplyMessage" },

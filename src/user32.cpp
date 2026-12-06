@@ -89,7 +89,7 @@ bool tt_user32::key_class(uint16_t qs, UINT msg)
     if (qs & QS_POSTED_) return msg >= 0x0100 && msg <= 0x0109;   /* WM_KEYFIRST..WM_KEYLAST */
     return (qs & QS_KEY_) != 0;
 }
-bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc, uint32_t pointer_frame_id)
+bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc, uint32_t pointer_frame_id, uint16_t input_src)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
@@ -143,6 +143,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
                 q->xc[j] = q->xc[nxt];
                 q->pointer_frame_id[j] = q->pointer_frame_id[nxt];
                 q->extra[j] = q->extra[nxt];
+                q->input_src[j] = q->input_src[nxt];
                 j = nxt;
             }
             q->ring[last] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
@@ -151,6 +152,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             q->xc[last] = xc;
             q->pointer_frame_id[last] = pointer_frame_id;
             q->extra[last] = in_send_input ? (LPARAM)injected_extra : 0;
+            q->input_src[last] = input_src;
             uint32_t bit = qs_report(qs);
             uint32_t prev_changed = __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
@@ -179,6 +181,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             q->xc[j] = q->xc[p];
             q->pointer_frame_id[j] = q->pointer_frame_id[p];
             q->extra[j] = q->extra[p];
+            q->input_src[j] = q->input_src[p];
             j = p;
         }
         int new_head = (q->head + 1) % QMAX;
@@ -196,6 +199,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     q->xc[q->tail] = xc;
     q->pointer_frame_id[q->tail] = pointer_frame_id;
     q->extra[q->tail] = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;
+    q->input_src[q->tail] = input_src;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
@@ -204,11 +208,17 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
 }
 
 /* hardware input: its QS class by message (a program's PostMessage of the same message is a posted one) */
-bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint64_t xc)
+bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint64_t xc, uint16_t input_src)
 {
     uint16_t qs = m == 0x00FF /* WM_INPUT */ ? QS_RAWINPUT_ : (m >= 0x0100 && m <= 0x0109) ? QS_KEY_ :
                   (m == WM_MOUSEMOVE || m == 0x00A0 /* WM_NCMOUSEMOVE */) ? QS_MOUSEMOVE_ : QS_MOUSEBUTTON_;
-    return queue_post(t, h, m, w, l, hw, qs, xc);
+    if (!input_src) {
+        uint8_t dev = (qs == QS_KEY_) ? IMDT_KEYBOARD_ : IMDT_MOUSE_;
+        uint8_t org = in_send_input ? IMO_INJECTED_ :
+                      ((qs == QS_MOUSEMOVE_ && in_system_cursor_move) ? IMO_SYSTEM_ : IMO_HARDWARE_);
+        input_src = input_src_pack(dev, org);
+    }
+    return queue_post(t, h, m, w, l, hw, qs, xc, 0, input_src);
 }
 
 /* ------------------------------------------------------------------ window table */

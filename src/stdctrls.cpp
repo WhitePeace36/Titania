@@ -178,7 +178,9 @@ void button_paint(HWND h, button *b)
                                (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
         if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
     } else if (t == BS_GROUPBOX) {
-        g.fill(r, ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE));
+        HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+        if (b->dead) { g.select(old); return; }
+        g.fill(r, br);
         int lh = g.line_height();
         RECT f = r; f.top += lh / 2;
         g.edge(f, 0x2 | 0x4 /* EDGE_ETCHED */, 0xF /* BF_RECT */);
@@ -188,28 +190,34 @@ void button_paint(HWND h, button *b)
             if (halign == DT_RIGHT) tr.left = tr.right - (calc.right - calc.left);
             else if (halign == DT_CENTER && !(st & BS_LEFT)) tr.left = (r.left + r.right - (calc.right - calc.left)) / 2;
             tr.right = tr.left + (calc.right - calc.left) + 2;
-            g.fill(tr, ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE));
+            HANDLE br2 = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+            if (b->dead) { g.select(old); return; }
+            g.fill(tr, br2);
             g.text(text, tr, DT_SINGLELINE);
         }
     } else if (is_check(t) || is_radio(t)) {
-        g.fill(r, ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE));
+        HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+        if (b->dead) { g.select(old); return; }
+        g.fill(r, br);
         int box = 13;
-        RECT br = { r.left, (r.top + r.bottom - box) / 2, r.left + box, (r.top + r.bottom - box) / 2 + box };
-        if (st & BS_LEFTTEXT) { br.right = r.right; br.left = r.right - box; }
+        RECT br_r = { r.left, (r.top + r.bottom - box) / 2, r.left + box, (r.top + r.bottom - box) / 2 + box };
+        if (st & BS_LEFTTEXT) { br_r.right = r.right; br_r.left = r.right - box; }
         UINT fs = is_radio(t) ? 0x4 /* DFCS_BUTTONRADIO */ : (t == BS_3STATE || t == BS_AUTO3STATE) ? 0x8 /* DFCS_BUTTON3STATE */ : 0;
         if (b->state & (BST_CHECKED | BST_INDETERMINATE)) fs |= 0x400;       /* DFCS_CHECKED */
         if (b->state & BST_PUSHED) fs |= 0x200;                             /* DFCS_PUSHED */
         else if (b->hot) fs |= 0x1000;                                      /* DFCS_HOT */
         if (dis) fs |= 0x100;                                               /* DFCS_INACTIVE */
         if (st & BS_FLAT) fs |= 0x4000;                                     /* DFCS_FLAT */
-        g.fctl(br, 4 /* DFC_BUTTON */, fs);
+        g.fctl(br_r, 4 /* DFC_BUTTON */, fs);
         RECT tr = r;
-        if (st & BS_LEFTTEXT) tr.right = br.left - 4; else tr.left = br.right + 4;
+        if (st & BS_LEFTTEXT) tr.right = br_r.left - 4; else tr.left = br_r.right + 4;
         UINT ha = (st & BS_CENTER) == BS_CENTER ? DT_CENTER : (st & BS_CENTER) == BS_RIGHT ? DT_RIGHT : 0;
         g.text(text, tr, ha | valign | lines);
         if (b->state & BST_FOCUS) { RECT fr = tr; g.text(text, fr, ha | lines | DT_CALCRECT); int hgt = fr.bottom - fr.top; fr.top = (tr.top + tr.bottom - hgt) / 2 - 1; fr.bottom = fr.top + hgt + 2; fr.left -= 1; fr.right += 1; g.focus(fr); }
     } else {                                                                /* push buttons */
-        g.fill(r, ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE));
+        HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
+        if (b->dead) { g.select(old); return; }
+        g.fill(r, br);
         RECT e = r;
         bool def = t == BS_DEFPUSHBUTTON;
         if (def) { g.frame(e, sysbrush(COLOR_WINDOWFRAME)); e.left++; e.top++; e.right--; e.bottom--; }
@@ -889,7 +897,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_COPY_:
         if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_PASSWORD)) clipboard_set(h, e->text.substr(sel_lo(e), sel_hi(e) - sel_lo(e)));
         return 0;
-    case WM_PASTE_: if (!(style_of(h) & ES_READONLY)) { std::u16string s = clipboard_get(h); if (!s.empty()) replace_sel(h, e, s, true, true); } return 0;
+    case WM_PASTE_: if (!(style_of(h) & ES_READONLY)) { std::u16string s = clipboard_get(h); if (e->dead) return 0; if (!s.empty()) replace_sel(h, e, s, true, true); } return 0;
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
     case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
         if (!e->can_undo) return FALSE;
