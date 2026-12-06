@@ -319,6 +319,12 @@ static bool combase_winrt_name(const char *n)
 }
 static bool cryptsp_name(const char *n) { return !strncmp(n, "Crypt", 5) || !strncmp(n, "SystemFunction", 14); }
 static bool cryptbase_name(const char *n) { return !strncmp(n, "SystemFunction", 14); }
+static bool advapi32_k32_name(const char *n)
+{
+    return cryptbase_name(n) ||
+           !strcmp(n, "LsaRegisterPolicyChangeNotification") ||
+           !strcmp(n, "LsaUnregisterPolicyChangeNotification");
+}
 static bool sspi_name(const char *n)
 {
     static const char *const exact[] = {
@@ -326,12 +332,21 @@ static bool sspi_name(const char *n)
         "EnumerateSecurityPackagesW", "EnumerateSecurityPackagesA", "FreeContextBuffer",
         "AcquireCredentialsHandleW", "AcquireCredentialsHandleA", "FreeCredentialsHandle",
         "QueryCredentialsAttributesW", "QueryCredentialsAttributesA",
+        "AddCredentialsW", "AddCredentialsA",
+        "AddSecurityPackageW", "AddSecurityPackageA", "DeleteSecurityPackageW", "DeleteSecurityPackageA",
         "InitializeSecurityContextW", "InitializeSecurityContextA", "AcceptSecurityContext", "DeleteSecurityContext",
-        "ApplyControlToken", "QueryContextAttributesW", "QueryContextAttributesA", "SetContextAttributesW",
-        "EncryptMessage", "DecryptMessage", "CompleteAuthToken",
+        "ApplyControlToken", "QueryContextAttributesW", "QueryContextAttributesA",
+        "SetContextAttributesW", "SetContextAttributesA",
+        "EncryptMessage", "DecryptMessage", "SealMessage", "UnsealMessage",
+        "CompleteAuthToken", "MakeSignature", "VerifySignature",
+        "ImpersonateSecurityContext", "RevertSecurityContext", "QuerySecurityContextToken",
+        "ExportSecurityContext", "ImportSecurityContextW", "ImportSecurityContextA",
+        "SslEmptyCacheW", "SslEmptyCacheA",
         "GetUserNameExW", "GetUserNameExA", "GetComputerObjectNameW", "GetComputerObjectNameA",
+        "TranslateNameW", "TranslateNameA",
     };
     if (!strncmp(n, "Lsa", 3) && n[3] >= 'A' && n[3] <= 'Z') return true;
+    if (!strncmp(n, "Sspi", 4) && n[4] >= 'A' && n[4] <= 'Z') return true;
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
 }
@@ -388,7 +403,7 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "shfolder")) fn("shell32", shfolder_name);
     else if (!strcmp(lname, "sfc_os")) fn("sfc", nullptr);
     else if (!strcmp(lname, "combase")) { fn("ole32", nullptr); fn("kernel32", combase_winrt_name); }
-    else if (!strcmp(lname, "advapi32")) fn("kernel32", cryptbase_name);
+    else if (!strcmp(lname, "advapi32")) fn("kernel32", advapi32_k32_name);
     else if (!strcmp(lname, "cryptsp")) { fn("advapi32", cryptsp_name); fn("kernel32", cryptbase_name); }
     else if (!strcmp(lname, "cryptbase")) fn("kernel32", cryptbase_name);
     else if (!strcmp(lname, "secur32") || !strcmp(lname, "sspicli") || !strcmp(lname, "security") || !strcmp(lname, "schannel"))

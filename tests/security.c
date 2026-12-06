@@ -4285,6 +4285,372 @@ static void test_imagehlp_integrity(void)
     FreeLibrary(ih);
 }
 
+/* Topic 414: secur32 / sspicli / security / schannel LSA + SSPI + TranslateName tests */
+static void test_secur32_lsa_sspi(void)
+{
+    HMODULE hSec = LoadLibraryA("secur32.dll");
+    HMODULE hSspi = LoadLibraryA("sspicli.dll");
+    HMODULE hSecur = LoadLibraryA("security.dll");
+    HMODULE hSch = LoadLibraryA("schannel.dll");
+    CHECK(hSec && hSspi && hSecur && hSch);
+    if (!hSec || !hSspi || !hSecur || !hSch) return;
+
+    /* 1. Export consistency across secur32, sspicli, security, schannel */
+    static const char *const common_sspi[] = {
+        "CompleteAuthToken", "MakeSignature", "VerifySignature", "SealMessage", "UnsealMessage",
+        "ImpersonateSecurityContext", "RevertSecurityContext", "QuerySecurityContextToken",
+        "ExportSecurityContext", "ImportSecurityContextA", "ImportSecurityContextW",
+        "AddSecurityPackageA", "AddSecurityPackageW", "DeleteSecurityPackageA", "DeleteSecurityPackageW",
+    };
+    for (size_t i = 0; i < sizeof common_sspi / sizeof common_sspi[0]; i++) {
+        CHECK(GetProcAddress(hSec, common_sspi[i]) != NULL);
+        CHECK(GetProcAddress(hSspi, common_sspi[i]) != NULL);
+        CHECK(GetProcAddress(hSecur, common_sspi[i]) != NULL);
+    }
+    CHECK(GetProcAddress(hSch, "MakeSignature") != NULL);
+    CHECK(GetProcAddress(hSch, "VerifySignature") != NULL);
+    CHECK(GetProcAddress(hSch, "SealMessage") != NULL);
+    CHECK(GetProcAddress(hSch, "UnsealMessage") != NULL);
+    CHECK(GetProcAddress(hSch, "SslEmptyCacheW") != NULL);
+    CHECK(GetProcAddress(hSch, "SslEmptyCacheA") != NULL);
+    CHECK(GetProcAddress(hSec, "AddCredentialsA") != NULL && GetProcAddress(hSspi, "AddCredentialsW") != NULL);
+    CHECK(GetProcAddress(hSec, "SetContextAttributesA") != NULL && GetProcAddress(hSspi, "SetContextAttributesA") != NULL);
+
+    /* 2. LSA Connect / Register / Deregister / LookupAuthenticationPackage / CallAuthenticationPackage */
+    typedef NTSTATUS (WINAPI *lsa_conn_t)(PHANDLE);
+    typedef NTSTATUS (WINAPI *lsa_reg_t)(PLSA_STRING, PHANDLE, PULONG);
+    typedef NTSTATUS (WINAPI *lsa_dereg_t)(HANDLE);
+    typedef NTSTATUS (WINAPI *lsa_lookup_t)(HANDLE, PLSA_STRING, PULONG);
+    typedef NTSTATUS (WINAPI *lsa_call_t)(HANDLE, ULONG, PVOID, ULONG, PVOID *, PULONG, PNTSTATUS);
+    typedef NTSTATUS (WINAPI *lsa_free_t)(PVOID);
+    typedef NTSTATUS (WINAPI *lsa_enum_t)(PULONG, PLUID *);
+    typedef NTSTATUS (WINAPI *lsa_data_t)(PLUID, PSECURITY_LOGON_SESSION_DATA *);
+    typedef NTSTATUS (WINAPI *lsa_pnotif_t)(POLICY_NOTIFICATION_INFORMATION_CLASS, HANDLE);
+
+    lsa_conn_t   pLsaConn   = (lsa_conn_t)(void *)GetProcAddress(hSec, "LsaConnectUntrusted");
+    lsa_reg_t    pLsaReg    = (lsa_reg_t)(void *)GetProcAddress(hSec, "LsaRegisterLogonProcess");
+    lsa_dereg_t  pLsaDereg  = (lsa_dereg_t)(void *)GetProcAddress(hSec, "LsaDeregisterLogonProcess");
+    lsa_lookup_t pLsaLookup = (lsa_lookup_t)(void *)GetProcAddress(hSec, "LsaLookupAuthenticationPackage");
+    lsa_call_t   pLsaCall   = (lsa_call_t)(void *)GetProcAddress(hSec, "LsaCallAuthenticationPackage");
+    lsa_free_t   pLsaFree   = (lsa_free_t)(void *)GetProcAddress(hSec, "LsaFreeReturnBuffer");
+    lsa_enum_t   pLsaEnum   = (lsa_enum_t)(void *)GetProcAddress(hSec, "LsaEnumerateLogonSessions");
+    lsa_data_t   pLsaData   = (lsa_data_t)(void *)GetProcAddress(hSec, "LsaGetLogonSessionData");
+    lsa_pnotif_t pLsaRegN   = (lsa_pnotif_t)(void *)GetProcAddress(hSec, "LsaRegisterPolicyChangeNotification");
+    lsa_pnotif_t pLsaUnregN = (lsa_pnotif_t)(void *)GetProcAddress(hSec, "LsaUnregisterPolicyChangeNotification");
+    CHECK(pLsaConn && pLsaReg && pLsaDereg && pLsaLookup && pLsaCall && pLsaFree && pLsaEnum && pLsaData && pLsaRegN && pLsaUnregN);
+
+    HANDLE hLsa = NULL, hLsa2 = NULL;
+    ULONG secMode = 0xdeadbeef;
+    CHECK(pLsaConn(NULL) == (NTSTATUS)0xC000000D);
+    CHECK(pLsaConn(&hLsa) == 0 && hLsa != NULL);
+    static char procNameBuf[] = "TitaniaTestLogon";
+    LSA_STRING procName = { (USHORT)strlen(procNameBuf), (USHORT)(strlen(procNameBuf) + 1), procNameBuf };
+    CHECK(pLsaReg(&procName, &hLsa2, &secMode) == 0 && hLsa2 != NULL && secMode == 0 && hLsa2 != hLsa);
+
+    static const char *const pkgs[] = {
+        "Negotiate", "NTLM", "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0", "Kerberos", "Schannel", "WDigest", "CloudAP"
+    };
+    ULONG pkgIds[7] = { 0 };
+    for (int i = 0; i < 7; i++) {
+        LSA_STRING ps = { (USHORT)strlen(pkgs[i]), (USHORT)(strlen(pkgs[i]) + 1), (PCHAR)pkgs[i] };
+        CHECK(pLsaLookup(hLsa, &ps, &pkgIds[i]) == 0 && pkgIds[i] != 0);
+    }
+    CHECK(pkgIds[1] == pkgIds[2]);   /* NTLM == MICROSOFT_AUTHENTICATION_PACKAGE_V1_0 */
+    {
+        static char badPkg[] = "NoSuchPackage414";
+        LSA_STRING ps = { (USHORT)strlen(badPkg), (USHORT)(strlen(badPkg) + 1), badPkg };
+        ULONG badId = 0;
+        CHECK(pLsaLookup(hLsa, &ps, &badId) == (NTSTATUS)0xC00000FE /* STATUS_NO_SUCH_PACKAGE */);
+    }
+
+    /* LsaCallAuthenticationPackage: Negotiate caller name, MSV1_0 challenge & enum users, Kerberos empty cache + KDC unsupported */
+    {
+        ULONG msg = 1; /* NegGetCallerName */
+        void *rb = NULL; ULONG rl = 0; NTSTATUS pst = -1;
+        CHECK(pLsaCall(hLsa, pkgIds[0], &msg, sizeof msg, &rb, &rl, &pst) == 0 && pst == 0 && rb != NULL && rl >= sizeof(ULONG) + sizeof(void *));
+        if (rb) {
+            struct { ULONG MessageType; WCHAR *CallerName; } *r = rb;
+            CHECK(r->MessageType == 1 && r->CallerName && wcschr(r->CallerName, L'\\') != NULL);
+            CHECK(pLsaFree(rb) == 0);
+        }
+        msg = 0; /* MsV1_0Lm20ChallengeRequest */
+        rb = NULL; rl = 0; pst = -1;
+        CHECK(pLsaCall(hLsa, pkgIds[1], &msg, sizeof msg, &rb, &rl, &pst) == 0 && pst == 0 && rb != NULL && rl == 12);
+        if (rb) CHECK(pLsaFree(rb) == 0);
+
+        msg = 1; /* KerbQueryTicketCacheMessage */
+        rb = NULL; rl = 0; pst = -1;
+        CHECK(pLsaCall(hLsa, pkgIds[3], &msg, sizeof msg, &rb, &rl, &pst) == 0 && pst == 0 && rb != NULL && rl >= 8);
+        if (rb) {
+            ULONG *u = (ULONG *)rb;
+            CHECK(u[0] == 1 && u[1] == 0);
+            CHECK(pLsaFree(rb) == 0);
+        }
+        msg = 4; /* KerbRetrieveTicketMessage -> STATUS_NOT_SUPPORTED */
+        rb = NULL; rl = 0; pst = 0;
+        CHECK(pLsaCall(hLsa, pkgIds[3], &msg, sizeof msg, &rb, &rl, &pst) == (NTSTATUS)0xC00000BB && pst == (NTSTATUS)0xC00000BB && rb == NULL);
+    }
+
+    /* LsaEnumerateLogonSessions + LsaGetLogonSessionData */
+    {
+        ULONG nSess = 0; PLUID luids = NULL;
+        CHECK(pLsaEnum(&nSess, &luids) == 0 && nSess >= 1 && luids != NULL);
+        if (luids && nSess >= 1) {
+            /* Cross-check LUID with current process TokenStatistics.AuthenticationId */
+            HANDLE hTok = NULL;
+            TOKEN_STATISTICS stats = { 0 }; DWORD stLen = 0;
+            BYTE tokUserBuf[256] = { 0 }; DWORD tuLen = 0;
+            PSID mySid = NULL;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+                CHECK(GetTokenInformation(hTok, TokenStatistics, &stats, sizeof stats, &stLen));
+                if (GetTokenInformation(hTok, TokenUser, tokUserBuf, sizeof tokUserBuf, &tuLen))
+                    mySid = ((TOKEN_USER *)tokUserBuf)->User.Sid;
+                CloseHandle(hTok);
+            }
+            CHECK(luids[0].LowPart == stats.AuthenticationId.LowPart && luids[0].HighPart == stats.AuthenticationId.HighPart);
+
+            PSECURITY_LOGON_SESSION_DATA sdata = NULL;
+            CHECK(pLsaData(&luids[0], &sdata) == 0 && sdata != NULL);
+            if (sdata) {
+                CHECK(sdata->Size == sizeof(SECURITY_LOGON_SESSION_DATA));
+                CHECK(sdata->LogonId.LowPart == luids[0].LowPart && sdata->LogonId.HighPart == luids[0].HighPart);
+                CHECK(sdata->UserName.Length > 0 && sdata->UserName.Buffer != NULL);
+                CHECK(sdata->LogonDomain.Length > 0 && sdata->LogonDomain.Buffer != NULL);
+                CHECK(sdata->AuthenticationPackage.Length > 0 && !wcscmp(sdata->AuthenticationPackage.Buffer, L"NTLM"));
+                CHECK(sdata->LogonType == Interactive);
+                CHECK(sdata->Session == 1);
+                CHECK(sdata->Sid != NULL && IsValidSid(sdata->Sid));
+                if (mySid) CHECK(EqualSid(sdata->Sid, mySid));
+                CHECK(sdata->LogonTime.QuadPart > 116444736000000000LL);
+                CHECK(pLsaFree(sdata) == 0);
+            }
+            LUID badLuid = { 0xdeadbeef, 0x1234 };
+            sdata = (PSECURITY_LOGON_SESSION_DATA)(ULONG_PTR)1;
+            CHECK(pLsaData(&badLuid, &sdata) == (NTSTATUS)0xC000005F && sdata == NULL);
+            CHECK(pLsaFree(luids) == 0);
+        }
+    }
+
+    /* LsaRegisterPolicyChangeNotification / LsaUnregisterPolicyChangeNotification */
+    {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE mx = CreateMutexW(NULL, FALSE, NULL);
+        CHECK(ev && mx);
+        CHECK(pLsaRegN(PolicyNotifyAuditEventsInformation, ev) == 0);
+        CHECK(pLsaUnregN(PolicyNotifyAuditEventsInformation, ev) == 0);
+        CHECK(pLsaUnregN(PolicyNotifyAuditEventsInformation, ev) == (NTSTATUS)0xC000000D);
+        CHECK(pLsaRegN((POLICY_NOTIFICATION_INFORMATION_CLASS)0, ev) == (NTSTATUS)0xC000000D);
+        CHECK(pLsaRegN(PolicyNotifyAuditEventsInformation, NULL) == (NTSTATUS)0xC0000008);
+        CHECK(pLsaRegN(PolicyNotifyAuditEventsInformation, mx) == (NTSTATUS)0xC0000024);
+        CloseHandle(ev);
+        CloseHandle(mx);
+    }
+
+    CHECK(pLsaDereg(hLsa) == 0);
+    CHECK(pLsaDereg(hLsa) == (NTSTATUS)0xC0000008);   /* double close rejected */
+    CHECK(pLsaDereg(hLsa2) == 0);
+
+    /* 3. SSPI Auth Identity encode / decode / marshal / unmarshal / CredWrite / zero / free */
+    {
+        typedef LONG (WINAPI *enc_str_t)(LPCWSTR, LPCWSTR, LPCWSTR, void **);
+        typedef LONG (WINAPI *enc_id_t)(void *, LPCWSTR *, LPCWSTR *, LPCWSTR *);
+        typedef void (WINAPI *void_p_t)(void *);
+        typedef LONG (WINAPI *marshal_t)(void *, ULONG *, char **);
+        typedef LONG (WINAPI *unmarshal_t)(ULONG, char *, void **);
+        typedef LONG (WINAPI *prep_cw_t)(void *, LPCWSTR, ULONG *, LPCWSTR *, LPCWSTR *, BYTE **, ULONG *);
+
+        enc_str_t   pEncStr   = (enc_str_t)(void *)GetProcAddress(hSspi, "SspiEncodeStringsAsAuthIdentity");
+        enc_id_t    pEncId    = (enc_id_t)(void *)GetProcAddress(hSspi, "SspiEncodeAuthIdentityAsStrings");
+        void_p_t    pZeroId   = (void_p_t)(void *)GetProcAddress(hSspi, "SspiZeroAuthIdentity");
+        void_p_t    pFreeId   = (void_p_t)(void *)GetProcAddress(hSspi, "SspiFreeAuthIdentity");
+        void_p_t    pLocalFr  = (void_p_t)(void *)GetProcAddress(hSspi, "SspiLocalFree");
+        marshal_t   pMarshal  = (marshal_t)(void *)GetProcAddress(hSspi, "SspiMarshalAuthIdentity");
+        unmarshal_t pUnmarshal = (unmarshal_t)(void *)GetProcAddress(hSspi, "SspiUnmarshalAuthIdentity");
+        prep_cw_t   pPrepCW   = (prep_cw_t)(void *)GetProcAddress(hSspi, "SspiPrepareForCredWrite");
+        CHECK(pEncStr && pEncId && pZeroId && pFreeId && pLocalFr && pMarshal && pUnmarshal && pPrepCW);
+        if (pEncStr && pEncId && pZeroId && pFreeId && pLocalFr && pMarshal && pUnmarshal && pPrepCW) {
+            void *id = NULL;
+            CHECK(pEncStr(NULL, NULL, NULL, &id) != 0 && id == NULL);
+            CHECK(pEncStr(L"alice", L"CORP", L"S3cr3t!", &id) == 0 && id != NULL);
+
+            LPCWSTR u = NULL, d = NULL, p = NULL;
+            CHECK(pEncId(id, &u, &d, &p) == 0 && u && d && p);
+            CHECK(!wcscmp(u, L"alice") && !wcscmp(d, L"CORP") && !wcscmp(p, L"S3cr3t!"));
+            pLocalFr((void *)u); pLocalFr((void *)d); pLocalFr((void *)p);
+
+            /* Marshal -> Unmarshal round-trip */
+            ULONG mlen = 0; char *mbytes = NULL;
+            CHECK(pMarshal(id, &mlen, &mbytes) == 0 && mlen >= 48 && mbytes != NULL);
+            void *id2 = NULL;
+            CHECK(pUnmarshal(mlen, mbytes, &id2) == 0 && id2 != NULL);
+            u = d = p = NULL;
+            CHECK(pEncId(id2, &u, &d, &p) == 0 && !wcscmp(u, L"alice") && !wcscmp(d, L"CORP") && !wcscmp(p, L"S3cr3t!"));
+            pLocalFr((void *)u); pLocalFr((void *)d); pLocalFr((void *)p);
+
+            /* Unmarshal rejects truncated / corrupted buffers */
+            void *badId = (void *)(ULONG_PTR)1;
+            CHECK(pUnmarshal(16, mbytes, &badId) != 0 && badId == NULL);
+            mbytes[0] ^= 0xFF; /* corrupt Version */
+            CHECK(pUnmarshal(mlen, mbytes, &badId) != 0 && badId == NULL);
+            pLocalFr(mbytes);
+
+            /* SspiPrepareForCredWrite */
+            ULONG ctype = 0, bsz = 0;
+            LPCWSTR ctgt = NULL, cusr = NULL; BYTE *cblob = NULL;
+            CHECK(pPrepCW(id2, L"server.corp", &ctype, &ctgt, &cusr, &cblob, &bsz) == 0);
+            CHECK(ctype == 2 && ctgt && !wcscmp(ctgt, L"server.corp") && cusr && !wcscmp(cusr, L"CORP\\alice"));
+            CHECK(cblob && bsz == 7 * sizeof(WCHAR) && !memcmp(cblob, L"S3cr3t!", bsz));
+            pLocalFr((void *)ctgt); pLocalFr((void *)cusr); pLocalFr(cblob);
+
+            /* SspiZeroAuthIdentity actually zeroes sensitive strings in memory */
+            pZeroId(id);
+            u = d = p = (LPCWSTR)(ULONG_PTR)1;
+            CHECK(pEncId(id, &u, &d, &p) == 0 && u == NULL && d == NULL && p == NULL);
+            pFreeId(id);
+            pFreeId(id2);
+        }
+    }
+
+    /* 4. CompleteAuthToken, MakeSignature/VerifySignature, Export/ImportSecurityContext, Token/Impersonate, Seal/Unseal */
+    {
+        typedef struct { ULONG cbBuffer, BufferType; void *pvBuffer; } SB;
+        typedef struct { ULONG ulVersion, cBuffers; SB *pBuffers; } SBD;
+        typedef struct { ULONG_PTR dwLower, dwUpper; } SH;
+        typedef LONG (WINAPI *acq_a_t)(const char *, const char *, ULONG, void *, void *, void *, void *, SH *, LARGE_INTEGER *);
+        typedef LONG (WINAPI *isc_a_t)(SH *, SH *, const char *, ULONG, ULONG, ULONG, SBD *, ULONG, SH *, SBD *, ULONG *, LARGE_INTEGER *);
+        typedef LONG (WINAPI *del_t)(SH *);
+        typedef LONG (WINAPI *free_buf_t)(void *);
+        typedef LONG (WINAPI *cat_t)(SH *, SBD *);
+        typedef LONG (WINAPI *msig_t)(SH *, ULONG, SBD *, ULONG);
+        typedef LONG (WINAPI *vsig_t)(SH *, SBD *, ULONG, ULONG *);
+        typedef LONG (WINAPI *exp_t)(SH *, ULONG, SB *, void **);
+        typedef LONG (WINAPI *imp_a_t)(const char *, SB *, void *, SH *);
+        typedef LONG (WINAPI *imp_w_t)(const WCHAR *, SB *, void *, SH *);
+        typedef LONG (WINAPI *qtok_t)(SH *, HANDLE *);
+        typedef LONG (WINAPI *ctx1_t)(SH *);
+        typedef LONG (WINAPI *addc_a_t)(SH *, const char *, const char *, ULONG, void *, void *, void *, LARGE_INTEGER *);
+        typedef LONG (WINAPI *sca_a_t)(SH *, ULONG, void *, ULONG);
+        typedef BOOL (WINAPI *empty_w_t)(const WCHAR *, DWORD);
+
+        acq_a_t   pAcq   = (acq_a_t)(void *)GetProcAddress(hSec, "AcquireCredentialsHandleA");
+        isc_a_t   pIsc   = (isc_a_t)(void *)GetProcAddress(hSec, "InitializeSecurityContextA");
+        del_t     pDelC  = (del_t)(void *)GetProcAddress(hSec, "DeleteSecurityContext");
+        del_t     pFreeC = (del_t)(void *)GetProcAddress(hSec, "FreeCredentialsHandle");
+        free_buf_t pFreeB = (free_buf_t)(void *)GetProcAddress(hSec, "FreeContextBuffer");
+        cat_t     pCat   = (cat_t)(void *)GetProcAddress(hSec, "CompleteAuthToken");
+        msig_t    pMSig  = (msig_t)(void *)GetProcAddress(hSec, "MakeSignature");
+        vsig_t    pVSig  = (vsig_t)(void *)GetProcAddress(hSec, "VerifySignature");
+        msig_t    pSeal  = (msig_t)(void *)GetProcAddress(hSec, "SealMessage");
+        vsig_t    pUnseal = (vsig_t)(void *)GetProcAddress(hSec, "UnsealMessage");
+        exp_t     pExp   = (exp_t)(void *)GetProcAddress(hSec, "ExportSecurityContext");
+        imp_a_t   pImpA  = (imp_a_t)(void *)GetProcAddress(hSec, "ImportSecurityContextA");
+        imp_w_t   pImpW  = (imp_w_t)(void *)GetProcAddress(hSec, "ImportSecurityContextW");
+        qtok_t    pQTok  = (qtok_t)(void *)GetProcAddress(hSec, "QuerySecurityContextToken");
+        ctx1_t    pImpCtx = (ctx1_t)(void *)GetProcAddress(hSec, "ImpersonateSecurityContext");
+        ctx1_t    pRevCtx = (ctx1_t)(void *)GetProcAddress(hSec, "RevertSecurityContext");
+        addc_a_t  pAddCA = (addc_a_t)(void *)GetProcAddress(hSec, "AddCredentialsA");
+        sca_a_t   pSetA  = (sca_a_t)(void *)GetProcAddress(hSec, "SetContextAttributesA");
+        empty_w_t pEmptyW = (empty_w_t)(void *)GetProcAddress(hSch, "SslEmptyCacheW");
+
+        SH cred = { 0, 0 }, ctx = { 0, 0 }, bad = { 0, 0 };
+        CHECK(pAcq(NULL, "Schannel", 2 /* OUTBOUND */, NULL, NULL, NULL, NULL, &cred, NULL) == 0);
+        CHECK(pAddCA(&cred, NULL, "Schannel", 2, NULL, NULL, NULL, NULL) == 0);
+        CHECK(pAddCA(&cred, NULL, "NoSuchPkg", 2, NULL, NULL, NULL, NULL) == (LONG)0x80090305);
+
+        SB ob = { 0, 2 /* TOKEN */, NULL };
+        SBD od = { 0, 1, &ob };
+        ULONG attr = 0;
+        CHECK(pIsc(&cred, NULL, "example.com", 0x100 /* ALLOCATE_MEMORY */, 0, 0, NULL, 0, &ctx, &od, &attr, NULL) == 0x00090312);
+        if (ob.pvBuffer) pFreeB(ob.pvBuffer);
+
+        /* CompleteAuthToken validates handle and descriptor */
+        CHECK(pCat(&bad, &od) == (LONG)0x80090301);
+        CHECK(pCat(&ctx, NULL) == (LONG)0x80090308);
+        SB cb = { 0, 2, NULL }; SBD cd = { 0, 1, &cb };
+        CHECK(pCat(&ctx, &cd) == 0);
+        CHECK(pSetA(&ctx, 0, NULL, 0) == 0);
+        CHECK(pSetA(&bad, 0, NULL, 0) == (LONG)0x80090301);
+
+        /* MakeSignature / VerifySignature */
+        char msg[] = "Hello signed SSPI payload";
+        BYTE sig[64] = { 0 };
+        SB sb[2] = { { (ULONG)strlen(msg), 1 /* DATA */, msg }, { sizeof sig, 2 /* TOKEN */, sig } };
+        SBD sd = { 0, 2, sb };
+        CHECK(pMSig(&ctx, 7, &sd, 42) == 0 && sb[1].cbBuffer == 36);
+        ULONG gotQop = 0;
+        CHECK(pVSig(&ctx, &sd, 42, &gotQop) == 0 && gotQop == 7);
+        /* Wrong seq -> SEC_E_MESSAGE_ALTERED */
+        CHECK(pVSig(&ctx, &sd, 43, &gotQop) == (LONG)0x8009030F);
+        /* Tampered data -> SEC_E_MESSAGE_ALTERED */
+        msg[0] ^= 1;
+        CHECK(pVSig(&ctx, &sd, 42, &gotQop) == (LONG)0x8009030F);
+        msg[0] ^= 1;
+        CHECK(pVSig(&ctx, &sd, 42, &gotQop) == 0);
+        /* Buffer too small */
+        sb[1].cbBuffer = 16;
+        CHECK(pMSig(&ctx, 0, &sd, 1) == (LONG)0x80090321);
+        /* SealMessage / UnsealMessage reject invalid handles */
+        CHECK(pSeal(&bad, 0, &sd, 0) == (LONG)0x80090301);
+        CHECK(pUnseal(&bad, &sd, 0, NULL) == (LONG)0x80090301);
+
+        /* ExportSecurityContext -> ImportSecurityContext preserves signing key */
+        SB packed = { 0, 0, NULL };
+        CHECK(pExp(&ctx, 0, &packed, NULL) == 0 && packed.pvBuffer != NULL && packed.cbBuffer > 32);
+        SH ctx2 = { 0, 0 };
+        CHECK(pImpA("Schannel", &packed, NULL, &ctx2) == 0);
+        sb[1].cbBuffer = 36;
+        gotQop = 0;
+        CHECK(pVSig(&ctx2, &sd, 42, &gotQop) == 0 && gotQop == 7);
+        SH ctx3 = { 0, 0 };
+        CHECK(pImpW(L"Schannel", &packed, NULL, &ctx3) == 0);
+        CHECK(pDelC(&ctx3) == 0);
+        CHECK(pDelC(&ctx2) == 0);
+        pFreeB(packed.pvBuffer);
+
+        /* QuerySecurityContextToken, ImpersonateSecurityContext, RevertSecurityContext */
+        HANDLE ctok = NULL;
+        CHECK(pQTok(&ctx, &ctok) == 0 && ctok != NULL);
+        if (ctok) CloseHandle(ctok);
+        CHECK(pImpCtx(&ctx) == 0);
+        CHECK(pRevCtx(&ctx) == 0);
+        CHECK(pEmptyW(L"example.com", 0) && pEmptyW(NULL, 0));
+
+        CHECK(pDelC(&ctx) == 0);
+        CHECK(pFreeC(&cred) == 0);
+    }
+
+    /* 5. GetComputerObjectNameA/W & TranslateNameA/W */
+    {
+        typedef BOOLEAN (WINAPI *gcon_w_t)(int, LPWSTR, PULONG);
+        typedef BOOLEAN (WINAPI *gcon_a_t)(int, LPSTR, PULONG);
+        typedef BOOLEAN (WINAPI *tn_w_t)(LPCWSTR, int, int, LPWSTR, PULONG);
+        typedef BOOLEAN (WINAPI *tn_a_t)(LPCSTR, int, int, LPSTR, PULONG);
+        gcon_w_t pGconW = (gcon_w_t)(void *)GetProcAddress(hSec, "GetComputerObjectNameW");
+        gcon_a_t pGconA = (gcon_a_t)(void *)GetProcAddress(hSec, "GetComputerObjectNameA");
+        tn_w_t   pTnW   = (tn_w_t)(void *)GetProcAddress(hSec, "TranslateNameW");
+        tn_a_t   pTnA   = (tn_a_t)(void *)GetProcAddress(hSec, "TranslateNameA");
+        CHECK(pGconW && pGconA && pTnW && pTnA);
+        if (pGconW && pGconA && pTnW && pTnA) {
+            WCHAR wb[128] = { 0 }; ULONG sz = 0;
+            CHECK(!pGconW(2 /* NameSamCompatible */, NULL, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz > 3);
+            sz = 128;
+            CHECK(pGconW(2, wb, &sz) && wcschr(wb, L'\\') != NULL && wb[wcslen(wb) - 1] == L'$');
+            char ab[128] = { 0 }; sz = 128;
+            CHECK(pGconA(3 /* NameDisplay */, ab, &sz) && ab[0] != 0);
+            CHECK(!pGconW(0 /* NameUnknown */, wb, &sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+            sz = 128;
+            CHECK(pTnW(L"CORP\\alice", 2 /* Sam */, 8 /* UPN */, wb, &sz) && !wcscmp(wb, L"alice@CORP"));
+            sz = 128;
+            CHECK(pTnA("alice@CORP", 8 /* UPN */, 2 /* Sam */, ab, &sz) && !strcmp(ab, "CORP\\alice"));
+            sz = 128;
+            CHECK(pTnW(L"CORP\\alice", 2, 1 /* DN */, wb, &sz) && !wcscmp(wb, L"CN=alice,CN=Users,DC=CORP"));
+            sz = 2;
+            CHECK(!pTnA("CORP\\alice", 2, 8, ab, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz == 11);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--sandboxchild")) return sandbox_child();
@@ -5126,6 +5492,7 @@ int main(int argc, char **argv)
         FreeSid(test_sid);
     }
     test_imagehlp_integrity();
+    test_secur32_lsa_sspi();
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

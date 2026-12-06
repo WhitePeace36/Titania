@@ -21,10 +21,14 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                                 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <list>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <string.h>
 #include <string>
 #include <time.h>
 #include <unordered_map>
@@ -84,6 +88,7 @@ struct sch_ctx {
     bool done = false, manual = false, no_reconnect = false, shutdown = false, closed = false, tried_resume = false;
     bool pending_out = false;
     bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
+    bool impersonating = false;
     int min_ver = 0, max_ver = 0;
     STACK_OF(X509) *resume_chain = nullptr;   /* the cached session's server chain, for a resumed handshake */
     SSL_SESSION *pending_sess = nullptr;      /* manual validation: a new session held back until accepted */
@@ -91,6 +96,7 @@ struct sch_ctx {
     SECURITY_STATUS pending_st = SEC_E_OK;
     size_t pending_extra = 0;
     std::string target;
+    uint8_t sign_key[32] = {};
 };
 
 /* Process-wide SSL_CTX cache (keyed by (min_ver, max_ver)) sharing one initialized X509_STORE
@@ -240,6 +246,34 @@ static void sess_cache_evict(const std::string &target, int min_ver, int max_ver
     sess_map.erase(it);
 }
 
+static void sess_cache_clear(const std::string &target)
+{
+    tt::ScopedLock l(sess_cache_lock);
+    if (target.empty()) {
+        for (auto &e : sess_lru) {
+            SSL_SESSION_free(e.sess);
+            free_chain(e.chain);
+        }
+        sess_lru.clear();
+        sess_map.clear();
+        return;
+    }
+    std::string prefix;
+    prefix.reserve(target.size() + 1);
+    for (unsigned char ch : target) prefix.push_back((char)tolower(ch));
+    prefix.push_back('|');
+    for (auto it = sess_lru.begin(); it != sess_lru.end(); ) {
+        if (it->key.size() >= prefix.size() && !memcmp(it->key.data(), prefix.data(), prefix.size())) {
+            SSL_SESSION_free(it->sess);
+            free_chain(it->chain);
+            sess_map.erase(it->key);
+            it = sess_lru.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
 {
     if (!ok) return 0;
@@ -326,8 +360,8 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_g
     if (out_eff_gen) *out_eff_gen = ret_eff;
     return ret;
 }
-sch_cred *get_cred(SecHandle *h) { return h && h->dwUpper == CRED_MAGIC ? (sch_cred *)h->dwLower : nullptr; }
-sch_ctx *get_ctx(SecHandle *h) { return h && h->dwUpper == CTX_MAGIC ? (sch_ctx *)h->dwLower : nullptr; }
+sch_cred *get_cred(SecHandle *h) { return h && tt_mem_readable(h, sizeof(SecHandle)) && h->dwUpper == CRED_MAGIC ? (sch_cred *)h->dwLower : nullptr; }
+sch_ctx *get_ctx(SecHandle *h) { return h && tt_mem_readable(h, sizeof(SecHandle)) && h->dwUpper == CTX_MAGIC ? (sch_ctx *)h->dwLower : nullptr; }
 ULONG btype(const SecBuffer &b) { return b.BufferType & 0x0FFFFFFF; }
 SecBuffer *find(SecBufferDesc *d, ULONG type) { if (d && d->pBuffers) for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == type) return &d->pBuffers[i]; return nullptr; }
 bool is_schannel(const std::string &n)
@@ -436,6 +470,10 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         c->min_ver = cr->min_ver; c->max_ver = cr->max_ver;
         c->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
         c->no_reconnect = cr->no_reconnect;
+        if (RAND_bytes(c->sign_key, sizeof c->sign_key) != 1) {
+            uint64_t seed = (uint64_t)(uintptr_t)c ^ ((uint64_t)time(nullptr) << 17);
+            for (size_t i = 0; i < sizeof c->sign_key; i++) c->sign_key[i] = (uint8_t)((seed >> ((i & 7) * 8)) ^ (i * 0x5Au));
+        }
         if (cr->raw_gen == tt_tls_trust_generation()) {
             c->trust_gen = cr->eff_gen;
             c->ssl = SSL_new(cr->ssl_ctx);
@@ -506,7 +544,14 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         } else {
             ERR_clear_error();
             int r = SSL_do_handshake(c->ssl);
-            if (r == 1) { st = SEC_E_OK; c->done = true; }
+            if (r == 1) {
+                st = SEC_E_OK;
+                c->done = true;
+                uint8_t exported[32] = {};
+                if (SSL_export_keying_material(c->ssl, exported, sizeof exported, "EXPORTER-titania-sspi-sig", 25, nullptr, 0, 0) == 1)
+                    memcpy(c->sign_key, exported, sizeof c->sign_key);
+                explicit_bzero(exported, sizeof exported);
+            }
             else {
                 int e = SSL_get_error(c->ssl, r);
                 if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
@@ -828,6 +873,7 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
 {
     sch_ctx *c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
+    if (!tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
     if (ssl_ex_idx >= 0) SSL_set_ex_data(c->ssl, ssl_ex_idx, nullptr);
     /* Programs often close the socket without a close_notify (ApplyControlToken(SCHANNEL_SHUTDOWN)), and
      * Schannel still resumes the session (TLS 1.1+ allows it, RFC 4346 F.1.4). OpenSSL's SSL_free would mark
@@ -837,7 +883,9 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
     free_chain(c->resume_chain);
     if (c->pending_sess) SSL_SESSION_free(c->pending_sess);   /* never accepted: never cached */
     free_chain(c->pending_chain);
+    explicit_bzero(c->sign_key, sizeof c->sign_key);
     h->dwUpper = 0;
+    h->dwLower = 0;
     delete c;
     return SEC_E_OK;
 }
@@ -845,9 +893,12 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
 {
     sch_ctx *c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
+    if (!in || !tt_mem_readable(in, sizeof(SecBufferDesc))) return SEC_E_UNSUPPORTED_FUNCTION;
+    if (in->cBuffers > 64 || (in->cBuffers && (!in->pBuffers || !tt_mem_readable(in->pBuffers, (size_t)in->cBuffers * sizeof(SecBuffer)))))
+        return SEC_E_UNSUPPORTED_FUNCTION;
     SecBuffer *t = find(in, SECBUFFER_TOKEN);
     DWORD tok = 0;
-    if (t && t->pvBuffer && t->cbBuffer >= 4) {
+    if (t && t->pvBuffer && t->cbBuffer >= 4 && tt_mem_readable(t->pvBuffer, 4)) {
         memcpy(&tok, t->pvBuffer, sizeof tok);
         if (tok == 1 /* SCHANNEL_SHUTDOWN */) { c->shutdown = true; return SEC_E_OK; }
     }
@@ -857,7 +908,17 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
 }
 static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG attr, void *buf) { SECURITY_STATUS st = query_attr(h, attr, buf, true); if (tt_debug > 1) TT_TRACE("Schannel: QueryContextAttributes(%#x) -> %#x\n", attr, (unsigned)st); return st; }
 static WINAPI SECURITY_STATUS tt_QueryContextAttributesA(SecHandle *h, ULONG attr, void *buf) { return query_attr(h, attr, buf, false); }
-static WINAPI SECURITY_STATUS tt_SetContextAttributesW(SecHandle *h, ULONG attr, void *buf, ULONG n) { (void)attr; (void)buf; (void)n; return get_ctx(h) ? SEC_E_OK : SEC_E_INVALID_HANDLE; }
+static WINAPI SECURITY_STATUS tt_SetContextAttributesW(SecHandle *h, ULONG attr, void *buf, ULONG n)
+{
+    (void)attr;
+    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
+    if (n && (!buf || !tt_mem_readable(buf, n))) return SEC_E_INVALID_PARAMETER;
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_SetContextAttributesA(SecHandle *h, ULONG attr, void *buf, ULONG n)
+{
+    return tt_SetContextAttributesW(h, attr, buf, n);
+}
 static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 {
     if (tt_debug < 2 || !d || !d->pBuffers) return;
@@ -865,14 +926,833 @@ static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
     for (ULONG i = 0; i < d->cBuffers && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(d->pBuffers[i]), d->pBuffers[i].cbBuffer);
     TT_TRACE("Schannel: %s ->%#x%s\n", what, (unsigned)st, b);
 }
-static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq) { (void)qop; (void)seq; SECURITY_STATUS st = encrypt(h, d); trace_bufs("EncryptMessage", d, st); return st; }
+static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
+{
+    (void)qop; (void)seq;
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
+    if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
+        return SEC_E_INVALID_TOKEN;
+    SECURITY_STATUS st = encrypt(h, d);
+    trace_bufs("EncryptMessage", d, st);
+    return st;
+}
 static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
 {
-    (void)seq; if (qop) *qop = 0;
+    (void)seq;
+    if (qop) {
+        if (!tt_mem_writable(qop, sizeof *qop)) return SEC_E_INVALID_PARAMETER;
+        *qop = 0;
+    }
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
+    if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
+        return SEC_E_INVALID_TOKEN;
     if (tt_debug > 1) trace_bufs("DecryptMessage in", d, 0);
-    SECURITY_STATUS st = decrypt(h, d); trace_bufs("DecryptMessage", d, st); return st;
+    SECURITY_STATUS st = decrypt(h, d);
+    trace_bufs("DecryptMessage", d, st);
+    return st;
 }
-static WINAPI SECURITY_STATUS tt_CompleteAuthToken(SecHandle *h, SecBufferDesc *d) { (void)h; (void)d; return SEC_E_OK; }
+static WINAPI SECURITY_STATUS tt_SealMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq) { return tt_EncryptMessage(h, qop, d, seq); }
+static WINAPI SECURITY_STATUS tt_UnsealMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop) { return tt_DecryptMessage(h, d, seq, qop); }
+
+static bool validate_buf_desc(SecBufferDesc *d)
+{
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return false;
+    if (d->ulVersion != 0 /* SECBUFFER_VERSION */ || d->cBuffers > 64) return false;
+    if (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))) return false;
+    for (ULONG i = 0; i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) return false;
+    }
+    return true;
+}
+
+static WINAPI SECURITY_STATUS tt_CompleteAuthToken(SecHandle *h, SecBufferDesc *d)
+{
+    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
+    if (!validate_buf_desc(d)) return SEC_E_INVALID_TOKEN;
+    return SEC_E_OK;
+}
+
+/* Real HMAC-SHA256 message signature bound to the context's TLS-exporter/session sign_key */
+namespace {
+constexpr ULONG SSPI_SIG_SIZE = 4 + 32; /* 4-byte LE fQOP + 32-byte HMAC-SHA256 */
+
+bool compute_sspi_mac(const uint8_t key[32], ULONG seq, ULONG qop, SecBufferDesc *d, uint8_t out_mac[32])
+{
+    std::vector<uint8_t> msg;
+    msg.reserve(64);
+    auto push_u32 = [&](uint32_t v) {
+        uint8_t le[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+        msg.insert(msg.end(), le, le + 4);
+    };
+    push_u32(seq);
+    push_u32(qop);
+    for (ULONG i = 0; i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA) continue;
+        if (b.BufferType & 0x80000000u /* SECBUFFER_READONLY */) continue;
+        if (b.cbBuffer > 64u * 1024u * 1024u) return false;
+        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) return false;
+        push_u32(b.cbBuffer);
+        if (b.cbBuffer) {
+            const uint8_t *p = (const uint8_t *)b.pvBuffer;
+            msg.insert(msg.end(), p, p + b.cbBuffer);
+        }
+    }
+    unsigned int mlen = 0;
+    if (!HMAC(EVP_sha256(), key, 32, msg.data(), msg.size(), out_mac, &mlen) || mlen != 32)
+        return false;
+    return true;
+}
+} // namespace
+
+static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBufferDesc *d, ULONG seq)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
+    if (d->ulVersion != 0 || d->cBuffers == 0 || d->cBuffers > 64 ||
+        !d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))
+        return SEC_E_INVALID_TOKEN;
+    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
+    if (!tok || !tok->pvBuffer) return SEC_E_INVALID_TOKEN;
+    if (tok->cbBuffer < SSPI_SIG_SIZE) return SEC_E_BUFFER_TOO_SMALL;
+    if (!tt_mem_writable(tok->pvBuffer, SSPI_SIG_SIZE)) return SEC_E_INVALID_TOKEN;
+    uint8_t mac[32] = {};
+    if (!compute_sspi_mac(c->sign_key, seq, fQOP, d, mac)) return SEC_E_INVALID_TOKEN;
+    uint8_t *dst = (uint8_t *)tok->pvBuffer;
+    dst[0] = (uint8_t)fQOP;
+    dst[1] = (uint8_t)(fQOP >> 8);
+    dst[2] = (uint8_t)(fQOP >> 16);
+    dst[3] = (uint8_t)(fQOP >> 24);
+    memcpy(dst + 4, mac, 32);
+    tok->cbBuffer = SSPI_SIG_SIZE;
+    return SEC_E_OK;
+}
+
+static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *pfQOP)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    if (pfQOP && !tt_mem_writable(pfQOP, sizeof *pfQOP)) return SEC_E_INVALID_PARAMETER;
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
+    if (d->ulVersion != 0 || d->cBuffers == 0 || d->cBuffers > 64 ||
+        !d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))
+        return SEC_E_INVALID_TOKEN;
+    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
+    if (!tok || !tok->pvBuffer) return SEC_E_INVALID_TOKEN;
+    if (tok->cbBuffer != SSPI_SIG_SIZE) return SEC_E_MESSAGE_ALTERED;
+    if (!tt_mem_readable(tok->pvBuffer, SSPI_SIG_SIZE)) return SEC_E_INVALID_TOKEN;
+    const uint8_t *src = (const uint8_t *)tok->pvBuffer;
+    ULONG qop = (ULONG)src[0] | ((ULONG)src[1] << 8) | ((ULONG)src[2] << 16) | ((ULONG)src[3] << 24);
+    uint8_t mac[32] = {};
+    if (!compute_sspi_mac(c->sign_key, seq, qop, d, mac)) return SEC_E_INVALID_TOKEN;
+    if (CRYPTO_memcmp(mac, src + 4, 32) != 0) return SEC_E_MESSAGE_ALTERED;
+    if (pfQOP) *pfQOP = qop;
+    return SEC_E_OK;
+}
+
+/* Context token & thread impersonation */
+static HANDLE dup_current_imp_token()
+{
+    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+    typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    opt_t opt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
+    dup_t dup = (dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx");
+    close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!opt || !dup || !closeh) return nullptr;
+    HANDLE ptok = nullptr, itok = nullptr;
+    if (!opt((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &ptok)) return nullptr;
+    BOOL ok = dup(ptok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 2 /* TokenImpersonation */, &itok);
+    closeh(ptok);
+    return ok ? itok : nullptr;
+}
+static WINAPI SECURITY_STATUS tt_QuerySecurityContextToken(SecHandle *h, HANDLE *phToken)
+{
+    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
+    if (!phToken || !tt_mem_writable(phToken, sizeof *phToken)) return SEC_E_INVALID_PARAMETER;
+    *phToken = nullptr;
+    HANDLE tok = dup_current_imp_token();
+    if (!tok) return SEC_E_INTERNAL_ERROR;
+    *phToken = tok;
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_ImpersonateSecurityContext(SecHandle *h)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    typedef BOOL (WINAPI *stt_t)(HANDLE *, HANDLE);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    stt_t stt = (stt_t)tt_builtin_lookup("advapi32", "SetThreadToken");
+    close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!stt || !closeh) return SEC_E_INTERNAL_ERROR;
+    HANDLE tok = dup_current_imp_token();
+    if (!tok) return SEC_E_INTERNAL_ERROR;
+    BOOL ok = stt(nullptr, tok);
+    closeh(tok);
+    if (!ok) return SEC_E_INTERNAL_ERROR;
+    c->impersonating = true;
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_RevertSecurityContext(SecHandle *h)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    typedef BOOL (WINAPI *rts_t)(void);
+    rts_t rts = (rts_t)tt_builtin_lookup("advapi32", "RevertToSelf");
+    if (!rts) return SEC_E_INTERNAL_ERROR;
+    rts();
+    c->impersonating = false;
+    return SEC_E_OK;
+}
+
+/* ExportSecurityContext / ImportSecurityContextA/W: versioned binary serialization */
+namespace {
+struct ExportedCtxHdr {
+    uint8_t magic[4];   /* "TTEX" */
+    uint32_t version;   /* 1 */
+    int32_t min_ver;
+    int32_t max_ver;
+    uint32_t flags;     /* bit 0: manual, bit 1: no_reconnect */
+    uint32_t target_len;
+    uint32_t sess_len;
+    uint8_t sign_key[32];
+};
+} // namespace
+
+static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlags, SecBuffer *pPackedContext, void **pToken)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    if (!pPackedContext || !tt_mem_writable(pPackedContext, sizeof(SecBuffer))) return SEC_E_INVALID_PARAMETER;
+    if (pToken) {
+        if (!tt_mem_writable(pToken, sizeof *pToken)) return SEC_E_INVALID_PARAMETER;
+        *pToken = nullptr;
+    }
+    if (fFlags & 0x4 /* SECPKG_CONTEXT_EXPORT_TO_KERNEL */) return SEC_E_UNSUPPORTED_FUNCTION;
+
+    std::vector<uint8_t> sess_der;
+    if (SSL_SESSION *s = SSL_get1_session(c->ssl)) {
+        int n = i2d_SSL_SESSION(s, nullptr);
+        if (n > 0 && n <= 65536) {
+            sess_der.resize((size_t)n);
+            unsigned char *p = sess_der.data();
+            if (i2d_SSL_SESSION(s, &p) != n) sess_der.clear();
+        }
+        SSL_SESSION_free(s);
+    }
+    if (c->target.size() > 4096) return SEC_E_INTERNAL_ERROR;
+    size_t total = sizeof(ExportedCtxHdr);
+    if (!tt::checked_add(total, c->target.size(), &total) || !tt::checked_add(total, sess_der.size(), &total))
+        return SEC_E_INSUFFICIENT_MEMORY;
+
+    uint8_t *blob = (uint8_t *)out_alloc(total);
+    if (!blob) return SEC_E_INSUFFICIENT_MEMORY;
+    ExportedCtxHdr hdr = {};
+    memcpy(hdr.magic, "TTEX", 4);
+    hdr.version = 1;
+    hdr.min_ver = c->min_ver;
+    hdr.max_ver = c->max_ver;
+    hdr.flags = (c->manual ? 1u : 0u) | (c->no_reconnect ? 2u : 0u);
+    hdr.target_len = (uint32_t)c->target.size();
+    hdr.sess_len = (uint32_t)sess_der.size();
+    memcpy(hdr.sign_key, c->sign_key, sizeof hdr.sign_key);
+    memcpy(blob, &hdr, sizeof hdr);
+    size_t off = sizeof hdr;
+    if (!c->target.empty()) { memcpy(blob + off, c->target.data(), c->target.size()); off += c->target.size(); }
+    if (!sess_der.empty()) { memcpy(blob + off, sess_der.data(), sess_der.size()); off += sess_der.size(); }
+    pPackedContext->pvBuffer = blob;
+    pPackedContext->cbBuffer = (ULONG)total;
+
+    if (fFlags & 0x2 /* SECPKG_CONTEXT_EXPORT_DELETE_OLD */)
+        tt_DeleteSecurityContext(h);
+    return SEC_E_OK;
+}
+
+static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pPackedContext, void *token, SecHandle *phContext)
+{
+    (void)token;
+    if (!is_schannel(pkg)) return SEC_E_SECPKG_NOT_FOUND;
+    if (!phContext || !tt_mem_writable(phContext, sizeof(SecHandle))) return SEC_E_INVALID_PARAMETER;
+    if (!pPackedContext || !tt_mem_readable(pPackedContext, sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
+    if (!pPackedContext->pvBuffer || pPackedContext->cbBuffer < sizeof(ExportedCtxHdr) ||
+        !tt_mem_readable(pPackedContext->pvBuffer, pPackedContext->cbBuffer))
+        return SEC_E_INVALID_TOKEN;
+
+    const uint8_t *blob = (const uint8_t *)pPackedContext->pvBuffer;
+    ExportedCtxHdr hdr = {};
+    memcpy(&hdr, blob, sizeof hdr);
+    if (memcmp(hdr.magic, "TTEX", 4) != 0 || hdr.version != 1) return SEC_E_INVALID_TOKEN;
+    if (hdr.target_len > 4096 || hdr.sess_len > 65536) return SEC_E_INVALID_TOKEN;
+    size_t need = sizeof(ExportedCtxHdr);
+    if (!tt::checked_add(need, (size_t)hdr.target_len, &need) || !tt::checked_add(need, (size_t)hdr.sess_len, &need) ||
+        need > pPackedContext->cbBuffer)
+        return SEC_E_INVALID_TOKEN;
+
+    unsigned eff_gen = 0;
+    SSL_CTX *sctx = get_shared_ssl_ctx(hdr.min_ver, hdr.max_ver, nullptr, &eff_gen);
+    if (!sctx) return SEC_E_INTERNAL_ERROR;
+    sch_ctx *c = new sch_ctx;
+    c->cred = nullptr;
+    c->min_ver = hdr.min_ver;
+    c->max_ver = hdr.max_ver;
+    c->manual = (hdr.flags & 1u) != 0;
+    c->no_reconnect = (hdr.flags & 2u) != 0;
+    c->trust_gen = eff_gen;
+    if (hdr.target_len) c->target.assign((const char *)(blob + sizeof hdr), hdr.target_len);
+    memcpy(c->sign_key, hdr.sign_key, sizeof c->sign_key);
+    c->ssl = SSL_new(sctx);
+    SSL_CTX_free(sctx);
+    c->rb = BIO_new(BIO_s_mem());
+    c->wb = BIO_new(BIO_s_mem());
+    if (!c->ssl || !c->rb || !c->wb) {
+        if (c->ssl) SSL_free(c->ssl);
+        BIO_free(c->rb); BIO_free(c->wb);
+        explicit_bzero(c->sign_key, sizeof c->sign_key);
+        delete c;
+        return SEC_E_INTERNAL_ERROR;
+    }
+    SSL_set_bio(c->ssl, c->rb, c->wb);
+    SSL_set_connect_state(c->ssl);
+    if (ssl_ex_idx >= 0) SSL_set_ex_data(c->ssl, ssl_ex_idx, c);
+    if (hdr.sess_len) {
+        const unsigned char *sp = blob + sizeof hdr + hdr.target_len;
+        SSL_SESSION *ss = d2i_SSL_SESSION(nullptr, &sp, (long)hdr.sess_len);
+        if (ss) {
+            SSL_set_session(c->ssl, ss);
+            SSL_SESSION_free(ss);
+        }
+    }
+    phContext->dwLower = (ULONG_PTR)c;
+    phContext->dwUpper = CTX_MAGIC;
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_ImportSecurityContextW(const WCHAR *pkg, SecBuffer *packed, void *tok, SecHandle *out)
+{
+    if (!pkg) return SEC_E_SECPKG_NOT_FOUND;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pkg, 256, &n)) return SEC_E_INVALID_PARAMETER;
+    std::u16string w((const char16_t *)pkg, n);
+    return import_context_impl(u8((const WCHAR *)w.c_str()), packed, tok, out);
+}
+static WINAPI SECURITY_STATUS tt_ImportSecurityContextA(const char *pkg, SecBuffer *packed, void *tok, SecHandle *out)
+{
+    if (!pkg) return SEC_E_SECPKG_NOT_FOUND;
+    size_t n = 0;
+    if (!tt_safe_strnlen(pkg, 1, 256, &n)) return SEC_E_INVALID_PARAMETER;
+    return import_context_impl(std::string(pkg, n), packed, tok, out);
+}
+
+static SECURITY_STATUS add_creds_impl(SecHandle *h, const std::string &pkg, bool has_pkg, ULONG use, void *auth, int64_t *expiry)
+{
+    sch_cred *c = get_cred(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    if (has_pkg && !pkg.empty() && !is_schannel(pkg)) return SEC_E_SECPKG_NOT_FOUND;
+    if (!(use & 3u /* INBOUND | OUTBOUND */)) return SEC_E_INVALID_PARAMETER;
+    if (!(use & 2u /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
+    if (auth && !tt_mem_readable(auth, sizeof(DWORD))) return SEC_E_INVALID_PARAMETER;
+    if (expiry) {
+        if (!tt_mem_writable(expiry, sizeof *expiry)) return SEC_E_INVALID_PARAMETER;
+        *expiry = 0x7FFFFFFFFFFFFFFFll;
+    }
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_AddCredentialsW(SecHandle *h, const WCHAR *principal, const WCHAR *pkg, ULONG use, void *auth, void *fn, void *arg, int64_t *expiry)
+{
+    (void)principal; (void)fn; (void)arg;
+    std::string p;
+    if (pkg) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(pkg, 256, &n)) return SEC_E_INVALID_PARAMETER;
+        std::u16string w((const char16_t *)pkg, n);
+        p = u8((const WCHAR *)w.c_str());
+    }
+    return add_creds_impl(h, p, pkg != nullptr, use, auth, expiry);
+}
+static WINAPI SECURITY_STATUS tt_AddCredentialsA(SecHandle *h, const char *principal, const char *pkg, ULONG use, void *auth, void *fn, void *arg, int64_t *expiry)
+{
+    (void)principal; (void)fn; (void)arg;
+    std::string p;
+    if (pkg) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(pkg, 1, 256, &n)) return SEC_E_INVALID_PARAMETER;
+        p.assign(pkg, n);
+    }
+    return add_creds_impl(h, p, pkg != nullptr, use, auth, expiry);
+}
+
+static WINAPI SECURITY_STATUS tt_AddSecurityPackageW(const WCHAR *name, void *opts)
+{
+    size_t n = 0;
+    if (!name || !tt_safe_wcsnlen(name, 256, &n) || n == 0) return SEC_E_INVALID_PARAMETER;
+    if (opts) {
+        if (!tt_mem_readable(opts, sizeof(DWORD))) return SEC_E_INVALID_PARAMETER;
+        DWORD sz = 0; memcpy(&sz, opts, sizeof sz);
+        if (sz < 16 + sizeof(void *)) return SEC_E_INVALID_PARAMETER;
+    }
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+static WINAPI SECURITY_STATUS tt_AddSecurityPackageA(const char *name, void *opts)
+{
+    size_t n = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 256, &n) || n == 0) return SEC_E_INVALID_PARAMETER;
+    if (opts) {
+        if (!tt_mem_readable(opts, sizeof(DWORD))) return SEC_E_INVALID_PARAMETER;
+        DWORD sz = 0; memcpy(&sz, opts, sizeof sz);
+        if (sz < 16 + sizeof(void *)) return SEC_E_INVALID_PARAMETER;
+    }
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+static WINAPI SECURITY_STATUS tt_DeleteSecurityPackageW(const WCHAR *name)
+{
+    size_t n = 0;
+    if (!name || !tt_safe_wcsnlen(name, 256, &n) || n == 0) return SEC_E_INVALID_PARAMETER;
+    std::u16string w((const char16_t *)name, n);
+    return is_schannel(u8((const WCHAR *)w.c_str())) ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_SECPKG_NOT_FOUND;
+}
+static WINAPI SECURITY_STATUS tt_DeleteSecurityPackageA(const char *name)
+{
+    size_t n = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 256, &n) || n == 0) return SEC_E_INVALID_PARAMETER;
+    return is_schannel(std::string(name, n)) ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_SECPKG_NOT_FOUND;
+}
+
+static WINAPI BOOL tt_SslEmptyCacheW(const WCHAR *target, DWORD flags)
+{
+    (void)flags;
+    if (!target) { sess_cache_clear(""); return TRUE; }
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(target, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::u16string w((const char16_t *)target, n);
+    sess_cache_clear(u8((const WCHAR *)w.c_str()));
+    return TRUE;
+}
+static WINAPI BOOL tt_SslEmptyCacheA(const char *target, DWORD flags)
+{
+    (void)flags;
+    if (!target) { sess_cache_clear(""); return TRUE; }
+    size_t n = 0;
+    if (!tt_safe_strnlen(target, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    sess_cache_clear(std::string(target, n));
+    return TRUE;
+}
+
+/* ---- SSPI Auth Identity APIs (SEC_WINNT_AUTH_IDENTITY_EX2 & legacy forms) ---- */
+namespace {
+constexpr ULONG SSPI_ID_VER_1           = 0x200;
+constexpr ULONG SSPI_ID_VER_2           = 0x201;
+constexpr ULONG SSPI_ID_ANSI            = 0x1;
+constexpr ULONG SSPI_ID_UNICODE         = 0x2;
+constexpr ULONG SSPI_ID_MARSHALLED      = 0x4;
+constexpr ULONG SSPI_ID_NULL_USER       = 0x20000;
+constexpr ULONG SSPI_ID_NULL_DOMAIN     = 0x40000;
+
+struct SspiAuthIdEx2 {
+    ULONG  Version;
+    USHORT cbHeaderLength;
+    ULONG  cbStructureLength;
+    ULONG  UserOffset;
+    USHORT UserLength;
+    ULONG  DomainOffset;
+    USHORT DomainLength;
+    ULONG  PackedCredentialsOffset;
+    USHORT PackedCredentialsLength;
+    ULONG  Flags;
+    ULONG  PackageListOffset;
+    USHORT PackageListLength;
+};
+static_assert(sizeof(SspiAuthIdEx2) == 48, "SEC_WINNT_AUTH_IDENTITY_EX2 ABI size");
+static_assert(offsetof(SspiAuthIdEx2, cbStructureLength) == 8, "cbStructureLength offset");
+static_assert(offsetof(SspiAuthIdEx2, Flags) == 36, "Flags offset");
+
+struct SspiAuthIdLegacy {
+    void *User;
+    ULONG UserLength;
+    void *Domain;
+    ULONG DomainLength;
+    void *Password;
+    ULONG PasswordLength;
+    ULONG Flags;
+};
+struct SspiAuthIdEx1 {
+    ULONG Version;
+    ULONG Length;
+    void *User;
+    ULONG UserLength;
+    void *Domain;
+    ULONG DomainLength;
+    void *Password;
+    ULONG PasswordLength;
+    ULONG Flags;
+    void *PackageList;
+    ULONG PackageListLength;
+};
+
+struct DecodedAuthId {
+    bool has_user = false, has_domain = false, has_packed = false;
+    std::u16string user, domain, packed;
+    ULONG flags = SSPI_ID_UNICODE;
+};
+
+bool validate_ex2_slice(const SspiAuthIdEx2 &h, ULONG off, USHORT len)
+{
+    if (off == 0) return len == 0;
+    if (off < h.cbHeaderLength) return false;
+    size_t end = 0;
+    if (!tt::checked_add((size_t)off, (size_t)len, &end)) return false;
+    return end <= h.cbStructureLength;
+}
+
+bool decode_legacy_field(const void *ptr, ULONG count, bool unicode, std::u16string &out)
+{
+    if (!ptr) return count == 0;
+    if (count > 32767) return false;
+    if (count == 0) { out.clear(); return true; }
+    size_t bytes = unicode ? (size_t)count * sizeof(WCHAR) : (size_t)count;
+    if (!tt_mem_readable(ptr, bytes)) return false;
+    if (unicode) {
+        out.assign((const char16_t *)ptr, count);
+    } else {
+        std::string s((const char *)ptr, count);
+        tt::U16 w(s.c_str());
+        out.assign((const char16_t *)w.c_str(), tt_wcslen(w.c_str()));
+    }
+    return true;
+}
+
+bool decode_auth_identity(const void *opaque, DecodedAuthId &out)
+{
+    if (!opaque || !tt_mem_readable(opaque, sizeof(ULONG))) return false;
+    ULONG ver = 0;
+    memcpy(&ver, opaque, sizeof ver);
+    if (ver == SSPI_ID_VER_2) {
+        if (!tt_mem_readable(opaque, sizeof(SspiAuthIdEx2))) return false;
+        SspiAuthIdEx2 h = {};
+        memcpy(&h, opaque, sizeof h);
+        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
+            return false;
+        if (!tt_mem_readable(opaque, h.cbStructureLength)) return false;
+        if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
+            !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
+            !validate_ex2_slice(h, h.PackedCredentialsOffset, h.PackedCredentialsLength) ||
+            !validate_ex2_slice(h, h.PackageListOffset, h.PackageListLength))
+            return false;
+        const uint8_t *base = (const uint8_t *)opaque;
+        bool uni = (h.Flags & SSPI_ID_ANSI) == 0;
+        auto read_slice = [&](ULONG off, USHORT len, bool null_flag, bool &has, std::u16string &dst) -> bool {
+            if (null_flag || off == 0) { has = false; dst.clear(); return true; }
+            has = true;
+            if (uni) {
+                if ((len & 1u) != 0) return false;
+                dst.assign((const char16_t *)(base + off), len / 2);
+            } else {
+                std::string s((const char *)(base + off), len);
+                tt::U16 w(s.c_str());
+                dst.assign((const char16_t *)w.c_str(), tt_wcslen(w.c_str()));
+            }
+            return true;
+        };
+        if (!read_slice(h.UserOffset, h.UserLength, (h.Flags & SSPI_ID_NULL_USER) != 0, out.has_user, out.user)) return false;
+        if (!read_slice(h.DomainOffset, h.DomainLength, (h.Flags & SSPI_ID_NULL_DOMAIN) != 0, out.has_domain, out.domain)) return false;
+        if (!read_slice(h.PackedCredentialsOffset, h.PackedCredentialsLength, false, out.has_packed, out.packed)) return false;
+        out.flags = h.Flags;
+        return true;
+    }
+    if (ver == SSPI_ID_VER_1) {
+        if (!tt_mem_readable(opaque, sizeof(SspiAuthIdEx1))) return false;
+        SspiAuthIdEx1 h = {};
+        memcpy(&h, opaque, sizeof h);
+        if (h.Length < sizeof(SspiAuthIdEx1)) return false;
+        bool uni = (h.Flags & SSPI_ID_UNICODE) != 0;
+        if (!uni && !(h.Flags & SSPI_ID_ANSI)) return false;
+        out.has_user = h.User != nullptr;
+        out.has_domain = h.Domain != nullptr;
+        out.has_packed = h.Password != nullptr;
+        out.flags = h.Flags;
+        return decode_legacy_field(h.User, h.UserLength, uni, out.user) &&
+               decode_legacy_field(h.Domain, h.DomainLength, uni, out.domain) &&
+               decode_legacy_field(h.Password, h.PasswordLength, uni, out.packed);
+    }
+    if (!tt_mem_readable(opaque, sizeof(SspiAuthIdLegacy))) return false;
+    SspiAuthIdLegacy h = {};
+    memcpy(&h, opaque, sizeof h);
+    bool uni = (h.Flags & SSPI_ID_UNICODE) != 0;
+    if (!uni && !(h.Flags & SSPI_ID_ANSI)) return false;
+    out.has_user = h.User != nullptr;
+    out.has_domain = h.Domain != nullptr;
+    out.has_packed = h.Password != nullptr;
+    out.flags = h.Flags;
+    return decode_legacy_field(h.User, h.UserLength, uni, out.user) &&
+           decode_legacy_field(h.Domain, h.DomainLength, uni, out.domain) &&
+           decode_legacy_field(h.Password, h.PasswordLength, uni, out.packed);
+}
+
+WCHAR *sspi_dup_u16(const std::u16string &s)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *p = (WCHAR *)tt_local_alloc(bytes, false);
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    return p;
+}
+
+SspiAuthIdEx2 *build_ex2(const DecodedAuthId &d, ULONG extra_flags)
+{
+    if (d.user.size() > 32766 || d.domain.size() > 32766 || d.packed.size() > 32766) return nullptr;
+    size_t total = sizeof(SspiAuthIdEx2);
+    size_t u_off = 0, d_off = 0, p_off = 0;
+    size_t u_bytes = d.user.size() * sizeof(WCHAR);
+    size_t d_bytes = d.domain.size() * sizeof(WCHAR);
+    size_t p_bytes = d.packed.size() * sizeof(WCHAR);
+    if (d.has_user) {
+        u_off = total;
+        if (!tt::checked_add(total, u_bytes + sizeof(WCHAR), &total)) return nullptr;
+    }
+    if (d.has_domain) {
+        d_off = total;
+        if (!tt::checked_add(total, d_bytes + sizeof(WCHAR), &total)) return nullptr;
+    }
+    if (d.has_packed) {
+        p_off = total;
+        if (!tt::checked_add(total, p_bytes + sizeof(WCHAR), &total)) return nullptr;
+    }
+    if (total > 0x7FFFFFFFu) return nullptr;
+    uint8_t *blk = (uint8_t *)tt_local_alloc(total, true);
+    if (!blk) return nullptr;
+    SspiAuthIdEx2 *h = (SspiAuthIdEx2 *)blk;
+    h->Version = SSPI_ID_VER_2;
+    h->cbHeaderLength = sizeof(SspiAuthIdEx2);
+    h->cbStructureLength = (ULONG)total;
+    h->Flags = SSPI_ID_UNICODE | extra_flags;
+    if (!d.has_user) h->Flags |= SSPI_ID_NULL_USER;
+    if (!d.has_domain) h->Flags |= SSPI_ID_NULL_DOMAIN;
+    if (d.has_user) {
+        h->UserOffset = (ULONG)u_off;
+        h->UserLength = (USHORT)u_bytes;
+        if (u_bytes) memcpy(blk + u_off, d.user.data(), u_bytes);
+    }
+    if (d.has_domain) {
+        h->DomainOffset = (ULONG)d_off;
+        h->DomainLength = (USHORT)d_bytes;
+        if (d_bytes) memcpy(blk + d_off, d.domain.data(), d_bytes);
+    }
+    if (d.has_packed) {
+        h->PackedCredentialsOffset = (ULONG)p_off;
+        h->PackedCredentialsLength = (USHORT)p_bytes;
+        if (p_bytes) memcpy(blk + p_off, d.packed.data(), p_bytes);
+    }
+    return h;
+}
+} // namespace
+
+static WINAPI SECURITY_STATUS tt_SspiEncodeStringsAsAuthIdentity(const WCHAR *user, const WCHAR *domain, const WCHAR *packed, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return SEC_E_INVALID_PARAMETER;
+    *out = nullptr;
+    if (!user && !domain && !packed) return SEC_E_INVALID_PARAMETER;
+    DecodedAuthId d;
+    if (user) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(user, 32767, &n) || n > 32766) return SEC_E_INVALID_PARAMETER;
+        d.has_user = true;
+        d.user.assign((const char16_t *)user, n);
+    }
+    if (domain) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(domain, 32767, &n) || n > 32766) return SEC_E_INVALID_PARAMETER;
+        d.has_domain = true;
+        d.domain.assign((const char16_t *)domain, n);
+    }
+    if (packed) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(packed, 32767, &n) || n > 32766) return SEC_E_INVALID_PARAMETER;
+        d.has_packed = true;
+        d.packed.assign((const char16_t *)packed, n);
+    }
+    SspiAuthIdEx2 *id = build_ex2(d, 0);
+    if (!d.packed.empty()) explicit_bzero(&d.packed[0], d.packed.size() * sizeof(char16_t));
+    if (!id) return SEC_E_INSUFFICIENT_MEMORY;
+    *out = id;
+    return SEC_E_OK;
+}
+
+static WINAPI SECURITY_STATUS tt_SspiEncodeAuthIdentityAsStrings(void *auth_id, const WCHAR **out_user, const WCHAR **out_domain, const WCHAR **out_packed)
+{
+    if (out_user && !tt_mem_writable(out_user, sizeof *out_user)) return SEC_E_INVALID_PARAMETER;
+    if (out_domain && !tt_mem_writable(out_domain, sizeof *out_domain)) return SEC_E_INVALID_PARAMETER;
+    if (out_packed && !tt_mem_writable(out_packed, sizeof *out_packed)) return SEC_E_INVALID_PARAMETER;
+    if (out_user) *out_user = nullptr;
+    if (out_domain) *out_domain = nullptr;
+    if (out_packed) *out_packed = nullptr;
+    DecodedAuthId d;
+    if (!decode_auth_identity(auth_id, d)) return SEC_E_INVALID_PARAMETER;
+
+    WCHAR *wu = nullptr, *wd = nullptr, *wp = nullptr;
+    bool ok = true;
+    if (out_user && d.has_user) { wu = sspi_dup_u16(d.user); if (!wu) ok = false; }
+    if (ok && out_domain && d.has_domain) { wd = sspi_dup_u16(d.domain); if (!wd) ok = false; }
+    if (ok && out_packed && d.has_packed) { wp = sspi_dup_u16(d.packed); if (!wp) ok = false; }
+    if (!d.packed.empty()) explicit_bzero(&d.packed[0], d.packed.size() * sizeof(char16_t));
+    if (!ok) {
+        if (wu) tt_heap_free(wu);
+        if (wd) tt_heap_free(wd);
+        if (wp) tt_heap_free(wp);
+        return SEC_E_INSUFFICIENT_MEMORY;
+    }
+    if (out_user) *out_user = wu;
+    if (out_domain) *out_domain = wd;
+    if (out_packed) *out_packed = wp;
+    return SEC_E_OK;
+}
+
+static WINAPI void tt_SspiZeroAuthIdentity(void *auth_id)
+{
+    if (!auth_id || !tt_mem_readable(auth_id, sizeof(ULONG))) return;
+    ULONG ver = 0;
+    memcpy(&ver, auth_id, sizeof ver);
+    if (ver == SSPI_ID_VER_2) {
+        if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdEx2))) return;
+        SspiAuthIdEx2 h = {};
+        memcpy(&h, auth_id, sizeof h);
+        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
+            return;
+        if (!tt_mem_writable(auth_id, h.cbStructureLength)) return;
+        if (h.cbStructureLength > h.cbHeaderLength)
+            explicit_bzero((uint8_t *)auth_id + h.cbHeaderLength, h.cbStructureLength - h.cbHeaderLength);
+        SspiAuthIdEx2 *mut = (SspiAuthIdEx2 *)auth_id;
+        mut->UserOffset = 0; mut->UserLength = 0;
+        mut->DomainOffset = 0; mut->DomainLength = 0;
+        mut->PackedCredentialsOffset = 0; mut->PackedCredentialsLength = 0;
+        mut->PackageListOffset = 0; mut->PackageListLength = 0;
+        mut->Flags |= SSPI_ID_NULL_USER | SSPI_ID_NULL_DOMAIN;
+        return;
+    }
+    if (ver == SSPI_ID_VER_1) {
+        if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdEx1))) return;
+        SspiAuthIdEx1 *h = (SspiAuthIdEx1 *)auth_id;
+        if (h->Password && h->PasswordLength > 0 && h->PasswordLength <= 32768) {
+            size_t sz = (size_t)h->PasswordLength * ((h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u);
+            if (tt_mem_writable(h->Password, sz)) explicit_bzero(h->Password, sz);
+        }
+        return;
+    }
+    if (tt_mem_readable(auth_id, sizeof(SspiAuthIdLegacy))) {
+        SspiAuthIdLegacy *h = (SspiAuthIdLegacy *)auth_id;
+        if (h->Password && h->PasswordLength > 0 && h->PasswordLength <= 32768) {
+            size_t sz = (size_t)h->PasswordLength * ((h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u);
+            if (tt_mem_writable(h->Password, sz)) explicit_bzero(h->Password, sz);
+        }
+    }
+}
+
+static WINAPI void tt_SspiFreeAuthIdentity(void *auth_id)
+{
+    if (!auth_id) return;
+    size_t wipe = 0;
+    if (tt_mem_readable(auth_id, sizeof(SspiAuthIdEx2))) {
+        SspiAuthIdEx2 h = {};
+        memcpy(&h, auth_id, sizeof h);
+        if (h.Version == SSPI_ID_VER_2 && h.cbHeaderLength >= sizeof(SspiAuthIdEx2) &&
+            h.cbStructureLength >= h.cbHeaderLength && h.cbStructureLength <= 1024u * 1024u)
+            wipe = h.cbStructureLength;
+    }
+    if (wipe && tt_mem_writable(auth_id, wipe)) explicit_bzero(auth_id, wipe);
+    tt_heap_free(auth_id);
+}
+
+static WINAPI void tt_SspiLocalFree(void *buf)
+{
+    if (buf) tt_heap_free(buf);
+}
+
+static WINAPI SECURITY_STATUS tt_SspiMarshalAuthIdentity(void *auth_id, ULONG *out_len, char **out_bytes)
+{
+    if (!out_len || !out_bytes || !tt_mem_writable(out_len, sizeof *out_len) || !tt_mem_writable(out_bytes, sizeof *out_bytes))
+        return SEC_E_INVALID_PARAMETER;
+    *out_len = 0;
+    *out_bytes = nullptr;
+    DecodedAuthId d;
+    if (!decode_auth_identity(auth_id, d)) return SEC_E_INVALID_PARAMETER;
+    SspiAuthIdEx2 *m = build_ex2(d, SSPI_ID_MARSHALLED);
+    if (!d.packed.empty()) explicit_bzero(&d.packed[0], d.packed.size() * sizeof(char16_t));
+    if (!m) return SEC_E_INSUFFICIENT_MEMORY;
+    *out_len = m->cbStructureLength;
+    *out_bytes = (char *)m;
+    return SEC_E_OK;
+}
+
+static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *bytes, void **out_id)
+{
+    if (!out_id || !tt_mem_writable(out_id, sizeof *out_id)) return SEC_E_INVALID_PARAMETER;
+    *out_id = nullptr;
+    if (!bytes || len < sizeof(SspiAuthIdEx2) || len > 1024u * 1024u || !tt_mem_readable(bytes, len))
+        return SEC_E_INVALID_PARAMETER;
+    SspiAuthIdEx2 h = {};
+    memcpy(&h, bytes, sizeof h);
+    if (h.Version != SSPI_ID_VER_2 || h.cbHeaderLength < sizeof(SspiAuthIdEx2) ||
+        h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > len)
+        return SEC_E_INVALID_PARAMETER;
+    if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
+        !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
+        !validate_ex2_slice(h, h.PackedCredentialsOffset, h.PackedCredentialsLength) ||
+        !validate_ex2_slice(h, h.PackageListOffset, h.PackageListLength))
+        return SEC_E_INVALID_PARAMETER;
+
+    uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
+    if (!copy) return SEC_E_INSUFFICIENT_MEMORY;
+    memcpy(copy, bytes, h.cbStructureLength);
+    ((SspiAuthIdEx2 *)copy)->Flags &= ~SSPI_ID_MARSHALLED;
+    *out_id = copy;
+    return SEC_E_OK;
+}
+
+static WINAPI SECURITY_STATUS tt_SspiPrepareForCredWrite(void *auth_id, const WCHAR *target, ULONG *cred_type,
+                                                         const WCHAR **out_target, const WCHAR **out_user,
+                                                         BYTE **out_blob, ULONG *out_blob_size)
+{
+    if (!cred_type || !out_target || !out_user || !out_blob || !out_blob_size ||
+        !tt_mem_writable(cred_type, sizeof *cred_type) || !tt_mem_writable(out_target, sizeof *out_target) ||
+        !tt_mem_writable(out_user, sizeof *out_user) || !tt_mem_writable(out_blob, sizeof *out_blob) ||
+        !tt_mem_writable(out_blob_size, sizeof *out_blob_size))
+        return SEC_E_INVALID_PARAMETER;
+    *cred_type = 0; *out_target = nullptr; *out_user = nullptr; *out_blob = nullptr; *out_blob_size = 0;
+
+    std::u16string tgt;
+    if (target) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(target, 32767, &n)) return SEC_E_INVALID_PARAMETER;
+        tgt.assign((const char16_t *)target, n);
+    }
+    DecodedAuthId d;
+    if (!decode_auth_identity(auth_id, d)) return SEC_E_INVALID_PARAMETER;
+
+    std::u16string full_user = (!d.domain.empty() && !d.user.empty()) ? (d.domain + u"\\" + d.user) : d.user;
+    WCHAR *wt = sspi_dup_u16(tgt);
+    WCHAR *wu = sspi_dup_u16(full_user);
+    BYTE *blob = nullptr;
+    ULONG blob_sz = (ULONG)(d.packed.size() * sizeof(WCHAR));
+    if (blob_sz) {
+        blob = (BYTE *)tt_local_alloc(blob_sz, false);
+        if (blob) memcpy(blob, d.packed.data(), blob_sz);
+    }
+    if (!d.packed.empty()) explicit_bzero(&d.packed[0], d.packed.size() * sizeof(char16_t));
+    if (!wt || !wu || (blob_sz && !blob)) {
+        if (wt) tt_heap_free(wt);
+        if (wu) tt_heap_free(wu);
+        if (blob) { explicit_bzero(blob, blob_sz); tt_heap_free(blob); }
+        return SEC_E_INSUFFICIENT_MEMORY;
+    }
+    *cred_type = 2 /* CRED_TYPE_DOMAIN_PASSWORD */;
+    *out_target = wt;
+    *out_user = wu;
+    *out_blob = blob;
+    *out_blob_size = blob_sz;
+    return SEC_E_OK;
+}
+
 static WINAPI SECURITY_STATUS tt_unsupported_sspi(void) { return SEC_E_UNSUPPORTED_FUNCTION; }
 
 /* InitSecurityInterface: the dispatch table (SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION_4 layout) */
@@ -888,16 +1768,16 @@ struct SecurityFunctionTable {
 static SecurityFunctionTable table_w = { 4,
     (void *)tt_EnumerateSecurityPackagesW, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleW, (void *)tt_FreeCredentialsHandle, nullptr,
     (void *)tt_InitializeSecurityContextW, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
-    (void *)tt_QueryContextAttributesW, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
-    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoW, nullptr, nullptr, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
-    (void *)tt_unsupported_sspi, nullptr, (void *)tt_unsupported_sspi, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
+    (void *)tt_QueryContextAttributesW, (void *)tt_ImpersonateSecurityContext, (void *)tt_RevertSecurityContext, (void *)tt_MakeSignature, (void *)tt_VerifySignature,
+    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoW, nullptr, nullptr, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextW,
+    (void *)tt_AddCredentialsW, nullptr, (void *)tt_QuerySecurityContextToken, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
     (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi };
 static SecurityFunctionTable table_a = { 4,
     (void *)tt_EnumerateSecurityPackagesA, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleA, (void *)tt_FreeCredentialsHandle, nullptr,
     (void *)tt_InitializeSecurityContextA, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
-    (void *)tt_QueryContextAttributesA, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
-    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoA, nullptr, nullptr, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
-    (void *)tt_unsupported_sspi, nullptr, (void *)tt_unsupported_sspi, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
+    (void *)tt_QueryContextAttributesA, (void *)tt_ImpersonateSecurityContext, (void *)tt_RevertSecurityContext, (void *)tt_MakeSignature, (void *)tt_VerifySignature,
+    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoA, nullptr, nullptr, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextA,
+    (void *)tt_AddCredentialsA, nullptr, (void *)tt_QuerySecurityContextToken, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesA,
     (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi };
 static WINAPI SecurityFunctionTable *tt_InitSecurityInterfaceW(void) { return &table_w; }
 static WINAPI SecurityFunctionTable *tt_InitSecurityInterfaceA(void) { return &table_a; }
@@ -907,6 +1787,16 @@ TT_EXPORTS("kernel32", schannel,
     TT_X(EnumerateSecurityPackagesW), TT_X(EnumerateSecurityPackagesA), TT_X(FreeContextBuffer),
     TT_X(AcquireCredentialsHandleW), TT_X(AcquireCredentialsHandleA), TT_X(FreeCredentialsHandle), TT_X(QueryCredentialsAttributesW),
     { "QueryCredentialsAttributesA", (void *)tt_QueryCredentialsAttributesW },
+    TT_X(AddCredentialsW), TT_X(AddCredentialsA),
+    TT_X(AddSecurityPackageW), TT_X(AddSecurityPackageA), TT_X(DeleteSecurityPackageW), TT_X(DeleteSecurityPackageA),
     TT_X(InitializeSecurityContextW), TT_X(InitializeSecurityContextA), TT_X(AcceptSecurityContext), TT_X(DeleteSecurityContext),
-    TT_X(ApplyControlToken), TT_X(QueryContextAttributesW), TT_X(QueryContextAttributesA), TT_X(SetContextAttributesW),
-    TT_X(EncryptMessage), TT_X(DecryptMessage), TT_X(CompleteAuthToken))
+    TT_X(ApplyControlToken), TT_X(QueryContextAttributesW), TT_X(QueryContextAttributesA),
+    TT_X(SetContextAttributesW), TT_X(SetContextAttributesA),
+    TT_X(EncryptMessage), TT_X(DecryptMessage), TT_X(SealMessage), TT_X(UnsealMessage),
+    TT_X(CompleteAuthToken), TT_X(MakeSignature), TT_X(VerifySignature),
+    TT_X(ImpersonateSecurityContext), TT_X(RevertSecurityContext), TT_X(QuerySecurityContextToken),
+    TT_X(ExportSecurityContext), TT_X(ImportSecurityContextW), TT_X(ImportSecurityContextA),
+    TT_X(SslEmptyCacheW), TT_X(SslEmptyCacheA),
+    TT_X(SspiEncodeStringsAsAuthIdentity), TT_X(SspiEncodeAuthIdentityAsStrings),
+    TT_X(SspiFreeAuthIdentity), TT_X(SspiLocalFree), TT_X(SspiZeroAuthIdentity),
+    TT_X(SspiMarshalAuthIdentity), TT_X(SspiUnmarshalAuthIdentity), TT_X(SspiPrepareForCredWrite))
