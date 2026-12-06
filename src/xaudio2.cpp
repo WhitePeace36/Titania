@@ -112,26 +112,52 @@ void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float 
 {
     if (st.size() < ch) st.resize(ch);
     if (p.Type == LowPassFilter && p.Frequency >= 1.0f) return;   /* the default: no filtering */
+    const float freq = p.Frequency, q = p.OneOverQ;
     for (UINT32 c = 0; c < ch; c++) {
         Svf &s = st[c];
-        for (UINT32 i = 0; i < frames; i++) {
-            float x = buf[i * ch + c], y;
-            if (p.Type == LowPassOnePoleFilter || p.Type == HighPassOnePoleFilter) {
-                s.low += p.Frequency * (x - s.low);
-                y = p.Type == LowPassOnePoleFilter ? s.low : x - s.low;
-            } else {
-                s.low += p.Frequency * s.band;
-                float high = x - s.low - p.OneOverQ * s.band;
-                s.band += p.Frequency * high;
-                switch (p.Type) {
-                case LowPassFilter: y = s.low; break;
-                case BandPassFilter: y = s.band; break;
-                case HighPassFilter: y = high; break;
-                default: y = high + s.low; break;   /* notch */
-                }
+        float low = s.low, band = s.band;
+        float *dst = buf + c;
+        switch (p.Type) {
+        case LowPassOnePoleFilter:
+            for (UINT32 i = 0; i < frames; i++, dst += ch) { low += freq * (*dst - low); *dst = low; }
+            break;
+        case HighPassOnePoleFilter:
+            for (UINT32 i = 0; i < frames; i++, dst += ch) { float x = *dst; low += freq * (x - low); *dst = x - low; }
+            break;
+        case LowPassFilter:
+            for (UINT32 i = 0; i < frames; i++, dst += ch) {
+                low += freq * band;
+                float high = *dst - low - q * band;
+                band += freq * high;
+                *dst = low;
             }
-            buf[i * ch + c] = y;
+            break;
+        case BandPassFilter:
+            for (UINT32 i = 0; i < frames; i++, dst += ch) {
+                low += freq * band;
+                float high = *dst - low - q * band;
+                band += freq * high;
+                *dst = band;
+            }
+            break;
+        case HighPassFilter:
+            for (UINT32 i = 0; i < frames; i++, dst += ch) {
+                low += freq * band;
+                float high = *dst - low - q * band;
+                band += freq * high;
+                *dst = high;
+            }
+            break;
+        default:   /* notch */
+            for (UINT32 i = 0; i < frames; i++, dst += ch) {
+                low += freq * band;
+                float high = *dst - low - q * band;
+                band += freq * high;
+                *dst = high + low;
+            }
+            break;
         }
+        s.low = low; s.band = band;
     }
 }
 bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p)
@@ -358,12 +384,51 @@ void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 c
         if ((size_t)n * dch > d->in.size()) n = (UINT32)(d->in.size() / dch);
         if (sn.m_len < (size_t)dch * ch) continue;
         const float *mat = &snap_mat[sn.m_off];
+        float *dst0 = d->in.data();
+        if (ch == 2 && dch == 2) {
+            float g00 = mat[0], g01 = mat[1], g10 = mat[2], g11 = mat[3];
+            if (g01 == 0.0f && g10 == 0.0f) {
+                if (g00 == 1.0f && g11 == 1.0f) {
+                    size_t total = (size_t)n * 2;
+                    for (size_t i = 0; i < total; i++) dst0[i] += src[i];
+                } else if (g00 != 0.0f || g11 != 0.0f) {
+                    for (UINT32 i = 0; i < n; i++) {
+                        dst0[(size_t)i * 2] += src[(size_t)i * 2] * g00;
+                        dst0[(size_t)i * 2 + 1] += src[(size_t)i * 2 + 1] * g11;
+                    }
+                }
+            } else {
+                for (UINT32 i = 0; i < n; i++) {
+                    float s0 = src[(size_t)i * 2], s1 = src[(size_t)i * 2 + 1];
+                    dst0[(size_t)i * 2] += s0 * g00 + s1 * g01;
+                    dst0[(size_t)i * 2 + 1] += s0 * g10 + s1 * g11;
+                }
+            }
+            continue;
+        }
+        if (ch == 1 && dch == 2) {
+            float g0 = mat[0], g1 = mat[1];
+            if (g0 != 0.0f || g1 != 0.0f) {
+                for (UINT32 i = 0; i < n; i++) {
+                    float s = src[i];
+                    dst0[(size_t)i * 2] += s * g0;
+                    dst0[(size_t)i * 2 + 1] += s * g1;
+                }
+            }
+            continue;
+        }
+        if (ch == 1 && dch == 1) {
+            float g = mat[0];
+            if (g == 1.0f) { for (UINT32 i = 0; i < n; i++) dst0[i] += src[i]; }
+            else if (g != 0.0f) { for (UINT32 i = 0; i < n; i++) dst0[i] += src[i] * g; }
+            continue;
+        }
         for (UINT32 dc = 0; dc < dch; dc++) {
             const float *row = &mat[(size_t)dc * ch];
             bool any = false;
             for (UINT32 sc = 0; sc < ch; sc++) any = any || row[sc] != 0.0f;
             if (!any) continue;
-            float *dst = d->in.data() + dc;
+            float *dst = dst0 + dc;
             if (ch == 1) {
                 float g = row[0];
                 for (UINT32 i = 0; i < n; i++) dst[(size_t)i * dch] += src[i] * g;
@@ -588,16 +653,34 @@ void Engine::process_source(Voice *v)
             memcpy(chvol, v->chvol, ch * sizeof(float));
             bool use_filt = (v->flags & XAUDIO2_VOICE_USEFILTER) != 0;
             XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+            bool unity = v->rs.is_unity(step);
             snapshot_sends(v);
             UINT32 used = 0;
             set_busy(&dsp_busy, v);
             callout([&]() {
-                if (dec_n) {
-                    float *dst = v->rs.push_space(dec_n);
-                    decode_pcm_adpcm(v, f, data, pos, dec_n, dst);
+                v->a.resize((size_t)n * ch);
+                if (unity && dec_n && (UINT32)v->rs.pos <= v->rs.frames) {
+                    /* Unity-pitch direct decode: write straight into v->a, skipping rs.fifo copy & memmove,
+                     * and keep only the final frame at fifo[0] as history in case ratio changes next pass. */
+                    UINT32 i0 = (UINT32)v->rs.pos;
+                    UINT32 avail = v->rs.frames - i0;
+                    if (avail) memcpy(v->a.data(), &v->rs.fifo[(size_t)i0 * ch], (size_t)avail * ch * sizeof(float));
+                    decode_pcm_adpcm(v, f, data, pos, dec_n, v->a.data() + (size_t)avail * ch);
+                    if (v->rs.fifo.size() < ch) v->rs.fifo.resize(ch);
+                    memcpy(v->rs.fifo.data(), v->a.data() + (size_t)(n - 1) * ch, (size_t)ch * sizeof(float));
+                    v->rs.fifo.resize(ch);
+                    v->rs.frames = 1;
+                    v->rs.pos = 1.0;
+                    v->rs.pad = 0;
+                    used = n;
+                } else {
+                    if (dec_n) {
+                        float *dst = v->rs.push_space(dec_n);
+                        decode_pcm_adpcm(v, f, data, pos, dec_n, dst);
+                    }
+                    UINT32 made = need ? v->rs.run(v->a.data(), n, step, &used) : 0;
+                    if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
                 }
-                v->a.assign((size_t)n * ch, 0.0f);
-                if (need) v->rs.run(v->a.data(), n, step, &used);
                 if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
                 apply_gain_unlocked(v->a.data(), n, ch, vol, chvol);
                 mix_to_sends_unlocked(v, v->a.data(), n, ch);
@@ -627,8 +710,9 @@ void Engine::process_source(Voice *v)
         set_busy(&dsp_busy, v);
         callout([&]() {
             if (pad_needed && run_need) v->rs.pad_to(run_need);
-            v->a.assign((size_t)n * ch, 0.0f);
-            if (run_need) v->rs.run(v->a.data(), n, step, &used);
+            v->a.resize((size_t)n * ch);
+            UINT32 made = run_need ? v->rs.run(v->a.data(), n, step, &used) : 0;
+            if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
             if (!more) v->rs.reset(ch);
             if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
             apply_gain_unlocked(v->a.data(), n, ch, vol, chvol);
@@ -644,8 +728,9 @@ void Engine::process_source(Voice *v)
     set_busy(&dsp_busy, v);
     callout([&]() {
         if (pad_needed && run_need) v->rs.pad_to(run_need);
-        v->a.assign((size_t)n * ch, 0.0f);
-        if (run_need) v->rs.run(v->a.data(), n, step, &used);
+        v->a.resize((size_t)n * ch);
+        UINT32 made = run_need ? v->rs.run(v->a.data(), n, step, &used) : 0;
+        if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
         if (!more) v->rs.reset(ch);
         if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
     });
@@ -668,6 +753,24 @@ void Engine::process_source(Voice *v)
     if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
 }
 
+static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_ch, const std::vector<float> &buf, UINT32 m_och)
+{
+    size_t total = (size_t)master_frames * in_ch;
+    if (m_och == in_ch && total <= buf.size()) {
+        const float *src = buf.data();
+        for (size_t i = 0; i < total; i++) {
+            float s = src[i];
+            master_out[i] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
+        }
+        return;
+    }
+    for (UINT32 i = 0; i < master_frames; i++)
+        for (UINT32 k = 0; k < in_ch; k++) {
+            float s = k < m_och && (size_t)i * m_och + k < buf.size() ? buf[(size_t)i * m_och + k] : 0.0f;
+            master_out[(size_t)i * in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
+        }
+}
+
 /* submix and mastering voices: their mixed input -> filter -> effects -> volume -> rate conversion -> sends/clamp */
 void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
 {
@@ -687,18 +790,15 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
             if (use_filt) run_filter(filt, v->fstate, buf->data(), n, c);
             apply_gain_unlocked(buf->data(), n, c, vol, chvol);
             if (v->kind == MASTER) {
-                for (UINT32 i = 0; i < master_frames; i++)
-                    for (UINT32 k = 0; k < v->in_ch; k++) {
-                        float s = k < m_och && (size_t)i * m_och + k < buf->size() ? (*buf)[(size_t)i * m_och + k] : 0.0f;
-                        master_out[(size_t)i * v->in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
-                    }
+                clamp_to_master(master_out, master_frames, v->in_ch, *buf, m_och);
             } else if (orate == v->in_rate) {
                 mix_to_sends_unlocked(v, buf->data(), n, c);
             } else {
                 if (v->rs.ch != c) v->rs.reset(c);
                 v->rs.push(buf->data(), n);
-                v->mix_buf.assign((size_t)on * c, 0.0f);
-                v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+                v->mix_buf.resize((size_t)on * c);
+                UINT32 made = v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+                if (made < on) memset(v->mix_buf.data() + (size_t)made * c, 0, (size_t)(on - made) * c * sizeof(float));
                 mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
             }
         });
@@ -724,18 +824,15 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
     callout([&]() {
         apply_gain_unlocked(buf->data(), n, c, vol, chvol);
         if (v->kind == MASTER) {
-            for (UINT32 i = 0; i < master_frames; i++)
-                for (UINT32 k = 0; k < v->in_ch; k++) {
-                    float s = k < m_och && (size_t)i * m_och + k < buf->size() ? (*buf)[(size_t)i * m_och + k] : 0.0f;
-                    master_out[(size_t)i * v->in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
-                }
+            clamp_to_master(master_out, master_frames, v->in_ch, *buf, m_och);
         } else if (orate == v->in_rate) {
             mix_to_sends_unlocked(v, buf->data(), n, c);
         } else {
             if (v->rs.ch != c) v->rs.reset(c);
             v->rs.push(buf->data(), n);
-            v->mix_buf.assign((size_t)on * c, 0.0f);
-            v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+            v->mix_buf.resize((size_t)on * c);
+            UINT32 made = v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+            if (made < on) memset(v->mix_buf.data() + (size_t)made * c, 0, (size_t)(on - made) * c * sizeof(float));
             mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
         }
     });

@@ -215,8 +215,13 @@ struct Resampler {
         frames += n;
     }
     float *push_space(UINT32 n) { fifo.resize((size_t)(frames + n) * ch); float *p = &fifo[(size_t)frames * ch]; frames += n; return p; }
+    bool is_unity(double step) const { return step == 1.0 && pos == floor(pos); }
     /* input frames needed to produce n output frames at this step */
-    UINT32 need(UINT32 n, double step) const { return (UINT32)(pos + (n ? n - 1 : 0) * step) + 3; }
+    UINT32 need(UINT32 n, double step) const
+    {
+        if (is_unity(step)) return (UINT32)pos + n;
+        return (UINT32)(pos + (n ? n - 1 : 0) * step) + 3;
+    }
     /* produces up to n frames; the rest of out stays as it is (silence); returns frames produced and the
      * stream frames the read position passed (not the padding) */
     UINT32 run(float *out, UINT32 n, double step, UINT32 *consumed)
@@ -226,7 +231,7 @@ struct Resampler {
         if (step == 1.0 && p == floor(p)) {   /* rates match: a copy, exact */
             UINT32 i = (UINT32)p, avail = frames > i ? frames - i : 0;
             made = n < avail ? n : avail;
-            memcpy(out, &fifo[(size_t)i * ch], (size_t)made * ch * sizeof(float));
+            if (made) memcpy(out, &fifo[(size_t)i * ch], (size_t)made * ch * sizeof(float));
             p += made;
         } else if (ch == 1) {
             for (; made < n; made++) {
