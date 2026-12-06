@@ -665,11 +665,58 @@ static BOOL write_test_pdb_388(const char *path)
         o2 = pdb_append_str(s2, o2, "TestColor");
         WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
     }
+    /* 0x1007: LF_MODIFIER (const TestPacket) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1001);
+        o2 = pdb_append_u32(s2, o2, 0x1004);
+        o2 = pdb_append_u16(s2, o2, 1 /* const */);
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1008: LF_MODIFIER (const int) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1001);
+        o2 = pdb_append_u32(s2, o2, 0x0074);
+        o2 = pdb_append_u16(s2, o2, 1);
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1009: LF_ARRAY of const int (size=16 -> count=4 across LF_MODIFIER) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1503);
+        o2 = pdb_append_u32(s2, o2, 0x1008);
+        o2 = pdb_append_u32(s2, o2, 0x0075);
+        o2 = pdb_append_u16(s2, o2, 16);
+        o2 = pdb_append_str(s2, o2, "");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x100A: cyclic LF_FIELDLIST (1 member + LF_INDEX -> 0x100A) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1203);
+        o2 = pdb_append_u16(s2, o2, 0x150D); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u32(s2, o2, 0x0074); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_str(s2, o2, "only");
+        o2 = pdb_append_u16(s2, o2, 0x1404); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u32(s2, o2, 0x100A);
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x100B: LF_STRUCTURE "CyclicStruct" referencing cyclic fieldlist 0x100A */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1505);
+        o2 = pdb_append_u16(s2, o2, 1);
+        o2 = pdb_append_u16(s2, o2, 0);
+        o2 = pdb_append_u32(s2, o2, 0x100A);
+        o2 = pdb_append_u32(s2, o2, 0);
+        o2 = pdb_append_u32(s2, o2, 0);
+        o2 = pdb_append_u16(s2, o2, 4);
+        o2 = pdb_append_str(s2, o2, "CyclicStruct");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
     size_t h = 0;
     h = pdb_append_u32(s2, h, 20040203);
     h = pdb_append_u32(s2, h, 56);
     h = pdb_append_u32(s2, h, 0x1000);
-    h = pdb_append_u32(s2, h, 0x1007);
+    h = pdb_append_u32(s2, h, 0x100C);
     h = pdb_append_u32(s2, h, (DWORD)(o2 - 56));
 
     /* Stream 3 (block 6): srcsrv */
@@ -825,7 +872,7 @@ static void test_dbghelp_388(void)
     CHECK(pGetTypeInfo(proc, fbase, ctid, 2, &tlen) && tlen == 16);
     CHECK(pGetTypeInfo(proc, fbase, ctid, 12 /* TI_GET_COUNT */, &arr_cnt) && arr_cnt == 4);
 
-    /* SymGetTypeFromName -> TestColor enum */
+    /* SymGetTypeFromName -> TestColor enum + L3 TI_GET_VALUE (full VARIANT zeroing) */
     memset(sbuf, 0, sizeof sbuf);
     si->SizeOfStruct = sizeof(SYMBOL_INFO);
     si->MaxNameLen = 128;
@@ -833,6 +880,37 @@ static void test_dbghelp_388(void)
     CHECK(si->Tag == 12 /* SymTagEnum */ && si->TypeIndex == 0x1006);
     CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 5, &bt) && bt == 6);
     CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 13, &nch) && nch == 2);
+    {
+        struct { ULONG Count, Start, ChildId[2]; } efc = { 2, 0, { 0, 0 } };
+        CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 7, &efc));
+        BYTE vbuf[24];
+        memset(vbuf, 0xAA, sizeof vbuf);
+        CHECK(pGetTypeInfo(proc, fbase, efc.ChildId[0], 11 /* TI_GET_VALUE */, vbuf));
+        WORD vt = 0; ULONGLONG val = 0;
+        memcpy(&vt, vbuf, 2); memcpy(&val, vbuf + 8, 8);
+        CHECK(vt == 21 /* VT_UI8 */ && val == 1);
+#ifdef _WIN64
+        for (int k = 16; k < 24; k++) CHECK(vbuf[k] == 0);
+#endif
+        memset(vbuf, 0xAA, sizeof vbuf);
+        CHECK(pGetTypeInfo(proc, fbase, efc.ChildId[1], 11, vbuf));
+        memcpy(&vt, vbuf, 2); memcpy(&val, vbuf + 8, 8);
+        CHECK(vt == 21 && val == 7);
+    }
+
+    /* L4: LF_MODIFIER (const TestPacket) + array of const int */
+    CHECK(pGetTypeInfo(proc, fbase, 0x1007, 0, &tag) && tag == 11 /* SymTagUDT */);
+    CHECK(pGetTypeInfo(proc, fbase, 0x1007, 2, &tlen) && tlen == 32);
+    CHECK(pGetTypeInfo(proc, fbase, 0x1007, 4, &ctid) && ctid == 0x1004);
+    arr_cnt = 0;
+    CHECK(pGetTypeInfo(proc, fbase, 0x1009, 12 /* TI_GET_COUNT */, &arr_cnt) && arr_cnt == 4);
+
+    /* H3: cyclic LF_INDEX must not duplicate fields 16x */
+    memset(sbuf, 0, sizeof sbuf);
+    si->SizeOfStruct = sizeof(SYMBOL_INFO);
+    si->MaxNameLen = 128;
+    CHECK(pGetTypeFromName(proc, fbase, "CyclicStruct", si));
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 13, &nch) && nch == 1);
 
     /* SymGetSourceFileToken / SymGetSourceFileTokenW */
     tok = NULL; toksz = 0;
@@ -848,6 +926,55 @@ static void test_dbghelp_388(void)
 
     CHECK(SymUnloadModule64(proc, fbase));
     DeleteFileA(pdb);
+
+    /* H3 + M1: malformed PDBs (ssizes=0xFFFFFFFE overflow on i386, ti_end=0xFFFFFFFF wrap, truncated MSF) */
+    {
+        char bad_pdb[MAX_PATH] = { 0 };
+        snprintf(bad_pdb, sizeof bad_pdb, "%s\\tt_bad_388.pdb", tmp);
+        /* Case 1: ssizes[1] = 0xFFFFFFFE (32-bit size_t overflow on i386) */
+        BYTE *img = (BYTE *)calloc(4, 4096);
+        if (img) {
+            static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
+            memcpy(img, magic, 32);
+            pdb_append_u32(img, 32, 4096); pdb_append_u32(img, 36, 1); pdb_append_u32(img, 40, 4);
+            pdb_append_u32(img, 44, 16);   pdb_append_u32(img, 48, 0); pdb_append_u32(img, 52, 2);
+            pdb_append_u32(img + 2 * 4096, 0, 3);
+            pdb_append_u32(img + 3 * 4096, 0, 2);
+            pdb_append_u32(img + 3 * 4096, 4, 0);
+            pdb_append_u32(img + 3 * 4096, 8, 0xFFFFFFFEu);
+            HANDLE hf = CreateFileA(bad_pdb, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, img, 4 * 4096, &wr, NULL); CloseHandle(hf); }
+            DWORD64 b1 = 0x52000000ULL;
+            CHECK(SymLoadModule64(proc, NULL, bad_pdb, "tt_bad1", b1, 0x1000) == b1);
+            SetLastError(0);
+            CHECK(!pGetTypeInfo(proc, b1, 0x1000, 0, &tag) && GetLastError() == ERROR_NOT_FOUND);
+            CHECK(SymUnloadModule64(proc, b1));
+
+            /* Case 2: ti_end = 0xFFFFFFFF (next_id wrap) */
+            memset(img, 0, 4 * 4096);
+            memcpy(img, magic, 32);
+            pdb_append_u32(img, 32, 4096); pdb_append_u32(img, 36, 1); pdb_append_u32(img, 40, 4);
+            pdb_append_u32(img, 44, 24);   pdb_append_u32(img, 48, 0); pdb_append_u32(img, 52, 1);
+            pdb_append_u32(img + 1 * 4096, 0, 2);
+            pdb_append_u32(img + 2 * 4096, 0, 3);
+            pdb_append_u32(img + 2 * 4096, 4, 0);
+            pdb_append_u32(img + 2 * 4096, 8, 0);
+            pdb_append_u32(img + 2 * 4096, 12, 64);
+            pdb_append_u32(img + 2 * 4096, 16, 3);
+            BYTE *tpi = img + 3 * 4096;
+            pdb_append_u32(tpi, 0, 20040203); pdb_append_u32(tpi, 4, 56);
+            pdb_append_u32(tpi, 8, 0xFFFFFFF0u); pdb_append_u32(tpi, 12, 0xFFFFFFFFu); pdb_append_u32(tpi, 16, 8);
+            hf = CreateFileA(bad_pdb, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, img, 4 * 4096, &wr, NULL); CloseHandle(hf); }
+            DWORD64 b2 = 0x53000000ULL;
+            CHECK(SymLoadModule64(proc, NULL, bad_pdb, "tt_bad2", b2, 0x1000) == b2);
+            SetLastError(0);
+            CHECK(!pGetTypeInfo(proc, b2, 0xFFFFFFF0u, 0, &tag) && GetLastError() == ERROR_NOT_FOUND);
+            CHECK(SymUnloadModule64(proc, b2));
+            free(img);
+            DeleteFileA(bad_pdb);
+        }
+    }
 }
 
 int main(void)

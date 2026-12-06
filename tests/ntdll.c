@@ -6311,17 +6311,33 @@ static void test_topic382_syscalls(void)
 }
 
 static LONG t388_fls_hits = 0;
+static LONG t388_tls_detach_hits = 0;
+static volatile DWORD t388_target_tid = 0;
+static void (WINAPI *t388_reenter_shut)(void) = NULL;
+static void WINAPI t388_tls_cb(PVOID mod, DWORD reason, PVOID res)
+{
+    (void)mod; (void)res;
+    if (reason == DLL_THREAD_DETACH && t388_target_tid && GetCurrentThreadId() == t388_target_tid)
+        InterlockedIncrement(&t388_tls_detach_hits);
+}
+static PIMAGE_TLS_CALLBACK t388_tls_entry __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)t388_tls_cb;
 static void WINAPI t388_fls_cb(void *val)
 {
-    if (val == (void *)0x388) InterlockedIncrement(&t388_fls_hits);
+    if (val == (void *)0x388) {
+        InterlockedIncrement(&t388_fls_hits);
+        if (t388_reenter_shut) t388_reenter_shut(); /* H1: re-entrant LdrShutdownThread must not double-free FLS or double-detach */
+    }
 }
-struct t388_thr_arg { DWORD fls_idx; void (WINAPI *ldr_shut_thr)(void); LONG after_hits; };
+struct t388_thr_arg { DWORD fls_idx; void (WINAPI *ldr_shut_thr)(void); LONG after_hits; LONG after_tls; };
 static DWORD WINAPI t388_ldr_thr_proc(void *arg)
 {
     struct t388_thr_arg *a = (struct t388_thr_arg *)arg;
+    t388_target_tid = GetCurrentThreadId();
     FlsSetValue(a->fls_idx, (void *)0x388);
     a->ldr_shut_thr();
+    a->ldr_shut_thr(); /* H1: second call is a no-op */
     a->after_hits = t388_fls_hits;
+    a->after_tls = t388_tls_detach_hits;
     return 0;
 }
 
@@ -6948,6 +6964,28 @@ int main(int argc, char **argv)
                 if (hp) HeapDestroy(hp);
                 CHECK(pDestroyDbg(db) == 0);
             }
+            /* M2: forged OffsetFree < sizeof(RTL_DEBUG_INFO_) rejected without header clobber,
+             * and forged ViewSize crossing into PAGE_NOACCESS returns STATUS_ACCESS_VIOLATION. */
+            struct rtl_dbg_buf forged;
+            memset(&forged, 0, sizeof forged);
+            forged.view_client = &forged;
+            forged.view_sz = 65536;
+            forged.offset_free = 0;
+            CHECK(pQueryHeap(&forged) == (NTSTATUS)0xC000000D && forged.view_client == &forged);
+
+            BYTE *guard2 = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(guard2 != NULL);
+            if (guard2) {
+                DWORD oldp = 0;
+                CHECK(VirtualProtect(guard2 + 4096, 4096, PAGE_NOACCESS, &oldp));
+                struct rtl_dbg_buf *gdb = (struct rtl_dbg_buf *)guard2;
+                memset(gdb, 0, sizeof *gdb);
+                gdb->view_client = gdb;
+                gdb->view_sz = 65536;
+                gdb->offset_free = 4096 - 8;
+                CHECK(pQueryHeap(gdb) == (NTSTATUS)0xC0000005);
+                VirtualFree(guard2, 0, MEM_RELEASE);
+            }
         }
 
         /* 5. RtlGetProcessPreferredUILanguages / RtlSetProcessPreferredUILanguages / RtlSetThreadPreferredUILanguages */
@@ -6955,8 +6993,10 @@ int main(int argc, char **argv)
         NTSTATUS (WINAPI *pSetProcUI)(DWORD, const WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlSetProcessPreferredUILanguages");
         NTSTATUS (WINAPI *pSetThrUI)(DWORD, const WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlSetThreadPreferredUILanguages");
         NTSTATUS (WINAPI *pGetThrUI)(DWORD, ULONG *, WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlGetThreadPreferredUILanguages");
-        CHECK(pGetProcUI && pSetProcUI && pSetThrUI && pGetThrUI);
-        if (pGetProcUI && pSetProcUI && pSetThrUI && pGetThrUI) {
+        BOOL (WINAPI *pK32GetProcUI)(DWORD, ULONG *, WCHAR *, ULONG *) = (void *)GetProcAddress(k32, "GetProcessPreferredUILanguages");
+        BOOL (WINAPI *pK32SetProcUI)(DWORD, const WCHAR *, ULONG *) = (void *)GetProcAddress(k32, "SetProcessPreferredUILanguages");
+        CHECK(pGetProcUI && pSetProcUI && pSetThrUI && pGetThrUI && pK32GetProcUI && pK32SetProcUI);
+        if (pGetProcUI && pSetProcUI && pSetThrUI && pGetThrUI && pK32GetProcUI && pK32SetProcUI) {
             ULONG cnt = 99, sz = 0; WCHAR lbuf[64];
             CHECK(pGetProcUI(0x0C /* ID|NAME */, &cnt, NULL, &sz) == (NTSTATUS)0xC000000D);
             CHECK(pGetProcUI(0x08, &cnt, NULL, NULL) == (NTSTATUS)0xC000000D);
@@ -6974,9 +7014,47 @@ int main(int argc, char **argv)
             sz = 64;
             CHECK(pGetProcUI(0x04 /* MUI_LANGUAGE_ID */, &cnt, lbuf, &sz) == 0 && cnt == 2 && sz == 11 && !memcmp(lbuf, L"0409\0" L"0407\0", 11 * sizeof(WCHAR)));
             CHECK(pSetProcUI(0x08, L"zz-ZZ\0", &cnt) == (NTSTATUS)0xC0000001);
-            CHECK(pSetProcUI(0, NULL, &cnt) == 0 && cnt == 0);
+
+            /* M4: kernel32 Get/SetProcessPreferredUILanguages share state with ntdll */
+            sz = 64;
+            CHECK(pK32GetProcUI(0x08, &cnt, lbuf, &sz) && cnt == 2 && sz == 13 && !memcmp(lbuf, L"en-US\0de-DE\0", 13 * sizeof(WCHAR)));
+            CHECK(pK32SetProcUI(0x08, L"ja-JP\0", &cnt) && cnt == 1);
+            sz = 64;
+            CHECK(pGetProcUI(0x08, &cnt, lbuf, &sz) == 0 && cnt == 1 && !wcscmp(lbuf, L"ja-JP"));
+            CHECK(pK32SetProcUI(0, NULL, &cnt) && cnt == 0);
             sz = 0;
             CHECK(pGetProcUI(0x08, &cnt, NULL, &sz) == 0 && cnt == 0 && sz == 2);
+            sz = 0;
+            CHECK(pK32GetProcUI(0x08, &cnt, NULL, &sz) && cnt == 0 && sz == 2);
+
+            /* H2: >=95-WCHAR token right before PAGE_NOACCESS must not step past \0\0 or drop following token */
+            BYTE *mui_g = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(mui_g != NULL);
+            if (mui_g) {
+                DWORD oldp = 0;
+                CHECK(VirtualProtect(mui_g + 4096, 4096, PAGE_NOACCESS, &oldp));
+                /* 95 'a' + '\0' + '\0' = 97 WCHARs ending right at the page boundary */
+                WCHAR *tok95 = (WCHAR *)(mui_g + 4096 - 97 * sizeof(WCHAR));
+                for (int k = 0; k < 95; k++) tok95[k] = L'a';
+                tok95[95] = 0; tok95[96] = 0;
+                CHECK(pSetProcUI(0x08, tok95, &cnt) == (NTSTATUS)0xC0000001);
+
+                /* 95 'a' + '\0' + "en-US" + '\0' + '\0' -> "en-US" must NOT be dropped */
+                WCHAR tok95_en[110];
+                for (int k = 0; k < 95; k++) tok95_en[k] = L'a';
+                tok95_en[95] = 0;
+                memcpy(tok95_en + 96, L"en-US\0", 7 * sizeof(WCHAR));
+                CHECK(pSetProcUI(0x08, tok95_en, &cnt) == 0 && cnt == 1);
+                sz = 64;
+                CHECK(pGetProcUI(0x08, &cnt, lbuf, &sz) == 0 && cnt == 1 && !wcscmp(lbuf, L"en-US"));
+                CHECK(pSetProcUI(0, NULL, &cnt) == 0 && cnt == 0);
+
+                /* M3: RtlSetThreadPreferredUILanguages crossing into PAGE_NOACCESS returns STATUS_ACCESS_VIOLATION */
+                WCHAR *unterm = (WCHAR *)(mui_g + 4096 - 4 * sizeof(WCHAR));
+                unterm[0] = L'e'; unterm[1] = L'n'; unterm[2] = L'-'; unterm[3] = L'U';
+                CHECK(pSetThrUI(0x08, unterm, &cnt) == (NTSTATUS)0xC0000005);
+                VirtualFree(mui_g, 0, MEM_RELEASE);
+            }
 
             /* Thread UI languages shared with RtlGetThreadPreferredUILanguages */
             CHECK(pSetThrUI(0x08, L"fr-FR\0", &cnt) == 0 && cnt == 1);
@@ -6998,15 +7076,22 @@ int main(int argc, char **argv)
             CHECK(fls != FLS_OUT_OF_INDEXES);
             if (fls != FLS_OUT_OF_INDEXES) {
                 t388_fls_hits = 0;
-                struct t388_thr_arg ta = { fls, pLdrShutThr, 0 };
+                t388_tls_detach_hits = 0;
+                t388_target_tid = 0;
+                t388_reenter_shut = pLdrShutThr;
+                struct t388_thr_arg ta = { fls, pLdrShutThr, 0, 0 };
                 HANDLE th = CreateThread(NULL, 0, t388_ldr_thr_proc, &ta, 0, NULL);
                 CHECK(th != NULL);
                 if (th) {
                     WaitForSingleObject(th, 10000);
                     CloseHandle(th);
-                    /* LdrShutdownThread ran the FLS callback once, and normal thread exit did not double-invoke it */
+                    /* H1: FLS callback and DLL_THREAD_DETACH each fire exactly once across re-entrant
+                     * LdrShutdownThread + explicit second call + subsequent thread exit. */
                     CHECK(ta.after_hits == 1 && t388_fls_hits == 1);
+                    CHECK(ta.after_tls == 1 && t388_tls_detach_hits == 1);
                 }
+                t388_reenter_shut = NULL;
+                t388_target_tid = 0;
                 FlsFree(fls);
             }
         }
