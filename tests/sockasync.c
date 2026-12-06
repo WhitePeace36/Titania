@@ -664,6 +664,110 @@ static void overlapped_fastpath_stress(void)
     closesocket(u1); closesocket(u2);
 }
 
+/* Blocking WSAGetOverlappedResult(..., TRUE, ...) racing against async socket completion
+ * (exercises the ov_wait_buckets Dekker wait/wake protocol with zero lost wakeups). */
+typedef struct {
+    SOCKET tx;
+    HANDLE go;
+    HANDLE done;
+    int count;
+    int is_udp;
+    struct sockaddr_in dst;
+} wsa_wait_sender_ctx;
+
+static DWORD WINAPI wsa_wait_sender(void *arg)
+{
+    wsa_wait_sender_ctx *ctx = (wsa_wait_sender_ctx *)arg;
+    for (int i = 0; i < ctx->count; i++) {
+        WaitForSingleObject(ctx->go, 5000);
+        if ((i & 3) == 0) SwitchToThread();
+        char msg[4] = { (char)('0' + (i % 10)), 'o', 'k', (char)i };
+        if (ctx->is_udp)
+            sendto(ctx->tx, msg, 4, 0, (struct sockaddr *)&ctx->dst, sizeof ctx->dst);
+        else
+            send(ctx->tx, msg, 4, 0);
+        SetEvent(ctx->done);
+    }
+    return 0;
+}
+
+static void wsagetoverlapped_wait_stress(void)
+{
+    /* TCP: 200 tight pending WSARecv -> blocking WSAGetOverlappedResult(..., TRUE, ...) races */
+    {
+        SOCKET c, s;
+        pair(&c, &s);
+        wsa_wait_sender_ctx ctx = { 0 };
+        ctx.tx = c;
+        ctx.go = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ctx.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ctx.count = 200;
+        HANDLE th = CreateThread(NULL, 0, wsa_wait_sender, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        for (int i = 0; i < ctx.count; i++) {
+            char buf[8] = { 0 };
+            WSABUF wb = { 4, buf };
+            WSAOVERLAPPED ov = { 0 };
+            DWORD got = 0, flags = 0;
+            int r = WSARecv(s, &wb, 1, &got, &flags, &ov, NULL);
+            CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+            if ((i & 7) == 0) {
+                CHECK(!WSAGetOverlappedResult(s, &ov, &got, FALSE, &flags) && WSAGetLastError() == WSA_IO_INCOMPLETE);
+            }
+            SetEvent(ctx.go);
+            got = 0; flags = 0x1234;
+            CHECK(WSAGetOverlappedResult(s, &ov, &got, TRUE, &flags) && got == 4 && flags == 0);
+            CHECK(buf[0] == (char)('0' + (i % 10)) && buf[1] == 'o' && buf[2] == 'k' && buf[3] == (char)i);
+            WaitForSingleObject(ctx.done, 5000);
+        }
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+        CloseHandle(ctx.go);
+        CloseHandle(ctx.done);
+        closesocket(c);
+        closesocket(s);
+    }
+    /* UDP: 100 tight pending WSARecvFrom -> blocking WSAGetOverlappedResult(..., TRUE, ...) races */
+    {
+        SOCKET u1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET u2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in a1 = { 0 };
+        a1.sin_family = AF_INET;
+        a1.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(u1, (struct sockaddr *)&a1, sizeof a1) == 0);
+        int al = sizeof a1;
+        getsockname(u1, (struct sockaddr *)&a1, &al);
+        wsa_wait_sender_ctx ctx = { 0 };
+        ctx.tx = u2;
+        ctx.go = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ctx.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ctx.count = 100;
+        ctx.is_udp = 1;
+        ctx.dst = a1;
+        HANDLE th = CreateThread(NULL, 0, wsa_wait_sender, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        for (int i = 0; i < ctx.count; i++) {
+            char buf[8] = { 0 };
+            WSABUF wb = { sizeof buf, buf };
+            WSAOVERLAPPED ov = { 0 };
+            DWORD got = 0, flags = 0;
+            int r = WSARecvFrom(u1, &wb, 1, &got, &flags, NULL, NULL, &ov, NULL);
+            CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+            SetEvent(ctx.go);
+            got = 0; flags = 0x5678;
+            CHECK(WSAGetOverlappedResult(u1, &ov, &got, TRUE, &flags) && got == 4 && flags == 0);
+            CHECK(buf[0] == (char)('0' + (i % 10)) && buf[3] == (char)i);
+            WaitForSingleObject(ctx.done, 5000);
+        }
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+        CloseHandle(ctx.go);
+        CloseHandle(ctx.done);
+        closesocket(u1);
+        closesocket(u2);
+    }
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -678,6 +782,7 @@ int main(void)
     overlapped_event_reset();
     zero_byte_overlapped_tcp_recv();
     overlapped_fastpath_stress();
+    wsagetoverlapped_wait_stress();
     WSACleanup();
     if (!fails) printf("SOCKASYNC OK\n");
     return fails;
