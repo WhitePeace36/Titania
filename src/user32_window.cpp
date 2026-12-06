@@ -189,7 +189,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_class *cls = find_or_system_class(cls_name, unicode);
     if (!cls) {
         /* system classes used by games/launchers for hidden helper windows */
-        WNDCLASSEXW wc = { sizeof wc, 0, unicode ? tt_DefWindowProcW : tt_DefWindowProcA, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
+        WNDPROC defproc = unicode ? pe_defproc(PE_DEFWND_W, tt_DefWindowProcW)
+                                  : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
+        WNDCLASSEXW wc = { sizeof wc, 0, defproc, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
         if (!register_class(&wc, unicode)) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }
         cls = find_class(cls_name, unicode);
     }
@@ -198,6 +200,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (tt_is_child_style(style) && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
     }
+    WNDPROC win_proc = cls->proc;
+    if (cls->dual && is_builtin_proc((const void *)cls->proc, tt_defdlgproc_w))
+        win_proc = kind ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w)
+                        : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
     pthread_mutex_lock(&win_lock);
     int idx = -1;
     HWND hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);   /* unique in the session */
@@ -217,12 +223,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (idx < 0) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = hwnd;
-    w->cls = cls; w->proc = cls->proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
+    w->cls = cls; w->proc = win_proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
     tt_thread_pin(me);   /* (windows may outlive their thread) */
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
     w->unicode = w->proc_unicode = cls->dual ? kind : cls->unicode; w->enabled = true;
-    if (cls->dual && !kind && (const void *)cls->proc == tt_defdlgproc_w) w->proc = (WNDPROC)tt_defdlgproc_a;   /* an ANSI dialog: DefDlgProcA */
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     /* A child has a parent; anything else, WS_CHILD | WS_POPUP included, is a top-level window owned by the

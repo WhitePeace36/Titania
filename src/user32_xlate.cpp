@@ -20,63 +20,53 @@ bool tt_user32::value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 ||
  * their code reads), whatever kind a caller takes them to be (review 99 M3: a raw control procedure
  * from GetClassLongPtr/GetClassInfo, or one set back by SetWindowLongPtrA, got text of the caller's
  * kind; DefDlgProcA/DefMDIChildProcA as class procedures got UTF-16 characters for ANSI code) */
-tt_user32::base_defprocs_t tt_user32::base_defprocs;
+static const void *defproc_targets[2][4];   /* [0] ANSI, [1] Wide: DefWindowProc, DefDlgProc, DefMDIChildProc, DefFrameProc */
+static int defproc_targets_state;
 static pthread_mutex_t defprocs_lock = PTHREAD_MUTEX_INITIALIZER;
-/* GetProcAddress and IAT imports for base DLLs (ntdll, user32) can resolve to in-image .text thunks
- * rather than raw host ELF pointers inside [__executable_start, etext). Cache those thunk addresses
- * once per module so runtime_proc() and runtime_takes_unicode() recognize DefWindowProc/DefDlgProc/
- * DefMDIChildProc and NtdllDefWindowProc/NtdllDialogWndProc A/W identically to Windows on both x64 and i386. */
-__attribute__((noinline)) void tt_user32::base_defprocs_init(void)
+static const char *const pe_defproc_names[4] = { "DefWindowProcA", "DefWindowProcW", "DefDlgProcA", "DefDlgProcW" };
+static WNDPROC pe_defproc_cache[4];
+/* Return the PE-facing in-image thunk (matching GetProcAddress(user32.dll, name)) for a default window/dialog
+ * procedure, falling back to the host ELF pointer only if user32.dll is not yet registered as a module. */
+WNDPROC tt_user32::pe_defproc(int id, WNDPROC fallback)
+{
+    WNDPROC cached = __atomic_load_n(&pe_defproc_cache[id], __ATOMIC_ACQUIRE);
+    if (cached) return cached;
+    if (tt_module *u32 = tt_find_module_by_name("user32.dll")) {
+        if (void *fn = tt_get_proc_address(u32, pe_defproc_names[id], 0)) {
+            __atomic_store_n(&pe_defproc_cache[id], (WNDPROC)fn, __ATOMIC_RELEASE);
+            return (WNDPROC)fn;
+        }
+    }
+    return fallback;
+}
+/* Cache the host ELF target pointers of the A/W default procedures once; tt_builtin_thunk_target()
+ * unwraps any builtin DLL's in-image .text thunk (including user32 -> ntdll forwarders and
+ * TITANIA_RELAY=1 trampolines) back to these exact targets on both x64 and i386. */
+static __attribute__((noinline)) void defproc_targets_init(void)
 {
     pthread_mutex_lock(&defprocs_lock);
-    if (base_defprocs.state >= 2) { pthread_mutex_unlock(&defprocs_lock); return; }
-    if (!base_defprocs.nt_size) {
-        if (tt_module *nt = tt_find_module_by_name("ntdll.dll")) {
-            base_defprocs.ansi[3] = tt_get_proc_address(nt, "NtdllDefWindowProc_A", 0);
-            base_defprocs.ansi[4] = tt_get_proc_address(nt, "NtdllDialogWndProc_A", 0);
-            base_defprocs.wide[3] = tt_get_proc_address(nt, "NtdllDefWindowProc_W", 0);
-            base_defprocs.wide[4] = tt_get_proc_address(nt, "NtdllDialogWndProc_W", 0);
-            base_defprocs.nt_lo = (uintptr_t)nt->base;
-            __atomic_store_n(&base_defprocs.nt_size, nt->size, __ATOMIC_RELEASE);
-        }
+    if (!__atomic_load_n(&defproc_targets_state, __ATOMIC_RELAXED)) {
+        defproc_targets[0][0] = (const void *)tt_DefWindowProcA;
+        defproc_targets[0][1] = tt_defdlgproc_a;
+        defproc_targets[0][2] = tt_defmdichildproc_a;
+        defproc_targets[0][3] = tt_builtin_thunk_target(tt_builtin_lookup("user32", "DefFrameProcA"));
+        defproc_targets[1][0] = (const void *)tt_DefWindowProcW;
+        defproc_targets[1][1] = tt_defdlgproc_w;
+        defproc_targets[1][2] = tt_defmdichildproc_w;
+        defproc_targets[1][3] = tt_builtin_thunk_target(tt_builtin_lookup("user32", "DefFrameProcW"));
+        __atomic_store_n(&defproc_targets_state, 1, __ATOMIC_RELEASE);
     }
-    if (!base_defprocs.u32_size) {
-        if (tt_module *u32 = tt_find_module_by_name("user32.dll")) {
-            base_defprocs.ansi[0] = tt_get_proc_address(u32, "DefWindowProcA", 0);
-            base_defprocs.ansi[1] = tt_get_proc_address(u32, "DefDlgProcA", 0);
-            base_defprocs.ansi[2] = tt_get_proc_address(u32, "DefMDIChildProcA", 0);
-            base_defprocs.wide[0] = tt_get_proc_address(u32, "DefWindowProcW", 0);
-            base_defprocs.wide[1] = tt_get_proc_address(u32, "DefDlgProcW", 0);
-            base_defprocs.wide[2] = tt_get_proc_address(u32, "DefMDIChildProcW", 0);
-            base_defprocs.u32_lo = (uintptr_t)u32->base;
-            __atomic_store_n(&base_defprocs.u32_size, u32->size, __ATOMIC_RELEASE);
-        }
-    }
-    if (base_defprocs.nt_size && base_defprocs.u32_size)
-        __atomic_store_n(&base_defprocs.state, 2, __ATOMIC_RELEASE);
-    else if (base_defprocs.nt_size || base_defprocs.u32_size)
-        __atomic_store_n(&base_defprocs.state, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&defprocs_lock);
 }
 __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
 {
-    if (p == (const void *)tt_DefWindowProcA || p == tt_defdlgproc_a || p == tt_defmdichildproc_a) return false;
-    if (p == (const void *)tt_DefWindowProcW || p == tt_defdlgproc_w || p == tt_defmdichildproc_w) return true;
-    if (!runtime_proc_elf(p)) {
-        if (__atomic_load_n(&base_defprocs.u32_size, __ATOMIC_ACQUIRE)) {
-            for (int i = 0; i < 3; i++) {
-                if (base_defprocs.ansi[i] && p == base_defprocs.ansi[i]) return false;
-                if (base_defprocs.wide[i] && p == base_defprocs.wide[i]) return true;
-            }
-        }
-        if (__atomic_load_n(&base_defprocs.nt_size, __ATOMIC_ACQUIRE)) {
-            for (int i = 3; i < 5; i++) {
-                if (base_defprocs.ansi[i] && p == base_defprocs.ansi[i]) return false;
-                if (base_defprocs.wide[i] && p == base_defprocs.wide[i]) return true;
-            }
-        }
-        return unicode;
+    const void *t = tt_builtin_thunk_target(p);
+    if (!__atomic_load_n(&defproc_targets_state, __ATOMIC_ACQUIRE)) defproc_targets_init();
+    for (int i = 0; i < 4; i++) {
+        if (defproc_targets[0][i] && t == defproc_targets[0][i]) return false;
+        if (defproc_targets[1][i] && t == defproc_targets[1][i]) return true;
     }
+    if (!runtime_proc_elf(t)) return unicode;
     return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w ? w->unicode : unicode);
 }
 static WCHAR acp_char(const char *b, int n)

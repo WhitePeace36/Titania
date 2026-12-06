@@ -292,6 +292,7 @@ tt_class *tt_user32::find_or_system_class(const void *name, bool unicode)
     int extra = 0, kind = -1; UINT style = 0;
     WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
     if (!proc) return NULL;
+    if (is_builtin_proc((const void *)proc, tt_defdlgproc_w)) proc = pe_defproc(PE_DEFDLG_W, proc);
     WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
     register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
     pthread_mutex_lock(&win_lock);
@@ -304,7 +305,10 @@ tt_class *tt_user32::find_or_system_class(const void *name, bool unicode)
 static WNDPROC class_proc_for(const tt_class *c, bool want)
 {
     if (!c->dual) return proc_for(c->proc, c->unicode, want);
-    return !want && (const void *)c->proc == tt_defdlgproc_w ? (WNDPROC)tt_defdlgproc_a : c->proc;
+    if (is_builtin_proc((const void *)c->proc, tt_defdlgproc_w))
+        return want ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w)
+                    : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
+    return c->proc;
 }
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
  * another thread in between took the class kind instead of its creating API's) */
