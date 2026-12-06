@@ -1372,6 +1372,28 @@ static void test_iocp_parity_371(void)
         CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, (T371_OA *)bad, 0, FALSE) == (NTSTATUS)0xC0000005);
         T371_OA bad_sd = { sizeof(T371_OA), NULL, NULL, 0, bad, NULL };
         CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, &bad_sd, 0, FALSE) == (NTSTATUS)0xC0000005);
+        /* M1: valid SD with SE_DACL_PRESENT/SE_SACL_PRESENT clear must ignore stale Dacl/Sacl pointers;
+         * with SE_DACL_PRESENT set, bogus Dacl pointer must return STATUS_ACCESS_VIOLATION. */
+        SECURITY_DESCRIPTOR sd_unpresent;
+        memset(&sd_unpresent, 0, sizeof sd_unpresent);
+        sd_unpresent.Revision = SECURITY_DESCRIPTOR_REVISION;
+        sd_unpresent.Control = 0;   /* neither SE_DACL_PRESENT nor SE_SACL_PRESENT */
+        sd_unpresent.Sacl = (PACL)bad;
+        sd_unpresent.Dacl = (PACL)bad;
+        T371_OA oa_sd_ok = { sizeof(T371_OA), NULL, NULL, 0, &sd_unpresent, NULL };
+        CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, &oa_sd_ok, 0, FALSE) == 0 && ev != NULL);
+        if (ev) { CloseHandle(ev); ev = NULL; }
+        sd_unpresent.Control = SE_DACL_PRESENT;
+        CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, &oa_sd_ok, 0, FALSE) == (NTSTATUS)0xC0000005);
+        /* L3: NtCreateKeyedEvent probes oa->SecurityDescriptor symmetrically */
+        if (pNtCreateKeyed) {
+            HANDLE ke_sd = NULL;
+            CHECK(pNtCreateKeyed(&ke_sd, 0xF0003, &bad_sd, 0) == (NTSTATUS)0xC0000005);
+            CHECK(pNtCreateKeyed(&ke_sd, 0xF0003, &oa_sd_ok, 0) == (NTSTATUS)0xC0000005);
+            sd_unpresent.Control = 0;
+            CHECK(pNtCreateKeyed(&ke_sd, 0xF0003, &oa_sd_ok, 0) == 0 && ke_sd != NULL);
+            if (ke_sd) CloseHandle(ke_sd);
+        }
         WCHAR nm[] = L"ev_pseudo"; T371_USTR u = { sizeof nm - 2, sizeof nm, nm };
         const LONG_PTR pseudos[] = { -1, -2, -4, -5, -6 };
         for (size_t i = 0; i < sizeof pseudos / sizeof pseudos[0]; i++) {
