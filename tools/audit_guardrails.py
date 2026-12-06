@@ -6,9 +6,9 @@ recurring across new code:
 
   1. xmm-spills-and-canary:
        Disassembles compiled x86_64 hot-path object files (sync.o, rtl_sync.o,
-       user32_rawinput.o, user32_input.o, user32_msg.o) via `objdump -dr -C`
-       and enforces 0 XMM6-15 spills and 0 `__stack_chk_fail` calls in
-       designated hot WINAPI fast-path symbols.
+       iocp.o, kernel32.o, user32_rawinput.o, user32_input.o, user32_msg.o) via
+       `objdump -dr -C` and enforces 0 XMM6-15 spills and 0 `__stack_chk_fail`
+       calls in designated hot WINAPI fast-path symbols.
   2. cond-monotonic-timedwait:
        Flags `pthread_cond_timedwait` paired with a `CLOCK_MONOTONIC` deadline
        (Titania's `tt_cond_wait` ignores `pthread_condattr_setclock` and always
@@ -149,6 +149,10 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_RtlConvertExclusiveToShared",
         "tt_RtlConvertSharedToExclusive",
     ),
+    "iocp.o": (
+        "tt_GetOverlappedResult",
+        "tt_GetOverlappedResultEx",
+    ),
     "kernel32.o": (
         "tt_QueryPerformanceCounter",
         "tt_QueryPerformanceFrequency",
@@ -208,12 +212,6 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "Verified-safe macro: TT_COLD_FN callee has noinline/cold/used and full caller-saved + memory clobbers",
     ("inline-asm-call-clobbers", "src/vcruntime.cpp", "peek_word"):
         "Verified-safe helper: calls pure-asm tt_peek_word (not guest/C++ code) with explicit memory clobber; intentionally inline to avoid XMM6-15 spills",
-
-    # Check 5: Known pending User32 raw WNDPROC pointer equality sites
-    ("raw-wndproc-compare", "src/user32_window.cpp", "create_window:tt_defdlgproc_w"):
-        "User32 sibling batch pending: raw WNDPROC == tt_defdlgproc_w without thunk unwrap",
-    ("raw-wndproc-compare", "src/user32.cpp", "class_proc_for:tt_defdlgproc_w"):
-        "BUG (pending fix, User32 sibling): raw WNDPROC == tt_defdlgproc_w without thunk unwrap",
 
     # Check 7: Known pending hot-path builtin lookups in rtl_sync.cpp
     ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "api:tt_builtin_lookup"):
