@@ -1961,6 +1961,59 @@ static int topic369_seh_tests(void)
     printf("topic369_seh_tests: %s\n", ok ? "ok" : "FAIL");
     return ok;
 }
+
+typedef ULONG (WINAPI *pRtlWalkFrameChain_t)(void **, ULONG, ULONG);
+typedef void  (WINAPI *pRtlGetCallersAddress_t)(void **, void **);
+
+static __attribute__((noinline)) int t388_leaf_check(pRtlWalkFrameChain_t pWalk, pRtlGetCallersAddress_t pCallers)
+{
+    int ok = 1;
+    void *bt[16] = { 0 }, *wc0[16] = { 0 }, *wc1[16] = { 0 }, *wskip[16] = { 0 };
+    USHORT nbt = RtlCaptureStackBackTrace(0, 16, bt, NULL);
+    ULONG n0 = pWalk(wc0, 16, 0);
+    ULONG n1 = pWalk(wc1, 16, 1 /* RTL_WALK_USER_MODE_STACK */);
+    if (nbt < 3 || n0 != nbt || n1 != nbt) { printf("t388 walk count mismatch: bt=%u n0=%lu n1=%lu\n", nbt, n0, n1); ok = 0; }
+    for (ULONG i = 1; i < n0 && i < nbt; i++) {
+        if (wc0[i] != bt[i] || wc1[i] != bt[i]) { printf("t388 frame %lu mismatch\n", i); ok = 0; }
+    }
+    ULONG ns = pWalk(wskip, 16, 1u << 8);
+    if (ns + 1 != n0 || (ns > 0 && wskip[0] != bt[1])) { printf("t388 skip1 mismatch: ns=%lu n0=%lu\n", ns, n0); ok = 0; }
+    ULONG ns2 = pWalk(wskip, 16, (2u << 8) | 1u);
+    if (ns2 + 2 != n0 || (ns2 > 0 && wskip[0] != bt[2])) { printf("t388 skip2 mismatch: ns2=%lu n0=%lu\n", ns2, n0); ok = 0; }
+
+    /* Edge cases: NULL/0/skip>=count/unmapped output buffer (zero faults) */
+    if (pWalk(NULL, 16, 0) != 0) ok = 0;
+    if (pWalk(wc0, 0, 0) != 0) ok = 0;
+    if (pWalk(wc0, 2, 2u << 8) != 0) ok = 0;
+    if (pWalk((void **)(ULONG_PTR)0x1000, 4, 0) != 0) ok = 0;
+
+    /* RtlGetCallersAddress matches bt[1] and bt[2], and is NULL-safe */
+    void *c1 = (void *)0xdead, *c2 = (void *)0xbeef;
+    pCallers(&c1, &c2);
+    if (c1 != bt[1] || c2 != bt[2]) { printf("t388 callers mismatch: c1=%p/%p c2=%p/%p\n", c1, bt[1], c2, bt[2]); ok = 0; }
+    pCallers(NULL, NULL);
+    void *only1 = NULL, *only2 = NULL;
+    pCallers(&only1, NULL);
+    pCallers(NULL, &only2);
+    if (only1 != bt[1] || only2 != bt[2]) { printf("t388 callers null-param mismatch\n"); ok = 0; }
+    return ok;
+}
+static __attribute__((noinline)) int t388_mid_call(pRtlWalkFrameChain_t pWalk, pRtlGetCallersAddress_t pCallers)
+{
+    volatile int guard = 1;
+    int r = t388_leaf_check(pWalk, pCallers);
+    return r + (guard - 1);
+}
+static int topic388_stackwalk_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    pRtlWalkFrameChain_t pWalk = (pRtlWalkFrameChain_t)GetProcAddress(nt, "RtlWalkFrameChain");
+    pRtlGetCallersAddress_t pCallers = (pRtlGetCallersAddress_t)GetProcAddress(nt, "RtlGetCallersAddress");
+    if (!pWalk || !pCallers) { printf("topic388_stackwalk_tests: missing exports\n"); return 0; }
+    int ok = t388_mid_call(pWalk, pCallers);
+    printf("topic388_stackwalk_tests: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -2015,6 +2068,7 @@ int main(int argc, char **argv) {
     if (!md5_seh_tests()) ok = 0;
     if (!seh_context_parity_364()) ok = 0;
     if (!topic369_seh_tests()) ok = 0;
+    if (!topic388_stackwalk_tests()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;

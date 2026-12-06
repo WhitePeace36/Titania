@@ -4020,6 +4020,53 @@ int main(int argc, char **argv)
         }
 #endif
     }
+    /* Topic 388: RtlAddProcessTrustLabelAce */
+    {
+        typedef NTSTATUS (WINAPI *add_trust_t)(PACL, DWORD, DWORD, PSID, DWORD, DWORD);
+        add_trust_t pAddTrust = (add_trust_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlAddProcessTrustLabelAce");
+        CHECK(pAddTrust != NULL);
+        if (pAddTrust) {
+            SID_IDENTIFIER_AUTHORITY trust_auth = { { 0, 0, 0, 0, 0, 19 } }; /* SECURITY_PROCESS_TRUST_AUTHORITY */
+            PSID trust_sid = NULL;
+            CHECK(AllocateAndInitializeSid(&trust_auth, 2, 512, 4096, 0, 0, 0, 0, 0, 0, &trust_sid));
+            BYTE acl_buf[128];
+            PACL acl = (PACL)acl_buf;
+            CHECK(InitializeAcl(acl, sizeof acl_buf, ACL_REVISION));
+
+            /* Invalid type / mask / sid / acl / revision */
+            CHECK(pAddTrust(acl, ACL_REVISION, 0, trust_sid, 0x11, 0x1) == (NTSTATUS)0xC000000D);
+            CHECK(pAddTrust(acl, ACL_REVISION, 0, trust_sid, 0x14, 0x01000000) == (NTSTATUS)0xC000000D);
+            CHECK(pAddTrust(acl, ACL_REVISION, 0, NULL, 0x14, 0x1) == (NTSTATUS)0xC0000078);
+            CHECK(pAddTrust(NULL, ACL_REVISION, 0, trust_sid, 0x14, 0x1) == (NTSTATUS)0xC0000077);
+            CHECK(pAddTrust(acl, 1, 0, trust_sid, 0x14, 0x1) == (NTSTATUS)0xC0000059);
+            CHECK(pAddTrust(acl, 5, 0, trust_sid, 0x14, 0x1) == (NTSTATUS)0xC0000059);
+            CHECK(acl->AceCount == 0);
+
+            /* Valid append */
+            CHECK(pAddTrust(acl, ACL_REVISION, 0x03, trust_sid, 0x14, 0x00100001) == 0);
+            CHECK(acl->AceCount == 1 && acl->AclRevision == ACL_REVISION);
+            void *ace_ptr = NULL;
+            CHECK(GetAce(acl, 0, &ace_ptr) && ace_ptr != NULL);
+            if (ace_ptr) {
+                BYTE *a = (BYTE *)ace_ptr;
+                WORD sz = 0; DWORD mask = 0;
+                memcpy(&sz, a + 2, 2); memcpy(&mask, a + 4, 4);
+                CHECK(a[0] == 0x14 && a[1] == 0x03 && sz == 8 + GetLengthSid(trust_sid) && mask == 0x00100001);
+                CHECK(EqualSid(a + 8, trust_sid));
+            }
+            /* Higher revision raises ACL revision */
+            CHECK(pAddTrust(acl, ACL_REVISION_DS, 0, trust_sid, 0x14, 0x00000001) == 0);
+            CHECK(acl->AceCount == 2 && acl->AclRevision == ACL_REVISION_DS);
+
+            /* Insufficient ACL capacity -> STATUS_ALLOTTED_SPACE_EXCEEDED */
+            BYTE small_buf[16];
+            PACL small_acl = (PACL)small_buf;
+            CHECK(InitializeAcl(small_acl, sizeof small_buf, ACL_REVISION));
+            CHECK(pAddTrust(small_acl, ACL_REVISION, 0, trust_sid, 0x14, 0x1) == (NTSTATUS)0xC0000099);
+
+            FreeSid(trust_sid);
+        }
+    }
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

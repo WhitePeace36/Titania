@@ -1387,6 +1387,42 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Topic 388: i386 RtlWalkFrameChain & RtlGetCallersAddress */
+    {
+        typedef ULONG (WINAPI *walk_t)(void **, ULONG, ULONG);
+        typedef void  (WINAPI *callers_t)(void **, void **);
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        walk_t pWalk = (walk_t)GetProcAddress(nt, "RtlWalkFrameChain");
+        callers_t pCallers = (callers_t)GetProcAddress(nt, "RtlGetCallersAddress");
+        CHECK(pWalk != NULL && pCallers != NULL);
+        if (pWalk && pCallers) {
+            void *bt[16] = { 0 }, *wc0[16] = { 0 }, *wc1[16] = { 0 }, *wskip[16] = { 0 };
+            USHORT nbt = RtlCaptureStackBackTrace(0, 16, bt, NULL);
+            ULONG n0 = pWalk(wc0, 16, 0);
+            ULONG n1 = pWalk(wc1, 16, 1);
+            CHECK(nbt >= 2 && n0 == nbt && n1 == nbt);
+            for (ULONG i = 1; i < n0 && i < nbt; i++) {
+                CHECK(wc0[i] == bt[i] && wc1[i] == bt[i]);
+            }
+            ULONG ns = pWalk(wskip, 16, 1u << 8);
+            CHECK(ns + 1 == n0 && (ns == 0 || wskip[0] == bt[1]));
+            CHECK(pWalk(NULL, 16, 0) == 0);
+            CHECK(pWalk(wc0, 0, 0) == 0);
+            CHECK(pWalk(wc0, 1, 1u << 8) == 0);
+            CHECK(pWalk((void **)0x1000, 4, 0) == 0);
+
+            void *c1 = (void *)0xdead, *c2 = (void *)0xbeef;
+            pCallers(&c1, &c2);
+            CHECK(c1 == (nbt > 1 ? bt[1] : NULL));
+            CHECK(c2 == (nbt > 2 ? bt[2] : NULL));
+            pCallers(NULL, NULL);
+            void *o1 = NULL, *o2 = NULL;
+            pCallers(&o1, NULL);
+            pCallers(NULL, &o2);
+            CHECK(o1 == c1 && o2 == c2);
+        }
+    }
+
     VirtualFree(code_mem, 0, MEM_RELEASE);
     if (!fails) printf("SEH32 OK\n");
     return fails;

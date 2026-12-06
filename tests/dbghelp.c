@@ -569,12 +569,294 @@ static void test_dbghelp_318(void)
     CHECK(UnDecorateSymbolNameW(NULL, undw, 128, 0) == 0);
 }
 
+static size_t pdb_append_u16(BYTE *b, size_t o, WORD v) { memcpy(b + o, &v, 2); return o + 2; }
+static size_t pdb_append_u32(BYTE *b, size_t o, DWORD v) { memcpy(b + o, &v, 4); return o + 4; }
+static size_t pdb_append_str(BYTE *b, size_t o, const char *s) { size_t n = strlen(s) + 1; memcpy(b + o, s, n); return o + n; }
+
+static BOOL write_test_pdb_388(const char *path)
+{
+    BYTE *img = (BYTE *)calloc(7, 4096);
+    if (!img) return FALSE;
+    /* Stream 1 (block 4): PDB Info with named stream "srcsrv" -> stream 3 */
+    BYTE *s1 = img + 4 * 4096;
+    size_t o1 = 0;
+    o1 = pdb_append_u32(s1, o1, 20000404);
+    o1 = pdb_append_u32(s1, o1, 1);
+    o1 = pdb_append_u32(s1, o1, 1);
+    for (int i = 0; i < 16; i++) s1[o1++] = (BYTE)(i + 1);
+    o1 = pdb_append_u32(s1, o1, 7);
+    o1 = pdb_append_str(s1, o1, "srcsrv");
+    o1 = pdb_append_u32(s1, o1, 1); /* size */
+    o1 = pdb_append_u32(s1, o1, 2); /* cap */
+    o1 = pdb_append_u32(s1, o1, 1); /* present words */
+    o1 = pdb_append_u32(s1, o1, 1); /* present bit 0 */
+    o1 = pdb_append_u32(s1, o1, 0); /* deleted words */
+    o1 = pdb_append_u32(s1, o1, 0); /* key name offset */
+    o1 = pdb_append_u32(s1, o1, 3); /* val stream index */
+
+    /* Stream 2 (block 5): TPI stream with 7 records (0x1000..0x1006) */
+    BYTE *s2 = img + 5 * 4096;
+    size_t o2 = 56;
+    /* 0x1000: LF_BITFIELD (utype=0x0075 T_UINT4, len=5, pos=2) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1205);
+        o2 = pdb_append_u32(s2, o2, 0x0075);
+        s2[o2++] = 5; s2[o2++] = 2;
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1001: LF_POINTER (referent=0x1004, PTR_64 size 8) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1002);
+        o2 = pdb_append_u32(s2, o2, 0x1004);
+        o2 = pdb_append_u32(s2, o2, 0x0001000C);
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1002: LF_ARRAY (elem=0x0074 T_INT4, idx=0x0075, size=16) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1503);
+        o2 = pdb_append_u32(s2, o2, 0x0074);
+        o2 = pdb_append_u32(s2, o2, 0x0075);
+        o2 = pdb_append_u16(s2, o2, 16);
+        o2 = pdb_append_str(s2, o2, "");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1003: LF_FIELDLIST for TestPacket */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1203);
+        o2 = pdb_append_u16(s2, o2, 0x150D); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u32(s2, o2, 0x0074); o2 = pdb_append_u16(s2, o2, 0);  o2 = pdb_append_str(s2, o2, "id");
+        o2 = pdb_append_u16(s2, o2, 0x150D); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u32(s2, o2, 0x1000); o2 = pdb_append_u16(s2, o2, 4);  o2 = pdb_append_str(s2, o2, "flags");
+        o2 = pdb_append_u16(s2, o2, 0x150D); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u32(s2, o2, 0x1001); o2 = pdb_append_u16(s2, o2, 8);  o2 = pdb_append_str(s2, o2, "next");
+        o2 = pdb_append_u16(s2, o2, 0x150D); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u32(s2, o2, 0x1002); o2 = pdb_append_u16(s2, o2, 16); o2 = pdb_append_str(s2, o2, "data");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1004: LF_STRUCTURE "TestPacket" (size=32, 4 fields) */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1505);
+        o2 = pdb_append_u16(s2, o2, 4);
+        o2 = pdb_append_u16(s2, o2, 0);
+        o2 = pdb_append_u32(s2, o2, 0x1003);
+        o2 = pdb_append_u32(s2, o2, 0);
+        o2 = pdb_append_u32(s2, o2, 0);
+        o2 = pdb_append_u16(s2, o2, 32);
+        o2 = pdb_append_str(s2, o2, "TestPacket");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1005: LF_FIELDLIST for TestColor */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1203);
+        o2 = pdb_append_u16(s2, o2, 0x1502); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u16(s2, o2, 1); o2 = pdb_append_str(s2, o2, "ColorRed");
+        o2 = pdb_append_u16(s2, o2, 0x1502); o2 = pdb_append_u16(s2, o2, 0); o2 = pdb_append_u16(s2, o2, 7); o2 = pdb_append_str(s2, o2, "ColorBlue");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    /* 0x1006: LF_ENUM "TestColor" */
+    {
+        size_t start = o2; o2 += 2;
+        o2 = pdb_append_u16(s2, o2, 0x1507);
+        o2 = pdb_append_u16(s2, o2, 2);
+        o2 = pdb_append_u16(s2, o2, 0);
+        o2 = pdb_append_u32(s2, o2, 0x0074);
+        o2 = pdb_append_u32(s2, o2, 0x1005);
+        o2 = pdb_append_str(s2, o2, "TestColor");
+        WORD rl = (WORD)(o2 - start - 2); memcpy(s2 + start, &rl, 2);
+    }
+    size_t h = 0;
+    h = pdb_append_u32(s2, h, 20040203);
+    h = pdb_append_u32(s2, h, 56);
+    h = pdb_append_u32(s2, h, 0x1000);
+    h = pdb_append_u32(s2, h, 0x1007);
+    h = pdb_append_u32(s2, h, (DWORD)(o2 - 56));
+
+    /* Stream 3 (block 6): srcsrv */
+    static const char srcsrv_txt[] =
+        "SRCSRV: ini ------------------------------------------------\r\n"
+        "VERSION=1\r\n"
+        "SRCSRV: source files ---------------------------------------\r\n"
+        "c:\\src\\packet.c*repo*main*123\r\n"
+        "SRCSRV: end ------------------------------------------------\r\n";
+    size_t o3 = sizeof(srcsrv_txt) - 1;
+    memcpy(img + 6 * 4096, srcsrv_txt, o3);
+
+    /* Block 3: Stream directory */
+    BYTE *dir = img + 3 * 4096;
+    size_t od = 0;
+    od = pdb_append_u32(dir, od, 4);
+    od = pdb_append_u32(dir, od, 0);
+    od = pdb_append_u32(dir, od, (DWORD)o1);
+    od = pdb_append_u32(dir, od, (DWORD)o2);
+    od = pdb_append_u32(dir, od, (DWORD)o3);
+    od = pdb_append_u32(dir, od, 4);
+    od = pdb_append_u32(dir, od, 5);
+    od = pdb_append_u32(dir, od, 6);
+
+    /* Block 2: Directory block map */
+    pdb_append_u32(img + 2 * 4096, 0, 3);
+
+    /* Block 0: Superblock */
+    static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
+    memcpy(img, magic, 32);
+    size_t os = 32;
+    os = pdb_append_u32(img, os, 4096);
+    os = pdb_append_u32(img, os, 1);
+    os = pdb_append_u32(img, os, 7);
+    os = pdb_append_u32(img, os, (DWORD)od);
+    os = pdb_append_u32(img, os, 0);
+    os = pdb_append_u32(img, os, 2);
+
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) { free(img); return FALSE; }
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, img, 7 * 4096, &wr, NULL) && wr == 7 * 4096;
+    CloseHandle(hf);
+    free(img);
+    return ok;
+}
+
+static void test_dbghelp_388(void)
+{
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    CHECK(dh != NULL);
+    typedef BOOL (WINAPI *gtfn_t)(HANDLE, ULONG64, const char *, PSYMBOL_INFO);
+    typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD64, ULONG, DWORD, void *);
+    typedef BOOL (WINAPI *sft_t)(HANDLE, ULONG64, const char *, void **, DWORD *);
+    typedef BOOL (WINAPI *sftw_t)(HANDLE, ULONG64, const WCHAR *, void **, DWORD *);
+    gtfn_t pGetTypeFromName = (gtfn_t)GetProcAddress(dh, "SymGetTypeFromName");
+    gti_t  pGetTypeInfo     = (gti_t)GetProcAddress(dh, "SymGetTypeInfo");
+    sft_t  pSrcTok          = (sft_t)GetProcAddress(dh, "SymGetSourceFileToken");
+    sftw_t pSrcTokW         = (sftw_t)GetProcAddress(dh, "SymGetSourceFileTokenW");
+    CHECK(pGetTypeFromName && pGetTypeInfo && pSrcTok && pSrcTokW);
+    if (!pGetTypeFromName || !pGetTypeInfo || !pSrcTok || !pSrcTokW) return;
+
+    BYTE sbuf[sizeof(SYMBOL_INFO) + 128];
+    PSYMBOL_INFO si = (PSYMBOL_INFO)sbuf;
+    memset(sbuf, 0, sizeof sbuf);
+    si->SizeOfStruct = sizeof(SYMBOL_INFO);
+    si->MaxNameLen = 128;
+    DWORD tag = 0; void *tok = NULL; DWORD toksz = 0;
+
+    /* Error paths: uninitialized handle, missing module, invalid args, module without PDB */
+    HANDLE bad = (HANDLE)(ULONG_PTR)0x123456;
+    SetLastError(0);
+    CHECK(!pGetTypeFromName(bad, 0x1000, "Foo", si) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(!pGetTypeInfo(bad, 0x1000, 0x1000, 0, &tag) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(!pSrcTok(bad, 0x1000, "a.c", &tok, &toksz) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(!pSrcTokW(bad, 0x1000, L"a.c", &tok, &toksz) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    SetLastError(0);
+    CHECK(!pGetTypeFromName(proc, 0x77770000, "Foo", si) && GetLastError() == ERROR_MOD_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!pGetTypeInfo(proc, 0x77770000, 0x1000, 0, &tag) && GetLastError() == ERROR_MOD_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!pSrcTok(proc, 0x77770000, "a.c", &tok, &toksz) && GetLastError() == ERROR_MOD_NOT_FOUND);
+
+    DWORD64 nt_base = (DWORD64)(ULONG_PTR)GetModuleHandleA("ntdll.dll");
+    SetLastError(0);
+    CHECK(!pGetTypeFromName(proc, nt_base, NULL, si) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!pGetTypeInfo(proc, nt_base, 0x1000, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!pSrcTok(proc, nt_base, NULL, &tok, &toksz) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!pSrcTok(proc, nt_base, "a.c", NULL, &toksz) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!pGetTypeFromName(proc, nt_base, "NoSuchType", si) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!pGetTypeInfo(proc, nt_base, 0x1000, 0, &tag) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!pSrcTok(proc, nt_base, "a.c", &tok, &toksz) && GetLastError() == ERROR_NOT_FOUND);
+
+    /* Real synthetic MSF 7.00 PDB with TPI + srcsrv */
+    char tmp[MAX_PATH] = { 0 }, pdb[MAX_PATH] = { 0 };
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(pdb, sizeof pdb, "%s\\tt_test_388.pdb", tmp);
+    CHECK(write_test_pdb_388(pdb));
+    DWORD64 fbase = 0x51000000ULL;
+    CHECK(SymLoadModule64(proc, NULL, pdb, "tt_test_388", fbase, 0x10000) == fbase);
+
+    /* SymGetTypeFromName -> TestPacket */
+    memset(sbuf, 0, sizeof sbuf);
+    si->SizeOfStruct = sizeof(SYMBOL_INFO);
+    si->MaxNameLen = 128;
+    CHECK(pGetTypeFromName(proc, fbase, "TestPacket", si));
+    CHECK(si->Tag == 11 /* SymTagUDT */ && si->Size == 32 && si->TypeIndex == 0x1004 && !strcmp(si->Name, "TestPacket"));
+
+    /* SymGetTypeInfo on TestPacket */
+    DWORD64 tlen = 0; DWORD udtk = 99, nch = 0; WCHAR *wname = NULL;
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 0 /* TI_GET_SYMTAG */, &tag) && tag == 11);
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 24 /* TI_GET_UDTKIND */, &udtk) && udtk == 0);
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 2 /* TI_GET_LENGTH */, &tlen) && tlen == 32);
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 1 /* TI_GET_SYMNAME */, &wname) && wname && !wcscmp(wname, L"TestPacket"));
+    if (wname) LocalFree(wname);
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 13 /* TI_GET_CHILDRENCOUNT */, &nch) && nch == 4);
+
+    struct { ULONG Count, Start, ChildId[4]; } fc = { 4, 0, { 0, 0, 0, 0 } };
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 7 /* TI_FINDCHILDREN */, &fc));
+    /* Child 0: int id @ offset 0 */
+    DWORD off = 99, ctid = 0, bt = 0; wname = NULL;
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[0], 1, &wname) && wname && !wcscmp(wname, L"id"));
+    if (wname) LocalFree(wname);
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[0], 10 /* TI_GET_OFFSET */, &off) && off == 0);
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[0], 4 /* TI_GET_TYPEID */, &ctid) && ctid == 0x0074);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 5 /* TI_GET_BASETYPE */, &bt) && bt == 6 /* btInt */);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 2 /* TI_GET_LENGTH */, &tlen) && tlen == 4);
+    /* Child 1: bitfield flags @ offset 4, bitpos 2, length 5 */
+    DWORD bpos = 99; wname = NULL;
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[1], 1, &wname) && wname && !wcscmp(wname, L"flags"));
+    if (wname) LocalFree(wname);
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[1], 10, &off) && off == 4);
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[1], 14 /* TI_GET_BITPOSITION */, &bpos) && bpos == 2);
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[1], 2, &tlen) && tlen == 5);
+    /* Child 2: pointer next @ offset 8 */
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[2], 4, &ctid) && ctid == 0x1001);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 0, &tag) && tag == 14 /* SymTagPointerType */);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 2, &tlen) && tlen == 8);
+    /* Child 3: array data[4] @ offset 16 */
+    DWORD arr_cnt = 0;
+    CHECK(pGetTypeInfo(proc, fbase, fc.ChildId[3], 4, &ctid) && ctid == 0x1002);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 0, &tag) && tag == 15 /* SymTagArrayType */);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 2, &tlen) && tlen == 16);
+    CHECK(pGetTypeInfo(proc, fbase, ctid, 12 /* TI_GET_COUNT */, &arr_cnt) && arr_cnt == 4);
+
+    /* SymGetTypeFromName -> TestColor enum */
+    memset(sbuf, 0, sizeof sbuf);
+    si->SizeOfStruct = sizeof(SYMBOL_INFO);
+    si->MaxNameLen = 128;
+    CHECK(pGetTypeFromName(proc, fbase, "TestColor", si));
+    CHECK(si->Tag == 12 /* SymTagEnum */ && si->TypeIndex == 0x1006);
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 5, &bt) && bt == 6);
+    CHECK(pGetTypeInfo(proc, fbase, si->TypeIndex, 13, &nch) && nch == 2);
+
+    /* SymGetSourceFileToken / SymGetSourceFileTokenW */
+    tok = NULL; toksz = 0;
+    CHECK(pSrcTok(proc, fbase, "c:\\src\\packet.c", &tok, &toksz) && tok && strstr((const char *)tok, "repo*main*123") && toksz == strlen((const char *)tok) + 1);
+    tok = NULL; toksz = 0;
+    CHECK(pSrcTok(proc, fbase, "packet.c", &tok, &toksz) && tok && strstr((const char *)tok, "repo*main*123"));
+    tok = NULL; toksz = 0;
+    CHECK(pSrcTokW(proc, fbase, L"packet.c", &tok, &toksz) && tok && wcsstr((const WCHAR *)tok, L"repo*main*123") && toksz == (wcslen((const WCHAR *)tok) + 1) * sizeof(WCHAR));
+    SetLastError(0);
+    CHECK(!pSrcTok(proc, fbase, "missing.c", &tok, &toksz) && GetLastError() == ERROR_NOT_FOUND && tok == NULL && toksz == 0);
+    SetLastError(0);
+    CHECK(!pSrcTokW(proc, fbase, L"missing.c", &tok, &toksz) && GetLastError() == ERROR_NOT_FOUND && tok == NULL && toksz == 0);
+
+    CHECK(SymUnloadModule64(proc, fbase));
+    DeleteFileA(pdb);
+}
+
 int main(void)
 {
     proc = GetCurrentProcess();
     test_symbols();
     test_sym32();
     test_dbghelp_318();
+    test_dbghelp_388();
     test_walk();
     test_images();
     test_imagehlp();

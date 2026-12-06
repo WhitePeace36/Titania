@@ -6310,6 +6310,21 @@ static void test_topic382_syscalls(void)
 #endif
 }
 
+static LONG t388_fls_hits = 0;
+static void WINAPI t388_fls_cb(void *val)
+{
+    if (val == (void *)0x388) InterlockedIncrement(&t388_fls_hits);
+}
+struct t388_thr_arg { DWORD fls_idx; void (WINAPI *ldr_shut_thr)(void); LONG after_hits; };
+static DWORD WINAPI t388_ldr_thr_proc(void *arg)
+{
+    struct t388_thr_arg *a = (struct t388_thr_arg *)arg;
+    FlsSetValue(a->fls_idx, (void *)0x388);
+    a->ldr_shut_thr();
+    a->after_hits = t388_fls_hits;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -6335,6 +6350,15 @@ int main(int argc, char **argv)
         test_chkstk();
         printf(fails ? "NTDLL CHKSTK FAIL\n" : "NTDLL CHKSTK OK\n");
         return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "ldrshutdown")) {
+        void (WINAPI *pLdrShutProc)(void) = (void (WINAPI *)(void))GetProcAddress(nt, "LdrShutdownProcess");
+        BOOLEAN (WINAPI *pShutInProg)(void) = (BOOLEAN (WINAPI *)(void))GetProcAddress(nt, "RtlDllShutdownInProgress");
+        if (!pLdrShutProc || !pShutInProg) return 2;
+        if (pShutInProg()) return 3;
+        pLdrShutProc();
+        if (!pShutInProg()) return 4;
+        return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "modaddr")) {
         test_builtin_addr_resolution();
@@ -6793,6 +6817,215 @@ int main(int argc, char **argv)
     test_topic357_parity();
     test_topic372_parity();
     test_topic382_syscalls();
+
+    /* Topic 388: Process, Thread & Debugging Rtl/Ldr internals */
+    {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        /* 1. RtlIsProcessorFeaturePresent matches IsProcessorFeaturePresent */
+        BOOLEAN (WINAPI *pRtlPF)(UINT) = (void *)GetProcAddress(nt, "RtlIsProcessorFeaturePresent");
+        CHECK(pRtlPF != NULL);
+        if (pRtlPF) {
+            for (UINT f = 0; f < 64; f++) {
+                CHECK((pRtlPF(f) != 0) == (IsProcessorFeaturePresent(f) != 0));
+            }
+            CHECK(pRtlPF(63) == 0 && pRtlPF(1000) == 0);
+        }
+
+        /* 2. RtlGetThreadErrorMode / RtlSetThreadErrorMode share state with kernel32 */
+        DWORD (WINAPI *pRtlGtem)(void) = (void *)GetProcAddress(nt, "RtlGetThreadErrorMode");
+        NTSTATUS (WINAPI *pRtlStem)(DWORD, DWORD *) = (void *)GetProcAddress(nt, "RtlSetThreadErrorMode");
+        DWORD (WINAPI *pK32Gtem)(void) = (void *)GetProcAddress(k32, "GetThreadErrorMode");
+        BOOL (WINAPI *pK32Stem)(DWORD, DWORD *) = (void *)GetProcAddress(k32, "SetThreadErrorMode");
+        CHECK(pRtlGtem && pRtlStem && pK32Gtem && pK32Stem);
+        if (pRtlGtem && pRtlStem && pK32Gtem && pK32Stem) {
+            DWORD saved_w = pK32Gtem(), old_w = 0, old_r = 0xdead;
+            CHECK(pRtlStem(0x01, &old_r) == (NTSTATUS)0xC00000EF && old_r == 0xdead);
+            CHECK(pRtlStem(0x80, NULL) == (NTSTATUS)0xC00000EF);
+            CHECK(pRtlStem(0x10, (DWORD *)(ULONG_PTR)0x1000) == (NTSTATUS)0xC0000005);
+            CHECK(pK32Stem(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_w));
+            CHECK(pRtlGtem() == 0x50);
+            CHECK(pRtlStem(0x20, &old_r) == 0 && old_r == 0x50);
+            CHECK(pK32Gtem() == SEM_NOGPFAULTERRORBOX);
+            CHECK(pRtlStem(0, &old_r) == 0 && old_r == 0x20 && pRtlGtem() == 0 && pK32Gtem() == 0);
+            pK32Stem(saved_w, NULL);
+        }
+
+        /* 3. RtlGetProcessHeaps matches GetProcessHeaps */
+        ULONG (WINAPI *pRtlGph)(ULONG, HANDLE *) = (void *)GetProcAddress(nt, "RtlGetProcessHeaps");
+        CHECK(pRtlGph != NULL);
+        if (pRtlGph) {
+            ULONG n0 = pRtlGph(0, NULL);
+            CHECK(n0 >= 1 && n0 == GetProcessHeaps(0, NULL));
+            HANDLE hp = HeapCreate(0, 4096, 0);
+            CHECK(hp != NULL);
+            if (hp) {
+                ULONG n1 = pRtlGph(0, NULL);
+                CHECK(n1 == n0 + 1);
+                HANDLE hs[64] = { (HANDLE)0x1234 };
+                CHECK(pRtlGph(1, hs) == n1 && hs[0] == (HANDLE)0x1234);
+                CHECK(n1 <= 64 && pRtlGph(64, hs) == n1 && hs[0] == GetProcessHeap());
+                int found_hp = 0;
+                for (ULONG i = 0; i < n1; i++) if (hs[i] == hp) found_hp = 1;
+                CHECK(found_hp);
+                HeapDestroy(hp);
+                CHECK(pRtlGph(0, NULL) == n0);
+            }
+        }
+
+        /* 4. RtlCreateQueryDebugBuffer / RtlDestroyQueryDebugBuffer / RtlQueryProcessDebugInformation / RtlQueryProcessHeapInformation */
+        struct rtl_dbg_buf {
+            HANDLE sec_client; void *view_client, *view_target; ULONG_PTR delta;
+            HANDLE ep_client, ep_target, target_pid, target_thread;
+            ULONG flags; SIZE_T offset_free, commit_sz, view_sz;
+            void *modules, *backtraces, *heaps, *locks;
+            void *specific_heap; HANDLE target_proc; void *verifier, *proc_heap;
+            HANDLE cs_handle, cs_owner; void *reserved[4];
+        };
+        struct rtl_proc_mod {
+            void *sec, *mapped_base, *image_base;
+            ULONG image_size, flags;
+            USHORT load_idx, init_idx, load_cnt, name_off;
+            char full_path[256];
+        };
+        struct rtl_proc_mods { ULONG count; struct rtl_proc_mod mods[1]; };
+        struct rtl_heap_info {
+            void *base; ULONG flags; USHORT overhead, bt_idx;
+            SIZE_T allocated, committed;
+            ULONG ntags, nentries, npseudo, pseudo_gran;
+            ULONG reserved[5]; void *tags, *blocks;
+        };
+        struct rtl_proc_heaps { ULONG count; struct rtl_heap_info heaps[1]; };
+
+        struct rtl_dbg_buf *(WINAPI *pCreateDbg)(ULONG, BOOLEAN) = (void *)GetProcAddress(nt, "RtlCreateQueryDebugBuffer");
+        NTSTATUS (WINAPI *pDestroyDbg)(struct rtl_dbg_buf *) = (void *)GetProcAddress(nt, "RtlDestroyQueryDebugBuffer");
+        NTSTATUS (WINAPI *pQueryDbg)(ULONG, ULONG, struct rtl_dbg_buf *) = (void *)GetProcAddress(nt, "RtlQueryProcessDebugInformation");
+        NTSTATUS (WINAPI *pQueryHeap)(struct rtl_dbg_buf *) = (void *)GetProcAddress(nt, "RtlQueryProcessHeapInformation");
+        CHECK(pCreateDbg && pDestroyDbg && pQueryDbg && pQueryHeap);
+        if (pCreateDbg && pDestroyDbg && pQueryDbg && pQueryHeap) {
+            CHECK(pDestroyDbg(NULL) == 0);
+            CHECK(pQueryDbg(0, 1, NULL) == (NTSTATUS)0xC000000D);
+            CHECK(pQueryHeap(NULL) == (NTSTATUS)0xC000000D);
+            struct rtl_dbg_buf *db = pCreateDbg(0, FALSE);
+            CHECK(db != NULL);
+            if (db) {
+                CHECK(pQueryDbg(0x7FFFFFFFu, 1, db) == (NTSTATUS)0xC000000B);
+                HANDLE hp = HeapCreate(0, 4096, 0);
+                void *blk = hp ? HeapAlloc(hp, 0, 256) : NULL;
+                CHECK(pQueryDbg(GetCurrentProcessId(), 0x27 /* MODULES|BT|HEAPS|LOCKS */, db) == 0);
+                CHECK(db->modules != NULL && db->heaps != NULL && db->locks != NULL && db->backtraces != NULL);
+                if (db->modules) {
+                    struct rtl_proc_mods *pm = (struct rtl_proc_mods *)db->modules;
+                    CHECK(pm->count >= 2);
+                    int saw_exe = 0, saw_ntdll = 0, leaked_host = 0;
+                    void *exe_base = (void *)GetModuleHandleA(NULL);
+                    for (ULONG i = 0; i < pm->count; i++) {
+                        const char *fp = pm->mods[i].full_path;
+                        const char *bn = fp + pm->mods[i].name_off;
+                        if (pm->mods[i].image_base == exe_base) saw_exe = 1;
+                        if (pm->mods[i].image_base == (void *)nt) saw_ntdll = 1;
+                        if (fp[0] == '/' || strstr(fp, ".so") || strstr(fp, "titania") || strstr(fp, "/usr/") || strstr(fp, "/lib/"))
+                            leaked_host = 1;
+                        CHECK(pm->mods[i].name_off < 256 && bn[0] != '\0');
+                    }
+                    CHECK(saw_exe && saw_ntdll && !leaked_host);
+                }
+                if (db->heaps) {
+                    struct rtl_proc_heaps *ph = (struct rtl_proc_heaps *)db->heaps;
+                    CHECK(ph->count >= 2 && ph->heaps[0].base == GetProcessHeap());
+                    int found_hp = 0;
+                    for (ULONG i = 0; i < ph->count; i++) {
+                        if (ph->heaps[i].base == hp) {
+                            found_hp = 1;
+                            CHECK(ph->heaps[i].committed >= 4096 && ph->heaps[i].allocated >= 256 && ph->heaps[i].nentries >= 1);
+                        }
+                    }
+                    CHECK(found_hp);
+                }
+                /* Standalone RtlQueryProcessHeapInformation */
+                db->heaps = NULL;
+                CHECK(pQueryHeap(db) == 0 && db->heaps != NULL);
+                if (blk) HeapFree(hp, 0, blk);
+                if (hp) HeapDestroy(hp);
+                CHECK(pDestroyDbg(db) == 0);
+            }
+        }
+
+        /* 5. RtlGetProcessPreferredUILanguages / RtlSetProcessPreferredUILanguages / RtlSetThreadPreferredUILanguages */
+        NTSTATUS (WINAPI *pGetProcUI)(DWORD, ULONG *, WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlGetProcessPreferredUILanguages");
+        NTSTATUS (WINAPI *pSetProcUI)(DWORD, const WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlSetProcessPreferredUILanguages");
+        NTSTATUS (WINAPI *pSetThrUI)(DWORD, const WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlSetThreadPreferredUILanguages");
+        NTSTATUS (WINAPI *pGetThrUI)(DWORD, ULONG *, WCHAR *, ULONG *) = (void *)GetProcAddress(nt, "RtlGetThreadPreferredUILanguages");
+        CHECK(pGetProcUI && pSetProcUI && pSetThrUI && pGetThrUI);
+        if (pGetProcUI && pSetProcUI && pSetThrUI && pGetThrUI) {
+            ULONG cnt = 99, sz = 0; WCHAR lbuf[64];
+            CHECK(pGetProcUI(0x0C /* ID|NAME */, &cnt, NULL, &sz) == (NTSTATUS)0xC000000D);
+            CHECK(pGetProcUI(0x08, &cnt, NULL, NULL) == (NTSTATUS)0xC000000D);
+            sz = 10;
+            CHECK(pGetProcUI(0x08, &cnt, NULL, &sz) == (NTSTATUS)0xC000000D);
+            sz = 0;
+            CHECK(pGetProcUI(0x08, &cnt, NULL, &sz) == 0 && cnt == 0 && sz == 2);
+            CHECK(pSetProcUI(0x08, L"en-US\0de-DE\0en-US\0xx-YY\0", &cnt) == 0 && cnt == 2);
+            sz = 0;
+            CHECK(pGetProcUI(0x08, &cnt, NULL, &sz) == 0 && cnt == 2 && sz == 13);
+            sz = 4;
+            CHECK(pGetProcUI(0x08, &cnt, lbuf, &sz) == (NTSTATUS)0xC0000023 && sz == 13);
+            sz = 64;
+            CHECK(pGetProcUI(0x08, &cnt, lbuf, &sz) == 0 && cnt == 2 && sz == 13 && !memcmp(lbuf, L"en-US\0de-DE\0", 13 * sizeof(WCHAR)));
+            sz = 64;
+            CHECK(pGetProcUI(0x04 /* MUI_LANGUAGE_ID */, &cnt, lbuf, &sz) == 0 && cnt == 2 && sz == 11 && !memcmp(lbuf, L"0409\0" L"0407\0", 11 * sizeof(WCHAR)));
+            CHECK(pSetProcUI(0x08, L"zz-ZZ\0", &cnt) == (NTSTATUS)0xC0000001);
+            CHECK(pSetProcUI(0, NULL, &cnt) == 0 && cnt == 0);
+            sz = 0;
+            CHECK(pGetProcUI(0x08, &cnt, NULL, &sz) == 0 && cnt == 0 && sz == 2);
+
+            /* Thread UI languages shared with RtlGetThreadPreferredUILanguages */
+            CHECK(pSetThrUI(0x08, L"fr-FR\0", &cnt) == 0 && cnt == 1);
+            sz = 64;
+            CHECK(pGetThrUI(0x08 | 0x40 /* MUI_THREAD_LANGUAGES */, &cnt, lbuf, &sz) == 0 && cnt == 1 && !wcscmp(lbuf, L"fr-FR"));
+            CHECK(pSetThrUI(0x08, NULL, NULL) == 0);
+        }
+
+        /* 6. RtlQueryProcessPlaceholderCompatibilityMode */
+        signed char (WINAPI *pPhcm)(void) = (void *)GetProcAddress(nt, "RtlQueryProcessPlaceholderCompatibilityMode");
+        CHECK(pPhcm != NULL && pPhcm() == 0);
+
+        /* 7. LdrShutdownThread & LdrShutdownProcess */
+        void (WINAPI *pLdrShutThr)(void) = (void *)GetProcAddress(nt, "LdrShutdownThread");
+        void (WINAPI *pLdrShutProc)(void) = (void *)GetProcAddress(nt, "LdrShutdownProcess");
+        CHECK(pLdrShutThr != NULL && pLdrShutProc != NULL);
+        if (pLdrShutThr) {
+            DWORD fls = FlsAlloc(t388_fls_cb);
+            CHECK(fls != FLS_OUT_OF_INDEXES);
+            if (fls != FLS_OUT_OF_INDEXES) {
+                t388_fls_hits = 0;
+                struct t388_thr_arg ta = { fls, pLdrShutThr, 0 };
+                HANDLE th = CreateThread(NULL, 0, t388_ldr_thr_proc, &ta, 0, NULL);
+                CHECK(th != NULL);
+                if (th) {
+                    WaitForSingleObject(th, 10000);
+                    CloseHandle(th);
+                    /* LdrShutdownThread ran the FLS callback once, and normal thread exit did not double-invoke it */
+                    CHECK(ta.after_hits == 1 && t388_fls_hits == 1);
+                }
+                FlsFree(fls);
+            }
+        }
+        if (pLdrShutProc) {
+            char self[MAX_PATH] = { 0 }, cmd[MAX_PATH + 32];
+            GetModuleFileNameA(NULL, self, MAX_PATH);
+            snprintf(cmd, sizeof cmd, "\"%s\" ldrshutdown", self);
+            STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+            CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+            if (pi.hProcess) {
+                DWORD ec = 99;
+                WaitForSingleObject(pi.hProcess, 10000);
+                GetExitCodeProcess(pi.hProcess, &ec);
+                CHECK(ec == 0);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
 
     if (!fails) printf("NTDLL OK\n");
     return fails;
