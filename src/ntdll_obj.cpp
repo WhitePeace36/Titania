@@ -297,6 +297,7 @@ static bool obj_probe_sd(const void *sd, NTSTATUS *pst)
         if (rev != 1) return true;
         const BYTE *base = (const BYTE *)sd;
         for (int i = 0; i < 4; i++) {
+            if ((i == 2 && !(ctrl & 0x10)) || (i == 3 && !(ctrl & 0x4))) continue;
             DWORD off = 0;
             memcpy(&off, base + 4 + 4 * i, 4);
             if (!off || off < 20 || (off & 3)) continue;
@@ -313,6 +314,7 @@ static bool obj_probe_sd(const void *sd, NTSTATUS *pst)
     const BYTE *base = (const BYTE *)sd;
     const size_t pbase = TT_64 ? 8 : 4;
     for (int i = 0; i < 4; i++) {
+        if ((i == 2 && !(ctrl & 0x10)) || (i == 3 && !(ctrl & 0x4))) continue;
         void *ptr = nullptr;
         memcpy(&ptr, base + pbase + i * sizeof(void *), sizeof(void *));
         if (!ptr) continue;
@@ -1407,11 +1409,17 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
             *pp = e->next;
             if (b->tail == e) b->tail = prev;
             tt_thread *peer = e->t;
-            if (peer) tt_thread_ref(peer);
+            if (peer) {
+                tt_thread_ref(peer);
+                tt_nosuspend_enter();   /* stay non-suspendable across unlock + wake + unref */
+            }
             __atomic_store_n(&e->done, 1, __ATOMIC_SEQ_CST);
             if (!peer) futex_wake(&e->done);   /* non-TEB fallback: wake while still under lock */
             pthread_mutex_unlock(&b->lock);
-            if (peer) wake_keyed_thread(peer);
+            if (peer) {
+                wake_keyed_thread(peer);
+                tt_nosuspend_leave();
+            }
             return ST_SUCCESS;
         }
         prev = e;
@@ -1472,6 +1480,7 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
+    if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */
     tt::U8 u(wname(n));
@@ -1568,6 +1577,7 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             tt_thread_ref(t);
+            tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
             target = t;
             break;
         }
@@ -1577,6 +1587,7 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     uint32_t prev = __atomic_exchange_n(&target->alert_word, 1, __ATOMIC_ACQ_REL);
     if (prev == 2) syscall(SYS_futex, &target->alert_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     tt_thread_unref(target);
+    tt_nosuspend_leave();
     return ST_SUCCESS;
 }
 /* returns STATUS_ALERTED once per alert (an alert that came first is consumed at once) */

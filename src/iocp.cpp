@@ -90,7 +90,7 @@ static inline void ov_wake_if_needed(tt_object *o, OVERLAPPED_ *ov, bool sync_su
     /* Socket async completions may have a waiter in ws2_32_sock.cpp:tt_WSAGetOverlappedResult which
      * does not yet increment ov_wait_buckets; wake unconditionally only for async socket completions. */
     bool sock_async = !sync_success && o && (o->type == TT_OBJ_SOCKET || (o->type == TT_OBJ_FILE && o->u.file.sock));
-    if (sock_async || __atomic_load_n(ov_wait_slot(ov), __ATOMIC_ACQUIRE))
+    if (sock_async || __atomic_load_n(ov_wait_slot(ov), __ATOMIC_SEQ_CST))
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
 }
 
@@ -101,7 +101,7 @@ void tt_ov_wait_sync(void *ovp)
     if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return;
     uint32_t *slot = ov_wait_slot(ov);
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING)
+    while (__atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING)
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, NULL, NULL, 0);
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
 }
@@ -550,7 +550,7 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
             return true;
         }
         if (errno == EAGAIN) return false;
-        if (errno != EOPNOTSUPP) { *status = errno_status(errno); *bytes = 0; return true; }
+        if (errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS) { *status = errno_status(errno); *bytes = 0; return true; }
         __atomic_or_fetch(&p->o->u.file.waits, tt::SyncIo::NO_NOWAIT, __ATOMIC_RELAXED);
     }
     tt::ScopedLock l(nb_lock);
@@ -581,7 +581,7 @@ void complete_pending(pending *p, DWORD status, DWORD bytes)
     if (p->apc && p->thread) {
         p->ov->InternalHigh = bytes;
         __atomic_store_n(&p->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(ov_wait_slot(p->ov), __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(ov_wait_slot(p->ov), __ATOMIC_SEQ_CST))
             syscall(SYS_futex, (uint32_t *)&p->ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
         ex_apc *a = (ex_apc *)malloc(sizeof *a);
         a->fn = p->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = p->ov;
@@ -1017,7 +1017,7 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(OVERLAPP
     struct timespec end = {};
     bool have_end = false;
     bool timed_out = false;
-    while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
+    while (__atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING) {
         struct timespec ts = { 0, 0 }, *tp = NULL;
         if (ms != 0xFFFFFFFF) {
             if (!have_end) {
