@@ -523,12 +523,14 @@ SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
         return SEC_E_INTERNAL_ERROR;
     }
     size_t n = BIO_ctrl_pending(c->wb);
-    std::vector<uint8_t> rec(n);
-    if (n) BIO_read(c->wb, rec.data(), (int)n);
-    if (n != hdr + db->cbBuffer + trl) { tt_log("Schannel: record layout %zu != %u+%u+%u\n", n, hdr, db->cbBuffer, trl); return SEC_E_INTERNAL_ERROR; }
-    memcpy(hb->pvBuffer, rec.data(), hdr); hb->cbBuffer = hdr;
-    if (db->cbBuffer) memcpy(db->pvBuffer, rec.data() + hdr, db->cbBuffer);
-    memcpy(tb->pvBuffer, rec.data() + hdr + db->cbBuffer, trl); tb->cbBuffer = trl;
+    if (n != hdr + db->cbBuffer + trl) {
+        BIO_reset(c->wb);
+        tt_log("Schannel: record layout %zu != %u+%u+%u\n", n, hdr, db->cbBuffer, trl);
+        return SEC_E_INTERNAL_ERROR;
+    }
+    BIO_read(c->wb, hb->pvBuffer, (int)hdr); hb->cbBuffer = hdr;
+    if (db->cbBuffer) BIO_read(c->wb, db->pvBuffer, (int)db->cbBuffer);
+    BIO_read(c->wb, tb->pvBuffer, (int)trl); tb->cbBuffer = trl;
     return SEC_E_OK;
 }
 
@@ -590,9 +592,9 @@ void *remote_cert(sch_ctx *c)
     typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     typedef BOOL (WINAPI *add_fn)(void *, DWORD, const BYTE *, DWORD, DWORD, void **);
     typedef BOOL (WINAPI *close_fn)(void *, DWORD);
-    open_fn open = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
-    add_fn add = (add_fn)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-    close_fn close = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
+    static open_fn open = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
+    static add_fn add = (add_fn)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
+    static close_fn close = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
     X509 *leaf = SSL_get1_peer_certificate(c->ssl);
     if (!leaf || !open || !add) { if (leaf) X509_free(leaf); return nullptr; }
     void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);

@@ -25,6 +25,7 @@ namespace {
 struct curl_api {
     CURLcode (*global_init)(long);
     CURL *(*easy_init)(void);
+    void (*easy_reset)(CURL *);
     CURLcode (*easy_setopt)(CURL *, CURLoption, ...);
     CURLcode (*easy_perform)(CURL *);
     void (*easy_cleanup)(CURL *);
@@ -60,6 +61,7 @@ void cu_load(void)
     L(share_cleanup, "curl_share_cleanup") L(version_info, "curl_version_info")
     L(easy_send, "curl_easy_send") L(easy_recv, "curl_easy_recv")
 #undef L
+    *(void **)&cu.easy_reset = dlsym(h, "curl_easy_reset");
     if (cu.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { tt_log("HTTP: curl_global_init failed\n"); return; }
     cu_version = cu.version_info(CURLVERSION_NOW)->version_num;
     cu.ok = true;
@@ -491,12 +493,69 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
     }
 }
 
-void *transfer(void *p)
+/* Bounded pool of reset CURL easy handles for strictly verified, share-backed requests
+ * (libcurl >= 7.68 keeps connections/cookies/TLS sessions in CURLSH, so detaching CURLOPT_SHARE
+ * before curl_easy_reset preserves strict per-session and verified/unverified isolation). */
+struct EasyPool {
+    static constexpr size_t MAX_IDLE = 16;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<CURL *> idle;
+    CURL *take()
+    {
+        pthread_mutex_lock(&mu);
+        CURL *h = nullptr;
+        if (!idle.empty()) { h = idle.back(); idle.pop_back(); }
+        pthread_mutex_unlock(&mu);
+        return h ? h : cu.easy_init();
+    }
+    void put(CURL *h, bool reusable)
+    {
+        if (!h) return;
+        if (!reusable || !cu.easy_reset || cu_version < 0x074400) { cu.easy_cleanup(h); return; }
+        cu.easy_setopt(h, CURLOPT_SHARE, nullptr);
+        cu.easy_reset(h);
+        cu.easy_setopt(h, CURLOPT_COOKIELIST, "ALL");
+        pthread_mutex_lock(&mu);
+        if (idle.size() < MAX_IDLE) { idle.push_back(h); h = nullptr; }
+        pthread_mutex_unlock(&mu);
+        if (h) cu.easy_cleanup(h);
+    }
+};
+EasyPool &easy_pool() { static EasyPool *p = new EasyPool; return *p; }
+
+void transfer_one(tt_http_req *r)
 {
-    tt_http_req *r = (tt_http_req *)p;
+    pthread_mutex_lock(&r->mu);
     tt_http_share *sh = r->xfer_share;
     r->xfer_share = nullptr;
-    CURL *h = cu.easy_init();
+    if (r->cancel) {
+        r->err = TT_HTTP_CANCELLED;
+        r->headers_done = true; r->done = true; r->sent = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        share_unref(sh);
+        pthread_mutex_lock(&r->mu);
+        r->joined = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return;
+    }
+    pthread_mutex_unlock(&r->mu);
+
+    CURL *h = easy_pool().take();
+    if (!h) {
+        pthread_mutex_lock(&r->mu);
+        r->err = TT_HTTP_OTHER; r->errtext = "curl_easy_init failed";
+        r->headers_done = true; r->done = true; r->sent = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        share_unref(sh);
+        pthread_mutex_lock(&r->mu);
+        r->joined = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return;
+    }
     xfer x{ r, h, sh };
     curl_slist *hl = nullptr;
     bool has_ua = false, has_cookie = false;
@@ -553,7 +612,8 @@ void *transfer(void *p)
         cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
     }
     /* a connection or TLS session set up with checks skipped is never shared with strict requests */
-    if (sh && sh->sh && r->verify && !r->ignore_cert) cu.easy_setopt(h, CURLOPT_SHARE, sh->sh);
+    bool strict_shared = sh && sh->sh && r->verify && !r->ignore_cert;
+    if (strict_shared) cu.easy_setopt(h, CURLOPT_SHARE, sh->sh);
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
@@ -579,13 +639,90 @@ void *transfer(void *p)
     else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), r->url.c_str(), r->status, (unsigned long long)r->received);
     pthread_mutex_lock(&r->mu);
     bool keep = r->websocket && r->err == TT_HTTP_OK && r->status == 101;
-    if (keep) { r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh; }
+    if (keep) {
+        r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh;
+        r->joined = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return;
+    }
     pthread_mutex_unlock(&r->mu);
-    if (keep) return nullptr;
-    cu.easy_cleanup(h);
+    bool reusable = (c == CURLE_OK) && strict_shared && !r->websocket;
+    easy_pool().put(h, reusable);
     cu.slist_free_all(hl);
     share_unref(sh);
-    return nullptr;
+    pthread_mutex_lock(&r->mu);
+    r->joined = true;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* Host transfer thread pool: avoids spawning/joining a 1 MiB pthread per HTTP request. */
+struct XferPool {
+    static constexpr int MAX_IDLE = 16;
+    static constexpr int IDLE_SEC = 30;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::deque<tt_http_req *> q;
+    int idle = 0, total = 0;
+};
+XferPool &xfer_pool() { static XferPool *p = new XferPool; return *p; }
+
+void *xfer_worker(void *)
+{
+    XferPool &p = xfer_pool();
+    for (;;) {
+        tt_http_req *r = nullptr;
+        pthread_mutex_lock(&p.mu);
+        while (p.q.empty()) {
+            if (p.idle >= XferPool::MAX_IDLE) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
+            p.idle++;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += XferPool::IDLE_SEC;
+            int rc = pthread_cond_clockwait(&p.cv, &p.mu, CLOCK_MONOTONIC, &ts);
+            p.idle--;
+            if (rc == ETIMEDOUT && p.q.empty()) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
+        }
+        r = p.q.front();
+        p.q.pop_front();
+        pthread_mutex_unlock(&p.mu);
+        transfer_one(r);
+    }
+}
+
+bool xfer_submit(tt_http_req *r)
+{
+    XferPool &p = xfer_pool();
+    pthread_mutex_lock(&p.mu);
+    p.q.push_back(r);
+    if (p.idle > 0) {
+        pthread_cond_signal(&p.cv);
+        pthread_mutex_unlock(&p.mu);
+        return true;
+    }
+    p.total++;
+    pthread_mutex_unlock(&p.mu);
+
+    pthread_t th;
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 1 << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int e = pthread_create(&th, &a, xfer_worker, nullptr);
+    pthread_attr_destroy(&a);
+    if (!e) return true;
+
+    pthread_mutex_lock(&p.mu);
+    p.total--;
+    if (p.total > 0) {
+        pthread_cond_signal(&p.cv);
+        pthread_mutex_unlock(&p.mu);
+        return true;
+    }
+    auto it = std::find(p.q.begin(), p.q.end(), r);
+    if (it != p.q.end()) p.q.erase(it);
+    pthread_mutex_unlock(&p.mu);
+    return false;
 }
 } // namespace
 
@@ -682,14 +819,17 @@ bool tt_http_start(tt_http_req *r)
     if (!cu_ready()) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     if (!r->share) r->share = tt_http_share_global();
     r->xfer_share = share_ref(r->share);
-    pthread_mutex_unlock(&r->mu);
-    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
-    int e = pthread_create(&r->th, &a, transfer, r);
-    pthread_attr_destroy(&a);
-    pthread_mutex_lock(&r->mu);
-    if (e) { share_unref(r->xfer_share); r->xfer_share = nullptr; r->err = TT_HTTP_OTHER; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     r->started = true; r->joined = false;
     pthread_mutex_unlock(&r->mu);
+    if (!xfer_submit(r)) {
+        pthread_mutex_lock(&r->mu);
+        share_unref(r->xfer_share); r->xfer_share = nullptr;
+        r->started = false; r->joined = true;
+        r->err = TT_HTTP_OTHER; r->done = r->headers_done = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return false;
+    }
     return true;
 }
 void tt_http_write(tt_http_req *r, const void *p, size_t n)
@@ -766,13 +906,12 @@ void tt_http_cancel(tt_http_req *r)
 }
 void tt_http_stop(tt_http_req *r)
 {
-    if (!r->started || r->joined) return;
     pthread_mutex_lock(&r->mu);
-    r->cancel = !r->done;
+    if (!r->started || r->joined) { pthread_mutex_unlock(&r->mu); return; }
+    if (!r->done) r->cancel = true;
     pthread_cond_broadcast(&r->cv);
+    while (!r->joined) pthread_cond_wait(&r->cv, &r->mu);
     pthread_mutex_unlock(&r->mu);
-    pthread_join(r->th, nullptr);
-    r->joined = true;
 }
 uint64_t tt_http_content_length(tt_http_req *r)
 {
@@ -937,49 +1076,112 @@ template <class C> bool tt_url_split(const C *u, size_t n, tt_url_parts &p)
 template bool tt_url_split<char>(const char *, size_t, tt_url_parts &);
 template bool tt_url_split<WCHAR>(const WCHAR *, size_t, tt_url_parts &);
 
-/* ---- async worker ---- */
+/* ---- async worker (serial strand multiplexed on a bounded Win32 callback thread pool) ---- */
 typedef HANDLE (WINAPI *CreateThread_fn)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
 typedef BOOL (WINAPI *CloseHandle_fn)(HANDLE);
+namespace {
+struct CbPool {
+    static constexpr int MAX_IDLE = 16;
+    static constexpr int IDLE_SEC = 30;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::deque<tt_http_worker *> q;
+    int idle = 0, total = 0;
+};
+CbPool &cb_pool() { static CbPool *p = new CbPool; return *p; }
+
+static WINAPI DWORD cb_worker_main(void *)
+{
+    CbPool &p = cb_pool();
+    for (;;) {
+        tt_http_worker *w = nullptr;
+        pthread_mutex_lock(&p.mu);
+        while (p.q.empty()) {
+            if (p.idle >= CbPool::MAX_IDLE) { p.total--; pthread_mutex_unlock(&p.mu); return 0; }
+            p.idle++;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += CbPool::IDLE_SEC;
+            int rc = pthread_cond_clockwait(&p.cv, &p.mu, CLOCK_MONOTONIC, &ts);
+            p.idle--;
+            if (rc == ETIMEDOUT && p.q.empty()) { p.total--; pthread_mutex_unlock(&p.mu); return 0; }
+        }
+        w = p.q.front();
+        p.q.pop_front();
+        pthread_mutex_unlock(&p.mu);
+
+        pthread_mutex_lock(&w->mu);
+        for (;;) {
+            if (w->q.empty()) {
+                if (w->quit) {
+                    std::function<void()> last = std::move(w->on_exit);
+                    w->running = false;
+                    w->exited = true;
+                    pthread_cond_broadcast(&w->cv);
+                    pthread_mutex_unlock(&w->mu);
+                    if (last) last();   /* may free the worker */
+                } else {
+                    w->running = false;
+                    pthread_cond_broadcast(&w->cv);
+                    pthread_mutex_unlock(&w->mu);
+                }
+                break;
+            }
+            std::function<void()> f = std::move(w->q.front());
+            w->q.pop_front();
+            w->active = true;
+            pthread_mutex_unlock(&w->mu);
+            f();
+            pthread_mutex_lock(&w->mu);
+            w->active = false;
+        }
+    }
+}
+} // namespace
 tt_http_worker::tt_http_worker() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
 tt_http_worker::~tt_http_worker() { pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
-static WINAPI DWORD worker_main(void *p)
-{
-    tt_http_worker *w = (tt_http_worker *)p;
-    pthread_mutex_lock(&w->mu);
-    for (;;) {
-        while (w->q.empty() && !w->quit) pthread_cond_wait(&w->cv, &w->mu);
-        if (w->q.empty()) break;
-        std::function<void()> f = std::move(w->q.front());
-        w->q.pop_front();
-        w->active = true;
-        pthread_mutex_unlock(&w->mu);
-        f();
-        pthread_mutex_lock(&w->mu);
-        w->active = false;
-    }
-    std::function<void()> last = std::move(w->on_exit);
-    w->exited = true;
-    pthread_cond_broadcast(&w->cv);
-    pthread_mutex_unlock(&w->mu);
-    if (last) last();   /* may free the worker */
-    return 0;
-}
 bool tt_http_worker::post(std::function<void()> f)
 {
     pthread_mutex_lock(&mu);
-    if (!running) {
-        exited = false;
-        static CreateThread_fn ct = (CreateThread_fn)tt_builtin_lookup("kernel32", "CreateThread");
-        static CloseHandle_fn ch = (CloseHandle_fn)tt_builtin_lookup("kernel32", "CloseHandle");
-        HANDLE t = ct(nullptr, 0, worker_main, this, 0, nullptr);
-        if (!t) { pthread_mutex_unlock(&mu); return false; }
-        ch(t);
-        running = true;
-    }
     q.push_back(std::move(f));
+    bool need_sched = !running;
+    if (need_sched) { running = true; exited = false; }
+    pthread_mutex_unlock(&mu);
+    if (!need_sched) return true;
+
+    CbPool &p = cb_pool();
+    pthread_mutex_lock(&p.mu);
+    p.q.push_back(this);
+    if (p.idle > 0) {
+        pthread_cond_signal(&p.cv);
+        pthread_mutex_unlock(&p.mu);
+        return true;
+    }
+    p.total++;
+    pthread_mutex_unlock(&p.mu);
+
+    static CreateThread_fn ct = (CreateThread_fn)tt_builtin_lookup("kernel32", "CreateThread");
+    static CloseHandle_fn ch = (CloseHandle_fn)tt_builtin_lookup("kernel32", "CloseHandle");
+    HANDLE t = ct(nullptr, 0, cb_worker_main, nullptr, 0, nullptr);
+    if (t) { ch(t); return true; }
+
+    pthread_mutex_lock(&p.mu);
+    p.total--;
+    if (p.total > 0) {
+        pthread_cond_signal(&p.cv);
+        pthread_mutex_unlock(&p.mu);
+        return true;
+    }
+    auto it = std::find(p.q.begin(), p.q.end(), this);
+    if (it != p.q.end()) p.q.erase(it);
+    pthread_mutex_unlock(&p.mu);
+
+    pthread_mutex_lock(&mu);
+    if (!q.empty()) q.pop_back();
+    running = false;
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
-    return true;
+    return false;
 }
 void tt_http_worker::finish(std::function<void()> last)
 {
@@ -987,14 +1189,12 @@ void tt_http_worker::finish(std::function<void()> last)
     if (!running) { pthread_mutex_unlock(&mu); last(); return; }
     if (!active && q.empty()) {
         quit = true;
-        pthread_cond_broadcast(&cv);
-        while (!exited) pthread_cond_wait(&cv, &mu);
+        while (running) pthread_cond_wait(&cv, &mu);
         pthread_mutex_unlock(&mu);
         last();
         return;
     }
     on_exit = std::move(last);
     quit = true;
-    pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
 }
