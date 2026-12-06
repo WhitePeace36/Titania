@@ -2911,8 +2911,16 @@ static void test_parity_tokens_and_probes(void)
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     NTSTATUS (WINAPI *pNtOpenProcessToken)(HANDLE, ACCESS_MASK, HANDLE *) =
         (void *)GetProcAddress(nt, "NtOpenProcessToken");
+    NTSTATUS (WINAPI *pNtOpenProcessTokenEx)(HANDLE, ACCESS_MASK, ULONG, HANDLE *) =
+        (void *)GetProcAddress(nt, "NtOpenProcessTokenEx");
     NTSTATUS (WINAPI *pNtOpenThreadToken)(HANDLE, ACCESS_MASK, BOOLEAN, HANDLE *) =
         (void *)GetProcAddress(nt, "NtOpenThreadToken");
+    NTSTATUS (WINAPI *pNtOpenThreadTokenEx)(HANDLE, ACCESS_MASK, BOOLEAN, ULONG, HANDLE *) =
+        (void *)GetProcAddress(nt, "NtOpenThreadTokenEx");
+    NTSTATUS (WINAPI *pNtQueryInformationToken)(HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG, PULONG) =
+        (void *)GetProcAddress(nt, "NtQueryInformationToken");
+    NTSTATUS (WINAPI *pNtSetInformationThread)(HANDLE, ULONG, PVOID, ULONG) =
+        (void *)GetProcAddress(nt, "NtSetInformationThread");
     NTSTATUS (WINAPI *pNtDuplicateToken)(HANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES *, BOOLEAN, TOKEN_TYPE, HANDLE *) =
         (void *)GetProcAddress(nt, "NtDuplicateToken");
     NTSTATUS (WINAPI *pNtAdjustPrivilegesToken)(HANDLE, BOOLEAN, PTOKEN_PRIVILEGES, ULONG, PTOKEN_PRIVILEGES, PULONG) =
@@ -2928,9 +2936,11 @@ static void test_parity_tokens_and_probes(void)
     NTSTATUS (WINAPI *pNtSetSecurityObject)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) =
         (void *)GetProcAddress(nt, "NtSetSecurityObject");
 
-    CHECK(pNtOpenProcessToken && pNtOpenThreadToken && pNtDuplicateToken && pNtAdjustPrivilegesToken &&
+    CHECK(pNtOpenProcessToken && pNtOpenProcessTokenEx && pNtOpenThreadToken && pNtOpenThreadTokenEx &&
+          pNtQueryInformationToken && pNtSetInformationThread && pNtDuplicateToken && pNtAdjustPrivilegesToken &&
           pNtAccessCheck && pNtAccessCheckByType && pNtPrivilegeCheck && pNtQuerySecurityObject && pNtSetSecurityObject);
-    if (!pNtOpenProcessToken || !pNtOpenThreadToken || !pNtDuplicateToken || !pNtAdjustPrivilegesToken ||
+    if (!pNtOpenProcessToken || !pNtOpenProcessTokenEx || !pNtOpenThreadToken || !pNtOpenThreadTokenEx ||
+        !pNtQueryInformationToken || !pNtSetInformationThread || !pNtDuplicateToken || !pNtAdjustPrivilegesToken ||
         !pNtAccessCheck || !pNtAccessCheckByType || !pNtPrivilegeCheck || !pNtQuerySecurityObject || !pNtSetSecurityObject)
         return;
 
@@ -2941,6 +2951,8 @@ static void test_parity_tokens_and_probes(void)
     const NTSTATUS ST_TYPE_MISMATCH = (NTSTATUS)0xC0000024;
     const NTSTATUS ST_BAD_SD = (NTSTATUS)0xC0000079;
     const NTSTATUS ST_NO_TOK = (NTSTATUS)0xC000007C;
+    const NTSTATUS ST_CANT_ANON = (NTSTATUS)0xC00000A6;
+    const NTSTATUS ST_BAD_TOK_TYPE = (NTSTATUS)0xC00000A8;
     const NTSTATUS ST_GUARD = (NTSTATUS)0x80000001;
 
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -3215,6 +3227,120 @@ static void test_parity_tokens_and_probes(void)
         }
 
         VirtualFree(two, 0, MEM_RELEASE);
+        VirtualFree(unmapped, 0, MEM_RELEASE);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+
+    /* ---- Topic 366 review fixes (M1-M3): NtOpenProcessToken{,Ex}, NtOpenThreadToken{,Ex},
+     * NtSetInformationThread(ThreadImpersonationToken), NtQueryInformationToken ---- */
+    {
+        BYTE *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        BYTE *unmapped = VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_NOACCESS);
+        BYTE *kern = (BYTE *)(uintptr_t)-4096;
+        CHECK(ro && unmapped);
+
+        /* M1: NtOpenProcessToken{,Ex} wrong-type & write-probe */
+        HANDLE tok = NULL;
+        HANDLE wrong_proc[] = { GetCurrentThread(), (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6, ev, proc_tok };
+        for (int i = 0; i < 6; i++) {
+            CHECK(pNtOpenProcessToken(wrong_proc[i], TOKEN_QUERY, &tok) == ST_TYPE_MISMATCH);
+            CHECK(pNtOpenProcessTokenEx(wrong_proc[i], TOKEN_QUERY, 0, &tok) == ST_TYPE_MISMATCH);
+        }
+        CHECK(pNtOpenProcessToken(NULL, TOKEN_QUERY, &tok) == ST_BAD_HANDLE);
+        CHECK(pNtOpenProcessToken((HANDLE)(uintptr_t)0xdead0, TOKEN_QUERY, &tok) == ST_BAD_HANDLE);
+        CHECK(pNtOpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, (HANDLE *)ro) == ST_AV);
+        CHECK(pNtOpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, (HANDLE *)unmapped) == ST_AV);
+        CHECK(pNtOpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, (HANDLE *)kern) == ST_AV);
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtOpenProcessTokenEx(GetCurrentProcess(), TOKEN_QUERY, 0, (HANDLE *)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+
+        /* M1: NtOpenThreadToken{,Ex} wrong-type, write-probe, and STATUS_CANT_OPEN_ANONYMOUS */
+        HANDLE wrong_thr[] = { GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6, ev, proc_tok };
+        for (int i = 0; i < 6; i++) {
+            CHECK(pNtOpenThreadToken(wrong_thr[i], TOKEN_QUERY, TRUE, &tok) == ST_TYPE_MISMATCH);
+            CHECK(pNtOpenThreadTokenEx(wrong_thr[i], TOKEN_QUERY, TRUE, 0, &tok) == ST_TYPE_MISMATCH);
+        }
+        CHECK(pNtOpenThreadToken(NULL, TOKEN_QUERY, TRUE, &tok) == ST_BAD_HANDLE);
+        CHECK(pNtOpenThreadToken((HANDLE)(uintptr_t)0xdead0, TOKEN_QUERY, TRUE, &tok) == ST_BAD_HANDLE);
+        CHECK(pNtOpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, (HANDLE *)ro) == ST_AV);
+        CHECK(pNtOpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, (HANDLE *)unmapped) == ST_AV);
+        CHECK(pNtOpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, (HANDLE *)kern) == ST_AV);
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtOpenThreadTokenEx(GetCurrentThread(), TOKEN_QUERY, TRUE, 0, (HANDLE *)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+        CHECK(ImpersonateSelf(SecurityAnonymous));
+        CHECK(pNtOpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok) == ST_CANT_ANON);
+        CHECK(RevertToSelf());
+
+        /* M2: NtSetInformationThread(ThreadImpersonationToken) B11/C8 error mapping & read-probe */
+        HANDLE th_no = OpenThread(THREAD_SUSPEND_RESUME, FALSE, GetCurrentThreadId());
+        HANDLE imp_q = NULL;
+        CHECK(th_no && DuplicateTokenEx(proc_tok, TOKEN_QUERY, NULL, SecurityImpersonation, TokenImpersonation, &imp_q) && imp_q);
+        SetLastError(0x13572468);
+        CHECK(pNtSetInformationThread(th_no, 5, &imp, sizeof imp) == ST_DENIED && GetLastError() == 0x13572468);
+        CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &imp_q, sizeof imp_q) == ST_DENIED && GetLastError() == 0x13572468);
+        CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &proc_tok, sizeof proc_tok) == ST_BAD_TOK_TYPE);
+        {
+            HANDLE h_m5 = (HANDLE)(LONG_PTR)-5, h_m1 = GetCurrentProcess(), h_m2 = GetCurrentThread(), h_bad = (HANDLE)(uintptr_t)0xdead0;
+            CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &h_m5, sizeof h_m5) == ST_NO_TOK);
+            CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &h_m1, sizeof h_m1) == ST_TYPE_MISMATCH);
+            CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &h_m2, sizeof h_m2) == ST_TYPE_MISMATCH);
+            CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &ev, sizeof ev) == ST_TYPE_MISMATCH);
+            CHECK(pNtSetInformationThread(GetCurrentThread(), 5, &h_bad, sizeof h_bad) == ST_BAD_HANDLE);
+        }
+        CHECK(pNtSetInformationThread(GetCurrentThread(), 5, NULL, sizeof(HANDLE)) == ST_AV);
+        CHECK(pNtSetInformationThread(GetCurrentThread(), 5, unmapped, sizeof(HANDLE)) == ST_AV);
+        CHECK(pNtSetInformationThread(GetCurrentThread(), 5, kern, sizeof(HANDLE)) == ST_AV);
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtSetInformationThread(GetCurrentThread(), 5, g, sizeof(HANDLE)) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+        CloseHandle(imp_q);
+        CloseHandle(th_no);
+
+        /* M3: NtQueryInformationToken C8 type/no-token mapping, write-probes, and LastError preservation */
+        BYTE qbuf[256]; ULONG qret = 0;
+        HANDLE tok_noq = NULL;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &tok_noq) && tok_noq);
+        SetLastError(0x24681357);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, qbuf, sizeof qbuf, &qret) == 0 && GetLastError() == 0x24681357);
+        CHECK(pNtQueryInformationToken(GetCurrentProcess(), TokenType, qbuf, sizeof qbuf, &qret) == ST_TYPE_MISMATCH && GetLastError() == 0x24681357);
+        CHECK(pNtQueryInformationToken(GetCurrentThread(), TokenType, qbuf, sizeof qbuf, &qret) == ST_TYPE_MISMATCH);
+        CHECK(pNtQueryInformationToken(ev, TokenType, qbuf, sizeof qbuf, &qret) == ST_TYPE_MISMATCH);
+        CHECK(pNtQueryInformationToken((HANDLE)(LONG_PTR)-5, TokenType, qbuf, sizeof qbuf, &qret) == ST_NO_TOK && GetLastError() == 0x24681357);
+        CHECK(pNtQueryInformationToken(NULL, TokenType, qbuf, sizeof qbuf, &qret) == ST_BAD_HANDLE);
+        CHECK(pNtQueryInformationToken((HANDLE)(uintptr_t)0xdead0, TokenType, qbuf, sizeof qbuf, &qret) == ST_BAD_HANDLE);
+        CHECK(pNtQueryInformationToken(tok_noq, TokenType, qbuf, sizeof qbuf, &qret) == ST_DENIED && GetLastError() == 0x24681357);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, qbuf, sizeof qbuf, NULL) == ST_AV);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, qbuf, sizeof qbuf, (PULONG)ro) == ST_AV);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, qbuf, sizeof qbuf, (PULONG)unmapped) == ST_AV);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, qbuf, sizeof qbuf, (PULONG)kern) == ST_AV);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, (PVOID)ro, 64, &qret) == ST_AV);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, (PVOID)unmapped, 64, &qret) == ST_AV);
+        CHECK(pNtQueryInformationToken(proc_tok, TokenType, NULL, 64, &qret) == ST_AV);
+        qret = 0;
+        CHECK(pNtQueryInformationToken(proc_tok, TokenUser, NULL, 0, &qret) == ST_SMALL && qret > 0 && GetLastError() == 0x24681357);
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtQueryInformationToken(proc_tok, TokenType, g, 64, &qret) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+            g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtQueryInformationToken(proc_tok, TokenType, qbuf, sizeof qbuf, (PULONG)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+        CloseHandle(tok_noq);
+
         VirtualFree(unmapped, 0, MEM_RELEASE);
         VirtualFree(ro, 0, MEM_RELEASE);
     }
