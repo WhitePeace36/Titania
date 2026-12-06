@@ -414,6 +414,7 @@ static WINAPI void tt_CoUninitialize(void)
     OleTls *o = ole_tls(false);
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
+    { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
     if (com_apt == APT_MTA) { if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0); }
     else {

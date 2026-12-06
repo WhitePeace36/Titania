@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+extern "C" void tt_shell_window_destroyed(HWND h);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
@@ -595,6 +596,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     w->needs_paint = false;
     pthread_mutex_unlock(&upd_lock);
     { tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
+    tt_shell_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     if (w->wrgn) {
         pthread_mutex_lock(&tt_wrgn_lock);

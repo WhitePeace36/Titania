@@ -964,26 +964,25 @@ HRESULT WINAPI SupportErrorInfoTearOff::InterfaceSupportsErrorInfo(const GUID *r
     return (*riid == IID_IErrorInfo_ || *riid == IID_ICreateErrorInfo_) ? S_OK : S_FALSE;
 }
 
-struct ThreadErrorSlot {
-    IUnknown *ei = NULL;
-    ~ThreadErrorSlot()
-    {
-        if (ei) {
-            IUnknown *p = ei;
-            ei = NULL;
-            p->Release();
-        }
-    }
-};
-static thread_local ThreadErrorSlot thread_error_slot;
+static thread_local IUnknown *thread_error_info;
 } // namespace
+
+/* Clear the thread's error slot: called with allow_guest=true from CoUninitialize (when com_init hits 0)
+ * and normal thread exit (before DLL_THREAD_DETACH), and with allow_guest=false on TerminateThread
+ * (START_KILLED) so arbitrary guest Release() is never invoked on a killed or torn-down thread. */
+void tt_ole_errorinfo_clear(bool allow_guest)
+{
+    IUnknown *p = thread_error_info;
+    thread_error_info = NULL;
+    if (p && allow_guest) p->Release();
+}
 
 static WINAPI HRESULT tt_SetErrorInfo(ULONG reserved, IUnknown *ei)
 {
     if (reserved != 0) return E_INVALIDARG;
     if (ei) ei->AddRef();
-    IUnknown *old = thread_error_slot.ei;
-    thread_error_slot.ei = ei;
+    IUnknown *old = thread_error_info;
+    thread_error_info = ei;
     if (old) old->Release();
     return S_OK;
 }
@@ -993,8 +992,8 @@ static WINAPI HRESULT tt_GetErrorInfo(ULONG reserved, IUnknown **out)
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (reserved != 0) return E_INVALIDARG;
-    *out = thread_error_slot.ei;
-    thread_error_slot.ei = NULL;
+    *out = thread_error_info;
+    thread_error_info = NULL;
     return *out ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT tt_CreateErrorInfo(void **out)

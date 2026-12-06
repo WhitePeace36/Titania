@@ -646,10 +646,10 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
         int w, h;
         appbar_screen_size(&w, &h);
-        if (d->rc.left < 0) d->rc.left = 0;
-        if (d->rc.top < 0) d->rc.top = 0;
-        if (d->rc.right > w) d->rc.right = w;
-        if (d->rc.bottom > h) d->rc.bottom = h;
+        d->rc.left = std::clamp<LONG>(d->rc.left, 0, w);
+        d->rc.right = std::clamp<LONG>(d->rc.right, d->rc.left, w);
+        d->rc.top = std::clamp<LONG>(d->rc.top, 0, h);
+        d->rc.bottom = std::clamp<LONG>(d->rc.bottom, d->rc.top, h);
         return 1;
     }
     case 6 /* ABM_ACTIVATE */:
@@ -662,6 +662,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
 }
 
 /* SHChangeNotifyRegister / SHChangeNotifyDeregister / SHChangeNotify */
+extern void *tt_pidl_from_path(const WCHAR *path);   /* comdlg.cpp */
 struct SHChangeNotifyEntry_ {
     const void *pidl;
     BOOL fRecursive;
@@ -670,6 +671,8 @@ static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 16 : 8), "SHChangeNotifyE
 struct shcn_watch {
     std::vector<uint8_t> pidl;
     bool recursive;
+    bool wildcard;    /* true only when caller passed pidl == NULL */
+    bool malformed;   /* true when caller passed non-NULL malformed pidl */
 };
 struct shcn_reg {
     ULONG id;
@@ -679,15 +682,15 @@ struct shcn_reg {
     UINT msg;
     std::vector<shcn_watch> entries;
 };
-struct shcn_async_slot {
+struct shcn_async_pkt {
     const void *items[2];
-    std::vector<uint8_t> buf1, buf2;
+    /* inline PIDL bytes follow immediately after items[2] */
 };
 static pthread_mutex_t shcn_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<shcn_reg> shcn_regs;
 static ULONG shcn_next_id = 1;
-static constexpr size_t SHCN_RING_SIZE = 256;
-static shcn_async_slot shcn_ring[SHCN_RING_SIZE];
+static constexpr size_t SHCN_RING_SIZE = 8192;   /* > 2 * QMAX (4096): live queued messages cannot be evicted */
+static shcn_async_pkt *shcn_ring[SHCN_RING_SIZE];
 static size_t shcn_ring_head = 0;
 
 static size_t shcn_pidl_size(const void *pidl)
@@ -712,22 +715,66 @@ static std::vector<uint8_t> shcn_pidl_clone(const void *pidl)
     memcpy(out.data(), pidl, sz);
     return out;
 }
-static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item)
+static std::u16string shcn_norm_path(const WCHAR *s, size_t n)
 {
-    if (!item) return {};
-    if (type == 0 /* SHCNF_IDLIST */) return shcn_pidl_clone(item);
-    void *pidl = nullptr;
-    if (type == 5 /* SHCNF_PATHW */ || type == 6 /* SHCNF_PRINTERW */) {
-        typedef void *(WINAPI *ilcw_t)(const WCHAR *);
-        static void *ilcw_slot_;
-        if (auto fn = (ilcw_t)tt_cached_builtin(&ilcw_slot_, "shell32", "ILCreateFromPathW"))
-            pidl = fn((const WCHAR *)item);
-    } else if (type == 1 /* SHCNF_PATHA */ || type == 2 /* SHCNF_PRINTERA */) {
-        typedef void *(WINAPI *ilca_t)(const char *);
-        static void *ilca_slot_;
-        if (auto fn = (ilca_t)tt_cached_builtin(&ilca_slot_, "shell32", "ILCreateFromPathA"))
-            pidl = fn((const char *)item);
+    std::u16string out;
+    out.reserve(n);
+    for (size_t i = 0; i < n && s[i]; i++) {
+        WCHAR c = s[i];
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+        else if (c > 0x7F) c = (WCHAR)towlower(c);
+        out.push_back((char16_t)c);
     }
+    /* strip trailing backslashes except for drive root "x:\" */
+    while (out.size() > 1 && out.back() == u'\\' && !(out.size() == 3 && out[1] == u':'))
+        out.pop_back();
+    return out;
+}
+static bool shcn_decode_ttp1(const std::vector<uint8_t> &p, std::u16string &out)
+{
+    if (p.size() < 10) return false;
+    uint16_t cb = 0;
+    memcpy(&cb, p.data(), 2);
+    if (cb < 8 || (size_t)cb + 2 != p.size()) return false;
+    if (memcmp(p.data() + 2, "TTP1", 4) != 0) return false;
+    if (p[cb] != 0 || p[cb + 1] != 0) return false;
+    size_t nchars = (cb - 6) / 2;
+    if (!nchars) return false;
+    std::vector<WCHAR> tmp(nchars + 1, 0);
+    memcpy(tmp.data(), p.data() + 6, nchars * 2);
+    out = shcn_norm_path(tmp.data(), nchars);
+    return !out.empty();
+}
+static std::u16string shcn_desktop_norm_path()
+{
+    typedef HRESULT (WINAPI *sgfp_t)(HWND, int, HANDLE, DWORD, WCHAR *);
+    static void *sgfp_slot_;
+    WCHAR buf[1024] = { 0 };
+    if (auto fn = (sgfp_t)tt_cached_builtin(&sgfp_slot_, "shell32", "SHGetFolderPathW"))
+        fn(nullptr, 0x10 /* CSIDL_DESKTOPDIRECTORY */, nullptr, 0, buf);
+    return buf[0] ? shcn_norm_path(buf, tt_wcslen(buf)) : std::u16string{};
+}
+static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
+{
+    if (!path || !*path) return {};
+    typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    static void *gfpn_slot_;
+    auto pGfpn = (gfpn_t)tt_cached_builtin(&gfpn_slot_, "kernel32", "GetFullPathNameW");
+    const WCHAR *use = path;
+    std::vector<WCHAR> dyn;
+    WCHAR stack_buf[1024];
+    if (pGfpn) {
+        DWORD n = pGfpn(path, 1024, stack_buf, nullptr);
+        if (n > 0 && n < 1024) {
+            use = stack_buf;
+        } else if (n >= 1024 && n <= 32760) {
+            dyn.resize(n + 1, 0);
+            DWORD n2 = pGfpn(path, n + 1, dyn.data(), nullptr);
+            if (n2 > 0 && n2 <= n) use = dyn.data();
+        }
+    }
+    void *pidl = tt_pidl_from_path(use);
     if (!pidl) return {};
     std::vector<uint8_t> out = shcn_pidl_clone(pidl);
     typedef void (WINAPI *free_t)(void *);
@@ -735,23 +782,87 @@ static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item)
     if (auto fr = (free_t)tt_cached_builtin(&free_slot_, "ole32", "CoTaskMemFree")) fr(pidl);
     return out;
 }
-static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &item)
+static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item, bool *valid_out)
 {
-    if (w.pidl.empty() || item.empty()) return true;
+    if (!item) { *valid_out = true; return {}; }
+    if (type == 0 /* SHCNF_IDLIST */) {
+        std::vector<uint8_t> out = shcn_pidl_clone(item);
+        *valid_out = !out.empty();
+        return out;
+    }
+    if (type == 5 /* SHCNF_PATHW */ || type == 6 /* SHCNF_PRINTERW */) {
+        std::vector<uint8_t> out = shcn_pathw_to_pidl((const WCHAR *)item);
+        *valid_out = !out.empty();
+        return out;
+    }
+    if (type == 1 /* SHCNF_PATHA */ || type == 2 /* SHCNF_PRINTERA */) {
+        const char *s = (const char *)item;
+        if (!*s) { *valid_out = false; return {}; }
+        typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+        static void *mb_slot_;
+        auto pMb = (mb2wc_t)tt_cached_builtin(&mb_slot_, "kernel32", "MultiByteToWideChar");
+        if (!pMb) { *valid_out = false; return {}; }
+        int need = pMb(0 /* CP_ACP */, 0, s, -1, nullptr, 0);
+        if (need <= 1 || need > 32760) { *valid_out = false; return {}; }
+        std::vector<WCHAR> wbuf((size_t)need, 0);
+        if (pMb(0, 0, s, -1, wbuf.data(), need) <= 0) { *valid_out = false; return {}; }
+        std::vector<uint8_t> out = shcn_pathw_to_pidl(wbuf.data());
+        *valid_out = !out.empty();
+        return out;
+    }
+    *valid_out = false;
+    return {};
+}
+static bool shcn_path_matches(const std::u16string &wpath, bool recursive, const std::u16string &ipath)
+{
+    if (wpath.empty() || ipath.empty()) return false;
+    if (wpath == ipath) return true;
+    size_t tail_off = 0;
+    if (wpath.back() == u'\\') {
+        if (ipath.size() <= wpath.size() || ipath.compare(0, wpath.size(), wpath) != 0) return false;
+        tail_off = wpath.size();
+    } else {
+        if (ipath.size() <= wpath.size() + 1 || ipath.compare(0, wpath.size(), wpath) != 0 || ipath[wpath.size()] != u'\\')
+            return false;
+        tail_off = wpath.size() + 1;
+    }
+    if (recursive) return true;
+    return ipath.find(u'\\', tail_off) == std::u16string::npos;
+}
+static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &item, bool item_is_null)
+{
+    if (w.malformed) return false;
+    if (w.wildcard) return true;
+    if (item_is_null) return true;
+    if (item.empty()) return false;
+    bool w_desktop = (w.pidl.size() == 2 && w.pidl[0] == 0 && w.pidl[1] == 0);
+    std::u16string ipath;
+    bool i_ttp1 = shcn_decode_ttp1(item, ipath);
+    if (w_desktop) {
+        if (w.recursive) return true;
+        if (i_ttp1) return shcn_path_matches(shcn_desktop_norm_path(), false, ipath);
+        /* non-recursive Desktop watch on synthetic multi-segment PIDL: exactly 1 SHITEMID */
+        if (item.size() <= 2) return true;
+        uint16_t cb = 0;
+        memcpy(&cb, item.data(), 2);
+        return cb >= 2 && (size_t)cb + 2 == item.size() && item[cb] == 0 && item[cb + 1] == 0;
+    }
+    std::u16string wpath;
+    if (shcn_decode_ttp1(w.pidl, wpath)) {
+        if (!i_ttp1) return false;
+        return shcn_path_matches(wpath, w.recursive, ipath);
+    }
+    /* fallback for external/synthetic multi-segment SHITEMID lists */
     if (w.pidl.size() == item.size() && memcmp(w.pidl.data(), item.data(), w.pidl.size()) == 0) return true;
-    if (w.pidl.size() >= 2 && item.size() > w.pidl.size() &&
+    if (w.pidl.size() > 2 && item.size() > w.pidl.size() &&
         memcmp(w.pidl.data(), item.data(), w.pidl.size() - 2) == 0) {
         if (w.recursive) return true;
-        /* non-recursive: match direct child only (exactly one SHITEMID past the watched prefix) */
         size_t off = w.pidl.size() - 2;
         if (off + 2 <= item.size()) {
             uint16_t cb = 0;
             memcpy(&cb, item.data() + off, 2);
-            if (cb >= 2 && off + cb + 2 == item.size()) {
-                uint16_t term = 0;
-                memcpy(&term, item.data() + off + cb, 2);
-                if (term == 0) return true;
-            }
+            if (cb >= 2 && off + cb + 2 == item.size() && item[off + cb] == 0 && item[off + cb + 1] == 0)
+                return true;
         }
     }
     return false;
@@ -767,8 +878,15 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
     const SHChangeNotifyEntry_ *arr = (const SHChangeNotifyEntry_ *)entries;
     for (int i = 0; i < n; i++) {
         shcn_watch w;
-        w.pidl = arr[i].pidl ? shcn_pidl_clone(arr[i].pidl) : std::vector<uint8_t>{};
         w.recursive = arr[i].fRecursive != 0;
+        if (!arr[i].pidl) {
+            w.wildcard = true;
+            w.malformed = false;
+        } else {
+            w.wildcard = false;
+            w.pidl = shcn_pidl_clone(arr[i].pidl);
+            w.malformed = w.pidl.empty();
+        }
         reg.entries.push_back(std::move(w));
     }
     tt::ScopedLock l(shcn_lock);
@@ -796,8 +914,11 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
     UINT type = flags & 0x00FFu;
     bool sync = (flags & 0x1000u /* SHCNF_FLUSH */) && !(flags & 0x2000u /* SHCNF_FLUSHNOWAIT */);
     bool is_dword = (type == 3 /* SHCNF_DWORD */);
-    std::vector<uint8_t> pidl1 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, a);
-    std::vector<uint8_t> pidl2 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, b);
+    bool valid1 = true, valid2 = true;
+    std::vector<uint8_t> pidl1 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, a, &valid1);
+    std::vector<uint8_t> pidl2 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, b, &valid2);
+    bool item1_null = is_dword || (a == nullptr);
+    bool item2_has = !is_dword && (b != nullptr) && valid2 && !pidl2.empty();
 
     struct target_t { HWND hwnd; UINT msg; };
     std::vector<target_t> targets;
@@ -812,7 +933,8 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
             if ((r.events & ev) != 0) {
                 bool match = r.entries.empty();
                 for (const shcn_watch &w : r.entries) {
-                    if (shcn_watch_matches(w, pidl1) || (!pidl2.empty() && shcn_watch_matches(w, pidl2))) {
+                    if (shcn_watch_matches(w, pidl1, item1_null) ||
+                        (item2_has && shcn_watch_matches(w, pidl2, false))) {
                         match = true;
                         break;
                     }
@@ -839,19 +961,34 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
             if (pSend && tt_window_get(t.hwnd)) pSend(t.hwnd, t.msg, (WPARAM)items, (LPARAM)ev);
         }
     } else {
-        WPARAM wp = 0;
+        /* allocate an immutable single-block packet so queued/in-flight readers never race with ring eviction */
+        size_t sz1 = is_dword ? 0 : pidl1.size();
+        size_t sz2 = is_dword ? 0 : pidl2.size();
+        shcn_async_pkt *pkt = (shcn_async_pkt *)malloc(sizeof(shcn_async_pkt) + sz1 + sz2);
+        if (!pkt) return;
+        uint8_t *tail = (uint8_t *)(pkt + 1);
+        if (sz1) { memcpy(tail, pidl1.data(), sz1); pkt->items[0] = tail; tail += sz1; }
+        else pkt->items[0] = is_dword ? a : nullptr;
+        if (sz2) { memcpy(tail, pidl2.data(), sz2); pkt->items[1] = tail; }
+        else pkt->items[1] = is_dword ? b : nullptr;
+
+        size_t posted = 0;
+        for (const target_t &t : targets) {
+            if (pPost && tt_window_get(t.hwnd) && pPost(t.hwnd, t.msg, (WPARAM)pkt->items, (LPARAM)ev))
+                posted++;
+        }
+        if (!posted) {
+            free(pkt);
+            return;
+        }
+        shcn_async_pkt *evicted = nullptr;
         {
             tt::ScopedLock l(shcn_lock);
-            shcn_async_slot &slot = shcn_ring[shcn_ring_head++ % SHCN_RING_SIZE];
-            slot.buf1 = std::move(pidl1);
-            slot.buf2 = std::move(pidl2);
-            slot.items[0] = is_dword ? a : (slot.buf1.empty() ? nullptr : slot.buf1.data());
-            slot.items[1] = is_dword ? b : (slot.buf2.empty() ? nullptr : slot.buf2.data());
-            wp = (WPARAM)slot.items;
+            size_t idx = shcn_ring_head++ % SHCN_RING_SIZE;
+            evicted = shcn_ring[idx];
+            shcn_ring[idx] = pkt;
         }
-        for (const target_t &t : targets) {
-            if (pPost && tt_window_get(t.hwnd)) pPost(t.hwnd, t.msg, wp, (LPARAM)ev);
-        }
+        free(evicted);
     }
 }
 
@@ -891,16 +1028,33 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     }
     for (tt::IUnknown *d : dead) d->Release();
 
-    if (!store) {
-        typedef HRESULT (WINAPI *pscreate_t)(const GUID *, void **);
-        static void *ps_slot_;
-        auto pCreate = (pscreate_t)tt_cached_builtin(&ps_slot_, "propsys", "PSCreateMemoryPropertyStore");
-        if (!pCreate) return E_NOTIMPL_;
-        tt::IUnknown *created = nullptr;
-        HRESULT hr = pCreate(&IID_IPropertyStore_sh, (void **)&created);
-        if (hr != 0 || !created) return hr ? hr : (HRESULT)0x80004005;
-        {
-            tt::ScopedLock l(win_prop_lock);
+    if (store) {
+        HRESULT hr = store->QueryInterface(*iid, out);
+        store->Release();
+        return hr;
+    }
+
+    typedef HRESULT (WINAPI *pscreate_t)(const GUID *, void **);
+    static void *ps_slot_;
+    auto pCreate = (pscreate_t)tt_cached_builtin(&ps_slot_, "propsys", "PSCreateMemoryPropertyStore");
+    if (!pCreate) return E_NOTIMPL_;
+    tt::IUnknown *created = nullptr;
+    HRESULT hr = pCreate(&IID_IPropertyStore_sh, (void **)&created);
+    if (hr != 0 || !created) return hr ? hr : (HRESULT)0x80004005;
+
+    /* validate the requested IID BEFORE caching so unsupported IIDs never attach an unused store */
+    void *iface = nullptr;
+    hr = created->QueryInterface(*iid, &iface);
+    if (hr != 0) {
+        created->Release();
+        return hr;
+    }
+
+    bool alive = false;
+    {
+        tt::ScopedLock l(win_prop_lock);
+        alive = (tt_window_get(h) == w);
+        if (alive) {
             for (const win_prop_entry &e : win_prop_stores) {
                 if (e.hwnd == h && e.win == w) {
                     store = e.store;
@@ -910,17 +1064,25 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
             }
             if (!store) {
                 win_prop_stores.push_back({ h, w, created });
-                store = created;
-                store->AddRef();
-                created = nullptr;
+                created = nullptr;   /* ownership transferred to table */
             }
         }
-        if (created) created->Release();
     }
-
-    HRESULT hr = store->QueryInterface(*iid, out);
-    store->Release();
-    return hr;
+    if (!alive) {
+        ((tt::IUnknown *)iface)->Release();
+        if (created) created->Release();
+        return (HRESULT)0x80070578;
+    }
+    if (store) {
+        /* another thread raced and cached first: discard ours and QI the winning store */
+        ((tt::IUnknown *)iface)->Release();
+        if (created) created->Release();
+        hr = store->QueryInterface(*iid, out);
+        store->Release();
+        return hr;
+    }
+    *out = iface;
+    return 0;
 }
 
 static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
@@ -1353,8 +1515,10 @@ void ux_line(HDC dc, int x1, int y1, int x2, int y2, DWORD color, int width = 1)
     UXGDI pen = pCreatePen(0 /* PS_SOLID */, width, color);
     if (!pen) return;
     UXGDI old = pSelectObject(dc, pen);
-    pMoveToEx(dc, x1, y1, nullptr);
+    POINT old_pt = { 0, 0 };
+    bool saved = pMoveToEx(dc, x1, y1, &old_pt) != 0;
     pLineTo(dc, x2, y2);
+    if (saved) pMoveToEx(dc, old_pt.x, old_pt.y, nullptr);
     pSelectObject(dc, old);
     pDeleteObject(pen);
 }
@@ -1399,7 +1563,7 @@ void ux_polygon(HDC dc, const POINT *pts, int n, DWORD fill, DWORD border)
 
 void ux_draw_arrow(HDC dc, const RECT &r, int dir /* 0:up 1:down 2:left 3:right */, DWORD col)
 {
-    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    int cx = r.left + (r.right - r.left) / 2, cy = r.top + (r.bottom - r.top) / 2;
     int sz = std::max(2, std::min(r.right - r.left, r.bottom - r.top) / 4);
     POINT pts[3];
     switch (dir) {
@@ -1525,7 +1689,8 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
         } else if (part == 10 /* SBP_SIZEBOX */) {
             if (!omit_content) {
                 ux_fill_rect(dc, r, c_win_bg);
-                for (int i = 3; i <= 11; i += 4)
+                int max_i = std::min(11, std::min(r.right - r.left, r.bottom - r.top) - 1);
+                for (int i = 3; i <= max_i; i += 4)
                     ux_line(dc, r.right - i, r.bottom - 1, r.right - 1, r.bottom - i, ux_rgb(160, 160, 160));
             }
         } else { /* tracks & grippers */
@@ -1612,10 +1777,10 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
 
     case UX_TOOLBAR:
         if (part == 5 /* TP_SEPARATOR */) {
-            int cx = (r.left + r.right) / 2;
+            int cx = r.left + (r.right - r.left) / 2;
             if (!omit_content) ux_line(dc, cx, r.top + 2, cx, r.bottom - 2, ux_rgb(215, 215, 215));
         } else if (part == 6 /* TP_SEPARATORVERT */) {
-            int cy = (r.top + r.bottom) / 2;
+            int cy = r.top + (r.bottom - r.top) / 2;
             if (!omit_content) ux_line(dc, r.left + 2, cy, r.right - 2, cy, ux_rgb(215, 215, 215));
         } else {
             if (state == 2 /* HOT */ || state == 5 /* CHECKED */ || state == 6 /* HOTCHECKED */)
@@ -1630,7 +1795,8 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
         if (part == 3 /* SP_GRIPPER */) {
             if (!omit_content) {
                 ux_fill_rect(dc, r, c_win_bg);
-                for (int i = 3; i <= 11; i += 4)
+                int max_i = std::min(11, std::min(r.right - r.left, r.bottom - r.top) - 1);
+                for (int i = 3; i <= max_i; i += 4)
                     ux_line(dc, r.right - i, r.bottom - 1, r.right - 1, r.bottom - i, ux_rgb(160, 160, 160));
             }
         } else {
@@ -1662,7 +1828,7 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
             else if (state == 4 /* DISABLED */) { fg = c_dis_glyph; }
             if (!omit_content) {
                 ux_fill_rect(dc, r, bg);
-                int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+                int cx = r.left + (r.right - r.left) / 2, cy = r.top + (r.bottom - r.top) / 2;
                 int s = std::max(3, std::min(r.right - r.left, r.bottom - r.top) / 4);
                 if (close_btn) {
                     ux_line(dc, cx - s, cy - s, cx + s, cy + s, fg);
@@ -1686,13 +1852,13 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
         if (part == 10 /* MENU_POPUPBORDERS */) {
             if (!omit_border) ux_frame_rect(dc, r, ux_rgb(204, 204, 204));
         } else if (part == 15 /* MENU_POPUPSEPARATOR */) {
-            int cy = (r.top + r.bottom) / 2;
+            int cy = r.top + (r.bottom - r.top) / 2;
             if (!omit_content) ux_line(dc, r.left + 2, cy, r.right - 2, cy, ux_rgb(215, 215, 215));
         } else if (part == 16 /* MENU_POPUPSUBMENU */) {
             if (!omit_content) ux_draw_arrow(dc, r, 3, state == 2 ? c_dis_glyph : c_glyph);
         } else if (part == 11 /* MENU_POPUPCHECK */) {
             if (!omit_content) {
-                int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+                int cx = r.left + (r.right - r.left) / 2, cy = r.top + (r.bottom - r.top) / 2;
                 DWORD gc = (state == 2 || state == 4) ? c_dis_glyph : c_glyph;
                 ux_line(dc, cx - 3, cy, cx - 1, cy + 2, gc);
                 ux_line(dc, cx - 1, cy + 2, cx + 4, cy - 3, gc);
@@ -1710,11 +1876,11 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
         if (part == 1 /* RP_GRIPPER */ || part == 2 /* RP_GRIPPERVERT */) {
             if (!omit_content) {
                 if (part == 1) {
-                    int cx = (r.left + r.right) / 2;
+                    int cx = r.left + (r.right - r.left) / 2;
                     ux_line(dc, cx - 1, r.top + 3, cx - 1, r.bottom - 3, ux_rgb(190, 190, 190));
                     ux_line(dc, cx + 1, r.top + 3, cx + 1, r.bottom - 3, ux_rgb(190, 190, 190));
                 } else {
-                    int cy = (r.top + r.bottom) / 2;
+                    int cy = r.top + (r.bottom - r.top) / 2;
                     ux_line(dc, r.left + 3, cy - 1, r.right - 3, cy - 1, ux_rgb(190, 190, 190));
                     ux_line(dc, r.left + 3, cy + 1, r.right - 3, cy + 1, ux_rgb(190, 190, 190));
                 }
@@ -2272,13 +2438,14 @@ struct paint_anim {
     HWND hwnd;
     tt_window *win;
     HDC target;
-    RECT rc;
+    RECT rc, exclude;
     int w, h;
     HANDLE from_buf, to_buf;
     HDC from_dc, to_dc;
     DWORD duration_ms;
     uint64_t start_ms;
-    bool ended;
+    bool ended, has_exclude, has_blend;
+    UXBLEND bf;
 };
 static pthread_mutex_t anim_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<paint_anim *> anim_live;
@@ -2291,9 +2458,27 @@ static void paint_anim_unref(paint_anim *a)
         delete a;
     }
 }
+static void paint_anim_sweep_dead(void)
+{
+    std::vector<paint_anim *> dead;
+    {
+        tt::ScopedLock l(anim_lock);
+        for (size_t i = 0; i < anim_live.size();) {
+            paint_anim *a = anim_live[i];
+            if (tt_window_get(a->hwnd) != a->win) {
+                dead.push_back(a);
+                anim_live.erase(anim_live.begin() + (long)i);
+            } else {
+                i++;
+            }
+        }
+    }
+    for (paint_anim *d : dead) paint_anim_unref(d);
+}
 static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *rc, int fmt, const void *pp, const void *ap_ptr, HDC *from, HDC *to)
 {
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
     if (from) *from = nullptr;
     if (to) *to = nullptr;
     const BP_ANIMATIONPARAMS_ *ap = (const BP_ANIMATIONPARAMS_ *)ap_ptr;
@@ -2304,11 +2489,14 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    int bw = rc->right - rc->left, bh = rc->bottom - rc->top;
-    if (bw <= 0 || bh <= 0 || bw > 32767 || bh > 32767) {
+    int64_t bw64 = (int64_t)rc->right - (int64_t)rc->left;
+    int64_t bh64 = (int64_t)rc->bottom - (int64_t)rc->top;
+    if (bw64 <= 0 || bh64 <= 0 || bw64 > 32767 || bh64 > 32767) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    int bw = (int)bw64, bh = (int)bh64;
+    paint_anim_sweep_dead();
     HDC fdc = nullptr, tdc = nullptr;
     HANDLE fbuf = tt_BeginBufferedPaint(target, rc, fmt, pp, &fdc);
     if (!fbuf) return nullptr;
@@ -2317,6 +2505,9 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
         tt_EndBufferedPaint(fbuf, FALSE);
         return nullptr;
     }
+    /* when caller omits `from`, seed from_dc from target unless BPPF_ERASE already cleared it */
+    if (!from && !(bpp && (bpp->dwFlags & 1 /* BPPF_ERASE */)))
+        pBitBlt(fdc, rc->left, rc->top, bw, bh, target, rc->left, rc->top, 0x00CC0020 /* SRCCOPY */);
     paint_anim *a = new (std::nothrow) paint_anim{};
     if (!a) {
         tt_EndBufferedPaint(fbuf, FALSE);
@@ -2335,8 +2526,10 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     a->to_buf = tbuf;
     a->from_dc = fdc;
     a->to_dc = tdc;
-    a->duration_ms = ap->dwDuration;
+    a->duration_ms = (ap->style == 0 /* BPAS_NONE */) ? 0u : ap->dwDuration;
     a->ended = false;
+    if (bpp && bpp->prcExclude) { a->has_exclude = true; a->exclude = *bpp->prcExclude; }
+    if (bpp && bpp->pBlendFunction) { a->has_blend = true; a->bf = *bpp->pBlendFunction; }
     {
         tt::ScopedLock l(anim_lock);
         anim_live.push_back(a);
@@ -2348,6 +2541,12 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
 static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
 {
     UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
+    UXAPI("gdi32", GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, UXBLEND));
+    UXAPI("gdi32", CreateRectRgn, UXOBJ (WINAPI *)(int, int, int, int));
+    UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", ExcludeClipRect, int (WINAPI *)(HDC, int, int, int, int));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
     if (!h) return E_INVALIDARG_;
     paint_anim *a = nullptr;
     std::vector<paint_anim *> dead;
@@ -2364,14 +2563,14 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
             a->start_ms = ux_now_ms();
             a->ended = true;
             __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);   /* local ref for initial blit */
-            for (size_t i = 0; i < anim_live.size();) {
-                paint_anim *o = anim_live[i];
-                if (o != a && o->ended && o->hwnd == a->hwnd) {
-                    dead.push_back(o);
-                    anim_live.erase(anim_live.begin() + (long)i);
-                } else {
-                    i++;
-                }
+        }
+        for (size_t i = 0; i < anim_live.size();) {
+            paint_anim *o = anim_live[i];
+            if (o != a && (tt_window_get(o->hwnd) != o->win || (keep_running && o->ended && o->hwnd == a->hwnd))) {
+                dead.push_back(o);
+                anim_live.erase(anim_live.begin() + (long)i);
+            } else {
+                i++;
             }
         }
     }
@@ -2386,8 +2585,18 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
         paint_anim_unref(a);
         return 0;
     }
-    /* paint initial frame onto target DC */
-    pBitBlt(a->target, a->rc.left, a->rc.top, a->w, a->h, a->from_dc, a->rc.left, a->rc.top, 0x00CC0020 /* SRCCOPY */);
+    /* paint initial frame onto target DC, honoring BP_PAINTPARAMS exclude/blend */
+    UXOBJ clip = nullptr;
+    if (a->has_exclude) {
+        clip = pCreateRectRgn(0, 0, 1, 1);
+        if (clip && pGetClipRgn(a->target, clip) != 1) { pDeleteObject(clip); clip = nullptr; }
+        pExcludeClipRect(a->target, a->exclude.left, a->exclude.top, a->exclude.right, a->exclude.bottom);
+    }
+    if (a->has_blend)
+        pGdiAlphaBlend(a->target, a->rc.left, a->rc.top, a->w, a->h, a->from_dc, a->rc.left, a->rc.top, a->w, a->h, a->bf);
+    else
+        pBitBlt(a->target, a->rc.left, a->rc.top, a->w, a->h, a->from_dc, a->rc.left, a->rc.top, 0x00CC0020 /* SRCCOPY */);
+    if (a->has_exclude) { pSelectClipRgn(a->target, clip); if (clip) pDeleteObject(clip); }
     paint_anim_unref(a);
     return 0;
 }
@@ -2471,6 +2680,7 @@ struct DTTOPTS_ {
     void *pfnDrawTextCallback;
     LPARAM lParam;
 };
+static_assert(sizeof(DTTOPTS_) == (TT_64 ? 72 : 64), "DTTOPTS layout");
 static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE h, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, RECT *r, const void *opts_ptr)
 {
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
@@ -2619,9 +2829,63 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     dtpb_depth--;
     return 0;
 }
-/* EnableThemeDialogTexture: the texture is part of a visual style, and none is active, so there is nothing to
- * draw (as on Windows with visual styles off); an invalid window fails */
+/* EnableThemeDialogTexture: accepts valid windows and fails with ERROR_INVALID_WINDOW_HANDLE on invalid ones */
 static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)f; return ux_is_window(w) ? 0 : (HRESULT)0x80070578; }
+
+/* Called from user32_window.cpp::destroy_window() to release per-HWND resources cleanly off-lock */
+extern "C" void tt_shell_window_destroyed(HWND h)
+{
+    if (!h) return;
+    {
+        tt::ScopedLock l(appbar_lock);
+        appbar_list.erase(std::remove(appbar_list.begin(), appbar_list.end(), h), appbar_list.end());
+    }
+    {
+        tt::ScopedLock l(shcn_lock);
+        for (size_t i = 0; i < shcn_regs.size();) {
+            if (shcn_regs[i].hwnd == h) shcn_regs.erase(shcn_regs.begin() + (long)i);
+            else i++;
+        }
+    }
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        for (size_t i = 0; i < ux_win_themes.size();) {
+            if (ux_win_themes[i].hwnd == h) ux_win_themes.erase(ux_win_themes.begin() + (long)i);
+            else i++;
+        }
+        for (size_t i = 0; i < ux_disabled_wins.size();) {
+            if (ux_disabled_wins[i].hwnd == h) ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i);
+            else i++;
+        }
+    }
+    std::vector<tt::IUnknown *> dead_stores;
+    {
+        tt::ScopedLock l(win_prop_lock);
+        for (size_t i = 0; i < win_prop_stores.size();) {
+            if (win_prop_stores[i].hwnd == h) {
+                dead_stores.push_back(win_prop_stores[i].store);
+                win_prop_stores.erase(win_prop_stores.begin() + (long)i);
+            } else {
+                i++;
+            }
+        }
+    }
+    for (tt::IUnknown *s : dead_stores) s->Release();
+
+    std::vector<paint_anim *> dead_anims;
+    {
+        tt::ScopedLock l(anim_lock);
+        for (size_t i = 0; i < anim_live.size();) {
+            if (anim_live[i]->hwnd == h) {
+                dead_anims.push_back(anim_live[i]);
+                anim_live.erase(anim_live.begin() + (long)i);
+            } else {
+                i++;
+            }
+        }
+    }
+    for (paint_anim *a : dead_anims) paint_anim_unref(a);
+}
 static WINAPI HANDLE tt_GetWindowTheme(HWND w)
 {
     if (!w) return nullptr;

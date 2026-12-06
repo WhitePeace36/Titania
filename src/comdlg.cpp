@@ -54,16 +54,18 @@ static const BYTE PIDL_MAGIC[4] = { 'T', 'T', 'P', '1' };
 /* one item with the path, then the terminator */
 static void *pidl_for(const wstr &path)
 {
+    if (path.size() > 32760) return nullptr;
     size_t cb = 2 + 4 + (path.size() + 1) * 2;
     BYTE *p = (BYTE *)co_alloc(cb + 2);
+    if (!p) return nullptr;
     *(USHORT *)p = (USHORT)cb;
     memcpy(p + 2, PIDL_MAGIC, 4);
     memcpy(p + 6, path.c_str(), (path.size() + 1) * 2);
     *(USHORT *)(p + cb) = 0;
     return p;
 }
-/* shelllink.cpp: the list of a path that need not exist (IShellLink::GetIDList of a missing target) */
-void *tt_pidl_from_path(const WCHAR *path) { return pidl_for(wstr(path)); }
+/* shelllink.cpp / shell_ext.cpp: the list of a path that need not exist */
+void *tt_pidl_from_path(const WCHAR *path) { return path && *path ? pidl_for(wstr(path)) : nullptr; }
 static void *pidl_desktop() { BYTE *p = (BYTE *)co_alloc(2); *(USHORT *)p = 0; return p; }
 static bool pidl_is_desktop(const void *pidl) { return pidl && !*(const USHORT *)pidl; }
 /* the path of a list built here; "" otherwise */

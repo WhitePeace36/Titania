@@ -974,6 +974,7 @@ static void *thread_trampoline(void *p)
         /* TerminateThread holds suspend_lock until the exit code is stored: nobody is told that the thread
          * ended (tt_thread_finished signals the handle again) while it still reads STILL_ACTIVE */
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
+        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
         tt_dbg_thread_teardown(t);
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
@@ -985,6 +986,7 @@ static void *thread_trampoline(void *p)
     }
     t->exit_code = code;
     drop_live(t, code);
+    { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     if (tt_dbg_on) tt_dbg_thread_exit(t, code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
