@@ -919,7 +919,7 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
     bool item1_null = is_dword || (a == nullptr);
     bool item2_has = !is_dword && (b != nullptr) && valid2 && !pidl2.empty();
 
-    struct target_t { HWND hwnd; UINT msg; };
+    struct target_t { HWND hwnd; UINT msg; bool new_delivery; };
     std::vector<target_t> targets;
     {
         tt::ScopedLock l(shcn_lock);
@@ -938,7 +938,7 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
                         break;
                     }
                 }
-                if (match) targets.push_back({ r.hwnd, r.msg });
+                if (match) targets.push_back({ r.hwnd, r.msg, (r.sources & 0x8000 /* SHCNRF_NewDelivery */) != 0 });
             }
             i++;
         }
@@ -947,9 +947,43 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
 
     typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
     typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);
-    static void *send_slot_, *post_slot_;
+    typedef HANDLE (WINAPI *shalloc_shared_t)(const void *, DWORD, DWORD);
+    typedef BOOL (WINAPI *shfree_shared_t)(HANDLE, DWORD);
+    typedef DWORD (WINAPI *getpid_t)(void);
+    static void *send_slot_, *post_slot_, *shalloc_slot_, *shfree_slot_, *getpid_slot_;
     auto pSend = (send_t)tt_cached_builtin(&send_slot_, "user32", "SendMessageW");
     auto pPost = (post_t)tt_cached_builtin(&post_slot_, "user32", "PostMessageW");
+    auto pShAlloc = (shalloc_shared_t)tt_cached_builtin(&shalloc_slot_, "shlwapi", "SHAllocShared");
+    auto pShFree = (shfree_shared_t)tt_cached_builtin(&shfree_slot_, "shlwapi", "SHFreeShared");
+    auto pGetPid = (getpid_t)tt_cached_builtin(&getpid_slot_, "kernel32", "GetCurrentProcessId");
+
+    /* Shared header for SHCNRF_NewDelivery (matched by SHChangeNotification_Lock in shell32_ui.cpp) */
+    struct shcn_new_delivery_hdr {
+        DWORD magic;       /* 'SHCN' = 0x4E434853 */
+        LONG event;
+        DWORD pidl1_size;
+        DWORD pidl2_size;
+        const void *pidls[2];
+    };
+    auto make_new_delivery = [&](DWORD *pid_out) -> HANDLE {
+        if (!pShAlloc || !pGetPid) return nullptr;
+        DWORD pid = pGetPid();
+        if (pid_out) *pid_out = pid;
+        size_t sz1 = is_dword ? 0 : pidl1.size();
+        size_t sz2 = is_dword ? 0 : pidl2.size();
+        size_t off1 = (sz1 + 7) & ~(size_t)7;
+        size_t total = sizeof(shcn_new_delivery_hdr) + off1 + sz2;
+        if (total > 262144) return nullptr;
+        std::vector<uint8_t> buf(total, 0);
+        auto *hdr = (shcn_new_delivery_hdr *)buf.data();
+        hdr->magic = 0x4E434853u;
+        hdr->event = ev;
+        hdr->pidl1_size = (DWORD)sz1;
+        hdr->pidl2_size = (DWORD)sz2;
+        if (sz1) memcpy(buf.data() + sizeof(shcn_new_delivery_hdr), pidl1.data(), sz1);
+        if (sz2) memcpy(buf.data() + sizeof(shcn_new_delivery_hdr) + off1, pidl2.data(), sz2);
+        return pShAlloc(buf.data(), (DWORD)total, pid);
+    };
 
     if (sync) {
         const void *items[2] = {
@@ -957,7 +991,17 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
             is_dword ? b : (pidl2.empty() ? nullptr : pidl2.data())
         };
         for (const target_t &t : targets) {
-            if (pSend && tt_window_get(t.hwnd)) pSend(t.hwnd, t.msg, (WPARAM)items, (LPARAM)ev);
+            if (!pSend || !tt_window_get(t.hwnd)) continue;
+            if (t.new_delivery) {
+                DWORD pid = 0;
+                HANDLE hnd = make_new_delivery(&pid);
+                if (hnd) {
+                    pSend(t.hwnd, t.msg, (WPARAM)hnd, (LPARAM)pid);
+                    if (pShFree) pShFree(hnd, pid);
+                }
+            } else {
+                pSend(t.hwnd, t.msg, (WPARAM)items, (LPARAM)ev);
+            }
         }
     } else {
         /* allocate an immutable single-block packet so queued/in-flight readers never race with ring eviction */
@@ -971,12 +1015,20 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
         if (sz2) { memcpy(tail, pidl2.data(), sz2); pkt->items[1] = tail; }
         else pkt->items[1] = is_dword ? b : nullptr;
 
-        size_t posted = 0;
+        size_t posted_legacy = 0;
         for (const target_t &t : targets) {
-            if (pPost && tt_window_get(t.hwnd) && pPost(t.hwnd, t.msg, (WPARAM)pkt->items, (LPARAM)ev))
-                posted++;
+            if (!pPost || !tt_window_get(t.hwnd)) continue;
+            if (t.new_delivery) {
+                DWORD pid = 0;
+                HANDLE hnd = make_new_delivery(&pid);
+                if (hnd && !pPost(t.hwnd, t.msg, (WPARAM)hnd, (LPARAM)pid)) {
+                    if (pShFree) pShFree(hnd, pid);
+                }
+            } else if (pPost(t.hwnd, t.msg, (WPARAM)pkt->items, (LPARAM)ev)) {
+                posted_legacy++;
+            }
         }
-        if (!posted) {
+        if (!posted_legacy) {
             free(pkt);
             return;
         }
@@ -1088,7 +1140,8 @@ static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) 
 /* item ID lists for file system paths: comdlg.cpp */
 static WINAPI void tt_ILFree(void *pidl) { if (pidl) if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(pidl); }
 #define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
-SHELL_NOTIMPL(SHGetDesktopFolder, void **out)
+extern HRESULT tt_shell32_get_desktop_folder(void **out);   /* shell32_pidl.cpp */
+static WINAPI HRESULT tt_SHGetDesktopFolder(void **out) { return tt_shell32_get_desktop_folder(out); }
 SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
 SHELL_NOTIMPL(SHOpenWithDialog, HWND h, const void *info)
 SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)

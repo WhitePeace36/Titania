@@ -614,6 +614,12 @@ TT_EXPORTS("shlwapi", shlwapi_str,
     TT_X(IsCharSpaceA), TT_X(IsCharSpaceW), TT_X(IsCharXDigitW),
     TT_X(SHFormatDateTimeA), TT_X(SHFormatDateTimeW))
 /* shell32 also exports a few of them (forwarding to shlwapi / kernel32 on Windows) */
-TT_EXPORTS("shell32", shell32_str, TT_X(StrRStrIW), TT_X(StrStrIW), TT_X(StrChrW),
+TT_EXPORTS("shell32", shell32_str,
+    TT_X(StrChrA), TT_X(StrChrW), TT_X(StrChrIA), TT_X(StrChrIW),
+    TT_X(StrRChrA), TT_X(StrRChrW), TT_X(StrRChrIA), TT_X(StrRChrIW),
+    TT_X(StrStrA), TT_X(StrStrW), TT_X(StrStrIA), TT_X(StrStrIW),
+    TT_X(StrRStrIA), TT_X(StrRStrIW),
+    TT_X(StrCmpNA), TT_X(StrCmpNW), TT_X(StrCmpNIA), TT_X(StrCmpNIW),
+    TT_X(StrCpyNW),
     { "StrNCpyA", (void *)tt_StrCpyNA }, { "StrNCmpA", (void *)tt_StrCmpNA }, { "StrNCmpW", (void *)tt_StrCmpNW },
     { "StrNCmpIA", (void *)tt_StrCmpNIA }, { "StrNCmpIW", (void *)tt_StrCmpNIW })

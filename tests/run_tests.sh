@@ -1732,6 +1732,7 @@ run "p2_web_436 (xmllite reader/writer round-trip, hlink COM/APIs, urlmon stream
 run "p2_sec_439 (wldap32 61 aliases, mpr, credui, cryptui, authz, ntdsapi, ncrypt, srvcli, davclnt, scardsvr, kerberos, msv1_0, schannel, wtsapi32, winscard)" "P2_SEC_439 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_sec_439.exe
 run "p2_inst_440 (setupapi 73 remaining exports, updspapi 74 exports, advpack 81 exports + NeedReboot, sfc/sfc_os SfcIsKeyProtected/SRSetRestorePoint, difxapi 12 exports)" "P2_INST_440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_inst_440.exe
 run "p2_diag_441 (faultrep, wimgapi, sxs, mstask, mspatcha, pdh Vb*, rstrtmgr RmReserveHeap, dbghelp, imagehlp, msi)" "P2 DIAG 441 OK" env TITANIA_STRICT=1 ../titania p2_diag_441.exe
+run "p3_shell32_444 (shell32 202 REAL-Wine closure: PIDLs, IShellFolder2, IShellItem2/Array, CIDA, env subst, paths, drives, recycle bin, SHReg/SHPropStg, IImageList, menus/views, ChangeNotify lock, settings/localized/links)" "P3_SHELL32_444 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_shell32_444.exe
 par_group msi
 #@ wixl
 if want wixl; then

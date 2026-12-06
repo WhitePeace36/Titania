@@ -339,4 +339,29 @@ static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large,
     WCHAR *w = tt_acp2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
 }
 
+/* Internal hooks for shell32_ui.cpp (system image lists and icon loader) */
+void tt_shfileinfo_get_image_lists(void **large_out, void **small_out)
+{
+    FN("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
+    tt::ScopedLock l(sys_lock);
+    if (!sys.small && ImageList_Create_) {
+        sys.small = ImageList_Create_(16, 16, 0x20 | 0x1, 0, 16);
+        sys.large = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
+    }
+    if (large_out) *large_out = sys.large;
+    if (small_out) *small_out = sys.small;
+}
+int tt_shfileinfo_cached_index(const WCHAR *path, int index)
+{
+    LoadedMod mod;
+    ustr f = path ? ustr((const char16_t *)path) : ustr{};
+    return sys_index(f, index, &mod);
+}
+HANDLE tt_shfileinfo_load_icon(const WCHAR *path, int index, int size)
+{
+    if (!path || !*path) return nullptr;
+    LoadedMod mod;
+    return load_icon_mod(ustr((const char16_t *)path), index, size, &mod);
+}
+
 TT_EXPORTS("shell32", shfileinfo, TT_X(SHGetFileInfoW), TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))

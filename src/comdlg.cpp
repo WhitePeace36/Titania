@@ -68,14 +68,31 @@ static void *pidl_for(const wstr &path)
 void *tt_pidl_from_path(const WCHAR *path) { return path && *path ? pidl_for(wstr(path)) : nullptr; }
 static void *pidl_desktop() { BYTE *p = (BYTE *)co_alloc(2); *(USHORT *)p = 0; return p; }
 static bool pidl_is_desktop(const void *pidl) { return pidl && !*(const USHORT *)pidl; }
-/* the path of a list built here; "" otherwise */
+/* the path of a list built here (single or multi-segment TTP1); "" otherwise */
 static wstr pidl_path(const void *pidl)
 {
     if (!pidl) return wstr();
     const BYTE *p = (const BYTE *)pidl;
-    USHORT cb = *(const USHORT *)p;
-    if (cb < 8 || memcmp(p + 2, PIDL_MAGIC, 4)) return wstr();
-    return wstr((const WCHAR *)(p + 6));
+    size_t off = 0;
+    wstr acc;
+    while (off + 2 <= 65536) {
+        USHORT cb = 0;
+        memcpy(&cb, p + off, 2);
+        if (!cb) break;
+        if (cb < 8 || off + cb > 65536 - 2 || memcmp(p + off + 2, PIDL_MAGIC, 4)) return wstr();
+        wstr seg((const WCHAR *)(p + off + 6));
+        if (seg.empty()) return wstr();
+        if (acc.empty() || (seg.size() >= 2 && seg[1] == u':') || (seg.size() >= 2 && seg[0] == u'\\' && seg[1] == u'\\'))
+            acc = seg;
+        else {
+            if (acc.back() != u'\\' && acc.back() != u'/') acc.push_back(u'\\');
+            size_t st = 0;
+            while (st < seg.size() && (seg[st] == u'\\' || seg[st] == u'/')) st++;
+            acc.append(seg.c_str() + st);
+        }
+        off += cb;
+    }
+    return acc;
 }
 static UINT pidl_size(const void *pidl)
 {

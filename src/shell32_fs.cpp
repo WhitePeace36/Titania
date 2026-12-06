@@ -1,0 +1,1379 @@
+/*
+ * shell32: environment substitution, drives/directories/paths, XDG Recycle Bin query/empty
+ * (strictly scoped to Titania prefix paths), FindExecutable/SHEvaluateSystemCommandTemplate/UNC,
+ * SHReg* legacy registry wrappers, SHPropStg* property set helpers, and SHCoCreateInstance/moniker.
+ */
+#include "com.h"
+#include "titania.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wctype.h>
+#include <string>
+#include <vector>
+
+using wstr = std::basic_string<WCHAR>;
+typedef void *HKEY;
+#define W(s) ((const WCHAR *)(s))
+#ifndef ERROR_INVALID_DRIVE
+#define ERROR_INVALID_DRIVE 15u
+#endif
+#ifndef ERROR_BAD_NETPATH
+#define ERROR_BAD_NETPATH 53u
+#endif
+
+/* ------------------------------------------------------------------ GUIDs & ABI structs */
+
+TT_GUID(CLSID_QueryCancelAutoPlay_s32, 0x331f1768, 0x05a9, 0x4ddd, 0xb8, 0x6e, 0xda, 0xe3, 0x4d, 0xdc, 0x99, 0x8a);
+TT_GUID(CLSID_ClassMoniker_s32,        0x0000031a, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersist_fs,               0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream_fs,         0x00000109, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMoniker_fs,               0x0000000f, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+#if defined(__i386__)
+#pragma pack(push, 1)   /* shellapi.h: pshpack1 on 32-bit */
+#endif
+struct SHQUERYRBINFO_s32 {
+    DWORD cbSize;
+    int64_t i64Size;
+    int64_t i64NumItems;
+};
+#if defined(__i386__)
+#pragma pack(pop)
+#endif
+static_assert(sizeof(SHQUERYRBINFO_s32) == (TT_64 ? 24 : 20));
+static_assert(__builtin_offsetof(SHQUERYRBINFO_s32, i64Size) == (TT_64 ? 8 : 4));
+static_assert(__builtin_offsetof(SHQUERYRBINFO_s32, i64NumItems) == (TT_64 ? 16 : 12));
+
+struct PROPSPEC_s32 {
+    ULONG ulKind;
+    union {
+        ULONG propid;
+        WCHAR *lpwstr;
+    };
+};
+static_assert(sizeof(PROPSPEC_s32) == (TT_64 ? 16 : 8));
+
+struct FILETIME_fs { DWORD dwLowDateTime, dwHighDateTime; };
+
+struct STATPROPSETSTG_s32 {
+    GUID fmtid;
+    GUID clsid;
+    DWORD grfFlags;
+    FILETIME_fs mtime;
+    FILETIME_fs ctime;
+    FILETIME_fs atime;
+    DWORD dwOSVersion;
+};
+static_assert(sizeof(STATPROPSETSTG_s32) == 64);
+
+/* ------------------------------------------------------------------ COM interfaces (outside anon namespace) */
+
+struct IPropertyStorage_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI ReadMultiple(ULONG cpspec, const PROPSPEC_s32 *rgpspec, PROPVARIANT *rgpropvar) = 0;
+    virtual HRESULT WINAPI WriteMultiple(ULONG cpspec, const PROPSPEC_s32 *rgpspec, const PROPVARIANT *rgpropvar, ULONG propidNameFirst) = 0;
+    virtual HRESULT WINAPI DeleteMultiple(ULONG cpspec, const PROPSPEC_s32 *rgpspec) = 0;
+    virtual HRESULT WINAPI ReadPropertyNames(ULONG cpropid, const ULONG *rgpropid, WCHAR **rglpwstrName) = 0;
+    virtual HRESULT WINAPI WritePropertyNames(ULONG cpropid, const ULONG *rgpropid, const WCHAR *const *rglpwstrName) = 0;
+    virtual HRESULT WINAPI DeletePropertyNames(ULONG cpropid, const ULONG *rgpropid) = 0;
+    virtual HRESULT WINAPI Commit(DWORD grfCommitFlags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI Enum(void **ppenum) = 0;
+    virtual HRESULT WINAPI SetTimes(const FILETIME_fs *pctime, const FILETIME_fs *patime, const FILETIME_fs *pmtime) = 0;
+    virtual HRESULT WINAPI SetClass(const GUID &clsid) = 0;
+    virtual HRESULT WINAPI Stat(STATPROPSETSTG_s32 *pstatpsstg) = 0;
+};
+
+struct IPropertySetStorage_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI Create(const GUID &rfmtid, const GUID *pclsid, DWORD grfFlags, DWORD grfMode, IPropertyStorage_s32 **ppprstg) = 0;
+    virtual HRESULT WINAPI Open(const GUID &rfmtid, DWORD grfMode, IPropertyStorage_s32 **ppprstg) = 0;
+    virtual HRESULT WINAPI Delete(const GUID &rfmtid) = 0;
+    virtual HRESULT WINAPI Enum(void **ppenum) = 0;
+};
+
+struct IMoniker_fs : tt::IUnknown {
+    /* IPersist */
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    /* IPersistStream */
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
+    /* IMoniker */
+    virtual HRESULT WINAPI BindToObject(void *pbc, IMoniker_fs *pmkToLeft, const GUID &riidResult, void **ppvResult) = 0;
+    virtual HRESULT WINAPI BindToStorage(void *pbc, IMoniker_fs *pmkToLeft, const GUID &riid, void **ppvObj) = 0;
+    virtual HRESULT WINAPI Reduce(void *pbc, DWORD dwReduceHowFar, IMoniker_fs **ppmkToLeft, IMoniker_fs **ppmkReduced) = 0;
+    virtual HRESULT WINAPI ComposeWith(IMoniker_fs *pmkRight, BOOL fOnlyIfNotGeneric, IMoniker_fs **ppmkComposite) = 0;
+    virtual HRESULT WINAPI Enum(BOOL fForward, void **ppenumMoniker) = 0;
+    virtual HRESULT WINAPI IsEqual(IMoniker_fs *pmkOtherMoniker) = 0;
+    virtual HRESULT WINAPI Hash(DWORD *pdwHash) = 0;
+    virtual HRESULT WINAPI IsRunning(void *pbc, IMoniker_fs *pmkToLeft, IMoniker_fs *pmkNewlyRunning) = 0;
+    virtual HRESULT WINAPI GetTimeOfLastChange(void *pbc, IMoniker_fs *pmkToLeft, FILETIME_fs *pFileTime) = 0;
+    virtual HRESULT WINAPI Inverse(IMoniker_fs **ppmk) = 0;
+    virtual HRESULT WINAPI CommonPrefixWith(IMoniker_fs *pmkOther, IMoniker_fs **ppmkPrefix) = 0;
+    virtual HRESULT WINAPI RelativePathTo(IMoniker_fs *pmkOther, IMoniker_fs **ppmkRelPath) = 0;
+    virtual HRESULT WINAPI GetDisplayName(void *pbc, IMoniker_fs *pmkToLeft, WCHAR **ppszDisplayName) = 0;
+    virtual HRESULT WINAPI ParseDisplayName(void *pbc, IMoniker_fs *pmkToLeft, WCHAR *pszDisplayName, ULONG *pchEaten, IMoniker_fs **ppmkOut) = 0;
+    virtual HRESULT WINAPI IsSystemMoniker(DWORD *pdwMksys) = 0;
+};
+
+/* ------------------------------------------------------------------ helpers */
+
+namespace {
+
+bool safe_read_w(const WCHAR *p, wstr &out, size_t max_chars = 32760)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(p, max_chars, &len)) return false;
+    out.assign(p, len);
+    return true;
+}
+
+bool safe_read_a(const char *p, std::string &out, size_t max_chars = 32760)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_strnlen(p, 1, max_chars, &len)) return false;
+    out.assign(p, len);
+    return true;
+}
+
+WCHAR *co_dup_w(const wstr &s)
+{
+    auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
+    if (!alloc) return nullptr;
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *p = (WCHAR *)alloc(bytes);
+    if (p) memcpy(p, s.c_str(), bytes);
+    return p;
+}
+
+wstr acp_to_wstr(const char *s)
+{
+    if (!s || !*s) return {};
+    WCHAR *w = tt_acp2w(s, -1);
+    if (!w) return {};
+    wstr r(w);
+    free(w);
+    return r;
+}
+
+bool wstr_to_acp_buf(const wstr &w, char *dst, size_t cap)
+{
+    if (!dst || !cap) return false;
+    auto fn = TT_BUILTIN_FN("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    if (!fn) { dst[0] = 0; return false; }
+    int n = fn(0 /* CP_ACP */, 0, w.c_str(), -1, dst, (int)cap, nullptr, nullptr);
+    if (n <= 0) { dst[0] = 0; return false; }
+    return true;
+}
+
+bool file_exists_w(const wstr &p)
+{
+    auto fn = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+    return fn && !p.empty() && fn(p.c_str()) != 0xFFFFFFFFu;
+}
+
+bool ends_with_ci(const wstr &s, const WCHAR *suffix)
+{
+    size_t slen = tt_wcslen(suffix);
+    if (s.size() < slen) return false;
+    size_t off = s.size() - slen;
+    for (size_t i = 0; i < slen; i++) {
+        if (towlower(s[off + i]) != towlower(suffix[i])) return false;
+    }
+    return true;
+}
+
+/* ClassMoniker implementation for SHCreateQueryCancelAutoPlayMoniker */
+class ClassMonikerImpl final : public tt::Com<ClassMonikerImpl, IMoniker_fs> {
+    GUID clsid_;
+public:
+    explicit ClassMonikerImpl(const GUID &c) : clsid_(c) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMoniker_fs, &IID_IPersistStream_fs, &IID_IPersist_fs });
+    }
+    HRESULT WINAPI GetClassID(GUID *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+        *p = CLSID_ClassMoniker_s32;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcb) override
+    {
+        if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER;
+        *pcb = sizeof(GUID) + 4;
+        return S_OK;
+    }
+    HRESULT WINAPI BindToObject(void *, IMoniker_fs *, const GUID &riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        auto fn = TT_BUILTIN_FN("ole32", CoGetClassObject, HRESULT, const GUID *, DWORD, void *, const GUID *, void **);
+        return fn ? fn(&clsid_, 23 /* CLSCTX_ALL */, nullptr, &riid, ppv) : E_FAIL;
+    }
+    HRESULT WINAPI BindToStorage(void *, IMoniker_fs *, const GUID &, void **ppv) override
+    {
+        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Reduce(void *, DWORD, IMoniker_fs **, IMoniker_fs **ppmkReduced) override
+    {
+        if (!ppmkReduced || !tt_mem_writable(ppmkReduced, sizeof(*ppmkReduced))) return E_POINTER;
+        AddRef();
+        *ppmkReduced = this;
+        return (HRESULT)0x000401E2 /* MK_S_REDUCED_TO_SELF */;
+    }
+    HRESULT WINAPI ComposeWith(IMoniker_fs *, BOOL, IMoniker_fs **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return (HRESULT)0x800401E4 /* MK_E_NEEDGENERIC */;
+    }
+    HRESULT WINAPI Enum(BOOL, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI IsEqual(IMoniker_fs *other) override
+    {
+        if (!other) return E_INVALIDARG;
+        GUID g = {};
+        if (other->GetClassID(&g) != S_OK || !(g == CLSID_ClassMoniker_s32)) return S_FALSE;
+        WCHAR *a = nullptr, *b = nullptr;
+        if (GetDisplayName(nullptr, nullptr, &a) != S_OK || other->GetDisplayName(nullptr, nullptr, &b) != S_OK) {
+            auto fr = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *);
+            if (fr) { if (a) fr(a); if (b) fr(b); }
+            return S_FALSE;
+        }
+        bool eq = (wstr(a) == wstr(b));
+        if (auto fr = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) { fr(a); fr(b); }
+        return eq ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Hash(DWORD *pdwHash) override
+    {
+        if (!pdwHash || !tt_mem_writable(pdwHash, sizeof(*pdwHash))) return E_POINTER;
+        *pdwHash = clsid_.d1;
+        return S_OK;
+    }
+    HRESULT WINAPI IsRunning(void *, IMoniker_fs *, IMoniker_fs *) override { return S_FALSE; }
+    HRESULT WINAPI GetTimeOfLastChange(void *, IMoniker_fs *, FILETIME_fs *) override { return (HRESULT)0x800401E9 /* MK_E_UNAVAILABLE */; }
+    HRESULT WINAPI Inverse(IMoniker_fs **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return (HRESULT)0x800401EC /* MK_E_NOINVERSE */;
+    }
+    HRESULT WINAPI CommonPrefixWith(IMoniker_fs *other, IMoniker_fs **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        if (IsEqual(other) == S_OK && pp) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
+        return (HRESULT)0x800401EE /* MK_E_NOPREFIX */;
+    }
+    HRESULT WINAPI RelativePathTo(IMoniker_fs *, IMoniker_fs **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetDisplayName(void *, IMoniker_fs *, WCHAR **ppsz) override
+    {
+        if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
+        *ppsz = nullptr;
+        char buf[64];
+        snprintf(buf, sizeof(buf), "clsid:%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X:",
+                 (unsigned)clsid_.d1, (unsigned)clsid_.d2, (unsigned)clsid_.d3,
+                 clsid_.d4[0], clsid_.d4[1], clsid_.d4[2], clsid_.d4[3],
+                 clsid_.d4[4], clsid_.d4[5], clsid_.d4[6], clsid_.d4[7]);
+        wstr w;
+        for (char *c = buf; *c; c++) w.push_back((WCHAR)(unsigned char)*c);
+        *ppsz = co_dup_w(w);
+        return *ppsz ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI ParseDisplayName(void *, IMoniker_fs *, WCHAR *, ULONG *, IMoniker_fs **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI IsSystemMoniker(DWORD *pdw) override
+    {
+        if (!pdw || !tt_mem_writable(pdw, sizeof(*pdw))) return E_POINTER;
+        *pdw = 7 /* MKSYS_CLASSMONIKER */;
+        return S_OK;
+    }
+};
+
+/* ---- XDG Trash helpers (strictly scoped to Titania prefix paths) ---- */
+
+std::string get_xdg_trash_dir()
+{
+    const char *t = getenv("TITANIA_TRASH");
+    if (t && strcmp(t, "0") == 0) return {};
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && xdg[0] == '/') return std::string(xdg) + "/Trash";
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') return std::string(home) + "/.local/share/Trash";
+    return {};
+}
+
+std::string url_decode(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return c - 'A' + 10;
+            };
+            out.push_back((char)((hex(s[i + 1]) << 4) | hex(s[i + 2])));
+            i += 2;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+bool path_has_prefix(const std::string &path, const std::string &prefix)
+{
+    if (prefix.empty() || path.size() < prefix.size()) return false;
+    if (path.compare(0, prefix.size(), prefix) != 0) return false;
+    return path.size() == prefix.size() || prefix.back() == '/' || path[prefix.size()] == '/';
+}
+
+int64_t recursive_path_size(const std::string &p, int depth = 0)
+{
+    if (depth > 32) return 0;
+    struct stat st = {};
+    if (lstat(p.c_str(), &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return (int64_t)st.st_size;
+    DIR *d = opendir(p.c_str());
+    if (!d) return 0;
+    int64_t total = 0;
+    while (struct dirent *e = readdir(d)) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        total += recursive_path_size(p + "/" + e->d_name, depth + 1);
+    }
+    closedir(d);
+    return total;
+}
+
+void recursive_unlink(const std::string &p, int depth = 0)
+{
+    if (depth > 32) return;
+    struct stat st = {};
+    if (lstat(p.c_str(), &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        unlink(p.c_str());
+        return;
+    }
+    DIR *d = opendir(p.c_str());
+    if (d) {
+        while (struct dirent *e = readdir(d)) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+            recursive_unlink(p + "/" + e->d_name, depth + 1);
+        }
+        closedir(d);
+    }
+    rmdir(p.c_str());
+}
+
+/* Compute safe Unix prefix filter for Recycle Bin ops: ALWAYS confined to Titania C:\ prefix! */
+std::string recycle_scope_unix_prefix(const WCHAR *root_w)
+{
+    char *c_root = tt_win_to_unix("C:\\");
+    if (!c_root) return {};
+    char *c_real = realpath(c_root, nullptr);
+    std::string prefix_root = c_real ? c_real : c_root;
+    free(c_real);
+    free(c_root);
+    if (prefix_root.empty() || prefix_root == "/") return {};
+    if (!root_w || !*root_w) return prefix_root;
+    wstr rw;
+    if (!safe_read_w(root_w, rw) || rw.empty()) return prefix_root;
+    tt::U8 u(rw.c_str());
+    char *u_root = tt_win_to_unix(u.c_str());
+    if (!u_root) return {};
+    char *u_real = realpath(u_root, nullptr);
+    std::string req = u_real ? u_real : u_root;
+    free(u_real);
+    free(u_root);
+    /* Safety invariant: never scope to host / or anything outside Titania's prefix C:\! */
+    if (!path_has_prefix(req, prefix_root)) return {};
+    return req;
+}
+
+bool read_trashinfo_orig_path(const std::string &info_path, std::string &orig_path)
+{
+    FILE *f = fopen(info_path.c_str(), "rb");
+    if (!f) return false;
+    char line[4096];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Path=", 5) == 0) {
+            size_t n = strlen(line);
+            while (n > 5 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+            orig_path = url_decode(std::string(line + 5));
+            found = !orig_path.empty();
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+}   /* namespace */
+
+/* ------------------------------------------------------------------ Environment & Escapes */
+
+static WINAPI DWORD tt_DoEnvironmentSubstW(WCHAR *pszSrc, UINT cchSrc)
+{
+    if (!pszSrc || !cchSrc || cchSrc >= 0x7FFFFFFFu) return (DWORD)(cchSrc & 0xFFFFu);
+    wstr src;
+    if (!safe_read_w(pszSrc, src, cchSrc < 65536u ? cchSrc : 65536u)) return (DWORD)(cchSrc & 0xFFFFu);
+    auto fn = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    if (!fn) return (DWORD)(cchSrc & 0xFFFFu);
+    DWORD need = fn(src.c_str(), nullptr, 0);
+    if (!need || need > cchSrc || need > 1048576u) return (DWORD)(cchSrc & 0xFFFFu);
+    size_t write_bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &write_bytes) || !tt_mem_writable(pszSrc, write_bytes))
+        return (DWORD)(cchSrc & 0xFFFFu);
+    std::vector<WCHAR> tmp(need, 0);
+    DWORD len = fn(src.c_str(), tmp.data(), need);
+    if (len && len <= need) {
+        memcpy(pszSrc, tmp.data(), (size_t)len * sizeof(WCHAR));
+        return ((DWORD)1 << 16) | (len & 0xFFFFu);
+    }
+    return (DWORD)(cchSrc & 0xFFFFu);
+}
+
+static WINAPI DWORD tt_DoEnvironmentSubstA(char *pszSrc, UINT cchSrc)
+{
+    if (!pszSrc || !cchSrc || cchSrc >= 0x7FFFFFFFu) return (DWORD)(cchSrc & 0xFFFFu);
+    std::string src;
+    if (!safe_read_a(pszSrc, src, cchSrc < 65536u ? cchSrc : 65536u)) return (DWORD)(cchSrc & 0xFFFFu);
+    auto fn = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsA, DWORD, const char *, char *, DWORD);
+    if (!fn) return (DWORD)(cchSrc & 0xFFFFu);
+    DWORD need = fn(src.c_str(), nullptr, 0);
+    if (!need || need > cchSrc || need > 1048576u) return (DWORD)(cchSrc & 0xFFFFu);
+    if (!tt_mem_writable(pszSrc, need)) return (DWORD)(cchSrc & 0xFFFFu);
+    std::vector<char> tmp(need, 0);
+    DWORD len = fn(src.c_str(), tmp.data(), need);
+    if (len && len <= need) {
+        memcpy(pszSrc, tmp.data(), len);
+        return ((DWORD)1 << 16) | (len & 0xFFFFu);
+    }
+    return (DWORD)(cchSrc & 0xFFFFu);
+}
+
+static WINAPI DWORD tt_DoEnvironmentSubst(WCHAR *pszSrc, UINT cchSrc)
+{
+    return tt_DoEnvironmentSubstW(pszSrc, cchSrc);
+}
+
+static WINAPI DWORD tt_CheckEscapesW(WCHAR *psz, DWORD cch)
+{
+    size_t bytes = 0;
+    if (!psz || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes)) return 0;
+    if (!tt_mem_writable(psz, bytes)) return 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(psz, cch, &len)) return 0;
+    bool needs_quote = false;
+    for (size_t i = 0; i < len; i++) {
+        WCHAR c = psz[i];
+        if (c == u' ' || c == u'"' || c == u',' || c == u';' || c == u'^') { needs_quote = true; break; }
+    }
+    if (needs_quote && len + 3 <= cch) {
+        memmove(psz + 1, psz, len * sizeof(WCHAR));
+        psz[0] = u'"';
+        psz[len + 1] = u'"';
+        psz[len + 2] = 0;
+        return (DWORD)(len + 2);
+    }
+    return (DWORD)len;
+}
+
+static WINAPI DWORD tt_CheckEscapesA(char *psz, DWORD cch)
+{
+    if (!psz || !cch) return 0;
+    if (!tt_mem_writable(psz, cch)) return 0;
+    size_t len = 0;
+    if (!tt_safe_strnlen(psz, 1, cch, &len)) return 0;
+    bool needs_quote = false;
+    for (size_t i = 0; i < len; i++) {
+        char c = psz[i];
+        if (c == ' ' || c == '"' || c == ',' || c == ';' || c == '^') { needs_quote = true; break; }
+    }
+    if (needs_quote && len + 3 <= cch) {
+        memmove(psz + 1, psz, len);
+        psz[0] = '"';
+        psz[len + 1] = '"';
+        psz[len + 2] = 0;
+        return (DWORD)(len + 2);
+    }
+    return (DWORD)len;
+}
+
+static WINAPI BOOL tt_RegenerateUserEnvironment(void **ppEnv, BOOL bSetCurrentEnv)
+{
+    if (ppEnv) {
+        if (!tt_mem_writable(ppEnv, sizeof(*ppEnv))) return FALSE;
+        auto get_env = TT_BUILTIN_FN("kernel32", GetEnvironmentStringsW, WCHAR *);
+        auto free_env = TT_BUILTIN_FN("kernel32", FreeEnvironmentStringsW, BOOL, WCHAR *);
+        if (get_env && free_env) {
+            WCHAR *src = get_env();
+            if (src) {
+                size_t n = 0;
+                while (!(src[n] == 0 && src[n + 1] == 0) && n < 262144) n++;
+                size_t bytes = (n + 2) * sizeof(WCHAR);
+                WCHAR *copy = (WCHAR *)tt_heap_alloc(bytes, false);
+                if (copy) memcpy(copy, src, bytes);
+                free_env(src);
+                *ppEnv = copy;
+                return copy != nullptr ? TRUE : FALSE;
+            }
+        }
+        *ppEnv = nullptr;
+    }
+    (void)bSetCurrentEnv;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ Drives, Directories, Files */
+
+static WINAPI int tt_DriveType(int iDrive)
+{
+    if (iDrive < 0 || iDrive > 25) return 1 /* DRIVE_NO_ROOT_DIR */;
+    WCHAR root[4] = { (WCHAR)(u'A' + iDrive), u':', u'\\', 0 };
+    auto fn = TT_BUILTIN_FN("kernel32", GetDriveTypeW, UINT, const WCHAR *);
+    return fn ? (int)fn(root) : 0;
+}
+
+static WINAPI int tt_RealDriveType(int iDrive, BOOL fOKToHitNet)
+{
+    (void)fOKToHitNet;
+    return tt_DriveType(iDrive);
+}
+
+static WINAPI int tt_IsNetDrive(int iDrive)
+{
+    return tt_DriveType(iDrive) == 4 /* DRIVE_REMOTE */ ? 1 : 0;
+}
+
+static WINAPI BOOL tt_IsLFNDriveW(const WCHAR *pszPath)
+{
+    auto fn = TT_BUILTIN_FN("kernel32", GetVolumeInformationW, BOOL, const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD);
+    if (!fn) return TRUE;
+    WCHAR root[4] = { 0 };
+    const WCHAR *use = nullptr;
+    if (pszPath) {
+        wstr p;
+        if (!safe_read_w(pszPath, p)) return FALSE;
+        if (p.size() >= 2 && p[1] == u':') {
+            root[0] = p[0]; root[1] = u':'; root[2] = u'\\'; root[3] = 0;
+            use = root;
+        } else if (!p.empty()) {
+            use = p.c_str();
+        }
+    }
+    DWORD max_comp = 0;
+    if (!fn(use, nullptr, 0, nullptr, &max_comp, nullptr, nullptr, 0)) return FALSE;
+    return max_comp > 12 ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_IsLFNDriveA(const char *pszPath)
+{
+    if (!pszPath) return tt_IsLFNDriveW(nullptr);
+    std::string s;
+    if (!safe_read_a(pszPath, s)) return FALSE;
+    wstr w = acp_to_wstr(s.c_str());
+    return tt_IsLFNDriveW(w.c_str());
+}
+
+static WINAPI BOOL tt_IsLFNDrive(const WCHAR *pszPath) { return tt_IsLFNDriveW(pszPath); }
+
+static WINAPI DWORD tt_SheChangeDirW(WCHAR *pszPath)
+{
+    if (!pszPath) return ERROR_INVALID_PARAMETER;
+    wstr p;
+    if (!safe_read_w(pszPath, p)) return ERROR_INVALID_PARAMETER;
+    auto fn = TT_BUILTIN_FN("kernel32", SetCurrentDirectoryW, BOOL, const WCHAR *);
+    if (!fn) return ERROR_CALL_NOT_IMPLEMENTED;
+    return fn(p.c_str()) ? 0 : tt_get_last_error();
+}
+
+static WINAPI DWORD tt_SheChangeDirA(char *pszPath)
+{
+    if (!pszPath) return ERROR_INVALID_PARAMETER;
+    std::string p;
+    if (!safe_read_a(pszPath, p)) return ERROR_INVALID_PARAMETER;
+    auto fn = TT_BUILTIN_FN("kernel32", SetCurrentDirectoryA, BOOL, const char *);
+    if (!fn) return ERROR_CALL_NOT_IMPLEMENTED;
+    return fn(p.c_str()) ? 0 : tt_get_last_error();
+}
+
+static WINAPI DWORD tt_SheGetDirW(DWORD iDrive, WCHAR *pszBuf)
+{
+    if (!pszBuf || !tt_mem_writable(pszBuf, 260 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
+    auto scd = TT_BUILTIN_FN("kernel32", SetCurrentDirectoryW, BOOL, const WCHAR *);
+    if (!gcd || !scd) return ERROR_CALL_NOT_IMPLEMENTED;
+    WCHAR orig[1024] = { 0 };
+    if (iDrive >= 1 && iDrive <= 26) {
+        gcd(1024, orig);
+        WCHAR drv[3] = { (WCHAR)(u'A' + (iDrive - 1)), u':', 0 };
+        if (!scd(drv)) {
+            DWORD err = tt_get_last_error();
+            return err ? err : ERROR_INVALID_DRIVE;
+        }
+    } else if (iDrive > 26) {
+        return ERROR_INVALID_DRIVE;
+    }
+    DWORD ret = gcd(260, pszBuf);
+    if (iDrive >= 1 && iDrive <= 26 && orig[0]) scd(orig);
+    return ret ? 0 : (tt_get_last_error() ? tt_get_last_error() : ERROR_PATH_NOT_FOUND);
+}
+
+static WINAPI DWORD tt_SheGetDirA(DWORD iDrive, char *pszBuf)
+{
+    if (!pszBuf || !tt_mem_writable(pszBuf, 260)) return ERROR_INVALID_PARAMETER;
+    WCHAR wbuf[260] = { 0 };
+    DWORD rc = tt_SheGetDirW(iDrive, wbuf);
+    if (rc != 0) return rc;
+    return wstr_to_acp_buf(wbuf, pszBuf, 260) ? 0 : ERROR_INSUFFICIENT_BUFFER;
+}
+
+static WINAPI BOOL tt_Win32DeleteFile(const WCHAR *pszPath)
+{
+    if (!pszPath) return FALSE;
+    wstr p;
+    if (!safe_read_w(pszPath, p)) return FALSE;
+    auto fn = TT_BUILTIN_FN("kernel32", DeleteFileW, BOOL, const WCHAR *);
+    return fn ? fn(p.c_str()) : FALSE;
+}
+
+static WINAPI HRESULT tt_SHIsFileAvailableOffline(const WCHAR *pwszPath, DWORD *pdwStatus)
+{
+    if (!pwszPath) return E_INVALIDARG;
+    wstr p;
+    if (!safe_read_w(pwszPath, p) || p.empty()) return E_INVALIDARG;
+    if (pdwStatus) {
+        if (!tt_mem_writable(pdwStatus, sizeof(*pdwStatus))) return E_INVALIDARG;
+        *pdwStatus = 0;
+    }
+    /* Local files / non-CSC paths return E_FAIL / S_OK with 0 status (not offline-cached share) */
+    if (p.size() >= 2 && p[0] == u'\\' && p[1] == u'\\')
+        return (HRESULT)0x80070002 /* ERROR_FILE_NOT_FOUND */;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ Path Helpers */
+
+static WINAPI int tt_PathCleanupSpec(const WCHAR *pszDir, WCHAR *pszSpec)
+{
+    if (!pszSpec) return (int)0x80000000u /* PCS_FATAL */;
+    wstr spec;
+    if (!safe_read_w(pszSpec, spec, 260)) return (int)0x80000000u;
+    size_t dir_len = 0;
+    if (pszDir) {
+        wstr dir;
+        if (!safe_read_w(pszDir, dir, 260)) return (int)0x80000000u;
+        dir_len = dir.size();
+    }
+    if (!tt_mem_writable(pszSpec, (spec.size() + 1) * sizeof(WCHAR))) return (int)0x80000000u;
+
+    int rc = 0;
+    size_t out_i = 0;
+    for (size_t i = 0; i < spec.size(); i++) {
+        WCHAR c = spec[i];
+        bool bad = (c < 0x20 || c == u'\\' || c == u'/' || c == u':' || c == u'*' ||
+                    c == u'?' || c == u'"' || c == u'<' || c == u'>' || c == u'|');
+        if (dir_len + out_i >= 259) {
+            rc |= 0x80000000 /* PCS_FATAL */ | 0x00000008 /* PCS_PATHTOOLONG */;
+            break;
+        }
+        if (bad) {
+            pszSpec[out_i++] = u'-';
+            rc |= 0x00000001 /* PCS_REPLACEDCHAR */;
+        } else {
+            pszSpec[out_i++] = c;
+        }
+    }
+    pszSpec[out_i] = 0;
+    return rc;
+}
+
+static WINAPI void tt_PathGetShortPath(WCHAR *pszLongPath)
+{
+    if (!pszLongPath) return;
+    wstr src;
+    if (!safe_read_w(pszLongPath, src, 260) || src.empty()) return;
+    auto fn = TT_BUILTIN_FN("kernel32", GetShortPathNameW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    if (!fn) return;
+    WCHAR out[260] = { 0 };
+    DWORD n = fn(src.c_str(), out, 260);
+    if (n > 0 && n < 260 && tt_mem_writable(pszLongPath, (size_t)(n + 1) * sizeof(WCHAR)))
+        memcpy(pszLongPath, out, (size_t)(n + 1) * sizeof(WCHAR));
+}
+
+static WINAPI BOOL tt_PathIsExe(const WCHAR *szfile)
+{
+    if (!szfile) return FALSE;
+    wstr s;
+    if (!safe_read_w(szfile, s)) return FALSE;
+    return (ends_with_ci(s, (const WCHAR *)u".exe") || ends_with_ci(s, (const WCHAR *)u".com") ||
+            ends_with_ci(s, (const WCHAR *)u".bat") || ends_with_ci(s, (const WCHAR *)u".cmd") ||
+            ends_with_ci(s, (const WCHAR *)u".pif")) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_PathYetAnotherMakeUniqueName(WCHAR *pszUniqueName, const WCHAR *pszPath, const WCHAR *pszShort, const WCHAR *pszFileSpec)
+{
+    if (!pszUniqueName || !pszPath || !tt_mem_writable(pszUniqueName, 260 * sizeof(WCHAR))) return FALSE;
+    wstr dir, sname, lname;
+    if (!safe_read_w(pszPath, dir, 260)) return FALSE;
+    if (pszFileSpec && safe_read_w(pszFileSpec, lname, 260) && !lname.empty()) {
+        /* prefer long name */
+    } else if (pszShort && safe_read_w(pszShort, sname, 260) && !sname.empty()) {
+        lname = sname;
+    } else {
+        return FALSE;
+    }
+    wstr base = dir;
+    if (!base.empty() && base.back() != u'\\' && base.back() != u'/') base.push_back(u'\\');
+    size_t dot = lname.rfind(u'.');
+    wstr stem = (dot != wstr::npos && dot > 0) ? lname.substr(0, dot) : lname;
+    wstr ext  = (dot != wstr::npos && dot > 0) ? lname.substr(dot) : wstr{};
+    wstr cand = base + lname;
+    for (int idx = 2; file_exists_w(cand) && idx < 10000; idx++) {
+        char num[32];
+        snprintf(num, sizeof(num), " (%d)", idx);
+        wstr wnum;
+        for (char *c = num; *c; c++) wnum.push_back((WCHAR)(unsigned char)*c);
+        cand = base + stem + wnum + ext;
+    }
+    if (cand.size() >= 260) return FALSE;
+    memcpy(pszUniqueName, cand.c_str(), (cand.size() + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_PathMakeUniqueName(WCHAR *pszUniqueName, UINT cchMax, const WCHAR *pszTemplate, const WCHAR *pszLongPlate, const WCHAR *pszDir)
+{
+    size_t bytes = 0;
+    if (!pszUniqueName || !cchMax || !pszDir || !tt::checked_mul((size_t)cchMax, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszUniqueName, bytes))
+        return FALSE;
+    WCHAR tmp[260] = { 0 };
+    if (!tt_PathYetAnotherMakeUniqueName(tmp, pszDir, pszTemplate, pszLongPlate)) return FALSE;
+    size_t n = tt_wcslen(tmp);
+    if (n + 1 > cchMax) return FALSE;
+    memcpy(pszUniqueName, tmp, (n + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static WINAPI void tt_PathQualify(WCHAR *psz)
+{
+    if (!psz) return;
+    wstr s;
+    if (!safe_read_w(psz, s, 260) || s.empty()) return;
+    auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    if (!gfp) return;
+    WCHAR out[260] = { 0 };
+    DWORD n = gfp(s.c_str(), 260, out, nullptr);
+    if (n > 0 && n < 260 && tt_mem_writable(psz, (size_t)(n + 1) * sizeof(WCHAR)))
+        memcpy(psz, out, (size_t)(n + 1) * sizeof(WCHAR));
+}
+
+static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags)
+{
+    if (!pszPath) return FALSE;
+    wstr p;
+    if (!safe_read_w(pszPath, p, 260) || p.empty()) return FALSE;
+    if (!tt_mem_writable(pszPath, 260 * sizeof(WCHAR))) return FALSE;
+
+    static const WCHAR *const exts[] = {
+        (const WCHAR *)u"", (const WCHAR *)u".pif", (const WCHAR *)u".com",
+        (const WCHAR *)u".exe", (const WCHAR *)u".bat", (const WCHAR *)u".lnk", (const WCHAR *)u".cmd"
+    };
+    auto try_candidate = [&](const wstr &base) -> bool {
+        bool has_ext = false;
+        size_t sl = base.find_last_of(W(u"\\/"));
+        size_t dt = base.rfind(u'.');
+        if (dt != wstr::npos && (sl == wstr::npos || dt > sl)) has_ext = true;
+        size_t limit = has_ext ? 1 : (sizeof(exts) / sizeof(exts[0]));
+        for (size_t i = 0; i < limit; i++) {
+            wstr c = base + exts[i];
+            if (file_exists_w(c) && c.size() < 260) {
+                memcpy(pszPath, c.c_str(), (c.size() + 1) * sizeof(WCHAR));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /* 1. Fully qualified or direct hit */
+    if ((p.size() >= 2 && p[1] == u':') || (p.size() >= 2 && p[0] == u'\\' && p[1] == u'\\')) {
+        if (try_candidate(p)) return TRUE;
+        if (fFlags & 0x0001 /* PRF_VERIFYEXISTS */) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    /* 2. Explicit search dirs */
+    if (dirs) {
+        for (size_t i = 0; i < 64 && tt_mem_readable(dirs + i, sizeof(void *)) && dirs[i]; i++) {
+            wstr d;
+            if (!safe_read_w(dirs[i], d, 260) || d.empty()) continue;
+            if (d.back() != u'\\' && d.back() != u'/') d.push_back(u'\\');
+            if (try_candidate(d + p)) return TRUE;
+        }
+    }
+
+    /* 3. Current directory */
+    auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
+    if (gcd) {
+        WCHAR cwd[260] = { 0 };
+        if (gcd(260, cwd) > 0) {
+            wstr d(cwd);
+            if (!d.empty() && d.back() != u'\\') d.push_back(u'\\');
+            if (try_candidate(d + p)) return TRUE;
+        }
+    }
+
+    /* 4. PATH environment variable if PRF_TRYPROGRAMEXTENSIONS or PRF_DONTFINDLNK not blocking */
+    auto ge = TT_BUILTIN_FN("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    if (ge) {
+        DWORD need = ge((const WCHAR *)u"PATH", nullptr, 0);
+        if (need > 0 && need < 32768) {
+            std::vector<WCHAR> penv(need, 0);
+            if (ge((const WCHAR *)u"PATH", penv.data(), need) > 0) {
+                wstr all(penv.data());
+                size_t pos = 0;
+                while (pos < all.size()) {
+                    size_t semi = all.find(u';', pos);
+                    wstr d = (semi == wstr::npos) ? all.substr(pos) : all.substr(pos, semi - pos);
+                    if (!d.empty()) {
+                        if (d.back() != u'\\' && d.back() != u'/') d.push_back(u'\\');
+                        if (try_candidate(d + p)) return TRUE;
+                    }
+                    if (semi == wstr::npos) break;
+                    pos = semi + 1;
+                }
+            }
+        }
+    }
+
+    if (fFlags & 0x0001) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+static WINAPI HRESULT tt_SHPathPrepareForWriteW(HWND hwnd, tt::IUnknown *punkEnableModless, const WCHAR *pszPath, DWORD dwFlags)
+{
+    (void)hwnd; (void)punkEnableModless;
+    if (!pszPath) return E_INVALIDARG;
+    wstr p;
+    if (!safe_read_w(pszPath, p) || p.empty()) return E_INVALIDARG;
+
+    auto gfa = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+    if (!gfa) return E_FAIL;
+    DWORD attr = gfa(p.c_str());
+    if (attr != 0xFFFFFFFFu) {
+        if (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) return S_OK;
+        return (HRESULT)0x8007010B /* HRESULT_FROM_WIN32(ERROR_DIRECTORY) */;
+    }
+    if (dwFlags & 0x00000001 /* SHPPFW_DIRCREATE */) {
+        auto scd = TT_BUILTIN_FN("shell32", SHCreateDirectoryExW, int, HWND, const WCHAR *, void *);
+        if (!scd) return E_FAIL;
+        int rc = scd(hwnd, p.c_str(), nullptr);
+        if (rc == 0 || rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS) return S_OK;
+        return (HRESULT)(0x80070000u | (rc & 0xFFFFu));
+    }
+    /* Check parent if SHPPFW_IGNOREFILENAME */
+    if (dwFlags & 0x00000004 /* SHPPFW_IGNOREFILENAME */) {
+        size_t pos = p.find_last_of(W(u"\\/"));
+        if (pos != wstr::npos) {
+            wstr parent = p.substr(0, pos);
+            if (parent.size() == 2 && parent[1] == u':') parent.push_back(u'\\');
+            return tt_SHPathPrepareForWriteW(hwnd, punkEnableModless, parent.c_str(), dwFlags & ~0x00000004u);
+        }
+    }
+    return (HRESULT)0x80070003 /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */;
+}
+
+static WINAPI HRESULT tt_SHPathPrepareForWriteA(HWND hwnd, tt::IUnknown *punkEnableModless, const char *pszPath, DWORD dwFlags)
+{
+    if (!pszPath) return E_INVALIDARG;
+    std::string s;
+    if (!safe_read_a(pszPath, s)) return E_INVALIDARG;
+    wstr w = acp_to_wstr(s.c_str());
+    return tt_SHPathPrepareForWriteW(hwnd, punkEnableModless, w.c_str(), dwFlags);
+}
+
+/* ------------------------------------------------------------------ Recycle Bin (strictly prefix-scoped) */
+
+static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBINFO_s32 *pSHQueryRBInfo)
+{
+    if (!pSHQueryRBInfo || !tt_mem_writable(pSHQueryRBInfo, sizeof(DWORD))) return E_INVALIDARG;
+    if (pSHQueryRBInfo->cbSize < sizeof(SHQUERYRBINFO_s32) || !tt_mem_writable(pSHQueryRBInfo, sizeof(SHQUERYRBINFO_s32)))
+        return E_INVALIDARG;
+    pSHQueryRBInfo->i64Size = 0;
+    pSHQueryRBInfo->i64NumItems = 0;
+
+    std::string trash = get_xdg_trash_dir();
+    std::string scope = recycle_scope_unix_prefix(pszRootPath);
+    if (trash.empty() || scope.empty()) return S_OK;
+
+    std::string info_dir = trash + "/info";
+    std::string files_dir = trash + "/files";
+    DIR *d = opendir(info_dir.c_str());
+    if (!d) return S_OK;
+
+    int64_t total_size = 0, total_items = 0;
+    while (struct dirent *e = readdir(d)) {
+        std::string nm(e->d_name);
+        if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
+        std::string orig;
+        if (!read_trashinfo_orig_path(info_dir + "/" + nm, orig)) continue;
+        if (!path_has_prefix(orig, scope)) continue;
+        std::string item_name = nm.substr(0, nm.size() - 10);
+        total_size += recursive_path_size(files_dir + "/" + item_name);
+        total_items++;
+    }
+    closedir(d);
+    pSHQueryRBInfo->i64Size = total_size;
+    pSHQueryRBInfo->i64NumItems = total_items;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SHQueryRecycleBinA(const char *pszRootPath, SHQUERYRBINFO_s32 *pSHQueryRBInfo)
+{
+    if (!pszRootPath) return tt_SHQueryRecycleBinW(nullptr, pSHQueryRBInfo);
+    std::string s;
+    if (!safe_read_a(pszRootPath, s)) return E_INVALIDARG;
+    wstr w = acp_to_wstr(s.c_str());
+    return tt_SHQueryRecycleBinW(w.c_str(), pSHQueryRBInfo);
+}
+
+static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath, DWORD dwFlags)
+{
+    (void)hwnd; (void)dwFlags;
+    std::string trash = get_xdg_trash_dir();
+    std::string scope = recycle_scope_unix_prefix(pszRootPath);
+    if (trash.empty() || scope.empty()) return S_OK;
+
+    std::string info_dir = trash + "/info";
+    std::string files_dir = trash + "/files";
+    DIR *d = opendir(info_dir.c_str());
+    if (!d) return S_OK;
+
+    std::vector<std::string> doomed;
+    while (struct dirent *e = readdir(d)) {
+        std::string nm(e->d_name);
+        if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
+        std::string orig;
+        if (!read_trashinfo_orig_path(info_dir + "/" + nm, orig)) continue;
+        if (!path_has_prefix(orig, scope)) continue;
+        doomed.push_back(nm.substr(0, nm.size() - 10));
+    }
+    closedir(d);
+
+    for (const auto &item : doomed) {
+        recursive_unlink(files_dir + "/" + item);
+        unlink((info_dir + "/" + item + ".trashinfo").c_str());
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SHEmptyRecycleBinA(HWND hwnd, const char *pszRootPath, DWORD dwFlags)
+{
+    if (!pszRootPath) return tt_SHEmptyRecycleBinW(hwnd, nullptr, dwFlags);
+    std::string s;
+    if (!safe_read_a(pszRootPath, s)) return E_INVALIDARG;
+    wstr w = acp_to_wstr(s.c_str());
+    return tt_SHEmptyRecycleBinW(hwnd, w.c_str(), dwFlags);
+}
+
+static WINAPI HRESULT tt_SHUpdateRecycleBinIcon()
+{
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ FindExecutable / Command Template / UNC / WOWShellExecute */
+
+static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpDirectory, WCHAR *lpResult)
+{
+    if (!lpResult || !tt_mem_writable(lpResult, 260 * sizeof(WCHAR))) return (HINSTANCE)(uintptr_t)2 /* SE_ERR_FNF */;
+    lpResult[0] = 0;
+    if (!lpFile) return (HINSTANCE)(uintptr_t)2 /* SE_ERR_FNF */;
+    wstr file;
+    if (!safe_read_w(lpFile, file) || file.empty()) return (HINSTANCE)(uintptr_t)2;
+
+    wstr cand = file;
+    if (lpDirectory) {
+        wstr dir;
+        if (safe_read_w(lpDirectory, dir) && !dir.empty() &&
+            !(file.size() >= 2 && file[1] == u':') && !(file.size() >= 2 && file[0] == u'\\' && file[1] == u'\\')) {
+            if (dir.back() != u'\\' && dir.back() != u'/') dir.push_back(u'\\');
+            cand = dir + file;
+        }
+    }
+    auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    WCHAR full_buf[260] = { 0 };
+    if (gfp && gfp(cand.c_str(), 260, full_buf, nullptr) > 0) cand = full_buf;
+
+    if (!file_exists_w(cand)) {
+        /* Try SearchPathW */
+        auto sp = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+        WCHAR found[260] = { 0 };
+        if (sp && sp(nullptr, file.c_str(), (const WCHAR *)u".exe", 260, found, nullptr) > 0) {
+            cand = found;
+        } else {
+            return (HINSTANCE)(uintptr_t)2 /* SE_ERR_FNF */;
+        }
+    }
+
+    if (tt_PathIsExe(cand.c_str())) {
+        size_t n = cand.size() < 259 ? cand.size() : 259;
+        memcpy(lpResult, cand.c_str(), n * sizeof(WCHAR));
+        lpResult[n] = 0;
+        return (HINSTANCE)(uintptr_t)42; /* > 32 indicates success */
+    }
+
+    /* Look up file extension association via shlwapi!AssocQueryStringW */
+    size_t dot = cand.rfind(u'.');
+    if (dot != wstr::npos) {
+        wstr ext = cand.substr(dot);
+        auto aqs = TT_BUILTIN_FN("shlwapi", AssocQueryStringW, HRESULT, DWORD, DWORD, const WCHAR *, const WCHAR *, WCHAR *, DWORD *);
+        if (aqs) {
+            DWORD len = 260;
+            if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), (const WCHAR *)u"open", lpResult, &len) == S_OK && lpResult[0])
+                return (HINSTANCE)(uintptr_t)42;
+        }
+    }
+    return (HINSTANCE)(uintptr_t)31 /* SE_ERR_NOASSOC */;
+}
+
+static WINAPI HINSTANCE tt_FindExecutableA(const char *lpFile, const char *lpDirectory, char *lpResult)
+{
+    if (!lpResult || !tt_mem_writable(lpResult, 260)) return (HINSTANCE)(uintptr_t)2;
+    lpResult[0] = 0;
+    if (!lpFile) return (HINSTANCE)(uintptr_t)2;
+    std::string sf, sd;
+    if (!safe_read_a(lpFile, sf)) return (HINSTANCE)(uintptr_t)2;
+    wstr wf = acp_to_wstr(sf.c_str());
+    wstr wd;
+    if (lpDirectory && safe_read_a(lpDirectory, sd)) wd = acp_to_wstr(sd.c_str());
+    WCHAR wres[260] = { 0 };
+    HINSTANCE h = tt_FindExecutableW(wf.c_str(), lpDirectory ? wd.c_str() : nullptr, wres);
+    if ((uintptr_t)h > 32) wstr_to_acp_buf(wres, lpResult, 260);
+    return h;
+}
+
+static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemplate, WCHAR **ppszApplication, WCHAR **ppszCommandLine, WCHAR **ppszParameters)
+{
+    if (ppszApplication && tt_mem_writable(ppszApplication, sizeof(*ppszApplication))) *ppszApplication = nullptr;
+    if (ppszCommandLine && tt_mem_writable(ppszCommandLine, sizeof(*ppszCommandLine))) *ppszCommandLine = nullptr;
+    if (ppszParameters  && tt_mem_writable(ppszParameters,  sizeof(*ppszParameters)))  *ppszParameters  = nullptr;
+    if (!pszCmdTemplate || !ppszApplication || !tt_mem_writable(ppszApplication, sizeof(*ppszApplication)))
+        return E_INVALIDARG;
+
+    wstr raw;
+    if (!safe_read_w(pszCmdTemplate, raw)) return E_INVALIDARG;
+    /* Expand environment variables if present */
+    auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    wstr expanded = raw;
+    if (exp && raw.find(u'%') != wstr::npos) {
+        DWORD need = exp(raw.c_str(), nullptr, 0);
+        if (need > 0 && need < 32768) {
+            std::vector<WCHAR> tmp(need, 0);
+            if (exp(raw.c_str(), tmp.data(), need) > 0) expanded = tmp.data();
+        }
+    }
+    /* Skip leading spaces */
+    size_t pos = 0;
+    while (pos < expanded.size() && (expanded[pos] == u' ' || expanded[pos] == u'\t')) pos++;
+    if (pos >= expanded.size()) return (HRESULT)0x80070002;
+
+    wstr app, params;
+    if (expanded[pos] == u'"') {
+        size_t close = expanded.find(u'"', pos + 1);
+        if (close == wstr::npos) return (HRESULT)0x80070002;
+        app = expanded.substr(pos + 1, close - pos - 1);
+        size_t pstart = close + 1;
+        while (pstart < expanded.size() && (expanded[pstart] == u' ' || expanded[pstart] == u'\t')) pstart++;
+        params = expanded.substr(pstart);
+    } else {
+        size_t sp = expanded.find_first_of(W(u" \t"), pos);
+        if (sp == wstr::npos) {
+            app = expanded.substr(pos);
+        } else {
+            app = expanded.substr(pos, sp - pos);
+            size_t pstart = sp + 1;
+            while (pstart < expanded.size() && (expanded[pstart] == u' ' || expanded[pstart] == u'\t')) pstart++;
+            params = expanded.substr(pstart);
+        }
+    }
+    if (app.empty()) return (HRESULT)0x80070002;
+
+    /* Resolve via SearchPathW if not already an absolute existing path */
+    if (!file_exists_w(app)) {
+        auto sp = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+        WCHAR resolved[1024] = { 0 };
+        if (sp && sp(nullptr, app.c_str(), (const WCHAR *)u".exe", 1024, resolved, nullptr) > 0)
+            app = resolved;
+    }
+
+    wstr cmdline = wstr(W(u"\"")) + app + W(u"\"");
+    if (!params.empty()) { cmdline.push_back(u' '); cmdline += params; }
+
+    *ppszApplication = co_dup_w(app);
+    if (!*ppszApplication) return E_OUTOFMEMORY;
+    if (ppszCommandLine && tt_mem_writable(ppszCommandLine, sizeof(*ppszCommandLine)))
+        *ppszCommandLine = co_dup_w(cmdline);
+    if (ppszParameters && tt_mem_writable(ppszParameters, sizeof(*ppszParameters)))
+        *ppszParameters = co_dup_w(params);
+    return S_OK;
+}
+
+static WINAPI BOOL tt_SHValidateUNC(HWND hwndOwner, WCHAR *pszFile, UINT fConnect)
+{
+    (void)hwndOwner; (void)fConnect;
+    if (!pszFile) return FALSE;
+    wstr p;
+    if (!safe_read_w(pszFile, p) || p.size() < 3 || p[0] != u'\\' || p[1] != u'\\') {
+        tt_set_last_error(ERROR_BAD_NETPATH);
+        return FALSE;
+    }
+    if (file_exists_w(p)) return TRUE;
+    tt_set_last_error(ERROR_BAD_NETPATH);
+    return FALSE;
+}
+
+static WINAPI HINSTANCE tt_WOWShellExecute(HWND hwnd, const char *lpOperation, const char *lpFile,
+                                           const char *lpParameters, const char *lpDirectory, int nShowCmd, void *lpfnCBWinExec)
+{
+    (void)lpfnCBWinExec;
+    auto fn = TT_BUILTIN_FN("shell32", ShellExecuteA, HINSTANCE, HWND, const char *, const char *, const char *, const char *, int);
+    return fn ? fn(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd) : (HINSTANCE)(uintptr_t)2;
+}
+
+/* ------------------------------------------------------------------ Shell Registry (SHReg*) */
+
+static WINAPI LONG tt_SHRegOpenKeyA(HKEY hKey, const char *lpSubKey, HKEY *phkResult)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegOpenKeyA, LONG, HKEY, const char *, HKEY *);
+    return fn ? fn(hKey, lpSubKey, phkResult) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegOpenKeyW(HKEY hKey, const WCHAR *lpSubKey, HKEY *phkResult)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegOpenKeyW, LONG, HKEY, const WCHAR *, HKEY *);
+    return fn ? fn(hKey, lpSubKey, phkResult) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegCloseKey(HKEY hKey)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
+    return fn ? fn(hKey) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegDeleteKeyW(HKEY hKey, const WCHAR *pszSubKey)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegDeleteKeyW, LONG, HKEY, const WCHAR *);
+    return fn ? fn(hKey, pszSubKey) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegQueryValueA(HKEY hKey, const char *lpSubKey, char *lpValue, LONG *lpcbValue)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegQueryValueA, LONG, HKEY, const char *, char *, LONG *);
+    return fn ? fn(hKey, lpSubKey, lpValue, lpcbValue) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegQueryValueW(HKEY hKey, const WCHAR *lpSubKey, WCHAR *lpValue, LONG *lpcbValue)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegQueryValueW, LONG, HKEY, const WCHAR *, WCHAR *, LONG *);
+    return fn ? fn(hKey, lpSubKey, lpValue, lpcbValue) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegQueryValueExA(HKEY hKey, const char *lpValueName, DWORD *lpReserved, DWORD *lpType, BYTE *lpData, DWORD *lpcbData)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegQueryValueExA, LONG, HKEY, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
+    return fn ? fn(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static WINAPI LONG tt_SHRegQueryValueExW(HKEY hKey, const WCHAR *lpValueName, DWORD *lpReserved, DWORD *lpType, BYTE *lpData, DWORD *lpcbData)
+{
+    auto fn = TT_BUILTIN_FN("advapi32", RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    return fn ? fn(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* ------------------------------------------------------------------ SHPropStg* */
+
+static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const GUID *fmtid, const GUID *pclsid,
+                                         DWORD grfFlags, DWORD grfMode, DWORD dwDisposition,
+                                         IPropertyStorage_s32 **ppstg, UINT *puCodePage)
+{
+    if (!psstg || !fmtid || !ppstg || !tt_mem_readable(psstg, sizeof(void *)) ||
+        !tt_mem_readable(fmtid, sizeof(GUID)) || !tt_mem_writable(ppstg, sizeof(*ppstg)))
+        return E_INVALIDARG;
+    *ppstg = nullptr;
+    if (puCodePage && !tt_mem_writable(puCodePage, sizeof(*puCodePage))) return E_INVALIDARG;
+
+    HRESULT hr = psstg->Open(*fmtid, grfMode, ppstg);
+    switch (dwDisposition) {
+    case 1 /* CREATE_NEW */:
+        if (hr >= 0 && *ppstg) {
+            (*ppstg)->Release();
+            *ppstg = nullptr;
+            return (HRESULT)0x80030050 /* STG_E_FILEALREADYEXISTS */;
+        }
+        hr = psstg->Create(*fmtid, pclsid, grfFlags, grfMode, ppstg);
+        break;
+    case 2 /* CREATE_ALWAYS */:
+        if (hr >= 0 && *ppstg) {
+            (*ppstg)->Release();
+            *ppstg = nullptr;
+            hr = psstg->Delete(*fmtid);
+            if (hr < 0) return hr;
+            hr = E_FAIL;
+        }
+        /* fallthrough */
+    case 4 /* OPEN_ALWAYS */:
+        if (hr < 0)
+            hr = psstg->Create(*fmtid, pclsid, grfFlags, grfMode, ppstg);
+        break;
+    case 3 /* OPEN_EXISTING */:
+        break;
+    default:
+        if (hr >= 0 && *ppstg) { (*ppstg)->Release(); *ppstg = nullptr; }
+        return E_INVALIDARG;
+    }
+
+    if (hr >= 0 && *ppstg && puCodePage) {
+        PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
+        PROPVARIANT pv = {};
+        if ((*ppstg)->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
+            *puCodePage = (UINT)(USHORT)pv.boolVal;
+        else
+            *puCodePage = 1200; /* CP_WINUNICODE */
+    }
+    return hr;
+}
+
+static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT uCodePage, ULONG cpspec,
+                                               const PROPSPEC_s32 *rgpspec, PROPVARIANT *rgvar)
+{
+    (void)uCodePage;
+    if (!pps || !tt_mem_readable(pps, sizeof(void *)) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
+    if (cpspec > 0) {
+        size_t sbytes = 0, vbytes = 0;
+        if (!tt::checked_mul((size_t)cpspec, sizeof(PROPSPEC_s32), &sbytes) ||
+            !tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) ||
+            !tt_mem_readable(rgpspec, sbytes) || !tt_mem_writable(rgvar, vbytes))
+            return E_INVALIDARG;
+        memset(rgvar, 0, vbytes);
+    }
+    return pps->ReadMultiple(cpspec, rgpspec, rgvar);
+}
+
+static WINAPI HRESULT tt_SHPropStgWriteMultiple(IPropertyStorage_s32 *pps, UINT *puCodePage, ULONG cpspec,
+                                                const PROPSPEC_s32 *rgpspec, const PROPVARIANT *rgvar, ULONG propidNameFirst)
+{
+    if (!pps || !tt_mem_readable(pps, sizeof(void *)) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
+    if (cpspec > 0) {
+        size_t sbytes = 0, vbytes = 0;
+        if (!tt::checked_mul((size_t)cpspec, sizeof(PROPSPEC_s32), &sbytes) ||
+            !tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) ||
+            !tt_mem_readable(rgpspec, sbytes) || !tt_mem_readable(rgvar, vbytes))
+            return E_INVALIDARG;
+    }
+    if (puCodePage && !tt_mem_writable(puCodePage, sizeof(*puCodePage))) return E_INVALIDARG;
+    if (puCodePage && !*puCodePage) {
+        PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
+        PROPVARIANT pv = {};
+        if (pps->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
+            *puCodePage = (UINT)(USHORT)pv.boolVal;
+        else
+            *puCodePage = 1200;
+    }
+    return pps->WriteMultiple(cpspec, rgpspec, rgvar, propidNameFirst);
+}
+
+/* ------------------------------------------------------------------ COM / OLE helpers */
+
+static WINAPI HRESULT tt_SHCLSIDFromString(const WCHAR *psz, GUID *pclsid)
+{
+    if (!psz || !pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    wstr s;
+    if (!safe_read_w(psz, s, 64)) return E_INVALIDARG;
+    auto fn = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, const WCHAR *, GUID *);
+    return fn ? fn(s.c_str(), pclsid) : E_FAIL;
+}
+
+static WINAPI HRESULT tt_SHCoCreateInstance(const WCHAR *pszCLSID, const GUID *pclsid, tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g = {};
+    if (pszCLSID) {
+        HRESULT hr = tt_SHCLSIDFromString(pszCLSID, &g);
+        if (hr < 0) return hr;
+        pclsid = &g;
+    }
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    auto fn = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    return fn ? fn(pclsid, pUnkOuter, 1 /* CLSCTX_INPROC_SERVER */, riid, ppv) : E_FAIL;
+}
+
+static WINAPI HRESULT tt_SHLoadInProc(const GUID *rclsid)
+{
+    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID))) return E_INVALIDARG;
+    tt::IUnknown *unk = nullptr;
+    auto fn = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    if (!fn) return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */;
+    HRESULT hr = fn(rclsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IUnknown, (void **)&unk);
+    if (hr >= 0 && unk) {
+        unk->Release();
+        return S_OK;
+    }
+    return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */;
+}
+
+static WINAPI HRESULT tt_SHCreateQueryCancelAutoPlayMoniker(IMoniker_fs **ppmoniker)
+{
+    if (!ppmoniker || !tt_mem_writable(ppmoniker, sizeof(*ppmoniker))) return E_INVALIDARG;
+    *ppmoniker = new ClassMonikerImpl(CLSID_QueryCancelAutoPlay_s32);
+    return S_OK;
+}
+
+TT_EXPORTS("shell32", shell32_fs,
+    TT_X(DoEnvironmentSubstA), TT_X(DoEnvironmentSubstW), TT_X(DoEnvironmentSubst),
+    TT_X(CheckEscapesA), TT_X(CheckEscapesW), TT_X(RegenerateUserEnvironment),
+    TT_X(DriveType), TT_X(RealDriveType), TT_X(IsNetDrive),
+    TT_X(IsLFNDrive), TT_X(IsLFNDriveA), TT_X(IsLFNDriveW),
+    TT_X(SheChangeDirA), TT_X(SheChangeDirW), TT_X(SheGetDirA), TT_X(SheGetDirW),
+    TT_X(Win32DeleteFile), TT_X(SHIsFileAvailableOffline),
+    TT_X(PathCleanupSpec), TT_X(PathGetShortPath), TT_X(PathIsExe),
+    TT_X(PathMakeUniqueName), TT_X(PathQualify), TT_X(PathResolve), TT_X(PathYetAnotherMakeUniqueName),
+    TT_X(SHPathPrepareForWriteA), TT_X(SHPathPrepareForWriteW),
+    TT_X(SHQueryRecycleBinA), TT_X(SHQueryRecycleBinW),
+    TT_X(SHEmptyRecycleBinA), TT_X(SHEmptyRecycleBinW), TT_X(SHUpdateRecycleBinIcon),
+    TT_X(FindExecutableA), TT_X(FindExecutableW), TT_X(SHEvaluateSystemCommandTemplate),
+    TT_X(SHValidateUNC), TT_X(WOWShellExecute),
+    TT_X(SHRegOpenKeyA), TT_X(SHRegOpenKeyW), TT_X(SHRegCloseKey), TT_X(SHRegDeleteKeyW),
+    TT_X(SHRegQueryValueA), TT_X(SHRegQueryValueW), TT_X(SHRegQueryValueExA), TT_X(SHRegQueryValueExW),
+    TT_X(SHPropStgCreate), TT_X(SHPropStgReadMultiple), TT_X(SHPropStgWriteMultiple),
+    TT_X(SHCLSIDFromString), TT_X(SHCoCreateInstance), TT_X(SHLoadInProc),
+    TT_X(SHCreateQueryCancelAutoPlayMoniker))
