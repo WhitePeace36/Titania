@@ -585,7 +585,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     tt_object *old = s->ev;
     /* Reported events stay reported and recorded ones stay recorded (also across WSAEventSelect(s, 0, 0)):
      * the event is set again for those the new mask has, the rest come when the app re-enables them */
-    s->ev = e; s->mask = mask; s->quiet = false;
+    s->ev = e; __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
     s->hwnd = nullptr; s->wmsg = 0;   /* cancels WSAAsyncSelect */
     if (tt_debug > 1) TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
@@ -609,7 +609,8 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
     tt_object *old = s->ev;
     s->ev = nullptr;   /* cancels WSAEventSelect */
     s->hwnd = mask ? hwnd : nullptr; s->wmsg = msg; s->wparam = h;
-    s->mask = mask; s->enabled = WS_FD_ALL_EVENTS; s->recorded = 0; s->quiet = false;
+    __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->enabled, (LONG)WS_FD_ALL_EVENTS, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
     s->nonblock = true;
     if (tt_debug > 1) TT_TRACE("WSAAsyncSelect(%p fd %d, hwnd %p, msg %#x, mask %#x) state %d\n", (void *)h, r.fd, (void *)hwnd, msg, (unsigned)mask, s->state);
     if (s->hwnd && s->type == SOCK_STREAM && s->state == ST_CONNECTED && (s->rd_eof || s->dead)) {
@@ -633,7 +634,7 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     ne->lNetworkEvents = got;
     if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
     for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (got >> i) & 1 ? r.s->errs[i] : 0;
-    r.s->recorded &= ~got;
+    __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
     if (ev) k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);
     return 0;

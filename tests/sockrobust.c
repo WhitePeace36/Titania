@@ -1578,6 +1578,12 @@ static void CALLBACK t448_send_cb(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DW
     InterlockedIncrement(&t448_cb_calls);
 }
 
+static DWORD WINAPI t448_close_now(void *arg)
+{
+    closesocket((SOCKET)(ULONG_PTR)arg);
+    return 0;
+}
+
 static void topic448_udp_burst_and_iov(void)
 {
     /* 1. UDP burst WSAEventSelect drain + EAGAIN reenable race */
@@ -1807,6 +1813,102 @@ static void topic448_udp_burst_and_iov(void)
         }
         closesocket(r);
         closesocket(t);
+    }
+
+    /* 7. M1 regression: MSG_PEEK must NOT wipe s->recorded FD_READ before WSAEnumNetworkEvents */
+    {
+        SOCKET r = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(r, (struct sockaddr *)&a, sizeof a) == 0);
+        int al = sizeof a; getsockname(r, (struct sockaddr *)&a, &al);
+        WSAEVENT ev = WSACreateEvent();
+        CHECK(WSAEventSelect(r, ev, FD_READ) == 0);
+        CHECK(sendto(t, "peek", 4, 0, (struct sockaddr *)&a, sizeof a) == 4);
+        CHECK(WSAWaitForMultipleEvents(1, &ev, FALSE, 2000, FALSE) == WSA_WAIT_EVENT_0);
+        char pbuf[16] = { 0 };
+        /* Peek BEFORE enumerating network events: data is unconsumed so FD_READ must stay recorded */
+        CHECK(recv(r, pbuf, sizeof pbuf, MSG_PEEK) == 4 && memcmp(pbuf, "peek", 4) == 0);
+        WSANETWORKEVENTS ne = { 0 };
+        CHECK(WSAEnumNetworkEvents(r, ev, &ne) == 0 && (ne.lNetworkEvents & FD_READ) != 0);
+        memset(pbuf, 0, sizeof pbuf);
+        CHECK(recv(r, pbuf, sizeof pbuf, 0) == 4 && memcmp(pbuf, "peek", 4) == 0);
+        WSACloseEvent(ev);
+        closesocket(r);
+        closesocket(t);
+    }
+
+    /* 8. H1 regression: concurrent closesocket during lock-free UDP WSARecv must never leave ov.Internal == STATUS_PENDING */
+    {
+        for (int iter = 0; iter < 64; iter++) {
+            SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            CHECK(bind(u, (struct sockaddr *)&a, sizeof a) == 0);
+            HANDLE ct = CreateThread(NULL, 0, t448_close_now, (void *)(ULONG_PTR)u, 0, NULL);
+            WSAEVENT ev = WSACreateEvent();
+            char rbuf[16]; WSABUF wb = { sizeof rbuf, rbuf };
+            WSAOVERLAPPED ov;
+            memset(&ov, 0, sizeof ov);
+            ov.Internal = 0x1234;
+            ov.hEvent = ev;
+            DWORD recvd = 0, fl = 0;
+            /* Hammer WSARecv until closesocket tears down the socket */
+            for (int k = 0; k < 2000; k++) {
+                ov.Internal = 0x1234;
+                ResetEvent(ev);
+                int rc = WSARecv(u, &wb, 1, &recvd, &fl, &ov, NULL);
+                if (rc == SOCKET_ERROR) {
+                    int err = WSAGetLastError();
+                    if (err == WSA_IO_PENDING) {
+                        /* Must complete as cancelled when close_delayed closes u */
+                        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+                        DWORD got = 0, rfl = 0;
+                        CHECK(!WSAGetOverlappedResult(u, &ov, &got, FALSE, &rfl) || got == 0);
+                        CHECK(ov.Internal != 0x103 /* STATUS_PENDING */);
+                        break;
+                    }
+                    if (err == WSAENOTSOCK) {
+                        /* H1: WSAENOTSOCK must NEVER leave ov.Internal stuck at STATUS_PENDING */
+                        CHECK(ov.Internal != 0x103 /* STATUS_PENDING */);
+                        break;
+                    }
+                }
+            }
+            if (ct) { WaitForSingleObject(ct, 5000); CloseHandle(ct); }
+            WSACloseEvent(ev);
+            closesocket(u);
+        }
+    }
+
+    /* 9. M2 regression: UDP port unreachable recorded by sendto must fail subsequent overlapped WSARecv with WSAECONNRESET */
+    {
+        SOCKET dead = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in da = { 0 }; da.sin_family = AF_INET; da.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(dead, (struct sockaddr *)&da, sizeof da) == 0);
+        int dal = sizeof da; getsockname(dead, (struct sockaddr *)&da, &dal);
+        closesocket(dead);   /* closed port on loopback -> ICMP Port Unreachable */
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in la = { 0 }; la.sin_family = AF_INET; la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(u, (struct sockaddr *)&la, sizeof la) == 0);
+        /* Two sends: the first elicits ICMP Port Unreachable, the second drains MSG_ERRQUEUE & sets udp_reset_pending */
+        CHECK(sendto(u, "ping1", 5, 0, (struct sockaddr *)&da, sizeof da) == 5);
+        Sleep(20);
+        CHECK(sendto(u, "ping2", 5, 0, (struct sockaddr *)&da, sizeof da) == 5);
+        char rbuf[16]; WSABUF wb = { sizeof rbuf, rbuf };
+        WSAOVERLAPPED ov = { 0 };
+        ov.hEvent = WSACreateEvent();
+        DWORD recvd = 0, fl = 0;
+        int rc = WSARecv(u, &wb, 1, &recvd, &fl, &ov, NULL);
+        if (rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING) {
+            /* If ICMP arrived slightly later, reactor delivers it without stranding */
+            CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+            DWORD got = 0, rfl = 0;
+            CHECK(!WSAGetOverlappedResult(u, &ov, &got, FALSE, &rfl) && WSAGetLastError() == WSAECONNRESET);
+        } else {
+            CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET);
+        }
+        WSACloseEvent(ov.hEvent);
+        closesocket(u);
     }
 }
 

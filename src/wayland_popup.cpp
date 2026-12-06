@@ -787,6 +787,11 @@ void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
     } else {
         if (ww->local_presenters > 0) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
+        if (ww->vk_surface && wls == ww->vk_surface && ww->wsi_surfaces == 0 && ww->vk_opaque_state == 1) {
+            wl_surface_set_opaque_region(ww->vk_surface, NULL);
+            ww->vk_opaque_state = -1;
+            changed = true;
+        }
         if (!ww->local_presenters && !ww->remote_content) { update_constraint(); changed = true; }
     }
     tt_wl_unlock();

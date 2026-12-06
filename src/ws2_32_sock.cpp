@@ -57,7 +57,7 @@ static void sock_teardown(tt_object *o)
     __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
     cancel_accepted_locked(s, nullptr, nullptr, c);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
-    tt_object *ev = s->ev; s->ev = nullptr; s->mask = 0; s->hwnd = nullptr;
+    tt_object *ev = s->ev; s->ev = nullptr; __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
     retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
@@ -127,10 +127,10 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
     pthread_mutex_lock(&r.s->m);   /* the accepted socket inherits WSAEventSelect / WSAAsyncSelect */
     if (r.s->ev) {
         ns->ev = r.s->ev; __atomic_add_fetch(&ns->ev->refs, 1, __ATOMIC_ACQ_REL);
-        ns->mask = r.s->mask; ns->enabled = 0x3FF; ns->nonblock = true;
+        __atomic_store_n(&ns->mask, r.s->mask, __ATOMIC_RELAXED); __atomic_store_n(&ns->enabled, (LONG)0x3FF, __ATOMIC_RELAXED); ns->nonblock = true;
     } else if (r.s->hwnd) {
         ns->hwnd = r.s->hwnd; ns->wmsg = r.s->wmsg; ns->wparam = out;
-        ns->mask = r.s->mask; ns->enabled = 0x3FF; ns->nonblock = true;
+        __atomic_store_n(&ns->mask, r.s->mask, __ATOMIC_RELAXED); __atomic_store_n(&ns->enabled, (LONG)0x3FF, __ATOMIC_RELAXED); ns->nonblock = true;
     }
     pthread_mutex_unlock(&r.s->m);
     if (selected(ns)) { pthread_mutex_lock(&ns->m); update_interest(ns); pthread_mutex_unlock(&ns->m); }

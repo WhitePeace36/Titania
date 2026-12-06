@@ -737,14 +737,31 @@ static void *event_thread(void *p)
         if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
     for (;;) {
         pres_rearm_due();
-        warp_dispatch();   /* BEFORE prepare_read: never acquire tt_wl_lock() while display->reader_count > 0 */
         tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
         bool dead = false;
-        while (wl_display_prepare_read(wl.display) != 0) {
-            if (wl_display_dispatch_pending(wl.display) < 0) { dead = true; break; }
-            flush_pointer_rel();
+        for (;;) {
+            while (wl_display_prepare_read(wl.display) != 0) {
+                if (wl_display_dispatch_pending(wl.display) < 0) { dead = true; break; }
+                flush_pointer_rel();
+            }
+            if (dead) break;
+            /* Check pw.queue while reader_count >= 1 (so no other thread can read the fd) without
+             * taking tt_wl_lock(). If pw.queue has a warp reply from another thread's read, cancel
+             * our read first (reader_count -> 0) before calling warp_dispatch() under tt_wl_lock(). */
+            if (pw.queue && __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE)) {
+                if (wl_display_prepare_read_queue(wl.display, pw.queue) == 0) {
+                    wl_display_cancel_read(wl.display);   /* pw.queue empty; keep default reader_count */
+                } else {
+                    int e = errno;
+                    wl_display_cancel_read(wl.display);   /* drop reader_count before locking */
+                    if (e != EAGAIN) { dead = true; break; }
+                    warp_dispatch();
+                    continue;
+                }
+            }
+            break;
         }
         if (dead) break;
         wl_display_flush(wl.display);

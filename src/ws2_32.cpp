@@ -532,8 +532,11 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
     retire_fd_locked(s, old);
-    s->state = ST_FRESH; s->rd_eof = s->dead = s->quiet = false; s->connected_at = 0;
-    s->enabled = 0x3FF; s->recorded = 0; __atomic_store_n(&s->wr_shut, false, __ATOMIC_RELAXED);
+    s->state = ST_FRESH; s->rd_eof = s->dead = false; s->connected_at = 0;
+    __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->enabled, (LONG)0x3FF, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->wr_shut, false, __ATOMIC_RELAXED);
     return true;
 }
 /* TransmitFile/TransmitPackets: the segments in order, file ranges with sendfile; a datagram socket
@@ -842,10 +845,10 @@ LONG tt_ws2::post_events(tt_sock *s, LONG fire)
 {
     LONG f = fire & s->enabled;
     if (!f) return 0;
-    s->enabled &= ~f;
+    __atomic_store_n(&s->enabled, s->enabled & ~f, __ATOMIC_RELAXED);
     if (s->hwnd) { if (f & s->mask) post_select_messages(s, f & s->mask); }
     else {
-        s->recorded |= f;
+        __atomic_store_n(&s->recorded, s->recorded | f, __ATOMIC_RELAXED);
         if (s->ev && (f & s->mask)) signal_event(s->ev);
     }
     return f;
@@ -905,7 +908,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
         if (tt_debug > 1) TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
         if (!post_events(s, fire) && !(was_connecting && s->state != ST_CONNECTING) && !peek_eagain && s->o->u.file.fd == fd) {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
             uint32_t ops = (s->rq.empty() ? 0u : (uint32_t)(EPOLLIN | EPOLLRDHUP)) | (s->wq.empty() ? 0u : (uint32_t)EPOLLOUT);
-            if (e & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) s->quiet = true;
+            if (e & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) __atomic_store_n(&s->quiet, true, __ATOMIC_RELAXED);
         }
     }
     s->armed = 0;   /* EPOLLONESHOT disarmed this fd on event delivery */
@@ -996,9 +999,9 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (s->type == SOCK_DGRAM && !__atomic_load_n(&s->wq_len, __ATOMIC_ACQUIRE)) {
         int fd = __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) || fd < 0) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-        if (!cb) tt_overlapped_start(ov);
-        ov->InternalHigh = 0;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        /* Defer tt_overlapped_start / S_PENDING until confirmed queued under s->m (or completed
+         * inline by finish_inline) so EAGAIN + concurrent closesocket never leaves ov->Internal
+         * stuck at S_PENDING. */
         msghdr m = {}; m.msg_iov = iov_stk; m.msg_iovlen = n;
         if (tolen) { m.msg_name = (void *)to; m.msg_namelen = tolen; }
         if (ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
@@ -1011,12 +1014,17 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         }
         if (errno != EAGAIN) {
             DWORD st = errno_status(errno == EPIPE && __atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED) ? ESHUTDOWN : errno);
-            ov->Internal = st;
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
             set_wsa(status_wsa(st));
             return SOCKET_ERROR;
         }
         pthread_mutex_lock(&s->m);
         if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+        if (!cb) tt_overlapped_start(ov);
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
         sock_op *op = new_op(owner, ov, cb);
         op->kind = OP_SEND; op->flags = flags;
         set_bufs(op, bufs, n);
@@ -1094,12 +1102,14 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (s->type == SOCK_DGRAM && !__atomic_load_n(&s->rq_len, __ATOMIC_ACQUIRE)) {
         int fd = __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) || fd < 0) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-        if (!cb) tt_overlapped_start(ov);
-        ov->InternalHigh = 0;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        /* Defer tt_overlapped_start / S_PENDING until confirmed queued under s->m (or completed
+         * inline by finish_inline) so EAGAIN + concurrent closesocket never leaves ov->Internal
+         * stuck at S_PENDING. */
         if (udp_icmp_recv_pending(s)) {
             DWORD st = errno_status(errno);
-            ov->Internal = st;
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
             set_wsa(status_wsa(st));
             return SOCKET_ERROR;
         }
@@ -1133,12 +1143,28 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         }
         if (errno != EAGAIN) {
             DWORD st = errno_status(errno);
-            ov->Internal = st;
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
             set_wsa(status_wsa(st));
             return SOCKET_ERROR;
         }
         pthread_mutex_lock(&s->m);
         if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+        /* Re-check udp_reset_pending under s->m: a concurrent sendmsg may have drained MSG_ERRQUEUE
+         * and recorded a port-unreachable reset while our lock-free recvmsg returned EAGAIN. */
+        if (s->rq.empty() && udp_icmp_recv_pending(s)) {
+            DWORD st = errno_status(errno);
+            pthread_mutex_unlock(&s->m);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
+            set_wsa(status_wsa(st));
+            return SOCKET_ERROR;
+        }
+        if (!cb) tt_overlapped_start(ov);
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
         sock_op *op = new_op(owner, ov, cb);
         op->kind = OP_RECV; op->flags = flags;
         set_bufs(op, bufs, n);
@@ -1486,14 +1512,14 @@ void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
         return;
     pthread_mutex_lock(&s->m);
     if (consumed) {
-        s->enabled |= bits;
-        s->recorded &= ~bits;   /* a recorded but unread event of these kinds is gone, too */
+        __atomic_store_n(&s->enabled, s->enabled | bits, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->recorded, s->recorded & ~bits, __ATOMIC_RELAXED);   /* a recorded but unread event of these kinds is gone, too */
     } else {
         LONG en = bits & ~s->recorded;
         if ((s->enabled & en) == en && !s->quiet) { pthread_mutex_unlock(&s->m); return; }
-        s->enabled |= en;
+        __atomic_store_n(&s->enabled, s->enabled | en, __ATOMIC_RELAXED);
     }
-    if (selected(s)) { s->quiet = false; update_interest(s); }
+    if (selected(s)) { __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED); update_interest(s); }
     pthread_mutex_unlock(&s->m);
 }
 void tt_ws2::set_state(tt_sock *s, int state)
@@ -1685,8 +1711,8 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable)
     }
     int e = errno;
     if (n >= 0 && r.s->state == ST_CONNECTING) set_state(r.s, ST_CONNECTED);
-    bool consumed = n >= 0 || (e == ECONNRESET && is_udp(r.s));
-    if (consumed || e == EAGAIN) reenable(r.s, WS_FD_READ | WS_FD_OOB, consumed);
+    bool consumed = (n >= 0 && !(flags & MSG_PEEK)) || (e == ECONNRESET && is_udp(r.s));
+    if (n >= 0 || e == EAGAIN || (e == ECONNRESET && is_udp(r.s))) reenable(r.s, WS_FD_READ | WS_FD_OOB, consumed);
     errno = e;
     return n;
 }
