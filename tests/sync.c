@@ -2798,12 +2798,29 @@ static void test_topic373_parity_and_fls(void)
     typedef LONG (WINAPI *nqo_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
     typedef LONG (WINAPI *nwfso_t)(HANDLE, BOOLEAN, const LARGE_INTEGER *);
     typedef LONG (WINAPI *nsaw_t)(HANDLE, HANDLE, BOOLEAN, const LARGE_INTEGER *);
+    typedef LONG (WINAPI *nevop_t)(HANDLE, LONG *);
+    typedef LONG (WINAPI *nev1_t)(HANDLE);
+    typedef LONG (WINAPI *nrs_t)(HANDLE, LONG, LONG *);
+    typedef LONG (WINAPI *nst_t)(HANDLE, const LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
+    typedef LONG (WINAPI *nct_t)(HANDLE, BOOLEAN *);
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     nqo_t pNtQueryObject = (nqo_t)GetProcAddress(nt, "NtQueryObject");
     nwfso_t pNtWaitForSingleObject = (nwfso_t)GetProcAddress(nt, "NtWaitForSingleObject");
     nsaw_t pNtSignalAndWaitForSingleObject = (nsaw_t)GetProcAddress(nt, "NtSignalAndWaitForSingleObject");
-    CHECK(pNtQueryObject && pNtWaitForSingleObject && pNtSignalAndWaitForSingleObject);
-    if (!pNtQueryObject || !pNtWaitForSingleObject || !pNtSignalAndWaitForSingleObject) return;
+    nevop_t pNtSetEvent = (nevop_t)GetProcAddress(nt, "NtSetEvent");
+    nevop_t pNtResetEvent = (nevop_t)GetProcAddress(nt, "NtResetEvent");
+    nevop_t pNtPulseEvent = (nevop_t)GetProcAddress(nt, "NtPulseEvent");
+    nev1_t pNtClearEvent = (nev1_t)GetProcAddress(nt, "NtClearEvent");
+    nev1_t pNtSetEventBoostPriority = (nev1_t)GetProcAddress(nt, "NtSetEventBoostPriority");
+    nrs_t pNtReleaseSemaphore = (nrs_t)GetProcAddress(nt, "NtReleaseSemaphore");
+    nst_t pNtSetTimer = (nst_t)GetProcAddress(nt, "NtSetTimer");
+    nct_t pNtCancelTimer = (nct_t)GetProcAddress(nt, "NtCancelTimer");
+    CHECK(pNtQueryObject && pNtWaitForSingleObject && pNtSignalAndWaitForSingleObject &&
+          pNtSetEvent && pNtResetEvent && pNtPulseEvent && pNtClearEvent && pNtSetEventBoostPriority &&
+          pNtReleaseSemaphore && pNtSetTimer && pNtCancelTimer);
+    if (!pNtQueryObject || !pNtWaitForSingleObject || !pNtSignalAndWaitForSingleObject ||
+        !pNtSetEvent || !pNtResetEvent || !pNtPulseEvent || !pNtClearEvent || !pNtSetEventBoostPriority ||
+        !pNtReleaseSemaphore || !pNtSetTimer || !pNtCancelTimer) return;
 
     const LONG ST_DENIED = (LONG)0xC0000022;
     const LONG ST_TYPE_MISMATCH = (LONG)0xC0000024;
@@ -2860,6 +2877,12 @@ static void test_topic373_parity_and_fls(void)
         SetLastError(0xdeadbeef); CHECK(!SetEvent(ev_sync) && GetLastError() == ERROR_ACCESS_DENIED);
         SetLastError(0xdeadbeef); CHECK(!ResetEvent(ev_sync) && GetLastError() == ERROR_ACCESS_DENIED);
         SetLastError(0xdeadbeef); CHECK(!PulseEvent(ev_sync) && GetLastError() == ERROR_ACCESS_DENIED);
+        /* M2 (Topic 373 review): NT event modify ops also enforce EVENT_MODIFY_STATE */
+        CHECK(pNtSetEvent(ev_sync, NULL) == ST_DENIED);
+        CHECK(pNtResetEvent(ev_sync, NULL) == ST_DENIED);
+        CHECK(pNtPulseEvent(ev_sync, NULL) == ST_DENIED);
+        CHECK(pNtClearEvent(ev_sync) == ST_DENIED);
+        CHECK(pNtSetEventBoostPriority(ev_sync) == ST_DENIED);
         CHECK(SetEvent(ev_mod));
         CHECK(WaitForSingleObject(ev_sync, 0) == WAIT_OBJECT_0);
         SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(ev_mod, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
@@ -2877,6 +2900,8 @@ static void test_topic373_parity_and_fls(void)
     CHECK(sm && sm_sync && sm_mod);
     if (sm && sm_sync && sm_mod) {
         SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(sm_sync, 1, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+        /* M2 (Topic 373 review): NtReleaseSemaphore propagates STATUS_ACCESS_DENIED */
+        CHECK(pNtReleaseSemaphore(sm_sync, 1, NULL) == ST_DENIED);
         CHECK(ReleaseSemaphore(sm_mod, 1, NULL));
         SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(sm_mod, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
         CHECK(WaitForSingleObject(sm_sync, 0) == WAIT_OBJECT_0);
@@ -2906,6 +2931,9 @@ static void test_topic373_parity_and_fls(void)
         LARGE_INTEGER due; due.QuadPart = -10000000;
         SetLastError(0xdeadbeef); CHECK(!SetWaitableTimer(tm_sync, &due, 0, NULL, NULL, FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
         SetLastError(0xdeadbeef); CHECK(!CancelWaitableTimer(tm_sync) && GetLastError() == ERROR_ACCESS_DENIED);
+        /* M2 (Topic 373 review): NtSetTimer / NtCancelTimer propagate STATUS_ACCESS_DENIED */
+        CHECK(pNtSetTimer(tm_sync, &due, NULL, NULL, FALSE, 0, NULL) == ST_DENIED);
+        CHECK(pNtCancelTimer(tm_sync, NULL) == ST_DENIED);
         CHECK(SetWaitableTimer(tm_mod, &due, 0, NULL, NULL, FALSE));
         SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(tm_mod, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
         CHECK(WaitForSingleObject(tm_sync, 0) == WAIT_TIMEOUT);
@@ -2944,13 +2972,19 @@ static void test_topic373_parity_and_fls(void)
     HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (iocp && job) {
-        HANDLE iocp_d = NULL, job_d = NULL;
+        HANDLE iocp_d = NULL, job_d = NULL, job_exec = NULL;
         CHECK(DuplicateHandle(GetCurrentProcess(), iocp, GetCurrentProcess(), &iocp_d, SYNCHRONIZE, FALSE, 0));
         CHECK(DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), &job_d, JOB_OBJECT_QUERY, FALSE, 0));
+        /* L1 (Topic 373 review): Job GENERIC_EXECUTE maps to STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE (0x00120000) */
+        CHECK(DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), &job_exec, GENERIC_EXECUTE, FALSE, 0));
         ULONG ob[14] = { 0 }, ol = 0;
         CHECK(pNtQueryObject(iocp_d, 0, ob, sizeof ob, &ol) == 0 && ob[1] == SYNCHRONIZE);
         CHECK(pNtQueryObject(job_d, 0, ob, sizeof ob, &ol) == 0 && ob[1] == JOB_OBJECT_QUERY);
-        CloseHandle(iocp_d); CloseHandle(job_d);
+        CHECK(pNtQueryObject(job_exec, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0x00120000u);
+        SetLastError(0xdeadbeef);
+        CHECK(WaitForSingleObject(job_d, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(WaitForSingleObject(job_exec, 0) != WAIT_FAILED);
+        CloseHandle(job_exec); CloseHandle(iocp_d); CloseHandle(job_d);
     }
     if (iocp) CloseHandle(iocp);
     if (job) CloseHandle(job);
@@ -2984,7 +3018,10 @@ static void test_topic373_parity_and_fls(void)
         CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-5, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) &&
               GetLastError() == ERROR_NO_TOKEN && dt == NULL);
         dt = NULL;
-        CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-6, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt);
+        /* L2 (Topic 373 review): -6 fallback from OpenThreadToken(ERROR_NO_TOKEN) to OpenProcessToken preserves LastError */
+        SetLastError(0x13572468);
+        CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-6, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt &&
+              GetLastError() == 0x13572468);
         if (dt) {
             CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenPrimary);
             CloseHandle(dt);

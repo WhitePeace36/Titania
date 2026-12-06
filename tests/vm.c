@@ -2496,6 +2496,7 @@ static void test_topic373_elf_mapped_and_heapsize(void)
     GetSystemInfo(&si);
     MEMORY_BASIC_INFORMATION mbi;
     int saw_elf_mapped = 0, bad_elf_image = 0, bad_nonpe_image = 0, saw_pe_image = 0;
+    void *elf_ro_base = NULL;
     BYTE *cur = (BYTE *)si.lpMinimumApplicationAddress;
     BYTE *lim = (BYTE *)si.lpMaximumApplicationAddress;
     while (cur < lim && VirtualQuery(cur, &mbi, sizeof mbi) == sizeof mbi) {
@@ -2514,6 +2515,7 @@ static void test_topic373_elf_mapped_and_heapsize(void)
                     else saw_pe_image++;
                 } else if (mbi.Type == MEM_MAPPED && is_elf) {
                     saw_elf_mapped++;
+                    if (mbi.Protect == PAGE_READONLY) elf_ro_base = mbi.BaseAddress;
                 }
             }
         }
@@ -2525,6 +2527,20 @@ static void test_topic373_elf_mapped_and_heapsize(void)
     CHECK(saw_elf_mapped >= 1);
     CHECK(bad_elf_image == 0);
     CHECK(bad_nonpe_image == 0);
+
+    /* M1 (Topic 373 review): VirtualQuery on a PAGE_GUARD host file mapping must NOT trip/consume PAGE_GUARD */
+    CHECK(elf_ro_base != NULL);
+    if (elf_ro_base) {
+        DWORD oldp = 0, oldp2 = 0;
+        if (VirtualProtect(elf_ro_base, 0x1000, PAGE_READONLY | PAGE_GUARD, &oldp)) {
+            MEMORY_BASIC_INFORMATION g1 = { 0 }, g2 = { 0 };
+            CHECK(VirtualQuery(elf_ro_base, &g1, sizeof g1) == sizeof g1);
+            CHECK(g1.State == MEM_COMMIT && g1.Type == MEM_MAPPED && g1.Protect == (PAGE_READONLY | PAGE_GUARD));
+            CHECK(VirtualQuery(elf_ro_base, &g2, sizeof g2) == sizeof g2);
+            CHECK(g2.State == MEM_COMMIT && g2.Type == MEM_MAPPED && g2.Protect == (PAGE_READONLY | PAGE_GUARD));
+            CHECK(VirtualProtect(elf_ro_base, 0x1000, oldp, &oldp2));
+        }
+    }
 
     /* Real PE images and builtin DLL exports must remain MEM_IMAGE */
     void *fn = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
