@@ -173,12 +173,13 @@ const key_name key_names_ext[] = {
     { 0x5C, "Right Windows", "Rechte Windows" }, { 0x5D, "Application", "Anwendung" },
 };
 }
+static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t);
 static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
 {
     if (n <= 0 || !buf) return 0;
     UINT scan = (lp >> 16) & 0xFF;
     bool ext = (lp >> 24) & 1, dont_care = (lp >> 25) & 1;
-    HANDLE hkl = tt_kbd_active();
+    HANDLE hkl = tt_GetKeyboardLayout(0);
     bool de = ((uintptr_t)hkl & 0x3FF) == 0x07;                 /* LANG_GERMAN */
     if (dont_care) {                                            /* left and right are one key */
         if (scan == 0x36) scan = 0x2A;
@@ -216,7 +217,64 @@ static SHORT vk_scan_a(char c, HANDLE l)
 }
 static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, NULL); }
 static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
-static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t) { (void)t; return tt_kbd_active(); }
+static pthread_mutex_t thread_hkl_lock = PTHREAD_MUTEX_INITIALIZER;
+static HANDLE base_hkl;
+static std::vector<std::pair<uint64_t, HANDLE>> thread_hkls;
+
+static uint64_t find_live_thread_serial_kbd(DWORD tid)
+{
+    if (tid == 0) return tt_ensure_thread()->serial;
+    uint64_t ser = 0;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if ((DWORD)t->tid == tid && !t->finished) { ser = t->serial; break; }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return ser;
+}
+static HANDLE thread_hkl_get(uint64_t ser)
+{
+    HANDLE found = nullptr, base = nullptr;
+    {
+        tt::ScopedLock g(thread_hkl_lock);
+        for (const auto &e : thread_hkls) if (e.first == ser) { found = e.second; break; }
+        base = base_hkl;
+    }
+    if (found) return found;
+    return base ? base : tt_kbd_active();
+}
+static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
+{
+    size_t sz = 0;
+    {
+        tt::ScopedLock g(thread_hkl_lock);
+        if (for_process) {
+            base_hkl = hkl;
+            thread_hkls.clear();
+            return;
+        }
+        bool updated = false;
+        for (auto &e : thread_hkls) if (e.first == ser) { e.second = hkl; updated = true; break; }
+        if (!updated) thread_hkls.push_back({ ser, hkl });
+        sz = thread_hkls.size();
+    }
+    if (sz > 64) {
+        std::vector<uint64_t> live;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) live.push_back(t->serial);
+        pthread_mutex_unlock(&tt_threads_lock);
+        tt::ScopedLock g(thread_hkl_lock);
+        thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
+            return std::find(live.begin(), live.end(), e.first) == live.end();
+        }), thread_hkls.end());
+    }
+}
+static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
+{
+    uint64_t ser = find_live_thread_serial_kbd(t);
+    if (!ser) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    return thread_hkl_get(ser);
+}
 static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l) { return tt_kbd_list(n, l); }
 /* the focus window hears about a new layout (WM_INPUTLANGCHANGE: charset, HKL) */
 static void layout_changed(HANDLE hkl)
@@ -229,20 +287,46 @@ static void layout_changed(HANDLE hkl)
 }
 static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
 {
-    (void)f;
-    HANDLE prev = tt_kbd_activate(l);
-    if (!prev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    uint64_t ser = tt_ensure_thread()->serial;
+    HANDLE cur_default = tt_kbd_active();
+    HANDLE prev = nullptr;
+    {
+        tt::ScopedLock g(thread_hkl_lock);
+        if (!base_hkl) base_hkl = cur_default;
+        for (const auto &e : thread_hkls) if (e.first == ser) { prev = e.second; break; }
+        if (!prev) prev = base_hkl;
+    }
+    HANDLE req = l;
+    if ((uintptr_t)l == 1 /* HKL_NEXT */ || (uintptr_t)l == 0 /* HKL_PREV */) {
+        HANDLE list[32];
+        int cnt = tt_kbd_list(32, list);
+        if (cnt <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        int idx = 0;
+        for (int i = 0; i < cnt; i++) if (list[i] == prev) { idx = i; break; }
+        req = (uintptr_t)l == 1 ? list[(idx + 1) % cnt] : list[(idx + cnt - 1) % cnt];
+    }
+    if (!tt_kbd_activate(req)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     HANDLE now = tt_kbd_active();
+    thread_hkl_set(ser, now, (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0);
     if (now != prev) layout_changed(now);
     return prev;
 }
 static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
 {
     if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-    HANDLE prev = tt_kbd_active();
+    uint64_t ser = tt_ensure_thread()->serial;
+    HANDLE cur_default = tt_kbd_active();
+    HANDLE prev = thread_hkl_get(ser);
+    if (f & 0x1 /* KLF_ACTIVATE */) {
+        tt::ScopedLock g(thread_hkl_lock);
+        if (!base_hkl) base_hkl = cur_default;
+    }
     HANDLE h = tt_kbd_load(n, f);
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (tt_kbd_active() != prev) layout_changed(h);
+    if (f & 0x1 /* KLF_ACTIVATE */) {
+        thread_hkl_set(ser, h, (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0);
+        if (h != prev) layout_changed(h);
+    }
     return h;
 }
 static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
@@ -257,6 +341,12 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
 {
     if (!tt_kbd_unload(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    HANDLE fallback = tt_kbd_active();
+    tt::ScopedLock g(thread_hkl_lock);
+    thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
+        return e.second == l;
+    }), thread_hkls.end());
+    if (base_hkl == l) base_hkl = fallback;
     return TRUE;
 }
 /* ToUnicode keeps its own dead key state (Windows: the thread's, shared with TranslateMessage; here

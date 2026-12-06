@@ -649,7 +649,7 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int
 /* ------------------------------------------------------------------ small user32 helpers */
 
 static WINAPI int tt_GetDlgCtrlID(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)w->id; }
-static WINAPI BOOL tt_ReplyMessage(LRESULT r) { (void)r; return FALSE; }   /* not inside a cross-thread SendMessage */
+static WINAPI BOOL tt_ReplyMessage(LRESULT r) { return tt_user_reply_message(r); }
 bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase);   /* user32.cpp */
 /* the update region's bounding box (client coordinates); erase: WM_ERASEBKGND first if one is due */
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
@@ -673,10 +673,9 @@ static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_
 
 /* dialog base units of the system font (8x16 at 96 DPI, as Windows with Segoe UI/MS Shell Dlg) */
 static WINAPI LONG tt_GetDialogBaseUnits(void) { return MAKELONG(8, 16); }
-/* a cross-thread SendMessage runs inside the receiver's message retrieval; Titania does not track that, so
- * handlers see "not sent from another thread" (ISMEX_NOSEND), the common case */
-static WINAPI BOOL tt_InSendMessage(void) { return FALSE; }
-static WINAPI DWORD tt_InSendMessageEx(void *reserved) { (void)reserved; return 0; }
+/* InSendMessage / InSendMessageEx: tracks active incoming cross-thread SendMessage/SendNotifyMessage/SendMessageCallback frames */
+static WINAPI BOOL tt_InSendMessage(void) { return tt_user_in_send_message_ex(NULL) != 0; }
+static WINAPI DWORD tt_InSendMessageEx(void *reserved) { return tt_user_in_send_message_ex(reserved); }
 /* the update region itself (client coordinates); NULLREGION, SIMPLEREGION or COMPLEXREGION */
 static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
 {

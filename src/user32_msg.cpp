@@ -108,7 +108,7 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
      * pinned, so it is never recycled for another thread meanwhile (review 100 F2: a freed sender was dereferenced) */
-    if (kind == SENT_CALLBACK) tt_thread_pin(me);
+    if (kind == SENT_CALLBACK && cb) tt_thread_pin(me);
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
     s->hwnd = h; s->msg = m; s->w = w; s->l = l; s->sender = me; s->kind = kind; s->cb = cb; s->cb_data = data; s->from = from;
     queue_sent(win->thread, s);
@@ -118,11 +118,11 @@ static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { r
 static WINAPI BOOL tt_SendNotifyMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 1); }
 static WINAPI BOOL tt_SendMessageCallbackW(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
 {
-    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY, 2);
+    return send_async(h, m, w, l, cb, data, SENT_CALLBACK, 2);
 }
 static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
 {
-    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY, 1);
+    return send_async(h, m, w, l, cb, data, SENT_CALLBACK, 1);
 }
 /* PostMessage to another process's window: queued there by the owner (the parameters as they are; those
  * pointing at memory are refused, ERROR_MESSAGE_SYNC_ONLY, as on Windows) */
@@ -623,8 +623,10 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull &&
             __atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE))
+            !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
             return FALSE;
+        }
     }
     return peek_message_w_slow(m, h, a, b, flags);
 }
@@ -739,6 +741,7 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         break;
     }
     mw_mask = saved_mask; mw_available = saved_avail;
+    __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     return r;
 }
 static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
@@ -749,6 +752,7 @@ static WINAPI DWORD tt_GetQueueStatus(UINT f)
 {
     if (f & ~(0x1CFFu /* QS_ALLINPUT */ | QS_ALLPOSTMESSAGE_ | 0x8000 /* QS_SMRESULT */)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }
     struct tt_msgq *q = my_queue();
+    __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     /* nothing runs here (Windows calls no window procedure from it); Titania's internal messages
      * show as the class PeekMessage retrieves them with, so a loop gated on this opens and its
      * PeekMessage runs them (bug: never reported, the gate stayed shut and the input method's text

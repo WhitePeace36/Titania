@@ -376,8 +376,54 @@ LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8
 }
 LRESULT tt_user32::send_message(HWND h, UINT m, WPARAM wp, LPARAM lp) { return send_message_from(h, m, wp, lp, 0); }
 
+enum : DWORD {
+    ISMEX_NOSEND_   = 0x00000000,
+    ISMEX_SEND_     = 0x00000001,
+    ISMEX_NOTIFY_   = 0x00000002,
+    ISMEX_CALLBACK_ = 0x00000004,
+    ISMEX_REPLIED_  = 0x00000008,
+};
+struct sent_frame {
+    tt_sent *s;
+    DWORD flags;
+    bool replied;
+    sent_frame *prev;
+};
+static __thread sent_frame *active_sent_frame;
+
+DWORD tt_user_in_send_message_ex(void *reserved)
+{
+    if (reserved != NULL) return ISMEX_NOSEND_;
+    return active_sent_frame ? active_sent_frame->flags : ISMEX_NOSEND_;
+}
+
+BOOL tt_user_reply_message(LRESULT r)
+{
+    sent_frame *f = active_sent_frame;
+    if (!f) return FALSE;
+    if (f->replied) return TRUE;
+    tt_sent *s = f->s;
+    f->s = nullptr;
+    f->replied = true;
+    f->flags |= ISMEX_REPLIED_;
+    if (!s) return TRUE;
+    if (s->kind == SENT_NOTIFY) {
+        free(s);
+        return TRUE;
+    }
+    s->result = r;
+    if (s->kind == SENT_CALLBACK) {
+        if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
+        else free(s);
+        return TRUE;
+    }
+    sent_finish(s);
+    return TRUE;
+}
+
 void tt_user32::process_sent(struct tt_msgq *q)
 {
+    __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
     for (;;) {
         pthread_mutex_lock(&q->lock);
@@ -398,11 +444,27 @@ void tt_user32::process_sent(struct tt_msgq *q)
         if (s->kind == SENT_WAIT && s->sender && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2 && pointer_message(s->msg, s->w, s->l)) { free(s); continue; }
         tt_window *sw = tt_window_get(s->hwnd);
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
-        if (s->run) s->result = sw ? s->run(s) : 0;
-        else if (!sw) s->result = 0;   /* destroyed meanwhile */
-        else s->result = s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND) : call_wndproc(sw, s->msg, s->w, s->l);
+        if (s->run) {
+            s->result = sw ? s->run(s) : 0;
+        } else if (!sw) {
+            s->result = 0;   /* destroyed meanwhile */
+        } else {
+            DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
+                          s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
+            sent_frame frame = { s, ismex, false, active_sent_frame };
+            active_sent_frame = &frame;
+            LRESULT res = s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
+                                  : call_wndproc(sw, s->msg, s->w, s->l);
+            active_sent_frame = frame.prev;
+            if (frame.replied) continue;   /* ReplyMessage already finished/queued/freed `s` */
+            s->result = res;
+        }
         if (s->kind == SENT_NOTIFY) { free(s); continue; }
-        if (s->kind == SENT_CALLBACK) { s->kind = SENT_REPLY; queue_sent(s->sender, s); continue; }
+        if (s->kind == SENT_CALLBACK) {
+            if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
+            else free(s);
+            continue;
+        }
         sent_finish(s);
     }
 }

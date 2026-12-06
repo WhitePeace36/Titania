@@ -18,6 +18,7 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
         pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
         q->earliest_due = ~0ull;
+        q->last_pump_100ns = tt_qpc_fast_100ns();
         /* (no pin: the queue goes with its thread, tt_user_thread_exit, unless a window of it is left, and every window
          * pins its thread. A late tt_thread_wake(q->owner) by a queue_ref holder of a retired queue lands on
          * type-stable tt_thread memory, process.cpp tt_thread_unref. Lookups of another thread's queue name a thread
@@ -537,7 +538,13 @@ int tt_user32::monitor_from_rect(const RECT *r)
     return best;
 }
 
-void tt_user_on_monitors_changed(void) { tt_devenum_kick(); }   /* monitor device notifications */
+uint32_t tt_user32::monitor_topology_id = 1;
+void tt_user_on_monitors_changed(void)
+{
+    uint32_t id = __atomic_add_fetch(&monitor_topology_id, 1, __ATOMIC_RELEASE);
+    if (id == 0) __atomic_compare_exchange_n(&monitor_topology_id, &id, 1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    tt_devenum_kick();   /* monitor device notifications */
+}
 
 /* ------------------------------------------------------------------ geometry helpers */
 

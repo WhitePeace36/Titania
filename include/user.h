@@ -336,6 +336,8 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp);
 /* SendMessage without A/W translation, for Titania's controls that speak their window's own kind */
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l);
+DWORD tt_user_in_send_message_ex(void *reserved);
+BOOL  tt_user_reply_message(LRESULT r);
 bool tt_msg_char_atow(MSG *m);
 void tt_layered_compose(tt_window *w);           /* user32_ext.cpp: layered state and window region to the surface */
 void tt_layered_exstyle(tt_window *w, DWORD old_ex);   /* WS_EX_LAYERED went away: the attributes reset */   /* IsDialogMessageA: an ANSI character message in UTF-16 (false: a lead byte, kept) */

@@ -167,6 +167,7 @@ struct tt_msgq {
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
+    alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval timestamp (tt_qpc_fast_100ns, 100 ns ticks) */
     bool quit; int quit_code;
     tt_timer *timers;
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
@@ -238,8 +239,10 @@ extern bool tt_gdi_erase_background(HWND, HDC);
 extern HCURSOR tt_set_cursor_internal(HCURSOR c);
 extern bool tt_vk_window_has_wayland_surface(HWND);
 extern "C" const void *tt_builtin_thunk_target(const void *p);
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC 100 ns timestamp (0 XMM spills) */
 
 namespace tt_user32 {
+extern uint32_t monitor_topology_id;
 /* defined in one file of the user32.cpp group and used by the others */
 int a2w_cut(const char *s, int n, WCHAR *out, int cap);
 LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp);
