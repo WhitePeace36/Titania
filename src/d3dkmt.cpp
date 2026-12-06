@@ -2,8 +2,8 @@
  * Display kernel-mode thunks (gdi32!D3DKMT*, forwarded by win32u!NtGdiDdDDI* in syscall.cpp):
  * adapter handle table and queries backed by src/display.cpp (/sys/class/drm), per-adapter
  * VidPn source ownership, window occlusion, queued present limits, statistics, video memory
- * info, and vblank/scanline pacing. Cross-process shared resources and keyed mutexes remain
- * honest STATUS_NOT_SUPPORTED.
+ * info, vblank/scanline pacing, monitored-fence synchronization objects, keyed mutexes,
+ * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
 #include "xwindow.h"
@@ -11,10 +11,17 @@
 #include "gdi.h"
 #include "display.h"
 #include <ctype.h>
+#include <limits.h>
+#include <time.h>
 #include <algorithm>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #define KMT_STATUS_SUCCESS                   ((NTSTATUS)0x00000000)
+#define KMT_STATUS_ABANDONED_WAIT_0          ((NTSTATUS)0x00000080)
+#define KMT_STATUS_TIMEOUT                   ((NTSTATUS)0x00000102)
 #define KMT_STATUS_NOT_IMPLEMENTED           ((NTSTATUS)0xC0000002)
 #define KMT_STATUS_ACCESS_VIOLATION          ((NTSTATUS)0xC0000005)
 #define KMT_STATUS_INVALID_HANDLE            ((NTSTATUS)0xC0000008)
@@ -22,37 +29,24 @@
 #define KMT_STATUS_NO_MEMORY                 ((NTSTATUS)0xC0000017)
 #define KMT_STATUS_ACCESS_DENIED             ((NTSTATUS)0xC0000022)
 #define KMT_STATUS_BUFFER_TOO_SMALL          ((NTSTATUS)0xC0000023)
+#define KMT_STATUS_OBJECT_TYPE_MISMATCH      ((NTSTATUS)0xC0000024)
+#define KMT_STATUS_OBJECT_NAME_INVALID       ((NTSTATUS)0xC0000033)
 #define KMT_STATUS_OBJECT_NAME_NOT_FOUND     ((NTSTATUS)0xC0000034)
+#define KMT_STATUS_OBJECT_NAME_COLLISION     ((NTSTATUS)0xC0000035)
+#define KMT_STATUS_OBJECT_PATH_NOT_FOUND     ((NTSTATUS)0xC000003A)
+#define KMT_STATUS_OBJECT_PATH_SYNTAX_BAD    ((NTSTATUS)0xC000003B)
 #define KMT_STATUS_NOT_SUPPORTED             ((NTSTATUS)0xC00000BB)
 #define KMT_STATUS_NOT_FOUND                 ((NTSTATUS)0xC0000225)
 #define KMT_STATUS_GRAPHICS_PRESENT_OCCLUDED ((NTSTATUS)0xC01E0006)
 #define KMT_STATUS_GRAPHICS_VIDPN_IN_USE     ((NTSTATUS)0xC01E0342)
 
-/* Cross-process shared resources / keyed mutexes / private escape: honestly unsupported. */
+/* Private driver escape and memory-DC thunks remain honestly unsupported. */
 #define KMT_UNSUPPORTED(name) static WINAPI NTSTATUS tt_##name(void *p) { (void)p; return KMT_STATUS_NOT_SUPPORTED; }
 KMT_UNSUPPORTED(D3DKMTCreateDCFromMemory)
-KMT_UNSUPPORTED(D3DKMTCreateKeyedMutex2)
-KMT_UNSUPPORTED(D3DKMTDestroyAllocation)
 KMT_UNSUPPORTED(D3DKMTDestroyDCFromMemory)
-KMT_UNSUPPORTED(D3DKMTDestroyKeyedMutex)
-KMT_UNSUPPORTED(D3DKMTDestroySynchronizationObject)
 KMT_UNSUPPORTED(D3DKMTEscape)
-KMT_UNSUPPORTED(D3DKMTOpenKeyedMutex)
-KMT_UNSUPPORTED(D3DKMTOpenResource2)
-KMT_UNSUPPORTED(D3DKMTOpenResourceFromNtHandle)
-KMT_UNSUPPORTED(D3DKMTOpenSyncObjectFromNtHandle)
-KMT_UNSUPPORTED(D3DKMTOpenSynchronizationObject)
-KMT_UNSUPPORTED(D3DKMTQueryResourceInfo)
-KMT_UNSUPPORTED(D3DKMTQueryResourceInfoFromNtHandle)
-KMT_UNSUPPORTED(D3DKMTAcquireKeyedMutex)
-KMT_UNSUPPORTED(D3DKMTReleaseKeyedMutex)
 
-/* D3DKMTShareObjects takes 5 arguments (20 bytes on i386), unlike the 1-pointer D3DKMT_* calls above */
-static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, void *attr, DWORD access, HANDLE *shared)
-{
-    (void)count; (void)objects; (void)attr; (void)access; (void)shared;
-    return KMT_STATUS_NOT_SUPPORTED;
-}
+extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 
 /* ---- WDDM / D3DKMT ABI structures (pinned for x64 and i386) ---- */
 
@@ -354,6 +348,441 @@ struct KMT_WAITVBLANK2 {
 };
 static_assert(sizeof(KMT_WAITVBLANK2) == (TT_64 ? 80 : 48));
 
+/* ---- WDDM sync, keyed mutex, allocation & resource ABI structures ---- */
+
+struct KMT_OBJECT_ATTRIBUTES {
+    ULONG Length;
+    HANDLE RootDirectory;
+    UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+};
+static_assert(sizeof(KMT_OBJECT_ATTRIBUTES) == (TT_64 ? 48 : 24));
+static_assert(offsetof(KMT_OBJECT_ATTRIBUTES, RootDirectory) == (TT_64 ? 8 : 4));
+static_assert(offsetof(KMT_OBJECT_ATTRIBUTES, ObjectName) == (TT_64 ? 16 : 8));
+static_assert(offsetof(KMT_OBJECT_ATTRIBUTES, Attributes) == (TT_64 ? 24 : 12));
+static_assert(offsetof(KMT_OBJECT_ATTRIBUTES, SecurityDescriptor) == (TT_64 ? 32 : 16));
+
+enum {
+    KMT_SYNC_MUTEX = 1,
+    KMT_SYNC_SEMAPHORE = 2,
+    KMT_SYNC_FENCE = 3,
+    KMT_SYNC_CPU_NOTIFICATION = 4,
+    KMT_SYNC_MONITORED_FENCE = 5,
+    KMT_SYNC_PERIODIC_MONITORED_FENCE = 6,
+};
+static constexpr UINT KMT_SYNC_FLAG_SHARED = 1u << 0;
+static constexpr UINT KMT_SYNC_FLAG_NT_SECURITY = 1u << 1;
+static constexpr UINT KMT_SYNC_FLAG_NO_SIGNAL = 1u << 4;
+static constexpr UINT KMT_SYNC_FLAG_NO_WAIT = 1u << 5;
+static constexpr UINT KMT_SYNC_FLAG_NO_GPU_ACCESS = 1u << 7;
+static constexpr UINT KMT_SIGNAL_FLAG_ALLOW_REWIND = 1u << 2;
+static constexpr UINT KMT_WAIT_FLAG_WAIT_ANY = 1u << 0;
+
+struct KMT_SYNCHRONIZATIONOBJECTINFO {
+    UINT Type;
+    union {
+        struct { BOOL InitialState; } SynchronizationMutex;
+        struct { UINT MaxCount; UINT InitialCount; } Semaphore;
+        struct { UINT Reserved[16]; } Reserved;
+    };
+};
+static_assert(sizeof(KMT_SYNCHRONIZATIONOBJECTINFO) == 68);
+
+struct KMT_CREATESYNCHRONIZATIONOBJECT {
+    UINT hDevice;
+    KMT_SYNCHRONIZATIONOBJECTINFO Info;
+    UINT hSyncObject;
+};
+static_assert(sizeof(KMT_CREATESYNCHRONIZATIONOBJECT) == 76);
+
+struct KMT_SYNCHRONIZATIONOBJECTINFO2 {
+    UINT Type;
+    UINT Flags;
+    union {
+        struct { BOOL InitialState; } SynchronizationMutex;
+        struct { UINT MaxCount; UINT InitialCount; } Semaphore;
+        struct { UINT64 FenceValue; } Fence;
+        struct { HANDLE Event; } CPUNotification;
+        struct {
+            UINT64 InitialFenceValue;
+            void *FenceValueCPUVirtualAddress;
+            UINT64 FenceValueGPUVirtualAddress;
+            UINT EngineAffinity;
+        } MonitoredFence;
+        struct {
+            UINT hAdapter;
+            UINT VidPnTargetId;
+            UINT64 Time;
+            void *FenceValueCPUVirtualAddress;
+            UINT64 FenceValueGPUVirtualAddress;
+            UINT EngineAffinity;
+        } PeriodicMonitoredFence;
+        struct { UINT64 Reserved[8]; } Reserved;
+    };
+    UINT SharedHandle;
+};
+static_assert(sizeof(KMT_SYNCHRONIZATIONOBJECTINFO2) == 80 && alignof(KMT_SYNCHRONIZATIONOBJECTINFO2) == 8);
+static_assert(offsetof(KMT_SYNCHRONIZATIONOBJECTINFO2, MonitoredFence.InitialFenceValue) == 8);
+static_assert(offsetof(KMT_SYNCHRONIZATIONOBJECTINFO2, MonitoredFence.FenceValueCPUVirtualAddress) == 16);
+static_assert(offsetof(KMT_SYNCHRONIZATIONOBJECTINFO2, MonitoredFence.FenceValueGPUVirtualAddress) == 24);
+static_assert(offsetof(KMT_SYNCHRONIZATIONOBJECTINFO2, MonitoredFence.EngineAffinity) == 32);
+static_assert(offsetof(KMT_SYNCHRONIZATIONOBJECTINFO2, SharedHandle) == 72);
+
+struct KMT_CREATESYNCHRONIZATIONOBJECT2 {
+    UINT hDevice;
+    KMT_SYNCHRONIZATIONOBJECTINFO2 Info;
+    UINT hSyncObject;
+};
+static_assert(sizeof(KMT_CREATESYNCHRONIZATIONOBJECT2) == 96 && alignof(KMT_CREATESYNCHRONIZATIONOBJECT2) == 8);
+static_assert(offsetof(KMT_CREATESYNCHRONIZATIONOBJECT2, Info) == 8);
+static_assert(offsetof(KMT_CREATESYNCHRONIZATIONOBJECT2, hSyncObject) == 88);
+
+struct KMT_DESTROYSYNCHRONIZATIONOBJECT {
+    UINT hSyncObject;
+};
+static_assert(sizeof(KMT_DESTROYSYNCHRONIZATIONOBJECT) == 4);
+
+struct KMT_OPENSYNCHRONIZATIONOBJECT {
+    UINT hSharedHandle;
+    UINT hSyncObject;
+    UINT64 Reserved[8];
+};
+static_assert(sizeof(KMT_OPENSYNCHRONIZATIONOBJECT) == 72 && alignof(KMT_OPENSYNCHRONIZATIONOBJECT) == 8);
+
+struct KMT_OPENSYNCOBJECTFROMNTHANDLE {
+    HANDLE hNtHandle;
+    UINT hSyncObject;
+};
+static_assert(sizeof(KMT_OPENSYNCOBJECTFROMNTHANDLE) == (TT_64 ? 16 : 8));
+static_assert(offsetof(KMT_OPENSYNCOBJECTFROMNTHANDLE, hSyncObject) == (TT_64 ? 8 : 4));
+
+struct KMT_OPENSYNCOBJECTFROMNTHANDLE2 {
+    HANDLE hNtHandle;
+    UINT hDevice;
+    UINT Flags;
+    UINT hSyncObject;
+    union {
+        struct {
+            void *FenceValueCPUVirtualAddress;
+            UINT64 FenceValueGPUVirtualAddress;
+            UINT EngineAffinity;
+        } MonitoredFence;
+        UINT64 Reserved[8];
+    };
+};
+static_assert(sizeof(KMT_OPENSYNCOBJECTFROMNTHANDLE2) == (TT_64 ? 88 : 80) && alignof(KMT_OPENSYNCOBJECTFROMNTHANDLE2) == 8);
+static_assert(offsetof(KMT_OPENSYNCOBJECTFROMNTHANDLE2, MonitoredFence.FenceValueCPUVirtualAddress) == (TT_64 ? 24 : 16));
+static_assert(offsetof(KMT_OPENSYNCOBJECTFROMNTHANDLE2, MonitoredFence.FenceValueGPUVirtualAddress) == (TT_64 ? 32 : 24));
+static_assert(offsetof(KMT_OPENSYNCOBJECTFROMNTHANDLE2, MonitoredFence.EngineAffinity) == (TT_64 ? 40 : 32));
+
+struct KMT_OPENNTHANDLEFROMNAME {
+    DWORD dwDesiredAccess;
+    void *pObjAttrib;
+    HANDLE hNtHandle;
+};
+static_assert(sizeof(KMT_OPENNTHANDLEFROMNAME) == (TT_64 ? 24 : 12));
+static_assert(offsetof(KMT_OPENNTHANDLEFROMNAME, pObjAttrib) == (TT_64 ? 8 : 4));
+static_assert(offsetof(KMT_OPENNTHANDLEFROMNAME, hNtHandle) == (TT_64 ? 16 : 8));
+
+struct KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU {
+    UINT hDevice;
+    UINT ObjectCount;
+    const UINT *ObjectHandleArray;
+    const UINT64 *FenceValueArray;
+    UINT Flags;
+};
+static_assert(sizeof(KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU) == (TT_64 ? 32 : 20));
+static_assert(offsetof(KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU, ObjectHandleArray) == 8);
+static_assert(offsetof(KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU, FenceValueArray) == (TT_64 ? 16 : 12));
+static_assert(offsetof(KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU, Flags) == (TT_64 ? 24 : 16));
+
+struct KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU {
+    UINT hDevice;
+    UINT ObjectCount;
+    const UINT *ObjectHandleArray;
+    const UINT64 *FenceValueArray;
+    HANDLE hAsyncEvent;
+    UINT Flags;
+};
+static_assert(sizeof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU) == (TT_64 ? 40 : 24));
+static_assert(offsetof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU, ObjectHandleArray) == 8);
+static_assert(offsetof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU, FenceValueArray) == (TT_64 ? 16 : 12));
+static_assert(offsetof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU, hAsyncEvent) == (TT_64 ? 24 : 16));
+static_assert(offsetof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU, Flags) == (TT_64 ? 32 : 20));
+
+struct KMT_CREATEKEYEDMUTEX {
+    UINT64 InitialValue;
+    UINT hSharedHandle;
+    UINT hKeyedMutex;
+};
+static_assert(sizeof(KMT_CREATEKEYEDMUTEX) == 16 && alignof(KMT_CREATEKEYEDMUTEX) == 8);
+
+struct KMT_CREATEKEYEDMUTEX2 {
+    UINT64 InitialValue;
+    UINT hSharedHandle;
+    UINT hKeyedMutex;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+    UINT Flags;
+};
+static_assert(sizeof(KMT_CREATEKEYEDMUTEX2) == 32 && alignof(KMT_CREATEKEYEDMUTEX2) == 8);
+static_assert(offsetof(KMT_CREATEKEYEDMUTEX2, pPrivateRuntimeData) == 16);
+static_assert(offsetof(KMT_CREATEKEYEDMUTEX2, PrivateRuntimeDataSize) == (TT_64 ? 24 : 20));
+static_assert(offsetof(KMT_CREATEKEYEDMUTEX2, Flags) == (TT_64 ? 28 : 24));
+
+struct KMT_DESTROYKEYEDMUTEX {
+    UINT hKeyedMutex;
+};
+static_assert(sizeof(KMT_DESTROYKEYEDMUTEX) == 4);
+
+struct KMT_OPENKEYEDMUTEX {
+    UINT hSharedHandle;
+    UINT hKeyedMutex;
+};
+static_assert(sizeof(KMT_OPENKEYEDMUTEX) == 8);
+
+struct KMT_OPENKEYEDMUTEX2 {
+    UINT hSharedHandle;
+    UINT hKeyedMutex;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+};
+static_assert(sizeof(KMT_OPENKEYEDMUTEX2) == (TT_64 ? 24 : 16));
+static_assert(offsetof(KMT_OPENKEYEDMUTEX2, pPrivateRuntimeData) == 8);
+static_assert(offsetof(KMT_OPENKEYEDMUTEX2, PrivateRuntimeDataSize) == (TT_64 ? 16 : 12));
+
+struct KMT_OPENKEYEDMUTEXFROMNTHANDLE {
+    HANDLE hNtHandle;
+    UINT hKeyedMutex;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+};
+static_assert(sizeof(KMT_OPENKEYEDMUTEXFROMNTHANDLE) == (TT_64 ? 32 : 16));
+static_assert(offsetof(KMT_OPENKEYEDMUTEXFROMNTHANDLE, hKeyedMutex) == (TT_64 ? 8 : 4));
+static_assert(offsetof(KMT_OPENKEYEDMUTEXFROMNTHANDLE, pPrivateRuntimeData) == (TT_64 ? 16 : 8));
+static_assert(offsetof(KMT_OPENKEYEDMUTEXFROMNTHANDLE, PrivateRuntimeDataSize) == (TT_64 ? 24 : 12));
+
+struct KMT_ACQUIREKEYEDMUTEX {
+    UINT hKeyedMutex;
+    UINT64 Key;
+    const LONGLONG *pTimeout;
+    UINT64 FenceValue;
+};
+static_assert(sizeof(KMT_ACQUIREKEYEDMUTEX) == 32 && alignof(KMT_ACQUIREKEYEDMUTEX) == 8);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX, Key) == 8);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX, pTimeout) == 16);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX, FenceValue) == 24);
+
+struct KMT_RELEASEKEYEDMUTEX {
+    UINT hKeyedMutex;
+    UINT64 Key;
+    UINT64 FenceValue;
+};
+static_assert(sizeof(KMT_RELEASEKEYEDMUTEX) == 24 && alignof(KMT_RELEASEKEYEDMUTEX) == 8);
+static_assert(offsetof(KMT_RELEASEKEYEDMUTEX, Key) == 8);
+static_assert(offsetof(KMT_RELEASEKEYEDMUTEX, FenceValue) == 16);
+
+struct KMT_ACQUIREKEYEDMUTEX2 {
+    UINT hKeyedMutex;
+    UINT64 Key;
+    const LONGLONG *pTimeout;
+    UINT64 FenceValue;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+};
+static_assert(sizeof(KMT_ACQUIREKEYEDMUTEX2) == (TT_64 ? 48 : 40) && alignof(KMT_ACQUIREKEYEDMUTEX2) == 8);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX2, Key) == 8);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX2, pTimeout) == 16);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX2, FenceValue) == 24);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX2, pPrivateRuntimeData) == 32);
+static_assert(offsetof(KMT_ACQUIREKEYEDMUTEX2, PrivateRuntimeDataSize) == (TT_64 ? 40 : 36));
+
+struct KMT_RELEASEKEYEDMUTEX2 {
+    UINT hKeyedMutex;
+    UINT64 Key;
+    UINT64 FenceValue;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+};
+static_assert(sizeof(KMT_RELEASEKEYEDMUTEX2) == (TT_64 ? 40 : 32) && alignof(KMT_RELEASEKEYEDMUTEX2) == 8);
+static_assert(offsetof(KMT_RELEASEKEYEDMUTEX2, Key) == 8);
+static_assert(offsetof(KMT_RELEASEKEYEDMUTEX2, FenceValue) == 16);
+static_assert(offsetof(KMT_RELEASEKEYEDMUTEX2, pPrivateRuntimeData) == 24);
+static_assert(offsetof(KMT_RELEASEKEYEDMUTEX2, PrivateRuntimeDataSize) == (TT_64 ? 32 : 28));
+
+static constexpr UINT KMT_ALLOC_FLAG_CREATE_RESOURCE = 1u << 0;
+static constexpr UINT KMT_ALLOC_FLAG_CREATE_SHARED = 1u << 1;
+static constexpr UINT KMT_ALLOC_FLAG_EXISTING_SYSMEM = 1u << 5;
+static constexpr UINT KMT_ALLOC_FLAG_NT_SECURITY = 1u << 6;
+static constexpr UINT KMT_ALLOC_FLAG_STANDARD_ALLOC = 1u << 16;
+
+struct KMT_CREATESTANDARDALLOCATION {
+    UINT Type;
+    union {
+        SIZE_T Size;
+    } ExistingHeapData;
+    UINT Flags;
+};
+static_assert(sizeof(KMT_CREATESTANDARDALLOCATION) == (TT_64 ? 24 : 12));
+static_assert(offsetof(KMT_CREATESTANDARDALLOCATION, ExistingHeapData) == (TT_64 ? 8 : 4));
+static_assert(offsetof(KMT_CREATESTANDARDALLOCATION, Flags) == (TT_64 ? 16 : 8));
+
+struct KMT_ALLOCATIONINFO {
+    UINT hAllocation;
+    const void *pSystemMem;
+    void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT VidPnSourceId;
+    UINT Flags;
+};
+static_assert(sizeof(KMT_ALLOCATIONINFO) == (TT_64 ? 40 : 24));
+
+struct KMT_ALLOCATIONINFO2 {
+    UINT hAllocation;
+    union {
+        HANDLE hSection;
+        const void *pSystemMem;
+    };
+    void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT VidPnSourceId;
+    UINT Flags;
+    UINT64 GpuVirtualAddress;
+    union {
+        UINT Priority;
+        ULONG_PTR Unused;
+    };
+    ULONG_PTR Reserved[5];
+};
+static_assert(sizeof(KMT_ALLOCATIONINFO2) == (TT_64 ? 96 : 56) && alignof(KMT_ALLOCATIONINFO2) == 8);
+static_assert(offsetof(KMT_ALLOCATIONINFO2, GpuVirtualAddress) == (TT_64 ? 40 : 24));
+
+struct KMT_CREATEALLOCATION {
+    UINT hDevice;
+    UINT hResource;
+    UINT hGlobalShare;
+    const void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+    union {
+        KMT_CREATESTANDARDALLOCATION *pStandardAllocation;
+        const void *pPrivateDriverData;
+    };
+    UINT PrivateDriverDataSize;
+    UINT NumAllocations;
+    union {
+        KMT_ALLOCATIONINFO *pAllocationInfo;
+        KMT_ALLOCATIONINFO2 *pAllocationInfo2;
+    };
+    UINT Flags;
+    HANDLE hPrivateRuntimeResourceHandle;
+};
+static_assert(sizeof(KMT_CREATEALLOCATION) == (TT_64 ? 72 : 44));
+static_assert(offsetof(KMT_CREATEALLOCATION, pPrivateRuntimeData) == (TT_64 ? 16 : 12));
+static_assert(offsetof(KMT_CREATEALLOCATION, pPrivateDriverData) == (TT_64 ? 32 : 20));
+static_assert(offsetof(KMT_CREATEALLOCATION, pAllocationInfo) == (TT_64 ? 48 : 32));
+static_assert(offsetof(KMT_CREATEALLOCATION, Flags) == (TT_64 ? 56 : 36));
+static_assert(offsetof(KMT_CREATEALLOCATION, hPrivateRuntimeResourceHandle) == (TT_64 ? 64 : 40));
+
+struct KMT_DESTROYALLOCATION {
+    UINT hDevice;
+    UINT hResource;
+    const UINT *phAllocationList;
+    UINT AllocationCount;
+};
+static_assert(sizeof(KMT_DESTROYALLOCATION) == (TT_64 ? 24 : 16));
+
+struct KMT_DESTROYALLOCATION2 {
+    UINT hDevice;
+    UINT hResource;
+    const UINT *phAllocationList;
+    UINT AllocationCount;
+    UINT Flags;
+};
+static_assert(sizeof(KMT_DESTROYALLOCATION2) == (TT_64 ? 24 : 20));
+static_assert(offsetof(KMT_DESTROYALLOCATION2, Flags) == (TT_64 ? 20 : 16));
+
+struct KMT_OPENALLOCATIONINFO {
+    UINT hAllocation;
+    const void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+};
+static_assert(sizeof(KMT_OPENALLOCATIONINFO) == (TT_64 ? 24 : 12));
+
+struct KMT_OPENALLOCATIONINFO2 {
+    UINT hAllocation;
+    const void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT64 GpuVirtualAddress;
+    ULONG_PTR Reserved[6];
+};
+static_assert(sizeof(KMT_OPENALLOCATIONINFO2) == (TT_64 ? 80 : 48) && alignof(KMT_OPENALLOCATIONINFO2) == 8);
+static_assert(offsetof(KMT_OPENALLOCATIONINFO2, GpuVirtualAddress) == (TT_64 ? 24 : 16));
+
+struct KMT_OPENRESOURCE {
+    UINT hDevice;
+    UINT hGlobalShare;
+    UINT NumAllocations;
+    union {
+        KMT_OPENALLOCATIONINFO *pOpenAllocationInfo;
+        KMT_OPENALLOCATIONINFO2 *pOpenAllocationInfo2;
+    };
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+    void *pResourcePrivateDriverData;
+    UINT ResourcePrivateDriverDataSize;
+    void *pTotalPrivateDriverDataBuffer;
+    UINT TotalPrivateDriverDataBufferSize;
+    UINT hResource;
+};
+static_assert(sizeof(KMT_OPENRESOURCE) == (TT_64 ? 72 : 44));
+static_assert(offsetof(KMT_OPENRESOURCE, hResource) == (TT_64 ? 68 : 40));
+
+struct KMT_OPENRESOURCEFROMNTHANDLE {
+    UINT hDevice;
+    HANDLE hNtHandle;
+    UINT NumAllocations;
+    KMT_OPENALLOCATIONINFO2 *pOpenAllocationInfo2;
+    UINT PrivateRuntimeDataSize;
+    void *pPrivateRuntimeData;
+    UINT ResourcePrivateDriverDataSize;
+    void *pResourcePrivateDriverData;
+    UINT TotalPrivateDriverDataBufferSize;
+    void *pTotalPrivateDriverDataBuffer;
+    UINT hResource;
+    UINT hKeyedMutex;
+    void *pKeyedMutexPrivateRuntimeData;
+    UINT KeyedMutexPrivateRuntimeDataSize;
+    UINT hSyncObject;
+};
+static_assert(sizeof(KMT_OPENRESOURCEFROMNTHANDLE) == (TT_64 ? 104 : 60));
+static_assert(offsetof(KMT_OPENRESOURCEFROMNTHANDLE, hResource) == (TT_64 ? 80 : 40));
+static_assert(offsetof(KMT_OPENRESOURCEFROMNTHANDLE, hKeyedMutex) == (TT_64 ? 84 : 44));
+static_assert(offsetof(KMT_OPENRESOURCEFROMNTHANDLE, hSyncObject) == (TT_64 ? 100 : 56));
+
+struct KMT_QUERYRESOURCEINFO {
+    UINT hDevice;
+    UINT hGlobalShare;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+    UINT TotalPrivateDriverDataSize;
+    UINT ResourcePrivateDriverDataSize;
+    UINT NumAllocations;
+};
+static_assert(sizeof(KMT_QUERYRESOURCEINFO) == (TT_64 ? 32 : 28));
+
+struct KMT_QUERYRESOURCEINFOFROMNTHANDLE {
+    UINT hDevice;
+    HANDLE hNtHandle;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+    UINT TotalPrivateDriverDataSize;
+    UINT ResourcePrivateDriverDataSize;
+    UINT NumAllocations;
+};
+static_assert(sizeof(KMT_QUERYRESOURCEINFOFROMNTHANDLE) == (TT_64 ? 40 : 28));
+
 /* ---- immortal process-lifetime KMT handle & ownership tables ---- */
 
 enum { VIDPN_UNOWNED, VIDPN_SHARED, VIDPN_EXCLUSIVE, VIDPN_EXCLUSIVEGDI, VIDPN_EMULATED };
@@ -362,7 +791,90 @@ static constexpr UINT KMT_DRIVERVERSION_WDDM_3_1 = 3100;
 static constexpr UINT KMT_DEFAULT_QUEUED_PRESENT_LIMIT = 3;
 static constexpr UINT KMT_MAX_QUEUED_PRESENT_LIMIT = 16;
 static constexpr UINT KMT_MAX_VIDPN_BATCH = 64;
+static constexpr UINT KMT_MAX_SYNC_BATCH = 256;
+static constexpr UINT KMT_MAX_ALLOCATIONS = 1024;
+static constexpr UINT KMT_MAX_PRIVATE_DATA = 64u * 1024u * 1024u;
 static constexpr UINT KMT_HANDLE_BIT = 0x40000000u;
+static constexpr int KMT_NT_KIND = 0x4B4D5453; /* "KMTS": D3DKMTShareObjects TT_OBJ_CUSTOM kind */
+
+struct kmt_sync_obj {
+    alignas(8) UINT64 fence_value = 0; /* Exposed via MonitoredFence.FenceValueCPUVirtualAddress */
+    UINT type = 0;
+    bool shared = false;
+    bool nt_shared = false;
+    UINT global_handle = 0;
+    BOOL mutex_initial = FALSE;
+    UINT sem_max = 0;
+    UINT sem_initial = 0;
+};
+
+struct kmt_sync_local {
+    UINT handle = 0;
+    UINT device = 0;
+    UINT flags = 0;
+    std::shared_ptr<kmt_sync_obj> obj;
+};
+
+struct kmt_async_waiter {
+    std::vector<std::weak_ptr<kmt_sync_obj>> objs;
+    std::vector<uint64_t> targets;
+    bool wait_any = false;
+    tt_object *event = nullptr; /* owned reference */
+};
+
+struct kmt_mutex_obj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    UINT64 current_key = 0;
+    UINT64 fence_value = 0;
+    bool owned = false;
+    bool abandoned = false;
+    UINT owner_local = 0;
+    UINT waiters = 0;
+    bool nt_shared = false;
+    UINT global_handle = 0;
+    std::vector<BYTE> private_data;
+
+    ~kmt_mutex_obj() {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
+};
+
+struct kmt_mutex_local {
+    UINT handle = 0;
+    std::shared_ptr<kmt_mutex_obj> obj;
+};
+
+struct kmt_resource_obj {
+    bool shared = false;
+    bool nt_shared = false;
+    UINT global_handle = 0;
+    std::vector<BYTE> private_runtime_data;
+    std::vector<BYTE> resource_driver_data;
+    std::vector<std::vector<BYTE>> alloc_driver_data;
+};
+
+struct kmt_resource_local {
+    UINT handle = 0;
+    UINT device = 0;
+    std::shared_ptr<kmt_resource_obj> obj;
+    std::vector<UINT> allocations;
+};
+
+struct kmt_alloc_local {
+    UINT handle = 0;
+    UINT device = 0;
+    UINT resource = 0; /* local hResource if owned by one */
+};
+
+struct kmt_nt_bundle {
+    std::shared_ptr<kmt_resource_obj> resource;
+    std::shared_ptr<kmt_mutex_obj> mutex;
+    std::shared_ptr<kmt_sync_obj> sync;
+};
+
+static void kmt_nt_bundle_destroy(void *p) { delete (kmt_nt_bundle *)p; }
 
 struct kmt_adapter_entry {
     UINT handle;
@@ -389,12 +901,27 @@ struct kmt_state {
     std::vector<kmt_adapter_entry> adapters;
     std::vector<kmt_device> devices;
     std::vector<vidpn_owner> vidpn_owners;
+    std::unordered_map<UINT, kmt_sync_local> syncs;
+    std::unordered_map<UINT, kmt_mutex_local> mutexes;
+    std::unordered_map<UINT, kmt_resource_local> resources;
+    std::unordered_map<UINT, kmt_alloc_local> allocations;
+    std::unordered_map<UINT, std::weak_ptr<kmt_sync_obj>> global_syncs;
+    std::unordered_map<UINT, std::weak_ptr<kmt_mutex_obj>> global_mutexes;
+    std::unordered_map<UINT, std::weak_ptr<kmt_resource_obj>> global_resources;
+
+    /* Separate lock+cond for monitored-fence waits (never nested with lock). */
+    pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
+    UINT sync_waiters = 0;
+    std::vector<kmt_async_waiter> async_waiters;
 };
 
 static pthread_once_t kmt_once = PTHREAD_ONCE_INIT;
 static kmt_state *g_kmt = nullptr;
 static void init_kmt_state(void) { g_kmt = new kmt_state(); }
 static kmt_state *kmt(void) { pthread_once(&kmt_once, init_kmt_state); return g_kmt; }
+
+static inline bool is_kmt_global(UINT h) { return (h & 0xC0000000u) != 0 && (h & 0x3Fu) == 2u; }
 
 /* Local D3DKMT handle encoding matches Windows ((seq << 6) | 0x40000000) so h + 1 is never valid. */
 static UINT alloc_handle_locked(kmt_state *st)
@@ -406,7 +933,26 @@ static UINT alloc_handle_locked(kmt_state *st)
         bool used = false;
         for (const auto &a : st->adapters) if (a.handle == h) { used = true; break; }
         if (!used) for (const auto &d : st->devices) if (d.handle == h) { used = true; break; }
+        if (!used && st->syncs.find(h) != st->syncs.end()) used = true;
+        if (!used && st->mutexes.find(h) != st->mutexes.end()) used = true;
+        if (!used && st->resources.find(h) != st->resources.end()) used = true;
+        if (!used && st->allocations.find(h) != st->allocations.end()) used = true;
         if (!used) return h;
+    }
+    return 0;
+}
+
+/* Global shared D3DKMT handles carry low bits == 2 (matching Windows / Wine is_d3dkmt_global). */
+static UINT alloc_global_handle_locked(kmt_state *st)
+{
+    for (UINT tries = 0; tries < 0x00100000u; tries++) {
+        UINT seq = st->next_seq++ & 0x00FFFFFFu;
+        if (!seq) seq = st->next_seq++ & 0x00FFFFFFu;
+        UINT h = KMT_HANDLE_BIT | (seq << 6) | 2u;
+        if (st->global_syncs.find(h) != st->global_syncs.end()) continue;
+        if (st->global_mutexes.find(h) != st->global_mutexes.end()) continue;
+        if (st->global_resources.find(h) != st->global_resources.end()) continue;
+        return h;
     }
     return 0;
 }
@@ -879,6 +1425,31 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
     if (it == st->devices.end()) return KMT_STATUS_INVALID_PARAMETER;
     st->devices.erase(it);
     vidpn_release_locked(st, hDevice);
+    /* Clean up local device-owned resources, allocations, and sync handles. */
+    for (auto rit = st->resources.begin(); rit != st->resources.end(); ) {
+        if (rit->second.device == hDevice) {
+            UINT gh = rit->second.obj ? rit->second.obj->global_handle : 0;
+            rit = st->resources.erase(rit);
+            if (gh) {
+                auto git = st->global_resources.find(gh);
+                if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
+            }
+        } else ++rit;
+    }
+    for (auto ait = st->allocations.begin(); ait != st->allocations.end(); ) {
+        if (ait->second.device == hDevice) ait = st->allocations.erase(ait);
+        else ++ait;
+    }
+    for (auto sit = st->syncs.begin(); sit != st->syncs.end(); ) {
+        if (sit->second.device == hDevice) {
+            UINT gh = sit->second.obj ? sit->second.obj->global_handle : 0;
+            sit = st->syncs.erase(sit);
+            if (gh) {
+                auto git = st->global_syncs.find(gh);
+                if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
+            }
+        } else ++sit;
+    }
     return KMT_STATUS_SUCCESS;
 }
 
@@ -1406,16 +1977,1600 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent2(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
+/* ---- NT-handle helpers, timeout math, and shared-object namespace ---- */
+
+static inline bool kmt_is_pseudo_handle(HANDLE h)
+{
+    intptr_t v = (intptr_t)h;
+    return v < 0 && v >= -6;
+}
+
+static DWORD map_kmt_nt_access(DWORD a)
+{
+    DWORD g = a & 0x001F0003u;
+    if (a & 0x80000000u) g |= 0x00020001u; /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */
+    if (a & 0x40000000u) g |= 0x00020002u; /* GENERIC_WRITE */
+    if (a & 0x20000000u) g |= 0x00120000u; /* GENERIC_EXECUTE */
+    if (a & 0x10000000u) g |= 0x001F0003u; /* GENERIC_ALL */
+    if (a & 0x02000000u) g |= 0x001F0003u; /* MAXIMUM_ALLOWED */
+    return g | 0x00800000u;                /* tracked non-zero sentinel */
+}
+
+static bool kmt_prefix_ci(const WCHAR *s, size_t n, const char *lit, size_t *out_len)
+{
+    size_t i = 0;
+    for (; lit[i]; i++) {
+        if (i >= n) return false;
+        WCHAR a = s[i], b = (WCHAR)(unsigned char)lit[i];
+        if (a >= 'a' && a <= 'z') a = (WCHAR)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (WCHAR)(b - 'a' + 'A');
+        if (a != b) return false;
+    }
+    *out_len = i;
+    return true;
+}
+
+/* Parse OBJECT_ATTRIBUTES for D3DKMTShareObjects / D3DKMTOpen*NtHandleFromName.
+ * Accepts both full NT paths (\BaseNamedObjects\Name, RootDirectory+Name) via tt_nt_object_name
+ * and Win32-style names (Name, Global\Name, Local\Name) passed by DXGI/D3D11/D3D12. */
+static NTSTATUS kmt_parse_oa(const void *oa_ptr, bool need_name, KMT_OBJECT_ATTRIBUTES *oa_out,
+                             std::string *canon_out, bool *has_name_out)
+{
+    *oa_out = {};
+    canon_out->clear();
+    *has_name_out = false;
+    if (!oa_ptr) return need_name ? KMT_STATUS_INVALID_PARAMETER : KMT_STATUS_SUCCESS;
+
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(oa_ptr, sizeof(KMT_OBJECT_ATTRIBUTES), &pst)) return pst;
+    memcpy(oa_out, oa_ptr, sizeof *oa_out);
+    if (oa_out->Length != sizeof(KMT_OBJECT_ATTRIBUTES)) return KMT_STATUS_INVALID_PARAMETER;
+    if (oa_out->SecurityDescriptor) {
+        if (!tt_probe_read_range(oa_out->SecurityDescriptor, 4, &pst)) return pst;
+    }
+    if (!oa_out->ObjectName) return need_name ? KMT_STATUS_INVALID_PARAMETER : KMT_STATUS_SUCCESS;
+
+    if (!tt_probe_read_range(oa_out->ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
+    UNICODE_STRING us = {};
+    memcpy(&us, oa_out->ObjectName, sizeof us);
+    if ((us.Length & 1) || us.Length > us.MaximumLength) return KMT_STATUS_OBJECT_NAME_INVALID;
+    if (!us.Length) {
+        if (!oa_out->RootDirectory) return need_name ? KMT_STATUS_OBJECT_NAME_INVALID : KMT_STATUS_SUCCESS;
+    } else {
+        if (!us.Buffer || !tt_probe_read_range(us.Buffer, us.Length, &pst))
+            return us.Buffer ? pst : KMT_STATUS_OBJECT_NAME_INVALID;
+    }
+
+    std::u16string u16;
+    WCHAR first = 0;
+    if (us.Length >= sizeof(WCHAR)) memcpy(&first, us.Buffer, sizeof first);
+
+    if (oa_out->RootDirectory || first == (WCHAR)'\\') {
+        NTSTATUS st = tt_nt_object_name(oa_ptr, u16, need_name);
+        if (st) return st;
+    } else {
+        size_t n = us.Length / sizeof(WCHAR);
+        std::vector<WCHAR> raw(n);
+        if (n) memcpy(raw.data(), us.Buffer, us.Length);
+        const WCHAR *s = raw.data();
+        bool is_global = false;
+        size_t plen = 0;
+        if (kmt_prefix_ci(s, n, "Global\\", &plen)) { is_global = true; s += plen; n -= plen; }
+        else if (kmt_prefix_ci(s, n, "Local\\", &plen)) { s += plen; n -= plen; }
+        if (!n) return KMT_STATUS_OBJECT_NAME_INVALID;
+        for (size_t i = 0; i < n; i++) {
+            if (s[i] == (WCHAR)'\\') return KMT_STATUS_OBJECT_PATH_NOT_FOUND;
+        }
+        u16 = is_global ? u"Global\\" : u"Session\\1\\";
+        size_t from = u16.size();
+        u16.append((const char16_t *)s, n);
+        for (size_t i = from; i < u16.size(); i++) {
+            if (!u16[i]) { u16[i] = 0xFFFF; u16.insert(++i, 1, (char16_t)1); }
+            else if (u16[i] == 0xFFFF) u16.insert(++i, 1, (char16_t)0xFFFF);
+        }
+    }
+
+    if (u16.empty()) return need_name ? KMT_STATUS_OBJECT_NAME_INVALID : KMT_STATUS_SUCCESS;
+    char *utf8 = tt_w2u((const WCHAR *)u16.data(), (int)u16.size());
+    if (!utf8) return KMT_STATUS_NO_MEMORY;
+    DWORD err = 0;
+    char *cn = tt_pns_translate(utf8, &err);
+    if (err) {
+        free(cn);
+        free(utf8);
+        return KMT_STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    *canon_out = cn ? cn : utf8;
+    free(cn);
+    free(utf8);
+    *has_name_out = true;
+    return KMT_STATUS_SUCCESS;
+}
+
+static NTSTATUS kmt_resolve_nt_bundle(HANDLE hNt, tt::Ref &ref_out, kmt_nt_bundle **bundle_out)
+{
+    if (!hNt) return KMT_STATUS_INVALID_HANDLE;
+    if (kmt_is_pseudo_handle(hNt)) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    tt::Ref o = tt::handle(hNt, 0);
+    if (!o) return KMT_STATUS_INVALID_HANDLE;
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KMT_NT_KIND || !o->u.custom.data)
+        return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    *bundle_out = (kmt_nt_bundle *)o->u.custom.data;
+    ref_out = std::move(o);
+    return KMT_STATUS_SUCCESS;
+}
+
+static bool kmt_compute_deadline(LONGLONG timeout_100ns, struct timespec *out_ts, bool *immediate)
+{
+    *immediate = false;
+    if (timeout_100ns == 0) {
+        *immediate = true;
+        return true;
+    }
+    int64_t rel_ns = 0;
+    if (timeout_100ns < 0) {
+        uint64_t ticks = (uint64_t)(-(timeout_100ns + 1)) + 1u;
+        if (ticks >= (uint64_t)INT64_MAX / 100u) return false;
+        rel_ns = (int64_t)(ticks * 100u);
+    } else {
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        int64_t now_ft = (int64_t)rt.tv_sec * 10000000LL + (int64_t)(rt.tv_nsec / 100) + 116444736000000000LL;
+        if (timeout_100ns <= now_ft) {
+            *immediate = true;
+            return true;
+        }
+        uint64_t diff_ticks = (uint64_t)(timeout_100ns - now_ft);
+        if (diff_ticks >= (uint64_t)INT64_MAX / 100u) return false;
+        rel_ns = (int64_t)(diff_ticks * 100u);
+    }
+    struct timespec mono;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    int64_t sec_add = rel_ns / 1000000000LL;
+    int64_t nsec_add = rel_ns % 1000000000LL;
+    int64_t total_nsec = (int64_t)mono.tv_nsec + nsec_add;
+    if (total_nsec >= 1000000000LL) {
+        total_nsec -= 1000000000LL;
+        sec_add++;
+    }
+    constexpr int64_t max_sec = (sizeof(time_t) == 4) ? (int64_t)INT32_MAX : (int64_t)INT64_MAX;
+    if (sec_add > max_sec - (int64_t)mono.tv_sec) return false;
+    out_ts->tv_sec = (time_t)((int64_t)mono.tv_sec + sec_add);
+    out_ts->tv_nsec = (long)total_nsec;
+    return true;
+}
+
+/* ---- monitored-fence & synchronization objects ---- */
+
+static bool kmt_sync_is_fence(UINT type)
+{
+    return type == KMT_SYNC_FENCE || type == KMT_SYNC_MONITORED_FENCE || type == KMT_SYNC_PERIODIC_MONITORED_FENCE;
+}
+
+static bool kmt_sync_condition_met_locked(const std::vector<std::shared_ptr<kmt_sync_obj>> &objs,
+                                          const std::vector<uint64_t> &targets, bool wait_any)
+{
+    if (wait_any) {
+        for (size_t i = 0; i < objs.size(); i++)
+            if (__atomic_load_n(&objs[i]->fence_value, __ATOMIC_ACQUIRE) >= targets[i]) return true;
+        return false;
+    }
+    for (size_t i = 0; i < objs.size(); i++)
+        if (__atomic_load_n(&objs[i]->fence_value, __ATOMIC_ACQUIRE) < targets[i]) return false;
+    return true;
+}
+
+static void kmt_eval_async_waiters_locked(kmt_state *st, std::vector<tt_object *> &to_signal,
+                                          std::vector<tt_object *> &to_release)
+{
+    for (size_t i = 0; i < st->async_waiters.size(); ) {
+        auto &w = st->async_waiters[i];
+        bool satisfied = !w.wait_any;
+        bool any_alive = false;
+        bool any_dead = false;
+        for (size_t j = 0; j < w.objs.size(); j++) {
+            auto sp = w.objs[j].lock();
+            if (!sp) {
+                any_dead = true;
+                if (!w.wait_any) { satisfied = false; break; }
+                continue;
+            }
+            any_alive = true;
+            bool reached = __atomic_load_n(&sp->fence_value, __ATOMIC_ACQUIRE) >= w.targets[j];
+            if (w.wait_any && reached) { satisfied = true; break; }
+            if (!w.wait_any && !reached) { satisfied = false; break; }
+        }
+        if (satisfied) {
+            to_signal.push_back(w.event);
+            st->async_waiters.erase(st->async_waiters.begin() + (ptrdiff_t)i);
+        } else if ((!w.wait_any && any_dead) || (w.wait_any && !any_alive)) {
+            to_release.push_back(w.event);
+            st->async_waiters.erase(st->async_waiters.begin() + (ptrdiff_t)i);
+        } else {
+            i++;
+        }
+    }
+}
+
+static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
+{
+    if (d.Info.Type < KMT_SYNC_MUTEX || d.Info.Type > KMT_SYNC_PERIODIC_MONITORED_FENCE)
+        return KMT_STATUS_INVALID_PARAMETER;
+    bool shared = (d.Info.Flags & KMT_SYNC_FLAG_SHARED) != 0;
+    bool nt_shared = (d.Info.Flags & KMT_SYNC_FLAG_NT_SECURITY) != 0;
+    if (nt_shared && !shared) return KMT_STATUS_INVALID_PARAMETER;
+
+    if (d.Info.Type == KMT_SYNC_SEMAPHORE) {
+        if (d.Info.Semaphore.MaxCount == 0 || d.Info.Semaphore.InitialCount > d.Info.Semaphore.MaxCount)
+            return KMT_STATUS_INVALID_PARAMETER;
+    } else if (d.Info.Type == KMT_SYNC_CPU_NOTIFICATION) {
+        HANDLE ev = d.Info.CPUNotification.Event;
+        if (!ev) return KMT_STATUS_INVALID_HANDLE;
+        if (kmt_is_pseudo_handle(ev)) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+        tt::Ref r = tt::handle(ev, 0);
+        if (!r) return KMT_STATUS_INVALID_HANDLE;
+        if (r->type != TT_OBJ_EVENT) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    } else if (d.Info.Type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
+        if (!kmt_find_open_adapter(d.Info.PeriodicMonitoredFence.hAdapter, nullptr))
+            return KMT_STATUS_INVALID_PARAMETER;
+    }
+
+    auto obj = std::make_shared<kmt_sync_obj>();
+    obj->type = d.Info.Type;
+    obj->shared = shared;
+    obj->nt_shared = nt_shared;
+    if (d.Info.Type == KMT_SYNC_MUTEX) obj->mutex_initial = d.Info.SynchronizationMutex.InitialState;
+    else if (d.Info.Type == KMT_SYNC_SEMAPHORE) {
+        obj->sem_max = d.Info.Semaphore.MaxCount;
+        obj->sem_initial = d.Info.Semaphore.InitialCount;
+    } else if (d.Info.Type == KMT_SYNC_FENCE) {
+        obj->fence_value = d.Info.Fence.FenceValue;
+    } else if (d.Info.Type == KMT_SYNC_MONITORED_FENCE) {
+        obj->fence_value = d.Info.MonitoredFence.InitialFenceValue;
+    }
+
+    kmt_state *st = kmt();
+    UINT h_local = 0, h_global = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        h_local = alloc_handle_locked(st);
+        if (!h_local) return KMT_STATUS_NO_MEMORY;
+        if (shared && !nt_shared) {
+            h_global = alloc_global_handle_locked(st);
+            if (!h_global) return KMT_STATUS_NO_MEMORY;
+            obj->global_handle = h_global;
+            st->global_syncs[h_global] = obj;
+        }
+        st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj };
+    }
+
+    if (d.Info.Type == KMT_SYNC_MONITORED_FENCE) {
+        d.Info.MonitoredFence.FenceValueCPUVirtualAddress = &obj->fence_value;
+        d.Info.MonitoredFence.FenceValueGPUVirtualAddress =
+            (d.Info.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)&obj->fence_value;
+    } else if (d.Info.Type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
+        d.Info.PeriodicMonitoredFence.FenceValueCPUVirtualAddress = &obj->fence_value;
+        d.Info.PeriodicMonitoredFence.FenceValueGPUVirtualAddress =
+            (d.Info.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)&obj->fence_value;
+    }
+    d.Info.SharedHandle = h_global;
+    d.hSyncObject = h_local;
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTCreateSynchronizationObject2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_CREATESYNCHRONIZATIONOBJECT2), &pst)) return pst;
+    KMT_CREATESYNCHRONIZATIONOBJECT2 d;
+    memcpy(&d, p, sizeof d);
+    NTSTATUS st = kmt_create_sync_impl(d);
+    if (st == KMT_STATUS_SUCCESS) memcpy(p, &d, sizeof d);
+    return st;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTCreateSynchronizationObject(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_CREATESYNCHRONIZATIONOBJECT), &pst)) return pst;
+    KMT_CREATESYNCHRONIZATIONOBJECT d;
+    memcpy(&d, p, sizeof d);
+    if (d.Info.Type != KMT_SYNC_MUTEX && d.Info.Type != KMT_SYNC_SEMAPHORE)
+        return KMT_STATUS_INVALID_PARAMETER;
+
+    KMT_CREATESYNCHRONIZATIONOBJECT2 d2 = {};
+    d2.hDevice = d.hDevice;
+    d2.Info.Type = d.Info.Type;
+    d2.Info.Flags = KMT_SYNC_FLAG_SHARED;
+    if (d.Info.Type == KMT_SYNC_MUTEX) d2.Info.SynchronizationMutex.InitialState = d.Info.SynchronizationMutex.InitialState;
+    else {
+        d2.Info.Semaphore.MaxCount = d.Info.Semaphore.MaxCount;
+        d2.Info.Semaphore.InitialCount = d.Info.Semaphore.InitialCount;
+    }
+    NTSTATUS st = kmt_create_sync_impl(d2);
+    if (st == KMT_STATUS_SUCCESS) {
+        d.hSyncObject = d2.hSyncObject;
+        memcpy(p, &d, sizeof d);
+    }
+    return st;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_DESTROYSYNCHRONIZATIONOBJECT), &pst)) return pst;
+    KMT_DESTROYSYNCHRONIZATIONOBJECT d;
+    memcpy(&d, p, sizeof d);
+    if (!d.hSyncObject) return KMT_STATUS_INVALID_PARAMETER;
+
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_sync_obj> dropped;
+    {
+        tt::ScopedLock l(st->lock);
+        auto it = st->syncs.find(d.hSyncObject);
+        if (it == st->syncs.end()) return KMT_STATUS_INVALID_PARAMETER;
+        dropped = std::move(it->second.obj);
+        UINT gh = dropped ? dropped->global_handle : 0;
+        st->syncs.erase(it);
+        dropped.reset();
+        if (gh) {
+            auto git = st->global_syncs.find(gh);
+            if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
+        }
+    }
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENSYNCHRONIZATIONOBJECT), &pst)) return pst;
+    KMT_OPENSYNCHRONIZATIONOBJECT d;
+    memcpy(&d, p, sizeof d);
+    if (!is_kmt_global(d.hSharedHandle)) return KMT_STATUS_INVALID_PARAMETER;
+
+    kmt_state *st = kmt();
+    UINT h_local = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        auto git = st->global_syncs.find(d.hSharedHandle);
+        if (git == st->global_syncs.end()) return KMT_STATUS_INVALID_HANDLE;
+        auto obj = git->second.lock();
+        if (!obj) { st->global_syncs.erase(git); return KMT_STATUS_INVALID_HANDLE; }
+        h_local = alloc_handle_locked(st);
+        if (!h_local) return KMT_STATUS_NO_MEMORY;
+        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED, obj };
+    }
+    d.hSyncObject = h_local;
+    memcpy(p, &d, sizeof d);
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENSYNCOBJECTFROMNTHANDLE), &pst)) return pst;
+    KMT_OPENSYNCOBJECTFROMNTHANDLE d;
+    memcpy(&d, p, sizeof d);
+
+    tt::Ref ref;
+    kmt_nt_bundle *bundle = nullptr;
+    if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
+    if (!bundle->sync) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+
+    kmt_state *st = kmt();
+    UINT h_local = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        h_local = alloc_handle_locked(st);
+        if (!h_local) return KMT_STATUS_NO_MEMORY;
+        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync };
+    }
+    d.hSyncObject = h_local;
+    memcpy(p, &d, sizeof d);
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENSYNCOBJECTFROMNTHANDLE2), &pst)) return pst;
+    KMT_OPENSYNCOBJECTFROMNTHANDLE2 d;
+    memcpy(&d, p, sizeof d);
+
+    tt::Ref ref;
+    kmt_nt_bundle *bundle = nullptr;
+    if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
+    if (!bundle->sync) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+
+    kmt_state *st = kmt();
+    UINT h_local = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        h_local = alloc_handle_locked(st);
+        if (!h_local) return KMT_STATUS_NO_MEMORY;
+        UINT flags = d.Flags | KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY;
+        st->syncs[h_local] = { h_local, d.hDevice, flags, bundle->sync };
+    }
+    d.hSyncObject = h_local;
+    if (bundle->sync->type == KMT_SYNC_MONITORED_FENCE || bundle->sync->type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
+        d.MonitoredFence.FenceValueCPUVirtualAddress = &bundle->sync->fence_value;
+        d.MonitoredFence.FenceValueGPUVirtualAddress =
+            (d.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)&bundle->sync->fence_value;
+    } else {
+        d.MonitoredFence.FenceValueCPUVirtualAddress = nullptr;
+        d.MonitoredFence.FenceValueGPUVirtualAddress = 0;
+    }
+    memcpy(p, &d, sizeof d);
+    return KMT_STATUS_SUCCESS;
+}
+
+static NTSTATUS kmt_open_nt_handle_from_name(void *p, bool want_sync)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENNTHANDLEFROMNAME), &pst)) return pst;
+    KMT_OPENNTHANDLEFROMNAME d;
+    memcpy(&d, p, sizeof d);
+    d.hNtHandle = nullptr;
+    memcpy(p, &d, sizeof d);
+
+    KMT_OBJECT_ATTRIBUTES oa = {};
+    std::string canon;
+    bool has_name = false;
+    if (NTSTATUS err = kmt_parse_oa(d.pObjAttrib, true, &oa, &canon, &has_name)) return err;
+    if (!has_name) return KMT_STATUS_OBJECT_NAME_INVALID;
+
+    tt_object *o = tt_named_lookup(canon.c_str());
+    if (!o) return KMT_STATUS_OBJECT_NAME_NOT_FOUND;
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KMT_NT_KIND || !o->u.custom.data) {
+        tt_object_release(o);
+        return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
+    if (want_sync ? !b->sync : (!b->resource && !b->mutex)) {
+        tt_object_release(o);
+        return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    HANDLE h = tt_handle_alloc_access(o, map_kmt_nt_access(d.dwDesiredAccess));
+    if (!h) {
+        tt_object_release(o);
+        return KMT_STATUS_NO_MEMORY;
+    }
+    if (oa.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+    d.hNtHandle = h;
+    memcpy(p, &d, sizeof d);
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectNtHandleFromName(void *p)
+{
+    return kmt_open_nt_handle_from_name(p, true);
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenNtHandleFromName(void *p)
+{
+    return kmt_open_nt_handle_from_name(p, false);
+}
+
+static WINAPI NTSTATUS tt_D3DKMTSignalSynchronizationObjectFromCpu(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU), &pst)) return pst;
+    KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU d;
+    memcpy(&d, p, sizeof d);
+    if (!d.ObjectCount || d.ObjectCount > KMT_MAX_SYNC_BATCH || !d.ObjectHandleArray || !d.FenceValueArray)
+        return KMT_STATUS_INVALID_PARAMETER;
+
+    size_t hbytes = (size_t)d.ObjectCount * sizeof(UINT);
+    size_t vbytes = (size_t)d.ObjectCount * sizeof(UINT64);
+    if (!tt_probe_read_range(d.ObjectHandleArray, hbytes, &pst)) return pst;
+    if (!tt_probe_read_range(d.FenceValueArray, vbytes, &pst)) return pst;
+
+    std::vector<UINT> handles(d.ObjectCount);
+    std::vector<uint64_t> values(d.ObjectCount);
+    memcpy(handles.data(), d.ObjectHandleArray, hbytes);
+    memcpy(values.data(), d.FenceValueArray, vbytes);
+
+    kmt_state *st = kmt();
+    std::vector<std::shared_ptr<kmt_sync_obj>> objs;
+    objs.reserve(d.ObjectCount);
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        for (UINT i = 0; i < d.ObjectCount; i++) {
+            auto it = st->syncs.find(handles[i]);
+            if (it == st->syncs.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
+            if ((it->second.flags & KMT_SYNC_FLAG_NO_SIGNAL) || !kmt_sync_is_fence(it->second.obj->type))
+                return KMT_STATUS_INVALID_PARAMETER;
+            objs.push_back(it->second.obj);
+        }
+    }
+
+    bool allow_rewind = (d.Flags & KMT_SIGNAL_FLAG_ALLOW_REWIND) != 0;
+    std::vector<tt_object *> to_signal, to_release;
+    {
+        tt::ScopedLock l(st->sync_lock);
+        for (size_t i = 0; i < objs.size(); i++) {
+            UINT64 cur = __atomic_load_n(&objs[i]->fence_value, __ATOMIC_RELAXED);
+            if (allow_rewind || values[i] > cur)
+                __atomic_store_n(&objs[i]->fence_value, values[i], __ATOMIC_RELEASE);
+        }
+        kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        if (st->sync_waiters > 0) pthread_cond_broadcast(&st->sync_cond);
+    }
+    for (tt_object *ev : to_signal) {
+        tt_event_set(ev);
+        tt_object_release(ev);
+    }
+    for (tt_object *ev : to_release) tt_object_release(ev);
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU), &pst)) return pst;
+    KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU d;
+    memcpy(&d, p, sizeof d);
+    if (!d.ObjectCount || d.ObjectCount > KMT_MAX_SYNC_BATCH || !d.ObjectHandleArray || !d.FenceValueArray)
+        return KMT_STATUS_INVALID_PARAMETER;
+    if (d.Flags & ~KMT_WAIT_FLAG_WAIT_ANY) return KMT_STATUS_INVALID_PARAMETER;
+
+    size_t hbytes = (size_t)d.ObjectCount * sizeof(UINT);
+    size_t vbytes = (size_t)d.ObjectCount * sizeof(UINT64);
+    if (!tt_probe_read_range(d.ObjectHandleArray, hbytes, &pst)) return pst;
+    if (!tt_probe_read_range(d.FenceValueArray, vbytes, &pst)) return pst;
+
+    std::vector<UINT> handles(d.ObjectCount);
+    std::vector<uint64_t> targets(d.ObjectCount);
+    memcpy(handles.data(), d.ObjectHandleArray, hbytes);
+    memcpy(targets.data(), d.FenceValueArray, vbytes);
+
+    tt::Ref async_ev;
+    if (d.hAsyncEvent) {
+        if (kmt_is_pseudo_handle(d.hAsyncEvent)) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+        async_ev = tt::handle(d.hAsyncEvent, 0);
+        if (!async_ev) return KMT_STATUS_INVALID_HANDLE;
+        if (async_ev->type != TT_OBJ_EVENT) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+
+    kmt_state *st = kmt();
+    std::vector<std::shared_ptr<kmt_sync_obj>> objs;
+    objs.reserve(d.ObjectCount);
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        for (UINT i = 0; i < d.ObjectCount; i++) {
+            auto it = st->syncs.find(handles[i]);
+            if (it == st->syncs.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
+            if ((it->second.flags & KMT_SYNC_FLAG_NO_WAIT) || !kmt_sync_is_fence(it->second.obj->type))
+                return KMT_STATUS_INVALID_PARAMETER;
+            objs.push_back(it->second.obj);
+        }
+    }
+
+    bool wait_any = (d.Flags & KMT_WAIT_FLAG_WAIT_ANY) != 0;
+    if (async_ev) {
+        bool met = false;
+        {
+            tt::ScopedLock l(st->sync_lock);
+            met = kmt_sync_condition_met_locked(objs, targets, wait_any);
+            if (!met) {
+                kmt_async_waiter w;
+                w.objs.reserve(objs.size());
+                for (const auto &sp : objs) w.objs.push_back(sp);
+                w.targets = std::move(targets);
+                w.wait_any = wait_any;
+                w.event = async_ev.release();
+                st->async_waiters.push_back(std::move(w));
+            }
+        }
+        if (met) tt_event_set(async_ev.get());
+        return KMT_STATUS_SUCCESS;
+    }
+
+    tt::ScopedLock l(st->sync_lock);
+    while (!kmt_sync_condition_met_locked(objs, targets, wait_any)) {
+        st->sync_waiters++;
+        pthread_cond_wait(&st->sync_cond, &st->sync_lock);
+        st->sync_waiters--;
+    }
+    return KMT_STATUS_SUCCESS;
+}
+
+/* ---- keyed mutexes ---- */
+
+static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
+{
+    if (d.PrivateRuntimeDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.PrivateRuntimeDataSize && !d.pPrivateRuntimeData) return KMT_STATUS_INVALID_PARAMETER;
+
+    std::vector<BYTE> priv;
+    if (d.PrivateRuntimeDataSize) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(d.pPrivateRuntimeData, d.PrivateRuntimeDataSize, &pst)) return pst;
+        priv.resize(d.PrivateRuntimeDataSize);
+        memcpy(priv.data(), d.pPrivateRuntimeData, d.PrivateRuntimeDataSize);
+    }
+
+    bool nt_shared = (d.Flags & 1u) != 0;
+    auto obj = std::make_shared<kmt_mutex_obj>();
+    obj->current_key = d.InitialValue;
+    obj->nt_shared = nt_shared;
+    obj->private_data = std::move(priv);
+
+    kmt_state *st = kmt();
+    UINT h_local = 0, h_global = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        h_local = alloc_handle_locked(st);
+        if (!h_local) return KMT_STATUS_NO_MEMORY;
+        if (!nt_shared) {
+            h_global = alloc_global_handle_locked(st);
+            if (!h_global) return KMT_STATUS_NO_MEMORY;
+            obj->global_handle = h_global;
+            st->global_mutexes[h_global] = obj;
+        }
+        st->mutexes[h_local] = { h_local, obj };
+    }
+    d.hSharedHandle = h_global;
+    d.hKeyedMutex = h_local;
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTCreateKeyedMutex2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_CREATEKEYEDMUTEX2), &pst)) return pst;
+    KMT_CREATEKEYEDMUTEX2 d;
+    memcpy(&d, p, sizeof d);
+    NTSTATUS st = kmt_create_mutex_impl(d);
+    if (st == KMT_STATUS_SUCCESS) memcpy(p, &d, sizeof d);
+    return st;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTCreateKeyedMutex(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_CREATEKEYEDMUTEX), &pst)) return pst;
+    KMT_CREATEKEYEDMUTEX d;
+    memcpy(&d, p, sizeof d);
+
+    KMT_CREATEKEYEDMUTEX2 d2 = {};
+    d2.InitialValue = d.InitialValue;
+    NTSTATUS st = kmt_create_mutex_impl(d2);
+    if (st == KMT_STATUS_SUCCESS) {
+        d.hSharedHandle = d2.hSharedHandle;
+        d.hKeyedMutex = d2.hKeyedMutex;
+        memcpy(p, &d, sizeof d);
+    }
+    return st;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_DESTROYKEYEDMUTEX), &pst)) return pst;
+    KMT_DESTROYKEYEDMUTEX d;
+    memcpy(&d, p, sizeof d);
+    if (!d.hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
+
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_mutex_obj> obj;
+    UINT gh = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        auto it = st->mutexes.find(d.hKeyedMutex);
+        if (it == st->mutexes.end()) return KMT_STATUS_INVALID_PARAMETER;
+        obj = std::move(it->second.obj);
+        gh = obj ? obj->global_handle : 0;
+        st->mutexes.erase(it);
+    }
+    if (obj) {
+        tt::ScopedLock ml(obj->mu);
+        if (obj->owned && obj->owner_local == d.hKeyedMutex) {
+            obj->owned = false;
+            obj->owner_local = 0;
+            obj->abandoned = true;
+            if (obj->waiters > 0) pthread_cond_broadcast(&obj->cv);
+        }
+    }
+    obj.reset();
+    if (gh) {
+        tt::ScopedLock l(st->lock);
+        auto git = st->global_mutexes.find(gh);
+        if (git != st->global_mutexes.end() && git->second.expired()) st->global_mutexes.erase(git);
+    }
+    return KMT_STATUS_SUCCESS;
+}
+
+static NTSTATUS kmt_open_mutex_common(const std::shared_ptr<kmt_mutex_obj> &obj,
+                                      void *priv_buf, UINT *priv_size, bool write_size_out, UINT *out_local)
+{
+    if (*priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
+    std::vector<BYTE> data_copy;
+    {
+        tt::ScopedLock ml(obj->mu);
+        data_copy = obj->private_data;
+    }
+    UINT actual = (UINT)data_copy.size();
+    if (*priv_size) {
+        if (*priv_size < actual) {
+            if (write_size_out) *priv_size = actual;
+            return KMT_STATUS_BUFFER_TOO_SMALL;
+        }
+        if (actual) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(priv_buf, actual, &pst)) return pst;
+        }
+    }
+
+    kmt_state *st = kmt();
+    UINT h_local = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        h_local = alloc_handle_locked(st);
+        if (!h_local) return KMT_STATUS_NO_MEMORY;
+        st->mutexes[h_local] = { h_local, obj };
+    }
+    if (*priv_size && actual) memcpy(priv_buf, data_copy.data(), actual);
+    if (write_size_out) *priv_size = actual;
+    *out_local = h_local;
+    return KMT_STATUS_SUCCESS;
+}
+
+static NTSTATUS kmt_open_mutex_global_impl(UINT hSharedHandle, void *priv_buf, UINT *priv_size, UINT *out_local)
+{
+    if (!is_kmt_global(hSharedHandle)) return KMT_STATUS_INVALID_PARAMETER;
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_mutex_obj> obj;
+    {
+        tt::ScopedLock l(st->lock);
+        auto git = st->global_mutexes.find(hSharedHandle);
+        if (git == st->global_mutexes.end()) return KMT_STATUS_INVALID_HANDLE;
+        obj = git->second.lock();
+        if (!obj) { st->global_mutexes.erase(git); return KMT_STATUS_INVALID_HANDLE; }
+    }
+    return kmt_open_mutex_common(obj, priv_buf, priv_size, false, out_local);
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutex2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENKEYEDMUTEX2), &pst)) return pst;
+    KMT_OPENKEYEDMUTEX2 d;
+    memcpy(&d, p, sizeof d);
+    NTSTATUS err = kmt_open_mutex_global_impl(d.hSharedHandle, d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, &d.hKeyedMutex);
+    if (err == KMT_STATUS_SUCCESS) memcpy(p, &d, sizeof d);
+    return err;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutex(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENKEYEDMUTEX), &pst)) return pst;
+    KMT_OPENKEYEDMUTEX d;
+    memcpy(&d, p, sizeof d);
+
+    UINT zero_sz = 0;
+    NTSTATUS st = kmt_open_mutex_global_impl(d.hSharedHandle, nullptr, &zero_sz, &d.hKeyedMutex);
+    if (st == KMT_STATUS_SUCCESS) memcpy(p, &d, sizeof d);
+    return st;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutexFromNtHandle(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENKEYEDMUTEXFROMNTHANDLE), &pst)) return pst;
+    KMT_OPENKEYEDMUTEXFROMNTHANDLE d;
+    memcpy(&d, p, sizeof d);
+
+    tt::Ref ref;
+    kmt_nt_bundle *bundle = nullptr;
+    if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
+    if (!bundle->mutex) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+
+    NTSTATUS err = kmt_open_mutex_common(bundle->mutex, d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true, &d.hKeyedMutex);
+    if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) memcpy(p, &d, sizeof d);
+    return err;
+}
+
+static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGLONG *pTimeout,
+                                       UINT64 *out_fence, void *priv_buf, UINT *priv_size, bool has_priv)
+{
+    if (!hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
+    bool has_timeout = false;
+    LONGLONG timeout_val = 0;
+    if (pTimeout) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_i64(pTimeout, &timeout_val, &pst)) return pst;
+        has_timeout = true;
+    }
+    if (has_priv && priv_buf && *priv_size) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(priv_buf, *priv_size, &pst)) return pst;
+    }
+
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_mutex_obj> obj;
+    {
+        tt::ScopedLock l(st->lock);
+        auto it = st->mutexes.find(hKeyedMutex);
+        if (it == st->mutexes.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
+        obj = it->second.obj;
+    }
+
+    struct timespec deadline = {};
+    bool timed = false, immediate = false;
+    if (has_timeout) timed = kmt_compute_deadline(timeout_val, &deadline, &immediate);
+
+    NTSTATUS result = KMT_STATUS_SUCCESS;
+    UINT64 fence_out = 0;
+    std::vector<BYTE> data_copy;
+    {
+        tt::ScopedLock ml(obj->mu);
+        for (;;) {
+            if (obj->abandoned) {
+                result = KMT_STATUS_ABANDONED_WAIT_0;
+                if (has_priv) data_copy = obj->private_data;
+                break;
+            }
+            if (!obj->owned && obj->current_key == key) {
+                obj->owned = true;
+                obj->owner_local = hKeyedMutex;
+                fence_out = obj->fence_value;
+                if (has_priv) data_copy = obj->private_data;
+                result = KMT_STATUS_SUCCESS;
+                break;
+            }
+            if (immediate) {
+                result = KMT_STATUS_TIMEOUT;
+                if (has_priv) data_copy = obj->private_data;
+                break;
+            }
+            obj->waiters++;
+            int rc = timed ? pthread_cond_clockwait(&obj->cv, &obj->mu, CLOCK_MONOTONIC, &deadline)
+                           : pthread_cond_wait(&obj->cv, &obj->mu);
+            obj->waiters--;
+            if (rc == ETIMEDOUT) {
+                if (obj->abandoned) {
+                    result = KMT_STATUS_ABANDONED_WAIT_0;
+                } else if (!obj->owned && obj->current_key == key) {
+                    obj->owned = true;
+                    obj->owner_local = hKeyedMutex;
+                    fence_out = obj->fence_value;
+                    result = KMT_STATUS_SUCCESS;
+                } else {
+                    result = KMT_STATUS_TIMEOUT;
+                }
+                if (has_priv) data_copy = obj->private_data;
+                break;
+            }
+        }
+    }
+
+    if (result == KMT_STATUS_SUCCESS) *out_fence = fence_out;
+    if (has_priv) {
+        UINT actual = (UINT)data_copy.size();
+        if (priv_buf && *priv_size >= actual && actual) memcpy(priv_buf, data_copy.data(), actual);
+        *priv_size = actual;
+    }
+    return result;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_ACQUIREKEYEDMUTEX2), &pst)) return pst;
+    KMT_ACQUIREKEYEDMUTEX2 d;
+    memcpy(&d, p, sizeof d);
+    NTSTATUS st = kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue,
+                                         d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true);
+    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_ABANDONED_WAIT_0 || st == KMT_STATUS_TIMEOUT)
+        memcpy(p, &d, sizeof d);
+    return st;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_ACQUIREKEYEDMUTEX), &pst)) return pst;
+    KMT_ACQUIREKEYEDMUTEX d;
+    memcpy(&d, p, sizeof d);
+    UINT dummy_sz = 0;
+    NTSTATUS st = kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue, nullptr, &dummy_sz, false);
+    if (st == KMT_STATUS_SUCCESS) memcpy(p, &d, sizeof d);
+    return st;
+}
+
+static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fence,
+                                       const void *priv_buf, UINT priv_size)
+{
+    if (!hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
+    if (priv_size > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
+    if (priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
+
+    std::vector<BYTE> new_priv;
+    if (priv_buf && priv_size) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(priv_buf, priv_size, &pst)) return pst;
+        new_priv.resize(priv_size);
+        memcpy(new_priv.data(), priv_buf, priv_size);
+    }
+
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_mutex_obj> obj;
+    {
+        tt::ScopedLock l(st->lock);
+        auto it = st->mutexes.find(hKeyedMutex);
+        if (it == st->mutexes.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
+        obj = it->second.obj;
+    }
+
+    tt::ScopedLock ml(obj->mu);
+    if (obj->abandoned) return KMT_STATUS_ABANDONED_WAIT_0;
+    if (!obj->owned || obj->owner_local != hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
+    if (priv_buf && priv_size != obj->private_data.size()) return KMT_STATUS_INVALID_PARAMETER;
+    if (priv_buf && priv_size) obj->private_data = std::move(new_priv);
+    obj->current_key = key;
+    obj->fence_value = fence;
+    obj->owned = false;
+    obj->owner_local = 0;
+    if (obj->waiters > 0) pthread_cond_broadcast(&obj->cv);
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTReleaseKeyedMutex2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_RELEASEKEYEDMUTEX2), &pst)) return pst;
+    KMT_RELEASEKEYEDMUTEX2 d;
+    memcpy(&d, p, sizeof d);
+    return kmt_release_mutex_impl(d.hKeyedMutex, d.Key, d.FenceValue, d.pPrivateRuntimeData, d.PrivateRuntimeDataSize);
+}
+
+static WINAPI NTSTATUS tt_D3DKMTReleaseKeyedMutex(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_RELEASEKEYEDMUTEX), &pst)) return pst;
+    KMT_RELEASEKEYEDMUTEX d;
+    memcpy(&d, p, sizeof d);
+    return kmt_release_mutex_impl(d.hKeyedMutex, d.Key, d.FenceValue, nullptr, 0);
+}
+
+/* ---- allocations, resources, and D3DKMTShareObjects ---- */
+
+static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_CREATEALLOCATION), &pst)) return pst;
+    KMT_CREATEALLOCATION d;
+    memcpy(&d, p, sizeof d);
+
+    bool create_res = (d.Flags & KMT_ALLOC_FLAG_CREATE_RESOURCE) != 0;
+    bool create_shared = (d.Flags & KMT_ALLOC_FLAG_CREATE_SHARED) != 0;
+    bool nt_shared = (d.Flags & KMT_ALLOC_FLAG_NT_SECURITY) != 0;
+    bool std_alloc = (d.Flags & KMT_ALLOC_FLAG_STANDARD_ALLOC) != 0;
+    bool existing_sysmem = (d.Flags & KMT_ALLOC_FLAG_EXISTING_SYSMEM) != 0;
+
+    if (create_shared && !create_res) return KMT_STATUS_INVALID_PARAMETER;
+    if (nt_shared && !create_shared) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.NumAllocations > KMT_MAX_ALLOCATIONS) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.NumAllocations == 0 && !create_res) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.NumAllocations > 0 && !d.pAllocationInfo) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.PrivateRuntimeDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.PrivateRuntimeDataSize && !d.pPrivateRuntimeData) return KMT_STATUS_INVALID_PARAMETER;
+
+    if (std_alloc) {
+        if (d.PrivateDriverDataSize != 0 || !d.pStandardAllocation) return KMT_STATUS_INVALID_PARAMETER;
+        if (!tt_probe_read_range(d.pStandardAllocation, sizeof(KMT_CREATESTANDARDALLOCATION), &pst)) return pst;
+        KMT_CREATESTANDARDALLOCATION sa = {};
+        memcpy(&sa, d.pStandardAllocation, sizeof sa);
+        if (sa.Type != 1 /* EXISTINGHEAP */ || (sa.ExistingHeapData.Size & 0xfffu) != 0)
+            return KMT_STATUS_INVALID_PARAMETER;
+    } else {
+        if (d.PrivateDriverDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
+        if (d.PrivateDriverDataSize && !d.pPrivateDriverData) return KMT_STATUS_INVALID_PARAMETER;
+    }
+
+    size_t elem_sz = is_v2 ? sizeof(KMT_ALLOCATIONINFO2) : sizeof(KMT_ALLOCATIONINFO);
+    size_t arr_bytes = 0;
+    if (__builtin_mul_overflow((size_t)d.NumAllocations, elem_sz, &arr_bytes)) return KMT_STATUS_INVALID_PARAMETER;
+    if (arr_bytes && !tt_probe_write_range(d.pAllocationInfo, arr_bytes, &pst)) return pst;
+
+    std::vector<BYTE> rt_data;
+    if (d.PrivateRuntimeDataSize) {
+        if (!tt_probe_read_range(d.pPrivateRuntimeData, d.PrivateRuntimeDataSize, &pst)) return pst;
+        rt_data.resize(d.PrivateRuntimeDataSize);
+        memcpy(rt_data.data(), d.pPrivateRuntimeData, d.PrivateRuntimeDataSize);
+    }
+
+    std::vector<BYTE> res_drv_data;
+    if (!std_alloc && d.PrivateDriverDataSize) {
+        if (!tt_probe_read_range(d.pPrivateDriverData, d.PrivateDriverDataSize, &pst)) return pst;
+        res_drv_data.resize(d.PrivateDriverDataSize);
+        memcpy(res_drv_data.data(), d.pPrivateDriverData, d.PrivateDriverDataSize);
+    }
+
+    std::vector<std::vector<BYTE>> alloc_drv_data(d.NumAllocations);
+    UINT total_drv = 0;
+    for (UINT i = 0; i < d.NumAllocations; i++) {
+        const void *sysmem = nullptr;
+        const void *pdrv = nullptr;
+        UINT drv_sz = 0;
+        if (is_v2) {
+            KMT_ALLOCATIONINFO2 ai2;
+            memcpy(&ai2, d.pAllocationInfo2 + i, sizeof ai2);
+            sysmem = ai2.pSystemMem;
+            pdrv = ai2.pPrivateDriverData;
+            drv_sz = ai2.PrivateDriverDataSize;
+        } else {
+            KMT_ALLOCATIONINFO ai;
+            memcpy(&ai, d.pAllocationInfo + i, sizeof ai);
+            sysmem = ai.pSystemMem;
+            pdrv = ai.pPrivateDriverData;
+            drv_sz = ai.PrivateDriverDataSize;
+        }
+        if (existing_sysmem && !sysmem) return KMT_STATUS_INVALID_PARAMETER;
+        if (drv_sz > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
+        if (drv_sz && !pdrv) return KMT_STATUS_INVALID_PARAMETER;
+        UINT next_total = 0;
+        if (__builtin_add_overflow(total_drv, drv_sz, &next_total) || next_total > KMT_MAX_PRIVATE_DATA)
+            return KMT_STATUS_INVALID_PARAMETER;
+        total_drv = next_total;
+        if (drv_sz) {
+            if (!tt_probe_read_range(pdrv, drv_sz, &pst)) return pst;
+            alloc_drv_data[i].resize(drv_sz);
+            memcpy(alloc_drv_data[i].data(), pdrv, drv_sz);
+        }
+    }
+
+    kmt_state *st = kmt();
+    std::vector<UINT> new_allocs;
+    new_allocs.reserve(d.NumAllocations);
+    UINT h_res = 0, h_global = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+
+        kmt_resource_local *existing_res = nullptr;
+        if (!create_res && d.hResource) {
+            auto rit = st->resources.find(d.hResource);
+            if (rit == st->resources.end() || rit->second.device != d.hDevice)
+                return KMT_STATUS_INVALID_HANDLE;
+            /* Shared resources are immutable after creation (also prevents races with concurrent Open/Query). */
+            if (rit->second.obj && rit->second.obj->shared) return KMT_STATUS_INVALID_PARAMETER;
+            existing_res = &rit->second;
+            h_res = d.hResource;
+        }
+
+        std::shared_ptr<kmt_resource_obj> res_obj;
+        if (create_res) {
+            h_res = alloc_handle_locked(st);
+            if (!h_res) return KMT_STATUS_NO_MEMORY;
+            res_obj = std::make_shared<kmt_resource_obj>();
+            res_obj->shared = create_shared;
+            res_obj->nt_shared = nt_shared;
+            res_obj->private_runtime_data = std::move(rt_data);
+            res_obj->resource_driver_data = std::move(res_drv_data);
+            res_obj->alloc_driver_data = std::move(alloc_drv_data);
+            if (create_shared && !nt_shared) {
+                h_global = alloc_global_handle_locked(st);
+                if (!h_global) return KMT_STATUS_NO_MEMORY;
+                res_obj->global_handle = h_global;
+                st->global_resources[h_global] = res_obj;
+            }
+            st->resources[h_res] = { h_res, d.hDevice, res_obj, {} };
+        }
+
+        bool alloc_ok = true;
+        for (UINT i = 0; i < d.NumAllocations; i++) {
+            UINT ha = alloc_handle_locked(st);
+            if (!ha) { alloc_ok = false; break; }
+            st->allocations[ha] = { ha, d.hDevice, h_res };
+            new_allocs.push_back(ha);
+        }
+        if (!alloc_ok) {
+            for (UINT ha : new_allocs) st->allocations.erase(ha);
+            if (create_res) {
+                st->resources.erase(h_res);
+                if (h_global) st->global_resources.erase(h_global);
+            }
+            return KMT_STATUS_NO_MEMORY;
+        }
+        if (create_res) {
+            st->resources[h_res].allocations = new_allocs;
+        } else if (existing_res) {
+            for (UINT ha : new_allocs) existing_res->allocations.push_back(ha);
+            for (auto &ad : alloc_drv_data) existing_res->obj->alloc_driver_data.push_back(std::move(ad));
+        }
+    }
+
+    for (UINT i = 0; i < d.NumAllocations; i++) {
+        if (is_v2) {
+            KMT_ALLOCATIONINFO2 ai2;
+            memcpy(&ai2, d.pAllocationInfo2 + i, sizeof ai2);
+            ai2.hAllocation = new_allocs[i];
+            memcpy(d.pAllocationInfo2 + i, &ai2, sizeof ai2);
+        } else {
+            KMT_ALLOCATIONINFO ai;
+            memcpy(&ai, d.pAllocationInfo + i, sizeof ai);
+            ai.hAllocation = new_allocs[i];
+            memcpy(d.pAllocationInfo + i, &ai, sizeof ai);
+        }
+    }
+    if (create_res) {
+        d.hResource = h_res;
+        d.hGlobalShare = h_global;
+    } else {
+        d.hGlobalShare = 0;
+    }
+    memcpy(p, &d, sizeof d);
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTCreateAllocation(void *p) { return kmt_create_allocation_impl(p, false); }
+static WINAPI NTSTATUS tt_D3DKMTCreateAllocation2(void *p) { return kmt_create_allocation_impl(p, true); }
+
+static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const UINT *list, UINT count)
+{
+    if (!hDevice) return KMT_STATUS_INVALID_PARAMETER;
+    if (count > KMT_MAX_ALLOCATIONS) return KMT_STATUS_INVALID_PARAMETER;
+    if (count && !list) return KMT_STATUS_INVALID_PARAMETER;
+
+    std::vector<UINT> handles;
+    if (count) {
+        NTSTATUS pst = 0;
+        size_t bytes = (size_t)count * sizeof(UINT);
+        if (!tt_probe_read_range(list, bytes, &pst)) return pst;
+        handles.resize(count);
+        memcpy(handles.data(), list, bytes);
+    }
+
+    kmt_state *st = kmt();
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+
+        auto rit = st->resources.end();
+        if (hResource) {
+            rit = st->resources.find(hResource);
+            if (rit == st->resources.end() || rit->second.device != hDevice)
+                return KMT_STATUS_INVALID_PARAMETER;
+        }
+        for (UINT ha : handles) {
+            auto ait = st->allocations.find(ha);
+            if (ait == st->allocations.end() || ait->second.device != hDevice)
+                return KMT_STATUS_INVALID_PARAMETER;
+        }
+
+        if (hResource) {
+            std::vector<UINT> owned = std::move(rit->second.allocations);
+            UINT gh = rit->second.obj ? rit->second.obj->global_handle : 0;
+            st->resources.erase(rit);
+            for (UINT ha : owned) st->allocations.erase(ha);
+            if (gh) {
+                auto git = st->global_resources.find(gh);
+                if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
+            }
+        }
+        for (UINT ha : handles) {
+            auto ait = st->allocations.find(ha);
+            if (ait == st->allocations.end()) continue;
+            UINT owner_res = ait->second.resource;
+            st->allocations.erase(ait);
+            if (owner_res) {
+                auto orit = st->resources.find(owner_res);
+                if (orit != st->resources.end()) {
+                    auto &v = orit->second.allocations;
+                    v.erase(std::remove(v.begin(), v.end(), ha), v.end());
+                }
+            }
+        }
+    }
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTDestroyAllocation(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_DESTROYALLOCATION), &pst)) return pst;
+    KMT_DESTROYALLOCATION d;
+    memcpy(&d, p, sizeof d);
+    return kmt_destroy_allocation_impl(d.hDevice, d.hResource, d.phAllocationList, d.AllocationCount);
+}
+
+static WINAPI NTSTATUS tt_D3DKMTDestroyAllocation2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, sizeof(KMT_DESTROYALLOCATION2), &pst)) return pst;
+    KMT_DESTROYALLOCATION2 d;
+    memcpy(&d, p, sizeof d);
+    return kmt_destroy_allocation_impl(d.hDevice, d.hResource, d.phAllocationList, d.AllocationCount);
+}
+
+static UINT kmt_resource_total_drv_size(const kmt_resource_obj &res)
+{
+    UINT total = 0;
+    for (const auto &v : res.alloc_driver_data) total += (UINT)v.size();
+    return total;
+}
+
+static NTSTATUS kmt_query_resource_common(const std::shared_ptr<kmt_resource_obj> &res,
+                                          void *pPrivateRuntimeData, UINT *PrivateRuntimeDataSize,
+                                          UINT *TotalPrivateDriverDataSize, UINT *ResourcePrivateDriverDataSize,
+                                          UINT *NumAllocations)
+{
+    UINT rt_sz = (UINT)res->private_runtime_data.size();
+    *TotalPrivateDriverDataSize = kmt_resource_total_drv_size(*res);
+    *ResourcePrivateDriverDataSize = (UINT)res->resource_driver_data.size();
+    *NumAllocations = (UINT)res->alloc_driver_data.size();
+
+    if (pPrivateRuntimeData) {
+        if (*PrivateRuntimeDataSize < rt_sz) {
+            *PrivateRuntimeDataSize = rt_sz;
+            return KMT_STATUS_BUFFER_TOO_SMALL;
+        }
+        if (rt_sz) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(pPrivateRuntimeData, rt_sz, &pst)) return pst;
+            memcpy(pPrivateRuntimeData, res->private_runtime_data.data(), rt_sz);
+        }
+    }
+    *PrivateRuntimeDataSize = rt_sz;
+    return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_QUERYRESOURCEINFO), &pst)) return pst;
+    KMT_QUERYRESOURCEINFO d;
+    memcpy(&d, p, sizeof d);
+    if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
+
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_resource_obj> res;
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        auto git = st->global_resources.find(d.hGlobalShare);
+        if (git == st->global_resources.end()) return KMT_STATUS_INVALID_HANDLE;
+        res = git->second.lock();
+        if (!res) { st->global_resources.erase(git); return KMT_STATUS_INVALID_HANDLE; }
+    }
+    NTSTATUS err = kmt_query_resource_common(res, d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize,
+                                             &d.TotalPrivateDriverDataSize, &d.ResourcePrivateDriverDataSize,
+                                             &d.NumAllocations);
+    if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) memcpy(p, &d, sizeof d);
+    return err;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfoFromNtHandle(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_QUERYRESOURCEINFOFROMNTHANDLE), &pst)) return pst;
+    KMT_QUERYRESOURCEINFOFROMNTHANDLE d;
+    memcpy(&d, p, sizeof d);
+
+    {
+        kmt_state *st = kmt();
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+    }
+
+    tt::Ref ref;
+    kmt_nt_bundle *bundle = nullptr;
+    if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
+    if (!bundle->resource) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+
+    NTSTATUS err = kmt_query_resource_common(bundle->resource, d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize,
+                                             &d.TotalPrivateDriverDataSize, &d.ResourcePrivateDriverDataSize,
+                                             &d.NumAllocations);
+    if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) memcpy(p, &d, sizeof d);
+    return err;
+}
+
+static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt_resource_obj> &res,
+                                         bool is_v2, UINT num_allocs, void *open_alloc_ptr,
+                                         void *pRt, UINT *rt_sz,
+                                         void *pResDrv, UINT *res_drv_sz,
+                                         void *pTotDrv, UINT *tot_drv_sz,
+                                         const std::shared_ptr<kmt_mutex_obj> &opt_mutex,
+                                         void *pKmRt, UINT *km_rt_sz, UINT *out_km,
+                                         const std::shared_ptr<kmt_sync_obj> &opt_sync, UINT *out_sync,
+                                         UINT *out_res)
+{
+    UINT expected_allocs = (UINT)res->alloc_driver_data.size();
+    if (num_allocs != expected_allocs) return KMT_STATUS_INVALID_PARAMETER;
+    if (num_allocs > 0 && !open_alloc_ptr) return KMT_STATUS_INVALID_PARAMETER;
+
+    NTSTATUS pst = 0;
+    size_t elem_sz = is_v2 ? sizeof(KMT_OPENALLOCATIONINFO2) : sizeof(KMT_OPENALLOCATIONINFO);
+    size_t arr_bytes = 0;
+    if (__builtin_mul_overflow((size_t)num_allocs, elem_sz, &arr_bytes)) return KMT_STATUS_INVALID_PARAMETER;
+    if (arr_bytes && !tt_probe_write_range(open_alloc_ptr, arr_bytes, &pst)) return pst;
+
+    UINT need_rt = (UINT)res->private_runtime_data.size();
+    UINT need_res_drv = (UINT)res->resource_driver_data.size();
+    UINT need_tot_drv = kmt_resource_total_drv_size(*res);
+
+    if (*rt_sz && !pRt) return KMT_STATUS_INVALID_PARAMETER;
+    if (*res_drv_sz && !pResDrv) return KMT_STATUS_INVALID_PARAMETER;
+    if (*tot_drv_sz && !pTotDrv) return KMT_STATUS_INVALID_PARAMETER;
+
+    if (pRt && *rt_sz < need_rt) { *rt_sz = need_rt; return KMT_STATUS_BUFFER_TOO_SMALL; }
+    if (pResDrv && *res_drv_sz < need_res_drv) { *res_drv_sz = need_res_drv; return KMT_STATUS_BUFFER_TOO_SMALL; }
+    if (pTotDrv && *tot_drv_sz < need_tot_drv) { *tot_drv_sz = need_tot_drv; return KMT_STATUS_BUFFER_TOO_SMALL; }
+
+    if (pRt && need_rt && !tt_probe_write_range(pRt, need_rt, &pst)) return pst;
+    if (pResDrv && need_res_drv && !tt_probe_write_range(pResDrv, need_res_drv, &pst)) return pst;
+    if (pTotDrv && need_tot_drv && !tt_probe_write_range(pTotDrv, need_tot_drv, &pst)) return pst;
+
+    std::vector<BYTE> km_copy;
+    if (opt_mutex) {
+        if (km_rt_sz && *km_rt_sz && !pKmRt) return KMT_STATUS_INVALID_PARAMETER;
+        {
+            tt::ScopedLock ml(opt_mutex->mu);
+            km_copy = opt_mutex->private_data;
+        }
+        if (pKmRt && km_rt_sz && *km_rt_sz < km_copy.size()) {
+            *km_rt_sz = (UINT)km_copy.size();
+            return KMT_STATUS_BUFFER_TOO_SMALL;
+        }
+        if (pKmRt && !km_copy.empty() && !tt_probe_write_range(pKmRt, km_copy.size(), &pst)) return pst;
+    }
+
+    kmt_state *st = kmt();
+    UINT h_res = 0, h_km = 0, h_sync = 0;
+    std::vector<UINT> new_allocs;
+    new_allocs.reserve(num_allocs);
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        h_res = alloc_handle_locked(st);
+        if (!h_res) return KMT_STATUS_NO_MEMORY;
+        st->resources[h_res] = { h_res, hDevice, res, {} };
+
+        bool ok = true;
+        for (UINT i = 0; i < num_allocs; i++) {
+            UINT ha = alloc_handle_locked(st);
+            if (!ha) { ok = false; break; }
+            st->allocations[ha] = { ha, hDevice, h_res };
+            new_allocs.push_back(ha);
+        }
+        if (ok && opt_mutex) {
+            h_km = alloc_handle_locked(st);
+            if (!h_km) ok = false;
+            else st->mutexes[h_km] = { h_km, opt_mutex };
+        }
+        if (ok && opt_sync) {
+            h_sync = alloc_handle_locked(st);
+            if (!h_sync) ok = false;
+            else st->syncs[h_sync] = { h_sync, hDevice, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, opt_sync };
+        }
+        if (!ok) {
+            if (h_sync) st->syncs.erase(h_sync);
+            if (h_km) st->mutexes.erase(h_km);
+            for (UINT ha : new_allocs) st->allocations.erase(ha);
+            st->resources.erase(h_res);
+            return KMT_STATUS_NO_MEMORY;
+        }
+        st->resources[h_res].allocations = new_allocs;
+    }
+
+    if (pRt && need_rt) memcpy(pRt, res->private_runtime_data.data(), need_rt);
+    *rt_sz = need_rt;
+    if (pResDrv && need_res_drv) memcpy(pResDrv, res->resource_driver_data.data(), need_res_drv);
+    *res_drv_sz = need_res_drv;
+
+    BYTE *drv_cursor = (BYTE *)pTotDrv;
+    for (UINT i = 0; i < num_allocs; i++) {
+        const auto &ad = res->alloc_driver_data[i];
+        const void *slot_ptr = nullptr;
+        if (drv_cursor && !ad.empty()) {
+            memcpy(drv_cursor, ad.data(), ad.size());
+            slot_ptr = drv_cursor;
+            drv_cursor += ad.size();
+        }
+        if (is_v2) {
+            KMT_OPENALLOCATIONINFO2 oi2 = {};
+            oi2.hAllocation = new_allocs[i];
+            oi2.pPrivateDriverData = slot_ptr;
+            oi2.PrivateDriverDataSize = (UINT)ad.size();
+            memcpy((KMT_OPENALLOCATIONINFO2 *)open_alloc_ptr + i, &oi2, sizeof oi2);
+        } else {
+            KMT_OPENALLOCATIONINFO oi = {};
+            oi.hAllocation = new_allocs[i];
+            oi.pPrivateDriverData = slot_ptr;
+            oi.PrivateDriverDataSize = (UINT)ad.size();
+            memcpy((KMT_OPENALLOCATIONINFO *)open_alloc_ptr + i, &oi, sizeof oi);
+        }
+    }
+    *tot_drv_sz = need_tot_drv;
+    *out_res = h_res;
+    if (out_km) *out_km = h_km;
+    if (km_rt_sz && opt_mutex) {
+        if (pKmRt && !km_copy.empty()) memcpy(pKmRt, km_copy.data(), km_copy.size());
+        *km_rt_sz = (UINT)km_copy.size();
+    }
+    if (out_sync) *out_sync = h_sync;
+    return KMT_STATUS_SUCCESS;
+}
+
+static NTSTATUS kmt_open_resource_global(void *p, bool is_v2)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENRESOURCE), &pst)) return pst;
+    KMT_OPENRESOURCE d;
+    memcpy(&d, p, sizeof d);
+    if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
+
+    kmt_state *st = kmt();
+    std::shared_ptr<kmt_resource_obj> res;
+    {
+        tt::ScopedLock l(st->lock);
+        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        auto git = st->global_resources.find(d.hGlobalShare);
+        if (git == st->global_resources.end()) return KMT_STATUS_INVALID_HANDLE;
+        res = git->second.lock();
+        if (!res) { st->global_resources.erase(git); return KMT_STATUS_INVALID_HANDLE; }
+    }
+    NTSTATUS err = kmt_open_resource_common(d.hDevice, res, is_v2, d.NumAllocations,
+                                            is_v2 ? (void *)d.pOpenAllocationInfo2 : (void *)d.pOpenAllocationInfo,
+                                            d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize,
+                                            d.pResourcePrivateDriverData, &d.ResourcePrivateDriverDataSize,
+                                            d.pTotalPrivateDriverDataBuffer, &d.TotalPrivateDriverDataBufferSize,
+                                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &d.hResource);
+    if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) memcpy(p, &d, sizeof d);
+    return err;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTOpenResource(void *p) { return kmt_open_resource_global(p, false); }
+static WINAPI NTSTATUS tt_D3DKMTOpenResource2(void *p) { return kmt_open_resource_global(p, true); }
+
+static WINAPI NTSTATUS tt_D3DKMTOpenResourceFromNtHandle(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(p, sizeof(KMT_OPENRESOURCEFROMNTHANDLE), &pst)) return pst;
+    KMT_OPENRESOURCEFROMNTHANDLE d;
+    memcpy(&d, p, sizeof d);
+
+    tt::Ref ref;
+    kmt_nt_bundle *bundle = nullptr;
+    if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
+    if (!bundle->resource) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+
+    NTSTATUS err = kmt_open_resource_common(d.hDevice, bundle->resource, true, d.NumAllocations,
+                                            d.pOpenAllocationInfo2,
+                                            d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize,
+                                            d.pResourcePrivateDriverData, &d.ResourcePrivateDriverDataSize,
+                                            d.pTotalPrivateDriverDataBuffer, &d.TotalPrivateDriverDataBufferSize,
+                                            bundle->mutex, d.pKeyedMutexPrivateRuntimeData,
+                                            &d.KeyedMutexPrivateRuntimeDataSize, &d.hKeyedMutex,
+                                            bundle->sync, &d.hSyncObject, &d.hResource);
+    if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) memcpy(p, &d, sizeof d);
+    return err;
+}
+
+/* D3DKMTShareObjects takes 5 stdcall arguments (20 bytes on i386). */
+static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, void *attr, DWORD access, HANDLE *shared)
+{
+    if (!shared) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(shared, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr;
+    memcpy(shared, &zero_h, sizeof zero_h);
+
+    if (count == 0 || count > 3 || !objects) return KMT_STATUS_INVALID_PARAMETER;
+    if (!tt_probe_read_range(objects, (size_t)count * sizeof(UINT), &pst)) return pst;
+
+    UINT handles[3] = {};
+    memcpy(handles, objects, (size_t)count * sizeof(UINT));
+
+    KMT_OBJECT_ATTRIBUTES oa = {};
+    std::string canon;
+    bool has_name = false;
+    if (NTSTATUS err = kmt_parse_oa(attr, false, &oa, &canon, &has_name)) return err;
+
+    std::shared_ptr<kmt_resource_obj> res;
+    std::shared_ptr<kmt_mutex_obj> km;
+    std::shared_ptr<kmt_sync_obj> sync;
+    {
+        kmt_state *st = kmt();
+        tt::ScopedLock l(st->lock);
+        for (UINT i = 0; i < count; i++) {
+            UINT h = handles[i];
+            if (!h) return KMT_STATUS_INVALID_PARAMETER;
+            if (auto rit = st->resources.find(h); rit != st->resources.end()) {
+                if (res || !rit->second.obj || !rit->second.obj->nt_shared) return KMT_STATUS_INVALID_PARAMETER;
+                res = rit->second.obj;
+            } else if (auto mit = st->mutexes.find(h); mit != st->mutexes.end()) {
+                if (km || !mit->second.obj || !mit->second.obj->nt_shared) return KMT_STATUS_INVALID_PARAMETER;
+                km = mit->second.obj;
+            } else if (auto sit = st->syncs.find(h); sit != st->syncs.end()) {
+                if (sync || !sit->second.obj || !sit->second.obj->nt_shared) return KMT_STATUS_INVALID_PARAMETER;
+                sync = sit->second.obj;
+            } else {
+                return KMT_STATUS_INVALID_PARAMETER;
+            }
+        }
+    }
+
+    kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), std::move(km), std::move(sync) };
+    if (!bundle) return KMT_STATUS_NO_MEMORY;
+
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete bundle; return KMT_STATUS_NO_MEMORY; }
+    o->u.custom.kind = KMT_NT_KIND;
+    o->u.custom.data = bundle;
+    o->u.custom.destroy = kmt_nt_bundle_destroy;
+
+    if (has_name) {
+        o->name = strdup(canon.c_str());
+        if (!o->name) { tt_object_release(o); return KMT_STATUS_NO_MEMORY; }
+        if (tt_object *ex = tt_named_insert(o)) {
+            tt_object_release(ex);
+            tt_object_release(o);
+            return KMT_STATUS_OBJECT_NAME_COLLISION;
+        }
+    }
+
+    HANDLE h = tt_handle_alloc_access(o, map_kmt_nt_access(access));
+    if (!h) {
+        tt_object_release(o);
+        return KMT_STATUS_NO_MEMORY;
+    }
+    if (attr && (oa.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
+    memcpy(shared, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+
 TT_EXPORTS("gdi32", gdi32_d3dkmt,
-    TT_X(D3DKMTAcquireKeyedMutex), TT_X(D3DKMTCheckOcclusion), TT_X(D3DKMTCheckVidPnExclusiveOwnership),
-    TT_X(D3DKMTCloseAdapter), TT_X(D3DKMTCreateDCFromMemory), TT_X(D3DKMTCreateDevice), TT_X(D3DKMTCreateKeyedMutex2),
-    TT_X(D3DKMTDestroyAllocation), TT_X(D3DKMTDestroyDCFromMemory), TT_X(D3DKMTDestroyDevice),
-    TT_X(D3DKMTDestroyKeyedMutex), TT_X(D3DKMTDestroySynchronizationObject), TT_X(D3DKMTEnumAdapters),
-    TT_X(D3DKMTEnumAdapters2), TT_X(D3DKMTEscape), TT_X(D3DKMTGetScanLine), TT_X(D3DKMTOpenAdapterFromDeviceName),
+    TT_X(D3DKMTAcquireKeyedMutex), TT_X(D3DKMTAcquireKeyedMutex2), TT_X(D3DKMTCheckOcclusion),
+    TT_X(D3DKMTCheckVidPnExclusiveOwnership), TT_X(D3DKMTCloseAdapter), TT_X(D3DKMTCreateAllocation),
+    TT_X(D3DKMTCreateAllocation2), TT_X(D3DKMTCreateDCFromMemory), TT_X(D3DKMTCreateDevice),
+    TT_X(D3DKMTCreateKeyedMutex), TT_X(D3DKMTCreateKeyedMutex2), TT_X(D3DKMTCreateSynchronizationObject),
+    TT_X(D3DKMTCreateSynchronizationObject2), TT_X(D3DKMTDestroyAllocation), TT_X(D3DKMTDestroyAllocation2),
+    TT_X(D3DKMTDestroyDCFromMemory), TT_X(D3DKMTDestroyDevice), TT_X(D3DKMTDestroyKeyedMutex),
+    TT_X(D3DKMTDestroySynchronizationObject), TT_X(D3DKMTEnumAdapters), TT_X(D3DKMTEnumAdapters2),
+    TT_X(D3DKMTEscape), TT_X(D3DKMTGetScanLine), TT_X(D3DKMTOpenAdapterFromDeviceName),
     TT_X(D3DKMTOpenAdapterFromGdiDisplayName), TT_X(D3DKMTOpenAdapterFromHdc), TT_X(D3DKMTOpenAdapterFromLuid),
-    TT_X(D3DKMTOpenKeyedMutex), TT_X(D3DKMTOpenResource2), TT_X(D3DKMTOpenResourceFromNtHandle),
-    TT_X(D3DKMTOpenSyncObjectFromNtHandle), TT_X(D3DKMTOpenSynchronizationObject), TT_X(D3DKMTQueryAdapterInfo),
-    TT_X(D3DKMTQueryResourceInfo), TT_X(D3DKMTQueryResourceInfoFromNtHandle), TT_X(D3DKMTQueryStatistics),
-    TT_X(D3DKMTQueryVideoMemoryInfo), TT_X(D3DKMTReleaseKeyedMutex), TT_X(D3DKMTSetQueuedLimit),
-    TT_X(D3DKMTSetVidPnSourceOwner), TT_X(D3DKMTShareObjects), TT_X(D3DKMTWaitForVerticalBlankEvent),
+    TT_X(D3DKMTOpenKeyedMutex), TT_X(D3DKMTOpenKeyedMutex2), TT_X(D3DKMTOpenKeyedMutexFromNtHandle),
+    TT_X(D3DKMTOpenNtHandleFromName), TT_X(D3DKMTOpenResource), TT_X(D3DKMTOpenResource2),
+    TT_X(D3DKMTOpenResourceFromNtHandle), TT_X(D3DKMTOpenSyncObjectFromNtHandle),
+    TT_X(D3DKMTOpenSyncObjectFromNtHandle2), TT_X(D3DKMTOpenSyncObjectNtHandleFromName),
+    TT_X(D3DKMTOpenSynchronizationObject), TT_X(D3DKMTQueryAdapterInfo), TT_X(D3DKMTQueryResourceInfo),
+    TT_X(D3DKMTQueryResourceInfoFromNtHandle), TT_X(D3DKMTQueryStatistics), TT_X(D3DKMTQueryVideoMemoryInfo),
+    TT_X(D3DKMTReleaseKeyedMutex), TT_X(D3DKMTReleaseKeyedMutex2), TT_X(D3DKMTSetQueuedLimit),
+    TT_X(D3DKMTSetVidPnSourceOwner), TT_X(D3DKMTShareObjects), TT_X(D3DKMTSignalSynchronizationObjectFromCpu),
+    TT_X(D3DKMTWaitForSynchronizationObjectFromCpu), TT_X(D3DKMTWaitForVerticalBlankEvent),
     TT_X(D3DKMTWaitForVerticalBlankEvent2))
