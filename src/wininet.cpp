@@ -10,7 +10,13 @@
  * FTP and Gopher are not implemented. Cookies live for the process (not persisted).
  */
 #include "http.h"
+#include <algorithm>
 #include <atomic>
+#include <fcntl.h>
+#include <map>
+#include <sys/stat.h>
+#include <type_traits>
+#include <unistd.h>
 #include <unordered_map>
 
 #define INTERNET_CONNECTION_LAN        0x02
@@ -925,21 +931,897 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWOR
     *len = (DWORD)wl;
     return TRUE;
 }
-/* URL cache: Titania does not keep an IE disk cache (matching InternetSetFilePointer's no-cache semantics);
- * validate parameters as Windows does and report ERROR_FILE_NOT_FOUND for valid URLs. */
-static WINAPI BOOL tt_GetUrlCacheEntryInfoExW(const WCHAR *url, void *info, DWORD *cb, WCHAR *redir, DWORD *cb_redir, void *reserved, DWORD flags)
+/* ---- disk-backed URL cache (%LOCALAPPDATA%\Microsoft\Windows\INetCache) ---- */
+namespace {
+
+constexpr DWORD UC_NORMAL_ENTRY      = 0x00000001u;
+constexpr DWORD UC_COOKIE_ENTRY      = 0x00100000u;
+constexpr DWORD UC_URLHISTORY_ENTRY  = 0x00200000u;
+
+constexpr DWORD UC_FC_ATTRIBUTE      = 0x00000004u;
+constexpr DWORD UC_FC_HITRATE        = 0x00000010u;
+constexpr DWORD UC_FC_MODTIME        = 0x00000040u;
+constexpr DWORD UC_FC_EXPTIME        = 0x00000080u;
+constexpr DWORD UC_FC_ACCTIME        = 0x00000100u;
+constexpr DWORD UC_FC_SYNCTIME       = 0x00000200u;
+constexpr DWORD UC_FC_HEADERINFO     = 0x00000400u;
+constexpr DWORD UC_FC_EXEMPT_DELTA   = 0x00000800u;
+
+struct CacheFT {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+};
+static_assert(sizeof(CacheFT) == 8 && alignof(CacheFT) == 4, "CacheFT");
+
+template <class C> struct CacheEntryInfo {
+    DWORD dwStructSize;
+    C *lpszSourceUrlName;
+    C *lpszLocalFileName;
+    DWORD CacheEntryType;
+    DWORD dwUseCount;
+    DWORD dwHitRate;
+    DWORD dwSizeLow;
+    DWORD dwSizeHigh;
+    CacheFT LastModifiedTime;
+    CacheFT ExpireTime;
+    CacheFT LastAccessTime;
+    CacheFT LastSyncTime;
+    C *lpHeaderInfo;
+    DWORD dwHeaderInfoSize;
+    C *lpszFileExtension;
+    union {
+        DWORD dwReserved;
+        DWORD dwExemptDelta;
+    };
+};
+static_assert(sizeof(CacheEntryInfo<char>) == (TT_64 ? 112 : 80), "INTERNET_CACHE_ENTRY_INFOA");
+static_assert(sizeof(CacheEntryInfo<WCHAR>) == (TT_64 ? 112 : 80), "INTERNET_CACHE_ENTRY_INFOW");
+static_assert(offsetof(CacheEntryInfo<char>, LastModifiedTime) == (TT_64 ? 44 : 32), "LastModifiedTime");
+static_assert(offsetof(CacheEntryInfo<char>, lpHeaderInfo) == (TT_64 ? 80 : 64), "lpHeaderInfo");
+static_assert(offsetof(CacheEntryInfo<char>, lpszFileExtension) == (TT_64 ? 96 : 72), "lpszFileExtension");
+static_assert(offsetof(CacheEntryInfo<char>, dwReserved) == (TT_64 ? 104 : 76), "dwReserved");
+
+ULONGLONG ft_to_u64(CacheFT ft) { return ((ULONGLONG)ft.dwHighDateTime << 32) | (ULONGLONG)ft.dwLowDateTime; }
+CacheFT u64_to_ft(ULONGLONG v) { return { (DWORD)(v & 0xFFFFFFFFu), (DWORD)(v >> 32) }; }
+
+struct CacheEntry {
+    ULONGLONG id = 0;
+    ULONGLONG file_size = 0;
+    ULONGLONG last_modified = 0;
+    ULONGLONG expire_time = 0;
+    ULONGLONG last_access = 0;
+    ULONGLONG last_sync = 0;
+    std::string url;
+    std::string local_file_win;
+    std::string local_file_unix;
+    std::string ext;
+    std::string headers;
+    std::string original_url;
+    DWORD entry_type = UC_NORMAL_ENTRY;
+    DWORD hit_rate = 0;
+    DWORD exempt_delta = 0;
+    DWORD lock_count = 0;
+    bool owned_file = false;
+};
+
+struct CacheStream {
+    ULONGLONG entry_id = 0;
+    std::string url;
+    int fd = -1;
+};
+
+struct CacheEnum {
+    std::vector<std::string> urls;
+    size_t pos = 0;
+};
+
+pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+bool g_cache_loaded = false;
+std::string g_cache_dir_win;
+std::string g_cache_dir_unix;
+std::map<std::string, CacheEntry> *g_cache_entries = nullptr;
+std::vector<CacheEntry> *g_cache_retired = nullptr;
+std::unordered_map<uintptr_t, CacheStream *> *g_cache_streams = nullptr;
+std::unordered_map<uintptr_t, CacheEnum *> *g_cache_enums = nullptr;
+ULONGLONG g_cache_entry_seq = 1;
+uintptr_t g_cache_stream_next = 0x30000;
+uintptr_t g_cache_enum_next = 0x40000;
+DWORD g_cache_file_seq = 0;
+
+bool ensure_dir_p(const std::string &path)
 {
-    (void)info; (void)cb; (void)flags;
-    if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (path.empty()) return false;
+    std::string cur;
+    size_t i = 0;
+    if (path[0] == '/') { cur = "/"; i = 1; }
+    while (i <= path.size()) {
+        size_t sl = path.find('/', i);
+        size_t end = (sl == std::string::npos) ? path.size() : sl;
+        if (end > i) {
+            if (!cur.empty() && cur.back() != '/') cur += '/';
+            cur.append(path.data() + i, end - i);
+            struct stat st;
+            if (stat(cur.c_str(), &st) != 0) {
+                if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+            } else if (!S_ISDIR(st.st_mode)) {
+                return false;
+            }
+        }
+        if (sl == std::string::npos) break;
+        i = sl + 1;
+    }
+    return true;
+}
+
+std::string resolve_cache_dir_win()
+{
+    char *local = tt_env_get("LOCALAPPDATA");
+    std::string base;
+    if (local && *local) {
+        base = local;
+    } else {
+        const char *user = tt_user_name();
+        base = std::string("C:\\users\\") + ((user && *user) ? user : "Public") + "\\AppData\\Local";
+    }
+    free(local);
+    while (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+    return base + "\\Microsoft\\Windows\\INetCache";
+}
+
+bool is_inside_dir(const std::string &path, const std::string &dir)
+{
+    if (dir.empty() || path.size() <= dir.size()) return false;
+    if (path.compare(0, dir.size(), dir) != 0) return false;
+    return path[dir.size()] == '/';
+}
+
+uint64_t fnv1a_64(const std::string &s)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+std::string sanitize_token(const std::string &in, size_t max_len)
+{
+    std::string out;
+    out.reserve(std::min(in.size(), max_len));
+    for (unsigned char c : in) {
+        if (out.size() >= max_len) break;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+            out.push_back((char)c);
+    }
+    return out;
+}
+
+std::string extract_url_stem(const std::string &url)
+{
+    size_t q = url.find_first_of("?#");
+    std::string path = (q == std::string::npos) ? url : url.substr(0, q);
+    while (!path.empty() && (path.back() == '/' || path.back() == '\\')) path.pop_back();
+    size_t sl = path.find_last_of("/\\");
+    std::string base = (sl == std::string::npos) ? path : path.substr(sl + 1);
+    size_t dot = base.rfind('.');
+    if (dot != std::string::npos && dot > 0) base.resize(dot);
+    std::string clean = sanitize_token(base, 24);
+    if (clean.empty()) clean = "item";
+    return clean;
+}
+
+std::string sanitize_ext(const std::string &ext)
+{
+    size_t start = 0;
+    while (start < ext.size() && ext[start] == '.') start++;
+    return sanitize_token(ext.substr(start), 16);
+}
+
+std::string extract_ext_from_path(const std::string &path)
+{
+    size_t sl = path.find_last_of("/\\");
+    std::string base = (sl == std::string::npos) ? path : path.substr(sl + 1);
+    size_t dot = base.rfind('.');
+    if (dot == std::string::npos || dot + 1 >= base.size()) return {};
+    return sanitize_ext(base.substr(dot + 1));
+}
+
+bool write_all_fd(int fd, const void *buf, size_t n)
+{
+    const BYTE *p = (const BYTE *)buf;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        off += (size_t)w;
+    }
+    return true;
+}
+
+bool read_all_fd(int fd, std::vector<BYTE> &out)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size > 64 * 1024 * 1024) return false;
+    out.resize((size_t)st.st_size);
+    size_t off = 0;
+    while (off < out.size()) {
+        ssize_t r = read(fd, out.data() + off, out.size() - off);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    out.resize(off);
+    return true;
+}
+
+void append_u32(std::vector<BYTE> &b, uint32_t v)
+{
+    size_t pos = b.size();
+    b.resize(pos + 4);
+    memcpy(b.data() + pos, &v, 4);
+}
+void append_u64(std::vector<BYTE> &b, uint64_t v)
+{
+    size_t pos = b.size();
+    b.resize(pos + 8);
+    memcpy(b.data() + pos, &v, 8);
+}
+void append_str(std::vector<BYTE> &b, const std::string &s)
+{
+    append_u32(b, (uint32_t)s.size());
+    if (!s.empty()) {
+        size_t pos = b.size();
+        b.resize(pos + s.size());
+        memcpy(b.data() + pos, s.data(), s.size());
+    }
+}
+bool read_u32(const std::vector<BYTE> &b, size_t &off, uint32_t &v)
+{
+    if (off + 4 > b.size()) return false;
+    memcpy(&v, b.data() + off, 4);
+    off += 4;
+    return true;
+}
+bool read_u64(const std::vector<BYTE> &b, size_t &off, uint64_t &v)
+{
+    if (off + 8 > b.size()) return false;
+    memcpy(&v, b.data() + off, 8);
+    off += 8;
+    return true;
+}
+bool read_str(const std::vector<BYTE> &b, size_t &off, std::string &s)
+{
+    uint32_t n = 0;
+    if (!read_u32(b, off, n) || n > b.size() - off) return false;
+    if (n) s.assign((const char *)(b.data() + off), n);
+    else s.clear();
+    off += n;
+    return true;
+}
+
+void save_index_locked()
+{
+    if (g_cache_dir_unix.empty() || !g_cache_entries) return;
+    ensure_dir_p(g_cache_dir_unix);
+
+    std::vector<BYTE> buf;
+    buf.reserve(4096);
+    const char magic[4] = { 'T', 'T', 'I', 'C' };
+    buf.insert(buf.end(), magic, magic + 4);
+    append_u32(buf, 1u);
+    append_u32(buf, (uint32_t)g_cache_entries->size());
+    for (const auto &kv : *g_cache_entries) {
+        const CacheEntry &e = kv.second;
+        append_str(buf, e.url);
+        append_str(buf, e.local_file_win);
+        append_str(buf, e.ext);
+        append_str(buf, e.headers);
+        append_str(buf, e.original_url);
+        append_u32(buf, e.entry_type);
+        append_u32(buf, e.hit_rate);
+        append_u32(buf, e.exempt_delta);
+        append_u32(buf, e.owned_file ? 1u : 0u);
+        append_u64(buf, e.file_size);
+        append_u64(buf, e.last_modified);
+        append_u64(buf, e.expire_time);
+        append_u64(buf, e.last_access);
+        append_u64(buf, e.last_sync);
+    }
+
+    std::string idx = g_cache_dir_unix + "/index.dat";
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.tmp-%d-%u", idx.c_str(), (int)getpid(), ++g_cache_file_seq);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    bool ok = write_all_fd(fd, buf.data(), buf.size());
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, idx.c_str()) != 0) unlink(tmp);
+}
+
+void ensure_cache_init_locked()
+{
+    if (!g_cache_entries) g_cache_entries = new std::map<std::string, CacheEntry>();
+    if (!g_cache_retired) g_cache_retired = new std::vector<CacheEntry>();
+    if (!g_cache_streams) g_cache_streams = new std::unordered_map<uintptr_t, CacheStream *>();
+    if (!g_cache_enums) g_cache_enums = new std::unordered_map<uintptr_t, CacheEnum *>();
+
+    if (g_cache_loaded) return;
+    g_cache_loaded = true;
+
+    g_cache_dir_win = resolve_cache_dir_win();
+    char *u = tt_win_to_unix(g_cache_dir_win.c_str());
+    if (u) {
+        g_cache_dir_unix = u;
+        free(u);
+        while (g_cache_dir_unix.size() > 1 && g_cache_dir_unix.back() == '/') g_cache_dir_unix.pop_back();
+    }
+    if (g_cache_dir_unix.empty()) return;
+
+    std::string idx = g_cache_dir_unix + "/index.dat";
+    int fd = open(idx.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    std::vector<BYTE> raw;
+    bool ok = read_all_fd(fd, raw);
+    close(fd);
+    if (!ok || raw.size() < 12 || memcmp(raw.data(), "TTIC", 4) != 0) return;
+    size_t off = 4;
+    uint32_t ver = 0, count = 0;
+    if (!read_u32(raw, off, ver) || ver != 1u || !read_u32(raw, off, count)) return;
+    for (uint32_t i = 0; i < count; i++) {
+        CacheEntry e;
+        uint32_t owned = 0;
+        uint64_t fsz = 0, lm = 0, ex = 0, la = 0, ls = 0;
+        if (!read_str(raw, off, e.url) ||
+            !read_str(raw, off, e.local_file_win) ||
+            !read_str(raw, off, e.ext) ||
+            !read_str(raw, off, e.headers) ||
+            !read_str(raw, off, e.original_url) ||
+            !read_u32(raw, off, e.entry_type) ||
+            !read_u32(raw, off, e.hit_rate) ||
+            !read_u32(raw, off, e.exempt_delta) ||
+            !read_u32(raw, off, owned) ||
+            !read_u64(raw, off, fsz) ||
+            !read_u64(raw, off, lm) ||
+            !read_u64(raw, off, ex) ||
+            !read_u64(raw, off, la) ||
+            !read_u64(raw, off, ls))
+            break;
+        e.id = g_cache_entry_seq++;
+        e.file_size = fsz;
+        e.last_modified = lm;
+        e.expire_time = ex;
+        e.last_access = la;
+        e.last_sync = ls;
+        e.owned_file = (owned != 0);
+        if (!e.local_file_win.empty()) {
+            char *lu = tt_win_to_unix(e.local_file_win.c_str());
+            if (lu) { e.local_file_unix = lu; free(lu); }
+            struct stat st;
+            if (e.local_file_unix.empty() || stat(e.local_file_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            e.file_size = (ULONGLONG)st.st_size;
+        }
+        if (!e.url.empty()) (*g_cache_entries)[e.url] = std::move(e);
+    }
+}
+
+template <class C> std::vector<C> encode_str(const std::string &utf8)
+{
+    std::vector<C> out;
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(utf8);
+        out.assign(a.begin(), a.end());
+    } else {
+        out = utf8_to_w(utf8);
+    }
+    return out;
+}
+
+template <class C> size_t calc_entry_bytes(const CacheEntry &e,
+                                           std::vector<C> &v_url,
+                                           std::vector<C> &v_file,
+                                           std::vector<C> &v_hdr,
+                                           std::vector<C> &v_ext)
+{
+    v_url = encode_str<C>(e.url);
+    if (!e.local_file_win.empty()) v_file = encode_str<C>(e.local_file_win);
+    if (!e.headers.empty()) v_hdr = encode_str<C>(e.headers);
+    if (!e.ext.empty()) v_ext = encode_str<C>(e.ext);
+
+    size_t need = sizeof(CacheEntryInfo<C>);
+    need += (v_url.size() + 1) * sizeof(C);
+    if (!e.local_file_win.empty()) need += (v_file.size() + 1) * sizeof(C);
+    if (!e.headers.empty()) need += (v_hdr.size() + 1) * sizeof(C);
+    if (!e.ext.empty()) need += (v_ext.size() + 1) * sizeof(C);
+    return need;
+}
+
+template <class C> BOOL pack_entry_info(const CacheEntry &e, void *buf, DWORD *cb)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<C> v_url, v_file, v_hdr, v_ext;
+    size_t need = calc_entry_bytes<C>(e, v_url, v_file, v_hdr, v_ext);
+    if (!buf || *cb < need) {
+        *cb = (DWORD)need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    BYTE *base = (BYTE *)buf;
+    memset(base, 0, sizeof(CacheEntryInfo<C>));
+    auto *info = (CacheEntryInfo<C> *)base;
+    info->dwStructSize = (DWORD)sizeof(CacheEntryInfo<C>);
+    info->CacheEntryType = e.entry_type;
+    info->dwUseCount = e.lock_count;
+    info->dwHitRate = e.hit_rate;
+    info->dwSizeLow = (DWORD)(e.file_size & 0xFFFFFFFFu);
+    info->dwSizeHigh = (DWORD)(e.file_size >> 32);
+    info->LastModifiedTime = u64_to_ft(e.last_modified);
+    info->ExpireTime = u64_to_ft(e.expire_time);
+    info->LastAccessTime = u64_to_ft(e.last_access);
+    info->LastSyncTime = u64_to_ft(e.last_sync);
+    info->dwExemptDelta = e.exempt_delta;
+
+    size_t off = sizeof(CacheEntryInfo<C>);
+    auto put = [&](const std::vector<C> &v) -> C * {
+        C *dst = (C *)(base + off);
+        if (!v.empty()) memcpy(dst, v.data(), v.size() * sizeof(C));
+        dst[v.size()] = 0;
+        off += (v.size() + 1) * sizeof(C);
+        return dst;
+    };
+
+    info->lpszSourceUrlName = put(v_url);
+    if (!e.local_file_win.empty()) info->lpszLocalFileName = put(v_file);
+    if (!e.headers.empty()) {
+        info->lpHeaderInfo = put(v_hdr);
+        info->dwHeaderInfoSize = (DWORD)v_hdr.size();
+    }
+    if (!e.ext.empty()) info->lpszFileExtension = put(v_ext);
+
+    *cb = (DWORD)need;
+    return TRUE;
+}
+
+template <class C> BOOL cache_create_entry(const std::string &url, DWORD expected_size,
+                                           const std::string &ext_in, C *out_file, DWORD reserved)
+{
+    (void)expected_size;
+    if (url.empty() || !out_file || reserved != 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_dir_unix.empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+
+    std::string content_unix = g_cache_dir_unix + "/Content";
+    std::string content_win = g_cache_dir_win + "\\Content";
+    if (!ensure_dir_p(content_unix)) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+
+    std::string safe_ext = sanitize_ext(ext_in);
+    std::string stem = extract_url_stem(url);
+    uint64_t h = fnv1a_64(url);
+
+    /* Guarantee full Windows path fits within MAX_PATH (260 chars including NUL) */
+    size_t suffix_len = 1 + 8 + 1 + 8 + (safe_ext.empty() ? 0 : 1 + safe_ext.size());
+    size_t avail = (content_win.size() + 1 + suffix_len + 1 < MAX_PATH)
+                       ? (MAX_PATH - 1 - content_win.size() - 1 - suffix_len)
+                       : 0;
+    if (avail == 0) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+    if (stem.size() > avail) stem.resize(avail);
+
+    std::string win_path;
+    int fd = -1;
+    for (int tries = 0; tries < 64; tries++) {
+        DWORD seq = ++g_cache_file_seq;
+        char fname[128];
+        if (!safe_ext.empty())
+            snprintf(fname, sizeof fname, "%s_%08x_%x.%s", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), seq, safe_ext.c_str());
+        else
+            snprintf(fname, sizeof fname, "%s_%08x_%x", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), seq);
+        std::string u_path = content_unix + "/" + fname;
+        fd = open(u_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            close(fd);
+            win_path = content_win + "\\" + fname;
+            break;
+        }
+        if (errno != EEXIST) break;
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+
+    if (fd < 0 || win_path.empty()) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+
+    std::vector<C> enc = encode_str<C>(win_path);
+    if (enc.size() >= MAX_PATH) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!enc.empty()) memcpy(out_file, enc.data(), enc.size() * sizeof(C));
+    out_file[enc.size()] = 0;
+    return TRUE;
+}
+
+BOOL cache_commit_entry(const std::string &url, const std::string &local_file_win,
+                        CacheFT expire_ft, CacheFT mod_ft, DWORD entry_type,
+                        const std::string &headers, const std::string &ext_in,
+                        const std::string &orig_url)
+{
+    if (url.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+
+    std::string local_unix;
+    ULONGLONG fsz = 0;
+    if (!local_file_win.empty()) {
+        char *u = tt_win_to_unix(local_file_win.c_str());
+        if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        local_unix = u;
+        free(u);
+        struct stat st;
+        if (stat(local_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        fsz = (ULONGLONG)st.st_size;
+    }
+
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+
+    /* Retire or clean up any previous entry with the same URL */
+    auto it = g_cache_entries->find(url);
+    if (it != g_cache_entries->end()) {
+        CacheEntry old = std::move(it->second);
+        g_cache_entries->erase(it);
+        if (old.lock_count > 0) {
+            if (old.local_file_unix == local_unix) old.owned_file = false;
+            g_cache_retired->push_back(std::move(old));
+        } else if (old.owned_file && !old.local_file_unix.empty() && old.local_file_unix != local_unix) {
+            unlink(old.local_file_unix.c_str());
+        }
+    }
+
+    ULONGLONG now = tt_kuser_system_time();
+    CacheEntry e;
+    e.id = g_cache_entry_seq++;
+    e.url = url;
+    e.local_file_win = local_file_win;
+    e.local_file_unix = local_unix;
+    e.file_size = fsz;
+    e.entry_type = entry_type ? entry_type : UC_NORMAL_ENTRY;
+    e.hit_rate = 1;
+    e.last_modified = ft_to_u64(mod_ft);
+    e.expire_time = ft_to_u64(expire_ft);
+    e.last_access = now;
+    e.last_sync = now;
+    e.headers = headers;
+    e.ext = !ext_in.empty() ? sanitize_ext(ext_in) : extract_ext_from_path(local_file_win);
+    e.original_url = orig_url;
+    e.owned_file = !local_unix.empty() && is_inside_dir(local_unix, g_cache_dir_unix);
+
+    (*g_cache_entries)[url] = std::move(e);
+    save_index_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+
+template <class C> BOOL cache_get_info(const std::string &url, void *info, DWORD *cb)
+{
+    if (url.empty() || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_entries->find(url);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    BOOL ok = pack_entry_info<C>(it->second, info, cb);
+    pthread_mutex_unlock(&g_cache_mu);
+    return ok;
+}
+
+template <class C> BOOL cache_set_info(const std::string &url, const CacheEntryInfo<C> *info, DWORD fc)
+{
+    if (url.empty() || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_entries->find(url);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    CacheEntry &e = it->second;
+    if (fc & UC_FC_ATTRIBUTE) e.entry_type = info->CacheEntryType;
+    if (fc & UC_FC_HITRATE) e.hit_rate = info->dwHitRate;
+    if (fc & UC_FC_MODTIME) e.last_modified = ft_to_u64(info->LastModifiedTime);
+    if (fc & UC_FC_EXPTIME) e.expire_time = ft_to_u64(info->ExpireTime);
+    if (fc & UC_FC_ACCTIME) e.last_access = ft_to_u64(info->LastAccessTime);
+    if (fc & UC_FC_SYNCTIME) e.last_sync = ft_to_u64(info->LastSyncTime);
+    if (fc & UC_FC_EXEMPT_DELTA) e.exempt_delta = info->dwExemptDelta;
+    if (fc & UC_FC_HEADERINFO) {
+        if (!info->lpHeaderInfo) {
+            e.headers.clear();
+        } else if constexpr (std::is_same_v<C, char>) {
+            e.headers = info->dwHeaderInfoSize ? a8(info->lpHeaderInfo, (int)info->dwHeaderInfoSize) : a8(info->lpHeaderInfo);
+            while (!e.headers.empty() && e.headers.back() == '\0') e.headers.pop_back();
+        } else {
+            e.headers = info->dwHeaderInfoSize ? u8(info->lpHeaderInfo, (int)info->dwHeaderInfoSize) : u8(info->lpHeaderInfo);
+            while (!e.headers.empty() && e.headers.back() == '\0') e.headers.pop_back();
+        }
+    }
+    save_index_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+
+template <class C> BOOL cache_retrieve_file(const std::string &url, void *info, DWORD *cb, DWORD reserved)
+{
+    if (url.empty() || !cb || reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_entries->find(url);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    CacheEntry &e = it->second;
+    /* Check buffer size BEFORE mutating lock_count / hit_rate */
+    std::vector<C> v_url, v_file, v_hdr, v_ext;
+    size_t need = calc_entry_bytes<C>(e, v_url, v_file, v_hdr, v_ext);
+    if (!info || *cb < need) {
+        *cb = (DWORD)need;
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    e.lock_count++;
+    e.hit_rate++;
+    e.last_access = tt_kuser_system_time();
+    BOOL ok = pack_entry_info<C>(e, info, cb);
+    pthread_mutex_unlock(&g_cache_mu);
+    return ok;
+}
+
+BOOL cache_unlock_file(const std::string &url, DWORD reserved)
+{
+    if (url.empty() || reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+
+    auto it = g_cache_entries->find(url);
+    if (it != g_cache_entries->end() && it->second.lock_count > 0) {
+        it->second.lock_count--;
+        pthread_mutex_unlock(&g_cache_mu);
+        return TRUE;
+    }
+    for (auto rit = g_cache_retired->begin(); rit != g_cache_retired->end(); ++rit) {
+        if (rit->url == url && rit->lock_count > 0) {
+            rit->lock_count--;
+            if (rit->lock_count == 0) {
+                if (rit->owned_file && !rit->local_file_unix.empty())
+                    unlink(rit->local_file_unix.c_str());
+                g_cache_retired->erase(rit);
+            }
+            pthread_mutex_unlock(&g_cache_mu);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }
+
+template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *info, DWORD *cb,
+                                                BOOL random_read, DWORD reserved)
+{
+    (void)random_read;
+    if (url.empty() || !cb || reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_entries->find(url);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    CacheEntry &e = it->second;
+    std::vector<C> v_url, v_file, v_hdr, v_ext;
+    size_t need = calc_entry_bytes<C>(e, v_url, v_file, v_hdr, v_ext);
+    if (!info || *cb < need) {
+        *cb = (DWORD)need;
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return nullptr;
+    }
+    if (e.local_file_unix.empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    int fd = open(e.local_file_unix.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    e.lock_count++;
+    e.hit_rate++;
+    e.last_access = tt_kuser_system_time();
+    pack_entry_info<C>(e, info, cb);
+
+    auto *st = new CacheStream;
+    st->entry_id = e.id;
+    st->url = e.url;
+    st->fd = fd;
+    uintptr_t hid = ++g_cache_stream_next;
+    (*g_cache_streams)[hid] = st;
+    pthread_mutex_unlock(&g_cache_mu);
+    return (HANDLE)hid;
+}
+
+BOOL cache_delete_entry(const std::string &url)
+{
+    if (url.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_entries->find(url);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    CacheEntry e = std::move(it->second);
+    g_cache_entries->erase(it);
+    if (e.lock_count > 0) {
+        /* Mark delete-on-unlock: keep file on disk until last Retrieve/Stream lock releases */
+        g_cache_retired->push_back(std::move(e));
+    } else if (e.owned_file && !e.local_file_unix.empty()) {
+        unlink(e.local_file_unix.c_str());
+    }
+    save_index_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+
+bool match_search_pattern(const CacheEntry &e, const std::string &pat)
+{
+    if (pat.empty()) return true;
+    auto istarts = [](const std::string &s, const std::string &pre) {
+        if (s.size() < pre.size()) return false;
+        for (size_t i = 0; i < pre.size(); i++)
+            if (tolower((unsigned char)s[i]) != tolower((unsigned char)pre[i])) return false;
+        return true;
+    };
+    if (!strcasecmp(pat.c_str(), "cookie:"))
+        return (e.entry_type & UC_COOKIE_ENTRY) != 0 || istarts(e.url, "cookie:");
+    if (!strcasecmp(pat.c_str(), "visited:"))
+        return (e.entry_type & UC_URLHISTORY_ENTRY) != 0 || istarts(e.url, "visited:");
+    return istarts(e.url, pat);
+}
+
+template <class C> HANDLE cache_find_first(const std::string &pattern, void *info, DWORD *cb)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    std::vector<std::string> matched;
+    for (const auto &kv : *g_cache_entries) {
+        if (match_search_pattern(kv.second, pattern)) matched.push_back(kv.first);
+    }
+    if (matched.empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    auto it = g_cache_entries->find(matched[0]);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    if (!pack_entry_info<C>(it->second, info, cb)) {
+        pthread_mutex_unlock(&g_cache_mu);
+        return nullptr;
+    }
+    auto *en = new CacheEnum;
+    en->urls = std::move(matched);
+    en->pos = 1;
+    uintptr_t hid = ++g_cache_enum_next;
+    (*g_cache_enums)[hid] = en;
+    pthread_mutex_unlock(&g_cache_mu);
+    return (HANDLE)hid;
+}
+
+template <class C> BOOL cache_find_next(HANDLE h, void *info, DWORD *cb)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto eit = g_cache_enums->find((uintptr_t)h);
+    if (eit == g_cache_enums->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    CacheEnum *en = eit->second;
+    while (en->pos < en->urls.size()) {
+        auto it = g_cache_entries->find(en->urls[en->pos]);
+        if (it == g_cache_entries->end()) { en->pos++; continue; }
+        if (!pack_entry_info<C>(it->second, info, cb)) {
+            pthread_mutex_unlock(&g_cache_mu);
+            return FALSE;
+        }
+        en->pos++;
+        pthread_mutex_unlock(&g_cache_mu);
+        return TRUE;
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    tt_set_last_error(ERROR_NO_MORE_ITEMS);
+    return FALSE;
+}
+
+} // namespace
+
+static WINAPI BOOL tt_CreateUrlCacheEntryW(const WCHAR *url, DWORD expected_size, const WCHAR *ext, WCHAR *file_name, DWORD reserved)
+{
+    return cache_create_entry<WCHAR>(u8(url), expected_size, u8(ext), file_name, reserved);
+}
+static WINAPI BOOL tt_CreateUrlCacheEntryA(const char *url, DWORD expected_size, const char *ext, char *file_name, DWORD reserved)
+{
+    return cache_create_entry<char>(a8(url), expected_size, a8(ext), file_name, reserved);
+}
+static WINAPI BOOL tt_CommitUrlCacheEntryW(const WCHAR *url, const WCHAR *local_file,
+                                           CacheFT expire_ft, CacheFT mod_ft, DWORD entry_type,
+                                           const WCHAR *hdrs, DWORD hdr_chars,
+                                           const WCHAR *ext, const WCHAR *orig_url)
+{
+    std::string h;
+    if (hdrs) {
+        h = hdr_chars ? u8(hdrs, (int)hdr_chars) : u8(hdrs);
+        while (!h.empty() && h.back() == '\0') h.pop_back();
+    }
+    return cache_commit_entry(u8(url), u8(local_file), expire_ft, mod_ft, entry_type, h, u8(ext), u8(orig_url));
+}
+static WINAPI BOOL tt_CommitUrlCacheEntryA(const char *url, const char *local_file,
+                                           CacheFT expire_ft, CacheFT mod_ft, DWORD entry_type,
+                                           const BYTE *hdrs, DWORD hdr_bytes,
+                                           const char *ext, const char *orig_url)
+{
+    std::string h;
+    if (hdrs) {
+        h = hdr_bytes ? a8((const char *)hdrs, (int)hdr_bytes) : a8((const char *)hdrs);
+        while (!h.empty() && h.back() == '\0') h.pop_back();
+    }
+    return cache_commit_entry(a8(url), a8(local_file), expire_ft, mod_ft, entry_type, h, a8(ext), a8(orig_url));
+}
+static WINAPI BOOL tt_GetUrlCacheEntryInfoExW(const WCHAR *url, void *info, DWORD *cb, WCHAR *redir, DWORD *cb_redir, void *reserved, DWORD flags)
+{
+    (void)flags;
+    if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_get_info<WCHAR>(u8(url), info, cb);
+}
 static WINAPI BOOL tt_GetUrlCacheEntryInfoExA(const char *url, void *info, DWORD *cb, char *redir, DWORD *cb_redir, void *reserved, DWORD flags)
 {
-    (void)info; (void)cb; (void)flags;
+    (void)flags;
     if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
+    return cache_get_info<char>(a8(url), info, cb);
 }
 static WINAPI BOOL tt_GetUrlCacheEntryInfoW(const WCHAR *url, void *info, DWORD *cb)
 {
@@ -949,19 +1831,150 @@ static WINAPI BOOL tt_GetUrlCacheEntryInfoA(const char *url, void *info, DWORD *
 {
     return tt_GetUrlCacheEntryInfoExA(url, info, cb, nullptr, nullptr, nullptr, 0);
 }
+static WINAPI BOOL tt_SetUrlCacheEntryInfoW(const WCHAR *url, const CacheEntryInfo<WCHAR> *info, DWORD fc)
+{
+    return cache_set_info<WCHAR>(u8(url), info, fc);
+}
+static WINAPI BOOL tt_SetUrlCacheEntryInfoA(const char *url, const CacheEntryInfo<char> *info, DWORD fc)
+{
+    return cache_set_info<char>(a8(url), info, fc);
+}
+static WINAPI BOOL tt_RetrieveUrlCacheEntryFileW(const WCHAR *url, void *info, DWORD *cb, DWORD reserved)
+{
+    return cache_retrieve_file<WCHAR>(u8(url), info, cb, reserved);
+}
+static WINAPI BOOL tt_RetrieveUrlCacheEntryFileA(const char *url, void *info, DWORD *cb, DWORD reserved)
+{
+    return cache_retrieve_file<char>(a8(url), info, cb, reserved);
+}
+static WINAPI BOOL tt_UnlockUrlCacheEntryFileW(const WCHAR *url, DWORD reserved)
+{
+    return cache_unlock_file(u8(url), reserved);
+}
+static WINAPI BOOL tt_UnlockUrlCacheEntryFileA(const char *url, DWORD reserved)
+{
+    return cache_unlock_file(a8(url), reserved);
+}
+static WINAPI BOOL tt_UnlockUrlCacheEntryFile(const char *url, DWORD reserved)
+{
+    return tt_UnlockUrlCacheEntryFileA(url, reserved);
+}
+static WINAPI HANDLE tt_RetrieveUrlCacheEntryStreamW(const WCHAR *url, void *info, DWORD *cb, BOOL random_read, DWORD reserved)
+{
+    return cache_retrieve_stream<WCHAR>(u8(url), info, cb, random_read, reserved);
+}
+static WINAPI HANDLE tt_RetrieveUrlCacheEntryStreamA(const char *url, void *info, DWORD *cb, BOOL random_read, DWORD reserved)
+{
+    return cache_retrieve_stream<char>(a8(url), info, cb, random_read, reserved);
+}
+static WINAPI BOOL tt_ReadUrlCacheEntryStream(HANDLE h, DWORD loc, void *buf, DWORD *len, DWORD reserved)
+{
+    if (reserved != 0 || !len || (*len > 0 && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_streams->find((uintptr_t)h);
+    if (it == g_cache_streams->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    int fd = it->second->fd;
+    DWORD want = *len;
+    DWORD got = 0;
+    while (got < want) {
+        ssize_t r = pread(fd, (BYTE *)buf + got, want - got, (off_t)loc + (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            pthread_mutex_unlock(&g_cache_mu);
+            tt_set_last_error(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+        if (r == 0) break;
+        got += (DWORD)r;
+    }
+    *len = got;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_UnlockUrlCacheEntryStream(HANDLE h, DWORD reserved)
+{
+    if (reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_streams->find((uintptr_t)h);
+    if (it == g_cache_streams->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    CacheStream *st = it->second;
+    g_cache_streams->erase(it);
+    if (st->fd >= 0) close(st->fd);
+
+    bool found = false;
+    auto eit = g_cache_entries->find(st->url);
+    if (eit != g_cache_entries->end() && eit->second.id == st->entry_id && eit->second.lock_count > 0) {
+        eit->second.lock_count--;
+        found = true;
+    }
+    if (!found) {
+        for (auto rit = g_cache_retired->begin(); rit != g_cache_retired->end(); ++rit) {
+            if (rit->id == st->entry_id && rit->lock_count > 0) {
+                rit->lock_count--;
+                if (rit->lock_count == 0) {
+                    if (rit->owned_file && !rit->local_file_unix.empty())
+                        unlink(rit->local_file_unix.c_str());
+                    g_cache_retired->erase(rit);
+                }
+                break;
+            }
+        }
+    }
+    delete st;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
 static WINAPI BOOL tt_DeleteUrlCacheEntryW(const WCHAR *url)
 {
-    if (!url || !*url) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
+    return cache_delete_entry(u8(url));
 }
 static WINAPI BOOL tt_DeleteUrlCacheEntryA(const char *url)
 {
-    if (!url || !*url) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
+    return cache_delete_entry(a8(url));
 }
 static WINAPI BOOL tt_DeleteUrlCacheEntry(const char *url) { return tt_DeleteUrlCacheEntryA(url); }
+static WINAPI HANDLE tt_FindFirstUrlCacheEntryW(const WCHAR *pattern, void *info, DWORD *cb)
+{
+    return cache_find_first<WCHAR>(u8(pattern), info, cb);
+}
+static WINAPI HANDLE tt_FindFirstUrlCacheEntryA(const char *pattern, void *info, DWORD *cb)
+{
+    return cache_find_first<char>(a8(pattern), info, cb);
+}
+static WINAPI BOOL tt_FindNextUrlCacheEntryW(HANDLE h, void *info, DWORD *cb)
+{
+    return cache_find_next<WCHAR>(h, info, cb);
+}
+static WINAPI BOOL tt_FindNextUrlCacheEntryA(HANDLE h, void *info, DWORD *cb)
+{
+    return cache_find_next<char>(h, info, cb);
+}
+static WINAPI BOOL tt_FindCloseUrlCache(HANDLE h)
+{
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_enums->find((uintptr_t)h);
+    if (it == g_cache_enums->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    CacheEnum *en = it->second;
+    g_cache_enums->erase(it);
+    delete en;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
 
 TT_EXPORTS("wininet", wininet,
     TT_X(InternetGetConnectedState), TT_X(InternetGetConnectedStateExW), TT_X(InternetGetConnectedStateExA), TT_X(InternetAttemptConnect),
@@ -979,5 +1992,15 @@ TT_EXPORTS("wininet", wininet,
     TT_X(InternetGetLastResponseInfoW), TT_X(InternetGetLastResponseInfoA), TT_X(InternetErrorDlg),
     TT_X(InternetTimeFromSystemTimeA), TT_X(InternetTimeFromSystemTimeW), TT_X(InternetTimeToSystemTimeA), TT_X(InternetTimeToSystemTimeW),
     TT_X(InternetCanonicalizeUrlA), TT_X(InternetCanonicalizeUrlW),
+    TT_X(CreateUrlCacheEntryW), TT_X(CreateUrlCacheEntryA),
+    TT_X(CommitUrlCacheEntryW), TT_X(CommitUrlCacheEntryA),
     TT_X(GetUrlCacheEntryInfoExW), TT_X(GetUrlCacheEntryInfoExA), TT_X(GetUrlCacheEntryInfoW), TT_X(GetUrlCacheEntryInfoA),
-    TT_X(DeleteUrlCacheEntryW), TT_X(DeleteUrlCacheEntryA), TT_X(DeleteUrlCacheEntry))
+    TT_X(SetUrlCacheEntryInfoW), TT_X(SetUrlCacheEntryInfoA),
+    TT_X(RetrieveUrlCacheEntryFileW), TT_X(RetrieveUrlCacheEntryFileA),
+    TT_X(UnlockUrlCacheEntryFileW), TT_X(UnlockUrlCacheEntryFileA), TT_X(UnlockUrlCacheEntryFile),
+    TT_X(RetrieveUrlCacheEntryStreamW), TT_X(RetrieveUrlCacheEntryStreamA),
+    TT_X(ReadUrlCacheEntryStream), TT_X(UnlockUrlCacheEntryStream),
+    TT_X(DeleteUrlCacheEntryW), TT_X(DeleteUrlCacheEntryA), TT_X(DeleteUrlCacheEntry),
+    TT_X(FindFirstUrlCacheEntryW), TT_X(FindFirstUrlCacheEntryA),
+    TT_X(FindNextUrlCacheEntryW), TT_X(FindNextUrlCacheEntryA),
+    TT_X(FindCloseUrlCache))
