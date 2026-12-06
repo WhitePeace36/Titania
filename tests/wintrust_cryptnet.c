@@ -760,15 +760,32 @@ static void test_sip(const WCHAR *tmp_dir, const WCHAR *self_exe)
     memset(&si_cap, 0, sizeof si_cap); si_cap.cbSize = sizeof si_cap; si_cap.pgSubjectType = &custom_sip;
     memset(&caps, 0, sizeof caps); caps.cbSize = sizeof caps;
     CHECK(pGetCapsWt && pGetCapsWt(&si_cap, &caps) && caps.dwVersion == 2, "M4: CryptSIPGetCaps uncached + recursion guard");
-    /* Topic 368: self-referential SIP functions (resolved through builtin .text thunks) must not recurse */
+    /* Topic 368: self-referential SIP functions (resolved through builtin .text thunks and
+     * TITANIA_RELAY=1 trampolines) must unwrap to host ELF and never recurse */
     {
-        DWORD enc = 0, cb_msg = 0, cb_ind = 0;
+        DWORD enc = 0, cb_msg = 0, cb_ind = 0, idx2 = 0;
+        BYTE dummy_sig[4] = { 1, 2, 3, 4 };
+        SIP_INDIRECT_DATA dummy_ind;
+        memset(&dummy_ind, 0, sizeof dummy_ind);
+        dummy_ind.DigestAlgorithm.pszObjId = (LPSTR)"1.3.14.3.2.26";
+        dummy_ind.Digest.pbData = dummy_sig;
+        dummy_ind.Digest.cbData = sizeof dummy_sig;
         SetLastError(0);
         CHECK(!CryptSIPGetSignedDataMsg(&si_cap, &enc, 0, &cb_msg, NULL) && GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
               "Topic 368: CryptSIPGetSignedDataMsg thunk self-check");
         SetLastError(0);
+        CHECK(!CryptSIPPutSignedDataMsg(&si_cap, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx2, sizeof dummy_sig, dummy_sig) &&
+              GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
+              "Topic 368: CryptSIPPutSignedDataMsg thunk self-check");
+        SetLastError(0);
+        CHECK(!CryptSIPRemoveSignedDataMsg(&si_cap, 0) && GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
+              "Topic 368: CryptSIPRemoveSignedDataMsg thunk self-check");
+        SetLastError(0);
         CHECK(!CryptSIPCreateIndirectData(&si_cap, &cb_ind, NULL) && GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
               "Topic 368: CryptSIPCreateIndirectData thunk self-check");
+        SetLastError(0);
+        CHECK(!CryptSIPVerifyIndirectData(&si_cap, &dummy_ind) && GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
+              "Topic 368: CryptSIPVerifyIndirectData thunk self-check");
     }
     memset(&disp, 0, sizeof disp); disp.cbSize = sizeof disp;
     CHECK(CryptSIPLoad(&custom_sip, 0, &disp) && disp.pfGet && disp.pfCreate, "CryptSIPLoad custom provider");
