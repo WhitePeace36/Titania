@@ -11,11 +11,13 @@
 #include <pwd.h>
 #include <signal.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /* ------------------------------------------------------------------ secur32 */
@@ -276,9 +278,10 @@ static WINAPI BOOLEAN tt_TranslateNameA(const char *acct, int in_fmt, int out_fm
     size_t alen = 0;
     if (!tt_safe_strnlen(acct, 1, 1024, &alen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::string as(acct, alen);
+    tt::AU au(as.c_str());
     std::string res;
     DWORD err = 0;
-    if (!translate_name_impl(as, in_fmt, out_fmt, &res, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!translate_name_impl(au.c_str() ? au.c_str() : "", in_fmt, out_fmt, &res, &err)) { tt_set_last_error(err); return FALSE; }
     res = tt::UA(res.c_str()).c_str();
     ULONG need = (ULONG)res.size() + 1;
     if (!out || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -352,12 +355,15 @@ enum : ULONG {
     LSA_PKG_CLOUDAP   = 6,
 };
 
+constexpr size_t MAX_SESSION_HANDLES_ = 65536;
+
 struct LsaConn {
     bool trusted;
     std::string proc_name;
 };
 pthread_mutex_t lsa_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, LsaConn> lsa_handles;
+std::unordered_set<void *> lsa_return_bufs;
 uint32_t lsa_next_id = 1;
 
 struct LsaPolicyNotif { int cls; HANDLE evt; };
@@ -366,6 +372,7 @@ std::vector<LsaPolicyNotif> lsa_policy_notifs;
 HANDLE lsa_alloc_handle(bool trusted, const std::string &name)
 {
     tt::ScopedLock l(lsa_lock);
+    if (lsa_handles.size() >= MAX_SESSION_HANDLES_) return nullptr;
     uintptr_t h = 0;
     do {
         uint32_t id = lsa_next_id++;
@@ -381,14 +388,83 @@ bool lsa_valid_handle(HANDLE h)
     tt::ScopedLock l(lsa_lock);
     return lsa_handles.count((uintptr_t)h) != 0;
 }
-size_t align8(size_t v) { return (v + 7u) & ~(size_t)7u; }
+void *lsa_ret_alloc(size_t n)
+{
+    void *p = calloc(1, n ? n : 1);
+    if (p) {
+        tt::ScopedLock l(lsa_lock);
+        lsa_return_bufs.insert(p);
+    }
+    return p;
+}
+bool lsa_ret_free(void *p)
+{
+    if (!p) return true;
+    {
+        tt::ScopedLock l(lsa_lock);
+        auto it = lsa_return_bufs.find(p);
+        if (it == lsa_return_bufs.end()) return false;
+        lsa_return_bufs.erase(it);
+    }
+    free(p);
+    return true;
+}
+bool align8_checked(size_t v, size_t *out)
+{
+    size_t t = 0;
+    if (!tt::checked_add(v, (size_t)7u, &t)) return false;
+    *out = t & ~(size_t)7u;
+    return true;
+}
+bool getrandom_eintr(void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = getrandom(p + got, len - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+FILE *fopen_eintr(const char *path, const char *mode)
+{
+    for (;;) {
+        FILE *f = fopen(path, mode);
+        if (f || errno != EINTR) return f;
+    }
+}
+char *fgets_eintr(char *buf, int sz, FILE *f)
+{
+    for (;;) {
+        errno = 0;
+        char *r = fgets(buf, sz, f);
+        if (r) return r;
+        if (ferror(f) && errno == EINTR) { clearerr(f); continue; }
+        return nullptr;
+    }
+}
+dirent *readdir_eintr(DIR *d)
+{
+    for (;;) {
+        errno = 0;
+        dirent *e = readdir(d);
+        if (e || errno != EINTR) return e;
+    }
+}
 } // namespace
 
 static WINAPI LONG tt_LsaConnectUntrusted(HANDLE *h)
 {
     if (!h) return ST_INVALID_PARAMETER_;
     if (!tt_mem_writable(h, sizeof *h)) return ST_ACCESS_VIOLATION_;
-    *h = lsa_alloc_handle(false, "");
+    HANDLE nh = lsa_alloc_handle(false, "");
+    if (!nh) return ST_NO_MEMORY_;
+    *h = nh;
     return ST_SUCCESS_;
 }
 static WINAPI LONG tt_LsaRegisterLogonProcess(void *proc_name, HANDLE *h, ULONG *mode)
@@ -403,7 +479,9 @@ static WINAPI LONG tt_LsaRegisterLogonProcess(void *proc_name, HANDLE *h, ULONG 
     if (s.Length == 0 || s.Length > s.MaximumLength || !s.Buffer) return ST_INVALID_PARAMETER_;
     if (s.Length > 127) return ST_NAME_TOO_LONG_;
     if (!tt_mem_readable(s.Buffer, s.Length)) return ST_ACCESS_VIOLATION_;
-    *h = lsa_alloc_handle(true, std::string(s.Buffer, s.Length));
+    HANDLE nh = lsa_alloc_handle(true, std::string(s.Buffer, s.Length));
+    if (!nh) return ST_NO_MEMORY_;
+    *h = nh;
     *mode = 0;
     return ST_SUCCESS_;
 }
@@ -416,7 +494,7 @@ static WINAPI LONG tt_LsaDeregisterLogonProcess(HANDLE h)
     lsa_handles.erase(it);
     return ST_SUCCESS_;
 }
-static WINAPI LONG tt_LsaFreeReturnBuffer(void *p) { free(p); return ST_SUCCESS_; }
+static WINAPI LONG tt_LsaFreeReturnBuffer(void *p) { return lsa_ret_free(p) ? ST_SUCCESS_ : ST_INVALID_PARAMETER_; }
 
 static WINAPI LONG tt_LsaLookupAuthenticationPackage(HANDLE h, void *pkg_name, ULONG *pkg_id)
 {
@@ -427,10 +505,12 @@ static WINAPI LONG tt_LsaLookupAuthenticationPackage(HANDLE h, void *pkg_name, U
     LsaAnsiString s = {};
     memcpy(&s, pkg_name, sizeof s);
     if (s.Length > s.MaximumLength) return ST_INVALID_PARAMETER_;
+    if (s.Length > 127) return ST_NAME_TOO_LONG_;
     if (s.Length == 0 || !s.Buffer) return ST_NO_SUCH_PACKAGE_;
     if (!tt_mem_readable(s.Buffer, s.Length)) return ST_ACCESS_VIOLATION_;
     std::string name(s.Buffer, s.Length);
     while (!name.empty() && name.back() == '\0') name.pop_back();
+    if (name.empty() || name.find('\0') != std::string::npos) return ST_NO_SUCH_PACKAGE_;
     ULONG id = 0;
     if (!strcasecmp(name.c_str(), "Negotiate")) id = LSA_PKG_NEGOTIATE;
     else if (!strcasecmp(name.c_str(), "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0") || !strcasecmp(name.c_str(), "NTLM")) id = LSA_PKG_MSV1_0;
@@ -462,11 +542,15 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
 
     if (pkg == LSA_PKG_NEGOTIATE) {
         if (msg_type == 0 /* NegEnumPackagePrefixes */) {
-            struct { ULONG MessageType, Offset, PrefixCount; } *resp =
-                (decltype(resp))calloc(1, sizeof *resp);
+            struct NegPkgPrefixesResp { ULONG MessageType, PrefixCount, Offset, Pad; };
+            static_assert(sizeof(NegPkgPrefixesResp) == 16, "NEGOTIATE_PACKAGE_PREFIXES ABI size");
+            NegPkgPrefixesResp *resp = (NegPkgPrefixesResp *)lsa_ret_alloc(sizeof *resp);
             if (!resp) return ST_NO_MEMORY_;
             resp->MessageType = 0;
-            if (ret_buf) *ret_buf = resp; else free(resp);
+            resp->PrefixCount = 0;
+            resp->Offset = 0;
+            resp->Pad = 0;
+            if (ret_buf) *ret_buf = resp; else lsa_ret_free(resp);
             if (ret_len) *ret_len = sizeof *resp;
             return ST_SUCCESS_;
         }
@@ -476,13 +560,13 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             size_t wbytes = (tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR);
             struct NegCallerResp { ULONG MessageType; WCHAR *CallerName; };
             size_t total = sizeof(NegCallerResp) + wbytes;
-            BYTE *blk = (BYTE *)calloc(1, total);
+            BYTE *blk = (BYTE *)lsa_ret_alloc(total);
             if (!blk) return ST_NO_MEMORY_;
             NegCallerResp *r = (NegCallerResp *)blk;
             r->MessageType = 1;
             r->CallerName = (WCHAR *)(blk + sizeof(NegCallerResp));
             memcpy(r->CallerName, w.c_str(), wbytes);
-            if (ret_buf) *ret_buf = blk; else free(blk);
+            if (ret_buf) *ret_buf = blk; else lsa_ret_free(blk);
             if (ret_len) *ret_len = (ULONG)total;
             return ST_SUCCESS_;
         }
@@ -493,21 +577,21 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
     if (pkg == LSA_PKG_MSV1_0) {
         if (msg_type == 0 /* MsV1_0Lm20ChallengeRequest */) {
             struct MsvChalResp { ULONG MessageType; BYTE ChallengeToClient[8]; };
-            MsvChalResp *r = (MsvChalResp *)calloc(1, sizeof *r);
+            MsvChalResp *r = (MsvChalResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
             r->MessageType = 0;
-            if (getrandom(r->ChallengeToClient, sizeof r->ChallengeToClient, 0) != (ssize_t)sizeof r->ChallengeToClient) {
-                uint64_t fb = (uint64_t)session_now_filetime() ^ ((uint64_t)getpid() << 32);
-                memcpy(r->ChallengeToClient, &fb, sizeof r->ChallengeToClient);
+            if (!getrandom_eintr(r->ChallengeToClient, sizeof r->ChallengeToClient)) {
+                lsa_ret_free(r);
+                return ST_NO_MEMORY_;
             }
-            if (ret_buf) *ret_buf = r; else free(r);
+            if (ret_buf) *ret_buf = r; else lsa_ret_free(r);
             if (ret_len) *ret_len = sizeof *r;
             return ST_SUCCESS_;
         }
         if (msg_type == 2 /* MsV1_0EnumerateUsers */) {
             struct MsvEnumResp { ULONG MessageType, NumberOfLoggedOnUsers; LsaLuid *LogonIds; ULONG *EnumHandles; };
             size_t total = sizeof(MsvEnumResp) + sizeof(LsaLuid) + sizeof(ULONG);
-            BYTE *blk = (BYTE *)calloc(1, total);
+            BYTE *blk = (BYTE *)lsa_ret_alloc(total);
             if (!blk) return ST_NO_MEMORY_;
             MsvEnumResp *r = (MsvEnumResp *)blk;
             r->MessageType = 2;
@@ -516,7 +600,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             r->EnumHandles = (ULONG *)(r->LogonIds + 1);
             r->LogonIds[0] = { CURRENT_LOGON_LUID_LO, 0 };
             r->EnumHandles[0] = 0;
-            if (ret_buf) *ret_buf = blk; else free(blk);
+            if (ret_buf) *ret_buf = blk; else lsa_ret_free(blk);
             if (ret_len) *ret_len = (ULONG)total;
             return ST_SUCCESS_;
         }
@@ -541,12 +625,13 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             SessionSid sid = current_user_sid();
             tt::U16 wu(user_name().c_str()), wd(computer_name().c_str());
             size_t ulen = tt_wcslen(wu.c_str()), dlen = tt_wcslen(wd.c_str());
-            size_t off_sid = align8(sizeof(MsvUserInfoResp));
-            size_t off_u   = align8(off_sid + sid.len);
+            size_t off_sid = 0, off_u = 0;
+            if (!align8_checked(sizeof(MsvUserInfoResp), &off_sid) || !align8_checked(off_sid + sid.len, &off_u))
+                return ST_NO_MEMORY_;
             size_t off_d   = off_u + (ulen + 1) * sizeof(WCHAR);
             size_t off_s   = off_d + (dlen + 1) * sizeof(WCHAR);
             size_t total   = off_s + (dlen + 1) * sizeof(WCHAR);
-            BYTE *blk = (BYTE *)calloc(1, total);
+            BYTE *blk = (BYTE *)lsa_ret_alloc(total);
             if (!blk) return ST_NO_MEMORY_;
             MsvUserInfoResp *r = (MsvUserInfoResp *)blk;
             r->MessageType = 3;
@@ -559,7 +644,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             r->LogonServer = { (USHORT)(dlen * 2), (USHORT)((dlen + 1) * 2), (WCHAR *)(blk + off_s) };
             memcpy(r->LogonServer.Buffer, wd.c_str(), (dlen + 1) * sizeof(WCHAR));
             r->LogonType = 2 /* Interactive */;
-            if (ret_buf) *ret_buf = blk; else free(blk);
+            if (ret_buf) *ret_buf = blk; else lsa_ret_free(blk);
             if (ret_len) *ret_len = (ULONG)total;
             return ST_SUCCESS_;
         }
@@ -573,11 +658,11 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             msg_type == 14 /* KerbQueryTicketCacheExMessage */ ||
             msg_type == 21 /* KerbQueryTicketCacheEx2Message */) {
             struct KerbTktCacheResp { ULONG MessageType, CountOfTickets; };
-            KerbTktCacheResp *r = (KerbTktCacheResp *)calloc(1, sizeof *r);
+            KerbTktCacheResp *r = (KerbTktCacheResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
             r->MessageType = msg_type;
             r->CountOfTickets = 0;
-            if (ret_buf) *ret_buf = r; else free(r);
+            if (ret_buf) *ret_buf = r; else lsa_ret_free(r);
             if (ret_len) *ret_len = sizeof *r;
             return ST_SUCCESS_;
         }
@@ -588,10 +673,10 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
         }
         if (msg_type == 26 /* KerbQueryBindingCacheMessage */) {
             struct KerbBindCacheResp { ULONG MessageType, CountOfEntries; void *Entries; };
-            KerbBindCacheResp *r = (KerbBindCacheResp *)calloc(1, sizeof *r);
+            KerbBindCacheResp *r = (KerbBindCacheResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
             r->MessageType = msg_type;
-            if (ret_buf) *ret_buf = r; else free(r);
+            if (ret_buf) *ret_buf = r; else lsa_ret_free(r);
             if (ret_len) *ret_len = sizeof *r;
             return ST_SUCCESS_;
         }
@@ -609,7 +694,7 @@ static WINAPI LONG tt_LsaEnumerateLogonSessions(ULONG *count, LsaLuid **list)
     if (!count || !list) return ST_INVALID_PARAMETER_;
     if (!tt_mem_writable(count, sizeof *count) || !tt_mem_writable(list, sizeof *list))
         return ST_ACCESS_VIOLATION_;
-    LsaLuid *arr = (LsaLuid *)malloc(sizeof(LsaLuid));
+    LsaLuid *arr = (LsaLuid *)lsa_ret_alloc(sizeof(LsaLuid));
     if (!arr) return ST_NO_MEMORY_;
     arr[0] = { CURRENT_LOGON_LUID_LO, 0 };
     *count = 1;
@@ -638,15 +723,16 @@ static WINAPI LONG tt_LsaGetLogonSessionData(const LsaLuid *luid, SecLogonSessio
 
     tt::U16 wu(uname.c_str()), wd(dom.c_str()), wp(pkg.c_str()), ws(srv.c_str());
     size_t lu = tt_wcslen(wu.c_str()), ld = tt_wcslen(wd.c_str()), lp = tt_wcslen(wp.c_str()), ls = tt_wcslen(ws.c_str());
-    size_t off_sid = align8(sizeof(SecLogonSessionData));
-    size_t off_u   = align8(off_sid + sid.len);
+    size_t off_sid = 0, off_u = 0;
+    if (!align8_checked(sizeof(SecLogonSessionData), &off_sid) || !align8_checked(off_sid + sid.len, &off_u))
+        return ST_NO_MEMORY_;
     size_t off_d   = off_u + (lu + 1) * sizeof(WCHAR);
     size_t off_p   = off_d + (ld + 1) * sizeof(WCHAR);
     size_t off_s   = off_p + (lp + 1) * sizeof(WCHAR);
     size_t off_e   = off_s + (ls + 1) * sizeof(WCHAR);
     size_t total   = off_e + sizeof(WCHAR);   /* shared empty NUL WCHAR for optional strings */
 
-    BYTE *blk = (BYTE *)calloc(1, total);
+    BYTE *blk = (BYTE *)lsa_ret_alloc(total);
     if (!blk) return ST_NO_MEMORY_;
     SecLogonSessionData *d = (SecLogonSessionData *)blk;
     auto set_u16 = [&](LsaUnicodeString &dst, size_t off, const WCHAR *src, size_t n) {
@@ -710,8 +796,14 @@ static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
     if (!obj) return ST_INVALID_HANDLE_;
     if (obj->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH_;
     tt::ScopedLock l(lsa_lock);
+    /* Prune stale entries whose event handles were closed without unregistering */
+    for (size_t i = lsa_policy_notifs.size(); i-- > 0;) {
+        tt::Ref cur = tt::handle(lsa_policy_notifs[i].evt);
+        if (!cur || cur->type != TT_OBJ_EVENT) lsa_policy_notifs.erase(lsa_policy_notifs.begin() + (long)i);
+    }
     for (const auto &e : lsa_policy_notifs)
         if (e.cls == cls && e.evt == evt) return ST_SUCCESS_;
+    if (lsa_policy_notifs.size() >= MAX_SESSION_HANDLES_) return ST_NO_MEMORY_;
     lsa_policy_notifs.push_back({ cls, evt });
     return ST_SUCCESS_;
 }
@@ -720,7 +812,14 @@ static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
     if (cls < 1 || cls >= 9 /* PolicyNotifyMax */) return ST_INVALID_PARAMETER_;
     if (!evt) return ST_INVALID_HANDLE_;
     tt::Ref obj = tt::handle(evt);
-    if (!obj) return ST_INVALID_HANDLE_;
+    if (!obj) {
+        /* Evict any stale entry matching the closed handle before returning STATUS_INVALID_HANDLE */
+        tt::ScopedLock l(lsa_lock);
+        for (size_t i = lsa_policy_notifs.size(); i-- > 0;)
+            if (lsa_policy_notifs[i].cls == cls && lsa_policy_notifs[i].evt == evt)
+                lsa_policy_notifs.erase(lsa_policy_notifs.begin() + (long)i);
+        return ST_INVALID_HANDLE_;
+    }
     if (obj->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH_;
     tt::ScopedLock l(lsa_lock);
     for (size_t i = 0; i < lsa_policy_notifs.size(); i++) {
@@ -904,8 +1003,33 @@ constexpr DWORD ERR_RPC_SERVER_UNAVAILABLE_   = 1722;
 pthread_mutex_t wts_srv_lock = PTHREAD_MUTEX_INITIALIZER;
 struct WtsServer { std::string name; bool is_ex; };
 std::unordered_map<uintptr_t, WtsServer> wts_srv_handles;
+enum class WtsAllocKind : uint8_t { Generic, ProcessInfoLevel0, ProcessInfoLevel1, SessionInfoLevel1 };
+std::unordered_map<void *, WtsAllocKind> wts_allocs;
 uint32_t wts_srv_next_id = 1;
 bool wts_child_sessions_enabled = false;
+
+void *wts_alloc(size_t n, WtsAllocKind kind = WtsAllocKind::Generic)
+{
+    void *p = calloc(1, n ? n : 1);
+    if (p) {
+        tt::ScopedLock l(wts_srv_lock);
+        wts_allocs[p] = kind;
+    }
+    return p;
+}
+bool wts_free_tracked(void *p, bool check_kind, WtsAllocKind want_kind)
+{
+    if (!p) return true;
+    {
+        tt::ScopedLock l(wts_srv_lock);
+        auto it = wts_allocs.find(p);
+        if (it == wts_allocs.end()) return false;
+        if (check_kind && it->second != want_kind) return false;
+        wts_allocs.erase(it);
+    }
+    free(p);
+    return true;
+}
 
 struct WtsUserCfg {
     DWORD InheritInitialProgram = 1;
@@ -950,6 +1074,10 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
         return nullptr;
     }
     tt::ScopedLock l(wts_srv_lock);
+    if (wts_srv_handles.size() >= MAX_SESSION_HANDLES_) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     uintptr_t h = 0;
     do {
         uint32_t id = wts_srv_next_id++;
@@ -1009,7 +1137,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             }
         }
     }
-    while (dirent *e = readdir(d)) {
+    while (dirent *e = readdir_eintr(d)) {
         const char *p = e->d_name;
         if (*p < '0' || *p > '9') continue;
         char *end = nullptr;
@@ -1019,7 +1147,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
 
         char path[64];
         snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
-        FILE *f = fopen(path, "r");
+        FILE *f = fopen_eintr(path, "r");
         if (!f) continue;
 
         ProcEntry pe;
@@ -1027,7 +1155,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         uid_t uid = (uid_t)-1;
         unsigned long long vmrss = 0, vmhwm = 0, vmsize = 0, vmpeak = 0, vmswap = 0, vmdata = 0;
         char line[512];
-        while (fgets(line, sizeof line, f)) {
+        while (fgets_eintr(line, sizeof line, f)) {
             if (!strncmp(line, "Name:\t", 6)) {
                 size_t l = strlen(line + 6);
                 while (l > 0 && (line[6 + l - 1] == '\n' || line[6 + l - 1] == '\r')) l--;
@@ -1075,16 +1203,17 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             pe.peak_pagefile = clamp_kb_to_bytes_dw(vmpeak >= pf ? vmpeak : pf);
 
             snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
-            if (FILE *sf = fopen(path, "r")) {
+            if (FILE *sf = fopen_eintr(path, "r")) {
                 char sb[1024];
-                if (fgets(sb, sizeof sb, sf)) {
+                if (fgets_eintr(sb, sizeof sb, sf)) {
                     char *rp = strrchr(sb, ')');
                     if (rp && rp[1] == ' ') {
                         unsigned long long ut = 0, st = 0;
                         /* fields after ') ': state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9) minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15) */
                         if (sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2) {
-                            pe.user_time = (int64_t)(ut * 10000000ull / (unsigned long long)clk);
-                            pe.kernel_time = (int64_t)(st * 10000000ull / (unsigned long long)clk);
+                            unsigned long long uclk = (unsigned long long)clk;
+                            pe.user_time = (int64_t)((ut / uclk) * 10000000ull + (ut % uclk) * 10000000ull / uclk);
+                            pe.kernel_time = (int64_t)((st / uclk) * 10000000ull + (st % uclk) * 10000000ull / uclk);
                         }
                     }
                 }
@@ -1093,7 +1222,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             snprintf(path, sizeof path, "/proc/%u/fd", (unsigned)pid);
             if (DIR *fd = opendir(path)) {
                 DWORD hc = 0;
-                while (dirent *fe = readdir(fd)) {
+                while (dirent *fe = readdir_eintr(fd)) {
                     if (fe->d_name[0] != '.') hc++;
                 }
                 closedir(fd);
@@ -1179,12 +1308,15 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
     names.reserve(procs.size());
     size_t elem_sz = EX ? sizeof(WtsProcInfo1<C>) : sizeof(WtsProcInfo0<C>);
     size_t total = 0;
-    if (!tt::checked_mul(procs.size(), elem_sz, &total)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    total = align8(total);
+    if (!tt::checked_mul(procs.size(), elem_sz, &total) || !align8_checked(total, &total)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
     size_t sid_base = total;
     for (const auto &pr : procs) {
-        size_t s = align8(pr.sid.len);
-        if (!tt::checked_add(total, s, &total)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t s = 0;
+        if (!align8_checked(pr.sid.len, &s) || !tt::checked_add(total, s, &total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
     }
     size_t str_base = total;
     for (const auto &pr : procs) {
@@ -1196,7 +1328,7 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
         }
     }
 
-    BYTE *blk = (BYTE *)calloc(1, total);
+    BYTE *blk = (BYTE *)wts_alloc(total, EX ? WtsAllocKind::ProcessInfoLevel1 : WtsAllocKind::ProcessInfoLevel0);
     if (!blk) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t sid_off = sid_base;
     size_t str_off = str_base;
@@ -1204,7 +1336,9 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
         const auto &pr = procs[i];
         void *psid = blk + sid_off;
         memcpy(psid, pr.sid.b, pr.sid.len);
-        sid_off += align8(pr.sid.len);
+        size_t sa = 0;
+        align8_checked(pr.sid.len, &sa);
+        sid_off += sa;
 
         C *pname = (C *)(blk + str_off);
         size_t nb = names[i].size() * sizeof(C);
@@ -1290,12 +1424,19 @@ static WINAPI BOOL tt_WTSUnRegisterSessionNotificationEx(HANDLE srv, HWND h)
     return tt_WTSUnRegisterSessionNotification(h);
 }
 static WINAPI DWORD tt_WTSGetActiveConsoleSessionId(void) { return 1; }
-static WINAPI void tt_WTSFreeMemory(void *p) { free(p); }
+static WINAPI void tt_WTSFreeMemory(void *p) { (void)wts_free_tracked(p, false, WtsAllocKind::Generic); }
 static WINAPI BOOL tt_WTSFreeMemoryExW(DWORD cls, void *p, ULONG count)
 {
     (void)count;
-    if (cls > 2 /* WTSTypeSessionInfoLevel1 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    free(p);
+    WtsAllocKind want = WtsAllocKind::Generic;
+    switch (cls) {
+    case 0: want = WtsAllocKind::ProcessInfoLevel0; break;
+    case 1: want = WtsAllocKind::ProcessInfoLevel1; break;
+    case 2: want = WtsAllocKind::SessionInfoLevel1; break;
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (!p) return TRUE;
+    if (!wts_free_tracked(p, true, want)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WTSFreeMemoryExA(DWORD cls, void *p, ULONG count) { return tt_WTSFreeMemoryExW(cls, p, count); }
@@ -1308,34 +1449,35 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (session != 1 && session != 0xFFFFFFFFu) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
+    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
+    bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
     auto str = [&](const std::string &s) -> BOOL {
         tt::U16 w(s.c_str()); size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
-        *out = (WCHAR *)malloc(n);
+        *out = (WCHAR *)wts_alloc(n);
         if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(*out, w.c_str(), n); *bytes = (DWORD)n; return TRUE;
     };
     auto num = [&](DWORD v, DWORD sz) -> BOOL {
-        *out = (WCHAR *)calloc(1, 8);
+        *out = (WCHAR *)wts_alloc(8);
         if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(*out, &v, sz); *bytes = sz; return TRUE;
     };
     switch (cls) {
-    case 0: return str("");                 /* WTSInitialProgram */
-    case 1: return str("Console");          /* WTSApplicationName (legacy compat) */
-    case 2: return str("");                 /* WTSWorkingDirectory */
-    case 4: return num(1, 4);               /* WTSSessionId */
-    case 5: return str(user_name());        /* WTSUserName */
-    case 6: return str("Console");          /* WTSWinStationName */
-    case 7: return str(computer_name());    /* WTSDomainName */
-    case 8: return num(0, 4);               /* WTSConnectState: WTSActive */
-    case 9: return num(0, 4);               /* WTSClientBuildNumber */
-    case 10: return str("");                /* WTSClientName */
-    case 11: return str("");                /* WTSClientDirectory */
-    case 12: return num(0, 2);              /* WTSClientProductId */
-    case 13: return num(0, 4);              /* WTSClientHardwareId */
-    case 16: return num(0, 2);              /* WTSClientProtocolType: console */
-    case 29: return num(0, 1);              /* WTSIsRemoteSession: FALSE */
+    case 0: return str("");                                         /* WTSInitialProgram */
+    case 1: return str(is_sess0 ? "Services" : "Console");          /* WTSApplicationName (legacy compat) */
+    case 2: return str("");                                         /* WTSWorkingDirectory */
+    case 4: return num(is_sess0 ? 0u : 1u, 4);                      /* WTSSessionId */
+    case 5: return str(is_sess0 ? "" : user_name());                /* WTSUserName */
+    case 6: return str(is_sess0 ? "Services" : "Console");          /* WTSWinStationName */
+    case 7: return str(is_sess0 ? "" : computer_name());            /* WTSDomainName */
+    case 8: return num(is_sess0 ? 4u : 0u, 4);                      /* WTSConnectState: WTSDisconnected / WTSActive */
+    case 9: return num(0, 4);                                       /* WTSClientBuildNumber */
+    case 10: return str("");                                        /* WTSClientName */
+    case 11: return str("");                                        /* WTSClientDirectory */
+    case 12: return num(0, 2);                                      /* WTSClientProductId */
+    case 13: return num(0, 4);                                      /* WTSClientHardwareId */
+    case 16: return num(0, 2);                                      /* WTSClientProtocolType: console */
+    case 29: return num(0, 1);                                      /* WTSIsRemoteSession: FALSE */
     }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -1351,9 +1493,10 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
     if (cls == 4 || cls == 8 || cls == 9 || cls == 12 || cls == 13 || cls == 16 || cls == 29) {
         *out = (char *)w; *bytes = n; return TRUE;
     }
-    tt::A8 s(w); free(w);
+    tt::A8 s(w);
+    tt_WTSFreeMemory(w);
     size_t l = strlen(s.c_str()) + 1;
-    *out = (char *)malloc(l);
+    *out = (char *)wts_alloc(l);
     if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(*out, s.c_str(), l); *bytes = (DWORD)l;
     return TRUE;
@@ -1448,7 +1591,7 @@ template <class C> static BOOL enum_sessions(HANDLE srv, DWORD reserved, DWORD v
     struct Info { DWORD id; C *name; DWORD state; };
     static const char *const names[2] = { "Services", "Console" };
     size_t sz = 2 * sizeof(Info) + (9 + 8) * sizeof(C);
-    Info *v = (Info *)calloc(1, sz);
+    Info *v = (Info *)wts_alloc(sz, WtsAllocKind::Generic);
     if (!v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     C *str = (C *)(v + 2);
     for (int i = 0; i < 2; i++) {
@@ -1474,7 +1617,7 @@ template <class C> static BOOL enum_sessions_ex(HANDLE srv, DWORD *level, DWORD 
     auto su = wts_encode_str<C>(user_name());
     auto sd = wts_encode_str<C>(computer_name());
     size_t sz = 2 * sizeof(WtsSessInfo1<C>) + (s0.size() + s1.size() + su.size() + sd.size()) * sizeof(C);
-    BYTE *blk = (BYTE *)calloc(1, sz);
+    BYTE *blk = (BYTE *)wts_alloc(sz, WtsAllocKind::SessionInfoLevel1);
     if (!blk) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     WtsSessInfo1<C> *v = (WtsSessInfo1<C> *)blk;
     C *p = (C *)(v + 2);
@@ -1534,7 +1677,7 @@ template <class C> static BOOL enum_servers_impl(const C *domain, DWORD reserved
     struct SrvInfo { C *pServerName; };
     auto sn = wts_encode_str<C>(computer_name());
     size_t sz = sizeof(SrvInfo) + sn.size() * sizeof(C);
-    BYTE *blk = (BYTE *)calloc(1, sz);
+    BYTE *blk = (BYTE *)wts_alloc(sz, WtsAllocKind::Generic);
     if (!blk) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     SrvInfo *si = (SrvInfo *)blk;
     C *p = (C *)(si + 1);
@@ -1547,6 +1690,35 @@ template <class C> static BOOL enum_servers_impl(const C *domain, DWORD reserved
 static WINAPI BOOL tt_WTSEnumerateServersW(const WCHAR *domain, DWORD reserved, DWORD version, void **out, DWORD *count) { return enum_servers_impl<WCHAR>(domain, reserved, version, out, count); }
 static WINAPI BOOL tt_WTSEnumerateServersA(const char *domain, DWORD reserved, DWORD version, void **out, DWORD *count) { return enum_servers_impl<char>(domain, reserved, version, out, count); }
 
+static bool wts_pid_is_titania_managed(DWORD pid)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
+    FILE *f = fopen_eintr(path, "r");
+    if (!f) return false;
+    uid_t uid = (uid_t)-1;
+    pid_t ppid = -1;
+    char line[256];
+    while (fgets_eintr(line, sizeof line, f)) {
+        if (!strncmp(line, "Uid:\t", 5)) {
+            unsigned u = 0;
+            if (sscanf(line + 5, "%u", &u) == 1) uid = (uid_t)u;
+        } else if (!strncmp(line, "PPid:\t", 6)) {
+            int p = -1;
+            if (sscanf(line + 6, "%d", &p) == 1) ppid = (pid_t)p;
+        }
+    }
+    fclose(f);
+    if (uid != getuid()) return false;
+    if (ppid == getpid()) return true;
+    struct stat self_st = {}, target_st = {};
+    snprintf(path, sizeof path, "/proc/%u/exe", (unsigned)pid);
+    if (stat("/proc/self/exe", &self_st) == 0 && stat(path, &target_st) == 0 &&
+        self_st.st_dev == target_st.st_dev && self_st.st_ino == target_st.st_ino)
+        return true;
+    return false;
+}
+
 static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code)
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1557,6 +1729,14 @@ static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code
     typedef BOOL (WINAPI *close_t)(HANDLE);
     termp_t termp = (termp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
     if (pid == (DWORD)getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
+    if (kill((pid_t)pid, 0) != 0) {
+        tt_set_last_error(errno == EPERM ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!wts_pid_is_titania_managed(pid)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     openp_t openp = (openp_t)tt_builtin_lookup("kernel32", "OpenProcess");
     close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
     if (!openp || !termp || !closeh) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -1729,13 +1909,13 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
     auto ret_str = [&](const std::string &s) -> BOOL {
         auto enc = wts_encode_str<C>(s);
         size_t nb = enc.size() * sizeof(C);
-        C *p = (C *)malloc(nb);
+        C *p = (C *)wts_alloc(nb, WtsAllocKind::Generic);
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(p, enc.data(), nb);
         *out = p; *bytes = (DWORD)nb; return TRUE;
     };
     auto ret_dw = [&](DWORD v) -> BOOL {
-        DWORD *p = (DWORD *)malloc(sizeof(DWORD));
+        DWORD *p = (DWORD *)wts_alloc(sizeof(DWORD), WtsAllocKind::Generic);
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         *p = v; *out = (C *)p; *bytes = sizeof(DWORD); return TRUE;
     };
@@ -1760,7 +1940,7 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
     case 17: return ret_str(cfg.TerminalServerHomeDirDrive);
     case 18: return ret_dw(cfg.TerminalServerRemoteHomeDir);
     case 19: { /* WTSUserConfigUser */
-        auto *st = (WtsUserConfigStruct<C> *)calloc(1, sizeof(WtsUserConfigStruct<C>));
+        auto *st = (WtsUserConfigStruct<C> *)wts_alloc(sizeof(WtsUserConfigStruct<C>), WtsAllocKind::Generic);
         if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         st->Source = 0; /* WTSUserConfigSourceSAM */
         st->InheritInitialProgram = cfg.InheritInitialProgram;
@@ -1821,47 +2001,62 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
         memcpy(v, buf, sizeof(DWORD));
         return true;
     };
+    /* Per MSDN, DataLength is TCHAR count (WCHARs for W, CHARs for A) for string classes */
     auto read_str = [&](std::string *s) -> bool {
-        if (len > 4096 || (len && !tt_mem_readable(buf, len))) return false;
+        if (len > 4096) return false;
+        size_t bytes = (size_t)len * sizeof(C);
+        if (bytes && !tt_mem_readable(buf, bytes)) return false;
         if constexpr (std::is_same_v<C, WCHAR>) {
-            size_t chars = len / sizeof(WCHAR);
-            std::u16string w((const char16_t *)buf, chars);
+            std::u16string w((const char16_t *)buf, (size_t)len);
             size_t z = w.find(u'\0');
             if (z != std::u16string::npos) w.resize(z);
             tt::U8 u8((const WCHAR *)w.c_str());
             *s = u8.c_str() ? u8.c_str() : "";
         } else {
-            std::string t(buf, len);
+            std::string t(buf, (size_t)len);
             size_t z = t.find('\0');
             if (z != std::string::npos) t.resize(z);
-            *s = std::move(t);
+            tt::AU au(t.c_str());
+            *s = au.c_str() ? au.c_str() : "";
         }
         return true;
     };
-    tt::ScopedLock l(wts_srv_lock);
-    WtsUserCfg &cfg = wts_user_cfgs[wts_user_key(ustr)];
+    /* Validate cls and parse value BEFORE acquiring lock or inserting into wts_user_cfgs */
+    bool is_str_cls = (cls == 0 || cls == 1 || cls == 13 || cls == 15 || cls == 16 || cls == 17);
+    bool is_dw_cls  = (cls == 2 || cls == 3 || cls == 4 || cls == 5 || cls == 6 || cls == 7 ||
+                       cls == 8 || cls == 9 || cls == 10 || cls == 11 || cls == 12 || cls == 14 || cls == 18);
+    if (!is_str_cls && !is_dw_cls) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     DWORD dv = 0;
     std::string sv;
+    if (is_str_cls ? !read_str(&sv) : !read_dw(&dv)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(wts_srv_lock);
+    WtsUserCfg &cfg = wts_user_cfgs[wts_user_key(ustr)];
     switch (cls) {
-    case 0: if (!read_str(&sv)) break; cfg.InitialProgram = sv; return TRUE;
-    case 1: if (!read_str(&sv)) break; cfg.WorkDirectory = sv; return TRUE;
-    case 2: if (!read_dw(&dv)) break; cfg.InheritInitialProgram = dv; return TRUE;
-    case 3: if (!read_dw(&dv)) break; cfg.AllowLogonTerminalServer = dv; return TRUE;
-    case 4: if (!read_dw(&dv)) break; cfg.TimeoutSettingsConnections = dv; return TRUE;
-    case 5: if (!read_dw(&dv)) break; cfg.TimeoutSettingsDisconnections = dv; return TRUE;
-    case 6: if (!read_dw(&dv)) break; cfg.TimeoutSettingsIdle = dv; return TRUE;
-    case 7: if (!read_dw(&dv)) break; cfg.DeviceClientDrives = dv; return TRUE;
-    case 8: if (!read_dw(&dv)) break; cfg.DeviceClientPrinters = dv; return TRUE;
-    case 9: if (!read_dw(&dv)) break; cfg.ClientDefaultPrinter = dv; return TRUE;
-    case 10: if (!read_dw(&dv)) break; cfg.BrokenTimeoutSettings = dv; return TRUE;
-    case 11: if (!read_dw(&dv)) break; cfg.ReconnectSettings = dv; return TRUE;
-    case 12: if (!read_dw(&dv)) break; cfg.ModemCallbackSettings = dv; return TRUE;
-    case 13: if (!read_str(&sv)) break; cfg.ModemCallbackPhoneNumber = sv; return TRUE;
-    case 14: if (!read_dw(&dv)) break; cfg.ShadowingSettings = dv; return TRUE;
-    case 15: if (!read_str(&sv)) break; cfg.TerminalServerProfilePath = sv; return TRUE;
-    case 16: if (!read_str(&sv)) break; cfg.TerminalServerHomeDir = sv; return TRUE;
-    case 17: if (!read_str(&sv)) break; cfg.TerminalServerHomeDirDrive = sv; return TRUE;
-    case 18: if (!read_dw(&dv)) break; cfg.TerminalServerRemoteHomeDir = dv; return TRUE;
+    case 0: cfg.InitialProgram = std::move(sv); return TRUE;
+    case 1: cfg.WorkDirectory = std::move(sv); return TRUE;
+    case 2: cfg.InheritInitialProgram = dv; return TRUE;
+    case 3: cfg.AllowLogonTerminalServer = dv; return TRUE;
+    case 4: cfg.TimeoutSettingsConnections = dv; return TRUE;
+    case 5: cfg.TimeoutSettingsDisconnections = dv; return TRUE;
+    case 6: cfg.TimeoutSettingsIdle = dv; return TRUE;
+    case 7: cfg.DeviceClientDrives = dv; return TRUE;
+    case 8: cfg.DeviceClientPrinters = dv; return TRUE;
+    case 9: cfg.ClientDefaultPrinter = dv; return TRUE;
+    case 10: cfg.BrokenTimeoutSettings = dv; return TRUE;
+    case 11: cfg.ReconnectSettings = dv; return TRUE;
+    case 12: cfg.ModemCallbackSettings = dv; return TRUE;
+    case 13: cfg.ModemCallbackPhoneNumber = std::move(sv); return TRUE;
+    case 14: cfg.ShadowingSettings = dv; return TRUE;
+    case 15: cfg.TerminalServerProfilePath = std::move(sv); return TRUE;
+    case 16: cfg.TerminalServerHomeDir = std::move(sv); return TRUE;
+    case 17: cfg.TerminalServerHomeDirDrive = std::move(sv); return TRUE;
+    case 18: cfg.TerminalServerRemoteHomeDir = dv; return TRUE;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;

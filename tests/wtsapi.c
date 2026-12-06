@@ -324,6 +324,17 @@ static void test_wts_expanded(void)
     CHECK(foundA);
     WTSFreeMemory(procsA);
 
+    /* WTSQuerySessionInformation on session 0 (L3) */
+    qbuf = NULL; qbytes = 0;
+    CHECK(WTSQuerySessionInformationW(hLocal, 0, WTSWinStationName, &qbuf, &qbytes) && qbuf && !wcscmp(qbuf, L"Services"));
+    WTSFreeMemory(qbuf);
+
+    /* H2: WTSFreeMemoryEx mismatched class, double-free, and foreign pointer safety */
+    int wts_local_dummy = 0;
+    SetLastError(0);
+    CHECK(!pFreeExW(1, &wts_local_dummy, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    WTSFreeMemory(&wts_local_dummy); /* foreign pointer safely ignored, no SIGABRT */
+
     /* WTSEnumerateProcessesExW / A (level 1 with threads, memory, handle stats) */
     DWORD level = 1; void *exRaw = NULL; DWORD nEx = 0;
     CHECK(pEnumProcExW(hLocal, &level, WTS_CURRENT_SESSION, &exRaw, &nEx) && exRaw && nEx > 0);
@@ -342,7 +353,14 @@ static void test_wts_expanded(void)
         }
     }
     CHECK(foundExW);
-    CHECK(pFreeExW(0 /* WTSTypeProcessInfoLevel0 */ + 1, exRaw, nEx));
+    /* Wrong WTS_TYPE_CLASS rejected, allocation stays live until freed with matching class */
+    SetLastError(0);
+    CHECK(!pFreeExW(0 /* WTSTypeProcessInfoLevel0 */, exRaw, nEx) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pFreeExW(1 /* WTSTypeProcessInfoLevel1 */, exRaw, nEx));
+    /* Double-free rejected safely */
+    SetLastError(0);
+    CHECK(!pFreeExW(1, exRaw, nEx) && GetLastError() == ERROR_INVALID_PARAMETER);
+    WTSFreeMemory(exRaw);
 
     level = 1; exRaw = NULL; nEx = 0;
     CHECK(pEnumProcExA(hAnsi, &level, WTS_ANY_SESSION, &exRaw, &nEx) && exRaw && nEx > 0);
@@ -381,11 +399,13 @@ static void test_wts_expanded(void)
     CHECK(pEnumSrvA(NULL, 0, 1, &srvsA, &nsrv) && srvsA && nsrv == 1 && srvsA[0].pServerName && srvsA[0].pServerName[0]);
     WTSFreeMemory(srvsA);
 
-    /* WTSTerminateProcess safety: PID 0 & PID 1 denied, invalid handle denied */
+    /* WTSTerminateProcess safety (H1): PID 0 & PID 1 denied, non-existent PID invalid, invalid handle denied */
     SetLastError(0);
     CHECK(!pTerm(WTS_CURRENT_SERVER_HANDLE, 0, 1) && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0);
     CHECK(!pTerm(WTS_CURRENT_SERVER_HANDLE, 1, 1) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    CHECK(!pTerm(WTS_CURRENT_SERVER_HANDLE, 0x3FFFFFFF, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
     CHECK(!pTerm(hDot, myPid, 1) && GetLastError() == ERROR_INVALID_HANDLE);
 
@@ -408,15 +428,19 @@ static void test_wts_expanded(void)
     SetLastError(0);
     CHECK(!pSetSiW(hLocal, 1, 5, (void *)L"x", 4) && GetLastError() == ERROR_NOT_SUPPORTED);
 
-    /* WTSQueryUserConfig / WTSSetUserConfig round-trip */
+    /* WTSQueryUserConfig / WTSSetUserConfig round-trip (H4: TCHAR length semantics on W) */
     LPWSTR cfgW = NULL; DWORD cfgBytes = 0;
     CHECK(pQCfgW(NULL, L"testuser414", WTSUserConfigfAllowLogonTerminalServer, &cfgW, &cfgBytes) && cfgW && cfgBytes == 4 && *(DWORD *)cfgW == 1);
     WTSFreeMemory(cfgW);
     DWORD idleVal = 900;
     CHECK(pSCfgW(NULL, L"testuser414", WTSUserConfigTimeoutSettingsIdle, (LPWSTR)&idleVal, sizeof idleVal));
-    CHECK(pSCfgW(NULL, L"testuser414", WTSUserConfigInitialProgram, L"notepad.exe", (DWORD)(wcslen(L"notepad.exe") + 1) * 2));
+    /* Pass TCHAR (WCHAR) count per MSDN: wcslen(L"notepad.exe") + 1 == 12, must NOT truncate to 6 chars */
+    CHECK(pSCfgW(NULL, L"testuser414", WTSUserConfigInitialProgram, L"notepad.exe", (DWORD)(wcslen(L"notepad.exe") + 1)));
     cfgW = NULL; cfgBytes = 0;
     CHECK(pQCfgW(NULL, L"testuser414", WTSUserConfigTimeoutSettingsIdle, &cfgW, &cfgBytes) && cfgW && *(DWORD *)cfgW == 900);
+    WTSFreeMemory(cfgW);
+    cfgW = NULL; cfgBytes = 0;
+    CHECK(pQCfgW(NULL, L"testuser414", WTSUserConfigInitialProgram, &cfgW, &cfgBytes) && cfgW && !wcscmp(cfgW, L"notepad.exe"));
     WTSFreeMemory(cfgW);
     LPSTR cfgA = NULL; cfgBytes = 0;
     CHECK(pQCfgA(NULL, "testuser414", WTSUserConfigInitialProgram, &cfgA, &cfgBytes) && cfgA && !strcmp(cfgA, "notepad.exe"));
@@ -425,6 +449,8 @@ static void test_wts_expanded(void)
     cfgW = NULL; cfgBytes = 0;
     CHECK(pQCfgW(NULL, L"testuser414", WTSUserConfigWorkingDirectory, &cfgW, &cfgBytes) && cfgW && !wcscmp(cfgW, L"C:\\work"));
     WTSFreeMemory(cfgW);
+    SetLastError(0);
+    CHECK(!pSCfgW(NULL, L"invalid_cls_user", 99, (LPWSTR)&idleVal, sizeof idleVal) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     /* Virtual channel APIs on non-RDP local console session */
     SetLastError(0);

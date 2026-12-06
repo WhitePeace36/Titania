@@ -4361,12 +4361,37 @@ static void test_secur32_lsa_sspi(void)
         LSA_STRING ps = { (USHORT)strlen(badPkg), (USHORT)(strlen(badPkg) + 1), badPkg };
         ULONG badId = 0;
         CHECK(pLsaLookup(hLsa, &ps, &badId) == (NTSTATUS)0xC00000FE /* STATUS_NO_SUCH_PACKAGE */);
+
+        /* L2: embedded NUL must NOT match prefix; >127 bytes -> STATUS_NAME_TOO_LONG */
+        static char nulPkg[15] = "Negotiate\0junk";
+        LSA_STRING nulPs = { 14, 15, nulPkg };
+        CHECK(pLsaLookup(hLsa, &nulPs, &badId) == (NTSTATUS)0xC00000FE);
+        char longPkg[129];
+        memset(longPkg, 'A', 128);
+        longPkg[128] = 0;
+        LSA_STRING longPs = { 128, 129, longPkg };
+        CHECK(pLsaLookup(hLsa, &longPs, &badId) == (NTSTATUS)0xC0000106 /* STATUS_NAME_TOO_LONG */);
     }
 
-    /* LsaCallAuthenticationPackage: Negotiate caller name, MSV1_0 challenge & enum users, Kerberos empty cache + KDC unsupported */
+    /* LsaCallAuthenticationPackage: Negotiate prefixes & caller name, MSV1_0 challenge, Kerberos empty cache + KDC unsupported */
     {
-        ULONG msg = 1; /* NegGetCallerName */
+        /* M2: NegEnumPackagePrefixes returns exact 16-byte NEGOTIATE_PACKAGE_PREFIXES */
+        ULONG msg = 0; /* NegEnumPackagePrefixes */
         void *rb = NULL; ULONG rl = 0; NTSTATUS pst = -1;
+        CHECK(pLsaCall(hLsa, pkgIds[0], &msg, sizeof msg, &rb, &rl, &pst) == 0 && pst == 0 && rb != NULL && rl == 16);
+        if (rb) {
+            ULONG *u = (ULONG *)rb;
+            CHECK(u[0] == 0 && u[1] == 0 && u[2] == 0 && u[3] == 0);
+            CHECK(pLsaFree(rb) == 0);
+            /* H2: double-free and foreign pointer safety in LsaFreeReturnBuffer */
+            CHECK(pLsaFree(rb) == (NTSTATUS)0xC000000D);
+        }
+        int foreignStack = 42;
+        CHECK(pLsaFree(NULL) == 0);
+        CHECK(pLsaFree(&foreignStack) == (NTSTATUS)0xC000000D);
+
+        msg = 1; /* NegGetCallerName */
+        rb = NULL; rl = 0; pst = -1;
         CHECK(pLsaCall(hLsa, pkgIds[0], &msg, sizeof msg, &rb, &rl, &pst) == 0 && pst == 0 && rb != NULL && rl >= sizeof(ULONG) + sizeof(void *));
         if (rb) {
             struct { ULONG MessageType; WCHAR *CallerName; } *r = rb;
@@ -4487,19 +4512,39 @@ static void test_secur32_lsa_sspi(void)
             CHECK(pEncId(id2, &u, &d, &p) == 0 && !wcscmp(u, L"alice") && !wcscmp(d, L"CORP") && !wcscmp(p, L"S3cr3t!"));
             pLocalFr((void *)u); pLocalFr((void *)d); pLocalFr((void *)p);
 
-            /* Unmarshal rejects truncated / corrupted buffers */
+            /* Unmarshal rejects truncated / corrupted / odd-Unicode-length buffers (M3) */
             void *badId = (void *)(ULONG_PTR)1;
             CHECK(pUnmarshal(16, mbytes, &badId) != 0 && badId == NULL);
+            {
+                struct {
+                    ULONG Version; USHORT cbHeaderLength; ULONG cbStructureLength;
+                    ULONG UserOffset; USHORT UserLength; ULONG DomainOffset; USHORT DomainLength;
+                    ULONG PackedOffset; USHORT PackedLength; ULONG Flags; ULONG PkgOffset; USHORT PkgLength;
+                } ex2hdr;
+                memcpy(&ex2hdr, mbytes, sizeof ex2hdr);
+                USHORT origULen = ex2hdr.UserLength;
+                ex2hdr.UserLength = (USHORT)(origULen - 1); /* odd byte length in Unicode EX2 */
+                memcpy(mbytes, &ex2hdr, sizeof ex2hdr);
+                CHECK(pUnmarshal(mlen, mbytes, &badId) == (LONG)0x80090301 || pUnmarshal(mlen, mbytes, &badId) == (LONG)0x8009035D);
+                CHECK(badId == NULL);
+                ex2hdr.UserLength = origULen;
+                memcpy(mbytes, &ex2hdr, sizeof ex2hdr);
+            }
             mbytes[0] ^= 0xFF; /* corrupt Version */
             CHECK(pUnmarshal(mlen, mbytes, &badId) != 0 && badId == NULL);
             pLocalFr(mbytes);
 
-            /* SspiPrepareForCredWrite */
+            /* SspiPrepareForCredWrite (explicit target & NULL target -> defaults to full_user) */
             ULONG ctype = 0, bsz = 0;
             LPCWSTR ctgt = NULL, cusr = NULL; BYTE *cblob = NULL;
             CHECK(pPrepCW(id2, L"server.corp", &ctype, &ctgt, &cusr, &cblob, &bsz) == 0);
             CHECK(ctype == 2 && ctgt && !wcscmp(ctgt, L"server.corp") && cusr && !wcscmp(cusr, L"CORP\\alice"));
             CHECK(cblob && bsz == 7 * sizeof(WCHAR) && !memcmp(cblob, L"S3cr3t!", bsz));
+            pLocalFr((void *)ctgt); pLocalFr((void *)cusr); pLocalFr(cblob);
+
+            ctgt = NULL; cusr = NULL; cblob = NULL; bsz = 0; ctype = 0;
+            CHECK(pPrepCW(id2, NULL, &ctype, &ctgt, &cusr, &cblob, &bsz) == 0);
+            CHECK(ctype == 2 && ctgt && !wcscmp(ctgt, L"CORP\\alice") && cusr && !wcscmp(cusr, L"CORP\\alice"));
             pLocalFr((void *)ctgt); pLocalFr((void *)cusr); pLocalFr(cblob);
 
             /* SspiZeroAuthIdentity actually zeroes sensitive strings in memory */
@@ -4561,7 +4606,42 @@ static void test_secur32_lsa_sspi(void)
         SBD od = { 0, 1, &ob };
         ULONG attr = 0;
         CHECK(pIsc(&cred, NULL, "example.com", 0x100 /* ALLOCATE_MEMORY */, 0, 0, NULL, 0, &ctx, &od, &attr, NULL) == 0x00090312);
-        if (ob.pvBuffer) pFreeB(ob.pvBuffer);
+        if (ob.pvBuffer) {
+            CHECK(pFreeB(ob.pvBuffer) == 0);
+            /* H2: FreeContextBuffer rejects double-free and foreign pointers */
+            CHECK(pFreeB(ob.pvBuffer) == (LONG)0x80090301);
+        }
+        {
+            int foreignCtxBuf = 99;
+            CHECK(pFreeB(&foreignCtxBuf) == (LONG)0x80090301);
+        }
+
+        /* C1: InitSecurityInterfaceW/A arity-matched SetCredentialsAttributes (4) & ChangeAccountPassword (8) */
+        {
+            typedef struct {
+                ULONG dwVersion;
+                void *fn[29];
+            } SftLayout;
+            typedef SftLayout *(WINAPI *isi_t)(void);
+            typedef LONG (WINAPI *sca4_t)(SH *, ULONG, void *, ULONG);
+            typedef LONG (WINAPI *cap8_t)(const void *, const void *, const void *, const void *, const void *, BOOLEAN, ULONG, SBD *);
+            isi_t pIsiW = (isi_t)(void *)GetProcAddress(hSec, "InitSecurityInterfaceW");
+            isi_t pIsiA = (isi_t)(void *)GetProcAddress(hSec, "InitSecurityInterfaceA");
+            CHECK(pIsiW && pIsiA);
+            if (pIsiW && pIsiA) {
+                SftLayout *tw = pIsiW();
+                SftLayout *ta = pIsiA();
+                CHECK(tw && ta && tw->dwVersion == 4 && ta->dwVersion == 4);
+                /* slot 27 = SetCredentialsAttributes, slot 28 = ChangeAccountPassword */
+                sca4_t pScaW = (sca4_t)tw->fn[27], pScaA = (sca4_t)ta->fn[27];
+                cap8_t pCapW = (cap8_t)tw->fn[28], pCapA = (cap8_t)ta->fn[28];
+                CHECK(pScaW && pScaA && pCapW && pCapA);
+                CHECK(pScaW(&cred, 0, NULL, 0) == (LONG)0x80090302);
+                CHECK(pScaA(&cred, 0, NULL, 0) == (LONG)0x80090302);
+                CHECK(pCapW(NULL, NULL, NULL, NULL, NULL, FALSE, 0, NULL) == (LONG)0x80090302);
+                CHECK(pCapA(NULL, NULL, NULL, NULL, NULL, FALSE, 0, NULL) == (LONG)0x80090302);
+            }
+        }
 
         /* CompleteAuthToken validates handle and descriptor */
         CHECK(pCat(&bad, &od) == (LONG)0x80090301);
@@ -4589,6 +4669,51 @@ static void test_secur32_lsa_sspi(void)
         /* Buffer too small */
         sb[1].cbBuffer = 16;
         CHECK(pMSig(&ctx, 0, &sd, 1) == (LONG)0x80090321);
+
+        /* M1: multi-buffer streaming + READONLY token/data & PAGE_READONLY SecBuffer array */
+        {
+            char p1[] = "Hello ", p2[] = "signed SSPI payload", skipped[] = "NOT_SIGNED";
+            BYTE sig2[64];
+            memset(sig2, 0xCC, sizeof sig2);
+            SB mb[4] = {
+                { (ULONG)strlen(p1), 1 /* DATA */, p1 },
+                { (ULONG)strlen(skipped), 1u | 0x80000000u /* DATA | READONLY */, skipped },
+                { (ULONG)strlen(p2), 1 /* DATA */, p2 },
+                { sizeof sig2, 2 /* TOKEN */, sig2 },
+            };
+            SBD md = { 0, 4, mb };
+            CHECK(pMSig(&ctx, 7, &md, 42) == 0 && mb[3].cbBuffer == 36);
+            /* Buffer boundaries are length-prefixed so split buffers have a distinct MAC */
+            CHECK(memcmp(sig, sig2, 36) != 0);
+            skipped[0] ^= 0xFF; /* READONLY data buffer is excluded from MAC */
+            gotQop = 0;
+            CHECK(pVSig(&ctx, &md, 42, &gotQop) == 0 && gotQop == 7);
+            p2[0] ^= 1; /* second DATA buffer is authenticated */
+            CHECK(pVSig(&ctx, &md, 42, &gotQop) == (LONG)0x8009030F);
+            p2[0] ^= 1;
+            CHECK(pVSig(&ctx, &md, 42, &gotQop) == 0);
+
+            /* SECBUFFER_TOKEN | SECBUFFER_READONLY must be rejected without modifying sig2 */
+            BYTE roTok[64];
+            memset(roTok, 0x5A, sizeof roTok);
+            SB rob[2] = { { (ULONG)strlen(msg), 1, msg }, { sizeof roTok, 2u | 0x80000000u, roTok } };
+            SBD rod = { 0, 2, rob };
+            CHECK(pMSig(&ctx, 0, &rod, 1) == (LONG)0x80090308);
+            CHECK(roTok[0] == 0x5A && rob[1].cbBuffer == sizeof roTok);
+
+            /* Read-only SecBuffer descriptor array (PAGE_READONLY) must fail cleanly without fault */
+            SB *roPage = (SB *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(roPage != NULL);
+            if (roPage) {
+                roPage[0].cbBuffer = (ULONG)strlen(msg); roPage[0].BufferType = 1; roPage[0].pvBuffer = msg;
+                roPage[1].cbBuffer = sizeof sig2;        roPage[1].BufferType = 2; roPage[1].pvBuffer = sig2;
+                DWORD oldProt = 0;
+                CHECK(VirtualProtect(roPage, 4096, PAGE_READONLY, &oldProt));
+                SBD roDesc = { 0, 2, roPage };
+                CHECK(pMSig(&ctx, 0, &roDesc, 9) == (LONG)0x80090308);
+                VirtualFree(roPage, 0, MEM_RELEASE);
+            }
+        }
         /* SealMessage / UnsealMessage reject invalid handles */
         CHECK(pSeal(&bad, 0, &sd, 0) == (LONG)0x80090301);
         CHECK(pUnseal(&bad, &sd, 0, NULL) == (LONG)0x80090301);
@@ -4605,7 +4730,40 @@ static void test_secur32_lsa_sspi(void)
         CHECK(pImpW(L"Schannel", &packed, NULL, &ctx3) == 0);
         CHECK(pDelC(&ctx3) == 0);
         CHECK(pDelC(&ctx2) == 0);
-        pFreeB(packed.pvBuffer);
+
+        /* H3: ImportSecurityContext rejects invalid TLS versions, inverted range, and corrupt session DER */
+        {
+            struct {
+                BYTE magic[4]; ULONG version; int min_ver, max_ver;
+                ULONG flags, target_len, sess_len; BYTE sign_key[32];
+            } ehdr;
+            BYTE badBlob[256];
+            CHECK(packed.cbBuffer + 8 <= sizeof badBlob);
+            memcpy(badBlob, packed.pvBuffer, packed.cbBuffer);
+            memcpy(&ehdr, badBlob, sizeof ehdr);
+
+            /* 1) Invalid min_ver */
+            ehdr.min_ver = 0x1234;
+            memcpy(badBlob, &ehdr, sizeof ehdr);
+            SB tb = { packed.cbBuffer, 0, badBlob };
+            SH badCtx = { 0, 0 };
+            CHECK(pImpA("Schannel", &tb, NULL, &badCtx) == (LONG)0x80090308);
+
+            /* 2) min_ver > max_ver */
+            ehdr.min_ver = 0x0304; /* TLS 1.3 */
+            ehdr.max_ver = 0x0301; /* TLS 1.0 */
+            memcpy(badBlob, &ehdr, sizeof ehdr);
+            CHECK(pImpA("Schannel", &tb, NULL, &badCtx) == (LONG)0x80090308);
+
+            /* 3) Corrupt DER session payload */
+            memcpy(&ehdr, packed.pvBuffer, sizeof ehdr);
+            ehdr.sess_len = 8;
+            memcpy(badBlob, &ehdr, sizeof ehdr);
+            memset(badBlob + sizeof ehdr + ehdr.target_len, 0xFE, 8);
+            tb.cbBuffer = (ULONG)(sizeof ehdr + ehdr.target_len + 8);
+            CHECK(pImpA("Schannel", &tb, NULL, &badCtx) == (LONG)0x80090308);
+        }
+        CHECK(pFreeB(packed.pvBuffer) == 0);
 
         /* QuerySecurityContextToken, ImpersonateSecurityContext, RevertSecurityContext */
         HANDLE ctok = NULL;
