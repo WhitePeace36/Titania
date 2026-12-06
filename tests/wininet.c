@@ -468,6 +468,263 @@ static void misc_tests(HINTERNET s)
     CHECK(!DeleteUrlCacheEntryA("https://example.com/") && GetLastError() == ERROR_FILE_NOT_FOUND, "delete cache A not found");
 }
 
+/* ---- Topic 397: disk-backed WinINet URL Cache APIs ---- */
+_Static_assert(sizeof(INTERNET_CACHE_ENTRY_INFOA) == (sizeof(void *) == 8 ? 112 : 80), "INTERNET_CACHE_ENTRY_INFOA ABI");
+_Static_assert(sizeof(INTERNET_CACHE_ENTRY_INFOW) == (sizeof(void *) == 8 ? 112 : 80), "INTERNET_CACHE_ENTRY_INFOW ABI");
+
+static void write_file_bytes_w(const WCHAR *path, const char *data, DWORD len)
+{
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE, "CreateFileW cache payload '%ls'", path);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        CHECK(WriteFile(f, data, len, &w, NULL) && w == len, "WriteFile cache payload");
+        CloseHandle(f);
+    }
+}
+
+static void url_cache_tests(void)
+{
+    const WCHAR *url1_w = L"https://cache-test.example/../../evil/doc.txt?q=1";
+    const char  *url1_a = "https://cache-test.example/../../evil/doc.txt?q=1";
+    const WCHAR *url2_w = L"https://cache-test.example/locked.bin";
+    const char  *url3_a = "cookie:test@cache-test.example/";
+
+    /* Ensure clean slate if prefix persisted across runs */
+    DeleteUrlCacheEntryW(url1_w);
+    DeleteUrlCacheEntryW(url2_w);
+    DeleteUrlCacheEntryA(url3_a);
+
+    /* 1. CreateUrlCacheEntryW + path traversal safety + write + CommitUrlCacheEntryW */
+    WCHAR wfile1[MAX_PATH] = { 0 };
+    CHECK(CreateUrlCacheEntryW(url1_w, 64, L"..\\txt", wfile1, 0), "CreateUrlCacheEntryW");
+    CHECK(wcsstr(wfile1, L"INetCache") != NULL && wcsstr(wfile1, L"..") == NULL,
+          "cache path safe '%ls'", wfile1);
+
+    const char *payload1 = "cached payload 12345";
+    write_file_bytes_w(wfile1, payload1, 20);
+
+    FILETIME ft_exp = { 0x11223344u, 0x01DB0000u };
+    FILETIME ft_mod = { 0x55667788u, 0x01DA0000u };
+    const WCHAR *hdr1_w = L"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+    CHECK(CommitUrlCacheEntryW(url1_w, wfile1, ft_exp, ft_mod, NORMAL_CACHE_ENTRY,
+                               (LPWSTR)hdr1_w, (DWORD)wcslen(hdr1_w), L"txt", NULL),
+          "CommitUrlCacheEntryW");
+
+    /* 2. GetUrlCacheEntryInfoW/ExW/A/ExA + exact buffer sizing */
+    {
+        DWORD cb = 0;
+        SetLastError(0);
+        CHECK(!GetUrlCacheEntryInfoW(url1_w, NULL, &cb) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+              cb > sizeof(INTERNET_CACHE_ENTRY_INFOW), "GetInfoW NULL size=%lu", cb);
+
+        BYTE *buf = (BYTE *)calloc(1, cb + 32);
+        DWORD short_cb = cb - 1;
+        SetLastError(0);
+        CHECK(!GetUrlCacheEntryInfoW(url1_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &short_cb) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && short_cb == cb,
+              "GetInfoW short_cb=%lu want=%lu", short_cb, cb);
+
+        DWORD ok_cb = cb;
+        CHECK(GetUrlCacheEntryInfoW(url1_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &ok_cb) && ok_cb == cb,
+              "GetInfoW exact ok_cb=%lu", ok_cb);
+        LPINTERNET_CACHE_ENTRY_INFOW info = (LPINTERNET_CACHE_ENTRY_INFOW)buf;
+        CHECK(info->dwStructSize == sizeof(INTERNET_CACHE_ENTRY_INFOW), "struct size %lu", info->dwStructSize);
+        CHECK(info->lpszSourceUrlName && !wcscmp(info->lpszSourceUrlName, url1_w), "source url");
+        CHECK(info->lpszLocalFileName && !wcscmp(info->lpszLocalFileName, wfile1), "local file");
+        CHECK(info->dwSizeLow == 20 && info->dwSizeHigh == 0, "size %lu/%lu", info->dwSizeHigh, info->dwSizeLow);
+        CHECK(info->CacheEntryType == NORMAL_CACHE_ENTRY, "type %#lx", info->CacheEntryType);
+        CHECK(info->ExpireTime.dwLowDateTime == ft_exp.dwLowDateTime && info->ExpireTime.dwHighDateTime == ft_exp.dwHighDateTime, "expire");
+        CHECK(info->LastModifiedTime.dwLowDateTime == ft_mod.dwLowDateTime && info->LastModifiedTime.dwHighDateTime == ft_mod.dwHighDateTime, "mod");
+        CHECK(info->lpHeaderInfo && !wcscmp(info->lpHeaderInfo, hdr1_w), "headers W");
+        CHECK(info->lpszFileExtension && !wcscmp(info->lpszFileExtension, L"txt"), "ext W");
+        free(buf);
+
+        DWORD cba = 0;
+        SetLastError(0);
+        CHECK(!GetUrlCacheEntryInfoExA(url1_a, NULL, &cba, NULL, NULL, NULL, 0) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && cba > sizeof(INTERNET_CACHE_ENTRY_INFOA),
+              "GetInfoExA NULL size=%lu", cba);
+        BYTE *bufa = (BYTE *)calloc(1, cba + 32);
+        CHECK(GetUrlCacheEntryInfoExA(url1_a, (LPINTERNET_CACHE_ENTRY_INFOA)bufa, &cba, NULL, NULL, NULL, 0), "GetInfoExA");
+        LPINTERNET_CACHE_ENTRY_INFOA ia = (LPINTERNET_CACHE_ENTRY_INFOA)bufa;
+        CHECK(ia->lpszSourceUrlName && !strcmp(ia->lpszSourceUrlName, url1_a) && ia->dwSizeLow == 20, "GetInfoExA match");
+        free(bufa);
+    }
+
+    /* 3. SetUrlCacheEntryInfoW/A */
+    {
+        INTERNET_CACHE_ENTRY_INFOW upd;
+        memset(&upd, 0, sizeof upd);
+        upd.dwStructSize = sizeof upd;
+        upd.dwHitRate = 77;
+        upd.dwExemptDelta = 3600;
+        upd.LastModifiedTime.dwLowDateTime = 0xCAFEBABEu;
+        upd.LastModifiedTime.dwHighDateTime = 0x01DB1111u;
+        CHECK(SetUrlCacheEntryInfoW(url1_w, &upd, CACHE_ENTRY_HITRATE_FC | CACHE_ENTRY_EXEMPT_DELTA_FC | CACHE_ENTRY_MODTIME_FC),
+              "SetUrlCacheEntryInfoW");
+
+        BYTE buf[2048]; DWORD cb = sizeof buf;
+        CHECK(GetUrlCacheEntryInfoW(url1_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb), "GetInfoW after Set");
+        LPINTERNET_CACHE_ENTRY_INFOW info = (LPINTERNET_CACHE_ENTRY_INFOW)buf;
+        CHECK(info->dwHitRate == 77 && info->dwExemptDelta == 3600 &&
+              info->LastModifiedTime.dwLowDateTime == 0xCAFEBABEu,
+              "SetUrlCacheEntryInfoW persisted hit=%lu exempt=%lu", info->dwHitRate, info->dwExemptDelta);
+    }
+
+    /* 4. RetrieveUrlCacheEntryFileW/A + lock counts + UnlockUrlCacheEntryFileW/A */
+    {
+        DWORD cb = 0;
+        SetLastError(0);
+        CHECK(!RetrieveUrlCacheEntryFileW(url1_w, NULL, &cb, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+              "RetrieveFileW NULL buffer");
+        BYTE buf[2048];
+        /* Short buffer must NOT have incremented lock count */
+        cb = sizeof buf;
+        CHECK(RetrieveUrlCacheEntryFileW(url1_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0), "RetrieveFileW #1");
+        CHECK(((LPINTERNET_CACHE_ENTRY_INFOW)buf)->dwUseCount == 1, "RetrieveFileW #1 useCount=%lu",
+              ((LPINTERNET_CACHE_ENTRY_INFOW)buf)->dwUseCount);
+        cb = sizeof buf;
+        CHECK(RetrieveUrlCacheEntryFileA(url1_a, (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb, 0), "RetrieveFileA #2");
+        CHECK(((LPINTERNET_CACHE_ENTRY_INFOA)buf)->dwUseCount == 2, "RetrieveFileA #2 useCount=%lu",
+              ((LPINTERNET_CACHE_ENTRY_INFOA)buf)->dwUseCount);
+        CHECK(UnlockUrlCacheEntryFileW(url1_w, 0), "UnlockFileW #1");
+        CHECK(UnlockUrlCacheEntryFileA(url1_a, 0), "UnlockFileA #2");
+        SetLastError(0);
+        CHECK(!UnlockUrlCacheEntryFileW(url1_w, 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "UnlockFileW underflow");
+    }
+
+    /* 5. RetrieveUrlCacheEntryStreamW/A + ReadUrlCacheEntryStream + UnlockUrlCacheEntryStream */
+    {
+        DWORD cb = 0;
+        SetLastError(0);
+        CHECK(RetrieveUrlCacheEntryStreamW(url1_w, NULL, &cb, TRUE, 0) == NULL &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER, "RetrieveStreamW NULL buffer");
+        BYTE buf[2048]; cb = sizeof buf;
+        HANDLE st = RetrieveUrlCacheEntryStreamW(url1_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, TRUE, 0);
+        CHECK(st != NULL && ((LPINTERNET_CACHE_ENTRY_INFOW)buf)->dwUseCount == 1, "RetrieveStreamW");
+        if (st) {
+            char chunk[32] = { 0 };
+            DWORD rd = 7;
+            CHECK(ReadUrlCacheEntryStream(st, 0, chunk, &rd, 0) && rd == 7 && !memcmp(chunk, "cached ", 7),
+                  "ReadStream offset 0 '%s' rd=%lu", chunk, rd);
+            rd = 20;
+            CHECK(ReadUrlCacheEntryStream(st, 7, chunk, &rd, 0) && rd == 13 && !memcmp(chunk, "payload 12345", 13),
+                  "ReadStream offset 7 rd=%lu", rd);
+            rd = 10;
+            CHECK(ReadUrlCacheEntryStream(st, 100, chunk, &rd, 0) && rd == 0, "ReadStream EOF rd=%lu", rd);
+            CHECK(UnlockUrlCacheEntryStream(st, 0), "UnlockStream");
+            SetLastError(0);
+            CHECK(!UnlockUrlCacheEntryStream(st, 0) && GetLastError() == ERROR_INVALID_HANDLE, "UnlockStream double");
+        }
+    }
+
+    /* 6. Locked delete-on-unlock (file & stream) */
+    {
+        WCHAR wfile2[MAX_PATH] = { 0 };
+        CHECK(CreateUrlCacheEntryW(url2_w, 32, L"bin", wfile2, 0), "CreateEntryW locked");
+        write_file_bytes_w(wfile2, "LOCKED_DATA", 11);
+        CHECK(CommitUrlCacheEntryW(url2_w, wfile2, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, L"bin", NULL),
+              "CommitEntryW locked");
+
+        BYTE buf[2048]; DWORD cb = sizeof buf;
+        CHECK(RetrieveUrlCacheEntryFileW(url2_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0), "RetrieveFileW locked");
+        CHECK(DeleteUrlCacheEntryW(url2_w), "DeleteEntryW while locked");
+
+        /* Logically deleted from index, but backing file stays on disk until Unlock */
+        cb = sizeof buf;
+        SetLastError(0);
+        CHECK(!GetUrlCacheEntryInfoW(url2_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND, "GetInfoW after locked delete");
+        CHECK(GetFileAttributesW(wfile2) != INVALID_FILE_ATTRIBUTES, "locked file still exists before unlock");
+
+        CHECK(UnlockUrlCacheEntryFileW(url2_w, 0), "UnlockFileW triggers physical delete");
+        CHECK(GetFileAttributesW(wfile2) == INVALID_FILE_ATTRIBUTES, "locked file deleted on unlock");
+
+        /* Same test via Stream handle */
+        char afile2[MAX_PATH] = { 0 };
+        CHECK(CreateUrlCacheEntryA("https://cache-test.example/locked_stream.bin", 32, "bin", afile2, 0), "CreateEntryA stream");
+        WCHAR wa2[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, afile2, -1, wa2, MAX_PATH);
+        write_file_bytes_w(wa2, "STREAM_KEEP", 11);
+        CHECK(CommitUrlCacheEntryA("https://cache-test.example/locked_stream.bin", afile2, ft_exp, ft_mod,
+                                   NORMAL_CACHE_ENTRY, NULL, 0, "bin", NULL), "CommitEntryA stream");
+        cb = sizeof buf;
+        HANDLE hs = RetrieveUrlCacheEntryStreamA("https://cache-test.example/locked_stream.bin",
+                                                 (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb, TRUE, 0);
+        CHECK(hs != NULL, "RetrieveStreamA locked");
+        CHECK(DeleteUrlCacheEntryA("https://cache-test.example/locked_stream.bin"), "DeleteEntryA while stream open");
+        CHECK(GetFileAttributesA(afile2) != INVALID_FILE_ATTRIBUTES, "stream file still exists before unlock");
+        char sb[32] = { 0 }; DWORD rd = 11;
+        CHECK(ReadUrlCacheEntryStream(hs, 0, sb, &rd, 0) && rd == 11 && !memcmp(sb, "STREAM_KEEP", 11),
+              "ReadStream works after delete");
+        CHECK(UnlockUrlCacheEntryStream(hs, 0), "UnlockStream triggers delete");
+        CHECK(GetFileAttributesA(afile2) == INVALID_FILE_ATTRIBUTES, "stream file deleted on unlock");
+    }
+
+    /* 7. FindFirstUrlCacheEntryA/W, FindNextUrlCacheEntryA/W, FindCloseUrlCache + pattern filter */
+    {
+        char afile3[MAX_PATH] = { 0 };
+        CHECK(CreateUrlCacheEntryA(url3_a, 16, "txt", afile3, 0), "CreateEntryA cookie");
+        WCHAR wa3[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, afile3, -1, wa3, MAX_PATH);
+        write_file_bytes_w(wa3, "c=1", 3);
+        CHECK(CommitUrlCacheEntryA(url3_a, afile3, ft_exp, ft_mod, COOKIE_CACHE_ENTRY, NULL, 0, "txt", NULL),
+              "CommitEntryA cookie");
+
+        DWORD cb = 0;
+        SetLastError(0);
+        CHECK(FindFirstUrlCacheEntryW(NULL, NULL, &cb) == NULL && GetLastError() == ERROR_INSUFFICIENT_BUFFER && cb > 0,
+              "FindFirstW size query cb=%lu", cb);
+
+        BYTE buf[4096]; cb = sizeof buf;
+        HANDLE hf = FindFirstUrlCacheEntryW(NULL, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb);
+        CHECK(hf != NULL, "FindFirstW");
+        int found1 = 0, found3 = 0, count = 0;
+        if (hf) {
+            for (;;) {
+                LPINTERNET_CACHE_ENTRY_INFOW e = (LPINTERNET_CACHE_ENTRY_INFOW)buf;
+                if (e->lpszSourceUrlName && !wcscmp(e->lpszSourceUrlName, url1_w)) found1++;
+                if (e->lpszSourceUrlName && !wcscmp(e->lpszSourceUrlName, L"cookie:test@cache-test.example/")) found3++;
+                count++;
+                cb = sizeof buf;
+                if (!FindNextUrlCacheEntryW(hf, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb)) {
+                    CHECK(GetLastError() == ERROR_NO_MORE_ITEMS, "FindNextW end err=%lu", GetLastError());
+                    break;
+                }
+            }
+            CHECK(FindCloseUrlCache(hf), "FindCloseUrlCache");
+            SetLastError(0);
+            CHECK(!FindCloseUrlCache(hf) && GetLastError() == ERROR_INVALID_HANDLE, "FindCloseUrlCache double");
+        }
+        CHECK(found1 == 1 && found3 == 1 && count >= 2, "FindAll found1=%d found3=%d count=%d", found1, found3, count);
+
+        /* Pattern filter: "cookie:" must match only cookie entries */
+        cb = sizeof buf;
+        HANDLE hfc = FindFirstUrlCacheEntryA("cookie:", (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb);
+        CHECK(hfc != NULL, "FindFirstA cookie:");
+        int c_found1 = 0, c_found3 = 0;
+        if (hfc) {
+            for (;;) {
+                LPINTERNET_CACHE_ENTRY_INFOA e = (LPINTERNET_CACHE_ENTRY_INFOA)buf;
+                if (e->lpszSourceUrlName && !strcmp(e->lpszSourceUrlName, url1_a)) c_found1++;
+                if (e->lpszSourceUrlName && !strcmp(e->lpszSourceUrlName, url3_a)) c_found3++;
+                cb = sizeof buf;
+                if (!FindNextUrlCacheEntryA(hfc, (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb)) {
+                    CHECK(GetLastError() == ERROR_NO_MORE_ITEMS, "FindNextA cookie end err=%lu", GetLastError());
+                    break;
+                }
+            }
+            CHECK(FindCloseUrlCache(hfc), "FindClose cookie");
+        }
+        CHECK(c_found1 == 0 && c_found3 == 1, "cookie filter c1=%d c3=%d", c_found1, c_found3);
+    }
+
+    /* Cleanup */
+    CHECK(DeleteUrlCacheEntryW(url1_w), "Delete url1");
+    CHECK(DeleteUrlCacheEntryA(url3_a), "Delete url3");
+    SetLastError(0);
+    CHECK(!DeleteUrlCacheEntryW(url1_w) && GetLastError() == ERROR_FILE_NOT_FOUND, "Delete url1 again");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -479,6 +736,7 @@ int main(int argc, char **argv)
     CHECK(s, "InternetOpen");
     sync_tests(s);
     misc_tests(s);
+    url_cache_tests();
     InternetCloseHandle(s);
     async_tests();
     crack_tests();

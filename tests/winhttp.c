@@ -780,6 +780,514 @@ static DWORD WINAPI leaf_only_thread(void *arg)
     return 0;
 }
 
+/* ---- Topic 397: WinHttpResetAutoProxy & websocket.dll (RFC 6455 + PE EAT) ---- */
+#ifndef WINHTTP_RESET_NOTIFY_NETWORK_ALIVE
+#define WINHTTP_RESET_NOTIFY_NETWORK_ALIVE 0x00080000
+#endif
+
+static void reset_autoproxy_tests(void)
+{
+    typedef DWORD (WINAPI *reset_fn)(HINTERNET, DWORD);
+    HMODULE hwh = GetModuleHandleA("winhttp.dll");
+    reset_fn pReset = hwh ? (reset_fn)GetProcAddress(hwh, "WinHttpResetAutoProxy") : NULL;
+    CHECK(pReset != NULL, "WinHttpResetAutoProxy export missing");
+    if (!pReset) return;
+
+    /* Invalid / wrong handle types */
+    CHECK(pReset(NULL, WINHTTP_RESET_STATE) == ERROR_INVALID_HANDLE, "reset NULL handle");
+    CHECK(pReset((HINTERNET)(ULONG_PTR)0xdeadbeef, WINHTTP_RESET_STATE) == ERROR_INVALID_HANDLE, "reset bogus handle");
+
+    HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    CHECK(s != NULL, "reset open session");
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    CHECK(c != NULL, "reset connect");
+    HINTERNET r = get(c, L"GET", L"/hello");
+    CHECK(r != NULL, "reset request");
+
+    CHECK(pReset(c, WINHTTP_RESET_STATE) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "reset connect handle type");
+    CHECK(pReset(r, WINHTTP_RESET_STATE) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "reset request handle type");
+
+    /* Invalid flags */
+    CHECK(pReset(s, 0) == ERROR_INVALID_PARAMETER, "reset flags=0");
+    CHECK(pReset(s, 0x80000000u) == ERROR_INVALID_PARAMETER, "reset unknown high bit");
+    CHECK(pReset(s, 0x00100000u) == ERROR_INVALID_PARAMETER, "reset unknown high bit 2");
+    CHECK(pReset(s, 0x00000100u) == ERROR_INVALID_PARAMETER, "reset unknown low bit");
+
+    /* Valid flag combinations */
+    CHECK(pReset(s, WINHTTP_RESET_STATE) == ERROR_SUCCESS, "reset STATE");
+    CHECK(pReset(s, WINHTTP_RESET_SWPAD_CURRENT_NETWORK) == ERROR_SUCCESS, "reset SWPAD_CURRENT");
+    CHECK(pReset(s, WINHTTP_RESET_SWPAD_ALL) == ERROR_SUCCESS, "reset SWPAD_ALL");
+    CHECK(pReset(s, WINHTTP_RESET_SCRIPT_CACHE) == ERROR_SUCCESS, "reset SCRIPT_CACHE");
+    CHECK(pReset(s, WINHTTP_RESET_ALL) == ERROR_SUCCESS, "reset ALL");
+    CHECK(pReset(s, WINHTTP_RESET_NOTIFY_NETWORK_CHANGED) == ERROR_SUCCESS, "reset NETWORK_CHANGED");
+    CHECK(pReset(s, WINHTTP_RESET_OUT_OF_PROC) == ERROR_SUCCESS, "reset OUT_OF_PROC");
+    CHECK(pReset(s, WINHTTP_RESET_DISCARD_RESOLVERS) == ERROR_SUCCESS, "reset DISCARD_RESOLVERS");
+    CHECK(pReset(s, WINHTTP_RESET_NOTIFY_NETWORK_ALIVE) == ERROR_SUCCESS, "reset NETWORK_ALIVE");
+    CHECK(pReset(s, WINHTTP_RESET_ALL | WINHTTP_RESET_OUT_OF_PROC |
+                    WINHTTP_RESET_DISCARD_RESOLVERS | WINHTTP_RESET_NOTIFY_NETWORK_ALIVE) == ERROR_SUCCESS,
+          "reset combined flags");
+
+    /* Session remains usable after reset */
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && status_of(r) == 200,
+          "request after WinHttpResetAutoProxy");
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+}
+
+typedef HANDLE TT_WS_HANDLE;
+typedef struct {
+    int Type;
+    PVOID pvValue;
+    ULONG ulValueSize;
+} TT_WS_PROPERTY;
+typedef struct {
+    char *pcName;
+    ULONG ulNameLength;
+    char *pcValue;
+    ULONG ulValueLength;
+} TT_WS_HTTP_HEADER;
+typedef union {
+    struct {
+        BYTE *pbBuffer;
+        ULONG ulBufferLength;
+    } Data;
+    struct {
+        BYTE *pbReason;
+        ULONG ulReasonLength;
+        USHORT usStatus;
+    } CloseStatus;
+} TT_WS_BUFFER;
+
+_Static_assert(sizeof(TT_WS_PROPERTY) == (sizeof(void *) == 8 ? 24 : 12), "WEB_SOCKET_PROPERTY ABI");
+_Static_assert(sizeof(TT_WS_HTTP_HEADER) == (sizeof(void *) == 8 ? 32 : 16), "WEB_SOCKET_HTTP_HEADER ABI");
+_Static_assert(sizeof(TT_WS_BUFFER) == (sizeof(void *) == 8 ? 16 : 12), "WEB_SOCKET_BUFFER ABI");
+
+enum {
+    TT_WS_PROP_RECV_BUF = 0,
+    TT_WS_PROP_SEND_BUF = 1,
+    TT_WS_PROP_DISABLE_MASK = 2,
+    TT_WS_PROP_KEEPALIVE = 5,
+    TT_WS_PROP_VERSIONS = 6,
+};
+enum {
+    TT_WS_QUEUE_SEND = 1,
+    TT_WS_QUEUE_RECV = 2,
+    TT_WS_QUEUE_ALL  = 3,
+};
+enum {
+    TT_WS_ACT_NONE = 0,
+    TT_WS_ACT_SEND_NET = 1,
+    TT_WS_ACT_SEND_DONE = 2,
+    TT_WS_ACT_RECV_NET = 3,
+    TT_WS_ACT_RECV_DONE = 4,
+};
+#define TT_WS_BUF_UTF8_MSG    0x80000000u
+#define TT_WS_BUF_UTF8_FRAG   0x80000001u
+#define TT_WS_BUF_BIN_MSG     0x80000002u
+#define TT_WS_BUF_BIN_FRAG    0x80000003u
+#define TT_WS_BUF_CLOSE       0x80000004u
+#define TT_WS_BUF_PING_PONG   0x80000005u
+#define TT_WS_BUF_UNSOL_PONG  0x80000006u
+
+typedef HRESULT (WINAPI *ws_create_fn)(const TT_WS_PROPERTY *, ULONG, TT_WS_HANDLE *);
+typedef void    (WINAPI *ws_void_fn)(TT_WS_HANDLE);
+typedef HRESULT (WINAPI *ws_get_global_fn)(int, PVOID, ULONG *);
+typedef HRESULT (WINAPI *ws_begin_cli_fn)(TT_WS_HANDLE, const char **, ULONG, const char **, ULONG,
+                                          const TT_WS_HTTP_HEADER *, ULONG, TT_WS_HTTP_HEADER **, ULONG *);
+typedef HRESULT (WINAPI *ws_end_cli_fn)(TT_WS_HANDLE, const TT_WS_HTTP_HEADER *, ULONG, ULONG *, ULONG *, ULONG *);
+typedef HRESULT (WINAPI *ws_begin_srv_fn)(TT_WS_HANDLE, const char *, const char **, ULONG,
+                                          const TT_WS_HTTP_HEADER *, ULONG, TT_WS_HTTP_HEADER **, ULONG *);
+typedef HRESULT (WINAPI *ws_end_srv_fn)(TT_WS_HANDLE);
+typedef HRESULT (WINAPI *ws_send_fn)(TT_WS_HANDLE, DWORD, TT_WS_BUFFER *, PVOID);
+typedef HRESULT (WINAPI *ws_recv_fn)(TT_WS_HANDLE, TT_WS_BUFFER *, PVOID);
+typedef HRESULT (WINAPI *ws_get_act_fn)(TT_WS_HANDLE, int, TT_WS_BUFFER *, ULONG *, int *, DWORD *, PVOID *, PVOID *);
+typedef void    (WINAPI *ws_comp_act_fn)(TT_WS_HANDLE, PVOID, ULONG);
+
+struct ws_api {
+    ws_create_fn CreateClient;
+    ws_create_fn CreateServer;
+    ws_void_fn DeleteHandle;
+    ws_void_fn AbortHandle;
+    ws_get_global_fn GetGlobalProperty;
+    ws_begin_cli_fn BeginClientHandshake;
+    ws_end_cli_fn EndClientHandshake;
+    ws_begin_srv_fn BeginServerHandshake;
+    ws_end_srv_fn EndServerHandshake;
+    ws_send_fn Send;
+    ws_recv_fn Receive;
+    ws_get_act_fn GetAction;
+    ws_comp_act_fn CompleteAction;
+};
+
+static int ws_pump_send(const struct ws_api *a, TT_WS_HANDLE h, BYTE *wire, size_t wire_cap,
+                        size_t *wire_len, PVOID *done_ctx, int *saw_done)
+{
+    *wire_len = 0;
+    if (done_ctx) *done_ctx = NULL;
+    if (saw_done) *saw_done = 0;
+    for (int iter = 0; iter < 512; iter++) {
+        TT_WS_BUFFER b[2];
+        ULONG bc = 2;
+        int act = 0;
+        DWORD bt = 0;
+        PVOID app_ctx = NULL, act_ctx = NULL;
+        HRESULT hr = a->GetAction(h, TT_WS_QUEUE_SEND, b, &bc, &act, &bt, &app_ctx, &act_ctx);
+        if (FAILED(hr)) return -1;
+        if (act == TT_WS_ACT_NONE) return 0;
+        if (act == TT_WS_ACT_SEND_NET) {
+            ULONG copied = 0;
+            for (ULONG i = 0; i < bc; i++) {
+                if (*wire_len + b[i].Data.ulBufferLength > wire_cap) return -2;
+                memcpy(wire + *wire_len, b[i].Data.pbBuffer, b[i].Data.ulBufferLength);
+                *wire_len += b[i].Data.ulBufferLength;
+                copied += b[i].Data.ulBufferLength;
+            }
+            a->CompleteAction(h, act_ctx, copied);
+        } else if (act == TT_WS_ACT_SEND_DONE) {
+            if (done_ctx) *done_ctx = app_ctx;
+            if (saw_done) (*saw_done)++;
+            a->CompleteAction(h, act_ctx, 0);
+        } else {
+            return -3;
+        }
+    }
+    return -4;
+}
+
+static int ws_pump_recv_one(const struct ws_api *a, TT_WS_HANDLE h, const BYTE *wire, size_t wire_len,
+                            size_t *wire_pos, BYTE *out, size_t out_cap, size_t *out_len,
+                            DWORD *out_type, USHORT *close_status, PVOID *out_ctx)
+{
+    *out_len = 0;
+    if (out_type) *out_type = 0;
+    if (close_status) *close_status = 0;
+    if (out_ctx) *out_ctx = NULL;
+    for (int iter = 0; iter < 512; iter++) {
+        TT_WS_BUFFER b[2];
+        ULONG bc = 2;
+        int act = 0;
+        DWORD bt = 0;
+        PVOID app_ctx = NULL, act_ctx = NULL;
+        HRESULT hr = a->GetAction(h, TT_WS_QUEUE_RECV, b, &bc, &act, &bt, &app_ctx, &act_ctx);
+        if (FAILED(hr)) return (int)hr;
+        if (act == TT_WS_ACT_NONE) return 1;
+        if (act == TT_WS_ACT_RECV_NET) {
+            size_t avail = wire_len - *wire_pos;
+            size_t n = avail < b[0].Data.ulBufferLength ? avail : b[0].Data.ulBufferLength;
+            if (n > 0) {
+                memcpy(b[0].Data.pbBuffer, wire + *wire_pos, n);
+                *wire_pos += n;
+            }
+            a->CompleteAction(h, act_ctx, (ULONG)n);
+        } else if (act == TT_WS_ACT_RECV_DONE) {
+            if (out_type) *out_type = bt;
+            if (out_ctx) *out_ctx = app_ctx;
+            if (bt == TT_WS_BUF_CLOSE) {
+                if (close_status) *close_status = b[0].CloseStatus.usStatus;
+                ULONG rl = b[0].CloseStatus.ulReasonLength;
+                if (rl > out_cap) rl = (ULONG)out_cap;
+                if (rl && b[0].CloseStatus.pbReason) memcpy(out, b[0].CloseStatus.pbReason, rl);
+                *out_len = rl;
+            } else {
+                ULONG dl = b[0].Data.ulBufferLength;
+                if (dl > out_cap) dl = (ULONG)out_cap;
+                if (dl && b[0].Data.pbBuffer) memcpy(out, b[0].Data.pbBuffer, dl);
+                *out_len = dl;
+            }
+            a->CompleteAction(h, act_ctx, 0);
+            return 0;
+        } else {
+            return -5;
+        }
+    }
+    return -6;
+}
+
+static void websocket_dll_tests(void)
+{
+    static const char *const expect_names[13] = {
+        "WebSocketAbortHandle",
+        "WebSocketBeginClientHandshake",
+        "WebSocketBeginServerHandshake",
+        "WebSocketCompleteAction",
+        "WebSocketCreateClientHandle",
+        "WebSocketCreateServerHandle",
+        "WebSocketDeleteHandle",
+        "WebSocketEndClientHandshake",
+        "WebSocketEndServerHandshake",
+        "WebSocketGetAction",
+        "WebSocketGetGlobalProperty",
+        "WebSocketReceive",
+        "WebSocketSend",
+    };
+
+    HMODULE mod = LoadLibraryA("websocket.dll");
+    CHECK(mod != NULL, "LoadLibraryA(websocket.dll)");
+    if (!mod) return;
+
+    /* 1. Verify synthetic PE IMAGE_EXPORT_DIRECTORY exposes all 13 exports */
+    {
+        const BYTE *base = (const BYTE *)mod;
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE, "websocket.dll DOS MZ");
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+        CHECK(nt->Signature == IMAGE_NT_SIGNATURE, "websocket.dll PE sig");
+        DWORD eat_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        CHECK(eat_rva != 0, "websocket.dll EAT RVA non-zero");
+        if (eat_rva) {
+            const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + eat_rva);
+            CHECK(ed->NumberOfNames == 13, "websocket.dll EAT NumberOfNames=%lu (want 13)", ed->NumberOfNames);
+            const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+            int found = 0;
+            for (int k = 0; k < 13; k++) {
+                int hit = 0;
+                for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+                    if (!strcmp((const char *)(base + names[i]), expect_names[k])) { hit = 1; break; }
+                }
+                CHECK(hit, "websocket.dll EAT missing %s", expect_names[k]);
+                found += hit;
+            }
+            CHECK(found == 13, "websocket.dll EAT matched %d/13", found);
+        }
+    }
+
+    struct ws_api a = {
+        (ws_create_fn)GetProcAddress(mod, "WebSocketCreateClientHandle"),
+        (ws_create_fn)GetProcAddress(mod, "WebSocketCreateServerHandle"),
+        (ws_void_fn)GetProcAddress(mod, "WebSocketDeleteHandle"),
+        (ws_void_fn)GetProcAddress(mod, "WebSocketAbortHandle"),
+        (ws_get_global_fn)GetProcAddress(mod, "WebSocketGetGlobalProperty"),
+        (ws_begin_cli_fn)GetProcAddress(mod, "WebSocketBeginClientHandshake"),
+        (ws_end_cli_fn)GetProcAddress(mod, "WebSocketEndClientHandshake"),
+        (ws_begin_srv_fn)GetProcAddress(mod, "WebSocketBeginServerHandshake"),
+        (ws_end_srv_fn)GetProcAddress(mod, "WebSocketEndServerHandshake"),
+        (ws_send_fn)GetProcAddress(mod, "WebSocketSend"),
+        (ws_recv_fn)GetProcAddress(mod, "WebSocketReceive"),
+        (ws_get_act_fn)GetProcAddress(mod, "WebSocketGetAction"),
+        (ws_comp_act_fn)GetProcAddress(mod, "WebSocketCompleteAction"),
+    };
+    CHECK(a.CreateClient && a.CreateServer && a.DeleteHandle && a.AbortHandle &&
+          a.GetGlobalProperty && a.BeginClientHandshake && a.EndClientHandshake &&
+          a.BeginServerHandshake && a.EndServerHandshake && a.Send && a.Receive &&
+          a.GetAction && a.CompleteAction, "all 13 GetProcAddress resolved");
+    if (!a.CreateClient || !a.GetAction) { FreeLibrary(mod); return; }
+
+    /* 2. Global property queries */
+    {
+        ULONG sz = 0, ver = 0;
+        HRESULT hr = a.GetGlobalProperty(TT_WS_PROP_VERSIONS, NULL, &sz);
+        CHECK(hr == (HRESULT)0x8007007AL && sz == sizeof(ULONG), "global prop size query hr=%#lx sz=%lu", hr, sz);
+        hr = a.GetGlobalProperty(TT_WS_PROP_VERSIONS, &ver, &sz);
+        CHECK(hr == S_OK && ver == 13 && sz == sizeof(ULONG), "global prop version=%lu hr=%#lx", ver, hr);
+        ULONG ka = 0; sz = sizeof ka;
+        CHECK(a.GetGlobalProperty(TT_WS_PROP_KEEPALIVE, &ka, &sz) == S_OK && ka > 0, "global prop keepalive=%lu", ka);
+        CHECK(a.GetGlobalProperty(99, &ka, &sz) == E_INVALIDARG, "global prop invalid type");
+    }
+
+    /* 3. RFC 6455 Client <-> Server handshake + subprotocol/extension negotiation + negative checks */
+    ULONG bsz = 1024;
+    TT_WS_PROPERTY props[2] = {
+        { TT_WS_PROP_RECV_BUF, &bsz, sizeof bsz },
+        { TT_WS_PROP_SEND_BUF, &bsz, sizeof bsz },
+    };
+    TT_WS_HANDLE cli = NULL, srv = NULL;
+    CHECK(a.CreateClient(props, 2, &cli) == S_OK && cli != NULL, "CreateClient");
+    CHECK(a.CreateServer(props, 2, &srv) == S_OK && srv != NULL, "CreateServer");
+
+    const char *subprotos[2] = { "chat", "superchat" };
+    const char *exts[1] = { "permessage-deflate" };
+    TT_WS_HTTP_HEADER *cli_hdrs = NULL;
+    ULONG cli_cnt = 0;
+    CHECK(a.BeginClientHandshake(cli, subprotos, 2, exts, 1, NULL, 0, &cli_hdrs, &cli_cnt) == S_OK && cli_cnt >= 6,
+          "BeginClientHandshake cnt=%lu", cli_cnt);
+
+    /* Negative server handshake: wrong version (8) and bad key */
+    {
+        TT_WS_HANDLE bad_srv = NULL;
+        CHECK(a.CreateServer(NULL, 0, &bad_srv) == S_OK, "CreateServer bad_srv");
+        TT_WS_HTTP_HEADER bad_ver[4] = {
+            { (char *)"Upgrade", 7, (char *)"websocket", 9 },
+            { (char *)"Connection", 10, (char *)"Upgrade", 7 },
+            { (char *)"Sec-WebSocket-Version", 21, (char *)"8", 1 },
+            { (char *)"Sec-WebSocket-Key", 17, (char *)"dGhlIHNhbXBsZSBub25jZQ==", 24 },
+        };
+        TT_WS_HTTP_HEADER *rh = NULL; ULONG rc = 0;
+        CHECK(a.BeginServerHandshake(bad_srv, NULL, NULL, 0, bad_ver, 4, &rh, &rc) == (HRESULT)0x83760005L,
+              "server reject version 8");
+        bad_ver[2].pcValue = (char *)"13"; bad_ver[2].ulValueLength = 2;
+        bad_ver[3].pcValue = (char *)"not-16-bytes"; bad_ver[3].ulValueLength = 12;
+        CHECK(a.BeginServerHandshake(bad_srv, NULL, NULL, 0, bad_ver, 4, &rh, &rc) == (HRESULT)0x83760002L,
+              "server reject bad key");
+        a.DeleteHandle(bad_srv);
+    }
+
+    TT_WS_HTTP_HEADER *srv_hdrs = NULL;
+    ULONG srv_cnt = 0;
+    const char *sel_exts[1] = { "permessage-deflate" };
+    CHECK(a.BeginServerHandshake(srv, "superchat", sel_exts, 1, cli_hdrs, cli_cnt, &srv_hdrs, &srv_cnt) == S_OK && srv_cnt >= 5,
+          "BeginServerHandshake cnt=%lu", srv_cnt);
+
+    /* Negative client EndHandshake: tampered Sec-WebSocket-Accept must fail */
+    {
+        TT_WS_HTTP_HEADER tampered[3] = {
+            { (char *)"Upgrade", 7, (char *)"websocket", 9 },
+            { (char *)"Connection", 10, (char *)"Upgrade", 7 },
+            { (char *)"Sec-WebSocket-Accept", 20, (char *)"AAAAAAAAAAAAAAAAAAAAAAAAAAA=", 28 },
+        };
+        CHECK(a.EndClientHandshake(cli, tampered, 3, NULL, NULL, NULL) == (HRESULT)0x83760002L,
+              "client reject wrong Sec-WebSocket-Accept");
+    }
+
+    ULONG sel_ext_idx[2] = { 99, 99 }, sel_ext_cnt = 2, sel_proto_idx = 99;
+    CHECK(a.EndClientHandshake(cli, srv_hdrs, srv_cnt, sel_ext_idx, &sel_ext_cnt, &sel_proto_idx) == S_OK &&
+          sel_proto_idx == 1 && sel_ext_cnt == 1 && sel_ext_idx[0] == 0,
+          "EndClientHandshake proto=%lu ext_cnt=%lu ext0=%lu", sel_proto_idx, sel_ext_cnt, sel_ext_idx[0]);
+    CHECK(a.EndServerHandshake(srv) == S_OK, "EndServerHandshake");
+
+    /* 4. Masked Client -> Server UTF-8 message roundtrip */
+    static BYTE wire[80000], rbuf[80000];
+    {
+        const char *msg = "Hello, WebSocket! \xC3\xA9";
+        TT_WS_BUFFER sb; memset(&sb, 0, sizeof sb);
+        sb.Data.pbBuffer = (BYTE *)msg;
+        sb.Data.ulBufferLength = (ULONG)strlen(msg);
+        CHECK(a.Send(cli, TT_WS_BUF_UTF8_MSG, &sb, (PVOID)0x101) == S_OK, "cli send utf8");
+        size_t wlen = 0; PVOID dctx = NULL; int sdone = 0;
+        CHECK(ws_pump_send(&a, cli, wire, sizeof wire, &wlen, &dctx, &sdone) == 0 &&
+              sdone == 1 && dctx == (PVOID)0x101 && wlen == 2 + 4 + strlen(msg),
+              "cli pump send utf8 wlen=%zu sdone=%d", wlen, sdone);
+        CHECK((wire[0] == 0x81) && ((wire[1] & 0x80) != 0) && memcmp(wire + 6, msg, strlen(msg)) != 0,
+              "cli frame masked on wire b0=%#x b1=%#x", wire[0], wire[1]);
+
+        CHECK(a.Receive(srv, NULL, (PVOID)0x202) == S_OK, "srv queue recv utf8");
+        size_t wpos = 0, olen = 0; DWORD otype = 0; PVOID rctx = NULL;
+        CHECK(ws_pump_recv_one(&a, srv, wire, wlen, &wpos, rbuf, sizeof rbuf, &olen, &otype, NULL, &rctx) == 0 &&
+              otype == TT_WS_BUF_UTF8_MSG && olen == strlen(msg) && !memcmp(rbuf, msg, olen) && rctx == (PVOID)0x202,
+              "srv recv utf8 type=%#lx len=%zu", otype, olen);
+    }
+
+    /* 5. Unmasked Server -> Client binary message (300 bytes -> 16-bit extended length) */
+    {
+        BYTE bin[300];
+        for (int i = 0; i < 300; i++) bin[i] = (BYTE)((i * 13 + 5) & 0xFF);
+        TT_WS_BUFFER sb; memset(&sb, 0, sizeof sb);
+        sb.Data.pbBuffer = bin; sb.Data.ulBufferLength = sizeof bin;
+        CHECK(a.Send(srv, TT_WS_BUF_BIN_MSG, &sb, (PVOID)0x303) == S_OK, "srv send bin 300");
+        size_t wlen = 0; PVOID dctx = NULL; int sdone = 0;
+        CHECK(ws_pump_send(&a, srv, wire, sizeof wire, &wlen, &dctx, &sdone) == 0 &&
+              sdone == 1 && wlen == 4 + sizeof bin && wire[0] == 0x82 && wire[1] == 126,
+              "srv pump bin 300 wlen=%zu", wlen);
+
+        TT_WS_BUFFER rb_in; memset(&rb_in, 0, sizeof rb_in);
+        BYTE caller_buf[512];
+        rb_in.Data.pbBuffer = caller_buf; rb_in.Data.ulBufferLength = sizeof caller_buf;
+        CHECK(a.Receive(cli, &rb_in, (PVOID)0x404) == S_OK, "cli recv bin 300");
+        size_t wpos = 0, olen = 0; DWORD otype = 0; PVOID rctx = NULL;
+        CHECK(ws_pump_recv_one(&a, cli, wire, wlen, &wpos, rbuf, sizeof rbuf, &olen, &otype, NULL, &rctx) == 0 &&
+              otype == TT_WS_BUF_BIN_MSG && olen == sizeof bin && !memcmp(caller_buf, bin, sizeof bin) && rctx == (PVOID)0x404,
+              "cli recv bin 300 ok");
+    }
+
+    /* 6. Fragmented UTF-8 message across 3 frames + large 70000-byte binary frame (64-bit length + chunked send/recv) */
+    {
+        const char *f1 = "frag-1-", *f2 = "frag-2-", *f3 = "end";
+        TT_WS_BUFFER sb1 = { .Data = { (BYTE *)f1, 7 } };
+        TT_WS_BUFFER sb2 = { .Data = { (BYTE *)f2, 7 } };
+        TT_WS_BUFFER sb3 = { .Data = { (BYTE *)f3, 3 } };
+        CHECK(a.Send(cli, TT_WS_BUF_UTF8_FRAG, &sb1, (PVOID)1) == S_OK &&
+              a.Send(cli, TT_WS_BUF_UTF8_FRAG, &sb2, (PVOID)2) == S_OK &&
+              a.Send(cli, TT_WS_BUF_UTF8_MSG,  &sb3, (PVOID)3) == S_OK, "cli send 3 fragments");
+        size_t wlen = 0; int sdone = 0;
+        CHECK(ws_pump_send(&a, cli, wire, sizeof wire, &wlen, NULL, &sdone) == 0 && sdone == 3, "pump 3 fragments");
+        char assembled[64] = ""; size_t alen = 0, wpos = 0;
+        DWORD types[3] = { 0, 0, 0 };
+        for (int i = 0; i < 3; i++) {
+            CHECK(a.Receive(srv, NULL, (PVOID)(ULONG_PTR)(10 + i)) == S_OK, "srv queue frag %d", i);
+            size_t olen = 0;
+            CHECK(ws_pump_recv_one(&a, srv, wire, wlen, &wpos, rbuf, sizeof rbuf, &olen, &types[i], NULL, NULL) == 0,
+                  "srv recv frag %d", i);
+            memcpy(assembled + alen, rbuf, olen); alen += olen;
+        }
+        assembled[alen] = 0;
+        CHECK(types[0] == TT_WS_BUF_UTF8_FRAG && types[1] == TT_WS_BUF_UTF8_FRAG && types[2] == TT_WS_BUF_UTF8_MSG &&
+              !strcmp(assembled, "frag-1-frag-2-end"), "fragments '%s'", assembled);
+
+        static BYTE big[70000], big_out[70000];
+        for (size_t i = 0; i < sizeof big; i++) big[i] = (BYTE)((i * 29 + 11) & 0xFF);
+        TT_WS_BUFFER sbig = { .Data = { big, sizeof big } };
+        CHECK(a.Send(cli, TT_WS_BUF_BIN_MSG, &sbig, (PVOID)0x70) == S_OK, "cli send 70000");
+        wlen = 0; sdone = 0;
+        CHECK(ws_pump_send(&a, cli, wire, sizeof wire, &wlen, NULL, &sdone) == 0 && sdone == 1 &&
+              wlen == 2 + 8 + 4 + sizeof big && (wire[1] & 0x7F) == 127, "cli pump 70000 wlen=%zu", wlen);
+        size_t got_total = 0; wpos = 0; DWORD last_type = 0;
+        while (got_total < sizeof big) {
+            CHECK(a.Receive(srv, NULL, NULL) == S_OK, "srv queue big");
+            size_t olen = 0;
+            CHECK(ws_pump_recv_one(&a, srv, wire, wlen, &wpos, rbuf, sizeof rbuf, &olen, &last_type, NULL, NULL) == 0,
+                  "srv recv big chunk");
+            memcpy(big_out + got_total, rbuf, olen);
+            got_total += olen;
+        }
+        CHECK(got_total == sizeof big && last_type == TT_WS_BUF_BIN_MSG && !memcmp(big, big_out, sizeof big),
+              "70000-byte binary roundtrip");
+    }
+
+    /* 7. PING -> automatic PONG reply + CLOSE handshake */
+    {
+        const char *pmsg = "ping42", *after = "after-ping";
+        TT_WS_BUFFER sp = { .Data = { (BYTE *)pmsg, 6 } };
+        TT_WS_BUFFER sa = { .Data = { (BYTE *)after, 10 } };
+        CHECK(a.Send(cli, TT_WS_BUF_PING_PONG, &sp, (PVOID)0x50) == S_OK, "cli send ping");
+        CHECK(a.Send(cli, TT_WS_BUF_UTF8_MSG, &sa, (PVOID)0x51) == S_OK, "cli send after-ping");
+        size_t wlen = 0; int sdone = 0;
+        CHECK(ws_pump_send(&a, cli, wire, sizeof wire, &wlen, NULL, &sdone) == 0 && sdone == 2, "pump ping+msg");
+
+        CHECK(a.Receive(srv, NULL, (PVOID)0x52) == S_OK, "srv recv after ping");
+        size_t wpos = 0, olen = 0; DWORD otype = 0;
+        CHECK(ws_pump_recv_one(&a, srv, wire, wlen, &wpos, rbuf, sizeof rbuf, &olen, &otype, NULL, NULL) == 0 &&
+              otype == TT_WS_BUF_UTF8_MSG && olen == 10 && !memcmp(rbuf, after, 10),
+              "srv transparently handled ping and delivered after-ping");
+
+        /* Server send queue must now contain automatic unmasked PONG frame with "ping42" */
+        BYTE pong_wire[128]; size_t pwlen = 0; int pdone = 0;
+        CHECK(ws_pump_send(&a, srv, pong_wire, sizeof pong_wire, &pwlen, NULL, &pdone) == 0 &&
+              pdone == 0 && pwlen == 8 && pong_wire[0] == 0x8A && pong_wire[1] == 6 &&
+              !memcmp(pong_wire + 2, pmsg, 6), "auto pong frame pwlen=%zu b0=%#x", pwlen, pong_wire[0]);
+
+        /* Client CLOSE(1000, "goodbye") -> Server receives CloseStatus */
+        TT_WS_BUFFER sc; memset(&sc, 0, sizeof sc);
+        sc.CloseStatus.pbReason = (BYTE *)"goodbye";
+        sc.CloseStatus.ulReasonLength = 7;
+        sc.CloseStatus.usStatus = 1000;
+        CHECK(a.Send(cli, TT_WS_BUF_CLOSE, &sc, (PVOID)0x60) == S_OK, "cli send close");
+        wlen = 0; sdone = 0;
+        CHECK(ws_pump_send(&a, cli, wire, sizeof wire, &wlen, NULL, &sdone) == 0 && sdone == 1, "pump close");
+        CHECK(a.Receive(srv, NULL, (PVOID)0x61) == S_OK, "srv queue recv close");
+        wpos = 0; olen = 0; otype = 0; USHORT cstat = 0;
+        CHECK(ws_pump_recv_one(&a, srv, wire, wlen, &wpos, rbuf, sizeof rbuf, &olen, &otype, &cstat, NULL) == 0 &&
+              otype == TT_WS_BUF_CLOSE && cstat == 1000 && olen == 7 && !memcmp(rbuf, "goodbye", 7),
+              "srv recv close status=%u len=%zu", cstat, olen);
+    }
+
+    /* 8. Abort & Delete safety */
+    {
+        a.AbortHandle(cli);
+        TT_WS_BUFFER sb = { .Data = { (BYTE *)"x", 1 } };
+        CHECK(a.Send(cli, TT_WS_BUF_UTF8_MSG, &sb, NULL) == (HRESULT)0x80004004L, "send after abort");
+        CHECK(a.Receive(cli, NULL, NULL) == (HRESULT)0x80004004L, "recv after abort");
+        TT_WS_BUFFER b[1]; ULONG bc = 1; int act = 99; PVOID actx = (PVOID)1;
+        CHECK(a.GetAction(cli, TT_WS_QUEUE_ALL, b, &bc, &act, NULL, NULL, &actx) == S_OK && act == TT_WS_ACT_NONE,
+              "GetAction after abort");
+        a.DeleteHandle(cli);
+        a.DeleteHandle(cli);   /* double delete safe */
+        a.DeleteHandle(NULL);  /* NULL delete safe */
+        a.DeleteHandle(srv);
+    }
+
+    FreeLibrary(mod);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: winhttp PORT\n"); return 2; }
@@ -788,6 +1296,8 @@ int main(int argc, char **argv)
     async_tests();
     url_tests();
     proxy_tests();
+    reset_autoproxy_tests();
+    websocket_dll_tests();
     if (argc > 2) {
         tls_port = (INTERNET_PORT)atoi(argv[2]);
         tls_sync_tests();
