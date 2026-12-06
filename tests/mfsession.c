@@ -2748,6 +2748,21 @@ static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_stre
 
     CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &h) == S_OK && h);
     if (h) {
+        /* H2: canonical IUnknown identity & COM symmetry between IMFStreamSink and IMFMediaTypeHandler */
+        IMFMediaTypeHandler *h_qi = NULL;
+        IMFStreamSink *ss_back = NULL;
+        IUnknown *u_ss = NULL, *u_h = NULL, *u_hqi = NULL;
+        CHECK(IMFStreamSink_QueryInterface(ss, &IID_IMFMediaTypeHandler, (void **)&h_qi) == S_OK && h_qi == h);
+        CHECK(IMFMediaTypeHandler_QueryInterface(h, &IID_IMFStreamSink, (void **)&ss_back) == S_OK && ss_back == ss);
+        CHECK(IMFStreamSink_QueryInterface(ss, &IID_IUnknown, (void **)&u_ss) == S_OK && u_ss);
+        CHECK(IMFMediaTypeHandler_QueryInterface(h, &IID_IUnknown, (void **)&u_h) == S_OK && u_h == u_ss);
+        CHECK(IMFMediaTypeHandler_QueryInterface(h_qi, &IID_IUnknown, (void **)&u_hqi) == S_OK && u_hqi == u_ss);
+        if (u_hqi) IUnknown_Release(u_hqi);
+        if (u_h) IUnknown_Release(u_h);
+        if (u_ss) IUnknown_Release(u_ss);
+        if (ss_back) IMFStreamSink_Release(ss_back);
+        if (h_qi) IMFMediaTypeHandler_Release(h_qi);
+
         DWORD mcount = 0;
         CHECK(IMFMediaTypeHandler_GetMajorType(h, &major) == S_OK && IsEqualGUID(&major, first_major));
         CHECK(IMFMediaTypeHandler_GetMediaTypeCount(h, &mcount) == S_OK && mcount >= 1);
@@ -2811,12 +2826,171 @@ static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_stre
         IMFFinalizableMediaSink_Release(fin);
     }
 
+    /* L3: SetCurrentMediaType rejected after BeginFinalize */
+    if (set_type) {
+        IMFMediaTypeHandler *h2 = NULL;
+        if (IMFStreamSink_GetMediaTypeHandler(ss, &h2) == S_OK && h2) {
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h2, set_type) == MF_E_INVALIDREQUEST);
+            IMFMediaTypeHandler_Release(h2);
+        }
+    }
+
     CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
     CHECK(IMFMediaSink_Shutdown(sink) == MF_E_SHUTDOWN);
     CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == MF_E_SHUTDOWN);
     CHECK(IMFStreamSink_Flush(ss) == MF_E_STREAMSINK_REMOVED);
     IMFStreamSink_Release(ss);
 }
+
+/* C1: Custom IMFByteStream that reentrantly invokes ProcessSample, BeginFinalize, and Shutdown inside Write() */
+typedef struct {
+    IMFByteStream iface;
+    LONG ref;
+    IMFMediaSink *sink;
+    IMFStreamSink *ss;
+    IMFSample *reent_sample;
+    IMFAsyncCallback *dummy_cb;
+    int writes;
+    HRESULT reent_sample_hr;
+    HRESULT reent_fin_hr;
+    HRESULT reent_shutdown_hr;
+    QWORD pos, len;
+} ReentByteStream;
+
+static HRESULT WINAPI rbs_qi(IMFByteStream *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFByteStream)) { *out = t; IMFByteStream_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rbs_addref(IMFByteStream *t) { return InterlockedIncrement(&((ReentByteStream *)t)->ref); }
+static ULONG WINAPI rbs_release(IMFByteStream *t) { return InterlockedDecrement(&((ReentByteStream *)t)->ref); }
+static HRESULT WINAPI rbs_caps(IMFByteStream *t, DWORD *c) { (void)t; *c = MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE; return S_OK; }
+static HRESULT WINAPI rbs_getlen(IMFByteStream *t, QWORD *l) { *l = ((ReentByteStream *)t)->len; return S_OK; }
+static HRESULT WINAPI rbs_setlen(IMFByteStream *t, QWORD l) { ((ReentByteStream *)t)->len = l; return S_OK; }
+static HRESULT WINAPI rbs_getpos(IMFByteStream *t, QWORD *p) { *p = ((ReentByteStream *)t)->pos; return S_OK; }
+static HRESULT WINAPI rbs_setpos(IMFByteStream *t, QWORD p) { ((ReentByteStream *)t)->pos = p; return S_OK; }
+static HRESULT WINAPI rbs_iseos(IMFByteStream *t, BOOL *e) { *e = ((ReentByteStream *)t)->pos >= ((ReentByteStream *)t)->len; return S_OK; }
+static HRESULT WINAPI rbs_read(IMFByteStream *t, BYTE *b, ULONG cb, ULONG *r) { (void)t; (void)b; (void)cb; *r = 0; return S_OK; }
+static HRESULT WINAPI rbs_bread(IMFByteStream *t, BYTE *b, ULONG cb, IMFAsyncCallback *c, IUnknown *s) { (void)t; (void)b; (void)cb; (void)c; (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI rbs_eread(IMFByteStream *t, IMFAsyncResult *r, ULONG *c) { (void)t; (void)r; *c = 0; return E_NOTIMPL; }
+static HRESULT WINAPI rbs_write(IMFByteStream *t, const BYTE *b, ULONG cb, ULONG *w)
+{
+    (void)b;
+    ReentByteStream *r = (ReentByteStream *)t;
+    r->writes++;
+    if (r->writes == 1 && r->sink && r->ss) {
+        if (r->reent_sample) r->reent_sample_hr = IMFStreamSink_ProcessSample(r->ss, r->reent_sample);
+        IMFFinalizableMediaSink *fin = NULL;
+        if (IMFMediaSink_QueryInterface(r->sink, &IID_IMFFinalizableMediaSink, (void **)&fin) == S_OK && fin) {
+            r->reent_fin_hr = IMFFinalizableMediaSink_BeginFinalize(fin, r->dummy_cb, NULL);
+            IMFFinalizableMediaSink_Release(fin);
+        }
+        r->reent_shutdown_hr = IMFMediaSink_Shutdown(r->sink);
+    }
+    r->pos += cb;
+    if (r->pos > r->len) r->len = r->pos;
+    if (w) *w = cb;
+    return S_OK;
+}
+static HRESULT WINAPI rbs_bwrite(IMFByteStream *t, const BYTE *b, ULONG cb, IMFAsyncCallback *c, IUnknown *s) { (void)t; (void)b; (void)cb; (void)c; (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI rbs_ewrite(IMFByteStream *t, IMFAsyncResult *r, ULONG *c) { (void)t; (void)r; *c = 0; return E_NOTIMPL; }
+static HRESULT WINAPI rbs_seek(IMFByteStream *t, MFBYTESTREAM_SEEK_ORIGIN o, LONGLONG off, DWORD f, QWORD *p)
+{
+    (void)f;
+    ReentByteStream *r = (ReentByteStream *)t;
+    QWORD base = (o == msoCurrent) ? r->pos : 0;
+    r->pos = (QWORD)((LONGLONG)base + off);
+    if (p) *p = r->pos;
+    return S_OK;
+}
+static HRESULT WINAPI rbs_flush(IMFByteStream *t) { (void)t; return S_OK; }
+static HRESULT WINAPI rbs_close(IMFByteStream *t) { (void)t; return S_OK; }
+static IMFByteStreamVtbl rbs_vtbl = {
+    rbs_qi, rbs_addref, rbs_release, rbs_caps, rbs_getlen, rbs_setlen, rbs_getpos, rbs_setpos, rbs_iseos,
+    rbs_read, rbs_bread, rbs_eread, rbs_write, rbs_bwrite, rbs_ewrite, rbs_seek, rbs_flush, rbs_close
+};
+
+/* L2: Custom IMFMediaBuffer returning S_OK with p == NULL and len > 0 */
+typedef struct { IMFMediaBuffer iface; LONG ref; } NullPtrBuf;
+static HRESULT WINAPI npb_qi(IMFMediaBuffer *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaBuffer)) { *out = t; IMFMediaBuffer_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI npb_addref(IMFMediaBuffer *t) { return InterlockedIncrement(&((NullPtrBuf *)t)->ref); }
+static ULONG WINAPI npb_release(IMFMediaBuffer *t) { return InterlockedDecrement(&((NullPtrBuf *)t)->ref); }
+static HRESULT WINAPI npb_lock(IMFMediaBuffer *t, BYTE **p, DWORD *m, DWORD *c) { (void)t; *p = NULL; if (m) *m = 16; if (c) *c = 16; return S_OK; }
+static HRESULT WINAPI npb_unlock(IMFMediaBuffer *t) { (void)t; return S_OK; }
+static HRESULT WINAPI npb_getcur(IMFMediaBuffer *t, DWORD *n) { (void)t; *n = 16; return S_OK; }
+static HRESULT WINAPI npb_setcur(IMFMediaBuffer *t, DWORD n) { (void)t; (void)n; return S_OK; }
+static HRESULT WINAPI npb_getmax(IMFMediaBuffer *t, DWORD *n) { (void)t; *n = 16; return S_OK; }
+static IMFMediaBufferVtbl npb_vtbl = { npb_qi, npb_addref, npb_release, npb_lock, npb_unlock, npb_getcur, npb_setcur, npb_getmax };
+
+/* L4: Custom IMFPresentationClock whose AddClockStateSink fails with MF_E_SHUTDOWN */
+typedef struct { IMFPresentationClock iface; LONG ref; } FailClock;
+static HRESULT WINAPI fc_qi(IMFPresentationClock *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFClock) || IsEqualIID(iid, &IID_IMFPresentationClock)) { *out = t; IMFPresentationClock_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI fc_addref(IMFPresentationClock *t) { return InterlockedIncrement(&((FailClock *)t)->ref); }
+static ULONG WINAPI fc_release(IMFPresentationClock *t) { return InterlockedDecrement(&((FailClock *)t)->ref); }
+static HRESULT WINAPI fc_caps(IMFPresentationClock *t, DWORD *c) { (void)t; *c = 0; return S_OK; }
+static HRESULT WINAPI fc_corr(IMFPresentationClock *t, DWORD r, LONGLONG *c, MFTIME *s) { (void)t; (void)r; *c = 0; *s = 0; return S_OK; }
+static HRESULT WINAPI fc_ckey(IMFPresentationClock *t, DWORD *k) { (void)t; *k = 0; return S_OK; }
+static HRESULT WINAPI fc_state(IMFPresentationClock *t, DWORD r, MFCLOCK_STATE *s) { (void)t; (void)r; *s = MFCLOCK_STATE_INVALID; return S_OK; }
+static HRESULT WINAPI fc_props(IMFPresentationClock *t, MFCLOCK_PROPERTIES *p) { (void)t; memset(p, 0, sizeof *p); return S_OK; }
+static HRESULT WINAPI fc_setts(IMFPresentationClock *t, IMFPresentationTimeSource *s) { (void)t; (void)s; return S_OK; }
+static HRESULT WINAPI fc_getts(IMFPresentationClock *t, IMFPresentationTimeSource **s) { (void)t; *s = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fc_time(IMFPresentationClock *t, MFTIME *m) { (void)t; *m = 0; return S_OK; }
+static HRESULT WINAPI fc_addsink(IMFPresentationClock *t, IMFClockStateSink *s) { (void)t; (void)s; return MF_E_SHUTDOWN; }
+static HRESULT WINAPI fc_remsink(IMFPresentationClock *t, IMFClockStateSink *s) { (void)t; (void)s; return S_OK; }
+static HRESULT WINAPI fc_start(IMFPresentationClock *t, LONGLONG o) { (void)t; (void)o; return S_OK; }
+static HRESULT WINAPI fc_stop(IMFPresentationClock *t) { (void)t; return S_OK; }
+static HRESULT WINAPI fc_pause(IMFPresentationClock *t) { (void)t; return S_OK; }
+static IMFPresentationClockVtbl fc_vtbl = {
+    fc_qi, fc_addref, fc_release, fc_caps, fc_corr, fc_ckey, fc_state, fc_props,
+    fc_setts, fc_getts, fc_time, fc_addsink, fc_remsink, fc_start, fc_stop, fc_pause
+};
+
+/* H1: IMFAsyncCallback whose synchronous GetParameters() reentrantly calls SequencerSource */
+typedef struct {
+    IMFAsyncCallback iface;
+    LONG ref;
+    IMFMediaSource *ms;
+    IMFSequencerSource_t *seq;
+    MFSequencerElementId seg_id;
+    int params_calls;
+    HRESULT reent_caps_hr;
+    HRESULT reent_flags_hr;
+    HANDLE done;
+} ReentSeqCb;
+
+static HRESULT WINAPI rsc_qi(IMFAsyncCallback *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFAsyncCallback)) { *out = t; IMFAsyncCallback_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rsc_addref(IMFAsyncCallback *t) { return InterlockedIncrement(&((ReentSeqCb *)t)->ref); }
+static ULONG WINAPI rsc_release(IMFAsyncCallback *t) { return InterlockedDecrement(&((ReentSeqCb *)t)->ref); }
+static HRESULT WINAPI rsc_params(IMFAsyncCallback *t, DWORD *f, DWORD *q)
+{
+    (void)f; (void)q;
+    ReentSeqCb *c = (ReentSeqCb *)t;
+    c->params_calls++;
+    DWORD caps = 0;
+    if (c->ms) c->reent_caps_hr = IMFMediaSource_GetCharacteristics(c->ms, &caps);
+    if (c->seq && c->seg_id) c->reent_flags_hr = c->seq->lpVtbl->UpdateTopologyFlags(c->seq, c->seg_id, 0);
+    return E_NOTIMPL;
+}
+static HRESULT WINAPI rsc_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
+{
+    (void)r;
+    ReentSeqCb *c = (ReentSeqCb *)t;
+    if (c->done) SetEvent(c->done);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl rsc_vtbl = { rsc_qi, rsc_addref, rsc_release, rsc_params, rsc_invoke };
 
 static void test_archive_sinks_basic(void)
 {
@@ -2893,6 +3067,75 @@ static void test_archive_sinks_basic(void)
     CHECK(pADTS(bs, aac, &sink) == S_OK && sink);
     if (sink) { check_archive_sink_lifecycle(sink, 1, TRUE, &MFMediaType_Audio, NULL); CHECK(IMFMediaSink_Release(sink) == 0); sink = NULL; }
 
+    /* C1 + L2 + L4 regressions: reentrant Shutdown/ProcessSample/BeginFinalize inside IMFByteStream::Write,
+     * NULL-data buffer Lock (L2), and failed AddClockStateSink rollback (L4) */
+    {
+        AsyncCb dummy = { { &ac_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+        ReentByteStream rbs = { { &rbs_vtbl }, 1, NULL, NULL, NULL, &dummy.iface, 0, E_FAIL, E_FAIL, E_FAIL, 0, 0 };
+        CHECK(pMP3(&rbs.iface, &sink) == S_OK && sink);
+        if (sink) {
+            /* L4: AddClockStateSink returning MF_E_SHUTDOWN rolls back clock_ */
+            FailClock fc = { { &fc_vtbl }, 1 };
+            IMFPresentationClock *got_clk = (IMFPresentationClock *)1;
+            CHECK(IMFMediaSink_SetPresentationClock(sink, &fc.iface) == MF_E_SHUTDOWN);
+            CHECK(fc.ref == 1);
+            CHECK(IMFMediaSink_GetPresentationClock(sink, &got_clk) == MF_E_NO_CLOCK && !got_clk);
+
+            IMFStreamSink *ss = NULL;
+            IMFMediaTypeHandler *h = NULL;
+            IMFPresentationClock *clk = NULL;
+            CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &h) == S_OK && h);
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, mp3) == S_OK);
+            IMFMediaTypeHandler_Release(h);
+
+            MFCreatePresentationClock(&clk);
+            IMFPresentationTimeSource *ts = NULL;
+            MFCreateSystemTimeSource(&ts);
+            if (ts) { IMFPresentationClock_SetTimeSource(clk, ts); IMFPresentationTimeSource_Release(ts); }
+            CHECK(IMFMediaSink_SetPresentationClock(sink, clk) == S_OK);
+            CHECK(IMFPresentationClock_Start(clk, 0) == S_OK);
+
+            /* L2: Lock returning S_OK with p == NULL && len == 16 must fail with E_INVALIDARG */
+            {
+                NullPtrBuf npb = { { &npb_vtbl }, 1 };
+                IMFSample *bad = NULL;
+                MFCreateSample(&bad);
+                IMFSample_AddBuffer(bad, &npb.iface);
+                CHECK(IMFStreamSink_ProcessSample(ss, bad) == E_INVALIDARG);
+                IMFSample_Release(bad);
+                CHECK(npb.ref == 1);
+            }
+
+            /* C1: trigger Write() -> reentrant ProcessSample/BeginFinalize rejected, reentrant Shutdown deferred safely */
+            BYTE fake_mp3[64];
+            memset(fake_mp3, 0, sizeof fake_mp3);
+            fake_mp3[0] = 0xFF; fake_mp3[1] = 0xFB; fake_mp3[2] = 0x90; fake_mp3[3] = 0x00;
+            IMFSample *smp1 = make_sample(fake_mp3, sizeof fake_mp3, 0, 261224);
+            IMFSample *smp2 = make_sample(fake_mp3, sizeof fake_mp3, 261224, 261224);
+            rbs.sink = sink;
+            rbs.ss = ss;
+            rbs.reent_sample = smp2;
+            HRESULT phr = IMFStreamSink_ProcessSample(ss, smp1);
+            CHECK(phr == S_OK);
+            CHECK(rbs.writes >= 1);
+            CHECK(rbs.reent_sample_hr == MF_E_INVALIDREQUEST);
+            CHECK(rbs.reent_fin_hr == MF_E_INVALIDREQUEST);
+            CHECK(rbs.reent_shutdown_hr == S_OK);
+            CHECK(IMFMediaSink_Shutdown(sink) == MF_E_SHUTDOWN);
+            CHECK(rbs.ref == 1);   /* deferred teardown released sink's bs_ reference cleanly */
+
+            IMFSample_Release(smp1);
+            IMFSample_Release(smp2);
+            IMFPresentationClock_Stop(clk);
+            IMFPresentationClock_Release(clk);
+            IMFStreamSink_Release(ss);
+            CHECK(IMFMediaSink_Release(sink) == 0);
+            sink = NULL;
+        }
+        CloseHandle(dummy.done);
+    }
+
     IMFMediaType_Release(h264);
     IMFMediaType_Release(rgb);
     IMFMediaType_Release(aac);
@@ -2935,6 +3178,23 @@ static void test_sequencer_source(void)
     IMFPresentationDescriptor *pd = (IMFPresentationDescriptor *)1;
     CHECK(IMFMediaSource_CreatePresentationDescriptor(ms, &pd) == MF_E_NOT_INITIALIZED && !pd);
 
+    /* M4: Start on empty queue fails with MF_E_NOT_INITIALIZED */
+    {
+        IMFMediaType *omt = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+        IMFStreamDescriptor *osd = NULL;
+        IMFPresentationDescriptor *tmp_pd = NULL;
+        if (MFCreateStreamDescriptor(0, 1, &omt, &osd) == S_OK && osd) {
+            MFCreatePresentationDescriptor(1, &osd, &tmp_pd);
+            IMFStreamDescriptor_Release(osd);
+        }
+        IMFMediaType_Release(omt);
+        if (tmp_pd) {
+            PROPVARIANT empty_pos; PropVariantInit(&empty_pos);
+            CHECK(IMFMediaSource_Start(ms, tmp_pd, &GUID_NULL, &empty_pos) == MF_E_NOT_INITIALIZED);
+            IMFPresentationDescriptor_Release(tmp_pd);
+        }
+    }
+
     IMFTopology *t1 = NULL, *t2 = NULL, *t3 = NULL, *got_topo = NULL;
     MFCreateTopology(&t1); MFCreateTopology(&t2); MFCreateTopology(&t3);
     MFSequencerElementId id1 = 0, id2 = 0, id3 = 0, got_id = 0;
@@ -2947,6 +3207,15 @@ static void test_sequencer_source(void)
     pd = NULL;
     CHECK(IMFMediaSource_CreatePresentationDescriptor(ms, &pd) == S_OK && pd);
     if (pd) {
+        /* L5: EmptyPresentationDescriptor error-code parity (E_POINTER / E_INVALIDARG) */
+        BOOL sel = TRUE;
+        IMFStreamDescriptor *sd_dummy = (IMFStreamDescriptor *)1;
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 0, NULL, &sd_dummy) == E_POINTER);
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 0, &sel, NULL) == E_POINTER);
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 0, &sel, &sd_dummy) == E_INVALIDARG && !sel && !sd_dummy);
+        CHECK(IMFPresentationDescriptor_SelectStream(pd, 0) == E_INVALIDARG);
+        CHECK(IMFPresentationDescriptor_DeselectStream(pd, 0) == E_INVALIDARG);
+
         CHECK(seq->lpVtbl->GetPresentationContext(seq, NULL, &got_id, NULL) == E_POINTER);
         CHECK(seq->lpVtbl->GetPresentationContext(seq, pd, &got_id, &got_topo) == S_OK && got_id == id1 && got_topo == t1);
         if (got_topo) { IMFTopology_Release(got_topo); got_topo = NULL; }
@@ -2965,13 +3234,26 @@ static void test_sequencer_source(void)
         }
     }
 
-    CHECK(seq->lpVtbl->UpdateTopology(seq, 99999, t3) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
-    CHECK(seq->lpVtbl->UpdateTopology(seq, id2, NULL) == E_POINTER);
-    CHECK(seq->lpVtbl->UpdateTopology(seq, id2, t3) == S_OK);
-    CHECK(wait_event(gen, MESequencerSourceTopologyUpdated, 2000, NULL) == S_OK);
+    /* H1: synchronous reentrancy from IMFAsyncCallback::GetParameters during UpdateTopology must not deadlock */
+    {
+        ReentSeqCb rsc = { { &rsc_vtbl }, 1, ms, seq, id2, 0, E_FAIL, E_FAIL, CreateEventW(NULL, FALSE, FALSE, NULL) };
+        CHECK(IMFMediaEventGenerator_BeginGetEvent(gen, &rsc.iface, NULL) == S_OK);
+        CHECK(seq->lpVtbl->UpdateTopology(seq, 99999, t3) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
+        CHECK(seq->lpVtbl->UpdateTopology(seq, id2, NULL) == E_POINTER);
+        CHECK(seq->lpVtbl->UpdateTopology(seq, id2, t3) == S_OK);
+        CHECK(WaitForSingleObject(rsc.done, 5000) == WAIT_OBJECT_0);
+        CHECK(rsc.params_calls >= 1 && rsc.reent_caps_hr == S_OK && rsc.reent_flags_hr == S_OK);
+        for (int i = 0; i < 200 && InterlockedCompareExchange(&rsc.ref, 0, 0) > 1; i++) Sleep(5);
+        CHECK(rsc.ref == 1);
+        CloseHandle(rsc.done);
+    }
 
     CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, 99999, 0) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
     CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, 0x2) == E_INVALIDARG);
+    /* L6: setting SequencerTopologyFlags_Last on an earlier (non-last) segment blocks AppendTopology */
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id1, SequencerTopologyFlags_Last) == S_OK);
+    CHECK(seq->lpVtbl->AppendTopology(seq, t3, 0, &id3) == MF_E_INVALIDREQUEST);
+    CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id1, 0) == S_OK);
     CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, SequencerTopologyFlags_Last) == S_OK);
     CHECK(seq->lpVtbl->AppendTopology(seq, t3, 0, &id3) == MF_E_INVALIDREQUEST);
     CHECK(seq->lpVtbl->UpdateTopologyFlags(seq, id2, 0) == S_OK);
@@ -2982,6 +3264,28 @@ static void test_sequencer_source(void)
     CHECK(seq->lpVtbl->DeleteTopology(seq, id1) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
 
     if (pd) {
+        /* M4: GUID_NULL rejects bad VT; MF_TIME_FORMAT_SEGMENT_OFFSET validates segment ID & forwards offset */
+        PROPVARIANT bad_pos; PropVariantInit(&bad_pos); bad_pos.vt = VT_UI4; bad_pos.ulVal = 7;
+        CHECK(IMFMediaSource_Start(ms, pd, &GUID_NULL, &bad_pos) == E_INVALIDARG);
+        static const GUID fmt_seg_off = { 0xc8b8be77, 0x869c, 0x431d, { 0x81, 0x2e, 0x16, 0x96, 0x93, 0xf6, 0x5a, 0x39 } };
+        typedef HRESULT (WINAPI *mk_seg_off_t)(MFSequencerElementId, MFTIME, PROPVARIANT *);
+        mk_seg_off_t pSegOff = (mk_seg_off_t)(void *)GetProcAddress(hmf, "MFCreateSequencerSegmentOffset");
+        CHECK(pSegOff != NULL);
+        if (pSegOff) {
+            PROPVARIANT seg_bad, seg_ok, started_val;
+            PropVariantInit(&seg_bad); PropVariantInit(&seg_ok); PropVariantInit(&started_val);
+            CHECK(IMFMediaSource_Start(ms, pd, &fmt_seg_off, &bad_pos) == E_INVALIDARG);
+            CHECK(pSegOff(99999, 50000, &seg_bad) == S_OK);
+            CHECK(IMFMediaSource_Start(ms, pd, &fmt_seg_off, &seg_bad) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
+            PropVariantClear(&seg_bad);
+            CHECK(pSegOff(id2, 123456, &seg_ok) == S_OK);
+            CHECK(IMFMediaSource_Start(ms, pd, &fmt_seg_off, &seg_ok) == S_OK);
+            CHECK(wait_event(gen, MESourceStarted, 2000, &started_val) == S_OK &&
+                  started_val.vt == VT_I8 && started_val.hVal.QuadPart == 123456);
+            PropVariantClear(&started_val);
+            PropVariantClear(&seg_ok);
+        }
+
         PROPVARIANT start; PropVariantInit(&start); start.vt = VT_I8; start.hVal.QuadPart = 0;
         CHECK(IMFMediaSource_Start(ms, pd, &GUID_NULL, &start) == S_OK);
         CHECK(wait_event(gen, MESourceStarted, 2000, NULL) == S_OK);
