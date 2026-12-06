@@ -2171,6 +2171,52 @@ static void test_parity_vm_sections_ww(void)
         CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_bad_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
         CHECK_EQ((ULONG)pCreateSecEx(&h, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL, (const P367_EXTP *)bad_ptr, 1), ST_AV);
 
+        /* 367-review M1: nested pointers in absolute SD & offsets in self-relative SD must be probed */
+        {
+            SECURITY_DESCRIPTOR abs_sd;
+            memset(&abs_sd, 0, sizeof abs_sd);
+            abs_sd.Revision = 1;
+            abs_sd.Owner = bad_ptr;
+            P367_OA oa_sd = { sizeof oa_sd, NULL, NULL, 0, &abs_sd, NULL };
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+            abs_sd.Owner = kern_ptr;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+            p367_arm_guard(gp);
+            abs_sd.Owner = gp;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_GUARD);
+            abs_sd.Owner = NULL; abs_sd.Group = bad_ptr;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+            abs_sd.Group = NULL; abs_sd.Control = SE_DACL_PRESENT; abs_sd.Dacl = (PACL)bad_ptr;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+            p367_arm_guard(gp);
+            abs_sd.Dacl = (PACL)gp;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_GUARD);
+            abs_sd.Control = SE_SACL_PRESENT; abs_sd.Dacl = NULL; abs_sd.Sacl = (PACL)bad_ptr;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+
+            /* Self-relative SD with offset into guard / noaccess / out-of-range page */
+            BYTE *sd2 = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(sd2 != NULL);
+            if (sd2) {
+                SECURITY_DESCRIPTOR_RELATIVE *rsd = (SECURITY_DESCRIPTOR_RELATIVE *)sd2;
+                memset(rsd, 0, sizeof *rsd);
+                rsd->Revision = 1;
+                rsd->Control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+                rsd->Owner = 0x1000;
+                P367_OA oa_rsd = { sizeof oa_rsd, NULL, NULL, 0, rsd, NULL };
+                p367_arm_guard(sd2 + 0x1000);
+                CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_GUARD);
+                DWORD op = 0;
+                CHECK(VirtualProtect(sd2 + 0x1000, 4096, PAGE_NOACCESS, &op));
+                CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+                rsd->Owner = 0; rsd->Dacl = 0x1000;
+                CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+                rsd->Dacl = 0x70000000u;
+                CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+                VirtualFree(sd2, 0, MEM_RELEASE);
+            }
+        }
+
         /* NtOpenSection: guard + kernel + non-KnownDll bad ObjectName/Buffer */
         const WCHAR nm[] = L"\\BaseNamedObjects\\tt_p367_probe_sec";
         UNICODE_STRING u_nm = { sizeof nm - 2, sizeof nm, (PWSTR)nm };
@@ -2184,6 +2230,18 @@ static void test_parity_vm_sections_ww(void)
         CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, (const P367_OA *)gp), ST_GUARD);
         CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, &oa_bad_on), ST_AV);
         CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, &oa_bad_buf), ST_AV);
+
+        /* 367-review L1: NtOpenSection ignores oa->SecurityDescriptor (matching ObOpenObjectByName) */
+        {
+            HANDLE sc = NULL, so = NULL;
+            CHECK_EQ(pCreateSec(&sc, SECTION_ALL_ACCESS, &oa_nm, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), 0);
+            if (sc) {
+                P367_OA oa_ign_sd = { sizeof oa_ign_sd, NULL, &u_nm, 0, bad_ptr, NULL };
+                CHECK_EQ(pOpenSec(&so, SECTION_MAP_READ, &oa_ign_sd), 0);
+                if (so) CloseHandle(so);
+                CloseHandle(sc);
+            }
+        }
     }
 
     /* ---- A4: NtMapViewOfSection{,Ex} pointer probes ---- */
