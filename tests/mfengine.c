@@ -27,6 +27,7 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <mfmediaengine.h>
+#include <mfplay.h>
 #include <wincodec.h>
 
 static int fails;
@@ -1966,6 +1967,583 @@ static void test_evr_and_video_format(void)
     FreeLibrary(evr);
 }
 
+/* ------------------------------------------------------------------ Topic 400: mfplay.dll MFPCreateMediaPlayer */
+
+static void *mfp_find_pe_eat(HMODULE mod, const char *name)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
+    const IMAGE_DATA_DIRECTORY *ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!ed->VirtualAddress || !ed->Size) return NULL;
+    const IMAGE_EXPORT_DIRECTORY *exp = (const IMAGE_EXPORT_DIRECTORY *)(base + ed->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + exp->AddressOfNames);
+    const WORD *ords = (const WORD *)(base + exp->AddressOfNameOrdinals);
+    const DWORD *funcs = (const DWORD *)(base + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
+        const char *en = (const char *)(base + names[i]);
+        if (!strcmp(en, name)) return (void *)(base + funcs[ords[i]]);
+    }
+    return NULL;
+}
+
+#define MFP_MAXEV 128
+typedef struct {
+    IMFPMediaPlayerCallback iface;
+    LONG ref;
+    CRITICAL_SECTION cs;
+    HANDLE signal;
+    int n;
+    MFP_EVENT_TYPE types[MFP_MAXEV];
+    HRESULT hrs[MFP_MAXEV];
+    MFP_MEDIAPLAYER_STATE states[MFP_MAXEV];
+    DWORD_PTR user_data[MFP_MAXEV];
+    float rates[MFP_MAXEV];
+    IMFPMediaItem *created_item;
+    /* Reentrancy test: call GetState + Shutdown inside OnMediaPlayerEvent on MEDIAITEM_SET */
+    BOOL reentrant_shutdown_on_set;
+    HRESULT reentrant_shutdown_hr;
+    MFP_MEDIAPLAYER_STATE reentrant_state_before;
+    MFP_MEDIAPLAYER_STATE reentrant_state_after;
+} MfpCb;
+
+static HRESULT WINAPI mfp_qi(IMFPMediaPlayerCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFPMediaPlayerCallback)) {
+        *out = i; IMFPMediaPlayerCallback_AddRef(i); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mfp_addref(IMFPMediaPlayerCallback *i) { return InterlockedIncrement(&((MfpCb *)i)->ref); }
+static ULONG WINAPI mfp_release(IMFPMediaPlayerCallback *i) { return InterlockedDecrement(&((MfpCb *)i)->ref); }
+static void WINAPI mfp_on_event(IMFPMediaPlayerCallback *i, MFP_EVENT_HEADER *hdr)
+{
+    MfpCb *cb = (MfpCb *)i;
+    EnterCriticalSection(&cb->cs);
+    if (cb->n < MFP_MAXEV) {
+        int idx = cb->n++;
+        cb->types[idx] = hdr->eEventType;
+        cb->hrs[idx] = hdr->hrEvent;
+        cb->states[idx] = hdr->eState;
+        if (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED) {
+            MFP_MEDIAITEM_CREATED_EVENT *ce = MFP_GET_MEDIAITEM_CREATED_EVENT(hdr);
+            cb->user_data[idx] = ce ? ce->dwUserData : 0;
+            if (ce && ce->pMediaItem && !cb->created_item) {
+                cb->created_item = ce->pMediaItem;
+                IMFPMediaItem_AddRef(cb->created_item);
+            }
+        } else if (hdr->eEventType == MFP_EVENT_TYPE_RATE_SET) {
+            MFP_RATE_SET_EVENT *re = MFP_GET_RATE_SET_EVENT(hdr);
+            cb->rates[idx] = re ? re->flRate : 0.0f;
+        }
+    }
+    BOOL do_shut = (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET && cb->reentrant_shutdown_on_set);
+    if (do_shut) cb->reentrant_shutdown_on_set = FALSE;
+    LeaveCriticalSection(&cb->cs);
+
+    if (do_shut && hdr->pMediaPlayer) {
+        IMFPMediaPlayer_GetState(hdr->pMediaPlayer, &cb->reentrant_state_before);
+        cb->reentrant_shutdown_hr = IMFPMediaPlayer_Shutdown(hdr->pMediaPlayer);
+        IMFPMediaPlayer_GetState(hdr->pMediaPlayer, &cb->reentrant_state_after);
+    }
+    SetEvent(cb->signal);
+}
+static IMFPMediaPlayerCallbackVtbl mfp_cb_vtbl = { mfp_qi, mfp_addref, mfp_release, mfp_on_event };
+static void mfp_cb_init(MfpCb *cb)
+{
+    memset(cb, 0, sizeof *cb);
+    cb->iface.lpVtbl = &mfp_cb_vtbl;
+    cb->ref = 1;
+    InitializeCriticalSection(&cb->cs);
+    cb->signal = CreateEventW(NULL, FALSE, FALSE, NULL);
+}
+static int mfp_cb_wait(MfpCb *cb, MFP_EVENT_TYPE want, int from, DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        int found = -1;
+        EnterCriticalSection(&cb->cs);
+        for (int k = from; k < cb->n; k++) if (cb->types[k] == want) { found = k; break; }
+        LeaveCriticalSection(&cb->cs);
+        if (found >= 0) return found;
+        LONG left = (LONG)(end - GetTickCount());
+        if (left <= 0) {
+            printf("  (mfplay: timeout waiting for event %d from %d; got %d events)\n", (int)want, from, cb->n);
+            return -1;
+        }
+        WaitForSingleObject(cb->signal, (DWORD)left);
+    }
+}
+
+/* Helper: generate a 48 kHz stereo 16-bit PCM WAV file via mfsrcsnk.dll!MFCreateWAVEMediaSink (zero FFmpeg!) */
+typedef struct {
+    IMFAsyncCallback iface;
+    LONG ref;
+    HANDLE done;
+    IMFAsyncResult *res;
+} WavFinCb;
+static HRESULT WINAPI wfin_qi(IMFAsyncCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFAsyncCallback)) { *out = i; IMFAsyncCallback_AddRef(i); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI wfin_addref(IMFAsyncCallback *i) { return InterlockedIncrement(&((WavFinCb *)i)->ref); }
+static ULONG WINAPI wfin_release(IMFAsyncCallback *i) { return InterlockedDecrement(&((WavFinCb *)i)->ref); }
+static HRESULT WINAPI wfin_params(IMFAsyncCallback *i, DWORD *f, DWORD *q) { (void)i; (void)f; (void)q; return E_NOTIMPL; }
+static HRESULT WINAPI wfin_invoke(IMFAsyncCallback *i, IMFAsyncResult *r)
+{
+    WavFinCb *cb = (WavFinCb *)i;
+    cb->res = r; if (r) IMFAsyncResult_AddRef(r);
+    SetEvent(cb->done);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl wfin_vtbl = { wfin_qi, wfin_addref, wfin_release, wfin_params, wfin_invoke };
+
+static BOOL write_test_wav_file(const WCHAR *path, DWORD frames)
+{
+    typedef HRESULT (WINAPI *wave_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaSink **);
+    typedef HRESULT (WINAPI *mk_clock_t)(IMFPresentationClock **);
+    typedef HRESULT (WINAPI *mk_ts_t)(IMFPresentationTimeSource **);
+    HMODULE hsrcsnk = LoadLibraryA("mfsrcsnk.dll");
+    HMODULE hmf = LoadLibraryA("mf.dll");
+    if (!hsrcsnk || !hmf) { if (hsrcsnk) FreeLibrary(hsrcsnk); if (hmf) FreeLibrary(hmf); return FALSE; }
+    wave_sink_t pWave = (wave_sink_t)(void *)GetProcAddress(hsrcsnk, "MFCreateWAVEMediaSink");
+    mk_clock_t pClk = (mk_clock_t)(void *)GetProcAddress(hmf, "MFCreatePresentationClock");
+    mk_ts_t pTs = (mk_ts_t)(void *)GetProcAddress(hmf, "MFCreateSystemTimeSource");
+    if (!pWave || !pClk || !pTs) { FreeLibrary(hsrcsnk); FreeLibrary(hmf); return FALSE; }
+
+    IMFByteStream *bs = NULL;
+    HRESULT hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path, &bs);
+    if (FAILED(hr) || !bs) { FreeLibrary(hsrcsnk); FreeLibrary(hmf); return FALSE; }
+
+    IMFMediaType *mt = NULL;
+    MFCreateMediaType(&mt);
+    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000);
+
+    IMFMediaSink *sink = NULL;
+    BOOL ok = FALSE;
+    if (SUCCEEDED(pWave(bs, mt, &sink)) && sink) {
+        IMFStreamSink *ss = NULL; IMFFinalizableMediaSink *fin = NULL;
+        IMFPresentationClock *clk = NULL; IMFPresentationTimeSource *ts = NULL;
+        if (SUCCEEDED(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss)) && ss &&
+            SUCCEEDED(IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin)) && fin &&
+            SUCCEEDED(pClk(&clk)) && clk && SUCCEEDED(pTs(&ts)) && ts) {
+            IMFPresentationClock_SetTimeSource(clk, ts);
+            IMFMediaSink_SetPresentationClock(sink, clk);
+            IMFPresentationClock_Start(clk, 0);
+            DWORD total_bytes = frames * 4;
+            IMFMediaBuffer *buf = NULL; BYTE *p = NULL;
+            if (SUCCEEDED(MFCreateMemoryBuffer(total_bytes, &buf)) && buf) {
+                if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &p, NULL, NULL))) {
+                    memset(p, 0, total_bytes);
+                    IMFMediaBuffer_Unlock(buf);
+                    IMFMediaBuffer_SetCurrentLength(buf, total_bytes);
+                    IMFSample *s = NULL;
+                    MFCreateSample(&s);
+                    IMFSample_AddBuffer(s, buf);
+                    IMFSample_SetSampleTime(s, 0);
+                    IMFSample_SetSampleDuration(s, (LONGLONG)frames * 10000000LL / 48000LL);
+                    if (SUCCEEDED(IMFStreamSink_ProcessSample(ss, s))) {
+                        WavFinCb fcb = { { &wfin_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+                        if (SUCCEEDED(IMFFinalizableMediaSink_BeginFinalize(fin, &fcb.iface, NULL)) &&
+                            WaitForSingleObject(fcb.done, 5000) == WAIT_OBJECT_0 && fcb.res) {
+                            ok = SUCCEEDED(IMFFinalizableMediaSink_EndFinalize(fin, fcb.res));
+                            IMFAsyncResult_Release(fcb.res);
+                        }
+                        CloseHandle(fcb.done);
+                    }
+                    IMFSample_Release(s);
+                }
+                IMFMediaBuffer_Release(buf);
+            }
+            IMFPresentationClock_Stop(clk);
+        }
+        if (ts) IMFPresentationTimeSource_Release(ts);
+        if (clk) IMFPresentationClock_Release(clk);
+        if (fin) IMFFinalizableMediaSink_Release(fin);
+        if (ss) IMFStreamSink_Release(ss);
+        IMFMediaSink_Shutdown(sink);
+        IMFMediaSink_Release(sink);
+    }
+    IMFMediaType_Release(mt);
+    IMFByteStream_Close(bs);
+    IMFByteStream_Release(bs);
+    FreeLibrary(hsrcsnk);
+    FreeLibrary(hmf);
+    return ok;
+}
+
+static void test_mfplay(void)
+{
+    typedef HRESULT (WINAPI *mfp_create_t)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS, IMFPMediaPlayerCallback *, HWND, IMFPMediaPlayer **);
+
+    /* Verify Windows ABI event struct sizes match our header definitions */
+    CHECK(sizeof(MFP_EVENT_HEADER) == (sizeof(void *) == 8 ? 32 : 20));
+    CHECK(sizeof(MFP_PLAY_EVENT) == (sizeof(void *) == 8 ? 40 : 24));
+    CHECK(sizeof(MFP_RATE_SET_EVENT) == (sizeof(void *) == 8 ? 48 : 28));
+    CHECK(sizeof(MFP_MEDIAITEM_CREATED_EVENT) == (sizeof(void *) == 8 ? 48 : 28));
+    CHECK(sizeof(MFP_MF_EVENT) == (sizeof(void *) == 8 ? 56 : 32));
+    CHECK(sizeof(MFP_PLAYBACK_ENDED_EVENT) == (sizeof(void *) == 8 ? 40 : 24));
+
+    /* PE EAT walk + GetProcAddress verification for mfplay.dll */
+    HMODULE hmfp = LoadLibraryA("mfplay.dll");
+    CHECK(hmfp != NULL);
+    if (!hmfp) return;
+    void *eat_fn = mfp_find_pe_eat(hmfp, "MFPCreateMediaPlayer");
+    mfp_create_t pCreate = (mfp_create_t)(void *)GetProcAddress(hmfp, "MFPCreateMediaPlayer");
+    CHECK(pCreate != NULL && eat_fn != NULL && eat_fn == (void *)pCreate);
+    if (!pCreate) { FreeLibrary(hmfp); return; }
+
+    /* Create 0.6s and 0.12s test WAV files via MFCreateWAVEMediaSink */
+    WCHAR wav_long[MAX_PATH], wav_short[MAX_PATH];
+    GetFullPathNameW(L"mfplay_long.wav", MAX_PATH, wav_long, NULL);
+    GetFullPathNameW(L"mfplay_short.wav", MAX_PATH, wav_short, NULL);
+    CHECK(write_test_wav_file(wav_long, 28800));   /* 0.60 s at 48 kHz */
+    CHECK(write_test_wav_file(wav_short, 5760));   /* 0.12 s at 48 kHz */
+
+    /* Argument validation */
+    IMFPMediaPlayer *p = (IMFPMediaPlayer *)0xdead;
+    CHECKHR(pCreate(NULL, FALSE, 0, NULL, NULL, NULL), E_POINTER);
+    CHECKHR(pCreate(NULL, TRUE, 0, NULL, NULL, &p), E_INVALIDARG);
+    CHECK(p == NULL);
+    CHECKHR(pCreate(NULL, FALSE, 0x80, NULL, NULL, &p), E_INVALIDARG);
+    CHECK(p == NULL);
+    CHECK(FAILED(pCreate(L"mfplay_does_not_exist_xyz.wav", FALSE, 0, NULL, NULL, &p)));
+    CHECK(p == NULL);
+
+    /* Create player with callback and verify COM identity (IMFPMediaPlayer <-> IPropertyStore) */
+    static MfpCb cb1;
+    mfp_cb_init(&cb1);
+    CHECKHR(pCreate(NULL, FALSE, MFP_OPTION_NONE, &cb1.iface, (HWND)(ULONG_PTR)0x1234, &p), S_OK);
+    CHECK(p != NULL);
+    if (p) {
+        IPropertyStore *ps = NULL;
+        IUnknown *u1 = NULL, *u2 = NULL;
+        CHECKHR(IMFPMediaPlayer_QueryInterface(p, &IID_IPropertyStore, (void **)&ps), S_OK);
+        CHECKHR(IMFPMediaPlayer_QueryInterface(p, &IID_IUnknown, (void **)&u1), S_OK);
+        CHECKHR(IPropertyStore_QueryInterface(ps, &IID_IUnknown, (void **)&u2), S_OK);
+        CHECK(u1 == u2);
+        IUnknown_Release(u1); IUnknown_Release(u2); IPropertyStore_Release(ps);
+
+        MFP_MEDIAPLAYER_STATE st = (MFP_MEDIAPLAYER_STATE)99;
+        HWND hw = NULL;
+        CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK);
+        CHECK(st == MFP_MEDIAPLAYER_STATE_EMPTY);
+        CHECKHR(IMFPMediaPlayer_GetVideoWindow(p, &hw), S_OK);
+        CHECK(hw == (HWND)(ULONG_PTR)0x1234);
+
+        /* Sync CreateMediaItemFromURL + full IMFPMediaItem method coverage */
+        IMFPMediaItem *item = NULL;
+        CHECKHR(IMFPMediaPlayer_CreateMediaItemFromURL(p, NULL, TRUE, 0, &item), E_POINTER);
+        CHECKHR(IMFPMediaPlayer_CreateMediaItemFromURL(p, wav_long, TRUE, 0, NULL), E_POINTER);
+        CHECKHR(IMFPMediaPlayer_CreateMediaItemFromURL(p, wav_long, FALSE, 0, &item), E_INVALIDARG);
+        CHECKHR(IMFPMediaPlayer_CreateMediaItemFromURL(p, wav_long, TRUE, 0x1234, &item), S_OK);
+        CHECK(item != NULL);
+        if (item) {
+            IMFPMediaPlayer *owner = NULL;
+            CHECKHR(IMFPMediaItem_GetMediaPlayer(item, &owner), S_OK);
+            CHECK(owner == p);
+            if (owner) IMFPMediaPlayer_Release(owner);
+
+            LPWSTR got_url = NULL;
+            CHECKHR(IMFPMediaItem_GetURL(item, &got_url), S_OK);
+            CHECK(got_url != NULL && wcscmp(got_url, wav_long) == 0);
+            if (got_url) CoTaskMemFree(got_url);
+
+            IUnknown *orig_obj = (IUnknown *)1;
+            CHECKHR(IMFPMediaItem_GetObject(item, &orig_obj), MF_E_NOT_FOUND);
+            CHECK(orig_obj == NULL);
+
+            DWORD_PTR ud = 0;
+            CHECKHR(IMFPMediaItem_GetUserData(item, &ud), S_OK);
+            CHECK(ud == 0x1234);
+            CHECKHR(IMFPMediaItem_SetUserData(item, 0x5678), S_OK);
+            CHECKHR(IMFPMediaItem_GetUserData(item, &ud), S_OK);
+            CHECK(ud == 0x5678);
+
+            BOOL ha = FALSE, sa = FALSE, hv = TRUE, sv = TRUE, prot = TRUE;
+            CHECKHR(IMFPMediaItem_HasAudio(item, &ha, &sa), S_OK);
+            CHECK(ha == TRUE && sa == TRUE);
+            CHECKHR(IMFPMediaItem_HasVideo(item, &hv, &sv), S_OK);
+            CHECK(hv == FALSE && sv == FALSE);
+            CHECKHR(IMFPMediaItem_IsProtected(item, &prot), S_OK);
+            CHECK(prot == FALSE);
+
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            CHECKHR(IMFPMediaItem_GetDuration(item, NULL, &pv), E_POINTER);
+            CHECKHR(IMFPMediaItem_GetDuration(item, &IID_IUnknown, &pv), E_INVALIDARG);
+            CHECKHR(IMFPMediaItem_GetDuration(item, &MFP_POSITIONTYPE_100NS, &pv), S_OK);
+            CHECK(pv.vt == VT_I8 && pv.hVal.QuadPart >= 5500000LL && pv.hVal.QuadPart <= 6500000LL);
+            PropVariantClear(&pv);
+
+            DWORD ns = 0; BOOL en = FALSE;
+            CHECKHR(IMFPMediaItem_GetNumberOfStreams(item, &ns), S_OK);
+            CHECK(ns == 1);
+            CHECKHR(IMFPMediaItem_GetStreamSelection(item, 0, &en), S_OK);
+            CHECK(en == TRUE);
+            CHECKHR(IMFPMediaItem_SetStreamSelection(item, 0, FALSE), S_OK);
+            CHECKHR(IMFPMediaItem_GetStreamSelection(item, 0, &en), S_OK);
+            CHECK(en == FALSE);
+            CHECKHR(IMFPMediaItem_SetStreamSelection(item, 0, TRUE), S_OK);
+
+            CHECKHR(IMFPMediaItem_GetPresentationAttribute(item, &MF_PD_DURATION, &pv), S_OK);
+            CHECK(pv.vt == VT_UI8 && pv.uhVal.QuadPart >= 5500000ULL);
+            PropVariantClear(&pv);
+            CHECKHR(IMFPMediaItem_GetStreamAttribute(item, 99, &MF_SD_LANGUAGE, &pv), E_INVALIDARG);
+
+            MFP_MEDIAITEM_CHARACTERISTICS ch = 0;
+            CHECKHR(IMFPMediaItem_GetCharacteristics(item, &ch), S_OK);
+            CHECK((ch & (MFP_MEDIAITEM_CAN_SEEK | MFP_MEDIAITEM_CAN_PAUSE)) == (MFP_MEDIAITEM_CAN_SEEK | MFP_MEDIAITEM_CAN_PAUSE));
+
+            /* Start/Stop position round-trip */
+            PROPVARIANT pstart, pstop, gstart, gstop;
+            GUID gs_t = { 0 }, ge_t = { 0 };
+            PropVariantInit(&pstart); PropVariantInit(&pstop);
+            PropVariantInit(&gstart); PropVariantInit(&gstop);
+            pstart.vt = VT_I8; pstart.hVal.QuadPart = 100000;
+            pstop.vt = VT_I8; pstop.hVal.QuadPart = 500000;
+            CHECKHR(IMFPMediaItem_SetStartStopPosition(item, &MFP_POSITIONTYPE_100NS, &pstop, &MFP_POSITIONTYPE_100NS, &pstart), E_INVALIDARG);
+            CHECKHR(IMFPMediaItem_SetStartStopPosition(item, &MFP_POSITIONTYPE_100NS, &pstart, &MFP_POSITIONTYPE_100NS, &pstop), S_OK);
+            CHECKHR(IMFPMediaItem_GetStartStopPosition(item, &gs_t, &gstart, &ge_t, &gstop), S_OK);
+            CHECK(gstart.vt == VT_I8 && gstart.hVal.QuadPart == 100000 && gstop.vt == VT_I8 && gstop.hVal.QuadPart == 500000);
+            CHECKHR(IMFPMediaItem_SetStartStopPosition(item, NULL, NULL, NULL, NULL), S_OK);
+
+            /* SetStreamSink & GetMetadata */
+            CHECKHR(IMFPMediaItem_SetStreamSink(item, 0, NULL), S_OK);
+            CHECKHR(IMFPMediaItem_SetStreamSink(item, 99, NULL), E_INVALIDARG);
+            IPropertyStore *meta = NULL;
+            CHECKHR(IMFPMediaItem_GetMetadata(item, &meta), S_OK);
+            CHECK(meta != NULL);
+            if (meta) IPropertyStore_Release(meta);
+
+            /* Async CreateMediaItemFromURL -> MFP_EVENT_TYPE_MEDIAITEM_CREATED */
+            int ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_CreateMediaItemFromURL(p, wav_short, FALSE, 0xCAFE, NULL), S_OK);
+            int ci = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_MEDIAITEM_CREATED, ev_from, 5000);
+            CHECK(ci >= 0 && cb1.hrs[ci] == S_OK && cb1.user_data[ci] == 0xCAFE && cb1.created_item != NULL);
+
+            /* CreateMediaItemFromObject with an IMFByteStream */
+            {
+                IMFByteStream *bs_obj = NULL;
+                IMFPMediaItem *obj_item = NULL;
+                CHECKHR(MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, wav_short, &bs_obj), S_OK);
+                if (bs_obj) {
+                    CHECKHR(IMFPMediaPlayer_CreateMediaItemFromObject(p, (IUnknown *)bs_obj, TRUE, 0xBEEF, &obj_item), S_OK);
+                    CHECK(obj_item != NULL);
+                    if (obj_item) {
+                        IUnknown *got_o = NULL; LPWSTR u_none = NULL;
+                        CHECKHR(IMFPMediaItem_GetObject(obj_item, &got_o), S_OK);
+                        CHECK(got_o == (IUnknown *)bs_obj);
+                        if (got_o) IUnknown_Release(got_o);
+                        CHECKHR(IMFPMediaItem_GetURL(obj_item, &u_none), MF_E_NOT_FOUND);
+                        IMFPMediaItem_Release(obj_item);
+                    }
+                    IMFByteStream_Release(bs_obj);
+                }
+            }
+
+            /* SetMediaItem -> STOPPED */
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_SetMediaItem(p, item), S_OK);
+            int si = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_MEDIAITEM_SET, ev_from, 5000);
+            CHECK(si >= 0 && cb1.hrs[si] == S_OK && cb1.states[si] == MFP_MEDIAPLAYER_STATE_STOPPED);
+            CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK);
+            CHECK(st == MFP_MEDIAPLAYER_STATE_STOPPED);
+
+            IMFPMediaItem *cur = NULL;
+            CHECKHR(IMFPMediaPlayer_GetMediaItem(p, &cur), S_OK);
+            CHECK(cur == item);
+            if (cur) IMFPMediaItem_Release(cur);
+
+            /* Duration, Volume, Mute, Balance, Rate, Video/Effect properties */
+            CHECKHR(IMFPMediaPlayer_GetDuration(p, &MFP_POSITIONTYPE_100NS, &pv), S_OK);
+            CHECK(pv.vt == VT_I8 && pv.hVal.QuadPart >= 5500000LL);
+            PropVariantClear(&pv);
+
+            float vol = -1.0f, bal = 9.0f, rate = 0.0f, slow = -1.0f, fast = -1.0f;
+            BOOL mute = TRUE;
+            CHECKHR(IMFPMediaPlayer_GetVolume(p, &vol), S_OK); CHECK(fabsf(vol - 1.0f) < 0.001f);
+            CHECKHR(IMFPMediaPlayer_SetVolume(p, -0.1f), E_INVALIDARG);
+            CHECKHR(IMFPMediaPlayer_SetVolume(p, 1.5f), E_INVALIDARG);
+            CHECKHR(IMFPMediaPlayer_SetVolume(p, 0.5f), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetVolume(p, &vol), S_OK); CHECK(fabsf(vol - 0.5f) < 0.001f);
+
+            CHECKHR(IMFPMediaPlayer_GetMute(p, &mute), S_OK); CHECK(mute == FALSE);
+            CHECKHR(IMFPMediaPlayer_SetMute(p, TRUE), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetMute(p, &mute), S_OK); CHECK(mute == TRUE);
+            CHECKHR(IMFPMediaPlayer_SetMute(p, FALSE), S_OK);
+
+            CHECKHR(IMFPMediaPlayer_GetBalance(p, &bal), S_OK); CHECK(fabsf(bal) < 0.001f);
+            CHECKHR(IMFPMediaPlayer_SetBalance(p, -1.5f), E_INVALIDARG);
+            CHECKHR(IMFPMediaPlayer_SetBalance(p, -0.25f), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetBalance(p, &bal), S_OK); CHECK(fabsf(bal + 0.25f) < 0.001f);
+
+            CHECKHR(IMFPMediaPlayer_GetSupportedRates(p, TRUE, &slow, &fast), S_OK);
+            CHECK(fast >= 1.0f);
+            CHECKHR(IMFPMediaPlayer_SetRate(p, 0.0f), MF_E_UNSUPPORTED_RATE);
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_SetRate(p, 1.5f), S_OK);
+            int ri = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_RATE_SET, ev_from, 5000);
+            CHECK(ri >= 0 && fabsf(cb1.rates[ri] - 1.5f) < 0.001f);
+            CHECKHR(IMFPMediaPlayer_GetRate(p, &rate), S_OK); CHECK(fabsf(rate - 1.5f) < 0.001f);
+            CHECKHR(IMFPMediaPlayer_SetRate(p, 1.0f), S_OK);
+
+            /* Video source rect, aspect ratio, border color, update, effects */
+            MFVideoNormalizedRect vrc = { 0.1f, 0.2f, 0.9f, 0.8f }, vrc_out = { 0 };
+            CHECKHR(IMFPMediaPlayer_SetVideoSourceRect(p, &vrc), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetVideoSourceRect(p, &vrc_out), S_OK);
+            CHECK(fabsf(vrc_out.left - 0.1f) < 0.001f && fabsf(vrc_out.bottom - 0.8f) < 0.001f);
+            DWORD arm = 0; COLORREF bclr = 0;
+            CHECKHR(IMFPMediaPlayer_SetAspectRatioMode(p, MFVideoARMode_None), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetAspectRatioMode(p, &arm), S_OK); CHECK(arm == MFVideoARMode_None);
+            CHECKHR(IMFPMediaPlayer_SetBorderColor(p, 0x00445566), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetBorderColor(p, &bclr), S_OK); CHECK(bclr == 0x00445566);
+            CHECKHR(IMFPMediaPlayer_UpdateVideo(p), S_OK);
+            CHECKHR(IMFPMediaPlayer_InsertEffect(p, (IUnknown *)item, TRUE), S_OK);
+            CHECKHR(IMFPMediaPlayer_RemoveEffect(p, (IUnknown *)item), S_OK);
+            CHECKHR(IMFPMediaPlayer_RemoveEffect(p, (IUnknown *)item), MF_E_NOT_FOUND);
+            CHECKHR(IMFPMediaPlayer_InsertEffect(p, (IUnknown *)item, FALSE), S_OK);
+            CHECKHR(IMFPMediaPlayer_RemoveAllEffects(p), S_OK);
+
+            /* SetPosition / GetPosition */
+            PROPVARIANT seek_pv, got_pos;
+            PropVariantInit(&seek_pv); PropVariantInit(&got_pos);
+            seek_pv.vt = VT_I8; seek_pv.hVal.QuadPart = 1500000;
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_SetPosition(p, &MFP_POSITIONTYPE_100NS, &seek_pv), S_OK);
+            int pi = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_POSITION_SET, ev_from, 5000);
+            CHECK(pi >= 0 && cb1.hrs[pi] == S_OK);
+            CHECKHR(IMFPMediaPlayer_GetPosition(p, &MFP_POSITIONTYPE_100NS, &got_pos), S_OK);
+            CHECK(got_pos.vt == VT_I8 && got_pos.hVal.QuadPart == 1500000);
+
+            /* Play -> Pause -> Stop */
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_Play(p), S_OK);
+            int pli = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_PLAY, ev_from, 5000);
+            CHECK(pli >= 0 && cb1.hrs[pli] == S_OK);
+
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_Pause(p), S_OK);
+            int pai = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_PAUSE, ev_from, 5000);
+            CHECK(pai >= 0 && cb1.hrs[pai] == S_OK && cb1.states[pai] == MFP_MEDIAPLAYER_STATE_PAUSED);
+            CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK); CHECK(st == MFP_MEDIAPLAYER_STATE_PAUSED);
+
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_Stop(p), S_OK);
+            int sti = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_STOP, ev_from, 5000);
+            CHECK(sti >= 0 && cb1.hrs[sti] == S_OK && cb1.states[sti] == MFP_MEDIAPLAYER_STATE_STOPPED);
+            CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK); CHECK(st == MFP_MEDIAPLAYER_STATE_STOPPED);
+
+            /* Switch to short 0.12s WAV and play to PLAYBACK_ENDED */
+            if (cb1.created_item) {
+                ev_from = cb1.n;
+                CHECKHR(IMFPMediaPlayer_SetMediaItem(p, cb1.created_item), S_OK);
+                CHECK(mfp_cb_wait(&cb1, MFP_EVENT_TYPE_MEDIAITEM_SET, ev_from, 5000) >= 0);
+                ev_from = cb1.n;
+                CHECKHR(IMFPMediaPlayer_Play(p), S_OK);
+                int endi = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_PLAYBACK_ENDED, ev_from, 5000);
+                CHECK(endi >= 0 && cb1.hrs[endi] == S_OK && cb1.states[endi] == MFP_MEDIAPLAYER_STATE_STOPPED);
+            }
+
+            /* ClearMediaItem -> EMPTY */
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_ClearMediaItem(p), S_OK);
+            CHECK(mfp_cb_wait(&cb1, MFP_EVENT_TYPE_MEDIAITEM_CLEARED, ev_from, 5000) >= 0);
+            CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK); CHECK(st == MFP_MEDIAPLAYER_STATE_EMPTY);
+
+            /* Shutdown -> MF_E_SHUTDOWN on player & item; GetState == SHUTDOWN; 2nd Shutdown == S_OK */
+            CHECKHR(IMFPMediaPlayer_Shutdown(p), S_OK);
+            CHECKHR(IMFPMediaPlayer_Shutdown(p), S_OK);
+            CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK); CHECK(st == MFP_MEDIAPLAYER_STATE_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_Play(p), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_Pause(p), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_Stop(p), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_SetVolume(p, 0.5f), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_GetVolume(p, &vol), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_GetRate(p, &rate), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_GetDuration(p, &MFP_POSITIONTYPE_100NS, &pv), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_GetPosition(p, &MFP_POSITIONTYPE_100NS, &pv), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaItem_GetDuration(item, &MFP_POSITIONTYPE_100NS, &pv), MF_E_SHUTDOWN);
+            CHECKHR(IMFPMediaItem_GetNumberOfStreams(item, &ns), MF_E_SHUTDOWN);
+
+            IMFPMediaItem_Release(item);
+        }
+        if (cb1.created_item) { IMFPMediaItem_Release(cb1.created_item); cb1.created_item = NULL; }
+        IMFPMediaPlayer_Release(p);
+    }
+
+    /* Reentrant Shutdown() + GetState() from INSIDE OnMediaPlayerEvent (must never deadlock!) */
+    {
+        static MfpCb cb2;
+        mfp_cb_init(&cb2);
+        cb2.reentrant_shutdown_on_set = TRUE;
+        cb2.reentrant_shutdown_hr = E_FAIL;
+        IMFPMediaPlayer *p2 = NULL;
+        CHECKHR(pCreate(wav_short, FALSE, MFP_OPTION_NONE, &cb2.iface, NULL, &p2), S_OK);
+        if (p2) {
+            int si = mfp_cb_wait(&cb2, MFP_EVENT_TYPE_MEDIAITEM_SET, 0, 5000);
+            CHECK(si >= 0);
+            CHECKHR(cb2.reentrant_shutdown_hr, S_OK);
+            CHECK(cb2.reentrant_state_before == MFP_MEDIAPLAYER_STATE_STOPPED);
+            CHECK(cb2.reentrant_state_after == MFP_MEDIAPLAYER_STATE_SHUTDOWN);
+            MFP_MEDIAPLAYER_STATE st2 = MFP_MEDIAPLAYER_STATE_EMPTY;
+            CHECKHR(IMFPMediaPlayer_GetState(p2, &st2), S_OK);
+            CHECK(st2 == MFP_MEDIAPLAYER_STATE_SHUTDOWN);
+            CHECKHR(IMFPMediaPlayer_Play(p2), MF_E_SHUTDOWN);
+            IMFPMediaPlayer_Release(p2);
+        }
+    }
+
+    DeleteFileW(wav_long);
+    DeleteFileW(wav_short);
+    FreeLibrary(hmfp);
+}
+
+static void test_mfplay_media(void)
+{
+    typedef HRESULT (WINAPI *mfp_create_t)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS, IMFPMediaPlayerCallback *, HWND, IMFPMediaPlayer **);
+    HMODULE hmfp = LoadLibraryA("mfplay.dll");
+    if (!hmfp) return;
+    mfp_create_t pCreate = (mfp_create_t)(void *)GetProcAddress(hmfp, "MFPCreateMediaPlayer");
+    if (!pCreate) { FreeLibrary(hmfp); return; }
+
+    static MfpCb cb;
+    mfp_cb_init(&cb);
+    IMFPMediaPlayer *p = NULL;
+    CHECKHR(pCreate(full(L"mfeng.mp4"), FALSE, 0, &cb.iface, NULL, &p), S_OK);
+    if (p) {
+        int si = mfp_cb_wait(&cb, MFP_EVENT_TYPE_MEDIAITEM_SET, 0, 5000);
+        CHECK(si >= 0 && cb.hrs[si] == S_OK);
+        IMFPMediaItem *item = NULL;
+        CHECKHR(IMFPMediaPlayer_GetMediaItem(p, &item), S_OK);
+        if (item) {
+            BOOL hv = FALSE, sv = FALSE, ha = FALSE, sa = FALSE;
+            CHECKHR(IMFPMediaItem_HasVideo(item, &hv, &sv), S_OK);
+            CHECK(hv == TRUE && sv == TRUE);
+            CHECKHR(IMFPMediaItem_HasAudio(item, &ha, &sa), S_OK);
+            CHECK(ha == TRUE && sa == TRUE);
+            SIZE nat = { 0 }, ar = { 0 }, mn = { 0 }, mx = { 0 };
+            CHECKHR(IMFPMediaPlayer_GetNativeVideoSize(p, &nat, &ar), S_OK);
+            CHECK(nat.cx == 64 && nat.cy == 48);
+            CHECKHR(IMFPMediaPlayer_GetIdealVideoSize(p, &mn, &mx), S_OK);
+            CHECK(mx.cx >= 64 && mx.cy >= 48);
+            IMFPMediaItem_Release(item);
+        }
+        CHECKHR(IMFPMediaPlayer_Shutdown(p), S_OK);
+        IMFPMediaPlayer_Release(p);
+    }
+    FreeLibrary(hmfp);
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -1989,6 +2567,7 @@ int main(int argc, char **argv)
         test_engine_api();
         test_d3d12_sync_object();
         test_evr_and_video_format();
+        test_mfplay();
         if (!strcmp(mode, "media")) {
             test_audio_mode();
             test_bad_source();
@@ -1997,6 +2576,7 @@ int main(int argc, char **argv)
             test_paused_seek_play_pause();
             test_paused_seek_no_frame();
             test_byte_stream_autoplay();
+            test_mfplay_media();
         }
     }
     if (wic) IWICImagingFactory_Release(wic);

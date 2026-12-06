@@ -1230,8 +1230,398 @@ static void test_archive_sinks_media(void)
         IStream_Release(stm);
     }
 
+    /* 4. MFCreateWAVEMediaSink via MFCreateSinkWriterFromMediaSink (FFmpeg integration) -> read back with SourceReader */
+    {
+        HMODULE hsrcsnk = LoadLibraryA("mfsrcsnk.dll");
+        aud_sink_t pWave = hsrcsnk ? (aud_sink_t)(void *)GetProcAddress(hsrcsnk, "MFCreateWAVEMediaSink") : NULL;
+        CHECK(pWave != NULL);
+        if (pWave) {
+            IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+            CreateStreamOnHGlobal(NULL, TRUE, &stm);
+            CHECK(onstream(stm, &bs) == S_OK && bs);
+            CHECK(pWave(bs, pcm, &sink) == S_OK && sink);
+            if (sink) {
+                CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+                if (w) {
+                    CHECK(IMFSinkWriter_SetInputMediaType(w, 0, pcm, NULL) == S_OK);
+                    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+                    for (int k = 0; k < 4; k++) { IMFSample *s = tone(k, 4410); CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK); IMFSample_Release(s); }
+                    CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+                    IMFSinkWriter_Release(w);
+                }
+                IMFMediaSink_Shutdown(sink);
+                IMFMediaSink_Release(sink);
+            }
+            QWORD len = 0;
+            CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 44 + 4 * 4410 * 4);
+            IMFSourceReader *r = NULL;
+            IMFByteStream_SetCurrentPosition(bs, 0);
+            CHECK(MFCreateSourceReaderFromByteStream(bs, NULL, &r) == S_OK && r);
+            if (r) {
+                CHECK(count_samples(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL) >= 1);
+                IMFSourceReader_Release(r);
+            }
+            IMFByteStream_Release(bs);
+            IStream_Release(stm);
+        }
+        if (hsrcsnk) FreeLibrary(hsrcsnk);
+    }
+
     IMFMediaType_Release(h264); IMFMediaType_Release(aac);
     IMFMediaType_Release(nv12); IMFMediaType_Release(pcm);
+}
+
+/* Topic 400: mfsrcsnk.dll PE EAT walk + MFCreateWAVEMediaSink (pure RIFF/WAVE, PCM + IEEE_FLOAT, no FFmpeg needed) */
+typedef struct {
+    IMFAsyncCallback iface;
+    LONG ref;
+    HANDLE done;
+    IMFAsyncResult *res;
+} FinCb;
+static HRESULT WINAPI fin_qi(IMFAsyncCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFAsyncCallback)) { *out = i; IMFAsyncCallback_AddRef(i); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI fin_addref(IMFAsyncCallback *i) { return InterlockedIncrement(&((FinCb *)i)->ref); }
+static ULONG WINAPI fin_release(IMFAsyncCallback *i) { return InterlockedDecrement(&((FinCb *)i)->ref); }
+static HRESULT WINAPI fin_params(IMFAsyncCallback *i, DWORD *f, DWORD *q) { (void)i; (void)f; (void)q; return E_NOTIMPL; }
+static HRESULT WINAPI fin_invoke(IMFAsyncCallback *i, IMFAsyncResult *r)
+{
+    FinCb *cb = (FinCb *)i;
+    cb->res = r;
+    if (r) IMFAsyncResult_AddRef(r);
+    SetEvent(cb->done);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl fin_vtbl = { fin_qi, fin_addref, fin_release, fin_params, fin_invoke };
+
+static WORD rd_le16(const BYTE *p) { return (WORD)((WORD)p[0] | ((WORD)p[1] << 8)); }
+static DWORD rd_le32(const BYTE *p) { return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24); }
+
+static void *find_in_pe_eat(HMODULE mod, const char *name)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
+    const IMAGE_DATA_DIRECTORY *ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!ed->VirtualAddress || !ed->Size) return NULL;
+    const IMAGE_EXPORT_DIRECTORY *exp = (const IMAGE_EXPORT_DIRECTORY *)(base + ed->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + exp->AddressOfNames);
+    const WORD *ords = (const WORD *)(base + exp->AddressOfNameOrdinals);
+    const DWORD *funcs = (const DWORD *)(base + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
+        const char *en = (const char *)(base + names[i]);
+        if (!strcmp(en, name)) return (void *)(base + funcs[ords[i]]);
+    }
+    return NULL;
+}
+
+static void test_wave_media_sink(void)
+{
+    typedef HRESULT (WINAPI *wave_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaSink **);
+    HMODULE hsrcsnk = LoadLibraryA("mfsrcsnk.dll");
+    CHECK(hsrcsnk != NULL);
+    if (!hsrcsnk) return;
+    void *eat_fn = find_in_pe_eat(hsrcsnk, "MFCreateWAVEMediaSink");
+    wave_sink_t pWave = (wave_sink_t)(void *)GetProcAddress(hsrcsnk, "MFCreateWAVEMediaSink");
+    CHECK(pWave != NULL && eat_fn != NULL && eat_fn == (void *)pWave);
+
+    onstream_t onstream = (onstream_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateMFByteStreamOnStream");
+    CHECK(onstream != NULL);
+    if (!pWave || !onstream) { FreeLibrary(hsrcsnk); return; }
+
+    IMFMediaType *pcm = audio_type(&MFAudioFormat_PCM, 48000, 2, 16);
+    IMFMediaType *flt = audio_type(&MFAudioFormat_Float, 44100, 1, 32);
+
+    /* Argument and media type validation */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = (IMFMediaSink *)1;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pWave(NULL, pcm, &sink) == E_INVALIDARG && !sink);
+        sink = (IMFMediaSink *)1;
+        CHECK(pWave(bs, NULL, &sink) == E_INVALIDARG && !sink);
+        CHECK(pWave(bs, pcm, NULL) == E_POINTER);
+
+        IMFMediaType *bad_vid = video_type(&MFVideoFormat_RGB32, 32, 32);
+        CHECK(pWave(bs, bad_vid, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+        IMFMediaType_Release(bad_vid);
+
+        IMFMediaType *bad_mp3 = audio_type(&MFAudioFormat_MP3, 44100, 2, 16);
+        CHECK(pWave(bs, bad_mp3, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+        IMFMediaType_Release(bad_mp3);
+
+        IMFMediaType *bad_bits = audio_type(&MFAudioFormat_PCM, 48000, 2, 13);
+        CHECK(pWave(bs, bad_bits, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+        IMFMediaType_Release(bad_bits);
+
+        IMFMediaType *bad_flt = audio_type(&MFAudioFormat_Float, 48000, 2, 16);
+        CHECK(pWave(bs, bad_flt, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+        IMFMediaType_Release(bad_flt);
+
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    /* 1. Direct PCM 16-bit stereo 48 kHz via IMFStreamSink::ProcessSample + IMFFinalizableMediaSink */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pWave(bs, pcm, &sink) == S_OK && sink);
+        if (sink) {
+            DWORD caps = 0, scount = 0, sid = 99;
+            CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK && (caps & (MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS)) == (MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS));
+            CHECK(IMFMediaSink_GetStreamSinkCount(sink, &scount) == S_OK && scount == 1);
+            IMFStreamSink *ss = NULL;
+            CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+            CHECK(IMFStreamSink_GetIdentifier(ss, &sid) == S_OK && sid == 0);
+
+            /* Symmetric QI on embedded ArchiveTypeHandler */
+            IMFMediaTypeHandler *th = NULL; IUnknown *u1 = NULL, *u2 = NULL;
+            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &th) == S_OK && th);
+            CHECK(IMFStreamSink_QueryInterface(ss, &IID_IUnknown, (void **)&u1) == S_OK);
+            CHECK(IMFMediaTypeHandler_QueryInterface(th, &IID_IUnknown, (void **)&u2) == S_OK && u1 == u2);
+            IUnknown_Release(u1); IUnknown_Release(u2);
+            IMFMediaTypeHandler_Release(th);
+
+            /* Presentation clock + start */
+            IMFPresentationClock *clk = NULL; IMFPresentationTimeSource *ts = NULL;
+            CHECK(MFCreatePresentationClock(&clk) == S_OK && clk);
+            CHECK(MFCreateSystemTimeSource(&ts) == S_OK && ts);
+            CHECK(IMFPresentationClock_SetTimeSource(clk, ts) == S_OK);
+            CHECK(IMFMediaSink_SetPresentationClock(sink, clk) == S_OK);
+            CHECK(IMFPresentationClock_Start(clk, 0) == S_OK);
+
+            /* Write 4 samples of 1920 bytes each = 7680 bytes */
+            BYTE expected[7680];
+            for (int k = 0; k < 4; k++) {
+                IMFMediaBuffer *buf = NULL; BYTE *p = NULL;
+                CHECK(MFCreateMemoryBuffer(1920, &buf) == S_OK);
+                CHECK(IMFMediaBuffer_Lock(buf, &p, NULL, NULL) == S_OK);
+                for (int j = 0; j < 1920; j++) {
+                    BYTE v = (BYTE)((k * 37 + j) & 0xFF);
+                    p[j] = v;
+                    expected[k * 1920 + j] = v;
+                }
+                IMFMediaBuffer_Unlock(buf);
+                IMFMediaBuffer_SetCurrentLength(buf, 1920);
+                IMFSample *s = NULL;
+                CHECK(MFCreateSample(&s) == S_OK);
+                IMFSample_AddBuffer(s, buf);
+                IMFSample_SetSampleTime(s, (LONGLONG)k * 100000);
+                IMFSample_SetSampleDuration(s, 100000);
+                CHECK(IMFStreamSink_ProcessSample(ss, s) == S_OK);
+                IMFSample_Release(s);
+                IMFMediaBuffer_Release(buf);
+            }
+
+            /* Finalize via IMFFinalizableMediaSink */
+            IMFFinalizableMediaSink *fin = NULL;
+            CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin) == S_OK && fin);
+            if (fin) {
+                FinCb cb = { { &fin_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+                CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
+                CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
+                if (cb.res) {
+                    CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == S_OK);
+                    IMFAsyncResult_Release(cb.res);
+                }
+                /* Second BeginFinalize fails */
+                CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == MF_E_INVALIDREQUEST);
+                CloseHandle(cb.done);
+                IMFFinalizableMediaSink_Release(fin);
+            }
+
+            /* ProcessSample after finalize fails */
+            {
+                IMFSample *s = NULL; IMFMediaBuffer *b = NULL;
+                MFCreateSample(&s); MFCreateMemoryBuffer(16, &b); IMFMediaBuffer_SetCurrentLength(b, 16);
+                IMFSample_AddBuffer(s, b);
+                CHECK(IMFStreamSink_ProcessSample(ss, s) == MF_E_INVALIDREQUEST);
+                IMFMediaBuffer_Release(b); IMFSample_Release(s);
+            }
+
+            CHECK(IMFPresentationClock_Stop(clk) == S_OK);
+            CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
+            CHECK(IMFMediaSink_Shutdown(sink) == MF_E_SHUTDOWN);
+            CHECK(IMFMediaSink_GetStreamSinkCount(sink, &scount) == MF_E_SHUTDOWN);
+            CHECK(IMFStreamSink_Flush(ss) == MF_E_STREAMSINK_REMOVED);
+            IMFPresentationTimeSource_Release(ts);
+            IMFPresentationClock_Release(clk);
+            IMFStreamSink_Release(ss);
+            IMFMediaSink_Release(sink);
+
+            /* Verify RIFF/WAVE header + payload */
+            QWORD len = 0;
+            CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 44 + 7680);
+            if (len == 44 + 7680) {
+                BYTE *wav = (BYTE *)malloc((size_t)len);
+                ULONG got = 0;
+                IMFByteStream_SetCurrentPosition(bs, 0);
+                CHECK(IMFByteStream_Read(bs, wav, (ULONG)len, &got) == S_OK && got == (ULONG)len);
+                CHECK(memcmp(wav, "RIFF", 4) == 0);
+                CHECK(rd_le32(wav + 4) == 44 - 8 + 7680);
+                CHECK(memcmp(wav + 8, "WAVE", 4) == 0);
+                CHECK(memcmp(wav + 12, "fmt ", 4) == 0);
+                CHECK(rd_le32(wav + 16) == 16);
+                CHECK(rd_le16(wav + 20) == 1);      /* WAVE_FORMAT_PCM */
+                CHECK(rd_le16(wav + 22) == 2);      /* channels */
+                CHECK(rd_le32(wav + 24) == 48000);  /* sample rate */
+                CHECK(rd_le32(wav + 28) == 192000); /* avg bytes/sec */
+                CHECK(rd_le16(wav + 32) == 4);      /* block align */
+                CHECK(rd_le16(wav + 34) == 16);     /* bits/sample */
+                CHECK(memcmp(wav + 36, "data", 4) == 0);
+                CHECK(rd_le32(wav + 40) == 7680);
+                CHECK(memcmp(wav + 44, expected, 7680) == 0);
+                free(wav);
+            }
+        }
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    /* 2. IEEE_FLOAT 32-bit mono 44.1 kHz via IMFStreamSink::ProcessSample + IMFFinalizableMediaSink (zero FFmpeg) */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pWave(bs, flt, &sink) == S_OK && sink);
+        if (sink) {
+            IMFStreamSink *ss = NULL; IMFFinalizableMediaSink *fin = NULL;
+            IMFPresentationClock *clk = NULL; IMFPresentationTimeSource *ts = NULL;
+            CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+            CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin) == S_OK && fin);
+            CHECK(MFCreatePresentationClock(&clk) == S_OK && clk);
+            CHECK(MFCreateSystemTimeSource(&ts) == S_OK && ts);
+            CHECK(IMFPresentationClock_SetTimeSource(clk, ts) == S_OK);
+            CHECK(IMFMediaSink_SetPresentationClock(sink, clk) == S_OK);
+            CHECK(IMFPresentationClock_Start(clk, 0) == S_OK);
+
+            float expected[3 * 441];
+            for (int k = 0; k < 3; k++) {
+                IMFMediaBuffer *buf = NULL; BYTE *p = NULL;
+                CHECK(MFCreateMemoryBuffer(441 * 4, &buf) == S_OK);
+                CHECK(IMFMediaBuffer_Lock(buf, &p, NULL, NULL) == S_OK);
+                float *fp = (float *)p;
+                for (int j = 0; j < 441; j++) {
+                    float val = (float)(k * 441 + j) / 2000.0f - 0.5f;
+                    fp[j] = val;
+                    expected[k * 441 + j] = val;
+                }
+                IMFMediaBuffer_Unlock(buf);
+                IMFMediaBuffer_SetCurrentLength(buf, 441 * 4);
+                IMFSample *s = NULL;
+                MFCreateSample(&s);
+                IMFSample_AddBuffer(s, buf);
+                IMFSample_SetSampleTime(s, (LONGLONG)k * 100000);
+                IMFSample_SetSampleDuration(s, 100000);
+                CHECK(IMFStreamSink_ProcessSample(ss, s) == S_OK);
+                IMFSample_Release(s);
+                IMFMediaBuffer_Release(buf);
+            }
+
+            FinCb cb = { { &fin_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+            CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
+            CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
+            if (cb.res) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == S_OK); IMFAsyncResult_Release(cb.res); }
+            CloseHandle(cb.done);
+            IMFPresentationClock_Stop(clk);
+            IMFMediaSink_Shutdown(sink);
+            IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);
+            IMFFinalizableMediaSink_Release(fin); IMFStreamSink_Release(ss); IMFMediaSink_Release(sink);
+
+            QWORD len = 0;
+            CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 58 + 3 * 441 * 4);
+            if (len == 58 + 3 * 441 * 4) {
+                BYTE *wav = (BYTE *)malloc((size_t)len);
+                ULONG got = 0;
+                IMFByteStream_SetCurrentPosition(bs, 0);
+                CHECK(IMFByteStream_Read(bs, wav, (ULONG)len, &got) == S_OK && got == (ULONG)len);
+                CHECK(memcmp(wav, "RIFF", 4) == 0);
+                CHECK(rd_le32(wav + 4) == 58 - 8 + 3 * 441 * 4);
+                CHECK(memcmp(wav + 8, "WAVE", 4) == 0);
+                CHECK(memcmp(wav + 12, "fmt ", 4) == 0);
+                CHECK(rd_le32(wav + 16) == 18);
+                CHECK(rd_le16(wav + 20) == 3);      /* WAVE_FORMAT_IEEE_FLOAT */
+                CHECK(rd_le16(wav + 22) == 1);      /* mono */
+                CHECK(rd_le32(wav + 24) == 44100);
+                CHECK(rd_le32(wav + 28) == 176400);
+                CHECK(rd_le16(wav + 32) == 4);
+                CHECK(rd_le16(wav + 34) == 32);
+                CHECK(rd_le16(wav + 36) == 0);      /* cbSize */
+                CHECK(memcmp(wav + 38, "fact", 4) == 0);
+                CHECK(rd_le32(wav + 42) == 4);
+                CHECK(rd_le32(wav + 46) == 3 * 441);
+                CHECK(memcmp(wav + 50, "data", 4) == 0);
+                CHECK(rd_le32(wav + 54) == 3 * 441 * 4);
+                CHECK(memcmp(wav + 58, expected, sizeof expected) == 0);
+                free(wav);
+            }
+        }
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    /* 3. Zero-sample finalize + odd-length 8-bit PCM RIFF pad byte */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        IMFMediaType *pcm8 = audio_type(&MFAudioFormat_PCM, 8000, 1, 8);
+        CHECK(pWave(bs, pcm8, &sink) == S_OK && sink);
+        if (sink) {
+            IMFStreamSink *ss = NULL; IMFFinalizableMediaSink *fin = NULL;
+            IMFPresentationClock *clk = NULL; IMFPresentationTimeSource *ts = NULL;
+            IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss);
+            IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin);
+            MFCreatePresentationClock(&clk); MFCreateSystemTimeSource(&ts);
+            IMFPresentationClock_SetTimeSource(clk, ts);
+            IMFMediaSink_SetPresentationClock(sink, clk);
+            IMFPresentationClock_Start(clk, 0);
+
+            IMFMediaBuffer *buf = NULL; BYTE *p = NULL; IMFSample *s = NULL;
+            MFCreateMemoryBuffer(5, &buf);
+            IMFMediaBuffer_Lock(buf, &p, NULL, NULL);
+            memcpy(p, "\x80\x81\x82\x83\x84", 5);
+            IMFMediaBuffer_Unlock(buf);
+            IMFMediaBuffer_SetCurrentLength(buf, 5);
+            MFCreateSample(&s); IMFSample_AddBuffer(s, buf);
+            CHECK(IMFStreamSink_ProcessSample(ss, s) == S_OK);
+            IMFSample_Release(s); IMFMediaBuffer_Release(buf);
+
+            FinCb cb = { { &fin_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+            CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
+            CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
+            if (cb.res) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == S_OK); IMFAsyncResult_Release(cb.res); }
+            CloseHandle(cb.done);
+            IMFPresentationClock_Stop(clk);
+            IMFMediaSink_Shutdown(sink);
+            IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);
+            IMFFinalizableMediaSink_Release(fin); IMFStreamSink_Release(ss); IMFMediaSink_Release(sink);
+
+            QWORD len = 0;
+            CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 44 + 5 + 1);
+            if (len == 50) {
+                BYTE wav[50]; ULONG got = 0;
+                IMFByteStream_SetCurrentPosition(bs, 0);
+                CHECK(IMFByteStream_Read(bs, wav, 50, &got) == S_OK && got == 50);
+                CHECK(rd_le32(wav + 4) == 36 + 5 + 1);
+                CHECK(rd_le32(wav + 40) == 5);
+                CHECK(wav[49] == 0);
+            }
+        }
+        IMFMediaType_Release(pcm8);
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
+    IMFMediaType_Release(pcm);
+    IMFMediaType_Release(flt);
+    FreeLibrary(hsrcsnk);
 }
 
 int main(int argc, char **argv)
@@ -1251,6 +1641,7 @@ int main(int argc, char **argv)
     test_tracked_sample();
     test_allocator();
     test_writer_args();
+    test_wave_media_sink();
     const char *skip = NULL;
     if (argc > 1 && !strcmp(argv[1], "media")) {
         have_mp4 = muxer_ok(L"mfwriter_probe.mp4");
