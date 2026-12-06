@@ -706,13 +706,39 @@ static void test_crypt32(void)
         }
         CHECK(CryptSetKeyIdentifierProperty(&kid, CERT_KEY_PROV_INFO_PROP_ID, 0, NULL, NULL, NULL),
               "CryptSetKeyIdentifierProperty delete");
+        /* R2-1 regression: CERT_ACCESS_STATE_PROP_ID (14, DWORD), CERT_DATE_STAMP_PROP_ID (27, FILETIME),
+           and CERT_SUBJECT_NAME_MD5_HASH_PROP_ID (29, CRYPT_DATA_BLOB) */
+        DWORD acc_state = 0x12345678;
+        FILETIME ft_stamp = { 0x11112222, 0x33334444 };
+        BYTE md5_hash[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+        CRYPT_DATA_BLOB md5_blob = { sizeof(md5_hash), md5_hash };
+        CHECK(CryptSetKeyIdentifierProperty(&kid, CERT_ACCESS_STATE_PROP_ID, 0, NULL, NULL, &acc_state),
+              "CryptSetKeyIdentifierProperty ACCESS_STATE (14)");
+        CHECK(CryptSetKeyIdentifierProperty(&kid, CERT_DATE_STAMP_PROP_ID, 0, NULL, NULL, &ft_stamp),
+              "CryptSetKeyIdentifierProperty DATE_STAMP (27)");
+        CHECK(CryptSetKeyIdentifierProperty(&kid, CERT_SUBJECT_NAME_MD5_HASH_PROP_ID, 0, NULL, NULL, &md5_blob),
+              "CryptSetKeyIdentifierProperty SUBJECT_NAME_MD5_HASH (29 BLOB)");
         hk = NULL;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, kpath, 0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL) {
             DWORD rtype = 0, rcb = 0;
             CHECK(RegQueryValueExW(hk, L"Prop_2", NULL, &rtype, NULL, &rcb) != ERROR_SUCCESS,
                   "CryptSetKeyIdentifierProperty deleted value");
+            DWORD got_acc = 0; rcb = sizeof(got_acc);
+            CHECK(RegQueryValueExW(hk, L"Prop_14", NULL, &rtype, (BYTE *)&got_acc, &rcb) == ERROR_SUCCESS &&
+                  rcb == sizeof(DWORD) && got_acc == acc_state, "Prop_14 DWORD persisted");
+            FILETIME got_ft = {0, 0}; rcb = sizeof(got_ft);
+            CHECK(RegQueryValueExW(hk, L"Prop_27", NULL, &rtype, (BYTE *)&got_ft, &rcb) == ERROR_SUCCESS &&
+                  rcb == sizeof(FILETIME) && got_ft.dwLowDateTime == ft_stamp.dwLowDateTime &&
+                  got_ft.dwHighDateTime == ft_stamp.dwHighDateTime, "Prop_27 FILETIME persisted");
+            BYTE got_md5[32] = {0}; rcb = sizeof(got_md5);
+            CHECK(RegQueryValueExW(hk, L"Prop_29", NULL, &rtype, got_md5, &rcb) == ERROR_SUCCESS &&
+                  rcb == sizeof(md5_hash) && memcmp(got_md5, md5_hash, sizeof(md5_hash)) == 0,
+                  "Prop_29 BLOB persisted intact");
             RegCloseKey(hk);
         }
+        CryptSetKeyIdentifierProperty(&kid, CERT_ACCESS_STATE_PROP_ID, 0, NULL, NULL, NULL);
+        CryptSetKeyIdentifierProperty(&kid, CERT_DATE_STAMP_PROP_ID, 0, NULL, NULL, NULL);
+        CryptSetKeyIdentifierProperty(&kid, CERT_SUBJECT_NAME_MD5_HASH_PROP_ID, 0, NULL, NULL, NULL);
     }
 
     /* M2 regression: CertVerifyCTLUsage with NULL pVerifyPara does not crash */

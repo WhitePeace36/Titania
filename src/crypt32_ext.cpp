@@ -681,7 +681,9 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
             const BYTE *p = (const BYTE *)kpi.pwszProvName;
             payload.insert(payload.end(), p, p + (plen + 1) * 2);
         }
-    } else if (prop_id == 1 /* CERT_KEY_PROV_HANDLE_PROP_ID */) {
+    } else if (prop_id == 1 /* CERT_KEY_PROV_HANDLE_PROP_ID */ ||
+               prop_id == 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */ ||
+               prop_id == 79 /* CERT_HCRYPTPROV_OR_NCRYPT_KEY_HANDLE_PROP_ID */) {
         if (!tt_mem_readable(data, sizeof(ULONG_PTR))) return fail(E_INVALIDARG_);
         payload.assign((const BYTE *)data, (const BYTE *)data + sizeof(ULONG_PTR));
     } else if (prop_id == 5 /* CERT_KEY_CONTEXT_PROP_ID */) {
@@ -690,10 +692,12 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         memcpy(&kc, data, sizeof kc);
         if (kc.cbSize < sizeof(KEY_CONTEXT)) return fail(E_INVALIDARG_);
         payload.assign((const BYTE *)&kc, (const BYTE *)&kc + sizeof(kc));
-    } else if (prop_id == 6 /* CERT_KEY_SPEC_PROP_ID */ || prop_id == 29 /* CERT_ACCESS_STATE_PROP_ID */) {
+    } else if (prop_id == 6 /* CERT_KEY_SPEC_PROP_ID */ ||
+               prop_id == 14 /* CERT_ACCESS_STATE_PROP_ID */ ||
+               prop_id == 92 /* CERT_SUBJECT_PUB_KEY_BIT_LENGTH_PROP_ID */) {
         if (!tt_mem_readable(data, sizeof(DWORD))) return fail(E_INVALIDARG_);
         payload.assign((const BYTE *)data, (const BYTE *)data + sizeof(DWORD));
-    } else if (prop_id == 65 /* CERT_DATE_STAMP_PROP_ID */) {
+    } else if (prop_id == 27 /* CERT_DATE_STAMP_PROP_ID */) {
         if (!tt_mem_readable(data, sizeof(FT))) return fail(E_INVALIDARG_);
         payload.assign((const BYTE *)data, (const BYTE *)data + sizeof(FT));
     } else {

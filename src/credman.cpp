@@ -945,7 +945,12 @@ static WINAPI BOOL tt_CredMarshalCredentialA(DWORD type, void *cred, char **out)
     if (!tt_CredMarshalCredentialW(type, cred, &w)) return FALSE;
     size_t len = tt_wcslen(w);
     char *a = (char *)malloc(len + 1);
-    if (!a) { free(w); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+    if (!a) {
+        explicit_bzero(w, (len + 1) * sizeof(WCHAR));
+        free(w);
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
     for (size_t i = 0; i <= len; i++) a[i] = (char)(w[i] & 0x7fu);
     explicit_bzero(w, (len + 1) * sizeof(WCHAR));
     free(w);
