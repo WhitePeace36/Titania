@@ -298,8 +298,10 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
 }
 static __attribute__((noinline, cold)) void trace_open_process(DWORD pid, DWORD access, HANDLE h, NTSTATUS st, const void *ra)
 {
+    static unsigned n = 0;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);

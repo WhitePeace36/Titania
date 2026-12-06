@@ -1174,7 +1174,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret)
                     size_t nr = fread(stbuf, 1, sizeof stbuf - 1, sf);
                     fclose(sf);
                     stbuf[nr] = '\0';
-                    if (const char *rp = strrchr(stbuf, ')'))
+                    if (const char *rp = strrchr(stbuf, ')'); rp && rp[1] == ' ')
                         sscanf(rp + 2, "%c %d", &state, &gppid);
                 }
                 if (state != 'Z') {
@@ -1558,6 +1558,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len)
         if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
     }
     NTSTATUS pst = 0;
+    /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
     if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     const NTSTATUS_ ST_PRIVILEGE_NOT_HELD = (NTSTATUS_)0xC0000061;
     extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
@@ -1730,6 +1731,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
 static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, ULONG len)
 {
     NTSTATUS pst = 0;
+    /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
     if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     tt::Ref href;
     tt_thread *t = NULL;
@@ -2183,12 +2185,12 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     FN(dh, "kernel32", DuplicateHandle, BOOL (WINAPI *DuplicateHandle_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD));
     DWORD saved = tt_get_last_error();
     if (tt_is_pseudo_token(src)) {
-        if (!self_process(sp)) return ST_INVALID_HANDLE;
         if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
+        if (!self_process(sp)) return ST_INVALID_HANDLE;
         if (tp && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
         bool has_imp = tt_thread_has_teb() && tt_current()->imp_token != NULL;
         if (src == (HANDLE)(LONG_PTR)-5 && !has_imp) return (NTSTATUS_)0xC000007C;   /* STATUS_NO_TOKEN */
-        if (!tp) return ST_SUCCESS;
+        if (!tp) return (!dst && (opts & 1 /* DUPLICATE_CLOSE_SOURCE */)) ? ST_SUCCESS : ST_INVALID_HANDLE;
         DWORD want_acc = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? 0x000F01FFu /* TOKEN_ALL_ACCESS */ : access;
         HANDLE tok = NULL;
         BOOL opened = FALSE;
@@ -2804,8 +2806,10 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if (count) {
         if (!subs) return ST_INVALID_PARAMETER;
         size_t sbytes = 0;
-        if (tt::mul_overflow((size_t)count, sizeof(OBJECT_ATTRIBUTES_), &sbytes) || !tt_probe_read_range(subs, sbytes, &pst))
-            return (NTSTATUS_)(sbytes ? pst : ST_ACCESS_VIOLATION);
+        if (tt::mul_overflow((size_t)count, sizeof(OBJECT_ATTRIBUTES_), &sbytes))
+            return ST_ACCESS_VIOLATION;
+        if (!tt_probe_read_range(subs, sbytes, &pst))
+            return (NTSTATUS_)pst;
     }
     std::vector<HANDLE> others;
     for (ULONG i = 0; i < count; i++) {   /* the subordinate keys signal the same event */
@@ -2835,8 +2839,10 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     if (count) {
         if (!list) return ST_INVALID_PARAMETER;
         size_t lbytes = 0;
-        if (tt::mul_overflow((size_t)count, sizeof(KEY_VALUE_ENTRY_), &lbytes) || !tt_probe_write_range(list, lbytes, &pst))
-            return (NTSTATUS_)(lbytes ? pst : ST_ACCESS_VIOLATION);
+        if (tt::mul_overflow((size_t)count, sizeof(KEY_VALUE_ENTRY_), &lbytes))
+            return ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(list, lbytes, &pst))
+            return (NTSTATUS_)pst;
     }
     ULONG room = 0;
     memcpy(&room, len, sizeof room);

@@ -1151,8 +1151,8 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                     size_t nr = fread(stbuf, 1, sizeof stbuf - 1, sf);
                     fclose(sf);
                     stbuf[nr] = '\0';
-                    if (const char *rp = strrchr(stbuf, ')'))
-                        sscanf(rp + 2, "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %ld", &state, &gppid, &nthr);
+                    if (const char *rp = strrchr(stbuf, ')'); rp && rp[1] == ' ')
+                        sscanf(rp + 2, "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld", &state, &gppid, &nthr);
                 }
                 if (state != 'Z') {
                     PROCESSENTRY32W_ &q = s->procs[s->nprocs++];

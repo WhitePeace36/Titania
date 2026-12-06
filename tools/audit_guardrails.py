@@ -493,7 +493,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 canon = _canonical_sym_name(cur_sym)
                 prev = sym_stats.get(canon)
                 sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
-            elif cur_sec == ".text.unlikely":
+            elif cur_sec == ".text.unlikely" or cur_sec.startswith(".text.unlikely."):
                 if ".cold" in cur_sym or ".part" in cur_sym:
                     return
                 canon = _canonical_sym_name(cur_sym)
