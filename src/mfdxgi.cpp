@@ -230,6 +230,7 @@ public:
     std::vector<BYTE> linear_buf_;   /* reused contiguous scratch when staging RowPitch > row_bytes_ */
     BYTE *linear_ptr_ = nullptr;     /* non-null while locked via Lock(): direct staging map or linear_buf_ */
     bool linear_direct_ = false;
+    bool direct_tex_ = false;        /* true while tex_ itself (already D3D11_USAGE_STAGING) is mapped directly */
     unsigned locks_ = 0;             /* Lock() or Lock2D*() count */
     DWORD lock_flags_ = 0;
     std::vector<std::pair<GUID, tt::IUnknown *>> private_;
@@ -248,9 +249,12 @@ public:
     {
         void *dev = tt_d3d::device_of(tex_);
         HRESULT hr = S_OK;
-        if (!staging_) {
-            D3D11_TEXTURE2D_DESC_ d;
-            tt_d3d::tex_desc(tex_, &d);
+        D3D11_TEXTURE2D_DESC_ d;
+        tt_d3d::tex_desc(tex_, &d);
+        UINT need_cpu = ((flags & LOCK_READ) ? D3D11_CPU_ACCESS_READ_ : 0u) |
+                        ((flags & LOCK_WRITE) ? D3D11_CPU_ACCESS_WRITE_ : 0u);
+        bool can_direct = d.Usage == D3D11_USAGE_STAGING_ && (d.CPUAccessFlags & need_cpu) == need_cpu;
+        if (!can_direct && !staging_) {
             UINT mip = d.MipLevels ? sub_ % d.MipLevels : 0;
             d.Width = d.Width >> mip ? d.Width >> mip : 1; d.Height = d.Height >> mip ? d.Height >> mip : 1;
             d.MipLevels = 1; d.ArraySize = 1; d.Usage = D3D11_USAGE_STAGING_; d.BindFlags = 0; d.MiscFlags = 0;
@@ -259,9 +263,15 @@ public:
         }
         if (hr >= 0) {
             void *ctx = tt_d3d::immediate_context(dev);
-            if (flags & LOCK_READ) tt_d3d::copy_region(ctx, staging_, 0, tex_, sub_);
             UINT mode = flags == LOCK_READ ? D3D11_MAP_READ_ : flags == LOCK_WRITE ? D3D11_MAP_WRITE_ : D3D11_MAP_READ_WRITE_;
-            hr = tt_d3d::map(ctx, staging_, 0, mode, &map_);
+            if (can_direct) {
+                hr = tt_d3d::map(ctx, tex_, sub_, mode, &map_);
+                if (hr >= 0) direct_tex_ = true;
+            } else {
+                if (flags & LOCK_READ) tt_d3d::copy_region(ctx, staging_, 0, tex_, sub_);
+                hr = tt_d3d::map(ctx, staging_, 0, mode, &map_);
+                if (hr >= 0) direct_tex_ = false;
+            }
             tt_d3d::unk(ctx)->Release();
         }
         tt_d3d::unk(dev)->Release();
@@ -271,9 +281,14 @@ public:
     {
         void *dev = tt_d3d::device_of(tex_);
         void *ctx = tt_d3d::immediate_context(dev);
-        tt_d3d::unmap(ctx, staging_, 0);
+        if (direct_tex_) {
+            tt_d3d::unmap(ctx, tex_, sub_);
+            direct_tex_ = false;
+        } else {
+            tt_d3d::unmap(ctx, staging_, 0);
+            if (flags & LOCK_WRITE) tt_d3d::copy_region(ctx, tex_, sub_, staging_, 0);
+        }
         memset(&map_, 0, sizeof map_);
-        if (flags & LOCK_WRITE) tt_d3d::copy_region(ctx, tex_, sub_, staging_, 0);
         tt_d3d::unk(ctx)->Release();
         tt_d3d::unk(dev)->Release();
     }

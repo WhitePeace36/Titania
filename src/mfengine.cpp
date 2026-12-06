@@ -1410,16 +1410,35 @@ public:
             vx1 = (long long)fmin(bx + bw, (double)W); vy1 = (long long)fmin(by + bh, (double)H);
             if (vx1 <= vx0 || vy1 <= vy0) has_pic = false;
         }
-        /* Skip the full-surface border/black fill when the picture covers {0, 0, W, H}. */
+        /* Skip the full-surface border/black fill when the picture covers {0, 0, W, H},
+         * and skip interior picture pixels [vx0, vx1) x [vy0, vy1) that will be overwritten. */
         bool full_cover = has_pic && vx0 == 0 && vy0 == 0 && vx1 == (long long)W && vy1 == (long long)H;
         if (!full_cover) {
             uint32_t black = 0xFF000000u;
             uint32_t bc = border ? (uint32_t)border->rgbAlpha << 24 | (uint32_t)border->rgbRed << 16 | (uint32_t)border->rgbGreen << 8 | border->rgbBlue : black;
             if (rgba) bc = (bc & 0xFF00FF00u) | (bc >> 16 & 0xFF) | (bc & 0xFF) << 16;
-            long long cx0 = dl < 0 ? 0 : dl, cy0 = dt < 0 ? 0 : dt, cx1 = dr > (long long)W ? W : dr, cy1 = db > (long long)H ? H : db;
+            long long cx0 = dl < 0 ? 0 : (dl > (long long)W ? (long long)W : dl);
+            long long cy0 = dt < 0 ? 0 : (dt > (long long)H ? (long long)H : dt);
+            long long cx1 = dr < 0 ? 0 : (dr > (long long)W ? (long long)W : dr);
+            long long cy1 = db < 0 ? 0 : (db > (long long)H ? (long long)H : db);
+            auto fill_span = [](uint32_t *row, long long a, long long b, uint32_t v) {
+                if (b > a) std::fill_n(row + a, (size_t)(b - a), v);
+            };
             for (UINT y = 0; y < H; y++) {
-                bool row = (long long)y >= cy0 && (long long)y < cy1;
-                for (UINT x = 0; x < W; x++) px[(size_t)y * W + x] = row && (long long)x >= cx0 && (long long)x < cx1 ? bc : black;
+                uint32_t *row = px + (size_t)y * W;
+                bool in_dst = (long long)y >= cy0 && (long long)y < cy1;
+                if (!in_dst) {
+                    fill_span(row, 0, W, black);
+                } else if (has_pic && (long long)y >= vy0 && (long long)y < vy1) {
+                    fill_span(row, 0, cx0, black);
+                    fill_span(row, cx0, vx0 < cx1 ? vx0 : cx1, bc);
+                    fill_span(row, vx1 > cx0 ? vx1 : cx0, cx1, bc);
+                    fill_span(row, cx1, W, black);
+                } else {
+                    fill_span(row, 0, cx0, black);
+                    fill_span(row, cx0, cx1, bc);
+                    fill_span(row, cx1, W, black);
+                }
             }
         }
         if (!has_pic) return S_OK;
@@ -1432,6 +1451,20 @@ public:
         if (cx + cw > sx + sw) cx = sx + sw - cw;
         if (cy + ch > sy + sh) cy = sy + sh - ch;
         int ow = (int)(vx1 - vx0), oh = (int)(vy1 - vy0);
+        if (!f->nv12 && !rgba && cw == ow && ch == oh) {
+            /* 1:1 BGR0 -> BGRA copy with opaque alpha (and optional mirror): skip sws_scale completely. */
+            const uint32_t *src_px = (const uint32_t *)f->px.data() + (size_t)cy * fw + (size_t)cx;
+            for (int y = 0; y < oh; y++) {
+                const uint32_t *srow = src_px + (size_t)y * fw;
+                uint32_t *drow = px + (size_t)(vy0 + y) * W + (size_t)vx0;
+                if (!mirror) {
+                    for (int x = 0; x < ow; x++) drow[x] = srow[x] | 0xFF000000u;
+                } else {
+                    for (int x = 0; x < ow; x++) drow[x] = srow[ow - 1 - x] | 0xFF000000u;
+                }
+            }
+            return S_OK;
+        }
         AVPixelFormat in_fmt = f->nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_BGR0;
         const uint8_t *in[4] = {};
         int inl[4] = {};
@@ -1482,7 +1515,8 @@ public:
         if (d.Format == DXGI_NV12_ && ((d.Width | d.Height) & 1)) return E_INVALIDARG;
         bool nv12 = d.Format == DXGI_NV12_;
         if (nv12) {
-            /* Direct NV12 pass-through when the decoded frame matches the target 1:1 with no crop/letterbox/mirror. */
+            /* Direct NV12 pass-through (0 sws_scale) or single-pass NV12->NV12 scaling/cropping (1 sws_scale
+             * instead of NV12->BGRA->NV12) when the decoded NV12 frame covers the full NV12 texture. */
             UINT pn, pd; bool mirror;
             { tt::ScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }
             FrameBuf *f = nullptr;
@@ -1492,7 +1526,8 @@ public:
                 if (f) f->refs++;
             }
             if (f) {
-                bool direct = false;
+                bool direct = false, nv12_scale = false;
+                int sx = 0, sy = 0, sw = 0, sh = 0;
                 HRESULT valid = S_OK;
                 float sl = 0, st = 0, sr = 1, sb = 1;
                 if (src) { sl = src->left; st = src->top; sr = src->right; sb = src->bottom; }
@@ -1500,13 +1535,42 @@ public:
                 long long dl = 0, dt = 0, dr = d.Width, db = d.Height;
                 if (dst) { dl = dst->left; dt = dst->top; dr = dst->right; db = dst->bottom; }
                 if (dl >= dr || dt >= db) valid = E_INVALIDARG;
-                if (valid >= 0 && f->nv12 && !mirror && d.Width == f->w && d.Height == f->h &&
-                    dl == 0 && dt == 0 && dr == (long long)d.Width && db == (long long)d.Height) {
-                    int sx = (int)(sl * f->w + 0.5f), sy = (int)(st * f->h + 0.5f);
-                    int sw = (int)(sr * f->w + 0.5f) - sx, sh = (int)(sb * f->h + 0.5f) - sy;
-                    if (sx == 0 && sy == 0 && sw == (int)f->w && sh == (int)f->h &&
-                        fabs((double)d.Width / (double)d.Height - (double)sw * pn / ((double)sh * pd)) <= 1e-6)
-                        direct = true;
+                if (valid >= 0 && f->nv12) {
+                    sx = (int)(sl * f->w + 0.5f); sy = (int)(st * f->h + 0.5f);
+                    sw = (int)(sr * f->w + 0.5f) - sx; sh = (int)(sb * f->h + 0.5f) - sy;
+                    if (sw <= 0 || sh <= 0) valid = E_INVALIDARG;
+                    else {
+                        double aspect = (double)sw * pn / ((double)sh * pd), dw = (double)(dr - dl), dh = (double)(db - dt);
+                        double bx = (double)dl, by = (double)dt, bw = dw, bh = dh;
+                        if (dw / dh > aspect + 1e-6) { bw = floor(dh * aspect + 0.5); bx = dl + floor((dw - bw) / 2); }
+                        else if (dw / dh < aspect - 1e-6) { bh = floor(dw / aspect + 0.5); by = dt + floor((dh - bh) / 2); }
+                        long long vx0 = (long long)fmax(bx, 0), vy0 = (long long)fmax(by, 0);
+                        long long vx1 = (long long)fmin(bx + bw, (double)d.Width), vy1 = (long long)fmin(by + bh, (double)d.Height);
+                        bool full_cover = bw >= 1 && bh >= 1 && vx0 == 0 && vy0 == 0 && vx1 == (long long)d.Width && vy1 == (long long)d.Height;
+                        if (full_cover && dl == 0 && dt == 0 && dr == (long long)d.Width && db == (long long)d.Height &&
+                            !mirror && d.Width == f->w && d.Height == f->h && sx == 0 && sy == 0 && sw == (int)f->w && sh == (int)f->h) {
+                            direct = true;
+                        } else if (full_cover && f->w >= 2 && f->h >= 2 && !((f->w | f->h) & 1) &&
+                                   f->px.size() >= (size_t)f->w * f->h * 3 / 2) {
+                            /* Compute clipped source rect in frame pixels (same math as compose_frame). */
+                            double fx0 = (vx0 - bx) / bw, fx1 = (vx1 - bx) / bw, fy0 = (vy0 - by) / bh, fy1 = (vy1 - by) / bh;
+                            if (mirror) { double t = fx0; fx0 = 1 - fx1; fx1 = 1 - t; }
+                            int cx = sx + (int)floor(fx0 * sw), cw = sx + (int)ceil(fx1 * sw - 1e-9) - cx;
+                            int cy = sy + (int)floor(fy0 * sh), ch = sy + (int)ceil(fy1 * sh - 1e-9) - cy;
+                            if (cw < 1) cw = 1;
+                            if (ch < 1) ch = 1;
+                            if (cx + cw > sx + sw) cx = sx + sw - cw;
+                            if (cy + ch > sy + sh) cy = sy + sh - ch;
+                            int ox = cx & ~1, oy = cy & ~1;
+                            int adj_w = (cw + (cx - ox) + 1) & ~1, adj_h = (ch + (cy - oy) + 1) & ~1;
+                            if (adj_w < 2) adj_w = 2;
+                            if (adj_h < 2) adj_h = 2;
+                            if (ox + adj_w > (int)f->w) { adj_w = (int)f->w - ox; if (adj_w < 2 && ox >= 2) { ox -= 2; adj_w = 2; } }
+                            if (oy + adj_h > (int)f->h) { adj_h = (int)f->h - oy; if (adj_h < 2 && oy >= 2) { oy -= 2; adj_h = 2; } }
+                            sx = ox; sy = oy; sw = adj_w; sh = adj_h;
+                            nv12_scale = true;
+                        }
+                    }
                 }
                 if (valid < 0) {
                     tt::ScopedLock fl(frame_lock_);
@@ -1519,6 +1583,51 @@ public:
                     put_frame_locked(f);
                     return hr;
                 }
+#ifdef TT_HAVE_FFMPEG
+                if (nv12_scale && tt_av_load()) {
+                    std::vector<uint8_t> pic;
+                    HRESULT hr = S_OK;
+                    {
+                        tt::ScopedLock x(xfer_lock_);
+                        SwsContext *c = sws(sws_nv12_, sw, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
+                        if (!c) hr = E_FAIL;
+                        else {
+                            img2_.resize((size_t)d.Width * d.Height * 3 / 2);
+                            const uint8_t *in[4] = {
+                                f->px.data() + (size_t)sy * f->w + (size_t)sx,
+                                f->px.data() + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
+                                nullptr, nullptr
+                            };
+                            int inl[4] = { (int)f->w, (int)f->w, 0, 0 };
+                            uint8_t *outp[4] = { img2_.data(), img2_.data() + (size_t)d.Width * d.Height, nullptr, nullptr };
+                            int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
+                            av.sws_scale(c, in, inl, 0, sh, outp, outl);
+                            if (mirror) {
+                                for (UINT y = 0; y < d.Height; y++) {
+                                    uint8_t *yrow = img2_.data() + (size_t)y * d.Width;
+                                    for (UINT ix = 0; ix < d.Width / 2; ix++) std::swap(yrow[ix], yrow[d.Width - 1 - ix]);
+                                }
+                                uint8_t *uv = img2_.data() + (size_t)d.Width * d.Height;
+                                UINT uv_w = d.Width / 2;
+                                for (UINT y = 0; y < d.Height / 2; y++) {
+                                    uint8_t *uvrow = uv + (size_t)y * d.Width;
+                                    for (UINT ix = 0; ix < uv_w / 2; ix++) {
+                                        size_t a = (size_t)ix * 2, b = (size_t)(uv_w - 1 - ix) * 2;
+                                        std::swap(uvrow[a], uvrow[b]);
+                                        std::swap(uvrow[a + 1], uvrow[b + 1]);
+                                    }
+                                }
+                            }
+                            pic.swap(img2_);
+                        }
+                    }
+                    { tt::ScopedLock fl(frame_lock_); put_frame_locked(f); }
+                    if (hr < 0) return hr;
+                    hr = tt_mf_d3d11_write(tex, 0, pic.data(), d.Width);
+                    give_back(img2_, pic);
+                    return hr;
+                }
+#endif
                 tt::ScopedLock fl(frame_lock_);
                 put_frame_locked(f);
             }
