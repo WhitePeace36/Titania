@@ -295,3 +295,7 @@ src/wing32.cpp          ^(p3_ui_print_449|gdi|export_parity|builtin)\b
 src/comdlg_extra.cpp    ^(p3_ui_print_449|filedlg|printing|export_parity|builtin)\b
 src/ui_satellites.cpp   ^(p3_ui_print_449|export_parity|builtin)\b
 tests/p3_ui_print_449.c ^p3_ui_print_449\b
+src/oleaut32_var.cpp    ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
+src/oleaut32_ext.cpp    ^(p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
+src/p3_com_sat.cpp      ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
+tests/p3_com_oleaut_451.c ^p3_com_oleaut_451\b

@@ -56,6 +56,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* windowing, shell, COM */
     { "user32", "user32" }, { "gdi32", "user32" }, { "win32u", "win32u" }, { "imm32", "user32" }, { "msctf", "msctf" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
+    { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
+    { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "wmvcore", "user32" }, { "mf", "user32" }, { "evr", "user32" }, { "mfmediaengine", "user32" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "rtworkq", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" },
     { "spoolss", "spoolss" }, { "localspl", "localspl" }, { "winprint", "winprint" }, { "localui", "localui" }, { "printui", "printui" },

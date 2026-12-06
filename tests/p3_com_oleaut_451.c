@@ -1,0 +1,758 @@
+/*
+ * Topic 451: P3-3 COM Part 2 (oleaut32 270 REAL-Wine + 10 COM Satellite DLLs = 330 exports).
+ * Exercises VARIANT conversions, DECIMAL/CY/VARIANT arithmetic & bitwise ops, VarParseNumFromStr,
+ * VarFormat / UDATE, OleCreateFontIndirect / OleLoadPicture / OleSavePictureFile, CreateDispTypeInfo,
+ * CreateTypeLib2 -> LoadTypeLib round-trip, and all 10 COM satellite DLLs on x86_64 and i386.
+ */
+#define COBJMACROS
+#include <windows.h>
+#include <ole2.h>
+#include <oleauto.h>
+#include <olectl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_fail = 0;
+#define CHECK(cond, msg, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        g_fail++; \
+    } \
+} while (0)
+
+/* Minimal IDispatch returning a fixed VARIANT for DISPID_VALUE */
+typedef struct TestDisp {
+    IDispatchVtbl *lpVtbl;
+    LONG refs;
+    VARIANT val;
+} TestDisp;
+
+static HRESULT STDMETHODCALLTYPE td_QI(IDispatch *This, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch)) {
+        This->lpVtbl->AddRef(This);
+        *ppv = This;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE td_AddRef(IDispatch *This) { return (ULONG)InterlockedIncrement(&((TestDisp *)This)->refs); }
+static ULONG STDMETHODCALLTYPE td_Release(IDispatch *This) { return (ULONG)InterlockedDecrement(&((TestDisp *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE td_GTIC(IDispatch *This, UINT *n) { (void)This; *n = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE td_GTI(IDispatch *This, UINT i, LCID l, ITypeInfo **t) { (void)This; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_GIDON(IDispatch *This, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)This; (void)r; (void)n; (void)c; (void)l; (void)id; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_Invoke(IDispatch *This, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
+{
+    (void)r; (void)l; (void)f; (void)dp; (void)ei; (void)ae;
+    if (id != DISPID_VALUE || !res) return DISP_E_MEMBERNOTFOUND;
+    return VariantCopy(res, &((TestDisp *)This)->val);
+}
+static IDispatchVtbl g_td_vtbl = { td_QI, td_AddRef, td_Release, td_GTIC, td_GTI, td_GIDON, td_Invoke };
+
+/* Minimal object for CreateDispTypeInfo::Invoke test */
+typedef struct CalcObj {
+    struct CalcVtbl *lpVtbl;
+    LONG bias;
+} CalcObj;
+typedef struct CalcVtbl {
+    LONG (STDMETHODCALLTYPE *AddBias)(CalcObj *This, LONG a, LONG b);
+} CalcVtbl;
+static LONG STDMETHODCALLTYPE calc_AddBias(CalcObj *This, LONG a, LONG b) { return This->bias + a + b; }
+static CalcVtbl g_calc_vtbl = { calc_AddBias };
+
+static void test_var_conversions(void)
+{
+    VARIANT_BOOL vb = 0;
+    CHECK(VarBoolFromI4(42, &vb) == S_OK && vb == VARIANT_TRUE, "VarBoolFromI4(42)");
+    CHECK(VarBoolFromI4(0, &vb) == S_OK && vb == VARIANT_FALSE, "VarBoolFromI4(0)");
+    CHECK(VarBoolFromR8(-0.1, &vb) == S_OK && vb == VARIANT_TRUE, "VarBoolFromR8");
+
+    signed char i1 = 0;
+    BYTE ui1 = 0;
+    SHORT i2 = 0;
+    USHORT ui2 = 0;
+    LONG i4 = 0;
+    ULONG ui4 = 0;
+    LONG64 i8 = 0;
+    ULONG64 ui8 = 0;
+    float r4 = 0;
+    double r8 = 0;
+    CY cy = { 0 };
+    DATE dt = 0;
+    DECIMAL dec;
+    memset(&dec, 0, sizeof(dec));
+    BSTR bstr = NULL;
+
+    /* Banker's rounding checks */
+    CHECK(VarI1FromR8(2.5, &i1) == S_OK && i1 == 2, "VarI1FromR8(2.5) banker's round = %d", (int)i1);
+    CHECK(VarI1FromR8(3.5, &i1) == S_OK && i1 == 4, "VarI1FromR8(3.5) banker's round = %d", (int)i1);
+    CHECK(VarI1FromI4(200, &i1) == DISP_E_OVERFLOW, "VarI1FromI4(200) overflow");
+    CHECK(VarUI1FromI1(-1, &ui1) == DISP_E_OVERFLOW, "VarUI1FromI1(-1) overflow");
+    CHECK(VarUI1FromStr(L"250", 0x409, 0, &ui1) == S_OK && ui1 == 250, "VarUI1FromStr(250)");
+    CHECK(VarI2FromStr(L"-12345", 0x409, 0, &i2) == S_OK && i2 == -12345, "VarI2FromStr");
+    CHECK(VarUI2FromStr(L"60000", 0x409, 0, &ui2) == S_OK && ui2 == 60000, "VarUI2FromStr");
+    CHECK(VarI4FromCy((CY){ .int64 = 25000 }, &i4) == S_OK && i4 == 2, "VarI4FromCy(2.5) banker's = %ld", (long)i4);
+    CHECK(VarI4FromCy((CY){ .int64 = 35000 }, &i4) == S_OK && i4 == 4, "VarI4FromCy(3.5) banker's = %ld", (long)i4);
+    CHECK(VarUI4FromI8(3000000000LL, &ui4) == S_OK && ui4 == 3000000000UL, "VarUI4FromI8");
+    CHECK(VarI8FromUI8(0x7FFFFFFFFFFFFFFFULL, &i8) == S_OK && i8 == 0x7FFFFFFFFFFFFFFFLL, "VarI8FromUI8");
+    CHECK(VarI8FromUI8(0x8000000000000000ULL, &i8) == DISP_E_OVERFLOW, "VarI8FromUI8 overflow");
+    CHECK(VarUI8FromStr(L"18446744073709551615", 0x409, 0, &ui8) == S_OK && ui8 == 0xFFFFFFFFFFFFFFFFULL, "VarUI8FromStr max");
+    CHECK(VarR4FromStr(L"3.25", 0x409, 0, &r4) == S_OK && fabsf(r4 - 3.25f) < 1e-5f, "VarR4FromStr");
+    CHECK(VarR8FromI8(-123456789012LL, &r8) == S_OK && fabs(r8 - (-123456789012.0)) < 1.0, "VarR8FromI8");
+    CHECK(VarCyFromI4(1234, &cy) == S_OK && cy.int64 == 12340000LL, "VarCyFromI4");
+    CHECK(VarDateFromI4(100, &dt) == S_OK && dt == 100.0, "VarDateFromI4");
+    CHECK(VarDateFromR8(3000000.0, &dt) == DISP_E_OVERFLOW, "VarDateFromR8 overflow");
+    CHECK(VarDecFromI2(-500, &dec) == S_OK && dec.Lo64 == 500 && dec.sign == DECIMAL_NEG, "VarDecFromI2");
+    CHECK(VarBstrFromUI8(9876543210123ULL, 0x409, 0, &bstr) == S_OK && bstr && wcscmp(bstr, L"9876543210123") == 0, "VarBstrFromUI8");
+    SysFreeString(bstr);
+    CHECK(VarBstrFromI1(-42, 0x409, 0, &bstr) == S_OK && bstr && wcscmp(bstr, L"-42") == 0, "VarBstrFromI1");
+    SysFreeString(bstr);
+
+    /* Var*FromDisp via DISPID_VALUE */
+    TestDisp td;
+    td.lpVtbl = &g_td_vtbl;
+    td.refs = 1;
+    VariantInit(&td.val);
+    td.val.vt = VT_I4;
+    td.val.lVal = 777;
+    CHECK(VarI4FromDisp((IDispatch *)&td, 0x409, &i4) == S_OK && i4 == 777, "VarI4FromDisp");
+    CHECK(VarBstrFromDisp((IDispatch *)&td, 0x409, 0, &bstr) == S_OK && bstr && wcscmp(bstr, L"777") == 0, "VarBstrFromDisp");
+    SysFreeString(bstr);
+}
+
+static void test_dec_cy_r8_ops(void)
+{
+    DECIMAL a, b, c;
+    CHECK(VarDecFromStr(L"123.45", 0x409, 0, &a) == S_OK, "VarDecFromStr a");
+    CHECK(VarDecFromStr(L"0.55", 0x409, 0, &b) == S_OK, "VarDecFromStr b");
+    CHECK(VarDecAdd(&a, &b, &c) == S_OK, "VarDecAdd");
+    double d = 0;
+    CHECK(VarR8FromDec(&c, &d) == S_OK && fabs(d - 124.0) < 1e-9, "VarDecAdd value = %f", d);
+
+    CHECK(VarDecSub(&b, &a, &c) == S_OK, "VarDecSub");
+    CHECK(VarR8FromDec(&c, &d) == S_OK && fabs(d - (-122.9)) < 1e-9, "VarDecSub value = %f", d);
+
+    CHECK(VarDecAbs(&c, &c) == S_OK && VarR8FromDec(&c, &d) == S_OK && fabs(d - 122.9) < 1e-9, "VarDecAbs");
+    CHECK(VarDecNeg(&c, &c) == S_OK && VarR8FromDec(&c, &d) == S_OK && fabs(d - (-122.9)) < 1e-9, "VarDecNeg");
+
+    DECIMAL fx, fl;
+    CHECK(VarDecFix(&c, &fx) == S_OK && VarR8FromDec(&fx, &d) == S_OK && d == -122.0, "VarDecFix(-122.9) = %f", d);
+    CHECK(VarDecInt(&c, &fl) == S_OK && VarR8FromDec(&fl, &d) == S_OK && d == -123.0, "VarDecInt(-122.9) = %f", d);
+
+    DECIMAL d1, d2, dm, dq;
+    VarDecFromI4(10, &d1);
+    VarDecFromI4(4, &d2);
+    CHECK(VarDecMul(&d1, &d2, &dm) == S_OK && VarR8FromDec(&dm, &d) == S_OK && d == 40.0, "VarDecMul");
+    CHECK(VarDecDiv(&d1, &d2, &dq) == S_OK && VarR8FromDec(&dq, &d) == S_OK && fabs(d - 2.5) < 1e-9, "VarDecDiv 10/4 = %f", d);
+    DECIMAL zero; VarDecFromI4(0, &zero);
+    CHECK(VarDecDiv(&d1, &zero, &dq) == DISP_E_DIVBYZERO, "VarDecDiv / 0");
+
+    DECIMAL rnd;
+    CHECK(VarDecRound(&dq, 0, &rnd) == S_OK && VarR8FromDec(&rnd, &d) == S_OK && d == 2.0, "VarDecRound(2.5, 0) = %f", d);
+    CHECK(VarDecCmp(&d1, &d2) == VARCMP_GT, "VarDecCmp GT");
+    CHECK(VarDecCmpR8(&dq, 2.5) == VARCMP_EQ, "VarDecCmpR8 EQ");
+
+    /* CY arithmetic */
+    CY c1 = { .int64 = 125000 }; /* 12.5 */
+    CY c2 = { .int64 =  25000 }; /*  2.5 */
+    CY cr = { 0 };
+    CHECK(VarCyAdd(c1, c2, &cr) == S_OK && cr.int64 == 150000, "VarCyAdd");
+    CHECK(VarCySub(c2, c1, &cr) == S_OK && cr.int64 == -100000, "VarCySub");
+    CHECK(VarCyAbs(cr, &cr) == S_OK && cr.int64 == 100000, "VarCyAbs");
+    CHECK(VarCyNeg(cr, &cr) == S_OK && cr.int64 == -100000, "VarCyNeg");
+    CHECK(VarCyMul(c1, c2, &cr) == S_OK && cr.int64 == 312500, "VarCyMul 12.5*2.5 = %lld", (long long)cr.int64);
+    CHECK(VarCyMulI4(c2, 4, &cr) == S_OK && cr.int64 == 100000, "VarCyMulI4");
+    CHECK(VarCyMulI8(c2, 10LL, &cr) == S_OK && cr.int64 == 250000, "VarCyMulI8");
+    CY cneg = { .int64 = -12500 }; /* -1.25 */
+    CHECK(VarCyFix(cneg, &cr) == S_OK && cr.int64 == -10000, "VarCyFix(-1.25)");
+    CHECK(VarCyInt(cneg, &cr) == S_OK && cr.int64 == -20000, "VarCyInt(-1.25)");
+    CHECK(VarCyRound(c2, 0, &cr) == S_OK && cr.int64 == 20000, "VarCyRound(2.5, 0)");
+    CHECK(VarCyCmp(c1, c2) == VARCMP_GT, "VarCyCmp");
+    CHECK(VarCyCmpR8(c1, 12.5) == VARCMP_EQ, "VarCyCmpR8");
+
+    /* R4/R8 helpers */
+    CHECK(VarR4CmpR8(1.5f, 1.5) == VARCMP_EQ, "VarR4CmpR8");
+    double p = 0;
+    CHECK(VarR8Pow(2.0, 10.0, &p) == S_OK && p == 1024.0, "VarR8Pow");
+    CHECK(VarR8Round(2.5, 0, &p) == S_OK && p == 2.0, "VarR8Round(2.5, 0)");
+    CHECK(VarR8Round(3.5, 0, &p) == S_OK && p == 4.0, "VarR8Round(3.5, 0)");
+}
+
+static void test_variant_ops_and_parse(void)
+{
+    VARIANT a, b, r;
+    VariantInit(&a); VariantInit(&b); VariantInit(&r);
+    a.vt = VT_I4; a.lVal = 20;
+    b.vt = VT_I4; b.lVal = 6;
+
+    CHECK(VarAdd(&a, &b, &r) == S_OK && r.vt == VT_I4 && r.lVal == 26, "VarAdd");
+    CHECK(VarSub(&a, &b, &r) == S_OK && r.vt == VT_I4 && r.lVal == 14, "VarSub");
+    CHECK(VarMul(&a, &b, &r) == S_OK && r.vt == VT_I4 && r.lVal == 120, "VarMul");
+    CHECK(VarDiv(&a, &b, &r) == S_OK && r.vt == VT_R8 && fabs(r.dblVal - (20.0 / 6.0)) < 1e-9, "VarDiv");
+    CHECK(VarIdiv(&a, &b, &r) == S_OK && r.vt == VT_I4 && r.lVal == 3, "VarIdiv");
+    CHECK(VarMod(&a, &b, &r) == S_OK && r.vt == VT_I4 && r.lVal == 2, "VarMod");
+    CHECK(VarPow(&b, &(VARIANT){ .vt = VT_I4, .lVal = 3 }, &r) == S_OK && r.vt == VT_R8 && r.dblVal == 216.0, "VarPow");
+    CHECK(VarNeg(&a, &r) == S_OK && r.vt == VT_I4 && r.lVal == -20, "VarNeg");
+    CHECK(VarAbs(&r, &r) == S_OK && r.vt == VT_I4 && r.lVal == 20, "VarAbs alias");
+
+    VARIANT f; VariantInit(&f); f.vt = VT_R8; f.dblVal = -3.7;
+    CHECK(VarFix(&f, &r) == S_OK && r.vt == VT_R8 && r.dblVal == -3.0, "VarFix");
+    CHECK(VarInt(&f, &r) == S_OK && r.vt == VT_R8 && r.dblVal == -4.0, "VarInt");
+    CHECK(VarRound(&f, 0, &r) == S_OK && r.vt == VT_R8 && r.dblVal == -4.0, "VarRound");
+
+    /* Bitwise & 3-valued NULL logic */
+    VARIANT t, fls, nul;
+    VariantInit(&t); VariantInit(&fls); VariantInit(&nul);
+    t.vt = VT_BOOL; t.boolVal = VARIANT_TRUE;
+    fls.vt = VT_BOOL; fls.boolVal = VARIANT_FALSE;
+    nul.vt = VT_NULL;
+    CHECK(VarNot(&t, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE, "VarNot");
+    CHECK(VarAnd(&nul, &fls, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE, "NULL And False = False");
+    CHECK(VarOr(&nul, &t, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_TRUE, "NULL Or True = True");
+    CHECK(VarXor(&t, &t, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE, "VarXor");
+    CHECK(VarEqv(&t, &t, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_TRUE, "VarEqv");
+    CHECK(VarImp(&t, &fls, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE, "VarImp");
+
+    /* VarCat & VarCmp */
+    VARIANT s1, s2;
+    VariantInit(&s1); VariantInit(&s2);
+    s1.vt = VT_BSTR; s1.bstrVal = SysAllocString(L"Hello ");
+    s2.vt = VT_BSTR; s2.bstrVal = SysAllocString(L"World");
+    CHECK(VarCat(&s1, &s2, &r) == S_OK && r.vt == VT_BSTR && wcscmp(r.bstrVal, L"Hello World") == 0, "VarCat");
+    VariantClear(&r); VariantClear(&s1); VariantClear(&s2);
+    CHECK(VarCmp(&a, &b, 0x409, 0) == VARCMP_GT, "VarCmp GT");
+    CHECK(VarCmp(&a, &nul, 0x409, 0) == VARCMP_NULL, "VarCmp NULL");
+
+    /* VarParseNumFromStr + VarNumFromParseNum */
+    NUMPARSE np;
+    BYTE digs[64];
+    memset(&np, 0, sizeof(np));
+    np.cDig = 64;
+    np.dwInFlags = NUMPRS_STD;
+    CHECK(VarParseNumFromStr(L"  -1,234.50 ", 0x409, 0, &np, digs) == S_OK, "VarParseNumFromStr");
+    CHECK((np.dwOutFlags & NUMPRS_NEG) && (np.dwOutFlags & NUMPRS_THOUSANDS) && (np.dwOutFlags & NUMPRS_DECIMAL), "VarParseNumFromStr flags");
+    VariantInit(&r);
+    CHECK(VarNumFromParseNum(&np, digs, VTBIT_R8, &r) == S_OK && r.vt == VT_R8 && fabs(r.dblVal - (-1234.5)) < 1e-9, "VarNumFromParseNum R8");
+
+    memset(&np, 0, sizeof(np));
+    np.cDig = 64;
+    np.dwInFlags = NUMPRS_STD;
+    CHECK(VarParseNumFromStr(L"&H1A", 0x409, 0, &np, digs) == S_OK, "VarParseNumFromStr hex");
+    CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == S_OK && r.vt == VT_I4 && r.lVal == 0x1A, "VarNumFromParseNum hex = %ld", (long)r.lVal);
+
+    /* VectorFromBstr / BstrFromVector / SetOaNoCache */
+    BSTR orig = SysAllocString(L"Titania451");
+    SAFEARRAY *psa = NULL;
+    BSTR back = NULL;
+    CHECK(VectorFromBstr(orig, &psa) == S_OK && psa != NULL, "VectorFromBstr");
+    CHECK(BstrFromVector(psa, &back) == S_OK && back != NULL && wcscmp(back, orig) == 0, "BstrFromVector roundtrip");
+    SafeArrayDestroy(psa);
+    SysFreeString(orig);
+    SysFreeString(back);
+    {
+        typedef void (WINAPI *sonc_t)(void);
+        sonc_t sonc = (sonc_t)GetProcAddress(GetModuleHandleA("oleaut32.dll"), "SetOaNoCache");
+        CHECK(sonc != NULL, "SetOaNoCache export");
+        if (sonc) sonc();
+    }
+}
+
+static void test_udate_and_format(void)
+{
+    UDATE ud;
+    memset(&ud, 0, sizeof(ud));
+    ud.st.wYear = 2024;
+    ud.st.wMonth = 2;
+    ud.st.wDay = 29;
+    ud.st.wHour = 14;
+    ud.st.wMinute = 30;
+    ud.st.wSecond = 45;
+    DATE dt = 0;
+    CHECK(VarDateFromUdate(&ud, 0, &dt) == S_OK, "VarDateFromUdate");
+    UDATE ud2;
+    memset(&ud2, 0, sizeof(ud2));
+    CHECK(VarUdateFromDate(dt, 0, &ud2) == S_OK, "VarUdateFromDate");
+    CHECK(ud2.st.wYear == 2024 && ud2.st.wMonth == 2 && ud2.st.wDay == 29 &&
+          ud2.st.wHour == 14 && ud2.st.wMinute == 30 && ud2.st.wSecond == 45 && ud2.wDayOfYear == 60,
+          "UDATE roundtrip y=%u m=%u d=%u doy=%u", ud2.st.wYear, ud2.st.wMonth, ud2.st.wDay, ud2.wDayOfYear);
+
+    /* Day rollover: Jan 32 -> Feb 1 */
+    UDATE roll;
+    memset(&roll, 0, sizeof(roll));
+    roll.st.wYear = 2025; roll.st.wMonth = 1; roll.st.wDay = 32;
+    DATE dt_roll = 0;
+    CHECK(VarDateFromUdateEx(&roll, 0x409, 0, &dt_roll) == S_OK && VarUdateFromDate(dt_roll, 0, &ud2) == S_OK &&
+          ud2.st.wMonth == 2 && ud2.st.wDay == 1, "VarDateFromUdateEx rollover");
+
+    BSTR mn = NULL, wn = NULL;
+    CHECK(VarMonthName(3, FALSE, 0, &mn) == S_OK && mn && wcslen(mn) >= 3, "VarMonthName");
+    SysFreeString(mn);
+    CHECK(VarWeekdayName(1, TRUE, 1, 0, &wn) == S_OK && wn && wcslen(wn) >= 2, "VarWeekdayName");
+    SysFreeString(wn);
+    LPOLESTR *alt = (LPOLESTR *)0x1;
+    CHECK(GetAltMonthNames(0x409, &alt) == S_OK && alt == NULL, "GetAltMonthNames");
+
+    WCHAR dec_sep[8] = L".", thou_sep[8] = L",", cur_dec[8] = L".";
+    GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, dec_sep, 8);
+    GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, thou_sep, 8);
+    GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SMONDECIMALSEP, cur_dec, 8);
+    WCHAR exp_num[32], exp_pct[32], exp_cur[32];
+    wsprintfW(exp_num, L"1%ls234%ls57", thou_sep, dec_sep);
+    wsprintfW(exp_pct, L"25%ls6%%", dec_sep);
+    wsprintfW(exp_cur, L"12%ls50", cur_dec);
+
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_R8;
+    v.dblVal = 1234.567;
+    BSTR out = NULL;
+    CHECK(VarFormatNumber(&v, 2, -1, 0, -1, 0, &out) == S_OK && out && wcsstr(out, exp_num) != NULL, "VarFormatNumber got=%ls exp=%ls", out ? out : L"(null)", exp_num);
+    SysFreeString(out);
+    v.dblVal = 0.256;
+    CHECK(VarFormatPercent(&v, 1, -1, 0, 0, 0, &out) == S_OK && out && wcscmp(out, exp_pct) == 0, "VarFormatPercent got=%ls exp=%ls", out ? out : L"(null)", exp_pct);
+    SysFreeString(out);
+    v.dblVal = -12.5;
+    CHECK(VarFormatCurrency(&v, 2, -1, -1, 0, 0, &out) == S_OK && out && wcschr(out, L'(') != NULL && wcsstr(out, exp_cur) != NULL, "VarFormatCurrency got=%ls exp=%ls", out ? out : L"(null)", exp_cur);
+    SysFreeString(out);
+
+    VARIANT dv; VariantInit(&dv); dv.vt = VT_DATE; dv.date = dt;
+    CHECK(VarFormatDateTime(&dv, 4, 0, &out) == S_OK && out && wcscmp(out, L"14:30") == 0, "VarFormatDateTime ShortTime");
+    SysFreeString(out);
+    CHECK(VarFormat(&dv, L"yyyy-mm-dd hh:nn:ss", 0, 0, 0, &out) == S_OK && out && wcscmp(out, L"2024-02-29 14:30:45") == 0, "VarFormat date");
+    SysFreeString(out);
+
+    BYTE tok[128];
+    int actual = 0;
+    CHECK(VarTokenizeFormatString(L"0.00", tok, sizeof(tok), 0, 0, 0x409, &actual) == S_OK && actual > 0, "VarTokenizeFormatString");
+    v.dblVal = 7.5;
+    CHECK(VarFormatFromTokens(&v, NULL, tok, 0, &out, 0x409) == S_OK && out && wcscmp(out, L"7.50") == 0, "VarFormatFromTokens");
+    SysFreeString(out);
+}
+
+static void test_ole_font_picture_typelib(void)
+{
+    /* OleCreateFontIndirect */
+    FONTDESC fd;
+    memset(&fd, 0, sizeof(fd));
+    fd.cbSizeofstruct = sizeof(fd);
+    fd.lpstrName = L"Arial";
+    fd.cySize.int64 = 120000; /* 12pt */
+    fd.sWeight = 700;
+    fd.fItalic = TRUE;
+    IFont *font = NULL;
+    CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&font) == S_OK && font != NULL, "OleCreateFontIndirect");
+    if (font) {
+        BSTR fn = NULL;
+        BOOL bold = FALSE;
+        HFONT hf = NULL;
+        CHECK(IFont_get_Name(font, &fn) == S_OK && fn && wcscmp(fn, L"Arial") == 0, "IFont::get_Name");
+        SysFreeString(fn);
+        CHECK(IFont_get_Bold(font, &bold) == S_OK && bold == TRUE, "IFont::get_Bold");
+        CHECK(IFont_get_hFont(font, &hf) == S_OK && hf != NULL, "IFont::get_hFont");
+        IFont *cloned = NULL;
+        CHECK(IFont_Clone(font, &cloned) == S_OK && cloned != NULL && IFont_IsEqual(font, cloned) == S_OK, "IFont::Clone/IsEqual");
+        if (cloned) IFont_Release(cloned);
+        IFont_Release(font);
+    }
+
+    /* Build a minimal 2x2 24-bit BMP in memory and test OleLoadPicture / OleSavePictureFile / OleLoadPictureFile */
+    uint8_t bmp[14 + 40 + 16];
+    memset(bmp, 0, sizeof(bmp));
+    bmp[0] = 'B'; bmp[1] = 'M';
+    *(uint32_t *)(bmp + 2) = sizeof(bmp);
+    *(uint32_t *)(bmp + 10) = 54;
+    *(uint32_t *)(bmp + 14) = 40;
+    *(int32_t  *)(bmp + 18) = 2; /* width */
+    *(int32_t  *)(bmp + 22) = 2; /* height */
+    *(uint16_t *)(bmp + 26) = 1;
+    *(uint16_t *)(bmp + 28) = 24;
+    *(uint32_t *)(bmp + 34) = 16;
+    bmp[54] = 0xFF; /* blue pixel */
+
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(bmp));
+    void *ptr = GlobalLock(hg);
+    memcpy(ptr, bmp, sizeof(bmp));
+    GlobalUnlock(hg);
+    IStream *stm = NULL;
+    CHECK(CreateStreamOnHGlobal(hg, TRUE, &stm) == S_OK && stm != NULL, "CreateStreamOnHGlobal");
+    IPicture *pic = NULL;
+    CHECK(OleLoadPicture(stm, (LONG)sizeof(bmp), FALSE, &IID_IPicture, (void **)&pic) == S_OK && pic != NULL, "OleLoadPicture BMP");
+    IStream_Release(stm);
+    if (pic) {
+        SHORT ptype = 0;
+        OLE_XSIZE_HIMETRIC pw = 0;
+        OLE_YSIZE_HIMETRIC ph = 0;
+        CHECK(IPicture_get_Type(pic, &ptype) == S_OK && ptype == PICTYPE_BITMAP, "IPicture::get_Type");
+        CHECK(IPicture_get_Width(pic, &pw) == S_OK && pw > 0, "IPicture::get_Width");
+        CHECK(IPicture_get_Height(pic, &ph) == S_OK && ph > 0, "IPicture::get_Height");
+
+        IDispatch *pdisp = NULL;
+        CHECK(IPicture_QueryInterface(pic, &IID_IDispatch, (void **)&pdisp) == S_OK && pdisp != NULL, "IPicture QI IDispatch");
+        if (pdisp) {
+            WCHAR tmpdir[MAX_PATH], picpath[MAX_PATH];
+            GetTempPathW(MAX_PATH, tmpdir);
+            wsprintfW(picpath, L"%sp3_451_test.bmp", tmpdir);
+            BSTR bp = SysAllocString(picpath);
+            CHECK(OleSavePictureFile(pdisp, bp) == S_OK, "OleSavePictureFile");
+            VARIANT vpath; VariantInit(&vpath); vpath.vt = VT_BSTR; vpath.bstrVal = bp;
+            IDispatch *pdisp2 = NULL;
+            CHECK(OleLoadPictureFile(vpath, &pdisp2) == S_OK && pdisp2 != NULL, "OleLoadPictureFile");
+            if (pdisp2) IDispatch_Release(pdisp2);
+            IPicture *pic3 = NULL;
+            CHECK(OleLoadPicturePath(picpath, NULL, 0, 0, &IID_IPicture, (void **)&pic3) == S_OK && pic3 != NULL, "OleLoadPicturePath");
+            if (pic3) IPicture_Release(pic3);
+            DeleteFileW(picpath);
+            SysFreeString(bp);
+            IDispatch_Release(pdisp);
+        }
+        IPicture_Release(pic);
+    }
+
+    /* OleCreatePropertyFrameIndirect */
+    OCPFIPARAMS ocp;
+    memset(&ocp, 0, sizeof(ocp));
+    ocp.cbStructSize = sizeof(ocp);
+    ocp.lpszCaption = L"Props";
+    CHECK(OleCreatePropertyFrameIndirect(&ocp) == S_OK, "OleCreatePropertyFrameIndirect");
+
+    /* CreateDispTypeInfo + Invoke */
+    PARAMDATA pdata[2] = { { L"a", VT_I4 }, { L"b", VT_I4 } };
+    METHODDATA mdata[1] = { { L"AddBias", pdata, 100, 0, CC_STDCALL, 2, DISPATCH_METHOD, VT_I4 } };
+    INTERFACEDATA idata = { mdata, 1 };
+    ITypeInfo *dti = NULL;
+    CHECK(CreateDispTypeInfo(&idata, 0x409, &dti) == S_OK && dti != NULL, "CreateDispTypeInfo");
+    if (dti) {
+        LPOLESTR nm = L"AddBias";
+        MEMBERID mid = -1;
+        CHECK(ITypeInfo_GetIDsOfNames(dti, &nm, 1, &mid) == S_OK && mid == 100, "CreateDispTypeInfo GetIDsOfNames");
+        CalcObj obj = { &g_calc_vtbl, 50 };
+        VARIANT args[2];
+        VariantInit(&args[0]); VariantInit(&args[1]);
+        args[0].vt = VT_I4; args[0].lVal = 7; /* arg 1 (b) */
+        args[1].vt = VT_I4; args[1].lVal = 3; /* arg 0 (a) */
+        DISPPARAMS dp = { args, NULL, 2, 0 };
+        VARIANT res; VariantInit(&res);
+        CHECK(ITypeInfo_Invoke(dti, &obj, 100, DISPATCH_METHOD, &dp, &res, NULL, NULL) == S_OK &&
+              res.vt == VT_I4 && res.lVal == 60, "CreateDispTypeInfo Invoke = %ld", (long)res.lVal);
+        ITypeInfo_Release(dti);
+    }
+
+    /* CreateTypeLib2 -> SaveAllChanges -> LoadTypeLib roundtrip! */
+    WCHAR tmpdir[MAX_PATH], tlbpath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmpdir);
+    wsprintfW(tlbpath, L"%sp3_451_test.tlb", tmpdir);
+    ICreateTypeLib2 *ctl = NULL;
+    CHECK(CreateTypeLib2(SYS_WIN32, tlbpath, &ctl) == S_OK && ctl != NULL, "CreateTypeLib2");
+    if (ctl) {
+        static const GUID lib_guid = { 0x45100001, 0x1234, 0x5678, { 0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00,0x01 } };
+        static const GUID ti_guid  = { 0x45100002, 0x1234, 0x5678, { 0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00,0x02 } };
+        CHECK(ICreateTypeLib2_SetName(ctl, L"TestLib451") == S_OK, "CTL SetName");
+        CHECK(ICreateTypeLib2_SetGuid(ctl, &lib_guid) == S_OK, "CTL SetGuid");
+        CHECK(ICreateTypeLib2_SetVersion(ctl, 2, 3) == S_OK, "CTL SetVersion");
+        ICreateTypeInfo *cti = NULL;
+        CHECK(ICreateTypeLib2_CreateTypeInfo(ctl, L"ITest451", TKIND_INTERFACE, &cti) == S_OK && cti != NULL, "CTL CreateTypeInfo");
+        if (cti) {
+            ICreateTypeInfo_SetGuid(cti, &ti_guid);
+            FUNCDESC fdesc;
+            memset(&fdesc, 0, sizeof(fdesc));
+            fdesc.memid = 1;
+            fdesc.funckind = FUNC_PUREVIRTUAL;
+            fdesc.invkind = INVOKE_FUNC;
+            fdesc.callconv = CC_STDCALL;
+            fdesc.elemdescFunc.tdesc.vt = VT_I4;
+            CHECK(ICreateTypeInfo_AddFuncDesc(cti, 0, &fdesc) == S_OK, "CTI AddFuncDesc");
+            LPOLESTR fnames[1] = { L"Ping" };
+            CHECK(ICreateTypeInfo_SetFuncAndParamNames(cti, 0, fnames, 1) == S_OK, "CTI SetFuncAndParamNames");
+            ICreateTypeInfo_LayOut(cti);
+            ICreateTypeInfo_Release(cti);
+        }
+        CHECK(ICreateTypeLib2_SaveAllChanges(ctl) == S_OK, "CTL SaveAllChanges");
+        ICreateTypeLib2_Release(ctl);
+
+        ITypeLib *loaded = NULL;
+        CHECK(LoadTypeLib(tlbpath, &loaded) == S_OK && loaded != NULL, "LoadTypeLib roundtrip");
+        if (loaded) {
+            CHECK(ITypeLib_GetTypeInfoCount(loaded) == 1, "Loaded TypeInfoCount == 1");
+            TLIBATTR *la = NULL;
+            CHECK(ITypeLib_GetLibAttr(loaded, &la) == S_OK && la &&
+                  IsEqualGUID(&la->guid, &lib_guid) && la->wMajorVerNum == 2 && la->wMinorVerNum == 3,
+                  "Loaded TLIBATTR matches");
+            if (la) ITypeLib_ReleaseTLibAttr(loaded, la);
+            ITypeInfo *lti = NULL;
+            CHECK(ITypeLib_GetTypeInfo(loaded, 0, &lti) == S_OK && lti != NULL, "Loaded GetTypeInfo(0)");
+            if (lti) {
+                BSTR tname = NULL;
+                CHECK(ITypeInfo_GetDocumentation(lti, MEMBERID_NIL, &tname, NULL, NULL, NULL) == S_OK &&
+                      tname && wcscmp(tname, L"ITest451") == 0, "Loaded TypeInfo name == ITest451");
+                SysFreeString(tname);
+                ITypeInfo_Release(lti);
+            }
+            ITypeLib_Release(loaded);
+        }
+        DeleteFileW(tlbpath);
+    }
+}
+
+static void test_com_satellites(void)
+{
+    /* 1. olecli32 */
+    HMODULE h_olecli = LoadLibraryA("olecli32.dll");
+    CHECK(h_olecli != NULL, "LoadLibrary olecli32");
+    if (h_olecli) {
+        typedef LONG (WINAPI *reg_t)(const char *, const char *, LONG, LONG *);
+        typedef LONG (WINAPI *ren_t)(LONG, const char *);
+        typedef LONG (WINAPI *op_t)(LONG);
+        typedef BOOL (WINAPI *meta_t)(HDC);
+        reg_t reg = (reg_t)GetProcAddress(h_olecli, "OleRegisterClientDoc");
+        ren_t ren = (ren_t)GetProcAddress(h_olecli, "OleRenameClientDoc");
+        op_t  sav = (op_t)GetProcAddress(h_olecli, "OleSavedClientDoc");
+        op_t  rev = (op_t)GetProcAddress(h_olecli, "OleRevokeClientDoc");
+        meta_t meta = (meta_t)GetProcAddress(h_olecli, "OleIsDcMeta");
+        CHECK(reg && ren && sav && rev && meta, "olecli32 exports");
+        LONG lh = 0;
+        CHECK(reg && reg("TestClass", "Doc1", 0, &lh) == 0 && lh != 0, "OleRegisterClientDoc");
+        CHECK(ren && ren(lh, "Doc2") == 0, "OleRenameClientDoc");
+        CHECK(sav && sav(lh) == 0, "OleSavedClientDoc");
+        CHECK(rev && rev(lh) == 0, "OleRevokeClientDoc");
+        CHECK(rev && rev(lh) != 0, "OleRevokeClientDoc twice fails");
+        HDC dc = CreateCompatibleDC(NULL);
+        CHECK(meta && meta(dc) == FALSE, "OleIsDcMeta memdc == FALSE");
+        DeleteDC(dc);
+        FreeLibrary(h_olecli);
+    }
+
+    /* 2. coml2 */
+    HMODULE h_coml2 = LoadLibraryA("coml2.dll");
+    CHECK(h_coml2 != NULL, "LoadLibrary coml2");
+    if (h_coml2) {
+        typedef HRESULT (WINAPI *clb_t)(HGLOBAL, BOOL, ILockBytes **);
+        typedef HRESULT (WINAPI *ghg_t)(ILockBytes *, HGLOBAL *);
+        typedef HRESULT (WINAPI *f2n_t)(const GUID *, WCHAR *);
+        typedef HRESULT (WINAPI *n2f_t)(const WCHAR *, GUID *);
+        clb_t clb = (clb_t)GetProcAddress(h_coml2, "CreateILockBytesOnHGlobal");
+        ghg_t ghg = (ghg_t)GetProcAddress(h_coml2, "GetHGlobalFromILockBytes");
+        f2n_t f2n = (f2n_t)GetProcAddress(h_coml2, "FmtIdToPropStgName");
+        n2f_t n2f = (n2f_t)GetProcAddress(h_coml2, "PropStgNameToFmtId");
+        CHECK(clb && ghg && f2n && n2f, "coml2 exports");
+        ILockBytes *lb = NULL;
+        HGLOBAL hg = NULL;
+        CHECK(clb && clb(NULL, TRUE, &lb) == S_OK && lb != NULL, "coml2!CreateILockBytesOnHGlobal");
+        if (lb) {
+            CHECK(ghg && ghg(lb, &hg) == S_OK && hg != NULL, "coml2!GetHGlobalFromILockBytes");
+            ILockBytes_Release(lb);
+        }
+        WCHAR psname[64];
+        GUID g_in = { 0x11223344, 0x5566, 0x7788, { 1,2,3,4,5,6,7,8 } }, g_out;
+        memset(&g_out, 0, sizeof(g_out));
+        CHECK(f2n && n2f && f2n(&g_in, psname) == S_OK && n2f(psname, &g_out) == S_OK && IsEqualGUID(&g_in, &g_out), "coml2 FmtId roundtrip");
+        FreeLibrary(h_coml2);
+    }
+
+    /* 3. olesvr32 */
+    HMODULE h_olesvr = LoadLibraryA("olesvr32.dll");
+    CHECK(h_olesvr != NULL, "LoadLibrary olesvr32");
+    if (h_olesvr) {
+        typedef LONG (WINAPI *rs_t)(const char *, void *, LONG *, HINSTANCE, LONG);
+        typedef LONG (WINAPI *rsd_t)(LONG, const char *, void *, LONG *);
+        typedef LONG (WINAPI *op_t)(LONG);
+        typedef LONG (WINAPI *unb_t)(LONG, BOOL *);
+        typedef LONG (WINAPI *ren_t)(LONG, const char *);
+        rs_t rs = (rs_t)GetProcAddress(h_olesvr, "OleRegisterServer");
+        rsd_t rsd = (rsd_t)GetProcAddress(h_olesvr, "OleRegisterServerDoc");
+        op_t blk = (op_t)GetProcAddress(h_olesvr, "OleBlockServer");
+        unb_t unb = (unb_t)GetProcAddress(h_olesvr, "OleUnblockServer");
+        ren_t ren = (ren_t)GetProcAddress(h_olesvr, "OleRenameServerDoc");
+        op_t revd = (op_t)GetProcAddress(h_olesvr, "OleRevokeServerDoc");
+        op_t revs = (op_t)GetProcAddress(h_olesvr, "OleRevokeServer");
+        CHECK(rs && rsd && blk && unb && ren && revd && revs, "olesvr32 exports");
+        LONG ls = 0, ld = 0;
+        int dummy_srv = 1, dummy_doc = 2;
+        BOOL more = TRUE;
+        CHECK(rs && rs("SrvCls", &dummy_srv, &ls, NULL, 0) == 0 && ls != 0, "OleRegisterServer");
+        CHECK(blk && blk(ls) == 0, "OleBlockServer");
+        CHECK(unb && unb(ls, &more) == 0 && more == FALSE, "OleUnblockServer");
+        CHECK(rsd && rsd(ls, "DocA", &dummy_doc, &ld) == 0 && ld != 0, "OleRegisterServerDoc");
+        CHECK(ren && ren(ld, "DocB") == 0, "OleRenameServerDoc");
+        CHECK(revd && revd(ld) == 0, "OleRevokeServerDoc");
+        CHECK(revs && revs(ls) == 0, "OleRevokeServer");
+        FreeLibrary(h_olesvr);
+    }
+
+    /* 4. iprop */
+    HMODULE h_iprop = LoadLibraryA("iprop.dll");
+    CHECK(h_iprop != NULL, "LoadLibrary iprop");
+    if (h_iprop) {
+        typedef HRESULT (WINAPI *pvc_t)(PROPVARIANT *, const PROPVARIANT *);
+        typedef HRESULT (WINAPI *pvcl_t)(PROPVARIANT *);
+        pvc_t pvc = (pvc_t)GetProcAddress(h_iprop, "PropVariantCopy");
+        pvcl_t pvcl = (pvcl_t)GetProcAddress(h_iprop, "PropVariantClear");
+        CHECK(pvc && pvcl, "iprop exports");
+        PROPVARIANT s, d;
+        memset(&s, 0, sizeof(s)); memset(&d, 0, sizeof(d));
+        s.vt = VT_I4; s.lVal = 99;
+        CHECK(pvc && pvc(&d, &s) == S_OK && d.vt == VT_I4 && d.lVal == 99, "iprop!PropVariantCopy");
+        CHECK(pvcl && pvcl(&d) == S_OK && d.vt == VT_EMPTY, "iprop!PropVariantClear");
+        FreeLibrary(h_iprop);
+    }
+
+    /* 5. olepro32 */
+    HMODULE h_olepro = LoadLibraryA("olepro32.dll");
+    CHECK(h_olepro != NULL, "LoadLibrary olepro32");
+    if (h_olepro) {
+        typedef HRESULT (WINAPI *otc_t)(OLE_COLOR, HPALETTE, COLORREF *);
+        otc_t otc = (otc_t)GetProcAddress(h_olepro, "OleTranslateColor");
+        COLORREF cr = 0;
+        CHECK(otc && otc(0x00112233, NULL, &cr) == S_OK && cr == 0x00112233, "olepro32!OleTranslateColor");
+        FreeLibrary(h_olepro);
+    }
+
+    /* 6. wintypes */
+    HMODULE h_wintypes = LoadLibraryA("wintypes.dll");
+    HMODULE h_combase = LoadLibraryA("combase.dll");
+    CHECK(h_wintypes != NULL && h_combase != NULL, "LoadLibrary wintypes/combase");
+    if (h_wintypes && h_combase) {
+        typedef HRESULT (WINAPI *ro_con_t)(const WCHAR *, UINT16, BOOL *);
+        typedef HRESULT (WINAPI *ro_ptn_t)(void *, DWORD *, void ***);
+        typedef HRESULT (WINAPI *ro_rns_t)(void *, void *, DWORD, const void **, DWORD *, void ***, DWORD *, void ***);
+        typedef HRESULT (WINAPI *wcs_t)(const WCHAR *, UINT32, void **);
+        typedef const WCHAR *(WINAPI *wgsrb_t)(void *, UINT32 *);
+        typedef HRESULT (WINAPI *wds_t)(void *);
+        ro_con_t ro_con = (ro_con_t)GetProcAddress(h_wintypes, "RoIsApiContractMajorVersionPresent");
+        ro_ptn_t ro_ptn = (ro_ptn_t)GetProcAddress(h_wintypes, "RoParseTypeName");
+        ro_rns_t ro_rns = (ro_rns_t)GetProcAddress(h_wintypes, "RoResolveNamespace");
+        wcs_t wcs = (wcs_t)GetProcAddress(h_combase, "WindowsCreateString");
+        wgsrb_t wgsrb = (wgsrb_t)GetProcAddress(h_combase, "WindowsGetStringRawBuffer");
+        wds_t wds = (wds_t)GetProcAddress(h_combase, "WindowsDeleteString");
+        CHECK(ro_con && ro_ptn && ro_rns && wcs && wgsrb && wds, "wintypes exports");
+        BOOL pres = FALSE;
+        CHECK(ro_con && ro_con(L"Windows.Foundation.UniversalApiContract", 10, &pres) == S_OK && pres == TRUE, "RoIsApiContract present");
+        CHECK(ro_con && ro_con(L"Windows.Foundation.UniversalApiContract", 99, &pres) == S_OK && pres == FALSE, "RoIsApiContract future");
+
+        if (wcs && ro_ptn && wgsrb && wds) {
+            const WCHAR *tn = L"Windows.Foundation.Collections.IMap`2<String, Windows.Foundation.Collections.IVector`1<Int32>>";
+            void *hs = NULL;
+            wcs(tn, (UINT32)wcslen(tn), &hs);
+            DWORD nparts = 0;
+            void **parts = NULL;
+            CHECK(ro_ptn(hs, &nparts, &parts) == S_OK && nparts == 4 && parts != NULL, "RoParseTypeName count=%lu", (unsigned long)nparts);
+            if (parts) {
+                CHECK(wcscmp(wgsrb(parts[0], NULL), L"Windows.Foundation.Collections.IMap`2") == 0, "part0");
+                CHECK(wcscmp(wgsrb(parts[1], NULL), L"String") == 0, "part1");
+                CHECK(wcscmp(wgsrb(parts[2], NULL), L"Windows.Foundation.Collections.IVector`1") == 0, "part2");
+                CHECK(wcscmp(wgsrb(parts[3], NULL), L"Int32") == 0, "part3");
+                for (DWORD i = 0; i < nparts; i++) wds(parts[i]);
+                CoTaskMemFree(parts);
+            }
+            wds(hs);
+
+            /* Invalid generic syntax must fail */
+            const WCHAR *bad = L"Bad.Type<Int32>";
+            wcs(bad, (UINT32)wcslen(bad), &hs);
+            CHECK(ro_ptn(hs, &nparts, &parts) == (HRESULT)0x80000018, "RoParseTypeName rejects invalid");
+            wds(hs);
+
+            /* RoResolveNamespace */
+            const WCHAR *ns = L"Windows.Foundation";
+            wcs(ns, (UINT32)wcslen(ns), &hs);
+            DWORD nsubs = 0;
+            void **subs = NULL;
+            CHECK(ro_rns && ro_rns(hs, NULL, 0, NULL, NULL, NULL, &nsubs, &subs) == S_OK && nsubs >= 2 && subs != NULL, "RoResolveNamespace");
+            if (subs) {
+                for (DWORD i = 0; i < nsubs; i++) wds(subs[i]);
+                CoTaskMemFree(subs);
+            }
+            wds(hs);
+        }
+    }
+    if (h_wintypes) FreeLibrary(h_wintypes);
+    if (h_combase) FreeLibrary(h_combase);
+
+    /* 7. xolehlp (CDECL!) */
+    HMODULE h_xolehlp = LoadLibraryA("xolehlp.dll");
+    CHECK(h_xolehlp != NULL, "LoadLibrary xolehlp");
+    if (h_xolehlp) {
+        typedef HRESULT (__cdecl *dtc_t)(const char *, const char *, REFIID, DWORD, WORD, void *, void **);
+        typedef HRESULT (__cdecl *dtcexa_t)(const char *, const char *, REFIID, DWORD, void *, void **);
+        typedef HRESULT (__cdecl *dtcexw_t)(const WCHAR *, const WCHAR *, REFIID, DWORD, void *, void **);
+        dtc_t dtc = (dtc_t)GetProcAddress(h_xolehlp, "DtcGetTransactionManager");
+        dtcexa_t dtca = (dtcexa_t)GetProcAddress(h_xolehlp, "DtcGetTransactionManagerExA");
+        dtcexw_t dtcw = (dtcexw_t)GetProcAddress(h_xolehlp, "DtcGetTransactionManagerExW");
+        CHECK(dtc && dtca && dtcw, "xolehlp exports");
+        static const GUID IID_ITxDisp = { 0x3A6AD9E1, 0x23B9, 0x11CF, { 0xAD,0x60,0x00,0xAA,0x00,0xA7,0x4C,0xCD } };
+        IUnknown *disp = NULL;
+        CHECK(dtc && dtc(NULL, NULL, &IID_ITxDisp, 0, 0, NULL, (void **)&disp) == S_OK && disp != NULL, "DtcGetTransactionManager");
+        if (disp) IUnknown_Release(disp);
+        disp = NULL;
+        CHECK(dtca && dtca(NULL, NULL, &IID_ITxDisp, 0, NULL, (void **)&disp) == S_OK && disp != NULL, "DtcGetTransactionManagerExA");
+        if (disp) IUnknown_Release(disp);
+        disp = NULL;
+        CHECK(dtcw && dtcw(NULL, NULL, &IID_ITxDisp, 0, NULL, (void **)&disp) == S_OK && disp != NULL, "DtcGetTransactionManagerExW");
+        if (disp) IUnknown_Release(disp);
+        FreeLibrary(h_xolehlp);
+    }
+
+    /* 8. actxprxy */
+    HMODULE h_actx = LoadLibraryA("actxprxy.dll");
+    CHECK(h_actx != NULL, "LoadLibrary actxprxy");
+    if (h_actx) {
+        typedef void (WINAPI *gpdi_t)(const void ***, const CLSID **);
+        gpdi_t gpdi = (gpdi_t)GetProcAddress(h_actx, "GetProxyDllInfo");
+        const void **pfi = NULL;
+        const CLSID *pclsid = NULL;
+        CHECK(gpdi != NULL, "actxprxy!GetProxyDllInfo");
+        if (gpdi) {
+            gpdi(&pfi, &pclsid);
+            CHECK(pfi != NULL && pclsid != NULL, "GetProxyDllInfo outputs non-NULL");
+        }
+        FreeLibrary(h_actx);
+    }
+
+    /* 9. mtxdm (CDECL!) */
+    HMODULE h_mtx = LoadLibraryA("mtxdm.dll");
+    CHECK(h_mtx != NULL, "LoadLibrary mtxdm");
+    if (h_mtx) {
+        typedef HRESULT (__cdecl *gdm_t)(IUnknown **);
+        gdm_t gdm = (gdm_t)GetProcAddress(h_mtx, "GetDispenserManager");
+        IUnknown *dm = NULL;
+        CHECK(gdm && gdm(&dm) == S_OK && dm != NULL, "mtxdm!GetDispenserManager");
+        if (dm) IUnknown_Release(dm);
+        FreeLibrary(h_mtx);
+    }
+
+    /* 10. rometadata */
+    HMODULE h_romd = LoadLibraryA("rometadata.dll");
+    CHECK(h_romd != NULL, "LoadLibrary rometadata");
+    if (h_romd) {
+        typedef HRESULT (WINAPI *mdgd_t)(REFCLSID, REFIID, void **);
+        mdgd_t mdgd = (mdgd_t)GetProcAddress(h_romd, "MetaDataGetDispenser");
+        static const GUID CLSID_CMD = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89,0xCE,0x00,0x80,0xC7,0x92,0xE5,0xD8 } };
+        static const GUID IID_MDDEx = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F,0x81,0x00,0xC0,0x4F,0x79,0xA0,0xA3 } };
+        IUnknown *disp = NULL;
+        CHECK(mdgd && mdgd(&CLSID_CMD, &IID_MDDEx, (void **)&disp) == S_OK && disp != NULL, "rometadata!MetaDataGetDispenser");
+        if (disp) IUnknown_Release(disp);
+        FreeLibrary(h_romd);
+    }
+}
+
+int main(void)
+{
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    test_var_conversions();
+    test_dec_cy_r8_ops();
+    test_variant_ops_and_parse();
+    test_udate_and_format();
+    test_ole_font_picture_typelib();
+    test_com_satellites();
+    CoUninitialize();
+
+    if (g_fail) {
+        fprintf(stderr, "P3_COM_OLEAUT_451 FAILED (%d failures)\n", g_fail);
+        return 1;
+    }
+    printf("P3_COM_OLEAUT_451 OK\n");
+    return 0;
+}
