@@ -1658,13 +1658,22 @@ static void test_pdh_413(void)
     CHECK(pdh != NULL);
     if (!pdh) return;
 
-    typedef PDH_STATUS (WINAPI *pfn_OpenQuery)(LPCSTR, DWORD_PTR, PDH_HQUERY *);
+    typedef PDH_STATUS (WINAPI *pfn_OpenQuery)(LPCWSTR, DWORD_PTR, PDH_HQUERY *);
     typedef PDH_STATUS (WINAPI *pfn_GetLogFileTypeA)(LPCSTR, LPDWORD);
     typedef PDH_STATUS (WINAPI *pfn_GetLogFileTypeW)(LPCWSTR, LPDWORD);
     pfn_OpenQuery pOpenQuery = (pfn_OpenQuery)GetProcAddress(pdh, "PdhOpenQuery");
     pfn_GetLogFileTypeA pLogTypeA = (pfn_GetLogFileTypeA)GetProcAddress(pdh, "PdhGetLogFileTypeA");
     pfn_GetLogFileTypeW pLogTypeW = (pfn_GetLogFileTypeW)GetProcAddress(pdh, "PdhGetLogFileTypeW");
     CHECK(pOpenQuery != NULL && pLogTypeA != NULL && pLogTypeW != NULL);
+
+    /* H1: PdhOpenQuery is Unicode (PdhOpenQueryW) */
+    {
+        PDH_HQUERY qtmp = NULL;
+        CHECK(pOpenQuery && pOpenQuery(L"", 0, &qtmp) == ERROR_SUCCESS && qtmp != NULL);
+        if (qtmp) CHECK(PdhCloseQuery(qtmp) == ERROR_SUCCESS);
+        qtmp = NULL;
+        CHECK(pOpenQuery && pOpenQuery(L"nonexistent_413.blg", 0, &qtmp) == PDH_CSTATUS_NO_MACHINE && qtmp == NULL);
+    }
 
     /* Version, bind, connect, default real-time data source */
     DWORD ver = 0;
@@ -1964,13 +1973,79 @@ static void test_pdh_413(void)
             CHECK(st.count == 2 && st.min.doubleValue == 25.0 && st.max.doubleValue == 75.0 && st.mean.doubleValue == 50.0);
         }
 
-        /* PdhCollectQueryDataEx signals event */
-        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-        CHECK(ev != NULL);
-        if (ev) {
-            CHECK(PdhCollectQueryDataEx(q, 0, ev) == ERROR_SUCCESS);
-            CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);
-            CloseHandle(ev);
+        /* M3: #index edge cases in PdhParseCounterPathA (reject negative/empty-prefix #idx) */
+        {
+            BYTE pbuf2[512] = {};
+            PDH_COUNTER_PATH_ELEMENTS_A *pe2 = (PDH_COUNTER_PATH_ELEMENTS_A *)pbuf2;
+            DWORD bsz2 = sizeof(pbuf2);
+            CHECK(PdhParseCounterPathA("\\Process(foo#-1)\\ID Process", pe2, &bsz2, 0) == ERROR_SUCCESS);
+            CHECK(pe2->szInstanceName && !strcmp(pe2->szInstanceName, "foo#-1") && pe2->dwInstanceIndex == 0);
+            bsz2 = sizeof(pbuf2);
+            CHECK(PdhParseCounterPathA("\\Process(#1)\\ID Process", pe2, &bsz2, 0) == ERROR_SUCCESS);
+            CHECK(pe2->szInstanceName && !strcmp(pe2->szInstanceName, "#1") && pe2->dwInstanceIndex == 0);
+        }
+
+        /* PdhCollectQueryDataEx: C1 + M1 + L5 (invalid/read-only handle, periodic interval_sec > 0, closed-handle safety) */
+        CHECK(PdhCollectQueryDataEx(q, 1, (HANDLE)(ULONG_PTR)0x1234) == PDH_INVALID_HANDLE);
+        {
+            HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL); /* auto-reset */
+            CHECK(ev != NULL);
+            if (ev) {
+                /* Read-only duplicated event handle without EVENT_MODIFY_STATE -> PDH_ACCESS_DENIED */
+                HANDLE ev_ro = NULL;
+                if (DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &ev_ro, SYNCHRONIZE, FALSE, 0) && ev_ro) {
+                    CHECK(PdhCollectQueryDataEx(q, 1, ev_ro) == PDH_ACCESS_DENIED);
+                    CloseHandle(ev_ro);
+                }
+
+                /* Immediate collection + periodic 1s timer wakeup on background thread */
+                CHECK(PdhCollectQueryDataEx(q, 1, ev) == ERROR_SUCCESS);
+                CHECK(WaitForSingleObject(ev, 500) == WAIT_OBJECT_0);  /* immediate signal */
+                CHECK(WaitForSingleObject(ev, 2500) == WAIT_OBJECT_0); /* periodic bg wakeup */
+
+                /* Close event handle while bg thread is still ticking (C1: refcounted tt_object * must not crash) */
+                HANDLE ev2 = CreateEventA(NULL, FALSE, FALSE, NULL);
+                CHECK(ev2 != NULL);
+                if (ev2) {
+                    CHECK(PdhCollectQueryDataEx(q, 1, ev2) == ERROR_SUCCESS);
+                    CHECK(WaitForSingleObject(ev2, 500) == WAIT_OBJECT_0);
+                    CloseHandle(ev2);
+                    Sleep(1150); /* allow bg thread to tick and call tt_event_set on refcounted object */
+                }
+                CHECK(PdhCollectQueryDataEx(q, 0, NULL) == ERROR_SUCCESS);
+                CloseHandle(ev);
+            }
+        }
+
+        /* M2: dwFormat validation, signed-overflow-free raw diff, float-to-int clamping */
+        {
+            PDH_FMT_COUNTERVALUE badv = {};
+            CHECK(PdhGetFormattedCounterValue(h_mem, 0, NULL, &badv) == PDH_INVALID_ARGUMENT);
+            PDH_RAW_COUNTER big1 = {}, big2 = {};
+            big1.FirstValue = 0x7FFFFFFFFFFFFFFFLL; big1.SecondValue = 2000;
+            big2.FirstValue = -1000LL;              big2.SecondValue = 1000;
+            PDH_FMT_COUNTERVALUE clampv = {};
+            clampv.largeValue = -1LL;
+            CHECK(PdhCalculateCounterFromRawValue(h_mem, PDH_FMT_LONG, &big1, NULL, &clampv) == ERROR_SUCCESS);
+            CHECK(clampv.longValue == 0x7FFFFFFF && clampv.largeValue == 0x7FFFFFFFLL);
+            CHECK(PdhCalculateCounterFromRawValue(h_cpu, PDH_FMT_DOUBLE, &big1, &big2, &clampv) == ERROR_SUCCESS &&
+                  clampv.doubleValue == 100.0);
+            PDH_STATISTICS badst = {};
+            CHECK(PdhComputeCounterStatistics(h_mem, 0, 0, 1, &big1, &badst) == PDH_INVALID_ARGUMENT);
+        }
+
+        /* M3 + L1: #index preserved during collection & empty-after-comma CPU instance rejected */
+        {
+            PDH_HQUERY q2 = NULL;
+            PDH_HCOUNTER h_idx = NULL, h_comma = NULL;
+            CHECK(PdhOpenQueryA(NULL, 0, &q2) == ERROR_SUCCESS && q2);
+            CHECK(PdhAddEnglishCounterA(q2, "\\Process(dbghelp#99)\\ID Process", 0, &h_idx) == ERROR_SUCCESS);
+            CHECK(PdhAddEnglishCounterA(q2, "\\Processor Information(0,)\\% Processor Time", 0, &h_comma) == ERROR_SUCCESS);
+            CHECK(PdhCollectQueryData(q2) == ERROR_SUCCESS);
+            PDH_RAW_COUNTER rv = {};
+            CHECK(PdhGetRawCounterValue(h_idx, NULL, &rv) == ERROR_SUCCESS && rv.CStatus == PDH_CSTATUS_NO_INSTANCE);
+            CHECK(PdhGetRawCounterValue(h_comma, NULL, &rv) == ERROR_SUCCESS && rv.CStatus == PDH_CSTATUS_NO_INSTANCE);
+            CHECK(PdhCloseQuery(q2) == ERROR_SUCCESS);
         }
 
         /* Defaults & log file types */
@@ -2364,7 +2439,23 @@ static void test_dbghelp_413(void)
     CHECK(pSymFindW(proc, wmulti_sp, L"tt_lines_413.pdb", &pdb_guid, 3, 0, SSRVOPT_GUIDPTR, outw, cb_sffip_accept_w, &hits));
     CHECK(hits == 1 && wcsstr(outw, L"tt_lines_413.pdb") != NULL);
 
-    /* SymGetSymbolFile{,W} */
+    /* H3: FindExecutableImageEx / FindDebugInfoFileEx upfront out_path probe (must NOT clobber LastError or invoke cb) */
+    {
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        if (noacc) {
+            hits = 0;
+            SetLastError(0);
+            CHECK(pFindExeEx("target_413.bin", multi_sp, (PSTR)noacc, dbg_file_accept, &hits) == NULL &&
+                  GetLastError() == ERROR_INVALID_PARAMETER && hits == 0);
+            hits = 0;
+            SetLastError(0);
+            CHECK(pFindDbgExW(L"target_413.bin", wmulti_sp, (PWSTR)noacc, cb_fex_w_accept, &hits) == NULL &&
+                  GetLastError() == ERROR_INVALID_PARAMETER && hits == 0);
+            VirtualFree(noacc, 0, MEM_RELEASE);
+        }
+    }
+
+    /* SymGetSymbolFile{,W} + L4 dbg_file buffer-too-small check */
     char symout[MAX_PATH] = {}, dbgout[MAX_PATH] = {};
     CHECK(pSymGetSym(proc, multi_sp, "tt_lines_413.exe", 2 /* sfPdb */, symout, sizeof(symout), dbgout, sizeof(dbgout)));
     CHECK(strstr(symout, "tt_lines_413.pdb") != NULL);
@@ -2372,9 +2463,24 @@ static void test_dbghelp_413(void)
     CHECK(!pSymGetSym(proc, multi_sp, "tt_lines_413.exe", 2, symout, 4, NULL, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     WCHAR wsymout[MAX_PATH] = {};
     CHECK(pSymGetSymW(proc, wmulti_sp, L"tt_lines_413.exe", 2, wsymout, MAX_PATH, NULL, 0) && wcsstr(wsymout, L"tt_lines_413.pdb") != NULL);
+    {
+        char dbg_f[MAX_PATH] = {};
+        snprintf(dbg_f, sizeof(dbg_f), "%s\\tt_lines_413.dbg", d1);
+        HANDLE hd = CreateFileA(dbg_f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
+        SetLastError(0);
+        CHECK(!pSymGetSym(proc, multi_sp, "tt_lines_413.exe", 1 /* sfDbg */, symout, sizeof(symout), dbgout, 4) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        DeleteFileA(dbg_f);
+    }
 
     /* 5. Real PDB C13 lines: SymGetLineFromAddr{64,W64}, SymGetLineNext/Prev{64,W64}, SymGetLineFromName{64,W64}, SymEnumLines{,W} */
+    /* H2: on x64, use >4 GiB base to verify un-suffixed SymGetLineFromAddr/FromName/Next/Prev preserve 64-bit addresses */
+#ifdef _WIN64
+    DWORD64 base = 0x154000000ULL;
+#else
     DWORD64 base = 0x54000000ULL;
+#endif
     CHECK(SymLoadModule64(proc, NULL, pdb1, "tt_lines_413", base, 0x10000) == base);
 
     IMAGEHLP_LINE64 l64 = { sizeof(l64) };
@@ -2382,6 +2488,24 @@ static void test_dbghelp_413(void)
     /* seg=1 -> rva 0x1000, off_con=0x100 -> lines at base+0x1100 (line 10), base+0x1110 (line 20), base+0x1130 (line 42) */
     CHECK(SymGetLineFromAddr64(proc, base + 0x1104, &disp, &l64));
     CHECK(disp == 4 && l64.LineNumber == 10 && l64.Address == base + 0x1100 && l64.FileName && strstr(l64.FileName, "main_413.c"));
+#ifdef _WIN64
+    {
+        typedef BOOL (WINAPI *pfn_LineAddr64)(HANDLE, DWORD64, PDWORD, PIMAGEHLP_LINE64);
+        typedef BOOL (WINAPI *pfn_LineName64)(HANDLE, PCSTR, PCSTR, DWORD, PLONG, PIMAGEHLP_LINE64);
+        typedef BOOL (WINAPI *pfn_LineStep64)(HANDLE, PIMAGEHLP_LINE64);
+        pfn_LineAddr64 pLA = (pfn_LineAddr64)GetProcAddress(dh, "SymGetLineFromAddr");
+        pfn_LineName64 pLN = (pfn_LineName64)GetProcAddress(dh, "SymGetLineFromName");
+        pfn_LineStep64 pLNext = (pfn_LineStep64)GetProcAddress(dh, "SymGetLineNext");
+        pfn_LineStep64 pLPrev = (pfn_LineStep64)GetProcAddress(dh, "SymGetLinePrev");
+        IMAGEHLP_LINE64 lx = { sizeof(lx) };
+        DWORD d64 = 99; LONG nd64 = 99;
+        CHECK(pLA && pLA(proc, base + 0x1104, &d64, &lx) && d64 == 4 && lx.Address == base + 0x1100);
+        CHECK(pLNext && pLNext(proc, &lx) && lx.Address == base + 0x1110 && lx.LineNumber == 20);
+        CHECK(pLPrev && pLPrev(proc, &lx) && lx.Address == base + 0x1100 && lx.LineNumber == 10);
+        lx.Address = 0xDEADBEEFDEADBEEFULL;
+        CHECK(pLN && pLN(proc, "tt_lines_413", "util_413.c", 42, &nd64, &lx) && nd64 == 0 && lx.Address == base + 0x1130);
+    }
+#endif
 
     /* Step forward through all 3 lines and hit end */
     CHECK(SymGetLineNext64(proc, &l64) && l64.LineNumber == 20 && l64.Address == base + 0x1110);

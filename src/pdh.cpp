@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -57,6 +58,7 @@ constexpr PDH_STATUS PDH_INVALID_DATA_          = (PDH_STATUS)0xC0000BC6;
 constexpr PDH_STATUS PDH_FILE_NOT_FOUND_        = (PDH_STATUS)0xC0000BD1;
 constexpr PDH_STATUS PDH_STRING_NOT_FOUND_      = (PDH_STATUS)0xC0000BD4;
 constexpr PDH_STATUS PDH_UNKNOWN_LOG_FORMAT_    = (PDH_STATUS)0xC0000BD6;
+constexpr PDH_STATUS PDH_ACCESS_DENIED_         = (PDH_STATUS)0xC0000BDB;
 constexpr PDH_STATUS PDH_INVALID_DATASOURCE_    = (PDH_STATUS)0xC0000BDD;
 
 constexpr DWORD PDH_CVERSION_WIN50_ = 0x0500;
@@ -1032,10 +1034,11 @@ bool parse_counter_path_syntax(const std::string &path, parsed_path &out)
             inst_raw = inst_raw.substr(fslash + 1);
         }
         size_t hash = inst_raw.rfind('#');
-        if (hash != std::string::npos && hash + 1 < inst_raw.size()) {
+        if (hash != std::string::npos && hash > 0 && hash + 1 < inst_raw.size() &&
+            isdigit((unsigned char)inst_raw[hash + 1])) {
             char *end = nullptr;
             unsigned long idx = strtoul(inst_raw.c_str() + hash + 1, &end, 10);
-            if (end && *end == 0) {
+            if (end && *end == 0 && idx <= UINT32_MAX) {
                 out.instance_index = (DWORD)idx;
                 inst_raw.resize(hash);
             }
@@ -1105,7 +1108,7 @@ struct query {
     bool has_bg = false;
     bool stop_bg = false;
     DWORD bg_interval_sec = 0;
-    HANDLE bg_event = nullptr;
+    tt_object *bg_event_obj = nullptr;
     pthread_t bg_thread = 0;
     pthread_cond_t bg_cond = PTHREAD_COND_INITIALIZER;
 };
@@ -1174,6 +1177,10 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
             const char *s = inst_name.c_str();
             const char *comma = strchr(s, ',');
             if (comma) s = comma + 1;
+            if (!*s || !isdigit((unsigned char)*s)) {
+                raw.CStatus = PDH_CSTATUS_NO_INSTANCE_;
+                return false;
+            }
             char *end = nullptr;
             unsigned long idx = strtoul(s, &end, 10);
             if (!end || *end != 0 || idx >= cache.stat.per_cpu.size()) {
@@ -1372,11 +1379,34 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
     return false;
 }
 
+bool valid_fmt_type(DWORD fmt)
+{
+    DWORD tb = fmt & (PDH_FMT_LONG_ | PDH_FMT_DOUBLE_ | PDH_FMT_LARGE_);
+    return tb == PDH_FMT_LONG_ || tb == PDH_FMT_DOUBLE_ || tb == PDH_FMT_LARGE_;
+}
+
+void store_fmt_value(DWORD fmt, double x, PDH_FMT_COUNTERVALUE_ *out)
+{
+    out->CStatus = PDH_CSTATUS_VALID_DATA_;
+    out->largeValue = 0;
+    if (fmt & PDH_FMT_DOUBLE_) {
+        out->doubleValue = x;
+    } else if (fmt & PDH_FMT_LARGE_) {
+        if (x >= (double)INT64_MAX) out->largeValue = INT64_MAX;
+        else if (x <= (double)INT64_MIN) out->largeValue = INT64_MIN;
+        else out->largeValue = (LONGLONG)x;
+    } else {
+        if (x >= (double)INT32_MAX) out->longValue = INT32_MAX;
+        else if (x <= (double)INT32_MIN) out->longValue = INT32_MIN;
+        else out->longValue = (LONG)x;
+    }
+}
+
 PDH_STATUS compute_formatted_from_raw(const counter_desc *desc, LONG scale_factor, DWORD fmt,
                                       const PDH_RAW_COUNTER_ *r1, const PDH_RAW_COUNTER_ *r2,
                                       PDH_FMT_COUNTERVALUE_ *out)
 {
-    if (!desc || !r1 || !out) return PDH_INVALID_ARGUMENT_;
+    if (!desc || !r1 || !out || !valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
     if (r1->CStatus != PDH_CSTATUS_VALID_DATA_ && r1->CStatus != PDH_CSTATUS_NEW_DATA_) {
         out->CStatus = r1->CStatus;
         out->largeValue = 0;
@@ -1390,26 +1420,26 @@ PDH_STATUS compute_formatted_from_raw(const counter_desc *desc, LONG scale_facto
             out->largeValue = 0;
             return PDH_INVALID_DATA_;
         }
-        LONGLONG dn = r1->FirstValue - r2->FirstValue;
-        LONGLONG dd = r1->SecondValue - r2->SecondValue;
-        if (dd <= 0) {
+        double dn = (double)r1->FirstValue - (double)r2->FirstValue;
+        double dd = (double)r1->SecondValue - (double)r2->SecondValue;
+        if (!(dd > 0.0)) {
             out->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
             out->largeValue = 0;
             return PDH_INVALID_DATA_;
         }
         if (desc->is_percent) {
             if (desc->kind == K_DISK_IDLE) {
-                double busy = 100.0 * (double)dn / (double)dd;
+                double busy = 100.0 * dn / dd;
                 x = 100.0 - busy;
             } else {
-                x = 100.0 * (double)dn / (double)dd;
+                x = 100.0 * dn / dd;
             }
             if (!(fmt & PDH_FMT_NOCAP100_) && x > 100.0) x = 100.0;
             if (x < 0.0) x = 0.0;
         } else {
             /* Per-second rate: SecondValue holds 100ns FILETIME ticks */
-            double dt_sec = (double)dd / 10000000.0;
-            x = dt_sec > 0.0 ? (double)dn / dt_sec : 0.0;
+            double dt_sec = dd / 10000000.0;
+            x = dt_sec > 0.0 ? dn / dt_sec : 0.0;
             if (x < 0.0) x = 0.0;
         }
     } else {
@@ -1422,11 +1452,13 @@ PDH_STATUS compute_formatted_from_raw(const counter_desc *desc, LONG scale_facto
     if (fmt & PDH_FMT_1000_) {
         x *= 1000.0;
     }
+    if (!isfinite(x)) {
+        out->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+        out->largeValue = 0;
+        return PDH_INVALID_DATA_;
+    }
 
-    out->CStatus = PDH_CSTATUS_VALID_DATA_;
-    if (fmt & PDH_FMT_DOUBLE_) out->doubleValue = x;
-    else if (fmt & PDH_FMT_LARGE_) out->largeValue = (LONGLONG)x;
-    else out->longValue = (LONG)x;
+    store_fmt_value(fmt, x, out);
     return PDH_CSTATUS_VALID_DATA_;
 }
 
@@ -1463,7 +1495,13 @@ PDH_STATUS collect_query_locked(query *q, LONGLONG *out_time)
         } else {
             if (c->instances.empty()) {
                 inst_sample is;
-                is.name = c->path.has_instance ? c->path.instance : "";
+                if (c->path.has_instance) {
+                    is.name = c->path.instance;
+                    if (c->path.instance_index > 0) {
+                        is.name += "#";
+                        is.name += std::to_string(c->path.instance_index);
+                    }
+                }
                 c->instances.push_back(std::move(is));
             }
             inst_sample &is = c->instances[0];
@@ -1480,8 +1518,6 @@ PDH_STATUS collect_query_locked(query *q, LONGLONG *out_time)
 void *bg_collect_thread_fn(void *arg)
 {
     query *q = (query *)arg;
-    typedef BOOL (WINAPI *se_t)(HANDLE);
-    se_t set_event = (se_t)tt_builtin_lookup("kernel32", "SetEvent");
     pthread_mutex_lock(&pdh_lock);
     while (!q->stop_bg) {
         if (q->bg_interval_sec == 0) {
@@ -1492,12 +1528,16 @@ void *bg_collect_thread_fn(void *arg)
         clock_gettime(CLOCK_MONOTONIC, &ts);
         DWORD secs = std::min<DWORD>(q->bg_interval_sec, 86400u);
         ts.tv_sec += (time_t)secs;
-        pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
-        if (q->stop_bg || q->bg_interval_sec == 0) continue;
+        int rc = pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
+        if (rc != ETIMEDOUT || q->stop_bg || q->bg_interval_sec == 0) continue;
         collect_query_locked(q, nullptr);
-        HANDLE ev = q->bg_event;
+        tt_object *ev = q->bg_event_obj;
+        if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&pdh_lock);
-        if (ev && set_event) set_event(ev);
+        if (ev) {
+            tt_event_set(ev);
+            tt_object_release(ev);
+        }
         pthread_mutex_lock(&pdh_lock);
     }
     pthread_mutex_unlock(&pdh_lock);
@@ -2077,28 +2117,52 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataWithTime(void *hq, LONGLONG *pllT
 
 static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, HANDLE hNewDataEvent)
 {
+    tt_object *ev_obj = nullptr;
+    if (hNewDataEvent) {
+        ev_obj = tt_handle_get(hNewDataEvent, TT_OBJ_EVENT);
+        if (!ev_obj) return PDH_INVALID_HANDLE_;
+        DWORD acc = tt_handle_access(hNewDataEvent);
+        if (acc && !(acc & 0x2u /* EVENT_MODIFY_STATE */)) {
+            tt_object_release(ev_obj);
+            return PDH_ACCESS_DENIED_;
+        }
+    }
+
     PDH_STATUS st = PDH_CSTATUS_VALID_DATA_;
+    tt_object *old_ev = nullptr;
+    tt_object *imm_ev = nullptr;
     {
         tt::ScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
-        if (!q) return PDH_INVALID_HANDLE_;
-        st = collect_query_locked(q, nullptr);
-        if (st == PDH_CSTATUS_VALID_DATA_) {
-            q->bg_interval_sec = interval_sec;
-            q->bg_event = hNewDataEvent;
-            if (interval_sec > 0 && !q->has_bg) {
-                q->stop_bg = false;
-                if (pthread_create(&q->bg_thread, nullptr, bg_collect_thread_fn, q) == 0)
-                    q->has_bg = true;
-            } else if (q->has_bg) {
-                pthread_cond_signal(&q->bg_cond);
+        if (!q) {
+            old_ev = ev_obj;
+            st = PDH_INVALID_HANDLE_;
+        } else {
+            st = collect_query_locked(q, nullptr);
+            if (st == PDH_CSTATUS_VALID_DATA_) {
+                old_ev = q->bg_event_obj;
+                q->bg_event_obj = ev_obj;
+                if (ev_obj) {
+                    __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_RELAXED);
+                    imm_ev = ev_obj;
+                }
+                q->bg_interval_sec = interval_sec;
+                if (interval_sec > 0 && !q->has_bg) {
+                    q->stop_bg = false;
+                    if (pthread_create(&q->bg_thread, nullptr, bg_collect_thread_fn, q) == 0)
+                        q->has_bg = true;
+                } else if (q->has_bg) {
+                    pthread_cond_signal(&q->bg_cond);
+                }
+            } else {
+                old_ev = ev_obj;
             }
         }
     }
-    if (st == PDH_CSTATUS_VALID_DATA_ && hNewDataEvent) {
-        typedef BOOL (WINAPI *se_t)(HANDLE);
-        if (se_t set_event = (se_t)tt_builtin_lookup("kernel32", "SetEvent"))
-            set_event(hNewDataEvent);
+    if (old_ev) tt_object_release(old_ev);
+    if (imm_ev) {
+        tt_event_set(imm_ev);
+        tt_object_release(imm_ev);
     }
     return st;
 }
@@ -2153,7 +2217,8 @@ static WINAPI PDH_STATUS tt_PdhCalculateCounterFromRawValue(void *hc, DWORD fmt,
 static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWORD first_entry, DWORD num_entries,
                                                        PDH_RAW_COUNTER_ *raw_arr, PDH_STATISTICS_ *data)
 {
-    if (!raw_arr || !data || !num_entries || first_entry >= num_entries || !tt_mem_writable(data, sizeof(*data)))
+    if (!raw_arr || !data || !num_entries || first_entry >= num_entries ||
+        !valid_fmt_type(fmt) || !tt_mem_writable(data, sizeof(*data)))
         return PDH_INVALID_ARGUMENT_;
     size_t arr_bytes = 0;
     if (__builtin_mul_overflow((size_t)num_entries, sizeof(PDH_RAW_COUNTER_), &arr_bytes) ||
@@ -2172,8 +2237,8 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
     DWORD valid_cnt = 0;
     if (c->desc->needs_two_samples) {
         for (DWORD i = 1; i < num_entries; i++) {
-            DWORD idx_prev = (first_entry + i - 1) % num_entries;
-            DWORD idx_cur  = (first_entry + i) % num_entries;
+            DWORD idx_prev = (DWORD)(((uint64_t)first_entry + (uint64_t)(i - 1)) % num_entries);
+            DWORD idx_cur  = (DWORD)(((uint64_t)first_entry + (uint64_t)i) % num_entries);
             PDH_FMT_COUNTERVALUE_ fv = {};
             if (compute_formatted_from_raw(c->desc, c->scale_factor, calc_fmt,
                                            &raw_arr[idx_cur], &raw_arr[idx_prev], &fv) == PDH_CSTATUS_VALID_DATA_) {
@@ -2186,7 +2251,7 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
         }
     } else {
         for (DWORD i = 0; i < num_entries; i++) {
-            DWORD idx = (first_entry + i) % num_entries;
+            DWORD idx = (DWORD)(((uint64_t)first_entry + (uint64_t)i) % num_entries);
             PDH_FMT_COUNTERVALUE_ fv = {};
             if (compute_formatted_from_raw(c->desc, c->scale_factor, calc_fmt,
                                            &raw_arr[idx], nullptr, &fv) == PDH_CSTATUS_VALID_DATA_) {
@@ -2205,15 +2270,9 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
         return PDH_CSTATUS_VALID_DATA_;
     }
     double vmean = vsum / (double)valid_cnt;
-    auto store = [&](PDH_FMT_COUNTERVALUE_ &dst, double val) {
-        dst.CStatus = PDH_CSTATUS_VALID_DATA_;
-        if (fmt & PDH_FMT_DOUBLE_) dst.doubleValue = val;
-        else if (fmt & PDH_FMT_LARGE_) dst.largeValue = (LONGLONG)val;
-        else dst.longValue = (LONG)val;
-    };
-    store(data->min, vmin);
-    store(data->max, vmax);
-    store(data->mean, vmean);
+    store_fmt_value(fmt, vmin, &data->min);
+    store_fmt_value(fmt, vmax, &data->max);
+    store_fmt_value(fmt, vmean, &data->mean);
     return PDH_CSTATUS_VALID_DATA_;
 }
 
@@ -2221,7 +2280,8 @@ template <class C>
 static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, DWORD *item_cnt,
                                            PDH_FMT_COUNTERVALUE_ITEM_T<C> *items)
 {
-    if (!buf_sz || !item_cnt || !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
+    if (!buf_sz || !item_cnt || !valid_fmt_type(fmt) ||
+        !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
         return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
@@ -2552,6 +2612,10 @@ static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
         }
     }
     if (join_it) pthread_join(th, nullptr);
+    if (q->bg_event_obj) {
+        tt_object_release(q->bg_event_obj);
+        q->bg_event_obj = nullptr;
+    }
     for (counter *c : q->counters) {
         tt::kill_magic(c->magic);
         delete c;
@@ -2563,7 +2627,7 @@ static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
 }
 
 TT_EXPORTS("pdh", pdh,
-    { "PdhOpenQuery", (void *)tt_PdhOpenQueryA },
+    { "PdhOpenQuery", (void *)tt_PdhOpenQueryW },
     TT_X(PdhOpenQueryW), TT_X(PdhOpenQueryA),
     TT_X(PdhGetDllVersion),
     TT_X(PdhBindInputDataSourceA), TT_X(PdhBindInputDataSourceW),
