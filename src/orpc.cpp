@@ -394,11 +394,26 @@ struct Export {
     int32_t holds;                   /* calls and QueryInterfaces in flight (each also counts in total) */
     bool disconnected, released;     /* its apartment ended: out of the maps; its interfaces were released */
 };
+struct ExpPinner { Export *e; pthread_t tid; };
 pthread_mutex_t exp_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t exp_cv = PTHREAD_COND_INITIALIZER;
+std::vector<ExpPinner> exp_pinners;
 std::unordered_map<uint64_t, Export *> *exports;
 std::unordered_map<tt::IUnknown *, uint64_t> *by_identity;
 uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) does not find another process's object */
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
+void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self }); }
+void unpin_export(Export *e, pthread_t self)
+{
+    tt::ScopedLock l(exp_lock);
+    for (size_t i = 0; i < exp_pinners.size(); i++) {
+        if (exp_pinners[i].e == e && pthread_equal(exp_pinners[i].tid, self)) {
+            exp_pinners.erase(exp_pinners.begin() + (long)i);
+            break;
+        }
+    }
+    if (e->disconnected) pthread_cond_broadcast(&exp_cv);
+}
 
 int32_t &refs_of(Export *e, DWORD pid)
 {
@@ -463,14 +478,17 @@ Export *find_export_locked(uint64_t oid)
  * 103 F7: it ran under exp_lock and such an object deadlocked the process) */
 bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr)
 {
-    tt::IUnknown *id;
+    tt::IUnknown *id = nullptr;
+    pthread_t self = pthread_self();
     {
         tt::ScopedLock l(exp_lock);
         for (ExportItf *x : e->itfs) if (x->iid == iid) return true;
         if (e->disconnected || !e->identity) { *hr = RPC_E_DISCONNECTED_; return false; }
-        id = e->identity;   /* referenced under the lock: apartment_ended releases and clears it (review 103 R3) */
-        id->AddRef();
+        id = e->identity;   /* pinned against apartment_ended releasing it while AddRef runs unlocked */
+        pin_export_locked(e, self);
     }
+    id->AddRef();
+    unpin_export(e, self);
     const Iface *d = lookup(iid);
     if (!d) { id->Release(); *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
@@ -925,7 +943,7 @@ __attribute__((cdecl, used)) uint32_t tt_orpc_proxy_call32(uint32_t idx, uint8_t
 /* ------------------------------------------------------------------ calls: the server half */
 
 namespace {
-struct CallJob { const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; };
+struct CallJob { Export *e; const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; };
 void exec_ndr(CallJob &j);
 void exec_call(void *arg)
 {
@@ -1000,27 +1018,35 @@ void exec_call(void *arg)
         bool outer_imp = tt_com_call_impersonating;
         tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
         tt_com_call_impersonating = false;
-        HRESULT ret = (HRESULT)tt_orpc_invoke(f, frame, TT_64 ? fsize / 8 : m.stack / 4);
+        struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
+        OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
+        DWORD code = 0;
+        bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, nullptr, nullptr, &code);
         tt_com_call_client = outer;
         tt_com_call_impersonating = outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
-        w.v<int32_t>(ret);
-        for (uint16_t i = 0; i < m.n; i++) {
-            const Param &p = m.p[i];
-            uint8_t *slot = frame + p.off;
-            void *ptr = *(void **)slot;
-            if (p.t->kind == K_DISPPARAMS) { if (ptr) tt_orpc_put_byref_args(w, ptr, c); continue; }
-            if (!p.out || !ptr) continue;
-            if (p.t->kind == K_PTR) put(w, p.t->sub, ptr, c);
-            else if (p.t->kind == K_CARRAY) {
-                uint32_t n = eval(p.t->size_is, c);   /* the callee may have changed the count: never past the allocation */
-                if (n > cnt[i]) n = cnt[i];
-                w.v(n);
-                for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
+        if (!ok) {
+            j.st = code ? ((LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF))) : (HRESULT)0x80010105 /* RPC_E_SERVERFAULT */;
+        } else {
+            HRESULT ret = oia.ret;
+            w.v<int32_t>(ret);
+            for (uint16_t i = 0; i < m.n; i++) {
+                const Param &p = m.p[i];
+                uint8_t *slot = frame + p.off;
+                void *ptr = *(void **)slot;
+                if (p.t->kind == K_DISPPARAMS) { if (ptr) tt_orpc_put_byref_args(w, ptr, c); continue; }
+                if (!p.out || !ptr) continue;
+                if (p.t->kind == K_PTR) put(w, p.t->sub, ptr, c);
+                else if (p.t->kind == K_CARRAY) {
+                    uint32_t n = eval(p.t->size_is, c);   /* the callee may have changed the count: never past the allocation */
+                    if (n > cnt[i]) n = cnt[i];
+                    w.v(n);
+                    for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
+                }
             }
+            j.st = w.err;
+            /* a reply that failed part way is not sent: the references it took go again (review 149) */
+            if (j.st < 0) for (const ObjRef &ref : exported) unexport_ref(ref, j.client);
         }
-        j.st = w.err;
-        /* a reply that failed part way is not sent: the references it took go again (review 149) */
-        if (j.st < 0) for (const ObjRef &ref : exported) unexport_ref(ref, j.client);
     } else j.st = r.err;
     w.exported = nullptr;
     /* what the call received and what the callee returned belongs to the stub now */
@@ -1152,19 +1178,26 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch);   /* IRpcProxyBuffer::Connect */
     ch->Release();
     if (hr < 0) { buf->Release(); return hr; }
-    tt::ScopedLock l(m->lock);
-    for (ProxyItf *x : m->itfs)
-        if (x->iid == iid) {   /* another thread made it meanwhile */
-            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf);
-            buf->Release();
+    void *existing_itf = nullptr;
+    {
+        tt::ScopedLock l(m->lock);
+        for (ProxyItf *x : m->itfs)
+            if (x->iid == iid) {   /* another thread made it meanwhile */
+                mgr_addref(m);
+                existing_itf = x->ndr_itf;
+                break;
+            }
+        if (!existing_itf) {
+            ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf };
+            m->itfs.push_back(p);
             mgr_addref(m);
-            *out = x->ndr_itf;
+            *out = itf;
             return S_OK;
         }
-    ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf };
-    m->itfs.push_back(p);
-    mgr_addref(m);
-    *out = itf;
+    }
+    ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf);
+    buf->Release();
+    *out = existing_itf;
     return S_OK;
 }
 
@@ -1174,14 +1207,17 @@ void exec_ndr(CallJob &j)
     Rd &r = *j.in;
     Wr &w = *j.out;
     if (j.idx < 3) { j.st = RPC_S_PROCNUM_OUT_OF_RANGE_; return; }
-    /* references of the call's own: apartment_ended may drop the interface and its stub meanwhile (review 153 L4) */
-    tt::IUnknown *stub, *itf;
+    /* references of the call's own: pinned under exp_lock, AddRef'd unlocked (apartment_ended waits for pins) */
+    tt::IUnknown *stub = nullptr, *itf = nullptr;
+    pthread_t self = pthread_self();
     {
         tt::ScopedLock l(exp_lock);
-        stub = x->stub; itf = x->itf;
-        if (stub) stub->AddRef();
-        if (!stub && itf) itf->AddRef();
+        stub = x->stub;
+        itf = stub ? nullptr : x->itf;
+        if (stub || itf) pin_export_locked(j.e, self);
     }
+    if (stub) { stub->AddRef(); unpin_export(j.e, self); }
+    else if (itf) { itf->AddRef(); unpin_export(j.e, self); }
     if (!stub) {
         if (!itf) { j.st = (HRESULT)0x80010108; return; }   /* RPC_E_DISCONNECTED */
         typedef HRESULT (WINAPI *create_stub_t)(tt::IUnknown *, const GUID &, tt::IUnknown *, tt::IUnknown **);
@@ -1189,19 +1225,36 @@ void exec_ndr(CallJob &j)
         HRESULT hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s);
         itf->Release();
         if (hr < 0 || !s) { j.st = hr < 0 ? hr : E_NOINTERFACE; return; }
-        tt::IUnknown *drop = nullptr;
+        /* take an extra ref unlocked so installing x->stub needs no AddRef under exp_lock */
+        s->AddRef();
+        tt::IUnknown *existing = nullptr;
+        bool release_extra = false;
         {
             tt::ScopedLock l(exp_lock);
-            if (!x->stub && x->itf) { x->stub = s; s->AddRef(); }   /* the export's reference */
-            else if (x->stub) { drop = s; s = x->stub; s->AddRef(); }
+            if (!x->stub && x->itf && !j.e->disconnected) {
+                x->stub = s;   /* export takes one ref, we keep the other */
+            } else if (x->stub) {
+                existing = x->stub;
+                pin_export_locked(j.e, self);
+            } else {
+                release_extra = true;
+            }
         }
-        if (drop) drop->Release();
-        stub = s;
+        if (existing) {
+            existing->AddRef();
+            unpin_export(j.e, self);
+            s->Release();
+            s->Release();
+            stub = existing;
+        } else {
+            if (release_extra) s->Release();
+            stub = s;
+        }
     }
     /* the request: NDR is aligned to 8 in memory (the message buffer's payload starts at a multiple of 8) */
     size_t n = (size_t)(r.e - r.p);
     void *req = ndr_buffer(n);
-    if (!req) { j.st = E_OUTOFMEMORY; return; }
+    if (!req) { stub->Release(); j.st = E_OUTOFMEMORY; return; }
     memcpy(req, r.p, n);
     r.p = r.e;
     RPCOLEMESSAGE_ msg = {};
@@ -1215,7 +1268,12 @@ void exec_ndr(CallJob &j)
     tt_com_call_client = j.client;   /* CoGetCallContext in the callee: the caller's process */
     tt_com_call_impersonating = false;
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
-    HRESULT hr = ((invoke_t)(*(void ***)stub)[5])(stub, &msg, &chan);
+    struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
+    NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, nullptr, nullptr, &code))
+        nia.hr = code ? ((LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF))) : (HRESULT)0x80010105 /* RPC_E_SERVERFAULT */;
+    HRESULT hr = nia.hr;
     tt_com_call_client = outer;
     tt_com_call_impersonating = outer_imp;
     stub->Release();
@@ -1283,7 +1341,7 @@ void serve(Conn &c, DWORD client)
             bool replied = false;
             if (x && (x->desc->ps != nullptr) != (h.aux == 1 /* AUX_NDR */)) st = (HRESULT)0x8001000F;   /* RPC_E_INVALID_DATA: the peer marshals otherwise */
             else if (x) {
-                CallJob j{ x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false };
+                CallJob j{ e, x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false };
                 HRESULT hr = run_in(apt, call_and_reply, &j, disconnect_and_reply);
                 st = hr < 0 ? hr : j.st;
                 replied = j.replied;
@@ -1401,8 +1459,9 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
         next_oid = (r & ~(1ull << 63)) | 1;   /* bug (review 103 F11): 1 in every process */
     }
     Export *e = nullptr;
+    tt::IUnknown *drop_id = nullptr;
     auto it = by_identity->find(id);
-    if (it != by_identity->end()) { e = (*exports)[it->second]; id->Release(); }
+    if (it != by_identity->end()) { e = (*exports)[it->second]; drop_id = id; }
     else {
         e = new Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
         if (!next_oid) next_oid = 1;
@@ -1410,6 +1469,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     }
     hold_locked(e);
     pthread_mutex_unlock(&exp_lock);
+    if (drop_id) drop_id->Release();
     HRESULT hr = S_OK;
     bool ok = export_itf_add(e, iid, &hr);
     pthread_mutex_lock(&exp_lock);
@@ -1739,10 +1799,19 @@ void orpc::apartment_ended(long apt)
             gone.push_back(e);
         }
     pthread_mutex_unlock(&exp_lock);
+    pthread_t self = pthread_self();
     for (Export *e : gone) {   /* released here, on the apartment's thread, as Windows does */
         std::vector<tt::IUnknown *> drop;
         {
             tt::ScopedLock l(exp_lock);
+            for (;;) {
+                bool wait_pin = false;
+                for (const ExpPinner &p : exp_pinners) {
+                    if (p.e == e && !pthread_equal(p.tid, self)) { wait_pin = true; break; }
+                }
+                if (!wait_pin) break;
+                pthread_cond_wait(&exp_cv, &exp_lock);
+            }
             for (ExportItf *x : e->itfs) {
                 if (x->stub) drop.push_back(x->stub);
                 x->stub = nullptr;

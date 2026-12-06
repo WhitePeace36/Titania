@@ -285,7 +285,7 @@ void disconnect(tt::IUnknown *identity)
 }
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
 {
-    if (object_) disconnect(identity_of(object_));
+    if (object_) if (tt::IUnknown *id = identity_of(object_)) disconnect(id);
     return S_OK;
 }
 
@@ -434,7 +434,10 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID &iid, tt::I
     DWORD n = 0;
     HRESULT hr = m->GetMarshalSizeMax(iid, unk, ctx, pvctx, flags, &n);
     m->Release();
-    if (hr >= 0) *size = n + sizeof(ObjrefCustom);
+    if (hr >= 0) {
+        if (n > 0xFFFFFFFFu - (DWORD)sizeof(ObjrefCustom)) return E_OUTOFMEMORY;
+        *size = n + (ULONG)sizeof(ObjrefCustom);
+    }
     return hr;
 }
 static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
@@ -453,7 +456,7 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::I
     m->Release();
     if (hr < 0) return hr;
     uint64_t end = tell(st);
-    h.size = (DWORD)(end - start - sizeof h);   /* the size goes in once the data is written */
+    h.size = end >= start + sizeof h ? (DWORD)(end - start - sizeof h) : 0;   /* the size goes in once the data is written */
     st->Seek((int64_t)start, 0 /* STREAM_SEEK_SET */, nullptr);
     hr = write_all(st, &h, sizeof h);
     st->Seek((int64_t)end, 0, nullptr);
@@ -473,7 +476,7 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID &iid, voi
     static const GUID null = {};
     hr = m->UnmarshalInterface(st, iid == null ? h.iid : iid, out);   /* IID_NULL: the marshalled interface */
     m->Release();
-    st->Seek((int64_t)(data + h.size), 0, nullptr);
+    if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
 }
 static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
@@ -488,7 +491,7 @@ static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
     if (hr < 0) return hr;
     hr = m->ReleaseMarshalData(st);
     m->Release();
-    st->Seek((int64_t)(data + h.size), 0, nullptr);
+    if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
 }
 static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
@@ -510,7 +513,7 @@ static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
     if (!unk) return E_INVALIDARG;
     IMarshal_ *m = nullptr;
     if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) { HRESULT hr = m->DisconnectObject(0); m->Release(); return hr; }
-    disconnect(identity_of(unk));
+    if (tt::IUnknown *id = identity_of(unk)) disconnect(id);
     return S_OK;
 }
 static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID &iid, tt::IUnknown *unk, IStream_ **out)
@@ -518,6 +521,7 @@ static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID &iid, 
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     IStream_ *s = tt_create_memory_stream();
+    if (!s) return E_OUTOFMEMORY;
     HRESULT hr = tt_CoMarshalInterface(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_NORMAL);
     if (hr < 0) { s->Release(); return hr; }
     s->Seek(0, 0, nullptr);

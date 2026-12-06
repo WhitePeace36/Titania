@@ -115,8 +115,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     LONG refs = 1;
     bool server;                       /* ServerXMLHTTP: IServerXMLHTTPRequest(2) */
     int version;                       /* msxml version of the class (responseXML's defaults) */
-    pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t sink_cv = PTHREAD_COND_INITIALIZER;
+    std::vector<std::pair<IDispatch *, pthread_t>> sink_pinners;
     LONG state = UNINITIALIZED;        /* what the caller sees; async changes arrive through `pending` */
     bool async_mode = false;
     unsigned gen = 0;                  /* bumped by open() and abort(): a worker of an older request changes nothing */
@@ -137,6 +139,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
     std::string proxy;                 /* "": environment/system, "-": direct */
     HttpRequest(bool srv, int ver) : server(srv), version(ver) {}
+    ~HttpRequest()
+    {
+        pthread_cond_destroy(&sink_cv);
+        pthread_cond_destroy(&done_cv);
+        pthread_mutex_destroy(&mu);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -165,12 +173,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         DISPPARAMS p = {};
         d->Invoke(0, GUID_NULL_, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, 1 /* DISPATCH_METHOD */, &p, NULL, NULL, NULL);
     }
-    /* a new readyState; the sink is called without the lock (it may call back into us) */
+    void unpin_sink(IDispatch *d, pthread_t self)
+    {
+        tt::ScopedLock l(mu);
+        for (size_t i = 0; i < sink_pinners.size(); i++) {
+            if (sink_pinners[i].first == d && pthread_equal(sink_pinners[i].second, self)) {
+                sink_pinners.erase(sink_pinners.begin() + (long)i);
+                break;
+            }
+        }
+        pthread_cond_broadcast(&sink_cv);
+    }
+    /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
-        IDispatch *d;
-        { tt::ScopedLock l(mu); state = s; d = sink; if (d) d->AddRef(); }
+        IDispatch *d = NULL;
+        pthread_t self = pthread_self();
+        {
+            tt::ScopedLock l(mu);
+            state = s;
+            d = sink;
+            if (d) sink_pinners.push_back({ d, self });
+        }
         if (!d) return;
+        d->AddRef();
+        unpin_sink(d, self);
         fire(d);
         d->Release();
     }
@@ -248,7 +275,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;
         case VT_BSTR: out = utf8(v.bstrVal); return S_OK;
         case VT_ARRAY | VT_UI1: case VT_ARRAY | VT_I1:
-            if (v.parray) out.assign((const char *)v.parray->pvData, v.parray->rgsabound[0].cElements);
+            if (v.parray) {
+                if (v.parray->cDims < 1) return E_INVALIDARG;
+                ULONG n = v.parray->rgsabound[0].cElements;
+                if (n && !v.parray->pvData) return E_INVALIDARG;
+                if (n) out.assign((const char *)v.parray->pvData, n);
+            }
             return S_OK;
         case VT_UNKNOWN: case VT_DISPATCH: {
             if (!v.punkVal) return S_OK;
@@ -275,13 +307,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         pthread_cond_broadcast(&done_cv);
     }
     /* the transfer for the request set up by open(); mu held */
-    HRESULT start_locked(const VARIANT &b, tt_http_req **out)
+    HRESULT start_locked(const std::string &data, tt_http_req **out)
     {
         *out = NULL;
         if (state != LOADING || !xfer_done) return E_FAIL;
-        std::string data;
-        HRESULT hr = body_bytes(b, data);
-        if (hr < 0) return hr;
         tt_http_req *r = new tt_http_req();
         r->method = method; r->url = url; r->user = user; r->pass = pass;
         r->headers = headers;
@@ -295,7 +324,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             r->upload_total = data.size();
             if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
         }
-        if (!tt_http_start(r)) { hr = send_error(r->err); delete r; return hr; }
+        if (!tt_http_start(r)) { HRESULT hr = send_error(r->err); delete r; return hr; }
         if (!data.empty()) tt_http_write(r, data.data(), data.size());
         *out = r;
         return S_OK;
@@ -322,15 +351,36 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI send(VARIANT b) override
     {
-        tt_http_req *r;
-        bool as;
+        bool as = false;
         {
             tt::ScopedLock l(mu);
-            HRESULT hr = start_locked(b, &r);
+            if (state != LOADING || !xfer_done) return E_FAIL;
+            as = async_mode;
+        }
+        /* read the request body and ensure the message window outside mu: body_bytes may invoke
+         * guest IStream/IDispatch/MSXML methods and thread_window calls CreateWindowExW */
+        std::string data;
+        HRESULT hr_body = body_bytes(b, data);
+        if (hr_body < 0) return hr_body;
+        HWND w = as ? thread_window() : NULL;
+        tt_http_req *r = NULL;
+        {
+            tt::ScopedLock l(mu);
+            if (state != LOADING || !xfer_done) return E_FAIL;
+            if (async_mode && !w) {
+                /* reentrant open() switched to async while reading body */
+                as = true;
+            } else {
+                as = async_mode;
+            }
+        }
+        if (as && !w) w = thread_window();
+        {
+            tt::ScopedLock l(mu);
+            HRESULT hr = start_locked(data, &r);
             if (hr < 0) return hr;
             as = async_mode;
             if (as) {
-                HWND w = thread_window();
                 pthread_t th;
                 Job *j = w ? new Job{ this, r, gen, w } : NULL;
                 AddRef();   /* the worker's reference, handed back to this thread with its last change */
@@ -431,15 +481,22 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     void deliver()
     {
         for (;;) {
-            IDispatch *d;
+            IDispatch *d = NULL;
+            pthread_t self = pthread_self();
             {
                 tt::ScopedLock l(mu);
                 if (pending.empty()) return;
                 state = pending.front(); pending.pop_front();
-                d = sink; if (d) d->AddRef();
+                d = sink;
+                if (d) sink_pinners.push_back({ d, self });
                 delivering++;
             }
-            if (d) { fire(d); d->Release(); }
+            if (d) {
+                d->AddRef();
+                unpin_sink(d, self);
+                fire(d);
+                d->Release();
+            }
             tt::ScopedLock l(mu);
             delivering--;
         }
@@ -498,19 +555,23 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI get_responseText(BSTR *out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(mu);
-        if (state != COMPLETE) return E_FAIL;
-        const std::string &b = body;
+        std::string b, cs;
+        {
+            tt::ScopedLock l(mu);
+            if (state != COMPLETE) return E_FAIL;
+            b = body;
+            cs = charset();
+        }
         /* a byte order mark wins, then the Content-Type charset; UTF-8 otherwise */
         if (b.size() >= 2 && (unsigned char)b[0] == 0xFF && (unsigned char)b[1] == 0xFE) { *out = tt_SysAllocStringLen((const WCHAR *)(b.data() + 2), (UINT)((b.size() - 2) / 2)); return S_OK; }
         if (b.size() >= 3 && !b.compare(0, 3, "\xEF\xBB\xBF")) { *out = bstr(b.substr(3)); return S_OK; }
-        std::string cs = charset();
         if (!strcasecmp(cs.c_str(), "utf-16") || !strcasecmp(cs.c_str(), "utf-16le")) { *out = tt_SysAllocStringLen((const WCHAR *)b.data(), (UINT)(b.size() / 2)); return S_OK; }
         if (!cs.empty() && strcasecmp(cs.c_str(), "utf-8") && strcasecmp(cs.c_str(), "us-ascii")) {
             iconv_t ic = iconv_open("UTF-8", cs.c_str());
             if (ic != (iconv_t)-1) {   /* an unknown charset falls back to UTF-8 */
+                if (b.size() > (SIZE_MAX - 16) / 4) { iconv_close(ic); return E_OUTOFMEMORY; }
                 std::string u(b.size() * 4 + 16, '\0');
-                char *in = (char *)b.data(), *o = &u[0]; size_t il = b.size(), ol = u.size();
+                char *in = (char *)b.data(), *o = u.data(); size_t il = b.size(), ol = u.size();
                 while (il && iconv(ic, &in, &il, &o, &ol) == (size_t)-1) {
                     if (errno != EILSEQ && errno != EINVAL) break;
                     in++; il--; if (ol >= 3) { memcpy(o, "\xEF\xBF\xBD", 3); o += 3; ol -= 3; }   /* U+FFFD */
@@ -536,13 +597,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!v) return E_INVALIDARG;
         tt_VariantInit(v);
-        tt::ScopedLock l(mu);
-        if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
+        std::string b;
+        {
+            tt::ScopedLock l(mu);
+            if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
+            b = body;
+        }
         typedef SAFEARRAY *(WINAPI *vec_fn)(VARTYPE, LONG, ULONG);
         static void *vec_slot_; vec_fn const vec = (vec_fn)tt_cached_builtin(&vec_slot_, "oleaut32", "SafeArrayCreateVector");
-        SAFEARRAY *sa = vec ? vec(VT_UI1, 0, (ULONG)body.size()) : NULL;
+        SAFEARRAY *sa = vec ? vec(VT_UI1, 0, (ULONG)b.size()) : NULL;
         if (!sa) return E_OUTOFMEMORY;
-        if (!body.empty()) memcpy(sa->pvData, body.data(), body.size());
+        if (!b.empty()) memcpy(sa->pvData, b.data(), b.size());
         v->vt = VT_ARRAY | VT_UI1; v->parray = sa;
         return S_OK;
     }
@@ -550,8 +615,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!v) return E_INVALIDARG;
         tt_VariantInit(v);
-        tt::ScopedLock l(mu);
-        if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
+        std::string b;
+        {
+            tt::ScopedLock l(mu);
+            if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
+            b = body;
+        }
         typedef HRESULT (WINAPI *create_fn)(void *, BOOL, IUnknown **);
         static void *create_slot_; create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "ole32", "CreateStreamOnHGlobal");
         IUnknown *u = NULL;
@@ -560,7 +629,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ISequentialStream_ *st = NULL;
         u->QueryInterface(IID_ISequentialStream_, (void **)&st);
         ULONG w = 0;
-        if (st && !body.empty()) st->Write(body.data(), (ULONG)body.size(), &w);
+        if (st && !b.empty()) st->Write(b.data(), (ULONG)b.size(), &w);
         if (st) st->Release();
         /* positioned at the start */
         typedef HRESULT (WINAPI *seek_fn)(IUnknown *, int64_t, DWORD, void *);
@@ -580,9 +649,24 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
     {
         if (d) d->AddRef();
-        tt::ScopedLock l(mu);
-        if (sink) sink->Release();
-        sink = d;
+        IDispatch *old = NULL;
+        pthread_t self = pthread_self();
+        {
+            tt::ScopedLock l(mu);
+            old = sink;
+            sink = d;
+            if (old) {
+                for (;;) {
+                    bool busy = false;
+                    for (const auto &p : sink_pinners) {
+                        if (p.first == old && !pthread_equal(p.second, self)) { busy = true; break; }
+                    }
+                    if (!busy) break;
+                    pthread_cond_wait(&sink_cv, &mu);
+                }
+            }
+        }
+        if (old) old->Release();
         return S_OK;
     }
     /* IServerXMLHTTPRequest */
@@ -639,27 +723,42 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI setOption(int opt, VARIANT v) override
     {
         VARIANT c; tt_VariantInit(&c);
-        tt::ScopedLock l(mu);
         switch (opt) {
-        case 0: if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0) return E_INVALIDARG; url_codepage = c.lVal; return S_OK;
-        case 1: if (tt_VariantChangeType(&c, &v, 0, VT_BOOL) < 0) return E_INVALIDARG; escape_percent = c.boolVal != VARIANT_FALSE; return S_OK;
-        case 2: if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0) return E_INVALIDARG; cert_flags = c.lVal & 0x3300; return S_OK;
+        case 0: {
+            if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0) return E_INVALIDARG;
+            tt::ScopedLock l(mu);
+            url_codepage = c.lVal;
+            return S_OK;
+        }
+        case 1: {
+            if (tt_VariantChangeType(&c, &v, 0, VT_BOOL) < 0) return E_INVALIDARG;
+            tt::ScopedLock l(mu);
+            escape_percent = c.boolVal != VARIANT_FALSE;
+            return S_OK;
+        }
+        case 2: {
+            if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0) return E_INVALIDARG;
+            tt::ScopedLock l(mu);
+            cert_flags = c.lVal & 0x3300;
+            return S_OK;
+        }
         case 3: return S_OK;   /* SXH_OPTION_SELECT_CLIENT_SSL_CERT: no client certificates */
         default: return E_INVALIDARG;   /* SXH_OPTION_URL is read-only */
         }
     }
     HRESULT WINAPI setProxy(int setting, VARIANT server_v, VARIANT bypass) override
     {
-        tt::ScopedLock l(mu);
         switch (setting) {
-        case 0: proxy = ""; return S_OK;    /* SXH_PROXY_SET_PRECONFIG: the system's */
-        case 1: proxy = "-"; return S_OK;   /* SXH_PROXY_SET_DIRECT */
-        case 2: {                           /* SXH_PROXY_SET_PROXY */
+        case 0: { tt::ScopedLock l(mu); proxy = ""; return S_OK; }    /* SXH_PROXY_SET_PRECONFIG: the system's */
+        case 1: { tt::ScopedLock l(mu); proxy = "-"; return S_OK; }   /* SXH_PROXY_SET_DIRECT */
+        case 2: {                                                     /* SXH_PROXY_SET_PROXY */
             VARIANT c; tt_VariantInit(&c);
             if (tt_VariantChangeType(&c, &server_v, 0, VT_BSTR) < 0) return E_INVALIDARG;
-            proxy = utf8(c.bstrVal); tt_VariantClear(&c);
-            if (proxy.empty()) proxy = "-";
+            std::string p = utf8(c.bstrVal); tt_VariantClear(&c);
+            if (p.empty()) p = "-";
             (void)bypass;
+            tt::ScopedLock l(mu);
+            proxy.swap(p);
             return S_OK;
         }
         default: return E_INVALIDARG;
