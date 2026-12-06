@@ -100,8 +100,11 @@ static elf_span elf_spans[ELF_SPAN_MAX];
 static int elf_nspans;
 static int elf_inited;   /* atomic */
 static pthread_mutex_t elf_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t dev, ino; } non_elf_files[256];
+static inline void elf_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&elf_lock); }
+static inline void elf_lock_leave(void) { pthread_mutex_unlock(&elf_lock); tt_nosuspend_leave(); }
+static struct { uint64_t dev, ino; } non_elf_files[1024];
 static int non_elf_nfiles;
+static int non_elf_cursor;
 
 struct elf_collect_ctx { elf_span *out; int cap, n; };
 static int elf_collect_cb(struct dl_phdr_info *info, size_t size, void *data)
@@ -126,6 +129,7 @@ static void elf_refresh(void)
 {
     static pthread_mutex_t refresh_lock = PTHREAD_MUTEX_INITIALIZER;
     static elf_span tmp[ELF_SPAN_MAX];
+    tt_nosuspend_enter();
     pthread_mutex_lock(&refresh_lock);
     elf_collect_ctx ctx = { tmp, ELF_SPAN_MAX, 0 };
     dl_iterate_phdr(elf_collect_cb, &ctx);
@@ -144,11 +148,12 @@ static void elf_refresh(void)
     __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&elf_lock);
     pthread_mutex_unlock(&refresh_lock);
+    tt_nosuspend_leave();
 }
 static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
 {
     if (!__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) elf_refresh();
-    pthread_mutex_lock(&elf_lock);
+    elf_lock_enter();
     int lo = 0, hi = elf_nspans;
     while (lo < hi) {
         int m = (lo + hi) / 2;
@@ -157,13 +162,13 @@ static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
     }
     bool hit = lo < elf_nspans && a >= elf_spans[lo].lo && a < elf_spans[lo].hi;
     if (hit) *hi_out = elf_spans[lo].hi;
-    pthread_mutex_unlock(&elf_lock);
+    elf_lock_leave();
     return hit;
 }
 static void elf_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
     if (!__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) elf_refresh();
-    pthread_mutex_lock(&elf_lock);
+    elf_lock_enter();
     int l = 0, r = elf_nspans;
     while (l < r) {
         int m = (l + r) / 2;
@@ -178,27 +183,31 @@ static void elf_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
             if (elo < *hi) *hi = elo;
         }
     }
-    pthread_mutex_unlock(&elf_lock);
+    elf_lock_leave();
 }
 static bool non_elf_cached(uint64_t dev, uint64_t ino)
 {
-    pthread_mutex_lock(&elf_lock);
+    elf_lock_enter();
     bool found = false;
     for (int i = 0; i < non_elf_nfiles; i++) {
         if (non_elf_files[i].dev == dev && non_elf_files[i].ino == ino) { found = true; break; }
     }
-    pthread_mutex_unlock(&elf_lock);
+    elf_lock_leave();
     return found;
 }
 static void non_elf_remember(uint64_t dev, uint64_t ino)
 {
-    pthread_mutex_lock(&elf_lock);
+    elf_lock_enter();
     for (int i = 0; i < non_elf_nfiles; i++) {
-        if (non_elf_files[i].dev == dev && non_elf_files[i].ino == ino) { pthread_mutex_unlock(&elf_lock); return; }
+        if (non_elf_files[i].dev == dev && non_elf_files[i].ino == ino) { elf_lock_leave(); return; }
     }
-    if (non_elf_nfiles < (int)(sizeof non_elf_files / sizeof non_elf_files[0]))
-        non_elf_files[non_elf_nfiles++] = { dev, ino };
-    pthread_mutex_unlock(&elf_lock);
+    const int cap = (int)(sizeof non_elf_files / sizeof non_elf_files[0]);
+    if (non_elf_nfiles < cap) non_elf_files[non_elf_nfiles++] = { dev, ino };
+    else {
+        non_elf_files[non_elf_cursor] = { dev, ino };
+        non_elf_cursor = (non_elf_cursor + 1) % cap;
+    }
+    elf_lock_leave();
 }
 int tt_vm_gen_fd(void)
 {
@@ -518,6 +527,43 @@ static bool range_in_allocation(region_node *n, uint8_t *a, size_t len, bool com
 struct host_guard { uintptr_t lo, hi; DWORD prot; };
 static host_guard hguard[128]; static int nhguard;
 static uintptr_t hguard_lifted[4]; static unsigned hguard_nlifted;   /* pages whose guard a fault took off last: a second thread's fault there is retried */
+/* Guest-applied PAGE_NOACCESS on committed host memory (stack/heap, outside regions[]): kept separate from
+ * hguard[] so SIGSEGV never treats PAGE_NOACCESS as a one-shot guard, while VirtualQuery reports MEM_COMMIT |
+ * PAGE_NOACCESS and VirtualProtect can restore access later (distinguishing it from Linux PROT_NONE reserves). */
+struct host_noacc { uintptr_t lo, hi; };
+static host_noacc hnoacc[256]; static int nhnoacc;
+static int vm_host_noacc;   /* atomic: whether hnoacc has ever been used */
+static int hnoacc_find(uintptr_t a)
+{
+    for (int k = 0; k < nhnoacc; k++) if (a >= hnoacc[k].lo && a < hnoacc[k].hi) return k;
+    return -1;
+}
+static void hnoacc_remove_locked(uintptr_t a, uintptr_t e)
+{
+    for (int k = 0; k < nhnoacc; k++) {
+        host_noacc g = hnoacc[k];
+        if (g.hi <= a || g.lo >= e) continue;
+        if (g.lo < a && e < g.hi) {
+            hnoacc[k].hi = a;
+            if (nhnoacc < (int)(sizeof hnoacc / sizeof hnoacc[0])) hnoacc[nhnoacc++] = (host_noacc){ e, g.hi };
+        } else if (g.lo < a) hnoacc[k].hi = a;
+        else if (e < g.hi) hnoacc[k].lo = e;
+        else { hnoacc[k] = hnoacc[--nhnoacc]; k--; }
+    }
+}
+static void hnoacc_add_locked(uintptr_t a, uintptr_t e)
+{
+    hnoacc_remove_locked(a, e);
+    /* coalesce with any touching entry */
+    for (int k = 0; k < nhnoacc; k++) {
+        if (hnoacc[k].hi == a) { a = hnoacc[k].lo; hnoacc[k] = hnoacc[--nhnoacc]; k--; }
+        else if (hnoacc[k].lo == e) { e = hnoacc[k].hi; hnoacc[k] = hnoacc[--nhnoacc]; k--; }
+    }
+    if (nhnoacc < (int)(sizeof hnoacc / sizeof hnoacc[0])) {
+        hnoacc[nhnoacc++] = (host_noacc){ a, e };
+        __atomic_store_n(&vm_host_noacc, 1, __ATOMIC_RELEASE);
+    }
+}
 static int hguard_find(uintptr_t a)
 {
     for (int k = 0; k < nhguard; k++) if (a >= hguard[k].lo && a < hguard[k].hi) return k;
@@ -617,7 +663,7 @@ void tt_stack_guard_disarm(tt_thread *t)
         mprotect(z, STACK_ZONE_SIZE, PROT_READ | PROT_WRITE);
         t->stack_guard = t->stack_zone = NULL; t->so_slot = NULL;
     }
-    if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && t->stack_base && t->stack_limit) {
+    if ((__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE)) && t->stack_base && t->stack_limit) {
         uintptr_t lo = (uintptr_t)t->stack_limit - 0x10000, hi = (uintptr_t)t->stack_base;
         mem_lock_enter();
         for (int k = 0; k < nhguard; k++) {
@@ -626,6 +672,13 @@ void tt_stack_guard_disarm(tt_thread *t)
             mprotect((void *)a, e - a, PROT_READ | PROT_WRITE);
             hguard_remove_locked(a, e);
             k = -1;   /* the table changed: from the start */
+        }
+        for (int k = 0; k < nhnoacc; k++) {
+            uintptr_t a = hnoacc[k].lo > lo ? hnoacc[k].lo : lo, e = hnoacc[k].hi < hi ? hnoacc[k].hi : hi;
+            if (a >= e) continue;
+            mprotect((void *)a, e - a, PROT_READ | PROT_WRITE);
+            hnoacc_remove_locked(a, e);
+            k = -1;
         }
         mem_lock_leave();
     }
@@ -1669,11 +1722,12 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             if (mbi.State == MEM_RESERVE) {
                 mem_lock_enter();
                 int k = hguard_find(walk);
-                uintptr_t next_w = k >= 0 ? hguard[k].hi : 0;
-                DWORD hg_prot = k >= 0 ? (hguard[k].prot | 0x100) : 0;
+                int na = k < 0 ? hnoacc_find(walk) : -1;
+                uintptr_t next_w = k >= 0 ? hguard[k].hi : (na >= 0 ? hnoacc[na].hi : 0);
+                DWORD h_prot = k >= 0 ? (hguard[k].prot | 0x100) : (na >= 0 ? 0x01u : 0u);
                 mem_lock_leave();
-                if (k < 0) return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED: host PROT_NONE / MADV_GUARD_INSTALL */
-                if (walk == lo_a) cur = hg_prot;
+                if (k < 0 && na < 0) return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED: host PROT_NONE / MADV_GUARD_INSTALL */
+                if (walk == lo_a) cur = h_prot;
                 walk = next_w < hi_a ? next_w : hi_a;
                 continue;
             }
@@ -1681,15 +1735,27 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             uintptr_t step_end = walk + mbi.RegionSize;
             walk = step_end < hi_a ? step_end : hi_a;
         }
-        /* PAGE_GUARD here (a heap block, a stack): the table of host guard pages, see host_guard. The table and the
-         * pages change together under the lock (a guard fault on another thread reads both). */
+        /* PAGE_GUARD / PAGE_NOACCESS here (a heap block, a stack): re-verify under mem_lock that no
+         * concurrent VirtualAlloc / pool / hidden range raced into [lo_a, hi_a), and update hguard/hnoacc
+         * ONLY after mprotect() succeeds so a failed mprotect never clobbers prior state. */
         mem_lock_enter();
+        region_node *n2 = region_find(a);
+        region_node *ub2 = region_upper_bound(lo_a);
+        if (n2 || (ub2 && (uintptr_t)ub2->r.base < hi_a) || vm_touches_pool(lo_a, hi_a) || hidden_range_overlaps(lo_a, hi_a)) {
+            mem_lock_leave();
+            return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+        }
         if (int k = hguard_find(lo_a); k >= 0) cur = hguard[k].prot | 0x100;
+        else if (hnoacc_find(lo_a) >= 0) cur = 0x01;
         DWORD np = prot & ~0x100u;
         if ((cur & 0xF0) && np != 0x01 /* PAGE_NOACCESS */ && !(np & 0xF0))
             np = (np & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
-        hguard_remove_locked(lo_a, hi_a);   /* first: it may free the entry the new guard needs */
-        bool guard = (prot & 0x100) && len && nhguard < (int)(sizeof hguard / sizeof hguard[0]);   /* table full: without the guard, never a page lost for good */
+        int net_hg = nhguard;
+        for (int k = 0; k < nhguard; k++) {
+            if (hguard[k].lo >= lo_a && hguard[k].hi <= hi_a) net_hg--;
+            else if (hguard[k].lo < lo_a && hi_a < hguard[k].hi) net_hg++;
+        }
+        bool guard = (prot & 0x100) && len && net_hg < (int)(sizeof hguard / sizeof hguard[0]);   /* table full: without the guard, never a page lost for good */
         /* nothing mapped there (ENOMEM): Windows' answer for an address that is not allocated */
         if (mprotect(a, len, guard ? PROT_NONE : win_to_prot(np)) != 0) {
             int e = errno;
@@ -1698,10 +1764,14 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             if (e == EACCES) return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
             return (NTSTATUS)0xC000000D;
         }
+        hguard_remove_locked(lo_a, hi_a);
+        hnoacc_remove_locked(lo_a, hi_a);
         if (guard) {
             hguard[nhguard++] = (host_guard){ lo_a, hi_a, np };
             for (uintptr_t &p : hguard_lifted) if (p >= lo_a && p < hi_a) p = 0;
             __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED);
+        } else if ((np & 0xFF) == 0x01 /* PAGE_NOACCESS */ && len) {
+            hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
         if (old) *old = cur;
@@ -1941,11 +2011,12 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
         }
         bool hidden = v.vdso || (v.memfd && !is_kuser_ro(v.lo, v.hi));
         uintptr_t slo = v.lo;
+        uintptr_t probe_a = v.lo > scan ? v.lo : scan;
         bool exec = (v.prot & PROT_EXEC) != 0;
         bool slo_read = (v.prot & PROT_READ) != 0;
         bool is_pe = false;
-        if (!hidden && elf_span_at(v.lo, &hhi)) {
-            if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+        if (!hidden && elf_span_at(probe_a, &hhi)) {
+            if (hhi >= limit || hhi <= scan) return free_range(limit);
             scan = hhi;
             continue;
         }
@@ -1955,8 +2026,8 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             } else {
                 if (!non_elf_cached(v.dev, v.ino)) {
                     elf_refresh();
-                    if (elf_span_at(v.lo, &hhi)) {
-                        if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+                    if (elf_span_at(probe_a, &hhi)) {
+                        if (hhi >= limit || hhi <= scan) return free_range(limit);
                         scan = hhi;
                         continue;
                     }
@@ -1985,8 +2056,8 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             tt_host_vma_info prev;
             if (tt_host_vma(v.lo - 1, false, &prev) > 0 && prev.hi == v.lo && prev.file && !non_elf_cached(prev.dev, prev.ino)) {
                 elf_refresh();
-                if (elf_span_at(v.lo, &hhi)) {
-                    if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+                if (elf_span_at(probe_a, &hhi)) {
+                    if (hhi >= limit || hhi <= scan) return free_range(limit);
                     scan = hhi;
                     continue;
                 }
@@ -1999,7 +2070,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
         }
         if (scan < v.lo) {
             if (hidden_range_at(v.lo, &hhi) || elf_span_at(v.lo, &hhi)) {
-                if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+                if (hhi >= limit || hhi <= scan) return free_range(limit);
                 scan = hhi;
                 continue;
             }
@@ -2179,15 +2250,21 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         mbi->RegionSize = e - b;
     }
     if (mbi->State == MEM_COMMIT && mbi->Type == MEM_PRIVATE) host_guard_scan(mbi);
-    if (mbi->State != MEM_FREE && __atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
-        /* a guard page on memory without a region (host_guard: a heap block, a stack): committed, with the
-         * protection behind the guard and PAGE_GUARD, to the end of the guarded range. (Bug: "no access".) */
+    if (mbi->State != MEM_FREE && (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE))) {
+        /* PAGE_GUARD or guest-applied PAGE_NOACCESS on host memory (heap block, stack): committed with
+         * its tracked protection to the end of the range. */
         mem_lock_enter();
         uintptr_t b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
         if (int k = hguard_find(b); k >= 0) {
             if (hguard[k].hi < e) e = hguard[k].hi;
             mbi->State = MEM_COMMIT; mbi->Protect = hguard[k].prot | 0x100; mbi->RegionSize = e - b;
-        } else for (int j = 0; j < nhguard; j++) if (hguard[j].lo > b && hguard[j].lo < e) { e = hguard[j].lo; mbi->RegionSize = e - b; }
+        } else if (int na = hnoacc_find(b); na >= 0) {
+            if (hnoacc[na].hi < e) e = hnoacc[na].hi;
+            mbi->State = MEM_COMMIT; mbi->Protect = 0x01; mbi->RegionSize = e - b;
+        } else {
+            for (int j = 0; j < nhguard; j++) if (hguard[j].lo > b && hguard[j].lo < e) { e = hguard[j].lo; mbi->RegionSize = e - b; }
+            for (int j = 0; j < nhnoacc; j++) if (hnoacc[j].lo > b && hnoacc[j].lo < e) { e = hnoacc[j].lo; mbi->RegionSize = e - b; }
+        }
         mem_lock_leave();
     }
     return sizeof *mbi;
@@ -2350,6 +2427,14 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
             for (int j = 0; j < nhguard; j++) {
                 if (hguard[j].lo < end && hguard[j].hi > a && !prot_ok(hguard[j].prot | 0x100)) {
+                    mem_lock_leave();
+                    return ERROR_INVALID_PARAMETER;
+                }
+            }
+        }
+        if (__atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE)) {
+            for (int j = 0; j < nhnoacc; j++) {
+                if (hnoacc[j].lo < end && hnoacc[j].hi > a && !prot_ok(0x01)) {
                     mem_lock_leave();
                     return ERROR_INVALID_PARAMETER;
                 }

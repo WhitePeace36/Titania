@@ -541,11 +541,12 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
 {
     (void)path;
     if (!name || !out) return ST_INVALID_PARAMETER;
+    if (flags && !tt_mem_readable(flags, sizeof *flags)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    /* *flags is IMAGE_FILE_* DllCharacteristics (e.g. IMAGE_FILE_EXECUTABLE_IMAGE = 0x2), NOT
+     * LOAD_LIBRARY_AS_DATAFILE*; always load as an image module while preserving STATUS_DLL_INIT_FAILED & LastError. */
     DWORD saved = tt_get_last_error();
     std::u16string n = from_us(name);
-    ULONG f = flags ? (*flags & 0x63u) : 0u;   /* DONT_RESOLVE_DLL_REFERENCES | AS_DATAFILE(_EXCLUSIVE) | AS_IMAGE_RESOURCE */
-    HMODULE m = f ? k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, f)
-                  : k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)n.c_str());
+    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)n.c_str());
     DWORD e = m ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     *out = m;

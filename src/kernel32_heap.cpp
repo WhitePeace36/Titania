@@ -573,6 +573,11 @@ __attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
     const size_t SZ = sizeof(size_t);
     size_t sz = w & ~(size_t)7, v;
     if ((uintptr_t)p & 15) return HEAP_BAD;
+    /* A thread's own stack is never a glibc malloc chunk (prevents stack-adjacent values like MEM_PRIVATE
+     * 0x20000 from false-matching an adjacent mapping 128 KiB past the stack top). */
+    if (tt_thread *t = tt_current(); t && t->stack_limit && t->stack_base &&
+        (uintptr_t)p >= (uintptr_t)t->stack_limit && (uintptr_t)p < (uintptr_t)t->stack_base)
+        return HEAP_BAD;
     if (w & 2) {   /* an mmapped chunk: page-aligned at both ends, as glibc's munmap_chunk checks */
         size_t prev;
         if (w & 4 || !tt_peek_word((const size_t *)p - 2, &prev)) return HEAP_BAD;

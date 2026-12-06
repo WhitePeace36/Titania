@@ -153,17 +153,21 @@ struct apiset_entry {
     const char *host;      /* lowercase host name without ".dll", or nullptr if in-schema but unhosted */
     const char *host_dll;  /* lowercase host name with ".dll", or nullptr */
 };
-#define AS_ENT(n, h) { n, h, h ".dll" }
-#define AS_NONE(n)   { n, nullptr, nullptr }
+#define AS_ENT(n, h)        { n, h, h ".dll" }
+#define AS_ENT_DLL(n, h, d) { n, h, d }
+#define AS_NONE(n)          { n, nullptr, nullptr }
 static const apiset_entry apiset_schema[] = {
 #include "apiset_schema.inc"
 };
 #undef AS_ENT
+#undef AS_ENT_DLL
 #undef AS_NONE
 
-/* Binary search apiset_schema[] (strictly sorted by major-minor prefix before last '-') in O(log N). */
-static const apiset_entry *apiset_schema_find(const char *lname)
+/* Binary search apiset_schema[] (strictly sorted by major-minor prefix before last '-') in O(log N),
+ * enforcing Windows 10 revision upper bound (req_rev <= entry_rev, matching ApiSetpSearchForApiSet). */
+static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_high = nullptr)
 {
+    if (rev_too_high) *rev_too_high = false;
     if (!lname) return nullptr;
     const char *dash = strrchr(lname, '-');
     size_t plen = dash ? (size_t)(dash - lname) : strlen(lname);
@@ -176,7 +180,18 @@ static const apiset_entry *apiset_schema_find(const char *lname)
         size_t minlen = plen < eplen ? plen : eplen;
         int c = memcmp(en, lname, minlen);
         if (!c) c = (eplen < plen) ? -1 : (eplen > plen) ? 1 : 0;
-        if (!c) return &apiset_schema[mid];
+        if (!c) {
+            if (dash && ed && isdigit((unsigned char)dash[1]) && isdigit((unsigned char)ed[1])) {
+                char *e1 = nullptr, *e2 = nullptr;
+                unsigned long r_req = strtoul(dash + 1, &e1, 10);
+                unsigned long r_ent = strtoul(ed + 1, &e2, 10);
+                if (e1 && !*e1 && e2 && !*e2 && r_req > r_ent) {
+                    if (rev_too_high) *rev_too_high = true;
+                    return nullptr;
+                }
+            }
+            return &apiset_schema[mid];
+        }
         if (c < 0) lo = mid + 1; else hi = mid;
     }
     return nullptr;
@@ -186,12 +201,14 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
 {
     if (!lname || !is_apiset_name(lname)) return false;
     if (!contract_suffix(lname) || apiset_newer_than_reported(lname)) return false;
-    if (const apiset_entry *e = apiset_schema_find(lname)) {
+    bool rev_too_high = false;
+    if (const apiset_entry *e = apiset_schema_find(lname, &rev_too_high)) {
         if (!e->host) return false;
         if (host) *host = e->host;
         if (host_dll) *host_dll = e->host_dll;
         return true;
     }
+    if (rev_too_high) return false;
     /* Prefix-based fallback ONLY for known Windows 10 contract families (never matching bogus or Win11-only sets). */
     auto set = [&](const char *h, const char *hd) -> bool {
         if (host) *host = h;
@@ -610,8 +627,10 @@ static void *shlwapi_wrap_alias(const char *func)
     if (!strcmp(func + n - 5, "WrapW") || !strcmp(func + n - 5, "WrapA")) { memcpy(t, func, n - 5); t[n - 5] = func[n - 1]; t[n - 4] = 0; }
     else if (!strcmp(func + n - 4, "Wrap")) { memcpy(t, func, n - 4); t[n - 4] = 0; }
     else return NULL;
-    void *fn = builtin_lookup_name("user32", t);
-    return fn ? fn : builtin_lookup_name("kernel32", t);
+    static const char *const wrap_dlls[] = { "user32", "kernel32", "gdi32", "comdlg32", "version", "winmm", "mpr" };
+    for (const char *d : wrap_dlls)
+        if (void *fn = builtin_lookup_name(d, t)) return fn;
+    return NULL;
 }
 /* Every Nt[A-Z]* system call in ntdll has an identical Zw* alias on Windows; only the pure user-mode
  * helpers NtCurrentTeb and NtGetTickCount (and non-syscall Ntdll* window procs) do not. */
@@ -622,6 +641,10 @@ bool tt_loader::ntdll_has_zw_alias(const char *nt_name)
 }
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
+    if (is_apiset_name(lname)) {
+        const char *host = apiset_resolve_host(lname);
+        return host ? builtin_lookup_uncached(host, host, func) : nullptr;
+    }
     void *fn = builtin_lookup_name(dll, func);
     /* ntdll's Zw* exports alias its Nt* exports on both x86-64 and i386 (except NtCurrentTeb and
      * NtGetTickCount), so every Nt* in ntdll resolves as Zw* without per-function table duplicates */
@@ -649,11 +672,18 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
         if (!fn) fn = builtin_lookup_name("wmi", func);
         if (!fn && (!strncmp(func, "Char", 4) || !strncmp(func, "IsChar", 6) || !strcmp(func, "LoadStringA") || !strcmp(func, "LoadStringW")))
             fn = builtin_lookup_name("user32", func);
+        if (!fn && !strcmp(func, "CommandLineToArgvW"))
+            fn = builtin_lookup_name("shell32", func);
     }
-    /* Windows 8+ Uniscribe in gdi32, BCrypt* in ncrypt, mswsock exports in wsock32 */
+    /* Windows 8+ Uniscribe in gdi32, BCrypt* in ncrypt, mswsock exports in wsock32, propsys exports in urlmon */
     if (!fn && !strcmp(lname, "gdi32") && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_name("usp10", func);
     if (!fn && !strcmp(lname, "ncrypt") && !strncmp(func, "BCrypt", 6)) fn = builtin_lookup_name("bcrypt", func);
     if (!fn && !strcmp(lname, "wsock32") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_name("mswsock", func);
+    if (!fn && !strcmp(lname, "urlmon") &&
+        (!strcmp(func, "InitPropVariantFromBuffer") || !strcmp(func, "InitVariantFromBuffer") ||
+         !strcmp(func, "InitVariantFromGUIDAsString") || !strcmp(func, "PropVariantToGUID") ||
+         !strcmp(func, "VariantCompare") || !strcmp(func, "VariantToGUID")))
+        fn = builtin_lookup_name("propsys", func);
     /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
     if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
     /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
@@ -725,9 +755,10 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, 
     if (rc != 0) return ST_INVALID_PARAMETER;
     base_name_lower(name, lname, sizeof lname, true);
     if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return ST_INVALID_PARAMETER;
-    const apiset_entry *e = apiset_schema_find(lname);
+    bool rev_too_high = false;
+    const apiset_entry *e = apiset_schema_find(lname, &rev_too_high);
     BOOLEAN ins = e != nullptr;
-    BOOLEAN pres = e ? (e->host != nullptr) : tt_IsApiSetImplemented(name);
+    BOOLEAN pres = rev_too_high ? FALSE : (e ? (e->host != nullptr) : tt_IsApiSetImplemented(name));
     if (pres) ins = TRUE;
     memcpy(in_schema, &ins, sizeof ins);
     memcpy(present, &pres, sizeof pres);

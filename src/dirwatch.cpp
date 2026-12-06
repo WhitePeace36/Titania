@@ -569,15 +569,15 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
                                void *buf, ULONG len, ULONG filter, BOOLEAN subtree)
 {
     struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(iosb, sizeof(NT_IOSB_), &pst)) return pst;
-    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return (NTSTATUS)0xC0000024;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;
     if (o->type != TT_OBJ_FILE || o->u.file.fd < 0) return (NTSTATUS)0xC0000024;
     if (!o->u.file.is_dir) return (NTSTATUS)0xC000000D;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(iosb, sizeof(NT_IOSB_), &pst)) return pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) return (NTSTATUS)0xC000000D;
     tt::Ref ev_ref;
     if (event) {

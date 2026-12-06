@@ -567,6 +567,171 @@ static void test_loader_parity(void)
     }
 }
 
+/* ---- Round 2 review regressions (H1-H4, M1-M2, L1, L5) ---- */
+static void test_round2_regressions(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+
+    /* H1: shlwapi!*Wrap* across gdi32/comdlg32/version/winmm/mpr + urlmon propsys exports */
+    HMODULE shlw = LoadLibraryA("shlwapi.dll");
+    CHECK(shlw != NULL);
+    if (shlw) {
+        static const char *const wraps[] = {
+            "CreateFontWrapW", "CreateDCWrapW", "GetTextMetricsWrapW", "ExtTextOutWrapW",
+            "GetOpenFileNameWrapW", "GetSaveFileNameWrapW", "PrintDlgWrapW",
+            "GetFileVersionInfoWrapW", "GetFileVersionInfoSizeWrapW", "VerQueryValueWrapW",
+            "PlaySoundWrapW", "WNetGetLastErrorWrapW"
+        };
+        for (size_t i = 0; i < sizeof wraps / sizeof wraps[0]; i++) {
+            if (!GetProcAddress(shlw, wraps[i])) {
+                printf("FAIL shlwapi!%s == NULL\n", wraps[i]);
+                fails++;
+            }
+        }
+        FreeLibrary(shlw);
+    }
+    HMODULE urlm = LoadLibraryA("urlmon.dll");
+    CHECK(urlm != NULL);
+    if (urlm) {
+        static const char *const ps_syms[] = {
+            "InitPropVariantFromBuffer", "InitVariantFromBuffer",
+            "InitVariantFromGUIDAsString", "PropVariantToGUID",
+            "VariantCompare", "VariantToGUID"
+        };
+        for (size_t i = 0; i < sizeof ps_syms / sizeof ps_syms[0]; i++) {
+            CHECK(GetProcAddress(urlm, ps_syms[i]) != NULL);
+            CHECK(eat_find(urlm, ps_syms[i]) != NULL);
+        }
+        FreeLibrary(urlm);
+    }
+
+    /* H2: ext-ms-win-printer-winspool-* maps to "winspool.drv" (NOT "winspool.drv.dll") */
+    const BYTE *peb = NULL;
+#ifdef _WIN64
+    __asm__ volatile("movq %%gs:0x60, %0" : "=r"(peb));
+    const BYTE *map = *(const BYTE *const *)(peb + 0x68);
+#else
+    __asm__ volatile("movl %%fs:0x30, %0" : "=r"(peb));
+    const BYTE *map = *(const BYTE *const *)(peb + 0x38);
+#endif
+    if (map) {
+        const ULONG *hdr = (const ULONG *)map;
+        ULONG count = hdr[3], entry_off = hdr[4];
+        int found_ws = 0, bad_ws_dll = 0;
+        for (ULONG i = 0; i < count; i++) {
+            const ULONG *e = (const ULONG *)(map + entry_off + i * 24);
+            const WCHAR *nm = (const WCHAR *)(map + e[1]);
+            ULONG nchars = e[2] / 2;
+            if (nchars >= 31 && !wcsncmp(nm, L"ext-ms-win-printer-winspool-", 28)) {
+                CHECK(e[5] == 1);
+                if (e[5] == 1) {
+                    const ULONG *ve = (const ULONG *)(map + e[4]);
+                    const WCHAR *val = (const WCHAR *)(map + ve[3]);
+                    ULONG vchars = ve[4] / 2;
+                    found_ws++;
+                    if (vchars != 12 || wcsncmp(val, L"winspool.drv", 12) != 0) bad_ws_dll++;
+                }
+            }
+        }
+        CHECK(found_ws == 3 && bad_ws_dll == 0);
+    }
+    HMODULE hws1 = LoadLibraryA("winspool.drv");
+    HMODULE hws2 = LoadLibraryA("ext-ms-win-printer-winspool-l1-1-0.dll");
+    CHECK(hws1 != NULL && hws2 == hws1);
+    if (hws2) FreeLibrary(hws2);
+    if (hws1) FreeLibrary(hws1);
+
+    /* M2: kernelbase PE EAT exports CommandLineToArgvW (via api-ms-win-core-commandlinetoargv-l1-1-0) */
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    CHECK(kb != NULL && eat_find(kb, "CommandLineToArgvW") != NULL);
+    HMODULE hcmd = LoadLibraryA("api-ms-win-core-commandlinetoargv-l1-1-0.dll");
+    CHECK(hcmd == kb && GetProcAddress(hcmd, "CommandLineToArgvW") != NULL);
+    if (hcmd) FreeLibrary(hcmd);
+
+    /* H3: Host memory VirtualProtect(PAGE_NOACCESS) -> VirtualQuery -> restore PAGE_READWRITE */
+    HANDLE heap = GetProcessHeap();
+    BYTE *hblk = (BYTE *)HeapAlloc(heap, HEAP_ZERO_MEMORY, 0x3000);
+    CHECK(hblk != NULL);
+    if (hblk) {
+        BYTE *pg = (BYTE *)(((uintptr_t)hblk + 0xFFF) & ~(uintptr_t)0xFFF);
+        pg[0] = 0x42;
+        DWORD old1 = 0, old2 = 0;
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_NOACCESS, &old1));
+        CHECK((old1 & 0xFF) == PAGE_READWRITE);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(pg, &mbi, sizeof mbi) == sizeof mbi);
+        CHECK_EQ(mbi.State, MEM_COMMIT);
+        CHECK_EQ(mbi.Protect, PAGE_NOACCESS);
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old2));
+        CHECK_EQ(old2, PAGE_NOACCESS);
+        CHECK_EQ(pg[0], 0x42);
+        pg[0] = 0x77;
+        CHECK_EQ(pg[0], 0x77);
+        HeapFree(heap, 0, hblk);
+    }
+
+    /* H4: LdrLoadDll with IMAGE_FILE_EXECUTABLE_IMAGE (0x2) loads real image, NOT datafile (base|1) */
+    typedef NTSTATUS (WINAPI *ldr_load_t)(const WCHAR *, ULONG *, const USTR_ *, HMODULE *);
+    typedef NTSTATUS (WINAPI *ldr_unload_t)(HMODULE);
+    ldr_load_t pLdrLoad = (ldr_load_t)(void *)GetProcAddress(nt, "LdrLoadDll");
+    ldr_unload_t pLdrUnload = (ldr_unload_t)(void *)GetProcAddress(nt, "LdrUnloadDll");
+    CHECK(pLdrLoad && pLdrUnload);
+    if (pLdrLoad && pLdrUnload) {
+        WCHAR wver[] = L"version.dll";
+        USTR_ uver; init_us(&uver, wver);
+        ULONG chars = IMAGE_FILE_EXECUTABLE_IMAGE; /* 0x2: must NOT be treated as LOAD_LIBRARY_AS_DATAFILE */
+        HMODULE hmod = NULL;
+        CHECK_EQ(pLdrLoad(NULL, &chars, &uver, &hmod), ST_SUCCESS);
+        CHECK(hmod != NULL && (((uintptr_t)hmod) & 3u) == 0);
+        if (hmod) {
+            CHECK(GetProcAddress(hmod, "VerQueryValueW") != NULL);
+            CHECK_EQ(pLdrUnload(hmod), ST_SUCCESS);
+        }
+        CHECK_EQ(pLdrLoad(NULL, (ULONG *)(uintptr_t)0x100, &uver, &hmod), ST_ACCESS_VIOLATION);
+    }
+
+    /* M1: NtNotifyChangeDirectoryFile validates handle before probing iosb/buf */
+    typedef NTSTATUS (WINAPI *nt_ncdf_t)(HANDLE, HANDLE, void *, void *, IOSB_ *, void *, ULONG, ULONG, BOOLEAN);
+    nt_ncdf_t pNcdf = (nt_ncdf_t)(void *)GetProcAddress(nt, "NtNotifyChangeDirectoryFile");
+    CHECK(pNcdf != NULL);
+    if (pNcdf) {
+        CHECK_EQ(pNcdf((HANDLE)(uintptr_t)0xDEAD0, NULL, NULL, NULL, NULL, (void *)(uintptr_t)0x100, 64, 1, FALSE), ST_INVALID_HANDLE);
+        CHECK_EQ(pNcdf((HANDLE)(INT_PTR)-1, NULL, NULL, NULL, NULL, (void *)(uintptr_t)0x100, 64, 1, FALSE), ST_OBJECT_TYPE_MISMATCH);
+    }
+
+    /* L1: NtFreeVirtualMemory with base/size inside freed range returns STATUS_ACCESS_VIOLATION (no SIGSEGV) */
+    typedef NTSTATUS (WINAPI *nfvm_t)(HANDLE, void **, SIZE_T *, ULONG);
+    nfvm_t pNfvm = (nfvm_t)(void *)GetProcAddress(nt, "NtFreeVirtualMemory");
+    if (pNfvm) {
+        void *mem = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(mem != NULL);
+        if (mem) {
+            void **pbase = (void **)mem;
+            SIZE_T *psize = (SIZE_T *)((BYTE *)mem + 0x100);
+            *pbase = mem;
+            *psize = 0;
+            CHECK_EQ(pNfvm(GetCurrentProcess(), pbase, psize, MEM_RELEASE), ST_ACCESS_VIOLATION);
+        }
+    }
+
+    /* L5: ApiSetQueryApiSetPresenceEx enforces revision upper bound (l1-1-99 rejected vs Win10 l1-1-7) */
+    typedef NTSTATUS (WINAPI *pres_ex_t)(const USTR_ *, BOOLEAN *, BOOLEAN *);
+    pres_ex_t pPresEx = (pres_ex_t)(void *)GetProcAddress(nt, "ApiSetQueryApiSetPresenceEx");
+    if (pPresEx) {
+        WCHAR wrev[] = L"api-ms-win-core-memory-l1-1-99";
+        USTR_ urev; init_us(&urev, wrev);
+        BOOLEAN ins = 7, pres = 7;
+        CHECK_EQ(pPresEx(&urev, &ins, &pres), ST_SUCCESS);
+        CHECK(ins == FALSE && pres == FALSE);
+
+        WCHAR wok[] = L"api-ms-win-core-memory-l1-1-0";
+        USTR_ uok; init_us(&uok, wok);
+        ins = 0; pres = 0;
+        CHECK_EQ(pPresEx(&uok, &ins, &pres), ST_SUCCESS);
+        CHECK(ins == TRUE && pres == TRUE);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--fastfail")) {
@@ -584,6 +749,7 @@ int main(int argc, char **argv)
     test_nt_precedence_and_handles();
     test_vm_parity(argv[0]);
     test_loader_parity();
+    test_round2_regressions();
     if (!fails) {
         printf("SIBLING_SWEEP_455 OK\n");
         return 0;

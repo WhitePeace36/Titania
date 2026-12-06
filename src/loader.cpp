@@ -340,6 +340,16 @@ static bool kernelbase_ntdll_name(const char *n)
     return (!strncmp(n, "Etw", 3) && n[3] >= 'A' && n[3] <= 'Z') ||
            !strcmp(n, "__chkstk") || !strcmp(n, "__C_specific_handler") || !strcmp(n, "_local_unwind");
 }
+static bool kernelbase_shell32_name(const char *n)
+{
+    return !strcmp(n, "CommandLineToArgvW");
+}
+static bool urlmon_propsys_name(const char *n)
+{
+    return !strcmp(n, "InitPropVariantFromBuffer") || !strcmp(n, "InitVariantFromBuffer") ||
+           !strcmp(n, "InitVariantFromGUIDAsString") || !strcmp(n, "PropVariantToGUID") ||
+           !strcmp(n, "VariantCompare") || !strcmp(n, "VariantToGUID");
+}
 /* Base DLLs scan ONLY their own tables plus their explicit Windows cross-table sources (never
  * dumping unrelated group satellites like gdiplus/setupapi/wldap32/softpub into base EATs). */
 template <class F>
@@ -366,6 +376,7 @@ static void visit_base_sources(const char *lname, F &&fn)
         fn("wmi", (bool (*)(const char *))nullptr);
         fn("shlwapi", (bool (*)(const char *))nullptr);
         fn("user32", kernelbase_user32_name);
+        fn("shell32", kernelbase_shell32_name);
         fn("ntdll", kernelbase_ntdll_name);
     }
 }
@@ -620,6 +631,7 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "synchronization")) fn("kernel32", synchronization_name);
     else if (!strcmp(lname, "shcore")) { fn("user32", shcore_dpi_name); fn("shlwapi", shcore_shlwapi_name); fn("shell32", shcore_shell32_name); }
     else if (!strcmp(lname, "sechost")) fn("advapi32", sechost_advapi_name);
+    else if (!strcmp(lname, "urlmon")) fn("propsys", urlmon_propsys_name);
 }
 static void scan_table_only(const char *lname, const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
@@ -2851,6 +2863,16 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
                 modlist_synchronize();
+                if (m->imports_bound) {
+                    const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
+                    if (id->Size) {
+                        for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)rva(m, id->VirtualAddress); d->Name && d->FirstThunk; d++) {
+                            const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
+                            if (tt_module *dep = tt::find_module_by_name_locked(dll); dep && dep != m) release_module(dep);
+                        }
+                    }
+                    m->imports_bound = false;
+                }
                 for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
                 tt_memory_unregister(m->base);
@@ -3697,8 +3719,10 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 return resolve_forwarder(m, "kernel32.DelayLoadFailureHook", depth);
             char wbuf[96];
             if (shlwapi_wrap_target(lookup, wbuf, sizeof wbuf)) {
-                const char *owner = find_export_owner("user32", "shlwapi", wbuf);
-                if (!owner) owner = find_export_owner("kernel32", "shlwapi", wbuf);
+                static const char *const wrap_groups[] = { "user32", "kernel32", "gdi32", "comdlg32", "version", "winmm", "mpr" };
+                const char *owner = nullptr;
+                for (const char *g : wrap_groups)
+                    if ((owner = find_export_owner(g, "shlwapi", wbuf))) break;
                 if (owner) {
                     if (!strcmp(owner, "kernel32") && is_kernelbase_only(wbuf)) owner = "kernelbase";
                     else if (!strcmp(owner, "kernel32") && is_ntdll_only(wbuf)) owner = "ntdll";

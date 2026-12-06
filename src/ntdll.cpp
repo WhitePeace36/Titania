@@ -2476,6 +2476,12 @@ static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *si
     void *out_b = NULL; SIZE_T out_s = 0;
     NTSTATUS_ st = tt_virtual_free(req_base, n, type, &out_b, &out_s);
     if (!st) {
+        uintptr_t fb = (uintptr_t)out_b, fe = fb + out_s;
+        auto overlaps = [&](const void *ptr, size_t sz) {
+            uintptr_t a = (uintptr_t)ptr, e = a + sz;
+            return out_s && a < fe && e > fb;
+        };
+        if (overlaps(base, sizeof *base) || overlaps(size, sizeof *size)) return ST_ACCESS_VIOLATION;
         memcpy(base, &out_b, sizeof out_b);
         memcpy(size, &out_s, sizeof out_s);
     }
@@ -3444,6 +3450,7 @@ static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void 
     {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+        if (!tt_process_access_ok(h, 0x10 /* PROCESS_VM_READ */)) return ST_ACCESS_DENIED;
     }
     NTSTATUS pst = 0;
     if (done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
@@ -3471,6 +3478,7 @@ static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void
     {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+        if (!tt_process_access_ok(h, 0x20 /* PROCESS_VM_WRITE */)) return ST_ACCESS_DENIED;
     }
     NTSTATUS pst = 0;
     if (done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;

@@ -46,14 +46,18 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     char *path = tt_win_to_unix(name);
     if (bare && (!path || access(path, R_OK) != 0)) {
         char found[4096];
-        DWORD prev_flags = load_flags;
-        load_flags = flags & 0x1f00u;
-        bool ok = search_dll(name, found, sizeof found, (flags & 0x800u /* LOAD_LIBRARY_SEARCH_SYSTEM32 */) != 0);
-        if (!ok && !strchr(name, '.')) {
-            std::string with_ext = std::string(name) + ".dll";
-            ok = search_dll(with_ext.c_str(), found, sizeof found, (flags & 0x800u) != 0);
+        bool ok = false;
+        {
+            tt::ScopedLock l(tt_loader_lock);   /* search_dll reads user_dll_dirs under tt_loader_lock */
+            DWORD prev_flags = load_flags;
+            load_flags = flags & 0x1f00u;
+            ok = search_dll(name, found, sizeof found, false);
+            if (!ok && !strchr(name, '.')) {
+                std::string with_ext = std::string(name) + ".dll";
+                ok = search_dll(with_ext.c_str(), found, sizeof found, false);
+            }
+            load_flags = prev_flags;
         }
-        load_flags = prev_flags;
         if (ok) { free(path); path = strdup(found); }
     }
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
