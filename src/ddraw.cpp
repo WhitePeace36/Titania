@@ -27,6 +27,7 @@
  * recursive lock serialises DirectDraw (AcquireDDThreadLock takes it too).
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "com.h"
 #include "user.h"
 #include "display.h"
@@ -1969,15 +1970,22 @@ HRESULT SurfIface::GetLOD(DWORD *l) { if (!l) return DDERR_INVALIDPARAMS; Guard 
  * d7vk identifies itself the same way), remembered per module. */
 bool from_wrapper(void *ret)
 {
-    tt_module *m = tt_find_module_by_addr(ret);
-    if (!m || m->builtin || strcmp(m->name, "ddraw.dll")) return false;
+    uint8_t *mod_base = nullptr;
+    std::string unix_path;
+    bool is_native_ddraw = tt::with_module_by_addr(ret, [&](tt_module *m) {
+        if (!m || m->builtin || strcmp(m->name, "ddraw.dll")) return false;
+        mod_base = m->base;
+        if (m->unix_path) unix_path = m->unix_path;
+        return true;
+    });
+    if (!is_native_ddraw) return false;
     static uint8_t *known_base;   /* the last module asked about (under g_lock) and its answer */
     static bool known_d7vk;
     Guard g;
-    if (known_base != m->base) {
+    if (known_base != mod_base) {
         std::string product;
-        known_d7vk = m->unix_path && tt_pe_version_string(m->unix_path, u"ProductName", product) && product == "DXVK";
-        known_base = m->base;
+        known_d7vk = !unix_path.empty() && tt_pe_version_string(unix_path.c_str(), u"ProductName", product) && product == "DXVK";
+        known_base = mod_base;
     }
     return known_d7vk;
 }

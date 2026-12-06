@@ -11,6 +11,7 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -43,11 +44,8 @@ bool absolute_path(const std::u16string &p)
 static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
 {
     if (flags & ~1u) return ST_INVALID_PARAMETER;
-    {
-        tt::ModListRead rd;
-        tt_module *m = tt_find_module_by_addr(h);
-        if (!m || m->base != (uint8_t *)h) return ST_DLL_NOT_FOUND;
-    }
+    if (!tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h; }))
+        return ST_DLL_NOT_FOUND;
     API(gmh, "kernel32", GetModuleHandleExW, BOOL (WINAPI *GetModuleHandleExW_t)(DWORD, const void *, HMODULE *));
     KeepLastError keep;
     HMODULE out;
@@ -60,10 +58,11 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     /* Resolve outside ModListRead: module_base_by_addr may take relay_lock for TITANIA_RELAY trampolines. */
     void *base = tt_loader::module_base_by_addr(addr);
     if (!base) return ST_NO_MORE_ENTRIES;
-    tt::ModListRead rd;
-    tt_module *m = tt_find_module_by_addr(base);
-    if (!m || !m->ldr) return ST_NO_MORE_ENTRIES;
-    *out = m->ldr;
+    LDR_DATA_TABLE_ENTRY *ldr = tt::with_module_by_addr(base, [](tt_module *m) {
+        return m ? m->ldr : nullptr;
+    });
+    if (!ldr) return ST_NO_MORE_ENTRIES;
+    *out = ldr;
     return ST_SUCCESS;
 }
 /* callback(entry, context, &stop) for each module in load order, the loader lock held (Windows) */

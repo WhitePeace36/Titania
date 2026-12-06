@@ -26,6 +26,7 @@
  * classes (1001, 1003), which have no meaning here.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <elf.h>
@@ -147,15 +148,20 @@ std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned
 
 const unixlib_entry_t *lib_for_module(const void *base)
 {
-    tt_module *m = tt_find_module_by_addr(base);
-    if (!m || !m->unix_path || m->base != base) return nullptr;
-    std::string p = m->unix_path, dir = dir_of(p), file = p.substr(p.find_last_of('/') + 1);
+    std::string p;
+    bool ok = tt::with_module_by_addr(base, [&](tt_module *m) {
+        if (!m || !m->unix_path || m->base != base) return false;
+        p = m->unix_path;
+        return true;
+    });
+    if (!ok) return nullptr;
+    std::string dir = dir_of(p), file = p.substr(p.find_last_of('/') + 1);
     size_t dot = file.find_last_of('.');
     std::string so = lower(dot == std::string::npos ? file : file.substr(0, dot)) + ".so";
     std::vector<std::string> cands;
     size_t w = dir.rfind("-windows");
     if (w != std::string::npos) cands.push_back(dir.substr(0, w) + "-unix/" + so);
-    if (tt_anticheat_is_bridge(m->unix_path)) cands.push_back(dir + "/" + so);   /* an anti-cheat runtime's bridge: beside the DLL */
+    if (tt_anticheat_is_bridge(p.c_str())) cands.push_back(dir + "/" + so);   /* an anti-cheat runtime's bridge: beside the DLL */
     for (auto &d : unix_dirs()) cands.push_back(d + "/" + so);
     for (auto &c : cands) if (exists(c)) return load_lib(c);
     return nullptr;

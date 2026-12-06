@@ -1636,14 +1636,16 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 void tt_builtin_file_back_base_dlls(void)
 {
     for (const char *n : { "ntdll", "kernelbase", "kernel32" }) {
-        tt_module *m = tt_find_module_by_name(n);
-        if (!m || !m->builtin) continue;
-        tt_lazy_export_dir(m->base + LAZY_DIR_AT, 1);
+        tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
+            return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
+        });
+        if (!loc.found) continue;
+        tt_lazy_export_dir(loc.base + LAZY_DIR_AT, 1);
         if (!tt_prefix || !*tt_prefix) continue;
-        uint32_t rsrc_sz = pe_dir(m->base, DIR_RESOURCE)->Size;
+        uint32_t rsrc_sz = pe_dir(loc.base, DIR_RESOURCE)->Size;
         builtin_layout L = layout_of(n, true, rsrc_sz);
         size_t map_len = L.data_rva ? L.data_rva : L.size;
-        if (!L.dir || map_len <= LAZY_DIR_END || m->size < map_len) continue;
+        if (!L.dir || map_len <= LAZY_DIR_END || loc.size < map_len) continue;
         char rel[64], path[PATH_MAX];
         snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
         if (!*tt_prefix_path(path, sizeof path, NULL, rel)) continue;
@@ -1658,7 +1660,7 @@ void tt_builtin_file_back_base_dlls(void)
         static uint8_t buf[0x10000];   /* main PE thread only, once per process */
         for (size_t at = LAZY_DIR_AT; same && at < map_len; at += sizeof buf) {
             size_t len = std::min(sizeof buf, map_len - at);
-            same = pread(fd, buf, len, (off_t)at) == (ssize_t)len && !memcmp(buf, m->base + at, len);
+            same = pread(fd, buf, len, (off_t)at) == (ssize_t)len && !memcmp(buf, loc.base + at, len);
         }
         if (!same) {
             static bool told;
@@ -1672,18 +1674,18 @@ void tt_builtin_file_back_base_dlls(void)
         if (probe == MAP_FAILED) { close(fd); continue; }
         munmap(probe, 0x1000);
         uint8_t hdr[0x1000];
-        memcpy(hdr, m->base, sizeof hdr);
-        void *r = mmap(m->base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+        memcpy(hdr, loc.base, sizeof hdr);
+        void *r = mmap(loc.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
         close(fd);
-        if (r != m->base) {
+        if (r != loc.base) {
             /* MAP_FIXED may already have unmapped the old range: the next call into it crashes, say why */
-            tt_log("file-back %s from %s failed: %s\n", m->name, path, strerror(errno));
+            tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(errno));
             continue;
         }
         /* Restore page 0 (live ImageBase) and drop execute permission from headers, .rdata and .rsrc. */
-        if (mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(m->base, hdr, sizeof hdr);
-        mprotect(m->base, LAZY_DIR_END, PROT_READ);
-        if (L.rsrc_span) mprotect(m->base + L.rsrc_rva, L.rsrc_span, PROT_READ);
+        if (mprotect(loc.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(loc.base, hdr, sizeof hdr);
+        mprotect(loc.base, LAZY_DIR_END, PROT_READ);
+        if (L.rsrc_span) mprotect(loc.base + L.rsrc_rva, L.rsrc_span, PROT_READ);
     }
 }
 #endif
@@ -2393,7 +2395,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
         if (is_builtin_only(lname) || !strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
         char ovr = dll_override(lname);
         if (ovr == 'b' && builtin_group(lname)) continue;
-        if (tt_find_module_by_name(name.c_str())) continue;   /* loaded already: the load takes that module, no search */
+        if (tt::with_module_by_name(name.c_str(), [](tt_module *m) { return m != nullptr; })) continue;   /* loaded already: the load takes that module, no search */
         snprintf(low, sizeof low, "%s", name.c_str());
         for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
         std::string imp = from < 0 ? (exe->unix_path ? exe->unix_path : "") : files[from].path;
@@ -2504,7 +2506,7 @@ static bool coreclr_il_image(tt_module *m)
     if (!clr->Size || !rva_in(m->size, clr->VirtualAddress, 72)) return false;
     DWORD flags = *(const DWORD *)(m->base + clr->VirtualAddress + 16);
     if (!(flags & 1 /* ILONLY */)) return false;
-    return tt_find_module_by_name("coreclr.dll") != nullptr;
+    return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
 tt_module *tt_load_library(const char *name, DWORD *err)
@@ -2512,7 +2514,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     DWORD dummy; if (!err) err = &dummy;
     pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
-    tt_module *m = by_path ? NULL : tt_find_module_by_name(name);
+    tt_module *m = by_path ? NULL : tt::find_module_by_name_locked(name);
     if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
 
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
@@ -2584,7 +2586,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 bool installed = scan_install(missing, false);
                 /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
-                if (!by_path) m = tt_find_module_by_name(name);
+                if (!by_path) m = tt::find_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
                 if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
                 if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
@@ -2705,7 +2707,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     tt_module *t;
     {
         tt::ScopedLock l(tt_loader_lock);
-        t = tt_find_module_by_name(dll);
+        t = tt::find_module_by_name_locked(dll);
         bool have = t == m;
         for (int i = 0; t && !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == t;
         if (!have && (t = tt_load_library(dll, NULL)) && t != m) {
@@ -3083,9 +3085,8 @@ void tt_code_name(const void *pc, char *out, size_t n)
     if (tt_code_is_titania(pc)) { snprintf(out, n, "titania+%#lx", (unsigned long)((const char *)pc - __executable_start)); return; }
     uintptr_t off;
     if (in_relay_pool(pc, &off)) { snprintf(out, n, "relay+%#lx", (unsigned long)off); return; }   /* TITANIA_RELAY's trampoline */
-    tt::ModListRead rd;
-    tt_module *m = tt_find_module_by_addr(pc);
-    if (m) snprintf(out, n, "%s+%#lx", m->name, (unsigned long)((const uint8_t *)pc - m->base));
+    tt::module_loc loc = tt::locate_module_by_addr(pc);
+    if (loc.found) snprintf(out, n, "%s+%#lx", loc.name, (unsigned long)((const uint8_t *)pc - loc.base));
     else snprintf(out, n, "%p", pc);
 }
 /* TITANIA_DEBUG=1: a program asked about the address of a builtin function (Titania's own code: what GetProcAddress
@@ -3163,8 +3164,7 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
         x.base = nullptr;
         for (uintptr_t p = sp & ~(uintptr_t)(sizeof(void *) - 1); p + sizeof(void *) <= hi && found < 24; p += sizeof(void *)) {
             const void *v = *(const void *const *)p;
-            bool pe;
-            { tt::ModListRead rd; tt_module *m = tt_find_module_by_addr(v); pe = m && !m->builtin && in_exec_section(m, v, x); }
+            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) { return m && !m->builtin && in_exec_section(m, v, x); });
             if (!pe) continue;
             tt_code_name(v, c, sizeof c);
             line += ' '; line += c;
@@ -3407,7 +3407,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                  * (no native ucrtbase.dll on disk), fall through to tt_builtin_lookup; if ucrtbase did load
                  * and genuinely lacks `name` (e.g. crt_nls_ucrt tombstones), keep returning NULL. */
                 bool loaded = false;
-                { tt::ScopedLock l(tt_loader_lock); loaded = tt_find_module_by_name("ucrtbase") != nullptr; }
+                { tt::ScopedLock l(tt_loader_lock); loaded = tt::find_module_by_name_locked("ucrtbase") != nullptr; }
                 if (loaded) return NULL;
             }
         }
@@ -3737,7 +3737,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-            tt_module *dep = tt_find_module_by_name(import_dll_name(m, (const char *)rva(m, d->Name)));
+            tt_module *dep = tt::find_module_by_name_locked(import_dll_name(m, (const char *)rva(m, d->Name)));
             if (dep && !init_module_rec(dep, visiting)) deps_ok = false;
         }
     if (!deps_ok && m != tt_main_module) {
@@ -3858,7 +3858,7 @@ void tt_loader_process_detach(void)
         tt_module *found = NULL;
         for (LIST_ENTRY *e = head->Blink; e != head && !found; e = e->Blink) {
             LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
-            tt_module *m = tt_find_module_by_addr(le->DllBase);
+            tt_module *m = tt::find_module_by_addr_locked(le->DllBase);
             if (m && m->initialized && !m->builtin && m->base == (uint8_t *)le->DllBase) found = m;
         }
         if (!found) break;

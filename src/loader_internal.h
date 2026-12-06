@@ -3,6 +3,7 @@
 #pragma once
 
 #include "titania.h"
+#include "module_lookup.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>

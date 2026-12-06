@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -451,7 +452,9 @@ void capture(CONTEXT *c)
 }
 static void *ntdll_export(const char *name)
 {
-    if (tt_module *nt = tt_find_module_by_name("ntdll")) {
+    /* Builtin ntdll is never unloaded; resolve outside ModListRead since tt_get_proc_address may take locks. */
+    tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
+    if (nt) {
         if (void *p = tt_get_proc_address(nt, name, 0)) return p;
     }
     return tt_builtin_lookup("ntdll", name);

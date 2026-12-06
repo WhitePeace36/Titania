@@ -22,6 +22,7 @@
  */
 #ifdef __x86_64__
 #include "titania.h"
+#include "module_lookup.h"
 #include <sys/mman.h>
 
 namespace {
@@ -663,8 +664,10 @@ extern "C" WINAPI void tt_cxx_throw_impl(void *object, const cxx_exception_type 
         tt_raise_exception_impl(e.rec.ExceptionCode, e.rec.ExceptionFlags, e.rec.NumberParameters, e.rec.ExceptionInformation, ctx);
         terminate_now();
     }
-    tt_module *m = type ? tt_find_module_by_addr(type) : nullptr;
-    ULONG_PTR args[4] = { MAGIC_VC6, (ULONG_PTR)object, (ULONG_PTR)type, m ? (ULONG_PTR)m->base : 0 };
+    ULONG_PTR mod_base = type ? tt::with_module_by_addr(type, [](tt_module *m) -> ULONG_PTR {
+        return m ? (ULONG_PTR)m->base : 0;
+    }) : 0;
+    ULONG_PTR args[4] = { MAGIC_VC6, (ULONG_PTR)object, (ULONG_PTR)type, mod_base };
     tt_raise_exception_impl(CXX_EXCEPTION, 1 /* EXCEPTION_NONCONTINUABLE */, 4, args, ctx);
     terminate_now();
 }

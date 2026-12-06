@@ -13,6 +13,7 @@
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -810,11 +811,8 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
     bool is_builtin = !strcasecmp(lname.c_str(), "ntdll") || !strcasecmp(lname.c_str(), "kernel32") ||
                       !strcasecmp(lname.c_str(), "kernelbase") || !strcasecmp(lname.c_str(), "win32u") ||
                       !strcasecmp(lname.c_str(), "user32");
-    if (!is_builtin) {
-        tt::ModListRead rd;
-        tt_module *m = tt_find_module_by_name(lname.c_str());
-        if (m && m->builtin) is_builtin = true;
-    }
+    if (!is_builtin)
+        is_builtin = tt::with_module_by_name(lname.c_str(), [](tt_module *m) { return m && m->builtin; });
     bool synth_builtin = (!wow64 || !TT_64) && is_builtin;
 
     HANDLE h = NULL;
@@ -1028,12 +1026,12 @@ static WINAPI NTSTATUS tt_NtAreMappedFilesTheSame(const void *a, const void *b)
     mod_snap sa, sb;
     {
         tt::ModListRead rd;
-        if (tt_module *ma = tt_find_module_by_addr(a)) {
+        if (tt_module *ma = tt::find_module_by_addr_locked(a)) {
             sa.found = true; sa.base = ma->base;
             if (ma->unix_path) sa.unix_path = ma->unix_path;
             if (ma->win_path) sa.win_path.assign((const char16_t *)ma->win_path);
         }
-        if (tt_module *mb = tt_find_module_by_addr(b)) {
+        if (tt_module *mb = tt::find_module_by_addr_locked(b)) {
             sb.found = true; sb.base = mb->base;
             if (mb->unix_path) sb.unix_path = mb->unix_path;
             if (mb->win_path) sb.win_path.assign((const char16_t *)mb->win_path);

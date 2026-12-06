@@ -14,6 +14,7 @@
  * Line numbers need PDB/DWARF parsing and are not available (SymGetLineFromAddr fails).
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "fingerprint.h"
 #include <pthread.h>
 #include <string>
@@ -205,8 +206,14 @@ module_info *module_at(sym_process *p, DWORD64 addr)
 {
     for (auto &m : p->mods) if (addr >= m.base && addr < m.base + m.size) return &m;
     if (is_self(p->handle)) {                                           /* loaded after SymInitialize */
-        tt_module *t = tt_find_module_by_addr((void *)addr);
-        if (t && t->base) { add_module(p, t); return module_at(p, addr); }
+        bool added = tt::with_module_by_addr((void *)addr, [&](tt_module *t) {
+            if (!t || !t->base) return false;
+            add_module(p, t);
+            return true;
+        });
+        if (added) {
+            for (auto &m : p->mods) if (addr >= m.base && addr < m.base + m.size) return &m;
+        }
     }
     return nullptr;
 }
@@ -334,15 +341,17 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
     if (!p) return 0;
     if (!base && image && is_self(process)) {                       /* a module already loaded in this process */
         char *u = tt_w2u(image, -1);
-        tt_module *m = tt_find_module_by_name(u);
+        base = tt::with_module_by_name(u, [](tt_module *m) -> uintptr_t { return m ? (uintptr_t)m->base : 0; });
         free(u);
-        if (m) base = (DWORD64)m->base;
     }
     if (!base) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return 0; }
     for (auto &m : p->mods) if (m.base == base) { tt_set_last_error(0); return 0; }   /* already loaded: 0 with ERROR_SUCCESS */
-    tt_module *t = is_self(process) ? tt_find_module_by_addr((void *)base) : nullptr;
-    if (t) add_module(p, t);
-    else {
+    bool added = is_self(process) && tt::with_module_by_addr((void *)base, [&](tt_module *t) {
+        if (!t) return false;
+        add_module(p, t);
+        return true;
+    });
+    if (!added) {
         module_info mi; mi.base = base; mi.size = size; mi.builtin = false; mi.timestamp = mi.checksum = 0;
         char *u = image ? tt_w2u(image, -1) : nullptr; mi.image = u ? u : ""; free(u);
         char *mn = modname ? tt_w2u(modname, -1) : nullptr; mi.name = mn ? std::string(mn) : base_name(mi.image.c_str()); free(mn);
@@ -531,9 +540,11 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
     }
     if (!mod.empty() && is_self(process)) {                            /* builtin DLLs: their exports by name */
         std::string dll = mod + ".dll";
-        tt_module *t = tt_find_module_by_name(dll.c_str());
-        void *f = t ? api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress")((HMODULE)t->base, fn.c_str()) : nullptr;
-        if (f) { *name = fn; *addr = (DWORD64)f; *modbase = (DWORD64)t->base; if (sym_idx) *sym_idx = 0; return TRUE; }
+        HMODULE hmod = tt::with_module_by_name(dll.c_str(), [](tt_module *t) -> HMODULE {
+            return t ? (HMODULE)t->base : nullptr;
+        });
+        void *f = hmod ? api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress")(hmod, fn.c_str()) : nullptr;
+        if (f) { *name = fn; *addr = (DWORD64)f; *modbase = (DWORD64)hmod; if (sym_idx) *sym_idx = 0; return TRUE; }
     }
     tt_set_last_error(ERROR_MOD_NOT_FOUND_);
     return FALSE;
@@ -1814,7 +1825,7 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
         if (!f->AddrFrame.Offset) f->AddrFrame.Offset = ctx->Rbp;
     } else {
         DWORD64 pc = ctx->Rip, base = 0, frame = 0; void *data;
-        if (!tt_find_module_by_addr((void *)pc)) return FALSE;          /* host code: the walk ends here */
+        if (!tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) return FALSE;          /* host code: the walk ends here */
         typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
         typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
         RUNTIME_FUNCTION *fe = api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(pc, &base, nullptr);

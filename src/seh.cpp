@@ -10,6 +10,7 @@
  * through RtlDispatchException / RtlpExecuteHandlerForUnwind.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "seh_diag.h"
 #include <unwind.h>
 #include <setjmp.h>
@@ -135,13 +136,16 @@ static __thread volatile sig_atomic_t in_fatal_crash;
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
 {
     *known_code = false;
-    tt_module *m = tt_find_module_by_addr((void *)pc);
-    RUNTIME_FUNCTION *fe = NULL;
-    if (m && !m->builtin) {
+    auto probe = [&](tt_module *m) -> RUNTIME_FUNCTION * {
+        if (!m || m->builtin) return NULL;
         *known_code = true;
         *base = (DWORD64)m->base;
-        if (m->pdata) fe = search_table(m->pdata, m->npdata, (DWORD)(pc - *base));
-    }
+        RUNTIME_FUNCTION *f = m->pdata ? search_table(m->pdata, m->npdata, (DWORD)(pc - *base)) : NULL;
+        while (f && (f->UnwindData & 1)) f = (RUNTIME_FUNCTION *)(*base + (f->UnwindData & ~1u));
+        return f;
+    };
+    RUNTIME_FUNCTION *fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
+                                    : tt::with_module_by_addr_signal((void *)pc, probe);
     if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
         __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
@@ -174,13 +178,23 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
 {
     if (base) *base = 0;
     if (len) *len = 0;
-    tt_module *m = tt_find_module_by_addr((void *)pc);
-    if (m && !m->builtin) {
-        if (base) *base = (DWORD64)m->base;
+    RUNTIME_FUNCTION *mod_tab = NULL;
+    DWORD64 mod_base = 0;
+    ULONG mod_len = 0;
+    bool hit = tt::with_module_by_addr((void *)pc, [&](tt_module *m) {
+        if (!m || m->builtin) return false;
+        mod_base = (DWORD64)m->base;
         if (m->pdata && m->npdata) {
-            if (len) *len = m->npdata * (ULONG)sizeof(RUNTIME_FUNCTION);
-            return m->pdata;
+            mod_len = m->npdata * (ULONG)sizeof(RUNTIME_FUNCTION);
+            mod_tab = m->pdata;
+            return true;
         }
+        return false;
+    });
+    if (mod_base && base) *base = mod_base;
+    if (hit) {
+        if (len) *len = mod_len;
+        return mod_tab;
     }
     if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
@@ -748,8 +762,8 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     bool match = (pc && ea == pc && ctx->Rip == pc) || (ntpc && ea == ntpc && ctx->Rip == ntpc);
     size_t ret;
     if (!match || !tt_seh_safe_read((uintptr_t)ctx->Rsp, &ret, sizeof ret)) return;
-    tt_module *m = tt_find_module_by_addr((const void *)ret);
-    if (m) snprintf(out, n, ", raised by %s+%#llx", m->name, (unsigned long long)(ret - (uintptr_t)m->base));
+    tt::module_loc loc = tt::locate_module_by_addr((const void *)ret);
+    if (loc.found) snprintf(out, n, ", raised by %s+%#llx", loc.name, (unsigned long long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
 }
 static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_rip, DWORD64 orig_rsp)
@@ -774,14 +788,14 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
         if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(ctx, rec);
     }   /* EXCEPTION_CONTINUE_EXECUTION */
-    tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
+    tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
     if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const void *fa = (const void *)(uintptr_t)rec->ExceptionInformation[1];
         tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s): %s of address %#llx\n",
-               rec->ExceptionCode, cname, rec->ExceptionAddress, m ? m->name : "?",
-               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by,
+               rec->ExceptionCode, cname, rec->ExceptionAddress, loc.found ? loc.name : "?",
+               loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by,
                rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
         if (tt_debug) {
@@ -802,8 +816,8 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
             if (nsp > 0) {
                 char sl[512]; int slen = snprintf(sl, sizeof sl, "  [rsp]:");
                 for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
-                    tt_module *sm = tt_find_module_by_addr((void *)spw[i]);
-                    if (sm) slen += snprintf(sl + slen, sizeof sl - slen, " %s+%#lx", sm->name, (unsigned long)(spw[i] - (uintptr_t)sm->base));
+                    tt::module_loc sm = tt::locate_module_by_addr((void *)spw[i]);
+                    if (sm.found) slen += snprintf(sl + slen, sizeof sl - slen, " %s+%#lx", sm.name, (unsigned long)(spw[i] - (uintptr_t)sm.base));
                     else slen += snprintf(sl + slen, sizeof sl - slen, " %#lx", (unsigned long)spw[i]);
                 }
                 tt_log("%s\n", sl);
@@ -838,12 +852,12 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
         }
     } else if (cname) {
         tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s)\n",
-               rec->ExceptionCode, cname, rec->ExceptionAddress, m ? m->name : "?",
-               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+               rec->ExceptionCode, cname, rec->ExceptionAddress, loc.found ? loc.name : "?",
+               loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by);
     } else {
         tt_log("unhandled exception %#x at %p (%s+%#lx%s)\n",
-               rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
-               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+               rec->ExceptionCode, rec->ExceptionAddress, loc.found ? loc.name : "?",
+               loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by);
     }
     tt_seh_log_details(rec);
     tt_exit_process((int)rec->ExceptionCode);
@@ -970,10 +984,10 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     tt_nosuspend = tt_ns_blocked = 0;
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_debug) {
-        tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
+        tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
         char where[224] = "";
         char by[128]; raise_caller(rec, orig, by, sizeof by);
-        if (m) snprintf(where, sizeof where, " (%s+%#llx%s)", m->name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - m->base), by);
+        if (loc.found) snprintf(where, sizeof where, " (%s+%#llx%s)", loc.name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - loc.base), by);
         if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2)
             tt_log("dispatching exception %#x at %p%s, %s %#llx\n", rec->ExceptionCode, rec->ExceptionAddress, where,
                    rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
@@ -995,9 +1009,9 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 uintptr_t addr = (uintptr_t)orig->Rsp + (uintptr_t)i * 8;
                 size_t w = 0;
                 if (addr < (uintptr_t)orig->Rsp || !tt_seh_safe_read(addr, &w, sizeof w)) break;
-                tt_module *cm = tt_find_module_by_addr((void *)w);
-                if (!cm || cm->builtin) continue;
-                len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(w - (DWORD64)cm->base));
+                tt::module_loc cm = tt::locate_module_by_addr((void *)w);
+                if (!cm.found || cm.builtin) continue;
+                len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(w - (DWORD64)cm.base));
                 found++;
                 if (len > 440) break;
             }
@@ -1615,14 +1629,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         extern int tt_relay_ring_on;
         if (__atomic_load_n(&tt_relay_ring_on, __ATOMIC_ACQUIRE)) {   /* async-signal-safe relay dump */
             extern void tt_relay_dump(int n);
-            tt_module *m = tt_find_module_by_addr((void *)pc);
-            char loc[256];
+            tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
+            char loc_buf[256];
             size_t lp = 0;
-            lp = crash_append_str(loc, sizeof loc, lp, "__fastfail at ");
-            lp = crash_append_str(loc, sizeof loc, lp, m ? m->name : "?");
-            lp = crash_append_str(loc, sizeof loc, lp, "+0x");
-            lp = crash_append_hex(loc, sizeof loc, lp, m ? (uint64_t)((uint8_t *)pc - m->base) : 0ull);
-            crash_write_line(fd >= 0 ? fd : 2, loc, lp);
+            lp = crash_append_str(loc_buf, sizeof loc_buf, lp, "__fastfail at ");
+            lp = crash_append_str(loc_buf, sizeof loc_buf, lp, loc.found ? loc.name : "?");
+            lp = crash_append_str(loc_buf, sizeof loc_buf, lp, "+0x");
+            lp = crash_append_hex(loc_buf, sizeof loc_buf, lp, loc.found ? (uint64_t)((uint8_t *)pc - loc.base) : 0ull);
+            crash_write_line(fd >= 0 ? fd : 2, loc_buf, lp);
             tt_relay_dump(120);
         }
         _exit((int)0xC0000409);
@@ -1789,9 +1803,9 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
 {
     for (int depth = 0; depth < 24 && *len < cap - 64; depth++) {
-        tt_module *m = tt_find_module_by_addr((void *)ctx.Rip);
+        tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ctx.Rip);
         int r;
-        if (m) r = snprintf(line + *len, (size_t)(cap - *len), " %s+%#llx", m->name, (unsigned long long)(ctx.Rip - (DWORD64)m->base));
+        if (loc.found) r = snprintf(line + *len, (size_t)(cap - *len), " %s+%#llx", loc.name, (unsigned long long)(ctx.Rip - (DWORD64)loc.base));
         else r = snprintf(line + *len, (size_t)(cap - *len), " %#llx", (unsigned long long)ctx.Rip);
         if (r > 0) *len += r < cap - *len ? r : cap - *len - 1;
         DWORD64 base; bool known;
@@ -1913,13 +1927,13 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     }
     size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
     if (pc < 0x10000 && tt_seh_safe_read((uintptr_t)rsp, &ret, sizeof ret)) {
-        tt_module *m = tt_find_module_by_addr((void *)ret);
+        tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ret);
         Dl_info rdi;   /* not a Windows module: the host library and its nearest symbol */
-        if (!m && dladdr((void *)ret, &rdi) && rdi.dli_fname)
+        if (!loc.found && dladdr((void *)ret, &rdi) && rdi.dli_fname)
             tt_log("  called from %#llx (%s+%#llx, %s)\n", (unsigned long long)ret, rdi.dli_fname,
                    (unsigned long long)(ret - (size_t)rdi.dli_fbase), rdi.dli_sname ? rdi.dli_sname : "?");
         else
-            tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
+            tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, loc.found ? loc.name : "?", loc.found ? (unsigned long long)(ret - (DWORD64)loc.base) : 0ull);
     }
     char line[1024]; int len = snprintf(line, sizeof line, "  trace:");
     CONTEXT ctx; ucontext_to_context(uc, &ctx);
@@ -2049,12 +2063,12 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
 {
     (void)c; (void)f;
     void *ret = __builtin_return_address(0);   /* where it was raised: the caller names the failing check */
-    tt_module *m = tt_find_module_by_addr(ret);
+    tt::module_loc loc = tt::locate_module_by_addr(ret);
     EXCEPTION_RECORD rc = {};
     bool have_r = r && tt_seh_safe_read((uintptr_t)r, &rc, sizeof rc);
     if (have_r && rc.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) rc.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS;
-    tt_log("RaiseFailFastException(%#x) from %s+%#llx, parameters %#llx %#llx %#llx\n", have_r ? rc.ExceptionCode : 0, m ? m->name : "?",
-           m ? (unsigned long long)((uint8_t *)ret - m->base) : 0ull, have_r && rc.NumberParameters > 0 ? (unsigned long long)rc.ExceptionInformation[0] : 0ull,
+    tt_log("RaiseFailFastException(%#x) from %s+%#llx, parameters %#llx %#llx %#llx\n", have_r ? rc.ExceptionCode : 0, loc.found ? loc.name : "?",
+           loc.found ? (unsigned long long)((uint8_t *)ret - loc.base) : 0ull, have_r && rc.NumberParameters > 0 ? (unsigned long long)rc.ExceptionInformation[0] : 0ull,
            have_r && rc.NumberParameters > 1 ? (unsigned long long)rc.ExceptionInformation[1] : 0ull,
            have_r && rc.NumberParameters > 2 ? (unsigned long long)rc.ExceptionInformation[2] : 0ull);   /* WIL: fast-fail code, HRESULT, line */
     if (have_r) tt_seh_log_details(&rc);
@@ -2065,9 +2079,9 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
         for (int i = 0; i < 256 && found < 12 && len < 440 && (uintptr_t)(sp + i + 1) <= top; i++) {
             size_t w = 0;
             if (!tt_seh_safe_read((uintptr_t)(sp + i), &w, sizeof w)) break;
-            tt_module *cm = tt_find_module_by_addr((void *)w);
-            if (!cm || cm->builtin) continue;
-            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(w - (uintptr_t)cm->base));
+            tt::module_loc cm = tt::locate_module_by_addr((void *)w);
+            if (!cm.found || cm.builtin) continue;
+            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(w - (uintptr_t)cm.base));
             found++;
         }
         if (found) tt_log("  stack:%s\n", line);
@@ -2113,7 +2127,7 @@ extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, voi
     for (ULONG i = 0; i < count; i++) {
         DWORD64 pc = ctx->Rip;
         DWORD64 old_rsp = ctx->Rsp;
-        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) break;
         if (i >= skip) {
             NTSTATUS pst = 0;
             void *addr = (void *)pc;

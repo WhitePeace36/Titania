@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "fingerprint.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -277,19 +278,31 @@ static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, 
 }
 static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
 {
-    if (!tt_find_module_by_addr(m)) return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
+    if (!tt::with_module_by_addr(m, [](tt_module *mod) { return mod != nullptr; }))
+        return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
     api<BOOL (WINAPI *)(HMODULE)>("kernel32", "DisableThreadLibraryCalls")(m);
     return 0;
 }
 static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
 {
     if (!out) return (LONG)0xC000000D;
-    tt_module *mod = m ? tt_find_module_by_addr(m) : tt_main_module;
-    if (!mod || !mod->win_path) return (LONG)0xC0000135;
-    size_t n = tt_wcslen(mod->win_path) * 2;
+    std::u16string path;
+    bool found = false;
+    if (m) {
+        found = tt::with_module_by_addr(m, [&](tt_module *mod) {
+            if (!mod || !mod->win_path) return false;
+            path.assign((const char16_t *)mod->win_path);
+            return true;
+        });
+    } else if (tt_main_module && tt_main_module->win_path) {
+        path.assign((const char16_t *)tt_main_module->win_path);
+        found = true;
+    }
+    if (!found) return (LONG)0xC0000135;
+    size_t n = path.size() * 2;
     out->Length = (USHORT)n;
     if (out->MaximumLength < n + 2 || !out->Buffer) return (LONG)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
-    memcpy(out->Buffer, mod->win_path, n + 2);
+    memcpy(out->Buffer, path.c_str(), n + 2);
     return 0;
 }
 /* ---- DbgPrint: debug output, as ntdll's vDbgPrintExWithPrefixInternal does it ----
@@ -1043,7 +1056,7 @@ static WINAPI void tt_FatalAppExitW(UINT action, const WCHAR *msg)
     char *u = tt_w2u(msg ? msg : (const WCHAR *)u"", -1);
     fprintf(stderr, "FatalAppExit: %s\n", u ? u : "");
     free(u);
-    if (tt_find_module_by_name("user32.dll")) {
+    if (tt::with_module_by_name("user32.dll", [](tt_module *m) { return m != nullptr; })) {
         typedef int (WINAPI *mb_t)(HWND, const WCHAR *, const WCHAR *, UINT);
         if (mb_t mb = api<mb_t>("user32", "MessageBoxW")) mb(nullptr, msg ? msg : (const WCHAR *)u"", nullptr, 0x1000 /* MB_SYSTEMMODAL */);
     }

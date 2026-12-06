@@ -41,7 +41,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         /* a full path: that file, by its real path, never another file of the same name (review 138 L) */
         if (!strchr(name, '\\') && !strchr(name, '/')) {
-            tt_module *loaded = tt_find_module_by_name(name);
+            tt_module *loaded = tt::find_module_by_name_locked(name);
             if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
         }
     }
@@ -235,7 +235,7 @@ static void unload_module(tt_module *m)
     const IMAGE_DATA_DIRECTORY *id = pe_dir(c.base, DIR_IMPORT);
     if (id->Size && c.imports_bound)   /* only what resolve_imports took a reference on */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-            tt_module *dep = tt_find_module_by_name(import_dll_name(&c, (const char *)rva(&c, d->Name)));
+            tt_module *dep = tt::find_module_by_name_locked(import_dll_name(&c, (const char *)rva(&c, d->Name)));
             if (dep && dep != m) release_module(dep);
         }
     for (int i = 0; i < c.nfwd_deps; i++) release_module(c.fwd_deps[i]);
@@ -258,7 +258,7 @@ void tt_loader::release_module(tt_module *m)
 BOOL tt_free_library(HMODULE h)
 {
     pthread_mutex_lock(&tt_loader_lock);
-    tt_module *m = tt_find_module_by_addr(h);
+    tt_module *m = tt::find_module_by_addr_locked(h);
     if (!m || m->base != (uint8_t *)h) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
     release_module(m);
     pthread_mutex_unlock(&tt_loader_lock);
@@ -351,7 +351,7 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     pthread_mutex_lock(&tt_loader_lock);
     HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
                                                : u8_GetModuleHandle(u8);
-    tt_module *m = h ? tt_find_module_by_addr(h) : NULL;
+    tt_module *m = h ? tt::find_module_by_addr_locked(h) : NULL;
     if (m && m->base == (uint8_t *)h) {
         if (flags & 1 /* PIN */) m->pinned = true;
         else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++;
@@ -405,35 +405,62 @@ static inline bool gpa_streq(const char *a, const char *b)   /* inline: strcmp w
 }
 static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 {
-    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    /* Builtins and tt_main_module are never unloaded, so they stay lock-free on this path.
+     * Native PE DLLs can unload concurrently via FreeLibrary: pin them under tt_loader_lock
+     * for the export lookup so neither tt_module nor its PE image mapping can be freed mid-walk. */
+    tt_module *perm = nullptr;
+    bool found = false;
+    if (!h) {
+        perm = tt_main_module;
+        found = perm != nullptr;
+    } else {
+        tt::with_module_by_addr(h, [&](tt_module *m) {
+            if (!m) return;
+            found = true;
+            if (m->builtin || m == tt_main_module) perm = m;
+        });
+    }
+    if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     bool by_name = (uintptr_t)name >> 16;
-    unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
-    void *p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
-    if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
-    if (m->builtin && (HMODULE)m->base == h) {
-        gpa_last = m;
-        pthread_mutex_lock(&gpa_lock);
-        builtin_exports *x = (builtin_exports *)m->exports;
-        if (!x) { x = (builtin_exports *)calloc(1, sizeof *x); __atomic_store_n(&m->exports, (void *)x, __ATOMIC_RELEASE); }
-        if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
-        else if (x->nnames < GPA_NAMES * 3 / 4) {
-            uint32_t hh = gpa_hash(name);
-            unsigned i = hh;
-            while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, name)) break; i++; }
-            if (!x->names[i & (GPA_NAMES - 1)]) {
-                size_t l = strlen(name);
-                gpa_name *e = (gpa_name *)malloc(sizeof *e + l);
-                e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, name, l + 1);
-                __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
-                x->nnames++;
+    void *p = NULL;
+    char mod_name[64] = "";
+    if (perm) {
+        memcpy(mod_name, perm->name, sizeof mod_name);
+        unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
+        p = by_name ? tt_get_proc_address(perm, name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
+        if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
+        if (perm->builtin && (HMODULE)perm->base == h) {
+            gpa_last = perm;
+            pthread_mutex_lock(&gpa_lock);
+            builtin_exports *x = (builtin_exports *)perm->exports;
+            if (!x) { x = (builtin_exports *)calloc(1, sizeof *x); __atomic_store_n(&perm->exports, (void *)x, __ATOMIC_RELEASE); }
+            if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
+            else if (x->nnames < GPA_NAMES * 3 / 4) {
+                uint32_t hh = gpa_hash(name);
+                unsigned i = hh;
+                while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, name)) break; i++; }
+                if (!x->names[i & (GPA_NAMES - 1)]) {
+                    size_t l = strlen(name);
+                    gpa_name *e = (gpa_name *)malloc(sizeof *e + l);
+                    e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, name, l + 1);
+                    __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
+                    x->nnames++;
+                }
             }
+            pthread_mutex_unlock(&gpa_lock);
         }
-        pthread_mutex_unlock(&gpa_lock);
+    } else {
+        tt::ScopedLock l(tt_loader_lock);
+        tt_module *m = tt::find_module_by_addr_locked(h);
+        if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        memcpy(mod_name, m->name, sizeof mod_name);
+        unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
+        p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
+        if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
     }
     if (!p) {
-        if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, name);
-        else TT_TRACE("GetProcAddress(%s, #%u) -> NULL\n", m->name, (unsigned)(uintptr_t)name);
+        if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", mod_name, name);
+        else TT_TRACE("GetProcAddress(%s, #%u) -> NULL\n", mod_name, (unsigned)(uintptr_t)name);
         tt_set_last_error(ERROR_PROC_NOT_FOUND);
     }
     return p;
@@ -502,13 +529,13 @@ static bool wine_caller_module(tt_module *c)
  * (FreeLibrary on another thread frees the module once it ends; wine_caller_module reads strings and getenv, and once realpath + malloc; no loader re-entry) */
 static int wine_module_answer(const void *a, bool *main_exe)
 {
-    tt::ModListRead rd;
-    tt_module *c = tt_find_module_by_addr(a);
-    if (!c) return 0;
-    if (main_exe) *main_exe = c == tt_main_module;
-    signed char w = __atomic_load_n(&c->wine_names, __ATOMIC_RELAXED);
-    if (!w) { w = wine_caller_module(c) ? 1 : -1; __atomic_store_n(&c->wine_names, w, __ATOMIC_RELAXED); }
-    return w;
+    return tt::with_module_by_addr(a, [main_exe](tt_module *c) -> int {
+        if (!c) return 0;
+        if (main_exe) *main_exe = c == tt_main_module;
+        signed char w = __atomic_load_n(&c->wine_names, __ATOMIC_RELAXED);
+        if (!w) { w = wine_caller_module(c) ? 1 : -1; __atomic_store_n(&c->wine_names, w, __ATOMIC_RELAXED); }
+        return w;
+    });
 }
 static bool wine_name_process_allowed(void)
 {
@@ -553,11 +580,9 @@ static inline bool wine_name(const char *n)   /* inline: no SysV call on the hot
 bool tt_is_wine_name(const char *n) { return (uintptr_t)n >> 16 && wine_name(n); }
 static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only the builtins have them */
 {
-    {
-        tt::ModListRead rd;
-        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-        if (!m || !m->builtin) return false;
-    }
+    bool is_builtin = h ? tt::with_module_by_addr(h, [](tt_module *m) { return m && m->builtin; })
+                        : (tt_main_module && tt_main_module->builtin);
+    if (!is_builtin) return false;
     return ctx ? !wine_name_allowed_stack(ctx) : !tt_wine_name_allowed(caller);
 }
 static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
@@ -672,14 +697,14 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
      * the caller's buffer is written outside it (a fault there raises an exception) */
     WCHAR *path = NULL;
-    {
-        tt::ModListRead rd;
-        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-        if (m) {
+    auto copy_win_path = [&](tt_module *m) {
+        if (m && m->win_path) {
             size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
             if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
         }
-    }
+    };
+    if (h) tt::with_module_by_addr(h, copy_win_path);
+    else copy_win_path(tt_main_module);
     if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
@@ -760,9 +785,9 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 }
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 {
-    tt::ModListRead rd;
-    tt_module *m = tt_find_module_by_addr(h);
-    if (m) m->no_thread_calls = true;
+    tt::with_module_by_addr(h, [](tt_module *m) {
+        if (m) __atomic_store_n(&m->no_thread_calls, true, __ATOMIC_RELAXED);
+    });
     return TRUE;
 }
 
@@ -874,10 +899,16 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
         }
         return b;
     }
-    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-    if (!m) return NULL;
-    if (size) *size = m->size;
-    return m->base;
+    if (!h) {
+        if (!tt_main_module) return NULL;
+        if (size) *size = tt_main_module->size;
+        return tt_main_module->base;
+    }
+    return tt::with_module_by_addr(h, [size](tt_module *m) -> uint8_t * {
+        if (!m) return NULL;
+        if (size) *size = m->size;
+        return m->base;
+    });
 }
 static bool res_root_at(uint8_t *base, size_t size, res_ctx *c);
 static bool res_root(HMODULE h, res_ctx *c)
@@ -992,12 +1023,12 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
 {
     NTSTATUS st = ldr_find(h, info, level, false, entry);
     if (st && tt_debug) {
-        tt_module *m = h && !((uintptr_t)h & 3) ? tt_find_module_by_addr(h) : nullptr;
+        tt::module_loc loc = h && !((uintptr_t)h & 3) ? tt::locate_module_by_addr(h) : tt::module_loc{};
         ULONG_PTR t = (level >= 1 && info && tt_mem_readable(info, sizeof(ULONG_PTR))) ? info->Type : 0;
         ULONG_PTR nm = (level >= 2 && info && tt_mem_readable(info, 2 * sizeof(ULONG_PTR))) ? info->Name : 0;
         ULONG lg = (level >= 3 && info && tt_mem_readable(info, sizeof(LDR_RESOURCE_INFO_))) ? info->Language : 0;
         TT_TRACE("LdrFindResource_U(%p [%s], type=%#lx name=%#lx lang=%#x level=%u) -> %#x\n",
-                 h, m ? m->name : "?", (unsigned long)t, (unsigned long)nm, (unsigned)lg, (unsigned)level, (unsigned)st);
+                 h, loc.found ? loc.name : "?", (unsigned long)t, (unsigned long)nm, (unsigned)lg, (unsigned)level, (unsigned)st);
     }
     return st;
 }

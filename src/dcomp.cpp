@@ -28,6 +28,7 @@
  * Hwnd, Scroll; IDCompositionDevice4 and later are not offered (Chromium checks them and goes without).
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "com.h"
 #include "user.h"
 #include "xwindow.h"
@@ -668,8 +669,11 @@ void install_factory_hook(void)
     void *f = NULL;
     if (!create || ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) < 0 || !f) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
     void **vt = *(void ***)f;
-    tt_module *dm = tt_find_module_by_addr(create);
-    if (dm && tt_find_module_by_addr(vt) == dm && tt_find_module_by_addr(vt[FAC_CreateSwapChainForComposition]) == dm) {
+    void *fn = vt[FAC_CreateSwapChainForComposition];
+    bool own_factory = tt::with_module_by_addr(create, [vt, fn](tt_module *dm) {
+        return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
+    });
+    if (own_factory) {
         DWORD old = 0;
         auto prot = k32<BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *)>("VirtualProtect");
         if (prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {

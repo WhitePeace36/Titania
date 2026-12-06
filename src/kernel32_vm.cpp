@@ -1,5 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "module_lookup.h"
 #include <sys/uio.h>
 
 /* ------------------------------------------------------------------ virtual memory */
@@ -1783,11 +1784,7 @@ static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_
     /* Under TITANIA_RELAY=1 the .data slot holds a relay trampoline (outside every PE module):
      * only call tt_builtin_thunk_target when target is outside all PE modules so it only
      * runs metadata-only relay_lookup without dereferencing guest memory. */
-    bool target_in_mod = false;
-    {
-        tt::ModListRead rd;
-        target_in_mod = tt_find_module_by_addr(target) != nullptr;
-    }
+    bool target_in_mod = tt::with_module_by_addr(target, [](tt_module *m) { return m != nullptr; });
     if (!target_in_mod) {
         const void *real = tt_builtin_thunk_target(target);
         if (real != target && tt_code_is_titania(real)) return true;
@@ -1802,14 +1799,14 @@ void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *ca
     /* Direct titania ELF / TITANIA_RELAY trampoline probes (outside every module image). */
     tt_trace_builtin_probe(api, addr, caller);
     /* In-image builtin PE .text thunks (universal compact builtin EATs, e.g. gdi32.dll+0x...). */
-    bool in_builtin = false;
     uintptr_t mod_base = 0;
     size_t mod_size = 0;
-    {
-        tt::ModListRead rd;
-        tt_module *m = tt_find_module_by_addr(addr);
-        if (m && m->builtin) { in_builtin = true; mod_base = (uintptr_t)m->base; mod_size = m->size; }
-    }
+    bool in_builtin = tt::with_module_by_addr(addr, [&](tt_module *m) {
+        if (!m || !m->builtin) return false;
+        mod_base = (uintptr_t)m->base;
+        mod_size = m->size;
+        return true;
+    });
     if (in_builtin && is_builtin_pe_thunk_safe(addr, mod_base, mod_size)) {
         static int thunk_n;
         if (__atomic_fetch_add(&thunk_n, 1, __ATOMIC_RELAXED) < 50) {

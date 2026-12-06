@@ -7,6 +7,7 @@
  * Written from Windows' documented and observed behaviour (tests/rtl.c has the cases).
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "com.h"
 #include "nls.h"
 #include <string>
@@ -551,8 +552,8 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *
         extern bool tt_is_wine_name(const char *n);
         extern bool tt_wine_name_allowed(const void *caller);
         if (tt_is_wine_name(n.c_str()) && !tt_wine_name_allowed(__builtin_return_address(0))) {
-            tt_module *tm = tt_find_module_by_addr(m);
-            if (tm && tm->builtin) return ST_PROCEDURE_NOT_FOUND;
+            if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; }))
+                return ST_PROCEDURE_NOT_FOUND;
         }
         *out = gpa(m, n.c_str());
         return *out ? ST_SUCCESS : ST_PROCEDURE_NOT_FOUND;
