@@ -7,6 +7,7 @@
  * token, and WsAsyncExecute.
  */
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <webservices.h>
 #ifndef WS_E_INVALID_FORMAT
@@ -18,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 
@@ -99,8 +101,10 @@ typedef void    (WINAPI *PFN_WsFreeMetadata)(void *);
 typedef HRESULT (WINAPI *PFN_WsGetPolicyAlternativeCount)(void *, ULONG *, WS_ERROR *);
 typedef HRESULT (WINAPI *PFN_WsMatchPolicyAlternative)(void *, ULONG, void *, BOOL, WS_HEAP *, WS_ERROR *);
 typedef HRESULT (WINAPI *PFN_WsCreateXmlSecurityToken)(WS_XML_BUFFER *, void *, const void *, ULONG, void **, WS_ERROR *);
-typedef HRESULT (WINAPI *PFN_WsGetSecurityTokenProperty)(void *, ULONG, void *, ULONG, WS_ERROR *);
+typedef HRESULT (WINAPI *PFN_WsGetSecurityTokenProperty)(void *, ULONG, void *, ULONG, WS_HEAP *, WS_ERROR *);
 typedef void    (WINAPI *PFN_WsFreeSecurityToken)(void *);
+typedef HRESULT (WINAPI *PFN_WsReadEndpointAddressExtension)(WS_XML_READER *, WS_ENDPOINT_ADDRESS *, ULONG, WS_READ_OPTION, WS_HEAP *, void *, ULONG, WS_ERROR *);
+typedef HRESULT (WINAPI *PFN_WsCreateServiceProxyFromTemplate)(WS_CHANNEL_TYPE, const WS_PROXY_PROPERTY *, ULONG, ULONG, void *, ULONG, const void *, ULONG, WS_SERVICE_PROXY **, WS_ERROR *);
 typedef struct _TEST_ASYNC_OP TEST_ASYNC_OP;
 typedef HRESULT (WINAPI *PFN_TEST_ASYNC_FN)(HRESULT, WS_CALLBACK_MODEL, void *, TEST_ASYNC_OP *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
 struct _TEST_ASYNC_OP { PFN_TEST_ASYNC_FN function; };
@@ -655,8 +659,10 @@ static void test_metadata_security_and_async(HMODULE hMod) {
     void *tok = NULL;
     CHECK(pCreateTok(tbuf, NULL, NULL, 0, &tok, NULL) == S_OK && tok != NULL, "WsCreateXmlSecurityToken");
     WS_XML_BUFFER *outBuf = NULL;
-    CHECK(pGetTokProp(tok, 4 /* WS_SECURITY_TOKEN_PROPERTY_SERIALIZED_XML */, &outBuf, sizeof(outBuf), NULL) == S_OK && outBuf != NULL,
+    CHECK(pGetTokProp(tok, 4 /* WS_SECURITY_TOKEN_PROPERTY_SERIALIZED_XML */, &outBuf, sizeof(outBuf), heap, NULL) == S_OK && outBuf != NULL,
           "WsGetSecurityTokenProperty serializedXml");
+    CHECK(pGetTokProp(tok, 4, &outBuf, sizeof(outBuf), (WS_HEAP *)(uintptr_t)0x1234, NULL) == E_INVALIDARG,
+          "WsGetSecurityTokenProperty invalid heap should fail");
     pFreeTok(tok);
     WsFreeHeap(heap);
 
@@ -666,6 +672,289 @@ static void test_metadata_security_and_async(HMODULE hMod) {
     int counter = 0;
     CHECK(pAsyncExec(&st, async_step1, WS_SHORT_CALLBACK, &counter, NULL, NULL) == S_OK && counter == 11,
           "WsAsyncExecute counter mismatch: %d", counter);
+}
+
+typedef struct {
+    SOCKET listenSock;
+    HANDLE readyEvent;
+    const char *rawResp;
+} BadHttpServerCtx;
+
+static DWORD WINAPI bad_http_server_thread(LPVOID param) {
+    BadHttpServerCtx *ctx = (BadHttpServerCtx *)param;
+    SetEvent(ctx->readyEvent);
+    SOCKET c = accept(ctx->listenSock, NULL, NULL);
+    if (c != INVALID_SOCKET) {
+        char reqBuf[2048];
+        recv(c, reqBuf, sizeof(reqBuf), 0);
+        send(c, ctx->rawResp, (int)strlen(ctx->rawResp), 0);
+        Sleep(50);
+        closesocket(c);
+    }
+    return 0;
+}
+
+static HRESULT run_bad_http_case(const char *rawResp) {
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return E_FAIL;
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(ls, 4) != 0) {
+        closesocket(ls);
+        return E_FAIL;
+    }
+    int alen = sizeof(addr);
+    getsockname(ls, (struct sockaddr *)&addr, &alen);
+    USHORT port = ntohs(addr.sin_port);
+
+    BadHttpServerCtx ctx = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), rawResp };
+    HANDLE th = CreateThread(NULL, 0, bad_http_server_thread, &ctx, 0, NULL);
+    WaitForSingleObject(ctx.readyEvent, 5000);
+
+    WCHAR urlBuf[128];
+    swprintf(urlBuf, 128, L"http://127.0.0.1:%u/bad", (unsigned)port);
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(urlBuf), urlBuf }, NULL, NULL, NULL };
+
+    WS_CHANNEL *ch = NULL;
+    ULONG maxMsg = 4096;
+    WS_CHANNEL_PROPERTY cprop = { WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE, &maxMsg, sizeof(maxMsg) };
+    WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &cprop, 1, NULL, &ch, NULL);
+    WsOpenChannel(ch, &ep, NULL, NULL);
+    WS_MESSAGE *reqM = NULL, *repM = NULL;
+    WsCreateMessageForChannel(ch, NULL, 0, &reqM, NULL);
+    WsCreateMessageForChannel(ch, NULL, 0, &repM, NULL);
+    WS_XML_STRING act = WS_XML_STRING_VALUE("urn:bad");
+    WS_XML_STRING loc = WS_XML_STRING_VALUE("Val");
+    WS_XML_STRING ns = WS_XML_STRING_VALUE("urn:test");
+    WS_ELEMENT_DESCRIPTION bd = { &loc, &ns, WS_INT32_TYPE, NULL };
+    WS_MESSAGE_DESCRIPTION md = { &act, &bd };
+    int inV = 1, outV = 0;
+    HRESULT hr = WsRequestReply(ch, reqM, &md, WS_WRITE_REQUIRED_VALUE, &inV, sizeof(inV),
+                                repM, &md, WS_READ_REQUIRED_VALUE, NULL, &outV, sizeof(outV), NULL, NULL);
+    WsFreeMessage(repM);
+    WsFreeMessage(reqM);
+    WsCloseChannel(ch, NULL, NULL);
+    WsFreeChannel(ch);
+
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th);
+    CloseHandle(ctx.readyEvent);
+    closesocket(ls);
+    return hr;
+}
+
+static void test_round2_regressions(HMODULE hMod) {
+    /* H4: Zero-size WsAlloc loop must not exhaust RAM or violate quota */
+    WS_HEAP *smallHeap = NULL;
+    CHECK(WsCreateHeap(64, 0, NULL, 0, &smallHeap, NULL) == S_OK, "WsCreateHeap(64)");
+    for (int i = 0; i < 5000; ++i) {
+        void *z = NULL;
+        HRESULT hr = WsAlloc(smallHeap, 0, &z, NULL);
+        if (hr != S_OK || z == NULL) { CHECK(0, "WsAlloc(0) iter %d failed: 0x%08lx", i, (unsigned long)hr); break; }
+    }
+    SIZE_T actSz = 999;
+    CHECK(WsGetHeapProperty(smallHeap, WS_HEAP_PROPERTY_ACTUAL_SIZE, &actSz, sizeof(actSz), NULL) == S_OK && actSz == 0,
+          "WsAlloc(0) actualSize should be 0, got %lu", (unsigned long)actSz);
+    WsFreeHeap(smallHeap);
+
+    /* L2.1: WsGetErrorString pointer stability across many WsAddErrorString calls */
+    WS_ERROR *err = NULL;
+    CHECK(WsCreateError(NULL, 0, &err) == S_OK, "WsCreateError");
+    WCHAR firstMsg[] = L"First stable error string";
+    WS_STRING s0 = { (ULONG)wcslen(firstMsg), firstMsg };
+    CHECK(WsAddErrorString(err, &s0) == S_OK, "WsAddErrorString(0)");
+    WS_STRING out0 = {0};
+    CHECK(WsGetErrorString(err, 0, &out0) == S_OK && out0.chars != NULL, "WsGetErrorString(0)");
+    for (int i = 1; i <= 64; ++i) {
+        WCHAR buf[32];
+        swprintf(buf, 32, L"Err %d", i);
+        WS_STRING si = { (ULONG)wcslen(buf), buf };
+        WsAddErrorString(err, &si);
+    }
+    CHECK(out0.length == s0.length && wcsncmp(out0.chars, firstMsg, out0.length) == 0,
+          "WsGetErrorString pointer invalidated after subsequent adds");
+
+    /* H1: Cyclic WS_FAULT_CODE rejected cleanly without stack overflow */
+    WS_FAULT_CODE cycCode;
+    memset(&cycCode, 0, sizeof(cycCode));
+    cycCode.value.localName = (WS_XML_STRING)WS_XML_STRING_VALUE("Sender");
+    cycCode.subCode = &cycCode;
+    WS_FAULT cycFault;
+    memset(&cycFault, 0, sizeof(cycFault));
+    cycFault.code = &cycCode;
+    CHECK(WsSetFaultErrorProperty(err, WS_FAULT_ERROR_PROPERTY_FAULT, &cycFault, sizeof(cycFault)) == WS_E_QUOTA_EXCEEDED,
+          "cyclic WS_FAULT_CODE should return WS_E_QUOTA_EXCEEDED");
+    WsFreeError(err);
+
+    /* M1: WsCombineUrl with empty {0, NULL} referenceUrl */
+    WS_HEAP *heap = NULL;
+    CHECK(WsCreateHeap(65536, 0, NULL, 0, &heap, NULL) == S_OK, "WsCreateHeap");
+    WCHAR baseS[] = L"http://example.com/a/b";
+    WS_STRING baseWs = { (ULONG)wcslen(baseS), baseS };
+    WS_STRING emptyRef = { 0, NULL };
+    WS_STRING combRes = { 0, NULL };
+    CHECK(WsCombineUrl(&baseWs, &emptyRef, 0, heap, &combRes, NULL) == S_OK && combRes.length > 0,
+          "WsCombineUrl empty NULL ref failed");
+
+    /* C3.12: Forged WS_XML_NODE_POSITION rejected by WsRemoveNode / WsSetReaderPosition / WsSetWriterPosition */
+    WS_XML_BUFFER *xbuf = NULL;
+    CHECK(WsCreateXmlBuffer(heap, NULL, 0, &xbuf, NULL) == S_OK, "WsCreateXmlBuffer");
+    WS_XML_NODE_POSITION forgedPos = { xbuf, (void *)(uintptr_t)0x1234 };
+    CHECK(WsRemoveNode(&forgedPos, NULL) == WS_E_INVALID_OPERATION, "forged WsRemoveNode must fail");
+    WS_XML_READER *r = NULL;
+    WS_XML_WRITER *w = NULL;
+    WsCreateReader(NULL, 0, &r, NULL);
+    WsCreateWriter(NULL, 0, &w, NULL);
+    WsSetInputToBuffer(r, xbuf, NULL, 0, NULL);
+    WsSetOutputToBuffer(w, xbuf, NULL, 0, NULL);
+    CHECK(WsSetReaderPosition(r, &forgedPos, NULL) == WS_E_INVALID_OPERATION, "forged WsSetReaderPosition must fail");
+    CHECK(WsSetWriterPosition(w, &forgedPos, NULL) == WS_E_INVALID_OPERATION, "forged WsSetWriterPosition must fail");
+
+    /* C3.3: Invalid inner pointer in WS_XML_UTF8_TEXT rejected by WsWriteText */
+    WS_XML_UTF8_TEXT badTxt;
+    badTxt.text.textType = WS_XML_TEXT_TYPE_UTF8;
+    badTxt.value.length = 16;
+    badTxt.value.bytes = (BYTE *)(uintptr_t)0x1000;
+    badTxt.value.dictionary = NULL;
+    badTxt.value.id = 0;
+    CHECK(WsWriteText(w, &badTxt.text, NULL) == E_INVALIDARG, "bad WS_XML_UTF8_TEXT pointer must fail");
+
+    /* H5: Huge indent clamped + bufferMaxSize enforced */
+    ULONG hugeIndent = 0x10000000u;
+    ULONG maxBufSz = 16u;
+    WS_XML_WRITER_PROPERTY wProps[2] = {
+        { WS_XML_WRITER_PROPERTY_INDENT, &hugeIndent, sizeof(hugeIndent) },
+        { WS_XML_WRITER_PROPERTY_BUFFER_MAX_SIZE, &maxBufSz, sizeof(maxBufSz) }
+    };
+    WS_XML_WRITER_TEXT_ENCODING wEnc = { { WS_XML_WRITER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+    WS_XML_WRITER_BUFFER_OUTPUT wOut = { { WS_XML_WRITER_OUTPUT_TYPE_BUFFER } };
+    CHECK(WsSetOutput(w, &wEnc.encoding, &wOut.output, wProps, 2, NULL) == S_OK, "WsSetOutput with indent+maxBuf");
+    ULONG gotIndent = 0;
+    CHECK(WsGetWriterProperty(w, WS_XML_WRITER_PROPERTY_INDENT, &gotIndent, sizeof(gotIndent), NULL) == S_OK && gotIndent <= 64,
+          "indent should be clamped <= 64, got %lu", (unsigned long)gotIndent);
+    WS_XML_STRING elemName = WS_XML_STRING_VALUE("LongElementName");
+    WS_XML_STRING emptyNs = { 0, NULL, NULL, 0 };
+    WsWriteStartElement(w, NULL, &elemName, &emptyNs, NULL);
+    WsWriteCharsUtf8(w, (const BYTE *)"0123456789abcdef0123456789", 26, NULL);
+    WsWriteEndElement(w, NULL);
+    WS_BYTES outB = {0};
+    CHECK(WsGetWriterProperty(w, WS_XML_WRITER_PROPERTY_BYTES, &outB, sizeof(outB), NULL) == WS_E_QUOTA_EXCEEDED,
+          "writer bufferMaxSize should enforce WS_E_QUOTA_EXCEEDED");
+
+    /* M2: INT64_MIN TimeSpan formatting without UB + overflow binary 0xAE TimeSpan rejected */
+    ULONG bigBufSz = 65536u;
+    WS_XML_WRITER_PROPERTY resetProp = { WS_XML_WRITER_PROPERTY_BUFFER_MAX_SIZE, &bigBufSz, sizeof(bigBufSz) };
+    ULONG zeroIndent = 0;
+    WS_XML_WRITER_PROPERTY resetProps[2] = {
+        resetProp,
+        { WS_XML_WRITER_PROPERTY_INDENT, &zeroIndent, sizeof(zeroIndent) }
+    };
+    CHECK(WsSetOutput(w, &wEnc.encoding, &wOut.output, resetProps, 2, NULL) == S_OK, "WsSetOutput reset");
+    WS_XML_STRING tsElem = WS_XML_STRING_VALUE("TS");
+    struct { int64_t ns; } minTs = { INT64_MIN };
+    WsWriteStartElement(w, NULL, &tsElem, &emptyNs, NULL);
+    CHECK(WsWriteValue(w, WS_TIMESPAN_VALUE_TYPE, &minTs, sizeof(minTs), NULL) == S_OK, "WsWriteValue INT64_MIN TimeSpan");
+    WsWriteEndElement(w, NULL);
+    CHECK(WsGetWriterProperty(w, WS_XML_WRITER_PROPERTY_BYTES, &outB, sizeof(outB), NULL) == S_OK && outB.length > 0,
+          "serialize INT64_MIN TimeSpan");
+
+    /* Craft binary XML <TS> with 0xAF (TimeSpan + EndElement) and INT64_MAX ticks (overflows *100) */
+    BYTE badBinTs[14];
+    badBinTs[0] = 0x40; badBinTs[1] = 2; badBinTs[2] = 'T'; badBinTs[3] = 'S';
+    badBinTs[4] = 0xAF;
+    int64_t badTicks = INT64_MAX;
+    memcpy(badBinTs + 5, &badTicks, 8);
+    WS_XML_READER_BINARY_ENCODING bEnc = { { WS_XML_READER_ENCODING_TYPE_BINARY }, NULL, NULL };
+    WS_XML_READER_BUFFER_INPUT bIn = { { WS_XML_READER_INPUT_TYPE_BUFFER }, badBinTs, 13 };
+    CHECK(WsSetInput(r, &bEnc.encoding, &bIn.input, NULL, 0, NULL) == WS_E_INVALID_FORMAT,
+          "overflow binary TimeSpan 0xAE should fail with WS_E_INVALID_FORMAT");
+
+    /* M3.2: MTOM message with Content-ID: <root@test> header and binary part containing '>' */
+    const char mtomDoc[] =
+        "--uuid:test-boundary\r\n"
+        "Content-ID: <root@test>\r\n"
+        "Content-Type: application/xop+xml;charset=utf-8\r\n"
+        "\r\n"
+        "<Ping>ok</Ping>\r\n"
+        "--uuid:test-boundary\r\n"
+        "Content-ID: <bin@test>\r\n\r\n"
+        ">>>binary-payload>>>\r\n"
+        "--uuid:test-boundary--\r\n";
+    struct {
+        WS_XML_READER_ENCODING encoding;
+        WS_XML_READER_ENCODING *textEncoding;
+        BOOL readMimeHeader;
+        WS_STRING startInfo;
+        WS_STRING boundary;
+        WS_STRING startUri;
+    } mEnc;
+    memset(&mEnc, 0, sizeof(mEnc));
+    mEnc.encoding.encodingType = WS_XML_READER_ENCODING_TYPE_MTOM;
+    WS_XML_READER_BUFFER_INPUT mIn = { { WS_XML_READER_INPUT_TYPE_BUFFER }, (void *)mtomDoc, (ULONG)(sizeof(mtomDoc) - 1) };
+    CHECK(WsSetInput(r, &mEnc.encoding, &mIn.input, NULL, 0, NULL) == S_OK, "MTOM WsSetInput failed");
+    WS_XML_STRING pingName = WS_XML_STRING_VALUE("Ping");
+    CHECK(WsReadToStartElement(r, &pingName, &emptyNs, NULL, NULL) == S_OK, "MTOM root <Ping> not found");
+
+    /* M3.1: EndpointAddress extension round-trip (verifies extensions are attached to bof, not eof) */
+    const char epXml[] =
+        "<EPR xmlns:a=\"http://www.w3.org/2005/08/addressing\">"
+        "<a:Address>http://example.com/svc</a:Address>"
+        "<Metadata><a:EndpointReference><a:Address>http://example.com/mex</a:Address></a:EndpointReference></Metadata>"
+        "</EPR>";
+    WS_XML_READER_TEXT_ENCODING rEnc = { { WS_XML_READER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+    WS_XML_READER_BUFFER_INPUT epIn = { { WS_XML_READER_INPUT_TYPE_BUFFER }, (void *)epXml, (ULONG)(sizeof(epXml) - 1) };
+    CHECK(WsSetInput(r, &rEnc.encoding, &epIn.input, NULL, 0, NULL) == S_OK, "EPR WsSetInput");
+    WS_ENDPOINT_ADDRESS parsedEp;
+    memset(&parsedEp, 0, sizeof(parsedEp));
+    CHECK(WsReadType(r, WS_ELEMENT_TYPE_MAPPING, WS_ENDPOINT_ADDRESS_TYPE, NULL,
+                     WS_READ_REQUIRED_VALUE, heap, &parsedEp, sizeof(parsedEp), NULL) == S_OK &&
+          parsedEp.extensions != NULL, "read EndpointAddress with extension failed");
+    PFN_WsReadEndpointAddressExtension pReadExt =
+        (PFN_WsReadEndpointAddressExtension)GetProcAddress(hMod, "WsReadEndpointAddressExtension");
+    WS_ENDPOINT_ADDRESS *mexAddr = NULL;
+    CHECK(pReadExt(NULL, &parsedEp, 1 /* WS_ENDPOINT_ADDRESS_EXTENSION_METADATA_ADDRESS */,
+                   WS_READ_REQUIRED_POINTER, heap, &mexAddr, sizeof(mexAddr), NULL) == S_OK &&
+          mexAddr != NULL && mexAddr->url.length > 0 && wcsstr(mexAddr->url.chars, L"/mex") != NULL,
+          "WsReadEndpointAddressExtension failed to retrieve /mex extension");
+
+    /* M3.3 + C3.10: Bogus reader/writer handles rejected even with WS_ENVELOPE_VERSION_NONE, and invalid headers in WsAddressMessage */
+    WS_MESSAGE *noneMsg = NULL;
+    CHECK(WsCreateMessage(WS_ENVELOPE_VERSION_NONE, WS_ADDRESSING_VERSION_TRANSPORT, NULL, 0, &noneMsg, NULL) == S_OK, "WsCreateMessage NONE");
+    CHECK(WsReadEnvelopeStart(noneMsg, (WS_XML_READER *)(uintptr_t)0x1000, NULL, NULL, NULL) == E_INVALIDARG,
+          "WsReadEnvelopeStart bogus reader must fail");
+    WsInitializeMessage(noneMsg, WS_BLANK_MESSAGE, NULL, NULL);
+    CHECK(WsWriteEnvelopeStart(noneMsg, (WS_XML_WRITER *)(uintptr_t)0x1000, NULL, NULL, NULL) == E_INVALIDARG,
+          "WsWriteEnvelopeStart bogus writer must fail");
+    WS_ENDPOINT_ADDRESS badHdrEp = { { (ULONG)wcslen(baseS), baseS }, (WS_XML_BUFFER *)(uintptr_t)0x1000, NULL, NULL };
+    CHECK(WsAddressMessage(noneMsg, &badHdrEp, NULL) == E_INVALIDARG, "WsAddressMessage bogus headers must fail");
+    WsFreeMessage(noneMsg);
+
+    /* L2.4: Invalid templateType rejected by WsCreateServiceProxyFromTemplate */
+    PFN_WsCreateServiceProxyFromTemplate pCreateProxyTmpl =
+        (PFN_WsCreateServiceProxyFromTemplate)GetProcAddress(hMod, "WsCreateServiceProxyFromTemplate");
+    WS_SERVICE_PROXY *badProxy = NULL;
+    CHECK(pCreateProxyTmpl(WS_CHANNEL_TYPE_REQUEST, NULL, 0, 999, NULL, 0, NULL, 0, &badProxy, NULL) == E_INVALIDARG,
+          "WsCreateServiceProxyFromTemplate invalid templateType must fail");
+
+    /* C2: Malicious HTTP Content-Length (64-bit truncation) & chunked integer overflow rejected */
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+        HRESULT hrCl = run_bad_http_case("HTTP/1.1 200 OK\r\nContent-Length: 4294967297\r\nConnection: close\r\n\r\n");
+        CHECK(hrCl == WS_E_QUOTA_EXCEEDED, "64-bit Content-Length 4294967297 should return WS_E_QUOTA_EXCEEDED, got 0x%08lx", (unsigned long)hrCl);
+        HRESULT hrCh = run_bad_http_case("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nFFFFFFFFFFFFFFFE\r\n");
+        CHECK(hrCh == WS_E_QUOTA_EXCEEDED || hrCh == WS_E_INVALID_FORMAT,
+              "overflow chunked length should return WS_E_QUOTA_EXCEEDED/INVALID_FORMAT, got 0x%08lx", (unsigned long)hrCh);
+        WSACleanup();
+    }
+
+    WsFreeWriter(w);
+    WsFreeReader(r);
+    WsFreeHeap(heap);
 }
 
 int main(void) {
@@ -678,6 +967,7 @@ int main(void) {
     test_loopback_channel_and_proxy(WS_HTTP_CHANNEL_BINDING, L"http://127.0.0.1:%u/calc", 19100);
     test_loopback_channel_and_proxy(WS_TCP_CHANNEL_BINDING, L"net.tcp://127.0.0.1:%u/calc", 19200);
     test_metadata_security_and_async(hMod);
+    test_round2_regressions(hMod);
 
     if (g_fails == 0) {
         printf("WEBSERVICES OK\n");

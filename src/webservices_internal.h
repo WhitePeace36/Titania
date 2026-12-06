@@ -14,6 +14,7 @@
 #include <vector>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <atomic>
 
 namespace ws {
@@ -834,13 +835,16 @@ using WS_READ_TYPE_CALLBACK = HRESULT (WINAPI *)(WS_XML_READER *reader, WS_TYPE_
 using WS_WRITE_TYPE_CALLBACK = HRESULT (WINAPI *)(WS_XML_WRITER *writer, WS_TYPE_MAPPING typeMapping,
     const void *descriptionData, const void *value, ULONG valueSize, WS_ERROR *error);
 
+using WS_IS_DEFAULT_VALUE_CALLBACK = HRESULT (WINAPI *)(const void *descriptionData, const void *value,
+    const void *defaultValue, ULONG valueSize, BOOL *isDefault, WS_ERROR *error);
+
 struct WS_CUSTOM_TYPE_DESCRIPTION {
     ULONG size;
     ULONG alignment;
     WS_READ_TYPE_CALLBACK readCallback;
     WS_WRITE_TYPE_CALLBACK writeCallback;
     void *descriptionData;
-    ULONG descriptionDataSize;
+    WS_IS_DEFAULT_VALUE_CALLBACK isDefaultValueCallback;
 };
 
 struct WS_ATTRIBUTE_DESCRIPTION {
@@ -1735,6 +1739,7 @@ struct WS_HEAP {
     SIZE_T trimSize = 0;
     SIZE_T requestedSize = 0;
     SIZE_T actualSize = 0;
+    alignas(16) uint64_t zeroSentinel = 0;
     struct Block {
         void *ptr;
         SIZE_T size;
@@ -1749,7 +1754,7 @@ struct WS_ERROR {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     HRESULT originalErrorCode = S_OK;
     WORD langId = 0x0409; /* MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US) */
-    std::vector<std::u16string> strings;
+    std::deque<std::u16string> strings;
     bool hasFault = false;
     WS_FAULT fault{};
     WS_HEAP *faultHeap = nullptr;
@@ -1851,7 +1856,11 @@ struct WS_XML_BUFFER {
     WS_HEAP *heap = nullptr; /* non-owning; heap frees buffer on reset/free */
     XmlNode *bof = nullptr;  /* root container node (WS_XML_NODE_TYPE_BOF) */
     XmlNode *eof = nullptr;  /* sentinel WS_XML_NODE_TYPE_EOF */
+    std::unordered_set<XmlNode *> ownedNodes;
 };
+
+constexpr ULONG kHardMaxXmlDepth   = 512;
+constexpr int   kMaxStructRecDepth = 64;
 
 /* ---- Cross-file internal helpers ---- */
 /* Heap */
@@ -1878,7 +1887,13 @@ WS_XML_DICTIONARY *get_static_dictionary();
 bool lookup_static_dict(const BYTE *bytes, ULONG len, ULONG *idOut);
 const WS_XML_STRING *lookup_static_dict_by_id(ULONG id);
 
-/* XML Buffer internal lifecycle */
+/* XML Buffer internal lifecycle & validation */
+bool valid_xmlbuf(const WS_XML_BUFFER *b);
+bool valid_reader(const WS_XML_READER *r);
+bool valid_writer(const WS_XML_WRITER *w);
+bool xmlbuf_owns_node(const WS_XML_BUFFER *buf, const XmlNode *n);
+void xmlbuf_register_subtree(WS_XML_BUFFER *buf, XmlNode *n);
+void xmlbuf_unregister_subtree(WS_XML_BUFFER *buf, XmlNode *n);
 WS_XML_BUFFER *xmlbuf_create_internal(WS_HEAP *heap);
 void xmlbuf_destroy_internal(WS_XML_BUFFER *buf);
 void xmlnode_free_subtree(XmlNode *n);
@@ -1888,7 +1903,7 @@ void xmlnode_insert_before(XmlNode *parent, XmlNode *ref, XmlNode *child);
 void xmlnode_unlink(XmlNode *n);
 void xmlnode_sync_pub(XmlNode *n);
 void xmlnode_add_attr(XmlNode *elem, XmlNode::OwnedAttr *attr);
-XmlNode *xmlnode_clone_subtree(const XmlNode *src);
+XmlNode *xmlnode_clone_subtree(const XmlNode *src, int depth = 0);
 
 /* Internal XML Reader/Writer helpers shared with channel/message */
 ULONG ws_type_size(WS_TYPE type, const void *typeDesc);

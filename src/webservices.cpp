@@ -332,13 +332,20 @@ static SIZE_T align_up_8(SIZE_T sz) {
 void *heap_alloc(WS_HEAP *heap, SIZE_T size) {
     if (!valid_heap(heap)) return nullptr;
     pthread_mutex_lock(&heap->lock);
+    if (size == 0) {
+        /* Zero-size allocations return an aligned per-heap sentinel without consuming host RAM */
+        void *p = &heap->zeroSentinel;
+        pthread_mutex_unlock(&heap->lock);
+        return p;
+    }
     SIZE_T req = 0;
     if (!tt::checked_add(heap->requestedSize, size, &req) || req > heap->maxSize) {
         pthread_mutex_unlock(&heap->lock);
         return nullptr;
     }
     SIZE_T allocSz = align_up_8(size);
-    if (allocSz == 0) {
+    SIZE_T newActual = 0;
+    if (allocSz == 0 || !tt::checked_add(heap->actualSize, allocSz, &newActual)) {
         pthread_mutex_unlock(&heap->lock);
         return nullptr;
     }
@@ -349,7 +356,7 @@ void *heap_alloc(WS_HEAP *heap, SIZE_T size) {
     }
     heap->blocks.push_back({ p, allocSz });
     heap->requestedSize = req;
-    heap->actualSize += allocSz;
+    heap->actualSize = newActual;
     pthread_mutex_unlock(&heap->lock);
     return p;
 }
@@ -361,9 +368,11 @@ void *heap_alloc_zero(WS_HEAP *heap, SIZE_T size) {
 }
 
 WCHAR *heap_dup_wstr(WS_HEAP *heap, const WCHAR *s, ULONG len, bool nullTerm) {
-    size_t count = (size_t)len + (nullTerm ? 1u : 0u);
+    size_t count = 0;
     size_t bytes = 0;
-    if (!tt::checked_mul(count, sizeof(WCHAR), &bytes)) return nullptr;
+    if (!tt::checked_add((size_t)len, nullTerm ? (size_t)1 : (size_t)0, &count) ||
+        !tt::checked_mul(count, sizeof(WCHAR), &bytes))
+        return nullptr;
     WCHAR *dst = (WCHAR *)heap_alloc(heap, bytes);
     if (!dst) return nullptr;
     if (len > 0 && s) memcpy(dst, s, (size_t)len * sizeof(WCHAR));
@@ -520,8 +529,9 @@ static bool ensure_fault_heap_locked(WS_ERROR *e) {
     return SUCCEEDED(WsCreateHeap(16u * 1024u * 1024u, 0, nullptr, 0, &e->faultHeap, nullptr));
 }
 
-static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst) {
+static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst, int depth = 0) {
     if (!src) { *dst = nullptr; return S_OK; }
+    if (depth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     if (!probe_read_t(src)) return E_INVALIDARG;
     WS_FAULT_CODE *c = (WS_FAULT_CODE *)heap_alloc_zero(heap, sizeof(WS_FAULT_CODE));
     if (!c) return WS_E_QUOTA_EXCEEDED;
@@ -531,7 +541,7 @@ static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_
     if (FAILED(hr)) return hr;
     hr = heap_dup_xml_string(heap, src->value.ns, &c->value.ns);
     if (FAILED(hr)) return hr;
-    hr = deep_copy_fault_code(heap, src->subCode, &c->subCode);
+    hr = deep_copy_fault_code(heap, src->subCode, &c->subCode, depth + 1);
     if (FAILED(hr)) return hr;
     *dst = c;
     return S_OK;
@@ -539,7 +549,7 @@ static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_
 
 static HRESULT deep_copy_xml_buffer(WS_HEAP *heap, WS_XML_BUFFER *src, WS_XML_BUFFER **dst) {
     if (!src) { *dst = nullptr; return S_OK; }
-    if (!probe_read_t(src) || src->magic != MAGIC_XMLBUF) return E_INVALIDARG;
+    if (!valid_xmlbuf(src)) return E_INVALIDARG;
     WS_XML_BUFFER *nb = xmlbuf_create_internal(heap);
     if (!nb) return WS_E_QUOTA_EXCEEDED;
     if (src->bof) {
@@ -547,6 +557,7 @@ static HRESULT deep_copy_xml_buffer(WS_HEAP *heap, WS_XML_BUFFER *src, WS_XML_BU
             XmlNode *cl = xmlnode_clone_subtree(c);
             if (!cl) return E_OUTOFMEMORY;
             xmlnode_append_child(nb->bof, cl);
+            xmlbuf_register_subtree(nb, cl);
         }
     }
     *dst = nb;
@@ -860,20 +871,28 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
             return WS_E_INVALID_FORMAT;
         }
     }
-    WS_XML_BUFFER *detailBuf = error->fault.detail;
+    /* Clone detail buffer under error->lock so concurrent reset/free cannot UAF during read */
+    WS_HEAP *snapHeap = nullptr;
+    WS_XML_BUFFER *detailClone = nullptr;
+    HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &snapHeap, nullptr);
+    if (SUCCEEDED(hr)) hr = deep_copy_xml_buffer(snapHeap, error->fault.detail, &detailClone);
     pthread_mutex_unlock(&error->lock);
+    if (FAILED(hr)) {
+        if (snapHeap) WsFreeHeap(snapHeap);
+        return hr;
+    }
 
     WS_XML_READER *reader = nullptr;
-    HRESULT hr = WsCreateReader(nullptr, 0, &reader, nullptr);
-    if (FAILED(hr)) return hr;
-    hr = WsSetInputToBuffer(reader, detailBuf, nullptr, 0, nullptr);
+    hr = WsCreateReader(nullptr, 0, &reader, nullptr);
+    if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(reader, detailClone, nullptr, 0, nullptr);
     if (SUCCEEDED(hr)) hr = WsMoveReader(reader, WS_MOVE_TO_ROOT_ELEMENT, nullptr, nullptr);
     if (SUCCEEDED(hr)) hr = WsReadStartElement(reader, nullptr);
     if (SUCCEEDED(hr)) {
         hr = WsReadElement(reader, faultDetailDescription->detailElementDescription, readOption,
                            heap, value, valueSize, nullptr);
     }
-    WsFreeReader(reader);
+    if (reader) WsFreeReader(reader);
+    WsFreeHeap(snapHeap);
     return hr;
 }
 
@@ -1327,6 +1346,16 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
     return S_OK;
 }
 
+static SIZE_T url_temp_heap_size(ULONG lenA, ULONG lenB) {
+    size_t sum = 0, scaled = 0, total = 0;
+    if (!tt::checked_add((size_t)lenA, (size_t)lenB, &sum) ||
+        !tt::checked_mul(sum, (size_t)16, &scaled) ||
+        !tt::checked_add(scaled, (size_t)65536, &total))
+        return 4u * 1024u * 1024u;
+    if (total > 4u * 1024u * 1024u) total = 4u * 1024u * 1024u;
+    return (SIZE_T)total;
+}
+
 HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *referenceUrl,
                             ULONG flags, WS_HEAP *heap, WS_STRING *resultUrl, WS_ERROR *error) {
     if (!probe_ws_string(baseUrl) || !probe_ws_string(referenceUrl) ||
@@ -1335,11 +1364,14 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
     if (!is_valid_url_flags(flags)) return E_INVALIDARG;
 
     /* Check if referenceUrl is already absolute (contains "://") */
-    std::u16string ref((const char16_t *)referenceUrl->chars, referenceUrl->length);
+    std::u16string ref;
+    if (referenceUrl->chars && referenceUrl->length > 0)
+        ref.assign((const char16_t *)referenceUrl->chars, referenceUrl->length);
+    SIZE_T tmpSz = url_temp_heap_size(baseUrl->length, referenceUrl->length);
     if (ref.find(u"://") != std::u16string::npos) {
         WS_URL *decoded = nullptr;
         WS_HEAP *tmp = nullptr;
-        HRESULT hr = WsCreateHeap(65536, 0, nullptr, 0, &tmp, nullptr);
+        HRESULT hr = WsCreateHeap(tmpSz, 0, nullptr, 0, &tmp, nullptr);
         if (FAILED(hr)) return hr;
         hr = WsDecodeUrl(referenceUrl, flags, tmp, &decoded, error);
         if (SUCCEEDED(hr)) hr = WsEncodeUrl(decoded, flags, heap, resultUrl, error);
@@ -1349,7 +1381,7 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
 
     /* Decode baseUrl */
     WS_HEAP *tmp = nullptr;
-    HRESULT hr = WsCreateHeap(65536, 0, nullptr, 0, &tmp, nullptr);
+    HRESULT hr = WsCreateHeap(tmpSz, 0, nullptr, 0, &tmp, nullptr);
     if (FAILED(hr)) return hr;
     WS_URL *decodedBase = nullptr;
     hr = WsDecodeUrl(baseUrl, flags, tmp, &decodedBase, error);
@@ -1389,22 +1421,25 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
 
     std::u16string newPath;
     if (refPath.empty()) {
-        newPath.assign((const char16_t *)combined.path.chars, combined.path.length);
+        if (combined.path.chars && combined.path.length > 0)
+            newPath.assign((const char16_t *)combined.path.chars, combined.path.length);
         if (hasQuery) {
             combined.query.length = (ULONG)refQuery.size();
-            combined.query.chars = (WCHAR *)refQuery.data();
+            combined.query.chars = refQuery.empty() ? nullptr : (WCHAR *)refQuery.data();
         }
     } else if (refPath[0] == u'/') {
         newPath = refPath;
         combined.query.length = hasQuery ? (ULONG)refQuery.size() : 0;
-        combined.query.chars = hasQuery ? (WCHAR *)refQuery.data() : nullptr;
+        combined.query.chars = (hasQuery && !refQuery.empty()) ? (WCHAR *)refQuery.data() : nullptr;
     } else {
-        std::u16string basePath((const char16_t *)combined.path.chars, combined.path.length);
+        std::u16string basePath;
+        if (combined.path.chars && combined.path.length > 0)
+            basePath.assign((const char16_t *)combined.path.chars, combined.path.length);
         size_t lastSlash = basePath.rfind(u'/');
         if (lastSlash == std::u16string::npos) newPath = u"/" + refPath;
         else newPath = basePath.substr(0, lastSlash + 1) + refPath;
         combined.query.length = hasQuery ? (ULONG)refQuery.size() : 0;
-        combined.query.chars = hasQuery ? (WCHAR *)refQuery.data() : nullptr;
+        combined.query.chars = (hasQuery && !refQuery.empty()) ? (WCHAR *)refQuery.data() : nullptr;
     }
 
     combined.path.length = (ULONG)newPath.size();
