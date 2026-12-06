@@ -73,8 +73,6 @@ static long long limit_of(const char *name, int hard)
 static int rt_allowed(void) { long long l = limit_of("Max realtime priority", 0); return l != 0; }
 static int rt_cap(void) { long long l = limit_of("Max realtime priority", 0); return l < 0 || l > 83 ? 83 : (int)l; }
 static int nice_floor(void) { long long l = limit_of("Max nice priority", 0); return l < 0 ? -20 : 20 - (int)l; }
-/* the nice value Titania can reach for a wanted one, never above the thread's own */
-static int expect_nice(int want, int base) { int f = nice_floor(); int n = want < f ? f : want; return n < base ? n : base; }
 
 static const char *mode = "";
 static char log_path[MAX_PATH];
@@ -232,9 +230,10 @@ static void test_registry_tasks(void)
     idx = 0;
     HANDLE h = AvSetMmThreadCharacteristicsW(L"titania test", &idx);
     CHECK(h != NULL && idx == 1);
-    if (!*mode && rt_allowed()) {   /* category High: realtime */
+    {
+        /* Policy: MMCSS never alters host Linux scheduling policy, rtprio, or nice */
         struct sched s = my_sched();
-        CHECK(s.policy == 2 && s.rtprio == rt_cap() - 2);
+        CHECK(s.policy == before.policy && s.rtprio == before.rtprio && s.nice == before.nice);
     }
     CHECK(AvRevertMmThreadCharacteristics(h));
     struct sched after = my_sched();
@@ -254,61 +253,59 @@ static void test_registry_tasks(void)
     }
 }
 
-/* ------------------------------------------------------------------ Linux scheduling (local limits) */
+/* ------------------------------------------------------------------ Linux scheduling stays untouched */
 
 static void test_local_scheduling(void)
 {
     struct sched base = my_sched();
     DWORD idx = 0;
-    /* Pro Audio: realtime (Windows priority 24 -> cap - 2), else nice -13 */
+    /* Policy: MMCSS APIs validate/track Windows state with full parity while leaving Linux
+     * policy, rtprio, and nice untouched for the host scheduler (ananicy-cpp / scx_elara). */
     HANDLE h = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
     CHECK(h != NULL);
     struct sched s = my_sched();
-    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 2);
-    else CHECK(s.policy == base.policy && s.nice == expect_nice(-13, base.nice));
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL));
     s = my_sched();
-    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap());
-    else CHECK(s.nice == expect_nice(-15, base.nice));
-    /* lowering inside the category works without privileges */
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_VERYLOW));
     s = my_sched();
-    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 3);   /* the bottom of category High (23) */
-    else CHECK(s.nice == expect_nice(-12, base.nice));
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
 
-    /* nested: Games (never realtime) inside Pro Audio, reverted in order */
+    /* nested: Games inside Pro Audio, reverted in order */
     DWORD gi = 0;
     HANDLE g = AvSetMmThreadCharacteristicsW(L"Games", &gi);
     CHECK(g != NULL);
     s = my_sched();
-    if (rt_allowed()) CHECK(s.policy == 2);   /* already more important than Games: kept */
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     CHECK(AvRevertMmThreadCharacteristics(g));
     s = my_sched();
-    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 3);
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     CHECK(AvRevertMmThreadCharacteristics(h));
     s = my_sched();
     CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
 
-    /* Games alone: a nice value, never realtime (Windows priority 17 -> nice -6) */
+    /* Games alone */
     gi = 0;
     g = AvSetMmThreadCharacteristicsW(L"Games", &gi);
     s = my_sched();
-    CHECK(g && s.policy == base.policy && s.nice == expect_nice(-6, base.nice));
+    CHECK(g && s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     CHECK(AvRevertMmThreadCharacteristics(g));
-    CHECK(my_sched().nice == base.nice);
+    s = my_sched();
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
 
-    /* Max of two: Pro Audio wins over Games */
+    /* Max of two */
     idx = 0;
     h = AvSetMmMaxThreadCharacteristicsA("Games", "Pro Audio", &idx);
     CHECK(h != NULL);
     s = my_sched();
-    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 2);
-    else CHECK(s.nice == expect_nice(-13, base.nice));
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     CHECK(AvRevertMmThreadCharacteristics(h));
-    CHECK(my_sched().policy == base.policy);
+    s = my_sched();
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
 }
 
-/* handles work from any thread of the process; the thread they act on is the one that asked */
+/* handles work from any thread of the process; Linux scheduling of both threads stays untouched */
 static HANDLE worker_handle;
 static DWORD worker_tid;
 static HANDLE worker_go, worker_done;
@@ -331,14 +328,15 @@ static void test_other_thread(void)
     WaitForSingleObject(worker_done, 5000);
     CHECK(worker_handle != NULL);
     struct sched w = thread_sched(worker_tid);
-    if (rt_allowed() && !*mode) CHECK(w.policy == 2 && w.rtprio == rt_cap() - 5);   /* Audio: Windows priority 21 */
+    CHECK(w.policy == mine.policy && w.rtprio == mine.rtprio && w.nice == mine.nice);
     CHECK(AvSetMmThreadPriority(worker_handle, AVRT_PRIORITY_LOW));
-    if (rt_allowed() && !*mode) CHECK(thread_sched(worker_tid).rtprio == rt_cap() - 6);
+    w = thread_sched(worker_tid);
+    CHECK(w.policy == mine.policy && w.rtprio == mine.rtprio && w.nice == mine.nice);
     struct sched m2 = my_sched();
-    CHECK(m2.policy == mine.policy && m2.nice == mine.nice);   /* the caller is untouched */
+    CHECK(m2.policy == mine.policy && m2.rtprio == mine.rtprio && m2.nice == mine.nice);
     CHECK(AvRevertMmThreadCharacteristics(worker_handle));
     w = thread_sched(worker_tid);
-    CHECK(w.policy == 0 || w.policy == mine.policy);
+    CHECK(w.policy == mine.policy && w.rtprio == mine.rtprio && w.nice == mine.nice);
     SetEvent(worker_go);
     WaitForSingleObject(t, 5000);
     CloseHandle(t);
@@ -377,41 +375,25 @@ static void test_concurrent(void)
 
 static void test_broker(void)
 {
-    DWORD tid = GetCurrentThreadId(), pid = GetCurrentProcessId();
-    char line[128];
     struct sched base = my_sched();
     DWORD idx = 0;
     HANDLE h = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
     CHECK(h != NULL);
-    if (!strcmp(mode, "refuse")) {
-        /* realtime refused: MakeThreadHighPriority with Pro Audio's nice value */
-        snprintf(line, sizeof line, "nice %lu %lu -13\n", pid, tid);
-        CHECK(log_has("refused realtime"));
-        CHECK(log_has(line));
-    } else {
-        /* rtkit's maximum is 20: Pro Audio = 18; RLIMIT_RTTIME hard 200 ms (rtkit's maximum), soft half */
-        snprintf(line, sizeof line, "rt %lu %lu 18 100000 200000\n", pid, tid);
-        CHECK(log_has(line));
-        CHECK(limit_of("Max realtime timeout", 1) == 200000 && limit_of("Max realtime timeout", 0) == 100000);
-        CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL));
-        snprintf(line, sizeof line, "rt %lu %lu 20 ", pid, tid);
-        CHECK(log_has(line));
-    }
-    CHECK(AvRevertMmThreadCharacteristics(h));
+    CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL));
     struct sched s = my_sched();
-    CHECK(s.policy == base.policy && s.nice == base.nice);
-    /* Games: a nice value through MakeThreadHighPriority, never realtime */
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
+    CHECK(AvRevertMmThreadCharacteristics(h));
     idx = 0;
     h = AvSetMmThreadCharacteristicsW(L"Games", &idx);
-    snprintf(line, sizeof line, "nice %lu %lu -6\n", pid, tid);
-    CHECK(h && log_has(line));
+    CHECK(h != NULL);
     CHECK(AvRevertMmThreadCharacteristics(h));
-    /* no request is refused for the wrong RLIMIT_RTTIME, thread or priority */
-    CHECK(!log_has("refused rttime") && !log_has("refused thread") && !log_has("refused priority") && !log_has("refused pid"));
-    if (!strcmp(mode, "portal")) CHECK(!log_has("refused"));
+    s = my_sched();
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
+    /* Policy: zero rtkit / Realtime portal requests are issued */
+    CHECK(!log_has("rt ") && !log_has("nice ") && !log_has("refused"));
 }
 
-/* ------------------------------------------------------------------ RLIMIT_RTTIME runaway */
+/* ------------------------------------------------------------------ spinner stays non-RT */
 
 static volatile LONG spin_stop;
 static DWORD WINAPI spinner(void *p)
@@ -420,21 +402,18 @@ static DWORD WINAPI spinner(void *p)
     DWORD idx = 0;
     *out = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
     worker_tid = GetCurrentThreadId();
-    while (!spin_stop) { }   /* never sleeps */
+    while (!spin_stop) { }
     return 0;
 }
 static void test_xcpu(void)
 {
+    struct sched base = my_sched();
     HANDLE h = NULL;
     spin_stop = 0;
     HANDLE t = CreateThread(NULL, 0, spinner, &h, 0, NULL);
     Sleep(50);
     struct sched s = thread_sched(worker_tid);
-    CHECK(s.policy == 2);
-    /* past the soft limit (200 ms without RLIMIT_RTTIME hard limit), the handler demotes it */
-    for (int i = 0; i < 100 && thread_sched(worker_tid).policy == 2; i++) Sleep(20);
-    s = thread_sched(worker_tid);
-    CHECK(s.policy == 0);
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
     spin_stop = 1;
     WaitForSingleObject(t, 5000);
     CloseHandle(t);

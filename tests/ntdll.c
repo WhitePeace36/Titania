@@ -5115,12 +5115,35 @@ static void test_topic350_parity(void)
         CHECK(GetLastError() == 0x13572468u);
         guard_p->QuadPart = 0;
         CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        /* ARC Raiders Fix 2: NtWaitForSingleObject validates Handle and SYNCHRONIZE access
+         * BEFORE probing optional Timeout (must not fault or consume PAGE_GUARD on bad handle). */
+        CHECK(pNtWaitForSingleObject(NULL, FALSE, bad_neg10000) == ST_INVALID_HANDLE);
+        CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)0xdead0, FALSE, bad_neg10000) == ST_INVALID_HANDLE);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, bad_neg10000) == (NTSTATUS)0xC0000024);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-5, FALSE, bad_neg10000) == (NTSTATUS)0xC0000024);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-6, FALSE, bad_neg10000) == (NTSTATUS)0xC0000024);
+        CHECK(pNtWaitForSingleObject(NULL, FALSE, guard_p) == ST_INVALID_HANDLE);
+        /* Guard page was NOT consumed by the invalid-handle call above */
         CHECK(pNtWaitForSingleObject(ev, FALSE, guard_p) == ST_GUARD);
         CHECK(pNtWaitForSingleObject(ev, FALSE, guard_p) == 0x102 /* STATUS_TIMEOUT */);
         CHECK(GetLastError() == 0x13572468u);
+        {
+            NTF(NTSTATUS, NtCreateKeyedEvent, HANDLE *, DWORD, void *, ULONG);
+            if (pNtCreateKeyedEvent) {
+                HANDLE ke = NULL;
+                CHECK(pNtCreateKeyedEvent(&ke, 0x000F0003 /* KEYEDEVENT_ALL_ACCESS, no SYNCHRONIZE */, NULL, 0) == 0 && ke);
+                if (ke) {
+                    CHECK(pNtWaitForSingleObject(ke, FALSE, bad_neg10000) == ST_ACCESS_DENIED);
+                    CHECK(GetLastError() == 0x13572468u);
+                    CloseHandle(ke);
+                }
+            }
+        }
 
         /* 1b. NtWaitForMultipleObjects */
         HANDLE hs[2] = { ev, ev };
+        HANDLE tok_h[1] = { (HANDLE)(LONG_PTR)-4 };
+        CHECK(pNtWaitForMultipleObjects(1, tok_h, 1, FALSE, &zero) == (NTSTATUS)0xC0000024);
         CHECK(pNtWaitForMultipleObjects(0, hs, 1, FALSE, &zero) == (NTSTATUS)0xC00000EF);
         CHECK(pNtWaitForMultipleObjects(65, hs, 1, FALSE, &zero) == (NTSTATUS)0xC00000EF);
         CHECK(pNtWaitForMultipleObjects(1, hs, 2, FALSE, &zero) == (NTSTATUS)0xC00000F1);

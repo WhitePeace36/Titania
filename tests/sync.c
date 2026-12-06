@@ -2611,6 +2611,81 @@ static void test_condvar_fifo_and_barrier_stress(void)
     }
 }
 
+/* Topic 365: sub-ms 100 ns precision in NtDelayExecution(TRUE) / NtWaitForSingleObject,
+ * leaf invariant-TSC QPC monotonicity across kuser 1 ms resyncs, and CS default spin parity. */
+static void test_topic365_pacing_qpc_locks(void)
+{
+    /* 1. Sub-ms precision: 30 x 150 us waits (4.5 ms nominal) must NOT round up to >= 30 ms */
+    {
+        NTSTATUS_ (WINAPI *pDelay)(BOOLEAN, const LARGE_INTEGER *) = nt("NtDelayExecution");
+        NTSTATUS_ (WINAPI *pWait1)(HANDLE, BOOLEAN, const LARGE_INTEGER *) = nt("NtWaitForSingleObject");
+        CHECK(pDelay != NULL && pWait1 != NULL);
+        if (pDelay && pWait1) {
+            LARGE_INTEGER f, t0, t1, rel;
+            QueryPerformanceFrequency(&f);
+            rel.QuadPart = -1500;   /* 150 us */
+            int ok_delay = 0, ok_wait = 0;
+            for (int attempt = 0; attempt < 3 && !ok_delay; attempt++) {
+                QueryPerformanceCounter(&t0);
+                for (int i = 0; i < 30; i++) CHECK(pDelay(TRUE, &rel) == 0);
+                QueryPerformanceCounter(&t1);
+                LONGLONG us = (t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart;
+                if (us >= 4000 && us < 25000) ok_delay = 1;
+            }
+            CHECK(ok_delay);
+
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(ev != NULL);
+            for (int attempt = 0; attempt < 3 && !ok_wait; attempt++) {
+                QueryPerformanceCounter(&t0);
+                for (int i = 0; i < 30; i++) CHECK(pWait1(ev, FALSE, &rel) == 0x102 /* STATUS_TIMEOUT */);
+                QueryPerformanceCounter(&t1);
+                LONGLONG us = (t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart;
+                if (us >= 4000 && us < 25000) ok_wait = 1;
+            }
+            CHECK(ok_wait);
+            CloseHandle(ev);
+        }
+    }
+
+    /* 2. Leaf invariant-TSC QPC / NtQueryPerformanceCounter / GetTickCount64 monotonicity across resyncs */
+    {
+        NTSTATUS_ (WINAPI *pNtQpc)(LARGE_INTEGER *, LARGE_INTEGER *) = nt("NtQueryPerformanceCounter");
+        CHECK(pNtQpc != NULL);
+        Sleep(15);   /* allow kuser 1 ms updater to calibrate and activate TSC fast path */
+        LARGE_INTEGER f = { 0 }, prev = { 0 }, cur = { 0 }, ntq = { 0 }, ntf = { 0 };
+        CHECK(QueryPerformanceFrequency(&f) && f.QuadPart == 10000000);
+        CHECK(QueryPerformanceCounter(&prev));
+        ULONGLONG tprev = GetTickCount64();
+        int qpc_back = 0, tick_back = 0;
+        for (int i = 0; i < 10000; i++) {
+            QueryPerformanceCounter(&cur);
+            if (cur.QuadPart < prev.QuadPart) qpc_back++;
+            prev = cur;
+            if ((i & 63) == 0 && pNtQpc) {
+                CHECK(pNtQpc(&ntq, &ntf) == 0 && ntf.QuadPart == 10000000);
+                if (ntq.QuadPart < prev.QuadPart) qpc_back++;
+                prev = ntq;
+                ULONGLONG tcur = GetTickCount64();
+                if (tcur < tprev) tick_back++;
+                tprev = tcur;
+            }
+            if ((i & 2047) == 2047) Sleep(2);   /* cross multiple 1 ms kuser seqlock resyncs */
+        }
+        CHECK(qpc_back == 0 && tick_back == 0);
+    }
+
+    /* 3. InitializeCriticalSectionAndSpinCount(cs, 0) defaults to Win10 spin count (4000) */
+    {
+        CRITICAL_SECTION cs;
+        CHECK(InitializeCriticalSectionAndSpinCount(&cs, 0));
+        CHECK((cs.SpinCount & 0x00FFFFFF) == 4000);
+        EnterCriticalSection(&cs);
+        LeaveCriticalSection(&cs);
+        DeleteCriticalSection(&cs);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
@@ -2636,6 +2711,7 @@ int main(int argc, char **argv)
     test_condvars();
     test_wait_on_address_fifo_and_stress();
     test_condvar_fifo_and_barrier_stress();
+    test_topic365_pacing_qpc_locks();
     test_srw_fairness();
     test_init_once();
     test_rtl_sync();

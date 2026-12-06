@@ -120,17 +120,43 @@ static int tasks_not_on(const char *list, int *differ)
     return n;
 }
 
+/* Read Linux thread nice value (field 19) from /proc/self/task/<tid>/stat via Z: drive */
+static int read_linux_nice(DWORD tid, int *out)
+{
+    char path[128], buf[1024];
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\stat", (unsigned long)tid);
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD got = 0, total = 0;
+    while (total < sizeof(buf) - 1 && ReadFile(f, buf + total, (DWORD)(sizeof(buf) - 1 - total), &got, NULL) && got)
+        total += got;
+    CloseHandle(f);
+    buf[total] = 0;
+    char *p = strrchr(buf, ')');
+    if (!p) return 0;
+    int field = 2;
+    for (char *t = strtok(p + 1, " "); t; t = strtok(NULL, " ")) {
+        if (++field == 19) { *out = atoi(t); return 1; }
+    }
+    return 0;
+}
+
 static int test_priority_affinity(void)
 {
     HANDLE me = GetCurrentThread(), bad = (HANDLE)(ULONG_PTR)0xdead0;
+    int base_nice = 0, cur_nice = 0;
+    int have_nice = read_linux_nice(GetCurrentThreadId(), &base_nice);
+    PCHECK(have_nice);
     SetLastError(0);
     PCHECK(!SetThreadPriority(bad, THREAD_PRIORITY_LOWEST) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0);
     PCHECK(!SetThreadPriority(me, 7) && GetLastError() == ERROR_INVALID_PARAMETER);
     PCHECK(SetThreadPriority(me, THREAD_PRIORITY_BELOW_NORMAL) && GetThreadPriority(me) == THREAD_PRIORITY_BELOW_NORMAL);
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     SetLastError(0);
     PCHECK(GetThreadPriority(bad) == THREAD_PRIORITY_ERROR_RETURN && GetLastError() == ERROR_INVALID_HANDLE);
     PCHECK(SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN));
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     SetLastError(0);
     PCHECK(!SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN) && GetLastError() == ERROR_THREAD_MODE_ALREADY_BACKGROUND);
     PCHECK(SetThreadPriority(me, THREAD_MODE_BACKGROUND_END));
@@ -143,12 +169,19 @@ static int test_priority_affinity(void)
     ResumeThread(t);
     PCHECK(GetThreadPriority(t) == THREAD_PRIORITY_IDLE);
     SetEvent(ev); WaitForSingleObject(t, 5000); CloseHandle(t); CloseHandle(ev);
-    PCHECK(SetThreadPriority(me, THREAD_PRIORITY_NORMAL));
+    PCHECK(SetThreadPriority(me, THREAD_PRIORITY_IDLE) && GetThreadPriority(me) == THREAD_PRIORITY_IDLE);
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
+    PCHECK(SetThreadPriority(me, THREAD_PRIORITY_NORMAL) && GetThreadPriority(me) == THREAD_PRIORITY_NORMAL);
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     /* priority classes */
     SetLastError(0);
     PCHECK(!SetPriorityClass(GetCurrentProcess(), 0x1234) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == IDLE_PRIORITY_CLASS);
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     PCHECK(SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS);
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     PCHECK(SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS);
+    if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     /* REALTIME_PRIORITY_CLASS: kept only when the token holds SeIncreaseBasePriorityPrivilege, else silently HIGH
      * (Windows); checked under a token without any privilege (impersonated), then the process's own */
     {

@@ -1053,6 +1053,80 @@ static void test_wake_sleeping_and_cursor_stress(void)
     CHECK(torn == 0);
 }
 
+/* Topic 365: msg_waiting Dekker protocol + coalesced WM_MOUSEMOVE gating.
+ * Flooding WM_MOUSEMOVE while a thread sleeps in WaitOnAddress must not disrupt the wait,
+ * while GetMessageW and MsgWaitForMultipleObjects still wake reliably with zero lost wakeups. */
+struct mw_gate_arg {
+    HANDLE ready, go_wait, wait_done, done;
+    HWND hwnd;
+    volatile LONG woa_word;
+    DWORD woa_ms;
+    int mm_seen, app_seen;
+};
+static DWORD WINAPI mw_gate_thread(void *p)
+{
+    struct mw_gate_arg *a = (struct mw_gate_arg *)p;
+    a->hwnd = CreateWindowW(L"QTest", L"mwg", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+    SetEvent(a->ready);
+    WaitForSingleObject(a->go_wait, 5000);
+    /* Wait in WaitOnAddress (and WaitForSingleObject) while main thread floods WM_MOUSEMOVE */
+    BOOL (WINAPI *pWaitOnAddress)(volatile void *, void *, SIZE_T, DWORD) =
+        (BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD))GetProcAddress(GetModuleHandleA("kernelbase.dll"), "WaitOnAddress");
+    DWORD t0 = GetTickCount();
+    if (pWaitOnAddress) {
+        LONG zero = 0;
+        pWaitOnAddress(&a->woa_word, &zero, sizeof zero, 60);
+    } else {
+        WaitForSingleObject(a->done, 60);
+    }
+    a->woa_ms = GetTickCount() - t0;
+    SetEvent(a->wait_done);
+    /* Now verify MsgWaitForMultipleObjects and GetMessageW receive all subsequent wakes */
+    for (;;) {
+        DWORD r = MsgWaitForMultipleObjects(0, NULL, FALSE, 5000, QS_ALLINPUT);
+        if (r != WAIT_OBJECT_0) break;
+        int quit = 0;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) { quit = 1; break; }
+            if (m.message == WM_MOUSEMOVE) a->mm_seen++;
+            else if (m.message == WM_USER + 95) a->app_seen++;
+            DispatchMessageW(&m);
+        }
+        if (quit) break;
+    }
+    DestroyWindow(a->hwnd);
+    SetEvent(a->done);
+    return 0;
+}
+static void test_msg_waiting_gating(void)
+{
+    struct mw_gate_arg a;
+    memset(&a, 0, sizeof a);
+    a.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    a.go_wait = CreateEventW(NULL, TRUE, FALSE, NULL);
+    a.wait_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    a.done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, mw_gate_thread, &a, 0, NULL);
+    CHECK(WaitForSingleObject(a.ready, 5000) == WAIT_OBJECT_0 && a.hwnd != NULL);
+    SetEvent(a.go_wait);
+    Sleep(5);
+    for (int i = 0; i < 200; i++)
+        PostMessageW(a.hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(i, i));
+    CHECK(WaitForSingleObject(a.wait_done, 5000) == WAIT_OBJECT_0);
+    CHECK(a.woa_ms >= 40 && a.woa_ms < 2000);
+    for (int i = 0; i < 100; i++) {
+        CHECK(PostMessageW(a.hwnd, WM_USER + 95, (WPARAM)i, 0));
+        if ((i & 7) == 0) Sleep(1);
+    }
+    CHECK(PostMessageW(a.hwnd, WM_QUIT, 0, 0));
+    CHECK(WaitForSingleObject(a.done, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CHECK(a.mm_seen >= 1 && a.app_seen == 100);
+    CloseHandle(th); CloseHandle(a.ready); CloseHandle(a.go_wait); CloseHandle(a.wait_done); CloseHandle(a.done);
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -1083,6 +1157,7 @@ int main(int argc, char **argv)
         test_winevent_flood();
         test_msgwait_exit_and_unwind();
         test_wake_sleeping_and_cursor_stress();
+        test_msg_waiting_gating();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);
