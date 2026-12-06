@@ -456,23 +456,30 @@ void backend_init()
 }
 } // namespace
 
-/* test hook (TITANIA_TEST_HOOKS=1, tests/xaudio2.c, mmdevapi!TitaniaAudioTest): 1 removes the default render
- * endpoint as if the server reported it gone (an unplug), 2 brings that endpoint back; 0 done, -1 nothing to
- * do, -3 without test hooks */
+/* test hook (TITANIA_TEST_HOOKS=1, tests/xaudio2.c, tests/audio.c, mmdevapi!TitaniaAudioTest):
+ * 1 removes the default render endpoint as if the server reported it gone (an unplug),
+ * 2 brings that endpoint back,
+ * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery;
+ * 0 done, -1 nothing to do, -3 without test hooks */
 WINAPI int64_t tt_TitaniaAudioTest(int what)
 {
     const char *h = getenv("TITANIA_TEST_HOOKS");
     if (!h || strcmp(h, "1")) return -3;
+    if (what == 4) {
+        backend_init();
+        return (be.impl && be.impl->simulate_disconnect()) ? 0 : -1;
+    }
     if (what != 1 && what != 2) return -1;
     backend_init();
     static Device *unplugged;   /* the endpoint hook 1 removed (be.lock); Device objects are never freed */
+    static uint32_t unplugged_index;
     pthread_mutex_lock(&be.lock);
     Device *d = what == 1 ? be.def[eRender] : unplugged;
     std::string name = d ? d->name : std::string(), desc = d ? d->desc : std::string();
-    uint32_t index = d ? d->index : 0;
+    uint32_t index = what == 1 ? (d ? d->index : 0) : unplugged_index;
     unsigned rate = d ? d->rate : 0, ch = d ? d->channels : 0;
     DWORD mask = d ? d->mask : 0;
-    if (what == 1 && d) unplugged = d;
+    if (what == 1 && d) { unplugged = d; unplugged_index = index; }
     pthread_mutex_unlock(&be.lock);
     if (!d) return -1;
     if (what == 1) be_device_removed(eRender, index);
@@ -752,6 +759,8 @@ public:
     {
         if (!wf || !def || !fund || !min || !max) return E_POINTER;
         if (HRESULT hr = validate_format(wf)) return hr;
+        Format f;
+        if (!parse_format(wf, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         /* any multiple of 1 ms between 3 ms and 10 ms; the period thread runs at whatever is asked */
         UINT32 ms = wf->nSamplesPerSec / 1000;
         *fund = ms; *min = 3 * ms; *max = *def = (UINT32)((UINT64)wf->nSamplesPerSec * DEF_PERIOD / 10000000);
@@ -923,6 +932,7 @@ private:
         /* AUDCLNT_STREAMOPTIONS_AMBISONICS: a float stream of a full 1st-3rd order sound field,
          * decoded to the endpoint's speakers here. Anything else (not float 4/9/16 channels, exclusive,
          * capture) is refused rather than played as a plain multichannel stream (review 213 L5). */
+        amb_ = false;
         if (options_ & 4) {
             if (capture_ || !shared_ || fmt_.fmt != tt_audio_be::FMT_F32 ||
                 (fmt_.channels != 4 && fmt_.channels != 9 && fmt_.channels != 16))
@@ -946,8 +956,13 @@ private:
         if (bufsize_ < period_frames_) bufsize_ = period_frames_;
         ring_.assign((size_t)bufsize_ * fmt_.block, 0);
         if (be.impl && !dev_->name.empty()) {
+            uint32_t gen = be.impl->generation();
             open_stream();
-            if (!stream_ && be.impl->is_disconnected()) return AUDCLNT_E_DEVICE_INVALIDATED;
+            if (!stream_ && (be.impl->is_disconnected() || be.impl->generation() != gen)) {
+                if (!be.impl->is_disconnected() && __atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE)
+                    open_stream();
+                if (!stream_) return AUDCLNT_E_DEVICE_INVALIDATED;
+            }
         }
         session_ = session_get(dev_, session && !(*session == GUID_NULL_) ? session : nullptr);
         {
@@ -1257,6 +1272,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (!rate_adjust_) return E_INVALIDARG;   /* only streams initialized with AUDCLNT_STREAMFLAGS_RATEADJUST */
         double r = (double)rate / fmt_.rate;
         if (!(r >= 0.25 && r <= 4.0)) return E_INVALIDARG;

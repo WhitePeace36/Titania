@@ -533,23 +533,28 @@ public:
         if (is_invalidated() || __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE) != expected_wseq) return -1;
 
         __atomic_add_fetch(&waiters_, 1, __ATOMIC_SEQ_CST);
-        rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);
+        rt = __atomic_load_n(&rt_seq_, __ATOMIC_SEQ_CST);
         if (rt != last_rt_seq) {
             __atomic_sub_fetch(&waiters_, 1, __ATOMIC_RELEASE);
             last_rt_seq = rt;
             return 1;
         }
-        if (is_invalidated() || __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE) != expected_wseq) {
+        if (is_invalidated() || __atomic_load_n(&wake_seq_, __ATOMIC_SEQ_CST) != expected_wseq) {
             __atomic_sub_fetch(&waiters_, 1, __ATOMIC_RELEASE);
             return -1;
         }
-        long r = syscall(SYS_futex, &wake_seq_, FUTEX_WAIT_BITSET_PRIVATE, expected_wseq, abs_mono, nullptr, FUTEX_BITSET_MATCH_ANY);
+#ifdef SYS_futex_time64
+        long nr = sizeof(abs_mono->tv_sec) > sizeof(long) ? SYS_futex_time64 : SYS_futex;
+#else
+        long nr = SYS_futex;
+#endif
+        long r = syscall(nr, &wake_seq_, FUTEX_WAIT_BITSET_PRIVATE, expected_wseq, abs_mono, nullptr, FUTEX_BITSET_MATCH_ANY);
         int err = r < 0 ? errno : 0;
         __atomic_sub_fetch(&waiters_, 1, __ATOMIC_RELEASE);
 
         rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);
         if (rt != last_rt_seq) { last_rt_seq = rt; return 1; }
-        if (r < 0 && err == ETIMEDOUT) return 0;
+        if (r < 0 && (err == ETIMEDOUT || err == EINVAL)) return 0;
         return -1;
     }
 
@@ -695,6 +700,8 @@ public:
     }
     uint32_t quantum_frames() override
     {
+        uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+        if (q) return q;
         if (!is_invalidated()) {
             LoopLock l;
             if (s_ && !is_invalidated()) {
@@ -702,7 +709,7 @@ public:
                 if (pw.p_pw_stream_get_time_n(s_, &t, sizeof t) >= 0 && t.size) return (uint32_t)t.size;
             }
         }
-        return __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+        return 0;
     }
 };
 
@@ -796,6 +803,15 @@ public:
         return ok;
     }
     bool is_disconnected() const override { return __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTED; }
+    uint32_t generation() const override { return __atomic_load_n(&core_gen, __ATOMIC_ACQUIRE); }
+    bool simulate_disconnect() override
+    {
+        if (!loop) return false;
+        LoopLock l;
+        if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTED) return false;
+        core_error(nullptr, PW_ID_CORE, 0, -EPIPE, "simulated disconnect");
+        return true;
+    }
     Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f, uint32_t period,
                  const char *app) override
     {

@@ -59,6 +59,8 @@ struct Backend {
     virtual bool init() = 0;   /* connect and report the devices through the hooks; false: no server */
     virtual bool ensure_connected() { return true; }            /* lazy bounded reconnect after server restart */
     virtual bool is_disconnected() const { return false; }      /* true while the server connection is dead */
+    virtual uint32_t generation() const { return 0; }           /* bumped on each fatal disconnect */
+    virtual bool simulate_disconnect() { return false; }        /* TITANIA_TEST_HOOKS=1 only: inject fatal core_error */
     virtual Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f,
                          uint32_t period_frames, const char *app) = 0;
     virtual void set_volume(const std::string &device, int flow, const Volume &v) = 0;
