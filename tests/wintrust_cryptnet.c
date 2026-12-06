@@ -4913,6 +4913,712 @@ static void test_fwpuclnt_428(void)
     FreeLibrary(mod);
 }
 
+static int g_cdf428_errs;
+static DWORD g_cdf428_areas[16];
+static DWORD g_cdf428_codes[16];
+static void WINAPI test_cdf428_err_cb(DWORD area, DWORD code, WCHAR *line)
+{
+    (void)line;
+    if (g_cdf428_errs < 16) {
+        g_cdf428_areas[g_cdf428_errs] = area;
+        g_cdf428_codes[g_cdf428_errs] = code;
+    }
+    g_cdf428_errs++;
+}
+
+static void test_wintrust_428(const WCHAR *tmp_dir)
+{
+    HMODULE wt = LoadLibraryA("wintrust.dll");
+    HMODULE sp = LoadLibraryA("softpub.dll");
+    CHECK(wt != NULL && sp != NULL, "428: LoadLibrary wintrust & softpub");
+    if (!wt || !sp) { if (wt) FreeLibrary(wt); if (sp) FreeLibrary(sp); return; }
+
+    typedef BOOL (WINAPI *asn_enc_t)(DWORD, LPCSTR, const void *, BYTE *, DWORD *);
+    typedef BOOL (WINAPI *asn_dec_t)(DWORD, LPCSTR, const BYTE *, DWORD, DWORD, void *, DWORD *);
+
+    asn_enc_t pFcEnc  = (asn_enc_t)GetProcAddress(wt, "WVTAsn1SpcFinancialCriteriaInfoEncode");
+    asn_dec_t pFcDec  = (asn_dec_t)GetProcAddress(wt, "WVTAsn1SpcFinancialCriteriaInfoDecode");
+    asn_enc_t pLnkEnc = (asn_enc_t)GetProcAddress(wt, "WVTAsn1SpcLinkEncode");
+    asn_dec_t pLnkDec = (asn_dec_t)GetProcAddress(wt, "WVTAsn1SpcLinkDecode");
+    asn_enc_t pPeEnc  = (asn_enc_t)GetProcAddress(wt, "WVTAsn1SpcPeImageDataEncode");
+    asn_dec_t pPeDec  = (asn_dec_t)GetProcAddress(wt, "WVTAsn1SpcPeImageDataDecode");
+    asn_enc_t pIdEnc  = (asn_enc_t)GetProcAddress(wt, "WVTAsn1SpcIndirectDataContentEncode");
+    asn_dec_t pIdDec  = (asn_dec_t)GetProcAddress(wt, "WVTAsn1SpcIndirectDataContentDecode");
+    asn_enc_t pOpEnc  = (asn_enc_t)GetProcAddress(wt, "WVTAsn1SpcSpOpusInfoEncode");
+    asn_dec_t pOpDec  = (asn_dec_t)GetProcAddress(wt, "WVTAsn1SpcSpOpusInfoDecode");
+    asn_enc_t pCmEnc  = (asn_enc_t)GetProcAddress(wt, "WVTAsn1CatMemberInfoEncode");
+    asn_dec_t pCmDec  = (asn_dec_t)GetProcAddress(wt, "WVTAsn1CatMemberInfoDecode");
+    asn_enc_t pCvEnc  = (asn_enc_t)GetProcAddress(wt, "WVTAsn1CatNameValueEncode");
+    asn_dec_t pCvDec  = (asn_dec_t)GetProcAddress(wt, "WVTAsn1CatNameValueDecode");
+    CHECK(pFcEnc && pFcDec && pLnkEnc && pLnkDec && pPeEnc && pPeDec && pIdEnc && pIdDec &&
+          pOpEnc && pOpDec && pCmEnc && pCmDec && pCvEnc && pCvDec, "428: all 14 WVTAsn1* exports");
+
+    /* 1. WVTAsn1SpcFinancialCriteriaInfo Encode/Decode (Wine byte vectors) */
+    if (pFcEnc && pFcDec) {
+        static const BYTE falseCriteria[] = { 0x30,0x06,0x01,0x01,0x00,0x01,0x01,0x00 };
+        static const BYTE trueCriteria[]  = { 0x30,0x06,0x01,0x01,0xff,0x01,0x01,0xff };
+        SPC_FINANCIAL_CRITERIA fc = { FALSE, FALSE }, fc_out = { TRUE, TRUE };
+        BYTE buf[64];
+        DWORD sz = 0;
+
+        CHECK(pFcEnc(X509_ASN_ENCODING, NULL, &fc, NULL, &sz) && sz == sizeof(falseCriteria),
+              "428: FcEnc false size=%lu", (unsigned long)sz);
+        sz = 2;
+        CHECK(!pFcEnc(X509_ASN_ENCODING, NULL, &fc, buf, &sz) && GetLastError() == ERROR_MORE_DATA && sz == sizeof(falseCriteria),
+              "428: FcEnc ERROR_MORE_DATA");
+        CHECK(pFcEnc(X509_ASN_ENCODING, NULL, &fc, buf, &sz) && sz == sizeof(falseCriteria) &&
+              memcmp(buf, falseCriteria, sizeof(falseCriteria)) == 0, "428: FcEnc false bytes");
+
+        fc.fFinancialInfoAvailable = TRUE; fc.fMeetsCriteria = TRUE;
+        sz = sizeof(buf);
+        CHECK(pFcEnc(X509_ASN_ENCODING, NULL, &fc, buf, &sz) && sz == sizeof(trueCriteria) &&
+              memcmp(buf, trueCriteria, sizeof(trueCriteria)) == 0, "428: FcEnc true bytes");
+
+        /* Invalid encoding & NULL args */
+        CHECK(!pFcEnc(0, NULL, &fc, buf, &sz) && GetLastError() == ERROR_FILE_NOT_FOUND, "428: FcEnc bad enc");
+        CHECK(!pFcEnc(X509_ASN_ENCODING, NULL, &fc, buf, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "428: FcEnc NULL pcb");
+        CHECK(!pFcEnc(X509_ASN_ENCODING, NULL, NULL, buf, &sz), "428: FcEnc NULL struct");
+
+        sz = 0;
+        CHECK(pFcDec(X509_ASN_ENCODING, NULL, falseCriteria, sizeof(falseCriteria), 0, NULL, &sz) &&
+              sz == sizeof(SPC_FINANCIAL_CRITERIA), "428: FcDec size query");
+        sz = 2;
+        CHECK(!pFcDec(X509_ASN_ENCODING, NULL, falseCriteria, sizeof(falseCriteria), 0, &fc_out, &sz) &&
+              GetLastError() == ERROR_MORE_DATA && sz == sizeof(SPC_FINANCIAL_CRITERIA), "428: FcDec ERROR_MORE_DATA");
+        CHECK(pFcDec(X509_ASN_ENCODING, NULL, falseCriteria, sizeof(falseCriteria), 0, &fc_out, &sz) &&
+              !fc_out.fFinancialInfoAvailable && !fc_out.fMeetsCriteria, "428: FcDec false");
+        sz = sizeof(fc_out);
+        CHECK(pFcDec(X509_ASN_ENCODING, NULL, trueCriteria, sizeof(trueCriteria), 0, &fc_out, &sz) &&
+              fc_out.fFinancialInfoAvailable && fc_out.fMeetsCriteria, "428: FcDec true");
+
+        /* Malformed DER errors */
+        static const BYTE badTag[] = { 0x31,0x06,0x01,0x01,0x00,0x01,0x01,0x00 };
+        static const BYTE badBoolLen[] = { 0x30,0x07,0x01,0x02,0x00,0x00,0x01,0x01,0x00 };
+        sz = sizeof(fc_out);
+        CHECK(!pFcDec(X509_ASN_ENCODING, NULL, badTag, sizeof(badTag), 0, &fc_out, &sz) &&
+              GetLastError() == CRYPT_E_ASN1_BADTAG, "428: FcDec bad tag");
+        CHECK(!pFcDec(X509_ASN_ENCODING, NULL, falseCriteria, 4, 0, &fc_out, &sz) &&
+              GetLastError() == CRYPT_E_ASN1_EOD, "428: FcDec truncated");
+        CHECK(!pFcDec(X509_ASN_ENCODING, NULL, badBoolLen, sizeof(badBoolLen), 0, &fc_out, &sz) &&
+              GetLastError() == CRYPT_E_ASN1_CORRUPT, "428: FcDec bad bool len");
+        CHECK(!pFcDec(X509_ASN_ENCODING, NULL, falseCriteria, 0, 0, &fc_out, &sz) &&
+              GetLastError() == CRYPT_E_ASN1_EOD, "428: FcDec 0 len");
+    }
+
+    /* 2. WVTAsn1SpcLink Encode/Decode (Wine byte vectors) */
+    if (pLnkEnc && pLnkDec) {
+        static WCHAR url[] = L"http://winehq.org";
+        static const WCHAR nihongo[] = { 'h','t','t','p',':','/','/',0x226f,0x575b,0 };
+        static const BYTE emptyUrl[] = { 0x80,0x00 };
+        static const BYTE urlDer[] = { 0x80,0x11,'h','t','t','p',':','/','/','w','i','n','e','h','q','.','o','r','g' };
+        static const BYTE fileDer[] = { 0xa2,0x14,0x80,0x12,0x00,0x68,0x00,0x74,0x00,0x74,0x00,0x70,0x00,0x3a,0x00,0x2f,0x00,0x2f,0x22,0x6f,0x57,0x5b };
+        static const BYTE emptyMon[] = { 0xa1,0x14,0x04,0x10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x04,0x00 };
+        static BYTE monData[] = { 0xba,0xad,0xf0,0x0d };
+        static const BYTE monDer[] = { 0xa1,0x18,0x04,0x10,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0x04,0x04,0xba,0xad,0xf0,0x0d };
+        static const BYTE badMonDer[] = { 0xa1,0x19,0x04,0x11,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0xea,0x04,0x04,0xba,0xad,0xf0,0x0d };
+        static const BYTE asciiFileDer[] = { 0xa2,0x05,0x81,0x03,'a','b','c' };
+
+        SPC_LINK lnk;
+        BYTE buf[256], decbuf[256];
+        DWORD sz;
+
+        memset(&lnk, 0, sizeof lnk);
+        sz = sizeof buf;
+        CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && GetLastError() == (DWORD)E_INVALIDARG, "428: LinkEnc invalid choice");
+
+        lnk.dwLinkChoice = SPC_URL_LINK_CHOICE;
+        sz = sizeof buf;
+        CHECK(pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && sz == sizeof emptyUrl && !memcmp(buf, emptyUrl, sz), "428: LinkEnc emptyUrl");
+
+        lnk.pwszUrl = (LPWSTR)nihongo;
+        sz = 99;
+        CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && GetLastError() == CRYPT_E_INVALID_IA5_STRING && sz == 0, "428: LinkEnc bad IA5");
+
+        lnk.pwszUrl = url;
+        sz = sizeof buf;
+        CHECK(pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && sz == sizeof urlDer && !memcmp(buf, urlDer, sz), "428: LinkEnc url");
+
+        lnk.dwLinkChoice = SPC_FILE_LINK_CHOICE;
+        lnk.pwszFile = (LPWSTR)nihongo;
+        sz = sizeof buf;
+        CHECK(pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && sz == sizeof fileDer && !memcmp(buf, fileDer, sz), "428: LinkEnc file");
+
+        lnk.dwLinkChoice = SPC_MONIKER_LINK_CHOICE;
+        memset(&lnk.Moniker, 0, sizeof lnk.Moniker);
+        sz = sizeof buf;
+        CHECK(pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && sz == sizeof emptyMon && !memcmp(buf, emptyMon, sz), "428: LinkEnc emptyMon");
+
+        memset(lnk.Moniker.ClassId, 0xea, sizeof lnk.Moniker.ClassId);
+        lnk.Moniker.SerializedData.pbData = monData;
+        lnk.Moniker.SerializedData.cbData = sizeof monData;
+        sz = sizeof buf;
+        CHECK(pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && sz == sizeof monDer && !memcmp(buf, monDer, sz), "428: LinkEnc mon");
+
+        /* Decode all vectors */
+        sz = sizeof decbuf;
+        CHECK(pLnkDec(X509_ASN_ENCODING, NULL, emptyUrl, sizeof emptyUrl, 0, decbuf, &sz) &&
+              ((SPC_LINK *)decbuf)->dwLinkChoice == SPC_URL_LINK_CHOICE && ((SPC_LINK *)decbuf)->pwszUrl[0] == 0, "428: LinkDec emptyUrl");
+        sz = sizeof decbuf;
+        CHECK(pLnkDec(X509_ASN_ENCODING, NULL, urlDer, sizeof urlDer, 0, decbuf, &sz) &&
+              ((SPC_LINK *)decbuf)->dwLinkChoice == SPC_URL_LINK_CHOICE && !wcscmp(((SPC_LINK *)decbuf)->pwszUrl, url), "428: LinkDec url");
+        sz = sizeof decbuf;
+        CHECK(pLnkDec(X509_ASN_ENCODING, NULL, fileDer, sizeof fileDer, 0, decbuf, &sz) &&
+              ((SPC_LINK *)decbuf)->dwLinkChoice == SPC_FILE_LINK_CHOICE && !wcscmp(((SPC_LINK *)decbuf)->pwszFile, nihongo), "428: LinkDec file");
+        sz = sizeof decbuf;
+        CHECK(pLnkDec(X509_ASN_ENCODING, NULL, asciiFileDer, sizeof asciiFileDer, 0, decbuf, &sz) &&
+              ((SPC_LINK *)decbuf)->dwLinkChoice == SPC_FILE_LINK_CHOICE && !wcscmp(((SPC_LINK *)decbuf)->pwszFile, L"abc"), "428: LinkDec ascii file");
+        sz = sizeof decbuf;
+        CHECK(pLnkDec(X509_ASN_ENCODING, NULL, monDer, sizeof monDer, 0, decbuf, &sz) &&
+              ((SPC_LINK *)decbuf)->dwLinkChoice == SPC_MONIKER_LINK_CHOICE &&
+              ((SPC_LINK *)decbuf)->Moniker.ClassId[0] == 0xea &&
+              ((SPC_LINK *)decbuf)->Moniker.SerializedData.cbData == sizeof monData &&
+              !memcmp(((SPC_LINK *)decbuf)->Moniker.SerializedData.pbData, monData, sizeof monData), "428: LinkDec mon");
+        sz = sizeof decbuf;
+        CHECK(!pLnkDec(X509_ASN_ENCODING, NULL, badMonDer, sizeof badMonDer, 0, decbuf, &sz) &&
+              GetLastError() == CRYPT_E_BAD_ENCODE, "428: LinkDec badMon");
+    }
+
+    /* 3. WVTAsn1SpcPeImageData Encode/Decode (Wine byte vectors) */
+    if (pPeEnc && pPeDec) {
+        static const BYTE emptySeq[] = { 0x30,0x00 };
+        static BYTE flagB[] = { 1 };
+        static const BYTE onlyFlags[] = { 0x30,0x04,0x03,0x02,0x00,0x01 };
+        static const BYTE onlyEmptyFile[] = { 0x30,0x06,0xa0,0x04,0xa2,0x02,0x80,0x00 };
+        static const BYTE flagsEmptyFile[] = { 0x30,0x0a,0x03,0x02,0x00,0x01,0xa0,0x04,0xa2,0x02,0x80,0x00 };
+        static const WCHAR nihongo[] = { 'h','t','t','p',':','/','/',0x226f,0x575b,0 };
+        static const BYTE flagsFile[] = {
+            0x30,0x1c,0x03,0x02,0x00,0x01,0xa0,0x16,0xa2,0x14,0x80,0x12,0x00,0x68,0x00,
+            0x74,0x00,0x74,0x00,0x70,0x00,0x3a,0x00,0x2f,0x00,0x2f,0x22,0x6f,0x57,0x5b
+        };
+        SPC_PE_IMAGE_DATA img;
+        SPC_LINK lnk;
+        BYTE buf[256], decbuf[256];
+        DWORD sz;
+
+        memset(&img, 0, sizeof img);
+        memset(&lnk, 0, sizeof lnk);
+        sz = sizeof buf;
+        CHECK(pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && sz == sizeof emptySeq && !memcmp(buf, emptySeq, sz), "428: PeEnc empty");
+        img.Flags.cUnusedBits = 1;
+        sz = sizeof buf;
+        CHECK(pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && sz == sizeof emptySeq && !memcmp(buf, emptySeq, sz), "428: PeEnc unused-only");
+        img.pFile = &lnk;
+        sz = sizeof buf;
+        CHECK(!pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && GetLastError() == (DWORD)E_INVALIDARG, "428: PeEnc invalid link");
+        img.pFile = NULL;
+        img.Flags.cUnusedBits = 0; img.Flags.pbData = flagB; img.Flags.cbData = sizeof flagB;
+        sz = sizeof buf;
+        CHECK(pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && sz == sizeof onlyFlags && !memcmp(buf, onlyFlags, sz), "428: PeEnc onlyFlags");
+        img.Flags.cbData = 0; lnk.dwLinkChoice = SPC_FILE_LINK_CHOICE; img.pFile = &lnk;
+        sz = sizeof buf;
+        CHECK(pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && sz == sizeof onlyEmptyFile && !memcmp(buf, onlyEmptyFile, sz), "428: PeEnc onlyEmptyFile");
+        img.Flags.cbData = sizeof flagB;
+        sz = sizeof buf;
+        CHECK(pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && sz == sizeof flagsEmptyFile && !memcmp(buf, flagsEmptyFile, sz), "428: PeEnc flagsEmptyFile");
+        lnk.pwszFile = (LPWSTR)nihongo;
+        sz = sizeof buf;
+        CHECK(pPeEnc(X509_ASN_ENCODING, NULL, &img, buf, &sz) && sz == sizeof flagsFile && !memcmp(buf, flagsFile, sz), "428: PeEnc flagsFile");
+
+        sz = sizeof decbuf;
+        CHECK(pPeDec(X509_ASN_ENCODING, NULL, flagsFile, sizeof flagsFile, 0, decbuf, &sz) &&
+              ((SPC_PE_IMAGE_DATA *)decbuf)->Flags.cbData == 1 &&
+              ((SPC_PE_IMAGE_DATA *)decbuf)->Flags.pbData[0] == 1 &&
+              ((SPC_PE_IMAGE_DATA *)decbuf)->pFile != NULL &&
+              ((SPC_PE_IMAGE_DATA *)decbuf)->pFile->dwLinkChoice == SPC_FILE_LINK_CHOICE &&
+              !wcscmp(((SPC_PE_IMAGE_DATA *)decbuf)->pFile->pwszFile, nihongo), "428: PeDec flagsFile");
+        sz = 4;
+        CHECK(!pPeDec(X509_ASN_ENCODING, NULL, flagsFile, sizeof flagsFile, 0, decbuf, &sz) &&
+              GetLastError() == ERROR_MORE_DATA && sz > sizeof(SPC_PE_IMAGE_DATA), "428: PeDec ERROR_MORE_DATA");
+    }
+
+    /* 4. WVTAsn1SpcIndirectDataContent Encode/Decode (Wine byte vectors) */
+    if (pIdEnc && pIdDec) {
+        static const BYTE emptyId[] = { 0x30,0x0c,0x30,0x02,0x06,0x00,0x30,0x06,0x30,0x02,0x06,0x00,0x04,0x00 };
+        static const BYTE withDigAlg[] = {
+            0x30,0x27,0x30,0x02,0x06,0x00,0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,
+            0x1a,0x05,0x00,0x04,0x14,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,
+            0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14
+        };
+        static const BYTE withAllBadParam[] = {
+            0x30,0x35,0x30,0x0e,0x06,0x0a,0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x0f,
+            0x30,0x00,0x30,0x23,0x30,0x0b,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x74,0x65,0x73,
+            0x74,0x04,0x14,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,
+            0x0e,0x0f,0x10,0x11,0x12,0x13,0x14
+        };
+        static BYTE fakeDig[] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 };
+        static BYTE badParam[] = { 't','e','s','t' };
+        static BYTE emptySeq[] = { 0x30,0x00 };
+        SPC_INDIRECT_DATA_CONTENT id;
+        BYTE buf[256], decbuf[512];
+        DWORD sz;
+
+        memset(&id, 0, sizeof id);
+        sz = sizeof buf;
+        CHECK(pIdEnc(X509_ASN_ENCODING, NULL, &id, buf, &sz) && sz == sizeof emptyId && !memcmp(buf, emptyId, sz), "428: IdEnc empty");
+        id.Digest.cbData = sizeof fakeDig; id.Digest.pbData = fakeDig;
+        id.DigestAlgorithm.pszObjId = (LPSTR)szOID_OIWSEC_sha1;
+        sz = sizeof buf;
+        CHECK(pIdEnc(X509_ASN_ENCODING, NULL, &id, buf, &sz) && sz == sizeof withDigAlg && !memcmp(buf, withDigAlg, sz), "428: IdEnc dig+alg");
+        id.Data.pszObjId = (LPSTR)"1.3.6.1.4.1.311.2.1.15";
+        id.Data.Value.cbData = sizeof emptySeq; id.Data.Value.pbData = emptySeq;
+        id.DigestAlgorithm.Parameters.cbData = sizeof badParam; id.DigestAlgorithm.Parameters.pbData = badParam;
+        sz = sizeof buf;
+        CHECK(pIdEnc(X509_ASN_ENCODING, NULL, &id, buf, &sz) && sz == sizeof withAllBadParam && !memcmp(buf, withAllBadParam, sz), "428: IdEnc all");
+
+        sz = sizeof decbuf;
+        CHECK(pIdDec(X509_ASN_ENCODING, NULL, emptyId, sizeof emptyId, 0, decbuf, &sz) &&
+              ((SPC_INDIRECT_DATA_CONTENT *)decbuf)->Data.pszObjId &&
+              ((SPC_INDIRECT_DATA_CONTENT *)decbuf)->Data.pszObjId[0] == 0 &&
+              ((SPC_INDIRECT_DATA_CONTENT *)decbuf)->DigestAlgorithm.pszObjId &&
+              ((SPC_INDIRECT_DATA_CONTENT *)decbuf)->DigestAlgorithm.pszObjId[0] == 0, "428: IdDec empty");
+        sz = sizeof decbuf;
+        CHECK(pIdDec(X509_ASN_ENCODING, NULL, withDigAlg, sizeof withDigAlg, 0, decbuf, &sz) &&
+              !strcmp(((SPC_INDIRECT_DATA_CONTENT *)decbuf)->DigestAlgorithm.pszObjId, szOID_OIWSEC_sha1) &&
+              ((SPC_INDIRECT_DATA_CONTENT *)decbuf)->DigestAlgorithm.Parameters.cbData == 2 &&
+              ((SPC_INDIRECT_DATA_CONTENT *)decbuf)->Digest.cbData == sizeof fakeDig &&
+              !memcmp(((SPC_INDIRECT_DATA_CONTENT *)decbuf)->Digest.pbData, fakeDig, sizeof fakeDig), "428: IdDec dig+alg");
+        sz = sizeof decbuf;
+        CHECK(!pIdDec(X509_ASN_ENCODING, NULL, withAllBadParam, sizeof withAllBadParam, 0, decbuf, &sz) &&
+              GetLastError() == CRYPT_E_ASN1_EOD, "428: IdDec malformed param -> CRYPT_E_ASN1_EOD");
+    }
+
+    /* 5. WVTAsn1SpcSpOpusInfo Encode/Decode (Wine byte vectors) */
+    if (pOpEnc && pOpDec) {
+        static const WCHAR progName[] = L"A program";
+        static WCHAR winehq[] = L"http://winehq.org/";
+        static const BYTE emptySeq[] = { 0x30,0x00 };
+        static const BYTE opusProg[] = { 0x30,0x16,0xa0,0x14,0x80,0x12,0,0x41,0,0x20,0,0x70,0,0x72,0,0x6f,0,0x67,0,0x72,0,0x61,0,0x6d };
+        static const BYTE opusMore[] = { 0x30,0x16,0xa1,0x14,0x80,0x12,'h','t','t','p',':','/','/','w','i','n','e','h','q','.','o','r','g','/' };
+        static const BYTE opusPub[]  = { 0x30,0x16,0xa2,0x14,0x80,0x12,'h','t','t','p',':','/','/','w','i','n','e','h','q','.','o','r','g','/' };
+        SPC_SP_OPUS_INFO op;
+        SPC_LINK lnk;
+        BYTE buf[256], decbuf[512];
+        DWORD sz;
+
+        memset(&op, 0, sizeof op); memset(&lnk, 0, sizeof lnk);
+        sz = sizeof buf;
+        CHECK(pOpEnc(X509_ASN_ENCODING, NULL, &op, buf, &sz) && sz == sizeof emptySeq && !memcmp(buf, emptySeq, sz), "428: OpusEnc empty");
+        op.pwszProgramName = progName;
+        sz = sizeof buf;
+        CHECK(pOpEnc(X509_ASN_ENCODING, NULL, &op, buf, &sz) && sz == sizeof opusProg && !memcmp(buf, opusProg, sz), "428: OpusEnc prog");
+        op.pwszProgramName = NULL; op.pMoreInfo = &lnk;
+        sz = sizeof buf;
+        CHECK(!pOpEnc(X509_ASN_ENCODING, NULL, &op, buf, &sz) && GetLastError() == (DWORD)E_INVALIDARG, "428: OpusEnc invalid moreInfo");
+        lnk.dwLinkChoice = SPC_URL_LINK_CHOICE; lnk.pwszUrl = winehq;
+        sz = sizeof buf;
+        CHECK(pOpEnc(X509_ASN_ENCODING, NULL, &op, buf, &sz) && sz == sizeof opusMore && !memcmp(buf, opusMore, sz), "428: OpusEnc more");
+        op.pMoreInfo = NULL; op.pPublisherInfo = &lnk;
+        sz = sizeof buf;
+        CHECK(pOpEnc(X509_ASN_ENCODING, NULL, &op, buf, &sz) && sz == sizeof opusPub && !memcmp(buf, opusPub, sz), "428: OpusEnc pub");
+
+        /* Full round-trip with all 3 fields */
+        op.pwszProgramName = progName; op.pMoreInfo = &lnk; op.pPublisherInfo = &lnk;
+        sz = sizeof buf;
+        CHECK(pOpEnc(X509_ASN_ENCODING, NULL, &op, buf, &sz), "428: OpusEnc all3");
+        DWORD dsz = sizeof decbuf;
+        CHECK(pOpDec(X509_ASN_ENCODING, NULL, buf, sz, 0, decbuf, &dsz) &&
+              !wcscmp(((SPC_SP_OPUS_INFO *)decbuf)->pwszProgramName, progName) &&
+              ((SPC_SP_OPUS_INFO *)decbuf)->pMoreInfo && !wcscmp(((SPC_SP_OPUS_INFO *)decbuf)->pMoreInfo->pwszUrl, winehq) &&
+              ((SPC_SP_OPUS_INFO *)decbuf)->pPublisherInfo && !wcscmp(((SPC_SP_OPUS_INFO *)decbuf)->pPublisherInfo->pwszUrl, winehq),
+              "428: OpusDec all3 round-trip");
+    }
+
+    /* 6. WVTAsn1CatMemberInfo & WVTAsn1CatNameValue Encode/Decode (Wine byte vectors) */
+    if (pCmEnc && pCmDec && pCvEnc && pCvDec) {
+        static WCHAR foo[] = L"foo";
+        static const BYTE emptyCm[] = { 0x30,0x05,0x1e,0x00,0x02,0x01,0x00 };
+        static const BYTE fooCm[]   = { 0x30,0x0b,0x1e,0x06,0,0x66,0,0x6f,0,0x6f,0x02,0x01,0x00 };
+        static const BYTE emptyCv[] = { 0x30,0x07,0x1e,0x00,0x02,0x01,0x00,0x04,0x00 };
+        static const BYTE flagsCv[] = { 0x30,0x0a,0x1e,0x00,0x02,0x04,0xf0,0x0d,0xd0,0x0d,0x04,0x00 };
+        static BYTE aVal[] = { 1,2,3,4 };
+        static const BYTE valCv[]   = { 0x30,0x0b,0x1e,0x00,0x02,0x01,0x00,0x04,0x04,1,2,3,4 };
+        static const BYTE oddBmp[]  = { 0x30,0x06,0x1e,0x01,0x41,0x02,0x01,0x00 };
+        static const BYTE bigInt[]  = { 0x30,0x09,0x1e,0x00,0x02,0x05,0x01,0x02,0x03,0x04,0x05 };
+
+        CAT_MEMBERINFO cm;
+        CAT_NAMEVALUE cv;
+        BYTE buf[128], decbuf[256];
+        DWORD sz;
+
+        memset(&cm, 0, sizeof cm);
+        sz = sizeof buf;
+        CHECK(pCmEnc(X509_ASN_ENCODING, NULL, &cm, buf, &sz) && sz == sizeof emptyCm && !memcmp(buf, emptyCm, sz), "428: CmEnc empty");
+        cm.pwszSubjGuid = foo;
+        sz = sizeof buf;
+        CHECK(pCmEnc(X509_ASN_ENCODING, NULL, &cm, buf, &sz) && sz == sizeof fooCm && !memcmp(buf, fooCm, sz), "428: CmEnc foo");
+        sz = sizeof decbuf;
+        CHECK(pCmDec(X509_ASN_ENCODING, NULL, fooCm, sizeof fooCm, 0, decbuf, &sz) &&
+              !wcscmp(((CAT_MEMBERINFO *)decbuf)->pwszSubjGuid, foo) && ((CAT_MEMBERINFO *)decbuf)->dwCertVersion == 0, "428: CmDec foo");
+        sz = sizeof decbuf;
+        CHECK(!pCmDec(X509_ASN_ENCODING, NULL, oddBmp, sizeof oddBmp, 0, decbuf, &sz) && GetLastError() == CRYPT_E_ASN1_CORRUPT, "428: CmDec odd BMP");
+        CHECK(!pCmDec(X509_ASN_ENCODING, NULL, bigInt, sizeof bigInt, 0, decbuf, &sz) && GetLastError() == CRYPT_E_ASN1_LARGE, "428: CmDec large int");
+
+        memset(&cv, 0, sizeof cv);
+        sz = sizeof buf;
+        CHECK(pCvEnc(X509_ASN_ENCODING, NULL, &cv, buf, &sz) && sz == sizeof emptyCv && !memcmp(buf, emptyCv, sz), "428: CvEnc empty");
+        cv.fdwFlags = 0xf00dd00d;
+        sz = sizeof buf;
+        CHECK(pCvEnc(X509_ASN_ENCODING, NULL, &cv, buf, &sz) && sz == sizeof flagsCv && !memcmp(buf, flagsCv, sz), "428: CvEnc flags 0xf00dd00d");
+        cv.fdwFlags = 0; cv.Value.cbData = sizeof aVal; cv.Value.pbData = aVal;
+        sz = sizeof buf;
+        CHECK(pCvEnc(X509_ASN_ENCODING, NULL, &cv, buf, &sz) && sz == sizeof valCv && !memcmp(buf, valCv, sz), "428: CvEnc value");
+        sz = sizeof decbuf;
+        CHECK(pCvDec(X509_ASN_ENCODING, NULL, flagsCv, sizeof flagsCv, 0, decbuf, &sz) &&
+              ((CAT_NAMEVALUE *)decbuf)->fdwFlags == 0xf00dd00d, "428: CvDec flags 0xf00dd00d");
+        sz = sizeof decbuf;
+        CHECK(pCvDec(X509_ASN_ENCODING, NULL, valCv, sizeof valCv, CRYPT_DECODE_NOCOPY_FLAG, decbuf, &sz) &&
+              ((CAT_NAMEVALUE *)decbuf)->Value.cbData == sizeof aVal &&
+              ((CAT_NAMEVALUE *)decbuf)->Value.pbData == valCv + 9, "428: CvDec NOCOPY");
+    }
+
+    /* 7. WTHelperGetKnownUsages */
+    {
+        typedef BOOL (WINAPI *known_usages_t)(DWORD, PCCRYPT_OID_INFO **);
+        known_usages_t pKU = (known_usages_t)GetProcAddress(wt, "WTHelperGetKnownUsages");
+        CHECK(pKU != NULL, "428: WTHelperGetKnownUsages export");
+        if (pKU) {
+            PCCRYPT_OID_INFO *list = NULL;
+            CHECK(!pKU(1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "428: KU NULL");
+            CHECK(!pKU(0, &list) && GetLastError() == ERROR_INVALID_PARAMETER, "428: KU bad action");
+            CHECK(pKU(1, &list) && list != NULL && list[0] != NULL, "428: KU action=1");
+            if (list) {
+                int cnt = 0;
+                for (PCCRYPT_OID_INFO *p = list; *p; p++) {
+                    CHECK((*p)->dwGroupId == CRYPT_ENHKEY_USAGE_OID_GROUP_ID, "428: KU group=%lu", (unsigned long)(*p)->dwGroupId);
+                    cnt++;
+                }
+                CHECK(cnt >= 5, "428: KU count=%d", cnt);
+                CHECK(pKU(2, &list) && list == NULL, "428: KU action=2 free");
+                CHECK(pKU(2, &list), "428: KU action=2 on NULL");
+            }
+        }
+    }
+
+    /* 8. FindCertsByIssuer (wintrust AND softpub) */
+    {
+        typedef HRESULT (WINAPI *find_certs_t)(PCERT_CHAIN, DWORD *, DWORD *, BYTE *, DWORD, LPCWSTR, DWORD);
+        find_certs_t pFwt = (find_certs_t)GetProcAddress(wt, "FindCertsByIssuer");
+        find_certs_t pFsp = (find_certs_t)GetProcAddress(sp, "FindCertsByIssuer");
+        CHECK(pFwt != NULL && pFsp != NULL, "428: FindCertsByIssuer in wintrust & softpub");
+        if (pFwt && pFsp) {
+            DWORD cb = 0, cc = 0;
+            CHECK(pFwt(NULL, NULL, &cc, NULL, 0, NULL, 0) == E_INVALIDARG, "428: FindCerts NULL pcb");
+            CHECK(pFwt(NULL, &cb, NULL, NULL, 0, NULL, 0) == E_INVALIDARG, "428: FindCerts NULL pc");
+            CHECK(pFwt(NULL, &cb, &cc, NULL, 4, NULL, 0) == E_INVALIDARG, "428: FindCerts NULL pb with cb>0");
+            BYTE bogus_iss[] = { 0x30, 0x03, 0x31, 0x01, 0xFF };
+            CHECK(pFsp(NULL, &cb, &cc, bogus_iss, sizeof bogus_iss, NULL, 0) == CRYPT_E_NOT_FOUND && cc == 0 && cb == 0,
+                  "428: FindCerts bogus issuer -> CRYPT_E_NOT_FOUND");
+
+            HCERTSTORE my = CertOpenSystemStoreA(0, "MY");
+            PCCERT_CONTEXT added = NULL;
+            if (my && CertAddEncodedCertificateToStore(my, X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der,
+                                                       CERT_STORE_ADD_REPLACE_EXISTING, &added) && added) {
+                cb = 0; cc = 0;
+                HRESULT hr = pFwt(NULL, &cb, &cc, added->pCertInfo->Issuer.pbData, added->pCertInfo->Issuer.cbData, NULL, 0);
+                CHECK(hr == S_OK && cc >= 1 && cb >= sizeof(CERT_CHAIN), "428: FindCerts size query hr=%#lx cc=%lu cb=%lu",
+                      (unsigned long)hr, (unsigned long)cc, (unsigned long)cb);
+                DWORD small_cb = 4;
+                BYTE tiny[4];
+                CHECK(pFsp((PCERT_CHAIN)tiny, &small_cb, &cc, added->pCertInfo->Issuer.pbData, added->pCertInfo->Issuer.cbData, NULL, 0)
+                      == HRESULT_FROM_WIN32(ERROR_MORE_DATA), "428: FindCerts ERROR_MORE_DATA");
+                BYTE *outb = (BYTE *)malloc(cb);
+                if (outb) {
+                    DWORD out_cb = cb, out_cc = 0;
+                    hr = pFsp((PCERT_CHAIN)outb, &out_cb, &out_cc, added->pCertInfo->Issuer.pbData, added->pCertInfo->Issuer.cbData, NULL, 0);
+                    PCERT_CHAIN ch = (PCERT_CHAIN)outb;
+                    CHECK(hr == S_OK && out_cc >= 1 && ch->cCerts == 1 && ch->certs &&
+                          ch->certs[0].cbData == sizeof fx_leaf_der &&
+                          !memcmp(ch->certs[0].pbData, fx_leaf_der, sizeof fx_leaf_der), "428: FindCerts fill match");
+                    free(outb);
+                }
+                CertDeleteCertificateFromStore(added);
+            }
+            if (my) CertCloseStore(my, 0);
+        }
+    }
+
+    /* 9. CryptCATStoreFromHandle / HandleFromStore / SortedMemberInfo / VerifyMember / PauseService / IncludePEPageHashes */
+    {
+        typedef struct _CRYPTCATSTORE_428 {
+            DWORD cbStruct, dwPublicVersion;
+            LPWSTR pwszP7File;
+            HCRYPTPROV hProv;
+            DWORD dwEncodingType, fdwStoreFlags;
+            HANDLE hReserved, hAttrs;
+            HCRYPTMSG hCryptMsg;
+            HANDLE hSorted;
+        } CRYPTCATSTORE_428;
+        typedef CRYPTCATSTORE_428 *(WINAPI *store_from_h_t)(HANDLE);
+        typedef HANDLE (WINAPI *h_from_store_t)(CRYPTCATSTORE_428 *);
+        typedef CRYPTCATMEMBER *(WINAPI *alloc_sorted_t)(HANDLE, LPWSTR);
+        typedef void (WINAPI *free_sorted_t)(HANDLE, CRYPTCATMEMBER *);
+        typedef BOOL (WINAPI *verify_member_t)(HANDLE, CRYPTCATMEMBER *, LPVOID);
+        typedef BOOL (WINAPI *pause_svc_t)(DWORD, BOOL);
+        typedef void (WINAPI *set_pe_page_t)(BOOL);
+
+        store_from_h_t pStoreFromH = (store_from_h_t)GetProcAddress(wt, "CryptCATStoreFromHandle");
+        h_from_store_t pHFromStore = (h_from_store_t)GetProcAddress(wt, "CryptCATHandleFromStore");
+        alloc_sorted_t pAllocSorted = (alloc_sorted_t)GetProcAddress(wt, "CryptCATAllocSortedMemberInfo");
+        free_sorted_t  pFreeSorted  = (free_sorted_t)GetProcAddress(wt, "CryptCATFreeSortedMemberInfo");
+        verify_member_t pVerifyMem  = (verify_member_t)GetProcAddress(wt, "CryptCATVerifyMember");
+        pause_svc_t    pPauseSvc    = (pause_svc_t)GetProcAddress(wt, "CryptCATAdminPauseServiceForBackup");
+        set_pe_page_t  pSetPage     = (set_pe_page_t)GetProcAddress(wt, "WintrustSetDefaultIncludePEPageHashes");
+        CHECK(pStoreFromH && pHFromStore && pAllocSorted && pFreeSorted && pVerifyMem && pPauseSvc && pSetPage,
+              "428: catalog store/sorted/verify/pause/pagehash exports");
+
+        if (pPauseSvc) {
+            CHECK(pPauseSvc(0, FALSE) && pPauseSvc(0, TRUE), "428: PauseService pause+resume");
+            CHECK(!pPauseSvc(1, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER, "428: PauseService bad flags");
+        }
+        if (pStoreFromH && pHFromStore && pAllocSorted && pFreeSorted && pVerifyMem && pSetPage) {
+            CHECK(pStoreFromH(NULL) == NULL && pHFromStore(NULL) == NULL, "428: Store/Handle NULL");
+            pSetPage(TRUE);
+            WCHAR cat_p[MAX_PATH];
+            swprintf(cat_p, MAX_PATH, L"%ls\\store428.cat", tmp_dir);
+            HANDLE hc = CryptCATOpen(cat_p, CRYPTCAT_OPEN_CREATENEW, 0, CRYPTCAT_VERSION_2, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING);
+            pSetPage(FALSE);
+            CHECK(hc != INVALID_HANDLE_VALUE, "428: CryptCATOpen store428");
+            if (hc != INVALID_HANDLE_VALUE) {
+                CRYPTCATSTORE_428 *st = pStoreFromH(hc);
+                CHECK(st != NULL && st->cbStruct == sizeof(CRYPTCATSTORE_428) &&
+                      st->dwPublicVersion == CRYPTCAT_VERSION_2 &&
+                      (st->fdwStoreFlags & CRYPTCAT_OPEN_INCLUDE_PAGE_HASHES) != 0 &&
+                      pHFromStore(st) == hc, "428: StoreFromHandle/HandleFromStore + PageHashes flag");
+
+                BYTE dig[32];
+                for (int i = 0; i < 32; i++) dig[i] = (BYTE)(i + 1);
+                SIP_INDIRECT_DATA sid;
+                memset(&sid, 0, sizeof sid);
+                sid.Data.pszObjId = (LPSTR)"1.3.6.1.4.1.311.2.1.18";
+                sid.DigestAlgorithm.pszObjId = (LPSTR)"2.16.840.1.101.3.4.2.1";
+                sid.Digest.cbData = sizeof dig; sid.Digest.pbData = dig;
+                CRYPTCATMEMBER *m = CryptCATPutMemberInfo(hc, NULL, (LPWSTR)L"TAG428", NULL, 0x200, sizeof sid, (BYTE *)&sid);
+                CHECK(m != NULL, "428: PutMemberInfo TAG428");
+                if (m) {
+                    CRYPTCATMEMBER *sm = pAllocSorted(hc, (LPWSTR)L"TAG428");
+                    CHECK(sm != NULL && sm != m && sm->pwszReferenceTag && !wcscmp(sm->pwszReferenceTag, L"TAG428"),
+                          "428: AllocSortedMemberInfo deep copy");
+                    pFreeSorted(hc, sm);
+                    pFreeSorted(hc, NULL);
+                    CHECK(pAllocSorted(hc, (LPWSTR)L"NO_SUCH_TAG") == NULL && GetLastError() == ERROR_NOT_FOUND,
+                          "428: AllocSortedMemberInfo missing -> ERROR_NOT_FOUND");
+                    CHECK(pVerifyMem(hc, m, NULL), "428: VerifyMember structural OK");
+                }
+                CHECK(!pVerifyMem(hc, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "428: VerifyMember NULL");
+                CryptCATClose(hc);
+            }
+            DeleteFileW(cat_p);
+        }
+    }
+
+    /* 10. CDF member & member-attribute enumeration + VerifyMember on real files */
+    {
+        typedef CRYPTCATMEMBER *(WINAPI *cdf_enum_m_t)(CRYPTCATCDF *, CRYPTCATMEMBER *, PFN_CDF_PARSE_ERROR_CALLBACK);
+        typedef LPWSTR (WINAPI *cdf_enum_mtag_t)(CRYPTCATCDF *, LPWSTR, PFN_CDF_PARSE_ERROR_CALLBACK, CRYPTCATMEMBER **);
+        typedef LPWSTR (WINAPI *cdf_enum_mtagex_t)(CRYPTCATCDF *, LPWSTR, PFN_CDF_PARSE_ERROR_CALLBACK, CRYPTCATMEMBER **, BOOL, LPVOID);
+        typedef CRYPTCATATTRIBUTE *(WINAPI *cdf_enum_a_t)(CRYPTCATCDF *, CRYPTCATMEMBER *, CRYPTCATATTRIBUTE *, PFN_CDF_PARSE_ERROR_CALLBACK);
+        typedef CRYPTCATATTRIBUTE *(WINAPI *cdf_enum_atag_t)(CRYPTCATCDF *, LPWSTR, CRYPTCATMEMBER *, CRYPTCATATTRIBUTE *, PFN_CDF_PARSE_ERROR_CALLBACK);
+        typedef BOOL (WINAPI *verify_member_t)(HANDLE, CRYPTCATMEMBER *, LPVOID);
+
+        cdf_enum_m_t      pEnumM     = (cdf_enum_m_t)GetProcAddress(wt, "CryptCATCDFEnumMembers");
+        cdf_enum_mtag_t   pEnumMTag  = (cdf_enum_mtag_t)GetProcAddress(wt, "CryptCATCDFEnumMembersByCDFTag");
+        cdf_enum_mtagex_t pEnumMEx   = (cdf_enum_mtagex_t)GetProcAddress(wt, "CryptCATCDFEnumMembersByCDFTagEx");
+        cdf_enum_a_t      pEnumA     = (cdf_enum_a_t)GetProcAddress(wt, "CryptCATCDFEnumAttributes");
+        cdf_enum_atag_t   pEnumATag  = (cdf_enum_atag_t)GetProcAddress(wt, "CryptCATCDFEnumAttributesWithCDFTag");
+        verify_member_t   pVerifyMem = (verify_member_t)GetProcAddress(wt, "CryptCATVerifyMember");
+        CHECK(pEnumM && pEnumMTag && pEnumMEx && pEnumA && pEnumATag, "428: all 5 CDF enum exports");
+
+        WCHAR f1[MAX_PATH], f2[MAX_PATH], cdf_p[MAX_PATH], cat_p[MAX_PATH];
+        swprintf(f1, MAX_PATH, L"%ls\\m1_428.bin", tmp_dir);
+        swprintf(f2, MAX_PATH, L"%ls\\m2_428.bin", tmp_dir);
+        swprintf(cdf_p, MAX_PATH, L"%ls\\enum428.cdf", tmp_dir);
+        swprintf(cat_p, MAX_PATH, L"%ls\\enum428.cat", tmp_dir);
+
+        HANDLE h1 = CreateFileW(f1, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h1 != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(h1, "payload-one-428", 15, &wr, NULL); CloseHandle(h1); }
+        HANDLE h2 = CreateFileW(f2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h2 != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(h2, "payload-two-428", 15, &wr, NULL); CloseHandle(h2); }
+
+        const char *cdf_txt =
+            "[CatalogHeader]\r\n"
+            "Name=enum428.cat\r\n"
+            "CatalogVersion=2\r\n"
+            "HashAlgorithms=SHA256\r\n"
+            "[CatalogFiles]\r\n"
+            "<hash>TagOne=m1_428.bin\r\n"
+            "<hash>TagOneATTR1=0x10010001:Comment:hello-428\r\n"
+            "<hash>TagOneATTR2=MALFORMED_ATTR\r\n"
+            "MissingTag=does_not_exist_428.bin\r\n"
+            "TagTwo=m2_428.bin\r\n"
+            "TagTwoATTR1=0x10020001:OidTag:1.2.3.4\r\n";
+        HANDLE hc = CreateFileW(cdf_p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hc != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hc, cdf_txt, (DWORD)strlen(cdf_txt), &wr, NULL); CloseHandle(hc); }
+
+        g_cdf428_errs = 0;
+        CRYPTCATCDF *cdf = CryptCATCDFOpen(cdf_p, test_cdf428_err_cb);
+        CHECK(cdf != NULL && g_cdf428_errs == 0, "428: CryptCATCDFOpen enum428.cdf");
+        if (cdf && pEnumM && pEnumMTag && pEnumMEx && pEnumA && pEnumATag) {
+            CRYPTCATMEMBER *m1 = NULL, *m2 = NULL;
+            LPWSTR t1 = pEnumMEx(cdf, NULL, test_cdf428_err_cb, &m1, TRUE, NULL);
+            CHECK(t1 && !wcscmp(t1, L"<hash>TagOne") && m1 && m1->pwszReferenceTag && wcslen(m1->pwszReferenceTag) == 64,
+                  "428: EnumMembersByCDFTagEx #1 <hash>TagOne (SHA256 hex tag)");
+
+            g_cdf428_errs = 0;
+            LPWSTR t2 = pEnumMEx(cdf, t1, test_cdf428_err_cb, &m2, TRUE, NULL);
+            CHECK(t2 && !wcscmp(t2, L"TagTwo") && m2 && m2->pwszReferenceTag && !wcscmp(m2->pwszReferenceTag, L"TagTwo") &&
+                  g_cdf428_errs == 1 && g_cdf428_areas[0] == CRYPTCAT_E_AREA_MEMBER &&
+                  g_cdf428_codes[0] == CRYPTCAT_E_CDF_MEMBER_FILENOTFOUND,
+                  "428: EnumMembersByCDFTagEx skipped missing file & returned TagTwo");
+            CRYPTCATMEMBER *m_end = NULL;
+            CHECK(pEnumMEx(cdf, t2, test_cdf428_err_cb, &m_end, TRUE, NULL) == NULL && m_end == NULL,
+                  "428: EnumMembersByCDFTagEx end");
+
+            /* Idempotent EnumMembers & EnumMembersByCDFTag */
+            CRYPTCATMEMBER *m1_again = pEnumM(cdf, NULL, NULL);
+            CHECK(m1_again == m1, "428: EnumMembers restart returns m1");
+            CRYPTCATMEMBER *m_tag = NULL;
+            LPWSTR t1_again = pEnumMTag(cdf, NULL, NULL, &m_tag);
+            CHECK(t1_again == t1 && m_tag == m1, "428: EnumMembersByCDFTag restart returns t1/m1");
+
+            /* Member attribute enumeration */
+            g_cdf428_errs = 0;
+            CRYPTCATATTRIBUTE *a1 = pEnumATag(cdf, t1, m1, NULL, test_cdf428_err_cb);
+            CHECK(a1 && a1->pwszReferenceTag && !wcscmp(a1->pwszReferenceTag, L"Comment") &&
+                  a1->pbValue && !wcscmp((const WCHAR *)a1->pbValue, L"hello-428"),
+                  "428: EnumAttributesWithCDFTag #1 Comment");
+            CHECK(pEnumATag(cdf, t1, m1, a1, test_cdf428_err_cb) == NULL &&
+                  g_cdf428_errs == 1 && g_cdf428_areas[0] == CRYPTCAT_E_AREA_ATTRIBUTE &&
+                  g_cdf428_codes[0] == CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES,
+                  "428: EnumAttributesWithCDFTag malformed attr callback + end");
+
+            CRYPTCATATTRIBUTE *a2 = pEnumA(cdf, m2, NULL, test_cdf428_err_cb);
+            CHECK(a2 && a2->pwszReferenceTag && !wcscmp(a2->pwszReferenceTag, L"OidTag") &&
+                  a2->pbValue && !strcmp((const char *)a2->pbValue, "1.2.3.4"),
+                  "428: EnumAttributes m2 OidTag");
+            CHECK(pEnumA(cdf, m2, a2, NULL) == NULL, "428: EnumAttributes m2 end");
+
+            /* VerifyMember on real file + tampered file */
+            if (pVerifyMem && m1) {
+                CHECK(pVerifyMem(cdf->hCATStore, m1, NULL), "428: VerifyMember on CDF member matches file");
+                HANDLE ht = CreateFileW(f1, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (ht != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(ht, "TAMPERED-428", 12, &wr, NULL); CloseHandle(ht); }
+                CHECK(!pVerifyMem(cdf->hCATStore, m1, NULL) && GetLastError() == (DWORD)TRUST_E_BAD_DIGEST,
+                      "428: VerifyMember detects tampered file");
+            }
+
+            /* NULL / invalid arg checks */
+            CHECK(pEnumM(NULL, NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "428: EnumMembers NULL");
+            CHECK(pEnumA(cdf, NULL, NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "428: EnumAttributes NULL member");
+            CHECK(pEnumATag(cdf, NULL, m1, NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "428: EnumAttributesWithCDFTag NULL tag");
+
+            CryptCATCDFClose(cdf);
+        }
+        DeleteFileW(f1); DeleteFileW(f2); DeleteFileW(cdf_p); DeleteFileW(cat_p);
+    }
+
+    /* 11. Default usage, Office policy, PersonalTrustDB, and *DllRegisterServer/*UnregisterServer */
+    {
+        typedef BOOL (WINAPI *get_def_t)(DWORD, const char *, CRYPT_PROVIDER_DEFUSAGE *);
+        typedef BOOL (WINAPI *def_cb_t)(const char *, CRYPT_PROVIDER_DEFUSAGE *);
+        typedef HRESULT (WINAPI *policy_t)(CRYPT_PROVIDER_DATA *);
+        typedef BOOL (WINAPI *open_db_t)(HWND);
+        typedef BOOL (WINAPI *open_db_ex_t)(HWND, DWORD, PVOID *);
+        typedef BOOL (WINAPI *add_pages_t)(LPVOID, DWORD, LPVOID);
+        typedef HRESULT (WINAPI *reg_srv_t)(void);
+
+        get_def_t pGetDef = (get_def_t)GetProcAddress(wt, "WintrustGetDefaultForUsage");
+        def_cb_t  pLoadWT = (def_cb_t)GetProcAddress(wt, "SoftpubLoadDefUsageCallData");
+        def_cb_t  pFreeWT = (def_cb_t)GetProcAddress(wt, "SoftpubFreeDefUsageCallData");
+        def_cb_t  pLoadSP = (def_cb_t)GetProcAddress(sp, "SoftpubLoadDefUsageCallData");
+        def_cb_t  pFreeSP = (def_cb_t)GetProcAddress(sp, "SoftpubFreeDefUsageCallData");
+        policy_t  pOffInitWT = (policy_t)GetProcAddress(wt, "OfficeInitializePolicy");
+        policy_t  pOffClnWT  = (policy_t)GetProcAddress(wt, "OfficeCleanupPolicy");
+        policy_t  pOffInitSP = (policy_t)GetProcAddress(sp, "OfficeInitializePolicy");
+        policy_t  pOffClnSP  = (policy_t)GetProcAddress(sp, "OfficeCleanupPolicy");
+        open_db_t    pOpenDB   = (open_db_t)GetProcAddress(wt, "OpenPersonalTrustDBDialog");
+        open_db_ex_t pOpenDBEx = (open_db_ex_t)GetProcAddress(wt, "OpenPersonalTrustDBDialogEx");
+        add_pages_t  pAddPgWT  = (add_pages_t)GetProcAddress(wt, "AddPersonalTrustDBPages");
+        add_pages_t  pAddPgSP  = (add_pages_t)GetProcAddress(sp, "AddPersonalTrustDBPages");
+        reg_srv_t pSpReg   = (reg_srv_t)GetProcAddress(wt, "SoftpubDllRegisterServer");
+        reg_srv_t pSpUnreg = (reg_srv_t)GetProcAddress(wt, "SoftpubDllUnregisterServer");
+        reg_srv_t pSpDllReg   = (reg_srv_t)GetProcAddress(sp, "DllRegisterServer");
+        reg_srv_t pSpDllUnreg = (reg_srv_t)GetProcAddress(sp, "DllUnregisterServer");
+        reg_srv_t pCatReg   = (reg_srv_t)GetProcAddress(wt, "mscat32DllRegisterServer");
+        reg_srv_t pCatUnreg = (reg_srv_t)GetProcAddress(wt, "mscat32DllUnregisterServer");
+        reg_srv_t pSipReg   = (reg_srv_t)GetProcAddress(wt, "mssip32DllRegisterServer");
+        reg_srv_t pSipUnreg = (reg_srv_t)GetProcAddress(wt, "mssip32DllUnregisterServer");
+
+        CHECK(pGetDef && pLoadWT && pFreeWT && pLoadSP && pFreeSP &&
+              pOffInitWT && pOffClnWT && pOffInitSP && pOffClnSP &&
+              pOpenDB && pOpenDBEx && pAddPgWT && pAddPgSP &&
+              pSpReg && pSpUnreg && pSpDllReg && pSpDllUnreg &&
+              pCatReg && pCatUnreg && pSipReg && pSipUnreg, "428: all policy/reg/ui exports in wintrust & softpub");
+
+        if (pSpReg && pSpUnreg && pCatReg && pCatUnreg && pSipReg && pSipUnreg) {
+            CHECK(pSpReg() == S_OK, "428: SoftpubDllRegisterServer");
+            CHECK(pCatReg() == S_OK && pCatUnreg() == S_OK, "428: mscat32 register/unregister");
+            CHECK(pSipReg() == S_OK && pSipUnreg() == S_OK, "428: mssip32 register/unregister");
+        }
+        if (pGetDef && pLoadWT && pFreeWT && pLoadSP && pFreeSP) {
+            GUID custom_g = { 0x42842801, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } };
+            CRYPT_PROVIDER_REGDEFUSAGE rdu;
+            memset(&rdu, 0, sizeof rdu);
+            rdu.cbStruct = sizeof rdu;
+            rdu.pgActionID = &custom_g;
+            rdu.pwszDllName = (WCHAR *)L"WINTRUST.DLL";
+            rdu.pwszLoadCallbackDataFunctionName = (char *)"SoftpubLoadDefUsageCallData";
+            rdu.pwszFreeCallbackDataFunctionName = (char *)"SoftpubFreeDefUsageCallData";
+            CHECK(WintrustAddDefaultForUsage("1.3.6.1.4.1.99999.428", &rdu), "428: AddDefaultForUsage custom");
+
+            CRYPT_PROVIDER_DEFUSAGE du;
+            memset(&du, 0, sizeof du);
+            du.cbStruct = sizeof du;
+            CHECK(pGetDef(DWACTION_ALLOCANDFILL, "1.3.6.1.4.1.99999.428", &du) &&
+                  memcmp(&du.gActionID, &custom_g, sizeof custom_g) == 0, "428: GetDefaultForUsage custom");
+            CHECK(pGetDef(DWACTION_FREE, "1.3.6.1.4.1.99999.428", &du), "428: GetDefaultForUsage FREE");
+
+            /* Built-in fallback usage */
+            memset(&du, 0, sizeof du); du.cbStruct = sizeof du;
+            CHECK(pGetDef(DWACTION_ALLOCANDFILL, "1.3.6.1.5.5.7.3.1", &du), "428: GetDefaultForUsage ServerAuth");
+            CHECK(!pGetDef(DWACTION_ALLOCANDFILL, "1.3.6.1.4.1.99999.99999", &du) && GetLastError() == ERROR_FILE_NOT_FOUND,
+                  "428: GetDefaultForUsage unknown OID -> ERROR_FILE_NOT_FOUND");
+            CHECK(!pGetDef(99, "1.3.6.1.5.5.7.3.1", &du) && GetLastError() == ERROR_INVALID_PARAMETER, "428: GetDefault bad action");
+            CHECK(!pLoadSP(NULL, &du) && GetLastError() == ERROR_INVALID_PARAMETER, "428: SoftpubLoadDefUsage NULL OID");
+            CHECK(pLoadWT("1.3.6.1.5.5.7.3.3", &du) && pFreeSP("1.3.6.1.5.5.7.3.3", &du), "428: SoftpubLoad/FreeDefUsage");
+        }
+        if (pOffInitWT && pOffClnWT && pOffInitSP && pOffClnSP) {
+            CRYPT_PROVIDER_DATA pd;
+            memset(&pd, 0, sizeof pd); pd.cbStruct = sizeof pd;
+            CHECK(pOffInitWT(&pd) == S_OK && pOffClnWT(&pd) == S_OK &&
+                  pOffInitSP(&pd) == S_OK && pOffClnSP(&pd) == S_OK, "428: OfficeInitialize/Cleanup valid");
+            CHECK(pOffInitWT(NULL) == E_INVALIDARG && pOffClnSP(NULL) == E_INVALIDARG, "428: OfficeInitialize/Cleanup NULL");
+            GUID office_g = { 0x5555c2cd, 0x17fb, 0x11d1, { 0x85, 0xc4, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee } };
+            CRYPT_PROVIDER_FUNCTIONS pf;
+            memset(&pf, 0, sizeof pf); pf.cbStruct = sizeof pf;
+            CHECK(WintrustLoadFunctionPointers(&office_g, &pf) && pf.pfnInitialize && pf.pfnCleanupPolicy,
+                  "428: LoadFunctionPointers OFFICESIGN_ACTION_VERIFY");
+        }
+        if (pOpenDB && pOpenDBEx && pAddPgWT && pAddPgSP) {
+            CHECK(pOpenDBEx(NULL, 0x00000001 /* WT_TRUSTDBDIALOG_NO_UI_FLAG */, NULL), "428: OpenPersonalTrustDBDialogEx NO_UI -> TRUE");
+            CHECK(!pOpenDBEx(NULL, 0x80000000, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "428: OpenPersonalTrustDBDialogEx bad flags");
+            void *nonnull = (void *)0x1234;
+            CHECK(!pOpenDBEx(NULL, 0x00000001, &nonnull) && GetLastError() == ERROR_INVALID_PARAMETER, "428: OpenPersonalTrustDBDialogEx non-NULL reserved");
+            CHECK(!pOpenDB((HWND)(ULONG_PTR)0xDEAD) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+                  "428: OpenPersonalTrustDBDialog invalid HWND -> ERROR_INVALID_WINDOW_HANDLE");
+            CHECK(!pOpenDB(NULL) && GetLastError() == ERROR_CANCELLED, "428: OpenPersonalTrustDBDialog NULL -> ERROR_CANCELLED");
+            CHECK(!pAddPgWT(NULL, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "428: AddPersonalTrustDBPages NULL -> ERROR_INVALID_PARAMETER");
+            DWORD dummy = 1;
+            CHECK(!pAddPgSP(&dummy, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED, "428: AddPersonalTrustDBPages headless -> ERROR_NOT_SUPPORTED");
+        }
+        if (pSpUnreg && pSpDllReg) {
+            CHECK(pSpUnreg() == S_OK && pSpDllReg() == S_OK, "428: SoftpubUnregister + softpub!DllRegisterServer");
+        }
+    }
+
+    FreeLibrary(sp);
+    FreeLibrary(wt);
+}
+
 int main(void)
 {
     WCHAR tmp_base[MAX_PATH], tmp_dir[MAX_PATH], self_exe[MAX_PATH];
@@ -4935,6 +5641,7 @@ int main(void)
     test_cryptsp_sysfn_428();
     test_gamingtcui();
     test_fwpuclnt_428();
+    test_wintrust_428(tmp_dir);
 
     RemoveDirectoryW(tmp_dir);
     printf(fails ? "WINTRUST_CRYPTNET FAILED (%d/%d)\n" : "WINTRUST_CRYPTNET OK (%d checks)\n", fails ? fails : checks, checks);
