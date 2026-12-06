@@ -972,8 +972,9 @@ enum : ULONG { MOD_LCTRL = 0x01, MOD_LSHIFT = 0x02, MOD_LALT = 0x04, MOD_RCTRL =
 typedef BOOLEAN (WINAPI *InsertScanCodes)(void *ctx, char *codes, ULONG len);
 
 /* hidpi.h gives the callback no calling convention: on i386 keep esp across the call so a cdecl
- * callback works as well as a stdcall one */
-BOOLEAN insert_codes(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
+ * callback works as well as a stdcall one. noipa prevents GCC IPA-modref from treating the inline
+ * asm as opaque to guest side effects and dead-storing state across callback execution. */
+[[gnu::noinline, gnu::noipa]] BOOLEAN insert_codes(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
 {
 #if defined(__i386__)
     struct { InsertScanCodes fn; void *ctx; uint8_t *codes; ULONG n; } a = { fn, ctx, codes, n };

@@ -500,17 +500,47 @@ static WINAPI DWORD tt_InternetSetFilePointer(HANDLE r, LONG dist, LONG *high, D
 }
 
 /* ---- headers ---- */
+static std::vector<WCHAR> utf8_to_w(const std::string &s)
+{
+    std::vector<WCHAR> out;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t nul = s.find('\0', pos);
+        size_t end = nul == std::string::npos ? s.size() : nul;
+        if (end > pos) {
+            tt::U16 w(s.data() + pos, (int)(end - pos));
+            if (w.c_str()) {
+                size_t wl = tt_wcslen(w.c_str());
+                out.insert(out.end(), w.c_str(), w.c_str() + wl);
+            }
+        }
+        if (nul == std::string::npos) break;
+        out.push_back(0);
+        pos = nul + 1;
+    }
+    return out;
+}
 template <class C> static BOOL put_string(const std::string &s, void *buf, DWORD *len)
 {
-    size_t chars = s.size(), need = (chars + 1) * sizeof(C);
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    C *o = (C *)buf;
-    if (sizeof(C) == 1) memcpy(o, s.data(), chars);
-    else { tt::U16 w(s.c_str()); size_t wl = 0; if (s.find('\0') == std::string::npos && w.c_str()) { wl = tt_wcslen(w.c_str()); if ((wl + 1) * 2 > *len) { *len = (DWORD)((wl + 1) * 2); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; } memcpy(o, w.c_str(), wl * 2); chars = wl; } else for (size_t i = 0; i < chars; i++) o[i] = (C)(unsigned char)s[i]; }
-    o[chars] = 0;
-    *len = (DWORD)(chars * sizeof(C));
-    return TRUE;
+    if constexpr (sizeof(C) == 1) {
+        size_t chars = s.size(), need = chars + 1;
+        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        char *o = (char *)buf;
+        if (chars) memcpy(o, s.data(), chars);
+        o[chars] = 0;
+        *len = (DWORD)chars;
+        return TRUE;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(s);
+        size_t chars = w.size(), need = (chars + 1) * sizeof(WCHAR);
+        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        WCHAR *o = (WCHAR *)buf;
+        if (chars) memcpy(o, w.data(), chars * sizeof(WCHAR));
+        o[chars] = 0;
+        *len = (DWORD)(chars * sizeof(WCHAR));
+        return TRUE;
+    }
 }
 template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD *len, DWORD *index)
 {
@@ -877,21 +907,22 @@ static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st
 static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
 {
-    (void)f;
     if (!in || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = tt_http_escape_path(in);
+    std::string s = (f & 0x20000000u /* ICU_NO_ENCODE */) ? std::string(in) : tt_http_escape_path(in);
     if (!out || *len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(out, s.c_str(), s.size() + 1); *len = (DWORD)s.size();
     return TRUE;
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWORD *len, DWORD f)
 {
-    (void)f;
     if (!in || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = tt_http_escape_path(u8(in));
-    if (!out || *len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    for (size_t i = 0; i <= s.size(); i++) out[i] = (WCHAR)(unsigned char)s[i];
-    *len = (DWORD)s.size();
+    std::string s = (f & 0x20000000u /* ICU_NO_ENCODE */) ? u8(in) : tt_http_escape_path(u8(in));
+    tt::U16 w(s.c_str());
+    size_t wl = w.c_str() ? tt_wcslen(w.c_str()) : 0;
+    if (!out || *len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (wl) memcpy(out, w.c_str(), wl * sizeof(WCHAR));
+    out[wl] = 0;
+    *len = (DWORD)wl;
     return TRUE;
 }
 /* URL cache: Titania does not keep an IE disk cache (matching InternetSetFilePointer's no-cache semantics);

@@ -60,7 +60,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
-    if (dc && dc->mf && bi) { tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop); return abs(sh); }
+    if (dc && dc->mf && bi) { tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop); return sh == INT_MIN ? INT_MAX : abs(sh); }
     dib_info d;
     if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
     gdi_bitmap view; dib_to_view(d, bits, &view);

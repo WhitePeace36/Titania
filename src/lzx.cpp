@@ -272,13 +272,15 @@ bool tt_lzx::frame_impl(const uint8_t *in, size_t n, uint8_t *out, size_t ulen)
             if (out[i] != 0xE8) { i++; cur++; continue; }
             int32_t abs = (int32_t)((uint32_t)out[i + 1] | (uint32_t)out[i + 2] << 8 | (uint32_t)out[i + 3] << 16 | (uint32_t)out[i + 4] << 24);
             if (abs >= -cur && abs < size) {
-                uint32_t rel = (uint32_t)(abs >= 0 ? abs - cur : abs + size);
+                uint32_t rel = abs >= 0 ? (uint32_t)abs - (uint32_t)cur : (uint32_t)abs + (uint32_t)size;
                 out[i + 1] = (uint8_t)rel; out[i + 2] = (uint8_t)(rel >> 8); out[i + 3] = (uint8_t)(rel >> 16); out[i + 4] = (uint8_t)(rel >> 24);
             }
             i += 5; cur += 5;
         }
     }
-    st.intel_pos += (int32_t)ulen;
-    st.frames++;
+    if (st.frames < 32768) {
+        st.intel_pos += (int32_t)ulen;
+        st.frames++;
+    }
     return true;
 }

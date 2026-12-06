@@ -1035,15 +1035,23 @@ static WINAPI BOOL tt_WintrustAddDefaultForUsage(const char *pszUsageOID, CRYPT_
 
 static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROVIDER_FUNCTIONS_ *pPfns)
 {
-    if (!pPfns || !tt_mem_readable(pPfns, sizeof *pPfns)) return FALSE;
+    if (!pPfns || !tt_mem_readable(pPfns, sizeof(DWORD))) return FALSE;
     if (!pgActionID || !tt_mem_readable(pgActionID, sizeof *pgActionID)) return fail(ERROR_INVALID_PARAMETER);
-    if (pPfns->cbStruct != sizeof *pPfns) return FALSE;
+    constexpr DWORD min_cb = (DWORD)offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnCleanupPolicy);
+    DWORD cb = pPfns->cbStruct;
+    if (cb < min_cb) return FALSE;
+    size_t copy_sz = std::min<size_t>(cb, sizeof *pPfns);
+    if (!tt_mem_writable(pPfns, copy_sz)) return FALSE;
 
     {
         tt::ScopedLock l(action_lock);
         if (g_action_cache) {
             for (const auto &e : *g_action_cache) {
-                if (guid_eq(e.guid, *pgActionID)) { *pPfns = e.pfns; return TRUE; }
+                if (guid_eq(e.guid, *pgActionID)) {
+                    memcpy(pPfns, &e.pfns, copy_sz);
+                    pPfns->cbStruct = cb;
+                    return TRUE;
+                }
             }
         }
     }
@@ -1121,7 +1129,8 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
         }
     }
 
-    *pPfns = f;
+    memcpy(pPfns, &f, copy_sz);
+    pPfns->cbStruct = cb;
     {
         tt::ScopedLock l(action_lock);
         if (!g_action_cache) g_action_cache = new std::vector<ActionCacheEntry>();

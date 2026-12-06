@@ -22,86 +22,147 @@ extern bool tt_is_builtin_dll(const char *lname);
 
 bool tt_builtin_image_at(const char *unix_path);   /* builtin_programs.cpp */
 namespace {
-/* ---- reading RT_VERSION from a PE file */
-bool read_file(const char *path, std::vector<uint8_t> &out)
+/* ---- reading RT_VERSION from a PE file via pread (headers + resource directory + RT_VERSION block only) */
+struct pe_section { uint32_t vaddr, vsize, raw, rawsize; };
+
+bool pread_all(int fd, void *buf, size_t n, uint64_t off)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) || st.st_size < 64 || st.st_size > (1LL << 31)) { close(fd); return false; }
-    out.resize((size_t)st.st_size);
+    uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
-    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
-    close(fd);
-    return got == out.size();
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        got += (size_t)r;
+    }
+    return true;
 }
-/* a file's bytes: read into memory, or mapped */
-struct bytes {
-    const uint8_t *p; size_t n;
-    bytes(const std::vector<uint8_t> &v) : p(v.data()), n(v.size()) {}
-    bytes(const uint8_t *p_, size_t n_) : p(p_), n(n_) {}
-    size_t size() const { return n; }
-    const uint8_t *data() const { return p; }
-    uint8_t operator[](size_t i) const { return p[i]; }
-};
-template <class T> bool rd(const bytes &f, size_t off, T *v) { if (off > f.size() || sizeof(T) > f.size() - off) return false; memcpy(v, f.data() + off, sizeof(T)); return true; }
-/* the file offset of an RVA */
-bool rva_to_off(const bytes &f, size_t sec_off, int nsec, uint32_t rva, size_t *off)
+
+bool rva_to_off(const std::vector<pe_section> &secs, uint64_t fsize, uint32_t rva, uint64_t *off)
 {
-    for (int i = 0; i < nsec; i++) {
-        uint32_t vaddr, vsize, raw, rawsize;
-        if ((size_t)i * 40 > f.size() || sec_off > f.size() - (size_t)i * 40) return false;
-        size_t s = sec_off + (size_t)i * 40;
-        if (!rd(f, s + 12, &vaddr) || !rd(f, s + 8, &vsize) || !rd(f, s + 20, &raw) || !rd(f, s + 16, &rawsize)) return false;
-        uint32_t size = vsize > rawsize ? vsize : rawsize;
-        if (rva >= vaddr && rva - vaddr < size) {
-            uint64_t o = (uint64_t)raw + (uint64_t)(rva - vaddr);
-            if (o > f.size()) return false;
-            *off = (size_t)o;
+    for (const pe_section &s : secs) {
+        uint32_t size = s.vsize > s.rawsize ? s.vsize : s.rawsize;
+        if (rva >= s.vaddr && rva - s.vaddr < size) {
+            uint64_t o = (uint64_t)s.raw + (uint64_t)(rva - s.vaddr);
+            if (o > fsize) return false;
+            *off = o;
             return true;
         }
     }
     return false;
 }
-bool version_resource(const bytes &f, std::vector<uint8_t> &out)
+
+bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *have_file = nullptr)
 {
-    uint32_t pe; uint16_t nsec, optsize, magic;
-    if (f.size() < 64 || f[0] != 'M' || f[1] != 'Z' || !rd(f, 0x3C, &pe)) return false;
-    size_t pe_s = pe;
-    if (pe_s > f.size() || f.size() - pe_s < 26 || !rd(f, pe_s + 6, &nsec) || !rd(f, pe_s + 20, &optsize) || !rd(f, pe_s + 24, &magic)) return false;
-    size_t dd_off = 24 + (magic == 0x20B ? 112 : 96);
-    if (f.size() - pe_s < dd_off + 24) return false;
-    size_t dd = pe_s + dd_off;   /* the data directories */
-    uint32_t res_rva, res_size;
-    if (!rd(f, dd + 2 * 8, &res_rva) || !rd(f, dd + 2 * 8 + 4, &res_size) || !res_rva) return false;
-    if (f.size() - pe_s < (size_t)24 + optsize) return false;
-    size_t sec_off = pe_s + 24 + optsize;
-    size_t root;
-    if (!rva_to_off(f, sec_off, nsec, res_rva, &root)) return false;
+    if (have_file) *have_file = false;
+    if (!path) return false;
+    /* O_NONBLOCK: a FIFO with the name must not block; pread only headers and RT_VERSION (never
+     * mapping or loading multi-GiB installers into RAM under -fno-exceptions). */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 64) { close(fd); return false; }
+    uint64_t fsize = (uint64_t)st.st_size;
+    if (have_file) *have_file = true;
+
+    uint8_t dos[64];
+    if (!pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return false; }
+    uint32_t pe = 0;
+    memcpy(&pe, dos + 0x3C, 4);
+    uint64_t pe64 = pe;
+    if (pe64 > fsize || fsize - pe64 < 26) { close(fd); return false; }
+
+    uint8_t coff[26];
+    if (!pread_all(fd, coff, sizeof coff, pe64)) { close(fd); return false; }
+    uint16_t nsec = 0, optsize = 0, magic = 0;
+    memcpy(&nsec, coff + 6, 2);
+    memcpy(&optsize, coff + 20, 2);
+    memcpy(&magic, coff + 24, 2);
+
+    uint64_t dd_off = 24u + (magic == 0x20B ? 112u : 96u);
+    if (fsize - pe64 < dd_off + 24u || fsize - pe64 < 24u + (uint64_t)optsize) { close(fd); return false; }
+
+    uint32_t res_dir[2] = {};
+    if (!pread_all(fd, res_dir, sizeof res_dir, pe64 + dd_off + 2u * 8u) || !res_dir[0]) { close(fd); return false; }
+    uint32_t res_rva = res_dir[0];
+
+    uint64_t sec_off = pe64 + 24u + (uint64_t)optsize;
+    uint64_t sec_bytes = (uint64_t)nsec * 40u;
+    if (!nsec || nsec > 4096 || sec_off > fsize || sec_bytes > fsize - sec_off) { close(fd); return false; }
+    std::vector<uint8_t> sec_raw((size_t)sec_bytes);
+    if (!pread_all(fd, sec_raw.data(), sec_raw.size(), sec_off)) { close(fd); return false; }
+    std::vector<pe_section> secs(nsec);
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = sec_raw.data() + (size_t)i * 40;
+        memcpy(&secs[i].vsize,   s + 8,  4);
+        memcpy(&secs[i].vaddr,   s + 12, 4);
+        memcpy(&secs[i].rawsize, s + 16, 4);
+        memcpy(&secs[i].raw,     s + 20, 4);
+    }
+
+    uint64_t root = 0;
+    if (!rva_to_off(secs, fsize, res_rva, &root)) { close(fd); return false; }
+
     /* type 16 (RT_VERSION) -> first name -> first language */
-    auto find = [&](size_t dir, bool by_id, uint32_t id, size_t *child) {
-        uint16_t named, ids;
-        if (dir > f.size() || f.size() - dir < 16 || !rd(f, dir + 12, &named) || !rd(f, dir + 14, &ids)) return false;
-        int total = (int)named + (int)ids;
-        for (int i = 0; i < total; i++) {
-            uint32_t name, data;
-            if ((size_t)i * 8 > f.size() - dir - 16) return false;
-            if (!rd(f, dir + 16 + (size_t)i * 8, &name) || !rd(f, dir + 20 + (size_t)i * 8, &data)) return false;
-            if (by_id && ((name & 0x80000000) || name != id)) continue;
-            uint32_t rel = data & 0x7FFFFFFFu;
-            if (rel > f.size() - root) return false;
+    auto find_entry = [&](uint64_t dir, bool by_id, uint32_t id, uint64_t *child) -> bool {
+        if (dir > fsize || fsize - dir < 16) return false;
+        uint8_t hdr[16];
+        if (!pread_all(fd, hdr, sizeof hdr, dir)) return false;
+        uint16_t named = 0, ids = 0;
+        memcpy(&named, hdr + 12, 2);
+        memcpy(&ids, hdr + 14, 2);
+        uint32_t total = (uint32_t)named + (uint32_t)ids;
+        if (!total) return false;
+        if (!by_id) {
+            if (fsize - dir - 16 < 8) return false;
+            uint32_t ent[2];
+            if (!pread_all(fd, ent, sizeof ent, dir + 16)) return false;
+            uint32_t rel = ent[1] & 0x7FFFFFFFu;
+            if (rel > fsize - root) return false;
             *child = root + rel;
             return true;
         }
+        uint64_t avail = (fsize - dir - 16) / 8;
+        if (total > avail) total = (uint32_t)avail;
+        uint32_t chunk[128];
+        uint32_t idx = 0;
+        while (idx < total) {
+            uint32_t batch = std::min<uint32_t>(total - idx, 64);
+            if (!pread_all(fd, chunk, (size_t)batch * 8, dir + 16 + (uint64_t)idx * 8)) return false;
+            for (uint32_t i = 0; i < batch; i++) {
+                uint32_t name = chunk[i * 2], data = chunk[i * 2 + 1];
+                if ((name & 0x80000000u) || name != id) continue;
+                uint32_t rel = data & 0x7FFFFFFFu;
+                if (rel > fsize - root) return false;
+                *child = root + rel;
+                return true;
+            }
+            idx += batch;
+        }
         return false;
     };
-    size_t t, n, l;
-    if (!find(root, true, 16, &t) || !find(t, false, 0, &n) || !find(n, false, 0, &l)) return false;
-    uint32_t data_rva, data_size;
-    size_t data_off;
-    if (!rd(f, l, &data_rva) || !rd(f, l + 4, &data_size) || !rva_to_off(f, sec_off, nsec, data_rva, &data_off) || data_off > f.size() || data_size > f.size() - data_off) return false;
-    out.assign(f.data() + data_off, f.data() + data_off + data_size);
-    return true;
+
+    uint64_t t = 0, n = 0, l = 0;
+    if (!find_entry(root, true, 16, &t) || !find_entry(t, false, 0, &n) || !find_entry(n, false, 0, &l)) {
+        close(fd);
+        return false;
+    }
+    if (l > fsize || fsize - l < 8) { close(fd); return false; }
+    uint32_t data_hdr[2] = {};
+    if (!pread_all(fd, data_hdr, sizeof data_hdr, l)) { close(fd); return false; }
+    uint32_t data_rva = data_hdr[0], data_size = data_hdr[1];
+    uint64_t data_off = 0;
+    constexpr uint32_t MAX_VERSION_RES = 16u << 20;
+    if (!data_size || data_size > MAX_VERSION_RES || !rva_to_off(secs, fsize, data_rva, &data_off) ||
+        data_off > fsize || data_size > fsize - data_off) {
+        close(fd);
+        return false;
+    }
+    out.resize(data_size);
+    bool ok = pread_all(fd, out.data(), data_size, data_off);
+    close(fd);
+    if (!ok) out.clear();
+    return ok;
 }
 
 /* ---- building a VS_VERSIONINFO */
@@ -224,19 +285,19 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
     if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); return true; }
-    std::vector<uint8_t> f;
-    bool have_file = u && read_file(u, f);
+    bool have_file = false;
+    bool have_res = u && read_version_resource(u, out, &have_file);
     free(u);
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
         WCHAR full[1024];
         if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
             tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
-            have_file = uu && read_file(uu, f);
+            have_res = uu && read_version_resource(uu, out, &have_file);
             free(uu);
         }
     }
-    if (have_file && version_resource(f, out)) return true;
+    if (have_res) return true;
     /* a game's amd_ags DLL the builtin stands in for (src/amd_ags.cpp) is the game's file: without a version
      * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
     bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
@@ -323,47 +384,8 @@ bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out)
 {
     out.clear();
-    /* O_NONBLOCK: a FIFO with the name must not block process start; only the headers and the resource section
-     * are read (a mapped file truncated by another process meanwhile would be a SIGBUS) (review 88 L5) */
-    int fd = unix_path ? open(unix_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
-    if (fd < 0) return false;
-    struct stat st;
-    std::vector<uint8_t> f(4096);
-    ssize_t hn = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 64 ? pread(fd, f.data(), f.size(), 0) : -1;
-    bool ok = false;
-    if (hn >= 64) {
-        f.resize((size_t)hn);
-        bytes h(f);
-        uint32_t pe = 0, res_rva = 0; uint16_t nsec = 0, optsize = 0, magic = 0;
-        if (f[0] == 'M' && f[1] == 'Z' && rd(h, 0x3C, &pe) && (size_t)pe <= h.size() && h.size() - pe >= 26 &&
-            rd(h, (size_t)pe + 6, &nsec) && rd(h, (size_t)pe + 20, &optsize) && rd(h, (size_t)pe + 24, &magic)) {
-            size_t dd_off = 24 + (magic == 0x20B ? 112 : 96);
-            if (h.size() - pe >= dd_off + 20 && rd(h, (size_t)pe + dd_off + 16, &res_rva) && res_rva && h.size() - pe >= (size_t)24 + optsize) {
-                size_t sec_off = (size_t)pe + 24 + optsize;
-                for (int i = 0; i < nsec; i++) {
-                    if ((size_t)i * 40 > h.size() || sec_off > h.size() - (size_t)i * 40) break;
-                    size_t s = sec_off + (size_t)i * 40;
-                    uint32_t vaddr, vsize, raw, rawsize;
-                    if (!rd(h, s + 12, &vaddr) || !rd(h, s + 8, &vsize) || !rd(h, s + 20, &raw) || !rd(h, s + 16, &rawsize)) break;
-                    if (res_rva < vaddr || res_rva - vaddr >= (vsize > rawsize ? vsize : rawsize)) continue;
-                    /* the resource section's bytes appended to the headers; its raw pointer moved there */
-                    if (!rawsize || rawsize > (32u << 20)) break;
-                    size_t at = f.size();
-                    f.resize(at + rawsize);
-                    ssize_t r = pread(fd, f.data() + at, rawsize, raw);
-                    if (r <= 0) break;
-                    f.resize(at + (size_t)r);
-                    uint32_t nraw = (uint32_t)at;
-                    memcpy(f.data() + s + 20, &nraw, 4);
-                    ok = true;
-                    break;
-                }
-            }
-        }
-    }
-    close(fd);
     std::vector<uint8_t> block;
-    ok = ok && version_resource(bytes(f), block);
+    bool ok = read_version_resource(unix_path, block);
     uint16_t total = 0;
     if (ok && block.size() >= 6) memcpy(&total, block.data(), 2);
     if (!ok || total < 6 || total > block.size()) return false;
@@ -536,8 +558,8 @@ std::vector<uint8_t> tt_version_synth(const char *file) { return synth(file); }
  * never a synthesised one: false when the file has none */
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls)
 {
-    std::vector<uint8_t> f, block;
-    if (!unix_path || !read_file(unix_path, f) || !version_resource(f, block) || block.size() < 6) return false;
+    std::vector<uint8_t> block;
+    if (!unix_path || !read_version_resource(unix_path, block) || block.size() < 6) return false;
     const uint8_t *v; UINT len; bool text;
     if (!query(block.data(), u"\\", &v, &len, &text) || !v || len < 16) return false;
     uint32_t sig; memcpy(&sig, v, 4);
