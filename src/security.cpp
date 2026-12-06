@@ -405,8 +405,15 @@ void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_toke
 
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
-    (void)p;
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (p != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref r = tt::handle(p, TT_OBJ_PROCESS);
+        if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
     *t = token_handle(process_token(), access);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
@@ -435,6 +442,10 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     tt::Ref href; tt_thread *thr = thread_of(th, href);
     tt::Ref rref; tt_object *rthr = !thr ? remote_thread(th, rref) : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (th != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(th, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     token *k;
     if (rthr) {   /* a child's primary thread: the token SetThreadToken gave it */
         tt::ScopedLock l(imp_lock);
@@ -503,6 +514,10 @@ static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
     tt::Ref href; tt_thread *thr = th ? thread_of(*th, href) : tt_current();
     tt::Ref rref; tt_object *rthr = th && !thr ? remote_thread(*th, rref) : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (th && *th != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(*th, 0x0080 /* THREAD_SET_THREAD_TOKEN */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     token *k = nullptr;
     if (t) {
         DWORD err;
@@ -510,9 +525,8 @@ static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
         if (!k) { tt_set_last_error(err); return FALSE; }
         if (!token_type_imp(k)) { token_unref(k); tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
     }
-    /* the primary thread of a child that has not started (Chromium's sandbox: its target's initial token). Not checked
-     * here: the handle's THREAD_SET_THREAD_TOKEN (OpenThreadToken: THREAD_QUERY_INFORMATION) right, and OpenThreadToken
-     * on it keeps giving this token after the child reverted (Windows: ERROR_NO_TOKEN) - enough for Chromium */
+    /* the primary thread of a child that has not started (Chromium's sandbox: its target's initial token).
+     * OpenThreadToken on it keeps giving this token after the child reverted (Windows: ERROR_NO_TOKEN) - enough for Chromium */
     if (rthr) {
         std::vector<uint8_t> blob(k ? token_blob(k, nullptr, 0) : 0);
         if (k) token_blob(k, blob.data(), (uint32_t)blob.size());
@@ -543,6 +557,10 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
 {
     tt::Ref href; tt_thread *thr = thread_of(th, href);
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (th != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(th, 0x0100 /* THREAD_IMPERSONATE */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     token *k = token_new(imp_kind(2) | IMP_ANONYMOUS);
     k->group = make_sid(5, { 7 });
     set_thread_token(thr, k);
