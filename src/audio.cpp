@@ -1180,14 +1180,42 @@ private:
         if (n) {
             staging2_.resize((size_t)n * fmt_.block);
             UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
-            for (UINT32 i = 0; i < n; i++) {
-                double x = phase_ + i * ratio_;
-                UINT32 k = (UINT32)x;
-                float fr = (float)(x - k);
-                const BYTE *a = ring_.data() + (size_t)((rpos + k) % bufsize_) * fmt_.block;
-                const BYTE *b = ring_.data() + (size_t)((rpos + k + 1) % bufsize_) * fmt_.block;
-                BYTE *o = staging2_.data() + (size_t)i * fmt_.block;
-                for (unsigned c = 0; c < fmt_.channels; c++) { float va = sample_get(a, c); sample_put(o, c, va + (sample_get(b, c) - va) * fr); }
+            if (fmt_.fmt == tt_audio_be::FMT_F32) {
+                const float *ring = (const float *)ring_.data();
+                float *out = (float *)staging2_.data();
+                unsigned ch = fmt_.channels;
+                for (UINT32 i = 0; i < n; i++) {
+                    double x = phase_ + i * ratio_;
+                    UINT32 k = (UINT32)x;
+                    float fr = (float)(x - k);
+                    UINT32 ia = rpos + k;
+                    if (ia >= bufsize_) ia -= bufsize_;
+                    UINT32 ib = ia + 1 < bufsize_ ? ia + 1 : 0;
+                    const float *a = ring + (size_t)ia * ch;
+                    const float *b = ring + (size_t)ib * ch;
+                    float *o = out + (size_t)i * ch;
+                    if (ch == 2) {
+                        float v0 = a[0] + (b[0] - a[0]) * fr;
+                        float v1 = a[1] + (b[1] - a[1]) * fr;
+                        o[0] = v0 > 1.0f ? 1.0f : v0 < -1.0f ? -1.0f : v0;
+                        o[1] = v1 > 1.0f ? 1.0f : v1 < -1.0f ? -1.0f : v1;
+                    } else {
+                        for (unsigned c = 0; c < ch; c++) {
+                            float v = a[c] + (b[c] - a[c]) * fr;
+                            o[c] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+                        }
+                    }
+                }
+            } else {
+                for (UINT32 i = 0; i < n; i++) {
+                    double x = phase_ + i * ratio_;
+                    UINT32 k = (UINT32)x;
+                    float fr = (float)(x - k);
+                    const BYTE *a = ring_.data() + (size_t)((rpos + k) % bufsize_) * fmt_.block;
+                    const BYTE *b = ring_.data() + (size_t)((rpos + k + 1) % bufsize_) * fmt_.block;
+                    BYTE *o = staging2_.data() + (size_t)i * fmt_.block;
+                    for (unsigned c = 0; c < fmt_.channels; c++) { float va = sample_get(a, c); sample_put(o, c, va + (sample_get(b, c) - va) * fr); }
+                }
             }
             apply_volume(staging2_.data(), n);
             if (meter) measure_peaks(staging2_.data(), n, pk);
@@ -1230,7 +1258,10 @@ private:
     {
         if (__atomic_load_n(&meter_refs_, __ATOMIC_RELAXED) > 0) return true;
         UINT64 until = __atomic_load_n(&meter_until_, __ATOMIC_RELAXED);
-        return until && now_100ns() < until;
+        if (!until) return false;
+        if (now_100ns() < until) return true;
+        __atomic_compare_exchange_n(&meter_until_, &until, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return false;
     }
 public:
     static void meter_touch() { __atomic_store_n(&meter_until_, now_100ns() + METER_GRACE, __ATOMIC_RELAXED); }

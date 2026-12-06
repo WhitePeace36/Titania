@@ -396,8 +396,9 @@ public:
             uint64_t r = r_, avail = ld(&w_) - r;
             uint32_t k = avail < n ? (uint32_t)avail : n;
             BYTE *dst = (BYTE *)d->data;
+            uint32_t mask = cap_ - 1;
             for (uint32_t done = 0; done < k;) {
-                uint32_t at = (uint32_t)((r + done) % cap_), run = cap_ - at < k - done ? cap_ - at : k - done;
+                uint32_t at = (uint32_t)(r + done) & mask, run = cap_ - at < k - done ? cap_ - at : k - done;
                 memcpy(dst + (size_t)done * block_, &ring_[(size_t)at * block_], (size_t)run * block_);
                 done += run;
             }
@@ -415,8 +416,9 @@ public:
             uint64_t w = w_, freef = cap_ - (w - ld(&r_));
             if (n > freef) n = (uint32_t)freef;   /* the reader fell behind: drop the newest */
             const BYTE *src = (const BYTE *)d->data + off;
+            uint32_t mask = cap_ - 1;
             for (uint32_t done = 0; done < n;) {
-                uint32_t at = (uint32_t)((w + done) % cap_), run = cap_ - at < n - done ? cap_ - at : n - done;
+                uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < n - done ? cap_ - at : n - done;
                 memcpy(&ring_[(size_t)at * block_], src + (size_t)done * block_, (size_t)run * block_);
                 done += run;
             }
@@ -452,8 +454,9 @@ public:
     {
         uint64_t w = w_, freef = cap_ - (w - ld(&r_));
         if (frames > freef) frames = (uint32_t)freef;
+        uint32_t mask = cap_ - 1;
         for (uint32_t done = 0; done < frames;) {
-            uint32_t at = (uint32_t)((w + done) % cap_), run = cap_ - at < frames - done ? cap_ - at : frames - done;
+            uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < frames - done ? cap_ - at : frames - done;
             memcpy(&ring_[(size_t)at * block_], (const BYTE *)data + (size_t)done * block_, (size_t)run * block_);
             done += run;
         }
@@ -463,8 +466,9 @@ public:
     {
         uint64_t r = r_, avail = ld(&w_) - r;
         uint32_t k = avail < max ? (uint32_t)avail : max;
+        uint32_t mask = cap_ - 1;
         for (uint32_t done = 0; done < k;) {
-            uint32_t at = (uint32_t)((r + done) % cap_), run = cap_ - at < k - done ? cap_ - at : k - done;
+            uint32_t at = (uint32_t)(r + done) & mask, run = cap_ - at < k - done ? cap_ - at : k - done;
             memcpy((BYTE *)data + (size_t)done * block_, &ring_[(size_t)at * block_], (size_t)run * block_);
             done += run;
         }
