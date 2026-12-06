@@ -165,8 +165,8 @@ struct tt_msgq {
     LPARAM extra[QMAX];        /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
     int head, tail;
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
-    uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
-    uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
+    alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
+    alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
     bool quit; int quit_code;
     tt_timer *timers;
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
@@ -255,7 +255,7 @@ void client_origin(tt_window *w, LONG *x, LONG *y);
 int client_w(const tt_window *w);
 extern HCURSOR current_cursor;
 uint32_t current_dpi_ctx(void);
-extern POINT cursor_pos;
+alignas(8) extern POINT cursor_pos;
 extern pthread_mutex_t input_state_lock;   /* leaf lock for cursor_pos, vcur_x/y, clip_rect/active, pointer_locked/lock_from_warp/pointer_window; NEVER held across tt_wl_* */
 extern struct tt_msgq dead_queue;
 tt_window *deepest_child(tt_window *w, POINT pt);
@@ -454,12 +454,17 @@ __attribute__((noinline)) void base_defprocs_init(void);
 using namespace tt_user32;
 
 /* hot helpers, inline in every file */
+static_assert(sizeof(POINT) == sizeof(uint64_t) && offsetof(POINT, x) == 0 && offsetof(POINT, y) == 4, "POINT packed layout");
+typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
 static inline POINT cursor_pos_get(void)
 {
-    pthread_mutex_lock(&input_state_lock);
-    POINT p = cursor_pos;
-    pthread_mutex_unlock(&input_state_lock);
-    return p;
+    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
+    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
+}
+static inline void cursor_pos_store(LONG x, LONG y)
+{
+    uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
+    __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
 }
 struct queue_ref {
     struct tt_msgq *q;

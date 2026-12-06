@@ -633,7 +633,7 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     ox -= e->client.left; oy -= e->client.top;   /* E's window origin on the screen */
     POINT pt = wheel ? POINT{ (int32_t)m->offset, (int32_t)m->stride } : POINT{ ox + (int32_t)m->offset, oy + (int32_t)m->stride };
     pthread_mutex_lock(&input_state_lock);
-    cursor_pos = pt; vcur_x = pt.x; vcur_y = pt.y;
+    cursor_pos_store(pt.x, pt.y); vcur_x = pt.x; vcur_y = pt.y;
     pthread_mutex_unlock(&input_state_lock);
     if (wheel) {   /* to the focus under E, else the window under the pointer */
         tt_window *t = tt_window_get(focus_hwnd);

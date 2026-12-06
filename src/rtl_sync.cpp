@@ -2,7 +2,6 @@
  * ntdll's names and NTSTATUS forms of the synchronisation primitives (tests/sync.c):
  *
  *   RtlRunOnce*                    INIT_ONCE as RTL_RUN_ONCE (STATUS_PENDING = "initialise now")
- *   RtlSleepConditionVariable*     NT timeouts, STATUS_TIMEOUT
  *   RtlInitializeCriticalSection*  NTSTATUS forms; ReinitializeCriticalSection
  *   RtlFls*                        NTSTATUS forms of FlsAlloc/Free/GetValue/SetValue
  *   RTL_RWLOCK                     RtlInitializeResource, RtlAcquireResourceExclusive/Shared,

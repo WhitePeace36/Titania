@@ -192,7 +192,7 @@ static void timers_changed_locked(struct tt_msgq *q)
 {
     uint64_t e = ~0ull;
     for (tt_timer *t = q->timers; t; t = t->next) if (t->due < e) e = t->due;
-    __atomic_store_n(&q->earliest_due, e, __ATOMIC_RELAXED);
+    __atomic_store_n(&q->earliest_due, e, __ATOMIC_RELEASE);
 }
 /* A key-down's characters travel with it (Titania works them out from the layout when the key comes,
  * dead keys included) and are posted by TranslateMessage, as on Windows: a program that does not
@@ -234,12 +234,6 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
     return w && is_descendant(w, filter);
 }
 static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
-typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
-static inline POINT cursor_pos_fast(void)
-{
-    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
-    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
-}
 static void remove_entry(struct tt_msgq *q, int i)
 {
     /* remove entry i, keeping order */
@@ -319,7 +313,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             return true;
         }
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
-            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_fast() };
+            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
             if (remove) q->quit = false;
             pthread_mutex_unlock(&q->lock);
             return true;
@@ -339,7 +333,7 @@ paint:
                 if (!hwnd_matches(filter, w->hwnd)) continue;
                 for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
                     if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
-                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_fast() };
+                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
@@ -352,7 +346,7 @@ paint:
         uint64_t now = now_ms();
         for (tt_timer *t = q->timers; t; t = t->next) {
             if (t->due > now || !hwnd_matches(filter, t->hwnd)) continue;
-            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_fast() };
+            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
             if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
             pthread_mutex_unlock(&q->lock);
             return true;

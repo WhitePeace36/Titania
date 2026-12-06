@@ -181,17 +181,6 @@ static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size
 #define TT_NOSP __attribute__((no_stack_protector))
 static __thread uint8_t *rib_buf;
 static __thread UINT rib_cap;
-typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
-static inline POINT cursor_pos_fast(void)
-{
-    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
-    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
-}
-static inline void cursor_pos_store(LONG x, LONG y)
-{
-    uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
-    __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
-}
 static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *data, UINT *size)
 {
     const UINT ohdr = 24, big = 48;                          /* RAWINPUTHEADER and sizeof(RAWINPUT) of 64-bit Windows */
@@ -492,7 +481,7 @@ static struct { HWND hwnd; DWORD flags, hover_ms; POINT pt; uint64_t since; bool
 static uint64_t mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 static bool cursor_inside(tt_window *w, bool nonclient)
 {
-    POINT cur = cursor_pos_fast();
+    POINT cur = cursor_pos_get();
     HWND at = window_from_point(cur);
     if (at != w->hwnd) return false;
     LONG ox, oy; client_origin(w, &ox, &oy);
@@ -514,7 +503,7 @@ void tt_user32::track_motion(void)
         if (!w) track.flags = 0;
         else if ((track.flags & TME_LEAVE) && !cursor_inside(w, track.flags & TME_NONCLIENT)) post_leave_locked(w);
         else if (track.flags & TME_HOVER) {
-            POINT cur = cursor_pos_fast();
+            POINT cur = cursor_pos_get();
             if (labs(cur.x - track.pt.x) > 2 || labs(cur.y - track.pt.y) > 2) {
                 track.pt = cur; track.since = mono_ms();
                 pthread_cond_signal(&track_cond);
@@ -538,7 +527,7 @@ static void *hover_thread(void *)
         }
         tt_window *w = tt_window_get(track.hwnd);
         if (w) {
-            POINT cur = cursor_pos_fast();
+            POINT cur = cursor_pos_get();
             if (track.flags & TME_NONCLIENT) queue_post(w->thread, w->hwnd, 0x02A0 /* WM_NCMOUSEHOVER */, 1 /* HTCLIENT */, (LPARAM)(((cur.y & 0xFFFF) << 16) | (cur.x & 0xFFFF)));
             else {
                 LONG ox, oy; client_origin(w, &ox, &oy);
@@ -577,7 +566,7 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *t)
     track.flags |= t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
     if (t->dwFlags & TME_HOVER) {
         track.hover_ms = t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */ ? 400 : t->dwHoverTime;
-        track.pt = cursor_pos_fast(); track.since = mono_ms();
+        track.pt = cursor_pos_get(); track.since = mono_ms();
         if (!track.thread) { pthread_t th; if (!pthread_create(&th, nullptr, hover_thread, nullptr)) { pthread_detach(th); track.thread = true; } }
         pthread_cond_signal(&track_cond);
     }
@@ -639,7 +628,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     DWORD f = m.dwFlags;
     tt_window *w = tt_window_get(capture_hwnd);
     if (f & 0x1 /* MOUSEEVENTF_MOVE */) {
-        POINT cur = cursor_pos_fast();
+        POINT cur = cursor_pos_get();
         LONG nx, ny;
         if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
             RECT r;
@@ -667,7 +656,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             post_raw(&ri);
         }
     }
-    if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos_fast()), 2 /* GA_ROOT */));
+    if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos_get()), 2 /* GA_ROOT */));
     if (!w) { pthread_mutex_lock(&input_state_lock); w = pointer_window; pthread_mutex_unlock(&input_state_lock); }
     if (!w) w = tt_window_get(active_hwnd);
     static const struct { DWORD flag; uint32_t button; bool down; } buttons[] = {

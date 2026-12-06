@@ -49,24 +49,13 @@ static tt_window *top_window(tt_window *w)
     return w;
 }
 static HWND drag_capture;            /* drag_by_setwindowpos: the window that tracked the mouse */
-typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
-static inline POINT cursor_pos_fast(void)
-{
-    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
-    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
-}
-static inline void cursor_pos_store(LONG x, LONG y)
-{
-    uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
-    __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
-}
 void tt_user_on_grab_end(tt_window *w)
 {
     if (drag_capture) {   /* the application's own drag: the release it never got */
         HWND c = drag_capture; drag_capture = NULL;
         clear_mouse_buttons();
         if (tt_window *t = tt_window_get(c)) {
-            POINT p = cursor_pos_fast(); LONG ox, oy; client_origin(t, &ox, &oy);
+            POINT p = cursor_pos_get(); LONG ox, oy; client_origin(t, &ox, &oy);
             queue_input(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF)));
         }
     }
@@ -396,7 +385,7 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
     q->head = i;
     DWORD t = msg_time();
     auto put = [&](UINT m, WPARAM wp, LPARAM lp, uint16_t qs, uint64_t xc) {
-        q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos_fast() };
+        q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos_get() };
         q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc; q->pointer_frame_id[i] = 0; q->extra[i] = 0;
         __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
         i = (i + 1) % QMAX;
@@ -614,7 +603,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
                     if (o.dwType == 0 && o.hDevice == ri->hDevice && !(o.d.mouse.usFlags & 1) && !o.d.mouse.usButtonFlags) {
                         o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
                         o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
-                        q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos_fast();
+                        q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos_get();
                         q->extra[r] = in_send_input ? (LPARAM)injected_extra : 0;
                         merged = true;
                     }
@@ -630,7 +619,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     pthread_mutex_lock(&raw_lock);
     HANDLE hr = raw_push_locked(ri);
     pthread_mutex_unlock(&raw_lock);
-    q->ring[q->tail] = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_fast() };
+    q->ring[q->tail] = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_get() };
     q->hw[q->tail] = false;
     q->qs[q->tail] = qs;
     q->xc[q->tail] = 0;
@@ -958,7 +947,7 @@ void tt_user32::clamp_clip(void)
 void tt_user32::post_mouse(tt_window *w, UINT msg, WPARAM extra)
 {
     if (raw_nolegacy(raw_mouse_rt)) return;
-    POINT p = cursor_pos_fast();
+    POINT p = cursor_pos_get();
     tt_window *t = tt_window_get(capture_hwnd);
     if (w && tt_xembed_route_mouse(w->hwnd, p, msg, mouse_keys() | extra, t != NULL)) return;   /* over a child of another process */
     bool hw = !t;
@@ -1010,7 +999,7 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, b
         pthread_mutex_lock(&input_state_lock);
         if (pointer_locked && pointer_window) {
             /* virtual cursor for games that warp the pointer (mouse-look) */
-            POINT old = cursor_pos;
+            POINT old = cursor_pos_get();
             vcur_x += dx; vcur_y += dy;
             clamp_clip();
             LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
@@ -1045,7 +1034,7 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
     note_input();
     if (!horizontal) tt_dinput_mouse_wheel(value120);
     if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
-    POINT p = cursor_pos_fast();
+    POINT p = cursor_pos_get();
     if (w && !raw_nolegacy(raw_mouse_rt) && tt_xembed_route_mouse(w->hwnd, p, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
                                                                   mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), false)) return;
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;

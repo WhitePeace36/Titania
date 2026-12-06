@@ -80,7 +80,7 @@ void tt_user32::update_pointer_mode(void)
         pthread_mutex_lock(&input_state_lock);
         need_unlock = pointer_locked;
         moved = locked_moved;
-        cur = cursor_pos;
+        cur = cursor_pos_get();
         pthread_mutex_unlock(&input_state_lock);
     }
     if (need_unlock) {
@@ -94,7 +94,7 @@ void tt_user32::update_pointer_mode(void)
             }
             bool late_move = false;
             pthread_mutex_lock(&input_state_lock);
-            if (!moved && locked_moved) { late_move = true; cur = cursor_pos; }
+            if (!moved && locked_moved) { late_move = true; cur = cursor_pos_get(); }
             pointer_locked = false;
             locked_moved = false;
             pthread_mutex_unlock(&input_state_lock);
@@ -292,21 +292,10 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
 #define TT_NOSP __attribute__((no_stack_protector))
-typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
-static inline POINT cursor_pos_fast(void)
-{
-    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
-    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
-}
-static inline void cursor_pos_store(LONG x, LONG y)
-{
-    uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
-    __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
-}
 static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
 {
     if (__builtin_expect(!p, 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    *p = cursor_pos_fast();
+    *p = cursor_pos_get();
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
@@ -349,7 +338,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     for (int i = 1; i < tt_wl_monitor_count(); i++) { RECT m = monitor_rect(i); v.left = std::min(v.left, m.left); v.top = std::min(v.top, m.top); v.right = std::max(v.right, m.right); v.bottom = std::max(v.bottom, m.bottom); }
     POINT old, cur;
     pthread_mutex_lock(&input_state_lock);
-    old = cursor_pos;
+    old = cursor_pos_get();
     vcur_x = std::clamp((LONG)x, v.left, v.right - 1); vcur_y = std::clamp((LONG)y, v.top, v.bottom - 1);
     clamp_clip();
     cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
@@ -405,7 +394,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     bool clamped = false;
     pthread_mutex_lock(&input_state_lock);
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
-        old = cursor_pos;
+        old = cursor_pos_get();
         clamp_clip();
         cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
         cursor_pos_store(cur.x, cur.y);
@@ -507,7 +496,7 @@ static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
 {
     if (!ci) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_fast(); return TRUE;
+    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
  * stock handles for now */
