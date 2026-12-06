@@ -194,6 +194,13 @@ static void test_held_buffers(void)
     CHECK(pixel(top, 50, 40) == 0x0000FF);   /* first release decrements 2 -> 1; must NOT drain yet */
     hold(top, FALSE); wait_ms(100);
     CHECK(pixel(top, 50, 40) == 0xFF0000 && pixel(top, 50, 100) == 0xF0F0F0);   /* second release drains pending frame */
+    /* 363-review H1: repeated resize/attach_background while buffer is busy must not bump busy++ and starve release */
+    hold(top, TRUE);
+    for (int i = 1; i <= 5; i++) SetWindowPos(top, NULL, 0, 0, 200 + i, 120, SWP_NOMOVE | SWP_NOZORDER);
+    ShowWindow(page1, SW_HIDE); ShowWindow(page2, SW_SHOW);
+    UpdateWindow(top); pump();
+    hold(top, FALSE); wait_ms(100);
+    CHECK(pixel(top, 50, 40) == 0x0000FF && pixel(top, 50, 100) == 0xF0F0F0);
     /* Destroying a window while buffers are busy must retire them cleanly without protocol error */
     hold(top, TRUE);
     DestroyWindow(top);
