@@ -2777,6 +2777,285 @@ static void test_topic365_pacing_qpc_locks(void)
     }
 }
 
+/* Topic 373: B2 SYNCHRONIZE enforcement, B5/B6 sync & mapping access tracking/dup_access,
+ * A9/C2 DuplicateHandle dst probe & token pseudo-handles -4/-5/-6, C6 NtSignalAndWaitForSingleObject,
+ * and H5 FLS cold-block + fast-path correctness. */
+static volatile LONG fls373_cb_count;
+static void WINAPI fls373_cb(void *v) { if (v == (void *)(ULONG_PTR)0x1234) InterlockedIncrement(&fls373_cb_count); }
+static DWORD WINAPI fls373_worker(void *arg)
+{
+    DWORD idx = (DWORD)(ULONG_PTR)arg;
+    if (!FlsSetValue(idx, (void *)(ULONG_PTR)0x5678)) return 1;
+    if (FlsGetValue(idx) != (void *)(ULONG_PTR)0x5678) return 2;
+    for (int i = 0; i < 100; i++) {
+        if (!FlsSetValue(idx, (void *)(ULONG_PTR)0x1234)) return 3;
+        if (FlsGetValue(idx) != (void *)(ULONG_PTR)0x1234) return 4;
+    }
+    return 0;
+}
+static void test_topic373_parity_and_fls(void)
+{
+    typedef LONG (WINAPI *nqo_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    typedef LONG (WINAPI *nwfso_t)(HANDLE, BOOLEAN, const LARGE_INTEGER *);
+    typedef LONG (WINAPI *nsaw_t)(HANDLE, HANDLE, BOOLEAN, const LARGE_INTEGER *);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    nqo_t pNtQueryObject = (nqo_t)GetProcAddress(nt, "NtQueryObject");
+    nwfso_t pNtWaitForSingleObject = (nwfso_t)GetProcAddress(nt, "NtWaitForSingleObject");
+    nsaw_t pNtSignalAndWaitForSingleObject = (nsaw_t)GetProcAddress(nt, "NtSignalAndWaitForSingleObject");
+    CHECK(pNtQueryObject && pNtWaitForSingleObject && pNtSignalAndWaitForSingleObject);
+    if (!pNtQueryObject || !pNtWaitForSingleObject || !pNtSignalAndWaitForSingleObject) return;
+
+    const LONG ST_DENIED = (LONG)0xC0000022;
+    const LONG ST_TYPE_MISMATCH = (LONG)0xC0000024;
+    LARGE_INTEGER zero; zero.QuadPart = 0;
+
+    /* 1. B2: Wait on Process and Thread handles opened WITHOUT SYNCHRONIZE must fail with ACCESS_DENIED */
+    HANDLE pq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    HANDLE ps = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+    CHECK(pq && ps);
+    if (pq && ps) {
+        SetLastError(0xdeadbeef);
+        CHECK(WaitForSingleObject(pq, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef);
+        CHECK(WaitForMultipleObjects(1, &pq, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(pNtWaitForSingleObject(pq, FALSE, &zero) == ST_DENIED);
+        CHECK(WaitForSingleObject(ps, 0) == WAIT_TIMEOUT);
+        CHECK(pNtWaitForSingleObject(ps, FALSE, &zero) == 0x102 /* STATUS_TIMEOUT */);
+    }
+    if (pq) CloseHandle(pq);
+    if (ps) CloseHandle(ps);
+
+    HANDLE tq = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+    HANDLE ts = OpenThread(SYNCHRONIZE, FALSE, GetCurrentThreadId());
+    CHECK(tq && ts);
+    if (tq && ts) {
+        SetLastError(0xdeadbeef);
+        CHECK(WaitForSingleObject(tq, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef);
+        CHECK(WaitForMultipleObjects(1, &tq, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(pNtWaitForSingleObject(tq, FALSE, &zero) == ST_DENIED);
+        CHECK(WaitForSingleObject(ts, 0) == WAIT_TIMEOUT);
+    }
+    if (tq) CloseHandle(tq);
+    if (ts) CloseHandle(ts);
+
+    /* 2. B5: Event/Mutex/Semaphore/Timer access tracking & enforcement */
+    char ename[64], mname[64], sname[64], tname[64];
+    DWORD pid = GetCurrentProcessId();
+    snprintf(ename, sizeof ename, "tt373_ev_%lu", (unsigned long)pid);
+    snprintf(mname, sizeof mname, "tt373_mx_%lu", (unsigned long)pid);
+    snprintf(sname, sizeof sname, "tt373_sm_%lu", (unsigned long)pid);
+    snprintf(tname, sizeof tname, "tt373_tm_%lu", (unsigned long)pid);
+
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ename);
+    HANDLE ev_sync = OpenEventA(SYNCHRONIZE, FALSE, ename);
+    HANDLE ev_mod = OpenEventA(EVENT_MODIFY_STATE, FALSE, ename);
+    HANDLE ev_none = CreateEventExA(NULL, NULL, 0, 0);
+    CHECK(ev && ev_sync && ev_mod && ev_none);
+    if (ev && ev_sync && ev_mod && ev_none) {
+        ULONG ob[14] = { 0 }, ol = 0;
+        CHECK(pNtQueryObject(ev_sync, 0, ob, sizeof ob, &ol) == 0 && ob[1] == SYNCHRONIZE);
+        CHECK(pNtQueryObject(ev_mod, 0, ob, sizeof ob, &ol) == 0 && ob[1] == EVENT_MODIFY_STATE);
+        CHECK(pNtQueryObject(ev_none, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        SetLastError(0xdeadbeef); CHECK(!SetEvent(ev_sync) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!ResetEvent(ev_sync) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!PulseEvent(ev_sync) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(SetEvent(ev_mod));
+        CHECK(WaitForSingleObject(ev_sync, 0) == WAIT_OBJECT_0);
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(ev_mod, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(pNtWaitForSingleObject(ev_mod, FALSE, &zero) == ST_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!SetEvent(ev_none) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(ev_none, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+    }
+    if (ev_none) CloseHandle(ev_none);
+    if (ev_mod) CloseHandle(ev_mod);
+    if (ev_sync) CloseHandle(ev_sync);
+
+    HANDLE sm = CreateSemaphoreA(NULL, 0, 4, sname);
+    HANDLE sm_sync = OpenSemaphoreA(SYNCHRONIZE, FALSE, sname);
+    HANDLE sm_mod = OpenSemaphoreA(SEMAPHORE_MODIFY_STATE, FALSE, sname);
+    CHECK(sm && sm_sync && sm_mod);
+    if (sm && sm_sync && sm_mod) {
+        SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(sm_sync, 1, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(ReleaseSemaphore(sm_mod, 1, NULL));
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(sm_mod, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(WaitForSingleObject(sm_sync, 0) == WAIT_OBJECT_0);
+    }
+    if (sm_mod) CloseHandle(sm_mod);
+    if (sm_sync) CloseHandle(sm_sync);
+    if (sm) CloseHandle(sm);
+
+    HANDLE mx = CreateMutexA(NULL, FALSE, mname);
+    HANDLE mx_sync = OpenMutexA(SYNCHRONIZE, FALSE, mname);
+    HANDLE mx_rc = OpenMutexA(READ_CONTROL, FALSE, mname);
+    CHECK(mx && mx_sync && mx_rc);
+    if (mx && mx_sync && mx_rc) {
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(mx_rc, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(WaitForSingleObject(mx_sync, 0) == WAIT_OBJECT_0);
+        CHECK(ReleaseMutex(mx_sync));   /* Windows ReleaseMutex checks ownership, not MUTANT_QUERY_STATE */
+    }
+    if (mx_rc) CloseHandle(mx_rc);
+    if (mx_sync) CloseHandle(mx_sync);
+    if (mx) CloseHandle(mx);
+
+    HANDLE tm = CreateWaitableTimerA(NULL, TRUE, tname);
+    HANDLE tm_sync = OpenWaitableTimerA(SYNCHRONIZE, FALSE, tname);
+    HANDLE tm_mod = OpenWaitableTimerA(TIMER_MODIFY_STATE, FALSE, tname);
+    CHECK(tm && tm_sync && tm_mod);
+    if (tm && tm_sync && tm_mod) {
+        LARGE_INTEGER due; due.QuadPart = -10000000;
+        SetLastError(0xdeadbeef); CHECK(!SetWaitableTimer(tm_sync, &due, 0, NULL, NULL, FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!CancelWaitableTimer(tm_sync) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(SetWaitableTimer(tm_mod, &due, 0, NULL, NULL, FALSE));
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(tm_mod, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(WaitForSingleObject(tm_sync, 0) == WAIT_TIMEOUT);
+        CHECK(CancelWaitableTimer(tm_mod));
+    }
+    if (tm_mod) CloseHandle(tm_mod);
+    if (tm_sync) CloseHandle(tm_sync);
+    if (tm) CloseHandle(tm);
+
+    /* 3. B6: dup_access() preserves tracked rights on sync objects, IOCP, Job, and mapping with access=0 (rev-367) */
+    if (ev) {
+        HANDLE d_sync = NULL, d_zero = NULL, d_same = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &d_sync, SYNCHRONIZE, FALSE, 0));
+        CHECK(DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &d_zero, 0, FALSE, 0));
+        CHECK(DuplicateHandle(GetCurrentProcess(), d_sync, GetCurrentProcess(), &d_same, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        ULONG ob[14] = { 0 }, ol = 0;
+        CHECK(pNtQueryObject(d_sync, 0, ob, sizeof ob, &ol) == 0 && ob[1] == SYNCHRONIZE);
+        CHECK(pNtQueryObject(d_zero, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        CHECK(pNtQueryObject(d_same, 0, ob, sizeof ob, &ol) == 0 && ob[1] == SYNCHRONIZE);
+        SetLastError(0xdeadbeef); CHECK(!SetEvent(d_same) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(d_zero, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(d_same); CloseHandle(d_zero); CloseHandle(d_sync);
+    }
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+    CHECK(sec != NULL);
+    if (sec) {
+        HANDLE sec_zero = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), sec, GetCurrentProcess(), &sec_zero, 0, FALSE, 0));
+        ULONG ob[14] = { 0 }, ol = 0;
+        CHECK(pNtQueryObject(sec_zero, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        SetLastError(0xdeadbeef);
+        CHECK(MapViewOfFile(sec_zero, FILE_MAP_READ, 0, 0, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(sec_zero);
+        CloseHandle(sec);
+    }
+    HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (iocp && job) {
+        HANDLE iocp_d = NULL, job_d = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), iocp, GetCurrentProcess(), &iocp_d, SYNCHRONIZE, FALSE, 0));
+        CHECK(DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), &job_d, JOB_OBJECT_QUERY, FALSE, 0));
+        ULONG ob[14] = { 0 }, ol = 0;
+        CHECK(pNtQueryObject(iocp_d, 0, ob, sizeof ob, &ol) == 0 && ob[1] == SYNCHRONIZE);
+        CHECK(pNtQueryObject(job_d, 0, ob, sizeof ob, &ol) == 0 && ob[1] == JOB_OBJECT_QUERY);
+        CloseHandle(iocp_d); CloseHandle(job_d);
+    }
+    if (iocp) CloseHandle(iocp);
+    if (job) CloseHandle(job);
+
+    /* 4. A9 & C2: DuplicateHandle dst probe + token pseudo-handles (-4/-5/-6) */
+    if (ev) {
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro != NULL);
+        if (ro) {
+            SetLastError(0xdeadbeef);
+            CHECK(!DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), (HANDLE *)ro, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+                  GetLastError() == ERROR_NOACCESS);
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), (HANDLE *)(ULONG_PTR)0x1000, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+              GetLastError() == ERROR_NOACCESS);
+    }
+    {
+        HANDLE dt = NULL;
+        ULONG ob[14] = { 0 }, ol = 0;
+        DWORD ttype = 0, tlen = 0;
+        CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt);
+        if (dt) {
+            CHECK(pNtQueryObject(dt, 0, ob, sizeof ob, &ol) == 0 && ob[1] == TOKEN_QUERY);
+            CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenPrimary);
+            CloseHandle(dt);
+        }
+        SetLastError(0xdeadbeef);
+        dt = (HANDLE)(ULONG_PTR)0x1234;
+        CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-5, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) &&
+              GetLastError() == ERROR_NO_TOKEN && dt == NULL);
+        dt = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-6, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt);
+        if (dt) {
+            CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenPrimary);
+            CloseHandle(dt);
+        }
+        if (ImpersonateSelf(SecurityImpersonation)) {
+            dt = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-5, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt);
+            if (dt) {
+                CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenImpersonation);
+                CloseHandle(dt);
+            }
+            dt = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-6, GetCurrentProcess(), &dt, 0, FALSE, DUPLICATE_SAME_ACCESS) && dt);
+            if (dt) {
+                CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenImpersonation);
+                CloseHandle(dt);
+            }
+            RevertToSelf();
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-3, GetCurrentProcess(), &dt, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+              GetLastError() == ERROR_INVALID_HANDLE);
+    }
+
+    /* 5. C6: NtSignalAndWaitForSingleObject pseudo-handles, type mismatch, and -1 wait */
+    if (ev) {
+        ResetEvent(ev);
+        HANDLE ev2 = CreateEventW(NULL, TRUE, TRUE, NULL);
+        HANDLE tm2 = CreateWaitableTimerW(NULL, TRUE, NULL);
+        CHECK(pNtSignalAndWaitForSingleObject((HANDLE)(LONG_PTR)-1, ev2, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject((HANDLE)(LONG_PTR)-2, ev2, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject((HANDLE)(LONG_PTR)-4, ev2, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject((HANDLE)(LONG_PTR)-5, ev2, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject((HANDLE)(LONG_PTR)-6, ev2, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject(tm2, ev2, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject(ev, (HANDLE)(LONG_PTR)-4, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject(ev, (HANDLE)(LONG_PTR)-5, FALSE, &zero) == ST_TYPE_MISMATCH);
+        CHECK(pNtSignalAndWaitForSingleObject(ev, (HANDLE)(LONG_PTR)-6, FALSE, &zero) == ST_TYPE_MISMATCH);
+        /* Wait on -1 (current process): signals ev, then times out */
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+        CHECK(pNtSignalAndWaitForSingleObject(ev, (HANDLE)(LONG_PTR)-1, FALSE, &zero) == 0x102 /* STATUS_TIMEOUT */);
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        /* Signal without EVENT_MODIFY_STATE -> STATUS_ACCESS_DENIED */
+        HANDLE ev_ro = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &ev_ro, SYNCHRONIZE, FALSE, 0));
+        CHECK(pNtSignalAndWaitForSingleObject(ev_ro, ev2, FALSE, &zero) == ST_DENIED);
+        CloseHandle(ev_ro);
+        CloseHandle(tm2);
+        CloseHandle(ev2);
+    }
+    if (ev) CloseHandle(ev);
+
+    /* 6. H5: FLS cold block alloc on fresh thread + fast path + invalid index */
+    fls373_cb_count = 0;
+    DWORD idx = FlsAlloc(fls373_cb);
+    CHECK(idx != FLS_OUT_OF_INDEXES);
+    if (idx != FLS_OUT_OF_INDEXES) {
+        HANDLE w = thread(fls373_worker, (void *)(ULONG_PTR)idx);
+        DWORD ec = 99;
+        join(w);
+        /* Re-run with explicit exit code check */
+        HANDLE w2 = CreateThread(NULL, 0, fls373_worker, (void *)(ULONG_PTR)idx, 0, NULL);
+        CHECK(w2 && WaitForSingleObject(w2, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(w2, &ec) && ec == 0);
+        if (w2) CloseHandle(w2);
+        CHECK(fls373_cb_count == 2);
+        SetLastError(0xdeadbeef); CHECK(!FlsSetValue(0, (void *)1) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!FlsSetValue(4096, (void *)1) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(FlsFree(idx));
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
@@ -2803,6 +3082,7 @@ int main(int argc, char **argv)
     test_wait_on_address_fifo_and_stress();
     test_condvar_fifo_and_barrier_stress();
     test_topic365_pacing_qpc_locks();
+    test_topic373_parity_and_fls();
     test_srw_fairness();
     test_init_once();
     test_rtl_sync();

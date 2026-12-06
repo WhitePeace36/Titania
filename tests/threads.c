@@ -1331,6 +1331,174 @@ static int ntdll_thread_start_tests(void)
 #undef NCHECK
     return tfails;
 }
+
+/* Topic 373: Batch 3 parity for ntdll_thread (A13, A23, A24, B4, C11), process_suspend (B13), misc (B14). */
+static DWORD WINAPI t373_noop_thread(void *arg) { return (DWORD)(ULONG_PTR)arg; }
+static void WINAPI t373_dummy_apc(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c) { (void)a; (void)b; (void)c; }
+static int topic373_nt_thread_parity_tests(void)
+{
+    int tfails = 0;
+#define NCHECK(c) do { if (!(c)) { printf("FAIL topic373 line %d: %s\n", __LINE__, #c); tfails++; } } while (0)
+    typedef struct { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; } OA373;
+    typedef struct { HANDLE UniqueProcess, UniqueThread; } CID373;
+    typedef struct { ULONG_PTR Attribute; SIZE_T Size; void *ValuePtr; SIZE_T *ReturnLength; } PSATTR373;
+    typedef struct { SIZE_T TotalLength; PSATTR373 Attributes[1]; } PSALIST373;
+    typedef LONG (WINAPI *ncte_t)(HANDLE *, DWORD, const OA373 *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, PSALIST373 *);
+    typedef LONG (WINAPI *not_t)(HANDLE *, DWORD, const OA373 *, const CID373 *);
+    typedef LONG (WINAPI *nsus_t)(HANDLE, ULONG *);
+    typedef LONG (WINAPI *nres_t)(HANDLE, ULONG *);
+    typedef LONG (WINAPI *ngnt_t)(HANDLE, HANDLE, DWORD, ULONG, ULONG, HANDLE *);
+    typedef LONG (WINAPI *ngnp_t)(HANDLE, DWORD, ULONG, ULONG, HANDLE *);
+    typedef LONG (WINAPI *nterm_t)(HANDLE, LONG);
+    typedef LONG (WINAPI *ngc_t)(HANDLE, void *);
+    typedef LONG (WINAPI *nsc_t)(HANDLE, const void *);
+    typedef LONG (WINAPI *nqapc_t)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+    typedef LONG (WINAPI *nqo_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    typedef LONG (WINAPI *nqit_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ncte_t pNtCreateThreadEx = (ncte_t)GetProcAddress(nt, "NtCreateThreadEx");
+    not_t pNtOpenThread = (not_t)GetProcAddress(nt, "NtOpenThread");
+    nsus_t pNtSuspendThread = (nsus_t)GetProcAddress(nt, "NtSuspendThread");
+    nres_t pNtResumeThread = (nres_t)GetProcAddress(nt, "NtResumeThread");
+    nres_t pNtAlertResumeThread = (nres_t)GetProcAddress(nt, "NtAlertResumeThread");
+    ngnt_t pNtGetNextThread = (ngnt_t)GetProcAddress(nt, "NtGetNextThread");
+    ngnp_t pNtGetNextProcess = (ngnp_t)GetProcAddress(nt, "NtGetNextProcess");
+    nterm_t pNtTerminateThread = (nterm_t)GetProcAddress(nt, "NtTerminateThread");
+    nterm_t pNtTerminateProcess = (nterm_t)GetProcAddress(nt, "NtTerminateProcess");
+    ngc_t pNtGetContextThread = (ngc_t)GetProcAddress(nt, "NtGetContextThread");
+    nsc_t pNtSetContextThread = (nsc_t)GetProcAddress(nt, "NtSetContextThread");
+    nqapc_t pNtQueueApcThread = (nqapc_t)GetProcAddress(nt, "NtQueueApcThread");
+    nqo_t pNtQueryObject = (nqo_t)GetProcAddress(nt, "NtQueryObject");
+    nqit_t pNtQueryInformationThread = (nqit_t)GetProcAddress(nt, "NtQueryInformationThread");
+    NCHECK(pNtCreateThreadEx && pNtOpenThread && pNtSuspendThread && pNtResumeThread && pNtAlertResumeThread &&
+           pNtGetNextThread && pNtGetNextProcess && pNtTerminateThread && pNtTerminateProcess &&
+           pNtGetContextThread && pNtSetContextThread && pNtQueueApcThread && pNtQueryObject && pNtQueryInformationThread);
+    if (tfails) return tfails;
+
+    const LONG ST_AV = (LONG)0xC0000005, ST_GUARD = (LONG)0x80000001,
+               ST_DENIED = (LONG)0xC0000022, ST_TYPE = (LONG)0xC0000024;
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    void *gp = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD oldp = 0;
+    NCHECK(ro && gp);
+    if (!ro || !gp) return tfails;
+
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE pq = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    NCHECK(ev && pq);
+
+    /* B4: NtCreateThreadEx honors PROCESS_CREATE_THREAD, access, OBJ_INHERIT, HIDE_FROM_DEBUGGER */
+    {
+        HANDLE h = NULL;
+        NCHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, pq, (void *)t373_noop_thread, (void *)1, 0, 0, 0, 0, NULL) == ST_DENIED && !h);
+        OA373 oa = { sizeof oa, NULL, NULL, 2 /* OBJ_INHERIT */, NULL, NULL };
+        NCHECK(pNtCreateThreadEx(&h, THREAD_QUERY_INFORMATION | SYNCHRONIZE, &oa, GetCurrentProcess(),
+                                 (void *)t373_noop_thread, (void *)77, 4 /* HIDE_FROM_DEBUGGER */, 0, 0, 0, NULL) == 0 && h);
+        if (h) {
+            DWORD hflags = 0;
+            NCHECK(GetHandleInformation(h, &hflags) && (hflags & HANDLE_FLAG_INHERIT));
+            ULONG ob[14] = { 0 }, ol = 0;
+            NCHECK(pNtQueryObject(h, 0, ob, sizeof ob, &ol) == 0 &&
+                   (ob[1] & (THREAD_QUERY_INFORMATION | SYNCHRONIZE)) == (THREAD_QUERY_INFORMATION | SYNCHRONIZE) &&
+                   !(ob[1] & THREAD_SUSPEND_RESUME));
+            NCHECK(pNtSuspendThread(h, NULL) == ST_DENIED);
+            BYTE hidden = 0;
+            NCHECK(pNtQueryInformationThread(h, 17 /* ThreadHideFromDebugger */, &hidden, 1, NULL) == 0 && hidden == 1);
+            DWORD ec = 0;
+            NCHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &ec) && ec == 77);
+            CloseHandle(h);
+        }
+    }
+
+    /* A13, A23, A24: Zero-syscall probes (unmapped, RO, PAGE_GUARD) */
+    {
+        HANDLE h = NULL;
+        CID373 cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
+        NCHECK(pNtCreateThreadEx((HANDLE *)ro, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(), (void *)t373_noop_thread, NULL, 0, 0, 0, 0, NULL) == ST_AV);
+        NCHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, (const OA373 *)(ULONG_PTR)0x1000, GetCurrentProcess(), (void *)t373_noop_thread, NULL, 0, 0, 0, 0, NULL) == ST_AV);
+        PSALIST373 bad_list = { sizeof bad_list, { { 0x10003, sizeof(CID373), ro, NULL } } };
+        NCHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(), (void *)t373_noop_thread, NULL, 0, 0, 0, 0, &bad_list) == ST_AV);
+        NCHECK(pNtOpenThread((HANDLE *)ro, THREAD_QUERY_INFORMATION, NULL, &cid) == ST_AV);
+        NCHECK(pNtOpenThread(&h, THREAD_QUERY_INFORMATION, NULL, (const CID373 *)(ULONG_PTR)0x1000) == ST_AV);
+        NCHECK(pNtResumeThread(GetCurrentThread(), (ULONG *)ro) == ST_AV);
+        NCHECK(pNtAlertResumeThread(GetCurrentThread(), (ULONG *)ro) == ST_AV);
+        NCHECK(pNtGetNextThread(GetCurrentProcess(), NULL, THREAD_QUERY_INFORMATION, 0, 0, (HANDLE *)ro) == ST_AV);
+        NCHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, (HANDLE *)ro) == ST_AV);
+        NCHECK(pNtGetContextThread(GetCurrentThread(), ro) == ST_AV);
+        NCHECK(pNtGetContextThread(GetCurrentThread(), (void *)(ULONG_PTR)0x1000) == ST_AV);
+        NCHECK(pNtSetContextThread(GetCurrentThread(), (const void *)(ULONG_PTR)0x1000) == ST_AV);
+
+        NCHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        NCHECK(pNtResumeThread(GetCurrentThread(), (ULONG *)gp) == ST_GUARD);
+        NCHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        NCHECK(pNtAlertResumeThread(GetCurrentThread(), (ULONG *)gp) == ST_GUARD);
+        NCHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        NCHECK(pNtGetNextThread(GetCurrentProcess(), NULL, THREAD_QUERY_INFORMATION, 0, 0, (HANDLE *)gp) == ST_GUARD);
+        NCHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        NCHECK(pNtGetContextThread(GetCurrentThread(), gp) == ST_GUARD);
+    }
+
+    /* C11: Pseudo-handles & wrong-type handles -> STATUS_OBJECT_TYPE_MISMATCH */
+    {
+        HANDLE bad_th[] = { (HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6, ev };
+        CONTEXT ctx; memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL;
+        for (unsigned i = 0; i < sizeof bad_th / sizeof bad_th[0]; i++) {
+            HANDLE bh = bad_th[i];
+            NCHECK(pNtSuspendThread(bh, NULL) == ST_TYPE);
+            NCHECK(pNtResumeThread(bh, NULL) == ST_TYPE);
+            NCHECK(pNtAlertResumeThread(bh, NULL) == ST_TYPE);
+            NCHECK(pNtTerminateThread(bh, 0) == ST_TYPE);
+            NCHECK(pNtGetContextThread(bh, &ctx) == ST_TYPE);
+            NCHECK(pNtSetContextThread(bh, &ctx) == ST_TYPE);
+            NCHECK(pNtQueueApcThread(bh, (void *)t373_dummy_apc, 0, 0, 0) == ST_TYPE);
+        }
+        HANDLE bad_pr[] = { (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6, ev };
+        HANDLE out = NULL;
+        for (unsigned i = 0; i < sizeof bad_pr / sizeof bad_pr[0]; i++) {
+            HANDLE bp = bad_pr[i];
+            NCHECK(pNtCreateThreadEx(&out, THREAD_ALL_ACCESS, NULL, bp, (void *)t373_noop_thread, NULL, 0, 0, 0, 0, NULL) == ST_TYPE);
+            NCHECK(pNtGetNextThread(bp, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_TYPE);
+            NCHECK(pNtGetNextProcess(bp, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &out) == ST_TYPE);
+            NCHECK(pNtTerminateProcess(bp, 1) == ST_TYPE);
+        }
+    }
+
+    /* B13: GetExitCodeThread & GetThreadId enforce THREAD_QUERY_(LIMITED_)INFORMATION & ERROR_INVALID_HANDLE */
+    {
+        HANDLE ts = OpenThread(SYNCHRONIZE, FALSE, GetCurrentThreadId());
+        HANDLE tql = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+        NCHECK(ts && tql);
+        if (ts && tql) {
+            DWORD ec = 0;
+            SetLastError(0xdeadbeef); NCHECK(!GetExitCodeThread(ts, &ec) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0xdeadbeef); NCHECK(GetThreadId(ts) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+            NCHECK(GetExitCodeThread(tql, &ec) && ec == STILL_ACTIVE);
+            NCHECK(GetThreadId(tql) == GetCurrentThreadId());
+        }
+        if (ts) CloseHandle(ts);
+        if (tql) CloseHandle(tql);
+        SetLastError(0xdeadbeef);
+        NCHECK(GetThreadId((HANDLE)(ULONG_PTR)0xdead0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    }
+
+    /* B14: OpenProcess rejects 0 access with ACCESS_DENIED and invalid/negative PIDs with INVALID_PARAMETER */
+    {
+        SetLastError(0xdeadbeef);
+        NCHECK(OpenProcess(0, FALSE, GetCurrentProcessId()) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef);
+        NCHECK(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        NCHECK(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, (DWORD)-1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    if (pq) CloseHandle(pq);
+    if (ev) CloseHandle(ev);
+    VirtualFree(ro, 0, MEM_RELEASE);
+    VirtualFree(gp, 0, MEM_RELEASE);
+#undef NCHECK
+    return tfails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
     if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
@@ -1363,6 +1531,7 @@ int main(int argc, char **argv) {
     if (process_info_tests()) ok = 0;
     if (beginthread_tests()) ok = 0;
     if (ntdll_thread_start_tests()) ok = 0;
+    if (topic373_nt_thread_parity_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

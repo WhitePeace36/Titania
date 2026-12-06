@@ -2488,6 +2488,86 @@ static void test_parity_vm_sections_ww(void)
     CloseHandle(ev);
 }
 
+/* Topic 373: AION 2 Run 8 (non-PE host ELFs reported as MEM_MAPPED, never MEM_IMAGE)
+ * + Hot-path H5 (tt_HeapSize single classification across process/private/invalid blocks). */
+static void test_topic373_elf_mapped_and_heapsize(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    MEMORY_BASIC_INFORMATION mbi;
+    int saw_elf_mapped = 0, bad_elf_image = 0, bad_nonpe_image = 0, saw_pe_image = 0;
+    BYTE *cur = (BYTE *)si.lpMinimumApplicationAddress;
+    BYTE *lim = (BYTE *)si.lpMaximumApplicationAddress;
+    while (cur < lim && VirtualQuery(cur, &mbi, sizeof mbi) == sizeof mbi) {
+        if (!mbi.RegionSize) break;
+        if (mbi.State == MEM_COMMIT && mbi.BaseAddress == mbi.AllocationBase &&
+            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+            (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+            const BYTE *p = (const BYTE *)mbi.BaseAddress;
+            if (mbi.RegionSize >= 4) {
+                int is_elf = (p[0] == 0x7F && p[1] == 'E' && p[2] == 'L' && p[3] == 'F');
+                int is_mz = (p[0] == 'M' && p[1] == 'Z');
+                if (mbi.Type == MEM_IMAGE) {
+                    if (is_elf) bad_elf_image++;
+                    else if (!is_mz) bad_nonpe_image++;
+                    else saw_pe_image++;
+                } else if (mbi.Type == MEM_MAPPED && is_elf) {
+                    saw_elf_mapped++;
+                }
+            }
+        }
+        ULONG_PTR next = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= (ULONG_PTR)cur) break;
+        cur = (BYTE *)next;
+    }
+    CHECK(saw_pe_image >= 2);
+    CHECK(saw_elf_mapped >= 1);
+    CHECK(bad_elf_image == 0);
+    CHECK(bad_nonpe_image == 0);
+
+    /* Real PE images and builtin DLL exports must remain MEM_IMAGE */
+    void *fn = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
+    CHECK(fn && VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE);
+    void *ntfn = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtClose");
+    CHECK(ntfn && VirtualQuery(ntfn, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE);
+
+    /* H5: HeapSize fast path on process heap, private heap, and slow/error paths */
+    HANDLE ph = GetProcessHeap();
+    static const SIZE_T sizes[] = { 0, 1, 17, 64, 4096, 131072 };
+    for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        void *b = HeapAlloc(ph, 0, sizes[i]);
+        CHECK(b != NULL);
+        if (b) {
+            CHECK_EQ(HeapSize(ph, 0, b), sizes[i]);
+            CHECK(HeapFree(ph, 0, b));
+            SetLastError(0xdeadbeef);
+            CHECK_EQ(HeapSize(ph, 0, b), (SIZE_T)-1);
+            CHECK_EQ(GetLastError(), ERROR_INVALID_PARAMETER);
+        }
+    }
+    HANDLE xh = HeapCreate(0, 0x10000, 0);
+    CHECK(xh != NULL);
+    if (xh) {
+        void *b = HeapAlloc(xh, 0, 333);
+        CHECK(b != NULL);
+        if (b) {
+            CHECK_EQ(HeapSize(xh, 0, b), 333);
+            CHECK_EQ(HeapSize(ph, 0, b), 333);
+            CHECK(HeapFree(xh, 0, b));
+        }
+        CHECK(HeapDestroy(xh));
+    }
+    CHECK_EQ(HeapSize(ph, 0, NULL), (SIZE_T)-1);
+    int stk = 1234;
+    SetLastError(0xdeadbeef);
+    CHECK_EQ(HeapSize(ph, 0, &stk), (SIZE_T)-1);
+    CHECK_EQ(GetLastError(), ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK_EQ(HeapSize(ph, 0, (const void *)(ULONG_PTR)0x1000), (SIZE_T)-1);
+    CHECK_EQ(GetLastError(), ERROR_NOACCESS);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -2523,6 +2603,7 @@ int main(int argc, char **argv)
     test_flush_icache();
     test_working_set(argv[0]);
     test_parity_vm_sections_ww();
+    test_topic373_elf_mapped_and_heapsize();
 #ifdef _WIN64
     test_sec_reserve_query_cost();
 #endif
