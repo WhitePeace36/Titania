@@ -2670,7 +2670,7 @@ static void test_remote_nt(void)
     HANDLE lim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
     CHECK(nquery(lim, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000022);
     CHECK(nquery((HANDLE)(ULONG_PTR)0x12340, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000008);   /* STATUS_INVALID_HANDLE */
-    CHECK(nalloc(pi.hThread, &b2, 0, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == (LONG)0xC0000008);
+    CHECK(nalloc(pi.hThread, &b2, 0, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == (LONG)0xC0000024);   /* STATUS_OBJECT_TYPE_MISMATCH */
     /* placed below a limit (zero_bits) in the other process */
     b2 = NULL; s2 = 0x1000;
     CHECK(nalloc(pi.hProcess, &b2, sizeof(void *) == 8 ? 0x7FFFFFFF : 1, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == 0 && b2 && (ULONG_PTR)b2 < 0x80000000u && s2 == 0x1000);
@@ -4633,6 +4633,79 @@ static void test_relative_exe_with_cwd(void)
     RemoveDirectoryW(base);
 }
 
+/* Topic 372 (D1 + D4): SystemProcessIdInformation (class 88), SystemProcessInformation (class 5),
+ * and CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) must resolve a live non-Titania parent PID. */
+static void test_parent_sysinfo_toolhelp(void)
+{
+    typedef LONG NTSTATUS_;
+    typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+    typedef struct { LONG ExitStatus; void *Peb; ULONG_PTR Aff; LONG Pri; ULONG_PTR Pid, Ppid; } PBI_;
+    typedef struct { HANDLE Pid; USTR_ ImageName; } PII_;
+    NTSTATUS_ (WINAPI *pQip)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    NTSTATUS_ (WINAPI *pQsi)(int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    CHECK(pQip && pQsi);
+    if (!pQip || !pQsi) return;
+
+    PBI_ pbi = { 0 };
+    CHECK(pQip(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0);
+    DWORD ppid = (DWORD)pbi.Ppid;
+    if (ppid <= 1 || ppid == GetCurrentProcessId()) return;
+
+    /* Check if our parent is live and readable via NtQueryInformationProcess(43) */
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
+    if (!ph) return;
+    BYTE ibuf[1024]; ULONG ilen = 0;
+    NTSTATUS_ q43 = pQip(ph, 43 /* ProcessImageFileNameWin32 */, ibuf, sizeof ibuf, &ilen);
+    CloseHandle(ph);
+    if (q43 != 0) return;
+
+    /* D1: SystemProcessIdInformation (class 88) must resolve ppid cleanly */
+    PII_ pii;
+    pii.Pid = (HANDLE)(ULONG_PTR)ppid;
+    pii.ImageName.Length = 0; pii.ImageName.MaximumLength = 0; pii.ImageName.Buffer = NULL;
+    ULONG ret = 0;
+    CHECK(pQsi(88, &pii, sizeof pii, &ret) == (NTSTATUS_)0xC0000004 && pii.ImageName.MaximumLength > 4);
+    WCHAR nb[512];
+    pii.ImageName.Buffer = nb; pii.ImageName.MaximumLength = sizeof nb;
+    CHECK(pQsi(88, &pii, sizeof pii, &ret) == 0 && pii.ImageName.Length > 0 && !wcsncmp(nb, L"\\Device\\", 8));
+
+    /* D4: SystemProcessInformation (class 5) must include ppid */
+    ULONG need = 0;
+    CHECK(pQsi(5, NULL, 0, &need) == (NTSTATUS_)0xC0000004 && need > 0);
+    BYTE *sbuf = (BYTE *)malloc(need + 8192);
+    CHECK(sbuf != NULL);
+    if (sbuf) {
+        ULONG got = 0;
+        CHECK(pQsi(5, sbuf, need + 8192, &got) == 0);
+        int found_spi = 0;
+        ULONG off = 0;
+        for (;;) {
+            ULONG next_off = *(ULONG *)(sbuf + off);
+            ULONG_PTR pid_val = *(ULONG_PTR *)(sbuf + off + (sizeof(void *) == 8 ? 0x50 : 0x44));
+            if ((DWORD)pid_val == ppid) { found_spi = 1; break; }
+            if (!next_off) break;
+            off += next_off;
+        }
+        CHECK(found_spi);
+        free(sbuf);
+    }
+
+    /* D4: CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) must include ppid */
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    CHECK(snap != INVALID_HANDLE_VALUE);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe; pe.dwSize = sizeof pe;
+        int found_th = 0;
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == ppid) { found_th = 1; CHECK(pe.szExeFile[0] != 0); break; }
+            } while (Process32NextW(snap, &pe));
+        }
+        CHECK(found_th);
+        CloseHandle(snap);
+    }
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 1 && !wcscmp(argv[1], L"ppid-mid")) return ppid_mid_child();
@@ -5129,6 +5202,7 @@ int wmain(int argc, wchar_t **argv)
     test_immutable_parent_pid();
     test_globalroot_paths();
     test_relative_exe_with_cwd();
+    test_parent_sysinfo_toolhelp();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

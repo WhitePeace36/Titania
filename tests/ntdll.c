@@ -5696,6 +5696,313 @@ static void test_topic357_parity(void)
     }
 }
 
+/* Topic 372: Batch 1 zero-syscall NT pointer probes, thread/section/process rights,
+ * NtQueryObject/NtDuplicateObject pseudo-handles (-1/-4/-5/-6), and type-mismatch parity */
+static void test_topic372_parity(void)
+{
+    const NTSTATUS ST_AV = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_GUARD = (NTSTATUS)0x80000001;
+    const NTSTATUS ST_MISMATCH = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_DENIED = (NTSTATUS)0xC0000022;
+    const NTSTATUS ST_NO_TOKEN = (NTSTATUS)0xC000007C;
+    const NTSTATUS ST_LEN = (NTSTATUS)0xC0000004;
+
+    NTF(NTSTATUS, NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQuerySystemInformationEx, int, void *, ULONG, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQueryInformationProcess, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtSetInformationProcess, HANDLE, int, void *, ULONG);
+    NTF(NTSTATUS, NtQueryInformationThread, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtSetInformationThread, HANDLE, int, void *, ULONG);
+    NTF(NTSTATUS, NtFreeVirtualMemory, HANDLE, void **, SIZE_T *, ULONG);
+    NTF(NTSTATUS, NtProtectVirtualMemory, HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQueryVirtualMemory, HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtFlushInstructionCache, HANDLE, const void *, SIZE_T);
+    NTF(NTSTATUS, NtReadVirtualMemory, HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtWriteVirtualMemory, HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtCreateFile, HANDLE *, DWORD, OA *, IOSB *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtOpenFile, HANDLE *, DWORD, OA *, IOSB *, ULONG, ULONG);
+    NTF(NTSTATUS, NtQueryAttributesFile, OA *, void *);
+    NTF(NTSTATUS, NtQueryInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtSetInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtQueryVolumeInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtQueryDirectoryFile, HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, USTR *, BOOLEAN);
+    NTF(NTSTATUS, NtDeviceIoControlFile, HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtFsControlFile, HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtFlushBuffersFile, HANDLE, IOSB *);
+    NTF(NTSTATUS, NtQueryObject, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtDuplicateObject, HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, ULONG, ULONG);
+    NTF(NTSTATUS, NtOpenProcess, HANDLE *, DWORD, const OA *, const void *);
+    NTF(NTSTATUS, NtQuerySection, HANDLE, int, void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtOpenSection, HANDLE *, DWORD, OA *);
+    NTF(NTSTATUS, NtSuspendProcess, HANDLE);
+    NTF(NTSTATUS, NtResumeProcess, HANDLE);
+
+    CHECK(pNtQuerySystemInformation && pNtQuerySystemInformationEx && pNtQueryInformationProcess &&
+          pNtSetInformationProcess && pNtQueryInformationThread && pNtSetInformationThread &&
+          pNtFreeVirtualMemory && pNtProtectVirtualMemory && pNtQueryVirtualMemory &&
+          pNtFlushInstructionCache && pNtReadVirtualMemory && pNtWriteVirtualMemory &&
+          pNtCreateFile && pNtOpenFile && pNtQueryAttributesFile && pNtQueryInformationFile &&
+          pNtSetInformationFile && pNtQueryVolumeInformationFile && pNtQueryDirectoryFile &&
+          pNtDeviceIoControlFile && pNtFsControlFile && pNtFlushBuffersFile &&
+          pNtQueryObject && pNtDuplicateObject && pNtOpenProcess && pNtQuerySection &&
+          pNtSuspendProcess && pNtResumeProcess);
+
+    BYTE *ro = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    BYTE *noacc = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    BYTE *grd = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *kern = (void *)(ULONG_PTR)(sizeof(void *) == 8 ? 0x7FFFFFFF0000ULL : 0xFFFF0000UL);
+    CHECK(ro && noacc && grd);
+    if (!ro || !noacc || !grd) return;
+    DWORD oldp = 0;
+
+    /* ---- A1: NtQuerySystemInformation / Ex pointer probes ---- */
+    {
+        BYTE buf[64]; ULONG ret = 0;
+        CHECK(pNtQuerySystemInformation(0, ro, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(0, noacc, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(0, kern, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(0, buf, sizeof buf, (ULONG *)ro) == ST_AV);
+        CHECK(pNtQuerySystemInformation(1, ro, 12, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(28, ro, 12, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(9999, buf, sizeof buf, (ULONG *)ro) == ST_AV);
+        VirtualProtect(grd, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+        CHECK(pNtQuerySystemInformation(0, grd, sizeof buf, &ret) == ST_GUARD);
+
+        /* Class 88: SystemProcessIdInformation bad ImageName.Buffer */
+        struct { HANDLE pid; USTR name; } pii;
+        pii.pid = (HANDLE)(ULONG_PTR)GetCurrentProcessId();
+        pii.name.Length = 0; pii.name.MaximumLength = 1024; pii.name.Buffer = (WCHAR *)ro;
+        CHECK(pNtQuerySystemInformation(88, &pii, sizeof pii, &ret) == ST_AV);
+
+        /* NtQuerySystemInformationEx bad query/buf/ret */
+        int rel = 0;
+        CHECK(pNtQuerySystemInformationEx(107, noacc, sizeof rel, buf, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformationEx(107, kern, sizeof rel, buf, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, ro, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, (ULONG *)ro) == ST_AV);
+        HANDLE self = (HANDLE)(INT_PTR)-1;
+        CHECK(pNtQuerySystemInformationEx(181, &self, sizeof self, ro, 12, &ret) == ST_AV);
+        HANDLE ph = (HANDLE)(INT_PTR)-2;
+        CHECK(pNtQuerySystemInformationEx(181, &ph, sizeof ph, buf, 12, &ret) == ST_MISMATCH);
+    }
+
+    /* ---- A2: NtQuery/SetInformationProcess pointer probes ---- */
+    {
+        ULONG v = 0, ret = 0;
+        CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 0, ro, 48, &ret) == ST_AV);
+        CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 7, &v, sizeof v, (ULONG *)ro) == ST_AV);
+        CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 52, ro, 8, &ret) == ST_AV);
+        CHECK(pNtSetInformationProcess((HANDLE)(INT_PTR)-1, 31, noacc, 4) == ST_AV);
+        CHECK(pNtSetInformationProcess((HANDLE)(INT_PTR)-1, 39, kern, 4) == ST_AV);
+        CHECK(pNtSetInformationProcess((HANDLE)(INT_PTR)-1, 77, noacc, 12) == ST_AV);
+        CHECK(pNtSetInformationProcess((HANDLE)(INT_PTR)-1, 97, noacc, 8) == ST_AV);
+        VirtualProtect(grd, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+        CHECK(pNtSetInformationProcess((HANDLE)(INT_PTR)-1, 39, grd, 4) == ST_GUARD);
+    }
+
+    /* ---- A3 + B3: NtQuery/SetInformationThread pointer probes & local thread rights ---- */
+    {
+        ULONG ret = 0; BYTE buf[64];
+        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, ro, sizeof buf, &ret) == ST_AV);
+        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, buf, sizeof buf, (ULONG *)ro) == ST_AV);
+        CHECK(pNtSetInformationThread((HANDLE)(INT_PTR)-2, 38, noacc, sizeof(USTR)) == ST_AV);
+        USTR bad_name = { 8, 8, (WCHAR *)noacc };
+        CHECK(pNtSetInformationThread((HANDLE)(INT_PTR)-2, 38, &bad_name, sizeof bad_name) == ST_AV);
+
+        /* B3: local thread handle access-rights enforcement */
+        HANDLE h_sync = OpenThread(SYNCHRONIZE, FALSE, GetCurrentThreadId());
+        HANDLE h_qlim = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+        HANDLE h_slim = OpenThread(0x0400 /* THREAD_SET_LIMITED_INFORMATION */, FALSE, GetCurrentThreadId());
+        CHECK(h_sync && h_qlim && h_slim);
+        if (h_sync) {
+            CHECK(pNtQueryInformationThread(h_sync, 0, buf, sizeof(void *) == 8 ? 48 : 28, NULL) == ST_DENIED);
+            CHECK(pNtQueryInformationThread(h_sync, 9, buf, sizeof(void *), NULL) == ST_DENIED);
+            CHECK(pNtQueryInformationThread(h_sync, 17, buf, 1, NULL) == ST_DENIED);
+            CHECK(pNtQueryInformationThread(h_sync, 20, buf, 4, NULL) == ST_DENIED);
+            CHECK(pNtSetInformationThread(h_sync, 17, NULL, 0) == ST_DENIED);
+            USTR ok_name; us(&ok_name, L"test372");
+            CHECK(pNtSetInformationThread(h_sync, 38, &ok_name, sizeof ok_name) == ST_DENIED);
+            CloseHandle(h_sync);
+        }
+        if (h_qlim) {
+            CHECK(pNtQueryInformationThread(h_qlim, 0, buf, sizeof(void *) == 8 ? 48 : 28, NULL) == 0);
+            CHECK(pNtQueryInformationThread(h_qlim, 9, buf, sizeof(void *), NULL) == 0);
+            CHECK(pNtQueryInformationThread(h_qlim, 20, buf, 4, NULL) == 0);
+            CHECK(pNtQueryInformationThread(h_qlim, 12, buf, 4, NULL) == ST_DENIED);
+            CHECK(pNtQueryInformationThread(h_qlim, 17, buf, 1, NULL) == ST_DENIED);
+            CloseHandle(h_qlim);
+        }
+        if (h_slim) {
+            USTR ok_name; us(&ok_name, L"test372");
+            CHECK(pNtSetInformationThread(h_slim, 38, &ok_name, sizeof ok_name) == 0);
+            CHECK(pNtSetInformationThread(h_slim, 17, NULL, 0) == ST_DENIED);
+            CloseHandle(h_slim);
+        }
+    }
+
+    /* ---- A4 + A11 + C5: VM syscalls pointer probes & pseudo-handle mismatches ---- */
+    {
+        void *p = (void *)0x10000; SIZE_T sz = 4096; ULONG old_p = 0;
+        CHECK(pNtFreeVirtualMemory((HANDLE)(INT_PTR)-1, NULL, &sz, MEM_RELEASE) == ST_AV);
+        CHECK(pNtFreeVirtualMemory((HANDLE)(INT_PTR)-1, &p, NULL, MEM_RELEASE) == ST_AV);
+        CHECK(pNtFreeVirtualMemory((HANDLE)(INT_PTR)-1, (void **)ro, &sz, MEM_RELEASE) == ST_AV);
+        CHECK(pNtFreeVirtualMemory((HANDLE)(INT_PTR)-1, &p, (SIZE_T *)ro, MEM_RELEASE) == ST_AV);
+
+        BYTE dummy[16] = { 0 };
+        CHECK(pNtReadVirtualMemory((HANDLE)(INT_PTR)-1, dummy, dummy, sizeof dummy, (SIZE_T *)ro) == ST_AV);
+        CHECK(pNtWriteVirtualMemory((HANDLE)(INT_PTR)-1, dummy, dummy, sizeof dummy, (SIZE_T *)ro) == ST_AV);
+
+        HANDLE bad_procs[] = { (HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        for (int i = 0; i < 4; i++) {
+            CHECK(pNtFreeVirtualMemory(bad_procs[i], &p, &sz, MEM_RELEASE) == ST_MISMATCH);
+            CHECK(pNtProtectVirtualMemory(bad_procs[i], &p, &sz, PAGE_READWRITE, &old_p) == ST_MISMATCH);
+            CHECK(pNtQueryVirtualMemory(bad_procs[i], dummy, 0, dummy, sizeof dummy, NULL) == ST_MISMATCH);
+            CHECK(pNtFlushInstructionCache(bad_procs[i], dummy, sizeof dummy) == ST_MISMATCH);
+            CHECK(pNtReadVirtualMemory(bad_procs[i], dummy, dummy, sizeof dummy, NULL) == ST_MISMATCH);
+            CHECK(pNtWriteVirtualMemory(bad_procs[i], dummy, dummy, sizeof dummy, NULL) == ST_MISMATCH);
+        }
+        if (ev) {
+            CHECK(pNtFreeVirtualMemory(ev, &p, &sz, MEM_RELEASE) == ST_MISMATCH);
+            CHECK(pNtReadVirtualMemory(ev, dummy, dummy, sizeof dummy, NULL) == ST_MISMATCH);
+            CHECK(pNtWriteVirtualMemory(ev, dummy, dummy, sizeof dummy, NULL) == ST_MISMATCH);
+            CHECK(pNtFlushInstructionCache(ev, dummy, sizeof dummy) == ST_MISMATCH);
+            CloseHandle(ev);
+        }
+    }
+
+    /* ---- A5 + A7 + C10: File NT syscalls pointer probes & SD handling ---- */
+    {
+        HANDLE fh = NULL; IOSB io = { 0 };
+        USTR u; us(&u, L"\\??\\C:\\windows\\system32\\ntdll.dll");
+        OA oa = { sizeof oa, NULL, &u, 0x40, NULL, NULL };
+        CHECK(pNtCreateFile(NULL, FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 7, 1, 0, NULL, 0) == ST_AV);
+        CHECK(pNtCreateFile(&fh, FILE_READ_ATTRIBUTES, &oa, NULL, NULL, 0, 7, 1, 0, NULL, 0) == ST_AV);
+        CHECK(pNtCreateFile((HANDLE *)ro, FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 7, 1, 0, NULL, 0) == ST_AV);
+        CHECK(pNtCreateFile(&fh, FILE_READ_ATTRIBUTES, (OA *)noacc, &io, NULL, 0, 7, 1, 0, NULL, 0) == ST_AV);
+        OA bad_sd_oa = { sizeof bad_sd_oa, NULL, &u, 0x40, noacc, NULL };
+        CHECK(pNtCreateFile(&fh, FILE_READ_ATTRIBUTES, &bad_sd_oa, &io, NULL, 0, 7, 1, 0, NULL, 0) == ST_AV);
+        /* NtOpenFile ignores oa->SecurityDescriptor (Windows ObOpenObjectByName parity) */
+        CHECK(pNtOpenFile(&fh, FILE_READ_ATTRIBUTES, &bad_sd_oa, &io, 7, 0) == 0 && fh != NULL);
+        if (fh) {
+            BYTE fbuf[64];
+            CHECK(pNtQueryInformationFile(fh, NULL, fbuf, sizeof fbuf, 5) == ST_AV);
+            CHECK(pNtQueryInformationFile(fh, (IOSB *)ro, fbuf, sizeof fbuf, 5) == ST_AV);
+            CHECK(pNtQueryInformationFile(fh, &io, ro, sizeof fbuf, 5) == ST_AV);
+            CHECK(pNtSetInformationFile(fh, NULL, fbuf, 4, 43) == ST_AV);
+            CHECK(pNtSetInformationFile(fh, &io, noacc, 4, 43) == ST_AV);
+            CHECK(pNtQueryVolumeInformationFile(fh, NULL, fbuf, sizeof fbuf, 4) == ST_AV);
+            CHECK(pNtQueryVolumeInformationFile(fh, &io, ro, sizeof fbuf, 4) == ST_AV);
+            CHECK(pNtDeviceIoControlFile(fh, NULL, NULL, NULL, NULL, 0, NULL, 0, NULL, 0) == ST_AV);
+            CHECK(pNtDeviceIoControlFile(fh, NULL, NULL, NULL, &io, 0, noacc, 4, NULL, 0) == ST_AV);
+            CHECK(pNtDeviceIoControlFile(fh, NULL, NULL, NULL, &io, 0, NULL, 0, ro, 4) == ST_AV);
+            CHECK(pNtDeviceIoControlFile(fh, (HANDLE)(INT_PTR)-1, NULL, NULL, &io, 0, NULL, 0, NULL, 0) == ST_MISMATCH);
+            CHECK(pNtFsControlFile(fh, NULL, NULL, NULL, NULL, 0, NULL, 0, NULL, 0) == ST_AV);
+            CHECK(pNtFlushBuffersFile(fh, NULL) == ST_AV);
+            CHECK(pNtFlushBuffersFile(fh, (IOSB *)ro) == ST_AV);
+            CloseHandle(fh);
+        }
+        /* NtQueryAttributesFile bad nested ObjectName->Buffer */
+        USTR bad_u = { 16, 16, (WCHAR *)noacc };
+        OA bad_u_oa = { sizeof bad_u_oa, NULL, &bad_u, 0x40, NULL, NULL };
+        BYTE qab[40];
+        CHECK(pNtQueryAttributesFile(&bad_u_oa, qab) == ST_AV);
+        /* RootDirectory pseudo-handle -> STATUS_OBJECT_TYPE_MISMATCH */
+        USTR rel_u; us(&rel_u, L"foo");
+        OA bad_root = { sizeof bad_root, (HANDLE)(INT_PTR)-4, &rel_u, 0x40, NULL, NULL };
+        CHECK(pNtOpenFile(&fh, FILE_READ_ATTRIBUTES, &bad_root, &io, 7, 0) == ST_MISMATCH);
+    }
+
+    /* ---- A8: NtOpenProcess pointer probes & LastError preservation ---- */
+    {
+        struct { HANDLE p, t; } cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), NULL };
+        OA oa = { sizeof oa, NULL, NULL, 0, NULL, NULL };
+        HANDLE ph = NULL;
+        CHECK(pNtOpenProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_AV);
+        CHECK(pNtOpenProcess((HANDLE *)ro, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_AV);
+        CHECK(pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, (OA *)noacc, &cid) == ST_AV);
+        CHECK(pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, &oa, noacc) == ST_AV);
+        SetLastError(0x13572468u);
+        CHECK(pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == 0 && ph != NULL);
+        CHECK(GetLastError() == 0x13572468u);
+        if (ph) CloseHandle(ph);
+        struct { HANDLE p, t; } bad_cid = { (HANDLE)(ULONG_PTR)0x7ffffff0, NULL };
+        SetLastError(0x24681357u);
+        CHECK(pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &bad_cid) == (NTSTATUS)0xC000000B);
+        CHECK(GetLastError() == 0x24681357u);
+    }
+
+    /* ---- C1: NtQueryObject on -1, -4, -5, -6 ---- */
+    {
+        ULONG obi[14]; BYTE oti[256]; ULONG ret = 0;
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-1, 0, obi, sizeof obi, &ret) == 0 && obi[1] == 0x1FFFFFu);
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-1, 2, oti, sizeof oti, &ret) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Process", 7));
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-1, 1, oti, sizeof oti, &ret) == 0 && ((USTR *)oti)->Length == 0);
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-4, 0, obi, sizeof obi, &ret) == 0 && obi[1] == 0x000F01FFu);
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-4, 2, oti, sizeof oti, &ret) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Token", 5));
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-6, 0, obi, sizeof obi, &ret) == 0 && obi[1] == 0x000F01FFu);
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-6, 2, oti, sizeof oti, &ret) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Token", 5));
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-5, 0, obi, sizeof obi, &ret) == ST_NO_TOKEN);
+        CHECK(ImpersonateSelf(SecurityImpersonation));
+        CHECK(pNtQueryObject((HANDLE)(INT_PTR)-5, 2, oti, sizeof oti, &ret) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Token", 5));
+        CHECK(RevertToSelf());
+    }
+
+    /* ---- A9 + C2: NtDuplicateObject probe, wrong-type sp/tp, token pseudo-handles -4/-5/-6 ---- */
+    {
+        HANDLE dup = NULL;
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, (HANDLE *)ro, 0, 0, DUPLICATE_SAME_ACCESS) == ST_AV);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_MISMATCH);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_MISMATCH);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 && dup != NULL);
+        if (dup) {
+            BYTE oti[256];
+            CHECK(pNtQueryObject(dup, 2, oti, sizeof oti, NULL) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Token", 5));
+            CloseHandle(dup);
+        }
+        dup = NULL;
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-6, (HANDLE)(INT_PTR)-1, &dup, TOKEN_QUERY, 0, 0) == 0 && dup != NULL);
+        if (dup) CloseHandle(dup);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_NO_TOKEN);
+        CHECK(ImpersonateSelf(SecurityImpersonation));
+        dup = NULL;
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 && dup != NULL);
+        if (dup) CloseHandle(dup);
+        CHECK(RevertToSelf());
+    }
+
+    /* ---- C3: NtQuerySection SECTION_QUERY enforcement ---- */
+    if (pNtOpenSection) {
+        USTR ku; us(&ku, sizeof(void *) == 8 ? L"\\KnownDlls\\ntdll.dll" : L"\\KnownDlls32\\ntdll.dll");
+        OA koa = { sizeof koa, NULL, &ku, 0x40, NULL, NULL };
+        HANDLE sec_noq = NULL;
+        if (pNtOpenSection(&sec_noq, 0x0004 /* SECTION_MAP_READ only */, &koa) == 0 && sec_noq) {
+            BYTE sbi[32]; SIZE_T sr = 0;
+            CHECK(pNtQuerySection(sec_noq, 0, sbi, sizeof sbi, &sr) == ST_DENIED);
+            CloseHandle(sec_noq);
+        }
+    }
+
+    /* ---- B10 + C7: NtSuspendProcess / NtResumeProcess rights & type mismatch ---- */
+    {
+        CHECK(pNtSuspendProcess((HANDLE)(INT_PTR)-2) == ST_MISMATCH);
+        CHECK(pNtSuspendProcess((HANDLE)(INT_PTR)-4) == ST_MISMATCH);
+        CHECK(pNtResumeProcess((HANDLE)(INT_PTR)-6) == ST_MISMATCH);
+        HANDLE p_ro = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        CHECK(p_ro != NULL);
+        if (p_ro) {
+            CHECK(pNtSuspendProcess(p_ro) == ST_DENIED);
+            CHECK(pNtResumeProcess(p_ro) == ST_DENIED);
+            CloseHandle(p_ro);
+        }
+    }
+
+    (void)ST_LEN;
+    VirtualFree(ro, 0, MEM_RELEASE);
+    VirtualFree(noacc, 0, MEM_RELEASE);
+    VirtualFree(grd, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -6172,6 +6479,7 @@ int main(int argc, char **argv)
     test_topic340_parity();
     test_topic350_parity();
     test_topic357_parity();
+    test_topic372_parity();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

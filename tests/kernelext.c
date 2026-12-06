@@ -915,7 +915,7 @@ static DWORD kuser_updater_tid(void)   /* the thread named "tt-kuser" (0: none, 
     FindClose(h);
     return tid;
 }
-static DWORD WINAPI prio_thread(void *p)   /* a thread at THREAD_PRIORITY_IDLE (nice 19), then at HIGHEST; reports its nice values */
+static DWORD WINAPI prio_thread(void *p)   /* SetThreadPriority(IDLE/HIGHEST) must leave Linux nice unchanged */
 {
     int *out = p;
     CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE));
@@ -924,7 +924,8 @@ static DWORD WINAPI prio_thread(void *p)   /* a thread at THREAD_PRIORITY_IDLE (
     out[2] = linux_sched(GetCurrentThreadId()).nice; out[3] = linux_sched(kuser_updater_tid()).nice;
     return 0;
 }
-/* the thread that refreshes the page must not wait behind the program's threads (src/kuser.cpp) */
+/* the thread that refreshes the page must not wait behind the program's threads (src/kuser.cpp);
+ * Windows priority APIs (SetThreadPriority/SetPriorityClass) leave Linux scheduling/nice untouched (Topic 365) */
 static void test_kuser_updater_sched(void)
 {
     char buf[256]; int maj = 0, min = 0;
@@ -939,23 +940,20 @@ static void test_kuser_updater_sched(void)
     if (file_text("/proc/sys/kernel/osrelease", buf, sizeof buf) > 0) sscanf(buf, "%d.%d", &maj, &min);
     if (u.slice >= 0 && !ext && (maj > 6 || (maj == 6 && min >= 12)) && (u.policy == 0 || u.policy == 3 || u.policy == 5)) CHECK(u.slice == 100000);
     else printf("note: updater slice not checked (kernel %d.%d, sched_ext %d, policy %d, slice %lld)\n", maj, min, ext, u.policy, u.slice);
-    /* it follows the most favourable nice a thread gets and never a less favourable one. Lowering
-     * nice needs RLIMIT_NICE: where the thread's own nice does not drop, the updater's need not */
     int n[4] = { 99, 99, 99, 99 };
     HANDLE t = CreateThread(NULL, 0, prio_thread, n, 0, NULL);
     CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); CloseHandle(t);
-    CHECK(n[0] == 19);                       /* raising nice always works */
-    CHECK(n[1] == u.nice);                   /* misuse of a kind: an idle thread does not drag the updater down */
-    CHECK(n[2] != 99 && n[3] <= n[2] && n[3] <= u.nice);
-    if (n[2] >= u.nice) printf("note: no permission to lower nice (thread %d, updater %d): following a favoured thread is not exercised\n", n[2], n[3]);
+    CHECK(n[0] == me.nice);                  /* SetThreadPriority(IDLE) leaves Linux nice unchanged */
+    CHECK(n[1] == u.nice);                   /* updater nice unchanged */
+    CHECK(n[2] == me.nice && n[3] == u.nice);/* SetThreadPriority(HIGHEST) leaves Linux nice unchanged */
     DWORD cls = GetPriorityClass(GetCurrentProcess());
     CHECK(SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS));
     struct lsched me2 = linux_sched(GetCurrentThreadId()), u2 = linux_sched(up);
-    CHECK(u2.nice <= me2.nice && u2.nice <= n[3]);
+    CHECK(me2.nice == me.nice && u2.nice == u.nice);
     CHECK(SetPriorityClass(GetCurrentProcess(), cls));
     struct lsched u3 = linux_sched(up);
-    CHECK(u3.nice == u2.nice);               /* not raised again */
-    CHECK(u3.slice == u.slice);              /* renicing keeps the slice */
+    CHECK(u3.nice == u.nice);
+    CHECK(u3.slice == u.slice);
     CHECK(steps_at_most(page_tick, 2));      /* and it still ticks */
 }
 static void test_tick_count(int mode)

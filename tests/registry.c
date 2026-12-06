@@ -1883,6 +1883,115 @@ static void test_audit_fixes(void)
     }
 }
 
+/* Topic 372: Batch 1 registry NT syscall pointer probes (A10), OBJ_INHERIT (B15),
+ * and pseudo-handle / wrong-type STATUS_OBJECT_TYPE_MISMATCH (C9) */
+static void test_nt_key_parity(void)
+{
+    typedef struct { USHORT len, max; WCHAR *buf; } US_;
+    typedef struct { ULONG len; HANDLE root; US_ *name; ULONG attrs; void *sd, *qos; } OA_;
+    typedef struct { US_ *name; ULONG dlen, doff, type; } KVE_;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *pNtCreateKey)(HANDLE *, DWORD, OA_ *, ULONG, US_ *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtCreateKey");
+    LONG (WINAPI *pNtOpenKeyEx)(HANDLE *, DWORD, OA_ *, ULONG) = (void *)GetProcAddress(nt, "NtOpenKeyEx");
+    LONG (WINAPI *pNtQueryKey)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryKey");
+    LONG (WINAPI *pNtQueryValueKey)(HANDLE, US_ *, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryValueKey");
+    LONG (WINAPI *pNtSetValueKey)(HANDLE, US_ *, ULONG, ULONG, const void *, ULONG) = (void *)GetProcAddress(nt, "NtSetValueKey");
+    LONG (WINAPI *pNtDeleteValueKey)(HANDLE, US_ *) = (void *)GetProcAddress(nt, "NtDeleteValueKey");
+    LONG (WINAPI *pNtDeleteKey)(HANDLE) = (void *)GetProcAddress(nt, "NtDeleteKey");
+    LONG (WINAPI *pNtFlushKey)(HANDLE) = (void *)GetProcAddress(nt, "NtFlushKey");
+    LONG (WINAPI *pNtEnumerateKey)(HANDLE, ULONG, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtEnumerateKey");
+    LONG (WINAPI *pNtEnumerateValueKey)(HANDLE, ULONG, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtEnumerateValueKey");
+    LONG (WINAPI *pNtRenameKey)(HANDLE, US_ *) = (void *)GetProcAddress(nt, "NtRenameKey");
+    LONG (WINAPI *pNtQueryMultipleValueKey)(HANDLE, KVE_ *, ULONG, void *, ULONG *, ULONG *) = (void *)GetProcAddress(nt, "NtQueryMultipleValueKey");
+    LONG (WINAPI *pNtSaveKey)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtSaveKey");
+    LONG (WINAPI *pNtRestoreKey)(HANDLE, HANDLE, ULONG) = (void *)GetProcAddress(nt, "NtRestoreKey");
+    LONG (WINAPI *pNtQueryLicenseValue)(US_ *, ULONG *, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryLicenseValue");
+    CHECK(pNtCreateKey && pNtOpenKeyEx && pNtQueryKey && pNtQueryValueKey && pNtSetValueKey &&
+          pNtDeleteValueKey && pNtDeleteKey && pNtFlushKey && pNtEnumerateKey &&
+          pNtEnumerateValueKey && pNtRenameKey && pNtQueryMultipleValueKey &&
+          pNtSaveKey && pNtRestoreKey && pNtQueryLicenseValue, "nt key exports");
+
+    const LONG ST_AV = (LONG)0xC0000005;
+    const LONG ST_MISMATCH = (LONG)0xC0000024;
+    BYTE *ro = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    BYTE *noacc = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(ro && noacc, "nt key probe pages");
+    if (!ro || !noacc) return;
+
+    /* B15: OBJ_INHERIT on NtCreateKey and NtOpenKeyEx */
+    static WCHAR kpath[] = L"Software\\TitaniaNtParity372";
+    US_ kus = { sizeof kpath - 2, sizeof kpath, kpath };
+    OA_ koa_inh = { sizeof koa_inh, HKEY_CURRENT_USER, &kus, 0x42 /* OBJ_CASE_INSENSITIVE | OBJ_INHERIT */, NULL, NULL };
+    OA_ koa_noinh = { sizeof koa_noinh, HKEY_CURRENT_USER, &kus, 0x40, NULL, NULL };
+    HANDLE hk = NULL, hk2 = NULL; ULONG disp = 0; DWORD fl = 0;
+    CHECK(pNtCreateKey(&hk, KEY_ALL_ACCESS, &koa_inh, 0, NULL, 0, &disp) == 0 && hk != NULL, "NtCreateKey OBJ_INHERIT");
+    CHECK(GetHandleInformation(hk, &fl) && (fl & HANDLE_FLAG_INHERIT), "NtCreateKey handle inheritable");
+    CHECK(pNtOpenKeyEx(&hk2, KEY_READ, &koa_inh, 0) == 0 && hk2 != NULL, "NtOpenKeyEx OBJ_INHERIT");
+    CHECK(GetHandleInformation(hk2, &fl) && (fl & HANDLE_FLAG_INHERIT), "NtOpenKeyEx handle inheritable");
+    CloseHandle(hk2); hk2 = NULL;
+    CHECK(pNtOpenKeyEx(&hk2, KEY_READ, &koa_noinh, 0) == 0 && hk2 != NULL, "NtOpenKeyEx non-inherit");
+    CHECK(GetHandleInformation(hk2, &fl) && !(fl & HANDLE_FLAG_INHERIT), "NtOpenKeyEx handle not inheritable");
+    CloseHandle(hk2);
+
+    /* A10: Unprobed pointer checks across Nt*Key syscalls */
+    static WCHAR vname[] = L"Val";
+    US_ vus = { sizeof vname - 2, sizeof vname, vname };
+    DWORD v = 42; ULONG ret = 0;
+    CHECK(pNtSetValueKey(hk, &vus, 0, REG_DWORD, &v, sizeof v) == 0, "seed value");
+    CHECK(pNtCreateKey(NULL, KEY_ALL_ACCESS, &koa_noinh, 0, NULL, 0, &disp) == ST_AV, "NtCreateKey NULL out");
+    CHECK(pNtCreateKey((HANDLE *)ro, KEY_ALL_ACCESS, &koa_noinh, 0, NULL, 0, &disp) == ST_AV, "NtCreateKey ro out");
+    CHECK(pNtCreateKey(&hk2, KEY_ALL_ACCESS, &koa_noinh, 0, NULL, 0, (ULONG *)ro) == ST_AV, "NtCreateKey ro disp");
+    CHECK(pNtOpenKeyEx(&hk2, KEY_READ, (OA_ *)noacc, 0) == ST_AV, "NtOpenKeyEx bad oa");
+    US_ bad_us = { 8, 8, (WCHAR *)noacc };
+    OA_ bad_oa = { sizeof bad_oa, HKEY_CURRENT_USER, &bad_us, 0x40, NULL, NULL };
+    CHECK(pNtOpenKeyEx(&hk2, KEY_READ, &bad_oa, 0) == ST_AV, "NtOpenKeyEx bad name buf");
+    CHECK(pNtSetValueKey(hk, &bad_us, 0, REG_DWORD, &v, 4) == ST_AV, "NtSetValueKey bad name");
+    CHECK(pNtSetValueKey(hk, &vus, 0, REG_DWORD, noacc, 4) == ST_AV, "NtSetValueKey bad data");
+    CHECK(pNtQueryValueKey(hk, &vus, 2, ro, 64, &ret) == ST_AV, "NtQueryValueKey ro buf");
+    CHECK(pNtQueryValueKey(hk, &vus, 2, NULL, 0, (ULONG *)ro) == ST_AV, "NtQueryValueKey ro ret");
+    CHECK(pNtQueryKey(hk, 0, ro, 64, &ret) == ST_AV, "NtQueryKey ro buf");
+    CHECK(pNtEnumerateKey(hk, 0, 0, ro, 64, &ret) == ST_AV, "NtEnumerateKey ro buf");
+    CHECK(pNtEnumerateValueKey(hk, 0, 2, ro, 64, &ret) == ST_AV, "NtEnumerateValueKey ro buf");
+    CHECK(pNtDeleteValueKey(hk, &bad_us) == ST_AV, "NtDeleteValueKey bad name");
+    CHECK(pNtRenameKey(hk, &bad_us) == ST_AV, "NtRenameKey bad name");
+    KVE_ kve = { &bad_us, 0, 0, 0 }; ULONG mlen = 16; BYTE mbuf[16];
+    CHECK(pNtQueryMultipleValueKey(hk, &kve, 1, mbuf, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey bad ValueName");
+    CHECK(pNtQueryMultipleValueKey(hk, (KVE_ *)ro, 1, mbuf, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey ro list");
+    CHECK(pNtQueryMultipleValueKey(hk, &kve, 1, ro, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey ro buf");
+    CHECK(pNtQueryLicenseValue(&bad_us, NULL, mbuf, sizeof mbuf, &ret) == ST_AV, "NtQueryLicenseValue bad name");
+    CHECK(pNtQueryLicenseValue(&vus, (ULONG *)ro, mbuf, sizeof mbuf, &ret) == ST_AV, "NtQueryLicenseValue ro type");
+    CHECK(pNtQueryLicenseValue(&vus, NULL, mbuf, sizeof mbuf, (ULONG *)ro) == ST_AV, "NtQueryLicenseValue ro ret");
+
+    /* C9: Pseudo-handles (-1/-2/-4/-5/-6) and non-key handles -> STATUS_OBJECT_TYPE_MISMATCH */
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE bad_hs[] = { (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6, ev };
+    BYTE kbuf[64];
+    for (int i = 0; i < 6; i++) {
+        HANDLE bh = bad_hs[i];
+        if (!bh) continue;
+        CHECK(pNtQueryKey(bh, 0, kbuf, sizeof kbuf, &ret) == ST_MISMATCH, "NtQueryKey mismatch %d", i);
+        CHECK(pNtQueryValueKey(bh, &vus, 2, kbuf, sizeof kbuf, &ret) == ST_MISMATCH, "NtQueryValueKey mismatch %d", i);
+        CHECK(pNtSetValueKey(bh, &vus, 0, REG_DWORD, &v, sizeof v) == ST_MISMATCH, "NtSetValueKey mismatch %d", i);
+        CHECK(pNtDeleteValueKey(bh, &vus) == ST_MISMATCH, "NtDeleteValueKey mismatch %d", i);
+        CHECK(pNtDeleteKey(bh) == ST_MISMATCH, "NtDeleteKey mismatch %d", i);
+        CHECK(pNtFlushKey(bh) == ST_MISMATCH, "NtFlushKey mismatch %d", i);
+        CHECK(pNtEnumerateKey(bh, 0, 0, kbuf, sizeof kbuf, &ret) == ST_MISMATCH, "NtEnumerateKey mismatch %d", i);
+        CHECK(pNtEnumerateValueKey(bh, 0, 2, kbuf, sizeof kbuf, &ret) == ST_MISMATCH, "NtEnumerateValueKey mismatch %d", i);
+        CHECK(pNtRenameKey(bh, &vus) == ST_MISMATCH, "NtRenameKey mismatch %d", i);
+        CHECK(pNtSaveKey(bh, bh) == ST_MISMATCH, "NtSaveKey key mismatch %d", i);
+        CHECK(pNtSaveKey(hk, bh) == ST_MISMATCH, "NtSaveKey file mismatch %d", i);
+        CHECK(pNtRestoreKey(hk, bh, 0) == ST_MISMATCH, "NtRestoreKey file mismatch %d", i);
+        OA_ bad_root = { sizeof bad_root, bh, &vus, 0x40, NULL, NULL };
+        CHECK(pNtOpenKeyEx(&hk2, KEY_READ, &bad_root, 0) == ST_MISMATCH, "NtOpenKeyEx root mismatch %d", i);
+    }
+    if (ev) CloseHandle(ev);
+
+    CHECK(pNtDeleteKey(hk) == 0, "cleanup NtDeleteKey");
+    CloseHandle(hk);
+    VirtualFree(ro, 0, MEM_RELEASE);
+    VirtualFree(noacc, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -2049,6 +2158,7 @@ int main(int argc, char **argv) {
     test_lookup_race();
     test_audit_fixes();
     test_access();
+    test_nt_key_parity();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
