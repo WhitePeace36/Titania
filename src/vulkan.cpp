@@ -103,10 +103,26 @@ static void dev_downgrade_locked(int idx)
     if (tramp) {
         dev_state[idx] = DEV_MULTI_TRAMP;
         __atomic_store_n(f->real, tramp, __ATOMIC_RELEASE);
-    } else {
+    } else if (f->disp) {
         dev_state[idx] = DEV_MULTI_DISP;
         __atomic_store_n(f->real, f->disp, __ATOMIC_RELEASE);
+    } else {
+        /* SPECIAL command with no loader trampoline: keep the non-NULL direct pointer */
+        dev_state[idx] = DEV_MULTI_TRAMP;
     }
+}
+/* Hot SPECIAL level-2 commands that are safe to call directly via vkGetDeviceProcAddr in single-ICD
+ * processes (not loader-terminated like vkDestroyDevice/vkCreateSwapchainKHR; vkGetDeviceProcAddr
+ * still routes through any active implicit device layers before reaching the ICD). */
+static bool special_direct_ok(const char *name)
+{
+    return !strcmp(name, "vkWaitSemaphores") ||
+           !strcmp(name, "vkAcquireNextImageKHR") ||
+           !strcmp(name, "vkAcquireNextImage2KHR") ||
+           !strcmp(name, "vkQueuePresentKHR") ||
+           !strcmp(name, "vkWaitForPresentKHR") ||
+           !strcmp(name, "vkWaitForPresent2KHR") ||
+           !strcmp(name, "vkGetSwapchainStatusKHR");
 }
 static void *tt_vk_dev_dispatch(void *handle, int idx)
 {
@@ -1016,8 +1032,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
 
 static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
 {
-    VkResult r = tt_real_vkWaitSemaphores(d, wi, timeout);
-    if (__builtin_expect(tt_debug > 2 || (r != VK_SUCCESS && tt_debug), 0))
+    PFN_vkWaitSemaphores fn = __atomic_load_n(&tt_real_vkWaitSemaphores, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!tt_debug, 1)) return fn(d, wi, timeout);
+    VkResult r = fn(d, wi, timeout);
+    if (tt_debug > 2 || r != VK_SUCCESS)
         tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
                (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
     return r;
@@ -1351,28 +1369,28 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, V
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
-    return wsi_acquire_result("vkAcquireNextImageKHR", tt_real_vkAcquireNextImageKHR(dev, s, timeout, sem, fence, idx));
+    return wsi_acquire_result("vkAcquireNextImageKHR", __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
 {
-    return wsi_acquire_result("vkAcquireNextImage2KHR", tt_real_vkAcquireNextImage2KHR(dev, ai, idx));
+    return wsi_acquire_result("vkAcquireNextImage2KHR", __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     wsi_present_check(pi);
-    return wsi_present_result(pi, tt_real_vkQueuePresentKHR(q, pi));
+    return wsi_present_result(pi, __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, pi));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
-    return wsi_wait_result("vkWaitForPresentKHR", tt_real_vkWaitForPresentKHR(dev, s, id, timeout));
+    return wsi_wait_result("vkWaitForPresentKHR", __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
-    return wsi_wait_result("vkWaitForPresent2KHR", tt_real_vkWaitForPresent2KHR(dev, s, wi));
+    return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
-    return wsi_result("vkGetSwapchainStatusKHR", tt_real_vkGetSwapchainStatusKHR(dev, s));
+    return wsi_result("vkGetSwapchainStatusKHR", __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
@@ -1911,13 +1929,13 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_acquire_result("vkAcquireNextImageKHR", tt_real_vkAcquireNextImageKHR(dev, s, timeout, sem, fence, idx));
+    if (!r) return wsi_acquire_result("vkAcquireNextImageKHR", __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx));
     return remote_acquire(r, dev, timeout, sem, fence, idx);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
 {
     rswap *r = rswap_of(ai->swapchain);
-    if (!r) return wsi_acquire_result("vkAcquireNextImage2KHR", tt_real_vkAcquireNextImage2KHR(dev, ai, idx));
+    if (!r) return wsi_acquire_result("vkAcquireNextImage2KHR", __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx));
     return remote_acquire(r, dev, ai->timeout, ai->semaphore, ai->fence, idx);
 }
 /* The pNext chain of a vkQueuePresentKHR for some of its swapchains (`pos`: their indices in the
@@ -1980,10 +1998,10 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     wsi_present_check(pi);
-    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return wsi_present_result(pi, tt_real_vkQueuePresentKHR(q, pi));
+    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return wsi_present_result(pi, __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, pi));
     rswap *first = NULL;
     for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);
-    if (!first) return wsi_present_result(pi, tt_real_vkQueuePresentKHR(q, pi));
+    if (!first) return wsi_present_result(pi, __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, pi));
     /* the rendering this present waits for: an empty submission with a fence. Implicit sync (and
      * swapchains of this process's own windows in the same call, presented without semaphores below)
      * waits for it here; with explicit sync on every swapchain the fence leaves as a sync file and
@@ -2059,7 +2077,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         std::vector<VkResult> lr(local_sc.size());
         present_chain chain;   /* their entries of the per-swapchain structures (ids, fences, modes, timings, regions) */
         VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, slice_present_chain(pi->pNext, local_pos, &chain), 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
-        VkResult r2 = tt_real_vkQueuePresentKHR(q, &p);
+        VkResult r2 = __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, &p);
         for (size_t k = 0; k < lr.size(); k++) if (pi->pResults) pi->pResults[local_pos[k]] = lr[k];
         if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
     }
@@ -2086,19 +2104,19 @@ static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesEXT(VkDevice de
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_wait_result("vkWaitForPresentKHR", tt_real_vkWaitForPresentKHR(dev, s, id, timeout));
+    if (!r) return wsi_wait_result("vkWaitForPresentKHR", __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, timeout));
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_wait_result("vkWaitForPresent2KHR", tt_real_vkWaitForPresent2KHR(dev, s, wi));
+    if (!r) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_result("vkGetSwapchainStatusKHR", tt_real_vkGetSwapchainStatusKHR(dev, s));
+    if (!r) return wsi_result("vkGetSwapchainStatusKHR", __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s));
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
@@ -2426,6 +2444,22 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
                 }
             } else if (dev_state[idx] == DEV_DIRECT) {
                 if (host != dev_direct_fn[idx]) dev_downgrade_locked(idx);
+            }
+        } else if (special_direct_ok(name)) {
+            if (dev_state[idx] == DEV_INIT) {
+                if (!multi_icd_process) {
+                    dev_direct_fn[idx] = host;
+                    dev_state[idx] = DEV_DIRECT;
+                    __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
+                } else {
+                    void *tramp = find_loader_trampoline(name);
+                    dev_state[idx] = DEV_MULTI_TRAMP;
+                    __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
+                }
+            } else if (dev_state[idx] == DEV_DIRECT && host != dev_direct_fn[idx]) {
+                void *tramp = find_loader_trampoline(name);
+                dev_state[idx] = DEV_MULTI_TRAMP;
+                __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
             }
         } else {
             /* SPECIAL commands call tt_real_* directly without tt_vk_dev_dispatch; never use f->disp or NULL */
