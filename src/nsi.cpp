@@ -598,12 +598,24 @@ void fill_ip_icmpstats(int fam, NSI_IP_ICMPSTATS_DYN *dyn)
     dyn->in_errors  = (UINT)s[v6 ? "Icmp6InErrors"  : "Icmp.InErrors"];
     dyn->out_msgs   = (UINT)s[v6 ? "Icmp6OutMsgs"   : "Icmp.OutMsgs"];
     dyn->out_errors = (UINT)s[v6 ? "Icmp6OutErrors" : "Icmp.OutErrors"];
-    for (int t = 0; t < 256; t++) {
-        char k1[48], k2[48];
-        snprintf(k1, sizeof k1, v6 ? "Icmp6InType%d"  : "IcmpMsg.InType%d",  t);
-        snprintf(k2, sizeof k2, v6 ? "Icmp6OutType%d" : "IcmpMsg.OutType%d", t);
-        dyn->in_type_counts[t]  = (UINT)s[k1];
-        dyn->out_type_counts[t] = (UINT)s[k2];
+    const char *in_pfx = v6 ? "Icmp6InType" : "IcmpMsg.InType";
+    const char *out_pfx = v6 ? "Icmp6OutType" : "IcmpMsg.OutType";
+    size_t in_len = strlen(in_pfx), out_len = strlen(out_pfx);
+    auto parse_type = [](const char *p) -> int {
+        if (!p || !*p) return -1;
+        char *end = nullptr;
+        unsigned long v = strtoul(p, &end, 10);
+        return (end && *end == '\0' && v < 256) ? (int)v : -1;
+    };
+    for (const auto &kv : s.m) {
+        const std::string &k = kv.first;
+        if (k.size() > in_len && !k.compare(0, in_len, in_pfx)) {
+            int t = parse_type(k.c_str() + in_len);
+            if (t >= 0) dyn->in_type_counts[t] = (UINT)kv.second;
+        } else if (k.size() > out_len && !k.compare(0, out_len, out_pfx)) {
+            int t = parse_type(k.c_str() + out_len);
+            if (t >= 0) dyn->out_type_counts[t] = (UINT)kv.second;
+        }
     }
 }
 

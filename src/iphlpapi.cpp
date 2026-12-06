@@ -1961,13 +1961,27 @@ static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /*
     snmp_vals s = read_snmp();
     memset(st, 0, 2 * sizeof *st);
     bool v6 = family != AF_INET;
-    for (int dir = 0; dir < 2; dir++) {
-        const char *d = dir ? "Out" : "In";
-        std::string m = std::string(v6 ? "Icmp6" : "Icmp.") + d + "Msgs", e = std::string(v6 ? "Icmp6" : "Icmp.") + d + "Errors";
-        st[dir].Msgs = (DWORD)s[m.c_str()]; st[dir].Errors = (DWORD)s[e.c_str()];
-        for (int t = 0; t < 256; t++) {
-            char k[48]; snprintf(k, sizeof k, v6 ? "Icmp6%sType%d" : "IcmpMsg.%sType%d", d, t);
-            st[dir].TypeCount[t] = (DWORD)s[k];
+    st[0].Msgs   = (DWORD)s[v6 ? "Icmp6InMsgs"    : "Icmp.InMsgs"];
+    st[0].Errors = (DWORD)s[v6 ? "Icmp6InErrors"  : "Icmp.InErrors"];
+    st[1].Msgs   = (DWORD)s[v6 ? "Icmp6OutMsgs"   : "Icmp.OutMsgs"];
+    st[1].Errors = (DWORD)s[v6 ? "Icmp6OutErrors" : "Icmp.OutErrors"];
+    const char *in_pfx = v6 ? "Icmp6InType" : "IcmpMsg.InType";
+    const char *out_pfx = v6 ? "Icmp6OutType" : "IcmpMsg.OutType";
+    size_t in_len = strlen(in_pfx), out_len = strlen(out_pfx);
+    auto parse_type = [](const char *p) -> int {
+        if (!p || !*p) return -1;
+        char *end = nullptr;
+        unsigned long v = strtoul(p, &end, 10);
+        return (end && *end == '\0' && v < 256) ? (int)v : -1;
+    };
+    for (const auto &kv : s.m) {
+        const std::string &k = kv.first;
+        if (k.size() > in_len && !k.compare(0, in_len, in_pfx)) {
+            int t = parse_type(k.c_str() + in_len);
+            if (t >= 0) st[0].TypeCount[t] = (DWORD)kv.second;
+        } else if (k.size() > out_len && !k.compare(0, out_len, out_pfx)) {
+            int t = parse_type(k.c_str() + out_len);
+            if (t >= 0) st[1].TypeCount[t] = (DWORD)kv.second;
         }
     }
     return NO_ERROR_;
