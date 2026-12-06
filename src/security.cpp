@@ -1384,8 +1384,47 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     return 0;
 }
 
+/* RtlAddProcessTrustLabelAce: validates type (SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE = 0x14),
+ * access mask (SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK = 0x00FFFFFF), SID, ACL revision/integrity
+ * and remaining capacity, then appends a SYSTEM_PROCESS_TRUST_LABEL_ACE. */
+static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWORD flags, void *sid, DWORD type, DWORD mask)
+{
+    if (type != 0x14u /* SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE */) return (NTSTATUS_S)0xC000000D;
+    if (mask & ~0x00FFFFFFu /* SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK */) return (NTSTATUS_S)0xC000000D;
+    NTSTATUS pst = 0;
+    if (!sid) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
+    if (!tt_probe_read_range(sid, 8, &pst)) return (NTSTATUS_S)pst;
+    BYTE sid_hdr[8];
+    memcpy(sid_hdr, sid, 8);
+    if (sid_hdr[0] != 1 || sid_hdr[1] > 15) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
+    DWORD slen = 8u + (DWORD)sid_hdr[1] * 4u;
+    if (!tt_probe_read_range(sid, slen, &pst)) return (NTSTATUS_S)pst;
+    if (!acl) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
+    if (!tt_probe_write_range(acl, sizeof(ACL_), &pst)) return (NTSTATUS_S)pst;
+    if (acl->AclRevision < 2 || acl->AclRevision > 4 || rev < 2 || rev > 4)
+        return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+    if (acl->AclSize < sizeof(ACL_)) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
+    if (!tt_probe_write_range(acl, acl->AclSize, &pst)) return (NTSTATUS_S)pst;
+    BYTE *e = acl_end(acl);
+    if (!e) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
+    if (acl->AceCount == 0xFFFFu) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
+    DWORD ace_len = 8u + slen;
+    size_t used = (size_t)(e - (BYTE *)acl);
+    if (ace_len > (size_t)acl->AclSize - used) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
+    e[0] = (BYTE)type;
+    e[1] = (BYTE)flags;
+    WORD wl = (WORD)ace_len;
+    memcpy(e + 2, &wl, 2);
+    memcpy(e + 4, &mask, 4);
+    memcpy(e + 8, sid, slen);
+    if (rev > acl->AclRevision) acl->AclRevision = (BYTE)rev;
+    acl->AceCount++;
+    return 0;
+}
+
 TT_EXPORTS("ntdll", security_nt_extra,
     TT_X(NtCompareTokens), { "ZwCompareTokens", (void *)tt_NtCompareTokens },
     TT_X(NtAllocateLocallyUniqueId), { "ZwAllocateLocallyUniqueId", (void *)tt_NtAllocateLocallyUniqueId },
     TT_X(NtAllocateUuids), { "ZwAllocateUuids", (void *)tt_NtAllocateUuids },
-    TT_X(NtFilterToken), { "ZwFilterToken", (void *)tt_NtFilterToken })
+    TT_X(NtFilterToken), { "ZwFilterToken", (void *)tt_NtFilterToken },
+    TT_X(RtlAddProcessTrustLabelAce))

@@ -832,6 +832,52 @@ static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs)
     pthread_mutex_unlock(&heaps_lock);
     return total;
 }
+/* Snapshot of process heaps for ntdll!RtlQueryProcessHeapInformation / RtlQueryProcessDebugInformation. */
+struct tt_heap_debug_info {
+    void *base;
+    DWORD flags;
+    USHORT overhead;
+    SIZE_T allocated;
+    SIZE_T committed;
+    ULONG entries;
+};
+extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info *out, ULONG max_out)
+{
+    pthread_mutex_lock(&heaps_lock);
+    ULONG total = 1;
+    for (xheap *x = heaps_first; x; x = x->next_heap) total++;
+    if (out && max_out > 0) {
+        ULONG idx = 0;
+        out[idx++] = { PROCESS_HEAP, 0, (USHORT)XHDR, 0, 65536, 0 };
+        for (xheap *x = heaps_first; x && idx < max_out; x = x->next_heap) {
+            SIZE_T committed = x->seg0.size, allocated = 0;
+            ULONG entries = 0;
+            /* Never block on x->lock while holding heaps_lock (Review 114 R1: a HeapLock holder
+             * calling HeapCreate acquires x->lock -> heaps_lock). */
+            bool owned = __atomic_load_n(&x->owner, __ATOMIC_RELAXED) == pthread_self();
+            bool locked = !owned && pthread_mutex_trylock(&x->lock) == 0;
+            if (owned || locked) {
+                committed = 0;
+                for (xseg *s = &x->seg0; s; s = s->next) {
+                    committed += s->size;
+                    for (xchunk *c = xh_first(s, x), *end = xh_fence(s); c < end; ) {
+                        size_t cs = xh_csize(c);
+                        if (cs < XHDR) break;
+                        if ((c->size & XH_INUSE) && xh_magic_of(c) == xheap_magic((uint8_t *)c + XHDR)) {
+                            allocated += cs - XHDR;
+                            entries++;
+                        }
+                        c = xh_next(c);
+                    }
+                }
+                if (locked) pthread_mutex_unlock(&x->lock);
+            }
+            out[idx++] = { (void *)x, x->flags, (USHORT)XHDR, allocated, committed, entries };
+        }
+    }
+    pthread_mutex_unlock(&heaps_lock);
+    return total;
+}
 /* HeapLock: a private heap's lock, held until HeapUnlock (nested on one thread); the holder's own heap calls go
  * through, other threads' wait. (The process heap is glibc's: it has no lock a program can hold.) */
 static WINAPI BOOL tt_HeapLock(HANDLE h)
@@ -1391,3 +1437,4 @@ TT_EXPORTS("kernel32", k32misc_heap, TT_X(GetProcessHeap), TT_X(HeapCreate), TT_
     TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock), TT_X(GlobalFlags), TT_X(GlobalHandle), TT_X(GlobalWire),
     TT_X(GlobalUnWire), TT_X(GlobalFix), TT_X(GlobalUnfix), TT_X(GlobalCompact), TT_X(LocalCompact), TT_X(LocalShrink), TT_X(GlobalMemoryStatusEx),
     TT_X(GlobalMemoryStatus))
+TT_EXPORTS("ntdll", k32misc_heap_nt, { "RtlGetProcessHeaps", (void *)tt_GetProcessHeaps })

@@ -2101,6 +2101,116 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
     return tt_seh_guard(guard_test_call, &t, only ? guard_test_filter : nullptr, &only, &code) ? 0 : code;
 }
 
+/* RtlWalkFrameChain / RtlGetCallersAddress (x64): asm entry captures the caller's CONTEXT with
+ * Rip = return address and Rsp = post-return stack pointer, then unwinds through PE .pdata /
+ * leaf return slots using zero-syscall probes so corrupt stacks or invalid caller buffers never fault. */
+extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, void **callers, ULONG count, ULONG flags)
+{
+    ULONG skip = flags >> 8;
+    if (!ctx || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
+    ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+    ULONG got = 0;
+    for (ULONG i = 0; i < count; i++) {
+        DWORD64 pc = ctx->Rip;
+        DWORD64 old_rsp = ctx->Rsp;
+        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (i >= skip) {
+            NTSTATUS pst = 0;
+            void *addr = (void *)pc;
+            if (!tt_probe_write_val(&callers[got], addr, &pst)) break;
+            got++;
+        }
+        DWORD64 base = 0, frame = 0;
+        void *data = nullptr;
+        RUNTIME_FUNCTION *fe = tt_RtlLookupFunctionEntry(pc, &base, nullptr);
+        if (fe) {
+            tt_RtlVirtualUnwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
+        } else {
+            if (ctx->Rsp < lo || ctx->Rsp + 8 > hi) break;
+            size_t ret_pc = 0;
+            if (!tt_peek_word((const size_t *)ctx->Rsp, &ret_pc)) break;
+            ctx->Rip = (DWORD64)ret_pc;
+            ctx->Rsp += 8;
+        }
+        if (ctx->Rsp < lo || ctx->Rsp > hi || ctx->Rsp < old_rsp) break;
+        if (ctx->Rsp == old_rsp && ctx->Rip == pc) break;
+    }
+    return got;
+}
+extern "C" [[gnu::used]] WINAPI void tt_get_callers_address_from(CONTEXT *ctx, void **caller, void **callers_caller)
+{
+    void *frames[2] = { nullptr, nullptr };
+    ULONG n = tt_walk_frame_chain_from(ctx, frames, 3, 1u << 8);
+    if (caller) {
+        NTSTATUS pst = 0;
+        void *v = n > 0 ? frames[0] : nullptr;
+        (void)tt_probe_write_val(caller, v, &pst);
+    }
+    if (callers_caller) {
+        NTSTATUS pst = 0;
+        void *v = n > 1 ? frames[1] : nullptr;
+        (void)tt_probe_write_val(callers_caller, v, &pst);
+    }
+}
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".globl tt_RtlWalkFrameChain\n"
+    ".type tt_RtlWalkFrameChain, @function\n"
+    "tt_RtlWalkFrameChain:\n"
+    "    pushq %rbp\n"
+    "    movq %rsp, %rbp\n"
+    "    andq $-16, %rsp\n"
+    "    subq $0x520, %rsp\n"
+    "    movq %rcx, 0x500(%rsp)\n"
+    "    movq %rdx, 0x508(%rsp)\n"
+    "    movq %r8,  0x510(%rsp)\n"
+    "    leaq 0x30(%rsp), %rcx\n"
+    "    call tt_RtlCaptureContext\n"
+    "    movq (%rbp), %rax\n"
+    "    movq %rax, 0x30+0xa0(%rsp)\n"
+    "    movq 8(%rbp), %rax\n"
+    "    movq %rax, 0x30+0xf8(%rsp)\n"
+    "    leaq 16(%rbp), %rax\n"
+    "    movq %rax, 0x30+0x98(%rsp)\n"
+    "    leaq 0x30(%rsp), %rcx\n"
+    "    movq 0x500(%rsp), %rdx\n"
+    "    movl 0x508(%rsp), %r8d\n"
+    "    movl 0x510(%rsp), %r9d\n"
+    "    call tt_walk_frame_chain_from\n"
+    "    movq %rbp, %rsp\n"
+    "    popq %rbp\n"
+    "    ret\n"
+    ".size tt_RtlWalkFrameChain, .-tt_RtlWalkFrameChain\n"
+    ".globl tt_RtlGetCallersAddress\n"
+    ".type tt_RtlGetCallersAddress, @function\n"
+    "tt_RtlGetCallersAddress:\n"
+    "    pushq %rbp\n"
+    "    movq %rsp, %rbp\n"
+    "    andq $-16, %rsp\n"
+    "    subq $0x520, %rsp\n"
+    "    movq %rcx, 0x500(%rsp)\n"
+    "    movq %rdx, 0x508(%rsp)\n"
+    "    leaq 0x30(%rsp), %rcx\n"
+    "    call tt_RtlCaptureContext\n"
+    "    movq (%rbp), %rax\n"
+    "    movq %rax, 0x30+0xa0(%rsp)\n"
+    "    movq 8(%rbp), %rax\n"
+    "    movq %rax, 0x30+0xf8(%rsp)\n"
+    "    leaq 16(%rbp), %rax\n"
+    "    movq %rax, 0x30+0x98(%rsp)\n"
+    "    leaq 0x30(%rsp), %rcx\n"
+    "    movq 0x500(%rsp), %rdx\n"
+    "    movq 0x508(%rsp), %r8\n"
+    "    call tt_get_callers_address_from\n"
+    "    movq %rbp, %rsp\n"
+    "    popq %rbp\n"
+    "    ret\n"
+    ".size tt_RtlGetCallersAddress, .-tt_RtlGetCallersAddress\n"
+    ".popsection\n"
+);
+extern "C" WINAPI ULONG tt_RtlWalkFrameChain(void **callers, ULONG count, ULONG flags);
+extern "C" WINAPI void tt_RtlGetCallersAddress(void **caller, void **callers_caller);
+
 TT_EXPORTS("kernel32", seh,
     { "RtlCaptureContext", (void *)tt_RtlCaptureContext }, { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
     { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
@@ -2119,6 +2229,8 @@ TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtConti
            { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
            { "__chkstk", (void *)tt___chkstk },
            TT_X(RtlLookupFunctionTable), TT_X(RtlSetUnhandledExceptionFilter),
+           { "RtlWalkFrameChain", (void *)tt_RtlWalkFrameChain },
+           { "RtlGetCallersAddress", (void *)tt_RtlGetCallersAddress },
            { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
            { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))

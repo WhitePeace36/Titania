@@ -1221,6 +1221,86 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
     return tt_seh_guard(guard_test_call, &t, only ? guard_test_filter : nullptr, &only, &code) ? 0 : code;
 }
 
+/* RtlWalkFrameChain / RtlGetCallersAddress (i386): asm entry passes {caller_ebp, ret_addr}
+ * and walks the EBP frame chain with zero-syscall probes so corrupt stacks or invalid caller
+ * buffers never fault. */
+extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(void *ctxp, void **callers, ULONG count, ULONG flags)
+{
+    ULONG skip = flags >> 8;
+    if (!ctxp || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
+    ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+    ULONG_PTR *r = (ULONG_PTR *)ctxp;
+    ULONG_PTR ebp = r[0], pc = r[1];
+    ULONG got = 0;
+    for (ULONG i = 0; i < count; i++) {
+        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (i >= skip) {
+            NTSTATUS pst = 0;
+            void *addr = (void *)pc;
+            if (!tt_probe_write_val(&callers[got], addr, &pst)) break;
+            got++;
+        }
+        if (ebp < lo || ebp + 8 > hi || (ebp & 3)) break;
+        size_t next_w = 0, pc_w = 0;
+        if (!tt_peek_word((const size_t *)ebp, &next_w) || !tt_peek_word((const size_t *)(ebp + 4), &pc_w)) break;
+        if (next_w <= ebp) break;
+        ebp = (ULONG_PTR)next_w;
+        pc = (ULONG_PTR)pc_w;
+    }
+    return got;
+}
+extern "C" [[gnu::used]] WINAPI void tt_get_callers_address_from(void *ctxp, void **caller, void **callers_caller)
+{
+    void *frames[2] = { nullptr, nullptr };
+    ULONG n = tt_walk_frame_chain_from(ctxp, frames, 3, 1u << 8);
+    if (caller) {
+        NTSTATUS pst = 0;
+        void *v = n > 0 ? frames[0] : nullptr;
+        (void)tt_probe_write_val(caller, v, &pst);
+    }
+    if (callers_caller) {
+        NTSTATUS pst = 0;
+        void *v = n > 1 ? frames[1] : nullptr;
+        (void)tt_probe_write_val(callers_caller, v, &pst);
+    }
+}
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".globl tt_RtlWalkFrameChain\n"
+    ".type tt_RtlWalkFrameChain, @function\n"
+    "tt_RtlWalkFrameChain:\n"
+    "    pushl %ebp\n"
+    "    movl %esp, %ebp\n"
+    "    andl $-16, %esp\n"
+    "    pushl 16(%ebp)\n"
+    "    pushl 12(%ebp)\n"
+    "    pushl 8(%ebp)\n"
+    "    pushl %ebp\n"
+    "    call tt_walk_frame_chain_from\n"
+    "    movl %ebp, %esp\n"
+    "    popl %ebp\n"
+    "    ret $12\n"
+    ".size tt_RtlWalkFrameChain, .-tt_RtlWalkFrameChain\n"
+    ".globl tt_RtlGetCallersAddress\n"
+    ".type tt_RtlGetCallersAddress, @function\n"
+    "tt_RtlGetCallersAddress:\n"
+    "    pushl %ebp\n"
+    "    movl %esp, %ebp\n"
+    "    andl $-16, %esp\n"
+    "    subl $4, %esp\n"
+    "    pushl 12(%ebp)\n"
+    "    pushl 8(%ebp)\n"
+    "    pushl %ebp\n"
+    "    call tt_get_callers_address_from\n"
+    "    movl %ebp, %esp\n"
+    "    popl %ebp\n"
+    "    ret $8\n"
+    ".size tt_RtlGetCallersAddress, .-tt_RtlGetCallersAddress\n"
+    ".popsection\n"
+);
+extern "C" WINAPI ULONG tt_RtlWalkFrameChain(void **callers, ULONG count, ULONG flags);
+extern "C" WINAPI void tt_RtlGetCallersAddress(void **caller, void **callers_caller);
+
 TT_EXPORTS("kernel32", seh,
     { "RtlCaptureContext", (void *)tt_RtlCaptureContext },
     { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
@@ -1238,6 +1318,8 @@ TT_EXPORTS("ntdll", seh_nt32,
     { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
     { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe },
     TT_X(RtlSetUnhandledExceptionFilter),
+    { "RtlWalkFrameChain", (void *)tt_RtlWalkFrameChain },
+    { "RtlGetCallersAddress", (void *)tt_RtlGetCallersAddress },
     { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
     { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
