@@ -1026,7 +1026,11 @@ static WINAPI BOOL tt_GetDefaultPrinterA(LPSTR buf, DWORD *size)
 static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
 {
     tt_printer_desc p;
-    if (!name || !*name) p = tt_printers()[0];
+    if (!name || !*name) {
+        auto ps = tt_printers();
+        if (ps.empty()) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
+        p = ps[0];
+    }
     else if (!tt_printer_find(name, &p)) return FALSE;
     tt_wstr v = p.name + wstr_of(u",winspool,") + p.port;
     UI("advapi32", RegSetKeyValueW, LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD));
@@ -1434,9 +1438,16 @@ bool tt_ws_read_handle(HANDLE hp, void *buf, DWORD cb, DWORD *read_out)
 {
     handle_use h(hp);
     if (!h) return false;
-    if (!read_out) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return false; }
+    NTSTATUS st = 0;
+    if (!read_out || !tt_probe_write_range(read_out, sizeof(DWORD), &st)) {
+        tt_set_last_error(!read_out ? RPC_X_NULL_REF_POINTER_ : ERROR_INVALID_USER_BUFFER_);
+        return false;
+    }
     *read_out = 0;
-    if (cb && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (cb && (!buf || !tt_probe_write_range(buf, cb, &st))) {
+        tt_set_last_error(!buf ? ERROR_INVALID_PARAMETER : ERROR_INVALID_USER_BUFFER_);
+        return false;
+    }
     if (!h->job || !h->job->f) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return false; }
     fflush(h->job->f);
     size_t r = cb ? fread(buf, 1, cb, h->job->f) : 0;

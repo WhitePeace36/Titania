@@ -61,40 +61,51 @@ bool get_provider(void *h, tt_wstr *printer_out)
     return true;
 }
 
+constexpr size_t MAX_PT_BYTES = 8u * 1024u * 1024u;
+
 void set_bstr_err(WCHAR **pbstr, const char16_t *msg)
 {
     if (!pbstr) return;
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(pbstr, sizeof(WCHAR *), &st)) return;
     if (!msg) { *pbstr = nullptr; return; }
     UI("oleaut32", SysAllocString, WCHAR *(WINAPI *)(const WCHAR *));
     *pbstr = SysAllocString_ ? SysAllocString_((const WCHAR *)msg) : nullptr;
 }
 
+void normalize_xml_bytes(const uint8_t *raw, size_t n, std::string &out)
+{
+    if (n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        out.assign((const char *)raw + 3, n - 3);
+        return;
+    }
+    if (n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        size_t nw = (n - 2) / 2;
+        std::vector<WCHAR> ws(nw + 1, 0);
+        if (nw) memcpy(ws.data(), raw + 2, nw * 2);
+        char *u8 = tt_w2u(ws.data(), (int)nw);
+        out = u8 ? u8 : "";
+        free(u8);
+        return;
+    }
+    out.assign((const char *)raw, n);
+}
+
 bool read_stream_all(IStream_pt *stm, std::string &out)
 {
     if (!stm) return false;
-    out.clear();
-    char buf[4096];
+    std::vector<uint8_t> raw;
+    uint8_t buf[4096];
     for (;;) {
         ULONG got = 0;
         HRESULT hr = stm->Read(buf, sizeof buf, &got);
         if (hr < 0) return false;
         if (got == 0) break;
-        if (out.size() + got > 8u * 1024u * 1024u) return false;
-        out.append(buf, got);
+        if (got > sizeof buf || got > MAX_PT_BYTES - raw.size()) return false;
+        raw.insert(raw.end(), buf, buf + got);
         if (hr == S_FALSE) break;
     }
-    /* Strip UTF-8 BOM if present */
-    if (out.size() >= 3 && (unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBB && (unsigned char)out[2] == 0xBF)
-        out.erase(0, 3);
-    /* Handle UTF-16LE BOM -> convert to UTF-8 */
-    if (out.size() >= 2 && (unsigned char)out[0] == 0xFF && (unsigned char)out[1] == 0xFE) {
-        size_t nw = (out.size() - 2) / 2;
-        std::vector<WCHAR> ws(nw + 1, 0);
-        memcpy(ws.data(), out.data() + 2, nw * 2);
-        char *u8 = tt_w2u(ws.data(), (int)nw);
-        out = u8 ? u8 : "";
-        free(u8);
-    }
+    normalize_xml_bytes(raw.data(), raw.size(), out);
     return true;
 }
 
@@ -103,9 +114,10 @@ bool write_stream_all(IStream_pt *stm, const std::string &data)
     if (!stm) return false;
     size_t off = 0;
     while (off < data.size()) {
+        size_t rem = data.size() - off;
         ULONG written = 0;
-        HRESULT hr = stm->Write(data.data() + off, (ULONG)(data.size() - off), &written);
-        if (hr < 0 || written == 0) return false;
+        HRESULT hr = stm->Write(data.data() + off, (ULONG)rem, &written);
+        if (hr < 0 || written == 0 || written > rem) return false;
         off += written;
     }
     return true;
@@ -131,8 +143,10 @@ const char *paper_id_to_psk(short id)
 
 short psk_to_paper_id(const std::string &name)
 {
+    size_t colon = name.rfind(':');
+    std::string bare = colon == std::string::npos ? name : name.substr(colon + 1);
     for (const auto &m : paper_maps) {
-        if (name == m.psk_name || name.find(m.psk_name) != std::string::npos) return m.id;
+        if (bare == m.psk_name) return m.id;
     }
     return 0;
 }
@@ -330,7 +344,7 @@ std::string extract_option_name(const std::string &xml, size_t start, size_t end
     size_t op = xml.find("Option", start);
     if (op == std::string::npos || op >= end) return "";
     size_t nm = xml.find("name=", op);
-    if (nm == std::string::npos || nm >= end) return "";
+    if (nm == std::string::npos || nm + 6 >= end) return "";
     char q = xml[nm + 5];
     if (q != '"' && q != '\'') return "";
     size_t qend = xml.find(q, nm + 6);
@@ -340,21 +354,54 @@ std::string extract_option_name(const std::string &xml, size_t start, size_t end
     return colon == std::string::npos ? raw : raw.substr(colon + 1);
 }
 
+/* Namespace-agnostic closing tag search: matches </Feature> or </anyprefix:Feature> */
+size_t find_close_tag(const std::string &xml, size_t start, const char *local_name)
+{
+    size_t nlen = strlen(local_name);
+    for (size_t pos = start; (pos = xml.find("</", pos)) != std::string::npos; pos += 2) {
+        size_t gt = xml.find('>', pos + 2);
+        if (gt == std::string::npos) break;
+        size_t tstart = pos + 2;
+        size_t tend = gt;
+        while (tend > tstart && (xml[tend - 1] == ' ' || xml[tend - 1] == '\t' || xml[tend - 1] == '\r' || xml[tend - 1] == '\n')) tend--;
+        size_t colon = xml.rfind(':', tend);
+        if (colon != std::string::npos && colon >= tstart) tstart = colon + 1;
+        if (tend - tstart == nlen && xml.compare(tstart, nlen, local_name) == 0) return pos;
+    }
+    return xml.size();
+}
+
+bool has_print_ticket_root(const std::string &xml)
+{
+    /* Require an actual XML opening tag <PrintTicket ...> or <prefix:PrintTicket ...> */
+    for (size_t pos = 0; (pos = xml.find('<', pos)) != std::string::npos; pos++) {
+        size_t i = pos + 1;
+        if (i >= xml.size() || xml[i] == '?' || xml[i] == '!' || xml[i] == '/') continue;
+        size_t gt = xml.find('>', i);
+        if (gt == std::string::npos) return false;
+        size_t sp = i;
+        while (sp < gt && xml[sp] != ' ' && xml[sp] != '\t' && xml[sp] != '\r' && xml[sp] != '\n' && xml[sp] != '/') sp++;
+        size_t colon = xml.rfind(':', sp);
+        size_t tstart = (colon != std::string::npos && colon >= i) ? colon + 1 : i;
+        if (sp - tstart == 11 && xml.compare(tstart, 11, "PrintTicket") == 0) return true;
+    }
+    return false;
+}
+
 bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope)
 {
-    if (xml.find("PrintTicket") == std::string::npos) return false;
+    if (!has_print_ticket_root(xml)) return false;
 
-    auto find_block = [&](const char *key, size_t *bs, size_t *be, const char *close_tag) -> bool {
+    auto find_block = [&](const char *key, size_t *bs, size_t *be, const char *close_local) -> bool {
         size_t pos = xml.find(key);
         if (pos == std::string::npos) return false;
-        size_t cl = xml.find(close_tag, pos);
-        if (cl == std::string::npos) cl = xml.size();
-        *bs = pos; *be = cl;
+        *bs = pos;
+        *be = find_close_tag(xml, pos, close_local);
         return true;
     };
 
     size_t bs = 0, be = 0;
-    if (find_block("PageMediaSize", &bs, &be, "</psf:Feature>")) {
+    if (find_block("PageMediaSize", &bs, &be, "Feature")) {
         std::string opt = extract_option_name(xml, bs, be);
         short pid = psk_to_paper_id(opt);
         if (pid > 0) {
@@ -365,7 +412,7 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
                 memset(dm.dmFormName, 0, sizeof dm.dmFormName);
                 for (int i = 0; i < 31 && fm->name[i]; i++) dm.dmFormName[i] = fm->name[i];
             }
-        } else if (opt.find("CustomMediaSize") != std::string::npos) {
+        } else if (opt == "CustomMediaSize") {
             int w_um = 0, h_um = 0;
             size_t pw = xml.find("MediaSizeWidth", bs), ph = xml.find("MediaSizeHeight", bs);
             if (pw != std::string::npos && pw < be && extract_tag_value(xml, pw, be, &w_um) &&
@@ -379,19 +426,19 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
         }
     }
 
-    if (find_block("PageOrientation", &bs, &be, "</psf:Feature>")) {
+    if (find_block("PageOrientation", &bs, &be, "Feature")) {
         std::string opt = extract_option_name(xml, bs, be);
         if (opt == "Landscape" || opt == "ReverseLandscape") { dm.dmOrientation = 2; dm.dmFields |= DM_ORIENTATION_; }
         else if (opt == "Portrait" || opt == "ReversePortrait") { dm.dmOrientation = 1; dm.dmFields |= DM_ORIENTATION_; }
     }
 
-    if (find_block("PageOutputColor", &bs, &be, "</psf:Feature>")) {
+    if (find_block("PageOutputColor", &bs, &be, "Feature")) {
         std::string opt = extract_option_name(xml, bs, be);
         if (opt == "Monochrome" || opt == "Grayscale") { dm.dmColor = 1; dm.dmFields |= DM_COLOR_; }
         else if (opt == "Color") { dm.dmColor = 2; dm.dmFields |= DM_COLOR_; }
     }
 
-    if (find_block("PageResolution", &bs, &be, "</psf:Feature>")) {
+    if (find_block("PageResolution", &bs, &be, "Feature")) {
         int rx = 0, ry = 0;
         size_t px = xml.find("ResolutionX", bs), py = xml.find("ResolutionY", bs);
         if (px != std::string::npos && px < be && extract_tag_value(xml, px, be, &rx) && rx >= 72 && rx <= 1200) {
@@ -403,7 +450,7 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
         }
     }
 
-    if (find_block("PageScaling", &bs, &be, "</psf:Feature>")) {
+    if (find_block("PageScaling", &bs, &be, "Feature")) {
         int sc = 0;
         size_t ps = xml.find("Scale", bs);
         if (ps != std::string::npos && ps < be && extract_tag_value(xml, ps, be, &sc) && sc >= 10 && sc <= 400) {
@@ -411,20 +458,20 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
         }
     }
 
-    if (scope >= 1 && find_block("DocumentCollate", &bs, &be, "</psf:Feature>")) {
+    if (scope >= 1 && find_block("DocumentCollate", &bs, &be, "Feature")) {
         std::string opt = extract_option_name(xml, bs, be);
         if (opt == "Collated") { dm.dmCollate = 1; dm.dmFields |= DM_COLLATE_; }
         else if (opt == "Uncollated") { dm.dmCollate = 0; dm.dmFields |= DM_COLLATE_; }
     }
 
     if (scope >= 2) {
-        if (find_block("JobCopiesAllDocuments", &bs, &be, "</psf:ParameterInit>")) {
+        if (find_block("JobCopiesAllDocuments", &bs, &be, "ParameterInit")) {
             int copies = 0;
             if (extract_tag_value(xml, bs, be, &copies) && copies >= 1 && copies <= 999) {
                 dm.dmCopies = (short)copies; dm.dmFields |= DM_COPIES_;
             }
         }
-        if (find_block("JobDuplexAllDocumentsContiguously", &bs, &be, "</psf:Feature>")) {
+        if (find_block("JobDuplexAllDocumentsContiguously", &bs, &be, "Feature")) {
             std::string opt = extract_option_name(xml, bs, be);
             if (opt == "TwoSidedLongEdge") { dm.dmDuplex = 2; dm.dmFields |= DM_DUPLEX_; }
             else if (opt == "TwoSidedShortEdge") { dm.dmDuplex = 3; dm.dmFields |= DM_DUPLEX_; }
@@ -508,7 +555,10 @@ static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_p
     set_bstr_err(err, nullptr);
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    if (!ticket || !cb_dm || !pp_dm || base_type > 1 || scope > 2) return E_INVALIDARG;
+    NTSTATUS st = 0;
+    if (!ticket || !cb_dm || !pp_dm || base_type > 1 || scope > 2 ||
+        !tt_probe_write_range(cb_dm, sizeof(ULONG), &st) ||
+        !tt_probe_write_range(pp_dm, sizeof(tt_devmodew *), &st)) return E_INVALIDARG;
     *cb_dm = 0; *pp_dm = nullptr;
     std::string xml;
     if (!read_stream_all(ticket, xml)) return E_FAIL;
@@ -583,6 +633,8 @@ static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk2(void *provider, BYTE 
         !tt_probe_read_range(dm, size, &st) ||
         !tt_probe_write_range(ticket, sizeof(BYTE *), &st) ||
         !tt_probe_write_range(length, sizeof(INT), &st)) return E_INVALIDARG;
+    const tt_devmodew *dmw = (const tt_devmodew *)dm;
+    if (dmw->dmSize < offsetof(tt_devmodew, dmFormName) || dmw->dmSize > size) return E_INVALIDARG;
     *ticket = nullptr; *length = 0;
     tt_devmodew merged = {};
     if (!tt_printer_devmode(pname.c_str(), dm, true, &merged)) return E_FAIL;
@@ -601,11 +653,14 @@ static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE 
     set_bstr_err(err, nullptr);
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    if (!ticket || !ticket_size || !pp_dm || !cb_dm || base_type > 1 || scope > 2) return E_INVALIDARG;
-    *pp_dm = nullptr; *cb_dm = 0;
     NTSTATUS st = 0;
+    if (!ticket || !ticket_size || ticket_size > MAX_PT_BYTES || !pp_dm || !cb_dm || base_type > 1 || scope > 2 ||
+        !tt_probe_write_range(pp_dm, sizeof(BYTE *), &st) ||
+        !tt_probe_write_range(cb_dm, sizeof(ULONG), &st)) return E_INVALIDARG;
+    *pp_dm = nullptr; *cb_dm = 0;
     if (!tt_probe_read_range(ticket, ticket_size, &st)) return E_INVALIDARG;
-    std::string xml((const char *)ticket, ticket_size);
+    std::string xml;
+    normalize_xml_bytes(ticket, ticket_size, xml);
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     if (!apply_print_ticket_xml(xml, dm, scope)) {
@@ -625,15 +680,19 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
     set_bstr_err(err, nullptr);
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    if (!caps || !caps_len) return E_INVALIDARG;
+    NTSTATUS st = 0;
+    if (!caps || !caps_len ||
+        !tt_probe_write_range(caps, sizeof(BYTE *), &st) ||
+        !tt_probe_write_range(caps_len, sizeof(INT), &st)) return E_INVALIDARG;
     *caps = nullptr; *caps_len = 0;
+    if (ticket && (ticket_size < 0 || (size_t)ticket_size > MAX_PT_BYTES)) return E_INVALIDARG;
     tt_printer_desc p;
     tt_devmodew dm = {};
     if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     if (ticket && ticket_size > 0) {
-        NTSTATUS st = 0;
         if (!tt_probe_read_range(ticket, (size_t)ticket_size, &st)) return E_INVALIDARG;
-        std::string txml((const char *)ticket, (size_t)ticket_size);
+        std::string txml;
+        normalize_xml_bytes(ticket, (size_t)ticket_size, txml);
         if (!apply_print_ticket_xml(txml, dm, 2)) {
             set_bstr_err(err, u"Invalid PrintTicket XML");
             return HR_E_PRINTTICKET_FORMAT;

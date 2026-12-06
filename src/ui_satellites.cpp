@@ -71,8 +71,8 @@ constexpr WORD PROPSHEETUI_INFO_VERSION_ = 0x0100;
 constexpr WORD PSUIINFO_UNICODE_ = 0x0001;
 constexpr WORD PROPSHEETUI_REASON_INIT_ = 0;
 constexpr WORD PROPSHEETUI_REASON_GET_INFO_HEADER_ = 1;
-constexpr WORD PROPSHEETUI_REASON_SET_RESULT_ = 2;
-constexpr WORD PROPSHEETUI_REASON_DESTROY_ = 4;
+constexpr WORD PROPSHEETUI_REASON_DESTROY_ = 2;
+constexpr WORD PROPSHEETUI_REASON_SET_RESULT_ = 3;
 
 constexpr LONG CPSUI_CANCEL_ = 0;
 constexpr LONG CPSUI_OK_ = 1;
@@ -80,16 +80,18 @@ constexpr LONG ERR_CPSUI_INVALID_PDATA_ = -3;
 
 constexpr UINT CPSFUNC_ADD_HPROPSHEETPAGE_ = 0;
 constexpr UINT CPSFUNC_ADD_PROPSHEETPAGEW_ = 1;
-constexpr UINT CPSFUNC_ADD_PCOMPROPSHEETUIW_ = 2;
-constexpr UINT CPSFUNC_ADD_PFNPROPSHEETUIW_ = 3;
-constexpr UINT CPSFUNC_DELETE_HCOMPROPSHEET_ = 4;
-constexpr UINT CPSFUNC_SET_HSTARTPAGE_ = 5;
-constexpr UINT CPSFUNC_GET_PAGECOUNT_ = 6;
-constexpr UINT CPSFUNC_SET_RESULT_ = 7;
-constexpr UINT CPSFUNC_GET_HPSUIPAGES_ = 8;
+constexpr UINT CPSFUNC_ADD_PCOMPROPSHEETUIA_ = 2;
+constexpr UINT CPSFUNC_ADD_PCOMPROPSHEETUIW_ = 3;
+constexpr UINT CPSFUNC_ADD_PFNPROPSHEETUIA_ = 4;
+constexpr UINT CPSFUNC_ADD_PFNPROPSHEETUIW_ = 5;
+constexpr UINT CPSFUNC_DELETE_HCOMPROPSHEET_ = 6;
+constexpr UINT CPSFUNC_SET_HSTARTPAGE_ = 7;
+constexpr UINT CPSFUNC_GET_PAGECOUNT_ = 8;
+constexpr UINT CPSFUNC_SET_RESULT_ = 9;
+constexpr UINT CPSFUNC_GET_HPSUIPAGES_ = 10;
 constexpr UINT CPSFUNC_ADD_PROPSHEETPAGEA_ = 15;
-constexpr UINT CPSFUNC_ADD_PCOMPROPSHEETUIA_ = 16;
-constexpr UINT CPSFUNC_ADD_PFNPROPSHEETUIA_ = 17;
+constexpr UINT CPSFUNC_INSERT_PSUIPAGEA_ = 16;
+constexpr UINT CPSFUNC_INSERT_PSUIPAGEW_ = 17;
 
 struct PROPSHEETUI_INFO_ {
     WORD cbSize;
@@ -136,7 +138,9 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
     case CPSFUNC_ADD_PCOMPROPSHEETUIW_:
     case CPSFUNC_ADD_PCOMPROPSHEETUIA_:
     case CPSFUNC_ADD_PFNPROPSHEETUIW_:
-    case CPSFUNC_ADD_PFNPROPSHEETUIA_: {
+    case CPSFUNC_ADD_PFNPROPSHEETUIA_:
+    case CPSFUNC_INSERT_PSUIPAGEA_:
+    case CPSFUNC_INSERT_PSUIPAGEW_: {
         HANDLE h = (HANDLE)(ULONG_PTR)(ctx->pages.size() + 1);
         ctx->pages.push_back(h);
         (void)lp1; (void)lp2;
@@ -152,8 +156,15 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         ctx->result = (DWORD)lp2;
         ctx->result_set = true;
         return 1;
-    case CPSFUNC_GET_HPSUIPAGES_:
-        return (LONG_PTR)ctx->pages.size();
+    case CPSFUNC_GET_HPSUIPAGES_: {
+        if (!lp1) return (LONG_PTR)ctx->pages.size();
+        if (lp2 <= 0) return 0;
+        size_t n = (size_t)lp2 < ctx->pages.size() ? (size_t)lp2 : ctx->pages.size();
+        NTSTATUS st = 0;
+        if (n && !tt_probe_write_range((void *)lp1, n * sizeof(HANDLE), &st)) return 0;
+        if (n) memcpy((void *)lp1, ctx->pages.data(), n * sizeof(HANDLE));
+        return (LONG_PTR)n;
+    }
     default:
         return 0;
     }
@@ -321,7 +332,8 @@ struct COLORMATCHSETUPW_ {
     LPARAM lParamApplyCallback;
 };
 static_assert(sizeof(COLORMATCHSETUPW_) == (TT_64 ? 136 : 76), "COLORMATCHSETUPW ABI");
-constexpr DWORD ENABLE_ICM_VERSION_ = 0x00030000u;
+constexpr DWORD COLOR_MATCH_VERSION_ = 0x0200u;
+constexpr DWORD CMS_USEAPPLYCALLBACK_ = 0x00000100u;
 } /* anonymous namespace */
 
 static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
@@ -333,7 +345,7 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
         return FALSE;
     }
     COLORMATCHSETUPW_ *cms = (COLORMATCHSETUPW_ *)pcms_p;
-    if (cms->dwSize != sizeof(COLORMATCHSETUPW_) || cms->dwVersion != ENABLE_ICM_VERSION_) {
+    if (cms->dwSize != sizeof(COLORMATCHSETUPW_) || cms->dwVersion != COLOR_MATCH_VERSION_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -351,7 +363,7 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if ((cms->dwFlags & 0x00000008u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback) {
+    if ((cms->dwFlags & CMS_USEAPPLYCALLBACK_) && cms->lpfnApplyCallback) {
         typedef BOOL (WINAPI *apply_cb_t)(COLORMATCHSETUPW_ *, LPARAM);
         ((apply_cb_t)cms->lpfnApplyCallback)(cms, cms->lParamApplyCallback);
     }

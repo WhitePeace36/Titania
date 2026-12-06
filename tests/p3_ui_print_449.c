@@ -2,6 +2,7 @@
  * Topic 449: P3-2 Win32 UI Part 2 — Printing, comdlg32, & UI Satellites Closure
  * Tests all 16 DLLs and verifies 100% of all 187 target exports resolve and work.
  */
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -223,11 +224,27 @@ static void test_winspool_ext(void)
     HANDLE hnew = AddPrinterW(NULL, 2, (BYTE *)&np);
     CHECK(hnew != NULL);
     if (hnew) {
+        /* H7: SetPrinter / AddPrinter with bogus dmSize must not corrupt DEVMODE */
+        DEVMODEW bad_dm = { 0 };
+        bad_dm.dmSize = 4;
+        PRINTER_INFO_9W p9 = { &bad_dm };
+        CHECK(SetPrinterW(hnew, 9, (BYTE *)&p9, 0));
         CHECK(SetPrinterW(hnew, 0, NULL, PRINTER_CONTROL_PAUSE));
         PRINTER_INFO_6 p6 = { 0 };
         CHECK(GetPrinterW(hnew, 6, (BYTE *)&p6, sizeof p6, &need) && (p6.dwStatus & PRINTER_STATUS_PAUSED));
         CHECK(SetPrinterW(hnew, 0, NULL, PRINTER_CONTROL_RESUME));
         CHECK(ResetPrinterW(hnew, NULL));
+        /* M7: PRINTER_CONTROL_PURGE must abort an active spool job on the handle */
+        WCHAR purge_path[MAX_PATH], tdir2[MAX_PATH];
+        GetTempPathW(MAX_PATH, tdir2);
+        swprintf(purge_path, MAX_PATH, L"%lstt449_purge.bin", tdir2);
+        DOC_INFO_1W pdoc = { L"PurgeJob449", purge_path, L"RAW" };
+        DWORD pjid = StartDocPrinterW(hnew, 1, (BYTE *)&pdoc);
+        DWORD pwr = 0;
+        CHECK(pjid > 0 && WritePrinter(hnew, "abc", 3, &pwr) && pwr == 3);
+        CHECK(SetPrinterW(hnew, 0, NULL, PRINTER_CONTROL_PURGE));
+        CHECK(!WritePrinter(hnew, "def", 3, &pwr) && GetLastError() == ERROR_SPL_NO_STARTDOC);
+        CHECK(GetFileAttributesW(purge_path) == INVALID_FILE_ATTRIBUTES);
         CHECK(DeletePrinter(hnew));
         CHECK(ClosePrinter(hnew));
     }
@@ -290,9 +307,32 @@ static void test_winspool_ext(void)
     CHECK(EnumPrinterDataExW(h, L"Key449", evbuf, need, &need, &ret) == ERROR_SUCCESS && ret == 1);
     free(evbuf);
     CHECK(DeletePrinterDataExW(h, L"Key449", L"ValDword") == ERROR_SUCCESS);
-    /* Server built-in PrinterData */
+    /* Server built-in PrinterData + H5 server key normalization + missing subkey checks */
     WCHAR spdir[260] = { 0 };
     CHECK(GetPrinterDataW(srv, L"DefaultSpoolDirectory", &rtype, (BYTE *)spdir, sizeof spdir, &need) == ERROR_SUCCESS && spdir[0]);
+    DWORD srv_in = 0x55AA1234u, srv_out = 0;
+    CHECK(SetPrinterDataW(srv, L"SrvKey449", REG_DWORD, (BYTE *)&srv_in, sizeof srv_in) == ERROR_SUCCESS);
+    CHECK(GetPrinterDataW(srv, L"SrvKey449", &rtype, (BYTE *)&srv_out, sizeof srv_out, &need) == ERROR_SUCCESS && srv_out == srv_in);
+    CHECK(DeletePrinterDataExW(srv, L"PrinterDriverData", L"SrvKey449") == ERROR_SUCCESS);
+    CHECK(GetPrinterDataW(srv, L"SrvKey449", &rtype, (BYTE *)&srv_out, sizeof srv_out, &need) == ERROR_FILE_NOT_FOUND);
+    CHECK(GetPrinterDataExW(h, L"NoSuchKey449", L"Val", &rtype, (BYTE *)&dw_out, sizeof dw_out, &need) == ERROR_FILE_NOT_FOUND);
+    CHECK(EnumPrinterDataExW(h, L"NoSuchKey449", NULL, 0, &need, &ret) == ERROR_FILE_NOT_FOUND);
+
+    /* L6: REG_MULTI_SZ ANSI <-> Wide round-trip */
+    static const char msz_in[] = "alpha\0beta\0";
+    char msz_a[64] = { 0 };
+    WCHAR msz_w[64] = { 0 };
+    CHECK(SetPrinterDataExA(h, "Key449", "MultiSzVal", REG_MULTI_SZ, (BYTE *)msz_in, sizeof msz_in) == ERROR_SUCCESS);
+    CHECK(GetPrinterDataExA(h, "Key449", "MultiSzVal", &rtype, (BYTE *)msz_a, sizeof msz_a, &need) == ERROR_SUCCESS &&
+          rtype == REG_MULTI_SZ && need == sizeof msz_in && !memcmp(msz_a, msz_in, sizeof msz_in));
+    CHECK(GetPrinterDataExW(h, L"Key449", L"MultiSzVal", &rtype, (BYTE *)msz_w, sizeof msz_w, &need) == ERROR_SUCCESS &&
+          rtype == REG_MULTI_SZ && !wcscmp(msz_w, L"alpha") && !wcscmp(msz_w + 6, L"beta") && msz_w[11] == 0);
+    CHECK(DeletePrinterDataExA(h, "Key449", "MultiSzVal") == ERROR_SUCCESS);
+
+    /* L5: AdvancedDocumentPropertiesA returns -1 on invalid handle */
+    CHECK(AdvancedDocumentPropertiesA(NULL, (HANDLE)(ULONG_PTR)0x1234, NULL, NULL, NULL) == -1);
+    /* H6: SetDefaultPrinterW(NULL) succeeds when printers exist */
+    CHECK(SetDefaultPrinterW(NULL));
 
     /* Change notifications */
     HANDLE hchg = FindFirstPrinterChangeNotification(h, PRINTER_CHANGE_SET_PRINTER | PRINTER_CHANGE_JOB, 0, NULL);
@@ -343,9 +383,13 @@ static void test_winspool_ext(void)
         CHECK(ws && !wcscmp(ws, L"HelloSpoolss") && pFStr(ws));
         void *tbl[9] = { 0 };
         CHECK(pInitDrv(tbl) && tbl[0] && tbl[1] && tbl[4] && tbl[8]);
+        /* M6: BuildOtherNamesFromMachineName allocates a single contiguous block freed with one DllFreeSplMem */
         WCHAR **names = NULL; DWORD nn = 0;
         CHECK(pBon(&names, &nn) && nn == 1 && names && names[0]);
-        if (names) { pFStr(names[0]); pFree(names); }
+        if (names) {
+            CHECK((BYTE *)names[0] == (BYTE *)names + sizeof(WCHAR *));
+            CHECK(pFree(names));
+        }
         FreeLibrary(hss);
     }
 
@@ -354,10 +398,29 @@ static void test_winspool_ext(void)
     if (hls) {
         typedef void *(WINAPI *ipm_t)(LPWSTR);
         typedef BOOL (WINAPI *ipp_t)(void *, DWORD, LPWSTR);
+        struct mon_tbl_test {
+            DWORD cbSize;
+            void *pfnEnumPorts;
+            BOOL (WINAPI *pfnOpenPort)(LPWSTR, HANDLE *);
+            void *pfnOpenPortEx;
+            void *pfnStartDocPort;
+            BOOL (WINAPI *pfnWritePort)(HANDLE, LPBYTE, DWORD, LPDWORD);
+            void *pfnReadPort;
+            void *pfnEndDocPort;
+            BOOL (WINAPI *pfnClosePort)(HANDLE);
+        };
         ipm_t pIPM = (ipm_t)GetProcAddress(hls, "InitializePrintMonitor");
         ipp_t pIPP = (ipp_t)GetProcAddress(hls, "InitializePrintProvidor");
-        DWORD *mon = (DWORD *)pIPM(L"Monitors\\Local Port");
-        CHECK(mon != NULL && mon[0] >= 16 * sizeof(void *));
+        struct mon_tbl_test *mon = (struct mon_tbl_test *)pIPM(L"Monitors\\Local Port");
+        CHECK(mon != NULL && mon->cbSize >= 16 * sizeof(void *));
+        if (mon && mon->pfnOpenPort && mon->pfnWritePort && mon->pfnClosePort) {
+            HANDLE hport = NULL;
+            DWORD pwr = 99;
+            CHECK(mon->pfnOpenPort(L"NUL:", &hport) && hport != NULL);
+            /* L3: NULL buffer with cb > 0 must fail with ERROR_INVALID_PARAMETER */
+            CHECK(!mon->pfnWritePort(hport, NULL, 10, &pwr) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(mon->pfnClosePort(hport));
+        }
         void *prov_tbl[80] = { 0 };
         CHECK(pIPP(prov_tbl, sizeof prov_tbl, NULL) && prov_tbl[0] != NULL);
         FreeLibrary(hls);
@@ -372,7 +435,10 @@ static void test_winspool_ext(void)
     }
     HMODULE hwp = LoadLibraryA("winprint.dll");
     if (hwp) {
-        struct pp_open { void *dm; WCHAR *dt, *param, *doc, *out, *prn; DWORD jid; };
+        /* C3: PRINTPROCESSOROPENDATA has DWORD JobId between pDocumentName and pOutputFile */
+        struct pp_open { void *dm; WCHAR *dt, *param, *doc; DWORD jid; WCHAR *out, *prn; };
+        _Static_assert(sizeof(struct pp_open) == (sizeof(void *) == 8 ? 56 : 28), "PRINTPROCESSOROPENDATA ABI");
+        _Static_assert(offsetof(struct pp_open, jid) == (sizeof(void *) == 8 ? 32 : 16), "PRINTPROCESSOROPENDATA JobId offset");
         typedef HANDLE (WINAPI *opp_t)(LPWSTR, void *);
         typedef BOOL (WINAPI *pdpp_t)(HANDLE, LPWSTR);
         typedef BOOL (WINAPI *cpp_t)(HANDLE, DWORD);
@@ -381,7 +447,8 @@ static void test_winspool_ext(void)
         pdpp_t pP = (pdpp_t)GetProcAddress(hwp, "PrintDocumentOnPrintProcessor");
         cpp_t pC = (cpp_t)GetProcAddress(hwp, "ControlPrintProcessor");
         clpp_t pCl = (clpp_t)GetProcAddress(hwp, "ClosePrintProcessor");
-        struct pp_open od = { NULL, L"RAW", NULL, L"Doc", NULL, L"Microsoft Print to PDF", 1 };
+        /* L2: case-insensitive datatype matching ("raw [ff appended]") */
+        struct pp_open od = { NULL, L"raw [ff appended]", NULL, L"Doc", 1, NULL, L"Microsoft Print to PDF" };
         HANDLE hp = pO(L"PORTPROMPT:", &od);
         CHECK(hp != NULL && pP(hp, L"Doc") && pC(hp, 1) && pC(hp, 2) && pCl(hp));
         FreeLibrary(hwp);
@@ -396,6 +463,18 @@ static void test_winspool_ext(void)
 }
 
 /* ================================================================== 3. prntvpt */
+
+/* Rogue IStream for H1 regression test: lies about *pcbRead > cb */
+static HRESULT WINAPI bad_stm_qi(IStream *s, REFIID r, void **p) { (void)s; (void)r; *p = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI bad_stm_ref(IStream *s) { (void)s; return 1; }
+static HRESULT WINAPI bad_stm_read(IStream *s, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    (void)s; (void)pv; (void)cb;
+    if (pcbRead) *pcbRead = 8192; /* > 4096 caller buffer! */
+    return S_OK;
+}
+static IStreamVtbl g_bad_stm_vtbl = { bad_stm_qi, bad_stm_ref, bad_stm_ref, bad_stm_read };
+static IStream g_bad_stm = { &g_bad_stm_vtbl };
 
 static void test_prntvpt(void)
 {
@@ -467,12 +546,53 @@ static void test_prntvpt(void)
     stm->lpVtbl->Seek(stm, z, STREAM_SEEK_SET, NULL);
     CHECK(pMerge(hpt, stm, NULL, 2, mstm, &err) == (HRESULT)0x00040001 /* S_PT_NO_CONFLICT */);
 
-    /* Thunk2 round-trip */
+    /* Thunk2 round-trip + H1/H7/M2/M4 regressions */
     BYTE *tx = NULL; INT txlen = 0;
     CHECK(pDM2PT2(hpt, (BYTE *)&dm, sizeof dm, 2, &tx, &txlen) == S_OK && tx && txlen > 50);
     BYTE *dm2 = NULL; ULONG dm2len = 0;
     CHECK(pPT2DM2(hpt, tx, (ULONG)txlen, 0, 2, &dm2, &dm2len, &err) == S_OK && dm2 && ((DEVMODEW *)dm2)->dmPaperSize == DMPAPER_A3);
     pRel(tx); pRel(dm2);
+
+    /* H7: Invalid dmSize in ConvertDevModeToPrintTicketThunk2 rejected */
+    DEVMODEW baddm = { 0 };
+    baddm.dmSize = 4;
+    CHECK(pDM2PT2(hpt, (BYTE *)&baddm, sizeof baddm, 2, &tx, &txlen) == E_INVALIDARG);
+    /* M2: Oversized ticket_size rejected */
+    CHECK(pPT2DM2(hpt, (BYTE *)"<x/>", 9 * 1024 * 1024, 0, 2, &dm2, &dm2len, &err) == E_INVALIDARG);
+    /* H1: Rogue IStream returning *pcbRead > cb rejected safely */
+    CHECK(pPT2DM(hpt, &g_bad_stm, 0, 2, &cb_out, &dm_out, &err) == E_FAIL);
+    /* M4: Plain non-XML text containing "PrintTicket" rejected with E_PRINTTICKET_FORMAT */
+    static const char not_xml[] = "This is not XML PrintTicket data";
+    CHECK(pPT2DM2(hpt, (BYTE *)not_xml, sizeof not_xml - 1, 0, 2, &dm2, &dm2len, &err) == (HRESULT)0x80040003);
+    if (err) { SysFreeString(err); err = NULL; }
+    /* M4: Custom XML namespace + exact bare-name matching ("ISOA3Extra" must NOT match ISOA3) */
+    static const char ns_xml[] =
+        "<p:PrintTicket xmlns:p=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework\">"
+        "<p:Feature name=\"psk:PageMediaSize\"><p:Option name=\"psk:ISOA3Extra\"/></p:Feature>"
+        "<p:Feature name=\"psk:PageOrientation\"><p:Option name=\"psk:Landscape\"/></p:Feature>"
+        "</p:PrintTicket>";
+    dm2 = NULL; dm2len = 0;
+    CHECK(pPT2DM2(hpt, (BYTE *)ns_xml, sizeof ns_xml - 1, 0, 2, &dm2, &dm2len, &err) == S_OK && dm2);
+    if (dm2) {
+        CHECK(((DEVMODEW *)dm2)->dmPaperSize != DMPAPER_A3);
+        CHECK(((DEVMODEW *)dm2)->dmOrientation == DMORIENT_LANDSCAPE);
+        pRel(dm2);
+    }
+    /* M4: UTF-16LE BOM PrintTicket accepted by Thunk2 */
+    static const char u8_xml[] =
+        "<psf:PrintTicket><psf:Feature name=\"psk:PageOrientation\"><psf:Option name=\"psk:Landscape\"/></psf:Feature></psf:PrintTicket>";
+    BYTE u16_xml[2 + sizeof u8_xml * 2];
+    u16_xml[0] = 0xFF; u16_xml[1] = 0xFE;
+    for (size_t i = 0; i < sizeof u8_xml - 1; i++) {
+        u16_xml[2 + i * 2] = (BYTE)u8_xml[i];
+        u16_xml[2 + i * 2 + 1] = 0;
+    }
+    dm2 = NULL; dm2len = 0;
+    CHECK(pPT2DM2(hpt, u16_xml, (ULONG)(2 + (sizeof u8_xml - 1) * 2), 0, 2, &dm2, &dm2len, &err) == S_OK && dm2);
+    if (dm2) {
+        CHECK(((DEVMODEW *)dm2)->dmOrientation == DMORIENT_LANDSCAPE);
+        pRel(dm2);
+    }
 
     stm->lpVtbl->Release(stm);
     cstm->lpVtbl->Release(cstm);
@@ -510,6 +630,20 @@ static ULONG __cdecl test_read_embed(void *ctx, void *data, ULONG cb)
     ULONG take = cb < rem ? cb : rem;
     if (take) { memcpy(data, ms->buf + ms->pos, take); ms->pos += take; }
     return take;
+}
+static ULONG __cdecl test_read_embed_chunked(void *ctx, void *data, ULONG cb)
+{
+    struct mem_stream *ms = (struct mem_stream *)ctx;
+    ULONG rem = ms->pos < ms->size ? ms->size - ms->pos : 0;
+    ULONG cap = cb < 512 ? cb : 512; /* H2: deliberately return < 8192 per call */
+    ULONG take = cap < rem ? cap : rem;
+    if (take) { memcpy(data, ms->buf + ms->pos, take); ms->pos += take; }
+    return take;
+}
+static ULONG __cdecl test_write_embed_bad(void *ctx, void *data, ULONG cb)
+{
+    (void)ctx; (void)data; (void)cb;
+    return (ULONG)-1; /* H2: bogus return > chunk must fail immediately without wrap/hang */
 }
 static void *__cdecl cfp_alloc(size_t n) { return malloc(n); }
 static void *__cdecl cfp_realloc(void *p, size_t n) { return realloc(p, n); }
@@ -561,6 +695,15 @@ static void test_t2embed_fontsub(void)
         CHECK(pLoad(&hfont, 1, &lperm, 0, &lst, (void *)test_read_embed, &ms, NULL, NULL, NULL) == 0 && hfont != NULL);
         if (hfont) CHECK(pDel(hfont, 0, &lst) == 0);
 
+        /* H2: Chunked READEMBEDPROC returning < 8192 bytes/call must still load full font */
+        ms.pos = 0;
+        hfont = NULL;
+        CHECK(pLoad(&hfont, 1, &lperm, 0, &lst, (void *)test_read_embed_chunked, &ms, NULL, NULL, NULL) == 0 && hfont != NULL);
+        if (hfont) CHECK(pDel(hfont, 0, &lst) == 0);
+
+        /* H2: Rogue WRITEEMBEDPROC returning (ULONG)-1 must fail with E_WRITETOSTREAMFAILED (0x0003) */
+        CHECK(pEmbed(hdc, 0, 1, &perm, &st, (void *)test_write_embed_bad, NULL, NULL, 0, 0, NULL) == 0x0003);
+
         /* fontsub!CreateFontPackage (CDECL 17 args!) */
         typedef ULONG (__cdecl *cfp_t)(const unsigned char *, ULONG, unsigned char **, ULONG *, ULONG *,
             unsigned short, unsigned short, unsigned short, unsigned short, unsigned short, unsigned short,
@@ -571,6 +714,27 @@ static void test_t2embed_fontsub(void)
         CHECK(pCFP(ms.buf, ms.size, &out, &out_len, &written, 0, 0, 0, 0, 3, 1, NULL, 0,
                    (void *)cfp_alloc, (void *)cfp_realloc, (void *)cfp_free, NULL) == 0);
         CHECK(out != NULL && written == ms.size && !memcmp(out, ms.buf, 16));
+        free(out);
+
+        /* L1: CreateFontPackage TTC face extraction (TTFCFP_FLAGS_TTC = 0x0004) */
+        static const BYTE ttc_buf[] = {
+            /* TTC header: 'ttcf', version 1.0, numFonts = 2, off0 = 20, off1 = 48 */
+            't','t','c','f', 0,1,0,0, 0,0,0,2, 0,0,0,20, 0,0,0,48,
+            /* Face 0 @ 20: sfnt header (1 table) + 1 table record ('head' @ 76, len 4) */
+            0,1,0,0, 0,1, 0,16, 0,0, 0,0,
+            'h','e','a','d', 0,0,0,0, 0,0,0,76, 0,0,0,4,
+            /* Face 1 @ 48: sfnt header (1 table) + 1 table record ('name' @ 80, len 4) */
+            0,1,0,0, 0,1, 0,16, 0,0, 0,0,
+            'n','a','m','e', 0,0,0,0, 0,0,0,80, 0,0,0,4,
+            /* Table payloads @ 76 and @ 80 */
+            0xAA,0xBB,0xCC,0xDD,
+            0x11,0x22,0x33,0x44,
+        };
+        out = NULL; out_len = 0; written = 0;
+        CHECK(pCFP(ttc_buf, sizeof ttc_buf, &out, &out_len, &written, 0x0004 /* TTFCFP_FLAGS_TTC */, 1, 0, 0, 3, 1, NULL, 0,
+                   (void *)cfp_alloc, (void *)cfp_realloc, (void *)cfp_free, NULL) == 0);
+        CHECK(out != NULL && written == 32 && memcmp(out + 12, "name", 4) == 0 &&
+              out[28] == 0x11 && out[29] == 0x22 && out[30] == 0x33 && out[31] == 0x44);
         free(out);
     }
     free(ms.buf);
@@ -674,6 +838,8 @@ static UINT_PTR CALLBACK cc_auto_ok_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM 
 {
     (void)wp; (void)lp;
     if (msg == WM_INITDIALOG) {
+        /* C4: Guest hook overwriting DWLP_USER must not corrupt internal dialog state */
+        SetWindowLongPtrW(hdlg, DWLP_USER, (LONG_PTR)0xDEADBEEFu);
         SetDlgItemTextW(hdlg, 706, L"12");
         SetDlgItemTextW(hdlg, 707, L"34");
         SetDlgItemTextW(hdlg, 708, L"56");
@@ -684,7 +850,26 @@ static UINT_PTR CALLBACK cc_auto_ok_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM 
 static UINT_PTR CALLBACK cf_auto_ok_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp)
 {
     (void)wp; (void)lp;
-    if (msg == WM_INITDIALOG) PostMessageW(hdlg, WM_COMMAND, IDOK, 0);
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(hdlg, DWLP_USER, (LONG_PTR)0xCAFEBABEu);
+        PostMessageW(hdlg, WM_COMMAND, IDOK, 0);
+    }
+    return 0;
+}
+static UINT_PTR CALLBACK fr_dwlp_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)wp; (void)lp;
+    if (msg == WM_INITDIALOG) SetWindowLongPtrW(hdlg, DWLP_USER, (LONG_PTR)0x13572468u);
+    if (msg == WM_NCDESTROY) return 1; /* C4: non-zero hook return on WM_NCDESTROY must not leak/UAF */
+    return 0;
+}
+static UINT_PTR CALLBACK fr_destroy_on_init_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)wp; (void)lp;
+    if (msg == WM_INITDIALOG) {
+        DestroyWindow(hdlg); /* C4: must not double-free fr_state */
+        return 0;
+    }
     return 0;
 }
 
@@ -704,23 +889,36 @@ static void test_comdlg_extra(void)
     bad.lStructSize = sizeof bad; bad.hwndOwner = owner;
     CHECK(FindTextW(&bad) == NULL && CommDlgExtendedError() == FRERR_BUFFERLENGTHZERO);
 
-    /* FindTextW live modeless dialog */
+    /* FindTextW live modeless dialog + C4 DWLP_USER & WM_NCDESTROY hook safety */
     WCHAR fbuf[64] = L"needle";
     FINDREPLACEW fr = { 0 };
     fr.lStructSize = sizeof fr;
     fr.hwndOwner = owner;
-    fr.Flags = FR_DOWN | FR_MATCHCASE;
+    fr.Flags = FR_DOWN | FR_MATCHCASE | FR_ENABLEHOOK;
+    fr.lpfnHook = fr_dwlp_hook;
     fr.lpstrFindWhat = fbuf;
     fr.wFindWhatLen = 64;
     g_fr_count = 0; g_last_fr_flags = 0;
     HWND hdlg = FindTextW(&fr);
     CHECK(hdlg != NULL && IsWindow(hdlg));
     if (hdlg) {
+        CHECK(GetWindowLongPtrW(hdlg, DWLP_USER) == (LONG_PTR)0x13572468u);
         SendMessageW(hdlg, WM_COMMAND, IDOK, 0);
         CHECK(g_fr_count == 1 && (g_last_fr_flags & FR_FINDNEXT) && (g_last_fr_flags & FR_MATCHCASE));
         SendMessageW(hdlg, WM_COMMAND, IDCANCEL, 0);
         CHECK(g_fr_count == 2 && (g_last_fr_flags & FR_DIALOGTERM) && !IsWindow(hdlg));
     }
+
+    /* C4: FindTextW hook destroying dialog inside WM_INITDIALOG must not double-free */
+    FINDREPLACEW fr_kill = { 0 };
+    fr_kill.lStructSize = sizeof fr_kill;
+    fr_kill.hwndOwner = owner;
+    fr_kill.Flags = FR_ENABLEHOOK;
+    fr_kill.lpfnHook = fr_destroy_on_init_hook;
+    fr_kill.lpstrFindWhat = fbuf;
+    fr_kill.wFindWhatLen = 64;
+    HWND hdead = FindTextW(&fr_kill);
+    if (hdead && IsWindow(hdead)) DestroyWindow(hdead);
 
     /* ReplaceTextA live modeless dialog */
     char afbuf[64] = "old", arbuf[64] = "new";
@@ -751,7 +949,7 @@ static void test_comdlg_extra(void)
     cc.lpfnHook = cc_auto_ok_hook;
     CHECK(ChooseColorW(&cc) && cc.rgbResult == RGB(12, 34, 56));
 
-    /* ChooseFontW with hook auto-OK */
+    /* ChooseFontW with hook auto-OK + M3 non-NUL lfFaceName and INT_MIN lfHeight */
     LOGFONTW lf = { 0 };
     wcscpy(lf.lfFaceName, L"Arial");
     lf.lfHeight = -16; lf.lfWeight = FW_BOLD;
@@ -763,6 +961,17 @@ static void test_comdlg_extra(void)
     cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_ENABLEHOOK;
     cf.lpfnHook = cf_auto_ok_hook;
     CHECK(ChooseFontW(&cf) && cf.iPointSize > 0 && lf.lfWeight == FW_BOLD);
+
+    LOGFONTW lf_edge = { 0 };
+    for (int i = 0; i < 32; i++) lf_edge.lfFaceName[i] = L'A'; /* no NUL terminator */
+    lf_edge.lfHeight = INT_MIN;
+    CHOOSEFONTW cf_edge = { 0 };
+    cf_edge.lStructSize = sizeof cf_edge;
+    cf_edge.hwndOwner = owner;
+    cf_edge.lpLogFont = &lf_edge;
+    cf_edge.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_ENABLEHOOK;
+    cf_edge.lpfnHook = cf_auto_ok_hook;
+    CHECK(ChooseFontW(&cf_edge) && cf_edge.iPointSize > 0 && lf_edge.lfFaceName[31] == 0);
 
     DestroyWindow(owner);
     UnregisterClassW(L"TT449Owner", NULL);
@@ -778,12 +987,23 @@ struct psui_info_test {
     ULONG_PTR UserData, Result;
 };
 static int g_psui_reasons;
+static int g_psui_order[8];
+static int g_psui_order_n;
+static LONG_PTR g_psui_got_pages;
+static HANDLE g_psui_page_buf[4];
 static LONG WINAPI test_psui_cb(struct psui_info_test *info, LPARAM lp)
 {
     (void)lp;
     g_psui_reasons |= (1 << info->Reason);
-    if (info->Reason == 0 /* INIT */ && info->pfnComPropSheet) {
-        info->pfnComPropSheet(info->hComPropSheet, 7 /* CPSFUNC_SET_RESULT */, 0, 1 /* CPSUI_OK */);
+    if (g_psui_order_n < 8) g_psui_order[g_psui_order_n++] = info->Reason;
+    if (info->Reason == 0 /* PROPSHEETUI_REASON_INIT */ && info->pfnComPropSheet) {
+        /* C1 & L4: exact compstui.h CPSFUNC_* codes */
+        HANDLE p1 = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, 0, 0);
+        HANDLE p2 = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, 0, 0);
+        LONG_PTR cnt = info->pfnComPropSheet(info->hComPropSheet, 10 /* CPSFUNC_GET_HPSUIPAGES */, 0, 0);
+        g_psui_got_pages = info->pfnComPropSheet(info->hComPropSheet, 10 /* CPSFUNC_GET_HPSUIPAGES */, (LPARAM)g_psui_page_buf, 4);
+        if (cnt != 2 || g_psui_got_pages != 2 || g_psui_page_buf[0] != p1 || g_psui_page_buf[1] != p2) g_psui_got_pages = -1;
+        info->pfnComPropSheet(info->hComPropSheet, 9 /* CPSFUNC_SET_RESULT */, 0, 1 /* CPSUI_OK */);
     }
     return 1;
 }
@@ -834,10 +1054,13 @@ static void test_ui_satellites(void)
         cpsui_t pW = (cpsui_t)GetProcAddress(hcp, "CommonPropertySheetUIW");
         gud_t pG = (gud_t)GetProcAddress(hcp, "GetCPSUIUserData");
         sud_t pS = (sud_t)GetProcAddress(hcp, "SetCPSUIUserData");
-        g_psui_reasons = 0;
+        g_psui_reasons = 0; g_psui_order_n = 0; g_psui_got_pages = 0;
         DWORD res = 0;
         CHECK(pW(NULL, (void *)test_psui_cb, 42, &res) == 1 && res == 1);
-        CHECK((g_psui_reasons & ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 4))) == ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 4)));
+        /* C1: Exact compstui.h reason values and order: INIT(0) -> GET_INFO_HEADER(1) -> SET_RESULT(3) -> DESTROY(2), never GET_ICON(4) */
+        CHECK((g_psui_reasons & (1 << 4)) == 0);
+        CHECK(g_psui_order_n == 4 && g_psui_order[0] == 0 && g_psui_order[1] == 1 && g_psui_order[2] == 3 && g_psui_order[3] == 2);
+        CHECK(g_psui_got_pages == 2);
         HWND w = CreateWindowW(L"STATIC", L"x", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         CHECK(w && pS(w, (ULONG_PTR)0xCAFEBABEu) && pG(w) == (ULONG_PTR)0xCAFEBABEu);
         if (w) DestroyWindow(w);
@@ -867,11 +1090,24 @@ static void test_ui_satellites(void)
         scm_t pSCM = (scm_t)GetProcAddress(hicm, "SetupColorMatchingW");
         struct cmsw_test bad = { 0 };
         CHECK(!pSCM(&bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* C2: Exact icm.h constants: COLOR_MATCH_VERSION=0x0200, CMS_USEAPPLYCALLBACK=0x0100 */
         WCHAR mon[64] = { 0 };
+        struct cmsw_test oldver = { 0 };
+        oldver.dwSize = sizeof oldver;
+        oldver.dwVersion = 0x00030000u; /* must be rejected */
+        CHECK(!pSCM(&oldver) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        struct cmsw_test nocb = { 0 };
+        nocb.dwSize = sizeof nocb;
+        nocb.dwVersion = 0x0200u;
+        nocb.dwFlags = 0x00000008u; /* CMS_SETPROOFINTENT, NOT CMS_USEAPPLYCALLBACK! */
+        nocb.lpfnApplyCallback = (void *)(ULONG_PTR)0x1234; /* bogus ptr must NOT be called */
+        CHECK(pSCM(&nocb));
+
         struct cmsw_test ok = { 0 };
         ok.dwSize = sizeof ok;
-        ok.dwVersion = 0x00030000u;
-        ok.dwFlags = 0x00000008u; /* CMS_USEAPPLYCALLBACK */
+        ok.dwVersion = 0x0200u;
+        ok.dwFlags = 0x00000100u; /* CMS_USEAPPLYCALLBACK */
         ok.pMonitorProfile = mon; ok.ccMonitorProfile = 64;
         ok.lpfnApplyCallback = (void *)test_icm_apply;
         ok.lParamApplyCallback = 777;

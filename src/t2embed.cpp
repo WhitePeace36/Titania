@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "ui.h"
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <stdint.h>
@@ -77,27 +78,69 @@ bool is_valid_sfnt(const uint8_t *p, size_t n)
     return tag == 0x00010000u || tag == 0x4F54544Fu /* OTTO */ || tag == 0x74727565u /* true */ || tag == 0x74746366u /* ttcf */;
 }
 
-/* Parse OS/2 fsType from raw SFNT font data (returns EMBED_INSTALLABLE_ if no OS/2 table) */
+/* Parse OS/2 fsType from raw SFNT font data (overflow-safe on i386) */
 ULONG sfnt_embed_type(const uint8_t *p, size_t n)
 {
     if (n < 12) return EMBED_INSTALLABLE_;
-    uint32_t sfnt_off = 0;
+    size_t sfnt_off = 0;
     if (be32(p) == 0x74746366u /* ttcf */) {
         if (n < 16 || be32(p + 8) == 0) return EMBED_INSTALLABLE_;
         sfnt_off = be32(p + 12);
-        if ((size_t)sfnt_off + 12 > n) return EMBED_INSTALLABLE_;
+        if (sfnt_off > n || n - sfnt_off < 12) return EMBED_INSTALLABLE_;
     }
     uint16_t ntables = be16(p + sfnt_off + 4);
+    size_t dir_avail = n - sfnt_off - 12;
     for (uint16_t i = 0; i < ntables; i++) {
-        size_t rec = sfnt_off + 12 + (size_t)i * 16;
-        if (rec + 16 > n) break;
+        size_t rel = (size_t)i * 16;
+        if (rel > dir_avail || dir_avail - rel < 16) break;
+        size_t rec = sfnt_off + 12 + rel;
         if (memcmp(p + rec, "OS/2", 4) == 0) {
-            uint32_t toff = be32(p + rec + 8), tlen = be32(p + rec + 12);
-            if ((size_t)toff + 10 <= n && tlen >= 10) return fstype_to_embed(be16(p + toff + 8));
+            size_t toff = be32(p + rec + 8), tlen = be32(p + rec + 12);
+            if (toff <= n && n - toff >= 10 && tlen >= 10) return fstype_to_embed(be16(p + toff + 8));
             break;
         }
     }
     return EMBED_INSTALLABLE_;
+}
+
+/* Extract a single face from a TrueType Collection ('ttcf') into a standalone SFNT */
+bool extract_ttc_face(const uint8_t *src, size_t src_len, unsigned short face_index, std::vector<uint8_t> &out)
+{
+    if (src_len < 16 || be32(src) != 0x74746366u) return false;
+    uint32_t num_fonts = be32(src + 8);
+    if (face_index >= num_fonts || (size_t)num_fonts > (src_len - 12) / 4) return false;
+    size_t sfnt_off = be32(src + 12 + (size_t)face_index * 4);
+    if (sfnt_off > src_len || src_len - sfnt_off < 12) return false;
+    uint16_t ntables = be16(src + sfnt_off + 4);
+    if (ntables == 0) return false;
+    size_t dir_bytes = (size_t)ntables * 16;
+    if (dir_bytes > src_len - sfnt_off - 12) return false;
+    size_t hdr_size = 12 + dir_bytes;
+    uint64_t total = hdr_size;
+    for (uint16_t i = 0; i < ntables; i++) {
+        const uint8_t *rec = src + sfnt_off + 12 + (size_t)i * 16;
+        size_t toff = be32(rec + 8), tlen = be32(rec + 12);
+        if (toff > src_len || tlen > src_len - toff) return false;
+        uint64_t padded = ((uint64_t)tlen + 3u) & ~3ull;
+        total += padded;
+        if (total > 64ull * 1024ull * 1024ull) return false;
+    }
+    out.assign((size_t)total, 0);
+    memcpy(out.data(), src + sfnt_off, 12);
+    size_t cur = hdr_size;
+    for (uint16_t i = 0; i < ntables; i++) {
+        const uint8_t *srec = src + sfnt_off + 12 + (size_t)i * 16;
+        uint8_t *drec = out.data() + 12 + (size_t)i * 16;
+        size_t toff = be32(srec + 8), tlen = be32(srec + 12);
+        memcpy(drec, srec, 8); /* tag + checksum */
+        uint32_t new_off = (uint32_t)cur;
+        drec[8] = (uint8_t)(new_off >> 24); drec[9] = (uint8_t)(new_off >> 16);
+        drec[10] = (uint8_t)(new_off >> 8); drec[11] = (uint8_t)new_off;
+        memcpy(drec + 12, srec + 12, 4); /* length */
+        if (tlen) memcpy(out.data() + cur, src + toff, tlen);
+        cur += (size_t)(((uint64_t)tlen + 3u) & ~3ull);
+    }
+    return true;
 }
 
 /* Extract raw SFNT bytes from either raw SFNT or an uncompressed EOT wrapper */
@@ -118,10 +161,10 @@ bool extract_sfnt_payload(const std::vector<uint8_t> &raw, const uint8_t **out_p
         if (font_data_size < 12 || font_data_size > raw.size()) return false;
         size_t off = 82;
         auto skip_str = [&]() -> bool {
-            if (off + 2 > raw.size()) return false;
-            uint16_t sz = le16(raw.data() + off);
+            if (off > raw.size() || raw.size() - off < 2) return false;
+            size_t sz = le16(raw.data() + off);
             off += 2;
-            if (off + sz + 2 > raw.size()) return false; /* +2 for Padding */
+            if (raw.size() - off < sz || raw.size() - off - sz < 2) return false; /* +2 for Padding */
             off += sz + 2;
             return true;
         };
@@ -131,12 +174,12 @@ bool extract_sfnt_payload(const std::vector<uint8_t> &raw, const uint8_t **out_p
             if (!skip_str()) return false; /* RootString */
         }
         if (ver == 0x00020002u) {
-            if (off + 12 > raw.size()) return false; /* RootStringCheckSum, EUDCCodePage, SignatureSize */
+            if (off > raw.size() || raw.size() - off < 12) return false;
             off += 12;
-            if (!skip_str()) return false; /* EUDCFlags + EUDCFontSize or Signature */
+            if (!skip_str()) return false;
         }
         /* Fallback: if calculated offset doesn't match eot_size - font_data_size, use tail */
-        if (off + font_data_size > raw.size() || !is_valid_sfnt(raw.data() + off, font_data_size)) {
+        if (off > raw.size() || raw.size() - off < font_data_size || !is_valid_sfnt(raw.data() + off, font_data_size)) {
             if (eot_size >= font_data_size && eot_size <= raw.size() &&
                 is_valid_sfnt(raw.data() + (eot_size - font_data_size), font_data_size)) {
                 off = eot_size - font_data_size;
@@ -229,9 +272,8 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     for (;;) {
         ULONG got = reader(lpvReadStream, chunk, sizeof chunk);
         if (got == 0) break;
-        if (got > sizeof chunk || raw.size() + got > MAX_FONT_BYTES) return T2_E_READFROMSTREAMFAILED;
+        if (got > sizeof chunk || got > MAX_FONT_BYTES - raw.size()) return T2_E_READFROMSTREAMFAILED;
         raw.insert(raw.end(), chunk, chunk + got);
-        if (got < sizeof chunk) break;
     }
     if (raw.size() < 12) return T2_E_NOTATRUETYPEFONT;
 
@@ -316,7 +358,7 @@ static WINAPI LONG tt_TTEmbedFont(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG
     while (off < got) {
         ULONG chunk = (ULONG)((got - off) > 8192 ? 8192 : (got - off));
         ULONG w = writer(lpvWriteStream, buf.data() + off, chunk);
-        if (w == 0) return T2_E_WRITETOSTREAMFAILED;
+        if (w == 0 || w > chunk) return T2_E_WRITETOSTREAMFAILED;
         off += w;
     }
     return T2_E_NONE;
@@ -342,13 +384,22 @@ static CDECL ULONG tt_CreateFontPackage(const unsigned char *src, const ULONG sr
     if (!allocproc_p || !reallocproc_p || !freeproc_p) return FS_ERR_GENERIC;
     if (!is_valid_sfnt(src, src_len)) return FS_ERR_GENERIC;
 
+    const uint8_t *pkg_src = src;
+    size_t pkg_len = src_len;
+    std::vector<uint8_t> extracted;
+    if ((flags & 0x0004u /* TTFCFP_FLAGS_TTC */) && be32(src) == 0x74746366u) {
+        if (!extract_ttc_face(src, src_len, face_index, extracted)) return FS_ERR_GENERIC;
+        pkg_src = extracted.data();
+        pkg_len = extracted.size();
+    }
+
     cfp_alloc_t allocfn = (cfp_alloc_t)allocproc_p;
-    unsigned char *out = (unsigned char *)allocfn(src_len);
+    unsigned char *out = (unsigned char *)allocfn(pkg_len);
     if (!out) return FS_ERR_MEM;
-    memcpy(out, src, src_len);
+    memcpy(out, pkg_src, pkg_len);
     *dest = out;
-    *dest_len = src_len;
-    *written = src_len;
+    *dest_len = (ULONG)pkg_len;
+    *written = (ULONG)pkg_len;
     return 0; /* NO_ERROR */
 }
 
@@ -358,10 +409,14 @@ namespace {
 struct service_status_fc {
     DWORD dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode, dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint;
 };
-WINAPI DWORD fntcache_ctrl_handler(DWORD ctrl, DWORD ev_type, void *ev_data, void *ctx)
+struct fntcache_ctx {
+    std::atomic<HANDLE> hstat { nullptr };
+};
+WINAPI DWORD fntcache_ctrl_handler(DWORD ctrl, DWORD ev_type, void *ev_data, void *ctx_p)
 {
     (void)ev_type; (void)ev_data;
-    HANDLE hstat = (HANDLE)ctx;
+    fntcache_ctx *ctx = (fntcache_ctx *)ctx_p;
+    HANDLE hstat = ctx ? ctx->hstat.load(std::memory_order_acquire) : nullptr;
     UI("advapi32", SetServiceStatus, BOOL (WINAPI *)(HANDLE, service_status_fc *));
     if (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
         if (hstat && SetServiceStatus_) {
@@ -380,8 +435,10 @@ static WINAPI void tt_ServiceMain(DWORD argc, LPWSTR *argv)
     UI("advapi32", RegisterServiceCtrlHandlerExW, HANDLE (WINAPI *)(const WCHAR *, void *, void *));
     UI("advapi32", SetServiceStatus, BOOL (WINAPI *)(HANDLE, service_status_fc *));
     if (!RegisterServiceCtrlHandlerExW_ || !SetServiceStatus_) return;
-    HANDLE hstat = RegisterServiceCtrlHandlerExW_((const WCHAR *)u"FontCache", (void *)fntcache_ctrl_handler, nullptr);
+    static fntcache_ctx *ctx = new fntcache_ctx();
+    HANDLE hstat = RegisterServiceCtrlHandlerExW_((const WCHAR *)u"FontCache", (void *)fntcache_ctrl_handler, ctx);
     if (!hstat) return;
+    ctx->hstat.store(hstat, std::memory_order_release);
     service_status_fc ss = { 0x20, 4 /* SERVICE_RUNNING */, 1 /* SERVICE_ACCEPT_STOP */, 0, 0, 0, 0 };
     SetServiceStatus_(hstat, &ss);
 }
