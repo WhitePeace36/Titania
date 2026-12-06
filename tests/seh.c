@@ -1439,6 +1439,282 @@ static int growable_and_chain_unwind_tests(void)
     VirtualFree(img, 0, MEM_RELEASE);
     return ok;
 }
+
+/* Topic 364 (H4, H5, H6): x64 tt_restore_context_asm EFlags + GPRs, Dr0-Dr7 capture on
+ * hardware faults / RaiseException / RtlRaiseException, CONTEXT_AMD64 mask on Dr* restore,
+ * and tt_context_to_ucontext EFlags sanitization + CONTEXT_CONTROL preserving Rbp. */
+volatile DWORD64 h4_saved_rflags;
+volatile DWORD64 h4_saved_regs[16];
+static jmp_buf h4_jb;
+void __attribute__((noinline, used)) h4_leave(void) { longjmp(h4_jb, 1); }
+extern void h4_landing(void);
+__asm__(
+    ".text\n"
+    ".globl h4_landing\n"
+    "h4_landing:\n"
+    "  pushq %rax\n"
+    "  pushfq\n"
+    "  cld\n"
+    "  popq %rax\n"
+    "  movq %rax, h4_saved_rflags(%rip)\n"
+    "  popq %rax\n"
+    "  movq %rax, h4_saved_regs+0(%rip)\n"
+    "  movq %rcx, h4_saved_regs+8(%rip)\n"
+    "  movq %rdx, h4_saved_regs+16(%rip)\n"
+    "  movq %rbx, h4_saved_regs+24(%rip)\n"
+    "  movq %rsp, h4_saved_regs+32(%rip)\n"
+    "  movq %rbp, h4_saved_regs+40(%rip)\n"
+    "  movq %rsi, h4_saved_regs+48(%rip)\n"
+    "  movq %rdi, h4_saved_regs+56(%rip)\n"
+    "  movq %r8,  h4_saved_regs+64(%rip)\n"
+    "  movq %r9,  h4_saved_regs+72(%rip)\n"
+    "  movq %r10, h4_saved_regs+80(%rip)\n"
+    "  movq %r11, h4_saved_regs+88(%rip)\n"
+    "  movq %r12, h4_saved_regs+96(%rip)\n"
+    "  movq %r13, h4_saved_regs+104(%rip)\n"
+    "  movq %r14, h4_saved_regs+112(%rip)\n"
+    "  movq %r15, h4_saved_regs+120(%rip)\n"
+    "  andq $-16, %rsp\n"
+    "  subq $32, %rsp\n"
+    "  call h4_leave\n"
+);
+
+static volatile int h5_var0, h5_var1, h5_var2;
+static volatile DWORD h5_seen_flags;
+static volatile DWORD64 h5_seen_dr0, h5_seen_dr1, h5_seen_dr7;
+static volatile int h5_mode;
+static BYTE *h5_ro_page;
+static LONG WINAPI h5_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (h5_mode == 1 && code == EXCEPTION_ACCESS_VIOLATION) {
+        h5_seen_flags = ep->ContextRecord->ContextFlags;
+        h5_seen_dr0 = ep->ContextRecord->Dr0;
+        h5_seen_dr1 = ep->ContextRecord->Dr1;
+        h5_seen_dr7 = ep->ContextRecord->Dr7;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (h5_mode == 2 && (code == 0xE0003645u || code == 0xE0003646u)) {
+        h5_seen_flags = ep->ContextRecord->ContextFlags;
+        h5_seen_dr0 = ep->ContextRecord->Dr0;
+        h5_seen_dr1 = ep->ContextRecord->Dr1;
+        h5_seen_dr7 = ep->ContextRecord->Dr7;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (h5_mode == 3 && code == EXCEPTION_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->ExceptionInformation[1] == (ULONG_PTR)h5_ro_page) {
+        DWORD oldp = 0;
+        VirtualProtect(h5_ro_page, 4096, PAGE_READWRITE, &oldp);
+        h5_seen_flags = ep->ContextRecord->ContextFlags;
+        h5_seen_dr0 = ep->ContextRecord->Dr0;
+        h5_seen_dr1 = ep->ContextRecord->Dr1;
+        h5_seen_dr7 = ep->ContextRecord->Dr7;
+        /* Update ONLY Dr1; Dr0 must be preserved on EXCEPTION_CONTINUE_EXECUTION */
+        ep->ContextRecord->Dr1 = (DWORD64)(ULONG_PTR)&h5_var2;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct h6_spin_state {
+    volatile LONG ready;
+    volatile LONG stop;
+    volatile DWORD64 final_rbp;
+    volatile DWORD64 final_rflags;
+};
+static DWORD WINAPI h6_spin_thread(LPVOID arg)
+{
+    struct h6_spin_state *st = (struct h6_spin_state *)arg;
+    DWORD64 out_rbp = 0, out_efl = 0;
+    __asm__ volatile(
+        "pushq %%rbp\n"
+        "movabsq $0x1122334455667788, %%rbp\n"
+        "movl $1, %[ready]\n"
+        "1:\n"
+        "pause\n"
+        "cmpl $0, %[stop]\n"
+        "je 1b\n"
+        "pushfq\n"
+        "popq %[efl]\n"
+        "movq %%rbp, %[rbp]\n"
+        "popq %%rbp\n"
+        : [rbp] "=&r"(out_rbp), [efl] "=&r"(out_efl), [ready] "+m"(st->ready)
+        : [stop] "m"(st->stop)
+        : "cc", "memory"
+    );
+    st->final_rbp = out_rbp;
+    st->final_rflags = out_efl;
+    return 0;
+}
+
+static int seh_context_parity_364(void)
+{
+    int ok = 1;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *pNtContinue)(CONTEXT *, BOOLEAN) = (void *)GetProcAddress(nt, "NtContinue");
+    void (WINAPI *pRtlRaiseException)(EXCEPTION_RECORD *) = (void *)GetProcAddress(nt, "RtlRaiseException");
+    if (!pNtContinue || !pRtlRaiseException) { printf("364: missing NtContinue/RtlRaiseException\n"); return 0; }
+
+    /* H4: NtContinue via tt_restore_context_asm (TF=0, RF=0) restores sanitized EFlags and all 16 GPRs */
+    {
+        static DWORD64 land_stack[128] __attribute__((aligned(16)));
+        DWORD64 target_rsp = (DWORD64)(ULONG_PTR)&land_stack[96];
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        RtlCaptureContext(&c);
+        c.ContextFlags = CONTEXT_FULL;
+        c.Rip = (DWORD64)(ULONG_PTR)h4_landing;
+        c.Rsp = target_rsp;
+        /* CF|PF|AF|ZF|SF|DF|OF = 0xcd5, plus bogus IOPL(0x3000) & NT(0x4000) which must be stripped */
+        c.EFlags = 0x00007CD5u;
+        c.Rax = 0x1010101010101001ULL; c.Rcx = 0x2020202020202002ULL;
+        c.Rdx = 0x3030303030303003ULL; c.Rbx = 0x4040404040404004ULL;
+        c.Rbp = 0x5050505050505005ULL; c.Rsi = 0x6060606060606006ULL;
+        c.Rdi = 0x7070707070707007ULL; c.R8  = 0x8080808080808008ULL;
+        c.R9  = 0x9090909090909009ULL; c.R10 = 0xA0A0A0A0A0A0A00AULL;
+        c.R11 = 0xB0B0B0B0B0B0B00BULL; c.R12 = 0xC0C0C0C0C0C0C00CULL;
+        c.R13 = 0xD0D0D0D0D0D0D00DULL; c.R14 = 0xE0E0E0E0E0E0E00EULL;
+        c.R15 = 0xF0F0F0F0F0F0F00FULL;
+        if (!setjmp(h4_jb)) pNtContinue(&c, FALSE);
+        DWORD64 want_efl = (0x00007CD5u & 0x250fd5u) | 0x202u;
+        if ((h4_saved_rflags & 0x257fd7u) != want_efl) {
+            printf("H4 FAIL: rflags=%#llx want=%#llx\n", (unsigned long long)h4_saved_rflags, (unsigned long long)want_efl);
+            ok = 0;
+        }
+        const DWORD64 want_regs[16] = {
+            c.Rax, c.Rcx, c.Rdx, c.Rbx, target_rsp, c.Rbp, c.Rsi, c.Rdi,
+            c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15
+        };
+        for (int i = 0; i < 16; i++) {
+            if (h4_saved_regs[i] != want_regs[i]) {
+                printf("H4 FAIL: reg[%d]=%#llx want=%#llx\n", i, (unsigned long long)h4_saved_regs[i], (unsigned long long)want_regs[i]);
+                ok = 0;
+            }
+        }
+    }
+
+    /* H5: ucontext_to_context, RaiseException, RtlRaiseException populate Dr0-Dr7 & CONTEXT_DEBUG_REGISTERS */
+    {
+        CONTEXT dr;
+        memset(&dr, 0, sizeof dr);
+        dr.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        dr.Dr0 = (DWORD64)(ULONG_PTR)&h5_var0;
+        dr.Dr1 = (DWORD64)(ULONG_PTR)&h5_var1;
+        dr.Dr7 = 0x5; /* L0 | L1 (execute bps on data vars: never fire) */
+        if (!SetThreadContext(GetCurrentThread(), &dr)) { printf("H5 FAIL: SetThreadContext DR\n"); ok = 0; }
+
+        void *vh = AddVectoredExceptionHandler(1, h5_veh);
+        /* (a) Hardware AV */
+        h5_seen_flags = 0; h5_seen_dr0 = h5_seen_dr1 = h5_seen_dr7 = 0; h5_mode = 1;
+        __try { poke((volatile int *)0x10, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { }
+        if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
+            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || h5_seen_dr7 != 0x5) {
+            printf("H5(a) AV FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
+                   h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);
+            ok = 0;
+        }
+        /* (b) RaiseException */
+        h5_seen_flags = 0; h5_seen_dr0 = h5_seen_dr1 = h5_seen_dr7 = 0; h5_mode = 2;
+        __try { RaiseException(0xE0003645u, 0, 0, NULL); } __except (EXCEPTION_EXECUTE_HANDLER) { }
+        if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
+            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || h5_seen_dr7 != 0x5) {
+            printf("H5(b) RaiseException FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
+                   h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);
+            ok = 0;
+        }
+        /* (c) RtlRaiseException */
+        h5_seen_flags = 0; h5_seen_dr0 = h5_seen_dr1 = h5_seen_dr7 = 0; h5_mode = 2;
+        EXCEPTION_RECORD rrec;
+        memset(&rrec, 0, sizeof rrec);
+        rrec.ExceptionCode = 0xE0003646u;
+        __try { pRtlRaiseException(&rrec); } __except (EXCEPTION_EXECUTE_HANDLER) { }
+        if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
+            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || h5_seen_dr7 != 0x5) {
+            printf("H5(c) RtlRaiseException FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
+                   h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);
+            ok = 0;
+        }
+        /* (d) VEH updates Dr1 on AV and continues: Dr0 preserved and Dr1 updated */
+        h5_ro_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        h5_mode = 3;
+        *(volatile BYTE *)h5_ro_page = 0x5A;
+        CONTEXT got;
+        memset(&got, 0, sizeof got);
+        got.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (!GetThreadContext(GetCurrentThread(), &got) ||
+            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x5) {
+            printf("H5(d) continue FAIL: dr0=%#llx dr1=%#llx dr7=%#llx\n",
+                   (unsigned long long)got.Dr0, (unsigned long long)got.Dr1, (unsigned long long)got.Dr7);
+            ok = 0;
+        }
+        VirtualFree(h5_ro_page, 0, MEM_RELEASE);
+        h5_mode = 0;
+        RemoveVectoredExceptionHandler(vh);
+
+        /* H6(a): NtContinue with ContextFlags missing CONTEXT_AMD64 (0x10 or CONTEXT_i386|0x10) must NOT restore Dr* */
+        static DWORD64 dr_stack[128] __attribute__((aligned(16)));
+        CONTEXT bad;
+        memset(&bad, 0, sizeof bad);
+        RtlCaptureContext(&bad);
+        bad.ContextFlags = 0x00010010u; /* CONTEXT_i386 | 0x10, missing CONTEXT_AMD64 */
+        bad.Rip = (DWORD64)(ULONG_PTR)h4_landing;
+        bad.Rsp = (DWORD64)(ULONG_PTR)&dr_stack[96];
+        bad.Dr0 = 0xDEADULL; bad.Dr1 = 0xBEEFULL; bad.Dr7 = 0;
+        if (!setjmp(h4_jb)) pNtContinue(&bad, FALSE);
+        memset(&got, 0, sizeof got);
+        got.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (!GetThreadContext(GetCurrentThread(), &got) ||
+            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x5) {
+            printf("H6(a) DR mask FAIL: dr0=%#llx dr1=%#llx dr7=%#llx\n",
+                   (unsigned long long)got.Dr0, (unsigned long long)got.Dr1, (unsigned long long)got.Dr7);
+            ok = 0;
+        }
+
+        /* Clear debug registers */
+        memset(&dr, 0, sizeof dr);
+        dr.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        SetThreadContext(GetCurrentThread(), &dr);
+    }
+
+    /* H6(b): SetThreadContext(CONTEXT_CONTROL) on suspended x64 thread must NOT clobber Rbp and must sanitize EFlags */
+    {
+        struct h6_spin_state st = { 0, 0, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, h6_spin_thread, &st, 0, NULL);
+        if (!th) { printf("H6(b) FAIL: CreateThread\n"); ok = 0; }
+        else {
+            while (!st.ready) Sleep(1);
+            Sleep(5);
+            if (SuspendThread(th) == (DWORD)-1) { printf("H6(b) FAIL: SuspendThread\n"); ok = 0; }
+            else {
+                CONTEXT sc;
+                memset(&sc, 0, sizeof sc);
+                sc.ContextFlags = CONTEXT_FULL;
+                if (!GetThreadContext(th, &sc)) { printf("H6(b) FAIL: GetThreadContext\n"); ok = 0; }
+                else {
+                    CONTEXT mod = sc;
+                    mod.ContextFlags = CONTEXT_CONTROL;
+                    mod.Rbp = 0xDEADBEEFCAFEBABEULL;
+                    mod.EFlags |= 0x7000u; /* bogus IOPL=3, NT=1 */
+                    if (!SetThreadContext(th, &mod)) { printf("H6(b) FAIL: SetThreadContext\n"); ok = 0; }
+                }
+                ResumeThread(th);
+            }
+            InterlockedExchange(&st.stop, 1);
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+            if (st.final_rbp != 0x1122334455667788ULL) {
+                printf("H6(b) FAIL: CONTEXT_CONTROL clobbered Rbp=%#llx\n", (unsigned long long)st.final_rbp);
+                ok = 0;
+            }
+            if ((st.final_rflags & 0x7000u) != 0 || (st.final_rflags & 0x202u) != 0x202u) {
+                printf("H6(b) FAIL: unsanitized rflags=%#llx\n", (unsigned long long)st.final_rflags);
+                ok = 0;
+            }
+        }
+    }
+    printf("seh_context_parity_364: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -1491,6 +1767,7 @@ int main(int argc, char **argv) {
     if (!resume_in_unwind()) ok = 0;
     if (!misaligned_context_calls()) ok = 0;
     if (!md5_seh_tests()) ok = 0;
+    if (!seh_context_parity_364()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;

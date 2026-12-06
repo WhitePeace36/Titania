@@ -5971,6 +5971,158 @@ static void test_wave_b1_core(void)
     }
 }
 
+static void test_context_and_ordinals_364(void)
+{
+    /* Topic 364 M2: CopyContext CONTEXT_ARCH + src intersection, GetXStateFeaturesMask per-arch,
+     * and self-thread DR-only SetThreadContext CONTEXT_ARCH validation. */
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    BOOL (WINAPI *pCopyContext)(CONTEXT *, DWORD, const CONTEXT *) = (void *)GetProcAddress(k32, "CopyContext");
+    BOOL (WINAPI *pGetXStateFeaturesMask)(CONTEXT *, DWORD64 *) = (void *)GetProcAddress(k32, "GetXStateFeaturesMask");
+    CHECK(pCopyContext != NULL && pGetXStateFeaturesMask != NULL);
+    if (pCopyContext && pGetXStateFeaturesMask) {
+#ifdef _WIN64
+        const DWORD ARCH = CONTEXT_AMD64;
+        const DWORD OTHER_ARCH = 0x00010000u;
+#else
+        const DWORD ARCH = CONTEXT_i386;
+        const DWORD OTHER_ARCH = 0x00100000u;
+#endif
+        CONTEXT s, d;
+        memset(&s, 0, sizeof s);
+        memset(&d, 0, sizeof d);
+        s.ContextFlags = CONTEXT_INTEGER;
+#ifdef _WIN64
+        s.Rax = 0x1122334455667788ULL; s.Rip = 0x9999999999999999ULL;
+        d.Rax = 0xAAAAAAAAAAAAAAAAULL; d.Rip = 0x5555555555555555ULL;
+#else
+        s.Eax = 0x11223344u; s.Eip = 0x99999999u;
+        d.Eax = 0xAAAAAAAAu; d.Eip = 0x55555555u;
+#endif
+        /* Reject missing/wrong CONTEXT_ARCH in flags */
+        SetLastError(0);
+        CHECK(!pCopyContext(&d, 0x2u, &s) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!pCopyContext(&d, OTHER_ARCH | 0x2u, &s) && GetLastError() == ERROR_INVALID_PARAMETER);
+#ifdef _WIN64
+        CHECK(d.Rax == 0xAAAAAAAAAAAAAAAAULL && d.Rip == 0x5555555555555555ULL);
+#else
+        CHECK(d.Eax == 0xAAAAAAAAu && d.Eip == 0x55555555u);
+#endif
+        /* Reject missing/wrong CONTEXT_ARCH in s->ContextFlags */
+        CONTEXT bads = s;
+        bads.ContextFlags = 0x2u;
+        SetLastError(0);
+        CHECK(!pCopyContext(&d, CONTEXT_INTEGER, &bads) && GetLastError() == ERROR_INVALID_PARAMETER);
+        bads.ContextFlags = OTHER_ARCH | 0x2u;
+        SetLastError(0);
+        CHECK(!pCopyContext(&d, CONTEXT_INTEGER, &bads) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Intersect requested flags with s->ContextFlags: CONTROL absent in s must NOT overwrite d.Rip/Eip */
+        d.ContextFlags = CONTEXT_CONTROL;
+        CHECK(pCopyContext(&d, CONTEXT_CONTROL | CONTEXT_INTEGER, &s));
+#ifdef _WIN64
+        CHECK(d.Rax == 0x1122334455667788ULL && d.Rip == 0x5555555555555555ULL);
+#else
+        CHECK(d.Eax == 0x11223344u && d.Eip == 0x55555555u);
+#endif
+        CHECK((d.ContextFlags & (CONTEXT_CONTROL | CONTEXT_INTEGER)) == (CONTEXT_CONTROL | CONTEXT_INTEGER));
+
+        /* GetXStateFeaturesMask: arch validation + per-arch FP/EXTENDED bits */
+        DWORD64 mask = 0xdeadbeefULL;
+        CONTEXT xc;
+        memset(&xc, 0, sizeof xc);
+        xc.ContextFlags = 0x8u; /* missing ARCH */
+        SetLastError(0);
+        CHECK(!pGetXStateFeaturesMask(&xc, &mask) && GetLastError() == ERROR_INVALID_PARAMETER);
+        xc.ContextFlags = OTHER_ARCH | 0x8u;
+        SetLastError(0);
+        CHECK(!pGetXStateFeaturesMask(&xc, &mask) && GetLastError() == ERROR_INVALID_PARAMETER);
+        xc.ContextFlags = CONTEXT_INTEGER;
+        CHECK(pGetXStateFeaturesMask(&xc, &mask) && mask == 0);
+        xc.ContextFlags = CONTEXT_FLOATING_POINT;
+#ifdef _WIN64
+        CHECK(pGetXStateFeaturesMask(&xc, &mask) && mask == 3);
+#else
+        CHECK(pGetXStateFeaturesMask(&xc, &mask) && mask == 1);
+        xc.ContextFlags = CONTEXT_EXTENDED_REGISTERS;
+        CHECK(pGetXStateFeaturesMask(&xc, &mask) && mask == 3);
+        xc.ContextFlags = CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
+        CHECK(pGetXStateFeaturesMask(&xc, &mask) && mask == 3);
+#endif
+
+        /* Self-thread SetThreadContext DR-only: require exact CONTEXT_ARCH | 0x10 */
+        static volatile int dr_target;
+        HANDLE self_real = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, GetCurrentThreadId());
+        CHECK(self_real != NULL);
+        CONTEXT dr;
+        memset(&dr, 0, sizeof dr);
+        dr.Dr0 = (ULONG_PTR)&dr_target;
+        dr.Dr7 = 0x1;
+        dr.ContextFlags = 0x10u; /* missing CONTEXT_ARCH */
+        CHECK(!SetThreadContext(GetCurrentThread(), &dr));
+        if (self_real) CHECK(!SetThreadContext(self_real, &dr));
+        dr.ContextFlags = OTHER_ARCH | 0x10u;
+        CHECK(!SetThreadContext(GetCurrentThread(), &dr));
+        if (self_real) CHECK(!SetThreadContext(self_real, &dr));
+        dr.ContextFlags = ARCH | 0x10u;
+        CHECK(SetThreadContext(GetCurrentThread(), &dr));
+        CONTEXT got;
+        memset(&got, 0, sizeof got);
+        got.ContextFlags = ARCH | 0x10u;
+        CHECK(GetThreadContext(GetCurrentThread(), &got) && got.Dr0 == (ULONG_PTR)&dr_target && got.Dr7 == 0x1);
+        memset(&dr, 0, sizeof dr);
+        dr.ContextFlags = ARCH | 0x10u;
+        if (self_real) {
+            CHECK(SetThreadContext(self_real, &dr));
+            CloseHandle(self_real);
+        } else {
+            CHECK(SetThreadContext(GetCurrentThread(), &dr));
+        }
+    }
+
+    /* Topic 364 M3: per-DLL ordinals for shfolder, dinput, dinput8, winmm */
+    {
+        HMODULE shf = LoadLibraryA("shfolder.dll");
+        CHECK(shf != NULL);
+        if (shf) {
+            FARPROC o1 = GetProcAddress(shf, MAKEINTRESOURCEA(1)), n1 = GetProcAddress(shf, "SHGetFolderPathA");
+            FARPROC o2 = GetProcAddress(shf, MAKEINTRESOURCEA(2)), n2 = GetProcAddress(shf, "SHGetFolderPathW");
+            CHECK(o1 && o1 == n1);
+            CHECK(o2 && o2 == n2);
+            FreeLibrary(shf);
+        }
+        HMODULE di = LoadLibraryA("dinput.dll");
+        CHECK(di != NULL);
+        if (di) {
+            static const char *const di_names[8] = { NULL, "DirectInputCreateA", "DirectInputCreateEx", "DirectInputCreateW",
+                                                     "DllCanUnloadNow", "DllGetClassObject", "DllRegisterServer", "DllUnregisterServer" };
+            for (int o = 1; o <= 7; o++) {
+                FARPROC byo = GetProcAddress(di, MAKEINTRESOURCEA(o)), byn = GetProcAddress(di, di_names[o]);
+                CHECK(byo && byo == byn);
+            }
+            FreeLibrary(di);
+        }
+        HMODULE di8 = LoadLibraryA("dinput8.dll");
+        CHECK(di8 != NULL);
+        if (di8) {
+            static const char *const di8_names[7] = { NULL, "DirectInput8Create", "DllCanUnloadNow", "DllGetClassObject",
+                                                      "DllRegisterServer", "DllUnregisterServer", "GetdfDIJoystick" };
+            for (int o = 1; o <= 6; o++) {
+                FARPROC byo = GetProcAddress(di8, MAKEINTRESOURCEA(o)), byn = GetProcAddress(di8, di8_names[o]);
+                CHECK(byo && byo == byn);
+            }
+            FreeLibrary(di8);
+        }
+        HMODULE wm = LoadLibraryA("winmm.dll");
+        CHECK(wm != NULL);
+        if (wm) {
+            FARPROC o2 = GetProcAddress(wm, MAKEINTRESOURCEA(2)), n2 = GetProcAddress(wm, "PlaySoundA");
+            CHECK(o2 && o2 == n2);
+            FreeLibrary(wm);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); test_gap_pss(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
@@ -6762,6 +6914,7 @@ int main(int argc, char **argv)
     test_set_env_strings();
     test_toolhelp_heap_and_k32();
     test_wave_b1_core();
+    test_context_and_ordinals_364();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

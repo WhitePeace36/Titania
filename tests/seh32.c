@@ -1128,6 +1128,28 @@ static void topic345_tests(void)
     }
 }
 
+static volatile LONG h6_32_ready, h6_32_stop;
+static volatile DWORD h6_32_eflags;
+static DWORD WINAPI h6_32_spin_thread(LPVOID arg)
+{
+    (void)arg;
+    DWORD efl = 0;
+    __asm__ volatile(
+        "movl $1, %[ready]\n"
+        "1:\n"
+        "pause\n"
+        "cmpl $0, %[stop]\n"
+        "je 1b\n"
+        "pushfl\n"
+        "popl %[efl]\n"
+        : [efl] "=&r"(efl), [ready] "+m"(h6_32_ready)
+        : [stop] "m"(h6_32_stop)
+        : "cc", "memory"
+    );
+    h6_32_eflags = efl;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
@@ -1299,6 +1321,30 @@ int main(int argc, char **argv)
         }
         InterlockedExchange(&veh32_churn_stop, 1);
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    }
+
+    /* Topic 364 H6: i386 tt_context_to_ucontext sanitizes EFlags on SetThreadContext(CONTEXT_CONTROL) */
+    {
+        h6_32_ready = h6_32_stop = 0;
+        h6_32_eflags = 0;
+        HANDLE th = CreateThread(NULL, 0, h6_32_spin_thread, NULL, 0, NULL);
+        CHECK(th != NULL);
+        if (th) {
+            while (!h6_32_ready) Sleep(1);
+            Sleep(5);
+            CHECK(SuspendThread(th) != (DWORD)-1);
+            CONTEXT sc;
+            memset(&sc, 0, sizeof sc);
+            sc.ContextFlags = CONTEXT_CONTROL;
+            CHECK(GetThreadContext(th, &sc));
+            sc.EFlags |= 0x7000u; /* bogus IOPL=3, NT=1 */
+            CHECK(SetThreadContext(th, &sc));
+            CHECK(ResumeThread(th) != (DWORD)-1);
+            InterlockedExchange(&h6_32_stop, 1);
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+            CloseHandle(th);
+            CHECK((h6_32_eflags & 0x7000u) == 0 && (h6_32_eflags & 0x202u) == 0x202u);
+        }
     }
 
     VirtualFree(code_mem, 0, MEM_RELEASE);

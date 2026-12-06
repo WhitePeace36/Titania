@@ -192,7 +192,39 @@ int main(int argc, char **argv) {
         CHECK(!GetProcAddress(xi, MAKEINTRESOURCEA(6)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_4 has no #6 (%lu)", GetLastError());
         CHECK(GetProcAddress(xi, MAKEINTRESOURCEA(10)) == GetProcAddress(xi, "XInputGetAudioDeviceIds") && GetProcAddress(xi, MAKEINTRESOURCEA(10)),
               "xinput1_4 #10 XInputGetAudioDeviceIds");
-        printf("ok: xinput1_3 / xinput1_4 ordinals\n");
+        /* Topic 364 M3: xinput1_1, xinput1_2 (#2-#6), and xinput9_1_0 (#2-#5 where #5 is XInputGetDSoundAudioDeviceGuids!) */
+        static const char *const dlls12[2] = { "xinput1_1.dll", "xinput1_2.dll" };
+        for (int d = 0; d < 2; d++) {
+            HMODULE xm = LoadLibraryA(dlls12[d]);
+            CHECK(xm != NULL, "LoadLibrary %s", dlls12[d]);
+            for (int o = 2; xm && o <= 6; o++) {
+                FARPROC byord = GetProcAddress(xm, MAKEINTRESOURCEA(o)), byname = GetProcAddress(xm, names[o]);
+                CHECK(byord && byord == byname, "%s #%d is %s", dlls12[d], o, names[o]);
+            }
+            if (xm) {
+                CHECK(!GetProcAddress(xm, MAKEINTRESOURCEA(7)), "%s has no #7", dlls12[d]);
+                CHECK(!GetProcAddress(xm, MAKEINTRESOURCEA(8)), "%s has no #8", dlls12[d]);
+                FreeLibrary(xm);
+            }
+        }
+        {
+            HMODULE x9 = LoadLibraryA("xinput9_1_0.dll");
+            CHECK(x9 != NULL, "LoadLibrary xinput9_1_0");
+            if (x9) {
+                static const char *const names9[6] = { NULL, NULL, "XInputGetState", "XInputSetState",
+                                                       "XInputGetCapabilities", "XInputGetDSoundAudioDeviceGuids" };
+                for (int o = 2; o <= 5; o++) {
+                    FARPROC byord = GetProcAddress(x9, MAKEINTRESOURCEA(o)), byname = GetProcAddress(x9, names9[o]);
+                    CHECK(byord && byord == byname, "xinput9_1_0 #%d is %s", o, names9[o]);
+                }
+                CHECK(GetProcAddress(x9, MAKEINTRESOURCEA(5)) != GetProcAddress(x9, "XInputEnable"),
+                      "xinput9_1_0 #5 is NOT XInputEnable");
+                CHECK(!GetProcAddress(x9, MAKEINTRESOURCEA(6)), "xinput9_1_0 has no #6");
+                CHECK(!GetProcAddress(x9, MAKEINTRESOURCEA(7)), "xinput9_1_0 has no #7");
+                FreeLibrary(x9);
+            }
+        }
+        printf("ok: xinput1_1 / xinput1_2 / xinput1_3 / xinput1_4 / xinput9_1_0 ordinals\n");
     }
     WNDCLASSW wc = { 0, devproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xidev" };
     RegisterClassW(&wc);
