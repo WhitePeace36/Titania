@@ -37,7 +37,25 @@ TT_GUID(IID_TtSequencerSegmentOffset, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x
 TT_GUID(TT_TOPONODE_ACTIVATE, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x10);
 
 constexpr HRESULT MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED = (HRESULT)0xC00D5219, MF_E_THINNING_UNSUPPORTED = (HRESULT)0xC00D36D1, MF_E_REVERSE_UNSUPPORTED = (HRESULT)0xC00D36D2,
-    MF_E_END_OF_STREAM_ = (HRESULT)0xC00D3E84, E_ABORT_ = (HRESULT)0x80004004;
+    MF_E_END_OF_STREAM_ = (HRESULT)0xC00D3E84, MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID = (HRESULT)0xC00D61AC, E_ABORT_ = (HRESULT)0x80004004;
+
+TT_GUID(IID_IMFSequencerSource, 0x197cd219, 0x19cb, 0x4de1, 0xa6, 0x4c, 0xac, 0xf2, 0xed, 0xcb, 0xe5, 0x9e);
+TT_GUID(IID_INamedPropertyStore_mf, 0x71604B0F, 0x97B0, 0x4764, 0x85, 0x77, 0x2F, 0x13, 0xE9, 0x8A, 0x14, 0x22);
+
+struct IMFSequencerSource_ : tt::IUnknown {
+    virtual HRESULT WINAPI AppendTopology(IMFTopology_ *pTopology, DWORD dwFlags, DWORD *pdwId) = 0;
+    virtual HRESULT WINAPI DeleteTopology(DWORD dwId) = 0;
+    virtual HRESULT WINAPI GetPresentationContext(IMFPresentationDescriptor_ *pPD, DWORD *pId, IMFTopology_ **ppTopology) = 0;
+    virtual HRESULT WINAPI UpdateTopology(DWORD dwId, IMFTopology_ *pTopology) = 0;
+    virtual HRESULT WINAPI UpdateTopologyFlags(DWORD dwId, DWORD dwFlags) = 0;
+};
+
+struct INamedPropertyStore_mf : tt::IUnknown {
+    virtual HRESULT WINAPI GetNamedValue(const WCHAR *pszName, PROPVARIANT *ppropvar) = 0;
+    virtual HRESULT WINAPI SetNamedValue(const WCHAR *pszName, const PROPVARIANT *propvar) = 0;
+    virtual HRESULT WINAPI GetNameCount(DWORD *pdwCount) = 0;
+    virtual HRESULT WINAPI GetNameAt(DWORD iProp, WCHAR **pbstrName) = 0;
+};
 
 static LONGLONG system_time(void) { return (LONGLONG)tt_qpc_100ns(); }   /* MFGetSystemTime is QueryPerformanceCounter in 100 ns: it counts host suspend (bug: CLOCK_MONOTONIC) */
 static WINAPI LONGLONG tt_MFGetSystemTime(void) { return system_time(); }
@@ -2803,11 +2821,454 @@ fail:
     return hr;
 }
 
+/* ================================================================== sequencer source & named property store */
+
+namespace {
+enum : DWORD { SEQUENCER_TOPOLOGY_FLAG_LAST = 0x1, MESequencerSourceTopologyUpdated_ = 222 };
+
+class SequencerSource;
+class SequencerSourceIface final : public IMFSequencerSource_ {
+    SequencerSource *owner_;
+public:
+    explicit SequencerSourceIface(SequencerSource *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI AppendTopology(IMFTopology_ *pTopology, DWORD dwFlags, DWORD *pdwId) override;
+    HRESULT WINAPI DeleteTopology(DWORD dwId) override;
+    HRESULT WINAPI GetPresentationContext(IMFPresentationDescriptor_ *pPD, DWORD *pId, IMFTopology_ **ppTopology) override;
+    HRESULT WINAPI UpdateTopology(DWORD dwId, IMFTopology_ *pTopology) override;
+    HRESULT WINAPI UpdateTopologyFlags(DWORD dwId, DWORD dwFlags) override;
+};
+
+IMFPresentationDescriptor_ *extract_topology_pd(IMFTopology_ *topo, DWORD id)
+{
+    if (!topo) return nullptr;
+    WORD count = 0;
+    if (topo->GetNodeCount(&count) < 0) return nullptr;
+    for (WORD i = 0; i < count; i++) {
+        IMFTopologyNode_ *node = nullptr;
+        if (topo->GetNode(i, &node) < 0 || !node) continue;
+        DWORD nt = 0;
+        node->GetNodeType(&nt);
+        if (nt == MF_TOPOLOGY_SOURCESTREAM_NODE) {
+            IMFPresentationDescriptor_ *src_pd = nullptr;
+            if (node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&src_pd) >= 0 && src_pd) {
+                IMFPresentationDescriptor_ *cloned = nullptr;
+                HRESULT hr = src_pd->Clone(&cloned);
+                src_pd->Release();
+                node->Release();
+                if (hr >= 0 && cloned) {
+                    cloned->SetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, id);
+                    return cloned;
+                }
+                return nullptr;
+            }
+        }
+        node->Release();
+    }
+    return nullptr;
+}
+
+bool topology_has_pd(IMFTopology_ *topo, IMFPresentationDescriptor_ *target)
+{
+    if (!topo || !target) return false;
+    WORD count = 0;
+    if (topo->GetNodeCount(&count) < 0) return false;
+    for (WORD i = 0; i < count; i++) {
+        IMFTopologyNode_ *node = nullptr;
+        if (topo->GetNode(i, &node) < 0 || !node) continue;
+        IMFPresentationDescriptor_ *src_pd = nullptr;
+        bool match = false;
+        if (node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&src_pd) >= 0 && src_pd) {
+            match = (src_pd == target);
+            src_pd->Release();
+        }
+        node->Release();
+        if (match) return true;
+    }
+    return false;
+}
+
+class EmptyPresentationDescriptor final : public Attributes<EmptyPresentationDescriptor, IMFPresentationDescriptor_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFPresentationDescriptor });
+    }
+    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetStreamDescriptorByIndex(DWORD, BOOL *sel, IMFStreamDescriptor_ **out) override
+    {
+        if (sel) *sel = FALSE;
+        if (out) *out = nullptr;
+        return MF_E_INVALIDINDEX;
+    }
+    HRESULT WINAPI SelectStream(DWORD) override { return MF_E_INVALIDINDEX; }
+    HRESULT WINAPI DeselectStream(DWORD) override { return MF_E_INVALIDINDEX; }
+    HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
+    {
+        if (!out) return E_POINTER;
+        EmptyPresentationDescriptor *c = new EmptyPresentationDescriptor;
+        CopyAllItems(c);
+        *out = c;
+        return S_OK;
+    }
+};
+
+class SequencerSource final : public EventGen<SequencerSource, IMFMediaSource_> {
+public:
+    struct Segment {
+        DWORD id;
+        IMFTopology_ *topo;
+        DWORD flags;
+        IMFPresentationDescriptor_ *pd;
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    SequencerSourceIface seq_iface_{ this };
+    std::vector<Segment> segments_;
+    DWORD next_id_ = 1;
+    bool shutdown_ = false;
+    bool started_ = false;
+    bool paused_ = false;
+
+    ~SequencerSource()
+    {
+        for (auto &seg : segments_) {
+            if (seg.topo) seg.topo->Release();
+            if (seg.pd) seg.pd->Release();
+        }
+        segments_.clear();
+        pthread_mutex_destroy(&lock_);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (guid_eq(iid, IID_IMFSequencerSource)) {
+            *out = static_cast<IMFSequencerSource_ *>(&seq_iface_);
+            AddRef();
+            return S_OK;
+        }
+        return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource });
+    }
+
+    /* ---- IMFMediaSource ---- */
+    HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        *caps = 0x2 /* MFMEDIASOURCE_CAN_SEEK */ | 0x4 /* MFMEDIASOURCE_CAN_PAUSE */ |
+                0x10 /* MFMEDIASOURCE_HAS_MULTIPLE_PRESENTATIONS */ | 0x20 /* CAN_SKIPFORWARD */ | 0x40 /* CAN_SKIPBACKWARD */;
+        return S_OK;
+    }
+    HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (segments_.empty()) return MF_E_NOT_INITIALIZED;
+        Segment &seg = segments_[0];
+        HRESULT hr = S_OK;
+        if (seg.pd) {
+            hr = seg.pd->Clone(out);
+        } else {
+            *out = new EmptyPresentationDescriptor;
+        }
+        if (hr >= 0 && *out) (*out)->SetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, seg.id);
+        return hr;
+    }
+    HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!pd || !pos) return E_INVALIDARG;
+        if (format && !guid_eq(*format, GUID_NULL_) && !guid_eq(*format, MF_TIME_FORMAT_SEGMENT_OFFSET))
+            return MF_E_UNSUPPORTED_TIME_FORMAT;
+        started_ = true;
+        paused_ = false;
+        PROPVARIANT pv = {};
+        if (pos->vt == VT_I8) pv = *pos;
+        else { pv.vt = VT_I8; pv.hVal = 0; }
+        event(MESourceStarted, S_OK, &pv);
+        return S_OK;
+    }
+    HRESULT WINAPI Stop() override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        started_ = false;
+        paused_ = false;
+        event(MESourceStopped);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!started_) return MF_E_INVALID_STATE_TRANSITION;
+        paused_ = true;
+        event(MESourcePaused);
+        return S_OK;
+    }
+    HRESULT WINAPI Shutdown() override
+    {
+        std::vector<Segment> to_release;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            shutdown_ = true;
+            started_ = false;
+            paused_ = false;
+            to_release.swap(segments_);
+            queue_->Shutdown();
+        }
+        for (auto &seg : to_release) {
+            if (seg.topo) seg.topo->Release();
+            if (seg.pd) seg.pd->Release();
+        }
+        return S_OK;
+    }
+
+    /* ---- IMFSequencerSource backing methods ---- */
+    HRESULT append_topology(IMFTopology_ *topo, DWORD flags, DWORD *out_id)
+    {
+        if (!topo || !out_id) return E_POINTER;
+        if (flags & ~SEQUENCER_TOPOLOGY_FLAG_LAST) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!segments_.empty() && (segments_.back().flags & SEQUENCER_TOPOLOGY_FLAG_LAST))
+            return MF_E_INVALIDREQUEST;
+        DWORD id = next_id_++;
+        IMFPresentationDescriptor_ *pd = extract_topology_pd(topo, id);
+        topo->AddRef();
+        segments_.push_back({ id, topo, flags, pd });
+        *out_id = id;
+        return S_OK;
+    }
+    HRESULT delete_topology(DWORD id)
+    {
+        IMFTopology_ *old_topo = nullptr;
+        IMFPresentationDescriptor_ *old_pd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            size_t pos = segments_.size();
+            for (size_t i = 0; i < segments_.size(); i++) {
+                if (segments_[i].id == id) { pos = i; break; }
+            }
+            if (pos == segments_.size()) return MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID;
+            old_topo = segments_[pos].topo;
+            old_pd = segments_[pos].pd;
+            segments_.erase(segments_.begin() + (long)pos);
+        }
+        if (old_topo) old_topo->Release();
+        if (old_pd) old_pd->Release();
+        return S_OK;
+    }
+    HRESULT get_presentation_context(IMFPresentationDescriptor_ *pd, DWORD *out_id, IMFTopology_ **out_topo)
+    {
+        if (out_topo) *out_topo = nullptr;
+        if (!pd) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        const Segment *found = nullptr;
+        UINT32 eid = 0;
+        if (pd->GetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, &eid) >= 0) {
+            for (const auto &seg : segments_) {
+                if (seg.id == eid) { found = &seg; break; }
+            }
+        }
+        if (!found) {
+            for (const auto &seg : segments_) {
+                if (seg.pd == pd || topology_has_pd(seg.topo, pd)) { found = &seg; break; }
+            }
+        }
+        if (!found) return MF_E_NOT_FOUND;
+        if (out_id) *out_id = found->id;
+        if (out_topo) { *out_topo = found->topo; found->topo->AddRef(); }
+        return S_OK;
+    }
+    HRESULT update_topology(DWORD id, IMFTopology_ *topo)
+    {
+        if (!topo) return E_POINTER;
+        IMFTopology_ *old_topo = nullptr;
+        IMFPresentationDescriptor_ *old_pd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            Segment *seg = nullptr;
+            for (auto &s : segments_) if (s.id == id) { seg = &s; break; }
+            if (!seg) return MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID;
+            IMFPresentationDescriptor_ *new_pd = extract_topology_pd(topo, id);
+            old_topo = seg->topo;
+            old_pd = seg->pd;
+            topo->AddRef();
+            seg->topo = topo;
+            seg->pd = new_pd;
+            PROPVARIANT pv = {};
+            pv.vt = VT_UI4;
+            pv.ulVal = id;
+            event(MESequencerSourceTopologyUpdated_, S_OK, &pv);
+        }
+        if (old_topo) old_topo->Release();
+        if (old_pd) old_pd->Release();
+        return S_OK;
+    }
+    HRESULT update_topology_flags(DWORD id, DWORD flags)
+    {
+        if (flags & ~SEQUENCER_TOPOLOGY_FLAG_LAST) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        for (auto &s : segments_) {
+            if (s.id == id) { s.flags = flags; return S_OK; }
+        }
+        return MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID;
+    }
+};
+
+HRESULT WINAPI SequencerSourceIface::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI SequencerSourceIface::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI SequencerSourceIface::Release() { return owner_->Release(); }
+HRESULT WINAPI SequencerSourceIface::AppendTopology(IMFTopology_ *pTopology, DWORD dwFlags, DWORD *pdwId)
+{
+    return owner_->append_topology(pTopology, dwFlags, pdwId);
+}
+HRESULT WINAPI SequencerSourceIface::DeleteTopology(DWORD dwId) { return owner_->delete_topology(dwId); }
+HRESULT WINAPI SequencerSourceIface::GetPresentationContext(IMFPresentationDescriptor_ *pPD, DWORD *pId, IMFTopology_ **ppTopology)
+{
+    return owner_->get_presentation_context(pPD, pId, ppTopology);
+}
+HRESULT WINAPI SequencerSourceIface::UpdateTopology(DWORD dwId, IMFTopology_ *pTopology) { return owner_->update_topology(dwId, pTopology); }
+HRESULT WINAPI SequencerSourceIface::UpdateTopologyFlags(DWORD dwId, DWORD dwFlags) { return owner_->update_topology_flags(dwId, dwFlags); }
+
+WCHAR *mf_bstr_alloc_len(const WCHAR *s, UINT len)
+{
+    typedef WCHAR *(WINAPI *fn_t)(const WCHAR *, UINT);
+    static const fn_t fn = (fn_t)tt_builtin_lookup("oleaut32", "SysAllocStringLen");
+    return fn ? fn(s, len) : nullptr;
+}
+
+class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedPropertyStore_mf> {
+    struct Entry {
+        std::u16string name;
+        PROPVARIANT val;
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<Entry> entries_;
+
+    Entry *find_locked(const WCHAR *name)
+    {
+        std::u16string key((const char16_t *)name, tt_wcslen(name));
+        for (auto &e : entries_) if (mf_u16_ieq(e.name, key)) return &e;
+        return nullptr;
+    }
+public:
+    ~NamedPropertyStore()
+    {
+        for (auto &e : entries_) prop_clear(&e.val);
+        entries_.clear();
+        pthread_mutex_destroy(&lock_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_INamedPropertyStore_mf });
+    }
+    HRESULT WINAPI GetNamedValue(const WCHAR *pszName, PROPVARIANT *ppropvar) override
+    {
+        if (!ppropvar) return E_POINTER;
+        memset(ppropvar, 0, sizeof *ppropvar);
+        if (!pszName) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        Entry *e = find_locked(pszName);
+        if (!e) return S_OK;   /* missing property returns S_OK + VT_EMPTY */
+        PROPVARIANT tmp = {};
+        HRESULT hr = prop_copy(&tmp, &e->val);
+        if (hr < 0) return hr;
+        memcpy(ppropvar, &tmp, sizeof tmp);
+        return S_OK;
+    }
+    HRESULT WINAPI SetNamedValue(const WCHAR *pszName, const PROPVARIANT *propvar) override
+    {
+        if (!propvar) return E_POINTER;
+        if (!pszName) return E_INVALIDARG;
+        PROPVARIANT src = {}, tmp = {};
+        memcpy(&src, propvar, sizeof src);
+        if (src.vt != VT_EMPTY) {
+            HRESULT hr = prop_copy(&tmp, &src);
+            if (hr < 0) return hr;
+        }
+        PROPVARIANT old = {};
+        bool has_old = false;
+        {
+            tt::ScopedLock l(lock_);
+            Entry *e = find_locked(pszName);
+            if (src.vt == VT_EMPTY) {
+                if (e) {
+                    old = e->val;
+                    has_old = true;
+                    entries_.erase(entries_.begin() + (e - entries_.data()));
+                }
+            } else if (e) {
+                old = e->val;
+                has_old = true;
+                e->val = tmp;
+            } else {
+                entries_.push_back({ std::u16string((const char16_t *)pszName, tt_wcslen(pszName)), tmp });
+            }
+        }
+        if (has_old) prop_clear(&old);
+        return S_OK;
+    }
+    HRESULT WINAPI GetNameCount(DWORD *pdwCount) override
+    {
+        if (!pdwCount) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *pdwCount = (DWORD)entries_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI GetNameAt(DWORD iProp, WCHAR **pbstrName) override
+    {
+        if (!pbstrName) return E_POINTER;
+        *pbstrName = nullptr;
+        std::u16string name;
+        {
+            tt::ScopedLock l(lock_);
+            if (iProp >= entries_.size()) return E_INVALIDARG;
+            name = entries_[iProp].name;
+        }
+        WCHAR *b = mf_bstr_alloc_len((const WCHAR *)name.c_str(), (UINT)name.size());
+        if (!b) return E_OUTOFMEMORY;
+        *pbstrName = b;
+        return S_OK;
+    }
+};
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateSequencerSource(tt::IUnknown *pReserved, IMFSequencerSource_ **ppSequencerSource)
+{
+    if (!ppSequencerSource) return E_POINTER;
+    *ppSequencerSource = nullptr;
+    if (pReserved) return E_INVALIDARG;
+    SequencerSource *s = new SequencerSource;
+    HRESULT hr = s->QueryInterface(IID_IMFSequencerSource, (void **)ppSequencerSource);
+    s->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_CreateNamedPropertyStore(INamedPropertyStore_mf **ppStore)
+{
+    if (!ppStore) return E_POINTER;
+    *ppStore = new NamedPropertyStore;
+    return S_OK;
+}
+
 TT_EXPORTS("mf", mf_session,
     TT_X(MFCreateTopology), TT_X(MFCreateTopologyNode), TT_X(MFCreateTopoLoader), TT_X(MFGetTopoNodeCurrentType),
     TT_X(MFCreatePresentationClock), TT_X(MFCreateMediaSession), TT_X(MFGetService), TT_X(MFShutdownObject),
     TT_X(MFRequireProtectedEnvironment), TT_X(MFEnumDeviceSources), TT_X(MFCreateDeviceSource),
     TT_X(MFCreateSimpleTypeHandler), TT_X(MFCreateSampleCopierMFT), TT_X(MFCreateStandardQualityManager),
     TT_X(MFCreateSequencerSegmentOffset), TT_X(MFGetSupportedMimeTypes), TT_X(MFGetSupportedSchemes),
-    TT_X(MFTranscodeGetAudioOutputAvailableTypes))
+    TT_X(MFTranscodeGetAudioOutputAvailableTypes), TT_X(MFCreateSequencerSource), TT_X(CreateNamedPropertyStore))
 TT_EXPORTS("mfplat", mfplat_clock, TT_X(MFCreateSystemTimeSource), TT_X(MFGetSystemTime))
