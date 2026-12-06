@@ -117,9 +117,11 @@ static VkResult tt_wrap_enum_pd_groups_impl(PFN_vkEnumeratePhysicalDeviceGroups 
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = fn(instance, count, groups);
     if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && groups && count && *count) {
-        for (uint32_t g = 0; g < *count; g++)
-            if (groups[g].physicalDeviceCount)
-                phys_dev_record(instance, groups[g].physicalDevices, groups[g].physicalDeviceCount);
+        for (uint32_t g = 0; g < *count; g++) {
+            uint32_t n = groups[g].physicalDeviceCount;
+            if (n > VK_MAX_DEVICE_GROUP_SIZE) n = VK_MAX_DEVICE_GROUP_SIZE;
+            if (n) phys_dev_record(instance, groups[g].physicalDevices, n);
+        }
     }
     return r;
 }
@@ -564,10 +566,12 @@ static WINAPI VkBool32 tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysi
         tt::ScopedLock l(vk_lock);
         auto *v = live_instances();
         auto *pm = phys_dev_insts();
+        bool found_owner = false;
         auto pit = pd ? pm->find(pd) : pm->end();
         if (pit != pm->end()) {
             for (auto &e : *v) {
                 if (e.inst == pit->second) {
+                    found_owner = true;
                     if (!e.wayland_present_support && host_gipa)
                         e.wayland_present_support = (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(e.inst, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
                     f = e.wayland_present_support;
@@ -575,7 +579,7 @@ static WINAPI VkBool32 tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysi
                 }
             }
         }
-        if (!f) {
+        if (!f && !found_owner) {
             for (auto it = v->rbegin(); it != v->rend(); ++it) {
                 if (it->wayland_present_support) { f = it->wayland_present_support; break; }
             }
@@ -2645,7 +2649,12 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     if (!name || !vk_load()) return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)(void *)tt_vk_special_vkGetInstanceProcAddr;
     PFN_vkVoidFunction w = win32_func(name);
-    if (w) return inst ? w : NULL;
+    if (w) {
+        if (!inst) return NULL;
+        tt::ScopedLock l(vk_lock);
+        for (const auto &e : *live_instances()) if (e.inst == inst) return w;
+        return NULL;
+    }
     if (hidden_func(name)) return NULL;
     const tt_vk_func *f = find_func(name);
     if (!f) { TT_TRACE("vkGetInstanceProcAddr: unknown command %s\n", name); return NULL; }

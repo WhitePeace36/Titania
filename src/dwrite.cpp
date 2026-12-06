@@ -996,7 +996,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
 {
     *out = NULL;
     if (!run || !run->fontFace || (run->glyphCount && !run->glyphIndices) || mode == 6 /* OUTLINE */ ||
-        !(run->fontEmSize >= 0) || !(ppd > 0))
+        !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0))
         return E_INVALIDARG;
     auto ff = as_font_face(run->fontFace);
     if (!ff) return E_INVALIDARG;
@@ -1006,9 +1006,11 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
     FLOAT px = run->fontEmSize * ppd;
     if (!(px > 0) || !run->glyphCount) { *out = a; return S_OK; }
     if (px > 16384.0f) px = 16384.0f;
+    FT_F26Dot6 char_sz = (FT_F26Dot6)lround(px * 64);
+    if (char_sz <= 0) { *out = a; return S_OK; }
     tt::ScopedLock l(ff->data->lock);
     FT_Face f = ff->data->face;
-    FT_Set_Char_Size(f, 0, (FT_F26Dot6)lround(px * 64), 72, 72);
+    FT_Set_Char_Size(f, 0, char_sz, 72, 72);
     FT_Matrix fm = { (FT_Fixed)lround(m.m11 * 65536), (FT_Fixed)lround(-m.m21 * 65536), (FT_Fixed)lround(-m.m12 * 65536), (FT_Fixed)lround(m.m22 * 65536) };
     bool first = true;
     FLOAT pen = 0;
@@ -1098,9 +1100,14 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop> {
 
 /* ---- factory ---- */
 struct Factory final : tt::Com<Factory, IDWriteFactory_> {
-    std::vector<tt::ComPtr<tt::IUnknown>> loaders;   /* registered file and collection loaders */
+    std::vector<tt::IUnknown *> loaders;   /* registered file and collection loaders (AddRef'd outside lock) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~Factory() { pthread_mutex_destroy(&lock); }
+    ~Factory()
+    {
+        for (tt::IUnknown *l : loaders) l->Release();
+        loaders.clear();
+        pthread_mutex_destroy(&lock);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFactory }); }
     HRESULT WINAPI GetSystemFontCollection(IDWriteFontCollection **c, BOOL check) override
     {
@@ -1156,25 +1163,32 @@ struct Factory final : tt::Com<Factory, IDWriteFactory_> {
     HRESULT reg(tt::IUnknown *l)
     {
         if (!l) return E_INVALIDARG;
-        tt::ScopedLock g(lock);
-        for (const auto &x : loaders) if (x.get() == l) return DWRITE_E_ALREADYREGISTERED;
-        l->AddRef(); loaders.push_back(tt::ComPtr<tt::IUnknown>(l));
+        l->AddRef();
+        bool dup = false;
+        {
+            tt::ScopedLock g(lock);
+            for (tt::IUnknown *x : loaders) if (x == l) { dup = true; break; }
+            if (!dup) loaders.push_back(l);
+        }
+        if (dup) { l->Release(); return DWRITE_E_ALREADYREGISTERED; }
         return S_OK;
     }
     HRESULT unreg(tt::IUnknown *l)
     {
-        tt::ComPtr<tt::IUnknown> dropped;   /* release outside Factory::lock so app Release() cannot deadlock */
+        tt::IUnknown *dropped = NULL;   /* release outside Factory::lock so app Release() cannot deadlock */
         {
             tt::ScopedLock g(lock);
             for (size_t i = 0; i < loaders.size(); i++) {
-                if (loaders[i].get() == l) {
-                    dropped = std::move(loaders[i]);
+                if (loaders[i] == l) {
+                    dropped = loaders[i];
                     loaders.erase(loaders.begin() + (long)i);
-                    return S_OK;
+                    break;
                 }
             }
         }
-        return E_INVALIDARG;
+        if (!dropped) return E_INVALIDARG;
+        dropped->Release();
+        return S_OK;
     }
     HRESULT WINAPI RegisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return reg(l); }
     HRESULT WINAPI UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return unreg(l); }

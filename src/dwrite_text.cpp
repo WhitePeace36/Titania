@@ -275,6 +275,7 @@ tt::ComPtr<NumberSubst> our_subst(IDWriteNumberSubstitution *s)
 struct Typography final : tt::Com<Typography, IDWriteTypography> {
     std::vector<DWRITE_FONT_FEATURE_> features;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~Typography() { pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTypography }); }
     HRESULT WINAPI AddFontFeature(DWRITE_FONT_FEATURE_ f) override { tt::ScopedLock l(lock); features.push_back(f); return S_OK; }
     UINT32 WINAPI GetFontFeatureCount() override { tt::ScopedLock l(lock); return (UINT32)features.size(); }
