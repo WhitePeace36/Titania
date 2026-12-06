@@ -1565,9 +1565,14 @@ bool job_probe_sd_read(const void *sd, NTSTATUS *status)
     uint8_t hdr[20];
     if (!tt_probe_read_range(sd, sizeof hdr, status)) return false;
     memcpy(hdr, sd, sizeof hdr);
-    if (hdr[0] != 1) return true;
     uint16_t ctrl = 0;
     memcpy(&ctrl, hdr + 2, 2);
+    uint8_t abs_hdr[5 * sizeof(void *)];
+    if (!(ctrl & 0x8000 /* SE_SELF_RELATIVE */)) {
+        if (!tt_probe_read_range(sd, sizeof abs_hdr, status)) return false;
+        memcpy(abs_hdr, sd, sizeof abs_hdr);
+    }
+    if (hdr[0] != 1) return true;
     const void *parts[4] = { NULL, NULL, NULL, NULL };
     if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
         uintptr_t base = (uintptr_t)sd;
@@ -1583,9 +1588,6 @@ bool job_probe_sd_read(const void *sd, NTSTATUS *status)
             parts[i] = (const void *)(base + (uintptr_t)off);
         }
     } else {
-        uint8_t abs_hdr[5 * sizeof(void *)];
-        if (!tt_probe_read_range(sd, sizeof abs_hdr, status)) return false;
-        memcpy(abs_hdr, sd, sizeof abs_hdr);
         for (int i = 0; i < 4; i++)
             memcpy(&parts[i], abs_hdr + sizeof(void *) + i * sizeof(void *), sizeof(void *));
         if (!(ctrl & 0x10 /* SE_SACL_PRESENT */)) parts[2] = NULL;
@@ -1904,6 +1906,8 @@ DWORD job_error(NTSTATUS st)
 }
 BOOL job_bool(NTSTATUS st) { if (st) { tt_set_last_error(job_error(st)); return FALSE; } return TRUE; }
 }
+/* exported for sync.cpp dup_access() ('J' custom handles) */
+DWORD tt_job_rights(DWORD access) { return map_job_access(access); }
 
 /* ------------------------------------------------------------------ kernel32 */
 
@@ -2763,6 +2767,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     for (HANDLE jh : job_list) {
         tt::Ref jr; job *j;
         if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
+        if (!job_access_ok(jh, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
     }
 
     auto write_fail_info = [&](ULONG state, USHORT dll_chars = 0) {
