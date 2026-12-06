@@ -51,8 +51,10 @@ constexpr NTSTATUS_ ST_SUCCESS = 0, ST_BUFFER_OVERFLOW = (NTSTATUS_)0x80000005, 
     ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_NO_SUCH_FILE = (NTSTATUS_)0xC000000F, ST_INVALID_DEVICE_REQUEST = (NTSTATUS_)0xC0000010,
     ST_NO_MEMORY = (NTSTATUS_)0xC0000017, ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023,
     ST_OBJECT_NAME_INVALID = (NTSTATUS_)0xC0000033, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS_)0xC0000034, ST_OBJECT_NAME_COLLISION = (NTSTATUS_)0xC0000035,
-    ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS_)0xC000003A, ST_SHARING_VIOLATION = (NTSTATUS_)0xC0000043, ST_FILE_IS_A_DIRECTORY = (NTSTATUS_)0xC00000BA,
-    ST_NOT_A_DIRECTORY = (NTSTATUS_)0xC0000103, ST_DIRECTORY_NOT_EMPTY = (NTSTATUS_)0xC0000101, ST_PORT_NOT_SET = (NTSTATUS_)0xC0000353,
+    ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS_)0xC000003A, ST_OBJECT_PATH_SYNTAX_BAD = (NTSTATUS_)0xC000003B,
+    ST_SHARING_VIOLATION = (NTSTATUS_)0xC0000043, ST_FILE_IS_A_DIRECTORY = (NTSTATUS_)0xC00000BA,
+    ST_NOT_A_DIRECTORY = (NTSTATUS_)0xC0000103, ST_DIRECTORY_NOT_EMPTY = (NTSTATUS_)0xC0000101,
+    ST_CANNOT_DELETE = (NTSTATUS_)0xC0000121, ST_NOT_SAME_OBJECT = (NTSTATUS_)0xC00001A4, ST_PORT_NOT_SET = (NTSTATUS_)0xC0000353,
     ST_TIMEOUT = 0x102, ST_NOT_SUPPORTED = (NTSTATUS_)0xC00000BB;
 
 template <class F> F k32(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
@@ -598,6 +600,66 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
 }
 static WINAPI NTSTATUS_ tt_NtQueryAttributesFile(OBJECT_ATTRIBUTES_ *oa, void *info) { return query_attributes_by_name(oa, info, 40, 4); }
 static WINAPI NTSTATUS_ tt_NtQueryFullAttributesFile(OBJECT_ATTRIBUTES_ *oa, void *info) { return query_attributes_by_name(oa, info, 56, 34); }
+static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
+{
+    NTSTATUS pst = 0;
+    tt_oa oac;
+    if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    if (!oac.has_name) return ST_INVALID_PARAMETER;
+    if (!oac.RootDirectory && (oac.name.empty() || oac.name[0] != u'\\')) return ST_OBJECT_PATH_SYNTAX_BAD;
+    std::u16string path;
+    if (NTSTATUS_ st = nt_to_win32_oa(oac, path)) return st;
+    if (path.empty()) return ST_OBJECT_PATH_SYNTAX_BAD;
+    auto is_drive_root = [](const std::u16string &p) {
+        size_t i = 0;
+        if (p.size() >= 4 && (p.compare(0, 4, u"\\\\?\\") == 0 || p.compare(0, 4, u"\\\\.\\") == 0)) i = 4;
+        if (i + 2 > p.size() || p[i + 1] != u':') return false;
+        size_t j = i + 2;
+        while (j < p.size() && (p[j] == u'\\' || p[j] == u'/')) j++;
+        return j == p.size();
+    };
+    if (istarts(path, "\\\\.\\") || is_drive_root(path)) return ST_CANNOT_DELETE;
+    std::string w8 = utf8(path);
+    char dev[8];
+    if (int dk = tt_path_device(w8.c_str(), dev))
+        return dk == TT_PATH_DEVICE_NODIR ? ST_OBJECT_PATH_NOT_FOUND : ST_CANNOT_DELETE;
+    char *up = tt_win_to_unix(w8.c_str());
+    if (!up) return ST_NO_MEMORY;
+    extern bool tt_drive_root_path(const char *u);
+    if (!up[0] || (up[0] == '/' && !up[1])) { free(up); return ST_CANNOT_DELETE; }
+    if (tt_drive_root_path(up)) {
+        const char *wp = w8.c_str();
+        if ((wp[0] == '\\' || wp[0] == '/') && (wp[1] == '\\' || wp[1] == '/') &&
+            (wp[2] == '?' || wp[2] == '.') && (wp[3] == '\\' || wp[3] == '/')) wp += 4;
+        if (!((wp[0] == 'z' || wp[0] == 'Z') && wp[1] == ':')) { free(up); return ST_CANNOT_DELETE; }
+    }
+    struct stat sb;
+    if (lstat(up, &sb)) {
+        int e = errno;
+        NTSTATUS_ st = win32_to_status(tt_path_error(up, e));
+        free(up);
+        return st;
+    }
+    bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+    if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }
+    extern DWORD tt_file_attributes(const struct stat *st, const char *path);
+    if (!S_ISLNK(sb.st_mode) && !S_ISDIR(sb.st_mode) && (tt_file_attributes(&sb, up) & 1 /* FILE_ATTRIBUTE_READONLY */)) {
+        free(up);
+        return ST_CANNOT_DELETE;
+    }
+    bool is_dir = S_ISDIR(sb.st_mode);
+    if (S_ISLNK(sb.st_mode)) {
+        struct stat tgt;
+        is_dir = !stat(up, &tgt) && S_ISDIR(tgt.st_mode);
+    }
+    extern DWORD tt_share_delete_path(const char *path, bool dir);
+    DWORD err = tt_share_delete_path(up, is_dir);
+    free(up);
+    if (!err) return ST_SUCCESS;
+    if (err == ERROR_ACCESS_DENIED && tt_share_path_delete_pending(sb.st_dev, sb.st_ino))
+        return (NTSTATUS_)0xC0000056;   /* STATUS_DELETE_PENDING */
+    return win32_to_status(err);
+}
 static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, ULONG *len_field, ULONG *written)
 {
     *len_field = (ULONG)n.size() * 2;
@@ -1014,15 +1076,43 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
     }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }
-static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
+static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (params_size && !tt_probe_read_range(params, params_size, &pst)) return (NTSTATUS_)pst;
+    if (flags != 0 && flags != 1 /* FLUSH_FLAGS_FILE_DATA_ONLY */ &&
+        flags != 2 /* FLUSH_FLAGS_NO_SYNC */ && flags != 4 /* FLUSH_FLAGS_FILE_DATA_SYNC_ONLY */)
+        return ST_INVALID_PARAMETER;
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
-    if (o->u.file.fd >= 0) fsync(o->u.file.fd);
-    io->Status = 0; io->Information = 0;
+    DWORD acc = tt_handle_access(h);
+    if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) return ST_ACCESS_DENIED;
+    if (!acc && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.comm) {
+        int fl = fcntl(o->u.file.fd, F_GETFL);
+        if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) return ST_ACCESS_DENIED;
+    }
+    if (flags != 2 /* FLUSH_FLAGS_NO_SYNC */) {
+        if (o->u.file.pipe) {
+            extern BOOL tt_pipe_flush(tt_object *o);
+            tt_pipe_flush(o.get());
+        } else if (o->u.file.comm) {
+            extern BOOL tt_comm_flush(tt_object *o);
+            tt_comm_flush(o.get());
+        } else if (o->u.file.fd >= 0) {
+            if (flags == 1 || flags == 4) (void)fdatasync(o->u.file.fd);
+            else (void)fsync(o->u.file.fd);
+        }
+    }
+    IOSB out = {};
+    out.Status = ST_SUCCESS;
+    out.Information = 0;
+    memcpy(io, &out, sizeof out);
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
+{
+    return tt_NtFlushBuffersFileEx(h, 0, NULL, 0, io);
 }
 
 /* ================================================================== system, process, thread */
@@ -1787,6 +1877,16 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
 }
 /* STATUS_SUCCESS when another thread got the processor, STATUS_NO_YIELD_PERFORMED when none was ready */
 static WINAPI NTSTATUS_ tt_NtYieldExecution(void) { extern bool tt_yield(void); return tt_yield() ? ST_SUCCESS : 0x40000024; }
+static WINAPI NTSTATUS_ tt_NtAlertThread(HANDLE h)
+{
+    tt::Ref r;
+    if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, r)) return st;
+    if (h != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(h, 0x0004 /* THREAD_ALERT */))
+        return ST_ACCESS_DENIED;
+    if (r->u.thread.t && !__atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
+        tt_alert_thread(r->u.thread.t);
+    return ST_SUCCESS;
+}
 
 /* ================================================================== objects, waits, sync */
 
@@ -2229,6 +2329,67 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
         return ST_SUCCESS;
     }
     return err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
+}
+extern bool tt_token_pseudo_ref(HANDLE h, void **tok_out, DWORD *err);   /* security.cpp */
+extern void tt_token_release(void *t);                                    /* security_access.cpp */
+static WINAPI NTSTATUS_ tt_NtCompareObjects(HANDLE h1, HANDLE h2)
+{
+    enum obj_id_kind { OID_OBJ, OID_PROC, OID_THR_LOCAL, OID_THR_REMOTE, OID_TOK };
+    struct resolved_obj {
+        obj_id_kind kind = OID_OBJ;
+        uint64_t id = 0;
+        tt::Ref ref;
+        void *tok_ref = nullptr;
+        ~resolved_obj() { if (tok_ref) tt_token_release(tok_ref); }
+    };
+    auto resolve = [](HANDLE h, resolved_obj &out) -> NTSTATUS_ {
+        LONG_PTR v = (LONG_PTR)h;
+        if (v == -1) { out.kind = OID_PROC; out.id = (uint64_t)(uint32_t)getpid(); return ST_SUCCESS; }
+        if (v == -2) {
+            if (tt_thread_has_teb()) { out.kind = OID_THR_LOCAL; out.id = (uint64_t)(uintptr_t)tt_current(); return ST_SUCCESS; }
+            return ST_INVALID_HANDLE;
+        }
+        if (tt_is_pseudo_token(h)) {
+            DWORD err = 0;
+            void *tok = nullptr;
+            if (!tt_token_pseudo_ref(h, &tok, &err))
+                return err == 1008 /* ERROR_NO_TOKEN */ ? (NTSTATUS_)0xC000007C : ST_INVALID_HANDLE;
+            out.kind = OID_TOK;
+            out.id = (uint64_t)(uintptr_t)tok;
+            out.tok_ref = tok;
+            return ST_SUCCESS;
+        }
+        out.ref = tt::handle(h, 0);
+        if (!out.ref) return ST_INVALID_HANDLE;
+        tt_object *o = out.ref.get();
+        if (o->type == TT_OBJ_PROCESS) {
+            out.kind = OID_PROC;
+            out.id = (uint64_t)(uint32_t)o->u.process.pid;
+        } else if (o->type == TT_OBJ_THREAD) {
+            if (o->u.thread.t) {
+                out.kind = OID_THR_LOCAL;
+                out.id = (uint64_t)(uintptr_t)o->u.thread.t;
+            } else if (o->u.thread.tid) {
+                uint32_t pid = o->u.thread.proc ? (uint32_t)o->u.thread.proc->u.process.pid : 0u;
+                out.kind = OID_THR_REMOTE;
+                out.id = ((uint64_t)pid << 32) | (uint64_t)o->u.thread.tid;
+            } else {
+                out.kind = OID_OBJ;
+                out.id = (uint64_t)(uintptr_t)o;
+            }
+        } else if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K') {
+            out.kind = OID_TOK;
+            out.id = (uint64_t)(uintptr_t)o->u.custom.data;
+        } else {
+            out.kind = OID_OBJ;
+            out.id = (uint64_t)(uintptr_t)o;
+        }
+        return ST_SUCCESS;
+    };
+    resolved_obj r1, r2;
+    if (NTSTATUS_ st = resolve(h1, r1)) return st;
+    if (NTSTATUS_ st = resolve(h2, r2)) return st;
+    return (r1.kind == r2.kind && r1.id == r2.id) ? ST_SUCCESS : ST_NOT_SAME_OBJECT;
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)
 {
@@ -2773,6 +2934,25 @@ static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, U
     std::u16string name;
     if (cls == 3) name = u"\\REGISTRY";   /* full path names are not tracked per handle */
     return key_info(k, cls, name, buf, len, ret);
+}
+static WINAPI NTSTATUS_ tt_NtSetInformationKey(HANDLE k, ULONG cls, const void *info, ULONG len)
+{
+    TT_REG_CALL;
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    ULONG need_len = 0;
+    switch (cls) {
+    case 0: need_len = 8; break;   /* KeyWriteTimeInformation */
+    case 1: need_len = 4; break;   /* KeyWow64FlagsInformation */
+    case 5: need_len = 4; break;   /* KeySetHandleTagsInformation */
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (len != need_len) return ST_INFO_LENGTH_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(info, need_len, &pst)) return (NTSTATUS_)pst;
+    uint8_t local[8] = {};
+    memcpy(local, info, need_len);
+    extern LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len);
+    return reg_status(tt_reg_set_info(k, (int)cls, local, need_len));
 }
 /* transactions are not atomic here (ktm.cpp): the transacted calls are the plain ones */
 static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
@@ -4102,15 +4282,20 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
 
 TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(RtlWow64GetProcessMachines), TT_X(NtRaiseHardError), { "ZwRaiseHardError", (void *)tt_NtRaiseHardError },
-    TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtQueryInformationFile), TT_X(NtQueryAttributesFile), TT_X(NtQueryFullAttributesFile),
+    TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtDeleteFile), { "ZwDeleteFile", (void *)tt_NtDeleteFile },
+    TT_X(NtQueryInformationFile), TT_X(NtQueryAttributesFile), TT_X(NtQueryFullAttributesFile),
     { "ZwQueryAttributesFile", (void *)tt_NtQueryAttributesFile }, { "ZwQueryFullAttributesFile", (void *)tt_NtQueryFullAttributesFile }, TT_X(NtSetInformationFile),
     TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
-    TT_X(NtFlushBuffersFile), TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),
-    TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution), TT_X(NtQueryObject),
+    TT_X(NtFlushBuffersFile), { "ZwFlushBuffersFile", (void *)tt_NtFlushBuffersFile },
+    TT_X(NtFlushBuffersFileEx), { "ZwFlushBuffersFileEx", (void *)tt_NtFlushBuffersFileEx },
+    TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),
+    TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution),
+    TT_X(NtAlertThread), { "ZwAlertThread", (void *)tt_NtAlertThread },
+    TT_X(NtQueryObject), TT_X(NtCompareObjects), { "ZwCompareObjects", (void *)tt_NtCompareObjects },
     TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtFreeVirtualMemory), TT_X(NtProtectVirtualMemory),
     TT_X(NtQueryVirtualMemory), TT_X(NtFlushInstructionCache), { "ZwFlushInstructionCache", (void *)tt_NtFlushInstructionCache }, TT_X(NtCreateKey), TT_X(NtOpenKey), TT_X(NtOpenKeyEx),
     TT_X(NtDeleteKey), TT_X(NtFlushKey), TT_X(NtSetValueKey), TT_X(NtDeleteValueKey), TT_X(NtQueryValueKey), TT_X(NtQueryLicenseValue), { "ZwQueryLicenseValue", (void *)tt_NtQueryLicenseValue }, TT_X(RtlDisownModuleHeapAllocation),
-    TT_X(NtEnumerateValueKey), TT_X(NtEnumerateKey), TT_X(NtQueryKey), TT_X(RtlFormatCurrentUserKeyPath), TT_X(RtlOpenCurrentUser),
+    TT_X(NtEnumerateValueKey), TT_X(NtEnumerateKey), TT_X(NtQueryKey), TT_X(NtSetInformationKey), { "ZwSetInformationKey", (void *)tt_NtSetInformationKey }, TT_X(RtlFormatCurrentUserKeyPath), TT_X(RtlOpenCurrentUser),
     TT_X(NtCreateKeyTransacted), TT_X(NtOpenKeyTransacted), TT_X(NtOpenKeyTransactedEx), TT_X(NtRenameKey), TT_X(NtNotifyChangeKey),
     TT_X(NtNotifyChangeMultipleKeys), TT_X(NtQueryMultipleValueKey), TT_X(NtLoadKey), TT_X(NtLoadKey2), TT_X(NtLoadKeyEx),
     TT_X(NtUnloadKey), TT_X(NtUnloadKey2), TT_X(NtUnloadKeyEx), TT_X(NtReplaceKey), TT_X(NtSaveKey), TT_X(NtSaveKeyEx), TT_X(NtRestoreKey),

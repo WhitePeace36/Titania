@@ -132,6 +132,7 @@ struct Key {
     TrackedMap<Key *> children;          /* by lowercase name */
     TrackedMap<Value> values;            /* by lowercase name ("" = default value) */
     uint64_t write_time = 0;
+    uint32_t user_flags = 0;
     bool deleted = false;
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
     std::vector<uint8_t> sd;             /* the security descriptor set on it (security_objects.cpp), in the hive; empty: the defaults */
@@ -2565,7 +2566,10 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
      * re-evaluate app_checks() here because find_key() may have just committed init_sd or caught up a cross-process SD */
     auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
         *g = 0;
-        if (!app_checks()) return 0;
+        if (!app_checks()) {
+            *g = want ? ((want & 0x02000000) ? 0xF003Fu : tt_key_map(want)) : 0x00800000u;
+            return 0;
+        }
         if (made) *g = want & 0x02000000 ? 0xF003F : tt_key_map(want);
         else if (want) if (DWORD e = key_check(k, want, g)) return (LONG)e;
         *g |= KEY_TRACKED;
@@ -3472,6 +3476,40 @@ DWORD tt_key_need(HANDLE k, DWORD rights)
     Key *key = key_of(k);
     if (!key) return ERROR_INVALID_HANDLE;
     return (DWORD)need(k, key, rights);
+}
+/* NtSetInformationKey (ntdll.cpp): KeyWriteTimeInformation (0), KeyWow64FlagsInformation (1), KeySetHandleTagsInformation (5) */
+LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len)
+{
+    TT_REG_CALL;
+    tt::ScopedLock l(reg.lock);
+    Key *k = key_of(h);
+    if (!k) return no_key();
+    if (cls == 0 || cls == 1) {
+        if (LONG e = need(h, k, KEY_SET)) return e;
+        if (!is_predefined(h)) {
+            DWORD a = tt_handle_access(h);
+            if (a && (a & KEY_SET) != KEY_SET) return ERROR_ACCESS_DENIED;
+        }
+    }
+    if (cls == 0) {
+        if (len != 8) return ERROR_INVALID_PARAMETER;
+        uint64_t wt = 0;
+        memcpy(&wt, info, 8);
+        k->write_time = wt;
+        return ERROR_SUCCESS;
+    }
+    if (cls == 1) {
+        if (len != 4) return ERROR_INVALID_PARAMETER;
+        uint32_t uf = 0;
+        memcpy(&uf, info, 4);
+        k->user_flags = uf;
+        return ERROR_SUCCESS;
+    }
+    if (cls == 5) {
+        if (len != 4) return ERROR_INVALID_PARAMETER;
+        return ERROR_SUCCESS;
+    }
+    return ERROR_INVALID_PARAMETER;
 }
 /* a key handle crossing to another process (spawn.cpp: inheritance, DuplicateHandle through the broker) travels as
  * its path from HKLM ("M...") or HKEY_USERS ("U..."), the half an HKCR handle stands for, its view and flags (1 HKCR,
