@@ -881,12 +881,24 @@ static bool should_write(Package *p, const File &f)
 static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
 {
     std::string tmp = path + ".tt-msi";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t done = 0;
-    while (done < n) { ssize_t w = write(fd, d + done, n - done); if (w <= 0) break; done += (size_t)w; }
-    close(fd);
-    if (done != n || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
+    while (done < n) {
+        ssize_t w = write(fd, d + done, n - done);
+        if (w < 0) { if (errno == EINTR) continue; break; }
+        if (w == 0) break;
+        done += (size_t)w;
+    }
+    int werr = errno;
+    if (close(fd) != 0 && done == n) { done = 0; werr = errno; }
+    if (done != n || rename(tmp.c_str(), path.c_str())) {
+        int e = done != n ? werr : errno;
+        unlink(tmp.c_str());
+        errno = e;
+        return false;
+    }
     return true;
 }
 
@@ -1010,6 +1022,9 @@ static UINT install_medium(Package *p, const InstallJob &job)
         int fd = -1;
         std::string tmp, dst;
         uint64_t written = 0;
+        ActiveOut() = default;
+        ActiveOut(const ActiveOut &) = delete;
+        ActiveOut &operator=(const ActiveOut &) = delete;
         void abort_close() { if (fd >= 0) { close(fd); fd = -1; } if (!tmp.empty()) { unlink(tmp.c_str()); tmp.clear(); } }
         ~ActiveOut() { abort_close(); }
     };
@@ -1017,26 +1032,33 @@ static UINT install_medium(Package *p, const InstallJob &job)
         int rfd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
         if (rfd < 0) return false;
         std::string tmp = dst + ".tt-msi";
-        int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (wfd < 0) { close(rfd); return false; }
+        unlink(tmp.c_str());
+        int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (wfd < 0) { int e = errno; close(rfd); errno = e; return false; }
         uint8_t chunk[65536];
         bool ok_cp = true;
+        int err = 0;
         for (;;) {
             ssize_t r = read(rfd, chunk, sizeof chunk);
             if (r == 0) break;
-            if (r < 0) { if (errno == EINTR) continue; ok_cp = false; break; }
+            if (r < 0) { if (errno == EINTR) continue; err = errno; ok_cp = false; break; }
             size_t done = 0;
             while (done < (size_t)r) {
                 ssize_t w = write(wfd, chunk + done, (size_t)r - done);
-                if (w < 0) { if (errno == EINTR) continue; ok_cp = false; break; }
-                if (w == 0) { ok_cp = false; break; }
+                if (w < 0) { if (errno == EINTR) continue; err = errno; ok_cp = false; break; }
+                if (w == 0) { err = EIO; ok_cp = false; break; }
                 done += (size_t)w;
             }
             if (!ok_cp) break;
         }
         close(rfd);
-        if (close(wfd) != 0) ok_cp = false;
-        if (!ok_cp || rename(tmp.c_str(), dst.c_str())) { unlink(tmp.c_str()); return false; }
+        if (close(wfd) != 0 && ok_cp) { err = errno; ok_cp = false; }
+        if (!ok_cp || rename(tmp.c_str(), dst.c_str())) {
+            int e = ok_cp ? errno : err;
+            unlink(tmp.c_str());
+            errno = e;
+            return false;
+        }
         return true;
     };
     std::map<size_t, ActiveOut> active;
@@ -1056,9 +1078,10 @@ static UINT install_medium(Package *p, const InstallJob &job)
             std::string u = unix_path(f0.target);
             if (u.empty()) { p->log("cannot write %s: invalid path", u8(f0.target).c_str()); return false; }
             std::string tmp = u + ".tt-msi." + std::to_string(idx);
-            int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            unlink(tmp.c_str());
+            int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (wfd < 0) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
-            auto ins = active.emplace(idx, ActiveOut{});
+            auto ins = active.try_emplace(idx);
             ins.first->second.fd = wfd;
             ins.first->second.tmp = std::move(tmp);
             ins.first->second.dst = std::move(u);

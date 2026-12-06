@@ -42,19 +42,41 @@ void wic_pv_clear(PROPVARIANT *v)
     memset(v, 0, sizeof *v);
 }
 
-static char *dup_str(const char *s) { size_t n = strlen(s) + 1; char *r = (char *)co_alloc(n); memcpy(r, s, n); return r; }
-static WCHAR *dup_wstr(const WCHAR *s) { size_t n = (tt_wcslen(s) + 1) * 2; WCHAR *r = (WCHAR *)co_alloc(n); memcpy(r, s, n); return r; }
+static char *dup_str(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *r = (char *)co_alloc(n);
+    if (r) memcpy(r, s, n);
+    return r;
+}
+static WCHAR *dup_wstr(const WCHAR *s)
+{
+    size_t n = (tt_wcslen(s) + 1) * 2;
+    WCHAR *r = (WCHAR *)co_alloc(n);
+    if (r) memcpy(r, s, n);
+    return r;
+}
 
 HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
 {
     *d = *s;
     switch (s->vt) {
-    case VT_LPSTR: d->pwszVal = (WCHAR *)dup_str((const char *)s->pwszVal); break;
-    case VT_LPWSTR: d->pwszVal = dup_wstr(s->pwszVal); break;
-    case VT_CLSID: d->puuid = (GUID *)co_alloc(16); memcpy(d->puuid, s->puuid, 16); break;
+    case VT_LPSTR:
+        d->pwszVal = (WCHAR *)dup_str((const char *)s->pwszVal);
+        if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
+        break;
+    case VT_LPWSTR:
+        d->pwszVal = dup_wstr(s->pwszVal);
+        if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
+        break;
+    case VT_CLSID:
+        d->puuid = (GUID *)co_alloc(16);
+        if (!d->puuid) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
+        memcpy(d->puuid, s->puuid, 16);
+        break;
     case VT_BLOB:
         d->blob.pBlobData = (BYTE *)co_alloc(s->blob.cbSize);
-        if (!d->blob.pBlobData) { d->vt = VT_EMPTY; return E_OUTOFMEMORY; }
+        if (!d->blob.pBlobData) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
         if (s->blob.cbSize) memcpy(d->blob.pBlobData, s->blob.pBlobData, s->blob.cbSize);
         break;
     case VT_UNKNOWN: if (s->punkVal) ((tt::IUnknown *)s->punkVal)->AddRef(); break;
@@ -62,12 +84,34 @@ HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
         if (s->vt & VT_VECTOR) {
             USHORT t = s->vt & VT_TYPEMASK;
             size_t es = vec_elem(t), n = s->blob.cbSize;
-            if (es && n > SIZE_MAX / es) { d->vt = VT_EMPTY; return E_OUTOFMEMORY; }
+            if (es && n > SIZE_MAX / es) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
             d->blob.pBlobData = (BYTE *)co_alloc(es * n);
-            if (!d->blob.pBlobData) { d->vt = VT_EMPTY; return E_OUTOFMEMORY; }
-            if (t == VT_LPSTR) for (size_t i = 0; i < n; i++) ((char **)(void *)d->blob.pBlobData)[i] = dup_str(((char **)(void *)s->blob.pBlobData)[i]);
-            else if (t == VT_LPWSTR) for (size_t i = 0; i < n; i++) ((WCHAR **)(void *)d->blob.pBlobData)[i] = dup_wstr(((WCHAR **)(void *)s->blob.pBlobData)[i]);
-            else if (es && n) memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
+            if (!d->blob.pBlobData) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
+            if (t == VT_LPSTR) {
+                char **dst = (char **)(void *)d->blob.pBlobData;
+                char **src = (char **)(void *)s->blob.pBlobData;
+                for (size_t i = 0; i < n; i++) {
+                    dst[i] = dup_str(src[i]);
+                    if (!dst[i]) {
+                        for (size_t j = 0; j < i; j++) tt_heap_free(dst[j]);
+                        tt_heap_free(d->blob.pBlobData);
+                        memset(d, 0, sizeof *d);
+                        return E_OUTOFMEMORY;
+                    }
+                }
+            } else if (t == VT_LPWSTR) {
+                WCHAR **dst = (WCHAR **)(void *)d->blob.pBlobData;
+                WCHAR **src = (WCHAR **)(void *)s->blob.pBlobData;
+                for (size_t i = 0; i < n; i++) {
+                    dst[i] = dup_wstr(src[i]);
+                    if (!dst[i]) {
+                        for (size_t j = 0; j < i; j++) tt_heap_free(dst[j]);
+                        tt_heap_free(d->blob.pBlobData);
+                        memset(d, 0, sizeof *d);
+                        return E_OUTOFMEMORY;
+                    }
+                }
+            } else if (es && n) memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
         }
     }
     return S_OK;
@@ -86,7 +130,14 @@ PROPVARIANT wic_pv_str(const char *s, size_t n)
     p.vt = VT_LPSTR; p.pwszVal = (WCHAR *)r;
     return p;
 }
-PROPVARIANT wic_pv_wstr(const WCHAR *s) { PROPVARIANT p; memset(&p, 0, sizeof p); p.vt = VT_LPWSTR; p.pwszVal = dup_wstr(s); return p; }
+PROPVARIANT wic_pv_wstr(const WCHAR *s)
+{
+    PROPVARIANT p; memset(&p, 0, sizeof p);
+    WCHAR *r = dup_wstr(s);
+    if (!r) return p;
+    p.vt = VT_LPWSTR; p.pwszVal = r;
+    return p;
+}
 PROPVARIANT wic_pv_blob(USHORT vt, const void *data, size_t n)
 {
     PROPVARIANT p; memset(&p, 0, sizeof p);
@@ -194,9 +245,21 @@ public:
         if (!id || (n > 1 && !fetched)) return E_INVALIDARG;
         ULONG k = 0;
         for (; k < n && pos < items->size(); k++, pos++) {
-            if (schema) wic_pv_copy(&schema[k], &(*items)[pos].schema);
-            wic_pv_copy(&id[k], &(*items)[pos].id);
-            if (val) wic_pv_copy(&val[k], &(*items)[pos].value);
+            HRESULT hr = S_OK;
+            if (schema) hr = wic_pv_copy(&schema[k], &(*items)[pos].schema);
+            if (SUCCEEDED(hr)) hr = wic_pv_copy(&id[k], &(*items)[pos].id);
+            else memset(&id[k], 0, sizeof id[k]);
+            if (SUCCEEDED(hr) && val) hr = wic_pv_copy(&val[k], &(*items)[pos].value);
+            else if (val) memset(&val[k], 0, sizeof val[k]);
+            if (FAILED(hr)) {
+                for (ULONG j = 0; j <= k; j++) {
+                    if (schema) wic_pv_clear(&schema[j]);
+                    wic_pv_clear(&id[j]);
+                    if (val) wic_pv_clear(&val[j]);
+                }
+                if (fetched) *fetched = 0;
+                return hr;
+            }
         }
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
@@ -223,9 +286,18 @@ public:
     HRESULT WINAPI GetValueByIndex(UINT i, PROPVARIANT *schema, PROPVARIANT *id, PROPVARIANT *val) override
     {
         if (i >= items.size()) return E_INVALIDARG;
-        if (schema) wic_pv_copy(schema, &items[i].schema);
-        if (id) wic_pv_copy(id, &items[i].id);
-        if (val) wic_pv_copy(val, &items[i].value);
+        HRESULT hr = S_OK;
+        if (schema) hr = wic_pv_copy(schema, &items[i].schema);
+        if (SUCCEEDED(hr) && id) hr = wic_pv_copy(id, &items[i].id);
+        else if (id) memset(id, 0, sizeof *id);
+        if (SUCCEEDED(hr) && val) hr = wic_pv_copy(val, &items[i].value);
+        else if (val) memset(val, 0, sizeof *val);
+        if (FAILED(hr)) {
+            if (schema) wic_pv_clear(schema);
+            if (id) wic_pv_clear(id);
+            if (val) wic_pv_clear(val);
+            return hr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetValue(const PROPVARIANT *schema, const PROPVARIANT *id, PROPVARIANT *val) override
@@ -234,8 +306,7 @@ public:
         for (auto &i : items) {
             if (schema && schema->vt != VT_EMPTY && i.schema.vt != VT_EMPTY && !wic_pv_equal(*schema, i.schema)) continue;
             if (!wic_pv_equal(*id, i.id)) continue;
-            if (val) wic_pv_copy(val, &i.value);
-            return S_OK;
+            return val ? wic_pv_copy(val, &i.value) : S_OK;
         }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
@@ -507,7 +578,7 @@ public:
     {
         if (!name) return E_INVALIDARG;
         for (auto &i : items)
-            if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) { if (v) wic_pv_copy(v, &i.second); return S_OK; }
+            if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) return v ? wic_pv_copy(v, &i.second) : S_OK;
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
@@ -522,7 +593,9 @@ public:
     {
         if (!name || !v) return E_INVALIDARG;
         if (name[0] != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
-        PROPVARIANT c; wic_pv_copy(&c, v);
+        PROPVARIANT c;
+        HRESULT hr = wic_pv_copy(&c, v);
+        if (FAILED(hr)) return hr;
         for (auto &i : items)
             if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) { wic_pv_clear(&i.second); i.second = c; return S_OK; }
         items.push_back({ std::u16string((const char16_t *)name), c });

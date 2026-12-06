@@ -529,8 +529,8 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     if (bits) {
         long src_stride = (long)(((long long)w * bpp + 15) / 16) * 2;   /* DDB rows are WORD aligned */
         if ((int)bpp == b) for (int y = 0; y < h; y++) memcpy(bm->top + (long)y * bm->pitch, (const uint8_t *)bits + (long)y * src_stride, (size_t)(src_stride < bm->stride ? src_stride : (long)bm->stride));
-        else {   /* 16/24 bpp source: convert row-by-row (O(w) memory, no w*h overflow or OOM abort) */
-            uint32_t *row = (size_t)w <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)malloc((size_t)w * sizeof(uint32_t)) : nullptr;
+        else {   /* 16/24 bpp (or bpp == 0) source: convert row-by-row (O(w) zeroed memory, no w*h overflow or OOM abort) */
+            uint32_t *row = (size_t)w <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)calloc((size_t)w, sizeof(uint32_t)) : nullptr;
             if (!row) { delete bm; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             gdi_bitmap tmp; tmp.w = w; tmp.h = h; tmp.bpp = (int)bpp; tmp.top = (uint8_t *)bits; tmp.pitch = src_stride;
             for (int y = 0; y < h; y++) {
@@ -750,7 +750,7 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
             if (b && b != default_bitmap && dib_view(bi, usage, gdi_get_dc(hdc), bits, &view)) {
                 int cw = std::min(view.w, b->w), ch = std::min(view.h, b->h);
                 if (cw > 0 && ch > 0) {
-                    uint32_t *row = (size_t)cw <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)malloc((size_t)cw * sizeof(uint32_t)) : nullptr;
+                    uint32_t *row = (size_t)cw <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)calloc((size_t)cw, sizeof(uint32_t)) : nullptr;
                     if (!row) oom = true;
                     else {
                         for (int y = 0; y < ch; y++) {
