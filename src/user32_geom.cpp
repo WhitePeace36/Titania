@@ -197,12 +197,17 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     w->frame_dirty = false;
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) != 0;
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
-    if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
-    else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
+    bool show_size = false;
+    if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
+    else if (flags & SWP_HIDEWINDOW) show_window(h, SW_HIDE, true, nullptr);
+    if (show_size || w->frame_dirty || memcmp(&old_client, &w->client, sizeof old_client) != 0) changed = true;
     if (changed) {
         if (w->visible) sync_backend(w);
         if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         send_size_move(w);
+    }
+    if (!w->maximized && !w->minimized && !w->fullscreen) {
+        if (win_state *st = win_state_of(w)) { st->normal_rect = w->rect; st->has_normal_rect = true; }
     }
     if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
     bool moved = old.left != w->rect.left || old.top != w->rect.top;
@@ -473,7 +478,8 @@ static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
     p->length = sizeof *p; p->flags = 0;
     p->showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
     p->ptMinPosition = (POINT){ -1, -1 }; p->ptMaxPosition = (POINT){ -1, -1 };
-    p->rcNormalPosition = w->rect;
+    win_state *st = win_state_of(w);
+    p->rcNormalPosition = (st && st->has_normal_rect && (w->maximized || w->minimized)) ? st->normal_rect : w->rect;
     return TRUE;
 }
 static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
@@ -484,6 +490,10 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     const RECT &r = p->rcNormalPosition;
     if (!w->maximized && !w->minimized)
         tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);
+    else if (win_state *st = win_state_of(w)) {
+        st->normal_rect = r;
+        st->has_normal_rect = true;
+    }
     tt_ShowWindow(h, (int)p->showCmd);
     return TRUE;
 }
@@ -574,9 +584,16 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     }
     case GWL_EXSTYLE: {
         DWORD o = w->exstyle;
+        RECT old_client = w->client;
         w->exstyle = fix_exstyle(w->style, (DWORD)v);
-        if ((o ^ w->exstyle) & (0x0001u /* WS_EX_DLGMODALFRAME */ | 0x0080u /* WS_EX_TOOLWINDOW */ | 0x0100u /* WS_EX_WINDOWEDGE */ | 0x0200u /* WS_EX_CLIENTEDGE */ | 0x20000u /* WS_EX_STATICEDGE */))
+        DWORD diff = o ^ w->exstyle;
+        bool frame_bits = (diff & (0x0001u /* WS_EX_DLGMODALFRAME */ | 0x0080u /* WS_EX_TOOLWINDOW */ | 0x0100u /* WS_EX_WINDOWEDGE */ | 0x0200u /* WS_EX_CLIENTEDGE */ | 0x4000u /* WS_EX_LEFTSCROLLBAR */ | 0x20000u /* WS_EX_STATICEDGE */)) != 0;
+        if (frame_bits) {
+            update_client(w, true);
             w->frame_dirty = true;
+            if (w->visible && w->wl && memcmp(&old_client, &w->client, sizeof old_client) != 0)
+                sync_backend(w);
+        }
         tt_layered_exstyle(w, o);
         break;
     }

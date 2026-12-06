@@ -213,6 +213,7 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
 /* ------------------------------------------------------------------ window table */
 
 tt_window *tt_user32::windows[MAX_WINDOWS];
+win_state tt_user32::win_states[MAX_WINDOWS];
 pthread_mutex_t tt_user32::win_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static tt_class *classes;
 static ATOM next_atom = 0xC000;
@@ -666,15 +667,21 @@ static bool covers_monitor(tt_window *w, int *mon)
     return w->rect.left <= m.left && w->rect.top <= m.top && w->rect.right >= m.right && w->rect.bottom >= m.bottom;
 }
 
-void tt_user32::sync_backend(tt_window *w)
+bool tt_user32::sync_backend(tt_window *w)
 {
-    if (!w->wl) return;
-    if (w->wl_popup) { tt_wl_popup_update(w->wl); return; }   /* placed relative to its parent surface */
+    if (!w->wl) return false;
+    if (w->wl_popup) { tt_wl_popup_update(w->wl); return false; }   /* placed relative to its parent surface */
     int mon = 0;
     bool fs = covers_monitor(w, &mon);
+    bool client_changed = false;
     if (fs != w->fullscreen || (fs && mon != w->fs_monitor)) {
+        RECT old_client = w->client;
         w->fullscreen = fs; w->fs_monitor = mon;
         update_client(w, true);
+        if (memcmp(&old_client, &w->client, sizeof old_client) != 0) {
+            w->frame_dirty = true;
+            client_changed = true;
+        }
         tt_wl_set_decorated(w->wl, !fs && (w->style & WS_CAPTION) == WS_CAPTION);
         w->fs_pending = true;
         w->fs_req = tt_wl_set_fullscreen(w->wl, fs, mon);
@@ -682,6 +689,7 @@ void tt_user32::sync_backend(tt_window *w)
     RECT sr = surface_of(w);
     tt_wl_set_app_size(w->wl, sr.right - sr.left, sr.bottom - sr.top, (w->style & WS_THICKFRAME) || fs);
     tt_wl_set_content_offset(w->wl, w->client.left - sr.left, w->client.top - sr.top);
+    return client_changed;
 }
 
 /* ------------------------------------------------------------------ CreateWindow */

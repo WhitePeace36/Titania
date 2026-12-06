@@ -255,6 +255,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->rect = (RECT){ x, y, x + cx, y + cy };
     update_client(w);
     windows[idx] = w;
+    win_states[idx] = {};
+    win_states[idx].normal_rect = w->rect;
+    win_states[idx].has_normal_rect = true;
     win_link(w);
     pthread_mutex_unlock(&win_lock);
 
@@ -625,7 +628,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
-    int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
+    int i = hwnd_index(h); if (i >= 0 && windows[i] == w) { windows[i] = NULL; win_states[i] = {}; }
     win_unlink(w);
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
@@ -639,7 +642,7 @@ WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
     return destroy_window(w, DESTROY_CALL);
 }
 
-WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
+BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: its thread shows it (bug: FALSE without an error) */
@@ -648,17 +651,28 @@ WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) && r;
     }
     if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
+    win_state *st = win_state_of(w);
     bool was = w->visible, was_min = w->minimized, was_max = w->maximized;
     bool show = cmd != SW_HIDE;
     if (show != was) call_wndproc(w, WM_SHOWWINDOW, show, 0);
     if (!show && was) overlay_uncover(w);
     w->visible = show;
+    if (!show && st) st->cfg_maximized = false;
     if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
     /* Windows (and Wine's window_min_maximize): SW_RESTORE, SW_SHOWNORMAL, SW_SHOWDEFAULT and SW_SHOWNOACTIVATE
      * restore a minimized window (to maximized when it was before, except SW_SHOWNOACTIVATE) and a maximized one */
     bool restore = cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */;
-    if (cmd == SW_SHOWMAXIMIZED) { w->minimized = false; w->maximized = true; tt_wl_set_maximized(w->wl, true); }
-    else if (cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */) {
+    if (cmd == SW_SHOWMAXIMIZED) {
+        if (st && !w->maximized && !w->minimized && !w->fullscreen) {
+            st->normal_rect = w->rect;
+            st->has_normal_rect = true;
+        }
+        w->minimized = false; w->maximized = true; tt_wl_set_maximized(w->wl, true);
+    } else if (cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */) {
+        if (st && !w->maximized && !w->minimized && !w->fullscreen) {
+            st->normal_rect = w->rect;
+            st->has_normal_rect = true;
+        }
         w->minimized = true; tt_wl_set_minimized(w->wl);
     } else if (restore && w->minimized) {
         w->minimized = false;
@@ -674,13 +688,34 @@ WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
     if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
     /* not a window created or shown minimized: a compositor may focus that one as it maps it */
     w->restore_on_focus = w->minimized && (was_min ? w->restore_on_focus : was);
-    if (w->minimized != was_min) {   /* bug 282: Unity waits for SIZE_RESTORED after a minimize */
+    bool size_needed = w->minimized != was_min;
+    if (w->minimized != was_min)   /* bug 282: Unity waits for SIZE_RESTORED after a minimize */
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
-        send_size_move(w);
+    /* When no mapped Wayland surface is awaiting a compositor configure (headless, hidden, or not yet
+     * configured maximized), apply maximize/restore geometry locally and emit WM_SIZE immediately. */
+    if (!w->minimized && w->maximized != was_max) {
+        if (w->maximized) {
+            if (!w->wl) {
+                if (!tt_is_child(w) && !w->message_only) w->rect = monitor_rect(window_monitor(w));
+                update_client(w, true);
+                size_needed = true;
+            }
+        } else if (!w->wl || !was || !(st && st->cfg_maximized)) {
+            if (st && st->has_normal_rect) w->rect = st->normal_rect;
+            update_client(w, true);
+            size_needed = true;
+        }
     }
     if (w->wl && !w->wl_parked) {   /* (a parked surface: embedded elsewhere, review 107 R-L4) */
-        if (show) { sync_backend(w); tt_wlhints_before_show(w); }
+        if (show) {
+            if (sync_backend(w)) size_needed = true;
+            tt_wlhints_before_show(w);
+        }
         tt_wl_show(w->wl, show);
+    }
+    if (size_needed) {
+        if (from_swp) { if (size_needed_out) *size_needed_out = true; }
+        else send_size_move(w);
     }
     if (show && !was) redraw_tree(w);                                      /* it and its children */
     if (!show && was && (tt_is_child(w))) redraw_parent_area(w, w->rect);   /* what it uncovers */
@@ -702,6 +737,7 @@ WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
     }
     return was;
 }
+WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd) { return show_window(h, cmd, false, nullptr); }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 {
     if (!tt_window_get(h) && tt_xwin_owner(h, NULL)) return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, NULL, true);   /* queued, not waited for */
