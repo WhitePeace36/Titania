@@ -156,6 +156,22 @@ bool image_view_take(const void *p, size_t *size)
  * protection (bug: file-backed ones stayed private to their process, OpenFileMapping did not find them even there; an
  * opener took PAGE_READWRITE whatever the section's protection, a second creator its own: views the section allows
  * failed, review 240 M1). A name of another type: ERROR_INVALID_HANDLE. */
+static constexpr DWORD TT_ACCESS_TRACKED_ = 0x00800000u;   /* matches handle_granted_access() in ntdll.cpp */
+static DWORD file_map_to_section_access(DWORD access)
+{
+    /* Win32 OpenFileMapping* / CreateFileMapping2 translate FILE_MAP_EXECUTE (0x20) -> SECTION_MAP_EXECUTE (0x8)
+     * and FILE_MAP_COPY (0x1, when not combined with FILE_MAP_WRITE/READ) -> SECTION_MAP_READ (0x4). */
+    if (access & 0x20u /* FILE_MAP_EXECUTE */) access = (access & ~0x20u) | 0x8u /* SECTION_MAP_EXECUTE */;
+    if ((access & 0x1u /* FILE_MAP_COPY */) && !(access & 0x6u /* FILE_MAP_WRITE | FILE_MAP_READ */))
+        access = (access & ~0x1u) | 0x4u /* SECTION_MAP_READ */;
+    return access;
+}
+static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
+{
+    HANDLE h = tt_handle_alloc_access(o, access);
+    if (h && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
 static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name)
 {
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
@@ -164,12 +180,12 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name)
     o->name = name; tt_named_register(o);
     return o;
 }
-static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa)
+static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa, DWORD access)
 {
     if (tt_object *ex = tt_named_lookup(nm)) {
         free(pn);
         if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        HANDLE h = tt_handle_alloc_sa(ex, sa);   /* (takes the reference) */
+        HANDLE h = alloc_handle_sa_access(ex, sa, access);   /* (takes the reference) */
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
         else tt_object_release(ex);
         return h;
@@ -178,12 +194,12 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     if (!tt_named_section_open(nm, file_fd, size, prot, true, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
     tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm));
     if (!s.existed) tt_object_created(o, sa);
-    HANDLE h = tt_handle_alloc_sa(o, sa);
+    HANDLE h = alloc_handle_sa_access(o, sa, access);
     if (h) tt_set_last_error(s.existed ? ERROR_ALREADY_EXISTS : 0);
     else tt_object_release(o);
     return h;
 }
-WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
+static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
     /* the protection one of the six a section takes, the SEC_ flags in the combinations Windows takes (Wine's
@@ -216,7 +232,7 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
         o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
         tt_object_created(o, sa);
         tt_set_last_error(0);
-        return tt_handle_alloc_sa(o, sa);
+        return alloc_handle_sa_access(o, sa, access);
     }
     uint64_t size = ((uint64_t)hi << 32) | lo;
     int fd;
@@ -231,7 +247,7 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
     /* SEC_RESERVE has no effect on a file's section (its views: all committed). A named section's views come out
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
     if (file != INVALID_HANDLE_VALUE || nm) prot &= ~(DWORD)S_RESERVE;
-    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa);   /* shared with other processes */
+    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
         fd = memfd_create("titania-mapping", MFD_CLOEXEC);
@@ -277,7 +293,7 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
         }
     }
     if (nm) {   /* a named section of the file: other processes reach the same file (shobj.cpp) */
-        HANDLE h = named_section(nm, pn, fd, size, prot, sa);
+        HANDLE h = named_section(nm, pn, fd, size, prot, sa, access);
         close(fd);
         return h;
     }
@@ -288,9 +304,13 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
     if (prot & S_RESERVE) o->u.mapping.rsec = tt_memory_section_new(size);
     tt_object_created(o, sa);
     tt_set_last_error(0);
-    return tt_handle_alloc_sa(o, sa);
+    return alloc_handle_sa_access(o, sa, access);
 }
-WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
+WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
+{
+    return create_file_mapping_u8(file, sa, prot, hi, lo, name, 0);
+}
+static HANDLE open_section_u8(DWORD tracked_access, bool inherit, LPCSTR name)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD err = 0;
@@ -301,18 +321,41 @@ WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR nam
     if (tt_object *ex = tt_named_lookup(nm)) {   /* ours: the same object (another type: ERROR_INVALID_HANDLE) */
         free(pn);
         if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        h = tt_handle_alloc(ex);   /* (takes the reference) */
+        h = tt_handle_alloc_access(ex, tracked_access);   /* (takes the reference; no access=0 publish window) */
         if (!h) tt_object_release(ex);
     } else {
         tt_named_sec s;
         if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
         tt_object *o = section_object(s, s.prot, pn ? pn : strdup(name));
-        h = tt_handle_alloc(o);
+        h = tt_handle_alloc_access(o, tracked_access);
         if (!h) tt_object_release(o);
     }
     if (!h) return NULL;
     if (inherit) tt_handle_set_flags(h, 1, 1);
-    tt_handle_set_access(h, tt_section_access(access));
+    return h;
+}
+WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
+{
+    DWORD tracked = tt_section_access(file_map_to_section_access(access)) | TT_ACCESS_TRACKED_;
+    return open_section_u8(tracked, inherit != 0, name);
+}
+/* Internal section creation/open with atomic tracked access rights (ntdll_vm.cpp: NtCreateSection{,Ex},
+ * NtOpenSection, CreateFileMapping2). Sets tracked access before handle table publication (B7). */
+HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name, DWORD access, bool file_map_mask)
+{
+    char *a = tt_w2u(name, -1);
+    DWORD raw = file_map_mask ? file_map_to_section_access(access) : access;
+    DWORD tracked = tt_section_access(raw) | TT_ACCESS_TRACKED_;
+    HANDLE h = create_file_mapping_u8(file, sa, prot, hi, lo, a, tracked);
+    free(a);
+    return h;
+}
+HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
+{
+    char *u = name ? tt_w2u(name, -1) : NULL;
+    DWORD tracked = tt_section_access(access) | TT_ACCESS_TRACKED_;
+    HANDLE h = open_section_u8(tracked, inherit, u);
+    free(u);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n)
@@ -356,9 +399,18 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
         bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
         if (((access & 0x2) && !sec_write) || ((access & 0x20) && (access & 0x7) && !sec_exec)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     }
-    DWORD granted = tt_handle_access(h);   /* a handle duplicated with fewer rights maps only what it may */
-    if (granted && (((access & 0x2) && !(granted & 0x2)) || ((access & 0x4) && !(granted & 0x4)) || ((access & 0x20) && !(granted & 0x8)))) {
-        tt_set_last_error(ERROR_ACCESS_DENIED); return NULL;
+    DWORD granted = tt_handle_access(h);   /* a handle opened/duplicated with tracked rights maps only what it may */
+    if (granted) {
+        DWORD need = 0;
+        if (access & 0x2 /* FILE_MAP_WRITE */) need |= 0x2 /* SECTION_MAP_WRITE */;
+        if (access & 0x4 /* FILE_MAP_READ */) need |= 0x4 /* SECTION_MAP_READ */;
+        if ((access & 0x1 /* FILE_MAP_COPY */) && !(access & 0x2)) need |= 0x4 /* SECTION_MAP_READ */;
+        if (access & 0x20 /* FILE_MAP_EXECUTE */) need |= 0x8 /* SECTION_MAP_EXECUTE */;
+        if (!need) need = 0x4 /* SECTION_MAP_READ */;
+        if ((granted & need) != need) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return NULL;
+        }
     }
     int prot = PROT_READ, flags = MAP_SHARED;
     /* FILE_MAP_WRITE wins over FILE_MAP_COPY (0x1, also part of FILE_MAP_ALL_ACCESS): copy-on-write

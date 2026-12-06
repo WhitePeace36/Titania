@@ -26,9 +26,10 @@
 #include <unordered_map>
 #include <vector>
 
-extern bool tt_mem_readable(const void *p, size_t n);
-extern bool tt_mem_writable(void *p, size_t n);
 extern bool tt_fd_path(int fd, std::string *out);
+extern NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
+extern HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name, DWORD access, bool file_map_mask);   /* file_map.cpp */
+extern HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name);   /* file_map.cpp */
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
@@ -70,12 +71,94 @@ template <class F> F api(const char *dll, const char *name) { return (F)tt_built
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
-bool is_self(HANDLE process)
+static inline __attribute__((always_inline)) bool peek_u8(const void *a, uint8_t *out)
 {
-    if (process == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref r = tt::handle(process, TT_OBJ_PROCESS);
-    return r && r->u.process.pid == getpid();
+    uint8_t v;
+    __asm__ goto("1: movb (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=q"(v) : "r"(a) : "memory" : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
 }
+static inline NTSTATUS peek_fault_status(void)
+{
+    return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : ST_ACCESS_VIOLATION;
+}
+static inline bool probe_read_range(const void *p, size_t n, NTSTATUS *status)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + n - 1;
+    if (!a || a > max || last < a || last > max) {
+        *status = ST_ACCESS_VIOLATION;
+        return false;
+    }
+    uintptr_t cur = a;
+    for (;;) {
+        uint8_t dummy;
+        if (!peek_u8((const void *)cur, &dummy)) {
+            *status = peek_fault_status();
+            return false;
+        }
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
+template <class T>
+static inline bool probe_read_val(const T *p, T *out, NTSTATUS *status)
+{
+    if (!probe_read_range(p, sizeof(T), status)) return false;
+    memcpy(out, p, sizeof(T));
+    return true;
+}
+struct probed_oa {
+    bool present = false;
+    OA oa = {};
+    UNICODE_STRING us = {};
+    std::vector<WCHAR> buf;
+    OA local_oa = {};
+};
+NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out)
+{
+    out->present = false;
+    if (!oa) return ST_SUCCESS;
+    NTSTATUS st = ST_ACCESS_VIOLATION;
+    if (!probe_read_val(oa, &out->oa, &st)) return st;
+    if (out->oa.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+    out->local_oa = out->oa;
+    if (out->oa.ObjectName) {
+        if (!probe_read_val(out->oa.ObjectName, &out->us, &st)) return st;
+        if ((out->us.Length & 1) || out->us.Length > out->us.MaximumLength)
+            return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
+        if (out->us.Length) {
+            if (!probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
+            out->buf.resize(out->us.Length / 2);
+            memcpy(out->buf.data(), out->us.Buffer, out->us.Length);
+            out->us.Buffer = out->buf.data();
+        } else {
+            out->us.Buffer = NULL;
+        }
+        out->local_oa.ObjectName = &out->us;
+    }
+    if (out->oa.SecurityDescriptor) {
+        if (!probe_read_range(out->oa.SecurityDescriptor, 20, &st)) return st;
+        uint16_t ctrl = 0;
+        memcpy(&ctrl, (const char *)out->oa.SecurityDescriptor + 2, 2);
+        if (!(ctrl & 0x8000 /* SE_SELF_RELATIVE */)) {
+            if (!probe_read_range(out->oa.SecurityDescriptor, 5 * sizeof(void *), &st)) return st;
+        }
+    }
+    if (out->oa.RootDirectory) {
+        LONG_PTR rv = (LONG_PTR)out->oa.RootDirectory;
+        if (rv == -1 || rv == -2 || rv == -4 || rv == -5 || rv == -6) return ST_OBJECT_TYPE_MISMATCH;
+    }
+    out->present = true;
+    return ST_SUCCESS;
+}
+
 bool is_pseudo_handle(HANDLE h, bool include_thread)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -83,18 +166,19 @@ bool is_pseudo_handle(HANDLE h, bool include_thread)
 }
 NTSTATUS process_status(HANDLE process)
 {
-    if (is_self(process)) return ST_SUCCESS;
+    if (process == (HANDLE)(LONG_PTR)-1) return ST_SUCCESS;
     if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(process, 0);
     if (!r) return ST_INVALID_HANDLE;
-    return r->type == TT_OBJ_PROCESS ? ST_NOT_SUPPORTED : ST_OBJECT_TYPE_MISMATCH;
+    if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+    if (!tt_process_access_ok(process, 0x0008 /* PROCESS_VM_OPERATION */)) return ST_ACCESS_DENIED;
+    return r->u.process.pid == getpid() ? ST_SUCCESS : ST_NOT_SUPPORTED;
 }
 /* the process NtAllocateVirtualMemory(Ex) names, with PROCESS_VM_OPERATION: *pid 0 for ours (review 145 F4: another
  * process's was STATUS_NOT_SUPPORTED) */
 NTSTATUS alloc_target(HANDLE process, pid_t *pid)
 {
-    DWORD e = tt_vm_target(process, 0x8 /* PROCESS_VM_OPERATION */, pid);
-    return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : e ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_SUCCESS;
+    return tt_vm_target_nt(process, 0x8 /* PROCESS_VM_OPERATION */, pid);
 }
 /* in that process (its handle broker), below hi when not 0; base and size come back rounded as ours do */
 NTSTATUS alloc_remote(pid_t pid, void **base, SIZE_T *size, ULONG type, ULONG prot, uintptr_t hi)
@@ -199,27 +283,35 @@ void gap_used(uintptr_t lo, uintptr_t hi, uintptr_t end)
 NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
 {
     memset(req, 0, sizeof *req);
-    if (n && !p) return ST_INVALID_PARAMETER;
+    if (!n) return ST_SUCCESS;
+    if (!p) return ST_INVALID_PARAMETER;
+    if ((size_t)n > SIZE_MAX / sizeof(EXT_PARAM)) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!probe_read_range(p, (size_t)n * sizeof(EXT_PARAM), &pst)) return pst;
     unsigned seen = 0;
     for (ULONG i = 0; i < n; i++) {
-        unsigned type = (unsigned)(p[i].Type & 0xFF);
+        EXT_PARAM ep;
+        memcpy(&ep, p + i, sizeof ep);
+        unsigned type = (unsigned)(ep.Type & 0xFF);
         if (type < 32) { if (seen >> type & 1) return ST_INVALID_PARAMETER; seen |= 1u << type; }
         switch (type) {
         case 1: {   /* MemExtendedParameterAddressRequirements: 64 KiB units, the end of a page, inside user space */
-            const ADDR_REQ *r = (const ADDR_REQ *)p[i].Pointer;
-            if (!r) return ST_INVALID_PARAMETER;
-            uintptr_t lo = (uintptr_t)r->LowestStartingAddress, hi = (uintptr_t)r->HighestEndingAddress, limit = tt_max_app_address();
-            if (r->Alignment & (r->Alignment - 1) || (r->Alignment && r->Alignment < 0x10000)) return ST_INVALID_PARAMETER;
+            const ADDR_REQ *rp = (const ADDR_REQ *)ep.Pointer;
+            if (!rp) return ST_INVALID_PARAMETER;
+            ADDR_REQ r;
+            if (!probe_read_val(rp, &r, &pst)) return pst;
+            uintptr_t lo = (uintptr_t)r.LowestStartingAddress, hi = (uintptr_t)r.HighestEndingAddress, limit = tt_max_app_address();
+            if (r.Alignment & (r.Alignment - 1) || (r.Alignment && r.Alignment < 0x10000)) return ST_INVALID_PARAMETER;
             if (lo & 0xFFFF || lo >= limit) return ST_INVALID_PARAMETER;
             if (hi && ((hi & 0xFFF) != 0xFFF || hi > limit || hi <= lo)) return ST_INVALID_PARAMETER;
-            *req = *r;
+            *req = r;
             break;
         }
         case 2:     /* MemExtendedParameterNumaNode: one node here */
-            if (p[i].ULong != 0 && p[i].ULong != 0xFFFFFFFF) return ST_INVALID_PARAMETER;
+            if (ep.ULong != 0 && ep.ULong != 0xFFFFFFFF) return ST_INVALID_PARAMETER;
             break;
         case 5:     /* MemExtendedParameterAttributeFlags (MEM_EXTENDED_PARAMETER_NONPAGED*): none supported */
-            if (p[i].ULong64) return ST_NOT_SUPPORTED;
+            if (ep.ULong64) return ST_NOT_SUPPORTED;
             break;
         case 6: break;   /* MemExtendedParameterImageMachine: for SEC_IMAGE views of multi-architecture images */
         default: return ST_INVALID_PARAMETER;
@@ -524,89 +616,93 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
 /* ================================================================== sections */
 
 static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
-                               HANDLE file, const EXT_PARAM *params, ULONG count)
+                               HANDLE file, const EXT_PARAM *params, ULONG count, const char *trace_fn, const void *ra)
 {
-    if (!out) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    int64_t max_val = 0;
+    if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return pst;
+    probed_oa poa;
+    if (NTSTATUS st = probe_oa_copy(oa, &poa)) return st;
+    const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
+    auto finish = [&](NTSTATUS st) {
+        if (__builtin_expect(tt_debug, 0)) {
+            tt_trace_obj_nt(trace_fn, safe_oa, access, out, st, true, ra);
+            if (st < 0 && !strcmp(trace_fn, "NtCreateSection") && (!safe_oa || !safe_oa->ObjectName))
+                TT_TRACE("NtCreateSection(access %#x, max %#llx, prot %#x, attrs %#x, file %p) = %#x\n",
+                         (unsigned)access, max ? (unsigned long long)max_val : 0ull, (unsigned)prot, (unsigned)attrs, file, (unsigned)st);
+        }
+        return st;
+    };
     ADDR_REQ req;
-    if (NTSTATUS st = ext_params(params, count, &req)) return st;
-    if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return ST_INVALID_PARAMETER_6;
-    if (!valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+    if (NTSTATUS st = ext_params(params, count, &req)) return finish(st);
+    if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return finish(ST_INVALID_PARAMETER_6);
+    if (!valid_section_prot(prot)) return finish(ST_INVALID_PAGE_PROTECTION);
     if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file_map.cpp) */
-        if (!file) return ST_INVALID_PARAMETER;
+        if (!file) return finish(ST_INVALID_PARAMETER);
+        if (is_pseudo_handle(file, true)) return finish(ST_OBJECT_TYPE_MISMATCH);
         tt::Ref f = tt::handle(file, 0);
-        if (!f) return ST_INVALID_HANDLE;
-        if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+        if (!f) return finish(ST_INVALID_HANDLE);
+        if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return finish(ST_OBJECT_TYPE_MISMATCH);
         std::u16string in;
-        if (NTSTATUS st = tt_nt_object_name(oa, in, false)) return st;
-        API(cfmi, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
+        if (NTSTATUS st = tt_nt_object_name(safe_oa, in, false)) return finish(st);
         KeepLastError keep;
-        SA isa = { sizeof isa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) };
+        SA isa = { sizeof isa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
         /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
         ULONG kprot = prot == 0x10 ? 0x20 : prot;   /* (valid_section_prot refuses PAGE_NOACCESS) */
-        HANDLE h = cfmi(file, &isa, kprot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str());
+        HANDLE h = tt_create_section_mapping(file, &isa, kprot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
         if (!h) {
             DWORD e = tt_get_last_error();
-            if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return from_error(e);
+            if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
             char mz[2] = {};
-            return pread(f->u.file.fd, mz, 2, 0) == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ;
+            return finish(pread(f->u.file.fd, mz, 2, 0) == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ);
         }
-        tt_handle_set_access(h, tt_section_access(access));
         if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
             forget_known_sec(mo.get());
             if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
         }
-        *out = h;
-        return ST_SUCCESS;
+        memcpy(out, &h, sizeof h);
+        return finish(ST_SUCCESS);
     }
     /* PAGE_EXECUTE: the loader's image sections only (bug, review 240 L1: kernel32 refused it, STATUS_INVALID_PARAMETER) */
-    if (prot == 0x10) return ST_INVALID_PAGE_PROTECTION;
-    uint64_t size = max ? (uint64_t)max->QuadPart : 0;
-    if (max && max->QuadPart < 0) return ST_INVALID_PARAMETER;
+    if (prot == 0x10) return finish(ST_INVALID_PAGE_PROTECTION);
+    uint64_t size = max ? (uint64_t)max_val : 0;
+    if (max && max_val < 0) return finish(ST_INVALID_PARAMETER);
     if (file) {
+        if (is_pseudo_handle(file, true)) return finish(ST_OBJECT_TYPE_MISMATCH);
         tt::Ref f = tt::handle(file, 0);
-        if (!f) return ST_INVALID_HANDLE;
-        if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+        if (!f) return finish(ST_INVALID_HANDLE);
+        if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return finish(ST_OBJECT_TYPE_MISMATCH);
         struct stat st;
-        if (fstat(f->u.file.fd, &st)) return ST_INVALID_HANDLE;
-        if (!size && !st.st_size) return ST_MAPPED_FILE_SIZE_ZERO;
+        if (fstat(f->u.file.fd, &st)) return finish(ST_INVALID_HANDLE);
+        if (!size && !st.st_size) return finish(ST_MAPPED_FILE_SIZE_ZERO);
         bool writable = prot == 4 || prot == 0x40;
-        if (size > (uint64_t)st.st_size && !writable) return ST_SECTION_TOO_BIG;   /* only a writable section grows its file */
-    } else if (!size) return ST_INVALID_PARAMETER_4;
+        if (size > (uint64_t)st.st_size && !writable) return finish(ST_SECTION_TOO_BIG);   /* only a writable section grows its file */
+    } else if (!size) return finish(ST_INVALID_PARAMETER_4);
     std::u16string n;
-    if (NTSTATUS st = tt_nt_object_name(oa, n, false)) return st;
-    API(cfm, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
+    if (NTSTATUS st = tt_nt_object_name(safe_oa, n, false)) return finish(st);
     KeepLastError keep;
-    SA sa = { sizeof sa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) };
-    HANDLE h = cfm(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE)), (DWORD)(size >> 32), (DWORD)size,
-                   n.empty() ? NULL : (const WCHAR *)n.c_str());
+    SA sa = { sizeof sa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
+    HANDLE h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE)),
+                                         (DWORD)(size >> 32), (DWORD)size, n.empty() ? NULL : (const WCHAR *)n.c_str(), access, false);
     /* the name belongs to another type (kernel32's ERROR_INVALID_HANDLE; the file handle was checked above), as
      * ntdll_obj.cpp's created() maps it (review 244 L3: STATUS_INVALID_HANDLE) */
-    if (!h && !n.empty() && tt_get_last_error() == ERROR_INVALID_HANDLE) return ST_OBJECT_TYPE_MISMATCH;
-    if (!h) return from_error(tt_get_last_error());
-    if (tt_get_last_error() == ERROR_ALREADY_EXISTS && !(oa && (oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return ST_OBJECT_NAME_COLLISION; }
+    if (!h && !n.empty() && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
+    if (!h) return finish(from_error(tt_get_last_error()));
+    if (tt_get_last_error() == ERROR_ALREADY_EXISTS && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return finish(ST_OBJECT_NAME_COLLISION); }
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
-    tt_handle_set_access(h, tt_section_access(access));
     if (!existed && (attrs & SEC_NO_CHANGE)) if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) mo->u.mapping.prot |= SEC_NO_CHANGE;
-    *out = h;
-    return existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS;
+    memcpy(out, &h, sizeof h);
+    return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
 }
 static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
                                             HANDLE file, const EXT_PARAM *params, ULONG count)
 {
-    NTSTATUS st = create_section(out, access, oa, max, prot, attrs, file, params, count);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSectionEx", oa, access, out, st, true, __builtin_return_address(0));
-    return st;
+    return create_section(out, access, oa, max, prot, attrs, file, params, count, "NtCreateSectionEx", __builtin_return_address(0));
 }
 static WINAPI NTSTATUS tt_NtCreateSection(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs, HANDLE file)
 {
-    NTSTATUS st = create_section(out, access, oa, max, prot, attrs, file, NULL, 0);
-    if (__builtin_expect(tt_debug, 0)) {
-        tt_trace_obj_nt("NtCreateSection", oa, access, out, st, true, __builtin_return_address(0));
-        if (st < 0 && (!oa || !oa->ObjectName))
-            TT_TRACE("NtCreateSection(access %#x, max %#llx, prot %#x, attrs %#x, file %p) = %#x\n",
-                     (unsigned)access, max ? (unsigned long long)max->QuadPart : 0ull, (unsigned)prot, (unsigned)attrs, file, (unsigned)st);
-    }
-    return st;
+    return create_section(out, access, oa, max, prot, attrs, file, NULL, 0, "NtCreateSection", __builtin_return_address(0));
 }
 static int open_ci_in_dir(const char *dir, const char *name)
 {
@@ -650,7 +746,7 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
     const DWORD allowed = 0x2000Du;   /* READ_CONTROL | SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE */
     DWORD explicit_req = tt_section_access(access & ~0x02000000u);
     if (explicit_req & ~allowed) return ST_ACCESS_DENIED;
-    DWORD granted = (access & 0x02000000u) ? allowed : (explicit_req ? explicit_req : 0x00800000u /* TT_ACCESS_NONE */);
+    DWORD granted = ((access & 0x02000000u) ? allowed : explicit_req) | 0x00800000u /* TT_ACCESS_TRACKED */;
 
     std::string lname = dll;
     if (lname.size() > 4 && !strcasecmp(lname.c_str() + lname.size() - 4, ".dll")) lname.resize(lname.size() - 4);
@@ -695,90 +791,127 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
-static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa)
+static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void *ra)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
-    if (oa && !tt_mem_readable(oa, sizeof(OA))) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    probed_oa poa;
+    if (NTSTATUS st = probe_oa_copy(oa, &poa)) return st;
+    const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
+    auto finish = [&](NTSTATUS st) {
+        if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSection", safe_oa, access, out, st, false, ra);
+        return st;
+    };
     std::string kdll; bool kwow64 = false, kinherit = false; NTSTATUS kst = ST_SUCCESS;
-    if (tt_nt_known_dll_resolve(oa, kdll, kwow64, kinherit, &kst)) {
-        if (kst) return kst;
-        return open_known_dll_section(out, access, kinherit, kdll, kwow64);
+    if (tt_nt_known_dll_resolve(safe_oa, kdll, kwow64, kinherit, &kst)) {
+        if (kst) return finish(kst);
+        return finish(open_known_dll_section(out, access, kinherit, kdll, kwow64));
     }
     std::u16string n;
-    if (NTSTATUS st = tt_nt_object_name(oa, n, true)) return st;
-    API(ofm, "kernel32", OpenFileMappingW, HANDLE (WINAPI *OpenFileMappingW_t)(DWORD, BOOL, const WCHAR *));
+    if (NTSTATUS st = tt_nt_object_name(safe_oa, n, true)) return finish(st);
     KeepLastError keep;
-    HANDLE h = ofm(access, (oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
-    if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return ST_OBJECT_TYPE_MISMATCH;   /* another type's name (review 244 L3) */
-    if (!h) return from_error(tt_get_last_error());
+    HANDLE h = tt_open_section_nt(access, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
+    if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);   /* another type's name (review 244 L3) */
+    if (!h) return finish(from_error(tt_get_last_error()));
     memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return finish(ST_SUCCESS);
 }
 static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
 {
-    NTSTATUS st = open_section(out, access, oa);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSection", oa, access, out, st, false, __builtin_return_address(0));
-    return st;
+    return open_section(out, access, oa, __builtin_return_address(0));
 }
 static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
                                              const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)
 {
-    void *want = base ? *base : NULL;
-    SIZE_T wsz = size ? *size : 0;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    int64_t off_val = 0;
+    if (offset && !tt_probe_read_i64(&offset->QuadPart, &off_val, &pst)) return pst;
+    void *local_base = NULL;
+    SIZE_T local_size = 0;
+    memcpy(&local_base, base, sizeof local_base);
+    memcpy(&local_size, size, sizeof local_size);
+    void *want = local_base;
+    SIZE_T wsz = local_size;
     NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER_8 :
                   (zero_bits > 21 && zero_bits < 0x10000) ? ST_INVALID_PARAMETER :
-                  map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
+                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot);
     /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other
      * sections' views are all committed anyway). Bug, review 247 M2: ignored, they stayed reserved. */
-    if (st == ST_SUCCESS && commit) {
-        tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
-        if (o && o->u.mapping.rsec) {
-            DWORD acc = prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;   /* write-copy: commit as read-write */
-            DWORD err = 0;
-            tt_virtual_alloc(*base, commit < *size ? commit : *size, 0x1000 /* MEM_COMMIT */, cp, &err);
+    if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
+        if (st == ST_SUCCESS && commit) {
+            tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
+            if (o && o->u.mapping.rsec) {
+                DWORD acc = prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;   /* write-copy: commit as read-write */
+                DWORD err = 0;
+                tt_virtual_alloc(local_base, commit < local_size ? commit : local_size, 0x1000 /* MEM_COMMIT */, cp, &err);
+            }
         }
+        memcpy(base, &local_base, sizeof local_base);
+        memcpy(size, &local_size, sizeof local_size);
     }
     if (__builtin_expect(tt_debug, 0) && st < 0)
         TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
-                 sec, want, offset ? (unsigned long long)offset->QuadPart : 0ull, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+                 sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
     return st;
 }
 static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
                                                ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
-    void *want = base ? *base : NULL;
-    SIZE_T wsz = size ? *size : 0;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    int64_t off_val = 0;
+    if (offset && !tt_probe_read_i64(&offset->QuadPart, &off_val, &pst)) return pst;
+    void *local_base = NULL;
+    SIZE_T local_size = 0;
+    memcpy(&local_base, base, sizeof local_base);
+    memcpy(&local_size, size, sizeof local_size);
+    void *want = local_base;
+    SIZE_T wsz = local_size;
     auto trace = [&](NTSTATUS st) {
         if (__builtin_expect(tt_debug, 0) && st < 0)
             TT_TRACE("NtMapViewOfSectionEx(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
-                     sec, want, offset ? (unsigned long long)offset->QuadPart : 0ull, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+                     sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
         return st;
     };
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return trace(st);
     if (req.Alignment) return trace(ST_INVALID_PARAMETER);   /* views take no alignment requirement (Windows, ntdll virtual.c tests) */
     if (req.LowestStartingAddress || req.HighestEndingAddress) {   /* pick the address, then map there */
-        if (!base || !size) return trace(ST_ACCESS_VIOLATION);
-        if (*base) return trace(ST_INVALID_PARAMETER);
+        if (local_base) return trace(ST_INVALID_PARAMETER);
         if (is_pseudo_handle(sec, true)) return trace(ST_OBJECT_TYPE_MISMATCH);
         tt::Ref o = tt::handle(sec, 0);
         if (!o) return trace(ST_INVALID_HANDLE);
         if (o->type != TT_OBJ_MAPPING) return trace(ST_OBJECT_TYPE_MISMATCH);
-        uint64_t off = offset ? (uint64_t)offset->QuadPart : 0;
-        SIZE_T n = page_up(*size ? *size : (o->u.mapping.size > off ? o->u.mapping.size - off : 0));
+        if (NTSTATUS st = process_status(process)) return trace(st);
+        uint64_t off = (uint64_t)off_val;
+        SIZE_T n = page_up(local_size ? local_size : (o->u.mapping.size > off ? o->u.mapping.size - off : 0));
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = 0x10000;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
             uintptr_t at = tt_vm_find(n, lo, hi, align, false);
             if (at == (uintptr_t)-1) { at = tries ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align); }
             if (!at) return trace(ST_NO_MEMORY);
-            void *b = (void *)at; SIZE_T sz = *size;
+            void *b = (void *)at; SIZE_T sz = local_size;
             NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
-            if (!st) gap_used(lo, hi, at + n);
-            if (st != ST_CONFLICTING_ADDRESSES || tries == 8) { if (!st) { *base = b; *size = sz; } return trace(st); }
+            if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) gap_used(lo, hi, at + n);
+            if (st != ST_CONFLICTING_ADDRESSES || tries == 8) {
+                if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
+                    memcpy(base, &b, sizeof b);
+                    memcpy(size, &sz, sizeof sz);
+                }
+                return trace(st);
+            }
         }
     }
-    return trace(map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot));
+    NTSTATUS st = map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot);
+    if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
+        memcpy(base, &local_base, sizeof local_base);
+        memcpy(size, &local_size, sizeof local_size);
+    }
+    return trace(st);
 }
 static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
 {
@@ -875,9 +1008,35 @@ static WINAPI NTSTATUS tt_NtAreMappedFilesTheSame(const void *a, const void *b)
 /* Bug: NtAllocateVirtualMemory passed everything to VirtualAlloc: zero_bits was ignored (LuaJIT's low-2-GiB
  * allocations landed anywhere), every failure was STATUS_NO_MEMORY, the process handle was not looked at,
  * and base/size came back unrounded for an address inside a page. */
+static NTSTATUS alloc_writeback(pid_t pid, ULONG type, ULONG prot, void **base, SIZE_T *size, void *local_base, SIZE_T local_size)
+{
+    if (!pid && (type & MEM_COMMIT_) && !(type & MEM_RESERVE_)) {
+        DWORD bp = prot & 0xFF;
+        bool denies_write = (prot & 0x100 /* PAGE_GUARD */) ||
+                            (bp != 0x04 && bp != 0x08 && bp != 0x40 && bp != 0x80);
+        if (denies_write) {
+            auto overlaps = [&](const void *ptr, size_t n) {
+                uintptr_t a = (uintptr_t)ptr, e = a + n;
+                uintptr_t lb = (uintptr_t)local_base, le = lb + local_size;
+                return e > lb && a < le;
+            };
+            if (overlaps(base, sizeof *base) || overlaps(size, sizeof *size))
+                return (prot & 0x100) ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+        }
+    }
+    memcpy(base, &local_base, sizeof local_base);
+    memcpy(size, &local_size, sizeof local_size);
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
-    if (!base || !size) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    void *local_base = NULL;
+    SIZE_T local_size = 0;
+    memcpy(&local_base, base, sizeof local_base);
+    memcpy(&local_size, size, sizeof local_size);
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     uintptr_t limit;
@@ -887,17 +1046,25 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, U
     if ((type & ~known) || !(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 | 0x1000000))) return ST_INVALID_PARAMETER_5;   /* AT_ROUND_TO_PAGE, placeholders: not here */
     if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !tt_valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req = {};
-    if (limit && !*base) {   /* with an address the caller chose, zero_bits places nothing */
+    if (limit && !local_base) {   /* with an address the caller chose, zero_bits places nothing */
         uintptr_t max = tt_max_app_address();
-        if (limit < 0x10000 + page_up(*size) - 1) return ST_NO_MEMORY;   /* no room below it (21 zero bits never succeed) */
+        if (limit < 0x10000 + page_up(local_size) - 1) return ST_NO_MEMORY;   /* no room below it (21 zero bits never succeed) */
         req.HighestEndingAddress = (void *)(limit < max ? limit : max);
     }
-    if (pid) return alloc_remote(pid, base, size, type, prot, (uintptr_t)req.HighestEndingAddress);
-    return alloc_ex(base, size, type, prot, req);
+    NTSTATUS st = pid ? alloc_remote(pid, &local_base, &local_size, type, prot, (uintptr_t)req.HighestEndingAddress)
+                      : alloc_ex(&local_base, &local_size, type, prot, req);
+    if (st != ST_SUCCESS) return st;
+    return alloc_writeback(pid, type, prot, base, size, local_base, local_size);
 }
 static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
-    if (!base || !size) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    void *local_base = NULL;
+    SIZE_T local_size = 0;
+    memcpy(&local_base, base, sizeof local_base);
+    memcpy(&local_size, size, sizeof local_size);
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */))) return ST_INVALID_PARAMETER;
@@ -913,19 +1080,23 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
         bool reserve = type & 0x40000, replace = type & 0x4000;
         if (reserve == replace || !(type & MEM_RESERVE_)) return ST_INVALID_PARAMETER;
         if (reserve && ((type & MEM_COMMIT_) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
-        if (replace && !*base) return ST_INVALID_PARAMETER;
+        if (replace && !local_base) return ST_INVALID_PARAMETER;
         return ST_NOT_SUPPORTED;
     }
     if (pid) {   /* another process: an upper limit can be placed there; a lower one or an alignment not (yet) */
         if (req.LowestStartingAddress || req.Alignment) return ST_NOT_SUPPORTED;
-        return alloc_remote(pid, base, size, type, prot, (uintptr_t)req.HighestEndingAddress);
     }
-    return alloc_ex(base, size, type, prot, req);
+    NTSTATUS st = pid ? alloc_remote(pid, &local_base, &local_size, type, prot, (uintptr_t)req.HighestEndingAddress)
+                      : alloc_ex(&local_base, &local_size, type, prot, req);
+    if (st != ST_SUCCESS) return st;
+    return alloc_writeback(pid, type, prot, base, size, local_base, local_size);
 }
 /* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
 static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    if (!base || !size || !tt_mem_writable(base, sizeof *base) || !tt_mem_writable(size, sizeof *size)) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if (type & 2) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
@@ -949,7 +1120,9 @@ static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_
 }
 static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    if (!base || !size || !tt_mem_writable(base, sizeof *base) || !tt_mem_writable(size, sizeof *size)) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if (type & 2) return (NTSTATUS)0xC0000061;
@@ -980,8 +1153,10 @@ static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZ
 }
 static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE_T *size, void *iosb)
 {
-    if (!base || !size || !tt_mem_writable(base, sizeof *base) || !tt_mem_writable(size, sizeof *size) ||
-        (iosb && !tt_mem_writable(iosb, 2 * sizeof(ULONG_PTR)))) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    if (iosb && !tt_probe_write_range(iosb, 2 * sizeof(ULONG_PTR), &pst)) return pst;
     if (NTSTATUS st = process_status(process)) return st;
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
@@ -1038,6 +1213,7 @@ static_assert(offsetof(CFG_CALL_TARGET_LIST_INFO_, FileOffset) == (TT_64 ? 32 : 
 static NTSTATUS vm_check_process(HANDLE process, DWORD need_any, bool *self_out)
 {
     if (process == (HANDLE)(LONG_PTR)-1) { *self_out = true; return ST_SUCCESS; }
+    if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(process, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
@@ -1050,15 +1226,15 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
                                                         ULONG_PTR count, void *addresses,
                                                         void *info, ULONG info_len)
 {
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
     switch (info_class) {
     case 0: { /* VmPrefetchInformation */
         if (!info) return ST_INVALID_PARAMETER_5;
         if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
-        if (!tt_mem_readable(info, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(info, sizeof(ULONG), &pst)) return pst;
         if (!count) return ST_INVALID_PARAMETER_3;
-        if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_) || !addresses ||
-            !tt_mem_readable(addresses, count * sizeof(VM_RANGE_ENTRY_)))
-            return ST_ACCESS_VIOLATION;
+        if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_)) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x18 /* PROCESS_VM_OPERATION | PROCESS_VM_READ */, &self)) return st;
         ULONG flags = 0;
@@ -1095,11 +1271,10 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
     case 1: { /* VmPagePriorityInformation */
         if (!info) return ST_INVALID_PARAMETER_5;
         if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
-        if (!tt_mem_readable(info, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(info, sizeof(ULONG), &pst)) return pst;
         if (!count) return ST_INVALID_PARAMETER_3;
-        if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_) || !addresses ||
-            !tt_mem_readable(addresses, count * sizeof(VM_RANGE_ENTRY_)))
-            return ST_ACCESS_VIOLATION;
+        if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_)) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         ULONG prio = 0;
@@ -1118,9 +1293,9 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         if (info_len != sizeof(CFG_CALL_TARGET_LIST_INFO_) &&
             info_len != offsetof(CFG_CALL_TARGET_LIST_INFO_, Section))
             return ST_INVALID_PARAMETER_6;
-        if (!tt_mem_readable(info, info_len)) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(info, info_len, &pst)) return pst;
         if (count != 1) return ST_INVALID_PARAMETER_3;
-        if (!addresses || !tt_mem_readable(addresses, sizeof(VM_RANGE_ENTRY_))) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(addresses, sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         VM_RANGE_ENTRY_ range;
@@ -1130,12 +1305,12 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         CFG_CALL_TARGET_LIST_INFO_ cfg = {};
         memcpy(&cfg, info, info_len);
         if (cfg.Reserved) return ST_INVALID_PARAMETER_5;
-        if (cfg.NumberOfEntriesProcessed && !tt_mem_writable(cfg.NumberOfEntriesProcessed, sizeof(ULONG)))
-            return ST_ACCESS_VIOLATION;
+        if (cfg.NumberOfEntriesProcessed && !tt_probe_write_range(cfg.NumberOfEntriesProcessed, sizeof(ULONG), &pst))
+            return pst;
         if (cfg.NumberOfEntries > 0) {
-            if (cfg.NumberOfEntries > SIZE_MAX / sizeof(CFG_CALL_TARGET_INFO_) || !cfg.CallTargetInfo ||
-                !tt_mem_writable(cfg.CallTargetInfo, cfg.NumberOfEntries * sizeof(CFG_CALL_TARGET_INFO_)))
-                return ST_ACCESS_VIOLATION;
+            if (cfg.NumberOfEntries > SIZE_MAX / sizeof(CFG_CALL_TARGET_INFO_)) return ST_ACCESS_VIOLATION;
+            if (!tt_probe_write_range(cfg.CallTargetInfo, cfg.NumberOfEntries * sizeof(CFG_CALL_TARGET_INFO_), &pst))
+                return pst;
         }
         for (ULONG i = 0; i < cfg.NumberOfEntries; i++) {
             CFG_CALL_TARGET_INFO_ ent;
@@ -1204,7 +1379,9 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 {
     const NTSTATUS LENGTH_MISMATCH = (NTSTATUS)0xC0000004;
     if (len < sizeof(ULONG_PTR)) return LENGTH_MISMATCH;
-    if (!buf || !tt_mem_writable(buf, len) || (ret && !tt_mem_writable(ret, sizeof *ret))) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(buf, len, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
     char *out = (char *)buf + sizeof(ULONG_PTR);
     SIZE_T cap = (len - sizeof(ULONG_PTR)) / sizeof(ULONG_PTR), n = 0;
     const uintptr_t top = tt_max_app_address();
@@ -1302,9 +1479,9 @@ static WINAPI HANDLE tt_CreateFileMapping2(HANDLE file, void *sa, ULONG access, 
     ADDR_REQ req;
     NTSTATUS st = ext_params(params, count, &req);
     HANDLE h = NULL;
-    if (st || req.Alignment || req.LowestStartingAddress) tt_set_last_error(ERROR_INVALID_PARAMETER);
-    else h = create_mapping(file, sa, prot | attrs, (DWORD)(size >> 32), (DWORD)size, name, 0);
-    if (h) tt_handle_set_access(h, tt_section_access(access));
+    if (st || req.Alignment || req.LowestStartingAddress)
+        tt_set_last_error((st == ST_ACCESS_VIOLATION || st == (NTSTATUS)0x80000001) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+    else h = tt_create_section_mapping(file, sa, prot | attrs, (DWORD)(size >> 32), (DWORD)size, name, access, true);
     TRACE_MAP("CreateFileMapping2", name, access, h);
     return h;
 }

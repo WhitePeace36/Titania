@@ -1148,6 +1148,22 @@ DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
     *pid = o->u.process.pid;
     return 0;
 }
+NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
+{
+    *pid = 0;
+    if (p == (HANDLE)(LONG_PTR)-1) return 0;
+    LONG_PTR v = (LONG_PTR)p;
+    if (v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    tt::Ref o = tt::handle(p, 0);
+    if (!o) return (NTSTATUS)0xC0000008;                                       /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
+    DWORD granted = tt_handle_access(p);
+    if (granted && (granted & need) != need) return (NTSTATUS)0xC0000022;     /* STATUS_ACCESS_DENIED */
+    if (o->u.process.pid == getpid()) return 0;
+    tt_spawn_wait_setup(p);   /* a child that was just created: once its image and imports are mapped */
+    *pid = o->u.process.pid;
+    return 0;
+}
 NTSTATUS tt_vm_status(DWORD err, int op)
 {
     switch (err) {

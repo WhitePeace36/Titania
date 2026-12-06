@@ -22,8 +22,6 @@
 #include <linux/userfaultfd.h>
 #include <vector>
 
-extern bool tt_mem_writable(void *p, size_t n);
-
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
 int uffd = -2, pagemap = -1;   /* -2: not tried yet; -1: not supported */
@@ -93,6 +91,8 @@ void tt_write_watch_rearm(void *addr, size_t size)
 static NTSTATUS ww_check_process(HANDLE process)
 {
     if (process == (HANDLE)(LONG_PTR)-1) return 0;
+    LONG_PTR pv = (LONG_PTR)process;
+    if (pv == -2 || pv == -4 || pv == -5 || pv == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref r = tt::handle(process, 0);
     if (!r) return (NTSTATUS)0xC0000008;                               /* STATUS_INVALID_HANDLE */
     if (r->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;       /* STATUS_OBJECT_TYPE_MISMATCH */
@@ -119,13 +119,15 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
                                           void **addrs, ULONG_PTR *count, ULONG *gran)
 {
     constexpr NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005, ST_BAD_PARAM = (NTSTATUS)0xC000000D;
-    if (!count || !tt_mem_writable(count, sizeof(ULONG_PTR))) return ST_ACC_VIOL;
-    if (!gran || !tt_mem_writable(gran, sizeof(ULONG))) return ST_ACC_VIOL;
+    NTSTATUS pst = ST_ACC_VIOL;
+    if (!tt_probe_write_range(count, sizeof(ULONG_PTR), &pst)) return pst;
+    if (!tt_probe_write_range(gran, sizeof(ULONG), &pst)) return pst;
     if (NTSTATUS st = ww_check_process(process)) return st;
     ULONG_PTR want = 0;
     memcpy(&want, count, sizeof want);
     if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !want) return ST_BAD_PARAM;
-    if (want > SIZE_MAX / sizeof(void *) || !addrs || !tt_mem_writable(addrs, want * sizeof(void *))) return ST_ACC_VIOL;
+    if (want > SIZE_MAX / sizeof(void *)) return ST_ACC_VIOL;
+    if (!tt_probe_write_range(addrs, want * sizeof(void *), &pst)) return pst;
     uintptr_t a = 0, e = 0;
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
     tt::ScopedLock l(ww_lock);
@@ -173,7 +175,7 @@ static WINAPI UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size, void *
 {
     NTSTATUS st = tt_NtGetWriteWatch((HANDLE)(LONG_PTR)-1, flags, base, size, addrs, count, gran);
     if (!st) return 0;
-    tt_set_last_error(st == (NTSTATUS)0xC0000005 ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+    tt_set_last_error((st == (NTSTATUS)0xC0000005 || st == (NTSTATUS)0x80000001) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
     return ~0u;
 }
 static WINAPI UINT tt_ResetWriteWatch(void *base, SIZE_T size)
