@@ -882,6 +882,9 @@ pthread_mutex_t pdb_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, PdbEntry> pdb_handles;
 uint32_t pdb_next_id = 1;
 
+pthread_mutex_t perm_layer_lock = PTHREAD_MUTEX_INITIALIZER;
+constexpr DWORD PERM_LAYER_VALID_FLAGS_ = 0x7u; /* 0x1: '!', 0x2: '#', 0x4: '~' */
+
 bool sdb_valid_handle(HSDB hsdb)
 {
     if (!hsdb) return false;
@@ -970,23 +973,59 @@ bool read_perm_layers_hive(HANDLE root, const std::u16string &exe_path, std::vec
 std::u16string normalize_sdb_path(const std::u16string &raw, DWORD path_type)
 {
     if (path_type == SDB_PATH_NT_) {
-        if (raw.size() >= 4 &&
-            raw[0] == u'\\' && raw[1] == u'?' && raw[2] == u'?' && raw[3] == u'\\') {
-            if (raw.size() >= 8 &&
-                (raw[4] == u'U' || raw[4] == u'u') &&
-                (raw[5] == u'N' || raw[5] == u'n') &&
-                (raw[6] == u'C' || raw[6] == u'c') &&
-                raw[7] == u'\\') {
-                return std::u16string(u"\\\\") + raw.substr(8);
-            }
-            return raw.substr(4);
-        }
+        static const char16_t nt_pfx[] = u"\\??\\";
+        static const char16_t dosdev_pfx[] = u"\\DosDevices\\";
+        static const char16_t unc_pfx[] = u"UNC\\";
         static const char16_t sysroot[] = u"\\SystemRoot\\";
+        auto strip_dev = [&](size_t plen) -> std::u16string {
+            std::u16string rest = raw.substr(plen);
+            if (rest.size() >= 4 && u16_ascii_ieq(rest.substr(0, 4), unc_pfx))
+                return std::u16string(u"\\\\") + rest.substr(4);
+            return rest;
+        };
+        if (raw.size() >= 4 && u16_ascii_ieq(raw.substr(0, 4), nt_pfx))
+            return strip_dev(4);
+        constexpr size_t ddlen = sizeof(dosdev_pfx) / sizeof(dosdev_pfx[0]) - 1;
+        if (raw.size() >= ddlen && u16_ascii_ieq(raw.substr(0, ddlen), dosdev_pfx))
+            return strip_dev(ddlen);
         constexpr size_t srlen = sizeof(sysroot) / sizeof(sysroot[0]) - 1;
         if (raw.size() >= srlen && u16_ascii_ieq(raw.substr(0, srlen), sysroot))
             return std::u16string(u"C:\\Windows\\") + raw.substr(srlen);
     }
     return raw;
+}
+
+bool set_perm_layer_keys_locked(const std::u16string &exe_path, const std::vector<std::u16string> &tokens, BOOL machine)
+{
+    HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ : (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */;
+    if (tokens.empty()) {
+        auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+        auto rdel = (apphelp_reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
+        auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        if (!ropen || !rdel || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
+        HANDLE hk = nullptr;
+        LONG r = ropen(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, 0x0002 /* KEY_SET_VALUE */, &hk);
+        if (r == 2 /* ERROR_FILE_NOT_FOUND */) return true;
+        if (r != 0) { tt_set_last_error((DWORD)r); return false; }
+        r = rdel(hk, (const WCHAR *)exe_path.c_str());
+        rclose(hk);
+        if (r != 0 && r != 2 /* ERROR_FILE_NOT_FOUND */) { tt_set_last_error((DWORD)r); return false; }
+        return true;
+    }
+
+    std::u16string joined = join_layer_tokens(tokens);
+    auto rcreate = (apphelp_reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rset = (apphelp_reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!rcreate || !rset || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
+    HANDLE hk = nullptr;
+    LONG r = rcreate(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &hk, nullptr);
+    if (r != 0) { tt_set_last_error((DWORD)r); return false; }
+    r = rset(hk, (const WCHAR *)exe_path.c_str(), 0, 1 /* REG_SZ */,
+             (const BYTE *)joined.c_str(), (DWORD)((joined.size() + 1) * sizeof(WCHAR)));
+    rclose(hk);
+    if (r != 0) { tt_set_last_error((DWORD)r); return false; }
+    return true;
 }
 
 bool sdb_parse_tag_header(const std::vector<BYTE> &data, size_t off, size_t limit,
@@ -1304,10 +1343,12 @@ static WINAPI BOOL tt_SdbGetPermLayerKeys(LPCWSTR path, LPWSTR layers, DWORD *si
     }
 
     std::vector<std::u16string> tokens;
+    pthread_mutex_lock(&perm_layer_lock);
     if (flags & GPLK_MACHINE_)
         read_perm_layers_hive((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, exe_path, tokens);
     if (flags & GPLK_USER_)
         read_perm_layers_hive((HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, exe_path, tokens);
+    pthread_mutex_unlock(&perm_layer_lock);
 
     if (tokens.empty()) {
         store_u32(size, 0);
@@ -1319,12 +1360,13 @@ static WINAPI BOOL tt_SdbGetPermLayerKeys(LPCWSTR path, LPWSTR layers, DWORD *si
     DWORD need = (DWORD)((joined.size() + 1) * sizeof(WCHAR));
     DWORD cap = 0;
     memcpy(&cap, size, sizeof(DWORD));
-    store_u32(size, need);
     if (!layers || cap < need) {
+        store_u32(size, need);
         tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
         return FALSE;
     }
     if (!tt_mem_writable(layers, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    store_u32(size, need);
     memcpy(layers, joined.c_str(), need);
     return TRUE;
 }
@@ -1343,70 +1385,61 @@ static WINAPI BOOL tt_SdbSetPermLayerKeys(LPCWSTR path, LPCWSTR layers, BOOL mac
         split_layer_tokens(raw_layers, tokens);
     }
 
-    HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ : (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */;
-    if (tokens.empty()) {
-        auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-        auto rdel = (apphelp_reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-        auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-        if (!ropen || !rdel || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-        HANDLE hk = nullptr;
-        LONG r = ropen(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, 0x0002 /* KEY_SET_VALUE */, &hk);
-        if (r == 2 /* ERROR_FILE_NOT_FOUND */) return TRUE;
-        if (r != 0) { tt_set_last_error((DWORD)r); return FALSE; }
-        r = rdel(hk, (const WCHAR *)exe_path.c_str());
-        rclose(hk);
-        if (r != 0 && r != 2 /* ERROR_FILE_NOT_FOUND */) { tt_set_last_error((DWORD)r); return FALSE; }
-        return TRUE;
-    }
-
-    std::u16string joined = join_layer_tokens(tokens);
-    auto rcreate = (apphelp_reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (apphelp_reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!rcreate || !rset || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    HANDLE hk = nullptr;
-    LONG r = rcreate(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &hk, nullptr);
-    if (r != 0) { tt_set_last_error((DWORD)r); return FALSE; }
-    r = rset(hk, (const WCHAR *)exe_path.c_str(), 0, 1 /* REG_SZ */,
-             (const BYTE *)joined.c_str(), (DWORD)((joined.size() + 1) * sizeof(WCHAR)));
-    rclose(hk);
-    if (r != 0) { tt_set_last_error((DWORD)r); return FALSE; }
-    return TRUE;
+    pthread_mutex_lock(&perm_layer_lock);
+    bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
+    pthread_mutex_unlock(&perm_layer_lock);
+    return ok ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_SetPermLayerState(LPCWSTR path, LPCWSTR layer, DWORD flags, BOOL machine, BOOL set)
 {
-    (void)flags;
-    if (!path || !layer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~PERM_LAYER_VALID_FLAGS_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string exe_path, tok;
-    if (!read_wstr(path, exe_path) || !read_wstr(layer, tok)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty() || tok.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    for (char16_t c : tok) {
-        if (is_wspace(c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (layer) {
+        if (!read_wstr(layer, tok)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        for (char16_t c : tok) {
+            if (is_wspace(c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
     }
+    if (tok.empty() && flags == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+
+    static const struct { DWORD bit; char16_t ch; } signifiers[] = {
+        { 0x1u, u'!' }, { 0x2u, u'#' }, { 0x4u, u'~' },
+    };
 
     HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ : (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */;
+    pthread_mutex_lock(&perm_layer_lock);
     std::vector<std::u16string> tokens;
     read_perm_layers_hive(root, exe_path, tokens);
 
-    if (set) {
-        bool exists = false;
-        for (const auto &e : tokens) {
-            if (u16_ascii_ieq(e, tok)) { exists = true; break; }
+    auto toggle_token = [&](const std::u16string &t, bool front) {
+        if (set) {
+            for (const auto &e : tokens) {
+                if (u16_ascii_ieq(e, t)) return;
+            }
+            if (front) tokens.insert(tokens.begin(), t);
+            else tokens.push_back(t);
+        } else {
+            std::vector<std::u16string> kept;
+            kept.reserve(tokens.size());
+            for (auto &e : tokens) {
+                if (!u16_ascii_ieq(e, t)) kept.push_back(std::move(e));
+            }
+            tokens = std::move(kept);
         }
-        if (!exists) tokens.push_back(std::move(tok));
-    } else {
-        std::vector<std::u16string> kept;
-        kept.reserve(tokens.size());
-        for (auto &e : tokens) {
-            if (!u16_ascii_ieq(e, tok)) kept.push_back(std::move(e));
-        }
-        tokens = std::move(kept);
-    }
+    };
 
-    std::u16string joined = join_layer_tokens(tokens);
-    return tt_SdbSetPermLayerKeys((const WCHAR *)exe_path.c_str(),
-                                  joined.empty() ? nullptr : (const WCHAR *)joined.c_str(), machine);
+    for (const auto &sg : signifiers) {
+        if (flags & sg.bit) toggle_token(std::u16string(1, sg.ch), true);
+    }
+    if (!tok.empty()) toggle_token(tok, false);
+
+    bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
+    pthread_mutex_unlock(&perm_layer_lock);
+    return ok ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_ShimFlushCache(HWND hwnd, HINSTANCE hinst, LPCSTR cmdline, int show)
