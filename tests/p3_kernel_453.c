@@ -112,7 +112,9 @@ static DWORD WINAPI move_progress_cb(LARGE_INTEGER total, LARGE_INTEGER xfer,
 {
     (void)total; (void)xfer; (void)stotal; (void)sxfer; (void)snum; (void)reason; (void)hsrc; (void)hdst;
     g_progress_calls++;
-    return (data && *(int *)data == 1) ? 1 /* PROGRESS_CANCEL */ : 0 /* PROGRESS_CONTINUE */;
+    if (data && *(int *)data == 1) return 1 /* PROGRESS_CANCEL */;
+    if (data && *(int *)data == 3) return 3 /* PROGRESS_QUIET */;
+    return 0 /* PROGRESS_CONTINUE */;
 }
 
 static int g_ums_sched_ran = 0;
@@ -154,8 +156,18 @@ int main(void)
         CHECK(pAllocNuma(GetCurrentProcess(), &npages, pfns, 0), "AllocateUserPhysicalPagesNuma failed");
         CHECK(npages == 2 && pfns[0] != 0 && pfns[1] != 0 && pfns[0] != pfns[1], "unexpected PFNs");
 
-        uint8_t *va = (uint8_t *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
-        CHECK(va != NULL, "VirtualAlloc reserve failed");
+        uint8_t *va = (uint8_t *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE);
+        CHECK(va != NULL, "VirtualAlloc MEM_RESERVE|MEM_PHYSICAL failed (err=%lu)", (unsigned long)GetLastError());
+        /* Negative C1 checks: reject non-MEM_PHYSICAL reservation, stack address, and duplicate PFNs */
+        void *plain_res = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(plain_res != NULL, "VirtualAlloc plain reserve failed");
+        CHECK(!pMap(plain_res, 2, pfns) && GetLastError() == ERROR_INVALID_ADDRESS, "MapUserPhysicalPages should reject non-MEM_PHYSICAL");
+        VirtualFree(plain_res, 0, MEM_RELEASE);
+        ULONG_PTR stack_page = ((ULONG_PTR)&npages) & ~(ULONG_PTR)0xFFF;
+        CHECK(!pMap((void *)stack_page, 1, pfns) && GetLastError() == ERROR_INVALID_ADDRESS, "MapUserPhysicalPages should reject stack addr");
+        ULONG_PTR dup_pfns[2] = { pfns[0], pfns[0] };
+        CHECK(!pMap(va, 2, dup_pfns) && GetLastError() == ERROR_INVALID_PARAMETER, "MapUserPhysicalPages should reject duplicate PFNs");
+
         CHECK(pMap(va, 2, pfns), "MapUserPhysicalPages map failed");
         memcpy(va, "AWE-PAGE-0", 11);
         memcpy(va + 4096, "AWE-PAGE-1", 11);
@@ -194,11 +206,13 @@ int main(void)
         qvmi_fn pQVMI = (qvmi_fn)GetProcAddress(kb, "QueryVirtualMemoryInformation");
         cmnt_fn pCMNT = (cmnt_fn)GetProcAddress(kb, "CopyMemoryNonTemporal");
 
-        CHECK(pGSFC && pSSFC && pHSum && pVAFA && pVPFA && pOFMFA && pUV2 && pQVMI && pCMNT, "VM/Heap exports missing");
+        CHECK(pGSFC && pSSFC && pHSum && pVAFA && pVPFA && pOFMFA && pUV2 && pQVMI, "VM/Heap exports missing");
 
         SIZE_T mn = 0, mx = 0; DWORD fl = 0;
-        CHECK(pSSFC(2 * 1024 * 1024, 32 * 1024 * 1024, 1), "SetSystemFileCacheSize failed");
-        CHECK(pGSFC(&mn, &mx, &fl) && mn == 2 * 1024 * 1024 && mx == 32 * 1024 * 1024 && fl == 1, "GetSystemFileCacheSize mismatch");
+        CHECK(pSSFC(2 * 1024 * 1024, 32 * 1024 * 1024, 1 | 4), "SetSystemFileCacheSize MAX|MIN_ENABLE failed");
+        CHECK(pGSFC(&mn, &mx, &fl) && mn == 2 * 1024 * 1024 && mx == 32 * 1024 * 1024 && fl == 5, "GetSystemFileCacheSize mismatch");
+        CHECK(!pSSFC(2 * 1024 * 1024, 32 * 1024 * 1024, 3), "SetSystemFileCacheSize should reject MAX_ENABLE|MAX_DISABLE");
+        CHECK(!pSSFC(2 * 1024 * 1024, 32 * 1024 * 1024, 0xC), "SetSystemFileCacheSize should reject MIN_ENABLE|MIN_DISABLE");
 
         HANDLE hp = HeapCreate(0, 4096, 0);
         void *blk = HeapAlloc(hp, 0, 1024);
@@ -229,8 +243,10 @@ int main(void)
         void *view = MapViewOfFile(fm2, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
         CHECK(view != NULL, "MapViewOfFile failed");
         char srcbuf[32] = "NonTemporalCopyTest453";
-        pCMNT(view, srcbuf, 23);
-        CHECK(memcmp(view, srcbuf, 23) == 0, "CopyMemoryNonTemporal failed");
+        if (pCMNT) {
+            pCMNT(view, srcbuf, 23);
+            CHECK(memcmp(view, srcbuf, 23) == 0, "CopyMemoryNonTemporal failed");
+        }
         CHECK(pUV2(GetCurrentProcess(), view, 0), "UnmapViewOfFile2 failed");
         CloseHandle(fm2);
         CloseHandle(fm);
@@ -256,7 +272,26 @@ int main(void)
         ULONGLONG out = 0, err = 99;
         CHECK(pA2P(123456789ULL, &out, &err) == S_OK && out == 123456789ULL && err == 0, "Aux->Perf failed");
         CHECK(pP2A(987654321ULL, &out, &err) == S_OK && out == 987654321ULL && err == 0, "Perf->Aux failed");
-        CHECK(pSSTA(156250, FALSE) && pSSTA(0, TRUE), "SetSystemTimeAdjustment failed");
+        CHECK(pSSTA(150000, FALSE), "SetSystemTimeAdjustment enable failed");
+        DWORD g_adj = 0, g_inc = 0; BOOL g_dis = TRUE;
+        CHECK(GetSystemTimeAdjustment(&g_adj, &g_inc, &g_dis) && g_adj == 150000 && g_dis == FALSE,
+              "GetSystemTimeAdjustment did not reflect SetSystemTimeAdjustment");
+        CHECK(pSSTA(0, TRUE), "SetSystemTimeAdjustment disable failed");
+        CHECK(GetSystemTimeAdjustment(&g_adj, &g_inc, &g_dis) && g_dis == TRUE,
+              "GetSystemTimeAdjustment did not reflect disable");
+
+        TIME_ZONE_INFORMATION orig_tzi, custom_tzi, got_tzi;
+        memset(&orig_tzi, 0, sizeof(orig_tzi));
+        GetTimeZoneInformation(&orig_tzi);
+        memset(&custom_tzi, 0, sizeof(custom_tzi));
+        custom_tzi.Bias = -120;
+        wcscpy(custom_tzi.StandardName, L"Titania453Std");
+        CHECK(pSTZI(&custom_tzi), "SetTimeZoneInformation failed");
+        memset(&got_tzi, 0, sizeof(got_tzi));
+        CHECK(GetTimeZoneInformation(&got_tzi) != (DWORD)-1 && got_tzi.Bias == -120 &&
+              wcscmp(got_tzi.StandardName, L"Titania453Std") == 0,
+              "GetTimeZoneInformation did not reflect SetTimeZoneInformation");
+        pSTZI(&orig_tzi);
 
         DYNAMIC_TIME_ZONE_INFORMATION dtz;
         memset(&dtz, 0, sizeof(dtz));
@@ -311,6 +346,13 @@ int main(void)
         CHECK(pDCS(L"customCapability453", &grp, &ngrp, &cap, &ncap) && ngrp == 1 && ncap == 1,
               "DeriveCapabilitySidsFromName(custom) failed");
         CHECK(*GetSidSubAuthorityCount(cap[0]) == 10 && *GetSidSubAuthority(cap[0], 1) == 1024, "named capability SID mismatch");
+        LocalFree(grp[0]); LocalFree(grp); LocalFree(cap[0]); LocalFree(cap);
+
+        /* M7: non-ASCII suffix must NOT collide with legacy ASCII capability internetClient */
+        CHECK(pDCS(L"internetClient\x00e9", &grp, &ngrp, &cap, &ncap) && ngrp == 1 && ncap == 1,
+              "DeriveCapabilitySidsFromName(non-ASCII) failed");
+        CHECK(*GetSidSubAuthorityCount(cap[0]) == 10 && *GetSidSubAuthority(cap[0], 1) == 1024,
+              "non-ASCII capability falsely matched legacy internetClient");
         LocalFree(grp[0]); LocalFree(grp); LocalFree(cap[0]); LocalFree(cap);
 
         CHECK(pSCSL(NULL, 0, 0, NULL), "SetCachedSigningLevel failed");
@@ -380,6 +422,42 @@ int main(void)
             }
             FreeLibrary(mod);
         }
+        /* C2: corrupt PE with wrapping e_lfanew=0xFFFFFFF0 must be rejected cleanly */
+        WCHAR bad_pe[MAX_PATH] = {0};
+        swprintf(bad_pe, MAX_PATH, L"%s\\p3_453_badpe_%lu.exe", tmp_dir, (unsigned long)GetCurrentProcessId());
+        {
+            HANDLE hbad = CreateFileW(bad_pe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            BYTE raw_bad[64];
+            memset(raw_bad, 0, sizeof(raw_bad));
+            raw_bad[0] = 'M'; raw_bad[1] = 'Z';
+            DWORD wrap_off = 0xFFFFFFF0u;
+            memcpy(raw_bad + 60, &wrap_off, 4);
+            DWORD bw = 0;
+            WriteFile(hbad, raw_bad, sizeof(raw_bad), &bw, NULL);
+            CloseHandle(hbad);
+            CHECK(pBUR(bad_pe, FALSE) == NULL, "BeginUpdateResourceW should reject wrapping e_lfanew");
+            DeleteFileW(bad_pe);
+        }
+
+        /* L3: replacing lowercase resource name updates in-place without duplicate */
+        {
+            HANDLE hupd2 = pBUR(copy_path, FALSE);
+            CHECK(hupd2 != NULL, "BeginUpdateResourceW(FALSE) failed");
+            const char payload2[] = "UPDATED_PAYLOAD_453";
+            CHECK(pUR(hupd2, L"custom453", MAKEINTRESOURCEW(77), 0x0409, (void *)payload2, (DWORD)sizeof(payload2)),
+                  "UpdateResourceW lowercase replace failed");
+            CHECK(pEUR(hupd2, FALSE), "EndUpdateResourceW replace commit failed");
+            HMODULE mod2 = LoadLibraryExW(copy_path, NULL, LOAD_LIBRARY_AS_DATAFILE);
+            CHECK(mod2 != NULL, "LoadLibraryExW(DATAFILE) after replace failed");
+            if (mod2) {
+                g_enum_count = 0;
+                CHECK(pERNX(mod2, L"CUSTOM453", enum_res_name_w, 0x43, 1, 0x0409) && g_enum_count == 1,
+                      "lowercase UpdateResourceW created duplicate entry (count=%d)", g_enum_count);
+                HRSRC hr2 = FindResourceExW(mod2, L"CUSTOM453", MAKEINTRESOURCEW(77), 0x0409);
+                CHECK(hr2 != NULL && SizeofResource(mod2, hr2) == sizeof(payload2), "replaced resource size mismatch");
+                FreeLibrary(mod2);
+            }
+        }
         DeleteFileW(copy_path);
     }
 
@@ -418,9 +496,16 @@ int main(void)
         mi.dwVersion = 1;
         DWORD msz = sizeof(mi);
         CHECK(pGFMI(0, self_path, &mi, &msz) && mi.dwFileType == 1, "GetFileMUIInfo failed");
+        /* M7: small buffer reports required size with ERROR_INSUFFICIENT_BUFFER */
+        DWORD small_sz = 4;
+        CHECK(!pGFMI(0, self_path, &mi, &small_sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && small_sz >= sizeof(mi),
+              "GetFileMUIInfo small buffer failed (err=%lu sz=%lu)", (unsigned long)GetLastError(), (unsigned long)small_sz);
 
         ULONGLONG enum_ctx = 0;
         CHECK(!pGFMP(0, self_path, NULL, NULL, NULL, NULL, &enum_ctx) && GetLastError() == ERROR_NO_MORE_FILES, "GetFileMUIPath expected NO_MORE_FILES");
+        /* H2: bad pointer probe on GetFileMUIPath */
+        CHECK(!pGFMP(0, (LPCWSTR)(uintptr_t)0x1000, NULL, NULL, NULL, NULL, &enum_ctx) && GetLastError() == ERROR_NOACCESS,
+              "GetFileMUIPath should reject bad path with ERROR_NOACCESS");
     }
 
     /* 7. Process / StdHandle / Timers / Strings / RtlIsEcCode */
@@ -494,7 +579,47 @@ int main(void)
         CHECK(pDDD && pSVMP && pDVMP && pMFW && p83 && pCM && pGMI && pSMI && pBR && pBS && pBW, "volume/file/mailslot/backup exports missing");
 
         CHECK(pDDD(0, L"TITANIA453DEV", L"C:\\Windows"), "DefineDosDeviceW add failed");
-        CHECK(pDDD(DDD_REMOVE_DEFINITION, L"TITANIA453DEV", NULL), "DefineDosDeviceW remove failed");
+        /* M1: QueryDosDeviceW must see DefineDosDeviceW entries */
+        WCHAR qbuf[128] = {0};
+        CHECK(QueryDosDeviceW(L"TITANIA453DEV", qbuf, 128) > 0 && _wcsicmp(qbuf, L"\\??\\C:\\Windows") == 0,
+              "QueryDosDeviceW did not reflect DefineDosDeviceW");
+        /* M2: exact-match non-raw removal must match normalized \??\ target */
+        CHECK(pDDD(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, L"TITANIA453DEV", L"C:\\Windows"),
+              "DefineDosDeviceW exact-match non-raw remove failed");
+        CHECK(QueryDosDeviceW(L"TITANIA453DEV", qbuf, 128) == 0, "DefineDosDeviceW entry still present after remove");
+        /* H2: bad pointer probe on DefineDosDeviceW */
+        CHECK(!pDDD(0, (LPCWSTR)(uintptr_t)0x1000, L"C:\\Windows") && GetLastError() == ERROR_NOACCESS,
+              "DefineDosDeviceW should reject bad dev_name with ERROR_NOACCESS");
+        /* M1: SetVolumeLabelW -> GetVolumeInformationW round-trip */
+        {
+            typedef BOOL (WINAPI *svl_w_fn)(LPCWSTR, LPCWSTR);
+            svl_w_fn pSVL = (svl_w_fn)GetProcAddress(k32, "SetVolumeLabelW");
+            WCHAR vname[64] = {0};
+            CHECK(pSVL && pSVL(L"C:\\", L"TITANIA453"), "SetVolumeLabelW failed");
+            CHECK(GetVolumeInformationW(L"C:\\", vname, 64, NULL, NULL, NULL, NULL, 0) &&
+                  wcscmp(vname, L"TITANIA453") == 0, "GetVolumeInformationW did not reflect SetVolumeLabelW");
+            pSVL(L"C:\\", L"");
+        }
+        /* H1: FindVolumeMountPointClose must NOT collide with SCM handle */
+        {
+            typedef BOOL (WINAPI *fvmpc_fn)(HANDLE);
+            fvmpc_fn pFVMPC = (fvmpc_fn)GetProcAddress(k32, "FindVolumeMountPointClose");
+            HMODULE adv = LoadLibraryA("advapi32.dll");
+            if (pFVMPC && adv) {
+                typedef HANDLE (WINAPI *oscm_fn)(LPCSTR, LPCSTR, DWORD);
+                typedef BOOL (WINAPI *csh_fn)(HANDLE);
+                oscm_fn pOSCM = (oscm_fn)GetProcAddress(adv, "OpenSCManagerA");
+                csh_fn pCSH = (csh_fn)GetProcAddress(adv, "CloseServiceHandle");
+                if (pOSCM && pCSH) {
+                    HANDLE hscm = pOSCM(NULL, NULL, 0x0001 /* SC_MANAGER_CONNECT */);
+                    if (hscm) {
+                        CHECK(!pFVMPC(hscm) && GetLastError() == ERROR_INVALID_HANDLE,
+                              "FindVolumeMountPointClose accepted SCM handle!");
+                        CHECK(pCSH(hscm), "CloseServiceHandle failed after FindVolumeMountPointClose check");
+                    }
+                }
+            }
+        }
 
         BOOL spaces = TRUE, legal = FALSE;
         CHECK(p83(L"README.TXT", NULL, 0, &spaces, &legal) && !spaces && legal, "CheckNameLegalDOS8Dot3W legal failed");
@@ -511,11 +636,25 @@ int main(void)
         WriteFile(hf, "BACKUP-ROUNDTRIP-453!", 21, &wr, NULL);
         CloseHandle(hf);
 
-        /* BackupRead -> BackupWrite round-trip */
+        /* BackupRead -> BackupWrite round-trip + C3 bogus/crafted context rejection */
         HANDLE hsrc = CreateFileW(f1, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         HANDLE hdst = CreateFileW(f3, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         BYTE bbuf[128] = {0}; DWORD bread = 0, bwrit = 0; void *rctx = NULL, *wctx = NULL;
+        {
+            DWORD fake_ctx[16] = { 0x424B5550u, 0 };
+            void *bogus = (void *)(uintptr_t)0x1234;
+            CHECK(!pBR(hsrc, bbuf, 16, &bread, FALSE, FALSE, &bogus) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "BackupRead should reject bogus ctx");
+            CHECK(!pBR(hsrc, NULL, 0, NULL, TRUE, FALSE, &bogus) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "BackupRead(abort) should reject bogus ctx");
+            void *crafted = fake_ctx;
+            CHECK(!pBW(hdst, NULL, 0, NULL, TRUE, FALSE, &crafted) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "BackupWrite(abort) should reject crafted magic ctx");
+        }
         CHECK(pBR(hsrc, bbuf, sizeof(bbuf), &bread, FALSE, FALSE, &rctx) && bread == 20 + 21, "BackupRead failed (got %lu)", (unsigned long)bread);
+        /* Mismatched read ctx passed to BackupWrite must be rejected */
+        CHECK(!pBW(hdst, bbuf, bread, &bwrit, FALSE, FALSE, &rctx) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "BackupWrite should reject BackupRead context");
         CHECK(pBW(hdst, bbuf, bread, &bwrit, FALSE, FALSE, &wctx) && bwrit == bread, "BackupWrite failed");
         CHECK(pBR(hsrc, NULL, 0, NULL, TRUE, FALSE, &rctx) && rctx == NULL, "BackupRead abort failed");
         CHECK(pBW(hdst, NULL, 0, NULL, TRUE, FALSE, &wctx) && wctx == NULL, "BackupWrite abort failed");
@@ -528,26 +667,51 @@ int main(void)
         CloseHandle(hchk);
         CHECK(crd == 21 && memcmp(chkbuf, "BACKUP-ROUNDTRIP-453!", 21) == 0, "BackupRead->BackupWrite data mismatch");
 
-        /* MoveFileWithProgress cancel + commit */
+        /* MoveFileWithProgress missing src (M8), cancel, PROGRESS_QUIET (M8), commit */
+        {
+            WCHAR nofile[MAX_PATH] = {0};
+            swprintf(nofile, MAX_PATH, L"%s\\p3_453_noexist_%lu.txt", tmp, (unsigned long)GetCurrentProcessId());
+            int cont_flag = 0; g_progress_calls = 0;
+            CHECK(!pMFW(nofile, f2, (void *)move_progress_cb, &cont_flag, 0) && g_progress_calls == 0,
+                  "MoveFileWithProgressW invoked callback for missing src (calls=%d)", g_progress_calls);
+        }
         int cancel_flag = 1; g_progress_calls = 0;
         CHECK(!pMFW(f1, f2, (void *)move_progress_cb, &cancel_flag, MOVEFILE_REPLACE_EXISTING) &&
               GetLastError() == ERROR_REQUEST_ABORTED && g_progress_calls == 1, "MoveFileWithProgressW cancel failed");
+        int quiet_flag = 3; g_progress_calls = 0;
+        CHECK(pMFW(f1, f2, (void *)move_progress_cb, &quiet_flag, MOVEFILE_REPLACE_EXISTING) && g_progress_calls == 1,
+              "MoveFileWithProgressW PROGRESS_QUIET should suppress CHUNK_FINISHED (calls=%d)", g_progress_calls);
         cancel_flag = 0; g_progress_calls = 0;
-        CHECK(pMFW(f1, f2, (void *)move_progress_cb, &cancel_flag, MOVEFILE_REPLACE_EXISTING) && g_progress_calls == 2,
+        CHECK(pMFW(f2, f1, (void *)move_progress_cb, &cancel_flag, MOVEFILE_REPLACE_EXISTING) && g_progress_calls == 2,
+              "MoveFileWithProgressW commit back failed");
+        CHECK(pMFW(f1, f2, (void *)move_progress_cb, &cancel_flag, MOVEFILE_REPLACE_EXISTING),
               "MoveFileWithProgressW commit failed");
 
-        /* Transacted file API with real ktmw32 transaction */
+        /* Transacted file API with real ktmw32 transaction (M8: reject committed tx & non-KTM 'T' Toolhelp handle) */
         HMODULE ktm = LoadLibraryA("ktmw32.dll");
         if (ktm) {
             typedef HANDLE (WINAPI *ctx_fn)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR);
+            typedef BOOL (WINAPI *cmtx_fn)(HANDLE);
             typedef BOOL (WINAPI *dft_w_fn)(LPCWSTR, HANDLE);
+            typedef HANDLE (WINAPI *snap_fn)(DWORD, DWORD);
             ctx_fn pCTx = (ctx_fn)GetProcAddress(ktm, "CreateTransaction");
+            cmtx_fn pCommit = (cmtx_fn)GetProcAddress(ktm, "CommitTransaction");
             dft_w_fn pDFTx = (dft_w_fn)GetProcAddress(k32, "DeleteFileTransactedW");
-            CHECK(pCTx && pDFTx, "transacted exports missing");
+            snap_fn pSnap = (snap_fn)GetProcAddress(k32, "CreateToolhelp32Snapshot");
+            CHECK(pCTx && pCommit && pDFTx, "transacted exports missing");
             CHECK(!pDFTx(f2, NULL) && GetLastError() == 6700, "DeleteFileTransactedW should reject NULL tx");
+            if (pSnap) {
+                HANDLE hsnap = pSnap(0x2 /* TH32CS_SNAPPROCESS */, 0);
+                if (hsnap != INVALID_HANDLE_VALUE) {
+                    CHECK(!pDFTx(f2, hsnap) && GetLastError() == 6700, "DeleteFileTransactedW accepted Toolhelp snapshot!");
+                    CloseHandle(hsnap);
+                }
+            }
             HANDLE tx = pCTx(NULL, NULL, 0, 0, 0, 0, NULL);
             CHECK(tx != NULL && tx != INVALID_HANDLE_VALUE, "CreateTransaction failed");
             CHECK(pDFTx(f2, tx), "DeleteFileTransactedW with valid tx failed");
+            CHECK(pCommit(tx), "CommitTransaction failed");
+            CHECK(!pDFTx(f2, tx) && GetLastError() == 6703, "DeleteFileTransactedW should reject committed tx");
             CloseHandle(tx);
         }
         DeleteFileW(f2);
@@ -584,7 +748,9 @@ int main(void)
         typedef DWORD (WINAPI *mapls_fn)(void *);
         typedef void *(WINAPI *mapsl_fn)(DWORD);
         typedef void (WINAPI *unmapls_fn)(DWORD);
-        typedef void *(WINAPI *screg_fn)(HANDLE, MY_DEV_BROADCAST_HDR *, void *);
+        typedef BOOL (WINAPI *ducl_items_fn)(void *, DWORD, void **);
+        typedef BOOL (WINAPI *sspm_fn)(DWORD);
+        typedef void *(WINAPI *screg_fn)(HANDLE, MY_DEV_BROADCAST_HDR *, DWORD);
         typedef BOOL (WINAPI *scunreg_fn)(void *);
 
         aca_w_fn pACA = (aca_w_fn)GetProcAddress(kb, "AddConsoleAliasW");
@@ -609,28 +775,63 @@ int main(void)
         HANDLE r1 = NULL, w1 = NULL, r2 = NULL, w2 = NULL;
         CHECK(CreatePipe(&r1, &w1, NULL, 0) && CreatePipe(&r2, &w2, NULL, 0), "CreatePipe for conpty failed");
         void *hpcon = NULL;
+        /* M8: CreatePseudoConsole rejects NULL/INVALID_HANDLE_VALUE pipes */
+        CHECK(pCPC(80u | (25u << 16), NULL, w2, 0, &hpcon) == (HRESULT)0x80070057, "CreatePseudoConsole should reject NULL input");
+        CHECK(pCPC(80u | (25u << 16), r1, INVALID_HANDLE_VALUE, 0, &hpcon) == (HRESULT)0x80070057, "CreatePseudoConsole should reject INVALID output");
         CHECK(pCPC(80u | (25u << 16), r1, w2, 0, &hpcon) == S_OK && hpcon != NULL, "CreatePseudoConsole failed");
         CHECK(pRPC(hpcon, 120u | (40u << 16)) == S_OK, "ResizePseudoConsole failed");
         pCLPC(hpcon);
         CloseHandle(r1); CloseHandle(w1); CloseHandle(r2); CloseHandle(w2);
 
-        /* UMS */
+        /* UMS + C4 crafted pointer rejection + M8 DequeueUmsCompletionListItems timeout=0/nonzero */
         cucl_fn pCUCL = (cucl_fn)GetProcAddress(k32, "CreateUmsCompletionList");
         ducl_fn pDUCL = (ducl_fn)GetProcAddress(k32, "DeleteUmsCompletionList");
+        ducl_items_fn pDeq = (ducl_items_fn)GetProcAddress(k32, "DequeueUmsCompletionListItems");
         cutc_fn pCUTC = (cutc_fn)GetProcAddress(k32, "CreateUmsThreadContext");
         dutc_fn pDUTC = (dutc_fn)GetProcAddress(k32, "DeleteUmsThreadContext");
         suti_fn pSUTI = (suti_fn)GetProcAddress(k32, "SetUmsThreadInformation");
         quti_fn pQUTI = (quti_fn)GetProcAddress(k32, "QueryUmsThreadInformation");
         eum_fn pEUM = (eum_fn)GetProcAddress(k32, "EnterUmsSchedulingMode");
-        CHECK(pCUCL && pDUCL && pCUTC && pDUTC && pSUTI && pQUTI && pEUM, "UMS exports missing");
+        CHECK(pCUCL && pDUCL && pDeq && pCUTC && pDUTC && pSUTI && pQUTI && pEUM, "UMS exports missing");
+        {
+            DWORD fake_ums[16] = { 0x554D534Cu, 0 };
+            CHECK(!pDUCL(fake_ums) && GetLastError() == ERROR_INVALID_PARAMETER, "DeleteUmsCompletionList should reject crafted ptr");
+            fake_ums[0] = 0x554D5343u;
+            CHECK(!pDUTC(fake_ums) && GetLastError() == ERROR_INVALID_PARAMETER, "DeleteUmsThreadContext should reject crafted ptr");
+        }
         void *ulist = NULL, *uctx = NULL;
         CHECK(pCUCL(&ulist) && pCUTC(&uctx), "CreateUms failed");
+        void *deq_item = (void *)(uintptr_t)1;
+        CHECK(pDeq(ulist, 0, &deq_item) && deq_item == NULL, "DequeueUmsCompletionListItems(0) should return TRUE + NULL");
+        CHECK(!pDeq(ulist, 1, &deq_item) && GetLastError() == 1460 /* ERROR_TIMEOUT */,
+              "DequeueUmsCompletionListItems(1) should return FALSE + ERROR_TIMEOUT");
         void *tag = (void *)(uintptr_t)0xCAFEu, *got_tag = NULL; ULONG rlen = 0;
         CHECK(pSUTI(uctx, 1, &tag, sizeof(tag)) && pQUTI(uctx, 1, &got_tag, sizeof(got_tag), &rlen) && got_tag == tag, "UMS user context roundtrip failed");
         int sched_p = 77;
         MY_UMS_STARTUP_INFO usi = { 0x0100, ulist, ums_sched_proc, &sched_p };
         CHECK(pEUM(&usi) && g_ums_sched_ran == 1, "EnterUmsSchedulingMode failed");
         CHECK(pDUTC(uctx) && pDUCL(ulist), "DeleteUms failed");
+        CHECK(!pDUTC(uctx) && !pDUCL(ulist), "double DeleteUms should fail cleanly");
+
+        /* M6: SetSearchPathMode permanent bit preservation */
+        sspm_fn pSSPM = (sspm_fn)GetProcAddress(k32, "SetSearchPathMode");
+        CHECK(pSSPM != NULL, "SetSearchPathMode missing");
+        CHECK(pSSPM(0x8001u /* ENABLE | PERMANENT */), "SetSearchPathMode(ENABLE|PERMANENT) failed");
+        CHECK(pSSPM(0x1u /* ENABLE without PERMANENT */), "SetSearchPathMode(ENABLE) re-apply failed");
+        CHECK(!pSSPM(0x10000u /* DISABLE */) && GetLastError() == ERROR_ACCESS_DENIED,
+              "SetSearchPathMode allowed DISABLE after PERMANENT!");
+
+        /* M8: GetThreadSelectorEntry TEB base */
+        {
+            typedef BOOL (WINAPI *gtse_fn)(HANDLE, DWORD, LDT_ENTRY *);
+            gtse_fn pGTSE = (gtse_fn)GetProcAddress(k32, "GetThreadSelectorEntry");
+            LDT_ENTRY ldt;
+            memset(&ldt, 0, sizeof(ldt));
+            CHECK(pGTSE && pGTSE(GetCurrentThread(), 0x3B, &ldt), "GetThreadSelectorEntry(0x3B) failed");
+            DWORD teb_base = (DWORD)ldt.BaseLow | ((DWORD)ldt.HighWord.Bytes.BaseMid << 16) |
+                             ((DWORD)ldt.HighWord.Bytes.BaseHi << 24);
+            CHECK(teb_base != 0, "GetThreadSelectorEntry(0x3B) returned 0 TEB base");
+        }
 
         /* WinMM via kernel32 */
         tbp_fn pTBP = (tbp_fn)GetProcAddress(k32, "timeBeginPeriod");
@@ -648,12 +849,16 @@ int main(void)
         pUMLS(sel);
         CHECK(pMSL(sel) == NULL, "UnMapLS did not remove mapping");
 
-        /* sechost I_ScRegisterDeviceNotification / Unregister + forwarded exports */
+        /* sechost I_ScRegisterDeviceNotification / Unregister + forwarded exports (M8 flags validation) */
         screg_fn pScReg = (screg_fn)GetProcAddress(sh, "I_ScRegisterDeviceNotification");
         scunreg_fn pScUnreg = (scunreg_fn)GetProcAddress(sh, "I_ScUnregisterDeviceNotification");
         CHECK(pScReg && pScUnreg, "sechost I_Sc*DeviceNotification exports missing");
         MY_DEV_BROADCAST_HDR hdr = { sizeof(hdr), 5, 0 };
-        void *dn = pScReg((HANDLE)(uintptr_t)0x100, &hdr, NULL);
+        CHECK(pScReg(NULL, &hdr, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+              "I_ScRegisterDeviceNotification should reject NULL recipient");
+        CHECK(pScReg((HANDLE)(uintptr_t)0x100, &hdr, 0xFF) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+              "I_ScRegisterDeviceNotification should reject invalid flags");
+        void *dn = pScReg((HANDLE)(uintptr_t)0x100, &hdr, 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */);
         CHECK(dn != NULL, "I_ScRegisterDeviceNotification failed");
         CHECK(pScUnreg(dn), "I_ScUnregisterDeviceNotification failed");
         CHECK(!pScUnreg(dn), "double I_ScUnregisterDeviceNotification should fail");

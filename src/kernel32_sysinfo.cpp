@@ -35,12 +35,16 @@ static void system_info(SYSTEM_INFO *si, bool native)
 }
 static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si) { system_info(si, false); }
 static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { system_info(si, true); }
-/* the clock advances 15.625 ms per tick and is not adjusted (time is kept by the host) */
+/* the clock advances 15.625 ms per tick by default, reflecting any SetSystemTimeAdjustment update */
 static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
 {
-    if (adj) *adj = 156250;
+    extern void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
+    DWORD cur_adj = 156250;
+    BOOL cur_dis = TRUE;
+    tt_get_system_time_adjustment_state(&cur_adj, &cur_dis);
+    if (adj) *adj = cur_adj;
     if (incr) *incr = 156250;
-    if (disabled) *disabled = TRUE;
+    if (disabled) *disabled = cur_dis;
     return TRUE;
 }
 

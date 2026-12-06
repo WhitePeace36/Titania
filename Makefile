@@ -462,21 +462,23 @@ $(BUILD)/tests/hbroker_stall.so: tests/hbroker_stall_unix.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
 # review S2: a DLL importing kernel32!TtNoSuchExportS2, which nothing exports (an unimplemented-import stub)
 $(BUILD)/tests/stubpage_dll.dll: tests/stubpage_dll.c | $(BUILD)/tests
-	printf 'LIBRARY kernel32.dll\nEXPORTS\nTtNoSuchExportS2\nDosFileHandleToWin32Handle$(if $(filter i386,$(ARCH)),@4,)\nGetProcessDword$(if $(filter i386,$(ARCH)),@8,)\nDisposeLZ32Handle$(if $(filter i386,$(ARCH)),@4,)\n$(if $(filter i386,$(ARCH)),TtNoSuchStdcallS2@8\n,)' > $(BUILD)/tests/stubpage.def
+	printf 'LIBRARY kernel32.dll\nEXPORTS\nTtNoSuchExportS2\n$(if $(filter i386,$(ARCH)),TtNoSuchStdcallS2@8\n,)' > $(BUILD)/tests/stubpage.def
 	$(DLLTOOL) -d $(BUILD)/tests/stubpage.def -l $(BUILD)/tests/libstubpage.a
+	printf 'LIBRARY kernel32.dll\nEXPORTS\nDosFileHandleToWin32Handle$(if $(filter i386,$(ARCH)),@4,)\nGetProcessDword$(if $(filter i386,$(ARCH)),@8,)\nDisposeLZ32Handle$(if $(filter i386,$(ARCH)),@4,)\n' > $(BUILD)/tests/stubpage_k32.def
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_k32.def -l $(BUILD)/tests/libstubpage_k32.a
 	printf 'LIBRARY SHELL32.dll\nEXPORTS\nSHCreateSessionKey$(if $(filter i386,$(ARCH)),@8,)\n' > $(BUILD)/tests/stubpage_shell.def
-	$(DLLTOOL) -d $(BUILD)/tests/stubpage_shell.def -l $(BUILD)/tests/libstubpage_shell.a
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_shell.def -l $(BUILD)/tests/libstubpage_shell.a
 	printf 'LIBRARY ntdll.dll\nEXPORTS\nNtAlertMultipleThreadByThreadId$(if $(filter i386,$(ARCH)),@16,)\n' > $(BUILD)/tests/stubpage_nt.def
-	$(DLLTOOL) -d $(BUILD)/tests/stubpage_nt.def -l $(BUILD)/tests/libstubpage_nt.a
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_nt.def -l $(BUILD)/tests/libstubpage_nt.a
 	printf 'LIBRARY mpr.dll\nEXPORTS\nWNetRemoveCachedPassword$(if $(filter i386,$(ARCH)),@12,)\n' > $(BUILD)/tests/stubpage_mpr.def
-	$(DLLTOOL) -d $(BUILD)/tests/stubpage_mpr.def -l $(BUILD)/tests/libstubpage_mpr.a
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_mpr.def -l $(BUILD)/tests/libstubpage_mpr.a
 	printf 'LIBRARY cfgmgr32.dll\nEXPORTS\nCM_Apply_PowerScheme$(if $(filter i386,$(ARCH)),@0,)\n' > $(BUILD)/tests/stubpage_cfg.def
-	$(DLLTOOL) -d $(BUILD)/tests/stubpage_cfg.def -l $(BUILD)/tests/libstubpage_cfg.a
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_cfg.def -l $(BUILD)/tests/libstubpage_cfg.a
 	printf 'LIBRARY secur32.dll\nEXPORTS\nSaslEnumerateProfilesW$(if $(filter i386,$(ARCH)),@0,)\n' > $(BUILD)/tests/stubpage_sec.def
-	$(DLLTOOL) -d $(BUILD)/tests/stubpage_sec.def -l $(BUILD)/tests/libstubpage_sec.a
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_sec.def -l $(BUILD)/tests/libstubpage_sec.a
 	printf 'LIBRARY api-ms-win-core-kernel32-legacy-l1-1-0.dll\nEXPORTS\nTtApisetDosHandle$(if $(filter i386,$(ARCH)),@4,) == DosFileHandleToWin32Handle\n' > $(BUILD)/tests/stubpage_apiset.def
 	$(DLLTOOL) -d $(BUILD)/tests/stubpage_apiset.def -l $(BUILD)/tests/libstubpage_apiset.a
-	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_shell -lstubpage_nt -lstubpage_mpr -lstubpage_cfg -lstubpage_sec -lstubpage_apiset
+	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_k32 -lstubpage_shell -lstubpage_nt -lstubpage_mpr -lstubpage_cfg -lstubpage_sec -lstubpage_apiset
 $(BUILD)/tests/stackalign.exe: tests/stackalign.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)

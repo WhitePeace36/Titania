@@ -469,6 +469,12 @@ bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], W
 static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {
     if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    extern bool tt_get_tz_override(void *tzi_out);
+    if (tt_get_tz_override(tz)) {
+        if (tz->StandardDate.wMonth == 0 || tz->DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
+        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+        return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
+    }
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     return zone_for_year(tm.tm_year + 1900, tz, nullptr);
 }

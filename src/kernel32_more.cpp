@@ -159,11 +159,25 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
     }
     for (char d : dr) { std::string g = tt_fp::volume_guid(d); if (!g.empty()) all.push_back({ "Volume" + g, nt_volume(d) }); }
     std::string list;
+    extern bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out);
     if (name) {
         tt::U8 u(name);
-        for (auto &d : all) if (!strcasecmp(u.c_str(), d.first.c_str())) { list = d.second; list.push_back(0); break; }
+        std::vector<std::string> custom;
+        if (tt_query_custom_dos_devices(u.c_str(), custom)) {
+            for (const auto &t : custom) { list += t; list.push_back(0); }
+        }
+        for (auto &d : all) if (!strcasecmp(u.c_str(), d.first.c_str())) { list += d.second; list.push_back(0); break; }
         if (list.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return 0; }
-    } else for (auto &d : all) { list += d.first; list.push_back(0); }
+    } else {
+        std::vector<std::string> custom;
+        tt_query_custom_dos_devices(nullptr, custom);
+        for (auto &d : all) { list += d.first; list.push_back(0); }
+        for (const auto &cn : custom) {
+            bool dup = false;
+            for (auto &d : all) if (!strcasecmp(cn.c_str(), d.first.c_str())) { dup = true; break; }
+            if (!dup) { list += cn; list.push_back(0); }
+        }
+    }
     list.push_back(0);
     if (!out || n < list.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
     for (size_t i = 0; i < list.size(); i++) out[i] = (WCHAR)(unsigned char)list[i];
@@ -1019,6 +1033,8 @@ static WINAPI BOOL tt_GetCurrentConsoleFontEx(HANDLE h, BOOL max, CONSOLE_FONT_I
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!info || info->cbSize != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    extern bool tt_get_custom_console_font(void *out_info, size_t size);
+    if (tt_get_custom_console_font(info, sizeof *info)) return TRUE;
     info->nFont = 0;
     info->dwFontSize = c;
     info->FontFamily = 0x36;   /* FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH bit as Windows reports it */
@@ -1044,7 +1060,8 @@ static WINAPI BOOL tt_GetConsoleDisplayMode(DWORD *flags)
     for (int i = 0; i < 3 && !console; i++) console = tt_console_tty_kind(tt_std_handle(i)) != 0;
     if (!console) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *flags = 0;
+    extern DWORD tt_get_console_display_mode_state(void);
+    *flags = tt_get_console_display_mode_state();
     return TRUE;
 }
 

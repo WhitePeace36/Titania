@@ -701,7 +701,17 @@ static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DW
 {
     int d;
     if (!volume_root(r, &d)) return FALSE;
-    if (name && nl) name[0] = 0;
+    if (name && nl) {
+        name[0] = 0;
+        extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
+        char root_key[4] = { (char)('a' + d), ':', '\\', 0 };
+        std::u16string lbl;
+        if (tt_lookup_custom_vol_label(root_key, lbl) && !lbl.empty()) {
+            size_t copy_n = lbl.size() < (size_t)(nl - 1) ? lbl.size() : (size_t)(nl - 1);
+            memcpy(name, lbl.c_str(), copy_n * sizeof(WCHAR));
+            name[copy_n] = 0;
+        }
+    }
     if (serial) *serial = drive_serial(d);
     if (maxc) *maxc = 255; if (flags) *flags = 0x3;
     if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }

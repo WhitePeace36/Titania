@@ -1029,6 +1029,17 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *out, DWORD n)
 {
     if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
+    {
+        tt::U8 mu(mount);
+        std::string custom_vol;
+        if (mu.c_str() && tt_lookup_custom_vol_mount(mu.c_str(), custom_vol)) {
+            size_t l = custom_vol.size();
+            if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+            for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)(unsigned char)custom_vol.c_str()[i];
+            return TRUE;
+        }
+    }
     WCHAR d = mount[0] >= 'a' && mount[0] <= 'z' ? (WCHAR)(mount[0] - 32) : mount[0];
     if (d < 'A' || d > 'Z' || mount[1] != ':') { tt_set_last_error(4390 /* ERROR_NOT_A_REPARSE_POINT */); return FALSE; }
     std::string g = drive_present(d - 'A') ? tt_fp::volume_guid((char)d) : std::string();

@@ -13,8 +13,14 @@ static void tx_destroy(void *p) { delete (tx_state *)p; }
 static tx_state *tx_get(HANDLE h)
 {
     tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'T') return nullptr;
+    if (!r || r->u.custom.kind != 'T' || r->u.custom.destroy != tx_destroy) return nullptr;
     return (tx_state *)r->u.custom.data;
+}
+/* Returns 0 (active), 1 (committed), 2 (rolled back), or -1 (not a KTM transaction handle). */
+int tt_ktm_tx_state(HANDLE h)
+{
+    tx_state *t = tx_get(h);
+    return t ? (int)t->state : -1;
 }
 static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD iso, DWORD isof, DWORD timeout, LPWSTR desc)
 {

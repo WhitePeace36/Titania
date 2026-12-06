@@ -1097,7 +1097,8 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             errno = ENOTSUP;
             return NULL;
         }
-        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), 0 });
+        uint8_t rflags = (type & 0x400000) ? 2 : 0;   /* 2: MEM_PHYSICAL (AWE reservation) */
+        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags });
     }
     return res;
 }
@@ -1164,6 +1165,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
     if ((type & 0x200000) && !(type & MEM_RESERVE)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* MEM_PHYSICAL (0x400000): AWE reservation — only with MEM_RESERVE, never MEM_COMMIT */
+    if ((type & 0x400000) && (!(type & MEM_RESERVE) || (type & MEM_COMMIT))) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     mem_lock_enter();
     void *res = NULL;
     if (addr && !(type & MEM_RESERVE)) {
@@ -1172,6 +1175,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         region_node *n = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
         if (!n || !range_in_allocation(n, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        /* AWE MEM_PHYSICAL reservations cannot be committed with VirtualAlloc (use MapUserPhysicalPages) */
+        if (n->r.flags & 2) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }
         /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
          * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
          * read-only view writable. */
@@ -1272,18 +1277,22 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
     region_node *n = region_find(addr);
     if (!n) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }                               /* STATUS_MEMORY_NOT_ALLOCATED */
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
+    void *awe_released_base = nullptr;
+    size_t awe_released_size = 0;
     if (type & MEM_RELEASE) {
         uint8_t *ab = n->r.alloc_base;
         if (size) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
         if ((uint8_t *)addr != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
         size_t total = 0;
         for (region_node *k = n; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
+        if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
         if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
         vm_unmap_locked(ab, total, true);
         extern void tt_write_watch_remove(void *base);
         tt_write_watch_remove(ab);
         for (region_node *k = n; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
     } else {
+        if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         if (!size) {   /* size 0: the whole allocation, and only from its base (Windows; bug: to the end of one region) */
             uint8_t *ab = n->r.alloc_base, *e = a;
@@ -1304,7 +1313,24 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
     }
     mem_lock_leave();
+    if (awe_released_base) {
+        extern void tt_awe_on_virtual_free(void *base, size_t size);
+        tt_awe_on_virtual_free(awe_released_base, awe_released_size);
+    }
     return 0;
+}
+
+/* Validate that [addr, addr + size) lies entirely within a live MEM_PHYSICAL AWE reservation. */
+bool tt_vm_awe_validate_range(const void *addr, size_t size)
+{
+    if (!addr || !size || ((uintptr_t)addr & 0xFFFul) || (size & 0xFFFul) || beyond_limit(addr, size))
+        return false;
+    mem_lock_enter();
+    region_node *n = region_find(addr);
+    bool ok = n && n->r.type == MEM_PRIVATE && (n->r.flags & 2) &&
+              range_in_allocation(n, (uint8_t *)addr, size, false);
+    mem_lock_leave();
+    return ok;
 }
 WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
