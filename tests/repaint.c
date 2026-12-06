@@ -784,6 +784,125 @@ static int layered(void)
     return fails != 0;
 }
 
+static void fill_rect_dc(HWND h, int l, int t, int r, int b, COLORREF c)
+{
+    HDC dc = GetDC(h);
+    RECT rc = { l, t, r, b };
+    HBRUSH br = CreateSolidBrush(c);
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+    ReleaseDC(h, dc);
+}
+/* Rotated triple-buffered SHM partial updates (Topic 379):
+ *  - disjoint partial draws across rotated SHM slots preserve every prior region (no stale pixels from 2 frames ago)
+ *  - IntersectClipRect clamps dirty damage to the clipped sub-rect
+ *  - held-buffer backpressure drains merged partial updates cleanly without losing earlier rects
+ *  - resize and compose_gen changes force full damage, and subsequent draws resume tight partial damage */
+static void test_partial_shm_rotation(void)
+{
+    typedef BOOL (WINAPI *hold_t)(HWND, BOOL);
+    typedef DWORD (WINAPI *pixel_t)(HWND, int, int);
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    frames_t frames = (frames_t)GetProcAddress(u, "TitaniaWlTestFrames");
+    hold_t hold = (hold_t)GetProcAddress(u, "TitaniaWlTestHold");
+    pixel_t pixel = (pixel_t)GetProcAddress(u, "TitaniaWlFramePixel");
+    compose_t cmp = (compose_t)GetProcAddress(u, "TitaniaWlTestCompose");
+    HWND top = solid(WS_POPUP | WS_VISIBLE, NULL, RGB(0x20, 0x20, 0x20), 0, 0, 240, 160);
+    wait_ms(300);
+    if (!frames || !hold || !pixel || !cmp || frames(top, 120, 80, NULL, NULL, 0) < 0) {
+        printf("repaint: no partial-shm hooks (Wayland and TITANIA_TEST_HOOKS=1)\n");
+        DestroyWindow(top);
+        return;
+    }
+    DWORD pix[64]; RECT dmg[64];
+    /* 1. Four disjoint partial draws rotating across SHM buffers 0 -> 1 -> 2 -> 0 -> 1 */
+    fill_rect_dc(top, 10, 10, 50, 50, RGB(0xFF, 0x00, 0x00)); wait_ms(40);
+    fill_rect_dc(top, 180, 10, 220, 50, RGB(0x00, 0xFF, 0x00)); wait_ms(40);
+    fill_rect_dc(top, 10, 100, 50, 140, RGB(0x00, 0x00, 0xFF)); wait_ms(40);
+    fill_rect_dc(top, 180, 100, 220, 140, RGB(0xFF, 0xFF, 0x00)); wait_ms(40);
+    int n = frames(top, -1, 0, pix, dmg, 64);
+    CHECK(n >= 1 && n <= 4);
+    for (int i = 0; i < n && i < 64; i++)
+        CHECK(dmg[i].right - dmg[i].left <= 40 && dmg[i].bottom - dmg[i].top <= 40);
+    CHECK(pixel(top, 30, 30) == 0xFF0000);
+    CHECK(pixel(top, 200, 30) == 0x00FF00);
+    CHECK(pixel(top, 30, 120) == 0x0000FF);
+    CHECK(pixel(top, 200, 120) == 0xFFFF00);
+    CHECK(pixel(top, 120, 80) == 0x202020);
+    /* 1b. Back-to-back rapid burst (exercises pending-frame coalescing under KWin backpressure) */
+    fill_rect_dc(top, 10, 10, 30, 30, RGB(0xCC, 0x11, 0x22));
+    fill_rect_dc(top, 200, 10, 220, 30, RGB(0x22, 0xCC, 0x11));
+    fill_rect_dc(top, 10, 120, 30, 140, RGB(0x11, 0x22, 0xCC));
+    fill_rect_dc(top, 200, 120, 220, 140, RGB(0xCC, 0xCC, 0x11));
+    wait_ms(100);
+    CHECK(pixel(top, 20, 20) == 0xCC1122 && pixel(top, 40, 40) == 0xFF0000);
+    CHECK(pixel(top, 210, 20) == 0x22CC11 && pixel(top, 190, 40) == 0x00FF00);
+    CHECK(pixel(top, 20, 130) == 0x1122CC && pixel(top, 40, 110) == 0x0000FF);
+    CHECK(pixel(top, 210, 130) == 0xCCCC11 && pixel(top, 190, 110) == 0xFFFF00);
+    CHECK(pixel(top, 120, 80) == 0x202020);
+    /* Restore the 4 corners for subsequent checks */
+    fill_rect_dc(top, 10, 10, 50, 50, RGB(0xFF, 0x00, 0x00));
+    fill_rect_dc(top, 180, 10, 220, 50, RGB(0x00, 0xFF, 0x00));
+    fill_rect_dc(top, 10, 100, 50, 140, RGB(0x00, 0x00, 0xFF));
+    fill_rect_dc(top, 180, 100, 220, 140, RGB(0xFF, 0xFF, 0x00));
+    wait_ms(100);
+    /* 2. Clipped GetDC draw: FillRect over entire client clipped to [60,60,90,90] reports tight damage */
+    frames(top, -1, 0, NULL, NULL, 0);
+    {
+        HDC dc = GetDC(top);
+        RECT full_rc; GetClientRect(top, &full_rc);
+        IntersectClipRect(dc, 60, 60, 90, 90);
+        HBRUSH br = CreateSolidBrush(RGB(0x00, 0xFF, 0xFF));
+        FillRect(dc, &full_rc, br);
+        DeleteObject(br);
+        ReleaseDC(top, dc);
+    }
+    wait_ms(100);
+    n = frames(top, -1, 0, pix, dmg, 64);
+    CHECK(n == 1 && dmg[0].left == 60 && dmg[0].top == 60 && dmg[0].right == 90 && dmg[0].bottom == 90);
+    CHECK(pixel(top, 75, 75) == 0x00FFFF && pixel(top, 120, 80) == 0x202020);
+    /* 3. Held-buffer backpressure with two partial draws: draining preserves all prior and new rects */
+    hold(top, TRUE);
+    fill_rect_dc(top, 100, 10, 140, 50, RGB(0xFF, 0x00, 0xFF));
+    fill_rect_dc(top, 100, 100, 140, 140, RGB(0xFF, 0x80, 0x00));
+    hold(top, FALSE);
+    wait_ms(100);
+    CHECK(pixel(top, 120, 30) == 0xFF00FF && pixel(top, 120, 120) == 0xFF8000);
+    CHECK(pixel(top, 30, 30) == 0xFF0000 && pixel(top, 200, 30) == 0x00FF00);
+    CHECK(pixel(top, 30, 120) == 0x0000FF && pixel(top, 200, 120) == 0xFFFF00);
+    CHECK(pixel(top, 75, 75) == 0x00FFFF && pixel(top, 120, 80) == 0x202020);
+    /* 4. Buffer resize forces full damage on first post-resize commit, then resumes tight partial damage */
+    SetWindowPos(top, NULL, 0, 0, 260, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ValidateRect(top, NULL);   /* skip full WM_PAINT so our small GetDC draw is the first post-resize present */
+    frames(top, -1, 0, NULL, NULL, 0);
+    fill_rect_dc(top, 5, 5, 25, 25, RGB(0x11, 0x22, 0x33));
+    wait_ms(100);
+    n = frames(top, -1, 0, pix, dmg, 64);
+    CHECK(n >= 1 && dmg[0].left == 0 && dmg[0].top == 0 && dmg[0].right == 260 && dmg[0].bottom == 180);
+    frames(top, -1, 0, NULL, NULL, 0);
+    fill_rect_dc(top, 5, 5, 25, 25, RGB(0x44, 0x55, 0x66));
+    wait_ms(100);
+    n = frames(top, -1, 0, pix, dmg, 64);
+    CHECK(n == 1 && dmg[0].left == 5 && dmg[0].top == 5 && dmg[0].right == 25 && dmg[0].bottom == 25);
+    CHECK(pixel(top, 15, 15) == 0x445566 && pixel(top, 200, 30) == 0x00FF00);
+    /* 5. Pixel-affecting compose change (LWA_COLORKEY) forces full re-compose + full damage even on small partial draw */
+    SetWindowLongW(top, GWL_EXSTYLE, GetWindowLongW(top, GWL_EXSTYLE) | WS_EX_LAYERED);
+    CHECK(SetLayeredWindowAttributes(top, RGB(0x20, 0x20, 0x20), 0, LWA_COLORKEY));
+    ValidateRect(top, NULL);
+    frames(top, -1, 0, NULL, NULL, 0);
+    fill_rect_dc(top, 5, 5, 25, 25, RGB(0x77, 0x88, 0x99));
+    wait_ms(100);
+    n = frames(top, -1, 0, pix, dmg, 64);
+    CHECK(n >= 1 && dmg[0].left == 0 && dmg[0].top == 0 && dmg[0].right == 260 && dmg[0].bottom == 180);
+    {
+        DWORD argb = 0xDEADBEEF, mult = 0; int in_rects = -2;
+        CHECK(cmp(top, 120, 80, &argb, &mult, &in_rects) && argb == 0);          /* keyed out outside partial rect */
+        CHECK(cmp(top, 15, 15, &argb, &mult, &in_rects) && argb == 0xFF778899u); /* inside partial rect opaque */
+        CHECK(cmp(top, 200, 30, &argb, &mult, &in_rects) && argb == 0xFF00FF00u);/* non-keyed old rect intact */
+    }
+    DestroyWindow(top);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "reshow")) return reshow();
@@ -792,6 +911,7 @@ int main(int argc, char **argv)
     test_invalidation();
     test_key_focus();
     test_held_buffers();
+    test_partial_shm_rotation();
     test_update_region();
     test_update_region_race();
     test_finished_frames();
