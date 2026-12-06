@@ -2904,6 +2904,326 @@ static void test_audit_acl_fixes(void)
     CloseHandle(imp);
 }
 
+/* ---- Topic 366: Windows-parity security token rights, pseudo-handles, and NT pointer probes
+ * (B1, B11, A17, A18, C8) */
+static void test_parity_tokens_and_probes(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *pNtOpenProcessToken)(HANDLE, ACCESS_MASK, HANDLE *) =
+        (void *)GetProcAddress(nt, "NtOpenProcessToken");
+    NTSTATUS (WINAPI *pNtOpenThreadToken)(HANDLE, ACCESS_MASK, BOOLEAN, HANDLE *) =
+        (void *)GetProcAddress(nt, "NtOpenThreadToken");
+    NTSTATUS (WINAPI *pNtDuplicateToken)(HANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES *, BOOLEAN, TOKEN_TYPE, HANDLE *) =
+        (void *)GetProcAddress(nt, "NtDuplicateToken");
+    NTSTATUS (WINAPI *pNtAdjustPrivilegesToken)(HANDLE, BOOLEAN, PTOKEN_PRIVILEGES, ULONG, PTOKEN_PRIVILEGES, PULONG) =
+        (void *)GetProcAddress(nt, "NtAdjustPrivilegesToken");
+    NTSTATUS (WINAPI *pNtAccessCheck)(PSECURITY_DESCRIPTOR, HANDLE, ACCESS_MASK, PGENERIC_MAPPING, PPRIVILEGE_SET, PULONG, PACCESS_MASK, PNTSTATUS) =
+        (void *)GetProcAddress(nt, "NtAccessCheck");
+    NTSTATUS (WINAPI *pNtAccessCheckByType)(PSECURITY_DESCRIPTOR, PSID, HANDLE, ACCESS_MASK, POBJECT_TYPE_LIST, ULONG, PGENERIC_MAPPING, PPRIVILEGE_SET, PULONG, PACCESS_MASK, PNTSTATUS) =
+        (void *)GetProcAddress(nt, "NtAccessCheckByType");
+    NTSTATUS (WINAPI *pNtPrivilegeCheck)(HANDLE, PPRIVILEGE_SET, PBOOLEAN) =
+        (void *)GetProcAddress(nt, "NtPrivilegeCheck");
+    NTSTATUS (WINAPI *pNtQuerySecurityObject)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, PULONG) =
+        (void *)GetProcAddress(nt, "NtQuerySecurityObject");
+    NTSTATUS (WINAPI *pNtSetSecurityObject)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) =
+        (void *)GetProcAddress(nt, "NtSetSecurityObject");
+
+    CHECK(pNtOpenProcessToken && pNtOpenThreadToken && pNtDuplicateToken && pNtAdjustPrivilegesToken &&
+          pNtAccessCheck && pNtAccessCheckByType && pNtPrivilegeCheck && pNtQuerySecurityObject && pNtSetSecurityObject);
+    if (!pNtOpenProcessToken || !pNtOpenThreadToken || !pNtDuplicateToken || !pNtAdjustPrivilegesToken ||
+        !pNtAccessCheck || !pNtAccessCheckByType || !pNtPrivilegeCheck || !pNtQuerySecurityObject || !pNtSetSecurityObject)
+        return;
+
+    const NTSTATUS ST_AV = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_BAD_HANDLE = (NTSTATUS)0xC0000008;
+    const NTSTATUS ST_DENIED = (NTSTATUS)0xC0000022;
+    const NTSTATUS ST_SMALL = (NTSTATUS)0xC0000023;
+    const NTSTATUS ST_TYPE_MISMATCH = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_BAD_SD = (NTSTATUS)0xC0000079;
+    const NTSTATUS ST_NO_TOK = (NTSTATUS)0xC000007C;
+    const NTSTATUS ST_GUARD = (NTSTATUS)0x80000001;
+
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE proc_tok = NULL, imp = NULL;
+    CHECK(ev != NULL);
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc_tok) && proc_tok);
+    CHECK(DuplicateTokenEx(proc_tok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp) && imp);
+
+    /* ---- B1: OpenProcessToken / NtOpenProcessToken handle & access validation ---- */
+    {
+        HANDLE tok = (HANDLE)(uintptr_t)0xdeadbeef;
+        SetLastError(0);
+        CHECK(!OpenProcessToken(NULL, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken((HANDLE)(uintptr_t)0xdead0, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken(GetCurrentThread(), TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken((HANDLE)(LONG_PTR)-4, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken((HANDLE)(LONG_PTR)-5, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken((HANDLE)(LONG_PTR)-6, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken(ev, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!OpenProcessToken(proc_tok, TOKEN_QUERY, &tok) && GetLastError() == ERROR_INVALID_HANDLE);
+
+        HANDLE p_no = OpenProcess(PROCESS_VM_READ, FALSE, GetCurrentProcessId());
+        HANDLE p_ql = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        HANDLE p_q = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+        CHECK(p_no && p_ql && p_q);
+        SetLastError(0);
+        CHECK(!OpenProcessToken(p_no, TOKEN_QUERY, &tok) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(pNtOpenProcessToken(p_no, TOKEN_QUERY, &tok) == ST_DENIED);
+        CHECK(OpenProcessToken(p_ql, TOKEN_QUERY, &tok) && tok); CloseHandle(tok); tok = NULL;
+        CHECK(pNtOpenProcessToken(p_ql, TOKEN_QUERY, &tok) == 0 && tok); CloseHandle(tok); tok = NULL;
+        CHECK(OpenProcessToken(p_q, TOKEN_QUERY, &tok) && tok); CloseHandle(tok); tok = NULL;
+        CHECK(pNtOpenProcessToken(p_q, TOKEN_QUERY, &tok) == 0 && tok); CloseHandle(tok); tok = NULL;
+        CloseHandle(p_no); CloseHandle(p_ql); CloseHandle(p_q);
+    }
+
+    /* ---- B11: OpenThreadToken / SetThreadToken / ImpersonateAnonymousToken access rights ---- */
+    {
+        HANDLE th_no = OpenThread(THREAD_SUSPEND_RESUME, FALSE, GetCurrentThreadId());
+        HANDLE th_ql = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+        HANDLE th_q = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+        HANDLE th_set = OpenThread(THREAD_SET_THREAD_TOKEN, FALSE, GetCurrentThreadId());
+        HANDLE th_imp = OpenThread(THREAD_IMPERSONATE, FALSE, GetCurrentThreadId());
+        CHECK(th_no && th_ql && th_q && th_set && th_imp);
+        HANDLE tok = NULL;
+
+        /* Even without impersonation, missing THREAD_QUERY_(LIMITED_)INFORMATION -> ERROR_ACCESS_DENIED */
+        SetLastError(0);
+        CHECK(!OpenThreadToken(th_no, TOKEN_QUERY, TRUE, &tok) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(pNtOpenThreadToken(th_no, TOKEN_QUERY, TRUE, &tok) == ST_DENIED);
+        SetLastError(0);
+        CHECK(!SetThreadToken(&th_no, imp) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0);
+        CHECK(!SetThreadToken(&th_ql, imp) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0);
+        CHECK(!ImpersonateAnonymousToken(th_no) && GetLastError() == ERROR_ACCESS_DENIED);
+
+        CHECK(SetThreadToken(&th_set, imp));
+        SetLastError(0);
+        CHECK(!OpenThreadToken(th_no, TOKEN_QUERY, TRUE, &tok) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0);
+        CHECK(!OpenThreadToken(th_set, TOKEN_QUERY, TRUE, &tok) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(OpenThreadToken(th_ql, TOKEN_QUERY, TRUE, &tok) && tok); CloseHandle(tok); tok = NULL;
+        CHECK(pNtOpenThreadToken(th_ql, TOKEN_QUERY, TRUE, &tok) == 0 && tok); CloseHandle(tok); tok = NULL;
+        CHECK(OpenThreadToken(th_q, TOKEN_QUERY, TRUE, &tok) && tok); CloseHandle(tok); tok = NULL;
+        CHECK(SetThreadToken(&th_set, NULL));
+        SetLastError(0);
+        CHECK(!OpenThreadToken(th_ql, TOKEN_QUERY, TRUE, &tok) && GetLastError() == ERROR_NO_TOKEN);
+
+        CHECK(ImpersonateAnonymousToken(th_imp));
+        CHECK(RevertToSelf());
+
+        CloseHandle(th_no); CloseHandle(th_ql); CloseHandle(th_q); CloseHandle(th_set); CloseHandle(th_imp);
+    }
+
+    /* ---- C8: STATUS_OBJECT_TYPE_MISMATCH vs STATUS_INVALID_HANDLE vs STATUS_NO_TOKEN ---- */
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)");
+        GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+        PRIVILEGE_SET ps; ULONG pslen = sizeof ps; ACCESS_MASK gr = 0; NTSTATUS ac_st = 0;
+        TOKEN_PRIVILEGES tp; memset(&tp, 0, sizeof tp);
+        BOOLEAN priv_res = FALSE;
+        HANDLE dup = NULL;
+        HANDLE wrong[] = { GetCurrentProcess(), GetCurrentThread(), ev };
+        for (int i = 0; i < 3; i++) {
+            HANDLE h = wrong[i];
+            CHECK(pNtDuplicateToken(h, TOKEN_QUERY, NULL, FALSE, TokenPrimary, &dup) == ST_TYPE_MISMATCH);
+            CHECK(pNtAdjustPrivilegesToken(h, FALSE, &tp, 0, NULL, NULL) == ST_TYPE_MISMATCH);
+            pslen = sizeof ps;
+            CHECK(pNtAccessCheck(sd, h, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_TYPE_MISMATCH);
+            pslen = sizeof ps;
+            CHECK(pNtAccessCheckByType(sd, NULL, h, FILE_READ_DATA, NULL, 0, &map, &ps, &pslen, &gr, &ac_st) == ST_TYPE_MISMATCH);
+            memset(&ps, 0, sizeof ps);
+            CHECK(pNtPrivilegeCheck(h, &ps, &priv_res) == ST_TYPE_MISMATCH);
+            /* Win32 AccessCheck maps STATUS_OBJECT_TYPE_MISMATCH -> ERROR_INVALID_HANDLE */
+            BOOL wok = FALSE; DWORD dlen = sizeof ps;
+            SetLastError(0);
+            CHECK(!AccessCheck(sd, h, FILE_READ_DATA, &map, &ps, &dlen, &gr, &wok) && GetLastError() == ERROR_INVALID_HANDLE);
+        }
+        /* -5 without impersonation -> STATUS_NO_TOKEN (and Win32 ERROR_NO_TOKEN) */
+        HANDLE h_m5 = (HANDLE)(LONG_PTR)-5;
+        CHECK(pNtDuplicateToken(h_m5, TOKEN_QUERY, NULL, FALSE, TokenPrimary, &dup) == ST_NO_TOK);
+        CHECK(pNtAdjustPrivilegesToken(h_m5, FALSE, &tp, 0, NULL, NULL) == ST_NO_TOK);
+        pslen = sizeof ps;
+        CHECK(pNtAccessCheck(sd, h_m5, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_NO_TOK);
+        memset(&ps, 0, sizeof ps);
+        CHECK(pNtPrivilegeCheck(h_m5, &ps, &priv_res) == ST_NO_TOK);
+        {
+            BOOL wok = FALSE; DWORD dlen = sizeof ps;
+            SetLastError(0);
+            CHECK(!AccessCheck(sd, h_m5, FILE_READ_DATA, &map, &ps, &dlen, &gr, &wok) && GetLastError() == ERROR_NO_TOKEN);
+        }
+        /* NULL and bogus handle -> STATUS_INVALID_HANDLE */
+        HANDLE bads[] = { NULL, (HANDLE)(uintptr_t)0xdead0 };
+        for (int i = 0; i < 2; i++) {
+            HANDLE h = bads[i];
+            CHECK(pNtDuplicateToken(h, TOKEN_QUERY, NULL, FALSE, TokenPrimary, &dup) == ST_BAD_HANDLE);
+            CHECK(pNtAdjustPrivilegesToken(h, FALSE, &tp, 0, NULL, NULL) == ST_BAD_HANDLE);
+            pslen = sizeof ps;
+            CHECK(pNtAccessCheck(sd, h, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_BAD_HANDLE);
+            memset(&ps, 0, sizeof ps);
+            CHECK(pNtPrivilegeCheck(h, &ps, &priv_res) == ST_BAD_HANDLE);
+        }
+        LocalFree(sd);
+    }
+
+    /* ---- A17 & A18: zero-SIGSEGV pointer probing in token & security-object syscalls ---- */
+    {
+        BYTE *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        BYTE *unmapped = VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_NOACCESS);
+        BYTE *kern = (BYTE *)(uintptr_t)-4096;
+        BYTE *two = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(ro && unmapped && two && VirtualAlloc(two, 4096, MEM_COMMIT, PAGE_READWRITE) == two);
+
+        /* NtDuplicateToken */
+        HANDLE dup = NULL;
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, NULL, FALSE, TokenPrimary, (HANDLE *)ro) == ST_AV);
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, NULL, FALSE, TokenPrimary, (HANDLE *)unmapped) == ST_AV);
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, NULL, FALSE, TokenPrimary, (HANDLE *)kern) == ST_AV);
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, (OBJECT_ATTRIBUTES *)unmapped, FALSE, TokenPrimary, &dup) == ST_AV);
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, (OBJECT_ATTRIBUTES *)kern, FALSE, TokenPrimary, &dup) == ST_AV);
+        OBJECT_ATTRIBUTES bad_oa; memset(&bad_oa, 0, sizeof bad_oa); bad_oa.Length = sizeof bad_oa;
+        bad_oa.SecurityQualityOfService = unmapped;
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, &bad_oa, FALSE, TokenImpersonation, &dup) == ST_AV);
+        bad_oa.SecurityQualityOfService = NULL; bad_oa.SecurityDescriptor = unmapped;
+        CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, &bad_oa, FALSE, TokenPrimary, &dup) == ST_AV);
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtDuplicateToken(proc_tok, TOKEN_QUERY, NULL, FALSE, TokenPrimary, (HANDLE *)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+
+        /* NtAdjustPrivilegesToken */
+        TOKEN_PRIVILEGES tp; memset(&tp, 0, sizeof tp);
+        tp.PrivilegeCount = 1; tp.Privileges[0].Luid.LowPart = 19; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ULONG rl = 0;
+        CHECK(pNtAdjustPrivilegesToken(imp, FALSE, (PTOKEN_PRIVILEGES)unmapped, 0, NULL, NULL) == ST_AV);
+        CHECK(pNtAdjustPrivilegesToken(imp, FALSE, (PTOKEN_PRIVILEGES)kern, 0, NULL, NULL) == ST_AV);
+        CHECK(pNtAdjustPrivilegesToken(imp, FALSE, &tp, 64, (PTOKEN_PRIVILEGES)ro, &rl) == ST_AV);
+        CHECK(pNtAdjustPrivilegesToken(imp, FALSE, &tp, 64, (PTOKEN_PRIVILEGES)unmapped, &rl) == ST_AV);
+        CHECK(pNtAdjustPrivilegesToken(imp, FALSE, &tp, 64, (PTOKEN_PRIVILEGES)two, (PULONG)ro) == ST_AV);
+        CHECK(pNtAdjustPrivilegesToken(imp, FALSE, &tp, 64, (PTOKEN_PRIVILEGES)two, (PULONG)unmapped) == ST_AV);
+        {
+            DWORD huge_tp[4] = { 0x40000000u, 19, 0, 2 };
+            CHECK(pNtAdjustPrivilegesToken(imp, FALSE, (PTOKEN_PRIVILEGES)huge_tp, 0, NULL, NULL) == ST_AV);
+        }
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtAdjustPrivilegesToken(imp, FALSE, &tp, 64, (PTOKEN_PRIVILEGES)g, &rl) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+
+        /* NtAccessCheck & NtAccessCheckByType */
+        PSECURITY_DESCRIPTOR sd = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)");
+        GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+        PRIVILEGE_SET ps; ULONG pslen = sizeof ps; ACCESS_MASK gr = 0; NTSTATUS ac_st = 0;
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, &map, &ps, (PULONG)ro, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, &map, &ps, (PULONG)unmapped, &gr, &ac_st) == ST_AV);
+        pslen = sizeof ps;
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, &map, (PPRIVILEGE_SET)ro, &pslen, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, &map, (PPRIVILEGE_SET)unmapped, &pslen, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, (PGENERIC_MAPPING)unmapped, &ps, &pslen, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, (PGENERIC_MAPPING)kern, &ps, &pslen, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck((PSECURITY_DESCRIPTOR)unmapped, imp, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck((PSECURITY_DESCRIPTOR)kern, imp, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck(NULL, imp, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_BAD_SD);
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, &map, &ps, &pslen, (PACCESS_MASK)ro, &ac_st) == ST_AV);
+        CHECK(pNtAccessCheck(sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &gr, (PNTSTATUS)ro) == ST_AV);
+        {
+            SECURITY_DESCRIPTOR bad_abs; InitializeSecurityDescriptor(&bad_abs, 1);
+            bad_abs.Owner = unmapped;
+            CHECK(pNtAccessCheck(&bad_abs, imp, FILE_READ_DATA, &map, &ps, &pslen, &gr, &ac_st) == ST_AV);
+            OBJECT_TYPE_LIST bad_otl = { 0, 0, (GUID *)unmapped };
+            CHECK(pNtAccessCheckByType(sd, unmapped, imp, FILE_READ_DATA, NULL, 0, &map, &ps, &pslen, &gr, &ac_st) == ST_AV);
+            CHECK(pNtAccessCheckByType(sd, NULL, imp, FILE_READ_DATA, (POBJECT_TYPE_LIST)unmapped, 1, &map, &ps, &pslen, &gr, &ac_st) == ST_AV);
+            CHECK(pNtAccessCheckByType(sd, NULL, imp, FILE_READ_DATA, &bad_otl, 1, &map, &ps, &pslen, &gr, &ac_st) == ST_AV);
+        }
+        LocalFree(sd);
+
+        /* NtPrivilegeCheck */
+        BOOLEAN pres = FALSE;
+        memset(&ps, 0, sizeof ps);
+        ps.PrivilegeCount = 1; ps.Privilege[0].Luid.LowPart = 23; /* SeChangeNotifyPrivilege */
+        CHECK(pNtPrivilegeCheck(proc_tok, &ps, NULL) == ST_AV);
+        CHECK(pNtPrivilegeCheck(proc_tok, &ps, (PBOOLEAN)ro) == ST_AV);
+        CHECK(pNtPrivilegeCheck(proc_tok, &ps, (PBOOLEAN)unmapped) == ST_AV);
+        CHECK(pNtPrivilegeCheck(proc_tok, NULL, &pres) == ST_AV);
+        CHECK(pNtPrivilegeCheck(proc_tok, (PPRIVILEGE_SET)ro, &pres) == ST_AV);
+        CHECK(pNtPrivilegeCheck(proc_tok, (PPRIVILEGE_SET)unmapped, &pres) == ST_AV);
+        {
+            DWORD huge_ps[5] = { 0x40000000u, 0, 23, 0, 0 };
+            CHECK(pNtPrivilegeCheck(proc_tok, (PPRIVILEGE_SET)huge_ps, &pres) == ST_AV);
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtPrivilegeCheck(proc_tok, &ps, (PBOOLEAN)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+        CHECK(pNtPrivilegeCheck(proc_tok, &ps, &pres) == 0 && pres && (ps.Privilege[0].Attributes & SE_PRIVILEGE_USED_FOR_ACCESS));
+
+        /* A18: NtQuerySecurityObject & NtSetSecurityObject */
+        ULONG need = 0; BYTE buf[256];
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, buf, sizeof buf, NULL) == ST_AV);
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, buf, sizeof buf, (PULONG)ro) == ST_AV);
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, buf, sizeof buf, (PULONG)unmapped) == ST_AV);
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, buf, sizeof buf, (PULONG)kern) == ST_AV);
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)ro, 64, &need) == ST_AV);
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)unmapped, 64, &need) == ST_AV);
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, NULL, 64, &need) == ST_AV);
+        need = 0;
+        CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, NULL, 0, &need) == ST_SMALL && need > 0);
+        {
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, g, 64, &need) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+            g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtQuerySecurityObject(ev, DACL_SECURITY_INFORMATION, buf, sizeof buf, (PULONG)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+
+        CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, NULL) == ST_AV);
+        CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)unmapped) == ST_AV);
+        CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)kern) == ST_AV);
+        {
+            SECURITY_DESCRIPTOR bad_abs; InitializeSecurityDescriptor(&bad_abs, 1);
+            bad_abs.Control |= SE_DACL_PRESENT;
+            bad_abs.Dacl = (PACL)unmapped;
+            CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, &bad_abs) == ST_AV);
+            /* Self-relative SD with huge OOB offset */
+            BYTE bad_rel[20]; memset(bad_rel, 0, sizeof bad_rel);
+            bad_rel[0] = 1; *(WORD *)(bad_rel + 2) = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+            *(DWORD *)(bad_rel + 16) = 0x10000000u;
+            CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)bad_rel) == ST_AV);
+            /* Valid 20-byte self-relative SD right at the end of a page (next page unmapped): must NOT over-read 40 bytes on x64 */
+            BYTE *edge_sd = two + 4096 - 20;
+            memset(edge_sd, 0, 20);
+            edge_sd[0] = 1; *(WORD *)(edge_sd + 2) = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+            CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)edge_sd) == 0);
+            BYTE *g = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(g != NULL);
+            CHECK(pNtSetSecurityObject(ev, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)g) == ST_GUARD);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+
+        VirtualFree(two, 0, MEM_RELEASE);
+        VirtualFree(unmapped, 0, MEM_RELEASE);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+
+    CloseHandle(imp);
+    CloseHandle(proc_tok);
+    CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--sandboxchild")) return sandbox_child();
@@ -3368,6 +3688,7 @@ int main(int argc, char **argv)
     test_sandbox_tokens();
     test_token_elevation_spawn();
     test_audit_acl_fixes();
+    test_parity_tokens_and_probes();
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

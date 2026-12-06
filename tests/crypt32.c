@@ -564,7 +564,7 @@ static void test_memory_store(void)
     PCCERT_CONTEXT it = NULL; int seen = 0;
     while ((it = CertEnumCertificatesInStore(s, it))) { seen++; if (seen == 2) CertDeleteCertificateFromStore(CertDuplicateCertificateContext(it)); }
     CHECK(seen == 4 && count_certs(s) == 3);
-    CHECKERR(CertEnumCertificatesInStore(NULL, NULL), E_INVALIDARG);
+    CHECKERR(CertEnumCertificatesInStore(NULL, NULL), CRYPT_E_NOT_FOUND);
     HCERTSTORE empty = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CHECKERR(CertEnumCertificatesInStore(empty, NULL), CRYPT_E_NOT_FOUND);
     CertCloseStore(empty, 0);
@@ -4388,6 +4388,90 @@ static void test_dpapi_key_race(void)
     }
 }
 
+/* ---- Topic 366: D2 (CertAddStoreToCollection optional NULL sibling) &
+ * D3 (CRYPT_E_NOT_FOUND on NULL hCertStore in enum/find/get/chain calls, freeing prev) */
+static void test_optional_null_stores(void)
+{
+    DWORD fake_store[16] = { 0 };
+    HCERTSTORE bad = (HCERTSTORE)fake_store;
+
+    /* D2: CertAddStoreToCollection with hSiblingStore == NULL is a valid no-op on a collection store */
+    HCERTSTORE coll = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, 0, NULL);
+    HCERTSTORE mem = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(coll && mem);
+    CHECK(CertAddEncodedCertificateToStore(mem, X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der, CERT_STORE_ADD_NEW, NULL));
+    CHECK(CertAddStoreToCollection(coll, mem, 0, 0));
+    CHECK(CertAddStoreToCollection(coll, NULL, 0, 0));
+    CHECK(count_certs(coll) == 1);
+    CHECKERR(CertAddStoreToCollection(coll, bad, 0, 0), E_INVALIDARG);
+    CHECKERR(CertAddStoreToCollection(mem, NULL, 0, 0), E_INVALIDARG);
+    CHECKERR(CertAddStoreToCollection(NULL, NULL, 0, 0), E_INVALIDARG);
+    CertCloseStore(coll, 0);
+
+    /* D3: NULL store -> CRYPT_E_NOT_FOUND (and releases prev); non-NULL invalid store -> E_INVALIDARG */
+    PCCERT_CONTEXT leaf = CertEnumCertificatesInStore(mem, NULL);
+    CHECK(leaf != NULL);
+    CHECKERR(CertEnumCertificatesInStore(NULL, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertEnumCertificatesInStore(NULL, CertDuplicateCertificateContext(leaf)), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertEnumCertificatesInStore(bad, NULL), E_INVALIDARG);
+    CHECKERR(CertEnumCertificatesInStore(bad, CertDuplicateCertificateContext(leaf)), E_INVALIDARG);
+    {
+        typedef const void *(WINAPI *enum_ctx_t)(DWORD, HCERTSTORE, const void *);
+        enum_ctx_t pCertEnumContextsInStore = (enum_ctx_t)GetProcAddress(GetModuleHandleA("crypt32.dll"), "CertEnumContextsInStore");
+        CHECK(pCertEnumContextsInStore != NULL);
+        if (pCertEnumContextsInStore) {
+            CHECKERR(pCertEnumContextsInStore(CERT_STORE_CERTIFICATE_CONTEXT, NULL, NULL), CRYPT_E_NOT_FOUND);
+            CHECKERR(pCertEnumContextsInStore(CERT_STORE_CERTIFICATE_CONTEXT, bad, NULL), E_INVALIDARG);
+        }
+    }
+
+    CHECKERR(CertFindCertificateInStore(NULL, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindCertificateInStore(NULL, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, CertDuplicateCertificateContext(leaf)), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindCertificateInStore(bad, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL), E_INVALIDARG);
+    CHECKERR(CertGetSubjectCertificateFromStore(NULL, X509_ASN_ENCODING, leaf->pCertInfo), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertGetSubjectCertificateFromStore(bad, X509_ASN_ENCODING, leaf->pCertInfo), E_INVALIDARG);
+
+    DWORD flags = CERT_STORE_SIGNATURE_FLAG;
+    CHECKERR(CertGetIssuerCertificateFromStore(NULL, leaf, NULL, &flags), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertGetIssuerCertificateFromStore(NULL, leaf, CertDuplicateCertificateContext(leaf), &flags), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertGetIssuerCertificateFromStore(bad, leaf, NULL, &flags), E_INVALIDARG);
+    PCCERT_CONTEXT root = mk(fx_root_der, sizeof fx_root_der);
+    CHECK(root != NULL);
+    CHECKERR(CertGetIssuerCertificateFromStore(NULL, root, NULL, &flags), CRYPT_E_NOT_FOUND);
+    CertFreeCertificateContext(root);
+
+    /* CRL & CTL enum/find/get on NULL vs invalid non-NULL store */
+    PCCRL_CONTEXT crl = NULL;
+    CHECK(CertAddEncodedCRLToStore(mem, X509_ASN_ENCODING, fx_inter_crl, sizeof fx_inter_crl, CERT_STORE_ADD_NEW, &crl) && crl);
+    CHECKERR(CertEnumCRLsInStore(NULL, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertEnumCRLsInStore(NULL, CertDuplicateCRLContext(crl)), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertEnumCRLsInStore(bad, NULL), E_INVALIDARG);
+    CHECKERR(CertFindCRLInStore(NULL, X509_ASN_ENCODING, 0, CRL_FIND_ANY, NULL, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindCRLInStore(NULL, X509_ASN_ENCODING, 0, CRL_FIND_ANY, NULL, CertDuplicateCRLContext(crl)), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindCRLInStore(bad, X509_ASN_ENCODING, 0, CRL_FIND_ANY, NULL, NULL), E_INVALIDARG);
+    flags = 0;
+    CHECKERR(CertGetCRLFromStore(NULL, leaf, NULL, &flags), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertGetCRLFromStore(NULL, leaf, CertDuplicateCRLContext(crl), &flags), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertGetCRLFromStore(bad, leaf, NULL, &flags), E_INVALIDARG);
+    CHECKERR(CertEnumCTLsInStore(NULL, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertEnumCTLsInStore(bad, NULL), E_INVALIDARG);
+    CHECKERR(CertFindCTLInStore(NULL, X509_ASN_ENCODING, 0, CTL_FIND_ANY, NULL, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindCTLInStore(bad, X509_ASN_ENCODING, 0, CTL_FIND_ANY, NULL, NULL), E_INVALIDARG);
+
+    /* CertFindChainInStore on NULL vs invalid non-NULL store (including releasing prev chain) */
+    CERT_CHAIN_FIND_BY_ISSUER_PARA fbi; memset(&fbi, 0, sizeof fbi); fbi.cbSize = sizeof fbi;
+    CHECKERR(CertFindChainInStore(NULL, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG, CERT_CHAIN_FIND_BY_ISSUER, &fbi, NULL), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindChainInStore(bad, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG, CERT_CHAIN_FIND_BY_ISSUER, &fbi, NULL), E_INVALIDARG);
+    PCCERT_CHAIN_CONTEXT ch = CertFindChainInStore(mem, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG, CERT_CHAIN_FIND_BY_ISSUER, &fbi, NULL);
+    CHECK(ch != NULL);
+    if (ch) CHECKERR(CertFindChainInStore(NULL, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG, CERT_CHAIN_FIND_BY_ISSUER, &fbi, ch), CRYPT_E_NOT_FOUND);
+
+    /* Verify every prev reference passed to NULL/bad store calls was properly released (no leaked refs) */
+    CertFreeCRLContext(crl);
+    CertFreeCertificateContext(leaf);
+    CHECK(CertCloseStore(mem, CERT_CLOSE_STORE_CHECK_FLAG));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "dpapi_race")) return run_dpapi_race_child(argv[2]);
@@ -4427,6 +4511,7 @@ int main(int argc, char **argv)
     test_oid_functions();
     test_resync_and_file_save();
     test_dpapi_key_race();
+    test_optional_null_stores();
     printf("%d checks, %d failures\n", checks, fails);
     if (!fails) printf("CRYPT32 OK\n");
     return fails != 0;
