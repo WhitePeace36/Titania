@@ -1094,8 +1094,8 @@ static void test_cabinet_roundtrip(
                 if (src_len > 0) CHECK(memcmp(ubuf, src, src_len) == 0);
                 free(ubuf);
             }
-            /* Truncated compressed buffer must be rejected (raw XPRESS Plain LZ77 has no framing/EOF marker on all-0 flag tails) */
-            if (cwritten > 2 && algo != (COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW)) {
+            /* Truncated compressed buffer must be rejected across all algorithms & modes */
+            if (cwritten > 2) {
                 BYTE *ubuf2 = (BYTE *)malloc(src_len + 64);
                 SIZE_T uout = 0;
                 SetLastError(0);
@@ -1239,11 +1239,83 @@ static void test_cabinet_compress(void)
             CHECK(!pQueryD(hd, COMPRESS_INFORMATION_CLASS_LEVEL, &val, sizeof(val)) && GetLastError() == ERROR_NOT_SUPPORTED);
 
             /* Cross-type handle misuse */
-            SIZE_T out_sz = 0;
             SetLastError(0);
             CHECK(!pResetD((DECOMPRESSOR_HANDLE)hc) && GetLastError() == ERROR_INVALID_HANDLE);
             SetLastError(0);
             CHECK(!pResetC((COMPRESSOR_HANDLE)hd) && GetLastError() == ERROR_INVALID_HANDLE);
+
+            /* Topic 407 H1: PAGE_NOACCESS guest pointer probing on cabinet.dll Compression API */
+            void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(noacc != NULL);
+            if (noacc) {
+                COMPRESSOR_HANDLE htmp = NULL;
+                BYTE ctmp[128], utmp[128];
+                SIZE_T csz_p = 0, usz_p = 0;
+                SetLastError(0);
+                CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP, NULL, (PCOMPRESSOR_HANDLE)noacc) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP, (PCOMPRESS_ALLOCATION_ROUTINES)noacc, &htmp) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pSetC(hc, COMPRESS_INFORMATION_CLASS_LEVEL, noacc, sizeof(DWORD)) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pQueryC(hc, COMPRESS_INFORMATION_CLASS_LEVEL, noacc, sizeof(DWORD)) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pCompress(hc, noacc, 16, ctmp, sizeof(ctmp), &csz_p) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pCompress(hc, (PVOID)small_msg, 16, noacc, 4096, &csz_p) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pCompress(hc, (PVOID)small_msg, 16, ctmp, sizeof(ctmp), (PSIZE_T)noacc) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pDecompress(hd, noacc, 24, utmp, sizeof(utmp), &usz_p) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(!pDecompress(hd, ctmp, 24, utmp, sizeof(utmp), (PSIZE_T)noacc) && GetLastError() == ERROR_NOACCESS);
+                /* Valid MSZIP buffer decompressed into PAGE_NOACCESS output must fail cleanly */
+                COMPRESSOR_HANDLE hmc = NULL;
+                if (pCreateC(COMPRESS_ALGORITHM_MSZIP, NULL, &hmc) && hmc) {
+                    if (pCompress(hmc, (PVOID)small_msg, 16, ctmp, sizeof(ctmp), &csz_p)) {
+                        SetLastError(0);
+                        CHECK(!pDecompress(hd, ctmp, csz_p, noacc, 4096, &usz_p) && GetLastError() == ERROR_NOACCESS);
+                    }
+                    pCloseC(hmc);
+                }
+                VirtualFree(noacc, 0, MEM_RELEASE);
+            }
+
+            /* Topic 407 M1 & L1: crafted 24-byte Buffer Mode header claiming 256 MiB (no OOM abort) + block overrun -> ERROR_BAD_COMPRESSION_BUFFER */
+            {
+                BYTE hostile_hdr[24] = {
+                    0x0A, 0x51, 0xE5, 0xC0, 0x18, 0x00, COMPRESS_ALGORITHM_MSZIP, 0x00,
+                    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, /* total_uncomp = 256 MiB */
+                    0x01, 0x00, 0x00, 0x00,                         /* block_size = 1 */
+                    0x01, 0x00, 0x00, 0x00                          /* nblocks = 1 */
+                };
+                BYTE utmp[64];
+                SIZE_T usz_h = 0;
+                SetLastError(0);
+                CHECK(!pDecompress(hd, hostile_hdr, sizeof(hostile_hdr), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+
+                /* Block claims ulen=3, payload decompresses to 5 bytes ("hello") -> must be ERROR_BAD_COMPRESSION_BUFFER (L1) */
+                COMPRESSOR_HANDLE hmr_c = NULL;
+                if (pCreateC(COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW, NULL, &hmr_c) && hmr_c) {
+                    BYTE raw5[32];
+                    SIZE_T raw5_len = 0;
+                    if (pCompress(hmr_c, (PVOID)"hello", 5, raw5, sizeof(raw5), &raw5_len)) {
+                        BYTE bad_blk[24 + 8 + 32];
+                        memset(bad_blk, 0, sizeof(bad_blk));
+                        bad_blk[0] = 0x0A; bad_blk[1] = 0x51; bad_blk[2] = 0xE5; bad_blk[3] = 0xC0;
+                        bad_blk[4] = 0x18; bad_blk[5] = 0x00; bad_blk[6] = COMPRESS_ALGORITHM_MSZIP; bad_blk[7] = 0x00;
+                        bad_blk[8] = 3;    /* total_uncomp = 3 */
+                        bad_blk[16] = 32;  /* block_size = 32 */
+                        bad_blk[20] = 1;   /* nblocks = 1 */
+                        bad_blk[24] = 3;   /* block ulen = 3 (less than actual 5!) */
+                        bad_blk[28] = (BYTE)raw5_len;
+                        memcpy(bad_blk + 32, raw5, raw5_len);
+                        SetLastError(0);
+                        CHECK(!pDecompress(hd, bad_blk, 32 + raw5_len, utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+                    }
+                    pCloseC(hmr_c);
+                }
+            }
 
             /* Algorithm mismatch in buffer mode (XPRESS data fed to MSZIP decompressor) */
             BYTE cbuf[256], ubuf[256];
@@ -1288,6 +1360,52 @@ static void test_cabinet_compress(void)
             CHECK(!pDecompress(hxr, bad_xp_dist, sizeof(bad_xp_dist), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
             SetLastError(0);
             CHECK(!pDecompress(hhr, bad_huff, sizeof(bad_huff), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+
+            /* Topic 407 H3: [MS-XCA] Plain LZ77 Windows known-answer vectors (1-padded & single-1 EOF) */
+            {
+                const BYTE win_xp_abc_ones[7] = { 0xFF, 0xFF, 0xFF, 0x1F, 'A', 'B', 'C' };
+                const BYTE win_xp_abc_1eof[7] = { 0x00, 0x00, 0x00, 0x10, 'A', 'B', 'C' };
+                const BYTE win_xp_empty[4]    = { 0xFF, 0xFF, 0xFF, 0xFF };
+                const BYTE bad_xp_zero_pad[7] = { 0x00, 0x00, 0x00, 0x00, 'A', 'B', 'C' };
+                memset(outb, 0, sizeof(outb)); osz = 0;
+                CHECK(pDecompress(hxr, (PVOID)win_xp_abc_ones, sizeof(win_xp_abc_ones), outb, sizeof(outb), &osz) && osz == 3 && !memcmp(outb, "ABC", 3));
+                memset(outb, 0, sizeof(outb)); osz = 0;
+                CHECK(pDecompress(hxr, (PVOID)win_xp_abc_1eof, sizeof(win_xp_abc_1eof), outb, sizeof(outb), &osz) && osz == 3 && !memcmp(outb, "ABC", 3));
+                osz = 99;
+                CHECK(pDecompress(hxr, (PVOID)win_xp_empty, sizeof(win_xp_empty), outb, sizeof(outb), &osz) && osz == 0);
+                SetLastError(0);
+                CHECK(!pDecompress(hxr, (PVOID)bad_xp_zero_pad, sizeof(bad_xp_zero_pad), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            }
+
+            /* Topic 407 H4: [MS-XCA] XPRESS Huffman known-answer vectors (< 0 refill & 260-byte minimal EOF) */
+            {
+                /* Vector 1: 260-byte minimal Windows stream (16x 'A' in w0 + 2-bit EOF 256 in w1, pos == in_size) */
+                BYTE huff_min[260];
+                memset(huff_min, 0, sizeof(huff_min));
+                huff_min[65 / 2] |= (1 << 4);  /* sym 65 ('A'): len 1 -> code 0 */
+                huff_min[66 / 2] |= 2;         /* sym 66 ('B'): len 2 -> code 10 */
+                huff_min[256 / 2] |= 2;        /* sym 256 (EOF): len 2 -> code 11 */
+                huff_min[256] = 0x00; huff_min[257] = 0x00; /* w0 = 0x0000: 16x 'A' */
+                huff_min[258] = 0x00; huff_min[259] = 0xC0; /* w1 = 0xC000: EOF '11' */
+                memset(outb, 0, sizeof(outb)); osz = 0;
+                CHECK(pDecompress(hhr, huff_min, sizeof(huff_min), outb, sizeof(outb), &osz) && osz == 16 && !memcmp(outb, "AAAAAAAAAAAAAAAA", 16));
+
+                /* Vector 2: long match (len_nib=15) ending at exact bit 16 -> extra length byte MUST be read before refill */
+                BYTE huff_b16[263];
+                memset(huff_b16, 0, sizeof(huff_b16));
+                huff_b16[65 / 2] |= (2 << 4);  /* sym 65 ('A'): len 2 -> code 00 */
+                huff_b16[66 / 2] |= 2;         /* sym 66 ('B'): len 2 -> code 01 */
+                huff_b16[256 / 2] |= 2;        /* sym 256 (EOF): len 2 -> code 10 */
+                huff_b16[271 / 2] |= (2 << 4); /* sym 271 (dist=1, len_nib=15): len 2 -> code 11 */
+                huff_b16[256] = 0x03; huff_b16[257] = 0x00; /* w0 = 0x0003: 7x 'A' (14b) + sym 271 (2b) = exact 16b */
+                huff_b16[258] = 0x00; huff_b16[259] = 0x60; /* w1 = 0x6000: 'B' (01) + EOF (10) */
+                huff_b16[260] = 0x05;                       /* interleaved extra len byte: 5 + 15 + 3 = 23 'A's */
+                huff_b16[261] = 0x00; huff_b16[262] = 0x00; /* w2 = 0x0000 */
+                memset(outb, 0, sizeof(outb)); osz = 0;
+                CHECK(pDecompress(hhr, huff_b16, sizeof(huff_b16), outb, sizeof(outb), &osz) && osz == 31 &&
+                      !memcmp(outb, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB", 31));
+            }
+
             CHECK(pCloseD(hmr));
             CHECK(pCloseD(hxr));
             CHECK(pCloseD(hhr));
@@ -1404,10 +1522,42 @@ static void test_wer(void)
     CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeMiniDump, NULL, NULL, 0x100) == E_INVALIDARG);
 
     WER_SUBMIT_RESULT sres = (WER_SUBMIT_RESULT)0;
-    CHECK(pSubmit(hrep, WerConsentApproved, 0, NULL) == E_INVALIDARG);
+    CHECK(pSubmit(hrep, WerConsentApproved, 0, NULL) == S_OK); /* H2: optional pSubmitResult */
     CHECK(pSubmit(hrep, (WER_CONSENT)0, 0, &sres) == E_INVALIDARG);
     CHECK(pSubmit(hrep, WerConsentApproved, 0, &sres) == S_OK && sres == WerDisabled);
     CHECK(pSubmit(hrep, WerConsentDenied, 0, &sres) == S_OK && sres == WerReportCancelled);
+
+    /* Topic 407 H1 & L2: PAGE_NOACCESS probes + truncated V3 struct straddling guard page */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL);
+        if (pages) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp));
+            void *noacc = pages + 4096;
+            HREPORT hbad = NULL;
+            CHECK(pCreate((PCWSTR)noacc, WerReportApplicationCrash, NULL, &hbad) == E_INVALIDARG);
+            CHECK(pCreate(L"APPCRASH", WerReportApplicationCrash, (PWER_REPORT_INFORMATION)noacc, &hbad) == E_INVALIDARG);
+            CHECK(pCreate(L"APPCRASH", WerReportApplicationCrash, NULL, (HREPORT *)noacc) == E_INVALIDARG);
+
+            /* L2: V3 struct whose V1 prefix fits in readable page, but V3 tail crosses into PAGE_NOACCESS */
+            WER_REPORT_INFORMATION_V3 *trunc_v3 = (WER_REPORT_INFORMATION_V3 *)(pages + 4096 - sizeof(WER_REPORT_INFORMATION));
+            memset(trunc_v3, 0, sizeof(WER_REPORT_INFORMATION));
+            trunc_v3->dwSize = sizeof(WER_REPORT_INFORMATION_V3);
+            CHECK(pCreate(L"APPCRASH", WerReportApplicationCrash, (PWER_REPORT_INFORMATION)trunc_v3, &hbad) == E_INVALIDARG);
+
+            CHECK(pSetParam(hrep, WER_P0, (PCWSTR)noacc, L"v") == E_INVALIDARG);
+            CHECK(pSetParam(hrep, WER_P0, L"k", (PCWSTR)noacc) == E_INVALIDARG);
+            CHECK(pSetUI(hrep, WerUIConsentDlgHeader, (PCWSTR)noacc) == E_INVALIDARG);
+            CHECK(pAddFile(hrep, (PCWSTR)noacc, WerFileTypeOther, 0) == E_INVALIDARG);
+            CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeMiniDump, (PWER_EXCEPTION_INFORMATION)noacc, NULL, 0) == E_INVALIDARG);
+            CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeMiniDump, NULL, (PWER_DUMP_CUSTOM_OPTIONS)noacc, 0) == E_INVALIDARG);
+            CHECK(pSubmit(hrep, WerConsentApproved, 0, (PWER_SUBMIT_RESULT)noacc) == E_INVALIDARG);
+            CHECK(pAddExcl((PCWSTR)noacc, FALSE) == E_INVALIDARG);
+            CHECK(pRemExcl((PCWSTR)noacc, FALSE) == E_INVALIDARG);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
 
     CHECK(pClose(hrep) == S_OK);
     CHECK(pClose(hrep) == E_INVALIDARG);
@@ -1415,10 +1565,22 @@ static void test_wer(void)
     CHECK(pSetParam(hrep, WER_P0, L"AfterClose", L"x") == E_INVALIDARG);
     CHECK(pSubmit(hrep, WerConsentApproved, 0, &sres) == E_INVALIDARG);
 
-    /* Excluded applications registry persistence (HKCU & HKLM) */
+    /* Excluded applications registry persistence (HKCU & HKLM) + M4 (. / .. / MAX_PATH bounds) */
     CHECK(pAddExcl(NULL, FALSE) == E_INVALIDARG);
     CHECK(pAddExcl(L"", FALSE) == E_INVALIDARG);
     CHECK(pAddExcl(L"C:\\trailing\\", FALSE) == E_INVALIDARG);
+    CHECK(pAddExcl(L".", FALSE) == E_INVALIDARG);
+    CHECK(pAddExcl(L"..", FALSE) == E_INVALIDARG);
+    CHECK(pAddExcl(L"C:\\dir\\.", FALSE) == E_INVALIDARG);
+    CHECK(pAddExcl(L"C:\\dir\\..", FALSE) == E_INVALIDARG);
+    CHECK(pRemExcl(L"..", FALSE) == E_INVALIDARG);
+    {
+        WCHAR too_long[270];
+        for (int i = 0; i < 265; i++) too_long[i] = L'a';
+        too_long[265] = 0;
+        CHECK(pAddExcl(too_long, FALSE) == E_INVALIDARG);
+        CHECK(pRemExcl(too_long, FALSE) == E_INVALIDARG);
+    }
     CHECK(pRemExcl(NULL, FALSE) == E_INVALIDARG);
 
     const WCHAR *excl_key = L"Software\\Microsoft\\Windows\\Windows Error Reporting\\ExcludedApplications";
