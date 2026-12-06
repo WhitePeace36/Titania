@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <windows.h>
 #include <winevt.h>
 
@@ -912,14 +913,35 @@ static void test_wevtapi(void)
         CHECK(sv[1].Type == EvtVarTypeUInt16 && sv[1].UInt16Val > 0);
         CHECK(pClose(rc_val));
 
-        /* Render XML */
-        used = 0; prop_cnt = 0;
+        /* Render XML (M1: PropertyCount must be 0; L1: includes <TimeCreated SystemTime=...>) */
+        used = 0; prop_cnt = 99;
         SetLastError(0);
         CHECK(!pRender(NULL, ev_arr[0], EvtRenderEventXml, 0, NULL, &used, &prop_cnt) &&
-              GetLastError() == ERROR_INSUFFICIENT_BUFFER && used > 20);
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && used > 20 && prop_cnt == 0);
         WCHAR xbuf[1024];
+        prop_cnt = 99;
         CHECK(pRender(NULL, ev_arr[0], EvtRenderEventXml, sizeof xbuf, xbuf, &used, &prop_cnt) &&
-              wcsstr(xbuf, L"<Event ") != NULL && wcsstr(xbuf, L"<Channel>TTLog</Channel>") != NULL);
+              prop_cnt == 0 && wcsstr(xbuf, L"<Event ") != NULL &&
+              wcsstr(xbuf, L"<TimeCreated SystemTime='") != NULL &&
+              wcsstr(xbuf, L"<Channel>TTLog</Channel>") != NULL);
+
+        /* M5: XPath precision — @Guid must NOT return STRING, EventData[@Name='ChannelName'] must NOT match Channel */
+        LPCWSTR xpaths_m5[5] = {
+            L"Event/System/Provider/@Guid",
+            L"Event/System/EventID/@Qualifiers",
+            L"Event/EventData/Data[@Name='ChannelName']",
+            L"Event/System/TimeCreated/@SystemTime",
+            L"Event/System/Channel"
+        };
+        EVT_HANDLE rc_m5 = pCreateRC(5, xpaths_m5, EvtRenderContextValues);
+        CHECK(rc_m5 != NULL);
+        CHECK(pRender(rc_m5, ev_arr[0], EvtRenderEventValues, sizeof rbuf, rbuf, &used, &prop_cnt) && prop_cnt == 5);
+        CHECK(sv[0].Type == EvtVarTypeNull);
+        CHECK(sv[1].Type == EvtVarTypeUInt16);
+        CHECK(sv[2].Type == EvtVarTypeNull);
+        CHECK(sv[3].Type == EvtVarTypeFileTime && sv[3].FileTimeVal > 0);
+        CHECK(sv[4].Type == EvtVarTypeString && !wcscmp(sv[4].StringVal, L"TTLog"));
+        CHECK(pClose(rc_m5));
 
         /* EvtGetEventInfo & EvtFormatMessage */
         CHECK(pGetEvInfo(ev_arr[0], EvtEventPath, sizeof vbuf, pv, &used) &&
@@ -929,19 +951,22 @@ static void test_wevtapi(void)
         CHECK(pFmtMsg(NULL, ev_arr[0], 0, 0, NULL, EvtFormatMessageChannel, 128, fbuf, &fused) &&
               !wcscmp(fbuf, L"TTLog"));
 
-        /* Bookmark creation, empty render, EvtUpdateBookmark, updated XML render */
+        /* Bookmark creation, empty render (M1: PropertyCount == 0), EvtUpdateBookmark, updated XML render */
         EVT_HANDLE bm = pCreateBM(NULL);
         CHECK(bm != NULL);
         WCHAR bbuf[512];
-        used = 0; prop_cnt = 0;
+        used = 0; prop_cnt = 99;
         SetLastError(0);
         CHECK(!pRender(NULL, bm, EvtRenderBookmark, 0, NULL, &used, &prop_cnt) &&
-              GetLastError() == ERROR_INSUFFICIENT_BUFFER && used == (wcslen(L"<BookmarkList></BookmarkList>") + 1) * sizeof(WCHAR));
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && prop_cnt == 0 &&
+              used == (wcslen(L"<BookmarkList></BookmarkList>") + 1) * sizeof(WCHAR));
+        prop_cnt = 99;
         CHECK(pRender(NULL, bm, EvtRenderBookmark, sizeof bbuf, bbuf, &used, &prop_cnt) &&
-              !wcscmp(bbuf, L"<BookmarkList></BookmarkList>"));
+              prop_cnt == 0 && !wcscmp(bbuf, L"<BookmarkList></BookmarkList>"));
         CHECK(pUpdateBM(bm, ev_arr[0]));
+        prop_cnt = 99;
         CHECK(pRender(NULL, bm, EvtRenderBookmark, sizeof bbuf, bbuf, &used, &prop_cnt) &&
-              wcsstr(bbuf, L"Channel='TTLog'") != NULL && wcsstr(bbuf, L"RecordId='") != NULL);
+              prop_cnt == 0 && wcsstr(bbuf, L"Channel='TTLog'") != NULL && wcsstr(bbuf, L"RecordId='") != NULL);
         CHECK(pSeek(q_tt, 0, bm, 0, EvtSeekRelativeToBookmark));
         CHECK(pClose(bm));
         CHECK(pClose(ev_arr[0]));
@@ -953,8 +978,8 @@ static void test_wevtapi(void)
     EVT_HANDLE bm2 = pCreateBM(bm_xml);
     CHECK(bm2 != NULL);
     WCHAR bm_out[512];
-    DWORD bm_used = 0, bm_pc = 0;
-    CHECK(pRender(NULL, bm2, EvtRenderBookmark, sizeof bm_out, bm_out, &bm_used, &bm_pc) && !wcscmp(bm_out, bm_xml));
+    DWORD bm_used = 0, bm_pc = 99;
+    CHECK(pRender(NULL, bm2, EvtRenderBookmark, sizeof bm_out, bm_out, &bm_used, &bm_pc) && bm_pc == 0 && !wcscmp(bm_out, bm_xml));
     CHECK(pClose(bm2));
     SetLastError(0);
     CHECK(!pCreateBM(L"not valid bookmark xml") && GetLastError() == 15008 /* ERROR_EVT_MALFORMED_XML_TEXT */);
@@ -990,9 +1015,159 @@ static void test_wevtapi(void)
     DWORD oa_sz = 99;
     CHECK(pGetOASz(pv->EvtHandleVal, &oa_sz) && oa_sz == 0);
     CHECK(pClose(pv->EvtHandleVal));
+    /* L4: object-array child property ID must be rejected with ERROR_INVALID_PARAMETER */
+    SetLastError(0);
+    CHECK(!pGetPubMeta(pmeta, EvtPublisherMetadataLevelName, 0, sizeof vbuf, pv, &used) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pClose(pmeta));
 
-    /* 8. Safe guest memory probing on PAGE_NOACCESS */
+    /* 8. Review regressions (H2, H3, H4, M4):
+     *    - M4: '.' and '..' segments & surrounding whitespace rejected with ERROR_EVT_INVALID_CHANNEL_PATH
+     *    - H2: truncated / bad-CRC32 .evtx rejected with ERROR_EVT_INVALID_EVENT_DATA (15005)
+     *    - H3: EvtSeek signed 64-bit overflow clamp/strict & real EvtSeekRelativeToBookmark positioning
+     *    - H4: EvtClearLog clears live classic .evt records visible to EvtGetLogInfo & EvtQuery */
+    SetLastError(0); CHECK(!pOpenChCfg(NULL, L".", 0) && GetLastError() == 15000);
+    SetLastError(0); CHECK(!pOpenChCfg(NULL, L"..", 0) && GetLastError() == 15000);
+    SetLastError(0); CHECK(!pOpenChCfg(NULL, L"../Publishers", 0) && GetLastError() == 15000);
+    SetLastError(0); CHECK(!pOpenChCfg(NULL, L"Foo/..", 0) && GetLastError() == 15000);
+    SetLastError(0); CHECK(!pOpenChCfg(NULL, L" Application ", 0) && GetLastError() == 15000);
+
+    {
+        WCHAR bad_evtx[MAX_PATH] = { 0 };
+        swprintf(bad_evtx, MAX_PATH, L"%stitania_bad_%lu.evtx", tmp_dir, GetCurrentProcessId());
+        DeleteFileW(bad_evtx);
+        /* Truncated 128-byte ElfFile header */
+        HANDLE fh = CreateFileW(bad_evtx, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(fh != INVALID_HANDLE_VALUE);
+        if (fh != INVALID_HANDLE_VALUE) {
+            BYTE junk[4096];
+            memset(junk, 0, sizeof junk);
+            memcpy(junk, "ElfFile\0", 8);
+            DWORD wr = 0;
+            CHECK(WriteFile(fh, junk, 128, &wr, NULL) && wr == 128);
+            CloseHandle(fh);
+            SetLastError(0);
+            CHECK(!pOpenLog(NULL, bad_evtx, EvtOpenFilePath) && GetLastError() == 15005);
+            /* Full 4096-byte file with valid magic/sizes but corrupted CRC32 */
+            fh = CreateFileW(bad_evtx, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(fh != INVALID_HANDLE_VALUE);
+            if (fh != INVALID_HANDLE_VALUE) {
+                DWORD hdr_sz = 128;
+                WORD blk_sz = 4096;
+                DWORD bad_crc = 0xDEADBEEFu;
+                memcpy(junk + 32, &hdr_sz, 4);
+                memcpy(junk + 40, &blk_sz, 2);
+                memcpy(junk + 124, &bad_crc, 4);
+                CHECK(WriteFile(fh, junk, 4096, &wr, NULL) && wr == 4096);
+                CloseHandle(fh);
+                SetLastError(0);
+                CHECK(!pOpenLog(NULL, bad_evtx, EvtOpenFilePath) && GetLastError() == 15005);
+            }
+            DeleteFileW(bad_evtx);
+        }
+    }
+
+    {
+        /* Create a fresh classic channel with 3 records to test H3 (EvtSeek bookmark & overflow) + H4 (EvtClearLog) */
+        make_log("TTClear409", 0x10000, 0, TRUE);
+        HANDLE ch = OpenEventLogA(NULL, "TTClear409");
+        CHECK(ch != NULL && ClearEventLogA(ch, NULL));
+        CHECK(ReportEventA(ch, EVENTLOG_INFORMATION_TYPE, 0, 4101, NULL, 0, 0, NULL, NULL));
+        CHECK(ReportEventA(ch, EVENTLOG_WARNING_TYPE, 0, 4102, NULL, 0, 0, NULL, NULL));
+        CHECK(ReportEventA(ch, EVENTLOG_ERROR_TYPE, 0, 4103, NULL, 0, 0, NULL, NULL));
+        CloseEventLog(ch);
+
+        EVT_HANDLE lh = pOpenLog(NULL, L"TTClear409", EvtOpenChannelPath);
+        CHECK(lh != NULL);
+        CHECK(pGetLogInfo(lh, EvtLogNumberOfLogRecords, sizeof vbuf, pv, &used) &&
+              pv->Type == EvtVarTypeUInt64 && pv->UInt64Val == 3);
+
+        EVT_HANDLE q3 = pQuery(NULL, L"TTClear409", L"*", EvtQueryChannelPath | EvtQueryForwardDirection);
+        CHECK(q3 != NULL);
+        EVT_HANDLE e3[3] = { 0 };
+        DWORD r3 = 0;
+        CHECK(pNext(q3, 3, e3, 0, 0, &r3) && r3 == 3);
+        if (r3 == 3) {
+            /* Bookmark event #2 (EventID 4102) and verify EvtSeekRelativeToBookmark lands on #2, not #1 */
+            EVT_HANDLE rc1 = pCreateRC(0, NULL, EvtRenderContextSystem);
+            BYTE rbuf2[2048];
+            PEVT_VARIANT sv2 = (PEVT_VARIANT)rbuf2;
+            DWORD pc2 = 0, u2 = 0;
+            CHECK(pRender(rc1, e3[0], EvtRenderEventValues, sizeof rbuf2, rbuf2, &u2, &pc2));
+            UINT64 rec0 = sv2[EvtSystemEventRecordId].UInt64Val;
+            CHECK(pRender(rc1, e3[1], EvtRenderEventValues, sizeof rbuf2, rbuf2, &u2, &pc2));
+            UINT64 rec1 = sv2[EvtSystemEventRecordId].UInt64Val;
+            CHECK(pRender(rc1, e3[2], EvtRenderEventValues, sizeof rbuf2, rbuf2, &u2, &pc2));
+            UINT64 rec2 = sv2[EvtSystemEventRecordId].UInt64Val;
+            CHECK(rec0 < rec1 && rec1 < rec2);
+
+            EVT_HANDLE bm_mid = pCreateBM(NULL);
+            CHECK(bm_mid != NULL && pUpdateBM(bm_mid, e3[1]));
+            /* Seek to bookmark + 0 -> next event must be rec1 */
+            CHECK(pSeek(q3, 0, bm_mid, 0, EvtSeekRelativeToBookmark));
+            EVT_HANDLE got = NULL;
+            DWORD rgot = 0;
+            CHECK(pNext(q3, 1, &got, 0, 0, &rgot) && rgot == 1);
+            if (got) {
+                CHECK(pRender(rc1, got, EvtRenderEventValues, sizeof rbuf2, rbuf2, &u2, &pc2) &&
+                      sv2[EvtSystemEventRecordId].UInt64Val == rec1);
+                CHECK(pClose(got));
+            }
+            /* Seek to bookmark + 1 -> next event must be rec2 */
+            CHECK(pSeek(q3, 1, bm_mid, 0, EvtSeekRelativeToBookmark));
+            got = NULL; rgot = 0;
+            CHECK(pNext(q3, 1, &got, 0, 0, &rgot) && rgot == 1);
+            if (got) {
+                CHECK(pRender(rc1, got, EvtRenderEventValues, sizeof rbuf2, rbuf2, &u2, &pc2) &&
+                      sv2[EvtSystemEventRecordId].UInt64Val == rec2);
+                CHECK(pClose(got));
+            }
+            /* Seek INT64_MAX / INT64_MIN overflow tests (strict & non-strict) */
+            SetLastError(0);
+            CHECK(!pSeek(q3, INT64_MAX, NULL, 0, EvtSeekRelativeToLast | EvtSeekStrict) && GetLastError() == 15012);
+            SetLastError(0);
+            CHECK(!pSeek(q3, INT64_MIN, NULL, 0, EvtSeekRelativeToCurrent | EvtSeekStrict) && GetLastError() == 15012);
+            CHECK(pSeek(q3, INT64_MAX, NULL, 0, EvtSeekRelativeToLast));
+            got = NULL; rgot = 0;
+            SetLastError(0);
+            CHECK(!pNext(q3, 1, &got, 0, 0, &rgot) && GetLastError() == ERROR_NO_MORE_ITEMS);
+            CHECK(pSeek(q3, INT64_MIN, NULL, 0, EvtSeekRelativeToLast));
+            got = NULL; rgot = 0;
+            CHECK(pNext(q3, 1, &got, 0, 0, &rgot) && rgot == 1);
+            if (got) {
+                CHECK(pRender(rc1, got, EvtRenderEventValues, sizeof rbuf2, rbuf2, &u2, &pc2) &&
+                      sv2[EvtSystemEventRecordId].UInt64Val == rec0);
+                CHECK(pClose(got));
+            }
+            CHECK(pClose(bm_mid));
+            CHECK(pClose(rc1));
+            for (int i = 0; i < 3; i++) CHECK(pClose(e3[i]));
+        }
+        CHECK(pClose(q3));
+
+        /* H4: EvtClearLog clears backing .evt and writes valid .evtx backup */
+        WCHAR clr409[MAX_PATH] = { 0 };
+        swprintf(clr409, MAX_PATH, L"%stitania_clr409_%lu.evtx", tmp_dir, GetCurrentProcessId());
+        DeleteFileW(clr409);
+        CHECK(pClearLog(NULL, L"TTClear409", clr409, 0));
+        CHECK(pGetLogInfo(lh, EvtLogNumberOfLogRecords, sizeof vbuf, pv, &used) &&
+              pv->Type == EvtVarTypeUInt64 && pv->UInt64Val == 0);
+        CHECK(pClose(lh));
+
+        EVT_HANDLE q_after = pQuery(NULL, L"TTClear409", L"*", EvtQueryChannelPath);
+        CHECK(q_after != NULL);
+        EVT_HANDLE dummy = NULL;
+        DWORD rdum = 99;
+        SetLastError(0);
+        CHECK(!pNext(q_after, 1, &dummy, 0, 0, &rdum) && GetLastError() == ERROR_NO_MORE_ITEMS && rdum == 0);
+        CHECK(pClose(q_after));
+
+        EVT_HANDLE bh = pOpenLog(NULL, clr409, EvtOpenFilePath);
+        CHECK(bh != NULL && pClose(bh));
+        DeleteFileW(clr409);
+    }
+
+    /* 9. Safe guest memory probing on PAGE_NOACCESS */
     BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(guard != NULL);
     if (guard) {
@@ -1067,10 +1242,36 @@ static void test_concurrent_readers_and_empty_reclaim(void)
     CloseEventLog(h);
 }
 
+static int uac_save_check(void)
+{
+    typedef EVT_HANDLE (WINAPI *open_chcfg_t)(EVT_HANDLE, LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *save_chcfg_t)(EVT_HANDLE, DWORD);
+    typedef BOOL (WINAPI *close_t)(EVT_HANDLE);
+    HMODULE w = LoadLibraryA("wevtapi.dll");
+    if (!w) return 1;
+    open_chcfg_t pOpen = (open_chcfg_t)(void *)GetProcAddress(w, "EvtOpenChannelConfig");
+    save_chcfg_t pSave = (save_chcfg_t)(void *)GetProcAddress(w, "EvtSaveChannelConfig");
+    close_t pClose = (close_t)(void *)GetProcAddress(w, "EvtClose");
+    if (!pOpen || !pSave || !pClose) return 2;
+    EVT_HANDLE c = pOpen(NULL, L"Application", 0);
+    if (!c) return 3;
+    SetLastError(0);
+    BOOL ok = pSave(c, 0);
+    DWORD err = GetLastError();
+    pClose(c);
+    if (ok || err != ERROR_ACCESS_DENIED) {
+        printf("FAIL uac-save: ok=%d err=%lu\n", (int)ok, err);
+        return 4;
+    }
+    printf("UAC SAVE DENIED OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "child")) return child(strtoul(argv[2], NULL, 10));
+    if (argc > 1 && !strcmp(argv[1], "uac-save")) return uac_save_check();
     test_errors();
     test_readwrite();
     test_concurrent();
