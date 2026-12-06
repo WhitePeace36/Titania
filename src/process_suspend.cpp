@@ -1968,6 +1968,10 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
     if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     if (tt_thread_obj_remote(o.get())) { DWORD c; *code = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; return TRUE; }
     *code = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
     return TRUE;
@@ -1977,7 +1981,11 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    if (!o) return 0;
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
     if (tt_thread_obj_remote(o.get())) return tt_rthread_tid(o.get());   /* a child's primary thread */
     return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
 }

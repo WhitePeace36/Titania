@@ -16,6 +16,7 @@
 #include <time.h>
 #include <wctype.h>
 #include <errno.h>
+#include <signal.h>
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
@@ -1188,17 +1189,20 @@ bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
 }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
-    extern HANDLE tt_spawn_open(DWORD pid);
-    HANDLE h = pid ? tt_spawn_open(pid) : NULL;   /* our own pid gets a real handle too, as on Windows */
-    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* what Windows returns for a process that does not exist */
+    extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
+    if (!pid || (int32_t)pid < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if ((pid_t)pid != getpid() && kill((pid_t)pid, 0) < 0 && errno == ESRCH) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     DWORD rights = tt_process_rights(a);
-    if (rights == TT_PROCESS_ACCESS_TRACKED || !tt_open_process_mic((pid_t)pid, &rights, a & 0x02000000 /* MAXIMUM_ALLOWED */)) {
-        tt_handle_close(h);
+    if (rights == TT_PROCESS_ACCESS_TRACKED || !tt_open_process_mic((pid_t)pid, &rights, (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return NULL;
     }
+    HANDLE h = tt_spawn_open_access(pid, rights);
+    if (!h) return NULL;   /* tt_spawn_open_access already set LastError */
     if (i) tt_handle_set_flags(h, 1, 1);
-    if (rights) tt_handle_set_access(h, rights);
     return h;
 }
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *s = 1; return TRUE; }

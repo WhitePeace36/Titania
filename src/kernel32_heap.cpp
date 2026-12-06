@@ -710,15 +710,29 @@ static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
     return p;
 }
 static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
+/* Outlined cold MS-ABI fallback for rare glibc/bad pointers so tt_HeapSize stays a 0-XMM-spill,
+ * 0-stack-canary fast path with a single heap_classify/peek_inline. */
+static WINAPI __attribute__((noinline, cold)) SIZE_T ms_heap_size_slow(const void *p, size_t w)
+{
+    heap_kind k = glibc_chunk(p, w);
+    if (k == HEAP_GLIBC) return malloc_usable_size((void *)p);
+    tt_set_last_error(heap_kind_error(k));
+    return (SIZE_T)-1;
+}
 /* (the block says its heap: the size is right whichever heap handle comes with it, as the process heap's
  * functions have always taken private blocks) */
-static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p)
+static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p)
 {
     (void)h; (void)f;
-    if (!p) return (SIZE_T)-1;
-    heap_kind k = heap_classify(p);
-    if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return (SIZE_T)-1; }
-    return tt_heap_size(p);
+    if (__builtin_expect(!p, 0)) return (SIZE_T)-1;
+    size_t w;
+    if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return (SIZE_T)-1;
+    }
+    if (__builtin_expect(w == heap_magic(p) || w == xheap_magic(p), 1))
+        return ((const size_t *)p)[-2];
+    return ms_heap_size_slow(p, w);
 }
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {

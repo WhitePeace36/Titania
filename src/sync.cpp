@@ -108,13 +108,13 @@ void tt_object_release(tt_object *o)
 }
 
 HANDLE tt_handle_alloc(tt_object *o) { return tt_handle_alloc_access(o, 0); }
-HANDLE tt_handle_alloc_access(tt_object *o, DWORD access)
+static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access)
 {
     pthread_mutex_lock(&handle_lock);
     for (int n = 0; n < MAX_HANDLES; n++) {
         int i = (handle_hint + n) % MAX_HANDLES;
         if (i == 0 || handles[i]) continue;
-        handle_flags[i] = 0;
+        handle_flags[i] = flags;
         handle_access[i] = access;
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
@@ -125,6 +125,7 @@ HANDLE tt_handle_alloc_access(tt_object *o, DWORD access)
     pthread_mutex_unlock(&handle_lock);
     return NULL;
 }
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
 
 tt_object *tt_handle_get(HANDLE h, int type)
 {
@@ -269,6 +270,22 @@ DWORD tt_file_access(DWORD a)
     if (a & (0x10000000 | 0x02000000)) r |= 0x1F01FF;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
     return r ? r : 0x100000;   /* no rights at all: keep it distinguishable from "unrestricted" */
 }
+static constexpr DWORD TT_ACCESS_TRACKED_ = 0x00800000u;   /* matches handle_granted_access() in ntdll.cpp */
+static DWORD map_sync_access(DWORD a, DWORD gr, DWORD gw, DWORD gx, DWORD ga)
+{
+    DWORD r = a & 0x001FFFFFu;
+    if (a & 0x80000000u) r |= gr;
+    if (a & 0x40000000u) r |= gw;
+    if (a & 0x20000000u) r |= gx;
+    if (a & (0x10000000u | 0x02000000u)) r |= ga;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
+    return r | TT_ACCESS_TRACKED_;
+}
+static DWORD event_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
+static DWORD mutex_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020000u, 0x00120000u, 0x001F0001u); }
+static DWORD sem_rights(DWORD a)   { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
+static DWORD timer_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
+static DWORD iocp_rights(DWORD a)  { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
+static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x0002000Bu, 0x00020010u, 0x001F001Fu); }
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what
  * was asked for, so a read-only duplicate of a read-write file reports (and is) read-only;
  * Chromium hands its code-cache files to renderers this way and checks NtQueryObject. */
@@ -284,7 +301,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = tt_file_access(access);
         return true;
     }
-    if (o->type == TT_OBJ_CUSTOM && granted) {
+    if (o->type == TT_OBJ_CUSTOM) {
         if (o->u.custom.kind == 'K') {   /* tokens: the rights asked for, by the token mapping */
             extern DWORD tt_token_rights(DWORD access);   /* security.cpp */
             /* bug: a token duplicated with an explicit mask (Chromium's AccessToken::FromToken asks TOKEN_QUERY |
@@ -293,28 +310,34 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             else { DWORD r = tt_token_rights(access); *want = r ? r : 0x80000000u; }
             return true;
         }
-        if (o->u.custom.kind == 0x4E544B45 /* KEYED_KIND */) {
-            extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
-            *want = (opts & 2) ? granted : tt_keyed_rights(access);
+        if (o->u.custom.kind == 'J') {
+            *want = (opts & 2) ? granted : job_rights(access);
             return true;
         }
-        if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */) {
-            extern DWORD tt_dir_rights(DWORD access);     /* ntdll_obj.cpp */
-            *want = (opts & 2) ? granted : tt_dir_rights(access);
-            return true;
+        if (granted) {
+            if (o->u.custom.kind == 0x4E544B45 /* KEYED_KIND */) {
+                extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
+                *want = (opts & 2) ? granted : tt_keyed_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */) {
+                extern DWORD tt_dir_rights(DWORD access);     /* ntdll_obj.cpp */
+                *want = (opts & 2) ? granted : tt_dir_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) {
+                extern DWORD tt_symlink_rights(DWORD access); /* ntdll_obj.cpp */
+                *want = (opts & 2) ? granted : tt_symlink_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x4E544442 /* DBG_OBJ_KIND */) {
+                extern DWORD tt_dbg_rights(DWORD access);     /* debugapi.cpp */
+                *want = (opts & 2) ? granted : tt_dbg_rights(access);
+                return true;
+            }
+            /* other custom kinds (SCM, etc.): do not apply keyed-event mapping */
+            if (opts & 2) *want = granted;
         }
-        if (o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) {
-            extern DWORD tt_symlink_rights(DWORD access); /* ntdll_obj.cpp */
-            *want = (opts & 2) ? granted : tt_symlink_rights(access);
-            return true;
-        }
-        if (o->u.custom.kind == 0x4E544442 /* DBG_OBJ_KIND */) {
-            extern DWORD tt_dbg_rights(DWORD access);     /* debugapi.cpp */
-            *want = (opts & 2) ? granted : tt_dbg_rights(access);
-            return true;
-        }
-        /* other custom kinds (jobs, SCM, etc.): do not apply keyed-event mapping */
-        if (opts & 2) *want = granted;
         return true;
     }
     if (o->type == TT_OBJ_PROCESS) {   /* the rights asked for (the object's security allows a same-user process all of them) */
@@ -325,17 +348,46 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : tt_thread_rights(access);
         return true;
     }
+    if (o->type == TT_OBJ_EVENT) {
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : event_rights(access);
+        return true;
+    }
+    if (o->type == TT_OBJ_MUTEX) {
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : mutex_rights(access);
+        return true;
+    }
+    if (o->type == TT_OBJ_SEMAPHORE) {
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : sem_rights(access);
+        return true;
+    }
+    if (o->type == TT_OBJ_TIMER) {
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : timer_rights(access);
+        return true;
+    }
+    if (o->type == TT_OBJ_IOCP) {
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : iocp_rights(access);
+        return true;
+    }
     if (o->type != TT_OBJ_MAPPING) return true;
-    DWORD have = granted ? granted : 0xF001F;
+    DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0xF001Fu;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
-    *want = tt_section_access(access);
-    return !(*want & 0xFFFF & ~have);
+    DWORD req = tt_section_access(access);
+    if (req & 0xFFFFu & ~have) return false;
+    *want = req | TT_ACCESS_TRACKED_;
+    return true;
 }
 /* Handles of other Titania processes go through the handle broker (hbroker.cpp): pushed into
  * the target (DuplicateHandle(self, h, child, ...), Chromium hands its children shared memory and
  * pipes this way) or pulled from the source. */
 static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
+    if (dst) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(dst, sizeof(HANDLE), &pst)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+    }
     extern DWORD tt_spawn_pid(HANDLE h);
     auto pid_of = [](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)tt_spawn_pid(p); };
     pid_t spid = pid_of(sp), tpid = pid_of(tp), me = getpid();
@@ -343,15 +395,19 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
     /* a NULL target handle is allowed (Windows, Wine's om.c): the duplicate is made but its value is
      * not returned. In our own process it would be unreachable, so it is not made at all. B1: every
      * write through dst below is guarded (the pseudo-handle branch wrote through NULL) */
-    if (dst) *dst = NULL;
-    /* pseudo handles (current process/thread/tokens: -1 ... -6) name the caller's own objects, whatever
-     * the source process is (Windows; Wine's server resolves them against the calling thread) */
-    if ((uintptr_t)src >= (uintptr_t)(LONG_PTR)-6) spid = me;
+    HANDLE zero_h = NULL;
+    if (dst) memcpy(dst, &zero_h, sizeof zero_h);
+    /* pseudo handles (current process/thread/tokens: -1, -2, -4, -5, -6) name the caller's own objects,
+     * whatever the source process is (Windows; Wine's server resolves them against the calling thread) */
+    LONG_PTR src_v = (LONG_PTR)src;
+    bool is_pseudo_tok = (src_v == -4 || src_v == -5 || src_v == -6);
+    bool is_pseudo = (src_v == -1 || src_v == -2 || is_pseudo_tok);
+    if (is_pseudo) spid = me;
     bool close_src = opts & 1;
     DWORD err = 0;
     /* DUPLICATE_CLOSE_SOURCE closes a handle of ours even when the duplication fails (Windows) */
     auto fail = [&](DWORD e) -> BOOL {
-        if (close_src && spid == me && (uintptr_t)src < (uintptr_t)(LONG_PTR)-6) tt_handle_close(src);
+        if (close_src && spid == me && !is_pseudo) tt_handle_close(src);
         tt_set_last_error(e);
         return FALSE;
     };
@@ -367,22 +423,52 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
 
     /* the object: ours, or pulled out of the source process */
     tt_object *o = NULL; DWORD granted = 0;
-    bool pseudo_self = src == (HANDLE)(LONG_PTR)-1;
+    bool pseudo_self = src_v == -1;
     if (spid == me) {
         if (pseudo_self) {   /* the current-process pseudo handle duplicates into a real handle */
             /* nothing to make for ourselves, and a pseudo handle is never closed */
             if (!dst && (tpid == me || !tpid)) return TRUE;
-            extern HANDLE tt_spawn_open(DWORD pid);
-            HANDLE self = tt_spawn_open((DWORD)me);
-            if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
             /* the rights asked for (DUPLICATE_SAME_ACCESS: all, as the pseudo handle has them). Review 106 R5: always all */
             DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
-            if (want) tt_handle_set_access(self, want);
-            if (tpid == me) { *dst = self; if (inherit) tt_handle_set_flags(self, 1, 1); return TRUE; }
+            HANDLE self = tt_spawn_open_access((DWORD)me, want);
+            if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (tpid == me) { if (inherit) tt_handle_set_flags(self, 1, 1); memcpy(dst, &self, sizeof self); return TRUE; }
             uint32_t v = tt_hbroker_put(tpid, self, want, inherit, &err);
             tt_handle_close(self);
             if (!v) { tt_set_last_error(err); return FALSE; }
-            if (dst) *dst = (HANDLE)(uintptr_t)v;
+            if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
+            return TRUE;
+        }
+        if (is_pseudo_tok) {
+            DWORD req = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? 0x000F01FFu /* TOKEN_ALL_ACCESS */ : access;
+            HANDLE tok = NULL;
+            DWORD terr = 0;
+            if (src_v == -4) {
+                auto popt = TT_BUILTIN_FN("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
+                if (!popt || !popt((HANDLE)(LONG_PTR)-1, req, &tok)) terr = tt_get_last_error();
+            } else {
+                auto pott = TT_BUILTIN_FN("advapi32", OpenThreadToken, BOOL, HANDLE, DWORD, BOOL, HANDLE *);
+                if (!pott || !pott((HANDLE)(LONG_PTR)-2, req, TRUE, &tok)) {
+                    terr = tt_get_last_error();
+                    if (src_v == -6 && terr == 1008 /* ERROR_NO_TOKEN */) {
+                        terr = 0;
+                        auto popt = TT_BUILTIN_FN("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
+                        if (!popt || !popt((HANDLE)(LONG_PTR)-1, req, &tok)) terr = tt_get_last_error();
+                    }
+                }
+            }
+            if (!tok) { tt_set_last_error(terr ? terr : ERROR_INVALID_HANDLE); return FALSE; }
+            if ((!dst && tpid == me) || !tpid) { tt_handle_close(tok); return TRUE; }
+            if (tpid == me) {
+                if (inherit) tt_handle_set_flags(tok, 1, 1);
+                memcpy(dst, &tok, sizeof tok);
+                return TRUE;
+            }
+            uint32_t v = tt_hbroker_put(tpid, tok, tt_handle_access(tok), inherit, &err);
+            tt_handle_close(tok);
+            if (!v) { tt_set_last_error(err); return FALSE; }
+            if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return TRUE;
         }
         o = tt_handle_get(src, 0);
@@ -401,16 +487,16 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
 
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
-        *dst = tt_handle_alloc_access(o, want);
-        if (!*dst) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        if (inherit) tt_handle_set_flags(*dst, 1, 1);
+        HANDLE nh = handle_alloc_flags_access(o, inherit ? 1 : 0, want);
+        if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
         HANDLE tmp = tt_handle_alloc_access(o, want);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
         tt_handle_close(tmp);
         if (!v) return fail(err);
-        if (dst) *dst = (HANDLE)(uintptr_t)v;
+        if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
     }
     if (close_src) tt_handle_close(src);
     return TRUE;
@@ -1203,33 +1289,43 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         if (extra) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
         bool failed = false;
         if (sig) {
-            /* one wait object: both objects locked (address order, pages in inode order) while
-             * this thread joins the wait list and the signal happens */
-            tt_object *w = objs[0], *a = sig < w ? sig : w, *b = sig < w ? w : sig;
-            tt_object *pa = a->sh ? a : NULL, *pb = b->sh ? b : NULL;
-            if (pa && pb && pa->sh->p == pb->sh->p) pb = NULL;
-            if (pa && pb && pa->sh->id > pb->sh->id) { tt_object *t = pa; pa = pb; pb = t; }
-            if (!pa) { pa = pb; pb = NULL; }
-            olock(a); if (b != a) olock(b);
-            if (pa) ms_page_lock(pa);
-            if (pb) ms_page_lock(pb);
             bool freed = false;
-            if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
-            else {
-                ents[0].q = &q; ents[0].index = 0;
-                entry_link(w, &ents[0]);
-                q.nlinked = 1;
-                if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
-                if (q.signaled == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
-                    satisfy(w, q.tid, me);
-                    q_unlink_held(&q, w, 0);
+            if (!count) {
+                /* waiting on the current-process pseudo handle (-1): signal sig, then wait/timeout */
+                olock(sig); plock(sig);
+                if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+                else if (sig->wait_head) wake_locked(sig);
+                punlock(sig);
+                if (!failed && sig->sh) ms_page_notify(sig);
+                ounlock(sig);
+            } else {
+                /* one wait object: both objects locked (address order, pages in inode order) while
+                 * this thread joins the wait list and the signal happens */
+                tt_object *w = objs[0], *a = sig < w ? sig : w, *b = sig < w ? w : sig;
+                tt_object *pa = a->sh ? a : NULL, *pb = b->sh ? b : NULL;
+                if (pa && pb && pa->sh->p == pb->sh->p) pb = NULL;
+                if (pa && pb && pa->sh->id > pb->sh->id) { tt_object *t = pa; pa = pb; pb = t; }
+                if (!pa) { pa = pb; pb = NULL; }
+                olock(a); if (b != a) olock(b);
+                if (pa) ms_page_lock(pa);
+                if (pb) ms_page_lock(pb);
+                if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+                else {
+                    ents[0].q = &q; ents[0].index = 0;
+                    entry_link(w, &ents[0]);
+                    q.nlinked = 1;
+                    if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
+                    if (q.signaled == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
+                        satisfy(w, q.tid, me);
+                        q_unlink_held(&q, w, 0);
+                    }
                 }
+                if (pb) ms_page_unlock(pb);
+                if (pa) ms_page_unlock(pa);
+                if (!failed && sig->sh) ms_page_notify(sig);
+                if (b != a) ounlock(b);
+                ounlock(a);
             }
-            if (pb) ms_page_unlock(pb);
-            if (pa) ms_page_unlock(pa);
-            if (!failed && sig->sh) ms_page_notify(sig);
-            if (b != a) ounlock(b);
-            ounlock(a);
             if (freed) oref_drop(sig);
             if (failed) {
                 if (extra) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
@@ -1337,15 +1433,16 @@ done:
     return ((s & Q_ABANDONED) ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + (DWORD)(s & 0x7F);
 }
 
-/* Waiting needs SYNCHRONIZE. Titania tracks granted rights for few object types; of the waitable ones
- * only keyed events (TT_OBJ_CUSTOM), whose KEYEDEVENT_ALL_ACCESS does not include it: Windows fails such a
- * wait with STATUS_ACCESS_DENIED. Bug: the wait returned WAIT_OBJECT_0. */
-static WINAPI __attribute__((noinline, cold)) bool wait_denied(HANDLE h)
+/* Waiting needs SYNCHRONIZE, and modify ops (SetEvent, ReleaseSemaphore, Set/CancelWaitableTimer) need
+ * *_MODIFY_STATE. Inline read of handle_access[] keeps hot waits and signals at 0 SysV calls / 0 XMM spills. */
+static TT_AI bool handle_has_right(HANDLE h, DWORD right)
 {
-    DWORD a = tt_handle_access(h);
-    return a && !(a & 0x100000 /* SYNCHRONIZE */);
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v / 4 >= MAX_HANDLES, 0)) return true;   /* pseudo handles (-1, -2) */
+    DWORD a = __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED);
+    return __builtin_expect(!a || (a & right) != 0, 1);
 }
-static TT_AI bool wait_access_ok(tt_object *o, HANDLE h) { return __builtin_expect(o->type != TT_OBJ_CUSTOM, 1) || !wait_denied(h); }
+static TT_AI bool wait_access_ok(HANDLE h) { return handle_has_right(h, 0x100000u /* SYNCHRONIZE */); }
 /* handles -> referenced objects. single: WaitForSingleObject rules (pseudo handles allowed).
  * Returns false with *err; on success *count_out objects hold references. */
 static WINAPI __attribute__((noinline)) HANDLE ms_std_handle(int fd) { return tt_std_handle(fd); }
@@ -1372,7 +1469,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         HANDLE h = kernel32 ? std_translate(hs[i]) : hs[i];
         objs[i] = h == (HANDLE)(LONG_PTR)-2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-        if (!wait_access_ok(objs[i], h)) { drop_all(objs, i + 1); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+        if (!wait_access_ok(h)) { drop_all(objs, i + 1); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     }
     if (all)   /* the same object twice: STATUS_INVALID_PARAMETER_MIX */
         for (DWORD i = 1; i < count; i++)
@@ -1391,7 +1488,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
 {
     tt_object *o = href(h, 0);
     if (!o) {
-        if (kernel32) { HANDLE t = std_translate(h); if (t != h) o = href(t, 0); }
+        if (kernel32) { HANDLE t = std_translate(h); if (t != h) { o = href(t, 0); h = t; } }
         if (!o) {
             if (h == (HANDLE)(LONG_PTR)-1) {   /* the current process: never signaled while we run */
                 DWORD err;
@@ -1402,7 +1499,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
             return WAIT_FAILED;
         }
     }
-    if (!wait_access_ok(o, h)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (!wait_access_ok(h)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
@@ -1438,7 +1535,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
         return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH (token pseudo-handles) */
     tt_object *o = href(h, 0);
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
-    if (o && !wait_access_ok(o, h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
+    if (o && !wait_access_ok(h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
     struct timespec ts;
     const struct timespec *prel = NULL;
     if (timeout) {
@@ -1497,7 +1594,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
         if (hv == -4 || hv == -5 || hv == -6) { drop_all(objs, i); return (NTSTATUS)0xC0000024; }
         objs[i] = hv == -2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
-        if (!wait_access_ok(objs[i], h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
+        if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
     }
     if (all)
         for (DWORD i = 1; i < count; i++)
@@ -1539,25 +1636,58 @@ static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return 
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return wait_single(h, ms, alertable, true); }
 static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return wait_multi(n, h, all, ms, false, NULL, true); }
 static WINAPI DWORD tt_WaitForMultipleObjectsEx(DWORD n, const HANDLE *h, BOOL all, DWORD ms, BOOL alertable) { return wait_multi(n, h, all, ms, alertable, NULL, true); }
+/* Cold MS-ABI helpers so tt_SignalObjectAndWait keeps 0 XMM spills on the fast path while preserving
+ * Win32 ERROR_INVALID_HANDLE and ntdll_obj.cpp's ERROR_INVALID_PARAMETER -> STATUS_OBJECT_TYPE_MISMATCH. */
+static WINAPI __attribute__((noinline, cold)) DWORD ms_soaw_type_mismatch(const void *ra)
+{
+    return tt_code_is_titania(ra) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE;
+}
+static WINAPI __attribute__((noinline, cold)) bool ms_caller_is_titania(const void *ra)
+{
+    return tt_code_is_titania(ra);
+}
 /* Both handles are checked before anything happens. The signal comes after this thread is on
  * the wait list (Windows only promises "more efficient than two calls"; this is the stronger
  * guarantee programs written against Wine's server-side implementation rely on). */
 static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable)
 {
+    LONG_PTR sv = (LONG_PTR)sig, wv = (LONG_PTR)w;
+    if (__builtin_expect(sv == -1 || sv == -2 || sv == -4 || sv == -5 || sv == -6, 0)) {
+        tt_set_last_error(ms_soaw_type_mismatch(__builtin_return_address(0)));
+        return WAIT_FAILED;
+    }
     tt_object *s = href(sig, 0);
-    if (!s || (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX)) {
-        if (s) oref_drop(s);
+    if (!s) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
+    if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX) {
+        oref_drop(s);
+        tt_set_last_error(ms_soaw_type_mismatch(__builtin_return_address(0)));
+        return WAIT_FAILED;
+    }
+    if ((s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) && !handle_has_right(sig, 0x2u /* *_MODIFY_STATE */)) {
+        oref_drop(s);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return WAIT_FAILED;
+    }
+    if (__builtin_expect(wv == -4 || wv == -5 || wv == -6, 0)) {
+        oref_drop(s);
+        tt_set_last_error(ms_soaw_type_mismatch(__builtin_return_address(0)));
+        return WAIT_FAILED;
+    }
     tt_object *o = href(w, 0);
-    if (!o) { HANDLE t = std_translate(w); if (t != w) o = href(t, 0); }
-    if (!o) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-    if (!wait_access_ok(o, w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (!o && wv != -1) {
+        HANDLE t = std_translate(w);
+        if (t != w && !ms_caller_is_titania(__builtin_return_address(0))) { o = href(t, 0); w = t; }
+    }
+    if (!o && wv != -1) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    if (o && !wait_access_ok(w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     DWORD err = 0;
     struct timespec ts;
-    DWORD r = wait_core(&o, 1, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err);
-    oref_drop(o); oref_drop(s);
+    DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err);
+    if (o) oref_drop(o);
+    oref_drop(s);
     if (r == WAIT_FAILED) tt_set_last_error(err);
     return r;
 }
@@ -1776,23 +1906,24 @@ void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
 /* Unnamed objects stay process-local (they become shared only when a child inherits them).
  * Named events, mutexes and semaphores live in the per-user namespace shared by all Titania
  * processes of the prefix; one name has one type (another type: ERROR_INVALID_HANDLE). */
-static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa)
+static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access)
 {
+    uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
     if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_error(e); return NULL; }
-    if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return tt_handle_alloc_sa(o, sa); }
+    if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return handle_alloc_flags_access(o, flags, tracked_access); }
     tt_object *ex = named_find(name, 0);
     if (ex && ex->type != type) { tt_object_release(ex); tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (ex) { tt_object_release(o); HANDLE h = tt_handle_alloc_sa(ex, sa); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
+    if (ex) { tt_object_release(o); HANDLE h = handle_alloc_flags_access(ex, flags, tracked_access); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
     bool existed = false; DWORD err = 0;
     tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err);
     tt_object_release(o);
     if (!sh) { tt_set_last_error(err); return NULL; }
     if (!existed) tt_object_created(sh, sa);   /* an existing object keeps its descriptor (this process's view) */
-    HANDLE h = tt_handle_alloc_sa(sh, sa);
+    HANDLE h = handle_alloc_flags_access(sh, flags, tracked_access);
     tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
-static HANDLE open_named_(const char *name, int type)
+static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracked_access)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = named_find(name, 0);
@@ -1802,7 +1933,7 @@ static HANDLE open_named_(const char *name, int type)
         o = tt_shobj_named(type, name, NULL, false, &existed, &err);
         if (!o) { tt_set_last_error(err); return NULL; }
     }
-    return tt_handle_alloc(o);
+    return handle_alloc_flags_access(o, inherit ? 1 : 0, tracked_access);
 }
 
 /* TITANIA_DEBUG=1: the named kernel objects a program opens, and the ones it creates that already exist or fail (a protector
@@ -1889,41 +2020,41 @@ void tt_trace_obj_nt(const char *fn, const void *oa, DWORD access, const HANDLE 
 } while (0)
 
 /* "alias\\name": an object in a private namespace this process opened (shobj.cpp) */
-static HANDLE create_named(tt_object *o, const char *name, int type, const void *sa)
+static HANDLE create_named(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access)
 {
     DWORD e; char *pn = tt_pns_translate(name, &e);
     if (e) { tt_object_release(o); tt_set_last_error(e); return NULL; }
-    HANDLE h = create_named_(o, pn ? pn : name, type, sa);
+    HANDLE h = create_named_(o, pn ? pn : name, type, sa, tracked_access);
     free(pn);
     return h;
 }
-static HANDLE open_named(const char *name, int type)
+static HANDLE open_named(const char *name, int type, BOOL inherit, DWORD tracked_access)
 {
     DWORD e; char *pn = tt_pns_translate(name, &e);
     if (e) { tt_set_last_error(e); return NULL; }
-    HANDLE h = open_named_(pn ? pn : name, type);
+    HANDLE h = open_named_(pn ? pn : name, type, inherit, tracked_access);
     free(pn);
     return h;
 }
 
-static WINAPI HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name)
+static HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_EVENT);
     tt_evs(o)->manual = manual; tt_evs(o)->signaled = initial;
-    return create_named(o, name, TT_OBJ_EVENT, sa);
+    return create_named(o, name, TT_OBJ_EVENT, sa, event_rights(access));
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventW(void *sa, BOOL manual, BOOL initial, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, manual, initial, n); free(n); TRACE_OBJ("CreateEventW", name, 0, h, true); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, manual, initial, n, 0x001F0003u); free(n); TRACE_OBJ("CreateEventW", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
-{ HANDLE h = tt_CreateEventW(sa, (flags & 1) != 0, (flags & 2) != 0, name); TRACE_OBJ("CreateEventExW", name, access, h, true); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, n, access); free(n); TRACE_OBJ("CreateEventExW", name, access, h, true); return h; }
 /* the A functions: object names in the ANSI code page */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventA(void *sa, BOOL manual, BOOL initial, LPCSTR name)
-{ HANDLE h = u8_CreateEvent(sa, manual, initial, tt::AU(name)); TRACE_OBJA("CreateEventA", name, 0, h, true); return h; }
+{ HANDLE h = u8_CreateEvent(sa, manual, initial, tt::AU(name), 0x001F0003u); TRACE_OBJA("CreateEventA", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name)); TRACE_OBJA("CreateEventExA", name, access, h, true); return h; }
+{ HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name), access); TRACE_OBJA("CreateEventExA", name, access, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name);
-static WINAPI HANDLE u8_OpenEvent(DWORD access, BOOL inherit, LPCSTR name)
-{ (void)access; HANDLE h = open_named(name, TT_OBJ_EVENT); if (h && inherit) tt_handle_set_flags(h, 1, 1); return h; }
+static HANDLE u8_OpenEvent(DWORD access, BOOL inherit, LPCSTR name)
+{ return open_named(name, TT_OBJ_EVENT, inherit, event_rights(access)); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventW(DWORD access, BOOL inherit, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_OpenEvent(access, inherit, n); free(n); TRACE_OBJ("OpenEventW", name, access, h, false); return h; }
 
@@ -1932,6 +2063,7 @@ static TT_AI BOOL event_op(HANDLE h, int op)
 {
     tt_object *o = href(h, TT_OBJ_EVENT);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (o->sh) event_op_shared(o, op);
     else {
         olock(o);
@@ -1947,12 +2079,12 @@ static WINAPI BOOL tt_SetEvent(HANDLE h) { return event_op(h, 0); }
 static WINAPI BOOL tt_ResetEvent(HANDLE h) { return event_op(h, 1); }
 static WINAPI BOOL tt_PulseEvent(HANDLE h) { return event_op(h, 2); }
 
-static WINAPI HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name)
+static HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_MUTEX);
     tt_thread *me = tt_current();
     if (owned) { tt_mxs(o)->owner = me->tid; tt_mxs(o)->recursion = 1; }   /* ignored when the name exists */
-    HANDLE h = create_named(o, name, TT_OBJ_MUTEX, sa);
+    HANDLE h = create_named(o, name, TT_OBJ_MUTEX, sa, mutex_rights(access));
     if (h && owned && tt_get_last_error() != ERROR_ALREADY_EXISTS) {   /* a new mutex we own: on our list */
         tt_object *m = href(h, TT_OBJ_MUTEX);
         if (m) {
@@ -1965,18 +2097,17 @@ static WINAPI HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name)
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, owned, n); free(n); TRACE_OBJ("CreateMutexW", name, 0, h, true); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, owned, n, 0x001F0001u); free(n); TRACE_OBJ("CreateMutexW", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
-{ HANDLE h = tt_CreateMutexW(sa, flags & 1, name); TRACE_OBJ("CreateMutexExW", name, access, h, true); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, flags & 1, n, access); free(n); TRACE_OBJ("CreateMutexExW", name, access, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenMutexW(DWORD a, BOOL i, LPCWSTR name)
 {
-    char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX); free(n);
-    if (h && i) tt_handle_set_flags(h, 1, 1);
+    char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX, i, mutex_rights(a)); free(n);
     TRACE_OBJ("OpenMutexW", name, a, h, false);
     return h;
 }
-static WINAPI HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { (void)a; HANDLE h = open_named(name, TT_OBJ_MUTEX); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
-static WINAPI HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { (void)a; HANDLE h = open_named(name, TT_OBJ_SEMAPHORE); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
+static HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_MUTEX, i, mutex_rights(a)); }
+static HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_SEMAPHORE, i, sem_rights(a)); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h; }
 static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
@@ -2024,38 +2155,39 @@ void tt_mutex_give_back(tt_object *o, bool abandoned)
     if (freed) oref_drop(o);   /* the owned list's reference */
 }
 
-static WINAPI HANDLE u8_CreateSemaphore(void *sa, LONG init, LONG max, LPCSTR name)
+static HANDLE u8_CreateSemaphore(void *sa, LONG init, LONG max, LPCSTR name, DWORD access)
 {
     if (max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_SEMAPHORE);
     tt_sms(o)->count = init; tt_sms(o)->max = max;
-    return create_named(o, name, TT_OBJ_SEMAPHORE, sa);
+    return create_named(o, name, TT_OBJ_SEMAPHORE, sa, sem_rights(access));
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreW(void *sa, LONG init, LONG max, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n); free(n); TRACE_OBJ("CreateSemaphoreW", name, 0, h, true); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n, 0x001F0003u); free(n); TRACE_OBJ("CreateSemaphoreW", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name)
 { HANDLE h = u8_OpenEvent(access, inherit, tt::AU(name)); TRACE_OBJA("OpenEventA", name, access, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexA(void *sa, BOOL owned, LPCSTR name)
-{ HANDLE h = u8_CreateMutex(sa, owned, tt::AU(name)); TRACE_OBJA("CreateMutexA", name, 0, h, true); return h; }
+{ HANDLE h = u8_CreateMutex(sa, owned, tt::AU(name), 0x001F0001u); TRACE_OBJA("CreateMutexA", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenMutexA(DWORD a, BOOL i, LPCSTR name)
 { HANDLE h = u8_OpenMutex(a, i, tt::AU(name)); TRACE_OBJA("OpenMutexA", name, a, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG max, LPCSTR name)
-{ HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name)); TRACE_OBJA("CreateSemaphoreA", name, 0, h, true); return h; }
+{ HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name), 0x001F0003u); TRACE_OBJA("CreateSemaphoreA", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name)
 { HANDLE h = u8_OpenSemaphore(a, i, tt::AU(name)); TRACE_OBJA("OpenSemaphoreA", name, a, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExW(void *sa, LONG init, LONG max, LPCWSTR name, DWORD f, DWORD a)
-{ (void)f; HANDLE h = tt_CreateSemaphoreW(sa, init, max, name); TRACE_OBJ("CreateSemaphoreExW", name, a, h, true); return h; }
+{ (void)f; char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n, a); free(n); TRACE_OBJ("CreateSemaphoreExW", name, a, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExA(void *sa, LONG init, LONG max, LPCSTR name, DWORD f, DWORD a)
-{ (void)f; HANDLE h = tt_CreateSemaphoreA(sa, init, max, name); TRACE_OBJA("CreateSemaphoreExA", name, a, h, true); return h; }
+{ (void)f; HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name), a); TRACE_OBJA("CreateSemaphoreExA", name, a, h, true); return h; }
 /* CREATE_MUTEX_INITIAL_OWNER (1): owned by the caller */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ HANDLE h = tt_CreateMutexA(sa, flags & 1, name); TRACE_OBJA("CreateMutexExA", name, access, h, true); return h; }
+{ HANDLE h = u8_CreateMutex(sa, flags & 1, tt::AU(name), access); TRACE_OBJA("CreateMutexExA", name, access, h, true); return h; }
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
 static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 {
     tt_object *o = href(h, TT_OBJ_SEMAPHORE);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!handle_has_right(h, 0x2u /* SEMAPHORE_MODIFY_STATE */)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (n <= 0) { oref_drop(o); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool ok = true;
     LONG old;
@@ -2426,31 +2558,35 @@ static void *timer_main(void *)
 
 /* Named timers live in the shared namespace with events, mutexes and semaphores (create_named): a name another
  * type holds fails with ERROR_INVALID_HANDLE, an existing timer is opened with ERROR_ALREADY_EXISTS */
-static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
+static HANDLE create_timer_w(void *sa, BOOL manual, LPCWSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
     o->u.timer.st.manual = manual != 0;
     char *n = tt_w2u(name, -1);
-    HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa);
+    HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa, timer_rights(access));
     free(n);
+    return h;
+}
+static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
+{
+    HANDLE h = create_timer_w(sa, manual, name, 0x001F0003u);
     TRACE_OBJ("CreateWaitableTimerW", name, 0, h, true);
     return h;
 }
-static HANDLE open_timer(BOOL inherit, LPCWSTR name)
+static HANDLE open_timer(DWORD access, BOOL inherit, LPCWSTR name)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (!*name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     char *n = tt_w2u(name, -1);
-    HANDLE h = open_named(n, TT_OBJ_TIMER);
+    HANDLE h = open_named(n, TT_OBJ_TIMER, inherit, timer_rights(access));
     free(n);
-    if (h && inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerW(DWORD access, BOOL inherit, LPCWSTR name)
-{ HANDLE h = open_timer(inherit, name); TRACE_OBJ("OpenWaitableTimerW", name, access, h, false); return h; }
+{ HANDLE h = open_timer(access, inherit, name); TRACE_OBJ("OpenWaitableTimerW", name, access, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inherit, LPCSTR name)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = open_timer(inherit, w); free(w);
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = open_timer(access, inherit, w); free(w);
     TRACE_OBJA("OpenWaitableTimerA", name, access, h, false);
     return h;
 }
@@ -2460,19 +2596,23 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR nam
 {
     HANDLE h = NULL;
     if (flags & ~3u) tt_set_last_error(ERROR_INVALID_PARAMETER);
-    else h = tt_CreateWaitableTimerW(sa, flags & 1, name);
+    else h = create_timer_w(sa, flags & 1, name, access);
     TRACE_OBJ("CreateWaitableTimerExW", name, access, h, true);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, LPCSTR name)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerW(sa, manual, w); free(w);
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = create_timer_w(sa, manual, w, 0x001F0003u); free(w);
     TRACE_OBJA("CreateWaitableTimerA", name, 0, h, true);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerExW(sa, w, flags, access); free(w);
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    HANDLE h = NULL;
+    if (flags & ~3u) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    else h = create_timer_w(sa, flags & 1, w, access);
+    free(w);
     TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
     return h;
 }
@@ -2482,6 +2622,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!due || period < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* saturating (bug, audit2 9.10: `now + (-*due) * 100` negated INT64_MIN and wrapped for due times past ~29 years
      * or a FILETIME past ~2630, so "never" fired at once); INT64_MAX: never due */
@@ -2523,6 +2664,7 @@ static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     tt_obj_lock(o.get()); tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
     s->armed = false;
@@ -3512,17 +3654,27 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     free(vals);
     return TRUE;
 }
-static WINAPI void *tt_FlsGetValue(DWORD i)
+static WINAPI __attribute__((noinline, cold)) void **ms_fls_block_new(void)
 {
-    if (!i || i >= FLS_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    void **v = fls_block_new();
+    if (v) fls_values = v;
+    return v;
+}
+static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
+{
+    if (__builtin_expect(!i || i >= FLS_MAX, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_set_last_error(0);
     return fls_values ? fls_values[i] : NULL;
 }
-static WINAPI BOOL tt_FlsSetValue(DWORD i, void *v)
+static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    if (!i || i >= FLS_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!fls_values && !(fls_values = fls_block_new())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    fls_values[i] = v;
+    if (__builtin_expect(!i || i >= FLS_MAX, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    void **vals = fls_values;
+    if (__builtin_expect(!vals, 0)) {
+        vals = ms_fls_block_new();
+        if (!vals) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    vals[i] = v;
     return TRUE;
 }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's pointer */
