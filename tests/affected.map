@@ -202,6 +202,7 @@ src/websocket.cpp       ^(WinHTTP|export_parity|builtin)\b
 src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin)\b
 src/gamingtcui.cpp      ^(wintrust_cryptnet|export_parity|builtin)\b
 src/cabinet.cpp         ^(dbghelp|msi|export_parity|builtin)\b
+src/rstrtmgr.cpp        ^(msi|export_parity|builtin)\b
 src/wer.cpp             ^(dbghelp|export_parity|builtin)\b
 src/coremessaging.cpp   ^(propsys|comrt|export_parity|builtin)\b
 src/imagehlp.cpp        ^(security|dbghelp|rtl|Authenticode|export_parity|builtin)\b

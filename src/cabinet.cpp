@@ -6,6 +6,9 @@
  * DIAMONDAPI is cdecl, for the exports and the callbacks.
  */
 #include "cab.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <algorithm>
 #include <climits>
@@ -167,9 +170,918 @@ static CDECL BOOL tt_FDITruncateCabinet(void *h, char *name, USHORT folder)
 struct DLLVERSIONINFO_ { DWORD size, major, minor, build, platform; };
 static WINAPI LONG tt_DllGetVersion_cabinet(DLLVERSIONINFO_ *v)
 {
-    if (!v || v->size < sizeof *v) return (LONG)0x80070057;
+    if (!v || !tt_mem_writable(v, sizeof *v) || v->size < sizeof *v) return (LONG)0x80070057;
     v->major = 5; v->minor = 0; v->build = 1; v->platform = 2;
     return 0;
+}
+
+static WINAPI const char *tt_GetDllVersion(void)
+{
+    return "5.0.2147.1";
+}
+
+/* ------------------------------------------------------------------ File Compression Interface (FCI) */
+
+namespace {
+
+enum {
+    FCIERR_NONE = 0,
+    FCIERR_OPEN_SRC = 1,
+    FCIERR_READ_SRC = 2,
+    FCIERR_ALLOC_FAIL = 3,
+    FCIERR_TEMP_FILE = 4,
+    FCIERR_BAD_COMPR_TYPE = 5,
+    FCIERR_CAB_FILE = 6,
+    FCIERR_USER_ABORT = 7,
+    FCIERR_MCI_FAIL = 8
+};
+
+constexpr UINT   FCI_STATUS_FILE    = 0;
+constexpr UINT   FCI_STATUS_FOLDER  = 1;
+constexpr UINT   FCI_STATUS_CABINET = 2;
+constexpr size_t FCI_MAX_CHUNK      = 32768u;
+constexpr uint32_t FCI_MAGIC        = 0x46434954u; /* "TICF" */
+
+#if !TT_64
+#pragma pack(push, 4)
+#endif
+struct CCAB_ {
+    ULONG  cb;
+    ULONG  cbFolderThresh;
+    UINT   cbReserveCFHeader;
+    UINT   cbReserveCFFolder;
+    UINT   cbReserveCFData;
+    int    iCab;
+    int    iDisk;
+    int    fFailOnIncompressible;
+    USHORT setID;
+    char   szDisk[256];
+    char   szCab[256];
+    char   szCabPath[256];
+};
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(CCAB_) == 804, "CCAB ABI size");
+
+typedef void *(CDECL *fci_alloc_t)(ULONG cb);
+typedef void (CDECL *fci_free_t)(void *memory);
+typedef INT_PTR (CDECL *fci_open_t)(char *pszFile, int oflag, int pmode, int *err, void *pv);
+typedef UINT (CDECL *fci_read_t)(INT_PTR hf, void *memory, UINT cb, int *err, void *pv);
+typedef UINT (CDECL *fci_write_t)(INT_PTR hf, void *memory, UINT cb, int *err, void *pv);
+typedef int (CDECL *fci_close_t)(INT_PTR hf, int *err, void *pv);
+typedef LONG (CDECL *fci_seek_t)(INT_PTR hf, LONG dist, int seektype, int *err, void *pv);
+typedef int (CDECL *fci_delete_t)(char *pszFile, int *err, void *pv);
+typedef BOOL (CDECL *fci_get_temp_t)(char *pszTempName, int cbTempName, void *pv);
+typedef int (CDECL *fci_file_placed_t)(CCAB_ *pccab, char *pszFile, LONG cbFile, BOOL fContinuation, void *pv);
+typedef BOOL (CDECL *fci_get_next_cab_t)(CCAB_ *pccab, ULONG cbPrevCab, void *pv);
+typedef LONG (CDECL *fci_status_t)(UINT typeStatus, ULONG cb1, ULONG cb2, void *pv);
+typedef INT_PTR (CDECL *fci_get_open_info_t)(char *pszName, USHORT *pdate, USHORT *ptime, USHORT *pattribs, int *err, void *pv);
+
+struct FciDataBlock {
+    uint16_t             uncomp_len = 0;
+    std::vector<uint8_t> comp;
+};
+
+struct FciFileEntry {
+    std::string name;
+    uint32_t    size = 0;
+    uint32_t    uoff = 0;
+    uint16_t    folder = 0;
+    uint16_t    date = 0;
+    uint16_t    time = 0;
+    uint16_t    attribs = 0;
+};
+
+struct FciFolder {
+    uint16_t                  comp_type = 0;
+    std::vector<FciDataBlock> blocks;
+};
+
+struct FciOpenFolder {
+    bool                      active = false;
+    uint16_t                  comp_type = 0;
+    uint32_t                  uncomp_bytes = 0;
+    std::vector<uint8_t>      pending;
+    std::vector<uint8_t>      mszip_hist;
+    std::vector<FciDataBlock> blocks;
+    std::vector<FciFileEntry> files;
+};
+
+struct FCIState {
+    ERF_             *erf = nullptr;
+    fci_file_placed_t file_placed = nullptr;
+    fci_alloc_t       alloc = nullptr;
+    fci_free_t        free = nullptr;
+    fci_open_t        open = nullptr;
+    fci_read_t        read = nullptr;
+    fci_write_t       write = nullptr;
+    fci_close_t       close = nullptr;
+    fci_seek_t        seek = nullptr;
+    fci_delete_t      del = nullptr;
+    fci_get_temp_t    get_temp = nullptr;
+    CCAB_             ccab = {};
+    void             *pv = nullptr;
+
+    std::string               prev_cab;
+    std::string               prev_disk;
+    FciOpenFolder             cur_folder;
+    std::vector<FciFolder>    folders;
+    std::vector<FciFileEntry> files;
+};
+
+struct FCIHandle {
+    uint32_t  magic;
+    FCIState *st;
+};
+
+static inline void fci_set_erf(FCIState *st, int oper, int type)
+{
+    if (!st || !st->erf) return;
+    st->erf->oper = oper;
+    st->erf->type = type;
+    st->erf->error = TRUE;
+}
+
+static FCIHandle *fci_of(void *h)
+{
+    if (!h || !tt_mem_readable(h, sizeof(FCIHandle))) return nullptr;
+    FCIHandle *fh = (FCIHandle *)h;
+    return (fh->magic == FCI_MAGIC && fh->st) ? fh : nullptr;
+}
+
+/* [MS-CAB] 2.1.4 CSUMCompute */
+static uint32_t cab_csum(const uint8_t *pv, uint32_t cb, uint32_t seed)
+{
+    uint32_t csum = seed;
+    uint32_t cUlong = cb / 4;
+    const uint8_t *pb = pv;
+    while (cUlong-- > 0) {
+        uint32_t ul = (uint32_t)pb[0] | ((uint32_t)pb[1] << 8) | ((uint32_t)pb[2] << 16) | ((uint32_t)pb[3] << 24);
+        csum ^= ul;
+        pb += 4;
+    }
+    uint32_t ul = 0;
+    switch (cb & 3) {
+    case 3: ul |= (uint32_t)(*pb++) << 16; [[fallthrough]];
+    case 2: ul |= (uint32_t)(*pb++) << 8;  [[fallthrough]];
+    case 1: ul |= (uint32_t)(*pb++);       break;
+    default: break;
+    }
+    csum ^= ul;
+    return csum;
+}
+
+static inline void fci_put16(std::vector<uint8_t> &out, uint16_t v)
+{
+    out.push_back((uint8_t)(v & 0xFF));
+    out.push_back((uint8_t)((v >> 8) & 0xFF));
+}
+
+static inline void fci_put32(std::vector<uint8_t> &out, uint32_t v)
+{
+    out.push_back((uint8_t)(v & 0xFF));
+    out.push_back((uint8_t)((v >> 8) & 0xFF));
+    out.push_back((uint8_t)((v >> 16) & 0xFF));
+    out.push_back((uint8_t)((v >> 24) & 0xFF));
+}
+
+static inline void fci_patch16(std::vector<uint8_t> &out, size_t off, uint16_t v)
+{
+    out[off]     = (uint8_t)(v & 0xFF);
+    out[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static inline void fci_patch32(std::vector<uint8_t> &out, size_t off, uint32_t v)
+{
+    out[off]     = (uint8_t)(v & 0xFF);
+    out[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+    out[off + 2] = (uint8_t)((v >> 16) & 0xFF);
+    out[off + 3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static bool fci_emit_block(FCIState *st, const uint8_t *data, uint16_t ulen, fci_status_t pfnfcis)
+{
+    if (ulen == 0 || ulen > FCI_MAX_CHUNK) {
+        fci_set_erf(st, FCIERR_MCI_FAIL, 0);
+        return false;
+    }
+    if (st->cur_folder.blocks.size() >= 65535u) {
+        fci_set_erf(st, FCIERR_CAB_FILE, 0);
+        return false;
+    }
+
+    FciDataBlock blk;
+    blk.uncomp_len = ulen;
+    if (st->cur_folder.comp_type == 0) {
+        blk.comp.assign(data, data + ulen);
+    } else if (st->cur_folder.comp_type == 1) {
+        z_stream zs = {};
+        if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            fci_set_erf(st, FCIERR_MCI_FAIL, 0);
+            return false;
+        }
+        if (!st->cur_folder.mszip_hist.empty()) {
+            if (deflateSetDictionary(&zs, st->cur_folder.mszip_hist.data(), (uInt)st->cur_folder.mszip_hist.size()) != Z_OK) {
+                deflateEnd(&zs);
+                fci_set_erf(st, FCIERR_MCI_FAIL, 0);
+                return false;
+            }
+        }
+        uLong bound = deflateBound(&zs, (uLong)ulen) + 16;
+        blk.comp.resize(2 + bound);
+        blk.comp[0] = 'C';
+        blk.comp[1] = 'K';
+        zs.next_in = (Bytef *)data;
+        zs.avail_in = (uInt)ulen;
+        zs.next_out = blk.comp.data() + 2;
+        zs.avail_out = (uInt)bound;
+        int r = deflate(&zs, Z_FINISH);
+        size_t produced = (size_t)(zs.next_out - (blk.comp.data() + 2));
+        deflateEnd(&zs);
+        if (r != Z_STREAM_END || produced > 0xFFFDu) {
+            fci_set_erf(st, FCIERR_MCI_FAIL, 0);
+            return false;
+        }
+        blk.comp.resize(2 + produced);
+
+        /* Maintain 32 KiB sliding history dictionary across CFDATA blocks within the folder */
+        if (ulen >= FCI_MAX_CHUNK) {
+            st->cur_folder.mszip_hist.assign(data + ulen - FCI_MAX_CHUNK, data + ulen);
+        } else {
+            st->cur_folder.mszip_hist.insert(st->cur_folder.mszip_hist.end(), data, data + ulen);
+            if (st->cur_folder.mszip_hist.size() > FCI_MAX_CHUNK) {
+                size_t drop = st->cur_folder.mszip_hist.size() - FCI_MAX_CHUNK;
+                st->cur_folder.mszip_hist.erase(st->cur_folder.mszip_hist.begin(),
+                                                st->cur_folder.mszip_hist.begin() + (ptrdiff_t)drop);
+            }
+        }
+    } else {
+        fci_set_erf(st, FCIERR_BAD_COMPR_TYPE, 0);
+        return false;
+    }
+
+    ULONG cb_comp = (ULONG)blk.comp.size();
+    st->cur_folder.blocks.push_back(std::move(blk));
+    if (pfnfcis) {
+        if (pfnfcis(FCI_STATUS_FILE, cb_comp, (ULONG)ulen, st->pv) == -1) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
+{
+    (void)pfnfcignc;
+    if (!st->cur_folder.active) return true;
+
+    if (!st->cur_folder.pending.empty()) {
+        if (!fci_emit_block(st, st->cur_folder.pending.data(), (uint16_t)st->cur_folder.pending.size(), pfnfcis))
+            return false;
+        st->cur_folder.pending.clear();
+    }
+
+    if (st->folders.size() >= 65535u) {
+        fci_set_erf(st, FCIERR_CAB_FILE, 0);
+        return false;
+    }
+
+    uint64_t folder_bytes = 0;
+    for (const auto &b : st->cur_folder.blocks) folder_bytes += b.comp.size();
+    if (pfnfcis) {
+        ULONG fb = folder_bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)folder_bytes;
+        if (pfnfcis(FCI_STATUS_FOLDER, fb, fb, st->pv) == -1) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
+    }
+
+    uint16_t folder_idx = (uint16_t)st->folders.size();
+    if (st->files.size() + st->cur_folder.files.size() > 65535u) {
+        fci_set_erf(st, FCIERR_CAB_FILE, 0);
+        return false;
+    }
+
+    FciFolder completed;
+    completed.comp_type = st->cur_folder.comp_type;
+    completed.blocks = std::move(st->cur_folder.blocks);
+    st->folders.push_back(std::move(completed));
+
+    for (auto &fe : st->cur_folder.files) {
+        fe.folder = folder_idx;
+        if (st->file_placed) {
+            if (st->file_placed(&st->ccab, (char *)fe.name.c_str(), (LONG)fe.size, FALSE, st->pv) == -1) {
+                fci_set_erf(st, FCIERR_USER_ABORT, 0);
+                return false;
+            }
+        }
+        st->files.push_back(std::move(fe));
+    }
+
+    st->cur_folder = FciOpenFolder{};
+    return true;
+}
+
+static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
+{
+    if (!fci_flush_folder_impl(st, pfnfcignc, pfnfcis))
+        return false;
+
+    if (st->folders.size() > 65535u || st->files.size() > 65535u) {
+        fci_set_erf(st, FCIERR_CAB_FILE, 0);
+        return false;
+    }
+
+    CCAB_ next_ccab = st->ccab;
+    std::string next_cab_name, next_disk_name;
+    if (fGetNextCab) {
+        next_ccab.iCab++;
+        if (pfnfcignc) {
+            if (!pfnfcignc(&next_ccab, 0, st->pv)) {
+                fci_set_erf(st, FCIERR_USER_ABORT, 0);
+                return false;
+            }
+        }
+        next_cab_name.assign(next_ccab.szCab, strnlen(next_ccab.szCab, sizeof(next_ccab.szCab)));
+        next_disk_name.assign(next_ccab.szDisk, strnlen(next_ccab.szDisk, sizeof(next_ccab.szDisk)));
+    }
+
+    bool has_reserve = (st->ccab.cbReserveCFHeader || st->ccab.cbReserveCFFolder || st->ccab.cbReserveCFData);
+    uint16_t flags = 0;
+    if (!st->prev_cab.empty()) flags |= 0x0001u;
+    if (fGetNextCab)           flags |= 0x0002u;
+    if (has_reserve)           flags |= 0x0004u;
+
+    std::vector<uint8_t> cab;
+    cab.reserve(4096);
+
+    /* CFHEADER (36 bytes) */
+    cab.push_back('M'); cab.push_back('S'); cab.push_back('C'); cab.push_back('F');
+    fci_put32(cab, 0);                          /* reserved1 */
+    fci_put32(cab, 0);                          /* cbCabinet (patched at offset 8) */
+    fci_put32(cab, 0);                          /* reserved2 */
+    fci_put32(cab, 0);                          /* coffFiles (patched at offset 16) */
+    fci_put32(cab, 0);                          /* reserved3 */
+    cab.push_back(3);                           /* versionMinor */
+    cab.push_back(1);                           /* versionMajor */
+    fci_put16(cab, (uint16_t)st->folders.size());
+    fci_put16(cab, (uint16_t)st->files.size());
+    fci_put16(cab, flags);
+    fci_put16(cab, st->ccab.setID);
+    fci_put16(cab, (uint16_t)st->ccab.iCab);
+
+    if (has_reserve) {
+        fci_put16(cab, (uint16_t)st->ccab.cbReserveCFHeader);
+        cab.push_back((uint8_t)st->ccab.cbReserveCFFolder);
+        cab.push_back((uint8_t)st->ccab.cbReserveCFData);
+        cab.resize(cab.size() + st->ccab.cbReserveCFHeader, 0);
+    }
+    if (flags & 0x0001u) {
+        cab.insert(cab.end(), st->prev_cab.begin(), st->prev_cab.end());
+        cab.push_back(0);
+        cab.insert(cab.end(), st->prev_disk.begin(), st->prev_disk.end());
+        cab.push_back(0);
+    }
+    if (flags & 0x0002u) {
+        cab.insert(cab.end(), next_cab_name.begin(), next_cab_name.end());
+        cab.push_back(0);
+        cab.insert(cab.end(), next_disk_name.begin(), next_disk_name.end());
+        cab.push_back(0);
+    }
+
+    /* CFFOLDER table placeholder */
+    size_t folders_off = cab.size();
+    size_t folder_rec_sz = 8u + st->ccab.cbReserveCFFolder;
+    size_t folders_bytes = 0;
+    if (__builtin_mul_overflow(st->folders.size(), folder_rec_sz, &folders_bytes) ||
+        cab.size() + folders_bytes > 0x7FFFFFFFull) {
+        fci_set_erf(st, FCIERR_CAB_FILE, 0);
+        return false;
+    }
+    cab.resize(folders_off + folders_bytes, 0);
+
+    /* CFFILE table */
+    fci_patch32(cab, 16, (uint32_t)cab.size());
+    for (const auto &fe : st->files) {
+        fci_put32(cab, fe.size);
+        fci_put32(cab, fe.uoff);
+        fci_put16(cab, fe.folder);
+        fci_put16(cab, fe.date);
+        fci_put16(cab, fe.time);
+        fci_put16(cab, fe.attribs);
+        cab.insert(cab.end(), fe.name.begin(), fe.name.end());
+        cab.push_back(0);
+        if (cab.size() > 0x7FFFFFFFull) {
+            fci_set_erf(st, FCIERR_CAB_FILE, 0);
+            return false;
+        }
+    }
+
+    /* CFDATA blocks */
+    std::vector<uint8_t> csum_tmp;
+    for (size_t fi = 0; fi < st->folders.size(); fi++) {
+        if (cab.size() > 0x7FFFFFFFull) {
+            fci_set_erf(st, FCIERR_CAB_FILE, 0);
+            return false;
+        }
+        size_t f_entry = folders_off + fi * folder_rec_sz;
+        fci_patch32(cab, f_entry + 0, (uint32_t)cab.size());
+        fci_patch16(cab, f_entry + 4, (uint16_t)st->folders[fi].blocks.size());
+        fci_patch16(cab, f_entry + 6, st->folders[fi].comp_type);
+
+        for (const auto &blk : st->folders[fi].blocks) {
+            uint16_t cbData = (uint16_t)blk.comp.size();
+            uint16_t cbUncomp = blk.uncomp_len;
+            uint8_t len_hdr[4] = {
+                (uint8_t)(cbData & 0xFF), (uint8_t)(cbData >> 8),
+                (uint8_t)(cbUncomp & 0xFF), (uint8_t)(cbUncomp >> 8)
+            };
+            uint32_t csum_data = 0;
+            if (st->ccab.cbReserveCFData == 0) {
+                csum_data = cbData ? cab_csum(blk.comp.data(), cbData, 0) : 0;
+            } else {
+                csum_tmp.assign(st->ccab.cbReserveCFData + cbData, 0);
+                if (cbData) memcpy(csum_tmp.data() + st->ccab.cbReserveCFData, blk.comp.data(), cbData);
+                csum_data = cab_csum(csum_tmp.data(), (uint32_t)csum_tmp.size(), 0);
+            }
+            uint32_t csum = cab_csum(len_hdr, 4, csum_data);
+
+            size_t need = 8u + st->ccab.cbReserveCFData + cbData;
+            if (cab.size() > 0x7FFFFFFFull - need) {
+                fci_set_erf(st, FCIERR_CAB_FILE, 0);
+                return false;
+            }
+            fci_put32(cab, csum);
+            fci_put16(cab, cbData);
+            fci_put16(cab, cbUncomp);
+            if (st->ccab.cbReserveCFData)
+                cab.resize(cab.size() + st->ccab.cbReserveCFData, 0);
+            if (cbData)
+                cab.insert(cab.end(), blk.comp.begin(), blk.comp.end());
+        }
+    }
+
+    fci_patch32(cab, 8, (uint32_t)cab.size());
+
+    if (pfnfcis) {
+        if (pfnfcis(FCI_STATUS_CABINET, (ULONG)cab.size(), (ULONG)cab.size(), st->pv) == -1) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
+    }
+
+    std::string cab_path(st->ccab.szCabPath, strnlen(st->ccab.szCabPath, sizeof(st->ccab.szCabPath)));
+    std::string cab_name(st->ccab.szCab, strnlen(st->ccab.szCab, sizeof(st->ccab.szCab)));
+    std::string full_path = cab_path + cab_name;
+
+    int io_err = 0;
+    /* _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY = 0x8302; _S_IREAD | _S_IWRITE = 0x0180 */
+    INT_PTR hf = st->open((char *)full_path.c_str(), 0x8302, 0x0180, &io_err, st->pv);
+    if (hf == -1) {
+        fci_set_erf(st, FCIERR_CAB_FILE, io_err);
+        return false;
+    }
+
+    size_t written_total = 0;
+    while (written_total < cab.size()) {
+        UINT chunk = (cab.size() - written_total > 65536u) ? 65536u : (UINT)(cab.size() - written_total);
+        UINT w = st->write(hf, cab.data() + written_total, chunk, &io_err, st->pv);
+        if (w != chunk) {
+            int cerr = 0;
+            st->close(hf, &cerr, st->pv);
+            fci_set_erf(st, FCIERR_CAB_FILE, io_err);
+            return false;
+        }
+        written_total += w;
+    }
+
+    if (st->close(hf, &io_err, st->pv) != 0) {
+        fci_set_erf(st, FCIERR_CAB_FILE, io_err);
+        return false;
+    }
+
+    st->folders.clear();
+    st->files.clear();
+    if (fGetNextCab) {
+        st->prev_cab = cab_name;
+        st->prev_disk.assign(st->ccab.szDisk, strnlen(st->ccab.szDisk, sizeof(st->ccab.szDisk)));
+        st->ccab = next_ccab;
+    } else {
+        st->ccab.iCab++;
+    }
+    return true;
+}
+
+} // namespace
+
+static CDECL void *tt_FCICreate(ERF_ *perf, fci_file_placed_t pfnfcifp, fci_alloc_t pfna, fci_free_t pfnf,
+                                fci_open_t pfnopen, fci_read_t pfnread, fci_write_t pfnwrite,
+                                fci_close_t pfnclose, fci_seek_t pfnseek, fci_delete_t pfndelete,
+                                fci_get_temp_t pfnfcigtf, CCAB_ *pccab, void *pv)
+{
+    if (perf && !tt_mem_writable(perf, sizeof(ERF_))) return nullptr;
+    auto fail_erf = [&](int oper, int type) -> void * {
+        if (perf) { perf->oper = oper; perf->type = type; perf->error = TRUE; }
+        return nullptr;
+    };
+    if (!pfna || !pfnf || !pfnopen || !pfnread || !pfnwrite || !pfnclose || !pfnseek || !pfndelete || !pfnfcigtf || !pccab)
+        return fail_erf(FCIERR_ALLOC_FAIL, 0);
+    if (!tt_mem_readable(pccab, sizeof(CCAB_)))
+        return fail_erf(FCIERR_ALLOC_FAIL, 0);
+    if (pccab->cbReserveCFHeader > 60000u || pccab->cbReserveCFFolder > 255u || pccab->cbReserveCFData > 255u)
+        return fail_erf(FCIERR_CAB_FILE, 0);
+
+    FCIHandle *fh = (FCIHandle *)pfna(sizeof(FCIHandle));
+    if (!fh) return fail_erf(FCIERR_ALLOC_FAIL, 8);
+
+    FCIState *st = new (std::nothrow) FCIState();
+    if (!st) {
+        pfnf(fh);
+        return fail_erf(FCIERR_ALLOC_FAIL, 8);
+    }
+
+    st->erf = perf;
+    st->file_placed = pfnfcifp;
+    st->alloc = pfna;
+    st->free = pfnf;
+    st->open = pfnopen;
+    st->read = pfnread;
+    st->write = pfnwrite;
+    st->close = pfnclose;
+    st->seek = pfnseek;
+    st->del = pfndelete;
+    st->get_temp = pfnfcigtf;
+    st->ccab = *pccab;
+    st->pv = pv;
+
+    fh->magic = FCI_MAGIC;
+    fh->st = st;
+    if (perf) { perf->oper = FCIERR_NONE; perf->type = 0; perf->error = FALSE; }
+    return fh;
+}
+
+static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileName, BOOL fExecute,
+                                fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis,
+                                fci_get_open_info_t pfnfcigoi, USHORT typeCompress)
+{
+    FCIHandle *fh = fci_of(hfci);
+    if (!fh) return FALSE;
+    FCIState *st = fh->st;
+
+    if (!pszSourceFile || !pszFileName || !pfnfcigoi) {
+        fci_set_erf(st, FCIERR_OPEN_SRC, 0);
+        return FALSE;
+    }
+    size_t src_len = 0, name_len = 0;
+    if (!tt_safe_strnlen(pszSourceFile, 1, 32768, &src_len) || src_len == 0 || src_len >= 32768 ||
+        !tt_safe_strnlen(pszFileName, 1, 256, &name_len) || name_len == 0 || name_len >= 256) {
+        fci_set_erf(st, FCIERR_OPEN_SRC, 0);
+        return FALSE;
+    }
+
+    USHORT comp_kind = (USHORT)(typeCompress & 0x000Fu);
+    if (comp_kind != 0 && comp_kind != 1) {
+        fci_set_erf(st, FCIERR_BAD_COMPR_TYPE, 0);
+        return FALSE;
+    }
+
+    /* Flush existing folder when compression changes or folder threshold is reached */
+    if (st->cur_folder.active &&
+        (st->cur_folder.comp_type != comp_kind ||
+         (st->ccab.cbFolderThresh > 0 && st->cur_folder.uncomp_bytes >= st->ccab.cbFolderThresh))) {
+        if (!fci_flush_folder_impl(st, pfnfcignc, pfnfcis))
+            return FALSE;
+    }
+
+    USHORT fdate = 0, ftime = 0, fattribs = 0;
+    int io_err = 0;
+    INT_PTR hf_src = pfnfcigoi(pszSourceFile, &fdate, &ftime, &fattribs, &io_err, st->pv);
+    if (hf_src == -1) {
+        fci_set_erf(st, FCIERR_OPEN_SRC, io_err);
+        return FALSE;
+    }
+
+    fattribs = (USHORT)((fattribs & 0x00A7u) | (fExecute ? 0x0040u : 0u));
+
+    if (!st->cur_folder.active) {
+        st->cur_folder.active = true;
+        st->cur_folder.comp_type = comp_kind;
+        st->cur_folder.uncomp_bytes = 0;
+    }
+
+    uint32_t file_uoff = st->cur_folder.uncomp_bytes;
+    uint32_t file_size = 0;
+    std::vector<uint8_t> rbuf(FCI_MAX_CHUNK);
+
+    for (;;) {
+        UINT r = st->read(hf_src, rbuf.data(), (UINT)rbuf.size(), &io_err, st->pv);
+        if (r == (UINT)-1 || r > rbuf.size()) {
+            int cerr = 0;
+            st->close(hf_src, &cerr, st->pv);
+            fci_set_erf(st, FCIERR_READ_SRC, io_err);
+            return FALSE;
+        }
+        if (r == 0) break;
+
+        uint32_t next_fsize = 0, next_folder_bytes = 0;
+        if (__builtin_add_overflow(file_size, (uint32_t)r, &next_fsize) ||
+            __builtin_add_overflow(st->cur_folder.uncomp_bytes, (uint32_t)r, &next_folder_bytes) ||
+            next_folder_bytes > 0x7FFFFFFFu) {
+            int cerr = 0;
+            st->close(hf_src, &cerr, st->pv);
+            fci_set_erf(st, FCIERR_CAB_FILE, 0);
+            return FALSE;
+        }
+        file_size = next_fsize;
+        st->cur_folder.uncomp_bytes = next_folder_bytes;
+        st->cur_folder.pending.insert(st->cur_folder.pending.end(), rbuf.data(), rbuf.data() + r);
+
+        while (st->cur_folder.pending.size() >= FCI_MAX_CHUNK) {
+            if (!fci_emit_block(st, st->cur_folder.pending.data(), (uint16_t)FCI_MAX_CHUNK, pfnfcis)) {
+                int cerr = 0;
+                st->close(hf_src, &cerr, st->pv);
+                return FALSE;
+            }
+            st->cur_folder.pending.erase(st->cur_folder.pending.begin(),
+                                         st->cur_folder.pending.begin() + (ptrdiff_t)FCI_MAX_CHUNK);
+        }
+    }
+
+    st->close(hf_src, &io_err, st->pv);
+
+    FciFileEntry fe;
+    fe.name.assign(pszFileName, name_len);
+    fe.size = file_size;
+    fe.uoff = file_uoff;
+    fe.folder = 0;
+    fe.date = fdate;
+    fe.time = ftime;
+    fe.attribs = fattribs;
+    st->cur_folder.files.push_back(std::move(fe));
+    return TRUE;
+}
+
+static CDECL BOOL tt_FCIFlushFolder(void *hfci, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
+{
+    FCIHandle *fh = fci_of(hfci);
+    if (!fh) return FALSE;
+    return fci_flush_folder_impl(fh->st, pfnfcignc, pfnfcis) ? TRUE : FALSE;
+}
+
+static CDECL BOOL tt_FCIFlushCabinet(void *hfci, BOOL fGetNextCab, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
+{
+    FCIHandle *fh = fci_of(hfci);
+    if (!fh) return FALSE;
+    return fci_flush_cabinet_impl(fh->st, fGetNextCab, pfnfcignc, pfnfcis) ? TRUE : FALSE;
+}
+
+static CDECL BOOL tt_FCIDestroy(void *hfci)
+{
+    FCIHandle *fh = fci_of(hfci);
+    if (!fh) return FALSE;
+    FCIState *st = fh->st;
+    fci_free_t fn_free = st->free;
+    tt::kill_magic(fh->magic);
+    fh->st = nullptr;
+    delete st;
+    fn_free(fh);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ Extract / DeleteExtractedFiles */
+
+namespace {
+
+constexpr INT EXTRACT_FILLFILELIST_ = 0x00000001;
+constexpr INT EXTRACT_EXTRACTFILES_ = 0x00000002;
+
+struct FILELIST_ {
+    LPSTR      FileName;
+    FILELIST_ *next;
+    BOOL       DoExtract;
+};
+
+struct SESSION_ {
+    INT        FileSize;
+    ERF_       Error;
+    FILELIST_ *FileList;
+    INT        FileCount;
+    INT        Operation;
+    char       Destination[MAX_PATH];
+    char       CurrentFile[MAX_PATH];
+    char       Reserved[MAX_PATH];
+    FILELIST_ *FilterList;
+};
+
+static bool safe_cab_relpath(const std::string &name)
+{
+    if (name.empty()) return false;
+    if (name[0] == '/' || name[0] == '\\') return false;
+    if (name.size() >= 2 && name[1] == ':') return false;
+    size_t i = 0;
+    while (i < name.size()) {
+        size_t j = name.find_first_of("/\\", i);
+        if (j == std::string::npos) j = name.size();
+        size_t len = j - i;
+        if (len == 2 && name[i] == '.' && name[i + 1] == '.') return false;
+        i = j + 1;
+    }
+    return true;
+}
+
+static bool flist_contains(const FILELIST_ *head, const char *name)
+{
+    int guard = 0;
+    for (const FILELIST_ *cur = head; cur && guard < 65536; guard++) {
+        if (!tt_mem_readable(cur, sizeof(FILELIST_))) break;
+        if (cur->FileName) {
+            size_t len = 0;
+            if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) && strcasecmp(cur->FileName, name) == 0)
+                return true;
+        }
+        cur = cur->next;
+    }
+    return false;
+}
+
+static bool mkdirs_for_parent(const std::string &unix_file)
+{
+    size_t slash = unix_file.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) return true;
+    std::string dir = unix_file.substr(0, slash);
+    size_t pos = 1;
+    while (pos <= dir.size()) {
+        size_t next = dir.find('/', pos);
+        std::string sub = (next == std::string::npos) ? dir : dir.substr(0, next);
+        if (!sub.empty()) mkdir(sub.c_str(), 0755);
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return true;
+}
+
+} // namespace
+
+static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
+{
+    if (!dest || !szCabName) return (LONG)0x80070057; /* E_INVALIDARG */
+    if (!tt_mem_writable(dest, sizeof(SESSION_))) return (LONG)0x80070057;
+    size_t cab_len = 0;
+    if (!tt_safe_strnlen(szCabName, 1, 32768, &cab_len) || cab_len == 0 || cab_len >= 32768)
+        return (LONG)0x80070057;
+
+    std::string cab_win(szCabName, cab_len);
+    char *cab_unix = tt_win_to_unix(cab_win.c_str());
+    if (!cab_unix) return (LONG)0x80004005; /* E_FAIL */
+    int cfd;
+    do {
+        cfd = open(cab_unix, O_RDONLY | O_CLOEXEC);
+    } while (cfd < 0 && errno == EINTR);
+    free(cab_unix);
+    if (cfd < 0) {
+        dest->Error.oper = FDIERROR_CABINET_NOT_FOUND;
+        dest->Error.error = TRUE;
+        return (LONG)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+    }
+
+    tt_cab cab;
+    tt_cab_from_fd(cab, cfd);
+    if (!cab.open()) {
+        close(cfd);
+        dest->Error.oper = FDIERROR_NOT_A_CABINET;
+        dest->Error.error = TRUE;
+        return (LONG)0x80004005;
+    }
+
+    std::string dst_win(dest->Destination, strnlen(dest->Destination, sizeof(dest->Destination)));
+    bool do_fill = (dest->Operation & EXTRACT_FILLFILELIST_) != 0;
+    bool do_extract = (dest->Operation & EXTRACT_EXTRACTFILES_) != 0;
+    dest->FileSize = 0;
+
+    std::vector<bool> want(cab.files.size(), false);
+    FILELIST_ **tail = &dest->FileList;
+    if (do_fill) {
+        dest->FileList = nullptr;
+        dest->FileCount = 0;
+    }
+
+    for (size_t i = 0; i < cab.files.size(); i++) {
+        const std::string &nm = cab.files[i].name;
+        if (flist_contains(dest->FilterList, nm.c_str())) continue;
+        bool selected = do_fill || flist_contains(dest->FileList, nm.c_str());
+        if (do_fill) {
+            FILELIST_ *node = (FILELIST_ *)tt_heap_alloc(sizeof(FILELIST_), true);
+            char *fn = (char *)tt_heap_alloc(nm.size() + 1, false);
+            if (!node || !fn) {
+                tt_heap_free(node);
+                tt_heap_free(fn);
+                close(cfd);
+                return (LONG)0x8007000E; /* E_OUTOFMEMORY */
+            }
+            memcpy(fn, nm.c_str(), nm.size() + 1);
+            node->FileName = fn;
+            node->next = nullptr;
+            node->DoExtract = do_extract ? TRUE : FALSE;
+            *tail = node;
+            tail = &node->next;
+            dest->FileCount++;
+        }
+        if (do_extract && selected && safe_cab_relpath(nm)) {
+            want[i] = true;
+        }
+    }
+
+    if (!do_extract) {
+        close(cfd);
+        return 0; /* S_OK */
+    }
+
+    std::vector<int> out_fds(cab.files.size(), -1);
+    bool io_fail = false;
+    bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) -> bool {
+        if (out_fds[idx] < 0) {
+            std::string rel = cab.files[idx].name;
+            std::string full_win = dst_win;
+            if (!full_win.empty() && full_win.back() != '\\' && full_win.back() != '/')
+                full_win.push_back('\\');
+            full_win += rel;
+            char *up = tt_win_to_unix(full_win.c_str());
+            if (!up) { io_fail = true; return false; }
+            std::string unix_p(up);
+            free(up);
+            mkdirs_for_parent(unix_p);
+            int fd;
+            do {
+                fd = open(unix_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            } while (fd < 0 && errno == EINTR);
+            if (fd < 0) { io_fail = true; return false; }
+            out_fds[idx] = fd;
+            snprintf(dest->CurrentFile, sizeof(dest->CurrentFile), "%s", rel.c_str());
+        }
+        if (n > 0) {
+            size_t off = 0;
+            while (off < n) {
+                ssize_t w;
+                do {
+                    w = write(out_fds[idx], data + off, n - off);
+                } while (w < 0 && errno == EINTR);
+                if (w <= 0) { io_fail = true; return false; }
+                off += (size_t)w;
+            }
+            dest->FileSize += (INT)n;
+        }
+        if (last && out_fds[idx] >= 0) {
+            close(out_fds[idx]);
+            out_fds[idx] = -1;
+        }
+        return true;
+    }, want);
+
+    for (int fd : out_fds) if (fd >= 0) close(fd);
+    close(cfd);
+    if (!ok || io_fail) {
+        dest->Error.oper = io_fail ? FDIERROR_TARGET_FILE : FDIERROR_CORRUPT_CABINET;
+        dest->Error.error = TRUE;
+        return (LONG)0x80004005; /* E_FAIL */
+    }
+    return 0; /* S_OK */
+}
+
+static WINAPI void tt_DeleteExtractedFiles(SESSION_ *ps)
+{
+    if (!ps || !tt_mem_writable(ps, sizeof(SESSION_))) return;
+    std::string dst_win(ps->Destination, strnlen(ps->Destination, sizeof(ps->Destination)));
+    FILELIST_ *cur = ps->FileList;
+    int guard = 0;
+    while (cur && guard < 65536) {
+        if (!tt_mem_readable(cur, sizeof(FILELIST_))) break;
+        FILELIST_ *next = cur->next;
+        if (cur->FileName) {
+            size_t len = 0;
+            if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) && len > 0) {
+                std::string rel(cur->FileName, len);
+                if (safe_cab_relpath(rel)) {
+                    std::string full_win = dst_win;
+                    if (!full_win.empty() && full_win.back() != '\\' && full_win.back() != '/')
+                        full_win.push_back('\\');
+                    full_win += rel;
+                    char *up = tt_win_to_unix(full_win.c_str());
+                    if (up) {
+                        unlink(up);
+                        free(up);
+                    }
+                }
+            }
+            tt_heap_free(cur->FileName);
+        }
+        tt_heap_free(cur);
+        cur = next;
+        guard++;
+    }
+    ps->FileList = nullptr;
+    ps->FileCount = 0;
 }
 
 /* ------------------------------------------------------------------ Windows Compression API (compressapi.h) */
@@ -1527,8 +2439,12 @@ static WINAPI BOOL tt_CloseDecompressor(void *DecompressorHandle)
 }
 
 TT_EXPORTS("cabinet", cabinet,
-    TT_X(FDICreate), TT_X(FDIDestroy), TT_X(FDIIsCabinet), TT_X(FDICopy), TT_X(FDITruncateCabinet),
+    TT_X(GetDllVersion),
     { "DllGetVersion", (void *)tt_DllGetVersion_cabinet },
+    TT_X(Extract),
+    TT_X(DeleteExtractedFiles),
+    TT_X(FCICreate), TT_X(FCIAddFile), TT_X(FCIFlushFolder), TT_X(FCIFlushCabinet), TT_X(FCIDestroy),
+    TT_X(FDICreate), TT_X(FDIDestroy), TT_X(FDIIsCabinet), TT_X(FDICopy), TT_X(FDITruncateCabinet),
     TT_X(CreateCompressor),
     TT_X(SetCompressorInformation),   { "#31", (void *)tt_SetCompressorInformation },
     TT_X(QueryCompressorInformation), { "#32", (void *)tt_QueryCompressorInformation },

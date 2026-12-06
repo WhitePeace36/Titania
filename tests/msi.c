@@ -23,6 +23,8 @@
 #include <msi.h>
 #include <msiquery.h>
 #include <fdi.h>
+#include <fci.h>
+#include <restartmanager.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -1726,6 +1728,469 @@ static void test_fdi(void)
         CHECK(fdi_abort_closed == 1);
     }
     CHECK(FDIDestroy(h));
+}
+
+/* ------------------------------------------------------------------ cabinet.dll FCI & Extract */
+
+struct fci_test_ctx {
+    int placed_count;
+    int status_file_calls;
+    int status_folder_calls;
+    int status_cab_calls;
+};
+
+static void *DIAMONDAPI fci_t_alloc(ULONG cb) { return HeapAlloc(GetProcessHeap(), 0, cb); }
+static void DIAMONDAPI fci_t_free(void *mem) { HeapFree(GetProcessHeap(), 0, mem); }
+static INT_PTR DIAMONDAPI fci_t_open(char *file, int oflag, int pmode, int *err, void *pv)
+{
+    (void)pv;
+    int fd = _open(file, oflag, pmode);
+    if (fd == -1 && err) *err = errno;
+    return (INT_PTR)fd;
+}
+static UINT DIAMONDAPI fci_t_read(INT_PTR hf, void *mem, UINT cb, int *err, void *pv)
+{
+    (void)pv;
+    int r = _read((int)hf, mem, cb);
+    if (r == -1 && err) *err = errno;
+    return (UINT)r;
+}
+static UINT DIAMONDAPI fci_t_write(INT_PTR hf, void *mem, UINT cb, int *err, void *pv)
+{
+    (void)pv;
+    int r = _write((int)hf, mem, cb);
+    if (r == -1 && err) *err = errno;
+    return (UINT)r;
+}
+static int DIAMONDAPI fci_t_close(INT_PTR hf, int *err, void *pv)
+{
+    (void)pv;
+    int r = _close((int)hf);
+    if (r == -1 && err) *err = errno;
+    return r;
+}
+static LONG DIAMONDAPI fci_t_seek(INT_PTR hf, LONG dist, int seektype, int *err, void *pv)
+{
+    (void)pv;
+    LONG r = _lseek((int)hf, dist, seektype);
+    if (r == -1 && err) *err = errno;
+    return r;
+}
+static int DIAMONDAPI fci_t_delete(char *file, int *err, void *pv)
+{
+    (void)pv;
+    int r = remove(file);
+    if (r == -1 && err) *err = errno;
+    return r;
+}
+static BOOL DIAMONDAPI fci_t_get_temp(char *name, int cb, void *pv)
+{
+    (void)pv;
+    static int seq = 0;
+    snprintf(name, (size_t)cb, "%s\\fci_tmp_%d.tmp", testdir, ++seq);
+    return TRUE;
+}
+static int DIAMONDAPI fci_t_file_placed(PCCAB pccab, char *file, LONG cbFile, BOOL fCont, void *pv)
+{
+    (void)pccab; (void)file; (void)cbFile; (void)fCont;
+    struct fci_test_ctx *c = (struct fci_test_ctx *)pv;
+    if (c) c->placed_count++;
+    return 0;
+}
+static BOOL DIAMONDAPI fci_t_get_next_cab(PCCAB pccab, ULONG cbPrev, void *pv)
+{
+    (void)cbPrev; (void)pv;
+    snprintf(pccab->szCab, sizeof(pccab->szCab), "fci_next_%d.cab", pccab->iCab);
+    return TRUE;
+}
+static LONG DIAMONDAPI fci_t_status(UINT typeStatus, ULONG cb1, ULONG cb2, void *pv)
+{
+    (void)cb1; (void)cb2;
+    struct fci_test_ctx *c = (struct fci_test_ctx *)pv;
+    if (c) {
+        if (typeStatus == statusFile) c->status_file_calls++;
+        else if (typeStatus == statusFolder) c->status_folder_calls++;
+        else if (typeStatus == statusCabinet) c->status_cab_calls++;
+    }
+    return 0;
+}
+static INT_PTR DIAMONDAPI fci_t_open_info(char *name, USHORT *pdate, USHORT *ptime, USHORT *pattribs, int *err, void *pv)
+{
+    (void)pv;
+    *pdate = 0x5B7D;
+    *ptime = 0x6000;
+    *pattribs = 0x20;
+    int fd = _open(name, _O_BINARY | _O_RDONLY, 0);
+    if (fd == -1 && err) *err = errno;
+    return (INT_PTR)fd;
+}
+
+typedef struct tt_cab_flist {
+    LPSTR FileName;
+    struct tt_cab_flist *next;
+    BOOL DoExtract;
+} tt_cab_flist_t;
+typedef struct tt_cab_session {
+    INT FileSize;
+    ERF Error;
+    tt_cab_flist_t *FileList;
+    INT FileCount;
+    INT Operation;
+    CHAR Destination[MAX_PATH];
+    CHAR CurrentFile[MAX_PATH];
+    CHAR Reserved[MAX_PATH];
+    tt_cab_flist_t *FilterList;
+} tt_cab_session_t;
+
+static void test_fci(void)
+{
+    HMODULE hcab = GetModuleHandleA("cabinet.dll");
+    CHECK(hcab != NULL);
+    typedef LPCSTR (WINAPI *pGetDllVersion)(void);
+    typedef HRESULT (WINAPI *pExtract)(tt_cab_session_t *, LPCSTR);
+    typedef void (WINAPI *pDeleteExtractedFiles)(tt_cab_session_t *);
+    pGetDllVersion fn_ver = (pGetDllVersion)GetProcAddress(hcab, "GetDllVersion");
+    pExtract fn_extract = (pExtract)GetProcAddress(hcab, "Extract");
+    pDeleteExtractedFiles fn_del = (pDeleteExtractedFiles)GetProcAddress(hcab, "DeleteExtractedFiles");
+    CHECK(fn_ver != NULL && fn_extract != NULL && fn_del != NULL);
+    if (fn_ver) {
+        LPCSTR vs = fn_ver();
+        CHECK(vs != NULL && vs[0] >= '0' && vs[0] <= '9');
+    }
+
+    CHECK(sizeof(CCAB) == 804);
+
+    /* Error cases */
+    ERF erf = { 0 };
+    CHECK(FCICreate(&erf, fci_t_file_placed, fci_t_alloc, fci_t_free, fci_t_open, fci_t_read, fci_t_write,
+                    fci_t_close, fci_t_seek, fci_t_delete, fci_t_get_temp, NULL, NULL) == NULL);
+    CHECK(erf.fError);
+    CHECK(!FCIDestroy(NULL));
+
+    /* Prepare 5 test source files exercising NONE multi-block, MSZIP multi-block sliding dictionary,
+     * multiple files per folder, 0-byte file, and explicit FCIFlushFolder */
+    static BYTE plain_data[40000];
+    static BYTE mszip_big[95000];
+    for (size_t i = 0; i < sizeof(plain_data); i++)
+        plain_data[i] = (BYTE)((i * 37 + 11) & 0xFF);
+    {
+        unsigned x = 54321;
+        size_t pos = 0;
+        while (pos < sizeof(mszip_big)) {
+            char line[80];
+            x = (x * 1103515245u + 12345u) & 0x7FFFFFFFu;
+            int n = snprintf(line, sizeof(line), "FCI-MSZIP-record-%06u-payload-%04u-repeat-window\r\n",
+                             (unsigned)pos, x % 1000u);
+            size_t copy = sizeof(mszip_big) - pos < (size_t)n ? sizeof(mszip_big) - pos : (size_t)n;
+            memcpy(mszip_big + pos, line, copy);
+            pos += copy;
+        }
+    }
+    const char *small_txt = "hello from FCI MSZIP second file in same folder\r\n";
+    const char *folder2_txt = "after explicit FCIFlushFolder\r\n";
+
+    char p_plain[MAX_PATH], p_big[MAX_PATH], p_small[MAX_PATH], p_empty[MAX_PATH], p_f2[MAX_PATH];
+    path(p_plain, "fci_plain.bin");
+    path(p_big, "fci_mszip_big.bin");
+    path(p_small, "fci_mszip_small.txt");
+    path(p_empty, "fci_empty.bin");
+    path(p_f2, "fci_folder2.txt");
+
+    FILE *fp;
+    fp = fopen(p_plain, "wb"); CHECK(fp != NULL); if (fp) { fwrite(plain_data, 1, sizeof(plain_data), fp); fclose(fp); }
+    fp = fopen(p_big, "wb");   CHECK(fp != NULL); if (fp) { fwrite(mszip_big, 1, sizeof(mszip_big), fp); fclose(fp); }
+    fp = fopen(p_small, "wb"); CHECK(fp != NULL); if (fp) { fwrite(small_txt, 1, strlen(small_txt), fp); fclose(fp); }
+    fp = fopen(p_empty, "wb"); CHECK(fp != NULL); if (fp) { fclose(fp); }
+    fp = fopen(p_f2, "wb");    CHECK(fp != NULL); if (fp) { fwrite(folder2_txt, 1, strlen(folder2_txt), fp); fclose(fp); }
+
+    CCAB ccab;
+    memset(&ccab, 0, sizeof(ccab));
+    ccab.cb = CB_MAX_DISK;
+    ccab.cbFolderThresh = 0x7FFFFFFF;
+    ccab.iCab = 1;
+    ccab.iDisk = 1;
+    ccab.setID = 0x4242;
+    snprintf(ccab.szDisk, sizeof(ccab.szDisk), "DISK1");
+    snprintf(ccab.szCab, sizeof(ccab.szCab), "fci_roundtrip.cab");
+    snprintf(ccab.szCabPath, sizeof(ccab.szCabPath), "%s\\", testdir);
+
+    struct fci_test_ctx ctx = { 0, 0, 0, 0 };
+    memset(&erf, 0, sizeof(erf));
+    HFCI hfci = FCICreate(&erf, fci_t_file_placed, fci_t_alloc, fci_t_free, fci_t_open, fci_t_read, fci_t_write,
+                          fci_t_close, fci_t_seek, fci_t_delete, fci_t_get_temp, &ccab, &ctx);
+    CHECK(hfci != NULL && !erf.fError);
+
+    /* Unsupported compression type must fail with FCIERR_BAD_COMPR_TYPE */
+    CHECK(!FCIAddFile(hfci, p_plain, "bad.bin", FALSE, fci_t_get_next_cab, fci_t_status, fci_t_open_info, tcompTYPE_QUANTUM));
+    CHECK(erf.fError && erf.erfOper == FCIERR_BAD_COMPR_TYPE);
+    memset(&erf, 0, sizeof(erf));
+
+    /* Folder 0: NONE (40000 bytes -> 2 blocks) */
+    CHECK(FCIAddFile(hfci, p_plain, "plain.bin", FALSE, fci_t_get_next_cab, fci_t_status, fci_t_open_info, tcompTYPE_NONE));
+    /* Folder 1: MSZIP (95000 + small + 0-byte -> 3 blocks with sliding dictionary) */
+    CHECK(FCIAddFile(hfci, p_big, "mszip_big.bin", FALSE, fci_t_get_next_cab, fci_t_status, fci_t_open_info, tcompTYPE_MSZIP));
+    CHECK(FCIAddFile(hfci, p_small, "mszip_small.txt", FALSE, fci_t_get_next_cab, fci_t_status, fci_t_open_info, tcompTYPE_MSZIP));
+    CHECK(FCIAddFile(hfci, p_empty, "empty.bin", FALSE, fci_t_get_next_cab, fci_t_status, fci_t_open_info, tcompTYPE_MSZIP));
+    CHECK(FCIFlushFolder(hfci, fci_t_get_next_cab, fci_t_status));
+    /* Folder 2: MSZIP after explicit flush */
+    CHECK(FCIAddFile(hfci, p_f2, "folder2.txt", TRUE, fci_t_get_next_cab, fci_t_status, fci_t_open_info, tcompTYPE_MSZIP));
+    CHECK(FCIFlushCabinet(hfci, FALSE, fci_t_get_next_cab, fci_t_status));
+    CHECK(FCIDestroy(hfci));
+
+    CHECK(ctx.placed_count == 5);
+    CHECK(ctx.status_file_calls >= 6);
+    CHECK(ctx.status_folder_calls == 3);
+    CHECK(ctx.status_cab_calls == 1);
+
+    /* Round-trip verify with FDICreate / FDIIsCabinet / FDICopy */
+    ERF ferf = { 0 };
+    HFDI hfdi = FDICreate(fdi_alloc, fdi_free, fdi_open, fdi_read, fdi_write, fdi_close, fdi_seek, cpuUNKNOWN, &ferf);
+    CHECK(hfdi != NULL);
+    char cab_full[MAX_PATH], cab_dir[MAX_PATH];
+    path(cab_full, "fci_roundtrip.cab");
+    snprintf(cab_dir, sizeof(cab_dir), "%s\\", testdir);
+    FDICABINETINFO ci;
+    int fd = _open(cab_full, _O_BINARY | _O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(FDIIsCabinet(hfdi, fd, &ci));
+    CHECK(ci.cFiles == 5 && ci.cFolders == 3 && ci.setID == 0x4242 && ci.iCabinet == 1 && !ci.hasnext && !ci.hasprev);
+    _close(fd);
+
+    fdi_files = fdi_closed = 0;
+    memset(fdi_sizes, 0, sizeof(fdi_sizes));
+    for (int i = 0; i < 64; i++) fdi_sums[i] = 2166136261u;
+    CHECK(FDICopy(hfdi, "fci_roundtrip.cab", cab_dir, 0, fdi_notify, NULL, NULL));
+    CHECK(fdi_files == 5 && fdi_closed == 5);
+    CHECK(!strcmp(fdi_out[0], "plain.bin") && fdi_sizes[0] == (long)sizeof(plain_data) &&
+          fdi_sums[0] == fnv(2166136261u, plain_data, sizeof(plain_data)));
+    CHECK(!strcmp(fdi_out[1], "mszip_big.bin") && fdi_sizes[1] == (long)sizeof(mszip_big) &&
+          fdi_sums[1] == fnv(2166136261u, mszip_big, sizeof(mszip_big)));
+    CHECK(!strcmp(fdi_out[2], "mszip_small.txt") && fdi_sizes[2] == (long)strlen(small_txt) &&
+          fdi_sums[2] == fnv(2166136261u, small_txt, (UINT)strlen(small_txt)));
+    CHECK(!strcmp(fdi_out[3], "empty.bin") && fdi_sizes[3] == 0);
+    CHECK(!strcmp(fdi_out[4], "folder2.txt") && fdi_sizes[4] == (long)strlen(folder2_txt) &&
+          fdi_sums[4] == fnv(2166136261u, folder2_txt, (UINT)strlen(folder2_txt)));
+    CHECK(FDIDestroy(hfdi));
+
+    /* Verify cabinet!Extract + cabinet!DeleteExtractedFiles on the FCI-created cabinet */
+    if (fn_extract && fn_del) {
+        char ext_dir[MAX_PATH], ext_file[MAX_PATH];
+        path(ext_dir, "fci_ext");
+        CreateDirectoryA(ext_dir, NULL);
+        tt_cab_session_t sess;
+        memset(&sess, 0, sizeof(sess));
+        sess.Operation = 3; /* EXTRACT_FILLFILELIST | EXTRACT_EXTRACTFILES */
+        snprintf(sess.Destination, sizeof(sess.Destination), "%s", ext_dir);
+        CHECK(fn_extract(&sess, cab_full) == S_OK);
+        CHECK(sess.FileCount == 5 && sess.FileList != NULL);
+        snprintf(ext_file, sizeof(ext_file), "%s\\folder2.txt", ext_dir);
+        char buf[128] = { 0 };
+        FILE *ef = fopen(ext_file, "rb");
+        CHECK(ef != NULL);
+        if (ef) {
+            size_t nr = fread(buf, 1, sizeof(buf) - 1, ef);
+            fclose(ef);
+            CHECK(nr == strlen(folder2_txt) && !strcmp(buf, folder2_txt));
+        }
+        fn_del(&sess);
+        CHECK(sess.FileList == NULL && sess.FileCount == 0);
+        CHECK(GetFileAttributesA(ext_file) == INVALID_FILE_ATTRIBUTES);
+    }
+}
+
+/* ------------------------------------------------------------------ rstrtmgr.dll */
+
+typedef DWORD (WINAPI *pRmStartSession)(DWORD *, DWORD, WCHAR *);
+typedef DWORD (WINAPI *pRmJoinSession)(DWORD *, const WCHAR *);
+typedef DWORD (WINAPI *pRmEndSession)(DWORD);
+typedef DWORD (WINAPI *pRmRegisterResources)(DWORD, UINT, LPCWSTR *, UINT, RM_UNIQUE_PROCESS *, UINT, LPCWSTR *);
+typedef DWORD (WINAPI *pRmGetList)(DWORD, UINT *, UINT *, RM_PROCESS_INFO *, LPDWORD);
+typedef DWORD (WINAPI *pRmShutdown)(DWORD, ULONG, RM_WRITE_STATUS_CALLBACK);
+typedef DWORD (WINAPI *pRmRestart)(DWORD, DWORD, RM_WRITE_STATUS_CALLBACK);
+typedef DWORD (WINAPI *pRmCancelCurrentTask)(DWORD);
+typedef DWORD (WINAPI *pRmAddFilter)(DWORD, LPCWSTR, RM_UNIQUE_PROCESS *, LPCWSTR, RM_FILTER_ACTION);
+typedef DWORD (WINAPI *pRmRemoveFilter)(DWORD, LPCWSTR, RM_UNIQUE_PROCESS *, LPCWSTR);
+typedef DWORD (WINAPI *pRmGetFilterList)(DWORD, PBYTE, DWORD, LPDWORD);
+typedef DWORD (WINAPI *pRmReserveHeap)(DWORD *);
+
+static int rm_cb_calls;
+static UINT rm_cb_last;
+static DWORD rm_cancel_handle;
+static pRmCancelCurrentTask rm_cancel_fn;
+
+static void rm_status_cb(UINT pct)
+{
+    rm_cb_calls++;
+    rm_cb_last = pct;
+}
+
+static void rm_cancel_cb(UINT pct)
+{
+    (void)pct;
+    if (rm_cancel_fn) rm_cancel_fn(rm_cancel_handle);
+}
+
+static void test_rstrtmgr(void)
+{
+    CHECK(sizeof(RM_UNIQUE_PROCESS) == 12);
+    CHECK(sizeof(RM_PROCESS_INFO) == 668);
+    CHECK(sizeof(RM_FILTER_INFO) == (sizeof(void *) == 8 ? 32 : 24));
+
+    HMODULE hrm = LoadLibraryA("rstrtmgr.dll");
+    CHECK(hrm != NULL);
+    if (!hrm) return;
+
+    pRmStartSession      fn_start   = (pRmStartSession)GetProcAddress(hrm, "RmStartSession");
+    pRmJoinSession       fn_join    = (pRmJoinSession)GetProcAddress(hrm, "RmJoinSession");
+    pRmEndSession        fn_end     = (pRmEndSession)GetProcAddress(hrm, "RmEndSession");
+    pRmRegisterResources fn_reg     = (pRmRegisterResources)GetProcAddress(hrm, "RmRegisterResources");
+    pRmGetList           fn_list    = (pRmGetList)GetProcAddress(hrm, "RmGetList");
+    pRmShutdown          fn_shut    = (pRmShutdown)GetProcAddress(hrm, "RmShutdown");
+    pRmRestart           fn_rest    = (pRmRestart)GetProcAddress(hrm, "RmRestart");
+    pRmCancelCurrentTask fn_cancel  = (pRmCancelCurrentTask)GetProcAddress(hrm, "RmCancelCurrentTask");
+    pRmAddFilter         fn_addf    = (pRmAddFilter)GetProcAddress(hrm, "RmAddFilter");
+    pRmRemoveFilter      fn_remf    = (pRmRemoveFilter)GetProcAddress(hrm, "RmRemoveFilter");
+    pRmGetFilterList     fn_getf    = (pRmGetFilterList)GetProcAddress(hrm, "RmGetFilterList");
+    pRmReserveHeap       fn_resheap = (pRmReserveHeap)GetProcAddress(hrm, "RmReserveHeap");
+
+    CHECK(fn_start && fn_join && fn_end && fn_reg && fn_list && fn_shut &&
+          fn_rest && fn_cancel && fn_addf && fn_remf && fn_getf && fn_resheap);
+
+    WCHAR key[CCH_RM_SESSION_KEY + 1] = { 0 };
+    DWORD h1 = 0, h2 = 0, hbad = 0;
+
+    /* Invalid parameter checks */
+    CHECK(fn_start(NULL, 0, key) != ERROR_SUCCESS);
+    CHECK(fn_start(&h1, 1, key) != ERROR_SUCCESS);
+    CHECK(fn_end(0xDEAD1234u) == ERROR_INVALID_HANDLE);
+    CHECK(fn_resheap(NULL) == ERROR_SUCCESS);
+
+    /* Start + Join session */
+    CHECKR(fn_start(&h1, 0, key), ERROR_SUCCESS);
+    CHECK(h1 != 0 && wcslen(key) == CCH_RM_SESSION_KEY);
+    for (int i = 0; i < CCH_RM_SESSION_KEY; i++) {
+        WCHAR c = key[i];
+        CHECK((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'));
+    }
+    CHECKR(fn_join(&h2, key), ERROR_SUCCESS);
+    CHECK(h2 != 0 && h2 != h1);
+    CHECK(fn_join(&hbad, L"00000000000000000000000000000000") == ERROR_INVALID_HANDLE);
+
+    /* Hold a real file open and verify RmGetList finds our PID via Linux /proc/<pid>/fd */
+    char lock_a[MAX_PATH];
+    WCHAR lock_w[MAX_PATH];
+    path(lock_a, "rm_locked_file.dat");
+    MultiByteToWideChar(CP_UTF8, 0, lock_a, -1, lock_w, MAX_PATH);
+    HANDLE hfile = CreateFileW(lock_w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hfile != INVALID_HANDLE_VALUE);
+    DWORD wr = 0;
+    WriteFile(hfile, "locked!", 7, &wr, NULL);
+
+    LPCWSTR files_arr[1] = { lock_w };
+    CHECKR(fn_reg(h2, 1, files_arr, 0, NULL, 0, NULL), ERROR_SUCCESS);
+
+    UINT needed = 0, count = 0;
+    DWORD reasons = 0;
+    CHECKR(fn_list(h1, &needed, &count, NULL, &reasons), ERROR_MORE_DATA);
+    CHECK(needed >= 1 && count == 0);
+    CHECK((reasons & RmRebootReasonDetectedSelf) != 0);
+
+    RM_PROCESS_INFO *infos = (RM_PROCESS_INFO *)calloc(needed, sizeof(RM_PROCESS_INFO));
+    CHECK(infos != NULL);
+    count = needed;
+    CHECKR(fn_list(h1, &needed, &count, infos, &reasons), ERROR_SUCCESS);
+    CHECK(count >= 1);
+    BOOL found_self = FALSE;
+    DWORD my_pid = GetCurrentProcessId();
+    for (UINT i = 0; i < count; i++) {
+        if (infos[i].Process.dwProcessId == my_pid) {
+            found_self = TRUE;
+            CHECK(infos[i].Process.ProcessStartTime.dwLowDateTime != 0 ||
+                  infos[i].Process.ProcessStartTime.dwHighDateTime != 0);
+            CHECK(infos[i].strAppName[0] != 0);
+            CHECK((infos[i].AppStatus & RmStatusRunning) != 0);
+        }
+    }
+    CHECK(found_self);
+    free(infos);
+
+    /* Close file -> no longer reported */
+    CloseHandle(hfile);
+    needed = 99; count = 0; reasons = 99;
+    CHECKR(fn_list(h1, &needed, &count, NULL, &reasons), ERROR_SUCCESS);
+    CHECK(needed == 0 && count == 0 && reasons == RmRebootReasonNone);
+
+    /* Explicit RM_UNIQUE_PROCESS registration + Filters */
+    FILETIME ct = { 0 }, et = { 0 }, kt = { 0 }, ut = { 0 };
+    CHECK(GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut));
+    RM_UNIQUE_PROCESS up = { my_pid, ct };
+    CHECKR(fn_reg(h1, 0, NULL, 1, &up, 0, NULL), ERROR_SUCCESS);
+
+    /* Add filters (process RmNoShutdown + service RmNoRestart) */
+    CHECK(fn_addf(h1, NULL, NULL, NULL, RmNoShutdown) != ERROR_SUCCESS);
+    CHECKR(fn_addf(h1, NULL, &up, NULL, RmNoShutdown), ERROR_SUCCESS);
+    CHECKR(fn_addf(h1, NULL, NULL, L"TestRmSvc", RmNoRestart), ERROR_SUCCESS);
+
+    DWORD fneeded = 0;
+    CHECKR(fn_getf(h1, NULL, 0, &fneeded), ERROR_MORE_DATA);
+    CHECK(fneeded >= 2 * sizeof(RM_FILTER_INFO));
+    BYTE *fbuf = (BYTE *)calloc(1, fneeded);
+    CHECK(fbuf != NULL);
+    CHECKR(fn_getf(h1, fbuf, fneeded, &fneeded), ERROR_SUCCESS);
+    int fcount = 0, got_proc_flt = 0, got_svc_flt = 0;
+    BYTE *cur = fbuf;
+    for (;;) {
+        RM_FILTER_INFO *fi = (RM_FILTER_INFO *)cur;
+        fcount++;
+        if (fi->FilterTrigger == RmFilterTriggerProcess && fi->FilterAction == RmNoShutdown &&
+            fi->Process.dwProcessId == my_pid)
+            got_proc_flt = 1;
+        if (fi->FilterTrigger == RmFilterTriggerService && fi->FilterAction == RmNoRestart &&
+            fi->strServiceShortName && wcscmp(fi->strServiceShortName, L"TestRmSvc") == 0)
+            got_svc_flt = 1;
+        if (fi->cbNextOffset == 0) break;
+        cur += fi->cbNextOffset;
+    }
+    CHECK(fcount == 2 && got_proc_flt && got_svc_flt);
+    free(fbuf);
+
+    /* RmGetList must reflect RmStatusShutdownMasked from the process filter */
+    RM_PROCESS_INFO single[4];
+    needed = 0; count = 4; reasons = 0;
+    CHECKR(fn_list(h1, &needed, &count, single, &reasons), ERROR_SUCCESS);
+    CHECK(count >= 1 && single[0].Process.dwProcessId == my_pid);
+    CHECK((single[0].AppStatus & RmStatusShutdownMasked) != 0);
+
+    /* Remove service filter and verify filter list shrinks to 1 */
+    CHECKR(fn_remf(h1, NULL, NULL, L"TestRmSvc"), ERROR_SUCCESS);
+    DWORD fneeded2 = 0;
+    CHECKR(fn_getf(h1, NULL, 0, &fneeded2), ERROR_MORE_DATA);
+    CHECK(fneeded2 > 0 && fneeded2 < fneeded);
+
+    /* RmShutdown + RmRestart progress callback (cdecl!) and RmCancelCurrentTask inside callback */
+    rm_cb_calls = 0; rm_cb_last = 999;
+    CHECKR(fn_shut(h1, 0, rm_status_cb), ERROR_SUCCESS);
+    CHECK(rm_cb_calls >= 2 && rm_cb_last == 100);
+
+    rm_cancel_handle = h1;
+    rm_cancel_fn = fn_cancel;
+    CHECKR(fn_shut(h1, 0, rm_cancel_cb), ERROR_CANCELLED);
+
+    rm_cb_calls = 0; rm_cb_last = 999;
+    CHECKR(fn_rest(h1, 0, rm_status_cb), ERROR_SUCCESS);
+    CHECK(rm_cb_calls >= 2 && rm_cb_last == 100);
+
+    /* Refcounted RmEndSession: closing secondary keeps primary alive; closing primary ends session */
+    CHECKR(fn_end(h2), ERROR_SUCCESS);
+    CHECKR(fn_end(h2), ERROR_INVALID_HANDLE);
+    needed = 0; count = 4; reasons = 0;
+    CHECKR(fn_list(h1, &needed, &count, single, &reasons), ERROR_SUCCESS);
+    CHECKR(fn_end(h1), ERROR_SUCCESS);
+    CHECKR(fn_end(h1), ERROR_INVALID_HANDLE);
+    CHECK(fn_join(&hbad, key) == ERROR_INVALID_HANDLE);
+
+    FreeLibrary(hrm);
 }
 
 /* ------------------------------------------------------------------ side-by-side assemblies */
@@ -3697,6 +4162,8 @@ int main(int argc, char **argv)
     test_shared_cab();
     test_net_assemblies();
     test_fdi();
+    test_fci();
+    test_rstrtmgr();
     test_assemblies();
     test_env_and_traversal();
     test_pk_index_and_wildcard();
