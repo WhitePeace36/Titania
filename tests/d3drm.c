@@ -321,6 +321,23 @@ static void test_com(HMODULE h)
             CHECK(IDirect3DRMFrame3_SetMaterialOverride(scene3, &mo) == D3DRM_OK, "Clear SetMaterialOverride tex");
             CHECK(IDirect3DRMTexture3_Release(tex) == 0, "Texture refcount returned to 0 after clear");
         }
+        /* H1 regression: SetMaterialOverride without D3DRMMATERIALOVERRIDE_TEXTURE must ignore garbage lpD3DRMTex */
+        {
+            D3DRMMATERIALOVERRIDE mo;
+            memset(&mo, 0, sizeof mo);
+            mo.dwSize = sizeof mo;
+            mo.dwFlags = D3DRMMATERIALOVERRIDE_DIFFUSE;
+            mo.lpD3DRMTex = (IUnknown *)(ULONG_PTR)0xDEAD;
+            CHECK(IDirect3DRMFrame3_SetMaterialOverride(scene3, &mo) == D3DRM_OK, "SetMaterialOverride without TEXTURE flag ignores lpD3DRMTex");
+            D3DRMMATERIALOVERRIDE got;
+            memset(&got, 0, sizeof got);
+            CHECK(IDirect3DRMFrame3_GetMaterialOverride(scene3, &got) == D3DRM_OK && got.lpD3DRMTex == NULL, "GetMaterialOverride lpD3DRMTex cleared when TEXTURE flag unset");
+        }
+    }
+    /* L1 regression: Mesh::AddGroup with 0 vertices does not UB */
+    {
+        D3DRMGROUPINDEX gid0 = -1;
+        CHECK(IDirect3DRMMesh_AddGroup(mesh, 0, 0, 0, NULL, &gid0) == D3DRM_OK && gid0 >= 0, "Mesh AddGroup(vc=0)");
     }
 
     IDirect3DRMWrap *wrap = NULL;
@@ -366,7 +383,19 @@ static void test_com(HMODULE h)
     CHECK(IDirect3DRMDevice3_GetViewports(dev, &vparr) == D3DRM_OK && vparr && IDirect3DRMViewportArray_GetSize(vparr) == 0, "Device GetViewports == 0 after release");
     if (vparr) IDirect3DRMViewportArray_Release(vparr);
     IDirect3DRMFrame3_Release(scene3);
-    IDirect3DRMDevice3_Release(dev);
+    /* M1 regression: Direct3DRM::devices_ is weak — GetDevices()==1 before Release, destroy cb fires on Release(), GetDevices()==0 immediately after */
+    {
+        IDirect3DRMDeviceArray *darr = NULL;
+        CHECK(IDirect3DRM3_GetDevices(rm3, &darr) == D3DRM_OK && darr && IDirect3DRMDeviceArray_GetSize(darr) == 1, "GetDevices == 1 while device live");
+        if (darr) IDirect3DRMDeviceArray_Release(darr);
+        g_destroy_called = 0; g_destroy_ctx = NULL;
+        CHECK(IDirect3DRMDevice3_AddDestroyCallback(dev, on_destroy, (void *)0xCAFE) == D3DRM_OK, "Device AddDestroyCallback");
+        CHECK(IDirect3DRMDevice3_Release(dev) == 0, "Device final Release returns 0");
+        CHECK(g_destroy_called == 1 && g_destroy_ctx == (void *)0xCAFE, "Device DestroyCallback fired on caller Release");
+        darr = NULL;
+        CHECK(IDirect3DRM3_GetDevices(rm3, &darr) == D3DRM_OK && darr && IDirect3DRMDeviceArray_GetSize(darr) == 0, "GetDevices == 0 immediately after Device Release");
+        if (darr) IDirect3DRMDeviceArray_Release(darr);
+    }
     IDirect3DRMMesh_Release(mesh);
     IDirect3DRMMeshBuilder3_Release(mb);
     IDirect3DRMMaterial2_Release(mat);

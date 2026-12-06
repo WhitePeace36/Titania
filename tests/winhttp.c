@@ -1582,6 +1582,22 @@ static void test_topic_432_winhttp_proxy_and_tls13(void)
         CHECK(pWritePS(s, TRUE, &dps) == ERROR_SUCCESS, "restore default direct settings");
     }
 
+    /* M2 regression: WinHttpFreeProxyResult / Ex safely handle invalid/overflowing pEntries */
+    {
+        WINHTTP_PROXY_RESULT bad_pr;
+        bad_pr.cEntries = 0x40000001u;
+        bad_pr.pEntries = (WINHTTP_PROXY_RESULT_ENTRY *)(ULONG_PTR)0x1000;
+        WinHttpFreeProxyResult(&bad_pr);
+        CHECK(bad_pr.cEntries == 0 && bad_pr.pEntries == NULL, "WinHttpFreeProxyResult probes pEntries safely");
+
+        WINHTTP_PROXY_RESULT_EX bad_prex;
+        memset(&bad_prex, 0, sizeof bad_prex);
+        bad_prex.cEntries = 0x40000001u;
+        bad_prex.pEntries = (WINHTTP_PROXY_RESULT_ENTRY *)(ULONG_PTR)0x1000;
+        pFreeResEx(&bad_prex);
+        CHECK(bad_prex.cEntries == 0 && bad_prex.pEntries == NULL, "WinHttpFreeProxyResultEx probes pEntries safely");
+    }
+
     CloseHandle(g_proxy_ev); g_proxy_ev = NULL;
     WinHttpCloseHandle(res);
     WinHttpCloseHandle(s2);

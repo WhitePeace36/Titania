@@ -683,8 +683,15 @@ static WINAPI void tt_WinHttpFreeProxyResult(PROXY_RESULT *result)
     typedef void *(WINAPI *local_free_t)(void *);
     local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");   /* wdup's allocator */
     if (!lf) return;
-    for (DWORD i = 0; result->pEntries && i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
-    lf(result->pEntries);
+    if (result->pEntries) {
+        size_t bytes = 0;
+        if (result->cEntries &&
+            !__builtin_mul_overflow((size_t)result->cEntries, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
+            tt_mem_readable(result->pEntries, bytes)) {
+            for (DWORD i = 0; i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
+        }
+        lf(result->pEntries);
+    }
     result->cEntries = 0; result->pEntries = nullptr;
 }
 static WINAPI void tt_WinHttpFreeProxyResultEx(PROXY_RESULT_EX *result)
@@ -693,8 +700,15 @@ static WINAPI void tt_WinHttpFreeProxyResultEx(PROXY_RESULT_EX *result)
     typedef void *(WINAPI *local_free_t)(void *);
     local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
     if (!lf) return;
-    for (DWORD i = 0; result->pEntries && i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
-    lf(result->pEntries);
+    if (result->pEntries) {
+        size_t bytes = 0;
+        if (result->cEntries &&
+            !__builtin_mul_overflow((size_t)result->cEntries, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
+            tt_mem_readable(result->pEntries, bytes)) {
+            for (DWORD i = 0; i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
+        }
+        lf(result->pEntries);
+    }
     result->cEntries = 0;
     result->pEntries = nullptr;
     result->hProxyDetectionHandle = nullptr;

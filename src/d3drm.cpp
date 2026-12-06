@@ -1064,7 +1064,6 @@ public:
         }
         Group g;
         g.verts.resize(vc);
-        memset(g.verts.data(), 0, vc * sizeof(D3DRMVERTEX_));
         g.face_data = std::move(fd);
         g.fcount = fc;
         g.vpf = vpf;
@@ -1420,7 +1419,7 @@ public:
             if (v) {
                 if (*vc < verts_.size()) { *vc = (DWORD)verts_.size(); return D3DRMERR_BADVALUE_; }
                 if (!verts_.empty()) {
-                    if (!tt_mem_writable(v, verts_.size() * sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    if (!probe_array_w(v, verts_.size(), sizeof(D3DVECTOR_))) return E_INVALIDARG;
                     memcpy(v, verts_.data(), verts_.size() * sizeof(D3DVECTOR_));
                 }
             }
@@ -1431,7 +1430,7 @@ public:
             if (n) {
                 if (*nc < norms_.size()) { *nc = (DWORD)norms_.size(); return D3DRMERR_BADVALUE_; }
                 if (!norms_.empty()) {
-                    if (!tt_mem_writable(n, norms_.size() * sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    if (!probe_array_w(n, norms_.size(), sizeof(D3DVECTOR_))) return E_INVALIDARG;
                     memcpy(n, norms_.data(), norms_.size() * sizeof(D3DVECTOR_));
                 }
             }
@@ -1442,7 +1441,7 @@ public:
             if (fd) {
                 if (*fdsz < face_data_.size()) { *fdsz = (DWORD)face_data_.size(); return D3DRMERR_BADVALUE_; }
                 if (!face_data_.empty()) {
-                    if (!tt_mem_writable(fd, face_data_.size() * sizeof(DWORD))) return E_INVALIDARG;
+                    if (!probe_array_w(fd, face_data_.size(), sizeof(DWORD))) return E_INVALIDARG;
                     memcpy(fd, face_data_.data(), face_data_.size() * sizeof(DWORD));
                 }
             }
@@ -2511,7 +2510,11 @@ public:
         {
             if (!ov || !tt_mem_readable(ov, sizeof *ov) || ov->dwSize != sizeof *ov) return E_INVALIDARG;
             D3DRMMATERIALOVERRIDE_ copy = *ov;
-            if (copy.lpD3DRMTex) copy.lpD3DRMTex->AddRef();
+            if (copy.dwFlags & 0x40u /* D3DRMMATERIALOVERRIDE_TEXTURE */) {
+                if (copy.lpD3DRMTex) copy.lpD3DRMTex->AddRef();
+            } else {
+                copy.lpD3DRMTex = nullptr;
+            }
             tt::IUnknown *old_tex = nullptr;
             {
                 tt::ScopedLock l(f->st_.mu);
@@ -2608,6 +2611,7 @@ struct ID3DRMWinDevice : ID3DRMObject {
 };
 
 class D3DRMViewport;
+class Direct3DRM;
 
 class D3DRMDevice final {
 public:
@@ -2617,12 +2621,14 @@ public:
     D3DRMRENDERQUALITY quality_ = D3DRMRENDER_GOURAUD_;
     DWORD tex_quality_ = 0, render_mode_ = 0;
     std::vector<D3DRMViewport *> viewports_; /* weak pointers guarded by g_d3drm_lock */
+    Direct3DRM *owner_ = nullptr;            /* weak pointer guarded by g_d3drm_lock */
 
     static D3DRMDevice *from_unknown_locked(tt::IUnknown *u);
     static void track_device(D3DRMDevice *d);
     static void untrack_device(D3DRMDevice *d);
     HRESULT get_viewports_impl(ID3DRMArray **out);
     void detach_viewports_locked();
+    void detach_owner_locked();
 
     struct I3 final : ID3DRMDevice3 {
         D3DRMDevice *d;
@@ -2688,6 +2694,7 @@ public:
                 tt::ScopedLock l(g_d3drm_lock);
                 untrack_device(this);
                 detach_viewports_locked();
+                detach_owner_locked();
             }
             st_.fire_destroy_cbs(&i3);
             delete this;
@@ -3414,14 +3421,27 @@ public:
     DWORD options_ = 1 /* D3DRMOPTIONS_LEFTHANDED */;
     DWORD next_client_id_ = 1;
     std::vector<std::pair<GUID, DWORD>> clients_;
-    std::vector<D3DRMDevice *> devices_;
+    std::vector<D3DRMDevice *> devices_; /* weak pointers guarded by g_d3drm_lock */
 
     Direct3DRM() { i1.r = this; i2.r = this; i3.r = this; g_dll_objects.fetch_add(1, std::memory_order_relaxed); }
     ~Direct3DRM()
     {
-        for (auto *d : devices_) d->release();
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            for (auto *d : devices_) {
+                if (d->owner_ == this) d->owner_ = nullptr;
+            }
+            devices_.clear();
+        }
         pthread_mutex_destroy(&mu_);
         g_dll_objects.fetch_sub(1, std::memory_order_relaxed);
+    }
+    void attach_device(D3DRMDevice *d)
+    {
+        tt::ScopedLock l(g_d3drm_lock);
+        if (d->owner_) d->detach_owner_locked();
+        d->owner_ = this;
+        devices_.push_back(d);
     }
     ULONG addref() { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG release()
@@ -3619,7 +3639,7 @@ public:
         auto *d = new D3DRMDevice();
         HRESULT hr = d->i3.Init(w, h);
         if (hr != D3DRM_OK_) { d->release(); return hr; }
-        { tt::ScopedLock l(mu_); d->addref(); devices_.push_back(d); }
+        attach_device(d);
         *out = &d->i3;
         return D3DRM_OK_;
     }
@@ -3688,7 +3708,12 @@ public:
     {
         if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
         std::vector<tt::IUnknown *> items;
-        { tt::ScopedLock l(mu_); for (auto *d : devices_) { d->addref(); items.push_back(&d->i3); } }
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            for (auto *d : devices_) {
+                if (d->st_.try_addref()) items.push_back(&d->i3);
+            }
+        }
         *out = new D3DRMArray(IID_IDirect3DRMDeviceArray_, std::move(items));
         return D3DRM_OK_;
     }
@@ -3735,7 +3760,7 @@ public:
             auto *d = new D3DRMDevice();
             HRESULT hr = d->i3.InitFromSurface(g, dd, s);
             if (hr != D3DRM_OK_) { d->release(); return hr; }
-            { tt::ScopedLock l(r->mu_); d->addref(); r->devices_.push_back(d); }
+            r->attach_device(d);
             *out = &d->i3; return D3DRM_OK_;
         }
         HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *d3d, tt::IUnknown *dev, void **out) override
@@ -3745,7 +3770,7 @@ public:
             auto *d = new D3DRMDevice();
             HRESULT hr = d->i3.InitFromD3D(d3d, dev);
             if (hr != D3DRM_OK_) { d->release(); return hr; }
-            { tt::ScopedLock l(r->mu_); d->addref(); r->devices_.push_back(d); }
+            r->attach_device(d);
             *out = &d->i3; return D3DRM_OK_;
         }
         HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *clip, GUID *g, int w, int h, void **out) override
@@ -3755,7 +3780,7 @@ public:
             auto *d = new D3DRMDevice();
             HRESULT hr = d->i3.InitFromClipper(clip, g, w, h);
             if (hr != D3DRM_OK_) { d->release(); return hr; }
-            { tt::ScopedLock l(r->mu_); d->addref(); r->devices_.push_back(d); }
+            r->attach_device(d);
             *out = &d->i3; return D3DRM_OK_;
         }
         HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *s, void **out) override { return r->create_texture_from_surface(s, out, false); }
@@ -3862,6 +3887,16 @@ public:
         HRESULT WINAPI GetOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; tt::ScopedLock l(r->mu_); *fl = r->options_; return D3DRM_OK_; }
     } i3;
 };
+
+void D3DRMDevice::detach_owner_locked()
+{
+    /* Caller holds g_d3drm_lock. */
+    if (owner_) {
+        auto &v = owner_->devices_;
+        v.erase(std::remove(v.begin(), v.end(), this), v.end());
+        owner_ = nullptr;
+    }
+}
 
 struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
