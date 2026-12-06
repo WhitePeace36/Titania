@@ -1193,6 +1193,222 @@ static void test_threadpool_io_lows(void)
     CloseHandle(tp_sem);
 }
 
+/* ---- Topic 371: IOCP/Overlapped/Object parity & perf regressions (H2, M3, A12, A15, A24, B9, B16, C12) ---- */
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } T371_USTR;
+typedef struct { ULONG Length; HANDLE RootDirectory; T371_USTR *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; } T371_OA;
+typedef struct { HANDLE ev_ready; HANDLE pipe_wr; } T371_OV_CTX;
+static DWORD WINAPI t371_ov_writer(void *arg)
+{
+    T371_OV_CTX *c = (T371_OV_CTX *)arg;
+    WaitForSingleObject(c->ev_ready, 5000);
+    Sleep(35);
+    DWORD w = 0;
+    WriteFile(c->pipe_wr, "wake", 4, &w, NULL);
+    return 0;
+}
+typedef struct { NTSTATUS (WINAPI *wait_alert)(const void *, const LARGE_INTEGER *); HANDLE ready; NTSTATUS st; } T371_ALERT_CTX;
+static DWORD WINAPI t371_alert_waiter(void *arg)
+{
+    T371_ALERT_CTX *c = (T371_ALERT_CTX *)arg;
+    SetEvent(c->ready);
+    LARGE_INTEGER to; to.QuadPart = -50000000LL; /* 5 s */
+    c->st = c->wait_alert(NULL, &to);
+    return 0;
+}
+typedef struct { NTSTATUS (WINAPI *rel_keyed)(HANDLE, const void *, BOOLEAN, const LARGE_INTEGER *); HANDLE ke; const void *key; NTSTATUS st; } T371_KEYED_CTX;
+static DWORD WINAPI t371_keyed_releaser(void *arg)
+{
+    T371_KEYED_CTX *c = (T371_KEYED_CTX *)arg;
+    Sleep(20);
+    LARGE_INTEGER to; to.QuadPart = -50000000LL;
+    c->st = c->rel_keyed(c->ke, c->key, FALSE, &to);
+    return 0;
+}
+static void test_iocp_parity_371(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *pNtCreateIocp)(HANDLE *, DWORD, void *, ULONG) = (void *)GetProcAddress(nt, "NtCreateIoCompletion");
+    NTSTATUS (WINAPI *pNtSetIocp)(HANDLE, ULONG_PTR, void *, LONG, ULONG_PTR) = (void *)GetProcAddress(nt, "NtSetIoCompletion");
+    NTSTATUS (WINAPI *pNtRemIocp)(HANDLE, ULONG_PTR *, void **, IO_STATUS_BLOCK *, LARGE_INTEGER *) = (void *)GetProcAddress(nt, "NtRemoveIoCompletion");
+    NTSTATUS (WINAPI *pNtRemIocpEx)(HANDLE, void *, ULONG, ULONG *, LARGE_INTEGER *, BOOLEAN) = (void *)GetProcAddress(nt, "NtRemoveIoCompletionEx");
+    NTSTATUS (WINAPI *pNtCancelIo)(HANDLE, IO_STATUS_BLOCK *) = (void *)GetProcAddress(nt, "NtCancelIoFile");
+    NTSTATUS (WINAPI *pNtCancelIoEx)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *) = (void *)GetProcAddress(nt, "NtCancelIoFileEx");
+    NTSTATUS (WINAPI *pNtCancelSync)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *) = (void *)GetProcAddress(nt, "NtCancelSynchronousIoFile");
+    NTSTATUS (WINAPI *pNtCreateEvent)(HANDLE *, DWORD, T371_OA *, int, BOOLEAN) = (void *)GetProcAddress(nt, "NtCreateEvent");
+    NTSTATUS (WINAPI *pNtSetEvent)(HANDLE, LONG *) = (void *)GetProcAddress(nt, "NtSetEvent");
+    NTSTATUS (WINAPI *pNtQueryEvent)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryEvent");
+    NTSTATUS (WINAPI *pNtCreateMutant)(HANDLE *, DWORD, T371_OA *, BOOLEAN) = (void *)GetProcAddress(nt, "NtCreateMutant");
+    NTSTATUS (WINAPI *pNtReleaseMutant)(HANDLE, LONG *) = (void *)GetProcAddress(nt, "NtReleaseMutant");
+    NTSTATUS (WINAPI *pNtCreateSem)(HANDLE *, DWORD, T371_OA *, LONG, LONG) = (void *)GetProcAddress(nt, "NtCreateSemaphore");
+    NTSTATUS (WINAPI *pNtReleaseSem)(HANDLE, LONG, LONG *) = (void *)GetProcAddress(nt, "NtReleaseSemaphore");
+    NTSTATUS (WINAPI *pNtCreateTimer)(HANDLE *, DWORD, T371_OA *, int) = (void *)GetProcAddress(nt, "NtCreateTimer");
+    NTSTATUS (WINAPI *pNtCancelTimer)(HANDLE, BOOLEAN *) = (void *)GetProcAddress(nt, "NtCancelTimer");
+    NTSTATUS (WINAPI *pNtCreateKeyed)(HANDLE *, DWORD, T371_OA *, ULONG) = (void *)GetProcAddress(nt, "NtCreateKeyedEvent");
+    NTSTATUS (WINAPI *pNtWaitKeyed)(HANDLE, const void *, BOOLEAN, const LARGE_INTEGER *) = (void *)GetProcAddress(nt, "NtWaitForKeyedEvent");
+    NTSTATUS (WINAPI *pNtRelKeyed)(HANDLE, const void *, BOOLEAN, const LARGE_INTEGER *) = (void *)GetProcAddress(nt, "NtReleaseKeyedEvent");
+    NTSTATUS (WINAPI *pNtAlertTid)(HANDLE) = (void *)GetProcAddress(nt, "NtAlertThreadByThreadId");
+    NTSTATUS (WINAPI *pNtWaitAlert)(const void *, const LARGE_INTEGER *) = (void *)GetProcAddress(nt, "NtWaitForAlertByThreadId");
+    CHECK(pNtCreateIocp && pNtSetIocp && pNtRemIocp && pNtRemIocpEx && pNtCancelIo && pNtCancelIoEx && pNtCancelSync);
+    CHECK(pNtCreateEvent && pNtSetEvent && pNtQueryEvent && pNtCreateMutant && pNtReleaseMutant && pNtCreateSem && pNtReleaseSem && pNtCreateTimer && pNtCancelTimer);
+    CHECK(pNtCreateKeyed && pNtWaitKeyed && pNtRelKeyed && pNtAlertTid && pNtWaitAlert);
+    if (!pNtCreateIocp || !pNtSetIocp || !pNtRemIocp || !pNtRemIocpEx || !pNtCancelIo || !pNtCancelIoEx || !pNtCancelSync) return;
+
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+    void *bad = (void *)(ULONG_PTR)0x12340000;
+    CHECK(ro && guard);
+    if (!ro || !guard) return;
+    DWORD oldp = 0;
+
+    /* A15: NtCreateIoCompletion zero-syscall probes & OA validation */
+    CHECK(pNtCreateIocp(NULL, 0x1F0003, NULL, 0) == (NTSTATUS)0xC0000005);
+    CHECK(pNtCreateIocp((HANDLE *)ro, 0x1F0003, NULL, 0) == (NTSTATUS)0xC0000005);
+    CHECK(pNtCreateIocp((HANDLE *)guard, 0x1F0003, NULL, 0) == (NTSTATUS)0x80000001);
+    VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+    HANDLE h = NULL;
+    CHECK(pNtCreateIocp(&h, 0x1F0003, bad, 0) == (NTSTATUS)0xC0000005);
+    T371_OA bad_len = { 4, NULL, NULL, 0, NULL, NULL };
+    CHECK(pNtCreateIocp(&h, 0x1F0003, &bad_len, 0) == (NTSTATUS)0xC000000D);
+    T371_OA bad_us = { sizeof(T371_OA), NULL, (T371_USTR *)bad, 0, NULL, NULL };
+    CHECK(pNtCreateIocp(&h, 0x1F0003, &bad_us, 0) == (NTSTATUS)0xC0000005);
+    /* B9: OBJ_INHERIT + IO_COMPLETION_MODIFY_STATE access enforcement */
+    T371_OA oa_inh = { sizeof(T371_OA), NULL, NULL, 0x2 /* OBJ_INHERIT */, NULL, NULL };
+    CHECK(pNtCreateIocp(&h, 0x1F0003, &oa_inh, 0) == 0 && h != NULL);
+    DWORD hflags = 0;
+    CHECK(GetHandleInformation(h, &hflags) && (hflags & HANDLE_FLAG_INHERIT));
+    CloseHandle(h);
+    HANDLE h_qonly = NULL, h_zero = NULL;
+    CHECK(pNtCreateIocp(&h_qonly, 0x1 /* IO_COMPLETION_QUERY_STATE */, NULL, 0) == 0 && h_qonly);
+    CHECK(pNtCreateIocp(&h_zero, 0, NULL, 0) == 0 && h_zero);
+    ULONG_PTR k = 0; void *ctx = NULL; IO_STATUS_BLOCK iosb; LARGE_INTEGER zt = { 0 };
+    BYTE fioci[64]; ULONG written = 0; DWORD bytes = 0; OVERLAPPED *pov = NULL;
+    CHECK(pNtSetIocp(h_qonly, 1, NULL, 0, 0) == (NTSTATUS)0xC0000022);
+    CHECK(pNtRemIocp(h_qonly, &k, &ctx, &iosb, &zt) == (NTSTATUS)0xC0000022);
+    CHECK(pNtRemIocpEx(h_qonly, fioci, 1, &written, &zt, FALSE) == (NTSTATUS)0xC0000022);
+    CHECK(!PostQueuedCompletionStatus(h_qonly, 0, 1, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(!GetQueuedCompletionStatus(h_qonly, &bytes, &k, &pov, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(pNtSetIocp(h_zero, 1, NULL, 0, 0) == (NTSTATUS)0xC0000022);
+    CHECK(pNtRemIocp(h_zero, &k, &ctx, &iosb, &zt) == (NTSTATUS)0xC0000022);
+    CloseHandle(h_qonly); CloseHandle(h_zero);
+
+    /* A24: zero-syscall RO/PAGE_GUARD probing on NtCancel* */
+    HANDLE dummy_f = CreateFileA(tp_name("iocp_a24"), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(dummy_f != INVALID_HANDLE_VALUE);
+    CHECK(pNtCancelIo(dummy_f, (IO_STATUS_BLOCK *)ro) == (NTSTATUS)0xC0000005);
+    CHECK(pNtCancelIo(dummy_f, (IO_STATUS_BLOCK *)guard) == (NTSTATUS)0x80000001);
+    VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+    CHECK(pNtCancelIoEx(dummy_f, NULL, (IO_STATUS_BLOCK *)ro) == (NTSTATUS)0xC0000005);
+    CHECK(pNtCancelIoEx(dummy_f, NULL, (IO_STATUS_BLOCK *)guard) == (NTSTATUS)0x80000001);
+    VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+    CHECK(pNtCancelSync(GetCurrentThread(), NULL, (IO_STATUS_BLOCK *)ro) == (NTSTATUS)0xC0000005);
+    CHECK(pNtCancelSync(GetCurrentThread(), NULL, (IO_STATUS_BLOCK *)guard) == (NTSTATUS)0x80000001);
+    VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+    CloseHandle(dummy_f);
+
+    /* H2: GetOverlappedResultEx fast path, timeout, and gated FUTEX_WAKE wakeup */
+    {
+        HANDLE srv, cli; tp_pipe(&srv, &cli);
+        char rb[16] = { 0 }; DWORD got = 0; OVERLAPPED ov = { 0 };
+        CHECK(!ReadFile(srv, rb, 4, NULL, &ov) && GetLastError() == ERROR_IO_PENDING);
+        SetLastError(0);
+        CHECK(!GetOverlappedResultEx(srv, &ov, &got, 0, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE);
+        SetLastError(0);
+        CHECK(!GetOverlappedResultEx(srv, &ov, &got, 25, FALSE) && GetLastError() == WAIT_TIMEOUT);
+        T371_OV_CTX octx = { CreateEventA(NULL, TRUE, FALSE, NULL), cli };
+        HANDLE wt = CreateThread(NULL, 0, t371_ov_writer, &octx, 0, NULL);
+        SetEvent(octx.ev_ready);
+        CHECK(GetOverlappedResultEx(srv, &ov, &got, 5000, FALSE) && got == 4 && !memcmp(rb, "wake", 4));
+        /* Already-completed fast path (0 XMM spills) */
+        got = 0;
+        CHECK(GetOverlappedResultEx(srv, &ov, &got, 0, FALSE) && got == 4);
+        WaitForSingleObject(wt, 5000); CloseHandle(wt); CloseHandle(octx.ev_ready);
+        CloseHandle(cli); CloseHandle(srv);
+    }
+
+    /* M3: NtAlertThreadByThreadId / NtWaitForAlertByThreadId (3-state alert_word) */
+    if (pNtAlertTid && pNtWaitAlert) {
+        HANDLE self_tid = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+        CHECK(pNtWaitAlert(NULL, &zt) == (NTSTATUS)0x102 /* STATUS_TIMEOUT */);
+        CHECK(pNtAlertTid(self_tid) == 0);
+        CHECK(pNtWaitAlert(NULL, &zt) == (NTSTATUS)0x101 /* STATUS_ALERTED */);
+        CHECK(pNtWaitAlert(NULL, &zt) == (NTSTATUS)0x102);   /* consumed once */
+        LARGE_INTEGER short_to; short_to.QuadPart = -150000LL; /* 15 ms */
+        CHECK(pNtWaitAlert(NULL, &short_to) == (NTSTATUS)0x102);
+        T371_ALERT_CTX ac = { pNtWaitAlert, CreateEventA(NULL, TRUE, FALSE, NULL), -1 };
+        HANDLE at = CreateThread(NULL, 0, t371_alert_waiter, &ac, 0, NULL);
+        WaitForSingleObject(ac.ready, 5000);
+        Sleep(25);
+        CHECK(pNtAlertTid((HANDLE)(ULONG_PTR)GetThreadId(at)) == 0);
+        CHECK(WaitForSingleObject(at, 5000) == WAIT_OBJECT_0 && ac.st == (NTSTATUS)0x101);
+        CloseHandle(at); CloseHandle(ac.ready);
+    }
+
+    /* M3 + B16: Sharded keyed events (multi-key wake-outside-lock + 0-timeout + atomic access) */
+    if (pNtCreateKeyed && pNtWaitKeyed && pNtRelKeyed) {
+        HANDLE ke = NULL;
+        CHECK(pNtCreateKeyed(&ke, 0xF0003, NULL, 0) == 0 && ke);
+        CHECK(pNtWaitKeyed(ke, (void *)0x100, FALSE, &zt) == (NTSTATUS)0x102);
+        T371_KEYED_CTX kc[4]; HANDLE kt[4];
+        for (int i = 0; i < 4; i++) {
+            kc[i].rel_keyed = pNtRelKeyed; kc[i].ke = ke; kc[i].key = (void *)(ULONG_PTR)(0x200 + i * 16); kc[i].st = -1;
+            kt[i] = CreateThread(NULL, 0, t371_keyed_releaser, &kc[i], 0, NULL);
+        }
+        LARGE_INTEGER to5; to5.QuadPart = -50000000LL;
+        for (int i = 3; i >= 0; i--)
+            CHECK(pNtWaitKeyed(ke, (void *)(ULONG_PTR)(0x200 + i * 16), FALSE, &to5) == 0);
+        for (int i = 0; i < 4; i++) {
+            CHECK(WaitForSingleObject(kt[i], 5000) == WAIT_OBJECT_0 && kc[i].st == 0);
+            CloseHandle(kt[i]);
+        }
+        CloseHandle(ke);
+    }
+
+    /* A12 + C12: ntdll_obj.cpp zero-syscall probes & pseudo-handle RootDirectory */
+    if (pNtCreateEvent && pNtSetEvent && pNtQueryEvent && pNtCreateMutant && pNtReleaseMutant && pNtCreateSem && pNtReleaseSem && pNtCreateTimer && pNtCancelTimer) {
+        CHECK(pNtCreateEvent((HANDLE *)ro, EVENT_ALL_ACCESS, NULL, 0, FALSE) == (NTSTATUS)0xC0000005);
+        CHECK(pNtCreateEvent((HANDLE *)guard, EVENT_ALL_ACCESS, NULL, 0, FALSE) == (NTSTATUS)0x80000001);
+        VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+        HANDLE ev = NULL;
+        CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, (T371_OA *)bad, 0, FALSE) == (NTSTATUS)0xC0000005);
+        T371_OA bad_sd = { sizeof(T371_OA), NULL, NULL, 0, bad, NULL };
+        CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, &bad_sd, 0, FALSE) == (NTSTATUS)0xC0000005);
+        WCHAR nm[] = L"ev_pseudo"; T371_USTR u = { sizeof nm - 2, sizeof nm, nm };
+        const LONG_PTR pseudos[] = { -1, -2, -4, -5, -6 };
+        for (size_t i = 0; i < sizeof pseudos / sizeof pseudos[0]; i++) {
+            T371_OA poa = { sizeof(T371_OA), (HANDLE)pseudos[i], &u, 0, NULL, NULL };
+            CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, &poa, 0, FALSE) == (NTSTATUS)0xC0000024);
+        }
+        CHECK(pNtCreateEvent(&ev, EVENT_ALL_ACCESS, NULL, 0, FALSE) == 0 && ev);
+        /* Bad prev pointer must fail BEFORE mutating event state */
+        CHECK(pNtSetEvent(ev, (LONG *)ro) == (NTSTATUS)0xC0000005);
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+        CHECK(pNtQueryEvent(ev, 0, ro, 8, NULL) == (NTSTATUS)0xC0000005);
+        LONG qbuf[2] = { 0 };
+        CHECK(pNtQueryEvent(ev, 0, qbuf, 8, (ULONG *)ro) == (NTSTATUS)0xC0000005);
+        CloseHandle(ev);
+
+        HANDLE mx = NULL;
+        CHECK(pNtCreateMutant(&mx, MUTANT_ALL_ACCESS, NULL, TRUE) == 0 && mx);
+        CHECK(pNtReleaseMutant(mx, (LONG *)ro) == (NTSTATUS)0xC0000005);
+        CHECK(pNtReleaseMutant(mx, NULL) == 0);   /* still owned -> succeeds */
+        CloseHandle(mx);
+
+        HANDLE sm = NULL;
+        CHECK(pNtCreateSem(&sm, SEMAPHORE_ALL_ACCESS, NULL, 0, 2) == 0 && sm);
+        CHECK(pNtReleaseSem(sm, 1, (LONG *)ro) == (NTSTATUS)0xC0000005);
+        CHECK(WaitForSingleObject(sm, 0) == WAIT_TIMEOUT);   /* not mutated */
+        CloseHandle(sm);
+
+        HANDLE tm = NULL;
+        CHECK(pNtCreateTimer(&tm, TIMER_ALL_ACCESS, NULL, 0) == 0 && tm);
+        CHECK(pNtCancelTimer(tm, (BOOLEAN *)ro) == (NTSTATUS)0xC0000005);
+        CloseHandle(tm);
+    }
+
+    VirtualFree(ro, 0, MEM_RELEASE);
+    VirtualFree(guard, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tpio")) { test_threadpool_io(); test_threadpool_io_lows(); if (!fails) printf("IOCP TPIO OK\n"); return fails != 0; }
@@ -1373,6 +1589,7 @@ int main(int argc, char **argv)
     test_unbuffered();
     test_async_files();
     test_tmpfs_files();
+    test_iocp_parity_371();
     if (!fails) printf("IOCP OK\n");
     return fails;
 }

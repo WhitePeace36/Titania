@@ -3011,6 +3011,53 @@ int main(int argc, char **argv) {
         off.QuadPart = 11;
         st = nt_read(nf, NULL, NULL, NULL, &io, rb, 4, &off, NULL);
         if (st != (LONG)0xC0000011 /* STATUS_END_OF_FILE */ || io.Information) { printf("NtReadFile at EOF %#lx\n", st); ok2 = 0; }
+        /* Topic 371 A6/C4/A14/C10: zero-syscall probes & pseudo-handle TYPE_MISMATCH on NtReadFile/NtWriteFile/NtLockFile/NtUnlockFile */
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+        void *bad = (void *)(ULONG_PTR)0x12340000;
+        DWORD oldp = 0;
+        if (!ro || !guard) { printf("VirtualAlloc failed\n"); ok2 = 0; }
+        else {
+            if (nt_read(nf, NULL, NULL, NULL, NULL, rb, 4, NULL, NULL) != (LONG)0xC0000005) { printf("NtReadFile NULL io\n"); ok2 = 0; }
+            if (nt_read(nf, NULL, NULL, NULL, (IOSB *)ro, rb, 4, NULL, NULL) != (LONG)0xC0000005) { printf("NtReadFile RO io\n"); ok2 = 0; }
+            if (nt_read(nf, NULL, NULL, NULL, (IOSB *)guard, rb, 4, NULL, NULL) != (LONG)0x80000001) { printf("NtReadFile guard io\n"); ok2 = 0; }
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            if (nt_read(nf, NULL, NULL, NULL, &io, ro, 4, &off, NULL) != (LONG)0xC0000005) { printf("NtReadFile RO buf at EOF\n"); ok2 = 0; }
+            if (nt_read(nf, NULL, NULL, NULL, &io, rb, 4, (LARGE_INTEGER *)bad, NULL) != (LONG)0xC0000005) { printf("NtReadFile bad off\n"); ok2 = 0; }
+            if (nt_read(nf, NULL, NULL, NULL, &io, rb, 4, NULL, (ULONG *)bad) != (LONG)0xC0000005) { printf("NtReadFile bad key\n"); ok2 = 0; }
+            if (nt_write(nf, NULL, NULL, NULL, NULL, "x", 1, NULL, NULL) != (LONG)0xC0000005) { printf("NtWriteFile NULL io\n"); ok2 = 0; }
+            if (nt_write(nf, NULL, NULL, NULL, (IOSB *)ro, "x", 1, NULL, NULL) != (LONG)0xC0000005) { printf("NtWriteFile RO io\n"); ok2 = 0; }
+            if (nt_write(nf, NULL, NULL, NULL, &io, bad, 4, NULL, NULL) != (LONG)0xC0000005) { printf("NtWriteFile bad buf\n"); ok2 = 0; }
+            if (nt_write(nf, NULL, NULL, NULL, &io, NULL, 0, NULL, NULL) != 0) { printf("NtWriteFile 0-len NULL buf\n"); ok2 = 0; }
+            HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            const LONG_PTR pseudos[] = { -1, -2, -4, -5, -6 };
+            for (size_t i = 0; i < sizeof pseudos / sizeof pseudos[0]; i++) {
+                if (nt_read((HANDLE)pseudos[i], NULL, NULL, NULL, &io, rb, 4, NULL, NULL) != (LONG)0xC0000024) { printf("NtReadFile pseudo %lld\n", (long long)pseudos[i]); ok2 = 0; }
+                if (nt_write((HANDLE)pseudos[i], NULL, NULL, NULL, &io, "a", 1, NULL, NULL) != (LONG)0xC0000024) { printf("NtWriteFile pseudo %lld\n", (long long)pseudos[i]); ok2 = 0; }
+                if (nt_read(nf, (HANDLE)pseudos[i], NULL, NULL, &io, rb, 4, NULL, NULL) != (LONG)0xC0000024) { printf("NtReadFile pseudo ev %lld\n", (long long)pseudos[i]); ok2 = 0; }
+            }
+            if (nt_read(ev, NULL, NULL, NULL, &io, rb, 4, NULL, NULL) != (LONG)0xC0000024) { printf("NtReadFile ev handle\n"); ok2 = 0; }
+            if (nt_read(nf, nf, NULL, NULL, &io, rb, 4, NULL, NULL) != (LONG)0xC0000024) { printf("NtReadFile file as ev\n"); ok2 = 0; }
+            if (nt_read((HANDLE)(ULONG_PTR)0xdead0, NULL, NULL, NULL, &io, rb, 4, NULL, NULL) != (LONG)0xC0000008) { printf("NtReadFile invalid handle\n"); ok2 = 0; }
+            nt_lock_fn nlk = (nt_lock_fn)GetProcAddress(ntdll, "NtLockFile");
+            nt_unlock_fn nulk = (nt_unlock_fn)GetProcAddress(ntdll, "NtUnlockFile");
+            if (nlk && nulk) {
+                LARGE_INTEGER loff = { .QuadPart = 0 }, llen = { .QuadPart = 4 };
+                if (nlk(nf, NULL, NULL, NULL, (NT_IOSB *)ro, &loff, &llen, 0, TRUE, TRUE) != (LONG)0xC0000005) { printf("NtLockFile RO io\n"); ok2 = 0; }
+                if (nlk(nf, NULL, NULL, NULL, (NT_IOSB *)guard, &loff, &llen, 0, TRUE, TRUE) != (LONG)0x80000001) { printf("NtLockFile guard io\n"); ok2 = 0; }
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                if (nlk(nf, NULL, NULL, NULL, (NT_IOSB *)&io, (LARGE_INTEGER *)bad, &llen, 0, TRUE, TRUE) != (LONG)0xC0000005) { printf("NtLockFile bad off\n"); ok2 = 0; }
+                if (nulk(nf, (NT_IOSB *)ro, &loff, &llen, 0) != (LONG)0xC0000005) { printf("NtUnlockFile RO io\n"); ok2 = 0; }
+                for (size_t i = 0; i < sizeof pseudos / sizeof pseudos[0]; i++) {
+                    if (nlk((HANDLE)pseudos[i], NULL, NULL, NULL, (NT_IOSB *)&io, &loff, &llen, 0, TRUE, TRUE) != (LONG)0xC0000024) { printf("NtLockFile pseudo %lld\n", (long long)pseudos[i]); ok2 = 0; }
+                    if (nulk((HANDLE)pseudos[i], (NT_IOSB *)&io, &loff, &llen, 0) != (LONG)0xC0000024) { printf("NtUnlockFile pseudo %lld\n", (long long)pseudos[i]); ok2 = 0; }
+                    if (nlk(nf, (HANDLE)pseudos[i], NULL, NULL, (NT_IOSB *)&io, &loff, &llen, 0, TRUE, TRUE) != (LONG)0xC0000024) { printf("NtLockFile pseudo ev %lld\n", (long long)pseudos[i]); ok2 = 0; }
+                }
+            }
+            CloseHandle(ev);
+            VirtualFree(ro, 0, MEM_RELEASE);
+            VirtualFree(guard, 0, MEM_RELEASE);
+        }
         CloseHandle(nf); DeleteFileA("nt_io.txt");
     }
     /* QueryFullProcessImageName matches GetModuleFileName(NULL) */

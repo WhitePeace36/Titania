@@ -1471,10 +1471,40 @@ static void test_dbgui(void)
     CHECK(pConv(&st, &ev) == (NTSTATUS)0xC0000001);
     CHECK(pConv(NULL, &ev) == (NTSTATUS)0xC0000005 && pConv(&st, NULL) == (NTSTATUS)0xC0000005);
 
-    /* DbgUiIssueRemoteBreakin error handling */
+    /* DbgUiIssueRemoteBreakin error handling + Topic 371 C13/A24 pseudo-handles & zero-syscall probes */
     HANDLE dummy_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     CHECK(pBreak(NULL) == (NTSTATUS)0xC0000008);
     CHECK(pBreak(dummy_ev) == (NTSTATUS)0xC0000024);
+    {
+        const LONG_PTR proc_bad_pseudos[] = { -2, -4, -5, -6 };
+        for (size_t i = 0; i < sizeof proc_bad_pseudos / sizeof proc_bad_pseudos[0]; i++) {
+            CHECK(pBreak((HANDLE)proc_bad_pseudos[i]) == (NTSTATUS)0xC0000024);
+            CHECK(pNtAttach((HANDLE)proc_bad_pseudos[i], h1) == (NTSTATUS)0xC0000024);
+            CHECK(pNtRemove((HANDLE)proc_bad_pseudos[i], h1) == (NTSTATUS)0xC0000024);
+        }
+        const LONG_PTR all_pseudos[] = { -1, -2, -4, -5, -6 };
+        for (size_t i = 0; i < sizeof all_pseudos / sizeof all_pseudos[0]; i++) {
+            CHECK(pNtWait((HANDLE)all_pseudos[i], FALSE, &zero, &st) == (NTSTATUS)0xC0000024);
+            CHECK(pNtAttach(GetCurrentProcess(), (HANDLE)all_pseudos[i]) == (NTSTATUS)0xC0000024);
+            CHECK(pNtRemove(GetCurrentProcess(), (HANDLE)all_pseudos[i]) == (NTSTATUS)0xC0000024);
+        }
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+        DWORD oldp = 0;
+        CHECK(ro && guard);
+        if (ro && guard) {
+            CHECK(pNtCreate((HANDLE *)ro, 0x001F000Fu, NULL, 1) == (NTSTATUS)0xC0000005);
+            CHECK(pNtCreate((HANDLE *)guard, 0x001F000Fu, NULL, 1) == (NTSTATUS)0x80000001);
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            CHECK(pNtWait(h1, FALSE, &zero, (T_DBGUI_WAIT_STATE_CHANGE *)ro) == (NTSTATUS)0xC0000005);
+            CHECK(pNtWait(h1, FALSE, &zero, (T_DBGUI_WAIT_STATE_CHANGE *)guard) == (NTSTATUS)0x80000001);
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            CHECK(pNtWait(h1, FALSE, (LARGE_INTEGER *)guard, &st) == (NTSTATUS)0x80000001);
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            VirtualFree(ro, 0, MEM_RELEASE);
+            VirtualFree(guard, 0, MEM_RELEASE);
+        }
+    }
     CloseHandle(dummy_ev);
 
     /* DbgUserBreakPoint & DbgBreakPoint execute real int3; ret with ExceptionAddress == fn and Rip/Eip += 1 resume */

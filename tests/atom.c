@@ -253,6 +253,45 @@ static void test_ntdll(void)
     CHECK(pNtDeleteAtom(a) == 0 && pNtDeleteAtom(a) == ST_INVALID_HANDLE && pNtDeleteAtom(0) == ST_INVALID_HANDLE && pNtDeleteAtom(7) == 0);
     CHECK(pNtAddAtom(n, 0, &a) == ST_NAME_INVALID);
     CHECK(pNtAddAtom(L"#200", 8, &a) == 0 && a == 200);
+
+    /* Topic 371 A22 & A21: zero-syscall probes for NtAddAtom/NtFindAtom/NtQueryInformationAtom & NtQueryWnfStateData */
+    {
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+        void *bad = (void *)(ULONG_PTR)0x12340000;
+        DWORD oldp = 0;
+        CHECK(ro && guard);
+        if (ro && guard) {
+            CHECK(pNtAddAtom(n, bytes, (RTL_ATOM *)ro) == (NTSTATUS)0xC0000005);
+            CHECK(pNtAddAtom(n, bytes, (RTL_ATOM *)guard) == (NTSTATUS)0x80000001);
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            CHECK(pNtAddAtom((const WCHAR *)bad, 8, &a) == (NTSTATUS)0xC0000005);
+            CHECK(pNtFindAtom((const WCHAR *)bad, 8, &a) == (NTSTATUS)0xC0000005);
+            CHECK(pNtFindAtom(n, bytes, (RTL_ATOM *)ro) == (NTSTATUS)0xC0000005);
+            CHECK(pNtAddAtom(L"#201", 8, NULL) == 0);
+            CHECK(pNtFindAtom(L"#201", 8, NULL) == 0);
+            CHECK(pNtQueryInformationAtom(42, 0, ro, sizeof info, &ret) == (NTSTATUS)0xC0000005);
+            CHECK(pNtQueryInformationAtom(42, 0, guard, sizeof info, &ret) == (NTSTATUS)0x80000001);
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            CHECK(pNtQueryInformationAtom(42, 0, &info, sizeof info, (ULONG *)ro) == (NTSTATUS)0xC0000005);
+
+            NTSTATUS (WINAPI *pNtQueryWnf)(const ULONGLONG *, const void *, const void *, ULONG *, void *, ULONG *) =
+                (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryWnfStateData");
+            if (pNtQueryWnf) {
+                ULONGLONG wnf_other = 0x1122334455667788ULL;
+                ULONG stamp = 0, sz = 4;
+                BYTE wbuf[8] = { 0 };
+                CHECK(pNtQueryWnf((const ULONGLONG *)bad, NULL, NULL, &stamp, wbuf, &sz) == (NTSTATUS)0xC0000005);
+                CHECK(pNtQueryWnf(&wnf_other, NULL, NULL, (ULONG *)ro, wbuf, &sz) == (NTSTATUS)0xC0000005);
+                CHECK(pNtQueryWnf(&wnf_other, NULL, NULL, &stamp, wbuf, (ULONG *)ro) == (NTSTATUS)0xC0000005);
+                CHECK(pNtQueryWnf(&wnf_other, NULL, NULL, &stamp, ro, &sz) == (NTSTATUS)0xC0000005);
+                CHECK(pNtQueryWnf(&wnf_other, NULL, NULL, &stamp, guard, &sz) == (NTSTATUS)0x80000001);
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            }
+            VirtualFree(ro, 0, MEM_RELEASE);
+            VirtualFree(guard, 0, MEM_RELEASE);
+        }
+    }
 }
 
 /* ---- RegisterWindowMessage / RegisterClipboardFormat: the user atom table ---- */
