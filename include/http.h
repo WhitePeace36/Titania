@@ -53,7 +53,8 @@ struct tt_http_req {
 
     /* transfer state, under mu */
     pthread_mutex_t mu; pthread_cond_t cv;
-    pthread_t th; bool started = false, joined = false;
+    bool started = false, joined = false;
+    unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
     bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
     tt_http_err err = TT_HTTP_OK; std::string errtext;
     long status = 0; std::string status_text, version = "HTTP/1.1", raw;   /* raw: final response's header block, CRLF lines */
@@ -126,7 +127,7 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
 struct tt_http_worker {
     pthread_mutex_t mu; pthread_cond_t cv;
     std::deque<std::function<void()>> q;
-    bool quit = false, running = false, active = false, exited = false;
+    bool quit = false, running = false, active = false;
     std::function<void()> on_exit;   /* runs on the worker after the last job (frees the owner) */
     tt_http_worker();
     ~tt_http_worker();

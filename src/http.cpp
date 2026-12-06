@@ -9,7 +9,8 @@
  * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
  */
 #include "http.h"
-int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max);   /* src/crypt32.cpp */
+unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
+unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
 #include <dlfcn.h>
 #include <poll.h>
@@ -19,6 +20,7 @@ int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max);   /
 #include <time.h>
 #include <algorithm>
 #include <atomic>
+#include <unordered_set>
 
 namespace {
 
@@ -73,11 +75,10 @@ bool cu_ready(void) { pthread_once(&cu_once, cu_load); return cu.ok; }
 struct {
     void (*ctx_set_verify)(void *, int, int (*)(int, void *));  /* SSL_CTX_set_verify */
     int (*get_error)(void *); void (*set_error)(void *, int);   /* X509_STORE_CTX_get_error/set_error */
+    void *(*get_current_cert)(const void *);                    /* X509_STORE_CTX_get_current_cert */
     void *(*get_cert_store)(void *); void *(*d2i_x509)(void *, const unsigned char **, long);   /* SSL_CTX_get_cert_store, d2i_X509 */
     int (*store_add_cert)(void *, void *); void (*x509_free)(void *);                          /* X509_STORE_add_cert, X509_free */
     int (*check_purpose)(void *, int, int);                                                    /* X509_check_purpose */
-    void *roots[8];
-    int nroots;
     bool ok;
     /* the peer of a connection (tt_http_tls): SSL_get1_peer_certificate, SSL_get_peer_cert_chain, OPENSSL_sk_num/_value,
      * i2d_X509, SSL_version, SSL_get_current_cipher, SSL_CIPHER_get_bits; the suite id and name need 1.1.1 */
@@ -87,6 +88,32 @@ struct {
     uint16_t (*cipher_id)(const void *); const char *(*cipher_name)(const void *);
     bool peer;
 } ossl;
+struct OsslTrust {
+    unsigned gen = 0;
+    std::vector<void *> roots;
+    std::unordered_set<std::string> disallowed;
+    std::atomic<int> refs{ 1 };
+};
+pthread_mutex_t ossl_trust_mu = PTHREAD_MUTEX_INITIALIZER;
+OsslTrust *ossl_trust_cur = nullptr;
+std::atomic<unsigned> ossl_trust_gen{ 0 };
+std::atomic<bool> ossl_trust_has_disallowed{ false };
+
+OsslTrust *ossl_trust_acquire()
+{
+    pthread_mutex_lock(&ossl_trust_mu);
+    OsslTrust *t = ossl_trust_cur;
+    if (t) t->refs.fetch_add(1, std::memory_order_relaxed);
+    pthread_mutex_unlock(&ossl_trust_mu);
+    return t;
+}
+void ossl_trust_release(OsslTrust *t)
+{
+    if (!t || t->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    for (void *x : t->roots) ossl.x509_free(x);
+    delete t;
+}
+
 pthread_once_t ossl_once = PTHREAD_ONCE_INIT;
 void ossl_load(void)
 {
@@ -98,32 +125,19 @@ void ossl_load(void)
     *(void **)&ossl.ctx_set_verify = dlsym(cu.lib, "SSL_CTX_set_verify");
     *(void **)&ossl.get_error = dlsym(cu.lib, "X509_STORE_CTX_get_error");
     *(void **)&ossl.set_error = dlsym(cu.lib, "X509_STORE_CTX_set_error");
+    *(void **)&ossl.get_current_cert = dlsym(cu.lib, "X509_STORE_CTX_get_current_cert");
     *(void **)&ossl.get_cert_store = dlsym(cu.lib, "SSL_CTX_get_cert_store");
     *(void **)&ossl.d2i_x509 = dlsym(cu.lib, "d2i_X509");
     *(void **)&ossl.store_add_cert = dlsym(cu.lib, "X509_STORE_add_cert");
     *(void **)&ossl.x509_free = dlsym(cu.lib, "X509_free");
     *(void **)&ossl.check_purpose = dlsym(cu.lib, "X509_check_purpose");
+    *(void **)&ossl.i2d_x509 = dlsym(cu.lib, "i2d_X509");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
-    if (ossl.ok) {
-        /* Parse Microsoft's roots once at init so ossl_ctx_fn avoids per-handshake DER decoding. */
-        const unsigned char *ders[8]; size_t lens[8];
-        int n = tt_windows_root_ders(ders, lens, 8);
-        for (int i = 0; i < n; i++) {
-            const unsigned char *p = ders[i];
-            void *x = ossl.d2i_x509(nullptr, &p, (long)lens[i]);
-            if (!x) continue;
-            /* every connection's store shares these X509s: fill their extension cache now, while one thread
-             * owns them (OpenSSL 1.1.1 fills it lazily during verification, unlocked: a data race) */
-            if (ossl.check_purpose) ossl.check_purpose(x, -1, 0);
-            ossl.roots[ossl.nroots++] = x;
-        }
-    }
     *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get1_peer_certificate");   /* 3.0; before: the same under the old name */
     if (!ossl.peer_cert) *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get_peer_certificate");
     *(void **)&ossl.peer_chain = dlsym(cu.lib, "SSL_get_peer_cert_chain");
     *(void **)&ossl.sk_num = dlsym(cu.lib, "OPENSSL_sk_num");
     *(void **)&ossl.sk_value = dlsym(cu.lib, "OPENSSL_sk_value");
-    *(void **)&ossl.i2d_x509 = dlsym(cu.lib, "i2d_X509");
     *(void **)&ossl.version = dlsym(cu.lib, "SSL_version");
     *(void **)&ossl.cipher = dlsym(cu.lib, "SSL_get_current_cipher");
     *(void **)&ossl.cipher_bits = dlsym(cu.lib, "SSL_CIPHER_get_bits");
@@ -135,32 +149,61 @@ void ossl_load(void)
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
 bool ossl_ready_peer(void) { pthread_once(&ossl_once, ossl_load); return ossl.peer; }
+bool ossl_cert_disallowed(void *store)
+{
+    if (!ossl_trust_has_disallowed.load(std::memory_order_acquire) || !ossl.get_current_cert || !ossl.i2d_x509) return false;
+    void *cert = ossl.get_current_cert(store);
+    if (!cert) return false;
+    int n = ossl.i2d_x509(cert, nullptr);
+    if (n <= 0) return false;
+    std::string der((size_t)n, '\0');
+    unsigned char *p = (unsigned char *)der.data();
+    if (ossl.i2d_x509(cert, &p) != n) return false;
+    OsslTrust *t = ossl_trust_acquire();
+    bool bad = t && t->disallowed.find(der) != t->disallowed.end();
+    ossl_trust_release(t);
+    return bad;
+}
 template <unsigned F> int ossl_verify(int ok, void *store)
 {
-    if (ok) return 1;
-    int e = ossl.get_error(store);
-    bool skip = false;
-    switch (e) {
-    case 2: case 18: case 19: case 20: case 21: case 27:   /* issuer unknown, self-signed, untrusted (X509_V_ERR_*) */
-        skip = F & TT_CERT_IGNORE_UNKNOWN_CA; break;
-    case 9: case 10:                                       /* not yet valid, expired */
-        skip = F & TT_CERT_IGNORE_DATE; break;
-    case 26:                                               /* invalid purpose */
-        skip = F & TT_CERT_IGNORE_WRONG_USAGE; break;
+    if (!ok) {
+        int e = ossl.get_error(store);
+        bool skip = false;
+        switch (e) {
+        case 2: case 18: case 19: case 20: case 21: case 27:   /* issuer unknown, self-signed, untrusted (X509_V_ERR_*) */
+            skip = F & TT_CERT_IGNORE_UNKNOWN_CA; break;
+        case 9: case 10:                                       /* not yet valid, expired */
+            skip = F & TT_CERT_IGNORE_DATE; break;
+        case 26:                                               /* invalid purpose */
+            skip = F & TT_CERT_IGNORE_WRONG_USAGE; break;
+        }
+        if (!skip) return 0;
+        if (ossl_cert_disallowed(store)) {
+            ossl.set_error(store, 28 /* X509_V_ERR_CERT_REJECTED */);
+            return 0;
+        }
+        ossl.set_error(store, 0);   /* X509_V_OK: libcurl checks the final verify result too */
+        return 1;
     }
-    if (!skip) return 0;
-    ossl.set_error(store, 0);   /* X509_V_OK: libcurl checks the final verify result too */
+    if (ossl_cert_disallowed(store)) {
+        ossl.set_error(store, 28 /* X509_V_ERR_CERT_REJECTED */);
+        return 0;
+    }
     return 1;
 }
 CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
 {
     static int (*const cbs[8])(int, void *) = { ossl_verify<0>, ossl_verify<1>, ossl_verify<2>, ossl_verify<3>,
                                                 ossl_verify<4>, ossl_verify<5>, ossl_verify<6>, ossl_verify<7> };
-    /* Microsoft's roots, as in Windows' Root store (src/crypt32.cpp): parsed once in ossl_load() */
-    if (void *st = ossl.get_cert_store(ctx))
-        for (int i = 0; i < ossl.nroots; i++)
-            ossl.store_add_cert(st, ossl.roots[i]);
-    if ((uintptr_t)parm & 7) ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
+    /* Unified Windows Root + Disallowed snapshot from crypt32 (refreshed on Windows thread in tt_http_start). */
+    OsslTrust *t = ossl_trust_acquire();
+    if (t) {
+        if (void *st = ossl.get_cert_store(ctx))
+            for (void *x : t->roots) ossl.store_add_cert(st, x);
+    }
+    if (((uintptr_t)parm & 7) || (t && !t->disallowed.empty()))
+        ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
+    ossl_trust_release(t);
     return CURLE_OK;
 }
 
@@ -211,6 +254,7 @@ constexpr size_t SHARE_LOCK_SLOTS = 32;
 struct tt_http_share {
     std::atomic<int> refs{ 1 };
     bool is_global = false;
+    unsigned init_trust_gen = 0;
     CURLSH *sh = nullptr;
     pthread_mutex_t locks[SHARE_LOCK_SLOTS];
     pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -232,6 +276,7 @@ static void share_unlock(CURL *, curl_lock_data d, void *p)
 tt_http_share *tt_http_share_new(void)
 {
     tt_http_share *s = new tt_http_share;
+    s->init_trust_gen = tt_tls_trust_generation();
     for (auto &m : s->locks) pthread_mutex_init(&m, nullptr);
     if (!cu_ready()) return s;
     s->sh = cu.share_init();
@@ -520,8 +565,56 @@ struct EasyPool {
         pthread_mutex_unlock(&mu);
         if (h) cu.easy_cleanup(h);
     }
+    void flush()
+    {
+        std::vector<CURL *> drop;
+        pthread_mutex_lock(&mu);
+        drop.swap(idle);
+        pthread_mutex_unlock(&mu);
+        for (CURL *h : drop) cu.easy_cleanup(h);
+    }
 };
 EasyPool &easy_pool() { static EasyPool *p = new EasyPool; return *p; }
+
+/* Must run on a Windows thread (tt_http_start): refreshes libcurl's OpenSSL root/disallowed snapshot
+ * whenever crypt32's trust_generation() advances. */
+unsigned ossl_sync_trust()
+{
+    unsigned cur = tt_tls_trust_generation();
+    if (!ossl_ready()) return cur;
+    if (ossl_trust_gen.load(std::memory_order_acquire) == cur) return cur;
+    std::vector<std::string> root_ders, dis_ders;
+    unsigned gen = tt_tls_get_trust_ders(root_ders, dis_ders);
+    OsslTrust *t = new OsslTrust;
+    t->gen = gen;
+    t->roots.reserve(root_ders.size());
+    for (const std::string &der : root_ders) {
+        const unsigned char *p = (const unsigned char *)der.data();
+        void *x = ossl.d2i_x509(nullptr, &p, (long)der.size());
+        if (!x) continue;
+        /* Pre-populate extension cache while single-threaded (OpenSSL 1.1.1 fills it lazily unlocked). */
+        if (ossl.check_purpose) ossl.check_purpose(x, -1, 0);
+        t->roots.push_back(x);
+    }
+    for (auto &der : dis_ders) t->disallowed.insert(std::move(der));
+    OsslTrust *old = nullptr;
+    bool swapped = false;
+    pthread_mutex_lock(&ossl_trust_mu);
+    if (!ossl_trust_cur || (int32_t)(gen - ossl_trust_cur->gen) > 0) {
+        old = ossl_trust_cur;
+        ossl_trust_cur = t;
+        ossl_trust_has_disallowed.store(!t->disallowed.empty(), std::memory_order_release);
+        ossl_trust_gen.store(gen, std::memory_order_release);
+        t = nullptr;
+        swapped = true;
+    }
+    unsigned out_gen = ossl_trust_cur ? ossl_trust_cur->gen : gen;
+    pthread_mutex_unlock(&ossl_trust_mu);
+    if (t) ossl_trust_release(t);
+    if (old) ossl_trust_release(old);
+    if (swapped) easy_pool().flush();
+    return out_gen;
+}
 
 void transfer_one(tt_http_req *r)
 {
@@ -544,9 +637,12 @@ void transfer_one(tt_http_req *r)
 
     /* a connection or TLS session set up with checks skipped is never shared with strict requests;
      * EasyPool is gated to cookie-enabled strict-shared non-WebSocket handles because libcurl's
-     * cookie engine stays enabled across curl_easy_reset(). */
+     * cookie engine stays enabled across curl_easy_reset(). If Windows' Root/Disallowed stores
+     * mutated since this share was created, bypass cached connections & TLS sessions so the new
+     * trust policy takes effect immediately while keeping cookies intact. */
     bool strict_shared = sh && sh->sh && r->verify && !r->ignore_cert;
-    bool poolable = strict_shared && r->cookies && !r->websocket;
+    bool trust_stale = sh && r->trust_gen != sh->init_trust_gen;
+    bool poolable = strict_shared && !trust_stale && r->cookies && !r->websocket;
     CURL *h = poolable ? easy_pool().take() : cu.easy_init();
     if (!h) {
         pthread_mutex_lock(&r->mu);
@@ -617,6 +713,11 @@ void transfer_one(tt_http_req *r)
         cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
     }
     if (strict_shared) cu.easy_setopt(h, CURLOPT_SHARE, sh->sh);
+    if (trust_stale) {
+        cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
+        cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
+        cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
+    }
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
@@ -830,6 +931,7 @@ bool tt_http_start(tt_http_req *r)
     r->xfer_share = share_ref(r->share);
     r->started = true; r->joined = false;
     pthread_mutex_unlock(&r->mu);
+    r->trust_gen = ossl_sync_trust();
     if (!xfer_submit(r)) {
         pthread_mutex_lock(&r->mu);
         share_unref(r->xfer_share); r->xfer_share = nullptr;
@@ -1125,7 +1227,6 @@ static WINAPI DWORD cb_worker_main(void *)
                 if (w->quit) {
                     std::function<void()> last = std::move(w->on_exit);
                     w->running = false;
-                    w->exited = true;
                     pthread_cond_broadcast(&w->cv);
                     pthread_mutex_unlock(&w->mu);
                     if (last) last();   /* may free the worker */
@@ -1154,7 +1255,7 @@ bool tt_http_worker::post(std::function<void()> f)
     pthread_mutex_lock(&mu);
     q.push_back(std::move(f));
     bool need_sched = !running;
-    if (need_sched) { running = true; exited = false; }
+    if (need_sched) running = true;
     pthread_mutex_unlock(&mu);
     if (!need_sched) return true;
 

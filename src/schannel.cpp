@@ -13,8 +13,11 @@
  * store holds the chain the server sent. Client certificates, servers (AcceptSecurityContext),
  * ALPN and NTLM/Kerberos/Negotiate are not implemented.
  */
-void tt_tls_add_windows_roots(void *ctx);   /* src/crypt32.cpp */
 #include "titania.h"
+unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
+bool tt_tls_has_disallowed(void);                                                    /* src/crypt32.cpp */
+bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len);                 /* src/crypt32.cpp */
+void *tt_tls_get_x509_store(unsigned *out_gen);                                      /* src/crypt32.cpp */
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <list>
@@ -74,9 +77,10 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 
 namespace {
 constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458;
-struct sch_cred { SSL_CTX *ssl_ctx; bool manual, no_reconnect; int min_ver, max_ver; };
+struct sch_cred { SSL_CTX *ssl_ctx; unsigned trust_gen = 0; bool manual, no_reconnect; int min_ver, max_ver; };
 struct sch_ctx {
     sch_cred *cred; SSL *ssl; BIO *rb, *wb;
+    unsigned trust_gen = 0;
     bool done = false, manual = false, no_reconnect = false, shutdown = false, closed = false, tried_resume = false;
     bool pending_out = false;
     bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
@@ -90,11 +94,12 @@ struct sch_ctx {
 };
 
 /* Process-wide SSL_CTX cache (keyed by (min_ver, max_ver)) sharing one initialized X509_STORE
- * (default host CA bundle + Windows roots parsed once), plus a bounded LRU SSL_SESSION cache keyed
- * by (lowercase host, min_ver, max_ver, manual) so verified and manual/unverified sessions are
- * strictly isolated and never cross-reused. */
+ * from crypt32's unified TLS trust store (rebuilt automatically when trust_generation() bumps),
+ * plus a bounded LRU SSL_SESSION cache keyed by (lowercase host, min_ver, max_ver, manual) so
+ * verified and manual/unverified sessions are strictly isolated and never cross-reused. */
 static pthread_mutex_t ctx_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static X509_STORE *shared_root_store = nullptr;
+static unsigned ctx_cache_gen = 0;
 static std::unordered_map<uint64_t, SSL_CTX *> ctx_cache;
 static int ssl_ex_idx = -1;
 static pthread_once_t ssl_ex_once = PTHREAD_ONCE_INIT;
@@ -106,7 +111,7 @@ static constexpr size_t MAX_SESS_CACHE = 64;
  * (SSL_get_peer_cert_chain(3)); each entry keeps the chain the full handshake saw, which
  * SECPKG_ATTR_REMOTE_CERT_CONTEXT hands out again on resumption (CertGetCertificateChain needs the
  * intermediates). */
-struct SessEntry { std::string key; SSL_SESSION *sess; STACK_OF(X509) *chain; };
+struct SessEntry { std::string key; SSL_SESSION *sess; STACK_OF(X509) *chain; unsigned trust_gen; };
 static std::list<SessEntry> sess_lru;
 static std::unordered_map<std::string, std::list<SessEntry>::iterator> sess_map;
 
@@ -124,7 +129,7 @@ static std::string sess_key(const std::string &target, int min_ver, int max_ver,
 }
 
 /* takes ownership of sess and chain */
-static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain)
+static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain, unsigned trust_gen)
 {
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
@@ -133,6 +138,7 @@ static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X
         free_chain(it->second->chain);
         it->second->sess = sess;
         it->second->chain = chain;
+        it->second->trust_gen = trust_gen;
         sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
         return;
     }
@@ -143,7 +149,7 @@ static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X
         sess_map.erase(back.key);
         sess_lru.pop_back();
     }
-    sess_lru.push_front({ key, sess, chain });
+    sess_lru.push_front({ key, sess, chain, trust_gen });
     sess_map[key] = sess_lru.begin();
 }
 
@@ -172,7 +178,7 @@ static int on_new_session(SSL *ssl, SSL_SESSION *sess)
         c->pending_sess = sess; c->pending_chain = chain;
         return 1;
     }
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), sess, chain);
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), sess, chain, c->trust_gen);
     return 1;   /* cache took ownership of sess */
 }
 
@@ -182,12 +188,12 @@ static void accept_peer(sch_ctx *c)
     if (c->accepted) return;
     c->accepted = true;
     if (!c->pending_sess) return;
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), c->pending_sess, c->pending_chain);
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), c->pending_sess, c->pending_chain, c->trust_gen);
     c->pending_sess = nullptr; c->pending_chain = nullptr;
 }
 
 /* returns a session reference (and in *chain a chain reference, or null) the caller owns */
-static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, bool manual, STACK_OF(X509) **chain)
+static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, bool manual, unsigned trust_gen, STACK_OF(X509) **chain)
 {
     *chain = nullptr;
     std::string key = sess_key(target, min_ver, max_ver, manual);
@@ -201,7 +207,8 @@ static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int m
     int64_t t = (int64_t)SSL_SESSION_get_time(s);
 #endif
     long to = SSL_SESSION_get_timeout(s);
-    if (!SSL_SESSION_is_resumable(s) || (to > 0 && (int64_t)time(nullptr) >= t + to)) {
+    if ((!manual && it->second->trust_gen != trust_gen) ||
+        !SSL_SESSION_is_resumable(s) || (to > 0 && (int64_t)time(nullptr) >= t + to)) {
         SSL_SESSION_free(s);
         free_chain(it->second->chain);
         sess_lru.erase(it->second);
@@ -233,37 +240,86 @@ static void sess_cache_evict(const std::string &target, int min_ver, int max_ver
     sess_map.erase(it);
 }
 
-static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver)
+static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
+{
+    if (!ok) return 0;
+    if (!tt_tls_has_disallowed()) return 1;
+    X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+    if (cert) {
+        unsigned char *der = nullptr;
+        int n = i2d_X509(cert, &der);
+        bool bad = n > 0 && tt_tls_is_disallowed_der(der, (size_t)n);
+        OPENSSL_free(der);
+        if (bad) {
+            X509_STORE_CTX_set_error(xctx, X509_V_ERR_CERT_REJECTED);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_gen)
 {
     pthread_once(&ssl_ex_once, init_ssl_ex);
+    unsigned cur_gen = tt_tls_trust_generation();
     uint64_t key = ((uint64_t)(uint32_t)min_ver << 32) | (uint32_t)max_ver;
-    tt::ScopedLock l(ctx_cache_lock);
-    auto it = ctx_cache.find(key);
-    if (it != ctx_cache.end()) {
-        SSL_CTX_up_ref(it->second);
-        return it->second;
+    {
+        tt::ScopedLock l(ctx_cache_lock);
+        if (ctx_cache_gen == cur_gen && shared_root_store) {
+            auto it = ctx_cache.find(key);
+            if (it != ctx_cache.end()) {
+                SSL_CTX_up_ref(it->second);
+                if (out_gen) *out_gen = ctx_cache_gen;
+                return it->second;
+            }
+        }
     }
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return nullptr;
-    SSL_CTX_set_min_proto_version(ctx, min_ver);
-    SSL_CTX_set_max_proto_version(ctx, max_ver);
-    SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
-    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
-    if (!shared_root_store) {
-        SSL_CTX_set_default_verify_paths(ctx);
-        tt_tls_add_windows_roots(ctx);   /* Microsoft's roots, as in Windows' Root store (src/crypt32.cpp) */
-        shared_root_store = SSL_CTX_get_cert_store(ctx);
-        if (shared_root_store) X509_STORE_up_ref(shared_root_store);
-    } else {
-        X509_STORE_up_ref(shared_root_store);
-        SSL_CTX_set_cert_store(ctx, shared_root_store);
+    unsigned store_gen = 0;
+    X509_STORE *fresh_store = (X509_STORE *)tt_tls_get_x509_store(&store_gen);
+    if (!fresh_store) return nullptr;
+
+    std::vector<SSL_CTX *> old_ctxs;
+    X509_STORE *old_store = nullptr;
+    SSL_CTX *ret = nullptr;
+    unsigned ret_gen = store_gen;
+    {
+        tt::ScopedLock l(ctx_cache_lock);
+        if (!shared_root_store || (!ctx_cache_gen || (int32_t)(store_gen - ctx_cache_gen) > 0)) {
+            for (auto &kv : ctx_cache) old_ctxs.push_back(kv.second);
+            ctx_cache.clear();
+            old_store = shared_root_store;
+            shared_root_store = fresh_store;
+            fresh_store = nullptr;
+            ctx_cache_gen = store_gen;
+        }
+        ret_gen = ctx_cache_gen;
+        auto it = ctx_cache.find(key);
+        if (it != ctx_cache.end()) {
+            SSL_CTX_up_ref(it->second);
+            ret = it->second;
+        } else {
+            SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+            if (ctx) {
+                SSL_CTX_set_min_proto_version(ctx, min_ver);
+                SSL_CTX_set_max_proto_version(ctx, max_ver);
+                SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
+                SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+                X509_STORE_up_ref(shared_root_store);
+                SSL_CTX_set_cert_store(ctx, shared_root_store);
+                SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
+                SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+                SSL_CTX_sess_set_new_cb(ctx, on_new_session);
+                ctx_cache[key] = ctx;
+                SSL_CTX_up_ref(ctx);   /* caller's ref in addition to cache's ref */
+                ret = ctx;
+            }
+        }
     }
-    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
-    SSL_CTX_sess_set_new_cb(ctx, on_new_session);
-    ctx_cache[key] = ctx;
-    SSL_CTX_up_ref(ctx);   /* caller's ref in addition to cache's ref */
-    return ctx;
+    if (fresh_store) X509_STORE_free(fresh_store);
+    if (old_store) X509_STORE_free(old_store);
+    for (SSL_CTX *oc : old_ctxs) SSL_CTX_free(oc);
+    if (out_gen) *out_gen = ret_gen;
+    return ret;
 }
 sch_cred *get_cred(SecHandle *h) { return h && h->dwUpper == CRED_MAGIC ? (sch_cred *)h->dwLower : nullptr; }
 sch_ctx *get_ctx(SecHandle *h) { return h && h->dwUpper == CTX_MAGIC ? (sch_ctx *)h->dwLower : nullptr; }
@@ -306,7 +362,7 @@ SECURITY_STATUS verify_error(SSL *ssl)
     case X509_V_ERR_CERT_HAS_EXPIRED: case X509_V_ERR_CERT_NOT_YET_VALID: return SEC_E_CERT_EXPIRED;
     case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
     case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
-    case X509_V_ERR_CERT_UNTRUSTED: return SEC_E_UNTRUSTED_ROOT;
+    case X509_V_ERR_CERT_UNTRUSTED: case X509_V_ERR_CERT_REJECTED: return SEC_E_UNTRUSTED_ROOT;
     default: return SEC_E_CERT_UNKNOWN;
     }
 }
@@ -355,7 +411,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                      protocols & SP_PROT_TLS1_2_CLIENT ? TLS1_2_VERSION : TLS1_3_VERSION;
         if (!(protocols & (SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_2_CLIENT)) && (protocols & SP_PROT_TLS1_1_CLIENT)) c->max_ver = TLS1_1_VERSION;
     }
-    c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver);
+    c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->trust_gen);
     if (!c->ssl_ctx) { delete c; return SEC_E_INTERNAL_ERROR; }
     out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
     if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll;
@@ -375,7 +431,14 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         c->min_ver = cr->min_ver; c->max_ver = cr->max_ver;
         c->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
         c->no_reconnect = cr->no_reconnect;
-        c->ssl = SSL_new(cr->ssl_ctx);
+        if (cr->trust_gen == tt_tls_trust_generation()) {
+            c->trust_gen = cr->trust_gen;
+            c->ssl = SSL_new(cr->ssl_ctx);
+        } else {
+            SSL_CTX *fresh = get_shared_ssl_ctx(cr->min_ver, cr->max_ver, &c->trust_gen);
+            c->ssl = fresh ? SSL_new(fresh) : nullptr;
+            if (fresh) SSL_CTX_free(fresh);
+        }
         c->rb = BIO_new(BIO_s_mem()); c->wb = BIO_new(BIO_s_mem());
         if (!c->ssl || !c->rb || !c->wb) {
             if (c->ssl) SSL_free(c->ssl);
@@ -394,7 +457,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                                     inet_pton(AF_INET6, host.c_str(), ip_buf) == 1);
         if (!target.empty() && !ip) SSL_set_tlsext_host_name(c->ssl, target.c_str());
         if (!c->manual) {
-            SSL_set_verify(c->ssl, SSL_VERIFY_PEER, nullptr);
+            SSL_set_verify(c->ssl, SSL_VERIFY_PEER, schannel_verify_cb);
             if (!target.empty()) {
                 int ok = ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), host.c_str())
                             : X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), target.c_str(), target.size());
@@ -403,7 +466,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         if (!c->no_reconnect && !target.empty()) {
             STACK_OF(X509) *chain = nullptr;
-            if (SSL_SESSION *cached = sess_cache_get(target, c->min_ver, c->max_ver, c->manual, &chain)) {
+            if (SSL_SESSION *cached = sess_cache_get(target, c->min_ver, c->max_ver, c->manual, c->trust_gen, &chain)) {
                 if (SSL_set_session(c->ssl, cached) == 1) { c->tried_resume = true; c->resume_chain = chain; chain = nullptr; }
                 SSL_SESSION_free(cached);
             }

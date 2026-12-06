@@ -21,6 +21,7 @@
 #include "ms_roots.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <sched.h>
 #include <openssl/pkcs7.h>
 #include <fcntl.h>
@@ -28,6 +29,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <unordered_set>
 
 using namespace cr;
 
@@ -736,47 +738,6 @@ store *host_root_store()
     return s;
 }
 } // namespace
-/* TLS (src/http.cpp's libcurl, src/schannel.cpp) trusts what Windows' Root store trusts: the host's CA bundle and
- * Microsoft's roots above. Microsoft's servers chain to them (EdgeUpdate's msedge.api.cdp.microsoft.com: Microsoft
- * Update Secure Server CA 2.1 under Microsoft Root Certificate Authority 2011), which no Linux bundle has: the
- * WebView2 bootstrapper failed with ERROR_WINHTTP_SECURE_FAILURE (invalid CA). ctx: an OpenSSL SSL_CTX. */
-void tt_tls_add_windows_roots(void *ctx)
-{
-    X509_STORE *st = ctx ? SSL_CTX_get_cert_store((SSL_CTX *)ctx) : nullptr;
-    if (!st) return;
-    for (const char *pem : MS_WINDOWS_ROOTS) {
-        BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
-        X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
-        if (x) { X509_STORE_add_cert(st, x); X509_free(x); }   /* a duplicate is ignored */
-        if (b) BIO_free(b);
-    }
-}
-/* the same roots as DER, for an OpenSSL that is not Titania's own (libcurl's, src/http.cpp): made once */
-int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max)
-{
-    static std::vector<unsigned char> blobs[N_MS_WINDOWS_ROOTS];
-    static int state;   /* 0 not made, 1 being made, 2 made */
-    int s0 = 0;
-    if (__atomic_compare_exchange_n(&state, &s0, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        int i = 0;
-        for (const char *pem : MS_WINDOWS_ROOTS) {
-            BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
-            X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
-            unsigned char *der = nullptr;
-            int n = x ? i2d_X509(x, &der) : 0;
-            if (n > 0) blobs[i].assign(der, der + n);
-            OPENSSL_free(der);
-            if (x) X509_free(x);
-            if (b) BIO_free(b);
-            i++;
-        }
-        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
-    }
-    while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) sched_yield();
-    int k = 0;
-    for (auto &v : blobs) if (!v.empty() && k < max) { ders[k] = v.data(); lens[k] = v.size(); k++; }
-    return k;
-}
 namespace {
 /* CERT_SYSTEM_STORE_* locations (bits 16-23 of the flags) */
 constexpr DWORD LOC_CU = 1, LOC_LM = 2, LOC_SERVICE = 4, LOC_SERVICES = 5, LOC_USERS = 6, LOC_CU_GP = 7, LOC_LM_GP = 8, LOC_LM_ENT = 9;
@@ -866,6 +827,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
         if (!r) api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(loc_root(loc), w.data());
         *err = r ? (DWORD)r : 0;
         physical_forget(loc, name);
+        trust_changed();
         return nullptr;
     }
     store *coll = collection_new();
@@ -926,6 +888,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         if (!para) { *err = ERROR_INVALID_HANDLE; return nullptr; }
         if (flags & OPEN_DELETE) {
             for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { std::vector<WCHAR> w = u2w(reg_sub(t)); api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")((HANDLE)para, w.data()); api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")((HANDLE)para, w.data()); }
+            trust_changed();
             *err = 0; return nullptr;
         }
         store *s = reg_store((HANDLE)para, flags);
@@ -1065,6 +1028,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
             { tt::ScopedLock l(s->lock); old.swap(s->items); }
             for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; f = !c->ext; } if (f) ctx_free(c); }
             reg_load(s);
+            trust_changed();
         }
         return TRUE;
     case 2: case 4: case 5: return TRUE;   /* NOTIFY_CHANGE, AUTO_RESYNC, CANCEL_NOTIFY */
@@ -1677,13 +1641,199 @@ bool root_in_user_store(const CERT_CONTEXT *c)
     }
     return false;
 }
-std::atomic<unsigned> trust_gen;
-void trust_changed() { trust_gen.fetch_add(1, std::memory_order_relaxed); }
-unsigned trust_generation() { return trust_gen.load(std::memory_order_relaxed); }
+std::atomic<unsigned> trust_gen{ 1 };
+void trust_changed()
+{
+    /* Keep generation non-zero so 0 always represents an uninitialized cache. */
+    if (trust_gen.fetch_add(1, std::memory_order_acq_rel) == ~0u)
+        trust_gen.fetch_add(1, std::memory_order_acq_rel);
+}
+unsigned trust_generation() { return trust_gen.load(std::memory_order_acquire); }
 bool store_is(void *h) { return as_store(h) != nullptr; }
 void *store_dup(void *h) { return tt_CertDuplicateStore(h); }
 void *store_collection() { return collection_new(); }
 void store_coll_add(void *coll, void *s) { if (as_store(coll) && as_store(s)) coll_add(as_store(coll), as_store(s), 0, 0); }
+}
+
+/* ================================================================== unified TLS trust store */
+namespace {
+struct tls_trust_cache {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    unsigned gen = 0;
+    std::vector<std::string> extra_root_ders;
+    std::vector<std::string> disallowed_ders;
+    std::unordered_set<std::string> disallowed_set;
+    X509_STORE *ossl_store = nullptr;
+    unsigned ossl_store_gen = 0;
+};
+tls_trust_cache &tls_cache() { static tls_trust_cache *c = new tls_trust_cache(); return *c; }
+std::atomic<bool> tls_disallowed_nonempty{ false };
+
+const std::vector<std::string> &ms_windows_root_ders()
+{
+    static const std::vector<std::string> *ders = [] {
+        auto *v = new std::vector<std::string>();
+        v->reserve(N_MS_WINDOWS_ROOTS);
+        for (const char *pem : MS_WINDOWS_ROOTS) {
+            BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
+            X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
+            unsigned char *der = nullptr;
+            int n = x ? i2d_X509(x, &der) : 0;
+            if (n > 0) v->emplace_back((const char *)der, (size_t)n);
+            OPENSSL_free(der);
+            if (x) X509_free(x);
+            if (b) BIO_free(b);
+        }
+        return v;
+    }();
+    return *ders;
+}
+
+void collect_store_cert_ders(store *s, std::vector<std::string> &out)
+{
+    if (!s) return;
+    tt::ScopedLock l(s->lock);
+    for (context *c : s->items) {
+        if (c && c->d && c->d->type == CT_CERT && !c->d->der.empty())
+            out.emplace_back((const char *)c->d->der.data(), c->d->der.size());
+    }
+}
+
+/* Rebuild the unified TLS trust snapshot (host CAs + MS_WINDOWS_ROOTS + HKCU/HKLM/GP/Enterprise
+ * Root + LM AuthRoot minus Disallowed) whenever trust_generation() advances. Must run on a
+ * Windows thread because physical_shared() opens registry keys via advapi32. */
+void tls_trust_ensure()
+{
+    tls_trust_cache &tc = tls_cache();
+    unsigned cur = trust_generation();
+    {
+        tt::ScopedLock l(tc.lock);
+        if (tc.gen == cur) return;
+    }
+    unsigned target = trust_generation();
+    std::unordered_set<std::string> dis_set;
+    std::vector<std::string> dis_ders;
+    for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP }) {
+        DWORD e = 0;
+        store *p = physical_shared(loc, "Disallowed", OPEN_EXISTING, &e);
+        if (!p) continue;
+        std::vector<std::string> tmp;
+        collect_store_cert_ders(p, tmp);
+        store_release(p);
+        for (auto &der : tmp)
+            if (dis_set.insert(der).second) dis_ders.push_back(std::move(der));
+    }
+
+    std::unordered_set<std::string> seen_roots;
+    std::vector<std::string> roots;
+    auto add_root_der = [&](const std::string &der) {
+        if (der.empty() || dis_set.count(der)) return;
+        if (seen_roots.insert(der).second) roots.push_back(der);
+    };
+    for (const std::string &der : ms_windows_root_ders()) add_root_der(der);
+    for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP, LOC_LM_ENT }) {
+        DWORD e = 0;
+        store *p = physical_shared(loc, "Root", OPEN_EXISTING, &e);
+        if (!p) continue;
+        std::vector<std::string> tmp;
+        collect_store_cert_ders(p, tmp);
+        store_release(p);
+        for (const std::string &der : tmp) add_root_der(der);
+    }
+    {
+        DWORD e = 0;
+        store *p = physical_shared(LOC_LM, "AuthRoot", OPEN_EXISTING, &e);
+        if (p) {
+            std::vector<std::string> tmp;
+            collect_store_cert_ders(p, tmp);
+            store_release(p);
+            for (const std::string &der : tmp) add_root_der(der);
+        }
+    }
+
+    X509_STORE *old_st = nullptr;
+    {
+        tt::ScopedLock l(tc.lock);
+        if (!tc.gen || (int32_t)(target - tc.gen) > 0) {
+            tc.extra_root_ders = std::move(roots);
+            tc.disallowed_ders = std::move(dis_ders);
+            tc.disallowed_set = std::move(dis_set);
+            old_st = tc.ossl_store;
+            tc.ossl_store = nullptr;
+            tc.ossl_store_gen = 0;
+            tc.gen = target;
+            tls_disallowed_nonempty.store(!tc.disallowed_set.empty(), std::memory_order_release);
+        }
+    }
+    if (old_st) X509_STORE_free(old_st);
+}
+} // namespace
+
+unsigned tt_tls_trust_generation(void) { return trust_generation(); }
+
+bool tt_tls_has_disallowed(void) { return tls_disallowed_nonempty.load(std::memory_order_acquire); }
+
+bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len)
+{
+    if (!der || !len || !tls_disallowed_nonempty.load(std::memory_order_acquire)) return false;
+    tls_trust_cache &tc = tls_cache();
+    tt::ScopedLock l(tc.lock);
+    return tc.disallowed_set.find(std::string((const char *)der, len)) != tc.disallowed_set.end();
+}
+
+unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed)
+{
+    tls_trust_ensure();
+    tls_trust_cache &tc = tls_cache();
+    tt::ScopedLock l(tc.lock);
+    roots = tc.extra_root_ders;
+    disallowed = tc.disallowed_ders;
+    return tc.gen;
+}
+
+void *tt_tls_get_x509_store(unsigned *out_gen)
+{
+    tls_trust_ensure();
+    tls_trust_cache &tc = tls_cache();
+    std::vector<std::string> roots;
+    unsigned gen = 0;
+    {
+        tt::ScopedLock l(tc.lock);
+        if (tc.ossl_store && tc.ossl_store_gen == tc.gen) {
+            X509_STORE_up_ref(tc.ossl_store);
+            if (out_gen) *out_gen = tc.gen;
+            return tc.ossl_store;
+        }
+        roots = tc.extra_root_ders;
+        gen = tc.gen;
+    }
+    X509_STORE *st = X509_STORE_new();
+    if (!st) return nullptr;
+    X509_STORE_set_default_paths(st);
+    for (const std::string &der : roots) {
+        const unsigned char *p = (const unsigned char *)der.data();
+        X509 *x = d2i_X509(nullptr, &p, (long)der.size());
+        if (!x) continue;
+        X509_check_purpose(x, -1, 0);
+        X509_STORE_add_cert(st, x);
+        X509_free(x);
+    }
+    X509_STORE *old_st = nullptr;
+    {
+        tt::ScopedLock l(tc.lock);
+        if (tc.gen == gen && !tc.ossl_store) {
+            tc.ossl_store = st;
+            tc.ossl_store_gen = gen;
+            X509_STORE_up_ref(st);
+        } else if (tc.gen == gen && tc.ossl_store) {
+            old_st = st;
+            st = tc.ossl_store;
+            X509_STORE_up_ref(st);
+        }
+    }
+    if (old_st) X509_STORE_free(old_st);
+    if (out_gen) *out_gen = gen;
+    return st;
 }
 
 TT_EXPORTS("crypt32", crypt32_stores,
