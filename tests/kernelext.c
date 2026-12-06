@@ -3214,10 +3214,10 @@ static void test_apiset_quirks_wer(void)
     CHECK(!impl("kernel32"));                                        /* not a contract name */
     CHECK(!impl("api-ms-win-core-nothing"));
     CHECK(!impl(NULL));
-    /* Windows 11's IoRing set is absent on the Windows 10 Titania reports. Bug: it was "present" and loaded, so
-     * DirectStorage took its IoRing path and died on the missing QueryIoRingCapabilities */
+    /* Windows 11's IoRing API-set remains absent on the Windows 10 19045 Titania reports so DirectStorage
+     * takes its Win10 path, while kernelbase!QueryIoRingCapabilities itself is implemented (Topic 453). */
     CHECK(!impl("api-ms-win-core-ioring-l1-1-0"));
-    CHECK(!GetProcAddress(GetModuleHandleA("kernelbase.dll"), "QueryIoRingCapabilities"));   /* not in 19045 */
+    CHECK(GetProcAddress(GetModuleHandleA("kernelbase.dll"), "QueryIoRingCapabilities") != NULL);
     SetLastError(0xdeadbeef);
     CHECK(!LoadLibraryA("api-ms-win-core-ioring-l1-1-0.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
     /* ntdll's presence queries (Windows 8.1+) */

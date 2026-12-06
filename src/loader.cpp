@@ -428,18 +428,27 @@ static bool sechost_advapi_name(const char *n)
         "RegisterServiceCtrlHandlerExW", "RegisterServiceCtrlHandlerExA",
         "RegisterServiceCtrlHandlerW", "RegisterServiceCtrlHandlerA",
         "SetServiceStatus", "SetServiceBits", "QueryServiceObjectSecurity", "SetServiceObjectSecurity",
-        "NotifyBootConfigStatus",
+        "NotifyBootConfigStatus", "EnumDependentServicesW", "NotifyServiceStatusChangeW",
+        /* Audit */
+        "AuditQuerySystemPolicy",
         /* Credential Manager */
         "CredWriteW", "CredWriteA", "CredReadW", "CredReadA", "CredDeleteW", "CredDeleteA",
         "CredEnumerateW", "CredEnumerateA", "CredFree", "CredGetSessionTypes",
+        "CredIsMarshaledCredentialW", "CredMarshalCredentialA", "CredMarshalCredentialW",
+        "CredReadDomainCredentialsA", "CredReadDomainCredentialsW",
+        "CredUnmarshalCredentialA", "CredUnmarshalCredentialW",
         /* SDDL / SID / Account Lookup */
         "ConvertSidToStringSidW", "ConvertSidToStringSidA", "ConvertStringSidToSidW", "ConvertStringSidToSidA",
         "ConvertSecurityDescriptorToStringSecurityDescriptorW", "ConvertSecurityDescriptorToStringSecurityDescriptorA",
         "ConvertStringSecurityDescriptorToSecurityDescriptorW", "ConvertStringSecurityDescriptorToSecurityDescriptorA",
         "LookupAccountSidW", "LookupAccountSidA", "LookupAccountNameW", "LookupAccountNameA",
+        "LookupAccountSidLocalA", "LookupAccountSidLocalW",
         /* LSA Policy */
         "LsaOpenPolicy", "LsaClose", "LsaFreeMemory", "LsaAddAccountRights", "LsaRemoveAccountRights",
         "LsaEnumerateAccountRights", "LsaNtStatusToWinError",
+        "LsaEnumerateAccountsWithUserRight", "LsaLookupNames2", "LsaLookupSids",
+        "LsaQueryInformationPolicy", "LsaRetrievePrivateData", "LsaSetInformationPolicy",
+        "LsaStorePrivateData", "LsaSetSecret",
     };
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
@@ -3660,7 +3669,7 @@ static bool is_ntdll_only(const char *name)
     for (const char *p : prefixes) { size_t n = strlen(p); if (!strncmp(name, p, n) && name[n] >= 'A' && name[n] <= 'Z') { hit = true; break; } }
     if (!hit) return false;
     static const char *const kernel32_rtl[] = { "RtlAddFunctionTable", "RtlCaptureContext", "RtlCaptureStackBackTrace", "RtlCompareMemory",
-        "RtlCopyMemory", "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlLookupFunctionEntry",
+        "RtlCopyMemory", "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlIsEcCode", "RtlLookupFunctionEntry",
         "RtlMoveMemory", "RtlPcToFileHeader", "RtlRaiseException", "RtlRestoreContext", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind",
         "RtlZeroMemory" };
     for (const char *k : kernel32_rtl) if (!strcmp(name, k)) return false;
