@@ -1803,10 +1803,12 @@ public:
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < inputs_.size(); i++) {
                 if (inputs_[i].id == id) {
+                    DWORD removed_z = inputs_[i].zorder;
                     drop_type = inputs_[i].type;
                     drop_attrs = inputs_[i].attrs;
                     drop_sample = inputs_[i].sample;
                     inputs_.erase(inputs_.begin() + (ptrdiff_t)i);
+                    for (auto &rem : inputs_) if (rem.zorder > removed_z) rem.zorder--;
                     goto removed;
                 }
             }
@@ -1823,7 +1825,7 @@ public:
         if (!ids) return E_POINTER;
         if (!n) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
-        if (inputs_.size() + n > EVR_MAX_INPUT_STREAMS) return E_INVALIDARG;
+        if (n > EVR_MAX_INPUT_STREAMS || inputs_.size() > EVR_MAX_INPUT_STREAMS - n) return E_INVALIDARG;
         for (DWORD i = 0; i < n; i++) {
             if (find_stream_locked(ids[i])) return E_INVALIDARG;
             for (DWORD j = 0; j < i; j++) if (ids[j] == ids[i]) return E_INVALIDARG;
@@ -2332,7 +2334,11 @@ HRESULT WINAPI PresenterDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
     if (!video && !ar) return E_POINTER;
     tt::ScopedLock l(p_->lock_);
     if (video) { video->cx = (LONG)p_->w_; video->cy = (LONG)p_->h_; }
-    if (ar) { ar->cx = (LONG)(p_->w_ * p_->par_n_); ar->cy = (LONG)(p_->h_ * p_->par_d_); }
+    if (ar) {
+        uint64_t ax = (uint64_t)p_->w_ * p_->par_n_, ay = (uint64_t)p_->h_ * p_->par_d_;
+        while (ax > (uint64_t)INT32_MAX || ay > (uint64_t)INT32_MAX) { ax >>= 1; ay >>= 1; }
+        ar->cx = (LONG)ax; ar->cy = (LONG)ay;
+    }
     return S_OK;
 }
 HRESULT WINAPI PresenterDisplay::GetIdealVideoSize(SIZE *min, SIZE *max)

@@ -34,7 +34,8 @@ TT_GUID(IID_IDXVAHD_VideoProcessor, 0x95f4edf4, 0x6e03, 0x4cd7, 0xbe, 0x1b, 0x30
 TT_GUID(DXVA2_VideoProcSoftwareDevice_, 0x4553d47f, 0xee7e, 0x4e3f, 0x94, 0x75, 0xdb, 0xf1, 0x37, 0x6c, 0x48, 0x10);
 
 constexpr HRESULT E_NOTIMPL_ = (HRESULT)0x80004001;
-constexpr HRESULT ERROR_GRAPHICS_OPM_NOT_SUPPORTED_ = (HRESULT)0xC0262501;
+constexpr HRESULT ERROR_GRAPHICS_OPM_NOT_SUPPORTED_ = (HRESULT)0xC0262500;
+constexpr HRESULT ERROR_GRAPHICS_COPP_NOT_SUPPORTED_ = (HRESULT)0xC0262501;
 constexpr HRESULT DXVA2_MF_E_NO_MORE_TYPES_ = (HRESULT)0xC00D36B9;
 enum : DWORD { DXVA2_VideoDecoderRenderTarget = 0, DXVA2_VideoProcessorRenderTarget = 1, DXVA2_VideoSoftwareRenderTarget = 2 };
 
@@ -595,7 +596,7 @@ public:
                 ? d3d9_create_render_target(d3d_dev_, w, h, fmt, &surfaces[i], shared)
                 : d3d9_create_offscreen(d3d_dev_, w, h, fmt, pool, &surfaces[i], shared);
             if (hr < 0) {
-                for (UINT j = 0; j < i; j++) { tt_d3d::unk(surfaces[j])->Release(); surfaces[j] = nullptr; }
+                for (UINT j = 0; j < i; j++) { if (surfaces[j]) tt_d3d::unk(surfaces[j])->Release(); surfaces[j] = nullptr; }
                 surfaces[i] = nullptr;
                 return hr;
             }
@@ -699,47 +700,55 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT si
     if (!data) return E_POINTER;
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
-        return dev_->has_plugin_ ? dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, data) : E_INVALIDARG;
+        if (!dev_->has_plugin_) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        return dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, data);
     }
+    /* Validate state, size, and field constraints before invoking any plugin or mutating cache. */
+    DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect = {};
+    DXVAHD_BLT_STATE_BACKGROUND_COLOR_DATA_ bg_color = {};
+    DXVAHD_BLT_STATE_OUTPUT_COLOR_SPACE_DATA_ out_cs = {};
+    DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ alpha_fill = {};
+    DXVAHD_BLT_STATE_CONSTRICTION_DATA_ constriction = {};
+    switch (state) {
+    case 0 /* TARGET_RECT */:
+        if (size != sizeof(target_rect)) return E_INVALIDARG;
+        memcpy(&target_rect, data, sizeof(target_rect));
+        break;
+    case 1 /* BACKGROUND_COLOR */:
+        if (size != sizeof(bg_color)) return E_INVALIDARG;
+        memcpy(&bg_color, data, sizeof(bg_color));
+        break;
+    case 2 /* OUTPUT_COLOR_SPACE */:
+        if (size != sizeof(out_cs)) return E_INVALIDARG;
+        memcpy(&out_cs, data, sizeof(out_cs));
+        break;
+    case 3 /* ALPHA_FILL */:
+        if (size != sizeof(alpha_fill)) return E_INVALIDARG;
+        memcpy(&alpha_fill, data, sizeof(alpha_fill));
+        if (alpha_fill.Mode > 3 || (alpha_fill.Mode == 3 && alpha_fill.StreamNumber >= streams_.size())) return E_INVALIDARG;
+        break;
+    case 4 /* CONSTRICTION */:
+        if (size != sizeof(constriction)) return E_INVALIDARG;
+        memcpy(&constriction, data, sizeof(constriction));
+        if (constriction.Enable && (constriction.Size.cx <= 0 || constriction.Size.cy <= 0)) return E_INVALIDARG;
+        break;
+    default:
+        return E_INVALIDARG;
+    }
+    tt::ScopedLock l(lock_);
     if (dev_->has_plugin_) {
         HRESULT hr = dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, data);
         if (hr < 0) return hr;
     }
-    tt::ScopedLock l(lock_);
     switch (state) {
-    case 0 /* TARGET_RECT */:
-        if (size != sizeof(target_rect_)) return E_INVALIDARG;
-        memcpy(&target_rect_, data, sizeof(target_rect_));
-        return S_OK;
-    case 1 /* BACKGROUND_COLOR */:
-        if (size != sizeof(bg_color_)) return E_INVALIDARG;
-        memcpy(&bg_color_, data, sizeof(bg_color_));
-        return S_OK;
-    case 2 /* OUTPUT_COLOR_SPACE */:
-        if (size != sizeof(out_cs_)) return E_INVALIDARG;
-        memcpy(&out_cs_, data, sizeof(out_cs_));
-        return S_OK;
-    case 3 /* ALPHA_FILL */: {
-        if (size != sizeof(alpha_fill_)) return E_INVALIDARG;
-        DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (d.Mode > 3 || (d.Mode == 3 && d.StreamNumber >= streams_.size())) return E_INVALIDARG;
-        alpha_fill_ = d;
-        return S_OK;
+    case 0: target_rect_ = target_rect; break;
+    case 1: bg_color_ = bg_color; break;
+    case 2: out_cs_ = out_cs; break;
+    case 3: alpha_fill_ = alpha_fill; break;
+    case 4: constriction_ = constriction; break;
     }
-    case 4 /* CONSTRICTION */: {
-        if (size != sizeof(constriction_)) return E_INVALIDARG;
-        DXVAHD_BLT_STATE_CONSTRICTION_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (d.Enable && (d.Size.cx <= 0 || d.Size.cy <= 0)) return E_INVALIDARG;
-        constriction_ = d;
-        return S_OK;
-    }
-    case 1000 /* PRIVATE */:
-        return dev_->has_plugin_ ? S_OK : E_INVALIDARG;
-    default:
-        return E_INVALIDARG;
-    }
+    return S_OK;
 }
 HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT size, void *data)
 {
@@ -766,89 +775,106 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     if (stream >= streams_.size()) return E_INVALIDARG;
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
-        return dev_->has_plugin_ ? dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, data) : E_INVALIDARG;
+        if (!dev_->has_plugin_) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        return dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, data);
     }
+    /* Validate state, size, and field constraints before invoking any plugin or mutating cache. */
+    DXVAHD_STREAM_STATE_D3DFORMAT_DATA_ fmt = {};
+    DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ frame_fmt = {};
+    DXVAHD_STREAM_STATE_INPUT_COLOR_SPACE_DATA_ color_space = {};
+    DXVAHD_STREAM_STATE_OUTPUT_RATE_DATA_ output_rate = {};
+    DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ src_rect = {};
+    DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst_rect = {};
+    DXVAHD_STREAM_STATE_ALPHA_DATA_ alpha = {};
+    DXVAHD_STREAM_STATE_PALETTE_DATA_ palette = {};
+    DXVAHD_STREAM_STATE_LUMA_KEY_DATA_ luma_key = {};
+    DXVAHD_STREAM_STATE_ASPECT_RATIO_DATA_ aspect = {};
+    DXVAHD_STREAM_STATE_FILTER_DATA_ filter_data = {};
+    switch (state) {
+    case 0 /* D3DFORMAT */:
+        if (size != sizeof(fmt)) return E_INVALIDARG;
+        memcpy(&fmt, data, sizeof(fmt));
+        break;
+    case 1 /* FRAME_FORMAT */:
+        if (size != sizeof(frame_fmt)) return E_INVALIDARG;
+        memcpy(&frame_fmt, data, sizeof(frame_fmt));
+        if (frame_fmt.FrameFormat > 2) return E_INVALIDARG;
+        break;
+    case 2 /* INPUT_COLOR_SPACE */:
+        if (size != sizeof(color_space)) return E_INVALIDARG;
+        memcpy(&color_space, data, sizeof(color_space));
+        break;
+    case 3 /* OUTPUT_RATE */:
+        if (size != sizeof(output_rate)) return E_INVALIDARG;
+        memcpy(&output_rate, data, sizeof(output_rate));
+        if (output_rate.OutputRate > 2) return E_INVALIDARG;
+        break;
+    case 4 /* SOURCE_RECT */:
+        if (size != sizeof(src_rect)) return E_INVALIDARG;
+        memcpy(&src_rect, data, sizeof(src_rect));
+        break;
+    case 5 /* DESTINATION_RECT */:
+        if (size != sizeof(dst_rect)) return E_INVALIDARG;
+        memcpy(&dst_rect, data, sizeof(dst_rect));
+        break;
+    case 6 /* ALPHA */:
+        if (size != sizeof(alpha)) return E_INVALIDARG;
+        memcpy(&alpha, data, sizeof(alpha));
+        if (alpha.Enable && !(alpha.Alpha >= 0.0f && alpha.Alpha <= 1.0f)) return E_INVALIDARG;
+        break;
+    case 7 /* PALETTE */:
+        if (size != sizeof(palette)) return E_INVALIDARG;
+        memcpy(&palette, data, sizeof(palette));
+        if (palette.Count > 256 || (palette.Count && !palette.pEntries)) return E_INVALIDARG;
+        break;
+    case 8 /* LUMA_KEY */:
+        if (size != sizeof(luma_key)) return E_INVALIDARG;
+        memcpy(&luma_key, data, sizeof(luma_key));
+        break;
+    case 9 /* ASPECT_RATIO */:
+        if (size != sizeof(aspect)) return E_INVALIDARG;
+        memcpy(&aspect, data, sizeof(aspect));
+        break;
+    case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
+        UINT idx = state - 100;
+        if (size != sizeof(filter_data)) return E_INVALIDARG;
+        memcpy(&filter_data, data, sizeof(filter_data));
+        if (!dev_->has_plugin_) {
+            DXVAHD_FILTER_RANGE_DATA_ r;
+            if (!dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
+            if (filter_data.Enable && (filter_data.Level < r.Minimum || filter_data.Level > r.Maximum)) return E_INVALIDARG;
+        }
+        break;
+    }
+    default:
+        return E_INVALIDARG;
+    }
+    tt::ScopedLock l(lock_);
     if (dev_->has_plugin_) {
         HRESULT hr = dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, data);
         if (hr < 0) return hr;
     }
-    tt::ScopedLock l(lock_);
     StreamState &s = streams_[stream];
     switch (state) {
-    case 0 /* D3DFORMAT */:
-        if (size != sizeof(s.fmt)) return E_INVALIDARG;
-        memcpy(&s.fmt, data, sizeof(s.fmt));
-        return S_OK;
-    case 1 /* FRAME_FORMAT */: {
-        if (size != sizeof(s.frame_fmt)) return E_INVALIDARG;
-        DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (d.FrameFormat > 2) return E_INVALIDARG;
-        s.frame_fmt = d;
-        return S_OK;
+    case 0: s.fmt = fmt; break;
+    case 1: s.frame_fmt = frame_fmt; break;
+    case 2: s.color_space = color_space; break;
+    case 3: s.output_rate = output_rate; break;
+    case 4: s.src_rect = src_rect; break;
+    case 5: s.dst_rect = dst_rect; break;
+    case 6: s.alpha = alpha; break;
+    case 7:
+        if (palette.Count) s.palette.assign(palette.pEntries, palette.pEntries + palette.Count);
+        else s.palette.clear();
+        break;
+    case 8: s.luma_key = luma_key; break;
+    case 9: s.aspect = aspect; break;
+    case 100: case 101: case 102: case 103: case 104: case 105: case 106:
+        s.filters[state - 100] = filter_data;
+        break;
     }
-    case 2 /* INPUT_COLOR_SPACE */:
-        if (size != sizeof(s.color_space)) return E_INVALIDARG;
-        memcpy(&s.color_space, data, sizeof(s.color_space));
-        return S_OK;
-    case 3 /* OUTPUT_RATE */: {
-        if (size != sizeof(s.output_rate)) return E_INVALIDARG;
-        DXVAHD_STREAM_STATE_OUTPUT_RATE_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (d.OutputRate > 2) return E_INVALIDARG;
-        s.output_rate = d;
-        return S_OK;
-    }
-    case 4 /* SOURCE_RECT */:
-        if (size != sizeof(s.src_rect)) return E_INVALIDARG;
-        memcpy(&s.src_rect, data, sizeof(s.src_rect));
-        return S_OK;
-    case 5 /* DESTINATION_RECT */:
-        if (size != sizeof(s.dst_rect)) return E_INVALIDARG;
-        memcpy(&s.dst_rect, data, sizeof(s.dst_rect));
-        return S_OK;
-    case 6 /* ALPHA */: {
-        if (size != sizeof(s.alpha)) return E_INVALIDARG;
-        DXVAHD_STREAM_STATE_ALPHA_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (d.Enable && (d.Alpha < 0.0f || d.Alpha > 1.0f)) return E_INVALIDARG;
-        s.alpha = d;
-        return S_OK;
-    }
-    case 7 /* PALETTE */: {
-        if (size != sizeof(DXVAHD_STREAM_STATE_PALETTE_DATA_)) return E_INVALIDARG;
-        DXVAHD_STREAM_STATE_PALETTE_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (d.Count > 256 || (d.Count && !d.pEntries)) return E_INVALIDARG;
-        s.palette.assign(d.pEntries, d.pEntries + d.Count);
-        return S_OK;
-    }
-    case 8 /* LUMA_KEY */:
-        if (size != sizeof(s.luma_key)) return E_INVALIDARG;
-        memcpy(&s.luma_key, data, sizeof(s.luma_key));
-        return S_OK;
-    case 9 /* ASPECT_RATIO */:
-        if (size != sizeof(s.aspect)) return E_INVALIDARG;
-        memcpy(&s.aspect, data, sizeof(s.aspect));
-        return S_OK;
-    case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
-        UINT idx = state - 100;
-        if (size != sizeof(DXVAHD_STREAM_STATE_FILTER_DATA_)) return E_INVALIDARG;
-        DXVAHD_STREAM_STATE_FILTER_DATA_ d;
-        memcpy(&d, data, sizeof d);
-        if (!dev_->has_plugin_) {
-            DXVAHD_FILTER_RANGE_DATA_ r;
-            if (!dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
-            if (d.Enable && (d.Level < r.Minimum || d.Level > r.Maximum)) return E_INVALIDARG;
-        }
-        s.filters[idx] = d;
-        return S_OK;
-    }
-    case 1000 /* PRIVATE */:
-        return dev_->has_plugin_ ? S_OK : E_INVALIDARG;
-    default:
-        return E_INVALIDARG;
-    }
+    return S_OK;
 }
 HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UINT state, UINT size, void *data)
 {
@@ -971,7 +997,7 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromHMONITOR(HMONITOR m, UINT vos, UL
     if (array_out) *array_out = nullptr;
     if (!num_out || !array_out) return E_POINTER;
     if (vos > 2 || !valid_monitor(m)) return E_INVALIDARG;
-    return ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
+    return vos == 0 ? ERROR_GRAPHICS_COPP_NOT_SUPPORTED_ : ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
 }
 
 static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnknown *dev, UINT vos, ULONG *num_out, void ***array_out)
@@ -980,9 +1006,13 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnkno
     if (array_out) *array_out = nullptr;
     if (!dev || !num_out || !array_out) return E_POINTER;
     if (vos > 2) return E_INVALIDARG;
-    HMONITOR m = device_monitor(dev);
+    void *d3d9 = nullptr;
+    HRESULT hr = dev->QueryInterface(IID_IDirect3DDevice9_, &d3d9);
+    if (hr < 0 || !d3d9) return hr < 0 ? hr : E_NOINTERFACE;
+    HMONITOR m = device_monitor((tt::IUnknown *)d3d9);
+    tt_d3d::unk(d3d9)->Release();
     if (!valid_monitor(m)) return E_INVALIDARG;
-    return ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
+    return vos == 0 ? ERROR_GRAPHICS_COPP_NOT_SUPPORTED_ : ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
 }
 
 TT_EXPORTS("kernel32", dxva2,

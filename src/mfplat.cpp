@@ -1583,13 +1583,13 @@ public:
     {
         tt::ScopedLock l(lock_);
         UINT64 rcomp = d3d12_fence_completed(ready_fence_);
-        if (rcomp == ~(UINT64)0) return (HRESULT)0x887A0005;   /* DXGI_ERROR_DEVICE_REMOVED */
+        UINT64 relcomp = d3d12_fence_completed(release_fence_);
+        if (rcomp == ~(UINT64)0 || relcomp == ~(UINT64)0) return (HRESULT)0x887A0005;   /* DXGI_ERROR_DEVICE_REMOVED */
         if (ready_enqueued_ || rcomp >= ready_val_) {
             ready_val_ = (rcomp >= ready_val_ ? rcomp : ready_val_) + 1;
             ready_enqueued_ = false;
         }
-        UINT64 relcomp = d3d12_fence_completed(release_fence_);
-        if (relcomp != ~(UINT64)0 && relcomp > release_val_) release_val_ = relcomp;
+        if (relcomp > release_val_) release_val_ = relcomp;
         return S_OK;
     }
 };

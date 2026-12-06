@@ -402,7 +402,8 @@ static bool lz32_name(const char *n)
 }
 static bool dxva2_name(const char *n)
 {
-    return !strncmp(n, "DXVA2", 5) || !strncmp(n, "GetNumberOfPhysicalMonitors", 27) ||
+    return !strncmp(n, "DXVA2", 5) || !strncmp(n, "DXVAHD_", 7) || !strncmp(n, "OPM", 3) ||
+           !strncmp(n, "GetNumberOfPhysicalMonitors", 27) ||
            !strncmp(n, "GetPhysicalMonitors", 19) || !strncmp(n, "DestroyPhysicalMonitor", 22) ||
            !strcmp(n, "DegaussMonitor") || !strcmp(n, "GetCapabilitiesStringLength") ||
            !strcmp(n, "CapabilitiesRequestAndCapabilitiesReply") || !strncmp(n, "GetMonitor", 10) ||
