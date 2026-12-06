@@ -18,6 +18,7 @@
 #include <mftransform.h>
 #include <evr.h>
 #include <d3d9types.h>
+#include <vfw.h>
 
 static int fails;
 static const GUID null_guid = { 0 };
@@ -1726,6 +1727,639 @@ static void test_wave_media_sink(void)
     FreeLibrary(hsrcsnk);
 }
 
+/* ------------------------------------------------------------------ avifil32.dll (Topic 406) */
+static BOOL eat_has_export(HMODULE mod, const char *name)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    DWORD sz  = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+    if (!rva || !sz) return FALSE;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + rva);
+    const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+        const char *en = (const char *)(base + names[i]);
+        if (!strcmp(en, name)) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL write_raw_file(const WCHAR *path, const void *data, DWORD size)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, data, size, &wr, NULL) && wr == size;
+    CloseHandle(h);
+    return ok;
+}
+
+static int g_avisave_cb_calls;
+static BOOL WINAPI avisave_test_cb(int pct)
+{
+    (void)pct;
+    g_avisave_cb_calls++;
+    return FALSE;
+}
+
+static void test_avifil32(void)
+{
+    HMODULE hav = LoadLibraryA("avifil32.dll");
+    CHECK(hav != NULL);
+    if (!hav) return;
+
+    /* 1. Synthetic PE IMAGE_EXPORT_DIRECTORY walk + GetProcAddress parity */
+    static const char *const req_exports[] = {
+        "AVIFileInit", "AVIFileExit", "DllGetClassObject", "DllCanUnloadNow",
+        "DllRegisterServer", "DllUnregisterServer",
+        "AVIFileOpen", "AVIFileOpenA", "AVIFileOpenW", "AVIFileAddRef", "AVIFileRelease",
+        "AVIFileInfo", "AVIFileInfoA", "AVIFileInfoW", "AVIFileGetStream",
+        "AVIFileCreateStream", "AVIFileCreateStreamA", "AVIFileCreateStreamW",
+        "AVIFileReadData", "AVIFileWriteData", "AVIFileEndRecord",
+        "AVIMakeFileFromStreams", "AVIBuildFilter", "AVIBuildFilterA", "AVIBuildFilterW",
+        "AVIClearClipboard", "AVIGetFromClipboard", "AVIPutFileOnClipboard", "AVIMakeStreamFromClipboard",
+        "AVISaveOptions", "AVISaveOptionsFree", "AVISaveV", "AVISaveVA", "AVISaveVW",
+        "AVISave", "AVISaveA", "AVISaveW", "AVIMakeCompressedStream",
+        "AVIStreamAddRef", "AVIStreamRelease", "AVIStreamInfo", "AVIStreamInfoA", "AVIStreamInfoW",
+        "AVIStreamStart", "AVIStreamLength", "AVIStreamTimeToSample", "AVIStreamSampleToTime",
+        "AVIStreamBeginStreaming", "AVIStreamEndStreaming", "AVIStreamRead", "AVIStreamWrite",
+        "AVIStreamReadFormat", "AVIStreamSetFormat", "AVIStreamReadData", "AVIStreamWriteData",
+        "AVIStreamFindSample", "AVIStreamOpenFromFile", "AVIStreamOpenFromFileA", "AVIStreamOpenFromFileW",
+        "AVIStreamCreate", "AVIStreamGetFrameOpen", "AVIStreamGetFrame", "AVIStreamGetFrameClose",
+        "CreateEditableStream", "EditStreamClone", "EditStreamCopy", "EditStreamCut", "EditStreamPaste",
+        "EditStreamSetInfo", "EditStreamSetInfoA", "EditStreamSetInfoW",
+        "EditStreamSetName", "EditStreamSetNameA", "EditStreamSetNameW",
+    };
+    for (size_t i = 0; i < sizeof(req_exports) / sizeof(req_exports[0]); i++) {
+        CHECK(eat_has_export(hav, req_exports[i]));
+        CHECK(GetProcAddress(hav, req_exports[i]) != NULL);
+    }
+
+    /* Data exports (GUIDs) resolved by GetProcAddress */
+    const GUID *pIID_AVIFile = (const GUID *)(void *)GetProcAddress(hav, "IID_IAVIFile");
+    const GUID *pIID_AVIStream = (const GUID *)(void *)GetProcAddress(hav, "IID_IAVIStream");
+    const GUID *pIID_GetFrame = (const GUID *)(void *)GetProcAddress(hav, "IID_IGetFrame");
+    const GUID *pIID_EditStream = (const GUID *)(void *)GetProcAddress(hav, "IID_IAVIEditStream");
+    const GUID *pCLSID_UnMarshal = (const GUID *)(void *)GetProcAddress(hav, "CLSID_AVISimpleUnMarshal");
+    CHECK(pIID_AVIFile && IsEqualGUID(pIID_AVIFile, &IID_IAVIFile));
+    CHECK(pIID_AVIStream && IsEqualGUID(pIID_AVIStream, &IID_IAVIStream));
+    CHECK(pIID_GetFrame && IsEqualGUID(pIID_GetFrame, &IID_IGetFrame));
+    CHECK(pIID_EditStream && IsEqualGUID(pIID_EditStream, &IID_IAVIEditStream));
+    CHECK(pCLSID_UnMarshal && pCLSID_UnMarshal->Data1 == 0x00020009);
+
+    /* Load function pointers */
+    typedef void    (WINAPI *pAVIFileInit_t)(void);
+    typedef void    (WINAPI *pAVIFileExit_t)(void);
+    typedef HRESULT (WINAPI *pAVIFileOpenW_t)(PAVIFILE *, LPCWSTR, UINT, LPCLSID);
+    typedef HRESULT (WINAPI *pAVIFileOpenA_t)(PAVIFILE *, LPCSTR, UINT, LPCLSID);
+    typedef ULONG   (WINAPI *pAVIFileAddRef_t)(PAVIFILE);
+    typedef ULONG   (WINAPI *pAVIFileRelease_t)(PAVIFILE);
+    typedef HRESULT (WINAPI *pAVIFileInfoW_t)(PAVIFILE, LPAVIFILEINFOW, LONG);
+    typedef HRESULT (WINAPI *pAVIFileInfoA_t)(PAVIFILE, LPAVIFILEINFOA, LONG);
+    typedef HRESULT (WINAPI *pAVIFileGetStream_t)(PAVIFILE, PAVISTREAM *, DWORD, LONG);
+    typedef HRESULT (WINAPI *pAVIFileCreateStreamW_t)(PAVIFILE, PAVISTREAM *, AVISTREAMINFOW *);
+    typedef HRESULT (WINAPI *pAVIFileWriteData_t)(PAVIFILE, DWORD, LPVOID, LONG);
+    typedef HRESULT (WINAPI *pAVIFileReadData_t)(PAVIFILE, DWORD, LPVOID, LONG *);
+    typedef HRESULT (WINAPI *pAVIFileEndRecord_t)(PAVIFILE);
+    typedef ULONG   (WINAPI *pAVIStreamRelease_t)(PAVISTREAM);
+    typedef HRESULT (WINAPI *pAVIStreamInfoW_t)(PAVISTREAM, LPAVISTREAMINFOW, LONG);
+    typedef HRESULT (WINAPI *pAVIStreamInfoA_t)(PAVISTREAM, LPAVISTREAMINFOA, LONG);
+    typedef LONG    (WINAPI *pAVIStreamStart_t)(PAVISTREAM);
+    typedef LONG    (WINAPI *pAVIStreamLength_t)(PAVISTREAM);
+    typedef LONG    (WINAPI *pAVIStreamSampleToTime_t)(PAVISTREAM, LONG);
+    typedef LONG    (WINAPI *pAVIStreamTimeToSample_t)(PAVISTREAM, LONG);
+    typedef LONG    (WINAPI *pAVIStreamFindSample_t)(PAVISTREAM, LONG, LONG);
+    typedef HRESULT (WINAPI *pAVIStreamBeginStreaming_t)(PAVISTREAM, LONG, LONG, LONG);
+    typedef HRESULT (WINAPI *pAVIStreamEndStreaming_t)(PAVISTREAM);
+    typedef HRESULT (WINAPI *pAVIStreamSetFormat_t)(PAVISTREAM, LONG, LPVOID, LONG);
+    typedef HRESULT (WINAPI *pAVIStreamReadFormat_t)(PAVISTREAM, LONG, LPVOID, LONG *);
+    typedef HRESULT (WINAPI *pAVIStreamWrite_t)(PAVISTREAM, LONG, LONG, LPVOID, LONG, DWORD, LONG *, LONG *);
+    typedef HRESULT (WINAPI *pAVIStreamRead_t)(PAVISTREAM, LONG, LONG, LPVOID, LONG, LONG *, LONG *);
+    typedef HRESULT (WINAPI *pAVIStreamWriteData_t)(PAVISTREAM, DWORD, LPVOID, LONG);
+    typedef HRESULT (WINAPI *pAVIStreamReadData_t)(PAVISTREAM, DWORD, LPVOID, LONG *);
+    typedef PGETFRAME (WINAPI *pAVIStreamGetFrameOpen_t)(PAVISTREAM, LPBITMAPINFOHEADER);
+    typedef LPVOID  (WINAPI *pAVIStreamGetFrame_t)(PGETFRAME, LONG);
+    typedef HRESULT (WINAPI *pAVIStreamGetFrameClose_t)(PGETFRAME);
+    typedef HRESULT (WINAPI *pCreateEditableStream_t)(PAVISTREAM *, PAVISTREAM);
+    typedef HRESULT (WINAPI *pEditStreamCopy_t)(PAVISTREAM, LONG *, LONG *, PAVISTREAM *);
+    typedef HRESULT (WINAPI *pEditStreamCut_t)(PAVISTREAM, LONG *, LONG *, PAVISTREAM *);
+    typedef HRESULT (WINAPI *pEditStreamPaste_t)(PAVISTREAM, LONG *, LONG *, PAVISTREAM, LONG, LONG);
+    typedef HRESULT (WINAPI *pEditStreamClone_t)(PAVISTREAM, PAVISTREAM *);
+    typedef HRESULT (WINAPI *pEditStreamSetNameW_t)(PAVISTREAM, LPCWSTR);
+    typedef HRESULT (WINAPI *pEditStreamSetNameA_t)(PAVISTREAM, LPCSTR);
+    typedef HRESULT (WINAPI *pAVIMakeFileFromStreams_t)(PAVIFILE *, int, PAVISTREAM *);
+    typedef HRESULT (WINAPI *pAVIBuildFilterW_t)(LPWSTR, LONG, BOOL);
+    typedef HRESULT (WINAPI *pAVIBuildFilterA_t)(LPSTR, LONG, BOOL);
+    typedef HRESULT (WINAPI *pAVIPutFileOnClipboard_t)(PAVIFILE);
+    typedef HRESULT (WINAPI *pAVIGetFromClipboard_t)(PAVIFILE *);
+    typedef HRESULT (WINAPI *pAVIClearClipboard_t)(void);
+    typedef INT_PTR (WINAPI *pAVISaveOptions_t)(HWND, UINT, int, PAVISTREAM *, LPAVICOMPRESSOPTIONS *);
+    typedef HRESULT (WINAPI *pAVISaveOptionsFree_t)(int, LPAVICOMPRESSOPTIONS *);
+    typedef HRESULT (CDECL  *pAVISaveA_t)(LPCSTR, CLSID *, AVISAVECALLBACK, int, PAVISTREAM, LPAVICOMPRESSOPTIONS, ...);
+    typedef HRESULT (WINAPI *pDllGetClassObject_t)(REFCLSID, REFIID, void **);
+
+#define GPA(fn) p##fn##_t fn##_p = (p##fn##_t)(void *)GetProcAddress(hav, #fn)
+    GPA(AVIFileInit); GPA(AVIFileExit); GPA(AVIFileOpenW); GPA(AVIFileOpenA);
+    GPA(AVIFileAddRef); GPA(AVIFileRelease); GPA(AVIFileInfoW); GPA(AVIFileInfoA);
+    GPA(AVIFileGetStream); GPA(AVIFileCreateStreamW); GPA(AVIFileWriteData);
+    GPA(AVIFileReadData); GPA(AVIFileEndRecord);
+    GPA(AVIStreamRelease); GPA(AVIStreamInfoW); GPA(AVIStreamInfoA);
+    GPA(AVIStreamStart); GPA(AVIStreamLength); GPA(AVIStreamSampleToTime);
+    GPA(AVIStreamTimeToSample); GPA(AVIStreamFindSample);
+    GPA(AVIStreamBeginStreaming); GPA(AVIStreamEndStreaming);
+    GPA(AVIStreamSetFormat); GPA(AVIStreamReadFormat); GPA(AVIStreamWrite);
+    GPA(AVIStreamRead); GPA(AVIStreamWriteData); GPA(AVIStreamReadData);
+    GPA(AVIStreamGetFrameOpen); GPA(AVIStreamGetFrame); GPA(AVIStreamGetFrameClose);
+    GPA(CreateEditableStream); GPA(EditStreamCopy); GPA(EditStreamCut);
+    GPA(EditStreamPaste); GPA(EditStreamClone); GPA(EditStreamSetNameW); GPA(EditStreamSetNameA);
+    GPA(AVIMakeFileFromStreams); GPA(AVIBuildFilterW); GPA(AVIBuildFilterA);
+    GPA(AVIPutFileOnClipboard); GPA(AVIGetFromClipboard); GPA(AVIClearClipboard);
+    GPA(AVISaveOptions); GPA(AVISaveOptionsFree); GPA(AVISaveA); GPA(DllGetClassObject);
+#undef GPA
+
+    /* Verify COM class factory for CLSID_AVIFile */
+    {
+        IClassFactory *cf = NULL;
+        IAVIFile *af = NULL;
+        IPersistFile *pf = NULL;
+        CHECK(DllGetClassObject_p(&CLSID_AVIFile, &IID_IClassFactory, (void **)&cf) == S_OK && cf);
+        if (cf) {
+            CHECK(IClassFactory_CreateInstance(cf, NULL, &IID_IAVIFile, (void **)&af) == S_OK && af);
+            if (af) {
+                CHECK(af->lpVtbl->QueryInterface(af, &IID_IPersistFile, (void **)&pf) == S_OK && pf);
+                if (pf) IPersistFile_Release(pf);
+                af->lpVtbl->Release(af);
+            }
+            IClassFactory_Release(cf);
+        }
+    }
+
+    AVIFileInit_p();
+
+    const WCHAR *avi_path = L"avifil32_roundtrip.avi";
+    const char  *save_path = "avifil32_saved.avi";
+    const WCHAR *rle_path = L"avifil32_rle8.avi";
+
+    /* 2. End-to-end write -> readback roundtrip (24-bit BI_RGB 16x16 video + PCM audio) */
+    BYTE frames[4][16 * 16 * 3];
+    for (int f = 0; f < 4; f++) {
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                BYTE *px = &frames[f][(y * 16 + x) * 3];
+                px[0] = (BYTE)(f * 50 + x);          /* B */
+                px[1] = (BYTE)(f * 30 + y * 8);      /* G */
+                px[2] = (BYTE)(200 - f * 40 + x);    /* R */
+            }
+        }
+    }
+    short pcm_samples[800];
+    for (int i = 0; i < 800; i++) pcm_samples[i] = (short)((i * 137) - 20000);
+
+    {
+        PAVIFILE pf = NULL;
+        CHECK(AVIFileOpenW_p(&pf, avi_path, OF_CREATE | OF_WRITE, NULL) == AVIERR_OK && pf);
+        if (pf) {
+            /* Video stream */
+            AVISTREAMINFOW vsi;
+            memset(&vsi, 0, sizeof vsi);
+            vsi.fccType = streamtypeVIDEO;
+            vsi.fccHandler = comptypeDIB;
+            vsi.dwScale = 1;
+            vsi.dwRate = 25;
+            vsi.dwSuggestedBufferSize = sizeof(frames[0]);
+            vsi.rcFrame.right = 16;
+            vsi.rcFrame.bottom = 16;
+            wcscpy(vsi.szName, L"TestVideo");
+
+            PAVISTREAM vstm = NULL;
+            CHECK(AVIFileCreateStreamW_p(pf, &vstm, &vsi) == AVIERR_OK && vstm);
+            BITMAPINFOHEADER bih;
+            memset(&bih, 0, sizeof bih);
+            bih.biSize = sizeof bih;
+            bih.biWidth = 16;
+            bih.biHeight = 16;
+            bih.biPlanes = 1;
+            bih.biBitCount = 24;
+            bih.biCompression = BI_RGB;
+            bih.biSizeImage = sizeof(frames[0]);
+            CHECK(AVIStreamSetFormat_p(vstm, 0, &bih, sizeof bih) == AVIERR_OK);
+
+            for (int f = 0; f < 4; f++) {
+                LONG sw = 0, bw = 0;
+                DWORD flg = (f == 0 || f == 2) ? AVIIF_KEYFRAME : 0;
+                CHECK(AVIStreamWrite_p(vstm, f, 1, frames[f], sizeof(frames[f]), flg, &sw, &bw) == AVIERR_OK);
+                CHECK(sw == 1 && bw == (LONG)sizeof(frames[f]));
+            }
+            const char sdata[] = "STRMDATA";
+            CHECK(AVIStreamWriteData_p(vstm, mmioFOURCC('T','S','T','D'), (void *)sdata, 8) == AVIERR_OK);
+
+            /* Audio stream (8000 Hz 16-bit mono PCM) */
+            AVISTREAMINFOW asi;
+            memset(&asi, 0, sizeof asi);
+            asi.fccType = streamtypeAUDIO;
+            asi.dwScale = 1;
+            asi.dwRate = 8000;
+            asi.dwSampleSize = 2;
+            wcscpy(asi.szName, L"TestAudio");
+
+            PAVISTREAM astm = NULL;
+            CHECK(AVIFileCreateStreamW_p(pf, &astm, &asi) == AVIERR_OK && astm);
+            WAVEFORMATEX wfx;
+            memset(&wfx, 0, sizeof wfx);
+            wfx.wFormatTag = WAVE_FORMAT_PCM;
+            wfx.nChannels = 1;
+            wfx.nSamplesPerSec = 8000;
+            wfx.wBitsPerSample = 16;
+            wfx.nBlockAlign = 2;
+            wfx.nAvgBytesPerSec = 16000;
+            CHECK(AVIStreamSetFormat_p(astm, 0, &wfx, sizeof wfx) == AVIERR_OK);
+            LONG sw = 0, bw = 0;
+            CHECK(AVIStreamWrite_p(astm, 0, 400, pcm_samples, 800, AVIIF_KEYFRAME, &sw, &bw) == AVIERR_OK && sw == 400 && bw == 800);
+            CHECK(AVIStreamWrite_p(astm, 400, 400, pcm_samples + 400, 800, AVIIF_KEYFRAME, &sw, &bw) == AVIERR_OK && sw == 400 && bw == 800);
+
+            const char fdata[] = "FILEDATA";
+            CHECK(AVIFileWriteData_p(pf, mmioFOURCC('F','D','A','T'), (void *)fdata, 8) == AVIERR_OK);
+            CHECK(AVIFileEndRecord_p(pf) == AVIERR_OK);
+
+            AVIStreamRelease_p(astm);
+            AVIStreamRelease_p(vstm);
+            AVIFileAddRef_p(pf);
+            CHECK(AVIFileRelease_p(pf) == 1);
+            CHECK(AVIFileRelease_p(pf) == 0);
+        }
+    }
+
+    /* Re-open for reading and verify everything */
+    {
+        PAVIFILE pf = NULL;
+        CHECK(AVIFileOpenW_p(&pf, avi_path, OF_READ, NULL) == AVIERR_OK && pf);
+        if (pf) {
+            AVIFILEINFOW fiw;
+            AVIFILEINFOA fia;
+            memset(&fiw, 0, sizeof fiw);
+            memset(&fia, 0, sizeof fia);
+            CHECK(AVIFileInfoW_p(pf, &fiw, sizeof fiw) == AVIERR_OK);
+            CHECK(fiw.dwStreams == 2 && fiw.dwWidth == 16 && fiw.dwHeight == 16 && fiw.dwLength == 4);
+            CHECK(fiw.dwScale == 1 && fiw.dwRate == 25);
+            CHECK(AVIFileInfoA_p(pf, &fia, sizeof fia) == AVIERR_OK);
+            CHECK(fia.dwStreams == 2 && fia.dwWidth == 16 && fia.dwHeight == 16);
+
+            char fbuf[16] = {0};
+            LONG fcb = sizeof fbuf;
+            CHECK(AVIFileReadData_p(pf, mmioFOURCC('F','D','A','T'), fbuf, &fcb) == AVIERR_OK && fcb == 8 && !memcmp(fbuf, "FILEDATA", 8));
+
+            PAVISTREAM vstm = NULL, astm = NULL;
+            CHECK(AVIFileGetStream_p(pf, &vstm, streamtypeVIDEO, 0) == AVIERR_OK && vstm);
+            CHECK(AVIFileGetStream_p(pf, &astm, streamtypeAUDIO, 0) == AVIERR_OK && astm);
+            PAVISTREAM dummy = NULL;
+            CHECK(AVIFileGetStream_p(pf, &dummy, streamtypeVIDEO, 1) == AVIERR_NODATA && !dummy);
+
+            if (vstm && astm) {
+                AVISTREAMINFOW vsi;
+                AVISTREAMINFOA vsia;
+                CHECK(AVIStreamInfoW_p(vstm, &vsi, sizeof vsi) == AVIERR_OK);
+                CHECK(vsi.fccType == streamtypeVIDEO && vsi.dwLength == 4 && vsi.dwRate == 25 && vsi.dwScale == 1);
+                CHECK(wcscmp(vsi.szName, L"TestVideo") == 0);
+                CHECK(AVIStreamInfoA_p(vstm, &vsia, sizeof vsia) == AVIERR_OK && strcmp(vsia.szName, "TestVideo") == 0);
+                CHECK(AVIStreamStart_p(vstm) == 0 && AVIStreamLength_p(vstm) == 4);
+                CHECK(AVIStreamSampleToTime_p(vstm, 2) == 80);
+                CHECK(AVIStreamTimeToSample_p(vstm, 80) == 2);
+                CHECK(AVIStreamFindSample_p(vstm, 3, FIND_PREV | FIND_KEY) == 2);
+                CHECK(AVIStreamFindSample_p(vstm, 1, FIND_NEXT | FIND_KEY) == 2);
+                CHECK(AVIStreamBeginStreaming_p(vstm, 0, 4, 1000) == AVIERR_OK);
+                CHECK(AVIStreamEndStreaming_p(vstm) == AVIERR_OK);
+
+                LONG fmtsz = 0;
+                CHECK(AVIStreamReadFormat_p(vstm, 0, NULL, &fmtsz) == AVIERR_OK && fmtsz == (LONG)sizeof(BITMAPINFOHEADER));
+                BITMAPINFOHEADER rbih;
+                CHECK(AVIStreamReadFormat_p(vstm, 0, &rbih, &fmtsz) == AVIERR_OK && rbih.biWidth == 16 && rbih.biHeight == 16 && rbih.biBitCount == 24);
+
+                char sbuf[16] = {0};
+                LONG scb = sizeof sbuf;
+                CHECK(AVIStreamReadData_p(vstm, mmioFOURCC('T','S','T','D'), sbuf, &scb) == AVIERR_OK && scb == 8 && !memcmp(sbuf, "STRMDATA", 8));
+
+                /* AVIStreamRead size query, too-small error, and exact readback */
+                LONG rb = 0, rs = 0;
+                CHECK(AVIStreamRead_p(vstm, 1, 1, NULL, 0, &rb, &rs) == AVIERR_OK && rb == (LONG)sizeof(frames[1]) && rs == 1);
+                BYTE tiny[8];
+                CHECK(AVIStreamRead_p(vstm, 1, 1, tiny, sizeof tiny, &rb, &rs) == AVIERR_BUFFERTOOSMALL);
+                BYTE rframe[16 * 16 * 3];
+                CHECK(AVIStreamRead_p(vstm, 1, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && rb == (LONG)sizeof(frames[1]) && rs == 1);
+                CHECK(memcmp(rframe, frames[1], sizeof rframe) == 0);
+
+                /* IGetFrame native 24-bit BI_RGB decode */
+                PGETFRAME pgf = AVIStreamGetFrameOpen_p(vstm, NULL);
+                CHECK(pgf != NULL);
+                if (pgf) {
+                    for (int f = 0; f < 4; f++) {
+                        BITMAPINFOHEADER *dib = (BITMAPINFOHEADER *)AVIStreamGetFrame_p(pgf, f);
+                        CHECK(dib != NULL);
+                        if (dib) {
+                            CHECK(dib->biWidth == 16 && dib->biHeight == 16 && dib->biBitCount == 24 && dib->biCompression == BI_RGB);
+                            const BYTE *pix = (const BYTE *)dib + dib->biSize;
+                            CHECK(memcmp(pix, frames[f], sizeof(frames[f])) == 0);
+                        }
+                    }
+                    CHECK(AVIStreamGetFrame_p(pgf, 99) == NULL);
+                    CHECK(AVIStreamGetFrameClose_p(pgf) == AVIERR_OK);
+                }
+
+                /* IGetFrame 24-bit -> 32-bit BI_RGB conversion */
+                BITMAPINFOHEADER want32;
+                memset(&want32, 0, sizeof want32);
+                want32.biSize = sizeof want32;
+                want32.biWidth = 16;
+                want32.biHeight = 16;
+                want32.biPlanes = 1;
+                want32.biBitCount = 32;
+                want32.biCompression = BI_RGB;
+                PGETFRAME pgf32 = AVIStreamGetFrameOpen_p(vstm, &want32);
+                CHECK(pgf32 != NULL);
+                if (pgf32) {
+                    BITMAPINFOHEADER *dib = (BITMAPINFOHEADER *)AVIStreamGetFrame_p(pgf32, 2);
+                    CHECK(dib && dib->biBitCount == 32);
+                    if (dib) {
+                        const BYTE *p32 = (const BYTE *)dib + dib->biSize;
+                        /* Check pixel (5, 7) matches frame 2 BGR */
+                        int idx = 7 * 16 + 5;
+                        CHECK(p32[idx * 4 + 0] == frames[2][idx * 3 + 0]);
+                        CHECK(p32[idx * 4 + 1] == frames[2][idx * 3 + 1]);
+                        CHECK(p32[idx * 4 + 2] == frames[2][idx * 3 + 2]);
+                    }
+                    CHECK(AVIStreamGetFrameClose_p(pgf32) == AVIERR_OK);
+                }
+
+                /* Audio stream read across chunk boundary (350..450) */
+                CHECK(AVIStreamLength_p(astm) == 800);
+                short rpcm[100];
+                rb = rs = 0;
+                CHECK(AVIStreamRead_p(astm, 350, 100, rpcm, sizeof rpcm, &rb, &rs) == AVIERR_OK);
+                CHECK(rs == 100 && rb == 200);
+                CHECK(memcmp(rpcm, pcm_samples + 350, sizeof rpcm) == 0);
+
+                /* 3. EditableStream: Copy, Cut, Paste, Self-Paste, Clone, SetName */
+                PAVISTREAM ed = NULL;
+                CHECK(CreateEditableStream_p(&ed, vstm) == AVIERR_OK && ed);
+                if (ed) {
+                    LONG st = 1, ln = 2;
+                    PAVISTREAM copied = NULL;
+                    CHECK(EditStreamCopy_p(ed, &st, &ln, &copied) == AVIERR_OK && copied && st == 1 && ln == 2);
+                    if (copied) {
+                        CHECK(AVIStreamLength_p(copied) == 2);
+                        CHECK(AVIStreamRead_p(copied, 0, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[1], sizeof rframe));
+                        CHECK(AVIStreamRead_p(copied, 1, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[2], sizeof rframe));
+                        AVIStreamRelease_p(copied);
+                    }
+
+                    /* Cut frame 1 -> ed has [0, 2, 3], cut_piece has [1] */
+                    st = 1; ln = 1;
+                    PAVISTREAM cut_piece = NULL;
+                    CHECK(EditStreamCut_p(ed, &st, &ln, &cut_piece) == AVIERR_OK && cut_piece && ln == 1);
+                    CHECK(AVIStreamLength_p(ed) == 3);
+                    if (cut_piece) {
+                        /* Paste cut_piece at end (pos 3) -> ed has [0, 2, 3, 1] */
+                        LONG ppos = 3, plen = 0;
+                        CHECK(EditStreamPaste_p(ed, &ppos, &plen, cut_piece, 0, 1) == AVIERR_OK && ppos == 3 && plen == 1);
+                        CHECK(AVIStreamLength_p(ed) == 4);
+                        CHECK(AVIStreamRead_p(ed, 0, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[0], sizeof rframe));
+                        CHECK(AVIStreamRead_p(ed, 1, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[2], sizeof rframe));
+                        CHECK(AVIStreamRead_p(ed, 2, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[3], sizeof rframe));
+                        CHECK(AVIStreamRead_p(ed, 3, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[1], sizeof rframe));
+                        AVIStreamRelease_p(cut_piece);
+                    }
+
+                    /* Self-paste frame 2 to pos 0 -> [3, 0, 2, 3, 1] (no ref cycle!) */
+                    {
+                        LONG ppos = 0, plen = 0;
+                        CHECK(EditStreamPaste_p(ed, &ppos, &plen, ed, 2, 1) == AVIERR_OK && plen == 1);
+                        CHECK(AVIStreamLength_p(ed) == 5);
+                        CHECK(AVIStreamRead_p(ed, 0, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[3], sizeof rframe));
+                    }
+
+                    /* Clone + SetNameW/A */
+                    PAVISTREAM cloned = NULL;
+                    CHECK(EditStreamClone_p(ed, &cloned) == AVIERR_OK && cloned);
+                    if (cloned) {
+                        CHECK(EditStreamSetNameW_p(cloned, L"ClonedName") == AVIERR_OK);
+                        AVISTREAMINFOW csi;
+                        CHECK(AVIStreamInfoW_p(cloned, &csi, sizeof csi) == AVIERR_OK && wcscmp(csi.szName, L"ClonedName") == 0);
+                        CHECK(EditStreamSetNameA_p(cloned, "AsciiName") == AVIERR_OK);
+                        AVISTREAMINFOA csia;
+                        CHECK(AVIStreamInfoA_p(cloned, &csia, sizeof csia) == AVIERR_OK && strcmp(csia.szName, "AsciiName") == 0);
+                        AVIStreamRelease_p(cloned);
+                    }
+
+                    /* 4. AVIMakeFileFromStreams + AVISaveA (varargs!) + Clipboard + Filter */
+                    PAVISTREAM pair[2] = { ed, astm };
+                    PAVIFILE composite = NULL;
+                    CHECK(AVIMakeFileFromStreams_p(&composite, 2, pair) == AVIERR_OK && composite);
+                    if (composite) {
+                        AVIFILEINFOW cfi;
+                        CHECK(AVIFileInfoW_p(composite, &cfi, sizeof cfi) == AVIERR_OK && cfi.dwStreams == 2 && cfi.dwLength == 5);
+                        CHECK(AVIPutFileOnClipboard_p(composite) == AVIERR_OK);
+                        PAVIFILE from_clip = NULL;
+                        CHECK(AVIGetFromClipboard_p(&from_clip) == AVIERR_OK && from_clip == composite);
+                        if (from_clip) AVIFileRelease_p(from_clip);
+                        CHECK(AVIClearClipboard_p() == AVIERR_OK);
+                        CHECK(AVIGetFromClipboard_p(&from_clip) == AVIERR_NODATA && !from_clip);
+                        AVIFileRelease_p(composite);
+                    }
+
+                    AVICOMPRESSOPTIONS opt0, opt1;
+                    memset(&opt0, 0, sizeof opt0);
+                    memset(&opt1, 0, sizeof opt1);
+                    LPAVICOMPRESSOPTIONS opt_ptrs[2] = { &opt0, &opt1 };
+                    CHECK(AVISaveOptions_p(NULL, 0, 2, pair, opt_ptrs) == TRUE);
+                    g_avisave_cb_calls = 0;
+                    CHECK(AVISaveA_p(save_path, NULL, avisave_test_cb, 2, ed, &opt0, astm, &opt1) == AVIERR_OK);
+                    CHECK(g_avisave_cb_calls > 0);
+                    CHECK(AVISaveOptionsFree_p(2, opt_ptrs) == AVIERR_OK);
+
+                    /* Re-open varargs-saved file and verify edited 5-frame video + 800-sample audio */
+                    PAVIFILE sf = NULL;
+                    CHECK(AVIFileOpenA_p(&sf, save_path, OF_READ, NULL) == AVIERR_OK && sf);
+                    if (sf) {
+                        AVIFILEINFOW sfi;
+                        CHECK(AVIFileInfoW_p(sf, &sfi, sizeof sfi) == AVIERR_OK && sfi.dwStreams == 2 && sfi.dwLength == 5);
+                        PAVISTREAM sv = NULL;
+                        CHECK(AVIFileGetStream_p(sf, &sv, streamtypeVIDEO, 0) == AVIERR_OK && sv);
+                        if (sv) {
+                            CHECK(AVIStreamRead_p(sv, 0, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[3], sizeof rframe));
+                            CHECK(AVIStreamRead_p(sv, 4, 1, rframe, sizeof rframe, &rb, &rs) == AVIERR_OK && !memcmp(rframe, frames[1], sizeof rframe));
+                            AVIStreamRelease_p(sv);
+                        }
+                        AVIFileRelease_p(sf);
+                    }
+
+                    AVIStreamRelease_p(ed);
+                }
+            }
+            if (astm) AVIStreamRelease_p(astm);
+            if (vstm) AVIStreamRelease_p(vstm);
+            AVIFileRelease_p(pf);
+        }
+    }
+
+    /* 5. BI_RLE8 IGetFrame decode test */
+    {
+        PAVIFILE pf = NULL;
+        CHECK(AVIFileOpenW_p(&pf, rle_path, OF_CREATE | OF_WRITE, NULL) == AVIERR_OK && pf);
+        if (pf) {
+            AVISTREAMINFOW vsi;
+            memset(&vsi, 0, sizeof vsi);
+            vsi.fccType = streamtypeVIDEO;
+            vsi.dwScale = 1; vsi.dwRate = 10;
+            vsi.rcFrame.right = 4; vsi.rcFrame.bottom = 2;
+            PAVISTREAM vstm = NULL;
+            CHECK(AVIFileCreateStreamW_p(pf, &vstm, &vsi) == AVIERR_OK && vstm);
+            struct { BITMAPINFOHEADER h; RGBQUAD pal[4]; } fmt;
+            memset(&fmt, 0, sizeof fmt);
+            fmt.h.biSize = sizeof(BITMAPINFOHEADER);
+            fmt.h.biWidth = 4; fmt.h.biHeight = 2;
+            fmt.h.biPlanes = 1; fmt.h.biBitCount = 8;
+            fmt.h.biCompression = BI_RLE8; fmt.h.biClrUsed = 4;
+            fmt.pal[1].rgbRed = 0xFF; fmt.pal[1].rgbGreen = 0x10; fmt.pal[1].rgbBlue = 0x20;
+            fmt.pal[2].rgbRed = 0x05; fmt.pal[2].rgbGreen = 0xEE; fmt.pal[2].rgbBlue = 0x40;
+            CHECK(AVIStreamSetFormat_p(vstm, 0, &fmt, sizeof fmt) == AVIERR_OK);
+            /* Row 0 (bottom): 4 pixels of index 1; EOL; Row 1 (top): 4 pixels of index 2; EOB */
+            BYTE rle[8] = { 4, 1, 0, 0, 4, 2, 0, 1 };
+            CHECK(AVIStreamWrite_p(vstm, 0, 1, rle, sizeof rle, AVIIF_KEYFRAME, NULL, NULL) == AVIERR_OK);
+            AVIStreamRelease_p(vstm);
+            AVIFileRelease_p(pf);
+        }
+        CHECK(AVIFileOpenW_p(&pf, rle_path, OF_READ, NULL) == AVIERR_OK && pf);
+        if (pf) {
+            PAVISTREAM vstm = NULL;
+            CHECK(AVIFileGetStream_p(pf, &vstm, streamtypeVIDEO, 0) == AVIERR_OK && vstm);
+            if (vstm) {
+                BITMAPINFOHEADER want24;
+                memset(&want24, 0, sizeof want24);
+                want24.biSize = sizeof want24;
+                want24.biWidth = 4; want24.biHeight = 2;
+                want24.biPlanes = 1; want24.biBitCount = 24; want24.biCompression = BI_RGB;
+                PGETFRAME pgf = AVIStreamGetFrameOpen_p(vstm, &want24);
+                CHECK(pgf != NULL);
+                if (pgf) {
+                    BITMAPINFOHEADER *dib = (BITMAPINFOHEADER *)AVIStreamGetFrame_p(pgf, 0);
+                    CHECK(dib && dib->biBitCount == 24);
+                    if (dib) {
+                        const BYTE *pix = (const BYTE *)dib + dib->biSize;
+                        /* Bottom row (pal[1]): B=0x20, G=0x10, R=0xFF */
+                        CHECK(pix[0] == 0x20 && pix[1] == 0x10 && pix[2] == 0xFF);
+                        /* Top row (offset 12, pal[2]): B=0x40, G=0xEE, R=0x05 */
+                        CHECK(pix[12] == 0x40 && pix[13] == 0xEE && pix[14] == 0x05);
+                    }
+                    AVIStreamGetFrameClose_p(pgf);
+                }
+                AVIStreamRelease_p(vstm);
+            }
+            AVIFileRelease_p(pf);
+        }
+    }
+
+    /* 6. AVIBuildFilterW / AVIBuildFilterA */
+    {
+        WCHAR fw[256];
+        char  fa[256];
+        CHECK(AVIBuildFilterW_p(fw, 4, FALSE) == AVIERR_BUFFERTOOSMALL);
+        CHECK(AVIBuildFilterW_p(fw, 256, FALSE) == AVIERR_OK && fw[0] != 0);
+        CHECK(AVIBuildFilterA_p(fa, 256, FALSE) == AVIERR_OK && fa[0] != 0);
+    }
+
+    /* 7. Malformed / truncated / overflowing RIFF/AVI rejection tests */
+    {
+        const WCHAR *bad_path = L"avifil32_malformed.avi";
+        PAVIFILE pf = (PAVIFILE)1;
+
+        /* 7a. Truncated 4-byte file */
+        CHECK(write_raw_file(bad_path, "RIFF", 4));
+        CHECK(FAILED(AVIFileOpenW_p(&pf, bad_path, OF_READ, NULL)) && !pf);
+
+        /* 7b. Wrong RIFF form type */
+        const BYTE bad_form[16] = { 'R','I','F','F', 8,0,0,0, 'F','A','K','E', 0,0,0,0 };
+        CHECK(write_raw_file(bad_path, bad_form, sizeof bad_form));
+        CHECK(FAILED(AVIFileOpenW_p(&pf, bad_path, OF_READ, NULL)) && !pf);
+
+        /* 7c. Overflowing RIFF size 0xFFFFFFFF */
+        const BYTE bad_ovf[16] = { 'R','I','F','F', 0xFF,0xFF,0xFF,0xFF, 'A','V','I',' ', 0,0,0,0 };
+        CHECK(write_raw_file(bad_path, bad_ovf, sizeof bad_ovf));
+        CHECK(FAILED(AVIFileOpenW_p(&pf, bad_path, OF_READ, NULL)) && !pf);
+
+        /* 7d. Zero-size chunks inside RIFF 'AVI ' (must not infinite-loop, must reject) */
+        const BYTE bad_zero[28] = {
+            'R','I','F','F', 20,0,0,0, 'A','V','I',' ',
+            'J','U','N','K', 0,0,0,0,
+            'J','U','N','K', 0,0,0,0
+        };
+        CHECK(write_raw_file(bad_path, bad_zero, sizeof bad_zero));
+        CHECK(FAILED(AVIFileOpenW_p(&pf, bad_path, OF_READ, NULL)) && !pf);
+
+        /* 7e. Valid hdrl+movi but overflowing idx1 entry offset & length */
+        BYTE bad_idx[256];
+        memset(bad_idx, 0, sizeof bad_idx);
+        /* Build minimal RIFF AVI with avih + strl(strh+strf) + movi + bad idx1 */
+        {
+            BYTE *p = bad_idx;
+            memcpy(p, "RIFF", 4); p += 4;
+            BYTE *riff_sz_p = p; p += 4;
+            memcpy(p, "AVI ", 4); p += 4;
+            /* LIST hdrl */
+            memcpy(p, "LIST", 4); p += 4;
+            BYTE *hdrl_sz_p = p; p += 4;
+            memcpy(p, "hdrl", 4); p += 4;
+            /* avih (56B) */
+            memcpy(p, "avih", 4); p += 4;
+            *(DWORD *)p = 56; p += 4;
+            *(DWORD *)(p + 24) = 1; /* dwStreams */
+            p += 56;
+            /* LIST strl */
+            memcpy(p, "LIST", 4); p += 4;
+            BYTE *strl_sz_p = p; p += 4;
+            memcpy(p, "strl", 4); p += 4;
+            /* strh (56B) */
+            memcpy(p, "strh", 4); p += 4;
+            *(DWORD *)p = 56; p += 4;
+            memcpy(p, "vids", 4);
+            *(DWORD *)(p + 20) = 1; *(DWORD *)(p + 24) = 25;
+            p += 56;
+            /* strf (40B BITMAPINFOHEADER) */
+            memcpy(p, "strf", 4); p += 4;
+            *(DWORD *)p = 40; p += 4;
+            *(DWORD *)p = 40; *(LONG *)(p + 4) = 4; *(LONG *)(p + 8) = 4;
+            *(WORD *)(p + 12) = 1; *(WORD *)(p + 14) = 24;
+            p += 40;
+            *(DWORD *)strl_sz_p = (DWORD)(p - (strl_sz_p + 4));
+            *(DWORD *)hdrl_sz_p = (DWORD)(p - (hdrl_sz_p + 4));
+            /* LIST movi (4B) */
+            memcpy(p, "LIST", 4); p += 4;
+            *(DWORD *)p = 4; p += 4;
+            memcpy(p, "movi", 4); p += 4;
+            /* idx1 (16B) with OOB offset & length */
+            memcpy(p, "idx1", 4); p += 4;
+            *(DWORD *)p = 16; p += 4;
+            memcpy(p, "00db", 4); p += 4;
+            *(DWORD *)p = AVIIF_KEYFRAME; p += 4;
+            *(DWORD *)p = 0x7FFFFFF0u; p += 4;
+            *(DWORD *)p = 0xFFFFFFFFu; p += 4;
+            *(DWORD *)riff_sz_p = (DWORD)(p - (riff_sz_p + 4));
+            CHECK(write_raw_file(bad_path, bad_idx, (DWORD)(p - bad_idx)));
+            CHECK(FAILED(AVIFileOpenW_p(&pf, bad_path, OF_READ, NULL)) && !pf);
+        }
+
+        DeleteFileW(bad_path);
+    }
+
+    DeleteFileW(avi_path);
+    DeleteFileA(save_path);
+    DeleteFileW(rle_path);
+
+    AVIFileExit_p();
+    FreeLibrary(hav);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE mfplat = LoadLibraryA("mfplat.dll"), evr = LoadLibraryA("evr.dll");
@@ -1744,6 +2378,7 @@ int main(int argc, char **argv)
     test_allocator();
     test_writer_args();
     test_wave_media_sink();
+    test_avifil32();
     const char *skip = NULL;
     if (argc > 1 && !strcmp(argv[1], "media")) {
         have_mp4 = muxer_ok(L"mfwriter_probe.mp4");
