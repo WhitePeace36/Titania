@@ -266,7 +266,7 @@ static bool is_base_dll(const char *lname) { return base_dll_name(lname) != null
 static bool lname_has_ext(const char *lname)
 {
     size_t l = strlen(lname);
-    return l > 4 && (!strcmp(lname + l - 4, ".drv") || !strcmp(lname + l - 4, ".acm") || !strcmp(lname + l - 4, ".ocx"));
+    return l > 4 && (!strcmp(lname + l - 4, ".drv") || !strcmp(lname + l - 4, ".acm") || !strcmp(lname + l - 4, ".ocx") || !strcmp(lname + l - 4, ".cpl"));
 }
 #ifdef __x86_64__
 /* the DLLs whose Nt exports are system call stubs (syscall.cpp): TT_STUBS_*, -1 for the others */
@@ -1908,7 +1908,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     if (dl > 4 && dl - 4 < sizeof lname && !strcasecmp(dll + dl - 4, ".dll"))
         for (size_t i = 0; i < dl - 4; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
     else if (dl > 4 && dl < sizeof lname &&
-             (!strcasecmp(dll + dl - 4, ".drv") || !strcasecmp(dll + dl - 4, ".acm") || !strcasecmp(dll + dl - 4, ".ocx")))
+             (!strcasecmp(dll + dl - 4, ".drv") || !strcasecmp(dll + dl - 4, ".acm") || !strcasecmp(dll + dl - 4, ".ocx") || !strcasecmp(dll + dl - 4, ".cpl")))
         for (size_t i = 0; i < dl; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
     if (!lname[0]) return 0;
     if (!strcmp(lname, "win32u")) tt_win32u_init();

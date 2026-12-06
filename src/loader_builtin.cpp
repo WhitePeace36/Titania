@@ -116,6 +116,16 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "winsqlite3", "winsqlite3" }, { "odbc32", "odbc32" }, { "odbccp32", "odbccp32" }, { "odbccu32", "odbccu32" },
     /* graphics bridge */
     { "dxcore", "dxcore" }, { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" }, { "opencl", "opencl" },
+    /* P4 closure (Topic 460: mapi32, mapistub, wpcap, wintab32 + 30 satellites, each isolated) */
+    { "mapi32", "mapi32" }, { "mapistub", "mapistub" }, { "wpcap", "wpcap" }, { "wintab32", "wintab32" },
+    { "nddeapi", "nddeapi" }, { "ctl3d32", "ctl3d32" }, { "wminet_utils", "wminet_utils" }, { "inetcomm", "inetcomm" },
+    { "capi2032", "capi2032" }, { "serialui", "serialui" }, { "wnaspi32", "wnaspi32" }, { "inetcpl.cpl", "inetcpl.cpl" },
+    { "cards", "cards" }, { "cryptext", "cryptext" }, { "sti", "sti" }, { "ntprint", "ntprint" },
+    { "cryptdll", "cryptdll" }, { "winnls32", "winnls32" }, { "rtutils", "rtutils" }, { "mscat32", "mscat32" },
+    { "pidgen", "pidgen" }, { "atmlib", "atmlib" }, { "winbrand", "winbrand" }, { "wiaservc", "wiaservc" },
+    { "twaindsm", "twaindsm" }, { "twain_32", "twain_32" }, { "srvsvc", "srvsvc" }, { "pstorec", "pstorec" },
+    { "joy.cpl", "joy.cpl" }, { "desk.cpl", "desk.cpl" }, { "connect", "connect" }, { "appwiz.cpl", "appwiz.cpl" },
+    { "aclui", "aclui" }, { "acledit", "acledit" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

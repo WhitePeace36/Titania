@@ -97,6 +97,11 @@ const char *const image_dlls[] = {
     "winhttp", "wininet", "urlmon", "url", "hlink", "iertutil", "ieframe", "mshtml", "npmshtml", "scrrun", "bcp47langs", "websocket", "jsproxy", "hhctrl.ocx",
     "rpcrt4", "xmllite", "msxml3", "msxml6", "activeds", "lz32", "icu", "icuuc", "icuin", "normaliz", "vulkan-1", "opencl",
     "winsqlite3", "odbc32", "odbccp32", "odbccu32",
+    "mapi32", "mapistub", "wpcap", "wintab32", "nddeapi", "ctl3d32", "wminet_utils", "inetcomm",
+    "capi2032", "serialui", "wnaspi32", "inetcpl.cpl", "cards", "cryptext", "sti", "ntprint",
+    "cryptdll", "winnls32", "rtutils", "mscat32", "pidgen", "atmlib", "winbrand", "wiaservc",
+    "twaindsm", "twain_32", "srvsvc", "pstorec", "joy.cpl", "desk.cpl", "connect", "appwiz.cpl",
+    "aclui", "acledit",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };

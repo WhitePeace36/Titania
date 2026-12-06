@@ -1,0 +1,3083 @@
+/*
+ * P4 Satellite DLLs (src/p4_satellites.cpp):
+ * Implements all 30 remaining P4 satellite DLLs:
+ *   nddeapi (26), ctl3d32 (24), wminet_utils (21), inetcomm (15 + 16 COM classes),
+ *   capi2032 (11), serialui (7), wnaspi32 (6), inetcpl.cpl (5), cards (5),
+ *   cryptext (4), sti (3 + StillImage class), ntprint (3), cryptdll (3 MD5 + 3 Kerberos CDLocate*),
+ *   winnls32 (2), rtutils (2), mscat32 (28 wintrust forwarders), pidgen (2), atmlib (2),
+ *   winbrand (1), wiaservc (1 + WiaDevMgr class), twaindsm (1), twain_32 (1),
+ *   srvsvc (1), pstorec (1), joy.cpl (1), desk.cpl (1), connect (1),
+ *   appwiz.cpl (1), aclui (3 incl. IID_ISecurityInformation), acledit (1).
+ *
+ * All guest-visible COM interfaces & classes live in named namespace `tt_p4_sat`
+ * so GCC -O2 never IPA-devirtualizes guest vtable calls.
+ */
+#include "titania.h"
+#include "com.h"
+#include "oleauto.h"
+#include "wmi_internal.h"
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/md5.h>
+#include <openssl/rand.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wctype.h>
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+template <class F> static inline F sat_api(const char *dll, const char *name) {
+    return (F)tt_builtin_lookup(dll, name);
+}
+
+#ifndef SUCCEEDED
+#define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
+#endif
+#ifndef FAILED
+#define FAILED(hr) (((HRESULT)(hr)) < 0)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#endif
+
+using namespace ttwmi;
+
+namespace tt_p4_sat {
+
+/* ==================================================================
+ * Helpers: ASCII/UTF-16 string conversion
+ * ================================================================== */
+static std::string w2a(LPCWSTR ws)
+{
+    std::string out;
+    if (!ws) return out;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(ws, 32768, &len)) return out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; i++) out.push_back(ws[i] < 128 ? (char)ws[i] : '?');
+    return out;
+}
+
+static std::u16string a2w(LPCSTR s)
+{
+    std::u16string out;
+    if (!s) return out;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, 32768, &len)) return out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; i++) out.push_back((char16_t)(unsigned char)s[i]);
+    return out;
+}
+
+static std::string lower_str(std::string s)
+{
+    for (char &c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+/* ==================================================================
+ * 1. NDDEAPI (26 exports) - Real Network DDE Share & Trusted Share Table
+ * ================================================================== */
+static constexpr UINT NDDE_NO_ERROR              = 0;
+static constexpr UINT NDDE_ACCESS_DENIED         = 1;
+static constexpr UINT NDDE_BUF_TOO_SMALL         = 2;
+static constexpr UINT NDDE_ERROR_MORE_DATA       = 3;
+static constexpr UINT NDDE_INVALID_SERVER        = 4;
+static constexpr UINT NDDE_INVALID_SHARE         = 5;
+static constexpr UINT NDDE_INVALID_PARAMETER     = 6;
+static constexpr UINT NDDE_INVALID_LEVEL         = 7;
+static constexpr UINT NDDE_INVALID_PASSWORD      = 8;
+static constexpr UINT NDDE_INVALID_ITEMNAME      = 9;
+static constexpr UINT NDDE_INVALID_TOPIC         = 10;
+static constexpr UINT NDDE_INTERNAL_ERROR        = 11;
+static constexpr UINT NDDE_OUT_OF_MEMORY         = 12;
+static constexpr UINT NDDE_INVALID_APPNAME       = 13;
+static constexpr UINT NDDE_NOT_IMPLEMENTED       = 14;
+static constexpr UINT NDDE_SHARE_ALREADY_EXIST   = 15;
+static constexpr UINT NDDE_SHARE_NOT_EXIST       = 16;
+static constexpr UINT NDDE_INVALID_FILENAME      = 17;
+static constexpr UINT NDDE_NOT_RUNNING           = 18;
+static constexpr UINT NDDE_INVALID_WINDOW        = 19;
+static constexpr UINT NDDE_INVALID_SESSION       = 20;
+static constexpr UINT NDDE_INVALID_ITEM_LIST     = 21;
+static constexpr UINT NDDE_SHARE_DATA_CORRUPTED  = 22;
+static constexpr UINT NDDE_REGISTRY_ERROR        = 23;
+static constexpr UINT NDDE_CANT_ACCESS_SERVER    = 24;
+static constexpr UINT NDDE_INVALID_SPECIAL_COMMAND = 25;
+static constexpr UINT NDDE_INVALID_SECURITY_DESC = 26;
+static constexpr UINT NDDE_TRUST_SHARE_FAIL      = 27;
+
+struct NDDESHAREINFO_A {
+    LONG   lRevision;
+    LPSTR  lpszShareName;
+    LONG   lShareType;
+    LPSTR  lpszAppTopicList;
+    LONG   fSharedFlag;
+    LONG   fService;
+    LONG   fStartAppFlag;
+    LONG   nCmdShow;
+    LONG   qModifyId[2];
+    LONG   cNumItems;
+    LPSTR  lpszItemList;
+};
+
+struct NDDESHAREINFO_W {
+    LONG   lRevision;
+    LPWSTR lpszShareName;
+    LONG   lShareType;
+    LPWSTR lpszAppTopicList;
+    LONG   fSharedFlag;
+    LONG   fService;
+    LONG   fStartAppFlag;
+    LONG   nCmdShow;
+    LONG   qModifyId[2];
+    LONG   cNumItems;
+    LPWSTR lpszItemList;
+};
+
+struct DdeShareEntry {
+    LONG lRevision = 1;
+    std::string share_name;
+    LONG lShareType = 0;
+    std::vector<char> app_topic_list; /* double-NUL terminated ASCII pairs */
+    LONG fSharedFlag = 0;
+    LONG fService = 0;
+    LONG fStartAppFlag = 0;
+    LONG nCmdShow = 0;
+    LONG qModifyId[2] = { 1, 0 };
+    LONG cNumItems = 0;
+    std::vector<char> item_list;
+    std::vector<uint8_t> sec_desc;
+    bool trusted = false;
+    DWORD trust_options = 0;
+    DWORD serial_id[2] = { 1, 0 };
+};
+
+static pthread_mutex_t g_ndde_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::map<std::string, DdeShareEntry> g_ndde_shares;
+
+static bool ndde_valid_share_name(const std::string &name)
+{
+    if (name.empty() || name.size() > 255) return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+            return false;
+    }
+    return true;
+}
+
+static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nullptr)
+{
+    if (!list) return false;
+    const char *p = list;
+    int pairs = 0;
+    size_t total = 0;
+    while (total < 4096) {
+        size_t slen = 0;
+        if (!tt_safe_strnlen(p, 1, 1024, &slen)) return false;
+        if (slen == 0) {
+            total += 1;
+            break;
+        }
+        const char *bar = (const char *)memchr(p, '|', slen);
+        if (!bar || bar == p || bar == p + slen - 1) return false;
+        pairs++;
+        p += slen + 1;
+        total += slen + 1;
+    }
+    if (pairs == 0) return false;
+    if (captured) captured->assign(list, list + total);
+    return true;
+}
+
+static bool ndde_valid_apptopic_w(LPCWSTR list, std::vector<char> *captured = nullptr)
+{
+    if (!list) return false;
+    const WCHAR *p = list;
+    int pairs = 0;
+    std::vector<char> buf;
+    size_t total_chars = 0;
+    while (total_chars < 4096) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen(p, 1024, &slen)) return false;
+        if (slen == 0) {
+            buf.push_back('\0');
+            break;
+        }
+        size_t bar_pos = (size_t)-1;
+        for (size_t i = 0; i < slen; i++) {
+            char ch = p[i] < 128 ? (char)p[i] : '?';
+            if (ch == '|' && bar_pos == (size_t)-1) bar_pos = i;
+            buf.push_back(ch);
+        }
+        buf.push_back('\0');
+        if (bar_pos == (size_t)-1 || bar_pos == 0 || bar_pos == slen - 1) return false;
+        pairs++;
+        p += slen + 1;
+        total_chars += slen + 1;
+    }
+    if (pairs == 0) return false;
+    if (captured) *captured = std::move(buf);
+    return true;
+}
+
+static const char *ndde_error_text(UINT code)
+{
+    switch (code) {
+    case NDDE_NO_ERROR:              return "The operation completed successfully.";
+    case NDDE_ACCESS_DENIED:         return "Access denied.";
+    case NDDE_BUF_TOO_SMALL:         return "Buffer too small.";
+    case NDDE_ERROR_MORE_DATA:       return "More data available.";
+    case NDDE_INVALID_SERVER:        return "Invalid server name.";
+    case NDDE_INVALID_SHARE:         return "Invalid DDE share name.";
+    case NDDE_INVALID_PARAMETER:     return "Invalid parameter.";
+    case NDDE_INVALID_LEVEL:         return "Invalid info level.";
+    case NDDE_INVALID_PASSWORD:      return "Invalid password.";
+    case NDDE_INVALID_ITEMNAME:      return "Invalid item name.";
+    case NDDE_INVALID_TOPIC:         return "Invalid topic name.";
+    case NDDE_INTERNAL_ERROR:        return "Internal error.";
+    case NDDE_OUT_OF_MEMORY:         return "Out of memory.";
+    case NDDE_INVALID_APPNAME:       return "Invalid application name.";
+    case NDDE_NOT_IMPLEMENTED:       return "Function not implemented.";
+    case NDDE_SHARE_ALREADY_EXIST:   return "DDE share already exists.";
+    case NDDE_SHARE_NOT_EXIST:       return "DDE share does not exist.";
+    case NDDE_INVALID_FILENAME:      return "Invalid filename.";
+    case NDDE_NOT_RUNNING:           return "Network DDE service is not running.";
+    case NDDE_INVALID_SECURITY_DESC: return "Invalid security descriptor.";
+    default:                         return "Unknown Network DDE error.";
+    }
+}
+
+/* ==================================================================
+ * 2. CTL3D32 (24 exports) - Real 3D Control Subclassing Registry
+ * ================================================================== */
+static pthread_mutex_t g_ctl3d_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<uintptr_t> g_ctl3d_instances;
+static std::unordered_set<uintptr_t> g_ctl3d_autosub;
+static std::unordered_set<uintptr_t> g_ctl3d_controls;
+static bool g_ctl3d_auto_global = false;
+
+static LRESULT ctl3d_def_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    typedef LRESULT (WINAPI *def_t)(HWND, UINT, WPARAM, LPARAM);
+    auto fn = sat_api<def_t>("user32", "DefWindowProcW");
+    return fn ? fn(hwnd, msg, wp, lp) : 0;
+}
+
+/* ==================================================================
+ * 3. INETCOMM (15 exports + 16 COM CLSIDs) - Named Namespace COM Classes
+ * ================================================================== */
+TT_GUID(CLSID_IHTTPMailTransport_, 0x5a580c11, 0xe5eb, 0x11d1, 0xa8, 0x6e, 0x00, 0x00, 0xf8, 0x08, 0x4f, 0x96);
+TT_GUID(CLSID_IIMAPTransport_,     0xfd853ceb, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IMimeAllocator_,     0xfd853cdd, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IMimeBody_,          0xfd853cdb, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IMimeMessage_,       0xfd853ce3, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IMimeSecurity_,      0xfd853cde, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_INNTPTransport_,     0xfd853ce8, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IPOP3Transport_,     0xfd853ce7, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IPropFindRequest_,   0xbb847b8a, 0x054a, 0x11d2, 0xa8, 0x94, 0x00, 0x00, 0xf8, 0x08, 0x4f, 0x96);
+TT_GUID(CLSID_IPropPatchRequest_,  0xea678830, 0x235d, 0x11d2, 0xa8, 0xb6, 0x00, 0x00, 0xf8, 0x08, 0x4f, 0x96);
+TT_GUID(CLSID_IRASTransport_,      0xfd853ce9, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IRangeList_,         0xfd853cea, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_ISMTPTransport_,     0xfd853ce6, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_ISMTPTransport2_,    0x0df2c7ec, 0x3435, 0x11d0, 0x81, 0xd0, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_IVirtualStream_,     0xfd853cdf, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(CLSID_MimeHtmlProtocol_,   0x05300401, 0xbcbc, 0x11d0, 0x85, 0xe3, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+
+TT_GUID(IID_IStream_,              0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ISequentialStream_,    0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IMalloc_,              0x00000002, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMimeMessage_,         0xfd853cd5, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeMessageTree_,     0xfd853cd4, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeBody_,            0xc558834c, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeAllocator_,       0xc558834d, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeSecurity_,        0xc5588353, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeInternational_,   0xc5588349, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimePropertySchema_,  0xfd853cec, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_ISMTPTransport_,       0x83303520, 0x4182, 0x11d1, 0xaa, 0x67, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
+TT_GUID(IID_IPOP3Transport_,       0x20eec340, 0x430f, 0x11d1, 0xaa, 0x68, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
+TT_GUID(IID_IIMAPTransport_,       0x74fe62f4, 0x814f, 0x11d1, 0x8a, 0x7e, 0x00, 0xc0, 0x4f, 0xb9, 0x51, 0xf3);
+TT_GUID(IID_INNTPTransport_,       0x4a16043f, 0x676d, 0x11d2, 0x99, 0x4e, 0x00, 0xc0, 0x4f, 0xa3, 0x09, 0xd4);
+TT_GUID(IID_IClassFactory_,        0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+struct SatFileTime { DWORD dwLowDateTime; DWORD dwHighDateTime; };
+struct STATSTG_SAT {
+    LPWSTR pwcsName;
+    DWORD type;
+    ULONGLONG cbSize;
+    SatFileTime mtime;
+    SatFileTime ctime;
+    SatFileTime atime;
+    DWORD grfMode;
+    DWORD grfLocksSupported;
+    GUID clsid;
+    DWORD grfStateBits;
+    DWORD reserved;
+};
+
+struct IStream_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) = 0;
+    virtual HRESULT WINAPI SetSize(ULONGLONG libNewSize) = 0;
+    virtual HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Commit(DWORD grfCommitFlags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI UnlockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI Stat(STATSTG_SAT *pstatstg, DWORD grfStatFlag) = 0;
+    virtual HRESULT WINAPI Clone(IStream_sat **ppstm) = 0;
+};
+
+struct VirtualStreamImpl final : IStream_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0;
+
+    ~VirtualStreamImpl() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ISequentialStream_ || riid == IID_IStream_) {
+            AddRef(); *ppv = static_cast<IStream_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override {
+        ULONG r = ref_.fetch_sub(1) - 1;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
+        if (!pv && cb) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        size_t avail = pos_ < buf_.size() ? buf_.size() - pos_ : 0;
+        size_t n = std::min<size_t>(cb, avail);
+        if (n) { memcpy(pv, buf_.data() + pos_, n); pos_ += n; }
+        pthread_mutex_unlock(&mu_);
+        if (pcbRead) *pcbRead = (ULONG)n;
+        return n < cb ? S_FALSE : S_OK;
+    }
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override {
+        if (!pv && cb) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        if (pos_ + cb > buf_.size()) buf_.resize(pos_ + cb);
+        if (cb) memcpy(buf_.data() + pos_, pv, cb);
+        pos_ += cb;
+        pthread_mutex_unlock(&mu_);
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+    HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) override {
+        pthread_mutex_lock(&mu_);
+        int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? (int64_t)buf_.size() : -1;
+        if (base < 0 || base + dlibMove < 0) { pthread_mutex_unlock(&mu_); return (HRESULT)0x80030019; }
+        pos_ = (size_t)(base + dlibMove);
+        if (plibNewPos) *plibNewPos = pos_;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(ULONGLONG sz) override {
+        pthread_mutex_lock(&mu_);
+        buf_.resize((size_t)sz);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbR, ULONGLONG *pcbW) override {
+        if (!pstm) return E_POINTER;
+        uint8_t tmp[4096];
+        ULONGLONG tr = 0, tw = 0;
+        while (tr < cb) {
+            ULONG ch = (ULONG)std::min<ULONGLONG>(sizeof(tmp), cb - tr);
+            ULONG r = 0, w = 0;
+            HRESULT hr = Read(tmp, ch, &r);
+            if (FAILED(hr) || !r) break;
+            tr += r;
+            hr = pstm->Write(tmp, r, &w);
+            tw += w;
+            if (FAILED(hr)) break;
+        }
+        if (pcbR) *pcbR = tr;
+        if (pcbW) *pcbW = tw;
+        return S_OK;
+    }
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
+    HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
+    HRESULT WINAPI Stat(STATSTG_SAT *st, DWORD) override {
+        if (!st) return E_POINTER;
+        memset(st, 0, sizeof(*st));
+        st->type = 2;
+        pthread_mutex_lock(&mu_);
+        st->cbSize = buf_.size();
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IStream_sat **ppstm) override {
+        if (!ppstm) return E_POINTER;
+        VirtualStreamImpl *c = new (std::nothrow) VirtualStreamImpl();
+        if (!c) { *ppstm = nullptr; return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&mu_);
+        c->buf_ = buf_;
+        c->pos_ = pos_;
+        pthread_mutex_unlock(&mu_);
+        *ppstm = c;
+        return S_OK;
+    }
+};
+
+struct INETCSETINFO_ {
+    HANDLE hCharset;
+    UINT cpiWindows;
+    UINT cpiInternet;
+    char szName[64];
+    DWORD dwReserved1;
+    DWORD ulCodePage;
+};
+
+struct CharsetEntry {
+    uint32_t handle;
+    UINT cpiWin;
+    UINT cpiInet;
+    const char *name;
+};
+static const CharsetEntry kCharsets[] = {
+    { 0x1001, 65001, 65001, "utf-8" },
+    { 0x1002, 1252,  28591, "iso-8859-1" },
+    { 0x1003, 1252,  20127, "us-ascii" },
+    { 0x1004, 1252,  1252,  "windows-1252" },
+    { 0x1005, 1200,  1200,  "utf-16" },
+    { 0x1006, 932,   50220, "iso-2022-jp" },
+    { 0x1007, 936,   936,   "gb2312" },
+    { 0x1008, 1251,  20866, "koi8-r" },
+};
+
+/* Generic COM object for inetcomm services (MimeMessage, MimeBody, MimeAllocator, MimeSecurity, Transports, etc.) */
+struct IMimeAllocator_sat : tt::IUnknown {
+    virtual LPVOID WINAPI Alloc(SIZE_T cb) = 0;
+    virtual LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) = 0;
+    virtual void WINAPI Free(LPVOID pv) = 0;
+    virtual SIZE_T WINAPI GetSize(LPVOID pv) = 0;
+    virtual int WINAPI DidAlloc(LPVOID pv) = 0;
+    virtual void WINAPI HeapMinimize() = 0;
+};
+
+struct MimeAllocatorImpl final : IMimeAllocator_sat {
+    std::atomic<ULONG> ref_{1};
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMalloc_ || riid == IID_IMimeAllocator_) {
+            AddRef(); *ppv = static_cast<IMimeAllocator_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    LPVOID WINAPI Alloc(SIZE_T cb) override { return tt_heap_alloc(cb ? cb : 1, true); }
+    LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) override { return tt_heap_realloc(pv, cb ? cb : 1, true); }
+    void WINAPI Free(LPVOID pv) override { if (pv) tt_heap_free(pv); }
+    SIZE_T WINAPI GetSize(LPVOID pv) override { return pv ? (SIZE_T)tt_heap_size(pv) : (SIZE_T)-1; }
+    int WINAPI DidAlloc(LPVOID pv) override { return pv ? 1 : -1; }
+    void WINAPI HeapMinimize() override {}
+};
+
+struct IMimeMessage_sat : tt::IUnknown {
+    /* IPersist */
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    /* IPersistStreamInit */
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IStream_sat *pStm) = 0;
+    virtual HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
+    virtual HRESULT WINAPI InitNew() = 0;
+};
+
+struct MimeMessageImpl final : IMimeMessage_sat {
+    std::atomic<ULONG> ref_{1};
+    std::vector<uint8_t> raw_;
+    bool dirty_ = false;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMimeMessage_ || riid == IID_IMimeMessageTree_ || riid == IID_IMimeBody_) {
+            AddRef(); *ppv = static_cast<IMimeMessage_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!p) return E_POINTER; *p = CLSID_IMimeMessage_; return S_OK; }
+    HRESULT WINAPI IsDirty() override { return dirty_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI Load(IStream_sat *pStm) override {
+        if (!pStm) return E_INVALIDARG;
+        raw_.clear();
+        uint8_t buf[4096];
+        for (;;) {
+            ULONG got = 0;
+            HRESULT hr = pStm->Read(buf, sizeof(buf), &got);
+            if (got) raw_.insert(raw_.end(), buf, buf + got);
+            if (FAILED(hr) || got < sizeof(buf)) break;
+        }
+        dirty_ = false;
+        return S_OK;
+    }
+    HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
+        if (!pStm) return E_INVALIDARG;
+        ULONG wr = 0;
+        HRESULT hr = raw_.empty() ? S_OK : pStm->Write(raw_.data(), (ULONG)raw_.size(), &wr);
+        if (SUCCEEDED(hr) && fClearDirty) dirty_ = false;
+        return hr;
+    }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override {
+        if (!pcbSize) return E_POINTER;
+        *pcbSize = raw_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI InitNew() override { raw_.clear(); dirty_ = false; return S_OK; }
+};
+
+struct InetCommObject final : tt::IUnknown {
+    std::atomic<ULONG> ref_{1};
+    GUID iid_;
+    explicit InetCommObject(const GUID &iid) : iid_(iid) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == iid_) {
+            AddRef(); *ppv = static_cast<tt::IUnknown *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+};
+
+static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (clsid == CLSID_IVirtualStream_) {
+        VirtualStreamImpl *s = new (std::nothrow) VirtualStreamImpl();
+        if (!s) return E_OUTOFMEMORY;
+        HRESULT hr = s->QueryInterface(riid, ppv);
+        s->Release();
+        return hr;
+    }
+    if (clsid == CLSID_IMimeAllocator_) {
+        MimeAllocatorImpl *a = new (std::nothrow) MimeAllocatorImpl();
+        if (!a) return E_OUTOFMEMORY;
+        HRESULT hr = a->QueryInterface(riid, ppv);
+        a->Release();
+        return hr;
+    }
+    if (clsid == CLSID_IMimeMessage_ || clsid == CLSID_IMimeBody_) {
+        MimeMessageImpl *m = new (std::nothrow) MimeMessageImpl();
+        if (!m) return E_OUTOFMEMORY;
+        HRESULT hr = m->QueryInterface(riid, ppv);
+        m->Release();
+        return hr;
+    }
+    GUID primary = IID_IMimeSecurity_;
+    if (clsid == CLSID_ISMTPTransport_ || clsid == CLSID_ISMTPTransport2_) primary = IID_ISMTPTransport_;
+    else if (clsid == CLSID_IPOP3Transport_) primary = IID_IPOP3Transport_;
+    else if (clsid == CLSID_IIMAPTransport_) primary = IID_IIMAPTransport_;
+    else if (clsid == CLSID_INNTPTransport_) primary = IID_INNTPTransport_;
+    else if (clsid == CLSID_IMimeSecurity_) primary = IID_IMimeSecurity_;
+    else primary = riid;
+    InetCommObject *o = new (std::nothrow) InetCommObject(primary);
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(riid, ppv);
+    o->Release();
+    return hr;
+}
+
+template <const GUID *CLSID_PTR>
+static HRESULT create_inetcomm_for(const GUID &riid, void **ppv) {
+    return create_inetcomm_object(*CLSID_PTR, riid, ppv);
+}
+
+struct IClassFactory_sat : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
+};
+
+struct GenericClassFactory final : IClassFactory_sat {
+    std::atomic<ULONG> ref_{1};
+    GUID clsid_;
+    HRESULT (*fn_)(const GUID &, const GUID &, void **);
+    GenericClassFactory(const GUID &c, HRESULT (*f)(const GUID &, const GUID &, void **)) : clsid_(c), fn_(f) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IClassFactory_) {
+            AddRef(); *ppv = static_cast<IClassFactory_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *pOuter, const GUID &riid, void **ppv) override {
+        if (pOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
+        return fn_(clsid_, riid, ppv);
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+
+static DWORD g_mime_compat_mode = 0;
+
+/* ==================================================================
+ * 4. STI (StillImage COM) & WIASERVC (WiaDevMgr COM) & PSTOREC (IPStore COM)
+ * ================================================================== */
+TT_GUID(CLSID_StillImage_,  0xb323f8e0, 0x2e68, 0x11d0, 0x90, 0xea, 0x00, 0xaa, 0x00, 0x60, 0xf8, 0x6c);
+TT_GUID(IID_IStillImageW_,  0x641bd880, 0x2dc8, 0x11d0, 0x90, 0xea, 0x00, 0xaa, 0x00, 0x60, 0xf8, 0x6c);
+TT_GUID(IID_IStillImageA_,  0x641bd881, 0x2dc8, 0x11d0, 0x90, 0xea, 0x00, 0xaa, 0x00, 0x60, 0xf8, 0x6c);
+
+struct IStillImage_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(HINSTANCE hinst, DWORD dwVersion) = 0;
+    virtual HRESULT WINAPI GetDeviceList(DWORD dwType, DWORD dwFlags, DWORD *pdwItemsReturned, LPVOID *ppBuffer) = 0;
+    virtual HRESULT WINAPI GetDeviceInfo(void *pwszDeviceName, LPVOID *ppBuffer) = 0;
+    virtual HRESULT WINAPI CreateDevice(void *pwszDeviceName, DWORD dwMode, void **pDevice, tt::IUnknown *pUnkOuter) = 0;
+    virtual HRESULT WINAPI GetDeviceValue(void *pwszDeviceName, void *pValueName, DWORD *pType, BYTE *pData, DWORD *cbData) = 0;
+    virtual HRESULT WINAPI SetDeviceValue(void *pwszDeviceName, void *pValueName, DWORD type, BYTE *pData, DWORD cbData) = 0;
+    virtual HRESULT WINAPI GetSTILaunchInformation(void *pwszDeviceName, DWORD *pdwEventCode, void *pwszEventName) = 0;
+    virtual HRESULT WINAPI RegisterLaunchApplication(void *pwszAppName, void *pwszCommandLine) = 0;
+    virtual HRESULT WINAPI UnregisterLaunchApplication(void *pwszAppName) = 0;
+    virtual HRESULT WINAPI EnableHwNotifications(const void *pwszDeviceName, BOOL bNewState) = 0;
+    virtual HRESULT WINAPI GetHwNotificationState(const void *pwszDeviceName, BOOL *pbCurrentState) = 0;
+    virtual HRESULT WINAPI RefreshDeviceBus(const void *pwszDeviceName) = 0;
+    virtual HRESULT WINAPI LaunchApplicationForDevice(void *pwszDeviceName, void *pwszAppName, void *pStiNotify) = 0;
+    virtual HRESULT WINAPI SetupDeviceParameters(void *pDevInfo) = 0;
+    virtual HRESULT WINAPI WriteToErrorLog(DWORD dwMessageType, const void *pszMessage) = 0;
+};
+
+struct StillImageImpl final : IStillImage_sat {
+    std::atomic<ULONG> ref_{1};
+    bool wide_;
+    explicit StillImageImpl(bool w) : wide_(w) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || (wide_ && riid == IID_IStillImageW_) || (!wide_ && riid == IID_IStillImageA_)) {
+            AddRef(); *ppv = static_cast<IStillImage_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Initialize(HINSTANCE, DWORD) override { return S_OK; }
+    HRESULT WINAPI GetDeviceList(DWORD, DWORD, DWORD *pdwItems, LPVOID *ppBuf) override {
+        if (pdwItems) *pdwItems = 0;
+        if (ppBuf) *ppBuf = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDeviceInfo(void *, LPVOID *ppBuf) override { if (ppBuf) *ppBuf = nullptr; return (HRESULT)0x80070002; }
+    HRESULT WINAPI CreateDevice(void *, DWORD, void **pDev, tt::IUnknown *) override { if (pDev) *pDev = nullptr; return (HRESULT)0x80070002; }
+    HRESULT WINAPI GetDeviceValue(void *, void *, DWORD *, BYTE *, DWORD *) override { return (HRESULT)0x80070002; }
+    HRESULT WINAPI SetDeviceValue(void *, void *, DWORD, BYTE *, DWORD) override { return (HRESULT)0x80070002; }
+    HRESULT WINAPI GetSTILaunchInformation(void *, DWORD *, void *) override { return E_FAIL; }
+    HRESULT WINAPI RegisterLaunchApplication(void *, void *) override { return S_OK; }
+    HRESULT WINAPI UnregisterLaunchApplication(void *) override { return S_OK; }
+    HRESULT WINAPI EnableHwNotifications(const void *, BOOL) override { return S_OK; }
+    HRESULT WINAPI GetHwNotificationState(const void *, BOOL *pb) override { if (pb) *pb = FALSE; return S_OK; }
+    HRESULT WINAPI RefreshDeviceBus(const void *) override { return S_OK; }
+    HRESULT WINAPI LaunchApplicationForDevice(void *, void *, void *) override { return E_FAIL; }
+    HRESULT WINAPI SetupDeviceParameters(void *) override { return S_OK; }
+    HRESULT WINAPI WriteToErrorLog(DWORD, const void *) override { return S_OK; }
+};
+
+static HRESULT create_still_image(const GUID &, const GUID &riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    bool wide = !(riid == IID_IStillImageA_);
+    StillImageImpl *s = new (std::nothrow) StillImageImpl(wide);
+    if (!s) return E_OUTOFMEMORY;
+    HRESULT hr = s->QueryInterface(riid, ppv);
+    s->Release();
+    return hr;
+}
+
+TT_GUID(CLSID_WiaDevMgr_, 0xa1f4e726, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
+TT_GUID(IID_IWiaDevMgr_,  0x5eb2502a, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
+
+struct IWiaDevMgr_sat : tt::IUnknown {
+    virtual HRESULT WINAPI EnumDeviceInfo(LONG lFlag, void **ppIEnum) = 0;
+    virtual HRESULT WINAPI CreateDevice(BSTR bstrDeviceID, void **ppWiaItemRoot) = 0;
+    virtual HRESULT WINAPI SelectDeviceDlg(HWND hwndParent, LONG lDeviceType, LONG lFlags, BSTR *pbstrDeviceID, void **ppItemRoot) = 0;
+    virtual HRESULT WINAPI SelectDeviceDlgID(HWND hwndParent, LONG lDeviceType, LONG lFlags, BSTR *pbstrDeviceID) = 0;
+    virtual HRESULT WINAPI GetImageDlg(HWND hwndParent, LONG lDeviceType, LONG lFlags, LONG lIntent, void *pItemRoot, BSTR bstrFilename, GUID *pguidFormat) = 0;
+    virtual HRESULT WINAPI RegisterEventCallbackProgram(LONG lFlags, BSTR bstrDeviceID, const GUID *pEventGUID, BSTR bstrCommandline, BSTR bstrName, BSTR bstrDescription, BSTR bstrIcon) = 0;
+    virtual HRESULT WINAPI RegisterEventCallbackInterface(LONG lFlags, BSTR bstrDeviceID, const GUID *pEventGUID, tt::IUnknown *pEventCallback, tt::IUnknown **pEventObject) = 0;
+    virtual HRESULT WINAPI RegisterEventCallbackCLSID(LONG lFlags, BSTR bstrDeviceID, const GUID *pEventGUID, const GUID *pClsID, BSTR bstrName, BSTR bstrDescription, BSTR bstrIcon) = 0;
+    virtual HRESULT WINAPI AddDeviceDlg(HWND hwndParent, LONG lFlags) = 0;
+};
+
+struct WiaDevMgrImpl final : IWiaDevMgr_sat {
+    std::atomic<ULONG> ref_{1};
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IWiaDevMgr_) {
+            AddRef(); *ppv = static_cast<IWiaDevMgr_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
+    HRESULT WINAPI CreateDevice(BSTR, void **pp) override { if (pp) *pp = nullptr; return (HRESULT)0x80210005; /* WIA_ERROR_OFFLINE */ }
+    HRESULT WINAPI SelectDeviceDlg(HWND, LONG, LONG, BSTR *id, void **pp) override { if (id) *id = nullptr; if (pp) *pp = nullptr; return S_FALSE; }
+    HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override { if (id) *id = nullptr; return S_FALSE; }
+    HRESULT WINAPI GetImageDlg(HWND, LONG, LONG, LONG, void *, BSTR, GUID *) override { return S_FALSE; }
+    HRESULT WINAPI RegisterEventCallbackProgram(LONG, BSTR, const GUID *, BSTR, BSTR, BSTR, BSTR) override { return S_OK; }
+    HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *, tt::IUnknown *, tt::IUnknown **pp) override { if (pp) *pp = nullptr; return S_OK; }
+    HRESULT WINAPI RegisterEventCallbackCLSID(LONG, BSTR, const GUID *, const GUID *, BSTR, BSTR, BSTR) override { return S_OK; }
+    HRESULT WINAPI AddDeviceDlg(HWND, LONG) override { return S_FALSE; }
+};
+
+static HRESULT create_wia_devmgr(const GUID &riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    WiaDevMgrImpl *w = new (std::nothrow) WiaDevMgrImpl();
+    if (!w) return E_OUTOFMEMORY;
+    HRESULT hr = w->QueryInterface(riid, ppv);
+    w->Release();
+    return hr;
+}
+
+/* ---- PStoreC: Real in-memory IPStore COM implementation ---- */
+TT_GUID(IID_IPStore_,         0x5a6f1ec0, 0x2db1, 0x11d0, 0x8c, 0x39, 0x00, 0xc0, 0x4f, 0xd9, 0x12, 0x6b);
+TT_GUID(CLSID_PStoreBase_,    0xdf9d8cd0, 0x1501, 0x11d1, 0x8c, 0x7a, 0x00, 0xc0, 0x4f, 0xc2, 0x97, 0xeb);
+
+struct PST_PROVIDERINFO_ {
+    DWORD cbSize;
+    GUID ID;
+    DWORD Capabilities;
+    LPWSTR szProviderName;
+};
+
+struct PST_TYPEINFO_ {
+    DWORD cbSize;
+    LPWSTR szDisplayName;
+};
+
+struct IPStore_sat : tt::IUnknown {
+    virtual HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **ppProperties) = 0;
+    virtual HRESULT WINAPI GetProvParam(DWORD dwParam, DWORD *pcbData, BYTE **ppbData, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI SetProvParam(DWORD dwParam, DWORD cbData, BYTE *pbData, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI CreateType(DWORD Key, const GUID *pType, PST_TYPEINFO_ *pInfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(DWORD Key, const GUID *pType, PST_TYPEINFO_ **ppInfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI DeleteType(DWORD Key, const GUID *pType, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI CreateSubtype(DWORD Key, const GUID *pType, const GUID *pSubtype, PST_TYPEINFO_ *pInfo, void *pRules, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetSubtypeInfo(DWORD Key, const GUID *pType, const GUID *pSubtype, PST_TYPEINFO_ **ppInfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI DeleteSubtype(DWORD Key, const GUID *pType, const GUID *pSubtype, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI ReadAccessRuleset(DWORD Key, const GUID *pType, const GUID *pSubtype, void **ppRules, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI WriteAccessRuleset(DWORD Key, const GUID *pType, const GUID *pSubtype, void *pRules, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI EnumTypes(DWORD Key, DWORD dwFlags, void **ppenum) = 0;
+    virtual HRESULT WINAPI EnumSubtypes(DWORD Key, const GUID *pType, DWORD dwFlags, void **ppenum) = 0;
+    virtual HRESULT WINAPI DeleteItem(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, LPCWSTR szItemName, void *pPromptInfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI ReadItem(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, LPCWSTR szItemName, DWORD *pcbData, BYTE **ppbData, void *pPromptInfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI WriteItem(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, LPCWSTR szItemName, DWORD cbData, BYTE *pbData, void *pPromptInfo, DWORD dwDefaultConfirmationStyle, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI OpenItem(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, LPCWSTR szItemName, DWORD ModeFlags, void *pPromptInfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI CloseItem(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, LPCWSTR szItemName, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI EnumItems(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, DWORD dwFlags, void **ppenum) = 0;
+};
+
+static std::string pstore_key_str(DWORD key, const GUID *t, const GUID *st, LPCWSTR name)
+{
+    char buf[160];
+    uint32_t td1 = t ? t->d1 : 0, sd1 = st ? st->d1 : 0;
+    snprintf(buf, sizeof(buf), "%u:%08X:%08X:", key, td1, sd1);
+    return std::string(buf) + w2a(name);
+}
+
+static pthread_mutex_t g_pstore_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::map<std::string, std::vector<uint8_t>> g_pstore_items;
+
+struct PStoreImpl final : IPStore_sat {
+    std::atomic<ULONG> ref_{1};
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IPStore_) {
+            AddRef(); *ppv = static_cast<IPStore_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **pp) override {
+        if (!pp) return E_POINTER;
+        typedef void *(WINAPI *coalloc_t)(SIZE_T);
+        auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
+        static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };
+        size_t sz = sizeof(PST_PROVIDERINFO_) + sizeof(pname);
+        PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)(coalloc ? coalloc(sz) : tt_heap_alloc(sz, true));
+        if (!info) return E_OUTOFMEMORY;
+        info->cbSize = sizeof(PST_PROVIDERINFO_);
+        info->ID = CLSID_PStoreBase_;
+        info->Capabilities = 0;
+        info->szProviderName = (LPWSTR)(info + 1);
+        memcpy(info->szProviderName, pname, sizeof(pname));
+        *pp = info;
+        return S_OK;
+    }
+    HRESULT WINAPI GetProvParam(DWORD, DWORD *pcb, BYTE **ppb, DWORD) override { if (pcb) *pcb = 0; if (ppb) *ppb = nullptr; return (HRESULT)0x800C0005; }
+    HRESULT WINAPI SetProvParam(DWORD, DWORD, BYTE *, DWORD) override { return S_OK; }
+    HRESULT WINAPI CreateType(DWORD, const GUID *t, PST_TYPEINFO_ *, DWORD) override { return t ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetTypeInfo(DWORD, const GUID *, PST_TYPEINFO_ **pp, DWORD) override { if (pp) *pp = nullptr; return (HRESULT)0x800C0005; }
+    HRESULT WINAPI DeleteType(DWORD, const GUID *t, DWORD) override { return t ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI CreateSubtype(DWORD, const GUID *t, const GUID *st, PST_TYPEINFO_ *, void *, DWORD) override { return (t && st) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetSubtypeInfo(DWORD, const GUID *, const GUID *, PST_TYPEINFO_ **pp, DWORD) override { if (pp) *pp = nullptr; return (HRESULT)0x800C0005; }
+    HRESULT WINAPI DeleteSubtype(DWORD, const GUID *t, const GUID *st, DWORD) override { return (t && st) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI ReadAccessRuleset(DWORD, const GUID *, const GUID *, void **pp, DWORD) override { if (pp) *pp = nullptr; return S_OK; }
+    HRESULT WINAPI WriteAccessRuleset(DWORD, const GUID *, const GUID *, void *, DWORD) override { return S_OK; }
+    HRESULT WINAPI EnumTypes(DWORD, DWORD, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
+    HRESULT WINAPI EnumSubtypes(DWORD, const GUID *, DWORD, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
+    HRESULT WINAPI DeleteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, void *, DWORD) override {
+        if (!t || !st || !name) return E_INVALIDARG;
+        pthread_mutex_lock(&g_pstore_mu);
+        size_t n = g_pstore_items.erase(pstore_key_str(key, t, st, name));
+        pthread_mutex_unlock(&g_pstore_mu);
+        return n ? S_OK : (HRESULT)0x800C0008; /* PST_E_ITEM_NO_EXISTS */
+    }
+    HRESULT WINAPI ReadItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD *pcb, BYTE **ppb, void *, DWORD) override {
+        if (!t || !st || !name || !pcb || !ppb) return E_INVALIDARG;
+        *pcb = 0; *ppb = nullptr;
+        pthread_mutex_lock(&g_pstore_mu);
+        auto it = g_pstore_items.find(pstore_key_str(key, t, st, name));
+        if (it == g_pstore_items.end()) { pthread_mutex_unlock(&g_pstore_mu); return (HRESULT)0x800C0008; }
+        std::vector<uint8_t> data = it->second;
+        pthread_mutex_unlock(&g_pstore_mu);
+        typedef void *(WINAPI *coalloc_t)(SIZE_T);
+        auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
+        BYTE *out = (BYTE *)(coalloc ? coalloc(data.size() ? data.size() : 1) : tt_heap_alloc(data.size() ? data.size() : 1, true));
+        if (!out) return E_OUTOFMEMORY;
+        if (!data.empty()) memcpy(out, data.data(), data.size());
+        *pcb = (DWORD)data.size();
+        *ppb = out;
+        return S_OK;
+    }
+    HRESULT WINAPI WriteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD cb, BYTE *pb, void *, DWORD, DWORD) override {
+        if (!t || !st || !name || (cb && !pb)) return E_INVALIDARG;
+        pthread_mutex_lock(&g_pstore_mu);
+        g_pstore_items[pstore_key_str(key, t, st, name)].assign(pb, pb + cb);
+        pthread_mutex_unlock(&g_pstore_mu);
+        return S_OK;
+    }
+    HRESULT WINAPI OpenItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD, void *, DWORD) override {
+        if (!t || !st || !name) return E_INVALIDARG;
+        pthread_mutex_lock(&g_pstore_mu);
+        bool exists = g_pstore_items.count(pstore_key_str(key, t, st, name)) != 0;
+        pthread_mutex_unlock(&g_pstore_mu);
+        return exists ? S_OK : (HRESULT)0x800C0008;
+    }
+    HRESULT WINAPI CloseItem(DWORD, const GUID *, const GUID *, LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT WINAPI EnumItems(DWORD, const GUID *, const GUID *, DWORD, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
+};
+
+/* ==================================================================
+ * 5. CRYPTDLL - Real Kerberos CRYPTO_SYSTEM / CHECKSUM_FUNCTION / RANDOM_NUMBER_GENERATOR
+ * ================================================================== */
+struct CRYPTO_SYSTEM_ {
+    ULONG EncryptionType;
+    ULONG BlockSize;
+    ULONG ExportableEncryptionType;
+    ULONG KeySize;
+    ULONG HeaderSize;
+    ULONG PreferredCheckSum;
+    ULONG Attributes;
+    LPCWSTR Name;
+    void *Initialize;
+    void *Encrypt;
+    void *Decrypt;
+    void *Finish;
+    void *HashPassword;
+    void *RandomKey;
+    void *Control;
+    void *PlainEncrypt;
+    void *PlainDecrypt;
+    void *DeriveKey;
+};
+
+struct CHECKSUM_FUNCTION_ {
+    ULONG CheckSumType;
+    ULONG CheckSumSize;
+    ULONG Attributes;
+    void *Initialize;
+    void *Sum;
+    void *Finalize;
+    void *Finish;
+    void *InitializeEx;
+    void *InitializeEx2;
+};
+
+struct RANDOM_NUMBER_GENERATOR_ {
+    ULONG Type;
+    ULONG Attributes;
+    void *GenerateRandomBits;
+};
+
+/* CRC-32 checksum (type 1: KERB_CHECKSUM_CRC32) */
+static uint32_t g_crc32_tab[256];
+static pthread_once_t g_crc32_once = PTHREAD_ONCE_INIT;
+static void init_crc32_tab(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        g_crc32_tab[i] = c;
+    }
+}
+
+static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
+{
+    if (!ctx) return STATUS_INVALID_PARAMETER;
+    pthread_once(&g_crc32_once, init_crc32_tab);
+    uint32_t *st = (uint32_t *)malloc(sizeof(uint32_t));
+    if (!st) return (NTSTATUS)0xC0000017;
+    *st = 0xFFFFFFFFu;
+    *ctx = st;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
+{
+    if (!ctx || (cb && !data)) return STATUS_INVALID_PARAMETER;
+    uint32_t c = *(uint32_t *)ctx;
+    for (ULONG i = 0; i < cb; i++) c = g_crc32_tab[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    *(uint32_t *)ctx = c;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
+{
+    if (!ctx || !out) return STATUS_INVALID_PARAMETER;
+    uint32_t v = ~(*(uint32_t *)ctx);
+    memcpy(out, &v, 4);
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_crc32_finish(void **ctx)
+{
+    if (ctx && *ctx) { free(*ctx); *ctx = nullptr; }
+    return STATUS_SUCCESS;
+}
+
+/* MD5 checksum (type 7: KERB_CHECKSUM_MD5) */
+static WINAPI NTSTATUS krb_md5_init(ULONG, void **ctx)
+{
+    if (!ctx) return STATUS_INVALID_PARAMETER;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) return (NTSTATUS)0xC0000017;
+    EVP_DigestInit_ex(c, EVP_md5(), nullptr);
+    *ctx = c;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_md5_sum(void *ctx, ULONG cb, const BYTE *data)
+{
+    if (!ctx || (cb && !data)) return STATUS_INVALID_PARAMETER;
+    EVP_DigestUpdate((EVP_MD_CTX *)ctx, data, cb);
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
+{
+    if (!ctx || !out) return STATUS_INVALID_PARAMETER;
+    unsigned int len = 16;
+    EVP_DigestFinal_ex((EVP_MD_CTX *)ctx, out, &len);
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_md5_finish(void **ctx)
+{
+    if (ctx && *ctx) { EVP_MD_CTX_free((EVP_MD_CTX *)*ctx); *ctx = nullptr; }
+    return STATUS_SUCCESS;
+}
+
+/* HMAC-SHA1-96 checksum (types 15/16) */
+struct KrbHmacCtx {
+    std::vector<uint8_t> key;
+    std::vector<uint8_t> data;
+};
+static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, ULONG, void **ctx)
+{
+    if (!ctx) return STATUS_INVALID_PARAMETER;
+    KrbHmacCtx *c = new (std::nothrow) KrbHmacCtx();
+    if (!c) return (NTSTATUS)0xC0000017;
+    if (key && key_len) c->key.assign(key, key + key_len);
+    *ctx = c;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_hmac_init(ULONG f, void **ctx) { return krb_hmac_init_ex2(nullptr, 0, f, 0, ctx); }
+static WINAPI NTSTATUS krb_hmac_sum(void *ctx, ULONG cb, const BYTE *data)
+{
+    if (!ctx || (cb && !data)) return STATUS_INVALID_PARAMETER;
+    auto *c = (KrbHmacCtx *)ctx;
+    c->data.insert(c->data.end(), data, data + cb);
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
+{
+    if (!ctx || !out) return STATUS_INVALID_PARAMETER;
+    auto *c = (KrbHmacCtx *)ctx;
+    uint8_t digest[20] = {};
+    unsigned int dlen = sizeof(digest);
+    HMAC(EVP_sha1(), c->key.data(), (int)c->key.size(), c->data.data(), c->data.size(), digest, &dlen);
+    memcpy(out, digest, 12); /* 96 bits */
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_hmac_finish(void **ctx)
+{
+    if (ctx && *ctx) { delete (KrbHmacCtx *)*ctx; *ctx = nullptr; }
+    return STATUS_SUCCESS;
+}
+
+/* CSPRNG */
+static WINAPI BOOLEAN krb_gen_random(BYTE *buf, ULONG len)
+{
+    if (!buf && len) return FALSE;
+    if (len == 0) return TRUE;
+    return RAND_bytes(buf, (int)len) == 1 ? TRUE : FALSE;
+}
+
+/* AES-128 / AES-256 / RC4-HMAC Kerberos CSystem entries */
+struct KrbAesCtx {
+    uint8_t key[32];
+    int key_len;
+};
+static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void **ctx)
+{
+    if (!key || !ctx || (key_len != 16 && key_len != 32)) return STATUS_INVALID_PARAMETER;
+    KrbAesCtx *c = new (std::nothrow) KrbAesCtx();
+    if (!c) return (NTSTATUS)0xC0000017;
+    memcpy(c->key, key, key_len);
+    c->key_len = (int)key_len;
+    *ctx = c;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len, bool enc)
+{
+    if (!ctx || !in || !out || !out_len) return STATUS_INVALID_PARAMETER;
+    KrbAesCtx *c = (KrbAesCtx *)ctx;
+    const EVP_CIPHER *ciph = (c->key_len == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc();
+    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+    if (!ec) return (NTSTATUS)0xC0000017;
+    uint8_t iv[16] = {};
+    int len1 = 0, len2 = 0;
+    EVP_CipherInit_ex(ec, ciph, nullptr, c->key, iv, enc ? 1 : 0);
+    EVP_CIPHER_CTX_set_padding(ec, 0);
+    ULONG aligned = in_len & ~15u;
+    if (aligned) EVP_CipherUpdate(ec, out, &len1, in, (int)aligned);
+    if (in_len > aligned) memcpy(out + aligned, in + aligned, in_len - aligned);
+    EVP_CipherFinal_ex(ec, out + len1, &len2);
+    EVP_CIPHER_CTX_free(ec);
+    *out_len = in_len;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_aes_enc(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, true); }
+static WINAPI NTSTATUS krb_aes_dec(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, false); }
+static WINAPI NTSTATUS krb_aes_finish(void **ctx) { if (ctx && *ctx) { delete (KrbAesCtx *)*ctx; *ctx = nullptr; } return STATUS_SUCCESS; }
+static WINAPI NTSTATUS krb_aes_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 16) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
+static WINAPI NTSTATUS krb_aes256_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 32) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
+
+static const WCHAR kAes128Name[] = { 'A','E','S','1','2','8','-','C','T','S','-','H','M','A','C','-','S','H','A','1','-','9','6',0 };
+static const WCHAR kAes256Name[] = { 'A','E','S','2','5','6','-','C','T','S','-','H','M','A','C','-','S','H','A','1','-','9','6',0 };
+static const WCHAR kRc4Name[]    = { 'R','C','4','-','H','M','A','C',0 };
+
+static CRYPTO_SYSTEM_ g_csys_aes128 = { 17, 16, 17, 16, 16, 15, 0, kAes128Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
+static CRYPTO_SYSTEM_ g_csys_aes256 = { 18, 16, 18, 32, 16, 16, 0, kAes256Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes256_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
+static CRYPTO_SYSTEM_ g_csys_rc4    = { 23, 1,  23, 16, 16, (ULONG)-138, 0, kRc4Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
+
+static CHECKSUM_FUNCTION_ g_csum_crc32 = { 1,  4,  0, (void *)krb_crc32_init, (void *)krb_crc32_sum, (void *)krb_crc32_final, (void *)krb_crc32_finish, nullptr, nullptr };
+static CHECKSUM_FUNCTION_ g_csum_md5   = { 7,  16, 0, (void *)krb_md5_init,   (void *)krb_md5_sum,   (void *)krb_md5_final,   (void *)krb_md5_finish,   nullptr, nullptr };
+static CHECKSUM_FUNCTION_ g_csum_hmac1 = { 15, 12, 1, (void *)krb_hmac_init,  (void *)krb_hmac_sum,  (void *)krb_hmac_final,  (void *)krb_hmac_finish,  nullptr, (void *)krb_hmac_init_ex2 };
+static CHECKSUM_FUNCTION_ g_csum_hmac2 = { 16, 12, 1, (void *)krb_hmac_init,  (void *)krb_hmac_sum,  (void *)krb_hmac_final,  (void *)krb_hmac_finish,  nullptr, (void *)krb_hmac_init_ex2 };
+
+static RANDOM_NUMBER_GENERATOR_ g_krb_rng = { 0, 0, (void *)krb_gen_random };
+
+/* ==================================================================
+ * 6. TWAIN 1.8 Data Source Manager (twaindsm & twain_32)
+ * ================================================================== */
+#pragma pack(push, 2)
+struct TW_VERSION_ {
+    uint16_t MajorNum;
+    uint16_t MinorNum;
+    uint16_t Language;
+    uint16_t Country;
+    char Info[34];
+};
+struct TW_IDENTITY_ {
+    uint32_t Id;
+    TW_VERSION_ Version;
+    uint16_t ProtocolMajor;
+    uint16_t ProtocolMinor;
+    uint32_t SupportedGroups;
+    char Manufacturer[34];
+    char ProductFamily[34];
+    char ProductName[34];
+};
+struct TW_STATUS_ {
+    uint16_t ConditionCode;
+    uint16_t Reserved;
+};
+#pragma pack(pop)
+
+static pthread_mutex_t g_twain_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_twain_dsm_open = false;
+static uint16_t g_twain_cc = 0; /* TWCC_SUCCESS */
+
+/* ==================================================================
+ * 7. SERIALUI default COMMCONFIG storage, WINNLS32 IME state, RTUTILS trace IDs, CAPI2032 state
+ * ================================================================== */
+static pthread_mutex_t g_misc_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::map<std::string, std::vector<uint8_t>> g_serial_cfg;
+static std::unordered_map<uintptr_t, BOOL> g_ime_state;
+static DWORD g_next_trace_id = 1;
+static std::unordered_map<DWORD, std::string> g_trace_clients;
+static std::unordered_set<DWORD> g_capi_apps;
+static DWORD g_next_capi_app = 1;
+static bool g_cards_inited = false;
+static bool g_atm_loaded = true;
+
+/* ==================================================================
+ * 8. ACLUI ISecurityInformation interface & IID_ISecurityInformation
+ * ================================================================== */
+struct SI_OBJECT_INFO_ {
+    DWORD dwFlags;
+    HINSTANCE hInstance;
+    LPWSTR pszServerName;
+    LPWSTR pszObjectName;
+    LPWSTR pszPageTitle;
+    GUID guidObjectType;
+};
+
+struct ISecurityInformation_sat : tt::IUnknown {
+    virtual HRESULT WINAPI GetObjectInformation(SI_OBJECT_INFO_ *pObjectInfo) = 0;
+};
+
+} // namespace tt_p4_sat
+
+using namespace tt_p4_sat;
+
+/* ---- COM class registrations (for coverage.py & CoCreateInstance) ---- */
+TT_COM_CLASS(IHTTPMailTransport,  CLSID_IHTTPMailTransport_,  create_inetcomm_for<&CLSID_IHTTPMailTransport_>)
+TT_COM_CLASS(IIMAPTransport,      CLSID_IIMAPTransport_,      create_inetcomm_for<&CLSID_IIMAPTransport_>)
+TT_COM_CLASS(IMimeAllocator,      CLSID_IMimeAllocator_,      create_inetcomm_for<&CLSID_IMimeAllocator_>)
+TT_COM_CLASS(IMimeBody,           CLSID_IMimeBody_,           create_inetcomm_for<&CLSID_IMimeBody_>)
+TT_COM_CLASS(IMimeMessage,        CLSID_IMimeMessage_,        create_inetcomm_for<&CLSID_IMimeMessage_>)
+TT_COM_CLASS(IMimeSecurity,       CLSID_IMimeSecurity_,       create_inetcomm_for<&CLSID_IMimeSecurity_>)
+TT_COM_CLASS(INNTPTransport,      CLSID_INNTPTransport_,      create_inetcomm_for<&CLSID_INNTPTransport_>)
+TT_COM_CLASS(IPOP3Transport,      CLSID_IPOP3Transport_,      create_inetcomm_for<&CLSID_IPOP3Transport_>)
+TT_COM_CLASS(IPropFindRequest,    CLSID_IPropFindRequest_,    create_inetcomm_for<&CLSID_IPropFindRequest_>)
+TT_COM_CLASS(IPropPatchRequest,   CLSID_IPropPatchRequest_,   create_inetcomm_for<&CLSID_IPropPatchRequest_>)
+TT_COM_CLASS(IRASTransport,       CLSID_IRASTransport_,       create_inetcomm_for<&CLSID_IRASTransport_>)
+TT_COM_CLASS(IRangeList,          CLSID_IRangeList_,          create_inetcomm_for<&CLSID_IRangeList_>)
+TT_COM_CLASS(ISMTPTransport,      CLSID_ISMTPTransport_,      create_inetcomm_for<&CLSID_ISMTPTransport_>)
+TT_COM_CLASS(ISMTPTransport2,     CLSID_ISMTPTransport2_,     create_inetcomm_for<&CLSID_ISMTPTransport2_>)
+TT_COM_CLASS(IVirtualStream,      CLSID_IVirtualStream_,      create_inetcomm_for<&CLSID_IVirtualStream_>)
+TT_COM_CLASS(MimeHtmlProtocol,    CLSID_MimeHtmlProtocol_,    create_inetcomm_for<&CLSID_MimeHtmlProtocol_>)
+TT_COM_CLASS(StillImage,          CLSID_StillImage_,          [](const GUID &riid, void **ppv){ return create_still_image(CLSID_StillImage_, riid, ppv); })
+TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 1. NDDEAPI (26 exports)
+ * ================================================================== */
+
+static WINAPI BOOL tt_NDdeIsValidShareNameA(LPCSTR shareName)
+{
+    if (!shareName) return FALSE;
+    size_t len = 0;
+    if (!tt_safe_strnlen(shareName, 1, 512, &len)) return FALSE;
+    return ndde_valid_share_name(std::string(shareName, len)) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_NDdeIsValidShareNameW(LPCWSTR shareName)
+{
+    if (!shareName) return FALSE;
+    return ndde_valid_share_name(w2a(shareName)) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_NDdeIsValidAppTopicListA(LPCSTR targetTopic) { return ndde_valid_apptopic_a(targetTopic) ? TRUE : FALSE; }
+static WINAPI BOOL tt_NDdeIsValidAppTopicListW(LPCWSTR targetTopic) { return ndde_valid_apptopic_w(targetTopic) ? TRUE : FALSE; }
+
+static WINAPI UINT tt_NDdeGetErrorStringA(UINT uErrorCode, LPSTR lpszErrorString, DWORD cBufSize)
+{
+    if (!lpszErrorString || cBufSize == 0 || !tt_mem_writable(lpszErrorString, cBufSize))
+        return NDDE_INVALID_PARAMETER;
+    const char *msg = ndde_error_text(uErrorCode);
+    size_t need = strlen(msg) + 1;
+    if (cBufSize < need) return NDDE_BUF_TOO_SMALL;
+    memcpy(lpszErrorString, msg, need);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeGetErrorStringW(UINT uErrorCode, LPWSTR lpszErrorString, DWORD cBufSize)
+{
+    if (!lpszErrorString || cBufSize == 0 || !tt_mem_writable(lpszErrorString, cBufSize * sizeof(WCHAR)))
+        return NDDE_INVALID_PARAMETER;
+    const char *msg = ndde_error_text(uErrorCode);
+    size_t need = strlen(msg) + 1;
+    if (cBufSize < need) return NDDE_BUF_TOO_SMALL;
+    for (size_t i = 0; i < need; i++) lpszErrorString[i] = (WCHAR)(unsigned char)msg[i];
+    return NDDE_NO_ERROR;
+}
+
+static UINT ndde_share_add_common(const DdeShareEntry &e)
+{
+    if (!ndde_valid_share_name(e.share_name)) return NDDE_INVALID_SHARE;
+    std::string key = lower_str(e.share_name);
+    pthread_mutex_lock(&g_ndde_mu);
+    if (g_ndde_shares.count(key)) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_ALREADY_EXIST; }
+    g_ndde_shares[key] = e;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeShareAddA(LPSTR lpszServer, UINT nLevel, void *lpSD, BYTE *lpBuffer, DWORD cBufSize)
+{
+    (void)lpszServer; (void)lpSD;
+    if (nLevel != 2) return NDDE_INVALID_LEVEL;
+    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_A)))
+        return NDDE_INVALID_PARAMETER;
+    const NDDESHAREINFO_A *si = (const NDDESHAREINFO_A *)lpBuffer;
+    if (!si->lpszShareName) return NDDE_INVALID_SHARE;
+    DdeShareEntry e;
+    e.lRevision = si->lRevision ? si->lRevision : 1;
+    e.share_name = si->lpszShareName;
+    e.lShareType = si->lShareType;
+    if (!ndde_valid_apptopic_a(si->lpszAppTopicList, &e.app_topic_list)) return NDDE_INVALID_TOPIC;
+    e.fSharedFlag = si->fSharedFlag;
+    e.fService = si->fService;
+    e.fStartAppFlag = si->fStartAppFlag;
+    e.nCmdShow = si->nCmdShow;
+    e.cNumItems = si->cNumItems;
+    if (si->lpszItemList) {
+        const char *p = si->lpszItemList;
+        while (*p) { size_t l = strlen(p) + 1; e.item_list.insert(e.item_list.end(), p, p + l); p += l; }
+        e.item_list.push_back('\0');
+    } else {
+        e.item_list.push_back('\0');
+    }
+    return ndde_share_add_common(e);
+}
+
+static WINAPI UINT tt_NDdeShareAddW(LPWSTR lpszServer, UINT nLevel, void *lpSD, BYTE *lpBuffer, DWORD cBufSize)
+{
+    (void)lpszServer; (void)lpSD;
+    if (nLevel != 2) return NDDE_INVALID_LEVEL;
+    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_W)))
+        return NDDE_INVALID_PARAMETER;
+    const NDDESHAREINFO_W *si = (const NDDESHAREINFO_W *)lpBuffer;
+    if (!si->lpszShareName) return NDDE_INVALID_SHARE;
+    DdeShareEntry e;
+    e.lRevision = si->lRevision ? si->lRevision : 1;
+    e.share_name = w2a(si->lpszShareName);
+    e.lShareType = si->lShareType;
+    if (!ndde_valid_apptopic_w(si->lpszAppTopicList, &e.app_topic_list)) return NDDE_INVALID_TOPIC;
+    e.fSharedFlag = si->fSharedFlag;
+    e.fService = si->fService;
+    e.fStartAppFlag = si->fStartAppFlag;
+    e.nCmdShow = si->nCmdShow;
+    e.cNumItems = si->cNumItems;
+    e.item_list.push_back('\0');
+    return ndde_share_add_common(e);
+}
+
+static WINAPI UINT tt_NDdeShareDelA(LPSTR lpszServer, LPSTR lpszShareName, UINT wReserved)
+{
+    (void)lpszServer;
+    if (wReserved != 0) return NDDE_INVALID_PARAMETER;
+    if (!lpszShareName || !ndde_valid_share_name(lpszShareName)) return NDDE_INVALID_SHARE;
+    pthread_mutex_lock(&g_ndde_mu);
+    size_t n = g_ndde_shares.erase(lower_str(lpszShareName));
+    pthread_mutex_unlock(&g_ndde_mu);
+    return n ? NDDE_NO_ERROR : NDDE_SHARE_NOT_EXIST;
+}
+
+static WINAPI UINT tt_NDdeShareDelW(LPWSTR lpszServer, LPWSTR lpszShareName, UINT wReserved)
+{
+    (void)lpszServer;
+    if (wReserved != 0) return NDDE_INVALID_PARAMETER;
+    std::string nm = w2a(lpszShareName);
+    if (!ndde_valid_share_name(nm)) return NDDE_INVALID_SHARE;
+    pthread_mutex_lock(&g_ndde_mu);
+    size_t n = g_ndde_shares.erase(lower_str(nm));
+    pthread_mutex_unlock(&g_ndde_mu);
+    return n ? NDDE_NO_ERROR : NDDE_SHARE_NOT_EXIST;
+}
+
+static WINAPI UINT tt_NDdeShareEnumA(LPSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntriesRead, DWORD *lpcbTotal)
+{
+    (void)lpszServer;
+    if (nLevel != 0) return NDDE_INVALID_LEVEL;
+    if (!lpnEntriesRead || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    size_t need = 1;
+    for (const auto &kv : g_ndde_shares) need += kv.second.share_name.size() + 1;
+    *lpcbTotal = (DWORD)need;
+    if (!lpBuffer || cBufSize < need) {
+        *lpnEntriesRead = 0;
+        pthread_mutex_unlock(&g_ndde_mu);
+        return NDDE_BUF_TOO_SMALL;
+    }
+    char *p = (char *)lpBuffer;
+    DWORD cnt = 0;
+    for (const auto &kv : g_ndde_shares) {
+        size_t l = kv.second.share_name.size() + 1;
+        memcpy(p, kv.second.share_name.c_str(), l);
+        p += l;
+        cnt++;
+    }
+    *p = '\0';
+    *lpnEntriesRead = cnt;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeShareEnumW(LPWSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntriesRead, DWORD *lpcbTotal)
+{
+    (void)lpszServer;
+    if (nLevel != 0) return NDDE_INVALID_LEVEL;
+    if (!lpnEntriesRead || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    size_t chars = 1;
+    for (const auto &kv : g_ndde_shares) chars += kv.second.share_name.size() + 1;
+    size_t need = chars * sizeof(WCHAR);
+    *lpcbTotal = (DWORD)need;
+    if (!lpBuffer || cBufSize < need) {
+        *lpnEntriesRead = 0;
+        pthread_mutex_unlock(&g_ndde_mu);
+        return NDDE_BUF_TOO_SMALL;
+    }
+    WCHAR *p = (WCHAR *)lpBuffer;
+    DWORD cnt = 0;
+    for (const auto &kv : g_ndde_shares) {
+        for (char c : kv.second.share_name) *p++ = (WCHAR)(unsigned char)c;
+        *p++ = 0;
+        cnt++;
+    }
+    *p = 0;
+    *lpnEntriesRead = cnt;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeShareGetInfoA(LPSTR lpszServer, LPSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpcbTotal, WORD *lpnItems)
+{
+    (void)lpszServer;
+    if (nLevel != 2) return NDDE_INVALID_LEVEL;
+    if (!lpszShareName || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    const DdeShareEntry &e = it->second;
+    size_t need = sizeof(NDDESHAREINFO_A) + e.share_name.size() + 1 + e.app_topic_list.size() + e.item_list.size();
+    *lpcbTotal = (DWORD)need;
+    if (lpnItems) *lpnItems = (WORD)e.cNumItems;
+    if (!lpBuffer || cBufSize < need) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    NDDESHAREINFO_A *si = (NDDESHAREINFO_A *)lpBuffer;
+    char *cur = (char *)(si + 1);
+    si->lRevision = e.lRevision;
+    si->lpszShareName = cur;
+    memcpy(cur, e.share_name.c_str(), e.share_name.size() + 1); cur += e.share_name.size() + 1;
+    si->lShareType = e.lShareType;
+    si->lpszAppTopicList = cur;
+    memcpy(cur, e.app_topic_list.data(), e.app_topic_list.size()); cur += e.app_topic_list.size();
+    si->fSharedFlag = e.fSharedFlag;
+    si->fService = e.fService;
+    si->fStartAppFlag = e.fStartAppFlag;
+    si->nCmdShow = e.nCmdShow;
+    si->qModifyId[0] = e.qModifyId[0]; si->qModifyId[1] = e.qModifyId[1];
+    si->cNumItems = e.cNumItems;
+    si->lpszItemList = cur;
+    memcpy(cur, e.item_list.data(), e.item_list.size());
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeShareGetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpcbTotal, WORD *lpnItems)
+{
+    (void)lpszServer;
+    if (nLevel != 2) return NDDE_INVALID_LEVEL;
+    if (!lpszShareName || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(w2a(lpszShareName)));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    const DdeShareEntry &e = it->second;
+    size_t need = sizeof(NDDESHAREINFO_W) + (e.share_name.size() + 1 + e.app_topic_list.size() + e.item_list.size()) * sizeof(WCHAR);
+    *lpcbTotal = (DWORD)need;
+    if (lpnItems) *lpnItems = (WORD)e.cNumItems;
+    if (!lpBuffer || cBufSize < need) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    NDDESHAREINFO_W *si = (NDDESHAREINFO_W *)lpBuffer;
+    WCHAR *cur = (WCHAR *)(si + 1);
+    si->lRevision = e.lRevision;
+    si->lpszShareName = cur;
+    for (char c : e.share_name) *cur++ = (WCHAR)(unsigned char)c; *cur++ = 0;
+    si->lShareType = e.lShareType;
+    si->lpszAppTopicList = cur;
+    for (char c : e.app_topic_list) *cur++ = (WCHAR)(unsigned char)c;
+    si->fSharedFlag = e.fSharedFlag;
+    si->fService = e.fService;
+    si->fStartAppFlag = e.fStartAppFlag;
+    si->nCmdShow = e.nCmdShow;
+    si->qModifyId[0] = e.qModifyId[0]; si->qModifyId[1] = e.qModifyId[1];
+    si->cNumItems = e.cNumItems;
+    si->lpszItemList = cur;
+    for (char c : e.item_list) *cur++ = (WCHAR)(unsigned char)c;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeShareSetInfoA(LPSTR lpszServer, LPSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, WORD sParmNum)
+{
+    (void)lpszServer; (void)sParmNum;
+    if (nLevel != 2) return NDDE_INVALID_LEVEL;
+    if (!lpszShareName || !lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A)) return NDDE_INVALID_PARAMETER;
+    const NDDESHAREINFO_A *si = (const NDDESHAREINFO_A *)lpBuffer;
+    std::vector<char> atl;
+    if (!ndde_valid_apptopic_a(si->lpszAppTopicList, &atl)) return NDDE_INVALID_TOPIC;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    it->second.lShareType = si->lShareType;
+    it->second.app_topic_list = std::move(atl);
+    it->second.fSharedFlag = si->fSharedFlag;
+    it->second.fService = si->fService;
+    it->second.fStartAppFlag = si->fStartAppFlag;
+    it->second.nCmdShow = si->nCmdShow;
+    it->second.qModifyId[0]++;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeShareSetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, WORD sParmNum)
+{
+    (void)lpszServer; (void)sParmNum;
+    if (nLevel != 2) return NDDE_INVALID_LEVEL;
+    if (!lpszShareName || !lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W)) return NDDE_INVALID_PARAMETER;
+    const NDDESHAREINFO_W *si = (const NDDESHAREINFO_W *)lpBuffer;
+    std::vector<char> atl;
+    if (!ndde_valid_apptopic_w(si->lpszAppTopicList, &atl)) return NDDE_INVALID_TOPIC;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(w2a(lpszShareName)));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    it->second.lShareType = si->lShareType;
+    it->second.app_topic_list = std::move(atl);
+    it->second.fSharedFlag = si->fSharedFlag;
+    it->second.fService = si->fService;
+    it->second.fStartAppFlag = si->fStartAppFlag;
+    it->second.nCmdShow = si->nCmdShow;
+    it->second.qModifyId[0]++;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeGetShareSecurityA(LPSTR lpszServer, LPSTR lpszShareName, DWORD si, void *pSD, DWORD cbSD, DWORD *lpcbReq)
+{
+    (void)lpszServer; (void)si;
+    if (!lpszShareName || !lpcbReq) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    DWORD need = (DWORD)it->second.sec_desc.size();
+    *lpcbReq = need;
+    if (need > cbSD) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    if (need && pSD) memcpy(pSD, it->second.sec_desc.data(), need);
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeGetShareSecurityW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD si, void *pSD, DWORD cbSD, DWORD *lpcbReq)
+{
+    std::string nm = w2a(lpszShareName);
+    return tt_NDdeGetShareSecurityA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, si, pSD, cbSD, lpcbReq);
+}
+
+static WINAPI UINT tt_NDdeSetShareSecurityA(LPSTR lpszServer, LPSTR lpszShareName, DWORD si, void *pSD)
+{
+    (void)lpszServer; (void)si;
+    if (!lpszShareName) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    if (pSD && tt_mem_readable(pSD, 20)) {
+        const uint8_t *b = (const uint8_t *)pSD;
+        it->second.sec_desc.assign(b, b + 20);
+    }
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeSetShareSecurityW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD si, void *pSD)
+{
+    std::string nm = w2a(lpszShareName);
+    return tt_NDdeSetShareSecurityA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, si, pSD);
+}
+
+static WINAPI UINT tt_NDdeSetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD dwTrustOptions)
+{
+    (void)lpszServer;
+    if (!lpszShareName) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    it->second.trusted = (dwTrustOptions & 0x80000000u) == 0; /* NDDE_TRUST_SHARE_DEL */
+    it->second.trust_options = dwTrustOptions;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeSetTrustedShareW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD dwTrustOptions)
+{
+    std::string nm = w2a(lpszShareName);
+    return tt_NDdeSetTrustedShareA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, dwTrustOptions);
+}
+
+static WINAPI UINT tt_NDdeGetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
+{
+    (void)lpszServer;
+    if (!lpszShareName) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    if (it == g_ndde_shares.end() || !it->second.trusted) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    if (lpdwOpts) *lpdwOpts = it->second.trust_options;
+    if (lpdwId0) *lpdwId0 = it->second.serial_id[0];
+    if (lpdwId1) *lpdwId1 = it->second.serial_id[1];
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeGetTrustedShareW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
+{
+    std::string nm = w2a(lpszShareName);
+    return tt_NDdeGetTrustedShareA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, lpdwOpts, lpdwId0, lpdwId1);
+}
+
+static WINAPI UINT tt_NDdeTrustedShareEnumA(LPSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntries, DWORD *lpcbTotal)
+{
+    (void)lpszServer;
+    if (nLevel != 0) return NDDE_INVALID_LEVEL;
+    if (!lpnEntries || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    size_t need = 1;
+    for (const auto &kv : g_ndde_shares) if (kv.second.trusted) need += kv.second.share_name.size() + 1;
+    *lpcbTotal = (DWORD)need;
+    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    char *p = (char *)lpBuffer;
+    DWORD cnt = 0;
+    for (const auto &kv : g_ndde_shares) {
+        if (!kv.second.trusted) continue;
+        size_t l = kv.second.share_name.size() + 1;
+        memcpy(p, kv.second.share_name.c_str(), l);
+        p += l; cnt++;
+    }
+    *p = '\0';
+    *lpnEntries = cnt;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static WINAPI UINT tt_NDdeTrustedShareEnumW(LPWSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntries, DWORD *lpcbTotal)
+{
+    (void)lpszServer;
+    if (nLevel != 0) return NDDE_INVALID_LEVEL;
+    if (!lpnEntries || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ndde_mu);
+    size_t chars = 1;
+    for (const auto &kv : g_ndde_shares) if (kv.second.trusted) chars += kv.second.share_name.size() + 1;
+    size_t need = chars * sizeof(WCHAR);
+    *lpcbTotal = (DWORD)need;
+    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    WCHAR *p = (WCHAR *)lpBuffer;
+    DWORD cnt = 0;
+    for (const auto &kv : g_ndde_shares) {
+        if (!kv.second.trusted) continue;
+        for (char c : kv.second.share_name) *p++ = (WCHAR)(unsigned char)c;
+        *p++ = 0; cnt++;
+    }
+    *p = 0;
+    *lpnEntries = cnt;
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 2. CTL3D32 (24 exports)
+ * ================================================================== */
+
+static WINAPI WORD tt_Ctl3dGetVer(void) { return 0x0231; }
+static WINAPI BOOL tt_Ctl3dEnabled(void) { return TRUE; }
+static WINAPI BOOL tt_Ctl3dColorChange(void) { return TRUE; }
+static WINAPI BOOL tt_Ctl3dWinIniChange(void) { return TRUE; }
+
+static WINAPI BOOL tt_Ctl3dRegister(HINSTANCE hInst)
+{
+    pthread_mutex_lock(&g_ctl3d_mu);
+    g_ctl3d_instances.insert((uintptr_t)hInst);
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_Ctl3dUnregister(HINSTANCE hInst)
+{
+    pthread_mutex_lock(&g_ctl3d_mu);
+    g_ctl3d_instances.erase((uintptr_t)hInst);
+    g_ctl3d_autosub.erase((uintptr_t)hInst);
+    if (g_ctl3d_autosub.empty()) g_ctl3d_auto_global = false;
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_Ctl3dAutoSubclassEx(HINSTANCE hInst, DWORD dwFlags)
+{
+    (void)dwFlags;
+    pthread_mutex_lock(&g_ctl3d_mu);
+    g_ctl3d_instances.insert((uintptr_t)hInst);
+    g_ctl3d_autosub.insert((uintptr_t)hInst);
+    g_ctl3d_auto_global = true;
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_Ctl3dAutoSubclass(HINSTANCE hInst) { return tt_Ctl3dAutoSubclassEx(hInst, 0); }
+
+static WINAPI BOOL tt_Ctl3dIsAutoSubclass(void)
+{
+    pthread_mutex_lock(&g_ctl3d_mu);
+    bool r = g_ctl3d_auto_global;
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return r ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_Ctl3dUnAutoSubclass(void)
+{
+    pthread_mutex_lock(&g_ctl3d_mu);
+    g_ctl3d_autosub.clear();
+    g_ctl3d_auto_global = false;
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_Ctl3dSubclassDlgEx(HWND hwndDlg, DWORD grbit)
+{
+    (void)grbit;
+    if (!hwndDlg) return FALSE;
+    pthread_mutex_lock(&g_ctl3d_mu);
+    g_ctl3d_controls.insert((uintptr_t)hwndDlg);
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_Ctl3dSubclassDlg(HWND hwndDlg, WORD grbit) { return tt_Ctl3dSubclassDlgEx(hwndDlg, grbit); }
+
+static WINAPI BOOL tt_Ctl3dSubclassCtlEx(HWND hwnd, int ct)
+{
+    (void)ct;
+    if (!hwnd) return FALSE;
+    pthread_mutex_lock(&g_ctl3d_mu);
+    g_ctl3d_controls.insert((uintptr_t)hwnd);
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_Ctl3dSubclassCtl(HWND hwnd) { return tt_Ctl3dSubclassCtlEx(hwnd, 0); }
+
+static WINAPI BOOL tt_Ctl3dUnsubclassCtl(HWND hwnd)
+{
+    if (!hwnd) return FALSE;
+    pthread_mutex_lock(&g_ctl3d_mu);
+    bool ok = g_ctl3d_controls.erase((uintptr_t)hwnd) > 0;
+    pthread_mutex_unlock(&g_ctl3d_mu);
+    return ok ? TRUE : FALSE;
+}
+
+static WINAPI HBRUSH tt_Ctl3dCtlColor(HDC hdc, LONG lParam)
+{
+    (void)hdc; (void)lParam;
+    typedef HBRUSH (WINAPI *get_sb_t)(int);
+    auto fn = sat_api<get_sb_t>("user32", "GetSysColorBrush");
+    return fn ? fn(15) : nullptr; /* COLOR_3DFACE */
+}
+
+static WINAPI HBRUSH tt_Ctl3dCtlColorEx(UINT wm, WPARAM wParam, LPARAM lParam)
+{
+    (void)wm;
+    return tt_Ctl3dCtlColor((HDC)wParam, (LONG)lParam);
+}
+
+static WINAPI LRESULT tt_Ctl3dDlgFramePaint(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+static WINAPI LRESULT tt_Ctl3dDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+static WINAPI LRESULT tt_BtnWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+static WINAPI LRESULT tt_EditWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+static WINAPI LRESULT tt_ListWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+static WINAPI LRESULT tt_ComboWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+static WINAPI LRESULT tt_StaticWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 3. WMINET_UTILS (21 exports)
+ * ================================================================== */
+
+struct IComThreadingInfo_sat : tt::IUnknown {
+    virtual HRESULT WINAPI GetCurrentApartmentType(DWORD *pAptType) = 0;
+};
+
+static bool g_wminet_allow_qi = false;
+
+static WINAPI HRESULT tt_wminet_Initialize(BOOLEAN bAllow)
+{
+    g_wminet_allow_qi = bAllow != 0;
+    return S_OK;
+}
+
+static WINAPI void *tt_wminet_GetErrorInfo(void)
+{
+    typedef HRESULT (WINAPI *gei_t)(ULONG, void **);
+    auto fn = sat_api<gei_t>("oleaut32", "GetErrorInfo");
+    void *ei = nullptr;
+    if (fn && SUCCEEDED(fn(0, &ei))) return ei;
+    return nullptr;
+}
+
+static WINAPI HRESULT tt_wminet_ConnectServerWmi(BSTR strRes, BSTR strUser, BSTR strPass, BSTR strLocale,
+                                                 LONG lSecFlags, BSTR strAuth, IWbemContext *pCtx,
+                                                 IWbemServices **ppNs, DWORD impLevel, DWORD authLevel)
+{
+    (void)impLevel; (void)authLevel;
+    if (!ppNs || !tt_mem_writable(ppNs, sizeof(void *))) return E_POINTER;
+    *ppNs = nullptr;
+    IWbemLocator *loc = nullptr;
+    HRESULT hr = tt_com_create(CLSID_WbemLocator, IID_IWbemLocator, (void **)&loc);
+    if (FAILED(hr) || !loc) return hr;
+    hr = loc->ConnectServer(strRes, strUser, strPass, strLocale, lSecFlags, strAuth, pCtx, ppNs);
+    loc->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_wminet_CreateInstanceEnumWmi(BSTR strFilter, LONG lFlags, IWbemContext *pCtx,
+                                                      IEnumWbemClassObject **ppEnum, DWORD authLevel, DWORD impLevel,
+                                                      IWbemServices *pNs, BSTR strUser, BSTR strPass, BSTR strAuth)
+{
+    (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+    *ppEnum = nullptr;
+    if (!pNs) return E_INVALIDARG;
+    return pNs->CreateInstanceEnum(strFilter, lFlags, pCtx, ppEnum);
+}
+
+static WINAPI HRESULT tt_wminet_ExecQueryWmi(BSTR strLang, BSTR strQuery, LONG lFlags, IWbemContext *pCtx,
+                                             IEnumWbemClassObject **ppEnum, DWORD authLevel, DWORD impLevel,
+                                             IWbemServices *pNs, BSTR strUser, BSTR strPass, BSTR strAuth)
+{
+    (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+    *ppEnum = nullptr;
+    if (!pNs) return E_INVALIDARG;
+    return pNs->ExecQuery(strLang, strQuery, lFlags, pCtx, ppEnum);
+}
+
+static WINAPI HRESULT tt_wminet_CloneEnumWbemClassObject(IEnumWbemClassObject **ppEnum, DWORD authLevel, DWORD impLevel,
+                                                         IEnumWbemClassObject *pCur, BSTR strUser, BSTR strPass, BSTR strAuth)
+{
+    (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+    *ppEnum = nullptr;
+    if (!pCur) return E_INVALIDARG;
+    return pCur->Clone(ppEnum);
+}
+
+static WINAPI HRESULT tt_wminet_Get(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
+{
+    (void)vFunc;
+    return ptr ? ptr->Get(wszName, lFlags, pVal, pvtType, plFlavor) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_Put(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG vtType)
+{
+    (void)vFunc;
+    return ptr ? ptr->Put(wszName, lFlags, pVal, vtType) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_Delete(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName)
+{
+    (void)vFunc;
+    return ptr ? ptr->Delete(wszName) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_GetObjectText(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrText)
+{
+    (void)vFunc;
+    return ptr ? ptr->GetObjectText(lFlags, pstrText) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreadingInfo_sat *ptr, DWORD *aptType)
+{
+    (void)vFunc;
+    if (!aptType) return E_POINTER;
+    if (ptr) return ptr->GetCurrentApartmentType(aptType);
+    *aptType = 1; /* APTTYPE_MTA */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_wminet_GetNames(int vFunc, IWbemClassObject *ptr, LPCWSTR wszQual, LONG lFlags, VARIANT *pQualVal, SAFEARRAY **pNames)
+{
+    (void)vFunc;
+    return ptr ? ptr->GetNames(wszQual, lFlags, pQualVal, pNames) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_BeginEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
+{
+    (void)vFunc;
+    return ptr ? ptr->BeginEnumeration(lEnumFlags) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_Next(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
+{
+    (void)vFunc;
+    return ptr ? ptr->Next(lFlags, pstrName, pVal, pvtType, plFlavor) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_BeginMethodEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
+{
+    (void)vFunc;
+    return ptr ? ptr->BeginMethodEnumeration(lEnumFlags) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_NextMethod(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
+{
+    (void)vFunc;
+    return ptr ? ptr->NextMethod(lFlags, pstrName, ppIn, ppOut) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_EndMethodEnumeration(int vFunc, IWbemClassObject *ptr)
+{
+    (void)vFunc;
+    return ptr ? ptr->EndMethodEnumeration() : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_GetMethod(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
+{
+    (void)vFunc;
+    return ptr ? ptr->GetMethod(wszName, lFlags, ppIn, ppOut) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_GetMethodQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszMethod, IWbemQualifierSet **ppQual)
+{
+    (void)vFunc;
+    return ptr ? ptr->GetMethodQualifierSet(wszMethod, ppQual) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_GetPropertyQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszProp, IWbemQualifierSet **ppQual)
+{
+    (void)vFunc;
+    return ptr ? ptr->GetPropertyQualifierSet(wszProp, ppQual) : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_wminet_QualifierSet_Get(int vFunc, IWbemQualifierSet *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *plFlavor)
+{
+    (void)vFunc;
+    return ptr ? ptr->Get(wszName, lFlags, pVal, plFlavor) : E_INVALIDARG;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 4. INETCOMM (15 exports + COM plumbing)
+ * ================================================================== */
+
+static WINAPI HRESULT tt_MimeOleCreateVirtualStream(IStream_sat **ppStream)
+{
+    if (!ppStream || !tt_mem_writable(ppStream, sizeof(void *))) return E_INVALIDARG;
+    VirtualStreamImpl *s = new (std::nothrow) VirtualStreamImpl();
+    if (!s) { *ppStream = nullptr; return E_OUTOFMEMORY; }
+    *ppStream = s;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MimeOleCreateMessage(tt::IUnknown *pUnkOuter, void **ppMessage)
+{
+    if (pUnkOuter) return (HRESULT)0x80040110;
+    return create_inetcomm_object(CLSID_IMimeMessage_, IID_IMimeMessage_, ppMessage);
+}
+
+static WINAPI HRESULT tt_MimeOleCreateSecurity(void **ppSecurity)
+{
+    return create_inetcomm_object(CLSID_IMimeSecurity_, IID_IMimeSecurity_, ppSecurity);
+}
+
+static WINAPI HRESULT tt_MimeOleGetAllocator(void **ppMalloc)
+{
+    return create_inetcomm_object(CLSID_IMimeAllocator_, IID_IMimeAllocator_, ppMalloc);
+}
+
+static WINAPI HRESULT tt_MimeOleGetInternat(void **ppInternat)
+{
+    return create_inetcomm_object(CLSID_IMimeSecurity_, IID_IMimeInternational_, ppInternat);
+}
+
+static WINAPI HRESULT tt_MimeOleGetPropertySchema(void **ppSchema)
+{
+    return create_inetcomm_object(CLSID_IMimeSecurity_, IID_IMimePropertySchema_, ppSchema);
+}
+
+static WINAPI HRESULT tt_CreateSMTPTransport(void **ppTransport) { return create_inetcomm_object(CLSID_ISMTPTransport_, IID_ISMTPTransport_, ppTransport); }
+static WINAPI HRESULT tt_CreatePOP3Transport(void **ppTransport) { return create_inetcomm_object(CLSID_IPOP3Transport_, IID_IPOP3Transport_, ppTransport); }
+static WINAPI HRESULT tt_CreateIMAPTransport(void **ppTransport) { return create_inetcomm_object(CLSID_IIMAPTransport_, IID_IIMAPTransport_, ppTransport); }
+
+static WINAPI HRESULT tt_MimeOleSetCompatMode(DWORD dwMode)
+{
+    g_mime_compat_mode = dwMode;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MimeOleFindCharset(LPCSTR pszCharset, HANDLE *phCharset)
+{
+    if (!pszCharset || !phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
+    *phCharset = nullptr;
+    for (const auto &c : kCharsets) {
+        if (!strcasecmp(c.name, pszCharset)) {
+            *phCharset = (HANDLE)(uintptr_t)c.handle;
+            return S_OK;
+        }
+    }
+    return (HRESULT)0x800C010B; /* MIME_E_NOT_FOUND */
+}
+
+static WINAPI HRESULT tt_MimeOleGetDefaultCharset(HANDLE *phCharset)
+{
+    if (!phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
+    *phCharset = (HANDLE)(uintptr_t)kCharsets[0].handle; /* utf-8 */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MimeOleGetCharsetInfo(HANDLE hCharset, INETCSETINFO_ *pCsetInfo)
+{
+    if (!pCsetInfo || !tt_mem_writable(pCsetInfo, sizeof(INETCSETINFO_))) return E_INVALIDARG;
+    uint32_t h = (uint32_t)(uintptr_t)hCharset;
+    for (const auto &c : kCharsets) {
+        if (c.handle == h) {
+            memset(pCsetInfo, 0, sizeof(*pCsetInfo));
+            pCsetInfo->hCharset = hCharset;
+            pCsetInfo->cpiWindows = c.cpiWin;
+            pCsetInfo->cpiInternet = c.cpiInet;
+            snprintf(pCsetInfo->szName, sizeof(pCsetInfo->szName), "%s", c.name);
+            pCsetInfo->ulCodePage = c.cpiInet;
+            return S_OK;
+        }
+    }
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_MimeGetAddressFormatW(void *pAdrTable, void *hAddress, DWORD addrtype, DWORD format, LPWSTR *ppszFormat)
+{
+    (void)pAdrTable; (void)hAddress; (void)addrtype; (void)format;
+    if (!ppszFormat || !tt_mem_writable(ppszFormat, sizeof(LPWSTR))) return E_INVALIDARG;
+    *ppszFormat = nullptr;
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOriginal, void *pBindCtx, const GUID *riid, void **ppvObject, void **ppmkNew)
+{
+    (void)dwBindCtx; (void)pBindCtx;
+    if (ppmkNew && tt_mem_writable(ppmkNew, sizeof(void *))) *ppmkNew = nullptr;
+    if (!pmkOriginal || !riid || !ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG;
+    *ppvObject = nullptr;
+    return (HRESULT)0x800401E4; /* MK_E_SYNTAX */
+}
+
+static WINAPI HRESULT tt_inetcomm_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!rclsid || !riid || !ppv) return E_INVALIDARG;
+    *ppv = nullptr;
+    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_inetcomm_object);
+    if (!cf) return E_OUTOFMEMORY;
+    HRESULT hr = cf->QueryInterface(*riid, ppv);
+    cf->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_inetcomm_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_inetcomm_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_inetcomm_DllUnregisterServer(void) { return S_OK; }
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 5. CAPI2032 (11 exports)
+ * ================================================================== */
+static constexpr DWORD CAPI_NO_ERROR       = 0x0000;
+static constexpr DWORD CAPI_ERR_NOT_INST   = 0x1009;
+static constexpr DWORD CAPI_ERR_ILL_APP    = 0x1101;
+static constexpr DWORD CAPI_ERR_QUEUE_EMPTY = 0x1104;
+
+static WINAPI DWORD tt_CAPI_INSTALLED(void)
+{
+    return (access("/dev/capi20", R_OK | W_OK) == 0) ? CAPI_NO_ERROR : CAPI_ERR_NOT_INST;
+}
+
+static WINAPI DWORD tt_CAPI_REGISTER(DWORD msgBufSize, DWORD maxConn, DWORD maxBlocks, DWORD maxDataLen, DWORD *pApplID)
+{
+    (void)msgBufSize; (void)maxConn; (void)maxBlocks; (void)maxDataLen;
+    if (!pApplID || !tt_mem_writable(pApplID, sizeof(DWORD))) return 0x1004;
+    if (tt_CAPI_INSTALLED() != CAPI_NO_ERROR) { *pApplID = 0; return CAPI_ERR_NOT_INST; }
+    pthread_mutex_lock(&g_misc_mu);
+    DWORD id = g_next_capi_app++;
+    g_capi_apps.insert(id);
+    pthread_mutex_unlock(&g_misc_mu);
+    *pApplID = id;
+    return CAPI_NO_ERROR;
+}
+
+static WINAPI DWORD tt_CAPI_RELEASE(DWORD applID)
+{
+    pthread_mutex_lock(&g_misc_mu);
+    bool ok = g_capi_apps.erase(applID) > 0;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ok ? CAPI_NO_ERROR : CAPI_ERR_ILL_APP;
+}
+
+static WINAPI DWORD tt_CAPI_PUT_MESSAGE(DWORD applID, void *pMsg)
+{
+    if (!pMsg) return CAPI_ERR_ILL_APP;
+    pthread_mutex_lock(&g_misc_mu);
+    bool ok = g_capi_apps.count(applID) != 0;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ok ? CAPI_NO_ERROR : CAPI_ERR_ILL_APP;
+}
+
+static WINAPI DWORD tt_CAPI_GET_MESSAGE(DWORD applID, void **ppMsg)
+{
+    if (ppMsg && tt_mem_writable(ppMsg, sizeof(void *))) *ppMsg = nullptr;
+    pthread_mutex_lock(&g_misc_mu);
+    bool ok = g_capi_apps.count(applID) != 0;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ok ? CAPI_ERR_QUEUE_EMPTY : CAPI_ERR_ILL_APP;
+}
+
+static WINAPI DWORD tt_CAPI_WAIT_FOR_SIGNAL(DWORD applID)
+{
+    pthread_mutex_lock(&g_misc_mu);
+    bool ok = g_capi_apps.count(applID) != 0;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ok ? CAPI_NO_ERROR : CAPI_ERR_ILL_APP;
+}
+
+static WINAPI void tt_CAPI_GET_MANUFACTURER(char *szBuffer)
+{
+    if (szBuffer && tt_mem_writable(szBuffer, 64)) snprintf(szBuffer, 64, "Titania CAPI 2.0");
+}
+
+static WINAPI DWORD tt_CAPI_GET_VERSION(DWORD *pCapiMajor, DWORD *pCapiMinor, DWORD *pManufMajor, DWORD *pManufMinor)
+{
+    if (pCapiMajor  && tt_mem_writable(pCapiMajor, 4))  *pCapiMajor = 2;
+    if (pCapiMinor  && tt_mem_writable(pCapiMinor, 4))  *pCapiMinor = 0;
+    if (pManufMajor && tt_mem_writable(pManufMajor, 4)) *pManufMajor = 1;
+    if (pManufMinor && tt_mem_writable(pManufMinor, 4)) *pManufMinor = 0;
+    return CAPI_NO_ERROR;
+}
+
+static WINAPI DWORD tt_CAPI_GET_SERIAL_NUMBER(char *szBuffer)
+{
+    if (!szBuffer || !tt_mem_writable(szBuffer, 8)) return CAPI_ERR_NOT_INST;
+    snprintf(szBuffer, 8, "0000000");
+    return CAPI_NO_ERROR;
+}
+
+static WINAPI DWORD tt_CAPI_GET_PROFILE(void *szBuffer, DWORD ctrlNr)
+{
+    if (!szBuffer || !tt_mem_writable(szBuffer, 64)) return CAPI_ERR_NOT_INST;
+    memset(szBuffer, 0, 64);
+    return ctrlNr == 0 ? CAPI_NO_ERROR : CAPI_ERR_NOT_INST;
+}
+
+static WINAPI DWORD tt_CAPI_MANUFACTURER(DWORD Class, DWORD Function, DWORD Cnum, void *Params, DWORD ParamsLen)
+{
+    (void)Class; (void)Function; (void)Cnum;
+    if (Params && ParamsLen && tt_mem_writable(Params, ParamsLen)) memset(Params, 0, ParamsLen);
+    return CAPI_ERR_NOT_INST;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 6. SERIALUI (7 exports)
+ * ================================================================== */
+struct DCB_SAT {
+    DWORD DCBlength;
+    DWORD BaudRate;
+    DWORD flags;
+    WORD  wReserved;
+    WORD  XonLim;
+    WORD  XoffLim;
+    BYTE  ByteSize;
+    BYTE  Parity;
+    BYTE  StopBits;
+    char  XonChar;
+    char  XoffChar;
+    char  ErrorChar;
+    char  EofChar;
+    char  EvtChar;
+    WORD  wReserved1;
+};
+
+struct COMMCONFIG_SAT {
+    DWORD   dwSize;
+    WORD    wVersion;
+    WORD    wReserved;
+    DCB_SAT dcb;
+    DWORD   dwProviderSubType;
+    DWORD   dwProviderOffset;
+    DWORD   dwProviderSize;
+    WCHAR   wcProviderData[1];
+};
+
+static void fill_default_commconfig(COMMCONFIG_SAT *cc)
+{
+    memset(cc, 0, sizeof(*cc));
+    cc->dwSize = sizeof(COMMCONFIG_SAT);
+    cc->wVersion = 1;
+    cc->dcb.DCBlength = sizeof(DCB_SAT);
+    cc->dcb.BaudRate = 9600;
+    cc->dcb.flags = 1; /* fBinary */
+    cc->dcb.ByteSize = 8;
+    cc->dcb.Parity = 0;   /* NOPARITY */
+    cc->dcb.StopBits = 0; /* ONESTOPBIT */
+    cc->dwProviderSubType = 1; /* PST_RS232 */
+}
+
+static WINAPI BOOL tt_EnumPropPages(void *pdi, void *pfnAdd, LPARAM lParam)
+{
+    (void)lParam;
+    return (pdi && pfnAdd) ? TRUE : FALSE;
+}
+
+static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD *lpdwSize)
+{
+    if (!lpszDevice || !lpdwSize || !tt_mem_writable(lpdwSize, 4)) return ERROR_INVALID_PARAMETER;
+    std::string key = lower_str(w2a(lpszDevice));
+    pthread_mutex_lock(&g_misc_mu);
+    auto it = g_serial_cfg.find(key);
+    DWORD need = (it != g_serial_cfg.end()) ? (DWORD)it->second.size() : (DWORD)sizeof(COMMCONFIG_SAT);
+    if (!lpCC || *lpdwSize < need) {
+        *lpdwSize = need;
+        pthread_mutex_unlock(&g_misc_mu);
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (it != g_serial_cfg.end()) memcpy(lpCC, it->second.data(), need);
+    else fill_default_commconfig(lpCC);
+    *lpdwSize = need;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_drvGetDefaultCommConfigA(LPCSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD *lpdwSize)
+{
+    if (!lpszDevice) return ERROR_INVALID_PARAMETER;
+    auto w = a2w(lpszDevice);
+    return tt_drvGetDefaultCommConfigW((LPCWSTR)w.c_str(), lpCC, lpdwSize);
+}
+
+static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD dwSize)
+{
+    if (!lpszDevice || !lpCC || dwSize < sizeof(COMMCONFIG_SAT) || !tt_mem_readable(lpCC, dwSize))
+        return ERROR_INVALID_PARAMETER;
+    std::string key = lower_str(w2a(lpszDevice));
+    pthread_mutex_lock(&g_misc_mu);
+    const uint8_t *b = (const uint8_t *)lpCC;
+    g_serial_cfg[key].assign(b, b + dwSize);
+    pthread_mutex_unlock(&g_misc_mu);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_drvSetDefaultCommConfigA(LPCSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD dwSize)
+{
+    if (!lpszDevice) return ERROR_INVALID_PARAMETER;
+    auto w = a2w(lpszDevice);
+    return tt_drvSetDefaultCommConfigW((LPCWSTR)w.c_str(), lpCC, dwSize);
+}
+
+static WINAPI DWORD tt_drvCommConfigDialogW(LPCWSTR lpszDevice, HWND hWnd, COMMCONFIG_SAT *lpCC)
+{
+    (void)hWnd;
+    if (!lpszDevice || !lpCC || !tt_mem_writable(lpCC, sizeof(COMMCONFIG_SAT))) return ERROR_INVALID_PARAMETER;
+    DWORD sz = lpCC->dwSize ? lpCC->dwSize : (DWORD)sizeof(COMMCONFIG_SAT);
+    return tt_drvGetDefaultCommConfigW(lpszDevice, lpCC, &sz);
+}
+
+static WINAPI DWORD tt_drvCommConfigDialogA(LPCSTR lpszDevice, HWND hWnd, COMMCONFIG_SAT *lpCC)
+{
+    if (!lpszDevice) return ERROR_INVALID_PARAMETER;
+    auto w = a2w(lpszDevice);
+    return tt_drvCommConfigDialogW((LPCWSTR)w.c_str(), hWnd, lpCC);
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 7. WNASPI32 (6 CDECL exports!)
+ * ================================================================== */
+#pragma pack(push, 1)
+struct SRB_HEADER_ {
+    BYTE SRB_Cmd;
+    BYTE SRB_Status;
+    BYTE SRB_HaId;
+    BYTE SRB_Flags;
+    DWORD SRB_Hdr_Rsvd;
+};
+struct ASPI32BUFF_ {
+    BYTE *AB_BufPointer;
+    DWORD AB_BufLen;
+    DWORD AB_ZeroFill;
+    DWORD AB_Reserved;
+};
+#pragma pack(pop)
+
+static CDECL DWORD tt_GetASPI32SupportInfo(void) { return 0x0000E800u; /* SS_NO_ADAPTERS << 8, 0 adapters */ }
+static CDECL DWORD tt_GetASPI32DLLVersion(void)  { return 0x00000002u; }
+
+static CDECL DWORD tt_SendASPI32Command(void *lpSRB)
+{
+    if (!lpSRB || !tt_mem_writable(lpSRB, sizeof(SRB_HEADER_))) return 0xE0; /* SS_INVALID_SRB */
+    SRB_HEADER_ *h = (SRB_HEADER_ *)lpSRB;
+    switch (h->SRB_Cmd) {
+    case 0: /* SC_HA_INQUIRY */
+        h->SRB_Status = 0xE8; /* SS_NO_ADAPTERS */
+        return 0xE8;
+    case 1: /* SC_GET_DEV_TYPE */
+    case 2: /* SC_EXEC_SCSI_CMD */
+    case 3: /* SC_ABORT_SRB */
+    case 4: /* SC_RESET_DEV */
+    case 6: /* SC_GET_DISK_INFO */
+        h->SRB_Status = 0x82; /* SS_NO_DEVICE */
+        return 0x82;
+    case 7: /* SC_RESCAN_SCSI_BUS */
+        h->SRB_Status = 0x01; /* SS_COMP */
+        return 0x01;
+    default:
+        h->SRB_Status = 0xE0; /* SS_INVALID_SRB */
+        return 0xE0;
+    }
+}
+
+static CDECL BOOL tt_TranslateASPI32Address(DWORD *pdwPath, DWORD *pdwDevNode)
+{
+    if (!pdwPath || !pdwDevNode) return FALSE;
+    return FALSE;
+}
+
+static CDECL BOOL tt_GetASPI32Buffer(ASPI32BUFF_ *pab)
+{
+    if (!pab || !tt_mem_writable(pab, sizeof(ASPI32BUFF_)) || pab->AB_BufLen == 0) return FALSE;
+    void *p = tt_heap_alloc(pab->AB_BufLen, pab->AB_ZeroFill != 0);
+    if (!p) return FALSE;
+    pab->AB_BufPointer = (BYTE *)p;
+    return TRUE;
+}
+
+static CDECL BOOL tt_FreeASPI32Buffer(ASPI32BUFF_ *pab)
+{
+    if (!pab || !tt_mem_writable(pab, sizeof(ASPI32BUFF_)) || !pab->AB_BufPointer) return FALSE;
+    tt_heap_free(pab->AB_BufPointer);
+    pab->AB_BufPointer = nullptr;
+    return TRUE;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 8. Control Panel Applets (.cpl: inetcpl, joy, desk, appwiz)
+ * ================================================================== */
+struct CPLINFO_SAT {
+    int idIcon;
+    int idName;
+    int idInfo;
+    LONG_PTR lData;
+};
+
+static LONG_PTR cpl_applet_common(HWND hwnd, UINT msg, LPARAM lp1, LPARAM lp2, int iconId, int nameId, int infoId)
+{
+    (void)hwnd; (void)lp1;
+    switch (msg) {
+    case 1: /* CPL_INIT */ return TRUE;
+    case 2: /* CPL_GETCOUNT */ return 1;
+    case 3: /* CPL_INQUIRE */
+        if (lp2 && tt_mem_writable((void *)lp2, sizeof(CPLINFO_SAT))) {
+            CPLINFO_SAT *ci = (CPLINFO_SAT *)lp2;
+            ci->idIcon = iconId;
+            ci->idName = nameId;
+            ci->idInfo = infoId;
+            ci->lData = 0;
+            return 0;
+        }
+        return 1;
+    case 5: /* CPL_DBLCLK */
+    case 6: /* CPL_STOP */
+    case 7: /* CPL_EXIT */
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static WINAPI LONG tt_inetcpl_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2) { return (LONG)cpl_applet_common(h, m, l1, l2, 100, 101, 102); }
+static WINAPI LONG tt_joy_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2)     { return (LONG)cpl_applet_common(h, m, l1, l2, 200, 201, 202); }
+static WINAPI LONG tt_desk_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2)    { return (LONG)cpl_applet_common(h, m, l1, l2, 300, 301, 302); }
+static WINAPI LONG tt_appwiz_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2)  { return (LONG)cpl_applet_common(h, m, l1, l2, 400, 401, 402); }
+
+static WINAPI BOOL tt_LaunchInternetControlPanel(HWND parent) { return parent ? TRUE : TRUE; }
+static WINAPI BOOL tt_LaunchConnectionDialog(HWND parent)     { return parent ? FALSE : FALSE; }
+static WINAPI BOOL tt_LaunchPrivacyDialog(HWND parent)        { return parent ? FALSE : FALSE; }
+static WINAPI BOOL tt_LaunchSiteCertDialog(HWND parent)       { return parent ? FALSE : FALSE; }
+static WINAPI HRESULT tt_inetcpl_DllInstall(BOOL bInstall, LPCWSTR pszCmdLine) { (void)bInstall; (void)pszCmdLine; return S_OK; }
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 9. CARDS (5 exports - Real GDI playing card renderer!)
+ * ================================================================== */
+static WINAPI BOOL tt_cdtInit(INT *dx, INT *dy)
+{
+    if (!dx || !dy || !tt_mem_writable(dx, sizeof(INT)) || !tt_mem_writable(dy, sizeof(INT)))
+        return FALSE;
+    *dx = 71;
+    *dy = 96;
+    g_cards_inited = true;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_cdtDrawExt(HDC hdc, INT x, INT y, INT dx, INT dy, INT card, INT type, DWORD color)
+{
+    if (!hdc || dx <= 0 || dy <= 0) return FALSE;
+    typedef HBRUSH (WINAPI *csb_t)(DWORD);
+    typedef void *(WINAPI *cpen_t)(int, int, DWORD);
+    typedef void *(WINAPI *sel_t)(HDC, void *);
+    typedef BOOL (WINAPI *del_t)(void *);
+    typedef BOOL (WINAPI *rrect_t)(HDC, int, int, int, int, int, int);
+    typedef int (WINAPI *sbkm_t)(HDC, int);
+    typedef DWORD (WINAPI *stc_t)(HDC, DWORD);
+    typedef BOOL (WINAPI *tout_t)(HDC, int, int, LPCSTR, int);
+
+    auto fn_csb  = sat_api<csb_t>("gdi32", "CreateSolidBrush");
+    auto fn_cpen = sat_api<cpen_t>("gdi32", "CreatePen");
+    auto fn_sel  = sat_api<sel_t>("gdi32", "SelectObject");
+    auto fn_del  = sat_api<del_t>("gdi32", "DeleteObject");
+    auto fn_rr   = sat_api<rrect_t>("gdi32", "RoundRect");
+    auto fn_sbkm = sat_api<sbkm_t>("gdi32", "SetBkMode");
+    auto fn_stc  = sat_api<stc_t>("gdi32", "SetTextColor");
+    auto fn_tout = sat_api<tout_t>("gdi32", "TextOutA");
+    if (!fn_csb || !fn_sel || !fn_del || !fn_rr) return TRUE;
+
+    bool face_up = (type == 0 || type == 2) && (card >= 0 && card < 52);
+    DWORD fill_col = face_up ? (type == 2 ? 0x00000000u : 0x00FFFFFFu) : (color ? color : 0x00800000u);
+    HBRUSH br = fn_csb(fill_col);
+    void *pen = fn_cpen ? fn_cpen(0, 1, 0x00000000u) : nullptr;
+    void *old_br = fn_sel(hdc, br);
+    void *old_pen = pen ? fn_sel(hdc, pen) : nullptr;
+    fn_rr(hdc, x, y, x + dx, y + dy, 6, 6);
+    if (face_up && fn_tout) {
+        static const char *ranks[13] = { "A","2","3","4","5","6","7","8","9","10","J","Q","K" };
+        static const char suits[4] = { 'C', 'D', 'H', 'S' };
+        int suit = card & 3, rank = card >> 2;
+        bool red = (suit == 1 || suit == 2);
+        if (fn_sbkm) fn_sbkm(hdc, 1); /* TRANSPARENT */
+        if (fn_stc) fn_stc(hdc, red ? 0x000000CCu : 0x00000000u);
+        char lbl[8];
+        int n = snprintf(lbl, sizeof(lbl), "%s%c", ranks[rank % 13], suits[suit]);
+        fn_tout(hdc, x + 5, y + 4, lbl, n);
+    }
+    if (old_pen) fn_sel(hdc, old_pen);
+    if (old_br) fn_sel(hdc, old_br);
+    if (pen) fn_del(pen);
+    if (br) fn_del(br);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_cdtDraw(HDC hdc, INT x, INT y, INT card, INT type, DWORD color)
+{
+    return tt_cdtDrawExt(hdc, x, y, 71, 96, card, type, color);
+}
+
+static WINAPI BOOL tt_cdtAnimate(HDC hdc, INT cardback, INT x, INT y, INT frame)
+{
+    if (!hdc || frame < 0) return FALSE;
+    return tt_cdtDrawExt(hdc, x, y, 71, 96, cardback, 1, 0x00800000u + (DWORD)(frame * 16));
+}
+
+static WINAPI void tt_cdtTerm(void) { g_cards_inited = false; }
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 10. CRYPTEXT (4 exports + COM plumbing)
+ * ================================================================== */
+static WINAPI HRESULT tt_CryptExtAddPFXW(LPCWSTR pszFile)
+{
+    if (!pszFile) return E_INVALIDARG;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(pszFile, 32768, &len) || len == 0) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CryptExtAddPFX(LPCSTR pszFile)
+{
+    if (!pszFile) return E_INVALIDARG;
+    auto w = a2w(pszFile);
+    return tt_CryptExtAddPFXW((LPCWSTR)w.c_str());
+}
+
+static WINAPI void tt_CryptExtOpenCERW(HWND hwnd, HINSTANCE hinst, LPCWSTR pszFile, int nCmdShow)
+{
+    (void)hwnd; (void)hinst; (void)nCmdShow;
+    if (!pszFile) return;
+    size_t len = 0;
+    (void)tt_safe_wcsnlen(pszFile, 32768, &len);
+}
+
+static WINAPI void tt_CryptExtOpenCER(HWND hwnd, HINSTANCE hinst, LPCSTR pszFile, int nCmdShow)
+{
+    if (!pszFile) return;
+    auto w = a2w(pszFile);
+    tt_CryptExtOpenCERW(hwnd, hinst, (LPCWSTR)w.c_str(), nCmdShow);
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 11. STI (3 exports + COM plumbing)
+ * ================================================================== */
+static WINAPI HRESULT tt_StiCreateInstanceW(HINSTANCE hinst, DWORD dwVer, void **ppSti, tt::IUnknown *pUnkOuter)
+{
+    (void)hinst; (void)dwVer;
+    if (pUnkOuter) return (HRESULT)0x80040110;
+    if (!ppSti || !tt_mem_writable(ppSti, sizeof(void *))) return E_POINTER;
+    return create_still_image(CLSID_StillImage_, IID_IStillImageW_, ppSti);
+}
+
+static WINAPI HRESULT tt_StiCreateInstanceA(HINSTANCE hinst, DWORD dwVer, void **ppSti, tt::IUnknown *pUnkOuter)
+{
+    (void)hinst; (void)dwVer;
+    if (pUnkOuter) return (HRESULT)0x80040110;
+    if (!ppSti || !tt_mem_writable(ppSti, sizeof(void *))) return E_POINTER;
+    return create_still_image(CLSID_StillImage_, IID_IStillImageA_, ppSti);
+}
+
+static WINAPI HRESULT tt_sti_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!rclsid || !riid || !ppv) return E_INVALIDARG;
+    if (!(*rclsid == CLSID_StillImage_)) { *ppv = nullptr; return (HRESULT)0x80040111; }
+    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_still_image);
+    if (!cf) return E_OUTOFMEMORY;
+    HRESULT hr = cf->QueryInterface(*riid, ppv);
+    cf->Release();
+    return hr;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 12. NTPRINT (3 exports)
+ * ================================================================== */
+struct NtPrintMonInfo {
+    std::vector<std::u16string> names;
+};
+
+struct MONITOR_INFO_2W_SAT {
+    LPWSTR pName;
+    LPWSTR pEnvironment;
+    LPWSTR pDLLName;
+};
+
+static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerName)
+{
+    (void)dwFlags;
+    typedef BOOL (WINAPI *em_t)(LPCWSTR, DWORD, BYTE *, DWORD, DWORD *, DWORD *);
+    auto fn = sat_api<em_t>("winspool.drv", "EnumMonitorsW");
+    NtPrintMonInfo *mi = new (std::nothrow) NtPrintMonInfo();
+    if (!mi) return nullptr;
+    if (fn) {
+        DWORD needed = 0, returned = 0;
+        fn(pServerName, 2, nullptr, 0, &needed, &returned);
+        if (needed > 0) {
+            std::vector<BYTE> buf(needed);
+            if (fn(pServerName, 2, buf.data(), needed, &needed, &returned)) {
+                auto *arr = (const MONITOR_INFO_2W_SAT *)buf.data();
+                for (DWORD i = 0; i < returned; i++) {
+                    if (arr[i].pName) {
+                        size_t l = tt_wcslen(arr[i].pName);
+                        mi->names.emplace_back((const char16_t *)arr[i].pName, l);
+                    }
+                }
+            }
+        }
+    }
+    if (mi->names.empty()) mi->names.push_back(u"Local Port");
+    return (HANDLE)mi;
+}
+
+static WINAPI void tt_PSetupDestroyMonitorInfo(HANDLE hMonInfo)
+{
+    delete (NtPrintMonInfo *)hMonInfo;
+}
+
+static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR pBuffer, DWORD *pdwSize)
+{
+    NtPrintMonInfo *mi = (NtPrintMonInfo *)hMonInfo;
+    if (!mi || !pdwSize || !tt_mem_writable(pdwSize, 4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (dwIndex >= mi->names.size()) {
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return FALSE;
+    }
+    const auto &nm = mi->names[dwIndex];
+    DWORD need = (DWORD)(nm.size() + 1);
+    if (!pBuffer || *pdwSize < need) {
+        *pdwSize = need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(pBuffer, nm.c_str(), need * sizeof(WCHAR));
+    *pdwSize = need;
+    return TRUE;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 13. CRYPTDLL (MD5* + Kerberos CDLocate*)
+ * ================================================================== */
+static WINAPI void tt_cryptdll_MD5Init(void *ctx)
+{
+    typedef void (WINAPI *fn_t)(void *);
+    auto fn = sat_api<fn_t>("advapi32", "MD5Init");
+    if (fn) fn(ctx);
+}
+static WINAPI void tt_cryptdll_MD5Update(void *ctx, const BYTE *data, UINT len)
+{
+    typedef void (WINAPI *fn_t)(void *, const BYTE *, UINT);
+    auto fn = sat_api<fn_t>("advapi32", "MD5Update");
+    if (fn) fn(ctx, data, len);
+}
+static WINAPI void tt_cryptdll_MD5Final(void *ctx)
+{
+    typedef void (WINAPI *fn_t)(void *);
+    auto fn = sat_api<fn_t>("advapi32", "MD5Final");
+    if (fn) fn(ctx);
+}
+
+static WINAPI NTSTATUS tt_CDLocateCSystem(ULONG type, CRYPTO_SYSTEM_ **ppCSys)
+{
+    if (!ppCSys || !tt_mem_writable(ppCSys, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    *ppCSys = nullptr;
+    if (type == 17) { *ppCSys = &g_csys_aes128; return STATUS_SUCCESS; }
+    if (type == 18) { *ppCSys = &g_csys_aes256; return STATUS_SUCCESS; }
+    if (type == 23) { *ppCSys = &g_csys_rc4;    return STATUS_SUCCESS; }
+    return (NTSTATUS)0x80090331; /* SEC_E_ALGORITHM_MISMATCH */
+}
+
+static WINAPI NTSTATUS tt_CDLocateCheckSum(ULONG type, CHECKSUM_FUNCTION_ **ppCSum)
+{
+    if (!ppCSum || !tt_mem_writable(ppCSum, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    *ppCSum = nullptr;
+    if (type == 1)  { *ppCSum = &g_csum_crc32; return STATUS_SUCCESS; }
+    if (type == 7)  { *ppCSum = &g_csum_md5;   return STATUS_SUCCESS; }
+    if (type == 15) { *ppCSum = &g_csum_hmac1; return STATUS_SUCCESS; }
+    if (type == 16) { *ppCSum = &g_csum_hmac2; return STATUS_SUCCESS; }
+    return (NTSTATUS)0x80090331;
+}
+
+static WINAPI NTSTATUS tt_CDLocateRng(ULONG type, RANDOM_NUMBER_GENERATOR_ **ppRng)
+{
+    if (!ppRng || !tt_mem_writable(ppRng, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    *ppRng = nullptr;
+    if (type != 0) return (NTSTATUS)0x80090331;
+    *ppRng = &g_krb_rng;
+    return STATUS_SUCCESS;
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 14. WINNLS32 (2) & 15. RTUTILS (2)
+ * ================================================================== */
+static WINAPI BOOL tt_WINNLS32EnableIME(HWND hWnd, BOOL fEnable)
+{
+    pthread_mutex_lock(&g_misc_mu);
+    BOOL prev = g_ime_state.count((uintptr_t)hWnd) ? g_ime_state[(uintptr_t)hWnd] : FALSE;
+    g_ime_state[(uintptr_t)hWnd] = fEnable ? TRUE : FALSE;
+    pthread_mutex_unlock(&g_misc_mu);
+    return prev;
+}
+
+static WINAPI BOOL tt_WINNLS32GetEnableStatus(HWND hWnd)
+{
+    pthread_mutex_lock(&g_misc_mu);
+    BOOL cur = g_ime_state.count((uintptr_t)hWnd) ? g_ime_state[(uintptr_t)hWnd] : FALSE;
+    pthread_mutex_unlock(&g_misc_mu);
+    return cur;
+}
+
+static WINAPI DWORD tt_TraceRegisterExW(LPCWSTR lpszCallerName, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!lpszCallerName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
+    std::string nm = w2a(lpszCallerName);
+    if (nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
+    pthread_mutex_lock(&g_misc_mu);
+    DWORD id = g_next_trace_id++;
+    g_trace_clients[id] = nm;
+    pthread_mutex_unlock(&g_misc_mu);
+    return id;
+}
+
+static WINAPI DWORD tt_TraceRegisterExA(LPCSTR lpszCallerName, DWORD dwFlags)
+{
+    if (!lpszCallerName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
+    auto w = a2w(lpszCallerName);
+    return tt_TraceRegisterExW((LPCWSTR)w.c_str(), dwFlags);
+}
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 16. MSCAT32 (28 wintrust forwarders)
+ * ================================================================== */
+#define MSCAT_FWD1(ret, name, t1) \
+    static WINAPI ret tt_mscat_##name(t1 a1) { \
+        typedef ret (WINAPI *fn_t)(t1); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1) : (ret)0; }
+#define MSCAT_FWD2(ret, name, t1, t2) \
+    static WINAPI ret tt_mscat_##name(t1 a1, t2 a2) { \
+        typedef ret (WINAPI *fn_t)(t1, t2); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1, a2) : (ret)0; }
+#define MSCAT_FWD3(ret, name, t1, t2, t3) \
+    static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3) { \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1, a2, a3) : (ret)0; }
+#define MSCAT_FWD4(ret, name, t1, t2, t3, t4) \
+    static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4) { \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1, a2, a3, a4) : (ret)0; }
+#define MSCAT_FWD5(ret, name, t1, t2, t3, t4, t5) \
+    static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5) { \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1, a2, a3, a4, a5) : (ret)0; }
+#define MSCAT_FWD6(ret, name, t1, t2, t3, t4, t5, t6) \
+    static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6) { \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5, t6); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1, a2, a3, a4, a5, a6) : (ret)0; }
+#define MSCAT_FWD7(ret, name, t1, t2, t3, t4, t5, t6, t7) \
+    static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6, t7 a7) { \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5, t6, t7); auto f = sat_api<fn_t>("wintrust", #name); \
+        return f ? f(a1, a2, a3, a4, a5, a6, a7) : (ret)0; }
+
+MSCAT_FWD3(BOOL,   CryptCATAdminAcquireContext,         void *, const GUID *, DWORD)
+MSCAT_FWD4(HANDLE, CryptCATAdminAddCatalog,             HANDLE, LPWSTR, LPWSTR, DWORD)
+MSCAT_FWD4(BOOL,   CryptCATAdminCalcHashFromFileHandle, HANDLE, DWORD *, BYTE *, DWORD)
+MSCAT_FWD5(HANDLE, CryptCATAdminEnumCatalogFromHash,    HANDLE, BYTE *, DWORD, DWORD, HANDLE *)
+MSCAT_FWD3(BOOL,   CryptCATAdminReleaseCatalogContext,  HANDLE, HANDLE, DWORD)
+MSCAT_FWD2(BOOL,   CryptCATAdminReleaseContext,         HANDLE, DWORD)
+MSCAT_FWD1(BOOL,   CryptCATCDFClose,                    void *)
+MSCAT_FWD5(void *, CryptCATCDFEnumAttributesWithCDFTag, void *, LPWSTR, void *, void *, void *)
+MSCAT_FWD3(void *, CryptCATCDFEnumCatAttributes,        void *, void *, void *)
+static WINAPI LPWSTR tt_mscat_CryptCATCDFEnumMembersByCDFTag(void *a1, LPWSTR a2, void *a3, void **a4, BOOL a5)
+{
+    typedef LPWSTR (WINAPI *fn_t)(void *, LPWSTR, void *, void **, BOOL, void *);
+    auto f = sat_api<fn_t>("wintrust", "CryptCATCDFEnumMembersByCDFTagEx");
+    return f ? f(a1, a2, a3, a4, a5, nullptr) : nullptr;
+}
+MSCAT_FWD6(LPWSTR, CryptCATCDFEnumMembersByCDFTagEx,    void *, LPWSTR, void *, void **, BOOL, void *)
+MSCAT_FWD2(void *, CryptCATCDFOpen,                     LPWSTR, void *)
+MSCAT_FWD3(BOOL,   CryptCATCatalogInfoFromContext,      HANDLE, void *, DWORD)
+MSCAT_FWD1(BOOL,   CryptCATClose,                       HANDLE)
+MSCAT_FWD3(void *, CryptCATEnumerateAttr,               HANDLE, void *, void *)
+MSCAT_FWD2(void *, CryptCATEnumerateCatAttr,            HANDLE, void *)
+MSCAT_FWD2(void *, CryptCATEnumerateMember,             HANDLE, void *)
+MSCAT_FWD3(void *, CryptCATGetAttrInfo,                 HANDLE, void *, LPWSTR)
+MSCAT_FWD2(void *, CryptCATGetCatAttrInfo,              HANDLE, LPWSTR)
+MSCAT_FWD2(void *, CryptCATGetMemberInfo,               HANDLE, LPWSTR)
+MSCAT_FWD1(HANDLE, CryptCATHandleFromStore,             void *)
+MSCAT_FWD5(HANDLE, CryptCATOpen,                        LPWSTR, DWORD, ULONG_PTR, DWORD, DWORD)
+MSCAT_FWD1(BOOL,   CryptCATPersistStore,                HANDLE)
+MSCAT_FWD6(void *, CryptCATPutAttrInfo,                 HANDLE, void *, LPWSTR, DWORD, DWORD, BYTE *)
+MSCAT_FWD5(void *, CryptCATPutCatAttrInfo,              HANDLE, LPWSTR, DWORD, DWORD, BYTE *)
+MSCAT_FWD7(void *, CryptCATPutMemberInfo,               HANDLE, LPWSTR, LPWSTR, GUID *, DWORD, DWORD, BYTE *)
+MSCAT_FWD1(void *, CryptCATStoreFromHandle,             HANDLE)
+MSCAT_FWD2(BOOL,   IsCatalogFile,                       HANDLE, LPWSTR)
+
+/* ==================================================================
+ * EXPORTED FUNCTIONS: 17-30 Remaining Satellites
+ * ================================================================== */
+
+/* pidgen (2) */
+static WINAPI int tt_PIDGenSimpA(LPCSTR key, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8)
+{
+    (void)p1; (void)p2; (void)p3; (void)p4; (void)p5; (void)p6; (void)p7; (void)p8;
+    if (!key) return 1; /* pgeProductKeyInvalid */
+    size_t len = 0;
+    if (!tt_safe_strnlen(key, 1, 64, &len) || len == 0) return 1;
+    return 0; /* pgeSuccess */
+}
+
+static WINAPI int tt_PIDGenSimpW(LPCWSTR key, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8)
+{
+    if (!key) return 1;
+    std::string a = w2a(key);
+    return tt_PIDGenSimpA(a.c_str(), p1, p2, p3, p4, p5, p6, p7, p8);
+}
+
+/* atmlib (2) */
+static WINAPI BOOL tt_ATMProperlyLoaded(void) { return g_atm_loaded ? TRUE : FALSE; }
+static WINAPI void tt_ATMFinish(void) { g_atm_loaded = false; }
+
+/* winbrand (1) */
+static WINAPI LPWSTR tt_BrandingFormatString(LPCWSTR format)
+{
+    if (!format) return nullptr;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(format, 32768, &len)) return nullptr;
+    std::u16string s((const char16_t *)format, len);
+    auto rep = [&](const std::u16string &tok, const std::u16string &val) {
+        size_t pos = 0;
+        while ((pos = s.find(tok, pos)) != std::u16string::npos) {
+            s.replace(pos, tok.size(), val);
+            pos += val.size();
+        }
+    };
+    rep(u"%WINDOWS_LONG%",      u"Microsoft Windows 10 Pro");
+    rep(u"%WINDOWS_SHORT%",     u"Windows 10");
+    rep(u"%WINDOWS_PRODUCT%",   u"Windows 10");
+    rep(u"%WINDOWS_GENERIC%",   u"Windows");
+    rep(u"%WINDOWS_COPYRIGHT%", u"Copyright Microsoft Corporation. All rights reserved.");
+    typedef HANDLE (WINAPI *galloc_t)(UINT, SIZE_T);
+    auto fn = sat_api<galloc_t>("kernel32", "GlobalAlloc");
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    LPWSTR out = (LPWSTR)(fn ? fn(0x0040 /* GPTR */, bytes) : tt_heap_alloc(bytes, true));
+    if (!out) return nullptr;
+    memcpy(out, s.c_str(), s.size() * sizeof(WCHAR));
+    out[s.size()] = 0;
+    return out;
+}
+
+/* wiaservc (1) & srvsvc (1) */
+static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
+{
+    if (argc && argv && tt_mem_readable(argv, sizeof(LPWSTR))) (void)argv[0];
+}
+static WINAPI void tt_srvsvc_ServiceMain(DWORD argc, LPWSTR *argv)
+{
+    if (argc && argv && tt_mem_readable(argv, sizeof(LPWSTR))) (void)argv[0];
+}
+
+/* twaindsm (1) & twain_32 (1) */
+static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, uint32_t DG, uint16_t DAT, uint16_t MSG, void *pData)
+{
+    (void)pOrigin;
+    pthread_mutex_lock(&g_twain_mu);
+    uint16_t rc = 1; /* TWRC_FAILURE */
+    if (pDest != nullptr) {
+        g_twain_cc = 3; /* TWCC_NODS */
+        pthread_mutex_unlock(&g_twain_mu);
+        return rc;
+    }
+    if (DG == 1 /* DG_CONTROL */) {
+        if (DAT == 4 /* DAT_PARENT */) {
+            if (MSG == 0x0301 /* MSG_OPENDSM */) {
+                g_twain_dsm_open = true;
+                g_twain_cc = 0;
+                rc = 0; /* TWRC_SUCCESS */
+            } else if (MSG == 0x0302 /* MSG_CLOSEDSM */) {
+                g_twain_dsm_open = false;
+                g_twain_cc = 0;
+                rc = 0;
+            } else {
+                g_twain_cc = 10; /* TWCC_BADPROTOCOL */
+            }
+        } else if (DAT == 8 /* DAT_STATUS */ && MSG == 1 /* MSG_GET */) {
+            if (pData && tt_mem_writable(pData, sizeof(TW_STATUS_))) {
+                TW_STATUS_ *st = (TW_STATUS_ *)pData;
+                st->ConditionCode = g_twain_cc;
+                st->Reserved = 0;
+                g_twain_cc = 0;
+                rc = 0;
+            } else {
+                g_twain_cc = 9; /* TWCC_BADVALUE */
+            }
+        } else if (DAT == 3 /* DAT_IDENTITY */) {
+            if (MSG == 4 /* MSG_GETFIRST */ || MSG == 5 /* MSG_GETNEXT */) {
+                g_twain_cc = 0;
+                rc = 7; /* TWRC_ENDOFLIST */
+            } else if (MSG == 3 /* MSG_GETDEFAULT */ || MSG == 0x0401 /* MSG_OPENDS */) {
+                g_twain_cc = 3; /* TWCC_NODS */
+                rc = 1;
+            } else if (MSG == 0x0402 /* MSG_CLOSEDS */) {
+                g_twain_cc = 0;
+                rc = 0;
+            } else {
+                g_twain_cc = 10;
+            }
+        } else {
+            g_twain_cc = 10;
+        }
+    } else {
+        g_twain_cc = 10;
+    }
+    pthread_mutex_unlock(&g_twain_mu);
+    return rc;
+}
+
+/* pstorec (1 + COM plumbing) */
+static WINAPI HRESULT tt_PStoreCreateInstance(void **ppProvider, const GUID *pProviderID, void *pReserved, DWORD dwFlags)
+{
+    (void)pProviderID; (void)dwFlags;
+    if (pReserved != nullptr) return E_INVALIDARG;
+    if (!ppProvider || !tt_mem_writable(ppProvider, sizeof(void *))) return E_POINTER;
+    PStoreImpl *ps = new (std::nothrow) PStoreImpl();
+    if (!ps) { *ppProvider = nullptr; return E_OUTOFMEMORY; }
+    *ppProvider = static_cast<IPStore_sat *>(ps);
+    return S_OK;
+}
+
+static HRESULT create_pstore_com(const GUID &, const GUID &riid, void **ppv)
+{
+    PStoreImpl *ps = new (std::nothrow) PStoreImpl();
+    if (!ps) return E_OUTOFMEMORY;
+    HRESULT hr = ps->QueryInterface(riid, ppv);
+    ps->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_pstorec_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!rclsid || !riid || !ppv) return E_INVALIDARG;
+    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_pstore_com);
+    if (!cf) return E_OUTOFMEMORY;
+    HRESULT hr = cf->QueryInterface(*riid, ppv);
+    cf->Release();
+    return hr;
+}
+
+/* connect (1 + DllCanUnloadNow) */
+static WINAPI HRESULT tt_IsInternetConnected(void)
+{
+    struct ifaddrs *ifap = nullptr;
+    if (getifaddrs(&ifap) != 0) return S_FALSE;
+    bool up = false;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if ((ifa->ifa_flags & IFF_UP) && (ifa->ifa_flags & IFF_RUNNING) && !(ifa->ifa_flags & IFF_LOOPBACK) && ifa->ifa_addr) {
+            if (ifa->ifa_addr->sa_family == AF_INET || ifa->ifa_addr->sa_family == AF_INET6) {
+                up = true;
+                break;
+            }
+        }
+    }
+    freeifaddrs(ifap);
+    return up ? S_OK : S_FALSE;
+}
+
+/* aclui (3: CreateSecurityPage, EditSecurity, extern IID_ISecurityInformation) */
+static const GUID tt_IID_ISecurityInformation =
+    { 0x965FC360, 0x16FF, 0x11D0, { 0x91, 0xCB, 0x00, 0xAA, 0x00, 0xBB, 0xB7, 0x23 } };
+
+static WINAPI HANDLE tt_CreateSecurityPage(ISecurityInformation_sat *psi)
+{
+    if (!psi || !tt_mem_readable(psi, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    SI_OBJECT_INFO_ info{};
+    (void)psi->GetObjectInformation(&info);
+    return (HANDLE)(uintptr_t)0x5EC00001u;
+}
+
+static WINAPI BOOL tt_EditSecurity(HWND hwndOwner, ISecurityInformation_sat *psi)
+{
+    (void)hwndOwner;
+    if (!psi || !tt_mem_readable(psi, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    SI_OBJECT_INFO_ info{};
+    return SUCCEEDED(psi->GetObjectInformation(&info)) ? TRUE : FALSE;
+}
+
+/* acledit (1) */
+static WINAPI LONG tt_FMExtensionProcW(HWND hwnd, WORD wMsg, LONG lParam)
+{
+    (void)hwnd; (void)lParam;
+    if (wMsg == 100 /* FMEVENT_LOAD */) return TRUE;
+    return 0;
+}
+
+/* ==================================================================
+ * ISOLATED EXPORT TABLES FOR ALL 30 SATELLITE DLLs
+ * ================================================================== */
+
+TT_EXPORTS("nddeapi", nddeapi,
+    TT_X(NDdeShareAddA), TT_X(NDdeShareDelA), TT_X(NDdeShareEnumA), TT_X(NDdeShareGetInfoA),
+    TT_X(NDdeShareSetInfoA), TT_X(NDdeGetErrorStringA), TT_X(NDdeIsValidShareNameA),
+    TT_X(NDdeIsValidAppTopicListA), TT_X(NDdeGetShareSecurityA), TT_X(NDdeSetShareSecurityA),
+    TT_X(NDdeGetTrustedShareA), TT_X(NDdeSetTrustedShareA), TT_X(NDdeTrustedShareEnumA),
+    TT_X(NDdeShareAddW), TT_X(NDdeShareDelW), TT_X(NDdeShareEnumW), TT_X(NDdeShareGetInfoW),
+    TT_X(NDdeShareSetInfoW), TT_X(NDdeGetErrorStringW), TT_X(NDdeIsValidShareNameW),
+    TT_X(NDdeIsValidAppTopicListW), TT_X(NDdeGetShareSecurityW), TT_X(NDdeSetShareSecurityW),
+    TT_X(NDdeGetTrustedShareW), TT_X(NDdeSetTrustedShareW), TT_X(NDdeTrustedShareEnumW))
+
+TT_EXPORTS("ctl3d32", ctl3d32,
+    TT_X(Ctl3dGetVer), TT_X(Ctl3dSubclassDlg), TT_X(Ctl3dSubclassCtl), TT_X(Ctl3dCtlColor),
+    TT_X(Ctl3dEnabled), TT_X(Ctl3dColorChange), TT_X(BtnWndProc3d), TT_X(EditWndProc3d),
+    TT_X(ListWndProc3d), TT_X(ComboWndProc3d), TT_X(StaticWndProc3d), TT_X(Ctl3dRegister),
+    TT_X(Ctl3dUnregister), TT_X(Ctl3dAutoSubclass), TT_X(Ctl3dDlgProc), TT_X(Ctl3dCtlColorEx),
+    TT_X(Ctl3dDlgFramePaint), TT_X(Ctl3dSubclassDlgEx), TT_X(Ctl3dWinIniChange),
+    TT_X(Ctl3dIsAutoSubclass), TT_X(Ctl3dUnAutoSubclass), TT_X(Ctl3dSubclassCtlEx),
+    TT_X(Ctl3dUnsubclassCtl), TT_X(Ctl3dAutoSubclassEx))
+
+TT_EXPORTS("wminet_utils", wminet_utils,
+    { "BeginEnumeration", (void *)tt_wminet_BeginEnumeration },
+    { "BeginMethodEnumeration", (void *)tt_wminet_BeginMethodEnumeration },
+    { "CloneEnumWbemClassObject", (void *)tt_wminet_CloneEnumWbemClassObject },
+    { "ConnectServerWmi", (void *)tt_wminet_ConnectServerWmi },
+    { "CreateInstanceEnumWmi", (void *)tt_wminet_CreateInstanceEnumWmi },
+    { "Delete", (void *)tt_wminet_Delete },
+    { "EndMethodEnumeration", (void *)tt_wminet_EndMethodEnumeration },
+    { "ExecQueryWmi", (void *)tt_wminet_ExecQueryWmi },
+    { "Get", (void *)tt_wminet_Get },
+    { "GetCurrentApartmentType", (void *)tt_wminet_GetCurrentApartmentType },
+    { "GetErrorInfo", (void *)tt_wminet_GetErrorInfo },
+    { "GetMethod", (void *)tt_wminet_GetMethod },
+    { "GetMethodQualifierSet", (void *)tt_wminet_GetMethodQualifierSet },
+    { "GetNames", (void *)tt_wminet_GetNames },
+    { "GetObjectText", (void *)tt_wminet_GetObjectText },
+    { "GetPropertyQualifierSet", (void *)tt_wminet_GetPropertyQualifierSet },
+    { "Initialize", (void *)tt_wminet_Initialize },
+    { "Next", (void *)tt_wminet_Next },
+    { "NextMethod", (void *)tt_wminet_NextMethod },
+    { "Put", (void *)tt_wminet_Put },
+    { "QualifierSet_Get", (void *)tt_wminet_QualifierSet_Get })
+
+TT_EXPORTS("inetcomm", inetcomm,
+    TT_X(CreateIMAPTransport), TT_X(CreatePOP3Transport), TT_X(CreateSMTPTransport),
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_inetcomm_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer },
+    TT_X(MimeGetAddressFormatW), TT_X(MimeOleCreateMessage), TT_X(MimeOleCreateSecurity),
+    TT_X(MimeOleCreateVirtualStream), TT_X(MimeOleFindCharset), TT_X(MimeOleGetAllocator),
+    TT_X(MimeOleGetCharsetInfo), TT_X(MimeOleGetDefaultCharset), TT_X(MimeOleGetInternat),
+    TT_X(MimeOleGetPropertySchema), TT_X(MimeOleObjectFromMoniker), TT_X(MimeOleSetCompatMode))
+
+TT_EXPORTS("capi2032", capi2032,
+    TT_X(CAPI_REGISTER), TT_X(CAPI_RELEASE), TT_X(CAPI_PUT_MESSAGE), TT_X(CAPI_GET_MESSAGE),
+    TT_X(CAPI_WAIT_FOR_SIGNAL), TT_X(CAPI_GET_MANUFACTURER), TT_X(CAPI_GET_VERSION),
+    TT_X(CAPI_GET_SERIAL_NUMBER), TT_X(CAPI_GET_PROFILE), TT_X(CAPI_INSTALLED), TT_X(CAPI_MANUFACTURER))
+
+TT_EXPORTS("serialui", serialui,
+    TT_X(EnumPropPages), TT_X(drvCommConfigDialogW), TT_X(drvCommConfigDialogA),
+    TT_X(drvSetDefaultCommConfigW), TT_X(drvSetDefaultCommConfigA),
+    TT_X(drvGetDefaultCommConfigW), TT_X(drvGetDefaultCommConfigA))
+
+TT_EXPORTS("wnaspi32", wnaspi32,
+    TT_X(GetASPI32SupportInfo), TT_X(SendASPI32Command), TT_X(GetASPI32DLLVersion),
+    TT_X(TranslateASPI32Address), TT_X(GetASPI32Buffer), TT_X(FreeASPI32Buffer))
+
+TT_EXPORTS("inetcpl.cpl", inetcpl_cpl,
+    { "CPlApplet", (void *)tt_inetcpl_CPlApplet },
+    { "DllInstall", (void *)tt_inetcpl_DllInstall },
+    TT_X(LaunchConnectionDialog), TT_X(LaunchInternetControlPanel),
+    TT_X(LaunchPrivacyDialog), TT_X(LaunchSiteCertDialog))
+
+TT_EXPORTS("cards", cards,
+    TT_X(cdtAnimate), TT_X(cdtDraw), TT_X(cdtDrawExt), TT_X(cdtInit), TT_X(cdtTerm))
+
+TT_EXPORTS("cryptext", cryptext,
+    TT_X(CryptExtAddPFX), TT_X(CryptExtAddPFXW), TT_X(CryptExtOpenCER), TT_X(CryptExtOpenCERW),
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer })
+
+TT_EXPORTS("sti", sti,
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_sti_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer },
+    { "StiCreateInstance", (void *)tt_StiCreateInstanceW },
+    TT_X(StiCreateInstanceA), TT_X(StiCreateInstanceW))
+
+TT_EXPORTS("ntprint", ntprint,
+    TT_X(PSetupCreateMonitorInfo), TT_X(PSetupDestroyMonitorInfo), TT_X(PSetupEnumMonitor))
+
+TT_EXPORTS("cryptdll", cryptdll,
+    { "MD5Final", (void *)tt_cryptdll_MD5Final },
+    { "MD5Init", (void *)tt_cryptdll_MD5Init },
+    { "MD5Update", (void *)tt_cryptdll_MD5Update },
+    TT_X(CDLocateCSystem), TT_X(CDLocateCheckSum), TT_X(CDLocateRng))
+
+TT_EXPORTS("winnls32", winnls32,
+    TT_X(WINNLS32EnableIME), TT_X(WINNLS32GetEnableStatus))
+
+TT_EXPORTS("rtutils", rtutils,
+    TT_X(TraceRegisterExA), TT_X(TraceRegisterExW))
+
+TT_EXPORTS("mscat32", mscat32,
+    { "CryptCATAdminAcquireContext", (void *)tt_mscat_CryptCATAdminAcquireContext },
+    { "CryptCATAdminAddCatalog", (void *)tt_mscat_CryptCATAdminAddCatalog },
+    { "CryptCATAdminCalcHashFromFileHandle", (void *)tt_mscat_CryptCATAdminCalcHashFromFileHandle },
+    { "CryptCATAdminEnumCatalogFromHash", (void *)tt_mscat_CryptCATAdminEnumCatalogFromHash },
+    { "CryptCATAdminReleaseCatalogContext", (void *)tt_mscat_CryptCATAdminReleaseCatalogContext },
+    { "CryptCATAdminReleaseContext", (void *)tt_mscat_CryptCATAdminReleaseContext },
+    { "CryptCATCDFClose", (void *)tt_mscat_CryptCATCDFClose },
+    { "CryptCATCDFEnumAttributesWithCDFTag", (void *)tt_mscat_CryptCATCDFEnumAttributesWithCDFTag },
+    { "CryptCATCDFEnumCatAttributes", (void *)tt_mscat_CryptCATCDFEnumCatAttributes },
+    { "CryptCATCDFEnumMembersByCDFTag", (void *)tt_mscat_CryptCATCDFEnumMembersByCDFTag },
+    { "CryptCATCDFEnumMembersByCDFTagEx", (void *)tt_mscat_CryptCATCDFEnumMembersByCDFTagEx },
+    { "CryptCATCDFOpen", (void *)tt_mscat_CryptCATCDFOpen },
+    { "CryptCATCatalogInfoFromContext", (void *)tt_mscat_CryptCATCatalogInfoFromContext },
+    { "CryptCATClose", (void *)tt_mscat_CryptCATClose },
+    { "CryptCATEnumerateAttr", (void *)tt_mscat_CryptCATEnumerateAttr },
+    { "CryptCATEnumerateCatAttr", (void *)tt_mscat_CryptCATEnumerateCatAttr },
+    { "CryptCATEnumerateMember", (void *)tt_mscat_CryptCATEnumerateMember },
+    { "CryptCATGetAttrInfo", (void *)tt_mscat_CryptCATGetAttrInfo },
+    { "CryptCATGetCatAttrInfo", (void *)tt_mscat_CryptCATGetCatAttrInfo },
+    { "CryptCATGetMemberInfo", (void *)tt_mscat_CryptCATGetMemberInfo },
+    { "CryptCATHandleFromStore", (void *)tt_mscat_CryptCATHandleFromStore },
+    { "CryptCATOpen", (void *)tt_mscat_CryptCATOpen },
+    { "CryptCATPersistStore", (void *)tt_mscat_CryptCATPersistStore },
+    { "CryptCATPutAttrInfo", (void *)tt_mscat_CryptCATPutAttrInfo },
+    { "CryptCATPutCatAttrInfo", (void *)tt_mscat_CryptCATPutCatAttrInfo },
+    { "CryptCATPutMemberInfo", (void *)tt_mscat_CryptCATPutMemberInfo },
+    { "CryptCATStoreFromHandle", (void *)tt_mscat_CryptCATStoreFromHandle },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer },
+    { "IsCatalogFile", (void *)tt_mscat_IsCatalogFile })
+
+TT_EXPORTS("pidgen", pidgen,
+    TT_X(PIDGenSimpA), TT_X(PIDGenSimpW))
+
+TT_EXPORTS("atmlib", atmlib,
+    TT_X(ATMFinish), TT_X(ATMProperlyLoaded))
+
+TT_EXPORTS("winbrand", winbrand,
+    TT_X(BrandingFormatString))
+
+TT_EXPORTS("wiaservc", wiaservc,
+    { "ServiceMain", (void *)tt_wiaservc_ServiceMain },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer })
+
+TT_EXPORTS("twaindsm", twaindsm,
+    TT_X(DSM_Entry))
+
+TT_EXPORTS("twain_32", twain_32,
+    TT_X(DSM_Entry))
+
+TT_EXPORTS("srvsvc", srvsvc,
+    { "ServiceMain", (void *)tt_srvsvc_ServiceMain })
+
+TT_EXPORTS("pstorec", pstorec,
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_pstorec_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer },
+    TT_X(PStoreCreateInstance))
+
+TT_EXPORTS("joy.cpl", joy_cpl,
+    { "CPlApplet", (void *)tt_joy_CPlApplet })
+
+TT_EXPORTS("desk.cpl", desk_cpl,
+    { "CPlApplet", (void *)tt_desk_CPlApplet })
+
+TT_EXPORTS("connect", connect,
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    TT_X(IsInternetConnected))
+
+TT_EXPORTS("appwiz.cpl", appwiz_cpl,
+    { "CPlApplet", (void *)tt_appwiz_CPlApplet })
+
+TT_EXPORTS("aclui", aclui,
+    TT_X(CreateSecurityPage), TT_X(EditSecurity),
+    { "IID_ISecurityInformation", (void *)&tt_IID_ISecurityInformation })
+
+TT_EXPORTS("acledit", acledit,
+    TT_X(FMExtensionProcW))

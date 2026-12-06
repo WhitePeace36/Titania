@@ -324,3 +324,8 @@ src/odbc32.cpp          ^(p4_db_459|export_parity|builtin)\b
 tests/p4_db_459.c       ^p4_db_459\b
 src/crt_legacy.cpp      ^(p3_legacy_crt_461|p3_crt_456|crt|crtext|export_parity|builtin)\b
 tests/p3_legacy_crt_461.c ^p3_legacy_crt_461\b
+src/mapi32.cpp          ^(p4_other_460|export_parity|builtin)\b
+src/wpcap.cpp           ^(p4_other_460|export_parity|builtin)\b
+src/wintab32.cpp        ^(p4_other_460|export_parity|builtin)\b
+src/p4_satellites.cpp   ^(p4_other_460|wmi|export_parity|builtin)\b
+tests/p4_other_460.c    ^p4_other_460\b
