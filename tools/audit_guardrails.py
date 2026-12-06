@@ -120,6 +120,11 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_SleepConditionVariableCS",
         "tt_RtlSleepConditionVariableSRW",
         "tt_RtlSleepConditionVariableCS",
+        "cold_wake_address_single",
+        "cold_wake_address_all",
+        "cs_enter_slow",
+        "srw_acquire_excl_slow",
+        "srw_acquire_shared_slow",
     ),
     "rtl_sync.o": (
         "tt_RtlInitBarrier",
@@ -129,6 +134,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_DeleteSynchronizationBarrier",
         "tt_RtlQueryPerformanceCounter",
         "tt_RtlQueryPerformanceFrequency",
+        "tt_RtlQueryUnbiasedInterruptTime",
         "tt_RtlFlsGetValue",
         "tt_RtlFlsSetValue",
         "tt_RtlFlsAlloc",
@@ -142,6 +148,18 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_RtlReleaseResource",
         "tt_RtlConvertExclusiveToShared",
         "tt_RtlConvertSharedToExclusive",
+    ),
+    "kernel32.o": (
+        "tt_QueryPerformanceCounter",
+        "tt_QueryPerformanceFrequency",
+        "tt_NtQueryPerformanceCounter",
+        "tt_GetTickCount",
+        "tt_GetTickCount64",
+        "tt_timeGetTime",
+        "tt_GetSystemTimeAsFileTime",
+        "tt_NtQuerySystemTime",
+        "tt_QueryInterruptTime",
+        "tt_QueryUnbiasedInterruptTime",
     ),
     "user32_input.o": (
         "tt_GetKeyState",
@@ -164,7 +182,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
 XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {
     ("sync.o", "tt_SleepEx"): "pending: sleep fast path + stack canary",
     ("sync.o", "tt_DeleteCriticalSection"): "pending: tt_mem_readable -> tt_probe",
-    ("rtl_sync.o", "tt_RtlQueryUnbiasedInterruptTime"): "pending: SysV fallback causes XMM6-15 spill",
     ("rtl_sync.o", "tt_RtlAcquireResourceShared"): "pending: RWLOCK fast path",
     ("rtl_sync.o", "tt_RtlAcquireResourceExclusive"): "pending: RWLOCK fast path",
     ("rtl_sync.o", "tt_RtlGetSystemTimePrecise"): "pending: clock_gettime SysV call + canary",
@@ -180,10 +197,6 @@ XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {
 # ---------------------------------------------------------------------------
 
 SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
-    # Check 2: REAL BUG discovered during Topic 362 audit (tt_cond_wait ignores condattr clock!)
-    ("cond-monotonic-timedwait", "src/wayland_foreign.cpp", "tt_wl_dmabuf_window_formats"):
-        "BUG (pending fix): CLOCK_MONOTONIC passed to pthread_cond_timedwait (tt_cond_wait uses CLOCK_REALTIME)",
-
     # Check 3: Known pending hot-path tt_mem_readable sites
     ("hot-process-vm-probe", "src/sync.cpp", "tt_DeleteCriticalSection:tt_mem_readable"):
         "pending: replace tt_mem_readable with zero-syscall tt_probe_read",
@@ -195,8 +208,6 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "Verified-safe macro: TT_COLD_FN callee has noinline/cold/used and full caller-saved + memory clobbers",
     ("inline-asm-call-clobbers", "src/vcruntime.cpp", "peek_word"):
         "Verified-safe helper: calls pure-asm tt_peek_word (not guest/C++ code) with explicit memory clobber; intentionally inline to avoid XMM6-15 spills",
-    ("inline-asm-call-clobbers", "src/hid.cpp", "insert_codes"):
-        "BUG (pending fix, sibling of w-351 rtworkq.cpp): i386 inline-asm callback wrapper missing [[gnu::noinline, gnu::noipa]]",
 
     # Check 5: Known pending User32 raw WNDPROC pointer equality sites
     ("raw-wndproc-compare", "src/user32_window.cpp", "create_window:tt_defdlgproc_w"):
@@ -209,34 +220,6 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "pending: unused rtl_sync api() template calls uncached SysV tt_builtin_lookup",
     ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "K32:tt_cached_builtin"):
         "pending: rtl_sync K32() macro uses tt_cached_builtin",
-
-    # Check 9: Pending Topic 365 removal of Linux thread scheduling mutations from Windows priority/MMCSS APIs
-    ("no-win-linux-sched", "src/process_thread.cpp", "apply_thread:setpriority"):
-        "Topic 365 pending: Windows priority APIs must not alter Linux nice",
-    ("no-win-linux-sched", "src/process_thread.cpp", "apply_thread:SYS_ioprio_set"):
-        "Topic 365 pending: Windows priority APIs must not alter Linux ioprio",
-    ("no-win-linux-sched", "src/process_thread.cpp", "tt_SetPriorityClass:setpriority"):
-        "Topic 365 pending: Windows priority APIs must not alter Linux nice",
-    ("no-win-linux-sched", "src/avrt.cpp", "set_sched:sched_setscheduler"):
-        "Topic 365 pending: MMCSS must not alter Linux scheduling policy",
-    ("no-win-linux-sched", "src/avrt.cpp", "set_sched:setpriority"):
-        "Topic 365 pending: MMCSS must not alter Linux nice",
-    ("no-win-linux-sched", "src/avrt.cpp", "xcpu_handler:sched_setscheduler"):
-        "Topic 365 pending: MMCSS must not alter Linux scheduling policy",
-    ("no-win-linux-sched", "src/avrt.cpp", "xcpu_handler:setpriority"):
-        "Topic 365 pending: MMCSS must not alter Linux nice",
-    ("no-win-linux-sched", "src/avrt.cpp", "try_rt:sched_setscheduler"):
-        "Topic 365 pending: MMCSS must not alter Linux scheduling policy",
-    ("no-win-linux-sched", "src/avrt.cpp", "apply_nice:setpriority"):
-        "Topic 365 pending: MMCSS must not alter Linux nice",
-    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadRealtimeWithPID"):
-        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
-    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadHighPriorityWithPID"):
-        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
-    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadRealtime"):
-        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
-    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadHighPriority"):
-        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)
@@ -492,25 +475,30 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             continue
 
         # Parse .text functions -> (xmm_spill_count, has_stack_chk)
+        # Also track standalone TT_COLD_FN functions in .text.unlikely (excluding .cold fragments)
         sym_stats: Dict[str, Tuple[int, bool]] = {}
+        cold_sym_stats: Dict[str, Tuple[int, bool]] = {}
         cur_sym: Optional[str] = None
         cur_sec = ""
         spills = 0
         has_chk = False
 
         def _flush():
-            if cur_sym is None:
+            if cur_sym is None or cur_sym.startswith(".L"):
                 return
-            if cur_sec != ".text" and not (cur_sec.startswith(".text.") and ".unlikely" not in cur_sec and ".cold" not in cur_sec):
-                return
-            if _CLONE_SUFFIX_RE.search(cur_sym) or cur_sym.startswith(".L"):
-                return
-            canon = _canonical_sym_name(cur_sym)
-            prev = sym_stats.get(canon)
-            if prev is None:
-                sym_stats[canon] = (spills, has_chk)
-            else:
-                sym_stats[canon] = (max(prev[0], spills), prev[1] or has_chk)
+            is_hot_sec = cur_sec == ".text" or (cur_sec.startswith(".text.") and ".unlikely" not in cur_sec and ".cold" not in cur_sec)
+            if is_hot_sec:
+                if _CLONE_SUFFIX_RE.search(cur_sym):
+                    return
+                canon = _canonical_sym_name(cur_sym)
+                prev = sym_stats.get(canon)
+                sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+            elif cur_sec == ".text.unlikely":
+                if ".cold" in cur_sym or ".part" in cur_sym:
+                    return
+                canon = _canonical_sym_name(cur_sym)
+                prev = cold_sym_stats.get(canon)
+                cold_sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
 
         for line in proc.stdout.splitlines():
             if line.startswith("Disassembly of section "):
@@ -534,12 +522,13 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
         _flush()
 
         def _lookup(target: str) -> Optional[Tuple[int, bool]]:
-            if target in sym_stats:
-                return sym_stats[target]
-            # Fallback: match bare name after namespace if unique
-            matches = [v for k, v in sym_stats.items() if k.split("::")[-1] == target]
-            if len(matches) == 1:
-                return matches[0]
+            for tbl in (sym_stats, cold_sym_stats):
+                if target in tbl:
+                    return tbl[target]
+                # Fallback: match bare name after namespace if unique
+                matches = [v for k, v in tbl.items() if k.split("::")[-1] == target]
+                if len(matches) == 1:
+                    return matches[0]
             return None
 
         rel_obj = os.path.join(os.path.basename(os.path.normpath(obj_dir)), obj_name)
