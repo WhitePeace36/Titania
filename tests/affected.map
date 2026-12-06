@@ -126,6 +126,7 @@ src/quartz.cpp          ^dshow
 src/qedit.cpp           ^dshow
 src/msdmo.cpp           ^(dshow|export_parity)\b
 src/msvfw32.cpp         ^(dshow|export_parity|builtin)\b
+src/avifil32.cpp        ^(mfwriter|export_parity)\b
 src/mscms.cpp           ^(gdi|cursoricon)
 src/msvcrt_cxx.cpp      ^(cxx|msvceh|msvcp|crt)
 src/cxx_throw.*         ^(cxx|msvceh|crt)
