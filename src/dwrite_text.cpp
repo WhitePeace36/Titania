@@ -235,8 +235,10 @@ void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, std::vector<U
 
 /* ================================================================== number substitution */
 
+std::atomic<const void *> number_subst_vtable{ nullptr };
 struct NumberSubst final : tt::Com<NumberSubst, IDWriteNumberSubstitution> {
     int method = 0; std::string locale; BOOL ignore = FALSE;
+    NumberSubst() { number_subst_vtable.store(*(void *const *)static_cast<IDWriteNumberSubstitution *>(this), std::memory_order_relaxed); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteNumberSubstitution, &IID_TitaniaNumberSubst }); }
     /* the locale's native zero for this method (0: none) and whether it applies only in runs of its script */
     char16_t zero(bool *contextual) const
@@ -259,12 +261,13 @@ struct NumberSubst final : tt::Com<NumberSubst, IDWriteNumberSubstitution> {
         return z;
     }
 };
-NumberSubst *our_subst(IDWriteNumberSubstitution *s)
+tt::ComPtr<NumberSubst> our_subst(IDWriteNumberSubstitution *s)
 {
     void *p = NULL;
-    if (!s || s->QueryInterface(IID_TitaniaNumberSubst, &p) || !p) return NULL;
-    static_cast<IDWriteNumberSubstitution *>(p)->Release();   /* the caller holds a reference */
-    return static_cast<NumberSubst *>((IDWriteNumberSubstitution *)p);
+    if (!s || s->QueryInterface(IID_TitaniaNumberSubst, &p) != S_OK || !p) return {};
+    const void *vt = number_subst_vtable.load(std::memory_order_relaxed);
+    if (!vt || *(void *const *)p != vt) { static_cast<tt::IUnknown *>(p)->Release(); return {}; }
+    return tt::ComPtr<NumberSubst>(static_cast<NumberSubst *>((IDWriteNumberSubstitution *)p));
 }
 
 /* ================================================================== typography */
@@ -488,7 +491,7 @@ bool feature_args_ok(const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32
 /* replace ASCII digits with the substitution's native digits; the native zero when any was replaced */
 char16_t substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int script)
 {
-    NumberSubst *ns = our_subst(subst);
+    auto ns = our_subst(subst);
     if (!ns) return 0;
     bool contextual = false;
     char16_t zero = ns->zero(&contextual);

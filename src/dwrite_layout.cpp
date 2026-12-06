@@ -118,12 +118,12 @@ template <class I> struct FormatImpl : I {
         fd.spacing_method = method; fd.spacing = spacing; fd.baseline = baseline; relayout = true;
         return S_OK;
     }
-    int WINAPI GetTextAlignment() override { return fd.align; }
-    int WINAPI GetParagraphAlignment() override { return fd.palign; }
-    int WINAPI GetWordWrapping() override { return fd.wrap; }
-    int WINAPI GetReadingDirection() override { return fd.reading; }
-    int WINAPI GetFlowDirection() override { return fd.flow; }
-    FLOAT WINAPI GetIncrementalTabStop() override { return fd.tab; }
+    int WINAPI GetTextAlignment() override { LockGuard g(mu); return fd.align; }
+    int WINAPI GetParagraphAlignment() override { LockGuard g(mu); return fd.palign; }
+    int WINAPI GetWordWrapping() override { LockGuard g(mu); return fd.wrap; }
+    int WINAPI GetReadingDirection() override { LockGuard g(mu); return fd.reading; }
+    int WINAPI GetFlowDirection() override { LockGuard g(mu); return fd.flow; }
+    FLOAT WINAPI GetIncrementalTabStop() override { LockGuard g(mu); return fd.tab; }
     HRESULT WINAPI GetTrimming(DWRITE_TRIMMING_ *t, IDWriteInlineObject **sign) override
     { LockGuard g(mu);
         if (!t || !sign) return E_INVALIDARG;
@@ -132,26 +132,26 @@ template <class I> struct FormatImpl : I {
         return S_OK;
     }
     HRESULT WINAPI GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) override
-    {
+    { LockGuard g(mu);
         if (!method || !spacing || !baseline) return E_INVALIDARG;
         *method = fd.spacing_method; *spacing = fd.spacing; *baseline = fd.baseline;
         return S_OK;
     }
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
-    {
+    { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
         *c = fd.coll ? fd.coll.get() : dwrite_system_collection();
         (*c)->AddRef();
         return S_OK;
     }
-    UINT32 WINAPI GetFontFamilyNameLength() override { return (UINT32)fd.family.size(); }
-    HRESULT WINAPI GetFontFamilyName(WCHAR *name, UINT32 size) override { return copy_out(fd.family, name, size); }
-    int WINAPI GetFontWeight() override { return fd.weight; }
-    int WINAPI GetFontStyle() override { return fd.style; }
-    int WINAPI GetFontStretch() override { return fd.stretch; }
-    FLOAT WINAPI GetFontSize() override { return fd.size; }
-    UINT32 WINAPI GetLocaleNameLength() override { return (UINT32)fd.locale.size(); }
-    HRESULT WINAPI GetLocaleName(WCHAR *name, UINT32 size) override { return copy_out(fd.locale, name, size); }
+    UINT32 WINAPI GetFontFamilyNameLength() override { LockGuard g(mu); return (UINT32)fd.family.size(); }
+    HRESULT WINAPI GetFontFamilyName(WCHAR *name, UINT32 size) override { LockGuard g(mu); return copy_out(fd.family, name, size); }
+    int WINAPI GetFontWeight() override { LockGuard g(mu); return fd.weight; }
+    int WINAPI GetFontStyle() override { LockGuard g(mu); return fd.style; }
+    int WINAPI GetFontStretch() override { LockGuard g(mu); return fd.stretch; }
+    FLOAT WINAPI GetFontSize() override { LockGuard g(mu); return fd.size; }
+    UINT32 WINAPI GetLocaleNameLength() override { LockGuard g(mu); return (UINT32)fd.locale.size(); }
+    HRESULT WINAPI GetLocaleName(WCHAR *name, UINT32 size) override { LockGuard g(mu); return copy_out(fd.locale, name, size); }
 };
 
 struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat>> {
@@ -438,8 +438,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
     HRESULT WINAPI SetInlineObject(IDWriteInlineObject *o, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.inl = ref(o); }); }
     HRESULT WINAPI SetTypography(IDWriteTypography *t, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.typo = ref(t); }); }
     HRESULT WINAPI SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override { if (!name) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.locale = W(name); }); }
-    FLOAT WINAPI GetMaxWidth() override { return maxw; }
-    FLOAT WINAPI GetMaxHeight() override { return maxh; }
+    FLOAT WINAPI GetMaxWidth() override { LockGuard g(mu); return maxw; }
+    FLOAT WINAPI GetMaxHeight() override { LockGuard g(mu); return maxh; }
     HRESULT WINAPI GetFontCollection(UINT32 pos, IDWriteFontCollection **c, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
