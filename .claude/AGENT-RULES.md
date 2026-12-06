@@ -7,8 +7,8 @@ Workflow
   tests pass. Reorder or repeat steps as fits the task.
 - Isolation: git worktrees off current `origin/main` are the default for parallel work (unless another approach fits
   better). Use CLAUDE.md and `.claude/` from your workspace; keep notes in `~/.cache/titania-agents/<topic>/PROGRESS.md`.
-- Concurrency & models: max 4 concurrent CPU-heavy coding/build/test workers (`gemini-4-neon-high` recommended, strict
-  floor — never Hydrogen/Flash/Flash Lite); review and analysis agents (`gemini-4-neon-xhigh` recommended) do not count
+- Concurrency & models: max 4 concurrent CPU-heavy coding/build/test workers (`gemini-4-neon-high` default, strict
+  floor — optionally `claude-opus-5-5-high` only for some coding workers when quota is available; never Hydrogen/Flash/Flash Lite); review and analysis agents (`gemini-4-neon-high`) do not count
   toward the 4-worker cap. Fill free worker slots from the in-repo implementation roadmap (`docs/missing/`, P1 first);
   refresh it with `gen/missing/update.sh` periodically when substantial changes accumulate (not after every single task).
 - Build: `nice -n 10 make -j4` (+ `ARCH=i386`, + `test-bins`).
@@ -42,4 +42,4 @@ Mandatory Regression Guardrails & Pre-Landing Checklist
 - Clocks & condvars: never pair `CLOCK_MONOTONIC` with `pthread_cond_timedwait` — Titania's `tt_cond_wait` ignores `pthread_condattr_setclock` and always waits on `CLOCK_REALTIME`; always use `pthread_cond_clockwait(..., CLOCK_MONOTONIC, ...)`.
 - Raw `WNDPROC` checks: never compare `WNDPROC` pointers directly against builtin `tt_def*proc*` without thunk unwrapping (use `runtime_takes_unicode` / thunk-unwrapping helper).
 - Linux thread scheduling / priorities: never alter Linux thread scheduling (`setpriority`, `sched_setscheduler`, `SYS_ioprio_set`, `rtkit`/Realtime portal `MakeThreadRealtime*`/`MakeThreadHighPriority*`) from Windows program priority APIs (`SetThreadPriority`, `SetPriorityClass`, `NtSetInformation*`, `avrt`/MMCSS) — record and report Windows priority state for API parity only, leaving host Linux nice/scheduling entirely to the user's scheduler (`ananicy-cpp`, `scx_elara`, etc.).
-- Whole-codebase sibling scan: whenever fixing a systemic bug class, scan the entire repository for sibling instances and fix them together rather than patching only one call site.
+- Whole-codebase sibling scan (mandatory & automatic): whenever fixing ANY systemic bug class, Windows-parity defect, or performance/latency bottleneck (e.g., `Nt*` handle-vs-probe precedence, `OVERLAPPED::Internal` stuck-`STATUS_PENDING`/futex wakes, reactor `epoll_ctl` churn & self-wakeups, `cmsg`/`setsockopt` mismatches, Wayland WSI lock inversions/concurrent commits/scanout blockers, missing `tt_spawn_claim_exit` exit-code truncation, VM/host-ELF/`MEM_FREE` leaks, synthetic PE EAT/shared-group collisions, API-set/`image_dlls` gaps, WMI/WQL/crypto `pbBuf == NULL` size queries, GCC IPA devirtualization of anonymous-namespace COM interfaces), proactively scan the entire relevant codebase immediately (without waiting to be asked) using read-only scanner agent(s) and fix all sibling instances together rather than patching only the single call site.
