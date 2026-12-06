@@ -689,20 +689,20 @@ $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/gpahook.dll: tests/gpahook_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -fno-omit-frame-pointer -shared -static -Wl,--kill-at -o $@ $<
-$(BUILD)/tests/unload_dep.dll: tests/unload_dep.c | $(BUILD)/tests
-	$(MINGW) -O2 -shared -static -o $@ $< -Wl,--out-implib,$(BUILD)/tests/libunload_dep.a
-$(BUILD)/tests/unload_dll.dll: tests/unload_dll.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
+$(BUILD)/tests/unload_dep.dll $(BUILD)/tests/libunload_dep.a &: tests/unload_dep.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/unload_dep.dll $< -Wl,--out-implib,$(BUILD)/tests/libunload_dep.a
+$(BUILD)/tests/unload_dll.dll: tests/unload_dll.c $(BUILD)/tests/unload_dep.dll $(BUILD)/tests/libunload_dep.a | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lunload_dep
-$(BUILD)/tests/unload_fwd.dll: tests/unload_fwd.c tests/unload_fwd.def $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
-	$(MINGW) -O2 -shared -static -o $@ tests/unload_fwd.c tests/unload_fwd.def -Wl,--out-implib,$(BUILD)/tests/libunload_fwd.a
-$(BUILD)/tests/fwd_late_imp.dll: tests/fwd_late_imp.c $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
+$(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/libunload_fwd.a &: tests/unload_fwd.c tests/unload_fwd.def $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/unload_fwd.dll tests/unload_fwd.c tests/unload_fwd.def -Wl,--out-implib,$(BUILD)/tests/libunload_fwd.a
+$(BUILD)/tests/fwd_late_imp.dll: tests/fwd_late_imp.c $(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/libunload_fwd.a | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lunload_fwd
 # PE loader re-entrancy regression: reent_a.dll calls LoadLibraryExW inside DllMain while reent_b.dll depends on it
-$(BUILD)/tests/reent_a.dll: tests/reent_a.c | $(BUILD)/tests
-	$(MINGW) -O2 -shared -static -o $@ $< -Wl,--out-implib,$(BUILD)/tests/libreent_a.a
-$(BUILD)/tests/reent_b.dll: tests/reent_b.c $(BUILD)/tests/reent_a.dll | $(BUILD)/tests
-	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lreent_a -Wl,--out-implib,$(BUILD)/tests/libreent_b.a
-$(BUILD)/tests/loader_reentrant.exe: tests/loader_reentrant.c $(BUILD)/tests/reent_a.dll $(BUILD)/tests/reent_b.dll $(BUILD)/tests/unload_dep.dll $(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/fwd_late_imp.dll | $(BUILD)/tests
+$(BUILD)/tests/reent_a.dll $(BUILD)/tests/libreent_a.a &: tests/reent_a.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/reent_a.dll $< -Wl,--out-implib,$(BUILD)/tests/libreent_a.a
+$(BUILD)/tests/reent_b.dll $(BUILD)/tests/libreent_b.a &: tests/reent_b.c $(BUILD)/tests/reent_a.dll $(BUILD)/tests/libreent_a.a | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/reent_b.dll $< -L$(BUILD)/tests -lreent_a -Wl,--out-implib,$(BUILD)/tests/libreent_b.a
+$(BUILD)/tests/loader_reentrant.exe: tests/loader_reentrant.c $(BUILD)/tests/reent_a.dll $(BUILD)/tests/libreent_a.a $(BUILD)/tests/reent_b.dll $(BUILD)/tests/libreent_b.a $(BUILD)/tests/unload_dep.dll $(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/fwd_late_imp.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< -L$(BUILD)/tests -lreent_b -lreent_a $(TEST_LIBS)
 $(BUILD)/tests/p2_sec_439.exe: TEST_LIBS += -lcrypt32
 $(BUILD)/tests/wldap32.exe: tests/wldap32.c | $(BUILD)/tests
