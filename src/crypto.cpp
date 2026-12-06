@@ -220,6 +220,29 @@ static const struct { const char *name; DWORD type; } providers[] = {
     { "Microsoft Base Cryptographic Provider v1.0", 1 }, { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
     { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 }, { "Microsoft Strong Cryptographic Provider", 1 },
 };
+/* CryptEnumProviderTypes: the standard Windows CryptoAPI provider types and default CSPs */
+static const struct { DWORD type; const char *name; const char *def_prov; } prov_types[] = {
+    { 1,  "RSA Full (Signature and Key Exchange)", "Microsoft Strong Cryptographic Provider" },
+    { 2,  "RSA Signature",                         "Microsoft RSA Signature Cryptographic Provider" },
+    { 3,  "DSS Signature",                         "Microsoft Base DSS Cryptographic Provider" },
+    { 12, "RSA SChannel",                          "Microsoft RSA SChannel Cryptographic Provider" },
+    { 13, "DSS Signature with Diffie-Hellman Key Exchange", "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider" },
+    { 18, "Diffie-Hellman SChannel",               "Microsoft DH SChannel Cryptographic Provider" },
+    { 24, "RSA Full and AES",                      "Microsoft Enhanced RSA and AES Cryptographic Provider" },
+};
+static const struct { const char *name; DWORD type; } known_set_providers[] = {
+    { "Microsoft Base Cryptographic Provider v1.0", 1 },
+    { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
+    { "Microsoft Strong Cryptographic Provider", 1 },
+    { "Microsoft RSA Signature Cryptographic Provider", 2 },
+    { "Microsoft Base DSS Cryptographic Provider", 3 },
+    { "Microsoft RSA SChannel Cryptographic Provider", 12 },
+    { "Microsoft Base DSS and Diffie-Hellman Cryptographic Provider", 13 },
+    { "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider", 13 },
+    { "Microsoft DH SChannel Cryptographic Provider", 18 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 },
+};
 template <class C> static BOOL enum_providers(DWORD i, DWORD *type, C *name, DWORD *len)
 {
     if (i >= sizeof providers / sizeof providers[0]) { tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */); return FALSE; }
@@ -232,26 +255,209 @@ template <class C> static BOOL enum_providers(DWORD i, DWORD *type, C *name, DWO
     *len = (DWORD)need;
     return TRUE;
 }
-/* CryptGetDefaultProvider: Windows 10's defaults (clr.dll of the .NET Framework 4 imports it) */
+template <class C> static BOOL enum_provider_types(DWORD i, DWORD *reserved, DWORD flags, DWORD *type, C *name, DWORD *len)
+{
+    if (reserved || !type || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (flags) return fail(NTE_BAD_FLAGS);
+    if (!tt_mem_writable(type, sizeof(DWORD)) || !tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if (i >= sizeof prov_types / sizeof prov_types[0]) return fail(259 /* ERROR_NO_MORE_ITEMS */);
+    size_t l = strlen(prov_types[i].name), need = (l + 1) * sizeof(C);
+    DWORD t = prov_types[i].type;
+    memcpy(type, &t, sizeof(DWORD));
+    DWORD n32 = (DWORD)need;
+    if (!name) { memcpy(len, &n32, sizeof(DWORD)); return TRUE; }
+    DWORD cap = 0;
+    memcpy(&cap, len, sizeof(DWORD));
+    if (cap < n32) { memcpy(len, &n32, sizeof(DWORD)); return fail(ERROR_MORE_DATA); }
+    if (!tt_mem_writable(name, need)) return fail(ERROR_INVALID_PARAMETER);
+    for (size_t k = 0; k <= l; k++) { C ch = (C)prov_types[i].name[k]; memcpy(name + k, &ch, sizeof(C)); }
+    memcpy(len, &n32, sizeof(DWORD));
+    return TRUE;
+}
+typedef LONG (WINAPI *capi_reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+typedef LONG (WINAPI *capi_reg_open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *capi_reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+typedef LONG (WINAPI *capi_reg_set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+typedef LONG (WINAPI *capi_reg_delval_t)(HANDLE, const WCHAR *);
+typedef LONG (WINAPI *capi_reg_close_t)(HANDLE);
+
+static std::vector<WCHAR> prov_type_reg_subkey(DWORD type)
+{
+    char buf[128];
+    snprintf(buf, sizeof buf, "SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type %03u", (unsigned)type);
+    return cr::u2w(buf);
+}
+static bool read_reg_default_provider(HANDLE root, DWORD type, std::string &out)
+{
+    auto ropen = (capi_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto rquery = (capi_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rclose = (capi_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!ropen || !rquery || !rclose) return false;
+    std::vector<WCHAR> subkey = prov_type_reg_subkey(type);
+    HANDLE hk = nullptr;
+    if (ropen(root, subkey.data(), 0, 0x20019 /* KEY_READ */, &hk) != 0) return false;
+    DWORD rtype = 0, cb = 0;
+    bool ok = false;
+    if (rquery(hk, (const WCHAR *)u"Name", nullptr, &rtype, nullptr, &cb) == 0 &&
+        (rtype == 1 /* REG_SZ */ || rtype == 2 /* REG_EXPAND_SZ */) && cb >= sizeof(WCHAR) && cb <= 8192) {
+        size_t wcnt = cb / sizeof(WCHAR);
+        std::vector<WCHAR> wbuf(wcnt + 1, 0);
+        if (rquery(hk, (const WCHAR *)u"Name", nullptr, &rtype, (BYTE *)wbuf.data(), &cb) == 0 &&
+            (rtype == 1 || rtype == 2) && cb >= sizeof(WCHAR)) {
+            wbuf[std::min<size_t>(cb / sizeof(WCHAR), wcnt)] = 0;
+            std::string u8 = wstr8(wbuf.data());
+            if (!u8.empty()) { out = std::move(u8); ok = true; }
+        }
+    }
+    rclose(hk);
+    return ok;
+}
+static int validate_provider_for_type(const std::string &pname, const WCHAR *wname, DWORD type)
+{
+    for (const auto &kp : known_set_providers) {
+        if (!strcasecmp(kp.name, pname.c_str()))
+            return kp.type == type ? 0 : 1 /* mismatch */;
+    }
+    /* Fall back to HKLM\SOFTWARE\Microsoft\Cryptography\Defaults\Provider\<name> (Type REG_DWORD) */
+    auto ropen = (capi_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto rquery = (capi_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rclose = (capi_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (ropen && rquery && rclose && wname) {
+        static const char16_t prefix[] = u"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\";
+        std::vector<WCHAR> key_path(prefix, prefix + (sizeof prefix / sizeof prefix[0]) - 1);
+        for (const WCHAR *p = wname; *p; p++) key_path.push_back(*p);
+        key_path.push_back(0);
+        HANDLE hk = nullptr;
+        if (ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, key_path.data(), 0, 0x20019 /* KEY_READ */, &hk) == 0) {
+            DWORD rtype = 0, ptype = 0, cb = sizeof ptype;
+            LONG r = rquery(hk, (const WCHAR *)u"Type", nullptr, &rtype, (BYTE *)&ptype, &cb);
+            rclose(hk);
+            if (r == 0 && rtype == 4 /* REG_DWORD */ && cb == sizeof ptype)
+                return ptype == type ? 0 : 1 /* mismatch */;
+            return 0;
+        }
+    }
+    return 2 /* not found */;
+}
+/* CryptGetDefaultProvider: registry override (HKCU/HKLM) with Windows 10 defaults fallback */
 template <class C> static BOOL default_provider(DWORD type, DWORD *reserved, DWORD flags, C *name, DWORD *len)
 {
-    if (reserved || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags & ~3u || (flags & 3) == 3) { tt_set_last_error(0x80090009 /* NTE_BAD_FLAGS */); return FALSE; }
-    const char *n = type == 1 ? "Microsoft Strong Cryptographic Provider" : type == 24 ? "Microsoft Enhanced RSA and AES Cryptographic Provider" :
-                    type == 13 ? "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider" : type == 12 ? "Microsoft RSA SChannel Cryptographic Provider" :
-                    type == 3 ? "Microsoft Base DSS Cryptographic Provider" : type == 2 ? "Microsoft RSA Signature Cryptographic Provider" : nullptr;
-    if (!n) { tt_set_last_error(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */); return FALSE; }
-    size_t l = strlen(n), need = (l + 1) * sizeof(C);
-    if (!name) { *len = (DWORD)need; return TRUE; }
-    if (*len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    for (size_t k = 0; k <= l; k++) name[k] = (C)n[k];
-    *len = (DWORD)need;
-    return TRUE;
+    if (reserved || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if (flags & ~3u || (flags & 3) == 3) return fail(NTE_BAD_FLAGS);
+    std::string chosen;
+    if (type >= 1 && type <= 999) {
+        if ((flags & 3) == 1 /* CRYPT_MACHINE_DEFAULT */) {
+            read_reg_default_provider((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, type, chosen);
+        } else {
+            if (!read_reg_default_provider((HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, type, chosen))
+                read_reg_default_provider((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, type, chosen);
+        }
+    }
+    if (chosen.empty()) {
+        for (const auto &pt : prov_types) {
+            if (pt.type == type) { chosen = pt.def_prov; break; }
+        }
+    }
+    if (chosen.empty()) return fail(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */);
+    if constexpr (std::is_same_v<C, WCHAR>) {
+        std::vector<WCHAR> w = cr::u2w(chosen);
+        size_t need = w.size() * sizeof(WCHAR);
+        DWORD n32 = (DWORD)need;
+        if (!name) { memcpy(len, &n32, sizeof(DWORD)); return TRUE; }
+        DWORD cap = 0;
+        memcpy(&cap, len, sizeof(DWORD));
+        if (cap < n32) { memcpy(len, &n32, sizeof(DWORD)); return fail(ERROR_MORE_DATA); }
+        if (!tt_mem_writable(name, need)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(name, w.data(), need);
+        memcpy(len, &n32, sizeof(DWORD));
+        return TRUE;
+    } else {
+        size_t need = chosen.size() + 1;
+        DWORD n32 = (DWORD)need;
+        if (!name) { memcpy(len, &n32, sizeof(DWORD)); return TRUE; }
+        DWORD cap = 0;
+        memcpy(&cap, len, sizeof(DWORD));
+        if (cap < n32) { memcpy(len, &n32, sizeof(DWORD)); return fail(ERROR_MORE_DATA); }
+        if (!tt_mem_writable(name, need)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(name, chosen.c_str(), need);
+        memcpy(len, &n32, sizeof(DWORD));
+        return TRUE;
+    }
+}
+static WINAPI BOOL tt_CryptSetProviderExW(const WCHAR *prov_name, DWORD type, DWORD *reserved, DWORD flags)
+{
+    constexpr DWORD CRYPT_MACHINE_DEFAULT_ = 1, CRYPT_USER_DEFAULT_ = 2, CRYPT_DELETE_DEFAULT_ = 4;
+    if (reserved) return fail(ERROR_INVALID_PARAMETER);
+    if (flags & ~(CRYPT_MACHINE_DEFAULT_ | CRYPT_USER_DEFAULT_ | CRYPT_DELETE_DEFAULT_)) return fail(NTE_BAD_FLAGS);
+    DWORD scope = flags & (CRYPT_MACHINE_DEFAULT_ | CRYPT_USER_DEFAULT_);
+    if (scope != CRYPT_MACHINE_DEFAULT_ && scope != CRYPT_USER_DEFAULT_) return fail(NTE_BAD_FLAGS);
+    if (!type || type > 999) return fail(0x80090014 /* NTE_BAD_PROV_TYPE */);
+
+    HANDLE root = (scope == CRYPT_MACHINE_DEFAULT_) ? (HANDLE)(ULONG_PTR)0x80000002 : (HANDLE)(ULONG_PTR)0x80000001;
+    std::vector<WCHAR> subkey = prov_type_reg_subkey(type);
+
+    if (flags & CRYPT_DELETE_DEFAULT_) {
+        auto ropen = (capi_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+        auto rdel = (capi_reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
+        auto rclose = (capi_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        if (!ropen || !rdel || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
+        HANDLE hk = nullptr;
+        LONG r = ropen(root, subkey.data(), 0, 0x0002 /* KEY_SET_VALUE */, &hk);
+        if (r == 2 /* ERROR_FILE_NOT_FOUND */) return TRUE;
+        if (r != 0) return fail((DWORD)r);
+        r = rdel(hk, (const WCHAR *)u"Name");
+        rclose(hk);
+        if (r != 0 && r != 2 /* ERROR_FILE_NOT_FOUND */) return fail((DWORD)r);
+        return TRUE;
+    }
+
+    if (!prov_name) return fail(ERROR_INVALID_PARAMETER);
+    size_t wlen = 0;
+    if (!tt_safe_wcsnlen(prov_name, 1024, &wlen)) return fail(ERROR_INVALID_PARAMETER);
+    if (wlen == 0 || wlen >= 1024) return fail(ERROR_INVALID_PARAMETER);
+    std::vector<WCHAR> wcopy(wlen + 1, 0);
+    memcpy(wcopy.data(), prov_name, wlen * sizeof(WCHAR));
+    std::string pname = wstr8(wcopy.data());
+    int vr = validate_provider_for_type(pname, wcopy.data(), type);
+    if (vr == 1) return fail(0x8009001B /* NTE_PROV_TYPE_NO_MATCH */);
+    if (vr != 0) return fail(0x80090013 /* NTE_BAD_PROVIDER */);
+
+    auto rcreate = (capi_reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rset = (capi_reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose = (capi_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!rcreate || !rset || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
+    HANDLE hk = nullptr;
+    LONG r = rcreate(root, subkey.data(), 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &hk, nullptr);
+    if (r != 0) return fail((DWORD)r);
+    r = rset(hk, (const WCHAR *)u"Name", 0, 1 /* REG_SZ */, (const BYTE *)wcopy.data(), (DWORD)(wlen + 1) * sizeof(WCHAR));
+    rclose(hk);
+    return r == 0 ? TRUE : fail((DWORD)r);
+}
+static WINAPI BOOL tt_CryptSetProviderExA(const char *prov_name, DWORD type, DWORD *reserved, DWORD flags)
+{
+    if (!prov_name) return tt_CryptSetProviderExW(nullptr, type, reserved, flags);
+    size_t alen = 0;
+    if (!tt_safe_strnlen(prov_name, 1, 1024, &alen)) return fail(ERROR_INVALID_PARAMETER);
+    if (alen >= 1024) return fail(ERROR_INVALID_PARAMETER);
+    std::string s(prov_name, alen);
+    std::vector<WCHAR> w = cr::u2w(s);
+    return tt_CryptSetProviderExW(w.data(), type, reserved, flags);
+}
+static WINAPI BOOL tt_CryptSetProviderW(const WCHAR *prov_name, DWORD type)
+{
+    return tt_CryptSetProviderExW(prov_name, type, nullptr, 2 /* CRYPT_USER_DEFAULT */);
+}
+static WINAPI BOOL tt_CryptSetProviderA(const char *prov_name, DWORD type)
+{
+    return tt_CryptSetProviderExA(prov_name, type, nullptr, 2 /* CRYPT_USER_DEFAULT */);
 }
 static WINAPI BOOL tt_CryptGetDefaultProviderW(DWORD type, DWORD *r, DWORD f, WCHAR *name, DWORD *len) { return default_provider(type, r, f, name, len); }
 static WINAPI BOOL tt_CryptGetDefaultProviderA(DWORD type, DWORD *r, DWORD f, char *name, DWORD *len) { return default_provider(type, r, f, name, len); }
 static WINAPI BOOL tt_CryptEnumProvidersW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
 static WINAPI BOOL tt_CryptEnumProvidersA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
+static WINAPI BOOL tt_CryptEnumProviderTypesW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { return enum_provider_types(i, r, f, type, name, len); }
+static WINAPI BOOL tt_CryptEnumProviderTypesA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { return enum_provider_types(i, r, f, type, name, len); }
 static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
     (void)flags;
@@ -316,6 +522,24 @@ static WINAPI BOOL tt_CryptHashData(ULONG_PTR hh, const BYTE *data, DWORD n, DWO
     capi_hash *h = as_chash(hh);
     if (!h || !capi_start(h)) return fail(NTE_BAD_HASH);
     return h->h.update(data, n) ? TRUE : fail(NTE_BAD_HASH);
+}
+static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flags)
+{
+    if (!hh || !hk) return fail(ERROR_INVALID_PARAMETER);
+    capi_hash *h = as_chash(hh);
+    if (!h) return fail(NTE_BAD_HASH);
+    capi_key *k = as_ckey(hk);
+    if (!k || k->pk || k->key.empty()) return fail(NTE_BAD_KEY);
+    if (flags & ~1u /* CRYPT_LITTLE_ENDIAN */) return fail(NTE_BAD_FLAGS);
+    if (!capi_start(h)) return fail(NTE_BAD_HASH);
+    if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
+    if (flags & 1u /* CRYPT_LITTLE_ENDIAN */)
+        return h->h.update(k->key.data(), k->key.size()) ? TRUE : fail(NTE_BAD_HASH);
+    /* Default: big-endian (reversed byte order relative to raw little-endian session key bytes) */
+    std::vector<unsigned char> rev_key(k->key.rbegin(), k->key.rend());
+    bool ok = h->h.update(rev_key.data(), rev_key.size());
+    OPENSSL_cleanse(rev_key.data(), rev_key.size());
+    return ok ? TRUE : fail(NTE_BAD_HASH);
 }
 static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
@@ -658,7 +882,11 @@ TT_EXPORTS("ncrypt", ncrypt,
     TT_X(NCryptEnumStorageProviders))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
-    TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptGetDefaultProviderW), TT_X(CryptGetDefaultProviderA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
+    TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA),
+    TT_X(CryptEnumProviderTypesW), TT_X(CryptEnumProviderTypesA),
+    TT_X(CryptGetDefaultProviderW), TT_X(CryptGetDefaultProviderA),
+    TT_X(CryptSetProviderW), TT_X(CryptSetProviderA), TT_X(CryptSetProviderExW), TT_X(CryptSetProviderExA),
+    TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData), TT_X(CryptHashSessionKey),
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetKeyParam), TT_X(CryptSetKeyParam), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW), TT_X(CryptSignHashA), TT_X(CryptVerifySignatureA), TT_X(CryptSetProvParam), TT_X(CryptDuplicateKey))
