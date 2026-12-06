@@ -1359,15 +1359,11 @@ static ustr norm_version(const ustr &v)
     flush();
     return out;
 }
-static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool remove)
+static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool remove,
+                         const std::map<ustr, ustr> &id_in, const std::vector<const File *> &comp_files)
 {
-    std::map<ustr, ustr> id;
-    std::vector<Ptr<Record>> names;
-    Ptr<Record> prm(new Record(1));
-    prm->f[1] = Field::of(comp);
-    if (p->db->run(u"SELECT `Name`, `Value` FROM `MsiAssemblyName` WHERE `Component_` = ?", prm.get(), &names)) return;
-    for (auto &n : names) id[lower_ascii(n->str(1))] = n->str(2);
-    ustr name = id[u"name"], ver = norm_version(id[u"version"]), culture = id[u"culture"], token = lower_ascii(id[u"publickeytoken"]);
+    auto get_id = [&](const char16_t *k) -> ustr { auto it = id_in.find(k); return it == id_in.end() ? ustr() : it->second; };
+    ustr name = get_id(u"name"), ver = norm_version(get_id(u"version")), culture = get_id(u"culture"), token = lower_ascii(get_id(u"publickeytoken"));
     if (lower_ascii(culture) == u"neutral") culture.clear();
     if (name.empty() || ver.empty() || token.empty() || !asm_value_ok(name, false) || !asm_value_ok(ver, false) || !asm_value_ok(token, false) ||
         !asm_value_ok(culture, false)) {
@@ -1376,9 +1372,9 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
     }
     std::vector<std::pair<ustr, ustr>> files;   /* installed file, its name */
     ustr manifest;
-    for (auto &f : p->files) if (f.comp == comp) { files.emplace_back(f.target, f.name); if (f.key == mkey) manifest = f.target; }
+    for (const File *fp : comp_files) { files.emplace_back(fp->target, fp->name); if (fp->key == mkey) manifest = fp->target; }
     if (manifest.empty() && !files.empty()) manifest = files[0].first;
-    ustr arch = lower_ascii(id[u"processorarchitecture"]);
+    ustr arch = lower_ascii(get_id(u"processorarchitecture"));
     ustr win = with_bs(p->prop(u"WindowsFolder"));
     schedule(p, [p, files, manifest, arch, win, name, ver, culture, token, remove]() {
         NetAsmInfo info = net_asm_info(manifest);
@@ -1431,29 +1427,43 @@ static UINT act_assemblies(Package *p, bool remove)
     query(p, "SELECT `Component_`, `File_Manifest`, `File_Application`, `Attributes` FROM `MsiAssembly`", rows);
     ustr win = p->prop(u"WindowsFolder");
     if (win.empty()) { if (!rows.empty()) p->log("No WindowsFolder: side-by-side assemblies not published"); return ERROR_SUCCESS; }
+    if (rows.empty()) return ERROR_SUCCESS;
+    /* Pre-index MsiAssemblyName and Package::files by Component_ in O(M + F) to avoid O(A*(F+M)) scans. */
+    std::unordered_map<ustr, std::map<ustr, ustr>> asm_names;
+    {
+        std::vector<Ptr<Record>> all_names;
+        if (!p->db->run(u"SELECT `Component_`, `Name`, `Value` FROM `MsiAssemblyName`", nullptr, &all_names))
+            for (auto &n : all_names) asm_names[n->str(1)][lower_ascii(n->str(2))] = n->str(3);
+    }
+    std::unordered_map<ustr, std::vector<const File *>> files_by_comp;
+    files_by_comp.reserve(p->files.size() * 2 + 8);
+    for (const auto &f : p->files) files_by_comp[f.comp].push_back(&f);
+    static const std::map<ustr, ustr> empty_names;
+    static const std::vector<const File *> empty_files;
     ustr sxs = with_bs(win) + u"winsxs\\";
     for (auto &r : rows) {
         auto c = p->comps.find(r->str(1));
         if (c == p->comps.end() || !r->null(3)) continue;
         if (remove ? !really_remove(p, c->second) : c->second.action != IS_LOCAL) continue;
-        if (r->null(4) || r->integer(4) == 0) { net_assembly(p, c->first, r->str(2), remove); continue; }
+        auto nit = asm_names.find(c->first);
+        const std::map<ustr, ustr> &id_map = nit == asm_names.end() ? empty_names : nit->second;
+        auto fit = files_by_comp.find(c->first);
+        const std::vector<const File *> &comp_files = fit == files_by_comp.end() ? empty_files : fit->second;
+        if (r->null(4) || r->integer(4) == 0) { net_assembly(p, c->first, r->str(2), remove, id_map, comp_files); continue; }
         if (r->integer(4) != 1) continue;
-        std::map<ustr, ustr> id;
-        std::vector<Ptr<Record>> names;
-        Ptr<Record> prm(new Record(1));
-        prm->f[1] = Field::of(c->first);
-        if (p->db->run(u"SELECT `Name`, `Value` FROM `MsiAssemblyName` WHERE `Component_` = ?", prm.get(), &names)) continue;
-        for (auto &n : names) id[lower_ascii(n->str(1))] = n->str(2);
-        if (id[u"name"].empty() || id[u"version"].empty()) { p->log("Assembly of component %s has no name or version: not published", u8(c->first).c_str()); continue; }
-        if (!asm_value_ok(id[u"name"], false) || !asm_value_ok(id[u"version"], false) || !asm_value_ok(id[u"publickeytoken"], false) ||
-            !asm_value_ok(id[u"processorarchitecture"], false) || !asm_value_ok(id[u"language"], true)) {
+        auto get_id = [&](const char16_t *k) -> ustr { auto it = id_map.find(k); return it == id_map.end() ? ustr() : it->second; };
+        ustr id_name = get_id(u"name"), id_ver = get_id(u"version"), id_pkt = get_id(u"publickeytoken"),
+             id_arch = get_id(u"processorarchitecture"), id_lang = get_id(u"language");
+        if (id_name.empty() || id_ver.empty()) { p->log("Assembly of component %s has no name or version: not published", u8(c->first).c_str()); continue; }
+        if (!asm_value_ok(id_name, false) || !asm_value_ok(id_ver, false) || !asm_value_ok(id_pkt, false) ||
+            !asm_value_ok(id_arch, false) || !asm_value_ok(id_lang, true)) {
             p->log("Assembly of component %s: its identity (%s) has characters a WinSxS name cannot have: not %s", u8(c->first).c_str(),
-                   u8(id[u"name"]).c_str(), remove ? "unpublished" : "published");
+                   u8(id_name).c_str(), remove ? "unpublished" : "published");
             continue;
         }
-        ustr lang = id[u"language"].empty() || id[u"language"] == u"*" || lower_ascii(id[u"language"]) == u"neutral" ? ustr(u"none") : id[u"language"];
-        ustr stem = lower_ascii(id[u"processorarchitecture"].empty() ? ustr(u"x86") : id[u"processorarchitecture"]) + u"_" + lower_ascii(id[u"name"]) + u"_" +
-                    lower_ascii(id[u"publickeytoken"].empty() ? ustr(u"none") : id[u"publickeytoken"]) + u"_" + id[u"version"] + u"_" + lower_ascii(lang) + u"_";
+        ustr lang = id_lang.empty() || id_lang == u"*" || lower_ascii(id_lang) == u"neutral" ? ustr(u"none") : id_lang;
+        ustr stem = lower_ascii(id_arch.empty() ? ustr(u"x86") : id_arch) + u"_" + lower_ascii(id_name) + u"_" +
+                    lower_ascii(id_pkt.empty() ? ustr(u"none") : id_pkt) + u"_" + id_ver + u"_" + lower_ascii(lang) + u"_";
         /* the component's own directory, when the package names it as WinSxS does */
         ustr cdir = p->target_path(c->second.dir), key;
         {
@@ -1474,10 +1484,9 @@ static UINT act_assemblies(Package *p, bool remove)
         ustr mkey = r->str(2);
         std::vector<std::pair<ustr, ustr>> copies;   /* installed file -> its place in the assembly directory */
         ustr msrc;
-        for (auto &f : p->files) {
-            if (f.comp != c->first) continue;
-            if (f.key == mkey) msrc = f.target;
-            if (!in_place) copies.emplace_back(f.target, adir + f.name);
+        for (const File *fp : comp_files) {
+            if (fp->key == mkey) msrc = fp->target;
+            if (!in_place) copies.emplace_back(fp->target, adir + fp->name);
         }
         if (remove) {
             schedule(p, [p, manifest, copies, adir]() {

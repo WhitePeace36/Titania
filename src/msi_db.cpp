@@ -84,8 +84,9 @@ static char16_t up(char16_t c)
     if (c < 0x80) return c;
     typedef WCHAR (WINAPI *cu_t)(WCHAR *);
     static cu_t f;
-    if (!f) f = api<cu_t>("user32", "CharUpperW");
-    return f ? (char16_t)(uintptr_t)f((WCHAR *)(uintptr_t)c) : c;
+    cu_t fn = __atomic_load_n(&f, __ATOMIC_ACQUIRE);
+    if (!fn) { fn = api<cu_t>("user32", "CharUpperW"); __atomic_store_n(&f, fn, __ATOMIC_RELEASE); }
+    return fn ? (char16_t)(uintptr_t)fn((WCHAR *)(uintptr_t)c) : c;
 }
 ustr upper(const ustr &s) { ustr r = s; for (auto &c : r) c = up(c); return r; }
 bool ieq(const ustr &a, const ustr &b)
@@ -387,7 +388,7 @@ std::shared_ptr<Row> Table::find(const std::vector<Field> &keys, const std::unor
         ustr k;
         for (const Field &f : keys) encode_key_field(k, f);
         auto it = pk_index.find(k);
-        return it == pk_index.end() ? nullptr : it->second;
+        return (it == pk_index.end() || (skip && skip->count(it->second.get()))) ? nullptr : it->second;
     }
     for (auto &r : rows) {
         if (skip && skip->count(r.get())) continue;
@@ -668,7 +669,8 @@ UINT Database::commit()
     if (read_only) return ERROR_SUCCESS;
     /* load every persistent table so its strings join the new pool */
     for (auto &n : table_order) table(n);
-    std::map<ustr, uint32_t> ids;
+    std::unordered_map<ustr, uint32_t> ids;
+    ids.reserve(256);
     std::vector<ustr> pool(1);
     std::vector<uint32_t> refs(1);
     auto sid = [&](const ustr &s) -> uint32_t {
@@ -1209,21 +1211,55 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
     std::vector<Expr *> conj;
     split_and(q.where.get(), conj);
     size_t nt = x.tabs.size();
-    /* per depth: conjuncts to check, and an equality usable as an index */
+    /* per depth: conjuncts to check, a persistent primary-key index lookup when all PK columns are
+     * constrained by equality, or a single-column equality (linear scan at depth 0, hash join at d > 0) */
     std::vector<std::vector<Expr *>> checks(nt);
+    std::vector<std::vector<Expr *>> pk_rhs(nt);
     std::vector<Expr *> idx(nt, nullptr);
     std::vector<bool> idx_left(nt);
-    for (Expr *e : conj) {
-        int d = std::max(0, e->maxt);
-        if (e->op == X_CMP && e->cmp == u"=" && !idx[d]) {
-            bool lcol = e->l->op == X_COL && e->l->col.ti == d && (e->r->maxt < d);
-            bool rcol = e->r->op == X_COL && e->r->col.ti == d && (e->l->maxt < d);
-            if (lcol || rcol) { idx[d] = e; idx_left[d] = lcol; continue; }
+    std::vector<std::vector<Expr *>> depth_conj(nt);
+    for (Expr *e : conj) depth_conj[(size_t)std::max(0, e->maxt)].push_back(e);
+    for (size_t d = 0; d < nt; d++) {
+        Table *t = x.tabs[d];
+        bool virtual_tab = !t->name.empty() && t->name[0] == u'_';
+        if (!virtual_tab) t->ensure_index();
+        std::vector<Expr *> used_pk;
+        if (!virtual_tab && !t->pk_cols.empty() && t->keys_unique()) {
+            std::vector<Expr *> rhs(t->pk_cols.size(), nullptr);
+            std::vector<Expr *> matched(t->pk_cols.size(), nullptr);
+            size_t got = 0;
+            for (Expr *e : depth_conj[d]) {
+                if (e->op != X_CMP || e->cmp != u"=") continue;
+                bool lcol = e->l->op == X_COL && e->l->col.ti == (int)d && (e->r->maxt < (int)d);
+                bool rcol = e->r->op == X_COL && e->r->col.ti == (int)d && (e->l->maxt < (int)d);
+                if (!lcol && !rcol) continue;
+                size_t ci = (size_t)(lcol ? e->l : e->r)->col.ci;
+                for (size_t k = 0; k < t->pk_cols.size(); k++) {
+                    if (t->pk_cols[k] == ci && !rhs[k]) {
+                        rhs[k] = (lcol ? e->r : e->l).get();
+                        matched[k] = e;
+                        got++;
+                        break;
+                    }
+                }
+            }
+            if (got == t->pk_cols.size()) {
+                pk_rhs[d] = std::move(rhs);
+                used_pk = std::move(matched);
+            }
         }
-        checks[d].push_back(e);
+        for (Expr *e : depth_conj[d]) {
+            if (!used_pk.empty() && std::find(used_pk.begin(), used_pk.end(), e) != used_pk.end()) continue;
+            if (pk_rhs[d].empty() && e->op == X_CMP && e->cmp == u"=" && !idx[d]) {
+                bool lcol = e->l->op == X_COL && e->l->col.ti == (int)d && (e->r->maxt < (int)d);
+                bool rcol = e->r->op == X_COL && e->r->col.ti == (int)d && (e->l->maxt < (int)d);
+                if (lcol || rcol) { idx[d] = e; idx_left[d] = lcol; continue; }
+            }
+            checks[d].push_back(e);
+        }
     }
     std::vector<std::unordered_map<std::string, std::vector<size_t>>> index(nt);
-    for (size_t d = 0; d < nt; d++) {
+    for (size_t d = 1; d < nt; d++) {
         if (!idx[d]) continue;
         int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
         for (size_t r = 0; r < x.tabs[d]->rows.size(); r++) {
@@ -1232,35 +1268,59 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
         }
     }
     x.cur.assign(nt, nullptr);
-    std::vector<size_t> pick(nt);
+    std::vector<std::shared_ptr<Row>> pick(nt);
     std::function<void(size_t)> rec = [&](size_t d) {
         if (d == nt) {
-            std::vector<std::shared_ptr<Row>> tuple;
-            for (size_t k = 0; k < nt; k++) tuple.push_back(x.tabs[k]->rows[pick[k]]);
-            out.push_back(tuple);
+            out.push_back(pick);
             return;
         }
-        auto visit = [&](size_t r) {
-            x.cur[d] = x.tabs[d]->rows[r].get();
-            pick[d] = r;
+        auto visit = [&](const std::shared_ptr<Row> &row) {
+            x.cur[d] = row.get();
+            pick[d] = row;
             for (Expr *e : checks[d]) if (!x.eval(e)) return;
             rec(d + 1);
         };
-        if (idx[d]) {
+        if (!pk_rhs[d].empty()) {
+            Table *t = x.tabs[d];
+            std::vector<Field> kv(pk_rhs[d].size());
+            for (size_t k = 0; k < pk_rhs[d].size(); k++) {
+                Field key = x.val(pk_rhs[d][k]);
+                if (!key.null()) {
+                    size_t ci = t->pk_cols[k];
+                    if (!is_string(t->cols[ci].type)) { int v = key.integer(); if (v == NULLINT) return; key = Field::of(v); }
+                    else if (key.k == Field::INT) key = Field::of(key.str());
+                }
+                kv[k] = std::move(key);
+            }
+            auto r = t->find(kv);
+            if (r) visit(r);
+        } else if (idx[d]) {
             Field key = x.val((idx_left[d] ? idx[d]->r : idx[d]->l).get());
+            int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
+            bool col_str = is_string(x.tabs[d]->cols[ci].type);
             Field k2 = key;
             if (!key.null()) {
                 /* integer columns compare numerically with string keys too */
-                int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
-                if (!is_string(x.tabs[d]->cols[ci].type)) { int v = key.integer(); if (v == NULLINT) return; k2 = Field::of(v); }
+                if (!col_str) { int v = key.integer(); if (v == NULLINT) return; k2 = Field::of(v); }
                 else if (key.k == Field::INT) k2 = Field::of(key.str());
             }
-            auto it = index[d].find(fkey(k2));
-            if (it == index[d].end()) return;
-            std::vector<size_t> rows = it->second;
-            for (size_t r : rows) visit(r);
+            if (d == 0) {
+                for (auto &row : x.tabs[0]->rows) {
+                    const Field &f = row->v[ci];
+                    if (k2.null()) { if (!f.null()) continue; }
+                    else if (f.null()) continue;
+                    else if (!col_str) { if ((f.k == Field::INT ? f.i : f.integer()) != k2.i) continue; }
+                    else { if (f.k == Field::STR ? f.s != k2.s : f.str() != k2.s) continue; }
+                    visit(row);
+                }
+            } else {
+                auto it = index[d].find(fkey(k2));
+                if (it == index[d].end()) return;
+                const std::vector<size_t> &rows = it->second;
+                for (size_t r : rows) visit(x.tabs[d]->rows[r]);
+            }
         } else {
-            for (size_t r = 0; r < x.tabs[d]->rows.size(); r++) visit(r);
+            for (auto &row : x.tabs[d]->rows) visit(row);
         }
     };
     if (nt) rec(0);
