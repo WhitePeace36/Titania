@@ -2727,6 +2727,48 @@ int main(int argc, char **argv)
     test_misc_helpers();
     test_hglobal_streams();
     test_wave_b1_regressions();
+    /* Perf-B3: SHRegEnumUSKeyA/ValueA stack fast path + >256-char heap fallback + name-only fast path,
+     * plus adversarial PathMatchSpec with space-skipping + multi-star ReDoS pattern */
+    {
+        const char *sub = "Software\\TitaniaShregAnsiPerf";
+        SHDeleteKeyA(HKEY_CURRENT_USER, sub);
+        HUSKEY hk = NULL;
+        CHECK(SHRegCreateUSKeyA(sub, KEY_ALL_ACCESS, NULL, &hk, SHREGSET_HKCU) == ERROR_SUCCESS && hk);
+        if (hk) {
+            HUSKEY sk = NULL;
+            CHECK(SHRegCreateUSKeyA("ShortSub", KEY_ALL_ACCESS, hk, &sk, SHREGSET_HKCU) == ERROR_SUCCESS && sk);
+            if (sk) SHRegCloseUSKey(sk);
+            char longv[320];
+            memset(longv, 'v', 300); longv[300] = 0;
+            CHECK(SHRegWriteUSValueA(hk, "short_val", REG_SZ, "abc", 4, SHREGSET_FORCE_HKCU) == ERROR_SUCCESS);
+            CHECK(SHRegWriteUSValueA(hk, longv, REG_SZ, "long_data", 10, SHREGSET_FORCE_HKCU) == ERROR_SUCCESS);
+
+            char kbuf[64]; DWORD kl = sizeof kbuf;
+            CHECK(SHRegEnumUSKeyA(hk, 0, kbuf, &kl, SHREGENUM_BOTH) == ERROR_SUCCESS && !strcmp(kbuf, "ShortSub") && kl == 8);
+            kl = sizeof kbuf;
+            CHECK(SHRegEnumUSKeyA(hk, 1, kbuf, &kl, SHREGENUM_BOTH) == ERROR_NO_MORE_ITEMS);
+
+            int seen_short = 0, seen_long = 0;
+            for (DWORD idx = 0; ; idx++) {
+                char vname[400]; DWORD vnl = sizeof vname, vt = 0;
+                /* Name-only fast path (data == NULL && dlen == NULL) */
+                LONG r = SHRegEnumUSValueA(hk, idx, vname, &vnl, &vt, NULL, NULL, SHREGENUM_BOTH);
+                if (r == ERROR_NO_MORE_ITEMS) break;
+                CHECK(r == ERROR_SUCCESS && vt == REG_SZ);
+                char vdata[32] = { 0 }; DWORD vdl = sizeof vdata; vnl = sizeof vname;
+                CHECK(SHRegEnumUSValueA(hk, idx, vname, &vnl, &vt, vdata, &vdl, SHREGENUM_BOTH) == ERROR_SUCCESS);
+                if (!strcmp(vname, "short_val")) { seen_short++; CHECK(!strcmp(vdata, "abc") && vdl == 4); }
+                else if (!strcmp(vname, longv)) { seen_long++; CHECK(!strcmp(vdata, "long_data") && vdl == 10); }
+            }
+            CHECK(seen_short == 1 && seen_long == 1);
+            SHRegCloseUSKey(hk);
+        }
+        SHDeleteKeyA(HKEY_CURRENT_USER, sub);
+
+        /* Adversarial PathMatchSpec with space + many '*' wildcards must complete in linear/polynomial time */
+        CHECK(!PathMatchSpecA("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "* a*a*a*a*a*a*a*a*a*a*a*a*b"));
+        CHECK(PathMatchSpecA("x.ext", "* .ext") && PathMatchSpecA("x.ext", "*. ext") && !PathMatchSpecA("x.ext", "* . ext"));
+    }
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

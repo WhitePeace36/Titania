@@ -1244,6 +1244,47 @@ int main(void)
     CHECK(IDWriteGdiInterop_CreateFontFromLOGFONT(gdi, &lf, &none_font) == DWRITE_E_NOFONT && !none_font);
 
     test_audit_dwrite(f, coll, gdi, font, face, gl[0]);
+    /* Perf-B2: O(1) LRU eviction/re-hit across >64 faces, direct Font::GetMetrics/IsSymbolFont,
+     * O(1) FindFamilyName (real + Windows alias) and GetFontFromFontFace. */
+    {
+        DWRITE_FONT_METRICS font_m, face_m;
+        memset(&font_m, 0, sizeof font_m);
+        memset(&face_m, 0, sizeof face_m);
+        IDWriteFont_GetMetrics(font, &font_m);
+        IDWriteFontFace_GetMetrics(face, &face_m);
+        CHECK(memcmp(&font_m, &face_m, sizeof font_m) == 0);
+        CHECK(IDWriteFont_IsSymbolFont(font) == IDWriteFontFace_IsSymbolFont(face));
+
+        /* Case-insensitive family_map lookup for real + alias families */
+        UINT32 fi1 = 0, fi2 = 0; BOOL ex1 = FALSE, ex2 = FALSE;
+        CHECK(IDWriteFontCollection_FindFamilyName(coll, L"arial", &fi1, &ex1) == S_OK && ex1);
+        CHECK(IDWriteFontCollection_FindFamilyName(coll, L"ARIAL", &fi2, &ex2) == S_OK && ex2 && fi1 == fi2);
+        CHECK(IDWriteFontCollection_FindFamilyName(coll, L"segoe ui", &fi1, &ex1) == S_OK && ex1);
+
+        /* Sweep across up to 80 distinct fonts twice to exercise LRU fill, eviction, and re-open */
+        UINT32 fcnt = IDWriteFontCollection_GetFontFamilyCount(coll);
+        UINT32 checked = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            checked = 0;
+            for (UINT32 i = 0; i < fcnt && checked < 80; i++) {
+                IDWriteFontFamily *ff = NULL;
+                if (IDWriteFontCollection_GetFontFamily(coll, i, &ff) != S_OK || !ff) continue;
+                IDWriteFont *fn = NULL;
+                if (IDWriteFontFamily_GetFont(ff, 0, &fn) == S_OK && fn) {
+                    BOOL ex = FALSE;
+                    DWRITE_FONT_METRICS m;
+                    CHECK(IDWriteFont_HasCharacter(fn, 'A', &ex) == S_OK);
+                    IDWriteFont_GetMetrics(fn, &m);
+                    CHECK(m.designUnitsPerEm > 0);
+                    (void)IDWriteFont_IsSymbolFont(fn);
+                    IDWriteFont_Release(fn);
+                    checked++;
+                }
+                IDWriteFontFamily_Release(ff);
+            }
+        }
+        CHECK(checked > 0);
+    }
     test_text_analysis(f, coll, face);
     test_text_layout(f);
 

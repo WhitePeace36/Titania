@@ -3526,6 +3526,76 @@ static void test_parser_and_cab_safety(void)
     }
 }
 
+static void test_sql_pk_and_join_fastpaths(void)
+{
+    MSIHANDLE db = 0, view = 0, rec = 0, prm = 0;
+    char dbp[MAX_PATH], out[256];
+    path(dbp, "sql_pk_fast.msi");
+    DeleteFileA(dbp);
+    CHECKR(MsiOpenDatabaseA(dbp, MSIDBOPEN_CREATE, &db), 0);
+    sql(db, "CREATE TABLE `Items` (`Id` INT NOT NULL, `Tag` CHAR(32), `Val` CHAR(32) PRIMARY KEY `Id`)");
+    sql(db, "CREATE TABLE `Comp` (`K1` CHAR(16) NOT NULL, `K2` INT NOT NULL, `Note` CHAR(32) PRIMARY KEY `K1`, `K2`)");
+    sql(db, "CREATE TABLE `Extra` (`Id` INT NOT NULL, `Info` CHAR(32) PRIMARY KEY `Id`)");
+
+    CHECKR(MsiDatabaseOpenViewA(db, "INSERT INTO `Items` (`Id`, `Tag`, `Val`) VALUES (?, ?, ?)", &view), 0);
+    for (int i = 1; i <= 500; i++) {
+        char tag[32], val[32];
+        snprintf(tag, sizeof tag, "t%d", i % 10);
+        snprintf(val, sizeof val, "v%d", i);
+        prm = MsiCreateRecord(3);
+        MsiRecordSetInteger(prm, 1, i);
+        if (i % 50 != 0) MsiRecordSetStringA(prm, 2, tag);
+        MsiRecordSetStringA(prm, 3, val);
+        CHECKR(MsiViewExecute(view, prm), 0);
+        MsiCloseHandle(prm);
+    }
+    MsiCloseHandle(view);
+
+    sql(db, "INSERT INTO `Comp` (`K1`, `K2`, `Note`) VALUES ('alpha', 10, 'n1')");
+    sql(db, "INSERT INTO `Comp` (`K1`, `K2`, `Note`) VALUES ('alpha', 20, 'n2')");
+    sql(db, "INSERT INTO `Comp` (`K1`, `K2`, `Note`) VALUES ('beta', 10, 'n3')");
+    sql(db, "INSERT INTO `Extra` (`Id`, `Info`) VALUES (100, 'e100')");
+    sql(db, "INSERT INTO `Extra` (`Id`, `Info`) VALUES (250, 'e250')");
+
+    /* Single-column PK point lookup (exact, string-coerced int, non-int string -> 0 rows) */
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Items` WHERE `Id` = 321", out, sizeof out) == 1 && !strcmp(out, "v321;"));
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Items` WHERE `Id` = '321'", out, sizeof out) == 1 && !strcmp(out, "v321;"));
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Items` WHERE `Id` = 'notanint'", out, sizeof out) == 0);
+
+    /* Composite PK lookup with reversed WHERE column order + conflicting duplicate PK conjunct */
+    CHECK(fetch_all(db, "SELECT `Note` FROM `Comp` WHERE `K2` = 20 AND `K1` = 'alpha'", out, sizeof out) == 1 && !strcmp(out, "n2;"));
+    CHECK(fetch_all(db, "SELECT `Note` FROM `Comp` WHERE `K1` = 'alpha' AND `K2` = 10 AND `K1` = 'beta'", out, sizeof out) == 0);
+
+    /* Depth-0 non-PK equality scan (exact order, including NULL param matching NULL rows) */
+    CHECK(fetch_all(db, "SELECT `Id` FROM `Items` WHERE `Tag` = 't7'", out, sizeof out) == 50);
+    {
+        CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Id` FROM `Items` WHERE `Tag` = ?", &view), 0);
+        prm = MsiCreateRecord(1);
+        CHECKR(MsiViewExecute(view, prm), 0);
+        int nulls = 0;
+        while (MsiViewFetch(view, &rec) == 0) { nulls++; MsiCloseHandle(rec); }
+        CHECK(nulls == 10);   /* i = 50, 100, ..., 500 */
+        MsiCloseHandle(prm);
+        MsiCloseHandle(view);
+    }
+
+    /* Two-table join hitting O(1) PK lookup at depth 1 */
+    CHECK(fetch_all(db, "SELECT `Items`.`Val`, `Extra`.`Info` FROM `Extra`, `Items` WHERE `Items`.`Id` = `Extra`.`Id` ORDER BY `Extra`.`Id`", out, sizeof out) == 2 &&
+          !strcmp(out, "v100,e100;v250,e250;"));
+
+    /* PK UPDATE + DELETE + Commit/Reopen string-pool dedup consistency */
+    sql(db, "UPDATE `Items` SET `Val` = 'updated250' WHERE `Id` = 250");
+    sql(db, "DELETE FROM `Items` WHERE `Id` = 100");
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+
+    CHECKR(MsiOpenDatabaseA(dbp, MSIDBOPEN_READONLY, &db), 0);
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Items` WHERE `Id` = 250", out, sizeof out) == 1 && !strcmp(out, "updated250;"));
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Items` WHERE `Id` = 100", out, sizeof out) == 0);
+    MsiCloseHandle(db);
+    DeleteFileA(dbp);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -3633,6 +3703,7 @@ int main(int argc, char **argv)
     test_package_log_live(pkg);
     test_update_duplicate_key();
     test_parser_and_cab_safety();
+    test_sql_pk_and_join_fastpaths();
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;

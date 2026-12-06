@@ -4339,6 +4339,83 @@ static void test_parser_and_bounds_safety(void)
     }
 }
 
+static void test_perf_b2_text_and_dc(void)
+{
+    /* Verify GdipDrawString, GdipDrawDriverString, and GdipGetDC/GdipReleaseDC render cleanly
+     * onto both offscreen DIB HDCs and GpBitmaps without internal per-call GdiFlush() calls. */
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = 64;
+    bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    DWORD *bits = NULL;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    CHECK(dc && dib && bits);
+    if (!dc || !dib || !bits) { if (dib) DeleteObject(dib); if (dc) DeleteDC(dc); return; }
+    HGDIOBJ old = SelectObject(dc, dib);
+    memset(bits, 0, 64 * 32 * 4);
+
+    GpGraphics *g = NULL;
+    GpFontFamily *fam = NULL;
+    GpFont *font = NULL;
+    GpSolidFill *br = NULL;
+    EXPECT(GdipCreateFromHDC(dc, &g), Ok);
+    EXPECT(GdipGetGenericFontFamilySansSerif(&fam), Ok);
+    EXPECT(GdipCreateFont(fam, 16.0f, FontStyleRegular, UnitPixel, &font), Ok);
+    EXPECT(GdipCreateSolidFill(0xffff0000u, &br), Ok);
+    if (g && font && br) {
+        RectF layout = { 0, 0, 64, 32 };
+        for (int i = 0; i < 8; i++)
+            EXPECT(GdipDrawString(g, L"Hi", 2, font, &layout, NULL, (GpBrush *)br), Ok);
+        int ink = 0;
+        for (int i = 0; i < 64 * 32; i++) if (bits[i]) ink++;
+        CHECK(ink > 10);
+
+        /* GdipDrawDriverString (CmapLookup | RealizedAdvance) */
+        typedef GpStatus (WINGDIPAPI *dds_fn)(GpGraphics *, const WORD *, INT, const GpFont *, const GpBrush *, const GpPointF *, INT, const GpMatrix *);
+        dds_fn pDrawDriverString = (dds_fn)GetProcAddress(GetModuleHandleA("gdiplus.dll"), "GdipDrawDriverString");
+        if (pDrawDriverString) {
+            memset(bits, 0, 64 * 32 * 4);
+            WORD txt[3] = { 'A', 'B', 0 };
+            GpPointF pos = { 4.0f, 22.0f };
+            EXPECT(pDrawDriverString(g, txt, 2, font, (GpBrush *)br, &pos, 1 | 4, NULL), Ok);
+            ink = 0;
+            for (int i = 0; i < 64 * 32; i++) if (bits[i]) ink++;
+            CHECK(ink > 10);
+        }
+        EXPECT(GdipFlush(g, FlushIntentionFlush), Ok);
+    }
+    if (br) GdipDeleteBrush((GpBrush *)br);
+    if (font) GdipDeleteFont(font);
+    if (fam) GdipDeleteFontFamily(fam);
+    if (g) GdipDeleteGraphics(g);
+    SelectObject(dc, old);
+    DeleteObject(dib);
+    DeleteDC(dc);
+
+    /* GdipGetDC / GdipReleaseDC on a GpBitmap writes back GDI pixels cleanly */
+    GpBitmap *bm = new_bitmap(16, 16, PixelFormat32bppARGB);
+    GpGraphics *bg = NULL;
+    if (bm && GdipGetImageGraphicsContext((GpImage *)bm, &bg) == Ok) {
+        EXPECT(GdipGraphicsClear(bg, 0), Ok);
+        HDC bdc = NULL;
+        EXPECT(GdipGetDC(bg, &bdc), Ok);
+        if (bdc) {
+            RECT rc = { 3, 3, 7, 7 };
+            HBRUSH hb = CreateSolidBrush(RGB(0, 255, 0));
+            FillRect(bdc, &rc, hb);
+            DeleteObject(hb);
+            EXPECT(GdipReleaseDC(bg, bdc), Ok);
+            CHECK(pixel(bm, 4, 4) == 0xff00ff00u && pixel(bm, 0, 0) == 0);
+        }
+        GdipDeleteGraphics(bg);
+    }
+    if (bm) GdipDisposeImage((GpImage *)bm);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* the lines before a crash */
@@ -4386,6 +4463,7 @@ int main(void)
     test_bounded();
     test_region_data();
     test_parser_and_bounds_safety();
+    test_perf_b2_text_and_dc();
     GdiplusShutdown(tok);
     RemoveDirectoryW(dir);
     if (!fails) printf("GDIPLUS OK\n");

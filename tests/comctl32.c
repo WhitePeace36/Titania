@@ -2350,7 +2350,46 @@ int main(void)
         CHECK(ListView_GetItemCount(blv) == 500);
         RECT ir = { LVIR_BOUNDS };
         CHECK(SendMessageW(blv, LVM_GETITEMRECT, 499, (LPARAM)&ir) && ir.right > ir.left);
+        /* LVM_GETVIEWRECT and LVM_SETITEMTEXT scrollbar update in LVS_SMALLICON */
+        RECT vr = { 0 };
+        CHECK(SendMessageW(blv, LVM_GETVIEWRECT, 0, (LPARAM)&vr) && vr.right > vr.left && vr.bottom > vr.top);
+        LVITEMW ren = { LVIF_TEXT }; ren.iItem = 1; ren.pszText = L"a_much_wider_item_label_for_smallicon_width_cache";
+        CHECK(ListView_SetItem(blv, &ren));
+        RECT ir2 = { LVIR_BOUNDS };
+        CHECK(SendMessageW(blv, LVM_GETITEMRECT, 1, (LPARAM)&ir2) && (ir2.right - ir2.left) > (ir.right - ir.left));
         DestroyWindow(blv);
+
+        /* LVSCW_AUTOSIZE / LVSCW_AUTOSIZE_USEHEADER hoisted DC + LVM_GETVIEWRECT + WM_SETFONT font-height cache */
+        HWND rlv = make_lv(LVS_REPORT);
+        CHECK(rlv != NULL);
+        LVCOLUMNW col = { LVCF_TEXT | LVCF_WIDTH }; col.cx = 40; col.pszText = L"Short";
+        CHECK(ListView_InsertColumn(rlv, 0, &col) == 0);
+        SendMessageW(rlv, WM_SETREDRAW, FALSE, 0);
+        for (int k = 0; k < 500; k++) {
+            WCHAR t[64];
+            swprintf(t, 64, k == 250 ? L"widest_report_row_value_0000000000" : L"r%d", k);
+            CHECK(insert(rlv, k, t, k) == k);
+        }
+        SendMessageW(rlv, WM_SETREDRAW, TRUE, 0);
+        CHECK(ListView_SetColumnWidth(rlv, 0, LVSCW_AUTOSIZE));
+        int w_auto = ListView_GetColumnWidth(rlv, 0);
+        CHECK(w_auto > 100);
+        CHECK(ListView_SetColumnWidth(rlv, 0, LVSCW_AUTOSIZE_USEHEADER));
+        CHECK(ListView_GetColumnWidth(rlv, 0) >= w_auto);
+        RECT rvr = { 0 }, r0 = { LVIR_BOUNDS };
+        CHECK(SendMessageW(rlv, LVM_GETVIEWRECT, 0, (LPARAM)&rvr) && rvr.right >= w_auto && rvr.bottom > 5000);
+        CHECK(SendMessageW(rlv, LVM_GETITEMRECT, 0, (LPARAM)&r0));
+        int h0 = r0.bottom - r0.top;
+        HFONT bigf = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+        SendMessageW(rlv, WM_SETFONT, (WPARAM)bigf, TRUE);
+        RECT r1 = { LVIR_BOUNDS };
+        CHECK(SendMessageW(rlv, LVM_GETITEMRECT, 0, (LPARAM)&r1) && (r1.bottom - r1.top) > h0);
+        /* LVS_LIST LVM_GETVIEWRECT fast path */
+        SetWindowLongW(rlv, GWL_STYLE, (GetWindowLongW(rlv, GWL_STYLE) & ~LVS_TYPEMASK) | LVS_LIST);
+        RECT lvr = { 0 };
+        CHECK(SendMessageW(rlv, LVM_GETVIEWRECT, 0, (LPARAM)&lvr) && lvr.right > 0 && lvr.bottom > 0);
+        DestroyWindow(rlv);
+        if (bigf) DeleteObject(bigf);
     }
     pc.lpfnWndProc = tvparent_proc; pc.lpszClassName = L"TvParent";
     RegisterClassW(&pc);
@@ -2375,8 +2414,29 @@ int main(void)
         }
         SendMessageW(btv, WM_SETREDRAW, TRUE, 0);
         CHECK(SendMessageW(btv, TVM_GETCOUNT, 0, 0) == 500 && root && last);
+        /* Collapsed-parent bulk insert without WM_SETREDRAW(FALSE), bold paint hoisting, WM_SETFONT cache invalidation, O(N) delete-all */
+        for (int k = 0; k < 200; k++) {
+            WCHAR t[32]; swprintf(t, 32, L"collapsed %d", k);
+            TVINSERTSTRUCTW ins = { 0 };
+            ins.hParent = root;
+            ins.hInsertAfter = TVI_LAST;
+            ins.item.mask = TVIF_TEXT | TVIF_STATE;
+            ins.item.pszText = t;
+            ins.item.state = (k & 1) ? TVIS_BOLD : 0;
+            ins.item.stateMask = TVIS_BOLD;
+            CHECK(SendMessageW(btv, TVM_INSERTITEMW, 0, (LPARAM)&ins) != 0);
+        }
+        CHECK(SendMessageW(btv, TVM_GETCOUNT, 0, 0) == 700);
         CHECK(SendMessageW(btv, TVM_EXPAND, TVE_EXPAND, (LPARAM)root));
+        InvalidateRect(btv, NULL, TRUE);
+        UpdateWindow(btv);
+        int ih_def = (int)SendMessageW(btv, TVM_GETITEMHEIGHT, 0, 0);
+        HFONT tvf = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+        SendMessageW(btv, WM_SETFONT, (WPARAM)tvf, TRUE);
+        CHECK((int)SendMessageW(btv, TVM_GETITEMHEIGHT, 0, 0) > ih_def);
+        CHECK(SendMessageW(btv, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT) && SendMessageW(btv, TVM_GETCOUNT, 0, 0) == 0);
         DestroyWindow(btv);
+        if (tvf) DeleteObject(tvf);
     }
     pc.lpfnWndProc = ccparent_proc; pc.lpszClassName = L"CcParent";
     RegisterClassW(&pc);
