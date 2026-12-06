@@ -1259,9 +1259,24 @@ static void *win_main_thread(void *p)
     if (steam_launcher) {
         extern void tt_steam_bridge_setup_launcher(const char *unix_exe);
         tt_steam_bridge_setup_launcher(steam_target_argc > 0 ? steam_target_argv[0] : NULL);
-        free(m->win_path);
-        m->win_path = tt_u2w("C:\\Program Files (x86)\\Steam\\steam.exe", -1);
-        snprintf(m->name, sizeof m->name, "steam.exe");
+        if (WCHAR *new_path = tt_u2w("C:\\Program Files (x86)\\Steam\\steam.exe", -1)) {
+            WCHAR *old_path = m->win_path;
+            if (m->ldr) {
+                size_t fl = tt_wcslen(new_path);
+                m->ldr->FullDllName.Buffer = new_path;
+                m->ldr->FullDllName.Length = (USHORT)(fl * 2);
+                m->ldr->FullDllName.MaximumLength = (USHORT)(fl * 2 + 2);
+                const WCHAR *bn = new_path;
+                for (const WCHAR *p = new_path; *p; p++) if (*p == '\\') bn = p + 1;
+                size_t bl = tt_wcslen(bn);
+                m->ldr->BaseDllName.Buffer = (WCHAR *)bn;
+                m->ldr->BaseDllName.Length = (USHORT)(bl * 2);
+                m->ldr->BaseDllName.MaximumLength = (USHORT)(bl * 2 + 2);
+            }
+            m->win_path = new_path;
+            snprintf(m->name, sizeof m->name, "steam.exe");
+            free(old_path);
+        }
         if (char *su = tt_win_to_unix("C:\\Program Files (x86)\\Steam\\steam.exe")) {
             struct stat sst;
             if (!stat(su, &sst) && S_ISREG(sst.st_mode)) { free(m->unix_path); m->unix_path = su; }

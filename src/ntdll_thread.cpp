@@ -150,14 +150,16 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
         if (!tt_probe_read_range(oa, sizeof *oa, &pst)) return pst;
         memcpy(&oa_attrs, &oa->Attributes, sizeof oa_attrs);
     }
+    struct out_attr { void *val; SIZE_T *ret; bool is_cid; };
+    out_attr outs[8];
+    size_t nouts = 0;
     bool want_cid = false, want_teb = false;
-    size_t nattrs = 0;
     if (attrs) {
         if (!tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
         SIZE_T total_len = 0;
         memcpy(&total_len, &attrs->TotalLength, sizeof total_len);
         if (total_len < sizeof(SIZE_T)) return ST_INVALID_PARAMETER;
-        nattrs = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
+        size_t nattrs = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
         size_t probe_bytes = sizeof(SIZE_T) + nattrs * sizeof(PS_ATTRIBUTE);
         if (!tt_probe_read_range(attrs, probe_bytes, &pst)) return pst;
         for (size_t i = 0; i < nattrs; i++) {
@@ -166,10 +168,12 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
             if (a.Attribute == 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */ && a.Size >= sizeof(CLIENT_ID_)) {
                 if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
                 if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
+                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, true };
                 want_cid = true;
             } else if (a.Attribute == 0x10004 /* PS_ATTRIBUTE_TEB_ADDRESS */ && a.Size >= sizeof(void *)) {
                 if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
                 if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
+                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, false };
                 want_teb = true;
             }
         }
@@ -181,17 +185,13 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
                                 (oa_attrs & 2 /* OBJ_INHERIT */) != 0, true, access, stack, max_stack,
                                 want_cid ? &cid_val : NULL, want_teb ? &teb_val : NULL);
     if (st) return st;
-    if (attrs && (want_cid || want_teb)) {
-        for (size_t i = 0; i < nattrs; i++) {
-            PS_ATTRIBUTE a;
-            memcpy(&a, (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE), sizeof a);
-            if (a.Attribute == 0x10003 && a.Size >= sizeof(CLIENT_ID_)) {
-                memcpy(a.ValuePtr, &cid_val, sizeof cid_val);
-                if (a.ReturnLength) { SIZE_T sz = sizeof(CLIENT_ID_); memcpy(a.ReturnLength, &sz, sizeof sz); }
-            } else if (a.Attribute == 0x10004 && a.Size >= sizeof(void *)) {
-                memcpy(a.ValuePtr, &teb_val, sizeof teb_val);
-                if (a.ReturnLength) { SIZE_T sz = sizeof(void *); memcpy(a.ReturnLength, &sz, sizeof sz); }
-            }
+    for (size_t i = 0; i < nouts; i++) {
+        if (outs[i].is_cid) {
+            memcpy(outs[i].val, &cid_val, sizeof cid_val);
+            if (outs[i].ret) { SIZE_T sz = sizeof(CLIENT_ID_); memcpy(outs[i].ret, &sz, sizeof sz); }
+        } else {
+            memcpy(outs[i].val, &teb_val, sizeof teb_val);
+            if (outs[i].ret) { SIZE_T sz = sizeof(void *); memcpy(outs[i].ret, &sz, sizeof sz); }
         }
     }
     memcpy(out, &h, sizeof h);

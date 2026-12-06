@@ -2629,12 +2629,54 @@ static void test_topic373_elf_mapped_and_heapsize(void)
                 if (rw_v) {
                     void *pb = rw_v; SIZE_T ps = 0x1000; ULONG oldp = 0;
                     CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_READWRITE, &oldp), (NTSTATUS)0xC000004E);
+                    /* M1: shared FILE_MAP_WRITE view must reject PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY */
+                    pb = rw_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_WRITECOPY, &oldp), (NTSTATUS)0xC000004E);
+                    pb = rw_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_WRITECOPY, &oldp), (NTSTATUS)0xC000004E);
                     /* Downgrading to PAGE_READONLY is allowed */
                     pb = rw_v; ps = 0x1000;
                     CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), 0);
                     UnmapViewOfFile(rw_v);
                 }
+                /* M1: FILE_MAP_COPY view (PAGE_WRITECOPY) must reject PAGE_READWRITE / PAGE_EXECUTE_READWRITE
+                 * while allowing PAGE_READONLY and PAGE_WRITECOPY */
+                void *cow_v = MapViewOfFile(hm, FILE_MAP_COPY, 0, 0, 0x1000);
+                CHECK(cow_v != NULL);
+                if (cow_v) {
+                    void *pb = cow_v; SIZE_T ps = 0x1000; ULONG oldp = 0;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READWRITE, &oldp), (NTSTATUS)0xC000004E);
+                    pb = cow_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_READWRITE, &oldp), (NTSTATUS)0xC000004E);
+                    pb = cow_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), 0);
+                    pb = cow_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_WRITECOPY, &oldp), 0);
+                    UnmapViewOfFile(cow_v);
+                }
                 CloseHandle(hm);
+            }
+            /* H2: growing region_node slabs must never hide adjacent thread stacks or process heap allocations */
+            {
+                void *grow_arr[128];
+                int grow_n = 0;
+                for (int gi = 0; gi < 128; gi++) {
+                    grow_arr[gi] = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    if (grow_arr[gi]) {
+                        DWORD op = 0;
+                        /* Split each into 8 alternating regions (~1024 region_nodes -> grows slabs) */
+                        for (int pi = 0; pi < 8; pi++)
+                            VirtualProtect((BYTE *)grow_arr[gi] + (SIZE_T)pi * 0x2000, 0x1000, PAGE_READONLY, &op);
+                        grow_n = gi + 1;
+                    }
+                }
+                MEMORY_BASIC_INFORMATION smbi = { 0 }, hmbi = { 0 };
+                int stack_probe = 42;
+                void *hp_blk = HeapAlloc(GetProcessHeap(), 0, 4096);
+                CHECK(VirtualQuery(&stack_probe, &smbi, sizeof smbi) == sizeof smbi && smbi.State == MEM_COMMIT);
+                CHECK(hp_blk && VirtualQuery(hp_blk, &hmbi, sizeof hmbi) == sizeof hmbi && hmbi.State == MEM_COMMIT);
+                if (hp_blk) HeapFree(GetProcessHeap(), 0, hp_blk);
+                for (int gi = 0; gi < grow_n; gi++) if (grow_arr[gi]) VirtualFree(grow_arr[gi], 0, MEM_RELEASE);
             }
             /* 5. Upper-bound check (> lpMaximumApplicationAddress) -> STATUS_INVALID_PARAMETER (0xC000000D) */
             {

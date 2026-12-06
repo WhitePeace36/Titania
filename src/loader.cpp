@@ -2774,8 +2774,10 @@ std::vector<relay_entry> relay_cache;
 uint8_t *relay_pool; size_t relay_used, relay_cap;
 }
 static unsigned ordinal_or(WORD o) { return o; }
-/* the relay's trampoline pools (at most 64 recorded): tt_code_name says "relay" for an address in one */
-static struct { uintptr_t at; size_t n; } relay_pools[64]; static int relay_npools;
+/* the relay's trampoline pools (lock-free, async-signal-safe; sized for no_memfd per-page fallback too):
+ * tt_code_name says "relay" for an address in one */
+static constexpr int RELAY_MAX_POOLS = 4096;
+static struct { uintptr_t at; size_t n; } relay_pools[RELAY_MAX_POOLS]; static int relay_npools;
 static int relay_pool_fd = -1;
 static bool relay_no_memfd;
 #ifndef MFD_NOEXEC_SEAL
@@ -2783,7 +2785,7 @@ static bool relay_no_memfd;
 #endif
 static void relay_pool_note(uint8_t *p, size_t n)
 {
-    if (relay_npools < 64) { relay_pools[relay_npools] = { (uintptr_t)p, n }; __atomic_store_n(&relay_npools, relay_npools + 1, __ATOMIC_RELEASE); }
+    if (relay_npools < RELAY_MAX_POOLS) { relay_pools[relay_npools] = { (uintptr_t)p, n }; __atomic_store_n(&relay_npools, relay_npools + 1, __ATOMIC_RELEASE); }
     tt_vm_hide_range(p, n);
 }
 /* W^X relay slot allocation (under relay_lock): pools live in an RX memfd mapping; each trampoline is written

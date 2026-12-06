@@ -139,7 +139,8 @@ int main(int argc, char **argv)
         ULONG rlen = 0;
         CHECK(pNtQIP && pNtQIP(GetCurrentProcess(), 0 /* ProcessBasicInformation */, &pbi, sizeof pbi, &rlen) == 0 && pbi.Ppid > 1, "pbi ppid=%lu", (unsigned long)pbi.Ppid);
         DWORD ppid = (DWORD)pbi.Ppid;
-        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, ppid);
+        if (!hp) hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
         CHECK(hp != NULL, "OpenProcess(ppid=%lu) failed (%lu)", ppid, GetLastError());
         if (hp) {
             wchar_t win_img[MAX_PATH] = { 0 };
@@ -155,6 +156,34 @@ int main(int argc, char **argv)
             CHECK(us->Buf && ulen >= slen && !wcsncmp(us->Buf, L"\\Device\\HarddiskVolume", 22) &&
                   !_wcsicmp(us->Buf + ulen - slen, suffix),
                   "ProcessImageFileName=%ls", us->Buf ? us->Buf : L"(null)");
+            /* C1 regression: verify parent's PEB->Ldr first InLoadOrderModuleList entry has live,
+             * updated FullDllName/BaseDllName (steam.exe) on same-arch launches. */
+            struct { ULONG_PTR ExitStatus; void *Peb; ULONG_PTR Aff; LONG Prio; ULONG_PTR Pid; ULONG_PTR Ppid; } ppbi = { 0 };
+            if (pNtQIP(hp, 0, &ppbi, sizeof ppbi, &rlen) == 0 && ppbi.Peb) {
+                void *ldr_ptr = NULL;
+                SIZE_T got = 0;
+                const SIZE_T peb_ldr_off = sizeof(void *) == 8 ? 0x18 : 0x0C;
+                const SIZE_T ldr_list_off = sizeof(void *) == 8 ? 0x10 : 0x0C;
+                const SIZE_T full_off = sizeof(void *) == 8 ? 0x48 : 0x24;
+                const SIZE_T base_off = sizeof(void *) == 8 ? 0x58 : 0x2C;
+                if (ReadProcessMemory(hp, (BYTE *)ppbi.Peb + peb_ldr_off, &ldr_ptr, sizeof ldr_ptr, &got) && ldr_ptr) {
+                    void *first = NULL;
+                    if (ReadProcessMemory(hp, (BYTE *)ldr_ptr + ldr_list_off, &first, sizeof first, &got) && first) {
+                        struct { USHORT Len, Max; void *Buf; } fn = { 0 }, bn = { 0 };
+                        wchar_t fbuf[MAX_PATH] = { 0 }, bbuf[MAX_PATH] = { 0 };
+                        CHECK(ReadProcessMemory(hp, (BYTE *)first + full_off, &fn, sizeof fn, &got) && fn.Buf && fn.Len > 0 && fn.Len < sizeof fbuf, "read FullDllName");
+                        CHECK(ReadProcessMemory(hp, (BYTE *)first + base_off, &bn, sizeof bn, &got) && bn.Buf && bn.Len > 0 && bn.Len < sizeof bbuf, "read BaseDllName");
+                        if (fn.Buf && fn.Len < sizeof fbuf) {
+                            CHECK(ReadProcessMemory(hp, fn.Buf, fbuf, fn.Len, &got) && !_wcsicmp(fbuf, L"C:\\Program Files (x86)\\Steam\\steam.exe"),
+                                  "PEB->Ldr FullDllName=%ls", fbuf);
+                        }
+                        if (bn.Buf && bn.Len < sizeof bbuf) {
+                            CHECK(ReadProcessMemory(hp, bn.Buf, bbuf, bn.Len, &got) && !_wcsicmp(bbuf, L"steam.exe"),
+                                  "PEB->Ldr BaseDllName=%ls", bbuf);
+                        }
+                    }
+                }
+            }
             CloseHandle(hp);
         }
         LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);

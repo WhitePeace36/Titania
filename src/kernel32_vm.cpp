@@ -1,7 +1,15 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "module_lookup.h"
+#include <sys/prctl.h>
 #include <sys/uio.h>
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 
 /* ------------------------------------------------------------------ virtual memory */
 
@@ -41,15 +49,34 @@ void tt_vm_hide_range(const void *base, size_t size)
     hidden_ranges[idx].lo = lo;
     __atomic_store_n(&hidden_ranges[idx].hi, hi, __ATOMIC_RELEASE);
 }
-static bool is_hidden_runtime_addr(uintptr_t a)
+static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
+{
+    int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
+    if (n > 512) n = 512;
+    uintptr_t best = 0;
+    for (int i = 0; i < n; i++) {
+        uintptr_t hi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
+        if (hi && a >= hidden_ranges[i].lo && a < hi && hi > best) best = hi;
+    }
+    if (!best) return false;
+    *hi_out = best;
+    return true;
+}
+static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
     int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
     if (n > 512) n = 512;
     for (int i = 0; i < n; i++) {
-        uintptr_t hi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
-        if (hi && a >= hidden_ranges[i].lo && a < hi) return true;
+        uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
+        if (!hhi) continue;
+        uintptr_t hlo = hidden_ranges[i].lo;
+        if (hhi <= *lo || hlo >= *hi) continue;
+        if (hhi <= page) {
+            if (hhi > *lo) *lo = hhi;
+        } else if (hlo > page) {
+            if (hlo < *hi) *hi = hlo;
+        }
     }
-    return false;
 }
 int tt_vm_gen_fd(void)
 {
@@ -78,6 +105,8 @@ static bool region_pool_grow_locked(void)
     constexpr size_t slab_bytes = 65536;
     void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
+    /* Name the anon VMA on Linux 5.17+ so it never merges with unnamed thread stacks or glibc arenas. */
+    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, slab_bytes, (unsigned long)"titania-vmpool");
     tt_vm_hide_range(p, slab_bytes);
     region_node *arr = (region_node *)p;
     int count = (int)(slab_bytes / sizeof(region_node));
@@ -1103,6 +1132,20 @@ bool tt_valid_protect_prot(DWORD p)
     DWORD acc = p & 0xFF;
     return tt_valid_alloc_prot(acc == 0x08 ? (p & ~0xFFu) | 0x04 : acc == 0x80 ? (p & ~0xFFu) | 0x40 : p);
 }
+/* Whether new_prot exceeds or conflicts with a MEM_MAPPED view's maximum protection (alloc_prot).
+ * Separates copy-on-write (PAGE_WRITECOPY/PAGE_EXECUTE_WRITECOPY) from shared read-write
+ * (PAGE_READWRITE/PAGE_EXECUTE_READWRITE), matching Windows STATUS_SECTION_PROTECTION semantics. */
+static bool mapped_prot_exceeds(DWORD alloc_prot, DWORD new_prot)
+{
+    DWORD ap = alloc_prot & 0xFF, np = new_prot & 0xFF;
+    if (win_to_prot(np) & ~win_to_prot(ap)) return true;
+    bool alloc_cow = (ap == 0x08 || ap == 0x80);
+    bool req_cow   = (np == 0x08 || np == 0x80);
+    bool req_rw    = (np == 0x04 || np == 0x40);
+    if (alloc_cow && req_rw) return true;
+    if (!alloc_cow && req_cow) return true;
+    return false;
+}
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
@@ -1132,7 +1175,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
          * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
          * read-only view writable. */
-        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && (win_to_prot(prot & 0xFF) & ~win_to_prot(n->r.alloc_prot & 0xFF))) {
+        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
         int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
@@ -1335,6 +1378,7 @@ static int maps_dev_kind(int fd, uintptr_t lo, uint64_t ino, uint64_t dev)
     if (ioctl(fd, TT_PROCMAP_QUERY, &q) == 0) {
         if (q.inode != ino || ((uint64_t)q.dev_major << 32 | q.dev_minor) != dev) return 1;   /* remapped meanwhile: decide next time */
         if (q.vma_name_size >= 7 && !strncmp(name, "/memfd:", 7)) { kind = 2; cache = false; }
+        else if (q.vma_name_size >= 9 && !strncmp(name, "/dev/zero", 9)) { kind = 0; cache = false; }
         else if (q.vma_name_size >= 5 && !strncmp(name, "/dev/", 5)) kind = 0;
         else if (q.vma_name_size >= 5 && !strncmp(name, "/SYSV", 5)) { kind = 0; cache = false; }
         else if (q.vma_name_size && name[0] == '/') kind = 1;
@@ -1499,7 +1543,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         mem_lock_leave();
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE */
     }
-    if (n->r.type == 0x40000 /* MEM_MAPPED */ && (win_to_prot(prot & 0xFF) & ~win_to_prot(n->r.alloc_prot & 0xFF))) {
+    if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
         mem_lock_leave();
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
@@ -1627,6 +1671,11 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         mbi->State = MEM_FREE; mbi->Protect = 0x01; mbi->Type = 0; mbi->AllocationProtect = 0;
         found = true;
     };
+    uintptr_t scan = page, hhi = 0;
+    while (hidden_range_at(scan, &hhi)) {
+        if (hhi >= limit || hhi <= scan) { fclose(f); hole(limit); return found; }
+        scan = hhi;
+    }
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo_, hi_, off_, ino = 0; unsigned ma, mi; int path_at = 0;
         if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &lo_, &hi_, perms, &off_, &ma, &mi, &ino, &path_at) < 7) continue;
@@ -1645,19 +1694,27 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         ser_hi = hi; if (file && perms[2] == 'x') ser_exec = true;
         if (found) continue;
         if (lo >= limit) { hole(limit); break; }
-        bool hidden = is_vdso ||
-                      (is_memfd && !is_kuser_ro(lo, hi)) ||
-                      (file && ser_elf) ||
-                      is_hidden_runtime_addr(lo);
-        if (hidden) continue;
-        if (page < lo) { hole(lo); break; }
-        if (page < hi) {
-            int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
-            if (hi > limit) hi = limit;
-            host_private(a, lo, hi, prot_to_win(p), mbi);
-            found = true; in_series = file;
-            if (!file) break;
+        bool whole_hidden = is_vdso ||
+                            (is_memfd && !is_kuser_ro(lo, hi)) ||
+                            (file && ser_elf);
+        if (whole_hidden || hi <= scan) continue;
+        uintptr_t vis_lo = lo > scan ? lo : scan;
+        while (vis_lo < hi && hidden_range_at(vis_lo, &hhi)) {
+            if (hhi >= limit || hhi <= vis_lo) { vis_lo = hi; break; }
+            vis_lo = hhi;
         }
+        if (vis_lo >= hi) {
+            if (hi > scan) scan = hi;
+            continue;
+        }
+        if (vis_lo > page) { hole(vis_lo); break; }
+        /* vis_lo == page: page lies in the visible portion of [lo, hi); clip any merged hidden ranges */
+        int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
+        if (hi > limit) hi = limit;
+        hidden_clip_vma(page, &lo, &hi);
+        host_private(a, lo, hi, prot_to_win(p), mbi);
+        found = true; in_series = file;
+        if (!file) break;
     }
     fclose(f);
     if (in_series) {
@@ -1693,6 +1750,12 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
     uintptr_t scan = page;
     uint64_t elf_ino = 0, elf_dev = 0;
     for (;;) {
+        uintptr_t hhi = 0;
+        if (hidden_range_at(scan, &hhi)) {
+            if (hhi >= limit || hhi <= scan) return free_range(limit);
+            scan = hhi;
+            continue;
+        }
         tt_host_vma_info v;
         int r = tt_host_vma(scan, true, &v);
         if (r < 0) return query_maps_parse(a, mbi, stop_at);
@@ -1700,9 +1763,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             if (!r && scan == page && !in_space) return false;
             return free_range(limit);
         }
-        bool hidden = v.vdso ||
-                      (v.memfd && !is_kuser_ro(v.lo, v.hi)) ||
-                      is_hidden_runtime_addr(v.lo);
+        bool hidden = v.vdso || (v.memfd && !is_kuser_ro(v.lo, v.hi));
         uintptr_t slo = v.lo;
         bool exec = (v.prot & PROT_EXEC) != 0;
         bool slo_read = (v.prot & PROT_READ) != 0;
@@ -1735,9 +1796,18 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             scan = v.hi;
             continue;
         }
-        if (page < v.lo) return free_range(v.lo);
-        uintptr_t hi = v.hi > limit ? limit : v.hi;
-        host_private(a, v.lo, hi, prot_to_win(v.prot), mbi);
+        if (scan < v.lo) {
+            if (hidden_range_at(v.lo, &hhi)) {
+                if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+                scan = hhi;
+                continue;
+            }
+            return free_range(v.lo);
+        }
+        if (page < scan) return free_range(scan);
+        uintptr_t lo = v.lo, hi = v.hi > limit ? limit : v.hi;
+        hidden_clip_vma(page, &lo, &hi);
+        host_private(a, lo, hi, prot_to_win(v.prot), mbi);
         if (v.file) {
             if (is_pe && exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)slo; mbi->AllocationProtect = 0x80; }
             else { mbi->Type = MEM_MAPPED; mbi->AllocationBase = (void *)slo; }
