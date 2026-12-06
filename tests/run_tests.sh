@@ -1774,6 +1774,7 @@ run "p3_crt_456 (CRT stub burn: matherr, _set_error_mode, isleadbyte, tls exe at
 run "sibling_com_ipa_457 (COM IPA devirt H1-H4/M1, UserMarshal wire/bounds/VT_BYREF/NDR64 H5-H9/M2-M5/L2, WASAPI CoTaskMemAlloc H10-H11)" "SIBLING_COM_IPA_457 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania sibling_com_ipa_457.exe
 run "p4_win32u_458 (rasapi32 RasHangUp active table + win32u 100% REAL-Wine closure: NtGdi*, NtGdiDdDDI*, NtUser*, bad-pointer/handle safety)" "P4_WIN32U_458 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p4_win32u_458.exe
 run "p4_db_459 (winsqlite3 294 + odbc32 118 + odbccp32 52 + odbccu32 36: SQLite CRUD/callbacks/collation/destructor/printf/open16/backup/blob + ODBC handles/attrs/diags/registry DSNs/drivers/installer)" "P4_DB_459 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p4_db_459.exe
+run "p3_legacy_crt_461 (crtdll *_dll/__GetMainArgs/_str*, msvcrtd debug heap/checkpoints/hooks/reporting, msvcr70/71 security/RTC/aligned/C++/swprintf/i386 fdiv/chkesp)" "P3_LEGACY_CRT_461 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_legacy_crt_461.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

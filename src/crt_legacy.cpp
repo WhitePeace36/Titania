@@ -1,0 +1,1208 @@
+/*
+ * Legacy Windows C runtimes: crtdll.dll, msvcrtd.dll, msvcr70.dll, msvcr71.dll
+ * and shared legacy msvcrt helpers (__p__amblksiz, _longjmpex, _getsystime/_setsystime,
+ * _heapused, _ismbb*, _mbsncoll/_mbsnicoll, __p__fileinfo, i386 _chkesp & Pentium FDIV helpers).
+ *
+ * All debug-CRT heap functions (_malloc_dbg, _calloc_dbg, _realloc_dbg, _expand_dbg,
+ * _free_dbg, _msize_dbg, _strdup_dbg, _wcsdup_dbg, debug operator new) allocate from
+ * Titania's process heap (tt_heap_*) with a side-table for debug metadata so blocks
+ * remain 100% interoperable with regular malloc/free/_msize/_expand.
+ */
+#include "msvcrt_internal.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unordered_map>
+
+extern "C" unsigned char tt_crt_mbctype[257];
+
+namespace {
+
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+template <class F> F msvcrt_fn(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
+
+/* ------------------------------------------------------------------ shared legacy globals & helpers */
+
+unsigned int crt_amblksiz = 16;   /* Windows/Wine default heap allocation granularity */
+int crt_fileinfo = 0;
+
+/* _ismbb* byte classes: _mbctype bits (src/msvcrt_mbcs.cpp) + _pctype bits (src/msvcrt_str.cpp) */
+constexpr unsigned char MB_MS = 0x01;   /* half-width katakana (CP932 0xA6..0xDF) */
+constexpr unsigned char MB_MP = 0x02;   /* half-width kana punctuation (CP932 0xA1..0xA5) */
+constexpr WORD CT_UPPER = 0x0001;
+constexpr WORD CT_LOWER = 0x0002;
+constexpr WORD CT_DIGIT = 0x0004;
+constexpr WORD CT_PUNCT = 0x0010;
+constexpr WORD CT_BLANK = 0x0040;
+
+inline unsigned char mb_flags(unsigned int c) { return c <= 0xFFu ? tt_crt_mbctype[c + 1] : 0; }
+inline WORD ct_flags(unsigned int c) { return c <= 0xFFu ? ctype_ptr[c] : 0; }
+
+struct ms_math_exception {
+    int type;
+    char *name;
+    double arg1, arg2, retval;
+};
+static_assert(offsetof(ms_math_exception, arg1) == (TT_64 ? 16 : 8));
+
+struct win_systemtime {
+    WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+};
+
+struct win_phe_legacy {
+    void *lpData;
+    DWORD cbData;
+    BYTE cbOverhead;
+    BYTE iRegionIndex;
+    WORD wFlags;
+    union {
+        struct { HANDLE hMem; DWORD dwReserved[3]; } Block;
+        struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region;
+    };
+};
+
+int day_of_year(int year, int month1, int day1)
+{
+    static const int mdays[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+    if (month1 < 1 || month1 > 12) return 0;
+    int yday = mdays[month1 - 1] + (day1 - 1);
+    if (month1 > 2 && is_leap(year)) yday++;
+    return yday;
+}
+
+/* ------------------------------------------------------------------ crtdll-specific data */
+
+unsigned int crtdll_basemajor = TT_WIN_BUILD >> 8;
+unsigned int crtdll_baseminor = TT_WIN_BUILD & 0xffu;
+unsigned int crtdll_baseversion = TT_WIN_BUILD;
+unsigned int crtdll_cpumode = 1;
+unsigned int crtdll_osmode = 1;
+
+/* Fallback statics for TT_EXPORTS("crtdll") table entries; runtime lookups route through
+ * tt_crtdll_data_lookup() to msvcrt's exact live globals so mutations stay in sync. */
+double crtdll_huge_fallback = HUGE_VAL;
+int crtdll_argc_fallback = 0;
+char **crtdll_argv_fallback = nullptr;
+int crtdll_mb_cur_max_fallback = 1;
+char *crtdll_acmdln_fallback = nullptr;
+void *crtdll_aexit_rtn_fallback = nullptr;
+int crtdll_commode_fallback = 0;
+char **crtdll_environ_fallback = nullptr;
+int crtdll_fmode_fallback = 0;
+unsigned int crtdll_winmajor_fallback = TT_WIN_MAJOR;
+unsigned int crtdll_winminor_fallback = TT_WIN_MINOR;
+unsigned int crtdll_winver_fallback = (TT_WIN_MAJOR << 8) | TT_WIN_MINOR;
+unsigned int crtdll_osver_fallback = TT_WIN_BUILD;
+char *crtdll_pgmptr_fallback = nullptr;
+int crtdll_sys_nerr_fallback = 43;
+
+/* ------------------------------------------------------------------ msvcrtd debug CRT state */
+
+constexpr int DBG_FREE_BLOCK   = 0;
+constexpr int DBG_NORMAL_BLOCK = 1;
+constexpr int DBG_CRT_BLOCK    = 2;
+constexpr int DBG_IGNORE_BLOCK = 3;
+constexpr int DBG_CLIENT_BLOCK = 4;
+constexpr int DBG_MAX_BLOCKS   = 5;
+
+constexpr int DBG_HOOK_ALLOC   = 1;
+constexpr int DBG_HOOK_REALLOC = 2;
+constexpr int DBG_HOOK_FREE    = 3;
+
+constexpr int DBG_FLAG_ALLOC_MEM_DF = 0x01;
+constexpr int DBG_FLAG_REPORT       = -1;
+
+constexpr int DBG_REPORT_WARN   = 0;
+constexpr int DBG_REPORT_ERROR  = 1;
+constexpr int DBG_REPORT_ASSERT = 2;
+constexpr int DBG_REPORT_ERRCNT = 3;
+
+constexpr int DBG_MODE_FILE   = 0x01;
+constexpr int DBG_MODE_DEBUG  = 0x02;
+constexpr int DBG_MODE_WNDW   = 0x04;
+constexpr int DBG_MODE_REPORT = -1;
+
+/* Standard Windows _CRTDBG_FILE_* sentinel handles */
+constexpr intptr_t DBG_INVALID_HFILE = -1;
+constexpr intptr_t DBG_HFILE_ERROR   = -2;
+constexpr intptr_t DBG_FILE_STDERR   = -4;
+constexpr intptr_t DBG_FILE_STDOUT   = -5;
+constexpr intptr_t DBG_REPORT_FILE   = -6;
+
+typedef int  (CDECL *crt_alloc_hook_t)(int allocType, void *userData, size_t size, int blockType,
+                                       LONG requestNumber, const unsigned char *filename, int lineNumber);
+typedef void (CDECL *crt_dump_client_t)(void *userPortion, size_t blockSize);
+typedef int  (CDECL *crt_report_hook_t)(int reportType, char *message, int *returnValue);
+
+struct crt_mem_state {
+    void *pBlockHeader;
+    size_t lCounts[DBG_MAX_BLOCKS];
+    size_t lSizes[DBG_MAX_BLOCKS];
+    size_t lHighWaterCount;
+    size_t lTotalCount;
+};
+
+struct dbg_block_rec {
+    size_t size;
+    int block_type;
+    LONG request_num;
+    const char *filename;
+    int line_number;
+};
+
+int crt_assert_busy = -1;
+LONG crt_break_alloc = -1;
+int crt_dbg_flag = DBG_FLAG_ALLOC_MEM_DF;
+
+pthread_mutex_t dbg_heap_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<void *, dbg_block_rec> dbg_blocks;
+LONG dbg_next_request = 1;
+size_t dbg_live_bytes = 0;
+size_t dbg_high_water = 0;
+size_t dbg_total_bytes = 0;
+
+crt_alloc_hook_t dbg_alloc_hook = nullptr;
+crt_dump_client_t dbg_dump_client = nullptr;
+crt_report_hook_t dbg_report_hook = nullptr;
+
+pthread_mutex_t dbg_report_lock = PTHREAD_MUTEX_INITIALIZER;
+int dbg_report_mode[DBG_REPORT_ERRCNT] = { DBG_MODE_DEBUG, DBG_MODE_DEBUG, DBG_MODE_DEBUG };
+void *dbg_report_file[DBG_REPORT_ERRCNT] = {
+    (void *)DBG_INVALID_HFILE, (void *)DBG_INVALID_HFILE, (void *)DBG_INVALID_HFILE
+};
+
+inline int dbg_block_bucket(int block_type)
+{
+    int base = block_type & 0xFFFF;
+    return (base >= 0 && base < DBG_MAX_BLOCKS) ? base : DBG_NORMAL_BLOCK;
+}
+
+void dbg_trigger_break(void)
+{
+    auto db = k32<void (WINAPI *)(void)>("DebugBreak");
+    if (db) db();
+}
+
+void dbg_report_output(int report_type, const char *msg)
+{
+    if (!msg) return;
+    int mode = DBG_MODE_DEBUG;
+    void *rfile = (void *)DBG_INVALID_HFILE;
+    if (report_type >= 0 && report_type < DBG_REPORT_ERRCNT) {
+        pthread_mutex_lock(&dbg_report_lock);
+        mode = dbg_report_mode[report_type];
+        rfile = dbg_report_file[report_type];
+        pthread_mutex_unlock(&dbg_report_lock);
+    }
+    if (mode & DBG_MODE_DEBUG) {
+        auto ods = k32<void (WINAPI *)(const char *)>("OutputDebugStringA");
+        if (ods) ods(msg);
+    }
+    if (mode & DBG_MODE_FILE) {
+        size_t len = strlen(msg);
+        intptr_t hf = (intptr_t)rfile;
+        if (hf == DBG_FILE_STDOUT) {
+            (void)write(STDOUT_FILENO, msg, len);
+        } else if (hf == DBG_FILE_STDERR || hf == DBG_INVALID_HFILE || hf == 0) {
+            (void)write(STDERR_FILENO, msg, len);
+        } else {
+            auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
+            DWORD written = 0;
+            if (wf) wf((HANDLE)rfile, msg, (DWORD)len, &written, nullptr);
+        }
+    }
+    if (mode & DBG_MODE_WNDW) tt_log("msvcrtd report(%d): %s", report_type, msg);
+}
+
+void dbg_report_emit(int report_type, const char *msg)
+{
+    if (!msg) return;
+    crt_report_hook_t hook = __atomic_load_n(&dbg_report_hook, __ATOMIC_ACQUIRE);
+    if (hook) {
+        int retval = 0;
+        if (hook(report_type, (char *)msg, &retval)) return;
+    }
+    dbg_report_output(report_type, msg);
+}
+
+/* Remove entries that were freed directly through regular free()/HeapFree() rather than _free_dbg(). */
+void dbg_prune_freed_locked(void)
+{
+    for (auto it = dbg_blocks.begin(); it != dbg_blocks.end(); ) {
+        if (tt_heap_size(it->first) == (size_t)-1) {
+            if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+            else dbg_live_bytes = 0;
+            it = dbg_blocks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void dbg_record_alloc(void *p, size_t size, int block_type, LONG req, const char *filename, int linenumber)
+{
+    if (!p) return;
+    if (!(__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF)) return;
+    if (dbg_block_bucket(block_type) == DBG_IGNORE_BLOCK) return;
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto prev = dbg_blocks.find(p);
+    if (prev != dbg_blocks.end()) {
+        if (dbg_live_bytes >= prev->second.size) dbg_live_bytes -= prev->second.size;
+        else dbg_live_bytes = 0;
+    }
+    dbg_blocks[p] = { size, block_type, req, filename, linenumber };
+    dbg_live_bytes += size;
+    dbg_total_bytes += size;
+    if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
+    pthread_mutex_unlock(&dbg_heap_lock);
+}
+
+void dbg_record_remove(void *p)
+{
+    if (!p) return;
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto it = dbg_blocks.find(p);
+    if (it != dbg_blocks.end()) {
+        if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+        else dbg_live_bytes = 0;
+        dbg_blocks.erase(it);
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+}
+
+void *dbg_malloc_impl(size_t size, int block_type, const char *filename, int linenumber)
+{
+    LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    if (brk != -1 && req == brk) dbg_trigger_break();
+
+    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+    if (hook && !hook(DBG_HOOK_ALLOC, nullptr, size, block_type, req, (const unsigned char *)filename, linenumber))
+        return nullptr;
+
+    void *p = tt_heap_alloc(size ? size : 1, false);
+    if (!p) { errno = ENOMEM; return nullptr; }
+    dbg_record_alloc(p, size, block_type, req, filename, linenumber);
+    return p;
+}
+
+void *dbg_calloc_impl(size_t num, size_t size, int block_type, const char *filename, int linenumber)
+{
+    size_t total;
+    if (__builtin_mul_overflow(num, size, &total)) { errno = ENOMEM; return nullptr; }
+    LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    if (brk != -1 && req == brk) dbg_trigger_break();
+
+    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+    if (hook && !hook(DBG_HOOK_ALLOC, nullptr, total, block_type, req, (const unsigned char *)filename, linenumber))
+        return nullptr;
+
+    void *p = tt_heap_alloc(total ? total : 1, true);
+    if (!p) { errno = ENOMEM; return nullptr; }
+    dbg_record_alloc(p, total, block_type, req, filename, linenumber);
+    return p;
+}
+
+void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const char *filename, int linenumber)
+{
+    if (!user_data) return dbg_malloc_impl(new_size, block_type, filename, linenumber);
+    if (new_size == 0) {
+        crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+        if (hook && !hook(DBG_HOOK_FREE, user_data, 0, block_type, 0, (const unsigned char *)filename, linenumber))
+            return nullptr;
+        dbg_record_remove(user_data);
+        tt_heap_free(user_data);
+        return nullptr;
+    }
+    LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    if (brk != -1 && req == brk) dbg_trigger_break();
+
+    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+    if (hook && !hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
+        return nullptr;
+
+    void *q = tt_heap_realloc(user_data, new_size, false);
+    if (!q) { errno = ENOMEM; return nullptr; }
+    dbg_record_remove(user_data);
+    dbg_record_alloc(q, new_size, block_type, req, filename, linenumber);
+    return q;
+}
+
+void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const char *filename, int linenumber)
+{
+    if (!user_data) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    size_t cur = tt_heap_size(user_data);
+    if (cur == (size_t)-1 || new_size > cur) return nullptr;
+    LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
+    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+    if (hook && !hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
+        return nullptr;
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto it = dbg_blocks.find(user_data);
+    if (it != dbg_blocks.end()) {
+        if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+        else dbg_live_bytes = 0;
+        it->second.size = new_size;
+        it->second.block_type = block_type;
+        it->second.request_num = req;
+        it->second.filename = filename;
+        it->second.line_number = linenumber;
+        dbg_live_bytes += new_size;
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+    return user_data;
+}
+
+void dbg_free_impl(void *user_data, int block_type)
+{
+    if (!user_data) return;
+    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+    if (hook && !hook(DBG_HOOK_FREE, user_data, 0, block_type, 0, nullptr, 0)) return;
+    dbg_record_remove(user_data);
+    tt_heap_free(user_data);
+}
+
+size_t dbg_msize_impl(void *user_data, int block_type)
+{
+    (void)block_type;
+    if (!user_data) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto it = dbg_blocks.find(user_data);
+    if (it != dbg_blocks.end()) {
+        size_t sz = it->second.size;
+        pthread_mutex_unlock(&dbg_heap_lock);
+        return sz;
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+    return tt_heap_size(user_data);
+}
+
+/* ------------------------------------------------------------------ msvcr70/71 security & RTC state */
+
+typedef void (CDECL *sec_err_handler_t)(int code, void *data);
+sec_err_handler_t crt_sec_err_handler = nullptr;
+int crt_rtc_init_count = 0;
+
+} // namespace
+
+/* ------------------------------------------------------------------ crtdll live data routing */
+
+extern "C" void *tt_crtdll_data_lookup(const char *func)
+{
+    if (!func) return nullptr;
+    /* Only intercept the msvcrt-shared *_dll globals; crtdll-only globals live in TT_EXPORTS("crtdll"). */
+    size_t len = strlen(func);
+    if (len < 5 || strcmp(func + len - 4, "_dll") != 0) return nullptr;
+
+    /* For startup-initialized globals (argc/argv/acmdln/environ/pgmptr), call msvcrt's __p__* accessor
+     * once the main module is loaded so GetProcAddress sees initialized values even in UCRT/manual hosts. */
+    if (!strcmp(func, "__argc_dll")) {
+        if (tt_main_module) { auto f = msvcrt_fn<int *(CDECL *)(void)>("__p___argc"); if (f) return f(); }
+        return tt_builtin_lookup("msvcrt", "__argc");
+    }
+    if (!strcmp(func, "__argv_dll")) {
+        if (tt_main_module) { auto f = msvcrt_fn<char ***(CDECL *)(void)>("__p___argv"); if (f) return f(); }
+        return tt_builtin_lookup("msvcrt", "__argv");
+    }
+    if (!strcmp(func, "_acmdln_dll")) {
+        if (tt_main_module) { auto f = msvcrt_fn<char **(CDECL *)(void)>("__p__acmdln"); if (f) return f(); }
+        return tt_builtin_lookup("msvcrt", "_acmdln");
+    }
+    if (!strcmp(func, "_environ_dll")) {
+        if (tt_main_module) { auto f = msvcrt_fn<char ***(CDECL *)(void)>("__p__environ"); if (f) return f(); }
+        return tt_builtin_lookup("msvcrt", "_environ");
+    }
+    if (!strcmp(func, "_pgmptr_dll")) {
+        if (tt_main_module) { auto f = msvcrt_fn<char **(CDECL *)(void)>("__p__pgmptr"); if (f) return f(); }
+        return tt_builtin_lookup("msvcrt", "_pgmptr");
+    }
+    if (!strcmp(func, "_HUGE_dll"))         return tt_builtin_lookup("msvcrt", "_HUGE");
+    if (!strcmp(func, "__mb_cur_max_dll"))  return tt_builtin_lookup("msvcrt", "__mb_cur_max");
+    if (!strcmp(func, "_aexit_rtn_dll"))    return tt_builtin_lookup("msvcrt", "_aexit_rtn");
+    if (!strcmp(func, "_baseversion_dll"))  return tt_builtin_lookup("msvcrt", "_osver");
+    if (!strcmp(func, "_commode_dll"))      return tt_builtin_lookup("msvcrt", "_commode");
+    if (!strcmp(func, "_fmode_dll"))        return tt_builtin_lookup("msvcrt", "_fmode");
+    if (!strcmp(func, "_osmajor_dll"))      return tt_builtin_lookup("msvcrt", "_winmajor");
+    if (!strcmp(func, "_osminor_dll"))      return tt_builtin_lookup("msvcrt", "_winminor");
+    if (!strcmp(func, "_osver_dll"))        return tt_builtin_lookup("msvcrt", "_osver");
+    if (!strcmp(func, "_osversion_dll"))    return tt_builtin_lookup("msvcrt", "_winver");
+    if (!strcmp(func, "_sys_nerr_dll"))     return tt_builtin_lookup("msvcrt", "_sys_nerr");
+    if (!strcmp(func, "_winmajor_dll"))     return tt_builtin_lookup("msvcrt", "_winmajor");
+    if (!strcmp(func, "_winminor_dll"))     return tt_builtin_lookup("msvcrt", "_winminor");
+    if (!strcmp(func, "_winver_dll"))       return tt_builtin_lookup("msvcrt", "_winver");
+    return nullptr;
+}
+
+/* ------------------------------------------------------------------ crtdll functions */
+
+static CDECL void tt___GetMainArgs(int *argc, char ***argv, char ***envp, int expand_wildcards)
+{
+    int dummy_argc = 0;
+    char **dummy_argv = nullptr, **dummy_env = nullptr;
+    int si = 0;
+    auto fn = msvcrt_fn<int (CDECL *)(int *, char ***, char ***, int, void *)>("__getmainargs");
+    if (fn) fn(argc ? argc : &dummy_argc, argv ? argv : &dummy_argv, envp ? envp : &dummy_env, expand_wildcards, &si);
+}
+
+static CDECL int tt__matherr(ms_math_exception *e)
+{
+    /* Default crtdll _matherr reports unhandled (0) so the caller sets errno per e->type. */
+    if (!e || e->type < 1 || e->type > 6) return 0;
+    return 0;
+}
+
+static CDECL char *tt__strdec(const char *str1, const char *str2)
+{
+    if (!str2 || (str1 && str2 <= str1)) return nullptr;
+    return (char *)(str2 - 1);
+}
+
+static CDECL char *tt__strinc(const char *str)
+{
+    return str ? (char *)(str + 1) : nullptr;
+}
+
+static CDECL size_t tt__strncnt(const char *str, size_t maxlen)
+{
+    if (!str) return 0;
+    size_t n = 0;
+    while (n < maxlen && str[n]) n++;
+    return n;
+}
+
+static CDECL unsigned int tt__strnextc(const char *str)
+{
+    return str ? (unsigned int)(unsigned char)str[0] : 0;
+}
+
+static CDECL char *tt__strninc(const char *str, size_t count)
+{
+    return str ? (char *)(str + count) : nullptr;
+}
+
+static CDECL char *tt__strspnp(const char *str1, const char *str2)
+{
+    if (!str1) return nullptr;
+    if (!str2) return *str1 ? (char *)str1 : nullptr;
+    str1 += strspn(str1, str2);
+    return *str1 ? (char *)str1 : nullptr;
+}
+
+/* ------------------------------------------------------------------ shared legacy msvcrt exports */
+
+static CDECL unsigned int *tt___p__amblksiz(void) { return &crt_amblksiz; }
+static CDECL int *tt___p__fileinfo(void) { return &crt_fileinfo; }
+
+static CDECL void __attribute__((noreturn)) tt__longjmpex(void *buf, int val)
+{
+    auto lj = msvcrt_fn<void (CDECL *)(void *, int)>("longjmp");
+    lj(buf, val);
+    __builtin_unreachable();
+}
+
+static CDECL unsigned int tt__getsystime(ms_tm *t)
+{
+    if (!t) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; }
+    win_systemtime st = {};
+    auto glt = k32<void (WINAPI *)(win_systemtime *)>("GetLocalTime");
+    if (glt) glt(&st);
+    t->tm_sec   = st.wSecond;
+    t->tm_min   = st.wMinute;
+    t->tm_hour  = st.wHour;
+    t->tm_mday  = st.wDay;
+    t->tm_mon   = (int)st.wMonth - 1;
+    t->tm_year  = (int)st.wYear - 1900;
+    t->tm_wday  = st.wDayOfWeek;
+    t->tm_yday  = day_of_year(st.wYear, st.wMonth, st.wDay);
+    t->tm_isdst = -1;
+    return st.wMilliseconds;
+}
+
+static CDECL unsigned int tt__setsystime(ms_tm *t, unsigned int ms)
+{
+    if (!t) { tt_crt_invalid_parameter(); errno = EINVAL; return 87 /* ERROR_INVALID_PARAMETER */; }
+    win_systemtime st = {};
+    st.wYear         = (WORD)(t->tm_year + 1900);
+    st.wMonth        = (WORD)(t->tm_mon + 1);
+    st.wDayOfWeek    = (WORD)t->tm_wday;
+    st.wDay          = (WORD)t->tm_mday;
+    st.wHour         = (WORD)t->tm_hour;
+    st.wMinute       = (WORD)t->tm_min;
+    st.wSecond       = (WORD)t->tm_sec;
+    st.wMilliseconds = (WORD)ms;
+    auto slt = k32<BOOL (WINAPI *)(const win_systemtime *)>("SetLocalTime");
+    if (slt && slt(&st)) return 0;
+    auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    return gle ? (unsigned int)gle() : 1;
+}
+
+static CDECL size_t tt__heapused(size_t *pUsed, size_t *pCommit)
+{
+    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    auto hl = k32<BOOL (WINAPI *)(HANDLE)>("HeapLock");
+    auto hu = k32<BOOL (WINAPI *)(HANDLE)>("HeapUnlock");
+    auto hw = k32<BOOL (WINAPI *)(HANDLE, win_phe_legacy *)>("HeapWalk");
+    size_t used = 0, commit = 0;
+    if (heap && hw) {
+        bool locked = hl && hl(heap);
+        win_phe_legacy phe = {};
+        while (hw(heap, &phe)) {
+            if (phe.wFlags & 0x0001 /* PROCESS_HEAP_REGION */) {
+                commit += phe.Region.dwCommittedSize;
+            } else if (phe.wFlags & 0x0004 /* PROCESS_HEAP_ENTRY_BUSY */) {
+                used += phe.cbData;
+            }
+        }
+        if (locked && hu) hu(heap);
+    }
+    if (commit < used) commit = used;
+    if (pUsed) *pUsed = used;
+    if (pCommit) *pCommit = commit;
+    return used;
+}
+
+static CDECL int tt__ismbbkalnum(unsigned int c) { return (mb_flags(c) & MB_MS) ? 1 : 0; }
+static CDECL int tt__ismbbkpunct(unsigned int c) { return (mb_flags(c) & MB_MP) ? 1 : 0; }
+static CDECL int tt__ismbbkprint(unsigned int c) { return (mb_flags(c) & (MB_MS | MB_MP)) ? 1 : 0; }
+static CDECL int tt__ismbbalpha(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER)) || (mb_flags(c) & MB_MS)) ? 1 : 0; }
+static CDECL int tt__ismbbalnum(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_DIGIT)) || (mb_flags(c) & MB_MS)) ? 1 : 0; }
+static CDECL int tt__ismbbpunct(unsigned int c)  { return ((ct_flags(c) & CT_PUNCT) || (mb_flags(c) & MB_MP)) ? 1 : 0; }
+static CDECL int tt__ismbbgraph(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_DIGIT | CT_PUNCT)) || (mb_flags(c) & (MB_MS | MB_MP))) ? 1 : 0; }
+static CDECL int tt__ismbbprint(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_DIGIT | CT_PUNCT | CT_BLANK)) || (mb_flags(c) & (MB_MS | MB_MP))) ? 1 : 0; }
+
+#ifndef __x86_64__
+/* i386-only legacy MSVC helpers:
+ *  - _chkesp: debug stack-pointer balance verification (called right after `cmp ebp, esp`; ZF=1 means balanced).
+ *  - _adj_fdiv_* / _safe_fdiv*: Intel Pentium FDIV workaround helpers emitted by MSVC /QIfdiv. */
+extern "C" {
+void __attribute__((cdecl, used)) tt_chkesp_fail(void)
+{
+    tt_log("CRT _chkesp: stack pointer imbalance detected\n");
+    dbg_trigger_break();
+}
+
+void tt__chkesp(void);
+__asm__(".text\n"
+        ".globl tt__chkesp\n"
+        ".type tt__chkesp,@function\n"
+        "tt__chkesp:\n\t"
+        "jnz 1f\n\t"
+        "ret\n"
+        "1:\n\t"
+        "pushl %ebp\n\t"
+        "movl %esp, %ebp\n\t"
+        "pushl %eax\n\t"
+        "pushl %ecx\n\t"
+        "pushl %edx\n\t"
+        "andl $-16, %esp\n\t"
+        "call tt_chkesp_fail\n\t"
+        "leal -12(%ebp), %esp\n\t"
+        "popl %edx\n\t"
+        "popl %ecx\n\t"
+        "popl %eax\n\t"
+        "leave\n\t"
+        "ret\n"
+        ".size tt__chkesp,.-tt__chkesp\n");
+
+#define FDIV_ASM(sym, body) \
+    void sym(void); \
+    __asm__(".text\n.globl " #sym "\n.type " #sym ",@function\n" #sym ":\n\t" body "\n.size " #sym ",.-" #sym "\n");
+
+FDIV_ASM(tt__adj_fdiv_m16i,  "fidivs 4(%esp)\n\tret $4")
+FDIV_ASM(tt__adj_fdiv_m32,   "fdivs 4(%esp)\n\tret $4")
+FDIV_ASM(tt__adj_fdiv_m32i,  "fidivl 4(%esp)\n\tret $4")
+FDIV_ASM(tt__adj_fdiv_m64,   "fdivl 4(%esp)\n\tret $8")
+FDIV_ASM(tt__adj_fdivr_m16i, "fidivrs 4(%esp)\n\tret $4")
+FDIV_ASM(tt__adj_fdivr_m32,  "fdivrs 4(%esp)\n\tret $4")
+FDIV_ASM(tt__adj_fdivr_m32i, "fidivrl 4(%esp)\n\tret $4")
+FDIV_ASM(tt__adj_fdivr_m64,  "fdivrl 4(%esp)\n\tret $8")
+/* Explicit opcodes avoid GAS AT&T fdivp/fdivrp mnemonic inversion: DE F9 = fdivp st(1),st; DE F1 = fdivrp st(1),st */
+FDIV_ASM(tt__adj_fdiv_r,     ".byte 0xde, 0xf9\n\tret")
+FDIV_ASM(tt__safe_fdiv,      ".byte 0xde, 0xf9\n\tret")
+FDIV_ASM(tt__safe_fdivr,     ".byte 0xde, 0xf1\n\tret")
+FDIV_ASM(tt__adj_fpatan,     "fpatan\n\tret")
+FDIV_ASM(tt__adj_fprem,      "fprem\n\tret")
+FDIV_ASM(tt__adj_fprem1,     "fprem1\n\tret")
+FDIV_ASM(tt__adj_fptan,      "fptan\n\tret")
+FDIV_ASM(tt__safe_fprem,     "fprem\n\tret")
+FDIV_ASM(tt__safe_fprem1,    "fprem1\n\tret")
+#undef FDIV_ASM
+}
+#endif
+
+/* ------------------------------------------------------------------ msvcrtd debug CRT exports */
+
+static CDECL int *tt___p__crtAssertBusy(void) { return &crt_assert_busy; }
+static CDECL LONG *tt___p__crtBreakAlloc(void) { return &crt_break_alloc; }
+static CDECL int *tt___p__crtDbgFlag(void) { return &crt_dbg_flag; }
+
+/* Debug heap entry points: variadic trailing args match both full MSVC crtdbg.h signatures
+ * (size, blockType, filename, linenumber) and Wine's shortened msvcrtd.spec cdecl forwarders. */
+static CDECL void *tt__malloc_dbg(size_t size, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, size);
+    int block_type = va_arg(ap, int);
+    const char *filename = va_arg(ap, const char *);
+    int linenumber = va_arg(ap, int);
+    tt_va_end(ap);
+    return dbg_malloc_impl(size, block_type, filename, linenumber);
+}
+
+static CDECL void *tt__calloc_dbg(size_t num, size_t size, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, size);
+    int block_type = va_arg(ap, int);
+    const char *filename = va_arg(ap, const char *);
+    int linenumber = va_arg(ap, int);
+    tt_va_end(ap);
+    return dbg_calloc_impl(num, size, block_type, filename, linenumber);
+}
+
+static CDECL void *tt__realloc_dbg(void *user_data, size_t new_size, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, new_size);
+    int block_type = va_arg(ap, int);
+    const char *filename = va_arg(ap, const char *);
+    int linenumber = va_arg(ap, int);
+    tt_va_end(ap);
+    return dbg_realloc_impl(user_data, new_size, block_type, filename, linenumber);
+}
+
+static CDECL void *tt__expand_dbg(void *user_data, size_t new_size, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, new_size);
+    int block_type = va_arg(ap, int);
+    const char *filename = va_arg(ap, const char *);
+    int linenumber = va_arg(ap, int);
+    tt_va_end(ap);
+    return dbg_expand_impl(user_data, new_size, block_type, filename, linenumber);
+}
+
+static CDECL void tt__free_dbg(void *user_data, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, user_data);
+    int block_type = va_arg(ap, int);
+    tt_va_end(ap);
+    dbg_free_impl(user_data, block_type);
+}
+
+static CDECL size_t tt__msize_dbg(void *user_data, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, user_data);
+    int block_type = va_arg(ap, int);
+    tt_va_end(ap);
+    return dbg_msize_impl(user_data, block_type);
+}
+
+static CDECL char *tt__strdup_dbg(const char *str, int block_type, const char *filename, int linenumber)
+{
+    if (!str) return nullptr;
+    size_t len = strlen(str) + 1;
+    char *copy = (char *)dbg_malloc_impl(len, block_type, filename, linenumber);
+    if (copy) memcpy(copy, str, len);
+    return copy;
+}
+
+static CDECL WCHAR *tt__wcsdup_dbg(const WCHAR *str, int block_type, const char *filename, int linenumber)
+{
+    if (!str) return nullptr;
+    size_t len = (tt_wcslen_impl(str) + 1) * sizeof(WCHAR);
+    WCHAR *copy = (WCHAR *)dbg_malloc_impl(len, block_type, filename, linenumber);
+    if (copy) memcpy(copy, str, len);
+    return copy;
+}
+
+static CDECL void *tt_msvcrtd_operator_new_dbg(size_t size, int block_type, const char *filename, int linenumber)
+{
+    return dbg_malloc_impl(size, block_type, filename, linenumber);
+}
+
+static CDECL int tt__CrtSetDbgFlag(int new_flag)
+{
+    if (new_flag == DBG_FLAG_REPORT) return __atomic_load_n(&crt_dbg_flag, __ATOMIC_ACQUIRE);
+    return __atomic_exchange_n(&crt_dbg_flag, new_flag, __ATOMIC_ACQ_REL);
+}
+
+static CDECL LONG tt__CrtSetBreakAlloc(LONG new_break_alloc)
+{
+    return __atomic_exchange_n(&crt_break_alloc, new_break_alloc, __ATOMIC_ACQ_REL);
+}
+
+static CDECL crt_alloc_hook_t tt__CrtSetAllocHook(crt_alloc_hook_t new_hook)
+{
+    return __atomic_exchange_n(&dbg_alloc_hook, new_hook, __ATOMIC_ACQ_REL);
+}
+
+static CDECL crt_dump_client_t tt__CrtSetDumpClient(crt_dump_client_t new_dump)
+{
+    return __atomic_exchange_n(&dbg_dump_client, new_dump, __ATOMIC_ACQ_REL);
+}
+
+static CDECL crt_report_hook_t tt__CrtSetReportHook(crt_report_hook_t new_hook)
+{
+    return __atomic_exchange_n(&dbg_report_hook, new_hook, __ATOMIC_ACQ_REL);
+}
+
+static CDECL int tt__CrtSetReportMode(int report_type, int report_mode)
+{
+    if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return -1;
+    }
+    pthread_mutex_lock(&dbg_report_lock);
+    int old = dbg_report_mode[report_type];
+    if (report_mode != DBG_MODE_REPORT) {
+        if (report_mode & ~(DBG_MODE_FILE | DBG_MODE_DEBUG | DBG_MODE_WNDW)) {
+            pthread_mutex_unlock(&dbg_report_lock);
+            tt_crt_invalid_parameter();
+            errno = EINVAL;
+            return -1;
+        }
+        dbg_report_mode[report_type] = report_mode;
+    }
+    pthread_mutex_unlock(&dbg_report_lock);
+    return old;
+}
+
+static CDECL void *tt__CrtSetReportFile(int report_type, void *report_file)
+{
+    if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return (void *)DBG_HFILE_ERROR;
+    }
+    pthread_mutex_lock(&dbg_report_lock);
+    void *old = dbg_report_file[report_type];
+    if ((intptr_t)report_file != DBG_REPORT_FILE) dbg_report_file[report_type] = report_file;
+    pthread_mutex_unlock(&dbg_report_lock);
+    return old;
+}
+
+static CDECL int tt__CrtDbgReport(int report_type, const char *filename, int linenumber,
+                                  const char *module_name, const char *format, ...)
+{
+    if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return -1;
+    }
+    char body[2048];
+    body[0] = 0;
+    if (format) {
+        tt_va_list ap;
+        tt_va_start(ap, format);
+        auto vsnp = msvcrt_fn<int (CDECL *)(char *, size_t, const char *, void *)>("_vsnprintf");
+        if (vsnp) {
+            int n = vsnp(body, sizeof(body) - 1, format, (void *)ap);
+            body[(n >= 0 && (size_t)n < sizeof(body)) ? (size_t)n : (sizeof(body) - 1)] = 0;
+        }
+        tt_va_end(ap);
+    }
+    char full[2560];
+    if (filename && *filename)
+        snprintf(full, sizeof(full), "%s(%d) : %s%s%s", filename, linenumber,
+                 module_name ? module_name : "", module_name ? ": " : "", body);
+    else if (module_name && *module_name)
+        snprintf(full, sizeof(full), "%s: %s", module_name, body);
+    else
+        snprintf(full, sizeof(full), "%s", body);
+
+    crt_report_hook_t hook = __atomic_load_n(&dbg_report_hook, __ATOMIC_ACQUIRE);
+    if (hook) {
+        int retval = 0;
+        if (hook(report_type, full, &retval)) return retval;
+    }
+    dbg_report_output(report_type, full);
+    return 0;
+}
+
+static CDECL void tt__CrtDbgBreak(void)
+{
+    dbg_trigger_break();
+}
+
+static CDECL int tt__CrtCheckMemory(void)
+{
+    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    auto hv = k32<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("HeapValidate");
+    if (heap && hv && !hv(heap, 0, nullptr)) return 0;
+    pthread_mutex_lock(&dbg_heap_lock);
+    dbg_prune_freed_locked();
+    pthread_mutex_unlock(&dbg_heap_lock);
+    return 1;
+}
+
+static CDECL int tt__CrtIsValidHeapPointer(const void *user_data)
+{
+    if (!user_data) return 0;
+    return tt_heap_size((void *)user_data) != (size_t)-1 ? 1 : 0;
+}
+
+static CDECL int tt__CrtIsValidPointer(const void *p, unsigned int n_bytes, int read_write)
+{
+    if (!p) return 0;
+    if (n_bytes == 0) return 1;
+    return read_write ? (tt_mem_writable((void *)p, n_bytes) ? 1 : 0)
+                      : (tt_mem_readable(p, n_bytes) ? 1 : 0);
+}
+
+static CDECL int tt__CrtIsMemoryBlock(const void *user_data, unsigned int n_bytes,
+                                      LONG *req_num, char **filename, int *line_num)
+{
+    if (!user_data) return 0;
+    size_t hsz = tt_heap_size((void *)user_data);
+    if (hsz == (size_t)-1) {
+        dbg_record_remove((void *)user_data);
+        return 0;
+    }
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto it = dbg_blocks.find((void *)user_data);
+    if (it != dbg_blocks.end()) {
+        bool ok = (n_bytes == 0 || it->second.size == n_bytes);
+        if (ok) {
+            if (req_num) *req_num = it->second.request_num;
+            if (filename) *filename = (char *)it->second.filename;
+            if (line_num) *line_num = it->second.line_number;
+        }
+        pthread_mutex_unlock(&dbg_heap_lock);
+        return ok ? 1 : 0;
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+    if (n_bytes != 0 && hsz < n_bytes) return 0;
+    if (req_num) *req_num = 0;
+    if (filename) *filename = nullptr;
+    if (line_num) *line_num = 0;
+    return 1;
+}
+
+static CDECL void tt__CrtSetDbgBlockType(void *user_data, int block_type)
+{
+    if (!user_data) return;
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto it = dbg_blocks.find(user_data);
+    if (it != dbg_blocks.end()) it->second.block_type = block_type;
+    pthread_mutex_unlock(&dbg_heap_lock);
+}
+
+static CDECL void tt__CrtDoForAllClientObjects(void (CDECL *pfn)(void *, void *), void *context)
+{
+    if (!pfn) return;
+    std::vector<void *> clients;
+    pthread_mutex_lock(&dbg_heap_lock);
+    dbg_prune_freed_locked();
+    for (const auto &kv : dbg_blocks) {
+        if (dbg_block_bucket(kv.second.block_type) == DBG_CLIENT_BLOCK) clients.push_back(kv.first);
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+    for (void *ptr : clients) pfn(ptr, context);
+}
+
+static CDECL void tt__CrtMemCheckpoint(crt_mem_state *state)
+{
+    if (!state) return;
+    memset(state, 0, sizeof(*state));
+    pthread_mutex_lock(&dbg_heap_lock);
+    dbg_prune_freed_locked();
+    state->pBlockHeader = (void *)(uintptr_t)__atomic_load_n(&dbg_next_request, __ATOMIC_RELAXED);
+    for (const auto &kv : dbg_blocks) {
+        int b = dbg_block_bucket(kv.second.block_type);
+        state->lCounts[b]++;
+        state->lSizes[b] += kv.second.size;
+    }
+    state->lHighWaterCount = dbg_high_water;
+    state->lTotalCount = dbg_total_bytes;
+    pthread_mutex_unlock(&dbg_heap_lock);
+}
+
+static CDECL int tt__CrtMemDifference(crt_mem_state *diff, const crt_mem_state *old_state, const crt_mem_state *new_state)
+{
+    if (!diff || !old_state || !new_state) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return 0;
+    }
+    memset(diff, 0, sizeof(*diff));
+    bool changed = false;
+    for (int i = 0; i < DBG_MAX_BLOCKS; i++) {
+        diff->lCounts[i] = new_state->lCounts[i] - old_state->lCounts[i];
+        diff->lSizes[i]  = new_state->lSizes[i]  - old_state->lSizes[i];
+        if (i != DBG_IGNORE_BLOCK && i != DBG_FREE_BLOCK && (diff->lCounts[i] != 0 || diff->lSizes[i] != 0))
+            changed = true;
+    }
+    diff->lHighWaterCount = new_state->lHighWaterCount > old_state->lHighWaterCount
+                          ? new_state->lHighWaterCount : old_state->lHighWaterCount;
+    diff->lTotalCount = new_state->lTotalCount - old_state->lTotalCount;
+    diff->pBlockHeader = new_state->pBlockHeader;
+    return changed ? 1 : 0;
+}
+
+static CDECL void tt__CrtMemDumpStatistics(const crt_mem_state *state)
+{
+    if (!state) return;
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "%zu bytes in %zu Free Blocks.\n"
+             "%zu bytes in %zu Normal Blocks.\n"
+             "%zu bytes in %zu CRT Blocks.\n"
+             "%zu bytes in %zu Ignore Blocks.\n"
+             "%zu bytes in %zu Client Blocks.\n"
+             "Largest number used: %zu bytes.\n"
+             "Total allocations: %zu bytes.\n",
+             state->lSizes[DBG_FREE_BLOCK],   state->lCounts[DBG_FREE_BLOCK],
+             state->lSizes[DBG_NORMAL_BLOCK], state->lCounts[DBG_NORMAL_BLOCK],
+             state->lSizes[DBG_CRT_BLOCK],    state->lCounts[DBG_CRT_BLOCK],
+             state->lSizes[DBG_IGNORE_BLOCK], state->lCounts[DBG_IGNORE_BLOCK],
+             state->lSizes[DBG_CLIENT_BLOCK], state->lCounts[DBG_CLIENT_BLOCK],
+             state->lHighWaterCount, state->lTotalCount);
+    dbg_report_emit(DBG_REPORT_WARN, buf);
+}
+
+static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
+{
+    LONG min_req = state ? (LONG)(uintptr_t)state->pBlockHeader : 0;
+    struct dump_item { void *ptr; dbg_block_rec rec; };
+    std::vector<dump_item> items;
+    pthread_mutex_lock(&dbg_heap_lock);
+    dbg_prune_freed_locked();
+    for (const auto &kv : dbg_blocks) {
+        int b = dbg_block_bucket(kv.second.block_type);
+        if (b == DBG_CRT_BLOCK || b == DBG_IGNORE_BLOCK || b == DBG_FREE_BLOCK) continue;
+        if (kv.second.request_num >= min_req) items.push_back({ kv.first, kv.second });
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+
+    crt_dump_client_t dump_fn = __atomic_load_n(&dbg_dump_client, __ATOMIC_ACQUIRE);
+    for (const auto &it : items) {
+        char line[512];
+        if (it.rec.filename)
+            snprintf(line, sizeof(line), "%s(%d) : {%ld} block at %p, %zu bytes long.\n",
+                     it.rec.filename, it.rec.line_number, (long)it.rec.request_num, it.ptr, it.rec.size);
+        else
+            snprintf(line, sizeof(line), "{%ld} block at %p, %zu bytes long.\n",
+                     (long)it.rec.request_num, it.ptr, it.rec.size);
+        dbg_report_emit(DBG_REPORT_WARN, line);
+        if (dump_fn && dbg_block_bucket(it.rec.block_type) == DBG_CLIENT_BLOCK)
+            dump_fn(it.ptr, it.rec.size);
+    }
+}
+
+static CDECL int tt__CrtDumpMemoryLeaks(void)
+{
+    bool has_leaks = false;
+    pthread_mutex_lock(&dbg_heap_lock);
+    dbg_prune_freed_locked();
+    for (const auto &kv : dbg_blocks) {
+        int b = dbg_block_bucket(kv.second.block_type);
+        if (b == DBG_NORMAL_BLOCK || b == DBG_CLIENT_BLOCK) { has_leaks = true; break; }
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+    if (!has_leaks) return 0;
+    dbg_report_emit(DBG_REPORT_WARN, "Detected memory leaks!\nDumping objects ->\n");
+    tt__CrtMemDumpAllObjectsSince(nullptr);
+    dbg_report_emit(DBG_REPORT_WARN, "Object dump complete.\n");
+    return 1;
+}
+
+static CDECL int tt__chvalidator_l(void *loc, int c, int mask)
+{
+    (void)loc;
+    if (c == -1) return 0;
+    if (c < -1 || c > 255) return 0;
+    return (ctype_ptr[(unsigned char)c] & (WORD)mask) ? 1 : 0;
+}
+
+static CDECL int tt__chvalidator(int c, int mask)
+{
+    return tt__chvalidator_l(nullptr, c, mask);
+}
+
+/* ------------------------------------------------------------------ msvcr70 / msvcr71 exports */
+
+static CDECL void *tt__CRT_RTC_INIT(void *res0, void **res1, int res2, int res3, int res4)
+{
+    (void)res0; (void)res1; (void)res2; (void)res4;
+    if (res3) __atomic_fetch_add(&crt_rtc_init_count, 1, __ATOMIC_RELAXED);
+    return nullptr;
+}
+
+static CDECL sec_err_handler_t tt__set_security_error_handler(sec_err_handler_t handler)
+{
+    return __atomic_exchange_n(&crt_sec_err_handler, handler, __ATOMIC_ACQ_REL);
+}
+
+static CDECL void __attribute__((noreturn)) tt___security_error_handler(int code, void *data)
+{
+    sec_err_handler_t fn = __atomic_load_n(&crt_sec_err_handler, __ATOMIC_ACQUIRE);
+    if (fn) fn(code, data);
+    else tt_log("CRT security error handler invoked (code=%d, data=%p)\n", code, data);
+    auto exit_fn = msvcrt_fn<void (CDECL *)(int)>("_exit");
+    if (exit_fn) exit_fn(3);
+    tt_exit_process(3);
+    __builtin_unreachable();
+}
+
+static CDECL sec_err_handler_t tt___set_buffer_overrun_handler(sec_err_handler_t handler)
+{
+    return tt__set_security_error_handler(handler);
+}
+
+static CDECL void __attribute__((noreturn)) tt___buffer_overrun(void)
+{
+    tt___security_error_handler(1 /* _SECERR_BUFFER_OVERRUN */, nullptr);
+}
+
+#ifdef __x86_64__
+#define UNWIND_MEMBER WINAPI
+#else
+#define UNWIND_MEMBER __attribute__((thiscall))
+#endif
+
+static WINAPI void tt___CxxCallUnwindDtor(void *pDtor, void *pThis)
+{
+    if (pDtor) ((void (UNWIND_MEMBER *)(void *))pDtor)(pThis);
+}
+
+static WINAPI void tt___CxxCallUnwindVecDtor(void *pVecDtor, void *ptr, size_t size, int count, void *pDtor)
+{
+    if (pVecDtor) ((void (WINAPI *)(void *, size_t, int, void *))pVecDtor)(ptr, size, count, pDtor);
+}
+
+static CDECL WCHAR *tt__cgetws(WCHAR *str)
+{
+    if (!str || str[0] == 0) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    unsigned max_len = (unsigned)str[0];
+    WCHAR *buf = str + 2;
+    unsigned len = 0;
+    auto getwch = msvcrt_fn<int (CDECL *)(void)>("_getwch");
+    auto putwch = msvcrt_fn<int (CDECL *)(WCHAR)>("_putwch");
+    while (len + 1 < max_len) {
+        int c = getwch ? getwch() : -1;
+        if (c < 0) { if (!len) { str[1] = 0; buf[0] = 0; return nullptr; } break; }
+        if (c == '\r' || c == '\n') { if (putwch) { putwch('\r'); putwch('\n'); } break; }
+        if (c == '\b' || c == 0x7F) {
+            if (len > 0) { len--; if (putwch) { putwch('\b'); putwch(' '); putwch('\b'); } }
+            continue;
+        }
+        buf[len++] = (WCHAR)c;
+        if (putwch) putwch((WCHAR)c);
+    }
+    buf[len] = 0;
+    str[1] = (WCHAR)len;
+    return buf;
+}
+
+/* msvcr71 C++ counted swprintf / vswprintf overloads (both wchar_t and unsigned short manglings) */
+static CDECL int tt_msvcr71_vswprintf(WCHAR *buf, size_t count, const WCHAR *fmt, void *args)
+{
+    auto fn = msvcrt_fn<int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *)>("_vsnwprintf");
+    return fn ? fn(buf, count, fmt, args) : -1;
+}
+
+static CDECL int tt_msvcr71_swprintf(WCHAR *buf, size_t count, const WCHAR *fmt, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = tt_msvcr71_vswprintf(buf, count, fmt, (void *)ap);
+    tt_va_end(ap);
+    return r;
+}
+
+/* ------------------------------------------------------------------ export tables */
+
+TT_EXPORTS("msvcrt", crt_legacy_shared,
+    TT_X(__p__amblksiz), TT_X(__p__fileinfo), { "_fileinfo", (void *)&crt_fileinfo },
+    TT_X(_longjmpex), TT_X(_getsystime), TT_X(_setsystime), TT_X(_heapused),
+    TT_X(_ismbbalnum), TT_X(_ismbbalpha), TT_X(_ismbbgraph), TT_X(_ismbbkalnum),
+    TT_X(_ismbbkprint), TT_X(_ismbbkpunct), TT_X(_ismbbprint), TT_X(_ismbbpunct))
+
+#ifndef __x86_64__
+TT_EXPORTS("msvcrt", crt_legacy_i386,
+    TT_X(_chkesp),
+    TT_X(_adj_fdiv_m16i), TT_X(_adj_fdiv_m32), TT_X(_adj_fdiv_m32i), TT_X(_adj_fdiv_m64),
+    TT_X(_adj_fdiv_r), TT_X(_adj_fdivr_m16i), TT_X(_adj_fdivr_m32), TT_X(_adj_fdivr_m32i),
+    TT_X(_adj_fdivr_m64), TT_X(_adj_fpatan), TT_X(_adj_fprem), TT_X(_adj_fprem1),
+    TT_X(_adj_fptan), TT_X(_safe_fdiv), TT_X(_safe_fdivr), TT_X(_safe_fprem), TT_X(_safe_fprem1))
+#endif
+
+TT_EXPORTS("crtdll", crtdll_exports,
+    TT_X(__GetMainArgs), TT_X(_matherr),
+    TT_X(_strdec), TT_X(_strinc), TT_X(_strncnt), TT_X(_strnextc), TT_X(_strninc), TT_X(_strspnp),
+    { "_HUGE_dll",        (void *)&crtdll_huge_fallback },
+    { "__argc_dll",       (void *)&crtdll_argc_fallback },
+    { "__argv_dll",       (void *)&crtdll_argv_fallback },
+    { "__mb_cur_max_dll", (void *)&crtdll_mb_cur_max_fallback },
+    { "_acmdln_dll",      (void *)&crtdll_acmdln_fallback },
+    { "_aexit_rtn_dll",   (void *)&crtdll_aexit_rtn_fallback },
+    { "_basemajor_dll",   (void *)&crtdll_basemajor },
+    { "_baseminor_dll",   (void *)&crtdll_baseminor },
+    { "_baseversion_dll", (void *)&crtdll_baseversion },
+    { "_commode_dll",     (void *)&crtdll_commode_fallback },
+    { "_cpumode_dll",     (void *)&crtdll_cpumode },
+    { "_daylight_dll",    (void *)&crt_daylight },
+    { "_environ_dll",     (void *)&crtdll_environ_fallback },
+    { "_fileinfo_dll",    (void *)&crt_fileinfo },
+    { "_fmode_dll",       (void *)&crtdll_fmode_fallback },
+    { "_osmajor_dll",     (void *)&crtdll_winmajor_fallback },
+    { "_osminor_dll",     (void *)&crtdll_winminor_fallback },
+    { "_osmode_dll",      (void *)&crtdll_osmode },
+    { "_osver_dll",       (void *)&crtdll_osver_fallback },
+    { "_osversion_dll",   (void *)&crtdll_winver_fallback },
+    { "_pctype_dll",      (void *)&ctype_ptr },
+    { "_pgmptr_dll",      (void *)&crtdll_pgmptr_fallback },
+    { "_pwctype_dll",     (void *)&pwctype_ptr },
+    { "_sys_nerr_dll",    (void *)&crtdll_sys_nerr_fallback },
+    { "_timezone_dll",    (void *)&crt_timezone },
+    { "_winmajor_dll",    (void *)&crtdll_winmajor_fallback },
+    { "_winminor_dll",    (void *)&crtdll_winminor_fallback },
+    { "_winver_dll",      (void *)&crtdll_winver_fallback })
+
+TT_EXPORTS("msvcrtd", msvcrtd_exports,
+    { "_crtAssertBusy", (void *)&crt_assert_busy },
+    { "_crtBreakAlloc", (void *)&crt_break_alloc },
+    { "_crtDbgFlag",    (void *)&crt_dbg_flag },
+    TT_X(__p__crtAssertBusy), TT_X(__p__crtBreakAlloc), TT_X(__p__crtDbgFlag),
+    TT_X(_malloc_dbg), TT_X(_calloc_dbg), TT_X(_realloc_dbg), TT_X(_expand_dbg),
+    TT_X(_free_dbg), TT_X(_msize_dbg), TT_X(_strdup_dbg), TT_X(_wcsdup_dbg),
+#ifdef __x86_64__
+    { "??2@YAPEAX_KHPEBDH@Z",  (void *)tt_msvcrtd_operator_new_dbg },
+    { "??_U@YAPEAX_KHPEBDH@Z", (void *)tt_msvcrtd_operator_new_dbg },
+#else
+    { "??2@YAPAXIHPBDH@Z",     (void *)tt_msvcrtd_operator_new_dbg },
+    { "??_U@YAPAXIHPBDH@Z",    (void *)tt_msvcrtd_operator_new_dbg },
+#endif
+    TT_X(_CrtSetDbgFlag), TT_X(_CrtSetBreakAlloc), TT_X(_CrtSetAllocHook),
+    TT_X(_CrtSetDumpClient), TT_X(_CrtSetReportHook), TT_X(_CrtSetReportMode),
+    TT_X(_CrtSetReportFile), TT_X(_CrtDbgReport), TT_X(_CrtDbgBreak),
+    TT_X(_CrtCheckMemory), TT_X(_CrtIsValidHeapPointer), TT_X(_CrtIsValidPointer),
+    TT_X(_CrtIsMemoryBlock), TT_X(_CrtSetDbgBlockType), TT_X(_CrtDoForAllClientObjects),
+    TT_X(_CrtMemCheckpoint), TT_X(_CrtMemDifference), TT_X(_CrtMemDumpStatistics),
+    TT_X(_CrtMemDumpAllObjectsSince), TT_X(_CrtDumpMemoryLeaks),
+    TT_X(_chvalidator), TT_X(_chvalidator_l))
+
+TT_EXPORTS("msvcr70", msvcr70_exports,
+    TT_X(_CRT_RTC_INIT),
+    TT_X(_set_security_error_handler), TT_X(__security_error_handler),
+    TT_X(__set_buffer_overrun_handler), TT_X(__buffer_overrun),
+    TT_X(__CxxCallUnwindDtor), TT_X(__CxxCallUnwindVecDtor),
+    TT_X(_cgetws))
+
+TT_EXPORTS("msvcr71", msvcr71_exports,
+    TT_X(_CRT_RTC_INIT),
+    TT_X(_set_security_error_handler), TT_X(__security_error_handler),
+    TT_X(__set_buffer_overrun_handler), TT_X(__buffer_overrun),
+    TT_X(__CxxCallUnwindDtor), TT_X(__CxxCallUnwindVecDtor),
+    TT_X(_cgetws),
+    { "?swprintf@@YAHPAGIPBGZZ",      (void *)tt_msvcr71_swprintf },
+    { "?swprintf@@YAHPA_WIPB_WZZ",    (void *)tt_msvcr71_swprintf },
+    { "?vswprintf@@YAHPAGIPBGPAD@Z",  (void *)tt_msvcr71_vswprintf },
+    { "?vswprintf@@YAHPA_WIPB_WPAD@Z",(void *)tt_msvcr71_vswprintf })

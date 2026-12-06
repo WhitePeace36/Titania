@@ -322,3 +322,5 @@ tests/p4_win32u_458.c   ^p4_win32u_458\b
 src/winsqlite3.cpp      ^(p4_db_459|export_parity|builtin)\b
 src/odbc32.cpp          ^(p4_db_459|export_parity|builtin)\b
 tests/p4_db_459.c       ^p4_db_459\b
+src/crt_legacy.cpp      ^(p3_legacy_crt_461|p3_crt_456|crt|crtext|export_parity|builtin)\b
+tests/p3_legacy_crt_461.c ^p3_legacy_crt_461\b

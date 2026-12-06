@@ -64,7 +64,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
     { "rsaenh", "rsaenh" }, { "rsabase", "rsabase" }, { "dssenh", "dssenh" },
     /* C runtime */
-    { "msvcrt", "msvcrt" },
+    { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" },
     /* windowing, shell, COM */
     { "user32", "user32" }, { "gdi32", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
@@ -825,6 +825,7 @@ static void *builtin_lookup_name(const char *dll, const char *func)
     pthread_mutex_unlock(&builtin_memo_lock);
     return fn;
 }
+extern "C" void *tt_crtdll_data_lookup(const char *func);
 static void *builtin_lookup_scan(const char *dll, const char *func)
 {
     char lname[64];
@@ -836,6 +837,9 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * Python's extension modules crashed) */
     bool ord = func[0] == '#';
     if (hidden_export(func)) return NULL;
+    if (!strcmp(lname, "crtdll")) {
+        if (void *d = tt_crtdll_data_lookup(func)) return d;
+    }
     /* the DLL's own tables first, then its group host's: two DLLs of a group may export one name, each
      * its own object (bug: which one a DLL got depended on constructor (link) order) */
     /* The UCRT (ucrtbase and its api-ms-win-crt-* sets) shares msvcrt's tables; where it behaves
