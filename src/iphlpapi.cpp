@@ -630,11 +630,14 @@ static WINAPI DWORD tt_ConvertInterfaceLuidToNameA(const ULONG64 *luid, char *na
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToNameW(const ULONG64 *luid, WCHAR *name, SIZE_T len)
 {
-    char b[IF_NAMESIZE + 1];
-    DWORD r = tt_ConvertInterfaceLuidToNameA(luid, b, sizeof b);
-    if (r) return r;
-    if (len < strlen(b) + 1) return ERR_INSUFFICIENT_BUFFER;
-    tt_utf8_to_utf16(b, -1, name, (int)len);
+    if (!luid || !name || !tt_mem_readable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
+    ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
+    std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
+    if (!find_if(list, lval, 0, &i)) return ERR_FILE_NOT_FOUND;
+    int need = tt_utf8_to_utf16(i->name.c_str(), -1, nullptr, 0);
+    if (need < 1 || len < (SIZE_T)need) return ERR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(name, (size_t)need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
+    tt_utf8_to_utf16(i->name.c_str(), -1, name, need);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceNameToLuidA(const char *name, ULONG64 *luid)
@@ -2103,11 +2106,14 @@ static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToAlias(const ULONG64 *luid, WCHAR *alias, SIZE_T len)
 {
-    if (!luid || !alias) return ERR_INVALID_PARAMETER;
-    std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!find_if(list, *luid, 0, &i)) return ERR_FILE_NOT_FOUND;
-    if (len <= i->name.size()) return ERR_NOT_ENOUGH_MEMORY;
-    tt_utf8_to_utf16(i->name.c_str(), -1, alias, (int)len);
+    if (!luid || !alias || !tt_mem_readable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
+    ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
+    std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
+    if (!find_if(list, lval, 0, &i)) return ERR_FILE_NOT_FOUND;
+    int need = tt_utf8_to_utf16(i->name.c_str(), -1, nullptr, 0);
+    if (need < 1 || len < (SIZE_T)need) return ERR_NOT_ENOUGH_MEMORY;
+    if (!tt_mem_writable(alias, (size_t)need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
+    tt_utf8_to_utf16(i->name.c_str(), -1, alias, need);
     return NO_ERROR_;
 }
 static int hex_nibble(char c)
@@ -3283,7 +3289,7 @@ static WINAPI DWORD tt_SetSessionCompartmentId(ULONG session_id, DWORD compartme
     if (compartment_id == 0) return ERR_INVALID_PARAMETER;
     if (compartment_id != 1) return ERR_NOT_FOUND;
     tt::ScopedLock l(session_comp_lock);
-    session_compartments[session_id] = compartment_id;
+    session_compartments.erase(session_id);
     return NO_ERROR_;
 }
 
@@ -3811,13 +3817,6 @@ static WINAPI DWORD tt_ConvertRemoteInterfaceLuidToAlias(const WCHAR *server, co
 {
     DWORD r = check_remote_server(server);
     if (r) return r;
-    if (!luid || !alias || !tt_mem_readable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
-    size_t probe_bytes = 0;
-    if (len > 0) {
-        size_t cap = len > 1024 ? 1024 : len;
-        if (!tt::checked_mul(cap, sizeof(WCHAR), &probe_bytes) || !tt_mem_writable(alias, probe_bytes))
-            return ERR_INVALID_PARAMETER;
-    }
     return tt_ConvertInterfaceLuidToAlias(luid, alias, len);
 }
 

@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
 #include "abi32.h"
@@ -968,6 +969,8 @@ static volatile LONG custom_alloc_calls, custom_realloc_calls, custom_free_calls
 static void *WINAPI test_dns_alloc(DWORD sz) { InterlockedIncrement(&custom_alloc_calls); return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz ? sz : 1); }
 static void *WINAPI test_dns_realloc(void *p, DWORD sz) { InterlockedIncrement(&custom_realloc_calls); return HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, p, sz ? sz : 1); }
 static void WINAPI test_dns_free(void *p) { InterlockedIncrement(&custom_free_calls); HeapFree(GetProcessHeap(), 0, p); }
+static void *g_bad_alloc_ptr;
+static void *WINAPI test_dns_bad_alloc(DWORD sz) { (void)sz; return g_bad_alloc_ptr; }
 
 typedef struct { DWORD ipAddress; DWORD Priority; } T427_DNS_SRV_INFO;
 typedef struct { char *pszAdapterGuidName; char *pszDomain; PIP4_ARRAY pIPAddresses; PIP4_ARRAY pIPSubnetMasks; DWORD InfoFlags; DWORD cServerCount; T427_DNS_SRV_INFO aipServers[1]; } T427_DNS_ADAPTER_INFO;
@@ -1039,6 +1042,19 @@ static void test_dnsapi_427(void)
     CHECK(p2 != NULL && p2[0] == 0 && custom_alloc_calls == 1);
     api_free(p2);
 
+    /* M3: custom allocator returning unwritable pointer must fail cleanly without crashing */
+    {
+        BYTE *ro_pg = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro_pg != NULL);
+        if (ro_pg) {
+            g_bad_alloc_ptr = ro_pg;
+            heap_reset(test_dns_bad_alloc, NULL, test_dns_free);
+            CHECK(api_alloc(32) == NULL);
+            heap_reset(NULL, NULL, NULL);
+            VirtualFree(ro_pg, 0, MEM_RELEASE);
+        }
+    }
+
     /* String/name/IPv6/reverse helpers */
     CHECK(buf_len("abc", 0, DnsCharSetUtf8, DnsCharSetUnicode) == 8);
     CHECK(buf_len(L"abc", 0, DnsCharSetUnicode, DnsCharSetUtf8) == 4);
@@ -1056,6 +1072,33 @@ static void test_dnsapi_427(void)
     CHECK(create_std("bad..name", 0, 0) == NULL);
     CHECK(downcase(abuf, sizeof abuf, "MyLabel-01", 0) == 10 && !strcmp(abuf, "mylabel-01"));
     CHECK(downcase(abuf, 4, "MyLabel", 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    /* M1: overlapping pchResult > pchLabel must not corrupt source; unterminated 1024-byte buffer rejected */
+    strcpy(abuf, "AbCdEf");
+    CHECK(downcase(abuf + 1, sizeof(abuf) - 1, abuf, 0) == 6 && !strcmp(abuf + 1, "abcdef"));
+    {
+        char big[1025];
+        memset(big, 'A', 1024);
+        big[1024] = '\0';
+        char dst1024[1025];
+        CHECK(downcase(dst1024, sizeof dst1024, big, 0) == 0);
+    }
+    /* M2: embedded NUL consistency across charsets */
+    {
+        static const WCHAR wemb[5] = { L'A', L'B', 0, L'C', L'D' };
+        static const char cemb[5] = { 'A', 'B', 0, 'C', 'D' };
+        WCHAR wout[8];
+        char cout[8];
+        CHECK(buf_len(wemb, 5, DnsCharSetUnicode, DnsCharSetUnicode) == 6);
+        CHECK(buf_len(wemb, 5, DnsCharSetUnicode, DnsCharSetUtf8) == 3);
+        CHECK(copy_str_ex(wout, wemb, 5, DnsCharSetUnicode, DnsCharSetUnicode) == 4 && !wcscmp(wout, L"AB"));
+        CHECK(copy_str_ex(cout, wemb, 5, DnsCharSetUnicode, DnsCharSetUtf8) == 2 && !strcmp(cout, "AB"));
+        char *sc_emb = create_str(cemb, 5);
+        CHECK(sc_emb != NULL && !strcmp(sc_emb, "AB"));
+        dfree(sc_emb, DnsFreeFlat);
+        char *sn_emb = create_std(cemb, 5, 0);
+        CHECK(sn_emb != NULL && !strcmp(sn_emb, "AB"));
+        dfree(sn_emb, DnsFreeFlat);
+    }
 
     char *rev = create_rev(htonl(0x7F000001));
     CHECK(rev != NULL && !strcmp(rev, "1.0.0.127.in-addr.arpa."));
@@ -1103,6 +1146,8 @@ static void test_dnsapi_427(void)
     CHECK(!strcmp(str_for_type(DNS_TYPE_AAAA), "AAAA") && !strcmp(str_for_type(DNS_TYPE_ANY), "ANY"));
     CHECK(!strcmp(str_for_wtype(DNS_TYPE_SRV), "SRV") && str_for_wtype(DNS_TYPE_ANY) == NULL);
     CHECK(type_for_name("srv", 0) == DNS_TYPE_SRV && type_for_name("AAAA", 4) == DNS_TYPE_AAAA && type_for_name("TYPE28", 0) == DNS_TYPE_AAAA && type_for_name("NO_SUCH", 0) == 0);
+    /* L2: strict RFC 3597 TYPE<n> parsing rejects spaces/signs/wraparound */
+    CHECK(type_for_name("TYPE1", 0) == DNS_TYPE_A && type_for_name("TYPE 1", 0) == 0 && type_for_name("TYPE+1", 0) == 0 && type_for_name("TYPE-4294967295", 0) == 0);
 
     /* System/network/search/adapter info */
     char *(WINAPI *get_hn_a)(void) = (void *)GetProcAddress(d, "DnsGetHostName_A");
@@ -1138,9 +1183,19 @@ static void test_dnsapi_427(void)
     if (get_search && free_search && get_net && free_net && free_adp && find_az && last_upd_ip) {
         T427_DNS_SEARCH_INFO *si = get_search();
         CHECK(si != NULL && si->pszPrimaryDomainName != NULL);
+        /* H1: mutating guest-writable counts and child pointers must not crash or corrupt heap on free */
+        if (si) {
+            si->cNameCount = 0x7FFFFFFFu;
+            si->pszPrimaryDomainName = (char *)(uintptr_t)0x1234;
+        }
         free_search(si);
         T427_DNS_NET_INFO *ni = get_net();
         CHECK(ni != NULL && ni->pSearchInformation != NULL && ni->cAdapterCount >= 1 && ni->aAdapterInfoList[0]->pszAdapterGuidName != NULL);
+        if (ni) {
+            ni->aAdapterInfoList[0]->pszAdapterGuidName = (char *)(uintptr_t)0x5678;
+            ni->pSearchInformation = (T427_DNS_SEARCH_INFO *)(uintptr_t)0x9ABC;
+            ni->cAdapterCount = 0x7FFFFFFFu;
+        }
         free_net(ni);
         free_adp(NULL);
         T427_DNS_NET_INFO *faz = NULL;
@@ -1148,6 +1203,8 @@ static void test_dnsapi_427(void)
         CHECK(last_upd_ip() != 0);
         free_net(faz);
         CHECK(find_az(NULL, 0, NULL, &faz) == ERROR_INVALID_PARAMETER);
+        /* L1: unreadable aipQueryServers must fail with ERROR_INVALID_PARAMETER */
+        CHECK(find_az("localhost", DNS_QUERY_NO_WIRE_QUERY, (void *)(uintptr_t)0x1234, &faz) == ERROR_INVALID_PARAMETER);
     }
 
     /* Dynamic registration, policy, record-set & async/DHCP helpers */
@@ -1192,6 +1249,25 @@ static void test_dnsapi_427(void)
         CHECK(add_rs_w(NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
         CHECK(mod_rs_w(NULL, (PDNS_RECORD)&rec, NULL, 0, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
         CHECK(rep_rs_w((PDNS_RECORD)&rec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        /* M4: compact DNS_RECORD (header + 4B A data) right before a PAGE_NOACCESS guard page */
+        {
+            BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            DWORD old = 0;
+            CHECK(pg != NULL && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+            if (pg) {
+                size_t compact_sz = offsetof(DNS_RECORDW, Data) + 4;
+                DNS_RECORDW *crec = (DNS_RECORDW *)(pg + 0x1000 - compact_sz);
+                memset(crec, 0, compact_sz);
+                crec->pName = (PWSTR)L"host.example";
+                crec->wType = DNS_TYPE_A;
+                crec->wDataLength = 4;
+                LONG (WINAPI *dns_upd)(PDNS_RECORD, DWORD, HANDLE, void *, void *) = (void *)GetProcAddress(d, "DnsUpdate");
+                CHECK(add_rs_w(NULL, (PDNS_RECORD)crec, 0, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+                CHECK(rep_rs_w((PDNS_RECORD)crec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+                CHECK(dns_upd && dns_upd((PDNS_RECORD)crec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+                VirtualFree(pg, 0, MEM_RELEASE);
+            }
+        }
     }
     if (areg_init && areg_term && areg_w && dreg_init && dreg_term && dreg_w) {
         DWORD ip = htonl(INADDR_LOOPBACK);
@@ -1391,6 +1467,19 @@ static void test_iphlpapi_427(void)
         CHECK(rem_i2l(L"localhost", lo, &l2) == NO_ERROR && l2.Value == lo_luid.Value);
         WCHAR al[64]; GUID gg; NET_IFINDEX idx2 = 0;
         CHECK(rem_l2a(NULL, &lo_luid, al, 64) == NO_ERROR && !wcscmp(al, L"lo"));
+        /* H2: large SIZE_T (> INT_MAX) into small buffer must not truncate to 0/negative or over-probe */
+        {
+            WCHAR small_al[16];
+            SIZE_T huge_len = (sizeof(SIZE_T) > 4) ? ((SIZE_T)1ULL << 32) : (SIZE_T)0x80000000U;
+            memset(small_al, 0xCC, sizeof small_al);
+            CHECK(rem_l2a(NULL, &lo_luid, small_al, huge_len) == NO_ERROR && !wcscmp(small_al, L"lo"));
+            memset(small_al, 0xCC, sizeof small_al);
+            CHECK(ConvertInterfaceLuidToAlias(&lo_luid, small_al, huge_len) == NO_ERROR && !wcscmp(small_al, L"lo"));
+            memset(small_al, 0xCC, sizeof small_al);
+            CHECK(ConvertInterfaceLuidToNameW(&lo_luid, small_al, huge_len) == NO_ERROR && small_al[0] != 0);
+            NET_LUID bogus_luid = { 0 }; bogus_luid.Value = 0x123456789ABCDEF0ULL;
+            CHECK(rem_l2a(NULL, &bogus_luid, small_al, huge_len) == ERROR_FILE_NOT_FOUND);
+        }
         CHECK(rem_l2g(NULL, &lo_luid, &gg) == NO_ERROR && rem_g2l(NULL, &gg, &l2) == NO_ERROR && l2.Value == lo_luid.Value);
         CHECK(rem_l2i(L".", &lo_luid, &idx2) == NO_ERROR && idx2 == lo);
         CHECK(rem_a2l(L"\\\\nonexistent-remote-427", L"lo", &l2) == 1722 /* RPC_S_SERVER_UNAVAILABLE */);
