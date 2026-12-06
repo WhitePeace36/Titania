@@ -1974,27 +1974,109 @@ static void test_fci(void)
 
     /* Verify cabinet!Extract + cabinet!DeleteExtractedFiles on the FCI-created cabinet */
     if (fn_extract && fn_del) {
-        char ext_dir[MAX_PATH], ext_file[MAX_PATH];
+        char ext_dir[MAX_PATH], ext_file[MAX_PATH], ext_plain[MAX_PATH];
         path(ext_dir, "fci_ext");
         CreateDirectoryA(ext_dir, NULL);
-        tt_cab_session_t sess;
-        memset(&sess, 0, sizeof(sess));
-        sess.Operation = 3; /* EXTRACT_FILLFILELIST | EXTRACT_EXTRACTFILES */
-        snprintf(sess.Destination, sizeof(sess.Destination), "%s", ext_dir);
-        CHECK(fn_extract(&sess, cab_full) == S_OK);
-        CHECK(sess.FileCount == 5 && sess.FileList != NULL);
         snprintf(ext_file, sizeof(ext_file), "%s\\folder2.txt", ext_dir);
-        char buf[128] = { 0 };
-        FILE *ef = fopen(ext_file, "rb");
-        CHECK(ef != NULL);
-        if (ef) {
-            size_t nr = fread(buf, 1, sizeof(buf) - 1, ef);
-            fclose(ef);
-            CHECK(nr == strlen(folder2_txt) && !strcmp(buf, folder2_txt));
+        snprintf(ext_plain, sizeof(ext_plain), "%s\\plain.bin", ext_dir);
+
+        /* 1. EXTRACT_FILLFILELIST only: must NOT extract files and DeleteExtractedFiles must NOT
+         * unlink pre-existing files on disk (H1 regression) */
+        {
+            FILE *sf = fopen(ext_file, "wb");
+            CHECK(sf != NULL);
+            if (sf) { fwrite("KEEP_SENTINEL", 1, 13, sf); fclose(sf); }
+            tt_cab_session_t sess;
+            memset(&sess, 0, sizeof(sess));
+            sess.Error.fError = TRUE; /* stale error must be cleared by Extract */
+            sess.Operation = 1; /* EXTRACT_FILLFILELIST only */
+            snprintf(sess.Destination, sizeof(sess.Destination), "%s", ext_dir);
+            CHECK(fn_extract(&sess, cab_full) == S_OK);
+            CHECK(!sess.Error.fError);
+            CHECK(sess.FileCount == 5 && sess.FileList != NULL && sess.FileSize > 0);
+            for (tt_cab_flist_t *n = sess.FileList; n; n = n->next)
+                CHECK(n->DoExtract == TRUE);
+            CHECK(GetFileAttributesA(ext_plain) == INVALID_FILE_ATTRIBUTES);
+            fn_del(&sess);
+            CHECK(sess.FileList == NULL && sess.FileCount == 0);
+            /* Sentinel must still exist untouched! */
+            char sbuf[32] = { 0 };
+            sf = fopen(ext_file, "rb");
+            CHECK(sf != NULL);
+            if (sf) {
+                size_t nr = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                fclose(sf);
+                CHECK(nr == 13 && !strcmp(sbuf, "KEEP_SENTINEL"));
+            }
+            DeleteFileA(ext_file);
         }
-        fn_del(&sess);
-        CHECK(sess.FileList == NULL && sess.FileCount == 0);
-        CHECK(GetFileAttributesA(ext_file) == INVALID_FILE_ATTRIBUTES);
+
+        /* 2. Two-pass Extract: FILLFILELIST -> clear DoExtract=FALSE on plain.bin -> EXTRACTFILES */
+        {
+            tt_cab_session_t sess;
+            memset(&sess, 0, sizeof(sess));
+            sess.Operation = 1; /* EXTRACT_FILLFILELIST */
+            snprintf(sess.Destination, sizeof(sess.Destination), "%s", ext_dir);
+            CHECK(fn_extract(&sess, cab_full) == S_OK);
+            CHECK(sess.FileCount == 5);
+            for (tt_cab_flist_t *n = sess.FileList; n; n = n->next) {
+                if (!strcmp(n->FileName, "plain.bin")) n->DoExtract = FALSE;
+            }
+            sess.Operation = 2; /* EXTRACT_EXTRACTFILES */
+            CHECK(fn_extract(&sess, cab_full) == S_OK);
+            /* plain.bin was skipped; folder2.txt was extracted with DoExtract flipped to FALSE */
+            CHECK(GetFileAttributesA(ext_plain) == INVALID_FILE_ATTRIBUTES);
+            CHECK(strstr(sess.CurrentFile, ext_dir) != NULL);
+            char buf[128] = { 0 };
+            FILE *ef = fopen(ext_file, "rb");
+            CHECK(ef != NULL);
+            if (ef) {
+                size_t nr = fread(buf, 1, sizeof(buf) - 1, ef);
+                fclose(ef);
+                CHECK(nr == strlen(folder2_txt) && !strcmp(buf, folder2_txt));
+            }
+            fn_del(&sess);
+            CHECK(sess.FileList == NULL && sess.FileCount == 0);
+            CHECK(GetFileAttributesA(ext_file) == INVALID_FILE_ATTRIBUTES);
+        }
+
+        /* 3. FilterList INCLUSION semantics: FILLFILELIST (no EXTRACTFILES) + FilterList={"folder2.txt"}
+         * extracts ONLY folder2.txt while filling all 5 entries in FileList (H1 regression) */
+        {
+            tt_cab_flist_t flt = { "folder2.txt", NULL, FALSE };
+            tt_cab_session_t sess;
+            memset(&sess, 0, sizeof(sess));
+            sess.Operation = 1; /* EXTRACT_FILLFILELIST only */
+            sess.FilterList = &flt;
+            snprintf(sess.Destination, sizeof(sess.Destination), "%s", ext_dir);
+            CHECK(fn_extract(&sess, cab_full) == S_OK);
+            CHECK(sess.FileCount == 5 && sess.FileList != NULL);
+            CHECK(GetFileAttributesA(ext_file) != INVALID_FILE_ATTRIBUTES);
+            CHECK(GetFileAttributesA(ext_plain) == INVALID_FILE_ATTRIBUTES);
+            for (tt_cab_flist_t *n = sess.FileList; n; n = n->next) {
+                if (!strcmp(n->FileName, "folder2.txt")) CHECK(n->DoExtract == FALSE);
+                else CHECK(n->DoExtract == TRUE);
+            }
+            fn_del(&sess);
+            CHECK(sess.FileList == NULL && sess.FileCount == 0);
+            CHECK(GetFileAttributesA(ext_file) == INVALID_FILE_ATTRIBUTES);
+        }
+
+        /* 4. Combined FILLFILELIST | EXTRACTFILES */
+        {
+            tt_cab_session_t sess;
+            memset(&sess, 0, sizeof(sess));
+            sess.Operation = 3; /* EXTRACT_FILLFILELIST | EXTRACT_EXTRACTFILES */
+            snprintf(sess.Destination, sizeof(sess.Destination), "%s", ext_dir);
+            CHECK(fn_extract(&sess, cab_full) == S_OK);
+            CHECK(sess.FileCount == 5 && sess.FileList != NULL);
+            CHECK(GetFileAttributesA(ext_file) != INVALID_FILE_ATTRIBUTES);
+            CHECK(GetFileAttributesA(ext_plain) != INVALID_FILE_ATTRIBUTES);
+            fn_del(&sess);
+            CHECK(sess.FileList == NULL && sess.FileCount == 0);
+            CHECK(GetFileAttributesA(ext_file) == INVALID_FILE_ATTRIBUTES);
+            CHECK(GetFileAttributesA(ext_plain) == INVALID_FILE_ATTRIBUTES);
+        }
     }
 }
 
@@ -2181,14 +2263,87 @@ static void test_rstrtmgr(void)
     CHECKR(fn_rest(h1, 0, rm_status_cb), ERROR_SUCCESS);
     CHECK(rm_cb_calls >= 2 && rm_cb_last == 100);
 
-    /* Refcounted RmEndSession: closing secondary keeps primary alive; closing primary ends session */
+    /* Refcounted RmEndSession: closing secondary keeps primary alive; closing primary ends session & evicts secondary */
     CHECKR(fn_end(h2), ERROR_SUCCESS);
     CHECKR(fn_end(h2), ERROR_INVALID_HANDLE);
     needed = 0; count = 4; reasons = 0;
     CHECKR(fn_list(h1, &needed, &count, single, &reasons), ERROR_SUCCESS);
+    DWORD h2b = 0;
+    CHECKR(fn_join(&h2b, key), ERROR_SUCCESS);
     CHECKR(fn_end(h1), ERROR_SUCCESS);
     CHECKR(fn_end(h1), ERROR_INVALID_HANDLE);
+    CHECKR(fn_end(h2b), ERROR_INVALID_HANDLE);
     CHECK(fn_join(&hbad, key) == ERROR_INVALID_HANDLE);
+
+    /* RmShutdown stopped-status tracking on a real Titania child holding a locked file (M4 regression) */
+    {
+        char cl_a[MAX_PATH], cr_a[MAX_PATH], cmd[MAX_PATH * 3 + 32];
+        WCHAR cl_w[MAX_PATH];
+        path(cl_a, "rm_child_lock.dat");
+        path(cr_a, "rm_child_ready.dat");
+        DeleteFileA(cl_a);
+        DeleteFileA(cr_a);
+        MultiByteToWideChar(CP_UTF8, 0, cl_a, -1, cl_w, MAX_PATH);
+        snprintf(cmd, sizeof(cmd), "\"%s\" rmchild \"%s\" \"%s\"", selfexe, cl_a, cr_a);
+
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            int ready = 0;
+            for (int tries = 0; tries < 200; tries++) {
+                if (GetFileAttributesA(cr_a) != INVALID_FILE_ATTRIBUTES) { ready = 1; break; }
+                Sleep(25);
+            }
+            CHECK(ready);
+
+            DWORD hs = 0;
+            WCHAR skey[CCH_RM_SESSION_KEY + 1] = { 0 };
+            CHECKR(fn_start(&hs, 0, skey), ERROR_SUCCESS);
+            LPCWSTR cfiles[1] = { cl_w };
+            CHECKR(fn_reg(hs, 1, cfiles, 0, NULL, 0, NULL), ERROR_SUCCESS);
+
+            RM_PROCESS_INFO capps[8];
+            UINT cneed = 0, ccnt = 8;
+            DWORD creasons = 0;
+            CHECKR(fn_list(hs, &cneed, &ccnt, capps, &creasons), ERROR_SUCCESS);
+            BOOL saw_running = FALSE;
+            for (UINT i = 0; i < ccnt; i++) {
+                if (capps[i].Process.dwProcessId == pi.dwProcessId) {
+                    saw_running = TRUE;
+                    CHECK((capps[i].AppStatus & RmStatusRunning) != 0);
+                }
+            }
+            CHECK(saw_running);
+
+            rm_cb_calls = 0; rm_cb_last = 999;
+            CHECKR(fn_shut(hs, RmForceShutdown, rm_status_cb), ERROR_SUCCESS);
+            CHECK(rm_cb_last == 100);
+            CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+
+            /* After RmShutdown + child exit, RmGetList must still report the child with RmStatusStopped */
+            cneed = 0; ccnt = 8; creasons = 0;
+            CHECKR(fn_list(hs, &cneed, &ccnt, capps, &creasons), ERROR_SUCCESS);
+            BOOL saw_stopped = FALSE;
+            for (UINT i = 0; i < ccnt; i++) {
+                if (capps[i].Process.dwProcessId == pi.dwProcessId) {
+                    saw_stopped = TRUE;
+                    CHECK((capps[i].AppStatus & RmStatusStopped) != 0);
+                    CHECK((capps[i].AppStatus & RmStatusRunning) == 0);
+                    CHECK(capps[i].strAppName[0] != 0);
+                }
+            }
+            CHECK(saw_stopped);
+            CHECKR(fn_end(hs), ERROR_SUCCESS);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        DeleteFileA(cl_a);
+        DeleteFileA(cr_a);
+    }
 
     FreeLibrary(hrm);
 }
@@ -4068,6 +4223,18 @@ int main(int argc, char **argv)
     *strrchr(dir, '\\') = 0;
     if (argc > 1 && !strcmp(argv[1], "cafail")) return 1;   /* test_rollback's failing deferred action */
     if (argc > 1 && !strcmp(argv[1], "casleep")) { Sleep(30000); return 0; }   /* the long-lived child of CaSpawnCrash */
+    if (argc > 3 && !strcmp(argv[1], "rmchild")) {
+        HANDLE hf = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) return 2;
+        DWORD w = 0;
+        WriteFile(hf, "rmlock", 6, &w, NULL);
+        FILE *rf = fopen(argv[3], "wb");
+        if (rf) { fputs("ready", rf); fclose(rf); }
+        Sleep(15000);
+        CloseHandle(hf);
+        return 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "camarker")) {
         FILE *f = fopen(argv[2], "wb");
         if (!f) return 1;

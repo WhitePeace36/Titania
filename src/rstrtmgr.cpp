@@ -397,34 +397,42 @@ static bool pid_holds_any_target(pid_t pid, const std::unordered_set<DevIno, Dev
     if (stat(exep, &est) == 0 && targets.count({ est.st_dev, est.st_ino }))
         return true;
 
-    /* 3. Check /proc/<pid>/maps for memory-mapped DLLs/files */
+    /* 3. Stream /proc/<pid>/maps line-by-line (no truncation cap for large processes) */
     char mapsp[64];
     snprintf(mapsp, sizeof(mapsp), "/proc/%u/maps", (unsigned)pid);
-    std::string maps;
-    if (read_all_eintr(mapsp, maps, 512 * 1024)) {
-        size_t pos = 0;
-        while (pos < maps.size()) {
-            size_t nl = maps.find('\n', pos);
-            if (nl == std::string::npos) nl = maps.size();
+    FILE *mf = fopen(mapsp, "re");
+    if (mf) {
+        char line[1024];
+        bool skip_rest = false;
+        bool matched = false;
+        while (fgets(line, sizeof(line), mf)) {
+            size_t len = strlen(line);
+            bool has_nl = (len > 0 && line[len - 1] == '\n');
+            if (skip_rest) {
+                if (has_nl) skip_rest = false;
+                continue;
+            }
+            if (!has_nl) skip_rest = true;
             /* Format: start-end perms offset maj:min inode [pathname] */
-            const char *line = maps.c_str() + pos;
-            unsigned maj = 0, min = 0;
-            unsigned long long ino = 0;
-            /* Skip 3 whitespace-separated tokens to reach maj:min */
             const char *p = line;
-            const char *end = maps.c_str() + nl;
+            const char *end = line + len;
             int fields = 0;
             while (p < end && fields < 3) {
                 while (p < end && *p != ' ' && *p != '\t') p++;
                 while (p < end && (*p == ' ' || *p == '\t')) p++;
                 fields++;
             }
+            unsigned maj = 0, min = 0;
+            unsigned long long ino = 0;
             if (fields == 3 && p < end && sscanf(p, "%x:%x %llu", &maj, &min, &ino) == 3 && ino != 0) {
-                if (targets.count({ makedev(maj, min), (ino_t)ino }))
-                    return true;
+                if (targets.count({ makedev(maj, min), (ino_t)ino })) {
+                    matched = true;
+                    break;
+                }
             }
-            pos = nl + 1;
         }
+        fclose(mf);
+        if (matched) return true;
     }
     return false;
 }
@@ -444,17 +452,23 @@ struct RmFilterEntry {
     RM_UNIQUE_PROCESS_ proc = {};
 };
 
+struct StoppedProcInfo {
+    RM_UNIQUE_PROCESS_ proc = {};
+    std::string        app_name;
+    std::string        exe_unix;
+};
+
 struct RmSession {
     std::u16string key;
     uint32_t       refcount = 1;
     bool           ended = false;
     std::atomic<bool> cancelled{ false };
 
-    std::vector<RmRegFile>          files;
-    std::vector<RM_UNIQUE_PROCESS_> processes;
-    std::vector<std::u16string>     services;
-    std::vector<RmFilterEntry>      filters;
-    std::unordered_set<DWORD>       stopped_pids;
+    std::vector<RmRegFile>                        files;
+    std::vector<RM_UNIQUE_PROCESS_>               processes;
+    std::vector<std::u16string>                   services;
+    std::vector<RmFilterEntry>                    filters;
+    std::unordered_map<DWORD, StoppedProcInfo>    stopped_procs;
 };
 
 struct RmHandleEntry {
@@ -533,11 +547,11 @@ static DWORD alloc_handle_locked()
 }
 
 struct SessionSnapshot {
-    std::vector<RmRegFile>          files;
-    std::vector<RM_UNIQUE_PROCESS_> processes;
-    std::vector<std::u16string>     services;
-    std::vector<RmFilterEntry>      filters;
-    std::unordered_set<DWORD>       stopped_pids;
+    std::vector<RmRegFile>                     files;
+    std::vector<RM_UNIQUE_PROCESS_>            processes;
+    std::vector<std::u16string>                services;
+    std::vector<RmFilterEntry>                 filters;
+    std::unordered_map<DWORD, StoppedProcInfo> stopped_procs;
 };
 
 static bool filter_matches_proc(const RmFilterEntry &flt, DWORD pid, RM_FILETIME_ start_time,
@@ -568,10 +582,13 @@ static bool filter_matches_proc(const RmFilterEntry &flt, DWORD pid, RM_FILETIME
 
 struct DiscoveredApp {
     RM_PROCESS_INFO_ info;
-    bool no_shutdown = false;
-    bool no_restart = false;
-    bool is_self = false;
-    pid_t ppid = 0;
+    std::string      app_name;
+    std::string      exe_unix;
+    uint64_t         start_ticks = 0;
+    bool             no_shutdown = false;
+    bool             no_restart = false;
+    bool             is_self = false;
+    pid_t            ppid = 0;
 };
 
 static void discover_affected_apps(const SessionSnapshot &snap, std::vector<DiscoveredApp> &out, DWORD &reboot_reasons)
@@ -607,15 +624,23 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
     std::unordered_set<DWORD> seen_pids;
     std::vector<pid_t> matched_pids;
 
-    /* 1. Explicitly registered RM_UNIQUE_PROCESS entries */
+    /* 1. Explicitly registered RM_UNIQUE_PROCESS entries (alive or previously stopped by RmShutdown) */
     for (const auto &rp : snap.processes) {
-        if (rp.dwProcessId == 0 || rp.dwProcessId == (DWORD)-1) continue;
+        if (rp.dwProcessId == 0 || rp.dwProcessId == (DWORD)-1 || rp.dwProcessId > (DWORD)INT_MAX) continue;
         ProcStatInfo psi;
-        if (!read_proc_stat((pid_t)rp.dwProcessId, psi)) continue;
-        RM_FILETIME_ actual_start = ticks_to_filetime(psi.start_ticks);
-        if (!start_time_matches(rp.ProcessStartTime, actual_start)) continue;
-        if (seen_pids.insert(rp.dwProcessId).second)
-            matched_pids.push_back((pid_t)rp.dwProcessId);
+        if (read_proc_stat((pid_t)rp.dwProcessId, psi)) {
+            RM_FILETIME_ actual_start = ticks_to_filetime(psi.start_ticks);
+            if (!start_time_matches(rp.ProcessStartTime, actual_start)) continue;
+            if (seen_pids.insert(rp.dwProcessId).second)
+                matched_pids.push_back((pid_t)rp.dwProcessId);
+        } else {
+            auto sit = snap.stopped_procs.find(rp.dwProcessId);
+            if (sit != snap.stopped_procs.end() &&
+                start_time_matches(rp.ProcessStartTime, sit->second.proc.ProcessStartTime)) {
+                if (seen_pids.insert(rp.dwProcessId).second)
+                    matched_pids.push_back((pid_t)rp.dwProcessId);
+            }
+        }
     }
 
     /* 2. Scan /proc for processes holding open fds / mappings / exe to registered files */
@@ -639,31 +664,55 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
         }
     }
 
+    /* 3. Include processes previously shut down by RmShutdown in this session */
+    for (const auto &kv : snap.stopped_procs) {
+        DWORD pid = kv.first;
+        if (pid > 0 && pid <= (DWORD)INT_MAX && seen_pids.insert(pid).second)
+            matched_pids.push_back((pid_t)pid);
+    }
+
     pid_t self_pid = getpid();
     for (pid_t pid : matched_pids) {
         ProcStatInfo psi;
         bool alive = read_proc_stat(pid, psi);
-        if (!alive && !snap.stopped_pids.count((DWORD)pid)) continue;
+        auto sit = snap.stopped_procs.find((DWORD)pid);
+        bool was_stopped = (sit != snap.stopped_procs.end());
+        if (!alive && !was_stopped) continue;
+        /* If PID was stopped by us and is now alive as a different (reused) process, report our stopped record */
+        bool same_alive = alive;
+        if (alive && was_stopped &&
+            !start_time_matches(sit->second.proc.ProcessStartTime, ticks_to_filetime(psi.start_ticks))) {
+            same_alive = false;
+        }
 
         DiscoveredApp da = {};
         da.info.Process.dwProcessId = (DWORD)pid;
-        da.info.Process.ProcessStartTime = alive ? ticks_to_filetime(psi.start_ticks) : RM_FILETIME_{ 0, 0 };
-        da.ppid = psi.ppid;
-        da.is_self = (pid == self_pid);
-
-        std::string app_name = proc_friendly_name(pid, psi);
-        std::string exe_unix = proc_exe_unix_path(pid);
-        copy_utf8_to_wbuf(app_name, da.info.strAppName, CCH_RM_MAX_APP_NAME_ + 1);
+        if (same_alive) {
+            da.info.Process.ProcessStartTime = ticks_to_filetime(psi.start_ticks);
+            da.start_ticks = psi.start_ticks;
+            da.ppid = psi.ppid;
+            da.is_self = (pid == self_pid);
+            da.app_name = proc_friendly_name(pid, psi);
+            da.exe_unix = proc_exe_unix_path(pid);
+        } else {
+            da.info.Process.ProcessStartTime = sit->second.proc.ProcessStartTime;
+            da.start_ticks = 0;
+            da.ppid = 0;
+            da.is_self = false;
+            da.app_name = sit->second.app_name.empty() ? std::string("process") : sit->second.app_name;
+            da.exe_unix = sit->second.exe_unix;
+        }
+        copy_utf8_to_wbuf(da.app_name, da.info.strAppName, CCH_RM_MAX_APP_NAME_ + 1);
         da.info.strServiceShortName[0] = 0;
 
         da.info.ApplicationType = RM_APP_CONSOLE;
-        da.info.AppStatus = alive ? RM_STATUS_RUNNING : RM_STATUS_STOPPED;
+        da.info.AppStatus = same_alive ? RM_STATUS_RUNNING : RM_STATUS_STOPPED;
         da.info.TSSessionId = 1;
         da.info.bRestartable = da.is_self ? FALSE : TRUE;
 
         std::u16string empty_svc;
         for (const auto &flt : snap.filters) {
-            if (filter_matches_proc(flt, (DWORD)pid, da.info.Process.ProcessStartTime, app_name, exe_unix, empty_svc)) {
+            if (filter_matches_proc(flt, (DWORD)pid, da.info.Process.ProcessStartTime, da.app_name, da.exe_unix, empty_svc)) {
                 if (flt.action == RM_FILTER_ACTION_NO_SHUTDOWN) {
                     da.no_shutdown = true;
                     da.info.AppStatus |= RM_STATUS_SHUTDOWN_MASKED;
@@ -678,7 +727,7 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
         if (da.is_self) {
             reboot_reasons |= RM_REBOOT_DETECTED_SELF;
         }
-        out.push_back(da);
+        out.push_back(std::move(da));
     }
 }
 
@@ -767,6 +816,11 @@ static WINAPI DWORD tt_RmEndSession(DWORD dwSessionHandle)
             auto kit = rm_sessions_by_key.find(key_ascii);
             if (kit != rm_sessions_by_key.end() && kit->second == sess)
                 rm_sessions_by_key.erase(kit);
+            /* Evict any remaining secondary handles for this ended session so RmSession does not leak */
+            for (auto hit = rm_handles.begin(); hit != rm_handles.end(); ) {
+                if (hit->second.session == sess) hit = rm_handles.erase(hit);
+                else ++hit;
+            }
         }
     }
     return RM_ERR_SUCCESS;
@@ -884,7 +938,7 @@ static WINAPI DWORD tt_RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, 
         snap.processes = sess->processes;
         snap.services = sess->services;
         snap.filters = sess->filters;
-        snap.stopped_pids = sess->stopped_pids;
+        snap.stopped_procs = sess->stopped_procs;
     }
 
     std::vector<DiscoveredApp> apps;
@@ -928,7 +982,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         snap.processes = sess->processes;
         snap.services = sess->services;
         snap.filters = sess->filters;
-        snap.stopped_pids = sess->stopped_pids;
+        snap.stopped_procs = sess->stopped_procs;
     }
 
     if (fnStatus) fnStatus(0);
@@ -938,21 +992,43 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
     DWORD reboot_reasons = RM_REBOOT_NONE;
     discover_affected_apps(snap, apps, reboot_reasons);
 
-    std::vector<DWORD> newly_stopped;
+    std::vector<StoppedProcInfo> newly_stopped;
+    auto commit_stopped = [&]() {
+        if (newly_stopped.empty()) return;
+        tt::ScopedLock lock(rm_lock);
+        if (!sess->ended) {
+            for (auto &sp : newly_stopped)
+                sess->stopped_procs[sp.proc.dwProcessId] = std::move(sp);
+        }
+        newly_stopped.clear();
+    };
+
     pid_t self_pid = getpid();
     size_t total = apps.size();
     for (size_t i = 0; i < total; i++) {
-        if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
+        if (sess->cancelled.load(std::memory_order_acquire)) {
+            commit_stopped();
+            return RM_ERR_CANCELLED;
+        }
         const auto &da = apps[i];
         DWORD pid = da.info.Process.dwProcessId;
-        if (!da.no_shutdown && !da.is_self && pid > 1) {
+        if (!da.no_shutdown && !da.is_self && (da.info.AppStatus & RM_STATUS_RUNNING) &&
+            pid > 1 && pid <= (DWORD)INT_MAX) {
             /* Safety: only signal verified Titania child processes; never touch unrelated host OS processes */
             DWORD child_il = 0;
-            bool is_our_child = tt_spawn_child_il((pid_t)pid, &child_il) || (da.ppid == self_pid);
+            bool is_our_child = tt_spawn_child_il((pid_t)pid, &child_il);
+            if (!is_our_child && da.ppid == self_pid && da.start_ticks != 0) {
+                /* Re-verify ppid and start_ticks immediately before kill() to narrow PID-reuse TOCTOU */
+                ProcStatInfo cur_psi;
+                if (read_proc_stat((pid_t)pid, cur_psi) &&
+                    cur_psi.ppid == self_pid && cur_psi.start_ticks == da.start_ticks) {
+                    is_our_child = true;
+                }
+            }
             if (is_our_child) {
                 int sig = (lActionFlags & RM_FORCE_SHUTDOWN) ? SIGKILL : SIGTERM;
                 if (kill((pid_t)pid, sig) == 0 || errno == ESRCH) {
-                    newly_stopped.push_back(pid);
+                    newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
                 }
             }
         }
@@ -962,12 +1038,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         }
     }
 
-    if (!newly_stopped.empty()) {
-        tt::ScopedLock lock(rm_lock);
-        if (!sess->ended) {
-            for (DWORD pid : newly_stopped) sess->stopped_pids.insert(pid);
-        }
-    }
+    commit_stopped();
 
     if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
     if (fnStatus) fnStatus(100);

@@ -464,6 +464,16 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
         return false;
     }
 
+    /* Invoke file_placed callbacks before committing folder/files so an abort leaves state intact */
+    if (st->file_placed) {
+        for (const auto &fe : st->cur_folder.files) {
+            if (st->file_placed(&st->ccab, (char *)fe.name.c_str(), (LONG)fe.size, FALSE, st->pv) == -1) {
+                fci_set_erf(st, FCIERR_USER_ABORT, 0);
+                return false;
+            }
+        }
+    }
+
     FciFolder completed;
     completed.comp_type = st->cur_folder.comp_type;
     completed.blocks = std::move(st->cur_folder.blocks);
@@ -471,12 +481,6 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
 
     for (auto &fe : st->cur_folder.files) {
         fe.folder = folder_idx;
-        if (st->file_placed) {
-            if (st->file_placed(&st->ccab, (char *)fe.name.c_str(), (LONG)fe.size, FALSE, st->pv) == -1) {
-                fci_set_erf(st, FCIERR_USER_ABORT, 0);
-                return false;
-            }
-        }
         st->files.push_back(std::move(fe));
     }
 
@@ -503,6 +507,12 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
             }
+        }
+        if (next_ccab.cbReserveCFHeader > 60000u ||
+            next_ccab.cbReserveCFFolder > 255u ||
+            next_ccab.cbReserveCFData > 255u) {
+            fci_set_erf(st, FCIERR_CAB_FILE, 0);
+            return false;
         }
         next_cab_name.assign(next_ccab.szCab, strnlen(next_ccab.szCab, sizeof(next_ccab.szCab)));
         next_disk_name.assign(next_ccab.szDisk, strnlen(next_ccab.szDisk, sizeof(next_ccab.szDisk)));
@@ -554,13 +564,14 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
     /* CFFOLDER table placeholder */
     size_t folders_off = cab.size();
     size_t folder_rec_sz = 8u + st->ccab.cbReserveCFFolder;
-    size_t folders_bytes = 0;
+    size_t folders_bytes = 0, after_folders = 0;
     if (__builtin_mul_overflow(st->folders.size(), folder_rec_sz, &folders_bytes) ||
-        cab.size() + folders_bytes > 0x7FFFFFFFull) {
+        __builtin_add_overflow(folders_off, folders_bytes, &after_folders) ||
+        after_folders > 0x7FFFFFFFull) {
         fci_set_erf(st, FCIERR_CAB_FILE, 0);
         return false;
     }
-    cab.resize(folders_off + folders_bytes, 0);
+    cab.resize(after_folders, 0);
 
     /* CFFILE table */
     fci_patch32(cab, 16, (uint32_t)cab.size());
@@ -669,6 +680,8 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
         st->prev_disk.assign(st->ccab.szDisk, strnlen(st->ccab.szDisk, sizeof(st->ccab.szDisk)));
         st->ccab = next_ccab;
     } else {
+        st->prev_cab.clear();
+        st->prev_disk.clear();
         st->ccab.iCab++;
     }
     return true;
@@ -839,6 +852,7 @@ static CDECL BOOL tt_FCIFlushCabinet(void *hfci, BOOL fGetNextCab, fci_get_next_
 
 static CDECL BOOL tt_FCIDestroy(void *hfci)
 {
+    if (!hfci || !tt_mem_writable(hfci, sizeof(FCIHandle))) return FALSE;
     FCIHandle *fh = fci_of(hfci);
     if (!fh) return FALSE;
     FCIState *st = fh->st;
@@ -891,19 +905,21 @@ static bool safe_cab_relpath(const std::string &name)
     return true;
 }
 
-static bool flist_contains(const FILELIST_ *head, const char *name)
+static FILELIST_ *flist_find(FILELIST_ *head, const char *name)
 {
+    size_t name_len = strlen(name);
     int guard = 0;
-    for (const FILELIST_ *cur = head; cur && guard < 65536; guard++) {
+    for (FILELIST_ *cur = head; cur && guard < 65536; guard++) {
         if (!tt_mem_readable(cur, sizeof(FILELIST_))) break;
         if (cur->FileName) {
             size_t len = 0;
-            if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) && strcasecmp(cur->FileName, name) == 0)
-                return true;
+            if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) &&
+                len < 1024 && len == name_len && strncasecmp(cur->FileName, name, len) == 0)
+                return cur;
         }
         cur = cur->next;
     }
-    return false;
+    return nullptr;
 }
 
 static bool mkdirs_for_parent(const std::string &unix_file)
@@ -932,6 +948,7 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     if (!tt_safe_strnlen(szCabName, 1, 32768, &cab_len) || cab_len == 0 || cab_len >= 32768)
         return (LONG)0x80070057;
 
+    dest->Error = {};
     std::string cab_win(szCabName, cab_len);
     char *cab_unix = tt_win_to_unix(cab_win.c_str());
     if (!cab_unix) return (LONG)0x80004005; /* E_FAIL */
@@ -958,9 +975,12 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     std::string dst_win(dest->Destination, strnlen(dest->Destination, sizeof(dest->Destination)));
     bool do_fill = (dest->Operation & EXTRACT_FILLFILELIST_) != 0;
     bool do_extract = (dest->Operation & EXTRACT_EXTRACTFILES_) != 0;
+    uint64_t total_size = 0;
     dest->FileSize = 0;
 
     std::vector<bool> want(cab.files.size(), false);
+    std::vector<FILELIST_ *> nodes(cab.files.size(), nullptr);
+    bool any_want = false;
     FILELIST_ **tail = &dest->FileList;
     if (do_fill) {
         dest->FileList = nullptr;
@@ -969,10 +989,9 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
 
     for (size_t i = 0; i < cab.files.size(); i++) {
         const std::string &nm = cab.files[i].name;
-        if (flist_contains(dest->FilterList, nm.c_str())) continue;
-        bool selected = do_fill || flist_contains(dest->FileList, nm.c_str());
+        FILELIST_ *node = nullptr;
         if (do_fill) {
-            FILELIST_ *node = (FILELIST_ *)tt_heap_alloc(sizeof(FILELIST_), true);
+            node = (FILELIST_ *)tt_heap_alloc(sizeof(FILELIST_), true);
             char *fn = (char *)tt_heap_alloc(nm.size() + 1, false);
             if (!node || !fn) {
                 tt_heap_free(node);
@@ -983,21 +1002,35 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
             memcpy(fn, nm.c_str(), nm.size() + 1);
             node->FileName = fn;
             node->next = nullptr;
-            node->DoExtract = do_extract ? TRUE : FALSE;
+            /* Windows Extract: DoExtract=TRUE marks pending extraction; flipped to FALSE once extracted */
+            node->DoExtract = TRUE;
             *tail = node;
             tail = &node->next;
             dest->FileCount++;
+            total_size += cab.files[i].size;
+        } else {
+            node = flist_find(dest->FileList, nm.c_str());
         }
-        if (do_extract && selected && safe_cab_relpath(nm)) {
+        nodes[i] = node;
+
+        /* FilterList is an INCLUSION list on Windows (extracts matching files even without EXTRACT_EXTRACTFILES) */
+        bool in_filter = flist_find(dest->FilterList, nm.c_str()) != nullptr;
+        bool should_extract = (do_extract && node && node->DoExtract) ||
+                              (in_filter && (!node || node->DoExtract));
+        if (should_extract && safe_cab_relpath(nm)) {
             want[i] = true;
+            any_want = true;
         }
     }
 
-    if (!do_extract) {
+    if (!any_want) {
+        if (do_fill)
+            dest->FileSize = (total_size > (uint64_t)INT_MAX) ? INT_MAX : (INT)total_size;
         close(cfd);
         return 0; /* S_OK */
     }
 
+    uint64_t extracted_size = 0;
     std::vector<int> out_fds(cab.files.size(), -1);
     bool io_fail = false;
     bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) -> bool {
@@ -1018,7 +1051,7 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
             } while (fd < 0 && errno == EINTR);
             if (fd < 0) { io_fail = true; return false; }
             out_fds[idx] = fd;
-            snprintf(dest->CurrentFile, sizeof(dest->CurrentFile), "%s", rel.c_str());
+            snprintf(dest->CurrentFile, sizeof(dest->CurrentFile), "%s", full_win.c_str());
         }
         if (n > 0) {
             size_t off = 0;
@@ -1030,11 +1063,14 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
                 if (w <= 0) { io_fail = true; return false; }
                 off += (size_t)w;
             }
-            dest->FileSize += (INT)n;
+            extracted_size += n;
+            dest->FileSize = (extracted_size > (uint64_t)INT_MAX) ? INT_MAX : (INT)extracted_size;
         }
         if (last && out_fds[idx] >= 0) {
             close(out_fds[idx]);
             out_fds[idx] = -1;
+            if (nodes[idx] && tt_mem_writable(nodes[idx], sizeof(FILELIST_)))
+                nodes[idx]->DoExtract = FALSE;
         }
         return true;
     }, want);
@@ -1045,6 +1081,11 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
         dest->Error.oper = io_fail ? FDIERROR_TARGET_FILE : FDIERROR_CORRUPT_CABINET;
         dest->Error.error = TRUE;
         return (LONG)0x80004005; /* E_FAIL */
+    }
+    if (do_fill && !do_extract) {
+        /* When filling the list alongside a FilterList, report total_size if larger than extracted_size */
+        uint64_t rep = std::max(total_size, extracted_size);
+        dest->FileSize = (rep > (uint64_t)INT_MAX) ? INT_MAX : (INT)rep;
     }
     return 0; /* S_OK */
 }
@@ -1058,19 +1099,22 @@ static WINAPI void tt_DeleteExtractedFiles(SESSION_ *ps)
     while (cur && guard < 65536) {
         if (!tt_mem_readable(cur, sizeof(FILELIST_))) break;
         FILELIST_ *next = cur->next;
+        BOOL was_extracted = !cur->DoExtract;
         if (cur->FileName) {
-            size_t len = 0;
-            if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) && len > 0) {
-                std::string rel(cur->FileName, len);
-                if (safe_cab_relpath(rel)) {
-                    std::string full_win = dst_win;
-                    if (!full_win.empty() && full_win.back() != '\\' && full_win.back() != '/')
-                        full_win.push_back('\\');
-                    full_win += rel;
-                    char *up = tt_win_to_unix(full_win.c_str());
-                    if (up) {
-                        unlink(up);
-                        free(up);
+            if (was_extracted) {
+                size_t len = 0;
+                if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) && len > 0 && len < 1024) {
+                    std::string rel(cur->FileName, len);
+                    if (safe_cab_relpath(rel)) {
+                        std::string full_win = dst_win;
+                        if (!full_win.empty() && full_win.back() != '\\' && full_win.back() != '/')
+                            full_win.push_back('\\');
+                        full_win += rel;
+                        char *up = tt_win_to_unix(full_win.c_str());
+                        if (up) {
+                            unlink(up);
+                            free(up);
+                        }
                     }
                 }
             }
