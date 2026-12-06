@@ -3724,14 +3724,18 @@ static void test_imagehlp_integrity(void)
             CHECK(fnMapSum(pe_copy, &hs, &cs) == 0 && hs == cs && cs != 0);
         }
 
-        /* Enumerate with CERT_SECTION_TYPE_ANY, insufficient buffer, and type filters */
+        /* Enumerate with CERT_SECTION_TYPE_ANY, partial IndexCount (M6), and type filters */
         DWORD indices[4] = { 99, 99, 99, 99 };
         cnt = 0;
         CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 2);
-        SetLastError(0);
+        /* M6: MSDN ignores IndexCount when Indices == NULL */
         cnt = 0;
-        CHECK(!fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, indices, 1) &&
-              GetLastError() == ERROR_INSUFFICIENT_BUFFER && cnt == 2);
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 99) && cnt == 2);
+        /* M6: when Indices != NULL and IndexCount < match count, fills IndexCount entries and returns TRUE */
+        cnt = 0;
+        indices[0] = 99; indices[1] = 88;
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, indices, 1) &&
+              cnt == 2 && indices[0] == 0 && indices[1] == 88);
         cnt = 0;
         CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, indices, 4) &&
               cnt == 2 && indices[0] == 0 && indices[1] == 1);
@@ -3785,6 +3789,35 @@ static void test_imagehlp_integrity(void)
             BCryptDestroyHash(bh);
         }
 
+        /* H4: read-only handle (both CreateFileA GENERIC_READ and DuplicateHandle read-only) rejected on Add/Remove */
+        {
+            HANDLE h_ro = CreateFileA(pe_copy, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(h_ro != INVALID_HANDLE_VALUE);
+            if (h_ro != INVALID_HANDLE_VALUE) {
+                DWORD tmp_idx = 0;
+                SetLastError(0);
+                CHECK(!fnAdd(h_ro, c0, &tmp_idx) && GetLastError() == ERROR_ACCESS_DENIED);
+                SetLastError(0);
+                CHECK(!fnRemove(h_ro, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(h_ro);
+            }
+            HANDLE h_dup_ro = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), hf, GetCurrentProcess(), &h_dup_ro,
+                                  FILE_READ_DATA, FALSE, 0) && h_dup_ro != NULL);
+            if (h_dup_ro) {
+                DWORD tmp_idx = 0;
+                SetLastError(0);
+                CHECK(!fnAdd(h_dup_ro, c0, &tmp_idx) && GetLastError() == ERROR_ACCESS_DENIED);
+                SetLastError(0);
+                CHECK(!fnRemove(h_dup_ro, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                /* Reading via duplicated read-only handle still succeeds */
+                cnt = 99;
+                CHECK(fnEnum(h_dup_ro, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 2);
+                CloseHandle(h_dup_ro);
+            }
+        }
+
         /* Remove cert 0: cert 1 shifts to index 0 intact, checksum valid, digest unchanged */
         CHECK(fnRemove(hf, 0));
         cnt = 99;
@@ -3799,16 +3832,17 @@ static void test_imagehlp_integrity(void)
         CHECK(ih_hash_pe(fnDigest, sha_alg, hf, 0, cur_h0, NULL) && !memcmp(cur_h0, base_h0, 32));
         CHECK(ih_hash_pe(fnDigest, sha_alg, hf, all_flags, cur_hall, NULL) && !memcmp(cur_hall, base_hall, 32));
 
-        /* Remove last cert: file size restored, 0 certs, checksum valid, digest unchanged */
+        /* Remove last cert: file truncated to 8-byte-aligned pre-cert offset, 0 certs, checksum & digests unchanged */
         CHECK(fnRemove(hf, 0));
         cnt = 99;
         CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 0);
-        CHECK(GetFileSize(hf, NULL) == orig_size);
+        CHECK(GetFileSize(hf, NULL) == ((orig_size + 7u) & ~7u));
         {
             DWORD hs = 0, cs = 0;
             CHECK(fnMapSum(pe_copy, &hs, &cs) == 0 && hs == cs);
         }
         CHECK(ih_hash_pe(fnDigest, sha_alg, hf, 0, cur_h0, NULL) && !memcmp(cur_h0, base_h0, 32));
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, all_flags, cur_hall, NULL) && !memcmp(cur_hall, base_hall, 32));
         SetLastError(0);
         CHECK(!fnRemove(hf, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
 
@@ -3864,27 +3898,113 @@ static void test_imagehlp_integrity(void)
         DWORD syn_len = ih_build_synthetic_pe(syn_buf, sizeof syn_buf);
         CHECK(syn_len == sizeof syn_buf && ih_write_file(syn_path, syn_buf, syn_len));
 
-        /* DigestLevel flag sensitivity (imports, resources, debug) */
+        /* DigestLevel flag sensitivity (imports, resources, debug) + C1 Authenticode parity */
         if (sha_alg) {
             HANDLE hs = CreateFileA(syn_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
             CHECK(hs != INVALID_HANDLE_VALUE);
             if (hs != INVALID_HANDLE_VALUE) {
-                BYTE h_none[32], h_imp[32], h_rsrc[32], h_dbg[32];
-                DWORD b_none = 0, b_imp = 0, b_rsrc = 0, b_dbg = 0;
+                BYTE h_none[32], h_imp[32], h_rsrc[32], h_dbg[32], h_full[32], h_ref[32];
+                DWORD b_none = 0, b_imp = 0, b_rsrc = 0, b_dbg = 0, b_full = 0;
+                const DWORD full_lvl = CERT_PE_IMAGE_DIGEST_DEBUG_INFO | CERT_PE_IMAGE_DIGEST_RESOURCES |
+                                       CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO | CERT_PE_IMAGE_DIGEST_NON_PE_INFO;
                 CHECK(ih_hash_pe(fnDigest, sha_alg, hs, 0, h_none, &b_none));
                 CHECK(ih_hash_pe(fnDigest, sha_alg, hs, CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO, h_imp, &b_imp));
                 CHECK(ih_hash_pe(fnDigest, sha_alg, hs, CERT_PE_IMAGE_DIGEST_RESOURCES, h_rsrc, &b_rsrc));
                 CHECK(ih_hash_pe(fnDigest, sha_alg, hs, CERT_PE_IMAGE_DIGEST_DEBUG_INFO, h_dbg, &b_dbg));
+                CHECK(ih_hash_pe(fnDigest, sha_alg, hs, full_lvl, h_full, &b_full));
                 CHECK(b_imp > b_none && memcmp(h_imp, h_none, 32) != 0);
                 CHECK(b_rsrc > b_none && memcmp(h_rsrc, h_none, 32) != 0);
                 CHECK(b_dbg > b_none && memcmp(h_dbg, h_none, 32) != 0);
+
+                /* C1: Independent Authenticode PE SHA-256 (omit 4B CheckSum and 8B SecurityDirectory,
+                 * keep SizeOfInitializedData/SizeOfImage, include full header padding up to SizeOfHeaders) */
+                {
+                    IMAGE_NT_HEADERS *snt = (IMAGE_NT_HEADERS *)(syn_buf + 0x80);
+                    DWORD cks_off = (DWORD)((BYTE *)&snt->OptionalHeader.CheckSum - syn_buf);
+                    DWORD sec_off = (DWORD)((BYTE *)&snt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY] - syn_buf);
+                    BCRYPT_HASH_HANDLE rh = NULL;
+                    CHECK(BCryptCreateHash(sha_alg, &rh, NULL, 0, NULL, 0, 0) == 0);
+                    CHECK(BCryptHashData(rh, syn_buf, cks_off, 0) == 0);
+                    CHECK(BCryptHashData(rh, syn_buf + cks_off + 4, sec_off - (cks_off + 4), 0) == 0);
+                    CHECK(BCryptHashData(rh, syn_buf + sec_off + 8, syn_len - (sec_off + 8), 0) == 0);
+                    CHECK(BCryptFinishHash(rh, h_ref, 32, 0) == 0);
+                    BCryptDestroyHash(rh);
+                    CHECK(b_full == syn_len - 12 && !memcmp(h_full, h_ref, 32));
+                }
                 CloseHandle(hs);
+            }
+
+            /* C1: Tampering SizeOfImage MUST change the digest; non-8B-aligned PE unsigned == signed digest */
+            {
+                char c1_path[MAX_PATH];
+                CHECK(GetTempFileNameA(tmp_dir, "c1t", 0, c1_path) != 0);
+                BYTE mod_buf[0xC05];
+                memcpy(mod_buf, syn_buf, 0xC00);
+                /* Modify SizeOfImage */
+                ((IMAGE_NT_HEADERS *)(mod_buf + 0x80))->OptionalHeader.SizeOfImage = 0x9000;
+                CHECK(ih_write_file(c1_path, mod_buf, 0xC00));
+                HANDLE hc = CreateFileA(c1_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                BYTE h_orig[32], h_tamper[32];
+                const DWORD full_lvl = CERT_PE_IMAGE_DIGEST_DEBUG_INFO | CERT_PE_IMAGE_DIGEST_RESOURCES |
+                                       CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO | CERT_PE_IMAGE_DIGEST_NON_PE_INFO;
+                CHECK(hc != INVALID_HANDLE_VALUE);
+                if (hc != INVALID_HANDLE_VALUE) {
+                    HANDLE ho = CreateFileA(syn_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                    CHECK(ho != INVALID_HANDLE_VALUE);
+                    if (ho != INVALID_HANDLE_VALUE) {
+                        CHECK(ih_hash_pe(fnDigest, sha_alg, ho, full_lvl, h_orig, NULL));
+                        CHECK(ih_hash_pe(fnDigest, sha_alg, hc, full_lvl, h_tamper, NULL));
+                        CHECK(memcmp(h_orig, h_tamper, 32) != 0);
+                        CloseHandle(ho);
+                    }
+                    CloseHandle(hc);
+                }
+
+                /* Non-8-byte-aligned PE (0xC05 bytes: 5 trailing overlay bytes): unsigned digest == signed digest */
+                memcpy(mod_buf, syn_buf, 0xC00);
+                memcpy(mod_buf + 0xC00, "OVLY5", 5);
+                CHECK(ih_write_file(c1_path, mod_buf, sizeof mod_buf));
+                hc = CreateFileA(c1_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                CHECK(hc != INVALID_HANDLE_VALUE);
+                if (hc != INVALID_HANDLE_VALUE) {
+                    BYTE h_unsig[32], h_sig[32];
+                    CHECK(ih_hash_pe(fnDigest, sha_alg, hc, full_lvl, h_unsig, NULL));
+                    BYTE cw[24];
+                    memset(cw, 0, sizeof cw);
+                    WIN_CERTIFICATE *wcp = (WIN_CERTIFICATE *)cw;
+                    wcp->dwLength = 17;
+                    wcp->wRevision = WIN_CERT_REVISION_2_0;
+                    wcp->wCertificateType = WIN_CERT_TYPE_PKCS_SIGNED_DATA;
+                    memcpy(wcp->bCertificate, "123456789", 9);
+                    DWORD widx = 99;
+                    CHECK(fnAdd(hc, wcp, &widx) && widx == 0);
+                    CHECK(ih_hash_pe(fnDigest, sha_alg, hc, full_lvl, h_sig, NULL));
+                    CHECK(!memcmp(h_unsig, h_sig, 32));
+                    CloseHandle(hc);
+                }
+                DeleteFileA(c1_path);
             }
         }
 
-        /* GetImageConfigInformation + SetImageConfigInformation + UnMapAndLoad checksum recompute */
+        /* GetImageConfigInformation + H1 small-struct guard + M3 slot bound + SetImageConfigInformation */
         LOADED_IMAGE li = { 0 };
         CHECK(fnMapAndLoad(syn_path, NULL, &li, FALSE, TRUE));
+        /* H1: Legacy caller with smaller Size=72 struct must NOT overwrite guard bytes past offset 72 */
+        {
+            struct {
+                BYTE cfg_bytes[72];
+                DWORD guard[16];
+            } small_buf;
+            memset(small_buf.cfg_bytes, 0, sizeof small_buf.cfg_bytes);
+            for (int g = 0; g < 16; g++) small_buf.guard[g] = 0xDEADBEEFu;
+            *(DWORD *)small_buf.cfg_bytes = 72u;
+            CHECK(fnGetCfg(&li, (PIMAGE_LOAD_CONFIG_DIRECTORY)small_buf.cfg_bytes));
+            CHECK(*(DWORD *)small_buf.cfg_bytes == 72u);
+            CHECK(*(DWORD *)(small_buf.cfg_bytes + 4) == 0x55AA1234u);
+            int guard_intact = 1;
+            for (int g = 0; g < 16; g++) if (small_buf.guard[g] != 0xDEADBEEFu) guard_intact = 0;
+            CHECK(guard_intact);
+        }
         IMAGE_LOAD_CONFIG_DIRECTORY cfg;
         memset(&cfg, 0, sizeof cfg);
         CHECK(fnGetCfg(&li, &cfg));
@@ -3957,6 +4077,95 @@ static void test_imagehlp_integrity(void)
             CHECK(li.FileHeader->FileHeader.TimeDateStamp == 0x12345678u);
             CHECK(fnUnMapAndLoad(&li));
         }
+
+        /* M1: 64-bit alignment wraparound in ReBaseImage64 rejected */
+        {
+            ULONG os = 0, ns = 0;
+            ULONG64 ob = 0, nb = 0xFFFFFFFFFFFFF000ULL;
+            SetLastError(0);
+            CHECK(!fnReBase64(syn_path, NULL, TRUE, FALSE, FALSE, 0, &os, &ob, &ns, &nb, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+
+        /* M3: SetImageConfigInformation rejects write larger than existing load-config slot */
+        {
+            char m3_path[MAX_PATH];
+            CHECK(GetTempFileNameA(tmp_dir, "m3c", 0, m3_path) != 0);
+            BYTE m3_buf[0xC00];
+            ih_build_synthetic_pe(m3_buf, sizeof m3_buf);
+            IMAGE_NT_HEADERS *m3_nt = (IMAGE_NT_HEADERS *)(m3_buf + 0x80);
+            m3_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size = 72u;
+            *(DWORD *)(m3_buf + 0x600) = 72u;
+            memset(m3_buf + 0x600 + 72, 0xA5, 32); /* adjacent .rdata sentinel */
+            CHECK(ih_write_file(m3_path, m3_buf, sizeof m3_buf));
+            CHECK(fnMapAndLoad(m3_path, NULL, &li, FALSE, FALSE));
+            IMAGE_LOAD_CONFIG_DIRECTORY big_cfg;
+            memset(&big_cfg, 0x33, sizeof big_cfg);
+            big_cfg.Size = sizeof(big_cfg);
+            SetLastError(0);
+            CHECK(!fnSetCfg(&li, &big_cfg) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+            /* Adjacent .rdata bytes untouched */
+            int rdata_ok = 1;
+            for (int k = 0; k < 32; k++) if (li.MappedAddress[0x600 + 72 + k] != 0xA5) rdata_ok = 0;
+            CHECK(rdata_ok);
+            CHECK(fnUnMapAndLoad(&li));
+            DeleteFileA(m3_path);
+        }
+
+        /* H2: Corrupt relocation block (SizeOfBlock < 8, and mid-table OOB) leaves PE completely untouched */
+        {
+            char h2_path[MAX_PATH];
+            CHECK(GetTempFileNameA(tmp_dir, "h2r", 0, h2_path) != 0);
+            BYTE h2_buf[0xC00];
+            ih_build_synthetic_pe(h2_buf, sizeof h2_buf);
+            /* Block 0 valid (relocates RVA 0x1010), Block 1 OOB RVA 0x99990000 */
+            IMAGE_NT_HEADERS *h2_nt = (IMAGE_NT_HEADERS *)(h2_buf + 0x80);
+            IMAGE_BASE_RELOCATION *r0 = (IMAGE_BASE_RELOCATION *)(h2_buf + 0xA00);
+            r0->VirtualAddress = 0x1000; r0->SizeOfBlock = 12;
+#ifdef _WIN64
+            *(WORD *)(h2_buf + 0xA08) = (WORD)((IMAGE_REL_BASED_DIR64 << 12) | 0x010);
+#else
+            *(WORD *)(h2_buf + 0xA08) = (WORD)((IMAGE_REL_BASED_HIGHLOW << 12) | 0x010);
+#endif
+            *(WORD *)(h2_buf + 0xA0A) = 0;
+            IMAGE_BASE_RELOCATION *r1 = (IMAGE_BASE_RELOCATION *)(h2_buf + 0xA0C);
+            r1->VirtualAddress = 0x99990000u; r1->SizeOfBlock = 12;
+            *(WORD *)(h2_buf + 0xA14) = (WORD)((IMAGE_REL_BASED_HIGHLOW << 12) | 0x010);
+            *(WORD *)(h2_buf + 0xA16) = 0;
+            h2_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = 24;
+            CHECK(ih_write_file(h2_path, h2_buf, sizeof h2_buf));
+
+            ULONG os = 0, ns = 0;
+            ULONG64 ob = 0;
+#ifdef _WIN64
+            ULONG64 nb = 0x0000000160000000ULL;
+            ULONGLONG orig_ptr = *(ULONGLONG *)(h2_buf + 0x410);
+#else
+            ULONG64 nb = 0x30000000ULL;
+            DWORD orig_ptr = *(DWORD *)(h2_buf + 0x410);
+#endif
+            SetLastError(0);
+            CHECK(!fnReBase64(h2_path, NULL, TRUE, FALSE, FALSE, 0, &os, &ob, &ns, &nb, 0x99887766u) &&
+                  GetLastError() == ERROR_INVALID_DATA);
+            /* File on disk must be byte-for-byte untouched (block 0 was NOT applied!) */
+            CHECK(fnMapAndLoad(h2_path, NULL, &li, FALSE, TRUE));
+#ifdef _WIN64
+            CHECK(*(ULONGLONG *)(li.MappedAddress + 0x410) == orig_ptr);
+#else
+            CHECK(*(DWORD *)(li.MappedAddress + 0x410) == orig_ptr);
+#endif
+            CHECK(!memcmp(li.MappedAddress, h2_buf, sizeof h2_buf));
+            CHECK(fnUnMapAndLoad(&li));
+
+            /* Also SizeOfBlock = 4 (< 8) rejected cleanly without infinite loop */
+            r0->SizeOfBlock = 4;
+            h2_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = 12;
+            CHECK(ih_write_file(h2_path, h2_buf, sizeof h2_buf));
+            SetLastError(0);
+            CHECK(!fnReBase64(h2_path, NULL, TRUE, FALSE, FALSE, 0, &os, &ob, &ns, &nb, 0) &&
+                  GetLastError() == ERROR_INVALID_DATA);
+            DeleteFileA(h2_path);
+        }
         DeleteFileA(syn_path);
     }
 
@@ -4027,6 +4236,45 @@ static void test_imagehlp_integrity(void)
                 req = 0;
                 SetLastError(0);
                 CHECK(!fnGetData(hb, 0, NULL, &req) && GetLastError() == ERROR_INVALID_DATA);
+                CloseHandle(hb);
+            }
+        }
+
+        /* L5: Stripped signature (sec_dir Size == 0 with stale non-zero VirtualAddress) -> 0 certs */
+        {
+            memset(bad_pe, 0, sizeof bad_pe);
+            ih_build_synthetic_pe(bad_pe, 0xC00);
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(bad_pe + 0x80);
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0xC00;
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size = 0;
+            CHECK(ih_write_file(bad_path, bad_pe, 0xC00));
+            hb = CreateFileA(bad_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hb != INVALID_HANDLE_VALUE);
+            if (hb != INVALID_HANDLE_VALUE) {
+                cnt = 99;
+                CHECK(fnEnum(hb, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 0);
+                CloseHandle(hb);
+            }
+        }
+
+        /* M7: Security directory placed before a section must be rejected by ImageRemoveCertificate */
+        {
+            memset(bad_pe, 0, sizeof bad_pe);
+            ih_build_synthetic_pe(bad_pe, 0xC00);
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(bad_pe + 0x80);
+            /* Put fake cert table inside header slack at 0x380 (before .text at 0x400) */
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0x380;
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size = 16;
+            WIN_CERTIFICATE *wc = (WIN_CERTIFICATE *)(bad_pe + 0x380);
+            wc->dwLength = 16;
+            wc->wRevision = WIN_CERT_REVISION_2_0;
+            wc->wCertificateType = WIN_CERT_TYPE_PKCS_SIGNED_DATA;
+            CHECK(ih_write_file(bad_path, bad_pe, 0xC00));
+            hb = CreateFileA(bad_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hb != INVALID_HANDLE_VALUE);
+            if (hb != INVALID_HANDLE_VALUE) {
+                SetLastError(0);
+                CHECK(!fnRemove(hb, 0) && GetLastError() == ERROR_INVALID_DATA);
                 CloseHandle(hb);
             }
         }
