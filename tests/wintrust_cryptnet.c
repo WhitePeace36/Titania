@@ -4872,7 +4872,8 @@ static void test_fwpuclnt_428(void)
             total += got;
             if (batch[0]->saContextId == saId1) {
                 CHECK(batch[0]->inboundSa && batch[0]->inboundSa->saDirection == 1 &&
-                      batch[0]->inboundSa->traffic.localV4Address == 0xC0A80102u &&
+                      batch[0]->inboundSa->traffic.localV4Address == 0xC0A80101u &&
+                      batch[0]->inboundSa->traffic.remoteV4Address == 0xC0A80102u &&
                       batch[0]->inboundSa->saBundle.numSAs == 1 &&
                       batch[0]->inboundSa->saBundle.saList[0].spi == 0x11223344u &&
                       batch[0]->inboundSa->saBundle.ipsecId &&
@@ -4908,6 +4909,33 @@ static void test_fwpuclnt_428(void)
     CHECK(p_IPsecSaContextDeleteById0(eng, saId2) == 0, "IPsecSaContextDeleteById0 #2");
     CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 0 && stats.totalSasDeleted >= 2,
           "IPsecGetStatistics0 activeSas==0 totalSasDeleted>=2");
+
+    /* Review regressions: dynamic session SetOption rejected, keyword 0x20 accepted, LayerSetSecurityInfo in txn rejected */
+    {
+        T428_VALUE0 vkw;
+        memset(&vkw, 0, sizeof vkw);
+        vkw.type = 3; /* FWP_UINT32 */
+        vkw.uint32 = 0x20u; /* FWPM_NET_EVENT_KEYWORD_PORT_SCANNING_DROP */
+        CHECK(p_FwpmEngineSetOption0(eng, 1 /* FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS */, &vkw) == 0,
+              "FwpmEngineSetOption0 accepts keyword 0x20");
+
+        T428_SESSION0 ds;
+        memset(&ds, 0, sizeof ds);
+        ds.flags = 1; /* FWPM_SESSION_FLAG_DYNAMIC */
+        HANDLE dynEng = NULL;
+        CHECK(p_FwpmEngineOpen0(NULL, 10, NULL, &ds, &dynEng) == 0 && dynEng, "FwpmEngineOpen0 dynamic for opt check");
+        if (dynEng) {
+            CHECK(p_FwpmEngineSetOption0(dynEng, 1, &vkw) == 0x8032000Bu,
+                  "FwpmEngineSetOption0 on dynamic session -> FWP_E_DYNAMIC_SESSION_IN_PROGRESS");
+            p_FwpmEngineClose0(dynEng);
+        }
+
+        CHECK(p_FwpmTransactionBegin0(eng, 0) == 0, "FwpmTransactionBegin0 for LayerSetSecurityInfo");
+        const GUID layKey = { 0xc38d57d1, 0x05a7, 0x4c33, { 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82 } };
+        CHECK(p_FwpmLayerSetSecurityInfoByKey0(eng, &layKey, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == 0x8032000Eu,
+              "FwpmLayerSetSecurityInfoByKey0 inside txn -> FWP_E_TXN_IN_PROGRESS");
+        CHECK(p_FwpmTransactionAbort0(eng) == 0, "FwpmTransactionAbort0 for LayerSetSecurityInfo");
+    }
 
     CHECK(p_FwpmEngineClose0(eng) == 0, "FwpmEngineClose0");
     FreeLibrary(mod);
@@ -5032,7 +5060,7 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
 
         lnk.pwszUrl = (LPWSTR)nihongo;
         sz = 99;
-        CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && GetLastError() == CRYPT_E_INVALID_IA5_STRING && sz == 0, "428: LinkEnc bad IA5");
+        CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && GetLastError() == CRYPT_E_INVALID_IA5_STRING && sz == 7, "428: LinkEnc bad IA5");
 
         lnk.pwszUrl = url;
         sz = sizeof buf;
@@ -5612,6 +5640,109 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
         }
         if (pSpUnreg && pSpDllReg) {
             CHECK(pSpUnreg() == S_OK && pSpDllReg() == S_OK, "428: SoftpubUnregister + softpub!DllRegisterServer");
+        }
+    }
+
+    /* Review regressions for WVTAsn1 strict DER, IA5 offset, overlap decode, and duplicate <hash> CDF tags */
+    {
+        /* Indefinite-length BER rejected with CRYPT_E_ASN1_CORRUPT (0x80093103) */
+        const BYTE indefFc[] = { 0x30, 0x80, 0x01, 0x01, 0xFF, 0x01, 0x01, 0x00, 0x00, 0x00 };
+        DWORD dsz = 0;
+        if (pFcDec) {
+            CHECK(!pFcDec(X509_ASN_ENCODING, NULL, indefFc, sizeof indefFc, 0, NULL, &dsz) &&
+                  GetLastError() == 0x80093103u, "428: FcDec rejects BER indefinite length");
+        }
+        /* Empty EXPLICIT wrapper rejected with CRYPT_E_ASN1_EOD (0x80093102) */
+        const BYTE emptyFileLink[] = { 0xA2, 0x00 };
+        if (pLnkDec) {
+            CHECK(!pLnkDec(X509_ASN_ENCODING, NULL, emptyFileLink, sizeof emptyFileLink, 0, NULL, &dsz) &&
+                  GetLastError() == 0x80093102u, "428: LinkDec rejects empty A2 00 wrapper");
+        }
+        const BYTE emptyOpusProg[] = { 0x30, 0x02, 0xA0, 0x00 };
+        if (pOpDec) {
+            CHECK(!pOpDec(X509_ASN_ENCODING, NULL, emptyOpusProg, sizeof emptyOpusProg, 0, NULL, &dsz) &&
+                  GetLastError() == 0x80093102u, "428: OpusDec rejects empty A0 00 wrapper");
+        }
+        /* IA5 error reports 0-based index of failing character in *pcbEncoded */
+        if (pLnkEnc) {
+            static const WCHAR badAt7[] = { 'h','t','t','p',':','/','/', 0x00E9, 0 };
+            SPC_LINK lnk7;
+            memset(&lnk7, 0, sizeof lnk7);
+            lnk7.dwLinkChoice = SPC_URL_LINK_CHOICE;
+            lnk7.pwszUrl = (LPWSTR)badAt7;
+            BYTE eb[64];
+            DWORD esz = sizeof eb;
+            CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk7, eb, &esz) &&
+                  GetLastError() == CRYPT_E_INVALID_IA5_STRING && esz == 7,
+                  "428: LinkEnc bad IA5 at index 7 sets *pcbEncoded==7 (got %lu)", (unsigned long)esz);
+        }
+        /* Non-minimal OID subidentifier (0x80) rejected with CRYPT_E_ASN1_CORRUPT */
+        if (pIdDec) {
+            const BYTE badOidInd[] = {
+                0x30, 0x13,
+                  0x30, 0x05, 0x06, 0x03, 0x2A, 0x80, 0x01,
+                  0x30, 0x0A, 0x30, 0x04, 0x06, 0x02, 0x2A, 0x01, 0x04, 0x02, 0xAA, 0xBB
+            };
+            CHECK(!pIdDec(X509_ASN_ENCODING, NULL, badOidInd, sizeof badOidInd, 0, NULL, &dsz) &&
+                  GetLastError() == 0x80093103u, "428: IndDec rejects non-minimal OID subid");
+        }
+        /* Overlapping pbEncoded/pvStructInfo decodes cleanly when NOCOPY is not set */
+        if (pCvEnc && pCvDec) {
+            BYTE payload[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+            CAT_NAMEVALUE nvIn;
+            nvIn.pwszTag = (LPWSTR)L"OVL";
+            nvIn.fdwFlags = 0x10010001u;
+            nvIn.Value.cbData = sizeof payload;
+            nvIn.Value.pbData = payload;
+            BYTE overlapBuf[512];
+            DWORD encSz = sizeof overlapBuf;
+            if (pCvEnc(X509_ASN_ENCODING, NULL, &nvIn, overlapBuf, &encSz)) {
+                DWORD decSz = sizeof overlapBuf;
+                CHECK(pCvDec(X509_ASN_ENCODING, NULL, overlapBuf, encSz, 0, overlapBuf, &decSz),
+                      "428: NvDec handles overlapping pbEncoded/pvStructInfo");
+                const CAT_NAMEVALUE *nvOut = (const CAT_NAMEVALUE *)overlapBuf;
+                CHECK(nvOut->pwszTag && wcscmp(nvOut->pwszTag, L"OVL") == 0 &&
+                      nvOut->Value.cbData == 4 && nvOut->Value.pbData &&
+                      memcmp(nvOut->Value.pbData, payload, 4) == 0,
+                      "428: NvDec overlapping decode preserved tag and value");
+            }
+        }
+        /* Duplicate <hash>=fileN CDF entries advance cleanly to EOF without looping */
+        typedef CRYPTCATCDF *(WINAPI *cdf_open_t)(LPWSTR, PFN_CDF_PARSE_ERROR_CALLBACK);
+        typedef BOOL (WINAPI *cdf_close_t)(CRYPTCATCDF *);
+        typedef LPWSTR (WINAPI *cdf_enum_tag_ex_t)(CRYPTCATCDF *, LPWSTR, PFN_CDF_PARSE_ERROR_CALLBACK, CRYPTCATMEMBER **, BOOL, LPVOID);
+        cdf_open_t pCdfOpen = (cdf_open_t)GetProcAddress(wt, "CryptCATCDFOpen");
+        cdf_close_t pCdfClose = (cdf_close_t)GetProcAddress(wt, "CryptCATCDFClose");
+        cdf_enum_tag_ex_t pCdfTagEx = (cdf_enum_tag_ex_t)GetProcAddress(wt, "CryptCATCDFEnumMembersByCDFTagEx");
+        if (pCdfOpen && pCdfClose && pCdfTagEx) {
+            WCHAR f1[MAX_PATH], f2[MAX_PATH], cdfPath[MAX_PATH], catPath[MAX_PATH];
+            swprintf(f1, MAX_PATH, L"%ls\\dup_h1.bin", tmp_dir);
+            swprintf(f2, MAX_PATH, L"%ls\\dup_h2.bin", tmp_dir);
+            swprintf(cdfPath, MAX_PATH, L"%ls\\dup_hash.cdf", tmp_dir);
+            swprintf(catPath, MAX_PATH, L"%ls\\dup_hash.cat", tmp_dir);
+            HANDLE hf = CreateFileW(f1, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD nw = 0; WriteFile(hf, "ONE-428", 7, &nw, NULL); CloseHandle(hf); }
+            hf = CreateFileW(f2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD nw = 0; WriteFile(hf, "TWO-428", 7, &nw, NULL); CloseHandle(hf); }
+            char cdfTxt[1024];
+            snprintf(cdfTxt, sizeof cdfTxt,
+                     "[CatalogHeader]\r\nName=dup_hash.cat\r\nResultDir=%ls\r\nPublicVersion=0x1\r\n"
+                     "[CatalogFiles]\r\n<hash>=dup_h1.bin\r\n<hash>=dup_h2.bin\r\n", tmp_dir);
+            hf = CreateFileW(cdfPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD nw = 0; WriteFile(hf, cdfTxt, (DWORD)strlen(cdfTxt), &nw, NULL); CloseHandle(hf); }
+            CRYPTCATCDF *cdf = pCdfOpen(cdfPath, NULL);
+            CHECK(cdf != NULL, "428: dup <hash> CDF open");
+            if (cdf) {
+                LPWSTR tag = NULL;
+                CRYPTCATMEMBER *mem = NULL;
+                int count = 0;
+                while (count < 5 && (tag = pCdfTagEx(cdf, tag, NULL, &mem, FALSE, NULL)) != NULL) {
+                    count++;
+                }
+                CHECK(count == 2, "428: dup <hash> CDF enumerated exactly 2 members (got %d)", count);
+                pCdfClose(cdf);
+            }
+            DeleteFileW(f1); DeleteFileW(f2); DeleteFileW(cdfPath); DeleteFileW(catPath);
         }
     }
 

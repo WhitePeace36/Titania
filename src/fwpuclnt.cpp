@@ -1253,16 +1253,16 @@ DWORD read_acl_in(const void *p, std::vector<uint8_t> &out)
     if ((hdr.AclRevision < 2 || hdr.AclRevision > 4) || hdr.AclSize < sizeof hdr || (hdr.AclSize & 3u) != 0)
         return ERROR_INVALID_ACL_;
     if (!tt_mem_readable(p, hdr.AclSize)) return ERROR_INVALID_ACL_;
-    const uint8_t *raw = (const uint8_t *)p;
+    std::vector<uint8_t> tmp((const uint8_t *)p, (const uint8_t *)p + hdr.AclSize);
     size_t off = sizeof hdr;
     for (UINT16 i = 0; i < hdr.AceCount; i++) {
-        if (off + 4 > hdr.AclSize) return ERROR_INVALID_ACL_;
+        if (off + 4 > tmp.size()) return ERROR_INVALID_ACL_;
         UINT16 ace_sz = 0;
-        memcpy(&ace_sz, raw + off + 2, 2);
-        if (ace_sz < 4 || off + ace_sz > hdr.AclSize) return ERROR_INVALID_ACL_;
+        memcpy(&ace_sz, tmp.data() + off + 2, 2);
+        if (ace_sz < 4 || (ace_sz & 3u) != 0 || off + ace_sz > tmp.size()) return ERROR_INVALID_ACL_;
         off += ace_sz;
     }
-    out.assign(raw, raw + hdr.AclSize);
+    out = std::move(tmp);
     return 0;
 }
 
@@ -1277,7 +1277,7 @@ DWORD read_sd_in(const void *p, SecurityDescRec &out)
     if (rel.Control & SE_SELF_RELATIVE_) {
         const uint8_t *base = (const uint8_t *)p;
         auto rel_ptr = [&](UINT32 off) -> const uint8_t * {
-            if (off < sizeof(SD_RELATIVE_W) || off > MAX_OBJECT_PAYLOAD) return nullptr;
+            if (off < sizeof(SD_RELATIVE_W) || (off & 3u) != 0 || off > MAX_OBJECT_PAYLOAD) return nullptr;
             if ((uintptr_t)base > UINTPTR_MAX - off) return nullptr;
             return base + off;
         };
@@ -2128,13 +2128,9 @@ struct FwpEngine {
 
     void collect_notifs_locked(const PendingChange &ch, std::vector<DispatchedNotif> &out)
     {
-        auto self = std::this_thread::get_id();
         for (const auto &kv : subs) {
             const auto &sub = kv.second;
-            if (matches_subscription(*sub, ch)) {
-                sub->active_tids.push_back(self);
-                out.push_back(DispatchedNotif{ sub, ch });
-            }
+            if (matches_subscription(*sub, ch)) out.push_back(DispatchedNotif{ sub, ch });
         }
     }
 
@@ -2871,16 +2867,26 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
     rec.mm_sa_id = b.mmSaId;
     rec.pfs_group = b.pfsGroup;
 
+    size_t payload = 0;
+    auto add_payload = [&](size_t n) -> bool {
+        size_t next = 0;
+        if (__builtin_add_overflow(payload, n, &next) || next > MAX_OBJECT_PAYLOAD) return false;
+        payload = next;
+        return true;
+    };
+
     if (b.ipsecId) {
         IPSEC_ID0_W id = {};
         if (DWORD e = probe_read_struct(b.ipsecId, id)) return e;
         DWORD err = 0;
         if (id.mmTargetName) {
             if (!probe_read_wstr(id.mmTargetName, rec.ipsec_id.mm_target, err)) return err;
+            if (!add_payload((rec.ipsec_id.mm_target.size() + 1) * sizeof(WCHAR))) return FWP_E_INVALID_PARAMETER_;
             rec.ipsec_id.has_mm_target = true;
         }
         if (id.emTargetName) {
             if (!probe_read_wstr(id.emTargetName, rec.ipsec_id.em_target, err)) return err;
+            if (!add_payload((rec.ipsec_id.em_target.size() + 1) * sizeof(WCHAR))) return FWP_E_INVALID_PARAMETER_;
             rec.ipsec_id.has_em_target = true;
         }
         if (id.numTokens > 0 && !id.tokens) return FWP_E_NULL_POINTER_;
@@ -2889,6 +2895,7 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
             size_t tbytes = 0;
             if (__builtin_mul_overflow((size_t)id.numTokens, sizeof(IPSEC_TOKEN0_W), &tbytes))
                 return FWP_E_INVALID_PARAMETER_;
+            if (!add_payload(tbytes)) return FWP_E_INVALID_PARAMETER_;
             if (!tt_mem_readable(id.tokens, tbytes)) return FWP_E_INVALID_PARAMETER_;
             rec.ipsec_id.tokens.resize(id.numTokens);
             memcpy(rec.ipsec_id.tokens.data(), id.tokens, tbytes);
@@ -2901,6 +2908,7 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
     if (b.keyModuleState) {
         IPSEC_KEYMODULE_STATE0_W kms = {};
         if (DWORD e = probe_read_struct(b.keyModuleState, kms)) return e;
+        if (!add_payload(kms.stateBlob.size)) return FWP_E_INVALID_PARAMETER_;
         if (DWORD e = probe_read_bytes(kms.stateBlob.data, kms.stateBlob.size, rec.key_module_blob)) return e;
         rec.key_module_key = kms.keyModuleKey;
         rec.has_key_module_state = true;
@@ -2929,6 +2937,7 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
                         if (DWORD e = probe_read_struct(ai.authTransform.cryptoModuleId, item.auth_mod)) return e;
                         item.has_auth_mod = true;
                     }
+                    if (!add_payload(ai.authKey.size)) return FWP_E_INVALID_PARAMETER_;
                     if (DWORD e = probe_read_bytes(ai.authKey.data, ai.authKey.size, item.auth_key)) return e;
                     item.has_info = true;
                 }
@@ -2942,6 +2951,7 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
                         if (DWORD e = probe_read_struct(ci.cipherTransform.cryptoModuleId, item.cipher_mod)) return e;
                         item.has_cipher_mod = true;
                     }
+                    if (!add_payload(ci.cipherKey.size)) return FWP_E_INVALID_PARAMETER_;
                     if (DWORD e = probe_read_bytes(ci.cipherKey.data, ci.cipherKey.size, item.cipher_key)) return e;
                     item.has_info = true;
                 }
@@ -2955,6 +2965,7 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
                         if (DWORD e = probe_read_struct(aci.saCipherInformation.cipherTransform.cryptoModuleId, item.cipher_mod)) return e;
                         item.has_cipher_mod = true;
                     }
+                    if (!add_payload(aci.saCipherInformation.cipherKey.size)) return FWP_E_INVALID_PARAMETER_;
                     if (DWORD e = probe_read_bytes(aci.saCipherInformation.cipherKey.data, aci.saCipherInformation.cipherKey.size, item.cipher_key))
                         return e;
                     item.auth_id = aci.saAuthInformation.authTransform.authTransformId;
@@ -2962,6 +2973,7 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
                         if (DWORD e = probe_read_struct(aci.saAuthInformation.authTransform.cryptoModuleId, item.auth_mod)) return e;
                         item.has_auth_mod = true;
                     }
+                    if (!add_payload(aci.saAuthInformation.authKey.size)) return FWP_E_INVALID_PARAMETER_;
                     if (DWORD e = probe_read_bytes(aci.saAuthInformation.authKey.data, aci.saAuthInformation.authKey.size, item.auth_key))
                         return e;
                     item.has_info = true;
@@ -3090,9 +3102,8 @@ void write_sa_context(ArenaWriter &aw, const SaContextRec &r, IPSEC_SA_CONTEXT0_
             d->ipVersion = r.outbound_traffic.ipVersion;
             d->saDirection = FWP_DIRECTION_INBOUND_;
             d->traffic = r.outbound_traffic;
-            /* Inbound traffic mirrors local/remote endpoints */
-            memcpy(d->traffic.localV6Address, r.outbound_traffic.remoteV6Address, 16);
-            memcpy(d->traffic.remoteV6Address, r.outbound_traffic.localV6Address, 16);
+            if (r.inbound_filter_id && r.outbound_traffic.trafficType == IPSEC_TRAFFIC_TYPE_TRANSPORT_)
+                d->traffic.ipsecFilterId = r.inbound_filter_id;
         }
         write_sa_bundle(aw, r.inbound_bundle, d ? &d->saBundle : nullptr);
         if (out) out->inboundSa = d;
@@ -3148,36 +3159,38 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
         bool run = false;
         {
             std::lock_guard<std::mutex> g(eng.lock);
-            run = !n.sub->unsubscribed;
+            if (!n.sub->unsubscribed && n.sub->callback) {
+                n.sub->active_tids.push_back(self);
+                run = true;
+            }
         }
-        if (run && n.sub->callback) {
-            switch (n.ch.kind) {
-            case SUB_CALLOUT: {
-                FWPM_CALLOUT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id32 };
-                ((FWPM_CALLOUT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-                break;
-            }
-            case SUB_FILTER: {
-                FWPM_FILTER_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
-                ((FWPM_FILTER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-                break;
-            }
-            case SUB_PROVIDER: {
-                FWPM_PROVIDER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
-                ((FWPM_PROVIDER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-                break;
-            }
-            case SUB_PROVIDER_CONTEXT: {
-                FWPM_PROVIDER_CONTEXT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
-                ((FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-                break;
-            }
-            case SUB_SUBLAYER: {
-                FWPM_SUBLAYER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
-                ((FWPM_SUBLAYER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-                break;
-            }
-            }
+        if (!run) continue;
+        switch (n.ch.kind) {
+        case SUB_CALLOUT: {
+            FWPM_CALLOUT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id32 };
+            ((FWPM_CALLOUT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+            break;
+        }
+        case SUB_FILTER: {
+            FWPM_FILTER_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
+            ((FWPM_FILTER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+            break;
+        }
+        case SUB_PROVIDER: {
+            FWPM_PROVIDER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
+            ((FWPM_PROVIDER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+            break;
+        }
+        case SUB_PROVIDER_CONTEXT: {
+            FWPM_PROVIDER_CONTEXT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
+            ((FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+            break;
+        }
+        case SUB_SUBLAYER: {
+            FWPM_SUBLAYER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
+            ((FWPM_SUBLAYER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+            break;
+        }
         }
         {
             std::lock_guard<std::mutex> g(eng.lock);
@@ -3448,11 +3461,8 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
         }
         eng.sessions.erase(sit);
 
-        /* Drain closing subscriptions BEFORE collecting dynamic-session delete notifications so this thread
-         * holds no active_tids on another subscription while waiting (prevents AB-BA deadlock). */
-        for (const auto &sub : closing_subs) drain_sub_locked(lk, eng, sub);
-
-        /* Dynamic session cleanup: remove tunnels -> filters -> callouts -> provider contexts -> sublayers -> providers */
+        /* Dynamic session cleanup runs atomically under the same lock hold before draining subscriptions
+         * (collect_notifs_locked does not register active_tids, so draining cannot AB-BA deadlock). */
         if (is_dynamic) {
             auto collect_and_erase = [&](DbSnapshot &db, bool notify) {
                 auto erase_tunnels = [&](auto &vec) {
@@ -3479,6 +3489,8 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
             collect_and_erase(eng.db, true);
             if (eng.active_write_txn) collect_and_erase(eng.txn_staging, false);
         }
+
+        for (const auto &sub : closing_subs) drain_sub_locked(lk, eng, sub);
     }
     dispatch_notifs(notifs);
     return 0;
@@ -4423,7 +4435,7 @@ static WINAPI DWORD tt_FwpmEngineSetOption0(HANDLE engineHandle, UINT32 option, 
         if (v.uint32 > 3u) return FWP_E_INVALID_PARAMETER_;
         break;
     case FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS_:
-        if (v.uint32 & ~0x1Fu) return FWP_E_INVALID_PARAMETER_;
+        if (v.uint32 & ~0x3Fu) return FWP_E_INVALID_PARAMETER_;
         break;
     case FWPM_ENGINE_TXN_WATCHDOG_TIMEOUT_IN_MSEC_:
         break;
@@ -4435,6 +4447,7 @@ static WINAPI DWORD tt_FwpmEngineSetOption0(HANDLE engineHandle, UINT32 option, 
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     eng.engine_options[option] = v.uint32;
     return 0;
@@ -4609,8 +4622,9 @@ static WINAPI DWORD tt_FwpmLayerSetSecurityInfoByKey0(HANDLE engineHandle, const
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
     std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     for (auto &l : eng.layers) if (l.key == k) { apply_security_info_patch(l.sd, patch); return 0; }
     return FWP_E_LAYER_NOT_FOUND_;
 }
