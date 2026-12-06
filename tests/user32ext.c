@@ -1789,6 +1789,9 @@ static void test_wmsize_state_machine(void)
 struct kbd_desk_arg {
     HANDLE ready, go_exit;
     HKL init_hkl, after_hkl, target_hkl;
+    WCHAR kbd_name[KL_NAMELENGTH];
+    UINT map_z_vsc;
+    SHORT vk_at;
     HDESK assign_desk, seen_desk;
     DWORD tid;
 };
@@ -1799,6 +1802,9 @@ static DWORD WINAPI kbd_desk_worker(void *p)
     a->init_hkl = GetKeyboardLayout(0);
     if (a->target_hkl) ActivateKeyboardLayout(a->target_hkl, 0);
     a->after_hkl = GetKeyboardLayout(0);
+    GetKeyboardLayoutNameW(a->kbd_name);
+    a->map_z_vsc = MapVirtualKeyW('Z', MAPVK_VK_TO_VSC);
+    a->vk_at = VkKeyScanW('@');
     if (a->assign_desk) SetThreadDesktop(a->assign_desk);
     a->seen_desk = GetThreadDesktop(GetCurrentThreadId());
     SetEvent(a->ready);
@@ -1822,6 +1828,25 @@ static DWORD WINAPI hung_worker(void *p)
     WaitForSingleObject(a->go_exit, 5000);
     DestroyWindow(a->hwnd);
     return 0;
+}
+struct waitmsg_arg {
+    HWND hwnd;
+    HANDLE ready;
+};
+static DWORD WINAPI waitmsg_worker(void *p)
+{
+    struct waitmsg_arg *a = (struct waitmsg_arg *)p;
+    a->hwnd = CreateWindowExW(0, L"STATIC", L"idle", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+    SetEvent(a->ready);
+    /* H3: idle in WaitMessage() for >5s must NEVER be flagged as hung */
+    for (;;) {
+        WaitMessage();
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) { DestroyWindow(a->hwnd); return 0; }
+            DispatchMessageW(&m);
+        }
+    }
 }
 static void test_topic_390_user32(void)
 {
@@ -1870,8 +1895,21 @@ static void test_topic_390_user32(void)
     CHECK(ka.after_hkl == hkl_us);
     CHECK(GetKeyboardLayout(ka.tid) == hkl_us);
     CHECK(GetKeyboardLayout(GetCurrentThreadId()) == hkl_de);
+    /* M1: sibling keyboard APIs reflect each thread's own HKL (worker=US, main=DE) */
+    CHECK(!wcscmp(ka.kbd_name, L"00000409") && ka.map_z_vsc == 0x2C && ka.vk_at == 0x0132);
+    WCHAR main_kname[KL_NAMELENGTH] = { 0 };
+    CHECK(GetKeyboardLayoutNameW(main_kname) && !wcscmp(main_kname, L"00000407"));
+    CHECK(MapVirtualKeyW('Z', MAPVK_VK_TO_VSC) == 0x15);
     CHECK(GetThreadDesktop(ka.tid) == alt && ka.seen_desk == alt);
     CHECK(GetThreadDesktop(GetCurrentThreadId()) == main_desk);
+
+    /* H4: CloseDesktop(alt) MUST fail with ERROR_BUSY while worker thread is alive on alt! */
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseDesktop(alt) && GetLastError() == ERROR_BUSY);
+    CHECK(GetThreadDesktop(ka.tid) == alt);
+    /* Default desktop at refcount 1 also fails CloseDesktop with ERROR_BUSY */
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseDesktop(main_desk) && GetLastError() == ERROR_BUSY);
 
     CHECK(SwitchDesktop(alt));
     HDESK inp2 = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
@@ -1905,17 +1943,27 @@ static void test_topic_390_user32(void)
     ha.go_pump = CreateEventW(NULL, TRUE, FALSE, NULL);
     ha.pumped = CreateEventW(NULL, TRUE, FALSE, NULL);
     ha.go_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    struct waitmsg_arg wa;
+    memset(&wa, 0, sizeof wa);
+    wa.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE wth = CreateThread(NULL, 0, waitmsg_worker, &wa, 0, NULL);
     HANDLE hth = CreateThread(NULL, 0, hung_worker, &ha, 0, NULL);
     CHECK(WaitForSingleObject(ha.ready, 5000) == WAIT_OBJECT_0 && ha.hwnd != NULL);
+    CHECK(WaitForSingleObject(wa.ready, 5000) == WAIT_OBJECT_0 && wa.hwnd != NULL);
     CHECK(!IsHungAppWindow(ha.hwnd));
+    CHECK(!IsHungAppWindow(wa.hwnd));
     Sleep(5200);
     CHECK(IsHungAppWindow(ha.hwnd));
+    CHECK(!IsHungAppWindow(wa.hwnd));   /* H3: idle in WaitMessage() for >5s is NOT hung! */
     SetEvent(ha.go_pump);
     CHECK(WaitForSingleObject(ha.pumped, 5000) == WAIT_OBJECT_0);
     CHECK(!IsHungAppWindow(ha.hwnd));
     SetEvent(ha.go_exit);
+    PostMessageW(wa.hwnd, WM_QUIT, 0, 0);
     CHECK(WaitForSingleObject(hth, 5000) == WAIT_OBJECT_0);
-    CloseHandle(hth); CloseHandle(ha.ready); CloseHandle(ha.go_pump); CloseHandle(ha.pumped); CloseHandle(ha.go_exit);
+    CHECK(WaitForSingleObject(wth, 5000) == WAIT_OBJECT_0);
+    CloseHandle(hth); CloseHandle(wth); CloseHandle(wa.ready);
+    CloseHandle(ha.ready); CloseHandle(ha.go_pump); CloseHandle(ha.pumped); CloseHandle(ha.go_exit);
 
     /* 4. GetCurrentMonitorTopologyId */
     typedef UINT (WINAPI *topo_fn)(void);

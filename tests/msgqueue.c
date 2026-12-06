@@ -1146,13 +1146,14 @@ struct ismex_ctx {
     HWND hwnd;
     HANDLE ready, ev_unblocked, ev_done;
     DWORD seen_same_ex, seen_send_ex, seen_send_rsvd, seen_reply_before, seen_reply_after, seen_smto_ex;
-    DWORD seen_notify_ex, seen_cb_ex, seen_cb_after, seen_cb_null_ex;
+    DWORD seen_notify_ex, seen_notify_after, seen_cb_ex, seen_cb_after, seen_cb_null_ex;
     DWORD seen_outer_before, seen_inner_ex, seen_outer_after;
-    BOOL seen_same_in, seen_send_in, seen_notify_in, seen_cb_in;
+    BOOL seen_same_in, seen_send_in, seen_notify_in, seen_notify_reply_rc, seen_cb_in;
     BOOL reply_rc1, reply_rc2, reply_same_rc, reply_out_rc;
     LRESULT cb_result;
     int cb_calls;
     HWND peer_hwnd;
+    HANDLE ev_gettext_unblocked;
 };
 static struct ismex_ctx *g_ismex;
 static void CALLBACK ismex_async_cb(HWND h, UINT m, ULONG_PTR data, LRESULT res)
@@ -1194,7 +1195,16 @@ static LRESULT CALLBACK ismex_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == WM_USER + 205) {
         c->seen_notify_in = InSendMessage();
         c->seen_notify_ex = InSendMessageEx(NULL);
+        c->seen_notify_reply_rc = ReplyMessage(0x111);
+        c->seen_notify_after = InSendMessageEx(NULL);
         return 0;
+    }
+    if (m == WM_GETTEXT && c && c->ev_gettext_unblocked) {
+        /* M2: ReplyMessage during cross-thread A/W translated WM_GETTEXT must NOT write back into sender buffer */
+        ReplyMessage(0);
+        WaitForSingleObject(c->ev_gettext_unblocked, 5000);
+        if (w >= 4 && l) memcpy((void *)l, L"BAD", 4 * sizeof(WCHAR));
+        return 3;
     }
     if (m == WM_USER + 206) {
         c->seen_cb_in = InSendMessage();
@@ -1298,9 +1308,21 @@ static void test_in_send_message_and_reply(void)
         Sleep(5);
     }
     CHECK(ctx.seen_notify_in && ctx.seen_notify_ex == ISMEX_NOTIFY);
+    CHECK(ctx.seen_notify_reply_rc && ctx.seen_notify_after == ISMEX_NOTIFY);
     CHECK(ctx.seen_cb_in && ctx.seen_cb_ex == ISMEX_CALLBACK && ctx.seen_cb_after == (ISMEX_CALLBACK | ISMEX_REPLIED));
     CHECK(ctx.cb_calls == 1 && ctx.cb_result == 0x4242);
     CHECK(ctx.seen_cb_null_ex == ISMEX_CALLBACK);
+
+    /* M2: cross-thread SendMessageA(WM_GETTEXT) to Unicode window with early ReplyMessage must not clobber sender buf */
+    ctx.ev_gettext_unblocked = CreateEventW(NULL, TRUE, FALSE, NULL);
+    char gbuf[16];
+    memset(gbuf, 0x5A, sizeof gbuf);
+    CHECK(SendMessageA(ctx.hwnd, WM_GETTEXT, sizeof gbuf, (LPARAM)gbuf) == 0);
+    SetEvent(ctx.ev_gettext_unblocked);
+    CHECK(SendMessageW(ctx.hwnd, WM_USER + 202, 0, 0) == 0x2020);   /* barrier: receiver finished WM_GETTEXT */
+    CHECK(gbuf[0] == 0x5A && gbuf[1] == 0x5A && gbuf[2] == 0x5A && gbuf[3] == 0x5A);
+    CloseHandle(ctx.ev_gettext_unblocked);
+    ctx.ev_gettext_unblocked = NULL;
 
     /* Nested cross-thread SendMessage: inner frame does not clobber outer frame */
     CHECK(SendMessageW(ctx.hwnd, WM_USER + 208, 0, 0) == 0xA001);
@@ -1313,8 +1335,85 @@ static void test_in_send_message_and_reply(void)
     CloseHandle(th); CloseHandle(ctx.ready); CloseHandle(ctx.ev_unblocked); CloseHandle(ctx.ev_done);
 }
 
+/* H1 & H2: cross-process SendMessageCallbackW(..., NULL, 0) + WM_COPYDATA with early ReplyMessage */
+static HANDLE g_xchild_ev_unblocked;
+static int g_xchild_ok;
+static LRESULT CALLBACK xchild_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_COPYDATA) {
+        const COPYDATASTRUCT *cds = (const COPYDATASTRUCT *)l;
+        BOOL ok1 = cds && cds->dwData == 0x390u && cds->cbData == 12 && !memcmp(cds->lpData, "HELLO-390!!", 12);
+        ReplyMessage(0x3901);
+        /* Wait until parent receives 0x3901 and signals us; marshaled b.s MUST remain valid! */
+        WaitForSingleObject(g_xchild_ev_unblocked, 5000);
+        BOOL ok2 = cds && cds->dwData == 0x390u && cds->cbData == 12 && !memcmp(cds->lpData, "HELLO-390!!", 12);
+        if (ok1 && ok2) g_xchild_ok = 1;
+        return 0x9999;
+    }
+    if (m == WM_USER + 250) return 0x250;
+    if (m == WM_USER + 251) { PostQuitMessage(g_xchild_ok ? 0 : 7); return g_xchild_ok; }
+    return DefWindowProcW(h, m, w, l);
+}
+static int run_xproc_reply_child(const char *tag)
+{
+    char ev_name[64], cls_name[64];
+    snprintf(ev_name, sizeof ev_name, "Local\\TT390Unblock_%s", tag);
+    snprintf(cls_name, sizeof cls_name, "TT390XChild_%s", tag);
+    g_xchild_ev_unblocked = OpenEventA(SYNCHRONIZE, FALSE, ev_name);
+    if (!g_xchild_ev_unblocked) return 2;
+    WNDCLASSA wc = { 0, xchild_proc, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, cls_name };
+    RegisterClassA(&wc);
+    HWND hw = CreateWindowA(cls_name, tag, WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+    if (!hw) return 3;
+    MSG msg;
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) DispatchMessageA(&msg);
+    DestroyWindow(hw);
+    CloseHandle(g_xchild_ev_unblocked);
+    return (int)msg.wParam;
+}
+static void test_xproc_reply_and_null_cb(void)
+{
+    char tag[32], ev_name[64], cls_name[64];
+    snprintf(tag, sizeof tag, "%lu", (unsigned long)GetCurrentProcessId());
+    snprintf(ev_name, sizeof ev_name, "Local\\TT390Unblock_%s", tag);
+    snprintf(cls_name, sizeof cls_name, "TT390XChild_%s", tag);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ev_name);
+    CHECK(ev != NULL);
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 64];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    WCHAR wtag[32]; MultiByteToWideChar(CP_ACP, 0, tag, -1, wtag, 32);
+    wsprintfW(cmd, L"\"%s\" xproc_reply_child %s", exe, wtag);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    HWND child = NULL;
+    DWORD t0 = GetTickCount();
+    while (!child && GetTickCount() - t0 < 5000) {
+        child = FindWindowA(cls_name, NULL);
+        if (!child) Sleep(10);
+    }
+    CHECK(child != NULL);
+    if (child) {
+        /* H1: cross-process SendMessageCallbackW with NULL callback must not crash sender */
+        CHECK(SendMessageCallbackW(child, WM_USER + 250, 0, 0, NULL, 0));
+        MSG m;
+        for (int i = 0; i < 10; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(5); }
+        /* H2: cross-process WM_COPYDATA with early ReplyMessage keeps marshaled lParam alive until receiver returns */
+        COPYDATASTRUCT cds = { 0x390u, 12, (void *)"HELLO-390!!" };
+        LRESULT r = SendMessageW(child, WM_COPYDATA, (WPARAM)g_hwnd, (LPARAM)&cds);
+        CHECK(r == 0x3901);
+        SetEvent(ev);
+        CHECK(SendMessageW(child, WM_USER + 251, 0, 0) == 1);
+    }
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+    DWORD ec = 99;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CHECK(ec == 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "xproc_reply_child")) return run_xproc_reply_child(argv[2]);
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
     WNDCLASSW wc = { 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"QTest" };
     RegisterClassW(&wc);
@@ -1345,6 +1444,7 @@ int main(int argc, char **argv)
         test_wake_sleeping_and_cursor_stress();
         test_msg_waiting_gating();
         test_in_send_message_and_reply();
+        test_xproc_reply_and_null_cb();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);
