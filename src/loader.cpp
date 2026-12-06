@@ -382,7 +382,6 @@ static bool dxva2_name(const char *n)
 }
 static bool credui_name(const char *n) { return !strncmp(n, "CredUI", 6); }
 static bool cryptui_name(const char *n) { return !strncmp(n, "CryptUI", 7); }
-static bool dhcp_name(const char *n) { return !strncmp(n, "Dhcp", 4); }
 static bool esent_name(const char *n) { return !strncmp(n, "Jet", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 static bool wevtapi_name(const char *n) { return !strncmp(n, "Evt", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 /* Non-base builtins scan ONLY their own tables plus explicit Windows table-alias mappings (never
@@ -421,7 +420,6 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "dxva2")) fn("kernel32", dxva2_name);
     else if (!strcmp(lname, "credui")) fn("kernel32", credui_name);
     else if (!strcmp(lname, "cryptui")) fn("kernel32", cryptui_name);
-    else if (!strcmp(lname, "dhcpcsvc")) fn("kernel32", dhcp_name);
     else if (!strcmp(lname, "esent")) fn("kernel32", esent_name);
     else if (!strcmp(lname, "wevtapi")) fn("kernel32", wevtapi_name);
 }

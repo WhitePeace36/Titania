@@ -80,7 +80,7 @@ const char *const stub_dlls[] = { "mscoree", "taskschd" };
 const char *const image_dlls[] = {
     "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "loadperf", "cfgmgr32", "netapi32",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml",
-    "dhcpcsvc", "dxva2", "esent", "wevtapi", "wmi", "tdh", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
+    "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase",
     "msvcrt", "user32", "gdi32", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",

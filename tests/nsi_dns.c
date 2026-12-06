@@ -9,6 +9,9 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <windns.h>
+#include <dhcpcsdk.h>
+#include <dhcpv6csdk.h>
+#include <madcapcl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1982,6 +1985,804 @@ static void test_dnsapi_mdns(void)
     FreeLibrary(hdns);
 }
 
+/* ---- Tests for the 15 new nsi.dll exports ---- */
+
+struct my_nsi_set_param_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    UINT store;
+    UINT action;
+    const void *key;
+    UINT key_size;
+    UINT_PTR param_type;
+    const void *data;
+    UINT data_size;
+    UINT data_offset;
+};
+
+struct my_nsi_set_all_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    UINT store;
+    UINT action;
+    const void *key;
+    UINT key_size;
+    const void *rw_data;
+    UINT rw_size;
+};
+
+struct my_nsi_reg_notif_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    void *callback;
+    void *context;
+    BOOLEAN initial_notification;
+    HANDLE *handle;
+};
+
+struct my_nsi_dereg_notif_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    HANDLE handle;
+};
+
+struct my_nsi_obj_sec_params {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    DWORD sec_info;
+    DWORD sec_desc_len;
+    void *sec_desc;
+};
+
+typedef DWORD (WINAPI *pNsiDeregCb_t)(const MY_NPI_MODULEID *, DWORD, HANDLE);
+
+struct nsi_cb_ctx {
+    int calls;
+    DWORD last_type;
+    int dereg_on_call;
+    pNsiDeregCb_t dereg_fn;
+    const MY_NPI_MODULEID *mod;
+    DWORD table;
+    HANDLE *handle_ptr;
+};
+
+static void WINAPI test_nsi_change_cb(void *context, void *key_struct, void *param_struct, DWORD notif_type)
+{
+    (void)key_struct;
+    (void)param_struct;
+    struct nsi_cb_ctx *c = (struct nsi_cb_ctx *)context;
+    if (!c) return;
+    c->calls++;
+    c->last_type = notif_type;
+    if (c->dereg_on_call && c->dereg_fn && c->handle_ptr && *c->handle_ptr) {
+        /* Re-entrant deregistration inside callback must NEVER deadlock! */
+        HANDLE h = *c->handle_ptr;
+        *c->handle_ptr = NULL;
+        c->dereg_fn(c->mod, c->table, h);
+    }
+}
+
+static void test_nsi_extended(NET_LUID lo_luid)
+{
+    HMODULE hnsi = LoadLibraryA("nsi.dll");
+    CHECK(hnsi != NULL);
+    if (!hnsi) return;
+
+    typedef DWORD (WINAPI *pNsiAllocPersist_t)(DWORD, const MY_NPI_MODULEID *, DWORD, void **, DWORD, void **, DWORD, void **, DWORD *);
+    typedef void  (WINAPI *pNsiFreePersist_t)(void *, void *, void *);
+    typedef DWORD (WINAPI *pNsiEnumPersist_t)(DWORD, const MY_NPI_MODULEID *, DWORD, void *, DWORD, void *, DWORD, void *, DWORD *);
+    typedef DWORD (WINAPI *pNsiGetPersist_t)(const MY_NPI_MODULEID *, DWORD, const void *, DWORD, void *, DWORD, void *);
+    typedef DWORD (WINAPI *pNsiSetPersist_t)(DWORD, const MY_NPI_MODULEID *, DWORD, const void *, DWORD, const void *, DWORD, const void *);
+    typedef DWORD (WINAPI *pNsiRegCb_t)(const MY_NPI_MODULEID *, DWORD, void *, void *, BOOLEAN, HANDLE *);
+    typedef DWORD (WINAPI *pNsiRegCbEx_t)(struct my_nsi_reg_notif_ex *);
+    typedef DWORD (WINAPI *pNsiDeregCbEx_t)(struct my_nsi_dereg_notif_ex *);
+    typedef DWORD (WINAPI *pNsiSetParam_t)(DWORD, DWORD, const MY_NPI_MODULEID *, DWORD, const void *, DWORD, UINT_PTR, const void *, DWORD, DWORD);
+    typedef DWORD (WINAPI *pNsiSetParamEx_t)(struct my_nsi_set_param_ex *);
+    typedef DWORD (WINAPI *pNsiSetAll_t)(DWORD, DWORD, const MY_NPI_MODULEID *, DWORD, const void *, DWORD, const void *, DWORD);
+    typedef DWORD (WINAPI *pNsiSetAllEx_t)(struct my_nsi_set_all_ex *);
+    typedef DWORD (WINAPI *pNsiObjSec_t)(struct my_nsi_obj_sec_params *);
+
+    pNsiAllocPersist_t fnAllocPersist = (pNsiAllocPersist_t)GetProcAddress(hnsi, "NsiAllocateAndGetPersistentDataWithMaskTable");
+    pNsiFreePersist_t  fnFreePersist  = (pNsiFreePersist_t)GetProcAddress(hnsi, "NsiFreePersistentDataWithMaskTable");
+    pNsiEnumPersist_t  fnEnumPersist  = (pNsiEnumPersist_t)GetProcAddress(hnsi, "NsiEnumerateObjectsAllPersistentParametersWithMask");
+    pNsiGetPersist_t   fnGetPersist   = (pNsiGetPersist_t)GetProcAddress(hnsi, "NsiGetAllPersistentParametersWithMask");
+    pNsiSetPersist_t   fnSetPersist   = (pNsiSetPersist_t)GetProcAddress(hnsi, "NsiSetAllPersistentParametersWithMask");
+    pNsiRegCb_t        fnRegCb        = (pNsiRegCb_t)GetProcAddress(hnsi, "NsiRegisterChangeNotification");
+    pNsiRegCbEx_t      fnRegCbEx      = (pNsiRegCbEx_t)GetProcAddress(hnsi, "NsiRegisterChangeNotificationEx");
+    pNsiDeregCb_t      fnDeregCb      = (pNsiDeregCb_t)GetProcAddress(hnsi, "NsiDeregisterChangeNotification");
+    pNsiDeregCbEx_t    fnDeregCbEx    = (pNsiDeregCbEx_t)GetProcAddress(hnsi, "NsiDeregisterChangeNotificationEx");
+    pNsiSetParam_t     fnSetParam     = (pNsiSetParam_t)GetProcAddress(hnsi, "NsiSetParameter");
+    pNsiSetParamEx_t   fnSetParamEx   = (pNsiSetParamEx_t)GetProcAddress(hnsi, "NsiSetParameterEx");
+    pNsiSetAll_t       fnSetAll       = (pNsiSetAll_t)GetProcAddress(hnsi, "NsiSetAllParameters");
+    pNsiSetAllEx_t     fnSetAllEx     = (pNsiSetAllEx_t)GetProcAddress(hnsi, "NsiSetAllParametersEx");
+    pNsiObjSec_t       fnObjSec       = (pNsiObjSec_t)GetProcAddress(hnsi, "NsiObjectSecurity");
+    pNsiObjSec_t       fnSetObjSec    = (pNsiObjSec_t)GetProcAddress(hnsi, "NsiSetObjectSecurity");
+    pNsiGetParam_t     fnGetParam     = (pNsiGetParam_t)GetProcAddress(hnsi, "NsiGetParameter");
+    pNsiGetAll_t       fnGetAll       = (pNsiGetAll_t)GetProcAddress(hnsi, "NsiGetAllParameters");
+
+    CHECK(fnAllocPersist && fnFreePersist && fnEnumPersist && fnGetPersist && fnSetPersist);
+    CHECK(fnRegCb && fnRegCbEx && fnDeregCb && fnDeregCbEx);
+    CHECK(fnSetParam && fnSetParamEx && fnSetAll && fnSetAllEx && fnObjSec && fnSetObjSec);
+    if (!fnAllocPersist || !fnFreePersist || !fnEnumPersist || !fnGetPersist || !fnSetPersist ||
+        !fnRegCb || !fnRegCbEx || !fnDeregCb || !fnDeregCbEx ||
+        !fnSetParam || !fnSetParamEx || !fnSetAll || !fnSetAllEx || !fnObjSec || !fnSetObjSec) {
+        FreeLibrary(hnsi);
+        return;
+    }
+
+    /* 1. Persistent parameters with mask (CreateOnly, dup reject, masked merge, Get, Enum, Alloc/Free, Delete) */
+    {
+        UINT cmpt = 1;
+        struct my_ip_cmpt_rw rw_in = { 0, 0, 128, 0 }, rw_mask = { 0, 0, 0xFFFFFFFFu, 0 };
+        CHECK(fnGetPersist(&MOD_IPV4, 2, &cmpt, sizeof cmpt, &rw_in, sizeof rw_in, NULL) == ERROR_NOT_FOUND);
+        CHECK(fnSetPersist(1 /* CreateOnly */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &rw_in, sizeof rw_in, &rw_mask) == NO_ERROR);
+        CHECK(fnSetPersist(1 /* CreateOnly */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &rw_in, sizeof rw_in, &rw_mask) == ERROR_ALREADY_EXISTS);
+
+        /* Partial masked update preserves previously set fields */
+        struct my_ip_cmpt_rw rw_in2 = { 1, 0, 0, 0 }, rw_mask2 = { 0xFFFFFFFFu, 0, 0, 0 };
+        CHECK(fnSetPersist(2 /* CreateOrSet */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &rw_in2, sizeof rw_in2, &rw_mask2) == NO_ERROR);
+
+        struct my_ip_cmpt_rw rw_out = { 0 }, mask_out = { 0 };
+        CHECK(fnGetPersist(&MOD_IPV4, 2, &cmpt, sizeof cmpt, &rw_out, sizeof rw_out, &mask_out) == NO_ERROR);
+        CHECK(rw_out.not_forwarding == 1 && rw_out.default_ttl == 128);
+        CHECK(mask_out.not_forwarding == 0xFFFFFFFFu && mask_out.default_ttl == 0xFFFFFFFFu && mask_out.unk == 0);
+
+        DWORD pcnt = 0;
+        CHECK(fnEnumPersist(0, &MOD_IPV4, 2, NULL, 0, NULL, 0, NULL, &pcnt) == NO_ERROR && pcnt == 1);
+        UINT ek = 0; struct my_ip_cmpt_rw er = { 0 }, em = { 0 }; DWORD zero = 0;
+        CHECK(fnEnumPersist(0, &MOD_IPV4, 2, &ek, sizeof ek, &er, sizeof er, &em, &zero) == ERROR_MORE_DATA);
+        CHECK(fnEnumPersist(0, &MOD_IPV4, 2, &ek, sizeof ek, &er, sizeof er, &em, &pcnt) == NO_ERROR && pcnt == 1 && ek == 1 && er.default_ttl == 128);
+
+        UINT *ak = NULL; struct my_ip_cmpt_rw *ar = NULL, *am = NULL; DWORD acnt = 0;
+        CHECK(fnAllocPersist(0, &MOD_IPV4, 2, (void **)&ak, sizeof(*ak), (void **)&ar, sizeof(*ar), (void **)&am, &acnt) == NO_ERROR);
+        CHECK(acnt == 1 && ak && ar && am && ak[0] == 1 && ar[0].default_ttl == 128 && am[0].default_ttl == 0xFFFFFFFFu);
+        fnFreePersist(ak, ar, am);
+        /* Double-free and foreign pointer must be safely ignored */
+        fnFreePersist(ak, ar, am);
+        int stack_dummy = 42;
+        fnFreePersist(&stack_dummy, NULL, NULL);
+
+        CHECK(fnSetPersist(3 /* Delete */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, NULL, 0, NULL) == NO_ERROR);
+        CHECK(fnSetPersist(3 /* Delete */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, NULL, 0, NULL) == ERROR_NOT_FOUND);
+        CHECK(fnSetPersist(99, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &rw_in, sizeof rw_in, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(fnGetPersist(NULL, 2, &cmpt, sizeof cmpt, &rw_out, sizeof rw_out, NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 2. NsiRegisterChangeNotification(Ex) + NsiDeregisterChangeNotification(Ex) + NsiSetParameter(Ex) + NsiSetAllParameters(Ex) */
+    {
+        HANDLE h1 = NULL, h2 = NULL;
+        struct nsi_cb_ctx ctx1 = { 0 };
+        CHECK(fnRegCb(&MOD_IPV4, 2, (void *)test_nsi_change_cb, &ctx1, TRUE, &h1) == NO_ERROR);
+        CHECK(h1 != NULL && ctx1.calls == 1 && ctx1.last_type == 3);
+
+        /* Re-entrant deregistration from inside initial callback (verifies callback runs unlocked) */
+        struct nsi_cb_ctx ctx2 = { 0 };
+        ctx2.dereg_on_call = 1; ctx2.dereg_fn = fnDeregCb; ctx2.mod = &MOD_IPV4; ctx2.table = 2; ctx2.handle_ptr = &h2;
+        struct my_nsi_reg_notif_ex rex = { {0, 0}, &MOD_IPV4, 2, (void *)test_nsi_change_cb, &ctx2, TRUE, &h2 };
+        CHECK(fnRegCbEx(&rex) == NO_ERROR && ctx2.calls == 1 && h2 == NULL);
+
+        /* Mutate compartment TTL via NsiSetParameter & verify callback fired + NsiGetParameter sees new TTL */
+        UINT cmpt = 1;
+        UINT orig_ttl = 0;
+        CHECK(fnGetParam(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &orig_ttl, sizeof orig_ttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == NO_ERROR);
+        UINT new_ttl = 77;
+        CHECK(fnSetParam(1 /* Active */, 2 /* CreateOrSet */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &new_ttl, sizeof new_ttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == NO_ERROR);
+        CHECK(ctx1.calls == 2 && ctx1.last_type == 2);
+        UINT got_ttl = 0;
+        CHECK(fnGetParam(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &got_ttl, sizeof got_ttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == NO_ERROR && got_ttl == 77);
+
+        /* NsiSetParameterEx */
+        UINT new_ttl2 = 99;
+        struct my_nsi_set_param_ex spex = { {0, 0}, &MOD_IPV4, 2, 1, 2, &cmpt, sizeof cmpt, 0, &new_ttl2, sizeof new_ttl2, offsetof(struct my_ip_cmpt_rw, default_ttl) };
+        CHECK(fnSetParamEx(&spex) == NO_ERROR && ctx1.calls == 3);
+        CHECK(fnGetParam(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &got_ttl, sizeof got_ttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == NO_ERROR && got_ttl == 99);
+
+        /* Reject non-RW param_type and overflow offset */
+        CHECK(fnSetParam(1, 2, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 1 /* Dynamic */, &new_ttl, 4, 0) == ERROR_INVALID_PARAMETER);
+        CHECK(fnSetParam(1, 2, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &new_ttl, 4, 0xFFFFFFFCu) == ERROR_INVALID_PARAMETER);
+
+        /* NsiSetAllParameters + NsiSetAllParametersEx + Delete cleanup */
+        struct my_ip_cmpt_rw full_rw = { 1, 0, 111, 0 }, read_rw = { 0 };
+        CHECK(fnSetAll(1, 2, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &full_rw, sizeof full_rw) == NO_ERROR && ctx1.calls == 4);
+        CHECK(fnGetAll(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &read_rw, sizeof read_rw, NULL, 0, NULL, 0) == NO_ERROR && read_rw.default_ttl == 111);
+
+        full_rw.default_ttl = 123;
+        struct my_nsi_set_all_ex saex = { {0, 0}, &MOD_IPV4, 2, 1, 2, &cmpt, sizeof cmpt, &full_rw, sizeof full_rw };
+        CHECK(fnSetAllEx(&saex) == NO_ERROR && ctx1.calls == 5);
+        CHECK(fnGetAll(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &read_rw, sizeof read_rw, NULL, 0, NULL, 0) == NO_ERROR && read_rw.default_ttl == 123);
+
+        /* Persistent-only NsiSetParameter CreateOnly must return ERROR_ALREADY_EXISTS on second call */
+        UINT pttl = 55;
+        CHECK(fnSetParam(0 /* Persistent */, 1 /* CreateOnly */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &pttl, sizeof pttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == NO_ERROR && ctx1.calls == 6);
+        CHECK(fnSetParam(0 /* Persistent */, 1 /* CreateOnly */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &pttl, sizeof pttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == ERROR_ALREADY_EXISTS);
+        CHECK(fnSetParam(0 /* Persistent */, 3 /* Delete */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, NULL, 0, 0) == NO_ERROR && ctx1.calls == 7);
+
+        /* Delete active override so original host value is restored */
+        CHECK(fnSetAll(1, 3 /* Delete */, &MOD_IPV4, 2, &cmpt, sizeof cmpt, NULL, 0) == NO_ERROR && ctx1.calls == 8 && ctx1.last_type == 1);
+        CHECK(fnGetParam(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, 0, &got_ttl, sizeof got_ttl, offsetof(struct my_ip_cmpt_rw, default_ttl)) == NO_ERROR && got_ttl == orig_ttl);
+
+        struct my_nsi_dereg_notif_ex dex = { {0, 0}, &MOD_IPV4, 2, h1 };
+        CHECK(fnDeregCbEx(&dex) == NO_ERROR);
+        CHECK(fnDeregCb(&MOD_IPV4, 2, h1) == ERROR_NOT_FOUND);
+        CHECK(fnRegCb(&MOD_BAD, 2, (void *)test_nsi_change_cb, NULL, FALSE, &h1) == ERROR_INVALID_PARAMETER);
+        CHECK(fnRegCb(&MOD_IPV4, 2, NULL, NULL, FALSE, &h1) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 3. NsiObjectSecurity & NsiSetObjectSecurity */
+    {
+        BYTE sd[64] = { 0 };
+        struct my_nsi_obj_sec_params sp = { {0, 0}, &MOD_NDIS, 0, DACL_SECURITY_INFORMATION, 0, NULL };
+        CHECK(fnObjSec(&sp) == ERROR_INSUFFICIENT_BUFFER && sp.sec_desc_len >= 20);
+        sp.sec_desc = sd;
+        sp.sec_desc_len = sizeof sd;
+        CHECK(fnObjSec(&sp) == NO_ERROR && sp.sec_desc_len == 20 && sd[0] == 1 && sd[3] == 0x80);
+
+        BYTE custom_sd[24] = { 0 };
+        custom_sd[0] = 1; custom_sd[2] = 0x04; custom_sd[3] = 0x80; custom_sd[20] = 0xAB; custom_sd[23] = 0xCD;
+        struct my_nsi_obj_sec_params ssp = { {0, 0}, &MOD_NDIS, 0, DACL_SECURITY_INFORMATION, sizeof custom_sd, custom_sd };
+        CHECK(fnSetObjSec(&ssp) == NO_ERROR);
+
+        memset(sd, 0, sizeof sd);
+        sp.sec_desc = sd; sp.sec_desc_len = sizeof sd;
+        CHECK(fnObjSec(&sp) == NO_ERROR && sp.sec_desc_len == sizeof custom_sd && memcmp(sd, custom_sd, sizeof custom_sd) == 0);
+
+        /* Bad revision & bad module rejected */
+        custom_sd[0] = 9;
+        CHECK(fnSetObjSec(&ssp) == ERROR_INVALID_PARAMETER);
+        sp.module = &MOD_BAD;
+        CHECK(fnObjSec(&sp) == ERROR_INVALID_PARAMETER);
+        CHECK(fnObjSec(NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(fnSetObjSec(NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    (void)lo_luid;
+    FreeLibrary(hnsi);
+}
+
+/* ---- Tests for dhcpcsvc.dll (DHCPv4 + MADCAP) ---- */
+
+struct my_dhcp_client_uid { BYTE *ClientUID; DWORD ClientUIDLength; };
+struct my_dhcp_option_list { DWORD NumOptions; BYTE *OptionIDArray; };
+struct my_dhcp_option_info { BYTE *OptionBuffer; DWORD OptionBufferSize; };
+struct my_dhcp_lease_info {
+    struct my_dhcp_client_uid ClientUID;
+    DWORD IpAddress, SubnetMask, DhcpServerAddress, Lease, LeaseObtained, T1Time, T2Time, LeaseExpires;
+};
+
+static void test_dhcpcsvc(NET_LUID lo_luid, DWORD lo_idx)
+{
+    CHECK(GetFileAttributesW(L"C:\\Windows\\System32\\dhcpcsvc.dll") != INVALID_FILE_ATTRIBUTES);
+    HMODULE h = LoadLibraryA("dhcpcsvc.dll");
+    CHECK(h != NULL);
+    if (!h) return;
+
+    /* Verify all 45 spec exports resolve */
+    static const char *const exp_names[] = {
+        "DhcpAcquireParameters", "DhcpAcquireParametersByBroadcast", "DhcpCApiCleanup", "DhcpCApiInitialize",
+        "DhcpDeRegisterConnectionStateNotification", "DhcpDeRegisterOptions", "DhcpDeRegisterParamChange",
+        "DhcpDelPersistentRequestParams", "DhcpEnumClasses", "DhcpFallbackRefreshParams", "DhcpFreeMem",
+        "DhcpGetDhcpServicedConnctions", "DhcpGetNotificationStatus", "DhcpHandlePnPEvent",
+        "DhcpLeaseIpAddress", "DhcpLeaseIpAddressEx", "DhcpNotifyConfigChange", "DhcpNotifyConfigChangeEx",
+        "DhcpNotifyMediaReconnected", "DhcpOpenGlobalEvent", "DhcpPersistentRequestParams", "DhcpQueryHWInfo",
+        "DhcpRegisterConnectionStateNotification", "DhcpRegisterOptions", "DhcpRegisterParamChange",
+        "DhcpReleaseIpAddressLease", "DhcpReleaseIpAddressLeaseEx", "DhcpReleaseParameters",
+        "DhcpRemoveDNSRegistration", "DhcpRenewIpAddressLease", "DhcpRenewIpAddressLeaseEx",
+        "DhcpRequestCachedParams", "DhcpRequestOptions", "DhcpRequestParams",
+        "DhcpSetMSFTVendorSpecificOptions", "DhcpStaticRefreshParams", "DhcpUndoRequestParams",
+        "McastApiCleanup", "McastApiStartup", "McastEnumerateScopes", "McastGenUID",
+        "McastReleaseAddress", "McastRenewAddress", "McastRequestAddress", "ServiceMain"
+    };
+    for (size_t i = 0; i < sizeof(exp_names) / sizeof(exp_names[0]); i++) {
+        CHECK(GetProcAddress(h, exp_names[i]) != NULL);
+    }
+
+    typedef DWORD  (WINAPI *pInit_t)(LPDWORD);
+    typedef void   (WINAPI *pCleanup_t)(void);
+    typedef DWORD  (WINAPI *pReqParams_t)(DWORD, LPVOID, LPWSTR, LPDHCPCAPI_CLASSID, DHCPCAPI_PARAMS_ARRAY, DHCPCAPI_PARAMS_ARRAY, LPBYTE, LPDWORD, LPWSTR);
+    typedef DWORD  (WINAPI *pUndoReq_t)(DWORD, LPVOID, LPWSTR, LPWSTR);
+    typedef DWORD  (WINAPI *pRegChange_t)(DWORD, LPVOID, LPWSTR, LPDHCPCAPI_CLASSID, DHCPCAPI_PARAMS_ARRAY, LPVOID);
+    typedef DWORD  (WINAPI *pDeRegChange_t)(DWORD, LPVOID, LPVOID);
+    typedef DWORD  (WINAPI *pEnumClasses_t)(DWORD, LPWSTR, LPDWORD, LPVOID);
+    typedef DWORD  (WINAPI *pAdapterOp_t)(LPWSTR);
+    typedef DWORD  (WINAPI *pReqCached_t)(LPWSTR, DHCPCAPI_PARAMS *, DWORD, LPBYTE, LPDWORD);
+    typedef DWORD  (WINAPI *pPersistReq_t)(LPWSTR, LPDHCPCAPI_CLASSID, DHCPCAPI_PARAMS *, DWORD, DHCPCAPI_PARAMS *, DWORD, LPWSTR);
+    typedef DWORD  (WINAPI *pDelPersist_t)(LPWSTR, LPWSTR);
+    typedef DWORD  (WINAPI *pNotifyCfg_t)(LPWSTR, LPWSTR, BOOL, DWORD, DWORD, DWORD, DWORD);
+    typedef DWORD  (WINAPI *pNotifyCfgEx_t)(LPWSTR, LPWSTR, BOOL, DWORD, DWORD, DWORD, DWORD, DWORD);
+    typedef DWORD  (WINAPI *pRemoveDns_t)(void);
+    typedef DWORD  (WINAPI *pPnp_t)(DWORD, DWORD, LPWSTR, void *, void *);
+    typedef DWORD  (WINAPI *pQueryHw_t)(DWORD, LPDWORD, LPDWORD, LPDWORD);
+    typedef DWORD  (WINAPI *pGetNotifStat_t)(LPWSTR, LPDWORD);
+    typedef HANDLE (WINAPI *pOpenGlobalEv_t)(void);
+    typedef void   (WINAPI *pFreeMem_t)(void *);
+    typedef DWORD  (WINAPI *pRegOpts_t)(LPWSTR, LPBYTE, DWORD, HANDLE *);
+    typedef DWORD  (WINAPI *pDeRegOpts_t)(HANDLE);
+    typedef DWORD  (WINAPI *pReqOpts_t)(LPWSTR, LPBYTE, DWORD, LPBYTE *, LPDWORD, LPDWORD, LPDWORD);
+    typedef DWORD  (WINAPI *pRegConn_t)(LPWSTR, void *, HANDLE *);
+    typedef DWORD  (WINAPI *pDeRegConn_t)(LPWSTR, HANDLE);
+    typedef DWORD  (WINAPI *pLeaseIp_t)(DWORD, struct my_dhcp_client_uid *, DWORD, struct my_dhcp_option_list *, struct my_dhcp_lease_info **, struct my_dhcp_option_info **);
+    typedef DWORD  (WINAPI *pLeaseIpEx_t)(DWORD, struct my_dhcp_client_uid *, DWORD, struct my_dhcp_option_list *, struct my_dhcp_lease_info **, struct my_dhcp_option_info **, void *, BOOL);
+    typedef DWORD  (WINAPI *pRenewIp_t)(DWORD, struct my_dhcp_lease_info *, struct my_dhcp_option_list *, struct my_dhcp_option_info **);
+    typedef DWORD  (WINAPI *pRenewIpEx_t)(DWORD, struct my_dhcp_lease_info *, struct my_dhcp_option_list *, struct my_dhcp_option_info **, void *, BOOL);
+    typedef DWORD  (WINAPI *pRelIp_t)(DWORD, struct my_dhcp_lease_info *);
+    typedef DWORD  (WINAPI *pRelIpEx_t)(DWORD, struct my_dhcp_lease_info *, void *, BOOL);
+    typedef DWORD  (WINAPI *pSetVendor_t)(LPWSTR, LPBYTE, DWORD, DWORD, LPBYTE, DWORD);
+    typedef DWORD  (WINAPI *pServiced_t)(LPWSTR **, LPDWORD, LPDWORD);
+    typedef DWORD  (WINAPI *pMcastStart_t)(PDWORD);
+    typedef void   (WINAPI *pMcastClean_t)(void);
+    typedef DWORD  (WINAPI *pMcastGenUid_t)(LPMCAST_CLIENT_UID);
+    typedef DWORD  (WINAPI *pMcastEnum_t)(IP_ADDR_FAMILY, BOOL, PMCAST_SCOPE_ENTRY, PDWORD, PDWORD);
+    typedef DWORD  (WINAPI *pMcastReq_t)(IP_ADDR_FAMILY, LPMCAST_CLIENT_UID, PMCAST_SCOPE_CTX, PMCAST_LEASE_REQUEST, PMCAST_LEASE_RESPONSE);
+    typedef DWORD  (WINAPI *pMcastRenew_t)(IP_ADDR_FAMILY, LPMCAST_CLIENT_UID, PMCAST_LEASE_REQUEST, PMCAST_LEASE_RESPONSE);
+    typedef DWORD  (WINAPI *pMcastRel_t)(IP_ADDR_FAMILY, LPMCAST_CLIENT_UID, PMCAST_LEASE_REQUEST);
+
+    pInit_t         fnInit        = (pInit_t)GetProcAddress(h, "DhcpCApiInitialize");
+    pCleanup_t      fnCleanup     = (pCleanup_t)GetProcAddress(h, "DhcpCApiCleanup");
+    pReqParams_t    fnReqParams   = (pReqParams_t)GetProcAddress(h, "DhcpRequestParams");
+    pUndoReq_t      fnUndoReq     = (pUndoReq_t)GetProcAddress(h, "DhcpUndoRequestParams");
+    pRegChange_t    fnRegChange   = (pRegChange_t)GetProcAddress(h, "DhcpRegisterParamChange");
+    pDeRegChange_t  fnDeRegChange = (pDeRegChange_t)GetProcAddress(h, "DhcpDeRegisterParamChange");
+    pEnumClasses_t  fnEnumCls     = (pEnumClasses_t)GetProcAddress(h, "DhcpEnumClasses");
+    pAdapterOp_t    fnAcq         = (pAdapterOp_t)GetProcAddress(h, "DhcpAcquireParameters");
+    pAdapterOp_t    fnAcqBcast    = (pAdapterOp_t)GetProcAddress(h, "DhcpAcquireParametersByBroadcast");
+    pAdapterOp_t    fnRel         = (pAdapterOp_t)GetProcAddress(h, "DhcpReleaseParameters");
+    pAdapterOp_t    fnFallback    = (pAdapterOp_t)GetProcAddress(h, "DhcpFallbackRefreshParams");
+    pAdapterOp_t    fnStaticRef   = (pAdapterOp_t)GetProcAddress(h, "DhcpStaticRefreshParams");
+    pReqCached_t    fnReqCached   = (pReqCached_t)GetProcAddress(h, "DhcpRequestCachedParams");
+    pPersistReq_t   fnPersistReq  = (pPersistReq_t)GetProcAddress(h, "DhcpPersistentRequestParams");
+    pDelPersist_t   fnDelPersist  = (pDelPersist_t)GetProcAddress(h, "DhcpDelPersistentRequestParams");
+    pNotifyCfg_t    fnNotifyCfg   = (pNotifyCfg_t)GetProcAddress(h, "DhcpNotifyConfigChange");
+    pNotifyCfgEx_t  fnNotifyCfgEx = (pNotifyCfgEx_t)GetProcAddress(h, "DhcpNotifyConfigChangeEx");
+    pAdapterOp_t    fnReconn      = (pAdapterOp_t)GetProcAddress(h, "DhcpNotifyMediaReconnected");
+    pRemoveDns_t    fnRemDns      = (pRemoveDns_t)GetProcAddress(h, "DhcpRemoveDNSRegistration");
+    pPnp_t          fnPnp         = (pPnp_t)GetProcAddress(h, "DhcpHandlePnPEvent");
+    pQueryHw_t      fnQueryHw     = (pQueryHw_t)GetProcAddress(h, "DhcpQueryHWInfo");
+    pGetNotifStat_t fnNotifStat   = (pGetNotifStat_t)GetProcAddress(h, "DhcpGetNotificationStatus");
+    pOpenGlobalEv_t fnOpenGlobal  = (pOpenGlobalEv_t)GetProcAddress(h, "DhcpOpenGlobalEvent");
+    pFreeMem_t      fnFreeMem     = (pFreeMem_t)GetProcAddress(h, "DhcpFreeMem");
+    pRegOpts_t      fnRegOpts     = (pRegOpts_t)GetProcAddress(h, "DhcpRegisterOptions");
+    pDeRegOpts_t    fnDeRegOpts   = (pDeRegOpts_t)GetProcAddress(h, "DhcpDeRegisterOptions");
+    pReqOpts_t      fnReqOpts     = (pReqOpts_t)GetProcAddress(h, "DhcpRequestOptions");
+    pRegConn_t      fnRegConn     = (pRegConn_t)GetProcAddress(h, "DhcpRegisterConnectionStateNotification");
+    pDeRegConn_t    fnDeRegConn   = (pDeRegConn_t)GetProcAddress(h, "DhcpDeRegisterConnectionStateNotification");
+    pLeaseIp_t      fnLeaseIp     = (pLeaseIp_t)GetProcAddress(h, "DhcpLeaseIpAddress");
+    pLeaseIpEx_t    fnLeaseIpEx   = (pLeaseIpEx_t)GetProcAddress(h, "DhcpLeaseIpAddressEx");
+    pRenewIp_t      fnRenewIp     = (pRenewIp_t)GetProcAddress(h, "DhcpRenewIpAddressLease");
+    pRenewIpEx_t    fnRenewIpEx   = (pRenewIpEx_t)GetProcAddress(h, "DhcpRenewIpAddressLeaseEx");
+    pRelIp_t        fnRelIp       = (pRelIp_t)GetProcAddress(h, "DhcpReleaseIpAddressLease");
+    pRelIpEx_t      fnRelIpEx     = (pRelIpEx_t)GetProcAddress(h, "DhcpReleaseIpAddressLeaseEx");
+    pSetVendor_t    fnSetVendor   = (pSetVendor_t)GetProcAddress(h, "DhcpSetMSFTVendorSpecificOptions");
+    pServiced_t     fnServiced    = (pServiced_t)GetProcAddress(h, "DhcpGetDhcpServicedConnctions");
+    pMcastStart_t   fnMcastStart  = (pMcastStart_t)GetProcAddress(h, "McastApiStartup");
+    pMcastClean_t   fnMcastClean  = (pMcastClean_t)GetProcAddress(h, "McastApiCleanup");
+    pMcastGenUid_t  fnMcastUid    = (pMcastGenUid_t)GetProcAddress(h, "McastGenUID");
+    pMcastEnum_t    fnMcastEnum   = (pMcastEnum_t)GetProcAddress(h, "McastEnumerateScopes");
+    pMcastReq_t     fnMcastReq    = (pMcastReq_t)GetProcAddress(h, "McastRequestAddress");
+    pMcastRenew_t   fnMcastRenew  = (pMcastRenew_t)GetProcAddress(h, "McastRenewAddress");
+    pMcastRel_t     fnMcastRel    = (pMcastRel_t)GetProcAddress(h, "McastReleaseAddress");
+
+    /* Look up loopback alias + GUID for real adapter targeting */
+    MIB_IF_ROW2 lo_row = { 0 };
+    lo_row.InterfaceLuid = lo_luid;
+    CHECK(GetIfEntry2(&lo_row) == NO_ERROR);
+    WCHAR lo_alias[256] = { 0 };
+    wcscpy(lo_alias, lo_row.Alias);
+    WCHAR lo_guid[64] = { 0 };
+    swprintf(lo_guid, 64, L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned long)lo_row.InterfaceGuid.Data1, lo_row.InterfaceGuid.Data2, lo_row.InterfaceGuid.Data3,
+             lo_row.InterfaceGuid.Data4[0], lo_row.InterfaceGuid.Data4[1],
+             lo_row.InterfaceGuid.Data4[2], lo_row.InterfaceGuid.Data4[3],
+             lo_row.InterfaceGuid.Data4[4], lo_row.InterfaceGuid.Data4[5],
+             lo_row.InterfaceGuid.Data4[6], lo_row.InterfaceGuid.Data4[7]);
+
+    /* 1. Init / Cleanup */
+    DWORD ver = 0;
+    CHECK(fnInit(&ver) == ERROR_SUCCESS && ver == 2);
+    CHECK(fnInit(NULL) == ERROR_SUCCESS);
+
+    /* 2. DhcpRequestParams (size query -> ERROR_MORE_DATA -> actual data for subnet mask, hostname, MTU, lease time) */
+    {
+        DHCPCAPI_PARAMS reqs[4];
+        memset(reqs, 0, sizeof reqs);
+        reqs[0].OptionId = OPTION_SUBNET_MASK;
+        reqs[1].OptionId = OPTION_HOST_NAME;
+        reqs[2].OptionId = OPTION_MTU;
+        reqs[3].OptionId = OPTION_LEASE_TIME;
+        DHCPCAPI_PARAMS_ARRAY send_arr = { 0, NULL };
+        DHCPCAPI_PARAMS_ARRAY recd_arr = { 4, reqs };
+        DWORD sz = 0;
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS, NULL, lo_guid, NULL, send_arr, recd_arr, NULL, &sz, NULL) == ERROR_MORE_DATA && sz >= 10);
+        BYTE buf[512] = { 0 };
+        DWORD bsz = sizeof buf;
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS, NULL, lo_guid, NULL, send_arr, recd_arr, buf, &bsz, NULL) == ERROR_SUCCESS && bsz == sz);
+        CHECK(reqs[0].nBytesData == 4 && reqs[0].Data != NULL && *(DWORD *)reqs[0].Data == htonl(0xFF000000u));
+        CHECK(reqs[1].nBytesData > 0 && reqs[1].Data != NULL);
+        CHECK(reqs[2].nBytesData == 2 && reqs[2].Data != NULL);
+        CHECK(reqs[3].nBytesData == 4 && reqs[3].Data != NULL);
+
+        /* Persistent request + Undo (and reject empty RequestIdStr) */
+        bsz = sizeof buf;
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS | DHCPCAPI_REQUEST_PERSISTENT, NULL, lo_alias, NULL,
+                          send_arr, recd_arr, buf, &bsz, L"") == ERROR_INVALID_PARAMETER);
+        bsz = sizeof buf;
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS | DHCPCAPI_REQUEST_PERSISTENT, NULL, lo_alias, NULL,
+                          send_arr, recd_arr, buf, &bsz, L"TestReq423") == ERROR_SUCCESS);
+        CHECK(fnUndoReq(0, NULL, lo_alias, L"TestReq423") == ERROR_SUCCESS);
+        CHECK(fnUndoReq(0, NULL, lo_alias, L"TestReq423") == ERROR_FILE_NOT_FOUND);
+
+        /* Bad adapter / invalid params */
+        bsz = sizeof buf;
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS, NULL, L"no_such_nic_xyz", NULL, send_arr, recd_arr, buf, &bsz, NULL) == ERROR_FILE_NOT_FOUND);
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS, (void *)1, lo_alias, NULL, send_arr, recd_arr, buf, &bsz, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS, NULL, NULL, NULL, send_arr, recd_arr, buf, &bsz, NULL) == ERROR_INVALID_PARAMETER);
+
+        /* DhcpRequestCachedParams + DhcpPersistentRequestParams + DhcpDelPersistentRequestParams */
+        bsz = sizeof buf;
+        CHECK(fnReqCached(lo_alias, reqs, 4, buf, &bsz) == ERROR_SUCCESS && bsz == sz);
+        CHECK(fnPersistReq(lo_alias, NULL, NULL, 0, reqs, 4, L"Persist423") == ERROR_SUCCESS);
+        CHECK(fnDelPersist(lo_alias, L"Persist423") == ERROR_SUCCESS);
+    }
+
+    /* 3. MSFT vendor options roundtrip via DhcpSetMSFTVendorSpecificOptions + DhcpRequestParams(IsVendor=TRUE) */
+    {
+        BYTE vdata[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02 };
+        CHECK(fnSetVendor(lo_alias, vdata, sizeof vdata, 0, NULL, 0) == ERROR_SUCCESS);
+        DHCPCAPI_PARAMS vp = { 0 };
+        vp.OptionId = 1; vp.IsVendor = TRUE;
+        DHCPCAPI_PARAMS_ARRAY sa = { 0, NULL }, ra = { 1, &vp };
+        BYTE vbuf[64] = { 0 }; DWORD vsz = sizeof vbuf;
+        CHECK(fnReqParams(DHCPCAPI_REQUEST_SYNCHRONOUS, NULL, lo_alias, NULL, sa, ra, vbuf, &vsz, NULL) == ERROR_SUCCESS);
+        CHECK(vp.nBytesData == sizeof vdata && memcmp(vp.Data, vdata, sizeof vdata) == 0);
+        CHECK(fnSetVendor(lo_alias, NULL, 0, 0, NULL, 0) == ERROR_SUCCESS);
+    }
+
+    /* 4. Param change registration + NotifyConfigChange / MediaReconnected + GetNotificationStatus */
+    {
+        DHCPCAPI_PARAMS p = { 0 }; p.OptionId = OPTION_SUBNET_MASK;
+        DHCPCAPI_PARAMS_ARRAY pa = { 1, &p };
+        HANDLE ev = NULL;
+        CHECK(fnRegChange(DHCPCAPI_REGISTER_HANDLE_EVENT, NULL, lo_alias, NULL, pa, &ev) == ERROR_SUCCESS && ev != NULL);
+        DWORD st = 0;
+        CHECK(fnNotifStat(lo_alias, &st) == ERROR_SUCCESS && st == 1);
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+        CHECK(fnNotifyCfg(NULL, lo_alias, FALSE, 0, 0, 0, 1) == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(ev, 100) == WAIT_OBJECT_0);
+        ResetEvent(ev);
+        CHECK(fnNotifyCfgEx(NULL, lo_alias, FALSE, 0, 0, 0, 0, 0) == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(ev, 100) == WAIT_OBJECT_0);
+        ResetEvent(ev);
+        CHECK(fnReconn(lo_alias) == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(ev, 100) == WAIT_OBJECT_0);
+        ResetEvent(ev);
+        CHECK(fnReconn(NULL) == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(ev, 100) == WAIT_OBJECT_0);
+        CHECK(fnDeRegChange(DHCPCAPI_DEREGISTER_HANDLE_EVENT, NULL, ev) == ERROR_SUCCESS);
+        CHECK(fnDeRegChange(DHCPCAPI_DEREGISTER_HANDLE_EVENT, NULL, ev) == ERROR_FILE_NOT_FOUND);
+    }
+
+    /* 5. Options, connection-state notification, HW info, global event, serviced connections, misc ops */
+    {
+        HANDLE oev = NULL;
+        BYTE opts[2] = { OPTION_SUBNET_MASK, OPTION_HOST_NAME };
+        CHECK(fnRegOpts(lo_alias, opts, 2, &oev) == ERROR_SUCCESS && oev != NULL);
+        CHECK(fnDeRegOpts(oev) == ERROR_SUCCESS);
+
+        BYTE *rbuf = NULL; DWORD rsz = 0, last_upd = 0, oflags = 99;
+        CHECK(fnReqOpts(lo_alias, opts, 2, &rbuf, &rsz, &last_upd, &oflags) == ERROR_SUCCESS && rbuf != NULL && rsz > 4 && last_upd > 0 && oflags == 0);
+        fnFreeMem(rbuf);
+        fnFreeMem(rbuf); /* double-free must be safe */
+        int stack_var = 0;
+        fnFreeMem(&stack_var); /* foreign pointer must be safe */
+        fnFreeMem(NULL);
+
+        HANDLE ch = NULL;
+        CHECK(fnRegConn(lo_alias, (void *)(ULONG_PTR)0x1234, &ch) == ERROR_SUCCESS && ch != NULL);
+        CHECK(fnDeRegConn(lo_alias, ch) == ERROR_SUCCESS);
+        CHECK(fnDeRegConn(lo_alias, ch) == ERROR_NOT_FOUND);
+
+        DWORD mtype = 0, mtu = 0, spd = 0;
+        CHECK(fnQueryHw(lo_idx, &mtype, &mtu, &spd) == ERROR_SUCCESS && mtype == IF_TYPE_SOFTWARE_LOOPBACK && mtu > 0);
+        CHECK(fnQueryHw(999999, &mtype, &mtu, &spd) == ERROR_FILE_NOT_FOUND);
+        CHECK(fnQueryHw(lo_idx, NULL, &mtu, &spd) == ERROR_INVALID_PARAMETER);
+
+        HANDLE gev = fnOpenGlobal();
+        CHECK(gev != NULL);
+        if (gev) CloseHandle(gev);
+
+        DWORD pref_max = 99;
+        CHECK(fnEnumCls(0, lo_alias, &pref_max, NULL) == ERROR_SUCCESS && pref_max == 0);
+        CHECK(fnAcq(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnAcqBcast(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnRel(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnFallback(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnStaticRef(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnRemDns() == ERROR_SUCCESS);
+        CHECK(fnPnp(0, 0, lo_alias, NULL, NULL) == ERROR_SUCCESS);
+
+        LPWSTR *conns = NULL; DWORD ccnt = 0;
+        CHECK(fnServiced(&conns, &ccnt, NULL) == ERROR_SUCCESS && ccnt >= 1 && conns != NULL && conns[0] != NULL);
+        fnFreeMem(conns);
+    }
+
+    /* 6. DhcpLeaseIpAddress(Ex) / Renew(Ex) / Release(Ex) */
+    {
+        BYTE uid_bytes[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        struct my_dhcp_client_uid uid = { uid_bytes, sizeof uid_bytes };
+        BYTE opt_ids[2] = { OPTION_SUBNET_MASK, OPTION_MTU };
+        struct my_dhcp_option_list olist = { 2, opt_ids };
+        struct my_dhcp_lease_info *li = NULL;
+        struct my_dhcp_option_info *oi = NULL;
+        CHECK(fnLeaseIp(htonl(INADDR_LOOPBACK), &uid, 0, &olist, &li, &oi) == ERROR_SUCCESS && li != NULL);
+        CHECK(li->IpAddress == htonl(INADDR_LOOPBACK) && li->SubnetMask == htonl(0xFF000000u) && li->Lease == 86400);
+        CHECK(oi != NULL && oi->OptionBuffer != NULL && oi->OptionBufferSize > 0);
+        CHECK(fnRenewIp(htonl(INADDR_LOOPBACK), li, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(fnRelIp(htonl(INADDR_LOOPBACK), li) == ERROR_SUCCESS);
+        CHECK(fnRelIp(htonl(INADDR_LOOPBACK), li) == ERROR_NOT_FOUND);
+        fnFreeMem(li);
+        fnFreeMem(oi);
+
+        li = NULL;
+        CHECK(fnLeaseIpEx(0, &uid, 0, NULL, &li, NULL, NULL, TRUE) == ERROR_SUCCESS && li != NULL);
+        CHECK(fnRenewIpEx(0, li, NULL, NULL, NULL, TRUE) == ERROR_SUCCESS);
+        CHECK(fnRelIpEx(0, li, NULL, TRUE) == ERROR_SUCCESS);
+        fnFreeMem(li);
+    }
+
+    /* 7. MADCAP Mcast* APIs */
+    {
+        DWORD mver = 0;
+        CHECK(fnMcastStart(&mver) == ERROR_SUCCESS && mver == MCAST_API_CURRENT_VERSION);
+        DWORD bad_ver = 99;
+        CHECK(fnMcastStart(&bad_ver) == ERROR_NOT_SUPPORTED && bad_ver == MCAST_API_CURRENT_VERSION);
+
+        /* McastGenUID: short buffer -> ERROR_INSUFFICIENT_BUFFER, then 2 unique random UIDs */
+        BYTE u1[32] = { 0 }, u2[32] = { 0 };
+        MCAST_CLIENT_UID uid1 = { u1, 4 };
+        CHECK(fnMcastUid(&uid1) == ERROR_INSUFFICIENT_BUFFER && uid1.ClientUIDLength == MCAST_CLIENT_ID_LEN);
+        uid1.ClientUIDLength = sizeof u1;
+        CHECK(fnMcastUid(&uid1) == ERROR_SUCCESS && uid1.ClientUIDLength == MCAST_CLIENT_ID_LEN);
+        MCAST_CLIENT_UID uid2 = { u2, sizeof u2 };
+        CHECK(fnMcastUid(&uid2) == ERROR_SUCCESS && uid2.ClientUIDLength == MCAST_CLIENT_ID_LEN);
+        CHECK(memcmp(u1, u2, MCAST_CLIENT_ID_LEN) != 0);
+
+        /* McastEnumerateScopes (AF_INET): ERROR_MORE_DATA then full */
+        DWORD slen = 0, scnt = 0;
+        CHECK(fnMcastEnum(AF_INET, TRUE, NULL, &slen, &scnt) == ERROR_MORE_DATA && scnt >= 1 && slen >= sizeof(MCAST_SCOPE_ENTRY));
+        MCAST_SCOPE_ENTRY *scopes = (MCAST_SCOPE_ENTRY *)calloc(1, slen);
+        CHECK(fnMcastEnum(AF_INET, FALSE, scopes, &slen, &scnt) == ERROR_SUCCESS && scnt >= 1);
+        CHECK(scopes[0].TTL == 1 && scopes[0].ScopeDesc.Length > 0 && scopes[0].ScopeDesc.Buffer != NULL);
+
+        /* McastRequestAddress -> McastRenewAddress -> McastReleaseAddress */
+        DWORD addrs[2] = { 0, 0 }, renew_addrs[2] = { 0, 0 };
+        MCAST_LEASE_REQUEST mreq = { 0 };
+        mreq.LeaseDuration = 1200;
+        mreq.MinAddrCount = 1;
+        mreq.AddrCount = 2;
+        MCAST_LEASE_RESPONSE mresp = { 0 };
+        mresp.pAddrBuf = (PBYTE)addrs;
+        CHECK(fnMcastReq(AF_INET, &uid1, &scopes[0].ScopeCtx, &mreq, &mresp) == ERROR_SUCCESS);
+        CHECK(mresp.AddrCount == 2 && mresp.LeaseEndTime > mresp.LeaseStartTime);
+        CHECK((ntohl(addrs[0]) & 0xF0000000u) == 0xE0000000u);
+        CHECK(ntohl(addrs[1]) == ntohl(addrs[0]) + 1);
+
+        MCAST_LEASE_REQUEST rreq = { 0 };
+        rreq.LeaseDuration = 2400; rreq.AddrCount = 2; rreq.pAddrBuf = (PBYTE)addrs;
+        MCAST_LEASE_RESPONSE rresp = { 0 };
+        rresp.pAddrBuf = (PBYTE)renew_addrs;
+        CHECK(fnMcastRenew(AF_INET, &uid1, &rreq, &rresp) == ERROR_SUCCESS && rresp.AddrCount == 2);
+        CHECK(renew_addrs[0] == addrs[0] && renew_addrs[1] == addrs[1]);
+
+        CHECK(fnMcastRel(AF_INET, &uid1, &rreq) == ERROR_SUCCESS);
+        CHECK(fnMcastRel(AF_INET, &uid1, &rreq) == ERROR_NOT_FOUND);
+        CHECK(fnMcastRenew(AF_INET, &uid1, &rreq, &rresp) == ERROR_NOT_FOUND);
+
+        /* IPv4 AddrCount > 254 rejected; LeaseStartTime=INT32_MAX saturates cleanly */
+        {
+            MCAST_LEASE_REQUEST bad_cnt = { 0 };
+            bad_cnt.AddrCount = 255;
+            CHECK(fnMcastReq(AF_INET, &uid1, &scopes[0].ScopeCtx, &bad_cnt, &mresp) == ERROR_INVALID_PARAMETER);
+            DWORD one_addr = 0;
+            MCAST_LEASE_REQUEST max_t = { 0 };
+            max_t.LeaseStartTime = 0x7FFFFFFF;
+            max_t.LeaseDuration = 3600;
+            max_t.AddrCount = 1;
+            MCAST_LEASE_RESPONSE max_resp = { 0 };
+            max_resp.pAddrBuf = (PBYTE)&one_addr;
+            CHECK(fnMcastReq(AF_INET, &uid1, &scopes[0].ScopeCtx, &max_t, &max_resp) == ERROR_SUCCESS);
+            CHECK(max_resp.LeaseStartTime == 0x7FFFFFFF && max_resp.LeaseEndTime == 0x7FFFFFFF);
+            max_t.pAddrBuf = (PBYTE)&one_addr;
+            CHECK(fnMcastRel(AF_INET, &uid1, &max_t) == ERROR_SUCCESS);
+        }
+
+        free(scopes);
+        fnMcastClean();
+    }
+
+    fnCleanup();
+    FreeLibrary(h);
+}
+
+/* ---- Tests for dhcpcsvc6.dll (all 22 exports) ---- */
+
+struct my_dhcpv6_lease_info {
+    WCHAR *AdapterName;
+    DWORD Iaid;
+    BYTE IpAddress[16];
+    DWORD PrefixLength;
+    int64_t LeaseObtained;
+    int64_t T1;
+    int64_t T2;
+    int64_t LeaseExpires;
+    BYTE *ServerId;
+    DWORD ServerIdLen;
+};
+
+struct my_dhcpv6_trace_array {
+    DWORD Count;
+    void *Traces;
+};
+
+static void test_dhcpcsvc6(NET_LUID lo_luid)
+{
+    CHECK(GetFileAttributesW(L"C:\\Windows\\System32\\dhcpcsvc6.dll") != INVALID_FILE_ATTRIBUTES);
+    HMODULE h = LoadLibraryA("dhcpcsvc6.dll");
+    CHECK(h != NULL);
+    if (!h) return;
+
+    static const char *const exp_names[] = {
+        "Dhcpv6AcquireParameters", "Dhcpv6CApiCleanup", "Dhcpv6CApiInitialize", "Dhcpv6CancelOperation",
+        "Dhcpv6EnableDhcp", "Dhcpv6EnableTracing", "Dhcpv6FreeLeaseInfo", "Dhcpv6FreeLeaseInfoArray",
+        "Dhcpv6GetTraceArray", "Dhcpv6GetUserClasses", "Dhcpv6IsEnabled", "Dhcpv6QueryLeaseInfo",
+        "Dhcpv6QueryLeaseInfoArray", "Dhcpv6ReleaseParameters", "Dhcpv6ReleasePrefix",
+        "Dhcpv6ReleasePrefixEx", "Dhcpv6RenewPrefix", "Dhcpv6RenewPrefixEx", "Dhcpv6RequestParams",
+        "Dhcpv6RequestPrefix", "Dhcpv6RequestPrefixEx", "Dhcpv6SetUserClass"
+    };
+    for (size_t i = 0; i < sizeof(exp_names) / sizeof(exp_names[0]); i++) {
+        CHECK(GetProcAddress(h, exp_names[i]) != NULL);
+    }
+
+    typedef void  (WINAPI *pV6Init_t)(LPDWORD);
+    typedef void  (WINAPI *pV6Clean_t)(void);
+    typedef DWORD (WINAPI *pV6ReqParams_t)(BOOL, LPVOID, LPWSTR, LPDHCPV6CAPI_CLASSID, DHCPV6CAPI_PARAMS_ARRAY, LPBYTE, LPDWORD);
+    typedef DWORD (WINAPI *pV6ReqPfx_t)(LPWSTR, LPDHCPV6CAPI_CLASSID, LPDHCPV6PrefixLeaseInformation, DWORD *);
+    typedef DWORD (WINAPI *pV6ReqPfxEx_t)(LPWSTR, LPDHCPV6CAPI_CLASSID, LPDHCPV6PrefixLeaseInformation, DWORD *, DWORD);
+    typedef DWORD (WINAPI *pV6RenewPfx_t)(LPWSTR, LPDHCPV6CAPI_CLASSID, LPDHCPV6PrefixLeaseInformation, DWORD *, DWORD);
+    typedef DWORD (WINAPI *pV6RenewPfxEx_t)(LPWSTR, LPDHCPV6CAPI_CLASSID, LPDHCPV6PrefixLeaseInformation, DWORD *, DWORD, DWORD);
+    typedef DWORD (WINAPI *pV6RelPfx_t)(LPWSTR, LPDHCPV6CAPI_CLASSID, LPDHCPV6CAPIPrefixLeaseInformation);
+    typedef DWORD (WINAPI *pV6RelPfxEx_t)(LPWSTR, LPDHCPV6CAPI_CLASSID, LPDHCPV6CAPIPrefixLeaseInformation, DWORD);
+    typedef DWORD (WINAPI *pV6AdpOp_t)(LPWSTR);
+    typedef DWORD (WINAPI *pV6Cancel_t)(void);
+    typedef DWORD (WINAPI *pV6Enable_t)(LPWSTR, BOOL);
+    typedef DWORD (WINAPI *pV6TraceEn_t)(BOOL);
+    typedef DWORD (WINAPI *pV6IsEn_t)(LPWSTR, BOOL *);
+    typedef DWORD (WINAPI *pV6QueryLease_t)(LPWSTR, struct my_dhcpv6_lease_info **);
+    typedef DWORD (WINAPI *pV6QueryLeaseArr_t)(DWORD *, struct my_dhcpv6_lease_info **, DWORD *);
+    typedef void  (WINAPI *pV6FreeLease_t)(struct my_dhcpv6_lease_info *);
+    typedef void  (WINAPI *pV6FreeLeaseArr_t)(DWORD, struct my_dhcpv6_lease_info *);
+    typedef DWORD (WINAPI *pV6GetTrace_t)(struct my_dhcpv6_trace_array *);
+    typedef DWORD (WINAPI *pV6GetUcls_t)(DWORD, LPWSTR, DWORD *, BYTE *);
+    typedef DWORD (WINAPI *pV6SetUcls_t)(LPWSTR, DWORD, BYTE *);
+
+    pV6Init_t          fnInit       = (pV6Init_t)GetProcAddress(h, "Dhcpv6CApiInitialize");
+    pV6Clean_t         fnClean      = (pV6Clean_t)GetProcAddress(h, "Dhcpv6CApiCleanup");
+    pV6ReqParams_t     fnReqParams  = (pV6ReqParams_t)GetProcAddress(h, "Dhcpv6RequestParams");
+    pV6ReqPfx_t        fnReqPfx     = (pV6ReqPfx_t)GetProcAddress(h, "Dhcpv6RequestPrefix");
+    pV6ReqPfxEx_t      fnReqPfxEx   = (pV6ReqPfxEx_t)GetProcAddress(h, "Dhcpv6RequestPrefixEx");
+    pV6RenewPfx_t      fnRenewPfx   = (pV6RenewPfx_t)GetProcAddress(h, "Dhcpv6RenewPrefix");
+    pV6RenewPfxEx_t    fnRenewPfxEx = (pV6RenewPfxEx_t)GetProcAddress(h, "Dhcpv6RenewPrefixEx");
+    pV6RelPfx_t        fnRelPfx     = (pV6RelPfx_t)GetProcAddress(h, "Dhcpv6ReleasePrefix");
+    pV6RelPfxEx_t      fnRelPfxEx   = (pV6RelPfxEx_t)GetProcAddress(h, "Dhcpv6ReleasePrefixEx");
+    pV6AdpOp_t         fnAcq        = (pV6AdpOp_t)GetProcAddress(h, "Dhcpv6AcquireParameters");
+    pV6AdpOp_t         fnRel        = (pV6AdpOp_t)GetProcAddress(h, "Dhcpv6ReleaseParameters");
+    pV6Cancel_t        fnCancel     = (pV6Cancel_t)GetProcAddress(h, "Dhcpv6CancelOperation");
+    pV6Enable_t        fnEnable     = (pV6Enable_t)GetProcAddress(h, "Dhcpv6EnableDhcp");
+    pV6TraceEn_t       fnTraceEn    = (pV6TraceEn_t)GetProcAddress(h, "Dhcpv6EnableTracing");
+    pV6IsEn_t          fnIsEn       = (pV6IsEn_t)GetProcAddress(h, "Dhcpv6IsEnabled");
+    pV6QueryLease_t    fnQLease     = (pV6QueryLease_t)GetProcAddress(h, "Dhcpv6QueryLeaseInfo");
+    pV6QueryLeaseArr_t fnQLeaseArr  = (pV6QueryLeaseArr_t)GetProcAddress(h, "Dhcpv6QueryLeaseInfoArray");
+    pV6FreeLease_t     fnFLease     = (pV6FreeLease_t)GetProcAddress(h, "Dhcpv6FreeLeaseInfo");
+    pV6FreeLeaseArr_t  fnFLeaseArr  = (pV6FreeLeaseArr_t)GetProcAddress(h, "Dhcpv6FreeLeaseInfoArray");
+    pV6GetTrace_t      fnGetTrace   = (pV6GetTrace_t)GetProcAddress(h, "Dhcpv6GetTraceArray");
+    pV6GetUcls_t       fnGetUcls    = (pV6GetUcls_t)GetProcAddress(h, "Dhcpv6GetUserClasses");
+    pV6SetUcls_t       fnSetUcls    = (pV6SetUcls_t)GetProcAddress(h, "Dhcpv6SetUserClass");
+
+    MIB_IF_ROW2 lo_row = { 0 };
+    lo_row.InterfaceLuid = lo_luid;
+    CHECK(GetIfEntry2(&lo_row) == NO_ERROR);
+    WCHAR lo_alias[256] = { 0 };
+    wcscpy(lo_alias, lo_row.Alias);
+
+    DWORD ver = 0;
+    fnInit(&ver);
+    CHECK(ver == 2);
+
+    /* User class set/get + Dhcpv6RequestParams (DUID client/server + user class) */
+    {
+        BYTE ucls[5] = { 'T', 'I', 'T', 'A', 'N' };
+        CHECK(fnSetUcls(lo_alias, sizeof ucls, ucls) == ERROR_SUCCESS);
+        DWORD ulen = 0;
+        CHECK(fnGetUcls(0, lo_alias, &ulen, NULL) == ERROR_MORE_DATA && ulen == sizeof ucls);
+        BYTE ubuf[16] = { 0 }; ulen = sizeof ubuf;
+        CHECK(fnGetUcls(0, lo_alias, &ulen, ubuf) == ERROR_SUCCESS && ulen == sizeof ucls && memcmp(ubuf, ucls, sizeof ucls) == 0);
+
+        DHCPV6CAPI_PARAMS reqs[3];
+        memset(reqs, 0, sizeof reqs);
+        reqs[0].OptionId = DHCPV6_OPTION_CLIENTID;
+        reqs[1].OptionId = DHCPV6_OPTION_SERVERID;
+        reqs[2].OptionId = DHCPV6_OPTION_USER_CLASS;
+        DHCPV6CAPI_PARAMS_ARRAY arr = { 3, reqs };
+        DWORD sz = 0;
+        CHECK(fnReqParams(FALSE, NULL, lo_alias, NULL, arr, NULL, &sz) == ERROR_MORE_DATA && sz == 10 + 10 + 5);
+        BYTE pbuf[128] = { 0 }; DWORD psz = sizeof pbuf;
+        CHECK(fnReqParams(FALSE, NULL, lo_alias, NULL, arr, pbuf, &psz) == ERROR_SUCCESS && psz == sz);
+        CHECK(reqs[0].nBytesData == 10 && reqs[1].nBytesData == 10);
+        CHECK(reqs[2].nBytesData == 5 && memcmp(reqs[2].Data, ucls, 5) == 0);
+        CHECK(fnSetUcls(lo_alias, 0, NULL) == ERROR_SUCCESS);
+    }
+
+    /* Prefix delegation: Request -> Renew -> Release (and Ex variants) */
+    {
+        DHCPV6Prefix pfx; memset(&pfx, 0, sizeof pfx);
+        DHCPV6PrefixLeaseInformation li; memset(&li, 0, sizeof li);
+        li.nPrefixes = 1;
+        li.prefixArray = &pfx;
+        DWORD wait_s = 0;
+        CHECK(fnReqPfx(lo_alias, NULL, &li, &wait_s) == ERROR_SUCCESS && wait_s > 0 && li.iaid != 0 && li.T1 > 0 && pfx.prefixLength > 0);
+        CHECK(fnRenewPfx(lo_alias, NULL, &li, &wait_s, TRUE) == ERROR_SUCCESS && li.status == STATUS_NO_ERROR);
+        CHECK(fnRelPfx(lo_alias, NULL, &li) == ERROR_SUCCESS);
+        CHECK(fnRelPfx(lo_alias, NULL, &li) == ERROR_NOT_FOUND);
+
+        memset(&pfx, 0, sizeof pfx);
+        CHECK(fnReqPfxEx(lo_alias, NULL, &li, &wait_s, 0) == ERROR_SUCCESS);
+        CHECK(fnRenewPfxEx(lo_alias, NULL, &li, &wait_s, FALSE, 0) == ERROR_SUCCESS);
+        CHECK(fnRelPfxEx(lo_alias, NULL, &li, 0) == ERROR_SUCCESS);
+    }
+
+    /* Enable / IsEnabled / Tracing / TraceArray / Acquire / Release / Cancel */
+    {
+        CHECK(fnEnable(lo_alias, FALSE) == ERROR_SUCCESS);
+        BOOL en = TRUE;
+        CHECK(fnIsEn(lo_alias, &en) == ERROR_SUCCESS && en == FALSE);
+        CHECK(fnEnable(lo_alias, TRUE) == ERROR_SUCCESS);
+        CHECK(fnIsEn(lo_alias, &en) == ERROR_SUCCESS && en == TRUE);
+        CHECK(fnTraceEn(TRUE) == ERROR_SUCCESS);
+        struct my_dhcpv6_trace_array ta = { 99, (void *)(ULONG_PTR)1 };
+        CHECK(fnGetTrace(&ta) == ERROR_SUCCESS && ta.Count == 0 && ta.Traces == NULL);
+        CHECK(fnAcq(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnRel(lo_alias) == ERROR_SUCCESS);
+        CHECK(fnCancel() == ERROR_SUCCESS);
+    }
+
+    /* QueryLeaseInfo(Array) + FreeLeaseInfo(Array) with double-free & foreign-ptr safety */
+    {
+        struct my_dhcpv6_lease_info *li = NULL;
+        CHECK(fnQLease(lo_alias, &li) == ERROR_SUCCESS && li != NULL && li->AdapterName != NULL && li->ServerId != NULL && li->ServerIdLen == 10);
+        fnFLease(li);
+        fnFLease(li); /* safe double-free */
+        struct my_dhcpv6_lease_info stack_li = { 0 };
+        fnFLease(&stack_li); /* safe foreign ptr */
+        fnFLease(NULL);
+
+        DWORD cnt = 0;
+        struct my_dhcpv6_lease_info *arr = NULL;
+        CHECK(fnQLeaseArr(&cnt, &arr, NULL) == ERROR_SUCCESS);
+        if (cnt > 0) {
+            CHECK(arr != NULL && arr[0].AdapterName != NULL && arr[0].ServerId != NULL);
+            fnFLeaseArr(cnt, arr);
+            fnFLeaseArr(cnt, arr); /* safe double-free */
+        }
+        fnFLeaseArr(0, NULL);
+    }
+
+    fnClean();
+    FreeLibrary(h);
+}
+
 int main(void)
 {
     WSADATA wsa;
@@ -1989,6 +2790,9 @@ int main(void)
     NET_LUID lo_luid = { 0 };
     DWORD lo_idx = 0;
     test_nsi(&lo_luid, &lo_idx);
+    test_nsi_extended(lo_luid);
+    test_dhcpcsvc(lo_luid, lo_idx);
+    test_dhcpcsvc6(lo_luid);
     test_iphlpapi_netio(lo_luid, lo_idx);
     test_dnsapi();
     test_dnsapi_mdns();

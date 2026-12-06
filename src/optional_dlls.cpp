@@ -1,8 +1,7 @@
 /*
  * DLLs whose features Titania does not offer, present so the programs importing them load and
  * take their fallback paths: every function reports failure the way its API does when the
- * feature is unavailable (no credential UI, no certificate dialogs, no DHCP options, no ESE
- * databases).
+ * feature is unavailable (no credential UI, no certificate dialogs, no ESE databases).
  */
 #include "titania.h"
 #include "com.h"
@@ -21,12 +20,6 @@ static WINAPI DWORD tt_CredUIPromptForCredentialsW(void *ui, const WCHAR *t, voi
 static WINAPI BOOL tt_CryptUIDlgCertMgr(void *info) { (void)info; tt_set_last_error(ERROR_CANCELLED_); return FALSE; }
 static WINAPI BOOL tt_CryptUIDlgViewCertificateW(void *info, BOOL *changed) { (void)info; if (changed) *changed = FALSE; tt_set_last_error(ERROR_CANCELLED_); return FALSE; }
 static WINAPI BOOL tt_CryptUIDlgViewContext(DWORD t, const void *c, HWND w, const WCHAR *title, DWORD f, void *r) { (void)t; (void)c; (void)w; (void)title; (void)f; (void)r; tt_set_last_error(ERROR_CANCELLED_); return FALSE; }
-/* dhcpcsvc: the API initialises, DHCP options are not available */
-static WINAPI DWORD tt_DhcpCApiInitialize(DWORD *version) { if (version) *version = 2; return 0; }
-static WINAPI void tt_DhcpCApiCleanup(void) {}
-struct dhcp_params_array { ULONG count; void *params; };   /* DHCPCAPI_PARAMS_ARRAY, passed by value (x86: 8 bytes on the stack) */
-static WINAPI DWORD tt_DhcpRequestParams(DWORD f, void *r, const WCHAR *a, void *c, dhcp_params_array s, dhcp_params_array rq, BYTE *b, DWORD *n, const WCHAR *t)
-{ (void)f; (void)r; (void)a; (void)c; (void)s; (void)rq; (void)b; (void)n; (void)t; return ERROR_NOT_SUPPORTED_; }
 /* esent: no Extensible Storage Engine databases */
 static WINAPI LONG tt_JetCreateInstanceW(void *inst, const WCHAR *name) { (void)inst; (void)name; return JET_errFeatureNotAvailable; }
 static WINAPI LONG tt_JetSetSystemParameterW(void *inst, ULONG_PTR s, ULONG p, ULONG_PTR l, const WCHAR *v) { (void)inst; (void)s; (void)p; (void)l; (void)v; return JET_errFeatureNotAvailable; }
@@ -43,6 +36,6 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR s, ULONG_PTR t, const WCH
 
 TT_EXPORTS("kernel32", optional_dlls,
     TT_X(CredUIPromptForWindowsCredentialsW), TT_X(CredUIPromptForCredentialsW), TT_X(CryptUIDlgCertMgr), TT_X(CryptUIDlgViewCertificateW),
-    TT_X(CryptUIDlgViewContext), TT_X(DhcpCApiInitialize), TT_X(DhcpCApiCleanup), TT_X(DhcpRequestParams),
+    TT_X(CryptUIDlgViewContext),
     TT_X(JetCreateInstanceW), TT_X(JetSetSystemParameterW), TT_X(JetInit), TT_X(JetTerm), TT_X(JetBeginSessionW), TT_X(JetAttachDatabase2W),
     TT_X(JetOpenDatabaseW), TT_X(JetOpenTableW), TT_X(JetCloseTable), TT_X(JetMove), TT_X(JetRetrieveColumn), TT_X(JetGetTableColumnInfoW))

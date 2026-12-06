@@ -13,7 +13,9 @@
 #include <linux/rtnetlink.h>
 #include <string.h>
 #include <algorithm>
+#include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using tt_net::IP_GUID;
@@ -33,8 +35,17 @@ enum : DWORD {
     NSI_ERR_OUTOFMEMORY      = 14,
     NSI_ERR_NOT_SUPPORTED    = 50,
     NSI_ERR_INVALID_PARAM    = 87,
+    NSI_ERR_INSUFFICIENT_BUF = 122,
+    NSI_ERR_ALREADY_EXISTS   = 183,
     NSI_ERR_MORE_DATA        = 234,
     NSI_ERR_NOT_FOUND        = 1168,
+};
+
+enum : DWORD {
+    NSI_SET_DEFAULT       = 0,
+    NSI_SET_CREATE_ONLY   = 1,
+    NSI_SET_CREATE_OR_SET = 2,
+    NSI_SET_DELETE        = 3,
 };
 
 enum : DWORD {
@@ -145,6 +156,71 @@ struct NSI_REQ_NOTIF_EX {
 static_assert(sizeof(NSI_REQ_NOTIF_EX) == (TT_64 ? 40 : 20) &&
               offsetof(NSI_REQ_NOTIF_EX, module) == (TT_64 ? 8 : 4) &&
               offsetof(NSI_REQ_NOTIF_EX, ovr) == (TT_64 ? 24 : 12), "nsi_request_change_notification_ex layout");
+
+struct NSI_SET_PARAM_EX {
+    void *unknown[2];
+    const NPI_MODULEID_ *module;
+    ULONG_PTR table;
+    UINT store;
+    UINT action;
+    const void *key;
+    UINT key_size;
+    ULONG_PTR param_type;
+    const void *data;
+    UINT data_size;
+    UINT data_offset;
+};
+static_assert(sizeof(NSI_SET_PARAM_EX) == (TT_64 ? 80 : 48) &&
+              offsetof(NSI_SET_PARAM_EX, param_type) == (TT_64 ? 56 : 32) &&
+              offsetof(NSI_SET_PARAM_EX, data_offset) == (TT_64 ? 76 : 44), "nsi_set_parameter_ex layout");
+
+struct NSI_SET_ALL_EX {
+    void *unknown[2];
+    const NPI_MODULEID_ *module;
+    ULONG_PTR table;
+    UINT store;
+    UINT action;
+    const void *key;
+    UINT key_size;
+    const void *rw_data;
+    UINT rw_size;
+};
+static_assert(sizeof(NSI_SET_ALL_EX) == (TT_64 ? 72 : 40) &&
+              offsetof(NSI_SET_ALL_EX, key) == (TT_64 ? 40 : 24) &&
+              offsetof(NSI_SET_ALL_EX, rw_data) == (TT_64 ? 56 : 32), "nsi_set_all_parameters_ex layout");
+
+struct NSI_REG_NOTIF_EX {
+    void *unknown[2];
+    const NPI_MODULEID_ *module;
+    ULONG_PTR table;
+    void *callback;
+    void *context;
+    BOOLEAN initial_notification;
+    HANDLE *handle;
+};
+static_assert(sizeof(NSI_REG_NOTIF_EX) == (TT_64 ? 64 : 32) &&
+              offsetof(NSI_REG_NOTIF_EX, callback) == (TT_64 ? 32 : 16) &&
+              offsetof(NSI_REG_NOTIF_EX, handle) == (TT_64 ? 56 : 28), "nsi_register_change_notification_ex layout");
+
+struct NSI_DEREG_NOTIF_EX {
+    void *unknown[2];
+    const NPI_MODULEID_ *module;
+    ULONG_PTR table;
+    HANDLE handle;
+};
+static_assert(sizeof(NSI_DEREG_NOTIF_EX) == (TT_64 ? 40 : 20) &&
+              offsetof(NSI_DEREG_NOTIF_EX, handle) == (TT_64 ? 32 : 16), "nsi_deregister_change_notification_ex layout");
+
+struct NSI_OBJECT_SECURITY_PARAMS {
+    void *unknown[2];
+    const NPI_MODULEID_ *module;
+    ULONG_PTR table;
+    DWORD sec_info;
+    DWORD sec_desc_len;
+    void *sec_desc;
+};
+static_assert(sizeof(NSI_OBJECT_SECURITY_PARAMS) == (TT_64 ? 48 : 28) &&
+              offsetof(NSI_OBJECT_SECURITY_PARAMS, sec_desc) == (TT_64 ? 40 : 24), "nsi_object_security_params layout");
 
 /* ---- NDIS table layouts ---- */
 enum : UINT {
@@ -1129,6 +1205,10 @@ DWORD do_get_all(uint32_t mod, UINT table, const table_spec &sp,
     return NSI_ERR_INVALID_PARAM;
 }
 
+enum rw_override_res { RW_OV_NONE = 0, RW_OV_APPLIED = 1, RW_OV_BAD_BUF = 2 };
+rw_override_res apply_active_rw_override(uint32_t mod, UINT table, const void *key, UINT key_sz,
+                                         void *rw_p, UINT rw_sz, bool check_writable);
+
 DWORD do_get_param(uint32_t mod, UINT table, const table_spec &sp,
                    const void *key, UINT key_sz, ULONG_PTR param_type,
                    void *data, UINT data_sz, UINT data_off)
@@ -1146,6 +1226,14 @@ DWORD do_get_param(uint32_t mod, UINT table, const table_spec &sp,
                            param_type == NSI_PARAM_RW      ? tmp.data() : nullptr, param_type == NSI_PARAM_RW      ? full_sz : 0,
                            param_type == NSI_PARAM_DYNAMIC ? tmp.data() : nullptr, param_type == NSI_PARAM_DYNAMIC ? full_sz : 0,
                            param_type == NSI_PARAM_STATIC  ? tmp.data() : nullptr, param_type == NSI_PARAM_STATIC  ? full_sz : 0);
+    if (param_type == NSI_PARAM_RW) {
+        if (err == NSI_ERR_SUCCESS) {
+            apply_active_rw_override(mod, table, key, key_sz, tmp.data(), full_sz, false);
+        } else if (err == NSI_ERR_NOT_FOUND &&
+                   apply_active_rw_override(mod, table, key, key_sz, tmp.data(), full_sz, false) == RW_OV_APPLIED) {
+            err = NSI_ERR_SUCCESS;
+        }
+    }
     if (err == NSI_ERR_SUCCESS && data_sz) memcpy(data, tmp.data() + data_off, data_sz);
     return err;
 }
@@ -1167,6 +1255,245 @@ void nsi_heap_free(void *p)
     static BOOL (WINAPI *hf)(HANDLE, DWORD, void *) = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
     HANDLE h = process_heap();
     if (hf && h) hf(h, 0, p);
+}
+
+/* ---- Tracked persistent table allocations ---- */
+pthread_mutex_t g_nsi_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> g_nsi_persist_allocs;
+
+void *nsi_persist_alloc(SIZE_T n)
+{
+    void *p = nsi_heap_alloc(n);
+    if (!p) return nullptr;
+    tt::ScopedLock l(g_nsi_alloc_lock);
+    g_nsi_persist_allocs.insert(p);
+    return p;
+}
+
+void nsi_persist_free(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        tt::ScopedLock l(g_nsi_alloc_lock);
+        auto it = g_nsi_persist_allocs.find(p);
+        if (it != g_nsi_persist_allocs.end()) {
+            g_nsi_persist_allocs.erase(it);
+            owned = true;
+        }
+    }
+    if (owned) nsi_heap_free(p);
+}
+
+/* ---- Persistent store, active RW overrides, object security, and callback notifications ---- */
+struct nsi_obj_key {
+    uint32_t mod;
+    UINT table;
+    std::vector<BYTE> key;
+    bool operator<(const nsi_obj_key &o) const
+    {
+        if (mod != o.mod) return mod < o.mod;
+        if (table != o.table) return table < o.table;
+        return key < o.key;
+    }
+};
+
+struct nsi_persist_val {
+    std::vector<BYTE> rw;
+    std::vector<BYTE> mask;
+};
+
+struct nsi_cb_reg {
+    HANDLE handle;
+    uint32_t mod;
+    UINT table;
+    void *callback;
+    void *context;
+};
+
+using NSI_CHANGE_CB = void (WINAPI *)(void *context, void *key_struct, void *param_struct, DWORD notification_type);
+
+pthread_mutex_t g_nsi_store_lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<nsi_obj_key, nsi_persist_val> g_persist_store;
+std::map<nsi_obj_key, std::vector<BYTE>> g_active_rw_store;
+std::map<std::pair<uint32_t, UINT>, std::vector<BYTE>> g_obj_security;
+
+pthread_mutex_t g_nsi_notif_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<nsi_cb_reg> g_nsi_notifs;
+uintptr_t g_nsi_next_handle = 0x7201;
+
+nsi_obj_key make_obj_key(uint32_t mod, UINT table, const void *key, UINT key_sz)
+{
+    nsi_obj_key k = { mod, table, {} };
+    if (key && key_sz) {
+        const BYTE *b = (const BYTE *)key;
+        k.key.assign(b, b + key_sz);
+    }
+    return k;
+}
+
+rw_override_res apply_active_rw_override(uint32_t mod, UINT table, const void *key, UINT key_sz,
+                                         void *rw_p, UINT rw_sz, bool check_writable)
+{
+    if (!rw_p || !rw_sz) return RW_OV_NONE;
+    nsi_obj_key k = make_obj_key(mod, table, key, key_sz);
+    std::vector<BYTE> ov;
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        auto it = g_active_rw_store.find(k);
+        if (it == g_active_rw_store.end() || it->second.empty()) return RW_OV_NONE;
+        ov = it->second;
+    }
+    size_t copy_len = std::min<size_t>(rw_sz, ov.size());
+    if (check_writable && !tt_mem_writable(rw_p, copy_len)) return RW_OV_BAD_BUF;
+    memcpy(rw_p, ov.data(), copy_len);
+    return RW_OV_APPLIED;
+}
+
+void notify_nsi_callbacks(uint32_t mod, UINT table, const std::vector<BYTE> &key_bytes, DWORD notif_type)
+{
+    std::vector<std::pair<void *, void *>> cbs;
+    {
+        tt::ScopedLock l(g_nsi_notif_lock);
+        for (const nsi_cb_reg &r : g_nsi_notifs) {
+            if (r.mod == mod && r.table == table)
+                cbs.push_back({ r.callback, r.context });
+        }
+    }
+    void *kp = key_bytes.empty() ? nullptr : (void *)key_bytes.data();
+    for (const auto &p : cbs) {
+        NSI_CHANGE_CB fn = (NSI_CHANGE_CB)p.first;
+        fn(p.second, kp, nullptr, notif_type);
+    }
+}
+
+std::vector<BYTE> default_security_descriptor()
+{
+    /* Minimal valid self-relative SECURITY_DESCRIPTOR (20 bytes: Rev=1, Control=SE_SELF_RELATIVE) */
+    std::vector<BYTE> sd(20, 0);
+    sd[0] = 1;       /* SECURITY_DESCRIPTOR_REVISION */
+    sd[2] = 0x00;
+    sd[3] = 0x80;    /* SE_SELF_RELATIVE = 0x8000 */
+    return sd;
+}
+
+DWORD do_set_all(uint32_t mod, UINT table, const table_spec &sp,
+                 UINT store, UINT action, const void *key, UINT key_sz,
+                 const void *rw_p, UINT rw_sz)
+{
+    if (store > 2 || action > NSI_SET_DELETE) return NSI_ERR_INVALID_PARAM;
+    if (key_sz != sp.key_sz || (key_sz && (!key || !tt_mem_readable(key, key_sz))))
+        return NSI_ERR_INVALID_PARAM;
+
+    nsi_obj_key ok = make_obj_key(mod, table, key, key_sz);
+    if (action == NSI_SET_DELETE) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_nsi_store_lock);
+            if (store != 0) erased |= (g_active_rw_store.erase(ok) > 0);
+            if (store != 1) erased |= (g_persist_store.erase(ok) > 0);
+        }
+        if (!erased) return NSI_ERR_NOT_FOUND;
+        notify_nsi_callbacks(mod, table, ok.key, 1 /* Delete */);
+        return NSI_ERR_SUCCESS;
+    }
+
+    if (!sp.rw_sz || !rw_sz || !valid_param_size(rw_sz, sp.rw_sz, sp.ndis_rw_compat) ||
+        !rw_p || !tt_mem_readable(rw_p, rw_sz))
+        return NSI_ERR_INVALID_PARAM;
+
+    std::vector<BYTE> rw_buf(sp.rw_sz, 0);
+    memcpy(rw_buf.data(), rw_p, rw_sz);
+
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        if (action == NSI_SET_CREATE_ONLY) {
+            if ((store != 0 && g_active_rw_store.count(ok)) ||
+                (store != 1 && g_persist_store.count(ok)))
+                return NSI_ERR_ALREADY_EXISTS;
+        }
+        if (store != 0) g_active_rw_store[ok] = rw_buf;
+        if (store != 1) {
+            nsi_persist_val pv;
+            pv.rw = rw_buf;
+            pv.mask.assign(sp.rw_sz, 0xFF);
+            g_persist_store[ok] = std::move(pv);
+        }
+    }
+    notify_nsi_callbacks(mod, table, ok.key, 2 /* ParameterNotification */);
+    return NSI_ERR_SUCCESS;
+}
+
+DWORD do_set_param(uint32_t mod, UINT table, const table_spec &sp,
+                   UINT store, UINT action, const void *key, UINT key_sz,
+                   ULONG_PTR param_type, const void *data, UINT data_sz, UINT data_off)
+{
+    if (store > 2 || action > NSI_SET_DELETE || param_type != NSI_PARAM_RW) return NSI_ERR_INVALID_PARAM;
+    if (key_sz != sp.key_sz || (key_sz && (!key || !tt_mem_readable(key, key_sz))))
+        return NSI_ERR_INVALID_PARAM;
+    if (!sp.rw_sz) return NSI_ERR_INVALID_PARAM;
+
+    nsi_obj_key ok = make_obj_key(mod, table, key, key_sz);
+    if (action == NSI_SET_DELETE) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_nsi_store_lock);
+            if (store != 0) erased |= (g_active_rw_store.erase(ok) > 0);
+            if (store != 1) erased |= (g_persist_store.erase(ok) > 0);
+        }
+        if (!erased) return NSI_ERR_NOT_FOUND;
+        notify_nsi_callbacks(mod, table, ok.key, 1 /* Delete */);
+        return NSI_ERR_SUCCESS;
+    }
+
+    size_t end_off = 0;
+    if (!data_sz || !data || !tt::checked_add((size_t)data_off, (size_t)data_sz, &end_off) ||
+        end_off > sp.rw_sz || !tt_mem_readable(data, data_sz))
+        return NSI_ERR_INVALID_PARAM;
+
+    /* Copy guest data into local buffer before acquiring any locks */
+    std::vector<BYTE> patch((const BYTE *)data, (const BYTE *)data + data_sz);
+
+    std::vector<BYTE> base_cur(sp.rw_sz, 0);
+    if (store != 0 && sp.has_get_all) {
+        bool already_cached = false;
+        {
+            tt::ScopedLock l(g_nsi_store_lock);
+            auto it = g_active_rw_store.find(ok);
+            already_cached = (it != g_active_rw_store.end() && it->second.size() == sp.rw_sz);
+        }
+        if (!already_cached)
+            do_get_all(mod, table, sp, key, key_sz, base_cur.data(), sp.rw_sz, nullptr, 0, nullptr, 0);
+    }
+
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        if (action == NSI_SET_CREATE_ONLY) {
+            if ((store != 0 && g_active_rw_store.count(ok)) ||
+                (store != 1 && g_persist_store.count(ok)))
+                return NSI_ERR_ALREADY_EXISTS;
+        }
+        if (store != 0) {
+            auto it = g_active_rw_store.find(ok);
+            if (it != g_active_rw_store.end() && it->second.size() == sp.rw_sz) {
+                memcpy(it->second.data() + data_off, patch.data(), data_sz);
+            } else {
+                memcpy(base_cur.data() + data_off, patch.data(), data_sz);
+                g_active_rw_store[ok] = std::move(base_cur);
+            }
+        }
+        if (store != 1) {
+            nsi_persist_val &pv = g_persist_store[ok];
+            if (pv.rw.size() != sp.rw_sz) {
+                pv.rw.assign(sp.rw_sz, 0);
+                pv.mask.assign(sp.rw_sz, 0);
+            }
+            memcpy(pv.rw.data() + data_off, patch.data(), data_sz);
+            memset(pv.mask.data() + data_off, 0xFF, data_sz);
+        }
+    }
+    notify_nsi_callbacks(mod, table, ok.key, 2 /* ParameterNotification */);
+    return NSI_ERR_SUCCESS;
 }
 
 } // namespace
@@ -1294,11 +1621,23 @@ static WINAPI DWORD tt_NsiGetAllParametersEx(NSI_GET_ALL_EX *params)
     table_spec sp;
     if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
         return NSI_ERR_INVALID_PARAM;
-    return do_get_all(mod, (UINT)params->table, sp,
-                      params->key, params->key_size,
-                      params->rw_data, params->rw_size,
-                      params->dynamic_data, params->dynamic_size,
-                      params->static_data, params->static_size);
+    DWORD err = do_get_all(mod, (UINT)params->table, sp,
+                           params->key, params->key_size,
+                           params->rw_data, params->rw_size,
+                           params->dynamic_data, params->dynamic_size,
+                           params->static_data, params->static_size);
+    if (err == NSI_ERR_SUCCESS && params->rw_data && params->rw_size) {
+        if (apply_active_rw_override(mod, (UINT)params->table, params->key, params->key_size,
+                                     params->rw_data, params->rw_size, true) == RW_OV_BAD_BUF)
+            return NSI_ERR_INVALID_PARAM;
+    } else if (err == NSI_ERR_NOT_FOUND && params->rw_data && params->rw_size &&
+               !params->dynamic_size && !params->static_size) {
+        rw_override_res r = apply_active_rw_override(mod, (UINT)params->table, params->key, params->key_size,
+                                                     params->rw_data, params->rw_size, true);
+        if (r == RW_OV_APPLIED) err = NSI_ERR_SUCCESS;
+        else if (r == RW_OV_BAD_BUF) err = NSI_ERR_INVALID_PARAM;
+    }
+    return err;
 }
 
 static WINAPI DWORD tt_NsiGetAllParameters(
@@ -1377,15 +1716,478 @@ static WINAPI DWORD tt_NsiCancelChangeNotification(void *ovr)
     return tt_net::nsi_cancel_change(ovr);
 }
 
+/* ---- Persistent Parameters With Mask ---- */
+
+static WINAPI void tt_NsiFreePersistentDataWithMaskTable(void *key_data, void *rw_data, void *rw_mask)
+{
+    nsi_persist_free(key_data);
+    nsi_persist_free(rw_data);
+    nsi_persist_free(rw_mask);
+}
+
+static WINAPI DWORD tt_NsiEnumerateObjectsAllPersistentParametersWithMask(
+    DWORD unk, const NPI_MODULEID_ *module, DWORD table,
+    void *key_data, DWORD key_size, void *rw_data, DWORD rw_size,
+    void *rw_mask, DWORD *count)
+{
+    (void)unk;
+    if (!module || !count || !tt_mem_readable(module, sizeof *module) ||
+        !tt_mem_writable(count, sizeof(DWORD)))
+        return NSI_ERR_INVALID_PARAM;
+
+    uint32_t mod = identify_module(module);
+    table_spec sp;
+    if (!mod || !lookup_spec(mod, table, &sp)) return NSI_ERR_INVALID_PARAM;
+    if (!valid_param_size(key_size, sp.key_sz, false) ||
+        !valid_param_size(rw_size, sp.rw_sz, sp.ndis_rw_compat))
+        return NSI_ERR_INVALID_PARAM;
+    if ((key_size && !key_data) || (rw_size && !rw_data && !rw_mask))
+        return NSI_ERR_INVALID_PARAM;
+
+    std::vector<std::pair<std::vector<BYTE>, nsi_persist_val>> rows;
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        for (const auto &kv : g_persist_store) {
+            if (kv.first.mod == mod && kv.first.table == table)
+                rows.push_back({ kv.first.key, kv.second });
+        }
+    }
+
+    bool want = (key_size && key_data) || (rw_size && (rw_data || rw_mask));
+    size_t total = rows.size();
+    if (!want) {
+        *count = (DWORD)total;
+        return NSI_ERR_SUCCESS;
+    }
+
+    DWORD cap = *count;
+    if (total > cap) return NSI_ERR_MORE_DATA;
+
+    if (total > 0) {
+        size_t kbytes = 0, rbytes = 0;
+        if (key_size && key_data) {
+            if (!tt::checked_mul(total, (size_t)key_size, &kbytes) || !tt_mem_writable(key_data, kbytes))
+                return NSI_ERR_INVALID_PARAM;
+        }
+        if (rw_size) {
+            if (!tt::checked_mul(total, (size_t)rw_size, &rbytes)) return NSI_ERR_INVALID_PARAM;
+            if (rw_data && !tt_mem_writable(rw_data, rbytes)) return NSI_ERR_INVALID_PARAM;
+            if (rw_mask && !tt_mem_writable(rw_mask, rbytes)) return NSI_ERR_INVALID_PARAM;
+        }
+    }
+
+    BYTE *kp = (BYTE *)key_data;
+    BYTE *rp = (BYTE *)rw_data;
+    BYTE *mp = (BYTE *)rw_mask;
+    for (const auto &row : rows) {
+        if (key_size && kp) {
+            memset(kp, 0, key_size);
+            if (!row.first.empty()) memcpy(kp, row.first.data(), std::min<size_t>(key_size, row.first.size()));
+            kp += key_size;
+        }
+        if (rw_size && rp) {
+            memset(rp, 0, rw_size);
+            if (!row.second.rw.empty()) memcpy(rp, row.second.rw.data(), std::min<size_t>(rw_size, row.second.rw.size()));
+            rp += rw_size;
+        }
+        if (rw_size && mp) {
+            memset(mp, 0, rw_size);
+            if (!row.second.mask.empty()) memcpy(mp, row.second.mask.data(), std::min<size_t>(rw_size, row.second.mask.size()));
+            mp += rw_size;
+        }
+    }
+    *count = (DWORD)total;
+    return NSI_ERR_SUCCESS;
+}
+
+static WINAPI DWORD tt_NsiAllocateAndGetPersistentDataWithMaskTable(
+    DWORD unk, const NPI_MODULEID_ *module, DWORD table,
+    void **key_data, DWORD key_size, void **rw_data, DWORD rw_size,
+    void **rw_mask, DWORD *count)
+{
+    if (key_data) {
+        if (!tt_mem_writable(key_data, sizeof(void *))) return NSI_ERR_INVALID_PARAM;
+        *key_data = nullptr;
+    }
+    if (rw_data) {
+        if (!tt_mem_writable(rw_data, sizeof(void *))) return NSI_ERR_INVALID_PARAM;
+        *rw_data = nullptr;
+    }
+    if (rw_mask) {
+        if (!tt_mem_writable(rw_mask, sizeof(void *))) return NSI_ERR_INVALID_PARAM;
+        *rw_mask = nullptr;
+    }
+    if (!module || !count || !tt_mem_readable(module, sizeof *module) ||
+        !tt_mem_writable(count, sizeof(DWORD)))
+        return NSI_ERR_INVALID_PARAM;
+    if ((key_size && !key_data) || (rw_size && !rw_data && !rw_mask))
+        return NSI_ERR_INVALID_PARAM;
+
+    uint32_t mod = identify_module(module);
+    table_spec sp;
+    if (!mod || !lookup_spec(mod, table, &sp)) return NSI_ERR_INVALID_PARAM;
+    if (!valid_param_size(key_size, sp.key_sz, false) ||
+        !valid_param_size(rw_size, sp.rw_sz, sp.ndis_rw_compat))
+        return NSI_ERR_INVALID_PARAM;
+
+    DWORD num = 0;
+    DWORD err = tt_NsiEnumerateObjectsAllPersistentParametersWithMask(
+        unk, module, table, nullptr, 0, nullptr, 0, nullptr, &num);
+    if (err) return err;
+
+    for (int attempt = 0; attempt < 5; attempt++) {
+        DWORD alloc_num = num ? num : 1;
+        void *kd = nullptr, *rd = nullptr, *md = nullptr;
+        size_t kb = 0, rb = 0;
+        bool ok = true;
+        if (key_size && key_data) {
+            if (!tt::checked_mul((size_t)key_size, (size_t)alloc_num, &kb) || kb > (SIZE_T)-1 / 2 ||
+                !(kd = nsi_persist_alloc(kb)))
+                ok = false;
+        }
+        if (ok && rw_size && rw_data) {
+            if (!tt::checked_mul((size_t)rw_size, (size_t)alloc_num, &rb) || rb > (SIZE_T)-1 / 2 ||
+                !(rd = nsi_persist_alloc(rb)))
+                ok = false;
+        }
+        if (ok && rw_size && rw_mask) {
+            if (!tt::checked_mul((size_t)rw_size, (size_t)alloc_num, &rb) || rb > (SIZE_T)-1 / 2 ||
+                !(md = nsi_persist_alloc(rb)))
+                ok = false;
+        }
+        if (!ok) {
+            tt_NsiFreePersistentDataWithMaskTable(kd, rd, md);
+            return NSI_ERR_NOT_ENOUGH_MEM;
+        }
+        DWORD got = alloc_num;
+        err = tt_NsiEnumerateObjectsAllPersistentParametersWithMask(
+            unk, module, table, kd, key_data ? key_size : 0,
+            rd, (rw_data || rw_mask) ? rw_size : 0, md, &got);
+        if (err == NSI_ERR_SUCCESS) {
+            if (key_data && key_size) *key_data = kd; else nsi_persist_free(kd);
+            if (rw_data && rw_size) *rw_data = rd; else nsi_persist_free(rd);
+            if (rw_mask && rw_size) *rw_mask = md; else nsi_persist_free(md);
+            *count = got;
+            return NSI_ERR_SUCCESS;
+        }
+        tt_NsiFreePersistentDataWithMaskTable(kd, rd, md);
+        if (err != NSI_ERR_MORE_DATA) return err;
+        err = tt_NsiEnumerateObjectsAllPersistentParametersWithMask(
+            unk, module, table, nullptr, 0, nullptr, 0, nullptr, &num);
+        if (err) return err;
+        num += (num >> 4) + 4;
+    }
+    return NSI_ERR_NOT_ENOUGH_MEM;
+}
+
+static WINAPI DWORD tt_NsiGetAllPersistentParametersWithMask(
+    const NPI_MODULEID_ *module, DWORD table, const void *key, DWORD key_size,
+    void *rw_data, DWORD rw_size, void *rw_mask)
+{
+    if (!module || !tt_mem_readable(module, sizeof *module)) return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(module);
+    table_spec sp;
+    if (!mod || !lookup_spec(mod, table, &sp)) return NSI_ERR_INVALID_PARAM;
+    if (key_size != sp.key_sz || (key_size && (!key || !tt_mem_readable(key, key_size))))
+        return NSI_ERR_INVALID_PARAM;
+    if (!valid_param_size(rw_size, sp.rw_sz, sp.ndis_rw_compat)) return NSI_ERR_INVALID_PARAM;
+    if (rw_size) {
+        if (!rw_data && !rw_mask) return NSI_ERR_INVALID_PARAM;
+        if (rw_data && !tt_mem_writable(rw_data, rw_size)) return NSI_ERR_INVALID_PARAM;
+        if (rw_mask && !tt_mem_writable(rw_mask, rw_size)) return NSI_ERR_INVALID_PARAM;
+    }
+
+    nsi_obj_key ok = make_obj_key(mod, table, key, key_size);
+    nsi_persist_val pv;
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        auto it = g_persist_store.find(ok);
+        if (it == g_persist_store.end()) return NSI_ERR_NOT_FOUND;
+        pv = it->second;
+    }
+    if (rw_size && rw_data) {
+        memset(rw_data, 0, rw_size);
+        if (!pv.rw.empty()) memcpy(rw_data, pv.rw.data(), std::min<size_t>(rw_size, pv.rw.size()));
+    }
+    if (rw_size && rw_mask) {
+        memset(rw_mask, 0, rw_size);
+        if (!pv.mask.empty()) memcpy(rw_mask, pv.mask.data(), std::min<size_t>(rw_size, pv.mask.size()));
+    }
+    return NSI_ERR_SUCCESS;
+}
+
+static WINAPI DWORD tt_NsiSetAllPersistentParametersWithMask(
+    DWORD action, const NPI_MODULEID_ *module, DWORD table,
+    const void *key, DWORD key_size, const void *rw_data, DWORD rw_size, const void *rw_mask)
+{
+    if (!module || !tt_mem_readable(module, sizeof *module) || action > NSI_SET_DELETE)
+        return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(module);
+    table_spec sp;
+    if (!mod || !lookup_spec(mod, table, &sp)) return NSI_ERR_INVALID_PARAM;
+    if (key_size != sp.key_sz || (key_size && (!key || !tt_mem_readable(key, key_size))))
+        return NSI_ERR_INVALID_PARAM;
+
+    nsi_obj_key ok = make_obj_key(mod, table, key, key_size);
+    if (action == NSI_SET_DELETE) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_nsi_store_lock);
+            erased = (g_persist_store.erase(ok) > 0);
+        }
+        if (!erased) return NSI_ERR_NOT_FOUND;
+        notify_nsi_callbacks(mod, table, ok.key, 1 /* Delete */);
+        return NSI_ERR_SUCCESS;
+    }
+
+    if (!sp.rw_sz || !rw_size || !valid_param_size(rw_size, sp.rw_sz, sp.ndis_rw_compat) ||
+        !rw_data || !tt_mem_readable(rw_data, rw_size))
+        return NSI_ERR_INVALID_PARAM;
+    if (rw_mask && !tt_mem_readable(rw_mask, rw_size))
+        return NSI_ERR_INVALID_PARAM;
+
+    std::vector<BYTE> new_rw(sp.rw_sz, 0);
+    std::vector<BYTE> new_mask(sp.rw_sz, 0);
+    memcpy(new_rw.data(), rw_data, rw_size);
+    if (rw_mask) memcpy(new_mask.data(), rw_mask, rw_size);
+    else memset(new_mask.data(), 0xFF, rw_size);
+
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        auto it = g_persist_store.find(ok);
+        if (action == NSI_SET_CREATE_ONLY && it != g_persist_store.end())
+            return NSI_ERR_ALREADY_EXISTS;
+        if (it != g_persist_store.end() && it->second.rw.size() == sp.rw_sz && it->second.mask.size() == sp.rw_sz) {
+            for (UINT b = 0; b < sp.rw_sz; b++) {
+                BYTE m = new_mask[b];
+                it->second.rw[b] = (BYTE)((it->second.rw[b] & ~m) | (new_rw[b] & m));
+                it->second.mask[b] |= m;
+            }
+        } else {
+            g_persist_store[ok] = { std::move(new_rw), std::move(new_mask) };
+        }
+    }
+    notify_nsi_callbacks(mod, table, ok.key, 2 /* ParameterNotification */);
+    return NSI_ERR_SUCCESS;
+}
+
+/* ---- Callback Change Notifications ---- */
+
+static WINAPI DWORD tt_NsiRegisterChangeNotificationEx(NSI_REG_NOTIF_EX *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+        return NSI_ERR_INVALID_PARAM;
+    if (!params->callback || !params->handle || !tt_mem_writable(params->handle, sizeof(HANDLE)))
+        return NSI_ERR_INVALID_PARAM;
+
+    uint32_t mod = identify_module(params->module);
+    table_spec sp;
+    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
+
+    HANDLE h;
+    {
+        tt::ScopedLock l(g_nsi_notif_lock);
+        h = (HANDLE)(g_nsi_next_handle += 2);
+        g_nsi_notifs.push_back({ h, mod, (UINT)params->table, params->callback, params->context });
+    }
+    *params->handle = h;
+
+    /* Never invoke guest callback while holding g_nsi_notif_lock */
+    if (params->initial_notification) {
+        NSI_CHANGE_CB fn = (NSI_CHANGE_CB)params->callback;
+        fn(params->context, nullptr, nullptr, 3 /* Initial */);
+    }
+    return NSI_ERR_SUCCESS;
+}
+
+static WINAPI DWORD tt_NsiRegisterChangeNotification(
+    const NPI_MODULEID_ *module, DWORD table, void *callback, void *context,
+    BOOLEAN initial_notification, HANDLE *handle)
+{
+    NSI_REG_NOTIF_EX p = {};
+    p.module = module;
+    p.table = table;
+    p.callback = callback;
+    p.context = context;
+    p.initial_notification = initial_notification;
+    p.handle = handle;
+    return tt_NsiRegisterChangeNotificationEx(&p);
+}
+
+static WINAPI DWORD tt_NsiDeregisterChangeNotificationEx(NSI_DEREG_NOTIF_EX *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof *params) || !params->handle)
+        return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = 0;
+    if (params->module) {
+        if (!tt_mem_readable(params->module, sizeof *params->module)) return NSI_ERR_INVALID_PARAM;
+        mod = identify_module(params->module);
+        if (!mod || params->table > 0xFFFFFFFFu) return NSI_ERR_INVALID_PARAM;
+    }
+
+    tt::ScopedLock l(g_nsi_notif_lock);
+    for (auto it = g_nsi_notifs.begin(); it != g_nsi_notifs.end(); ++it) {
+        if (it->handle != params->handle) continue;
+        if (mod && (it->mod != mod || it->table != (UINT)params->table))
+            return NSI_ERR_INVALID_PARAM;
+        g_nsi_notifs.erase(it);
+        return NSI_ERR_SUCCESS;
+    }
+    return NSI_ERR_NOT_FOUND;
+}
+
+static WINAPI DWORD tt_NsiDeregisterChangeNotification(
+    const NPI_MODULEID_ *module, DWORD table, HANDLE handle)
+{
+    NSI_DEREG_NOTIF_EX p = {};
+    p.module = module;
+    p.table = table;
+    p.handle = handle;
+    return tt_NsiDeregisterChangeNotificationEx(&p);
+}
+
+/* ---- Set Parameter / Set All Parameters ---- */
+
+static WINAPI DWORD tt_NsiSetParameterEx(NSI_SET_PARAM_EX *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+        return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(params->module);
+    table_spec sp;
+    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
+    return do_set_param(mod, (UINT)params->table, sp, params->store, params->action,
+                        params->key, params->key_size, params->param_type,
+                        params->data, params->data_size, params->data_offset);
+}
+
+static WINAPI DWORD tt_NsiSetParameter(
+    DWORD store, DWORD action, const NPI_MODULEID_ *module, DWORD table,
+    const void *key, DWORD key_size, ULONG_PTR param_type,
+    const void *data, DWORD data_size, DWORD data_offset)
+{
+    NSI_SET_PARAM_EX p = {};
+    p.module = module;
+    p.table = table;
+    p.store = store;
+    p.action = action;
+    p.key = key;
+    p.key_size = key_size;
+    p.param_type = param_type;
+    p.data = data;
+    p.data_size = data_size;
+    p.data_offset = data_offset;
+    return tt_NsiSetParameterEx(&p);
+}
+
+static WINAPI DWORD tt_NsiSetAllParametersEx(NSI_SET_ALL_EX *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+        return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(params->module);
+    table_spec sp;
+    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
+    return do_set_all(mod, (UINT)params->table, sp, params->store, params->action,
+                      params->key, params->key_size, params->rw_data, params->rw_size);
+}
+
+static WINAPI DWORD tt_NsiSetAllParameters(
+    DWORD store, DWORD action, const NPI_MODULEID_ *module, DWORD table,
+    const void *key, DWORD key_size, const void *rw_data, DWORD rw_size)
+{
+    NSI_SET_ALL_EX p = {};
+    p.module = module;
+    p.table = table;
+    p.store = store;
+    p.action = action;
+    p.key = key;
+    p.key_size = key_size;
+    p.rw_data = rw_data;
+    p.rw_size = rw_size;
+    return tt_NsiSetAllParametersEx(&p);
+}
+
+/* ---- Object Security ---- */
+
+static WINAPI DWORD tt_NsiObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
+{
+    if (!params || !tt_mem_writable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+        return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(params->module);
+    table_spec sp;
+    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
+
+    std::vector<BYTE> sd;
+    {
+        tt::ScopedLock l(g_nsi_store_lock);
+        auto it = g_obj_security.find({ mod, (UINT)params->table });
+        sd = (it != g_obj_security.end()) ? it->second : default_security_descriptor();
+    }
+
+    if (!params->sec_desc || params->sec_desc_len < sd.size()) {
+        params->sec_desc_len = (DWORD)sd.size();
+        return NSI_ERR_INSUFFICIENT_BUF;
+    }
+    if (!tt_mem_writable(params->sec_desc, sd.size())) return NSI_ERR_INVALID_PARAM;
+    memcpy(params->sec_desc, sd.data(), sd.size());
+    params->sec_desc_len = (DWORD)sd.size();
+    return NSI_ERR_SUCCESS;
+}
+
+static WINAPI DWORD tt_NsiSetObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+        return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(params->module);
+    table_spec sp;
+    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
+
+    if (!params->sec_desc || params->sec_desc_len < 20 || params->sec_desc_len > 65536 ||
+        !tt_mem_readable(params->sec_desc, params->sec_desc_len))
+        return NSI_ERR_INVALID_PARAM;
+
+    const BYTE *raw = (const BYTE *)params->sec_desc;
+    if (raw[0] != 1 /* SECURITY_DESCRIPTOR_REVISION */) return NSI_ERR_INVALID_PARAM;
+
+    std::vector<BYTE> copy(raw, raw + params->sec_desc_len);
+    tt::ScopedLock l(g_nsi_store_lock);
+    g_obj_security[{ mod, (UINT)params->table }] = std::move(copy);
+    return NSI_ERR_SUCCESS;
+}
+
 TT_EXPORTS("nsi", nsi,
+    TT_X(NsiAllocateAndGetPersistentDataWithMaskTable),
     TT_X(NsiAllocateAndGetTable),
-    TT_X(NsiFreeTable),
+    TT_X(NsiCancelChangeNotification),
+    TT_X(NsiDeregisterChangeNotification),
+    TT_X(NsiDeregisterChangeNotificationEx),
     TT_X(NsiEnumerateObjectsAllParameters),
     TT_X(NsiEnumerateObjectsAllParametersEx),
+    TT_X(NsiEnumerateObjectsAllPersistentParametersWithMask),
+    TT_X(NsiFreePersistentDataWithMaskTable),
+    TT_X(NsiFreeTable),
     TT_X(NsiGetAllParameters),
     TT_X(NsiGetAllParametersEx),
+    TT_X(NsiGetAllPersistentParametersWithMask),
     TT_X(NsiGetParameter),
     TT_X(NsiGetParameterEx),
+    TT_X(NsiObjectSecurity),
+    TT_X(NsiRegisterChangeNotification),
+    TT_X(NsiRegisterChangeNotificationEx),
     TT_X(NsiRequestChangeNotification),
     TT_X(NsiRequestChangeNotificationEx),
-    TT_X(NsiCancelChangeNotification))
+    TT_X(NsiSetAllParameters),
+    TT_X(NsiSetAllParametersEx),
+    TT_X(NsiSetAllPersistentParametersWithMask),
+    TT_X(NsiSetObjectSecurity),
+    TT_X(NsiSetParameter),
+    TT_X(NsiSetParameterEx))
