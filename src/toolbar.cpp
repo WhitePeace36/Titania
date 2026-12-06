@@ -26,6 +26,7 @@
  *  - TB_MAPACCELERATOR (the &-mnemonic), NM_CUSTOMDRAW (pre-paint and item stages).
  */
 #include "ui.h"
+#include "controls_ref.h"
 #include <vector>
 
 using namespace tt_ui;
@@ -82,7 +83,7 @@ struct button {
     RECT rect = {};
     bool dd_pressed = false;
 };
-struct toolbar {
+struct toolbar : tt::ctl_base {
     HWND hwnd = nullptr, notify = nullptr, tips = nullptr;
     std::vector<button> buttons;
     std::vector<std::u16string> strings;
@@ -329,10 +330,11 @@ void draw_button(toolbar *t, HDC dc, size_t i)
     cd.nmcd.uItemState = ((b.state & TBSTATE_CHECKED) ? 8 : 0) | ((b.state & TBSTATE_PRESSED) ? 1 : 0) | (!(b.state & TBSTATE_ENABLED) ? 4 : 0) | ((int)i == t->hot ? 0x40 : 0);
     cd.clrText = syscolor(COLOR_BTNTEXT);
     LRESULT cdr = tb_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW);
-    if (cdr & 4 /* CDRF_SKIPDEFAULT */) return;
-    bool enabled_ = b.state & TBSTATE_ENABLED, pressed = b.state & TBSTATE_PRESSED, checked = b.state & TBSTATE_CHECKED;
+    if (t->dead || i >= t->buttons.size() || (cdr & 4 /* CDRF_SKIPDEFAULT */)) return;
+    const button &cb = t->buttons[i];
+    bool enabled_ = cb.state & TBSTATE_ENABLED, pressed = cb.state & TBSTATE_PRESSED, checked = cb.state & TBSTATE_CHECKED;
     bool hot = (int)i == t->hot && enabled_;
-    bool arrow = has_ddarrow(t, b) && !(b.style & BTNS_WHOLEDROPDOWN);
+    bool arrow = has_ddarrow(t, cb) && !(cb.style & BTNS_WHOLEDROPDOWN);
     RECT face = r, arrow_r = r;
     if (arrow) { face.right -= DDARROW_WIDTH; arrow_r.left = face.right; }
     /* the frame */
@@ -347,18 +349,18 @@ void draw_button(toolbar *t, HDC dc, size_t i)
         g.edge(face, 0x4 /* BDR_RAISEDINNER */, 0xF);
     }
     if (arrow) {
-        if (b.dd_pressed) g.edge(arrow_r, (st & TBSTYLE_FLAT) ? 0x2 : 0xA, 0xF);
+        if (cb.dd_pressed) g.edge(arrow_r, (st & TBSTYLE_FLAT) ? 0x2 : 0xA, 0xF);
         else if (!(st & TBSTYLE_FLAT) || hot) g.edge(arrow_r, (st & TBSTYLE_FLAT) ? 0x4 : 0x5, 0xF);
         draw_arrow(g, (arrow_r.left + arrow_r.right) / 2, (arrow_r.top + arrow_r.bottom) / 2, syscolor(enabled_ ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
     }
     int off = pressed || (checked && !(st & TBSTYLE_FLAT)) ? 1 : 0;
     /* image and text */
-    const std::u16string *s = shown_text(t, b);
+    const std::u16string *s = shown_text(t, cb);
     bool list = st & TBSTYLE_LIST;
     RECT content = face;
-    if (b.style & BTNS_WHOLEDROPDOWN) { content.right -= DDARROW_WIDTH; draw_arrow(g, content.right + DDARROW_WIDTH / 2, (r.top + r.bottom) / 2, syscolor(COLOR_BTNTEXT)); }
+    if (cb.style & BTNS_WHOLEDROPDOWN) { content.right -= DDARROW_WIDTH; draw_arrow(g, content.right + DDARROW_WIDTH / 2, (r.top + r.bottom) / 2, syscolor(COLOR_BTNTEXT)); }
     int img_x, img_y;
-    bool has_img = b.image != I_IMAGENONE_ && t->il[0];
+    bool has_img = cb.image != I_IMAGENONE_ && t->il[0];
     if (list) { img_x = content.left + metric(45) + 1; img_y = content.top + (content.bottom - content.top - t->bmp_h) / 2; }
     else { img_x = content.left + (content.right - content.left - t->bmp_w) / 2; img_y = content.top + DEFPAD_CY / 2; }
     if (has_img) {
@@ -366,7 +368,7 @@ void draw_button(toolbar *t, HDC dc, size_t i)
         if (!enabled_ && t->il[2]) il = t->il[2];
         else if (hot && t->il[1]) il = t->il[1];
         else if (pressed && t->il[3]) il = t->il[3];
-        il_draw(il, b.image & 0xFFFF, dc, img_x + off, img_y + off, enabled_ ? 1 /* ILD_TRANSPARENT */ : 1);
+        il_draw(il, cb.image & 0xFFFF, dc, img_x + off, img_y + off, enabled_ ? 1 /* ILD_TRANSPARENT */ : 1);
     }
     if (s) {
         HANDLE of = g.select(t->font ? t->font : default_font());
@@ -374,7 +376,7 @@ void draw_button(toolbar *t, HDC dc, size_t i)
         g.fg(enabled_ ? cd.clrText : syscolor(COLOR_GRAYTEXT));
         RECT tr = content;
         UINT f = t->dt_flags ? t->dt_flags : (list ? (0x20 | 0x4 | 0x8000) : (0x1 | 0x8000));
-        if (b.style & BTNS_NOPREFIX) f |= 0x800;
+        if (cb.style & BTNS_NOPREFIX) f |= 0x800;
         if (list) { tr.left = (has_img || valid_il(t) ? img_x + t->bmp_w + t->list_gap : content.left + t->pad.cx / 2); tr.right -= 2; }
         else { tr.top = img_y + (valid_il(t) ? t->bmp_h + 1 : 0); tr.bottom -= 1; f |= 0x20 * (t->max_text_rows <= 1); }
         tr.left += off; tr.right += off; tr.top += off; tr.bottom += off;
@@ -393,9 +395,12 @@ void paint(toolbar *t, HDC dc)
     NMTBCUSTOMDRAW_ cd = {};
     cd.nmcd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.nmcd.hdc = dc; cd.nmcd.rc = c;
     LRESULT r = tb_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW);
-    if (r & 4) return;
+    if (t->dead || (r & 4)) return;
     if (!(tb_style(t) & TBSTYLE_TRANSPARENT)) g.fill(c, sysbrush(COLOR_BTNFACE));
-    for (size_t i = 0; i < t->buttons.size(); i++) if (!(t->buttons[i].state & TBSTATE_HIDDEN)) draw_button(t, dc, i);
+    for (size_t i = 0; i < t->buttons.size(); i++) {
+        if (!(t->buttons[i].state & TBSTATE_HIDDEN)) draw_button(t, dc, i);
+        if (t->dead) break;
+    }
 }
 void invalidate_button(toolbar *t, int i) { if (i >= 0 && i < (int)t->buttons.size() && t->redraw) invalidate_rect(t->hwnd, t->buttons[(size_t)i].rect); }
 
@@ -432,10 +437,12 @@ void fill_tbbutton(toolbar *t, const button &b, TBBUTTON_ *out)
 }
 void delete_button(toolbar *t, int i)
 {
-    button &b = t->buttons[(size_t)i];
-    NMTOOLBAR_ nm = {}; nm.iItem = b.id; fill_tbbutton(t, b, &nm.tbButton);
+    if (i < 0 || i >= (int)t->buttons.size()) return;
+    NMTOOLBAR_ nm = {}; nm.iItem = t->buttons[(size_t)i].id; fill_tbbutton(t, t->buttons[(size_t)i], &nm.tbButton);
     tb_notify(t, &nm.hdr, TBN_DELETINGBUTTON);
-    tooltip_del(t, b);
+    if (t->dead || i >= (int)t->buttons.size()) return;
+    tooltip_del(t, t->buttons[(size_t)i]);
+    if (t->dead || i >= (int)t->buttons.size()) return;
     t->buttons.erase(t->buttons.begin() + i);
     if (t->hot == i) t->hot = -1; else if (t->hot > i) t->hot--;
     if (t->down == i) t->down = -1; else if (t->down > i) t->down--;
@@ -474,7 +481,7 @@ void set_hot(toolbar *t, int i, DWORD reason)
     nm.idOld = t->hot >= 0 ? t->buttons[(size_t)t->hot].id : 0;
     nm.idNew = i >= 0 ? t->buttons[(size_t)i].id : 0;
     nm.dwFlags = reason | (t->hot < 0 ? 0x10 /* HICF_ENTERING */ : 0) | (i < 0 ? HICF_LEAVING : 0);
-    if (tb_notify(t, &nm.hdr, TBN_HOTITEMCHANGE)) return;   /* refused */
+    if (tb_notify(t, &nm.hdr, TBN_HOTITEMCHANGE) || t->dead) return;   /* refused or destroyed */
     int old = t->hot;
     t->hot = i;
     invalidate_button(t, old); invalidate_button(t, i);
@@ -672,6 +679,7 @@ LRESULT mouse_notify(toolbar *t, int c, int hit, bool is_button, POINT pt)
 void lbutton_down(toolbar *t, WPARAM wp, LPARAM lp)
 {
     relay(t, 0x0201, wp, lp);
+    if (t->dead) return;
     POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
     bool is_button;
     int hit = hit_test(t, pt, &is_button);
@@ -684,9 +692,10 @@ void lbutton_down(toolbar *t, WPARAM wp, LPARAM lp)
         if (dd) {
             if (b.style & BTNS_WHOLEDROPDOWN) b.state |= TBSTATE_PRESSED; else b.dd_pressed = true;
             invalidate_button(t, hit); update_window(t->hwnd);
-            NMTOOLBAR_ nm = {}; nm.iItem = b.id; nm.rcButton = b.rect;
+            if (t->dead || hit >= (int)t->buttons.size()) return;
+            NMTOOLBAR_ nm = {}; nm.iItem = t->buttons[(size_t)hit].id; nm.rcButton = t->buttons[(size_t)hit].rect;
             LRESULT r = tb_notify(t, &nm.hdr, TBN_DROPDOWN);
-            if (hit >= (int)t->buttons.size()) return;   /* the handler changed the toolbar */
+            if (t->dead || hit >= (int)t->buttons.size()) return;   /* the handler destroyed or changed the toolbar */
             button &b2 = t->buttons[(size_t)hit];
             if (r != 2 /* TBDDRET_TREATPRESSED */) {
                 if (b2.style & BTNS_WHOLEDROPDOWN) b2.state &= ~TBSTATE_PRESSED; else b2.dd_pressed = false;
@@ -697,27 +706,34 @@ void lbutton_down(toolbar *t, WPARAM wp, LPARAM lp)
             }
         }
         if (pressed_path) {
-            button &b3 = t->buttons[(size_t)hit];
             set_capture(t->hwnd);
+            if (t->dead || hit >= (int)t->buttons.size()) return;
             t->captured = true; t->down = hit; t->old_hit = hit;
-            b3.state |= TBSTATE_PRESSED;
+            t->buttons[(size_t)hit].state |= TBSTATE_PRESSED;
             set_hot(t, hit, HICF_MOUSE);
+            if (t->dead || hit >= (int)t->buttons.size()) return;
             invalidate_button(t, hit);
             update_window(t->hwnd);
+            if (t->dead || hit >= (int)t->buttons.size()) return;
         }
-        if (pressed_path) { NMTOOLBAR_ nm = {}; nm.iItem = t->buttons[(size_t)hit].id; tb_notify(t, &nm.hdr, TBN_BEGINDRAG); }
-        else return;
+        if (pressed_path) {
+            NMTOOLBAR_ nm = {}; nm.iItem = t->buttons[(size_t)hit].id;
+            tb_notify(t, &nm.hdr, TBN_BEGINDRAG);
+            if (t->dead) return;
+        } else return;
     }
-    if (!mouse_notify(t, NM_LDOWN, hit, is_button, pt)) defproc(t->hwnd, 0x0201, wp, lp);
+    if (is_button && (hit < 0 || hit >= (int)t->buttons.size())) is_button = false;
+    if (!mouse_notify(t, NM_LDOWN, hit, is_button, pt) && !t->dead) defproc(t->hwnd, 0x0201, wp, lp);
 }
 
 void lbutton_up(toolbar *t, WPARAM wp, LPARAM lp)
 {
     relay(t, 0x0202, wp, lp);
+    if (t->dead) return;
     POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
     bool is_button;
     int hit = hit_test(t, pt, &is_button);
-    if (t->down >= 0) {
+    if (t->down >= 0 && t->down < (int)t->buttons.size()) {
         int down = t->down;
         bool clicked = hit == down;
         button &b = t->buttons[(size_t)down];
@@ -735,26 +751,32 @@ void lbutton_up(toolbar *t, WPARAM wp, LPARAM lp)
         bool en = b.state & TBSTATE_ENABLED;
         if (t->captured) { t->captured = false; t->down = -1; release_capture(); }
         t->down = -1;
+        if (t->dead) return;
         NMHDR_ nm = {}; tb_notify(t, &nm, NM_RELEASEDCAPTURE);
+        if (t->dead) return;
         NMTOOLBAR_ nt = {}; nt.iItem = id; tb_notify(t, &nt.hdr, TBN_ENDDRAG);
+        if (t->dead) return;
         if (clicked && en) {
             HWND self = t->hwnd;
             send(t->notify, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id, 0 /* BN_CLICKED */), (LPARAM)self);
-            if (!win_alive(self) || ctl_get<toolbar>(self) != t) return;
+            if (t->dead) return;
         }
     }
-    if (!mouse_notify(t, NM_CLICK, hit, is_button, pt)) defproc(t->hwnd, 0x0202, wp, lp);
+    if (is_button && (hit < 0 || hit >= (int)t->buttons.size())) is_button = false;
+    if (!mouse_notify(t, NM_CLICK, hit, is_button, pt) && !t->dead) defproc(t->hwnd, 0x0202, wp, lp);
 }
 
 LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    toolbar *t = ctl_get<toolbar>(h);
+    tt::CtlRef<toolbar> tr = tt::ctl_pin<toolbar>(h);
+    toolbar *t = tr.get();
     if (!t && m != 0x0081) return defproc(h, m, wp, lp);
     bool ansi = false;
     switch (m) {
     case 0x0081: {   /* WM_NCCREATE */
-        t = ctl_attach<toolbar>(h);
+        t = tt::ctl_attach<toolbar>(h);
         if (!t) return FALSE;
+        tr = tt::CtlRef<toolbar>(t);
         const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
         t->hwnd = h; t->notify = cs->parent;
         DWORD add = 0;
@@ -767,9 +789,11 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0082: {
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         UI("comctl32", ImageList_Destroy, BOOL (WINAPI *)(HANDLE));
-        if (t->tips) DestroyWindow_(t->tips);
-        if (t->il_own) ImageList_Destroy_(t->il_own);
-        ctl_detach<toolbar>(h);
+        HWND tips = t->tips; t->tips = nullptr;
+        HANDLE il_own = t->il_own; t->il_own = nullptr;
+        tt::ctl_detach<toolbar>(h);
+        if (tips) DestroyWindow_(tips);
+        if (il_own) ImageList_Destroy_(il_own);
         return defproc(h, m, wp, lp);
     }
     case 0x0014: return 1;
@@ -792,15 +816,17 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0202: lbutton_up(t, wp, lp); return 0;
     case 0x0204: case 0x0205: case 0x0206: {   /* right button */
         relay(t, m, wp, lp);
-        if (m == 0x0204) return 0;
+        if (t->dead || m == 0x0204) return 0;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         bool is_button; int hit = hit_test(t, pt, &is_button);
-        if (!mouse_notify(t, m == 0x0205 ? NM_RCLICK : NM_RDBLCLK, hit, is_button, pt)) return defproc(h, m, wp, lp);
+        if (!mouse_notify(t, m == 0x0205 ? NM_RCLICK : NM_RDBLCLK, hit, is_button, pt) && !t->dead) return defproc(h, m, wp, lp);
         return 0;
     }
     case 0x0200: {   /* WM_MOUSEMOVE */
         create_tooltips(t);
+        if (t->dead) return 0;
         relay(t, m, wp, lp);
+        if (t->dead) return 0;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         bool is_button; int hit = hit_test(t, pt, &is_button);
         if ((tb_style(t) & TBSTYLE_FLAT) && !t->captured) {

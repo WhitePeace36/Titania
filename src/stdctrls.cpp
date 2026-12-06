@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "controls_ref.h"
 #include <string>
 #include <vector>
 #include <wctype.h>
@@ -55,30 +56,11 @@ std::u16string title(HWND h) { tt_window *w = tt_window_get(h); return w && w->t
 void client(HWND h, RECT *r) { FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetClientRect); *r = {}; GetClientRect_(h, r); }
 bool key_down(int vk) { FN("user32", SHORT (WINAPI *)(int), GetKeyState); return GetKeyState_(vk) < 0; }
 void beep() { FN("user32", BOOL (WINAPI *)(UINT), MessageBeep); MessageBeep_(0); }
-struct ctl_base { uint32_t refs = 1; };
-template <class T> struct ctl_ref {
-    T *p = nullptr;
-    ctl_ref() = default;
-    explicit ctl_ref(T *x) : p(x) { if (p) p->refs++; }
-    ctl_ref(const ctl_ref &) = delete;
-    ctl_ref &operator=(const ctl_ref &) = delete;
-    ctl_ref(ctl_ref &&o) noexcept : p(o.p) { o.p = nullptr; }
-    ~ctl_ref() { if (p && --p->refs == 0) delete p; }
-    explicit operator bool() const { return p != nullptr; }
-    T *operator->() const { return p; }
-    T *get() const { return p; }
-};
-template <class T> T *state(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(T **)w->extra : nullptr; }
-template <class T> T *attach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return nullptr; T *s = new T(); *(T **)w->extra = s; return s; }
-template <class T> void detach(HWND h)
-{
-    tt_window *w = tt_window_get(h);
-    if (w && w->extra) {
-        T *s = *(T **)w->extra;
-        *(T **)w->extra = nullptr;
-        if (s && --s->refs == 0) delete s;
-    }
-}
+using tt::ctl_base;
+template <class T> using ctl_ref = tt::CtlRef<T>;
+template <class T> T *state(HWND h) { return tt::ctl_state<T>(h); }
+template <class T> T *attach(HWND h) { return tt::ctl_attach<T>(h); }
+template <class T> void detach(HWND h) { tt::ctl_detach<T>(h); }
 
 /* GDI wrappers */
 struct gdi {
@@ -164,13 +146,15 @@ void uncheck_group(HWND h)
 }
 void button_click(HWND h)
 {
-    button *b = state<button>(h);
-    if (!b) return;
+    ctl_ref<button> br(state<button>(h));
+    button *b = br.get();
+    if (!b || b->dead) return;
     switch (btype(h)) {
     case BS_AUTOCHECKBOX: send(h, 0x00F1, (b->state & BST_CHECKED) ? 0 : 1, 0); break;
     case BS_AUTO3STATE: send(h, 0x00F1, (b->state & BST_CHECKED) ? 2 : (b->state & BST_INDETERMINATE) ? 0 : 1, 0); break;
-    case BS_AUTORADIOBUTTON: send(h, 0x00F1, 1, 0); uncheck_group(h); break;
+    case BS_AUTORADIOBUTTON: send(h, 0x00F1, 1, 0); if (b->dead) return; uncheck_group(h); break;
     }
+    if (b->dead) return;
     notify(h, 0 /* BN_CLICKED */);
 }
 void button_paint(HWND h, button *b)
@@ -257,7 +241,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND_: return 1;
     case WM_PAINT_: button_paint(h, b); return 0;
     case WM_ENABLE_: invalidate(h); return 0;
-    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); invalidate(h); return r; }
+    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); if (!b->dead) invalidate(h); return r; }
     case WM_SETFONT_: b->font = (HANDLE)wp; if (lp) invalidate(h); return 0;
     case WM_GETFONT_: return (LRESULT)b->font;
     case WM_SETFOCUS_: b->state |= BST_FOCUS; invalidate(h); if (style_of(h) & BS_NOTIFY) notify(h, 6 /* BN_SETFOCUS */); return 0;
@@ -273,9 +257,9 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN_:
         if (t == BS_GROUPBOX) return 0;
         set_focus(h);
-        if (!state<button>(h)) return 0;
+        if (b->dead) return 0;
         set_capture(h);
-        if (!state<button>(h)) return 0;
+        if (b->dead) return 0;
         b->mouse = true; b->state |= BST_PUSHED; invalidate(h);
         return 0;
     case WM_MOUSEMOVE_:
@@ -290,7 +274,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!b->mouse) return 0;
         b->mouse = false;
         release_capture();
-        if (!state<button>(h)) return 0;
+        if (b->dead) return 0;
         if (b->state & BST_PUSHED) { b->state &= ~BST_PUSHED; invalidate(h); if (inside(h, lp)) button_click(h); }
         return 0;
     case 0x02A3:   /* WM_MOUSELEAVE */
@@ -362,6 +346,7 @@ void static_paint(HWND h, stat_ *s)
     int t = (int)(st & SS_TYPEMASK);
     bool dis = !enabled(h);
     HANDLE bg = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+    if (s->dead) return;
     switch (t) {
     case SS_BLACKRECT: g.fill(r, sysbrush(COLOR_3DDKSHADOW)); break;
     case SS_GRAYRECT: g.fill(r, sysbrush(COLOR_3DSHADOW)); break;
@@ -456,7 +441,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         invalidate(h);
         if (style_of(h) & SS_NOTIFY) notify(h, wp ? 2 /* STN_ENABLE */ : 3 /* STN_DISABLE */);
         return 0;
-    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); invalidate(h); return r; }
+    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); if (!s->dead) invalidate(h); return r; }
     case WM_SETFONT_: s->font = (HANDLE)wp; if (lp) invalidate(h); return 0;
     case WM_GETFONT_: return (LRESULT)s->font;
     case WM_LBUTTONDOWN_: if (style_of(h) & SS_NOTIFY) notify(h, 0 /* STN_CLICKED */); return 0;
@@ -627,7 +612,7 @@ void changed(HWND h, edit *e, bool notify_change)
     scroll_to_caret(h, e);
     caret_update(h, e);
     invalidate(h);
-    if (notify_change) { notify(h, EN_UPDATE); notify(h, EN_CHANGE); }
+    if (notify_change) { notify(h, EN_UPDATE); if (e->dead) return; notify(h, EN_CHANGE); }
 }
 /* replace the selection; false (EN_MAXTEXT) if the limit left no room */
 bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify_change)
@@ -645,6 +630,7 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
     e->text.replace(lo, hi - lo, ins);
     e->anchor = e->caret = lo + (int)ins.size();
     changed(h, e, notify_change);
+    if (e->dead) return true;
     if (truncated) notify(h, EN_MAXTEXT);
     return true;
 }
@@ -700,6 +686,7 @@ void edit_paint(HWND h, edit *e)
     DWORD st = style_of(h);
     bool dis = !enabled(h), ro = st & ES_READONLY;
     HANDLE bg = ctl_brush(h, p.dc, dis || ro ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, dis || ro ? COLOR_BTNFACE : COLOR_WINDOW);
+    if (e->dead) return;
     g.fill(c, bg);
     HANDLE old = g.select(e->font ? e->font : default_font());
     int lh = g.line_height();
@@ -845,11 +832,12 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         e->scroll_x = 0; e->top_line = 0;
         e->can_undo = false;
         def(h, m, wp, lp);
+        if (e->dead) return TRUE;
         e->modified = false;
         vscroll_update(h, e);
         caret_update(h, e);
         invalidate(h);
-        if (!multiline(h)) { notify(h, EN_UPDATE); notify(h, EN_CHANGE); }
+        if (!multiline(h)) { notify(h, EN_UPDATE); if (!e->dead) notify(h, EN_CHANGE); }
         return TRUE;
     }
     case WM_SETFOCUS_: {
@@ -878,9 +866,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
         if (m != WM_MOUSEMOVE_) {
             set_focus(h);
-            if (!state<edit>(h)) return 0;
+            if (e->dead) return 0;
             set_capture(h);
-            if (!state<edit>(h)) return 0;
+            if (e->dead) return 0;
             e->mouse = true;
         }
         measure mm(h, e);
@@ -897,7 +885,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONUP_: if (e->mouse) { e->mouse = false; release_capture(); } return 0;
     case WM_CAPTURECHANGED_: if ((HWND)lp != h) e->mouse = false; return 0;
-    case WM_CUT_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) { send(h, WM_COPY_, 0, 0); replace_sel(h, e, u"", true, true); } return 0;
+    case WM_CUT_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) { send(h, WM_COPY_, 0, 0); if (!e->dead) replace_sel(h, e, u"", true, true); } return 0;
     case WM_COPY_:
         if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_PASSWORD)) clipboard_set(h, e->text.substr(sel_lo(e), sel_hi(e) - sel_lo(e)));
         return 0;

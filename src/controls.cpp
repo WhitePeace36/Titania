@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "controls_ref.h"
 #include <wctype.h>
 #include <mutex>
 #include <string>
@@ -72,8 +73,7 @@ typedef struct { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExtern
 
 namespace {
 struct lb_item { std::u16string text; ULONG_PTR data = 0; int height = 0; bool sel = false; };
-struct listbox {
-    uint32_t refs = 1;             /* under lb_lock (lb_map holds 1 until WM_NCDESTROY) */
+struct listbox : tt::ctl_base {
     HWND hwnd, parent;
     DWORD style;
     UINT id;
@@ -89,37 +89,17 @@ struct listbox {
 }
 static std::mutex lb_lock;
 static std::unordered_map<HWND, listbox *> lb_map;
-struct lb_ref {
-    listbox *b = nullptr;
-    lb_ref() = default;
-    explicit lb_ref(listbox *p) : b(p) {}
-    lb_ref(const lb_ref &) = delete;
-    lb_ref &operator=(const lb_ref &) = delete;
-    lb_ref(lb_ref &&o) noexcept : b(o.b) { o.b = nullptr; }
-    lb_ref &operator=(lb_ref &&o) noexcept { if (this != &o) { reset(); b = o.b; o.b = nullptr; } return *this; }
-    ~lb_ref() { reset(); }
-    void reset()
-    {
-        if (!b) return;
-        listbox *del = nullptr;
-        { std::lock_guard<std::mutex> l(lb_lock); if (--b->refs == 0) del = b; }
-        b = nullptr;
-        delete del;
-    }
-    explicit operator bool() const { return b != nullptr; }
-    listbox *operator->() const { return b; }
-    listbox *get() const { return b; }
-};
+using lb_ref = tt::CtlRef<listbox>;
 static lb_ref lb_get(HWND h)
 {
     std::lock_guard<std::mutex> l(lb_lock);
     auto it = lb_map.find(h);
     if (it == lb_map.end()) return {};
-    it->second->refs++;
     return lb_ref(it->second);
 }
 static bool lb_alive(HWND h, const listbox *b)
 {
+    if (!b || b->dead) return false;
     std::lock_guard<std::mutex> l(lb_lock);
     auto it = lb_map.find(h);
     return it != lb_map.end() && it->second == b;
@@ -237,6 +217,7 @@ static void measure(listbox *b, int i)
     MEASUREITEMSTRUCT_ mi = { ODT_LISTBOX, b->id, (UINT)i, 0, (UINT)b->item_height, i >= 0 && i < (int)b->items.size() ? b->items[i].data : 0 };
     if (has_strings(b) && i >= 0 && i < (int)b->items.size()) mi.itemData = (ULONG_PTR)b->items[i].data;
     send(b->parent, 0x002C /* WM_MEASUREITEM */, b->id, (LPARAM)&mi);
+    if (b->dead) return;
     if (i < 0) { if (mi.itemHeight) b->item_height = (int)mi.itemHeight; }
     else if (i < (int)b->items.size()) b->items[i].height = (int)(mi.itemHeight ? mi.itemHeight : (UINT)b->item_height);
 }
@@ -261,7 +242,10 @@ static int insert(listbox *b, int at, LPARAM lp, bool sorted)
     if (b->cur >= at) b->cur++;
     if (b->caret >= at) b->caret++;
     if (b->anchor >= at) b->anchor++;
-    if (b->style & LBS_OWNERDRAWVARIABLE) measure(b, at);
+    if (b->style & LBS_OWNERDRAWVARIABLE) {
+        measure(b, at);
+        if (b->dead) return LB_ERR;
+    }
     update_scroll(b);
     redraw(b);
     return at;
@@ -306,6 +290,7 @@ static void paint(listbox *b)
     HANDLE old_font = b->font && SelectObject_ ? SelectObject_(dc, b->font) : nullptr;
     /* background: the parent may supply a brush via WM_CTLCOLORLISTBOX */
     HANDLE bg = b->parent ? (HANDLE)send(b->parent, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd) : nullptr;
+    if (b->dead) { if (old_font && SelectObject_) SelectObject_(dc, old_font); EndPaint_(b->hwnd, &ps); return; }
     if (!bg && GetSysColorBrush_) bg = GetSysColorBrush_(5 /* COLOR_WINDOW */);
     if (FillRect_ && bg) FillRect_(dc, &c, bg);
     tt_window *w = tt_window_get(b->hwnd);
@@ -320,6 +305,7 @@ static void paint(listbox *b)
             DRAWITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)i, ODA_DRAWENTIRE, (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
                                    b->hwnd, dc, r, i < (int)b->items.size() ? b->items[i].data : 0 };
             if (b->parent) send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
+            if (b->dead) break;
         } else if (i < (int)b->items.size()) {
             if (sel && FillRect_ && GetSysColorBrush_) FillRect_(dc, &r, GetSysColorBrush_(13 /* COLOR_HIGHLIGHT */));
             if (SetBkMode_) SetBkMode_(dc, 1 /* TRANSPARENT */);
@@ -529,9 +515,12 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (b->style & LBS_EXTENDEDSEL) b->style &= ~LBS_MULTIPLESEL;
         b->refs = 2;   /* 1 for lb_map, 1 for local br */
         { std::lock_guard<std::mutex> l(lb_lock); lb_map[h] = b; }
-        br = lb_ref(b);
+        br = lb_ref(b, lb_ref::adopt_t{});
         font_height(b);
-        if (b->style & LBS_OWNERDRAWFIXED) measure(b, -1);
+        if (b->style & LBS_OWNERDRAWFIXED) {
+            measure(b, -1);
+            if (b->dead) return m == 0x0081 ? FALSE : -1;
+        }
     }
     if (m >= 0x0180 && m <= 0x01B2) {
         if (tt_window *w = tt_window_get(h)) b->style = (b->style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NODATA)) |
@@ -596,21 +585,22 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0082: {                                                                 /* WM_NCDESTROY */
+        b->dead = true;
         std::vector<lb_item> old;
         old.swap(b->items);
         HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
-        for (int i = 0; i < (int)old.size(); i++) delete_notify_item(hw, par, id, od, i, old[i].data);
-        listbox *del = nullptr;
+        listbox *drop = nullptr;
         {
             std::lock_guard<std::mutex> l(lb_lock);
             auto it = lb_map.find(h);
             if (it != lb_map.end() && it->second == b) {
                 lb_map.erase(it);
-                if (--b->refs == 0) del = b;
+                drop = b;
             }
         }
+        tt::ctl_release(drop);
+        for (int i = 0; i < (int)old.size(); i++) delete_notify_item(hw, par, id, od, i, old[i].data);
         tt_scroll_forget(h);
-        delete del;
         return 0;
     }
     }

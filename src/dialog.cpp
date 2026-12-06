@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "controls_ref.h"
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -50,7 +51,7 @@ enum { DLGC_WANTARROWS = 1, DLGC_WANTTAB = 2, DLGC_WANTALLKEYS = 4, DLGC_HASSETS
 constexpr WORD DC_HASDEFID = 0x534B;
 constexpr int IDOK = 1, IDCANCEL = 2;
 
-struct dialog {
+struct dialog : tt::ctl_base {
     HANDLE font = nullptr;
     bool own_font = false;
     int xbase = 8, ybase = 16;                /* dialog base units: average char width and height in pixels */
@@ -59,10 +60,23 @@ struct dialog {
     bool modal = false, ended = false, ansi = false, owner_disabled = false;
     INT_PTR result = 0;
     HWND owner = nullptr;
+    ~dialog()
+    {
+        if (own_font && font) {
+            FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject);
+            DeleteObject_(font);
+        }
+    }
 };
+using dlg_ref = tt::CtlRef<dialog>;
 std::mutex dlg_lock;
 std::unordered_map<HWND, dialog *> dialogs;
-dialog *info(HWND h) { std::lock_guard<std::mutex> l(dlg_lock); auto it = dialogs.find(h); return it == dialogs.end() ? nullptr : it->second; }
+dlg_ref info(HWND h)
+{
+    std::lock_guard<std::mutex> l(dlg_lock);
+    auto it = dialogs.find(h);
+    return it == dialogs.end() ? dlg_ref{} : dlg_ref(it->second);
+}
 
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), SendMessageW); return SendMessageW_(h, m, w, l); }
 LONG_PTR get_long(HWND h, int i) { FN("user32", LONG_PTR (WINAPI *)(HWND, int), GetWindowLongPtrW); return GetWindowLongPtrW_(h, i); }
@@ -325,7 +339,7 @@ void focus_control(HWND dlg, HWND ctl)
     if (!ctl) return;
     if (dlgcode(ctl, nullptr) & DLGC_HASSETSEL) send(ctl, 0x00B1 /* EM_SETSEL */, 0, -1);
     set_focus(ctl);
-    if (dialog *d = info(dlg)) d->focus = ctl;
+    if (dlg_ref d = info(dlg)) if (!d->dead) d->focus = ctl;
 }
 UINT find_default(HWND dlg)
 {
@@ -339,7 +353,9 @@ void set_default(HWND dlg, dialog *d, UINT id)
 {
     HWND old = d->defid ? dlg_item(dlg, (int)d->defid) : nullptr, nw = dlg_item(dlg, (int)id);
     if (old && old != nw && (dlgcode(old, nullptr) & DLGC_DEFPUSHBUTTON)) send(old, 0x00F4 /* BM_SETSTYLE */, 0 /* BS_PUSHBUTTON */, TRUE);
+    if (d->dead) return;
     if (nw && (dlgcode(nw, nullptr) & DLGC_UNDEFPUSHBUTTON)) send(nw, 0x00F4, 1 /* BS_DEFPUSHBUTTON */, TRUE);
+    if (d->dead) return;
     d->defid = id;
 }
 
@@ -354,13 +370,15 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
     FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcA);
-    dialog *d = info(h);
+    dlg_ref dr = info(h);
+    dialog *d = dr.get();
     switch (m) {
     case WM_ERASEBKGND_: {
         FN("user32", int (WINAPI *)(HDC, const RECT *, HANDLE), FillRect);
         FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetClientRect);
         FN("user32", HANDLE (WINAPI *)(int), GetSysColorBrush);
         HANDLE br = (HANDLE)send(h, WM_CTLCOLORDLG_, wp, (LPARAM)h);
+        if ((d && d->dead) || !is_window(h)) return 1;
         if (!br) br = GetSysColorBrush_(15 /* COLOR_3DFACE */);
         RECT r; GetClientRect_(h, &r);
         FillRect_((HDC)wp, &r, br);
@@ -384,7 +402,7 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         if (d && d->focus && is_window(d->focus) && is_child(h, d->focus)) set_focus(d->focus);
         else if (HWND f = next_tab(h, nullptr, false)) focus_control(h, f);
         return 0;
-    case DM_SETDEFID: if (d) set_default(h, d, (UINT)wp); return TRUE;
+    case DM_SETDEFID: if (d && !d->dead) set_default(h, d, (UINT)wp); return TRUE;
     case DM_GETDEFID: {
         if (d && d->defid) return MAKELONG_(d->defid, DC_HASDEFID);
         UINT id = find_default(h);
@@ -414,20 +432,25 @@ void cleanup_dialog(HWND h)
     {
         std::lock_guard<std::mutex> l(dlg_lock);
         auto it = dialogs.find(h);
-        if (it != dialogs.end()) { d = it->second; dialogs.erase(it); }
+        if (it != dialogs.end()) {
+            d = it->second;
+            d->dead = true;
+            dialogs.erase(it);
+        }
     }
-    if (d && d->own_font) { FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject); DeleteObject_(d->font); }
-    delete d;
+    tt::ctl_release(d);
 }
 
 INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp) { return p ? p(h, m, wp, lp) : 0; }
 
-HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC proc, LPARAM param, bool modal, bool ansi)
+HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC proc, LPARAM param, bool modal, bool ansi, bool *init_ended = nullptr, INT_PTR *init_result = nullptr)
 {
+    if (init_ended) *init_ended = false;
     dlg_tpl t;
     std::vector<item_tpl> items;
     if (!parse_template(tpl, limit, &t, &items)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    dialog *d = new dialog();
+    dlg_ref dr(new dialog(), dlg_ref::adopt_t{});
+    dialog *d = dr.get();
     d->modal = modal; d->ansi = ansi; d->owner = owner;
     d->font = create_font(t, &d->own_font);
     if (d->font) base_units(d->font, &d->xbase, &d->ybase);
@@ -468,13 +491,17 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     LPCWSTR cls = t.cls ? t.cls : t.cls_ord ? (LPCWSTR)(ULONG_PTR)t.cls_ord : (LPCWSTR)u"#32770";
     static const WCHAR empty[1] = { 0 };
     HWND h = CreateWindowExW_(ex, cls, t.title ? t.title : empty, style, x, y, w, hgt, owner, menu, inst, nullptr);
-    if (!h) { if (d->own_font) { FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject); DeleteObject_(d->font); } delete d; return nullptr; }
+    if (!h) return nullptr;
     {
         std::lock_guard<std::mutex> l(dlg_lock);
+        __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
         dialogs[h] = d;
     }
     set_long(h, DWLP_DLGPROC, (LONG_PTR)proc);
-    if (d->font) send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
+    if (d->font) {
+        send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
+        if (d->dead || !is_window(h)) return nullptr;
+    }
 
     /* the controls */
     for (const item_tpl &it : items) {
@@ -484,41 +511,52 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         LPCWSTR ititle = it.title ? it.title : it.title_ord ? ord_title : empty;
         HWND c = CreateWindowExW_(it.exstyle | WS_EX_NOPARENTNOTIFY, icls, ititle, (it.style | WS_CHILD_) & ~WS_POPUP_,
                                   dlu_x(d, it.x), dlu_y(d, it.y), dlu_x(d, it.cx), dlu_y(d, it.cy), h, (HMENU)(ULONG_PTR)it.id, inst, (void *)it.data);
+        if (d->dead || !is_window(h)) return nullptr;
         if (!c) {
             if (t.style & DS_NOFAILCREATE) continue;
             destroy_window(h);
             return nullptr;
         }
         if (d->font) send(c, WM_SETFONT_, (WPARAM)d->font, FALSE);
+        if (d->dead || !is_window(h)) return nullptr;
         if (!d->defid && (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON)) d->defid = it.id;
+        if (d->dead || !is_window(h)) return nullptr;
     }
 
     /* WM_INITDIALOG: wParam is the control that would get the focus; TRUE asks the system to focus it */
     HWND first = next_tab(h, nullptr, false);
-    if (send(h, WM_INITDIALOG_, (WPARAM)first, param) && is_window(h)) {
+    if (send(h, WM_INITDIALOG_, (WPARAM)first, param) && !d->dead && is_window(h)) {
         HWND f = next_tab(h, nullptr, false);
         if (f && is_window(f)) focus_control(h, f);
-    } else if (is_window(h)) {
+    } else if (!d->dead && is_window(h)) {
         /* FALSE: the procedure set the focus itself; it is the control activation restores (bug: the
          * first tab stop got it back when the dialog was shown: MessageBox's MB_DEFBUTTON2 lost) */
         HWND f = get_focus();
-        if (f && is_child(h, f) && (d = info(h))) d->focus = f;
+        if (f && is_child(h, f)) d->focus = f;
     }
-    if (!is_window(h) || !(d = info(h))) return nullptr;
+    if (d->dead || !is_window(h)) {
+        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
+        return nullptr;
+    }
     if (show && !d->ended) show_window(h, 5 /* SW_SHOW */);
+    if (d->dead || !is_window(h)) {
+        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
+        return nullptr;
+    }
     return h;
 }
 
 INT_PTR modal_loop(HWND h, HWND owner)
 {
-    dialog *d = info(h);
+    dlg_ref dr = info(h);
+    dialog *d = dr.get();
     if (!d) return -1;
     HWND top = nullptr, disabled_owner = nullptr;
     if (owner) { FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor); top = GetAncestor_(owner, 2 /* GA_ROOT */); }
     if (top && enabled(top) && top != h) {
         enable_window(top, false);
         disabled_owner = top;
-        if (!(d = info(h))) { if (is_window(disabled_owner)) enable_window(disabled_owner, true); return -1; }
+        if (d->dead || !is_window(h)) { if (is_window(disabled_owner)) enable_window(disabled_owner, true); return d->ended ? d->result : -1; }
         d->owner_disabled = true; d->owner = top;
     }
     if (!d->ended) show_window(h, 5);
@@ -529,11 +567,11 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", BOOL (WINAPI *)(HWND, MSG *), IsDialogMessageW);
     FN("user32", void (WINAPI *)(int), PostQuitMessage);
     bool idle_sent = false;
-    while (is_window(h) && (d = info(h)) && !d->ended) {
+    while (!d->dead && is_window(h) && !d->ended) {
         MSG m;
         if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (!idle_sent && owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
-            if (!is_window(h) || !(d = info(h)) || d->ended) break;
+            if (d->dead || !is_window(h) || d->ended) break;
             WaitMessage_();
             continue;
         }
@@ -541,14 +579,10 @@ INT_PTR modal_loop(HWND h, HWND owner)
         if (m.message == WM_QUIT_) { PostQuitMessage_((int)m.wParam); break; }
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
-    INT_PTR r = -1;
+    INT_PTR r = d->ended ? d->result : -1;
     HWND reenable = nullptr;
-    if ((d = info(h))) {
-        r = d->ended ? d->result : -1;
-        if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; disabled_owner = nullptr; }
-    } else if (disabled_owner && is_window(disabled_owner)) {
-        reenable = disabled_owner;
-    }
+    if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; disabled_owner = nullptr; }
+    else if (disabled_owner && is_window(disabled_owner)) reenable = disabled_owner;
     if (reenable) enable_window(reenable, true);
     if (is_window(h)) destroy_window(h);
     return r;
@@ -578,12 +612,17 @@ const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name, size_t *
 static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    dlg_ref dr = info(h);
     DLGPROC p = (DLGPROC)get_long(h, DWLP_DLGPROC);
     set_long(h, DWLP_MSGRESULT, 0);
     INT_PTR r = call_dlgproc(p, h, m, wp, lp);
     /* Windows frees dialog state on WM_NCDESTROY even when DLGPROC returns non-zero */
-    if (m == WM_NCDESTROY_) cleanup_dialog(h);
-    if (!is_window(h)) return returns_directly(m) ? r : 0;
+    if (m == WM_NCDESTROY_) {
+        cleanup_dialog(h);
+        if (!is_window(h)) return 0;
+        return r ? get_long(h, DWLP_MSGRESULT) : dialog_default(h, m, wp, lp, ansi);
+    }
+    if ((dr && dr->dead) || !is_window(h)) return returns_directly(m) ? r : 0;
     if (!r) return dialog_default(h, m, wp, lp, ansi);
     return returns_directly(m) ? r : get_long(h, DWLP_MSGRESULT);
 }
@@ -607,14 +646,16 @@ static WINAPI HWND tt_CreateDialogParamA(HINSTANCE inst, LPCSTR name, HWND owner
 static WINAPI INT_PTR tt_DialogBoxIndirectParamW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, false);
-    return h ? modal_loop(h, owner) : -1;
+    bool ended = false; INT_PTR res = -1;
+    HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, false, &ended, &res);
+    return h ? modal_loop(h, owner) : (ended ? res : -1);
 }
 static WINAPI INT_PTR tt_DialogBoxIndirectParamA(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, true);
-    return h ? modal_loop(h, owner) : -1;
+    bool ended = false; INT_PTR res = -1;
+    HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, true, &ended, &res);
+    return h ? modal_loop(h, owner) : (ended ? res : -1);
 }
 static WINAPI INT_PTR tt_DialogBoxIndirectParamAorW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param, DWORD flags)
 { return (flags & 2) ? tt_DialogBoxIndirectParamW(inst, tpl, owner, proc, param) : tt_DialogBoxIndirectParamA(inst, tpl, owner, proc, param); }
@@ -624,8 +665,9 @@ static WINAPI INT_PTR tt_DialogBoxParamW(HINSTANCE inst, LPCWSTR name, HWND owne
     size_t sz = 0;
     const void *t = find_template(inst, name, false, &sz);
     if (!t) return -1;
-    HWND h = create(inst, t, sz, owner, proc, param, true, false);
-    return h ? modal_loop(h, owner) : -1;
+    bool ended = false; INT_PTR res = -1;
+    HWND h = create(inst, t, sz, owner, proc, param, true, false, &ended, &res);
+    return h ? modal_loop(h, owner) : (ended ? res : -1);
 }
 static WINAPI INT_PTR tt_DialogBoxParamA(HINSTANCE inst, LPCSTR name, HWND owner, DLGPROC proc, LPARAM param)
 {
@@ -633,25 +675,29 @@ static WINAPI INT_PTR tt_DialogBoxParamA(HINSTANCE inst, LPCSTR name, HWND owner
     size_t sz = 0;
     const void *t = find_template(inst, (LPCWSTR)name, true, &sz);
     if (!t) return -1;
-    HWND h = create(inst, t, sz, owner, proc, param, true, true);
-    return h ? modal_loop(h, owner) : -1;
+    bool ended = false; INT_PTR res = -1;
+    HWND h = create(inst, t, sz, owner, proc, param, true, true, &ended, &res);
+    return h ? modal_loop(h, owner) : (ended ? res : -1);
 }
 
 /* modal: the loop ends and returns result; modeless: just hidden (DestroyWindow ends it) */
 static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    dialog *d = info(h);
+    dlg_ref dr = info(h);
+    dialog *d = dr.get();
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* not a dialog */
     d->result = result;
     d->ended = true;
     HWND reenable = nullptr;
     if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; }   /* before hiding: focus returns to the owner */
     if (reenable) enable_window(reenable, true);
-    if (is_window(h)) {
+    if (!d->dead && is_window(h)) {
         show_window(h, 0 /* SW_HIDE */);
-        FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
-        PostMessageW_(h, 0 /* WM_NULL: wake the modal loop */, 0, 0);
+        if (!d->dead && is_window(h)) {
+            FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
+            PostMessageW_(h, 0 /* WM_NULL: wake the modal loop */, 0, 0);
+        }
     }
     return TRUE;
 }
@@ -756,7 +802,8 @@ static WINAPI BOOL tt_CheckRadioButton(HWND dlg, int first, int last, int check)
 static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
 {
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    dialog *d = info(h);
+    dlg_ref dr = info(h);
+    dialog *d = dr.get();
     if (!d) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     r->left = dlu_x(d, r->left); r->right = dlu_x(d, r->right);
     r->top = dlu_y(d, r->top); r->bottom = dlu_y(d, r->bottom);
