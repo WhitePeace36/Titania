@@ -2621,6 +2621,22 @@ static void test_jobs(void)
             CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == 0 && tmp);
             if (tmp) { CloseHandle(tmp); tmp = NULL; }
 
+            /* L1: absolute SD header (5*sizeof(void*)) is probed in full even when Revision != 1 */
+            if (sizeof(void *) == 8) {
+                BYTE *two = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                CHECK(two != NULL);
+                if (two) {
+                    CHECK(VirtualProtect(two + 4096, 4096, PAGE_NOACCESS, &oldp));
+                    BYTE *straddle = two + 4096 - 24;   /* bytes 0..23 readable, bytes 24..39 in PAGE_NOACCESS */
+                    memset(straddle, 0, 24);            /* Revision=0 (!= 1), Control=0 (absolute) */
+                    sd_oa.SD = straddle;
+                    CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == (NTSTATUS_)0xC0000005);
+                    CHECK(VirtualProtect(two + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+                    CHECK(pNtCreateJobObject(&tmp, JOB_OBJECT_ALL_ACCESS, &sd_oa) == (NTSTATUS_)0x80000001);
+                    VirtualFree(two, 0, MEM_RELEASE);
+                }
+            }
+
             /* NtOpenJobObject probes out & oa, ignores SecurityDescriptor */
             CHECK(pNtOpenJobObject((HANDLE *)ro_pg, JOB_OBJECT_QUERY, &roa) == (NTSTATUS_)0xC0000005);
             CHECK(pNtOpenJobObject((HANDLE *)na_pg, JOB_OBJECT_QUERY, &roa) == (NTSTATUS_)0xC0000005);
@@ -4244,6 +4260,30 @@ static void test_nt_create_user_process(void)
                 CHECK(GetExitCodeProcess(hp, &code) && code == 55);
                 CloseHandle(ht);
                 CloseHandle(hp);
+            }
+            /* M2: PS_ATTRIBUTE_JOB_LIST must enforce JOB_OBJECT_ASSIGN_PROCESS BEFORE image open / child spawn */
+            {
+                HANDLE jnamed = CreateJobObjectW(NULL, L"tt-up-job-no-assign-374");
+                HANDLE jqonly = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, L"tt-up-job-no-assign-374");
+                CHECK(jnamed && jqonly);
+                if (jqonly) {
+                    WCHAR missing[] = L"\\??\\C:\\tt_nonexistent_job_access_check_374.exe";
+                    PS_CI_UP ci2; memset(&ci2, 0, sizeof ci2); ci2.Size = sizeof ci2;
+                    PS_AL8_UP al2; memset(&al2, 0, sizeof al2);
+                    al2.TotalLength = sizeof(SIZE_T) + 2 * sizeof(PS_ATTR_UP);
+                    al2.Attributes[0].Attribute = 0x20005;
+                    al2.Attributes[0].Size = wcslen(missing) * sizeof(WCHAR);
+                    al2.Attributes[0].ValuePtr = missing;
+                    al2.Attributes[1].Attribute = 0x20013; /* PS_ATTRIBUTE_JOB_LIST */
+                    al2.Attributes[1].Size = sizeof(HANDLE);
+                    al2.Attributes[1].ValuePtr = &jqonly;
+                    HANDLE hp2 = NULL, ht2 = NULL;
+                    /* STATUS_ACCESS_DENIED (0xC0000022), NOT STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034) */
+                    CHECK(pNtCUP(&hp2, &ht2, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci2, &al2) == (NTSTATUS_)0xC0000022);
+                    CHECK(hp2 == NULL && ht2 == NULL);
+                    CloseHandle(jqonly);
+                }
+                if (jnamed) CloseHandle(jnamed);
             }
         }
         if (params) pDestroyParams(params);
