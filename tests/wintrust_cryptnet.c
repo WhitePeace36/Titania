@@ -2231,19 +2231,67 @@ static BOOL sha256_bytes(const void *data, DWORD len, BYTE out[32])
     return ok;
 }
 
+typedef struct { char buf[8192]; ULONG len; } CXML431_BUF_T;
+static HRESULT WINAPI cxml431_write_cb(void *state, const BYTE *data, ULONG cb)
+{
+    CXML431_BUF_T *b = (CXML431_BUF_T *)state;
+    if (!b || b->len + cb >= sizeof(b->buf)) return E_OUTOFMEMORY;
+    memcpy(b->buf + b->len, data, cb);
+    b->len += cb;
+    b->buf[b->len] = 0;
+    return S_OK;
+}
+static BOOL WINAPI cxml431_enum_cb(const void *info, void *arg)
+{
+    (void)info;
+    DWORD *cnt = (DWORD *)arg;
+    (*cnt)++;
+    return TRUE;
+}
+typedef struct { const BYTE *data; ULONG len; ULONG pos; int closed; } CXML431_DP_STATE_T;
+static HRESULT WINAPI cxml431_dp_read(void *state, BYTE *out, ULONG cb, ULONG *pcbRead)
+{
+    CXML431_DP_STATE_T *s = (CXML431_DP_STATE_T *)state;
+    ULONG rem = s->len - s->pos;
+    if (rem == 0) { *pcbRead = 0; return S_FALSE; }
+    ULONG take = rem < cb ? rem : cb;
+    memcpy(out, s->data + s->pos, take);
+    s->pos += take;
+    *pcbRead = take;
+    return S_OK;
+}
+static HRESULT WINAPI cxml431_dp_close(void *state)
+{
+    ((CXML431_DP_STATE_T *)state)->closed = 1;
+    return S_OK;
+}
+
 static void test_cryptxml(void)
 {
     HMODULE cxml = LoadLibraryW(L"cryptxml.dll");
     CHECK(cxml != NULL, "LoadLibraryW(cryptxml.dll)");
     if (!cxml) return;
 
-    /* 1. Verify synthetic PE EAT walk exposes all 6 documented cryptxml exports */
-    static const char *const want_exports[6] = {
+    /* 1. Verify synthetic PE EAT walk exposes all 19 cryptxml.spec exports */
+    static const char *const want_exports[19] = {
+        "CryptXmlAddObject",
         "CryptXmlClose",
+        "CryptXmlCreateReference",
+        "CryptXmlDigestReference",
+        "CryptXmlEncode",
+        "CryptXmlEnumAlgorithmInfo",
+        "CryptXmlFindAlgorithmInfo",
+        "CryptXmlGetAlgorithmInfo",
         "CryptXmlGetDocContext",
+        "CryptXmlGetReference",
         "CryptXmlGetSignature",
         "CryptXmlGetStatus",
+        "CryptXmlGetTransforms",
+        "CryptXmlImportPublicKey",
         "CryptXmlOpenToDecode",
+        "CryptXmlOpenToEncode",
+        "CryptXmlSetHMACSecret",
+        "CryptXmlSign",
         "CryptXmlVerifySignature",
     };
     const BYTE *base = (const BYTE *)cxml;
@@ -2259,8 +2307,8 @@ static void test_cryptxml(void)
         const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
         const WORD  *ords  = (const WORD  *)(base + ed->AddressOfNameOrdinals);
         const DWORD *funcs = (const DWORD *)(base + ed->AddressOfFunctions);
-        CHECK(ed->NumberOfNames == 6, "cryptxml EAT has 6 named exports (got %lu)", (unsigned long)ed->NumberOfNames);
-        for (int wi = 0; wi < 6; wi++) {
+        CHECK(ed->NumberOfNames == 19, "cryptxml EAT has 19 named exports (got %lu)", (unsigned long)ed->NumberOfNames);
+        for (int wi = 0; wi < 19; wi++) {
             int found = 0;
             FARPROC eat_fn = NULL;
             for (DWORD j = 0; j < ed->NumberOfNames; j++) {
@@ -3053,6 +3101,170 @@ static void test_cryptxml(void)
     BCryptDestroyKey(rsa_key);
     BCryptDestroyKey(rsa_key2);
     BCryptCloseAlgorithmProvider(rsa_alg, 0);
+    /* 10. Topic 431: Encode/Sign/Encode-callback/Decode/Verify + AlgInfo/Transforms/ImportPublicKey */
+    {
+        typedef struct {
+            DWORD cbSize; const WCHAR *wszAlgorithmURI; const WCHAR *wszName; DWORD dwGroupId;
+            const WCHAR *wszCNGAlgid; const WCHAR *wszCNGExtraAlgid; DWORD dwSignFlags; DWORD dwVerifyFlags;
+            void *pvPaddingInfo; void *pvExtraInfo;
+        } CRYPT_XML_ALG_INFO_T;
+        typedef struct { ULONG cbSize; ULONG cTransformInfo; void **rgpTransformInfo; } CRYPT_XML_TF_CFG_T;
+        typedef struct { ULONG cbData; BYTE *pbData; } CRYPT_XML_DBLOB_T;
+        typedef struct {
+            DWORD dwType;
+            union {
+                struct { CRYPT_XML_DBLOB_T Modulus; CRYPT_XML_DBLOB_T Exponent; } RSAKeyValue;
+                BYTE pad[120];
+            } u;
+        } CRYPT_XML_KV_T;
+        typedef struct {
+            void *pvCallbackState; ULONG cbBufferSize;
+            HRESULT (WINAPI *pfnRead)(void *, BYTE *, ULONG, ULONG *);
+            HRESULT (WINAPI *pfnClose)(void *);
+        } CRYPT_XML_DP_T;
+        typedef HRESULT (WINAPI *pWriteCb_t)(void *, const BYTE *, ULONG);
+        typedef BOOL    (WINAPI *pEnumCb_t)(const CRYPT_XML_ALG_INFO_T *, void *);
+
+        HRESULT (WINAPI *pOpenEnc)(const void *, DWORD, LPCWSTR, const void *, ULONG, const void *, HCRYPTXML_T *) =
+            (void *)GetProcAddress(cxml, "CryptXmlOpenToEncode");
+        HRESULT (WINAPI *pAddObj)(HCRYPTXML_T, DWORD, const void *, ULONG, const CRYPT_XML_BLOB_T *, const void **) =
+            (void *)GetProcAddress(cxml, "CryptXmlAddObject");
+        HRESULT (WINAPI *pCreateRef)(HCRYPTXML_T, DWORD, LPCWSTR, LPCWSTR, LPCWSTR, const CRYPT_XML_ALGORITHM_T *, ULONG, const CRYPT_XML_ALGORITHM_T *, HCRYPTXML_T *) =
+            (void *)GetProcAddress(cxml, "CryptXmlCreateReference");
+        HRESULT (WINAPI *pDigestRef)(HCRYPTXML_T, DWORD, CRYPT_XML_DP_T *) =
+            (void *)GetProcAddress(cxml, "CryptXmlDigestReference");
+        HRESULT (WINAPI *pSetHmac)(HCRYPTXML_T, const BYTE *, ULONG) =
+            (void *)GetProcAddress(cxml, "CryptXmlSetHMACSecret");
+        HRESULT (WINAPI *pSign)(HCRYPTXML_T, ULONG_PTR, DWORD, DWORD, DWORD, const void *, const CRYPT_XML_ALGORITHM_T *, const CRYPT_XML_ALGORITHM_T *) =
+            (void *)GetProcAddress(cxml, "CryptXmlSign");
+        HRESULT (WINAPI *pEncode)(HCRYPTXML_T, DWORD, const void *, ULONG, void *, pWriteCb_t) =
+            (void *)GetProcAddress(cxml, "CryptXmlEncode");
+        HRESULT (WINAPI *pGetRef)(HCRYPTXML_T, const void **) =
+            (void *)GetProcAddress(cxml, "CryptXmlGetReference");
+        HRESULT (WINAPI *pGetTfs)(const CRYPT_XML_TF_CFG_T **) =
+            (void *)GetProcAddress(cxml, "CryptXmlGetTransforms");
+        HRESULT (WINAPI *pEnumAlg)(DWORD, DWORD, void *, pEnumCb_t) =
+            (void *)GetProcAddress(cxml, "CryptXmlEnumAlgorithmInfo");
+        const CRYPT_XML_ALG_INFO_T *(WINAPI *pFindAlg)(DWORD, const void *, DWORD, DWORD) =
+            (void *)GetProcAddress(cxml, "CryptXmlFindAlgorithmInfo");
+        HRESULT (WINAPI *pGetAlg)(const CRYPT_XML_ALGORITHM_T *, DWORD, CRYPT_XML_ALG_INFO_T **) =
+            (void *)GetProcAddress(cxml, "CryptXmlGetAlgorithmInfo");
+        HRESULT (WINAPI *pImpPub)(DWORD, const CRYPT_XML_KV_T *, BCRYPT_KEY_HANDLE *) =
+            (void *)GetProcAddress(cxml, "CryptXmlImportPublicKey");
+
+        CHECK(pOpenEnc && pAddObj && pCreateRef && pDigestRef && pSetHmac && pSign && pEncode &&
+              pGetRef && pGetTfs && pEnumAlg && pFindAlg && pGetAlg && pImpPub,
+              "Topic 431: all 13 new cryptxml exports resolved");
+
+        if (pGetTfs && pFindAlg && pGetAlg && pImpPub && pOpenEnc && pAddObj && pCreateRef && pSetHmac && pSign && pEncode && pGetRef) {
+            const CRYPT_XML_TF_CFG_T *tcfg = NULL;
+            CHECK(pGetTfs(&tcfg) == S_OK && tcfg != NULL && tcfg->cTransformInfo >= 6, "CryptXmlGetTransforms");
+
+            const CRYPT_XML_ALG_INFO_T *ai = pFindAlg(1 /* URI */, L"http://www.w3.org/2001/04/xmlenc#sha256", 1 /* HASH */, 0);
+            CHECK(ai != NULL && wcscmp(ai->wszName, L"SHA256") == 0, "CryptXmlFindAlgorithmInfo SHA256");
+
+            CRYPT_XML_ALGORITHM_T qa;
+            memset(&qa, 0, sizeof(qa));
+            qa.cbSize = sizeof(qa);
+            qa.wszAlgorithm = L"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+            CRYPT_XML_ALG_INFO_T *ai_copy = NULL;
+            CHECK(pGetAlg(&qa, 0, &ai_copy) == S_OK && ai_copy != NULL && wcscmp(ai_copy->wszName, L"RSA-SHA256") == 0,
+                  "CryptXmlGetAlgorithmInfo RSA-SHA256");
+            if (ai_copy) LocalFree(ai_copy);
+
+            /* CryptXmlImportPublicKey for RSA */
+            CRYPT_XML_KV_T kv;
+            memset(&kv, 0, sizeof(kv));
+            kv.dwType = 2 /* RSA */;
+            kv.u.RSAKeyValue.Modulus.cbData = rhdr->cbModulus;
+            kv.u.RSAKeyValue.Modulus.pbData = (BYTE *)mod_bytes;
+            kv.u.RSAKeyValue.Exponent.cbData = rhdr->cbPublicExp;
+            kv.u.RSAKeyValue.Exponent.pbData = (BYTE *)exp_bytes;
+            BCRYPT_KEY_HANDLE imp_key = NULL;
+            CHECK(pImpPub(0, &kv, &imp_key) == S_OK && imp_key != NULL, "CryptXmlImportPublicKey RSA");
+            if (imp_key) BCryptDestroyKey(imp_key);
+
+            /* Full HMAC-SHA256 OpenToEncode -> AddObject -> CreateReference -> SetHMACSecret -> Sign -> Encode -> OpenToDecode -> Verify */
+            HCRYPTXML_T henc = NULL;
+            CHECK(pOpenEnc(NULL, 0, L"Sig431", NULL, 0, NULL, &henc) == S_OK && henc != NULL, "CryptXmlOpenToEncode");
+            if (henc) {
+                const char *obj_xml = "<Object Id=\"Obj431\">SignedPayload431</Object>";
+                CRYPT_XML_BLOB_T oblob = { 1, (ULONG)strlen(obj_xml), (BYTE *)obj_xml };
+                const void *pobj = NULL;
+                CHECK(pAddObj(henc, 0, NULL, 0, &oblob, &pobj) == S_OK && pobj != NULL, "CryptXmlAddObject");
+
+                CRYPT_XML_ALGORITHM_T dm, sm, cm;
+                memset(&dm, 0, sizeof(dm)); dm.cbSize = sizeof(dm); dm.wszAlgorithm = L"http://www.w3.org/2001/04/xmlenc#sha256";
+                memset(&sm, 0, sizeof(sm)); sm.cbSize = sizeof(sm); sm.wszAlgorithm = L"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256";
+                memset(&cm, 0, sizeof(cm)); cm.cbSize = sizeof(cm); cm.wszAlgorithm = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+
+                HCRYPTXML_T href = NULL;
+                CHECK(pCreateRef(henc, 0, L"Ref431", L"#Obj431", NULL, &dm, 0, NULL, &href) == S_OK && href != NULL,
+                      "CryptXmlCreateReference");
+                const void *ref_ptr = NULL;
+                CHECK(pGetRef(href, &ref_ptr) == S_OK && ref_ptr != NULL, "CryptXmlGetReference");
+
+                const BYTE hmac_key[] = "TitaniaSuperSecretKey431!";
+                CHECK(pSetHmac(henc, hmac_key, (ULONG)sizeof(hmac_key) - 1) == S_OK, "CryptXmlSetHMACSecret");
+                CHECK(pSign(henc, 0, 0, 0, 0, NULL, &sm, &cm) == S_OK, "CryptXmlSign HMAC-SHA256");
+
+                /* Enum algorithm info callback */
+                DWORD alg_cnt = 0;
+                CHECK(pEnumAlg(0, 0, &alg_cnt, (pEnumCb_t)cxml431_enum_cb) == S_OK && alg_cnt >= 14,
+                      "CryptXmlEnumAlgorithmInfo count=%lu", (unsigned long)alg_cnt);
+
+                /* Digest reference via guest data provider callback */
+                HCRYPTXML_T href_ext = NULL;
+                CHECK(pCreateRef(henc, 0, L"RefExt", L"urn:ext:431", NULL, &dm, 0, NULL, &href_ext) == S_OK && href_ext != NULL,
+                      "CryptXmlCreateReference external");
+                CXML431_DP_STATE_T dps = { (const BYTE *)"ExternalStream431", 17, 0, 0 };
+                CRYPT_XML_DP_T dp = { &dps, 8, cxml431_dp_read, cxml431_dp_close };
+                CHECK(pDigestRef(href_ext, 0, &dp) == S_OK && dps.closed == 1, "CryptXmlDigestReference callback");
+
+                /* Re-sign with both references, encode via callback, then decode & verify HMAC! */
+                CHECK(pSign(henc, 0, 0, 0, 0, NULL, &sm, &cm) == S_OK, "CryptXmlSign HMAC-SHA256 (2 refs)");
+
+                CXML431_BUF_T enc_out;
+                enc_out.len = 0;
+                enc_out.buf[0] = 0;
+                CHECK(pEncode(henc, 1 /* UTF8 */, NULL, 0, &enc_out, cxml431_write_cb) == S_OK && enc_out.len > 100,
+                      "CryptXmlEncode UTF-8 callback len=%lu", (unsigned long)enc_out.len);
+                CHECK(pClose(henc) == S_OK, "CryptXmlClose(encode root) -> S_OK");
+
+                /* Decode the encoded XML and verify HMAC signature + Object reference digest! */
+                CRYPT_XML_BLOB_T dec_blob = { 1, enc_out.len, (BYTE *)enc_out.buf };
+                HCRYPTXML_T hdec = NULL;
+                CHECK(pOpen(NULL, 0, NULL, 0, &dec_blob, &hdec) == S_OK && hdec != NULL, "Decode round-tripped HMAC XML");
+                if (hdec) {
+                    const CRYPT_XML_DOC_CTXT_T *dc2 = NULL;
+                    CHECK(pGetDoc(hdec, &dc2) == S_OK && dc2 && dc2->cSignature == 1, "GetDocContext round-trip");
+                    HCRYPTXML_T hs2 = dc2->rgpSignature[0]->hSignature;
+                    /* Wrong HMAC key fails with NTE_BAD_SIGNATURE */
+                    const BYTE wrong_key[] = "WrongKey431!";
+                    CHECK(pSetHmac(hs2, wrong_key, (ULONG)sizeof(wrong_key) - 1) == S_OK, "Set wrong HMAC secret");
+                    CHECK(pVerify(hs2, NULL, 0) == (HRESULT)0x80090006, "Wrong HMAC secret fails NTE_BAD_SIGNATURE");
+                    /* Right HMAC key validates signature (RefExt is external unresolved, so check SIGNATURE_VALID bit) */
+                    CHECK(pSetHmac(hs2, hmac_key, (ULONG)sizeof(hmac_key) - 1) == S_OK, "Set right HMAC secret");
+                    pVerify(hs2, NULL, 0);
+                    CRYPT_XML_STATUS_T st2;
+                    memset(&st2, 0, sizeof(st2));
+                    CHECK(pGetSt(hs2, &st2) == S_OK && (st2.dwInfoStatus & 0x00010000u) != 0,
+                          "Right HMAC secret sets SIGNATURE_VALID");
+                    /* Verify RefExt digest via CryptXmlDigestReference in decode mode! */
+                    HCRYPTXML_T href2 = dc2->rgpSignature[0]->SignedInfo.rgpReference[1]->hReference;
+                    CXML431_DP_STATE_T dps2 = { (const BYTE *)"ExternalStream431", 17, 0, 0 };
+                    CRYPT_XML_DP_T dp2 = { &dps2, 8, cxml431_dp_read, cxml431_dp_close };
+                    CHECK(pDigestRef(href2, 0, &dp2) == S_OK, "Decode-mode CryptXmlDigestReference PASSES");
+                    CXML431_DP_STATE_T dps_bad = { (const BYTE *)"TamperedStream431", 17, 0, 0 };
+                    CRYPT_XML_DP_T dp_bad = { &dps_bad, 8, cxml431_dp_read, cxml431_dp_close };
+                    CHECK(pDigestRef(href2, 0, &dp_bad) == (HRESULT)0x80092109,
+                          "Decode-mode CryptXmlDigestReference tampered FAILS");
+                    CHECK(pClose(hdec) == S_OK, "Close decoded round-trip doc");
+                }
+            }
+        }
+    }
+
     FreeLibrary(cxml);
 }
 

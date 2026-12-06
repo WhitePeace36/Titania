@@ -3,7 +3,7 @@
  *   - slc.dll, sppc.dll (Software Licensing Client / Software Protection Platform Client)
  *   - amsi.dll (Antimalware Scan Interface)
  *   - wldp.dll (Windows Lockdown Policy)
- *   - apphelp.dll (Application Compatibility Client)
+ * (apphelp.dll lives in src/apphelp.cpp.)
  *
  * Every export validates untrusted caller pointers (tt_mem_readable / tt_mem_writable),
  * reads/writes caller buffers alignment-safely via memcpy, tracks handles under mutexes,
@@ -29,7 +29,6 @@ bool read_guid(const void *p, GUID *out)
 }
 
 void store_u32(void *p, DWORD v) { memcpy(p, &v, sizeof(DWORD)); }
-void store_u64(void *p, UINT64 v) { memcpy(p, &v, sizeof(UINT64)); }
 void store_ptr(void *p, void *v) { memcpy(p, &v, sizeof(void *)); }
 
 bool is_valid_file_handle(HANDLE h)
@@ -2060,6 +2059,61 @@ static_assert(offsetof(WLDP_HOST_INFORMATION, dwHostId) == 4);
 static_assert(offsetof(WLDP_HOST_INFORMATION, szSource) == 8);
 static_assert(offsetof(WLDP_HOST_INFORMATION, hSource) == (TT_64 ? 16 : 12));
 
+struct WLDP_DEVICE_SECURITY_INFORMATION {
+    DWORD  UnlockIdSize;
+    BYTE  *UnlockId;
+    DWORD  ManufacturerIDLength;
+    WCHAR *ManufacturerID;
+};
+static_assert(sizeof(WLDP_DEVICE_SECURITY_INFORMATION) == (TT_64 ? 32 : 16), "WLDP_DEVICE_SECURITY_INFORMATION ABI size");
+static_assert(offsetof(WLDP_DEVICE_SECURITY_INFORMATION, UnlockIdSize) == 0);
+static_assert(offsetof(WLDP_DEVICE_SECURITY_INFORMATION, UnlockId) == (TT_64 ? 8 : 4));
+static_assert(offsetof(WLDP_DEVICE_SECURITY_INFORMATION, ManufacturerIDLength) == (TT_64 ? 16 : 8));
+static_assert(offsetof(WLDP_DEVICE_SECURITY_INFORMATION, ManufacturerID) == (TT_64 ? 24 : 12));
+
+struct WLDP_UNICODE_STRING_ {
+    USHORT Length;
+    USHORT MaximumLength;
+    WCHAR *Buffer;
+};
+static_assert(sizeof(WLDP_UNICODE_STRING_) == (TT_64 ? 16 : 8), "WLDP_UNICODE_STRING ABI size");
+
+enum WLDP_WINDOWS_LOCKDOWN_RESTRICTION : DWORD {
+    WLDP_WINDOWS_LOCKDOWN_RESTRICTION_NONE        = 0,
+    WLDP_WINDOWS_LOCKDOWN_RESTRICTION_NOUNTRUSTED = 1,
+    WLDP_WINDOWS_LOCKDOWN_RESTRICTION_NOLOCKDOWN  = 2,
+    WLDP_WINDOWS_LOCKDOWN_RESTRICTION_MAX         = 3,
+};
+
+enum WLDP_EXECUTION_POLICY : DWORD {
+    WLDP_EXECUTION_POLICY_BLOCKED         = 0,
+    WLDP_EXECUTION_POLICY_ALLOWED         = 1,
+    WLDP_EXECUTION_POLICY_REQUIRE_SANDBOX = 2,
+};
+
+constexpr HRESULT HRESULT_INSUFFICIENT_BUFFER_ = (HRESULT)0x8007007A;
+constexpr HRESULT HRESULT_NOT_FOUND_           = (HRESULT)0x80070490;
+
+pthread_mutex_t wldp_lock = PTHREAD_MUTEX_INITIALIZER;
+DWORD g_wldp_restriction = WLDP_WINDOWS_LOCKDOWN_RESTRICTION_NONE;
+BOOL  g_wldp_dev_mode    = FALSE;
+BOOL  g_wldp_prod_config = TRUE;
+BOOL  g_wldp_wcos_prod   = TRUE;
+
+bool wldp_read_unicode_string(const WLDP_UNICODE_STRING_ *us, std::u16string &out)
+{
+    out.clear();
+    if (!us || !tt_mem_readable(us, sizeof(WLDP_UNICODE_STRING_))) return false;
+    WLDP_UNICODE_STRING_ tmp{};
+    memcpy(&tmp, us, sizeof(tmp));
+    if (tmp.Length == 0) return true;
+    if ((tmp.Length & 1u) || tmp.Length > tmp.MaximumLength || !tmp.Buffer) return false;
+    if (!tt_mem_readable(tmp.Buffer, tmp.Length)) return false;
+    out.resize(tmp.Length / sizeof(WCHAR));
+    memcpy(out.data(), tmp.Buffer, tmp.Length);
+    return true;
+}
+
 HRESULT wldp_read_host_info(const WLDP_HOST_INFORMATION *info, WLDP_HOST_INFORMATION *out)
 {
     if (!tt_mem_readable(info, sizeof(WLDP_HOST_INFORMATION))) return E_POINTER;
@@ -2127,6 +2181,17 @@ static WINAPI HRESULT tt_WldpSetDynamicCodeTrust(HANDLE fileHandle)
     return S_OK;
 }
 
+static WINAPI HRESULT tt_WldpSetDynamicCodeTrust2(HANDLE fileHandle, const BYTE *pbHash, DWORD cbHash)
+{
+    if (!fileHandle || fileHandle == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    if (!is_valid_file_handle(fileHandle)) return HRESULT_INVALID_HANDLE_;
+    if (cbHash > 0) {
+        if (!pbHash) return E_INVALIDARG;
+        if (!tt_mem_readable(pbHash, cbHash)) return E_POINTER;
+    }
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_WldpIsClassInApprovedList(const GUID *classId, const WLDP_HOST_INFORMATION *hostInformation,
                                                    BOOL *isApproved, ULONG reserved)
 {
@@ -2141,751 +2206,336 @@ static WINAPI HRESULT tt_WldpIsClassInApprovedList(const GUID *classId, const WL
     return S_OK;
 }
 
-TT_EXPORTS("wldp", licensing_wldp,
-    TT_X(WldpQueryWindowsLockdownMode),
-    TT_X(WldpGetLockdownPolicy),
-    TT_X(WldpIsDynamicCodePolicyEnabled),
-    TT_X(WldpQueryDynamicCodeTrust),
-    TT_X(WldpSetDynamicCodeTrust),
-    TT_X(WldpIsClassInApprovedList))
-
-/* ==================================================================
- *  apphelp.dll (Application Compatibility Client)
- * ================================================================== */
-
-namespace {
-
-typedef void *HSDB;
-typedef void *PDB;
-typedef DWORD TAGREF;
-typedef DWORD TAGID;
-
-constexpr DWORD SDB_MAX_EXES_          = 16;
-constexpr DWORD SDB_MAX_LAYERS_        = 8;
-constexpr DWORD SDB_MAX_SDBS_          = 16;
-constexpr DWORD HID_DATABASE_FULLPATH_ = 0x00000002u;
-constexpr DWORD SDB_PATH_DOS_          = 0u;
-constexpr DWORD SDB_PATH_NT_           = 1u;
-constexpr DWORD SDB_MAGIC_             = 0x66626473u; /* 'sdbf' */
-constexpr size_t SDB_HEADER_SIZE_      = 12u;
-constexpr size_t MAX_SDB_FILE_BYTES_   = 32u * 1024u * 1024u;
-constexpr DWORD GPLK_USER_             = 1u;
-constexpr DWORD GPLK_MACHINE_          = 2u;
-
-static const char16_t APPCOMPAT_LAYERS_KEY[] = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
-
-typedef LONG (WINAPI *apphelp_reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-typedef LONG (WINAPI *apphelp_reg_open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-typedef LONG (WINAPI *apphelp_reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-typedef LONG (WINAPI *apphelp_reg_set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-typedef LONG (WINAPI *apphelp_reg_delval_t)(HANDLE, const WCHAR *);
-typedef LONG (WINAPI *apphelp_reg_close_t)(HANDLE);
-
-struct SDBQUERYRESULT_ {
-    TAGREF atrExes[SDB_MAX_EXES_];
-    DWORD  adwExeFlags[SDB_MAX_EXES_];
-    TAGREF atrLayers[SDB_MAX_LAYERS_];
-    DWORD  dwLayerFlags;
-    TAGREF trApphelp;
-    DWORD  dwExeCount;
-    DWORD  dwLayerCount;
-    GUID   guidID;
-    DWORD  dwFlags;
-    DWORD  dwCustomSDBMap;
-    GUID   rgGuidDB[SDB_MAX_SDBS_];
-};
-static_assert(sizeof(SDBQUERYRESULT_) == 456, "SDBQUERYRESULT ABI size");
-static_assert(offsetof(SDBQUERYRESULT_, atrExes) == 0);
-static_assert(offsetof(SDBQUERYRESULT_, adwExeFlags) == 64);
-static_assert(offsetof(SDBQUERYRESULT_, atrLayers) == 128);
-static_assert(offsetof(SDBQUERYRESULT_, dwLayerFlags) == 160);
-static_assert(offsetof(SDBQUERYRESULT_, trApphelp) == 164);
-static_assert(offsetof(SDBQUERYRESULT_, dwExeCount) == 168);
-static_assert(offsetof(SDBQUERYRESULT_, dwLayerCount) == 172);
-static_assert(offsetof(SDBQUERYRESULT_, guidID) == 176);
-static_assert(offsetof(SDBQUERYRESULT_, dwFlags) == 192);
-static_assert(offsetof(SDBQUERYRESULT_, dwCustomSDBMap) == 196);
-static_assert(offsetof(SDBQUERYRESULT_, rgGuidDB) == 200);
-
-struct SdbEntry {
-    DWORD flags;
-    std::u16string path;
-    std::unordered_map<TAGREF, std::u16string> active_matches;
-};
-
-struct PdbEntry {
-    std::u16string path;
-    std::vector<BYTE> data;
-    bool for_write = false;
-};
-
-pthread_mutex_t sdb_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uintptr_t, SdbEntry> sdb_handles;
-uint32_t sdb_next_id = 1;
-
-pthread_mutex_t pdb_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uintptr_t, PdbEntry> pdb_handles;
-uint32_t pdb_next_id = 1;
-
-pthread_mutex_t perm_layer_lock = PTHREAD_MUTEX_INITIALIZER;
-constexpr DWORD PERM_LAYER_VALID_FLAGS_ = 0x7u; /* 0x1: '!', 0x2: '#', 0x4: '~' */
-
-bool sdb_valid_handle(HSDB hsdb)
+static WINAPI HRESULT tt_WldpIsAppApprovedByPolicy(const WCHAR *packageFamilyName, ULONGLONG packageVersion)
 {
-    if (!hsdb) return false;
-    pthread_mutex_lock(&sdb_lock);
-    bool ok = sdb_handles.find((uintptr_t)hsdb) != sdb_handles.end();
-    pthread_mutex_unlock(&sdb_lock);
-    return ok;
+    (void)packageVersion;
+    if (!packageFamilyName) return E_INVALIDARG;
+    bool empty = false;
+    if (!probe_wstr(packageFamilyName, &empty)) return E_POINTER;
+    if (empty) return E_INVALIDARG;
+    return S_OK;
 }
 
-bool u16_ascii_ieq(const std::u16string &a, const std::u16string &b)
+static WINAPI HRESULT tt_WldpIsProductionConfiguration(BOOL *isProduction)
 {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
-        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
+    if (!isProduction) return E_INVALIDARG;
+    if (!tt_mem_writable(isProduction, sizeof(BOOL))) return E_POINTER;
+    pthread_mutex_lock(&wldp_lock);
+    BOOL v = g_wldp_prod_config;
+    pthread_mutex_unlock(&wldp_lock);
+    store_u32(isProduction, v);
+    return S_OK;
 }
 
-bool is_wspace(char16_t c)
+static WINAPI HRESULT tt_WldpIsWcosProductionConfiguration(BOOL *isProduction)
 {
-    return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n';
+    if (!isProduction) return E_INVALIDARG;
+    if (!tt_mem_writable(isProduction, sizeof(BOOL))) return E_POINTER;
+    pthread_mutex_lock(&wldp_lock);
+    BOOL v = g_wldp_wcos_prod;
+    pthread_mutex_unlock(&wldp_lock);
+    store_u32(isProduction, v);
+    return S_OK;
 }
 
-void split_layer_tokens(const std::u16string &src, std::vector<std::u16string> &out)
+static WINAPI HRESULT tt_WldpIsProductionConfigurationInProc(BOOL *isProduction)
 {
-    size_t i = 0, n = src.size();
-    while (i < n) {
-        while (i < n && is_wspace(src[i])) i++;
-        size_t start = i;
-        while (i < n && !is_wspace(src[i])) i++;
-        if (i > start) {
-            std::u16string tok = src.substr(start, i - start);
-            bool dup = false;
-            for (const auto &e : out) {
-                if (u16_ascii_ieq(e, tok)) { dup = true; break; }
-            }
-            if (!dup) out.push_back(std::move(tok));
-        }
-    }
+    return tt_WldpIsProductionConfiguration(isProduction);
 }
 
-std::u16string join_layer_tokens(const std::vector<std::u16string> &tokens)
+static WINAPI HRESULT tt_WldpResetProductionConfiguration(void)
 {
-    std::u16string out;
-    for (size_t i = 0; i < tokens.size(); i++) {
-        if (i) out.push_back(u' ');
-        out.append(tokens[i]);
-    }
-    return out;
+    pthread_mutex_lock(&wldp_lock);
+    g_wldp_prod_config = TRUE;
+    pthread_mutex_unlock(&wldp_lock);
+    return S_OK;
 }
 
-bool read_perm_layers_hive(HANDLE root, const std::u16string &exe_path, std::vector<std::u16string> &tokens)
+static WINAPI HRESULT tt_WldpResetWcosProductionConfiguration(void)
 {
-    auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (apphelp_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!ropen || !rquery || !rclose) return false;
-    HANDLE hk = nullptr;
-    if (ropen(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, 0x20019 /* KEY_READ */, &hk) != 0)
-        return false;
-    DWORD rtype = 0, cb = 0;
-    bool found = false;
-    if (rquery(hk, (const WCHAR *)exe_path.c_str(), nullptr, &rtype, nullptr, &cb) == 0 &&
-        (rtype == 1 /* REG_SZ */ || rtype == 2 /* REG_EXPAND_SZ */) && cb >= sizeof(WCHAR) && cb <= 65536u) {
-        size_t wcnt = cb / sizeof(WCHAR);
-        std::vector<WCHAR> buf(wcnt + 1, 0);
-        if (rquery(hk, (const WCHAR *)exe_path.c_str(), nullptr, &rtype, (BYTE *)buf.data(), &cb) == 0 &&
-            (rtype == 1 || rtype == 2) && cb >= sizeof(WCHAR)) {
-            size_t got = std::min<size_t>(cb / sizeof(WCHAR), wcnt);
-            buf[got] = 0;
-            size_t slen = 0;
-            while (slen < got && buf[slen] != 0) slen++;
-            std::u16string s((const char16_t *)buf.data(), slen);
-            size_t before = tokens.size();
-            split_layer_tokens(s, tokens);
-            found = tokens.size() > before;
-        }
-    }
-    rclose(hk);
-    return found;
+    pthread_mutex_lock(&wldp_lock);
+    g_wldp_wcos_prod = TRUE;
+    pthread_mutex_unlock(&wldp_lock);
+    return S_OK;
 }
 
-std::u16string normalize_sdb_path(const std::u16string &raw, DWORD path_type)
+static WINAPI HRESULT tt_WldpQueryPolicySettingEnabled(DWORD setting, BOOL *enabled)
 {
-    if (path_type == SDB_PATH_NT_) {
-        static const char16_t nt_pfx[] = u"\\??\\";
-        static const char16_t dosdev_pfx[] = u"\\DosDevices\\";
-        static const char16_t unc_pfx[] = u"UNC\\";
-        static const char16_t sysroot[] = u"\\SystemRoot\\";
-        auto strip_dev = [&](size_t plen) -> std::u16string {
-            std::u16string rest = raw.substr(plen);
-            if (rest.size() >= 4 && u16_ascii_ieq(rest.substr(0, 4), unc_pfx))
-                return std::u16string(u"\\\\") + rest.substr(4);
-            return rest;
-        };
-        if (raw.size() >= 4 && u16_ascii_ieq(raw.substr(0, 4), nt_pfx))
-            return strip_dev(4);
-        constexpr size_t ddlen = sizeof(dosdev_pfx) / sizeof(dosdev_pfx[0]) - 1;
-        if (raw.size() >= ddlen && u16_ascii_ieq(raw.substr(0, ddlen), dosdev_pfx))
-            return strip_dev(ddlen);
-        constexpr size_t srlen = sizeof(sysroot) / sizeof(sysroot[0]) - 1;
-        if (raw.size() >= srlen && u16_ascii_ieq(raw.substr(0, srlen), sysroot))
-            return std::u16string(u"C:\\Windows\\") + raw.substr(srlen);
-    }
-    return raw;
+    (void)setting;
+    if (!enabled) return E_INVALIDARG;
+    if (!tt_mem_writable(enabled, sizeof(BOOL))) return E_POINTER;
+    store_u32(enabled, FALSE);
+    return S_OK;
 }
 
-bool set_perm_layer_keys_locked(const std::u16string &exe_path, const std::vector<std::u16string> &tokens, BOOL machine)
+static WINAPI HRESULT tt_WldpQueryPolicySettingEnabled2(const WCHAR *settingName, BOOL *enabled)
 {
-    HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ : (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */;
-    if (tokens.empty()) {
-        auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-        auto rdel = (apphelp_reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-        auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-        if (!ropen || !rdel || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
-        HANDLE hk = nullptr;
-        LONG r = ropen(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, 0x0002 /* KEY_SET_VALUE */, &hk);
-        if (r == 2 /* ERROR_FILE_NOT_FOUND */) return true;
-        if (r != 0) { tt_set_last_error((DWORD)r); return false; }
-        r = rdel(hk, (const WCHAR *)exe_path.c_str());
-        rclose(hk);
-        if (r != 0 && r != 2 /* ERROR_FILE_NOT_FOUND */) { tt_set_last_error((DWORD)r); return false; }
-        return true;
-    }
-
-    std::u16string joined = join_layer_tokens(tokens);
-    auto rcreate = (apphelp_reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (apphelp_reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!rcreate || !rset || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
-    HANDLE hk = nullptr;
-    LONG r = rcreate(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &hk, nullptr);
-    if (r != 0) { tt_set_last_error((DWORD)r); return false; }
-    r = rset(hk, (const WCHAR *)exe_path.c_str(), 0, 1 /* REG_SZ */,
-             (const BYTE *)joined.c_str(), (DWORD)((joined.size() + 1) * sizeof(WCHAR)));
-    rclose(hk);
-    if (r != 0) { tt_set_last_error((DWORD)r); return false; }
-    return true;
+    if (!settingName || !enabled) return E_INVALIDARG;
+    bool empty = false;
+    if (!probe_wstr(settingName, &empty)) return E_POINTER;
+    if (empty) return E_INVALIDARG;
+    if (!tt_mem_writable(enabled, sizeof(BOOL))) return E_POINTER;
+    store_u32(enabled, FALSE);
+    return S_OK;
 }
 
-bool sdb_parse_tag_header(const std::vector<BYTE> &data, size_t off, size_t limit,
-                          WORD *out_tag, size_t *out_hdr_len, size_t *out_data_len)
+static WINAPI HRESULT tt_WldpQueryPolicySettingEnabledInternal(DWORD setting, BOOL *enabled)
 {
-    if (limit > data.size() || off > limit || limit - off < 2) return false;
-    WORD tag = 0;
-    memcpy(&tag, data.data() + off, sizeof(WORD));
-    WORD ttype = tag & 0xF000u;
-    size_t hdr = 2, dlen = 0;
-    switch (ttype) {
-    case 0x1000u: dlen = 0; break; /* TAG_TYPE_NULL */
-    case 0x2000u: dlen = 1; break; /* TAG_TYPE_BYTE */
-    case 0x3000u: dlen = 2; break; /* TAG_TYPE_WORD */
-    case 0x4000u: dlen = 4; break; /* TAG_TYPE_DWORD */
-    case 0x5000u: dlen = 8; break; /* TAG_TYPE_QWORD */
-    case 0x6000u: dlen = 4; break; /* TAG_TYPE_STRINGREF */
-    case 0x7000u:                  /* TAG_TYPE_LIST */
-    case 0x8000u:                  /* TAG_TYPE_STRING */
-    case 0x9000u: {                /* TAG_TYPE_BINARY */
-        if (limit - off < 6) return false;
-        DWORD sz = 0;
-        memcpy(&sz, data.data() + off + 2, sizeof(DWORD));
-        hdr = 6;
-        dlen = (size_t)sz;
-        break;
-    }
-    default:
-        return false;
-    }
-    if (limit - off < hdr || (limit - off) - hdr < dlen) return false;
-    if (out_tag) *out_tag = tag;
-    if (out_hdr_len) *out_hdr_len = hdr;
-    if (out_data_len) *out_data_len = dlen;
-    return true;
+    return tt_WldpQueryPolicySettingEnabled(setting, enabled);
 }
 
-PDB pdb_register(PdbEntry &&entry)
+static WINAPI HRESULT tt_WldpQueryWindowsLockdownRestriction(WLDP_WINDOWS_LOCKDOWN_RESTRICTION *restriction)
 {
-    pthread_mutex_lock(&pdb_lock);
-    uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = pdb_next_id++;
-        if (id == 0) id = pdb_next_id++;
-        uintptr_t cand = (uintptr_t)(0x50440000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x51000000u | (id & 0x00FFFFFFu));
-        if (cand && pdb_handles.find(cand) == pdb_handles.end()) {
-            pdb_handles.emplace(cand, std::move(entry));
-            token = cand;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&pdb_lock);
-    return (PDB)token;
+    if (!restriction) return E_INVALIDARG;
+    if (!tt_mem_writable(restriction, sizeof(DWORD))) return E_POINTER;
+    pthread_mutex_lock(&wldp_lock);
+    DWORD v = g_wldp_restriction;
+    pthread_mutex_unlock(&wldp_lock);
+    store_u32(restriction, v);
+    return S_OK;
 }
 
-} /* anonymous namespace */
-
-static WINAPI BOOL tt_ApphelpCheckShellObject(const GUID *clsid, BOOL shim, ULONGLONG *flags)
+static WINAPI HRESULT tt_WldpSetWindowsLockdownRestriction(WLDP_WINDOWS_LOCKDOWN_RESTRICTION restriction)
 {
-    (void)shim;
-    if (!clsid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    GUID g = {};
-    if (!read_guid(clsid, &g)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (flags) {
-        if (!tt_mem_writable(flags, sizeof(ULONGLONG))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        store_u64(flags, 0);
-    }
-    return TRUE;
+    if (restriction >= WLDP_WINDOWS_LOCKDOWN_RESTRICTION_MAX) return E_INVALIDARG;
+    pthread_mutex_lock(&wldp_lock);
+    g_wldp_restriction = (DWORD)restriction;
+    pthread_mutex_unlock(&wldp_lock);
+    return S_OK;
 }
 
-static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
+static WINAPI HRESULT tt_WldpTraceLoggingWDACBlockDialogShown(void)
 {
-    std::u16string db_path;
-    if (path) {
-        if (!read_wstr(path, db_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-        if (db_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    } else if (flags & HID_DATABASE_FULLPATH_) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-
-    pthread_mutex_lock(&sdb_lock);
-    uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = sdb_next_id++;
-        if (id == 0) id = sdb_next_id++;
-        uintptr_t cand = (uintptr_t)(0x53440000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x54000000u | (id & 0x00FFFFFFu));
-        if (cand && sdb_handles.find(cand) == sdb_handles.end()) {
-            sdb_handles.emplace(cand, SdbEntry{ flags, std::move(db_path), {} });
-            token = cand;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&sdb_lock);
-    if (!token) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
-    TT_TRACE("apphelp: SdbInitDatabase(0x%x) -> %p\n", flags, (void *)token);
-    return (HSDB)token;
+    return S_OK;
 }
 
-static WINAPI void tt_SdbReleaseDatabase(HSDB hsdb)
+static WINAPI HRESULT tt_WldpAddDeveloperCertificateForDynamicCodeTrust(const BYTE *pbCert, DWORD cbCert)
 {
-    if (!hsdb) return;
-    pthread_mutex_lock(&sdb_lock);
-    sdb_handles.erase((uintptr_t)hsdb);
-    pthread_mutex_unlock(&sdb_lock);
-    TT_TRACE("apphelp: SdbReleaseDatabase(%p)\n", hsdb);
+    if (!pbCert || cbCert == 0) return E_INVALIDARG;
+    if (!tt_mem_readable(pbCert, cbCert)) return E_POINTER;
+    return S_OK;
 }
 
-static WINAPI BOOL tt_SdbGetMatchingExe(HSDB hsdb, LPCWSTR path, LPCWSTR module_name, LPCWSTR env,
-                                        DWORD flags, SDBQUERYRESULT_ *result)
+static WINAPI HRESULT tt_WldpCheckDeviceEncryptionNotStarted(BOOL *notStarted)
 {
-    (void)flags;
-    if (!path || !result) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (hsdb && !sdb_valid_handle(hsdb)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-
-    bool exe_empty = false;
-    if (!probe_wstr(path, &exe_empty)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_empty) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-
-    if (module_name && !probe_wstr(module_name)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (env && !tt_mem_readable(env, sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-    if (!tt_mem_writable(result, sizeof(SDBQUERYRESULT_))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-
-    memset(result, 0, sizeof(SDBQUERYRESULT_));
-    /* No matching shim entry in clean system database. */
-    return FALSE;
+    if (!notStarted) return E_INVALIDARG;
+    if (!tt_mem_writable(notStarted, sizeof(BOOL))) return E_POINTER;
+    store_u32(notStarted, TRUE);
+    return S_OK;
 }
 
-static WINAPI void tt_SdbReleaseMatchingExe(HSDB hsdb, TAGREF trExe)
+static WINAPI HRESULT tt_WldpCheckRetailConfiguration(BOOL *isRetail)
 {
-    if (!hsdb || !trExe) return;
-    pthread_mutex_lock(&sdb_lock);
-    auto it = sdb_handles.find((uintptr_t)hsdb);
-    if (it != sdb_handles.end()) it->second.active_matches.erase(trExe);
-    pthread_mutex_unlock(&sdb_lock);
-    TT_TRACE("apphelp: SdbReleaseMatchingExe(%p, 0x%x)\n", hsdb, trExe);
+    if (!isRetail) return E_INVALIDARG;
+    if (!tt_mem_writable(isRetail, sizeof(BOOL))) return E_POINTER;
+    store_u32(isRetail, TRUE);
+    return S_OK;
 }
 
-static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
+static WINAPI HRESULT tt_WldpCheckWcosDeviceEncryptionSecure(BOOL *isSecure)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::u16string raw_path;
-    if (!read_wstr(path, raw_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    if (raw_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::u16string open_path = normalize_sdb_path(raw_path, type);
-    if (open_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-
-    typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
-    typedef BOOL (WINAPI *read_file_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_read = (read_file_t)tt_builtin_lookup("kernel32", "ReadFile");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_size || !fn_read || !fn_close) {
-        tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-        return nullptr;
-    }
-
-    HANDLE hf = fn_create((const WCHAR *)open_path.c_str(), 0x80000000u /* GENERIC_READ */,
-                          3 /* FILE_SHARE_READ | FILE_SHARE_WRITE */, nullptr,
-                          3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (!hf || hf == INVALID_HANDLE_VALUE) return nullptr;
-
-    int64_t fsz = 0;
-    if (!fn_size(hf, &fsz) || fsz < (int64_t)SDB_HEADER_SIZE_ || (uint64_t)fsz > MAX_SDB_FILE_BYTES_) {
-        fn_close(hf);
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return nullptr;
-    }
-
-    std::vector<BYTE> data((size_t)fsz);
-    size_t got_total = 0;
-    while (got_total < data.size()) {
-        DWORD chunk = (DWORD)std::min<size_t>(data.size() - got_total, 65536u);
-        DWORD got = 0;
-        if (!fn_read(hf, data.data() + got_total, chunk, &got, nullptr)) {
-            fn_close(hf);
-            tt_set_last_error(ERROR_INVALID_DATA);
-            return nullptr;
-        }
-        if (got == 0) break;
-        got_total += got;
-    }
-    fn_close(hf);
-    if (got_total < SDB_HEADER_SIZE_) {
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return nullptr;
-    }
-    data.resize(got_total);
-
-    DWORD magic = 0;
-    memcpy(&magic, data.data() + 8, sizeof(DWORD));
-    if (magic != SDB_MAGIC_) {
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return nullptr;
-    }
-
-    PDB pdb = pdb_register(PdbEntry{ std::move(open_path), std::move(data), false });
-    if (!pdb) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
-    TT_TRACE("apphelp: SdbOpenDatabase -> %p\n", pdb);
-    return pdb;
+    if (!isSecure) return E_INVALIDARG;
+    if (!tt_mem_writable(isSecure, sizeof(BOOL))) return E_POINTER;
+    store_u32(isSecure, FALSE);
+    return S_OK;
 }
 
-static WINAPI PDB tt_SdbCreateDatabase(LPCWSTR path, DWORD type)
+static WINAPI HRESULT tt_WldpDisableDeveloperMode(void)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::u16string raw_path;
-    if (!read_wstr(path, raw_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    if (raw_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::u16string open_path = normalize_sdb_path(raw_path, type);
-    if (open_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-
-    typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *write_file_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_write = (write_file_t)tt_builtin_lookup("kernel32", "WriteFile");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_write || !fn_close) {
-        tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-        return nullptr;
-    }
-
-    HANDLE hf = fn_create((const WCHAR *)open_path.c_str(), 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */,
-                          1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */,
-                          0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (!hf || hf == INVALID_HANDLE_VALUE) return nullptr;
-
-    DWORD hdr[3] = { 2u, 1u, SDB_MAGIC_ };
-    DWORD written = 0;
-    BOOL wok = fn_write(hf, hdr, sizeof(hdr), &written, nullptr);
-    DWORD werr = wok ? 0 : tt_get_last_error();
-    fn_close(hf);
-    if (!wok || written != sizeof(hdr)) {
-        tt_set_last_error(werr ? werr : 29 /* ERROR_WRITE_FAULT */);
-        return nullptr;
-    }
-
-    std::vector<BYTE> data(sizeof(hdr));
-    memcpy(data.data(), hdr, sizeof(hdr));
-    PDB pdb = pdb_register(PdbEntry{ std::move(open_path), std::move(data), true });
-    if (!pdb) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
-    TT_TRACE("apphelp: SdbCreateDatabase -> %p\n", pdb);
-    return pdb;
+    pthread_mutex_lock(&wldp_lock);
+    g_wldp_dev_mode = FALSE;
+    pthread_mutex_unlock(&wldp_lock);
+    return S_OK;
 }
 
-static WINAPI void tt_SdbCloseDatabase(PDB pdb)
+static WINAPI HRESULT tt_WldpEnableDeveloperMode(void)
 {
-    if (!pdb) return;
-    pthread_mutex_lock(&pdb_lock);
-    pdb_handles.erase((uintptr_t)pdb);
-    pthread_mutex_unlock(&pdb_lock);
-    TT_TRACE("apphelp: SdbCloseDatabase(%p)\n", pdb);
+    pthread_mutex_lock(&wldp_lock);
+    g_wldp_dev_mode = TRUE;
+    pthread_mutex_unlock(&wldp_lock);
+    return S_OK;
 }
 
-static WINAPI TAGID tt_SdbGetFirstChild(PDB pdb, TAGID parent)
+static WINAPI HRESULT tt_WldpIsAllowedEntryPoint(const GUID *hostId, const WCHAR *entryPoint, BOOL *isAllowed)
 {
-    if (!pdb) return 0;
-    pthread_mutex_lock(&pdb_lock);
-    auto it = pdb_handles.find((uintptr_t)pdb);
-    if (it == pdb_handles.end()) {
-        pthread_mutex_unlock(&pdb_lock);
-        return 0;
-    }
-    const std::vector<BYTE> &d = it->second.data;
-    TAGID result = 0;
-    if (d.size() >= SDB_HEADER_SIZE_) {
-        size_t child_off = 0, child_limit = 0;
-        bool valid_parent = false;
-        if (parent == 0 /* TAGID_ROOT */) {
-            child_off = SDB_HEADER_SIZE_;
-            child_limit = d.size();
-            valid_parent = true;
-        } else if ((size_t)parent >= SDB_HEADER_SIZE_ && (size_t)parent < d.size()) {
-            WORD ptag = 0;
-            size_t phdr = 0, pdlen = 0;
-            if (sdb_parse_tag_header(d, (size_t)parent, d.size(), &ptag, &phdr, &pdlen) &&
-                (ptag & 0xF000u) == 0x7000u /* TAG_TYPE_LIST */ && pdlen > 0) {
-                child_off = (size_t)parent + phdr;
-                child_limit = child_off + pdlen;
-                valid_parent = true;
-            }
-        }
-        if (valid_parent && sdb_parse_tag_header(d, child_off, child_limit, nullptr, nullptr, nullptr) &&
-            child_off <= 0xFFFFFFFFu) {
-            result = (TAGID)child_off;
-        }
-    }
-    pthread_mutex_unlock(&pdb_lock);
-    return result;
+    if (!entryPoint || !isAllowed) return E_INVALIDARG;
+    GUID g{};
+    if (hostId && !read_guid(hostId, &g)) return E_POINTER;
+    if (!probe_wstr(entryPoint)) return E_POINTER;
+    if (!tt_mem_writable(isAllowed, sizeof(BOOL))) return E_POINTER;
+    store_u32(isAllowed, TRUE);
+    return S_OK;
 }
 
-static WINAPI BOOL tt_SdbGetPermLayerKeys(LPCWSTR path, LPWSTR layers, DWORD *size, DWORD flags)
+static WINAPI HRESULT tt_WldpIsDebugAllowed(const GUID *hostId, BOOL *isAllowed)
 {
-    if (!path || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(size, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    std::u16string exe_path;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags == 0 || (flags & ~(GPLK_USER_ | GPLK_MACHINE_))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    if (!isAllowed) return E_INVALIDARG;
+    GUID g{};
+    if (hostId && !read_guid(hostId, &g)) return E_POINTER;
+    if (!tt_mem_writable(isAllowed, sizeof(BOOL))) return E_POINTER;
+    store_u32(isAllowed, TRUE);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WldpQueryDeviceSecurityInformation(WLDP_DEVICE_SECURITY_INFORMATION *info, DWORD size, DWORD *returnLength)
+{
+    if (returnLength) {
+        if (!tt_mem_writable(returnLength, sizeof(DWORD))) return E_POINTER;
+        store_u32(returnLength, (DWORD)sizeof(WLDP_DEVICE_SECURITY_INFORMATION));
     }
+    if (!info) return returnLength ? HRESULT_INSUFFICIENT_BUFFER_ : E_INVALIDARG;
+    if (size < sizeof(WLDP_DEVICE_SECURITY_INFORMATION)) return HRESULT_INSUFFICIENT_BUFFER_;
+    if (!tt_mem_writable(info, sizeof(WLDP_DEVICE_SECURITY_INFORMATION))) return E_POINTER;
+    WLDP_DEVICE_SECURITY_INFORMATION out{};
+    memcpy(info, &out, sizeof(out));
+    return S_OK;
+}
 
-    std::vector<std::u16string> tokens;
-    pthread_mutex_lock(&perm_layer_lock);
-    if (flags & GPLK_MACHINE_)
-        read_perm_layers_hive((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, exe_path, tokens);
-    if (flags & GPLK_USER_)
-        read_perm_layers_hive((HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, exe_path, tokens);
-    pthread_mutex_unlock(&perm_layer_lock);
-
-    if (tokens.empty()) {
-        store_u32(size, 0);
-        tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
-        return FALSE;
+static WINAPI HRESULT tt_WldpQuerySecurityPolicy(const WLDP_UNICODE_STRING_ *provider,
+                                                 const WLDP_UNICODE_STRING_ *key,
+                                                 const WLDP_UNICODE_STRING_ *valueName,
+                                                 DWORD *valueType,
+                                                 void *value,
+                                                 DWORD *valueSize)
+{
+    if (!provider || !key || !valueName || !valueType || !valueSize) return E_INVALIDARG;
+    std::u16string s_prov, s_key, s_val;
+    if (!wldp_read_unicode_string(provider, s_prov) ||
+        !wldp_read_unicode_string(key, s_key) ||
+        !wldp_read_unicode_string(valueName, s_val)) {
+        return E_POINTER;
     }
-
-    std::u16string joined = join_layer_tokens(tokens);
-    DWORD need = (DWORD)((joined.size() + 1) * sizeof(WCHAR));
+    if (s_prov.empty() || s_key.empty() || s_val.empty()) return E_INVALIDARG;
+    if (!tt_mem_writable(valueType, sizeof(DWORD)) || !tt_mem_writable(valueSize, sizeof(DWORD)))
+        return E_POINTER;
     DWORD cap = 0;
-    memcpy(&cap, size, sizeof(DWORD));
-    if (!layers || cap < need) {
-        store_u32(size, need);
-        tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
-        return FALSE;
-    }
-    if (!tt_mem_writable(layers, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    store_u32(size, need);
-    memcpy(layers, joined.c_str(), need);
-    return TRUE;
+    memcpy(&cap, valueSize, sizeof(DWORD));
+    if (value && cap > 0 && !tt_mem_writable(value, cap)) return E_POINTER;
+    store_u32(valueType, 0);
+    store_u32(valueSize, 0);
+    return HRESULT_NOT_FOUND_;
 }
 
-static WINAPI BOOL tt_SdbSetPermLayerKeys(LPCWSTR path, LPCWSTR layers, BOOL machine)
+static WINAPI HRESULT tt_WldpCanExecuteBuffer(const GUID *host, DWORD options, const BYTE *buffer, ULONG bufferSize,
+                                              const WCHAR *auditInfo, WLDP_EXECUTION_POLICY *result)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string exe_path;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-
-    std::vector<std::u16string> tokens;
-    if (layers) {
-        std::u16string raw_layers;
-        if (!read_wstr(layers, raw_layers)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        split_layer_tokens(raw_layers, tokens);
-    }
-
-    pthread_mutex_lock(&perm_layer_lock);
-    bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
-    pthread_mutex_unlock(&perm_layer_lock);
-    return ok ? TRUE : FALSE;
+    (void)options;
+    if (!host || !result) return E_INVALIDARG;
+    if (bufferSize > 0 && !buffer) return E_INVALIDARG;
+    GUID g{};
+    if (!read_guid(host, &g)) return E_POINTER;
+    if (bufferSize > 0 && !tt_mem_readable(buffer, bufferSize)) return E_POINTER;
+    if (auditInfo && !probe_wstr(auditInfo)) return E_POINTER;
+    if (!tt_mem_writable(result, sizeof(DWORD))) return E_POINTER;
+    store_u32(result, WLDP_EXECUTION_POLICY_ALLOWED);
+    return S_OK;
 }
 
-static WINAPI BOOL tt_SetPermLayerState(LPCWSTR path, LPCWSTR layer, DWORD flags, BOOL machine, BOOL set)
+static WINAPI HRESULT tt_WldpCanExecuteFile(const GUID *host, DWORD options, HANDLE fileHandle,
+                                            const WCHAR *auditInfo, WLDP_EXECUTION_POLICY *result)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags & ~PERM_LAYER_VALID_FLAGS_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string exe_path, tok;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (layer) {
-        if (!read_wstr(layer, tok)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        for (char16_t c : tok) {
-            if (is_wspace(c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        }
-    }
-    if (tok.empty() && flags == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-
-    static const struct { DWORD bit; char16_t ch; } signifiers[] = {
-        { 0x1u, u'!' }, { 0x2u, u'#' }, { 0x4u, u'~' },
-    };
-
-    HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ : (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */;
-    pthread_mutex_lock(&perm_layer_lock);
-    std::vector<std::u16string> tokens;
-    read_perm_layers_hive(root, exe_path, tokens);
-
-    auto toggle_token = [&](const std::u16string &t, bool front) {
-        if (set) {
-            for (const auto &e : tokens) {
-                if (u16_ascii_ieq(e, t)) return;
-            }
-            if (front) tokens.insert(tokens.begin(), t);
-            else tokens.push_back(t);
-        } else {
-            std::vector<std::u16string> kept;
-            kept.reserve(tokens.size());
-            for (auto &e : tokens) {
-                if (!u16_ascii_ieq(e, t)) kept.push_back(std::move(e));
-            }
-            tokens = std::move(kept);
-        }
-    };
-
-    for (const auto &sg : signifiers) {
-        if (flags & sg.bit) toggle_token(std::u16string(1, sg.ch), true);
-    }
-    if (!tok.empty()) toggle_token(tok, false);
-
-    bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
-    pthread_mutex_unlock(&perm_layer_lock);
-    return ok ? TRUE : FALSE;
+    (void)options;
+    if (!host || !result || !fileHandle || fileHandle == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    GUID g{};
+    if (!read_guid(host, &g)) return E_POINTER;
+    if (!is_valid_file_handle(fileHandle)) return HRESULT_INVALID_HANDLE_;
+    if (auditInfo && !probe_wstr(auditInfo)) return E_POINTER;
+    if (!tt_mem_writable(result, sizeof(DWORD))) return E_POINTER;
+    store_u32(result, WLDP_EXECUTION_POLICY_ALLOWED);
+    return S_OK;
 }
 
-static WINAPI BOOL tt_ShimFlushCache(HWND hwnd, HINSTANCE hinst, LPCSTR cmdline, int show)
+static WINAPI HRESULT tt_WldpCanExecuteStream(const GUID *host, DWORD options, void *stream,
+                                              const WCHAR *auditInfo, WLDP_EXECUTION_POLICY *result)
 {
-    (void)hwnd;
-    (void)hinst;
-    (void)cmdline;
-    (void)show;
-    pthread_mutex_lock(&sdb_lock);
-    for (auto &kv : sdb_handles) kv.second.active_matches.clear();
-    pthread_mutex_unlock(&sdb_lock);
-    TT_TRACE("apphelp: ShimFlushCache(%p, %p, %p, %d)\n", hwnd, hinst, cmdline, show);
-    return TRUE;
+    (void)options;
+    if (!host || !stream || !result) return E_INVALIDARG;
+    GUID g{};
+    if (!read_guid(host, &g)) return E_POINTER;
+    if (!tt_mem_readable(stream, sizeof(void *))) return E_POINTER;
+    if (auditInfo && !probe_wstr(auditInfo)) return E_POINTER;
+    if (!tt_mem_writable(result, sizeof(DWORD))) return E_POINTER;
+    store_u32(result, WLDP_EXECUTION_POLICY_ALLOWED);
+    return S_OK;
 }
 
-static WINAPI void tt_SdbGetAppPatchDir(HSDB hsdb, WCHAR *path, DWORD size)
+static WINAPI HRESULT tt_WldpGetApplicationSettingBoolean(const WCHAR *id, const WCHAR *setting, BOOL *result)
 {
-    if (hsdb && !sdb_valid_handle(hsdb)) return;
-    if (!path || !size) return;
-    static const char16_t dir[] = u"C:\\Windows\\AppPatch";
-    constexpr size_t len = sizeof(dir) / sizeof(dir[0]) - 1;
-    if ((size_t)size <= len) {
-        /* Per MSDN/ReactOS: buffer too small -> write empty string. */
-        if (!tt_mem_writable(path, sizeof(WCHAR))) return;
-        char16_t nul = 0;
-        memcpy(path, &nul, sizeof(WCHAR));
-        return;
+    if (!id || !setting || !result) return E_INVALIDARG;
+    bool e1 = false, e2 = false;
+    if (!probe_wstr(id, &e1) || !probe_wstr(setting, &e2)) return E_POINTER;
+    if (e1 || e2) return E_INVALIDARG;
+    if (!tt_mem_writable(result, sizeof(BOOL))) return E_POINTER;
+    store_u32(result, FALSE);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WldpGetApplicationSettingStringList(const WCHAR *id, const WCHAR *setting, SIZE_T dataCount,
+                                                             SIZE_T *requiredCount, WCHAR *result)
+{
+    if (!id || !setting || !requiredCount) return E_INVALIDARG;
+    bool e1 = false, e2 = false;
+    if (!probe_wstr(id, &e1) || !probe_wstr(setting, &e2)) return E_POINTER;
+    if (e1 || e2) return E_INVALIDARG;
+    if (!tt_mem_writable(requiredCount, sizeof(SIZE_T))) return E_POINTER;
+    if (dataCount > 0 && result) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)dataCount, sizeof(WCHAR), &bytes) || !tt_mem_writable(result, bytes))
+            return E_POINTER;
+        WCHAR nul = 0;
+        memcpy(result, &nul, sizeof(WCHAR));
     }
-    if (!tt_mem_writable(path, (len + 1) * sizeof(WCHAR))) return;
-    memcpy(path, dir, (len + 1) * sizeof(WCHAR));
+    SIZE_T zero = 0;
+    memcpy(requiredCount, &zero, sizeof(SIZE_T));
+    return S_OK;
 }
 
-static WINAPI BOOL tt_ApphelpCheckRunAppEx(HANDLE FileHandle, void *Unk1, void *Unk2, LPCWSTR ApplicationName,
-                                           void *Environment, USHORT ExeType, ULONG *Reason,
-                                           void **SdbQueryAppCompatData, ULONG *SdbQueryAppCompatDataSize,
-                                           void **SxsData, ULONG *SxsDataSize, ULONG *FusionFlags,
-                                           ULONG64 *SomeFlag1, ULONG *SomeFlag2)
+static WINAPI HRESULT tt_WldpGetApplicationSettingStringSet(const WCHAR *id, const WCHAR *setting, SIZE_T dataCount,
+                                                            SIZE_T *requiredCount, WCHAR *result)
 {
-    (void)Unk1; (void)Unk2; (void)Environment; (void)ExeType;
-    bool has_file = (FileHandle != nullptr && FileHandle != INVALID_HANDLE_VALUE);
-    if (has_file && !is_valid_file_handle(FileHandle)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    bool has_app = false;
-    if (ApplicationName) {
-        bool app_empty = false;
-        if (!probe_wstr(ApplicationName, &app_empty)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        has_app = !app_empty;
-    }
-    if (!has_file && !has_app) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-
-    if ((Reason && !tt_mem_writable(Reason, sizeof(ULONG))) ||
-        (SdbQueryAppCompatData && !tt_mem_writable(SdbQueryAppCompatData, sizeof(void *))) ||
-        (SdbQueryAppCompatDataSize && !tt_mem_writable(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
-        (SxsData && !tt_mem_writable(SxsData, sizeof(void *))) ||
-        (SxsDataSize && !tt_mem_writable(SxsDataSize, sizeof(ULONG))) ||
-        (FusionFlags && !tt_mem_writable(FusionFlags, sizeof(ULONG))) ||
-        (SomeFlag1 && !tt_mem_writable(SomeFlag1, sizeof(ULONG64))) ||
-        (SomeFlag2 && !tt_mem_writable(SomeFlag2, sizeof(ULONG)))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-
-    if (Reason)                    store_u32(Reason, 0);
-    if (SdbQueryAppCompatData)     store_ptr(SdbQueryAppCompatData, nullptr);
-    if (SdbQueryAppCompatDataSize) store_u32(SdbQueryAppCompatDataSize, 0);
-    if (SxsData)                   store_ptr(SxsData, nullptr);
-    if (SxsDataSize)               store_u32(SxsDataSize, 0);
-    if (FusionFlags)               store_u32(FusionFlags, 0);
-    if (SomeFlag1)                 store_u64(SomeFlag1, 0);
-    if (SomeFlag2)                 store_u32(SomeFlag2, 0);
-    return TRUE;
+    return tt_WldpGetApplicationSettingStringList(id, setting, dataCount, requiredCount, result);
 }
 
-static WINAPI BOOL tt_ApphelpCheckInstallShieldPackage(void *ptr, LPCWSTR path)
+static WINAPI HRESULT tt_WldpResetHvciAuditStatus(void)
 {
-    (void)ptr;
-    if (path && !probe_wstr(path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    return TRUE;
+    return S_OK;
 }
 
-static WINAPI BOOL tt_ApphelpCheckMsiPackage(void *ptr, LPCWSTR path)
-{
-    (void)ptr;
-    if (path && !probe_wstr(path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    return TRUE;
-}
+TT_EXPORTS("wldp", licensing_wldp,
+    TT_X(WldpAddDeveloperCertificateForDynamicCodeTrust),
+    TT_X(WldpCanExecuteBuffer),
+    TT_X(WldpCanExecuteFile),
+    TT_X(WldpCanExecuteStream),
+    TT_X(WldpCheckDeviceEncryptionNotStarted),
+    TT_X(WldpCheckRetailConfiguration),
+    TT_X(WldpCheckWcosDeviceEncryptionSecure),
+    TT_X(WldpDisableDeveloperMode),
+    TT_X(WldpEnableDeveloperMode),
+    TT_X(WldpGetApplicationSettingBoolean),
+    TT_X(WldpGetApplicationSettingStringList),
+    TT_X(WldpGetApplicationSettingStringSet),
+    TT_X(WldpGetLockdownPolicy),
+    TT_X(WldpIsAllowedEntryPoint),
+    TT_X(WldpIsAppApprovedByPolicy),
+    TT_X(WldpIsClassInApprovedList),
+    TT_X(WldpIsDebugAllowed),
+    TT_X(WldpIsDynamicCodePolicyEnabled),
+    TT_X(WldpIsProductionConfiguration),
+    TT_X(WldpIsProductionConfigurationInProc),
+    TT_X(WldpIsWcosProductionConfiguration),
+    TT_X(WldpQueryDeviceSecurityInformation),
+    TT_X(WldpQueryDynamicCodeTrust),
+    TT_X(WldpQueryPolicySettingEnabled),
+    TT_X(WldpQueryPolicySettingEnabled2),
+    TT_X(WldpQueryPolicySettingEnabledInternal),
+    TT_X(WldpQuerySecurityPolicy),
+    TT_X(WldpQueryWindowsLockdownMode),
+    TT_X(WldpQueryWindowsLockdownRestriction),
+    TT_X(WldpResetHvciAuditStatus),
+    TT_X(WldpResetProductionConfiguration),
+    TT_X(WldpResetWcosProductionConfiguration),
+    TT_X(WldpSetDynamicCodeTrust),
+    TT_X(WldpSetDynamicCodeTrust2),
+    TT_X(WldpSetWindowsLockdownRestriction),
+    TT_X(WldpTraceLoggingWDACBlockDialogShown))
 
-TT_EXPORTS("apphelp", licensing_apphelp,
-    TT_X(ApphelpCheckShellObject),
-    TT_X(SdbInitDatabase),
-    TT_X(SdbReleaseDatabase),
-    TT_X(SdbOpenDatabase),
-    TT_X(SdbCreateDatabase),
-    TT_X(SdbCloseDatabase),
-    TT_X(SdbGetFirstChild),
-    TT_X(SdbGetPermLayerKeys),
-    TT_X(SdbSetPermLayerKeys),
-    TT_X(SetPermLayerState),
-    TT_X(ShimFlushCache),
-    TT_X(SdbGetMatchingExe),
-    TT_X(SdbReleaseMatchingExe),
-    TT_X(SdbGetAppPatchDir),
-    TT_X(ApphelpCheckRunAppEx),
-    TT_X(ApphelpCheckInstallShieldPackage),
-    TT_X(ApphelpCheckMsiPackage))

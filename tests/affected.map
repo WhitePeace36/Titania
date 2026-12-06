@@ -188,6 +188,9 @@ src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|i
 src/diskdev.cpp         ^(fingerprint|files|ntdll)
 src/propsys.cpp         ^(propsys|mfplat)
 src/licensing.cpp       ^(licensing|export_parity)\b
+src/apphelp.cpp         ^(licensing|export_parity|builtin)\b
+src/dssenh.cpp          ^(dssenh|export_parity|builtin)\b
+tests/dssenh.c          ^dssenh\b
 src/opencl.cpp          ^(licensing|export_parity|builtin)\b
 src/fusion.cpp          ^fusion
 src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin)

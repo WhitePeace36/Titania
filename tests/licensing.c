@@ -791,6 +791,116 @@ static void test_wldp(void *bad)
     CHECK(pIsApproved(&WINDOWS_APP_ID_, (const WLDP_HOST_INFORMATION_ *)bad, &approved, 0) == E_POINTER);
     CHECK(pIsApproved(&WINDOWS_APP_ID_, &info, (BOOL *)bad, 0) == E_POINTER);
 
+    /* Topic 431: remaining wldp.spec + Win10/11 WLDP policy/execution APIs */
+    {
+        typedef struct { DWORD UnlockIdSize; BYTE *UnlockId; DWORD ManufacturerIDLength; WCHAR *ManufacturerID; } WLDP_DEVSEC_INFO_;
+        typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } WLDP_USTR_;
+        HRESULT (WINAPI *pIsProd)(BOOL *) = (void *)GetProcAddress(hwldp, "WldpIsProductionConfiguration");
+        HRESULT (WINAPI *pIsWcosProd)(BOOL *) = (void *)GetProcAddress(hwldp, "WldpIsWcosProductionConfiguration");
+        HRESULT (WINAPI *pIsProdInProc)(BOOL *) = (void *)GetProcAddress(hwldp, "WldpIsProductionConfigurationInProc");
+        HRESULT (WINAPI *pResetProd)(void) = (void *)GetProcAddress(hwldp, "WldpResetProductionConfiguration");
+        HRESULT (WINAPI *pResetWcos)(void) = (void *)GetProcAddress(hwldp, "WldpResetWcosProductionConfiguration");
+        HRESULT (WINAPI *pQueryPol)(DWORD, BOOL *) = (void *)GetProcAddress(hwldp, "WldpQueryPolicySettingEnabled");
+        HRESULT (WINAPI *pQueryPol2)(LPCWSTR, BOOL *) = (void *)GetProcAddress(hwldp, "WldpQueryPolicySettingEnabled2");
+        HRESULT (WINAPI *pQueryPolInt)(DWORD, BOOL *) = (void *)GetProcAddress(hwldp, "WldpQueryPolicySettingEnabledInternal");
+        HRESULT (WINAPI *pQueryRestr)(DWORD *) = (void *)GetProcAddress(hwldp, "WldpQueryWindowsLockdownRestriction");
+        HRESULT (WINAPI *pSetRestr)(DWORD) = (void *)GetProcAddress(hwldp, "WldpSetWindowsLockdownRestriction");
+        HRESULT (WINAPI *pQueryDevSec)(WLDP_DEVSEC_INFO_ *, DWORD, DWORD *) = (void *)GetProcAddress(hwldp, "WldpQueryDeviceSecurityInformation");
+        HRESULT (WINAPI *pQuerySecPol)(const WLDP_USTR_ *, const WLDP_USTR_ *, const WLDP_USTR_ *, DWORD *, void *, DWORD *) = (void *)GetProcAddress(hwldp, "WldpQuerySecurityPolicy");
+        HRESULT (WINAPI *pCanExecBuf)(const GUID *, DWORD, const BYTE *, ULONG, LPCWSTR, DWORD *) = (void *)GetProcAddress(hwldp, "WldpCanExecuteBuffer");
+        HRESULT (WINAPI *pCanExecFile)(const GUID *, DWORD, HANDLE, LPCWSTR, DWORD *) = (void *)GetProcAddress(hwldp, "WldpCanExecuteFile");
+        HRESULT (WINAPI *pCanExecStream)(const GUID *, DWORD, void *, LPCWSTR, DWORD *) = (void *)GetProcAddress(hwldp, "WldpCanExecuteStream");
+        HRESULT (WINAPI *pAppBool)(LPCWSTR, LPCWSTR, BOOL *) = (void *)GetProcAddress(hwldp, "WldpGetApplicationSettingBoolean");
+        HRESULT (WINAPI *pAppList)(LPCWSTR, LPCWSTR, SIZE_T, SIZE_T *, WCHAR *) = (void *)GetProcAddress(hwldp, "WldpGetApplicationSettingStringList");
+        HRESULT (WINAPI *pAppSet)(LPCWSTR, LPCWSTR, SIZE_T, SIZE_T *, WCHAR *) = (void *)GetProcAddress(hwldp, "WldpGetApplicationSettingStringSet");
+        HRESULT (WINAPI *pIsAppApp)(LPCWSTR, ULONGLONG) = (void *)GetProcAddress(hwldp, "WldpIsAppApprovedByPolicy");
+        HRESULT (WINAPI *pIsEntry)(const GUID *, LPCWSTR, BOOL *) = (void *)GetProcAddress(hwldp, "WldpIsAllowedEntryPoint");
+        HRESULT (WINAPI *pIsDbg)(const GUID *, BOOL *) = (void *)GetProcAddress(hwldp, "WldpIsDebugAllowed");
+        HRESULT (WINAPI *pEnDev)(void) = (void *)GetProcAddress(hwldp, "WldpEnableDeveloperMode");
+        HRESULT (WINAPI *pDisDev)(void) = (void *)GetProcAddress(hwldp, "WldpDisableDeveloperMode");
+        HRESULT (WINAPI *pAddCert)(const BYTE *, DWORD) = (void *)GetProcAddress(hwldp, "WldpAddDeveloperCertificateForDynamicCodeTrust");
+        HRESULT (WINAPI *pSetTrust2)(HANDLE, const BYTE *, DWORD) = (void *)GetProcAddress(hwldp, "WldpSetDynamicCodeTrust2");
+        HRESULT (WINAPI *pResetHvci)(void) = (void *)GetProcAddress(hwldp, "WldpResetHvciAuditStatus");
+        HRESULT (WINAPI *pCheckRetail)(BOOL *) = (void *)GetProcAddress(hwldp, "WldpCheckRetailConfiguration");
+        HRESULT (WINAPI *pCheckEnc)(BOOL *) = (void *)GetProcAddress(hwldp, "WldpCheckDeviceEncryptionNotStarted");
+        HRESULT (WINAPI *pCheckWcosEnc)(BOOL *) = (void *)GetProcAddress(hwldp, "WldpCheckWcosDeviceEncryptionSecure");
+        HRESULT (WINAPI *pTrace)(void) = (void *)GetProcAddress(hwldp, "WldpTraceLoggingWDACBlockDialogShown");
+
+        CHECK(pIsProd && pIsWcosProd && pIsProdInProc && pResetProd && pResetWcos &&
+              pQueryPol && pQueryPol2 && pQueryPolInt && pQueryRestr && pSetRestr &&
+              pQueryDevSec && pQuerySecPol && pCanExecBuf && pCanExecFile && pCanExecStream &&
+              pAppBool && pAppList && pAppSet && pIsAppApp && pIsEntry && pIsDbg &&
+              pEnDev && pDisDev && pAddCert && pSetTrust2 && pResetHvci &&
+              pCheckRetail && pCheckEnc && pCheckWcosEnc && pTrace);
+        if (pIsProd && pQueryRestr && pSetRestr && pQueryDevSec && pQuerySecPol && pCanExecBuf && pAppBool && pAppList) {
+            BOOL b = FALSE;
+            CHECK(pIsProd(&b) == S_OK && b == TRUE);
+            CHECK(pIsProd((BOOL *)bad) == E_POINTER);
+            b = FALSE; CHECK(pIsWcosProd(&b) == S_OK && b == TRUE);
+            b = FALSE; CHECK(pIsProdInProc(&b) == S_OK && b == TRUE);
+            CHECK(pResetProd() == S_OK && pResetWcos() == S_OK && pResetHvci() == S_OK && pTrace() == S_OK);
+            CHECK(pEnDev() == S_OK && pDisDev() == S_OK);
+
+            b = TRUE; CHECK(pQueryPol(1000, &b) == S_OK && b == FALSE);
+            b = TRUE; CHECK(pQueryPol2(L"AVPerfMode", &b) == S_OK && b == FALSE);
+            CHECK(pQueryPol2(L"", &b) == E_INVALIDARG);
+            CHECK(pQueryPol2((LPCWSTR)bad, &b) == E_POINTER);
+            b = TRUE; CHECK(pQueryPolInt(1000, &b) == S_OK && b == FALSE);
+
+            DWORD restr = 99;
+            CHECK(pQueryRestr(&restr) == S_OK && restr == 0);
+            CHECK(pSetRestr(1) == S_OK);
+            CHECK(pQueryRestr(&restr) == S_OK && restr == 1);
+            CHECK(pSetRestr(99) == E_INVALIDARG);
+            CHECK(pSetRestr(0) == S_OK);
+
+            WLDP_DEVSEC_INFO_ dsi;
+            memset(&dsi, 0xCC, sizeof(dsi));
+            DWORD ret_len = 0;
+            CHECK(pQueryDevSec(NULL, 0, &ret_len) == (HRESULT)0x8007007A && ret_len == sizeof(dsi));
+            CHECK(pQueryDevSec(&dsi, sizeof(dsi), &ret_len) == S_OK &&
+                  dsi.UnlockIdSize == 0 && dsi.UnlockId == NULL &&
+                  dsi.ManufacturerIDLength == 0 && dsi.ManufacturerID == NULL);
+
+            WCHAR pstr[] = L"Provider", kstr[] = L"Key", vstr[] = L"Val";
+            WLDP_USTR_ up = { sizeof(pstr) - 2, sizeof(pstr), pstr };
+            WLDP_USTR_ uk = { sizeof(kstr) - 2, sizeof(kstr), kstr };
+            WLDP_USTR_ uv = { sizeof(vstr) - 2, sizeof(vstr), vstr };
+            DWORD vt = 9, vsz = 0;
+            CHECK(pQuerySecPol(&up, &uk, &uv, &vt, NULL, &vsz) == (HRESULT)0x80070490);
+            CHECK(pQuerySecPol(NULL, &uk, &uv, &vt, NULL, &vsz) == E_INVALIDARG);
+
+            DWORD exec_pol = 0;
+            BYTE script[] = "Write-Host ok";
+            CHECK(pCanExecBuf(&WINDOWS_APP_ID_, 0, script, sizeof(script), L"test.ps1", &exec_pol) == S_OK && exec_pol == 1);
+            CHECK(pCanExecBuf(&WINDOWS_APP_ID_, 0, (const BYTE *)bad, 16, NULL, &exec_pol) == E_POINTER);
+            void *dummy_stream = (void *)&exec_pol;
+            exec_pol = 0;
+            CHECK(pCanExecStream(&WINDOWS_APP_ID_, 0, dummy_stream, NULL, &exec_pol) == S_OK && exec_pol == 1);
+
+            b = TRUE; CHECK(pAppBool(L"App1", L"Setting1", &b) == S_OK && b == FALSE);
+            SIZE_T req = 99;
+            WCHAR list_buf[16] = { L'X', 0 };
+            CHECK(pAppList(L"App1", L"List1", 16, &req, list_buf) == S_OK && req == 0 && list_buf[0] == 0);
+            req = 99;
+            CHECK(pAppSet(L"App1", L"Set1", 16, &req, list_buf) == S_OK && req == 0);
+
+            CHECK(pIsAppApp(L"Microsoft.App_8wekyb3d8bbwe", 0x0001000200030004ULL) == S_OK);
+            CHECK(pIsAppApp(NULL, 1) == E_INVALIDARG);
+            CHECK(pIsAppApp((LPCWSTR)bad, 1) == E_POINTER);
+            b = FALSE; CHECK(pIsEntry(&WINDOWS_APP_ID_, L"Main", &b) == S_OK && b == TRUE);
+            b = FALSE; CHECK(pIsDbg(&WINDOWS_APP_ID_, &b) == S_OK && b == TRUE);
+            b = FALSE; CHECK(pCheckRetail(&b) == S_OK && b == TRUE);
+            b = FALSE; CHECK(pCheckEnc(&b) == S_OK && b == TRUE);
+            b = TRUE;  CHECK(pCheckWcosEnc(&b) == S_OK && b == FALSE);
+            BYTE cert[8] = { 0x30, 0x06, 1, 2, 3, 4, 5, 6 };
+            CHECK(pAddCert(cert, sizeof(cert)) == S_OK);
+            CHECK(pAddCert((const BYTE *)bad, 8) == E_POINTER);
+            CHECK(pSetTrust2(NULL, cert, sizeof(cert)) == E_INVALIDARG);
+            CHECK(pCanExecFile(&WINDOWS_APP_ID_, 0, INVALID_HANDLE_VALUE, NULL, &exec_pol) == E_INVALIDARG);
+        }
+    }
+
     FreeLibrary(hwldp);
 }
 
@@ -1282,6 +1392,220 @@ static void test_apphelp(void *bad)
             CHECK(pFlush(NULL, NULL, NULL, 0) == TRUE);
             pSdbRelMatch(NULL, 0);
             pSdbRelMatch(db1, 0x1234u);
+        }
+    }
+
+    /* Topic 431: Full SDB write/index/read/query/match/pack/attrs/GUID/SE round-trip */
+    {
+        typedef void *PDB_;
+        typedef DWORD TAGID_;
+        typedef WORD  TAG_;
+        typedef DWORD INDEXID_;
+        typedef struct {
+            TAGID_ tiIndex, tiCurrent, tiEndIndex;
+            BOOL bUnindexed;
+            DWORD dwIndexRec, dwFlags;
+            ULONGLONG ullKey;
+            union { LPCWSTR szName; DWORD dwName; GUID *pguidName; } u;
+        } FIND_INFO_T;
+        typedef struct {
+            TAG_ tAttrID;
+            DWORD dwFlags;
+            union { ULONGLONG ullAttr; DWORD dwAttr; LPWSTR lpAttr; } u;
+        } ATTRINFO_T;
+
+        PDB_ (WINAPI *pCreateDb)(LPCWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbCreateDatabase");
+        PDB_ (WINAPI *pOpenDb)(LPCWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbOpenDatabase");
+        void (WINAPI *pCloseDb)(PDB_) = (void *)GetProcAddress(happ, "SdbCloseDatabase");
+        void (WINAPI *pCloseWrite)(PDB_) = (void *)GetProcAddress(happ, "SdbCloseDatabaseWrite");
+        BOOL (WINAPI *pDeclIdx)(PDB_, TAG_, TAG_, DWORD, BOOL, INDEXID_ *) = (void *)GetProcAddress(happ, "SdbDeclareIndex");
+        BOOL (WINAPI *pStartIdx)(PDB_, INDEXID_) = (void *)GetProcAddress(happ, "SdbStartIndexing");
+        BOOL (WINAPI *pStopIdx)(PDB_, INDEXID_) = (void *)GetProcAddress(happ, "SdbStopIndexing");
+        BOOL (WINAPI *pCommitIdx)(PDB_) = (void *)GetProcAddress(happ, "SdbCommitIndexes");
+        TAGID_ (WINAPI *pBeginList)(PDB_, TAG_) = (void *)GetProcAddress(happ, "SdbBeginWriteListTag");
+        BOOL (WINAPI *pEndList)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbEndWriteListTag");
+        BOOL (WINAPI *pWrNull)(PDB_, TAG_) = (void *)GetProcAddress(happ, "SdbWriteNULLTag");
+        BOOL (WINAPI *pWrByte)(PDB_, TAG_, BYTE) = (void *)GetProcAddress(happ, "SdbWriteBYTETag");
+        BOOL (WINAPI *pWrWord)(PDB_, TAG_, WORD) = (void *)GetProcAddress(happ, "SdbWriteWORDTag");
+        BOOL (WINAPI *pWrDword)(PDB_, TAG_, DWORD) = (void *)GetProcAddress(happ, "SdbWriteDWORDTag");
+        BOOL (WINAPI *pWrQword)(PDB_, TAG_, ULONGLONG) = (void *)GetProcAddress(happ, "SdbWriteQWORDTag");
+        BOOL (WINAPI *pWrStr)(PDB_, TAG_, LPCWSTR) = (void *)GetProcAddress(happ, "SdbWriteStringTag");
+        BOOL (WINAPI *pWrBin)(PDB_, TAG_, const BYTE *, DWORD) = (void *)GetProcAddress(happ, "SdbWriteBinaryTag");
+        TAGID_ (WINAPI *pFirstChild)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetFirstChild");
+        TAGID_ (WINAPI *pNextChild)(PDB_, TAGID_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetNextChild");
+        TAGID_ (WINAPI *pFindFirst)(PDB_, TAGID_, TAG_) = (void *)GetProcAddress(happ, "SdbFindFirstTag");
+        TAGID_ (WINAPI *pFindNext)(PDB_, TAGID_, TAGID_) = (void *)GetProcAddress(happ, "SdbFindNextTag");
+        TAGID_ (WINAPI *pFindNamed)(PDB_, TAGID_, TAG_, TAG_, LPCWSTR) = (void *)GetProcAddress(happ, "SdbFindFirstNamedTag");
+        TAG_   (WINAPI *pGetTag)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetTagFromTagID");
+        DWORD  (WINAPI *pGetSize)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetTagDataSize");
+        BYTE   (WINAPI *pRdByte)(PDB_, TAGID_, BYTE) = (void *)GetProcAddress(happ, "SdbReadBYTETag");
+        WORD   (WINAPI *pRdWord)(PDB_, TAGID_, WORD) = (void *)GetProcAddress(happ, "SdbReadWORDTag");
+        DWORD  (WINAPI *pRdDword)(PDB_, TAGID_, DWORD) = (void *)GetProcAddress(happ, "SdbReadDWORDTag");
+        ULONGLONG (WINAPI *pRdQword)(PDB_, TAGID_, ULONGLONG) = (void *)GetProcAddress(happ, "SdbReadQWORDTag");
+        BOOL   (WINAPI *pRdStr)(PDB_, TAGID_, LPWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbReadStringTag");
+        LPWSTR (WINAPI *pGetStrPtr)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetStringTagPtr");
+        BOOL   (WINAPI *pRdBin)(PDB_, TAGID_, BYTE *, DWORD) = (void *)GetProcAddress(happ, "SdbReadBinaryTag");
+        void * (WINAPI *pGetBinPtr)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetBinaryTagData");
+        TAGID_ (WINAPI *pFindStrIdx)(PDB_, TAG_, TAG_, LPCWSTR, FIND_INFO_T *) = (void *)GetProcAddress(happ, "SdbFindFirstStringIndexedTag");
+        TAGID_ (WINAPI *pFindNextStrIdx)(PDB_, FIND_INFO_T *) = (void *)GetProcAddress(happ, "SdbFindNextStringIndexedTag");
+        ULONGLONG (WINAPI *pMakeKey)(LPCWSTR) = (void *)GetProcAddress(happ, "SdbMakeIndexKeyFromString");
+        LPCWSTR (WINAPI *pTagToStr)(TAG_) = (void *)GetProcAddress(happ, "SdbTagToString");
+        BOOL (WINAPI *pGuidToStr)(const GUID *, LPWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbGUIDToString");
+        BOOL (WINAPI *pGuidFromStr)(LPCWSTR, GUID *) = (void *)GetProcAddress(happ, "SdbGUIDFromString");
+        BOOL (WINAPI *pIsNullGuid)(const GUID *) = (void *)GetProcAddress(happ, "SdbIsNullGUID");
+        BOOL (WINAPI *pTagRefToId)(HSDB_, TAGREF_, PDB_ *, TAGID_ *) = (void *)GetProcAddress(happ, "SdbTagRefToTagID");
+        BOOL (WINAPI *pTagIdToRef)(HSDB_, PDB_, TAGID_, TAGREF_ *) = (void *)GetProcAddress(happ, "SdbTagIDToTagRef");
+        BOOL (WINAPI *pIsMain)(TAGREF_) = (void *)GetProcAddress(happ, "SdbIsTagrefFromMainDB");
+        DWORD (WINAPI *pQueryData)(HSDB_, TAGREF_, LPCWSTR, DWORD *, void *, DWORD *) = (void *)GetProcAddress(happ, "SdbQueryData");
+        BOOL (WINAPI *pPack)(HSDB_, SDBQUERYRESULT_ *, void **, DWORD *) = (void *)GetProcAddress(happ, "SdbPackAppCompatData");
+        BOOL (WINAPI *pUnpack)(HSDB_, LPCWSTR, void *, SDBQUERYRESULT_ *) = (void *)GetProcAddress(happ, "SdbUnpackAppCompatData");
+        DWORD (WINAPI *pPackSz)(void *) = (void *)GetProcAddress(happ, "SdbGetAppCompatDataSize");
+        BOOL (WINAPI *pGetAttrs)(LPCWSTR, ATTRINFO_T **, DWORD *) = (void *)GetProcAddress(happ, "SdbGetFileAttributes");
+        BOOL (WINAPI *pFreeAttrs)(ATTRINFO_T *) = (void *)GetProcAddress(happ, "SdbFreeFileAttributes");
+        BOOL (WINAPI *pFmtAttr)(const ATTRINFO_T *, LPWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbFormatAttribute");
+        DWORD (WINAPI *pMaxShim)(void) = (void *)GetProcAddress(happ, "SE_GetMaxShimCount");
+        DWORD (WINAPI *pShimCnt)(void) = (void *)GetProcAddress(happ, "SE_GetShimCount");
+
+        CHECK(pCreateDb && pOpenDb && pCloseDb && pCloseWrite && pDeclIdx && pStartIdx && pStopIdx &&
+              pCommitIdx && pBeginList && pEndList && pWrNull && pWrByte && pWrWord && pWrDword &&
+              pWrQword && pWrStr && pWrBin && pFirstChild && pNextChild && pFindFirst && pFindNext &&
+              pFindNamed && pGetTag && pGetSize && pRdByte && pRdWord && pRdDword && pRdQword &&
+              pRdStr && pGetStrPtr && pRdBin && pGetBinPtr && pFindStrIdx && pFindNextStrIdx &&
+              pMakeKey && pTagToStr && pGuidToStr && pGuidFromStr && pIsNullGuid && pTagRefToId &&
+              pTagIdToRef && pIsMain && pQueryData && pPack && pUnpack && pPackSz && pGetAttrs &&
+              pFreeAttrs && pFmtAttr && pMaxShim && pShimCnt);
+
+        if (pCreateDb && pCloseWrite && pOpenDb && pCloseDb && pDeclIdx && pStartIdx && pBeginList && pEndList) {
+            WCHAR tmp_dir[MAX_PATH], sdb_file[MAX_PATH];
+            CHECK(GetTempPathW(MAX_PATH, tmp_dir) > 0 && GetTempFileNameW(tmp_dir, L"sdb", 0, sdb_file) != 0);
+
+            PDB_ wdb = pCreateDb(sdb_file, 0 /* DOS_PATH */);
+            CHECK(wdb != NULL);
+            if (wdb) {
+                INDEXID_ ix_exe = 0;
+                CHECK(pDeclIdx(wdb, 0x7007 /* TAG_EXE */, 0x6001 /* TAG_NAME */, 16, FALSE, &ix_exe) && ix_exe != 0);
+                CHECK(pStartIdx(wdb, ix_exe));
+
+                TAGID_ ti_db = pBeginList(wdb, 0x7001 /* TAG_DATABASE */);
+                CHECK(ti_db != 0);
+                CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"TitaniaTestDB"));
+                CHECK(pWrBin(wdb, 0x9007 /* TAG_DATABASE_ID */, (const BYTE *)&WINDOWS_APP_ID_, sizeof(GUID)));
+                CHECK(pWrQword(wdb, 0x5001 /* TAG_TIME */, 0x01D9000012345678ULL));
+
+                /* EXE #1 */
+                TAGID_ ti_exe1 = pBeginList(wdb, 0x7007 /* TAG_EXE */);
+                CHECK(ti_exe1 != 0);
+                CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"game_demo.exe"));
+                CHECK(pWrNull(wdb, 0x1002 /* TAG_GENERAL */));
+                CHECK(pWrByte(wdb, 0x2001, 0x5Au));
+                CHECK(pWrWord(wdb, 0x3001 /* TAG_MATCH_MODE */, 0x1234u));
+                CHECK(pWrDword(wdb, 0x4001 /* TAG_SIZE */, 0xCAFEBABEu));
+                TAGID_ ti_data = pBeginList(wdb, 0x700F /* TAG_DATA */);
+                CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"CompatParam"));
+                CHECK(pWrDword(wdb, 0x4021 /* TAG_DATA_VALUETYPE */, 4 /* REG_DWORD */));
+                CHECK(pWrDword(wdb, 0x4022 /* TAG_DATA_DWORD */, 0x1337u));
+                CHECK(pEndList(wdb, ti_data));
+                CHECK(pEndList(wdb, ti_exe1));
+
+                /* EXE #2 (same name for FindNextStringIndexedTag!) */
+                TAGID_ ti_exe2 = pBeginList(wdb, 0x7007 /* TAG_EXE */);
+                CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"GAME_DEMO.EXE"));
+                CHECK(pWrDword(wdb, 0x4001 /* TAG_SIZE */, 0x2222u));
+                CHECK(pEndList(wdb, ti_exe2));
+
+                CHECK(pEndList(wdb, ti_db));
+                CHECK(pStopIdx(wdb, ix_exe));
+                CHECK(pCommitIdx(wdb));
+                pCloseWrite(wdb);
+            }
+
+            /* Reopen and verify every tag, string table, and index! */
+            PDB_ rdb = pOpenDb(sdb_file, 0);
+            CHECK(rdb != NULL);
+            if (rdb) {
+                TAGID_ rdb_root = pFindFirst(rdb, 0, 0x7001 /* TAG_DATABASE */);
+                CHECK(rdb_root != 0 && pGetTag(rdb, rdb_root) == 0x7001);
+                TAGID_ rname = pFindFirst(rdb, rdb_root, 0x6001);
+                WCHAR sbuf[64] = { 0 };
+                CHECK(rname != 0 && pRdStr(rdb, rname, sbuf, 64) && wcscmp(sbuf, L"TitaniaTestDB") == 0);
+                LPWSTR sptr = pGetStrPtr(rdb, rname);
+                CHECK(sptr != NULL && wcscmp(sptr, L"TitaniaTestDB") == 0);
+                TAGID_ rtime = pFindFirst(rdb, rdb_root, 0x5001);
+                CHECK(rtime != 0 && pRdQword(rdb, rtime, 0) == 0x01D9000012345678ULL);
+                TAGID_ rguid = pFindFirst(rdb, rdb_root, 0x9007);
+                GUID got_g = { 0 };
+                CHECK(rguid != 0 && pGetSize(rdb, rguid) == sizeof(GUID) &&
+                      pRdBin(rdb, rguid, (BYTE *)&got_g, sizeof(GUID)) &&
+                      memcmp(&got_g, &WINDOWS_APP_ID_, sizeof(GUID)) == 0);
+                CHECK(pGetBinPtr(rdb, rguid) != NULL);
+
+                TAGID_ rexe = pFindNamed(rdb, rdb_root, 0x7007, 0x6001, L"GAME_DEMO.EXE");
+                CHECK(rexe != 0);
+                CHECK(pRdByte(rdb, pFindFirst(rdb, rexe, 0x2001), 0) == 0x5Au);
+                CHECK(pRdWord(rdb, pFindFirst(rdb, rexe, 0x3001), 0) == 0x1234u);
+                CHECK(pRdDword(rdb, pFindFirst(rdb, rexe, 0x4001), 0) == 0xCAFEBABEu);
+                CHECK(pFindNext(rdb, rdb_root, rexe) != 0);
+
+                /* Indexed lookup */
+                CHECK(pMakeKey(L"game_demo.exe") == pMakeKey(L"GAME_DEM"));
+                FIND_INFO_T fi;
+                memset(&fi, 0, sizeof(fi));
+                TAGID_ ix1 = pFindStrIdx(rdb, 0x7007, 0x6001, L"game_demo.exe", &fi);
+                CHECK(ix1 != 0 && fi.bUnindexed == FALSE);
+                TAGID_ ix2 = pFindNextStrIdx(rdb, &fi);
+                CHECK(ix2 != 0 && ix2 != ix1);
+                CHECK(pFindNextStrIdx(rdb, &fi) == 0);
+                pCloseDb(rdb);
+            }
+
+            /* SdbInitDatabase + SdbGetMatchingExe + TagRef + SdbQueryData + Pack/Unpack */
+            HSDB_ hcustom = pSdbInit(0x00000002u /* HID_DATABASE_FULLPATH */, sdb_file);
+            CHECK(hcustom != NULL);
+            if (hcustom) {
+                SDBQUERYRESULT_ qr;
+                memset(&qr, 0, sizeof(qr));
+                CHECK(pSdbMatch(hcustom, L"C:\\Games\\game_demo.exe", NULL, NULL, 0, &qr) == TRUE);
+                CHECK(qr.dwExeCount == 2 && qr.atrExes[0] != 0 && pIsMain(qr.atrExes[0]) == TRUE);
+                PDB_ mpdb = NULL; TAGID_ mti = 0; TAGREF_ mtr = 0;
+                CHECK(pTagRefToId(hcustom, qr.atrExes[0], &mpdb, &mti) && mpdb != NULL && mti != 0);
+                CHECK(pTagIdToRef(hcustom, mpdb, mti, &mtr) && mtr == qr.atrExes[0]);
+
+                DWORD dtype = 0, dval = 0, dsz = sizeof(dval);
+                CHECK(pQueryData(hcustom, qr.atrExes[0], L"CompatParam", &dtype, &dval, &dsz) == 0 &&
+                      dtype == 4 && dval == 0x1337u && dsz == 4);
+
+                void *packed = NULL; DWORD psz = 0;
+                CHECK(pPack(hcustom, &qr, &packed, &psz) && packed != NULL && psz == pPackSz(packed));
+                SDBQUERYRESULT_ qr2;
+                memset(&qr2, 0, sizeof(qr2));
+                CHECK(pUnpack(hcustom, L"game_demo.exe", packed, &qr2) && qr2.dwExeCount == 2 && qr2.atrExes[0] == qr.atrExes[0]);
+                HeapFree(GetProcessHeap(), 0, packed);
+                pSdbRelease(hcustom);
+            }
+
+            /* SdbGetFileAttributes + Format + Free on our own exe */
+            WCHAR self_exe[MAX_PATH];
+            if (GetModuleFileNameW(NULL, self_exe, MAX_PATH) > 0) {
+                ATTRINFO_T *attrs = NULL; DWORD acnt = 0;
+                CHECK(pGetAttrs(self_exe, &attrs, &acnt) && attrs != NULL && acnt >= 3);
+                if (attrs) {
+                    WCHAR fmt[128] = { 0 };
+                    CHECK(pFmtAttr(&attrs[0], fmt, 128) && wcsstr(fmt, L"SIZE=") != NULL);
+                    CHECK(pFreeAttrs(attrs) == TRUE);
+                }
+            }
+
+            /* GUID & Tag helpers & SE_* */
+            WCHAR gstr[48] = { 0 };
+            GUID gback = { 0 };
+            CHECK(pGuidToStr(&WINDOWS_APP_ID_, gstr, 48) && pGuidFromStr(gstr, &gback) &&
+                  memcmp(&gback, &WINDOWS_APP_ID_, sizeof(GUID)) == 0);
+            GUID zguid = { 0 };
+            CHECK(pIsNullGuid(&zguid) == TRUE && pIsNullGuid(&WINDOWS_APP_ID_) == FALSE);
+            CHECK(wcscmp(pTagToStr(0x7001), L"DATABASE") == 0);
+            CHECK(pMaxShim() > 0 && pShimCnt() == 0);
+
+            DeleteFileW(sdb_file);
         }
     }
 
