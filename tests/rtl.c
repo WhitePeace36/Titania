@@ -1243,6 +1243,132 @@ static void test_malformed_images(void)
 #endif
 }
 
+/* Concurrent LoadLibrary/FreeLibrary + module-query stress test (Wave C #1: safe tt::with_module_by_*).
+ * Exercises GetModuleHandleEx(FROM_ADDRESS), RtlPcToFileHeader, GetModuleFileNameW, LdrGetDllFullName,
+ * LdrFindEntryForAddress, LdrDisableThreadCalloutsForDll, LdrGetProcedureAddress, GetProcAddress,
+ * VirtualQuery, NtAreMappedFilesTheSame, FindResourceA (on pinned ref), and x64 RtlLookupFunctionEntry/Table
+ * while loader threads continuously load and unload the same native PE DLL. */
+static volatile LONG mod_race_stop;
+static void *volatile mod_race_cur;
+static char mod_race_path[MAX_PATH];
+static char mod_race_name[MAX_PATH];
+static HMODULE mod_race_self;
+
+typedef PVOID (WINAPI *race_pc_hdr_t)(PVOID, PVOID *);
+typedef NTSTATUS (WINAPI *race_ldr_full_t)(HMODULE, USTR *);
+typedef NTSTATUS (WINAPI *race_ldr_entry_t)(const void *, void **);
+typedef NTSTATUS (WINAPI *race_ldr_dtc_t)(HMODULE);
+typedef NTSTATUS (WINAPI *race_ldr_gpa_t)(HMODULE, const ASTR *, ULONG, void **);
+typedef NTSTATUS (WINAPI *race_same_t)(const void *, const void *);
+static race_pc_hdr_t race_pc_hdr;
+static race_ldr_full_t race_ldr_full;
+static race_ldr_entry_t race_ldr_entry;
+static race_ldr_dtc_t race_ldr_dtc;
+static race_ldr_gpa_t race_ldr_gpa;
+static race_same_t race_same;
+
+static DWORD WINAPI mod_race_loader(void *arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&mod_race_stop, 0, 0)) {
+        HMODULE h = LoadLibraryA(mod_race_path);
+        if (!h) { InterlockedExchange(&mod_race_stop, 2); return 1; }
+        InterlockedExchangePointer(&mod_race_cur, (void *)h);
+        SwitchToThread();
+        FreeLibrary(h);
+    }
+    return 0;
+}
+
+static DWORD WINAPI mod_race_reader(void *arg)
+{
+    (void)arg;
+    WCHAR wbuf[MAX_PATH];
+    ASTR wine_name = { 16, 17, (char *)"wine_get_version" };
+    while (!InterlockedCompareExchange(&mod_race_stop, 0, 0)) {
+        HMODULE h = (HMODULE)InterlockedCompareExchangePointer(&mod_race_cur, NULL, NULL);
+        HMODULE out = NULL;
+        PVOID base = NULL;
+        void *ldr_ent = NULL;
+        void *proc = NULL;
+        MEMORY_BASIC_INFORMATION mbi;
+        /* Missing lookups force full list traversals while modules link/unlink. */
+        if (GetModuleHandleA("tt_nonexistent_race_mod.dll")) return 1;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)(ULONG_PTR)0x20, &out)) return 2;
+        if (GetModuleFileNameW(mod_race_self, wbuf, MAX_PATH) == 0) return 3;
+        if (h) {
+            const void *probe = (const BYTE *)h + BI_DATA;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCWSTR)probe, &out) && !out) return 4;
+            if (race_pc_hdr) {
+                PVOID r = race_pc_hdr((PVOID)probe, &base);
+                if (r != base) return 5;
+            }
+            GetModuleFileNameW(h, wbuf, MAX_PATH);
+            if (race_ldr_full) {
+                USTR u = { 0, sizeof wbuf, wbuf };
+                NTSTATUS st = race_ldr_full(h, &u);
+                if (st == 0 && u.Length == 0) return 6;
+            }
+            if (race_ldr_entry) race_ldr_entry(probe, &ldr_ent);
+            if (race_ldr_dtc) race_ldr_dtc(h);
+            GetProcAddress(h, "TestSym");
+            if (race_ldr_gpa) race_ldr_gpa(h, &wine_name, 0, &proc);
+            VirtualQuery(probe, &mbi, sizeof mbi);
+            if (race_same) race_same(probe, mod_race_self);
+#ifdef _WIN64
+            {
+                DWORD64 img = 0;
+                RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)probe, &img, NULL);
+            }
+#endif
+            /* Pin a reference via GetModuleHandleEx(FROM_ADDRESS) before inspecting PE resources, then release. */
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)probe, &out)) {
+                if (!out) return 7;
+                HRSRC rs = FindResourceA(out, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA);
+                if (!rs || SizeofResource(out, rs) != 4) { FreeLibrary(out); return 8; }
+                FreeLibrary(out);
+            }
+        }
+    }
+    return 0;
+}
+
+static void test_module_lookup_race(void)
+{
+    bi_build();
+    bi_write(mod_race_path, sizeof mod_race_path);
+    const char *bs = strrchr(mod_race_path, '\\');
+    snprintf(mod_race_name, sizeof mod_race_name, "%s", bs ? bs + 1 : mod_race_path);
+    mod_race_self = GetModuleHandleA(NULL);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE ntd = GetModuleHandleA("ntdll.dll");
+    race_pc_hdr = (race_pc_hdr_t)(void *)GetProcAddress(k32, "RtlPcToFileHeader");
+    race_ldr_full = (race_ldr_full_t)(void *)GetProcAddress(ntd, "LdrGetDllFullName");
+    race_ldr_entry = (race_ldr_entry_t)(void *)GetProcAddress(ntd, "LdrFindEntryForAddress");
+    race_ldr_dtc = (race_ldr_dtc_t)(void *)GetProcAddress(ntd, "LdrDisableThreadCalloutsForDll");
+    race_ldr_gpa = (race_ldr_gpa_t)(void *)GetProcAddress(ntd, "LdrGetProcedureAddress");
+    race_same = (race_same_t)(void *)GetProcAddress(ntd, "NtAreMappedFilesTheSame");
+    CHECK(race_pc_hdr && race_ldr_full && race_ldr_entry && race_ldr_dtc && race_ldr_gpa && race_same);
+
+    mod_race_stop = 0;
+    mod_race_cur = NULL;
+    HANDLE th[6];
+    for (int i = 0; i < 6; i++)
+        th[i] = CreateThread(NULL, 0, i < 2 ? mod_race_loader : mod_race_reader, NULL, 0, NULL);
+    Sleep(500);
+    InterlockedCompareExchange(&mod_race_stop, 1, 0);
+    for (int i = 0; i < 6; i++) {
+        DWORD code = 99;
+        CHECK(th[i] != NULL && WaitForSingleObject(th[i], 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th[i], &code) && code == 0);
+        if (th[i]) CloseHandle(th[i]);
+    }
+    CHECK(mod_race_stop == 1);
+    CHECK(GetModuleHandleA(mod_race_name) == NULL);
+    DeleteFileA(mod_race_path);
+}
+
 static void test_env(void)
 {
     NTFN(NTSTATUS, RtlCreateEnvironment, BOOLEAN, WCHAR **);
@@ -3275,6 +3401,7 @@ int main(int argc, char **argv)
     test_ldr();
     test_init_order();
     test_malformed_images();
+    test_module_lookup_race();
     test_env();
     test_ipv6_text();
     test_acquire_privilege();
