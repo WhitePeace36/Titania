@@ -13,6 +13,7 @@
 #include <knownfolders.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <propsys.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -847,6 +848,130 @@ static void test_audit_m5_shell_misc(void)
     CHECK(!AllocateLocallyUniqueId(NULL));
 }
 
+/* Topic 384: SHChangeNotifyRegister/SHChangeNotify/SHChangeNotifyDeregister, SHGetPropertyStoreForWindow, SHAppBarMessage */
+static int shcn_count;
+static LONG shcn_last_ev;
+static void *shcn_last_item1, *shcn_last_item2;
+static LRESULT CALLBACK shcn_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_APP + 77) {
+        shcn_count++;
+        shcn_last_ev = (LONG)l;
+        if (w) {
+            void **items = (void **)w;
+            shcn_last_item1 = items[0];
+            shcn_last_item2 = items[1];
+        } else {
+            shcn_last_item1 = shcn_last_item2 = NULL;
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_shell_notify_propstore_appbar(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = shcn_wndproc;
+    wc.lpszClassName = L"TtShellNotifyTest";
+    RegisterClassW(&wc);
+    HWND hw1 = CreateWindowExW(0, L"TtShellNotifyTest", L"w1", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    HWND hw2 = CreateWindowExW(0, L"TtShellNotifyTest", L"w2", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    CHECK(hw1 != NULL && hw2 != NULL);
+
+    /* SHChangeNotifyRegister / SHChangeNotify / SHChangeNotifyDeregister */
+    CHECK(SHChangeNotifyRegister(NULL, SHCNRF_ShellLevel, SHCNE_ALLEVENTS, WM_APP + 77, 0, NULL) == 0);
+    CHECK(SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_ALLEVENTS, 0, 0, NULL) == 0);
+    CHECK(SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_ALLEVENTS, WM_APP + 77, 1, NULL) == 0);
+    CHECK(!SHChangeNotifyDeregister(0) && !SHChangeNotifyDeregister(999999));
+
+    SHChangeNotifyEntry entry = { NULL, TRUE };
+    ULONG id1 = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_ASSOCCHANGED | SHCNE_CREATE, WM_APP + 77, 1, &entry);
+    ULONG id2 = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_UPDATEITEM, WM_APP + 77, 1, &entry);
+    CHECK(id1 != 0 && id2 != 0 && id2 > id1);
+
+    /* synchronous delivery (SHCNF_FLUSH) */
+    shcn_count = 0; shcn_last_ev = 0;
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, NULL, NULL);
+    CHECK(shcn_count == 1 && shcn_last_ev == SHCNE_ASSOCCHANGED);
+
+    /* non-matching event is not delivered */
+    SHChangeNotify(SHCNE_DELETE, SHCNF_IDLIST | SHCNF_FLUSH, NULL, NULL);
+    CHECK(shcn_count == 1);
+
+    /* asynchronous delivery (SHCNF_FLUSHNOWAIT) with SHCNF_DWORD payload */
+    SHChangeNotify(SHCNE_CREATE, SHCNF_DWORD | SHCNF_FLUSHNOWAIT, (void *)(ULONG_PTR)0x1234, (void *)(ULONG_PTR)0x5678);
+    MSG msg;
+    while (PeekMessageW(&msg, hw1, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    CHECK(shcn_count == 2 && shcn_last_ev == SHCNE_CREATE &&
+          shcn_last_item1 == (void *)(ULONG_PTR)0x1234 && shcn_last_item2 == (void *)(ULONG_PTR)0x5678);
+
+    /* deregister stops delivery and rejects double-deregister */
+    CHECK(SHChangeNotifyDeregister(id1) && !SHChangeNotifyDeregister(id1));
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, NULL, NULL);
+    CHECK(shcn_count == 2);
+    CHECK(SHChangeNotifyDeregister(id2));
+
+    /* SHGetPropertyStoreForWindow: per-HWND IPropertyStore storing PKEY_AppUserModel_ID */
+    typedef HRESULT (WINAPI *shgpsfw_t)(HWND, REFIID, void **);
+    shgpsfw_t pSHGetPropertyStoreForWindow = (shgpsfw_t)GetProcAddress(GetModuleHandleA("shell32.dll"), "SHGetPropertyStoreForWindow");
+    CHECK(pSHGetPropertyStoreForWindow != NULL);
+    if (pSHGetPropertyStoreForWindow) {
+        static const PROPERTYKEY PKEY_AppUserModel_ID_ = {
+            { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 5
+        };
+        void *bad = (void *)0x1;
+        CHECK(pSHGetPropertyStoreForWindow(hw1, &IID_IPropertyStore, NULL) == E_POINTER);
+        CHECK(pSHGetPropertyStoreForWindow(NULL, &IID_IPropertyStore, &bad) == E_INVALIDARG && bad == NULL);
+        CHECK(FAILED(pSHGetPropertyStoreForWindow((HWND)(ULONG_PTR)0xdead0, &IID_IPropertyStore, &bad)) && bad == NULL);
+        CHECK(pSHGetPropertyStoreForWindow(hw1, &IID_IStream, &bad) == E_NOINTERFACE && bad == NULL);
+
+        IPropertyStore *ps1 = NULL, *ps1b = NULL, *ps2 = NULL;
+        CHECK(pSHGetPropertyStoreForWindow(hw1, &IID_IPropertyStore, (void **)&ps1) == S_OK && ps1 != NULL);
+        CHECK(pSHGetPropertyStoreForWindow(hw2, &IID_IPropertyStore, (void **)&ps2) == S_OK && ps2 != NULL);
+        if (ps1 && ps2) {
+            PROPVARIANT pv, got;
+            PropVariantInit(&pv); PropVariantInit(&got);
+            pv.vt = VT_LPWSTR;
+            pv.pwszVal = (LPWSTR)L"Titania.Launcher.TestApp";
+            CHECK(IPropertyStore_SetValue(ps1, &PKEY_AppUserModel_ID_, &pv) == S_OK);
+            CHECK(IPropertyStore_Commit(ps1) == S_OK);
+            /* second retrieval on same HWND sees persisted value; other HWND does not */
+            CHECK(pSHGetPropertyStoreForWindow(hw1, &IID_IPropertyStore, (void **)&ps1b) == S_OK && ps1b != NULL);
+            if (ps1b) {
+                CHECK(IPropertyStore_GetValue(ps1b, &PKEY_AppUserModel_ID_, &got) == S_OK &&
+                      got.vt == VT_LPWSTR && got.pwszVal && !wcscmp(got.pwszVal, L"Titania.Launcher.TestApp"));
+                PropVariantClear(&got);
+                IPropertyStore_Release(ps1b);
+            }
+            CHECK(IPropertyStore_GetValue(ps2, &PKEY_AppUserModel_ID_, &got) == S_OK && got.vt == VT_EMPTY);
+            PropVariantClear(&got);
+            IPropertyStore_Release(ps1);
+            IPropertyStore_Release(ps2);
+        }
+    }
+
+    /* SHAppBarMessage: ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_GETAUTOHIDEBAR(EX) */
+    APPBARDATA abd;
+    memset(&abd, 0, sizeof abd);
+    abd.cbSize = sizeof abd;
+    CHECK(SHAppBarMessage(ABM_GETSTATE, &abd) == 0);
+    CHECK(SHAppBarMessage(ABM_GETAUTOHIDEBAR, &abd) == 0);
+    CHECK(SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &abd) == 0);
+    abd.cbSize = 4;
+    CHECK(SHAppBarMessage(ABM_GETTASKBARPOS, &abd) == 0);
+    abd.cbSize = sizeof abd;
+    CHECK(SHAppBarMessage(ABM_GETTASKBARPOS, &abd) != 0);
+    CHECK(abd.uEdge == ABE_BOTTOM && abd.rc.left == 0 && abd.rc.right > 0 && abd.rc.top >= 0 && abd.rc.bottom > abd.rc.top);
+    abd.hWnd = hw1;
+    CHECK(SHAppBarMessage(ABM_NEW, &abd) != 0);
+    CHECK(SHAppBarMessage(ABM_QUERYPOS, &abd) != 0);
+    CHECK(SHAppBarMessage(ABM_SETPOS, &abd) != 0);
+    CHECK(SHAppBarMessage(ABM_REMOVE, &abd) != 0);
+
+    if (hw1) DestroyWindow(hw1);
+    if (hw2) DestroyWindow(hw2);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "verify-cache")) return verify_cache();
@@ -864,6 +989,7 @@ int main(int argc, char **argv)
     test_shellexecute_verbs();
     test_hostopen();
     test_audit_m5_shell_misc();
+    test_shell_notify_propstore_appbar();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("SHELLDEFAULTS OK\n");
     return 0;

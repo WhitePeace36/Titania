@@ -222,6 +222,121 @@ static void test_stdole2(void)
     CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"Interface\\{7BF80981-BF32-101A-8BBB-00AA00300CAB}\\TypeLib", v, &n) == 0 && !wcscmp(v, L"{00020430-0000-0000-C000-000000000046}"));
 }
 
+/* Topic 384: CreateErrorInfo / ICreateErrorInfo / IErrorInfo / ISupportErrorInfo + per-thread SetErrorInfo / GetErrorInfo */
+static DWORD WINAPI errinfo_worker(void *arg)
+{
+    int *wfail = (int *)arg;
+    IErrorInfo *ei = (IErrorInfo *)0x1;
+    if (GetErrorInfo(0, &ei) != S_FALSE || ei != NULL) (*wfail)++;
+    ICreateErrorInfo *cei = NULL;
+    if (CreateErrorInfo(&cei) != S_OK || !cei) { (*wfail)++; return 0; }
+    ICreateErrorInfo_SetDescription(cei, L"worker thread error");
+    IErrorInfo *wei = NULL;
+    if (ICreateErrorInfo_QueryInterface(cei, &IID_IErrorInfo, (void **)&wei) != S_OK || !wei) (*wfail)++;
+    ICreateErrorInfo_Release(cei);
+    if (wei) {
+        if (SetErrorInfo(0, wei) != S_OK) (*wfail)++;
+        IErrorInfo_Release(wei);
+        IErrorInfo *got = NULL;
+        if (GetErrorInfo(0, &got) != S_OK || !got) (*wfail)++;
+        else {
+            BSTR desc = NULL;
+            if (IErrorInfo_GetDescription(got, &desc) != S_OK || !desc || wcscmp(desc, L"worker thread error")) (*wfail)++;
+            SysFreeString(desc);
+            IErrorInfo_Release(got);
+        }
+        /* also leave a second error info in TLS when thread exits to exercise destructor cleanup */
+        if (CreateErrorInfo(&cei) == S_OK && cei) {
+            ICreateErrorInfo_SetSource(cei, L"exiting thread");
+            if (ICreateErrorInfo_QueryInterface(cei, &IID_IErrorInfo, (void **)&wei) == S_OK && wei) {
+                SetErrorInfo(0, wei);
+                IErrorInfo_Release(wei);
+            }
+            ICreateErrorInfo_Release(cei);
+        }
+    }
+    return 0;
+}
+static void test_error_info(void)
+{
+    static const GUID TEST_IID = { 0x11223344, 0x5566, 0x7788, { 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01 } };
+    HMODULE oa = GetModuleHandleA("oleaut32.dll");
+    CHECK(GetProcAddress(oa, (LPCSTR)202) == GetProcAddress(oa, "CreateErrorInfo") && GetProcAddress(oa, "CreateErrorInfo") != NULL);
+    CHECK(CreateErrorInfo(NULL) == E_INVALIDARG);
+
+    IErrorInfo *none = (IErrorInfo *)0x1;
+    CHECK(GetErrorInfo(0, &none) == S_FALSE && none == NULL);
+    CHECK(GetErrorInfo(1, &none) == E_INVALIDARG);
+    CHECK(GetErrorInfo(0, NULL) == E_INVALIDARG);
+    CHECK(SetErrorInfo(1, NULL) == E_INVALIDARG);
+
+    ICreateErrorInfo *cei = NULL;
+    CHECK(CreateErrorInfo(&cei) == S_OK && cei != NULL);
+    if (!cei) return;
+    CHECK(ICreateErrorInfo_SetGUID(cei, &TEST_IID) == S_OK);
+    CHECK(ICreateErrorInfo_SetSource(cei, L"Titania.Source") == S_OK);
+    CHECK(ICreateErrorInfo_SetDescription(cei, L"Something failed") == S_OK);
+    CHECK(ICreateErrorInfo_SetHelpFile(cei, L"help.chm") == S_OK);
+    CHECK(ICreateErrorInfo_SetHelpContext(cei, 4242) == S_OK);
+
+    IErrorInfo *ei = NULL;
+    ISupportErrorInfo *sei = NULL;
+    IUnknown *u1 = NULL, *u2 = NULL, *u3 = NULL;
+    CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_IErrorInfo, (void **)&ei) == S_OK && ei != NULL);
+    CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_ISupportErrorInfo, (void **)&sei) == S_OK && sei != NULL);
+    CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_IUnknown, (void **)&u1) == S_OK);
+    CHECK(IErrorInfo_QueryInterface(ei, &IID_IUnknown, (void **)&u2) == S_OK);
+    CHECK(ISupportErrorInfo_QueryInterface(sei, &IID_IUnknown, (void **)&u3) == S_OK);
+    CHECK(u1 == u2 && u2 == u3);   /* COM identity across tear-offs */
+    if (u1) IUnknown_Release(u1);
+    if (u2) IUnknown_Release(u2);
+    if (u3) IUnknown_Release(u3);
+
+    CHECK(ISupportErrorInfo_InterfaceSupportsErrorInfo(sei, &IID_IErrorInfo) == S_OK);
+    CHECK(ISupportErrorInfo_InterfaceSupportsErrorInfo(sei, &TEST_IID) == S_FALSE);
+    CHECK(ISupportErrorInfo_InterfaceSupportsErrorInfo(sei, NULL) == E_INVALIDARG);
+    ISupportErrorInfo_Release(sei);
+
+    /* SetErrorInfo on main thread, release local refs so TLS slot holds sole ref, verify worker isolation */
+    CHECK(SetErrorInfo(0, ei) == S_OK);
+    ICreateErrorInfo_Release(cei);
+    IErrorInfo_Release(ei);
+
+    int wfail = 0;
+    HANDLE th = CreateThread(NULL, 0, errinfo_worker, &wfail, 0, NULL);
+    CHECK(th != NULL);
+    if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    CHECK(wfail == 0);
+
+    /* GetErrorInfo transfers ownership and clears main thread's slot */
+    IErrorInfo *got = NULL, *got2 = (IErrorInfo *)0x1;
+    CHECK(GetErrorInfo(0, &got) == S_OK && got != NULL);
+    CHECK(GetErrorInfo(0, &got2) == S_FALSE && got2 == NULL);
+    if (got) {
+        GUID g = { 0 }; DWORD ctx = 0;
+        BSTR src = NULL, desc = NULL, desc2 = NULL, hf = NULL;
+        CHECK(IErrorInfo_GetGUID(got, &g) == S_OK && !memcmp(&g, &TEST_IID, sizeof g));
+        CHECK(IErrorInfo_GetSource(got, &src) == S_OK && src && !wcscmp(src, L"Titania.Source"));
+        CHECK(IErrorInfo_GetDescription(got, &desc) == S_OK && desc && !wcscmp(desc, L"Something failed"));
+        CHECK(IErrorInfo_GetDescription(got, &desc2) == S_OK && desc2 && desc2 != desc && !wcscmp(desc2, L"Something failed"));
+        CHECK(IErrorInfo_GetHelpFile(got, &hf) == S_OK && hf && !wcscmp(hf, L"help.chm"));
+        CHECK(IErrorInfo_GetHelpContext(got, &ctx) == S_OK && ctx == 4242);
+        CHECK(IErrorInfo_GetGUID(got, NULL) == E_POINTER);
+        CHECK(IErrorInfo_GetDescription(got, NULL) == E_POINTER);
+        SysFreeString(src); SysFreeString(desc); SysFreeString(desc2); SysFreeString(hf);
+        /* clear a BSTR field to NULL and verify NULL is returned */
+        ICreateErrorInfo *cei2 = NULL;
+        CHECK(IErrorInfo_QueryInterface(got, &IID_ICreateErrorInfo, (void **)&cei2) == S_OK && cei2);
+        if (cei2) {
+            BSTR cleared = (BSTR)0x1;
+            CHECK(ICreateErrorInfo_SetDescription(cei2, NULL) == S_OK);
+            CHECK(IErrorInfo_GetDescription(got, &cleared) == S_OK && cleared == NULL);
+            ICreateErrorInfo_Release(cei2);
+        }
+        IErrorInfo_Release(got);
+    }
+}
+
 int main(void)
 {
     /* import by ordinal (7-Zip, Python extensions): bug: every oleaut32 ordinal resolved through
@@ -397,6 +512,7 @@ int main(void)
     fails += apartment_tests();
     test_numeric_text();
     test_stdole2();
+    test_error_info();
 
     /* regression (#23): VariantCopyInd NULL byref and cyclic VT_VARIANT|VT_BYREF must fail cleanly */
     {

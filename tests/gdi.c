@@ -1283,32 +1283,162 @@ static void test_uxtheme(void)
     CHECK(pDlgTex((HWND)(ULONG_PTR)0xdead0, 6) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
     CHECK(pStopAnims(parent) == S_OK && pStopAnims(NULL) == E_HANDLE);
     CHECK(pCloseTheme(NULL) == E_HANDLE);
-    /* no visual style is active (the classic look, IsThemeActive FALSE): no theme handle, so every call on one fails */
+    /* visual styles active (Topic 384): real refcounted HTHEME handles, per-HWND GetWindowTheme, GDI control drawing,
+     * part metrics, content rects, palette colors, transparency, text extent, and buffered animation handles */
     {
-        HANDLE (WINAPI *pOpen)(HWND, LPCWSTR); HANDLE (WINAPI *pGetWT)(HWND); BOOL (WINAPI *pActive)(void);
+        HANDLE (WINAPI *pOpen)(HWND, LPCWSTR); HANDLE (WINAPI *pOpenEx)(HWND, LPCWSTR, DWORD); HANDLE (WINAPI *pOpenDpi)(HWND, LPCWSTR, UINT);
+        HANDLE (WINAPI *pGetWT)(HWND); BOOL (WINAPI *pActive)(void); BOOL (WINAPI *pAppThemed)(void);
+        HRESULT (WINAPI *pGetName)(LPWSTR, int, LPWSTR, int, LPWSTR, int);
         HRESULT (WINAPI *pDrawBg)(HANDLE, HDC, int, int, const RECT *, const RECT *); HRESULT (WINAPI *pDrawBgEx)(HANDLE, HDC, int, int, const RECT *, const void *);
         HRESULT (WINAPI *pContent)(HANDLE, HDC, int, int, const RECT *, RECT *); HRESULT (WINAPI *pColor)(HANDLE, int, int, int, COLORREF *);
         HRESULT (WINAPI *pPartSize)(HANDLE, HDC, int, int, const RECT *, int, SIZE *); BOOL (WINAPI *pTransp)(HANDLE, int, int);
+        HRESULT (WINAPI *pTextExt)(HANDLE, HDC, int, int, LPCWSTR, int, DWORD, const RECT *, RECT *);
+        HANDLE (WINAPI *pBeginAnim)(HWND, HDC, const RECT *, int, const void *, const void *, HDC *, HDC *);
         HRESULT (WINAPI *pEndAnim)(HANDLE, BOOL); BOOL (WINAPI *pRenderAnim)(HWND, HDC);
 #define LOADUX(v, n) *(FARPROC *)&v = GetProcAddress(ux, n); CHECK(v != NULL)
-        LOADUX(pOpen, "OpenThemeData"); LOADUX(pGetWT, "GetWindowTheme"); LOADUX(pActive, "IsThemeActive");
+        LOADUX(pOpen, "OpenThemeData"); LOADUX(pOpenEx, "OpenThemeDataEx"); LOADUX(pOpenDpi, "OpenThemeDataForDpi");
+        LOADUX(pGetWT, "GetWindowTheme"); LOADUX(pActive, "IsThemeActive"); LOADUX(pAppThemed, "IsAppThemed");
+        LOADUX(pGetName, "GetCurrentThemeName");
         LOADUX(pDrawBg, "DrawThemeBackground"); LOADUX(pDrawBgEx, "DrawThemeBackgroundEx"); LOADUX(pContent, "GetThemeBackgroundContentRect");
         LOADUX(pColor, "GetThemeColor"); LOADUX(pPartSize, "GetThemePartSize"); LOADUX(pTransp, "IsThemeBackgroundPartiallyTransparent");
-        LOADUX(pEndAnim, "EndBufferedAnimation"); LOADUX(pRenderAnim, "BufferedPaintRenderAnimation");
+        LOADUX(pTextExt, "GetThemeTextExtent");
+        LOADUX(pBeginAnim, "BeginBufferedAnimation"); LOADUX(pEndAnim, "EndBufferedAnimation"); LOADUX(pRenderAnim, "BufferedPaintRenderAnimation");
 #undef LOADUX
-        if (pOpen && pGetWT && pActive && pDrawBg && pDrawBgEx && pContent && pColor && pPartSize && pTransp && pEndAnim && pRenderAnim) {
+        if (pOpen && pOpenEx && pOpenDpi && pGetWT && pActive && pAppThemed && pGetName &&
+            pDrawBg && pDrawBgEx && pContent && pColor && pPartSize && pTransp && pTextExt && pBeginAnim && pEndAnim && pRenderAnim) {
             RECT r = { 0, 0, 10, 10 }, out = { 7, 7, 7, 7 }; COLORREF c = 0x123456; SIZE sz = { 7, 7 };
             HDC sdc = GetDC(NULL);
-            CHECK(!pActive());
+            CHECK(pActive() && pAppThemed());
+            WCHAR tname[128] = { 0 }, tcol[64] = { 0 }, tsz[64] = { 0 };
+            CHECK(pGetName(tname, 128, tcol, 64, tsz, 64) == S_OK && tname[0] && !wcscmp(tcol, L"NormalColor") && !wcscmp(tsz, L"NormalSize"));
+            CHECK(pGetName(tname, 2, NULL, 0, NULL, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+            /* NULL / empty / unknown class lists fail cleanly with E_PROP_ID_UNSUPPORTED */
             SetLastError(0xdeadbeef);
-            CHECK(pOpen(parent, L"BUTTON") == NULL && GetLastError() == 0x80070490 /* E_PROP_ID_UNSUPPORTED */);
+            CHECK(pOpen(parent, NULL) == NULL && GetLastError() == 0x80070490);
+            SetLastError(0xdeadbeef);
+            CHECK(pOpen(parent, L"") == NULL && GetLastError() == 0x80070490);
+            SetLastError(0xdeadbeef);
+            CHECK(pOpen(parent, L" ;; ") == NULL && GetLastError() == 0x80070490);
+            SetLastError(0xdeadbeef);
+            CHECK(pOpen(parent, L"NoSuchControlClass99") == NULL && GetLastError() == 0x80070490);
             CHECK(pGetWT(parent) == NULL && pGetWT(NULL) == NULL);
+            /* NULL HTHEME still fails with E_HANDLE everywhere */
             CHECK(pDrawBg(NULL, sdc, 1, 1, &r, NULL) == E_HANDLE && pDrawBgEx(NULL, sdc, 1, 1, &r, NULL) == E_HANDLE);
             CHECK(pContent(NULL, sdc, 1, 1, &r, &out) == E_HANDLE && out.left == 7);
             CHECK(pColor(NULL, 1, 1, 3803 /* TMT_TEXTCOLOR */, &c) == E_HANDLE && c == 0x123456);
             CHECK(pPartSize(NULL, sdc, 1, 1, &r, 1 /* TS_TRUE */, &sz) == E_HANDLE && sz.cx == 7);
             CHECK(!pTransp(NULL, 1, 1));
-            CHECK(pEndAnim(NULL, TRUE) == E_INVALIDARG && !pRenderAnim(parent, sdc));   /* no animation is running */
+            CHECK(pEndAnim(NULL, TRUE) == E_INVALIDARG && !pRenderAnim(parent, sdc));
+
+            /* OpenThemeData / OpenThemeDataEx / GetWindowTheme / CloseThemeData lifecycle */
+            HANDLE hbtn = pOpen(parent, L"NoSuch;bUtToN;WINDOW");
+            CHECK(hbtn != NULL && pGetWT(parent) == hbtn);
+            /* SetWindowTheme(L"", L"") disables theming on that window; (NULL, NULL) restores it */
+            CHECK(pSetTheme(child, L"", L"") == S_OK && pOpen(child, L"BUTTON") == NULL);
+            CHECK(pSetTheme(child, NULL, NULL) == S_OK);
+            HANDLE htv = pOpenEx(child, L"Explorer::TreeView", 0);
+            CHECK(htv != NULL && pGetWT(child) == htv);
+            HDC hdib_dc = NULL; HBITMAP hbm = NULL;
+            DWORD *px = dib(&hdib_dc, &hbm, 64, 64, TRUE);
+            clear(px, 64 * 64, 0);
+            RECT br = { 4, 4, 54, 28 };
+            CHECK(pDrawBg(hbtn, hdib_dc, 1 /* BP_PUSHBUTTON */, 2 /* PBS_HOT */, &br, NULL) == S_OK);
+            CHECK(PX(px, 64, 4, 4) != 0 && PX(px, 64, 20, 14) != 0 && PX(px, 64, 0, 0) == 0);
+            /* DTBGOPTS: clip rect, omit border, omit content */
+            struct { DWORD sz, flags; RECT clip; } opts = { 24, 1 /* DTBG_CLIPRECT */, { 10, 10, 20, 20 } };
+            clear(px, 64 * 64, 0);
+            CHECK(pDrawBgEx(hbtn, hdib_dc, 1, 1, &br, &opts) == S_OK);
+            CHECK(PX(px, 64, 15, 15) != 0 && PX(px, 64, 5, 5) == 0 && PX(px, 64, 25, 15) == 0);
+            opts.flags = 4 /* DTBG_OMITBORDER */;
+            clear(px, 64 * 64, 0);
+            CHECK(pDrawBgEx(hbtn, hdib_dc, 1, 1, &br, &opts) == S_OK);
+            CHECK(PX(px, 64, 4, 4) != 0 && PX(px, 64, 20, 14) == PX(px, 64, 4, 4));
+            opts.flags = 8 /* DTBG_OMITCONTENT */;
+            clear(px, 64 * 64, 0);
+            CHECK(pDrawBgEx(hbtn, hdib_dc, 1, 1, &br, &opts) == S_OK);
+            CHECK(PX(px, 64, 4, 4) != 0 && PX(px, 64, 20, 14) == 0);
+            opts.sz = 4;
+            CHECK(pDrawBgEx(hbtn, hdib_dc, 1, 1, &br, &opts) == E_INVALIDARG);
+            /* draw across core control classes */
+            static const LPCWSTR classes[] = {
+                L"EDIT", L"SCROLLBAR", L"PROGRESS", L"TAB", L"HEADER", L"LISTVIEW",
+                L"TREEVIEW", L"TRACKBAR", L"TOOLBAR", L"STATUS", L"TOOLTIP", L"WINDOW",
+                L"MENU", L"REBAR", L"COMBOBOX"
+            };
+            for (size_t ci = 0; ci < sizeof classes / sizeof classes[0]; ci++) {
+                HANDLE hc = pOpen(NULL, classes[ci]);
+                CHECK(hc != NULL);
+                if (hc) {
+                    clear(px, 64 * 64, 0);
+                    CHECK(pDrawBg(hc, hdib_dc, 1, 1, &br, NULL) == S_OK);
+                    CHECK(pCloseTheme(hc) == S_OK);
+                }
+            }
+            /* GetThemePartSize (including DPI scaling) */
+            CHECK(pPartSize(hbtn, hdib_dc, 3 /* BP_CHECKBOX */, 1, NULL, 1 /* TS_TRUE */, &sz) == S_OK && sz.cx == 13 && sz.cy == 13);
+            CHECK(pPartSize(hbtn, hdib_dc, 2 /* BP_RADIOBUTTON */, 1, NULL, 1, &sz) == S_OK && sz.cx == 13 && sz.cy == 13);
+            HANDLE hbtn192 = pOpenDpi(NULL, L"BUTTON", 192);
+            CHECK(hbtn192 != NULL && pPartSize(hbtn192, hdib_dc, 3, 1, NULL, 1, &sz) == S_OK && sz.cx == 26 && sz.cy == 26);
+            if (hbtn192) CHECK(pCloseTheme(hbtn192) == S_OK);
+            HANDLE hsb = pOpen(NULL, L"SCROLLBAR");
+            CHECK(hsb != NULL && pPartSize(hsb, hdib_dc, 1 /* SBP_ARROWBTN */, 1, NULL, 1, &sz) == S_OK && sz.cx == 17 && sz.cy == 17);
+            CHECK(pPartSize(hbtn, hdib_dc, 1, 1, NULL, 99, &sz) == E_INVALIDARG);
+            /* GetThemeBackgroundContentRect */
+            RECT bnd = { 0, 0, 100, 30 }, crect = { 0 };
+            CHECK(pContent(hbtn, hdib_dc, 1 /* BP_PUSHBUTTON */, 1, &bnd, &crect) == S_OK &&
+                  crect.left == 3 && crect.top == 3 && crect.right == 97 && crect.bottom == 27);
+            RECT tiny = { 10, 10, 12, 12 };
+            CHECK(pContent(hbtn, hdib_dc, 1, 1, &tiny, &crect) == S_OK && crect.left <= crect.right && crect.top <= crect.bottom);
+            /* GetThemeColor + E_PROP_ID_UNSUPPORTED */
+            COLORREF c1 = 0x123456, c2 = 0x123456;
+            CHECK(pColor(hbtn, 1, 1, 3803 /* TMT_TEXTCOLOR */, &c1) == S_OK && c1 == RGB(0, 0, 0));
+            CHECK(pColor(hbtn, 1, 4 /* PBS_DISABLED */, 3803, &c2) == S_OK && c2 != c1);
+            c1 = 0x654321;
+            CHECK(pColor(hbtn, 1, 1, 9999, &c1) == 0x80070490 && c1 == 0x654321);
+            /* IsThemeBackgroundPartiallyTransparent */
+            CHECK(pTransp(hbtn, 2 /* BP_RADIOBUTTON */, 1) == TRUE);
+            CHECK(pTransp(hbtn, 3 /* BP_CHECKBOX */, 1) == TRUE);
+            CHECK(pTransp(hsb, 4 /* SBP_LOWERTRACKHORZ */, 1) == FALSE);
+            HANDLE htab = pOpen(NULL, L"TAB");
+            CHECK(htab != NULL && pTransp(htab, 1 /* TABP_TABITEM */, 1) == TRUE && pTransp(htab, 9 /* TABP_PANE */, 1) == FALSE);
+            if (htab) CHECK(pCloseTheme(htab) == S_OK);
+            /* GetThemeTextExtent */
+            RECT ext = { 0 };
+            CHECK(pTextExt(hbtn, hdib_dc, 1, 1, L"Hello", -1, 0, NULL, &ext) == S_OK && ext.right > ext.left && ext.bottom > ext.top);
+            /* BeginBufferedAnimation / BufferedPaintRenderAnimation / EndBufferedAnimation */
+            struct { DWORD cb, flags; int style; DWORD dur; } ap = { 16, 0, 1 /* BPAS_LINEAR */, 0 };
+            RECT ar = { 2, 2, 18, 18 };
+            HDC fdc = NULL, tdc = NULL;
+            clear(px, 64 * 64, 0);
+            HANDLE ha = pBeginAnim(parent, hdib_dc, &ar, 2 /* BPBF_TOPDOWNDIB */, NULL, &ap, &fdc, &tdc);
+            CHECK(ha != NULL && fdc != NULL && tdc != NULL);
+            if (ha) {
+                HBRUSH gb = CreateSolidBrush(RGB(0, 255, 0));
+                FillRect(tdc, &ar, gb);
+                DeleteObject(gb);
+                CHECK(pEndAnim(ha, TRUE) == S_OK);
+                CHECK(PX(px, 64, 5, 5) == 0x00FF00);
+                CHECK(pEndAnim(ha, TRUE) == E_INVALIDARG); /* already ended */
+            }
+            ap.dur = 500;
+            clear(px, 64 * 64, 0);
+            ha = pBeginAnim(parent, hdib_dc, &ar, 2, NULL, &ap, &fdc, &tdc);
+            CHECK(ha != NULL && fdc != NULL && tdc != NULL);
+            if (ha) {
+                HBRUSH rb = CreateSolidBrush(RGB(255, 0, 0)), bb = CreateSolidBrush(RGB(0, 0, 255));
+                FillRect(fdc, &ar, rb); FillRect(tdc, &ar, bb);
+                DeleteObject(rb); DeleteObject(bb);
+                CHECK(pEndAnim(ha, TRUE) == S_OK);
+                CHECK(pRenderAnim(parent, hdib_dc) == TRUE);
+                CHECK(PX(px, 64, 5, 5) != 0);
+                CHECK(pStopAnims(parent) == S_OK);
+                CHECK(pRenderAnim(parent, hdib_dc) == FALSE);
+            }
+            /* CloseThemeData clears GetWindowTheme and rejects double-close */
+            CHECK(pCloseTheme(hbtn) == S_OK && pGetWT(parent) == NULL && pCloseTheme(hbtn) == E_HANDLE);
+            CHECK(pCloseTheme(htv) == S_OK && pGetWT(child) == NULL);
+            if (hsb) CHECK(pCloseTheme(hsb) == S_OK);
+            DeleteDC(hdib_dc); DeleteObject(hbm);
             ReleaseDC(NULL, sdc);
         }
     }

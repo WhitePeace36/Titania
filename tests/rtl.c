@@ -2726,6 +2726,54 @@ static void test_builtin_eat_ordinals(void)
     }
 }
 
+/* Topic 384: RtlDosPathNameToRelativeNtPathName_U + RtlReleaseRelativeName */
+static void test_rtl_relative_name(void)
+{
+    NTFN(BOOLEAN, RtlDosPathNameToRelativeNtPathName_U, const WCHAR *, USTR *, WCHAR **, void *);
+    NTFN(NTSTATUS, RtlDosPathNameToRelativeNtPathName_U_WithStatus, const WCHAR *, USTR *, WCHAR **, void *);
+    NTFN(void, RtlReleaseRelativeName, void *);
+    NTFN(void, RtlFreeUnicodeString, USTR *);
+    if (!pRtlDosPathNameToRelativeNtPathName_U || !pRtlDosPathNameToRelativeNtPathName_U_WithStatus ||
+        !pRtlReleaseRelativeName || !pRtlFreeUnicodeString) return;
+
+    pRtlReleaseRelativeName(NULL); /* NULL-safe */
+
+    struct { USTR name; HANDLE dir; void *ref; } rel;
+    USTR ntn = { 0, 0, NULL };
+    memset(&rel, 0xCC, sizeof rel);
+    CHECK(pRtlDosPathNameToRelativeNtPathName_U(L"rel_probe.tmp", &ntn, NULL, &rel) && ntn.Buffer != NULL);
+    pRtlReleaseRelativeName(&rel);
+    CHECK(rel.dir == NULL && rel.ref == NULL);
+    pRtlFreeUnicodeString(&ntn);
+
+    memset(&rel, 0xCC, sizeof rel);
+    CHECK(pRtlDosPathNameToRelativeNtPathName_U_WithStatus(L"rel_probe2.tmp", &ntn, NULL, &rel) == ST_OK && ntn.Buffer != NULL);
+    pRtlReleaseRelativeName(&rel);
+    CHECK(rel.dir == NULL && rel.ref == NULL);
+    pRtlFreeUnicodeString(&ntn);
+
+    /* synthetic RTLP_CURDIR_REF with RefCount=2: first release decrements without closing, second closes & frees */
+    struct curdir_ref_ { LONG RefCount; HANDLE Handle; };
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    struct curdir_ref_ *cref = (struct curdir_ref_ *)HeapAlloc(GetProcessHeap(), 0, sizeof *cref);
+    CHECK(ev != NULL && cref != NULL);
+    if (ev && cref) {
+        DWORD hflags = 0;
+        cref->RefCount = 2;
+        cref->Handle = ev;
+        struct { USTR name; HANDLE dir; void *ref; } r1 = { { 0, 0, NULL }, ev, cref };
+        struct { USTR name; HANDLE dir; void *ref; } r2 = { { 0, 0, NULL }, ev, cref };
+        pRtlReleaseRelativeName(&r1);
+        CHECK(r1.dir == NULL && r1.ref == NULL && cref->RefCount == 1);
+        CHECK(GetHandleInformation(ev, &hflags)); /* handle still alive while 1 ref remains */
+        pRtlReleaseRelativeName(&r1); /* idempotent on already-cleared struct */
+        CHECK(cref->RefCount == 1);
+        pRtlReleaseRelativeName(&r2);
+        CHECK(r2.dir == NULL && r2.ref == NULL);
+        CHECK(!GetHandleInformation(ev, &hflags)); /* handle closed when last ref dropped */
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "race")) return export_dir_race();
@@ -3230,6 +3278,7 @@ int main(int argc, char **argv)
     test_env();
     test_ipv6_text();
     test_acquire_privilege();
+    test_rtl_relative_name();
 #ifndef _WIN64
     test_int64_helpers();
 #endif
