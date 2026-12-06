@@ -987,8 +987,7 @@ static void *thread_trampoline(void *p)
     t->exit_code = code;
     drop_live(t, code);
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-    tt_fls_thread_exit(t);
-    tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
     if (tt_dbg_on) tt_dbg_thread_exit(t, code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
     tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */

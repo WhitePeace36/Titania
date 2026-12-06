@@ -4427,11 +4427,23 @@ struct tt_heap_debug_info_ {
 } // namespace
 extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info_ *out, ULONG max_out);
 namespace {
-void *dbg_buf_alloc(RTL_DEBUG_INFO_ *buf, SIZE_T bytes)
+void *dbg_buf_alloc(RTL_DEBUG_INFO_ *buf, SIZE_T bytes, NTSTATUS_ *err_out)
 {
+    if (buf->OffsetFree < sizeof(RTL_DEBUG_INFO_)) {
+        if (err_out) *err_out = ST_INVALID_PARAMETER;
+        return nullptr;
+    }
     SIZE_T off = (buf->OffsetFree + 7u) & ~(SIZE_T)7u;
-    if (off < buf->OffsetFree || bytes > buf->ViewSize || off > buf->ViewSize - bytes) return nullptr;
+    if (off < buf->OffsetFree || bytes > buf->ViewSize || off > buf->ViewSize - bytes) {
+        if (err_out) *err_out = ST_NO_MEMORY;
+        return nullptr;
+    }
     void *p = (uint8_t *)buf + off;
+    NTSTATUS pst = 0;
+    if (bytes && !tt_probe_write_range(p, bytes, &pst)) {
+        if (err_out) *err_out = (NTSTATUS_)pst;
+        return nullptr;
+    }
     memset(p, 0, bytes);
     buf->OffsetFree = off + bytes;
     return p;
@@ -4488,8 +4500,9 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessHeapInformation(RTL_DEBUG_INFO_ *buf)
     SIZE_T arr_sz = 0;
     if (__builtin_mul_overflow((SIZE_T)snap.size(), sizeof(RTL_HEAP_INFO_), &arr_sz) ||
         __builtin_add_overflow(need, arr_sz, &need)) return ST_NO_MEMORY;
-    RTL_PROCESS_HEAPS_ *hp = (RTL_PROCESS_HEAPS_ *)dbg_buf_alloc(buf, need);
-    if (!hp) return ST_NO_MEMORY;
+    NTSTATUS_ alloc_err = ST_NO_MEMORY;
+    RTL_PROCESS_HEAPS_ *hp = (RTL_PROCESS_HEAPS_ *)dbg_buf_alloc(buf, need, &alloc_err);
+    if (!hp) return alloc_err;
     hp->NumberOfHeaps = (ULONG)snap.size();
     for (size_t i = 0; i < snap.size(); i++) {
         RTL_HEAP_INFO_ &dst = hp->Heaps[i];
@@ -4556,8 +4569,9 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
         SIZE_T arr_sz = 0;
         if (__builtin_mul_overflow((SIZE_T)mods.size(), sizeof(RTL_PROCESS_MODULE_INFO_), &arr_sz) ||
             __builtin_add_overflow(need, arr_sz, &need)) return ST_NO_MEMORY;
-        RTL_PROCESS_MODULES_ *pm = (RTL_PROCESS_MODULES_ *)dbg_buf_alloc(buf, need);
-        if (!pm) return ST_NO_MEMORY;
+        NTSTATUS_ alloc_err = ST_NO_MEMORY;
+        RTL_PROCESS_MODULES_ *pm = (RTL_PROCESS_MODULES_ *)dbg_buf_alloc(buf, need, &alloc_err);
+        if (!pm) return alloc_err;
         pm->NumberOfModules = (ULONG)mods.size();
         for (size_t i = 0; i < mods.size(); i++) {
             RTL_PROCESS_MODULE_INFO_ &dst = pm->Modules[i];
@@ -4581,8 +4595,9 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
     }
 
     if (mask & 0x00000002u /* RTL_QUERY_PROCESS_BACKTRACES */) {
-        void *bt = dbg_buf_alloc(buf, 32);
-        if (!bt) return ST_NO_MEMORY;
+        NTSTATUS_ alloc_err = ST_NO_MEMORY;
+        void *bt = dbg_buf_alloc(buf, 32, &alloc_err);
+        if (!bt) return alloc_err;
         buf->BackTraces = bt;
     }
 
@@ -4592,8 +4607,9 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
     }
 
     if (mask & 0x00000020u /* RTL_QUERY_PROCESS_LOCKS */) {
-        ULONG *locks = (ULONG *)dbg_buf_alloc(buf, sizeof(ULONG));
-        if (!locks) return ST_NO_MEMORY;
+        NTSTATUS_ alloc_err = ST_NO_MEMORY;
+        ULONG *locks = (ULONG *)dbg_buf_alloc(buf, sizeof(ULONG), &alloc_err);
+        if (!locks) return alloc_err;
         *locks = 0;
         buf->Locks = locks;
     }
@@ -4632,12 +4648,12 @@ NTSTATUS_ parse_mui_list(DWORD flags, const WCHAR *list, WORD out[5], int *out_n
             len++;
         }
         if (ch != 0) {
-            while (ch != 0) {
-                len++;
-                if (!tt_probe_read_val(p + len, &ch, &pst)) return (NTSTATUS_)pst;
-                if (len > 4096) return ST_INVALID_PARAMETER;
-            }
             tok[95] = 0;
+            while (true) {
+                if (!tt_probe_read_val(p + len, &ch, &pst)) return (NTSTATUS_)pst;
+                if (!ch) break;
+                if (++len > 4096) return ST_INVALID_PARAMETER;
+            }
         }
         WORD id = 0;
         if (flags & MUI_LANGUAGE_ID_) {
@@ -4751,15 +4767,32 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadPreferredUILanguages(DWORD flags, const W
         return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (count && !tt_probe_write_range(count, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    std::vector<WCHAR> safe_list;
+    const WCHAR *call_list = nullptr;
     if (list) {
-        WCHAR first = 0;
-        if (!tt_probe_read_val(list, &first, &pst)) return (NTSTATUS_)pst;
+        /* Probe and copy the entire MULTI_SZ list safely before calling into kernel32. */
+        size_t pos = 0;
+        bool prev_nul = false;
+        for (;;) {
+            if (pos >= 8192) return ST_INVALID_PARAMETER;
+            WCHAR ch = 0;
+            if (!tt_probe_read_val(list + pos, &ch, &pst)) return (NTSTATUS_)pst;
+            safe_list.push_back(ch);
+            pos++;
+            if (ch == 0) {
+                if (pos == 1 || prev_nul) break;
+                prev_nul = true;
+            } else {
+                prev_nul = false;
+            }
+        }
+        call_list = safe_list.data();
     }
     FN(stpul, "kernel32", SetThreadPreferredUILanguages, BOOL (WINAPI *SetThreadPreferredUILanguages_t)(DWORD, const WCHAR *, ULONG *));
     if (!stpul) return ST_NOT_IMPLEMENTED;
     DWORD saved_err = tt_get_last_error();
     ULONG out_cnt = 0;
-    BOOL ok = stpul(flags, list, count ? &out_cnt : nullptr);
+    BOOL ok = stpul(flags, call_list, count ? &out_cnt : nullptr);
     DWORD err = tt_get_last_error();
     tt_set_last_error(saved_err);
     if (!ok) return err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
@@ -4774,17 +4807,24 @@ static WINAPI signed char tt_RtlQueryProcessPlaceholderCompatibilityMode(void)
 }
 
 /* LdrShutdownThread / LdrShutdownProcess: invoke thread/process FLS exit and DLL detach
- * matching Titania's ExitThread/ExitProcess loader detach. */
+ * matching Titania's ExitThread/ExitProcess loader detach. Per-thread detached guard ensures
+ * FLS teardown and DLL_THREAD_DETACH run at most once even if LdrShutdownThread is called
+ * explicitly before ExitThread / thread exit or re-entered from an FLS/DllMain callback. */
 namespace tt_process { extern volatile int shutdown_in_progress; }
+static thread_local bool thread_shutdown_detached;
+void tt_thread_shutdown_detach(tt_thread *t)
+{
+    if (!t || thread_shutdown_detached) return;
+    thread_shutdown_detached = true;
+    extern void tt_fls_thread_exit(tt_thread *t);
+    tt_fls_thread_exit(t);
+    tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+}
 static WINAPI void tt_LdrShutdownThread(void)
 {
     if (__atomic_load_n(&tt_process::shutdown_in_progress, __ATOMIC_ACQUIRE)) return;
     if (!tt_thread_has_teb()) return;
-    tt_thread *t = tt_current();
-    if (!t) return;
-    extern void tt_fls_thread_exit(tt_thread *t);
-    tt_fls_thread_exit(t);
-    tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    tt_thread_shutdown_detach(tt_current());
 }
 static WINAPI void tt_LdrShutdownProcess(void)
 {

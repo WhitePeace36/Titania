@@ -1240,7 +1240,7 @@ extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(void *ctxp, void 
             if (!tt_probe_write_val(&callers[got], addr, &pst)) break;
             got++;
         }
-        if (ebp < lo || ebp + 8 > hi || (ebp & 3)) break;
+        if (ebp < lo || ebp > hi || hi - ebp < 8 || (ebp & 3)) break;
         size_t next_w = 0, pc_w = 0;
         if (!tt_peek_word((const size_t *)ebp, &next_w) || !tt_peek_word((const size_t *)(ebp + 4), &pc_w)) break;
         if (next_w <= ebp) break;

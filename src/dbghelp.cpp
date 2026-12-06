@@ -95,6 +95,7 @@ struct pdb_type {
     bool has_is_ref = false; BOOL is_ref = FALSE;
     bool has_value = false; bool val_signed = false; uint64_t value = 0;
     bool is_fwdref = false;
+    bool is_modifier = false;
     std::vector<ULONG> children;
 };
 struct srcsrv_entry {
@@ -963,7 +964,7 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
         !read_u32_le(tpi.data(), tpi.size(), off, ti_end) ||
         !read_u32_le(tpi.data(), tpi.size(), off, rec_bytes)) return;
     (void)ver;
-    if (hdr_sz < 56 || ti_end < ti_begin || ti_end - ti_begin > 1000000u) return;
+    if (hdr_sz < 56 || ti_begin < 0x1000u || ti_end < ti_begin || ti_end > 0x80000000u || ti_end - ti_begin > 1000000u) return;
     size_t rec_end = 0;
     if (__builtin_add_overflow((size_t)hdr_sz, (size_t)rec_bytes, &rec_end) || rec_end > tpi.size()) return;
 
@@ -1012,7 +1013,7 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
             uint32_t mt = 0; uint16_t attr = 0;
             if (!read_u32_le(d, n, o, mt) || !read_u16_le(d, n, o, attr)) break;
             (void)attr;
-            t.tag = SymTagBaseType_;
+            t.is_modifier = true;
             t.has_type = true; t.type_id = mt;
             mi.types[ti] = std::move(t);
             break;
@@ -1124,21 +1125,33 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
         }
     }
 
-    /* Expand LF_FIELDLIST children into synthetic member/enumerate TypeIds */
+    /* Expand LF_FIELDLIST children into synthetic member/enumerate TypeIds.
+     * Cap total synthetic children globally to prevent O(N*M) amplification DoS, guard next_id
+     * against wrapping below 0x1000 / colliding with TPI records, and track visited LF_INDEX IDs. */
     ULONG next_id = ti_end > 0x100000u ? ti_end : 0x100000u;
+    constexpr size_t MAX_TOTAL_CHILDREN = 500000u;
+    size_t total_children = 0;
     for (auto &pf : pending_fields) {
+        if (total_children >= MAX_TOTAL_CHILDREN || next_id >= 0xF0000000u) break;
         ULONG parent_ti = pf.first;
         ULONG cur_fl = pf.second;
         auto pit = mi.types.find(parent_ti);
         if (pit == mi.types.end()) continue;
         ULONG enum_utype = pit->second.has_type ? pit->second.type_id : 0;
+        ULONG visited_fl[16];
+        int nvisited = 0;
         for (int depth = 0; cur_fl && depth < 16; depth++) {
+            bool seen = false;
+            for (int v = 0; v < nvisited; v++) if (visited_fl[v] == cur_fl) { seen = true; break; }
+            if (seen) break;
+            visited_fl[nvisited++] = cur_fl;
             auto fit = recs.find(cur_fl);
             if (fit == recs.end() || fit->second.leaf != 0x1203u /* LF_FIELDLIST */) break;
             const uint8_t *d = tpi.data() + fit->second.off;
             size_t n = fit->second.len, o = 0;
             ULONG next_fl = 0;
-            while (o + 2 <= n && mi.types[parent_ti].children.size() < 4096) {
+            while (o + 2 <= n && mi.types[parent_ti].children.size() < 4096 &&
+                   total_children < MAX_TOTAL_CHILDREN && next_id < 0xF0000000u) {
                 uint16_t sub = 0;
                 if (!read_u16_le(d, n, o, sub)) break;
                 if (sub == 0x150Du /* LF_MEMBER */) {
@@ -1164,6 +1177,7 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
                     ULONG cid = child.id;
                     mi.types[cid] = std::move(child);
                     mi.types[parent_ti].children.push_back(cid);
+                    total_children++;
                 } else if (sub == 0x1502u /* LF_ENUMERATE */) {
                     uint16_t attr = 0; uint64_t val = 0; bool sgn = false; std::string ename;
                     if (!read_u16_le(d, n, o, attr) || !read_cv_numeric(d, n, o, val, sgn) || !read_cv_cstr(d, n, o, ename)) break;
@@ -1178,6 +1192,7 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
                     ULONG cid = child.id;
                     mi.types[cid] = std::move(child);
                     mi.types[parent_ti].children.push_back(cid);
+                    total_children++;
                 } else if (sub == 0x1404u /* LF_INDEX */) {
                     uint16_t pad = 0; uint32_t idx = 0;
                     if (!read_u16_le(d, n, o, pad) || !read_u32_le(d, n, o, idx)) break;
@@ -1204,18 +1219,30 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
         }
     }
 
+    /* Bounded helper to resolve type length across LF_MODIFIER / type_id chains */
+    auto resolve_len = [&](ULONG tid, DWORD64 *out_len) -> bool {
+        ULONG seen_ids[8];
+        int nseen = 0;
+        for (int hop = 0; hop < 8; hop++) {
+            for (int k = 0; k < nseen; k++) if (seen_ids[k] == tid) return false;
+            seen_ids[nseen++] = tid;
+            pdb_type prim;
+            auto it = mi.types.find(tid);
+            const pdb_type *cur = (it != mi.types.end()) ? &it->second : (resolve_primitive_type(tid, prim) ? &prim : nullptr);
+            if (!cur) return false;
+            if (cur->has_length) { *out_len = cur->length; return true; }
+            if (!cur->has_type) return false;
+            tid = cur->type_id;
+        }
+        return false;
+    };
+
     /* Compute array element counts where element length is known */
     for (auto &kv : mi.types) {
         pdb_type &t = kv.second;
         if (t.tag == SymTagArrayType_ && t.has_type && t.has_length && !t.has_count) {
             DWORD64 elen = 0;
-            pdb_type prim;
-            if (resolve_primitive_type(t.type_id, prim) && prim.has_length) elen = prim.length;
-            else {
-                auto eit = mi.types.find(t.type_id);
-                if (eit != mi.types.end() && eit->second.has_length) elen = eit->second.length;
-            }
-            if (elen > 0) { t.has_count = true; t.count = (DWORD)(t.length / elen); }
+            if (resolve_len(t.type_id, &elen) && elen > 0) { t.has_count = true; t.count = (DWORD)(t.length / elen); }
         }
     }
 }
@@ -1267,8 +1294,9 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
         std::vector<std::vector<uint32_t>> sblocks(nstreams);
         for (uint32_t i = 0; i < nstreams; i++) {
             if (ssizes[i] == 0xFFFFFFFFu || ssizes[i] == 0) continue;
-            size_t nb = ((size_t)ssizes[i] + block_size - 1) / block_size;
-            if (nb > (dir.size() - doff) / 4) { sz_ok = false; break; }
+            uint64_t nb64 = ((uint64_t)ssizes[i] + (uint64_t)block_size - 1u) / (uint64_t)block_size;
+            if (nb64 > (uint64_t)((dir.size() - doff) / 4)) { sz_ok = false; break; }
+            size_t nb = (size_t)nb64;
             sblocks[i].resize(nb);
             for (size_t k = 0; k < nb; k++) memcpy(&sblocks[i][k], dir.data() + doff + k * 4, 4);
             doff += nb * 4;
@@ -1353,7 +1381,7 @@ void load_pdb(sym_process *p, module_info &mi)
     if (ends_with_pdb(mi.image)) cands.push_back(mi.image);
 
     /* Extract RSDS PDB path from PE debug directory when base is a readable PE image */
-    if (!mi.builtin && mi.base && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
+    if (!mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
         const uint8_t *peb = (const uint8_t *)(uintptr_t)mi.base;
         WORD mz = 0; LONG lfanew = 0;
         memcpy(&mz, peb, 2); memcpy(&lfanew, peb + 0x3C, 4);
@@ -1486,32 +1514,54 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
     if (!m->has_tpi) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
 
     pdb_type prim_storage;
-    const pdb_type *tp = nullptr;
-    auto it = m->types.find(type_id);
-    if (it != m->types.end()) tp = &it->second;
-    else if (resolve_primitive_type(type_id, prim_storage)) tp = &prim_storage;
+    auto lookup_type = [&](ULONG tid, pdb_type &prim_buf) -> const pdb_type * {
+        auto it = m->types.find(tid);
+        if (it != m->types.end()) return &it->second;
+        return resolve_primitive_type(tid, prim_buf) ? &prim_buf : nullptr;
+    };
+    const pdb_type *tp = lookup_type(type_id, prim_storage);
     if (!tp) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    /* Unwrap LF_MODIFIER chains (bounded to 8 hops with cycle guard) for non-type-id queries */
+    pdb_type mod_prim_storage;
+    const pdb_type *eff = tp;
+    if (eff->is_modifier) {
+        ULONG seen[8]; int nseen = 0;
+        for (int hop = 0; hop < 8 && eff && eff->is_modifier && eff->has_type; hop++) {
+            bool dup = false;
+            for (int k = 0; k < nseen; k++) if (seen[k] == eff->id) { dup = true; break; }
+            if (dup) break;
+            seen[nseen++] = eff->id;
+            const pdb_type *next = lookup_type(eff->type_id, mod_prim_storage);
+            if (!next) break;
+            eff = next;
+        }
+    }
 
     switch (get_type) {
     case 0: /* TI_GET_SYMTAG */
-        *(DWORD *)info = tp->tag;
+        if (eff->is_modifier) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = eff->tag;
         return TRUE;
     case 1: /* TI_GET_SYMNAME */ {
-        if (tp->name.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        WCHAR *w = alloc_dbg_wstr(tp->name);
+        const std::string &nm = !tp->name.empty() ? tp->name : eff->name;
+        if (nm.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        WCHAR *w = alloc_dbg_wstr(nm);
         if (!w) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
         *(WCHAR **)info = w;
         return TRUE;
     }
     case 2: /* TI_GET_LENGTH */ {
-        if (tp->has_length) { *(DWORD64 *)info = tp->length; return TRUE; }
-        if (tp->has_type) {
-            pdb_type sub;
-            const pdb_type *stp = nullptr;
-            auto sit = m->types.find(tp->type_id);
-            if (sit != m->types.end()) stp = &sit->second;
-            else if (resolve_primitive_type(tp->type_id, sub)) stp = &sub;
-            if (stp && stp->has_length) { *(DWORD64 *)info = stp->length; return TRUE; }
+        ULONG seen[8]; int nseen = 0;
+        pdb_type cur_prim;
+        const pdb_type *cur = tp;
+        for (int hop = 0; hop < 8 && cur; hop++) {
+            if (cur->has_length) { *(DWORD64 *)info = cur->length; return TRUE; }
+            if (!cur->has_type) break;
+            bool dup = false;
+            for (int k = 0; k < nseen; k++) if (seen[k] == cur->id) { dup = true; break; }
+            if (dup) break;
+            seen[nseen++] = cur->id;
+            cur = lookup_type(cur->type_id, cur_prim);
         }
         tt_set_last_error(ERROR_NOT_FOUND_);
         return FALSE;
@@ -1522,18 +1572,18 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         *(DWORD *)info = tp->type_id;
         return TRUE;
     case 5: /* TI_GET_BASETYPE */
-        if (!tp->has_base_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->base_type;
+        if (!eff->has_base_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = eff->base_type;
         return TRUE;
     case 6: /* TI_GET_ARRAYINDEXTYPEID */
-        if (!tp->has_array_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->array_idx_type;
+        if (!eff->has_array_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = eff->array_idx_type;
         return TRUE;
     case 7: /* TI_FINDCHILDREN */ {
         TI_FINDCHILDREN_PARAMS_ *fp = (TI_FINDCHILDREN_PARAMS_ *)info;
         for (ULONG i = 0; i < fp->Count; i++) {
-            if (fp->Start < tp->children.size() && i < tp->children.size() - fp->Start)
-                fp->ChildId[i] = tp->children[fp->Start + i];
+            if (fp->Start < eff->children.size() && i < eff->children.size() - fp->Start)
+                fp->ChildId[i] = eff->children[fp->Start + i];
             else
                 fp->ChildId[i] = 0;
         }
@@ -1549,6 +1599,7 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         return TRUE;
     case 11: /* TI_GET_VALUE */ {
         if (!tp->has_value) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        memset(info, 0, TT_64 ? 24 : 16); /* full VARIANT size: 24 B on x64, 16 B on i386 */
         VARIANT_MINI_ v = {};
         v.vt = tp->val_signed ? 20 /* VT_I8 */ : 21 /* VT_UI8 */;
         v.val = tp->value;
@@ -1556,12 +1607,12 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         return TRUE;
     }
     case 12: /* TI_GET_COUNT */
-        if (tp->has_count) { *(DWORD *)info = tp->count; return TRUE; }
-        if (tp->tag == SymTagUDT_ || tp->tag == SymTagEnum_) { *(DWORD *)info = (DWORD)tp->children.size(); return TRUE; }
+        if (eff->has_count) { *(DWORD *)info = eff->count; return TRUE; }
+        if (eff->tag == SymTagUDT_ || eff->tag == SymTagEnum_) { *(DWORD *)info = (DWORD)eff->children.size(); return TRUE; }
         tt_set_last_error(ERROR_NOT_FOUND_);
         return FALSE;
     case 13: /* TI_GET_CHILDRENCOUNT */
-        *(DWORD *)info = (DWORD)tp->children.size();
+        *(DWORD *)info = (DWORD)eff->children.size();
         return TRUE;
     case 14: /* TI_GET_BITPOSITION */
         if (!tp->has_bitpos) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
@@ -1571,16 +1622,16 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         *(DWORD *)info = tp->id;
         return TRUE;
     case 24: /* TI_GET_UDTKIND */
-        if (!tp->has_udt_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->udt_kind;
+        if (!eff->has_udt_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = eff->udt_kind;
         return TRUE;
     case 26: /* TI_GET_CALLING_CONVENTION */
-        if (!tp->has_call_conv) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->call_conv;
+        if (!eff->has_call_conv) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = eff->call_conv;
         return TRUE;
     case 31: /* TI_GET_IS_REFERENCE */
-        if (!tp->has_is_ref) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(BOOL *)info = tp->is_ref;
+        if (!eff->has_is_ref) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(BOOL *)info = eff->is_ref;
         return TRUE;
     default:
         tt_set_last_error(ERROR_INVALID_PARAMETER_);

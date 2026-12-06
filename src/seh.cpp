@@ -2126,7 +2126,7 @@ extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, voi
         if (fe) {
             tt_RtlVirtualUnwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
         } else {
-            if (ctx->Rsp < lo || ctx->Rsp + 8 > hi) break;
+            if (ctx->Rsp < lo || ctx->Rsp > hi || hi - ctx->Rsp < 8) break;
             size_t ret_pc = 0;
             if (!tt_peek_word((const size_t *)ctx->Rsp, &ret_pc)) break;
             ctx->Rip = (DWORD64)ret_pc;

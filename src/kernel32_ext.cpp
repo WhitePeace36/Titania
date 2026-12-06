@@ -2220,7 +2220,20 @@ static WINAPI BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *
 }
 static WINAPI BOOL tt_GetSystemPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1)); }
 static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1)); }
-static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1)); }
+static BOOL ui_nt_result(NTSTATUS st)
+{
+    if (!st) return TRUE;
+    typedef DWORD (WINAPI *nt2dos_t)(NTSTATUS);
+    nt2dos_t conv = (nt2dos_t)tt_builtin_lookup("kernel32", "RtlNtStatusToDosError");
+    tt_set_last_error(conv ? conv(st) : ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
+{
+    typedef NTSTATUS (WINAPI *fn_t)(DWORD, ULONG *, WCHAR *, ULONG *);
+    fn_t fn = (fn_t)tt_builtin_lookup("ntdll", "RtlGetProcessPreferredUILanguages");
+    return fn ? ui_nt_result(fn(f, num, buf, size)) : FALSE;
+}
 static WINAPI NTSTATUS tt_RtlGetSystemPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1); }
 static WINAPI NTSTATUS tt_RtlGetUserPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1); }
 static WINAPI NTSTATUS tt_RtlGetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
@@ -2259,7 +2272,12 @@ static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *list, 
     if (num) *num = (ULONG)n;
     return TRUE;
 }
-static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num) { (void)f; (void)l; if (num) *num = 1; return TRUE; }
+static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num)
+{
+    typedef NTSTATUS (WINAPI *fn_t)(DWORD, const WCHAR *, ULONG *);
+    fn_t fn = (fn_t)tt_builtin_lookup("ntdll", "RtlSetProcessPreferredUILanguages");
+    return fn ? ui_nt_result(fn(f, l, num)) : FALSE;
+}
 
 /* ------------------------------------------------------------------ product and machine type */
 

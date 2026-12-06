@@ -3716,8 +3716,8 @@ void tt_fls_thread_exit(tt_thread *t)
     (void)t;
     if (!fls_values) return;
     void **v = fls_values;
-    fls_run_callbacks(v);
     fls_values = NULL;
+    fls_run_callbacks(v);
 }
 
 /* ------------------------------------------------------------------ interlocked SLIST */
