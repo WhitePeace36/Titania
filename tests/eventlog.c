@@ -4,8 +4,11 @@
  *   eventlog.exe              everything; starts "eventlog.exe child" to read and write from another process
  *   eventlog.exe child        reports one event to TTLog through TTSrc and checks the parent's records */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <windows.h>
+#include <winevt.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -511,20 +514,37 @@ static int child(DWORD base)
     return 0;
 }
 
-/* wevtapi's EvtSubscribe: no channel to subscribe to; argument checks first (bug: missing, ARC Raiders imports it) */
+/* wevtapi's EvtSubscribe: real channel validation + argument checks */
 static void test_evt_subscribe(void)
 {
     typedef HANDLE (WINAPI *sub_t)(HANDLE, HANDLE, const WCHAR *, const WCHAR *, HANDLE, void *, void *, DWORD);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    typedef HANDLE (WINAPI *bm_t)(const WCHAR *);
     HMODULE w = LoadLibraryA("wevtapi.dll");
-    sub_t sub = w ? (sub_t)GetProcAddress(w, "EvtSubscribe") : NULL;
-    if (!sub) { printf("FAIL EvtSubscribe missing\n"); fails++; return; }
+    sub_t sub = w ? (sub_t)(void *)GetProcAddress(w, "EvtSubscribe") : NULL;
+    close_t eclose = w ? (close_t)(void *)GetProcAddress(w, "EvtClose") : NULL;
+    bm_t cbm = w ? (bm_t)(void *)GetProcAddress(w, "EvtCreateBookmark") : NULL;
+    if (!sub || !eclose || !cbm) { printf("FAIL EvtSubscribe/EvtClose/EvtCreateBookmark missing\n"); fails++; return; }
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE h = NULL;
+    /* Valid standard channel succeeds (signal event and callback modes) */
+    h = sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 1 /* EvtSubscribeToFutureEvents */);
+    CHECK(h != NULL && eclose(h));
+    h = sub(NULL, ev, L"Application", NULL, NULL, NULL, NULL, 2 | 0x1000 | 0x10000);
+    CHECK(h != NULL && eclose(h));
+    h = sub(NULL, NULL, L"Application", L"*", NULL, NULL, (void *)test_evt_subscribe, 1);
+    CHECK(h != NULL && eclose(h));
+    /* StartAfterBookmark with a real bookmark handle succeeds */
+    HANDLE bm = cbm(NULL);
+    CHECK(bm != NULL);
+    h = sub(NULL, ev, L"Application", L"*", bm, NULL, NULL, 3 /* EvtSubscribeStartAfterBookmark */);
+    CHECK(h != NULL && eclose(h));
+    CHECK(eclose(bm));
+    /* Nonexistent channel returns ERROR_EVT_CHANNEL_NOT_FOUND (15007) */
     SetLastError(0xdeadbeef);
-    CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 1 /* EvtSubscribeToFutureEvents */) && GetLastError() == 15007 /* ERROR_EVT_CHANNEL_NOT_FOUND */);
+    CHECK(!sub(NULL, ev, L"TitaniaNoSuchChannel409", L"*", NULL, NULL, NULL, 1) && GetLastError() == 15007);
     SetLastError(0xdeadbeef);
-    CHECK(!sub(NULL, ev, L"Application", NULL, NULL, NULL, NULL, 2 | 0x1000 | 0x10000) && GetLastError() == 15007);
-    SetLastError(0xdeadbeef);   /* callback without signal event: valid args, no channel */
-    CHECK(!sub(NULL, NULL, L"Application", L"*", NULL, NULL, (void *)test_evt_subscribe, 1) && GetLastError() == 15007);
+    CHECK(!sub(NULL, ev, L"Bad\\Channel", L"*", NULL, NULL, NULL, 1) && GetLastError() == 15000 /* ERROR_EVT_INVALID_CHANNEL_PATH */);
     SetLastError(0xdeadbeef);   /* both signal event and callback: rejected on Windows */
     CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, (void *)test_evt_subscribe, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);   /* no origin flag */
@@ -536,6 +556,458 @@ static void test_evt_subscribe(void)
     SetLastError(0xdeadbeef);   /* an unknown flag */
     CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 1 | 0x100) && GetLastError() == ERROR_INVALID_PARAMETER);
     CloseHandle(ev);
+}
+
+/* Topic 409: Real wevtapi.dll implementation regressions (EAT walk, channels, config persistence,
+ * log info/export/clear, query/next/render/bookmark, publishers, pointer probing, ABI layout). */
+static int find_eat_export(HMODULE mod, const char *target)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    DWORD sz = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+    if (!rva || !sz) return 0;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + rva);
+    const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+        const char *nm = (const char *)(base + names[i]);
+        if (!strcmp(nm, target)) return 1;
+    }
+    return 0;
+}
+
+static void test_wevtapi(void)
+{
+    /* ABI layout pins on both x64 and i386 */
+    CHECK(sizeof(EVT_VARIANT) == 16);
+    CHECK(offsetof(EVT_VARIANT, Count) == 8);
+    CHECK(offsetof(EVT_VARIANT, Type) == 12);
+    CHECK(sizeof(EVT_RPC_LOGIN) == (sizeof(void *) == 8 ? 40 : 20));
+
+    HMODULE w = LoadLibraryA("wevtapi.dll");
+    CHECK(w != NULL);
+    if (!w) return;
+
+    /* 1. Synthetic PE IMAGE_EXPORT_DIRECTORY walk + GetProcAddress for all Evt* exports */
+    static const char *const kExports[] = {
+        "EvtArchiveExportedLog", "EvtCancel", "EvtClearLog", "EvtClose",
+        "EvtCreateBookmark", "EvtCreateRenderContext", "EvtExportLog", "EvtFormatMessage",
+        "EvtGetChannelConfigProperty", "EvtGetEventInfo", "EvtGetExtendedStatus", "EvtGetLogInfo",
+        "EvtGetObjectArrayProperty", "EvtGetObjectArraySize", "EvtGetPublisherMetadataProperty",
+        "EvtGetQueryInfo", "EvtNext", "EvtNextChannelPath", "EvtNextPublisherId",
+        "EvtOpenChannelConfig", "EvtOpenChannelEnum", "EvtOpenLog", "EvtOpenPublisherEnum",
+        "EvtOpenPublisherMetadata", "EvtOpenSession", "EvtQuery", "EvtRender",
+        "EvtSaveChannelConfig", "EvtSeek", "EvtSetChannelConfigProperty", "EvtSubscribe",
+        "EvtUpdateBookmark"
+    };
+    for (size_t i = 0; i < sizeof(kExports) / sizeof(kExports[0]); i++) {
+        if (!find_eat_export(w, kExports[i])) {
+            printf("FAIL wevtapi EAT missing %s\n", kExports[i]);
+            fails++;
+        }
+        if (!GetProcAddress(w, kExports[i])) {
+            printf("FAIL wevtapi GetProcAddress missing %s\n", kExports[i]);
+            fails++;
+        }
+    }
+
+    typedef EVT_HANDLE (WINAPI *open_sess_t)(EVT_LOGIN_CLASS, PVOID, DWORD, DWORD);
+    typedef BOOL (WINAPI *close_t)(EVT_HANDLE);
+    typedef BOOL (WINAPI *cancel_t)(EVT_HANDLE);
+    typedef EVT_HANDLE (WINAPI *open_chenum_t)(EVT_HANDLE, DWORD);
+    typedef BOOL (WINAPI *next_ch_t)(EVT_HANDLE, DWORD, LPWSTR, PDWORD);
+    typedef EVT_HANDLE (WINAPI *open_chcfg_t)(EVT_HANDLE, LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *get_chcfg_t)(EVT_HANDLE, EVT_CHANNEL_CONFIG_PROPERTY_ID, DWORD, DWORD, PEVT_VARIANT, PDWORD);
+    typedef BOOL (WINAPI *set_chcfg_t)(EVT_HANDLE, EVT_CHANNEL_CONFIG_PROPERTY_ID, DWORD, PEVT_VARIANT);
+    typedef BOOL (WINAPI *save_chcfg_t)(EVT_HANDLE, DWORD);
+    typedef EVT_HANDLE (WINAPI *open_log_t)(EVT_HANDLE, LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *get_loginfo_t)(EVT_HANDLE, EVT_LOG_PROPERTY_ID, DWORD, PEVT_VARIANT, PDWORD);
+    typedef BOOL (WINAPI *clear_log_t)(EVT_HANDLE, LPCWSTR, LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *export_log_t)(EVT_HANDLE, LPCWSTR, LPCWSTR, LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *archive_log_t)(EVT_HANDLE, LPCWSTR, LCID, DWORD);
+    typedef EVT_HANDLE (WINAPI *query_t)(EVT_HANDLE, LPCWSTR, LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *next_t)(EVT_HANDLE, DWORD, EVT_HANDLE *, DWORD, DWORD, PDWORD);
+    typedef BOOL (WINAPI *seek_t)(EVT_HANDLE, LONGLONG, EVT_HANDLE, DWORD, DWORD);
+    typedef BOOL (WINAPI *get_qinfo_t)(EVT_HANDLE, EVT_QUERY_PROPERTY_ID, DWORD, PEVT_VARIANT, PDWORD);
+    typedef EVT_HANDLE (WINAPI *create_rc_t)(DWORD, LPCWSTR *, DWORD);
+    typedef BOOL (WINAPI *render_t)(EVT_HANDLE, EVT_HANDLE, DWORD, DWORD, PVOID, PDWORD, PDWORD);
+    typedef EVT_HANDLE (WINAPI *create_bm_t)(LPCWSTR);
+    typedef BOOL (WINAPI *update_bm_t)(EVT_HANDLE, EVT_HANDLE);
+    typedef BOOL (WINAPI *get_evinfo_t)(EVT_HANDLE, EVT_EVENT_PROPERTY_ID, DWORD, PEVT_VARIANT, PDWORD);
+    typedef BOOL (WINAPI *fmt_msg_t)(EVT_HANDLE, EVT_HANDLE, DWORD, DWORD, PEVT_VARIANT, DWORD, DWORD, LPWSTR, PDWORD);
+    typedef DWORD (WINAPI *ext_status_t)(DWORD, LPWSTR, PDWORD);
+    typedef EVT_HANDLE (WINAPI *open_pubenum_t)(EVT_HANDLE, DWORD);
+    typedef BOOL (WINAPI *next_pub_t)(EVT_HANDLE, DWORD, LPWSTR, PDWORD);
+    typedef EVT_HANDLE (WINAPI *open_pubmeta_t)(EVT_HANDLE, LPCWSTR, LPCWSTR, LCID, DWORD);
+    typedef BOOL (WINAPI *get_pubmeta_t)(EVT_HANDLE, EVT_PUBLISHER_METADATA_PROPERTY_ID, DWORD, DWORD, PEVT_VARIANT, PDWORD);
+    typedef BOOL (WINAPI *get_oasz_t)(EVT_OBJECT_ARRAY_PROPERTY_HANDLE, PDWORD);
+
+#define LOAD_EVT(var, type, name) type var = (type)(void *)GetProcAddress(w, name); CHECK(var != NULL)
+    LOAD_EVT(pOpenSess, open_sess_t, "EvtOpenSession");
+    LOAD_EVT(pClose, close_t, "EvtClose");
+    LOAD_EVT(pCancel, cancel_t, "EvtCancel");
+    LOAD_EVT(pOpenChEnum, open_chenum_t, "EvtOpenChannelEnum");
+    LOAD_EVT(pNextCh, next_ch_t, "EvtNextChannelPath");
+    LOAD_EVT(pOpenChCfg, open_chcfg_t, "EvtOpenChannelConfig");
+    LOAD_EVT(pGetChCfg, get_chcfg_t, "EvtGetChannelConfigProperty");
+    LOAD_EVT(pSetChCfg, set_chcfg_t, "EvtSetChannelConfigProperty");
+    LOAD_EVT(pSaveChCfg, save_chcfg_t, "EvtSaveChannelConfig");
+    LOAD_EVT(pOpenLog, open_log_t, "EvtOpenLog");
+    LOAD_EVT(pGetLogInfo, get_loginfo_t, "EvtGetLogInfo");
+    LOAD_EVT(pClearLog, clear_log_t, "EvtClearLog");
+    LOAD_EVT(pExportLog, export_log_t, "EvtExportLog");
+    LOAD_EVT(pArchiveLog, archive_log_t, "EvtArchiveExportedLog");
+    LOAD_EVT(pQuery, query_t, "EvtQuery");
+    LOAD_EVT(pNext, next_t, "EvtNext");
+    LOAD_EVT(pSeek, seek_t, "EvtSeek");
+    LOAD_EVT(pGetQInfo, get_qinfo_t, "EvtGetQueryInfo");
+    LOAD_EVT(pCreateRC, create_rc_t, "EvtCreateRenderContext");
+    LOAD_EVT(pRender, render_t, "EvtRender");
+    LOAD_EVT(pCreateBM, create_bm_t, "EvtCreateBookmark");
+    LOAD_EVT(pUpdateBM, update_bm_t, "EvtUpdateBookmark");
+    LOAD_EVT(pGetEvInfo, get_evinfo_t, "EvtGetEventInfo");
+    LOAD_EVT(pFmtMsg, fmt_msg_t, "EvtFormatMessage");
+    LOAD_EVT(pExtStatus, ext_status_t, "EvtGetExtendedStatus");
+    LOAD_EVT(pOpenPubEnum, open_pubenum_t, "EvtOpenPublisherEnum");
+    LOAD_EVT(pNextPub, next_pub_t, "EvtNextPublisherId");
+    LOAD_EVT(pOpenPubMeta, open_pubmeta_t, "EvtOpenPublisherMetadata");
+    LOAD_EVT(pGetPubMeta, get_pubmeta_t, "EvtGetPublisherMetadataProperty");
+    LOAD_EVT(pGetOASz, get_oasz_t, "EvtGetObjectArraySize");
+#undef LOAD_EVT
+
+    /* 2. EvtOpenSession / EvtCancel / EvtClose / double-close */
+    SetLastError(0);
+    CHECK(!pClose(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    EVT_HANDLE sess = pOpenSess(EvtRpcLogin, NULL, 0, 0);
+    CHECK(sess != NULL);
+    CHECK(pCancel(sess));
+    CHECK(pClose(sess));
+    SetLastError(0);
+    CHECK(!pClose(sess) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    EVT_RPC_LOGIN login;
+    memset(&login, 0, sizeof login);
+    login.Server = (LPWSTR)L"localhost";
+    login.Flags = EvtRpcLoginAuthDefault;
+    sess = pOpenSess(EvtRpcLogin, &login, 0, 0);
+    CHECK(sess != NULL && pClose(sess));
+    login.Server = (LPWSTR)L"remote-no-such-host-409.invalid";
+    SetLastError(0);
+    CHECK(!pOpenSess(EvtRpcLogin, &login, 0, 0) && GetLastError() == RPC_S_SERVER_UNAVAILABLE);
+    SetLastError(0);
+    CHECK(!pOpenSess((EVT_LOGIN_CLASS)99, NULL, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* 3. Register a custom WINEVT channel in HKLM and enumerate via EvtOpenChannelEnum/EvtNextChannelPath */
+    HKEY chk = NULL;
+    CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\TitaniaTest/Operational",
+                          0, NULL, 0, KEY_ALL_ACCESS, NULL, &chk, NULL) == ERROR_SUCCESS);
+    if (chk) RegCloseKey(chk);
+
+    EVT_HANDLE chenum = pOpenChEnum(NULL, 0);
+    CHECK(chenum != NULL);
+    int seen_app = 0, seen_sys = 0, seen_sec = 0, seen_setup = 0, seen_custom = 0;
+    int first_sized = 0;
+    for (;;) {
+        DWORD need = 0;
+        if (!first_sized) {
+            first_sized = 1;
+            SetLastError(0);
+            CHECK(!pNextCh(chenum, 0, NULL, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 1);
+            /* Verify undersized non-zero buffer also does not advance cursor */
+            WCHAR tiny[2] = { 0, 0 };
+            DWORD need2 = 0;
+            SetLastError(0);
+            CHECK(!pNextCh(chenum, 1, tiny, &need2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need2 == need);
+        }
+        WCHAR chbuf[260];
+        DWORD used = 0;
+        if (!pNextCh(chenum, 260, chbuf, &used)) {
+            CHECK(GetLastError() == ERROR_NO_MORE_ITEMS);
+            break;
+        }
+        CHECK(used == wcslen(chbuf) + 1);
+        if (!_wcsicmp(chbuf, L"Application")) seen_app = 1;
+        else if (!_wcsicmp(chbuf, L"System")) seen_sys = 1;
+        else if (!_wcsicmp(chbuf, L"Security")) seen_sec = 1;
+        else if (!_wcsicmp(chbuf, L"Setup")) seen_setup = 1;
+        else if (!_wcsicmp(chbuf, L"TitaniaTest/Operational")) seen_custom = 1;
+    }
+    CHECK(seen_app && seen_sys && seen_sec && seen_setup && seen_custom);
+    CHECK(pClose(chenum));
+    SetLastError(0);
+    CHECK(!pClose(chenum) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* 4. Channel config get/set/save persistence roundtrip + invalid channel */
+    SetLastError(0);
+    CHECK(!pOpenChCfg(NULL, L"TitaniaNoSuchChannel409", 0) && GetLastError() == 15007);
+    SetLastError(0);
+    CHECK(!pOpenChCfg(NULL, L"Bad\\Channel", 0) && GetLastError() == 15000);
+
+    EVT_HANDLE cfg = pOpenChCfg(NULL, L"TitaniaTest/Operational", 0);
+    CHECK(cfg != NULL);
+    BYTE vbuf[1024];
+    PEVT_VARIANT pv = (PEVT_VARIANT)vbuf;
+    DWORD used = 0;
+
+    /* Default values + ERROR_INSUFFICIENT_BUFFER sizing on string property */
+    CHECK(pGetChCfg(cfg, EvtChannelConfigEnabled, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeBoolean && pv->BooleanVal == TRUE);
+    SetLastError(0);
+    CHECK(!pGetChCfg(cfg, EvtChannelLoggingConfigLogFilePath, 0, 0, NULL, &used) &&
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && used > sizeof(EVT_VARIANT));
+    CHECK(pGetChCfg(cfg, EvtChannelLoggingConfigLogFilePath, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeString && pv->StringVal != NULL && wcsstr(pv->StringVal, L".evtx") != NULL);
+
+    /* Read-only property rejected, wrong type rejected */
+    EVT_VARIANT setv;
+    memset(&setv, 0, sizeof setv);
+    setv.Type = EvtVarTypeUInt32;
+    setv.UInt32Val = 1;
+    SetLastError(0);
+    CHECK(!pSetChCfg(cfg, EvtChannelConfigIsolation, 0, &setv) && GetLastError() == ERROR_ACCESS_DENIED);
+    setv.Type = EvtVarTypeUInt32;
+    setv.UInt32Val = 123;
+    SetLastError(0);
+    CHECK(!pSetChCfg(cfg, EvtChannelLoggingConfigMaxSize, 0, &setv) && GetLastError() == 15023);
+
+    /* Stage multiple properties and verify not persisted until EvtSaveChannelConfig */
+    memset(&setv, 0, sizeof setv);
+    setv.Type = EvtVarTypeBoolean; setv.BooleanVal = FALSE;
+    CHECK(pSetChCfg(cfg, EvtChannelConfigEnabled, 0, &setv));
+    memset(&setv, 0, sizeof setv);
+    setv.Type = EvtVarTypeUInt64; setv.UInt64Val = 4194304ULL;
+    CHECK(pSetChCfg(cfg, EvtChannelLoggingConfigMaxSize, 0, &setv));
+    memset(&setv, 0, sizeof setv);
+    setv.Type = EvtVarTypeBoolean; setv.BooleanVal = TRUE;
+    CHECK(pSetChCfg(cfg, EvtChannelLoggingConfigRetention, 0, &setv));
+    CHECK(pSetChCfg(cfg, EvtChannelLoggingConfigAutoBackup, 0, &setv));
+    memset(&setv, 0, sizeof setv);
+    setv.Type = EvtVarTypeString; setv.StringVal = L"%SystemRoot%\\System32\\Winevt\\Logs\\Titania409.evtx";
+    CHECK(pSetChCfg(cfg, EvtChannelLoggingConfigLogFilePath, 0, &setv));
+    memset(&setv, 0, sizeof setv);
+    setv.Type = EvtVarTypeString; setv.StringVal = L"O:BAG:SYD:(A;;0x7;;;SY)";
+    CHECK(pSetChCfg(cfg, EvtChannelConfigAccess, 0, &setv));
+
+    EVT_HANDLE cfg_unsaved = pOpenChCfg(NULL, L"TitaniaTest/Operational", 0);
+    CHECK(cfg_unsaved != NULL);
+    CHECK(pGetChCfg(cfg_unsaved, EvtChannelConfigEnabled, 0, sizeof vbuf, pv, &used) && pv->BooleanVal == TRUE);
+    CHECK(pClose(cfg_unsaved));
+
+    /* Save and reopen to verify registry persistence roundtrip */
+    CHECK(pSaveChCfg(cfg, 0));
+    CHECK(pClose(cfg));
+
+    EVT_HANDLE cfg2 = pOpenChCfg(NULL, L"TitaniaTest/Operational", 0);
+    CHECK(cfg2 != NULL);
+    CHECK(pGetChCfg(cfg2, EvtChannelConfigEnabled, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeBoolean && pv->BooleanVal == FALSE);
+    CHECK(pGetChCfg(cfg2, EvtChannelLoggingConfigMaxSize, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeUInt64 && pv->UInt64Val == 4194304ULL);
+    CHECK(pGetChCfg(cfg2, EvtChannelLoggingConfigRetention, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeBoolean && pv->BooleanVal == TRUE);
+    CHECK(pGetChCfg(cfg2, EvtChannelLoggingConfigAutoBackup, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeBoolean && pv->BooleanVal == TRUE);
+    CHECK(pGetChCfg(cfg2, EvtChannelLoggingConfigLogFilePath, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeString && !wcscmp(pv->StringVal, L"%SystemRoot%\\System32\\Winevt\\Logs\\Titania409.evtx"));
+    CHECK(pGetChCfg(cfg2, EvtChannelConfigAccess, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeString && !wcscmp(pv->StringVal, L"O:BAG:SYD:(A;;0x7;;;SY)"));
+    CHECK(pClose(cfg2));
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\TitaniaTest/Operational");
+
+    /* 5. EvtOpenLog + EvtGetLogInfo + EvtExportLog + EvtArchiveExportedLog + EvtClearLog */
+    EVT_HANDLE logh = pOpenLog(NULL, L"Application", EvtOpenChannelPath);
+    CHECK(logh != NULL);
+    SetLastError(0);
+    CHECK(!pGetLogInfo(logh, EvtLogFileSize, 0, NULL, &used) &&
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && used == sizeof(EVT_VARIANT));
+    CHECK(pGetLogInfo(logh, EvtLogFileSize, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeUInt64 && pv->UInt64Val > 0);
+    CHECK(pGetLogInfo(logh, EvtLogNumberOfLogRecords, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeUInt64);
+    CHECK(pGetLogInfo(logh, EvtLogCreationTime, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeFileTime && pv->FileTimeVal > 0);
+    CHECK(pGetLogInfo(logh, EvtLogLastAccessTime, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeFileTime && pv->FileTimeVal > 0);
+    CHECK(pGetLogInfo(logh, EvtLogLastWriteTime, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeFileTime && pv->FileTimeVal > 0);
+    CHECK(pGetLogInfo(logh, EvtLogFull, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeBoolean && pv->BooleanVal == FALSE);
+    CHECK(pClose(logh));
+
+    WCHAR tmp_dir[MAX_PATH] = { 0 }, exp_path[MAX_PATH] = { 0 }, clr_path[MAX_PATH] = { 0 };
+    CHECK(GetTempPathW(MAX_PATH, tmp_dir) > 0);
+    swprintf(exp_path, MAX_PATH, L"%stitania_evt_exp_%lu.evtx", tmp_dir, GetCurrentProcessId());
+    swprintf(clr_path, MAX_PATH, L"%stitania_evt_clr_%lu.evtx", tmp_dir, GetCurrentProcessId());
+    DeleteFileW(exp_path);
+    DeleteFileW(clr_path);
+
+    CHECK(pExportLog(NULL, L"Application", L"*", exp_path, EvtExportLogChannelPath));
+    SetLastError(0);
+    CHECK(!pExportLog(NULL, L"Application", L"*", exp_path, EvtExportLogChannelPath) && GetLastError() == ERROR_FILE_EXISTS);
+    EVT_HANDLE flog = pOpenLog(NULL, exp_path, EvtOpenFilePath);
+    CHECK(flog != NULL);
+    CHECK(pGetLogInfo(flog, EvtLogFileSize, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeUInt64 && pv->UInt64Val == 4096);
+    CHECK(pGetLogInfo(flog, EvtLogNumberOfLogRecords, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeUInt64 && pv->UInt64Val == 0);
+    CHECK(pClose(flog));
+    CHECK(pArchiveLog(NULL, exp_path, 0, 0));
+    CHECK(pClearLog(NULL, L"Setup", clr_path, 0));
+
+    /* 6. EvtQuery + EvtNext + EvtGetQueryInfo + EvtCreateRenderContext + EvtCreateBookmark + EvtRender */
+    EVT_HANDLE q_empty = pQuery(NULL, L"Setup", L"*", EvtQueryChannelPath | EvtQueryForwardDirection);
+    CHECK(q_empty != NULL);
+    SetLastError(0);
+    CHECK(!pGetQInfo(q_empty, EvtQueryNames, 0, NULL, &used) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && used > sizeof(EVT_VARIANT));
+    CHECK(pGetQInfo(q_empty, EvtQueryNames, sizeof vbuf, pv, &used) &&
+          pv->Type == (EvtVarTypeString | EVT_VARIANT_TYPE_ARRAY) && pv->Count == 1 && !wcscmp(pv->StringArr[0], L"Setup"));
+    CHECK(pGetQInfo(q_empty, EvtQueryStatuses, sizeof vbuf, pv, &used) &&
+          pv->Type == (EvtVarTypeUInt32 | EVT_VARIANT_TYPE_ARRAY) && pv->Count == 1 && pv->UInt32Arr[0] == ERROR_SUCCESS);
+    EVT_HANDLE ev_arr[4] = { 0 };
+    DWORD ret_cnt = 99;
+    SetLastError(0);
+    CHECK(!pNext(q_empty, 4, ev_arr, 0, 0, &ret_cnt) && GetLastError() == ERROR_NO_MORE_ITEMS && ret_cnt == 0);
+    CHECK(pClose(q_empty));
+
+    /* Query exported .evtx file */
+    EVT_HANDLE q_file = pQuery(NULL, exp_path, L"*", EvtQueryFilePath);
+    CHECK(q_file != NULL);
+    ret_cnt = 99;
+    SetLastError(0);
+    CHECK(!pNext(q_file, 4, ev_arr, 0, 0, &ret_cnt) && GetLastError() == ERROR_NO_MORE_ITEMS && ret_cnt == 0);
+    CHECK(pClose(q_file));
+    DeleteFileW(exp_path);
+    DeleteFileW(clr_path);
+
+    /* Query classic log TTLog (populated earlier in test_readwrite) to exercise real EvtRender(EventValues/EventXml/Bookmark) */
+    EVT_HANDLE q_tt = pQuery(NULL, L"TTLog", L"*", EvtQueryChannelPath | EvtQueryForwardDirection);
+    CHECK(q_tt != NULL);
+    ret_cnt = 0;
+    CHECK(pNext(q_tt, 1, ev_arr, 0, 0, &ret_cnt) && ret_cnt == 1 && ev_arr[0] != NULL);
+    if (ret_cnt == 1 && ev_arr[0]) {
+        EVT_HANDLE rc_sys = pCreateRC(0, NULL, EvtRenderContextSystem);
+        CHECK(rc_sys != NULL);
+        DWORD prop_cnt = 0;
+        used = 0;
+        SetLastError(0);
+        CHECK(!pRender(rc_sys, ev_arr[0], EvtRenderEventValues, 0, NULL, &used, &prop_cnt) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && used >= EvtSystemPropertyIdEND * sizeof(EVT_VARIANT));
+        BYTE rbuf[2048];
+        CHECK(pRender(rc_sys, ev_arr[0], EvtRenderEventValues, sizeof rbuf, rbuf, &used, &prop_cnt) &&
+              prop_cnt == EvtSystemPropertyIdEND);
+        PEVT_VARIANT sv = (PEVT_VARIANT)rbuf;
+        CHECK(sv[EvtSystemChannel].Type == EvtVarTypeString && !wcscmp(sv[EvtSystemChannel].StringVal, L"TTLog"));
+        CHECK(sv[EvtSystemEventRecordId].Type == EvtVarTypeUInt64 && sv[EvtSystemEventRecordId].UInt64Val >= 1);
+        CHECK(pClose(rc_sys));
+
+        LPCWSTR xpaths[2] = { L"Event/System/Channel", L"Event/System/EventID" };
+        EVT_HANDLE rc_val = pCreateRC(2, xpaths, EvtRenderContextValues);
+        CHECK(rc_val != NULL);
+        CHECK(pRender(rc_val, ev_arr[0], EvtRenderEventValues, sizeof rbuf, rbuf, &used, &prop_cnt) && prop_cnt == 2);
+        CHECK(sv[0].Type == EvtVarTypeString && !wcscmp(sv[0].StringVal, L"TTLog"));
+        CHECK(sv[1].Type == EvtVarTypeUInt16 && sv[1].UInt16Val > 0);
+        CHECK(pClose(rc_val));
+
+        /* Render XML */
+        used = 0; prop_cnt = 0;
+        SetLastError(0);
+        CHECK(!pRender(NULL, ev_arr[0], EvtRenderEventXml, 0, NULL, &used, &prop_cnt) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && used > 20);
+        WCHAR xbuf[1024];
+        CHECK(pRender(NULL, ev_arr[0], EvtRenderEventXml, sizeof xbuf, xbuf, &used, &prop_cnt) &&
+              wcsstr(xbuf, L"<Event ") != NULL && wcsstr(xbuf, L"<Channel>TTLog</Channel>") != NULL);
+
+        /* EvtGetEventInfo & EvtFormatMessage */
+        CHECK(pGetEvInfo(ev_arr[0], EvtEventPath, sizeof vbuf, pv, &used) &&
+              pv->Type == EvtVarTypeString && !wcscmp(pv->StringVal, L"TTLog"));
+        WCHAR fbuf[128];
+        DWORD fused = 0;
+        CHECK(pFmtMsg(NULL, ev_arr[0], 0, 0, NULL, EvtFormatMessageChannel, 128, fbuf, &fused) &&
+              !wcscmp(fbuf, L"TTLog"));
+
+        /* Bookmark creation, empty render, EvtUpdateBookmark, updated XML render */
+        EVT_HANDLE bm = pCreateBM(NULL);
+        CHECK(bm != NULL);
+        WCHAR bbuf[512];
+        used = 0; prop_cnt = 0;
+        SetLastError(0);
+        CHECK(!pRender(NULL, bm, EvtRenderBookmark, 0, NULL, &used, &prop_cnt) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && used == (wcslen(L"<BookmarkList></BookmarkList>") + 1) * sizeof(WCHAR));
+        CHECK(pRender(NULL, bm, EvtRenderBookmark, sizeof bbuf, bbuf, &used, &prop_cnt) &&
+              !wcscmp(bbuf, L"<BookmarkList></BookmarkList>"));
+        CHECK(pUpdateBM(bm, ev_arr[0]));
+        CHECK(pRender(NULL, bm, EvtRenderBookmark, sizeof bbuf, bbuf, &used, &prop_cnt) &&
+              wcsstr(bbuf, L"Channel='TTLog'") != NULL && wcsstr(bbuf, L"RecordId='") != NULL);
+        CHECK(pSeek(q_tt, 0, bm, 0, EvtSeekRelativeToBookmark));
+        CHECK(pClose(bm));
+        CHECK(pClose(ev_arr[0]));
+    }
+    CHECK(pClose(q_tt));
+
+    /* Bookmark from XML + malformed XML extended status */
+    const WCHAR *bm_xml = L"<BookmarkList><Bookmark Channel='Application' RecordId='42' IsCurrent='true'/></BookmarkList>";
+    EVT_HANDLE bm2 = pCreateBM(bm_xml);
+    CHECK(bm2 != NULL);
+    WCHAR bm_out[512];
+    DWORD bm_used = 0, bm_pc = 0;
+    CHECK(pRender(NULL, bm2, EvtRenderBookmark, sizeof bm_out, bm_out, &bm_used, &bm_pc) && !wcscmp(bm_out, bm_xml));
+    CHECK(pClose(bm2));
+    SetLastError(0);
+    CHECK(!pCreateBM(L"not valid bookmark xml") && GetLastError() == 15008 /* ERROR_EVT_MALFORMED_XML_TEXT */);
+    WCHAR esbuf[256];
+    DWORD esused = 0;
+    CHECK(pExtStatus(0, NULL, &esused) == ERROR_INSUFFICIENT_BUFFER && esused > 1);
+    CHECK(pExtStatus(256, esbuf, &esused) == ERROR_SUCCESS && esused > 1 && esbuf[0] != 0);
+
+    /* 7. Publishers: EvtOpenPublisherEnum / EvtNextPublisherId / EvtOpenPublisherMetadata / EvtGetPublisherMetadataProperty */
+    EVT_HANDLE penum = pOpenPubEnum(NULL, 0);
+    CHECK(penum != NULL);
+    int seen_evtlog_pub = 0;
+    for (;;) {
+        WCHAR pbuf[260];
+        DWORD pused = 0;
+        if (!pNextPub(penum, 260, pbuf, &pused)) {
+            CHECK(GetLastError() == ERROR_NO_MORE_ITEMS);
+            break;
+        }
+        if (!_wcsicmp(pbuf, L"Microsoft-Windows-Eventlog")) seen_evtlog_pub = 1;
+    }
+    CHECK(seen_evtlog_pub);
+    CHECK(pClose(penum));
+
+    SetLastError(0);
+    CHECK(!pOpenPubMeta(NULL, L"NoSuchPublisher409", NULL, 0, 0) && GetLastError() == 15002);
+    EVT_HANDLE pmeta = pOpenPubMeta(NULL, L"Microsoft-Windows-Eventlog", NULL, 0, 0);
+    CHECK(pmeta != NULL);
+    CHECK(pGetPubMeta(pmeta, EvtPublisherMetadataPublisherGuid, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeGuid && pv->GuidVal != NULL && pv->GuidVal->Data1 == 0xfc65ddd8u);
+    CHECK(pGetPubMeta(pmeta, EvtPublisherMetadataChannelReferences, 0, sizeof vbuf, pv, &used) &&
+          pv->Type == EvtVarTypeEvtHandle && pv->EvtHandleVal != NULL);
+    DWORD oa_sz = 99;
+    CHECK(pGetOASz(pv->EvtHandleVal, &oa_sz) && oa_sz == 0);
+    CHECK(pClose(pv->EvtHandleVal));
+    CHECK(pClose(pmeta));
+
+    /* 8. Safe guest memory probing on PAGE_NOACCESS */
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(guard != NULL);
+    if (guard) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(guard + 4096, 4096, PAGE_NOACCESS, &oldp));
+        guard[4095] = 'A';
+        SetLastError(0);
+        CHECK(!pOpenChCfg(NULL, (LPCWSTR)(guard + 4095), 0) && GetLastError() == ERROR_NOACCESS);
+        EVT_HANDLE ce2 = pOpenChEnum(NULL, 0);
+        CHECK(ce2 != NULL);
+        SetLastError(0);
+        CHECK(!pNextCh(ce2, 0, NULL, (PDWORD)(guard + 4096)) && GetLastError() == ERROR_NOACCESS);
+        CHECK(pClose(ce2));
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
 }
 
 /* Topic 385: Concurrent read-only readers (O_RDONLY + LOCK_SH) and empty-log reclaim append (live == 0). */
@@ -607,6 +1079,7 @@ int main(int argc, char **argv)
     test_reader_race();
     test_concurrent_readers_and_empty_reclaim();
     test_evt_subscribe();
+    test_wevtapi();
     if (fails) { printf("EVENTLOG FAILED (%d)\n", fails); return 1; }
     printf("EVENTLOG OK\n");
     return 0;
