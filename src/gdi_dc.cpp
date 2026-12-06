@@ -612,22 +612,27 @@ void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
 {
     if (!dc->surface || !dc->surface->window_surface) return;
     /* only what the DC can reach changed (a BeginPaint DC: the update region; also clip region and surface bounds);
-     * the damage sent to the compositor stays as small as the paint */
-    x0 = std::max<int>(x0, std::max<int>(0, dc->origin.x + dc->vis.left));
-    y0 = std::max<int>(y0, std::max<int>(0, dc->origin.y + dc->vis.top));
-    x1 = std::min<int>(x1, std::min<int>(dc->surface->w, dc->origin.x + dc->vis.right));
-    y1 = std::min<int>(y1, std::min<int>(dc->surface->h, dc->origin.y + dc->vis.bottom));
+     * compute translated bounds in int64_t so INT_MAX/INT_MIN clip regions on child windows cannot overflow */
+    int64_t lx0 = x0, ly0 = y0, lx1 = x1, ly1 = y1;
+    lx0 = std::max<int64_t>(lx0, std::max<int64_t>(0, (int64_t)dc->origin.x + dc->vis.left));
+    ly0 = std::max<int64_t>(ly0, std::max<int64_t>(0, (int64_t)dc->origin.y + dc->vis.top));
+    lx1 = std::min<int64_t>(lx1, std::min<int64_t>(dc->surface->w, (int64_t)dc->origin.x + dc->vis.right));
+    ly1 = std::min<int64_t>(ly1, std::min<int64_t>(dc->surface->h, (int64_t)dc->origin.y + dc->vis.bottom));
     if (dc->visrgn) {
         pixman_box32_t *e = pixman_region32_extents(dc->visrgn);
-        x0 = std::max(x0, e->x1); y0 = std::max(y0, e->y1); x1 = std::min(x1, e->x2); y1 = std::min(y1, e->y2);
+        lx0 = std::max<int64_t>(lx0, e->x1); ly0 = std::max<int64_t>(ly0, e->y1);
+        lx1 = std::min<int64_t>(lx1, e->x2); ly1 = std::min<int64_t>(ly1, e->y2);
     }
     if (dc->s.clip) {
         if (!pixman_region32_not_empty(&dc->s.clip->r)) return;
         pixman_box32_t *ce = pixman_region32_extents(&dc->s.clip->r);
-        x0 = std::max<int>(x0, dc->origin.x + ce->x1); y0 = std::max<int>(y0, dc->origin.y + ce->y1);
-        x1 = std::min<int>(x1, dc->origin.x + ce->x2); y1 = std::min<int>(y1, dc->origin.y + ce->y2);
+        lx0 = std::max<int64_t>(lx0, (int64_t)dc->origin.x + ce->x1);
+        ly0 = std::max<int64_t>(ly0, (int64_t)dc->origin.y + ce->y1);
+        lx1 = std::min<int64_t>(lx1, (int64_t)dc->origin.x + ce->x2);
+        ly1 = std::min<int64_t>(ly1, (int64_t)dc->origin.y + ce->y2);
     }
-    if (x0 >= x1 || y0 >= y1) return;
+    if (lx0 >= lx1 || ly0 >= ly1) return;
+    x0 = (int)lx0; y0 = (int)ly0; x1 = (int)lx1; y1 = (int)ly1;
     if (!dc->has_dirty) { dc->dirty = { x0, y0, x1, y1 }; dc->has_dirty = true; return; }
     dc->dirty.left = std::min<LONG>(dc->dirty.left, x0); dc->dirty.top = std::min<LONG>(dc->dirty.top, y0);
     dc->dirty.right = std::max<LONG>(dc->dirty.right, x1); dc->dirty.bottom = std::max<LONG>(dc->dirty.bottom, y1);
@@ -640,12 +645,11 @@ void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out)
     pixman_region32_init_rect(out, x0, y0, (unsigned)std::max(0, x1 - x0), (unsigned)std::max(0, y1 - y0));
     if (dc->visrgn) pixman_region32_intersect(out, out, dc->visrgn);   /* window DCs: children, siblings, the update region */
     if (dc->s.clip) {
-        pixman_region32_t c;
-        pixman_region32_init(&c);
-        pixman_region32_copy(&c, &dc->s.clip->r);
-        pixman_region32_translate(&c, dc->origin.x, dc->origin.y);
-        pixman_region32_intersect(out, out, &c);
-        pixman_region32_fini(&c);
+        /* Translate the bounded surface rect out instead of dc->s.clip->r so INT_MAX/INT_MIN
+         * clip regions on child windows cannot overflow pixman_region32_translate (also avoids copying clip). */
+        pixman_region32_translate(out, -dc->origin.x, -dc->origin.y);
+        pixman_region32_intersect(out, out, &dc->s.clip->r);
+        pixman_region32_translate(out, dc->origin.x, dc->origin.y);
     }
 }
 static inline uint32_t rop2(int r, uint32_t p, uint32_t d)

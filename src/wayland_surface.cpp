@@ -79,7 +79,7 @@ static void send_full_damage(struct wl_surface *s)
 void tt_wl::attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
-    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && !ww->gdi[ww->gdi_last].writing && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].writing && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
         tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
         if (g->busy > 0 && ww->attached_buf == g->b) {
             /* Never re-attach an already-busy wl_buffer: refcounting compositors only emit
@@ -197,6 +197,12 @@ static inline bool rect_empty(const RECT &r) { return r.right <= r.left || r.bot
 static inline RECT rect_union(const RECT &a, const RECT &b)
 {
     return { std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right), std::max(a.bottom, b.bottom) };
+}
+static inline RECT rect_merge_nonempty(const RECT &a, const RECT &b)
+{
+    if (rect_empty(a)) return b;
+    if (rect_empty(b)) return a;
+    return rect_union(a, b);
 }
 static inline bool rects_overlap(const RECT &a, const RECT &b)
 {
@@ -375,8 +381,8 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
             if (wl_surface_get_version(ww->surface) >= 4) {
                 wl_surface_damage_buffer(ww->surface, c.left, c.top, c.right - c.left, c.bottom - c.top);
             } else {
-                int sw = ww->surf_w > 0 ? ww->surf_w : g->w;
-                int sh = ww->surf_h > 0 ? ww->surf_h : g->h;
+                int sw = (ww->viewport && ww->surf_w > 0) ? ww->surf_w : g->w;
+                int sh = (ww->viewport && ww->surf_h > 0) ? ww->surf_h : g->h;
                 double sx = (double)sw / g->w, sy = (double)sh / g->h;
                 int32_t sx1 = std::max<int32_t>(0, std::min<int32_t>(sw, (int32_t)floor(c.left * sx)));
                 int32_t sy1 = std::max<int32_t>(0, std::min<int32_t>(sh, (int32_t)floor(c.top * sy)));
@@ -430,15 +436,16 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
         RECT pdmg = ww->pend_damage;
         ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
         if (!pfull && pseq != ww->gdi_committed_seq + 1) pfull = true;
+        compose_snap cs;
+        if (!pcomposed) snap_compose_locked(ww, cs);
+        uint32_t eff_gen = pcomposed ? pcgen : cs.gen;
         tt_wl_window::gdi_rect_list copy_list = {};
-        if (!g->valid || g->compose_gen != pcgen || g->dirty.full || pfull) {
+        if (!g->valid || g->compose_gen != eff_gen || g->dirty.full || pfull) {
             copy_list.full = true;
         } else {
             copy_list = g->dirty;
             gdi_rects_add(copy_list, &pdmg, pw, ph);
         }
-        compose_snap cs;
-        if (!pcomposed) snap_compose_locked(ww, cs);
         g->writing = true;
         uint32_t *dst_px = g->px;
         tt_wl_unlock();
@@ -456,13 +463,14 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
         if (pseq >= min_seq && pseq > ww->gdi_committed_seq) {
             ww->gdi_committed_seq = pseq;
             ww->gdi_last = slot;
-            gdi_mark_committed_locked(ww, slot, pcomposed ? pcgen : cs.gen, pfull ? NULL : &pdmg);
+            gdi_mark_committed_locked(ww, slot, eff_gen, pfull ? NULL : &pdmg);
             if (ww->configured && ww->shown && ww->surface) {
                 gdi_commit(ww, g, pfull ? NULL : &pdmg);
                 need_flush = true;
                 break;
             }
         } else {
+            if (ww->gdi_last == slot) ww->gdi_last = -1;
             g->valid = false;
             g->dirty.full = true;
             g->dirty.count = 0;
@@ -723,8 +731,9 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
     if (seq && seq < __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
-    uint64_t my_seq = seq ? seq : (std::max(ww->gdi_committed_seq, ww->pend_seq) + 1);
-    if ((!ww->surface && !ww->win) || my_seq < __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE) || my_seq <= ww->gdi_committed_seq) {
+    uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+    uint64_t my_seq = seq ? seq : (std::max({ ww->gdi_committed_seq, ww->pend_seq, min_seq ? min_seq - 1 : 0 }) + 1);
+    if ((!ww->surface && !ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
         tt_wl_unlock();
         return;
     }
@@ -740,7 +749,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h || ww->pend_alpha != want_alpha || ww->pend_compose_gen != cs.gen)
                 has_dmg = false;
             else
-                dmg = rect_union(dmg, rect_clamp(ww->pend_damage, w, h));
+                dmg = rect_merge_nonempty(dmg, rect_clamp(ww->pend_damage, w, h));
             free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
         }
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
@@ -766,14 +775,14 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             if (freed) flush();
             return;
         }
-        uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+        min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
         if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq) {
             ww->gdi_committed_seq = my_seq;
             ww->gdi_last = pick;
             gdi_mark_committed_locked(ww, pick, cs.gen, has_dmg ? &dmg : NULL);
             if (want_alpha && tt_debug > 1) {   /* layered window: what the corners and the centre carry */
                 static int shown;
-                if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
+                if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + std::min(2, w - 1)], px[(long)(h / 2) * pitch + w / 2]);
             }
             if (ww->configured && ww->shown && ww->surface) {
                 gdi_commit(ww, g, has_dmg ? &dmg : NULL);
@@ -786,6 +795,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
                 return;
             }
         } else {
+            if (ww->gdi_last == pick) ww->gdi_last = -1;
             g->valid = false;
             g->dirty.full = true;
             g->dirty.count = 0;
@@ -805,7 +815,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     full_list.full = true;
     copy_and_compose_rects(buf, px, w, h, pitch, cs, full_list);
     tt_wl_lock();
-    uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+    min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
     if ((!ww->surface && !ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
         tt_wl_unlock();
         free(buf);
@@ -817,7 +827,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h || ww->pend_alpha != want_alpha || ww->pend_compose_gen != cs.gen)
             has_dmg = false;
         else
-            dmg = rect_union(dmg, rect_clamp(ww->pend_damage, w, h));
+            dmg = rect_merge_nonempty(dmg, rect_clamp(ww->pend_damage, w, h));
         free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
     }
     /* Re-check for a free buffer so ww->pend is never stranded if all buffers released while unlocked. */
@@ -862,6 +872,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
                 return;
             }
         } else {
+            if (ww->gdi_last == pick) ww->gdi_last = -1;
             g->valid = false;
             g->dirty.full = true;
             g->dirty.count = 0;
