@@ -2123,11 +2123,25 @@ static void test_dpa_dsa(void)
     /* regression (#24): cloning an empty DPA succeeds cleanly */
     HDPA ec = DPA_Clone(c, NULL);
     CHECK(ec && DPA_GetPtrCount(ec) == 0);
+    /* regression (Topic 396): DPA_Grow(INT_MAX) and extreme index must not overflow */
+    CHECK(DPA_Grow(ec, 0x7FFFFFFF));
+    CHECK(!DPA_SetPtr(ec, 0x7FFFFFFF, (void *)1));
+    CHECK(!DPA_SetPtr(ec, 0x7FFFFFF0, (void *)1));
     CHECK(DPA_Destroy(ec));
     CHECK(DPA_Destroy(c) && DPA_Destroy(m) && DPA_Destroy(d));
     /* DSA: fixed-size items */
     HDSA s = DSA_Create(sizeof(int) * 2, 2);
     CHECK(s != NULL && DSA_GetItemCount(s) == 0);
+    /* regression (Topic 396): cloning an empty DSA and huge item_size overflow guard */
+    HDSA es = DSA_Clone(s);
+    CHECK(es != NULL && DSA_GetItemCount(es) == 0 && DSA_Destroy(es));
+    HDSA huge = DSA_Create(0x40000000, 0x40000000);
+    if (huge) {
+        int dummy = 0;
+        CHECK(!DSA_SetItem(huge, 0x40000000, &dummy));
+        CHECK(!DSA_SetItem(huge, 0x7FFFFFF0, &dummy));
+        CHECK(DSA_Destroy(huge));
+    }
     int a[2] = { 1, 2 }, b2[2] = { 3, 4 }, out[2] = { 0 };
     CHECK(DSA_InsertItem(s, 0, a) == 0 && DSA_InsertItem(s, 0, b2) == 0 && DSA_InsertItem(s, 99, a) == 2);
     CHECK(DSA_GetItemCount(s) == 3 && DSA_GetItem(s, 0, out) && out[0] == 3 && out[1] == 4);
