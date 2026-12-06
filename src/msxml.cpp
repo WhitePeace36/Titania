@@ -2556,17 +2556,23 @@ struct XslProcessor final : IXSLProcessor {
         {
             tt::ScopedLock l(io_lock);
             in_ref = input;
-            out_ref = output;
             if (in_ref) io_pinners.push_back({ in_ref, self });
+        }
+        if (!in_ref) return E_FAIL;
+        in_ref->AddRef();
+        unpin_io(in_ref, self);
+        /* snapshot/pin output only after in_ref->AddRef() completes so a same-thread
+         * reentrant put_output() inside in_ref->AddRef() cannot destroy out_ref first */
+        {
+            tt::ScopedLock l(io_lock);
+            out_ref = output;
             if (out_ref) io_pinners.push_back({ out_ref, self });
         }
-        if (in_ref) { in_ref->AddRef(); unpin_io(in_ref, self); }
         if (out_ref) { out_ref->AddRef(); unpin_io(out_ref, self); }
         struct Rel {
             IXMLDOMNode *in_r; IUnknown *out_r; ISequentialStream_ *st;
             ~Rel() { if (st) st->Release(); if (out_r) out_r->Release(); if (in_r) in_r->Release(); }
         } rel = { in_ref, out_ref, NULL };
-        if (!in_ref) return E_FAIL;
         NodeProbe inp(in_ref);
         bool out_is_doc = false;
         if (out_ref) {

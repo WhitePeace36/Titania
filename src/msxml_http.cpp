@@ -364,41 +364,44 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (hr_body < 0) return hr_body;
         HWND w = as ? thread_window() : NULL;
         tt_http_req *r = NULL;
-        {
-            tt::ScopedLock l(mu);
-            if (state != LOADING || !xfer_done) return E_FAIL;
-            if (async_mode && !w) {
-                /* reentrant open() switched to async while reading body */
-                as = true;
-            } else {
-                as = async_mode;
-            }
-        }
-        if (as && !w) w = thread_window();
-        {
-            tt::ScopedLock l(mu);
-            HRESULT hr = start_locked(data, &r);
-            if (hr < 0) return hr;
-            as = async_mode;
-            if (as) {
-                pthread_t th;
-                Job *j = w ? new Job{ this, r, gen, w } : NULL;
-                AddRef();   /* the worker's reference, handed back to this thread with its last change */
-                if (j && !pthread_create(&th, NULL, worker, j)) {
-                    pthread_detach(th);
-                    cur = r; xfer_done = false; sender = pthread_self();
-                    return S_OK;
+        unsigned g = 0;
+        for (;;) {
+            bool need_wnd = false;
+            {
+                tt::ScopedLock l(mu);
+                if (state != LOADING || !xfer_done) return E_FAIL;
+                if (async_mode && !w) {
+                    need_wnd = true;
+                } else {
+                    HRESULT hr = start_locked(data, &r);
+                    if (hr < 0) return hr;
+                    as = async_mode;
+                    if (as) {
+                        pthread_t th;
+                        Job *j = w ? new Job{ this, r, gen, w } : NULL;
+                        AddRef();   /* the worker's reference, handed back to this thread with its last change */
+                        if (j && !pthread_create(&th, NULL, worker, j)) {
+                            pthread_detach(th);
+                            cur = r; xfer_done = false; sender = pthread_self();
+                            return S_OK;
+                        }
+                        __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);   /* we hold another: not the last */
+                        delete j;
+                        tt_http_stop(r); delete r;
+                        return E_OUTOFMEMORY;
+                    }
+                    /* synchronous: register cur/xfer_done/g atomically under the same lock as start_locked() */
+                    cur = r; xfer_done = false; g = gen;
+                    break;
                 }
-                __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);   /* we hold another: not the last */
-                delete j;
-                tt_http_stop(r); delete r;
-                return E_OUTOFMEMORY;
+            }
+            if (need_wnd) {
+                w = thread_window();
+                if (!w) return E_OUTOFMEMORY;
             }
         }
         /* synchronous: abort() or open() from another thread (or a callback) cancels the transfer through
          * `cur` and bumps the generation; nothing of this request is stored after that */
-        unsigned g;
-        { tt::ScopedLock l(mu); cur = r; xfer_done = false; g = gen; }
         auto live = [&] { return gen == g; };   /* mu held */
         HRESULT hr = S_OK;
         if (!tt_http_wait_headers(r)) hr = send_error(r->err);

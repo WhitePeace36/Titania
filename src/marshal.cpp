@@ -456,7 +456,7 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::I
     m->Release();
     if (hr < 0) return hr;
     uint64_t end = tell(st);
-    h.size = end >= start + sizeof h ? (DWORD)(end - start - sizeof h) : 0;   /* the size goes in once the data is written */
+    h.size = (end >= start && end - start >= sizeof h) ? (DWORD)(end - start - sizeof h) : 0;   /* the size goes in once the data is written */
     st->Seek((int64_t)start, 0 /* STREAM_SEEK_SET */, nullptr);
     hr = write_all(st, &h, sizeof h);
     st->Seek((int64_t)end, 0, nullptr);

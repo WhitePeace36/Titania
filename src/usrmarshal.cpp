@@ -436,7 +436,16 @@ static unsigned char *safearray_marshal_d(ULONG *flags, unsigned char *buf, SAFE
         break;
     case SF_VARIANT: for (ULONG i = 0; i < cells && !*err; i++) buf = variant_marshal_d(flags, buf, (VARIANT *)sa->pvData + i, depth + 1, err); break;
     case SF_I8: buf = align_ptr(buf, 7); [[fallthrough]];
-    default: memcpy(buf, sa->pvData, (size_t)cells * sa->cbElements); buf += (size_t)cells * sa->cbElements; break;
+    default: {
+        uint64_t total = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sa->cbElements, &total) || total > SIZE_MAX) {
+            *err = RPC_S_INVALID_BOUND;
+            return buf;
+        }
+        if (total) memcpy(buf, sa->pvData, (size_t)total);
+        buf += (size_t)total;
+        break;
+    }
     }
     return buf;
 }
