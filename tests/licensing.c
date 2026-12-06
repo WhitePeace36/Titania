@@ -1074,13 +1074,17 @@ static void test_apphelp(void *bad)
             CHECK(pFirstChild(pdb, 0) == 0); /* closed handle */
             CHECK(pFirstChild(NULL, 0) == 0);
 
-            /* Re-open via DOS_PATH and NT_PATH */
+            /* Re-open via DOS_PATH, NT_PATH (\??\ and L6 \DosDevices\) */
+            WCHAR dosdev_path[MAX_PATH + 16];
+            swprintf(dosdev_path, MAX_PATH + 16, L"\\DosDevices\\%ls", sdb_path);
             PDB_ pdb2 = pOpenDb(sdb_path, 0);
             PDB_ pdb3 = pOpenDb(nt_path, 1 /* NT_PATH */);
-            CHECK(pdb2 != NULL && pdb3 != NULL && pdb2 != pdb3);
-            CHECK(pFirstChild(pdb2, 0) == 0 && pFirstChild(pdb3, 0) == 0);
+            PDB_ pdb4 = pOpenDb(dosdev_path, 1 /* NT_PATH */);
+            CHECK(pdb2 != NULL && pdb3 != NULL && pdb4 != NULL && pdb2 != pdb3 && pdb3 != pdb4);
+            CHECK(pFirstChild(pdb2, 0) == 0 && pFirstChild(pdb3, 0) == 0 && pFirstChild(pdb4, 0) == 0);
             pCloseDb(pdb2);
             pCloseDb(pdb3);
+            pCloseDb(pdb4);
 
             /* Write real SDB binary with header + TAG_TYPE_LIST (0x7001, size 10) -> DWORD (0x4001) + WORD (0x3002) */
             BYTE sdb_bytes[28];
@@ -1188,6 +1192,30 @@ static void test_apphelp(void *bad)
             memset(lbuf, 0, sizeof(lbuf));
             CHECK(pGetLayers(test_exe, lbuf, &lsz, 1) == TRUE &&
                   lsz == need && wcscmp(lbuf, L"WINXPSP3 256COLOR") == 0);
+
+            /* L5: SdbGetPermLayerKeys must NOT clobber *size when layers is unwritable */
+            {
+                DWORD sentinel = sizeof(lbuf);
+                SetLastError(0);
+                CHECK(!pGetLayers(test_exe, (LPWSTR)bad, &sentinel, 1) &&
+                      GetLastError() == ERROR_NOACCESS && sentinel == sizeof(lbuf));
+            }
+
+            /* M6: SetPermLayerState dwFlags signifiers ('~' = 0x4) & invalid flag rejection */
+            SetLastError(0);
+            CHECK(!pSetState(test_exe, L"RUNASADMIN", 0x8u, FALSE, TRUE) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!pSetState(test_exe, NULL, 0, FALSE, TRUE) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(pSetState(test_exe, NULL, 0x4u /* '~' */, FALSE, TRUE) == TRUE);
+            lsz = sizeof(lbuf);
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 1) == TRUE &&
+                  wcscmp(lbuf, L"~ WINXPSP3 256COLOR") == 0);
+            CHECK(pSetState(test_exe, NULL, 0x4u /* '~' */, FALSE, FALSE) == TRUE);
+            lsz = sizeof(lbuf);
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 1) == TRUE &&
+                  wcscmp(lbuf, L"WINXPSP3 256COLOR") == 0);
 
             /* SetPermLayerState add, case-insensitive dedup, remove */
             CHECK(pSetState(test_exe, L"RUNASADMIN", 0, FALSE, TRUE) == TRUE);

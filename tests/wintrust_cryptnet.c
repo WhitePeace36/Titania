@@ -1587,6 +1587,20 @@ static void test_cryptsp_capi(void)
             CryptDestroyKey(rsa_k);
         }
 
+        /* M5: non-DATA_ENCRYPT key (e.g. CALG_HMAC) rejected with NTE_BAD_KEY */
+        {
+            struct { BLOBHEADER hdr; DWORD key_len; BYTE key[16]; } hblob;
+            memcpy(&hblob, &blob, sizeof hblob);
+            hblob.hdr.aiKeyAlg = CALG_HMAC;
+            HCRYPTKEY hmackey = 0;
+            if (CryptImportKey(prov, (const BYTE *)&hblob, sizeof hblob, 0, CRYPT_IPSEC_HMAC_KEY, &hmackey) && hmackey) {
+                SetLastError(0);
+                CHECK(!pHashKey(h_err, hmackey, 0) && GetLastError() == (DWORD)NTE_BAD_KEY,
+                      "M5: CALG_HMAC non-encrypt key rejected");
+                CryptDestroyKey(hmackey);
+            }
+        }
+
         CryptDestroyHash(h_err);
         CryptDestroyHash(h_le); CryptDestroyHash(h_be);
         CryptDestroyHash(h_ref_le); CryptDestroyHash(h_ref_be);
@@ -1610,16 +1624,16 @@ static void test_cryptsp_capi(void)
               !strcmp(na, "Microsoft Base Cryptographic Provider v1.0"),
               "GetDefaultProviderA sees CryptSetProviderA value '%s'", na);
 
-        /* Verify registry persistence under HKCU */
+        /* H1: Verify real Windows HKCU path (Software\Microsoft\Cryptography\Provider Type 001) */
         HKEY hk = NULL;
         CHECK(RegOpenKeyExW(HKEY_CURRENT_USER,
-                            L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001",
-                            0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL, "HKCU Type 001 key exists");
+                            L"SOFTWARE\\Microsoft\\Cryptography\\Provider Type 001",
+                            0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL, "H1: HKCU Provider Type 001 key exists");
         if (hk) {
             DWORD rtype = 0, cb = sizeof nw;
             CHECK(RegQueryValueExW(hk, L"Name", NULL, &rtype, (BYTE *)nw, &cb) == ERROR_SUCCESS &&
                   rtype == REG_SZ && !wcscmp(nw, L"Microsoft Base Cryptographic Provider v1.0"),
-                  "HKCU Type 001 Name matches");
+                  "H1: HKCU Provider Type 001 Name matches");
             RegCloseKey(hk);
         }
 
@@ -1629,15 +1643,28 @@ static void test_cryptsp_capi(void)
               !wcscmp(nw, L"Microsoft Enhanced Cryptographic Provider v1.0"),
               "GetDefaultProviderW sees CryptSetProviderW value");
 
-        CHECK(pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT), "delete user default");
+        /* M4: CryptSetProviderExA ignores unreadable prov_name under CRYPT_DELETE_DEFAULT */
+        CHECK(pSetExA((LPCSTR)(ULONG_PTR)0x1, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT),
+              "M4: CryptSetProviderExA ignores prov_name under CRYPT_DELETE_DEFAULT");
         len = sizeof nw;
         CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, nw, &len) &&
               !wcscmp(nw, L"Microsoft Strong Cryptographic Provider"),
               "after delete reverts to default Strong provider");
 
-        /* Machine default roundtrip */
+        /* Machine default roundtrip (HKLM\...\Defaults\Provider Types\Type 001) */
         CHECK(pSetExA("Microsoft Base Cryptographic Provider v1.0", PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT),
               "CryptSetProviderExA machine default");
+        hk = NULL;
+        CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                            L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001",
+                            0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL, "H1: HKLM Type 001 key exists");
+        if (hk) {
+            DWORD rtype = 0, cb = sizeof nw;
+            CHECK(RegQueryValueExW(hk, L"Name", NULL, &rtype, (BYTE *)nw, &cb) == ERROR_SUCCESS &&
+                  rtype == REG_SZ && !wcscmp(nw, L"Microsoft Base Cryptographic Provider v1.0"),
+                  "H1: HKLM Type 001 Name matches");
+            RegCloseKey(hk);
+        }
         len = sizeof na;
         CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, na, &len) &&
               !strcmp(na, "Microsoft Base Cryptographic Provider v1.0"),
@@ -1648,6 +1675,49 @@ static void test_cryptsp_capi(void)
         CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, na, &len) &&
               !strcmp(na, "Microsoft Strong Cryptographic Provider"),
               "after machine delete reverts to Strong provider");
+
+        /* H2: Registry subkey traversal & missing-Type provider key rejected */
+        {
+            HKEY h_notype = NULL, h_child = NULL;
+            DWORD one = 1;
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                                L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestNoType391",
+                                0, NULL, 0, KEY_WRITE, NULL, &h_notype, NULL) == ERROR_SUCCESS) {
+                RegCloseKey(h_notype);
+                SetLastError(0);
+                CHECK(!pSetExW(L"TestNoType391", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+                      GetLastError() == (DWORD)NTE_BAD_PROVIDER, "H2: provider key missing Type rejected");
+                RegDeleteKeyW(HKEY_LOCAL_MACHINE,
+                              L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestNoType391");
+            }
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                                L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestParent391\\Child391",
+                                0, NULL, 0, KEY_WRITE, NULL, &h_child, NULL) == ERROR_SUCCESS) {
+                RegSetValueExW(h_child, L"Type", 0, REG_DWORD, (const BYTE *)&one, sizeof one);
+                RegCloseKey(h_child);
+                SetLastError(0);
+                CHECK(!pSetExW(L"TestParent391\\Child391", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+                      GetLastError() == (DWORD)NTE_BAD_PROVIDER, "H2: backslash traversal in prov_name rejected");
+                RegDeleteKeyW(HKEY_LOCAL_MACHINE,
+                              L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestParent391\\Child391");
+                RegDeleteKeyW(HKEY_LOCAL_MACHINE,
+                              L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestParent391");
+            }
+        }
+
+        /* M4: CryptGetDefaultProvider type 0 / >999 -> NTE_BAD_PROV_TYPE, flags 0 -> NTE_BAD_FLAGS */
+        len = sizeof nw;
+        SetLastError(0);
+        CHECK(!CryptGetDefaultProviderW(0, NULL, CRYPT_MACHINE_DEFAULT, nw, &len) &&
+              GetLastError() == (DWORD)NTE_BAD_PROV_TYPE, "M4: GetDefaultProvider type 0 -> NTE_BAD_PROV_TYPE");
+        len = sizeof nw;
+        SetLastError(0);
+        CHECK(!CryptGetDefaultProviderW(1000, NULL, CRYPT_MACHINE_DEFAULT, nw, &len) &&
+              GetLastError() == (DWORD)NTE_BAD_PROV_TYPE, "M4: GetDefaultProvider type 1000 -> NTE_BAD_PROV_TYPE");
+        len = sizeof nw;
+        SetLastError(0);
+        CHECK(!CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, 0, nw, &len) &&
+              GetLastError() == (DWORD)NTE_BAD_FLAGS, "M4: GetDefaultProvider flags 0 -> NTE_BAD_FLAGS");
 
         /* Validation errors */
         SetLastError(0);
@@ -1695,6 +1765,24 @@ static void WINAPI test_cdf_error_cb(DWORD area, DWORD code, WCHAR *line)
     g_cdf_err_count++;
 }
 
+typedef CRYPTCATCDF *(WINAPI *cdf_open_fn_t)(LPWSTR, PFN_CDF_PARSE_ERROR_CALLBACK);
+typedef BOOL (WINAPI *cdf_close_fn_t)(CRYPTCATCDF *);
+static CRYPTCATCDF *g_reent_cdf;
+static CRYPTCATCDF *g_reent_new_cdf;
+static WCHAR g_reent_new_path[MAX_PATH];
+static cdf_open_fn_t g_reent_open;
+static cdf_close_fn_t g_reent_close;
+static void WINAPI test_cdf_reentrant_close_cb(DWORD area, DWORD code, WCHAR *line)
+{
+    (void)area; (void)code; (void)line;
+    if (g_reent_cdf && g_reent_close) {
+        g_reent_close(g_reent_cdf);
+        g_reent_cdf = NULL;
+        if (g_reent_open && g_reent_new_path[0])
+            g_reent_new_cdf = g_reent_open(g_reent_new_path, NULL);
+    }
+}
+
 static void test_cdf(const WCHAR *tmp_dir)
 {
     HMODULE wt = LoadLibraryA("wintrust.dll");
@@ -1734,7 +1822,9 @@ static void test_cdf(const WCHAR *tmp_dir)
              "CATATTR1=0x10010001:OSAttr:2:6.0\r\n"
              "CATATTR2=MALFORMED_NO_COLONS\r\n"
              "CATATTR3=0x30010001:BadCombo:val\r\n"
-             "CATATTR4=0x10020001:OidAttr:1.2.3.4\r\n"
+             "CATATTR4=0x00000001:MissingGroups:val\r\n"
+             "CATATTR5=0xDEADBEEF:UnknownBits:val\r\n"
+             "CATATTR6=0x10020001:OidAttr:1.2.3.4\r\n"
              "[CatalogFiles]\r\n"
              "<hash>File1=sample.bin\r\n"
              "MalformedFileEntryWithoutEquals\r\n",
@@ -1771,10 +1861,12 @@ static void test_cdf(const WCHAR *tmp_dir)
               a2->dwAttrTypeAndAction == 0x10020001u &&
               a2->cbValue == sizeof("1.2.3.4") && a2->pbValue && !strcmp((const char *)a2->pbValue, "1.2.3.4"),
               "EnumCatAttributes #2 OidAttr (skipped malformed attrs)");
-        CHECK(g_cdf_err_count == 2 &&
+        CHECK(g_cdf_err_count == 4 &&
               g_cdf_err_areas[0] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[0] == CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES &&
-              g_cdf_err_areas[1] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[1] == CRYPTCAT_E_CDF_ATTR_TYPECOMBO,
-              "malformed CATATTR entries invoked error callback (count=%d)", g_cdf_err_count);
+              g_cdf_err_areas[1] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[1] == CRYPTCAT_E_CDF_ATTR_TYPECOMBO &&
+              g_cdf_err_areas[2] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[2] == CRYPTCAT_E_CDF_ATTR_TYPECOMBO &&
+              g_cdf_err_areas[3] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[3] == CRYPTCAT_E_CDF_ATTR_TYPECOMBO,
+              "M3: malformed & bad-combo CATATTR entries invoked error callback (count=%d)", g_cdf_err_count);
 
         CHECK(pEnumAttr(cdf, a2, test_cdf_error_cb) == NULL, "EnumCatAttributes end returns NULL");
 
@@ -1784,7 +1876,10 @@ static void test_cdf(const WCHAR *tmp_dir)
 
         /* Persist catalog store and verify attributes survived */
         CHECK(CryptCATPersistStore(cdf->hCATStore), "CryptCATPersistStore on CDF store");
-        CHECK(pClose(cdf) == TRUE, "CryptCATCDFClose");
+        /* M2: Tampering with caller-visible handles must not leak or crash CryptCATCDFClose */
+        cdf->hCATStore = (HANDLE)(ULONG_PTR)0xBAD1;
+        cdf->hFile = (HANDLE)(ULONG_PTR)0xBAD2;
+        CHECK(pClose(cdf) == TRUE, "M2: CryptCATCDFClose closes owned handles despite tampered pub fields");
         SetLastError(0);
         CHECK(pClose(cdf) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "double CryptCATCDFClose rejected");
 
@@ -1824,6 +1919,119 @@ static void test_cdf(const WCHAR *tmp_dir)
     CHECK(!pClose(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptCATCDFClose NULL");
     SetLastError(0);
     CHECK(pEnumAttr(NULL, NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CryptCATCDFEnumCatAttributes NULL");
+
+    /* M1: 0-byte .cdf file fails cleanly with TAGNOTFOUND */
+    {
+        WCHAR empty_cdf[MAX_PATH];
+        swprintf(empty_cdf, MAX_PATH, L"%ls\\empty391.cdf", tmp_dir);
+        hf = CreateFileW(empty_cdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        g_cdf_err_count = 0;
+        CHECK(pOpen(empty_cdf, test_cdf_error_cb) == NULL &&
+              g_cdf_err_count == 1 && g_cdf_err_areas[0] == CRYPTCAT_E_AREA_HEADER &&
+              g_cdf_err_codes[0] == CRYPTCAT_E_CDF_TAGNOTFOUND, "M1: 0-byte .cdf fails cleanly");
+        DeleteFileW(empty_cdf);
+    }
+
+    /* L4 + L7: UTF-8 BOM, UTF-16LE BOM, and PublicVersion=0 validation */
+    {
+        WCHAR u8_cdf[MAX_PATH], u16_cdf[MAX_PATH], u8_cat[MAX_PATH], u16_cat[MAX_PATH];
+        swprintf(u8_cdf, MAX_PATH, L"%ls\\bom8_391.cdf", tmp_dir);
+        swprintf(u16_cdf, MAX_PATH, L"%ls\\bom16_391.cdf", tmp_dir);
+        swprintf(u8_cat, MAX_PATH, L"%ls\\bom8_391.cat", tmp_dir);
+        swprintf(u16_cat, MAX_PATH, L"%ls\\bom16_391.cat", tmp_dir);
+
+        const char *u8_body = "[CatalogHeader]\r\nName=bom8_391.cat\r\nPublicVersion=0\r\n"
+                              "CATATTR1=0x10010001:Bom8Tag:ok8\r\n[CatalogFiles]\r\nF1=a.bin\r\n";
+        hf = CreateFileW(u8_cdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            BYTE bom[3] = { 0xEF, 0xBB, 0xBF };
+            DWORD wr = 0;
+            WriteFile(hf, bom, 3, &wr, NULL);
+            WriteFile(hf, u8_body, (DWORD)strlen(u8_body), &wr, NULL);
+            CloseHandle(hf);
+        }
+        g_cdf_err_count = 0;
+        CRYPTCATCDF *c8 = pOpen(u8_cdf, test_cdf_error_cb);
+        CHECK(c8 != NULL, "L7: UTF-8 BOM .cdf opens");
+        if (c8) {
+            CHECK(g_cdf_err_count == 1 && g_cdf_err_areas[0] == CRYPTCAT_E_AREA_HEADER &&
+                  g_cdf_err_codes[0] == CRYPTCAT_E_CDF_UNSUPPORTED, "L4: PublicVersion=0 fires UNSUPPORTED");
+            CHECK(c8->dwLastMemberOffset > 3 && c8->dwLastMemberOffset < c8->dwCurFilePos,
+                  "L4: UTF-8 BOM raw byte offsets consistent (%lu < %lu)",
+                  (unsigned long)c8->dwLastMemberOffset, (unsigned long)c8->dwCurFilePos);
+            CRYPTCATATTRIBUTE *a = pEnumAttr(c8, NULL, NULL);
+            CHECK(a && !wcscmp(a->pwszReferenceTag, L"Bom8Tag") && !wcscmp((const WCHAR *)a->pbValue, L"ok8"),
+                  "L7: UTF-8 BOM attr parsed");
+            pClose(c8);
+        }
+
+        const WCHAR *u16_body = L"[CatalogHeader]\r\nName=bom16_391.cat\r\n"
+                                L"CATATTR1=0x10010001:Bom16Tag:ok16\r\n[CatalogFiles]\r\nF1=b.bin\r\n";
+        hf = CreateFileW(u16_cdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            BYTE bom[2] = { 0xFF, 0xFE };
+            DWORD wr = 0;
+            WriteFile(hf, bom, 2, &wr, NULL);
+            WriteFile(hf, u16_body, (DWORD)(wcslen(u16_body) * sizeof(WCHAR)), &wr, NULL);
+            CloseHandle(hf);
+        }
+        CRYPTCATCDF *c16 = pOpen(u16_cdf, NULL);
+        CHECK(c16 != NULL, "L7: UTF-16LE BOM .cdf opens");
+        if (c16) {
+            CHECK(c16->dwLastMemberOffset >= 2 && (c16->dwLastMemberOffset % 2) == 0 &&
+                  c16->dwLastMemberOffset < c16->dwCurFilePos,
+                  "L4: UTF-16LE BOM raw byte offsets consistent (%lu < %lu)",
+                  (unsigned long)c16->dwLastMemberOffset, (unsigned long)c16->dwCurFilePos);
+            CRYPTCATATTRIBUTE *a = pEnumAttr(c16, NULL, NULL);
+            CHECK(a && !wcscmp(a->pwszReferenceTag, L"Bom16Tag") && !wcscmp((const WCHAR *)a->pbValue, L"ok16"),
+                  "L7: UTF-16LE BOM attr parsed");
+            pClose(c16);
+        }
+        DeleteFileW(u8_cdf); DeleteFileW(u16_cdf);
+        DeleteFileW(u8_cat); DeleteFileW(u16_cat);
+    }
+
+    /* H3 + L7: Re-entrant callback closes pCDF & opens another CDF during CryptCATCDFEnumCatAttributes */
+    {
+        WCHAR r1_cdf[MAX_PATH], r2_cdf[MAX_PATH], r1_cat[MAX_PATH], r2_cat[MAX_PATH];
+        swprintf(r1_cdf, MAX_PATH, L"%ls\\reent1_391.cdf", tmp_dir);
+        swprintf(r2_cdf, MAX_PATH, L"%ls\\reent2_391.cdf", tmp_dir);
+        swprintf(r1_cat, MAX_PATH, L"%ls\\reent1_391.cat", tmp_dir);
+        swprintf(r2_cat, MAX_PATH, L"%ls\\reent2_391.cat", tmp_dir);
+        const char *r1_txt = "[CatalogHeader]\r\nName=reent1_391.cat\r\n"
+                             "CATATTR1=BAD_TRIGGER\r\nCATATTR2=0x10010001:AfterClose:v1\r\n";
+        const char *r2_txt = "[CatalogHeader]\r\nName=reent2_391.cat\r\n"
+                             "CATATTR1=0x10010001:FreshAttr:v2\r\n";
+        hf = CreateFileW(r1_cdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, r1_txt, (DWORD)strlen(r1_txt), &wr, NULL); CloseHandle(hf); }
+        hf = CreateFileW(r2_cdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, r2_txt, (DWORD)strlen(r2_txt), &wr, NULL); CloseHandle(hf); }
+
+        g_reent_open = pOpen;
+        g_reent_close = pClose;
+        wcscpy(g_reent_new_path, r2_cdf);
+        g_reent_new_cdf = NULL;
+        g_reent_cdf = pOpen(r1_cdf, NULL);
+        CHECK(g_reent_cdf != NULL, "H3: open reentrant CDF");
+        if (g_reent_cdf) {
+            CRYPTCATCDF *orig = g_reent_cdf;
+            SetLastError(0);
+            CRYPTCATATTRIBUTE *res = pEnumAttr(orig, NULL, test_cdf_reentrant_close_cb);
+            CHECK(res == NULL && g_reent_cdf == NULL && g_reent_new_cdf != NULL,
+                  "H3: reentrant close+reopen stops enumeration cleanly (res=%p new=%p)", res, g_reent_new_cdf);
+            if (g_reent_new_cdf) {
+                CRYPTCATATTRIBUTE *fresh = pEnumAttr(g_reent_new_cdf, NULL, NULL);
+                CHECK(fresh != NULL && !wcscmp(fresh->pwszReferenceTag, L"FreshAttr") &&
+                      !wcscmp((const WCHAR *)fresh->pbValue, L"v2"),
+                      "H3: newly opened CDF uncontaminated");
+                pClose(g_reent_new_cdf);
+                g_reent_new_cdf = NULL;
+            }
+        }
+        DeleteFileW(r1_cdf); DeleteFileW(r2_cdf);
+        DeleteFileW(r1_cat); DeleteFileW(r2_cat);
+    }
 
     DeleteFileW(cdf_path);
     DeleteFileW(cat_out);
