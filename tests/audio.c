@@ -1193,6 +1193,312 @@ static void test_wasapi_abi(IMMDevice *dev)
     }
 }
 
+/* Regression: event-driven render/capture wakeup timing, GetPosition monotonicity,
+ * ISimpleAudioVolume / IChannelAudioVolume across F32/S16/S24, and zero-spin enumeration. */
+static void test_event_volume_and_clock(IMMDeviceEnumerator *en, IMMDevice *dev)
+{
+    /* 1. Event-driven render wakeup timing + monotonic GetPosition & GetDevicePosition */
+    {
+        IAudioClient *ac = new_client(dev);
+        WAVEFORMATEX *mix = NULL;
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CHECK(ac && IAudioClient_GetMixFormat(ac, &mix) == S_OK && mix, "ev-render: GetMixFormat");
+        if (ac && mix) {
+            CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK,
+                  "ev-render: Initialize");
+            CHECK(IAudioClient_SetEventHandle(ac, ev) == S_OK, "ev-render: SetEventHandle");
+            UINT32 bs = 0; IAudioClient_GetBufferSize(ac, &bs);
+            IAudioRenderClient *rc = NULL; IAudioClock *clk = NULL; IAudioClock2 *clk2 = NULL;
+            IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc);
+            IAudioClient_GetService(ac, &IID_IAudioClock, (void **)&clk);
+            if (clk) IAudioClock_QueryInterface(clk, &IID_IAudioClock2, (void **)&clk2);
+            BYTE *p = NULL;
+            if (rc && IAudioRenderClient_GetBuffer(rc, bs, &p) == S_OK) {
+                fill(p, bs, mix, 1);
+                IAudioRenderClient_ReleaseBuffer(rc, bs, 0);
+            }
+            CHECK(IAudioClient_Start(ac) == S_OK, "ev-render: Start");
+            UINT64 prev_pos = 0, prev_dpos = 0, last_pos = 0, last_dpos = 0;
+            int wakes = 0, timeouts = 0, mono_ok = 1;
+            DWORD t0 = GetTickCount();
+            while (GetTickCount() - t0 < 250) {
+                if (WaitForSingleObject(ev, 200) != WAIT_OBJECT_0) { timeouts++; continue; }
+                wakes++;
+                UINT32 pad = 0;
+                IAudioClient_GetCurrentPadding(ac, &pad);
+                if (bs > pad && rc && IAudioRenderClient_GetBuffer(rc, bs - pad, &p) == S_OK) {
+                    fill(p, bs - pad, mix, 1);
+                    IAudioRenderClient_ReleaseBuffer(rc, bs - pad, 0);
+                }
+                UINT64 pos = 0, qpc = 0, dpos = 0, dqpc = 0;
+                if (clk && IAudioClock_GetPosition(clk, &pos, &qpc) == S_OK) {
+                    if (pos < prev_pos) mono_ok = 0;
+                    prev_pos = last_pos = pos;
+                }
+                if (clk2 && IAudioClock2_GetDevicePosition(clk2, &dpos, &dqpc) == S_OK) {
+                    if (dpos < prev_dpos) mono_ok = 0;
+                    prev_dpos = last_dpos = dpos;
+                }
+            }
+            IAudioClient_Stop(ac);
+            CHECK(timeouts == 0, "ev-render: timeouts %d", timeouts);
+            CHECK(wakes >= 12 && wakes <= 60, "ev-render: wakes %d in 250ms", wakes);
+            CHECK(mono_ok, "ev-render: GetPosition/GetDevicePosition monotonic");
+            CHECK(last_pos > 0 && last_dpos > 0, "ev-render: position advanced (%llu / %llu)",
+                  (unsigned long long)last_pos, (unsigned long long)last_dpos);
+            if (clk2) IAudioClock2_Release(clk2);
+            if (clk) IAudioClock_Release(clk);
+            if (rc) IAudioRenderClient_Release(rc);
+        }
+        if (mix) CoTaskMemFree(mix);
+        if (ac) IAudioClient_Release(ac);
+        CloseHandle(ev);
+    }
+
+    /* 2. Event-driven loopback capture wakeup timing + monotonic GetPosition */
+    {
+        IAudioClient *ac = new_client(dev);
+        WAVEFORMATEX *mix = NULL;
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (ac && IAudioClient_GetMixFormat(ac, &mix) == S_OK && mix) {
+            CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED,
+                                          AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                          1000000, 0, mix, NULL) == S_OK, "ev-capture: Initialize");
+            CHECK(IAudioClient_SetEventHandle(ac, ev) == S_OK, "ev-capture: SetEventHandle");
+            IAudioCaptureClient *cc = NULL; IAudioClock *clk = NULL;
+            IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc);
+            IAudioClient_GetService(ac, &IID_IAudioClock, (void **)&clk);
+            CHECK(IAudioClient_Start(ac) == S_OK, "ev-capture: Start");
+            UINT64 prev_pos = 0, last_pos = 0;
+            int wakes = 0, timeouts = 0, mono_ok = 1;
+            UINT32 total_frames = 0;
+            DWORD t0 = GetTickCount();
+            while (GetTickCount() - t0 < 220) {
+                if (WaitForSingleObject(ev, 200) != WAIT_OBJECT_0) { timeouts++; continue; }
+                wakes++;
+                UINT32 next = 0;
+                while (cc && IAudioCaptureClient_GetNextPacketSize(cc, &next) == S_OK && next) {
+                    BYTE *d = NULL; UINT32 fr = 0; DWORD fl = 0;
+                    if (IAudioCaptureClient_GetBuffer(cc, &d, &fr, &fl, NULL, NULL) == S_OK) {
+                        total_frames += fr;
+                        IAudioCaptureClient_ReleaseBuffer(cc, fr);
+                    } else break;
+                }
+                UINT64 pos = 0, qpc = 0;
+                if (clk && IAudioClock_GetPosition(clk, &pos, &qpc) == S_OK) {
+                    if (pos < prev_pos) mono_ok = 0;
+                    prev_pos = last_pos = pos;
+                }
+            }
+            IAudioClient_Stop(ac);
+            CHECK(timeouts == 0, "ev-capture: timeouts %d", timeouts);
+            CHECK(wakes >= 8 && wakes <= 55, "ev-capture: wakes %d in 220ms", wakes);
+            CHECK(total_frames > 0, "ev-capture: captured %u frames", total_frames);
+            CHECK(mono_ok && last_pos > 0, "ev-capture: monotonic position (%llu)", (unsigned long long)last_pos);
+            if (clk) IAudioClock_Release(clk);
+            if (cc) IAudioCaptureClient_Release(cc);
+        }
+        if (mix) CoTaskMemFree(mix);
+        if (ac) IAudioClient_Release(ac);
+        CloseHandle(ev);
+    }
+
+    /* 3. ISimpleAudioVolume + IChannelAudioVolume on F32, S16, and packed S24 */
+    {
+        struct { WORD tag; WORD bits; const char *name; DWORD g1; } fmts[3] = {
+            { WAVE_FORMAT_IEEE_FLOAT, 32, "F32", 0x39500032 },
+            { WAVE_FORMAT_PCM,        16, "S16", 0x39500016 },
+            { WAVE_FORMAT_PCM,        24, "S24", 0x39500024 },
+        };
+        for (int fi = 0; fi < 3; fi++) {
+            WORD align = (WORD)(2 * fmts[fi].bits / 8);
+            WAVEFORMATEX wf = { fmts[fi].tag, 2, 48000, 48000u * align, align, fmts[fi].bits, 0 };
+            GUID sg = { fmts[fi].g1, 0x3950, 0x4395, { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, (BYTE)fi } };
+            IAudioClient *ac = new_client(dev);
+            IAudioRenderClient *rc = NULL;
+            ISimpleAudioVolume *sv = NULL;
+            IChannelAudioVolume *cv = NULL;
+            IAudioSessionControl *sc = NULL;
+            IAudioMeterInformation *m = NULL;
+            CHECK(ac && IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &wf, &sg) == S_OK,
+                  "vol-%s: Initialize", fmts[fi].name);
+            if (ac) {
+                IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc);
+                IAudioClient_GetService(ac, &IID_ISimpleAudioVolume, (void **)&sv);
+                IAudioClient_GetService(ac, &IID_IChannelAudioVolume, (void **)&cv);
+                IAudioClient_GetService(ac, &IID_IAudioSessionControl, (void **)&sc);
+                if (sc) { IAudioSessionControl_QueryInterface(sc, &IID_IAudioMeterInformation, (void **)&m); IAudioSessionControl_Release(sc); }
+            }
+            if (rc && sv && cv && m) {
+                UINT32 bs = 0; IAudioClient_GetBufferSize(ac, &bs);
+                CHECK(IChannelAudioVolume_SetChannelVolume(cv, 0, 0.50f, NULL) == S_OK, "vol-%s: ch0=0.5", fmts[fi].name);
+                CHECK(IChannelAudioVolume_SetChannelVolume(cv, 1, 0.25f, NULL) == S_OK, "vol-%s: ch1=0.25", fmts[fi].name);
+                CHECK(ISimpleAudioVolume_SetMasterVolume(sv, 1.0f, NULL) == S_OK, "vol-%s: master=1.0", fmts[fi].name);
+                IAudioClient_Start(ac);
+                float pks[8] = { 0 };
+                UINT mch = 0; IAudioMeterInformation_GetMeteringChannelCount(m, &mch);
+                for (int step = 0; step < 3; step++) {
+                    if (step == 1) ISimpleAudioVolume_SetMasterVolume(sv, 0.5f, NULL);
+                    if (step == 2) ISimpleAudioVolume_SetMute(sv, TRUE, NULL);
+                    DWORD ts = GetTickCount();
+                    while (GetTickCount() - ts < 120) {
+                        UINT32 pad = 0; IAudioClient_GetCurrentPadding(ac, &pad);
+                        BYTE *p = NULL;
+                        if (bs > pad && IAudioRenderClient_GetBuffer(rc, bs - pad, &p) == S_OK) {
+                            UINT32 n = bs - pad;
+                            for (UINT32 i = 0; i < n * 2; i++) {
+                                if (fmts[fi].bits == 32) ((float *)p)[i] = 1.0f;
+                                else if (fmts[fi].bits == 16) ((short *)p)[i] = 32767;
+                                else { p[i * 3] = 0xFF; p[i * 3 + 1] = 0xFF; p[i * 3 + 2] = 0x7F; }
+                            }
+                            IAudioRenderClient_ReleaseBuffer(rc, n, 0);
+                        }
+                        Sleep(10);
+                    }
+                    IAudioMeterInformation_GetChannelsPeakValues(m, mch, pks);
+                    if (mch >= 2) {
+                        if (step == 0) CHECK(fabsf(pks[0] - 0.50f) < 0.04f && fabsf(pks[1] - 0.25f) < 0.04f,
+                                             "vol-%s: channel peaks %.3f %.3f (exp 0.50 0.25)", fmts[fi].name, pks[0], pks[1]);
+                        else if (step == 1) CHECK(fabsf(pks[0] - 0.25f) < 0.04f && fabsf(pks[1] - 0.125f) < 0.04f,
+                                                  "vol-%s: master*channel peaks %.3f %.3f (exp 0.25 0.125)", fmts[fi].name, pks[0], pks[1]);
+                        else CHECK(pks[0] < 0.01f && pks[1] < 0.01f,
+                                   "vol-%s: muted peaks %.3f %.3f (exp 0)", fmts[fi].name, pks[0], pks[1]);
+                    }
+                }
+                IAudioClient_Stop(ac);
+                ISimpleAudioVolume_SetMute(sv, FALSE, NULL);
+                ISimpleAudioVolume_SetMasterVolume(sv, 1.0f, NULL);
+                float ones[2] = { 1.0f, 1.0f };
+                IChannelAudioVolume_SetAllVolumes(cv, 2, ones, NULL);
+            } else CHECK(0, "vol-%s: services", fmts[fi].name);
+            if (m) IAudioMeterInformation_Release(m);
+            if (cv) IChannelAudioVolume_Release(cv);
+            if (sv) ISimpleAudioVolume_Release(sv);
+            if (rc) IAudioRenderClient_Release(rc);
+            if (ac) IAudioClient_Release(ac);
+        }
+    }
+
+    /* 4. Graceful zero-spin enumeration (must complete quickly even with no PipeWire server) */
+    {
+        DWORD t0 = GetTickCount();
+        for (int i = 0; i < 50; i++) {
+            IMMDeviceCollection *c = NULL;
+            IMMDevice *d = NULL;
+            if (IMMDeviceEnumerator_EnumAudioEndpoints(en, eAll, DEVICE_STATEMASK_ALL, &c) == S_OK && c)
+                IMMDeviceCollection_Release(c);
+            if (IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d) == S_OK && d)
+                IMMDevice_Release(d);
+        }
+        DWORD dt = GetTickCount() - t0;
+        CHECK(dt < 500, "zero-spin enumeration: 50 iterations took %lu ms", dt);
+    }
+
+    /* 5. GetSharedModeEnginePeriod with nSamplesPerSec == 0 -> E_INVALIDARG */
+    {
+        IAudioClient3 *a3 = NULL;
+        IMMDevice_Activate(dev, &IID_IAudioClient3, CLSCTX_ALL, NULL, (void **)&a3);
+        if (a3) {
+            WAVEFORMATEX zr = { WAVE_FORMAT_PCM, 2, 0, 0, 4, 16, 0 };
+            UINT32 d = 1, f = 1, mn = 1, mx = 1;
+            CHECK(IAudioClient3_GetSharedModeEnginePeriod(a3, &zr, &d, &f, &mn, &mx) == E_INVALIDARG,
+                  "GetSharedModeEnginePeriod(nSamplesPerSec == 0) -> E_INVALIDARG");
+            IAudioClient3_Release(a3);
+        }
+    }
+}
+
+/* Regression: AUDCLNT_E_DEVICE_INVALIDATED across all stream methods + sticky invalidation + recovery.
+ * Runs when TITANIA_TEST_HOOKS=1 exposes mmdevapi!TitaniaAudioTest (same unplug/replug hook as tests/xaudio2.c). */
+static void test_invalidation(IMMDeviceEnumerator *en)
+{
+    HMODULE mm = GetModuleHandleA("mmdevapi.dll");
+    if (!mm) mm = LoadLibraryA("mmdevapi.dll");
+    LONGLONG (WINAPI *hook)(int) = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
+    if (!hook) return;
+
+    IMMDevice *def = NULL, *dev = NULL;
+    LPWSTR id = NULL;
+    if (IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &def) != S_OK || !def) return;
+    IMMDevice_GetId(def, &id);
+    IMMDevice_Release(def);
+    if (!id || IMMDeviceEnumerator_GetDevice(en, id, &dev) != S_OK || !dev) { CoTaskMemFree(id); return; }
+
+    /* Open explicit-device render and loopback capture clients */
+    IAudioClient *rac = new_client(dev), *cac = new_client(dev);
+    WAVEFORMATEX *mix = NULL;
+    HANDLE rev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE cev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    IAudioClient_GetMixFormat(rac, &mix);
+    CHECK(IAudioClient_Initialize(rac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK, "inv: render Init");
+    CHECK(IAudioClient_SetEventHandle(rac, rev) == S_OK, "inv: render SetEventHandle");
+    CHECK(IAudioClient_Initialize(cac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK, "inv: cap Init");
+    CHECK(IAudioClient_SetEventHandle(cac, cev) == S_OK, "inv: cap SetEventHandle");
+
+    IAudioRenderClient *rc = NULL; IAudioClock *rclk = NULL; IAudioClock2 *rclk2 = NULL;
+    IAudioCaptureClient *cc = NULL; IAudioClock *cclk = NULL;
+    IAudioClient_GetService(rac, &IID_IAudioRenderClient, (void **)&rc);
+    IAudioClient_GetService(rac, &IID_IAudioClock, (void **)&rclk);
+    if (rclk) IAudioClock_QueryInterface(rclk, &IID_IAudioClock2, (void **)&rclk2);
+    IAudioClient_GetService(cac, &IID_IAudioCaptureClient, (void **)&cc);
+    IAudioClient_GetService(cac, &IID_IAudioClock, (void **)&cclk);
+
+    CHECK(IAudioClient_Start(rac) == S_OK && IAudioClient_Start(cac) == S_OK, "inv: Start both");
+    CHECK(WaitForSingleObject(rev, 200) == WAIT_OBJECT_0, "inv: render event before unplug");
+    ResetEvent(rev);
+
+    /* Unplug the endpoint */
+    CHECK(hook(1) == 0, "inv: unplug hook");
+    CHECK(WaitForSingleObject(rev, 250) == WAIT_OBJECT_0, "inv: render event signaled on invalidation");
+
+    UINT32 pad = 9, next = 9, fr = 9;
+    BYTE *p = (void *)1;
+    DWORD fl = 0;
+    UINT64 pos = 0, qpc = 0;
+    /* Render stream invalidated everywhere */
+    CHECK(IAudioClient_GetCurrentPadding(rac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render GetCurrentPadding");
+    CHECK(IAudioRenderClient_GetBuffer(rc, 480, &p) == AUDCLNT_E_DEVICE_INVALIDATED && !p, "inv: render GetBuffer");
+    CHECK(IAudioRenderClient_ReleaseBuffer(rc, 0, 0) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render ReleaseBuffer");
+    CHECK(IAudioClock_GetPosition(rclk, &pos, &qpc) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render GetPosition");
+    if (rclk2) CHECK(IAudioClock2_GetDevicePosition(rclk2, &pos, &qpc) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render GetDevicePosition");
+    CHECK(IAudioClient_Stop(rac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render Stop");
+    CHECK(IAudioClient_Reset(rac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render Reset");
+    CHECK(IAudioClient_Start(rac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render Start");
+
+    /* Capture stream invalidated everywhere */
+    CHECK(IAudioClient_GetCurrentPadding(cac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: cap GetCurrentPadding");
+    CHECK(IAudioCaptureClient_GetNextPacketSize(cc, &next) == AUDCLNT_E_DEVICE_INVALIDATED && next == 0, "inv: cap GetNextPacketSize");
+    CHECK(IAudioCaptureClient_GetBuffer(cc, &p, &fr, &fl, NULL, NULL) == AUDCLNT_E_DEVICE_INVALIDATED && !p && fr == 0, "inv: cap GetBuffer");
+    CHECK(IAudioCaptureClient_ReleaseBuffer(cc, 0) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: cap ReleaseBuffer");
+    CHECK(IAudioClock_GetPosition(cclk, &pos, &qpc) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: cap GetPosition");
+    CHECK(IAudioClient_Stop(cac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: cap Stop");
+    CHECK(IAudioClient_Reset(cac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: cap Reset");
+    CHECK(IAudioClient_Start(cac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: cap Start");
+
+    /* Replug the endpoint: old clients MUST stay invalidated (sticky), new client works! */
+    CHECK(hook(2) == 0, "inv: replug hook");
+    CHECK(IAudioClient_GetCurrentPadding(rac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: sticky render after replug");
+    CHECK(IAudioCaptureClient_GetNextPacketSize(cc, &next) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: sticky cap after replug");
+
+    IAudioClient *fresh = new_client(dev);
+    CHECK(fresh && IAudioClient_Initialize(fresh, AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, NULL) == S_OK &&
+          IAudioClient_Start(fresh) == S_OK && IAudioClient_Stop(fresh) == S_OK, "inv: new client works after replug");
+    if (fresh) IAudioClient_Release(fresh);
+
+    if (cclk) IAudioClock_Release(cclk);
+    if (cc) IAudioCaptureClient_Release(cc);
+    if (rclk2) IAudioClock2_Release(rclk2);
+    if (rclk) IAudioClock_Release(rclk);
+    if (rc) IAudioRenderClient_Release(rc);
+    IAudioClient_Release(cac);
+    IAudioClient_Release(rac);
+    CloseHandle(cev);
+    CloseHandle(rev);
+    CoTaskMemFree(mix);
+    IMMDevice_Release(dev);
+    CoTaskMemFree(id);
+}
+
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 1.0;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1467,6 +1773,7 @@ int main(int argc, char **argv) {
     test_sessions(dev);
     test_wasapi_abi(dev);
     test_conformance(dev);
+    test_event_volume_and_clock(en, dev);
     test_loopback(dev, !null_mode);
     test_ambisonics(dev, !null_mode);
     test_capture(en);
@@ -1508,6 +1815,7 @@ int main(int argc, char **argv) {
     }
     CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &ncb.iface) == S_OK, "UnregisterEndpointNotificationCallback");
     CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &ncb.iface) == E_NOTFOUND, "UnregisterEndpointNotificationCallback twice");
+    if (!devices_mode) test_invalidation(en);
     if (tmic) IMMDevice_Release(tmic);
 
     IMMDevice_Release(dev); IMMDeviceEnumerator_Release(en);
