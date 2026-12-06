@@ -230,14 +230,22 @@ static WINAPI TT_K32_NOSP BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
 }
 static WINAPI TT_K32_NOSP NTSTATUS tt_NtQuerySystemTime(LONGLONG *t)
 {
-    *t = (LONGLONG)(__builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow());
+    NTSTATUS pst = STATUS_ACCESS_VIOLATION;
+    if (__builtin_expect(!tt_probe_write_range(t, sizeof(LONGLONG), &pst), 0)) return pst;
+    LONGLONG v = (LONGLONG)(__builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow());
+    memcpy(t, &v, sizeof v);
     return 0;
 }
-/* the frequency is optional; a NULL counter is STATUS_ACCESS_VIOLATION (Windows probes it; bug: it crashed) */
+/* the frequency is optional; NULL/unwritable pointers return STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION
+ * before writing either output (Windows probes both). */
 static WINAPI TT_K32_NOSP NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LONGLONG *f)
 {
-    if (!c) return (NTSTATUS)0xC0000005;
-    *c = (LONGLONG)qpc_fast_100ns(); if (f) *f = 10000000;
+    NTSTATUS pst = STATUS_ACCESS_VIOLATION;
+    if (__builtin_expect(!tt_probe_write_range(c, sizeof(LONGLONG), &pst), 0)) return pst;
+    if (f && __builtin_expect(!tt_probe_write_range(f, sizeof(LONGLONG), &pst), 0)) return pst;
+    LONGLONG v = (LONGLONG)qpc_fast_100ns();
+    memcpy(c, &v, sizeof v);
+    if (f) { LONGLONG freq = 10000000; memcpy(f, &freq, sizeof freq); }
     return 0;
 }
 

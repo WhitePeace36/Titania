@@ -1806,8 +1806,15 @@ static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_pro
  * by default, never finer) */
 static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur)
 {
-    if (!min || !max || !cur) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION, nothing written */
-    *min = 156250; *max = 5000; *cur = 5000;
+    NTSTATUS pst = STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(min, sizeof(ULONG), &pst) ||
+        !tt_probe_write_range(max, sizeof(ULONG), &pst) ||
+        !tt_probe_write_range(cur, sizeof(ULONG), &pst))
+        return pst;
+    ULONG v_min = 156250, v_max = 5000, v_cur = 5000;
+    memcpy(min, &v_min, sizeof v_min);
+    memcpy(max, &v_max, sizeof v_max);
+    memcpy(cur, &v_cur, sizeof v_cur);
     return 0;
 }
 /* a request drives the KUSER clock period like timeBeginPeriod (misc.cpp); the reported resolution
@@ -1815,9 +1822,11 @@ static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *
 static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *cur)
 {
     extern LONG tt_timer_resolution_request(ULONG want, bool set);
-    if (!cur) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION before any change */
+    NTSTATUS pst = STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(cur, sizeof(ULONG), &pst)) return pst;
     NTSTATUS st = (NTSTATUS)tt_timer_resolution_request(want, set != 0);
-    *cur = 5000;
+    ULONG v_cur = 5000;
+    memcpy(cur, &v_cur, sizeof v_cur);
     return st;
 }
 TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlUserThreadStart), TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
