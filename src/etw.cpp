@@ -1521,9 +1521,9 @@ static std::vector<BYTE> build_etw_acl(const std::vector<EtwAce> &list, bool &ov
         aces.resize(pos + sz);
         aces[pos + 0] = a.type;
         aces[pos + 1] = a.flags;
-        memcpy(&aces[pos + 2], &sz, 2);
-        memcpy(&aces[pos + 4], &a.rights, 4);
-        memcpy(&aces[pos + 8], a.sid.data(), a.sid.size());
+        memcpy(aces.data() + pos + 2, &sz, 2);
+        memcpy(aces.data() + pos + 4, &a.rights, 4);
+        if (!a.sid.empty()) memcpy(aces.data() + pos + 8, a.sid.data(), a.sid.size());
         count++;
     }
     bool prev_ovf = tt_sec::acl_overflow;

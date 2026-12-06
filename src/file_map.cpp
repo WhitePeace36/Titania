@@ -77,7 +77,7 @@ void *map_image_view(int fd, void *want, DWORD *err)
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
     size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), size);
     if (pread(fd, base, hbytes, 0) < 0) { tt_vm_unmap(base, size); *err = 30 /* ERROR_READ_FAULT */; return NULL; }
-    const uint8_t *sh = &hdr[pe + 24 + ohsize];
+    const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
     for (uint16_t i = 0; i < nsec; i++, sh += 40) {
         uint32_t vsize, va, rsize, rptr;
         memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
@@ -125,7 +125,7 @@ void *map_image_view(int fd, void *want, DWORD *err)
         if (!hsize) hsize = 0x1000;
         mprotect(base, hsize, PROT_READ);
         tt_memory_register(base, hsize, 0x02, 0x1000000, base);
-        sh = &hdr[pe + 24 + ohsize];
+        sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, ch;
             memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&ch, sh + 36, 4);

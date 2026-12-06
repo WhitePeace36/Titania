@@ -316,7 +316,7 @@ struct AnalysisSink final : IDWriteTextAnalysisSink {
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI SetScriptAnalysis(UINT32 pos, UINT32 len, const DWRITE_SCRIPT_ANALYSIS_ *sa) override { for (UINT32 i = 0; i < len; i++) a->script[pos + i] = *sa; return S_OK; }
-    HRESULT WINAPI SetLineBreakpoints(UINT32 pos, UINT32 len, const DWRITE_LINE_BREAKPOINT_ *bp) override { memcpy(&a->breaks[pos], bp, len); return S_OK; }
+    HRESULT WINAPI SetLineBreakpoints(UINT32 pos, UINT32 len, const DWRITE_LINE_BREAKPOINT_ *bp) override { if (len && bp && pos < a->breaks.size()) memcpy(a->breaks.data() + pos, bp, std::min<size_t>(len, a->breaks.size() - pos)); return S_OK; }
     HRESULT WINAPI SetBidiLevel(UINT32 pos, UINT32 len, UINT8, UINT8 r) override { for (UINT32 i = 0; i < len; i++) a->level[pos + i] = r; return S_OK; }
     HRESULT WINAPI SetNumberSubstitution(UINT32, UINT32, IDWriteNumberSubstitution *) override { return S_OK; }
 };

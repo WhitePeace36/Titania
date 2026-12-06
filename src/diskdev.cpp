@@ -129,7 +129,7 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
         uint16_t sz = (uint16_t)i.data.size(), nx = (uint16_t)next;
         memcpy(&b[at + 8], &sz, 2); memcpy(&b[at + 10], &nx, 2);
         put32(b.data(), at + 12, i.assoc);
-        memcpy(&b[at + 16], i.data.data(), i.data.size());
+        if (!i.data.empty()) memcpy(b.data() + at + 16, i.data.data(), i.data.size());
     }
     put32(b.data(), 0, 12 + 4); put32(b.data(), 4, (uint32_t)b.size()); put32(b.data(), 8, (uint32_t)ids.size());
     *out = b;

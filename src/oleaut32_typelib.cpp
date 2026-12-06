@@ -149,7 +149,7 @@ struct Reader {
         size_t len = L.d[at + 8];
         if (!seg(S_NAME, (int64_t)off + 12, (int64_t)len)) { bad = true; return nullptr; }
         last_hash = u16(at + 10);
-        return keep((const char *)&L.d[at + 12], len);
+        return keep((const char *)(L.d.data() + at + 12), len);
     }
     const WCHAR *string(int32_t off)
     {
@@ -157,7 +157,7 @@ struct Reader {
         if (!seg(S_STRING, off, 2)) { bad = true; return nullptr; }
         size_t at = (size_t)L.seg_off[S_STRING] + (size_t)off, len = u16(at);
         if (!seg(S_STRING, (int64_t)off + 2, (int64_t)len)) { bad = true; return nullptr; }
-        return keep((const char *)&L.d[at + 2], len);
+        return keep((const char *)(L.d.data() + at + 2), len);
     }
     bool guid(int32_t off, GUID *g) const
     {
@@ -261,7 +261,7 @@ struct Reader {
             if (len < 0) return true;   /* a NULL string */
             if (!seg(S_CUSTDATA, (int64_t)v + 6, len)) return false;
             /* converted here, not kept: value() also runs on a shared library from any thread (review 110-2 F8) */
-            std::basic_string<WCHAR> w = widen((const char *)&L.d[at + 6], (size_t)len);
+            std::basic_string<WCHAR> w = widen((const char *)(L.d.data() + at + 6), (size_t)len);
             out->bstrVal = tt_SysAllocStringLen(w.c_str(), (UINT)tt_wcslen(w.c_str()));
             return true;
         }

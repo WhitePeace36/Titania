@@ -980,14 +980,14 @@ public:
             }
             float *o = &hrow[(size_t)y * w * ch];
             for (UINT x = 0; x < w; x++) {
-                const float *wt = &tx.w[xoff[x]]; int s0 = tx.start[x], n = tx.count[x];
+                const float *wt = tx.w.data() + xoff[x]; int s0 = tx.start[x], n = tx.count[x];
                 for (int c = 0; c < ch; c++) { float a0 = 0; for (int k = 0; k < n; k++) a0 += wt[k] * srow[(s0 + k) * ch + c]; o[x * ch + c] = a0; }
             }
         }
         float mx = elem == 1 ? 255.0f : elem == 2 ? 65535.0f : 0;
         int yo = 0;
         for (UINT y = 0; y < h; y++) {
-            int s0 = ty.start[y], n = ty.count[y]; const float *wt = &ty.w[yo]; yo += n;
+            int s0 = ty.start[y], n = ty.count[y]; const float *wt = ty.w.data() + yo; yo += n;
             std::fill(acc, acc + acc_len, 0.0f);
             for (int k = 0; k < n; k++) { const float *r = &hrow[(size_t)(s0 + k) * w * ch]; for (size_t i = 0; i < acc_len; i++) acc[i] += wt[k] * r[i]; }
             BYTE *d = out.p + (size_t)y * ostride;

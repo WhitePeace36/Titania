@@ -278,9 +278,10 @@ stored_proxy read_default_proxy(void)
     auto str = [&](std::string &out) {   /* a DWORD length and the bytes; a short or missing field reads as empty */
         DWORD len = 0;
         if (off + 4 > n) return;
-        memcpy(&len, &b[off], 4); off += 4;
+        memcpy(&len, b.data() + off, 4); off += 4;
         if (len > n - off) { off = n; return; }
-        out.assign((const char *)&b[off], len); off += len;
+        if (len) out.assign((const char *)(b.data() + off), len); else out.clear();
+        off += len;
     };
     str(r.proxy); str(r.bypass);
     r.found = true;
@@ -295,9 +296,9 @@ bool write_default_proxy(DWORD flags, const std::string &proxy, const std::strin
     std::vector<BYTE> b(12 + 4 + proxy.size() + 4 + bypass.size());
     DWORD hdr[3] = { 0x18, 0, flags };
     DWORD pl = (DWORD)proxy.size(), bl = (DWORD)bypass.size();
-    memcpy(&b[0], hdr, 12);
-    memcpy(&b[12], &pl, 4); memcpy(&b[16], proxy.data(), pl);
-    memcpy(&b[16 + pl], &bl, 4); memcpy(&b[20 + pl], bypass.data(), bl);
+    memcpy(b.data(), hdr, 12);
+    memcpy(b.data() + 12, &pl, 4); if (pl) memcpy(b.data() + 16, proxy.data(), pl);
+    memcpy(b.data() + 16 + pl, &bl, 4); if (bl) memcpy(b.data() + 20 + pl, bypass.data(), bl);
     *err = adv<reg_set_t>("RegSetValueExW")(k, (const WCHAR *)SETTINGS_VALUE, 0, 3 /* REG_BINARY */, b.data(), (DWORD)b.size());
     adv<reg_close_t>("RegCloseKey")(k);
     return !*err;

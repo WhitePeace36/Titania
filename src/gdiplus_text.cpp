@@ -556,8 +556,8 @@ void glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
         GpPointF cur = start;
         size_t c = o + 16;
         while (c + 4 <= o + cb) {
-            WORD type, cpfx; memcpy(&type, &buf[c], 2); memcpy(&cpfx, &buf[c + 2], 2);
-            const BYTE *q = &buf[c + 4];
+            WORD type, cpfx; memcpy(&type, buf.data() + c, 2); memcpy(&cpfx, buf.data() + c + 2, 2);
+            const BYTE *q = buf.data() + c + 4;
             if (c + 4 + 8 * (size_t)cpfx > o + cb) break;
             if (type == 1 /* TT_PRIM_LINE */) {
                 for (WORD i = 0; i < cpfx; i++) { cur = pt(q + 8 * i); p.pts.push_back(cur); p.types.push_back(PathPointTypeLine); }

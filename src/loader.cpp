@@ -1297,7 +1297,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         w32(name_dir[i] + 20u, entry[i]);
         w32(entry[i], rsrc_rva + data_off[i]);
         w32(entry[i] + 4u, (uint32_t)items[i].data.size());
-        memcpy(&rs[data_off[i]], items[i].data.data(), items[i].data.size());
+        if (!items[i].data.empty()) memcpy(rs.data() + data_off[i], items[i].data.data(), items[i].data.size());
     }
     return rs;
 }

@@ -139,7 +139,7 @@ std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vecto
         dir(name_dir[i], 0x409, entry[i], true);
         *(uint32_t *)&rs[entry[i]] = rva + data[i];               /* OffsetToData (an RVA) */
         *(uint32_t *)&rs[entry[i] + 4] = (uint32_t)res[i].size;
-        memcpy(&rs[data[i]], res[i].data, res[i].size);
+        if (res[i].size) memcpy(rs.data() + data[i], res[i].data, res[i].size);
     }
     if (entries) *entries = entry;
     return rs;
@@ -152,7 +152,9 @@ std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vecto
 std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<uint32_t> *entries = nullptr, uint32_t *tree = nullptr)
 {
     std::vector<uint8_t> ver = tt_version_synth(file);
-    std::vector<Res> res = { { nullptr, 16, ver.data(), ver.size() } };   /* RT_VERSION */
+    std::vector<Res> res;
+    res.reserve(2);
+    res.push_back({ nullptr, 16, ver.data(), ver.size() });   /* RT_VERSION */
     if (dll && !strcasecmp(file, "taskschd.dll"))
         res.push_back({ "TYPELIB", 0, pe64 ? tt_taskschd_w64 : tt_taskschd_w32,
                         (size_t)(pe64 ? tt_taskschd_w64_end - tt_taskschd_w64 : tt_taskschd_w32_end - tt_taskschd_w32) });

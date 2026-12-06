@@ -508,7 +508,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     {
         size_t o = data.size();
         data.resize(o + ((n + 15) & ~(size_t)15));
-        memcpy(&data[o], p, n);
+        if (n) memcpy(data.data() + o, p, n);
         return o;
     }
     Cmd &record(UINT op, void *res = nullptr, void *srv = nullptr, void *samp = nullptr, void *mask_ = nullptr)
