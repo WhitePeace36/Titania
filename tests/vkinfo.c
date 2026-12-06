@@ -608,14 +608,19 @@ static void test_multi_instance_probe_teardown(VkInstance main_inst, VkPhysicalD
     if (probe1) {
         uint32_t pn = 4; VkPhysicalDevice ppds[4];
         CHECKT(vkEnumeratePhysicalDevices(probe1, &pn, ppds) == VK_SUCCESS && pn > 0);
+        /* M2: querying win32 presentation support on a 0-extension probe instance's VkPhysicalDevice
+         * must NOT invoke main_inst's Wayland trampoline with probe1's VkPhysicalDevice. */
+        if (pn > 0 && win32_pres) CHECKT(win32_pres(ppds[0], 0) == VK_TRUE);
     }
     /* Query main_pd presentation support while 0-extension probe instances are the newest instances */
     if (win32_pres) (void)win32_pres(main_pd, 0);
 
-    /* Destroy probe1 then probe2, then verify stale instance lookup returns NULL safely */
+    /* Destroy probe1 then probe2, then verify stale instance lookup returns NULL safely (including win32_func, L1) */
     if (probe1) {
         vkDestroyInstance(probe1, NULL);
         CHECKT(gipa(probe1, "vkEnumeratePhysicalDevices") == NULL);
+        CHECKT(gipa(probe1, "vkCreateWin32SurfaceKHR") == NULL);
+        CHECKT(gipa(probe1, "vkGetPhysicalDeviceWin32PresentationSupportKHR") == NULL);
     }
     if (probe2) {
         vkDestroyInstance(probe2, NULL);

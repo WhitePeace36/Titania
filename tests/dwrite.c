@@ -264,6 +264,41 @@ static HRESULT STDMETHODCALLTYPE custom_ff_analyze(IDWriteFontFile *s, BOOL *sup
 static IDWriteFontFileVtbl custom_ff_vtbl = { custom_ff_qi, custom_ff_ref, custom_ff_ref, custom_ff_key, custom_ff_loader, custom_ff_analyze };
 static IDWriteFontFile custom_ff = { &custom_ff_vtbl };
 
+/* M1 regression: re-entrant IDWriteFontFileLoader whose AddRef/Release call back into Factory
+ * to register/unregister a sentinel loader (would self-deadlock if Factory::lock were held). */
+static IDWriteFactory *reent_ld_factory;
+static int reent_ld_addref_ok, reent_ld_release_ok;
+static HRESULT STDMETHODCALLTYPE sent_ld_qi(IDWriteFontFileLoader *s, REFIID r, void **o)
+{ if (IsEqualIID(r, &IID_IUnknown_)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE sent_ld_ref(IDWriteFontFileLoader *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE sent_ld_stream(IDWriteFontFileLoader *s, const void *k, UINT32 sz, IDWriteFontFileStream **out)
+{ (void)s; (void)k; (void)sz; *out = NULL; return E_FAIL; }
+static IDWriteFontFileLoaderVtbl sent_ld_vtbl = { sent_ld_qi, sent_ld_ref, sent_ld_ref, sent_ld_stream };
+static IDWriteFontFileLoader sent_ld = { &sent_ld_vtbl };
+
+static ULONG STDMETHODCALLTYPE reent_ld_addref(IDWriteFontFileLoader *s)
+{
+    (void)s;
+    if (reent_ld_factory) {
+        if (IDWriteFactory_RegisterFontFileLoader(reent_ld_factory, &sent_ld) == S_OK &&
+            IDWriteFactory_UnregisterFontFileLoader(reent_ld_factory, &sent_ld) == S_OK)
+            reent_ld_addref_ok++;
+    }
+    return 2;
+}
+static ULONG STDMETHODCALLTYPE reent_ld_release(IDWriteFontFileLoader *s)
+{
+    (void)s;
+    if (reent_ld_factory) {
+        if (IDWriteFactory_RegisterFontFileLoader(reent_ld_factory, &sent_ld) == S_OK &&
+            IDWriteFactory_UnregisterFontFileLoader(reent_ld_factory, &sent_ld) == S_OK)
+            reent_ld_release_ok++;
+    }
+    return 1;
+}
+static IDWriteFontFileLoaderVtbl reent_ld_vtbl = { sent_ld_qi, reent_ld_addref, reent_ld_release, sent_ld_stream };
+static IDWriteFontFileLoader reent_ld = { &reent_ld_vtbl };
+
 /* No-op geometry sink safe for concurrent multi-thread GetGlyphRunOutline stress */
 static void STDMETHODCALLTYPE mt_sink_fill(ID2D1SimplifiedGeometrySink *s, D2D1_FILL_MODE m) { (void)s; (void)m; }
 static void STDMETHODCALLTYPE mt_sink_flags(ID2D1SimplifiedGeometrySink *s, D2D1_PATH_SEGMENT f) { (void)s; (void)f; }
@@ -436,17 +471,36 @@ static void test_audit_dwrite(IDWriteFactory *f, IDWriteFontCollection *coll, ID
         cface = NULL;
         CHECK(IDWriteFactory_CreateFontFace(f, DWRITE_FONT_FACE_TYPE_TRUETYPE, 1, &cff, 0x80000000u, DWRITE_FONT_SIMULATIONS_NONE, &cface) == E_INVALIDARG && cface == NULL);
     }
-    /* Zero / negative emSize in CreateGlyphRunAnalysis */
+    /* Zero / negative / +Inf / sub-1/128px emSize & ppd in CreateGlyphRunAnalysis (L3) */
     {
         DWRITE_GLYPH_RUN neg_run = { face, -4.0f, 1, &g0, &adv, NULL, FALSE, 0 };
         ga = NULL;
         CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &neg_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == E_INVALIDARG && !ga);
+        DWRITE_GLYPH_RUN pos_run = { face, 16.0f, 1, &g0, &adv, NULL, FALSE, 0 };
+        CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &pos_run, 1.0f / 0.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == E_INVALIDARG && !ga);
         DWRITE_GLYPH_RUN zero_run = { face, 0.0f, 1, &g0, &adv, NULL, FALSE, 0 };
         CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &zero_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == S_OK && ga != NULL);
         if (ga) {
             RECT r; CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(ga, DWRITE_TEXTURE_CLEARTYPE_3x1, &r) == S_OK && r.left == r.right && r.top == r.bottom);
             IDWriteGlyphRunAnalysis_Release(ga);
         }
+        DWRITE_GLYPH_RUN tiny_run = { face, 0.001f, 1, &g0, &adv, NULL, FALSE, 0 };
+        ga = NULL;
+        CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &tiny_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == S_OK && ga != NULL);
+        if (ga) {
+            RECT r; CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(ga, DWRITE_TEXTURE_CLEARTYPE_3x1, &r) == S_OK && r.left == r.right && r.top == r.bottom);
+            IDWriteGlyphRunAnalysis_Release(ga);
+        }
+    }
+
+    /* M1: Re-entrant AddRef/Release inside RegisterFontFileLoader/UnregisterFontFileLoader must not deadlock */
+    {
+        reent_ld_factory = f; reent_ld_addref_ok = 0; reent_ld_release_ok = 0;
+        CHECK(IDWriteFactory_RegisterFontFileLoader(f, &reent_ld) == S_OK);
+        CHECK(IDWriteFactory_RegisterFontFileLoader(f, &reent_ld) == DWRITE_E_ALREADYREGISTERED);
+        CHECK(IDWriteFactory_UnregisterFontFileLoader(f, &reent_ld) == S_OK);
+        CHECK(reent_ld_addref_ok == 2 && reent_ld_release_ok == 2);
+        reent_ld_factory = NULL;
     }
 
     /* 5. Topic 403: Multi-thread concurrent FreeType face/glyph/rasterization & format lock stress */
