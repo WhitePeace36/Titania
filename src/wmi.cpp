@@ -537,6 +537,66 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_i(o, "SessionId", 1); add_i(o, "ThreadCount", 1);
             out.push_back(o);
         }
+    } else if (ieq(cls, "Win32_SystemDriver")) {
+        std::string comp = hostname_upper();
+        static const struct { const char *name, *desc, *sys, *type, *start; } drivers[] = {
+            { "ACPI",    "Microsoft ACPI Driver",        "ACPI.sys",    "Kernel Driver",      "Boot" },
+            { "pci",     "PCI Bus Driver",               "pci.sys",     "Kernel Driver",      "Boot" },
+            { "ntfs",    "NTFS File System Driver",      "ntfs.sys",    "File System Driver", "Manual" },
+            { "Tcpip",   "TCP/IP Protocol Driver",       "tcpip.sys",   "Kernel Driver",      "Boot" },
+            { "dxgkrnl", "LDDM Graphics Subsystem",      "dxgkrnl.sys", "Kernel Driver",      "System" },
+            { "mouhid",  "HID Mouse Driver",             "mouhid.sys",  "Kernel Driver",      "Manual" },
+            { "kbdhid",  "HID Keyboard Driver",          "kbdhid.sys",  "Kernel Driver",      "Manual" },
+        };
+        for (const auto &d : drivers) {
+            object o; o.cls = "Win32_SystemDriver";
+            add_s(o, "Name", d.name);
+            add_s(o, "Caption", d.desc);
+            add_s(o, "DisplayName", d.desc);
+            add_s(o, "Description", d.desc);
+            add_s(o, "PathName", std::string("C:\\Windows\\System32\\drivers\\") + d.sys);
+            add_s(o, "ServiceType", d.type);
+            add_s(o, "StartMode", d.start);
+            add_s(o, "State", "Running");
+            add_s(o, "Status", "OK");
+            add_b(o, "Started", true);
+            add_b(o, "AcceptPause", false);
+            add_b(o, "AcceptStop", true);
+            add_b(o, "DesktopInteract", false);
+            add_s(o, "ErrorControl", "Normal");
+            add_i(o, "ExitCode", 0);
+            add_i(o, "ServiceSpecificExitCode", 0);
+            add_i(o, "TagId", 0);
+            add_s(o, "SystemName", comp);
+            add_s(o, "CreationClassName", "Win32_SystemDriver");
+            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+            out.push_back(o);
+        }
+    } else if (ieq(cls, "Win32_PointingDevice")) {
+        std::string comp = hostname_upper();
+        object o; o.cls = "Win32_PointingDevice";
+        add_s(o, "Name", "HID-compliant mouse");
+        add_s(o, "Caption", "HID-compliant mouse");
+        add_s(o, "Description", "HID-compliant mouse");
+        add_s(o, "HardwareType", "HID-compliant mouse");
+        add_s(o, "Manufacturer", "Microsoft");
+        add_s(o, "DeviceID", "HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000");
+        add_s(o, "PNPDeviceID", "HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000");
+        add_s(o, "Status", "OK");
+        add_i(o, "Availability", 3, CIM_UINT16);
+        add_i(o, "ConfigManagerErrorCode", 0);
+        add_b(o, "ConfigManagerUserConfig", false);
+        add_i(o, "DeviceInterface", 162, CIM_UINT16);
+        add_i(o, "PointingType", 2, CIM_UINT16);
+        add_i(o, "NumberOfButtons", 3, CIM_UINT8);
+        add_i(o, "Handedness", 2, CIM_UINT16);
+        add_b(o, "IsLocked", false);
+        add_b(o, "PowerManagementSupported", false);
+        add_i(o, "SampleRate", 125);
+        add_s(o, "SystemName", comp);
+        add_s(o, "CreationClassName", "Win32_PointingDevice");
+        add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+        out.push_back(o);
     } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver")) {
         /* known CIMV2 classes without instances here */
@@ -573,15 +633,29 @@ static query parse_wql(const std::string &q)
         for (;;) {
             cond c; c.prop = word(); ws();
             if (c.prop.empty()) return r;
+            bool need_val = true;
             if (!q.compare(i, 2, "<>") || !q.compare(i, 2, "!=")) { c.op = "<>"; i += 2; }
             else if (i < q.size() && q[i] == '=') { c.op = "="; i++; }
-            else { std::string w = word(); if (!ieq(w, "LIKE")) return r; c.op = "LIKE"; }
-            ws();
-            if (i < q.size() && (q[i] == '\'' || q[i] == '"')) {
-                char qc = q[i++]; size_t s = i;
-                while (i < q.size() && q[i] != qc) i++;
-                c.value = q.substr(s, i - s); c.is_str = true; if (i < q.size()) i++;
-            } else { c.value = word(); c.is_str = false; }
+            else {
+                std::string w = word();
+                if (ieq(w, "LIKE")) { c.op = "LIKE"; }
+                else if (ieq(w, "IS")) {
+                    std::string w2 = word();
+                    if (ieq(w2, "NULL")) { c.op = "IS NULL"; c.is_str = false; need_val = false; }
+                    else if (ieq(w2, "NOT")) {
+                        if (!ieq(word(), "NULL")) return r;
+                        c.op = "IS NOT NULL"; c.is_str = false; need_val = false;
+                    } else return r;
+                } else return r;
+            }
+            if (need_val) {
+                ws();
+                if (i < q.size() && (q[i] == '\'' || q[i] == '"')) {
+                    char qc = q[i++]; size_t s = i;
+                    while (i < q.size() && q[i] != qc) i++;
+                    c.value = q.substr(s, i - s); c.is_str = true; if (i < q.size()) i++;
+                } else { c.value = word(); c.is_str = false; }
+            }
             r.where.push_back(c);
             ws();
             if (i >= q.size()) break;
@@ -607,10 +681,13 @@ static bool matches(const object &o, const std::vector<cond> &where)
 {
     for (const cond &c : where) {
         const prop *p = find_prop(o, c.prop);
-        std::string v = !p || p->null ? "" : (p->cim == CIM_STRING || p->cim == CIM_UINT64) ? p->s : std::to_string(p->n);
-        if (p && p->cim == CIM_BOOLEAN) v = p->n ? "true" : "false";
+        bool is_null = !p || p->null;
+        if (c.op == "IS NULL") { if (!is_null) return false; continue; }
+        if (c.op == "IS NOT NULL") { if (is_null) return false; continue; }
+        std::string v = is_null ? "" : (p->cim == CIM_STRING || p->cim == CIM_UINT64) ? p->s : std::to_string(p->n);
+        if (p && !p->null && p->cim == CIM_BOOLEAN) v = p->n ? "true" : "false";
         bool eq = c.op == "LIKE" ? like(v, c.value) : ieq(v, c.value) || (ieq(c.value, "true") && v == "1");
-        if (!p && ieq(c.value, "null")) eq = true;
+        if (is_null && !c.is_str && ieq(c.value, "null")) eq = true;
         if (c.op == "<>" ? eq : !eq) return false;
     }
     return true;

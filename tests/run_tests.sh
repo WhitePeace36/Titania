@@ -1761,6 +1761,7 @@ par_group ""
 run "ntdll_ext_433 (cryptbase, msisip, dbgeng, ALPC/LPC, IOCP/Reserve, dir/symlink, transactions, EA, security, NLS, WOW64 work list)" "NTDLL_EXT_433 OK" ../titania ntdll_ext_433.exe
 run "p3_shell_443 (shlwapi MUI/CMAP/streams/property bags/templates/ordinals, shcore scale/WinRT streams/feature staging, builtin url.dll)" "P3_SHELL_443 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_shell_443.exe
 run "p3_sec_442 (advapi32 ACL/ObjectACE/Trustee/Audit/LSA/TrustedDomain/SAFER/EFS/WCT/EventLog/Services/CredMan/SHA1/MD4 + crypt32 OID/stores/CTL/TLS/LRU)" "P3_SEC_442 OK" ../titania p3_sec_442.exe
+run "apiset_parity_447 (API-set redirection, PEB->ApiSetMap v6, sibling PE EATs, tt_load_exe NTSTATUS exit, VirtualQuery MEM_FREE coalescing, WMI IS [NOT] NULL/SystemDriver/PointingDevice, CryptCATAdminCalcHash size query)" "APISET_PARITY_447 OK" env TITANIA_STRICT=1 ../titania apiset_parity_447.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

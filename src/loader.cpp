@@ -261,7 +261,6 @@ static const char *base_dll_name(const char *lname)
     return nullptr;
 }
 static bool is_base_dll(const char *lname) { return base_dll_name(lname) != nullptr; }
-static bool is_apiset_name(const char *lname) { return !strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11); }
 static bool lname_has_ext(const char *lname)
 {
     size_t l = strlen(lname);
@@ -391,6 +390,66 @@ static bool dxva2_name(const char *n)
 }
 static bool esent_name(const char *n) { return !strncmp(n, "Jet", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 static bool wevtapi_name(const char *n) { return !strncmp(n, "Evt", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
+static bool synchronization_name(const char *n)
+{
+    return !strcmp(n, "WaitOnAddress") || !strcmp(n, "WakeByAddressAll") || !strcmp(n, "WakeByAddressSingle") ||
+           !strcmp(n, "InitializeSynchronizationBarrier") || !strcmp(n, "EnterSynchronizationBarrier") ||
+           !strcmp(n, "DeleteSynchronizationBarrier");
+}
+static bool shcore_dpi_name(const char *n)
+{
+    return !strcmp(n, "GetDpiForMonitor") || !strcmp(n, "GetScaleFactorForMonitor") ||
+           !strcmp(n, "SetProcessDpiAwareness") || !strcmp(n, "GetProcessDpiAwareness");
+}
+static bool shcore_shlwapi_name(const char *n)
+{
+    static const char *const exact[] = {
+        "SHCreateStreamOnFileA", "SHCreateStreamOnFileW", "SHCreateStreamOnFileEx", "SHCreateMemStream",
+        "SHOpenRegStreamA", "SHOpenRegStreamW", "SHOpenRegStream2A", "SHOpenRegStream2W",
+        "SHRegDuplicateHKey", "SHStrDupA", "SHStrDupW",
+        "SHUnicodeToAnsi", "SHAnsiToUnicode", "SHUnicodeToUnicode", "SHAnsiToAnsi",
+        "SHCopyKeyA", "SHCopyKeyW", "SHDeleteKeyA", "SHDeleteKeyW", "SHDeleteValueA", "SHDeleteValueW",
+        "SHGetValueA", "SHGetValueW", "SHSetValueA", "SHSetValueW", "SHQueryValueExA", "SHQueryValueExW",
+        "SHEnumKeyExA", "SHEnumKeyExW", "SHEnumValueA", "SHEnumValueW", "SHQueryInfoKeyA", "SHQueryInfoKeyW",
+        "IStream_Read", "IStream_Write", "IStream_Reset", "IStream_Size", "IStream_ReadPidl", "IStream_WritePidl",
+        "IUnknown_AtomicRelease", "IUnknown_GetSite", "IUnknown_QueryService", "IUnknown_Set", "IUnknown_SetSite",
+        "SHCreateThread", "SHCreateThreadRef", "SHGetThreadRef", "SHSetThreadRef", "SHReleaseThreadRef",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool shcore_shell32_name(const char *n) { return !strcmp(n, "CommandLineToArgvW"); }
+static bool sechost_advapi_name(const char *n)
+{
+    static const char *const exact[] = {
+        /* SCM */
+        "OpenSCManagerW", "OpenSCManagerA", "OpenServiceW", "OpenServiceA", "CreateServiceW", "CreateServiceA",
+        "DeleteService", "CloseServiceHandle", "QueryServiceStatus", "QueryServiceStatusEx",
+        "QueryServiceConfigW", "QueryServiceConfigA", "QueryServiceConfig2W", "QueryServiceConfig2A",
+        "ChangeServiceConfigW", "ChangeServiceConfigA", "ChangeServiceConfig2W", "ChangeServiceConfig2A",
+        "StartServiceW", "StartServiceA", "ControlService", "ControlServiceExW", "ControlServiceExA",
+        "GetServiceDisplayNameW", "GetServiceDisplayNameA", "GetServiceKeyNameW", "GetServiceKeyNameA",
+        "EnumServicesStatusExW", "EnumServicesStatusExA", "EnumServicesStatusW", "EnumServicesStatusA",
+        "StartServiceCtrlDispatcherW", "StartServiceCtrlDispatcherA",
+        "RegisterServiceCtrlHandlerExW", "RegisterServiceCtrlHandlerExA",
+        "RegisterServiceCtrlHandlerW", "RegisterServiceCtrlHandlerA",
+        "SetServiceStatus", "SetServiceBits", "QueryServiceObjectSecurity", "SetServiceObjectSecurity",
+        "NotifyBootConfigStatus",
+        /* Credential Manager */
+        "CredWriteW", "CredWriteA", "CredReadW", "CredReadA", "CredDeleteW", "CredDeleteA",
+        "CredEnumerateW", "CredEnumerateA", "CredFree", "CredGetSessionTypes",
+        /* SDDL / SID / Account Lookup */
+        "ConvertSidToStringSidW", "ConvertSidToStringSidA", "ConvertStringSidToSidW", "ConvertStringSidToSidA",
+        "ConvertSecurityDescriptorToStringSecurityDescriptorW", "ConvertSecurityDescriptorToStringSecurityDescriptorA",
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW", "ConvertStringSecurityDescriptorToSecurityDescriptorA",
+        "LookupAccountSidW", "LookupAccountSidA", "LookupAccountNameW", "LookupAccountNameA",
+        /* LSA Policy */
+        "LsaOpenPolicy", "LsaClose", "LsaFreeMemory", "LsaAddAccountRights", "LsaRemoveAccountRights",
+        "LsaEnumerateAccountRights", "LsaNtStatusToWinError",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
 /* Non-base builtins scan ONLY their own tables plus explicit Windows table-alias mappings (never
  * pulling in unrelated group members such as user32/gdi32 into rpcrt4.dll). */
 template <class F>
@@ -427,6 +486,9 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "dxva2")) fn("kernel32", dxva2_name);
     else if (!strcmp(lname, "esent")) fn("kernel32", esent_name);
     else if (!strcmp(lname, "wevtapi")) fn("kernel32", wevtapi_name);
+    else if (!strcmp(lname, "synchronization")) fn("kernel32", synchronization_name);
+    else if (!strcmp(lname, "shcore")) { fn("user32", shcore_dpi_name); fn("shlwapi", shcore_shlwapi_name); fn("shell32", shcore_shell32_name); }
+    else if (!strcmp(lname, "sechost")) fn("advapi32", sechost_advapi_name);
 }
 static void scan_table_only(const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
@@ -612,6 +674,8 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         if (!strcmp(name, "SHSetInstanceExplorer")) return "SHCORE.SetProcessReference";
     } else if (!strcmp(lname, "icmp")) {
         return join_str(buf, bufsz, "IPHLPAPI.", name);
+    } else if (!strcmp(lname, "synchronization")) {
+        return join_str(buf, bufsz, "KERNELBASE.", name);
     } else if (!strcmp(lname, "imagehlp")) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
             if (strcmp(t->dll, "imagehlp")) continue;
@@ -2490,6 +2554,21 @@ static bool coreclr_il_image(tt_module *m)
 tt_module *tt_load_library(const char *name, DWORD *err)
 {
     DWORD dummy; if (!err) err = &dummy;
+    if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
+    /* Windows 10/11 API-Set redirection: api-ms-win-* / ext-ms-win-* resolve directly to their real
+     * host DLL (e.g. ucrtbase.dll, kernelbase.dll, combase.dll, sechost.dll, user32.dll) so callers and
+     * manual PE EAT walkers receive a real populated PE module (and app-local native ucrtbase.dll wins). */
+    char apiset_lname[128];
+    base_name_lower(name, apiset_lname, sizeof apiset_lname, true);
+    if (!strncmp(apiset_lname, "api-ms-", 7) || !strncmp(apiset_lname, "ext-ms-", 7)) {
+        const char *host_dll = apiset_resolve_host_dll(apiset_lname);
+        if (!host_dll) {
+            *err = ERROR_MOD_NOT_FOUND;
+            TT_TRACE("api-set %s not hosted\n", name);
+            return NULL;
+        }
+        name = host_dll;
+    }
     pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
     tt_module *m = by_path ? NULL : tt::find_module_by_name_locked(name);
@@ -2498,7 +2577,6 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
     bool only_builtin = false;
     if (is_builtin_only(lname)) only_builtin = true;
-    if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
     char ovr = only_builtin ? 0 : dll_override(lname);
     /* =b: the builtin without a search, except AGS, whose builtin needs the game's file to know its interface version
      * (bug: amd_ags_x64=b, Proton's habit, made a 5.0-5.4.0 game run on the 5.4.1 layouts); the builtin wins below */
@@ -2662,6 +2740,21 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         TT_TRACE("module %s not found\n", name);
     }
     free(ags_file);
+    /* Ensure pure builtin forwarder targets referenced in synthetic PE EAT forwarder strings are loaded
+     * so manual EAT forwarder resolvers calling GetModuleHandle("SHCORE"/"DBGHELP"/"IPHLPAPI"/"USER32")
+     * succeed immediately without needing a prior GetProcAddress. */
+    if (new_builtin && m) {
+        auto ensure_fwd_target = [](const char *target) {
+            if (!builtin_by_lname(target)) {
+                tt_module *tm = builtin_module(target);
+                if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            }
+        };
+        if (!strcmp(lname, "shlwapi")) { ensure_fwd_target("shcore"); ensure_fwd_target("user32"); }
+        else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); }
+        else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
+        else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
+    }
     pthread_mutex_unlock(&tt_loader_lock);
     /* what a builtin's DllMain would do, outside the loader lock */
     if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
@@ -2707,6 +2800,13 @@ struct FwdAttachGuard {
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
     if (depth > 8) return NULL;
+    char apiset_lname[128];
+    base_name_lower(dll, apiset_lname, sizeof apiset_lname, true);
+    if (!strncmp(apiset_lname, "api-ms-", 7) || !strncmp(apiset_lname, "ext-ms-", 7)) {
+        const char *host_dll = apiset_resolve_host_dll(apiset_lname);
+        if (!host_dll) return NULL;
+        dll = host_dll;
+    }
     tt_module *t;
     {
         tt::ScopedLock l(tt_loader_lock);
@@ -3591,6 +3691,11 @@ const char *tt_loader::import_dll_name(tt_module *m, const char *dll)
 {
     bool steam64 = steam_redirected(m);
     if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) return "ntdll.dll";
+    char lname[128];
+    base_name_lower(dll, lname, sizeof lname, true);
+    if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) {
+        if (const char *host_dll = apiset_resolve_host_dll(lname)) return host_dll;
+    }
     return dll;
 }
 /* The import descriptors (up to the first without a name or IAT, as Windows), their DLL names, lookup
@@ -3649,8 +3754,10 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     m->imports_bound = true;   /* walked again at initialisation and unload */
     unsigned repeated = 0;     /* unresolved imports already logged for another module or an earlier load */
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-        /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
-        const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
+        /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them);
+         * API-set imports resolve to their Windows host DLL while keeping orig_dll for stub/log diagnostics. */
+        const char *orig_dll = (const char *)rva(m, d->Name);
+        const char *dll = import_dll_name(m, orig_dll);
         DWORD err = 0;
         tt_module *prev_importer = sxs_importer;
         sxs_importer = m;   /* its manifest's assemblies come first for its imports */
@@ -3685,11 +3792,11 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             if (!fn) {
                 /* at the default log level (topic 231): a program that quits before it calls the stub (AION 2) still
                  * leaves the missing names in its log; the redirected Steam client's expected stubs stay at debug */
-                if (stub_all) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
-                else if (unresolved_first(dll, fname)) tt_log("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
-                else { repeated++; TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname); }
-                if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", dll, fname, m->name);
-                fn = make_stub(dll, fname);
+                if (stub_all) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
+                else if (unresolved_first(orig_dll, fname)) tt_log("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
+                else { repeated++; TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname); }
+                if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", orig_dll, fname, m->name);
+                fn = make_stub(orig_dll, fname);
                 if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
             }
             *iat = (PE_ULONG_PTR)(uintptr_t)fn;

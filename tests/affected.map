@@ -193,7 +193,7 @@ src/dssenh.cpp          ^(dssenh|export_parity|builtin)\b
 tests/dssenh.c          ^dssenh\b
 src/opencl.cpp          ^(licensing|export_parity|builtin)\b
 src/fusion.cpp          ^fusion
-src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin)
+src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin|apiset_parity_447)
 src/crypt_sip.cpp       ^(Authenticode|wintrust_cryptnet|crypt32|export_parity)
 src/cryptnet.cpp        ^(wintrust_cryptnet|crypt32|export_parity|builtin)
 src/cryptdlg.cpp        ^(wintrust_cryptnet|export_parity|builtin)
@@ -274,3 +274,6 @@ tests/p3_shell32_444.c  ^p3_shell32_444\b
 src/advapi32_ext.cpp    ^(p3_sec_442|security|services|eventlog|credman|export_parity|builtin)\b
 src/crypt32_ext.cpp     ^(p3_sec_442|crypt32|Authenticode|export_parity|builtin)\b
 tests/p3_sec_442.c      ^p3_sec_442\b
+src/oledlg.cpp          ^(apiset_parity_447|export_parity|builtin)\b
+src/wmi.cpp             ^(wmi|apiset_parity_447|compat)\b
+tests/apiset_parity_447.c ^apiset_parity_447\b

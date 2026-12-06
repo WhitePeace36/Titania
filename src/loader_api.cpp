@@ -302,19 +302,28 @@ static void *module_base_by_path(const char *name)
 static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
 {
     if (!name) return tt_main_module->base;
+    /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* to the real host DLL
+     * so callers and manual PE EAT walkers receive the host module's HMODULE (with a populated EAT). */
+    char apiset_lname[128];
+    base_name_lower(name, apiset_lname, sizeof apiset_lname, true);
+    bool by_path = strchr(name, '\\') || strchr(name, '/');
+    if (!strncmp(apiset_lname, "api-ms-", 7) || !strncmp(apiset_lname, "ext-ms-", 7)) {
+        const char *host_dll = apiset_resolve_host_dll(apiset_lname);
+        if (!host_dll) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }
+        name = host_dll;
+        by_path = false;
+    }
     HMODULE h = NULL;
     char bname[64];
     base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
-    bool by_path = strchr(name, '\\') || strchr(name, '/');
     h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname));
     if (!h) {
-        /* pure builtin DLLs and API sets count as always present (like Windows' known DLLs);
+        /* Pure builtin core DLLs (kernel32 group) count as always present (like Windows' known DLLs);
          * never auto-load fallback builtins (e.g. ucrtbase.dll) from disk inside GetModuleHandle,
          * which would map a native DLL without running tt_process_attach_module(). */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
         const char *g = builtin_group(lname);
-        bool apiset = !strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11);
-        tt_module *m = g && (!strcmp(g, "kernel32") || !strcmp(g, "msvcrt")) && (is_builtin_only(lname) || apiset)
+        tt_module *m = g && !strcmp(g, "kernel32") && is_builtin_only(lname)
                            ? tt_load_library(name, NULL) : NULL;
         if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
     }

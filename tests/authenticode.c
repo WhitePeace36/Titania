@@ -63,7 +63,9 @@ static void provider_data(const WCHAR *path, const WCHAR *want)
     CHECK(CryptCATAdminAcquireContext(&cat, NULL, 0) && cat, "CryptCATAdminAcquireContext");
     BYTE hash[64]; DWORD hl = 0;
     SetLastError(0);
-    CHECK(!CryptCATAdminCalcHashFromFileHandle(h, &hl, NULL, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && hl == 20, "hash size %lu", hl);
+    CHECK(CryptCATAdminCalcHashFromFileHandle(h, &hl, NULL, 0) && hl == 20, "hash size %lu", hl);
+    hl = 4;
+    CHECK(!CryptCATAdminCalcHashFromFileHandle(h, &hl, hash, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && hl == 20, "small buf %lu", hl);
     CHECK(CryptCATAdminCalcHashFromFileHandle(h, &hl, hash, 0) && hl == 20, "hash");
     SetLastError(0);
     CHECK(!CryptCATAdminCalcHashFromFileHandle(NULL, &hl, hash, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "no file");

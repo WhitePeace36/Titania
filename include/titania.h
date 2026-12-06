@@ -312,6 +312,7 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x7
 #define PEB_Ldr               0x018
 #define PEB_ProcessParameters 0x020
 #define PEB_ProcessHeap       0x030
+#define PEB_ApiSetMap         0x068
 #define PEB_NumberOfProcessors 0x0B8
 #define PEB_NtGlobalFlag      0x0BC
 #define PEB_OSMajorVersion    0x118
@@ -323,6 +324,7 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x7
 #define PEB_Ldr               0x00C
 #define PEB_ProcessParameters 0x010
 #define PEB_ProcessHeap       0x018
+#define PEB_ApiSetMap         0x038
 #define PEB_NumberOfProcessors 0x064
 #define PEB_NtGlobalFlag      0x068
 #define PEB_OSMajorVersion    0x0A4
@@ -844,6 +846,7 @@ static inline void *tt_cached_builtin(void **slot, const char *dll, const char *
 /* ---- threads / process ---- */
 extern uint8_t *tt_peb;
 void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader lock (RTL_CRITICAL_SECTION) */
+void tt_apiset_map_init(void);       /* PEB.ApiSetMap -> read-only Windows 10 Schema v6 API-set namespace */
 extern int tt_debug;
 /* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0, XAudio2 2.0-2.7), see tt_redist_class there */
 enum { REDIST_CLASS_QUERY = 0, REDIST_CLASS_MISSING = 1 };

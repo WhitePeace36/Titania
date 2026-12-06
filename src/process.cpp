@@ -279,6 +279,7 @@ static void peb_init(void)
     *(ULONG *)(tt_peb + PEB_OSPlatformId) = 2;
     *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     tt_loader_publish_lock();
+    tt_apiset_map_init();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = (HANDLE)0x10000;   /* see heap code */
     RTL_USER_PROCESS_PARAMETERS *pp = ((RTL_USER_PROCESS_PARAMETERS*)calloc(1, sizeof *pp + 64));
     pp->MaximumLength = pp->Length = sizeof *pp;
@@ -1245,6 +1246,7 @@ static void *win_main_thread(void *p)
         extern DWORD tt_exe_load_status;
         tt_log("failed to load %s\n", exe_path);
         exit_status = (int)tt_exe_load_status;
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
         { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(false); }
         return NULL;
     }
@@ -1863,6 +1865,7 @@ int main(int argc, char **argv)
     tt_futex_wake(&main_go, 1);
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */
     pthread_join(th, NULL);
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
     return exit_status;
 }
 

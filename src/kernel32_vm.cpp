@@ -1872,6 +1872,42 @@ static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
         else if (reg.start > b && reg.start < e) mbi->RegionSize = (SIZE_T)(reg.start - b);
     }
 }
+/* Coalesce adjacent MEM_FREE spans across vm_pool / query_maps boundaries (e.g. hidden titania ELF /
+ * relay_pool ranges bordering a pool) so VirtualQuery never returns two consecutive MEM_FREE regions. */
+static uintptr_t extend_free_end(uintptr_t e, uintptr_t top)
+{
+    while (e < top) {
+        mem_lock_enter();
+        if (region_find((const void *)e)) { mem_lock_leave(); break; }
+        uintptr_t next_reg = top;
+        if (region_node *ub = region_upper_bound(e); ub && (uintptr_t)ub->r.base < next_reg)
+            next_reg = (uintptr_t)ub->r.base;
+        int pi = vm_npool ? vm_pool_of(e, e + 1) : -1;
+        mem_lock_leave();
+        if (pi >= 0) {
+            uintptr_t pe = vm_pool[pi].hi < next_reg ? vm_pool[pi].hi : next_reg;
+            if (pe <= e) break;
+            e = pe;
+            if (e >= next_reg) break;
+            continue;
+        }
+        uintptr_t map_limit = next_reg;
+        if (vm_npool) {
+            int lo = 0, hi = vm_npool;
+            while (lo < hi) { int m = (lo + hi) / 2; if (vm_pool[m].hi <= e) lo = m + 1; else hi = m; }
+            if (lo < vm_npool && vm_pool[lo].lo < map_limit) map_limit = vm_pool[lo].lo;
+        }
+        if (map_limit <= e) break;
+        MEMORY_BASIC_INFORMATION probe = {};
+        if (!query_maps((const void *)e, &probe, map_limit) || probe.State != MEM_FREE) break;
+        uintptr_t pe = (uintptr_t)probe.BaseAddress + probe.RegionSize;
+        if (pe > map_limit) pe = map_limit;
+        if (pe <= e) break;
+        e = pe;
+        if (e >= next_reg) break;
+    }
+    return e;
+}
 /* VirtualQuery's work, the error in *err (no TEB needed, as tt_virtual_alloc) */
 SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
@@ -1897,12 +1933,16 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         query_from_page(addr, mbi);
         return sizeof *mbi;
     }
-    /* inside a pool and no region: free, up to the next region or the pool's end. (Bug while writing the pools:
-     * the reservation showed as committed PAGE_NOACCESS memory, 6 TB of it, from /proc/self/maps.) */
+    /* inside a pool and no region: free, up to the next region or the pool's end (coalesced with any adjacent
+     * MEM_FREE span across the pool boundary). */
     if (int pi = vm_npool ? vm_pool_of((uintptr_t)addr, (uintptr_t)addr + 1) : -1; pi >= 0) {
         uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF, e = vm_pool[pi].hi;
-        if (region_node *ub = region_upper_bound(a); ub && (uintptr_t)ub->r.base < e) e = (uintptr_t)ub->r.base;
+        uintptr_t top = tt_max_app_address() + 1;
+        if (e > top) e = top;
+        bool hit_reg = false;
+        if (region_node *ub = region_upper_bound(a); ub && (uintptr_t)ub->r.base < e) { e = (uintptr_t)ub->r.base; hit_reg = true; }
         mem_lock_leave();
+        if (!hit_reg && e < top) e = extend_free_end(e, top);
         mbi->BaseAddress = (void *)a; mbi->RegionSize = e - a; mbi->State = MEM_FREE; mbi->Protect = 0x01;
         return sizeof *mbi;
     }
@@ -1930,8 +1970,14 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         mbi->BaseAddress = (void *)b; mbi->RegionSize = e - b;
     }
     query_from_page(addr, mbi);
+    if (mbi->State == MEM_FREE) {
+        uintptr_t b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize, top = max + 1;
+        if (e > top) e = top;
+        if (e < top) e = extend_free_end(e, top);
+        mbi->RegionSize = e - b;
+    }
     if (mbi->State == MEM_COMMIT && mbi->Type == MEM_PRIVATE) host_guard_scan(mbi);
-    if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
+    if (mbi->State != MEM_FREE && __atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
         /* a guard page on memory without a region (host_guard: a heap block, a stack): committed, with the
          * protection behind the guard and PAGE_GUARD, to the end of the guarded range. (Bug: "no access".) */
         mem_lock_enter();

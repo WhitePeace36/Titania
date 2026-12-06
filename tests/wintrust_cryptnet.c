@@ -283,9 +283,13 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
     CHECK(hf != INVALID_HANDLE_VALUE, "open self_exe");
     BYTE sha1[20], sha256[32];
     DWORD l1 = 0, l2 = 0;
-    CHECK(!CryptCATAdminCalcHashFromFileHandle(hf, &l1, NULL, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && l1 == 20, "sha1 size");
+    CHECK(CryptCATAdminCalcHashFromFileHandle(hf, &l1, NULL, 0) && l1 == 20, "sha1 size");
+    l1 = 4;
+    CHECK(!CryptCATAdminCalcHashFromFileHandle(hf, &l1, sha1, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && l1 == 20, "sha1 small buf");
     CHECK(CryptCATAdminCalcHashFromFileHandle(hf, &l1, sha1, 0) && l1 == 20, "calc sha1");
-    CHECK(!CryptCATAdminCalcHashFromFileHandle2(admin2, hf, &l2, NULL, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && l2 == 32, "sha256 size");
+    CHECK(CryptCATAdminCalcHashFromFileHandle2(admin2, hf, &l2, NULL, 0) && l2 == 32, "sha256 size");
+    l2 = 4;
+    CHECK(!CryptCATAdminCalcHashFromFileHandle2(admin2, hf, &l2, sha256, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && l2 == 32, "sha256 small buf");
     CHECK(CryptCATAdminCalcHashFromFileHandle2(admin2, hf, &l2, sha256, 0) && l2 == 32, "calc sha256");
 
     /* Create SIP_INDIRECT_DATA for self_exe (SHA-256) */

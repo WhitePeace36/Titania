@@ -695,9 +695,11 @@ cat_info *find_cat_info_locked(void *h)
 BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags)
 {
     if (!file || file == (HANDLE)(intptr_t)-1 || !len || flags) return fail(ERROR_INVALID_PARAMETER);
-    if (!tt_mem_readable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     DWORD need = (DWORD)EVP_MD_get_size(md);
-    if (!out || *len < need) { *len = need; return fail(ERROR_INSUFFICIENT_BUFFER_); }
+    if (!out) { *len = need; return TRUE; }   /* Windows size-query mode: pbHash == NULL writes *pcbHash and returns TRUE */
+    if (*len < need) { *len = need; return fail(ERROR_INSUFFICIENT_BUFFER_); }
+    if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<unsigned char> f;
     if (!read_handle_all(file, f)) return fail(ERROR_INVALID_HANDLE);
     std::vector<unsigned char> h = file_hash_auth(f, md);

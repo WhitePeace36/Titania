@@ -107,6 +107,9 @@ extern void tt_share_image_add(const void *key, const char *path);
 namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */
 bool apiset_newer_than_reported(const char *lname);
+const char *apiset_resolve_host(const char *lname);       /* lowercase host name without .dll, or NULL */
+const char *apiset_resolve_host_dll(const char *lname);   /* static lowercase "<host>.dll", or NULL */
+bool is_apiset_name(const char *lname);
 void base_name_lower(const char *in, char *out, size_t outsz, bool strip_ext);
 const char *builtin_group(const char *lname /* lowercase, no .dll */, bool present = true);
 BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved);
