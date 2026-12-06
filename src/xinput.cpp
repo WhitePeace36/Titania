@@ -336,8 +336,9 @@ void run_rumble_jobs(const std::vector<RumbleJob> &jobs)
             kick = p->ff_pend && xi.wake >= 0;
         }
         int wake_fd = kick ? xi.wake : -1;
-        if (!--p->ff_pins && p->closed) free_pad(p);
+        Pad *dead = (!--p->ff_pins && p->closed) ? p : nullptr;
         pthread_mutex_unlock(&xi.lock);
+        if (dead) free_pad(dead);
         if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
     }
 }
@@ -491,8 +492,8 @@ int ff_write(int fd, int code, int value)
     struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)code; ev.value = value;
     return write(fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
 }
-/* xi.lock held. The device gain outlives our fd (evdev keeps it per device), so a gain a paused or disabled
- * ForceFeedbackMotor left at 0 is restored; the fd is non-blocking and the device is usually gone already. */
+/* No lock held: evdev FF_GAIN write and close() (which flushes FF effects in the kernel driver)
+ * must not run while holding xi.lock. */
 void free_pad(Pad *p)
 {
     if (p->ff_gain_low && !p->synthetic) ff_write(p->fd, FF_GAIN, 0xFFFF);
@@ -500,7 +501,8 @@ void free_pad(Pad *p)
     close(p->fd);
     delete p;
 }
-void close_device(Pad *p)   /* xi.lock held */
+/* Returns p if the caller must free_pad(p) after releasing xi.lock, else nullptr. */
+Pad *close_device(Pad *p)   /* xi.lock held */
 {
     tt_log("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
     notify(*p, -1, 0, 0);
@@ -508,7 +510,7 @@ void close_device(Pad *p)   /* xi.lock held */
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
     p->closed = true;
     pthread_cond_broadcast(&xi.bat_cond);
-    if (!p->ff_pins) free_pad(p);   /* else the last force feedback call in flight frees it */
+    return !p->ff_pins ? p : nullptr;   /* else the last force feedback call in flight frees it */
 }
 
 void scan_dir()
@@ -596,7 +598,7 @@ void *input_thread(void *)
             bool alive = false;
             for (Pad *q : xi.pads) alive = alive || q == p;
             if (!alive) { pthread_mutex_unlock(&xi.lock); continue; }
-            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { close_device(p); pthread_mutex_unlock(&xi.lock); continue; }
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { Pad *dead = close_device(p); pthread_mutex_unlock(&xi.lock); if (dead) free_pad(dead); continue; }
             for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
                 const input_event &e = evs[k];
                 if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p);
@@ -957,18 +959,29 @@ bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
  * HID GET_REPORT on the game thread; triggers an async refresh on battery_thread when stale. */
 bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
 {
+    if (!out) return false;
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     if (!p) { pthread_mutex_unlock(&xi.lock); return false; }
     if (p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
-        /* Initial async resolve/read just after hotplug: wake input_thread and wait briefly (<= 100 ms). */
-        if (xi.wake >= 0) { uint64_t one = 1; if (write(xi.wake, &one, 8) != 8) {} }
+        /* Initial async resolve/read just after hotplug: wake input_thread / battery_thread and
+         * wait briefly (<= 100 ms on CLOCK_MONOTONIC) for the first snapshot. */
+        int wake_fd = (p->bat_resolve_at == 1) ? xi.wake : -1;
+        bool pre_kick = false;
+        if (!p->bat_dir.empty() && !p->bat_req) { p->bat_req = true; pre_kick = true; }
+        if (pre_kick || wake_fd >= 0) {
+            pthread_mutex_unlock(&xi.lock);
+            if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
+            if (pre_kick) bat_kick();
+            pthread_mutex_lock(&xi.lock);
+            p = by_id_locked(id);
+        }
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_nsec += 100000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         while (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
-            if (pthread_cond_timedwait(&xi.bat_cond, &xi.lock, &ts) == ETIMEDOUT) break;
+            if (pthread_cond_clockwait(&xi.bat_cond, &xi.lock, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
             p = by_id_locked(id);
         }
     }
@@ -1089,14 +1102,16 @@ template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     int r = p ? locked(*p) : -ENODEV;
+    Pad *dead = nullptr;
     if (r == FF_OUTSIDE) {
         p->ff_pins++;
         pthread_mutex_unlock(&xi.lock);
         r = io(p->fd);
         pthread_mutex_lock(&xi.lock);
-        if (!--p->ff_pins && p->closed) free_pad(p);
+        if (!--p->ff_pins && p->closed) dead = p;
     }
     pthread_mutex_unlock(&xi.lock);
+    if (dead) free_pad(dead);
     return r;
 }
 int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
