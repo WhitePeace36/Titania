@@ -148,13 +148,26 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
 {
     (void)type; (void)scope;
     if (!state || !stamp || !size) return ST_INVALID_PARAMETER;
-    if (*state != WNF_SHEL_FOREGROUND) { *stamp = 0; *size = 0; return ST_SUCCESS; }
+    NTSTATUS pst = 0;
+    int64_t state_val = 0;
+    if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(stamp, sizeof *stamp, &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return (NTSTATUS_)pst;
+    ULONG have = 0;
+    memcpy(&have, size, sizeof have);
+    if (buf && have && !tt_probe_write_range(buf, have, &pst)) return (NTSTATUS_)pst;
+    if ((uint64_t)state_val != WNF_SHEL_FOREGROUND) {
+        ULONG z = 0;
+        memcpy(stamp, &z, sizeof z);
+        memcpy(size, &z, sizeof z);
+        return ST_SUCCESS;
+    }
     uint32_t st, pid;
     foreground(&st, &pid);
-    *stamp = st;
-    if (!st) { *size = 0; return ST_SUCCESS; }   /* never written */
-    ULONG have = *size;
-    *size = sizeof pid;
+    memcpy(stamp, &st, sizeof st);
+    if (!st) { ULONG z = 0; memcpy(size, &z, sizeof z); return ST_SUCCESS; }   /* never written */
+    ULONG need = sizeof pid;
+    memcpy(size, &need, sizeof need);
     if (have < sizeof pid || !buf) return ST_BUFFER_TOO_SMALL;
     memcpy(buf, &pid, sizeof pid);
     return ST_SUCCESS;

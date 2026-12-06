@@ -559,25 +559,68 @@ static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
     return ST_SUCCESS;
 }
 
+/* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
+static inline __attribute__((always_inline)) bool atom_touch_read_byte(const void *a)
+{
+    __asm__ goto("1: cmpb $0, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(a) : "cc", "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+static inline __attribute__((always_inline)) bool atom_probe_read_range(const void *p, size_t n, NTSTATUS *status)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + n - 1;
+    if (!a || a > max || last < a || last > max) {
+        *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    uintptr_t cur = a;
+    for (;;) {
+        if (!atom_touch_read_byte((const void *)cur)) {
+            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
+
 static WINAPI NTST tt_NtAddAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
 {
-    if (!atom) return ST_INVALID_PARAMETER;
-    return shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, atom);
+    NTSTATUS pst = 0;
+    if (atom && !tt_probe_write_range(atom, sizeof *atom, &pst)) return (NTST)pst;
+    if ((uintptr_t)name >= 0x10000 && bytes && !atom_probe_read_range(name, bytes, &pst)) return (NTST)pst;
+    ATOM_ out = 0;
+    NTST st = shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
+    if (st == ST_SUCCESS && atom) memcpy(atom, &out, sizeof out);
+    return st;
 }
 static WINAPI NTST tt_NtAddAtomEx(const WCHAR *name, ULONG bytes, ATOM_ *atom, ULONG flags) { (void)flags; return tt_NtAddAtom(name, bytes, atom); }
 static WINAPI NTST tt_NtFindAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
 {
-    if (!atom) return ST_INVALID_PARAMETER;
-    return shared_find(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, atom);
+    NTSTATUS pst = 0;
+    if (atom && !tt_probe_write_range(atom, sizeof *atom, &pst)) return (NTST)pst;
+    if ((uintptr_t)name >= 0x10000 && bytes && !atom_probe_read_range(name, bytes, &pst)) return (NTST)pst;
+    ATOM_ out = 0;
+    NTST st = shared_find(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
+    if (st == ST_SUCCESS && atom) memcpy(atom, &out, sizeof out);
+    return st;
 }
 static WINAPI NTST tt_NtDeleteAtom(ATOM_ a) { return shared_delete(0, a); }
 /* AtomBasicInformation (0): reference count, pin, name; AtomTableInformation (1): the table's atoms */
 static WINAPI NTST tt_NtQueryInformationAtom(ATOM_ a, int cls, void *buf, ULONG size, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTST)pst;
+    if (size && !tt_probe_write_range(buf, size, &pst)) return (NTST)pst;
     if (cls == 0) {
         const ULONG fixed = offsetof(RTL_ATOM_BASIC, Name);
         if (size < fixed + 2 || !buf) return ST_INVALID_PARAMETER;   /* sizeof(ATOM_BASIC_INFORMATION) */
-        RTL_ATOM_BASIC *abi = (RTL_ATOM_BASIC *)buf;
         ULONG cap = (size - fixed) / 2;   /* characters, NUL included */
         char16_t name[256]; size_t len; ULONG refs = 1, pinned = 1;
         if (a < MAXINTATOM_) {
@@ -585,28 +628,30 @@ static WINAPI NTST tt_NtQueryInformationAtom(ATOM_ a, int cls, void *buf, ULONG 
             len = int_name(a, name, 256);
         } else if (!shared_info(0, a, name, &len, &refs, &pinned)) return ST_INVALID_HANDLE;
         size_t k = len < cap ? len : cap ? cap - 1 : 0;
-        memcpy(abi->Name, name, k * 2);
-        if (cap) abi->Name[k] = 0;
-        abi->ReferenceCount = (USHORT)refs; abi->Pinned = (USHORT)pinned; abi->NameLength = (USHORT)(len * 2);
-        if (ret) *ret = fixed + (ULONG)(k + 1) * 2;
+        RTL_ATOM_BASIC hdr = { (USHORT)refs, (USHORT)pinned, (USHORT)(len * 2), { 0 } };
+        memcpy(buf, &hdr, fixed);
+        memcpy((char *)buf + fixed, name, k * 2);
+        if (cap) { WCHAR nul = 0; memcpy((char *)buf + fixed + k * 2, &nul, 2); }
+        if (ret) { ULONG r = fixed + (ULONG)(k + 1) * 2; memcpy(ret, &r, sizeof r); }
         return k < len ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
     }
     if (cls == 1) {
         if (size < 4 || !buf) return ST_INVALID_PARAMETER;
         shared_file *f = shared_map();
-        ULONG *count = (ULONG *)buf; ATOM_ *out = (ATOM_ *)(count + 1);
         ULONG n = 0, room = (size - 4) / 2;
         if (f) {
             shared_lock l(f);
             shared_table *t = &f->t[0];
             for (uint32_t i = 0; i < t->used && i < MAX_ATOMS; i++)
-                if (t->e[i].refs) { if (n < room) out[n] = (ATOM_)(MAXINTATOM_ + i); n++; }
+                if (t->e[i].refs) {
+                    if (n < room) { ATOM_ v = (ATOM_)(MAXINTATOM_ + i); memcpy((char *)buf + 4 + n * 2, &v, 2); }
+                    n++;
+                }
         }
-        *count = n;
-        if (ret) *ret = 4 + n * 2;
+        memcpy(buf, &n, sizeof n);
+        if (ret) { ULONG r = 4 + n * 2; memcpy(ret, &r, sizeof r); }
         return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
     }
-    (void)ret;
     return ST_INVALID_INFO_CLASS;
 }
 

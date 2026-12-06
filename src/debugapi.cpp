@@ -52,8 +52,41 @@
 #include <linux/hw_breakpoint.h>
 #include <vector>
 
-extern bool tt_mem_readable(const void *p, size_t n);
-extern bool tt_mem_writable(void *p, size_t n);
+/* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
+static inline __attribute__((always_inline)) bool dbg_touch_read_byte(const void *a)
+{
+    __asm__ goto("1: cmpb $0, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(a) : "cc", "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+static inline __attribute__((always_inline)) bool dbg_probe_read_range(const void *p, size_t n, NTSTATUS *status)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + n - 1;
+    if (!a || a > max || last < a || last > max) {
+        *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    uintptr_t cur = a;
+    for (;;) {
+        if (!dbg_touch_read_byte((const void *)cur)) {
+            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
+static inline bool dbg_pseudo_handle(HANDLE h, bool include_process)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -2 || v == -4 || v == -5 || v == -6 || (include_process && v == -1);
+}
 
 volatile int tt_dbg_on;
 DWORD tt_main_thread_id(void);   /* process.cpp */
@@ -767,6 +800,7 @@ void dbg_obj_destroy(void *p)
 }
 NTSTATUS dbg_obj_ref(HANDLE h, DWORD need_right, tt::Ref &r, debug_object **out)
 {
+    if (dbg_pseudo_handle(h, true)) return DBG_ST_TYPE_MIS;
     r = tt::handle(h, 0);
     if (!r) return DBG_ST_BAD_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DBG_OBJ_KIND) return DBG_ST_TYPE_MIS;
@@ -1183,8 +1217,9 @@ void *query_thread_teb(HANDLE hThread)
 
 NTSTATUS convert_state_change(const DBGUI_WAIT_STATE_CHANGE_ *state, DEBUG_EVENT_ *ev, bool ex)
 {
-    if (!state || !tt_mem_readable(state, sizeof *state)) return DBG_ST_ACC_VIOL;
-    if (!ev || !tt_mem_writable(ev, sizeof *ev)) return DBG_ST_ACC_VIOL;
+    NTSTATUS pst = 0;
+    if (!dbg_probe_read_range(state, sizeof *state, &pst)) return pst;
+    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) return pst;
     DBGUI_WAIT_STATE_CHANGE_ s;
     memcpy(&s, state, sizeof s);
     DEBUG_EVENT_ out = {};
@@ -1294,11 +1329,12 @@ DWORD tt_dbg_rights(DWORD access) { return map_dbg_access(access); }   /* Duplic
 
 static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return DBG_ST_ACC_VIOL;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
     DBG_OA_ oa_copy = {};
     if (oa) {
-        if (!tt_mem_readable(oa, sizeof oa_copy)) return DBG_ST_ACC_VIOL;
+        if (!dbg_probe_read_range(oa, sizeof oa_copy, &pst)) return pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (oa_copy.Length != sizeof oa_copy) return DBG_ST_BAD_PARAM;
     }
@@ -1325,6 +1361,7 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
+        if (dbg_pseudo_handle(process, false)) return DBG_ST_TYPE_MIS;
         tt::Ref pr = tt::handle(process, 0);
         if (!pr) return DBG_ST_BAD_HANDLE;
         if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
@@ -1368,6 +1405,7 @@ static WINAPI NTSTATUS tt_NtRemoveProcessDebug(HANDLE process, HANDLE dbg_handle
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
+        if (dbg_pseudo_handle(process, false)) return DBG_ST_TYPE_MIS;
         tt::Ref pr = tt::handle(process, 0);
         if (!pr) return DBG_ST_BAD_HANDLE;
         if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
@@ -1391,13 +1429,14 @@ static WINAPI NTSTATUS tt_NtRemoveProcessDebug(HANDLE process, HANDLE dbg_handle
 static WINAPI NTSTATUS tt_NtSetInformationDebugObject(HANDLE dbg_handle, ULONG info_class,
                                                       void *info, ULONG len, ULONG *ret_len)
 {
-    if (ret_len && !tt_mem_writable(ret_len, sizeof(ULONG))) return DBG_ST_ACC_VIOL;
+    NTSTATUS pst = 0;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return pst;
     if (info_class != 1 /* DebugObjectFlagsInformation */) return DBG_ST_BAD_PARAM;
     if (len != sizeof(ULONG)) {
         if (ret_len) { ULONG need = sizeof(ULONG); memcpy(ret_len, &need, sizeof need); }
         return DBG_ST_INFO_LEN;
     }
-    if (!info || !tt_mem_readable(info, sizeof(ULONG))) return DBG_ST_ACC_VIOL;
+    if (!dbg_probe_read_range(info, sizeof(ULONG), &pst)) return pst;
     ULONG flags = 0;
     memcpy(&flags, info, sizeof flags);
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
@@ -1418,13 +1457,13 @@ static WINAPI NTSTATUS tt_NtSetInformationDebugObject(HANDLE dbg_handle, ULONG i
 static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertable,
                                               void *timeout_ptr, DBGUI_WAIT_STATE_CHANGE_ *state)
 {
-    if (!state || !tt_mem_writable(state, sizeof *state)) return DBG_ST_ACC_VIOL;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(state, sizeof *state, &pst)) return pst;
     int64_t to = 0;
     bool has_timeout = false;
     uint64_t end_100ns = 0;
     if (timeout_ptr) {
-        if (!tt_mem_readable(timeout_ptr, sizeof to)) return DBG_ST_ACC_VIOL;
-        memcpy(&to, timeout_ptr, sizeof to);
+        if (!tt_probe_read_i64((const LONGLONG *)timeout_ptr, &to, &pst)) return pst;
         has_timeout = true;
         uint64_t now = tt_monotonic_100ns();
         if (to == 0) {
@@ -1459,7 +1498,8 @@ static WINAPI NTSTATUS tt_NtDebugContinue(HANDLE dbg_handle, const DBG_CID_ *cid
     DWORD st = (DWORD)status;
     if (st != DBG_CONTINUE_ && st != DBG_EXCEPTION_NOT_HANDLED_ && st != DBG_EXCEPTION_HANDLED_ && st != DBG_REPLY_LATER_)
         return DBG_ST_BAD_PARAM;
-    if (!cid || !tt_mem_readable(cid, sizeof *cid)) return DBG_ST_ACC_VIOL;
+    NTSTATUS pst = 0;
+    if (!dbg_probe_read_range(cid, sizeof *cid, &pst)) return pst;
     DBG_CID_ c;
     memcpy(&c, cid, sizeof c);
     tt::Ref dr;
@@ -1515,6 +1555,7 @@ static WINAPI NTSTATUS tt_DbgUiIssueRemoteBreakin(HANDLE process)
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
+        if (dbg_pseudo_handle(process, false)) return DBG_ST_TYPE_MIS;
         tt::Ref pr = tt::handle(process, 0);
         if (!pr) return DBG_ST_BAD_HANDLE;
         if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
@@ -1617,7 +1658,8 @@ static BOOL wait_event_win(DEBUG_EVENT_ *ev, DWORD ms, bool ex)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!ev || !tt_mem_writable(ev, sizeof *ev)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     bool has_timeout = ms != 0xFFFFFFFFu;
     uint64_t now = has_timeout ? tt_monotonic_100ns() : 0;
     uint64_t rel = (uint64_t)ms * 10000ull;
