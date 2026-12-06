@@ -4067,6 +4067,99 @@ int main(int argc, char **argv)
             FreeSid(trust_sid);
         }
     }
+    /* Topic 398: advapi32 LsaAddAccountRights / LsaRemoveAccountRights / LsaEnumerateAccountRights */
+    {
+        LSA_OBJECT_ATTRIBUTES oa;
+        memset(&oa, 0, sizeof oa);
+        oa.Length = sizeof oa;
+        LSA_HANDLE pol = NULL;
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_ALL_ACCESS, &pol) == 0 && pol != NULL);
+
+        SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+        PSID test_sid = NULL;
+        CHECK(AllocateAndInitializeSid(&nt_auth, 5, 21, 398000001, 398000002, 398000003, 1099, 0, 0, 0, &test_sid));
+
+        /* Clean slate in case a prior run left state */
+        LsaRemoveAccountRights(pol, test_sid, TRUE, NULL, 0);
+
+        /* Fresh SID has no rights -> STATUS_OBJECT_NAME_NOT_FOUND, outputs zeroed */
+        PLSA_UNICODE_STRING out_rights = (PLSA_UNICODE_STRING)(ULONG_PTR)0xdeadbeef;
+        ULONG out_count = 0xcafecafe;
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, &out_count) == (NTSTATUS)0xC0000034);
+        CHECK(out_rights == NULL && out_count == 0);
+
+        /* Add 2 rights */
+        LSA_UNICODE_STRING add2[2];
+        static WCHAR r1[] = L"SeServiceLogonRight";
+        static WCHAR r2[] = L"SeBatchLogonRight";
+        static WCHAR r1_dup[] = L"seservicelogonright";
+        static WCHAR r3[] = L"SeDenyInteractiveLogonRight";
+        add2[0].Buffer = r1; add2[0].Length = (USHORT)(wcslen(r1) * sizeof(WCHAR)); add2[0].MaximumLength = add2[0].Length + sizeof(WCHAR);
+        add2[1].Buffer = r2; add2[1].Length = (USHORT)(wcslen(r2) * sizeof(WCHAR)); add2[1].MaximumLength = add2[1].Length + sizeof(WCHAR);
+        CHECK(LsaAddAccountRights(pol, test_sid, add2, 2) == 0);
+
+        /* Enumerate & verify both rights, then LsaFreeMemory */
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, &out_count) == 0 && out_rights != NULL && out_count == 2);
+        if (out_rights && out_count == 2) {
+            CHECK(out_rights[0].Length == add2[0].Length && !_wcsnicmp(out_rights[0].Buffer, r1, wcslen(r1)));
+            CHECK(out_rights[1].Length == add2[1].Length && !_wcsnicmp(out_rights[1].Buffer, r2, wcslen(r2)));
+            CHECK(LsaFreeMemory(out_rights) == 0);
+        }
+
+        /* Case-insensitive duplicate add is idempotent; new right is appended */
+        LSA_UNICODE_STRING add_dup[2];
+        add_dup[0].Buffer = r1_dup; add_dup[0].Length = (USHORT)(wcslen(r1_dup) * sizeof(WCHAR)); add_dup[0].MaximumLength = add_dup[0].Length + sizeof(WCHAR);
+        add_dup[1].Buffer = r3;     add_dup[1].Length = (USHORT)(wcslen(r3) * sizeof(WCHAR));     add_dup[1].MaximumLength = add_dup[1].Length + sizeof(WCHAR);
+        CHECK(LsaAddAccountRights(pol, test_sid, add_dup, 2) == 0);
+        out_rights = NULL; out_count = 0;
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, &out_count) == 0 && out_count == 3);
+        if (out_rights) CHECK(LsaFreeMemory(out_rights) == 0);
+
+        /* Remove single right (case-insensitive) */
+        static WCHAR r2_up[] = L"SEBATCHLOGONRIGHT";
+        LSA_UNICODE_STRING rm1 = { (USHORT)(wcslen(r2_up) * sizeof(WCHAR)), (USHORT)((wcslen(r2_up) + 1) * sizeof(WCHAR)), r2_up };
+        CHECK(LsaRemoveAccountRights(pol, test_sid, FALSE, &rm1, 1) == 0);
+        out_rights = NULL; out_count = 0;
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, &out_count) == 0 && out_count == 2);
+        if (out_rights) {
+            int found_r2 = 0;
+            for (ULONG i = 0; i < out_count; i++)
+                if (out_rights[i].Length == rm1.Length && !_wcsnicmp(out_rights[i].Buffer, r2, wcslen(r2))) found_r2 = 1;
+            CHECK(!found_r2);
+            CHECK(LsaFreeMemory(out_rights) == 0);
+        }
+
+        /* Remove all rights (AllRights = TRUE, NULL UserRights, 0 count) */
+        CHECK(LsaRemoveAccountRights(pol, test_sid, TRUE, NULL, 0) == 0);
+        out_rights = (PLSA_UNICODE_STRING)(ULONG_PTR)0xdeadbeef; out_count = 99;
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, &out_count) == (NTSTATUS)0xC0000034);
+        CHECK(out_rights == NULL && out_count == 0);
+        CHECK(LsaRemoveAccountRights(pol, test_sid, TRUE, NULL, 0) == (NTSTATUS)0xC0000034);
+
+        /* Error paths: invalid SID, invalid UserRights, invalid handle */
+        BYTE bad_sid[12] = { 99, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0 };
+        CHECK(LsaAddAccountRights(pol, NULL, add2, 1) == (NTSTATUS)0xC000000D);
+        CHECK(LsaAddAccountRights(pol, bad_sid, add2, 1) == (NTSTATUS)0xC000000D);
+        CHECK(LsaAddAccountRights(pol, test_sid, NULL, 1) == (NTSTATUS)0xC000000D);
+        CHECK(LsaAddAccountRights(pol, test_sid, add2, 0) == (NTSTATUS)0xC000000D);
+        LSA_UNICODE_STRING bad_str = { 3, 4, r1 }; /* odd Length */
+        CHECK(LsaAddAccountRights(pol, test_sid, &bad_str, 1) == (NTSTATUS)0xC000000D);
+        CHECK(LsaRemoveAccountRights(pol, test_sid, FALSE, NULL, 0) == (NTSTATUS)0xC000000D);
+        CHECK(LsaEnumerateAccountRights(pol, bad_sid, &out_rights, &out_count) == (NTSTATUS)0xC000000D);
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, NULL, &out_count) == (NTSTATUS)0xC000000D);
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, NULL) == (NTSTATUS)0xC000000D);
+
+        /* Invalid & closed policy handles */
+        CHECK(LsaAddAccountRights(NULL, test_sid, add2, 1) == (NTSTATUS)0xC0000008);
+        CHECK(LsaRemoveAccountRights(GetCurrentProcess(), test_sid, TRUE, NULL, 0) == (NTSTATUS)0xC0000008);
+        CHECK(LsaEnumerateAccountRights((LSA_HANDLE)(ULONG_PTR)0xdeadbeef, test_sid, &out_rights, &out_count) == (NTSTATUS)0xC0000008);
+        CHECK(LsaClose(pol) == 0);
+        CHECK(LsaClose(pol) == (NTSTATUS)0xC0000008);
+        CHECK(LsaAddAccountRights(pol, test_sid, add2, 1) == (NTSTATUS)0xC0000008);
+        CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, &out_count) == (NTSTATUS)0xC0000008);
+
+        FreeSid(test_sid);
+    }
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

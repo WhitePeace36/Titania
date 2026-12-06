@@ -19,6 +19,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
 #include <mscat.h>
@@ -2039,6 +2040,575 @@ static void test_cdf(const WCHAR *tmp_dir)
     FreeLibrary(wt);
 }
 
+/* ---- Topic 398: cryptxml.dll XMLDSig verification & synthetic PE EAT walk ---- */
+
+typedef HANDLE HCRYPTXML_T;
+
+typedef struct _CRYPT_XML_BLOB_T {
+    DWORD  dwCharset;
+    ULONG  cbData;
+    BYTE  *pbData;
+} CRYPT_XML_BLOB_T;
+
+typedef struct _CRYPT_XML_DATA_BLOB_T {
+    ULONG  cbData;
+    BYTE  *pbData;
+} CRYPT_XML_DATA_BLOB_T;
+
+typedef struct _CRYPT_XML_ALGORITHM_T {
+    ULONG            cbSize;
+    LPCWSTR          wszAlgorithm;
+    CRYPT_XML_BLOB_T Encoded;
+} CRYPT_XML_ALGORITHM_T;
+
+typedef struct _CRYPT_XML_KEY_RSA_KEY_VALUE_T {
+    CRYPT_XML_DATA_BLOB_T Modulus;
+    CRYPT_XML_DATA_BLOB_T Exponent;
+} CRYPT_XML_KEY_RSA_KEY_VALUE_T;
+
+typedef struct _CRYPT_XML_KEY_DSA_KEY_VALUE_T {
+    CRYPT_XML_DATA_BLOB_T P, Q, G, Y, J, Seed, Counter;
+} CRYPT_XML_KEY_DSA_KEY_VALUE_T;
+
+typedef struct _CRYPT_XML_KEY_ECDSA_KEY_VALUE_T {
+    LPCWSTR               wszNamedCurve;
+    CRYPT_XML_DATA_BLOB_T X, Y;
+    CRYPT_XML_BLOB_T      ExplicitPara;
+} CRYPT_XML_KEY_ECDSA_KEY_VALUE_T;
+
+typedef struct _CRYPT_XML_KEY_VALUE_T {
+    DWORD dwType;
+    union {
+        CRYPT_XML_KEY_DSA_KEY_VALUE_T   DSAKeyValue;
+        CRYPT_XML_KEY_RSA_KEY_VALUE_T   RSAKeyValue;
+        CRYPT_XML_KEY_ECDSA_KEY_VALUE_T ECDSAKeyValue;
+        CRYPT_XML_BLOB_T                Custom;
+    };
+} CRYPT_XML_KEY_VALUE_T;
+
+typedef struct _CRYPT_XML_ISSUER_SERIAL_T {
+    LPCWSTR wszIssuer;
+    LPCWSTR wszSerial;
+} CRYPT_XML_ISSUER_SERIAL_T;
+
+typedef struct _CRYPT_XML_X509DATA_ITEM_T {
+    DWORD dwType;
+    union {
+        CRYPT_XML_ISSUER_SERIAL_T IssuerSerial;
+        CRYPT_XML_DATA_BLOB_T     SKI;
+        LPCWSTR                   wszSubjectName;
+        CRYPT_XML_DATA_BLOB_T     Certificate;
+        CRYPT_XML_DATA_BLOB_T     CRL;
+        CRYPT_XML_BLOB_T          Custom;
+    };
+} CRYPT_XML_X509DATA_ITEM_T;
+
+typedef struct _CRYPT_XML_X509DATA_T {
+    UINT                       cX509Data;
+    CRYPT_XML_X509DATA_ITEM_T *rgX509Data;
+} CRYPT_XML_X509DATA_T;
+
+typedef struct _CRYPT_XML_KEY_INFO_ITEM_T {
+    DWORD dwType;
+    union {
+        LPCWSTR               wszKeyName;
+        CRYPT_XML_KEY_VALUE_T KeyValue;
+        CRYPT_XML_BLOB_T      RetrievalMethod;
+        CRYPT_XML_X509DATA_T  X509Data;
+        CRYPT_XML_BLOB_T      Custom;
+    };
+} CRYPT_XML_KEY_INFO_ITEM_T;
+
+typedef struct _CRYPT_XML_KEY_INFO_T {
+    ULONG                      cbSize;
+    LPCWSTR                    wszId;
+    UINT                       cKeyInfo;
+    CRYPT_XML_KEY_INFO_ITEM_T *rgKeyInfo;
+    BCRYPT_KEY_HANDLE          hVerifyKey;
+} CRYPT_XML_KEY_INFO_T;
+
+typedef struct _CRYPT_XML_REFERENCE_T {
+    ULONG                  cbSize;
+    HCRYPTXML_T            hReference;
+    LPCWSTR                wszId;
+    LPCWSTR                wszUri;
+    LPCWSTR                wszType;
+    CRYPT_XML_ALGORITHM_T  DigestMethod;
+    CRYPT_XML_DATA_BLOB_T  DigestValue;
+    ULONG                  cTransform;
+    CRYPT_XML_ALGORITHM_T *rgTransform;
+} CRYPT_XML_REFERENCE_T;
+
+typedef struct _CRYPT_XML_REFERENCES_T {
+    ULONG                   cReference;
+    CRYPT_XML_REFERENCE_T **rgpReference;
+} CRYPT_XML_REFERENCES_T;
+
+typedef struct _CRYPT_XML_OBJECT_T {
+    ULONG                  cbSize;
+    HCRYPTXML_T            hObject;
+    LPCWSTR                wszId;
+    LPCWSTR                wszMimeType;
+    LPCWSTR                wszEncoding;
+    CRYPT_XML_REFERENCES_T Manifest;
+    CRYPT_XML_BLOB_T       Encoded;
+} CRYPT_XML_OBJECT_T;
+
+typedef struct _CRYPT_XML_SIGNED_INFO_T {
+    ULONG                   cbSize;
+    LPCWSTR                 wszId;
+    CRYPT_XML_ALGORITHM_T   Canonicalization;
+    CRYPT_XML_ALGORITHM_T   SignatureMethod;
+    ULONG                   cReference;
+    CRYPT_XML_REFERENCE_T **rgpReference;
+    CRYPT_XML_BLOB_T        Encoded;
+} CRYPT_XML_SIGNED_INFO_T;
+
+typedef struct _CRYPT_XML_SIGNATURE_T {
+    ULONG                   cbSize;
+    HCRYPTXML_T             hSignature;
+    LPCWSTR                 wszId;
+    CRYPT_XML_SIGNED_INFO_T SignedInfo;
+    CRYPT_XML_DATA_BLOB_T   SignatureValue;
+    CRYPT_XML_KEY_INFO_T   *pKeyInfo;
+    ULONG                   cObject;
+    CRYPT_XML_OBJECT_T    **rgpObject;
+} CRYPT_XML_SIGNATURE_T;
+
+typedef struct _CRYPT_XML_DOC_CTXT_T {
+    ULONG                   cbSize;
+    HCRYPTXML_T             hDocCtxt;
+    void                   *pTransformsConfig;
+    ULONG                   cSignature;
+    CRYPT_XML_SIGNATURE_T **rgpSignature;
+} CRYPT_XML_DOC_CTXT_T;
+
+typedef struct _CRYPT_XML_STATUS_T {
+    ULONG cbSize;
+    DWORD dwErrorStatus;
+    DWORD dwInfoStatus;
+} CRYPT_XML_STATUS_T;
+
+static BOOL b64_encode_raw(const BYTE *in, DWORD in_len, char *out, DWORD out_cap)
+{
+    DWORD len = out_cap;
+    if (!CryptBinaryToStringA(in, in_len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, out, &len))
+        return FALSE;
+    return TRUE;
+}
+
+static BOOL sha256_bytes(const void *data, DWORD len, BYTE out[32])
+{
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE h = NULL;
+    BOOL ok = FALSE;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0) {
+        if (BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0) {
+            if (BCryptHashData(h, (PUCHAR)data, len, 0) == 0 &&
+                BCryptFinishHash(h, out, 32, 0) == 0)
+                ok = TRUE;
+            BCryptDestroyHash(h);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    return ok;
+}
+
+static void test_cryptxml(void)
+{
+    HMODULE cxml = LoadLibraryW(L"cryptxml.dll");
+    CHECK(cxml != NULL, "LoadLibraryW(cryptxml.dll)");
+    if (!cxml) return;
+
+    /* 1. Verify synthetic PE EAT walk exposes all 6 documented cryptxml exports */
+    static const char *const want_exports[6] = {
+        "CryptXmlClose",
+        "CryptXmlGetDocContext",
+        "CryptXmlGetSignature",
+        "CryptXmlGetStatus",
+        "CryptXmlOpenToDecode",
+        "CryptXmlVerifySignature",
+    };
+    const BYTE *base = (const BYTE *)cxml;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE, "cryptxml PE DOS magic");
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    CHECK(nt->Signature == IMAGE_NT_SIGNATURE, "cryptxml PE NT signature");
+    const IMAGE_DATA_DIRECTORY *exp_dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    CHECK(exp_dd->VirtualAddress != 0 && exp_dd->Size >= sizeof(IMAGE_EXPORT_DIRECTORY),
+          "cryptxml PE export directory present");
+    if (exp_dd->VirtualAddress) {
+        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + exp_dd->VirtualAddress);
+        const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+        const WORD  *ords  = (const WORD  *)(base + ed->AddressOfNameOrdinals);
+        const DWORD *funcs = (const DWORD *)(base + ed->AddressOfFunctions);
+        CHECK(ed->NumberOfNames == 6, "cryptxml EAT has 6 named exports (got %lu)", (unsigned long)ed->NumberOfNames);
+        for (int wi = 0; wi < 6; wi++) {
+            int found = 0;
+            FARPROC eat_fn = NULL;
+            for (DWORD j = 0; j < ed->NumberOfNames; j++) {
+                const char *nm = (const char *)(base + names[j]);
+                if (strcmp(nm, want_exports[wi]) == 0) {
+                    found = 1;
+                    eat_fn = (FARPROC)(base + funcs[ords[j]]);
+                    break;
+                }
+            }
+            FARPROC gpa_fn = GetProcAddress(cxml, want_exports[wi]);
+            CHECK(found && gpa_fn != NULL && eat_fn == gpa_fn,
+                  "cryptxml EAT & GetProcAddress match for %s", want_exports[wi]);
+        }
+    }
+
+    typedef HRESULT (WINAPI *pOpen_t)(const void *, DWORD, const void *, ULONG, const CRYPT_XML_BLOB_T *, HCRYPTXML_T *);
+    typedef HRESULT (WINAPI *pGetDoc_t)(HCRYPTXML_T, const CRYPT_XML_DOC_CTXT_T **);
+    typedef HRESULT (WINAPI *pGetSig_t)(HCRYPTXML_T, const CRYPT_XML_SIGNATURE_T **);
+    typedef HRESULT (WINAPI *pGetSt_t)(HCRYPTXML_T, CRYPT_XML_STATUS_T *);
+    typedef HRESULT (WINAPI *pVerify_t)(HCRYPTXML_T, BCRYPT_KEY_HANDLE, DWORD);
+    typedef HRESULT (WINAPI *pClose_t)(HCRYPTXML_T);
+
+    pOpen_t   pOpen   = (pOpen_t)GetProcAddress(cxml, "CryptXmlOpenToDecode");
+    pGetDoc_t pGetDoc = (pGetDoc_t)GetProcAddress(cxml, "CryptXmlGetDocContext");
+    pGetSig_t pGetSig = (pGetSig_t)GetProcAddress(cxml, "CryptXmlGetSignature");
+    pGetSt_t  pGetSt  = (pGetSt_t)GetProcAddress(cxml, "CryptXmlGetStatus");
+    pVerify_t pVerify = (pVerify_t)GetProcAddress(cxml, "CryptXmlVerifySignature");
+    pClose_t  pClose  = (pClose_t)GetProcAddress(cxml, "CryptXmlClose");
+    if (!pOpen || !pGetDoc || !pGetSig || !pGetSt || !pVerify || !pClose) { FreeLibrary(cxml); return; }
+
+    /* 2. Generate a real RSA-2048 key pair via BCrypt and sign a real enveloped XMLDSig document */
+    BCRYPT_ALG_HANDLE rsa_alg = NULL;
+    BCRYPT_KEY_HANDLE rsa_key = NULL, rsa_key2 = NULL;
+    CHECK(BCryptOpenAlgorithmProvider(&rsa_alg, BCRYPT_RSA_ALGORITHM, NULL, 0) == 0, "BCryptOpen RSA");
+    CHECK(BCryptGenerateKeyPair(rsa_alg, &rsa_key, 2048, 0) == 0 && BCryptFinalizeKeyPair(rsa_key, 0) == 0, "BCryptGenKey RSA-2048 #1");
+    CHECK(BCryptGenerateKeyPair(rsa_alg, &rsa_key2, 2048, 0) == 0 && BCryptFinalizeKeyPair(rsa_key2, 0) == 0, "BCryptGenKey RSA-2048 #2");
+
+    BYTE pub_blob[1024];
+    ULONG pub_len = 0;
+    CHECK(BCryptExportKey(rsa_key, NULL, BCRYPT_RSAPUBLIC_BLOB, pub_blob, sizeof pub_blob, &pub_len, 0) == 0, "BCryptExport RSAPUBLICBLOB");
+    BCRYPT_RSAKEY_BLOB *rhdr = (BCRYPT_RSAKEY_BLOB *)pub_blob;
+    const BYTE *exp_bytes = pub_blob + sizeof(BCRYPT_RSAKEY_BLOB);
+    const BYTE *mod_bytes = exp_bytes + rhdr->cbPublicExp;
+    char mod_b64[1024], exp_b64[64];
+    CHECK(b64_encode_raw(mod_bytes, rhdr->cbModulus, mod_b64, sizeof mod_b64), "b64 modulus");
+    CHECK(b64_encode_raw(exp_bytes, rhdr->cbPublicExp, exp_b64, sizeof exp_b64), "b64 exponent");
+
+    /* Compute SHA-256 of canonicalized enveloped document (without <ds:Signature>) */
+    const char *c14n_env = "<Envelope xmlns=\"urn:titania-test\"><Data>AuthenticPayload398</Data></Envelope>";
+    BYTE env_digest[32];
+    char env_digest_b64[128];
+    CHECK(sha256_bytes(c14n_env, (DWORD)strlen(c14n_env), env_digest), "sha256 envelope");
+    CHECK(b64_encode_raw(env_digest, 32, env_digest_b64, sizeof env_digest_b64), "b64 envelope digest");
+
+    /* Canonicalized <ds:SignedInfo> (inherits xmlns="urn:titania-test" and xmlns:ds="..." under C14N 1.0!) */
+    char c14n_si[2048];
+    snprintf(c14n_si, sizeof c14n_si,
+        "<ds:SignedInfo xmlns=\"urn:titania-test\" xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+        "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod>"
+        "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+        "<ds:Reference URI=\"\">"
+        "<ds:Transforms>"
+        "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"></ds:Transform>"
+        "<ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Transform>"
+        "</ds:Transforms>"
+        "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+        "<ds:DigestValue>%s</ds:DigestValue>"
+        "</ds:Reference>"
+        "</ds:SignedInfo>", env_digest_b64);
+
+    BYTE si_hash[32], sig_raw[512];
+    ULONG sig_len = 0;
+    CHECK(sha256_bytes(c14n_si, (DWORD)strlen(c14n_si), si_hash), "sha256 SignedInfo");
+    BCRYPT_PKCS1_PADDING_INFO pad = { BCRYPT_SHA256_ALGORITHM };
+    CHECK(BCryptSignHash(rsa_key, &pad, si_hash, 32, sig_raw, sizeof sig_raw, &sig_len, BCRYPT_PAD_PKCS1) == 0 && sig_len == 256,
+          "BCryptSignHash RSA-SHA256 (len=%lu)", (unsigned long)sig_len);
+    char sig_b64[1024];
+    CHECK(b64_encode_raw(sig_raw, sig_len, sig_b64, sizeof sig_b64), "b64 signature");
+
+    char xml_valid[8192];
+    snprintf(xml_valid, sizeof xml_valid,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Envelope xmlns=\"urn:titania-test\"><Data>AuthenticPayload398</Data>"
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+        "<ds:SignedInfo>"
+        "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>"
+        "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/>"
+        "<ds:Reference URI=\"\">"
+        "<ds:Transforms>"
+        "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/>"
+        "<ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>"
+        "</ds:Transforms>"
+        "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>"
+        "<ds:DigestValue>%s</ds:DigestValue>"
+        "</ds:Reference>"
+        "</ds:SignedInfo>"
+        "<ds:SignatureValue>%s</ds:SignatureValue>"
+        "<ds:KeyInfo><ds:KeyValue><ds:RSAKeyValue>"
+        "<ds:Modulus>%s</ds:Modulus><ds:Exponent>%s</ds:Exponent>"
+        "</ds:RSAKeyValue></ds:KeyValue></ds:KeyInfo>"
+        "</ds:Signature></Envelope>",
+        env_digest_b64, sig_b64, mod_b64, exp_b64);
+
+    /* 3. Valid signature verification (hVerifyKey, caller-supplied BCRYPT_KEY_HANDLE, and NULL KeyInfo fallback) */
+    CRYPT_XML_BLOB_T blob = { 1 /* UTF8 */, (ULONG)strlen(xml_valid), (BYTE *)xml_valid };
+    HCRYPTXML_T hDoc = NULL;
+    CHECK(pOpen(NULL, 0, NULL, 0, &blob, &hDoc) == S_OK && hDoc != NULL, "CryptXmlOpenToDecode valid XML");
+
+    const CRYPT_XML_DOC_CTXT_T *doc_ctx = NULL;
+    CHECK(pGetDoc(hDoc, &doc_ctx) == S_OK && doc_ctx != NULL && doc_ctx->cSignature == 1 && doc_ctx->rgpSignature != NULL,
+          "CryptXmlGetDocContext valid");
+
+    const CRYPT_XML_SIGNATURE_T *sig_ctx = (const CRYPT_XML_SIGNATURE_T *)(ULONG_PTR)0xdeadbeef;
+    CHECK(pGetSig(hDoc, &sig_ctx) == (HRESULT)0x80092106 && sig_ctx == NULL, "CryptXmlGetSignature(doc) -> CRYPT_XML_E_HANDLE");
+
+    HCRYPTXML_T hSig = doc_ctx->rgpSignature[0]->hSignature;
+    CHECK(pGetSig(hSig, &sig_ctx) == S_OK && sig_ctx != NULL && sig_ctx->cbSize == sizeof(CRYPT_XML_SIGNATURE_T),
+          "CryptXmlGetSignature valid");
+    CHECK(sig_ctx->pKeyInfo != NULL && sig_ctx->pKeyInfo->hVerifyKey != NULL && sig_ctx->pKeyInfo->cKeyInfo == 1,
+          "CryptXml parsed KeyInfo with hVerifyKey");
+
+    CRYPT_XML_STATUS_T st = { 0xdeadbeef, 0xdeadbeef, 0xdeadbeef };
+    CHECK(pGetSt(hDoc, &st) == S_OK && st.cbSize == sizeof(st) && st.dwErrorStatus == 0x1 && st.dwInfoStatus == 0,
+          "Initial CryptXmlGetStatus NOT_RESOLVED");
+
+    /* Wrong handle type to CryptXmlVerifySignature / CryptXmlGetDocContext */
+    CHECK(pVerify(hDoc, NULL, 0) == (HRESULT)0x80092106, "CryptXmlVerifySignature(doc) -> CRYPT_XML_E_HANDLE");
+    const CRYPT_XML_DOC_CTXT_T *bad_doc = (const CRYPT_XML_DOC_CTXT_T *)(ULONG_PTR)0xdeadbeef;
+    CHECK(pGetDoc(hSig, &bad_doc) == (HRESULT)0x80092106 && bad_doc == NULL, "CryptXmlGetDocContext(sig) -> CRYPT_XML_E_HANDLE");
+
+    /* Verify using pKeyInfo->hVerifyKey */
+    CHECK(pVerify(hSig, sig_ctx->pKeyInfo->hVerifyKey, 0) == S_OK, "CryptXmlVerifySignature(hVerifyKey) PASSES");
+    CHECK(pGetSt(hSig, &st) == S_OK && st.dwErrorStatus == 0 && (st.dwInfoStatus & 0x00010008u) == 0x00010008u,
+          "Post-verify status SIGNATURE_VALID | DIGEST_VALID (err=%#lx info=%#lx)",
+          (unsigned long)st.dwErrorStatus, (unsigned long)st.dwInfoStatus);
+
+    /* Verify using caller-supplied BCRYPT_KEY_HANDLE & NULL fallback */
+    CHECK(pVerify(hSig, rsa_key, 0) == S_OK, "CryptXmlVerifySignature(caller BCRYPT_KEY_HANDLE) PASSES");
+    CHECK(pVerify(hSig, NULL, 0) == S_OK, "CryptXmlVerifySignature(NULL -> embedded KeyInfo) PASSES");
+
+    /* Verify with mismatched key FAILS honestly */
+    CHECK(pVerify(hSig, rsa_key2, 0) == (HRESULT)0x80090006 /* NTE_BAD_SIGNATURE */,
+          "CryptXmlVerifySignature(mismatched key) FAILS with NTE_BAD_SIGNATURE");
+    CHECK(pGetSt(hSig, &st) == S_OK && (st.dwErrorStatus & 0x00010000u) != 0,
+          "Mismatched key sets STATUS_ERROR_SIGNATURE_INVALID");
+
+    /* Verify with bogus unmapped BCRYPT_KEY_HANDLE fails cleanly without crashing */
+    CHECK(pVerify(hSig, (BCRYPT_KEY_HANDLE)(ULONG_PTR)0xdeadbeef, 0) == (HRESULT)0x80090003 /* NTE_BAD_KEY */,
+          "CryptXmlVerifySignature(bogus hKey) FAILS with NTE_BAD_KEY");
+
+    /* Child close returns S_FALSE; doc close returns S_OK; double close / post-close returns CRYPT_XML_E_HANDLE */
+    CHECK(pClose(hSig) == S_FALSE, "CryptXmlClose(hSig) -> S_FALSE");
+    CHECK(pClose(hDoc) == S_OK, "CryptXmlClose(hDoc) -> S_OK");
+    CHECK(pClose(hDoc) == (HRESULT)0x80092106, "Double CryptXmlClose(hDoc) -> CRYPT_XML_E_HANDLE");
+    CHECK(pGetSt(hDoc, &st) == (HRESULT)0x80092106, "CryptXmlGetStatus after close -> CRYPT_XML_E_HANDLE");
+    CHECK(pClose(NULL) == E_INVALIDARG, "CryptXmlClose(NULL) -> E_INVALIDARG");
+
+    /* 4. UTF-16LE encoded valid XML (with BOM + AUTO charset) */
+    {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, xml_valid, -1, NULL, 0);
+        WCHAR *wbuf = (WCHAR *)malloc((size_t)(wlen + 1) * sizeof(WCHAR));
+        if (wbuf) {
+            wbuf[0] = 0xFEFF; /* UTF-16LE BOM */
+            MultiByteToWideChar(CP_UTF8, 0, xml_valid, -1, wbuf + 1, wlen);
+            CRYPT_XML_BLOB_T b16 = { 0 /* AUTO */, (ULONG)(wlen) * sizeof(WCHAR), (BYTE *)wbuf };
+            HCRYPTXML_T h16 = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &b16, &h16) == S_OK && h16 != NULL, "CryptXmlOpenToDecode UTF-16LE BOM");
+            if (h16) {
+                const CRYPT_XML_DOC_CTXT_T *dc16 = NULL;
+                CHECK(pGetDoc(h16, &dc16) == S_OK && dc16->cSignature == 1, "UTF-16LE doc context");
+                CHECK(pVerify(dc16->rgpSignature[0]->hSignature, NULL, 0) == S_OK, "UTF-16LE verify PASSES");
+                pClose(h16);
+            }
+            free(wbuf);
+        }
+    }
+
+    /* 5. Exclusive C14N + #id reference + embedded <X509Certificate> */
+    {
+        HCRYPTPROV prov = 0;
+        HCRYPTKEY ckey = 0;
+        WCHAR cont[64];
+        swprintf(cont, 64, L"tt_cxml_398_%lu", (unsigned long)GetCurrentProcessId());
+        CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET);
+        BOOL ok = CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET);
+        CHECK(ok && CryptGenKey(prov, AT_SIGNATURE, (2048u << 16) | CRYPT_EXPORTABLE, &ckey),
+              "CAPI keygen for X509Certificate XMLDSig");
+        if (ok && ckey) {
+            BYTE subj_der[128]; DWORD subj_len = sizeof subj_der;
+            CHECK(CertStrToNameA(X509_ASN_ENCODING, "CN=TitaniaCryptXml398", CERT_X500_NAME_STR, NULL, subj_der, &subj_len, NULL),
+                  "CertStrToNameA");
+            CERT_NAME_BLOB subj = { subj_len, subj_der };
+            CRYPT_KEY_PROV_INFO kpi;
+            memset(&kpi, 0, sizeof kpi);
+            kpi.pwszContainerName = cont;
+            kpi.pwszProvName = (LPWSTR)MS_ENH_RSA_AES_PROV_W;
+            kpi.dwProvType = PROV_RSA_AES;
+            kpi.dwKeySpec = AT_SIGNATURE;
+            PCCERT_CONTEXT cert = CertCreateSelfSignCertificate(prov, &subj, 0, &kpi, NULL, NULL, NULL, NULL);
+            CHECK(cert != NULL, "CertCreateSelfSignCertificate");
+            if (cert) {
+                char cert_b64[4096];
+                CHECK(b64_encode_raw(cert->pbCertEncoded, cert->cbCertEncoded, cert_b64, sizeof cert_b64), "b64 X509 cert");
+                const char *c14n_target = "<Payload Id=\"p398\">ExclusiveC14nBody</Payload>";
+                BYTE pdig[32]; char pdig_b64[128];
+                CHECK(sha256_bytes(c14n_target, (DWORD)strlen(c14n_target), pdig), "sha256 #p398");
+                CHECK(b64_encode_raw(pdig, 32, pdig_b64, sizeof pdig_b64), "b64 #p398 digest");
+
+                /* Exclusive C14N of <ds:SignedInfo> does NOT emit unused ancestor namespaces! */
+                char exc_si[2048];
+                snprintf(exc_si, sizeof exc_si,
+                    "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+                    "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod>"
+                    "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+                    "<ds:Reference URI=\"#p398\">"
+                    "<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms>"
+                    "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+                    "<ds:DigestValue>%s</ds:DigestValue>"
+                    "</ds:Reference>"
+                    "</ds:SignedInfo>", pdig_b64);
+
+                HCRYPTHASH ch = 0;
+                BYTE csig_le[512], csig_be[512]; DWORD csig_len = sizeof csig_le;
+                CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &ch) &&
+                      CryptHashData(ch, (const BYTE *)exc_si, (DWORD)strlen(exc_si), 0) &&
+                      CryptSignHashW(ch, AT_SIGNATURE, NULL, 0, csig_le, &csig_len),
+                      "CAPI CryptSignHash SHA-256");
+                if (ch) CryptDestroyHash(ch);
+                for (DWORD i = 0; i < csig_len; i++) csig_be[i] = csig_le[csig_len - 1 - i];
+                char csig_b64[1024];
+                CHECK(b64_encode_raw(csig_be, csig_len, csig_b64, sizeof csig_b64), "b64 X509 sig");
+
+                char xml_x509[8192];
+                snprintf(xml_x509, sizeof xml_x509,
+                    "<Doc xmlns:unused=\"urn:ignored\">"
+                    "<Payload Id=\"p398\">ExclusiveC14nBody</Payload>"
+                    "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+                    "<ds:SignedInfo>"
+                    "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>"
+                    "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/>"
+                    "<ds:Reference URI=\"#p398\">"
+                    "<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms>"
+                    "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>"
+                    "<ds:DigestValue>%s</ds:DigestValue>"
+                    "</ds:Reference>"
+                    "</ds:SignedInfo>"
+                    "<ds:SignatureValue>%s</ds:SignatureValue>"
+                    "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>%s</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"
+                    "</ds:Signature></Doc>", pdig_b64, csig_b64, cert_b64);
+
+                CRYPT_XML_BLOB_T bx = { 1, (ULONG)strlen(xml_x509), (BYTE *)xml_x509 };
+                HCRYPTXML_T hx = NULL;
+                CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == S_OK && hx != NULL, "Open X509 Exc-C14N XML");
+                if (hx) {
+                    const CRYPT_XML_DOC_CTXT_T *dcx = NULL;
+                    CHECK(pGetDoc(hx, &dcx) == S_OK && dcx->cSignature == 1, "X509 doc ctx");
+                    const CRYPT_XML_SIGNATURE_T *sx = NULL;
+                    CHECK(pGetSig(dcx->rgpSignature[0]->hSignature, &sx) == S_OK &&
+                          sx->pKeyInfo && sx->pKeyInfo->hVerifyKey != NULL &&
+                          sx->pKeyInfo->cKeyInfo == 1 && sx->pKeyInfo->rgKeyInfo[0].dwType == 4 /* X509DATA */,
+                          "X509 KeyInfo extracted");
+                    CHECK(pVerify(sx->hSignature, sx->pKeyInfo->hVerifyKey, 0) == S_OK,
+                          "Exclusive C14N + #id + X509Certificate verification PASSES");
+                    pClose(hx);
+                }
+                CertFreeCertificateContext(cert);
+            }
+            CryptDestroyKey(ckey);
+            CryptReleaseContext(prov, 0);
+            CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET);
+        }
+    }
+
+    /* 6. Tamper & security regressions */
+    /* 6a. Tampered <SignedInfo> -> NTE_BAD_SIGNATURE */
+    {
+        char tampered[8192];
+        strcpy(tampered, xml_valid);
+        char *p = strstr(tampered, "URI=\"\"");
+        CHECK(p != NULL, "locate URI in SignedInfo");
+        if (p) {
+            /* Alter whitespace inside SignedInfo so XML stays valid but canonical bytes differ */
+            char *q = strstr(tampered, "<ds:Reference");
+            memmove(q + 1, q, strlen(q) + 1);
+            *q = ' ';
+            CRYPT_XML_BLOB_T bt = { 1, (ULONG)strlen(tampered), (BYTE *)tampered };
+            HCRYPTXML_T ht = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bt, &ht) == S_OK && ht != NULL, "open tampered SignedInfo");
+            if (ht) {
+                const CRYPT_XML_DOC_CTXT_T *dct = NULL;
+                pGetDoc(ht, &dct);
+                CHECK(pVerify(dct->rgpSignature[0]->hSignature, NULL, 0) == (HRESULT)0x80090006,
+                      "tampered <SignedInfo> FAILS with NTE_BAD_SIGNATURE");
+                pClose(ht);
+            }
+        }
+    }
+    /* 6b. Tampered <SignatureValue> -> NTE_BAD_SIGNATURE */
+    {
+        char tampered[8192];
+        strcpy(tampered, xml_valid);
+        char *p = strstr(tampered, "<ds:SignatureValue>");
+        CHECK(p != NULL, "locate SignatureValue");
+        if (p) {
+            p += strlen("<ds:SignatureValue>");
+            p[4] = (p[4] == 'A') ? 'B' : 'A';
+            CRYPT_XML_BLOB_T bt = { 1, (ULONG)strlen(tampered), (BYTE *)tampered };
+            HCRYPTXML_T ht = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bt, &ht) == S_OK && ht != NULL, "open tampered SignatureValue");
+            if (ht) {
+                const CRYPT_XML_DOC_CTXT_T *dct = NULL;
+                pGetDoc(ht, &dct);
+                CHECK(pVerify(dct->rgpSignature[0]->hSignature, NULL, 0) == (HRESULT)0x80090006,
+                      "tampered <SignatureValue> FAILS with NTE_BAD_SIGNATURE");
+                pClose(ht);
+            }
+        }
+    }
+    /* 6c. Tampered referenced element (SignedInfo & SignatureValue untouched!) -> CRYPT_XML_E_INVALID_DIGEST */
+    {
+        char tampered[8192];
+        strcpy(tampered, xml_valid);
+        char *p = strstr(tampered, "AuthenticPayload398");
+        CHECK(p != NULL, "locate referenced payload");
+        if (p) {
+            p[0] = 'X';
+            CRYPT_XML_BLOB_T bt = { 1, (ULONG)strlen(tampered), (BYTE *)tampered };
+            HCRYPTXML_T ht = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bt, &ht) == S_OK && ht != NULL, "open tampered payload");
+            if (ht) {
+                const CRYPT_XML_DOC_CTXT_T *dct = NULL;
+                pGetDoc(ht, &dct);
+                HCRYPTXML_T hst = dct->rgpSignature[0]->hSignature;
+                CHECK(pVerify(hst, NULL, 0) == (HRESULT)0x80092109 /* CRYPT_XML_E_INVALID_DIGEST */,
+                      "tampered referenced element FAILS with CRYPT_XML_E_INVALID_DIGEST");
+                CHECK(pGetSt(hst, &st) == S_OK && (st.dwErrorStatus & 0x2u) != 0 && (st.dwInfoStatus & 0x00010000u) != 0,
+                      "tampered element sets DIGEST_INVALID + SIGNATURE_VALID");
+                pClose(ht);
+            }
+        }
+    }
+    /* 6d. Malformed / truncated XML and XXE DTD rejection */
+    {
+        CRYPT_XML_BLOB_T bm = { 1, (ULONG)strlen(xml_valid) - 1, (BYTE *)xml_valid };
+        HCRYPTXML_T hm = (HCRYPTXML_T)(ULONG_PTR)0xdeadbeef;
+        CHECK(pOpen(NULL, 0, NULL, 0, &bm, &hm) == (HRESULT)0x803D0000 /* WS_E_INVALID_FORMAT */ && hm == NULL,
+              "truncated XML rejected with WS_E_INVALID_FORMAT and NULL handle");
+
+        const char *xxe =
+            "<?xml version=\"1.0\"?>"
+            "<!DOCTYPE foo [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]>"
+            "<Envelope>&xxe;</Envelope>";
+        CRYPT_XML_BLOB_T bx = { 1, (ULONG)strlen(xxe), (BYTE *)xxe };
+        HCRYPTXML_T hx = (HCRYPTXML_T)(ULONG_PTR)0xdeadbeef;
+        CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == (HRESULT)0x803D0000 && hx == NULL,
+              "XXE DOCTYPE/ENTITY XML rejected with WS_E_INVALID_FORMAT");
+    }
+
+    BCryptDestroyKey(rsa_key);
+    BCryptDestroyKey(rsa_key2);
+    BCryptCloseAlgorithmProvider(rsa_alg, 0);
+    FreeLibrary(cxml);
+}
+
 int main(void)
 {
     WCHAR tmp_base[MAX_PATH], tmp_dir[MAX_PATH], self_exe[MAX_PATH];
@@ -2054,6 +2624,7 @@ int main(void)
     test_cryptdlg_and_stubs();
     test_cryptsp_capi();
     test_cdf(tmp_dir);
+    test_cryptxml();
 
     RemoveDirectoryW(tmp_dir);
     printf(fails ? "WINTRUST_CRYPTNET FAILED (%d/%d)\n" : "WINTRUST_CRYPTNET OK (%d checks)\n", fails ? fails : checks, checks);
