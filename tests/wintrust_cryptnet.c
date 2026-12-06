@@ -3643,6 +3643,187 @@ static void WINAPI test_nested_b_cb(HRESULT hr, void *ctx)
     if (c->order_len < 15) c->order[c->order_len++] = 'B';
 }
 
+/* Topic 428: cryptsp/advapi32 SystemFunction006-035 and CheckSignatureInFile (vectors from Wine's
+ * advapi32 tests and davenport's NTLM description) */
+typedef struct { DWORD Length; DWORD MaximumLength; unsigned char *Buffer; } SF_USTRING_T;
+typedef LONG (WINAPI *sf_lm_t)(const char *, unsigned char *);
+typedef struct { USHORT Length; USHORT MaximumLength; WCHAR *Buffer; } SF_UNICODE_T;
+typedef LONG (WINAPI *sf_nt_t)(const SF_UNICODE_T *, unsigned char *);
+typedef LONG (WINAPI *sf_3p_t)(const unsigned char *, const unsigned char *, unsigned char *);
+typedef LONG (WINAPI *sf_md4_t)(void *, const unsigned char *, unsigned char *);
+typedef BOOL (WINAPI *sf_cmp_t)(const void *, const void *);
+typedef LONG (WINAPI *sf_rc4_t)(SF_USTRING_T *, const SF_USTRING_T *);
+typedef BOOL (WINAPI *sf_sig_t)(const char *);
+
+static void test_cryptsp_sysfn_428(void)
+{
+    HMODULE sp = LoadLibraryA("cryptsp.dll"), adv = GetModuleHandleA("advapi32.dll");
+    CHECK(sp != NULL, "LoadLibrary(cryptsp)");
+    if (!adv) adv = LoadLibraryA("advapi32.dll");
+    CHECK(adv != NULL, "advapi32 loaded");
+    if (!sp || !adv) return;
+
+    /* the cryptsp set (and advapi32 forwards), with 017/019 being advapi32-only aliases */
+    static const int sp_nums[] = { 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31, 32, 33, 35 };
+    char name[32];
+    for (size_t i = 0; i < sizeof sp_nums / sizeof sp_nums[0]; i++) {
+        sprintf(name, "SystemFunction%03d", sp_nums[i]);
+        CHECK(GetProcAddress(sp, name) != NULL, "cryptsp!%s", name);
+        CHECK(GetProcAddress(adv, name) != NULL, "advapi32!%s", name);
+    }
+    CHECK(GetProcAddress(adv, "SystemFunction017") != NULL, "advapi32!SystemFunction017");
+    CHECK(GetProcAddress(adv, "SystemFunction019") != NULL, "advapi32!SystemFunction019");
+    /* (builtin GetProcAddress resolves group-wide, so cryptsp's export-directory filter for 017/019 is
+     * covered by export_parity, not here) */
+    CHECK(GetProcAddress(sp, "CheckSignatureInFile") != NULL, "cryptsp!CheckSignatureInFile");
+
+    sf_lm_t f006 = (sf_lm_t)GetProcAddress(sp, "SystemFunction006");
+    sf_nt_t f007 = (sf_nt_t)GetProcAddress(sp, "SystemFunction007");
+    sf_3p_t f008 = (sf_3p_t)GetProcAddress(sp, "SystemFunction008");
+    sf_3p_t f009 = (sf_3p_t)GetProcAddress(adv, "SystemFunction009");
+    sf_md4_t f010 = (sf_md4_t)GetProcAddress(sp, "SystemFunction010");
+    sf_md4_t f011 = (sf_md4_t)GetProcAddress(adv, "SystemFunction011");
+    sf_cmp_t f030 = (sf_cmp_t)GetProcAddress(sp, "SystemFunction030");
+    sf_cmp_t f031 = (sf_cmp_t)GetProcAddress(adv, "SystemFunction031");
+    sf_rc4_t f032 = (sf_rc4_t)GetProcAddress(sp, "SystemFunction032");
+    sf_rc4_t f033 = (sf_rc4_t)GetProcAddress(adv, "SystemFunction033");
+    sf_sig_t f035 = (sf_sig_t)GetProcAddress(adv, "SystemFunction035");
+    sf_sig_t csig = (sf_sig_t)GetProcAddress(sp, "CheckSignatureInFile");
+    if (!f006 || !f007 || !f008 || !f009 || !f010 || !f011 || !f030 || !f031 || !f032 || !f033 || !f035 || !csig) return;
+
+    /* LM OWF */
+    {
+        char pw[] = "secret";
+        static const unsigned char exp[16] = { 0x85, 0xf5, 0x28, 0x9f, 0x09, 0xdc, 0xa7, 0xeb,
+                                               0xaa, 0xd3, 0xb4, 0x35, 0xb5, 0x14, 0x04, 0xee };
+        unsigned char h[17];
+        memset(h, 0xcc, sizeof h);
+        CHECK(f006(pw, h) == 0, "SystemFunction006 status");
+        CHECK(!memcmp(h, exp, 16) && h[16] == 0xcc, "SystemFunction006 LM hash");
+        /* more than 14 characters: only the first 14 count */
+        unsigned char h1[16], h2[16];
+        CHECK(f006("ABCDEFGHIJKLMNOPQRS", h1) == 0 && f006("ABCDEFGHIJKLMN", h2) == 0 && !memcmp(h1, h2, 16), "006 truncates to 14");
+        CHECK(f006(NULL, h) != 0, "006 NULL password fails");
+        CHECK(f006(pw, NULL) != 0, "006 NULL hash fails");
+    }
+    /* NT OWF: MD4(UTF-16LE("password")) */
+    {
+        WCHAR pw[] = L"password";
+        SF_UNICODE_T us = { 16, 18, pw };
+        static const unsigned char exp[16] = { 0x88, 0x46, 0xf7, 0xea, 0xee, 0x8f, 0xb1, 0x17,
+                                               0xad, 0x06, 0xbd, 0xd8, 0x30, 0xb7, 0x58, 0x6c };
+        unsigned char h[16] = { 0 };
+        CHECK(f007(&us, h) == 0 && !memcmp(h, exp, 16), "SystemFunction007 NT hash");
+        SF_UNICODE_T empty = { 0, 0, NULL };
+        static const unsigned char md4_empty[16] = { 0x31, 0xd6, 0xcf, 0xe0, 0xd1, 0x6a, 0xe9, 0x31,
+                                                     0xb7, 0x3c, 0x59, 0xd7, 0xe0, 0xc0, 0x89, 0xc0 };
+        CHECK(f007(&empty, h) == 0 && !memcmp(h, md4_empty, 16), "SystemFunction007 empty string");
+        SF_UNICODE_T bad = { 16, 16, (WCHAR *)(ULONG_PTR)0x10 };
+        CHECK(f007(&bad, h) != 0, "007 unreadable buffer fails");
+        CHECK(f007(NULL, h) != 0, "007 NULL string fails");
+    }
+    /* challenge response */
+    {
+        static const unsigned char hash[16] = { 0xff, 0x37, 0x50, 0xbc, 0xc2, 0xb2, 0x24, 0x12,
+                                                0xc2, 0x26, 0x5b, 0x23, 0x73, 0x4e, 0x0d, 0xac };
+        static const unsigned char chal[8] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+        static const unsigned char exp[24] = { 0xc3, 0x37, 0xcd, 0x5c, 0xbd, 0x44, 0xfc, 0x97, 0x82, 0xa6, 0x67, 0xaf,
+                                               0x6d, 0x42, 0x7c, 0x6d, 0xe6, 0x7c, 0x20, 0xc2, 0xd3, 0xe7, 0x7c, 0x56 };
+        unsigned char out[24];
+        memset(out, 0, sizeof out);
+        CHECK(f008(chal, hash, out) == 0 && !memcmp(out, exp, 24), "SystemFunction008 response");
+        memset(out, 0, sizeof out);
+        CHECK(f009(chal, hash, out) == 0 && !memcmp(out, exp, 24), "SystemFunction009 response");
+        CHECK(f008(NULL, hash, out) == (LONG)0xC0000001, "008 NULL challenge -> STATUS_UNSUCCESSFUL");
+        CHECK(f008(chal, hash, NULL) == (LONG)0xC0000001, "008 NULL response -> STATUS_UNSUCCESSFUL");
+    }
+    /* MD4 of 16 bytes, cross-checked against bcrypt */
+    {
+        unsigned char data[16], h1[16], h2[16], ref[16];
+        for (int i = 0; i < 16; i++) data[i] = (unsigned char)(i * 7 + 3);
+        CHECK(f010(NULL, data, h1) == 0 && f011((void *)1, data, h2) == 0 && !memcmp(h1, h2, 16), "010/011 agree");
+        BCRYPT_ALG_HANDLE alg = NULL;
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD4_ALGORITHM, NULL, 0) == 0) {
+            CHECK(BCryptHash(alg, NULL, 0, data, 16, ref, 16) == 0 && !memcmp(ref, h1, 16), "010 == BCrypt MD4");
+            BCryptCloseAlgorithmProvider(alg, 0);
+        }
+        CHECK(f010(NULL, NULL, h1) != 0, "010 NULL data fails");
+    }
+    /* two-block DES with a 14-byte key: every encrypt/decrypt alias */
+    {
+        static const unsigned char key[14] = { 0xff, 0x37, 0x50, 0xbc, 0xc2, 0xb2, 0x24, 0xff, 0x37, 0x50, 0xbc, 0xc2, 0xb2, 0x24 };
+        static const unsigned char pt[16] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+        static const unsigned char ct[16] = { 0xc3, 0x37, 0xcd, 0x5c, 0xbd, 0x44, 0xfc, 0x97, 0xc3, 0x37, 0xcd, 0x5c, 0xbd, 0x44, 0xfc, 0x97 };
+        static const int enc[] = { 12, 14, 16, 18, 20, 22 }, dec[] = { 13, 15, 17, 19, 21, 23 };
+        unsigned char out[17];
+        for (int i = 0; i < 6; i++) {
+            sprintf(name, "SystemFunction%03d", enc[i]);
+            sf_3p_t fe = (sf_3p_t)GetProcAddress(adv, name);
+            sprintf(name, "SystemFunction%03d", dec[i]);
+            sf_3p_t fd = (sf_3p_t)GetProcAddress(adv, name);
+            if (!fe || !fd) { CHECK(0, "DES alias %d missing", enc[i]); continue; }
+            memset(out, 0xcc, sizeof out);
+            CHECK(fe(pt, key, out) == 0 && !memcmp(out, ct, 16) && out[16] == 0xcc, "SystemFunction%03d encrypt", enc[i]);
+            memset(out, 0xcc, sizeof out);
+            CHECK(fd(ct, key, out) == 0 && !memcmp(out, pt, 16) && out[16] == 0xcc, "SystemFunction%03d decrypt", dec[i]);
+        }
+        sf_3p_t f012 = (sf_3p_t)GetProcAddress(sp, "SystemFunction012");
+        /* in place */
+        memcpy(out, pt, 16);
+        CHECK(f012 && f012(out, key, out) == 0 && !memcmp(out, ct, 16), "SystemFunction012 in place");
+        CHECK(f012 && f012(NULL, key, out) == (LONG)0xC0000001, "012 NULL in -> STATUS_UNSUCCESSFUL");
+        CHECK(f012 && f012(pt, key, NULL) == (LONG)0xC0000001, "012 NULL out -> STATUS_UNSUCCESSFUL");
+    }
+    /* two-block DES with a 32-bit key */
+    {
+        static const unsigned char pt[16] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+        static const unsigned char ct[16] = { 0x69, 0x51, 0x35, 0x69, 0x0d, 0x29, 0x24, 0xad, 0x23, 0x6d, 0xfd, 0x43, 0x0d, 0xd3, 0x25, 0x81 };
+        unsigned char key[4], out[16];
+        memcpy(key, "foo", 4);
+        static const int enc[] = { 24, 26 }, dec[] = { 25, 27 };
+        for (int i = 0; i < 2; i++) {
+            sprintf(name, "SystemFunction%03d", enc[i]);
+            sf_3p_t fe = (sf_3p_t)GetProcAddress(sp, name);
+            sprintf(name, "SystemFunction%03d", dec[i]);
+            sf_3p_t fd = (sf_3p_t)GetProcAddress(sp, name);
+            if (!fe || !fd) { CHECK(0, "DES32 alias %d missing", enc[i]); continue; }
+            memset(out, 0, sizeof out);
+            CHECK(fe(pt, key, out) == 0 && !memcmp(out, ct, 16), "SystemFunction%03d encrypt", enc[i]);
+            memset(out, 0, sizeof out);
+            CHECK(fd(ct, key, out) == 0 && !memcmp(out, pt, 16), "SystemFunction%03d decrypt", dec[i]);
+        }
+    }
+    /* 16-byte comparison */
+    {
+        unsigned char a[16], b[16];
+        memset(a, 0x5a, 16);
+        memcpy(b, a, 16);
+        CHECK(f030(a, b) == TRUE && f031(a, b) == TRUE, "030/031 equal blocks");
+        b[15] ^= 1;
+        CHECK(f030(a, b) == FALSE && f031(a, b) == FALSE, "030/031 last byte differs");
+        b[15] ^= 1; b[0] ^= 0x80;
+        CHECK(f030(a, b) == FALSE, "030 first byte differs");
+        CHECK(f030(NULL, b) == FALSE, "030 NULL is FALSE");
+    }
+    /* RC4 */
+    {
+        unsigned char k[] = { 'f', 'o', 'o', 0 }, d[8] = { 'b', 'a', 'r', 0, 0x11, 0x22, 0x33, 0x44 };
+        static const unsigned char exp[4] = { 0x28, 0xb9, 0xf8, 0xe1 };
+        SF_USTRING_T key = { 4, 4, k }, data = { 4, 8, d };
+        CHECK(f032(&data, &key) == 0 && !memcmp(d, exp, 4) && d[4] == 0x11, "SystemFunction032 RC4 vector");
+        CHECK(f033(&data, &key) == 0 && !memcmp(d, "bar", 4), "SystemFunction033 decrypts back");
+        SF_USTRING_T empty = { 0, 0, NULL };
+        CHECK(f032(&empty, &key) == 0, "032 empty data is a no-op");
+        SF_USTRING_T nokey = { 0, 0, k };
+        CHECK(f032(&data, &nokey) != 0, "032 zero-length key fails");
+        CHECK(f032(NULL, &key) != 0 && f032(&data, NULL) != 0, "032 NULL args fail");
+    }
+    /* CheckSignatureInFile / SystemFunction035: always TRUE since Vista */
+    CHECK(csig("C:\\windows\\system32\\rsaenh.dll") == TRUE, "CheckSignatureInFile");
+    CHECK(f035("C:\\nonexistent.dll") == TRUE, "SystemFunction035");
+    FreeLibrary(sp);
+}
+
 static void test_gamingtcui(void)
 {
     static const char *const want_gtui[] = {
@@ -3760,6 +3941,7 @@ int main(void)
     test_csp_dll("rsaenh.dll", PROV_RSA_AES);
     test_csp_dll("rsabase.dll", PROV_RSA_FULL);
     test_csp_review_regressions();
+    test_cryptsp_sysfn_428();
     test_gamingtcui();
 
     RemoveDirectoryW(tmp_dir);

@@ -1439,6 +1439,195 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
 static WINAPI HRESULT tt_csp_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_csp_DllUnregisterServer(void) { return S_OK; }
 
+/* ---- cryptsp (advapi32 forwards) SystemFunction006-035: the LM/NT one-way functions, the DES block helpers
+ * used by SAM/LSA/NTLM (7-byte DES keys, two blocks with a 14-byte key), MD4 of 16 bytes, RC4 on a
+ * `struct ustring` and the 16-byte comparison. DES and MD4 come from OpenSSL's legacy provider; when it is
+ * unavailable the calls fail with STATUS_UNSUCCESSFUL instead of producing wrong output. Bad guest pointers
+ * fail the same way (Windows would fault). Key material on our stack is wiped with explicit_bzero. */
+namespace {
+struct sf_ustring { DWORD Length; DWORD MaximumLength; BYTE *Buffer; };   /* advapi32's private `struct ustring` */
+
+/* 56 key bits in 7 bytes -> an 8-byte DES key (parity bits left 0: DES ignores them) */
+void sf_des_key56(const BYTE *s, BYTE k[8])
+{
+    k[0] = (BYTE)(s[0] >> 1);
+    k[1] = (BYTE)(((s[0] & 0x01) << 6) | (s[1] >> 2));
+    k[2] = (BYTE)(((s[1] & 0x03) << 5) | (s[2] >> 3));
+    k[3] = (BYTE)(((s[2] & 0x07) << 4) | (s[3] >> 4));
+    k[4] = (BYTE)(((s[3] & 0x0f) << 3) | (s[4] >> 5));
+    k[5] = (BYTE)(((s[4] & 0x1f) << 2) | (s[5] >> 6));
+    k[6] = (BYTE)(((s[5] & 0x3f) << 1) | (s[6] >> 7));
+    k[7] = (BYTE)(s[6] & 0x7f);
+    for (int i = 0; i < 8; i++) k[i] = (BYTE)(k[i] << 1);
+}
+
+/* one DES-ECB block; in and out may alias */
+bool sf_des_block(const BYTE *key7, const BYTE *in, BYTE *out, bool enc)
+{
+    static EVP_CIPHER *const des = cr::cipher_fetch("DES-ECB");
+    if (!des) return false;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return false;
+    BYTE k[8], src[8], dst[16];
+    sf_des_key56(key7, k);
+    memcpy(src, in, 8);
+    int ol = 0;
+    bool ok = EVP_CipherInit_ex2(ctx, des, k, nullptr, enc ? 1 : 0, nullptr) == 1 && EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
+              EVP_CipherUpdate(ctx, dst, &ol, src, 8) == 1 && ol == 8;
+    if (ok) memcpy(out, dst, 8);
+    else ERR_clear_error();
+    EVP_CIPHER_CTX_free(ctx);
+    explicit_bzero(k, sizeof k);
+    explicit_bzero(src, sizeof src);
+    explicit_bzero(dst, sizeof dst);
+    return ok;
+}
+
+bool sf_md4(const void *data, size_t n, BYTE out[16])
+{
+    static EVP_MD *const md4 = cr::md_fetch("MD4");
+    unsigned int len = 0;
+    if (md4 && EVP_Digest(data, n, out, &len, md4, nullptr) == 1 && len == 16) return true;
+    ERR_clear_error();
+    return false;
+}
+
+bool sf_rd(const void *p, size_t n) { return p && tt_mem_readable(p, n); }
+bool sf_wr(void *p, size_t n) { return p && tt_mem_writable(p, n); }
+
+/* two DES blocks (16 bytes) with a 14-byte key: block 0 with key[0..6], block 1 with key[7..13] */
+NTSTATUS_ sf_des2(const BYTE *in, const BYTE *key14, BYTE *out, bool enc)
+{
+    if (!sf_rd(in, 16) || !sf_rd(key14, 14) || !sf_wr(out, 16)) return ST_UNSUCCESSFUL;
+    BYTE key[14], buf[16];
+    memcpy(key, key14, sizeof key);
+    memcpy(buf, in, sizeof buf);
+    bool ok = sf_des_block(key, buf, buf, enc) && sf_des_block(key + 7, buf + 8, buf + 8, enc);
+    if (ok) memcpy(out, buf, sizeof buf);
+    explicit_bzero(key, sizeof key);
+    explicit_bzero(buf, sizeof buf);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+/* SystemFunction024/025: the 32-bit key repeated to 16 bytes, then as sf_des2 */
+NTSTATUS_ sf_des2_key32(const BYTE *in, const BYTE *key4, BYTE *out, bool enc)
+{
+    if (!sf_rd(key4, 4)) return ST_UNSUCCESSFUL;
+    BYTE key[16];
+    for (int i = 0; i < 16; i += 4) memcpy(key + i, key4, 4);
+    NTSTATUS_ st = sf_des2(in, key, out, enc);
+    explicit_bzero(key, sizeof key);
+    return st;
+}
+} // namespace
+
+/* LM one-way function: the (already upper-cased OEM) password, at most 14 characters, NUL-padded, split into
+ * two DES keys that each encrypt "KGS!@#$%" */
+static WINAPI NTSTATUS_ tt_SystemFunction006(const char *password, BYTE *hash)
+{
+    size_t len = 0;
+    if (!tt_safe_strnlen(password, 1, 14, &len) || !sf_wr(hash, 16)) return ST_UNSUCCESSFUL;
+    static const BYTE magic[8] = { 'K', 'G', 'S', '!', '@', '#', '$', '%' };
+    BYTE pwd[14] = {}, out[16];
+    memcpy(pwd, password, len);
+    bool ok = sf_des_block(pwd, magic, out, true) && sf_des_block(pwd + 7, magic, out + 8, true);
+    if (ok) memcpy(hash, out, sizeof out);
+    explicit_bzero(pwd, sizeof pwd);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+/* NT one-way function: MD4 of the UTF-16 password bytes */
+static WINAPI NTSTATUS_ tt_SystemFunction007(const UNICODE_STRING *string, BYTE *hash)
+{
+    if (!sf_rd(string, sizeof *string) || !sf_wr(hash, 16)) return ST_UNSUCCESSFUL;
+    USHORT n = string->Length;
+    const WCHAR *buf = string->Buffer;
+    if (n && !sf_rd(buf, n)) return ST_UNSUCCESSFUL;
+    BYTE out[16];
+    bool ok = sf_md4(n ? (const void *)buf : (const void *)"", n, out);
+    if (ok) memcpy(hash, out, sizeof out);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+/* SystemFunction008/009: the NTLMv1/LM challenge response, 3 DES blocks of the challenge keyed by the 16-byte
+ * hash zero-padded to 21 bytes */
+static WINAPI NTSTATUS_ tt_SystemFunction008(const BYTE *challenge, const BYTE *hash, BYTE *response)
+{
+    if (!sf_rd(challenge, 8) || !sf_rd(hash, 16) || !sf_wr(response, 24)) return ST_UNSUCCESSFUL;
+    BYTE key[21] = {}, chal[8], out[24];
+    memcpy(key, hash, 16);
+    memcpy(chal, challenge, 8);
+    bool ok = sf_des_block(key, chal, out, true) && sf_des_block(key + 7, chal, out + 8, true) &&
+              sf_des_block(key + 14, chal, out + 16, true);
+    if (ok) memcpy(response, out, sizeof out);
+    explicit_bzero(key, sizeof key);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+/* SystemFunction010/011: MD4 of 16 bytes (the first parameter is unused) */
+static WINAPI NTSTATUS_ tt_SystemFunction010(void *unknown, const BYTE *data, BYTE *hash)
+{
+    (void)unknown;
+    if (!sf_rd(data, 16) || !sf_wr(hash, 16)) return ST_UNSUCCESSFUL;
+    BYTE in[16], out[16];
+    memcpy(in, data, sizeof in);
+    bool ok = sf_md4(in, sizeof in, out);
+    if (ok) memcpy(hash, out, sizeof out);
+    explicit_bzero(in, sizeof in);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+/* SystemFunction012/014/016/018/020/022 (encrypt) and 013/015/017/019/021/023 (decrypt) */
+static WINAPI NTSTATUS_ tt_SystemFunction012(const BYTE *in, const BYTE *key, BYTE *out) { return sf_des2(in, key, out, true); }
+static WINAPI NTSTATUS_ tt_SystemFunction013(const BYTE *in, const BYTE *key, BYTE *out) { return sf_des2(in, key, out, false); }
+/* SystemFunction024/026 (encrypt) and 025/027 (decrypt) with a 32-bit key */
+static WINAPI NTSTATUS_ tt_SystemFunction024(const BYTE *in, const BYTE *key, BYTE *out) { return sf_des2_key32(in, key, out, true); }
+static WINAPI NTSTATUS_ tt_SystemFunction025(const BYTE *in, const BYTE *key, BYTE *out) { return sf_des2_key32(in, key, out, false); }
+
+/* SystemFunction030/031: are two 16-byte blocks equal (constant time) */
+static WINAPI BOOL tt_SystemFunction030(const void *b1, const void *b2)
+{
+    if (!sf_rd(b1, 16) || !sf_rd(b2, 16)) return FALSE;
+    const volatile BYTE *a = (const volatile BYTE *)b1, *b = (const volatile BYTE *)b2;
+    BYTE diff = 0;
+    for (int i = 0; i < 16; i++) diff |= (BYTE)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+/* SystemFunction032/033: RC4 in place over data->Buffer[0..Length) keyed by key->Buffer[0..Length) */
+static WINAPI NTSTATUS_ tt_SystemFunction032(sf_ustring *data, const sf_ustring *key)
+{
+    if (!sf_rd(data, sizeof *data) || !sf_rd(key, sizeof *key)) return ST_UNSUCCESSFUL;
+    DWORD dn = data->Length, kn = key->Length;
+    BYTE *dp = data->Buffer;
+    const BYTE *kp = key->Buffer;
+    if (!kn) return ST_INVALID_PARAMETER;
+    if (!sf_rd(kp, kn)) return ST_UNSUCCESSFUL;
+    if (dn && !sf_wr(dp, dn)) return ST_UNSUCCESSFUL;
+    BYTE s[256];
+    for (int i = 0; i < 256; i++) s[i] = (BYTE)i;
+    for (unsigned i = 0, j = 0; i < 256; i++) {
+        j = (j + s[i] + kp[i % kn]) & 0xff;
+        BYTE t = s[i]; s[i] = s[j]; s[j] = t;
+    }
+    for (DWORD n = 0, i = 0, j = 0; n < dn; n++) {
+        i = (i + 1) & 0xff;
+        j = (j + s[i]) & 0xff;
+        BYTE t = s[i]; s[i] = s[j]; s[j] = t;
+        dp[n] ^= s[(s[i] + s[j]) & 0xff];
+    }
+    explicit_bzero(s, sizeof s);
+    return ST_OK;
+}
+
+/* CheckSignatureInFile / SystemFunction035: CSP image signatures are no longer verified since Vista; every
+ * file passes */
+static WINAPI BOOL tt_CheckSignatureInFile(const char *file) { (void)file; return TRUE; }
+
 #include "crypto_ncrypt.inc"
 
 TT_EXPORTS("bcrypt", bcrypt_cng,
@@ -1466,6 +1655,23 @@ TT_EXPORTS("advapi32", capi,
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetKeyParam), TT_X(CryptSetKeyParam), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW), TT_X(CryptSignHashA), TT_X(CryptVerifySignatureA), TT_X(CryptSetProvParam), TT_X(CryptDuplicateKey))
+/* advapi32's SystemFunction006-035 (Windows: forwarded to cryptsp, which picks them up via loader.cpp's
+ * cryptsp_name filter; 017/019 are advapi32-only aliases) */
+TT_EXPORTS("advapi32", capi_sysfn,
+    TT_X(SystemFunction006), TT_X(SystemFunction007), TT_X(SystemFunction008), { "SystemFunction009", (void *)tt_SystemFunction008 },
+    TT_X(SystemFunction010), { "SystemFunction011", (void *)tt_SystemFunction010 },
+    TT_X(SystemFunction012), TT_X(SystemFunction013),
+    { "SystemFunction014", (void *)tt_SystemFunction012 }, { "SystemFunction015", (void *)tt_SystemFunction013 },
+    { "SystemFunction016", (void *)tt_SystemFunction012 }, { "SystemFunction017", (void *)tt_SystemFunction013 },
+    { "SystemFunction018", (void *)tt_SystemFunction012 }, { "SystemFunction019", (void *)tt_SystemFunction013 },
+    { "SystemFunction020", (void *)tt_SystemFunction012 }, { "SystemFunction021", (void *)tt_SystemFunction013 },
+    { "SystemFunction022", (void *)tt_SystemFunction012 }, { "SystemFunction023", (void *)tt_SystemFunction013 },
+    TT_X(SystemFunction024), TT_X(SystemFunction025),
+    { "SystemFunction026", (void *)tt_SystemFunction024 }, { "SystemFunction027", (void *)tt_SystemFunction025 },
+    TT_X(SystemFunction030), { "SystemFunction031", (void *)tt_SystemFunction030 },
+    TT_X(SystemFunction032), { "SystemFunction033", (void *)tt_SystemFunction032 },
+    { "SystemFunction035", (void *)tt_CheckSignatureInFile })
+TT_EXPORTS("cryptsp", cryptsp_sig, TT_X(CheckSignatureInFile))
 TT_EXPORTS("crypt32", crypt32_capi, { "CryptAcquireContextU", (void *)tt_CryptAcquireContextW })
 TT_EXPORTS("rsaenh", rsaenh_csp,
     { "CPAcquireContext", (void *)tt_rsaenh_CPAcquireContext },

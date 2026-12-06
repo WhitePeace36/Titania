@@ -317,7 +317,12 @@ static bool combase_winrt_name(const char *n)
     return (!strncmp(n, "Ro", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
            (!strncmp(n, "Windows", 7) && (strstr(n, "String") != nullptr || !strcmp(n, "WindowsIsStringEmpty")));
 }
-static bool cryptsp_name(const char *n) { return !strncmp(n, "Crypt", 5) || !strncmp(n, "SystemFunction", 14); }
+/* cryptsp re-exports advapi32's CryptoAPI and SystemFunction006-035 except the advapi32-only aliases 017/019 */
+static bool cryptsp_name(const char *n)
+{
+    return !strncmp(n, "Crypt", 5) ||
+           (!strncmp(n, "SystemFunction", 14) && strcmp(n, "SystemFunction017") && strcmp(n, "SystemFunction019"));
+}
 static bool cryptbase_name(const char *n) { return !strncmp(n, "SystemFunction", 14); }
 static bool advapi32_k32_name(const char *n)
 {
