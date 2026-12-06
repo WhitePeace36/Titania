@@ -1707,21 +1707,28 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 
 /* ------------------------------------------------------------------ sleep */
 
-static WINAPI DWORD tt_SleepEx(DWORD ms, BOOL alertable)
+static WINAPI __attribute__((noinline, cold)) void ms_sched_yield(void) { sched_yield(); }
+static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
-    tt_thread *me = tt_current();
     if (alertable) {
         DWORD err;
-        if (ms == 0 && !apc_pending(me) && !alert_pending(me)) { sched_yield(); return 0; }
         struct timespec ts;
         DWORD r = wait_core(NULL, 0, false, ms_to_rel(ms, &ts), true, NULL, NULL, &err);
         return r == WAIT_IO_COMPLETION ? r : 0;
     }
-    if (ms == 0) { sched_yield(); return 0; }
     if (ms == INFINITE) for (;;) pause();
     struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
     return 0;
+}
+static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
+{
+    if (__builtin_expect(ms == 0, 1)) {
+        if (!alertable) { ms_sched_yield(); return 0; }
+        tt_thread *me = tt_current();
+        if (me && !apc_pending(me) && !alert_pending(me)) { ms_sched_yield(); return 0; }
+    }
+    return sleep_ex_slow(ms, alertable);
 }
 static WINAPI void tt_Sleep(DWORD ms) { tt_SleepEx(ms, FALSE); }
 
@@ -2709,17 +2716,33 @@ static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD sp
     }
     return TRUE;
 }
-static WINAPI void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
+TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)
+{
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
+    uintptr_t a = dp;
+#ifdef __x86_64__
+    if (a < 0x10000u || a > (uintptr_t)0x7FFFFFFEFFFFull || a + 72 < a) return 0;
+#else
+    if (a < 0x10000u || a + 72 < a) return 0;
+#endif
+    void *cs_back = NULL;
+    int64_t tag = 0;
+    if (tt_peek_ptr((const uint8_t *)a + sizeof(void *), &cs_back) &&
+        cs_back == cs &&
+        tt_peek_i64((const uint8_t *)a + 64, &tag) &&
+        (uint64_t)tag == CS_DEBUG_TAG) {
+        uint64_t *d = (uint64_t *)a;
+        d[8] = 0;
+        free(d);
+    }
+    return 0;
+}
+static WINAPI TT_NOSP void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
 {
     if (!cs) return;
-    uint64_t *d = (uint64_t *)cs->DebugInfo;
-    if (d && d != (uint64_t *)(LONG_PTR)-1 && tt_mem_readable(d, 72)) {
-        void *cs_back = NULL;
-        uint64_t tag = 0;
-        memcpy(&cs_back, (const uint8_t *)d + sizeof(void *), sizeof cs_back);
-        memcpy(&tag, (const uint8_t *)d + 64, sizeof tag);
-        if (cs_back == cs && tag == CS_DEBUG_TAG) { d[8] = 0; free(d); }
-    }
+    void *d = cs->DebugInfo;
+    if (__builtin_expect(d && d != (void *)(LONG_PTR)-1, 0))
+        TT_COLD_CALL(cs_delete_debug_slow, cs, d);
     cs->DebugInfo = NULL; cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = NULL;
 }
 static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
@@ -3771,6 +3794,22 @@ static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_
 { return tt_InterlockedPushListSListEx(h, first, last, count); }
 #endif
 static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_first(raw_load(h)); }
+
+/* Direct WINAPI internal bridges for src/rtl_sync.cpp (avoids tt_cached_builtin / SysV XMM spills on hot ntdll paths). */
+extern "C" WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx) { return tt_InitOnceBeginInitialize((INIT_ONCE *)once, flags, pending, ctx); }
+extern "C" WINAPI BOOL tt_sync_init_once_complete(void *once, DWORD flags, void *ctx) { return tt_InitOnceComplete((INIT_ONCE *)once, flags, ctx); }
+extern "C" WINAPI BOOL tt_sync_init_once_execute(void *once, void *fn, void *param, void **ctx) { return tt_InitOnceExecuteOnce((INIT_ONCE *)once, (init_once_fn)fn, param, ctx); }
+extern "C" WINAPI void tt_sync_init_cs(void *cs) { tt_InitializeCriticalSection((CRITICAL_SECTION *)cs); }
+extern "C" WINAPI BOOL tt_sync_init_cs_ex(void *cs, DWORD spin, DWORD flags) { return tt_InitializeCriticalSectionEx((CRITICAL_SECTION *)cs, spin, flags); }
+extern "C" WINAPI void tt_sync_delete_cs(void *cs) { tt_DeleteCriticalSection((CRITICAL_SECTION *)cs); }
+extern "C" WINAPI void tt_sync_enter_cs(void *cs) { tt_EnterCriticalSection((CRITICAL_SECTION *)cs); }
+extern "C" WINAPI void tt_sync_leave_cs(void *cs) { tt_LeaveCriticalSection((CRITICAL_SECTION *)cs); }
+extern "C" WINAPI DWORD tt_sync_fls_alloc(void *cb) { return tt_FlsAlloc((fls_cb_t)cb); }
+extern "C" WINAPI BOOL tt_sync_fls_free(DWORD i) { return tt_FlsFree(i); }
+extern "C" WINAPI void *tt_sync_fls_get(DWORD i) { return tt_FlsGetValue(i); }
+extern "C" WINAPI BOOL tt_sync_fls_set(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
+extern "C" WINAPI HANDLE tt_sync_create_sem(void *sa, LONG init, LONG max, const WCHAR *name) { return tt_CreateSemaphoreW(sa, init, max, name); }
+extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { return tt_ReleaseSemaphore(h, n, prev); }
 
 TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockStep),
     TT_X(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),

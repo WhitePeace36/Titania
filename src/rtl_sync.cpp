@@ -26,13 +26,28 @@
 #define TT_AI inline __attribute__((always_inline))
 #define TT_NOSP __attribute__((no_stack_protector))
 
+extern "C" {
+WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx);
+WINAPI BOOL tt_sync_init_once_complete(void *once, DWORD flags, void *ctx);
+WINAPI BOOL tt_sync_init_once_execute(void *once, void *fn, void *param, void **ctx);
+WINAPI void tt_sync_init_cs(void *cs);
+WINAPI BOOL tt_sync_init_cs_ex(void *cs, DWORD spin, DWORD flags);
+WINAPI void tt_sync_delete_cs(void *cs);
+WINAPI void tt_sync_enter_cs(void *cs);
+WINAPI void tt_sync_leave_cs(void *cs);
+WINAPI DWORD tt_sync_fls_alloc(void *cb);
+WINAPI BOOL tt_sync_fls_free(DWORD i);
+WINAPI void *tt_sync_fls_get(DWORD i);
+WINAPI BOOL tt_sync_fls_set(DWORD i, void *v);
+WINAPI HANDLE tt_sync_create_sem(void *sa, LONG init, LONG max, const WCHAR *name);
+WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev);
+}
+
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_TIMEOUT = 0x102, ST_PENDING = 0x103, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
     ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NOT_OWNER = (NTSTATUS)0xC0000046;
 
-template <class F> F api(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
-#define K32(var, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, "kernel32", #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
@@ -42,75 +57,79 @@ inline DWORD my_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId
 
 /* ================================================================== run once */
 
-static WINAPI NTSTATUS tt_RtlRunOnceBeginInitialize(void *once, ULONG flags, void **ctx)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_run_once_begin_slow(void *once, ULONG flags, void **ctx)
 {
-    K32(begin, InitOnceBeginInitialize, BOOL (WINAPI *InitOnceBeginInitialize_t)(void *, DWORD, BOOL *, void **));
     KeepLastError keep;
-    if (flags & ~3u) return ST_INVALID_PARAMETER;
+    if (!once || (flags & ~3u)) return ST_INVALID_PARAMETER;
     BOOL pending = FALSE;
-    if (!begin(once, flags, &pending, ctx)) return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
+    if (!tt_sync_init_once_begin(once, flags, &pending, ctx))
+        return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
     return pending ? ST_PENDING : ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlRunOnceComplete(void *once, ULONG flags, void *ctx)
+static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceBeginInitialize(void *once, ULONG flags, void **ctx)
 {
-    K32(complete, InitOnceComplete, BOOL (WINAPI *InitOnceComplete_t)(void *, DWORD, void *));
+    if (__builtin_expect(!(flags & ~3u) && (flags & 3u) != 3u && once != nullptr, 1)) {
+        uintptr_t v = __atomic_load_n((uintptr_t *)once, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((v & 3) == 2, 1)) {
+            if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+            return ST_SUCCESS;
+        }
+    }
+    return rtl_run_once_begin_slow(once, flags, ctx);
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceComplete(void *once, ULONG flags, void *ctx)
+{
     KeepLastError keep;
     if (flags & ~6u) return ST_INVALID_PARAMETER;
-    if (complete(once, flags, ctx)) return ST_SUCCESS;
+    if (tt_sync_init_once_complete(once, flags, ctx)) return ST_SUCCESS;
     return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
 }
-static WINAPI NTSTATUS tt_RtlRunOnceExecuteOnce(void *once, void *fn, void *param, void **ctx)
+static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceExecuteOnce(void *once, void *fn, void *param, void **ctx)
 {
-    K32(exec, InitOnceExecuteOnce, BOOL (WINAPI *InitOnceExecuteOnce_t)(void *, void *, void *, void **));
     KeepLastError keep;
-    return exec(once, fn, param, ctx) ? ST_SUCCESS : ST_UNSUCCESSFUL;
+    return tt_sync_init_once_execute(once, fn, param, ctx) ? ST_SUCCESS : ST_UNSUCCESSFUL;
 }
 
 /* ================================================================== critical sections */
 
-static WINAPI NTSTATUS tt_RtlInitializeCriticalSectionEx(void *cs, ULONG spin, ULONG flags)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeCriticalSectionEx(void *cs, ULONG spin, ULONG flags)
 {
-    K32(icsx, InitializeCriticalSectionEx, BOOL (WINAPI *InitializeCriticalSectionEx_t)(void *, DWORD, DWORD));
     KeepLastError keep;
-    return icsx(cs, spin, flags) ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    return tt_sync_init_cs_ex(cs, spin, flags) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
-static WINAPI NTSTATUS tt_RtlInitializeCriticalSectionAndSpinCount(void *cs, ULONG spin) { return tt_RtlInitializeCriticalSectionEx(cs, spin, 0); }
-static WINAPI void tt_ReinitializeCriticalSection(void *cs) { K32(ics, InitializeCriticalSection, void (WINAPI *InitializeCriticalSection_t)(void *)); ics(cs); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeCriticalSectionAndSpinCount(void *cs, ULONG spin) { return tt_RtlInitializeCriticalSectionEx(cs, spin, 0); }
+static WINAPI TT_NOSP void tt_ReinitializeCriticalSection(void *cs) { tt_sync_init_cs(cs); }
 
 /* ================================================================== fiber local storage */
 
-static WINAPI NTSTATUS tt_RtlFlsAlloc(void *callback, ULONG *index)
+static WINAPI TT_NOSP NTSTATUS tt_RtlFlsAlloc(void *callback, ULONG *index)
 {
-    K32(fa, FlsAlloc, DWORD (WINAPI *FlsAlloc_t)(void *));
     KeepLastError keep;
     if (!index) return ST_INVALID_PARAMETER;
-    DWORD i = fa(callback);
+    DWORD i = tt_sync_fls_alloc(callback);
     if (i == 0xFFFFFFFF) return ST_NO_MEMORY;
     *index = i;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlFlsFree(ULONG index)
+static WINAPI TT_NOSP NTSTATUS tt_RtlFlsFree(ULONG index)
 {
-    K32(ff, FlsFree, BOOL (WINAPI *FlsFree_t)(DWORD));
     KeepLastError keep;
-    return ff(index) ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    return tt_sync_fls_free(index) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
-static WINAPI NTSTATUS tt_RtlFlsGetValue(ULONG index, void **value)
+static WINAPI TT_NOSP NTSTATUS tt_RtlFlsGetValue(ULONG index, void **value)
 {
-    K32(fg, FlsGetValue, void *(WINAPI *FlsGetValue_t)(DWORD));
     KeepLastError keep;
     if (!value) return ST_INVALID_PARAMETER;
     tt_set_last_error(0);
-    void *v = fg(index);
+    void *v = tt_sync_fls_get(index);
     if (!v && tt_get_last_error()) return ST_INVALID_PARAMETER;
     *value = v;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlFlsSetValue(ULONG index, void *value)
+static WINAPI TT_NOSP NTSTATUS tt_RtlFlsSetValue(ULONG index, void *value)
 {
-    K32(fs, FlsSetValue, BOOL (WINAPI *FlsSetValue_t)(DWORD, void *));
     KeepLastError keep;
-    return fs(index, value) ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    return tt_sync_fls_set(index, value) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
 
 /* ================================================================== RTL_RWLOCK */
@@ -128,19 +147,18 @@ struct RWLOCK {
     DWORD dwTimeoutBoost;
     void *DebugInfo;
 };
-void cs_enter(CRITICAL_SECTION *cs) { K32(e, EnterCriticalSection, void (WINAPI *EnterCriticalSection_t)(CRITICAL_SECTION *)); e(cs); }
-void cs_leave(CRITICAL_SECTION *cs) { K32(l, LeaveCriticalSection, void (WINAPI *LeaveCriticalSection_t)(CRITICAL_SECTION *)); l(cs); }
+TT_AI void cs_enter(CRITICAL_SECTION *cs) { tt_sync_enter_cs(cs); }
+TT_AI void cs_leave(CRITICAL_SECTION *cs) { tt_sync_leave_cs(cs); }
+TT_COLD_FN static uintptr_t cold_wait_sem(uintptr_t h, uintptr_t) { tt_wait_single((HANDLE)h, INFINITE, false); return 0; }
 }
 
-static WINAPI void tt_RtlInitializeResource(RWLOCK *r)
+static WINAPI TT_NOSP void tt_RtlInitializeResource(RWLOCK *r)
 {
     if (!r) return;
-    K32(ics, InitializeCriticalSection, void (WINAPI *InitializeCriticalSection_t)(CRITICAL_SECTION *));
-    K32(csem, CreateSemaphoreW, HANDLE (WINAPI *CreateSemaphoreW_t)(void *, LONG, LONG, const WCHAR *));
     KeepLastError keep;
-    ics(&r->rtlCS);
-    r->hSharedReleaseSemaphore = csem(NULL, 0, 0xFFFF, NULL);
-    r->hExclusiveReleaseSemaphore = csem(NULL, 0, 0xFFFF, NULL);
+    tt_sync_init_cs(&r->rtlCS);
+    r->hSharedReleaseSemaphore = tt_sync_create_sem(NULL, 0, 0xFFFF, NULL);
+    r->hExclusiveReleaseSemaphore = tt_sync_create_sem(NULL, 0, 0xFFFF, NULL);
     r->uSharedWaiters = r->uExclusiveWaiters = 0;
     r->iNumberActive = 0;
     r->hOwningThreadId = 0;
@@ -150,17 +168,16 @@ static WINAPI void tt_RtlInitializeResource(RWLOCK *r)
 static WINAPI void tt_RtlDeleteResource(RWLOCK *r)
 {
     if (!r) return;
-    K32(dcs, DeleteCriticalSection, void (WINAPI *DeleteCriticalSection_t)(CRITICAL_SECTION *));
     cs_enter(&r->rtlCS);
     if (r->hSharedReleaseSemaphore) tt_handle_close(r->hSharedReleaseSemaphore);
     if (r->hExclusiveReleaseSemaphore) tt_handle_close(r->hExclusiveReleaseSemaphore);
     r->hSharedReleaseSemaphore = r->hExclusiveReleaseSemaphore = NULL;
     r->iNumberActive = 0; r->hOwningThreadId = 0;
     cs_leave(&r->rtlCS);
-    dcs(&r->rtlCS);
+    tt_sync_delete_cs(&r->rtlCS);
 }
 /* wait: block until it is ours; FALSE without waiting when it is busy */
-static WINAPI BOOLEAN tt_RtlAcquireResourceExclusive(RWLOCK *r, BOOLEAN wait)
+static WINAPI TT_NOSP BOOLEAN tt_RtlAcquireResourceExclusive(RWLOCK *r, BOOLEAN wait)
 {
     if (!r) return FALSE;
     HANDLE me = (HANDLE)(ULONG_PTR)my_tid();
@@ -171,10 +188,10 @@ static WINAPI BOOLEAN tt_RtlAcquireResourceExclusive(RWLOCK *r, BOOLEAN wait)
         if (!wait) { cs_leave(&r->rtlCS); return FALSE; }
         r->uExclusiveWaiters++;
         cs_leave(&r->rtlCS);
-        tt_wait_single(r->hExclusiveReleaseSemaphore, INFINITE, false);
+        TT_COLD_CALL(cold_wait_sem, r->hExclusiveReleaseSemaphore, 0);
     }
 }
-static WINAPI BOOLEAN tt_RtlAcquireResourceShared(RWLOCK *r, BOOLEAN wait)
+static WINAPI TT_NOSP BOOLEAN tt_RtlAcquireResourceShared(RWLOCK *r, BOOLEAN wait)
 {
     if (!r) return FALSE;
     HANDLE me = (HANDLE)(ULONG_PTR)my_tid();
@@ -188,26 +205,25 @@ static WINAPI BOOLEAN tt_RtlAcquireResourceShared(RWLOCK *r, BOOLEAN wait)
         if (!wait) { cs_leave(&r->rtlCS); return FALSE; }
         r->uSharedWaiters++;
         cs_leave(&r->rtlCS);
-        tt_wait_single(r->hSharedReleaseSemaphore, INFINITE, false);
+        TT_COLD_CALL(cold_wait_sem, r->hSharedReleaseSemaphore, 0);
     }
 }
-static WINAPI void tt_RtlReleaseResource(RWLOCK *r)
+static WINAPI TT_NOSP void tt_RtlReleaseResource(RWLOCK *r)
 {
     if (!r) return;
-    K32(rs, ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
     KeepLastError keep;
     cs_enter(&r->rtlCS);
     if (r->iNumberActive > 0) r->iNumberActive--;
     else if (r->iNumberActive < 0) { if (++r->iNumberActive == 0) r->hOwningThreadId = 0; }
     if (r->iNumberActive == 0) {   /* a writer first, else all readers */
-        if (r->uExclusiveWaiters) { r->uExclusiveWaiters--; rs(r->hExclusiveReleaseSemaphore, 1, NULL); }
-        else if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; rs(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
+        if (r->uExclusiveWaiters) { r->uExclusiveWaiters--; tt_sync_release_sem(r->hExclusiveReleaseSemaphore, 1, NULL); }
+        else if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; tt_sync_release_sem(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
     }
     cs_leave(&r->rtlCS);
 }
 /* the only shared holder becomes the exclusive owner; with other holders it gives its share up and
  * waits for exclusive ownership like any writer */
-static WINAPI void tt_RtlConvertSharedToExclusive(RWLOCK *r)
+static WINAPI TT_NOSP void tt_RtlConvertSharedToExclusive(RWLOCK *r)
 {
     if (!r) return;
     cs_enter(&r->rtlCS);
@@ -216,15 +232,14 @@ static WINAPI void tt_RtlConvertSharedToExclusive(RWLOCK *r)
     cs_leave(&r->rtlCS);
     tt_RtlAcquireResourceExclusive(r, TRUE);
 }
-static WINAPI void tt_RtlConvertExclusiveToShared(RWLOCK *r)
+static WINAPI TT_NOSP void tt_RtlConvertExclusiveToShared(RWLOCK *r)
 {
     if (!r) return;
-    K32(rs, ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
     KeepLastError keep;
     cs_enter(&r->rtlCS);
     if (r->iNumberActive == -1) {
         r->iNumberActive = 1; r->hOwningThreadId = 0;
-        if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; rs(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
+        if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; tt_sync_release_sem(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
     }
     cs_leave(&r->rtlCS);
 }
@@ -324,9 +339,49 @@ static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlD
 /* ================================================================== clocks */
 
 static WINAPI __attribute__((noinline, cold)) ULONGLONG ms_unbiased_100ns_rtl(void) { return tt_unbiased_100ns(); }
-static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { K32(qpc, QueryPerformanceCounter, BOOL (WINAPI *QueryPerformanceCounter_t)(LONGLONG *)); return (BOOLEAN)qpc(c); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_realtime_100ns_rtl(void) { return realtime_100ns(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_rtl_slow(void) { return tt_boottime_100ns(); }
+static __thread uint64_t rtl_qpc_thread_floor;
+static TT_AI uint64_t rtl_qpc_fast_100ns(void)
+{
+    uint64_t v = 0;
+#ifdef __x86_64__
+    if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s1 = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(s1 & 1, 0)) { __builtin_ia32_pause(); continue; }
+            uint32_t lo, hi;
+            __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+            uint64_t tsc = ((uint64_t)hi << 32) | lo;
+            uint64_t tsc0 = __atomic_load_n(&tt_qpc_tsc_state.tsc0, __ATOMIC_RELAXED);
+            uint64_t boot0_ns = __atomic_load_n(&tt_qpc_tsc_state.boot0_ns, __ATOMIC_RELAXED);
+            uint64_t mul_ns = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
+            uint64_t max_dtsc = __atomic_load_n(&tt_qpc_tsc_state.max_dtsc, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
+                uint64_t dtsc = tsc - tsc0;
+                if (__builtin_expect(dtsc <= max_dtsc, 1)) {
+                    v = (boot0_ns + (uint64_t)(((__uint128_t)dtsc * mul_ns) >> 32)) / 100;
+                    goto clamp;
+                }
+                break;
+            }
+        }
+    }
+#endif
+    v = ms_qpc_100ns_rtl_slow();
+#ifdef __x86_64__
+clamp:
+#endif
+    uint64_t prev = rtl_qpc_thread_floor;
+    if (__builtin_expect(v < prev, 0)) v = prev;
+    else rtl_qpc_thread_floor = v;
+    return v;
+}
+static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) return FALSE; *c = (LONGLONG)rtl_qpc_fast_100ns(); return TRUE; }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceFrequency(LONGLONG *f) { if (f) *f = 10000000; return TRUE; }
-static WINAPI LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)realtime_100ns(); }
+static WINAPI TT_NOSP LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)ms_realtime_100ns_rtl(); }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) return FALSE;
