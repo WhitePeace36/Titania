@@ -1414,6 +1414,31 @@ static void test_apphelp(void *bad)
             union { ULONGLONG ullAttr; DWORD dwAttr; LPWSTR lpAttr; } u;
         } ATTRINFO_T;
 
+        typedef struct {
+            DWORD   dwFlags;
+            DWORD   dwMajor;
+            DWORD   dwMinor;
+            LPWSTR  pszDescription;
+            GUID    guidDB;
+            DWORD   dwRuntimePlatform;
+            DWORD   dwOSPlatform;
+            ULONGLONG qwTimeStamp;
+        } DB_INFORMATION_T;
+        typedef struct {
+            DWORD  dwFlags;
+            DWORD  dwSeverity;
+            DWORD  dwHTMLHelpID;
+            LPWSTR szAppName;
+            TAGREF_ trExe;
+            LPWSTR szURL;
+            LPWSTR szLink;
+            LPWSTR szAppTitle;
+            LPWSTR szContact;
+            LPWSTR szDetails;
+            DWORD  dwData;
+            BOOL   bSPEntry;
+        } APPHELP_DATA_T;
+
         PDB_ (WINAPI *pCreateDb)(LPCWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbCreateDatabase");
         PDB_ (WINAPI *pOpenDb)(LPCWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbOpenDatabase");
         void (WINAPI *pCloseDb)(PDB_) = (void *)GetProcAddress(happ, "SdbCloseDatabase");
@@ -1430,6 +1455,7 @@ static void test_apphelp(void *bad)
         BOOL (WINAPI *pWrDword)(PDB_, TAG_, DWORD) = (void *)GetProcAddress(happ, "SdbWriteDWORDTag");
         BOOL (WINAPI *pWrQword)(PDB_, TAG_, ULONGLONG) = (void *)GetProcAddress(happ, "SdbWriteQWORDTag");
         BOOL (WINAPI *pWrStr)(PDB_, TAG_, LPCWSTR) = (void *)GetProcAddress(happ, "SdbWriteStringTag");
+        BOOL (WINAPI *pWrStrDirect)(PDB_, TAG_, LPCWSTR) = (void *)GetProcAddress(happ, "SdbWriteStringTagDirect");
         BOOL (WINAPI *pWrBin)(PDB_, TAG_, const BYTE *, DWORD) = (void *)GetProcAddress(happ, "SdbWriteBinaryTag");
         TAGID_ (WINAPI *pFirstChild)(PDB_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetFirstChild");
         TAGID_ (WINAPI *pNextChild)(PDB_, TAGID_, TAGID_) = (void *)GetProcAddress(happ, "SdbGetNextChild");
@@ -1465,15 +1491,26 @@ static void test_apphelp(void *bad)
         BOOL (WINAPI *pFmtAttr)(const ATTRINFO_T *, LPWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbFormatAttribute");
         DWORD (WINAPI *pMaxShim)(void) = (void *)GetProcAddress(happ, "SE_GetMaxShimCount");
         DWORD (WINAPI *pShimCnt)(void) = (void *)GetProcAddress(happ, "SE_GetShimCount");
+        BOOL (WINAPI *pGetDbInfo)(PDB_, DB_INFORMATION_T *) = (void *)GetProcAddress(happ, "SdbGetDatabaseInformation");
+        BOOL (WINAPI *pGetDbInfoByName)(LPCWSTR, DB_INFORMATION_T *) = (void *)GetProcAddress(happ, "SdbGetDatabaseInformationByName");
+        void (WINAPI *pFreeDbInfo)(DB_INFORMATION_T *) = (void *)GetProcAddress(happ, "SdbFreeDatabaseInformation");
+        BOOL (WINAPI *pReadApphelp)(HSDB_, TAGREF_, APPHELP_DATA_T *) = (void *)GetProcAddress(happ, "SdbReadApphelpData");
+        BOOL (WINAPI *pReadApphelpDetails)(PDB_, APPHELP_DATA_T *) = (void *)GetProcAddress(happ, "SdbReadApphelpDetailsData");
+        BOOL (WINAPI *pStrRep)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbStringReplace");
+        BOOL (WINAPI *pStrRepArr)(LPCWSTR, const LPCWSTR *, const LPCWSTR *, DWORD, LPWSTR, DWORD) = (void *)GetProcAddress(happ, "SdbStringReplaceArray");
 
         CHECK(pCreateDb && pOpenDb && pCloseDb && pCloseWrite && pDeclIdx && pStartIdx && pStopIdx &&
               pCommitIdx && pBeginList && pEndList && pWrNull && pWrByte && pWrWord && pWrDword &&
-              pWrQword && pWrStr && pWrBin && pFirstChild && pNextChild && pFindFirst && pFindNext &&
+              pWrQword && pWrStr && pWrStrDirect && pWrBin && pFirstChild && pNextChild && pFindFirst && pFindNext &&
               pFindNamed && pGetTag && pGetSize && pRdByte && pRdWord && pRdDword && pRdQword &&
               pRdStr && pGetStrPtr && pRdBin && pGetBinPtr && pFindStrIdx && pFindNextStrIdx &&
               pMakeKey && pTagToStr && pGuidToStr && pGuidFromStr && pIsNullGuid && pTagRefToId &&
               pTagIdToRef && pIsMain && pQueryData && pPack && pUnpack && pPackSz && pGetAttrs &&
-              pFreeAttrs && pFmtAttr && pMaxShim && pShimCnt);
+              pFreeAttrs && pFmtAttr && pMaxShim && pShimCnt && pGetDbInfo && pGetDbInfoByName &&
+              pFreeDbInfo && pReadApphelp && pReadApphelpDetails && pStrRep && pStrRepArr);
+
+        CHECK(sizeof(APPHELP_DATA_T) == (sizeof(void *) == 8 ? 80 : 48));
+        CHECK(offsetof(APPHELP_DATA_T, trExe) == (sizeof(void *) == 8 ? 24 : 16));
 
         if (pCreateDb && pCloseWrite && pOpenDb && pCloseDb && pDeclIdx && pStartIdx && pBeginList && pEndList) {
             WCHAR tmp_dir[MAX_PATH], sdb_file[MAX_PATH];
@@ -1488,6 +1525,14 @@ static void test_apphelp(void *bad)
 
                 TAGID_ ti_db = pBeginList(wdb, 0x7001 /* TAG_DATABASE */);
                 CHECK(ti_db != 0);
+                /* M2: Late SdbDeclareIndex after writing tags/lists must fail */
+                INDEXID_ ix_late = 0;
+                CHECK(pDeclIdx(wdb, 0x7007, 0x6001, 4, FALSE, &ix_late) == FALSE);
+                /* H3: SdbWriteStringTagDirect rejects TAG_TYPE_STRINGREF (0x6001) */
+                CHECK(pWrStrDirect(wdb, 0x6001, L"MustReject") == FALSE);
+                /* L1: SdbWriteBinaryTag rejects oversized length before probing memory */
+                CHECK(pWrBin(wdb, 0x9001, (const BYTE *)bad, 0x10000000u) == FALSE);
+
                 CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"TitaniaTestDB"));
                 CHECK(pWrBin(wdb, 0x9007 /* TAG_DATABASE_ID */, (const BYTE *)&WINDOWS_APP_ID_, sizeof(GUID)));
                 CHECK(pWrQword(wdb, 0x5001 /* TAG_TIME */, 0x01D9000012345678ULL));
@@ -1498,14 +1543,25 @@ static void test_apphelp(void *bad)
                 CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"game_demo.exe"));
                 CHECK(pWrNull(wdb, 0x1002 /* TAG_GENERAL */));
                 CHECK(pWrByte(wdb, 0x2001, 0x5Au));
+                /* M1 + H3: 3-byte TAG_TYPE_BYTE makes the next tag lie at an odd byte offset! */
+                CHECK(pWrStrDirect(wdb, 0x8801 /* TAG_TYPE_STRING */, L"OddAlignedDirect431") == TRUE);
                 CHECK(pWrWord(wdb, 0x3001 /* TAG_MATCH_MODE */, 0x1234u));
                 CHECK(pWrDword(wdb, 0x4001 /* TAG_SIZE */, 0xCAFEBABEu));
+                CHECK(pWrDword(wdb, 0x4011 /* TAG_HTMLHELPID */, 43101u));
+                CHECK(pWrDword(wdb, 0x4010 /* TAG_PROBLEMSEVERITY */, 2u));
                 TAGID_ ti_data = pBeginList(wdb, 0x700F /* TAG_DATA */);
                 CHECK(pWrStr(wdb, 0x6001 /* TAG_NAME */, L"CompatParam"));
                 CHECK(pWrDword(wdb, 0x4021 /* TAG_DATA_VALUETYPE */, 4 /* REG_DWORD */));
                 CHECK(pWrDword(wdb, 0x4022 /* TAG_DATA_DWORD */, 0x1337u));
                 CHECK(pEndList(wdb, ti_data));
                 CHECK(pEndList(wdb, ti_exe1));
+
+                /* APPHELP entry for SdbReadApphelpDetailsData (C1) */
+                TAGID_ ti_ah = pBeginList(wdb, 0x700D /* TAG_APPHELP */);
+                CHECK(ti_ah != 0);
+                CHECK(pWrDword(wdb, 0x4011 /* TAG_HTMLHELPID */, 43101u));
+                CHECK(pWrDword(wdb, 0x4010 /* TAG_PROBLEMSEVERITY */, 3u));
+                CHECK(pEndList(wdb, ti_ah));
 
                 /* EXE #2 (same name for FindNextStringIndexedTag!) */
                 TAGID_ ti_exe2 = pBeginList(wdb, 0x7007 /* TAG_EXE */);
@@ -1542,9 +1598,45 @@ static void test_apphelp(void *bad)
                 TAGID_ rexe = pFindNamed(rdb, rdb_root, 0x7007, 0x6001, L"GAME_DEMO.EXE");
                 CHECK(rexe != 0);
                 CHECK(pRdByte(rdb, pFindFirst(rdb, rexe, 0x2001), 0) == 0x5Au);
+                /* M1 + H3: Read back odd-offset direct string tag cleanly */
+                TAGID_ rdirect = pFindFirst(rdb, rexe, 0x8801);
+                WCHAR dbuf[64] = { 0 };
+                CHECK(rdirect != 0 && pRdStr(rdb, rdirect, dbuf, 64) && wcscmp(dbuf, L"OddAlignedDirect431") == 0);
+                CHECK(pGetStrPtr(rdb, rdirect) != NULL);
                 CHECK(pRdWord(rdb, pFindFirst(rdb, rexe, 0x3001), 0) == 0x1234u);
                 CHECK(pRdDword(rdb, pFindFirst(rdb, rexe, 0x4001), 0) == 0xCAFEBABEu);
                 CHECK(pFindNext(rdb, rdb_root, rexe) != 0);
+
+                /* H2: SdbGetDatabaseInformation / ByName / FreeDatabaseInformation with stack-allocated struct */
+                {
+                    DB_INFORMATION_T dbi;
+                    memset(&dbi, 0xCC, sizeof(dbi));
+                    CHECK(pGetDbInfo(rdb, &dbi) == TRUE);
+                    CHECK(dbi.dwMajor == 2 && dbi.dwMinor == 1);
+                    CHECK(memcmp(&dbi.guidDB, &WINDOWS_APP_ID_, sizeof(GUID)) == 0);
+                    CHECK(dbi.pszDescription != NULL && wcscmp(dbi.pszDescription, L"TitaniaTestDB") == 0);
+                    pFreeDbInfo(&dbi);
+                    CHECK(dbi.pszDescription == NULL);
+
+                    memset(&dbi, 0xDD, sizeof(dbi));
+                    CHECK(pGetDbInfoByName(sdb_file, &dbi) == TRUE);
+                    CHECK(dbi.dwMajor == 2 && dbi.dwMinor == 1 && dbi.pszDescription != NULL &&
+                          wcscmp(dbi.pszDescription, L"TitaniaTestDB") == 0);
+                    pFreeDbInfo(&dbi);
+                    CHECK(dbi.pszDescription == NULL);
+                }
+
+                /* C1: SdbReadApphelpDetailsData exact struct size without tail overflow */
+                {
+                    struct { APPHELP_DATA_T d; BYTE canary[32]; } ahw;
+                    memset(&ahw, 0xA5, sizeof(ahw));
+                    memset(&ahw.d, 0, sizeof(ahw.d));
+                    ahw.d.dwHTMLHelpID = 43101u;
+                    CHECK(pReadApphelpDetails(rdb, &ahw.d) == TRUE && ahw.d.dwSeverity == 3u);
+                    int canary_ok = 1;
+                    for (int ci = 0; ci < 32; ci++) if (ahw.canary[ci] != 0xA5) canary_ok = 0;
+                    CHECK(canary_ok);
+                }
 
                 /* Indexed lookup */
                 CHECK(pMakeKey(L"game_demo.exe") == pMakeKey(L"GAME_DEM"));
@@ -1558,7 +1650,7 @@ static void test_apphelp(void *bad)
                 pCloseDb(rdb);
             }
 
-            /* SdbInitDatabase + SdbGetMatchingExe + TagRef + SdbQueryData + Pack/Unpack */
+            /* SdbInitDatabase + SdbGetMatchingExe + TagRef + SdbQueryData + Pack/Unpack + SdbReadApphelpData (C1) */
             HSDB_ hcustom = pSdbInit(0x00000002u /* HID_DATABASE_FULLPATH */, sdb_file);
             CHECK(hcustom != NULL);
             if (hcustom) {
@@ -1569,6 +1661,17 @@ static void test_apphelp(void *bad)
                 PDB_ mpdb = NULL; TAGID_ mti = 0; TAGREF_ mtr = 0;
                 CHECK(pTagRefToId(hcustom, qr.atrExes[0], &mpdb, &mti) && mpdb != NULL && mti != 0);
                 CHECK(pTagIdToRef(hcustom, mpdb, mti, &mtr) && mtr == qr.atrExes[0]);
+
+                /* C1: SdbReadApphelpData populates dwHTMLHelpID, dwSeverity, trExe without overflowing 80B/48B struct */
+                {
+                    struct { APPHELP_DATA_T d; BYTE canary[32]; } ahw;
+                    memset(&ahw, 0x5A, sizeof(ahw));
+                    CHECK(pReadApphelp(hcustom, qr.atrExes[0], &ahw.d) == TRUE);
+                    CHECK(ahw.d.trExe == qr.atrExes[0] && ahw.d.dwHTMLHelpID == 43101u && ahw.d.dwSeverity == 2u);
+                    int canary_ok = 1;
+                    for (int ci = 0; ci < 32; ci++) if (ahw.canary[ci] != 0x5A) canary_ok = 0;
+                    CHECK(canary_ok);
+                }
 
                 DWORD dtype = 0, dval = 0, dsz = sizeof(dval);
                 CHECK(pQueryData(hcustom, qr.atrExes[0], L"CompatParam", &dtype, &dval, &dsz) == 0 &&
@@ -1581,6 +1684,57 @@ static void test_apphelp(void *bad)
                 CHECK(pUnpack(hcustom, L"game_demo.exe", packed, &qr2) && qr2.dwExeCount == 2 && qr2.atrExes[0] == qr.atrExes[0]);
                 HeapFree(GetProcessHeap(), 0, packed);
                 pSdbRelease(hcustom);
+            }
+
+            /* H1: SdbStringReplace / SdbStringReplaceArray bounded growth & exponential-expansion rejection */
+            {
+                WCHAR rep_out[64] = { 0 };
+                CHECK(pStrRep(L"foo bar foo", L"foo", L"quux", rep_out, 64) == TRUE &&
+                      wcscmp(rep_out, L"quux bar quux") == 0);
+                CHECK(pStrRep(L"foo bar foo", L"foo", L"quux", rep_out, 5) == FALSE);
+
+                LPCWSTR olds[30], news[30];
+                for (int ri = 0; ri < 30; ri++) { olds[ri] = L"a"; news[ri] = L"aa"; }
+                CHECK(pStrRepArr(L"a", olds, news, 30, rep_out, 64) == FALSE);
+                CHECK(pStrRepArr(L"a", olds, news, 257, rep_out, 64) == FALSE);
+            }
+
+            /* L4: SdbGetFileAttributes on malformed PE with SizeOfOptionalHeader < 68 / bogus Magic */
+            {
+                WCHAR bad_pe_path[MAX_PATH];
+                swprintf(bad_pe_path, MAX_PATH, L"%lstt_badpe_431_%lu.exe", tmp_dir, (unsigned long)GetCurrentProcessId());
+                BYTE bad_pe[160];
+                memset(bad_pe, 0, sizeof(bad_pe));
+                bad_pe[0] = 'M'; bad_pe[1] = 'Z';
+                DWORD lfanew = 0x40;
+                memcpy(bad_pe + 0x3C, &lfanew, 4);
+                memcpy(bad_pe + 0x40, "PE\0\0", 4);
+                WORD small_opt = 16;
+                memcpy(bad_pe + 0x40 + 20, &small_opt, 2);
+                WORD bad_magic = 0x9999;
+                memcpy(bad_pe + 0x40 + 24, &bad_magic, 2);
+                HANDLE hbp = CreateFileW(bad_pe_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hbp != INVALID_HANDLE_VALUE) {
+                    DWORD wr = 0;
+                    WriteFile(hbp, bad_pe, sizeof(bad_pe), &wr, NULL);
+                    CloseHandle(hbp);
+                    ATTRINFO_T *battrs = NULL; DWORD bcnt = 0;
+                    CHECK(pGetAttrs(bad_pe_path, &battrs, &bcnt) == TRUE && battrs != NULL && bcnt >= 1);
+                    if (battrs) {
+                        /* Must NOT have marked PE optional-header PE_CHECKSUM / LINKER_VERSION as AVAILABLE */
+                        int pe_opt_avail = 0;
+                        for (DWORD ai = 0; ai < bcnt; ai++) {
+                            if ((battrs[ai].tAttrID == 0x400B /* TAG_PE_CHECKSUM */ ||
+                                 battrs[ai].tAttrID == 0x401A /* TAG_LINKER_VERSION */) &&
+                                (battrs[ai].dwFlags & 1 /* ATTRIBUTE_AVAILABLE */)) {
+                                pe_opt_avail = 1;
+                            }
+                        }
+                        CHECK(!pe_opt_avail);
+                        CHECK(pFreeAttrs(battrs) == TRUE);
+                    }
+                    DeleteFileW(bad_pe_path);
+                }
             }
 
             /* SdbGetFileAttributes + Format + Free on our own exe */

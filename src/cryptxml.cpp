@@ -692,12 +692,13 @@ EVP_PKEY *make_rsa_pubkey(const BYTE *mod, size_t mod_len, const BYTE *exp, size
     BnGuard n, e;
     n.b = BN_bin2bn(mod, (int)mod_len, nullptr);
     e.b = BN_bin2bn(exp, (int)exp_len, nullptr);
-    if (!n.b || !e.b || BN_is_zero(n.b) || BN_is_zero(e.b) || BN_is_one(e.b)) return nullptr;
+    if (!n.b || !e.b || BN_is_zero(n.b) || BN_is_zero(e.b) || BN_is_one(e.b)) { ERR_clear_error(); return nullptr; }
     OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
-    if (!bld) return nullptr;
+    if (!bld) { ERR_clear_error(); return nullptr; }
     if (!OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n.b) ||
         !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e.b)) {
         OSSL_PARAM_BLD_free(bld);
+        ERR_clear_error();
         return nullptr;
     }
     return pkey_fromdata("RSA", bld);
@@ -713,14 +714,15 @@ EVP_PKEY *make_dsa_pubkey(const BYTE *p, size_t cp, const BYTE *q, size_t cq,
     bq.b = BN_bin2bn(q, (int)cq, nullptr);
     bg.b = BN_bin2bn(g, (int)cg, nullptr);
     by.b = BN_bin2bn(y, (int)cy, nullptr);
-    if (!bp.b || !bq.b || !bg.b || !by.b || BN_is_zero(bp.b) || BN_is_zero(bq.b)) return nullptr;
+    if (!bp.b || !bq.b || !bg.b || !by.b || BN_is_zero(bp.b) || BN_is_zero(bq.b)) { ERR_clear_error(); return nullptr; }
     OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
-    if (!bld) return nullptr;
+    if (!bld) { ERR_clear_error(); return nullptr; }
     if (!OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, bp.b) ||
         !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_Q, bq.b) ||
         !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, bg.b) ||
         !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, by.b)) {
         OSSL_PARAM_BLD_free(bld);
+        ERR_clear_error();
         return nullptr;
     }
     return pkey_fromdata("DSA", bld);
@@ -741,10 +743,11 @@ EVP_PKEY *make_ec_pubkey(const char *ossl_group, const BYTE *x, size_t cx, const
     memcpy(pt.data() + 1 + (coord_bytes - cx), x, cx);
     memcpy(pt.data() + 1 + coord_bytes + (coord_bytes - cy), y, cy);
     OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
-    if (!bld) return nullptr;
+    if (!bld) { ERR_clear_error(); return nullptr; }
     if (!OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, ossl_group, 0) ||
         !OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_PUB_KEY, pt.data(), pt.size())) {
         OSSL_PARAM_BLD_free(bld);
+        ERR_clear_error();
         return nullptr;
     }
     EVP_PKEY *pk = pkey_fromdata("EC", bld);
@@ -836,11 +839,15 @@ bool pkey_to_bcrypt_handle(EVP_PKEY *pk, void *&out_alg, void *&out_key)
         }
         if (!cm) return false;
         size_t pl = 0;
-        if (!EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY, nullptr, 0, &pl) || pl != 1 + 2 * cm->coord_bytes)
+        if (!EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY, nullptr, 0, &pl) || pl != 1 + 2 * cm->coord_bytes) {
+            ERR_clear_error();
             return false;
+        }
         std::vector<BYTE> pt(pl);
-        if (!EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY, pt.data(), pl, &pl) || pt[0] != 0x04)
+        if (!EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY, pt.data(), pl, &pl) || pt[0] != 0x04) {
+            ERR_clear_error();
             return false;
+        }
         std::vector<BYTE> blob(8 + 2 * cm->coord_bytes, 0);
         ULONG hdr[2] = { cm->bcrypt_pub_magic, (ULONG)cm->coord_bytes };
         memcpy(blob.data(), hdr, sizeof hdr);
@@ -1675,6 +1682,87 @@ bool has_dtd_node(xmlDocPtr doc)
 
 /* ---- Verify a single <Reference> digest ---- */
 
+HRESULT apply_reference_transforms(xmlDocPtr doc, xmlNodePtr target, xmlNodePtr sig_node,
+                                   const std::vector<TransformState> &transforms,
+                                   std::vector<BYTE> &out_octets, DWORD &out_err_status)
+{
+    xmlNodePtr exclude = nullptr;
+    bool octet_mode = false;
+    out_octets.clear();
+    out_err_status = STATUS_NO_ERROR;
+
+    for (const auto &tf : transforms) {
+        if (tf.uri == "http://www.w3.org/2000/09/xmldsig#enveloped-signature") {
+            if (octet_mode) {
+                out_err_status = STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+                return HR_CRYPT_XML_E_TRANSFORM;
+            }
+            exclude = sig_node;
+        } else if (tf.uri == "http://www.w3.org/2000/09/xmldsig#base64") {
+            std::vector<BYTE> dec;
+            if (octet_mode) {
+                if (!decode_base64(out_octets.empty() ? "" : (const char *)out_octets.data(), out_octets.size(), dec)) {
+                    out_err_status = STATUS_ERROR_DIGEST_INVALID;
+                    return HR_CRYPT_XML_E_INVALID_DIGEST;
+                }
+            } else {
+                xmlNodePtr n = target ? target : xmlDocGetRootElement(doc);
+                std::string txt;
+                collect_text_excluding(n, exclude, txt);
+                if (!decode_base64(txt, dec)) {
+                    out_err_status = STATUS_ERROR_DIGEST_INVALID;
+                    return HR_CRYPT_XML_E_INVALID_DIGEST;
+                }
+            }
+            out_octets = std::move(dec);
+            octet_mode = true;
+        } else {
+            C14nSpec next_spec;
+            if (!parse_c14n_uri(tf.uri, next_spec)) {
+                out_err_status = STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+                return HR_CRYPT_XML_E_TRANSFORM;
+            }
+            if (!octet_mode) {
+                if (!canonicalize_xml(doc, target, exclude, next_spec, tf.inc_ns, out_octets)) {
+                    out_err_status = STATUS_ERROR_DIGEST_INVALID;
+                    return HR_CRYPT_XML_E_HASH_FAILED;
+                }
+                octet_mode = true;
+            } else {
+                /* Octet-stream fed into a subsequent C14N transform: safely re-parse without DTDs and re-canonicalize */
+                if (out_octets.empty() || out_octets.size() > MAX_XML_BYTES_DEFAULT) {
+                    out_err_status = STATUS_ERROR_DIGEST_INVALID;
+                    return HR_CRYPT_XML_E_HASH_FAILED;
+                }
+                xmlDocPtr tmp = xmlReadMemory((const char *)out_octets.data(), (int)out_octets.size(), nullptr, nullptr,
+                                              XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+                if (!tmp || has_dtd_node(tmp)) {
+                    if (tmp) xmlFreeDoc(tmp);
+                    out_err_status = STATUS_ERROR_DIGEST_INVALID;
+                    return HR_CRYPT_XML_E_HASH_FAILED;
+                }
+                std::vector<BYTE> next_octets;
+                bool ok = canonicalize_xml(tmp, nullptr, nullptr, next_spec, tf.inc_ns, next_octets);
+                xmlFreeDoc(tmp);
+                if (!ok) {
+                    out_err_status = STATUS_ERROR_DIGEST_INVALID;
+                    return HR_CRYPT_XML_E_HASH_FAILED;
+                }
+                out_octets = std::move(next_octets);
+            }
+        }
+    }
+
+    if (!octet_mode) {
+        C14nSpec def_c14n{ XML_C14N_1_0, false };
+        if (!canonicalize_xml(doc, target, exclude, def_c14n, {}, out_octets)) {
+            out_err_status = STATUS_ERROR_DIGEST_INVALID;
+            return HR_CRYPT_XML_E_HASH_FAILED;
+        }
+    }
+    return HR_S_OK;
+}
+
 HRESULT verify_reference(xmlDocPtr doc, xmlNodePtr sig_node, RefState &rs)
 {
     rs.status.dwErrorStatus = STATUS_NO_ERROR;
@@ -1719,78 +1807,12 @@ HRESULT verify_reference(xmlDocPtr doc, xmlNodePtr sig_node, RefState &rs)
     }
 
     /* Evaluate transform chain strictly in pipeline order (node-set -> octet-stream transitions) */
-    xmlNodePtr exclude = nullptr;
-    bool octet_mode = false;
     std::vector<BYTE> octets;
-
-    for (const auto &tf : rs.transforms) {
-        if (tf.uri == "http://www.w3.org/2000/09/xmldsig#enveloped-signature") {
-            if (octet_mode) {
-                rs.status.dwErrorStatus = STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
-                return HR_CRYPT_XML_E_TRANSFORM;
-            }
-            exclude = sig_node;
-        } else if (tf.uri == "http://www.w3.org/2000/09/xmldsig#base64") {
-            std::vector<BYTE> dec;
-            if (octet_mode) {
-                if (!decode_base64(octets.empty() ? "" : (const char *)octets.data(), octets.size(), dec)) {
-                    rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-                    return HR_CRYPT_XML_E_INVALID_DIGEST;
-                }
-            } else {
-                xmlNodePtr n = target ? target : xmlDocGetRootElement(doc);
-                std::string txt;
-                collect_text_excluding(n, exclude, txt);
-                if (!decode_base64(txt, dec)) {
-                    rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-                    return HR_CRYPT_XML_E_INVALID_DIGEST;
-                }
-            }
-            octets = std::move(dec);
-            octet_mode = true;
-        } else {
-            C14nSpec next_spec;
-            if (!parse_c14n_uri(tf.uri, next_spec)) {
-                rs.status.dwErrorStatus = STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
-                return HR_CRYPT_XML_E_TRANSFORM;
-            }
-            if (!octet_mode) {
-                if (!canonicalize_xml(doc, target, exclude, next_spec, tf.inc_ns, octets)) {
-                    rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-                    return HR_CRYPT_XML_E_HASH_FAILED;
-                }
-                octet_mode = true;
-            } else {
-                /* Octet-stream fed into a subsequent C14N transform: safely re-parse without DTDs and re-canonicalize */
-                if (octets.empty() || octets.size() > MAX_XML_BYTES_DEFAULT) {
-                    rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-                    return HR_CRYPT_XML_E_HASH_FAILED;
-                }
-                xmlDocPtr tmp = xmlReadMemory((const char *)octets.data(), (int)octets.size(), nullptr, nullptr,
-                                              XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
-                if (!tmp || has_dtd_node(tmp)) {
-                    if (tmp) xmlFreeDoc(tmp);
-                    rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-                    return HR_CRYPT_XML_E_HASH_FAILED;
-                }
-                std::vector<BYTE> next_octets;
-                bool ok = canonicalize_xml(tmp, nullptr, nullptr, next_spec, tf.inc_ns, next_octets);
-                xmlFreeDoc(tmp);
-                if (!ok) {
-                    rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-                    return HR_CRYPT_XML_E_HASH_FAILED;
-                }
-                octets = std::move(next_octets);
-            }
-        }
-    }
-
-    if (!octet_mode) {
-        C14nSpec def_c14n{ XML_C14N_1_0, false };
-        if (!canonicalize_xml(doc, target, exclude, def_c14n, {}, octets)) {
-            rs.status.dwErrorStatus = STATUS_ERROR_DIGEST_INVALID;
-            return HR_CRYPT_XML_E_HASH_FAILED;
-        }
+    DWORD tf_err = STATUS_NO_ERROR;
+    HRESULT tf_hr = apply_reference_transforms(doc, target, sig_node, rs.transforms, octets, tf_err);
+    if (tf_hr < 0) {
+        rs.status.dwErrorStatus = tf_err;
+        return tf_hr;
     }
 
     std::vector<BYTE> digest;
@@ -2369,6 +2391,7 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
                   c14n_signed_info.data(), c14n_signed_info.size(), mac, &mac_len) ||
             ss.sig_value.size() != mac_len ||
             CRYPTO_memcmp(mac, ss.sig_value.data(), mac_len) != 0) {
+            ERR_clear_error();
             explicit_bzero(mac, sizeof(mac));
             ss.status.dwErrorStatus = STATUS_ERROR_SIGNATURE_INVALID;
             ss.status.dwInfoStatus  = base_info;
@@ -2576,7 +2599,8 @@ static WINAPI HRESULT tt_CryptXmlImportPublicKey(DWORD dwFlags, const CRYPT_XML_
     EVP_PKEY *pk = nullptr;
     if (kv.dwType == KEY_VALUE_TYPE_RSA) {
         const auto &r = kv.RSAKeyValue;
-        if (!r.Modulus.pbData || !r.Modulus.cbData || !r.Exponent.pbData || !r.Exponent.cbData ||
+        if (!r.Modulus.pbData || !r.Modulus.cbData || r.Modulus.cbData > 2048 ||
+            !r.Exponent.pbData || !r.Exponent.cbData || r.Exponent.cbData > 256 ||
             !tt_probe_read_range(r.Modulus.pbData, r.Modulus.cbData, &pst) ||
             !tt_probe_read_range(r.Exponent.pbData, r.Exponent.cbData, &pst)) {
             return HR_CRYPT_XML_E_INVALID_KEYVALUE;
@@ -2600,7 +2624,8 @@ static WINAPI HRESULT tt_CryptXmlImportPublicKey(DWORD dwFlags, const CRYPT_XML_
         const auto &ec = kv.ECDSAKeyValue;
         std::string uri;
         if (!ec.wszNamedCurve || !read_wstr_u8(ec.wszNamedCurve, uri) ||
-            !ec.X.pbData || !ec.X.cbData || !ec.Y.pbData || !ec.Y.cbData ||
+            !ec.X.pbData || !ec.X.cbData || ec.X.cbData > 128 ||
+            !ec.Y.pbData || !ec.Y.cbData || ec.Y.cbData > 128 ||
             !tt_probe_read_range(ec.X.pbData, ec.X.cbData, &pst) ||
             !tt_probe_read_range(ec.Y.pbData, ec.Y.cbData, &pst)) {
             return HR_CRYPT_XML_E_INVALID_KEYVALUE;
@@ -2888,6 +2913,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
 
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx || EVP_DigestInit_ex(ctx, md, nullptr) != 1) {
+        ERR_clear_error();
         EVP_MD_CTX_free(ctx);
         return HR_CRYPT_XML_E_HASH_FAILED;
     }
@@ -2907,6 +2933,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
                 break;
             }
             if (EVP_DigestUpdate(ctx, buf.data(), got) != 1) {
+                ERR_clear_error();
                 read_hr = HR_CRYPT_XML_E_HASH_FAILED;
                 break;
             }
@@ -2924,7 +2951,10 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     unsigned int dlen = 0;
     bool ok = EVP_DigestFinal_ex(ctx, digest, &dlen) == 1;
     EVP_MD_CTX_free(ctx);
-    if (!ok) return HR_CRYPT_XML_E_HASH_FAILED;
+    if (!ok) {
+        ERR_clear_error();
+        return HR_CRYPT_XML_E_HASH_FAILED;
+    }
 
     tt::ScopedLock dlk(e.doc->mtx);
     RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
@@ -3060,16 +3090,20 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
                                            XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
             if (tdoc) {
                 std::vector<xmlNodePtr> matches;
-                find_id_nodes(xmlDocGetRootElement(tdoc), rp->uri.substr(1), matches);
+                xmlNodePtr troot = xmlDocGetRootElement(tdoc);
+                find_id_nodes(troot, rp->uri.substr(1), matches);
                 if (matches.size() == 1) {
                     std::vector<BYTE> octets;
-                    C14nSpec def{ XML_C14N_1_0, false };
-                    if (canonicalize_xml(tdoc, matches[0], nullptr, def, {}, octets)) {
-                        const EVP_MD *md = parse_digest_uri(rp->digest_uri);
-                        if (md && compute_digest(md, octets.empty() ? nullptr : octets.data(), octets.size(), rp->digest_value)) {
-                            rp->pub.DigestValue.cbData = (ULONG)rp->digest_value.size();
-                            rp->pub.DigestValue.pbData = e.doc->arena.dup_bytes(rp->digest_value.data(), rp->digest_value.size());
-                        }
+                    DWORD tf_err = STATUS_NO_ERROR;
+                    HRESULT tf_hr = apply_reference_transforms(tdoc, matches[0], troot, rp->transforms, octets, tf_err);
+                    if (tf_hr < 0) {
+                        xmlFreeDoc(tdoc);
+                        return tf_hr;
+                    }
+                    const EVP_MD *md = parse_digest_uri(rp->digest_uri);
+                    if (md && compute_digest(md, octets.empty() ? nullptr : octets.data(), octets.size(), rp->digest_value)) {
+                        rp->pub.DigestValue.cbData = (ULONG)rp->digest_value.size();
+                        rp->pub.DigestValue.pbData = e.doc->arena.dup_bytes(rp->digest_value.data(), rp->digest_value.size());
                     }
                 }
                 xmlFreeDoc(tdoc);
@@ -3130,6 +3164,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
         unsigned int mlen = 0;
         if (!HMAC(sig_alg.md, ss.hmac_secret.data(), (int)ss.hmac_secret.size(),
                   c14n_si.data(), c14n_si.size(), mac, &mlen)) {
+            ERR_clear_error();
             explicit_bzero(mac, sizeof(mac));
             return HR_CRYPT_XML_E_HASH_FAILED;
         }

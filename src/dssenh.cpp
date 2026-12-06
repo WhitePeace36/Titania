@@ -208,6 +208,7 @@ static const PROV_ENUMALGS_EX_ kDssAlgs[] = {
 #undef S_
 
 BOOL fail(DWORD err) { tt_set_last_error(err); return FALSE; }
+BOOL fail_ossl(DWORD err) { ERR_clear_error(); tt_set_last_error(err); return FALSE; }
 
 bool copy_out_param(BYTE *pbData, DWORD *pdwDataLen, const void *src, DWORD src_len)
 {
@@ -382,6 +383,7 @@ std::vector<BYTE> dss_sig_le_to_der(const BYTE in40[40])
 /* ---- Internal CSP Object Types ---- */
 
 struct DssKey {
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
     uint64_t prov_id = 0;
     DWORD algid = 0;
     DWORD flags = 0;
@@ -404,6 +406,7 @@ struct DssKey {
     EVP_CIPHER *dec_cipher = nullptr;
     bool enc_active = false;
     bool dec_active = false;
+    size_t enc_buffered = 0;
 
     DssKey() { seed.counter = 0xFFFFFFFFu; }
     ~DssKey()
@@ -416,10 +419,12 @@ struct DssKey {
         if (!raw_key.empty()) explicit_bzero(raw_key.data(), raw_key.size());
         if (!iv.empty()) explicit_bzero(iv.data(), iv.size());
         if (!salt.empty()) explicit_bzero(salt.data(), salt.size());
+        pthread_mutex_destroy(&mtx);
     }
 };
 
 struct DssHash {
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
     uint64_t prov_id = 0;
     DWORD algid = 0;
     DWORD hmac_algid = CALG_SHA1_;
@@ -436,6 +441,7 @@ struct DssHash {
         if (!hmac_key.empty()) explicit_bzero(hmac_key.data(), hmac_key.size());
         if (!hmac_buf.empty()) explicit_bzero(hmac_buf.data(), hmac_buf.size());
         if (!digest.empty()) explicit_bzero(digest.data(), digest.size());
+        pthread_mutex_destroy(&mtx);
     }
 };
 
@@ -453,7 +459,9 @@ struct DssProv {
 
 struct PersistedContainer {
     std::vector<BYTE> sign_blob;
+    DWORD sign_flags = 0;
     std::vector<BYTE> exch_blob;
+    DWORD exch_flags = 0;
     ~PersistedContainer()
     {
         if (!sign_blob.empty()) explicit_bzero(sign_blob.data(), sign_blob.size());
@@ -470,9 +478,16 @@ std::unordered_map<std::string, PersistedContainer>     g_containers;
 
 ULONG_PTR alloc_handle_locked(uint32_t tag)
 {
-    uint64_t id = g_dss_next_id++;
-    if (id == 0) id = g_dss_next_id++;
-    return (ULONG_PTR)((((uint64_t)tag << 20) ^ (id & 0xFFFFFu)) | 0x40000000u);
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        uint64_t id = g_dss_next_id++;
+        if (id == 0) id = g_dss_next_id++;
+        ULONG_PTR cand = (ULONG_PTR)((((uint64_t)tag << 20) ^ (id & 0xFFFFFu)) | 0x40000000u);
+        if (cand && g_provs.find(cand) == g_provs.end() &&
+            g_keys.find(cand) == g_keys.end() && g_hashes.find(cand) == g_hashes.end()) {
+            return cand;
+        }
+    }
+    return 0;
 }
 
 std::shared_ptr<DssProv> lookup_prov(ULONG_PTR h)
@@ -611,7 +626,10 @@ bool export_dsa_blob(const DssKey &k, DWORD blob_type, std::vector<BYTE> &out)
         memcpy(out.data() + off, &k.seed, sizeof(DSSSEED_));
     }
     BN_free(p); BN_free(q); BN_free(g); BN_free(pub); BN_clear_free(priv);
-    if (!ok && !out.empty()) { explicit_bzero(out.data(), out.size()); out.clear(); }
+    if (!ok) {
+        ERR_clear_error();
+        if (!out.empty()) { explicit_bzero(out.data(), out.size()); out.clear(); }
+    }
     return ok;
 }
 
@@ -723,7 +741,10 @@ bool export_dh_blob(const DssKey &k, DWORD blob_type, std::vector<BYTE> &out)
         }
     }
     BN_free(p); BN_free(g); BN_free(pub); BN_clear_free(priv);
-    if (!ok && !out.empty()) { explicit_bzero(out.data(), out.size()); out.clear(); }
+    if (!ok) {
+        ERR_clear_error();
+        if (!out.empty()) { explicit_bzero(out.data(), out.size()); out.clear(); }
+    }
     return ok;
 }
 
@@ -761,6 +782,7 @@ bool finalize_hash(DssHash &h)
         if (!HMAC(md, h.hmac_key.empty() ? nullptr : h.hmac_key.data(), (int)h.hmac_key.size(),
                   h.hmac_buf.empty() ? nullptr : h.hmac_buf.data(), h.hmac_buf.size(),
                   h.digest.data(), &out_len)) {
+            ERR_clear_error();
             h.digest.clear();
             return false;
         }
@@ -772,6 +794,7 @@ bool finalize_hash(DssHash &h)
     unsigned int out_len = 0;
     h.digest.resize(EVP_MAX_MD_SIZE);
     if (EVP_DigestFinal_ex(h.md_ctx, h.digest.data(), &out_len) != 1) {
+        ERR_clear_error();
         h.digest.clear();
         return false;
     }
@@ -862,9 +885,9 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
             }
             g_containers.emplace(store_key, PersistedContainer{});
         } else if (cit != g_containers.end()) {
-            /* Reload persisted keys if present */
+            /* Reload persisted keys with their original exportability flags */
             if (!cit->second.sign_blob.empty())
-                prov->sign_key = import_dsa_blob(0, cit->second.sign_blob.data(), (DWORD)cit->second.sign_blob.size(), 0);
+                prov->sign_key = import_dsa_blob(0, cit->second.sign_blob.data(), (DWORD)cit->second.sign_blob.size(), cit->second.sign_flags);
         } else if (!cname.empty()) {
             pthread_mutex_unlock(&g_dss_lock);
             return fail(NTE_BAD_KEYSET_);
@@ -1009,7 +1032,7 @@ static WINAPI BOOL tt_CPGenRandom(ULONG_PTR hProv, DWORD dwLen, BYTE *pbBuffer)
     size_t off = 0;
     while (off < (size_t)dwLen) {
         size_t chunk = std::min<size_t>((size_t)dwLen - off, (size_t)0x40000000u);
-        if (RAND_bytes(pbBuffer + off, (int)chunk) != 1) return fail(NTE_FAIL_);
+        if (RAND_bytes(pbBuffer + off, (int)chunk) != 1) return fail_ossl(NTE_FAIL_);
         off += chunk;
     }
     return TRUE;
@@ -1052,7 +1075,7 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
         k->bitlen = bits;
         k->eff_bitlen = bits;
         k->raw_key.resize(nbytes);
-        if (RAND_bytes(k->raw_key.data(), (int)nbytes) != 1) return fail(NTE_FAIL_);
+        if (RAND_bytes(k->raw_key.data(), (int)nbytes) != 1) return fail_ossl(NTE_FAIL_);
         DWORD blk = sym_block_bytes(alg);
         if (blk) k->iv.assign(blk, 0);
     } else {
@@ -1066,9 +1089,10 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
             std::string sk = ((p->flags & CRYPT_MACHINE_KEYSET_) ? "M:" : "U:") + p->container_name;
             std::vector<BYTE> blob;
             if (export_dsa_blob(*k, PRIVATEKEYBLOB_, blob)) {
-                auto &slot = g_containers[sk].sign_blob;
-                if (!slot.empty()) explicit_bzero(slot.data(), slot.size());
-                slot = std::move(blob);
+                auto &cont = g_containers[sk];
+                if (!cont.sign_blob.empty()) explicit_bzero(cont.sign_blob.data(), cont.sign_blob.size());
+                cont.sign_blob = std::move(blob);
+                cont.sign_flags = k->flags;
             }
         }
     } else if (alg == CALG_DH_SF_) {
@@ -1090,23 +1114,33 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
     if (!h) return FALSE;
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     if (!is_sym_alg(Algid)) return fail(NTE_BAD_ALGID_);
-    if (!finalize_hash(*h)) return fail(NTE_BAD_HASH_);
+    std::vector<BYTE> hdig;
+    const EVP_MD *md = nullptr;
+    {
+        tt::ScopedLock hlk(h->mtx);
+        if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
+        hdig = h->digest;
+        md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
+    }
 
     DWORD req_bits = (dwFlags >> 16) & 0xFFFFu;
     DWORD bits = req_bits ? req_bits : sym_default_bits(Algid);
     DWORD nbytes = sym_key_bytes(Algid, bits);
-    if (nbytes == 0 || nbytes > 64) return fail(NTE_BAD_FLAGS_);
+    if (nbytes == 0 || nbytes > 64) {
+        if (!hdig.empty()) explicit_bzero(hdig.data(), hdig.size());
+        return fail(NTE_BAD_FLAGS_);
+    }
 
     /* Microsoft CryptoAPI CryptDeriveKey standard expansion */
-    const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
     if (!md) md = EVP_sha1();
     BYTE buf1[64], buf2[64];
     memset(buf1, 0x36, sizeof(buf1));
     memset(buf2, 0x5C, sizeof(buf2));
-    for (size_t i = 0; i < h->digest.size() && i < 64; i++) {
-        buf1[i] ^= h->digest[i];
-        buf2[i] ^= h->digest[i];
+    for (size_t i = 0; i < hdig.size() && i < 64; i++) {
+        buf1[i] ^= hdig[i];
+        buf2[i] ^= hdig[i];
     }
+    if (!hdig.empty()) explicit_bzero(hdig.data(), hdig.size());
     BYTE d1[EVP_MAX_MD_SIZE], d2[EVP_MAX_MD_SIZE];
     unsigned int l1 = 0, l2 = 0;
     bool ok = EVP_Digest(buf1, 64, d1, &l1, md, nullptr) == 1 &&
@@ -1116,7 +1150,7 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
     if (!ok) {
         explicit_bzero(d1, sizeof(d1));
         explicit_bzero(d2, sizeof(d2));
-        return fail(NTE_FAIL_);
+        return fail_ossl(NTE_FAIL_);
     }
 
     std::vector<BYTE> derived;
@@ -1170,8 +1204,12 @@ static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdw
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     auto src = lookup_key(p->id, hKey);
     if (!src) return FALSE;
-    auto dst = duplicate_key_obj(*src);
-    if (!dst) return fail(NTE_FAIL_);
+    std::shared_ptr<DssKey> dst;
+    {
+        tt::ScopedLock klk(src->mtx);
+        dst = duplicate_key_obj(*src);
+    }
+    if (!dst) return fail_ossl(NTE_FAIL_);
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hk = alloc_handle_locked(0x4Bu);
     g_keys.emplace(hk, dst);
@@ -1210,6 +1248,7 @@ static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     if (!k) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
+    tt::ScopedLock klk(k->mtx);
     switch (dwParam) {
     case KP_ALGID_:
         return copy_out_param(pbData, pdwDataLen, &k->algid, sizeof(DWORD));
@@ -1242,12 +1281,12 @@ static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         const char *pname = (dwParam == KP_P_) ? OSSL_PKEY_PARAM_FFC_P :
                             (dwParam == KP_Q_) ? OSSL_PKEY_PARAM_FFC_Q : OSSL_PKEY_PARAM_FFC_G;
         BIGNUM *bn = nullptr;
-        if (EVP_PKEY_get_bn_param(k->pkey, pname, &bn) != 1 || !bn) return fail(NTE_BAD_TYPE_);
+        if (EVP_PKEY_get_bn_param(k->pkey, pname, &bn) != 1 || !bn) return fail_ossl(NTE_BAD_TYPE_);
         size_t sz = (dwParam == KP_Q_) ? 20u : (size_t)(k->bitlen / 8u);
         std::vector<BYTE> buf(sz, 0);
         bool ok = bn_to_le_padded(bn, buf.data(), sz);
         BN_free(bn);
-        if (!ok) return fail(NTE_FAIL_);
+        if (!ok) return fail_ossl(NTE_FAIL_);
         return copy_out_param(pbData, pdwDataLen, buf.data(), (DWORD)buf.size());
     }
     default:
@@ -1264,6 +1303,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     if (!k) return FALSE;
     if (!pbData) return fail(ERROR_INVALID_PARAMETER);
 
+    tt::ScopedLock klk(k->mtx);
     switch (dwParam) {
     case KP_IV_: {
         DWORD blk = sym_block_bytes(k->algid);
@@ -1271,6 +1311,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         if (!tt_mem_readable(pbData, blk)) return fail(ERROR_INVALID_PARAMETER);
         k->iv.assign(pbData, pbData + blk);
         k->enc_active = k->dec_active = false;
+        k->enc_buffered = 0;
         return TRUE;
     }
     case KP_MODE_: {
@@ -1281,12 +1322,14 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
             return fail(ERROR_INVALID_PARAMETER);
         k->mode = m;
         k->enc_active = k->dec_active = false;
+        k->enc_buffered = 0;
         return TRUE;
     }
     case KP_PADDING_: {
         if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         memcpy(&k->padding, pbData, sizeof(DWORD));
         k->enc_active = k->dec_active = false;
+        k->enc_buffered = 0;
         return TRUE;
     }
     case KP_PERMISSIONS_: {
@@ -1298,6 +1341,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         memcpy(&k->eff_bitlen, pbData, sizeof(DWORD));
         k->enc_active = k->dec_active = false;
+        k->enc_buffered = 0;
         return TRUE;
     }
     case KP_ALGID_: {
@@ -1318,6 +1362,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         DWORD blk = sym_block_bytes(new_alg);
         k->iv.assign(blk, 0);
         k->enc_active = k->dec_active = false;
+        k->enc_buffered = 0;
         return TRUE;
     }
     default:
@@ -1336,25 +1381,29 @@ static WINAPI BOOL tt_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hPu
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<BYTE> blob;
-    if (dwBlobType == PUBLICKEYBLOB_ || dwBlobType == PRIVATEKEYBLOB_) {
-        if (dwBlobType == PRIVATEKEYBLOB_ && !(k->flags & CRYPT_EXPORTABLE_))
-            return fail(NTE_BAD_KEY_STATE_);
-        bool ok = false;
-        if (k->algid == CALG_DSS_SIGN_) ok = export_dsa_blob(*k, dwBlobType, blob);
-        else if (k->algid == CALG_DH_SF_ || k->algid == CALG_DH_EPHEM_) ok = export_dh_blob(*k, dwBlobType, blob);
-        if (!ok) return fail(NTE_BAD_KEY_);
-    } else if (dwBlobType == PLAINTEXTKEYBLOB_ || dwBlobType == OPAQUEKEYBLOB_) {
-        if (dwBlobType == PLAINTEXTKEYBLOB_ && !(k->flags & CRYPT_EXPORTABLE_))
-            return fail(NTE_BAD_KEY_STATE_);
-        if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
-        DWORD klen = (DWORD)k->raw_key.size();
-        blob.resize(sizeof(BLOBHEADER_) + sizeof(DWORD) + klen);
-        BLOBHEADER_ hdr{ (BYTE)dwBlobType, 2, 0, k->algid };
-        memcpy(blob.data(), &hdr, sizeof(hdr));
-        memcpy(blob.data() + sizeof(hdr), &klen, sizeof(DWORD));
-        memcpy(blob.data() + sizeof(hdr) + sizeof(DWORD), k->raw_key.data(), klen);
-    } else {
-        return fail(NTE_BAD_TYPE_);
+    {
+        tt::ScopedLock klk(k->mtx);
+        if (dwBlobType == PUBLICKEYBLOB_ || dwBlobType == PRIVATEKEYBLOB_) {
+            if (dwBlobType == PRIVATEKEYBLOB_ && !(k->flags & CRYPT_EXPORTABLE_))
+                return fail(NTE_BAD_KEY_STATE_);
+            bool ok = false;
+            if (k->algid == CALG_DSS_SIGN_) ok = export_dsa_blob(*k, dwBlobType, blob);
+            else if (k->algid == CALG_DH_SF_ || k->algid == CALG_DH_EPHEM_) ok = export_dh_blob(*k, dwBlobType, blob);
+            if (!ok) return fail_ossl(NTE_BAD_KEY_);
+        } else if (dwBlobType == PLAINTEXTKEYBLOB_ || dwBlobType == OPAQUEKEYBLOB_) {
+            if (dwBlobType == PLAINTEXTKEYBLOB_ && !(k->flags & CRYPT_EXPORTABLE_))
+                return fail(NTE_BAD_KEY_STATE_);
+            if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
+            DWORD want_len = sym_key_bytes(k->algid, k->bitlen);
+            DWORD klen = (want_len > 0 && want_len <= k->raw_key.size()) ? want_len : (DWORD)k->raw_key.size();
+            blob.resize(sizeof(BLOBHEADER_) + sizeof(DWORD) + klen);
+            BLOBHEADER_ hdr{ (BYTE)dwBlobType, 2, 0, k->algid };
+            memcpy(blob.data(), &hdr, sizeof(hdr));
+            memcpy(blob.data() + sizeof(hdr), &klen, sizeof(DWORD));
+            memcpy(blob.data() + sizeof(hdr) + sizeof(DWORD), k->raw_key.data(), klen);
+        } else {
+            return fail(NTE_BAD_TYPE_);
+        }
     }
 
     BOOL ok = copy_out_param(pbData, pdwDataLen, blob.data(), (DWORD)blob.size());
@@ -1440,7 +1489,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
         EVP_PKEY_free(peer_pkey);
         if (!dok || secret.empty()) {
             if (!secret.empty()) explicit_bzero(secret.data(), secret.size());
-            return fail(NTE_FAIL_);
+            return fail_ossl(NTE_FAIL_);
         }
         /* Keep full DH agreed secret so KP_ALGID can select RC4/DES/3DES_112/3DES without over-reading */
         k = std::make_shared<DssKey>();
@@ -1491,17 +1540,39 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (!p) return FALSE;
     auto k = lookup_key(p->id, hKey);
     if (!k) return FALSE;
-    if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
+    std::shared_ptr<DssHash> h;
+    if (hHash) {
+        h = lookup_hash(p->id, hHash);
+        if (!h) return FALSE;
+    }
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
     DWORD in_len = 0;
     memcpy(&in_len, pdwDataLen, sizeof(DWORD));
     if (in_len > 0x3FFFFFFFu) return fail(NTE_BAD_LEN_);
+
+    /* Lock order: h->mtx (if present) before k->mtx */
+    if (h) pthread_mutex_lock(&h->mtx);
+    tt::ScopedLock klk(k->mtx);
+    struct HUnlock { DssHash *hp; ~HUnlock() { if (hp) pthread_mutex_unlock(&hp->mtx); } } hu{ h.get() };
+
+    if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
     DWORD blk = sym_block_bytes(k->algid);
-    if (blk && Final && k->padding == 0 && (in_len % blk) != 0) return fail(NTE_BAD_DATA_);
+    size_t total_in = 0;
+    if (!tt::checked_add(k->enc_buffered, (size_t)in_len, &total_in)) return fail(NTE_BAD_LEN_);
+
     size_t out_need_sz = (size_t)in_len;
-    if (blk && Final && k->padding != 0) {
-        out_need_sz = ((size_t)(in_len / blk) + 1u) * (size_t)blk;
+    if (blk > 0) {
+        if (Final) {
+            if (k->padding == 0) {
+                if ((total_in % blk) != 0) return fail(NTE_BAD_DATA_);
+                out_need_sz = total_in;
+            } else {
+                out_need_sz = ((total_in / blk) + 1u) * (size_t)blk;
+            }
+        } else {
+            out_need_sz = (total_in / blk) * (size_t)blk;
+        }
     }
     if (out_need_sz > 0x7FFFFFFFu) return fail(NTE_BAD_LEN_);
     DWORD out_need = (DWORD)out_need_sz;
@@ -1518,13 +1589,11 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (out_need > 0 && !tt_mem_writable(pbData, out_need)) return fail(ERROR_INVALID_PARAMETER);
 
     /* Optional hash before encryption (per CryptoAPI spec) */
-    if (hHash) {
-        auto h = lookup_hash(p->id, hHash);
-        if (!h) return FALSE;
+    if (h) {
         if (h->finished) return fail(NTE_BAD_HASH_STATE_);
         if (in_len > 0) {
             if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), pbData, pbData + in_len);
-            else if (EVP_DigestUpdate(h->md_ctx, pbData, in_len) != 1) return fail(NTE_FAIL_);
+            else if (EVP_DigestUpdate(h->md_ctx, pbData, in_len) != 1) return fail_ossl(NTE_FAIL_);
         }
     }
 
@@ -1533,18 +1602,18 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         if (k->enc_cipher) EVP_CIPHER_free(k->enc_cipher);
         k->enc_cipher = fetch_sym_cipher(k->algid, k->mode);
         k->enc_ctx = EVP_CIPHER_CTX_new();
-        if (!k->enc_cipher || !k->enc_ctx) return fail(NTE_FAIL_);
+        if (!k->enc_cipher || !k->enc_ctx) return fail_ossl(NTE_FAIL_);
         if (EVP_EncryptInit_ex(k->enc_ctx, k->enc_cipher, nullptr, nullptr, nullptr) != 1)
-            return fail(NTE_FAIL_);
+            return fail_ossl(NTE_FAIL_);
         if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
             int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
             if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
                 EVP_CIPHER_CTX_set_key_length(k->enc_ctx, klen) != 1)
-                return fail(NTE_BAD_KEY_);
+                return fail_ossl(NTE_BAD_KEY_);
             if (k->algid == CALG_RC2_) {
                 int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
                 if (EVP_CIPHER_CTX_ctrl(k->enc_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
-                    return fail(NTE_BAD_KEY_);
+                    return fail_ossl(NTE_BAD_KEY_);
             }
         } else {
             int req_kl = EVP_CIPHER_get_key_length(k->enc_cipher);
@@ -1553,9 +1622,10 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
         const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
         if (EVP_EncryptInit_ex(k->enc_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
-            return fail(NTE_FAIL_);
+            return fail_ossl(NTE_FAIL_);
         if (blk) EVP_CIPHER_CTX_set_padding(k->enc_ctx, k->padding ? 1 : 0);
         k->enc_active = true;
+        k->enc_buffered = 0;
     }
 
     size_t buf_sz = 0;
@@ -1567,11 +1637,13 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (ok && Final) {
         ok = EVP_EncryptFinal_ex(k->enc_ctx, out.data() + len1, &len2) == 1;
         k->enc_active = false;
+        k->enc_buffered = 0;
+    } else if (ok) {
+        k->enc_buffered = blk ? (total_in % blk) : 0;
     }
     if (!ok) {
-        ERR_clear_error();
         if (!out.empty()) explicit_bzero(out.data(), out.size());
-        return fail(NTE_FAIL_);
+        return fail_ossl(NTE_FAIL_);
     }
     DWORD total = (DWORD)(len1 + len2);
     if (total > dwBufLen) {
@@ -1593,7 +1665,11 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (!p) return FALSE;
     auto k = lookup_key(p->id, hKey);
     if (!k) return FALSE;
-    if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
+    std::shared_ptr<DssHash> h;
+    if (hHash) {
+        h = lookup_hash(p->id, hHash);
+        if (!h) return FALSE;
+    }
     if (!pbData || !pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
 
@@ -1602,24 +1678,32 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (in_len > 0x3FFFFFFFu) return fail(NTE_BAD_LEN_);
     if (in_len > 0 && !tt_mem_writable(pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
 
+    /* Lock order: h->mtx (if present) before k->mtx */
+    if (h) pthread_mutex_lock(&h->mtx);
+    tt::ScopedLock klk(k->mtx);
+    struct HUnlock { DssHash *hp; ~HUnlock() { if (hp) pthread_mutex_unlock(&hp->mtx); } } hu{ h.get() };
+
+    if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
     DWORD blk = sym_block_bytes(k->algid);
+    if (blk > 0 && (in_len % blk) != 0) return fail(NTE_BAD_DATA_);
+
     if (!k->dec_active) {
         if (k->dec_ctx) EVP_CIPHER_CTX_free(k->dec_ctx);
         if (k->dec_cipher) EVP_CIPHER_free(k->dec_cipher);
         k->dec_cipher = fetch_sym_cipher(k->algid, k->mode);
         k->dec_ctx = EVP_CIPHER_CTX_new();
-        if (!k->dec_cipher || !k->dec_ctx) return fail(NTE_FAIL_);
+        if (!k->dec_cipher || !k->dec_ctx) return fail_ossl(NTE_FAIL_);
         if (EVP_DecryptInit_ex(k->dec_ctx, k->dec_cipher, nullptr, nullptr, nullptr) != 1)
-            return fail(NTE_FAIL_);
+            return fail_ossl(NTE_FAIL_);
         if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
             int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
             if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
                 EVP_CIPHER_CTX_set_key_length(k->dec_ctx, klen) != 1)
-                return fail(NTE_BAD_KEY_);
+                return fail_ossl(NTE_BAD_KEY_);
             if (k->algid == CALG_RC2_) {
                 int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
                 if (EVP_CIPHER_CTX_ctrl(k->dec_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
-                    return fail(NTE_BAD_KEY_);
+                    return fail_ossl(NTE_BAD_KEY_);
             }
         } else {
             int req_kl = EVP_CIPHER_get_key_length(k->dec_cipher);
@@ -1628,8 +1712,10 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
         const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
         if (EVP_DecryptInit_ex(k->dec_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
-            return fail(NTE_FAIL_);
-        if (blk) EVP_CIPHER_CTX_set_padding(k->dec_ctx, k->padding ? 1 : 0);
+            return fail_ossl(NTE_FAIL_);
+        /* Disable OpenSSL's internal block holdback so non-final CAPI streaming chunks decrypt in-place immediately;
+         * validate and strip PKCS#5 padding explicitly on Final=TRUE. */
+        if (blk) EVP_CIPHER_CTX_set_padding(k->dec_ctx, 0);
         k->dec_active = true;
     }
 
@@ -1644,22 +1730,36 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         k->dec_active = false;
     }
     if (!ok || (DWORD)(len1 + len2) > in_len) {
-        ERR_clear_error();
         if (!out.empty()) explicit_bzero(out.data(), out.size());
-        return fail(NTE_BAD_DATA_);
+        return fail_ossl(NTE_BAD_DATA_);
     }
     DWORD total = (DWORD)(len1 + len2);
+    if (Final && blk > 0 && k->padding != 0) {
+        if (total < blk) {
+            if (!out.empty()) explicit_bzero(out.data(), out.size());
+            return fail(NTE_BAD_DATA_);
+        }
+        BYTE pad = out[total - 1];
+        unsigned bad_pad = (pad == 0 || pad > blk) ? 1u : 0u;
+        size_t check_len = bad_pad ? 0u : (size_t)pad;
+        for (size_t i = 0; i < check_len; i++) {
+            bad_pad |= (unsigned)(out[total - 1 - i] ^ pad);
+        }
+        if (bad_pad != 0) {
+            if (!out.empty()) explicit_bzero(out.data(), out.size());
+            return fail(NTE_BAD_DATA_);
+        }
+        total -= (DWORD)pad;
+    }
     if (total > 0) memcpy(pbData, out.data(), total);
     if (!out.empty()) explicit_bzero(out.data(), out.size());
     memcpy(pdwDataLen, &total, sizeof(DWORD));
 
     /* Optional hash after decryption */
-    if (hHash && total > 0) {
-        auto h = lookup_hash(p->id, hHash);
-        if (!h) return FALSE;
+    if (h && total > 0) {
         if (h->finished) return fail(NTE_BAD_HASH_STATE_);
         if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), pbData, pbData + total);
-        else if (EVP_DigestUpdate(h->md_ctx, pbData, total) != 1) return fail(NTE_FAIL_);
+        else if (EVP_DigestUpdate(h->md_ctx, pbData, total) != 1) return fail_ossl(NTE_FAIL_);
     }
     return TRUE;
 }
@@ -1677,17 +1777,21 @@ static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey,
 
     if (Algid == CALG_HMAC_) {
         auto k = lookup_key(p->id, hKey);
-        if (!k || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
+        if (!k) return FALSE;
+        tt::ScopedLock klk(k->mtx);
+        if (k->raw_key.empty()) return fail(NTE_BAD_KEY_);
         h->is_hmac = true;
         h->hmac_algid = CALG_SHA1_;
-        h->hmac_key = k->raw_key;
+        DWORD want_len = sym_key_bytes(k->algid, k->bitlen);
+        size_t eff_len = (want_len > 0 && want_len <= k->raw_key.size()) ? (size_t)want_len : k->raw_key.size();
+        h->hmac_key.assign(k->raw_key.begin(), k->raw_key.begin() + eff_len);
     } else {
         if (hKey) return fail(NTE_BAD_KEY_);
         const EVP_MD *md = get_evp_md(Algid);
         if (!md) return fail(NTE_BAD_ALGID_);
         h->md_ctx = EVP_MD_CTX_new();
         if (!h->md_ctx || EVP_DigestInit_ex(h->md_ctx, md, nullptr) != 1)
-            return fail(NTE_FAIL_);
+            return fail_ossl(NTE_FAIL_);
     }
 
     pthread_mutex_lock(&g_dss_lock);
@@ -1723,18 +1827,21 @@ static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *p
     if (!src) return FALSE;
 
     auto dst = std::make_shared<DssHash>();
-    dst->prov_id = src->prov_id;
-    dst->algid = src->algid;
-    dst->hmac_algid = src->hmac_algid;
-    dst->is_hmac = src->is_hmac;
-    dst->finished = src->finished;
-    dst->hmac_key = src->hmac_key;
-    dst->hmac_buf = src->hmac_buf;
-    dst->digest = src->digest;
-    if (src->md_ctx) {
-        dst->md_ctx = EVP_MD_CTX_new();
-        if (!dst->md_ctx || EVP_MD_CTX_copy_ex(dst->md_ctx, src->md_ctx) != 1)
-            return fail(NTE_FAIL_);
+    {
+        tt::ScopedLock hlk(src->mtx);
+        dst->prov_id = src->prov_id;
+        dst->algid = src->algid;
+        dst->hmac_algid = src->hmac_algid;
+        dst->is_hmac = src->is_hmac;
+        dst->finished = src->finished;
+        dst->hmac_key = src->hmac_key;
+        dst->hmac_buf = src->hmac_buf;
+        dst->digest = src->digest;
+        if (src->md_ctx) {
+            dst->md_ctx = EVP_MD_CTX_new();
+            if (!dst->md_ctx || EVP_MD_CTX_copy_ex(dst->md_ctx, src->md_ctx) != 1)
+                return fail_ossl(NTE_FAIL_);
+        }
     }
 
     pthread_mutex_lock(&g_dss_lock);
@@ -1752,14 +1859,15 @@ static WINAPI BOOL tt_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *p
     if (!p) return FALSE;
     auto h = lookup_hash(p->id, hHash);
     if (!h) return FALSE;
+    if (dwDataLen > 0 && (!pbData || !tt_mem_readable(pbData, dwDataLen))) return fail(ERROR_INVALID_PARAMETER);
+    tt::ScopedLock hlk(h->mtx);
     if (h->finished) return fail(NTE_BAD_HASH_STATE_);
     if (dwDataLen == 0) return TRUE;
-    if (!pbData || !tt_mem_readable(pbData, dwDataLen)) return fail(ERROR_INVALID_PARAMETER);
     if (h->is_hmac) {
         h->hmac_buf.insert(h->hmac_buf.end(), pbData, pbData + dwDataLen);
         return TRUE;
     }
-    return EVP_DigestUpdate(h->md_ctx, pbData, dwDataLen) == 1 ? TRUE : fail(NTE_FAIL_);
+    return EVP_DigestUpdate(h->md_ctx, pbData, dwDataLen) == 1 ? TRUE : fail_ossl(NTE_FAIL_);
 }
 
 static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR hKey, DWORD dwFlags)
@@ -1770,14 +1878,19 @@ static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_P
     if (!h) return FALSE;
     auto k = lookup_key(p->id, hKey);
     if (!k) return FALSE;
+    /* Lock order: h->mtx before k->mtx */
+    tt::ScopedLock hlk(h->mtx);
+    tt::ScopedLock klk(k->mtx);
     if (h->finished) return fail(NTE_BAD_HASH_STATE_);
     if (k->raw_key.empty()) return fail(NTE_BAD_KEY_);
-    std::vector<BYTE> data = k->raw_key;
+    DWORD want_len = sym_key_bytes(k->algid, k->bitlen);
+    size_t eff_len = (want_len > 0 && want_len <= k->raw_key.size()) ? (size_t)want_len : k->raw_key.size();
+    std::vector<BYTE> data(k->raw_key.begin(), k->raw_key.begin() + eff_len);
     if (!(dwFlags & 1u /* CRYPT_LITTLE_ENDIAN */))
         std::reverse(data.begin(), data.end());
     BOOL ok = TRUE;
     if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), data.begin(), data.end());
-    else ok = EVP_DigestUpdate(h->md_ctx, data.data(), data.size()) == 1 ? TRUE : fail(NTE_FAIL_);
+    else ok = EVP_DigestUpdate(h->md_ctx, data.data(), data.size()) == 1 ? TRUE : fail_ossl(NTE_FAIL_);
     explicit_bzero(data.data(), data.size());
     return ok;
 }
@@ -1791,6 +1904,7 @@ static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
     if (!h) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
+    tt::ScopedLock hlk(h->mtx);
     switch (dwParam) {
     case HP_ALGID_:
         return copy_out_param(pbData, pdwDataLen, &h->algid, sizeof(DWORD));
@@ -1800,7 +1914,7 @@ static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
         return copy_out_param(pbData, pdwDataLen, &sz, sizeof(DWORD));
     }
     case HP_HASHVAL_:
-        if (!finalize_hash(*h)) return fail(NTE_BAD_HASH_);
+        if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
         return copy_out_param(pbData, pdwDataLen, h->digest.data(), (DWORD)h->digest.size());
     default:
         return fail(NTE_BAD_TYPE_);
@@ -1816,6 +1930,7 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
     if (!h) return FALSE;
     if (!pbData) return fail(ERROR_INVALID_PARAMETER);
 
+    tt::ScopedLock hlk(h->mtx);
     switch (dwParam) {
     case HP_HASHVAL_: {
         const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
@@ -1868,25 +1983,27 @@ static WINAPI BOOL tt_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKeySp
     if (cap < DSS_SIG_LEN) return fail(ERR_MORE_DATA_);
     if (!tt_mem_writable(pbSignature, DSS_SIG_LEN)) return fail(ERROR_INVALID_PARAMETER);
 
-    if (!finalize_hash(*h)) return fail(NTE_BAD_HASH_);
+    std::vector<BYTE> hdig;
+    {
+        tt::ScopedLock hlk(h->mtx);
+        if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
+        hdig = h->digest;
+    }
 
     EVP_PKEY_CTX *sctx = EVP_PKEY_CTX_new(sk->pkey, nullptr);
     size_t der_len = 0;
     std::vector<BYTE> der;
     bool ok = sctx &&
               EVP_PKEY_sign_init(sctx) == 1 &&
-              EVP_PKEY_sign(sctx, nullptr, &der_len, h->digest.data(), h->digest.size()) == 1 &&
+              EVP_PKEY_sign(sctx, nullptr, &der_len, hdig.data(), hdig.size()) == 1 &&
               der_len > 0 && der_len <= 128;
     if (ok) {
         der.resize(der_len);
-        ok = EVP_PKEY_sign(sctx, der.data(), &der_len, h->digest.data(), h->digest.size()) == 1;
+        ok = EVP_PKEY_sign(sctx, der.data(), &der_len, hdig.data(), hdig.size()) == 1;
         der.resize(der_len);
     }
     EVP_PKEY_CTX_free(sctx);
-    if (!ok) {
-        ERR_clear_error();
-        return fail(NTE_FAIL_);
-    }
+    if (!ok) return fail_ossl(NTE_FAIL_);
 
     BYTE sig40[40];
     if (!der_to_dss_sig_le(der.data(), der.size(), sig40)) return fail(NTE_FAIL_);
@@ -1912,7 +2029,12 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
     if (!pbSignature || dwSigLen != 40u || !tt_mem_readable(pbSignature, 40u))
         return fail(ERROR_INVALID_PARAMETER);
 
-    if (!finalize_hash(*h)) return fail(NTE_BAD_HASH_);
+    std::vector<BYTE> hdig;
+    {
+        tt::ScopedLock hlk(h->mtx);
+        if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
+        hdig = h->digest;
+    }
 
     BYTE sig40[40];
     memcpy(sig40, pbSignature, 40);
@@ -1921,12 +2043,9 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
     EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new(k->pkey, nullptr);
     int rc = 0;
     if (vctx && EVP_PKEY_verify_init(vctx) == 1)
-        rc = EVP_PKEY_verify(vctx, der.data(), der.size(), h->digest.data(), h->digest.size());
+        rc = EVP_PKEY_verify(vctx, der.data(), der.size(), hdig.data(), hdig.size());
     EVP_PKEY_CTX_free(vctx);
-    if (rc != 1) {
-        ERR_clear_error();
-        return fail(NTE_BAD_SIGNATURE_);
-    }
+    if (rc != 1) return fail_ossl(NTE_BAD_SIGNATURE_);
     return TRUE;
 }
 

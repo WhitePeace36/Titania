@@ -3184,6 +3184,61 @@ static void test_cryptxml(void)
             CHECK(pImpPub(0, &kv, &imp_key) == S_OK && imp_key != NULL, "CryptXmlImportPublicKey RSA");
             if (imp_key) BCryptDestroyKey(imp_key);
 
+            /* L1: Oversized RSA/ECDSA cbData rejected BEFORE probing memory */
+            {
+                void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+                CRYPT_XML_KV_T bad_kv;
+                memset(&bad_kv, 0, sizeof(bad_kv));
+                bad_kv.dwType = 2 /* RSA */;
+                bad_kv.u.RSAKeyValue.Modulus.cbData = 0x100000u;
+                bad_kv.u.RSAKeyValue.Modulus.pbData = (BYTE *)noacc;
+                bad_kv.u.RSAKeyValue.Exponent.cbData = 3;
+                bad_kv.u.RSAKeyValue.Exponent.pbData = (BYTE *)exp_bytes;
+                BCRYPT_KEY_HANDLE bad_k = NULL;
+                CHECK(pImpPub(0, &bad_kv, &bad_k) == (HRESULT)0x8009210F && bad_k == NULL,
+                      "L1: CryptXmlImportPublicKey rejects oversized RSA modulus before probing");
+                if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+            }
+
+            /* M5: CryptXmlSign applies reference <Transforms> (Exclusive C14N) when auto-digesting #id <Object> */
+            {
+                HCRYPTXML_T htenc = NULL;
+                CHECK(pOpenEnc(NULL, 0, L"SigExc431", NULL, 0, NULL, &htenc) == S_OK && htenc != NULL,
+                      "M5: CryptXmlOpenToEncode Exc-C14N");
+                if (htenc) {
+                    const char *obj_ns = "<Object Id=\"ObjExc431\" xmlns:unused=\"urn:unused:ns\"><Item>ExcPayload431</Item></Object>";
+                    CRYPT_XML_BLOB_T oblob_ns = { 1, (ULONG)strlen(obj_ns), (BYTE *)obj_ns };
+                    CHECK(pAddObj(htenc, 0, NULL, 0, &oblob_ns, NULL) == S_OK, "M5: CryptXmlAddObject with unused ns");
+                    CRYPT_XML_ALGORITHM_T dm_t, sm_t, cm_t, tf_exc;
+                    memset(&dm_t, 0, sizeof(dm_t)); dm_t.cbSize = sizeof(dm_t); dm_t.wszAlgorithm = L"http://www.w3.org/2001/04/xmlenc#sha256";
+                    memset(&sm_t, 0, sizeof(sm_t)); sm_t.cbSize = sizeof(sm_t); sm_t.wszAlgorithm = L"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256";
+                    memset(&cm_t, 0, sizeof(cm_t)); cm_t.cbSize = sizeof(cm_t); cm_t.wszAlgorithm = L"http://www.w3.org/2001/10/xml-exc-c14n#";
+                    memset(&tf_exc, 0, sizeof(tf_exc)); tf_exc.cbSize = sizeof(tf_exc); tf_exc.wszAlgorithm = L"http://www.w3.org/2001/10/xml-exc-c14n#";
+                    HCRYPTXML_T href_t = NULL;
+                    CHECK(pCreateRef(htenc, 0, L"RefExc", L"#ObjExc431", NULL, &dm_t, 1, &tf_exc, &href_t) == S_OK && href_t != NULL,
+                          "M5: CryptXmlCreateReference with Exc-C14N transform");
+                    const BYTE hk_t[] = "ExcTransformSecret431";
+                    CHECK(pSetHmac(htenc, hk_t, (ULONG)sizeof(hk_t) - 1) == S_OK, "M5: SetHMACSecret");
+                    CHECK(pSign(htenc, 0, 0, 0, 0, NULL, &sm_t, &cm_t) == S_OK, "M5: CryptXmlSign with Exc-C14N transform");
+                    CXML431_BUF_T enc_t;
+                    enc_t.len = 0; enc_t.buf[0] = 0;
+                    CHECK(pEncode(htenc, 1, NULL, 0, &enc_t, cxml431_write_cb) == S_OK && enc_t.len > 100, "M5: CryptXmlEncode");
+                    pClose(htenc);
+
+                    CRYPT_XML_BLOB_T dec_t = { 1, enc_t.len, (BYTE *)enc_t.buf };
+                    HCRYPTXML_T hdec_t = NULL;
+                    CHECK(pOpen(NULL, 0, NULL, 0, &dec_t, &hdec_t) == S_OK && hdec_t != NULL, "M5: Decode Exc-C14N XML");
+                    if (hdec_t) {
+                        const CRYPT_XML_DOC_CTXT_T *dc_t = NULL;
+                        CHECK(pGetDoc(hdec_t, &dc_t) == S_OK && dc_t && dc_t->cSignature == 1, "M5: GetDocContext");
+                        HCRYPTXML_T hs_t = dc_t->rgpSignature[0]->hSignature;
+                        CHECK(pSetHmac(hs_t, hk_t, (ULONG)sizeof(hk_t) - 1) == S_OK, "M5: SetHMACSecret decode");
+                        CHECK(pVerify(hs_t, NULL, 0) == S_OK, "M5: CryptXmlVerifySignature PASSES with Exc-C14N transform on #Object!");
+                        pClose(hdec_t);
+                    }
+                }
+            }
+
             /* Full HMAC-SHA256 OpenToEncode -> AddObject -> CreateReference -> SetHMACSecret -> Sign -> Encode -> OpenToDecode -> Verify */
             HCRYPTXML_T henc = NULL;
             CHECK(pOpenEnc(NULL, 0, L"Sig431", NULL, 0, NULL, &henc) == S_OK && henc != NULL, "CryptXmlOpenToEncode");

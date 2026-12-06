@@ -239,6 +239,69 @@ int main(void)
               "Non-exportable RC4 rejects PLAINTEXTKEYBLOB");
         pDestroyKey(hprov, hnoexp);
 
+        /* H4: Multi-chunk streaming 3DES-CBC encrypt/decrypt + pbData==NULL & ERROR_MORE_DATA safety */
+        {
+            const char *msg3 = "MultiChunkStream3DES431-29byt"; /* 29 bytes -> 32 bytes padded */
+            BYTE ct[64];
+            DWORD ct_off = 0;
+            BYTE tmp[32];
+
+            /* Chunk 1: 5 bytes (Final=FALSE -> 0 bytes out, 5 buffered in cipher) */
+            DWORD clen = 5;
+            memcpy(tmp, msg3, 5);
+            CHECK(pEncrypt(hprov, h3des, 0, FALSE, 0, tmp, &clen, sizeof(tmp)) && clen == 0,
+                  "H4: stream encrypt chunk 1 (5B -> 0B out)");
+
+            /* Chunk 2: 11 bytes (5+11 = 16 bytes -> 2 blocks = 16 bytes out).
+             * First test pbData==NULL size query and too-small dwBufLen (must NOT corrupt stream!) */
+            DWORD qlen = 11;
+            CHECK(pEncrypt(hprov, h3des, 0, FALSE, 0, NULL, &qlen, 0) && qlen == 16,
+                  "H4: stream encrypt chunk 2 NULL query reports 16 (got %lu)", (unsigned long)qlen);
+            DWORD smlen = 11;
+            memcpy(tmp, msg3 + 5, 11);
+            CHECK(!pEncrypt(hprov, h3des, 0, FALSE, 0, tmp, &smlen, 12) &&
+                  GetLastError() == ERROR_MORE_DATA && smlen == 16,
+                  "H4: stream encrypt chunk 2 ERROR_MORE_DATA reports 16 without mutating stream");
+            clen = 11;
+            memcpy(tmp, msg3 + 5, 11);
+            CHECK(pEncrypt(hprov, h3des, 0, FALSE, 0, tmp, &clen, sizeof(tmp)) && clen == 16,
+                  "H4: stream encrypt chunk 2 succeeds (16B out)");
+            memcpy(ct + ct_off, tmp, clen);
+            ct_off += clen;
+
+            /* Chunk 3: 13 bytes (Final=TRUE -> 16 bytes padded) */
+            qlen = 13;
+            CHECK(pEncrypt(hprov, h3des, 0, TRUE, 0, NULL, &qlen, 0) && qlen == 16,
+                  "H4: stream encrypt chunk 3 NULL query reports 16 (got %lu)", (unsigned long)qlen);
+            clen = 13;
+            memcpy(tmp, msg3 + 16, 13);
+            CHECK(pEncrypt(hprov, h3des, 0, TRUE, 0, tmp, &clen, sizeof(tmp)) && clen == 16,
+                  "H4: stream encrypt chunk 3 Final=TRUE (16B out)");
+            memcpy(ct + ct_off, tmp, clen);
+            ct_off += clen;
+            CHECK(ct_off == 32, "H4: total streamed ciphertext = 32 bytes");
+
+            /* Multi-chunk decrypt: 8 bytes (Final=FALSE), 8 bytes (Final=FALSE), 16 bytes (Final=TRUE) */
+            BYTE dec_out[64];
+            DWORD dec_off = 0;
+            for (int ci = 0; ci < 2; ci++) {
+                DWORD dl = 8;
+                memcpy(tmp, ct + ci * 8, 8);
+                CHECK(pDecrypt(hprov, h3des, 0, FALSE, 0, tmp, &dl) && dl == 8,
+                      "H4: stream decrypt chunk %d (8B -> 8B)", ci + 1);
+                memcpy(dec_out + dec_off, tmp, dl);
+                dec_off += dl;
+            }
+            DWORD dl3 = 16;
+            memcpy(tmp, ct + 16, 16);
+            CHECK(pDecrypt(hprov, h3des, 0, TRUE, 0, tmp, &dl3) && dl3 == 13,
+                  "H4: stream decrypt Final=TRUE (16B -> 13B unpadded, got %lu)", (unsigned long)dl3);
+            memcpy(dec_out + dec_off, tmp, dl3);
+            dec_off += dl3;
+            CHECK(dec_off == 29 && memcmp(dec_out, msg3, 29) == 0,
+                  "H4: multi-chunk 3DES-CBC decrypt matches original 29B plaintext");
+        }
+
         pDestroyHash(hprov, hhmac);
         pDestroyHash(hprov, hsk);
         pDestroyHash(hprov, hbase);
@@ -246,24 +309,60 @@ int main(void)
         pDestroyKey(hprov, h3des);
     }
 
-    /* 4. DH ephemeral keygen + key export */
+    /* 4. DH ephemeral keygen + key agreement + M4 effective session key length export/re-import */
     {
-        HCRYPTKEY hdh = 0;
-        CHECK(pGenKey(hprov, CALG_DH_EPHEM, (512u << 16) | CRYPT_EXPORTABLE, &hdh) && hdh != 0,
-              "CPGenKey DH-512 err=%#lx", (unsigned long)GetLastError());
-        DWORD dhlen = 0;
-        CHECK(pExportKey(hprov, hdh, 0, PUBLICKEYBLOB, 0, NULL, &dhlen) && dhlen == 16 + 64,
-              "CPExportKey DH-512 pub size=%lu", (unsigned long)dhlen);
-        pDestroyKey(hprov, hdh);
+        HCRYPTKEY hdhA = 0, hdhB = 0;
+        CHECK(pGenKey(hprov, CALG_DH_EPHEM, (512u << 16) | CRYPT_EXPORTABLE, &hdhA) && hdhA != 0,
+              "CPGenKey DH-512 A err=%#lx", (unsigned long)GetLastError());
+        DWORD dhlenA = 0;
+        CHECK(pExportKey(hprov, hdhA, 0, PUBLICKEYBLOB, 0, NULL, &dhlenA) && dhlenA == 16 + 64,
+              "CPExportKey DH-512 pub size=%lu", (unsigned long)dhlenA);
+        BYTE *pubA = (BYTE *)malloc(dhlenA);
+        CHECK(pExportKey(hprov, hdhA, 0, PUBLICKEYBLOB, 0, pubA, &dhlenA), "Export DH A pub");
+
+        /* Self-agree (import A's pubkey with A's key -> shared session key) and verify M4:
+         * PLAINTEXTKEYBLOB exports 16-byte RC4 key (not 64B DH secret) and re-imports cleanly! */
+        HCRYPTKEY hagree = 0;
+        CHECK(pImportKey(hprov, pubA, dhlenA, hdhA, CRYPT_EXPORTABLE, &hagree) && hagree != 0,
+              "M4: DH CPImportKey agreement err=%#lx", (unsigned long)GetLastError());
+        DWORD ptlen = 0;
+        CHECK(pExportKey(hprov, hagree, 0, PLAINTEXTKEYBLOB, 0, NULL, &ptlen) && ptlen == 12 + 16,
+              "M4: DH agreed RC4 PLAINTEXTKEYBLOB size=%lu (expected 28)", (unsigned long)ptlen);
+        BYTE ptblob[64];
+        CHECK(pExportKey(hprov, hagree, 0, PLAINTEXTKEYBLOB, 0, ptblob, &ptlen) && ptlen == 28,
+              "M4: Export DH agreed PLAINTEXTKEYBLOB");
+        HCRYPTKEY hreimp = 0;
+        CHECK(pImportKey(hprov, ptblob, ptlen, 0, 0, &hreimp) && hreimp != 0,
+              "M4: Re-import DH agreed PLAINTEXTKEYBLOB succeeds");
+        pDestroyKey(hprov, hreimp);
+        pDestroyKey(hprov, hagree);
+        free(pubA);
+        pDestroyKey(hprov, hdhA);
+        (void)hdhB;
     }
 
-    /* 5. Named container NEWKEYSET / EXISTS / DELETEKEYSET */
+    /* 5. Named container NEWKEYSET / EXISTS / M4 reopen preserves CRYPT_EXPORTABLE / DELETEKEYSET */
     {
         HCRYPTPROV hc1 = 0, hc2 = 0;
         CHECK(pAcquire(&hc1, "TitaniaDssTestCont431", CRYPT_NEWKEYSET, &vt) && hc1 != 0, "NEWKEYSET");
         CHECK(!pAcquire(&hc2, "TitaniaDssTestCont431", CRYPT_NEWKEYSET, &vt) && GetLastError() == (DWORD)NTE_EXISTS,
               "Duplicate NEWKEYSET fails NTE_EXISTS");
+        HCRYPTKEY hks = 0;
+        CHECK(pGenKey(hc1, AT_SIGNATURE, (1024u << 16) | CRYPT_EXPORTABLE, &hks) && hks != 0,
+              "M4: GenKey exportable AT_SIGNATURE in named container");
+        pDestroyKey(hc1, hks);
         CHECK(pRelease(hc1, 0), "Release named container");
+
+        /* Reopen container and verify AT_SIGNATURE retained CRYPT_EXPORTABLE (PRIVATEKEYBLOB succeeds) */
+        CHECK(pAcquire(&hc2, "TitaniaDssTestCont431", 0, &vt) && hc2 != 0, "M4: Reopen named container");
+        HCRYPTKEY hks2 = 0;
+        CHECK(pGetUserKey(hc2, AT_SIGNATURE, &hks2) && hks2 != 0, "M4: GetUserKey after reopen");
+        DWORD priv_len = 0;
+        CHECK(pExportKey(hc2, hks2, 0, PRIVATEKEYBLOB, 0, NULL, &priv_len) && priv_len > 100,
+              "M4: Export PRIVATEKEYBLOB after container reopen succeeds (len=%lu)", (unsigned long)priv_len);
+        pDestroyKey(hc2, hks2);
+        CHECK(pRelease(hc2, 0), "Release reopened container");
+
         CHECK(pAcquire(&hc2, "TitaniaDssTestCont431", CRYPT_DELETEKEYSET, &vt), "DELETEKEYSET");
         CHECK(!pAcquire(&hc2, "TitaniaDssTestCont431", 0, &vt) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
               "Open deleted container fails NTE_BAD_KEYSET");

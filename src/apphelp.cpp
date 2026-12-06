@@ -332,20 +332,22 @@ struct alignas(8) DB_INFORMATION_ {
     alignas(8) ULONGLONG qwTimeStamp;
 };
 
-struct alignas(8) APPHELP_DATA_ {
+struct APPHELP_DATA_ {
     DWORD  dwFlags;
-    DWORD  dwProblemSeverity;
+    DWORD  dwSeverity;
     DWORD  dwHTMLHelpID;
-    TAGREF trApphelp;
-    GUID   guidDB;
-    GUID   guidID;
+    LPWSTR szAppName;
+    TAGREF trExe;
+    LPWSTR szURL;
+    LPWSTR szLink;
     LPWSTR szAppTitle;
-    LPWSTR szVendor;
-    LPWSTR szSummary;
-    LPWSTR szLinkText;
-    LPWSTR szLinkURL;
     LPWSTR szContact;
+    LPWSTR szDetails;
+    DWORD  dwData;
+    BOOL   bSPEntry;
 };
+static_assert(sizeof(APPHELP_DATA_) == (TT_64 ? 80 : 48), "APPHELP_DATA ABI size");
+static_assert(offsetof(APPHELP_DATA_, trExe) == (TT_64 ? 24 : 16), "APPHELP_DATA trExe offset");
 
 #pragma pack(push, 1)
 struct INDEX_RECORD_ {
@@ -693,6 +695,32 @@ void pdb_ensure_strtab_locked(PdbEntry &e)
     e.strtab_scanned = true;
 }
 
+/* Alignment-safe UTF-16LE NUL scan over raw byte buffer */
+bool scan_u16_nul(const BYTE *base, size_t byte_len, size_t *out_chars)
+{
+    if (byte_len < sizeof(WCHAR) || (byte_len & 1u)) return false;
+    size_t max_w = byte_len / sizeof(WCHAR);
+    for (size_t i = 0; i < max_w; i++) {
+        WCHAR ch = 0;
+        memcpy(&ch, base + i * sizeof(WCHAR), sizeof(WCHAR));
+        if (ch == 0) {
+            if (out_chars) *out_chars = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::u16string u16_copy_unaligned(const void *p, size_t n)
+{
+    std::u16string out;
+    if (n && p) {
+        out.resize(n);
+        memcpy(out.data(), p, n * sizeof(WCHAR));
+    }
+    return out;
+}
+
 /* Returns pointer into PdbEntry::data (or strtab_bytes while writing) and char count excluding NUL */
 const WCHAR *pdb_get_string_ptr_locked(PdbEntry &e, TAGID ti, size_t *out_chars = nullptr)
 {
@@ -703,14 +731,9 @@ const WCHAR *pdb_get_string_ptr_locked(PdbEntry &e, TAGID ti, size_t *out_chars 
         return nullptr;
     WORD ttype = tag & TAG_TYPE_MASK_;
     if (ttype == TAG_TYPE_STRING_) {
-        if (dlen < sizeof(WCHAR) || (dlen & 1u)) return nullptr;
-        const WCHAR *ptr = (const WCHAR *)(e.data.data() + (size_t)ti + hdr);
-        size_t max_w = dlen / sizeof(WCHAR);
-        size_t slen = 0;
-        while (slen < max_w && ptr[slen] != 0) slen++;
-        if (slen == max_w) return nullptr; /* require NUL terminator */
-        if (out_chars) *out_chars = slen;
-        return ptr;
+        const BYTE *base = e.data.data() + (size_t)ti + hdr;
+        if (!scan_u16_nul(base, dlen, out_chars)) return nullptr;
+        return (const WCHAR *)base;
     }
     if (ttype == TAG_TYPE_STRINGREF_) {
         if (dlen != sizeof(DWORD)) return nullptr;
@@ -721,15 +744,10 @@ const WCHAR *pdb_get_string_ptr_locked(PdbEntry &e, TAGID ti, size_t *out_chars 
             size_t shdr = 0, sdlen = 0;
             if (!sdb_parse_tag_header(e.strtab_bytes, (size_t)ref, e.strtab_bytes.size(), &stag, &shdr, &sdlen))
                 return nullptr;
-            if ((stag & TAG_TYPE_MASK_) != TAG_TYPE_STRING_ || sdlen < sizeof(WCHAR) || (sdlen & 1u))
-                return nullptr;
-            const WCHAR *ptr = (const WCHAR *)(e.strtab_bytes.data() + (size_t)ref + shdr);
-            size_t max_w = sdlen / sizeof(WCHAR);
-            size_t slen = 0;
-            while (slen < max_w && ptr[slen] != 0) slen++;
-            if (slen == max_w) return nullptr;
-            if (out_chars) *out_chars = slen;
-            return ptr;
+            if ((stag & TAG_TYPE_MASK_) != TAG_TYPE_STRING_) return nullptr;
+            const BYTE *base = e.strtab_bytes.data() + (size_t)ref + shdr;
+            if (!scan_u16_nul(base, sdlen, out_chars)) return nullptr;
+            return (const WCHAR *)base;
         }
         pdb_ensure_strtab_locked(e);
         if (!e.cached_strtab_data_off || ref >= e.cached_strtab_data_len) return nullptr;
@@ -741,15 +759,10 @@ const WCHAR *pdb_get_string_ptr_locked(PdbEntry &e, TAGID ti, size_t *out_chars 
         size_t shdr = 0, sdlen = 0;
         if (!sdb_parse_tag_header(e.data, item_off, item_limit, &stag, &shdr, &sdlen))
             return nullptr;
-        if ((stag & TAG_TYPE_MASK_) != TAG_TYPE_STRING_ || sdlen < sizeof(WCHAR) || (sdlen & 1u))
-            return nullptr;
-        const WCHAR *ptr = (const WCHAR *)(e.data.data() + item_off + shdr);
-        size_t max_w = sdlen / sizeof(WCHAR);
-        size_t slen = 0;
-        while (slen < max_w && ptr[slen] != 0) slen++;
-        if (slen == max_w) return nullptr;
-        if (out_chars) *out_chars = slen;
-        return ptr;
+        if ((stag & TAG_TYPE_MASK_) != TAG_TYPE_STRING_) return nullptr;
+        const BYTE *base = e.data.data() + item_off + shdr;
+        if (!scan_u16_nul(base, sdlen, out_chars)) return nullptr;
+        return (const WCHAR *)base;
     }
     return nullptr;
 }
@@ -785,8 +798,7 @@ TAGID pdb_find_first_named_tag_locked(PdbEntry &e, TAGID parent, TAG find_tag, T
             size_t nlen = 0;
             const WCHAR *ns = pdb_get_string_ptr_locked(e, nti, &nlen);
             if (ns) {
-                std::u16string got((const char16_t *)ns, nlen);
-                if (u16_ascii_ieq(got, want_name)) return cur;
+                if (u16_ascii_ieq(u16_copy_unaligned(ns, nlen), want_name)) return cur;
             }
         }
         cur = pdb_find_next_tag_locked(e, parent, cur);
@@ -1742,7 +1754,7 @@ static WINAPI BOOL tt_SdbReadStringTag(PDB pdb, TAGID ti, LPWSTR buf, DWORD buf_
         size_t n = 0;
         const WCHAR *ptr = pdb_get_string_ptr_locked(it->second, ti, &n);
         if (ptr) {
-            val.assign((const char16_t *)ptr, n);
+            val = u16_copy_unaligned(ptr, n);
             found = true;
         }
     }
@@ -1776,7 +1788,8 @@ static WINAPI BOOL tt_SdbDeclareIndex(PDB pdb, TAG tWhich, TAG tKey, DWORD dwEnt
     }
     pthread_mutex_lock(&pdb_lock);
     auto it = pdb_handles.find((uintptr_t)pdb);
-    if (it == pdb_handles.end() || !it->second.for_write || it->second.indexes_header_written) {
+    if (it == pdb_handles.end() || !it->second.for_write || it->second.indexes_header_written ||
+        it->second.data.size() > SDB_HEADER_SIZE_ || !it->second.open_lists.empty()) {
         pthread_mutex_unlock(&pdb_lock);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1941,6 +1954,7 @@ static WINAPI BOOL tt_SdbWriteQWORDTag(PDB pdb, TAG tag, ULONGLONG val)
 static WINAPI BOOL tt_SdbWriteBinaryTag(PDB pdb, TAG tag, const BYTE *data, DWORD size)
 {
     if (!pdb || (tag & TAG_TYPE_MASK_) != TAG_TYPE_BINARY_) return FALSE;
+    if (size > MAX_SDB_FILE_BYTES_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size > 0 && (!data || !tt_mem_readable(data, size))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -2011,11 +2025,9 @@ static WINAPI BOOL tt_SdbWriteStringRefTag(PDB pdb, TAG tag, TAGID tiRef)
 static WINAPI BOOL tt_SdbWriteStringTagDirect(PDB pdb, TAG tag, LPCWSTR str)
 {
     if (!pdb || !str) return FALSE;
-    WORD ttype = tag & TAG_TYPE_MASK_;
-    if (ttype != TAG_TYPE_STRING_ && ttype != TAG_TYPE_STRINGREF_) return FALSE;
+    if ((tag & TAG_TYPE_MASK_) != TAG_TYPE_STRING_) return FALSE;
     std::u16string s;
     if (!read_wstr(str, s)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    WORD actual_tag = (WORD)((tag & ~TAG_TYPE_MASK_) | TAG_TYPE_STRING_);
     DWORD byte_len = (DWORD)((s.size() + 1) * sizeof(WCHAR));
     WCHAR nul = 0;
     pthread_mutex_lock(&pdb_lock);
@@ -2023,7 +2035,7 @@ static WINAPI BOOL tt_SdbWriteStringTagDirect(PDB pdb, TAG tag, LPCWSTR str)
     bool ok = false;
     if (it != pdb_handles.end() && it->second.for_write && pdb_flush_indexes_header_locked(it->second)) {
         size_t saved = it->second.data.size();
-        ok = pdb_append_bytes(it->second, &actual_tag, 2) &&
+        ok = pdb_append_bytes(it->second, &tag, 2) &&
              pdb_append_bytes(it->second, &byte_len, 4) &&
              (s.empty() || pdb_append_bytes(it->second, s.data(), s.size() * sizeof(WCHAR))) &&
              pdb_append_bytes(it->second, &nul, sizeof(WCHAR));
@@ -2210,7 +2222,7 @@ static WINAPI TAGID tt_SdbFindFirstStringIndexedTag(PDB pdb, TAG tWhich, TAG tKe
                         TAGID kt = pdb_find_first_tag_locked(e, rec.tiRef, tKey);
                         size_t nlen = 0;
                         const WCHAR *ns = kt != TAGID_NULL_ ? pdb_get_string_ptr_locked(e, kt, &nlen) : nullptr;
-                        if (ns && u16_ascii_ieq(std::u16string((const char16_t *)ns, nlen), want)) {
+                        if (ns && u16_ascii_ieq(u16_copy_unaligned(ns, nlen), want)) {
                             fi.dwIndexRec = (DWORD)r;
                             fi.tiEndIndex = (DWORD)tKey;
                             fi.tiCurrent = rec.tiRef;
@@ -2265,7 +2277,7 @@ static WINAPI TAGID tt_SdbFindNextStringIndexedTag(PDB pdb, FIND_INFO_ *pFindInf
                     TAGID kt = pdb_find_first_tag_locked(e, rec.tiRef, tKey);
                     size_t nlen = 0;
                     const WCHAR *ns = kt != TAGID_NULL_ ? pdb_get_string_ptr_locked(e, kt, &nlen) : nullptr;
-                    if (ns && u16_ascii_ieq(std::u16string((const char16_t *)ns, nlen), want)) {
+                    if (ns && u16_ascii_ieq(u16_copy_unaligned(ns, nlen), want)) {
                         fi.dwIndexRec = (DWORD)r;
                         fi.tiCurrent = rec.tiRef;
                         res = rec.tiRef;
@@ -2279,7 +2291,7 @@ static WINAPI TAGID tt_SdbFindNextStringIndexedTag(PDB pdb, FIND_INFO_ *pFindInf
                 TAGID kt = pdb_find_first_tag_locked(e, cur, tKey);
                 size_t nlen = 0;
                 const WCHAR *ns = kt != TAGID_NULL_ ? pdb_get_string_ptr_locked(e, kt, &nlen) : nullptr;
-                if (ns && u16_ascii_ieq(std::u16string((const char16_t *)ns, nlen), want)) {
+                if (ns && u16_ascii_ieq(u16_copy_unaligned(ns, nlen), want)) {
                     fi.tiCurrent = cur;
                     res = cur;
                     break;
@@ -2598,20 +2610,28 @@ static WINAPI LPWSTR tt_SdbStringDuplicate(LPCWSTR src)
 static WINAPI BOOL tt_SdbStringReplace(LPCWSTR szSource, LPCWSTR szOld, LPCWSTR szNew, LPWSTR szDest, DWORD cchDest)
 {
     if (!szSource || !szOld || !szNew || !szDest || cchDest == 0) return FALSE;
+    constexpr size_t MAX_REPLACE_CHARS = 1048576u;
+    size_t max_chars = std::min<size_t>((size_t)cchDest - 1u, MAX_REPLACE_CHARS);
     std::u16string src, old_s, new_s;
     if (!read_wstr(szSource, src) || !read_wstr(szOld, old_s) || !read_wstr(szNew, new_s)) return FALSE;
     std::u16string out;
     if (old_s.empty()) {
+        if (src.size() > max_chars) return FALSE;
         out = src;
     } else {
         size_t pos = 0;
         while (pos < src.size()) {
             size_t hit = src.find(old_s, pos);
             if (hit == std::u16string::npos) {
-                out.append(src, pos, src.size() - pos);
+                size_t rem = src.size() - pos;
+                if (rem > max_chars - out.size()) return FALSE;
+                out.append(src, pos, rem);
                 break;
             }
-            out.append(src, pos, hit - pos);
+            size_t prefix = hit - pos;
+            if (prefix > max_chars - out.size()) return FALSE;
+            out.append(src, pos, prefix);
+            if (new_s.size() > max_chars - out.size()) return FALSE;
             out.append(new_s);
             pos = hit + old_s.size();
         }
@@ -2627,8 +2647,9 @@ static WINAPI BOOL tt_SdbStringReplace(LPCWSTR szSource, LPCWSTR szOld, LPCWSTR 
 static WINAPI BOOL tt_SdbStringReplaceArray(LPCWSTR szSource, const LPCWSTR *rgOld, const LPCWSTR *rgNew,
                                             DWORD count, LPWSTR szDest, DWORD cchDest)
 {
-    if (!szSource || !szDest || cchDest == 0) return FALSE;
+    if (!szSource || !szDest || cchDest == 0 || count > 256u) return FALSE;
     if (count > 0 && (!rgOld || !rgNew)) return FALSE;
+    constexpr size_t MAX_INTERMEDIATE_CHARS = 1048576u;
     std::u16string cur;
     if (!read_wstr(szSource, cur)) return FALSE;
     for (DWORD i = 0; i < count; i++) {
@@ -2644,8 +2665,16 @@ static WINAPI BOOL tt_SdbStringReplaceArray(LPCWSTR szSource, const LPCWSTR *rgO
         size_t pos = 0;
         while (pos < cur.size()) {
             size_t hit = cur.find(old_s, pos);
-            if (hit == std::u16string::npos) { next.append(cur, pos, cur.size() - pos); break; }
-            next.append(cur, pos, hit - pos);
+            if (hit == std::u16string::npos) {
+                size_t rem = cur.size() - pos;
+                if (rem > MAX_INTERMEDIATE_CHARS - next.size()) return FALSE;
+                next.append(cur, pos, rem);
+                break;
+            }
+            size_t prefix = hit - pos;
+            if (prefix > MAX_INTERMEDIATE_CHARS - next.size()) return FALSE;
+            next.append(cur, pos, prefix);
+            if (new_s.size() > MAX_INTERMEDIATE_CHARS - next.size()) return FALSE;
             next.append(new_s);
             pos = hit + old_s.size();
         }
@@ -2691,68 +2720,74 @@ static WINAPI BOOL tt_SdbGetDatabaseVersion(LPCWSTR path, DWORD *pdwMajor, DWORD
     return TRUE;
 }
 
-static WINAPI BOOL tt_SdbGetDatabaseInformation(PDB pdb, DB_INFORMATION_ **ppInfo)
+static WINAPI BOOL tt_SdbGetDatabaseInformation(PDB pdb, DB_INFORMATION_ *pInfo)
 {
-    if (!pdb || !ppInfo || !tt_mem_writable(ppInfo, sizeof(DB_INFORMATION_ *))) return FALSE;
-    DB_INFORMATION_ *info = (DB_INFORMATION_ *)guest_heap_alloc(sizeof(DB_INFORMATION_));
-    if (!info) return FALSE;
+    if (!pdb || !pInfo || !tt_mem_writable(pInfo, sizeof(DB_INFORMATION_))) return FALSE;
+    DB_INFORMATION_ info{};
     pthread_mutex_lock(&pdb_lock);
     auto it = pdb_handles.find((uintptr_t)pdb);
     bool ok = false;
     std::u16string desc;
     if (it != pdb_handles.end() && it->second.data.size() >= SDB_HEADER_SIZE_) {
         PdbEntry &e = it->second;
-        memcpy(&info->dwMajor, e.data.data(), 4);
-        memcpy(&info->dwMinor, e.data.data() + 4, 4);
+        memcpy(&info.dwMajor, e.data.data(), 4);
+        memcpy(&info.dwMinor, e.data.data() + 4, 4);
         TAGID ti_db = pdb_find_first_tag_locked(e, TAGID_ROOT_, TAG_DATABASE_);
         if (ti_db != TAGID_NULL_) {
             TAGID ti_id = pdb_find_first_tag_locked(e, ti_db, TAG_DATABASE_ID_);
             if (ti_id != TAGID_NULL_) {
-                if (pdb_read_binary_locked(e, ti_id, (BYTE *)&info->guidDB, sizeof(GUID)))
-                    info->dwFlags |= 1u;
+                if (pdb_read_binary_locked(e, ti_id, (BYTE *)&info.guidDB, sizeof(GUID)))
+                    info.dwFlags |= 1u;
             }
             TAGID ti_name = pdb_find_first_tag_locked(e, ti_db, TAG_NAME_);
             if (ti_name != TAGID_NULL_) {
                 size_t nlen = 0;
                 const WCHAR *ns = pdb_get_string_ptr_locked(e, ti_name, &nlen);
-                if (ns) desc.assign((const char16_t *)ns, nlen);
+                if (ns) {
+                    desc.resize(nlen);
+                    if (nlen) memcpy(desc.data(), ns, nlen * sizeof(WCHAR));
+                }
             }
             TAGID ti_time = pdb_find_first_tag_locked(e, ti_db, TAG_TIME_);
             if (ti_time != TAGID_NULL_)
-                info->qwTimeStamp = pdb_read_qword_locked(e, ti_time, 0);
+                info.qwTimeStamp = pdb_read_qword_locked(e, ti_time, 0);
             TAGID ti_plat = pdb_find_first_tag_locked(e, ti_db, TAG_OS_PLATFORM_);
             if (ti_plat != TAGID_NULL_)
-                info->dwOSPlatform = pdb_read_dword_locked(e, ti_plat, 0);
+                info.dwOSPlatform = pdb_read_dword_locked(e, ti_plat, 0);
         }
         ok = true;
     }
     pthread_mutex_unlock(&pdb_lock);
-    if (!ok) { guest_heap_free(info); return FALSE; }
+    if (!ok) return FALSE;
     if (!desc.empty()) {
         WCHAR *s = (WCHAR *)guest_heap_alloc((desc.size() + 1) * sizeof(WCHAR));
         if (s) {
             memcpy(s, desc.data(), desc.size() * sizeof(WCHAR));
             s[desc.size()] = 0;
-            info->pszDescription = s;
+            info.pszDescription = s;
         }
     }
-    store_ptr(ppInfo, info);
+    memcpy(pInfo, &info, sizeof(info));
     return TRUE;
 }
 
 static WINAPI void tt_SdbFreeDatabaseInformation(DB_INFORMATION_ *pInfo)
 {
-    if (!pInfo) return;
-    if (tt_mem_readable(pInfo, sizeof(DB_INFORMATION_)) && pInfo->pszDescription)
-        guest_heap_free(pInfo->pszDescription);
-    guest_heap_free(pInfo);
+    if (!pInfo || !tt_mem_writable(pInfo, sizeof(DB_INFORMATION_))) return;
+    DB_INFORMATION_ info{};
+    memcpy(&info, pInfo, sizeof(info));
+    if (info.pszDescription) {
+        guest_heap_free(info.pszDescription);
+        info.pszDescription = nullptr;
+        memcpy(pInfo, &info, sizeof(info));
+    }
 }
 
-static WINAPI BOOL tt_SdbGetDatabaseInformationByName(LPCWSTR path, DB_INFORMATION_ **ppInfo)
+static WINAPI BOOL tt_SdbGetDatabaseInformationByName(LPCWSTR path, DB_INFORMATION_ *pInfo)
 {
     PDB pdb = tt_SdbOpenDatabase(path, SDB_PATH_DOS_);
     if (!pdb) return FALSE;
-    BOOL ok = tt_SdbGetDatabaseInformation(pdb, ppInfo);
+    BOOL ok = tt_SdbGetDatabaseInformation(pdb, pInfo);
     tt_SdbCloseDatabase(pdb);
     return ok;
 }
@@ -2923,7 +2958,7 @@ static WINAPI BOOL tt_SdbGetMatchingExe(HSDB hsdb, LPCWSTR path, LPCWSTR module_
                         TAGID ti_name = pdb_find_first_tag_locked(pe, cur, TAG_NAME_);
                         size_t nlen = 0;
                         const WCHAR *ns = ti_name != TAGID_NULL_ ? pdb_get_string_ptr_locked(pe, ti_name, &nlen) : nullptr;
-                        if (ns && u16_ascii_ieq(std::u16string((const char16_t *)ns, nlen), target_name)) {
+                        if (ns && u16_ascii_ieq(u16_copy_unaligned(ns, nlen), target_name)) {
                             qr.atrExes[qr.dwExeCount] = slot_mask | cur;
                             qr.rgGuidDB[qr.dwExeCount] = db_guid;
                             if (qr.dwExeCount == 0) {
@@ -3085,18 +3120,28 @@ static WINAPI BOOL tt_SdbGetFileAttributes(LPCWSTR lpwszFileName, ATTRINFO_ **pp
         memcpy(&lfanew, head.data() + 60, 4);
         size_t opt_off = 0, pe_csum_end = 0;
         if (tt::checked_add((size_t)lfanew, (size_t)24, &opt_off) &&
-            tt::checked_add(opt_off, (size_t)68, &pe_csum_end) &&
-            pe_csum_end <= head.size()) {
-            DWORD tstamp = 0, pe_csum = 0;
+            opt_off <= head.size()) {
+            DWORD tstamp = 0;
             memcpy(&tstamp, head.data() + lfanew + 8, 4);
             attrs[4].dwFlags = ATTRIBUTE_AVAILABLE_;
             attrs[4].dwAttr  = tstamp;
-            DWORD link_ver = ((DWORD)head[opt_off + 2] << 8) | (DWORD)head[opt_off + 3];
-            attrs[5].dwFlags = ATTRIBUTE_AVAILABLE_;
-            attrs[5].dwAttr  = link_ver;
-            memcpy(&pe_csum, head.data() + opt_off + 64, 4);
-            attrs[3].dwFlags = ATTRIBUTE_AVAILABLE_;
-            attrs[3].dwAttr  = pe_csum;
+            WORD opt_sz = 0;
+            memcpy(&opt_sz, head.data() + lfanew + 20, 2);
+            if (opt_sz >= 68 &&
+                tt::checked_add(opt_off, (size_t)68, &pe_csum_end) &&
+                pe_csum_end <= head.size()) {
+                WORD opt_magic = 0;
+                memcpy(&opt_magic, head.data() + opt_off, 2);
+                if (opt_magic == 0x10Bu /* PE32 */ || opt_magic == 0x20Bu /* PE32+ */) {
+                    DWORD link_ver = ((DWORD)head[opt_off + 2] << 8) | (DWORD)head[opt_off + 3];
+                    attrs[5].dwFlags = ATTRIBUTE_AVAILABLE_;
+                    attrs[5].dwAttr  = link_ver;
+                    DWORD pe_csum = 0;
+                    memcpy(&pe_csum, head.data() + opt_off + 64, 4);
+                    attrs[3].dwFlags = ATTRIBUTE_AVAILABLE_;
+                    attrs[3].dwAttr  = pe_csum;
+                }
+            }
         }
     }
 
@@ -3471,11 +3516,11 @@ static WINAPI BOOL tt_SdbReadApphelpData(HSDB hsdb, TAGREF trApphelp, APPHELP_DA
     PDB pdb = nullptr; TAGID ti = TAGID_NULL_;
     if (!sdb_resolve_tagref(hsdb, trApphelp, &pdb, &ti)) return FALSE;
     APPHELP_DATA_ ad{};
-    ad.trApphelp = trApphelp;
+    ad.trExe = trApphelp;
     TAGID t = tt_SdbFindFirstTag(pdb, ti, TAG_HTMLHELPID_);
     if (t != TAGID_NULL_) ad.dwHTMLHelpID = tt_SdbReadDWORDTag(pdb, t, 0);
     t = tt_SdbFindFirstTag(pdb, ti, TAG_PROBLEMSEVERITY_);
-    if (t != TAGID_NULL_) ad.dwProblemSeverity = tt_SdbReadDWORDTag(pdb, t, 0);
+    if (t != TAGID_NULL_) ad.dwSeverity = tt_SdbReadDWORDTag(pdb, t, 0);
     memcpy(pData, &ad, sizeof(ad));
     return TRUE;
 }
@@ -3492,7 +3537,7 @@ static WINAPI BOOL tt_SdbReadApphelpDetailsData(PDB pdb, APPHELP_DATA_ *pData)
         TAGID ti_hid = tt_SdbFindFirstTag(pdb, ti_ah, TAG_HTMLHELPID_);
         if (ti_hid != TAGID_NULL_ && tt_SdbReadDWORDTag(pdb, ti_hid, 0) == ad.dwHTMLHelpID) {
             TAGID ti_sev = tt_SdbFindFirstTag(pdb, ti_ah, TAG_PROBLEMSEVERITY_);
-            if (ti_sev != TAGID_NULL_) ad.dwProblemSeverity = tt_SdbReadDWORDTag(pdb, ti_sev, ad.dwProblemSeverity);
+            if (ti_sev != TAGID_NULL_) ad.dwSeverity = tt_SdbReadDWORDTag(pdb, ti_sev, ad.dwSeverity);
             memcpy(pData, &ad, sizeof(ad));
             return TRUE;
         }
@@ -3519,13 +3564,21 @@ static WINAPI HANDLE tt_SdbOpenApphelpInformation(const GUID *pguidDB, const GUI
     GUID gdb{}, gid{};
     if (!read_guid(pguidDB, &gdb) || !read_guid(pguidID, &gid)) return nullptr;
     pthread_mutex_lock(&apphelp_info_lock);
-    uint32_t id = apphelp_info_next_id++;
-    if (!id) id = apphelp_info_next_id++;
-    uintptr_t tok = (uintptr_t)(0x41480000u | (id & 0xFFFFu));
-    ApphelpInfoHandle h{};
-    h.guid_db = gdb;
-    h.guid_id = gid;
-    apphelp_info_handles.emplace(tok, std::move(h));
+    uintptr_t tok = 0;
+    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+        uint32_t id = apphelp_info_next_id++;
+        if (!id) id = apphelp_info_next_id++;
+        uintptr_t cand = (uintptr_t)(0x41480000u ^ (id & 0xFFFFu));
+        if (id > 0xFFFFu) cand = (uintptr_t)(0x42000000u | (id & 0x00FFFFFFu));
+        if (cand && apphelp_info_handles.find(cand) == apphelp_info_handles.end()) {
+            ApphelpInfoHandle h{};
+            h.guid_db = gdb;
+            h.guid_id = gid;
+            apphelp_info_handles.emplace(cand, std::move(h));
+            tok = cand;
+            break;
+        }
+    }
     pthread_mutex_unlock(&apphelp_info_lock);
     return (HANDLE)tok;
 }
