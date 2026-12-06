@@ -393,17 +393,45 @@ WINAPI BOOLEAN tt_RtlDosPathNameToNtPathName_U(const WCHAR *dos, UNICODE_STRING 
 {
     return tt_RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, part, cd) == ST_SUCCESS;
 }
-/* RTL_RELATIVE_NAME_U { UNICODE_STRING RelativeName; HANDLE ContainingDirectory; void *CurDirRef; } */
+/* RTL_RELATIVE_NAME_U { UNICODE_STRING RelativeName; HANDLE ContainingDirectory; RTLP_CURDIR_REF *CurDirRef; } */
+struct RTLP_CURDIR_REF_ {
+    LONG RefCount;
+    HANDLE Handle;
+};
+static_assert(sizeof(RTLP_CURDIR_REF_) == (TT_64 ? 16 : 8), "RTLP_CURDIR_REF layout");
+struct RTL_RELATIVE_NAME_U_ {
+    UNICODE_STRING RelativeName;
+    HANDLE ContainingDirectory;
+    RTLP_CURDIR_REF_ *CurDirRef;
+};
+static_assert(sizeof(RTL_RELATIVE_NAME_U_) == (TT_64 ? 32 : 16), "RTL_RELATIVE_NAME_U layout");
+
 WINAPI NTSTATUS_ tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
 {
-    if (rel) memset(rel, 0, sizeof(UNICODE_STRING) + 2 * sizeof(void *));
+    if (rel) memset(rel, 0, sizeof(RTL_RELATIVE_NAME_U_));
     return dos_to_nt(dos, nt, part);
 }
 WINAPI BOOLEAN tt_RtlDosPathNameToRelativeNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
 {
     return tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(dos, nt, part, rel) == ST_SUCCESS;
 }
-WINAPI void tt_RtlReleaseRelativeName(void *rel) { (void)rel; }   /* nothing is held: no directory handle is ever given out */
+WINAPI void tt_RtlReleaseRelativeName(void *rel_ptr)
+{
+    RTL_RELATIVE_NAME_U_ *rel = (RTL_RELATIVE_NAME_U_ *)rel_ptr;
+    if (!rel) return;
+    RTLP_CURDIR_REF_ *ref = rel->CurDirRef;
+    rel->CurDirRef = NULL;
+    rel->ContainingDirectory = NULL;
+    if (ref && __atomic_sub_fetch(&ref->RefCount, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (ref->Handle && ref->Handle != (HANDLE)(intptr_t)-1) {
+            typedef NTSTATUS_ (WINAPI *ntclose_t)(HANDLE);
+            static void *ntclose_slot_;
+            auto pNtClose = (ntclose_t)tt_cached_builtin(&ntclose_slot_, "ntdll", "NtClose");
+            if (pNtClose) pNtClose(ref->Handle);
+        }
+        tt_heap_free(ref);
+    }
+}
 WINAPI BOOLEAN tt_RtlDoesFileExists_U(const WCHAR *name)
 {
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
