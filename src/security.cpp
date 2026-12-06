@@ -9,6 +9,8 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "security_internal.h"
+#include <sys/random.h>
+#include <time.h>
 
 DWORD tt_sec::map_generic(DWORD m, const GENERIC_MAPPING_ *g)
 {
@@ -1126,3 +1128,262 @@ TT_EXPORTS("advapi32", security_security, TT_X(ImpersonateAnonymousToken), TT_X(
     TT_X(IsWellKnownSid), TT_X(CreateWellKnownSid), TT_X(ConvertSidToStringSidW), TT_X(ConvertSidToStringSidA))
 /* kernelbase (and api-ms-win-security-base-l1-2-0) only: GetProcAddress on kernel32 and advapi32 fails (loader.cpp) */
 TT_EXPORTS("kernelbase", security_kb, TT_X(CheckTokenMembershipEx))
+
+/* ------------------------------------------------------------------ ntdll token, LUID & UUID syscalls */
+
+bool tt_token_pseudo_ref(HANDLE h, void **tok_out, DWORD *err)
+{
+    DWORD e = 0;
+    token *t = token_of(h, 0, &e);
+    if (err) *err = e;
+    if (!t) return false;
+    *tok_out = t;
+    return true;
+}
+
+static NTSTATUS_S sec_token_err_to_nt(HANDLE h, DWORD err)
+{
+    if (err == ERROR_ACCESS_DENIED) return (NTSTATUS_S)0xC0000022;
+    if (err == ERROR_NO_TOKEN) return (NTSTATUS_S)0xC000007C;
+    LONG_PTR v = (LONG_PTR)h;
+    if (v == -1 || v == -2) return (NTSTATUS_S)0xC0000024;
+    if (v > 0) {
+        tt::Ref any = tt::handle(h, 0);
+        if (any && (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K'))
+            return (NTSTATUS_S)0xC0000024;
+    }
+    return (NTSTATUS_S)0xC0000008;
+}
+
+static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(equal, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
+    DWORD err1 = 0, err2 = 0;
+    token *t1 = token_of(h1, 0x8 /* TOKEN_QUERY */, &err1);
+    if (!t1) return sec_token_err_to_nt(h1, err1);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u1 = { t1 };
+    token *t2 = token_of(h2, 0x8 /* TOKEN_QUERY */, &err2);
+    if (!t2) return sec_token_err_to_nt(h2, err2);
+    Unref u2 = { t2 };
+    if (t1 == t2) {
+        BOOLEAN eq = 1;
+        memcpy(equal, &eq, sizeof eq);
+        return 0;
+    }
+    token *lo = t1 < t2 ? t1 : t2;
+    token *hi = t1 < t2 ? t2 : t1;
+    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    bool same = ((t1->kind & IMP_ANONYMOUS) == (t2->kind & IMP_ANONYMOUS)) &&
+                ((t1->deny_only & 0x80000000u) == (t2->deny_only & 0x80000000u)) &&
+                (t1->elevated == t2->elevated) &&
+                (token_il(t1) == token_il(t2)) &&
+                (t1->session1 == t2->session1) &&
+                (t1->nprivs == t2->nprivs) &&
+                ((t1->nrestrict != 0) == (t2->nrestrict != 0));
+    if (same) {
+        group_def g1[MAX_GROUPS], g2[MAX_GROUPS];
+        int n1 = token_groups(t1, g1), n2 = token_groups(t2, g2);
+        if (n1 != n2) same = false;
+        for (int i = 0; same && i < n1; i++) {
+            if (!sid_eq(g1[i].sid.b, g2[i].sid.b) ||
+                ((g1[i].attrs & 0x34u) != (g2[i].attrs & 0x34u)))
+                same = false;
+        }
+    }
+    if (same && t1->nrestrict > 0) {
+        auto has_sid = [](const std::vector<sid_buf> &v, const BYTE *s) {
+            for (const sid_buf &b : v) if (sid_eq(b.b, s)) return true;
+            return false;
+        };
+        for (const sid_buf &s : t1->restrict_sids) if (!has_sid(t2->restrict_sids, s.b)) { same = false; break; }
+        for (const sid_buf &s : t2->restrict_sids) if (same && !has_sid(t1->restrict_sids, s.b)) { same = false; break; }
+    }
+    if (same) {
+        for (int i = 0; i < t1->nprivs; i++) {
+            int j = priv_index(t2, t1->p[i].luid);
+            if (j < 0 || ((t1->p[i].attrs & 2u) != (t2->p[j].attrs & 2u))) { same = false; break; }
+        }
+    }
+    BOOLEAN eq = same ? 1 : 0;
+    memcpy(equal, &eq, sizeof eq);
+    return 0;
+}
+
+static WINAPI NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(luid, sizeof(LUID_), &pst)) return (NTSTATUS_S)pst;
+    static uint64_t next_nt_luid = 0x100000ull;
+    uint64_t v = __atomic_add_fetch(&next_nt_luid, 1, __ATOMIC_RELAXED);
+    LUID_ out = { (DWORD)(v & 0xFFFFFFFFu), (LONG)(v >> 32) };
+    memcpy(luid, &out, sizeof out);
+    return 0;
+}
+
+static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out, ULONG *seq_out, BYTE *seed_out)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(time_out, sizeof(uint64_t), &pst) ||
+        !tt_probe_write_range(range_out, sizeof(ULONG), &pst) ||
+        !tt_probe_write_range(seq_out, sizeof(ULONG), &pst) ||
+        !tt_probe_write_range(seed_out, 6, &pst))
+        return (NTSTATUS_S)pst;
+    static pthread_mutex_t uuid_lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool uuid_inited = false;
+    static uint64_t uuid_last_end = 0;
+    static ULONG uuid_seq = 0;
+    static BYTE uuid_seed[6] = {};
+    constexpr ULONG kUuidRange = 10000;
+    uint64_t t = 0;
+    ULONG seq = 0;
+    BYTE seed[6] = {};
+    {
+        tt::ScopedLock l(uuid_lock);
+        if (!uuid_inited) {
+            BYTE rnd[8] = {};
+            ssize_t got = getrandom(rnd, sizeof rnd, 0);
+            if (got != (ssize_t)sizeof rnd) {
+                struct timespec rts = {};
+                clock_gettime(CLOCK_MONOTONIC, &rts);
+                uint64_t mix = ((uint64_t)rts.tv_sec << 32) ^ (uint64_t)rts.tv_nsec ^ ((uint64_t)getpid() * 0x9E3779B97F4A7C15ull);
+                memcpy(rnd, &mix, sizeof rnd);
+            }
+            memcpy(uuid_seed, rnd, 6);
+            uuid_seed[0] |= 0x01;   /* RFC 4122 multicast bit for randomly generated node ID */
+            uuid_seq = (((ULONG)rnd[6] << 8) | (ULONG)rnd[7]) & 0x3FFFu;
+            uuid_inited = true;
+        }
+        struct timespec ts = {};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100u + 116444736000000000ull;
+        if (uuid_last_end && now < uuid_last_end) {
+            if (now + 10000000ull < uuid_last_end)
+                uuid_seq = (uuid_seq + 1u) & 0x3FFFu;
+            t = uuid_last_end;
+        } else {
+            t = now;
+        }
+        uuid_last_end = t + kUuidRange;
+        seq = uuid_seq;
+        memcpy(seed, uuid_seed, 6);
+    }
+    ULONG range = kUuidRange;
+    memcpy(time_out, &t, sizeof t);
+    memcpy(range_out, &range, sizeof range);
+    memcpy(seq_out, &seq, sizeof seq);
+    memcpy(seed_out, seed, 6);
+    return 0;
+}
+
+static NTSTATUS_S probe_token_groups(const void *tg, std::vector<sid_buf> &out)
+{
+    if (!tg) return 0;
+    struct sid_attr_ { void *sid; DWORD attrs; };
+    struct tok_groups_ { DWORD count; sid_attr_ groups[1]; };
+    static_assert(sizeof(sid_attr_) == 2 * sizeof(void *), "SID_AND_ATTRIBUTES ABI size");
+    static_assert(offsetof(tok_groups_, groups) == sizeof(void *), "TOKEN_GROUPS ABI offset");
+    NTSTATUS pst = 0;
+    DWORD count = 0;
+    if (!tt_probe_read_val((const DWORD *)tg, &count, &pst)) return (NTSTATUS_S)pst;
+    if (!count) return 0;
+    if (count > 65536u) return (NTSTATUS_S)0xC000000D;
+    size_t arr_bytes = offsetof(tok_groups_, groups) + (size_t)count * sizeof(sid_attr_);
+    if (!tt_probe_read_range(tg, arr_bytes, &pst)) return (NTSTATUS_S)pst;
+    out.reserve(count);
+    for (DWORD i = 0; i < count; i++) {
+        sid_attr_ sa = {};
+        memcpy(&sa, (const BYTE *)tg + offsetof(tok_groups_, groups) + (size_t)i * sizeof(sid_attr_), sizeof sa);
+        if (!tt_probe_read_range(sa.sid, 8, &pst)) return (NTSTATUS_S)pst;
+        BYTE hdr[8];
+        memcpy(hdr, sa.sid, 8);
+        if (hdr[0] != 1 || hdr[1] > 15) return (NTSTATUS_S)0xC0000078;   /* STATUS_INVALID_SID */
+        size_t slen = 8u + (size_t)hdr[1] * 4u;
+        if (!tt_probe_read_range(sa.sid, slen, &pst)) return (NTSTATUS_S)pst;
+        sid_buf b = {};
+        memcpy(b.b, sa.sid, slen);
+        out.push_back(b);
+    }
+    return 0;
+}
+
+static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const void *sids_disable,
+                                          const void *privs_delete, const void *sids_restrict, HANDLE *out)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_S)pst;
+    if (flags & ~0xFu) return (NTSTATUS_S)0xC000000D;
+    DWORD err = 0;
+    token *src = token_of(existing, 0x2 /* TOKEN_DUPLICATE */, &err);
+    if (!src) return sec_token_err_to_nt(existing, err);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u_src = { src };
+    std::vector<sid_buf> dis_sids, res_sids;
+    if (NTSTATUS_S st = probe_token_groups(sids_disable, dis_sids)) return st;
+    if (NTSTATUS_S st = probe_token_groups(sids_restrict, res_sids)) return st;
+    std::vector<DWORD> del_luids;
+    if (privs_delete) {
+        DWORD pcount = 0;
+        if (!tt_probe_read_val((const DWORD *)privs_delete, &pcount, &pst)) return (NTSTATUS_S)pst;
+        if (pcount > 65536u) return (NTSTATUS_S)0xC000000D;
+        if (pcount) {
+            size_t pbytes = 4u + (size_t)pcount * 12u;
+            if (!tt_probe_read_range(privs_delete, pbytes, &pst)) return (NTSTATUS_S)pst;
+            del_luids.reserve(pcount);
+            for (DWORD i = 0; i < pcount; i++) {
+                DWORD e[3];
+                memcpy(e, (const BYTE *)privs_delete + 4u + (size_t)i * 12u, 12);
+                if (!e[1]) del_luids.push_back(e[0]);
+            }
+        }
+    }
+    token *n = token_copy(src, src->kind);
+    if (!n) return (NTSTATUS_S)0xC000009A;
+    Unref u_new = { n };
+    n->filtered = true;
+    auto drop_priv = [&](DWORD luid) {
+        int k = priv_index(n, luid);
+        if (k >= 0) {
+            memmove(&n->p[k], &n->p[k + 1], sizeof n->p[0] * (size_t)(n->nprivs - k - 1));
+            n->nprivs--;
+        }
+    };
+    if (flags & 4u /* LUA_TOKEN */) {
+        n->elevated = false;
+        if (n->il > 8192) n->il = 8192;
+        for (int k = n->nprivs; k-- > 0; ) {
+            bool std_priv = false;
+            for (int s = 0; s < STANDARD_PRIVS; s++)
+                if (n->p[k].luid == privs[s].luid) { std_priv = true; break; }
+            if (!std_priv) drop_priv(n->p[k].luid);
+        }
+    }
+    for (const sid_buf &b : res_sids) {
+        n->restrict_sids.push_back(b);
+        n->nrestrict++;
+    }
+    group_def g[MAX_GROUPS];
+    int ng = base_groups(g, n->elevated);
+    sid_buf usr = user_sid();
+    for (const sid_buf &b : dis_sids) {
+        if (sid_eq(b.b, usr.b)) n->deny_only |= 0x80000000u;
+        for (int k = 0; k < ng; k++)
+            if (sid_eq(b.b, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */))
+                n->deny_only |= 1u << k;
+    }
+    if (flags & 1u /* DISABLE_MAX_PRIVILEGE */) {
+        for (int k = n->nprivs; k-- > 0; )
+            if (n->p[k].luid != 23 /* SeChangeNotifyPrivilege */) drop_priv(n->p[k].luid);
+    } else {
+        for (DWORD luid : del_luids) drop_priv(luid);
+    }
+    HANDLE h_out = token_handle(n, 0xF01FF);
+    if (!h_out) return (NTSTATUS_S)0xC000009A;
+    memcpy(out, &h_out, sizeof h_out);
+    return 0;
+}
+
+TT_EXPORTS("ntdll", security_nt_extra,
+    TT_X(NtCompareTokens), { "ZwCompareTokens", (void *)tt_NtCompareTokens },
+    TT_X(NtAllocateLocallyUniqueId), { "ZwAllocateLocallyUniqueId", (void *)tt_NtAllocateLocallyUniqueId },
+    TT_X(NtAllocateUuids), { "ZwAllocateUuids", (void *)tt_NtAllocateUuids },
+    TT_X(NtFilterToken), { "ZwFilterToken", (void *)tt_NtFilterToken })
