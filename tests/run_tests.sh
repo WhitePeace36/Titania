@@ -1772,6 +1772,7 @@ run "p3_com_450 (rpcrt4 14 stubs + NDR/Mes/Tower/Async/Auth, ole32 DataCache/Mon
 run "sibling_sweep_455 (Nt* precedence/exit-code/VM hiding + loader group isolation/PE EATs/Ldr*/API-set v6/system32 stubs)" "SIBLING_SWEEP_455 OK" env TITANIA_STRICT=1 ../titania sibling_sweep_455.exe
 run "p3_crt_456 (CRT stub burn: matherr, _set_error_mode, isleadbyte, tls exe atexit, _seh_filter_exe/dll + ucrtbase/msvcrt complex/fpieee/ecvt/fcvt/gcvt/I10_OUTPUT/locale/mbcs/scanf/spawn/cxx)" "P3_CRT_456 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_crt_456.exe
 run "sibling_com_ipa_457 (COM IPA devirt H1-H4/M1, UserMarshal wire/bounds/VT_BYREF/NDR64 H5-H9/M2-M5/L2, WASAPI CoTaskMemAlloc H10-H11)" "SIBLING_COM_IPA_457 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania sibling_com_ipa_457.exe
+run "p4_win32u_458 (rasapi32 RasHangUp active table + win32u 100% REAL-Wine closure: NtGdi*, NtGdiDdDDI*, NtUser*, bad-pointer/handle safety)" "P4_WIN32U_458 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p4_win32u_458.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

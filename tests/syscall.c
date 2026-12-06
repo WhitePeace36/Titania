@@ -831,9 +831,9 @@ static void test_win32u(void)
     CHECKX(zap(), 0);
     CHECKX(wca(), 0);
     CHECKX(ddddi(), ST_NOT_IMPLEMENTED);
-    CHECKX(bnl(0, 0, 0, 0), ST_NOT_IMPLEMENTED);
+    CHECKX(bnl(0, 0, 0, 0), (NTSTATUS)0xC000000D);  /* implemented: NULL ret_size -> STATUS_INVALID_PARAMETER */
     CHECKX(dcomp(), ST_NOT_IMPLEMENTED);
-    CHECKX(pil(0, 0, 0, 0, 0, 0, 0, 0), ST_NOT_IMPLEMENTED);
+    CHECKX(pil(0, 0, 0, 0, 0, 0, 0, 0), 0);         /* implemented: NULL entry/pointer counts -> FALSE */
 
     /* anti-debug window adapters: NtUserFindWindowEx, NtUserQueryWindow, NtUserBuildHwndList */
     {
@@ -967,8 +967,8 @@ static void test_win32u(void)
         if (swl) { r = call_stdcall_check_esp(swl, 4, z, &ok); CHECK(ok && r == 0); }
         if (sm) { r = call_stdcall_check_esp(sm, 3, z, &ok); CHECK(ok && r == 0); }
         r = call_stdcall_check_esp((void *)ddddi, 1, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
-        r = call_stdcall_check_esp((void *)bnl, 4, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
-        r = call_stdcall_check_esp((void *)pil, 8, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
+        r = call_stdcall_check_esp((void *)bnl, 4, z, &ok); CHECK(ok && (NTSTATUS)r == (NTSTATUS)0xC000000D);
+        r = call_stdcall_check_esp((void *)pil, 8, z, &ok); CHECK(ok && r == 0);
         ULONG_PTR bargs[2] = { RGB(1, 2, 3), 0 };
         r = call_stdcall_check_esp((void *)csb, 2, bargs, &ok); CHECK(ok && r != 0 && DeleteObject((HGDIOBJ)r));
     }

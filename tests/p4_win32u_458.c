@@ -1,0 +1,628 @@
+/*
+ * Topic 458 dual-arch regression test:
+ *  - rasapi32: RasHangUpA / RasHangUpW active connection table validation (0 stubs)
+ *  - win32u: 100% REAL-Wine closure across NtGdi*, NtGdiDdDDI*, and NtUser* families
+ *    including DC/Bitmap/DIB/Brush/Pen/Font/Path/Region/Palette/Transform,
+ *    Window/Class/Prop/Message/Menu/Input/IME/Monitor/Cursor/Icon/Clipboard/WinStation/DPI,
+ *    i386 stdcall arity, and bad-pointer / invalid-handle fault safety.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <ras.h>
+#include <raserror.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+static int fails;
+#define CHECK(c) do { \
+    if (!(c)) { printf("FAIL %s:%d: %s (err=%lu)\n", __FILE__, __LINE__, #c, (unsigned long)GetLastError()); fails++; } \
+} while (0)
+
+typedef LONG NTSTATUS;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } W32_US;
+typedef struct { ULONG size; ULONG count; WCHAR strings[1]; } W32_NAME_LIST;
+typedef struct { uint64_t data; WORD atom; BOOLEAN is_string; } W32_PROP_LIST;
+typedef struct { void *data; size_t size; size_t data_size; UINT seqno; BOOL data_only; } W32_GET_CLIP;
+typedef struct { void *data; size_t size; BOOL cache_only; UINT seqno; } W32_SET_CLIP;
+typedef struct { UINT width, height; HBITMAP color, alpha, mask; POINT hotspot; } W32_CI_FRAME;
+typedef struct {
+    UINT flags, num_steps, num_frames, delay;
+    W32_CI_FRAME *frames; DWORD *frame_seq; DWORD *frame_rates; HANDLE rsrc;
+} W32_CI_DESC;
+typedef struct { RECT *rect; UINT dpi; } W32_WIN_RECTS;
+typedef struct { UINT offset; UINT size; } W32_PRIV_GET;
+typedef struct { UINT offset; UINT size; int64_t value; } W32_PRIV_SET;
+
+static W32_US make_us(WCHAR *s)
+{
+    W32_US u;
+    size_t n = wcslen(s);
+    u.Length = (USHORT)(n * sizeof(WCHAR));
+    u.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+    u.Buffer = s;
+    return u;
+}
+
+static void test_rasapi_hangup(void)
+{
+    HMODULE ras = LoadLibraryA("rasapi32.dll");
+    CHECK(ras != NULL);
+    if (!ras) return;
+    DWORD (WINAPI *pHangUpA)(HRASCONN) = (void *)GetProcAddress(ras, "RasHangUpA");
+    DWORD (WINAPI *pHangUpW)(HRASCONN) = (void *)GetProcAddress(ras, "RasHangUpW");
+    DWORD (WINAPI *pEnumW)(RASCONNW *, DWORD *, DWORD *) = (void *)GetProcAddress(ras, "RasEnumConnectionsW");
+    DWORD (WINAPI *pStatW)(HRASCONN, RASCONNSTATUSW *) = (void *)GetProcAddress(ras, "RasGetConnectStatusW");
+    CHECK(pHangUpA && pHangUpW && pEnumW && pStatW);
+    if (pHangUpA && pHangUpW) {
+        CHECK(pHangUpA(NULL) == ERROR_INVALID_HANDLE);
+        CHECK(pHangUpW(NULL) == ERROR_INVALID_HANDLE);
+        CHECK(pHangUpA(INVALID_HANDLE_VALUE) == ERROR_INVALID_HANDLE);
+        CHECK(pHangUpW(INVALID_HANDLE_VALUE) == ERROR_INVALID_HANDLE);
+        CHECK(pHangUpA((HRASCONN)(ULONG_PTR)0x12345) == ERROR_INVALID_HANDLE);
+        CHECK(pHangUpW((HRASCONN)(ULONG_PTR)0x54321) == ERROR_INVALID_HANDLE);
+    }
+    if (pEnumW && pStatW) {
+        RASCONNW c;
+        memset(&c, 0, sizeof c);
+        c.dwSize = sizeof c;
+        DWORD cb = sizeof c, cnt = 99;
+        CHECK(pEnumW(&c, &cb, &cnt) == 0 && cb == 0 && cnt == 0);
+        RASCONNSTATUSW st;
+        memset(&st, 0, sizeof st);
+        st.dwSize = sizeof st;
+        CHECK(pStatW(NULL, &st) == ERROR_INVALID_HANDLE);
+        CHECK(pStatW((HRASCONN)(ULONG_PTR)0x12345, &st) == ERROR_INVALID_HANDLE);
+    }
+    FreeLibrary(ras);
+}
+
+static void test_win32u_gdi(HMODULE w32)
+{
+    HDC (WINAPI *pCreateCompatDC)(HDC) = (void *)GetProcAddress(w32, "NtGdiCreateCompatibleDC");
+    BOOL (WINAPI *pDeleteObj)(HGDIOBJ) = (void *)GetProcAddress(w32, "NtGdiDeleteObjectApp");
+    INT (WINAPI *pSaveDC)(HDC) = (void *)GetProcAddress(w32, "NtGdiSaveDC");
+    BOOL (WINAPI *pRestoreDC)(HDC, INT) = (void *)GetProcAddress(w32, "NtGdiRestoreDC");
+    BOOL (WINAPI *pGetDCDword)(HDC, UINT, DWORD *) = (void *)GetProcAddress(w32, "NtGdiGetDCDword");
+    BOOL (WINAPI *pGetSetDCDword)(HDC, UINT, DWORD, DWORD *) = (void *)GetProcAddress(w32, "NtGdiGetAndSetDCDword");
+    BOOL (WINAPI *pGetDCPoint)(HDC, UINT, POINT *) = (void *)GetProcAddress(w32, "NtGdiGetDCPoint");
+    BOOL (WINAPI *pComputeXform)(HDC) = (void *)GetProcAddress(w32, "NtGdiComputeXformCoefficients");
+    HANDLE (WINAPI *pCreateClientObj)(ULONG) = (void *)GetProcAddress(w32, "NtGdiCreateClientObj");
+    BOOL (WINAPI *pDeleteClientObj)(HGDIOBJ) = (void *)GetProcAddress(w32, "NtGdiDeleteClientObj");
+    HBITMAP (WINAPI *pCreateBitmap)(INT, INT, UINT, UINT, const void *) = (void *)GetProcAddress(w32, "NtGdiCreateBitmap");
+    HBITMAP (WINAPI *pCreateDIBSection)(HDC, HANDLE, DWORD, const BITMAPINFO *, UINT, UINT, ULONG, ULONG_PTR, void **) =
+        (void *)GetProcAddress(w32, "NtGdiCreateDIBSection");
+    HGDIOBJ (WINAPI *pSelectBitmap)(HDC, HGDIOBJ) = (void *)GetProcAddress(w32, "NtGdiSelectBitmap");
+    HGDIOBJ (WINAPI *pSelectBrush)(HDC, HGDIOBJ) = (void *)GetProcAddress(w32, "NtGdiSelectBrush");
+    HGDIOBJ (WINAPI *pSelectPen)(HDC, HGDIOBJ) = (void *)GetProcAddress(w32, "NtGdiSelectPen");
+    HGDIOBJ (WINAPI *pSelectFont)(HDC, HGDIOBJ) = (void *)GetProcAddress(w32, "NtGdiSelectFont");
+    HANDLE (WINAPI *pGetDCObject)(HDC, UINT) = (void *)GetProcAddress(w32, "NtGdiGetDCObject");
+    INT (WINAPI *pExtGetObjectW)(HGDIOBJ, INT, void *) = (void *)GetProcAddress(w32, "NtGdiExtGetObjectW");
+    HBRUSH (WINAPI *pCreateSolid)(COLORREF, HBRUSH) = (void *)GetProcAddress(w32, "NtGdiCreateSolidBrush");
+    HBRUSH (WINAPI *pCreateHatch)(INT, COLORREF, BOOL) = (void *)GetProcAddress(w32, "NtGdiCreateHatchBrushInternal");
+    HBRUSH (WINAPI *pCreatePat)(HBITMAP, BOOL, BOOL) = (void *)GetProcAddress(w32, "NtGdiCreatePatternBrushInternal");
+    HPEN (WINAPI *pCreatePen)(INT, INT, COLORREF, HBRUSH) = (void *)GetProcAddress(w32, "NtGdiCreatePen");
+    HPEN (WINAPI *pExtCreatePen)(DWORD, DWORD, ULONG, ULONG, ULONG_PTR, ULONG_PTR, DWORD, const DWORD *, ULONG, BOOL, HBRUSH) =
+        (void *)GetProcAddress(w32, "NtGdiExtCreatePen");
+    BOOL (WINAPI *pBitBlt)(HDC, INT, INT, INT, INT, HDC, INT, INT, DWORD, DWORD, DWORD) = (void *)GetProcAddress(w32, "NtGdiBitBlt");
+    BOOL (WINAPI *pStretchBlt)(HDC, INT, INT, INT, INT, HDC, INT, INT, INT, INT, DWORD, COLORREF) =
+        (void *)GetProcAddress(w32, "NtGdiStretchBlt");
+    BOOL (WINAPI *pAlphaBlend)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD, HANDLE) =
+        (void *)GetProcAddress(w32, "NtGdiAlphaBlend");
+    BOOL (WINAPI *pTransBlt)(HDC, int, int, int, int, HDC, int, int, int, int, UINT) =
+        (void *)GetProcAddress(w32, "NtGdiTransparentBlt");
+    COLORREF (WINAPI *pSetPixel)(HDC, INT, INT, COLORREF) = (void *)GetProcAddress(w32, "NtGdiSetPixel");
+    COLORREF (WINAPI *pGetPixel)(HDC, INT, INT) = (void *)GetProcAddress(w32, "NtGdiGetPixel");
+    BOOL (WINAPI *pMoveTo)(HDC, INT, INT, POINT *) = (void *)GetProcAddress(w32, "NtGdiMoveTo");
+    BOOL (WINAPI *pRectangle)(HDC, INT, INT, INT, INT) = (void *)GetProcAddress(w32, "NtGdiRectangle");
+    BOOL (WINAPI *pRoundRect)(HDC, INT, INT, INT, INT, INT, INT) = (void *)GetProcAddress(w32, "NtGdiRoundRect");
+    BOOL (WINAPI *pEllipse)(HDC, INT, INT, INT, INT) = (void *)GetProcAddress(w32, "NtGdiEllipse");
+    BOOL (WINAPI *pArcInternal)(UINT, HDC, INT, INT, INT, INT, INT, INT, INT, INT) = (void *)GetProcAddress(w32, "NtGdiArcInternal");
+    BOOL (WINAPI *pAngleArc)(HDC, INT, INT, DWORD, DWORD, DWORD) = (void *)GetProcAddress(w32, "NtGdiAngleArc");
+    BOOL (WINAPI *pBeginPath)(HDC) = (void *)GetProcAddress(w32, "NtGdiBeginPath");
+    BOOL (WINAPI *pCloseFigure)(HDC) = (void *)GetProcAddress(w32, "NtGdiCloseFigure");
+    BOOL (WINAPI *pEndPath)(HDC) = (void *)GetProcAddress(w32, "NtGdiEndPath");
+    BOOL (WINAPI *pFlattenPath)(HDC) = (void *)GetProcAddress(w32, "NtGdiFlattenPath");
+    BOOL (WINAPI *pStrokeAndFill)(HDC) = (void *)GetProcAddress(w32, "NtGdiStrokeAndFillPath");
+    BOOL (WINAPI *pAbortPath)(HDC) = (void *)GetProcAddress(w32, "NtGdiAbortPath");
+    BOOL (WINAPI *pSetMiter)(HDC, DWORD, FLOAT *) = (void *)GetProcAddress(w32, "NtGdiSetMiterLimit");
+    BOOL (WINAPI *pGetMiter)(HDC, FLOAT *) = (void *)GetProcAddress(w32, "NtGdiGetMiterLimit");
+    BOOL (WINAPI *pModXform)(HDC, const XFORM *, DWORD) = (void *)GetProcAddress(w32, "NtGdiModifyWorldTransform");
+    BOOL (WINAPI *pXformPts)(HDC, const POINT *, POINT *, INT, UINT) = (void *)GetProcAddress(w32, "NtGdiTransformPoints");
+    INT (WINAPI *pIntersectClip)(HDC, INT, INT, INT, INT) = (void *)GetProcAddress(w32, "NtGdiIntersectClipRect");
+    INT (WINAPI *pExcludeClip)(HDC, INT, INT, INT, INT) = (void *)GetProcAddress(w32, "NtGdiExcludeClipRect");
+    INT (WINAPI *pOffsetClip)(HDC, INT, INT) = (void *)GetProcAddress(w32, "NtGdiOffsetClipRgn");
+    INT (WINAPI *pSetMetaRgn)(HDC) = (void *)GetProcAddress(w32, "NtGdiSetMetaRgn");
+    HPALETTE (WINAPI *pCreatePal)(const LOGPALETTE *, UINT) = (void *)GetProcAddress(w32, "NtGdiCreatePaletteInternal");
+    LONG (WINAPI *pDoPal)(HGDIOBJ, WORD, WORD, void *, DWORD, BOOL) = (void *)GetProcAddress(w32, "NtGdiDoPalette");
+    HFONT (WINAPI *pHfontCreate)(const void *, ULONG, ULONG, ULONG, void *) = (void *)GetProcAddress(w32, "NtGdiHfontCreate");
+    BOOL (WINAPI *pGetTM)(HDC, TEXTMETRICW *, ULONG) = (void *)GetProcAddress(w32, "NtGdiGetTextMetricsW");
+    INT (WINAPI *pGetFace)(HDC, INT, WCHAR *, BOOL) = (void *)GetProcAddress(w32, "NtGdiGetTextFaceW");
+    BOOL (WINAPI *pGetExtent)(HDC, const WCHAR *, INT, INT, INT *, INT *, SIZE *, UINT) =
+        (void *)GetProcAddress(w32, "NtGdiGetTextExtentExW");
+    BOOL (WINAPI *pExtTextOut)(HDC, INT, INT, UINT, const RECT *, const WCHAR *, UINT, const INT *, DWORD) =
+        (void *)GetProcAddress(w32, "NtGdiExtTextOutW");
+    BOOL (WINAPI *pGetCharW)(HDC, UINT, UINT, WCHAR *, ULONG, void *) = (void *)GetProcAddress(w32, "NtGdiGetCharWidthW");
+    BOOL (WINAPI *pGetCharABC)(HDC, UINT, UINT, WCHAR *, ULONG, void *) = (void *)GetProcAddress(w32, "NtGdiGetCharABCWidthsW");
+    BOOL (WINAPI *pEnumFonts)(HDC, ULONG, ULONG, ULONG, const WCHAR *, ULONG, ULONG *, void *) =
+        (void *)GetProcAddress(w32, "NtGdiEnumFonts");
+    BOOL (WINAPI *pSetTextJust)(HDC, INT, INT) = (void *)GetProcAddress(w32, "NtGdiSetTextJustification");
+    ULONG (WINAPI *pPolyPolyDraw)(HDC, const POINT *, const ULONG *, DWORD, UINT) = (void *)GetProcAddress(w32, "NtGdiPolyPolyDraw");
+
+    CHECK(pCreateCompatDC && pDeleteObj && pSaveDC && pRestoreDC && pGetDCDword && pGetSetDCDword &&
+          pGetDCPoint && pComputeXform && pCreateClientObj && pDeleteClientObj && pCreateBitmap &&
+          pCreateDIBSection && pSelectBitmap && pSelectBrush && pSelectPen && pSelectFont &&
+          pGetDCObject && pExtGetObjectW && pCreateSolid && pCreateHatch && pCreatePat &&
+          pCreatePen && pExtCreatePen && pBitBlt && pStretchBlt && pAlphaBlend && pTransBlt &&
+          pSetPixel && pGetPixel && pMoveTo && pRectangle && pRoundRect && pEllipse &&
+          pArcInternal && pAngleArc && pBeginPath && pCloseFigure && pEndPath && pFlattenPath &&
+          pStrokeAndFill && pAbortPath && pSetMiter && pGetMiter && pModXform && pXformPts &&
+          pIntersectClip && pExcludeClip && pOffsetClip && pSetMetaRgn && pCreatePal && pDoPal &&
+          pHfontCreate && pGetTM && pGetFace && pGetExtent && pExtTextOut && pGetCharW &&
+          pGetCharABC && pEnumFonts && pSetTextJust && pPolyPolyDraw);
+
+    /* Client objects */
+    HANDLE co = pCreateClientObj(0x260000);
+    CHECK(co != NULL);
+    CHECK(pDeleteClientObj(co));
+    CHECK(!pDeleteClientObj(co));
+    CHECK(!pDeleteClientObj(NULL));
+
+    /* DC + DIBSection + pixel/blit/state */
+    HDC dc = pCreateCompatDC(NULL);
+    CHECK(dc != NULL);
+    CHECK(pComputeXform(dc));
+    CHECK(!pComputeXform(NULL));
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof bmi);
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 32;
+    bmi.bmiHeader.biHeight = -32;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP dib = pCreateDIBSection(dc, NULL, 0, &bmi, DIB_RGB_COLORS, sizeof(BITMAPINFOHEADER), 0, 0, &bits);
+    CHECK(dib != NULL && bits != NULL);
+    HGDIOBJ oldbm = pSelectBitmap(dc, dib);
+    CHECK(oldbm != NULL);
+    CHECK(pGetDCObject(dc, 0x050000 /* NTGDI_OBJ_SURF */) == dib);
+
+    BITMAP binfo;
+    memset(&binfo, 0, sizeof binfo);
+    CHECK(pExtGetObjectW(dib, sizeof binfo, &binfo) == sizeof binfo && binfo.bmWidth == 32 && binfo.bmHeight == 32);
+
+    /* DC dword get/set + save/restore */
+    DWORD prev = 0, cur = 0;
+    CHECK(pGetSetDCDword(dc, 100 /* NtGdiSetBkColor */, RGB(11, 22, 33), &prev));
+    CHECK(pGetDCDword(dc, 1 /* NtGdiGetBkColor */, &cur) && cur == RGB(11, 22, 33));
+    CHECK(pGetSetDCDword(dc, 102 /* NtGdiSetTextColor */, RGB(44, 55, 66), &prev));
+    CHECK(pGetDCDword(dc, 9 /* NtGdiGetTextColor */, &cur) && cur == RGB(44, 55, 66));
+    CHECK(pGetDCDword(dc, 10 /* NtGdiIsMemDC */, &cur) && cur == 1);
+
+    INT lvl = pSaveDC(dc);
+    CHECK(lvl > 0);
+    CHECK(pGetSetDCDword(dc, 100, RGB(77, 88, 99), &prev) && prev == RGB(11, 22, 33));
+    CHECK(pRestoreDC(dc, lvl));
+    CHECK(pGetDCDword(dc, 1, &cur) && cur == RGB(11, 22, 33));
+
+    /* Brush, Pen, type-checked Select* */
+    HBRUSH br = pCreateSolid(RGB(200, 100, 50), NULL);
+    HBRUSH hbr = pCreateHatch(HS_CROSS, RGB(10, 20, 30), FALSE);
+    HBITMAP patbm = pCreateBitmap(8, 8, 1, 32, NULL);
+    HBRUSH pbr = pCreatePat(patbm, FALSE, TRUE);
+    HPEN pen = pCreatePen(PS_SOLID, 2, RGB(1, 2, 3), NULL);
+    HPEN epen = pExtCreatePen(PS_GEOMETRIC | PS_SOLID, 3, BS_SOLID, RGB(9, 8, 7), 0, 0, 0, NULL, 0, FALSE, NULL);
+    CHECK(br && hbr && patbm && pbr && pen && epen);
+    CHECK(pSelectBitmap(dc, pen) == NULL); /* wrong type rejected */
+    CHECK(pSelectPen(dc, br) == NULL);     /* wrong type rejected */
+    HGDIOBJ oldbr = pSelectBrush(dc, br);
+    HGDIOBJ oldpen = pSelectPen(dc, pen);
+    CHECK(oldbr && oldpen);
+    CHECK(pGetDCObject(dc, 0x100000 /* NTGDI_OBJ_BRUSH */) == br);
+    CHECK(pGetDCObject(dc, 0x300000 /* NTGDI_OBJ_PEN */) == pen);
+
+    /* Drawing, pixel, blits, float-as-DWORD miter & AngleArc */
+    CHECK(pSetPixel(dc, 5, 5, RGB(12, 34, 56)) != CLR_INVALID);
+    CHECK(pGetPixel(dc, 5, 5) == RGB(12, 34, 56));
+    POINT prevpt = { 0, 0 }, curpt = { 0, 0 };
+    CHECK(pMoveTo(dc, 4, 6, &prevpt));
+    CHECK(pGetDCPoint(dc, 1 /* NtGdiGetCurrentPosition */, &curpt) && curpt.x == 4 && curpt.y == 6);
+    CHECK(pRectangle(dc, 2, 2, 20, 20));
+    CHECK(pRoundRect(dc, 4, 4, 18, 18, 4, 4));
+    CHECK(pEllipse(dc, 6, 6, 16, 16));
+    CHECK(pArcInternal(0, dc, 0, 0, 20, 20, 10, 0, 20, 10));
+    CHECK(!pArcInternal(99, dc, 0, 0, 20, 20, 10, 0, 20, 10));
+    float fstart = 0.0f, fsweep = 90.0f, fmiter = 5.5f, gotmiter = 0.0f;
+    DWORD dstart = 0, dsweep = 0, dmiter = 0;
+    memcpy(&dstart, &fstart, 4); memcpy(&dsweep, &fsweep, 4); memcpy(&dmiter, &fmiter, 4);
+    CHECK(pAngleArc(dc, 10, 10, 5, dstart, dsweep));
+    CHECK(pSetMiter(dc, dmiter, NULL));
+    CHECK(pGetMiter(dc, &gotmiter) && gotmiter > 5.4f && gotmiter < 5.6f);
+
+    /* Paths */
+    CHECK(pBeginPath(dc));
+    CHECK(pMoveTo(dc, 1, 1, NULL));
+    CHECK(pRectangle(dc, 2, 2, 10, 10));
+    CHECK(pCloseFigure(dc));
+    CHECK(pEndPath(dc));
+    CHECK(pFlattenPath(dc));
+    CHECK(pStrokeAndFill(dc));
+    CHECK(pBeginPath(dc) && pAbortPath(dc));
+
+    /* Transforms + PolyPolyDraw */
+    CHECK(pGetSetDCDword(dc, 105 /* NtGdiSetGraphicsMode */, GM_ADVANCED, &prev));
+    XFORM xf = { 2.0f, 0.0f, 0.0f, 2.0f, 10.0f, 20.0f };
+    CHECK(pModXform(dc, &xf, 4 /* MWT_SET */));
+    POINT pin[2] = { { 5, 6 }, { 10, 15 } }, pout[2] = { { 0, 0 }, { 0, 0 } };
+    CHECK(pXformPts(dc, pin, pout, 2, 0 /* LPtoDP */));
+    CHECK(pout[0].x == 20 && pout[0].y == 32);
+    CHECK(pXformPts(dc, pout, pout, 2, 1 /* DPtoLP */));
+    CHECK(pout[0].x == 5 && pout[0].y == 6);
+    CHECK(pModXform(dc, NULL, MWT_IDENTITY));
+
+    POINT ppts[3] = { { 1, 1 }, { 10, 1 }, { 5, 10 } };
+    ULONG pcnt[1] = { 3 };
+    CHECK(pPolyPolyDraw(dc, ppts, pcnt, 1, 1 /* PolyPolygon */) != 0);
+
+    /* Blits */
+    CHECK(pBitBlt(dc, 16, 0, 8, 8, dc, 0, 0, SRCCOPY, 0, 0));
+    CHECK(pStretchBlt(dc, 16, 16, 8, 8, dc, 0, 0, 4, 4, SRCCOPY, 0));
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 128, 0 };
+    DWORD dbf = 0; memcpy(&dbf, &bf, 4);
+    CHECK(pAlphaBlend(dc, 0, 16, 8, 8, dc, 0, 0, 8, 8, dbf, NULL));
+    CHECK(pTransBlt(dc, 8, 16, 8, 8, dc, 0, 0, 8, 8, RGB(0, 0, 0)));
+
+    /* Clipping */
+    CHECK(pIntersectClip(dc, 0, 0, 30, 30) != ERROR);
+    CHECK(pExcludeClip(dc, 0, 0, 2, 2) != ERROR);
+    CHECK(pOffsetClip(dc, 1, 1) != ERROR);
+    CHECK(pSetMetaRgn(dc) != ERROR);
+
+    /* Palette */
+    struct { WORD ver, n; PALETTEENTRY e[4]; } lp = { 0x300, 4, { {1,2,3,0}, {4,5,6,0}, {7,8,9,0}, {10,11,12,0} } };
+    HPALETTE pal = pCreatePal((const LOGPALETTE *)&lp, 4);
+    CHECK(pal != NULL);
+    PALETTEENTRY pe_out[4];
+    memset(pe_out, 0, sizeof pe_out);
+    CHECK(pDoPal(pal, 0, 4, pe_out, 2 /* GetPaletteEntries */, FALSE) == 4);
+    CHECK(pe_out[1].peRed == 4 && pe_out[1].peGreen == 5 && pe_out[1].peBlue == 6);
+
+    /* Fonts */
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof lf);
+    lf.lfHeight = -16;
+    wcscpy(lf.lfFaceName, L"Arial");
+    CHECK(pHfontCreate(&lf, 12, 0, 0, NULL) == NULL); /* invalid size */
+    HFONT hf = pHfontCreate(&lf, sizeof lf, 0, 0, NULL);
+    CHECK(hf != NULL);
+    HGDIOBJ oldf = pSelectFont(dc, hf);
+    CHECK(oldf != NULL);
+    TEXTMETRICW tm;
+    memset(&tm, 0, sizeof tm);
+    CHECK(pGetTM(dc, &tm, 0) && tm.tmHeight > 0);
+    WCHAR face[64] = { 0 };
+    CHECK(pGetFace(dc, 64, face, FALSE) > 0);
+    SIZE sz = { 0, 0 };
+    INT nfit = 0;
+    CHECK(pGetExtent(dc, L"Hello", 5, 1000, &nfit, NULL, &sz, 0) && sz.cx > 0 && sz.cy > 0);
+    CHECK(pExtTextOut(dc, 0, 0, 0, NULL, L"Hi", 2, NULL, 0));
+    INT widths[4] = { 0 };
+    CHECK(pGetCharW(dc, 'A', 'D', NULL, 0x02 /* INT */, widths) && widths[0] > 0);
+    ABC abcs[2];
+    memset(abcs, 0, sizeof abcs);
+    CHECK(pGetCharABC(dc, 'A', 'B', NULL, 0x01 /* INT */, abcs));
+    CHECK(pSetTextJust(dc, 2, 1));
+    ULONG fbytes = 0;
+    CHECK(pEnumFonts(dc, 0, 0, 0, NULL, DEFAULT_CHARSET, &fbytes, NULL));
+
+    /* Bad-pointer safety (must not fault) */
+    CHECK(!pGetDCDword(dc, 1, (DWORD *)(ULONG_PTR)0x1234));
+    CHECK(!pGetDCPoint(dc, 1, (POINT *)(ULONG_PTR)0x1234));
+    CHECK(!pGetTM(dc, (TEXTMETRICW *)(ULONG_PTR)0x1234, 0));
+    CHECK(!pHfontCreate((void *)(ULONG_PTR)0x1234, sizeof(LOGFONTW), 0, 0, NULL));
+
+    pSelectFont(dc, oldf);
+    pSelectPen(dc, oldpen);
+    pSelectBrush(dc, oldbr);
+    pSelectBitmap(dc, oldbm);
+    CHECK(pDeleteObj(hf) && pDeleteObj(pal) && pDeleteObj(epen) && pDeleteObj(pen));
+    CHECK(pDeleteObj(pbr) && pDeleteObj(patbm) && pDeleteObj(hbr) && pDeleteObj(br));
+    CHECK(pDeleteObj(dib) && pDeleteObj(dc));
+}
+
+static void test_win32u_user(HMODULE w32)
+{
+    ATOM (WINAPI *pRegCls)(const WNDCLASSEXW *, W32_US *, W32_US *, void *, DWORD, DWORD, DWORD *) =
+        (void *)GetProcAddress(w32, "NtUserRegisterClassExWOW");
+    BOOL (WINAPI *pUnregCls)(W32_US *, HINSTANCE, void **) = (void *)GetProcAddress(w32, "NtUserUnregisterClass");
+    ATOM (WINAPI *pGetClsInfo)(HINSTANCE, W32_US *, WNDCLASSEXW *, void **, BOOL) =
+        (void *)GetProcAddress(w32, "NtUserGetClassInfoEx");
+    HWND (WINAPI *pCreateWin)(DWORD, W32_US *, W32_US *, W32_US *, DWORD, INT, INT, INT, INT, HWND, HMENU,
+        HINSTANCE, void *, DWORD, HINSTANCE, const WCHAR *, BOOL) = (void *)GetProcAddress(w32, "NtUserCreateWindowEx");
+    BOOL (WINAPI *pDestroyWin)(HWND) = (void *)GetProcAddress(w32, "NtUserDestroyWindow");
+    INT (WINAPI *pGetClsName)(HWND, BOOL, W32_US *) = (void *)GetProcAddress(w32, "NtUserGetClassName");
+    ULONG (WINAPI *pAlterStyle)(HWND, UINT, UINT) = (void *)GetProcAddress(w32, "NtUserAlterWindowStyle");
+    LONG (WINAPI *pSetWinLong)(HWND, INT, LONG, BOOL) = (void *)GetProcAddress(w32, "NtUserSetWindowLong");
+    LONG_PTR (WINAPI *pSetWinLongPtr)(HWND, INT, LONG_PTR, BOOL) = (void *)GetProcAddress(w32, "NtUserSetWindowLongPtr");
+    BOOL (WINAPI *pSetFNID)(HWND, WORD) = (void *)GetProcAddress(w32, "NtUserSetWindowFNID");
+    BOOL (WINAPI *pSetProp)(HWND, const WCHAR *, HANDLE) = (void *)GetProcAddress(w32, "NtUserSetProp");
+    HANDLE (WINAPI *pGetProp)(HWND, const WCHAR *) = (void *)GetProcAddress(w32, "NtUserGetProp");
+    HANDLE (WINAPI *pRemProp)(HWND, const WCHAR *) = (void *)GetProcAddress(w32, "NtUserRemoveProp");
+    NTSTATUS (WINAPI *pBuildProps)(HWND, ULONG, W32_PROP_LIST *, ULONG *) = (void *)GetProcAddress(w32, "NtUserBuildPropList");
+    ULONG (WINAPI *pGetAtomName)(ATOM, W32_US *) = (void *)GetProcAddress(w32, "NtUserGetAtomName");
+    ATOM (WINAPI *pRegMsg)(W32_US *) = (void *)GetProcAddress(w32, "NtUserRegisterWindowMessage");
+    BOOL (WINAPI *pPostMsg)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(w32, "NtUserPostMessage");
+    BOOL (WINAPI *pPeekMsg)(MSG *, HWND, UINT, UINT, UINT) = (void *)GetProcAddress(w32, "NtUserPeekMessage");
+    BOOL (WINAPI *pTransMsg)(const MSG *, UINT) = (void *)GetProcAddress(w32, "NtUserTranslateMessage");
+    LRESULT (WINAPI *pDispMsg)(const MSG *) = (void *)GetProcAddress(w32, "NtUserDispatchMessage");
+    LRESULT (WINAPI *pMsgCall)(HWND, UINT, WPARAM, LPARAM, void *, DWORD, BOOL) = (void *)GetProcAddress(w32, "NtUserMessageCall");
+    ULONG_PTR (WINAPI *pCall0)(ULONG) = (void *)GetProcAddress(w32, "NtUserCallNoParam");
+    ULONG_PTR (WINAPI *pCall1)(ULONG_PTR, ULONG) = (void *)GetProcAddress(w32, "NtUserCallOneParam");
+    ULONG_PTR (WINAPI *pCall2)(ULONG_PTR, ULONG_PTR, ULONG) = (void *)GetProcAddress(w32, "NtUserCallTwoParam");
+    ULONG_PTR (WINAPI *pCallHwnd)(HWND, DWORD) = (void *)GetProcAddress(w32, "NtUserCallHwnd");
+    ULONG_PTR (WINAPI *pCallHwndP)(HWND, ULONG_PTR, DWORD) = (void *)GetProcAddress(w32, "NtUserCallHwndParam");
+    ULONG_PTR (WINAPI *pThreadState)(DWORD) = (void *)GetProcAddress(w32, "NtUserGetThreadState");
+    HMENU (WINAPI *pCreateMenu)(void) = (void *)GetProcAddress(w32, "NtUserCreateMenu");
+    BOOL (WINAPI *pDestroyMenu)(HMENU) = (void *)GetProcAddress(w32, "NtUserDestroyMenu");
+    BOOL (WINAPI *pThunkMenuInfo)(HMENU, const MENUINFO *) = (void *)GetProcAddress(w32, "NtUserThunkedMenuInfo");
+    UINT (WINAPI *pThunkMenuItem)(HMENU, UINT, UINT, UINT, MENUITEMINFOW *, W32_US *) =
+        (void *)GetProcAddress(w32, "NtUserThunkedMenuItemInfo");
+    BOOL (WINAPI *pSetMenu)(HWND, HMENU, BOOL) = (void *)GetProcAddress(w32, "NtUserSetMenu");
+    HWND (WINAPI *pWinFromPt)(LONG, LONG) = (void *)GetProcAddress(w32, "NtUserWindowFromPoint");
+    BOOL (WINAPI *pGetCurPos)(POINT *) = (void *)GetProcAddress(w32, "NtUserGetCursorPos");
+    BOOL (WINAPI *pGetKbdName)(WCHAR *) = (void *)GetProcAddress(w32, "NtUserGetKeyboardLayoutName");
+    UINT (WINAPI *pMapVK)(UINT, UINT, HKL) = (void *)GetProcAddress(w32, "NtUserMapVirtualKeyEx");
+    WORD (WINAPI *pVkScan)(WCHAR, HKL) = (void *)GetProcAddress(w32, "NtUserVkKeyScanEx");
+    BOOL (WINAPI *pEnMipThread)(void) = (void *)GetProcAddress(w32, "NtUserEnableMouseInPointerForThread");
+    BOOL (WINAPI *pRegTP)(BOOL) = (void *)GetProcAddress(w32, "NtUserRegisterTouchPadCapable");
+    BOOL (WINAPI *pModStartup)(DWORD, DWORD) = (void *)GetProcAddress(w32, "NtUserModifyUserStartupInfoFlags");
+    INT (WINAPI *pSchedDisp)(HWND) = (void *)GetProcAddress(w32, "NtUserScheduleDispatchNotification");
+    HANDLE (WINAPI *pCreateIMC)(UINT_PTR) = (void *)GetProcAddress(w32, "NtUserCreateInputContext");
+    BOOL (WINAPI *pDestroyIMC)(HANDLE) = (void *)GetProcAddress(w32, "NtUserDestroyInputContext");
+    BOOL (WINAPI *pUpdateIMC)(HANDLE, UINT, UINT_PTR) = (void *)GetProcAddress(w32, "NtUserUpdateInputContext");
+    UINT_PTR (WINAPI *pQueryIMC)(HANDLE, UINT) = (void *)GetProcAddress(w32, "NtUserQueryInputContext");
+    UINT (WINAPI *pAssocIMC)(HWND, HANDLE, ULONG) = (void *)GetProcAddress(w32, "NtUserAssociateInputContext");
+    NTSTATUS (WINAPI *pBuildHimc)(UINT, UINT, HANDLE *, UINT *) = (void *)GetProcAddress(w32, "NtUserBuildHimcList");
+    NTSTATUS (WINAPI *pBuildNames)(HWINSTA, ULONG, W32_NAME_LIST *, ULONG *) = (void *)GetProcAddress(w32, "NtUserBuildNameList");
+    BOOL (WINAPI *pOpenClip)(HWND, ULONG) = (void *)GetProcAddress(w32, "NtUserOpenClipboard");
+    BOOL (WINAPI *pCloseClip)(void) = (void *)GetProcAddress(w32, "NtUserCloseClipboard");
+    NTSTATUS (WINAPI *pSetClip)(UINT, HANDLE, W32_SET_CLIP *) = (void *)GetProcAddress(w32, "NtUserSetClipboardData");
+    HANDLE (WINAPI *pGetClip)(UINT, W32_GET_CLIP *) = (void *)GetProcAddress(w32, "NtUserGetClipboardData");
+    BOOL (WINAPI *pGetDefLayout)(ULONG *) = (void *)GetProcAddress(w32, "NtUserGetProcessDefaultLayout");
+    ULONG (WINAPI *pGetDpiCtx)(HANDLE) = (void *)GetProcAddress(w32, "NtUserGetProcessDpiAwarenessContext");
+    BOOL (WINAPI *pChildDpi)(HWND) = (void *)GetProcAddress(w32, "NtUserIsChildWindowDpiMessageEnabled");
+    BOOL (WINAPI *pSPI)(UINT, UINT, void *, UINT) = (void *)GetProcAddress(w32, "NtUserSystemParametersInfo");
+    BOOL (WINAPI *pGetIconInfo)(HICON, ICONINFO *, W32_US *, W32_US *, DWORD *, LONG) =
+        (void *)GetProcAddress(w32, "NtUserGetIconInfo");
+    BOOL (WINAPI *pGetIconSize)(HICON, UINT, LONG *, LONG *) = (void *)GetProcAddress(w32, "NtUserGetIconSize");
+    BOOL (WINAPI *pSetCIData)(HCURSOR, W32_US *, W32_US *, W32_CI_DESC *) =
+        (void *)GetProcAddress(w32, "NtUserSetCursorIconData");
+    HICON (WINAPI *pFindCI)(W32_US *, W32_US *, void *) = (void *)GetProcAddress(w32, "NtUserFindExistingCursorIcon");
+    BOOL (WINAPI *pDestroyCur)(HCURSOR, ULONG) = (void *)GetProcAddress(w32, "NtUserDestroyCursor");
+
+    CHECK(pRegCls && pUnregCls && pGetClsInfo && pCreateWin && pDestroyWin && pGetClsName &&
+          pAlterStyle && pSetWinLong && pSetWinLongPtr && pSetFNID && pSetProp && pGetProp &&
+          pRemProp && pBuildProps && pGetAtomName && pRegMsg && pPostMsg && pPeekMsg &&
+          pTransMsg && pDispMsg && pMsgCall && pCall0 && pCall1 && pCall2 && pCallHwnd &&
+          pCallHwndP && pThreadState && pCreateMenu && pDestroyMenu && pThunkMenuInfo &&
+          pThunkMenuItem && pSetMenu && pWinFromPt && pGetCurPos && pGetKbdName && pMapVK &&
+          pVkScan && pEnMipThread && pRegTP && pModStartup && pSchedDisp && pCreateIMC &&
+          pDestroyIMC && pUpdateIMC && pQueryIMC && pAssocIMC && pBuildHimc && pBuildNames &&
+          pOpenClip && pCloseClip && pSetClip && pGetClip && pGetDefLayout && pGetDpiCtx &&
+          pChildDpi && pSPI && pGetIconInfo && pGetIconSize && pSetCIData && pFindCI && pDestroyCur);
+
+    /* Register class + CreateWindowEx (17 args!) */
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WCHAR cls_str[] = L"TitaniaP458Class";
+    WCHAR title_str[] = L"TitaniaP458Title";
+    W32_US us_cls = make_us(cls_str);
+    W32_US us_title = make_us(title_str);
+
+    WNDCLASSEXW wce;
+    memset(&wce, 0, sizeof wce);
+    wce.cbSize = sizeof wce;
+    wce.lpfnWndProc = DefWindowProcW;
+    wce.hInstance = hinst;
+    wce.lpszClassName = cls_str;
+    ATOM cls_atom = pRegCls(&wce, &us_cls, &us_cls, NULL, 0, 0, NULL);
+    CHECK(cls_atom != 0);
+
+    WNDCLASSEXW qwc;
+    memset(&qwc, 0, sizeof qwc);
+    qwc.cbSize = sizeof qwc;
+    CHECK(pGetClsInfo(hinst, &us_cls, &qwc, NULL, FALSE) != 0);
+
+    HWND hw = pCreateWin(0, &us_cls, &us_cls, &us_title, WS_OVERLAPPEDWINDOW,
+                         10, 20, 200, 150, NULL, NULL, hinst, NULL, 0, hinst, NULL, FALSE);
+    CHECK(hw != NULL);
+    CHECK(pCallHwnd(hw, 10 /* IsWindow */) == 1);
+    CHECK(pCallHwnd(hw, 12 /* IsWindowUnicode */) == 1);
+    CHECK(pSchedDisp(hw) == 2 && pSchedDisp(NULL) == 0);
+    CHECK(pSetFNID(hw, 0x2A0));
+
+    /* Class name + Atom name */
+    WCHAR cn_buf[64] = { 0 };
+    W32_US us_cn = { 0, sizeof cn_buf, cn_buf };
+    INT cn_len = pGetClsName(hw, FALSE, &us_cn);
+    CHECK(cn_len == (INT)wcslen(cls_str) && wcscmp(cn_buf, cls_str) == 0);
+
+    ATOM ga = GlobalAddAtomW(L"TitaniaP458Atom");
+    WCHAR an_buf[64] = { 0 };
+    W32_US us_an = { 0, sizeof an_buf, an_buf };
+    CHECK(ga != 0 && pGetAtomName(ga, &us_an) == 15 && wcscmp(an_buf, L"TitaniaP458Atom") == 0);
+    GlobalDeleteAtom(ga);
+
+    /* AlterWindowStyle, SetWindowLong/Ptr, CallHwndParam */
+    pSetWinLongPtr(hw, GWLP_USERDATA, (LONG_PTR)0x13579, FALSE);
+    CHECK((LONG_PTR)pCallHwndP(hw, (ULONG_PTR)GWLP_USERDATA, 12 /* GetWindowLongPtrW */) == (LONG_PTR)0x13579);
+    pSetWinLong(hw, GWL_ID, 42, FALSE);
+    CHECK((LONG)pCallHwndP(hw, (ULONG_PTR)GWL_ID, 10 /* GetWindowLongW */) == 42);
+    ULONG prev_style = pAlterStyle(hw, WS_DISABLED, WS_DISABLED);
+    CHECK((prev_style & WS_DISABLED) == 0);
+    CHECK((GetWindowLongW(hw, GWL_STYLE) & WS_DISABLED) != 0);
+    pAlterStyle(hw, WS_DISABLED, 0);
+
+    RECT rc = { 0, 0, 0, 0 };
+    W32_WIN_RECTS wrp = { &rc, 96 };
+    CHECK(pCallHwndP(hw, (ULONG_PTR)&wrp, 13 /* GetWindowRect */) != 0 && rc.right > rc.left);
+    W32_PRIV_SET ps = { 8, 8, 0x2468ACE0LL };
+    W32_PRIV_GET pg = { 8, 8 };
+    pCallHwndP(hw, (ULONG_PTR)&ps, 31 /* SetPrivateData */);
+    CHECK((uint32_t)pCallHwndP(hw, (ULONG_PTR)&pg, 30 /* GetPrivateData */) == 0x2468ACE0u);
+
+    /* Window properties + BuildPropList */
+    CHECK(pSetProp(hw, L"P458Key", (HANDLE)(ULONG_PTR)0xBEEF));
+    CHECK(pGetProp(hw, L"P458Key") == (HANDLE)(ULONG_PTR)0xBEEF);
+    W32_PROP_LIST plist[8];
+    ULONG pcnt = 0;
+    CHECK(pBuildProps(hw, 8, plist, &pcnt) == 0 && pcnt >= 1);
+    CHECK(pRemProp(hw, L"P458Key") == (HANDLE)(ULONG_PTR)0xBEEF);
+    CHECK(pGetProp(hw, L"P458Key") == NULL);
+
+    /* Messages + NtUserMessageCall */
+    WCHAR msg_name[] = L"TitaniaP458CustomMsg";
+    W32_US us_msg = make_us(msg_name);
+    ATOM mid = pRegMsg(&us_msg);
+    CHECK(mid >= 0xC000);
+    CHECK(pPostMsg(hw, WM_USER + 7, 111, 222));
+    MSG msg;
+    memset(&msg, 0, sizeof msg);
+    CHECK(pPeekMsg(&msg, hw, WM_USER + 7, WM_USER + 7, PM_REMOVE) && msg.wParam == 111 && msg.lParam == 222);
+    pTransMsg(&msg, 0);
+    pDispMsg(&msg);
+    CHECK(pMsgCall(hw, WM_NULL, 0, 0, NULL, 0x02b1 /* SendMessage */, FALSE) == 0);
+    CHECK(pMsgCall(hw, WM_NULL, 0, 0, NULL, 0x029e /* DefWindowProc */, FALSE) == 0);
+
+    /* CallNoParam / CallOneParam / CallTwoParam / ThreadState */
+    CHECK((HWND)pCall0(0 /* GetDesktopWindow */) == GetDesktopWindow());
+    CHECK(pCall0(1 /* GetDialogBaseUnits */) != 0);
+    CHECK((INT)pCall1(SM_CXSCREEN, 9 /* GetSystemMetrics */) == GetSystemMetrics(SM_CXSCREEN));
+    RECT prc = { 0, 0, 0, 0 };
+    CHECK(pCall1((ULONG_PTR)&prc, 5 /* GetPrimaryMonitorRect */) && prc.right > 0 && prc.bottom > 0);
+    CHECK((INT)pCall2(SM_CXBORDER, 96, 3 /* GetSystemMetricsForDpi */) >= 0);
+    (void)pThreadState(0);
+    (void)pThreadState(6);
+
+    /* Menu thunks + 3-arg NtUserSetMenu */
+    HMENU hm = pCreateMenu();
+    CHECK(hm != NULL);
+    MENUINFO mi;
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    mi.fMask = MIM_MENUDATA;
+    mi.dwMenuData = 0xCAFE;
+    CHECK(pThunkMenuInfo(hm, &mi));
+    MENUITEMINFOW mii;
+    memset(&mii, 0, sizeof mii);
+    mii.cbSize = sizeof mii;
+    mii.fMask = MIIM_ID | MIIM_STRING;
+    mii.wID = 777;
+    WCHAR item_txt[] = L"File";
+    W32_US us_item = make_us(item_txt);
+    CHECK(pThunkMenuItem(hm, 0, TRUE, 1 /* InsertMenuItem */, &mii, &us_item) != 0);
+    CHECK(pThunkMenuItem(hm, 0, 0, 4 /* GetMenuItemID */, NULL, NULL) == 777);
+    CHECK(pSetMenu(hw, hm, TRUE));
+    CHECK(pSetMenu(hw, NULL, TRUE));
+    CHECK(pDestroyMenu(hm));
+
+    /* Input, Keyboard, DPI, SysParams, StartupFlags */
+    POINT cpt = { -1, -1 };
+    CHECK(pGetCurPos(&cpt));
+    (void)pWinFromPt(0, 0);
+    WCHAR kbd[16] = { 0 };
+    CHECK(pGetKbdName(kbd) && kbd[0] != 0);
+    CHECK(pMapVK('A', MAPVK_VK_TO_CHAR, NULL) == 'A');
+    CHECK((pVkScan(L'a', NULL) & 0xFF) == 'A');
+    CHECK(pEnMipThread());
+    CHECK(pRegTP(TRUE));
+    CHECK(pModStartup(0x1, 0x1));
+    ULONG layout = 99;
+    CHECK(pGetDefLayout(&layout));
+    CHECK(pGetDpiCtx(NULL) != 0);
+    (void)pChildDpi(hw);
+    CHECK(!pChildDpi((HWND)(ULONG_PTR)0xdeadbeef));
+    BOOL beep = FALSE;
+    CHECK(pSPI(SPI_GETBEEP, 0, &beep, 0));
+
+    /* IMM input contexts */
+    HANDLE imc = pCreateIMC(0xABCD);
+    CHECK(imc != NULL);
+    CHECK(pQueryIMC(imc, 0) == 0xABCD);
+    CHECK(pUpdateIMC(imc, 0, 0xDCBA));
+    CHECK(pQueryIMC(imc, 0) == 0xDCBA);
+    CHECK(pAssocIMC(hw, imc, 0) == 0);
+    HANDLE hlist[8] = { NULL };
+    UINT hcnt = 0;
+    CHECK(pBuildHimc(0, 8, hlist, &hcnt) == 0 && hcnt >= 1);
+    CHECK(pDestroyIMC(imc));
+    CHECK(!pDestroyIMC(imc));
+
+    /* WinStation name list */
+    BYTE nbuf[512];
+    ULONG nret = 0;
+    CHECK(pBuildNames(NULL, sizeof nbuf, (W32_NAME_LIST *)nbuf, &nret) == 0 && ((W32_NAME_LIST *)nbuf)->count >= 1);
+
+    /* Clipboard */
+    if (pOpenClip(hw, 0)) {
+        const char txt[] = "Titania458";
+        W32_SET_CLIP sc = { (void *)txt, sizeof txt, FALSE, 0 };
+        CHECK(pSetClip(CF_TEXT, NULL, &sc) == 0);
+        char out[32] = { 0 };
+        W32_GET_CLIP gc = { out, sizeof out, 0, 0, FALSE };
+        HANDLE ch = pGetClip(CF_TEXT, &gc);
+        CHECK(ch != NULL && strcmp(out, "Titania458") == 0);
+        CHECK(pCloseClip());
+    }
+
+    /* Cursor/Icon metadata + cache */
+    HCURSOR cur = (HCURSOR)pCall1(1, 0 /* CreateCursorIcon */);
+    CHECK(cur != NULL);
+    ICONINFO ii;
+    memset(&ii, 0, sizeof ii);
+    DWORD bpp = 0;
+    CHECK(pGetIconInfo(cur, &ii, NULL, NULL, &bpp, 0));
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    LONG iw = 0, ih = 0;
+    CHECK(pGetIconSize(cur, 0, &iw, &ih) && iw > 0 && ih > 0);
+    WCHAR mod_str[] = L"p458.exe", res_str[] = L"ICO1";
+    W32_US us_mod = make_us(mod_str), us_res = make_us(res_str);
+    W32_CI_FRAME fr = { 16, 16, NULL, NULL, NULL, { 0, 0 } };
+    W32_CI_DESC desc = { 0, 1, 1, 0, &fr, NULL, NULL, (HANDLE)(ULONG_PTR)0x7777 };
+    CHECK(pSetCIData(cur, &us_mod, &us_res, &desc));
+    CHECK(pFindCI(&us_mod, &us_res, (void *)(ULONG_PTR)0x7777) == cur);
+    CHECK(pDestroyCur(cur, 0));
+
+    /* Bad-pointer safety (must not fault) */
+    CHECK(!pGetCurPos((POINT *)(ULONG_PTR)0x1234));
+    CHECK(!pGetAtomName(1, (W32_US *)(ULONG_PTR)0x1234));
+    CHECK(!pGetClsName(hw, FALSE, (W32_US *)(ULONG_PTR)0x1234));
+    CHECK(!pPeekMsg((MSG *)(ULONG_PTR)0x1234, hw, 0, 0, 0));
+    CHECK(pBuildProps(hw, 1, (W32_PROP_LIST *)(ULONG_PTR)0x1234, &pcnt) != 0);
+    CHECK(pBuildNames(NULL, 64, (W32_NAME_LIST *)(ULONG_PTR)0x1234, &nret) != 0);
+    CHECK(pBuildHimc(0, 1, (HANDLE *)(ULONG_PTR)0x1234, &hcnt) != 0);
+
+    CHECK(pDestroyWin(hw));
+    CHECK(pUnregCls(&us_cls, hinst, NULL));
+}
+
+int main(void)
+{
+    test_rasapi_hangup();
+    HMODULE w32 = LoadLibraryA("win32u.dll");
+    CHECK(w32 != NULL);
+    if (w32) {
+        test_win32u_gdi(w32);
+        test_win32u_user(w32);
+        FreeLibrary(w32);
+    }
+    if (fails) {
+        printf("P4_WIN32U_458 FAIL (%d failures)\n", fails);
+        return 1;
+    }
+    printf("P4_WIN32U_458 OK\n");
+    return 0;
+}

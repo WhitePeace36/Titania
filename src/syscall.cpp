@@ -661,9 +661,22 @@ void tt_win32u_init(void)
             tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;  /* before fn: other threads may dispatch now */
             __atomic_store_n(&tt_w32_syscall_fn[i], a.fn, __ATOMIC_RELEASE);
         }
+        extern const tt_export *tt_win32u_ext_table(size_t *count);
+        bool ext_owned[NW32] = {};
+        size_t ext_n = 0;
+        const tt_export *ext = tt_win32u_ext_table(&ext_n);
+        for (size_t k = 0; k < ext_n; k++) {
+            int i = w32_index(ext[k].name);
+            if (i < 0 || w32_list[i].nargs < 0 || !ext[k].fn) { tt_log("syscall: win32u_ext!%s: missing from table\n", ext[k].name); continue; }
+            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
+            __atomic_store_n(&tt_w32_syscall_fn[i], ext[k].fn, __ATOMIC_RELEASE);
+            ext_owned[i] = true;
+        }
         size_t n = 0;
-        for (unsigned i = 0; i < NW32; i++)
+        for (unsigned i = 0; i < NW32; i++) {
+            if (ext_owned[i]) continue;   /* exported directly by win32u_ext's TT_EXPORTS("win32u", ...) */
             w32_exports[n++] = (tt_export){ w32_list[i].name, tt_w32_syscall_fn[i] ? tt_w32_syscall_fn[i] : w32_unimpl_export(i) };
+        }
 #ifndef __x86_64__
         w32_exports[n++] = (tt_export){ "Wow64Transition", (void *)&w32_wow64_transition };
 #endif

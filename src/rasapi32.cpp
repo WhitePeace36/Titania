@@ -21,8 +21,10 @@
  * ISP/VPN clients and MFC/Delphi "connect to the internet" code import the dial and phonebook functions statically.
  */
 #include "titania.h"
+#include <pthread.h>
 #include <stddef.h>
 #include <string.h>
+#include <vector>
 
 #define ERROR_BUFFER_TOO_SMALL 603
 #define ERROR_CANNOT_OPEN_PHONEBOOK 621
@@ -162,11 +164,101 @@ bool name_valid(const WCHAR *n)
     return !blank && len <= MAX_ENTRY;
 }
 
+struct ras_active_conn {
+    HANDLE handle;
+    DWORD state;
+    DWORD err;
+    WCHAR entry_name[MAX_ENTRY + 1];
+    WCHAR device_type[MAX_DEVTYPE + 1];
+    WCHAR device_name[MAX_DEVNAME + 1];
+    WCHAR phone_number[MAX_PHONE + 1];
+    HANDLE notify_event;
+    DWORD notify_flags;
+};
+
+pthread_mutex_t ras_conn_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ras_active_conn> ras_conns;
+
+template <typename C> void copy_wstr_to(C *dst, size_t cap, const WCHAR *src)
+{
+    if (!cap) return;
+    size_t i = 0;
+    if constexpr (sizeof(C) == 2) {
+        for (; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+        dst[i] = 0;
+    } else {
+        tt::A8 a(src);
+        const char *s = a.c_str() ? a.c_str() : "";
+        for (; i + 1 < cap && s[i]; i++) dst[i] = s[i];
+        dst[i] = 0;
+    }
+}
+
+/* Hang up and remove an active RAS connection handle; returns ERROR_INVALID_HANDLE for NULL/unknown handles. */
+DWORD ras_hangup(HANDLE h)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    HANDLE ev = nullptr;
+    pthread_mutex_lock(&ras_conn_lock);
+    bool found = false;
+    for (auto it = ras_conns.begin(); it != ras_conns.end(); ++it) {
+        if (it->handle == h) {
+            if (it->notify_event && (it->notify_flags & 2u /* RASCN_Disconnection */))
+                ev = it->notify_event;
+            ras_conns.erase(it);
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ras_conn_lock);
+    if (!found) return ERROR_INVALID_HANDLE;
+    if (ev) {
+        typedef BOOL (WINAPI *set_ev_t)(HANDLE);
+        auto fn = (set_ev_t)tt_builtin_lookup("kernel32", "SetEvent");
+        if (fn) fn(ev);
+    }
+    return 0; /* ERROR_SUCCESS */
+}
+
 } // namespace
 
 /* ---- enumeration, connection state ---- */
-static WINAPI DWORD tt_RasEnumConnectionsW(rasconn<WCHAR> *c, DWORD *cb, DWORD *n) { return enum_none(c, cb, n, conn_size<WCHAR>); }
-static WINAPI DWORD tt_RasEnumConnectionsA(rasconn<char> *c, DWORD *cb, DWORD *n) { return enum_none(c, cb, n, conn_size<char>); }
+template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD *count)
+{
+    if (!cb || !count) return ERROR_INVALID_PARAMETER;
+    if (buf && !conn_size<C>(buf->dwSize)) return ERROR_INVALID_SIZE;
+    pthread_mutex_lock(&ras_conn_lock);
+    DWORD n = (DWORD)ras_conns.size();
+    if (!n) {
+        pthread_mutex_unlock(&ras_conn_lock);
+        *cb = 0;
+        *count = 0;
+        return 0;
+    }
+    DWORD esz = buf ? buf->dwSize : (DWORD)sizeof(rasconn<C>);
+    DWORD need = n * esz;
+    if (!buf || *cb < need) {
+        pthread_mutex_unlock(&ras_conn_lock);
+        *cb = need;
+        *count = n;
+        return ERROR_BUFFER_TOO_SMALL;
+    }
+    for (DWORD i = 0; i < n; i++) {
+        auto *dst = (rasconn<C> *)((BYTE *)buf + (size_t)i * esz);
+        memset(dst, 0, esz);
+        dst->dwSize = esz;
+        dst->hrasconn = ras_conns[i].handle;
+        copy_wstr_to(dst->szEntryName, MAX_ENTRY + 1, ras_conns[i].entry_name);
+        copy_wstr_to(dst->szDeviceType, MAX_DEVTYPE + 1, ras_conns[i].device_type);
+        copy_wstr_to(dst->szDeviceName, MAX_DEVNAME + 1, ras_conns[i].device_name);
+    }
+    pthread_mutex_unlock(&ras_conn_lock);
+    *cb = need;
+    *count = n;
+    return 0;
+}
+static WINAPI DWORD tt_RasEnumConnectionsW(rasconn<WCHAR> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
+static WINAPI DWORD tt_RasEnumConnectionsA(rasconn<char> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
 template <typename C> static DWORD enum_entries(const C *reserved, const C *book, rasentryname<C> *e, DWORD *cb, DWORD *n)
 {
     if (reserved) return ERROR_NOT_SUPPORTED;
@@ -186,18 +278,35 @@ template <typename C> static DWORD enum_devices(rasdevinfo<C> *d, DWORD *cb, DWO
 }
 static WINAPI DWORD tt_RasEnumDevicesW(rasdevinfo<WCHAR> *d, DWORD *cb, DWORD *n) { return enum_devices(d, cb, n); }
 static WINAPI DWORD tt_RasEnumDevicesA(rasdevinfo<char> *d, DWORD *cb, DWORD *n) { return enum_devices(d, cb, n); }
-/* every handle names no connection */
+/* look up connection status in the active RAS connection table */
 template <typename C> static DWORD conn_status(HANDLE h, rasconnstatus<C> *s)
 {
     if (!s) return ERROR_INVALID_PARAMETER;
     if (!status_size<C>(s->dwSize)) return ERROR_INVALID_SIZE;
-    (void)h;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    pthread_mutex_lock(&ras_conn_lock);
+    for (const auto &c : ras_conns) {
+        if (c.handle == h) {
+            DWORD sz = s->dwSize;
+            memset(s, 0, sz);
+            s->dwSize = sz;
+            s->rasconnstate = c.state;
+            s->dwError = c.err;
+            copy_wstr_to(s->szDeviceType, MAX_DEVTYPE + 1, c.device_type);
+            copy_wstr_to(s->szDeviceName, MAX_DEVNAME + 1, c.device_name);
+            if (sz > offsetof(rasconnstatus<C>, szPhoneNumber))
+                copy_wstr_to(s->szPhoneNumber, MAX_PHONE + 1, c.phone_number);
+            pthread_mutex_unlock(&ras_conn_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&ras_conn_lock);
     return ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasGetConnectStatusW(HANDLE h, rasconnstatus<WCHAR> *s) { return conn_status(h, s); }
 static WINAPI DWORD tt_RasGetConnectStatusA(HANDLE h, rasconnstatus<char> *s) { return conn_status(h, s); }
-static WINAPI DWORD tt_RasHangUpW(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RasHangUpA(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }
+static WINAPI DWORD tt_RasHangUpW(HANDLE h) { return ras_hangup(h); }
+static WINAPI DWORD tt_RasHangUpA(HANDLE h) { return ras_hangup(h); }
 static WINAPI DWORD tt_RasGetConnectionStatistics(HANDLE h, ras_stats *s)
 {
     (void)h;

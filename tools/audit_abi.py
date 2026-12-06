@@ -1191,8 +1191,14 @@ def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
 
         # 1. Check compiled ret $N vs Wine expected_pop
         expected_pop = spec.expected_pop
+        expected_total = spec.total_arg_bytes
         if exp.dll == 'ntdll' and exp.name in WINE_STDCALL16_HELPERS:
             expected_pop = 16
+        # Real Windows 10 win32u!NtUserSetMenu takes 3 args (HWND, HMENU, BOOL redraw -> ret 12),
+        # while Wine's win32u.spec lists 2 args (review 304 H1, tests/export_parity.c).
+        if exp.dll == 'win32u' and exp.name == 'NtUserSetMenu':
+            expected_pop = 12
+            expected_total = 12
         # On Windows i386 stdcall returning a >8B struct by value, callee pops the hidden 4B sret ptr
         if spec.kind == 'stdcall' and not spec.is_fastcall and not spec.is_thiscall:
             if dsub and dsub.ret_type_is_agg and dsub.ret_type_size > 8:
@@ -1206,7 +1212,7 @@ def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
             # For noreturn / asm stubs without ret, check DWARF parameter bytes!
             if dsub and dsub.has_params_info:
                 dwarf_bytes = sum(p[2] for p in dsub.param_sizes)
-                if spec.kind != 'varargs' and dwarf_bytes != spec.total_arg_bytes:
+                if spec.kind != 'varargs' and dwarf_bytes != expected_total:
                     findings['NORET_ARITY_MISMATCH'].append(
                         f'{exp.dll}!{exp.name} ({mkind}) -> {exp.demangled} [{exp.src_loc}]: '
                         f'no ret in disasm; DWARF params={dwarf_bytes}B ({len(dsub.param_sizes)} args) '

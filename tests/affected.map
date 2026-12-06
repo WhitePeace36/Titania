@@ -317,3 +317,5 @@ tests/p3_crt_456.c      ^p3_crt_456\b
 src/avifil32.cpp        ^(sibling_com_ipa_457|export_parity)\b
 src/usrmarshal.cpp      ^(sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
 tests/sibling_com_ipa_457.c ^sibling_com_ipa_457\b
+src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi|user32ext|builtin)\b
+tests/p4_win32u_458.c   ^p4_win32u_458\b
