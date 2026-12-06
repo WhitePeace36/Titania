@@ -43,7 +43,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "cryptxml", "cryptxml" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     { "slc", "kernel32" }, { "sppc", "kernel32" }, { "amsi", "kernel32" }, { "wldp", "kernel32" }, { "apphelp", "kernel32" },
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
     /* C runtime */
