@@ -1948,6 +1948,35 @@ int main(void)
         if (ms) FreeLibrary(ms);
     }
     CHECK(!GetFileVersionInfoSizeW(L"C:\\no\\such\\file.dll", &vh));
+    /* Topic 363 L2: version.cpp pread resource reader must handle >2 GiB sparse PE files without full-file allocation */
+    {
+        WCHAR tmpdir[MAX_PATH], bigpe[MAX_PATH];
+        if (GetTempPathW(MAX_PATH, tmpdir)) {
+            swprintf(bigpe, MAX_PATH, L"%ls\\tt_big_ver_%lu.exe", tmpdir, (unsigned long)GetCurrentProcessId());
+            if (CopyFileW(self, bigpe, FALSE)) {
+                HANDLE hf = CreateFileW(bigpe, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER sz; sz.QuadPart = 0x81000000LL;   /* > 2 GiB sparse file */
+                    BOOL grown = SetFilePointerEx(hf, sz, NULL, FILE_BEGIN) && SetEndOfFile(hf);
+                    CloseHandle(hf);
+                    if (grown) {
+                        DWORD bh = 0, bs = GetFileVersionInfoSizeW(bigpe, &bh);
+                        CHECK(bs > 0);
+                        void *bb = bs ? malloc(bs) : NULL;
+                        VS_FIXEDFILEINFO *bffi = NULL; UINT bfl = 0;
+                        WCHAR *bpn = NULL; UINT bpl = 0;
+                        CHECK(bb && GetFileVersionInfoW(bigpe, 0, bs, bb) &&
+                              VerQueryValueW(bb, L"\\", (void **)&bffi, &bfl) &&
+                              bffi->dwFileVersionMS == 0x10002 && bffi->dwFileVersionLS == 0x30004 &&
+                              VerQueryValueW(bb, L"\\StringFileInfo\\040904B0\\ProductName", (void **)&bpn, &bpl) &&
+                              !wcscmp(bpn, L"Titania Test"));
+                        free(bb);
+                    }
+                }
+                DeleteFileW(bigpe);
+            }
+        }
+    }
 
     DestroyWindow(w);
     DestroyMenu(m); DestroyMenu(ex);

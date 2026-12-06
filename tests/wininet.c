@@ -315,6 +315,97 @@ static void crack_tests(void)
         CHECK(InternetCreateUrlA(&ca, 0, aout, &alen) && alen == want_chars - 1 && !strcmp(aout, "https://example.com:8443/hello"),
               "InternetCreateUrlA '%s' len=%lu", aout, alen);
     }
+
+    /* Topic 363 M4: put_string<WCHAR> exact UTF-16 byte sizing & RAW_HEADERS embedded-NUL UTF-8 decoding,
+     * and InternetCanonicalizeUrlW UTF-16 WCHAR length accounting */
+    {
+        const WCHAR *ua = L"Titania-\x00E9-\x4E2D";   /* 11 WCHARs (14 UTF-8 bytes) */
+        DWORD want_bytes = (DWORD)(wcslen(ua) + 1) * sizeof(WCHAR);
+        HINTERNET sw = InternetOpenW(ua, INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+        CHECK(sw != NULL, "InternetOpenW non-ASCII UA");
+        if (sw) {
+            DWORD qlen = 0;
+            SetLastError(0);
+            CHECK(!InternetQueryOptionW(sw, INTERNET_OPTION_USER_AGENT, NULL, &qlen) &&
+                  GetLastError() == ERROR_INSUFFICIENT_BUFFER && qlen == want_bytes,
+                  "QueryOptionW UA NULL len=%lu want=%lu", qlen, want_bytes);
+            WCHAR wbuf[32];
+            DWORD slen = want_bytes - sizeof(WCHAR);
+            SetLastError(0);
+            CHECK(!InternetQueryOptionW(sw, INTERNET_OPTION_USER_AGENT, wbuf, &slen) &&
+                  GetLastError() == ERROR_INSUFFICIENT_BUFFER && slen == want_bytes,
+                  "QueryOptionW UA short len=%lu want=%lu", slen, want_bytes);
+            DWORD elen = want_bytes;
+            memset(wbuf, 0xCC, sizeof wbuf);
+            CHECK(InternetQueryOptionW(sw, INTERNET_OPTION_USER_AGENT, wbuf, &elen) &&
+                  elen == want_bytes - sizeof(WCHAR) && !wcscmp(wbuf, ua),
+                  "QueryOptionW UA exact len=%lu", elen);
+
+            HINTERNET cw = InternetConnectW(sw, L"127.0.0.1", (INTERNET_PORT)port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+            HINTERNET rw = cw ? HttpOpenRequestW(cw, L"GET", L"/hello", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0) : NULL;
+            CHECK(rw != NULL, "HttpOpenRequestW for UTF-8 header test");
+            if (rw) {
+                CHECK(HttpAddRequestHeadersW(rw, L"X-Utf8: caf\x00E9\r\n", (DWORD)-1, HTTP_ADDREQ_FLAG_ADD), "AddRequestHeadersW UTF-8");
+                WCHAR hq[64];
+                DWORD hlen = 0;
+                wcscpy(hq, L"X-Utf8");
+                SetLastError(0);
+                /* Custom header query reads header name from buf; verify exact 10-byte buffer for L"caf\x00E9\0" */
+                hlen = 8;
+                CHECK(!HttpQueryInfoW(rw, HTTP_QUERY_FLAG_REQUEST_HEADERS | HTTP_QUERY_CUSTOM, hq, &hlen, NULL) &&
+                      GetLastError() == ERROR_INSUFFICIENT_BUFFER && hlen == 10,
+                      "HttpQueryInfoW UTF-8 short len=%lu", hlen);
+                wcscpy(hq, L"X-Utf8");
+                hlen = 10;
+                CHECK(HttpQueryInfoW(rw, HTTP_QUERY_FLAG_REQUEST_HEADERS | HTTP_QUERY_CUSTOM, hq, &hlen, NULL) &&
+                      hlen == 8 && !wcscmp(hq, L"caf\x00E9"),
+                      "HttpQueryInfoW UTF-8 exact len=%lu", hlen);
+
+                /* RAW_HEADERS has embedded NULs: NULL query size must match exact UTF-16 byte size and decode UTF-8 segments */
+                DWORD rlen = 0;
+                SetLastError(0);
+                CHECK(!HttpQueryInfoW(rw, HTTP_QUERY_FLAG_REQUEST_HEADERS | HTTP_QUERY_RAW_HEADERS, NULL, &rlen, NULL) &&
+                      GetLastError() == ERROR_INSUFFICIENT_BUFFER && rlen >= 4,
+                      "HttpQueryInfoW RAW_HEADERS NULL len=%lu", rlen);
+                WCHAR *rbuf = (WCHAR *)calloc(1, rlen + 4);
+                DWORD rlen2 = rlen;
+                CHECK(rbuf && HttpQueryInfoW(rw, HTTP_QUERY_FLAG_REQUEST_HEADERS | HTTP_QUERY_RAW_HEADERS, rbuf, &rlen2, NULL) &&
+                      rlen2 == rlen - sizeof(WCHAR),
+                      "HttpQueryInfoW RAW_HEADERS exact len=%lu want=%lu", rlen2, rlen - (DWORD)sizeof(WCHAR));
+                int found_utf8_hdr = 0;
+                if (rbuf) {
+                    for (const WCHAR *p = rbuf; *p; p += wcslen(p) + 1)
+                        if (!wcscmp(p, L"X-Utf8: caf\x00E9")) found_utf8_hdr = 1;
+                    free(rbuf);
+                }
+                CHECK(found_utf8_hdr, "RAW_HEADERS decoded embedded-NUL UTF-8 segment");
+                InternetCloseHandle(rw);
+            }
+            if (cw) InternetCloseHandle(cw);
+            InternetCloseHandle(sw);
+        }
+
+        /* InternetCanonicalizeUrlW: WCHAR count and ICU_NO_ENCODE UTF-16 fidelity */
+        const WCHAR *raw_u = L"https://example.com/caf\x00E9 bar";
+        const WCHAR *esc_u = L"https://example.com/caf%C3%A9%20bar";
+        DWORD clen = 0;
+        SetLastError(0);
+        CHECK(!InternetCanonicalizeUrlW(raw_u, NULL, &clen, 0) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && clen == (DWORD)wcslen(esc_u) + 1,
+              "CanonicalizeUrlW escaped NULL len=%lu want=%lu", clen, (unsigned long)(wcslen(esc_u) + 1));
+        WCHAR cout[128] = { 0 };
+        CHECK(InternetCanonicalizeUrlW(raw_u, cout, &clen, 0) && clen == (DWORD)wcslen(esc_u) && !wcscmp(cout, esc_u),
+              "CanonicalizeUrlW escaped exact len=%lu", clen);
+
+        DWORD nlen = 0;
+        SetLastError(0);
+        CHECK(!InternetCanonicalizeUrlW(raw_u, NULL, &nlen, ICU_NO_ENCODE) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && nlen == (DWORD)wcslen(raw_u) + 1,
+              "CanonicalizeUrlW NO_ENCODE NULL len=%lu want=%lu", nlen, (unsigned long)(wcslen(raw_u) + 1));
+        memset(cout, 0, sizeof cout);
+        CHECK(InternetCanonicalizeUrlW(raw_u, cout, &nlen, ICU_NO_ENCODE) && nlen == (DWORD)wcslen(raw_u) && !wcscmp(cout, raw_u),
+              "CanonicalizeUrlW NO_ENCODE exact len=%lu", nlen);
+    }
 }
 
 /* InternetErrorDlg without a dialog (FLAGS_ERROR_UI_FLAGS_NO_UI), InternetSetFilePointer, InternetAttemptConnect */

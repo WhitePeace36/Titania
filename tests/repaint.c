@@ -184,6 +184,18 @@ static void test_held_buffers(void)
     CHECK(pixel(top, 50, 40) == 0xFF0000);   /* nothing could be committed yet */
     hold(top, FALSE); wait_ms(100);
     CHECK(pixel(top, 50, 40) == 0x0000FF && pixel(top, 50, 100) == 0xF0F0F0);   /* bug: the held frame was dropped */
+    /* Topic 363 H1: gdi_buf::busy refcount — double hold requires two releases before draining pending frame */
+    hold(top, TRUE);
+    hold(top, TRUE);
+    ShowWindow(page2, SW_HIDE); ShowWindow(page1, SW_SHOW);
+    UpdateWindow(top); pump();
+    CHECK(pixel(top, 50, 40) == 0x0000FF);   /* still held (busy == 2) */
+    hold(top, FALSE); wait_ms(50);
+    CHECK(pixel(top, 50, 40) == 0x0000FF);   /* first release decrements 2 -> 1; must NOT drain yet */
+    hold(top, FALSE); wait_ms(100);
+    CHECK(pixel(top, 50, 40) == 0xFF0000 && pixel(top, 50, 100) == 0xF0F0F0);   /* second release drains pending frame */
+    /* Destroying a window while buffers are busy must retire them cleanly without protocol error */
+    hold(top, TRUE);
     DestroyWindow(top);
 }
 

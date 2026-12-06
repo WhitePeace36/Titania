@@ -803,6 +803,32 @@ static void test_wintrust_policy_and_softpub(void)
     CHECK(!WintrustLoadFunctionPointers(NULL, &pf_bad) && GetLastError() == ERROR_INVALID_PARAMETER, "LoadFnPtrs NULL guid");
     GUID a0 = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     CHECK(!WintrustLoadFunctionPointers(&a0, &pf_bad), "LoadFnPtrs cbStruct=0");
+    /* Topic 363 L1: versioned cbStruct (V1 without pfnCleanupPolicy, oversized future struct, and undersized reject) */
+    {
+        DWORD v1_cb = (DWORD)offsetof(CRYPT_PROVIDER_FUNCTIONS, pfnCleanupPolicy);
+        CRYPT_PROVIDER_FUNCTIONS pf_v1;
+        memset(&pf_v1, 0xCC, sizeof pf_v1);
+        pf_v1.cbStruct = v1_cb;
+        CHECK(WintrustLoadFunctionPointers(&a0, &pf_v1) && pf_v1.cbStruct == v1_cb &&
+              pf_v1.pfnAlloc && pf_v1.pfnInitialize && pf_v1.pfnFinalPolicy &&
+              pf_v1.pfnCleanupPolicy == (PFN_PROVIDER_CLEANUP_CALL)(uintptr_t)((sizeof(void *) == 8) ? 0xCCCCCCCCCCCCCCCCULL : 0xCCCCCCCCUL),
+              "LoadFnPtrs V1 cbStruct=%lu bounded copy", (unsigned long)v1_cb);
+
+        struct { CRYPT_PROVIDER_FUNCTIONS pf; unsigned char tail[32]; } pf_big;
+        memset(&pf_big, 0xA5, sizeof pf_big);
+        pf_big.pf.cbStruct = sizeof pf_big;
+        int tail_ok = 1;
+        CHECK(WintrustLoadFunctionPointers(&a0, &pf_big.pf) && pf_big.pf.cbStruct == sizeof pf_big &&
+              pf_big.pf.pfnAlloc && pf_big.pf.pfnCleanupPolicy,
+              "LoadFnPtrs oversized cbStruct=%u", (unsigned)sizeof pf_big);
+        for (int i = 0; i < 32; i++) if (pf_big.tail[i] != 0xA5) tail_ok = 0;
+        CHECK(tail_ok, "LoadFnPtrs oversized tail untouched");
+
+        CRYPT_PROVIDER_FUNCTIONS pf_small;
+        memset(&pf_small, 0, sizeof pf_small);
+        pf_small.cbStruct = v1_cb - 4;
+        CHECK(!WintrustLoadFunctionPointers(&a0, &pf_small), "LoadFnPtrs undersized cbStruct rejected");
+    }
 
     /* WintrustAddActionID / RemoveActionID / AddDefaultForUsage */
     GUID custom_act = { 0xAABBCCDD, 0x1122, 0x3344, { 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC } };
