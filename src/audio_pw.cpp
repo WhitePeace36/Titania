@@ -149,14 +149,18 @@ uint32_t clock_min_quantum;   /* the graph's clock.min-quantum ("settings" metad
 uint32_t clock_max_quantum;   /* the graph's clock.max-quantum ("settings" metadata), 0: not known */
 uint32_t clock_force_quantum; /* the graph's clock.force-quantum ("settings" metadata), 0: unset */
 
-uint32_t parse_u32(const char *value)
+uint32_t parse_u32(const char *value, uint32_t min_v, uint32_t max_v)
 {
     if (!value) return 0;
     while (*value == ' ' || *value == '\t') value++;
     if (*value < '0' || *value > '9') return 0;
+    errno = 0;
     char *end = nullptr;
     unsigned long v = strtoul(value, &end, 10);
-    if (end == value || v > 1048576UL) return 0;
+    if (errno || end == value) return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return 0;
+    if (v < min_v || v > max_v) return 0;
     return (uint32_t)v;
 }
 void reset_clock_settings()
@@ -167,24 +171,28 @@ void reset_clock_settings()
     __atomic_store_n(&clock_max_quantum, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&clock_force_quantum, 0u, __ATOMIC_RELEASE);
 }
+uint32_t scale_graph_quantum(uint32_t gq, unsigned stream_rate)
+{
+    if (!gq || !stream_rate) return 0;
+    uint32_t gr = __atomic_load_n(&clock_rate, __ATOMIC_ACQUIRE);
+    if (gr < 8000 || gr > 384000) gr = 48000;
+    uint64_t scaled = ((uint64_t)gq * stream_rate + gr - 1) / gr;
+    if (scaled > 65536ULL) scaled = 65536ULL;
+    return (uint32_t)scaled;
+}
 /* Seed PwStream::quantum_ from PipeWire's "settings" metadata before the first process() callback
  * so buffered_frames() and GetStreamLatency() already account for clock.min-quantum / force-quantum. */
 uint32_t seed_quantum(uint32_t period, unsigned stream_rate)
 {
-    uint32_t gr = __atomic_load_n(&clock_rate, __ATOMIC_ACQUIRE);
-    if (!gr) gr = 48000;
-    auto scale = [&](uint32_t gq) -> uint32_t {
-        if (!gq || !stream_rate) return 0;
-        return (uint32_t)(((uint64_t)gq * stream_rate + gr - 1) / gr);
-    };
     uint32_t fq = __atomic_load_n(&clock_force_quantum, __ATOMIC_ACQUIRE);
-    if (fq) return scale(fq);
-    uint32_t minq = scale(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE));
-    uint32_t maxq = scale(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE));
-    uint32_t defq = scale(__atomic_load_n(&clock_quantum, __ATOMIC_ACQUIRE));
+    if (fq) return scale_graph_quantum(fq, stream_rate);
+    uint32_t minq = scale_graph_quantum(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE), stream_rate);
+    uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), stream_rate);
+    uint32_t defq = scale_graph_quantum(__atomic_load_n(&clock_quantum, __ATOMIC_ACQUIRE), stream_rate);
     uint32_t req = period ? period : defq;
     if (minq && req < minq) req = minq;
     if (maxq && req > maxq) req = maxq;
+    if (req > 65536u) req = 65536u;
     return req;
 }
 
@@ -263,18 +271,18 @@ int settings_property(void *, uint32_t subject, const char *key, const char *, c
 {
     if (subject != PW_ID_CORE || !key) return 0;
     if (!strcmp(key, "clock.rate")) {
-        unsigned r = parse_u32(value);
+        unsigned r = parse_u32(value, 8000, 384000);
         if (r == clock_rate) return 0;
         __atomic_store_n(&clock_rate, r, __ATOMIC_RELEASE);
         for (Node *n : nodes) if (update_rate(n)) report(n);
     } else if (!strcmp(key, "clock.quantum")) {
-        __atomic_store_n(&clock_quantum, parse_u32(value), __ATOMIC_RELEASE);
+        __atomic_store_n(&clock_quantum, parse_u32(value, 1, 65536), __ATOMIC_RELEASE);
     } else if (!strcmp(key, "clock.min-quantum")) {
-        __atomic_store_n(&clock_min_quantum, parse_u32(value), __ATOMIC_RELEASE);
+        __atomic_store_n(&clock_min_quantum, parse_u32(value, 1, 65536), __ATOMIC_RELEASE);
     } else if (!strcmp(key, "clock.max-quantum")) {
-        __atomic_store_n(&clock_max_quantum, parse_u32(value), __ATOMIC_RELEASE);
+        __atomic_store_n(&clock_max_quantum, parse_u32(value, 1, 65536), __ATOMIC_RELEASE);
     } else if (!strcmp(key, "clock.force-quantum")) {
-        __atomic_store_n(&clock_force_quantum, parse_u32(value), __ATOMIC_RELEASE);
+        __atomic_store_n(&clock_force_quantum, parse_u32(value, 1, 65536), __ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -344,6 +352,7 @@ void registry_global_remove(void *, uint32_t id)
         pw.p_pw_proxy_destroy(settings);
         settings = nullptr;
         settings_id = SPA_ID_INVALID;
+        reset_clock_settings();
         return;
     }
     for (size_t i = 0; i < nodes.size(); i++)
@@ -540,8 +549,11 @@ public:
         : capture_(capture), block_(f.block), rate_(f.rate), period_(period),
           quantum_(seed_quantum(period, f.rate)), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
     {
+        uint32_t cap_q = quantum_;
+        uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), f.rate);
+        if (maxq > cap_q) cap_q = maxq;
         cap_ = 16384;
-        while (cap_ < 8 * period || cap_ < 4 * quantum_) cap_ *= 2;
+        while (cap_ < 262144u && ((uint64_t)cap_ < 8ULL * period || (uint64_t)cap_ < 4ULL * cap_q)) cap_ *= 2;
         ring_.assign((size_t)cap_ * block_, silence_);
     }
     ~PwStream()
@@ -707,7 +719,8 @@ public:
         uint64_t eff_r = dt > r ? dt : r;
         uint64_t fill = w > eff_r ? w - eff_r : 0;
         uint64_t want = fill >= target ? 0 : target - fill;
-        uint64_t phys_free = cap_ > (w - r) ? cap_ - (w - r) : 0;
+        uint64_t phys_used = w > r ? w - r : 0;
+        uint64_t phys_free = cap_ > phys_used ? cap_ - phys_used : 0;
         if (want > phys_free) want = phys_free;
         return (uint32_t)want;
     }

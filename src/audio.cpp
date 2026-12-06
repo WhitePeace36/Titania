@@ -457,7 +457,7 @@ public:
           silence_(f.fmt == tt_audio_be::FMT_U8 ? 0x80 : 0)
     {
         cap_ = 16384;
-        while (cap_ < 8 * period_ || cap_ < 4 * quantum_) cap_ *= 2;
+        while (cap_ < 262144u && ((uint64_t)cap_ < 8ULL * period_ || (uint64_t)cap_ < 4ULL * quantum_)) cap_ *= 2;
         ring_.assign((size_t)cap_ * block_, silence_);
         __atomic_store_n(&mock_audio.total_underrun, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&mock_audio.first_underrun, 0, __ATOMIC_RELEASE);
@@ -590,7 +590,8 @@ public:
         uint64_t eff_r = dt > r ? dt : r;
         uint64_t fill = w > eff_r ? w - eff_r : 0;
         uint64_t want = fill >= target ? 0 : target - fill;
-        uint64_t phys_free = cap_ > (w - r) ? cap_ - (w - r) : 0;
+        uint64_t phys_used = w > r ? w - r : 0;
+        uint64_t phys_free = cap_ > phys_used ? cap_ - phys_used : 0;
         if (want > phys_free) want = phys_free;
         return (uint32_t)want;
     }
@@ -1414,7 +1415,8 @@ private:
                 }
                 if (any) store_peaks(pk);   /* servers deliver in quanta larger than the period: keep the last ones until they expire */
             } else { put_frames(nullptr, period_frames_); if (meter) { float pk[32] = {}; store_peaks(pk); } }   /* the null endpoint records silence in real time */
-            if (event_mode_ && event_ && held_ >= period_frames_) signal_event();
+            UINT32 unread = getbuf_pending_ && held_ >= getbuf_frames_ ? held_ - getbuf_frames_ : held_;
+            if (event_mode_ && event_ && unread >= period_frames_) signal_event();
             return;
         }
         if (ratio_ != 1.0) { tick_resampled(do_signal); return; }
@@ -1690,8 +1692,8 @@ private:
         uint64_t rate_hz = fmt_.rate ? fmt_.rate : 48000;
         uint64_t p_num = (uint64_t)period_frames_ * 1000000000ULL;
         int64_t period_ns = (int64_t)(p_num / rate_hz);
-        if (period_ns < 100000) period_ns = (int64_t)period_ * 100;
         uint64_t period_rem = p_num % rate_hz;
+        if (period_ns < 100000) { period_ns = (int64_t)period_ * 100; period_rem = 0; }
         uint64_t rem_acc = 0;
         auto advance_next = [&](struct timespec &ts) {
             int64_t step = period_ns;
@@ -1771,7 +1773,7 @@ private:
                     }
                 }
                 advance_next(next);
-                if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
+                if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; advance_next(next); }
                 if (ts_diff_ns(now, next) >= 0) overdue = true;
             }
             if (!capture_ && ev_pending && bufsize_ - held_ >= period_frames_) {
