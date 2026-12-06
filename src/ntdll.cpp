@@ -1527,15 +1527,29 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
     }
     if (cls == 5) {   /* ThreadImpersonationToken: a token handle, NULL to stop impersonating */
         if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
-        if (!buf) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(buf, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+        HANDLE tok = NULL;
+        memcpy(&tok, buf, sizeof tok);
         FN(stt, "advapi32", SetThreadToken, BOOL (WINAPI *SetThreadToken_t)(HANDLE *, HANDLE));
         DWORD saved = tt_get_last_error();
         HANDLE th = h;
-        BOOL ok = stt(&th, *(HANDLE *)buf);
+        BOOL ok = stt(&th, tok);
         DWORD e = tt_get_last_error();
         tt_set_last_error(saved);
         if (ok) return ST_SUCCESS;
-        return e == 1349 /* ERROR_BAD_TOKEN_TYPE */ ? (NTSTATUS_)0xC00000A8 /* STATUS_BAD_TOKEN_TYPE */ : ST_INVALID_HANDLE;
+        if (e == 1349 /* ERROR_BAD_TOKEN_TYPE */) return (NTSTATUS_)0xC00000A8 /* STATUS_BAD_TOKEN_TYPE */;
+        if (e == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
+        if (e == 1008 /* ERROR_NO_TOKEN */) return (NTSTATUS_)0xC000007C /* STATUS_NO_TOKEN */;
+        if (tok) {
+            LONG_PTR v = (LONG_PTR)tok;
+            if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
+            if (v > 0) {
+                tt::Ref any = tt::handle(tok, 0);
+                if (any && (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K')) return ST_OBJECT_TYPE_MISMATCH;
+            }
+        }
+        return ST_INVALID_HANDLE;
     }
     if (cls == 17) {   /* ThreadHideFromDebugger: no length; the thread's events no longer reach a debugger (debugapi.cpp) */
         if (len) return ST_INFO_LENGTH_MISMATCH;

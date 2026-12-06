@@ -259,15 +259,39 @@ static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const 
 static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb) { return utf16_to_utf8(d, dl, r, s, sb); }
 static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *info, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     auto gti = api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
+    DWORD saved = tt_get_last_error();
     DWORD r = 0;
-    if (gti(token, cls, info, len, &r)) { if (ret) *ret = r; return ST_SUCCESS; }
-    if (ret) *ret = r;
-    switch (tt_get_last_error()) {
-    case ERROR_INSUFFICIENT_BUFFER: return ST_BUFFER_TOO_SMALL;
+    BOOL ok = gti(token, cls, info, len, &r);
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (ok) {
+        ULONG out_r = r;
+        memcpy(ret, &out_r, sizeof out_r);
+        return ST_SUCCESS;
+    }
+    if (e == ERROR_INSUFFICIENT_BUFFER) {
+        ULONG out_r = r;
+        memcpy(ret, &out_r, sizeof out_r);
+        return ST_BUFFER_TOO_SMALL;
+    }
+    switch (e) {
     case ERROR_BAD_LENGTH: return ST_INFO_LENGTH_MISMATCH;
-    case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
     case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+    case 1008 /* ERROR_NO_TOKEN */: return (NTSTATUS)0xC000007C /* STATUS_NO_TOKEN */;
+    case ERROR_INVALID_HANDLE: {
+        LONG_PTR v = (LONG_PTR)token;
+        if (v == -1 || v == -2) return (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */;
+        if (v > 0) {
+            tt::Ref any = tt::handle(token, 0);
+            if (any && (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K'))
+                return (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */;
+        }
+        return ST_INVALID_HANDLE;
+    }
     default: return ST_INVALID_PARAMETER;
     }
 }

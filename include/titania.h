@@ -601,6 +601,42 @@ static inline __attribute__((always_inline)) bool tt_probe_write_range(void *p, 
         cur = (cur | 4095u) + 1;
     }
 }
+/* zero-syscall fault-safe single-byte read via tt_peek_table (symmetric to tt_touch_write_byte) */
+static inline __attribute__((always_inline)) bool tt_peek_u8(const void *a, uint8_t *out)
+{
+    uint8_t v;
+    __asm__ goto("1: movb (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=q"(v) : "r"(a) : "memory" : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
+}
+/* User-mode NT syscall read-probe for [p, p + n): rejects NULL, wrap-around, and addresses above
+ * tt_probe_user_max() without faulting, then reads one byte per 4 KiB page via tt_peek_table
+ * and maps a consumed PAGE_GUARD to STATUS_GUARD_PAGE_VIOLATION (0x80000001). */
+static inline __attribute__((always_inline)) bool tt_probe_read_range(const void *p, size_t n, NTSTATUS *status)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + n - 1;
+    if (!a || a > max || last < a || last > max) {
+        *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    uintptr_t cur = a;
+    for (;;) {
+        uint8_t b;
+        if (!tt_peek_u8((const void *)cur, &b)) {
+            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
 /* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):

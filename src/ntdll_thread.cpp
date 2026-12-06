@@ -32,7 +32,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
     ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008,
     ST_INVALID_CID = (NTSTATUS)0xC000000B, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NO_TOKEN = (NTSTATUS)0xC000007C,
-    ST_SUSPEND_COUNT_EXCEEDED = (NTSTATUS)0xC000004A, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB;
+    ST_SUSPEND_COUNT_EXCEEDED = (NTSTATUS)0xC000004A, ST_CANT_OPEN_ANONYMOUS = (NTSTATUS)0xC00000A6, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB;
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
@@ -53,6 +53,7 @@ NTSTATUS last_status(void)
     case ERROR_NOT_ENOUGH_MEMORY: case 14 /* ERROR_OUTOFMEMORY */: return ST_NO_MEMORY;
     case 156 /* ERROR_SIGNAL_REFUSED */: return ST_SUSPEND_COUNT_EXCEEDED;
     case 1008 /* ERROR_NO_TOKEN */: return ST_NO_TOKEN;
+    case 1347 /* ERROR_CANT_OPEN_ANONYMOUS */: return ST_CANT_OPEN_ANONYMOUS;
     case ERROR_NOT_SUPPORTED: return ST_NOT_SUPPORTED;
     default: return ST_INVALID_HANDLE;
     }
@@ -433,23 +434,43 @@ static WINAPI NTSTATUS tt_NtFlushProcessWriteBuffers(void) { API(f, "kernel32", 
 
 static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
 {
-    if (!token) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(token, sizeof(HANDLE), &pst)) return pst;
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
+    if (process != (HANDLE)(LONG_PTR)-1) {
+        LONG_PTR v = (LONG_PTR)process;
+        if (v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref any = tt::handle(process, 0);
+        if (!any) return ST_INVALID_HANDLE;
+        if (any->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+    }
     API(opt, "advapi32", OpenProcessToken, BOOL (WINAPI *OpenProcessToken_t)(HANDLE, DWORD, HANDLE *));
     KeepLastError keep;
-    if (!opt(process, access, token)) return last_status();
-    if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(*token, 1, 1);
+    HANDLE out = NULL;
+    if (!opt(process, access, &out)) return last_status();
+    if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(out, 1, 1);
+    memcpy(token, &out, sizeof out);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
 static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
 {
-    if (!token) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(token, sizeof(HANDLE), &pst)) return pst;
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
+    if (thread != (HANDLE)(LONG_PTR)-2) {
+        LONG_PTR v = (LONG_PTR)thread;
+        if (v == -1 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref any = tt::handle(thread, 0);
+        if (!any) return ST_INVALID_HANDLE;
+        if (any->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
+    }
     API(ott, "advapi32", OpenThreadToken, BOOL (WINAPI *OpenThreadToken_t)(HANDLE, DWORD, BOOL, HANDLE *));
     KeepLastError keep;
-    if (!ott(thread, access, as_self, token)) return last_status();
-    if (attrs & 2) tt_handle_set_flags(*token, 1, 1);
+    HANDLE out = NULL;
+    if (!ott(thread, access, as_self, &out)) return last_status();
+    if (attrs & 2) tt_handle_set_flags(out, 1, 1);
+    memcpy(token, &out, sizeof out);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }

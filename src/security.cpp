@@ -154,6 +154,58 @@ sid_buf wk_sid(const wk &w)
 }
 bool sid_eq(const void *a, const void *b) { return sid_valid(a) && sid_valid(b) && sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a)); }
 
+/* Shared zero-syscall variable-length SID/ACL/SECURITY_DESCRIPTOR read probes (tt_probe_read_range). */
+bool probe_sid_read(const void *sid, NTSTATUS *status)
+{
+    if (!tt_probe_read_range(sid, 8, status)) return false;
+    BYTE hdr[2];
+    memcpy(hdr, sid, 2);
+    if (hdr[0] != 1 || hdr[1] > 15) return true;   /* sid_valid() rejects as invalid descriptor/SID */
+    return tt_probe_read_range(sid, 8 + 4 * (size_t)hdr[1], status);
+}
+bool probe_acl_read(const void *acl, NTSTATUS *status)
+{
+    if (!tt_probe_read_range(acl, sizeof(ACL_), status)) return false;
+    WORD sz = 0;
+    memcpy(&sz, (const BYTE *)acl + 2, 2);
+    if (sz < sizeof(ACL_)) return true;            /* acl_ok() rejects as invalid ACL */
+    return tt_probe_read_range(acl, sz, status);
+}
+bool probe_sd_read(const SD_ *sd, NTSTATUS *status)
+{
+    if (!tt_probe_read_range(sd, 4, status)) return false;
+    BYTE rev = 0; WORD ctrl = 0;
+    memcpy(&rev, sd, 1);
+    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
+    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
+        if (!tt_probe_read_range(sd, 20, status)) return false;
+        if (rev != 1) return true;
+        DWORD off[4];
+        memcpy(off, (const BYTE *)sd + 4, 16);
+        for (int i = 0; i < 4; i++) if (off[i] && (off[i] < 20 || (off[i] & 3))) return true;
+        const uintptr_t base = (uintptr_t)sd;
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (i == 2 && !(ctrl & 0x10)) continue;
+            if (i == 3 && !(ctrl & 0x4)) continue;
+            if (base + (uintptr_t)off[i] < base) { *status = STATUS_ACCESS_VIOLATION; return false; }
+            const void *part = (const BYTE *)sd + off[i];
+            if (i < 2) { if (!probe_sid_read(part, status)) return false; }
+            else { if (!probe_acl_read(part, status)) return false; }
+        }
+        return true;
+    }
+    if (!tt_probe_read_range(sd, sizeof(SD_), status)) return false;
+    if (rev != 1) return true;
+    SD_ hdr;
+    memcpy(&hdr, sd, sizeof hdr);
+    if (hdr.Owner && !probe_sid_read(hdr.Owner, status)) return false;
+    if (hdr.Group && !probe_sid_read(hdr.Group, status)) return false;
+    if ((ctrl & 0x10) && hdr.Sacl && !probe_acl_read(hdr.Sacl, status)) return false;
+    if ((ctrl & 0x4) && hdr.Dacl && !probe_acl_read(hdr.Dacl, status)) return false;
+    return true;
+}
+
 /* ---- tokens ---- */
 const char *const priv_names[] = { NULL, NULL, "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLockMemoryPrivilege",
     "SeIncreaseQuotaPrivilege", "SeMachineAccountPrivilege", "SeTcbPrivilege", "SeSecurityPrivilege", "SeTakeOwnershipPrivilege",
@@ -511,10 +563,11 @@ static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token(tt_current(), nullpt
 extern DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size);   /* spawn.cpp */
 static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
 {
-    tt::Ref href; tt_thread *thr = th ? thread_of(*th, href) : tt_current();
-    tt::Ref rref; tt_object *rthr = th && !thr ? remote_thread(*th, rref) : nullptr;
+    HANDLE h = th ? *th : (HANDLE)(LONG_PTR)-2;
+    tt::Ref href; tt_thread *thr = thread_of(h, href);
+    tt::Ref rref; tt_object *rthr = !thr ? remote_thread(h, rref) : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (th && *th != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(*th, 0x0080 /* THREAD_SET_THREAD_TOKEN */)) {
+    if (h != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(h, 0x0080 /* THREAD_SET_THREAD_TOKEN */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -896,7 +949,7 @@ bool tt_sec::priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
  * ERROR_NOT_ALL_ASSIGNED with success); PreviousState lists the privileges whose state changed,
  * and a PreviousState buffer that is too small fails the call before anything changes.
  * Returns 0, ERROR_NOT_ALL_ASSIGNED or an error that fails the call. */
-DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
+DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen, int64_t count_override)
 {
     tt::ScopedLock l(t->lock);
     DWORD newattrs[MAX_PRIVS]; bool removed[MAX_PRIVS] = {};
@@ -904,9 +957,11 @@ DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, 
     bool all = true;
     if (disable_all) { for (int i = 0; i < t->nprivs; i++) newattrs[i] &= ~2u; }
     else if (state) {
-        for (DWORD k = 0; k < state[0]; k++) {
-            DWORD luid = state[1 + 3 * k], attr = state[3 + 3 * k];
-            int i = state[2 + 3 * k] ? -1 : priv_index(t, luid);
+        DWORD nstate = count_override >= 0 ? (DWORD)count_override : state[0];
+        for (DWORD k = 0; k < nstate; k++) {
+            size_t off = 1 + 3 * (size_t)k;
+            DWORD luid = state[off], hi = state[off + 1], attr = state[off + 2];
+            int i = hi ? -1 : priv_index(t, luid);
             if (i < 0) { all = false; continue; }
             if (attr & 0x4 /* SE_PRIVILEGE_REMOVED */) removed[i] = true;
             else newattrs[i] = (newattrs[i] & ~2u) | (attr & 2u);

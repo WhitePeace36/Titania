@@ -192,7 +192,7 @@ bool acl_ok(const ACL_ *acl);
 extern __thread bool acl_overflow;
 BYTE acl_rev(const ACL_ *a);
 BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0);
-DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen);
+DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen, int64_t count_override = -1);
 int base_groups(group_def *out, bool elevated = tt_elevated);
 std::vector<BYTE> build_sd(const sd_view &v, DWORD what);
 eff_dacl compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dyn, const eff_dacl *parent, bool container,
@@ -270,4 +270,8 @@ struct TokRef {   /* scoped token_of */
     token *operator->() const { return t; }
     bool fail() const { if (!t) tt_set_last_error(err); return !t; }
 };
+/* Shared variable-length SID/ACL/SECURITY_DESCRIPTOR read probes (defined in security.cpp). */
+bool probe_sid_read(const void *sid, NTSTATUS *status);
+bool probe_acl_read(const void *acl, NTSTATUS *status);
+bool probe_sd_read(const SD_ *sd, NTSTATUS *status);
 }

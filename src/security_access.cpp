@@ -24,89 +24,6 @@ typedef LONG NTSTATUS_S;
 struct OBJECT_TYPE_LIST_ { WORD Level, Sbz; GUID *ObjectType; };
 struct ac_out { DWORD granted; NTSTATUS_S status; int nused; DWORD used[2]; };
 
-/* Zero-syscall fault-safe read probes via tt_peek_table (symmetric to tt_probe_write_range). */
-static inline __attribute__((always_inline)) bool sec_peek_u8(const void *a, uint8_t *out)
-{
-    uint8_t v;
-    __asm__ goto("1: movb (%1), %0\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=q"(v) : "r"(a) : "memory" : fault);
-    *out = v;
-    return true;
-fault:
-    return false;
-}
-static inline bool sec_probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        uint8_t b;
-        if (!sec_peek_u8((const void *)cur, &b)) {
-            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
-static inline bool sec_probe_sid_read(const void *sid, NTSTATUS *status)
-{
-    if (!sec_probe_read_range(sid, 8, status)) return false;
-    BYTE hdr[2];
-    memcpy(hdr, sid, 2);
-    if (hdr[0] != 1 || hdr[1] > 15) return true;   /* sid_valid() rejects as invalid descriptor/SID */
-    return sec_probe_read_range(sid, 8 + 4 * (size_t)hdr[1], status);
-}
-static inline bool sec_probe_acl_read(const void *acl, NTSTATUS *status)
-{
-    if (!sec_probe_read_range(acl, sizeof(ACL_), status)) return false;
-    WORD sz = 0;
-    memcpy(&sz, (const BYTE *)acl + 2, 2);
-    if (sz < sizeof(ACL_)) return true;            /* acl_ok() rejects as invalid ACL */
-    return sec_probe_read_range(acl, sz, status);
-}
-static inline bool sec_probe_sd_read(const SD_ *sd, NTSTATUS *status)
-{
-    if (!sec_probe_read_range(sd, 4, status)) return false;
-    BYTE rev = 0; WORD ctrl = 0;
-    memcpy(&rev, sd, 1);
-    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
-    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
-        if (!sec_probe_read_range(sd, 20, status)) return false;
-        if (rev != 1) return true;
-        DWORD off[4];
-        memcpy(off, (const BYTE *)sd + 4, 16);
-        for (int i = 0; i < 4; i++) if (off[i] && (off[i] < 20 || (off[i] & 3))) return true;
-        const uintptr_t base = (uintptr_t)sd;
-        for (int i = 0; i < 4; i++) {
-            if (!off[i]) continue;
-            if (i == 2 && !(ctrl & 0x10)) continue;
-            if (i == 3 && !(ctrl & 0x4)) continue;
-            if (base + (uintptr_t)off[i] < base) { *status = STATUS_ACCESS_VIOLATION; return false; }
-            const void *part = (const BYTE *)sd + off[i];
-            if (i < 2) { if (!sec_probe_sid_read(part, status)) return false; }
-            else { if (!sec_probe_acl_read(part, status)) return false; }
-        }
-        return true;
-    }
-    if (!sec_probe_read_range(sd, sizeof(SD_), status)) return false;
-    if (rev != 1) return true;
-    SD_ hdr;
-    memcpy(&hdr, sd, sizeof hdr);
-    if (hdr.Owner && !sec_probe_sid_read(hdr.Owner, status)) return false;
-    if (hdr.Group && !sec_probe_sid_read(hdr.Group, status)) return false;
-    if ((ctrl & 0x10) && hdr.Sacl && !sec_probe_acl_read(hdr.Sacl, status)) return false;
-    if ((ctrl & 0x4) && hdr.Dacl && !sec_probe_acl_read(hdr.Dacl, status)) return false;
-    return true;
-}
 /* Map token_of() error + handle to NTSTATUS: -1, -2, and any live non-token handle -> STATUS_OBJECT_TYPE_MISMATCH. */
 static bool is_wrong_type_for_token(HANDLE h)
 {
@@ -309,9 +226,9 @@ static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired
     if (!token_type_imp(t)) { token_unref(t); return (NTSTATUS_S)0xC000005C; }   /* STATUS_NO_IMPERSONATION_TOKEN */
     if ((t->kind & 0xFF) < 1) { token_unref(t); return (NTSTATUS_S)0xC00000A5; }   /* STATUS_BAD_IMPERSONATION_LEVEL */
     *tk = t;
-    if (!sec_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
+    if (!tt_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
     memcpy(map_out, map, sizeof *map_out);
-    if (sd && !sec_probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
+    if (sd && !probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
     if (!sd_has_owner_group(sd)) return (NTSTATUS_S)0xC0000079;   /* STATUS_INVALID_SECURITY_DESCR */
     if (desired & 0xF0000000) return (NTSTATUS_S)0xC00000E6;     /* STATUS_GENERIC_NOT_MAPPED */
     if (plen < 20 /* sizeof(PRIVILEGE_SET) */) { DWORD need = 20; memcpy(privlen, &need, sizeof need); return (NTSTATUS_S)0xC0000023; }   /* STATUS_BUFFER_TOO_SMALL */
@@ -345,15 +262,15 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
         if (!tt_probe_write_range(granted, sizeof *granted, &pst)) return (NTSTATUS_S)pst;
         if (!tt_probe_write_range(status, sizeof *status, &pst)) return (NTSTATUS_S)pst;
     } else if (!granted || !status) return (NTSTATUS_S)0xC0000005;
-    if (self && !sec_probe_sid_read(self, &pst)) return (NTSTATUS_S)pst;
+    if (self && !probe_sid_read(self, &pst)) return (NTSTATUS_S)pst;
     const GUID *types[1] = {};
     int ntypes = 0;
     if (nlist) {
         if ((size_t)nlist > (size_t)-1 / sizeof(OBJECT_TYPE_LIST_)) return (NTSTATUS_S)0xC0000005;
-        if (!sec_probe_read_range(list, (size_t)nlist * sizeof(OBJECT_TYPE_LIST_), &pst)) return (NTSTATUS_S)pst;
+        if (!tt_probe_read_range(list, (size_t)nlist * sizeof(OBJECT_TYPE_LIST_), &pst)) return (NTSTATUS_S)pst;
         if (list[0].Level != 0 || !list[0].ObjectType) return (NTSTATUS_S)0xC000000D;   /* STATUS_INVALID_PARAMETER */
         for (DWORD i = 1; i < nlist; i++) if (!list[i].ObjectType || list[i].Level < 1 || list[i].Level > 4 || list[i].Level > list[i - 1].Level + 1) return (NTSTATUS_S)0xC000000D;
-        for (DWORD i = 0; i < nlist; i++) if (!sec_probe_read_range(list[i].ObjectType, 16, &pst)) return (NTSTATUS_S)pst;
+        for (DWORD i = 0; i < nlist; i++) if (!tt_probe_read_range(list[i].ObjectType, 16, &pst)) return (NTSTATUS_S)pst;
         types[0] = list[0].ObjectType; ntypes = 1;   /* the result is the root's */
     }
     ac_out r;
@@ -475,12 +392,13 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token_h, DWORD *set, BOOLEAN
     if (count && !tt_probe_write_range(set, 8 + (size_t)count * 12, &pst)) return (NTSTATUS_S)pst;
     bool need_all = (ctrl & 1) != 0 /* PRIVILEGE_SET_ALL_NECESSARY */, any = false, every = true;
     for (DWORD i = 0; i < count; i++) {
+        size_t off = 2 + 3 * (size_t)i;
         DWORD lo = 0, hi = 0, attrs = 0;
-        memcpy(&lo, set + 2 + 3 * i, 4);
-        memcpy(&hi, set + 3 + 3 * i, 4);
-        memcpy(&attrs, set + 4 + 3 * i, 4);
+        memcpy(&lo, set + off, 4);
+        memcpy(&hi, set + off + 1, 4);
+        memcpy(&attrs, set + off + 2, 4);
         bool on = !hi && token_priv_enabled(k, lo);
-        if (on) { any = true; attrs |= 0x80000000u; memcpy(set + 4 + 3 * i, &attrs, 4); }
+        if (on) { any = true; attrs |= 0x80000000u; memcpy(set + off + 2, &attrs, 4); }
         else every = false;
     }
     *result = (BOOLEAN)(need_all ? every : any);
@@ -800,12 +718,12 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
     bool has_oa = false;
     int level = 0;
     if (oa) {
-        if (!sec_probe_read_range(oa, sizeof local_oa, &pst)) return (NTSTATUS_S)pst;
+        if (!tt_probe_read_range(oa, sizeof local_oa, &pst)) return (NTSTATUS_S)pst;
         memcpy(&local_oa, oa, sizeof local_oa);
         has_oa = true;
-        if (local_oa.sd && !sec_probe_sd_read((const SD_ *)local_oa.sd, &pst)) return (NTSTATUS_S)pst;
+        if (local_oa.sd && !probe_sd_read((const SD_ *)local_oa.sd, &pst)) return (NTSTATUS_S)pst;
         if (local_oa.qos) {
-            if (!sec_probe_read_range(local_oa.qos, 12, &pst)) return (NTSTATUS_S)pst;
+            if (!tt_probe_read_range(local_oa.qos, 12, &pst)) return (NTSTATUS_S)pst;
             DWORD qos[3];
             memcpy(qos, local_oa.qos, sizeof qos);
             level = (int)qos[1];   /* SECURITY_QUALITY_OF_SERVICE { Length, ImpersonationLevel, ... } */
@@ -836,13 +754,15 @@ static WINAPI NTSTATUS_S tt_NtAdjustPrivilegesToken(HANDLE t, BOOLEAN disable_al
     if (!k) return token_err_to_nt(t, err);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { k };
     NTSTATUS pst = 0;
+    int64_t count_override = -1;
     if (!disable_all) {
         if (!state) return (NTSTATUS_S)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-        if (!sec_probe_read_range(state, 4, &pst)) return (NTSTATUS_S)pst;
+        if (!tt_probe_read_range(state, 4, &pst)) return (NTSTATUS_S)pst;
         DWORD count = 0;
         memcpy(&count, state, 4);
         if (count > ((size_t)-1 - 4) / 12) return (NTSTATUS_S)0xC0000005;
-        if (!sec_probe_read_range(state, 4 + (size_t)count * 12, &pst)) return (NTSTATUS_S)pst;
+        if (!tt_probe_read_range(state, 4 + (size_t)count * 12, &pst)) return (NTSTATUS_S)pst;
+        count_override = (int64_t)count;
     }
     if (prev) {
         if (!tt_probe_write_range(retlen, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
@@ -850,7 +770,7 @@ static WINAPI NTSTATUS_S tt_NtAdjustPrivilegesToken(HANDLE t, BOOLEAN disable_al
     } else if (retlen && !tt_probe_write_range(retlen, sizeof(DWORD), &pst)) {
         return (NTSTATUS_S)pst;
     }
-    DWORD e = adjust_privileges(k, disable_all, disable_all ? nullptr : state, buflen, prev, retlen);
+    DWORD e = adjust_privileges(k, disable_all, disable_all ? nullptr : state, buflen, prev, retlen, count_override);
     return e == ERROR_NOT_ALL_ASSIGNED_ ? (NTSTATUS_S)0x00000106 /* STATUS_NOT_ALL_ASSIGNED */ : e ? (NTSTATUS_S)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */ : 0;
 }
 /* RtlAdjustPrivilege: one privilege of the process token, or of the thread's (STATUS_NO_TOKEN without one) */

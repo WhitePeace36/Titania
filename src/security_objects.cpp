@@ -679,93 +679,10 @@ static NTSTATUS_S win_to_nt(DWORD e)
     default: return (NTSTATUS_S)0xC000000D;
     }
 }
-/* Zero-syscall fault-safe read probes via tt_peek_table for NtSetSecurityObject. */
-static inline __attribute__((always_inline)) bool obj_peek_u8(const void *a, uint8_t *out)
-{
-    uint8_t v;
-    __asm__ goto("1: movb (%1), %0\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=q"(v) : "r"(a) : "memory" : fault);
-    *out = v;
-    return true;
-fault:
-    return false;
-}
-static inline bool obj_probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        uint8_t b;
-        if (!obj_peek_u8((const void *)cur, &b)) {
-            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
-static inline bool obj_probe_sid_read(const void *sid, NTSTATUS *status)
-{
-    if (!obj_probe_read_range(sid, 8, status)) return false;
-    BYTE hdr[2];
-    memcpy(hdr, sid, 2);
-    if (hdr[0] != 1 || hdr[1] > 15) return true;
-    return obj_probe_read_range(sid, 8 + 4 * (size_t)hdr[1], status);
-}
-static inline bool obj_probe_acl_read(const void *acl, NTSTATUS *status)
-{
-    if (!obj_probe_read_range(acl, sizeof(ACL_), status)) return false;
-    WORD sz = 0;
-    memcpy(&sz, (const BYTE *)acl + 2, 2);
-    if (sz < sizeof(ACL_)) return true;
-    return obj_probe_read_range(acl, sz, status);
-}
-static inline bool obj_probe_sd_read(const SD_ *sd, NTSTATUS *status)
-{
-    if (!obj_probe_read_range(sd, 4, status)) return false;
-    BYTE rev = 0; WORD ctrl = 0;
-    memcpy(&rev, sd, 1);
-    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
-    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
-        if (!obj_probe_read_range(sd, 20, status)) return false;
-        if (rev != 1) return true;
-        DWORD off[4];
-        memcpy(off, (const BYTE *)sd + 4, 16);
-        for (int i = 0; i < 4; i++) if (off[i] && (off[i] < 20 || (off[i] & 3))) return true;
-        const uintptr_t base = (uintptr_t)sd;
-        for (int i = 0; i < 4; i++) {
-            if (!off[i]) continue;
-            if (i == 2 && !(ctrl & 0x10)) continue;
-            if (i == 3 && !(ctrl & 0x4)) continue;
-            if (base + (uintptr_t)off[i] < base) { *status = STATUS_ACCESS_VIOLATION; return false; }
-            const void *part = (const BYTE *)sd + off[i];
-            if (i < 2) { if (!obj_probe_sid_read(part, status)) return false; }
-            else { if (!obj_probe_acl_read(part, status)) return false; }
-        }
-        return true;
-    }
-    if (!obj_probe_read_range(sd, sizeof(SD_), status)) return false;
-    if (rev != 1) return true;
-    SD_ hdr;
-    memcpy(&hdr, sd, sizeof hdr);
-    if (hdr.Owner && !obj_probe_sid_read(hdr.Owner, status)) return false;
-    if (hdr.Group && !obj_probe_sid_read(hdr.Group, status)) return false;
-    if ((ctrl & 0x10) && hdr.Sacl && !obj_probe_acl_read(hdr.Sacl, status)) return false;
-    if ((ctrl & 0x4) && hdr.Dacl && !obj_probe_acl_read(hdr.Dacl, status)) return false;
-    return true;
-}
 WINAPI NTSTATUS_S tt_sec::tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd)
 {
     NTSTATUS pst = 0;
-    if (!obj_probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
+    if (!probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
     return win_to_nt(set_handle_sd(h, 6, what, sd, false));
 }
 WINAPI NTSTATUS_S tt_sec::tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *sd, ULONG len, ULONG *need)
