@@ -26,6 +26,8 @@
 #include <vector>
 
 long tt_com_apartment(void); /* misc.cpp */
+void *tt_ole_tls_alloc(void); /* misc.cpp */
+void tt_ole_tls_cleanup(void *tls); /* misc.cpp */
 
 namespace {
 
@@ -102,10 +104,73 @@ void raise_rpc(DWORD st)
 }
 
 inline unsigned char *um_align(unsigned char *p, ULONG mask) { return (unsigned char *)(((uintptr_t)p + mask) & ~(uintptr_t)mask); }
-inline ULONG um_align_sz(ULONG sz, ULONG mask) { return (sz + mask) & ~mask; }
-inline DWORD um_ctx(const ULONG *flags) { return flags ? (*flags & 0xFFu) : 0; }
+inline DWORD um_ctx(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? (*flags & 0xFFFFu) : 0u; }
+inline ULONG align_len_checked(ULONG n, ULONG a, DWORD *err)
+{
+    if (*err) return n;
+    if (n > 0xFFFFFFFFu - a) { *err = ndr::RPC_S_INVALID_BOUND; return n; }
+    return (n + a) & ~a;
+}
+inline ULONG add_len_checked(ULONG n, uint64_t add, DWORD *err)
+{
+    if (*err) return n;
+    if (add > 0xFFFFFFFFull - n) { *err = ndr::RPC_S_INVALID_BOUND; return n; }
+    return n + (ULONG)add;
+}
 template <class T> void um_put(unsigned char *&p, T v) { memcpy(p, &v, sizeof v); p += sizeof v; }
-template <class T> T um_get(unsigned char *&p) { T v{}; memcpy(&v, p, sizeof v); p += sizeof v; return v; }
+
+struct Wire {
+    unsigned char *p;
+    unsigned char *end;
+    DWORD err = 0;
+    bool fail(DWORD code) { if (!err) err = code; return false; }
+    bool align(ULONG a)
+    {
+        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
+        uintptr_t cur = (uintptr_t)p;
+        uintptr_t next = (cur + a) & ~(uintptr_t)a;
+        if (next < cur || (end && (unsigned char *)next > end)) return fail(ndr::RPC_X_BAD_STUB_DATA);
+        p = (unsigned char *)next;
+        return true;
+    }
+    bool need(size_t n)
+    {
+        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
+        if (end) {
+            if (p > end || (size_t)(end - p) < n) return fail(ndr::RPC_X_BAD_STUB_DATA);
+        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
+            return fail(ndr::RPC_X_BAD_STUB_DATA);
+        }
+        return true;
+    }
+    template <class T> bool get(T &v)
+    {
+        if (!need(sizeof v)) return false;
+        memcpy(&v, p, sizeof v);
+        p += sizeof v;
+        return true;
+    }
+};
+unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
+{
+    if (!flags || !buf) return nullptr;
+    if (!tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return nullptr;
+    USER_MARSHAL_CB_ cb;
+    memcpy(&cb, flags, sizeof cb);
+    if (cb.Signature != 0x55535243u || !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) return nullptr;
+    unsigned char *bs = cb.pStubMsg->BufferStart, *be = cb.pStubMsg->BufferEnd;
+    if (!be || (bs && (be < bs || buf < bs))) return nullptr;
+    return be;
+}
+Wire make_wire(const ULONG *flags, unsigned char *buf) { return Wire{ buf, buffer_end_of(flags, buf), 0 }; }
+
+bool in_charset(WCHAR c, const WCHAR *set, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++) {
+        if (set[i] == c) return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -113,11 +178,16 @@ template <class T> T um_get(unsigned char *&p) { T v{}; memcpy(&v, p, sizeof v);
 
 static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, ServerInformation_ *info)
 {
-    if (!info || !proxy_addr) return E_INVALIDARG;
+    if (!info || !proxy_addr || !tt_mem_writable(info, sizeof *info)) return E_INVALIDARG;
     memset(info, 0, sizeof *info);
+#if !TT_64
+    if (proxy_addr >> 32) return E_INVALIDARG;
+#endif
     DWORD cur_pid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId")();
     if (client_pid && client_pid != cur_pid) return E_INVALIDARG;
     tt::IUnknown *u = (tt::IUnknown *)(uintptr_t)proxy_addr;
+    void *vtbl = nullptr, *fn0 = nullptr;
+    if (!tt_peek_ptr(u, &vtbl) || !vtbl || !tt_peek_ptr(vtbl, &fn0) || !fn0) return E_INVALIDARG;
     DWORD pid = 0;
     uint64_t oid = 0;
     if (!orpc::is_proxy(u, &pid, &oid)) return E_INVALIDARG;
@@ -131,26 +201,33 @@ static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, Se
 
 static WINAPI ULONG tt_HSTRING_UserSize(ULONG *flags, ULONG start, HSTRING *ph)
 {
-    ULONG sz = um_align_sz(start, 3) + 4; /* context tag */
+    DWORD err = 0;
+    ULONG sz = add_len_checked(align_len_checked(start, 3, &err), 4ull, &err); /* context tag */
     if (um_ctx(flags) == 3 /* MSHCTX_INPROC */) {
-        sz = um_align_sz(sz, 7) + 8;
+        sz = add_len_checked(align_len_checked(sz, 7, &err), 8ull, &err);
+        if (err) raise_rpc(err);
         return sz;
     }
     uint32_t len = 0;
-    if (ph && *ph) api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(*ph, &len);
-    sz += 4 + len * 2;
+    if (!err && ph && *ph) api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(*ph, &len);
+    sz = add_len_checked(sz, 4ull + (uint64_t)len * 2ull, &err);
+    if (err) raise_rpc(err);
     return sz;
 }
 
 static WINAPI unsigned char *tt_HSTRING_UserMarshal(ULONG *flags, unsigned char *buf, HSTRING *ph)
 {
+    if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     buf = um_align(buf, 3);
     HSTRING h = ph ? *ph : nullptr;
     if (um_ctx(flags) == 3 /* MSHCTX_INPROC */) {
         um_put<DWORD>(buf, WDT_INPROC_CALL_);
         buf = um_align(buf, 7);
         HSTRING dup = nullptr;
-        if (h) api<HRESULT (WINAPI *)(HSTRING, HSTRING *)>("combase", "WindowsDuplicateString")(h, &dup);
+        if (h) {
+            HRESULT hr = api<HRESULT (WINAPI *)(HSTRING, HSTRING *)>("combase", "WindowsDuplicateString")(h, &dup);
+            if (hr < 0) { raise_rpc(ndr::RPC_S_OUT_OF_MEMORY); return buf; }
+        }
         uint64_t raw = (uint64_t)(uintptr_t)dup;
         um_put<uint64_t>(buf, raw);
         return buf;
@@ -166,28 +243,33 @@ static WINAPI unsigned char *tt_HSTRING_UserMarshal(ULONG *flags, unsigned char 
     return buf;
 }
 
-static WINAPI unsigned char *tt_HSTRING_UserUnmarshal(ULONG *flags, unsigned char *buf, HSTRING *ph)
+static void hstring_unmarshal_w(Wire &w, HSTRING *ph)
 {
-    (void)flags;
-    buf = um_align(buf, 3);
-    DWORD tag = um_get<DWORD>(buf);
+    if (!w.align(3)) return;
+    DWORD tag = 0;
+    if (!w.get(tag)) return;
     if (tag == WDT_INPROC_CALL_) {
-        buf = um_align(buf, 7);
-        uint64_t raw = um_get<uint64_t>(buf);
+        if (!w.align(7)) return;
+        uint64_t raw = 0;
+        if (!w.get(raw)) return;
+        HSTRING dup = (HSTRING)(uintptr_t)raw;
         if (ph) {
             if (*ph) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(*ph);
-            *ph = (HSTRING)(uintptr_t)raw;
+            *ph = dup;
+        } else if (dup) {
+            api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(dup);
         }
-        return buf;
+        return;
     }
-    if (tag != WDT_REMOTE_CALL_) { raise_rpc(ndr::RPC_S_INVALID_TAG); return buf; }
-    DWORD len = um_get<DWORD>(buf);
-    if (len > (16u << 20)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
+    if (tag != WDT_REMOTE_CALL_) { w.fail(ndr::RPC_S_INVALID_TAG); return; }
+    DWORD len = 0;
+    if (!w.get(len)) return;
+    if (len > (16u << 20) || !w.need((size_t)len * 2)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
     HSTRING out = nullptr;
     if (len) {
-        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)buf, len, &out);
-        if (hr < 0) { raise_rpc(ndr::RPC_S_OUT_OF_MEMORY); return buf; }
-        buf += (size_t)len * 2;
+        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)w.p, len, &out);
+        if (hr < 0) { w.fail(ndr::RPC_S_OUT_OF_MEMORY); return; }
+        w.p += (size_t)len * 2;
     }
     if (ph) {
         if (*ph) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(*ph);
@@ -195,7 +277,14 @@ static WINAPI unsigned char *tt_HSTRING_UserUnmarshal(ULONG *flags, unsigned cha
     } else if (out) {
         api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(out);
     }
-    return buf;
+}
+
+static WINAPI unsigned char *tt_HSTRING_UserUnmarshal(ULONG *flags, unsigned char *buf, HSTRING *ph)
+{
+    Wire w = make_wire(flags, buf);
+    hstring_unmarshal_w(w, ph);
+    if (w.err) raise_rpc(w.err);
+    return w.p;
 }
 
 static WINAPI void tt_HSTRING_UserFree(ULONG *flags, HSTRING *ph)
@@ -234,6 +323,7 @@ static WINAPI HRESULT tt_WindowsPromoteStringBuffer(void *buf_handle, HSTRING *o
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!buf_handle) return S_OK;
+    if (!tt_mem_writable(buf_handle, sizeof(hstr_))) return E_INVALIDARG;
     hstr_ *h = (hstr_ *)buf_handle;
     if (h->flags != HSTR_FLAG_BUFFER) return E_INVALIDARG;
     WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr_, refs) + sizeof(int));
@@ -253,6 +343,7 @@ static WINAPI HRESULT tt_WindowsPromoteStringBuffer(void *buf_handle, HSTRING *o
 static WINAPI HRESULT tt_WindowsDeleteStringBuffer(void *buf_handle)
 {
     if (!buf_handle) return S_OK;
+    if (!tt_mem_writable(buf_handle, sizeof(hstr_))) return E_INVALIDARG;
     hstr_ *h = (hstr_ *)buf_handle;
     if (h->flags != HSTR_FLAG_BUFFER) return E_INVALIDARG;
     h->flags = 0;
@@ -292,7 +383,7 @@ static WINAPI HRESULT tt_WindowsTrimStringStart(HSTRING s, HSTRING trim, HSTRING
     if (!tlen) return E_INVALIDARG;
     if (!slen) return S_OK;
     uint32_t pos = 0;
-    while (pos + tlen <= slen && memcmp(sp + pos, tp, (size_t)tlen * sizeof(WCHAR)) == 0) pos += tlen;
+    while (pos < slen && in_charset(sp[pos], tp, tlen)) pos++;
     if (pos == slen) return S_OK;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")(sp + pos, slen - pos, out);
 }
@@ -307,7 +398,7 @@ static WINAPI HRESULT tt_WindowsTrimStringEnd(HSTRING s, HSTRING trim, HSTRING *
     if (!tlen) return E_INVALIDARG;
     if (!slen) return S_OK;
     uint32_t end = slen;
-    while (end >= tlen && memcmp(sp + end - tlen, tp, (size_t)tlen * sizeof(WCHAR)) == 0) end -= tlen;
+    while (end > 0 && in_charset(sp[end - 1], tp, tlen)) end--;
     if (!end) return S_OK;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")(sp, end, out);
 }
@@ -370,33 +461,17 @@ static WINAPI BOOL tt_InternalIsProcessInitialized(void)
     return tt_com_apartment() >= 0 ? TRUE : FALSE;
 }
 
-struct OleTlsMin_ {
-    void *pvThreadBase;
-    void *pSmAllocator;
-    DWORD dwApartmentID;
-    DWORD dwFlags;
-    LONG TlsMapIndex;
-    void **ppTlsSlot;
-    DWORD cComInits;
-};
 static WINAPI HRESULT tt_InternalTlsAllocData(void **data)
 {
     if (!data) return E_POINTER;
-    void *cur = TEB_FIELD(void *, TEB_ReservedForOle);
-    if (cur) { *data = cur; return S_OK; }
-    OleTlsMin_ *p = (OleTlsMin_ *)calloc(1, 256);
+    void *p = tt_ole_tls_alloc();
     if (!p) { *data = nullptr; return E_OUTOFMEMORY; }
-    p->dwApartmentID = (DWORD)syscall(SYS_gettid);
-    TEB_FIELD(void *, TEB_ReservedForOle) = p;
     *data = p;
     return S_OK;
 }
 static WINAPI void tt_CleanupTlsOleState(void *tls)
 {
-    if (!tls) return;
-    void *cur = TEB_FIELD(void *, TEB_ReservedForOle);
-    if (cur == tls) TEB_FIELD(void *, TEB_ReservedForOle) = nullptr;
-    free(tls);
+    tt_ole_tls_cleanup(tls);
 }
 
 static WINAPI HRESULT tt_InternalCoStdMarshalObject(const GUID *riid, DWORD dest_ctx, void *dest_data, void **out)
@@ -454,8 +529,21 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
         }
     }
     if (!ok) return E_INVALIDARG;
-    if (obj) *obj = alloc_iface_data(found.object);
-    if (mk) *mk = alloc_iface_data(found.moniker);
+    typedef void (WINAPI *co_free_t)(void *);
+    InterfaceData_ *od = nullptr, *md = nullptr;
+    if (obj) {
+        od = alloc_iface_data(found.object);
+        if (!od) return E_OUTOFMEMORY;
+    }
+    if (mk) {
+        md = alloc_iface_data(found.moniker);
+        if (!md) {
+            if (od) api<co_free_t>("ole32", "CoTaskMemFree")(od);
+            return E_OUTOFMEMORY;
+        }
+    }
+    if (obj) *obj = od;
+    if (mk) *mk = md;
     return S_OK;
 }
 
@@ -529,11 +617,24 @@ static WINAPI HRESULT tt_InternalIrotEnumRunning(InterfaceList_ **list_out)
         tt::ScopedLock l(g_irot_lock);
         for (const auto &e : g_irot_entries) mks.push_back(e.moniker);
     }
-    size_t sz = sizeof(ULONG) + (mks.empty() ? 1 : mks.size()) * sizeof(InterfaceData_ *);
+    size_t slots = mks.empty() ? 1 : mks.size();
+    if (slots > (SIZE_MAX - offsetof(InterfaceList_, interfaces)) / sizeof(InterfaceData_ *))
+        return E_OUTOFMEMORY;
+    size_t sz = offsetof(InterfaceList_, interfaces) + slots * sizeof(InterfaceData_ *);
     InterfaceList_ *lst = (InterfaceList_ *)api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(sz);
     if (!lst) return E_OUTOFMEMORY;
+    memset(lst, 0, sz);
     lst->size = (ULONG)mks.size();
-    for (size_t i = 0; i < mks.size(); i++) lst->interfaces[i] = alloc_iface_data(mks[i]);
+    typedef void (WINAPI *co_free_t)(void *);
+    co_free_t co_free_fn = api<co_free_t>("ole32", "CoTaskMemFree");
+    for (size_t i = 0; i < mks.size(); i++) {
+        lst->interfaces[i] = alloc_iface_data(mks[i]);
+        if (!lst->interfaces[i]) {
+            for (size_t j = 0; j < i; j++) co_free_fn(lst->interfaces[j]);
+            co_free_fn(lst);
+            return E_OUTOFMEMORY;
+        }
+    }
     *list_out = lst;
     return S_OK;
 }

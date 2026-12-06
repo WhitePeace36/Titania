@@ -379,6 +379,15 @@ OleTls *ole_tls(bool make)
     return o;
 }
 }
+void *tt_ole_tls_alloc(void) { return ole_tls(true); }
+void tt_ole_tls_cleanup(void *tls)
+{
+    if (!tls) return;
+    void *cur = TEB_FIELD(void *, TEB_ReservedForOle);
+    if (cur != tls) return;
+    TEB_FIELD(void *, TEB_ReservedForOle) = nullptr;
+    free(cur);
+}
 static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
 {
     (void)r;
@@ -780,10 +789,18 @@ HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out
     return S_OK;
 }
 }
+static thread_local tt::IUnknown *t_switched_call_ctx = nullptr;
+tt::IUnknown *tt_com_switch_call_context(tt::IUnknown *new_obj)
+{
+    tt::IUnknown *old = t_switched_call_ctx;
+    t_switched_call_ctx = new_obj;
+    return old;
+}
 static WINAPI LONG tt_CoGetCallContext(const GUID &iid, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
+    if (t_switched_call_ctx) return t_switched_call_ctx->QueryInterface(iid, out);
     if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_;
     CallContext *c = new CallContext(tt_com_call_client);
     HRESULT hr = c->QueryInterface(iid, out);

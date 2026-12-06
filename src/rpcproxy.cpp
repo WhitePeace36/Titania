@@ -399,12 +399,16 @@ WINAPI void proxy_disconnect(void *This)
 const IRpcProxyBufferVtbl_ proxy_vtbl = { proxy_qi, proxy_addref, proxy_release, proxy_connect, proxy_disconnect };
 }   /* namespace */
 
-/* the channel of a stubless proxy's call (src/ndr_call.cpp); null when disconnected */
+/* the channel of a stubless proxy's call (src/ndr_call.cpp, src/ndr_ext.cpp); null when disconnected or invalid */
 IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid)
 {
+    if (iid) *iid = nullptr;
+    if (!itf || (uintptr_t)itf < offsetof(StdProxy, PVtbl)) return nullptr;
     StdProxy *p = proxy_of_itf(itf);
-    *iid = p->piid;
-    return (IRpcChannelBuffer_ *)p->channel;
+    if (!tt_mem_readable(p, sizeof(StdProxy))) return nullptr;
+    if (p->lpVtbl != &proxy_vtbl) return nullptr;
+    if (iid) *iid = p->piid;
+    return (IRpcChannelBuffer_ *)__atomic_load_n(&p->channel, __ATOMIC_ACQUIRE);
 }
 
 extern "C" {

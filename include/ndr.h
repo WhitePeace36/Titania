@@ -200,6 +200,9 @@ DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **binding);
 /* internal NDR / RPC runtime hooks for src/ndr_ext.cpp and src/rpcrt4_ext.cpp */
 uint64_t tt_ndr_client_entry(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs);
 bool tt_ndr_proxy_format(const MIDL_STUBLESS_PROXY_INFO_ *info, unsigned n, const uint8_t **f, const uint8_t **types);
+IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid);
+NDR_SCONTEXT_ *tt_rpc_sctx_alloc_standalone(void);
+void tt_rpc_async_notify(void *as);
 
 struct tt_rpc_auth_snapshot {
     bool has_auth;

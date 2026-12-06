@@ -657,6 +657,11 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status
         return &x->h;
     }
 }
+NDR_SCONTEXT_ *tt_rpc_sctx_alloc_standalone(void)
+{
+    SCtx *s = new SCtx{};
+    return &s->h;
+}
 /* the call is over with a context handle it received and did not send back */
 void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
 {
@@ -1263,7 +1268,10 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
     size_t n = itfs ? itfs->size() : 0;
     struct RPC_IF_ID_ { GUID Uuid; USHORT VersMajor, VersMinor; };
     struct RPC_IF_ID_VECTOR_ { ULONG Count; RPC_IF_ID_ *IfId[1]; };
-    size_t hdr = sizeof(ULONG) + (n ? n : 1) * sizeof(RPC_IF_ID_ *);
+    size_t ptr_slots = n ? n : 1;
+    if (ptr_slots > (1u << 20)) return RPC_S_OUT_OF_MEMORY;
+    size_t hdr = offsetof(RPC_IF_ID_VECTOR_, IfId) + ptr_slots * sizeof(RPC_IF_ID_ *);
+    hdr = (hdr + alignof(RPC_IF_ID_) - 1) & ~(alignof(RPC_IF_ID_) - 1);
     size_t total = hdr + n * sizeof(RPC_IF_ID_);
     RPC_IF_ID_VECTOR_ *v = (RPC_IF_ID_VECTOR_ *)tt_heap_alloc(total, true);
     if (!v) return RPC_S_OUT_OF_MEMORY;

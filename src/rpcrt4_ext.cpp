@@ -266,40 +266,53 @@ static WINAPI LONG tt_DceErrorInqTextA(ULONG status, unsigned char *out)
 
 /* ================================================================== RpcAsync* */
 
+void tt_rpc_async_notify(void *as) { async_notify((RPC_ASYNC_STATE_ *)as); }
+
 static WINAPI LONG tt_RpcAsyncInitializeHandle(RPC_ASYNC_STATE_ *as, unsigned int size)
 {
-    if (!as || size < sizeof(RPC_ASYNC_STATE_)) return RPC_S_INVALID_ARG;
+    if (!as || size < sizeof(RPC_ASYNC_STATE_) || size > 4096u || !tt_mem_writable(as, size)) return RPC_S_INVALID_ARG;
     memset(as, 0, size);
     as->Size = size;
     as->Signature = RPC_ASYNC_SIG;
     as->Lock = 0;
     as->Reserved[1] = ASYNC_ST_PENDING;
+    as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
 {
-    if (!as || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
+    if (!as || !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     return (LONG)as->Reserved[1];
 }
 static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
 {
-    if (!as || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
+    if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     LONG st = (LONG)as->Reserved[1];
     if (st == (LONG)RPC_S_ASYNC_CALL_PENDING_) return RPC_S_ASYNC_CALL_PENDING_;
-    if (reply) *(LONG_PTR *)reply = as->Reserved[0];
+    if (reply) {
+        size_t rsz = (as->Reserved[2] == (LONG_PTR)sizeof(DWORD)) ? sizeof(DWORD) : sizeof(LONG_PTR);
+        if (!tt_mem_writable(reply, rsz)) return RPC_S_INVALID_ARG;
+        if (rsz == sizeof(DWORD)) {
+            DWORD v = (DWORD)as->Reserved[0];
+            memcpy(reply, &v, sizeof v);
+        } else {
+            LONG_PTR v = as->Reserved[0];
+            memcpy(reply, &v, sizeof v);
+        }
+    }
     as->Signature = 0;
     return st;
 }
 static WINAPI LONG tt_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code)
 {
-    if (!as || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
+    if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     as->Reserved[1] = (LONG_PTR)(code ? code : RPC_S_CALL_FAILED);
     async_notify(as);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
 {
-    if (!as || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
+    if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     as->Reserved[1] = (LONG_PTR)RPC_S_CALL_CANCELLED_;
     if (abort_call) async_notify(as);
     return RPC_S_OK_LOCAL;
@@ -327,11 +340,14 @@ struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, Impers
 
 static WINAPI LONG tt_RpcBindingInqAuthInfoExA(void *h, char **princ, ULONG *level, ULONG *svc, void **ident, ULONG *authz, ULONG qos_ver, RPC_SECURITY_QOS_ *qos)
 {
-    if (qos && qos_ver != 1) return RPC_S_INVALID_ARG;
+    if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     tt_rpc_auth_snapshot s = {};
     LONG st = tt_rpc_binding_inq_auth(h, &s);
     if (st) return st;
-    if (princ) *princ = rpc_dup_a(s.princ);
+    if (princ) {
+        *princ = rpc_dup_a(s.princ);
+        if (!*princ) return RPC_S_OUT_OF_MEMORY_;
+    }
     if (level) *level = s.level;
     if (svc) *svc = s.svc;
     if (ident) *ident = s.identity;
@@ -346,11 +362,14 @@ static WINAPI LONG tt_RpcBindingInqAuthInfoExA(void *h, char **princ, ULONG *lev
 }
 static WINAPI LONG tt_RpcBindingInqAuthInfoExW(void *h, WCHAR **princ, ULONG *level, ULONG *svc, void **ident, ULONG *authz, ULONG qos_ver, RPC_SECURITY_QOS_ *qos)
 {
-    if (qos && qos_ver != 1) return RPC_S_INVALID_ARG;
+    if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     tt_rpc_auth_snapshot s = {};
     LONG st = tt_rpc_binding_inq_auth(h, &s);
     if (st) return st;
-    if (princ) *princ = rpc_dup_w(s.princ);
+    if (princ) {
+        *princ = rpc_dup_w(s.princ);
+        if (!*princ) return RPC_S_OUT_OF_MEMORY_;
+    }
     if (level) *level = s.level;
     if (svc) *svc = s.svc;
     if (ident) *ident = s.identity;
@@ -411,15 +430,17 @@ static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 }
 static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy_strings, RPC_EXTENDED_ERROR_INFO_ *info)
 {
-    if (!h || !info || info->Version != 1) return RPC_S_INVALID_ARG;
-    EeChain *c = (EeChain *)h->Head;
-    if (!c || h->Signature != EE_MAGIC) return RPC_S_INVALID_ARG;
+    if (!h || !info || !tt_mem_readable(h, sizeof(*h)) || !tt_mem_writable(info, sizeof(*info)) || info->Version != 1)
+        return RPC_S_INVALID_ARG;
+    EeRecord r{};
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC) return RPC_S_INVALID_ARG;
+        EeChain *c = (EeChain *)h->Head;
+        if (!c || h->Signature != EE_MAGIC || g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC)
+            return RPC_S_INVALID_ARG;
+        if (c->idx >= c->recs.size()) return RPC_S_NO_MORE_ENTRIES_;
+        r = c->recs[c->idx++];
     }
-    if (c->idx >= c->recs.size()) return RPC_S_NO_MORE_ENTRIES_;
-    const EeRecord &r = c->recs[c->idx++];
     memset(info, 0, sizeof *info);
     info->Version = 1;
     info->ProcessID = r.process_id;
@@ -427,7 +448,10 @@ static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy
     info->Status = r.status;
     info->DetectionLocation = r.location;
     info->Flags = r.flags;
-    if (copy_strings && !r.computer.empty()) info->ComputerName = rpc_dup_w(r.computer);
+    if (copy_strings && !r.computer.empty()) {
+        info->ComputerName = rpc_dup_w(r.computer);
+        if (!info->ComputerName) return RPC_S_OUT_OF_MEMORY_;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcErrorEndEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
@@ -451,27 +475,26 @@ static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **bl
 {
     if (!h || !blob || !blob_size) return RPC_S_INVALID_ARG;
     *blob = nullptr; *blob_size = 0;
-    EeChain *c = (EeChain *)h->Head;
-    if (!c || h->Signature != EE_MAGIC) return RPC_S_INVALID_ARG;
-    {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC) return RPC_S_INVALID_ARG;
-    }
-    /* Serialize compact binary blob: magic(4) + count(4) + records */
     std::vector<uint8_t> buf;
     auto push_u32 = [&](uint32_t v) { const uint8_t *p = (const uint8_t *)&v; buf.insert(buf.end(), p, p + 4); };
     auto push_u16 = [&](uint16_t v) { const uint8_t *p = (const uint8_t *)&v; buf.insert(buf.end(), p, p + 2); };
-    push_u32(EE_MAGIC);
-    push_u32((uint32_t)c->recs.size());
-    for (const EeRecord &r : c->recs) {
-        push_u32(r.process_id);
-        push_u32(r.component);
-        push_u32(r.status);
-        push_u16(r.location);
-        push_u16(r.flags);
-        uint32_t clen = (uint32_t)r.computer.size();
-        push_u32(clen);
-        if (clen) buf.insert(buf.end(), r.computer.begin(), r.computer.end());
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        EeChain *c = (EeChain *)h->Head;
+        if (!c || h->Signature != EE_MAGIC || g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC)
+            return RPC_S_INVALID_ARG;
+        push_u32(EE_MAGIC);
+        push_u32((uint32_t)c->recs.size());
+        for (const EeRecord &r : c->recs) {
+            push_u32(r.process_id);
+            push_u32(r.component);
+            push_u32(r.status);
+            push_u16(r.location);
+            push_u16(r.flags);
+            uint32_t clen = (uint32_t)r.computer.size();
+            push_u32(clen);
+            if (clen) buf.insert(buf.end(), r.computer.begin(), r.computer.end());
+        }
     }
     void *out = tt_heap_alloc(buf.size(), false);
     if (!out) return RPC_S_OUT_OF_MEMORY_;
@@ -482,7 +505,9 @@ static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **bl
 }
 static WINAPI LONG tt_RpcErrorLoadErrorInfo(void *blob, SIZE_T blob_size, RPC_ERROR_ENUM_HANDLE_ *h)
 {
-    if (!blob || blob_size < 8 || !h) return RPC_S_INVALID_ARG;
+    if (!blob || blob_size < 8 || blob_size > (16u << 20) || !h ||
+        !tt_mem_readable(blob, blob_size) || !tt_mem_writable(h, sizeof(*h)))
+        return RPC_S_INVALID_ARG;
     const uint8_t *p = (const uint8_t *)blob, *end = p + blob_size;
     auto rd_u32 = [&](uint32_t *v) -> bool {
         if ((size_t)(end - p) < 4) return false;
@@ -535,9 +560,10 @@ static WINAPI LONG tt_RpcIfInqId(const RPC_INTERFACE_ *if_handle, RPC_IF_ID_ *if
 }
 
 struct EpInqCtx { uint32_t magic; ULONG inquiry_type; ULONG vers_option; GUID obj; RPC_IF_ID_ ifid; bool has_ifid; };
+static std::vector<EpInqCtx *> g_ep_inq_ctxs;
 static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type, const RPC_IF_ID_ *if_id, ULONG vers_opt, const GUID *obj_uuid, void **ctx_out)
 {
-    if (!ctx_out) return RPC_S_INVALID_ARG;
+    if (!ctx_out || !tt_mem_writable(ctx_out, sizeof(void *))) return RPC_S_INVALID_ARG;
     *ctx_out = nullptr;
     if (ep_binding && tt_rpc_server_is_valid_binding(ep_binding) != 0) return RPC_S_INVALID_BINDING;
     if (inquiry_type > 3) return RPC_S_INVALID_ARG;
@@ -547,6 +573,14 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     c->vers_option = vers_opt;
     if (obj_uuid) c->obj = *obj_uuid;
     if (if_id) { c->ifid = *if_id; c->has_ifid = true; }
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        if (g_ep_inq_ctxs.size() >= 256) {
+            delete g_ep_inq_ctxs.front();
+            g_ep_inq_ctxs.erase(g_ep_inq_ctxs.begin());
+        }
+        g_ep_inq_ctxs.push_back(c);
+    }
     *ctx_out = c;
     return RPC_S_OK_LOCAL;
 }
@@ -609,9 +643,15 @@ static WINAPI LONG tt_RpcNetworkInqProtseqsA(RPC_PROTSEQ_VECTORA_ **out)
     *out = nullptr;
     RPC_PROTSEQ_VECTORA_ *v = (RPC_PROTSEQ_VECTORA_ *)tt_heap_alloc(sizeof(RPC_PROTSEQ_VECTORA_), true);
     if (!v) return RPC_S_OUT_OF_MEMORY_;
-    v->Count = 2;
     v->Protseq[0] = (unsigned char *)rpc_dup_a("ncalrpc");
     v->Protseq[1] = (unsigned char *)rpc_dup_a("ncacn_np");
+    if (!v->Protseq[0] || !v->Protseq[1]) {
+        if (v->Protseq[0]) tt_heap_free(v->Protseq[0]);
+        if (v->Protseq[1]) tt_heap_free(v->Protseq[1]);
+        tt_heap_free(v);
+        return RPC_S_OUT_OF_MEMORY_;
+    }
+    v->Count = 2;
     *out = v;
     return RPC_S_OK_LOCAL;
 }
@@ -621,9 +661,15 @@ static WINAPI LONG tt_RpcNetworkInqProtseqsW(RPC_PROTSEQ_VECTORW_ **out)
     *out = nullptr;
     RPC_PROTSEQ_VECTORW_ *v = (RPC_PROTSEQ_VECTORW_ *)tt_heap_alloc(sizeof(RPC_PROTSEQ_VECTORW_), true);
     if (!v) return RPC_S_OUT_OF_MEMORY_;
-    v->Count = 2;
     v->Protseq[0] = rpc_dup_w("ncalrpc");
     v->Protseq[1] = rpc_dup_w("ncacn_np");
+    if (!v->Protseq[0] || !v->Protseq[1]) {
+        if (v->Protseq[0]) tt_heap_free(v->Protseq[0]);
+        if (v->Protseq[1]) tt_heap_free(v->Protseq[1]);
+        tt_heap_free(v);
+        return RPC_S_OUT_OF_MEMORY_;
+    }
+    v->Count = 2;
     *out = v;
     return RPC_S_OK_LOCAL;
 }
@@ -744,13 +790,17 @@ static WINAPI LONG tt_TowerConstruct(const RPC_SYNTAX_IDENTIFIER_ *object, const
     if (ps == "ncalrpc") {
         push_simple_floor(data, 0x0C /* EPM_PROTOCOL_NCALRPC */, &zero16, 2);
         const char *ep = endpoint ? endpoint : "";
-        push_simple_floor(data, 0x10 /* EPM_PROTOCOL_LRPC */, ep, (uint16_t)(strlen(ep) + 1));
+        size_t eplen = strlen(ep) + 1;
+        if (eplen > 0xFFFFu) return RPC_S_STRING_TOO_LONG;
+        push_simple_floor(data, 0x10 /* EPM_PROTOCOL_LRPC */, ep, (uint16_t)eplen);
     } else if (ps == "ncacn_np") {
         push_simple_floor(data, 0x0B /* EPM_PROTOCOL_NCACN */, &zero16, 2);
         const char *ep = endpoint ? endpoint : "";
-        push_simple_floor(data, 0x0F /* EPM_PROTOCOL_SMB */, ep, (uint16_t)(strlen(ep) + 1));
         const char *ad = address ? address : "";
-        push_simple_floor(data, 0x11 /* EPM_PROTOCOL_NETBIOS */, ad, (uint16_t)(strlen(ad) + 1));
+        size_t eplen = strlen(ep) + 1, adlen = strlen(ad) + 1;
+        if (eplen > 0xFFFFu || adlen > 0xFFFFu) return RPC_S_STRING_TOO_LONG;
+        push_simple_floor(data, 0x0F /* EPM_PROTOCOL_SMB */, ep, (uint16_t)eplen);
+        push_simple_floor(data, 0x11 /* EPM_PROTOCOL_NETBIOS */, ad, (uint16_t)adlen);
     } else if (ps == "ncacn_ip_tcp" || ps == "ncadg_ip_udp") {
         bool tcp = (ps == "ncacn_ip_tcp");
         push_simple_floor(data, tcp ? 0x0B : 0x0A, &zero16, 2);
@@ -775,10 +825,13 @@ static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *ob
     if (protseq) *protseq = nullptr;
     if (endpoint) *endpoint = nullptr;
     if (address) *address = nullptr;
-    if (!tower || tower->tower_length < 2) return RPC_S_INVALID_ARG;
+    if (!tower || !tt_mem_readable(tower, sizeof(ULONG)) ||
+        tower->tower_length < 2 || tower->tower_length > (1u << 20) ||
+        !tt_mem_readable(tower->tower_octet_string, tower->tower_length))
+        return RPC_S_INVALID_ARG;
     const uint8_t *p = tower->tower_octet_string, *end = p + tower->tower_length;
     uint16_t floors = 0;
-    if (!rd_le16(p, end, &floors) || floors < 4) return RPC_S_INVALID_ARG;
+    if (!rd_le16(p, end, &floors) || floors < 4 || floors > 64) return RPC_S_INVALID_ARG;
     struct Floor { uint8_t proto; const uint8_t *lhs; uint16_t lhs_len; const uint8_t *rhs; uint16_t rhs_len; };
     std::vector<Floor> fl;
     for (uint16_t i = 0; i < floors; i++) {
@@ -821,9 +874,18 @@ static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *ob
     } else {
         return RPC_S_PROTSEQ_NOT_SUPPORTED;
     }
-    if (protseq) *protseq = rpc_dup_a(ps);
-    if (endpoint) *endpoint = rpc_dup_a(ep);
-    if (address) *address = rpc_dup_a(ad);
+    char *ops = protseq ? rpc_dup_a(ps) : nullptr;
+    char *oep = endpoint ? rpc_dup_a(ep) : nullptr;
+    char *oad = address ? rpc_dup_a(ad) : nullptr;
+    if ((protseq && !ops) || (endpoint && !oep) || (address && !oad)) {
+        if (ops) tt_heap_free(ops);
+        if (oep) tt_heap_free(oep);
+        if (oad) tt_heap_free(oad);
+        return RPC_S_OUT_OF_MEMORY_;
+    }
+    if (protseq) *protseq = ops;
+    if (endpoint) *endpoint = oep;
+    if (address) *address = oad;
     return RPC_S_OK_LOCAL;
 }
 
@@ -835,8 +897,11 @@ static WINAPI LONG tt_I_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code) { re
 static WINAPI LONG tt_I_RpcAbortAsyncCall(RPC_ASYNC_STATE_ *as, ULONG code) { return tt_RpcAsyncAbortCall(as, code); }
 static WINAPI LONG tt_I_RpcAsyncSetHandle(RPC_MESSAGE_ *msg, RPC_ASYNC_STATE_ *as)
 {
-    if (!msg || !as || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ARG;
-    msg->Handle = as;
+    if (!msg || !as || !tt_mem_writable(msg, sizeof(*msg)) ||
+        !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG)
+        return RPC_S_INVALID_ARG;
+    msg->ReservedForRuntime = as;
+    msg->RpcFlags |= 0x00008000u; /* RPC_BUFFER_ASYNC */
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcBindingInqTransportType(void *binding, unsigned int *type)

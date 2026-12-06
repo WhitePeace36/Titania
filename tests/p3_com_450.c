@@ -77,6 +77,17 @@ static DWORD WINAPI mos_put(void *self, const void *pb, DWORD cb)
 }
 static MemOleStreamVtbl mos_vtbl = { mos_get, mos_put };
 
+static volatile DWORD g_veh_exc = 0;
+static LONG CALLBACK rpc_exc_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == (DWORD)RPC_X_BAD_STUB_DATA || code == (DWORD)RPC_S_INVALID_TAG || code == (DWORD)RPC_S_INVALID_BOUND) {
+        g_veh_exc = code;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 /* ---- Test 1: rpcrt4 replaced stubs + core RPC runtime ---- */
 static void test_rpcrt4(HMODULE rpc)
 {
@@ -156,6 +167,11 @@ static void test_rpcrt4(HMODULE rpc)
                 CHECK(princW && wcscmp(princW, L"my_princ") == 0 && lvl == RPC_C_AUTHN_LEVEL_PKT_PRIVACY && svc == RPC_C_AUTHN_WINNT && az == 0,
                       "InqAuthInfoExW mismatch");
                 if (princW) RpcStringFreeW((RPC_WSTR *)&princW);
+                /* M7: qos_ver 2..5 accepted, 0/6 rejected */
+                CHECK(pInqExW(b, NULL, &lvl, &svc, NULL, &az, 2, &qos) == RPC_S_OK, "InqAuthInfoExW qos_ver=2 failed");
+                CHECK(pInqExW(b, NULL, &lvl, &svc, NULL, &az, 5, &qos) == RPC_S_OK, "InqAuthInfoExW qos_ver=5 failed");
+                CHECK(pInqExW(b, NULL, &lvl, &svc, NULL, &az, 0, &qos) == RPC_S_INVALID_ARG, "InqAuthInfoExW qos_ver=0 should fail");
+                CHECK(pInqExW(b, NULL, &lvl, &svc, NULL, &az, 6, &qos) == RPC_S_INVALID_ARG, "InqAuthInfoExW qos_ver=6 should fail");
                 CHECK(pInqA(b, &princA, &lvl, &svc, NULL, &az) == RPC_S_OK && princA && strcmp(princA, "my_princ") == 0, "InqAuthInfoA failed");
                 if (princA) RpcStringFreeA((RPC_CSTR *)&princA);
                 unsigned int ttype = 0;
@@ -200,6 +216,20 @@ static void test_rpcrt4(HMODULE rpc)
                 CHECK(ps && strcmp(ps, "ncalrpc") == 0 && ep && strcmp(ep, "my_lrpc_ep") == 0, "Tower ncalrpc mismatch");
                 pFree(ps); pFree(ep); pFree(twr);
             }
+            /* H10: oversized tower_length rejected safely without OOB read */
+            TWR bad_twr;
+            bad_twr.len = 0x200000u;
+            bad_twr.data[0] = 0;
+            CHECK(pExp(&bad_twr, NULL, NULL, NULL, NULL, NULL) != RPC_S_OK, "TowerExplode huge length should fail");
+        }
+        /* H10: RpcErrorLoadErrorInfo oversized blob rejected safely */
+        typedef RPC_STATUS (WINAPI *eeload_t)(void *, size_t, void *);
+        eeload_t pEELoad = (eeload_t)GetProcAddress(rpc, "RpcErrorLoadErrorInfo");
+        CHECK(pEELoad != NULL, "RpcErrorLoadErrorInfo missing");
+        if (pEELoad) {
+            unsigned char dummy_eh[64] = {0};
+            unsigned char small_blob[8] = {0};
+            CHECK(pEELoad(small_blob, 32u * 1024u * 1024u, dummy_eh) != RPC_S_OK, "RpcErrorLoadErrorInfo huge blob should fail");
         }
     }
 
@@ -278,11 +308,111 @@ static void test_rpcrt4(HMODULE rpc)
         if (pAInit && pAStat && pAAbrt && pACmp) {
             unsigned char async_buf[256];
             CHECK(pAInit(async_buf, sizeof(async_buf)) == RPC_S_OK, "RpcAsyncInitializeHandle failed");
+            /* H9: I_RpcAsyncSetHandle must preserve msg.Handle and store async in ReservedForRuntime */
+            typedef RPC_STATUS (WINAPI *iset_t)(PRPC_MESSAGE, void *);
+            iset_t pISet = (iset_t)GetProcAddress(rpc, "I_RpcAsyncSetHandle");
+            CHECK(pISet != NULL, "I_RpcAsyncSetHandle missing");
+            if (pISet) {
+                RPC_MESSAGE msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.Handle = (RPC_BINDING_HANDLE)(uintptr_t)0x11223344u;
+                CHECK(pISet(&msg, async_buf) == RPC_S_OK, "I_RpcAsyncSetHandle failed");
+                CHECK(msg.Handle == (RPC_BINDING_HANDLE)(uintptr_t)0x11223344u &&
+                      msg.ReservedForRuntime == async_buf && (msg.RpcFlags & 0x8000u),
+                      "I_RpcAsyncSetHandle clobbered Handle or missed ReservedForRuntime/RPC_BUFFER_ASYNC");
+            }
             CHECK(pAStat(async_buf) == RPC_S_ASYNC_CALL_PENDING, "Expected ASYNC_CALL_PENDING");
             CHECK(pAAbrt(async_buf, RPC_S_CALL_FAILED) == RPC_S_OK, "RpcAsyncAbortCall failed");
             CHECK(pAStat(async_buf) == RPC_S_CALL_FAILED, "Expected RPC_S_CALL_FAILED after abort");
-            ULONG_PTR rep = 0;
-            CHECK(pACmp(async_buf, &rep) == RPC_S_CALL_FAILED, "RpcAsyncCompleteCall mismatch");
+            /* H9: 4-byte reply does not overflow into adjacent canary */
+            struct { DWORD rep; DWORD canary; } rbox = { 0, 0xA5A55A5Au };
+            CHECK(pACmp(async_buf, &rbox.rep) == RPC_S_CALL_FAILED && rbox.canary == 0xA5A55A5Au,
+                  "RpcAsyncCompleteCall mismatch or stack overflow");
+        }
+
+        /* H8: NdrpClientCall2 exported on BOTH x64 and i386 */
+        CHECK(GetProcAddress(rpc, "NdrpClientCall2") != NULL, "NdrpClientCall2 missing");
+
+        /* C5: NdrContextHandleInitialize + NDRSContextMarshall standalone round-trip (no allocator mismatch) */
+        {
+            typedef void *(WINAPI *chi_t)(PMIDL_STUB_MESSAGE, const unsigned char *);
+            typedef void (WINAPI *scm_t)(void *, void *, void *);
+            chi_t pCHI = (chi_t)GetProcAddress(rpc, "NdrContextHandleInitialize");
+            scm_t pSCM = (scm_t)GetProcAddress(rpc, "NDRSContextMarshall");
+            CHECK(pCHI && pSCM, "NdrContextHandleInitialize / NDRSContextMarshall missing");
+            if (pCHI && pSCM) {
+                MIDL_STUB_MESSAGE sm;
+                memset(&sm, 0, sizeof(sm));
+                void *sctx = pCHI(&sm, NULL);
+                CHECK(sctx != NULL, "NdrContextHandleInitialize failed");
+                if (sctx) {
+                    unsigned char wire20[20];
+                    memset(wire20, 0xCC, sizeof(wire20));
+                    pSCM(sctx, wire20, NULL);
+                    CHECK(wire20[0] == 0 && wire20[19] == 0, "NDRSContextMarshall null context should zero 20 bytes");
+                }
+            }
+        }
+
+        /* H2: NdrGetUserMarshalInfo with real 'USRC' USER_MARSHAL_CB + plain ULONG safety */
+        {
+            typedef RPC_STATUS (WINAPI *gumi_t)(ULONG *, ULONG, void *);
+            gumi_t pGUMI = (gumi_t)GetProcAddress(rpc, "NdrGetUserMarshalInfo");
+            CHECK(pGUMI != NULL, "NdrGetUserMarshalInfo missing");
+            if (pGUMI) {
+                struct {
+                    ULONG InformationLevel;
+                    void *Buffer;
+                    ULONG BufferSize;
+                    void *pfnAllocate;
+                    void *pfnFree;
+                    void *pRpcChannelBuffer;
+                    ULONG_PTR Reserved[5];
+                } info;
+                unsigned char wire_mem[64] = {0};
+                MIDL_STUB_MESSAGE sm;
+                memset(&sm, 0, sizeof(sm));
+                sm.Buffer = wire_mem + 8;
+                sm.BufferStart = wire_mem;
+                sm.BufferEnd = wire_mem + sizeof(wire_mem);
+                struct {
+                    ULONG Flags;
+                    PMIDL_STUB_MESSAGE pStubMsg;
+                    const unsigned char *pReserve;
+                    ULONG Signature;
+                } cb;
+                cb.Flags = 0;
+                cb.pStubMsg = &sm;
+                cb.pReserve = NULL;
+                cb.Signature = 0x55535243u; /* 'USRC' */
+                memset(&info, 0, sizeof(info));
+                CHECK(pGUMI(&cb.Flags, 1, &info) == RPC_S_OK && info.Buffer == sm.Buffer && info.BufferSize == 56,
+                      "NdrGetUserMarshalInfo 'USRC' failed: buf=%p sz=%lu", info.Buffer, (unsigned long)info.BufferSize);
+                /* Plain stack ULONG must not fault */
+                ULONG plain_fl = 0;
+                memset(&info, 0, sizeof(info));
+                CHECK(pGUMI(&plain_fl, 1, &info) == RPC_S_OK && info.Buffer == NULL, "NdrGetUserMarshalInfo plain ULONG failed");
+            }
+        }
+
+        /* M3: NdrClearOutParameters zeroes referent for [out] LONG * */
+        {
+            typedef void (WINAPI *cop_t)(PMIDL_STUB_MESSAGE, const unsigned char *, void *);
+            cop_t pCOP = (cop_t)GetProcAddress(rpc, "NdrClearOutParameters");
+            CHECK(pCOP != NULL, "NdrClearOutParameters missing");
+            if (pCOP) {
+                /* FC_RP (0x11), FC_SIMPLE_POINTER (0x08), FC_LONG (0x08), FC_PAD (0x5c) */
+                static const unsigned char fmt_rp_long[] = { 0x11, 0x08, 0x08, 0x5c };
+                MIDL_STUB_DESC sd;
+                MIDL_STUB_MESSAGE sm;
+                memset(&sd, 0, sizeof(sd));
+                memset(&sm, 0, sizeof(sm));
+                sd.pFormatTypes = fmt_rp_long;
+                sm.StubDesc = &sd;
+                LONG out_val = 0x12345678;
+                pCOP(&sm, fmt_rp_long, &out_val);
+                CHECK(out_val == 0, "NdrClearOutParameters did not zero LONG* referent (got 0x%lx)", (unsigned long)out_val);
+            }
         }
 
         typedef RPC_STATUS (WINAPI *mstats_t)(RPC_BINDING_HANDLE, RPC_STATS_VECTOR **);
@@ -295,9 +425,31 @@ static void test_rpcrt4(HMODULE rpc)
             RPC_STATS_VECTOR *sv = NULL;
             CHECK(pStats(NULL, &sv) == RPC_S_OK && sv && sv->Count >= 4, "RpcMgmtInqStats failed");
             CHECK(pFStats(&sv) == RPC_S_OK && sv == NULL, "RpcMgmtStatsVectorFree failed");
+            /* C3: Register a real RPC interface and verify RpcMgmtInqIfIds preserves IfId[0]->Uuid without x64 padding overlap */
+            RPC_SERVER_INTERFACE sif;
+            memset(&sif, 0, sizeof(sif));
+            sif.Length = sizeof(sif);
+            sif.InterfaceId.SyntaxGUID.Data1 = 0x45012345u;
+            sif.InterfaceId.SyntaxGUID.Data2 = 0xABCDu;
+            sif.InterfaceId.SyntaxGUID.Data3 = 0x4321u;
+            sif.InterfaceId.SyntaxVersion.MajorVersion = 1;
+            sif.InterfaceId.SyntaxVersion.MinorVersion = 2;
+            sif.TransferSyntax.SyntaxGUID.Data1 = 0x8A885D04u;
+            sif.TransferSyntax.SyntaxVersion.MajorVersion = 2;
+            CHECK(RpcServerRegisterIf(&sif, NULL, NULL) == RPC_S_OK, "RpcServerRegisterIf failed");
             RPC_IF_ID_VECTOR *iv = NULL;
-            CHECK(pIfs(NULL, &iv) == RPC_S_OK && iv != NULL, "RpcMgmtInqIfIds failed");
-            if (iv) HeapFree(GetProcessHeap(), 0, iv);
+            CHECK(pIfs(NULL, &iv) == RPC_S_OK && iv != NULL && iv->Count >= 1, "RpcMgmtInqIfIds with registered if failed");
+            if (iv) {
+                int found_if = 0;
+                for (ULONG i = 0; i < iv->Count; i++) {
+                    if (iv->IfId[i] && iv->IfId[i]->Uuid.Data1 == 0x45012345u &&
+                        iv->IfId[i]->Uuid.Data2 == 0xABCDu && iv->IfId[i]->VersMajor == 1 && iv->IfId[i]->VersMinor == 2)
+                        found_if = 1;
+                }
+                CHECK(found_if, "RpcMgmtInqIfIds did not preserve registered interface UUID (C3)");
+                HeapFree(GetProcessHeap(), 0, iv);
+            }
+            RpcServerUnregisterIf(&sif, NULL, FALSE);
         }
     }
 }
@@ -339,9 +491,17 @@ static void test_ole32(HMODULE ole)
         CHECK(pLtid(&g1) == S_OK && pLtid(&g2) == S_OK && IsEqualGUID(&g1, &g2) && !IsEqualGUID(&g1, &GUID_NULL), "LogicalThreadId failed");
         CHECK(pEnCC(NULL) == S_OK && pDisCC(NULL) == S_OK && pDisCC(NULL) == CO_E_NOTINITIALIZED, "CallCancellation failed");
         DummyUnk du = { &du_vtbl, 1 };
-        IUnknown *old = NULL;
+        IUnknown *old = NULL, *got_ctx = NULL;
         CHECK(pSw((IUnknown *)&du, &old) == S_OK && old == NULL, "CoSwitchCallContext 1 failed");
+        /* M1: CoGetCallContext sees switched context */
+        CHECK(CoGetCallContext(&IID_IUnknown, (void **)&got_ctx) == S_OK && got_ctx == (IUnknown *)&du,
+              "CoGetCallContext did not return CoSwitchCallContext object (M1)");
+        if (got_ctx) got_ctx->lpVtbl->Release(got_ctx);
         CHECK(pSw(NULL, &old) == S_OK && old == (IUnknown *)&du, "CoSwitchCallContext 2 failed");
+        /* H7: CoIsHandlerConnected must probe bogus pointer safely */
+        typedef BOOL (WINAPI *ihc_t)(IUnknown *);
+        ihc_t pIHC = (ihc_t)GetProcAddress(ole, "CoIsHandlerConnected");
+        CHECK(pIHC && pIHC((IUnknown *)(uintptr_t)0x1234) == FALSE, "CoIsHandlerConnected(badptr) failed");
         CHECK(pSetSt((IUnknown *)&du) == S_OK, "CoSetState failed");
         IUnknown *st = NULL;
         CHECK(pGetSt(&st) == S_OK && st == (IUnknown *)&du, "CoGetState failed");
@@ -396,16 +556,25 @@ static void test_ole32(HMODULE ole)
             if (disp) CoTaskMemFree(disp);
             if (mc) mc->lpVtbl->Release(mc);
             m1->lpVtbl->Release(m1); m2->lpVtbl->Release(m2);
-            DummyUnk du = { &du_vtbl, 1 };
-            IMoniker *om = NULL;
-            CHECK(pCOM((IUnknown *)&du, &om) == S_OK && om, "CreateObjrefMoniker failed");
-            if (om) {
+            static DummyUnk om_du = { &du_vtbl, 1 };
+            IMoniker *om = NULL, *om2 = NULL;
+            CHECK(pCOM((IUnknown *)&om_du, &om) == S_OK && om, "CreateObjrefMoniker failed");
+            CHECK(pCOM((IUnknown *)&om_du, &om2) == S_OK && om2, "CreateObjrefMoniker 2 failed");
+            if (om && om2) {
                 CHECK(om->lpVtbl->IsSystemMoniker(om, &sys) == S_OK && sys == 8, "ObjrefMoniker sys != 8");
                 IUnknown *bound = NULL;
-                CHECK(om->lpVtbl->BindToObject(om, bc, NULL, &IID_IUnknown, (void **)&bound) == S_OK && bound == (IUnknown *)&du, "ObjrefMoniker BindToObject failed");
+                CHECK(om->lpVtbl->BindToObject(om, bc, NULL, &IID_IUnknown, (void **)&bound) == S_OK && bound == (IUnknown *)&om_du, "ObjrefMoniker BindToObject failed");
                 if (bound) bound->lpVtbl->Release(bound);
+                /* M8: Distinct ObjrefMoniker instances wrapping same object compare equal */
+                CHECK(om->lpVtbl->IsEqual(om, om2) == S_OK, "ObjrefMoniker IsEqual failed for distinct instances (M8)");
+                LPOLESTR odisp = NULL;
+                CHECK(om->lpVtbl->GetDisplayName(om, bc, NULL, &odisp) == S_OK && odisp && wcsncmp(odisp, L"objref:", 7) == 0,
+                      "ObjrefMoniker GetDisplayName failed");
+                if (odisp) CoTaskMemFree(odisp);
                 om->lpVtbl->Release(om);
+                om2->lpVtbl->Release(om2);
             }
+            CoDisconnectObject((IUnknown *)&om_du, 0);
             if (bc) bc->lpVtbl->Release(bc);
         }
     }
@@ -444,6 +613,24 @@ static void test_ole32(HMODULE ole)
                     }
                     dobj->lpVtbl->Release(dobj);
                 }
+                /* H3: DataCache copy_med with TYMED_ISTREAM must AddRef so independent ReleaseStgMedium is safe */
+                IStream *cstm = NULL;
+                if (CreateStreamOnHGlobal(NULL, TRUE, &cstm) == S_OK && cstm) {
+                    FORMATETC fe_stm = { CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_ISTREAM };
+                    STGMEDIUM ms = {0};
+                    ms.tymed = TYMED_ISTREAM;
+                    ms.pstm = cstm;
+                    CHECK(cache->lpVtbl->SetData(cache, &fe_stm, &ms, FALSE) == S_OK, "DataCache::SetData TYMED_ISTREAM failed");
+                    IDataObject *dobj2 = NULL;
+                    if (cache->lpVtbl->QueryInterface(cache, &IID_IDataObject, (void **)&dobj2) == S_OK && dobj2) {
+                        STGMEDIUM out_stm = {0};
+                        CHECK(dobj2->lpVtbl->GetData(dobj2, &fe_stm, &out_stm) == S_OK && out_stm.tymed == TYMED_ISTREAM && out_stm.pstm == cstm,
+                              "DataCache::GetData TYMED_ISTREAM failed");
+                        ReleaseStgMedium(&out_stm);
+                        dobj2->lpVtbl->Release(dobj2);
+                    }
+                    ReleaseStgMedium(&ms); /* releases caller's ref; cache still holds its own ref until Uncache/Release */
+                }
                 CHECK(cache->lpVtbl->Uncache(cache, conn) == S_OK, "DataCache::Uncache failed");
                 cache->lpVtbl->Release(cache);
             }
@@ -453,6 +640,19 @@ static void test_ole32(HMODULE ole)
                 SIZEL s1 = { 1234, 5678 }, s2 = { 0, 0 };
                 CHECK(oo->lpVtbl->SetExtent(oo, DVASPECT_CONTENT, &s1) == S_OK, "DefaultHandler::SetExtent failed");
                 CHECK(oo->lpVtbl->GetExtent(oo, DVASPECT_CONTENT, &s2) == S_OK && s2.cx == 1234 && s2.cy == 5678, "DefaultHandler::GetExtent mismatch");
+                /* H3: DefaultHandler::SetClientSite self-assignment + IViewObject2::GetExtent(NULL) */
+                DummyUnk site_du = { &du_vtbl, 1 };
+                CHECK(oo->lpVtbl->SetClientSite(oo, (IOleClientSite *)&site_du) == S_OK && site_du.refs == 2, "SetClientSite 1 failed");
+                CHECK(oo->lpVtbl->SetClientSite(oo, (IOleClientSite *)&site_du) == S_OK && site_du.refs == 2, "SetClientSite self-assign UAF (H3)");
+                CHECK(oo->lpVtbl->SetClientSite(oo, NULL) == S_OK && site_du.refs == 1, "SetClientSite(NULL) failed");
+                IViewObject2 *vo2 = NULL;
+                CHECK(oo->lpVtbl->QueryInterface(oo, &IID_IViewObject2, (void **)&vo2) == S_OK && vo2, "DefaultHandler QI IViewObject2 failed");
+                if (vo2) {
+                    CHECK(vo2->lpVtbl->GetExtent(vo2, DVASPECT_CONTENT, -1, NULL, NULL) == E_POINTER, "IViewObject2::GetExtent(NULL) expected E_POINTER (H3)");
+                    SIZEL vs = {0, 0};
+                    CHECK(vo2->lpVtbl->GetExtent(vo2, DVASPECT_CONTENT, -1, NULL, &vs) == S_OK && vs.cx == 1234 && vs.cy == 5678, "IViewObject2::GetExtent mismatch");
+                    vo2->lpVtbl->Release(vo2);
+                }
                 oo->lpVtbl->Release(oo);
             }
         }
@@ -500,6 +700,30 @@ static void test_ole32(HMODULE ole)
             CHECK(pP2V(buf, 1200, &out, NULL) == TRUE && out.vt == VT_LPWSTR && out.pwszVal && wcscmp(out.pwszVal, L"TitaniaProp450") == 0,
                   "StgConvertPropertyToVariant mismatch");
             if (out.pwszVal) CoTaskMemFree(out.pwszVal);
+
+            /* M2: VT_BSTR round-trip under both UTF-16LE (1200) and ANSI (1252) + bad-pointer probe */
+            BSTR b_in = SysAllocString(L"BstrProp450");
+            if (b_in) {
+                PROPVARIANT bin = {0}, bout = {0};
+                bin.vt = VT_BSTR;
+                bin.bstrVal = b_in;
+                cb = sizeof(buf);
+                memset(buf, 0, sizeof(buf));
+                CHECK(pV2P(&bin, 1200, buf, &cb, 3, FALSE, NULL) != NULL, "StgConvertVariantToProperty VT_BSTR(1200) failed");
+                CHECK(pP2V(buf, 1200, &bout, NULL) == TRUE && bout.vt == VT_BSTR && bout.bstrVal && wcscmp(bout.bstrVal, L"BstrProp450") == 0,
+                      "StgConvertPropertyToVariant VT_BSTR(1200) mismatch (M2)");
+                if (bout.bstrVal) SysFreeString(bout.bstrVal);
+
+                memset(&bout, 0, sizeof(bout));
+                cb = sizeof(buf);
+                memset(buf, 0, sizeof(buf));
+                CHECK(pV2P(&bin, 1252, buf, &cb, 4, FALSE, NULL) != NULL, "StgConvertVariantToProperty VT_BSTR(1252) failed");
+                CHECK(pP2V(buf, 1252, &bout, NULL) == TRUE && bout.vt == VT_BSTR && bout.bstrVal && wcscmp(bout.bstrVal, L"BstrProp450") == 0,
+                      "StgConvertPropertyToVariant VT_BSTR(1252) mismatch (M2)");
+                if (bout.bstrVal) SysFreeString(bout.bstrVal);
+                SysFreeString(b_in);
+            }
+            CHECK(pP2V((const void *)(uintptr_t)0x1234, 1200, &out, NULL) == FALSE, "StgConvertPropertyToVariant(badptr) should return FALSE");
         }
     }
 
@@ -527,6 +751,49 @@ static void test_ole32(HMODULE ole)
             pF(&flags, &snb_out);
             CHECK(snb_out == NULL, "SNB_UserFree did not null out");
             free(wire);
+
+            /* H4: Unterminated SNB wire buffer must raise RPC_X_BAD_STUB_DATA cleanly */
+            PVOID vh = AddVectoredExceptionHandler(1, rpc_exc_veh);
+            DWORD bad_snb[5] = { 1u, 2u, 1u, 2u, 0x00620061u /* L"ab" with no NUL */ };
+            WCHAR **bad_out = NULL;
+            g_veh_exc = 0;
+            pU(&flags, (unsigned char *)bad_snb, &bad_out);
+            CHECK(g_veh_exc == (DWORD)RPC_X_BAD_STUB_DATA && bad_out == NULL, "SNB unterminated string did not raise BAD_STUB_DATA (H4)");
+            /* H4: Truncated wire buffer enforced via USER_MARSHAL_CB 'USRC' BufferEnd */
+            MIDL_STUB_MESSAGE um_sm;
+            memset(&um_sm, 0, sizeof(um_sm));
+            um_sm.BufferStart = (unsigned char *)bad_snb;
+            um_sm.BufferEnd = (unsigned char *)bad_snb + 8; /* truncated */
+            struct { ULONG Flags; PMIDL_STUB_MESSAGE pStubMsg; const unsigned char *pReserve; ULONG Signature; } um_cb = {
+                0, &um_sm, NULL, 0x55535243u
+            };
+            g_veh_exc = 0;
+            pU(&um_cb.Flags, (unsigned char *)bad_snb, &bad_out);
+            CHECK(g_veh_exc == (DWORD)RPC_X_BAD_STUB_DATA, "SNB truncated BufferEnd did not raise BAD_STUB_DATA (H4)");
+            if (vh) RemoveVectoredExceptionHandler(vh);
+        }
+
+        /* C6: HMETAFILEPICT_UserMarshal/Unmarshal in-proc preserves full 64-bit HGLOBAL handle */
+        {
+            typedef ULONG (WINAPI *hm_sz_t)(ULONG *, ULONG, HGLOBAL *);
+            typedef unsigned char *(WINAPI *hm_m_t)(ULONG *, unsigned char *, HGLOBAL *);
+            typedef unsigned char *(WINAPI *hm_u_t)(ULONG *, unsigned char *, HGLOBAL *);
+            hm_sz_t pMSz = (hm_sz_t)GetProcAddress(ole, "HMETAFILEPICT_UserSize");
+            hm_m_t pMM = (hm_m_t)GetProcAddress(ole, "HMETAFILEPICT_UserMarshal");
+            hm_u_t pMU = (hm_u_t)GetProcAddress(ole, "HMETAFILEPICT_UserUnmarshal");
+            CHECK(pMSz && pMM && pMU, "HMETAFILEPICT_User* missing");
+            if (pMSz && pMM && pMU) {
+                HGLOBAL h_in = GlobalAlloc(GHND, 32), h_out = NULL;
+                ULONG inproc_fl = 3 /* MSHCTX_INPROC */;
+                ULONG msz = pMSz(&inproc_fl, 0, &h_in);
+                unsigned char *mwire = (unsigned char *)calloc(1, msz + 16);
+                pMM(&inproc_fl, mwire, &h_in);
+                pMU(&inproc_fl, mwire, &h_out);
+                CHECK(h_out == h_in && GlobalLock(h_out) != NULL, "HMETAFILEPICT in-proc 64-bit handle truncated (C6): in=%p out=%p", h_in, h_out);
+                if (h_out == h_in) GlobalUnlock(h_out);
+                GlobalFree(h_in);
+                free(mwire);
+            }
         }
 
         typedef ULONG (WINAPI *sm_sz_t)(ULONG *, ULONG, STGMEDIUM *);
@@ -551,6 +818,48 @@ static void test_ole32(HMODULE ole)
                   "STGMEDIUM FILE round-trip mismatch");
             pSF(&flags, &sm_out);
             free(wire);
+
+            /* C2: STGMEDIUM TYMED_ISTREAM exercises 5/5/4-arg WdtpInterfacePointer_User* (x64 + i386 stdcall stack check) */
+            IStream *mst = NULL;
+            if (CreateStreamOnHGlobal(NULL, TRUE, &mst) == S_OK && mst) {
+                const char payload[] = "STGMED_STREAM_450";
+                ULONG wr = 0;
+                mst->lpVtbl->Write(mst, payload, (ULONG)sizeof(payload), &wr);
+                LARGE_INTEGER z = {{0, 0}};
+                mst->lpVtbl->Seek(mst, z, STREAM_SEEK_SET, NULL);
+                STGMEDIUM ms_in = {0}, ms_out = {0};
+                ms_in.tymed = TYMED_ISTREAM;
+                ms_in.pstm = mst;
+                ULONG sflags = 3 /* MSHCTX_INPROC */;
+                ULONG ssz = pSSz(&sflags, 0, &ms_in);
+                unsigned char *swire = (unsigned char *)calloc(1, ssz + 64);
+                pSM(&sflags, swire, &ms_in);
+                pSU(&sflags, swire, &ms_out);
+                CHECK(ms_out.tymed == TYMED_ISTREAM && ms_out.pstm != NULL, "STGMEDIUM TYMED_ISTREAM unmarshal failed (C2)");
+                if (ms_out.pstm) {
+                    char back[32] = {0};
+                    ULONG rd = 0;
+                    ms_out.pstm->lpVtbl->Read(ms_out.pstm, back, (ULONG)sizeof(payload), &rd);
+                    CHECK(rd == sizeof(payload) && strcmp(back, payload) == 0, "STGMEDIUM TYMED_ISTREAM payload mismatch (C2)");
+                }
+                pSF(&sflags, &ms_out);
+                free(swire);
+                mst->lpVtbl->Release(mst);
+            }
+
+            /* L3: TYMED_NULL with dirty union must not emit non-zero union ref */
+            STGMEDIUM mn_in, mn_out = {0};
+            memset(&mn_in, 0xDD, sizeof(mn_in));
+            mn_in.tymed = TYMED_NULL;
+            mn_in.pUnkForRelease = NULL;
+            ULONG nsz = pSSz(&flags, 0, &mn_in);
+            unsigned char *nwire = (unsigned char *)calloc(1, nsz + 16);
+            pSM(&flags, nwire, &mn_in);
+            DWORD *ndw = (DWORD *)nwire;
+            CHECK(ndw[0] == 0 && ndw[1] == 0 && ndw[2] == 0, "STGMEDIUM TYMED_NULL leaked dirty union (L3)");
+            pSU(&flags, nwire, &mn_out);
+            CHECK(mn_out.tymed == TYMED_NULL, "STGMEDIUM TYMED_NULL unmarshal mismatch");
+            free(nwire);
         }
     }
 
@@ -606,6 +915,23 @@ static void test_combase(HMODULE cb)
         CHECK(pTrimS(hs, trim, &t1) == S_OK && wcscmp(pRaw(t1, &len), L"abxx") == 0, "WindowsTrimStringStart mismatch");
         CHECK(pTrimE(hs, trim, &t2) == S_OK && wcscmp(pRaw(t2, &len), L"xxab") == 0, "WindowsTrimStringEnd mismatch");
 
+        /* H1: Character-set trim semantics (not repeated-substring trim) */
+        {
+            HSTRING_ src_s = NULL, src_e = NULL, set_abc = NULL, res_s = NULL, res_e = NULL;
+            pWCS(L"abacabXYZ", 9, &src_s);
+            pWCS(L"XYZcbabac", 9, &src_e);
+            pWCS(L"abc", 3, &set_abc);
+            CHECK(pTrimS(src_s, set_abc, &res_s) == S_OK && res_s && wcscmp(pRaw(res_s, &len), L"XYZ") == 0,
+                  "WindowsTrimStringStart charset mismatch (H1)");
+            CHECK(pTrimE(src_e, set_abc, &res_e) == S_OK && res_e && wcscmp(pRaw(res_e, &len), L"XYZ") == 0,
+                  "WindowsTrimStringEnd charset mismatch (H1)");
+            pDel(src_s); pDel(src_e); pDel(set_abc); pDel(res_s); pDel(res_e);
+        }
+
+        /* L2: Invalid string buffer handles rejected safely */
+        CHECK(pPro((HSTRING_BUFFER_)(uintptr_t)0x1234, &t1) == E_INVALIDARG, "WindowsPromoteStringBuffer(badptr) should fail (L2)");
+        CHECK(pDBuf((HSTRING_BUFFER_)(uintptr_t)0x1234) == E_INVALIDARG, "WindowsDeleteStringBuffer(badptr) should fail (L2)");
+
         /* HSTRING UserMarshal round-trip */
         typedef ULONG (WINAPI *hsz_t)(ULONG *, ULONG, HSTRING_ *);
         typedef unsigned char *(WINAPI *hm_t)(ULONG *, unsigned char *, HSTRING_ *);
@@ -653,6 +979,26 @@ static void test_combase(HMODULE cb)
         }
     }
 
+    /* C7 & H7: InternalTlsAllocData / CleanupTlsOleState bogus ptr safety + CoDecodeProxy bad address safety */
+    {
+        typedef HRESULT (WINAPI *tls_alloc_t)(void **);
+        typedef void (WINAPI *tls_clean_t)(void *);
+        typedef HRESULT (WINAPI *dec_proxy_t)(DWORD, uint64_t, void *);
+        tls_alloc_t pTlsA = (tls_alloc_t)GetProcAddress(cb, "InternalTlsAllocData");
+        tls_clean_t pTlsC = (tls_clean_t)GetProcAddress(cb, "CleanupTlsOleState");
+        dec_proxy_t pDecP = (dec_proxy_t)GetProcAddress(cb, "CoDecodeProxy");
+        CHECK(pTlsA && pTlsC && pDecP, "TLS / CoDecodeProxy exports missing");
+        if (pTlsA && pTlsC && pDecP) {
+            void *td = NULL;
+            CHECK(pTlsA(&td) == S_OK && td != NULL, "InternalTlsAllocData failed");
+            /* C7: bogus pointer must NOT be freed or crash */
+            pTlsC((void *)(uintptr_t)0xDEADu);
+            /* H7: invalid proxy_addr must return E_INVALIDARG without crashing */
+            unsigned char si[16] = {0};
+            CHECK(pDecP(0, 0x1234ull, si) == E_INVALIDARG, "CoDecodeProxy(0x1234) should return E_INVALIDARG (H7)");
+        }
+    }
+
     /* InternalIrot* full lifecycle */
     {
         typedef struct { ULONG ulCntData; BYTE abData[32]; } MKD;
@@ -675,12 +1021,15 @@ static void test_combase(HMODULE cb)
         CHECK(pReg && pRev && pRun && pGet && pNote && pTime && pEnum, "InternalIrot* missing");
         if (pReg && pRev && pRun && pGet && pNote && pTime && pEnum) {
             MKD key = { 8, "key_450!" };
+            MKD key2 = { 8, "key_451!" };
             IFD obj = { 6, "objdat" };
             IFD mk = { 5, "mkdat" };
+            IFD mk2 = { 5, "mkda2" };
             FILETIME ft1 = { 100, 200 }, ft2 = { 300, 400 }, ft_out = { 0, 0 };
-            DWORD cookie = 0; void *ctx = NULL;
+            DWORD cookie = 0, cookie2 = 0; void *ctx = NULL, *ctx2 = NULL;
             CHECK(pRun(&key) == S_FALSE, "IrotIsRunning expected S_FALSE before register");
             CHECK(pReg(&key, &obj, &mk, &ft1, 0, &cookie, &ctx) == S_OK && cookie != 0, "InternalIrotRegister failed");
+            CHECK(pReg(&key2, &obj, &mk2, &ft1, 0, &cookie2, &ctx2) == S_OK && cookie2 != 0, "InternalIrotRegister 2 failed");
             CHECK(pRun(&key) == S_OK, "IrotIsRunning expected S_OK after register");
             IFD *got_obj = NULL; DWORD got_ck = 0;
             CHECK(pGet(&key, (void **)&got_obj, &got_ck) == S_OK && got_obj && got_obj->ulCntData == 6 && memcmp(got_obj->abData, "objdat", 6) == 0,
@@ -689,15 +1038,25 @@ static void test_combase(HMODULE cb)
             CHECK(pNote(cookie, &ft2) == S_OK, "InternalIrotNoteChangeTime failed");
             CHECK(pTime(&key, &ft_out) == S_OK && ft_out.dwLowDateTime == 300 && ft_out.dwHighDateTime == 400, "InternalIrotGetTimeOfLastChange mismatch");
             IFL *lst = NULL;
-            CHECK(pEnum((void **)&lst) == S_OK && lst && lst->size >= 1, "InternalIrotEnumRunning failed");
+            /* C3: EnumRunning with >= 2 entries must preserve all pointers without x64 padding overflow */
+            CHECK(pEnum((void **)&lst) == S_OK && lst && lst->size >= 2, "InternalIrotEnumRunning failed");
             if (lst) {
-                for (ULONG i = 0; i < lst->size; i++) CoTaskMemFree(lst->interfaces[i]);
+                int saw1 = 0, saw2 = 0;
+                for (ULONG i = 0; i < lst->size; i++) {
+                    if (lst->interfaces[i] && lst->interfaces[i]->ulCntData == 5) {
+                        if (memcmp(lst->interfaces[i]->abData, "mkdat", 5) == 0) saw1 = 1;
+                        if (memcmp(lst->interfaces[i]->abData, "mkda2", 5) == 0) saw2 = 1;
+                    }
+                    CoTaskMemFree(lst->interfaces[i]);
+                }
+                CHECK(saw1 && saw2, "InternalIrotEnumRunning lost entries (C3)");
                 CoTaskMemFree(lst);
             }
             IFD *ro = NULL, *rm = NULL;
             CHECK(pRev(cookie, &ctx, (void **)&ro, (void **)&rm) == S_OK, "InternalIrotRevoke failed");
             if (ro) CoTaskMemFree(ro);
             if (rm) CoTaskMemFree(rm);
+            CHECK(pRev(cookie2, &ctx2, NULL, NULL) == S_OK, "InternalIrotRevoke 2 failed");
             CHECK(pRun(&key) == S_FALSE, "IrotIsRunning expected S_FALSE after revoke");
         }
     }
