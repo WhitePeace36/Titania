@@ -1,0 +1,722 @@
+/*
+ * comdlg32 remaining dialogs (8 exports):
+ *   FindTextA/W, ReplaceTextA/W (modeless Win32 dialogs sending FINDMSGSTRING),
+ *   ChooseColorA/W (modal RGB color picker dialog),
+ *   ChooseFontA/W (modal font face/style/size/effects picker dialog).
+ */
+#include "titania.h"
+#include "ui.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <string.h>
+#include <vector>
+
+void tt_comdlg_set_error(DWORD e); /* src/comdlg.cpp */
+
+namespace {
+
+typedef std::basic_string<WCHAR> cd_wstr;
+
+#if !TT_64
+#pragma pack(push, 1)
+#endif
+struct FINDREPLACE_ {
+    DWORD lStructSize;
+    HWND hwndOwner;
+    HINSTANCE hInstance;
+    DWORD Flags;
+    void *lpstrFindWhat;
+    void *lpstrReplaceWith;
+    WORD wFindWhatLen;
+    WORD wReplaceWithLen;
+    LPARAM lCustData;
+    void *lpfnHook;
+    const void *lpTemplateName;
+};
+struct CHOOSECOLOR_ {
+    DWORD lStructSize;
+    HWND hwndOwner;
+    HWND hInstance;
+    DWORD rgbResult;
+    DWORD *lpCustColors;
+    DWORD Flags;
+    LPARAM lCustData;
+    void *lpfnHook;
+    const void *lpTemplateName;
+};
+struct CHOOSEFONT_ {
+    DWORD lStructSize;
+    HWND hwndOwner;
+    HDC hDC;
+    void *lpLogFont;
+    INT iPointSize;
+    DWORD Flags;
+    DWORD rgbColors;
+    LPARAM lCustData;
+    void *lpfnHook;
+    const void *lpTemplateName;
+    HINSTANCE hInstance;
+    void *lpszStyle;
+    WORD nFontType;
+    WORD pad;
+    INT nSizeMin;
+    INT nSizeMax;
+};
+#if !TT_64
+#pragma pack(pop)
+#endif
+
+static_assert(sizeof(FINDREPLACE_) == (TT_64 ? 80 : 40), "FINDREPLACE ABI");
+static_assert(sizeof(CHOOSECOLOR_) == (TT_64 ? 72 : 36), "CHOOSECOLOR ABI");
+static_assert(sizeof(CHOOSEFONT_) == (TT_64 ? 104 : 60), "CHOOSEFONT ABI");
+
+struct LOGFONTA_ {
+    LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight;
+    BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily;
+    char lfFaceName[32];
+};
+struct LOGFONTW_ {
+    LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight;
+    BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily;
+    WCHAR lfFaceName[32];
+};
+static_assert(sizeof(LOGFONTA_) == 60 && sizeof(LOGFONTW_) == 92, "LOGFONT ABI");
+
+/* CommDlgExtendedError codes */
+enum : DWORD {
+    CDERR_DIALOGFAILURE_ = 0xFFFF,
+    CDERR_STRUCTSIZE_ = 1,
+    CDERR_INITIALIZATION_ = 2,
+    CDERR_NOHOOK_ = 0x000B,
+    CDERR_NOHINSTANCE_ = 0x0004,
+    CFERR_NOFONTS_ = 0x2001,
+    CFERR_MAXLESSTHANMIN_ = 0x2002,
+    FRERR_BUFFERLENGTHZERO_ = 0x4001,
+};
+
+/* FindReplace flags */
+enum : DWORD {
+    FR_DOWN_ = 0x00000001,
+    FR_WHOLEWORD_ = 0x00000002,
+    FR_MATCHCASE_ = 0x00000004,
+    FR_FINDNEXT_ = 0x00000008,
+    FR_REPLACE_ = 0x00000010,
+    FR_REPLACEALL_ = 0x00000020,
+    FR_DIALOGTERM_ = 0x00000040,
+    FR_ENABLEHOOK_ = 0x00000100,
+    FR_NOUPDOWN_ = 0x00000400,
+    FR_NOMATCHCASE_ = 0x00000800,
+    FR_NOWHOLEWORD_ = 0x00001000,
+    FR_HIDEUPDOWN_ = 0x00004000,
+    FR_HIDEMATCHCASE_ = 0x00008000,
+    FR_HIDEWHOLEWORD_ = 0x00010000,
+};
+
+/* ChooseColor flags */
+enum : DWORD {
+    CC_RGBINIT_ = 0x00000001,
+    CC_ENABLEHOOK_ = 0x00000010,
+};
+
+/* ChooseFont flags */
+enum : DWORD {
+    CF_SCREENFONTS_ = 0x00000001,
+    CF_PRINTERFONTS_ = 0x00000002,
+    CF_ENABLEHOOK_ = 0x00000008,
+    CF_INITTOLOGFONTSTRUCT_ = 0x00000040,
+    CF_EFFECTS_ = 0x00000100,
+    CF_LIMITSIZE_ = 0x00002000,
+};
+
+/* Standard dlgs.h control IDs */
+enum {
+    IDOK_ = 1, IDCANCEL_ = 2,
+    psh1 = 0x0400, psh2 = 0x0401,
+    chx1 = 0x0410, chx2 = 0x0411,
+    rad1 = 0x0420, rad2 = 0x0421,
+    cmb1 = 0x0470, cmb2 = 0x0471, cmb3 = 0x0472,
+    edt1 = 0x0480, edt2 = 0x0481,
+    COLOR_RED = 706, COLOR_GREEN = 707, COLOR_BLUE = 708,
+};
+
+typedef UINT_PTR (WINAPI *hook_proc_t)(HWND, UINT, WPARAM, LPARAM);
+
+cd_wstr from_acp(const char *s) { if (!s) return cd_wstr(); tt::A16 w(s); return w.c_str() ? cd_wstr(w.c_str()) : cd_wstr(); }
+std::string to_acp(const cd_wstr &s) { tt::A8 a(s.c_str()); return a.c_str() ? a.c_str() : ""; }
+cd_wstr read_buf_str(const void *p, size_t max_chars, bool wide)
+{
+    if (!p || !max_chars) return cd_wstr();
+    if (wide) {
+        const WCHAR *w = (const WCHAR *)p;
+        size_t n = 0;
+        while (n < max_chars && w[n]) n++;
+        return cd_wstr(w, n);
+    }
+    const char *a = (const char *)p;
+    size_t n = strnlen(a, max_chars);
+    return from_acp(std::string(a, n).c_str());
+}
+void write_buf_str(void *p, size_t max_chars, const cd_wstr &s, bool wide)
+{
+    if (!p || !max_chars) return;
+    if (wide) {
+        size_t n = s.size() < max_chars - 1 ? s.size() : max_chars - 1;
+        memcpy(p, s.c_str(), n * sizeof(WCHAR));
+        ((WCHAR *)p)[n] = 0;
+    } else {
+        std::string a = to_acp(s);
+        size_t n = a.size() < max_chars - 1 ? a.size() : max_chars - 1;
+        memcpy(p, a.c_str(), n);
+        ((char *)p)[n] = 0;
+    }
+}
+
+LRESULT dlg_send(HWND d, int id, UINT m, WPARAM w, LPARAM l)
+{
+    UI("user32", SendDlgItemMessageW, LRESULT (WINAPI *)(HWND, int, UINT, WPARAM, LPARAM));
+    return SendDlgItemMessageW_ ? SendDlgItemMessageW_(d, id, m, w, l) : 0;
+}
+void set_item_text(HWND d, int id, const cd_wstr &s)
+{
+    UI("user32", SetDlgItemTextW, BOOL (WINAPI *)(HWND, int, const WCHAR *));
+    if (SetDlgItemTextW_) SetDlgItemTextW_(d, id, s.c_str());
+}
+cd_wstr get_item_text(HWND d, int id)
+{
+    UI("user32", GetDlgItemTextW, UINT (WINAPI *)(HWND, int, WCHAR *, int));
+    WCHAR b[1024] = {};
+    if (GetDlgItemTextW_) GetDlgItemTextW_(d, id, b, 1024);
+    return b;
+}
+void set_check(HWND d, int id, bool on) { dlg_send(d, id, 0x00F1 /* BM_SETCHECK */, on ? 1 : 0, 0); }
+bool is_checked(HWND d, int id) { return dlg_send(d, id, 0x00F0 /* BM_GETCHECK */, 0, 0) == 1; }
+void enable_item(HWND d, int id, bool on)
+{
+    UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
+    UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
+    if (GetDlgItem_ && EnableWindow_) if (HWND c = GetDlgItem_(d, id)) EnableWindow_(c, on);
+}
+void show_item(HWND d, int id, bool vis)
+{
+    UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
+    UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
+    if (GetDlgItem_ && ShowWindow_) if (HWND c = GetDlgItem_(d, id)) ShowWindow_(c, vis ? 5 : 0);
+}
+void end_dlg(HWND d, INT_PTR r)
+{
+    UI("user32", EndDialog, BOOL (WINAPI *)(HWND, INT_PTR));
+    if (EndDialog_) EndDialog_(d, r);
+}
+void *get_dlg_user(HWND d)
+{
+#if TT_64
+    UI("user32", GetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int));
+    return GetWindowLongPtrW_ ? (void *)GetWindowLongPtrW_(d, 2 * (int)sizeof(LRESULT)) : nullptr;
+#else
+    UI("user32", GetWindowLongW, LONG (WINAPI *)(HWND, int));
+    return GetWindowLongW_ ? (void *)(ULONG_PTR)GetWindowLongW_(d, 2 * (int)sizeof(LRESULT)) : nullptr;
+#endif
+}
+void set_dlg_user(HWND d, void *p)
+{
+#if TT_64
+    UI("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
+    if (SetWindowLongPtrW_) SetWindowLongPtrW_(d, 2 * (int)sizeof(LRESULT), (LONG_PTR)p);
+#else
+    UI("user32", SetWindowLongW, LONG (WINAPI *)(HWND, int, LONG));
+    if (SetWindowLongW_) SetWindowLongW_(d, 2 * (int)sizeof(LRESULT), (LONG)(ULONG_PTR)p);
+#endif
+}
+
+enum : WORD { C_BUTTON = 0x80, C_EDIT = 0x81, C_STATIC = 0x82, C_COMBO = 0x85 };
+enum : DWORD {
+    TAB_ = 0x10000, GROUP_ = 0x20000, GROUPBOX_ = 7, RADIO_ = 9, CHECK_ = 3, DEFPUSH_ = 1,
+    DROPLIST_ = 0x200003, EDIT_ = 0x800080,
+};
+struct dlg_tpl {
+    std::vector<WORD> t;
+    void w(const char16_t *s) { do t.push_back(*s); while (*s++); }
+    dlg_tpl(const char16_t *title, short cx, short cy, bool visible = false)
+    {
+        DWORD style = 0x80000000u | 0x00C00000u | 0x00080000u | 0x80u | 0x800u | 0x40u | (visible ? 0x10000000u : 0u);
+        t = { (WORD)style, (WORD)(style >> 16), 0, 0, 0, 0, 0, (WORD)cx, (WORD)cy, 0, 0 };
+        w(title);
+        t.push_back(8); w(u"MS Shell Dlg");
+    }
+    void item(DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const char16_t *text)
+    {
+        while (t.size() & 1) t.push_back(0);
+        style |= 0x50000000u;
+        t.insert(t.end(), { (WORD)style, (WORD)(style >> 16), 0, 0, (WORD)x, (WORD)y, (WORD)cx, (WORD)cy, id, 0xFFFF, cls });
+        w(text);
+        t.push_back(0);
+        t[4]++;
+    }
+};
+
+/* ================================================================== FindText / ReplaceText */
+
+struct fr_state {
+    FINDREPLACE_ *fr = nullptr;
+    bool wide = true;
+    bool replace = false;
+    UINT find_msg = 0;
+};
+
+void fr_sync_to_caller(HWND d, fr_state *s, DWORD action_flag)
+{
+    FINDREPLACE_ *fr = s->fr;
+    if (!fr) return;
+    write_buf_str(fr->lpstrFindWhat, fr->wFindWhatLen, get_item_text(d, edt1), s->wide);
+    if (s->replace && fr->lpstrReplaceWith && fr->wReplaceWithLen)
+        write_buf_str(fr->lpstrReplaceWith, fr->wReplaceWithLen, get_item_text(d, edt2), s->wide);
+    fr->Flags &= ~(DWORD)(FR_FINDNEXT_ | FR_REPLACE_ | FR_REPLACEALL_ | FR_DIALOGTERM_ | FR_DOWN_ | FR_WHOLEWORD_ | FR_MATCHCASE_);
+    fr->Flags |= action_flag;
+    if (is_checked(d, chx1)) fr->Flags |= FR_WHOLEWORD_;
+    if (is_checked(d, chx2)) fr->Flags |= FR_MATCHCASE_;
+    if (!s->replace && is_checked(d, rad2)) fr->Flags |= FR_DOWN_;
+}
+
+INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    fr_state *s = (fr_state *)get_dlg_user(d);
+    if (msg == 0x0110 /* WM_INITDIALOG */) {
+        s = (fr_state *)lp;
+        set_dlg_user(d, s);
+        FINDREPLACE_ *fr = s->fr;
+        set_item_text(d, edt1, read_buf_str(fr->lpstrFindWhat, fr->wFindWhatLen, s->wide));
+        if (s->replace && fr->lpstrReplaceWith && fr->wReplaceWithLen)
+            set_item_text(d, edt2, read_buf_str(fr->lpstrReplaceWith, fr->wReplaceWithLen, s->wide));
+        set_check(d, chx1, (fr->Flags & FR_WHOLEWORD_) != 0);
+        set_check(d, chx2, (fr->Flags & FR_MATCHCASE_) != 0);
+        if (fr->Flags & FR_NOWHOLEWORD_) enable_item(d, chx1, false);
+        if (fr->Flags & FR_NOMATCHCASE_) enable_item(d, chx2, false);
+        if (fr->Flags & FR_HIDEWHOLEWORD_) show_item(d, chx1, false);
+        if (fr->Flags & FR_HIDEMATCHCASE_) show_item(d, chx2, false);
+        if (!s->replace) {
+            set_check(d, rad1, (fr->Flags & FR_DOWN_) == 0);
+            set_check(d, rad2, (fr->Flags & FR_DOWN_) != 0);
+            if (fr->Flags & FR_NOUPDOWN_) { enable_item(d, rad1, false); enable_item(d, rad2, false); }
+            if (fr->Flags & FR_HIDEUPDOWN_) { show_item(d, rad1, false); show_item(d, rad2, false); }
+        }
+        if ((fr->Flags & FR_ENABLEHOOK_) && fr->lpfnHook) {
+            return (INT_PTR)((hook_proc_t)fr->lpfnHook)(d, msg, wp, (LPARAM)fr);
+        }
+        return TRUE;
+    }
+    if (s && s->fr && (s->fr->Flags & FR_ENABLEHOOK_) && s->fr->lpfnHook) {
+        UINT_PTR hr = ((hook_proc_t)s->fr->lpfnHook)(d, msg, wp, lp);
+        if (hr) return (INT_PTR)hr;
+    }
+    if (!s) return FALSE;
+    if (msg == 0x0111 /* WM_COMMAND */) {
+        WORD id = (WORD)wp;
+        UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+        UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+        if (id == IDOK_) {
+            fr_sync_to_caller(d, s, FR_FINDNEXT_);
+            if (SendMessageW_ && s->fr->hwndOwner) SendMessageW_(s->fr->hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
+            return TRUE;
+        }
+        if (s->replace && id == psh1) {
+            fr_sync_to_caller(d, s, FR_REPLACE_);
+            if (SendMessageW_ && s->fr->hwndOwner) SendMessageW_(s->fr->hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
+            return TRUE;
+        }
+        if (s->replace && id == psh2) {
+            fr_sync_to_caller(d, s, FR_REPLACEALL_);
+            if (SendMessageW_ && s->fr->hwndOwner) SendMessageW_(s->fr->hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
+            return TRUE;
+        }
+        if (id == IDCANCEL_) {
+            fr_sync_to_caller(d, s, FR_DIALOGTERM_);
+            if (SendMessageW_ && s->fr->hwndOwner) SendMessageW_(s->fr->hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
+            if (DestroyWindow_) DestroyWindow_(d);
+            return TRUE;
+        }
+    } else if (msg == 0x0010 /* WM_CLOSE */) {
+        UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+        UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+        fr_sync_to_caller(d, s, FR_DIALOGTERM_);
+        if (SendMessageW_ && s->fr->hwndOwner) SendMessageW_(s->fr->hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
+        if (DestroyWindow_) DestroyWindow_(d);
+        return TRUE;
+    } else if (msg == 0x0082 /* WM_NCDESTROY */) {
+        set_dlg_user(d, nullptr);
+        delete s;
+        return FALSE;
+    }
+    return FALSE;
+}
+
+HWND find_replace_common(FINDREPLACE_ *fr, bool replace, bool wide)
+{
+    tt_comdlg_set_error(0);
+    NTSTATUS st = 0;
+    if (!fr || !tt_probe_read_range(fr, sizeof(FINDREPLACE_), &st)) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return nullptr;
+    }
+    if (fr->lStructSize != sizeof(FINDREPLACE_)) {
+        tt_comdlg_set_error(CDERR_STRUCTSIZE_);
+        return nullptr;
+    }
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    if (!fr->hwndOwner || !IsWindow_ || !IsWindow_(fr->hwndOwner)) {
+        tt_comdlg_set_error(CDERR_DIALOGFAILURE_);
+        return nullptr;
+    }
+    size_t csz = wide ? sizeof(WCHAR) : 1;
+    if (!fr->lpstrFindWhat || fr->wFindWhatLen == 0 || !tt_probe_write_range(fr->lpstrFindWhat, (size_t)fr->wFindWhatLen * csz, &st)) {
+        tt_comdlg_set_error(FRERR_BUFFERLENGTHZERO_);
+        return nullptr;
+    }
+    if (replace && (!fr->lpstrReplaceWith || fr->wReplaceWithLen == 0 || !tt_probe_write_range(fr->lpstrReplaceWith, (size_t)fr->wReplaceWithLen * csz, &st))) {
+        tt_comdlg_set_error(FRERR_BUFFERLENGTHZERO_);
+        return nullptr;
+    }
+    if ((fr->Flags & FR_ENABLEHOOK_) && !fr->lpfnHook) {
+        tt_comdlg_set_error(CDERR_NOHOOK_);
+        return nullptr;
+    }
+
+    UI("user32", RegisterWindowMessageW, UINT (WINAPI *)(const WCHAR *));
+    UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+    if (!RegisterWindowMessageW_ || !CreateDialogIndirectParamW_) {
+        tt_comdlg_set_error(CDERR_DIALOGFAILURE_);
+        return nullptr;
+    }
+
+    dlg_tpl t(replace ? u"Replace" : u"Find", 236, replace ? 94 : 62, true);
+    t.item(0, 4, 8, 46, 8, 0xFFFF, C_STATIC, u"Fi&nd what:");
+    t.item(EDIT_ | TAB_, 52, 6, 120, 12, edt1, C_EDIT, u"");
+    t.item(DEFPUSH_ | TAB_, 178, 5, 52, 14, IDOK_, C_BUTTON, u"&Find Next");
+    if (replace) {
+        t.item(0, 4, 24, 46, 8, 0xFFFF, C_STATIC, u"Re&place with:");
+        t.item(EDIT_ | TAB_, 52, 22, 120, 12, edt2, C_EDIT, u"");
+        t.item(TAB_, 178, 22, 52, 14, psh1, C_BUTTON, u"&Replace");
+        t.item(TAB_, 178, 39, 52, 14, psh2, C_BUTTON, u"Replace &All");
+        t.item(TAB_, 178, 56, 52, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+        t.item(CHECK_ | TAB_, 4, 44, 100, 10, chx1, C_BUTTON, u"Match &whole word only");
+        t.item(CHECK_ | TAB_, 4, 58, 100, 10, chx2, C_BUTTON, u"Match &case");
+    } else {
+        t.item(TAB_, 178, 22, 52, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+        t.item(CHECK_ | TAB_, 4, 26, 98, 10, chx1, C_BUTTON, u"Match &whole word only");
+        t.item(CHECK_ | TAB_, 4, 40, 98, 10, chx2, C_BUTTON, u"Match &case");
+        t.item(GROUPBOX_, 106, 22, 66, 32, 0xFFFF, C_BUTTON, u"Direction");
+        t.item(RADIO_ | TAB_ | GROUP_, 112, 34, 24, 10, rad1, C_BUTTON, u"&Up");
+        t.item(RADIO_, 138, 34, 30, 10, rad2, C_BUTTON, u"&Down");
+    }
+
+    fr_state *s = new fr_state();
+    s->fr = fr;
+    s->wide = wide;
+    s->replace = replace;
+    s->find_msg = RegisterWindowMessageW_((const WCHAR *)u"commdlg_FindReplace");
+
+    HWND hdlg = CreateDialogIndirectParamW_(nullptr, t.t.data(), fr->hwndOwner, (void *)fr_dlg_proc, (LPARAM)s);
+    if (!hdlg) {
+        delete s;
+        tt_comdlg_set_error(CDERR_DIALOGFAILURE_);
+    }
+    return hdlg;
+}
+
+/* ================================================================== ChooseColor */
+
+struct cc_state {
+    CHOOSECOLOR_ *cc = nullptr;
+    DWORD rgb = 0;
+};
+
+static int parse_byte_field(HWND d, int id, int fallback)
+{
+    cd_wstr s = get_item_text(d, id);
+    if (s.empty()) return fallback;
+    long v = 0;
+    for (WCHAR c : s) {
+        if (c < '0' || c > '9') return fallback;
+        v = v * 10 + (c - '0');
+        if (v > 255) return 255;
+    }
+    return (int)v;
+}
+
+INT_PTR WINAPI cc_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    cc_state *s = (cc_state *)get_dlg_user(d);
+    if (msg == 0x0110 /* WM_INITDIALOG */) {
+        s = (cc_state *)lp;
+        set_dlg_user(d, s);
+        char b[16];
+        snprintf(b, sizeof b, "%u", (unsigned)(s->rgb & 0xFF));
+        set_item_text(d, COLOR_RED, from_acp(b));
+        snprintf(b, sizeof b, "%u", (unsigned)((s->rgb >> 8) & 0xFF));
+        set_item_text(d, COLOR_GREEN, from_acp(b));
+        snprintf(b, sizeof b, "%u", (unsigned)((s->rgb >> 16) & 0xFF));
+        set_item_text(d, COLOR_BLUE, from_acp(b));
+        if ((s->cc->Flags & CC_ENABLEHOOK_) && s->cc->lpfnHook) {
+            return (INT_PTR)((hook_proc_t)s->cc->lpfnHook)(d, msg, wp, (LPARAM)s->cc);
+        }
+        return TRUE;
+    }
+    if (s && s->cc && (s->cc->Flags & CC_ENABLEHOOK_) && s->cc->lpfnHook) {
+        UINT_PTR hr = ((hook_proc_t)s->cc->lpfnHook)(d, msg, wp, lp);
+        if (hr) return (INT_PTR)hr;
+    }
+    if (msg == 0x0111 /* WM_COMMAND */ && s) {
+        WORD id = (WORD)wp;
+        if (id == IDOK_) {
+            int r = parse_byte_field(d, COLOR_RED, (int)(s->rgb & 0xFF));
+            int g = parse_byte_field(d, COLOR_GREEN, (int)((s->rgb >> 8) & 0xFF));
+            int b = parse_byte_field(d, COLOR_BLUE, (int)((s->rgb >> 16) & 0xFF));
+            s->rgb = (DWORD)((r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16));
+            end_dlg(d, IDOK_);
+            return TRUE;
+        }
+        if (id == IDCANCEL_) {
+            end_dlg(d, IDCANCEL_);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+BOOL choose_color_common(CHOOSECOLOR_ *cc)
+{
+    tt_comdlg_set_error(0);
+    NTSTATUS st = 0;
+    if (!cc || !tt_probe_read_range(cc, sizeof(CHOOSECOLOR_), &st) || !tt_probe_write_range(cc, sizeof(CHOOSECOLOR_), &st)) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return FALSE;
+    }
+    if (cc->lStructSize != sizeof(CHOOSECOLOR_)) {
+        tt_comdlg_set_error(CDERR_STRUCTSIZE_);
+        return FALSE;
+    }
+    if (!cc->lpCustColors || !tt_probe_read_range(cc->lpCustColors, 16 * sizeof(DWORD), &st)) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return FALSE;
+    }
+    if ((cc->Flags & CC_ENABLEHOOK_) && !cc->lpfnHook) {
+        tt_comdlg_set_error(CDERR_NOHOOK_);
+        return FALSE;
+    }
+    dlg_tpl t(u"Color", 160, 88);
+    t.item(GROUPBOX_, 6, 4, 148, 56, 0xFFFF, C_BUTTON, u"RGB Color");
+    t.item(0, 14, 18, 30, 8, 0xFFFF, C_STATIC, u"&Red:");
+    t.item(EDIT_ | TAB_, 52, 16, 40, 12, COLOR_RED, C_EDIT, u"0");
+    t.item(0, 14, 32, 30, 8, 0xFFFF, C_STATIC, u"&Green:");
+    t.item(EDIT_ | TAB_, 52, 30, 40, 12, COLOR_GREEN, C_EDIT, u"0");
+    t.item(0, 14, 46, 30, 8, 0xFFFF, C_STATIC, u"&Blue:");
+    t.item(EDIT_ | TAB_, 52, 44, 40, 12, COLOR_BLUE, C_EDIT, u"0");
+    t.item(DEFPUSH_ | TAB_, 46, 68, 50, 14, IDOK_, C_BUTTON, u"OK");
+    t.item(TAB_, 104, 68, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+
+    cc_state s;
+    s.cc = cc;
+    s.rgb = (cc->Flags & CC_RGBINIT_) ? (cc->rgbResult & 0x00FFFFFFu) : 0;
+
+    UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+    if (!DialogBoxIndirectParamW_) { tt_comdlg_set_error(CDERR_DIALOGFAILURE_); return FALSE; }
+    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.t.data(), cc->hwndOwner, (void *)cc_dlg_proc, (LPARAM)&s);
+    if (r != IDOK_) return FALSE;
+    cc->rgbResult = s.rgb;
+    return TRUE;
+}
+
+/* ================================================================== ChooseFont */
+
+struct cf_state {
+    CHOOSEFONT_ *cf = nullptr;
+    bool wide = true;
+    LOGFONTW_ lf = {};
+    INT point_size = 100;
+};
+
+static int WINAPI enum_font_cb(const void *elf, const void *ntm, DWORD font_type, LPARAM lp)
+{
+    (void)ntm; (void)font_type;
+    HWND d = (HWND)lp;
+    const LOGFONTW_ *lf = (const LOGFONTW_ *)elf;
+    if (lf && lf->lfFaceName[0]) {
+        if (dlg_send(d, cmb1, 0x0158 /* CB_FINDSTRINGEXACT */, (WPARAM)-1, (LPARAM)lf->lfFaceName) == -1)
+            dlg_send(d, cmb1, 0x0143 /* CB_ADDSTRING */, 0, (LPARAM)lf->lfFaceName);
+    }
+    return 1;
+}
+
+INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    cf_state *s = (cf_state *)get_dlg_user(d);
+    if (msg == 0x0110 /* WM_INITDIALOG */) {
+        s = (cf_state *)lp;
+        set_dlg_user(d, s);
+        /* Populate font families */
+        UI("user32", GetDC, HDC (WINAPI *)(HWND));
+        UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+        UI("gdi32", EnumFontFamiliesExW, int (WINAPI *)(HDC, void *, void *, LPARAM, DWORD));
+        if (GetDC_ && EnumFontFamiliesExW_) {
+            HDC hdc = s->cf->hDC ? s->cf->hDC : GetDC_(nullptr);
+            if (hdc) {
+                LOGFONTW_ q = {}; q.lfCharSet = 1 /* DEFAULT_CHARSET */;
+                EnumFontFamiliesExW_(hdc, &q, (void *)enum_font_cb, (LPARAM)d, 0);
+                if (!s->cf->hDC && ReleaseDC_) ReleaseDC_(nullptr, hdc);
+            }
+        }
+        if (s->lf.lfFaceName[0]) set_item_text(d, cmb1, s->lf.lfFaceName);
+        else dlg_send(d, cmb1, 0x014E /* CB_SETCURSEL */, 0, 0);
+
+        static const char16_t *const styles[] = { u"Regular", u"Italic", u"Bold", u"Bold Italic" };
+        for (const char16_t *st : styles) dlg_send(d, cmb2, 0x0143, 0, (LPARAM)st);
+        int st_idx = (s->lf.lfWeight >= 600 ? 2 : 0) | (s->lf.lfItalic ? 1 : 0);
+        dlg_send(d, cmb2, 0x014E, (WPARAM)st_idx, 0);
+
+        static const int sizes[] = { 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72 };
+        int sz_sel = 2;
+        for (int i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
+            char b[16]; snprintf(b, sizeof b, "%d", sizes[i]);
+            cd_wstr ws = from_acp(b);
+            dlg_send(d, cmb3, 0x0143, 0, (LPARAM)ws.c_str());
+            if (sizes[i] * 10 == s->point_size) sz_sel = i;
+        }
+        dlg_send(d, cmb3, 0x014E, (WPARAM)sz_sel, 0);
+        set_check(d, chx1, s->lf.lfStrikeOut != 0);
+        set_check(d, chx2, s->lf.lfUnderline != 0);
+        if ((s->cf->Flags & CF_ENABLEHOOK_) && s->cf->lpfnHook) {
+            return (INT_PTR)((hook_proc_t)s->cf->lpfnHook)(d, msg, wp, (LPARAM)s->cf);
+        }
+        return TRUE;
+    }
+    if (s && s->cf && (s->cf->Flags & CF_ENABLEHOOK_) && s->cf->lpfnHook) {
+        UINT_PTR hr = ((hook_proc_t)s->cf->lpfnHook)(d, msg, wp, lp);
+        if (hr) return (INT_PTR)hr;
+    }
+    if (msg == 0x0111 /* WM_COMMAND */ && s) {
+        WORD id = (WORD)wp;
+        if (id == IDOK_) {
+            cd_wstr face = get_item_text(d, cmb1);
+            if (!face.empty()) write_buf_str(s->lf.lfFaceName, 32, face, true);
+            LRESULT st_idx = dlg_send(d, cmb2, 0x0147 /* CB_GETCURSEL */, 0, 0);
+            if (st_idx >= 0) {
+                s->lf.lfWeight = (st_idx & 2) ? 700 : 400;
+                s->lf.lfItalic = (st_idx & 1) ? 1 : 0;
+            }
+            cd_wstr szs = get_item_text(d, cmb3);
+            long pts = 0;
+            for (WCHAR c : szs) if (c >= '0' && c <= '9') pts = pts * 10 + (c - '0');
+            if (pts >= 4 && pts <= 400) {
+                s->point_size = (INT)(pts * 10);
+                s->lf.lfHeight = -(LONG)((pts * 96 + 36) / 72);
+            }
+            s->lf.lfStrikeOut = is_checked(d, chx1) ? 1 : 0;
+            s->lf.lfUnderline = is_checked(d, chx2) ? 1 : 0;
+            end_dlg(d, IDOK_);
+            return TRUE;
+        }
+        if (id == IDCANCEL_) {
+            end_dlg(d, IDCANCEL_);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+BOOL choose_font_common(CHOOSEFONT_ *cf, bool wide)
+{
+    tt_comdlg_set_error(0);
+    NTSTATUS st = 0;
+    if (!cf || !tt_probe_read_range(cf, sizeof(CHOOSEFONT_), &st) || !tt_probe_write_range(cf, sizeof(CHOOSEFONT_), &st)) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return FALSE;
+    }
+    if (cf->lStructSize != sizeof(CHOOSEFONT_)) {
+        tt_comdlg_set_error(CDERR_STRUCTSIZE_);
+        return FALSE;
+    }
+    if (!cf->lpLogFont || !tt_probe_write_range(cf->lpLogFont, wide ? sizeof(LOGFONTW_) : sizeof(LOGFONTA_), &st)) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return FALSE;
+    }
+    if ((cf->Flags & CF_ENABLEHOOK_) && !cf->lpfnHook) {
+        tt_comdlg_set_error(CDERR_NOHOOK_);
+        return FALSE;
+    }
+    if ((cf->Flags & CF_LIMITSIZE_) && cf->nSizeMax < cf->nSizeMin) {
+        tt_comdlg_set_error(CFERR_MAXLESSTHANMIN_);
+        return FALSE;
+    }
+    if (!(cf->Flags & (CF_SCREENFONTS_ | CF_PRINTERFONTS_))) {
+        tt_comdlg_set_error(CFERR_NOFONTS_);
+        return FALSE;
+    }
+
+    cf_state s;
+    s.cf = cf;
+    s.wide = wide;
+    s.lf.lfHeight = -13;
+    s.lf.lfWeight = 400;
+    s.point_size = 100;
+    write_buf_str(s.lf.lfFaceName, 32, (const WCHAR *)u"Arial", true);
+    if (cf->Flags & CF_INITTOLOGFONTSTRUCT_) {
+        if (wide) {
+            memcpy(&s.lf, cf->lpLogFont, sizeof(LOGFONTW_));
+        } else {
+            LOGFONTA_ la = {};
+            memcpy(&la, cf->lpLogFont, sizeof la);
+            memcpy(&s.lf, &la, offsetof(LOGFONTA_, lfFaceName));
+            write_buf_str(s.lf.lfFaceName, 32, read_buf_str(la.lfFaceName, 32, false), true);
+        }
+        if (s.lf.lfHeight) {
+            LONG h = s.lf.lfHeight < 0 ? -s.lf.lfHeight : s.lf.lfHeight;
+            s.point_size = (INT)((h * 72 * 10 + 48) / 96);
+        }
+    }
+
+    dlg_tpl t(u"Font", 240, 108);
+    t.item(0, 8, 6, 100, 8, 0xFFFF, C_STATIC, u"&Font:");
+    t.item(DROPLIST_ | TAB_, 8, 16, 110, 96, cmb1, C_COMBO, u"");
+    t.item(0, 124, 6, 60, 8, 0xFFFF, C_STATIC, u"Font st&yle:");
+    t.item(DROPLIST_ | TAB_, 124, 16, 64, 80, cmb2, C_COMBO, u"");
+    t.item(0, 194, 6, 38, 8, 0xFFFF, C_STATIC, u"&Size:");
+    t.item(DROPLIST_ | TAB_, 194, 16, 38, 80, cmb3, C_COMBO, u"");
+    t.item(CHECK_ | TAB_, 8, 42, 80, 10, chx1, C_BUTTON, u"Stri&keout");
+    t.item(CHECK_ | TAB_, 8, 56, 80, 10, chx2, C_BUTTON, u"&Underline");
+    t.item(DEFPUSH_ | TAB_, 124, 86, 50, 14, IDOK_, C_BUTTON, u"OK");
+    t.item(TAB_, 182, 86, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+
+    UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+    if (!DialogBoxIndirectParamW_) { tt_comdlg_set_error(CDERR_DIALOGFAILURE_); return FALSE; }
+    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.t.data(), cf->hwndOwner, (void *)cf_dlg_proc, (LPARAM)&s);
+    if (r != IDOK_) return FALSE;
+
+    if (wide) {
+        memcpy(cf->lpLogFont, &s.lf, sizeof(LOGFONTW_));
+    } else {
+        LOGFONTA_ la = {};
+        memcpy(&la, &s.lf, offsetof(LOGFONTA_, lfFaceName));
+        write_buf_str(la.lfFaceName, 32, read_buf_str(s.lf.lfFaceName, 32, true), false);
+        memcpy(cf->lpLogFont, &la, sizeof la);
+    }
+    cf->iPointSize = s.point_size;
+    cf->nFontType = 0x2000 /* SCREEN_FONTTYPE */ | (s.lf.lfWeight >= 600 ? 0x0100 /* BOLD_FONTTYPE */ : 0x0400 /* REGULAR_FONTTYPE */) | (s.lf.lfItalic ? 0x0200 /* ITALIC_FONTTYPE */ : 0);
+    return TRUE;
+}
+
+} /* anonymous namespace */
+
+static WINAPI HWND tt_FindTextW(void *fr) { return find_replace_common((FINDREPLACE_ *)fr, false, true); }
+static WINAPI HWND tt_FindTextA(void *fr) { return find_replace_common((FINDREPLACE_ *)fr, false, false); }
+static WINAPI HWND tt_ReplaceTextW(void *fr) { return find_replace_common((FINDREPLACE_ *)fr, true, true); }
+static WINAPI HWND tt_ReplaceTextA(void *fr) { return find_replace_common((FINDREPLACE_ *)fr, true, false); }
+static WINAPI BOOL tt_ChooseColorW(void *cc) { return choose_color_common((CHOOSECOLOR_ *)cc); }
+static WINAPI BOOL tt_ChooseColorA(void *cc) { return choose_color_common((CHOOSECOLOR_ *)cc); }
+static WINAPI BOOL tt_ChooseFontW(void *cf) { return choose_font_common((CHOOSEFONT_ *)cf, true); }
+static WINAPI BOOL tt_ChooseFontA(void *cf) { return choose_font_common((CHOOSEFONT_ *)cf, false); }
+
+TT_EXPORTS("comdlg32", comdlg32_extra,
+    TT_X(FindTextA), TT_X(FindTextW),
+    TT_X(ReplaceTextA), TT_X(ReplaceTextW),
+    TT_X(ChooseColorA), TT_X(ChooseColorW),
+    TT_X(ChooseFontA), TT_X(ChooseFontW))

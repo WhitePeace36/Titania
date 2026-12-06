@@ -86,7 +86,7 @@ const char *const image_dlls[] = {
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase", "dssenh",
     "msvcrt", "user32", "gdi32", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
-    "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
+    "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "t2embed", "fontsub", "fntcache", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
     "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "imagehlp", "wer", "faultrep", "msi", "mspatcha", "mstask", "sxs", "wimgapi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "d3drm", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
     "dmusic32", "midimap", "msacm32.drv", "imaadp32.acm", "msadp32.acm", "msg711.acm", "msgsm32.acm", "l3codeca.acm",

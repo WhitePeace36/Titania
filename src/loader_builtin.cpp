@@ -57,7 +57,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "user32", "user32" }, { "gdi32", "user32" }, { "win32u", "win32u" }, { "imm32", "user32" }, { "msctf", "msctf" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "wmvcore", "user32" }, { "mf", "user32" }, { "evr", "user32" }, { "mfmediaengine", "user32" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "rtworkq", "user32" },
-    { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "d2d1", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" }, { "windowscodecsext", "windowscodecsext" },
+    { "winspool.drv", "user32" }, { "winspool", "user32" },
+    { "spoolss", "spoolss" }, { "localspl", "localspl" }, { "winprint", "winprint" }, { "localui", "localui" }, { "printui", "printui" },
+    { "prntvpt", "prntvpt" }, { "t2embed", "t2embed" }, { "fontsub", "fontsub" }, { "fntcache", "fntcache" },
+    { "wing32", "wing32" }, { "dciman32", "dciman32" }, { "compstui", "compstui" }, { "magnification", "magnification" }, { "icmui", "icmui" },
+    { "dwrite", "user32" }, { "d2d1", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" }, { "windowscodecsext", "windowscodecsext" },
     { "shdocvw", "shdocvw" },
     { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "user32" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "user32" }, { "updspapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "sfc_os", "user32" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "user32" }, { "dbgeng", "dbgeng" }, { "imagehlp", "user32" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "user32" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" }, { "sxs", "sxs" }, { "wimgapi", "wimgapi" }, { "cabinet", "kernel32" }, { "rstrtmgr", "rstrtmgr" },
     /* RichEdit (src/richedit.cpp): loading one registers its window classes */

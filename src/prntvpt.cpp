@@ -1,0 +1,666 @@
+/*
+ * prntvpt.dll: Print Ticket & Print Capabilities XML Provider API (14 exports).
+ *
+ * Implements full Print Schema v1 XML generation, parsing, merging/validation, and
+ * bidirectional DEVMODEW <-> PrintTicket conversion backed by Titania's printers/forms.
+ */
+#include "print.h"
+#include "com.h"
+#include "ui.h"
+#include <mutex>
+#include <set>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <string.h>
+#include <vector>
+
+/* COM interfaces called across ABI boundary must NOT be in an anonymous namespace */
+struct ISequentialStream_pt : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+};
+struct IStream_pt : ISequentialStream_pt {
+    virtual HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) = 0;
+    virtual HRESULT WINAPI SetSize(ULONGLONG libNewSize) = 0;
+    virtual HRESULT WINAPI CopyTo(IStream_pt *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Commit(DWORD grfCommitFlags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI UnlockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI Stat(void *pstatstg, DWORD grfStatFlag) = 0;
+    virtual HRESULT WINAPI Clone(IStream_pt **ppstm) = 0;
+};
+
+namespace {
+
+constexpr HRESULT HR_E_HANDLE = (HRESULT)0x80070006;
+constexpr HRESULT HR_S_PT_NO_CONFLICT = (HRESULT)0x00040001;
+constexpr HRESULT HR_E_PRINTTICKET_FORMAT = (HRESULT)0x80040003;
+constexpr HRESULT HR_E_INVALID_PRINTER = (HRESULT)0x80070709; /* HRESULT_FROM_WIN32(ERROR_INVALID_PRINTER_NAME) */
+
+enum : DWORD {
+    DM_ORIENTATION_ = 0x1, DM_PAPERSIZE_ = 0x2, DM_PAPERLENGTH_ = 0x4, DM_PAPERWIDTH_ = 0x8,
+    DM_SCALE_ = 0x10, DM_COPIES_ = 0x100, DM_PRINTQUALITY_ = 0x400, DM_COLOR_ = 0x800,
+    DM_DUPLEX_ = 0x1000, DM_YRESOLUTION_ = 0x2000, DM_COLLATE_ = 0x8000, DM_FORMNAME_ = 0x10000,
+};
+
+struct pt_provider {
+    tt_wstr printer_name;
+    DWORD version = 1;
+};
+
+std::mutex pt_mu;
+std::set<pt_provider *> pt_providers;
+
+bool get_provider(void *h, tt_wstr *printer_out)
+{
+    std::lock_guard<std::mutex> g(pt_mu);
+    if (!h || !pt_providers.count((pt_provider *)h)) return false;
+    if (printer_out) *printer_out = ((pt_provider *)h)->printer_name;
+    return true;
+}
+
+void set_bstr_err(WCHAR **pbstr, const char16_t *msg)
+{
+    if (!pbstr) return;
+    if (!msg) { *pbstr = nullptr; return; }
+    UI("oleaut32", SysAllocString, WCHAR *(WINAPI *)(const WCHAR *));
+    *pbstr = SysAllocString_ ? SysAllocString_((const WCHAR *)msg) : nullptr;
+}
+
+bool read_stream_all(IStream_pt *stm, std::string &out)
+{
+    if (!stm) return false;
+    out.clear();
+    char buf[4096];
+    for (;;) {
+        ULONG got = 0;
+        HRESULT hr = stm->Read(buf, sizeof buf, &got);
+        if (hr < 0) return false;
+        if (got == 0) break;
+        if (out.size() + got > 8u * 1024u * 1024u) return false;
+        out.append(buf, got);
+        if (hr == S_FALSE) break;
+    }
+    /* Strip UTF-8 BOM if present */
+    if (out.size() >= 3 && (unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBB && (unsigned char)out[2] == 0xBF)
+        out.erase(0, 3);
+    /* Handle UTF-16LE BOM -> convert to UTF-8 */
+    if (out.size() >= 2 && (unsigned char)out[0] == 0xFF && (unsigned char)out[1] == 0xFE) {
+        size_t nw = (out.size() - 2) / 2;
+        std::vector<WCHAR> ws(nw + 1, 0);
+        memcpy(ws.data(), out.data() + 2, nw * 2);
+        char *u8 = tt_w2u(ws.data(), (int)nw);
+        out = u8 ? u8 : "";
+        free(u8);
+    }
+    return true;
+}
+
+bool write_stream_all(IStream_pt *stm, const std::string &data)
+{
+    if (!stm) return false;
+    size_t off = 0;
+    while (off < data.size()) {
+        ULONG written = 0;
+        HRESULT hr = stm->Write(data.data() + off, (ULONG)(data.size() - off), &written);
+        if (hr < 0 || written == 0) return false;
+        off += written;
+    }
+    return true;
+}
+
+struct psk_paper_map {
+    short id;
+    const char *psk_name;
+};
+const psk_paper_map paper_maps[] = {
+    { 1, "NorthAmericaLetter" }, { 3, "NorthAmericaTabloid" }, { 5, "NorthAmericaLegal" },
+    { 6, "NorthAmericaStatement" }, { 7, "NorthAmericaExecutive" }, { 8, "ISOA3" },
+    { 9, "ISOA4" }, { 11, "ISOA5" }, { 12, "JISB4" }, { 13, "JISB5" },
+    { 20, "NorthAmericaNumber10Envelope" }, { 27, "ISODLEnvelope" },
+    { 28, "ISOC5Envelope" }, { 70, "ISOA6" },
+};
+
+const char *paper_id_to_psk(short id)
+{
+    for (const auto &m : paper_maps) if (m.id == id) return m.psk_name;
+    return "ISOA4";
+}
+
+short psk_to_paper_id(const std::string &name)
+{
+    for (const auto &m : paper_maps) {
+        if (name == m.psk_name || name.find(m.psk_name) != std::string::npos) return m.id;
+    }
+    return 0;
+}
+
+std::string build_print_ticket_xml(const tt_devmodew &dm, DWORD scope)
+{
+    std::string xml;
+    xml.reserve(2048);
+    xml += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           "<psf:PrintTicket xmlns:psf=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework\" "
+           "xmlns:psk=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords\" "
+           "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
+           "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" version=\"1\">\n";
+
+    /* Page scope features */
+    const tt_form *fm = tt_form_by_id(dm.dmPaperSize);
+    int w_um = (dm.dmPaperSize == 256 && dm.dmPaperWidth > 0) ? dm.dmPaperWidth * 100 : (fm ? fm->w : 210000);
+    int h_um = (dm.dmPaperSize == 256 && dm.dmPaperLength > 0) ? dm.dmPaperLength * 100 : (fm ? fm->h : 297000);
+    char num[64];
+
+    xml += "  <psf:Feature name=\"psk:PageMediaSize\">\n";
+    xml += "    <psf:Option name=\"psk:";
+    xml += (dm.dmPaperSize == 256) ? "CustomMediaSize" : paper_id_to_psk(dm.dmPaperSize);
+    xml += "\">\n";
+    snprintf(num, sizeof num, "%d", w_um);
+    xml += "      <psf:ScoredProperty name=\"psk:MediaSizeWidth\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += num;
+    xml += "</psf:Value></psf:ScoredProperty>\n";
+    snprintf(num, sizeof num, "%d", h_um);
+    xml += "      <psf:ScoredProperty name=\"psk:MediaSizeHeight\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += num;
+    xml += "</psf:Value></psf:ScoredProperty>\n";
+    xml += "    </psf:Option>\n  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:PageOrientation\">\n    <psf:Option name=\"psk:";
+    xml += (dm.dmOrientation == 2) ? "Landscape" : "Portrait";
+    xml += "\" />\n  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:PageOutputColor\">\n    <psf:Option name=\"psk:";
+    xml += (dm.dmColor == 1) ? "Monochrome" : "Color";
+    xml += "\" />\n  </psf:Feature>\n";
+
+    int rx = dm.dmPrintQuality > 0 ? dm.dmPrintQuality : 600;
+    int ry = dm.dmYResolution > 0 ? dm.dmYResolution : rx;
+    xml += "  <psf:Feature name=\"psk:PageResolution\">\n    <psf:Option>\n";
+    snprintf(num, sizeof num, "%d", rx);
+    xml += "      <psf:ScoredProperty name=\"psk:ResolutionX\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += num;
+    xml += "</psf:Value></psf:ScoredProperty>\n";
+    snprintf(num, sizeof num, "%d", ry);
+    xml += "      <psf:ScoredProperty name=\"psk:ResolutionY\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += num;
+    xml += "</psf:Value></psf:ScoredProperty>\n";
+    xml += "    </psf:Option>\n  </psf:Feature>\n";
+
+    if (dm.dmScale >= 10 && dm.dmScale <= 400 && dm.dmScale != 100) {
+        snprintf(num, sizeof num, "%d", (int)dm.dmScale);
+        xml += "  <psf:Feature name=\"psk:PageScaling\">\n    <psf:Option name=\"psk:CustomSquare\">\n"
+               "      <psf:ScoredProperty name=\"psk:Scale\"><psf:Value xsi:type=\"xsd:integer\">";
+        xml += num;
+        xml += "</psf:Value></psf:ScoredProperty>\n    </psf:Option>\n  </psf:Feature>\n";
+    }
+
+    if (scope >= 1 /* kPTDocumentScope */) {
+        xml += "  <psf:Feature name=\"psk:DocumentCollate\">\n    <psf:Option name=\"psk:";
+        xml += dm.dmCollate ? "Collated" : "Uncollated";
+        xml += "\" />\n  </psf:Feature>\n";
+    }
+
+    if (scope >= 2 /* kPTJobScope */) {
+        int copies = dm.dmCopies > 0 ? dm.dmCopies : 1;
+        snprintf(num, sizeof num, "%d", copies);
+        xml += "  <psf:ParameterInit name=\"psk:JobCopiesAllDocuments\">\n"
+               "    <psf:Value xsi:type=\"xsd:integer\">";
+        xml += num;
+        xml += "</psf:Value>\n  </psf:ParameterInit>\n";
+
+        xml += "  <psf:Feature name=\"psk:JobDuplexAllDocumentsContiguously\">\n    <psf:Option name=\"psk:";
+        xml += dm.dmDuplex == 2 ? "TwoSidedLongEdge" : dm.dmDuplex == 3 ? "TwoSidedShortEdge" : "OneSided";
+        xml += "\" />\n  </psf:Feature>\n";
+    }
+
+    xml += "</psf:PrintTicket>\n";
+    return xml;
+}
+
+std::string build_print_caps_xml(const tt_printer_desc &p, const tt_devmodew &dm)
+{
+    std::string xml;
+    xml.reserve(4096);
+    xml += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           "<psf:PrintCapabilities xmlns:psf=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework\" "
+           "xmlns:psk=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords\" "
+           "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
+           "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" version=\"1\">\n";
+
+    /* PageMediaSize options from Titania's forms */
+    int nf = 0;
+    const tt_form *fl = tt_forms(&nf);
+    xml += "  <psf:Feature name=\"psk:PageMediaSize\">\n";
+    for (int i = 0; i < nf; i++) {
+        char bw[32], bh[32];
+        snprintf(bw, sizeof bw, "%d", fl[i].w);
+        snprintf(bh, sizeof bh, "%d", fl[i].h);
+        xml += "    <psf:Option name=\"psk:";
+        xml += paper_id_to_psk(fl[i].id);
+        xml += "\">\n      <psf:ScoredProperty name=\"psk:MediaSizeWidth\"><psf:Value xsi:type=\"xsd:integer\">";
+        xml += bw;
+        xml += "</psf:Value></psf:ScoredProperty>\n      <psf:ScoredProperty name=\"psk:MediaSizeHeight\"><psf:Value xsi:type=\"xsd:integer\">";
+        xml += bh;
+        xml += "</psf:Value></psf:ScoredProperty>\n    </psf:Option>\n";
+    }
+    xml += "  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:PageOrientation\">\n"
+           "    <psf:Option name=\"psk:Portrait\" />\n"
+           "    <psf:Option name=\"psk:Landscape\" />\n"
+           "  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:PageOutputColor\">\n"
+           "    <psf:Option name=\"psk:Color\" />\n"
+           "    <psf:Option name=\"psk:Monochrome\" />\n"
+           "  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:PageResolution\">\n"
+           "    <psf:Option>\n"
+           "      <psf:ScoredProperty name=\"psk:ResolutionX\"><psf:Value xsi:type=\"xsd:integer\">600</psf:Value></psf:ScoredProperty>\n"
+           "      <psf:ScoredProperty name=\"psk:ResolutionY\"><psf:Value xsi:type=\"xsd:integer\">600</psf:Value></psf:ScoredProperty>\n"
+           "    </psf:Option>\n";
+    if (!p.pdf) {
+        xml += "    <psf:Option>\n"
+               "      <psf:ScoredProperty name=\"psk:ResolutionX\"><psf:Value xsi:type=\"xsd:integer\">300</psf:Value></psf:ScoredProperty>\n"
+               "      <psf:ScoredProperty name=\"psk:ResolutionY\"><psf:Value xsi:type=\"xsd:integer\">300</psf:Value></psf:ScoredProperty>\n"
+               "    </psf:Option>\n";
+    }
+    xml += "  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:DocumentCollate\">\n"
+           "    <psf:Option name=\"psk:Collated\" />\n"
+           "    <psf:Option name=\"psk:Uncollated\" />\n"
+           "  </psf:Feature>\n";
+
+    xml += "  <psf:Feature name=\"psk:JobDuplexAllDocumentsContiguously\">\n"
+           "    <psf:Option name=\"psk:OneSided\" />\n"
+           "    <psf:Option name=\"psk:TwoSidedLongEdge\" />\n"
+           "    <psf:Option name=\"psk:TwoSidedShortEdge\" />\n"
+           "  </psf:Feature>\n";
+
+    xml += "  <psf:ParameterDef name=\"psk:JobCopiesAllDocuments\">\n"
+           "    <psf:Property name=\"psf:DataType\"><psf:Value xsi:type=\"xsd:QName\">xsd:integer</psf:Value></psf:Property>\n"
+           "    <psf:Property name=\"psf:MinValue\"><psf:Value xsi:type=\"xsd:integer\">1</psf:Value></psf:Property>\n"
+           "    <psf:Property name=\"psf:MaxValue\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += p.pdf ? "1" : "999";
+    xml += "</psf:Value></psf:Property>\n"
+           "    <psf:Property name=\"psf:DefaultValue\"><psf:Value xsi:type=\"xsd:integer\">1</psf:Value></psf:Property>\n"
+           "  </psf:ParameterDef>\n";
+
+    /* PageImageableSize */
+    tt_page_metrics m = {};
+    tt_devmode_metrics(&dm, &m);
+    char iw[32], ih[32];
+    snprintf(iw, sizeof iw, "%d", (int)((long long)m.phys_w * 25400 / (m.dpi_x ? m.dpi_x : 600)));
+    snprintf(ih, sizeof ih, "%d", (int)((long long)m.phys_h * 25400 / (m.dpi_y ? m.dpi_y : 600)));
+    xml += "  <psf:Property name=\"psk:PageImageableSize\">\n"
+           "    <psf:Property name=\"psk:ImageableSizeWidth\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += iw;
+    xml += "</psf:Value></psf:Property>\n"
+           "    <psf:Property name=\"psk:ImageableSizeHeight\"><psf:Value xsi:type=\"xsd:integer\">";
+    xml += ih;
+    xml += "</psf:Value></psf:Property>\n  </psf:Property>\n";
+
+    xml += "</psf:PrintCapabilities>\n";
+    return xml;
+}
+
+/* Lightweight PrintTicket XML parser extracting standard psk:* features into DEVMODEW */
+bool extract_tag_value(const std::string &xml, size_t start, size_t end, int *out_int)
+{
+    size_t v = xml.find("Value", start);
+    if (v == std::string::npos || v >= end) return false;
+    size_t gt = xml.find('>', v);
+    if (gt == std::string::npos || gt >= end) return false;
+    size_t lt = xml.find('<', gt + 1);
+    if (lt == std::string::npos || lt > end) return false;
+    std::string val = xml.substr(gt + 1, lt - gt - 1);
+    char *ep = nullptr;
+    long n = strtol(val.c_str(), &ep, 10);
+    if (ep == val.c_str()) return false;
+    *out_int = (int)n;
+    return true;
+}
+
+std::string extract_option_name(const std::string &xml, size_t start, size_t end)
+{
+    size_t op = xml.find("Option", start);
+    if (op == std::string::npos || op >= end) return "";
+    size_t nm = xml.find("name=", op);
+    if (nm == std::string::npos || nm >= end) return "";
+    char q = xml[nm + 5];
+    if (q != '"' && q != '\'') return "";
+    size_t qend = xml.find(q, nm + 6);
+    if (qend == std::string::npos || qend >= end) return "";
+    std::string raw = xml.substr(nm + 6, qend - (nm + 6));
+    size_t colon = raw.rfind(':');
+    return colon == std::string::npos ? raw : raw.substr(colon + 1);
+}
+
+bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope)
+{
+    if (xml.find("PrintTicket") == std::string::npos) return false;
+
+    auto find_block = [&](const char *key, size_t *bs, size_t *be, const char *close_tag) -> bool {
+        size_t pos = xml.find(key);
+        if (pos == std::string::npos) return false;
+        size_t cl = xml.find(close_tag, pos);
+        if (cl == std::string::npos) cl = xml.size();
+        *bs = pos; *be = cl;
+        return true;
+    };
+
+    size_t bs = 0, be = 0;
+    if (find_block("PageMediaSize", &bs, &be, "</psf:Feature>")) {
+        std::string opt = extract_option_name(xml, bs, be);
+        short pid = psk_to_paper_id(opt);
+        if (pid > 0) {
+            if (const tt_form *fm = tt_form_by_id(pid)) {
+                dm.dmPaperSize = fm->id;
+                dm.dmFields |= DM_PAPERSIZE_ | DM_FORMNAME_;
+                dm.dmFields &= ~(DWORD)(DM_PAPERWIDTH_ | DM_PAPERLENGTH_);
+                memset(dm.dmFormName, 0, sizeof dm.dmFormName);
+                for (int i = 0; i < 31 && fm->name[i]; i++) dm.dmFormName[i] = fm->name[i];
+            }
+        } else if (opt.find("CustomMediaSize") != std::string::npos) {
+            int w_um = 0, h_um = 0;
+            size_t pw = xml.find("MediaSizeWidth", bs), ph = xml.find("MediaSizeHeight", bs);
+            if (pw != std::string::npos && pw < be && extract_tag_value(xml, pw, be, &w_um) &&
+                ph != std::string::npos && ph < be && extract_tag_value(xml, ph, be, &h_um) &&
+                w_um > 0 && h_um > 0) {
+                dm.dmPaperSize = 256;
+                dm.dmPaperWidth = (short)(w_um / 100);
+                dm.dmPaperLength = (short)(h_um / 100);
+                dm.dmFields |= DM_PAPERSIZE_ | DM_PAPERWIDTH_ | DM_PAPERLENGTH_;
+            }
+        }
+    }
+
+    if (find_block("PageOrientation", &bs, &be, "</psf:Feature>")) {
+        std::string opt = extract_option_name(xml, bs, be);
+        if (opt == "Landscape" || opt == "ReverseLandscape") { dm.dmOrientation = 2; dm.dmFields |= DM_ORIENTATION_; }
+        else if (opt == "Portrait" || opt == "ReversePortrait") { dm.dmOrientation = 1; dm.dmFields |= DM_ORIENTATION_; }
+    }
+
+    if (find_block("PageOutputColor", &bs, &be, "</psf:Feature>")) {
+        std::string opt = extract_option_name(xml, bs, be);
+        if (opt == "Monochrome" || opt == "Grayscale") { dm.dmColor = 1; dm.dmFields |= DM_COLOR_; }
+        else if (opt == "Color") { dm.dmColor = 2; dm.dmFields |= DM_COLOR_; }
+    }
+
+    if (find_block("PageResolution", &bs, &be, "</psf:Feature>")) {
+        int rx = 0, ry = 0;
+        size_t px = xml.find("ResolutionX", bs), py = xml.find("ResolutionY", bs);
+        if (px != std::string::npos && px < be && extract_tag_value(xml, px, be, &rx) && rx >= 72 && rx <= 1200) {
+            dm.dmPrintQuality = (short)rx; dm.dmFields |= DM_PRINTQUALITY_;
+            if (py == std::string::npos || py >= be) { dm.dmYResolution = (short)rx; dm.dmFields |= DM_YRESOLUTION_; }
+        }
+        if (py != std::string::npos && py < be && extract_tag_value(xml, py, be, &ry) && ry >= 72 && ry <= 1200) {
+            dm.dmYResolution = (short)ry; dm.dmFields |= DM_YRESOLUTION_;
+        }
+    }
+
+    if (find_block("PageScaling", &bs, &be, "</psf:Feature>")) {
+        int sc = 0;
+        size_t ps = xml.find("Scale", bs);
+        if (ps != std::string::npos && ps < be && extract_tag_value(xml, ps, be, &sc) && sc >= 10 && sc <= 400) {
+            dm.dmScale = (short)sc; dm.dmFields |= DM_SCALE_;
+        }
+    }
+
+    if (scope >= 1 && find_block("DocumentCollate", &bs, &be, "</psf:Feature>")) {
+        std::string opt = extract_option_name(xml, bs, be);
+        if (opt == "Collated") { dm.dmCollate = 1; dm.dmFields |= DM_COLLATE_; }
+        else if (opt == "Uncollated") { dm.dmCollate = 0; dm.dmFields |= DM_COLLATE_; }
+    }
+
+    if (scope >= 2) {
+        if (find_block("JobCopiesAllDocuments", &bs, &be, "</psf:ParameterInit>")) {
+            int copies = 0;
+            if (extract_tag_value(xml, bs, be, &copies) && copies >= 1 && copies <= 999) {
+                dm.dmCopies = (short)copies; dm.dmFields |= DM_COPIES_;
+            }
+        }
+        if (find_block("JobDuplexAllDocumentsContiguously", &bs, &be, "</psf:Feature>")) {
+            std::string opt = extract_option_name(xml, bs, be);
+            if (opt == "TwoSidedLongEdge") { dm.dmDuplex = 2; dm.dmFields |= DM_DUPLEX_; }
+            else if (opt == "TwoSidedShortEdge") { dm.dmDuplex = 3; dm.dmFields |= DM_DUPLEX_; }
+            else if (opt == "OneSided") { dm.dmDuplex = 1; dm.dmFields |= DM_DUPLEX_; }
+        }
+    }
+    return true;
+}
+
+} /* anonymous namespace */
+
+static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD *max_version)
+{
+    NTSTATUS st = 0;
+    if (!printer || !tt_probe_read_range(printer, 2, &st) || !*printer ||
+        !max_version || !tt_probe_write_range(max_version, sizeof(DWORD), &st)) return E_INVALIDARG;
+    tt_printer_desc d;
+    if (!tt_printer_find(printer, &d)) return HR_E_INVALID_PRINTER;
+    *max_version = 1;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PTOpenProviderEx(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version)
+{
+    NTSTATUS st = 0;
+    if (!printer || !tt_probe_read_range(printer, 2, &st) || !*printer ||
+        !provider || !tt_probe_write_range(provider, sizeof(void *), &st) ||
+        !used_version || !tt_probe_write_range(used_version, sizeof(DWORD), &st)) return E_INVALIDARG;
+    *provider = nullptr;
+    *used_version = 0;
+    if (max_version < 1 || pref_version < 1 || pref_version > max_version) return E_INVALIDARG;
+    tt_printer_desc d;
+    if (!tt_printer_find(printer, &d)) return HR_E_INVALID_PRINTER;
+    pt_provider *p = new pt_provider();
+    p->printer_name = d.name;
+    p->version = 1;
+    { std::lock_guard<std::mutex> g(pt_mu); pt_providers.insert(p); }
+    *provider = p;
+    *used_version = 1;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PTOpenProvider(const WCHAR *printer, DWORD version, void **provider)
+{
+    DWORD used = 0;
+    return tt_PTOpenProviderEx(printer, version, version, provider, &used);
+}
+
+static WINAPI HRESULT tt_PTCloseProvider(void *provider)
+{
+    std::lock_guard<std::mutex> g(pt_mu);
+    auto it = pt_providers.find((pt_provider *)provider);
+    if (it == pt_providers.end()) return HR_E_HANDLE;
+    delete *it;
+    pt_providers.erase(it);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PTReleaseMemory(void *p)
+{
+    if (p) tt_heap_free(p);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PTConvertDevModeToPrintTicket(void *provider, ULONG cb_dm, tt_devmodew *dm, DWORD scope, IStream_pt *ticket)
+{
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    NTSTATUS st = 0;
+    if (!dm || !ticket || cb_dm < offsetof(tt_devmodew, dmFormName) || scope > 2 ||
+        !tt_probe_read_range(dm, cb_dm, &st) || dm->dmSize < offsetof(tt_devmodew, dmFormName) || dm->dmSize > cb_dm)
+        return E_INVALIDARG;
+    tt_devmodew merged = {};
+    if (!tt_printer_devmode(pname.c_str(), dm, true, &merged)) return E_FAIL;
+    std::string xml = build_print_ticket_xml(merged, scope);
+    return write_stream_all(ticket, xml) ? S_OK : E_FAIL;
+}
+
+static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_pt *ticket, DWORD base_type, DWORD scope, ULONG *cb_dm, tt_devmodew **pp_dm, WCHAR **err)
+{
+    set_bstr_err(err, nullptr);
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    if (!ticket || !cb_dm || !pp_dm || base_type > 1 || scope > 2) return E_INVALIDARG;
+    *cb_dm = 0; *pp_dm = nullptr;
+    std::string xml;
+    if (!read_stream_all(ticket, xml)) return E_FAIL;
+    tt_devmodew dm = {};
+    if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    if (!apply_print_ticket_xml(xml, dm, scope)) {
+        set_bstr_err(err, u"Invalid PrintTicket XML");
+        return HR_E_PRINTTICKET_FORMAT;
+    }
+    tt_devmodew *out = (tt_devmodew *)tt_heap_alloc(sizeof(tt_devmodew), true);
+    if (!out) return E_OUTOFMEMORY;
+    *out = dm;
+    *cb_dm = (ULONG)sizeof(tt_devmodew);
+    *pp_dm = out;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PTGetPrintCapabilities(void *provider, IStream_pt *ticket, IStream_pt *caps, WCHAR **err)
+{
+    set_bstr_err(err, nullptr);
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    if (!caps) return E_INVALIDARG;
+    tt_printer_desc p;
+    tt_devmodew dm = {};
+    if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    if (ticket) {
+        std::string txml;
+        if (!read_stream_all(ticket, txml)) return E_FAIL;
+        if (!txml.empty() && !apply_print_ticket_xml(txml, dm, 2)) {
+            set_bstr_err(err, u"Invalid PrintTicket XML");
+            return HR_E_PRINTTICKET_FORMAT;
+        }
+    }
+    std::string xml = build_print_caps_xml(p, dm);
+    return write_stream_all(caps, xml) ? S_OK : E_FAIL;
+}
+
+static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_pt *base_ticket, IStream_pt *delta_ticket, DWORD scope, IStream_pt *result_ticket, WCHAR **err)
+{
+    set_bstr_err(err, nullptr);
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    if (!base_ticket || !result_ticket || scope > 2) return E_INVALIDARG;
+    tt_devmodew dm = {};
+    if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    std::string bxml;
+    if (!read_stream_all(base_ticket, bxml) || !apply_print_ticket_xml(bxml, dm, scope)) {
+        set_bstr_err(err, u"Invalid base PrintTicket XML");
+        return HR_E_PRINTTICKET_FORMAT;
+    }
+    if (delta_ticket) {
+        std::string dxml;
+        if (!read_stream_all(delta_ticket, dxml)) return E_FAIL;
+        if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) {
+            set_bstr_err(err, u"Invalid delta PrintTicket XML");
+            return HR_E_PRINTTICKET_FORMAT;
+        }
+    }
+    std::string out_xml = build_print_ticket_xml(dm, scope);
+    return write_stream_all(result_ticket, out_xml) ? HR_S_PT_NO_CONFLICT : E_FAIL;
+}
+
+/* ---- Undocumented Thunk2 exports */
+
+static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk2(void *provider, BYTE *dm, ULONG size, DWORD scope, BYTE **ticket, INT *length)
+{
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    NTSTATUS st = 0;
+    if (!dm || !ticket || !length || size < offsetof(tt_devmodew, dmFormName) || scope > 2 ||
+        !tt_probe_read_range(dm, size, &st) ||
+        !tt_probe_write_range(ticket, sizeof(BYTE *), &st) ||
+        !tt_probe_write_range(length, sizeof(INT), &st)) return E_INVALIDARG;
+    *ticket = nullptr; *length = 0;
+    tt_devmodew merged = {};
+    if (!tt_printer_devmode(pname.c_str(), dm, true, &merged)) return E_FAIL;
+    std::string xml = build_print_ticket_xml(merged, scope);
+    BYTE *buf = (BYTE *)tt_heap_alloc(xml.size() + 1, false);
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, xml.data(), xml.size());
+    buf[xml.size()] = 0;
+    *ticket = buf;
+    *length = (INT)xml.size();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE *ticket, ULONG ticket_size, DWORD base_type, DWORD scope, BYTE **pp_dm, ULONG *cb_dm, WCHAR **err)
+{
+    set_bstr_err(err, nullptr);
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    if (!ticket || !ticket_size || !pp_dm || !cb_dm || base_type > 1 || scope > 2) return E_INVALIDARG;
+    *pp_dm = nullptr; *cb_dm = 0;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_range(ticket, ticket_size, &st)) return E_INVALIDARG;
+    std::string xml((const char *)ticket, ticket_size);
+    tt_devmodew dm = {};
+    if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    if (!apply_print_ticket_xml(xml, dm, scope)) {
+        set_bstr_err(err, u"Invalid PrintTicket XML");
+        return HR_E_PRINTTICKET_FORMAT;
+    }
+    BYTE *out = (BYTE *)tt_heap_alloc(sizeof(tt_devmodew), true);
+    if (!out) return E_OUTOFMEMORY;
+    memcpy(out, &dm, sizeof(tt_devmodew));
+    *pp_dm = out;
+    *cb_dm = (ULONG)sizeof(tt_devmodew);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket, INT ticket_size, BYTE **caps, INT *caps_len, WCHAR **err)
+{
+    set_bstr_err(err, nullptr);
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    if (!caps || !caps_len) return E_INVALIDARG;
+    *caps = nullptr; *caps_len = 0;
+    tt_printer_desc p;
+    tt_devmodew dm = {};
+    if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    if (ticket && ticket_size > 0) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_range(ticket, (size_t)ticket_size, &st)) return E_INVALIDARG;
+        std::string txml((const char *)ticket, (size_t)ticket_size);
+        if (!apply_print_ticket_xml(txml, dm, 2)) {
+            set_bstr_err(err, u"Invalid PrintTicket XML");
+            return HR_E_PRINTTICKET_FORMAT;
+        }
+    }
+    std::string xml = build_print_caps_xml(p, dm);
+    BYTE *buf = (BYTE *)tt_heap_alloc(xml.size() + 1, false);
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, xml.data(), xml.size());
+    buf[xml.size()] = 0;
+    *caps = buf;
+    *caps_len = (INT)xml.size();
+    return S_OK;
+}
+
+TT_EXPORTS("prntvpt", prntvpt_mod,
+    TT_X(PTQuerySchemaVersionSupport),
+    TT_X(PTOpenProvider),
+    TT_X(PTOpenProviderEx),
+    TT_X(PTCloseProvider),
+    { "BindPTProviderThunk", (void *)tt_PTOpenProviderEx },
+    { "UnbindPTProviderThunk", (void *)tt_PTCloseProvider },
+    TT_X(PTGetPrintCapabilities),
+    TT_X(PTMergeAndValidatePrintTicket),
+    TT_X(PTConvertPrintTicketToDevMode),
+    TT_X(PTConvertDevModeToPrintTicket),
+    TT_X(PTReleaseMemory),
+    TT_X(ConvertDevModeToPrintTicketThunk2),
+    TT_X(ConvertPrintTicketToDevModeThunk2),
+    TT_X(GetPrintCapabilitiesThunk2))

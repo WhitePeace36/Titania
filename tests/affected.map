@@ -287,3 +287,11 @@ src/atlthunk.cpp        ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/powrprof.cpp        ^(p3_kernel_sat_445|wtsapi|kernelext|export_parity|builtin)\b
 src/p3_kernel_sat.cpp   ^(p3_kernel_sat_445|wtsapi|export_parity|builtin)\b
 tests/p3_kernel_sat_445.c ^p3_kernel_sat_445\b
+src/print_internal.h    ^(p3_ui_print_449|printing|export_parity|builtin)\b
+src/winspool_ext.cpp    ^(p3_ui_print_449|printing|export_parity|builtin)\b
+src/prntvpt.cpp         ^(p3_ui_print_449|printing|export_parity|builtin)\b
+src/t2embed.cpp         ^(p3_ui_print_449|gdifont|export_parity|builtin)\b
+src/wing32.cpp          ^(p3_ui_print_449|gdi|export_parity|builtin)\b
+src/comdlg_extra.cpp    ^(p3_ui_print_449|filedlg|printing|export_parity|builtin)\b
+src/ui_satellites.cpp   ^(p3_ui_print_449|export_parity|builtin)\b
+tests/p3_ui_print_449.c ^p3_ui_print_449\b
