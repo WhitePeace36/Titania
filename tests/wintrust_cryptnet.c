@@ -2197,6 +2197,23 @@ static BOOL b64_encode_raw(const BYTE *in, DWORD in_len, char *out, DWORD out_ca
     return TRUE;
 }
 
+static BOOL sha1_bytes(const void *data, DWORD len, BYTE out[20])
+{
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE h = NULL;
+    BOOL ok = FALSE;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, 0) == 0) {
+        if (BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0) {
+            if (BCryptHashData(h, (PUCHAR)data, len, 0) == 0 &&
+                BCryptFinishHash(h, out, 20, 0) == 0)
+                ok = TRUE;
+            BCryptDestroyHash(h);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    return ok;
+}
+
 static BOOL sha256_bytes(const void *data, DWORD len, BYTE out[32])
 {
     BCRYPT_ALG_HANDLE alg = NULL;
@@ -2601,6 +2618,436 @@ static void test_cryptxml(void)
         HCRYPTXML_T hx = (HCRYPTXML_T)(ULONG_PTR)0xdeadbeef;
         CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == (HRESULT)0x803D0000 && hx == NULL,
               "XXE DOCTYPE/ENTITY XML rejected with WS_E_INVALID_FORMAT");
+    }
+
+    /* 7. Review regressions: H1 (XSW duplicate singletons & unexpected children) */
+    {
+        char xsw[8192];
+        HCRYPTXML_T hx = NULL;
+        CRYPT_XML_BLOB_T bx;
+
+        /* 7a. Duplicate <SignedInfo> */
+        strcpy(xsw, xml_valid);
+        char *si_end = strstr(xsw, "</ds:SignedInfo>");
+        if (si_end) {
+            si_end += strlen("</ds:SignedInfo>");
+            const char *dup = "<ds:SignedInfo/>";
+            memmove(si_end + strlen(dup), si_end, strlen(si_end) + 1);
+            memcpy(si_end, dup, strlen(dup));
+            bx.dwCharset = 1; bx.cbData = (ULONG)strlen(xsw); bx.pbData = (BYTE *)xsw;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == (HRESULT)0x80092110 && hx == NULL,
+                  "H1: duplicate <SignedInfo> rejected with CRYPT_XML_E_UNEXPECTED_XML");
+        }
+        /* 7b. Duplicate <SignatureValue> */
+        strcpy(xsw, xml_valid);
+        char *sv_end = strstr(xsw, "</ds:SignatureValue>");
+        if (sv_end) {
+            sv_end += strlen("</ds:SignatureValue>");
+            const char *dup = "<ds:SignatureValue>AAAA</ds:SignatureValue>";
+            memmove(sv_end + strlen(dup), sv_end, strlen(sv_end) + 1);
+            memcpy(sv_end, dup, strlen(dup));
+            bx.dwCharset = 1; bx.cbData = (ULONG)strlen(xsw); bx.pbData = (BYTE *)xsw;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == (HRESULT)0x80092110 && hx == NULL,
+                  "H1: duplicate <SignatureValue> rejected with CRYPT_XML_E_UNEXPECTED_XML");
+        }
+        /* 7c. Duplicate <Transforms> inside <Reference> */
+        strcpy(xsw, xml_valid);
+        char *tf_end = strstr(xsw, "</ds:Transforms>");
+        if (tf_end) {
+            tf_end += strlen("</ds:Transforms>");
+            const char *dup = "<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/></ds:Transforms>";
+            memmove(tf_end + strlen(dup), tf_end, strlen(tf_end) + 1);
+            memcpy(tf_end, dup, strlen(dup));
+            bx.dwCharset = 1; bx.cbData = (ULONG)strlen(xsw); bx.pbData = (BYTE *)xsw;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == (HRESULT)0x80092110 && hx == NULL,
+                  "H1: duplicate <Transforms> rejected with CRYPT_XML_E_UNEXPECTED_XML");
+        }
+        /* 7d. Unexpected child element inside <Transforms> */
+        strcpy(xsw, xml_valid);
+        tf_end = strstr(xsw, "</ds:Transforms>");
+        if (tf_end) {
+            const char *bogus = "<ds:Bogus/>";
+            memmove(tf_end + strlen(bogus), tf_end, strlen(tf_end) + 1);
+            memcpy(tf_end, bogus, strlen(bogus));
+            bx.dwCharset = 1; bx.cbData = (ULONG)strlen(xsw); bx.pbData = (BYTE *)xsw;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bx, &hx) == (HRESULT)0x80092110 && hx == NULL,
+                  "H1: unexpected child in <Transforms> rejected with CRYPT_XML_E_UNEXPECTED_XML");
+        }
+    }
+
+    /* 8. Review regressions: M1 (Transform pipeline ordering & binary-safe base64) */
+    {
+        /* Helper to build RSA-signed doc with custom transforms/payload */
+        /* 8a. [C14N, enveloped-signature] -> CRYPT_XML_E_TRANSFORM */
+        char si_badord[2048];
+        snprintf(si_badord, sizeof si_badord,
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+            "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod>"
+            "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+            "<ds:Reference URI=\"\">"
+            "<ds:Transforms>"
+            "<ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Transform>"
+            "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"></ds:Transform>"
+            "</ds:Transforms>"
+            "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+            "<ds:DigestValue>%s</ds:DigestValue>"
+            "</ds:Reference></ds:SignedInfo>", env_digest_b64);
+        BYTE h1[32], s1[512]; ULONG sl1 = 0; char sb1[1024];
+        sha256_bytes(si_badord, (DWORD)strlen(si_badord), h1);
+        BCryptSignHash(rsa_key, &pad, h1, 32, s1, sizeof s1, &sl1, BCRYPT_PAD_PKCS1);
+        b64_encode_raw(s1, sl1, sb1, sizeof sb1);
+        char xml_badord[4096];
+        snprintf(xml_badord, sizeof xml_badord,
+            "<Root><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+            "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Root>", si_badord, sb1);
+        CRYPT_XML_BLOB_T b1 = { 1, (ULONG)strlen(xml_badord), (BYTE *)xml_badord };
+        HCRYPTXML_T hd1 = NULL;
+        CHECK(pOpen(NULL, 0, NULL, 0, &b1, &hd1) == S_OK && hd1 != NULL, "M1: open [C14N, enveloped-signature]");
+        if (hd1) {
+            const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hd1, &dc);
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == (HRESULT)0x80092105 /* CRYPT_XML_E_TRANSFORM */,
+                  "M1: [C14N, enveloped-signature] rejected with CRYPT_XML_E_TRANSFORM");
+            pClose(hd1);
+        }
+
+        /* 8b. [enveloped-signature, base64] excludes <Signature> text nodes */
+        const char *raw_txt = "Hello398EnvelopedBase64";
+        char b64_txt[128], dig_b64[128];
+        BYTE dig_raw[32];
+        b64_encode_raw((const BYTE *)raw_txt, (DWORD)strlen(raw_txt), b64_txt, sizeof b64_txt);
+        sha256_bytes(raw_txt, (DWORD)strlen(raw_txt), dig_raw);
+        b64_encode_raw(dig_raw, 32, dig_b64, sizeof dig_b64);
+        char si_eb[2048];
+        snprintf(si_eb, sizeof si_eb,
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+            "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod>"
+            "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+            "<ds:Reference URI=\"\">"
+            "<ds:Transforms>"
+            "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"></ds:Transform>"
+            "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#base64\"></ds:Transform>"
+            "</ds:Transforms>"
+            "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+            "<ds:DigestValue>%s</ds:DigestValue>"
+            "</ds:Reference></ds:SignedInfo>", dig_b64);
+        sha256_bytes(si_eb, (DWORD)strlen(si_eb), h1);
+        sl1 = 0;
+        BCryptSignHash(rsa_key, &pad, h1, 32, s1, sizeof s1, &sl1, BCRYPT_PAD_PKCS1);
+        b64_encode_raw(s1, sl1, sb1, sizeof sb1);
+        char xml_eb[4096];
+        snprintf(xml_eb, sizeof xml_eb,
+            "<Root>%s<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+            "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Root>", b64_txt, si_eb, sb1);
+        CRYPT_XML_BLOB_T beb = { 1, (ULONG)strlen(xml_eb), (BYTE *)xml_eb };
+        HCRYPTXML_T heb = NULL;
+        CHECK(pOpen(NULL, 0, NULL, 0, &beb, &heb) == S_OK && heb != NULL, "M1: open [enveloped-signature, base64]");
+        if (heb) {
+            const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(heb, &dc);
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == S_OK,
+                  "M1: [enveloped-signature, base64] skips <Signature> text and PASSES");
+            pClose(heb);
+        }
+
+        /* 8c. [base64, base64] where first decode yields embedded NUL ("AAAA\0junk") must FAIL */
+        const BYTE nul_inner[9] = { 'A', 'A', 'A', 'A', 0, '!', '!', '!', '!' };
+        char outer_b64[64];
+        b64_encode_raw(nul_inner, sizeof nul_inner, outer_b64, sizeof outer_b64);
+        char si_bb[2048];
+        snprintf(si_bb, sizeof si_bb,
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+            "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod>"
+            "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+            "<ds:Reference URI=\"#b64n\">"
+            "<ds:Transforms>"
+            "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#base64\"></ds:Transform>"
+            "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#base64\"></ds:Transform>"
+            "</ds:Transforms>"
+            "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+            "<ds:DigestValue>%s</ds:DigestValue>"
+            "</ds:Reference></ds:SignedInfo>", dig_b64);
+        sha256_bytes(si_bb, (DWORD)strlen(si_bb), h1);
+        sl1 = 0;
+        BCryptSignHash(rsa_key, &pad, h1, 32, s1, sizeof s1, &sl1, BCRYPT_PAD_PKCS1);
+        b64_encode_raw(s1, sl1, sb1, sizeof sb1);
+        char xml_bb[4096];
+        snprintf(xml_bb, sizeof xml_bb,
+            "<Root><B Id=\"b64n\">%s</B><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+            "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Root>", outer_b64, si_bb, sb1);
+        CRYPT_XML_BLOB_T bbb = { 1, (ULONG)strlen(xml_bb), (BYTE *)xml_bb };
+        HCRYPTXML_T hbb = NULL;
+        CHECK(pOpen(NULL, 0, NULL, 0, &bbb, &hbb) == S_OK && hbb != NULL, "M1: open [base64, base64] NUL test");
+        if (hbb) {
+            const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hbb, &dc);
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == (HRESULT)0x80092109 /* CRYPT_XML_E_INVALID_DIGEST */,
+                  "M1: [base64, base64] rejects embedded NUL instead of truncating");
+            pClose(hbb);
+        }
+    }
+
+    /* 9. Review regressions: M2 + L2 (ECDSA P-256 & DSA-1024 raw r||s, exact length, hVerifyKey, STATUS_KEY_AVAILABLE) */
+    {
+        /* 9a. ECDSA P-256 */
+        BCRYPT_ALG_HANDLE ec_alg = NULL;
+        BCRYPT_KEY_HANDLE ec_key = NULL;
+        CHECK(BCryptOpenAlgorithmProvider(&ec_alg, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) == 0 &&
+              BCryptGenerateKeyPair(ec_alg, &ec_key, 256, 0) == 0 &&
+              BCryptFinalizeKeyPair(ec_key, 0) == 0, "M2: BCryptGenKey ECDSA_P256");
+        if (ec_key) {
+            BYTE ec_pub[128]; ULONG ec_plen = 0;
+            CHECK(BCryptExportKey(ec_key, NULL, BCRYPT_ECCPUBLIC_BLOB, ec_pub, sizeof ec_pub, &ec_plen, 0) == 0 && ec_plen == 72,
+                  "M2: export ECDSA P-256 pubkey");
+            BYTE uncomp[65]; uncomp[0] = 0x04;
+            memcpy(uncomp + 1, ec_pub + 8, 64);
+            char ec_pk_b64[256];
+            b64_encode_raw(uncomp, 65, ec_pk_b64, sizeof ec_pk_b64);
+
+            const char *c14n_p = "<Item Id=\"ec398\">EcdsaBody</Item>";
+            BYTE pd[32]; char pd_b64[128];
+            sha256_bytes(c14n_p, (DWORD)strlen(c14n_p), pd);
+            b64_encode_raw(pd, 32, pd_b64, sizeof pd_b64);
+
+            char si_ec[2048];
+            snprintf(si_ec, sizeof si_ec,
+                "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+                "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2006/12/xml-c14n11\"></ds:CanonicalizationMethod>"
+                "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"></ds:SignatureMethod>"
+                "<ds:Reference URI=\"#ec398\">"
+                "<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2006/12/xml-c14n11\"></ds:Transform></ds:Transforms>"
+                "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+                "<ds:DigestValue>%s</ds:DigestValue>"
+                "</ds:Reference></ds:SignedInfo>", pd_b64);
+            BYTE sih[32], ecsig[64]; ULONG ecslen = 0;
+            sha256_bytes(si_ec, (DWORD)strlen(si_ec), sih);
+            CHECK(BCryptSignHash(ec_key, NULL, sih, 32, ecsig, sizeof ecsig, &ecslen, 0) == 0 && ecslen == 64,
+                  "M2: BCryptSignHash ECDSA P-256 (len=%lu)", (unsigned long)ecslen);
+            char ecsig_b64[256];
+            b64_encode_raw(ecsig, 64, ecsig_b64, sizeof ecsig_b64);
+
+            char xml_ec[4096];
+            snprintf(xml_ec, sizeof xml_ec,
+                "<Doc><Item Id=\"ec398\">EcdsaBody</Item>"
+                "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+                "<ds:SignatureValue>%s</ds:SignatureValue>"
+                "<ds:KeyInfo><ds:KeyValue>"
+                "<dsig11:ECKeyValue xmlns:dsig11=\"http://www.w3.org/2009/xmldsig11#\">"
+                "<dsig11:NamedCurve URI=\"urn:oid:1.2.840.10045.3.1.7\"/>"
+                "<dsig11:PublicKey>%s</dsig11:PublicKey>"
+                "</dsig11:ECKeyValue></ds:KeyValue></ds:KeyInfo>"
+                "</ds:Signature></Doc>", si_ec, ecsig_b64, ec_pk_b64);
+            CRYPT_XML_BLOB_T bec = { 1, (ULONG)strlen(xml_ec), (BYTE *)xml_ec };
+            HCRYPTXML_T hec = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bec, &hec) == S_OK && hec != NULL, "M2: open ECDSA C14N 1.1 XML");
+            if (hec) {
+                const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hec, &dc);
+                const CRYPT_XML_SIGNATURE_T *sg = NULL; pGetSig(dc->rgpSignature[0]->hSignature, &sg);
+                CHECK(sg->pKeyInfo && sg->pKeyInfo->hVerifyKey != NULL, "L2: ECDSA KeyInfo hVerifyKey non-NULL");
+                CRYPT_XML_STATUS_T est = { 0, 0, 0 };
+                CHECK(pGetSt(sg->hSignature, &est) == S_OK && (est.dwInfoStatus & 0x2u) != 0,
+                      "L2: STATUS_KEY_AVAILABLE set on sig before verify");
+                CHECK(pVerify(sg->hSignature, sg->pKeyInfo->hVerifyKey, 0) == S_OK,
+                      "M2/L4: ECDSA P-256 + C14N 1.1 verification PASSES");
+                CHECK(pGetSt(sg->hSignature, &est) == S_OK && (est.dwInfoStatus & 0x0001000Au) == 0x0001000Au,
+                      "L2: STATUS_KEY_AVAILABLE preserved after verify (info=%#lx)", (unsigned long)est.dwInfoStatus);
+                pClose(hec);
+            }
+
+            /* Zero-padded 66-byte malleable ECDSA signature (0x00 || r || 0x00 || s) MUST FAIL */
+            BYTE mal_sig[66];
+            mal_sig[0] = 0; memcpy(mal_sig + 1, ecsig, 32);
+            mal_sig[33] = 0; memcpy(mal_sig + 34, ecsig + 32, 32);
+            char mal_b64[256];
+            b64_encode_raw(mal_sig, 66, mal_b64, sizeof mal_b64);
+            snprintf(xml_ec, sizeof xml_ec,
+                "<Doc><Item Id=\"ec398\">EcdsaBody</Item>"
+                "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+                "<ds:SignatureValue>%s</ds:SignatureValue>"
+                "<ds:KeyInfo><ds:KeyValue>"
+                "<dsig11:ECKeyValue xmlns:dsig11=\"http://www.w3.org/2009/xmldsig11#\">"
+                "<dsig11:NamedCurve URI=\"urn:oid:1.2.840.10045.3.1.7\"/>"
+                "<dsig11:PublicKey>%s</dsig11:PublicKey>"
+                "</dsig11:ECKeyValue></ds:KeyValue></ds:KeyInfo>"
+                "</ds:Signature></Doc>", si_ec, mal_b64, ec_pk_b64);
+            bec.cbData = (ULONG)strlen(xml_ec); bec.pbData = (BYTE *)xml_ec;
+            hec = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bec, &hec) == S_OK && hec != NULL, "M2: open padded ECDSA XML");
+            if (hec) {
+                const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hec, &dc);
+                CHECK(pVerify(dc->rgpSignature[0]->hSignature, ec_key, 0) == (HRESULT)0x80090006,
+                      "M2: zero-padded 66-byte malleable ECDSA r||s REJECTED with NTE_BAD_SIGNATURE");
+                pClose(hec);
+            }
+            BCryptDestroyKey(ec_key);
+        }
+        if (ec_alg) BCryptCloseAlgorithmProvider(ec_alg, 0);
+
+        /* 9b. DSA-1024 + <DSAKeyValue> hVerifyKey (L2) + malleable length rejection (M2) */
+        BCRYPT_ALG_HANDLE dsa_alg = NULL;
+        BCRYPT_KEY_HANDLE dsa_key = NULL;
+        CHECK(BCryptOpenAlgorithmProvider(&dsa_alg, BCRYPT_DSA_ALGORITHM, NULL, 0) == 0 &&
+              BCryptGenerateKeyPair(dsa_alg, &dsa_key, 1024, 0) == 0 &&
+              BCryptFinalizeKeyPair(dsa_key, 0) == 0, "M2/L2: BCryptGenKey DSA-1024");
+        if (dsa_key) {
+            BYTE dpub[1024]; ULONG dplen = 0;
+            CHECK(BCryptExportKey(dsa_key, NULL, BCRYPT_DSA_PUBLIC_BLOB, dpub, sizeof dpub, &dplen, 0) == 0 && dplen == 52 + 3 * 128,
+                  "L2: export DSAPUBLICBLOB (len=%lu)", (unsigned long)dplen);
+            char pb64[256], qb64[64], gb64[256], yb64[256];
+            b64_encode_raw(dpub + 32, 20, qb64, sizeof qb64);
+            b64_encode_raw(dpub + 52, 128, pb64, sizeof pb64);
+            b64_encode_raw(dpub + 52 + 128, 128, gb64, sizeof gb64);
+            b64_encode_raw(dpub + 52 + 256, 128, yb64, sizeof yb64);
+
+            const char *c14n_d = "<Item Id=\"dsa398\">DsaBody</Item>";
+            BYTE pd[32]; char pd_b64[128];
+            sha256_bytes(c14n_d, (DWORD)strlen(c14n_d), pd);
+            b64_encode_raw(pd, 32, pd_b64, sizeof pd_b64);
+
+            char si_dsa[2048];
+            snprintf(si_dsa, sizeof si_dsa,
+                "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+                "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod>"
+                "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2000/09/xmldsig#dsa-sha1\"></ds:SignatureMethod>"
+                "<ds:Reference URI=\"#dsa398\">"
+                "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+                "<ds:DigestValue>%s</ds:DigestValue>"
+                "</ds:Reference></ds:SignedInfo>", pd_b64);
+            BYTE sh1[20], dsig[40]; ULONG dslen = 0;
+            sha1_bytes(si_dsa, (DWORD)strlen(si_dsa), sh1);
+            CHECK(BCryptSignHash(dsa_key, NULL, sh1, 20, dsig, sizeof dsig, &dslen, 0) == 0 && dslen == 40,
+                  "M2/L2: BCryptSignHash DSA-SHA1 (len=%lu)", (unsigned long)dslen);
+            char dsig_b64[128];
+            b64_encode_raw(dsig, 40, dsig_b64, sizeof dsig_b64);
+
+            char xml_dsa[4096];
+            snprintf(xml_dsa, sizeof xml_dsa,
+                "<Doc><Item Id=\"dsa398\">DsaBody</Item>"
+                "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+                "<ds:SignatureValue>%s</ds:SignatureValue>"
+                "<ds:KeyInfo><ds:KeyValue><ds:DSAKeyValue>"
+                "<ds:P>%s</ds:P><ds:Q>%s</ds:Q><ds:G>%s</ds:G><ds:Y>%s</ds:Y>"
+                "</ds:DSAKeyValue></ds:KeyValue></ds:KeyInfo>"
+                "</ds:Signature></Doc>", si_dsa, dsig_b64, pb64, qb64, gb64, yb64);
+            CRYPT_XML_BLOB_T bdsa = { 1, (ULONG)strlen(xml_dsa), (BYTE *)xml_dsa };
+            HCRYPTXML_T hdsa = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bdsa, &hdsa) == S_OK && hdsa != NULL, "L2: open DSA XML");
+            if (hdsa) {
+                const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hdsa, &dc);
+                const CRYPT_XML_SIGNATURE_T *sg = NULL; pGetSig(dc->rgpSignature[0]->hSignature, &sg);
+                CHECK(sg->pKeyInfo && sg->pKeyInfo->hVerifyKey != NULL, "L2: DSA KeyInfo hVerifyKey non-NULL");
+                CHECK(pVerify(sg->hSignature, sg->pKeyInfo->hVerifyKey, 0) == S_OK, "M2/L2: DSA-SHA1 verification PASSES");
+                pClose(hdsa);
+            }
+
+            /* Zero-padded 42-byte malleable DSA signature MUST FAIL */
+            BYTE dmal[42];
+            dmal[0] = 0; memcpy(dmal + 1, dsig, 20);
+            dmal[21] = 0; memcpy(dmal + 22, dsig + 20, 20);
+            char dmal_b64[128];
+            b64_encode_raw(dmal, 42, dmal_b64, sizeof dmal_b64);
+            snprintf(xml_dsa, sizeof xml_dsa,
+                "<Doc><Item Id=\"dsa398\">DsaBody</Item>"
+                "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+                "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Doc>", si_dsa, dmal_b64);
+            bdsa.cbData = (ULONG)strlen(xml_dsa); bdsa.pbData = (BYTE *)xml_dsa;
+            hdsa = NULL;
+            CHECK(pOpen(NULL, 0, NULL, 0, &bdsa, &hdsa) == S_OK && hdsa != NULL, "M2: open padded DSA XML");
+            if (hdsa) {
+                const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hdsa, &dc);
+                CHECK(pVerify(dc->rgpSignature[0]->hSignature, dsa_key, 0) == (HRESULT)0x80090006,
+                      "M2: zero-padded 42-byte malleable DSA r||s REJECTED with NTE_BAD_SIGNATURE");
+                pClose(hdsa);
+            }
+            BCryptDestroyKey(dsa_key);
+        }
+        if (dsa_alg) BCryptCloseAlgorithmProvider(dsa_alg, 0);
+    }
+
+    /* 10. Review regressions: M3 (ISO-8859-1 with CHARSET_AUTO), L4 (Duplicate ID & Exc-C14N InclusiveNamespaces) */
+    {
+        /* 10a. ISO-8859-1 with Latin-1 byte 0xE9 ('é') -> canonicalizes to UTF-8 0xC3 0xA9 */
+        const BYTE c14n_lat[] = "<Doc><Txt Id=\"l1\">Caf\xC3\xA9</Txt></Doc>";
+        BYTE ld[32]; char ld_b64[128];
+        sha256_bytes("<Txt Id=\"l1\">Caf\xC3\xA9</Txt>", (DWORD)strlen("<Txt Id=\"l1\">Caf\xC3\xA9</Txt>"), ld);
+        b64_encode_raw(ld, 32, ld_b64, sizeof ld_b64);
+        (void)c14n_lat;
+        char si_lat[2048];
+        snprintf(si_lat, sizeof si_lat,
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+            "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod>"
+            "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+            "<ds:Reference URI=\"#l1\">"
+            "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+            "<ds:DigestValue>%s</ds:DigestValue>"
+            "</ds:Reference></ds:SignedInfo>", ld_b64);
+        BYTE lh[32], ls[512]; ULONG lsl = 0; char lsb64[1024];
+        sha256_bytes(si_lat, (DWORD)strlen(si_lat), lh);
+        BCryptSignHash(rsa_key, &pad, lh, 32, ls, sizeof ls, &lsl, BCRYPT_PAD_PKCS1);
+        b64_encode_raw(ls, lsl, lsb64, sizeof lsb64);
+        char xml_lat[4096];
+        snprintf(xml_lat, sizeof xml_lat,
+            "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"
+            "<Doc><Txt Id=\"l1\">Caf\xE9</Txt>"
+            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+            "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Doc>", si_lat, lsb64);
+        CRYPT_XML_BLOB_T blat = { 0 /* AUTO */, (ULONG)strlen(xml_lat), (BYTE *)xml_lat };
+        HCRYPTXML_T hlat = NULL;
+        CHECK(pOpen(NULL, 0, NULL, 0, &blat, &hlat) == S_OK && hlat != NULL, "M3: ISO-8859-1 opens with CHARSET_AUTO");
+        if (hlat) {
+            const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hlat, &dc);
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == S_OK, "M3: ISO-8859-1 XML verifies S_OK");
+            pClose(hlat);
+        }
+
+        /* 10b. Duplicate Id="l1" -> CRYPT_XML_E_NON_UNIQUE_ID (0x80092112) */
+        snprintf(xml_lat, sizeof xml_lat,
+            "<Doc><Txt Id=\"l1\">One</Txt><Txt Id=\"l1\">Two</Txt>"
+            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+            "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Doc>", si_lat, lsb64);
+        blat.dwCharset = 1; blat.cbData = (ULONG)strlen(xml_lat); blat.pbData = (BYTE *)xml_lat;
+        hlat = NULL;
+        CHECK(pOpen(NULL, 0, NULL, 0, &blat, &hlat) == S_OK && hlat != NULL, "L4: open duplicate-ID XML");
+        if (hlat) {
+            const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hlat, &dc);
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == (HRESULT)0x80092112 /* CRYPT_XML_E_NON_UNIQUE_ID */,
+                  "L4: duplicate ID rejected with CRYPT_XML_E_NON_UNIQUE_ID");
+            pClose(hlat);
+        }
+
+        /* 10c. Exclusive C14N with <ec:InclusiveNamespaces PrefixList="#default ns1"/> */
+        const char *c14n_inc = "<Pay xmlns=\"urn:def\" xmlns:ns1=\"urn:one\" Id=\"inc1\">Body</Pay>";
+        BYTE idg[32]; char idg_b64[128];
+        sha256_bytes(c14n_inc, (DWORD)strlen(c14n_inc), idg);
+        b64_encode_raw(idg, 32, idg_b64, sizeof idg_b64);
+        char si_inc[2048];
+        snprintf(si_inc, sizeof si_inc,
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+            "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod>"
+            "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod>"
+            "<ds:Reference URI=\"#inc1\">"
+            "<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">"
+            "<ec:InclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"#default ns1\"></ec:InclusiveNamespaces>"
+            "</ds:Transform></ds:Transforms>"
+            "<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>"
+            "<ds:DigestValue>%s</ds:DigestValue>"
+            "</ds:Reference></ds:SignedInfo>", idg_b64);
+        sha256_bytes(si_inc, (DWORD)strlen(si_inc), lh);
+        lsl = 0;
+        BCryptSignHash(rsa_key, &pad, lh, 32, ls, sizeof ls, &lsl, BCRYPT_PAD_PKCS1);
+        b64_encode_raw(ls, lsl, lsb64, sizeof lsb64);
+        char xml_inc[4096];
+        snprintf(xml_inc, sizeof xml_inc,
+            "<Doc xmlns=\"urn:def\" xmlns:ns1=\"urn:one\" xmlns:drop=\"urn:drop\">"
+            "<Pay Id=\"inc1\">Body</Pay>"
+            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">%s"
+            "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></Doc>", si_inc, lsb64);
+        CRYPT_XML_BLOB_T binc = { 1, (ULONG)strlen(xml_inc), (BYTE *)xml_inc };
+        HCRYPTXML_T hinc = NULL;
+        CHECK(pOpen(NULL, 0, NULL, 0, &binc, &hinc) == S_OK && hinc != NULL, "L4: open Exc-C14N InclusiveNamespaces XML");
+        if (hinc) {
+            const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hinc, &dc);
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == S_OK,
+                  "L4: Exc-C14N InclusiveNamespaces PrefixList=\"#default ns1\" PASSES");
+            pClose(hinc);
+        }
     }
 
     BCryptDestroyKey(rsa_key);

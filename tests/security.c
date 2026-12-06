@@ -4144,10 +4144,40 @@ int main(int argc, char **argv)
         CHECK(LsaAddAccountRights(pol, test_sid, add2, 0) == (NTSTATUS)0xC000000D);
         LSA_UNICODE_STRING bad_str = { 3, 4, r1 }; /* odd Length */
         CHECK(LsaAddAccountRights(pol, test_sid, &bad_str, 1) == (NTSTATUS)0xC000000D);
+        LSA_UNICODE_STRING bad_maxlen = { 8, 6, r1 }; /* Length > MaximumLength */
+        CHECK(LsaAddAccountRights(pol, test_sid, &bad_maxlen, 1) == (NTSTATUS)0xC000000D);
+        static WCHAR r_emb_nul[] = L"SeFoo\0Bar";
+        LSA_UNICODE_STRING bad_nul = { 9 * sizeof(WCHAR), 10 * sizeof(WCHAR), r_emb_nul };
+        CHECK(LsaAddAccountRights(pol, test_sid, &bad_nul, 1) == (NTSTATUS)0xC000000D);
         CHECK(LsaRemoveAccountRights(pol, test_sid, FALSE, NULL, 0) == (NTSTATUS)0xC000000D);
         CHECK(LsaEnumerateAccountRights(pol, bad_sid, &out_rights, &out_count) == (NTSTATUS)0xC000000D);
         CHECK(LsaEnumerateAccountRights(pol, test_sid, NULL, &out_count) == (NTSTATUS)0xC000000D);
         CHECK(LsaEnumerateAccountRights(pol, test_sid, &out_rights, NULL) == (NTSTATUS)0xC000000D);
+
+        /* Review H2 + L3: LsaOpenPolicy ObjectAttributes validation & DesiredAccess enforcement */
+        LSA_HANDLE pol_ro = NULL, pol_lookup = NULL, pol_gen = NULL;
+        CHECK(LsaOpenPolicy(NULL, NULL, POLICY_ALL_ACCESS, &pol_ro) == (NTSTATUS)0xC000000D);
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_VIEW_LOCAL_INFORMATION, &pol_ro) == 0 && pol_ro != NULL);
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_LOOKUP_NAMES, &pol_lookup) == 0 && pol_lookup != NULL);
+        CHECK(LsaOpenPolicy(NULL, &oa, GENERIC_ALL, &pol_gen) == 0 && pol_gen != NULL);
+
+        /* Read-only / 0-right policy handle denied on Enumerate, Add, and Remove */
+        CHECK(LsaEnumerateAccountRights(pol_ro, test_sid, &out_rights, &out_count) == (NTSTATUS)0xC0000022);
+        CHECK(LsaAddAccountRights(pol_ro, test_sid, add2, 1) == (NTSTATUS)0xC0000022);
+        CHECK(LsaRemoveAccountRights(pol_ro, test_sid, TRUE, NULL, 0) == (NTSTATUS)0xC0000022);
+
+        /* POLICY_LOOKUP_NAMES without POLICY_CREATE_ACCOUNT: denied when creating a new account,
+         * allowed once account exists (enumerate, append, remove) */
+        CHECK(LsaAddAccountRights(pol_lookup, test_sid, add2, 1) == (NTSTATUS)0xC0000022);
+        CHECK(LsaAddAccountRights(pol_gen, test_sid, add2, 1) == 0);
+        CHECK(LsaEnumerateAccountRights(pol_lookup, test_sid, &out_rights, &out_count) == 0 && out_count == 1);
+        if (out_rights) CHECK(LsaFreeMemory(out_rights) == 0);
+        CHECK(LsaAddAccountRights(pol_lookup, test_sid, &add2[1], 1) == 0);
+        CHECK(LsaRemoveAccountRights(pol_lookup, test_sid, TRUE, NULL, 0) == 0);
+
+        CHECK(LsaClose(pol_ro) == 0);
+        CHECK(LsaClose(pol_lookup) == 0);
+        CHECK(LsaClose(pol_gen) == 0);
 
         /* Invalid & closed policy handles */
         CHECK(LsaAddAccountRights(NULL, test_sid, add2, 1) == (NTSTATUS)0xC0000008);
