@@ -196,3 +196,27 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *s, uint8_t *wire20, void (WINAPI *rundow
 void tt_rpc_sctx_done(NDR_SCONTEXT_ *s);   /* a received context handle not sent back: another call may use it */
 /* auto-handle and implicit binding when the stub has none yet: resolve through the endpoint mapper */
 DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **binding);
+
+/* internal NDR / RPC runtime hooks for src/ndr_ext.cpp and src/rpcrt4_ext.cpp */
+uint64_t tt_ndr_client_entry(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs);
+bool tt_ndr_proxy_format(const MIDL_STUBLESS_PROXY_INFO_ *info, unsigned n, const uint8_t **f, const uint8_t **types);
+
+struct tt_rpc_auth_snapshot {
+    bool has_auth;
+    char princ[260];
+    ULONG level;
+    ULONG svc;
+    void *identity;
+    ULONG authz;
+    ULONG qos_ver;
+    ULONG qos_caps;
+    ULONG qos_tracking;
+    ULONG qos_impersonation;
+};
+LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out);
+LONG tt_rpc_binding_transport_type(void *h, unsigned int *type);
+LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out);
+void *tt_rpc_current_call_handle(void);
+LONG tt_rpc_server_inq_if_ids(void **vec_out);
+LONG tt_rpc_server_is_valid_binding(void *h);
+LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep);

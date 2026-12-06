@@ -97,32 +97,40 @@ struct DelegatingStub { IRpcStubBuffer_ *base_stub; CStdStubBuffer_ stub; };
 static DelegatingStub *delegating(IRpcStubBuffer_ *s) { return (DelegatingStub *)((char *)s - offsetof(DelegatingStub, stub)); }
 
 extern "C" {
-WINAPI HRESULT tt_CStdStubBuffer_QueryInterface(IRpcStubBuffer_ *This, const GUID &iid, void **out)
+WINAPI HRESULT tt_rpc_cstd_buf_QueryInterface(IRpcStubBuffer_ *This, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IRpcStubBuffer_) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
     *out = nullptr;
+    if (!This) return E_INVALIDARG;
+    if (iid == IID_IUnknown || iid == IID_IRpcStubBuffer_) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
     return E_NOINTERFACE;
 }
-WINAPI ULONG tt_CStdStubBuffer_AddRef(IRpcStubBuffer_ *This) { return (ULONG)__atomic_add_fetch(&((CStdStubBuffer_ *)This)->RefCount, 1, __ATOMIC_ACQ_REL); }
-WINAPI HRESULT tt_CStdStubBuffer_Connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
+WINAPI ULONG tt_rpc_cstd_buf_AddRef(IRpcStubBuffer_ *This)
 {
+    if (!This) return 0;
+    return (ULONG)__atomic_add_fetch(&((CStdStubBuffer_ *)This)->RefCount, 1, __ATOMIC_ACQ_REL);
+}
+WINAPI HRESULT tt_rpc_cstd_buf_Connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
+{
+    if (!This) return E_INVALIDARG;
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
-    if (!server) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
-    HRESULT hr = server->QueryInterface(*stub_header(s)->piid, (void **)&obj);
+    HRESULT hr = S_OK;
+    if (server) hr = server->QueryInterface(*stub_header(s)->piid, (void **)&obj);
+    else return E_INVALIDARG;
     tt::IUnknown *old = __atomic_exchange_n(&s->pvServerObject, obj, __ATOMIC_ACQ_REL);
     if (old) old->Release();
     return hr;
 }
-WINAPI void tt_CStdStubBuffer_Disconnect(IRpcStubBuffer_ *This)
+WINAPI void tt_rpc_cstd_buf_Disconnect(IRpcStubBuffer_ *This)
 {
+    if (!This) return;
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
     tt::IUnknown *old = __atomic_exchange_n(&s->pvServerObject, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
     if (old) old->Release();
 }
-WINAPI void tt_NdrStubForwardingFunction(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase);
-WINAPI HRESULT tt_CStdStubBuffer_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg, IRpcChannelBuffer_ *channel)
+WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase);
+WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg, IRpcChannelBuffer_ *channel)
 {
     if (!This || !msg) return E_INVALIDARG;
     const CInterfaceStubHeader_ *h = stub_header((CStdStubBuffer_ *)This);
@@ -155,38 +163,52 @@ WINAPI HRESULT tt_CStdStubBuffer_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *m
         return (LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF));
     return S_OK;
 }
-WINAPI IRpcStubBuffer_ *tt_CStdStubBuffer_IsIIDSupported(IRpcStubBuffer_ *This, const GUID &iid)
+WINAPI IRpcStubBuffer_ *tt_rpc_cstd_buf_IsIIDSupported(IRpcStubBuffer_ *This, const GUID &iid)
 {
+    if (!This) return nullptr;
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
     if (*stub_header(s)->piid != iid) return nullptr;
     This->lpVtbl->AddRef(This);
     return This;
 }
-WINAPI ULONG tt_CStdStubBuffer_CountRefs(IRpcStubBuffer_ *This) { return (ULONG)((CStdStubBuffer_ *)This)->RefCount; }
-WINAPI HRESULT tt_CStdStubBuffer_DebugServerQueryInterface(IRpcStubBuffer_ *This, void **out)
+WINAPI ULONG tt_rpc_cstd_buf_CountRefs(IRpcStubBuffer_ *This)
+{
+    if (!This) return 0;
+    return (ULONG)__atomic_load_n(&((CStdStubBuffer_ *)This)->RefCount, __ATOMIC_ACQUIRE);
+}
+WINAPI HRESULT tt_rpc_cstd_buf_DebugServerQueryInterface(IRpcStubBuffer_ *This, void **out)
 {
     if (!out) return E_POINTER;
-    *out = ((CStdStubBuffer_ *)This)->pvServerObject;
+    *out = nullptr;
+    if (!This) return E_INVALIDARG;
+    *out = __atomic_load_n(&((CStdStubBuffer_ *)This)->pvServerObject, __ATOMIC_ACQUIRE);
     return *out ? S_OK : (HRESULT)0x8000FFFF;
 }
-WINAPI void tt_CStdStubBuffer_DebugServerRelease(IRpcStubBuffer_ *This, void *pv) { (void)This; (void)pv; }
-WINAPI ULONG tt_NdrCStdStubBuffer_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer_ *factory)
+WINAPI void tt_rpc_cstd_buf_DebugServerRelease(IRpcStubBuffer_ *This, void *pv)
 {
+    if (!This || !pv) return;
+    tt::IUnknown *cur = __atomic_load_n(&((CStdStubBuffer_ *)This)->pvServerObject, __ATOMIC_ACQUIRE);
+    if (cur && cur != (tt::IUnknown *)pv) TT_TRACE("CStdStubBuffer_DebugServerRelease: pv=%p differs from server=%p\n", pv, cur);
+}
+WINAPI ULONG tt_rpc_ndr_cstd_buf_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer_ *factory)
+{
+    if (!This) return 0;
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
     LONG r = __atomic_sub_fetch(&s->RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
-        tt_CStdStubBuffer_Disconnect(This);
+        tt_rpc_cstd_buf_Disconnect(This);
         if (factory) factory->lpVtbl->Release(factory);
         free(s);
     }
     return (ULONG)r;
 }
-WINAPI ULONG tt_NdrCStdStubBuffer2_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer_ *factory)
+WINAPI ULONG tt_rpc_ndr_cstd_buf2_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer_ *factory)
 {
+    if (!This) return 0;
     DelegatingStub *d = delegating(This);
     LONG r = __atomic_sub_fetch(&d->stub.RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
-        tt_CStdStubBuffer_Disconnect(This);
+        tt_rpc_cstd_buf_Disconnect(This);
         if (d->base_stub) d->base_stub->lpVtbl->Release(d->base_stub);
         if (factory) factory->lpVtbl->Release(factory);
         free(d);
@@ -194,10 +216,10 @@ WINAPI ULONG tt_NdrCStdStubBuffer2_Release(IRpcStubBuffer_ *This, IPSFactoryBuff
     return (ULONG)r;
 }
 /* the dispatch-table entry of a delegating stub for the base interface's methods */
-WINAPI void tt_NdrStubForwardingFunction(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase)
+WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase)
 {
-    (void)phase;
-    IRpcStubBuffer_ *base = delegating(This)->base_stub;
+    if (phase) *phase = 1;   /* STUB_CALL_SERVER */
+    IRpcStubBuffer_ *base = This ? delegating(This)->base_stub : nullptr;
     HRESULT hr = base ? base->lpVtbl->Invoke(base, (RPCOLEMESSAGE_ *)msg, channel) : HR_PROCNUM_OUT_OF_RANGE;
     if (hr < 0) ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))((DWORD)hr, 0, 0, nullptr);
 }
@@ -205,7 +227,7 @@ WINAPI void tt_NdrStubForwardingFunction(IRpcStubBuffer_ *This, IRpcChannelBuffe
 
 static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 {
-    HRESULT hr = tt_CStdStubBuffer_Connect(This, server);
+    HRESULT hr = tt_rpc_cstd_buf_Connect(This, server);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     if (hr >= 0 && base) hr = base->lpVtbl->Connect(base, ((CStdStubBuffer_ *)This)->pvServerObject);
     return hr;
@@ -214,19 +236,19 @@ static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 {
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     if (base) base->lpVtbl->Disconnect(base);
-    tt_CStdStubBuffer_Disconnect(This);
+    tt_rpc_cstd_buf_Disconnect(This);
 }
 static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)
 {
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    return tt_CStdStubBuffer_CountRefs(This) + (base ? base->lpVtbl->CountRefs(base) : 0);
+    return tt_rpc_cstd_buf_CountRefs(This) + (base ? base->lpVtbl->CountRefs(base) : 0);
 }
-static const IRpcStubBufferVtbl_ std_stub_vtbl = { tt_CStdStubBuffer_QueryInterface, tt_CStdStubBuffer_AddRef, nullptr, tt_CStdStubBuffer_Connect,
-    tt_CStdStubBuffer_Disconnect, tt_CStdStubBuffer_Invoke, tt_CStdStubBuffer_IsIIDSupported, tt_CStdStubBuffer_CountRefs,
-    tt_CStdStubBuffer_DebugServerQueryInterface, tt_CStdStubBuffer_DebugServerRelease };
-static const IRpcStubBufferVtbl_ deleg_stub_vtbl = { tt_CStdStubBuffer_QueryInterface, tt_CStdStubBuffer_AddRef, nullptr, deleg_connect,
-    deleg_disconnect, tt_CStdStubBuffer_Invoke, tt_CStdStubBuffer_IsIIDSupported, deleg_countrefs,
-    tt_CStdStubBuffer_DebugServerQueryInterface, tt_CStdStubBuffer_DebugServerRelease };
+static const IRpcStubBufferVtbl_ std_stub_vtbl = { tt_rpc_cstd_buf_QueryInterface, tt_rpc_cstd_buf_AddRef, nullptr, tt_rpc_cstd_buf_Connect,
+    tt_rpc_cstd_buf_Disconnect, tt_rpc_cstd_buf_Invoke, tt_rpc_cstd_buf_IsIIDSupported, tt_rpc_cstd_buf_CountRefs,
+    tt_rpc_cstd_buf_DebugServerQueryInterface, tt_rpc_cstd_buf_DebugServerRelease };
+static const IRpcStubBufferVtbl_ deleg_stub_vtbl = { tt_rpc_cstd_buf_QueryInterface, tt_rpc_cstd_buf_AddRef, nullptr, deleg_connect,
+    deleg_disconnect, tt_rpc_cstd_buf_Invoke, tt_rpc_cstd_buf_IsIIDSupported, deleg_countrefs,
+    tt_rpc_cstd_buf_DebugServerQueryInterface, tt_rpc_cstd_buf_DebugServerRelease };
 
 /* the stub of `iid` from the proxy/stub DLL registered for it (a delegating stub's base) */
 static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRpcStubBuffer_ **out)
@@ -625,8 +647,18 @@ static WINAPI void tt_NdrOleFree(void *p) { if (p) tt_heap_free(p); }
 
 TT_EXPORTS("rpcrt4", rpcrt4_proxy,
     TT_X(NdrDllGetClassObject), TT_X(NdrDllCanUnloadNow), TT_X(NdrDllRegisterProxy), TT_X(NdrDllUnregisterProxy), TT_X(NdrOleAllocate),
-    TT_X(NdrOleFree), TT_X(CStdStubBuffer_QueryInterface), TT_X(CStdStubBuffer_AddRef), TT_X(CStdStubBuffer_Connect),
-    TT_X(CStdStubBuffer_Disconnect), TT_X(CStdStubBuffer_Invoke), TT_X(CStdStubBuffer_IsIIDSupported), TT_X(CStdStubBuffer_CountRefs),
-    TT_X(CStdStubBuffer_DebugServerQueryInterface), TT_X(CStdStubBuffer_DebugServerRelease), TT_X(NdrCStdStubBuffer_Release),
-    TT_X(NdrCStdStubBuffer2_Release), TT_X(NdrStubForwardingFunction), TT_X(IUnknown_QueryInterface_Proxy), TT_X(IUnknown_AddRef_Proxy),
+    TT_X(NdrOleFree),
+    { "CStdStubBuffer_QueryInterface", (void *)tt_rpc_cstd_buf_QueryInterface },
+    { "CStdStubBuffer_AddRef", (void *)tt_rpc_cstd_buf_AddRef },
+    { "CStdStubBuffer_Connect", (void *)tt_rpc_cstd_buf_Connect },
+    { "CStdStubBuffer_Disconnect", (void *)tt_rpc_cstd_buf_Disconnect },
+    { "CStdStubBuffer_Invoke", (void *)tt_rpc_cstd_buf_Invoke },
+    { "CStdStubBuffer_IsIIDSupported", (void *)tt_rpc_cstd_buf_IsIIDSupported },
+    { "CStdStubBuffer_CountRefs", (void *)tt_rpc_cstd_buf_CountRefs },
+    { "CStdStubBuffer_DebugServerQueryInterface", (void *)tt_rpc_cstd_buf_DebugServerQueryInterface },
+    { "CStdStubBuffer_DebugServerRelease", (void *)tt_rpc_cstd_buf_DebugServerRelease },
+    { "NdrCStdStubBuffer_Release", (void *)tt_rpc_ndr_cstd_buf_Release },
+    { "NdrCStdStubBuffer2_Release", (void *)tt_rpc_ndr_cstd_buf2_Release },
+    { "NdrStubForwardingFunction", (void *)tt_rpc_ndr_fwd_fn },
+    TT_X(IUnknown_QueryInterface_Proxy), TT_X(IUnknown_AddRef_Proxy),
     TT_X(IUnknown_Release_Proxy), TT_X(RpcRaiseException))

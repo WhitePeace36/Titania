@@ -33,6 +33,7 @@
 #include <vector>
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
+ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
 
 using namespace ndr;
 
@@ -114,6 +115,11 @@ struct Binding {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<int> idle;         /* open connections between calls */
     struct ServerCall *call = nullptr;   /* server binding: the call it stands for */
+    bool has_auth = false;
+    std::string auth_princ;
+    ULONG auth_level = 0, auth_svc = 0, authz_svc = 0;
+    void *auth_identity = nullptr;
+    ULONG qos_ver = 0, qos_caps = 0, qos_tracking = 0, qos_impersonation = 0;
     ~Binding() { for (int fd : idle) close(fd); magic = 0; }
 };
 Binding *binding_of(void *h)
@@ -407,7 +413,7 @@ DWORD WINAPI accept_thread(void *p)
         struct ucred cr; socklen_t cl = sizeof cr;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || !tt_hb_peer_ok(fd)) { close(fd); continue; }
         ConnArg *a = new ConnArg{ fd, (DWORD)cr.pid };
-        HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, conn_thread, a, 0, nullptr);
+        HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, tt_rpc_get_server_stack_size(), conn_thread, a, 0, nullptr);
         if (!t) { close(fd); delete a; continue; }
         fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
     }
@@ -812,6 +818,9 @@ static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
         tt::ScopedLock l(b->lock);
         c->protseq = b->protseq; c->addr = b->addr; c->endpoint = b->endpoint; c->options = b->options; c->object = b->object;
         c->assoc = b->assoc;   /* a copy shares the association (and its context handles) */
+        c->has_auth = b->has_auth; c->auth_princ = b->auth_princ; c->auth_level = b->auth_level;
+        c->auth_svc = b->auth_svc; c->auth_identity = b->auth_identity; c->authz_svc = b->authz_svc;
+        c->qos_ver = b->qos_ver; c->qos_caps = b->qos_caps; c->qos_tracking = b->qos_tracking; c->qos_impersonation = b->qos_impersonation;
     }
     *dst = c;
     return 0;
@@ -843,11 +852,46 @@ static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
     *obj = b->object;
     return 0;
 }
-/* authentication: local transports always authenticate the caller (one user); the settings are accepted */
-static WINAPI LONG tt_RpcBindingSetAuthInfoA(void *h, const char *, ULONG, ULONG, void *, ULONG) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
-static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *, ULONG, ULONG, void *, ULONG) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
-static WINAPI LONG tt_RpcBindingSetAuthInfoExA(void *h, const char *, ULONG, ULONG, void *, ULONG, void *) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
-static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *, ULONG, ULONG, void *, ULONG, void *) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, ImpersonationType; };
+static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG svc, void *ident, ULONG authz, const RPC_SECURITY_QOS_ *qos)
+{
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    if (qos && (qos->Version < 1 || qos->Version > 5)) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(b->lock);
+    b->has_auth = true;
+    b->auth_princ = princ;
+    b->auth_level = level ? level : 2;   /* RPC_C_AUTHN_LEVEL_CONNECT default */
+    b->auth_svc = svc;
+    b->auth_identity = ident;
+    b->authz_svc = authz;
+    if (qos) {
+        b->qos_ver = qos->Version;
+        b->qos_caps = qos->Capabilities;
+        b->qos_tracking = qos->IdentityTracking;
+        b->qos_impersonation = qos->ImpersonationType;
+    } else {
+        b->qos_ver = 1; b->qos_caps = 0; b->qos_tracking = 0; b->qos_impersonation = 2;
+    }
+    return 0;
+}
+/* authentication: local transports always authenticate the caller (one user); the settings are stored and returned by InqAuthInfo */
+static WINAPI LONG tt_RpcBindingSetAuthInfoA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az)
+{
+    return set_auth_info(h, p ? std::string(p) : std::string(), lv, sv, id, az, nullptr);
+}
+static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az)
+{
+    return set_auth_info(h, from_w(p), lv, sv, id, az, nullptr);
+}
+static WINAPI LONG tt_RpcBindingSetAuthInfoExA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
+{
+    return set_auth_info(h, p ? std::string(p) : std::string(), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
+}
+static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
+{
+    return set_auth_info(h, from_w(p), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
+}
 static WINAPI LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
 static WINAPI LONG tt_RpcMgmtSetComTimeout(void *h, unsigned) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
 static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
@@ -1152,6 +1196,98 @@ static WINAPI LONG tt_I_RpcFreeBuffer(RPC_MESSAGE_ *msg)
     if (msg->Buffer) tt_heap_free(msg->Buffer);
     msg->Buffer = nullptr;
     return 0;
+}
+
+/* ---- internal hooks for src/rpcrt4_ext.cpp ---- */
+LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out)
+{
+    if (!out) return RPC_S_INVALID_ARG;
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    tt::ScopedLock l(b->lock);
+    if (!b->has_auth) return RPC_S_BINDING_HAS_NO_AUTH;
+    memset(out, 0, sizeof *out);
+    out->has_auth = true;
+    snprintf(out->princ, sizeof out->princ, "%s", b->auth_princ.c_str());
+    out->level = b->auth_level;
+    out->svc = b->auth_svc;
+    out->identity = b->auth_identity;
+    out->authz = b->authz_svc;
+    out->qos_ver = b->qos_ver;
+    out->qos_caps = b->qos_caps;
+    out->qos_tracking = b->qos_tracking;
+    out->qos_impersonation = b->qos_impersonation;
+    return 0;
+}
+LONG tt_rpc_binding_transport_type(void *h, unsigned int *type)
+{
+    if (!type) return RPC_S_INVALID_ARG;
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    tt::ScopedLock l(b->lock);
+    std::string p = lower(b->protseq);
+    if (p == "ncalrpc") *type = 4;       /* TRANSPORT_TYPE_LPC */
+    else if (p == "ncacn_np") *type = 1; /* TRANSPORT_TYPE_CN */
+    else if (p == "ncacn_http") *type = 3;
+    else if (p.compare(0, 5, "ncadg") == 0) *type = 2; /* TRANSPORT_TYPE_DG */
+    else *type = 1;
+    return 0;
+}
+LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
+{
+    if (!server_out) return RPC_S_INVALID_ARG;
+    *server_out = nullptr;
+    Binding *b = binding_of(client_h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    Binding *c = new Binding;
+    {
+        tt::ScopedLock l(b->lock);
+        c->protseq = b->protseq.empty() ? "ncalrpc" : b->protseq;
+        c->addr = b->addr;
+        c->object = b->object;
+        c->server = false;
+    }
+    getrandom(&c->assoc, sizeof c->assoc, 0);
+    *server_out = c;
+    return 0;
+}
+void *tt_rpc_current_call_handle(void)
+{
+    return t_call ? (void *)&t_call->binding : nullptr;
+}
+LONG tt_rpc_server_inq_if_ids(void **vec_out)
+{
+    if (!vec_out) return RPC_S_INVALID_ARG;
+    *vec_out = nullptr;
+    tt::ScopedLock l(srv_lock);
+    size_t n = itfs ? itfs->size() : 0;
+    struct RPC_IF_ID_ { GUID Uuid; USHORT VersMajor, VersMinor; };
+    struct RPC_IF_ID_VECTOR_ { ULONG Count; RPC_IF_ID_ *IfId[1]; };
+    size_t hdr = sizeof(ULONG) + (n ? n : 1) * sizeof(RPC_IF_ID_ *);
+    size_t total = hdr + n * sizeof(RPC_IF_ID_);
+    RPC_IF_ID_VECTOR_ *v = (RPC_IF_ID_VECTOR_ *)tt_heap_alloc(total, true);
+    if (!v) return RPC_S_OUT_OF_MEMORY;
+    v->Count = (ULONG)n;
+    RPC_IF_ID_ *ids = (RPC_IF_ID_ *)((char *)v + hdr);
+    for (size_t i = 0; i < n; i++) {
+        ids[i].Uuid = (*itfs)[i].spec->InterfaceId.guid;
+        ids[i].VersMajor = (*itfs)[i].spec->InterfaceId.ver.major;
+        ids[i].VersMinor = (*itfs)[i].spec->InterfaceId.ver.minor;
+        v->IfId[i] = &ids[i];
+    }
+    *vec_out = v;
+    return 0;
+}
+LONG tt_rpc_server_is_valid_binding(void *h)
+{
+    return binding_of(h) ? 0 : RPC_S_INVALID_BINDING;
+}
+LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep)
+{
+    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!ep) return (LONG)use_protseq(ps, nullptr);
+    std::string e = ep;
+    return (LONG)use_protseq(ps, &e);
 }
 
 TT_EXPORTS("rpcrt4", rpcrt4_rt,

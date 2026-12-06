@@ -807,6 +807,14 @@ static __attribute__((noinline)) uint64_t client_entry(const MIDL_STUB_DESC_ *de
     }
     return r.ret;
 }
+uint64_t tt_ndr_client_entry(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs)
+{
+    return client_entry(desc, types, f, frame, varargs);
+}
+bool tt_ndr_proxy_format(const MIDL_STUBLESS_PROXY_INFO_ *info, unsigned n, const uint8_t **f, const uint8_t **types)
+{
+    return proxy_format(info, n, f, types);
+}
 #if TT_64
 static WINAPI uint64_t tt_NdrClientCall2(const MIDL_STUB_DESC_ *desc, const uint8_t *f, ...)
 {
@@ -844,11 +852,12 @@ static __attribute__((cdecl)) uint32_t tt_NdrClientCall2(const MIDL_STUB_DESC_ *
 
 /* NdrStubCall2 / NdrStubCall3 / NdrServerCall2: the interpreted server; errors raise (the runtime calls the
  * core directly and turns them into faults) */
-static WINAPI LONG tt_NdrStubCall2(void *stub, IRpcChannelBuffer_ *chan, RPC_MESSAGE_ *msg, DWORD *phase)
+static WINAPI LONG tt_rpc_ndr_sbuf_call2(void *sbuf, IRpcChannelBuffer_ *chan, RPC_MESSAGE_ *msg, DWORD *phase)
 {
-    if (phase) *phase = 0;
-    DWORD st = stub_call(stub, chan, msg);
+    if (phase) *phase = 0;   /* STUB_UNMARSHAL */
+    DWORD st = stub_call(sbuf, chan, msg);
     if (st) raise_status(st);
+    if (phase) *phase = 2;   /* STUB_MARSHAL */
     return 0;
 }
 static WINAPI void tt_NdrServerCall2(RPC_MESSAGE_ *msg)
@@ -858,7 +867,7 @@ static WINAPI void tt_NdrServerCall2(RPC_MESSAGE_ *msg)
 }
 #if TT_64
 /* NDR64-capable stubs: the client always negotiates NDR20, so their DCE syntax is what runs */
-static WINAPI LONG tt_NdrStubCall3(void *stub, IRpcChannelBuffer_ *chan, RPC_MESSAGE_ *msg, DWORD *phase) { return tt_NdrStubCall2(stub, chan, msg, phase); }
+static WINAPI LONG tt_rpc_ndr_sbuf_call3(void *sbuf, IRpcChannelBuffer_ *chan, RPC_MESSAGE_ *msg, DWORD *phase) { return tt_rpc_ndr_sbuf_call2(sbuf, chan, msg, phase); }
 static WINAPI void tt_NdrServerCallAll(RPC_MESSAGE_ *msg) { tt_NdrServerCall2(msg); }
 #endif
 
@@ -964,6 +973,6 @@ DWORD ndr::dispatch(RPC_MESSAGE_ *msg, RPC_DISPATCH_FUNCTION_ fn)
 TT_EXPORTS("rpcrt4", rpcrt4_ndrcall,
     TT_X(NdrClientCall2),
 #if TT_64
-    TT_X(NdrClientCall3), TT_X(NdrStubCall3), TT_X(NdrServerCallAll),
+    TT_X(NdrClientCall3), { "NdrStubCall3", (void *)tt_rpc_ndr_sbuf_call3 }, TT_X(NdrServerCallAll),
 #endif
-    TT_X(NdrStubCall2), TT_X(NdrServerCall2))
+    { "NdrStubCall2", (void *)tt_rpc_ndr_sbuf_call2 }, TT_X(NdrServerCall2))

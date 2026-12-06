@@ -1768,6 +1768,7 @@ run "p3_sec_442 (advapi32 ACL/ObjectACE/Trustee/Audit/LSA/TrustedDomain/SAFER/EF
 run "apiset_parity_447 (API-set redirection, PEB->ApiSetMap v6, sibling PE EATs, tt_load_exe NTSTATUS exit, VirtualQuery MEM_FREE coalescing, WMI IS [NOT] NULL/SystemDriver/PointingDevice, CryptCATAdminCalcHash size query)" "APISET_PARITY_447 OK" env TITANIA_STRICT=1 ../titania apiset_parity_447.exe
 run "p3_ui_print_449 (winspool/spoolss/localspl/winprint/localui/printui, prntvpt, t2embed/fontsub/fntcache, wing32, comdlg32 Find/Replace/Color/Font, dciman32/compstui/magnification/icmui)" "P3_UI_PRINT_449 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_ui_print_449.exe
 run "p3_ntdll_452 (ntdll 100% REAL-Wine closure: SID/ACL/SD/ObjectACE, LZNT1/XPRESS compression, ALPC, handle tables, NLS/OEM/CustomCP/IDN, registry, timezones, extended context, heap, threadpool, actctx, path, wow64, WinSqm, alerts, SEH)" "P3_NTDLL_452 OK" env TITANIA_STRICT=1 ../titania p3_ntdll_452.exe
+run "p3_com_450 (rpcrt4 14 stubs + NDR/Mes/Tower/Async/Auth, ole32 DataCache/Monikers/Props/UserMarshal, combase WinRT strings/HSTRING/IROT)" "P3_COM_450 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_com_450.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

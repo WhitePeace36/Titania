@@ -151,7 +151,19 @@ static WINAPI int tt_I_RpcExceptionFilter(DWORD code)
         return 1;   /* EXCEPTION_EXECUTE_HANDLER */
     }
 }
-static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n) { (void)n; return RPC_S_OK; }
+static ULONG g_rpc_server_stack_size = 256u << 10;
+ULONG tt_rpc_get_server_stack_size(void)
+{
+    ULONG n = __atomic_load_n(&g_rpc_server_stack_size, __ATOMIC_ACQUIRE);
+    return n < (64u << 10) ? (64u << 10) : n;
+}
+static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)
+{
+    if (!n || n > (256u << 20)) return 87;   /* RPC_S_INVALID_ARG */
+    ULONG eff = n < (64u << 10) ? (64u << 10) : (n > (16u << 20) ? (16u << 20) : n);
+    __atomic_store_n(&g_rpc_server_stack_size, eff, __ATOMIC_RELEASE);
+    return RPC_S_OK;
+}
 
 TT_EXPORTS("rpcrt4", rpcrt4,
     TT_X(UuidCreate), TT_X(UuidCreateSequential), TT_X(UuidCreateNil), TT_X(UuidIsNil), TT_X(UuidCompare), TT_X(UuidEqual),
