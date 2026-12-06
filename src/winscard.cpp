@@ -221,9 +221,32 @@ struct CacheKey {
     }
 };
 
+struct WipeVecGuard {
+    std::vector<BYTE> &v;
+    ~WipeVecGuard()
+    {
+        if (!v.empty()) explicit_bzero(v.data(), v.size());
+    }
+};
+
 struct CacheEntry {
     DWORD freshness = 0;
     std::vector<BYTE> data;
+    CacheEntry() = default;
+    CacheEntry(CacheEntry &&o) noexcept : freshness(o.freshness), data(std::move(o.data)) {}
+    CacheEntry &operator=(CacheEntry &&o) noexcept
+    {
+        if (this != &o) {
+            if (!data.empty()) explicit_bzero(data.data(), data.size());
+            freshness = o.freshness;
+            data = std::move(o.data);
+        }
+        return *this;
+    }
+    ~CacheEntry()
+    {
+        if (!data.empty()) explicit_bzero(data.data(), data.size());
+    }
 };
 
 struct ContextObj {
@@ -309,6 +332,7 @@ static LONG write_multi_string_a(SCARDCONTEXT_ ctx, const std::vector<std::strin
     }
     if (buf.empty()) buf.push_back('\0');
     buf.push_back('\0');
+    if (buf.size() >= (size_t)SCARD_AUTOALLOCATE_) return SCARD_E_NO_MEMORY_;
     DWORD needed = (DWORD)buf.size();
 
     if (!dst) {
@@ -350,8 +374,11 @@ static LONG write_multi_string_w(SCARDCONTEXT_ ctx, const std::vector<std::strin
     }
     if (buf.empty()) buf.push_back(0);
     buf.push_back(0);
+    size_t bytes = 0;
+    if (buf.size() >= (size_t)SCARD_AUTOALLOCATE_ ||
+        __builtin_mul_overflow(buf.size(), sizeof(WCHAR), &bytes))
+        return SCARD_E_NO_MEMORY_;
     DWORD needed = (DWORD)buf.size();
-    size_t bytes = buf.size() * sizeof(WCHAR);
 
     if (!dst) {
         *pcch = needed;
@@ -383,6 +410,7 @@ static LONG write_multi_string_w(SCARDCONTEXT_ ctx, const std::vector<std::strin
 static LONG write_single_string_a(SCARDCONTEXT_ ctx, const std::string &s, LPSTR dst, LPDWORD pcch)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (s.size() >= (size_t)SCARD_AUTOALLOCATE_ - 1) return SCARD_E_NO_MEMORY_;
     DWORD needed = (DWORD)(s.size() + 1);
     if (!dst) {
         *pcch = needed;
@@ -413,8 +441,11 @@ static LONG write_single_string_w(SCARDCONTEXT_ ctx, const std::string &s, LPWST
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
     std::u16string w = utf8_to_u16(s);
+    size_t bytes = 0;
+    if (w.size() >= (size_t)SCARD_AUTOALLOCATE_ - 1 ||
+        __builtin_mul_overflow(w.size() + 1, sizeof(WCHAR), &bytes))
+        return SCARD_E_NO_MEMORY_;
     DWORD needed = (DWORD)(w.size() + 1);
-    size_t bytes = (size_t)needed * sizeof(WCHAR);
     if (!dst) {
         *pcch = needed;
         return SCARD_S_SUCCESS_;
@@ -498,8 +529,9 @@ static LONG list_cards_impl(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr, const GUID *
                             DWORD cguidInterfaceCount, std::vector<std::string> &out)
 {
     if (pbAtr && !tt_mem_readable(pbAtr, 1)) return SCARD_E_INVALID_PARAMETER_;
+    /* Per MSDN SCardListCards, cguidInterfaceCount is ignored when rgguidInterfaces is NULL. */
+    if (!rgguidInterfaces) cguidInterfaceCount = 0;
     if (cguidInterfaceCount > 0) {
-        if (!rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)cguidInterfaceCount, sizeof(GUID), &bytes) ||
             !tt_mem_readable(rgguidInterfaces, bytes))
@@ -609,8 +641,15 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         clock_gettime(CLOCK_MONOTONIC, &deadline);
         uint64_t add_ns = (uint64_t)dwTimeout * 1000000ULL;
         uint64_t ns = (uint64_t)deadline.tv_nsec + (add_ns % 1000000000ULL);
-        deadline.tv_sec += (time_t)(add_ns / 1000000000ULL) + (time_t)(ns / 1000000000ULL);
-        deadline.tv_nsec = (long)(ns % 1000000000ULL);
+        uint64_t add_sec = (add_ns / 1000000000ULL) + (ns / 1000000000ULL);
+        constexpr time_t kMaxTime = std::numeric_limits<time_t>::max();
+        if (deadline.tv_sec < 0 || add_sec > (uint64_t)(kMaxTime - deadline.tv_sec)) {
+            /* Timeout exceeds representable time_t (e.g. 32-bit time_t near INT32_MAX): wait unbounded */
+            has_deadline = false;
+        } else {
+            deadline.tv_sec += (time_t)add_sec;
+            deadline.tv_nsec = (long)(ns % 1000000000ULL);
+        }
     }
 
     pthread_mutex_lock(&g_scard_lock);
@@ -697,6 +736,10 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
             result = SCARD_E_TIMEOUT_;
             break;
         }
+        if (wr != 0 && wr != EINTR) {
+            result = SCARD_F_INTERNAL_ERROR_;
+            break;
+        }
     }
     ctx->waiting--;
     if (ctx->waiting == 0) ctx->cancelled = false;
@@ -764,6 +807,7 @@ static LONG read_cache_impl(SCARDCONTEXT_ hContext, const GUID *cardId, DWORD fr
 
     CacheKey key { *cardId, lookupName };
     std::vector<BYTE> found;
+    WipeVecGuard wipe_found { found };
     pthread_mutex_lock(&g_scard_lock);
     if (!context_valid_locked(hContext, false)) {
         pthread_mutex_unlock(&g_scard_lock);
@@ -826,9 +870,6 @@ static LONG write_cache_impl(SCARDCONTEXT_ hContext, const GUID *cardId, DWORD f
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_INVALID_HANDLE_;
     }
-    auto it = g_cache.find(key);
-    if (it != g_cache.end() && !it->second.data.empty())
-        explicit_bzero(it->second.data.data(), it->second.data.size());
     g_cache[key] = std::move(entry);
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;
@@ -942,7 +983,7 @@ static LONG WINAPI tt_SCardFreeMemory(SCARDCONTEXT_ hContext, const void *pvMem)
         return SCARD_S_SUCCESS_;
     }
     auto it = g_auto_allocs.find((void *)pvMem);
-    if (it == g_auto_allocs.end()) {
+    if (it == g_auto_allocs.end() || (hContext != 0 && it->second != 0 && it->second != hContext)) {
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_INVALID_PARAMETER_;
     }
@@ -1110,6 +1151,10 @@ static LONG list_interfaces_impl(SCARDCONTEXT_ hContext, const std::string &card
     guids = it->second.interfaces;
     pthread_mutex_unlock(&g_scard_lock);
 
+    size_t bytes = 0;
+    if (guids.size() >= (size_t)SCARD_AUTOALLOCATE_ ||
+        __builtin_mul_overflow(guids.size(), sizeof(GUID), &bytes))
+        return SCARD_E_NO_MEMORY_;
     DWORD needed = (DWORD)guids.size();
     if (!pguidInterfaces) {
         *pcguidInterfaces = needed;
@@ -1117,7 +1162,6 @@ static LONG list_interfaces_impl(SCARDCONTEXT_ hContext, const std::string &card
     }
     if (*pcguidInterfaces == SCARD_AUTOALLOCATE_) {
         if (!tt_mem_writable(pguidInterfaces, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
-        size_t bytes = guids.size() * sizeof(GUID);
         pthread_mutex_lock(&g_scard_lock);
         void *mem = scard_auto_alloc_locked(hContext, bytes);
         pthread_mutex_unlock(&g_scard_lock);
@@ -1131,7 +1175,6 @@ static LONG list_interfaces_impl(SCARDCONTEXT_ hContext, const std::string &card
         *pcguidInterfaces = needed;
         return SCARD_E_INSUFFICIENT_BUFFER_;
     }
-    size_t bytes = guids.size() * sizeof(GUID);
     if (bytes) {
         if (!tt_mem_writable(pguidInterfaces, bytes)) return SCARD_E_INVALID_PARAMETER_;
         memcpy(pguidInterfaces, guids.data(), bytes);

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -29,7 +30,7 @@
 
 namespace {
 
-constexpr WORD MAX_VFW_DRIVERS = 10;
+constexpr UINT MAX_VFW_DRIVERS = 10;
 constexpr int  MAX_V4L_SCAN    = 64;
 
 constexpr UINT WM_USER_          = 0x0400;
@@ -204,19 +205,22 @@ struct V4lDriverInfo {
     std::string version;
 };
 
-static bool query_v4l_driver(WORD index, V4lDriverInfo &out)
+static bool query_v4l_driver(UINT index, V4lDriverInfo &out)
 {
     if (index >= MAX_VFW_DRIVERS) return false;
 
-    WORD found = 0;
+    UINT found = 0;
     for (int i = 0; i < MAX_V4L_SCAN; i++) {
         char path[32];
         snprintf(path, sizeof path, "/dev/video%d", i);
-        struct stat st {};
-        if (stat(path, &st) < 0 || !S_ISCHR(st.st_mode)) continue;
-
-        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
+
+        struct stat st {};
+        if (fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode)) {
+            close(fd);
+            continue;
+        }
 
         struct v4l2_capability caps {};
         bool is_cap = false;
@@ -253,32 +257,35 @@ static bool query_v4l_driver(WORD index, V4lDriverInfo &out)
     return false;
 }
 
-static void copy_utf8_to_ansi(const std::string &src, LPSTR dst, INT cb)
+static bool copy_utf8_to_ansi(const std::string &src, LPSTR dst, INT cb)
 {
-    if (!dst || cb <= 0) return;
+    if (!dst || cb <= 0) return true;
     size_t cap = std::min((size_t)cb, (size_t)65536);
     size_t n = std::min(src.size(), cap - 1);
-    if (!tt_mem_writable(dst, n + 1)) return;
+    if (!tt_mem_writable(dst, n + 1)) return false;
     if (n) memcpy(dst, src.data(), n);
     dst[n] = '\0';
+    return true;
 }
 
-static void copy_utf8_to_wide(const std::string &src, LPWSTR dst, INT cch)
+static bool copy_utf8_to_wide(const std::string &src, LPWSTR dst, INT cch)
 {
-    if (!dst || cch <= 0) return;
+    if (!dst || cch <= 0) return true;
     size_t cap = std::min((size_t)cch, (size_t)65536);
     int needed = tt_utf8_to_utf16(src.c_str(), (int)src.size(), nullptr, 0);
     if (needed < 0) {
-        if (tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
-        return;
+        if (!tt_mem_writable(dst, sizeof(WCHAR))) return false;
+        dst[0] = 0;
+        return true;
     }
     std::vector<WCHAR> tmp((size_t)needed + 1, 0);
     if (needed > 0)
         tt_utf8_to_utf16(src.c_str(), (int)src.size(), tmp.data(), needed);
     size_t copy_n = std::min((size_t)needed, cap - 1);
-    if (!tt_mem_writable(dst, (copy_n + 1) * sizeof(WCHAR))) return;
+    if (!tt_mem_writable(dst, (copy_n + 1) * sizeof(WCHAR))) return false;
     if (copy_n) memcpy(dst, tmp.data(), copy_n * sizeof(WCHAR));
     dst[copy_n] = 0;
+    return true;
 }
 
 struct CapWindowState {
@@ -411,11 +418,17 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return (LRESULT)ud;
     }
     case WM_CAP_DRIVER_CONNECT_: {
-        WORD idx = (WORD)wp;
+        if (wp >= MAX_VFW_DRIVERS) return FALSE;
+        UINT idx = (UINT)wp;
         V4lDriverInfo info;
         if (!query_v4l_driver(idx, info)) return FALSE;
-        int fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        int fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return FALSE;
+        struct stat sb {};
+        if (fstat(fd, &sb) < 0 || !S_ISCHR(sb.st_mode)) {
+            close(fd);
+            return FALSE;
+        }
 
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
@@ -462,10 +475,9 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pthread_mutex_unlock(&g_cap_lock);
         if (!connected) return FALSE;
         if (msg == WM_CAP_DRIVER_GET_NAMEA_ || msg == WM_CAP_DRIVER_GET_VERSIONA_)
-            copy_utf8_to_ansi(val, (LPSTR)lp, (INT)wp);
+            return copy_utf8_to_ansi(val, (LPSTR)lp, (INT)wp) ? TRUE : FALSE;
         else
-            copy_utf8_to_wide(val, (LPWSTR)lp, (INT)wp);
-        return TRUE;
+            return copy_utf8_to_wide(val, (LPWSTR)lp, (INT)wp) ? TRUE : FALSE;
     }
     case WM_CAP_DRIVER_GET_CAPS_: {
         if (wp < sizeof(CAPDRIVERCAPS_) || !lp || !tt_mem_writable((void *)lp, sizeof(CAPDRIVERCAPS_)))
@@ -494,7 +506,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 BITMAPINFOHEADER_ bih {};
                 memcpy(&bih, st->video_fmt.data(), sizeof bih);
                 status.uiImageWidth = bih.biWidth > 0 ? (UINT)bih.biWidth : 0;
-                status.uiImageHeight = bih.biHeight >= 0 ? (UINT)bih.biHeight : (UINT)(-bih.biHeight);
+                status.uiImageHeight = bih.biHeight >= 0 ? (UINT)bih.biHeight : (UINT)(0u - (UINT)bih.biHeight);
             }
             status.fLiveWindow = st->preview ? TRUE : FALSE;
             status.fOverlayWindow = st->overlay ? TRUE : FALSE;
@@ -525,7 +537,8 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         BITMAPINFOHEADER_ bih {};
         memcpy(&bih, (const void *)lp, sizeof bih);
         if (bih.biSize < sizeof(BITMAPINFOHEADER_) || bih.biSize > (DWORD)wp ||
-            bih.biWidth <= 0 || bih.biHeight == 0)
+            bih.biWidth <= 0 || bih.biHeight == 0 ||
+            bih.biHeight == std::numeric_limits<LONG>::min())
             return FALSE;
         std::vector<uint8_t> fmt((size_t)wp);
         memcpy(fmt.data(), (const void *)lp, (size_t)wp);
@@ -642,8 +655,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             s.resize((size_t)ulen);
             tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), s.data(), ulen);
         }
-        copy_utf8_to_ansi(s, (LPSTR)lp, (INT)wp);
-        return TRUE;
+        return copy_utf8_to_ansi(s, (LPSTR)lp, (INT)wp) ? TRUE : FALSE;
     }
     case WM_CAP_FILE_GET_CAPTURE_FILEW_: {
         if (!lp || (INT)wp <= 0) return FALSE;
@@ -819,23 +831,23 @@ static HWND WINAPI tt_capCreateCaptureWindowA(LPCSTR lpszWindowName, DWORD dwSty
     return tt_capCreateCaptureWindowW(title_ptr, dwStyle, x, y, nWidth, nHeight, hwndParent, nID);
 }
 
-static BOOL WINAPI tt_capGetDriverDescriptionW(WORD wDriverIndex, LPWSTR lpszName, INT cbName,
+static BOOL WINAPI tt_capGetDriverDescriptionW(UINT wDriverIndex, LPWSTR lpszName, INT cbName,
                                                LPWSTR lpszVer, INT cbVer)
 {
     V4lDriverInfo info;
     if (!query_v4l_driver(wDriverIndex, info)) return FALSE;
-    copy_utf8_to_wide(info.name, lpszName, cbName);
-    copy_utf8_to_wide(info.version, lpszVer, cbVer);
+    if (!copy_utf8_to_wide(info.name, lpszName, cbName)) return FALSE;
+    if (!copy_utf8_to_wide(info.version, lpszVer, cbVer)) return FALSE;
     return TRUE;
 }
 
-static BOOL WINAPI tt_capGetDriverDescriptionA(WORD wDriverIndex, LPSTR lpszName, INT cbName,
+static BOOL WINAPI tt_capGetDriverDescriptionA(UINT wDriverIndex, LPSTR lpszName, INT cbName,
                                                LPSTR lpszVer, INT cbVer)
 {
     V4lDriverInfo info;
     if (!query_v4l_driver(wDriverIndex, info)) return FALSE;
-    copy_utf8_to_ansi(info.name, lpszName, cbName);
-    copy_utf8_to_ansi(info.version, lpszVer, cbVer);
+    if (!copy_utf8_to_ansi(info.name, lpszName, cbName)) return FALSE;
+    if (!copy_utf8_to_ansi(info.version, lpszVer, cbVer)) return FALSE;
     return TRUE;
 }
 

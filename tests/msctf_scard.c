@@ -192,6 +192,58 @@ static const ITfEditSessionVtbl g_es_vtbl = {
     es_QI, es_AddRef, es_Release, es_DoEditSession
 };
 
+typedef struct {
+    ITfDocumentMgr *dm;
+    volatile LONG stop;
+    int enum_ok;
+} EnumStressArgs;
+
+static DWORD WINAPI enum_stress_proc(void *arg)
+{
+    EnumStressArgs *a = (EnumStressArgs *)arg;
+    while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
+        IEnumTfContexts *ec = NULL;
+        if (ITfDocumentMgr_EnumContexts(a->dm, &ec) == S_OK && ec) {
+            ITfContext *ctxs[2] = { NULL, NULL };
+            ULONG fetched = 0;
+            if (SUCCEEDED(IEnumTfContexts_Next(ec, 2, ctxs, &fetched))) {
+                for (ULONG i = 0; i < fetched; i++)
+                    if (ctxs[i]) ITfContext_Release(ctxs[i]);
+                a->enum_ok++;
+            }
+            IEnumTfContexts_Release(ec);
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    HRESULT (WINAPI *pCreateTm)(ITfThreadMgr **);
+    HRESULT (WINAPI *pGetTm)(ITfThreadMgr **);
+    ITfThreadMgr *leaked_tm;
+    int init_was_null;
+    int created_ok;
+} ThreadExitTmArgs;
+
+static DWORD WINAPI thread_exit_tm_proc(void *arg)
+{
+    ThreadExitTmArgs *a = (ThreadExitTmArgs *)arg;
+    ITfThreadMgr *tm = (ITfThreadMgr *)(uintptr_t)0xdeadbeef;
+    if (a->pGetTm(&tm) == S_OK && tm == NULL)
+        a->init_was_null = 1;
+    if (a->pCreateTm(&tm) == S_OK && tm != NULL) {
+        ITfDocumentMgr *dm = NULL;
+        if (ITfThreadMgr_CreateDocumentMgr(tm, &dm) == S_OK && dm) {
+            ITfThreadMgr_SetFocus(tm, dm);
+            ITfDocumentMgr_Release(dm);
+            a->created_ok = 1;
+        }
+        /* Intentionally hand reference back to main thread so thread exits with tm still alive */
+        a->leaked_tm = tm;
+    }
+    return 0;
+}
+
 /* ================================================================== msctf.dll tests */
 
 static void test_msctf(void)
@@ -319,6 +371,25 @@ static void test_msctf(void)
     top = (ITfContext *)(uintptr_t)0xdead;
     CHECK(ITfDocumentMgr_GetTop(dm, &top) == S_OK && top == NULL);
 
+    /* Concurrent Push/Pop vs EnumContexts UAF regression */
+    {
+        EnumStressArgs esa = { dm, 0, 0 };
+        HANDLE eth = CreateThread(NULL, 0, enum_stress_proc, &esa, 0, NULL);
+        CHECK(eth != NULL);
+        for (int i = 0; i < 400; i++) {
+            ITfContext *sc = NULL;
+            TfEditCookie sec = 0;
+            if (ITfDocumentMgr_CreateContext(dm, tid, 0, NULL, &sc, &sec) == S_OK && sc) {
+                ITfDocumentMgr_Push(dm, sc);
+                ITfDocumentMgr_Pop(dm, TF_POPF_ALL);
+                ITfContext_Release(sc);
+            }
+        }
+        InterlockedExchange(&esa.stop, 1);
+        if (eth) { WaitForSingleObject(eth, 5000); CloseHandle(eth); }
+        CHECK(esa.enum_ok > 0);
+    }
+
     CHECK(ITfThreadMgr_SetFocus(tm, NULL) == S_OK);
     CHECK(ITfSource_UnadviseSink(src, sink_cookie) == S_OK);
     ITfSource_Release(src);
@@ -390,6 +461,45 @@ static void test_msctf(void)
     ITfThreadMgrEx_Release(tmex);
     ITfThreadMgr_Release(tm);
 
+    /* Ref-cycle regression: releasing dm & tm without clearing focus/AssociateFocus must break cycle */
+    {
+        ITfThreadMgr *ctm = NULL;
+        ITfDocumentMgr *cdm = NULL, *cprev = NULL;
+        CHECK(pTF_CreateThreadMgr(&ctm) == S_OK && ctm != NULL);
+        CHECK(ITfThreadMgr_CreateDocumentMgr(ctm, &cdm) == S_OK && cdm != NULL);
+        CHECK(ITfThreadMgr_SetFocus(ctm, cdm) == S_OK);
+        CHECK(ITfThreadMgr_AssociateFocus(ctm, (HWND)(uintptr_t)0x99990, cdm, &cprev) == S_OK && cprev == NULL);
+        ITfDocumentMgr_Release(cdm);
+        ITfThreadMgr_Release(ctm);
+        ITfThreadMgr *after = (ITfThreadMgr *)(uintptr_t)0xdeadbeef;
+        CHECK(pTF_GetThreadMgr(&after) == S_OK && after == NULL);
+    }
+
+    /* Thread-exit TLS cleanup regression: worker exiting with active focus detaches & clears focus */
+    {
+        ThreadExitTmArgs ta = { pTF_CreateThreadMgr, pTF_GetThreadMgr, NULL, 0, 0 };
+        HANDLE wth = CreateThread(NULL, 0, thread_exit_tm_proc, &ta, 0, NULL);
+        CHECK(wth != NULL);
+        if (wth) { WaitForSingleObject(wth, 5000); CloseHandle(wth); }
+        CHECK(ta.init_was_null == 1 && ta.created_ok == 1 && ta.leaked_tm != NULL);
+        if (ta.leaked_tm) {
+            /* pthread_key_t destructors run right after Win32 thread handle signals */
+            ITfDocumentMgr *f = (ITfDocumentMgr *)(uintptr_t)0xdeadbeef;
+            for (int tries = 0; tries < 50; tries++) {
+                f = (ITfDocumentMgr *)(uintptr_t)0xdeadbeef;
+                if (ITfThreadMgr_GetFocus(ta.leaked_tm, &f) == S_OK && f == NULL)
+                    break;
+                if (f && f != (ITfDocumentMgr *)(uintptr_t)0xdeadbeef)
+                    ITfDocumentMgr_Release(f);
+                Sleep(10);
+            }
+            CHECK(f == NULL);
+            if (f && f != (ITfDocumentMgr *)(uintptr_t)0xdeadbeef)
+                ITfDocumentMgr_Release(f);
+            ITfThreadMgr_Release(ta.leaked_tm);
+        }
+    }
+
     /* InputProcessorProfiles + InputProcessorProfileMgr */
     ITfInputProcessorProfiles *ipp = NULL;
     CHECK(pTF_CreateIPP(&ipp) == S_OK && ipp != NULL);
@@ -401,6 +511,12 @@ static void test_msctf(void)
     CoTaskMemFree(langs);
     CHECK(ITfInputProcessorProfiles_Register(ipp, &TEST_CLSID_TIP) == S_OK);
     CHECK(ITfInputProcessorProfiles_AddLanguageProfile(ipp, &TEST_CLSID_TIP, 0x0409, &TEST_GUID_PROF, L"TestTIP", 7, NULL, 0, 0) == S_OK);
+    CHECK(ITfInputProcessorProfiles_ActivateLanguageProfile(ipp, &TEST_CLSID_TIP, 0x0409, &TEST_GUID_PROF) == S_OK);
+    /* Invalid ActivateLanguageProfile must return E_INVALIDARG without clearing previously active profile */
+    CHECK(ITfInputProcessorProfiles_ActivateLanguageProfile(ipp, &TEST_CLSID_TIP, 0x0409, &TEST_GUID_CAT) == E_INVALIDARG);
+    GUID cur_prof = { 0 };
+    CHECK(ITfInputProcessorProfiles_GetActiveLanguageProfile(ipp, &TEST_CLSID_TIP, &lang, &cur_prof) == S_OK &&
+          IsEqualGUID(&cur_prof, &TEST_GUID_PROF));
     BSTR prof_desc = NULL;
     CHECK(ITfInputProcessorProfiles_GetLanguageProfileDescription(ipp, &TEST_CLSID_TIP, 0x0409, &TEST_GUID_PROF, &prof_desc) == S_OK &&
           prof_desc && wcscmp(prof_desc, L"TestTIP") == 0);
@@ -507,6 +623,13 @@ static void test_msctf(void)
     HKL mhkl = NULL;
     WCHAR mdesc[64] = { 0 };
     CHECK(pTF_GetMlngHKL(0, &mhkl, mdesc, 64) == TRUE && mhkl != NULL && mdesc[0] != 0);
+    /* cchDesc > 4096 must clamp instead of failing */
+    WCHAR *big_desc = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8192 * sizeof(WCHAR));
+    CHECK(big_desc != NULL);
+    if (big_desc) {
+        CHECK(pTF_GetMlngHKL(0, &mhkl, big_desc, 8192) == TRUE && big_desc[0] != 0);
+        HeapFree(GetProcessHeap(), 0, big_desc);
+    }
     CHECK(pTF_GetMlngIconIndex(0) >= 0);
     CHECK(pTF_GetMlngIconIndex(9999) == -1);
     BOOL is_winlogon = TRUE;
@@ -640,6 +763,11 @@ static void test_winscard(void)
     DWORD auto_len = SCARD_AUTOALLOCATE;
     CHECK(pListRdrsW(ctx, NULL, (LPWSTR)&auto_rdr, &auto_len) == SCARD_S_SUCCESS && auto_rdr != NULL &&
           wcscmp(auto_rdr, L"Titania Virtual Reader 0") == 0);
+    /* Freeing with a different valid SCARDCONTEXT must fail with SCARD_E_INVALID_PARAMETER */
+    SCARDCONTEXT ctx2 = 0;
+    CHECK(pEstablish(SCARD_SCOPE_USER, NULL, NULL, &ctx2) == SCARD_S_SUCCESS && ctx2 != 0);
+    CHECK(pFreeMem(ctx2, auto_rdr) == (LONG)SCARD_E_INVALID_PARAMETER);
+    CHECK(pRelease(ctx2) == SCARD_S_SUCCESS);
     CHECK(pFreeMem(ctx, auto_rdr) == SCARD_S_SUCCESS);
     /* Double-free must fail cleanly with SCARD_E_INVALID_PARAMETER */
     CHECK(pFreeMem(ctx, auto_rdr) == (LONG)SCARD_E_INVALID_PARAMETER);
@@ -669,6 +797,10 @@ static void test_winscard(void)
     WCHAR cards_buf[128];
     DWORD cards_len = 128;
     CHECK(pListCardsW(ctx, atr_match, &TEST_GUID_IFACE, 1, cards_buf, &cards_len) == SCARD_S_SUCCESS &&
+          wcscmp(cards_buf, L"TitaniaTestCard") == 0);
+    /* rgguidInterfaces == NULL with nonzero cguidInterfaceCount must ignore count per MSDN */
+    cards_len = 128;
+    CHECK(pListCardsW(ctx, atr_match, NULL, 5, cards_buf, &cards_len) == SCARD_S_SUCCESS &&
           wcscmp(cards_buf, L"TitaniaTestCard") == 0);
     cards_len = 128;
     CHECK(pListCardsW(ctx, atr_nomatch, NULL, 0, cards_buf, &cards_len) == SCARD_S_SUCCESS && cards_buf[0] == 0);
@@ -700,12 +832,12 @@ static void test_winscard(void)
     rs[0].dwCurrentState = rs[0].dwEventState & ~SCARD_STATE_CHANGED;
     CHECK(pGetStatusChangeW(ctx, 40, rs, 1) == (LONG)SCARD_E_TIMEOUT);
 
-    /* Concurrent SCardCancel wakes blocking SCardGetStatusChangeW */
+    /* Concurrent SCardCancel wakes blocking SCardGetStatusChangeW (including near-overflow timeout) */
     CancelArgs ca = { ctx, pCancel };
     HANDLE th = CreateThread(NULL, 0, cancel_thread_proc, &ca, 0, NULL);
     CHECK(th != NULL);
     DWORD t_start = GetTickCount();
-    LONG cancel_rc = pGetStatusChangeW(ctx, 10000, rs, 1);
+    LONG cancel_rc = pGetStatusChangeW(ctx, 0xFFFFFFFEu, rs, 1);
     DWORD t_elapsed = GetTickCount() - t_start;
     if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     CHECK(cancel_rc == (LONG)SCARD_E_CANCELLED && t_elapsed < 5000);
@@ -763,19 +895,28 @@ static void test_avicap32(void)
 
     HWND (WINAPI *pCreateA)(LPCSTR, DWORD, INT, INT, INT, INT, HWND, INT) = (void *)GetProcAddress(h, "capCreateCaptureWindowA");
     HWND (WINAPI *pCreateW)(LPCWSTR, DWORD, INT, INT, INT, INT, HWND, INT) = (void *)GetProcAddress(h, "capCreateCaptureWindowW");
-    BOOL (WINAPI *pGetDescA)(WORD, LPSTR, INT, LPSTR, INT) = (void *)GetProcAddress(h, "capGetDriverDescriptionA");
-    BOOL (WINAPI *pGetDescW)(WORD, LPWSTR, INT, LPWSTR, INT) = (void *)GetProcAddress(h, "capGetDriverDescriptionW");
+    BOOL (WINAPI *pGetDescA)(UINT, LPSTR, INT, LPSTR, INT) = (void *)GetProcAddress(h, "capGetDriverDescriptionA");
+    BOOL (WINAPI *pGetDescW)(UINT, LPWSTR, INT, LPWSTR, INT) = (void *)GetProcAddress(h, "capGetDriverDescriptionW");
     CHECK(pCreateA && pCreateW && pGetDescA && pGetDescW);
 
-    /* Driver description: out-of-range must cleanly return FALSE; index 0 may succeed if host has /dev/video0 */
+    /* Driver description: out-of-range (incl. 0x10000 truncation check) must cleanly return FALSE */
     char nameA[128] = { 0 }, verA[128] = { 0 };
     WCHAR nameW[128] = { 0 }, verW[128] = { 0 };
     CHECK(pGetDescA(99, nameA, 128, verA, 128) == FALSE);
     CHECK(pGetDescW(99, nameW, 128, verW, 128) == FALSE);
+    CHECK(pGetDescA(0x10000u, nameA, 128, verA, 128) == FALSE);
+    CHECK(pGetDescW(0x10000u, nameW, 128, verW, 128) == FALSE);
     BOOL has0A = pGetDescA(0, nameA, 128, verA, 128);
     BOOL has0W = pGetDescW(0, nameW, 128, verW, 128);
     CHECK(has0A == has0W);
     if (has0A) CHECK(nameA[0] != 0 && nameW[0] != 0);
+
+    void *ro_buf = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(ro_buf != NULL);
+    if (ro_buf && has0A) {
+        CHECK(pGetDescA(0, (LPSTR)ro_buf, 128, verA, 128) == FALSE);
+        CHECK(pGetDescW(0, (LPWSTR)ro_buf, 128, verW, 128) == FALSE);
+    }
 
     /* Capture window W */
     HWND hw = pCreateW(L"TitaniaCapW", WS_POPUP, 0, 0, 320, 240, NULL, 101);
@@ -808,15 +949,29 @@ static void test_avicap32(void)
         CHECK(SendMessageW(hw, WM_CAP_GET_VIDEOFORMAT, sizeof bih, (LPARAM)&bih) == (LRESULT)sizeof(BITMAPINFOHEADER));
         CHECK(bih.biWidth == 640 && bih.biHeight == 480);
 
+        /* Reject biHeight == INT_MIN, allow negative top-down height */
+        bih.biHeight = (LONG)0x80000000u;
+        CHECK(SendMessageW(hw, WM_CAP_SET_VIDEOFORMAT, sizeof bih, (LPARAM)&bih) == FALSE);
+        bih.biHeight = -480;
+        CHECK(SendMessageW(hw, WM_CAP_SET_VIDEOFORMAT, sizeof bih, (LPARAM)&bih) == TRUE);
+
+        /* Reject truncated WPARAM driver index 0x10000 */
+        CHECK(SendMessageW(hw, WM_CAP_DRIVER_CONNECT, (WPARAM)0x10000u, 0) == FALSE);
+
         WCHAR capfile[128] = { 0 };
         CHECK(SendMessageW(hw, WM_CAP_FILE_SET_CAPTURE_FILEW, 0, (LPARAM)L"C:\\test.avi") == TRUE);
         CHECK(SendMessageW(hw, WM_CAP_FILE_GET_CAPTURE_FILEW, 128, (LPARAM)capfile) == TRUE &&
               wcscmp(capfile, L"C:\\test.avi") == 0);
+        if (ro_buf) {
+            CHECK(SendMessageW(hw, WM_CAP_FILE_GET_CAPTURE_FILEA, 128, (LPARAM)ro_buf) == FALSE);
+            CHECK(SendMessageW(hw, WM_CAP_FILE_GET_CAPTURE_FILEW, 128, (LPARAM)ro_buf) == FALSE);
+        }
 
         /* Disconnecting when not connected returns FALSE cleanly */
         CHECK(SendMessageW(hw, WM_CAP_DRIVER_DISCONNECT, 0, 0) == FALSE);
         CHECK(DestroyWindow(hw) == TRUE);
     }
+    if (ro_buf) VirtualFree(ro_buf, 0, MEM_RELEASE);
 
     /* Capture window A */
     HWND ha = pCreateA("TitaniaCapA", WS_POPUP, 0, 0, 160, 120, NULL, 102);

@@ -1169,7 +1169,7 @@ public:
 
 class DocumentMgrImpl final : public ITfDocumentMgr_ {
     LONG refs_ = 1;
-    ThreadMgrImpl *tm_ = nullptr; /* holds a ref to ThreadMgrImpl */
+    ThreadMgrImpl *tm_ = nullptr; /* weak back-pointer guarded by g_dm_ctx_lock (breaks tm <-> dm cycle) */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ITfContext_ *stack_[2] = { nullptr, nullptr }; /* [0] = top, [1] = base when 2 pushed */
     std::vector<ContextImpl *> owned_ctxs_; /* guarded by g_dm_ctx_lock */
@@ -1181,6 +1181,9 @@ class DocumentMgrImpl final : public ITfDocumentMgr_ {
 public:
     explicit DocumentMgrImpl(ThreadMgrImpl *tm);
     ~DocumentMgrImpl();
+
+    void clear_tm_locked() { tm_ = nullptr; }
+    ThreadMgrImpl *lock_tm();
 
     bool try_addref()
     {
@@ -1269,10 +1272,11 @@ public:
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         std::vector<ITfContext_ *> list;
         pthread_mutex_lock(&lock_);
-        if (stack_[0]) list.push_back(stack_[0]);
-        if (stack_[1]) list.push_back(stack_[1]);
+        if (stack_[0]) { stack_[0]->AddRef(); list.push_back(stack_[0]); }
+        if (stack_[1]) { stack_[1]->AddRef(); list.push_back(stack_[1]); }
         pthread_mutex_unlock(&lock_);
-        auto *e = new (std::nothrow) TfObjEnum<IEnumTfContexts_, ITfContext_, &IID_IEnumTfContexts_>(std::move(list));
+        auto *e = new (std::nothrow) TfObjEnum<IEnumTfContexts_, ITfContext_, &IID_IEnumTfContexts_>(list);
+        for (auto *c : list) c->Release();
         if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
         *ppEnum = e;
         return S_OK;
@@ -1668,18 +1672,30 @@ public:
         obj_inc();
     }
 
-    ~ThreadMgrImpl()
+    ~ThreadMgrImpl();
+
+    void detach_thread_state()
     {
-        if (focus_) focus_->Release();
-        for (auto &kv : hwnd_focus_) if (kv.second) kv.second->Release();
+        ITfDocumentMgr_ *old_focus = nullptr;
+        std::vector<ITfDocumentMgr_ *> old_hwnds;
+        std::vector<ITfKeyEventSink_ *> old_ksinks;
+        std::vector<IUnknown *> old_ssinks;
+        pthread_mutex_lock(&lock_);
+        old_focus = focus_;
+        focus_ = nullptr;
+        for (auto &kv : hwnd_focus_) if (kv.second) old_hwnds.push_back(kv.second);
         hwnd_focus_.clear();
-        for (auto &e : key_sinks_) if (e.sink) e.sink->Release();
+        for (auto &e : key_sinks_) if (e.sink) old_ksinks.push_back(e.sink);
         key_sinks_.clear();
-        for (auto &e : single_sinks_) if (e.second) e.second->Release();
+        fg_key_tid_ = 0;
+        for (auto &e : single_sinks_) if (e.second) old_ssinks.push_back(e.second);
         single_sinks_.clear();
-        if (comp_mgr_) comp_mgr_->Release();
-        pthread_mutex_destroy(&lock_);
-        obj_dec();
+        pthread_mutex_unlock(&lock_);
+
+        if (old_focus) old_focus->Release();
+        for (auto *dm : old_hwnds) dm->Release();
+        for (auto *ks : old_ksinks) ks->Release();
+        for (auto *ss : old_ssinks) ss->Release();
     }
 
     bool try_addref()
@@ -1700,11 +1716,10 @@ public:
         return f;
     }
 
-    void remove_doc(DocumentMgrImpl *dm)
+    void add_doc_locked(DocumentMgrImpl *dm) { docs_.push_back(dm); }
+    void remove_doc_locked(DocumentMgrImpl *dm)
     {
-        pthread_mutex_lock(&lock_);
         docs_.erase(std::remove(docs_.begin(), docs_.end(), dm), docs_.end());
-        pthread_mutex_unlock(&lock_);
     }
 
     void notify_init_dm(ITfDocumentMgr_ *dm)
@@ -1817,34 +1832,8 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI CreateDocumentMgr(ITfDocumentMgr_ **ppdim) override
-    {
-        if (!ppdim || !tt_mem_writable(ppdim, sizeof(void *))) return E_INVALIDARG;
-        *ppdim = nullptr;
-        DocumentMgrImpl *dm = new (std::nothrow) DocumentMgrImpl(this);
-        if (!dm) return E_OUTOFMEMORY;
-        pthread_mutex_lock(&lock_);
-        docs_.push_back(dm);
-        pthread_mutex_unlock(&lock_);
-        *ppdim = dm;
-        return S_OK;
-    }
-
-    HRESULT WINAPI EnumDocumentMgrs(IEnumTfDocumentMgrs_ **ppEnum) override
-    {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        std::vector<ITfDocumentMgr_ *> list;
-        pthread_mutex_lock(&lock_);
-        for (DocumentMgrImpl *dm : docs_) {
-            if (dm->try_addref()) list.push_back(dm);
-        }
-        pthread_mutex_unlock(&lock_);
-        auto *e = new (std::nothrow) TfObjEnum<IEnumTfDocumentMgrs_, ITfDocumentMgr_, &IID_IEnumTfDocumentMgrs_>(list);
-        for (auto *dm : list) dm->Release();
-        if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
-        *ppEnum = e;
-        return S_OK;
-    }
+    HRESULT WINAPI CreateDocumentMgr(ITfDocumentMgr_ **ppdim) override;
+    HRESULT WINAPI EnumDocumentMgrs(IEnumTfDocumentMgrs_ **ppEnum) override;
 
     HRESULT WINAPI GetFocus(ITfDocumentMgr_ **ppdimFocus) override
     {
@@ -1952,9 +1941,34 @@ public:
 
 static pthread_mutex_t g_tm_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, ThreadMgrImpl *> g_thread_mgrs;
+static pthread_once_t g_tm_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_tm_tls_key;
 static pthread_mutex_t g_client_id_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<GUID, TfClientId, GuidLess> g_client_ids;
 static TfClientId g_next_clsid_tid = 0x1000u;
+
+static void tm_thread_exit_cleanup(void *arg)
+{
+    DWORD tid = (DWORD)(uintptr_t)arg;
+    if (!tid) return;
+    ThreadMgrImpl *tm = nullptr;
+    pthread_mutex_lock(&g_tm_lock);
+    auto it = g_thread_mgrs.find(tid);
+    if (it != g_thread_mgrs.end()) {
+        if (it->second->try_addref()) tm = it->second;
+        g_thread_mgrs.erase(it);
+    }
+    pthread_mutex_unlock(&g_tm_lock);
+    if (tm) {
+        tm->detach_thread_state();
+        tm->Release();
+    }
+}
+
+static void init_tm_tls_key(void)
+{
+    pthread_key_create(&g_tm_tls_key, tm_thread_exit_cleanup);
+}
 
 HRESULT WINAPI ThreadMgrImpl::ClientIdTearOff::GetClientId(const GUID &rclsid, TfClientId *ptid)
 {
@@ -2002,6 +2016,7 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
     DWORD tid = current_tid();
 
     ThreadMgrImpl *tm = nullptr;
+    bool created = false;
     pthread_mutex_lock(&g_tm_lock);
     auto it = g_thread_mgrs.find(tid);
     if (it != g_thread_mgrs.end() && it->second->try_addref()) {
@@ -2013,8 +2028,14 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
             return E_OUTOFMEMORY;
         }
         g_thread_mgrs[tid] = tm;
+        created = true;
     }
     pthread_mutex_unlock(&g_tm_lock);
+
+    if (created) {
+        pthread_once(&g_tm_tls_once, init_tm_tls_key);
+        pthread_setspecific(g_tm_tls_key, (void *)(uintptr_t)tid);
+    }
 
     if (!tm) return S_OK;
     HRESULT hr = tm->QueryInterface(iid, out);
@@ -2023,6 +2044,45 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
 }
 
 static pthread_mutex_t g_dm_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+ThreadMgrImpl::~ThreadMgrImpl()
+{
+    pthread_mutex_lock(&g_dm_ctx_lock);
+    for (DocumentMgrImpl *dm : docs_) dm->clear_tm_locked();
+    docs_.clear();
+    pthread_mutex_unlock(&g_dm_ctx_lock);
+
+    detach_thread_state();
+    if (comp_mgr_) comp_mgr_->Release();
+    pthread_mutex_destroy(&lock_);
+    obj_dec();
+}
+
+HRESULT WINAPI ThreadMgrImpl::CreateDocumentMgr(ITfDocumentMgr_ **ppdim)
+{
+    if (!ppdim || !tt_mem_writable(ppdim, sizeof(void *))) return E_INVALIDARG;
+    *ppdim = nullptr;
+    DocumentMgrImpl *dm = new (std::nothrow) DocumentMgrImpl(this);
+    if (!dm) return E_OUTOFMEMORY;
+    *ppdim = dm;
+    return S_OK;
+}
+
+HRESULT WINAPI ThreadMgrImpl::EnumDocumentMgrs(IEnumTfDocumentMgrs_ **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+    std::vector<ITfDocumentMgr_ *> list;
+    pthread_mutex_lock(&g_dm_ctx_lock);
+    for (DocumentMgrImpl *dm : docs_) {
+        if (dm->try_addref()) list.push_back(dm);
+    }
+    pthread_mutex_unlock(&g_dm_ctx_lock);
+    auto *e = new (std::nothrow) TfObjEnum<IEnumTfDocumentMgrs_, ITfDocumentMgr_, &IID_IEnumTfDocumentMgrs_>(list);
+    for (auto *dm : list) dm->Release();
+    if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
+    *ppEnum = e;
+    return S_OK;
+}
 
 ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm)
     : owner_tid_(tidOwner), dm_(dm),
@@ -2073,6 +2133,15 @@ ULONG WINAPI DocumentMgrImpl::Release()
     return (ULONG)r;
 }
 
+ThreadMgrImpl *DocumentMgrImpl::lock_tm()
+{
+    ThreadMgrImpl *tm = nullptr;
+    pthread_mutex_lock(&g_dm_ctx_lock);
+    if (tm_ && tm_->try_addref()) tm = tm_;
+    pthread_mutex_unlock(&g_dm_ctx_lock);
+    return tm;
+}
+
 DocumentMgrImpl::DocumentMgrImpl(ThreadMgrImpl *tm)
     : tm_(tm),
       comp_mgr_(new (std::nothrow) CompartmentMgrImpl(false)),
@@ -2080,7 +2149,11 @@ DocumentMgrImpl::DocumentMgrImpl(ThreadMgrImpl *tm)
       comp_tearoff_(this, comp_mgr_)
 {
     obj_inc();
-    if (tm_) tm_->AddRef();
+    if (tm_) {
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        tm_->add_doc_locked(this);
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+    }
 }
 
 DocumentMgrImpl::~DocumentMgrImpl()
@@ -2088,8 +2161,11 @@ DocumentMgrImpl::~DocumentMgrImpl()
     pthread_mutex_lock(&g_dm_ctx_lock);
     for (ContextImpl *c : owned_ctxs_) c->clear_dm_locked();
     owned_ctxs_.clear();
+    if (tm_) {
+        tm_->remove_doc_locked(this);
+        tm_ = nullptr;
+    }
     pthread_mutex_unlock(&g_dm_ctx_lock);
-    if (tm_) tm_->remove_doc(this);
     for (int i = 0; i < 2; i++) {
         if (stack_[i]) {
             stack_[i]->Release();
@@ -2097,7 +2173,6 @@ DocumentMgrImpl::~DocumentMgrImpl()
         }
     }
     if (comp_mgr_) comp_mgr_->Release();
-    if (tm_) tm_->Release();
     pthread_mutex_destroy(&lock_);
     obj_dec();
 }
@@ -2119,12 +2194,15 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
     was_empty = (stack_[0] == nullptr);
     stack_[1] = stack_[0];
     stack_[0] = ctx;
+    ctx->AddRef(); /* keep alive across post-unlock notifications against concurrent Pop */
     pthread_mutex_unlock(&lock_);
 
-    if (tm_) {
-        if (was_empty) tm_->notify_init_dm(this);
-        tm_->notify_push_ctx(ctx);
+    if (ThreadMgrImpl *tm = lock_tm()) {
+        if (was_empty) tm->notify_init_dm(this);
+        tm->notify_push_ctx(ctx);
+        tm->Release();
     }
+    ctx->Release();
     return S_OK;
 }
 
@@ -2141,15 +2219,19 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
         stack_[1] = nullptr;
         pthread_mutex_unlock(&lock_);
 
+        ThreadMgrImpl *tm = lock_tm();
         if (c0) {
-            if (tm_) tm_->notify_pop_ctx(c0);
+            if (tm) tm->notify_pop_ctx(c0);
             c0->Release();
         }
         if (c1) {
-            if (tm_) tm_->notify_pop_ctx(c1);
+            if (tm) tm->notify_pop_ctx(c1);
             c1->Release();
         }
-        if (tm_) tm_->notify_uninit_dm(this);
+        if (tm) {
+            tm->notify_uninit_dm(this);
+            tm->Release();
+        }
         return S_OK;
     }
 
@@ -2164,7 +2246,10 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     stack_[1] = nullptr;
     pthread_mutex_unlock(&lock_);
 
-    if (tm_) tm_->notify_pop_ctx(popped);
+    if (ThreadMgrImpl *tm = lock_tm()) {
+        tm->notify_pop_ctx(popped);
+        tm->Release();
+    }
     popped->Release();
     return S_OK;
 }
@@ -2466,17 +2551,23 @@ public:
     HRESULT WINAPI ActivateLanguageProfile(const GUID &rclsid, LANGID langid, const GUID &guidProfiles) override
     {
         pthread_mutex_lock(&g_ipp_lock);
-        bool found = false;
-        for (auto &p : g_profiles) {
+        bool exists = false;
+        for (const auto &p : g_profiles) {
             if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfiles) {
-                p.active = true;
-                found = true;
-            } else if (p.clsid == rclsid) {
-                p.active = false;
+                exists = true;
+                break;
             }
         }
+        if (!exists) {
+            pthread_mutex_unlock(&g_ipp_lock);
+            return E_INVALIDARG;
+        }
+        for (auto &p : g_profiles) {
+            if (p.clsid == rclsid)
+                p.active = (p.langid == langid && p.guidProfile == guidProfiles);
+        }
         pthread_mutex_unlock(&g_ipp_lock);
-        return found ? S_OK : E_INVALIDARG;
+        return S_OK;
     }
 
     HRESULT WINAPI GetActiveLanguageProfile(const GUID &rclsid, LANGID *plangid, GUID *pguidProfile) override
@@ -2913,8 +3004,10 @@ public:
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
         auto copy = items_;
+        for (auto *i : copy) i->AddRef();
         pthread_mutex_unlock(&lock_);
-        auto *e = new (std::nothrow) TfObjEnum<IEnumTfLangBarItems_, ITfLangBarItem_, &IID_IEnumTfLangBarItems_>(std::move(copy));
+        auto *e = new (std::nothrow) TfObjEnum<IEnumTfLangBarItems_, ITfLangBarItem_, &IID_IEnumTfLangBarItems_>(copy);
+        for (auto *i : copy) i->Release();
         if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
         *ppEnum = e;
         return S_OK;
@@ -3610,10 +3703,11 @@ static BOOL WINAPI tt_TF_GetMlngHKL(UINT iIndex, HKL_ *phkl, WCHAR *pszDesc, UIN
         *phkl = h;
     }
     if (pszDesc && cchDesc > 0) {
-        if (cchDesc > 4096 || !tt_mem_writable(pszDesc, (size_t)cchDesc * sizeof(WCHAR)))
-            return FALSE;
         static const WCHAR def_desc[] = { 'E','n','g','l','i','s','h',' ','(','U','S',')', 0 };
-        size_t n = std::min((size_t)(cchDesc - 1), (size_t)12);
+        size_t cap = std::min((size_t)cchDesc, (size_t)4096);
+        size_t n = std::min(cap - 1, (size_t)12);
+        if (!tt_mem_writable(pszDesc, (n + 1) * sizeof(WCHAR)))
+            return FALSE;
         memcpy(pszDesc, def_desc, n * sizeof(WCHAR));
         pszDesc[n] = 0;
     }
@@ -3665,7 +3759,7 @@ static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp) { (void)pszApp; return FALSE;
 static HANDLE WINAPI tt_TF_GetLangIcon(LANGID langid, WCHAR *pszDesc, UINT cchDesc)
 {
     (void)langid;
-    if (pszDesc && cchDesc > 0 && cchDesc <= 4096 && tt_mem_writable(pszDesc, (size_t)cchDesc * sizeof(WCHAR)))
+    if (pszDesc && cchDesc > 0 && tt_mem_writable(pszDesc, sizeof(WCHAR)))
         pszDesc[0] = 0;
     return nullptr;
 }
