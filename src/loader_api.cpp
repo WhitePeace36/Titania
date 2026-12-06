@@ -1,5 +1,6 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
+#include "fingerprint.h"
 
 /* ------------------------------------------------------------------ kernel32 module exports */
 
@@ -688,39 +689,57 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     free(path);
     return r;
 }
-/* There is only one process; *size is in characters, without the terminator. PROCESS_NAME_NATIVE
- * would want an NT device path, the Win32 path is returned for it too. */
-/* the image of the process a handle refers to: ours, or another Titania process (proclist.cpp) */
-static WCHAR *image_of(HANDLE process)
+/* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
+/* the image of the process a handle refers to: ours, another Titania process, or a live Linux parent (proclist.cpp) */
+static WCHAR *image_of(HANDLE process, DWORD *err = NULL)
 {
-    extern DWORD tt_spawn_pid(HANDLE h);
     extern WCHAR *tt_process_image_path(DWORD pid);
-    DWORD pid = process == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(process);
-    if (!pid) pid = (DWORD)getpid();
-    return tt_process_image_path(pid);
+    DWORD pid;
+    if (process == (HANDLE)(LONG_PTR)-1) {
+        pid = (DWORD)getpid();
+    } else {
+        tt::Ref o = tt::handle(process, TT_OBJ_PROCESS);
+        if (!o) { if (err) *err = ERROR_INVALID_HANDLE; return NULL; }
+        if (!tt_process_access_ok(process, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
+            if (err) *err = ERROR_ACCESS_DENIED;
+            return NULL;
+        }
+        pid = (DWORD)o->u.process.pid;
+    }
+    WCHAR *img = tt_process_image_path(pid);
+    if (!img && err) *err = ERROR_ACCESS_DENIED;
+    return img;
+}
+static bool query_process_image(HANDLE process, DWORD flags, std::u16string &out)
+{
+    if (flags & ~1u /* PROCESS_NAME_NATIVE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    DWORD err = 0;
+    WCHAR *img = image_of(process, &err);
+    if (!img) { tt_set_last_error(err ? err : ERROR_ACCESS_DENIED); return false; }
+    out.assign((const char16_t *)img);
+    free(img);
+    if ((flags & 1u) && out.size() > 2) out = tt_fp::nt_path(out);
+    return true;
 }
 static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
 {
-    (void)flags;
-    if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *img = image_of(process);
-    if (!img) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* a host process, not a Windows one */
-    size_t n = tt_wcslen(img);
-    if (n + 1 > *size) { free(img); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, img, (n + 1) * 2);
-    free(img);
+    if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string img;
+    if (!query_process_image(process, flags, img)) return FALSE;
+    size_t n = img.size();
+    if (n + 1 > *size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, img.c_str(), (n + 1) * 2);
     *size = (DWORD)n;
     return TRUE;
 }
 WCHAR *tt_image_of_handle(HANDLE process) { return image_of(process); }
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
-    (void)flags;
-    if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *img = image_of(process);
-    if (!img) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    char *s = tt_w2acp(img, -1);
-    free(img);
+    if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string img;
+    if (!query_process_image(process, flags, img)) return FALSE;
+    char *s = tt_w2acp((const WCHAR *)img.c_str(), -1);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t n = strlen(s);
     BOOL ok = n + 1 <= *size;
     if (ok) { memcpy(buf, s, n + 1); *size = (DWORD)n; } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
