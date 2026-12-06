@@ -261,3 +261,5 @@ tests/p2_sec_439.c      ^p2_sec_439\b
 src/advpack.cpp         ^(setupapi|p2_inst_440|export_parity|builtin)\b
 src/difxapi.cpp         ^(p2_inst_440|setupapi|export_parity|builtin)\b
 tests/p2_inst_440.c     ^p2_inst_440\b
+src/p2_inst_ext.cpp     ^(p2_diag_441|export_parity|builtin)\b
+tests/p2_diag_441.c     ^p2_diag_441\b

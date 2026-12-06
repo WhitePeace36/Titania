@@ -2545,6 +2545,30 @@ static void test_dbghelp_413(void)
     lctx.stop_at = 2;
     CHECK(pSymEnumLinesW(proc, base, NULL, NULL, cb_enum_lines_w, &lctx) && lctx.count == 2);
 
+    /* Topic 441: SymEnumSourceFiles(W), SymEnumSourceLines(W), SymEnumTypes(W)/ByName(W),
+     * SymAddSymbol(W), SymSearch(W), SymMatchString*, SymMatchFileName*, SymSrvGetFileIndex* */
+    typedef BOOL (WINAPI *pfn_EnumSrcFilesA)(HANDLE, ULONG64, PCSTR, void *, PVOID);
+    typedef BOOL (WINAPI *pfn_EnumSrcLinesA)(HANDLE, ULONG64, PCSTR, PCSTR, DWORD, DWORD, void *, PVOID);
+    typedef BOOL (WINAPI *pfn_EnumTypesA)(HANDLE, ULONG64, void *, PVOID);
+    typedef BOOL (WINAPI *pfn_EnumTypesByNameA)(HANDLE, ULONG64, PCSTR, void *, PVOID);
+    typedef BOOL (WINAPI *pfn_AddSymA)(HANDLE, ULONG64, PCSTR, DWORD64, DWORD, DWORD);
+    typedef BOOL (WINAPI *pfn_MatchStrA)(PCSTR, PCSTR, BOOL);
+    typedef BOOL (WINAPI *pfn_MatchFileA)(PCSTR, PCSTR, PSTR *, PSTR *);
+    pfn_EnumSrcFilesA pEnumSrc = (pfn_EnumSrcFilesA)GetProcAddress(dh, "SymEnumSourceFiles");
+    pfn_EnumSrcLinesA pEnumSrcL = (pfn_EnumSrcLinesA)GetProcAddress(dh, "SymEnumSourceLines");
+    pfn_EnumTypesA pEnumTypes = (pfn_EnumTypesA)GetProcAddress(dh, "SymEnumTypes");
+    pfn_EnumTypesByNameA pEnumTypesBN = (pfn_EnumTypesByNameA)GetProcAddress(dh, "SymEnumTypesByName");
+    pfn_AddSymA pAddSym = (pfn_AddSymA)GetProcAddress(dh, "SymAddSymbol");
+    pfn_MatchStrA pMatchStr = (pfn_MatchStrA)GetProcAddress(dh, "SymMatchString");
+    pfn_MatchFileA pMatchFile = (pfn_MatchFileA)GetProcAddress(dh, "SymMatchFileName");
+    CHECK(pEnumSrc && pEnumSrcL && pEnumTypes && pEnumTypesBN && pAddSym && pMatchStr && pMatchFile);
+    memset(&lctx, 0, sizeof(lctx));
+    CHECK(pEnumSrcL(proc, base, NULL, "*util_413*", 42, 0, cb_enum_lines_a, &lctx) && lctx.count == 1 && lctx.lines[0] == 42);
+    CHECK(pAddSym(proc, base, "added_sym_441", base + 0x1200, 32, 0));
+    CHECK(pMatchStr("added_sym_441", "added_*441", TRUE) && !pMatchStr("added_sym_441", "ADDED_*", TRUE) &&
+          pMatchStr("added_sym_441", "ADDED_*", FALSE));
+    CHECK(pMatchFile("C:\\src\\util_413.c", "src/UTIL_413.c", NULL, NULL));
+
     CHECK(SymUnloadModule64(proc, base));
 
     /* Cleanup temp files and directories */

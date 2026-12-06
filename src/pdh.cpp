@@ -2626,6 +2626,21 @@ static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
     return PDH_CSTATUS_VALID_DATA_;
 }
 
+static WINAPI PDH_STATUS tt_PdhVbAddCounter(void *q, const char *path, void **out)
+{
+    return tt_PdhAddCounterA(q, path, 0, out);
+}
+
+static WINAPI double tt_PdhVbGetDoubleCounterValue(void *hc, PDH_STATUS *counter_status)
+{
+    if (counter_status && !tt_mem_writable(counter_status, sizeof(PDH_STATUS)))
+        return 0.0;
+    PDH_FMT_COUNTERVALUE_ val = {};
+    PDH_STATUS st = tt_PdhGetFormattedCounterValue(hc, PDH_FMT_DOUBLE_, nullptr, &val);
+    if (counter_status) *counter_status = st;
+    return (st == PDH_CSTATUS_VALID_DATA_) ? val.doubleValue : 0.0;
+}
+
 TT_EXPORTS("pdh", pdh,
     { "PdhOpenQuery", (void *)tt_PdhOpenQueryW },
     TT_X(PdhOpenQueryW), TT_X(PdhOpenQueryA),
@@ -2655,4 +2670,5 @@ TT_EXPORTS("pdh", pdh,
     TT_X(PdhGetDefaultPerfObjectA), TT_X(PdhGetDefaultPerfObjectW),
     TT_X(PdhGetDefaultPerfCounterA), TT_X(PdhGetDefaultPerfCounterW),
     TT_X(PdhGetLogFileTypeA), TT_X(PdhGetLogFileTypeW),
+    TT_X(PdhVbAddCounter), TT_X(PdhVbGetDoubleCounterValue),
     TT_X(PdhRemoveCounter), TT_X(PdhCloseQuery))

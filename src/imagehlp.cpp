@@ -2101,6 +2101,422 @@ static WINAPI BOOL tt_ReBaseImage(const char *CurrentImageName, const char *Symb
     return TRUE;
 }
 
+/* ---- RemoveRelocations / RemovePrivateCvSymbolic / SplitSymbols / UpdateDebugInfoFile(Ex) ---- */
+
+struct IMAGE_SEPARATE_DEBUG_HEADER_ {
+    WORD  Signature;
+    WORD  Flags;
+    WORD  Machine;
+    WORD  Characteristics;
+    DWORD TimeDateStamp;
+    DWORD CheckSum;
+    DWORD ImageBase;
+    DWORD SizeOfImage;
+    DWORD NumberOfSections;
+    DWORD ExportedNamesSize;
+    DWORD DebugDirectorySize;
+    DWORD SectionAlignment;
+    DWORD Reserved[2];
+};
+static_assert(sizeof(IMAGE_SEPARATE_DEBUG_HEADER_) == 48, "IMAGE_SEPARATE_DEBUG_HEADER ABI size");
+
+constexpr WORD  IMAGE_SEPARATE_DEBUG_SIG_   = 0x4944u; /* "DI" */
+constexpr WORD  IMAGE_FILE_DEBUG_STRIPPED_  = 0x0200u;
+constexpr DWORD SPLITSYM_REMOVE_PRIVATE_    = 0x00000001u;
+constexpr DWORD SPLITSYM_EXTRACT_ALL_       = 0x00000002u;
+constexpr DWORD SPLITSYM_SYMBOLPATH_IS_SRC_ = 0x00000004u;
+
+static WINAPI void tt_RemoveRelocations(char *ImageName)
+{
+    std::string img_name;
+    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    LOADED_IMAGE_ li = {};
+    if (!tt_MapAndLoad(img_name.c_str(), nullptr, &li, TRUE, FALSE))
+        return;
+    PeInfo pe;
+    if (!parse_pe_mem(li.MappedAddress, li.SizeOfImage, pe, true)) {
+        li.fReadOnly = TRUE;
+        tt_UnMapAndLoad(&li);
+        tt_set_last_error(ERROR_BAD_FORMAT_);
+        return;
+    }
+    /* Clear base relocation data directory entry and mark IMAGE_FILE_RELOCS_STRIPPED */
+    if (pe.num_rva > DIR_BASERELOC_) {
+        uint64_t dd_off = pe.opt_off + (pe.is_pe64 ? 112u : 96u) + DIR_BASERELOC_ * 8u;
+        if (dd_off + 8u <= li.SizeOfImage) {
+            wr32(li.MappedAddress + dd_off, 0);
+            wr32(li.MappedAddress + dd_off + 4u, 0);
+        }
+    }
+    uint16_t chars = rd16(li.MappedAddress + pe.e_lfanew + 22u);
+    chars |= IMAGE_FILE_RELOCS_STRIPPED_;
+    wr16(li.MappedAddress + pe.e_lfanew + 22u, chars);
+    tt_UnMapAndLoad(&li);
+}
+
+static bool is_private_cv_subsection(uint16_t sst)
+{
+    /* Private CodeView OMF subsection types stripped when creating public symbols:
+     * sstSrcModule (0x127), sstLibraries (0x128), sstAlignSym (0x125), sstStaticSym (0x134),
+     * sstFileIndex (0x133), sstGlobalTypes (0x12B), sstPreComp (0x12F) */
+    switch (sst) {
+    case 0x125: case 0x127: case 0x128: case 0x12B: case 0x12F: case 0x133: case 0x134:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugData, ULONG *NewDebugSize)
+{
+    if (!DebugData || !NewDebugData || !NewDebugSize ||
+        !tt_mem_writable(NewDebugData, sizeof(char *)) || !tt_mem_writable(NewDebugSize, sizeof(ULONG)) ||
+        !tt_mem_readable(DebugData, 8)) {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    *NewDebugData = nullptr;
+    *NewDebugSize = 0;
+
+    const uint8_t *base = (const uint8_t *)DebugData;
+    /* Recognize NB09 / NB11 CodeView OMF directory blobs */
+    if (memcmp(base, "NB09", 4) != 0 && memcmp(base, "NB11", 4) != 0)
+        return fail(ERROR_INVALID_DATA);
+
+    uint32_t lfo_dir = rd32(base + 4);
+    if (lfo_dir < 8 || lfo_dir > 64u * 1024u * 1024u) return fail(ERROR_INVALID_DATA);
+    if (!tt_mem_readable(base + lfo_dir, 16)) return fail(ERROR_INVALID_DATA);
+
+    uint16_t cb_dir_hdr = rd16(base + lfo_dir);
+    uint16_t cb_dir_entry = rd16(base + lfo_dir + 2);
+    uint32_t c_dir = rd32(base + lfo_dir + 4);
+    if (cb_dir_hdr < 16 || cb_dir_entry < 12 || c_dir > 65536u)
+        return fail(ERROR_INVALID_DATA);
+
+    uint64_t dir_entries_off = 0, entries_bytes = 0;
+    if (!tt::checked_add((uint64_t)lfo_dir, (uint64_t)cb_dir_hdr, &dir_entries_off) ||
+        !tt::checked_mul((uint64_t)c_dir, (uint64_t)cb_dir_entry, &entries_bytes) ||
+        entries_bytes > 16u * 1024u * 1024u)
+        return fail(ERROR_INVALID_DATA);
+    if (!tt_mem_readable(base + dir_entries_off, (size_t)entries_bytes))
+        return fail(ERROR_INVALID_DATA);
+
+    struct SubEntry { uint16_t sst, imod; uint32_t lfo, cb; };
+    std::vector<SubEntry> kept;
+    kept.reserve(c_dir);
+    uint64_t payload_total = 0;
+    for (uint32_t i = 0; i < c_dir; i++) {
+        const uint8_t *ep = base + dir_entries_off + (size_t)i * cb_dir_entry;
+        SubEntry e = { rd16(ep), rd16(ep + 2), rd32(ep + 4), rd32(ep + 8) };
+        if (is_private_cv_subsection(e.sst)) continue;
+        uint64_t e_end = 0;
+        if (e.cb > 64u * 1024u * 1024u || !tt::checked_add((uint64_t)e.lfo, (uint64_t)e.cb, &e_end) ||
+            !tt_mem_readable(base + e.lfo, e.cb))
+            return fail(ERROR_INVALID_DATA);
+        uint64_t padded = ((uint64_t)e.cb + 3ull) & ~3ull;
+        if (!tt::checked_add(payload_total, padded, &payload_total) || payload_total > 64u * 1024u * 1024u)
+            return fail(ERROR_INVALID_DATA);
+        kept.push_back(e);
+    }
+
+    uint64_t new_dir_off = 8u + payload_total;
+    uint64_t new_total = new_dir_off + 16u + (uint64_t)kept.size() * 12u;
+    if (new_total > (uint64_t)UINT32_MAX) return fail(ERROR_INVALID_DATA);
+
+    typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
+    auto pVAlloc = (valloc_t)tt_builtin_lookup("kernel32", "VirtualAlloc");
+    uint8_t *out = pVAlloc ? (uint8_t *)pVAlloc(nullptr, (SIZE_T)new_total, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) : nullptr;
+    if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
+
+    memcpy(out, base, 4);
+    wr32(out + 4, (uint32_t)new_dir_off);
+    uint32_t cur = 8;
+    std::vector<uint32_t> new_lfos;
+    new_lfos.reserve(kept.size());
+    for (const auto &e : kept) {
+        new_lfos.push_back(cur);
+        if (e.cb) memcpy(out + cur, base + e.lfo, e.cb);
+        cur = (cur + e.cb + 3u) & ~3u;
+    }
+    wr16(out + new_dir_off + 0, 16);
+    wr16(out + new_dir_off + 2, 12);
+    wr32(out + new_dir_off + 4, (uint32_t)kept.size());
+    wr32(out + new_dir_off + 8, 0);
+    wr32(out + new_dir_off + 12, 0);
+    for (size_t i = 0; i < kept.size(); i++) {
+        uint8_t *dp = out + new_dir_off + 16u + i * 12u;
+        wr16(dp + 0, kept[i].sst);
+        wr16(dp + 2, kept[i].imod);
+        wr32(dp + 4, new_lfos[i]);
+        wr32(dp + 8, kept[i].cb);
+    }
+    *NewDebugData = (char *)out;
+    *NewDebugSize = (ULONG)new_total;
+    return TRUE;
+}
+
+static std::string base_filename_a(const std::string &path)
+{
+    size_t s = path.find_last_of("\\/");
+    return (s == std::string::npos) ? path : path.substr(s + 1);
+}
+
+static std::string replace_ext_dbg(const std::string &fname)
+{
+    size_t dot = fname.rfind('.');
+    if (dot == std::string::npos) return fname + ".dbg";
+    return fname.substr(0, dot) + ".dbg";
+}
+
+static bool write_host_file_exact(const std::string &unix_path, const uint8_t *data, size_t len)
+{
+    int fd;
+    do { fd = open(unix_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n;
+        do { n = write(fd, data + off, len - off); } while (n < 0 && errno == EINTR);
+        if (n <= 0) { close(fd); return false; }
+        off += (size_t)n;
+    }
+    close(fd);
+    return true;
+}
+
+static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, char *SymbolFilePath, ULONG Flags)
+{
+    (void)SPLITSYM_REMOVE_PRIVATE_;
+    (void)SPLITSYM_EXTRACT_ALL_;
+    std::string img_name, sym_path;
+    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty())
+        return fail(ERROR_INVALID_PARAMETER);
+    if (SymbolsPath && !copy_guest_cstr(SymbolsPath, sym_path))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (SymbolFilePath && !tt_mem_writable(SymbolFilePath, 1))
+        return fail(ERROR_INVALID_PARAMETER);
+
+    LOADED_IMAGE_ li = {};
+    if (!tt_MapAndLoad(img_name.c_str(), nullptr, &li, TRUE, FALSE))
+        return FALSE;
+
+    auto abort_unmod = [&](DWORD err) -> BOOL {
+        li.fReadOnly = TRUE;
+        tt_UnMapAndLoad(&li);
+        return fail(err);
+    };
+
+    PeInfo pe;
+    if (!parse_pe_mem(li.MappedAddress, li.SizeOfImage, pe, true))
+        return abort_unmod(ERROR_BAD_FORMAT_);
+
+    if (pe.characteristics & IMAGE_FILE_DEBUG_STRIPPED_)
+        return abort_unmod(ERROR_ALREADY_EXISTS);
+
+    /* Collect debug directory entries from the PE */
+    std::vector<IMAGE_DEBUG_DIRECTORY_> dbg_dirs;
+    std::vector<std::vector<uint8_t>> dbg_payloads;
+    if (pe.num_rva > DIR_DEBUG_ && pe.dirs[DIR_DEBUG_].VirtualAddress && pe.dirs[DIR_DEBUG_].Size >= sizeof(IMAGE_DEBUG_DIRECTORY_)) {
+        uint64_t dbg_off = 0, dbg_end = 0;
+        if (rva_to_file_offset(pe.sections, li.SizeOfImage, pe.dirs[DIR_DEBUG_].VirtualAddress, dbg_off, &dbg_end)) {
+            uint64_t avail = std::min<uint64_t>(pe.dirs[DIR_DEBUG_].Size, dbg_end - dbg_off);
+            uint32_t cnt = (uint32_t)(avail / sizeof(IMAGE_DEBUG_DIRECTORY_));
+            if (cnt > 64) cnt = 64;
+            for (uint32_t i = 0; i < cnt; i++) {
+                IMAGE_DEBUG_DIRECTORY_ d;
+                memcpy(&d, li.MappedAddress + dbg_off + (size_t)i * sizeof(d), sizeof d);
+                std::vector<uint8_t> payload;
+                if (d.SizeOfData && d.PointerToRawData &&
+                    (uint64_t)d.PointerToRawData + d.SizeOfData <= li.SizeOfImage) {
+                    payload.assign(li.MappedAddress + d.PointerToRawData,
+                                   li.MappedAddress + d.PointerToRawData + d.SizeOfData);
+                }
+                dbg_dirs.push_back(d);
+                dbg_payloads.push_back(std::move(payload));
+            }
+        }
+    }
+
+    /* Build destination .dbg Windows path */
+    std::string base_fn = base_filename_a(img_name);
+    std::string dbg_fn = replace_ext_dbg(base_fn);
+    std::string out_win;
+    if (sym_path.empty()) {
+        size_t s = img_name.find_last_of("\\/");
+        out_win = (s == std::string::npos) ? dbg_fn : (img_name.substr(0, s + 1) + dbg_fn);
+    } else {
+        out_win = sym_path;
+        if (out_win.back() != '\\' && out_win.back() != '/') out_win.push_back('\\');
+        out_win += dbg_fn;
+    }
+
+    /* Construct IMAGE_SEPARATE_DEBUG_HEADER + section headers + debug dirs + payloads */
+    IMAGE_SEPARATE_DEBUG_HEADER_ hdr = {};
+    hdr.Signature = IMAGE_SEPARATE_DEBUG_SIG_;
+    hdr.Flags = 0;
+    hdr.Machine = rd16(li.MappedAddress + pe.e_lfanew + 4u);
+    hdr.Characteristics = pe.characteristics;
+    hdr.TimeDateStamp = rd32(li.MappedAddress + pe.e_lfanew + 8u);
+    hdr.CheckSum = rd32(li.MappedAddress + pe.opt_off + 64u);
+    hdr.ImageBase = (DWORD)pe.image_base;
+    hdr.SizeOfImage = pe.size_of_image;
+    hdr.NumberOfSections = (DWORD)pe.sections.size();
+    hdr.ExportedNamesSize = 0;
+    hdr.DebugDirectorySize = (DWORD)(dbg_dirs.size() * sizeof(IMAGE_DEBUG_DIRECTORY_));
+    hdr.SectionAlignment = rd32(li.MappedAddress + pe.opt_off + 32u);
+
+    uint32_t data_off = (uint32_t)(sizeof(hdr) + pe.sections.size() * 40u + hdr.DebugDirectorySize);
+    for (size_t i = 0; i < dbg_dirs.size(); i++) {
+        if (!dbg_payloads[i].empty()) {
+            dbg_dirs[i].PointerToRawData = data_off;
+            dbg_dirs[i].SizeOfData = (DWORD)dbg_payloads[i].size();
+            data_off += (DWORD)dbg_payloads[i].size();
+        } else {
+            dbg_dirs[i].PointerToRawData = 0;
+            dbg_dirs[i].SizeOfData = 0;
+        }
+    }
+
+    std::vector<uint8_t> dbg_blob;
+    dbg_blob.reserve(data_off);
+    auto append_raw = [&](const void *p, size_t n) {
+        const uint8_t *bp = (const uint8_t *)p;
+        dbg_blob.insert(dbg_blob.end(), bp, bp + n);
+    };
+    append_raw(&hdr, sizeof hdr);
+    uint64_t sec_table_off = pe.opt_off + rd16(li.MappedAddress + pe.e_lfanew + 20u);
+    if (sec_table_off + pe.sections.size() * 40u <= li.SizeOfImage)
+        append_raw(li.MappedAddress + sec_table_off, pe.sections.size() * 40u);
+    for (const auto &d : dbg_dirs) append_raw(&d, sizeof d);
+    for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
+
+    char *unix_out = tt_win_to_unix(out_win.c_str());
+    bool wrote = unix_out && write_host_file_exact(unix_out, dbg_blob.data(), dbg_blob.size());
+    free(unix_out);
+    if (!wrote) return abort_unmod(ERROR_PATH_NOT_FOUND);
+
+    if (!(Flags & SPLITSYM_SYMBOLPATH_IS_SRC_)) {
+        uint16_t chars = rd16(li.MappedAddress + pe.e_lfanew + 22u);
+        chars |= IMAGE_FILE_DEBUG_STRIPPED_;
+        wr16(li.MappedAddress + pe.e_lfanew + 22u, chars);
+    } else {
+        li.fReadOnly = TRUE;
+    }
+
+    tt_UnMapAndLoad(&li);
+    if (SymbolFilePath) {
+        if (!tt_mem_writable(SymbolFilePath, out_win.size() + 1)) return fail(ERROR_INSUFFICIENT_BUFFER);
+        memcpy(SymbolFilePath, out_win.c_str(), out_win.size() + 1);
+    }
+    return TRUE;
+}
+
+static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *SymbolPath,
+                                        char *DebugFilePath, const void *NtHeaders,
+                                        bool check_old_csum, DWORD OldChecksum)
+{
+    std::string img_name, sym_path;
+    if (!copy_guest_cstr(ImageFileName, img_name) || img_name.empty() || !NtHeaders ||
+        !tt_mem_readable(NtHeaders, 4 + sizeof(IMAGE_FILE_HEADER_) + 80)) {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (SymbolPath && !copy_guest_cstr(SymbolPath, sym_path))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (DebugFilePath && !tt_mem_writable(DebugFilePath, 1))
+        return fail(ERROR_INVALID_PARAMETER);
+
+    const uint8_t *nt = (const uint8_t *)NtHeaders;
+    if (rd32(nt) != IMAGE_NT_SIG_) return fail(ERROR_BAD_FORMAT_);
+    WORD opt_magic = rd16(nt + 24);
+    if (opt_magic != IMAGE_OPT32_MAGIC_ && opt_magic != IMAGE_OPT64_MAGIC_)
+        return fail(ERROR_BAD_FORMAT_);
+
+    DWORD new_ts = rd32(nt + 8);
+    DWORD new_imgbase = (opt_magic == IMAGE_OPT64_MAGIC_) ? (DWORD)rd64(nt + 24 + 24) : rd32(nt + 24 + 28);
+    DWORD new_imgsz = rd32(nt + 24 + 56);
+    DWORD new_csum = rd32(nt + 24 + 64);
+
+    std::string base_fn = base_filename_a(img_name);
+    std::string dbg_fn = replace_ext_dbg(base_fn);
+    std::vector<std::string> candidates;
+    if (!sym_path.empty()) {
+        size_t pos = 0;
+        while (pos <= sym_path.size()) {
+            size_t semi = sym_path.find(';', pos);
+            std::string dir = (semi == std::string::npos) ? sym_path.substr(pos) : sym_path.substr(pos, semi - pos);
+            if (!dir.empty()) {
+                if (dir.back() != '\\' && dir.back() != '/') dir.push_back('\\');
+                candidates.push_back(dir + dbg_fn);
+            }
+            if (semi == std::string::npos) break;
+            pos = semi + 1;
+        }
+    }
+    size_t slash = img_name.find_last_of("\\/");
+    candidates.push_back((slash == std::string::npos) ? dbg_fn : (img_name.substr(0, slash + 1) + dbg_fn));
+
+    std::string found_win, found_unix;
+    for (const auto &c : candidates) {
+        char *u = tt_win_to_unix(c.c_str());
+        if (!u) continue;
+        struct stat st;
+        if (stat(u, &st) == 0 && S_ISREG(st.st_mode)) {
+            found_win = c;
+            found_unix = u;
+            free(u);
+            break;
+        }
+        free(u);
+    }
+    if (found_unix.empty()) return fail(ERROR_FILE_NOT_FOUND);
+
+    int fd;
+    do { fd = open(found_unix.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return fail(ERROR_ACCESS_DENIED);
+
+    IMAGE_SEPARATE_DEBUG_HEADER_ hdr = {};
+    ssize_t rn;
+    do { rn = pread(fd, &hdr, sizeof hdr, 0); } while (rn < 0 && errno == EINTR);
+    if (rn != (ssize_t)sizeof(hdr) || hdr.Signature != IMAGE_SEPARATE_DEBUG_SIG_) {
+        close(fd);
+        return fail(ERROR_BAD_FORMAT_);
+    }
+    if (check_old_csum && OldChecksum != 0 && hdr.CheckSum != OldChecksum) {
+        close(fd);
+        return fail(ERROR_INVALID_DATA);
+    }
+
+    hdr.TimeDateStamp = new_ts;
+    hdr.CheckSum = new_csum;
+    hdr.ImageBase = new_imgbase;
+    hdr.SizeOfImage = new_imgsz;
+
+    ssize_t wn;
+    do { wn = pwrite(fd, &hdr, sizeof hdr, 0); } while (wn < 0 && errno == EINTR);
+    close(fd);
+    if (wn != (ssize_t)sizeof(hdr)) return fail(29 /* ERROR_WRITE_FAULT */);
+
+    if (DebugFilePath) {
+        if (!tt_mem_writable(DebugFilePath, found_win.size() + 1)) return fail(ERROR_INSUFFICIENT_BUFFER);
+        memcpy(DebugFilePath, found_win.c_str(), found_win.size() + 1);
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UpdateDebugInfoFile(const char *ImageFileName, const char *SymbolPath,
+                                          char *DebugFilePath, void *NtHeaders)
+{
+    return update_debug_info_file_impl(ImageFileName, SymbolPath, DebugFilePath, NtHeaders, false, 0);
+}
+
+static WINAPI BOOL tt_UpdateDebugInfoFileEx(const char *ImageFileName, const char *SymbolPath,
+                                            char *DebugFilePath, void *NtHeaders, DWORD OldChecksum)
+{
+    return update_debug_info_file_impl(ImageFileName, SymbolPath, DebugFilePath, NtHeaders, true, OldChecksum);
+}
+
 } /* namespace */
 
 TT_EXPORTS("imagehlp", imagehlp_ext,
@@ -2121,5 +2537,10 @@ TT_EXPORTS("imagehlp", imagehlp_ext,
     TT_X(BindImage),
     TT_X(BindImageEx),
     TT_X(ReBaseImage),
-    TT_X(ReBaseImage64)
+    TT_X(ReBaseImage64),
+    TT_X(RemoveRelocations),
+    TT_X(RemovePrivateCvSymbolic),
+    TT_X(SplitSymbols),
+    TT_X(UpdateDebugInfoFile),
+    TT_X(UpdateDebugInfoFileEx)
 )

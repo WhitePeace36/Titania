@@ -2146,6 +2146,14 @@ static void test_rstrtmgr(void)
     CHECK(fn_start(&h1, 1, key) != ERROR_SUCCESS);
     CHECK(fn_end(0xDEAD1234u) == ERROR_INVALID_HANDLE);
     CHECK(fn_resheap(NULL) == ERROR_SUCCESS);
+    {
+        DWORD rsz = 65536;
+        CHECK(fn_resheap(&rsz) == ERROR_SUCCESS);
+        rsz = 512u * 1024u * 1024u;
+        CHECK(fn_resheap(&rsz) == ERROR_NOT_ENOUGH_MEMORY);
+        rsz = 0;
+        CHECK(fn_resheap(&rsz) == ERROR_SUCCESS);
+    }
 
     /* Start + Join session */
     CHECKR(fn_start(&h1, 0, key), ERROR_SUCCESS);

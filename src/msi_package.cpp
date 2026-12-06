@@ -3484,6 +3484,40 @@ static WINAPI UINT tt_MsiSetComponentStateW(DWORD h, const WCHAR *c, int s) { if
 static WINAPI UINT tt_MsiSetComponentStateA(DWORD h, const char *c, int s) { if (!c) return ERROR_INVALID_PARAMETER; return set_state(h, ansi_to_u16(c), s, false); }
 static WINAPI UINT tt_MsiSetFeatureStateW(DWORD h, const WCHAR *c, int s) { if (!c) return ERROR_INVALID_PARAMETER; return set_state(h, wz(c), s, true); }
 static WINAPI UINT tt_MsiSetFeatureStateA(DWORD h, const char *c, int s) { if (!c) return ERROR_INVALID_PARAMETER; return set_state(h, ansi_to_u16(c), s, true); }
+static UINT set_feature_attributes_impl(DWORD h, const ustr &feat, DWORD attrs)
+{
+    if (feat.empty()) return E_UNKNOWN_FEATURE;
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock l(p->lock);
+    if (p->prop(u"CostingComplete") == u"1")
+        return E_FUNCTION_FAILED;
+    auto it = p->features.find(feat);
+    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+    /* Map INSTALLFEATUREATTRIBUTE_* flags to msidbFeatureAttributes* bits */
+    int mapped = 0;
+    if (attrs & 0x02u /* INSTALLFEATUREATTRIBUTE_FAVORSOURCE */)            mapped |= 1;
+    if (attrs & 0x04u /* INSTALLFEATUREATTRIBUTE_FOLLOWPARENT */)           mapped |= 2;
+    if (attrs & 0x08u /* INSTALLFEATUREATTRIBUTE_FAVORADVERTISE */)         mapped |= 4;
+    if (attrs & 0x10u /* INSTALLFEATUREATTRIBUTE_DISALLOWADVERTISE */)      mapped |= 8;
+    if (attrs & 0x20u /* INSTALLFEATUREATTRIBUTE_NOUNSUPPORTEDADVERTISE */) mapped |= 32;
+    it->second.attrs = mapped;
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiSetFeatureAttributesW(DWORD h, const WCHAR *feat, DWORD attrs)
+{
+    ustr fw;
+    if (!feat) return E_UNKNOWN_FEATURE;
+    if (!probe_wstr(feat, fw)) return ERROR_INVALID_PARAMETER;
+    return set_feature_attributes_impl(h, fw, attrs);
+}
+static WINAPI UINT tt_MsiSetFeatureAttributesA(DWORD h, const char *feat, DWORD attrs)
+{
+    std::string fa;
+    if (!feat) return E_UNKNOWN_FEATURE;
+    if (!probe_astr(feat, fa)) return ERROR_INVALID_PARAMETER;
+    return set_feature_attributes_impl(h, ansi_to_u16(fa.c_str()), attrs);
+}
 static WINAPI UINT tt_MsiSetInstallLevel(DWORD h, int level)
 {
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_install_level(rh, level);
@@ -3687,7 +3721,8 @@ TT_EXPORTS("msi", msi_package,
     TT_X(MsiEvaluateConditionW), TT_X(MsiEvaluateConditionA), TT_X(MsiDoActionW), TT_X(MsiDoActionA), TT_X(MsiSequenceW), TT_X(MsiSequenceA),
     TT_X(MsiGetTargetPathW), TT_X(MsiGetTargetPathA), TT_X(MsiGetSourcePathW), TT_X(MsiGetSourcePathA), TT_X(MsiSetTargetPathW), TT_X(MsiSetTargetPathA),
     TT_X(MsiGetComponentStateW), TT_X(MsiGetComponentStateA), TT_X(MsiGetFeatureStateW), TT_X(MsiGetFeatureStateA),
-    TT_X(MsiSetComponentStateW), TT_X(MsiSetComponentStateA), TT_X(MsiSetFeatureStateW), TT_X(MsiSetFeatureStateA), TT_X(MsiSetInstallLevel),
+    TT_X(MsiSetComponentStateW), TT_X(MsiSetComponentStateA), TT_X(MsiSetFeatureStateW), TT_X(MsiSetFeatureStateA),
+    TT_X(MsiSetFeatureAttributesW), TT_X(MsiSetFeatureAttributesA), TT_X(MsiSetInstallLevel),
     TT_X(MsiGetMode), TT_X(MsiSetMode), TT_X(MsiGetLanguage), TT_X(MsiProcessMessage),
     TT_X(MsiGetFeatureCostW), TT_X(MsiGetFeatureCostA), TT_X(MsiEnumComponentCostsW), TT_X(MsiEnumComponentCostsA),
     TT_X(MsiGetFeatureInfoW), TT_X(MsiGetFeatureInfoA), TT_X(MsiGetFeatureValidStatesW), TT_X(MsiGetFeatureValidStatesA),

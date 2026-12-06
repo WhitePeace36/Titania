@@ -1234,9 +1234,49 @@ static WINAPI DWORD tt_RmGetFilterList(DWORD dwSessionHandle, BYTE *pbFilterBuf,
     return RM_ERR_SUCCESS;
 }
 
+static HANDLE rm_reserved_heap = nullptr;
+static DWORD  rm_reserved_heap_bytes = 0;
+
 static WINAPI DWORD tt_RmReserveHeap(DWORD *pSize)
 {
-    (void)pSize;
+    constexpr DWORD kDefaultReserve = 64u * 1024u;
+    constexpr DWORD kMaxReserve = 256u * 1024u * 1024u;
+    DWORD req = kDefaultReserve;
+    if (pSize) {
+        if (!tt_mem_readable(pSize, sizeof(DWORD)))
+            return RM_ERR_INVALID_PARAMETER;
+        req = *pSize;
+    }
+    if (req > kMaxReserve)
+        return RM_ERR_NOT_ENOUGH_MEMORY;
+
+    tt::ScopedLock lock(rm_lock);
+    if (req == 0) {
+        if (rm_reserved_heap) {
+            typedef BOOL (WINAPI *hdest_t)(HANDLE);
+            if (auto pDestroy = (hdest_t)tt_builtin_lookup("kernel32", "HeapDestroy"))
+                pDestroy(rm_reserved_heap);
+            rm_reserved_heap = nullptr;
+            rm_reserved_heap_bytes = 0;
+        }
+        return RM_ERR_SUCCESS;
+    }
+    if (rm_reserved_heap && rm_reserved_heap_bytes >= req)
+        return RM_ERR_SUCCESS;
+
+    typedef HANDLE (WINAPI *hcreate_t)(DWORD, SIZE_T, SIZE_T);
+    typedef BOOL   (WINAPI *hdest_t)(HANDLE);
+    auto pCreate = (hcreate_t)tt_builtin_lookup("kernel32", "HeapCreate");
+    auto pDestroy = (hdest_t)tt_builtin_lookup("kernel32", "HeapDestroy");
+    if (!pCreate)
+        return RM_ERR_NOT_ENOUGH_MEMORY;
+    HANDLE h = pCreate(0, (SIZE_T)req, 0);
+    if (!h)
+        return RM_ERR_NOT_ENOUGH_MEMORY;
+    if (rm_reserved_heap && pDestroy)
+        pDestroy(rm_reserved_heap);
+    rm_reserved_heap = h;
+    rm_reserved_heap_bytes = req;
     return RM_ERR_SUCCESS;
 }
 
