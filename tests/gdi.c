@@ -189,6 +189,27 @@ static void test_metafiles(void)
     CHECK(eh.rclBounds.left == 0 && eh.rclBounds.right == 63);
     WCHAR desc[16];
     CHECK(GetEnhMetaFileDescriptionW(emf, 16, desc) == 9 && !wcscmp(desc, L"app") && !wcscmp(desc + 4, L"pic"));
+    CHECK(GetEnhMetaFileDescriptionW(emf, 0, desc) == 0);
+    {   /* Topic 381: zero-count palette read when EMR_EOF offPalEntries sits at exact buffer end */
+        BYTE buf[108] = { 0 };
+        DWORD d;
+        d = 1; memcpy(buf + 0, &d, 4);        /* EMR_HEADER */
+        d = 88; memcpy(buf + 4, &d, 4);       /* nSize */
+        d = 0x464D4520; memcpy(buf + 40, &d, 4); /* ENHMETA_SIGNATURE */
+        d = 0x10000; memcpy(buf + 44, &d, 4); /* nVersion */
+        d = 108; memcpy(buf + 48, &d, 4);     /* nBytes */
+        d = 2; memcpy(buf + 52, &d, 4);       /* nRecords */
+        d = 1; memcpy(buf + 68, &d, 4);       /* nPalEntries */
+        d = 14; memcpy(buf + 88, &d, 4);      /* EMR_EOF */
+        d = 20; memcpy(buf + 92, &d, 4);      /* nSize */
+        d = 0; memcpy(buf + 96, &d, 4);       /* nPalEntries in EOF */
+        d = 20; memcpy(buf + 100, &d, 4);     /* offPalEntries == exact end of buffer */
+        d = 20; memcpy(buf + 104, &d, 4);     /* nSizeLast */
+        HENHMETAFILE ep = SetEnhMetaFileBits(sizeof buf, buf);
+        PALETTEENTRY pe = { 0 };
+        CHECK(ep && GetEnhMetaFilePaletteEntries(ep, 0, &pe) == 0 && GetEnhMetaFilePaletteEntries(ep, 1, &pe) == 0);
+        if (ep) DeleteEnhMetaFile(ep);
+    }
     RECT all = { 0, 0, 64, 64 };
     PatBlt(dc, 0, 0, 64, 64, WHITENESS);
     CHECK(PlayEnhMetaFile(dc, emf, &all));

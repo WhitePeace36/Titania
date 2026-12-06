@@ -530,6 +530,17 @@ static void proxy_tests(void)
         CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NAMED again");
     }
     CHECK(!default_session_reaches_server(), "request through the dead default proxy");
+    /* named proxy with NULL or empty bypass list (Topic 381: &b[20 + pl] OOB under -D_GLIBCXX_ASSERTIONS) */
+    pi.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY; pi.lpszProxy = (WCHAR *)L"127.0.0.1:1"; pi.lpszProxyBypass = NULL;
+    CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NAMED NULL bypass");
+    memset(&got, 0xcc, sizeof got);
+    CHECK(WinHttpGetDefaultProxyConfiguration(&got) && got.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && got.lpszProxy && !wcscmp(got.lpszProxy, L"127.0.0.1:1") && !got.lpszProxyBypass, "get NAMED NULL bypass");
+    GlobalFree(got.lpszProxy);
+    pi.lpszProxyBypass = (WCHAR *)L"";
+    CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NAMED empty bypass");
+    memset(&got, 0xcc, sizeof got);
+    CHECK(WinHttpGetDefaultProxyConfiguration(&got) && got.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && got.lpszProxy && !wcscmp(got.lpszProxy, L"127.0.0.1:1") && !got.lpszProxyBypass, "get NAMED empty bypass");
+    GlobalFree(got.lpszProxy);
     /* direct: the request gets through */
     pi.dwAccessType = WINHTTP_ACCESS_TYPE_NO_PROXY; pi.lpszProxy = NULL; pi.lpszProxyBypass = NULL;
     CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NO_PROXY");
