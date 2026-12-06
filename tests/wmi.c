@@ -1431,6 +1431,70 @@ static void test_sibling_454(IWbemLocator *loc, IWbemServices *svc)
         en = NULL;
         CHECK(IWbemServices_ExecQuery(svc, wql, qbad, 0, NULL, &en) == WBEM_E_INVALID_QUERY && !en);
         SysFreeString(qbad);
+
+        /* Round 1 H1: numeric coercion edge cases (empty string, NaN, array props, leading-zero decimal, ERANGE) */
+        {
+            const WCHAR *zero_row_queries[] = {
+                L"SELECT Name FROM Win32_SystemDriver WHERE ExitCode = ''",
+                L"SELECT Name FROM Win32_SystemDriver WHERE ExitCode = 'nan'",
+                L"SELECT Name FROM Win32_SystemDriver WHERE ExitCode <= 'nan'",
+                L"SELECT Name FROM Win32_SystemDriver WHERE ExitCode >= 'nan'",
+                L"SELECT Name FROM Win32_LogicalDisk WHERE Size = ''",
+                L"SELECT Name FROM Win32_SystemEnclosure WHERE ChassisTypes = 0",
+                L"SELECT Name FROM Win32_SystemDriver WHERE ExitCode = 99999999999999999999999999999",
+            };
+            for (unsigned i = 0; i < sizeof zero_row_queries / sizeof zero_row_queries[0]; i++) {
+                BSTR bq = SysAllocString(zero_row_queries[i]);
+                IEnumWbemClassObject *ze = NULL;
+                CHECK(IWbemServices_ExecQuery(svc, wql, bq, 0, NULL, &ze) == S_OK && ze);
+                if (ze) {
+                    IWbemClassObject *zo = NULL; ULONG zr = 0;
+                    CHECK(IEnumWbemClassObject_Next(ze, WBEM_INFINITE, 1, &zo, &zr) == WBEM_S_FALSE && zr == 0);
+                    if (zo) IWbemClassObject_Release(zo);
+                    IEnumWbemClassObject_Release(ze);
+                }
+                SysFreeString(bq);
+            }
+            /* Leading-zero decimal ('03' == 3, '08' == 8 — not octal!) */
+            BSTR qdec = SysAllocString(L"SELECT DeviceID FROM Win32_LogicalDisk WHERE DriveType = '03'");
+            IEnumWbemClassObject *de = NULL;
+            CHECK(IWbemServices_ExecQuery(svc, wql, qdec, 0, NULL, &de) == S_OK && de);
+            if (de) {
+                IWbemClassObject *do_ = NULL; ULONG dr = 0;
+                CHECK(IEnumWbemClassObject_Next(de, WBEM_INFINITE, 1, &do_, &dr) == S_OK && dr == 1);
+                if (do_) IWbemClassObject_Release(do_);
+                IEnumWbemClassObject_Release(de);
+            }
+            SysFreeString(qdec);
+            BSTR qdec8 = SysAllocString(L"SELECT Tag FROM Win32_PhysicalMemory WHERE FormFactor = '08'");
+            de = NULL;
+            CHECK(IWbemServices_ExecQuery(svc, wql, qdec8, 0, NULL, &de) == S_OK && de);
+            if (de) {
+                IWbemClassObject *do_ = NULL; ULONG dr = 0;
+                CHECK(IEnumWbemClassObject_Next(de, WBEM_INFINITE, 1, &do_, &dr) == S_OK && dr == 1);
+                if (do_) IWbemClassObject_Release(do_);
+                IEnumWbemClassObject_Release(de);
+            }
+            SysFreeString(qdec8);
+            /* L1: GetObjectText renders array properties as {...} rather than 0 */
+            BSTR qenc = SysAllocString(L"SELECT * FROM Win32_SystemEnclosure");
+            de = NULL;
+            CHECK(IWbemServices_ExecQuery(svc, wql, qenc, 0, NULL, &de) == S_OK && de);
+            if (de) {
+                IWbemClassObject *do_ = NULL; ULONG dr = 0;
+                if (IEnumWbemClassObject_Next(de, WBEM_INFINITE, 1, &do_, &dr) == S_OK && dr == 1) {
+                    BSTR mof = NULL;
+                    CHECK(IWbemClassObject_GetObjectText(do_, 0, &mof) == S_OK && mof != NULL);
+                    if (mof) {
+                        CHECK(wcsstr(mof, L"ChassisTypes = {") != NULL);
+                        SysFreeString(mof);
+                    }
+                    IWbemClassObject_Release(do_);
+                }
+                IEnumWbemClassObject_Release(de);
+            }
+            SysFreeString(qenc);
+        }
     }
 
     /* H6: Win32_NetworkAdapter.NetConnectionID uses Windows names (Ethernet / Wi-Fi), never Linux names */

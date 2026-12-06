@@ -99,6 +99,29 @@ static void add_watches(tt_dirwatch *w, const std::string &rel, int depth)
     }
     closedir(d);
 }
+static std::vector<std::pair<std::string, int>> watch_seed_dirs_unlocked(uint64_t id, const std::string &root, DWORD filter,
+                                                                         std::vector<std::pair<std::string, int>> seeds)
+{
+    uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
+                    IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW;
+    if (filter & NF_LAST_ACCESS) mask |= IN_ACCESS;
+    std::vector<std::pair<std::string, int>> next;
+    for (auto &sd : seeds) {
+        std::string cpath = sd.first.empty() ? root : root + "/" + sd.first;
+        pthread_mutex_lock(&dw_lock);
+        auto it = live.find(id);
+        if (it == live.end() || !it->second->subtree || it->second->wds.size() >= MAX_SUBDIRS) {
+            pthread_mutex_unlock(&dw_lock);
+            return {};
+        }
+        tt_dirwatch *w = it->second;
+        int wd = inotify_add_watch(w->ino, cpath.c_str(), mask);
+        if (wd >= 0) w->wds[wd] = sd.first;
+        pthread_mutex_unlock(&dw_lock);
+        if (wd >= 0 && sd.second <= 64) next.push_back(std::move(sd));
+    }
+    return next;
+}
 /* scan subdirectories outside dw_lock; pair each inotify_add_watch + w->wds.emplace briefly under dw_lock
  * (re-verifying watch liveness via id) so watcher never stalls global dw_lock on recursive directory scans. */
 static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD filter,
@@ -107,24 +130,7 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD fil
     uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
                     IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW;
     if (filter & NF_LAST_ACCESS) mask |= IN_ACCESS;
-    if (watch_seeds) {
-        std::vector<std::pair<std::string, int>> next;
-        for (auto &sd : stack) {
-            std::string cpath = sd.first.empty() ? root : root + "/" + sd.first;
-            pthread_mutex_lock(&dw_lock);
-            auto it = live.find(id);
-            if (it == live.end() || !it->second->subtree || it->second->wds.size() >= MAX_SUBDIRS) {
-                pthread_mutex_unlock(&dw_lock);
-                return;
-            }
-            tt_dirwatch *w = it->second;
-            int wd = inotify_add_watch(w->ino, cpath.c_str(), mask);
-            if (wd >= 0) w->wds[wd] = sd.first;
-            pthread_mutex_unlock(&dw_lock);
-            if (wd >= 0 && sd.second <= 64) next.push_back(std::move(sd));
-        }
-        stack = std::move(next);
-    }
+    if (watch_seeds) stack = watch_seed_dirs_unlocked(id, root, filter, std::move(stack));
     while (!stack.empty()) {
         auto [rel, depth] = std::move(stack.back());
         stack.pop_back();
@@ -402,8 +408,12 @@ static void *watcher(void *)
                 if (!new_dirs.empty()) { wid = w->id; wroot = w->root; wfilter = w->filter; }
             }
             pthread_mutex_unlock(&dw_lock);
-            if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), true);
+            /* Watch the immediate new dir(s) first (O(1), non-recursive) so a caller woken by comp can
+             * immediately create files inside the new dir without racing inotify_add_watch, then complete
+             * comp promptly BEFORE performing any recursive opendir/readdir subtree traversal. */
+            if (!new_dirs.empty()) new_dirs = watch_seed_dirs_unlocked(wid, wroot, wfilter, std::move(new_dirs));
             complete_unlocked(comp);
+            if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), false);
         }
     }
     return nullptr;

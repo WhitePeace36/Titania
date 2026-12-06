@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cmath>
 #include <cpuid.h>
 #include <dirent.h>
 #include <errno.h>
@@ -1042,6 +1043,49 @@ static bool parse_bool_lit(const std::string &s, bool &out)
     if (ieq(s, "false") || s == "0") { out = false; return true; }
     return false;
 }
+static int wql_int_base(const char *s)
+{
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s == '+' || *s == '-') s++;
+    return (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10;
+}
+static bool wql_parse_i64(const std::string &val, long long &out)
+{
+    if (val.empty()) return false;
+    const char *s = val.c_str();
+    int base = wql_int_base(s);
+    errno = 0;
+    char *ep = nullptr;
+    long long v = strtoll(s, &ep, base);
+    if (!ep || ep == s || *ep != '\0' || errno == ERANGE) return false;
+    out = v;
+    return true;
+}
+static bool wql_parse_u64(const std::string &val, unsigned long long &out)
+{
+    if (val.empty()) return false;
+    const char *s = val.c_str();
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s == '-') return false;
+    int base = wql_int_base(s);
+    errno = 0;
+    char *ep = nullptr;
+    unsigned long long v = strtoull(s, &ep, base);
+    if (!ep || ep == s || *ep != '\0' || errno == ERANGE) return false;
+    out = v;
+    return true;
+}
+static bool wql_parse_f64(const std::string &val, double &out)
+{
+    if (val.empty()) return false;
+    const char *s = val.c_str();
+    errno = 0;
+    char *ep = nullptr;
+    double v = strtod(s, &ep);
+    if (!ep || ep == s || *ep != '\0' || errno == ERANGE) return false;
+    out = v;
+    return true;
+}
 static bool eval_expr(const object &o, const expr *e)
 {
     if (!e) return true;
@@ -1066,6 +1110,7 @@ static bool eval_expr(const object &o, const expr *e)
         return false;
     }
     if (is_null) return e->op == "<>";
+    if (p->cim & CIM_FLAG_ARRAY) return e->op == "<>";
 
     if (p->cim == CIM_BOOLEAN) {
         bool lhs = p->n != 0;
@@ -1080,9 +1125,9 @@ static bool eval_expr(const object &o, const expr *e)
             char nb[64]; snprintf(nb, sizeof nb, "%.15g", p->d);
             return like(nb, e->value);
         }
-        char *ep = nullptr;
-        double rv = strtod(e->value.c_str(), &ep);
-        if (!ep || *ep != '\0') return e->op == "<>";
+        double rv = 0.0;
+        if (!wql_parse_f64(e->value, rv)) return e->op == "<>";
+        if (std::isnan(p->d) || std::isnan(rv)) return e->op == "<>";
         int cmp = p->d < rv ? -1 : p->d > rv ? 1 : 0;
         return cmp_op_int(e->op, cmp);
     }
@@ -1090,23 +1135,20 @@ static bool eval_expr(const object &o, const expr *e)
         unsigned long long lv = p->s.empty() ? (unsigned long long)p->n : strtoull(p->s.c_str(), nullptr, 10);
         if (e->op == "LIKE") return like(p->s.empty() ? std::to_string(lv) : p->s, e->value);
         if (!e->value.empty() && e->value[0] == '-') {
-            char *ep = nullptr;
-            long long sv = strtoll(e->value.c_str(), &ep, 0);
-            if (!ep || *ep != '\0') return e->op == "<>";
+            long long sv = 0;
+            if (!wql_parse_i64(e->value, sv)) return e->op == "<>";
             return cmp_op_int(e->op, sv < 0 ? 1 : (lv > 0 ? 1 : 0));
         }
-        char *ep = nullptr;
-        unsigned long long rv = strtoull(e->value.c_str(), &ep, 0);
-        if (!ep || *ep != '\0') return e->op == "<>";
+        unsigned long long rv = 0;
+        if (!wql_parse_u64(e->value, rv)) return e->op == "<>";
         int cmp = lv < rv ? -1 : lv > rv ? 1 : 0;
         return cmp_op_int(e->op, cmp);
     }
     if (p->cim == CIM_SINT64) {
         long long lv = p->s.empty() ? p->n : strtoll(p->s.c_str(), nullptr, 10);
         if (e->op == "LIKE") return like(p->s.empty() ? std::to_string(lv) : p->s, e->value);
-        char *ep = nullptr;
-        long long rv = strtoll(e->value.c_str(), &ep, 0);
-        if (!ep || *ep != '\0') return e->op == "<>";
+        long long rv = 0;
+        if (!wql_parse_i64(e->value, rv)) return e->op == "<>";
         int cmp = lv < rv ? -1 : lv > rv ? 1 : 0;
         return cmp_op_int(e->op, cmp);
     }
@@ -1116,12 +1158,12 @@ static bool eval_expr(const object &o, const expr *e)
     }
     /* remaining integer types (CIM_SINT8/16/32, CIM_UINT8/16/32, CIM_CHAR16) */
     if (e->op == "LIKE") return like(std::to_string(p->n), e->value);
-    char *ep = nullptr;
-    long long rv = strtoll(e->value.c_str(), &ep, 0);
-    if (!ep || *ep != '\0') {
-        double rvd = strtod(e->value.c_str(), &ep);
-        if (!ep || *ep != '\0') return e->op == "<>";
+    long long rv = 0;
+    if (!wql_parse_i64(e->value, rv)) {
+        double rvd = 0.0;
+        if (!wql_parse_f64(e->value, rvd)) return e->op == "<>";
         double lvd = (double)p->n;
+        if (std::isnan(lvd) || std::isnan(rvd)) return e->op == "<>";
         int cmp = lvd < rvd ? -1 : lvd > rvd ? 1 : 0;
         return cmp_op_int(e->op, cmp);
     }
@@ -1216,7 +1258,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
 
     if (!v || v->vt == VT_NULL || v->vt == VT_EMPTY) {
         p.null = true;
-        p.s.clear(); p.n = 0; p.d = 0.0;
+        p.s.clear(); p.n = 0; p.d = 0.0; p.bytes.clear(); p.i32s.clear();
         if (requested_cim) p.cim = (int)requested_cim;
         return done(true);
     }
@@ -1258,7 +1300,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
     prop np = p;
     np.cim = target_cim;
     np.null = false;
-    np.s.clear(); np.n = 0; np.d = 0.0;
+    np.s.clear(); np.n = 0; np.d = 0.0; np.bytes.clear(); np.i32s.clear();
 
     switch (target_cim) {
     case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE:
@@ -1829,7 +1871,15 @@ public:
         for (const auto &p : o_.props) {
             if (p.null) continue;
             s += "\t" + p.name + " = ";
-            if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
+            if (p.cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
+                s += "{";
+                for (size_t i = 0; i < p.bytes.size(); i++) { if (i) s += ", "; s += std::to_string((unsigned)p.bytes[i]); }
+                s += "}";
+            } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY)) {
+                s += "{";
+                for (size_t i = 0; i < p.i32s.size(); i++) { if (i) s += ", "; s += std::to_string(p.i32s[i]); }
+                s += "}";
+            } else if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
                 s += "\"" + escape_wmi_str(p.s) + "\"";
             else if (p.cim == CIM_BOOLEAN) s += p.n ? "TRUE" : "FALSE";
             else if (p.cim == CIM_REAL32 || p.cim == CIM_REAL64) {

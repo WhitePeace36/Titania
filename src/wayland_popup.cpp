@@ -748,7 +748,10 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
-    if (wsi && ww->local_presenters && ww->vk_surface) {   /* vk_surface already has a local presenter (Vulkan or EGL) */
+    /* If a Vulkan presenter arrives on a window whose vk_surface already has a local presenter (Vulkan or EGL),
+     * give it a sibling subsurface so Mesa WSI and EGL never collide on syncobj. Note: reverse Vulkan-then-EGL
+     * order (wsi=false) still binds vk_surface until tt_wl_detach_content_surface() supports extra surfaces. */
+    if (wsi && ww->local_presenters && ww->vk_surface) {
         *display = wl.display;
         struct wl_surface *s = create_extra(ww);
         tt_wl_unlock();

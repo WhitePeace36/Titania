@@ -746,7 +746,7 @@ int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
         FtpCtrlLease lease;
         if (lease.acquire(par, true)) {
             std::string rep;
-            if (!forced_abort || was_write) {
+            if (!forced_abort || was_write || par->ftp_buf.find('\n') != std::string::npos) {
                 code = ftp_read_reply(par, rep);
             } else {
                 /* Forced close mid-download: bound the control reply wait so close never hangs 300s. */
@@ -1037,7 +1037,12 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
             return FALSE;
         }
-        if (h->data_eof || h->data_fd < 0 || h->io_closing || h->data_closing || n == 0) {
+        if ((h->io_closing || h->data_closing) && !h->data_eof) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
+            return FALSE;
+        }
+        if (h->data_eof || h->data_fd < 0 || n == 0) {
             pthread_mutex_unlock(&h->mu);
             return TRUE;
         }
@@ -1118,7 +1123,13 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
             tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
             return FALSE;
         }
-        if (h->data_eof || h->data_fd < 0 || h->io_closing || h->data_closing) {
+        if ((h->io_closing || h->data_closing) && !h->data_eof) {
+            if (avail) *avail = 0;
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
+            return FALSE;
+        }
+        if (h->data_eof || h->data_fd < 0) {
             if (avail) *avail = 0;
             pthread_mutex_unlock(&h->mu);
             return TRUE;
@@ -2584,8 +2595,14 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
     }
     pthread_mutex_lock(&ch->mu);
     ch->ftp_list_fd = -1;
+    closing = closing || ch->io_closing;
     pthread_mutex_unlock(&ch->mu);
     close(dfd);
+    if (closing) {
+        lease.release();
+        tt_set_last_error(ERROR_FTP_DROPPED);
+        return nullptr;
+    }
     ftp_read_reply(ch.get(), rep);
     lease.release();
 

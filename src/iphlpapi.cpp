@@ -2498,7 +2498,7 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
                     if (ee.ee_origin != SO_EE_ORIGIN_LOCAL) {
                         const char *off = (const char *)SO_EE_OFFENDER((sock_extended_err *)CMSG_DATA(c));
                         const char *cmsg_end = (const char *)c + c->cmsg_len;
-                        if (off >= (const char *)CMSG_DATA(c) && (size_t)(cmsg_end - off) >= addr_sz)
+                        if (off >= (const char *)CMSG_DATA(c) && off <= cmsg_end && (size_t)(cmsg_end - off) >= addr_sz)
                             memcpy(&r.from, off, addr_sz);
                     }
                     if (ee.ee_errno == EMSGSIZE) r.status = IP_PACKET_TOO_BIG_;

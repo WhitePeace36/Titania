@@ -1943,6 +1943,16 @@ static DWORD WINAPI hang_ftp_srv_thread(LPVOID param)
             /* Deliberately hold data socket open without sending bytes until stop_ev */
             WaitForSingleObject(st->stop_ev, 10000);
             break;
+        } else if (!strncmp(line, "LIST", 4)) {
+            send(cs, "150 Opening list\r\n", 18, 0);
+            if (dls != INVALID_SOCKET) {
+                ds = accept(dls, NULL, NULL);
+                /* Send one partial listing line, then stall until stop_ev so close aborts mid-LIST */
+                const char *partial = "-rw-r--r-- 1 u g 10 Jan 01 12:00 partial.txt\r\n";
+                send(ds, partial, (int)strlen(partial), 0);
+            }
+            WaitForSingleObject(st->stop_ev, 10000);
+            break;
         } else if (!strncmp(line, "QUIT", 4)) {
             send(cs, "221 Bye\r\n", 9, 0);
             break;
@@ -1963,6 +1973,15 @@ static DWORD WINAPI hang_read_thread(LPVOID p)
     a->ok = InternetReadFile(a->fr, buf, sizeof buf, &a->got);
     return 0;
 }
+struct HangFindArg { HINTERNET fc; HINTERNET res; DWORD err; };
+static DWORD WINAPI hang_find_thread(LPVOID p)
+{
+    struct HangFindArg *a = (struct HangFindArg *)p;
+    WIN32_FIND_DATAA fd; memset(&fd, 0, sizeof fd);
+    a->res = FtpFindFirstFileA(a->fc, "*", &fd, 0, 0);
+    a->err = GetLastError();
+    return 0;
+}
 static void test_ftp_close_unblocks_read_454(HINTERNET s)
 {
     struct HangFtpSrv st;
@@ -1972,7 +1991,7 @@ static void test_ftp_close_unblocks_read_454(HINTERNET s)
     if (st.ls == INVALID_SOCKET) return;
     struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(bind(st.ls, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(st.ls, 2) == 0, "454-H5: hang ftp bind/listen");
+    CHECK(bind(st.ls, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(st.ls, 4) == 0, "454-H5: hang ftp bind/listen");
     int sl = sizeof sa; getsockname(st.ls, (struct sockaddr *)&sa, &sl);
     st.port = ntohs(sa.sin_port);
     st.stop_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -1993,11 +2012,33 @@ static void test_ftp_close_unblocks_read_454(HINTERNET s)
             CHECK(InternetCloseHandle(fr), "454-H5: InternetCloseHandle(fr) during hung read");
             DWORD wait_rc = WaitForSingleObject(rth, 3000);
             DWORD el = GetTickCount() - t0;
-            CHECK(wait_rc == WAIT_OBJECT_0 && el < 2000,
-                  "454-H5: hung FTP read unblocked promptly on close (rc=%lu, el=%lu ms)", (unsigned long)wait_rc, (unsigned long)el);
+            CHECK(wait_rc == WAIT_OBJECT_0 && el < 2000 && !arg.ok,
+                  "454-H5: hung FTP read unblocked promptly on close (rc=%lu, el=%lu ms, ok=%d)", (unsigned long)wait_rc, (unsigned long)el, arg.ok);
             CloseHandle(rth);
         }
         InternetCloseHandle(fc);
+    }
+    SetEvent(st.stop_ev);
+    if (sth) { WaitForSingleObject(sth, 3000); CloseHandle(sth); }
+
+    /* Round 1 M2: closing FTP connect mid-LIST (even after partial lines) must fail with ERROR_FTP_DROPPED */
+    ResetEvent(st.stop_ev);
+    sth = CreateThread(NULL, 0, hang_ftp_srv_thread, &st, 0, NULL);
+    HINTERNET fc2 = InternetConnectA(s, "127.0.0.1", st.port, "u", "p", INTERNET_SERVICE_FTP, INTERNET_FLAG_PASSIVE, 0);
+    CHECK(fc2 != NULL, "454-M2: InternetConnectA hang LIST");
+    if (fc2) {
+        struct HangFindArg farg = { fc2, (HINTERNET)(ULONG_PTR)1, 0 };
+        HANDLE fth = CreateThread(NULL, 0, hang_find_thread, &farg, 0, NULL);
+        Sleep(150);
+        DWORD t0 = GetTickCount();
+        CHECK(InternetCloseHandle(fc2), "454-M2: InternetCloseHandle(fc2) during hung LIST");
+        DWORD wait_rc = WaitForSingleObject(fth, 3000);
+        DWORD el = GetTickCount() - t0;
+        CHECK(wait_rc == WAIT_OBJECT_0 && el < 2000 && farg.res == NULL && farg.err == ERROR_FTP_DROPPED,
+              "454-M2: aborted FtpFindFirstFile returns NULL + ERROR_FTP_DROPPED (rc=%lu, el=%lu ms, res=%p, err=%lu)",
+              (unsigned long)wait_rc, (unsigned long)el, farg.res, (unsigned long)farg.err);
+        if (farg.res) InternetCloseHandle(farg.res);
+        CloseHandle(fth);
     }
     SetEvent(st.stop_ev);
     if (sth) { WaitForSingleObject(sth, 3000); CloseHandle(sth); }
