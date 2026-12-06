@@ -13,6 +13,7 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_attr.h"
+#include "mf_ffmpeg.h"
 #include "wasapi_com.h"
 #include "gdi.h"
 #include <deque>
@@ -20,7 +21,13 @@
 using namespace tt_mfattr;
 
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, E_ABORT_ = (HRESULT)0x80004004;
-enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 2 };
+enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4 };
+
+TT_GUID(IID_IMFFinalizableMediaSink, 0xeaecb74a, 0x9a50, 0x42ce, 0x95, 0x41, 0x6a, 0x7f, 0x57, 0xaa, 0x4a, 0xd7);
+struct IMFFinalizableMediaSink_ : IMFMediaSink_ {
+    virtual HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) = 0;
+};
 
 /* Canonical WASAPI / MMDevAPI COM definitions from src/wasapi_com.h */
 using WAVEFORMATEX_ = tt_wasapi::WAVEFORMATEX;
@@ -1227,6 +1234,846 @@ static WINAPI HRESULT tt_MFCreateVideoRenderer(const GUID &iid, void **out)
     return hr;
 }
 
+/* ================================================================== archive media sinks (MPEG4 / FMPEG4 / 3GP / MP3 / AC3 / ADTS) */
+
+namespace {
+TT_GUID(MFAudioFormat_Dolby_AC3_s, 0xe06d802c, 0xdb46, 0x11cf, 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea);
+TT_GUID(MFAudioFormat_Dolby_DDPlus_s, 0xa7fb87af, 0x2d02, 0x42fb, 0xa4, 0xd4, 0x05, 0xcd, 0x93, 0x84, 0x3b, 0xdd);
+TT_GUID(MFAudioFormat_ADTS_s, 0x00001600, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+TT_GUID(MFVideoFormat_H263_s, 0x33363248, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+
+enum ArchiveKind { ARCHIVE_MPEG4, ARCHIVE_FMPEG4, ARCHIVE_3GP, ARCHIVE_MP3, ARCHIVE_AC3, ARCHIVE_ADTS };
+
+const char *archive_muxer_name(ArchiveKind kind)
+{
+    switch (kind) {
+    case ARCHIVE_MPEG4:
+    case ARCHIVE_FMPEG4: return "mp4";
+    case ARCHIVE_3GP:    return "3gp";
+    case ARCHIVE_MP3:    return "mp3";
+    case ARCHIVE_AC3:    return "ac3";
+    case ARCHIVE_ADTS:   return "adts";
+    }
+    return nullptr;
+}
+
+bool archive_is_elementary(ArchiveKind kind)
+{
+    return kind == ARCHIVE_MP3 || kind == ARCHIVE_AC3 || kind == ARCHIVE_ADTS;
+}
+
+bool archive_video_subtype_ok(ArchiveKind kind, const GUID &sub)
+{
+    if (kind == ARCHIVE_MPEG4 || kind == ARCHIVE_FMPEG4) {
+        return guid_eq(sub, MFVideoFormat_H264) || guid_eq(sub, MFVideoFormat_HEVC) ||
+               guid_eq(sub, MFVideoFormat_MP4V) || guid_eq(sub, MFVideoFormat_MJPG) ||
+               guid_eq(sub, MFVideoFormat_MPEG2) || guid_eq(sub, MFVideoFormat_VP90) ||
+               guid_eq(sub, MFVideoFormat_AV1);
+    }
+    if (kind == ARCHIVE_3GP) {
+        return guid_eq(sub, MFVideoFormat_H264) || guid_eq(sub, MFVideoFormat_MP4V) ||
+               guid_eq(sub, MFVideoFormat_H263_s) || guid_eq(sub, MFVideoFormat_HEVC);
+    }
+    return false;
+}
+
+bool archive_audio_subtype_ok(ArchiveKind kind, const GUID &sub)
+{
+    switch (kind) {
+    case ARCHIVE_MPEG4:
+    case ARCHIVE_FMPEG4:
+        return guid_eq(sub, MFAudioFormat_AAC) || guid_eq(sub, MFAudioFormat_MP3) ||
+               guid_eq(sub, MFAudioFormat_Dolby_AC3_s) || guid_eq(sub, MFAudioFormat_Dolby_DDPlus_s) ||
+               guid_eq(sub, MFAudioFormat_FLAC) || guid_eq(sub, MFAudioFormat_Opus) ||
+               guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float);
+    case ARCHIVE_3GP:
+        return guid_eq(sub, MFAudioFormat_AAC) || guid_eq(sub, MFAudioFormat_MP3);
+    case ARCHIVE_MP3:
+        return guid_eq(sub, MFAudioFormat_MP3);
+    case ARCHIVE_AC3:
+        return guid_eq(sub, MFAudioFormat_Dolby_AC3_s) || guid_eq(sub, MFAudioFormat_Dolby_DDPlus_s);
+    case ARCHIVE_ADTS:
+        return guid_eq(sub, MFAudioFormat_AAC) || guid_eq(sub, MFAudioFormat_ADTS_s);
+    }
+    return false;
+}
+
+bool archive_type_supported(ArchiveKind kind, const GUID &stream_major, IMFMediaType_ *t)
+{
+    if (!t) return false;
+    GUID major = {}, sub = {};
+    if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, stream_major)) return false;
+    if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
+    if (guid_eq(major, MFMediaType_Video)) return archive_video_subtype_ok(kind, sub);
+    if (guid_eq(major, MFMediaType_Audio)) return archive_audio_subtype_ok(kind, sub);
+    return false;
+}
+
+UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
+{
+    UINT v = 0;
+    return a && a->GetUINT32(k, &v) >= 0 ? v : def;
+}
+
+#ifdef TT_HAVE_FFMPEG
+constexpr AVRational ARCHIVE_TB_100NS = { 1, 10000000 };
+
+AVCodecID archive_codec_of(const GUID &major, const GUID &sub, UINT bits)
+{
+    if (guid_eq(major, MFMediaType_Video)) {
+        if (guid_eq(sub, MFVideoFormat_H263_s)) return AV_CODEC_ID_H263;
+        return tt_av_codec_of(major, sub);
+    }
+    if (guid_eq(major, MFMediaType_Audio)) {
+        if (guid_eq(sub, MFAudioFormat_Dolby_AC3_s)) return AV_CODEC_ID_AC3;
+        if (guid_eq(sub, MFAudioFormat_Dolby_DDPlus_s)) return AV_CODEC_ID_EAC3;
+        if (guid_eq(sub, MFAudioFormat_ADTS_s)) return AV_CODEC_ID_AAC;
+        if (guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_CODEC_ID_PCM_F64LE : AV_CODEC_ID_PCM_F32LE;
+        if (guid_eq(sub, MFAudioFormat_PCM))
+            return bits == 8 ? AV_CODEC_ID_PCM_U8 : bits == 24 ? AV_CODEC_ID_PCM_S24LE : bits == 32 ? AV_CODEC_ID_PCM_S32LE : AV_CODEC_ID_PCM_S16LE;
+        return tt_av_codec_of(major, sub);
+    }
+    return AV_CODEC_ID_NONE;
+}
+
+int archive_io_write(void *opaque, const uint8_t *buf, int n)
+{
+    if (n <= 0) return 0;
+    ULONG done = 0;
+    if (((IMFByteStream_ *)opaque)->Write(buf, (ULONG)n, &done) < 0 || done != (ULONG)n) return AVERROR(EIO);
+    return n;
+}
+
+int64_t archive_io_seek(void *opaque, int64_t off, int whence)
+{
+    IMFByteStream_ *b = (IMFByteStream_ *)opaque;
+    QWORD len = 0, pos = 0;
+    if (whence & AVSEEK_SIZE) return b->GetLength(&len) >= 0 ? (int64_t)len : -1;
+    whence &= ~AVSEEK_FORCE;
+    if (whence == SEEK_CUR) { if (b->GetCurrentPosition(&pos) < 0) return -1; off += (int64_t)pos; }
+    else if (whence == SEEK_END) { if (b->GetLength(&len) < 0) return -1; off += (int64_t)len; }
+    else if (whence != SEEK_SET) return -1;
+    if (off < 0 || b->SetCurrentPosition((QWORD)off) < 0) return -1;
+    return off;
+}
+
+/* Synthesizes a 2-byte ISO 14496-3 AudioSpecificConfig (AAC-LC) when the caller did not supply MF_MT_USER_DATA */
+bool archive_aac_asc(UINT sample_rate, UINT channels, uint8_t asc[2])
+{
+    static const UINT rates[13] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+    UINT idx = 0xFF;
+    for (UINT i = 0; i < 13; i++) if (rates[i] == sample_rate) { idx = i; break; }
+    if (idx == 0xFF || !channels || channels > 7) return false;
+    asc[0] = (uint8_t)((2u << 3) | (idx >> 1));
+    asc[1] = (uint8_t)(((idx & 1u) << 7) | (channels << 3));
+    return true;
+}
+#endif
+
+class ArchiveMediaSink;
+class ArchiveStreamSink;
+
+class ArchiveTypeHandler final : public tt::Com<ArchiveTypeHandler, IMFMediaTypeHandler_> {
+public:
+    ArchiveMediaSink *sink_;
+    size_t idx_;
+    ArchiveTypeHandler(ArchiveMediaSink *s, size_t idx);
+    ~ArchiveTypeHandler();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
+    HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override;
+    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override;
+    HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override;
+    HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override;
+    HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **type) override;
+    HRESULT WINAPI GetMajorType(GUID *major) override;
+};
+
+class ArchiveStreamSink final : public EventGen<ArchiveStreamSink, IMFStreamSink_> {
+public:
+    ArchiveMediaSink *sink_;   /* owned by sink_, no ref cycle */
+    size_t idx_;
+    DWORD id_;
+    GUID major_;
+    bool video_;
+    IMFMediaType_ *current_ = nullptr;
+#ifdef TT_HAVE_FFMPEG
+    AVStream *av_st_ = nullptr;
+    int64_t last_dts_ = AV_NOPTS_VALUE;
+#endif
+    ArchiveStreamSink(ArchiveMediaSink *s, size_t idx, DWORD id, const GUID &major, IMFMediaType_ *initial)
+        : sink_(s), idx_(idx), id_(id), major_(major), video_(guid_eq(major, MFMediaType_Video))
+    {
+        if (initial) {
+            tt_mf_create_media_type(&current_);
+            initial->CopyAllItems(current_);
+        }
+    }
+    ~ArchiveStreamSink()
+    {
+        if (current_) current_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetMediaSink(IMFMediaSink_ **out) override;
+    HRESULT WINAPI GetIdentifier(DWORD *id) override;
+    HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override;
+    HRESULT WINAPI ProcessSample(IMFSample_ *sample) override;
+    HRESULT WINAPI PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context) override;
+    HRESULT WINAPI Flush() override;
+    IMFMediaEventQueue_ *queue() { return queue_; }
+};
+
+class ArchiveClockSink final : public IMFClockStateSink_ {
+public:
+    ArchiveMediaSink *sink_;
+    explicit ArchiveClockSink(ArchiveMediaSink *s) : sink_(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI OnClockStart(LONGLONG system, LONGLONG offset) override;
+    HRESULT WINAPI OnClockStop(LONGLONG system) override;
+    HRESULT WINAPI OnClockPause(LONGLONG system) override;
+    HRESULT WINAPI OnClockRestart(LONGLONG system) override;
+    HRESULT WINAPI OnClockSetRate(LONGLONG system, float rate) override;
+};
+
+class ArchiveMediaSink final : public tt::Com<ArchiveMediaSink, IMFFinalizableMediaSink_> {
+public:
+    enum State { STOPPED, RUNNING, PAUSED };
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    ArchiveKind kind_;
+    IMFByteStream_ *bs_ = nullptr;
+    IMFPresentationClock_ *clock_ = nullptr;
+    ArchiveClockSink clock_sink_{ this };
+    std::vector<ArchiveStreamSink *> streams_;
+    State state_ = STOPPED;
+    bool shutdown_ = false;
+    bool finalized_ = false;
+#ifdef TT_HAVE_FFMPEG
+    AVFormatContext *fmt_ = nullptr;
+    AVIOContext *io_ = nullptr;
+    bool header_written_ = false;
+    bool trailer_written_ = false;
+#endif
+
+    ArchiveMediaSink(ArchiveKind kind, IMFByteStream_ *bs) : kind_(kind), bs_(bs)
+    {
+        if (bs_) bs_->AddRef();
+    }
+    ~ArchiveMediaSink()
+    {
+        IMFPresentationClock_ *clock = nullptr;
+        IMFByteStream_ *bs = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            close_muxer_locked();
+            clock = clock_; clock_ = nullptr;
+            bs = bs_; bs_ = nullptr;
+            for (auto *s : streams_) delete s;
+            streams_.clear();
+        }
+        if (clock) { clock->RemoveClockStateSink(&clock_sink_); clock->Release(); }
+        if (bs) bs->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+
+    void add_fixed_stream(const GUID &major, IMFMediaType_ *initial)
+    {
+        size_t idx = streams_.size();
+        streams_.push_back(new ArchiveStreamSink(this, idx, (DWORD)idx, major, initial));
+    }
+
+    void close_muxer_locked()
+    {
+#ifdef TT_HAVE_FFMPEG
+        if (fmt_) { av.avformat_free_context(fmt_); fmt_ = nullptr; }
+        if (io_) { av.av_free(io_->buffer); av.avio_context_free(&io_); }
+        for (auto *s : streams_) { s->av_st_ = nullptr; s->last_dts_ = AV_NOPTS_VALUE; }
+        header_written_ = false;
+        trailer_written_ = false;
+#endif
+    }
+
+#ifdef TT_HAVE_FFMPEG
+    HRESULT configure_av_stream_locked(ArchiveStreamSink *s, AVStream *st)
+    {
+        if (!s->current_) return MF_E_INVALIDMEDIATYPE;
+        GUID major = {}, sub = {};
+        if (s->current_->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || s->current_->GetGUID(MF_MT_SUBTYPE, &sub) < 0)
+            return MF_E_INVALIDMEDIATYPE;
+        UINT bits = archive_u32(s->current_, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        AVCodecParameters *cp = st->codecpar;
+        cp->codec_type = s->video_ ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;
+        cp->codec_id = archive_codec_of(major, sub, bits);
+        if (cp->codec_id == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
+
+        UINT32 size = 0;
+        const GUID &key = s->video_ && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC)
+                        ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA;
+        if (s->current_->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
+            std::vector<BYTE> blob(size);
+            if (s->current_->GetBlob(key, blob.data(), size, &size) >= 0 && size) {
+                UINT skip = (cp->codec_id == AV_CODEC_ID_AAC && size > 12) ? 12 : 0;
+                if (size > skip) {
+                    cp->extradata = (uint8_t *)av.av_mallocz((size_t)(size - skip) + AV_INPUT_BUFFER_PADDING_SIZE);
+                    if (!cp->extradata) return E_OUTOFMEMORY;
+                    memcpy(cp->extradata, blob.data() + skip, size - skip);
+                    cp->extradata_size = (int)(size - skip);
+                }
+            }
+        }
+        if (s->video_) {
+            ULONGLONG fs = 0, fr = 0;
+            s->current_->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+            cp->width = (int)(fs >> 32);
+            cp->height = (int)(UINT)fs;
+            if (s->current_->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 && (UINT)fr && (fr >> 32))
+                st->avg_frame_rate = AVRational{ (int)(fr >> 32), (int)(UINT)fr };
+            else
+                st->avg_frame_rate = AVRational{ 30, 1 };
+            st->time_base = AVRational{ 1, 90000 };
+        } else {
+            UINT rate = archive_u32(s->current_, MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+            UINT ch = archive_u32(s->current_, MF_MT_AUDIO_NUM_CHANNELS, 2);
+            if (!rate) rate = 44100;
+            if (!ch || ch > 64) ch = 2;
+            cp->sample_rate = (int)rate;
+            av.av_channel_layout_default(&cp->ch_layout, (int)ch);
+            cp->block_align = (int)archive_u32(s->current_, MF_MT_AUDIO_BLOCK_ALIGNMENT, 0);
+            if (bits) cp->bits_per_coded_sample = (int)bits;
+            if (cp->codec_id == AV_CODEC_ID_AAC && !cp->extradata) {
+                uint8_t asc[2];
+                if (archive_aac_asc(rate, ch, asc)) {
+                    cp->extradata = (uint8_t *)av.av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
+                    if (cp->extradata) {
+                        memcpy(cp->extradata, asc, 2);
+                        cp->extradata_size = 2;
+                    }
+                }
+            }
+            st->time_base = AVRational{ 1, (int)rate };
+        }
+        cp->bit_rate = archive_u32(s->current_, MF_MT_AVG_BITRATE, archive_u32(s->current_, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 0) * 8);
+        return S_OK;
+    }
+
+    HRESULT ensure_muxer_locked()
+    {
+        if (header_written_) return S_OK;
+        if (!bs_) return MF_E_SHUTDOWN;
+        if (!tt_av_load()) return MF_E_TOPO_CODEC_NOT_FOUND;
+        const char *muxer = archive_muxer_name(kind_);
+        if (!muxer || !av.av_guess_format(muxer, nullptr, nullptr)) return MF_E_TOPO_CODEC_NOT_FOUND;
+        if (av.avformat_alloc_output_context2(&fmt_, nullptr, muxer, nullptr) < 0 || !fmt_) {
+            fmt_ = nullptr;
+            return MF_E_TOPO_CODEC_NOT_FOUND;
+        }
+        unsigned char *buf = (unsigned char *)av.av_malloc(65536);
+        if (!buf) { close_muxer_locked(); return E_OUTOFMEMORY; }
+        io_ = av.avio_alloc_context(buf, 65536, 1, bs_, nullptr, (decltype(AVIOContext::write_packet))archive_io_write, archive_io_seek);
+        if (!io_) { av.av_free(buf); close_muxer_locked(); return E_OUTOFMEMORY; }
+        DWORD bscaps = 0;
+        if (bs_->GetCapabilities(&bscaps) >= 0 && bscaps && !(bscaps & 4u /* MFBYTESTREAM_IS_SEEKABLE */))
+            io_->seekable = 0;
+        fmt_->pb = io_;
+        fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
+        if (kind_ == ARCHIVE_FMPEG4)
+            av.av_opt_set(fmt_->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+
+        for (auto *s : streams_) {
+            s->av_st_ = av.avformat_new_stream(fmt_, nullptr);
+            if (!s->av_st_) { close_muxer_locked(); return E_OUTOFMEMORY; }
+            HRESULT hr = configure_av_stream_locked(s, s->av_st_);
+            if (hr < 0) { close_muxer_locked(); return hr; }
+        }
+        if (av.avformat_write_header(fmt_, nullptr) < 0) {
+            close_muxer_locked();
+            return MF_E_INVALIDMEDIATYPE;
+        }
+        header_written_ = true;
+        return S_OK;
+    }
+#endif
+
+    HRESULT write_sample_locked(ArchiveStreamSink *s, IMFSample_ *sample)
+    {
+        IMFMediaBuffer_ *buf = nullptr;
+        HRESULT hr = sample->ConvertToContiguousBuffer(&buf);
+        if (hr < 0 || !buf) return hr < 0 ? hr : E_FAIL;
+        BYTE *p = nullptr;
+        DWORD len = 0;
+        hr = buf->Lock(&p, nullptr, &len);
+        if (hr < 0) { buf->Release(); return hr; }
+
+#ifdef TT_HAVE_FFMPEG
+        HRESULT mhr = ensure_muxer_locked();
+        if (mhr >= 0 && fmt_ && s->av_st_) {
+            if (len > (DWORD)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) {
+                hr = E_INVALIDARG;
+            } else {
+                AVPacket *pkt = av.av_packet_alloc();
+                if (!pkt || av.av_new_packet(pkt, (int)len) < 0) {
+                    if (pkt) av.av_packet_free(&pkt);
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    if (len && p) memcpy(pkt->data, p, len);
+                    LONGLONG t = 0, d = 0;
+                    sample->GetSampleTime(&t);
+                    if (sample->GetSampleDuration(&d) < 0) d = 0;
+                    UINT clean = 0;
+                    if (!s->video_ || (sample->GetUINT32(MFSampleExtension_CleanPoint, &clean) >= 0 && clean))
+                        pkt->flags |= AV_PKT_FLAG_KEY;
+                    UINT64 dt = 0;
+                    pkt->pts = av.av_rescale_q(t, ARCHIVE_TB_100NS, s->av_st_->time_base);
+                    pkt->dts = sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &dt) >= 0
+                             ? av.av_rescale_q((LONGLONG)dt, ARCHIVE_TB_100NS, s->av_st_->time_base) : pkt->pts;
+                    if (s->last_dts_ != AV_NOPTS_VALUE && pkt->dts <= s->last_dts_) pkt->dts = s->last_dts_ + 1;
+                    if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
+                    s->last_dts_ = pkt->dts;
+                    pkt->duration = d > 0 ? av.av_rescale_q(d, ARCHIVE_TB_100NS, s->av_st_->time_base) : 0;
+                    pkt->stream_index = s->av_st_->index;
+                    if (av.av_interleaved_write_frame(fmt_, pkt) < 0) hr = E_FAIL;
+                    av.av_packet_free(&pkt);
+                }
+            }
+        } else if (archive_is_elementary(kind_) && bs_) {
+            ULONG written = 0;
+            hr = len ? bs_->Write(p, len, &written) : S_OK;
+            if (hr >= 0 && written != len) hr = E_FAIL;
+        } else {
+            hr = mhr < 0 ? mhr : MF_E_TOPO_CODEC_NOT_FOUND;
+        }
+#else
+        if (archive_is_elementary(kind_) && bs_) {
+            ULONG written = 0;
+            hr = len ? bs_->Write(p, len, &written) : S_OK;
+            if (hr >= 0 && written != len) hr = E_FAIL;
+        } else {
+            hr = MF_E_TOPO_CODEC_NOT_FOUND;
+        }
+#endif
+        buf->Unlock();
+        buf->Release();
+        return hr;
+    }
+
+    /* ---- IMFMediaSink ---- */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (guid_eq(iid, IID_IMFClockStateSink)) { *out = static_cast<IMFClockStateSink_ *>(&clock_sink_); AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
+    }
+    HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        *caps = MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS;
+        return S_OK;
+    }
+    HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
+    {
+        if (out) *out = nullptr;
+        tt::ScopedLock l(lock_);
+        return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
+    }
+    HRESULT WINAPI RemoveStreamSink(DWORD) override
+    {
+        tt::ScopedLock l(lock_);
+        return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
+    }
+    HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        *n = (DWORD)streams_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (i >= streams_.size()) return MF_E_INVALIDINDEX;
+        *out = streams_[i];
+        AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        for (auto *s : streams_) {
+            if (s->id_ == id) { *out = s; AddRef(); return S_OK; }
+        }
+        return MF_E_INVALIDSTREAMNUMBER;
+    }
+    HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
+    {
+        IMFPresentationClock_ *old = nullptr, *add = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (clock_ == clock) return S_OK;
+            old = clock_;
+            clock_ = clock;
+            if (clock) {
+                clock->AddRef();   /* sink_'s reference */
+                clock->AddRef();   /* local reference across AddClockStateSink */
+                add = clock;
+            }
+        }
+        if (old) { old->RemoveClockStateSink(&clock_sink_); old->Release(); }
+        if (add) {
+            add->AddClockStateSink(&clock_sink_);
+            bool stale = false;
+            {
+                tt::ScopedLock l(lock_);
+                stale = shutdown_ || clock_ != add;
+            }
+            if (stale) add->RemoveClockStateSink(&clock_sink_);
+            add->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
+    {
+        if (!clock) return E_POINTER;
+        *clock = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!clock_) return MF_E_NO_CLOCK;
+        *clock = clock_;
+        clock_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI Shutdown() override
+    {
+        IMFPresentationClock_ *clock = nullptr;
+        IMFByteStream_ *bs = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            shutdown_ = true;
+            clock = clock_; clock_ = nullptr;
+            bs = bs_; bs_ = nullptr;
+            for (auto *s : streams_) s->queue()->Shutdown();
+            close_muxer_locked();
+        }
+        if (clock) { clock->RemoveClockStateSink(&clock_sink_); clock->Release(); }
+        if (bs) bs->Release();
+        return S_OK;
+    }
+
+    /* ---- IMFFinalizableMediaSink ---- */
+    HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!cb) return E_POINTER;
+        HRESULT fin_hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (finalized_) return MF_E_INVALIDREQUEST;
+            finalized_ = true;
+#ifdef TT_HAVE_FFMPEG
+            if (fmt_ && header_written_ && !trailer_written_) {
+                if (av.av_write_trailer(fmt_) < 0) fin_hr = E_FAIL;
+                trailer_written_ = true;
+            }
+#endif
+            if (bs_) bs_->Flush();
+        }
+        IMFAsyncResult_ *res = nullptr;
+        HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &res);
+        if (hr < 0) return hr;
+        res->SetStatus(fin_hr);
+        hr = tt_mf_invoke(res);
+        res->Release();
+        return hr;
+    }
+    HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) override
+    {
+        if (!result) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        return result->GetStatus();
+    }
+};
+
+ArchiveTypeHandler::ArchiveTypeHandler(ArchiveMediaSink *s, size_t idx) : sink_(s), idx_(idx) { s->AddRef(); }
+ArchiveTypeHandler::~ArchiveTypeHandler() { sink_->Release(); }
+
+HRESULT WINAPI ArchiveTypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest)
+{
+    if (closest) *closest = nullptr;
+    if (!type) return E_POINTER;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    if (idx_ >= sink_->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    return archive_type_supported(sink_->kind_, sink_->streams_[idx_]->major_, type) ? S_OK : MF_E_INVALIDMEDIATYPE;
+}
+HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeCount(DWORD *n)
+{
+    if (!n) return E_POINTER;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    if (idx_ >= sink_->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    *n = 1;
+    return S_OK;
+}
+HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
+{
+    if (!type) return E_POINTER;
+    *type = nullptr;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    if (idx_ >= sink_->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    if (i > 0) return MF_E_NO_MORE_TYPES;
+    ArchiveStreamSink *s = sink_->streams_[idx_];
+    HRESULT hr = tt_mf_create_media_type(type);
+    if (hr < 0) return hr;
+    if (s->current_) {
+        s->current_->CopyAllItems(*type);
+    } else {
+        (*type)->SetGUID(MF_MT_MAJOR_TYPE, s->major_);
+        if (sink_->kind_ == ARCHIVE_MP3) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_MP3);
+        else if (sink_->kind_ == ARCHIVE_AC3) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Dolby_AC3_s);
+        else if (sink_->kind_ == ARCHIVE_ADTS) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        else if (s->video_) (*type)->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        else (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    }
+    return S_OK;
+}
+HRESULT WINAPI ArchiveTypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
+{
+    if (!type) return E_POINTER;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    if (idx_ >= sink_->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    ArchiveStreamSink *s = sink_->streams_[idx_];
+    if (!archive_type_supported(sink_->kind_, s->major_, type)) return MF_E_INVALIDMEDIATYPE;
+#ifdef TT_HAVE_FFMPEG
+    if (sink_->header_written_) return MF_E_INVALIDREQUEST;
+#endif
+    IMFMediaType_ *copy = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&copy);
+    if (hr < 0) return hr;
+    type->CopyAllItems(copy);
+    if (s->current_) s->current_->Release();
+    s->current_ = copy;
+    return S_OK;
+}
+HRESULT WINAPI ArchiveTypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
+{
+    if (!type) return E_POINTER;
+    *type = nullptr;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    if (idx_ >= sink_->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    ArchiveStreamSink *s = sink_->streams_[idx_];
+    if (!s->current_) return MF_E_NOT_INITIALIZED;
+    HRESULT hr = tt_mf_create_media_type(type);
+    if (hr < 0) return hr;
+    s->current_->CopyAllItems(*type);
+    return S_OK;
+}
+HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
+{
+    if (!major) return E_POINTER;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    if (idx_ >= sink_->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    *major = sink_->streams_[idx_]->major_;
+    return S_OK;
+}
+
+HRESULT WINAPI ArchiveStreamSink::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (guid_eq(iid, IID_IMFMediaTypeHandler)) { *out = static_cast<IMFMediaTypeHandler_ *>(new ArchiveTypeHandler(sink_, idx_)); return S_OK; }
+    return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
+}
+ULONG WINAPI ArchiveStreamSink::AddRef() { return sink_->AddRef(); }
+ULONG WINAPI ArchiveStreamSink::Release() { return sink_->Release(); }
+HRESULT WINAPI ArchiveStreamSink::GetMediaSink(IMFMediaSink_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    *out = sink_;
+    sink_->AddRef();
+    return S_OK;
+}
+HRESULT WINAPI ArchiveStreamSink::GetIdentifier(DWORD *id)
+{
+    if (!id) return E_POINTER;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    *id = id_;
+    return S_OK;
+}
+HRESULT WINAPI ArchiveStreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    *out = new ArchiveTypeHandler(sink_, idx_);
+    return S_OK;
+}
+HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
+{
+    if (!sample) return E_POINTER;
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    if (sink_->finalized_ || sink_->state_ == ArchiveMediaSink::STOPPED) return MF_E_INVALIDREQUEST;
+    if (!current_) return MF_E_INVALIDMEDIATYPE;
+    HRESULT hr = sink_->write_sample_locked(this, sample);
+    if (hr >= 0 && sink_->state_ == ArchiveMediaSink::RUNNING) event(MEStreamSinkRequestSample);
+    return hr;
+}
+HRESULT WINAPI ArchiveStreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context)
+{
+    (void)value;
+    if (type > MFSTREAMSINK_MARKER_EVENT) return E_INVALIDARG;
+    PROPVARIANT ctx = {};
+    if (context) {
+        HRESULT hr = prop_copy(&ctx, context);
+        if (hr < 0) return hr;
+    }
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock l(sink_->lock_);
+        if (sink_->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
+        else {
+            static const GUID null = {};
+            hr = queue_->QueueEventParamVar(MEStreamSinkMarker, null, S_OK, context ? &ctx : nullptr);
+        }
+    }
+    if (context) prop_clear(&ctx);
+    return hr;
+}
+HRESULT WINAPI ArchiveStreamSink::Flush()
+{
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    return S_OK;
+}
+
+HRESULT WINAPI ArchiveClockSink::QueryInterface(const GUID &iid, void **out) { return sink_->QueryInterface(iid, out); }
+ULONG WINAPI ArchiveClockSink::AddRef() { return sink_->AddRef(); }
+ULONG WINAPI ArchiveClockSink::Release() { return sink_->Release(); }
+HRESULT WINAPI ArchiveClockSink::OnClockStart(LONGLONG, LONGLONG)
+{
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    sink_->state_ = ArchiveMediaSink::RUNNING;
+    for (auto *s : sink_->streams_) {
+        s->event(MEStreamSinkStarted);
+        for (int i = 0; i < 4; i++) s->event(MEStreamSinkRequestSample);
+    }
+    return S_OK;
+}
+HRESULT WINAPI ArchiveClockSink::OnClockStop(LONGLONG)
+{
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    sink_->state_ = ArchiveMediaSink::STOPPED;
+    for (auto *s : sink_->streams_) s->event(MEStreamSinkStopped);
+    return S_OK;
+}
+HRESULT WINAPI ArchiveClockSink::OnClockPause(LONGLONG)
+{
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    sink_->state_ = ArchiveMediaSink::PAUSED;
+    for (auto *s : sink_->streams_) s->event(MEStreamSinkPaused);
+    return S_OK;
+}
+HRESULT WINAPI ArchiveClockSink::OnClockRestart(LONGLONG)
+{
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    sink_->state_ = ArchiveMediaSink::RUNNING;
+    for (auto *s : sink_->streams_) {
+        s->event(MEStreamSinkStarted);
+        for (int i = 0; i < 2; i++) s->event(MEStreamSinkRequestSample);
+    }
+    return S_OK;
+}
+HRESULT WINAPI ArchiveClockSink::OnClockSetRate(LONGLONG, float rate)
+{
+    tt::ScopedLock l(sink_->lock_);
+    if (sink_->shutdown_) return MF_E_SHUTDOWN;
+    PROPVARIANT pv = {};
+    pv.vt = VT_R4;
+    pv.fltVal = rate;
+    for (auto *s : sink_->streams_) s->event(MEStreamSinkRateChanged, S_OK, &pv);
+    return S_OK;
+}
+
+HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!bs || (!video && !audio)) return E_INVALIDARG;
+    if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
+    if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
+    ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
+    if (video) sink->add_fixed_stream(MFMediaType_Video, video);
+    if (audio) sink->add_fixed_stream(MFMediaType_Audio, audio);
+    *out = sink;
+    return S_OK;
+}
+
+HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *audio, bool audio_required, IMFMediaSink_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!bs) return E_INVALIDARG;
+    if (audio_required && !audio) return E_INVALIDARG;
+    if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
+    ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
+    sink->add_fixed_stream(MFMediaType_Audio, audio);
+    *out = sink;
+    return S_OK;
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateMPEG4MediaSink(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    return create_av_archive_sink(ARCHIVE_MPEG4, bs, video, audio, out);
+}
+static WINAPI HRESULT tt_MFCreateFMPEG4MediaSink(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    return create_av_archive_sink(ARCHIVE_FMPEG4, bs, video, audio, out);
+}
+static WINAPI HRESULT tt_MFCreate3GPMediaSink(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    return create_av_archive_sink(ARCHIVE_3GP, bs, video, audio, out);
+}
+static WINAPI HRESULT tt_MFCreateMP3MediaSink(IMFByteStream_ *bs, IMFMediaSink_ **out)
+{
+    return create_audio_archive_sink(ARCHIVE_MP3, bs, nullptr, false, out);
+}
+static WINAPI HRESULT tt_MFCreateAC3MediaSink(IMFByteStream_ *bs, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    return create_audio_archive_sink(ARCHIVE_AC3, bs, audio, true, out);
+}
+static WINAPI HRESULT tt_MFCreateADTSMediaSink(IMFByteStream_ *bs, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    return create_audio_archive_sink(ARCHIVE_ADTS, bs, audio, true, out);
+}
+
 TT_EXPORTS("mf", mf_sinks,
     TT_X(MFCreateSampleGrabberSinkActivate), TT_X(MFCreateAudioRenderer), TT_X(MFCreateAudioRendererActivate),
-    TT_X(MFCreateVideoRendererActivate), TT_X(MFCreateVideoRenderer))
+    TT_X(MFCreateVideoRendererActivate), TT_X(MFCreateVideoRenderer),
+    TT_X(MFCreateMPEG4MediaSink), TT_X(MFCreateFMPEG4MediaSink), TT_X(MFCreate3GPMediaSink),
+    TT_X(MFCreateMP3MediaSink), TT_X(MFCreateAC3MediaSink), TT_X(MFCreateADTSMediaSink))
