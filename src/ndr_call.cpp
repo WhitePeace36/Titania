@@ -903,26 +903,30 @@ __attribute__((cdecl, used)) uint32_t tt_ndr_proxy_call32(uint32_t idx, uint8_t 
 #endif
 }
 
+extern "C" const void *tt_builtin_thunk_target(const void *p);
+
 /* the runtime's dispatch: NdrServerCall2 is interpreted here (its status is the fault); another dispatch
  * function (/Os stubs) is called as is */
 /* fn, or what an import thunk (jmp [import address]) at fn jumps to: a DLL's tables hold its thunks */
 void *ndr::through_thunk(void *fn)
 {
     const uint8_t *b = (const uint8_t *)fn;
-    if (!b || b[0] != 0xFF || b[1] != 0x25) return fn;
+    if (b && b[0] == 0xFF && b[1] == 0x25) {
 #if TT_64
-    int32_t disp;
-    memcpy(&disp, b + 2, sizeof disp);
-    void *target;
-    memcpy(&target, b + 6 + disp, sizeof target);
-    return target;
+        int32_t disp;
+        memcpy(&disp, b + 2, sizeof disp);
+        void *target;
+        memcpy(&target, b + 6 + disp, sizeof target);
+        fn = target;
 #else
-    void **slot;
-    memcpy(&slot, b + 2, sizeof slot);
-    void *target;
-    memcpy(&target, slot, sizeof target);
-    return target;
+        void **slot;
+        memcpy(&slot, b + 2, sizeof slot);
+        void *target;
+        memcpy(&target, slot, sizeof target);
+        fn = target;
 #endif
+    }
+    return (void *)tt_builtin_thunk_target(fn);
 }
 
 DWORD ndr::dispatch(RPC_MESSAGE_ *msg, RPC_DISPATCH_FUNCTION_ fn)

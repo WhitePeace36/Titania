@@ -645,19 +645,57 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
     }
     return nullptr;
 }
-/* Collect, sort, and deduplicate the PE EAT export list for builtin `lname` into a single mmap'd
- * scratch buffer (`*out_mem`, `*out_scratch`), with the deduplicated `const tt_export *` array at
- * `*out_mem`. Async-signal-safe (mmap only, no malloc/STL/locks). Caller munmaps on return > 0. */
-static size_t collect_builtin_exports(const char *lname, uint8_t **out_mem, size_t *out_scratch)
+/* Real Windows ordinal mappings (src/ordinals.inc) kept local to loader.cpp so lazy_dir_measure and
+ * lazy_dir_fill can assign exact Windows ordinals async-signal-safely (zero locks, zero malloc). */
+static const struct { const char *dll; WORD ordinal; const char *name; } eat_ordinals[] = {
+#include "ordinals.inc"
+};
+static bool parse_ordinal_name(const char *s, WORD *out)
 {
+    if (!s || s[0] != '#' || s[1] < '1' || s[1] > '9') return false;
+    uint32_t v = 0;
+    for (const char *p = s + 1; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10u + (uint32_t)(*p - '0');
+        if (v > 65535u) return false;
+    }
+    *out = (WORD)v;
+    return true;
+}
+struct eat_ord_entry {
+    WORD ordinal;       /* 1-based Windows ordinal from an explicit "#N" TT_EXPORTS entry */
+    int32_t alias_of;   /* index in ex[0..n_names-1] if aliasing a named export, else -1 */
+    void *fn;
+};
+struct builtin_eat_plan {
+    uint8_t *mem;
+    size_t scratch;
+    const tt_export **ex;     /* [0..n_names-1], sorted alphabetically by name, deduplicated */
+    uint32_t *slot;           /* [0..n_names-1], 0-based slot in AddressOfFunctions[] (Base = 1) */
+    size_t n_names;
+    eat_ord_entry *ord_ex;    /* [0..n_ord_ex-1], sorted by ordinal, deduplicated */
+    size_t n_ord_ex;
+    size_t n_ord_unique;      /* count of ord_ex entries with alias_of < 0 (need own thunk/table slot) */
+    uint32_t num_funcs;       /* ed->NumberOfFunctions */
+};
+/* Collect, sort, deduplicate, and assign real Windows ordinal slots for builtin `lname` into a single
+ * mmap'd scratch buffer (`plan.mem`, `plan.scratch`). Async-signal-safe (mmap only, no malloc/STL/locks).
+ * Caller munmaps `plan.mem` of size `plan.scratch` on return true. */
+static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
+{
+    plan = {};
     bool base = is_base_dll(lname);
-    if (!base && is_apiset_name(lname)) return 0;
+    if (!base && is_apiset_name(lname)) return false;
     bool is_ntdll = !strcmp(lname, "ntdll");
     const char *nt_group = is_ntdll ? builtin_group(lname) : nullptr;
-    size_t cap = 0, zw_cap = 0, zw_bytes = 0;
+    const char *ord_table = !strncmp(lname, "xinput", 6) ? "xinput" : lname;
+    size_t cap = 0, zw_cap = 0, zw_bytes = 0, ord_cap = 0;
     if (base) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
             cap += t->count;
+            if (!strcmp(t->dll, ord_table))
+                for (size_t i = 0; i < t->count; i++)
+                    if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
             if (is_ntdll && (!strcmp(t->dll, lname) ||
                              (nt_group && (!strcmp(t->dll, nt_group) ||
                                            (builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), nt_group))))))
@@ -676,17 +714,27 @@ static size_t collect_builtin_exports(const char *lname, uint8_t **out_mem, size
                     if (t->exports[i].name && keep(t->exports[i].name)) cap++;
             }
         });
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            if (strcmp(t->dll, ord_table)) continue;
+            for (size_t i = 0; i < t->count; i++)
+                if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
+        }
     }
     size_t total_cap = cap + zw_cap;
-    if (!total_cap) return 0;
-    size_t off_pos = total_cap * sizeof(void *);
-    size_t off_zw_ex = off_pos + total_cap * sizeof(size_t);
+    if (!total_cap && !ord_cap) return false;
+    auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
+    size_t off_pos = align8(total_cap * sizeof(void *));
+    size_t off_slot = align8(off_pos + total_cap * sizeof(size_t));
+    size_t off_ord = align8(off_slot + total_cap * sizeof(uint32_t));
+    size_t off_zw_ex = align8(off_ord + ord_cap * sizeof(eat_ord_entry));
     size_t off_zw_str = off_zw_ex + zw_cap * sizeof(tt_export);
     size_t scratch = (off_zw_str + zw_bytes + 0xFFF) & ~(size_t)0xFFF;
     uint8_t *mem = scratch_map(scratch);
-    if (!mem) return 0;
+    if (!mem) return false;
     dir_scratch sc = { (const tt_export **)mem, 0, total_cap };
     size_t *pos = (size_t *)(mem + off_pos);
+    uint32_t *slot = (uint32_t *)(mem + off_slot);
+    eat_ord_entry *ord_ex = (eat_ord_entry *)(mem + off_ord);
     tt_export *zw_ex = (tt_export *)(mem + off_zw_ex);
     char *zw_str = (char *)(mem + off_zw_str);
     if (base) {
@@ -724,35 +772,120 @@ static size_t collect_builtin_exports(const char *lname, uint8_t **out_mem, size
         prev = sc.ex[i]->name;
         if (sc.ex[i]->fn) sc.ex[n++] = sc.ex[i];
     }
-    if (!n) { munmap(mem, scratch); return 0; }
-    *out_mem = mem;
-    *out_scratch = scratch;
-    return n;
+    /* Collect explicit "#N" code exports from lname's own/xinput tables (matching builtin_lookup_scan). */
+    size_t no = 0;
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (strcmp(t->dll, ord_table)) continue;
+        for (size_t i = 0; i < t->count && no < ord_cap; i++) {
+            const tt_export *e = &t->exports[i];
+            WORD ord = 0;
+            if (!e->name || !parse_ordinal_name(e->name, &ord) || !e->fn || !is_code(e->fn)) continue;
+            bool dup = false;
+            for (size_t k = 0; k < no; k++) if (ord_ex[k].ordinal == ord) { dup = true; break; }
+            if (!dup) ord_ex[no++] = { ord, -1, e->fn };
+        }
+    }
+    for (size_t i = 1; i < no; i++) {
+        eat_ord_entry cur = ord_ex[i];
+        size_t j = i;
+        while (j > 0 && ord_ex[j - 1].ordinal > cur.ordinal) { ord_ex[j] = ord_ex[j - 1]; j--; }
+        ord_ex[j] = cur;
+    }
+    if (!n && !no) { munmap(mem, scratch); return false; }
+
+    /* Assign exact 1-based Windows ordinal slots (ed->Base = 1): pinned exports from src/ordinals.inc and
+     * explicit "#N" entries get funcs[win_ord - 1]; unpinned named exports are placed sequentially starting
+     * at max_pinned so they never collide with reserved/unimplemented Windows ordinal holes. */
+    for (size_t i = 0; i < n; i++) slot[i] = UINT32_MAX;
+    auto find_named = [&](const char *nm) -> int32_t {
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            int c = strcmp(sc.ex[mid]->name, nm);
+            if (!c) return (int32_t)mid;
+            if (c < 0) lo = mid + 1; else hi = mid;
+        }
+        return -1;
+    };
+    uint32_t max_pinned = 0;
+    for (const auto &o : eat_ordinals) {
+        if (strcmp(o.dll, lname) != 0) continue;
+        if (o.ordinal > max_pinned) max_pinned = o.ordinal;
+        int32_t idx = find_named(o.name);
+        if (idx >= 0 && slot[idx] == UINT32_MAX) slot[idx] = (uint32_t)(o.ordinal - 1);
+    }
+    size_t n_ord_unique = 0;
+    char fbuf[160];
+    for (size_t k = 0; k < no; k++) {
+        WORD ord = ord_ex[k].ordinal;
+        if (ord > max_pinned) max_pinned = ord;
+        int32_t match = -1;
+        for (const auto &o : eat_ordinals) {
+            if (o.ordinal == ord && !strcmp(o.dll, lname)) {
+                int32_t idx = find_named(o.name);
+                if (idx >= 0 && sc.ex[idx]->fn == ord_ex[k].fn && !export_forwarder(lname, sc.ex[idx]->name, fbuf, sizeof fbuf))
+                    match = idx;
+                break;
+            }
+        }
+        if (match < 0) {
+            for (size_t j = 0; j < n; j++) {
+                if (sc.ex[j]->fn == ord_ex[k].fn && !export_forwarder(lname, sc.ex[j]->name, fbuf, sizeof fbuf)) {
+                    match = (int32_t)j;
+                    break;
+                }
+            }
+        }
+        ord_ex[k].alias_of = match;
+        if (match >= 0) {
+            if (slot[match] == UINT32_MAX) {
+                bool taken = false;
+                for (size_t j = 0; j < n; j++) if (slot[j] == (uint32_t)(ord - 1)) { taken = true; break; }
+                if (!taken) slot[match] = (uint32_t)(ord - 1);
+            }
+        } else {
+            n_ord_unique++;
+        }
+    }
+    uint32_t next_slot = max_pinned;
+    for (size_t i = 0; i < n; i++) {
+        if (slot[i] == UINT32_MAX) slot[i] = next_slot++;
+    }
+    plan.mem = mem;
+    plan.scratch = scratch;
+    plan.ex = sc.ex;
+    plan.slot = slot;
+    plan.n_names = n;
+    plan.ord_ex = ord_ex;
+    plan.n_ord_ex = no;
+    plan.n_ord_unique = n_ord_unique;
+    plan.num_funcs = next_slot;
+    return true;
 }
 /* Measure compact page-aligned section spans for a non-base builtin DLL. Returns false if it has no
  * exportable code symbols (stays header-only, 4 KiB). */
 static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *thunk_span,
                              uint32_t *table_span, uint32_t *reloc_span)
 {
-    uint8_t *mem = nullptr;
-    size_t scratch = 0;
-    size_t n = collect_builtin_exports(lname, &mem, &scratch);
-    if (!n) return false;
-    const tt_export **ex = (const tt_export **)mem;
+    builtin_eat_plan plan;
+    if (!collect_builtin_exports(lname, plan)) return false;
+    size_t n = plan.n_names;
+    size_t n_thunks = n + plan.n_ord_unique;
+    uint32_t num_funcs = plan.num_funcs;
     size_t strings = strlen(lname) + (lname_has_ext(lname) ? 1u : 5u);
-    size_t non_fwd = 0;
+    size_t non_fwd = plan.n_ord_unique;
     char fbuf[160];
     for (size_t i = 0; i < n; i++) {
-        strings += strlen(ex[i]->name) + 1;
-        if (const char *fwd = export_forwarder(lname, ex[i]->name, fbuf, sizeof fbuf)) strings += strlen(fwd) + 1;
+        strings += strlen(plan.ex[i]->name) + 1;
+        if (const char *fwd = export_forwarder(lname, plan.ex[i]->name, fbuf, sizeof fbuf)) strings += strlen(fwd) + 1;
         else non_fwd++;
     }
-    munmap(mem, scratch);
+    munmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
-    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 10u * n + strings;
+    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings;
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
-    uint32_t ts = (uint32_t)((n * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu);
-    uint32_t tbs = (uint32_t)((n * PTR + 0xFFFu) & ~(size_t)0xFFFu);
+    uint32_t ts = (uint32_t)((n_thunks * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu);
+    uint32_t tbs = (uint32_t)((n_thunks * PTR + 0xFFFu) & ~(size_t)0xFFFu);
     uint32_t rs = 0;
 #ifndef __x86_64__
     if (non_fwd > 0) {
@@ -774,11 +907,12 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                           uint8_t *table, uint32_t table_rva, bool relay = false, uint32_t image_base = 0,
                           uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, uint32_t data_rva = 0)
 {
-    uint8_t *mem = nullptr;
-    size_t scratch = 0;
-    size_t n = collect_builtin_exports(lname, &mem, &scratch);
-    if (!n) { if (reloc_used) *reloc_used = 0; return false; }
-    const tt_export **ex = (const tt_export **)mem;
+    builtin_eat_plan plan;
+    if (!collect_builtin_exports(lname, plan)) { if (reloc_used) *reloc_used = 0; return false; }
+    const tt_export **ex = plan.ex;
+    const size_t n = plan.n_names;
+    const size_t n_thunks = n + plan.n_ord_unique;
+    const uint32_t num_funcs = plan.num_funcs;
     const bool is_base = is_base_dll(lname);
     const bool is_ntdll = !strcmp(lname, "ntdll");
     char label[104];   /* the relay's "kernel32.dll!Name" */
@@ -802,15 +936,18 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
         if (const char *fwd = export_forwarder(lname, ex[i]->name, fbuf, sizeof fbuf)) strings += strlen(fwd) + 1;
     }
     constexpr size_t PTR = sizeof(void *);
-    uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
-    bool ok = n && str - at + strings <= span && n * LAZY_THUNK <= thunk_end - dir_end && n * PTR <= table_span;
-    if (n && !ok) tt_log("%s: export directory of %zu names does not fit its reservation\n", label, n);
+    uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY);
+    uint32_t names = funcs + 4u * num_funcs;
+    uint32_t ords = names + 4u * (uint32_t)n;
+    uint32_t str = ords + 2u * (uint32_t)n;
+    bool ok = num_funcs && str - at + strings <= span && n_thunks * LAZY_THUNK <= thunk_end - dir_end && n_thunks * PTR <= table_span;
+    if (num_funcs && !ok) tt_log("%s: export directory of %u funcs / %zu names does not fit its reservation\n", label, num_funcs, n);
     if (reloc_used) *reloc_used = 0;
     if (ok) {
         size_t so = str - at, l = strlen(lname);
         if (dir) {
             IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)dir;
-            ed->Name = str; ed->Base = 1; ed->NumberOfFunctions = ed->NumberOfNames = (DWORD)n;
+            ed->Name = str; ed->Base = 1; ed->NumberOfFunctions = (DWORD)num_funcs; ed->NumberOfNames = (DWORD)n;
             ed->AddressOfFunctions = funcs; ed->AddressOfNames = names; ed->AddressOfNameOrdinals = ords;
             if (has_ext) memcpy(dir + so, lname, l + 1);
             else { memcpy(dir + so, lname, l); memcpy(dir + so + l, ".dll", 5); }
@@ -854,13 +991,43 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
 #else
         (void)image_base; (void)reloc; (void)reloc_used; (void)data_rva; (void)reloc_span;
 #endif
+        auto emit_thunk = [&](size_t ti, void *fn, const char *en, WORD relay_ord) -> uint32_t {
+            if (table) {
+                /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
+                 * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
+                void *to = relay ? relay_wrap(fn, label, en, relay_ord) : fn;
+                memcpy(table + PTR * ti, &to, PTR);
+            }
+            uint8_t jmp[LAZY_THUNK];
+            if (thunks) {
+                memset(jmp, 0xCC, sizeof jmp);
+                memcpy(jmp, nt_body_head, NT_BODY_JMP);
+                jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
+            }
+#ifdef __x86_64__
+            if (thunks) {
+                int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)ti - ((int64_t)dir_end + (int64_t)ti * LAZY_THUNK + NT_BODY_JMP + 6));
+                memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
+            }
+#else
+            uint32_t thunk_rva = dir_end + (uint32_t)(ti * LAZY_THUNK);
+            if (thunks) {
+                uint32_t abs_slot = image_base + table_rva + 4u * (uint32_t)ti;
+                memcpy(jmp + NT_BODY_JMP + 2, &abs_slot, 4);
+            }
+            reloc_add(thunk_rva + NT_BODY_JMP + 2);
+#endif
+            if (thunks) memcpy(thunks + ti * LAZY_THUNK, jmp, LAZY_THUNK);
+            return dir_end + (uint32_t)(ti * LAZY_THUNK);
+        };
         for (size_t i = 0; i < n; i++) {
             uint32_t name_rva = at + (uint32_t)so, f;
             const char *en = ex[i]->name;
             size_t nl = strlen(en) + 1;
             if (dir) memcpy(dir + so, en, nl);
             so += nl;
-            uint16_t ord = (uint16_t)i;
+            uint32_t s = plan.slot[i];
+            uint16_t ord = (uint16_t)s;
             void *fn = ex[i]->fn;
             const char *fwd = export_forwarder(lname, en, fbuf, sizeof fbuf);
             if (fwd) {
@@ -875,12 +1042,6 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                 f = is_ntdll ? (data_rva + NT_DATA_WOW64_OFF) : data_rva;
 #endif
             } else {
-                if (table) {
-                    /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
-                     * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
-                    void *to = relay ? relay_wrap(fn, label, en, 0) : fn;
-                    memcpy(table + PTR * i, &to, PTR);
-                }
                 f = dir_end + (uint32_t)(i * LAZY_THUNK);
                 bool has_special = false;
 #ifdef __x86_64__
@@ -910,7 +1071,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                               : strcmp(m + 2, en + 2);
                         if (!c) {
                             if (ex[mid]->fn == fn) {
-                                if (dir) memcpy(&f, dir + (funcs - at) + 4 * mid, 4);
+                                if (dir) memcpy(&f, dir + (funcs - at) + 4u * plan.slot[mid], 4);
                                 has_special = true;
                             }
                             break;
@@ -924,43 +1085,65 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                     char fbuf2[160];
                     for (size_t j = 0; j < i; j++) {
                         if (ex[j]->fn == fn && !export_forwarder(lname, ex[j]->name, fbuf2, sizeof fbuf2)) {
-                            if (dir) memcpy(&f, dir + (funcs - at) + 4 * j, 4);
+                            if (dir) memcpy(&f, dir + (funcs - at) + 4u * plan.slot[j], 4);
                             has_special = true;
                             break;
                         }
                     }
                 }
                 if (has_special) {
+                    if (table) {
+                        void *to = relay ? relay_wrap(fn, label, en, 0) : fn;
+                        memcpy(table + PTR * i, &to, PTR);
+                    }
                     if (thunks) memset(thunks + i * LAZY_THUNK, 0xCC, LAZY_THUNK);
                 } else {
-                    /* 14-byte plain hook-safe prologue + jmp [rip+disp] (x64) / jmp dword ptr [abs32] (i386) and int3
-                     * padding (32 bytes per export): thunk i jumps through table entry i. */
-                    uint8_t jmp[LAZY_THUNK];
-                    if (thunks) {
-                        memset(jmp, 0xCC, sizeof jmp);
-                        memcpy(jmp, nt_body_head, NT_BODY_JMP);
-                        jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
-                    }
-#ifdef __x86_64__
-                    if (thunks) {
-                        int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - ((int64_t)dir_end + (int64_t)i * LAZY_THUNK + NT_BODY_JMP + 6));
-                        memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
-                    }
-#else
-                    uint32_t thunk_rva = dir_end + (uint32_t)(i * LAZY_THUNK);
-                    if (thunks) {
-                        uint32_t abs_slot = image_base + table_rva + 4u * (uint32_t)i;
-                        memcpy(jmp + NT_BODY_JMP + 2, &abs_slot, 4);
-                    }
-                    reloc_add(thunk_rva + NT_BODY_JMP + 2);
-#endif
-                    if (thunks) memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
+                    f = emit_thunk(i, fn, en, 0);
                 }
             }
             if (dir) {
-                memcpy(dir + (funcs - at) + 4 * i, &f, 4);
-                memcpy(dir + (names - at) + 4 * i, &name_rva, 4);
-                memcpy(dir + (ords - at) + 2 * i, &ord, 2);
+                memcpy(dir + (funcs - at) + 4u * s, &f, 4);
+                memcpy(dir + (names - at) + 4u * i, &name_rva, 4);
+                memcpy(dir + (ords - at) + 2u * i, &ord, 2);
+            }
+        }
+        /* Secondary ordinals.inc aliases for the same named export (e.g. shell32!ReadCabinetState at #651 and #654). */
+        if (dir) {
+            for (const auto &o : eat_ordinals) {
+                if (strcmp(o.dll, lname) != 0) continue;
+                size_t lo = 0, hi = n;
+                while (lo < hi) {
+                    size_t mid = (lo + hi) / 2;
+                    int c = strcmp(ex[mid]->name, o.name);
+                    if (!c) {
+                        uint32_t s = (uint32_t)(o.ordinal - 1);
+                        if (s != plan.slot[mid] && s < num_funcs) {
+                            uint32_t f = 0;
+                            memcpy(&f, dir + (funcs - at) + 4u * plan.slot[mid], 4);
+                            memcpy(dir + (funcs - at) + 4u * s, &f, 4);
+                        }
+                        break;
+                    }
+                    if (c < 0) lo = mid + 1; else hi = mid;
+                }
+            }
+        }
+        /* Explicit "#N" TT_EXPORTS entries: alias matched named exports or emit ordinal-only thunks. */
+        size_t ti = n;
+        for (size_t k = 0; k < plan.n_ord_ex; k++) {
+            uint32_t s = (uint32_t)(plan.ord_ex[k].ordinal - 1);
+            if (s >= num_funcs) continue;
+            if (plan.ord_ex[k].alias_of >= 0) {
+                size_t j = (size_t)plan.ord_ex[k].alias_of;
+                if (dir && s != plan.slot[j]) {
+                    uint32_t f = 0;
+                    memcpy(&f, dir + (funcs - at) + 4u * plan.slot[j], 4);
+                    memcpy(dir + (funcs - at) + 4u * s, &f, 4);
+                }
+            } else {
+                uint32_t f = emit_thunk(ti, plan.ord_ex[k].fn, nullptr, plan.ord_ex[k].ordinal);
+                if (dir) memcpy(dir + (funcs - at) + 4u * s, &f, 4);
+                ti++;
             }
         }
 #ifndef __x86_64__
@@ -975,7 +1158,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
         if (reloc_used) *reloc_used = ok ? roff : 0;
 #endif
     }
-    munmap(mem, scratch);
+    munmap(plan.mem, plan.scratch);
     return ok;
 }
 #ifndef __x86_64__
@@ -1261,6 +1444,74 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
 }
 #endif
 static uint32_t nt_body_base_rva(void) { return layout_of("ntdll", true).nt_body_rva; }
+/* Lock-free unwrap of any in-image builtin .text thunk (both x64 and i386: regular lazy_dir export
+ * thunks, ntdll nt_body thunks, and x64 kernel32 GetProcAddress body) back to its host ELF function
+ * pointer. Returns p unchanged if p is NULL, hooked, or not an in-image builtin thunk. */
+extern "C" const void *tt_builtin_thunk_target(const void *p)
+{
+    if (!p) return p;
+    uintptr_t a = (uintptr_t)p;
+    int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        lazy_dir &d = lazy_dirs[i];
+        uintptr_t lo = (uintptr_t)d.base + d.dir_end;
+        uintptr_t hi = (uintptr_t)d.base + d.thunk_end;
+        if (a < lo || a >= hi) continue;
+        if ((a - lo) % LAZY_THUNK != 0 || hi - a < NT_BODY_JMP + 6) return p;
+        if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) lazy_dir_ensure(d, relay_enabled());
+        const uint8_t *b = (const uint8_t *)p;
+        if (memcmp(b, nt_body_head, NT_BODY_JMP) != 0 || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25)
+            return p;
+#ifdef __x86_64__
+        int32_t disp;
+        memcpy(&disp, b + NT_BODY_JMP + 2, 4);
+        uintptr_t slot = a + NT_BODY_JMP + 6 + (intptr_t)disp;
+#else
+        uint32_t abs_slot;
+        memcpy(&abs_slot, b + NT_BODY_JMP + 2, 4);
+        uintptr_t slot = (uintptr_t)abs_slot;
+#endif
+        uintptr_t tbl_lo = (uintptr_t)d.table, tbl_hi = tbl_lo + d.table_span;
+        if (slot < tbl_lo || slot + sizeof(void *) > tbl_hi || (slot - tbl_lo) % sizeof(void *) != 0) return p;
+        const void *target = nullptr;
+        memcpy(&target, (const void *)slot, sizeof target);
+        return target ? target : p;
+    }
+    uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE);
+    if (nb && a >= (uintptr_t)nb && a < (uintptr_t)nb + 0x1000u) {
+        const uint8_t *b = (const uint8_t *)p;
+        if ((uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
+            !memcmp(b, nt_body_head, NT_BODY_JMP) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
+#ifdef __x86_64__
+            int32_t disp;
+            memcpy(&disp, b + NT_BODY_JMP + 2, 4);
+            uintptr_t slot = a + NT_BODY_JMP + 6 + (intptr_t)disp;
+#else
+            uint32_t abs_slot;
+            memcpy(&abs_slot, b + NT_BODY_JMP + 2, 4);
+            uintptr_t slot = (uintptr_t)abs_slot;
+#endif
+            const void *target = nullptr;
+            memcpy(&target, (const void *)slot, sizeof target);
+            return target ? target : p;
+        }
+    }
+#ifdef __x86_64__
+    uint8_t *kb = __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
+    if (kb && a == (uintptr_t)kb) {
+        const uint8_t *b = (const uint8_t *)p;
+        if (!memcmp(b, k32_body_head, K32_BODY_JMP) && b[K32_BODY_JMP] == 0xFF && b[K32_BODY_JMP + 1] == 0x25) {
+            int32_t disp;
+            memcpy(&disp, b + K32_BODY_JMP + 2, 4);
+            uintptr_t slot = a + K32_BODY_JMP + 6 + (intptr_t)disp;
+            const void *target = nullptr;
+            memcpy(&target, (const void *)slot, sizeof target);
+            return target ? target : p;
+        }
+    }
+#endif
+    return p;
+}
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
 static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_base)
@@ -1466,7 +1717,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     /* from here it is one: filled cleanly or refused */
     if ((table_rva & 0xFFF) || table_rva > size || table_size > size - table_rva) return -1;
     size_t n = ed->NumberOfNames;
-    if (!n) return 1;   /* an empty directory: nothing jumps */
+    if (!ed->NumberOfFunctions) return 1;   /* an empty directory: nothing jumps */
     if (n > ed->NumberOfFunctions || (uint64_t)ed->AddressOfNames + 4 * n > size || (uint64_t)ed->AddressOfNameOrdinals + 2 * n > size ||
         (uint64_t)ed->AddressOfFunctions + 4ull * ed->NumberOfFunctions > size) return -1;
     /* this process's directory and table of that builtin, in scratch memory (sorted by name) */
@@ -1526,6 +1777,40 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
             if (c < 0) lo = mid + 1; else hi = mid;
         }
         if (!fn) { ret = -1; break; }   /* a name this runtime has no function for (a file of another runtime) */
+        memcpy(view_table + (slot - table_rva), &fn, PTR);
+    }
+    /* Fill any remaining ordinal-only export thunks (e.g. xinput1_4!#101..#104) not covered by names. */
+    for (size_t oi = 0; ret > 0 && oi < ed->NumberOfFunctions; oi++) {
+        uint32_t f = 0;
+        memcpy(&f, base + ed->AddressOfFunctions + 4 * oi, 4);
+        if (!f || (f >= dir_rva && f - dir_rva < dir_size)) continue;
+        if (f < text_rva || f - text_rva >= text_size) continue;
+        uint32_t j = f;
+        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
+        if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
+#ifdef __x86_64__
+        int32_t disp; memcpy(&disp, base + j + 2, 4);
+        int64_t slot = (int64_t)j + 6 + disp;
+#else
+        uint32_t abs_slot; memcpy(&abs_slot, base + j + 2, 4);
+        uint32_t view_base = (uint32_t)(uintptr_t)base;
+        if (abs_slot < view_base) { ret = -1; break; }
+        int64_t slot = (int64_t)(abs_slot - view_base);
+#endif
+        if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { ret = -1; break; }
+        void *existing = nullptr;
+        memcpy(&existing, view_table + (slot - table_rva), PTR);
+        if (existing) continue;
+        uint32_t ord_num = ed->Base + (uint32_t)oi;
+        if (ord_num < fed->Base || ord_num - fed->Base >= fed->NumberOfFunctions) { ret = -1; break; }
+        uint32_t ff = 0;
+        memcpy(&ff, dir + (fed->AddressOfFunctions - LAZY_DIR_AT) + 4u * (ord_num - fed->Base), 4);
+        if (ff < L.dir_end || ff >= L.thunk_end || (ff - L.dir_end) % LAZY_THUNK != 0) { ret = -1; break; }
+        size_t ti = (size_t)(ff - L.dir_end) / LAZY_THUNK;
+        if (ti * PTR + PTR > L.table_span) { ret = -1; break; }
+        void *fn = nullptr;
+        memcpy(&fn, table + PTR * ti, PTR);
+        if (!fn) { ret = -1; break; }
         memcpy(view_table + (slot - table_rva), &fn, PTR);
     }
     if (dir) munmap(dir, span);
@@ -3048,6 +3333,30 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
+        /* Explicit "#N" ordinal-only exports (not in ordinals.inc, e.g. xinput1_4!#101..#104): route through
+         * the builtin PE EAT for in-image thunk pointer identity while preserving NULL for unpinned holes. */
+        if (!name && !lookup && ld && ordinal > 0) {
+            const char *ord_table = !strncmp(mlname, "xinput", 6) ? "xinput" : mlname;
+            bool has_ord = false;
+            for (tt_export_table *t = export_tables; t && !has_ord; t = t->next) {
+                if (strcmp(t->dll, ord_table)) continue;
+                for (size_t i = 0; i < t->count; i++)
+                    if (!strcmp(t->exports[i].name, ord) && t->exports[i].fn && is_code(t->exports[i].fn)) { has_ord = true; break; }
+            }
+            if (has_ord) {
+                lazy_dir_ensure(*ld, relay_enabled());
+                const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(ld->base + LAZY_DIR_AT);
+                if (ordinal >= ed->Base && (DWORD)(ordinal - ed->Base) < ed->NumberOfFunctions) {
+                    const DWORD *funcs = (const DWORD *)(const void *)(ld->base + ed->AddressOfFunctions);
+                    DWORD f = funcs[ordinal - ed->Base];
+                    if (f) {
+                        if (f >= LAZY_DIR_AT && f < ld->dir_end)
+                            return resolve_forwarder(m, (const char *)(ld->base + f), depth);
+                        return ld->base + f;
+                    }
+                }
+            }
+        }
         if (lookup && !strcmp(mlname, "shlwapi")) {
             if (!strcmp(lookup, "DelayLoadFailureHook"))
                 return resolve_forwarder(m, "kernel32.DelayLoadFailureHook", depth);
@@ -3387,19 +3696,33 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 /* false: its DllMain (or a dependency's) failed. As on Windows, a DllMain that returns FALSE from
  * DLL_PROCESS_ATTACH gets DLL_PROCESS_DETACH at once; the module counts as not attached (no thread
  * calls, no detach at unload) and LoadLibrary unloads it with ERROR_DLL_INIT_FAILED. */
-static bool init_module(tt_module *m)
+static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
 {
     if (m->init_failed) return false;
-    if (m->initialized || m->builtin) return true;
+    if (m->builtin) {
+        /* Builtins have no DllMain of their own (and builtin_module sets m->initialized = true),
+         * but a builtin forwarder (e.g. api-ms-win-crt-* -> app-local native ucrtbase.dll) can
+         * record native targets in m->fwd_deps that must run DllMain(DLL_PROCESS_ATTACH) before
+         * any importer's DllMain. Traverse m->fwd_deps with a per-call visiting cycle guard. */
+        if (!m->nfwd_deps) return true;
+        for (tt_module *v : visiting) if (v == m) return true;
+        visiting.push_back(m);
+        bool deps_ok = true;
+        for (int i = 0; i < m->nfwd_deps; i++)
+            if (!init_module_rec(m->fwd_deps[i], visiting)) deps_ok = false;
+        visiting.pop_back();
+        return deps_ok;
+    }
+    if (m->initialized) return true;
     m->initialized = true;
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
-    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module(m->fwd_deps[i])) deps_ok = false;
+    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting)) deps_ok = false;
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-            tt_module *dep = tt_find_module_by_name(((const char*)rva(m, d->Name)));
-            if (dep && !init_module(dep)) deps_ok = false;
+            tt_module *dep = tt_find_module_by_name(import_dll_name(m, (const char *)rva(m, d->Name)));
+            if (dep && !init_module_rec(dep, visiting)) deps_ok = false;
         }
     if (!deps_ok && m != tt_main_module) {
         tt_log("%s: a dependency failed to initialise\n", m->name);
@@ -3419,6 +3742,11 @@ static bool init_module(tt_module *m)
         }
     }
     return true;
+}
+static bool init_module(tt_module *m)
+{
+    std::vector<tt_module *> visiting;
+    return init_module_rec(m, visiting);
 }
 
 /* PEB.LoaderLock points at an RTL_CRITICAL_SECTION. The real lock is tt_loader_lock; this mirror

@@ -14,6 +14,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern "C" const void *tt_builtin_thunk_target(const void *p);
+
 using namespace cr;
 
 namespace {
@@ -536,7 +538,8 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfGet && d.pfGet != tt_CryptSIPGetSignedDataMsg)
+        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfGet &&
+            tt_builtin_thunk_target((const void *)d.pfGet) != (const void *)tt_CryptSIPGetSignedDataMsg)
             return d.pfGet(pSubjectInfo, pdwEncodingType, dwIndex, pcbSignedDataMsg, pbSignedDataMsg);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
@@ -581,7 +584,8 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfPut && d.pfPut != tt_CryptSIPPutSignedDataMsg)
+        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfPut &&
+            tt_builtin_thunk_target((const void *)d.pfPut) != (const void *)tt_CryptSIPPutSignedDataMsg)
             return d.pfPut(pSubjectInfo, dwEncodingType, pdwIndex, cbSignedDataMsg, pbSignedDataMsg);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
@@ -639,7 +643,8 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfRemove && d.pfRemove != tt_CryptSIPRemoveSignedDataMsg)
+        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfRemove &&
+            tt_builtin_thunk_target((const void *)d.pfRemove) != (const void *)tt_CryptSIPRemoveSignedDataMsg)
             return d.pfRemove(pSubjectInfo, dwIndex);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
@@ -666,7 +671,8 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfCreate && d.pfCreate != tt_CryptSIPCreateIndirectData)
+        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfCreate &&
+            tt_builtin_thunk_target((const void *)d.pfCreate) != (const void *)tt_CryptSIPCreateIndirectData)
             return d.pfCreate(pSubjectInfo, pcbIndirectData, pIndirectData);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
@@ -733,7 +739,8 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfVerify && d.pfVerify != tt_CryptSIPVerifyIndirectData)
+        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfVerify &&
+            tt_builtin_thunk_target((const void *)d.pfVerify) != (const void *)tt_CryptSIPVerifyIndirectData)
             return d.pfVerify(pSubjectInfo, pIndirectData);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
@@ -785,7 +792,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
                 custom_caps = (caps_t)load_sip_reg_func(*pSubjInfo->pgSubjectType, "GetCaps", mods);
             }
         }
-        if (custom_caps && custom_caps != tt_CryptSIPGetCaps) {
+        if (custom_caps && tt_builtin_thunk_target((const void *)custom_caps) != (const void *)tt_CryptSIPGetCaps) {
             SipDepthGuard guard;
             if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
             return custom_caps(pSubjInfo, pCaps);

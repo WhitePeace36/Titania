@@ -307,10 +307,14 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     bool by_path = strchr(name, '\\') || strchr(name, '/');
     h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname));
     if (!h) {
-        /* builtin DLLs count as always present (like Windows' known DLLs) */
+        /* pure builtin DLLs and API sets count as always present (like Windows' known DLLs);
+         * never auto-load fallback builtins (e.g. ucrtbase.dll) from disk inside GetModuleHandle,
+         * which would map a native DLL without running tt_process_attach_all(). */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
         const char *g = builtin_group(lname);
-        tt_module *m = g && (!strcmp(g, "kernel32") || !strcmp(g, "msvcrt")) ? tt_load_library(name, NULL) : NULL;
+        bool apiset = !strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11);
+        tt_module *m = g && (!strcmp(g, "kernel32") || !strcmp(g, "msvcrt")) && (is_builtin_only(lname) || apiset)
+                           ? tt_load_library(name, NULL) : NULL;
         if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
     }
     if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
