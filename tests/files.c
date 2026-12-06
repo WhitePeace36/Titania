@@ -3214,9 +3214,14 @@ int main(int argc, char **argv) {
             RCHECK(pZwFlushEx(fw, 2 /* FLUSH_FLAGS_NO_SYNC */, NULL, 0, &io) == 0 && io.Status == 0);
             RCHECK(pNtFlushEx(fw, 4 /* FLUSH_FLAGS_FILE_DATA_SYNC_ONLY */, NULL, 0, &io) == 0 && io.Status == 0);
             RCHECK(pNtFlushEx(fa, 1, NULL, 0, &io) == 0 && io.Status == 0);
-            /* Invalid flags */
+            /* Invalid flags & reserved Parameters / ParametersSize (M2) */
             RCHECK(pNtFlushEx(fw, 3, NULL, 0, &io) == (LONG)0xC000000D);
             RCHECK(pNtFlushEx(fw, 8, NULL, 0, &io) == (LONG)0xC000000D);
+            {
+                BYTE dummy_p[16] = { 0 };
+                RCHECK(pNtFlushEx(fw, 0, dummy_p, sizeof dummy_p, &io) == (LONG)0xC000000D);
+                RCHECK(pNtFlushEx(fw, 0, dummy_p, 0, &io) == (LONG)0xC000000D);
+            }
             /* Read-only handle denied */
             RCHECK(pNtFlushEx(fr, 0, NULL, 0, &io) == (LONG)0xC0000022);
             /* Handle & pseudo-handle checks */

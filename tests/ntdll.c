@@ -6034,6 +6034,13 @@ static volatile LONG t382_hit;
 static volatile LONG t382_apc_hits;
 static BYTE t382_stack[16384];
 static void CALLBACK t382_apc_cb(ULONG_PTR p) { (void)p; InterlockedIncrement(&t382_apc_hits); }
+static void CALLBACK t382_apc_clobber_ctx(ULONG_PTR p)
+{
+    CONTEXT *victim = (CONTEXT *)(ULONG_PTR)p;
+    InterlockedIncrement(&t382_apc_hits);
+    /* M3: clobbering caller's CONTEXT during APC must NOT corrupt pre-APC snapshot */
+    if (victim) memset(victim, 0xCC, sizeof *victim);
+}
 static void __attribute__((noinline)) t382_cont_target(void) { InterlockedIncrement(&t382_hit); longjmp(t382_jb, 1); }
 
 typedef struct {
@@ -6205,8 +6212,9 @@ static void test_topic382_syscalls(void)
         if (!setjmp(t382_jb)) pZwContEx(&c, &ka);
         CHECK(t382_hit == 2 && t382_apc_hits == 1 && pNtTestAlert() == 0);
 
-        /* (c) KCONTINUE_FLAG_DELIVER_APC (2): delivers APC without consuming user_alerted */
-        QueueUserAPC(t382_apc_cb, GetCurrentThread(), 2);
+        /* (c) KCONTINUE_FLAG_DELIVER_APC (2): delivers APC without consuming user_alerted;
+         *     M3 regression: APC clobbers *ctx in place, pre-APC snapshot still resumes cleanly */
+        QueueUserAPC(t382_apc_clobber_ctx, GetCurrentThread(), (ULONG_PTR)&c);
         pNtAlert((HANDLE)(INT_PTR)-2);
         PREP_CONT_CTX(c);
 #ifdef _WIN64
@@ -6238,11 +6246,9 @@ static void test_topic382_syscalls(void)
     }
 
 #ifdef _WIN64
-    /* 4. Direct x64 `syscall` dispatch for all 10 new syscall numbers (when SUD is enabled) */
+    /* 4. Direct x64 `syscall` dispatch for all 10 new syscall numbers (only when SUD is active:
+     *    probe syscall 0x27 = Linux SYS_getpid (>0, zero side effects) vs Windows NtSetInformationFile(NULL...) (<0)) */
     {
-        char sud_env[16] = "";
-        DWORD sl = GetEnvironmentVariableA("TITANIA_SYSCALL_DISPATCH", sud_env, sizeof sud_env);
-        if (sl == 0 || strcmp(sud_env, "0") != 0) {
         unsigned char *stub_mem = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         CHECK(stub_mem != NULL);
         if (stub_mem) {
@@ -6256,6 +6262,8 @@ static void test_topic382_syscalls(void)
                 FlushInstructionCache(GetCurrentProcess(), p_, sizeof tpl); \
                 (void *)p_; \
             })
+            NTSTATUS (WINAPI *sc_probe)(HANDLE, void *, void *, ULONG, ULONG) = MK_SC(10, 0x0027);
+            if (sc_probe(NULL, NULL, NULL, 0, 0) < 0) {
             /* 0x006f NtAlertThread */
             NTSTATUS (WINAPI *sc_alert)(HANDLE) = MK_SC(0, 0x006f);
             CHECK(sc_alert((HANDLE)(INT_PTR)-2) == 0 && pNtTestAlert() == (NTSTATUS)0x00000101);
@@ -6294,9 +6302,9 @@ static void test_topic382_syscalls(void)
             NTSTATUS (WINAPI *sc_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_SC(9, 0x019a);
             ULONG dummy = 0;
             CHECK(sc_setkey((HANDLE)(INT_PTR)-1, 1, &dummy, 4) == (NTSTATUS)0xC0000024);
+            }
             #undef MK_SC
             VirtualFree(stub_mem, 0, MEM_RELEASE);
-        }
         }
     }
 #endif

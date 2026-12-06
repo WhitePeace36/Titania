@@ -2211,6 +2211,25 @@ int main(int argc, char **argv) {
             /* Access rights enforcement: KEY_READ denied for classes 0 and 1 */
             CHECK(pNtSetInfoKey(kr, 0, &wt, sizeof wt) == (LONG)0xC0000022, "SetInfoKey write time denied on KEY_READ");
             CHECK(pNtSetInfoKey(kr, 1, &uf, sizeof uf) == (LONG)0xC0000022, "SetInfoKey Wow64Flags denied on KEY_READ");
+            /* M1 regressions: unmapped SAM bits must not bypass KEY_SET; DuplicateHandle updates untracked key rights */
+            {
+                HKEY kzero = NULL;
+                if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaSetInfoKey", 0, 0x04000000, &kzero) == 0 && kzero) {
+                    CHECK(pNtSetInfoKey(kzero, 0, &wt, sizeof wt) == (LONG)0xC0000022, "SetInfoKey denied on unmapped SAM bits");
+                    RegCloseKey(kzero);
+                }
+                HANDLE dup_ro = NULL, dup_rw = NULL;
+                CHECK(DuplicateHandle(GetCurrentProcess(), kw, GetCurrentProcess(), &dup_ro, KEY_READ, FALSE, 0) && dup_ro, "dup key narrow to KEY_READ");
+                if (dup_ro) {
+                    CHECK(pNtSetInfoKey(dup_ro, 0, &wt, sizeof wt) == (LONG)0xC0000022, "SetInfoKey denied on narrowed KEY_READ dup");
+                    CloseHandle(dup_ro);
+                }
+                CHECK(DuplicateHandle(GetCurrentProcess(), kr, GetCurrentProcess(), &dup_rw, KEY_SET_VALUE, FALSE, 0) && dup_rw, "dup key widen to KEY_SET_VALUE");
+                if (dup_rw) {
+                    CHECK(pNtSetInfoKey(dup_rw, 0, &wt, sizeof wt) == 0, "SetInfoKey succeeds on widened KEY_SET_VALUE dup");
+                    CloseHandle(dup_rw);
+                }
+            }
             /* Invalid class & wrong length */
             CHECK(pNtSetInfoKey(kw, 99, &uf, sizeof uf) == (LONG)0xC0000003, "SetInfoKey invalid info class");
             CHECK(pNtSetInfoKey(kw, 0, &wt, 4) == (LONG)0xC0000004, "SetInfoKey cls 0 bad len");

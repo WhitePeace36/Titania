@@ -3935,6 +3935,15 @@ int main(int argc, char **argv)
                 CHECK(GetTokenInformation(lua_tok, TokenElevation, &el, sizeof el, &ell) && el.TokenIsElevated == 0);
                 CloseHandle(lua_tok);
             }
+            /* L3 regression: NtFilterToken inherits ExistingTokenHandle's granted access mask */
+            {
+                HANDLE fdup_only = NULL;
+                CHECK(pNtFilterToken(ptok_noq, 0, NULL, NULL, NULL, &fdup_only) == 0 && fdup_only);
+                if (fdup_only) {
+                    CHECK(pNtCompareTokens(fdup_only, ptok, &eq) == (NTSTATUS)0xC0000022);
+                    CloseHandle(fdup_only);
+                }
+            }
             /* NtFilterToken errors: rights, pseudo-handles, invalid flags, invalid SID, bad/guard ptrs */
             HANDLE fbad = NULL;
             CHECK(pNtFilterToken(ptok_nodup, 0, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC0000022);
@@ -3967,7 +3976,8 @@ int main(int argc, char **argv)
         if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
         if (guard) VirtualFree(guard, 0, MEM_RELEASE);
 #ifdef _WIN64
-        /* Direct x64 `syscall` dispatch for all 10 new Topic 382 syscalls (SUD enabled) */
+        /* Direct x64 `syscall` dispatch for all 10 new Topic 382 syscalls (only when SUD is active; M4:
+         * probe syscall 0x27 = Linux SYS_getpid (>0, read-only) vs Windows NtSetInformationFile(NULL...) (<0)) */
         {
             unsigned char *sm = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             CHECK(sm != NULL);
@@ -3976,6 +3986,8 @@ int main(int argc, char **argv)
                 #define MK_S382(i_, n_) ({ DWORD nn_ = (n_); unsigned char *pp_ = sm + (i_) * 32; \
                     memcpy(pp_, tpl, sizeof tpl); memcpy(pp_ + 4, &nn_, 4); \
                     FlushInstructionCache(GetCurrentProcess(), pp_, sizeof tpl); (void *)pp_; })
+                NTSTATUS (WINAPI *s_probe)(HANDLE, void *, void *, ULONG, ULONG) = MK_S382(10, 0x0027);
+                if (s_probe(NULL, NULL, NULL, 0, 0) < 0) {
                 NTSTATUS (WINAPI *pTA)(void) = (void *)GetProcAddress(nt, "NtTestAlert");
                 NTSTATUS (WINAPI *s_alert)(HANDLE) = MK_S382(0, 0x006f);
                 CHECK(s_alert((HANDLE)(INT_PTR)-2) == 0 && pTA && pTA() == (NTSTATUS)0x00000101);
@@ -4001,6 +4013,7 @@ int main(int argc, char **argv)
                 CHECK(s_flushex((HANDLE)(INT_PTR)-1, 0, NULL, 0, &fio) == (NTSTATUS)0xC0000024);
                 NTSTATUS (WINAPI *s_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_S382(9, 0x019a);
                 ULONG dummy = 0; CHECK(s_setkey((HANDLE)(INT_PTR)-1, 1, &dummy, 4) == (NTSTATUS)0xC0000024);
+                }
                 #undef MK_S382
                 VirtualFree(sm, 0, MEM_RELEASE);
             }
