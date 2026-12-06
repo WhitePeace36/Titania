@@ -611,15 +611,86 @@ static void test_propsys_topic408(void)
     CHECK(!wcscmp(pVarToStrDef(&v, L"fallback"), L"fallback"));
     CHECK(pVarToStr(&v, sbuf, 64) == S_OK && !wcscmp(sbuf, L"-77"));
 
-    /* PropVariantChangeType */
+    /* PropVariantChangeType (including L1 aliased dest == src) */
     PROPVARIANT src_i4 = { 0 }, dst_pv = { 0 };
     src_i4.vt = VT_I4; src_i4.lVal = 42;
     CHECK(pPVChangeType(&dst_pv, &src_i4, 0, VT_LPWSTR) == S_OK && dst_pv.vt == VT_LPWSTR && !wcscmp(dst_pv.pwszVal, L"42"));
+    CHECK(pPVChangeType(&dst_pv, &dst_pv, 0, VT_BSTR) == S_OK && dst_pv.vt == VT_BSTR && !wcscmp(dst_pv.bstrVal, L"42"));
     PropVariantClear(&dst_pv);
     CHECK(pPVChangeType(&dst_pv, &src_i4, 0, VT_UI8) == S_OK && dst_pv.vt == VT_UI8 && dst_pv.uhVal.QuadPart == 42);
     PropVariantClear(&dst_pv);
     src_i4.lVal = 70000;
     CHECK(pPVChangeType(&dst_pv, &src_i4, 0, VT_UI2) == HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+
+    /* H4: reject VT_ARRAY|VT_BYREF, VT_ARRAY|VT_VECTOR, and mismatched SafeArray elem sizes */
+    {
+        SAFEARRAY *sa_u1 = SafeArrayCreateVector(VT_UI1, 0, 16);
+        CHECK(sa_u1 != NULL);
+        if (sa_u1) {
+            PROPVARIANT bad_byref = { 0 }, bad_vec = { 0 };
+            VARIANT vout;
+            VariantInit(&vout);
+            bad_byref.vt = VT_ARRAY | VT_BYREF | VT_UI1;
+            bad_byref.parray = (SAFEARRAY *)&sa_u1;
+            CHECK(pPVToVar(&bad_byref, &vout) == E_INVALIDARG && vout.vt == VT_EMPTY);
+            bad_vec.vt = VT_ARRAY | VT_VECTOR | VT_UI1;
+            bad_vec.caub.cElems = 4;
+            CHECK(pPVToVar(&bad_vec, &vout) == E_INVALIDARG && vout.vt == VT_EMPTY);
+
+            /* Mismatched elem size: VT_ARRAY|VT_I8 wrapping 1-byte SafeArray */
+            VARIANT vmismatch;
+            VariantInit(&vmismatch);
+            vmismatch.vt = VT_ARRAY | VT_I8;
+            vmismatch.parray = sa_u1;
+            PROPVARIANT pv_out = { 0 };
+            CHECK(pVarToPV(&vmismatch, &pv_out) == E_INVALIDARG && pv_out.vt == VT_EMPTY);
+
+            /* Mismatched elem size in PropVariantToUInt32Vector */
+            PROPVARIANT pv_u4_bad = { 0 };
+            pv_u4_bad.vt = VT_ARRAY | VT_UI4;
+            pv_u4_bad.parray = sa_u1;
+            ULONG tmp_u4[4] = { 0 }, got_u4 = 9;
+            CHECK(pPVToU32Vec(&pv_u4_bad, tmp_u4, 4, &got_u4) == E_INVALIDARG && got_u4 == 0);
+
+            SafeArrayDestroy(sa_u1);
+        }
+        /* Mismatched elem size in VariantToGUID: VT_ARRAY|VT_UI1 wrapping 4-byte SafeArray */
+        SAFEARRAY *sa_u4 = SafeArrayCreateVector(VT_UI4, 0, 16);
+        CHECK(sa_u4 != NULL);
+        if (sa_u4) {
+            VARIANT vguid_bad;
+            VariantInit(&vguid_bad);
+            vguid_bad.vt = VT_ARRAY | VT_UI1;
+            vguid_bad.parray = sa_u4;
+            GUID gout = { 0 };
+            CHECK(pVarToGUID(&vguid_bad, &gout) == E_INVALIDARG);
+            SafeArrayDestroy(sa_u4);
+        }
+    }
+
+    /* M4: VariantToPropVariant(VT_ARRAY|VT_BSTR) -> VT_VECTOR|VT_LPWSTR compatible with string vector helpers */
+    {
+        SAFEARRAY *sa_bstr = SafeArrayCreateVector(VT_BSTR, 0, 2);
+        CHECK(sa_bstr != NULL);
+        if (sa_bstr) {
+            BSTR *elems = NULL;
+            CHECK(SafeArrayAccessData(sa_bstr, (void **)&elems) == S_OK);
+            elems[0] = SysAllocString(L"first");
+            elems[1] = SysAllocString(L"second");
+            SafeArrayUnaccessData(sa_bstr);
+            VARIANT vb;
+            VariantInit(&vb);
+            vb.vt = VT_ARRAY | VT_BSTR;
+            vb.parray = sa_bstr;
+            PROPVARIANT pv_str = { 0 };
+            CHECK(pVarToPV(&vb, &pv_str) == S_OK && pv_str.vt == (VT_VECTOR | VT_LPWSTR) && pv_str.calpwstr.cElems == 2);
+            WCHAR *e1 = NULL;
+            CHECK(PropVariantGetStringElem(&pv_str, 1, &e1) == S_OK && e1 && !wcscmp(e1, L"second"));
+            CoTaskMemFree(e1);
+            PropVariantClear(&pv_str);
+            VariantClear(&vb);
+        }
+    }
 
     /* PSCreatePropertyStoreFromObject (memory store + real IPropertySetStorage) */
     IPropertyStore *mem = NULL, *from_obj = NULL;
@@ -646,6 +717,17 @@ static void test_propsys_topic408(void)
                 DWORD cnt = 0;
                 CHECK(IPropertyStore_GetCount(pss_store, &cnt) == S_OK && cnt == 1);
                 IPropertyStore_Release(pss_store);
+            }
+            /* M3: PSCreatePropertyStoreFromObject(stg, ..., IID_IUnknown) wraps in PropSetStoreAdapter */
+            {
+                IUnknown *unk_store = NULL;
+                CHECK(pCreateFromObj((IUnknown *)stg, STGM_READWRITE, &IID_IUnknown, (void **)&unk_store) == S_OK && unk_store);
+                if (unk_store) {
+                    IPropertyStore *qi_ps = NULL;
+                    CHECK(IUnknown_QueryInterface(unk_store, &IID_IPropertyStore, (void **)&qi_ps) == S_OK && qi_ps);
+                    if (qi_ps) IPropertyStore_Release(qi_ps);
+                    IUnknown_Release(unk_store);
+                }
             }
             IPropertySetStorage *pss = NULL;
             if (IStorage_QueryInterface(stg, &IID_IPropertySetStorage, (void **)&pss) == S_OK && pss) {
@@ -834,6 +916,71 @@ static const IAccessibleVtbl k_mock_acc_vtbl = {
 static MockAccessible g_wm_acc = { &k_mock_acc_vtbl, 1, 0 };
 static LRESULT (WINAPI *g_pLresultFromObject)(REFIID, WPARAM, LPUNKNOWN);
 
+/* M5: IEnumVARIANT-backed IAccessible container for AccessibleChildren test */
+typedef struct {
+    const IEnumVARIANTVtbl *lpVtbl;
+    LONG refs;
+    ULONG pos;
+} MockEnumVar;
+
+static HRESULT WINAPI mev_qi(IEnumVARIANT *s, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IEnumVARIANT)) { *o = s; s->lpVtbl->AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mev_addref(IEnumVARIANT *s) { return (ULONG)InterlockedIncrement(&((MockEnumVar *)s)->refs); }
+static ULONG WINAPI mev_release(IEnumVARIANT *s) { return (ULONG)InterlockedDecrement(&((MockEnumVar *)s)->refs); }
+static HRESULT WINAPI mev_next(IEnumVARIANT *s, ULONG celt, VARIANT *rg, ULONG *fetched)
+{
+    MockEnumVar *e = (MockEnumVar *)s;
+    ULONG n = 0;
+    while (n < celt && e->pos < 3) {
+        VariantInit(&rg[n]);
+        rg[n].vt = VT_I4;
+        rg[n].lVal = (LONG)(100 + e->pos);
+        e->pos++;
+        n++;
+    }
+    if (fetched) *fetched = n;
+    return n == celt ? S_OK : S_FALSE;
+}
+static HRESULT WINAPI mev_skip(IEnumVARIANT *s, ULONG celt)
+{
+    MockEnumVar *e = (MockEnumVar *)s;
+    if (e->pos + celt > 3) { e->pos = 3; return S_FALSE; }
+    e->pos += celt;
+    return S_OK;
+}
+static HRESULT WINAPI mev_reset(IEnumVARIANT *s) { ((MockEnumVar *)s)->pos = 0; return S_OK; }
+static HRESULT WINAPI mev_clone(IEnumVARIANT *s, IEnumVARIANT **out) { (void)s; if (out) *out = NULL; return E_NOTIMPL; }
+static const IEnumVARIANTVtbl k_mev_vtbl = { mev_qi, mev_addref, mev_release, mev_next, mev_skip, mev_reset, mev_clone };
+
+typedef struct {
+    const IAccessibleVtbl *lpVtbl;
+    LONG refs;
+    MockEnumVar *ev;
+} EnumAccessible;
+
+static HRESULT WINAPI ea_qi(IAccessible *s, REFIID r, void **o)
+{
+    EnumAccessible *ea = (EnumAccessible *)s;
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IEnumVARIANT) && ea->ev) {
+        *o = ea->ev;
+        ea->ev->lpVtbl->AddRef((IEnumVARIANT *)ea->ev);
+        return S_OK;
+    }
+    return ma_qi(s, r, o);
+}
+static const IAccessibleVtbl k_enum_acc_vtbl = {
+    ea_qi, ma_addref, ma_release,
+    ma_gtic, ma_gti, ma_gion, ma_inv,
+    ma_parent, ma_ccnt, ma_child, ma_name, ma_val, ma_desc, ma_role, ma_state,
+    ma_help, ma_htopic, ma_kbd, ma_focus, ma_sel, ma_defact, ma_select,
+    ma_loc, ma_nav, ma_hit, ma_doact, ma_putname, ma_putval
+};
+
 static LRESULT CALLBACK acc_test_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_GETOBJECT && (DWORD)lp == (DWORD)OBJID_CLIENT && g_pLresultFromObject) {
@@ -870,6 +1017,7 @@ static void test_oleacc(void)
     HRESULT (WINAPI *pAccFromWnd)(HWND, DWORD, REFIID, void **) = (void *)GetProcAddress(mod, "AccessibleObjectFromWindow");
     HRESULT (WINAPI *pAccFromEvent)(HWND, DWORD, DWORD, IAccessible **, VARIANT *) = (void *)GetProcAddress(mod, "AccessibleObjectFromEvent");
     HRESULT (WINAPI *pAccFromPoint)(POINT, IAccessible **, VARIANT *) = (void *)GetProcAddress(mod, "AccessibleObjectFromPoint");
+    HRESULT (WINAPI *pAccChildren)(IAccessible *, LONG, LONG, VARIANT *, LONG *) = (void *)GetProcAddress(mod, "AccessibleChildren");
     HRESULT (WINAPI *pWndFromAcc)(IAccessible *, HWND *) = (void *)GetProcAddress(mod, "WindowFromAccessibleObject");
     HANDLE (WINAPI *pProcFromHwnd)(HWND) = (void *)GetProcAddress(mod, "GetProcessHandleFromHwnd");
     g_pLresultFromObject = pLresFromObj;
@@ -913,12 +1061,27 @@ static void test_oleacc(void)
     CHECK(tok > 0 && mock.refs == 2);
     IAccessible *unm = NULL;
     CHECK(pObjFromLres(tok, &IID_IAccessible, 0, (void **)&unm) == S_OK && unm == (IAccessible *)&mock && mock.refs == 2);
-    /* Token consumed: second lookup must fail */
+    /* Token consumed: second lookup must fail; L4: negative LRESULT propagates HRESULT */
     IAccessible *unm2 = (IAccessible *)1;
     CHECK(pObjFromLres(tok, &IID_IAccessible, 0, (void **)&unm2) == E_FAIL && unm2 == NULL);
     CHECK(pObjFromLres(0, &IID_IAccessible, 0, (void **)&unm2) == E_FAIL);
+    CHECK(pObjFromLres((LRESULT)E_NOINTERFACE, &IID_IAccessible, 0, (void **)&unm2) == E_NOINTERFACE);
     IAccessible_Release(unm);
     CHECK(mock.refs == 1);
+
+    /* M5: AccessibleChildren (cChildren == 0 -> S_OK, fallback & IEnumVARIANT) */
+    {
+        VARIANT kids[3];
+        LONG obtained = 99;
+        CHECK(pAccChildren((IAccessible *)&mock, 0, 0, NULL, &obtained) == S_OK && obtained == 0);
+        CHECK(pAccChildren((IAccessible *)&mock, 0, 2, kids, &obtained) == S_FALSE && obtained == 1 && kids[0].vt == VT_I4 && kids[0].lVal == 1);
+
+        MockEnumVar mev = { &k_mev_vtbl, 1, 0 };
+        EnumAccessible ea = { &k_enum_acc_vtbl, 1, &mev };
+        CHECK(pAccChildren((IAccessible *)&ea, 1, 2, kids, &obtained) == S_OK && obtained == 2);
+        CHECK(kids[0].vt == VT_I4 && kids[0].lVal == 101 && kids[1].vt == VT_I4 && kids[1].lVal == 102);
+        CHECK(mev.refs == 1);
+    }
 
     /* AccessibleObjectFromWindow / Event / Point / WindowFromAccessibleObject */
     WNDCLASSW wc = { 0 };
@@ -937,6 +1100,13 @@ static void test_oleacc(void)
             CHECK(IAccessible_get_accName(acc, self, &name) == S_OK && name && !wcscmp(name, L"AccTestTitle"));
             SysFreeString(name);
             CHECK(IAccessible_get_accRole(acc, self, &role) == S_OK && role.vt == VT_I4 && role.lVal == ROLE_SYSTEM_CLIENT);
+            /* L5: OBJID_CLIENT accLocation returns client rect in screen coordinates */
+            LONG ax = 0, ay = 0, aw = 0, ah = 0;
+            RECT crc = { 0 };
+            POINT ctl = { 0, 0 };
+            CHECK(GetClientRect(hstd, &crc) && ClientToScreen(hstd, &ctl));
+            CHECK(IAccessible_accLocation(acc, &ax, &ay, &aw, &ah, self) == S_OK &&
+                  ax == ctl.x && ay == ctl.y && aw == (crc.right - crc.left) && ah == (crc.bottom - crc.top));
             HWND wout = NULL;
             CHECK(pWndFromAcc(acc, &wout) == S_OK && wout == hstd);
             IAccessible_Release(acc);
@@ -944,6 +1114,8 @@ static void test_oleacc(void)
         IAccessible *ev_acc = NULL;
         VARIANT ev_child;
         VariantInit(&ev_child);
+        /* L6: NULL pvarChild rejected */
+        CHECK(pAccFromEvent(hstd, OBJID_WINDOW, CHILDID_SELF, &ev_acc, NULL) == E_INVALIDARG);
         CHECK(pAccFromEvent(hstd, OBJID_WINDOW, CHILDID_SELF, &ev_acc, &ev_child) == S_OK && ev_acc && ev_child.vt == VT_I4 && ev_child.lVal == CHILDID_SELF);
         if (ev_acc) IAccessible_Release(ev_acc);
 
@@ -1082,6 +1254,111 @@ static const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IIn
 
 static void __cdecl dummy_appstate_cb(BOOLEAN quiesced, void *ctx) { (void)quiesced; (void)ctx; }
 
+/* H1/H2/M1: ShutdownStarting handler that enqueues work, re-enters ShutdownQueueAsync, and drops last ctrl ref */
+typedef struct {
+    const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgsVtbl *lpVtbl;
+    LONG refs;
+    int called;
+    __x_ABI_CWindows_CSystem_CIDispatcherQueueController **pctrl;
+    TestDqHandler *cleanup_cb;
+    boolean cleanup_enq;
+    __x_ABI_CWindows_CFoundation_CIAsyncAction *reent_act;
+} ReentShutdownStartingHandler;
+
+static HRESULT WINAPI rss_qi(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgs *s, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = s; s->lpVtbl->AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rss_addref(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgs *s)
+{
+    return (ULONG)InterlockedIncrement(&((ReentShutdownStartingHandler *)s)->refs);
+}
+static ULONG WINAPI rss_release(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgs *s)
+{
+    return (ULONG)InterlockedDecrement(&((ReentShutdownStartingHandler *)s)->refs);
+}
+static HRESULT WINAPI rss_invoke(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgs *s,
+                                 __x_ABI_CWindows_CSystem_CIDispatcherQueue *sender,
+                                 __x_ABI_CWindows_CSystem_CIDispatcherQueueShutdownStartingEventArgs *args)
+{
+    (void)args;
+    ReentShutdownStartingHandler *h = (ReentShutdownStartingHandler *)s;
+    h->called++;
+    /* M1: TryEnqueue during ShutdownStarting must succeed and run before shutdown completes */
+    if (h->cleanup_cb) {
+        sender->lpVtbl->TryEnqueue(sender, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)h->cleanup_cb, &h->cleanup_enq);
+    }
+    /* H2 + H1: re-entrant ShutdownQueueAsync + releasing last ctrl reference inside ShutdownStarting */
+    if (h->pctrl && *h->pctrl) {
+        __x_ABI_CWindows_CSystem_CIDispatcherQueueController *c = *h->pctrl;
+        *h->pctrl = NULL;
+        c->lpVtbl->ShutdownQueueAsync(c, &h->reent_act);
+        c->lpVtbl->Release(c);
+    }
+    return S_OK;
+}
+static const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgsVtbl k_rss_vtbl = {
+    rss_qi, rss_addref, rss_release, rss_invoke
+};
+
+typedef struct {
+    const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectableVtbl *lpVtbl;
+    LONG refs;
+    int called;
+} ShutdownCompHandler;
+
+static HRESULT WINAPI sc_qi(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectable *s, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = s; s->lpVtbl->AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI sc_addref(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectable *s) { return (ULONG)InterlockedIncrement(&((ShutdownCompHandler *)s)->refs); }
+static ULONG WINAPI sc_release(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectable *s) { return (ULONG)InterlockedDecrement(&((ShutdownCompHandler *)s)->refs); }
+static HRESULT WINAPI sc_invoke(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectable *s, __x_ABI_CWindows_CSystem_CIDispatcherQueue *sender, IInspectable *args)
+{
+    (void)sender; (void)args;
+    ((ShutdownCompHandler *)s)->called++;
+    return S_OK;
+}
+static const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectableVtbl k_sc_vtbl = { sc_qi, sc_addref, sc_release, sc_invoke };
+
+/* H2 item 3 + L2: handler that calls ShutdownQueueAsync from inside Invoke() */
+typedef struct {
+    const __x_ABI_CWindows_CSystem_CIDispatcherQueueHandlerVtbl *lpVtbl;
+    LONG refs;
+    __x_ABI_CWindows_CSystem_CIDispatcherQueueController *ctrl;
+    __x_ABI_CWindows_CFoundation_CIAsyncAction *act;
+    HRESULT early_results_hr;
+} ShutdownInInvokeHandler;
+
+static HRESULT WINAPI si_qi(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = s; s->lpVtbl->AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI si_addref(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s) { return (ULONG)InterlockedIncrement(&((ShutdownInInvokeHandler *)s)->refs); }
+static ULONG WINAPI si_release(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s) { return (ULONG)InterlockedDecrement(&((ShutdownInInvokeHandler *)s)->refs); }
+static HRESULT WINAPI si_invoke(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s)
+{
+    ShutdownInInvokeHandler *h = (ShutdownInInvokeHandler *)s;
+    h->ctrl->lpVtbl->ShutdownQueueAsync(h->ctrl, &h->act);
+    if (h->act) h->early_results_hr = h->act->lpVtbl->GetResults(h->act);
+    return S_OK;
+}
+static const __x_ABI_CWindows_CSystem_CIDispatcherQueueHandlerVtbl k_si_vtbl = { si_qi, si_addref, si_release, si_invoke };
+
+/* H3: cross-thread Release() of DQTYPE_THREAD_CURRENT controller */
+static DWORD WINAPI release_ctrl_thread(void *arg)
+{
+    __x_ABI_CWindows_CSystem_CIDispatcherQueueController *c = arg;
+    c->lpVtbl->Release(c);
+    return 0;
+}
+
 static void test_coremessaging_and_twinapi(void)
 {
     /* coremessaging.dll */
@@ -1089,6 +1366,8 @@ static void test_coremessaging_and_twinapi(void)
     CHECK(hcm != NULL);
     if (hcm) {
         CHECK(check_pe_eat_has(hcm, "CreateDispatcherQueueController"));
+        CHECK(check_pe_eat_has(hcm, "DllCanUnloadNow"));
+        CHECK(check_pe_eat_has(hcm, "DllGetActivationFactory"));
         HRESULT (WINAPI *pCreateDQC)(DQ_OPTIONS_T, __x_ABI_CWindows_CSystem_CIDispatcherQueueController **) =
             (void *)GetProcAddress(hcm, "CreateDispatcherQueueController");
         CHECK(pCreateDQC != NULL);
@@ -1167,9 +1446,24 @@ static void test_coremessaging_and_twinapi(void)
                             CHECK(info->lpVtbl->get_Status(info, &st) == S_OK && st == Completed);
                             info->lpVtbl->Release(info);
                         }
+                        CHECK(act->lpVtbl->GetResults(act) == S_OK);
                         CloseHandle(sev);
                         act->lpVtbl->Release(act);
                         CHECK(sh.refs == 1);
+                    }
+
+                    /* M2: Start() on shut-down queue must not report running; INT64_MAX interval safe */
+                    {
+                        __x_ABI_CWindows_CSystem_CIDispatcherQueueTimer *t2 = NULL;
+                        CHECK(dq->lpVtbl->CreateTimer(dq, &t2) == S_OK && t2);
+                        if (t2) {
+                            struct __x_ABI_CWindows_CFoundation_CTimeSpan huge = { 0x7FFFFFFFFFFFFFFFLL };
+                            CHECK(t2->lpVtbl->put_Interval(t2, huge) == S_OK);
+                            CHECK(t2->lpVtbl->Start(t2) == S_OK);
+                            boolean running = 1;
+                            CHECK(t2->lpVtbl->get_IsRunning(t2, &running) == S_OK && running == 0);
+                            t2->lpVtbl->Release(t2);
+                        }
                     }
 
                     /* TryEnqueue after shutdown returns S_OK with *result == 0 */
@@ -1242,6 +1536,81 @@ static void test_coremessaging_and_twinapi(void)
                     MSG drain_m;
                     while (PeekMessageW(&drain_m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&drain_m);
                 }
+
+                /* H1 + H2 + M1: ShutdownStarting re-enters ShutdownQueueAsync, drops last ctrl ref, and enqueues cleanup work */
+                {
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueueController *c2 = NULL;
+                    CHECK(pCreateDQC(cur_opt, &c2) == S_OK && c2);
+                    if (c2) {
+                        __x_ABI_CWindows_CSystem_CIDispatcherQueue *q2 = NULL;
+                        CHECK(c2->lpVtbl->get_DispatcherQueue(c2, &q2) == S_OK && q2);
+                        TestDqHandler cleanup = { &k_dqh_vtbl, 1, 0, 0, 0, NULL, NULL };
+                        ReentShutdownStartingHandler rss = { &k_rss_vtbl, 1, 0, &c2, &cleanup, 0, NULL };
+                        ShutdownCompHandler sc = { &k_sc_vtbl, 1, 0 };
+                        EventRegistrationToken t1 = { 0 }, t2 = { 0 };
+                        CHECK(q2->lpVtbl->add_ShutdownStarting(q2, (__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_Windows__CSystem__CDispatcherQueueShutdownStartingEventArgs *)&rss, &t1) == S_OK);
+                        CHECK(q2->lpVtbl->add_ShutdownCompleted(q2, (__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueue_IInspectable *)&sc, &t2) == S_OK);
+                        /* Release local q2 so c2 holds the sole external ref to DispatcherQueueImpl */
+                        q2->lpVtbl->Release(q2);
+
+                        __x_ABI_CWindows_CFoundation_CIAsyncAction *act = NULL;
+                        CHECK(c2->lpVtbl->ShutdownQueueAsync(c2, &act) == S_OK && act);
+                        /* c2 was released inside rss_invoke; verify single ShutdownStarting, cleanup ran, ShutdownCompleted ran, both actions completed */
+                        CHECK(c2 == NULL);
+                        CHECK(rss.called == 1);
+                        CHECK(rss.cleanup_enq == 1 && cleanup.ran_count == 1 && cleanup.refs == 1);
+                        CHECK(sc.called == 1);
+                        CHECK(rss.reent_act != NULL && rss.reent_act->lpVtbl->GetResults(rss.reent_act) == S_OK);
+                        CHECK(act->lpVtbl->GetResults(act) == S_OK);
+                        if (rss.reent_act) rss.reent_act->lpVtbl->Release(rss.reent_act);
+                        if (act) act->lpVtbl->Release(act);
+                        CHECK(rss.refs == 1 && sc.refs == 1);
+                    }
+                }
+
+                /* H2 item 3 + L2: ShutdownQueueAsync inside Invoke() defers until pump; GetResults while Started -> E_ILLEGAL_METHOD_CALL */
+                {
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueueController *c3 = NULL;
+                    CHECK(pCreateDQC(cur_opt, &c3) == S_OK && c3);
+                    if (c3) {
+                        __x_ABI_CWindows_CSystem_CIDispatcherQueue *q3 = NULL;
+                        CHECK(c3->lpVtbl->get_DispatcherQueue(c3, &q3) == S_OK && q3);
+                        ShutdownInInvokeHandler sih = { &k_si_vtbl, 1, c3, NULL, S_OK };
+                        boolean enq_s = 0;
+                        CHECK(q3->lpVtbl->TryEnqueue(q3, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)&sih, &enq_s) == S_OK && enq_s == 1);
+                        MSG m;
+                        /* Pump until Invoke() runs and posts deferred WM_DQ_SHUTDOWN_ (does not complete synchronously!) */
+                        while (!sih.act && PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+                        CHECK(sih.act != NULL && sih.early_results_hr == (HRESULT)0x8000000E);
+                        /* Pump remaining message(s) so deferred WM_DQ_SHUTDOWN_ completes */
+                        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+                        if (sih.act) {
+                            CHECK(sih.act->lpVtbl->GetResults(sih.act) == S_OK);
+                            sih.act->lpVtbl->Release(sih.act);
+                        }
+                        q3->lpVtbl->Release(q3);
+                        c3->lpVtbl->Release(c3);
+                    }
+                }
+
+                /* H3: cross-thread Release() on DQTYPE_THREAD_CURRENT destroys HWND_MESSAGE cleanly when owner pumps */
+                {
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueueController *c4 = NULL;
+                    CHECK(pCreateDQC(cur_opt, &c4) == S_OK && c4);
+                    if (c4) {
+                        HANDLE th = CreateThread(NULL, 0, release_ctrl_thread, c4, 0, NULL);
+                        CHECK(th != NULL);
+                        if (th) {
+                            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+                            CloseHandle(th);
+                        }
+                        MSG m;
+                        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+                        /* Re-creation on same thread succeeds cleanly */
+                        CHECK(pCreateDQC(cur_opt, &c4) == S_OK && c4);
+                        if (c4) c4->lpVtbl->Release(c4);
+                    }
+                }
             }
         }
         FreeLibrary(hcm);
@@ -1255,6 +1624,9 @@ static void test_coremessaging_and_twinapi(void)
         CHECK(check_pe_eat_has(hta, "UnregisterAppStateChangeNotification"));
         CHECK(check_pe_eat_has(hta, "RegisterAppConstrainedChangeNotification"));
         CHECK(check_pe_eat_has(hta, "UnregisterAppConstrainedChangeNotification"));
+        CHECK(check_pe_eat_has(hta, "DllCanUnloadNow"));
+        CHECK(check_pe_eat_has(hta, "DllGetActivationFactory"));
+        CHECK(check_pe_eat_has(hta, "DllGetClassObject"));
         ULONG (WINAPI *pReg)(void *, void *, void **) = (void *)GetProcAddress(hta, "RegisterAppStateChangeNotification");
         void (WINAPI *pUnreg)(void *) = (void *)GetProcAddress(hta, "UnregisterAppStateChangeNotification");
         ULONG (WINAPI *pRegC)(void *, void *, void **) = (void *)GetProcAddress(hta, "RegisterAppConstrainedChangeNotification");
