@@ -2841,7 +2841,7 @@ public:
     HRESULT WINAPI UpdateTopologyFlags(DWORD dwId, DWORD dwFlags) override;
 };
 
-IMFPresentationDescriptor_ *extract_topology_pd(IMFTopology_ *topo, DWORD id)
+IMFPresentationDescriptor_ *extract_topology_pd(IMFTopology_ *topo)
 {
     if (!topo) return nullptr;
     WORD count = 0;
@@ -2858,11 +2858,7 @@ IMFPresentationDescriptor_ *extract_topology_pd(IMFTopology_ *topo, DWORD id)
                 HRESULT hr = src_pd->Clone(&cloned);
                 src_pd->Release();
                 node->Release();
-                if (hr >= 0 && cloned) {
-                    cloned->SetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, id);
-                    return cloned;
-                }
-                return nullptr;
+                return (hr >= 0 && cloned) ? cloned : nullptr;
             }
         }
         node->Release();
@@ -2899,12 +2895,13 @@ public:
     HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
     HRESULT WINAPI GetStreamDescriptorByIndex(DWORD, BOOL *sel, IMFStreamDescriptor_ **out) override
     {
-        if (sel) *sel = FALSE;
-        if (out) *out = nullptr;
-        return MF_E_INVALIDINDEX;
+        if (!sel || !out) return E_POINTER;
+        *sel = FALSE;
+        *out = nullptr;
+        return E_INVALIDARG;
     }
-    HRESULT WINAPI SelectStream(DWORD) override { return MF_E_INVALIDINDEX; }
-    HRESULT WINAPI DeselectStream(DWORD) override { return MF_E_INVALIDINDEX; }
+    HRESULT WINAPI SelectStream(DWORD) override { return E_INVALIDARG; }
+    HRESULT WINAPI DeselectStream(DWORD) override { return E_INVALIDARG; }
     HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
     {
         if (!out) return E_POINTER;
@@ -2966,55 +2963,122 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (segments_.empty()) return MF_E_NOT_INITIALIZED;
-        Segment &seg = segments_[0];
+        DWORD seg_id = 0;
+        IMFPresentationDescriptor_ *src_pd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (segments_.empty()) return MF_E_NOT_INITIALIZED;
+            seg_id = segments_[0].id;
+            src_pd = segments_[0].pd;
+            if (src_pd) src_pd->AddRef();
+        }
         HRESULT hr = S_OK;
-        if (seg.pd) {
-            hr = seg.pd->Clone(out);
+        if (src_pd) {
+            hr = src_pd->Clone(out);
+            src_pd->Release();
         } else {
             *out = new EmptyPresentationDescriptor;
         }
-        if (hr >= 0 && *out) (*out)->SetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, seg.id);
+        if (hr >= 0 && *out) (*out)->SetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, seg_id);
         return hr;
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
         if (!pd || !pos) return E_INVALIDARG;
-        if (format && !guid_eq(*format, GUID_NULL_) && !guid_eq(*format, MF_TIME_FORMAT_SEGMENT_OFFSET))
-            return MF_E_UNSUPPORTED_TIME_FORMAT;
-        started_ = true;
-        paused_ = false;
-        PROPVARIANT pv = {};
-        if (pos->vt == VT_I8) pv = *pos;
-        else { pv.vt = VT_I8; pv.hVal = 0; }
-        event(MESourceStarted, S_OK, &pv);
+        bool is_seg_offset = format && guid_eq(*format, MF_TIME_FORMAT_SEGMENT_OFFSET);
+        bool is_null_fmt = !format || guid_eq(*format, GUID_NULL_);
+        if (!is_seg_offset && !is_null_fmt) return MF_E_UNSUPPORTED_TIME_FORMAT;
+
+        PROPVARIANT ev_pv = {};
+        DWORD seg_id = 0;
+        if (is_seg_offset) {
+            if (pos->vt != VT_UNKNOWN || !pos->punkVal) return E_INVALIDARG;
+            IMFAttributes_ *attrs = nullptr;
+            if (((tt::IUnknown *)pos->punkVal)->QueryInterface(IID_IMFAttributes, (void **)&attrs) < 0 || !attrs)
+                return E_INVALIDARG;
+            UINT32 id32 = 0;
+            ULONGLONG off64 = 0;
+            HRESULT ahr = attrs->GetUINT32(MF_TOPONODE_SEQUENCE_ELEMENTID, &id32);
+            attrs->GetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, &off64);
+            attrs->Release();
+            if (ahr < 0) return E_INVALIDARG;
+            seg_id = id32;
+            ev_pv.vt = VT_I8;
+            ev_pv.hVal = (LONGLONG)off64;
+        } else {
+            if (pos->vt != VT_EMPTY && pos->vt != VT_I8) return E_INVALIDARG;
+            ev_pv.vt = VT_I8;
+            ev_pv.hVal = (pos->vt == VT_I8) ? pos->hVal : 0;
+        }
+
+        IMFMediaEventQueue_ *q = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (is_seg_offset) {
+                bool found = false;
+                for (const auto &seg : segments_) if (seg.id == seg_id) { found = true; break; }
+                if (!found) return MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID;
+            } else if (segments_.empty()) {
+                return MF_E_NOT_INITIALIZED;
+            }
+            started_ = true;
+            paused_ = false;
+            q = queue_;
+            if (q) q->AddRef();
+        }
+        if (q) {
+            static const GUID null = {};
+            q->QueueEventParamVar(MESourceStarted, null, S_OK, &ev_pv);
+            q->Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI Stop() override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        started_ = false;
-        paused_ = false;
-        event(MESourceStopped);
+        IMFMediaEventQueue_ *q = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            started_ = false;
+            paused_ = false;
+            q = queue_;
+            if (q) q->AddRef();
+        }
+        if (q) {
+            static const GUID null = {};
+            q->QueueEventParamVar(MESourceStopped, null, S_OK, nullptr);
+            q->Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI Pause() override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (!started_) return MF_E_INVALID_STATE_TRANSITION;
-        paused_ = true;
-        event(MESourcePaused);
+        IMFMediaEventQueue_ *q = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!started_) return MF_E_INVALID_STATE_TRANSITION;
+            paused_ = true;
+            q = queue_;
+            if (q) q->AddRef();
+        }
+        if (q) {
+            static const GUID null = {};
+            q->QueueEventParamVar(MESourcePaused, null, S_OK, nullptr);
+            q->Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
     {
         std::vector<Segment> to_release;
+        IMFMediaEventQueue_ *q = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -3022,8 +3086,10 @@ public:
             started_ = false;
             paused_ = false;
             to_release.swap(segments_);
-            queue_->Shutdown();
+            q = queue_;
+            if (q) q->AddRef();
         }
+        if (q) { q->Shutdown(); q->Release(); }
         for (auto &seg : to_release) {
             if (seg.topo) seg.topo->Release();
             if (seg.pd) seg.pd->Release();
@@ -3036,14 +3102,28 @@ public:
     {
         if (!topo || !out_id) return E_POINTER;
         if (flags & ~SEQUENCER_TOPOLOGY_FLAG_LAST) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (!segments_.empty() && (segments_.back().flags & SEQUENCER_TOPOLOGY_FLAG_LAST))
-            return MF_E_INVALIDREQUEST;
-        DWORD id = next_id_++;
-        IMFPresentationDescriptor_ *pd = extract_topology_pd(topo, id);
+        IMFPresentationDescriptor_ *pd = extract_topology_pd(topo);
         topo->AddRef();
-        segments_.push_back({ id, topo, flags, pd });
+        DWORD id = 0;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) hr = MF_E_SHUTDOWN;
+            else {
+                for (const auto &s : segments_) {
+                    if (s.flags & SEQUENCER_TOPOLOGY_FLAG_LAST) { hr = MF_E_INVALIDREQUEST; break; }
+                }
+            }
+            if (hr >= 0) {
+                id = next_id_++;
+                segments_.push_back({ id, topo, flags, pd });
+            }
+        }
+        if (hr < 0) {
+            topo->Release();
+            if (pd) pd->Release();
+            return hr;
+        }
         *out_id = id;
         return S_OK;
     }
@@ -3071,49 +3151,103 @@ public:
     {
         if (out_topo) *out_topo = nullptr;
         if (!pd) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        const Segment *found = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
         UINT32 eid = 0;
-        if (pd->GetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, &eid) >= 0) {
-            for (const auto &seg : segments_) {
-                if (seg.id == eid) { found = &seg; break; }
+        bool has_eid = (pd->GetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, &eid) >= 0);
+
+        DWORD found_id = 0;
+        IMFTopology_ *found_topo = nullptr;
+        std::vector<std::pair<DWORD, IMFTopology_ *>> snap;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (has_eid) {
+                for (const auto &seg : segments_) {
+                    if (seg.id == eid) {
+                        found_id = seg.id;
+                        found_topo = seg.topo;
+                        if (found_topo) found_topo->AddRef();
+                        break;
+                    }
+                }
+            }
+            if (!found_topo) {
+                for (const auto &seg : segments_) {
+                    if (seg.pd == pd) {
+                        found_id = seg.id;
+                        found_topo = seg.topo;
+                        if (found_topo) found_topo->AddRef();
+                        break;
+                    }
+                }
+            }
+            if (!found_topo) {
+                snap.reserve(segments_.size());
+                for (const auto &seg : segments_) {
+                    if (seg.topo) { seg.topo->AddRef(); snap.push_back({ seg.id, seg.topo }); }
+                }
             }
         }
-        if (!found) {
-            for (const auto &seg : segments_) {
-                if (seg.pd == pd || topology_has_pd(seg.topo, pd)) { found = &seg; break; }
+        if (!found_topo) {
+            for (auto &item : snap) {
+                if (!found_topo && topology_has_pd(item.second, pd)) {
+                    found_id = item.first;
+                    found_topo = item.second;
+                    found_topo->AddRef();
+                }
+                item.second->Release();
             }
         }
-        if (!found) return MF_E_NOT_FOUND;
-        if (out_id) *out_id = found->id;
-        if (out_topo) { *out_topo = found->topo; found->topo->AddRef(); }
+        if (!found_topo) return MF_E_NOT_FOUND;
+        if (out_id) *out_id = found_id;
+        if (out_topo) *out_topo = found_topo;
+        else found_topo->Release();
         return S_OK;
     }
     HRESULT update_topology(DWORD id, IMFTopology_ *topo)
     {
         if (!topo) return E_POINTER;
+        IMFPresentationDescriptor_ *new_pd = extract_topology_pd(topo);
+        topo->AddRef();
         IMFTopology_ *old_topo = nullptr;
         IMFPresentationDescriptor_ *old_pd = nullptr;
+        IMFMediaEventQueue_ *q = nullptr;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            Segment *seg = nullptr;
-            for (auto &s : segments_) if (s.id == id) { seg = &s; break; }
-            if (!seg) return MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID;
-            IMFPresentationDescriptor_ *new_pd = extract_topology_pd(topo, id);
-            old_topo = seg->topo;
-            old_pd = seg->pd;
-            topo->AddRef();
-            seg->topo = topo;
-            seg->pd = new_pd;
-            PROPVARIANT pv = {};
-            pv.vt = VT_UI4;
-            pv.ulVal = id;
-            event(MESequencerSourceTopologyUpdated_, S_OK, &pv);
+            if (shutdown_) hr = MF_E_SHUTDOWN;
+            else {
+                Segment *seg = nullptr;
+                for (auto &s : segments_) if (s.id == id) { seg = &s; break; }
+                if (!seg) hr = MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID;
+                else {
+                    old_topo = seg->topo;
+                    old_pd = seg->pd;
+                    seg->topo = topo;
+                    seg->pd = new_pd;
+                    q = queue_;
+                    if (q) q->AddRef();
+                }
+            }
+        }
+        if (hr < 0) {
+            topo->Release();
+            if (new_pd) new_pd->Release();
+            return hr;
         }
         if (old_topo) old_topo->Release();
         if (old_pd) old_pd->Release();
+        if (q) {
+            static const GUID null = {};
+            PROPVARIANT pv = {};
+            pv.vt = VT_UI4;
+            pv.ulVal = id;
+            q->QueueEventParamVar(MESequencerSourceTopologyUpdated_, null, S_OK, &pv);
+            q->Release();
+        }
         return S_OK;
     }
     HRESULT update_topology_flags(DWORD id, DWORD flags)
