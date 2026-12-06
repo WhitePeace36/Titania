@@ -555,7 +555,7 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
 
 LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || bi->cbSize != sizeof(TBBUTTONINFO_)) return -1;
+    if (!bi || bi->cbSize < sizeof(TBBUTTONINFO_)) return -1;
     int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
     if (i < 0) return -1;
     button &b = t->buttons[(size_t)i];

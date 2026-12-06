@@ -440,7 +440,7 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
         UINT need = (UINT)strlen(name) + 1;
         if (!data || *size < need) { *size = need; if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
         if (wide) tt_utf8_to_utf16(name, -1, (WCHAR *)data, (int)need); else memcpy(data, name, need);
-        return need - 1;
+        return need;
     }
     if (cmd == 0x2000000b /* RIDI_DEVICEINFO */) {
         struct RID_DEVICE_INFO_ { DWORD cbSize, dwType; union { struct { DWORD dwId, dwNumberOfButtons, dwSampleRate; BOOL fHasHorizontalWheel; } mouse;
