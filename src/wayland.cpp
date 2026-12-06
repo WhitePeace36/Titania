@@ -422,6 +422,11 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 {
     static bool pointer_lost;
     bool reapply_cursor = false;
+    bool kbd_lost = false;
+    bool ptr_had_buttons = false;
+    bool need_flush = false;
+    tt_window *ptr_win = NULL, *grab_win = NULL, *kbd_win = NULL;
+    struct tt_wl_window *kbd_ww = NULL;
     tt_wl_lock();
     ensure_data_device();
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !wl.pointer) {
@@ -430,7 +435,11 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
         if (wl.relptr_mgr) { wl.relptr = zwp_relative_pointer_manager_v1_get_relative_pointer(wl.relptr_mgr, wl.pointer); zwp_relative_pointer_v1_add_listener(wl.relptr, &relptr_listener, NULL); }
         reapply_cursor = pointer_lost;
         pointer_lost = false;
+        need_flush = true;
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && wl.pointer) {
+        ptr_win = wl.pointer_focus ? wl.pointer_focus->win : NULL;
+        ptr_had_buttons = wl.buttons_down > 0;
+        grab_win = wl.grab_ww ? wl.grab_ww->win : NULL;
         if (wl.locked) drop_lock(false);
         if (wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
         clear_cursor_cache();
@@ -442,14 +451,44 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
         wl.pointer = NULL;
         wl.pointer_focus = NULL;
         wl.pointer_serial = 0;
+        wl.buttons_down = 0;
+        wl.button_serial = 0;
+        wl.grab_ww = NULL;
+        wl.grab_left = false;
+        wl.grab_resizing = false;
         pointer_lost = true;
+        need_flush = true;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !wl.keyboard) {
         wl.keyboard = wl_seat_get_keyboard(s);
         wl_keyboard_add_listener(wl.keyboard, &keyboard_listener, NULL);
+        need_flush = true;
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && wl.keyboard) {
+        stop_repeat();
+        kbd_ww = wl.keyboard_focus;
+        kbd_win = kbd_ww ? kbd_ww->win : NULL;
+        wl.keyboard_focus = NULL;
+        keyboard_grabbed_away = false;
+        if (kbd_ww) ksi_focus_lost(kbd_ww);
+        if (wl.xkb_state) { xkb_state_unref(wl.xkb_state); wl.xkb_state = NULL; }
+        if (wl.keymap) { xkb_keymap_unref(wl.keymap); wl.keymap = NULL; }
+        if (wl_keyboard_get_version(wl.keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) wl_keyboard_release(wl.keyboard);
+        else wl_keyboard_destroy(wl.keyboard);
+        wl.keyboard = NULL;
+        kbd_lost = true;
+        need_flush = true;
     }
     tt_wl_unlock();
+    if (grab_win) tt_user_on_grab_end(grab_win);
+    if (ptr_win) tt_user_on_pointer_enter(ptr_win, false);
+    if (ptr_win || ptr_had_buttons) tt_user_on_pointer_buttons_lost();
+    if (kbd_win) tt_user_on_focus(kbd_win, false);
+    if (kbd_lost) {
+        if (kbd_ww) update_inhibit(kbd_ww);
+        update_constraint();
+    }
     if (reapply_cursor) tt_user_cursor_reapply();
+    if (need_flush) flush();
 }
 static void seat_name(void *d, struct wl_seat *s, const char *n) {}
 static const struct wl_seat_listener seat_listener = { seat_caps, seat_name };

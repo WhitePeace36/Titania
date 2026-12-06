@@ -18,21 +18,11 @@ const struct zwp_linux_dmabuf_v1_listener tt_wl::dmabuf_listener = { dmabuf_form
  * makes the tranches received since the last one current. State under the lock; the structs are
  * never freed (an event may be on its way to the listener). */
 dmabuf_fb tt_wl::dmabuf_default;
-/* Dedicated non-recursive mutex + CLOCK_MONOTONIC condvar for dfb_done wakeups (lock order: tt_wl_lock -> dfb_wait_lock) */
+/* Dedicated non-recursive mutex + condvar for dfb_done wakeups (lock order: tt_wl_lock -> dfb_wait_lock) */
 static pthread_mutex_t dfb_wait_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t dfb_wait_cond;
-static pthread_once_t dfb_cond_once = PTHREAD_ONCE_INIT;
-static void dfb_cond_init(void)
-{
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(&dfb_wait_cond, &a);
-    pthread_condattr_destroy(&a);
-}
+static pthread_cond_t dfb_wait_cond = PTHREAD_COND_INITIALIZER;
 static void dfb_wake_locked(void)
 {
-    pthread_once(&dfb_cond_once, dfb_cond_init);
     pthread_mutex_lock(&dfb_wait_lock);
     pthread_cond_broadcast(&dfb_wait_cond);
     pthread_mutex_unlock(&dfb_wait_lock);
@@ -119,7 +109,6 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
         sf = ww->content_fb;
         /* the first feedback comes with the compositor's next events: wait on condvar signaled by dfb_done */
         if (wait && sf && sf->obj && !sf->done) {
-            pthread_once(&dfb_cond_once, dfb_cond_init);
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 500000000L;
@@ -127,7 +116,7 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
             while (sf->obj && !sf->done && ww->win == w) {
                 pthread_mutex_lock(&dfb_wait_lock);
                 tt_wl_unlock();
-                int r = pthread_cond_timedwait(&dfb_wait_cond, &dfb_wait_lock, &ts);
+                int r = pthread_cond_clockwait(&dfb_wait_cond, &dfb_wait_lock, CLOCK_MONOTONIC, &ts);
                 pthread_mutex_unlock(&dfb_wait_lock);
                 tt_wl_lock();
                 if (r == ETIMEDOUT) break;

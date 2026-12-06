@@ -324,9 +324,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     }
     ww->win = NULL;
     if (ww->surface) embeds_detach(ww->surface);
+    ww->gdi_last = -1;
     for (int i = 0; i < 3; i++) {
         ww->gdi[i].owner = NULL;
-        if (ww->gdi[i].writing) ww->gdi[i].retired = true;
+        if (ww->gdi[i].writing || ww->gdi[i].busy > 0) ww->gdi[i].retired = true;
         else gdi_buf_free(&ww->gdi[i]);
     }
     free(ww->pend); ww->pend = NULL; ww->pend_composed = false;
@@ -362,10 +363,11 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
     if (ww->surface) wl_surface_destroy(ww->surface);
-    if (ww->bg) wl_buffer_destroy(ww->bg);
+    if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
-    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->bg = NULL; ww->shown = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = false;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = false;
+    ww->fs_req = 0; ww->max_req = 0;
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
     flush();
@@ -485,6 +487,19 @@ bool tt_wl_test_configure(struct tt_wl_window *ww, int w, int h, int flags)
     tt_user_on_configure(win, w, h, flags & 1, flags & 2, true, flags & 4, settled);
     return true;
 }
+static uint32_t max_seq, max_done;
+static void max_sync_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    wl_callback_destroy(cb);
+    __atomic_store_n(&max_done, (uint32_t)(uintptr_t)d, __ATOMIC_RELEASE);
+}
+static const struct wl_callback_listener max_sync_listener = { max_sync_done };
+bool tt_wl::max_settled(struct tt_wl_window *ww)
+{
+    if (!ww->max_req) return false;
+    return (int32_t)(__atomic_load_n(&max_done, __ATOMIC_ACQUIRE) - ww->max_req) >= 0 || mono_ns() - ww->max_req_ns > 500000000;
+}
 void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
 {
     if (!ww) return;
@@ -496,6 +511,9 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
         if (m) xdg_toplevel_set_maximized(ww->top);
         else xdg_toplevel_unset_maximized(ww->top);   /* xdg_configure restores fixed limits once unmaximized */
     }
+    do max_seq++; while (!max_seq);
+    ww->max_req = max_seq; ww->max_req_ns = mono_ns();
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl.display), &max_sync_listener, (void *)(uintptr_t)max_seq);
     tt_wl_unlock();
     flush();
 }

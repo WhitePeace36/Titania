@@ -35,14 +35,48 @@ static void declare_opaque(struct tt_wl_window *ww, bool alpha)
     wl_region_destroy(r);
 }
 
+static void managed_buf_release(void *d, struct wl_buffer *b)
+{
+    (void)b;
+    tt_wl_buf *mb = (tt_wl_buf *)d;
+    bool destroyed = false;
+    tt_wl_lock();
+    if (mb->busy > 0) mb->busy--;
+    if (mb->retired && mb->busy == 0) {
+        wl_buffer_destroy(mb->b);
+        delete mb;
+        destroyed = true;
+    }
+    tt_wl_unlock();
+    if (destroyed) flush();
+}
+static const struct wl_buffer_listener managed_buf_listener = { managed_buf_release };
+
+struct tt_wl_buf *tt_wl::buf_wrap(struct wl_buffer *b)
+{
+    if (!b) return NULL;
+    tt_wl_buf *mb = new tt_wl_buf{ b, 0, false };
+    wl_buffer_add_listener(b, &managed_buf_listener, mb);
+    return mb;
+}
+void tt_wl::buf_retire(struct tt_wl_buf *mb)
+{
+    if (!mb) return;
+    mb->retired = true;
+    if (mb->busy == 0) {
+        wl_buffer_destroy(mb->b);
+        delete mb;
+    }
+}
+
 static void apply_alpha_modifier(struct tt_wl_window *ww);
 void tt_wl::attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
-    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && !ww->gdi[ww->gdi_last].writing) {   /* what GDI drew last, scaled to the surface */
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && !ww->gdi[ww->gdi_last].writing && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
         declare_opaque(ww, ww->gdi[ww->gdi_last].alpha);
         apply_alpha_modifier(ww);
-        ww->gdi[ww->gdi_last].busy = true;
+        ww->gdi[ww->gdi_last].busy++;
         wl_surface_attach(ww->surface, ww->gdi[ww->gdi_last].b, 0, 0);
         if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
         wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -50,13 +84,17 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
     }
     declare_opaque(ww, false);
     if (wl.viewporter) {
-        if (!ww->bg) ww->bg = solid_buffer(0xFF000000, 1, 1);
-        wl_surface_attach(ww->surface, ww->bg, 0, 0);
+        if (!ww->bg) ww->bg = buf_wrap(solid_buffer(0xFF000000, 1, 1));
+        if (!ww->bg) return;
+        ww->bg->busy++;
+        wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
         wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     } else {
-        if (ww->bg) wl_buffer_destroy(ww->bg);
-        ww->bg = solid_buffer(0xFF000000, ww->surf_w, ww->surf_h);
-        wl_surface_attach(ww->surface, ww->bg, 0, 0);
+        buf_retire(ww->bg);
+        ww->bg = buf_wrap(solid_buffer(0xFF000000, ww->surf_w, ww->surf_h));
+        if (!ww->bg) return;
+        ww->bg->busy++;
+        wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
     }
     wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
 }
@@ -140,7 +178,7 @@ static void compose_frame_snap(const compose_snap &s, uint32_t *px, int w, int h
 }
 static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
 {
-    g->busy = true;
+    g->busy++;
     declare_opaque(ww, g->alpha);
     apply_alpha_modifier(ww);
     wl_surface_attach(ww->surface, g->b, 0, 0);
@@ -202,11 +240,17 @@ static bool drain_pend_locked(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
 }
 static void gdi_buf_release(void *d, struct wl_buffer *b)
 {
-    (void)b;
     tt_wl_window::gdi_buf *g = (tt_wl_window::gdi_buf *)d;
     tt_wl_lock();
-    if (g->writing) { tt_wl_unlock(); return; }
-    g->busy = false;
+    if (b && g->b != b) { tt_wl_unlock(); return; }
+    if (g->busy > 0) g->busy--;
+    if (g->busy > 0 || g->writing) { tt_wl_unlock(); return; }
+    if (g->retired) {
+        gdi_buf_free(g);
+        tt_wl_unlock();
+        flush();
+        return;
+    }
     bool sent = drain_pend_locked(g->owner, g);
     tt_wl_unlock();
     if (sent) flush();
@@ -220,10 +264,11 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
     void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    g->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
-    wl_shm_pool_destroy(pool);
+    g->b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
+    if (pool) wl_shm_pool_destroy(pool);
     close(fd);
-    g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = false; g->alpha = alpha;
+    if (!g->b) { munmap(px, size); return false; }
+    g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = 0; g->alpha = alpha; g->writing = false; g->retired = false;
     wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
     return true;
 }
@@ -232,8 +277,8 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 bool tt_wl_test_hold(struct tt_wl_window *ww, bool hold)
 {
     if (!ww || !wl.ok || !ww->surface) return false;
-    if (hold) { tt_wl_lock(); for (int i = 0; i < 3; i++) ww->gdi[i].busy = true; tt_wl_unlock(); }
-    else for (int i = 0; i < 3; i++) gdi_buf_release(&ww->gdi[i], ww->gdi[i].b);
+    if (hold) { tt_wl_lock(); for (int i = 0; i < 3; i++) ww->gdi[i].busy++; tt_wl_unlock(); }
+    else for (int i = 0; i < 3; i++) gdi_buf_release(&ww->gdi[i], NULL);
     return true;
 }
 /* a pixel of the frame committed last (0xFFFFFFFF: none) */
@@ -398,12 +443,12 @@ static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want
     for (int pass = 0; pass < 2 && pick < 0; pass++)
         for (int i = 0; i < 3 && pick < 0; i++) {
             if (pass == 0 && i == ww->gdi_last) continue;
-            if (!ww->gdi[i].busy && !ww->gdi[i].writing && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == want_alpha) pick = i;
+            if (ww->gdi[i].busy == 0 && !ww->gdi[i].writing && !ww->gdi[i].retired && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == want_alpha) pick = i;
         }
     for (int pass = 0; pass < 2 && pick < 0; pass++)
         for (int i = 0; i < 3 && pick < 0; i++) {
             if (pass == 0 && i == ww->gdi_last) continue;
-            if (!ww->gdi[i].busy && !ww->gdi[i].writing) {
+            if (ww->gdi[i].busy == 0 && !ww->gdi[i].writing && !ww->gdi[i].retired) {
                 if (i == ww->gdi_last) ww->gdi_last = -1;
                 gdi_buf_free(&ww->gdi[i]);
                 if (gdi_buf_create(&ww->gdi[i], w, h, want_alpha)) pick = i;
@@ -437,7 +482,6 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
         }
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
-        g->busy = true;
         g->writing = true;
         g->retired = false;
         uint32_t *dst_px = g->px;
@@ -449,8 +493,10 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         tt_wl_lock();
         g->writing = false;
         if (g->retired) {
-            gdi_buf_free(g);
+            bool freed = false;
+            if (g->busy == 0) { gdi_buf_free(g); freed = true; }
             tt_wl_unlock();
+            if (freed) flush();
             return;
         }
         uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
@@ -464,12 +510,10 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             if (ww->configured && ww->shown && ww->surface) {
                 gdi_commit(ww, g, has_dmg ? &dmg : NULL);
                 committed = true;
-            } else {
-                g->busy = false;
+            } else if (g->busy == 0) {
                 committed = drain_pend_locked(ww, g);
             }
-        } else {
-            g->busy = false;
+        } else if (g->busy == 0) {
             committed = drain_pend_locked(ww, g);
         }
         tt_wl_unlock();
@@ -1137,14 +1181,21 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
     uint32_t settled = fs_settled(ww);
+    bool m_settled = max_settled(ww);
     ww->cfg_fullscreen = ww->pending_fs;
     /* Do not clobber requested ww->fullscreen with an earlier pre-request configure while fs_req is unsettled. */
     if (!ww->fs_req || settled) ww->fullscreen = ww->pending_fs;
-    ww->maximized = ww->cfg_maximized = ww->pending_max; ww->activated = ww->pending_act;
+    ww->cfg_maximized = ww->pending_max;
+    /* Do not clobber requested ww->maximized with an earlier pre-request configure while max_req is unsettled. */
+    if (!ww->max_req || m_settled) {
+        ww->maximized = ww->pending_max;
+        if (m_settled) ww->max_req = 0;
+    }
+    ww->activated = ww->pending_act;
     if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
     else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
-    bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->cfg_fullscreen || ww->maximized);
+    bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->cfg_fullscreen || ww->cfg_maximized);
     int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
     /* fullscreen, the app keeps the monitor's size in its own pixels: its display mode (mode emulation), or the
      * native size of a scaled output for a DPI-aware app; the viewport maps that onto the logical surface (bug: a
@@ -1176,7 +1227,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->configured = true;
     if (mapped_now) { owner_mapped(ww); activate_mapped(ww); }
     tt_window *w = ww->win;
-    bool fs = ww->cfg_fullscreen, mx = ww->maximized, act = ww->activated;
+    bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
     if (__builtin_expect(tt_debug, 0)) {
         static unsigned n;
         if (__atomic_load_n(&n, __ATOMIC_RELAXED) < 32 && __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 32)

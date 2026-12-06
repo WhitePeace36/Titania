@@ -369,11 +369,11 @@ static void drag_action(void *d, struct wl_data_source *s, uint32_t a)
 }
 static const struct wl_data_source_listener drag_listener = { drag_target, drag_send, drag_cancelled, drag_dropped, drag_finished, drag_action };
 /* the drag icon: a surface with the image, the pointer at its hot spot */
-static struct { struct wl_surface *surface; struct wl_buffer *buf; int last; } drag_icon;
+static struct { struct wl_surface *surface; struct tt_wl_buf *buf; int last; } drag_icon;
 static void drag_icon_free_locked(void)
 {
     if (drag_icon.surface) wl_surface_destroy(drag_icon.surface);
-    if (drag_icon.buf) wl_buffer_destroy(drag_icon.buf);
+    if (drag_icon.buf) buf_retire(drag_icon.buf);
     drag_icon.surface = NULL; drag_icon.buf = NULL;
 }
 static void drag_icon_make_locked(const tt_drag_icon *icon)
@@ -392,12 +392,14 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
     }
     munmap(map, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    drag_icon.buf = wl_shm_pool_create_buffer(pool, 0, icon->w, icon->h, icon->w * 4, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
+    struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, icon->w, icon->h, icon->w * 4, WL_SHM_FORMAT_ARGB8888) : NULL;
+    if (pool) wl_shm_pool_destroy(pool);
     close(fd);
+    drag_icon.buf = buf_wrap(b);
+    if (!drag_icon.buf) return;
     drag_icon.surface = wl_compositor_create_surface(wl.compositor);
-    if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
-    else wl_surface_attach(drag_icon.surface, drag_icon.buf, -icon->hx, -icon->hy);
+    if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf->b, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
+    else wl_surface_attach(drag_icon.surface, drag_icon.buf->b, -icon->hx, -icon->hy);
     wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);   /* committed after start_drag gave it its role */
     drag_icon.last = icon->w << 16 | icon->h;
 }
@@ -418,7 +420,10 @@ bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, v
     if (!drag_ignore_test) wl_data_device_start_drag(wl.data_device, drag.src, ww->surface, drag_icon.surface, wl.button_serial);
     /* the buffer goes in with a commit after start_drag: Weston maps a drag icon only from the commit hook
      * the role installs (a commit before it left the icon unmapped), as GTK does it */
-    if (drag_icon.surface) wl_surface_commit(drag_icon.surface);
+    if (drag_icon.surface) {
+        if (drag_icon.buf) drag_icon.buf->busy++;
+        wl_surface_commit(drag_icon.surface);
+    }
     wl.buttons_down = 0;   /* the compositor has the pointer until the drop */
     tt_wl_unlock();
     flush();

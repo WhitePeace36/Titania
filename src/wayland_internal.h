@@ -48,6 +48,11 @@
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "xwindow.h"
 
+struct tt_wl_buf {
+    struct wl_buffer *b;
+    uint32_t busy;
+    bool retired;
+};
 struct attention;
 struct tt_wl_window {
     tt_window *win;
@@ -77,7 +82,7 @@ struct tt_wl_window {
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
     struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; uint32_t z; struct vk_extra *next; } *vk_extras;
     uint32_t vk_z, vk_z_next;
-    struct wl_buffer *bg;
+    struct tt_wl_buf *bg;
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
@@ -90,7 +95,9 @@ struct tt_wl_window {
     bool pending_fs, pending_max, pending_act;
     uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
     int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
-    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha, writing, retired; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    uint32_t max_req = 0;     /* the last set_(un)maximized request (max_seq), 0 none */
+    int64_t max_req_ns = 0;   /* when it was sent (CLOCK_MONOTONIC) */
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; uint32_t busy; bool alpha, writing, retired; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
     uint64_t gdi_committed_seq, gdi_min_seq;   /* serialize concurrent presents and drop pre-resize snapshots */
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
@@ -304,6 +311,8 @@ namespace tt_wl {
 /* defined in one file of the wayland.cpp group and used by the others */
 extern struct tt_wl_state wl;
 void attach_background(struct tt_wl_window *ww);
+struct tt_wl_buf *buf_wrap(struct wl_buffer *b);
+void buf_retire(struct tt_wl_buf *mb);
 void clip_confirm_locked(uint32_t gen);
 extern char clip_marker[64];
 extern bool clip_pending;
@@ -327,6 +336,7 @@ void embeds_detach(struct wl_surface *s);
 void ensure_text_input(void);
 void ensure_vk_surface(struct tt_wl_window *ww);
 uint32_t fs_settled(struct tt_wl_window *ww);
+bool max_settled(struct tt_wl_window *ww);
 void gdi_buf_free(tt_wl_window::gdi_buf *g);
 void grab_end(void);
 void grab_resize_state(struct tt_wl_window *ww, bool resizing);
