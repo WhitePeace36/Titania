@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <io.h>
 #include <direct.h>
+#include <setjmp.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -6027,6 +6028,280 @@ static void test_topic372_parity(void)
     VirtualFree(grd, 0, MEM_RELEASE);
 }
 
+/* Topic 382: NtCompareObjects, NtAlertThread, NtContinueEx (+ Zw*) and direct x64 syscall dispatch */
+static jmp_buf t382_jb;
+static volatile LONG t382_hit;
+static volatile LONG t382_apc_hits;
+static BYTE t382_stack[16384];
+static void CALLBACK t382_apc_cb(ULONG_PTR p) { (void)p; InterlockedIncrement(&t382_apc_hits); }
+static void __attribute__((noinline)) t382_cont_target(void) { InterlockedIncrement(&t382_hit); longjmp(t382_jb, 1); }
+
+typedef struct {
+    HANDLE ready_ev;
+    HANDLE wait_ev;
+    NTSTATUS wait_status;
+} t382_alert_ctx;
+static DWORD WINAPI t382_alert_worker(void *arg)
+{
+    t382_alert_ctx *c = (t382_alert_ctx *)arg;
+    LARGE_INTEGER to;
+    to.QuadPart = -50000000LL; /* 5s */
+    SetEvent(c->ready_ev);
+    c->wait_status = NtWaitForSingleObject(c->wait_ev, TRUE, &to);
+    return 0;
+}
+
+static void test_topic382_syscalls(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *pNtCmpObj)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtCompareObjects");
+    NTSTATUS (WINAPI *pZwCmpObj)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "ZwCompareObjects");
+    NTSTATUS (WINAPI *pNtAlert)(HANDLE) = (void *)GetProcAddress(nt, "NtAlertThread");
+    NTSTATUS (WINAPI *pZwAlert)(HANDLE) = (void *)GetProcAddress(nt, "ZwAlertThread");
+    NTSTATUS (WINAPI *pNtTestAlert)(void) = (void *)GetProcAddress(nt, "NtTestAlert");
+    NTSTATUS (WINAPI *pNtContEx)(CONTEXT *, void *) = (void *)GetProcAddress(nt, "NtContinueEx");
+    NTSTATUS (WINAPI *pZwContEx)(CONTEXT *, void *) = (void *)GetProcAddress(nt, "ZwContinueEx");
+    CHECK(pNtCmpObj && pZwCmpObj && pNtAlert && pZwAlert && pNtTestAlert && pNtContEx && pZwContEx);
+
+    /* 1. NtCompareObjects / ZwCompareObjects */
+    if (pNtCmpObj && pZwCmpObj) {
+        HANDLE ev1 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE ev1_dup = NULL;
+        CHECK(ev1 && ev2 && DuplicateHandle(GetCurrentProcess(), ev1, GetCurrentProcess(), &ev1_dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(pNtCmpObj(ev1, ev1) == 0);
+        CHECK(pZwCmpObj(ev1, ev1_dup) == 0);
+        CHECK(pNtCmpObj(ev1, (HANDLE)((ULONG_PTR)ev1 | 2)) == 0);
+        CHECK(pNtCmpObj(ev1, ev2) == (NTSTATUS)0xC00001A4);
+        /* Process & thread pseudo-handles */
+        CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
+        CHECK(pNtCmpObj((HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-2) == 0);
+        CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001A4);
+        HANDLE self_p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        HANDLE self_t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+        if (self_p) { CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, self_p) == 0); CloseHandle(self_p); }
+        if (self_t) { CHECK(pNtCmpObj((HANDLE)(INT_PTR)-2, self_t) == 0); CloseHandle(self_t); }
+        /* Pseudo-token -4 vs OpenProcessToken vs DuplicateTokenEx */
+        HANDLE ptok = NULL, dtok = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &ptok)) {
+            CHECK(pNtCmpObj((HANDLE)(INT_PTR)-4, ptok) == 0);
+            if (DuplicateTokenEx(ptok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dtok)) {
+                CHECK(pNtCmpObj((HANDLE)(INT_PTR)-4, dtok) == (NTSTATUS)0xC00001A4);
+                CloseHandle(dtok);
+            }
+            CloseHandle(ptok);
+        }
+        /* Invalid handles */
+        CHECK(pNtCmpObj(NULL, NULL) == (NTSTATUS)0xC0000008);
+        CHECK(pNtCmpObj(NULL, ev1) == (NTSTATUS)0xC0000008);
+        CHECK(pNtCmpObj(ev1, (HANDLE)(ULONG_PTR)0xDEAD0) == (NTSTATUS)0xC0000008);
+        CloseHandle(ev1_dup); CloseHandle(ev2); CloseHandle(ev1);
+    }
+
+    /* 2. NtAlertThread / ZwAlertThread */
+    if (pNtAlert && pZwAlert && pNtTestAlert) {
+        (void)pNtTestAlert(); /* clear any stale alert */
+        CHECK(pNtAlert((HANDLE)(INT_PTR)-2) == 0);
+        CHECK(pNtTestAlert() == (NTSTATUS)0x00000101 /* STATUS_ALERTED */);
+        CHECK(pNtTestAlert() == 0);
+        /* Access rights enforcement on real thread handles */
+        HANDLE t_no = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+        HANDLE t_ok = OpenThread(0x0004 /* THREAD_ALERT */, FALSE, GetCurrentThreadId());
+        CHECK(t_no && t_ok);
+        if (t_no) { CHECK(pNtAlert(t_no) == (NTSTATUS)0xC0000022); CloseHandle(t_no); }
+        if (t_ok) {
+            CHECK(pZwAlert(t_ok) == 0);
+            CHECK(pNtTestAlert() == (NTSTATUS)0x00000101);
+            CloseHandle(t_ok);
+        }
+        /* Cross-thread alert wakes alertable wait */
+        t382_alert_ctx actx;
+        actx.ready_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        actx.wait_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        actx.wait_status = -1;
+        HANDLE wt = CreateThread(NULL, 0, t382_alert_worker, &actx, 0, NULL);
+        CHECK(wt != NULL);
+        if (wt) {
+            WaitForSingleObject(actx.ready_ev, 2000);
+            Sleep(20);
+            CHECK(pNtAlert(wt) == 0);
+            CHECK(WaitForSingleObject(wt, 3000) == WAIT_OBJECT_0);
+            CHECK(actx.wait_status == (NTSTATUS)0x00000101);
+            CloseHandle(wt);
+        }
+        CloseHandle(actx.ready_ev); CloseHandle(actx.wait_ev);
+        /* Pseudo-handle and non-thread mismatches + invalid handle */
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(pNtAlert(NULL) == (NTSTATUS)0xC0000008);
+        CHECK(pNtAlert((HANDLE)(ULONG_PTR)0xDEAD0) == (NTSTATUS)0xC0000008);
+        CHECK(pNtAlert((HANDLE)(INT_PTR)-1) == (NTSTATUS)0xC0000024);
+        CHECK(pNtAlert((HANDLE)(INT_PTR)-4) == (NTSTATUS)0xC0000024);
+        CHECK(pNtAlert((HANDLE)(INT_PTR)-5) == (NTSTATUS)0xC0000024);
+        CHECK(pNtAlert((HANDLE)(INT_PTR)-6) == (NTSTATUS)0xC0000024);
+        if (ev) { CHECK(pNtAlert(ev) == (NTSTATUS)0xC0000024); CloseHandle(ev); }
+    }
+
+    /* 3. NtContinueEx / ZwContinueEx */
+    if (pNtContEx && pZwContEx && pNtTestAlert) {
+        typedef struct { ULONG ContinueType; ULONG ContinueFlags; ULONGLONG Reserved[2]; } KCONT_ARG;
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD oldp = 0;
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        RtlCaptureContext(&c);
+        /* Bad/guard ContextRecord */
+        CHECK(pNtContEx(NULL, NULL) == (NTSTATUS)0xC0000005);
+        if (noacc) CHECK(pNtContEx((CONTEXT *)noacc, NULL) == (NTSTATUS)0xC0000005);
+        if (guard) {
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            CHECK(pNtContEx((CONTEXT *)guard, NULL) == (NTSTATUS)0x80000001);
+        }
+        /* Bad/guard ContinueArgument pointer & invalid fields */
+        CHECK(pNtContEx(&c, (void *)(ULONG_PTR)0x1000) == (NTSTATUS)0xC0000005);
+        if (noacc) CHECK(pNtContEx(&c, noacc) == (NTSTATUS)0xC0000005);
+        if (guard) {
+            VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            CHECK(pNtContEx(&c, guard) == (NTSTATUS)0x80000001);
+        }
+        KCONT_ARG bad_ka = { 4, 0, { 0, 0 } };
+        CHECK(pNtContEx(&c, &bad_ka) == (NTSTATUS)0xC000000D);
+        bad_ka.ContinueType = 1; bad_ka.ContinueFlags = 0x10;
+        CHECK(pNtContEx(&c, &bad_ka) == (NTSTATUS)0xC000000D);
+
+        /* Live execution resumption with KCONTINUE_ARGUMENT and raw BOOLEAN */
+        ULONG_PTR sp_base = ((ULONG_PTR)(t382_stack + sizeof t382_stack - 128)) & ~(ULONG_PTR)15;
+#define PREP_CONT_CTX(ctx_) do { \
+    memset(&(ctx_), 0, sizeof(ctx_)); \
+    RtlCaptureContext(&(ctx_)); \
+    ctx_.ContextFlags = CONTEXT_FULL; \
+} while (0)
+        /* (a) KCONTINUE_RESUME, flags=0 */
+        t382_hit = 0; t382_apc_hits = 0;
+        PREP_CONT_CTX(c);
+#ifdef _WIN64
+        c.Rip = (DWORD64)(ULONG_PTR)t382_cont_target;
+        c.Rsp = (DWORD64)(sp_base - 8);
+#else
+        c.Eip = (DWORD)(ULONG_PTR)t382_cont_target;
+        c.Esp = (DWORD)(sp_base - 4);
+#endif
+        KCONT_ARG ka = { 1 /* KCONTINUE_RESUME */, 0, { 0, 0 } };
+        if (!setjmp(t382_jb)) pNtContEx(&c, &ka);
+        CHECK(t382_hit == 1);
+
+        /* (b) KCONTINUE_FLAG_TEST_ALERT (1): delivers APC and consumes alert */
+        QueueUserAPC(t382_apc_cb, GetCurrentThread(), 1);
+        pNtAlert((HANDLE)(INT_PTR)-2);
+        PREP_CONT_CTX(c);
+#ifdef _WIN64
+        c.Rip = (DWORD64)(ULONG_PTR)t382_cont_target;
+        c.Rsp = (DWORD64)(sp_base - 8);
+#else
+        c.Eip = (DWORD)(ULONG_PTR)t382_cont_target;
+        c.Esp = (DWORD)(sp_base - 4);
+#endif
+        ka.ContinueType = 1; ka.ContinueFlags = 1;
+        if (!setjmp(t382_jb)) pZwContEx(&c, &ka);
+        CHECK(t382_hit == 2 && t382_apc_hits == 1 && pNtTestAlert() == 0);
+
+        /* (c) KCONTINUE_FLAG_DELIVER_APC (2): delivers APC without consuming user_alerted */
+        QueueUserAPC(t382_apc_cb, GetCurrentThread(), 2);
+        pNtAlert((HANDLE)(INT_PTR)-2);
+        PREP_CONT_CTX(c);
+#ifdef _WIN64
+        c.Rip = (DWORD64)(ULONG_PTR)t382_cont_target;
+        c.Rsp = (DWORD64)(sp_base - 8);
+#else
+        c.Eip = (DWORD)(ULONG_PTR)t382_cont_target;
+        c.Esp = (DWORD)(sp_base - 4);
+#endif
+        ka.ContinueType = 1; ka.ContinueFlags = 2;
+        if (!setjmp(t382_jb)) pNtContEx(&c, &ka);
+        CHECK(t382_hit == 3 && t382_apc_hits == 2 && pNtTestAlert() == (NTSTATUS)0x00000101);
+
+        /* (d) Raw BOOLEAN (void *)1 delivers APC */
+        QueueUserAPC(t382_apc_cb, GetCurrentThread(), 3);
+        PREP_CONT_CTX(c);
+#ifdef _WIN64
+        c.Rip = (DWORD64)(ULONG_PTR)t382_cont_target;
+        c.Rsp = (DWORD64)(sp_base - 8);
+#else
+        c.Eip = (DWORD)(ULONG_PTR)t382_cont_target;
+        c.Esp = (DWORD)(sp_base - 4);
+#endif
+        if (!setjmp(t382_jb)) pNtContEx(&c, (void *)(ULONG_PTR)1);
+        CHECK(t382_hit == 4 && t382_apc_hits == 3);
+#undef PREP_CONT_CTX
+        if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+        if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+    }
+
+#ifdef _WIN64
+    /* 4. Direct x64 `syscall` dispatch for all 10 new syscall numbers (when SUD is enabled) */
+    {
+        char sud_env[16] = "";
+        DWORD sl = GetEnvironmentVariableA("TITANIA_SYSCALL_DISPATCH", sud_env, sizeof sud_env);
+        if (sl == 0 || strcmp(sud_env, "0") != 0) {
+        unsigned char *stub_mem = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(stub_mem != NULL);
+        if (stub_mem) {
+            /* mov r10, rcx; mov eax, imm32; syscall; ret */
+            unsigned char tpl[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+            #define MK_SC(idx_, num_) ({ \
+                DWORD n_ = (num_); \
+                unsigned char *p_ = stub_mem + (idx_) * 32; \
+                memcpy(p_, tpl, sizeof tpl); \
+                memcpy(p_ + 4, &n_, 4); \
+                FlushInstructionCache(GetCurrentProcess(), p_, sizeof tpl); \
+                (void *)p_; \
+            })
+            /* 0x006f NtAlertThread */
+            NTSTATUS (WINAPI *sc_alert)(HANDLE) = MK_SC(0, 0x006f);
+            CHECK(sc_alert((HANDLE)(INT_PTR)-2) == 0 && pNtTestAlert() == (NTSTATUS)0x00000101);
+            /* 0x0071 NtAllocateLocallyUniqueId */
+            NTSTATUS (WINAPI *sc_luid)(LUID *) = MK_SC(1, 0x0071);
+            LUID dl = { 0, 0 };
+            CHECK(sc_luid(&dl) == 0 && (dl.LowPart || dl.HighPart));
+            /* 0x0075 NtAllocateUuids */
+            NTSTATUS (WINAPI *sc_uuid)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = MK_SC(2, 0x0075);
+            ULARGE_INTEGER ut = { 0 }; ULONG ur = 0, usq = 0; UCHAR usd[6] = { 0 };
+            CHECK(sc_uuid(&ut, &ur, &usq, usd) == 0 && ut.QuadPart > 0 && ur > 0);
+            /* 0x009b NtCompareObjects */
+            NTSTATUS (WINAPI *sc_cmpobj)(HANDLE, HANDLE) = MK_SC(3, 0x009b);
+            CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
+            CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001A4);
+            /* 0x009d NtCompareTokens */
+            NTSTATUS (WINAPI *sc_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_SC(4, 0x009d);
+            BOOLEAN eq = 0;
+            CHECK(sc_cmptok((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-4, &eq) == 0 && eq == TRUE);
+            /* 0x00a1 NtContinueEx (error path returns STATUS_ACCESS_VIOLATION, not NOT_IMPLEMENTED) */
+            NTSTATUS (WINAPI *sc_contex)(CONTEXT *, void *) = MK_SC(5, 0x00a1);
+            CHECK(sc_contex(NULL, NULL) == (NTSTATUS)0xC0000005);
+            /* 0x00d3 NtDeleteFile (NULL -> STATUS_ACCESS_VIOLATION, not NOT_IMPLEMENTED) */
+            NTSTATUS (WINAPI *sc_del)(OA *) = MK_SC(6, 0x00d3);
+            CHECK(sc_del(NULL) == (NTSTATUS)0xC0000005);
+            /* 0x00e5 NtFilterToken */
+            NTSTATUS (WINAPI *sc_filt)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = MK_SC(7, 0x00e5);
+            HANDLE fh = NULL;
+            CHECK(sc_filt((HANDLE)(INT_PTR)-4, 1, NULL, NULL, NULL, &fh) == 0 && fh != NULL);
+            if (fh) CloseHandle(fh);
+            /* 0x00e7 NtFlushBuffersFileEx */
+            NTSTATUS (WINAPI *sc_flushex)(HANDLE, ULONG, void *, ULONG, IOSB *) = MK_SC(8, 0x00e7);
+            IOSB fio = { { 0 }, 0 };
+            CHECK(sc_flushex((HANDLE)(INT_PTR)-1, 0, NULL, 0, &fio) == (NTSTATUS)0xC0000024);
+            /* 0x019a NtSetInformationKey */
+            NTSTATUS (WINAPI *sc_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_SC(9, 0x019a);
+            ULONG dummy = 0;
+            CHECK(sc_setkey((HANDLE)(INT_PTR)-1, 1, &dummy, 4) == (NTSTATUS)0xC0000024);
+            #undef MK_SC
+            VirtualFree(stub_mem, 0, MEM_RELEASE);
+        }
+        }
+    }
+#endif
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -6062,6 +6337,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "dbgwait")) {
         Sleep(10000);
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "sud382")) {
+        test_topic382_syscalls();
+        printf(fails ? "NTDLL SUD382 FAIL\n" : "NTDLL SUD382 OK\n");
+        return fails;
     }
     if (argc > 1 && !strcmp(argv[1], "fastfail")) {
         /* M1 verification: populate relay ring then trigger int 0x29 (__fastfail(7)). */
@@ -6504,6 +6784,7 @@ int main(int argc, char **argv)
     test_topic350_parity();
     test_topic357_parity();
     test_topic372_parity();
+    test_topic382_syscalls();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

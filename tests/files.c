@@ -3114,6 +3114,136 @@ int main(int argc, char **argv) {
     rf |= test_prefix_links();
     rf |= test_reparse_points();
     rf |= test_creation_time();
+    /* Topic 382: NtDeleteFile / ZwDeleteFile and NtFlushBuffersFileEx / ZwFlushBuffersFileEx */
+    {
+        typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } F_USTR;
+        typedef struct { ULONG Length; HANDLE RootDirectory; F_USTR *ObjectName; ULONG Attributes; void *sd, *qos; } F_OA;
+        typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } F_IOSB;
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        LONG (WINAPI *pNtDel)(F_OA *) = (void *)GetProcAddress(nt, "NtDeleteFile");
+        LONG (WINAPI *pZwDel)(F_OA *) = (void *)GetProcAddress(nt, "ZwDeleteFile");
+        LONG (WINAPI *pNtFlushEx)(HANDLE, ULONG, void *, ULONG, F_IOSB *) = (void *)GetProcAddress(nt, "NtFlushBuffersFileEx");
+        LONG (WINAPI *pZwFlushEx)(HANDLE, ULONG, void *, ULONG, F_IOSB *) = (void *)GetProcAddress(nt, "ZwFlushBuffersFileEx");
+        RCHECK(pNtDel && pZwDel && pNtFlushEx && pZwFlushEx);
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD oldp = 0;
+        if (pNtDel && pZwDel) {
+            WCHAR cwd[MAX_PATH], ntpath[MAX_PATH + 32];
+            GetCurrentDirectoryW(MAX_PATH, cwd);
+            /* Create and delete a regular file via NtDeleteFile */
+            HANDLE f = CreateFileW(L"ntdel_382.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            RCHECK(f != INVALID_HANDLE_VALUE);
+            CloseHandle(f);
+            _snwprintf(ntpath, MAX_PATH + 32, L"\\??\\%s\\ntdel_382.tmp", cwd);
+            F_USTR u = { (USHORT)(wcslen(ntpath) * 2), (USHORT)(wcslen(ntpath) * 2 + 2), ntpath };
+            F_OA oa = { sizeof oa, NULL, &u, 0x40, NULL, NULL };
+            RCHECK(pNtDel(&oa) == 0);
+            RCHECK(GetFileAttributesW(L"ntdel_382.tmp") == INVALID_FILE_ATTRIBUTES);
+            /* Missing file -> STATUS_OBJECT_NAME_NOT_FOUND */
+            RCHECK(pZwDel(&oa) == (LONG)0xC0000034);
+            /* Read-only file -> STATUS_CANNOT_DELETE */
+            f = CreateFileW(L"ntdel_ro_382.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            RCHECK(f != INVALID_HANDLE_VALUE);
+            CloseHandle(f);
+            RCHECK(SetFileAttributesW(L"ntdel_ro_382.tmp", FILE_ATTRIBUTE_READONLY));
+            _snwprintf(ntpath, MAX_PATH + 32, L"\\??\\%s\\ntdel_ro_382.tmp", cwd);
+            u.Length = (USHORT)(wcslen(ntpath) * 2); u.MaximumLength = u.Length + 2; u.Buffer = ntpath;
+            RCHECK(pNtDel(&oa) == (LONG)0xC0000121);
+            RCHECK(GetFileAttributesW(L"ntdel_ro_382.tmp") != INVALID_FILE_ATTRIBUTES);
+            SetFileAttributesW(L"ntdel_ro_382.tmp", FILE_ATTRIBUTE_NORMAL);
+            RCHECK(pZwDel(&oa) == 0);
+            /* Empty directory vs non-empty directory */
+            CreateDirectoryW(L"ntdel_dir_382", NULL);
+            f = CreateFileW(L"ntdel_dir_382\\inside.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            _snwprintf(ntpath, MAX_PATH + 32, L"\\??\\%s\\ntdel_dir_382", cwd);
+            u.Length = (USHORT)(wcslen(ntpath) * 2); u.MaximumLength = u.Length + 2; u.Buffer = ntpath;
+            RCHECK(pNtDel(&oa) == (LONG)0xC0000101);   /* STATUS_DIRECTORY_NOT_EMPTY */
+            /* Delete inside file via RootDirectory */
+            HANDLE d = CreateFileW(L"ntdel_dir_382", FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            RCHECK(d != INVALID_HANDLE_VALUE);
+            if (d != INVALID_HANDLE_VALUE) {
+                F_USTR rel = { (USHORT)(wcslen(L"inside.tmp") * 2), (USHORT)(wcslen(L"inside.tmp") * 2 + 2), L"inside.tmp" };
+                F_OA roa = { sizeof roa, d, &rel, 0x40, NULL, NULL };
+                RCHECK(pNtDel(&roa) == 0);
+                CloseHandle(d);
+            }
+            RCHECK(pNtDel(&oa) == 0);   /* now empty */
+            /* Symlink deletion removes symlink itself without touching target */
+            f = CreateFileW(L"ntdel_tgt_382.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            if (CreateSymbolicLinkW(L"ntdel_lnk_382.tmp", L"ntdel_tgt_382.tmp", 0)) {
+                _snwprintf(ntpath, MAX_PATH + 32, L"\\??\\%s\\ntdel_lnk_382.tmp", cwd);
+                u.Length = (USHORT)(wcslen(ntpath) * 2); u.MaximumLength = u.Length + 2; u.Buffer = ntpath;
+                RCHECK(pNtDel(&oa) == 0);
+                RCHECK(GetFileAttributesW(L"ntdel_lnk_382.tmp") == INVALID_FILE_ATTRIBUTES);
+                RCHECK(GetFileAttributesW(L"ntdel_tgt_382.tmp") != INVALID_FILE_ATTRIBUTES);
+            }
+            DeleteFileW(L"ntdel_tgt_382.tmp");
+            /* Refuse drive root, bad syntax, pseudo-handle RootDirectory, bad/guard pointers */
+            F_USTR root_u = { 14, 16, L"\\??\\C:\\" };
+            F_OA root_oa = { sizeof root_oa, NULL, &root_u, 0x40, NULL, NULL };
+            RCHECK(pNtDel(&root_oa) == (LONG)0xC0000121);
+            F_USTR badsyn_u = { 14, 16, L"foo.tmp" };
+            F_OA badsyn_oa = { sizeof badsyn_oa, NULL, &badsyn_u, 0x40, NULL, NULL };
+            RCHECK(pNtDel(&badsyn_oa) == (LONG)0xC000003B);
+            F_OA badroot_oa = { sizeof badroot_oa, (HANDLE)(INT_PTR)-1, &badsyn_u, 0x40, NULL, NULL };
+            RCHECK(pNtDel(&badroot_oa) == (LONG)0xC0000024);
+            RCHECK(pNtDel(NULL) == (LONG)0xC0000005);
+            if (noacc) RCHECK(pNtDel((F_OA *)noacc) == (LONG)0xC0000005);
+            if (guard) {
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                RCHECK(pNtDel((F_OA *)guard) == (LONG)0x80000001);
+            }
+        }
+        if (pNtFlushEx && pZwFlushEx) {
+            HANDLE fw = CreateFileW(L"ntflush_382.tmp", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, CREATE_ALWAYS, 0, NULL);
+            HANDLE fr = CreateFileW(L"ntflush_382.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, 0, NULL);
+            HANDLE fa = CreateFileW(L"ntflush_382.tmp", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, 0, NULL);
+            RCHECK(fw != INVALID_HANDLE_VALUE && fr != INVALID_HANDLE_VALUE && fa != INVALID_HANDLE_VALUE);
+            DWORD bw = 0; WriteFile(fw, "abc", 3, &bw, NULL);
+            F_IOSB io = { { (LONG)0x1234 }, 99 };
+            RCHECK(pNtFlushEx(fw, 0, NULL, 0, &io) == 0 && io.Status == 0 && io.Information == 0);
+            RCHECK(pNtFlushEx(fw, 1 /* FLUSH_FLAGS_FILE_DATA_ONLY */, NULL, 0, &io) == 0 && io.Status == 0);
+            RCHECK(pZwFlushEx(fw, 2 /* FLUSH_FLAGS_NO_SYNC */, NULL, 0, &io) == 0 && io.Status == 0);
+            RCHECK(pNtFlushEx(fw, 4 /* FLUSH_FLAGS_FILE_DATA_SYNC_ONLY */, NULL, 0, &io) == 0 && io.Status == 0);
+            RCHECK(pNtFlushEx(fa, 1, NULL, 0, &io) == 0 && io.Status == 0);
+            /* Invalid flags */
+            RCHECK(pNtFlushEx(fw, 3, NULL, 0, &io) == (LONG)0xC000000D);
+            RCHECK(pNtFlushEx(fw, 8, NULL, 0, &io) == (LONG)0xC000000D);
+            /* Read-only handle denied */
+            RCHECK(pNtFlushEx(fr, 0, NULL, 0, &io) == (LONG)0xC0000022);
+            /* Handle & pseudo-handle checks */
+            HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            RCHECK(pNtFlushEx(NULL, 0, NULL, 0, &io) == (LONG)0xC0000008);
+            RCHECK(pNtFlushEx((HANDLE)(INT_PTR)-1, 0, NULL, 0, &io) == (LONG)0xC0000024);
+            RCHECK(pNtFlushEx((HANDLE)(INT_PTR)-2, 0, NULL, 0, &io) == (LONG)0xC0000024);
+            RCHECK(pNtFlushEx((HANDLE)(INT_PTR)-4, 0, NULL, 0, &io) == (LONG)0xC0000024);
+            if (ev) { RCHECK(pNtFlushEx(ev, 0, NULL, 0, &io) == (LONG)0xC0000024); CloseHandle(ev); }
+            /* Bad & guard pointers */
+            RCHECK(pNtFlushEx(fw, 0, NULL, 0, NULL) == (LONG)0xC0000005);
+            if (ro) RCHECK(pNtFlushEx(fw, 0, NULL, 0, (F_IOSB *)ro) == (LONG)0xC0000005);
+            if (noacc) RCHECK(pNtFlushEx(fw, 0, noacc, 16, &io) == (LONG)0xC0000005);
+            if (guard) {
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                RCHECK(pNtFlushEx(fw, 0, NULL, 0, (F_IOSB *)guard) == (LONG)0x80000001);
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                RCHECK(pNtFlushEx(fw, 0, guard, 16, &io) == (LONG)0x80000001);
+            }
+            CloseHandle(fa); CloseHandle(fr); CloseHandle(fw);
+            DeleteFileW(L"ntflush_382.tmp");
+        }
+        if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+        if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+        if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+        rf |= rfails;
+    }
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

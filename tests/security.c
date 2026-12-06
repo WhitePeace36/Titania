@@ -3815,6 +3815,198 @@ int main(int argc, char **argv)
     test_token_elevation_spawn();
     test_audit_acl_fixes();
     test_parity_tokens_and_probes();
+    /* Topic 382: NtCompareTokens, NtAllocateLocallyUniqueId, NtAllocateUuids, NtFilterToken (+ Zw*) */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        NTSTATUS (WINAPI *pNtCompareTokens)(HANDLE, HANDLE, BOOLEAN *) = (void *)GetProcAddress(nt, "NtCompareTokens");
+        NTSTATUS (WINAPI *pZwCompareTokens)(HANDLE, HANDLE, BOOLEAN *) = (void *)GetProcAddress(nt, "ZwCompareTokens");
+        NTSTATUS (WINAPI *pNtAllocLuid)(LUID *) = (void *)GetProcAddress(nt, "NtAllocateLocallyUniqueId");
+        NTSTATUS (WINAPI *pZwAllocLuid)(LUID *) = (void *)GetProcAddress(nt, "ZwAllocateLocallyUniqueId");
+        NTSTATUS (WINAPI *pNtAllocUuids)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = (void *)GetProcAddress(nt, "NtAllocateUuids");
+        NTSTATUS (WINAPI *pZwAllocUuids)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = (void *)GetProcAddress(nt, "ZwAllocateUuids");
+        NTSTATUS (WINAPI *pNtFilterToken)(HANDLE, ULONG, PTOKEN_GROUPS, PTOKEN_PRIVILEGES, PTOKEN_GROUPS, PHANDLE) =
+            (void *)GetProcAddress(nt, "NtFilterToken");
+        NTSTATUS (WINAPI *pZwFilterToken)(HANDLE, ULONG, PTOKEN_GROUPS, PTOKEN_PRIVILEGES, PTOKEN_GROUPS, PHANDLE) =
+            (void *)GetProcAddress(nt, "ZwFilterToken");
+        CHECK(pNtCompareTokens && pZwCompareTokens && pNtAllocLuid && pZwAllocLuid &&
+              pNtAllocUuids && pZwAllocUuids && pNtFilterToken && pZwFilterToken);
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD oldp = 0;
+        /* 1. NtAllocateLocallyUniqueId / ZwAllocateLocallyUniqueId */
+        if (pNtAllocLuid && pZwAllocLuid) {
+            LUID l1 = { 0, 0 }, l2 = { 0, 0 }, l3 = { 0, 0 };
+            CHECK(pNtAllocLuid(&l1) == 0 && (l1.LowPart || l1.HighPart));
+            CHECK(pZwAllocLuid(&l2) == 0 && (l2.LowPart || l2.HighPart));
+            CHECK(pNtAllocLuid(&l3) == 0);
+            ULONGLONG v1 = ((ULONGLONG)(DWORD)l1.HighPart << 32) | l1.LowPart;
+            ULONGLONG v2 = ((ULONGLONG)(DWORD)l2.HighPart << 32) | l2.LowPart;
+            ULONGLONG v3 = ((ULONGLONG)(DWORD)l3.HighPart << 32) | l3.LowPart;
+            CHECK(v1 < v2 && v2 < v3);
+            CHECK(pNtAllocLuid(NULL) == (NTSTATUS)0xC0000005);
+            if (ro) CHECK(pNtAllocLuid((LUID *)ro) == (NTSTATUS)0xC0000005);
+            if (guard) {
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                CHECK(pNtAllocLuid((LUID *)guard) == (NTSTATUS)0x80000001);
+            }
+        }
+        /* 2. NtAllocateUuids / ZwAllocateUuids */
+        if (pNtAllocUuids && pZwAllocUuids) {
+            ULARGE_INTEGER t1 = { 0 }, t2 = { 0 };
+            ULONG r1 = 0, r2 = 0, s1 = 0xFFFF, s2 = 0xFFFF;
+            UCHAR seed1[6] = { 0 }, seed2[6] = { 0 };
+            CHECK(pNtAllocUuids(&t1, &r1, &s1, seed1) == 0);
+            CHECK(pZwAllocUuids(&t2, &r2, &s2, seed2) == 0);
+            CHECK(t1.QuadPart > 0 && r1 > 0 && r2 > 0);
+            CHECK(t2.QuadPart >= t1.QuadPart + r1);
+            CHECK(s1 <= 0x3FFF && s2 <= 0x3FFF);
+            CHECK((seed1[0] & 1) != 0 && memcmp(seed1, seed2, 6) == 0);
+            CHECK(pNtAllocUuids(NULL, &r1, &s1, seed1) == (NTSTATUS)0xC0000005);
+            CHECK(pNtAllocUuids(&t1, NULL, &s1, seed1) == (NTSTATUS)0xC0000005);
+            CHECK(pNtAllocUuids(&t1, &r1, NULL, seed1) == (NTSTATUS)0xC0000005);
+            CHECK(pNtAllocUuids(&t1, &r1, &s1, NULL) == (NTSTATUS)0xC0000005);
+            if (ro) {
+                CHECK(pNtAllocUuids((ULARGE_INTEGER *)ro, &r1, &s1, seed1) == (NTSTATUS)0xC0000005);
+                CHECK(pNtAllocUuids(&t1, (ULONG *)ro, &s1, seed1) == (NTSTATUS)0xC0000005);
+                CHECK(pNtAllocUuids(&t1, &r1, (ULONG *)ro, seed1) == (NTSTATUS)0xC0000005);
+                CHECK(pNtAllocUuids(&t1, &r1, &s1, (UCHAR *)ro) == (NTSTATUS)0xC0000005);
+            }
+            if (guard) {
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                CHECK(pNtAllocUuids(&t1, &r1, &s1, (UCHAR *)guard) == (NTSTATUS)0x80000001);
+            }
+        }
+        /* 3. NtCompareTokens & NtFilterToken (+ Zw*) */
+        if (pNtCompareTokens && pZwCompareTokens && pNtFilterToken && pZwFilterToken) {
+            HANDLE ptok = NULL, ptok_noq = NULL, ptok_nodup = NULL, dup = NULL, filt = NULL, lua_tok = NULL;
+            CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &ptok) && ptok);
+            CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &ptok_noq) && ptok_noq);
+            CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ptok_nodup) && ptok_nodup);
+            CHECK(DuplicateTokenEx(ptok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dup) && dup);
+            BOOLEAN eq = 0;
+            CHECK(pNtCompareTokens((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-4, &eq) == 0 && eq == TRUE);
+            eq = 0;
+            CHECK(pZwCompareTokens((HANDLE)(INT_PTR)-4, ptok, &eq) == 0 && eq == TRUE);
+            eq = 0;
+            CHECK(pNtCompareTokens(ptok, dup, &eq) == 0 && eq == TRUE);
+            /* Pseudo-token -5 without impersonation -> STATUS_NO_TOKEN, with impersonation -> equal */
+            CHECK(pNtCompareTokens((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, &eq) == (NTSTATUS)0xC000007C);
+            CHECK(ImpersonateSelf(SecurityImpersonation));
+            eq = 0;
+            CHECK(pNtCompareTokens((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, &eq) == 0 && eq == TRUE);
+            CHECK(pNtCompareTokens((HANDLE)(INT_PTR)-6, ptok, &eq) == 0 && eq == TRUE);
+            RevertToSelf();
+            /* Rights, bad handle, pseudo-handle mismatch, pointer probes */
+            CHECK(pNtCompareTokens(ptok_noq, ptok, &eq) == (NTSTATUS)0xC0000022);
+            CHECK(pNtCompareTokens(ptok, ptok_noq, &eq) == (NTSTATUS)0xC0000022);
+            CHECK(pNtCompareTokens((HANDLE)(INT_PTR)-1, ptok, &eq) == (NTSTATUS)0xC0000024);
+            CHECK(pNtCompareTokens(ptok, (HANDLE)(INT_PTR)-2, &eq) == (NTSTATUS)0xC0000024);
+            HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            if (ev) { CHECK(pNtCompareTokens(ev, ptok, &eq) == (NTSTATUS)0xC0000024); }
+            CHECK(pNtCompareTokens((HANDLE)(ULONG_PTR)0xDEAD0, ptok, &eq) == (NTSTATUS)0xC0000008);
+            CHECK(pNtCompareTokens(ptok, ptok, NULL) == (NTSTATUS)0xC0000005);
+            if (ro) CHECK(pNtCompareTokens(ptok, ptok, (BOOLEAN *)ro) == (NTSTATUS)0xC0000005);
+            if (guard) {
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                CHECK(pNtCompareTokens(ptok, ptok, (BOOLEAN *)guard) == (NTSTATUS)0x80000001);
+            }
+            /* NtFilterToken with DISABLE_MAX_PRIVILEGE + RestrictedSids + SidsToDisable */
+            BYTE ev_sid[64]; DWORD ev_len = sizeof ev_sid;
+            CHECK(CreateWellKnownSid(WinWorldSid, NULL, ev_sid, &ev_len));
+            struct { DWORD count; SID_AND_ATTRIBUTES g[1]; } rgrp;
+            rgrp.count = 1; rgrp.g[0].Sid = ev_sid; rgrp.g[0].Attributes = 0;
+            CHECK(pNtFilterToken((HANDLE)(INT_PTR)-4, 1 /* DISABLE_MAX_PRIVILEGE */, NULL, NULL, (PTOKEN_GROUPS)&rgrp, &filt) == 0 && filt);
+            if (filt) {
+                DWORD has_res = 0, rl = 0;
+                CHECK(GetTokenInformation(filt, TokenHasRestrictions, &has_res, sizeof has_res, &rl) && has_res == 1);
+                eq = 1;
+                CHECK(pNtCompareTokens(ptok, filt, &eq) == 0 && eq == FALSE);
+                BYTE rbuf[256]; DWORD rbl = 0;
+                CHECK(GetTokenInformation(filt, TokenRestrictedSids, rbuf, sizeof rbuf, &rbl));
+                TOKEN_GROUPS *tg = (TOKEN_GROUPS *)rbuf;
+                CHECK(tg->GroupCount == 1 && EqualSid(tg->Groups[0].Sid, ev_sid));
+                CloseHandle(filt);
+            }
+            /* ZwFilterToken with LUA_TOKEN (4) */
+            CHECK(pZwFilterToken(ptok, 4 /* LUA_TOKEN */, NULL, NULL, NULL, &lua_tok) == 0 && lua_tok);
+            if (lua_tok) {
+                TOKEN_ELEVATION el = { 1 }; DWORD ell = 0;
+                CHECK(GetTokenInformation(lua_tok, TokenElevation, &el, sizeof el, &ell) && el.TokenIsElevated == 0);
+                CloseHandle(lua_tok);
+            }
+            /* NtFilterToken errors: rights, pseudo-handles, invalid flags, invalid SID, bad/guard ptrs */
+            HANDLE fbad = NULL;
+            CHECK(pNtFilterToken(ptok_nodup, 0, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC0000022);
+            CHECK(pNtFilterToken((HANDLE)(INT_PTR)-1, 0, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC0000024);
+            CHECK(pNtFilterToken((HANDLE)(INT_PTR)-2, 0, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC0000024);
+            CHECK(pNtFilterToken((HANDLE)(INT_PTR)-5, 0, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC000007C);
+            if (ev) { CHECK(pNtFilterToken(ev, 0, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC0000024); CloseHandle(ev); }
+            CHECK(pNtFilterToken(ptok, 0x100, NULL, NULL, NULL, &fbad) == (NTSTATUS)0xC000000D);
+            CHECK(pNtFilterToken(ptok, 0, NULL, NULL, NULL, NULL) == (NTSTATUS)0xC0000005);
+            if (ro) CHECK(pNtFilterToken(ptok, 0, NULL, NULL, NULL, (HANDLE *)ro) == (NTSTATUS)0xC0000005);
+            if (noacc) {
+                CHECK(pNtFilterToken(ptok, 0, (PTOKEN_GROUPS)noacc, NULL, NULL, &fbad) == (NTSTATUS)0xC0000005);
+                CHECK(pNtFilterToken(ptok, 0, NULL, (PTOKEN_PRIVILEGES)noacc, NULL, &fbad) == (NTSTATUS)0xC0000005);
+                CHECK(pNtFilterToken(ptok, 0, NULL, NULL, (PTOKEN_GROUPS)noacc, &fbad) == (NTSTATUS)0xC0000005);
+                struct { DWORD count; SID_AND_ATTRIBUTES g[1]; } bad_inner;
+                bad_inner.count = 1; bad_inner.g[0].Sid = noacc; bad_inner.g[0].Attributes = 0;
+                CHECK(pNtFilterToken(ptok, 0, (PTOKEN_GROUPS)&bad_inner, NULL, NULL, &fbad) == (NTSTATUS)0xC0000005);
+            }
+            if (guard) {
+                VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                CHECK(pNtFilterToken(ptok, 0, (PTOKEN_GROUPS)guard, NULL, NULL, &fbad) == (NTSTATUS)0x80000001);
+            }
+            BYTE bad_sid[12] = { 99, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+            struct { DWORD count; SID_AND_ATTRIBUTES g[1]; } bsid_grp;
+            bsid_grp.count = 1; bsid_grp.g[0].Sid = bad_sid; bsid_grp.g[0].Attributes = 0;
+            CHECK(pNtFilterToken(ptok, 0, NULL, NULL, (PTOKEN_GROUPS)&bsid_grp, &fbad) == (NTSTATUS)0xC0000078);
+            CloseHandle(dup); CloseHandle(ptok_nodup); CloseHandle(ptok_noq); CloseHandle(ptok);
+        }
+        if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+        if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+        if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+#ifdef _WIN64
+        /* Direct x64 `syscall` dispatch for all 10 new Topic 382 syscalls (SUD enabled) */
+        {
+            unsigned char *sm = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            CHECK(sm != NULL);
+            if (sm) {
+                unsigned char tpl[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+                #define MK_S382(i_, n_) ({ DWORD nn_ = (n_); unsigned char *pp_ = sm + (i_) * 32; \
+                    memcpy(pp_, tpl, sizeof tpl); memcpy(pp_ + 4, &nn_, 4); \
+                    FlushInstructionCache(GetCurrentProcess(), pp_, sizeof tpl); (void *)pp_; })
+                NTSTATUS (WINAPI *pTA)(void) = (void *)GetProcAddress(nt, "NtTestAlert");
+                NTSTATUS (WINAPI *s_alert)(HANDLE) = MK_S382(0, 0x006f);
+                CHECK(s_alert((HANDLE)(INT_PTR)-2) == 0 && pTA && pTA() == (NTSTATUS)0x00000101);
+                NTSTATUS (WINAPI *s_luid)(LUID *) = MK_S382(1, 0x0071);
+                LUID dl = { 0, 0 }; CHECK(s_luid(&dl) == 0 && (dl.LowPart || dl.HighPart));
+                NTSTATUS (WINAPI *s_uuid)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = MK_S382(2, 0x0075);
+                ULARGE_INTEGER ut = { 0 }; ULONG ur = 0, usq = 0; UCHAR usd[6] = { 0 };
+                CHECK(s_uuid(&ut, &ur, &usq, usd) == 0 && ut.QuadPart > 0 && ur > 0);
+                NTSTATUS (WINAPI *s_cmpobj)(HANDLE, HANDLE) = MK_S382(3, 0x009b);
+                CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
+                CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001A4);
+                NTSTATUS (WINAPI *s_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_S382(4, 0x009d);
+                BOOLEAN eq = 0; CHECK(s_cmptok((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-4, &eq) == 0 && eq == TRUE);
+                NTSTATUS (WINAPI *s_contex)(CONTEXT *, void *) = MK_S382(5, 0x00a1);
+                CHECK(s_contex(NULL, NULL) == (NTSTATUS)0xC0000005);
+                NTSTATUS (WINAPI *s_del)(void *) = MK_S382(6, 0x00d3);
+                CHECK(s_del(NULL) == (NTSTATUS)0xC0000005);
+                NTSTATUS (WINAPI *s_filt)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = MK_S382(7, 0x00e5);
+                HANDLE fh = NULL; CHECK(s_filt((HANDLE)(INT_PTR)-4, 1, NULL, NULL, NULL, &fh) == 0 && fh != NULL);
+                if (fh) CloseHandle(fh);
+                NTSTATUS (WINAPI *s_flushex)(HANDLE, ULONG, void *, ULONG, void *) = MK_S382(8, 0x00e7);
+                struct { LONG st; ULONG_PTR info; } fio = { 0, 0 };
+                CHECK(s_flushex((HANDLE)(INT_PTR)-1, 0, NULL, 0, &fio) == (NTSTATUS)0xC0000024);
+                NTSTATUS (WINAPI *s_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_S382(9, 0x019a);
+                ULONG dummy = 0; CHECK(s_setkey((HANDLE)(INT_PTR)-1, 1, &dummy, 4) == (NTSTATUS)0xC0000024);
+                #undef MK_S382
+                VirtualFree(sm, 0, MEM_RELEASE);
+            }
+        }
+#endif
+    }
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

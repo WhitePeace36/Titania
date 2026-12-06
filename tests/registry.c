@@ -2173,6 +2173,75 @@ int main(int argc, char **argv) {
     test_audit_fixes();
     test_access();
     test_nt_key_parity();
+    {
+        /* Topic 382: NtSetInformationKey / ZwSetInformationKey */
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        LONG (WINAPI *pNtSetInfoKey)(HANDLE, ULONG, const void *, ULONG) =
+            (void *)GetProcAddress(nt, "NtSetInformationKey");
+        LONG (WINAPI *pZwSetInfoKey)(HANDLE, ULONG, const void *, ULONG) =
+            (void *)GetProcAddress(nt, "ZwSetInformationKey");
+        CHECK(pNtSetInfoKey && pZwSetInfoKey, "NtSetInformationKey/ZwSetInformationKey exported");
+        if (pNtSetInfoKey && pZwSetInfoKey) {
+            RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaSetInfoKey");
+            HKEY kw = NULL, kr = NULL;
+            CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaSetInfoKey", 0, NULL, 0,
+                                  KEY_READ | KEY_WRITE, NULL, &kw, NULL) == 0 && kw, "create SetInfoKey");
+            CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaSetInfoKey", 0,
+                                KEY_READ, &kr) == 0 && kr, "open SetInfoKey KEY_READ");
+            /* KeyWriteTimeInformation (0, 8 bytes) */
+            LARGE_INTEGER wt;
+            wt.QuadPart = 0x01D8123456789AB0LL;
+            CHECK(pNtSetInfoKey(kw, 0, &wt, sizeof wt) == 0, "NtSetInformationKey write time");
+            FILETIME ft = { 0, 0 };
+            CHECK(RegQueryInfoKeyW(kw, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &ft) == 0, "query info after set write time");
+            ULONGLONG got_ft = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+            CHECK(got_ft == (ULONGLONG)wt.QuadPart, "LastWriteTime updated (%llx != %llx)",
+                  (unsigned long long)got_ft, (unsigned long long)wt.QuadPart);
+            /* ZwSetInformationKey updates write time too */
+            wt.QuadPart = 0x01D9000011223344LL;
+            CHECK(pZwSetInfoKey(kw, 0, &wt, sizeof wt) == 0, "ZwSetInformationKey write time");
+            CHECK(RegQueryInfoKeyW(kw, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &ft) == 0, "query info after Zw");
+            got_ft = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+            CHECK(got_ft == (ULONGLONG)wt.QuadPart, "Zw LastWriteTime updated");
+            /* KeyWow64FlagsInformation (1, 4 bytes) & KeySetHandleTagsInformation (5, 4 bytes) */
+            ULONG uf = 0x3, tags = 0x1;
+            CHECK(pNtSetInfoKey(kw, 1, &uf, sizeof uf) == 0, "NtSetInformationKey Wow64Flags");
+            CHECK(pZwSetInfoKey(kw, 5, &tags, sizeof tags) == 0, "ZwSetInformationKey HandleTags");
+            CHECK(pNtSetInfoKey(kr, 5, &tags, sizeof tags) == 0, "NtSetInformationKey HandleTags on KEY_READ");
+            /* Access rights enforcement: KEY_READ denied for classes 0 and 1 */
+            CHECK(pNtSetInfoKey(kr, 0, &wt, sizeof wt) == (LONG)0xC0000022, "SetInfoKey write time denied on KEY_READ");
+            CHECK(pNtSetInfoKey(kr, 1, &uf, sizeof uf) == (LONG)0xC0000022, "SetInfoKey Wow64Flags denied on KEY_READ");
+            /* Invalid class & wrong length */
+            CHECK(pNtSetInfoKey(kw, 99, &uf, sizeof uf) == (LONG)0xC0000003, "SetInfoKey invalid info class");
+            CHECK(pNtSetInfoKey(kw, 0, &wt, 4) == (LONG)0xC0000004, "SetInfoKey cls 0 bad len");
+            CHECK(pNtSetInfoKey(kw, 1, &wt, 8) == (LONG)0xC0000004, "SetInfoKey cls 1 bad len");
+            CHECK(pNtSetInfoKey(kw, 5, &tags, 2) == (LONG)0xC0000004, "SetInfoKey cls 5 bad len");
+            /* Bad & guard pointer probes */
+            void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+            void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+            CHECK(pNtSetInfoKey(kw, 0, NULL, 8) == (LONG)0xC0000005, "SetInfoKey NULL buf -> AV");
+            if (noacc) CHECK(pNtSetInfoKey(kw, 0, noacc, 8) == (LONG)0xC0000005, "SetInfoKey PAGE_NOACCESS -> AV");
+            if (guard) CHECK(pNtSetInfoKey(kw, 0, guard, 8) == (LONG)0x80000001, "SetInfoKey PAGE_GUARD -> GUARD_PAGE");
+            if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+            if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+            /* Handle validation & pseudo-handle OBJECT_TYPE_MISMATCH */
+            HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            CHECK(pNtSetInfoKey(NULL, 0, &wt, 8) == (LONG)0xC0000008, "SetInfoKey NULL handle");
+            CHECK(pNtSetInfoKey((HANDLE)(ULONG_PTR)0xDEAD0, 0, &wt, 8) == (LONG)0xC0000008, "SetInfoKey bad handle");
+            CHECK(pNtSetInfoKey((HANDLE)(INT_PTR)-1, 0, &wt, 8) == (LONG)0xC0000024, "SetInfoKey -1 mismatch");
+            CHECK(pNtSetInfoKey((HANDLE)(INT_PTR)-2, 0, &wt, 8) == (LONG)0xC0000024, "SetInfoKey -2 mismatch");
+            CHECK(pNtSetInfoKey((HANDLE)(INT_PTR)-4, 0, &wt, 8) == (LONG)0xC0000024, "SetInfoKey -4 mismatch");
+            CHECK(pNtSetInfoKey((HANDLE)(INT_PTR)-5, 0, &wt, 8) == (LONG)0xC0000024, "SetInfoKey -5 mismatch");
+            CHECK(pNtSetInfoKey((HANDLE)(INT_PTR)-6, 0, &wt, 8) == (LONG)0xC0000024, "SetInfoKey -6 mismatch");
+            if (ev) {
+                CHECK(pNtSetInfoKey(ev, 0, &wt, 8) == (LONG)0xC0000024, "SetInfoKey event handle mismatch");
+                CloseHandle(ev);
+            }
+            RegCloseKey(kr);
+            RegCloseKey(kw);
+            RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaSetInfoKey");
+        }
+    }
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
