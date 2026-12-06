@@ -3971,6 +3971,7 @@ static __attribute__((noinline)) int exit_trace(int damage)
         if (slot) memcpy(&probe, slot, sizeof probe);
 #endif
     }
+    if (gso && gso != probe) VirtualQuery(gso, &mbi, sizeof mbi);
     VirtualQuery(probe, &mbi, sizeof mbi);
     if (damage) {
         BYTE *hdr = (BYTE *)GetModuleHandleA(NULL);

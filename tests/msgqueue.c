@@ -103,6 +103,13 @@ static void test_GetQueueStatus(void)
     CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT) && msg.message == WM_KEYUP && msg.wParam == 'N');
     CHECKQ(QS_ALL, 0);
     CHECK(!GetInputState());
+    /* PeekMessageA empty-queue fast path, non-char message, and WM_CHAR retrieval */
+    CHECK(!PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE));
+    PostMessageW(g_hwnd, WM_USER + 9, 42, 99);
+    CHECK(PeekMessageA(&msg, g_hwnd, 0, 0, PM_REMOVE) && msg.message == WM_USER + 9 && msg.wParam == 42 && msg.lParam == 99);
+    PostMessageW(g_hwnd, WM_CHAR, 'Q', 0);
+    CHECK(PeekMessageA(&msg, g_hwnd, WM_CHAR, WM_CHAR, PM_REMOVE) && msg.message == WM_CHAR && msg.wParam == 'Q');
+    CHECK(!PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE));
     /* PostMessage of an input message is a posted message */
     PostMessageW(g_hwnd, WM_KEYDOWN, 'Q', 0);
     CHECKQ(QS_ALL, MAKELONG(QS_POSTMESSAGE, QS_POSTMESSAGE));

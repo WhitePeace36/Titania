@@ -73,6 +73,15 @@ static void test_register(void)
     CHECK(!RegisterRawInputDevices(d, 2, sizeof d[0] + 1) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!RegisterRawInputDevices(NULL, 1, sizeof d[0]) && GetLastError() == ERROR_NOACCESS);
+    {
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(noacc != NULL);
+        if (noacc) {
+            SetLastError(0xdeadbeef);
+            CHECK(!RegisterRawInputDevices((const RAWINPUTDEVICE *)noacc, 1, sizeof d[0]) && GetLastError() == ERROR_NOACCESS);
+            VirtualFree(noacc, 0, MEM_RELEASE);
+        }
+    }
     CHECK(RegisterRawInputDevices(NULL, 0, sizeof d[0]));       /* nothing to do */
     CHECK(RegisterRawInputDevices(d, 2, sizeof d[0]));
 

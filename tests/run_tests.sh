@@ -658,6 +658,7 @@ run "process: TITANIA_DEBUG names who ended the process, with stack, env lookups
   grep -q 'stack (return addresses into program modules, innermost first):.* process.exe+0x' exittrace.out || ok=0
   grep -q 'GetEnvironmentVariableA(TT_EXITTRACE_PROBE) from process.exe+0x[0-9a-f]*: not set' exittrace.out || ok=0
   grep -q 'VirtualQuery(\\(titania\\|relay\\)+0x[0-9a-f]*) from process.exe+0x[0-9a-f]*: an address of a builtin function' exittrace.out || ok=0
+  grep -q 'VirtualQuery(gdi32\.dll+0x[0-9a-f]*) from process.exe+0x[0-9a-f]*: an address of a builtin function' exittrace.out || ok=0
   grep -q 'relay, thread [0-9]* (oldest first):.*!Sleep .*kernel32.dll!GetVersion' exittrace.out || ok=0
   if grep -q 'EXITTRACE x64' exittrace.out; then grep -q 'kernel32.dll!CloseHandle kernel32.dll!GetEnvironmentVariableA' exittrace.out || ok=0; fi
   [ \$ok = 1 ] && echo 'EXITTRACE DIAG OK' || cat exittrace.out; rm -f exittrace.out"

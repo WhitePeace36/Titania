@@ -1659,7 +1659,14 @@ static void test_rtl_sync(void)
     CHECK(pBegin(&once, 0, &ctx) == 0x103);
     CHECK(pComplete(&once, 8, NULL) == (NTSTATUS_)0xC000000D);
     CHECK(pComplete(&once, 0, (void *)0x1230) == 0);
-    CHECK(pBegin(&once, 0, &ctx) == 0 && ctx == (void *)0x1230);
+    SetLastError(0x13572468);
+    CHECK(pBegin(&once, 0, &ctx) == 0 && ctx == (void *)0x1230 && GetLastError() == 0x13572468);
+    ctx = NULL;
+    CHECK(pBegin(&once, 1 /* CHECK_ONLY */, &ctx) == 0 && ctx == (void *)0x1230 && GetLastError() == 0x13572468);
+    ctx = NULL;
+    CHECK(pBegin(&once, 2 /* ASYNC */, &ctx) == 0 && ctx == (void *)0x1230 && GetLastError() == 0x13572468);
+    CHECK(pBegin(&once, 3 /* CHECK_ONLY | ASYNC */, &ctx) == (NTSTATUS_)0xC000000D && GetLastError() == 0x13572468);
+    CHECK(pBegin(NULL, 0, &ctx) == (NTSTATUS_)0xC000000D);
     CHECK(pComplete(&once, 0, NULL) != 0);                                              /* already done */
     pOnceInit(&once); ctx = NULL;
     CHECK(pExec(&once, once_fn, (void *)0x40, &ctx) == 0 && ctx == (void *)0x40);
@@ -1777,6 +1784,12 @@ static void test_rtl_sync(void)
         bogus.DebugInfo = (PRTL_CRITICAL_SECTION_DEBUG)(ULONG_PTR)0x12340;
         DeleteCriticalSection(&bogus);
         CHECK(bogus.DebugInfo == NULL);
+        /* RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO allocates DebugInfo; DeleteCriticalSection frees it cleanly */
+        CRITICAL_SECTION dbgcs;
+        CHECK(pInitCSEx(&dbgcs, 100, 0x10000000) == 0);
+        CHECK(dbgcs.DebugInfo != NULL && dbgcs.DebugInfo != (PRTL_CRITICAL_SECTION_DEBUG)(LONG_PTR)-1);
+        DeleteCriticalSection(&dbgcs);
+        CHECK(dbgcs.DebugInfo == NULL);
     }
 
     /* DeleteTimerQueueTimer async delete race: returning TRUE guarantees no callback runs later (audit Critical #8) */
