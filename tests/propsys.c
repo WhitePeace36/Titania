@@ -8,10 +8,33 @@
 #include <propsys.h>
 #include <propvarutil.h>
 #include <propkey.h>
+#include <oleacc.h>
+#include <windows.system.h>
 #include <strsafe.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+
+#ifndef STATE_SYSTEM_NORMAL
+#define STATE_SYSTEM_NORMAL 0
+#endif
+
+typedef enum {
+    DQTAT_COM_NONE_T = 0,
+    DQTAT_COM_ASTA_T = 1,
+    DQTAT_COM_STA_T  = 2
+} DQ_APT_T;
+
+typedef enum {
+    DQTYPE_THREAD_DEDICATED_T = 1,
+    DQTYPE_THREAD_CURRENT_T   = 2
+} DQ_TYPE_T;
+
+typedef struct {
+    DWORD dwSize;
+    int threadType;
+    int apartmentType;
+} DQ_OPTIONS_T;
 
 static HMODULE hpropsys;
 static ULONG (WINAPI *pPropVariantGetElementCount)(REFPROPVARIANT);
@@ -26,6 +49,26 @@ static int fail = 0;
 _Static_assert(sizeof(PROPVARIANT) == (sizeof(void *) == 8 ? 24 : 16), "PROPVARIANT size");
 _Static_assert(sizeof(VARIANT) == (sizeof(void *) == 8 ? 24 : 16), "VARIANT size");
 _Static_assert(sizeof(PROPERTYKEY) == 20, "PROPERTYKEY size");
+_Static_assert(sizeof(DQ_OPTIONS_T) == 12, "DispatcherQueueOptions size");
+
+static int check_pe_eat_has(HMODULE mod, const char *name)
+{
+    if (!mod) return 0;
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir->VirtualAddress || !dir->Size) return 0;
+    const IMAGE_EXPORT_DIRECTORY *exp = (const IMAGE_EXPORT_DIRECTORY *)(base + dir->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + exp->AddressOfNames);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
+        const char *s = (const char *)(base + names[i]);
+        if (!strcmp(s, name)) return 1;
+    }
+    return 0;
+}
 
 static const GUID k_guid1 = { 0x11223344, 0x5566, 0x7788, { 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01 } };
 static const GUID k_guid2 = { 0x11223344, 0x5566, 0x7788, { 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x02 } };
@@ -451,6 +494,794 @@ static void test_review_regressions(void)
     }
 }
 
+/* ---- Topic 408: remaining propsys exports & PropertySystem / PropertyDescription COM */
+
+static const GUID k_CLSID_PropertySystem = { 0xB8967F85, 0x58AE, 0x4F46, { 0x9F, 0xB2, 0x5D, 0x79, 0x04, 0x79, 0x8F, 0x4B } };
+static const GUID k_IID_IPropertyDescription2 = { 0x57D2EDED, 0x5062, 0x400E, { 0xB1, 0x07, 0x5D, 0xAE, 0x79, 0xFE, 0x57, 0xA6 } };
+
+static void test_propsys_topic408(void)
+{
+    static const char *const required_exports[] = {
+        "InitVariantFromBuffer", "InitVariantFromFileTime",
+        "PSCreatePropertyStoreFromObject", "PSCreatePropertyStoreFromPropertySetStorage",
+        "PSGetPropertySystem", "PSGetPropertyDescription",
+        "PSGetPropertyDescriptionByName", "PSGetPropertyDescriptionListFromString",
+        "PSRegisterPropertySchema", "PSUnregisterPropertySchema", "PSRefreshPropertySchema",
+        "PropVariantChangeType", "PropVariantToBSTR", "PropVariantToUInt32Vector",
+        "PropVariantToVariant", "VariantToGUID", "VariantToPropVariant",
+        "VariantToString", "VariantToStringWithDefault"
+    };
+    for (size_t i = 0; i < sizeof required_exports / sizeof required_exports[0]; i++) {
+        CHECK(check_pe_eat_has(hpropsys, required_exports[i]));
+        CHECK(GetProcAddress(hpropsys, required_exports[i]) != NULL);
+    }
+
+    HRESULT (WINAPI *pInitVarBuf)(const void *, UINT, VARIANT *) = (void *)GetProcAddress(hpropsys, "InitVariantFromBuffer");
+    HRESULT (WINAPI *pInitVarFT)(const FILETIME *, VARIANT *) = (void *)GetProcAddress(hpropsys, "InitVariantFromFileTime");
+    HRESULT (WINAPI *pPVToBSTR)(REFPROPVARIANT, BSTR *) = (void *)GetProcAddress(hpropsys, "PropVariantToBSTR");
+    HRESULT (WINAPI *pPVToU32Vec)(REFPROPVARIANT, ULONG *, ULONG, ULONG *) = (void *)GetProcAddress(hpropsys, "PropVariantToUInt32Vector");
+    HRESULT (WINAPI *pPVToVar)(const PROPVARIANT *, VARIANT *) = (void *)GetProcAddress(hpropsys, "PropVariantToVariant");
+    HRESULT (WINAPI *pVarToPV)(const VARIANT *, PROPVARIANT *) = (void *)GetProcAddress(hpropsys, "VariantToPropVariant");
+    HRESULT (WINAPI *pPVChangeType)(PROPVARIANT *, REFPROPVARIANT, PROPVAR_CHANGE_FLAGS, VARTYPE) = (void *)GetProcAddress(hpropsys, "PropVariantChangeType");
+    HRESULT (WINAPI *pVarToGUID)(REFVARIANT, GUID *) = (void *)GetProcAddress(hpropsys, "VariantToGUID");
+    HRESULT (WINAPI *pVarToStr)(REFVARIANT, PWSTR, UINT) = (void *)GetProcAddress(hpropsys, "VariantToString");
+    PCWSTR (WINAPI *pVarToStrDef)(REFVARIANT, PCWSTR) = (void *)GetProcAddress(hpropsys, "VariantToStringWithDefault");
+    HRESULT (WINAPI *pCreateFromObj)(IUnknown *, DWORD, REFIID, void **) = (void *)GetProcAddress(hpropsys, "PSCreatePropertyStoreFromObject");
+    HRESULT (WINAPI *pCreateFromPss)(IPropertySetStorage *, DWORD, REFIID, void **) = (void *)GetProcAddress(hpropsys, "PSCreatePropertyStoreFromPropertySetStorage");
+    HRESULT (WINAPI *pGetPropSys)(REFIID, void **) = (void *)GetProcAddress(hpropsys, "PSGetPropertySystem");
+    HRESULT (WINAPI *pGetPropDesc)(REFPROPERTYKEY, REFIID, void **) = (void *)GetProcAddress(hpropsys, "PSGetPropertyDescription");
+    HRESULT (WINAPI *pGetPropDescByName)(LPCWSTR, REFIID, void **) = (void *)GetProcAddress(hpropsys, "PSGetPropertyDescriptionByName");
+    HRESULT (WINAPI *pGetPropDescList)(LPCWSTR, REFIID, void **) = (void *)GetProcAddress(hpropsys, "PSGetPropertyDescriptionListFromString");
+    HRESULT (WINAPI *pRegSchema)(LPCWSTR) = (void *)GetProcAddress(hpropsys, "PSRegisterPropertySchema");
+    HRESULT (WINAPI *pUnregSchema)(LPCWSTR) = (void *)GetProcAddress(hpropsys, "PSUnregisterPropertySchema");
+    HRESULT (WINAPI *pRefreshSchema)(void) = (void *)GetProcAddress(hpropsys, "PSRefreshPropertySchema");
+
+    /* InitVariantFromBuffer + VariantToGUID */
+    VARIANT v;
+    VariantInit(&v);
+    CHECK(pInitVarBuf(&k_guid1, sizeof k_guid1, NULL) == E_POINTER);
+    CHECK(pInitVarBuf(NULL, 4, &v) == E_INVALIDARG && v.vt == VT_EMPTY);
+    CHECK(pInitVarBuf(NULL, 0, &v) == S_OK && v.vt == (VT_ARRAY | VT_UI1));
+    CHECK(VariantClear(&v) == S_OK);
+    CHECK(pInitVarBuf(&k_guid1, sizeof k_guid1, &v) == S_OK && v.vt == (VT_ARRAY | VT_UI1));
+    GUID g = { 0 };
+    CHECK(pVarToGUID(&v, &g) == S_OK && IsEqualGUID(&g, &k_guid1));
+    CHECK(VariantClear(&v) == S_OK);
+
+    /* InitVariantFromFileTime */
+    SYSTEMTIME st = { 2025, 3, 0, 15, 14, 30, 0, 0 };
+    FILETIME ft = { 0 };
+    CHECK(SystemTimeToFileTime(&st, &ft));
+    CHECK(pInitVarFT(&ft, NULL) == E_POINTER);
+    CHECK(pInitVarFT(NULL, &v) == E_INVALIDARG && v.vt == VT_EMPTY);
+    CHECK(pInitVarFT(&ft, &v) == S_OK && v.vt == VT_DATE);
+    SYSTEMTIME st2 = { 0 };
+    CHECK(VariantTimeToSystemTime(v.dblVal, &st2) && st2.wYear == 2025 && st2.wMonth == 3 && st2.wDay == 15 && st2.wHour == 14 && st2.wMinute == 30);
+    CHECK(VariantClear(&v) == S_OK);
+
+    /* PropVariantToBSTR */
+    PROPVARIANT pv = { 0 };
+    BSTR b = NULL;
+    CHECK(pPVToBSTR(&pv, NULL) == E_POINTER);
+    CHECK(pPVToBSTR(&pv, &b) == S_OK && b && b[0] == 0);
+    SysFreeString(b); b = NULL;
+    const WCHAR *tags[2] = { L"foo", L"bar" };
+    CHECK(InitPropVariantFromStringVector(tags, 2, &pv) == S_OK);
+    CHECK(pPVToBSTR(&pv, &b) == S_OK && b && !wcscmp(b, L"foo; bar"));
+    SysFreeString(b); b = NULL;
+    PropVariantClear(&pv);
+
+    /* PropVariantToUInt32Vector */
+    ULONG src_u32[3] = { 10, 20, 30 };
+    PROPVARIANT pvu = { 0 };
+    pvu.vt = VT_VECTOR | VT_UI4;
+    pvu.caul.cElems = 3;
+    pvu.caul.pElems = src_u32;
+    ULONG out_u32[4] = { 0 };
+    ULONG got = 99;
+    CHECK(pPVToU32Vec(&pvu, out_u32, 4, NULL) == E_POINTER);
+    CHECK(pPVToU32Vec(&pvu, out_u32, 2, &got) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && got == 0);
+    CHECK(pPVToU32Vec(&pvu, out_u32, 4, &got) == S_OK && got == 3 && out_u32[0] == 10 && out_u32[1] == 20 && out_u32[2] == 30);
+    PROPVARIANT empty_pv = { 0 };
+    CHECK(pPVToU32Vec(&empty_pv, out_u32, 4, &got) == E_INVALIDARG && got == 0);
+
+    /* PropVariantToVariant + VariantToPropVariant round-trips */
+    CHECK(pPVToVar(&pvu, &v) == S_OK && v.vt == (VT_ARRAY | VT_UI4));
+    PROPVARIANT pv_back = { 0 };
+    CHECK(pVarToPV(&v, &pv_back) == S_OK && pv_back.vt == (VT_VECTOR | VT_UI4) && pv_back.caul.cElems == 3 && pv_back.caul.pElems[2] == 30);
+    PropVariantClear(&pv_back);
+    /* Also test PropVariantToUInt32Vector on VT_ARRAY|VT_UI4 */
+    PROPVARIANT pv_arr = { 0 };
+    pv_arr.vt = VT_ARRAY | VT_UI4;
+    pv_arr.parray = v.parray;
+    memset(out_u32, 0, sizeof out_u32);
+    CHECK(pPVToU32Vec(&pv_arr, out_u32, 4, &got) == S_OK && got == 3 && out_u32[1] == 20);
+    VariantClear(&v);
+
+    /* VariantToString & VariantToStringWithDefault & VariantToGUID */
+    CHECK(InitVariantFromGUIDAsString(&k_guid2, &v) == S_OK);
+    memset(&g, 0, sizeof g);
+    CHECK(pVarToGUID(&v, &g) == S_OK && IsEqualGUID(&g, &k_guid2));
+    CHECK(!wcscmp(pVarToStrDef(&v, L"fallback"), L"{11223344-5566-7788-99AA-BBCCDDEEFF02}"));
+    WCHAR sbuf[64];
+    CHECK(pVarToStr(&v, sbuf, 64) == S_OK && !wcscmp(sbuf, L"{11223344-5566-7788-99AA-BBCCDDEEFF02}"));
+    CHECK(pVarToStr(&v, sbuf, 5) == STRSAFE_E_INSUFFICIENT_BUFFER && !wcscmp(sbuf, L"{112"));
+    VariantClear(&v);
+    v.vt = VT_I4; v.lVal = -77;
+    CHECK(!wcscmp(pVarToStrDef(&v, L"fallback"), L"fallback"));
+    CHECK(pVarToStr(&v, sbuf, 64) == S_OK && !wcscmp(sbuf, L"-77"));
+
+    /* PropVariantChangeType */
+    PROPVARIANT src_i4 = { 0 }, dst_pv = { 0 };
+    src_i4.vt = VT_I4; src_i4.lVal = 42;
+    CHECK(pPVChangeType(&dst_pv, &src_i4, 0, VT_LPWSTR) == S_OK && dst_pv.vt == VT_LPWSTR && !wcscmp(dst_pv.pwszVal, L"42"));
+    PropVariantClear(&dst_pv);
+    CHECK(pPVChangeType(&dst_pv, &src_i4, 0, VT_UI8) == S_OK && dst_pv.vt == VT_UI8 && dst_pv.uhVal.QuadPart == 42);
+    PropVariantClear(&dst_pv);
+    src_i4.lVal = 70000;
+    CHECK(pPVChangeType(&dst_pv, &src_i4, 0, VT_UI2) == HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+
+    /* PSCreatePropertyStoreFromObject (memory store + real IPropertySetStorage) */
+    IPropertyStore *mem = NULL, *from_obj = NULL;
+    CHECK(PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&mem) == S_OK && mem);
+    CHECK(pCreateFromObj((IUnknown *)mem, STGM_READWRITE, &IID_IPropertyStore, NULL) == E_POINTER);
+    CHECK(pCreateFromObj(NULL, STGM_READWRITE, &IID_IPropertyStore, (void **)&from_obj) == E_INVALIDARG);
+    CHECK(pCreateFromObj((IUnknown *)mem, STGM_READWRITE, &IID_IPropertyStore, (void **)&from_obj) == S_OK && from_obj == mem);
+    IPropertyStore_Release(from_obj);
+    IPropertyStore_Release(mem);
+
+    /* Wrap real IPropertySetStorage on an in-memory compound file */
+    ILockBytes *lb = NULL;
+    IStorage *stg = NULL;
+    if (CreateILockBytesOnHGlobal(NULL, TRUE, &lb) == S_OK && lb) {
+        if (StgCreateDocfileOnILockBytes(lb, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stg) == S_OK && stg) {
+            IPropertyStore *pss_store = NULL;
+            CHECK(pCreateFromObj((IUnknown *)stg, STGM_READWRITE, &IID_IPropertyStore, (void **)&pss_store) == S_OK && pss_store);
+            if (pss_store) {
+                PROPVARIANT tv = { 0 }, outv = { 0 };
+                tv.vt = VT_LPWSTR; tv.pwszVal = L"CompoundTitle";
+                CHECK(IPropertyStore_SetValue(pss_store, &PKEY_Title, &tv) == S_OK);
+                CHECK(IPropertyStore_GetValue(pss_store, &PKEY_Title, &outv) == S_OK && outv.vt == VT_LPWSTR && !wcscmp(outv.pwszVal, L"CompoundTitle"));
+                PropVariantClear(&outv);
+                DWORD cnt = 0;
+                CHECK(IPropertyStore_GetCount(pss_store, &cnt) == S_OK && cnt == 1);
+                IPropertyStore_Release(pss_store);
+            }
+            IPropertySetStorage *pss = NULL;
+            if (IStorage_QueryInterface(stg, &IID_IPropertySetStorage, (void **)&pss) == S_OK && pss) {
+                IPropertyStore *ro_store = NULL;
+                CHECK(pCreateFromPss(pss, STGM_READ, &IID_IPropertyStore, (void **)&ro_store) == S_OK && ro_store);
+                if (ro_store) {
+                    PROPVARIANT tv = { 0 };
+                    tv.vt = VT_LPWSTR; tv.pwszVal = L"Denied";
+                    CHECK(IPropertyStore_SetValue(ro_store, &PKEY_Title, &tv) == STG_E_ACCESSDENIED);
+                    IPropertyStore_Release(ro_store);
+                }
+                IPropertySetStorage_Release(pss);
+            }
+            IStorage_Release(stg);
+        }
+        ILockBytes_Release(lb);
+    }
+
+    /* PSGetPropertySystem / PSGetPropertyDescription / ByName / ListFromString / Schema */
+    IPropertySystem *sys = NULL;
+    CHECK(pGetPropSys(&IID_IPropertySystem, NULL) == E_POINTER);
+    CHECK(pGetPropSys(&IID_IPropertySystem, (void **)&sys) == S_OK && sys);
+    if (sys) {
+        IPropertyDescription *pd = NULL;
+        CHECK(IPropertySystem_GetPropertyDescription(sys, &PKEY_Title, &IID_IPropertyDescription, (void **)&pd) == S_OK && pd);
+        if (pd) {
+            PROPERTYKEY k = { 0 };
+            LPWSTR cname = NULL, dname = NULL, fmt = NULL;
+            VARTYPE vt = VT_EMPTY;
+            CHECK(IPropertyDescription_GetPropertyKey(pd, &k) == S_OK && IsEqualPropertyKey(k, PKEY_Title));
+            CHECK(IPropertyDescription_GetCanonicalName(pd, &cname) == S_OK && cname && !wcscmp(cname, L"System.Title"));
+            CHECK(IPropertyDescription_GetDisplayName(pd, &dname) == S_OK && dname && !wcscmp(dname, L"Title"));
+            CHECK(IPropertyDescription_GetPropertyType(pd, &vt) == S_OK && vt == VT_LPWSTR);
+            CoTaskMemFree(cname); CoTaskMemFree(dname);
+            PROPVARIANT cv = { 0 };
+            cv.vt = VT_I4; cv.lVal = 99;
+            CHECK(IPropertyDescription_IsValueCanonical(pd, &cv) == S_FALSE);
+            CHECK(IPropertyDescription_CoerceToCanonicalValue(pd, &cv) == S_OK && cv.vt == VT_LPWSTR && !wcscmp(cv.pwszVal, L"99"));
+            CHECK(IPropertyDescription_IsValueCanonical(pd, &cv) == S_OK);
+            CHECK(IPropertyDescription_FormatForDisplay(pd, &cv, PDFF_DEFAULT, &fmt) == S_OK && fmt && !wcscmp(fmt, L"99"));
+            CoTaskMemFree(fmt);
+            PropVariantClear(&cv);
+            IUnknown *pd2 = NULL;
+            CHECK(IPropertyDescription_QueryInterface(pd, &k_IID_IPropertyDescription2, (void **)&pd2) == S_OK && pd2);
+            if (pd2) IUnknown_Release(pd2);
+            IPropertyDescription_Release(pd);
+        }
+        IPropertyDescription *pd_by_name = NULL;
+        CHECK(pGetPropDescByName(L"system.size", &IID_IPropertyDescription, (void **)&pd_by_name) == S_OK && pd_by_name);
+        if (pd_by_name) {
+            VARTYPE vt = VT_EMPTY;
+            CHECK(IPropertyDescription_GetPropertyType(pd_by_name, &vt) == S_OK && vt == VT_UI8);
+            IPropertyDescription_Release(pd_by_name);
+        }
+        CHECK(pGetPropDesc(&PKEY_AppUserModel_ID, &IID_IPropertyDescription, (void **)&pd) == S_OK && pd);
+        if (pd) IPropertyDescription_Release(pd);
+        CHECK(pGetPropDescByName(L"System.NoSuchProp", &IID_IPropertyDescription, (void **)&pd) == TYPE_E_ELEMENTNOTFOUND);
+
+        IPropertyDescriptionList *pdl = NULL;
+        CHECK(pGetPropDescList(L"prop:System.Title;*System.Author;-System.Size", &IID_IPropertyDescriptionList, (void **)&pdl) == S_OK && pdl);
+        if (pdl) {
+            UINT cnt = 0;
+            CHECK(IPropertyDescriptionList_GetCount(pdl, &cnt) == S_OK && cnt == 3);
+            IPropertyDescription *e0 = NULL, *e2 = NULL;
+            CHECK(IPropertyDescriptionList_GetAt(pdl, 0, &IID_IPropertyDescription, (void **)&e0) == S_OK && e0);
+            CHECK(IPropertyDescriptionList_GetAt(pdl, 2, &IID_IPropertyDescription, (void **)&e2) == S_OK && e2);
+            CHECK(IPropertyDescriptionList_GetAt(pdl, 3, &IID_IPropertyDescription, (void **)&e0) == E_INVALIDARG);
+            if (e0) {
+                PROPERTYKEY k = { 0 };
+                CHECK(IPropertyDescription_GetPropertyKey(e0, &k) == S_OK && IsEqualPropertyKey(k, PKEY_Title));
+                IPropertyDescription_Release(e0);
+            }
+            if (e2) {
+                PROPERTYKEY k = { 0 };
+                CHECK(IPropertyDescription_GetPropertyKey(e2, &k) == S_OK && IsEqualPropertyKey(k, PKEY_Size));
+                IPropertyDescription_Release(e2);
+            }
+            IPropertyDescriptionList_Release(pdl);
+        }
+        CHECK(pGetPropDescList(L"prop:System.DoesNotExist", &IID_IPropertyDescriptionList, (void **)&pdl) == TYPE_E_ELEMENTNOTFOUND);
+        CHECK(pGetPropDescList(L"prop:", &IID_IPropertyDescriptionList, (void **)&pdl) == S_OK && pdl);
+        if (pdl) {
+            UINT cnt = 99;
+            CHECK(IPropertyDescriptionList_GetCount(pdl, &cnt) == S_OK && cnt == 0);
+            IPropertyDescriptionList_Release(pdl);
+        }
+
+        /* EnumeratePropertyDescriptions */
+        IPropertyDescriptionList *all = NULL;
+        CHECK(IPropertySystem_EnumeratePropertyDescriptions(sys, PDEF_ALL, &IID_IPropertyDescriptionList, (void **)&all) == S_OK && all);
+        if (all) {
+            UINT cnt = 0;
+            CHECK(IPropertyDescriptionList_GetCount(all, &cnt) == S_OK && cnt >= 30);
+            IPropertyDescriptionList_Release(all);
+        }
+
+        IPropertySystem_Release(sys);
+    }
+
+    /* CoCreateInstance(CLSID_PropertySystem) */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    {
+        IPropertySystem *sys2 = NULL;
+        CHECK(CoCreateInstance(&k_CLSID_PropertySystem, NULL, CLSCTX_INPROC_SERVER, &IID_IPropertySystem, (void **)&sys2) == S_OK && sys2);
+        if (sys2) IPropertySystem_Release(sys2);
+    }
+    CoUninitialize();
+
+    /* Schema registration APIs */
+    CHECK(pRegSchema(NULL) == E_INVALIDARG);
+    CHECK(pRegSchema(L"") == E_INVALIDARG);
+    CHECK(pRegSchema(L"C:\\test.propdesc") == S_OK);
+    CHECK(pUnregSchema(NULL) == E_INVALIDARG);
+    CHECK(pUnregSchema(L"C:\\test.propdesc") == S_OK);
+    CHECK(pRefreshSchema() == S_OK);
+}
+
+/* ---- Topic 408: oleacc.dll tests */
+
+typedef struct {
+    const IAccessibleVtbl *lpVtbl;
+    LONG refs;
+    int hit_called;
+} MockAccessible;
+
+static HRESULT WINAPI ma_qi(IAccessible *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch) || IsEqualIID(riid, &IID_IAccessible)) {
+        *out = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ma_addref(IAccessible *self) { return (ULONG)InterlockedIncrement(&((MockAccessible *)self)->refs); }
+static ULONG WINAPI ma_release(IAccessible *self) { return (ULONG)InterlockedDecrement(&((MockAccessible *)self)->refs); }
+static HRESULT WINAPI ma_gtic(IAccessible *s, UINT *c) { (void)s; *c = 0; return S_OK; }
+static HRESULT WINAPI ma_gti(IAccessible *s, UINT i, LCID l, ITypeInfo **t) { (void)s; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI ma_gion(IAccessible *s, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)s; (void)r; (void)n; (void)c; (void)l; (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI ma_inv(IAccessible *s, DISPID d, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *v, EXCEPINFO *e, UINT *a) { (void)s; (void)d; (void)r; (void)l; (void)f; (void)p; (void)v; (void)e; (void)a; return E_NOTIMPL; }
+static HRESULT WINAPI ma_parent(IAccessible *s, IDispatch **p) { (void)s; *p = NULL; return S_FALSE; }
+static HRESULT WINAPI ma_ccnt(IAccessible *s, LONG *c) { (void)s; *c = 1; return S_OK; }
+static HRESULT WINAPI ma_child(IAccessible *s, VARIANT id, IDispatch **c)
+{
+    (void)s;
+    *c = NULL;
+    if (id.vt == VT_I4 && id.lVal == 1) return S_FALSE; /* simple element child */
+    return E_INVALIDARG;
+}
+static HRESULT WINAPI ma_name(IAccessible *s, VARIANT id, BSTR *n) { (void)s; (void)id; *n = SysAllocString(L"MockAcc"); return S_OK; }
+static HRESULT WINAPI ma_val(IAccessible *s, VARIANT id, BSTR *v) { (void)s; (void)id; *v = NULL; return S_FALSE; }
+static HRESULT WINAPI ma_desc(IAccessible *s, VARIANT id, BSTR *v) { (void)s; (void)id; *v = NULL; return S_FALSE; }
+static HRESULT WINAPI ma_role(IAccessible *s, VARIANT id, VARIANT *v) { (void)s; (void)id; v->vt = VT_I4; v->lVal = ROLE_SYSTEM_PUSHBUTTON; return S_OK; }
+static HRESULT WINAPI ma_state(IAccessible *s, VARIANT id, VARIANT *v) { (void)s; (void)id; v->vt = VT_I4; v->lVal = STATE_SYSTEM_FOCUSABLE; return S_OK; }
+static HRESULT WINAPI ma_help(IAccessible *s, VARIANT id, BSTR *v) { (void)s; (void)id; *v = NULL; return S_FALSE; }
+static HRESULT WINAPI ma_htopic(IAccessible *s, BSTR *f, VARIANT id, LONG *t) { (void)s; (void)id; if (f) *f = NULL; if (t) *t = 0; return S_FALSE; }
+static HRESULT WINAPI ma_kbd(IAccessible *s, VARIANT id, BSTR *v) { (void)s; (void)id; *v = NULL; return S_FALSE; }
+static HRESULT WINAPI ma_focus(IAccessible *s, VARIANT *v) { (void)s; v->vt = VT_EMPTY; return S_FALSE; }
+static HRESULT WINAPI ma_sel(IAccessible *s, VARIANT *v) { (void)s; v->vt = VT_EMPTY; return S_FALSE; }
+static HRESULT WINAPI ma_defact(IAccessible *s, VARIANT id, BSTR *v) { (void)s; (void)id; *v = NULL; return S_FALSE; }
+static HRESULT WINAPI ma_select(IAccessible *s, LONG f, VARIANT id) { (void)s; (void)f; (void)id; return E_NOTIMPL; }
+static HRESULT WINAPI ma_loc(IAccessible *s, LONG *x, LONG *y, LONG *w, LONG *h, VARIANT id) { (void)s; (void)id; *x = 10; *y = 20; *w = 100; *h = 50; return S_OK; }
+static HRESULT WINAPI ma_nav(IAccessible *s, LONG d, VARIANT st, VARIANT *en) { (void)s; (void)d; (void)st; en->vt = VT_EMPTY; return S_FALSE; }
+static HRESULT WINAPI ma_hit(IAccessible *s, LONG x, LONG y, VARIANT *v)
+{
+    (void)x; (void)y;
+    ((MockAccessible *)s)->hit_called++;
+    v->vt = VT_I4;
+    v->lVal = CHILDID_SELF;
+    return S_OK;
+}
+static HRESULT WINAPI ma_doact(IAccessible *s, VARIANT id) { (void)s; (void)id; return E_NOTIMPL; }
+static HRESULT WINAPI ma_putname(IAccessible *s, VARIANT id, BSTR n) { (void)s; (void)id; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI ma_putval(IAccessible *s, VARIANT id, BSTR n) { (void)s; (void)id; (void)n; return E_NOTIMPL; }
+
+static const IAccessibleVtbl k_mock_acc_vtbl = {
+    ma_qi, ma_addref, ma_release,
+    ma_gtic, ma_gti, ma_gion, ma_inv,
+    ma_parent, ma_ccnt, ma_child, ma_name, ma_val, ma_desc, ma_role, ma_state,
+    ma_help, ma_htopic, ma_kbd, ma_focus, ma_sel, ma_defact, ma_select,
+    ma_loc, ma_nav, ma_hit, ma_doact, ma_putname, ma_putval
+};
+
+static MockAccessible g_wm_acc = { &k_mock_acc_vtbl, 1, 0 };
+static LRESULT (WINAPI *g_pLresultFromObject)(REFIID, WPARAM, LPUNKNOWN);
+
+static LRESULT CALLBACK acc_test_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_GETOBJECT && (DWORD)lp == (DWORD)OBJID_CLIENT && g_pLresultFromObject) {
+        return g_pLresultFromObject(&IID_IAccessible, wp, (IUnknown *)&g_wm_acc);
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void test_oleacc(void)
+{
+    HMODULE mod = LoadLibraryA("oleacc.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+
+    static const char *const required_exports[] = {
+        "GetOleaccVersionInfo", "GetRoleTextA", "GetRoleTextW",
+        "GetStateTextA", "GetStateTextW", "LresultFromObject", "ObjectFromLresult",
+        "AccessibleObjectFromWindow", "AccessibleObjectFromEvent", "AccessibleObjectFromPoint",
+        "CreateStdAccessibleObject", "AccessibleChildren", "WindowFromAccessibleObject",
+        "GetProcessHandleFromHwnd"
+    };
+    for (size_t i = 0; i < sizeof required_exports / sizeof required_exports[0]; i++) {
+        CHECK(check_pe_eat_has(mod, required_exports[i]));
+        CHECK(GetProcAddress(mod, required_exports[i]) != NULL);
+    }
+
+    void (WINAPI *pGetVer)(DWORD *, DWORD *) = (void *)GetProcAddress(mod, "GetOleaccVersionInfo");
+    UINT (WINAPI *pRoleA)(DWORD, LPSTR, UINT) = (void *)GetProcAddress(mod, "GetRoleTextA");
+    UINT (WINAPI *pRoleW)(DWORD, LPWSTR, UINT) = (void *)GetProcAddress(mod, "GetRoleTextW");
+    UINT (WINAPI *pStateA)(DWORD, LPSTR, UINT) = (void *)GetProcAddress(mod, "GetStateTextA");
+    UINT (WINAPI *pStateW)(DWORD, LPWSTR, UINT) = (void *)GetProcAddress(mod, "GetStateTextW");
+    LRESULT (WINAPI *pLresFromObj)(REFIID, WPARAM, LPUNKNOWN) = (void *)GetProcAddress(mod, "LresultFromObject");
+    HRESULT (WINAPI *pObjFromLres)(LRESULT, REFIID, WPARAM, void **) = (void *)GetProcAddress(mod, "ObjectFromLresult");
+    HRESULT (WINAPI *pAccFromWnd)(HWND, DWORD, REFIID, void **) = (void *)GetProcAddress(mod, "AccessibleObjectFromWindow");
+    HRESULT (WINAPI *pAccFromEvent)(HWND, DWORD, DWORD, IAccessible **, VARIANT *) = (void *)GetProcAddress(mod, "AccessibleObjectFromEvent");
+    HRESULT (WINAPI *pAccFromPoint)(POINT, IAccessible **, VARIANT *) = (void *)GetProcAddress(mod, "AccessibleObjectFromPoint");
+    HRESULT (WINAPI *pWndFromAcc)(IAccessible *, HWND *) = (void *)GetProcAddress(mod, "WindowFromAccessibleObject");
+    HANDLE (WINAPI *pProcFromHwnd)(HWND) = (void *)GetProcAddress(mod, "GetProcessHandleFromHwnd");
+    g_pLresultFromObject = pLresFromObj;
+
+    /* GetOleaccVersionInfo */
+    DWORD ver = 0, build = 99;
+    pGetVer(&ver, &build);
+    CHECK(ver == 0x00070002u && build == 0);
+    pGetVer(NULL, &build);
+    pGetVer(&ver, NULL);
+    pGetVer(NULL, NULL);
+
+    /* GetRoleTextA / W */
+    CHECK(pRoleA(ROLE_SYSTEM_PUSHBUTTON, NULL, 0) == 11);
+    CHECK(pRoleW(ROLE_SYSTEM_PUSHBUTTON, NULL, 0) == 11);
+    char ra[32] = "XXXX";
+    WCHAR rw[32] = L"XXXX";
+    CHECK(pRoleA(ROLE_SYSTEM_PUSHBUTTON, ra, sizeof ra) == 11 && !strcmp(ra, "push button"));
+    CHECK(pRoleW(ROLE_SYSTEM_PUSHBUTTON, rw, 32) == 11 && !wcscmp(rw, L"push button"));
+    CHECK(pRoleA(ROLE_SYSTEM_PUSHBUTTON, ra, 5) == 4 && !strcmp(ra, "push"));
+    CHECK(pRoleW(ROLE_SYSTEM_PUSHBUTTON, rw, 5) == 4 && !wcscmp(rw, L"push"));
+    CHECK(pRoleA(ROLE_SYSTEM_PUSHBUTTON, ra, 0) == 0);
+    CHECK(pRoleA(0, ra, sizeof ra) == 0 && ra[0] == 0);
+    CHECK(pRoleW(65, rw, 32) == 0 && rw[0] == 0);
+
+    /* GetStateTextA / W */
+    CHECK(pStateA(STATE_SYSTEM_NORMAL, NULL, 0) == 6);
+    CHECK(pStateA(STATE_SYSTEM_NORMAL, ra, sizeof ra) == 6 && !strcmp(ra, "normal"));
+    CHECK(pStateW(STATE_SYSTEM_FOCUSED, rw, 32) == 7 && !wcscmp(rw, L"focused"));
+    CHECK(pStateA(STATE_SYSTEM_HASPOPUP, ra, sizeof ra) == 9 && !strcmp(ra, "has popup"));
+    CHECK(pStateA(STATE_SYSTEM_HASPOPUP, ra, 4) == 3 && !strcmp(ra, "has"));
+    CHECK(pStateA(STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_SELECTED, ra, sizeof ra) == 0 && ra[0] == 0);
+    CHECK(pStateW(0x80000000u, rw, 32) == 0 && rw[0] == 0);
+
+    /* LresultFromObject <-> ObjectFromLresult round-trip & refcounting */
+    MockAccessible mock = { &k_mock_acc_vtbl, 1, 0 };
+    CHECK(pLresFromObj(NULL, 0, (IUnknown *)&mock) == (LRESULT)E_INVALIDARG);
+    CHECK(pLresFromObj(&IID_IAccessible, 0, NULL) == (LRESULT)E_INVALIDARG);
+    CHECK(pLresFromObj(&IID_IStream, 0, (IUnknown *)&mock) == (LRESULT)E_NOINTERFACE && mock.refs == 1);
+    LRESULT tok = pLresFromObj(&IID_IAccessible, 0, (IUnknown *)&mock);
+    CHECK(tok > 0 && mock.refs == 2);
+    IAccessible *unm = NULL;
+    CHECK(pObjFromLres(tok, &IID_IAccessible, 0, (void **)&unm) == S_OK && unm == (IAccessible *)&mock && mock.refs == 2);
+    /* Token consumed: second lookup must fail */
+    IAccessible *unm2 = (IAccessible *)1;
+    CHECK(pObjFromLres(tok, &IID_IAccessible, 0, (void **)&unm2) == E_FAIL && unm2 == NULL);
+    CHECK(pObjFromLres(0, &IID_IAccessible, 0, (void **)&unm2) == E_FAIL);
+    IAccessible_Release(unm);
+    CHECK(mock.refs == 1);
+
+    /* AccessibleObjectFromWindow / Event / Point / WindowFromAccessibleObject */
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"AccStdTestCls";
+    RegisterClassW(&wc);
+    HWND hstd = CreateWindowExW(0, L"AccStdTestCls", L"AccTestTitle", WS_OVERLAPPEDWINDOW, 10, 10, 200, 120, NULL, NULL, NULL, NULL);
+    CHECK(hstd != NULL);
+    if (hstd) {
+        IAccessible *acc = NULL;
+        CHECK(pAccFromWnd(hstd, OBJID_CLIENT, &IID_IAccessible, (void **)&acc) == S_OK && acc);
+        if (acc) {
+            VARIANT self = { 0 }, role = { 0 };
+            self.vt = VT_I4; self.lVal = CHILDID_SELF;
+            BSTR name = NULL;
+            CHECK(IAccessible_get_accName(acc, self, &name) == S_OK && name && !wcscmp(name, L"AccTestTitle"));
+            SysFreeString(name);
+            CHECK(IAccessible_get_accRole(acc, self, &role) == S_OK && role.vt == VT_I4 && role.lVal == ROLE_SYSTEM_CLIENT);
+            HWND wout = NULL;
+            CHECK(pWndFromAcc(acc, &wout) == S_OK && wout == hstd);
+            IAccessible_Release(acc);
+        }
+        IAccessible *ev_acc = NULL;
+        VARIANT ev_child;
+        VariantInit(&ev_child);
+        CHECK(pAccFromEvent(hstd, OBJID_WINDOW, CHILDID_SELF, &ev_acc, &ev_child) == S_OK && ev_acc && ev_child.vt == VT_I4 && ev_child.lVal == CHILDID_SELF);
+        if (ev_acc) IAccessible_Release(ev_acc);
+
+        HANDLE hp = pProcFromHwnd(hstd);
+        CHECK(hp != NULL && GetProcessId(hp) == GetCurrentProcessId());
+        if (hp) CloseHandle(hp);
+        DestroyWindow(hstd);
+    }
+
+    /* Custom WM_GETOBJECT roundtrip through AccessibleObjectFromWindow & AccessibleObjectFromEvent */
+    WNDCLASSW wc2 = { 0 };
+    wc2.lpfnWndProc = acc_test_wndproc;
+    wc2.lpszClassName = L"AccCustomTestCls";
+    RegisterClassW(&wc2);
+    HWND hcust = CreateWindowExW(0, L"AccCustomTestCls", L"Custom", WS_OVERLAPPEDWINDOW, 20, 20, 200, 120, NULL, NULL, NULL, NULL);
+    CHECK(hcust != NULL);
+    if (hcust) {
+        g_wm_acc.refs = 1;
+        IAccessible *acc = NULL;
+        CHECK(pAccFromWnd(hcust, OBJID_CLIENT, &IID_IAccessible, (void **)&acc) == S_OK && acc == (IAccessible *)&g_wm_acc && g_wm_acc.refs == 2);
+        if (acc) IAccessible_Release(acc);
+        CHECK(g_wm_acc.refs == 1);
+
+        IAccessible *ev_acc = NULL;
+        VARIANT ev_v;
+        VariantInit(&ev_v);
+        CHECK(pAccFromEvent(hcust, OBJID_CLIENT, 1, &ev_acc, &ev_v) == S_OK && ev_acc == (IAccessible *)&g_wm_acc && ev_v.vt == VT_I4 && ev_v.lVal == 1);
+        if (ev_acc) IAccessible_Release(ev_acc);
+        CHECK(g_wm_acc.refs == 1);
+
+        /* AccessibleObjectFromPoint arg validation */
+        POINT pt = { 50, 50 };
+        CHECK(pAccFromPoint(pt, NULL, &ev_v) == E_INVALIDARG);
+        CHECK(pAccFromPoint(pt, &ev_acc, NULL) == E_INVALIDARG);
+        DestroyWindow(hcust);
+    }
+
+    FreeLibrary(mod);
+}
+
+/* ---- Topic 408: coremessaging.dll & twinapi.appcore.dll tests */
+
+static const GUID k_IID_IInspectable = { 0xAF86E2E0, 0xB12D, 0x4C6A, { 0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90 } };
+static const GUID k_IID_IAgileObject = { 0x94EA2B94, 0xE9CC, 0x49E0, { 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90 } };
+static const GUID k_IID_IAsyncInfo = { 0x00000036, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID k_IID_IDispatcherQueue2 = { 0xC822C647, 0x30EF, 0x506E, { 0xBD, 0x1E, 0xA6, 0x47, 0xAE, 0x66, 0x75, 0xFF } };
+static const GUID k_IID_IDispatcherQueueHandler = { 0xDFA2DC9C, 0x1A2D, 0x4917, { 0x98, 0xF2, 0x93, 0x9A, 0xF1, 0xD6, 0xE0, 0xC8 } };
+
+typedef struct {
+    const __x_ABI_CWindows_CSystem_CIDispatcherQueueHandlerVtbl *lpVtbl;
+    LONG refs;
+    DWORD ran_tid;
+    int ran_count;
+    boolean had_access;
+    __x_ABI_CWindows_CSystem_CIDispatcherQueue2 *dq2;
+    HANDLE done_ev;
+} TestDqHandler;
+
+static HRESULT WINAPI dqh_qi(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &k_IID_IDispatcherQueueHandler)) {
+        *out = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dqh_addref(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s) { return (ULONG)InterlockedIncrement(&((TestDqHandler *)s)->refs); }
+static ULONG WINAPI dqh_release(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s) { return (ULONG)InterlockedDecrement(&((TestDqHandler *)s)->refs); }
+static HRESULT WINAPI dqh_invoke(__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *s)
+{
+    TestDqHandler *h = (TestDqHandler *)s;
+    h->ran_tid = GetCurrentThreadId();
+    h->ran_count++;
+    if (h->dq2) h->dq2->lpVtbl->get_HasThreadAccess(h->dq2, &h->had_access);
+    if (h->done_ev) SetEvent(h->done_ev);
+    return S_OK;
+}
+static const __x_ABI_CWindows_CSystem_CIDispatcherQueueHandlerVtbl k_dqh_vtbl = { dqh_qi, dqh_addref, dqh_release, dqh_invoke };
+
+typedef struct {
+    const __x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandlerVtbl *lpVtbl;
+    LONG refs;
+    int invoked;
+    AsyncStatus status;
+    HANDLE done_ev;
+} TestShutdownHandler;
+
+static HRESULT WINAPI sh_qi(__x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandler *s, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *out = s; s->lpVtbl->AddRef(s); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI sh_addref(__x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandler *s) { return (ULONG)InterlockedIncrement(&((TestShutdownHandler *)s)->refs); }
+static ULONG WINAPI sh_release(__x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandler *s) { return (ULONG)InterlockedDecrement(&((TestShutdownHandler *)s)->refs); }
+static HRESULT WINAPI sh_invoke(__x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandler *s, __x_ABI_CWindows_CFoundation_CIAsyncAction *act, AsyncStatus st)
+{
+    (void)act;
+    TestShutdownHandler *h = (TestShutdownHandler *)s;
+    h->invoked++;
+    h->status = st;
+    if (h->done_ev) SetEvent(h->done_ev);
+    return S_OK;
+}
+static const __x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandlerVtbl k_sh_vtbl = { sh_qi, sh_addref, sh_release, sh_invoke };
+
+typedef struct {
+    const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectableVtbl *lpVtbl;
+    LONG refs;
+    int ticks;
+    DWORD tick_tid;
+    HANDLE done_ev;
+} TestTimerHandler;
+
+static HRESULT WINAPI th_qi(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectable *s, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *out = s; s->lpVtbl->AddRef(s); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI th_addref(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectable *s) { return (ULONG)InterlockedIncrement(&((TestTimerHandler *)s)->refs); }
+static ULONG WINAPI th_release(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectable *s) { return (ULONG)InterlockedDecrement(&((TestTimerHandler *)s)->refs); }
+static HRESULT WINAPI th_invoke(__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectable *s, __x_ABI_CWindows_CSystem_CIDispatcherQueueTimer *sender, IInspectable *args)
+{
+    (void)sender; (void)args;
+    TestTimerHandler *h = (TestTimerHandler *)s;
+    h->ticks++;
+    h->tick_tid = GetCurrentThreadId();
+    if (h->done_ev) SetEvent(h->done_ev);
+    return S_OK;
+}
+static const __FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectableVtbl k_th_vtbl = { th_qi, th_addref, th_release, th_invoke };
+
+static void __cdecl dummy_appstate_cb(BOOLEAN quiesced, void *ctx) { (void)quiesced; (void)ctx; }
+
+static void test_coremessaging_and_twinapi(void)
+{
+    /* coremessaging.dll */
+    HMODULE hcm = LoadLibraryA("coremessaging.dll");
+    CHECK(hcm != NULL);
+    if (hcm) {
+        CHECK(check_pe_eat_has(hcm, "CreateDispatcherQueueController"));
+        HRESULT (WINAPI *pCreateDQC)(DQ_OPTIONS_T, __x_ABI_CWindows_CSystem_CIDispatcherQueueController **) =
+            (void *)GetProcAddress(hcm, "CreateDispatcherQueueController");
+        CHECK(pCreateDQC != NULL);
+        if (pCreateDQC) {
+            __x_ABI_CWindows_CSystem_CIDispatcherQueueController *ctrl = NULL;
+            DQ_OPTIONS_T bad = { 0, DQTYPE_THREAD_DEDICATED_T, DQTAT_COM_STA_T };
+            CHECK(pCreateDQC(bad, NULL) == E_POINTER);
+            CHECK(pCreateDQC(bad, &ctrl) == E_INVALIDARG && !ctrl);
+            bad.dwSize = sizeof bad;
+            bad.threadType = 99;
+            CHECK(pCreateDQC(bad, &ctrl) == E_INVALIDARG && !ctrl);
+            bad.threadType = DQTYPE_THREAD_CURRENT_T;
+            bad.apartmentType = DQTAT_COM_STA_T;
+            CHECK(pCreateDQC(bad, &ctrl) == E_INVALIDARG && !ctrl);
+
+            /* 1. DQTYPE_THREAD_DEDICATED: real worker thread, TryEnqueue, Timer, ShutdownQueueAsync */
+            DQ_OPTIONS_T opt = { sizeof opt, DQTYPE_THREAD_DEDICATED_T, DQTAT_COM_STA_T };
+            CHECK(pCreateDQC(opt, &ctrl) == S_OK && ctrl != NULL);
+            if (ctrl) {
+                IUnknown *insp = NULL, *agile = NULL;
+                CHECK(ctrl->lpVtbl->QueryInterface(ctrl, &k_IID_IInspectable, (void **)&insp) == S_OK && insp);
+                CHECK(ctrl->lpVtbl->QueryInterface(ctrl, &k_IID_IAgileObject, (void **)&agile) == S_OK && agile);
+                if (insp) IUnknown_Release(insp);
+                if (agile) IUnknown_Release(agile);
+
+                __x_ABI_CWindows_CSystem_CIDispatcherQueue *dq = NULL;
+                CHECK(ctrl->lpVtbl->get_DispatcherQueue(ctrl, &dq) == S_OK && dq != NULL);
+                if (dq) {
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueue2 *dq2 = NULL;
+                    CHECK(dq->lpVtbl->QueryInterface(dq, &k_IID_IDispatcherQueue2, (void **)&dq2) == S_OK && dq2);
+                    boolean has_access = 1;
+                    if (dq2) CHECK(dq2->lpVtbl->get_HasThreadAccess(dq2, &has_access) == S_OK && has_access == 0);
+
+                    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    TestDqHandler h1 = { &k_dqh_vtbl, 1, 0, 0, 0, dq2, ev };
+                    boolean enq = 0;
+                    CHECK(dq->lpVtbl->TryEnqueue(dq, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)&h1, &enq) == S_OK && enq == 1);
+                    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
+                    CHECK(h1.ran_count == 1 && h1.ran_tid != 0 && h1.ran_tid != GetCurrentThreadId() && h1.had_access == 1);
+                    DWORD worker_tid = h1.ran_tid;
+                    CloseHandle(ev);
+
+                    /* One-shot DispatcherQueueTimer on dedicated thread */
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueueTimer *timer = NULL;
+                    CHECK(dq->lpVtbl->CreateTimer(dq, &timer) == S_OK && timer);
+                    if (timer) {
+                        HANDLE tev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        TestTimerHandler th = { &k_th_vtbl, 1, 0, 0, tev };
+                        EventRegistrationToken tok = { 0 };
+                        struct __x_ABI_CWindows_CFoundation_CTimeSpan ts = { 150000LL }; /* 15 ms */
+                        CHECK(timer->lpVtbl->put_Interval(timer, ts) == S_OK);
+                        CHECK(timer->lpVtbl->put_IsRepeating(timer, 0) == S_OK);
+                        CHECK(timer->lpVtbl->add_Tick(timer, (__FITypedEventHandler_2_Windows__CSystem__CDispatcherQueueTimer_IInspectable *)&th, &tok) == S_OK && tok.value != 0);
+                        CHECK(timer->lpVtbl->Start(timer) == S_OK);
+                        CHECK(WaitForSingleObject(tev, 5000) == WAIT_OBJECT_0);
+                        CHECK(th.ticks == 1 && th.tick_tid == worker_tid);
+                        CHECK(timer->lpVtbl->remove_Tick(timer, tok) == S_OK);
+                        CHECK(th.refs == 1);
+                        CloseHandle(tev);
+                        timer->lpVtbl->Release(timer);
+                    }
+
+                    /* ShutdownQueueAsync */
+                    __x_ABI_CWindows_CFoundation_CIAsyncAction *act = NULL;
+                    CHECK(ctrl->lpVtbl->ShutdownQueueAsync(ctrl, &act) == S_OK && act);
+                    if (act) {
+                        HANDLE sev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        TestShutdownHandler sh = { &k_sh_vtbl, 1, 0, Started, sev };
+                        CHECK(act->lpVtbl->put_Completed(act, (__x_ABI_CWindows_CFoundation_CIAsyncActionCompletedHandler *)&sh) == S_OK);
+                        CHECK(WaitForSingleObject(sev, 5000) == WAIT_OBJECT_0);
+                        CHECK(sh.invoked == 1 && sh.status == Completed);
+                        IAsyncInfo *info = NULL;
+                        CHECK(act->lpVtbl->QueryInterface(act, &k_IID_IAsyncInfo, (void **)&info) == S_OK && info);
+                        if (info) {
+                            AsyncStatus st = Started;
+                            CHECK(info->lpVtbl->get_Status(info, &st) == S_OK && st == Completed);
+                            info->lpVtbl->Release(info);
+                        }
+                        CloseHandle(sev);
+                        act->lpVtbl->Release(act);
+                        CHECK(sh.refs == 1);
+                    }
+
+                    /* TryEnqueue after shutdown returns S_OK with *result == 0 */
+                    TestDqHandler h_after = { &k_dqh_vtbl, 1, 0, 0, 0, NULL, NULL };
+                    enq = 1;
+                    CHECK(dq->lpVtbl->TryEnqueue(dq, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)&h_after, &enq) == S_OK && enq == 0 && h_after.ran_count == 0 && h_after.refs == 1);
+
+                    if (dq2) dq2->lpVtbl->Release(dq2);
+                    dq->lpVtbl->Release(dq);
+                }
+                ctrl->lpVtbl->Release(ctrl);
+            }
+
+            /* 2. DQTYPE_THREAD_CURRENT: runs on calling thread's Win32 message loop */
+            DQ_OPTIONS_T cur_opt = { sizeof cur_opt, DQTYPE_THREAD_CURRENT_T, DQTAT_COM_NONE_T };
+            CHECK(pCreateDQC(cur_opt, &ctrl) == S_OK && ctrl != NULL);
+            if (ctrl) {
+                __x_ABI_CWindows_CSystem_CIDispatcherQueueController *dup = NULL;
+                CHECK(pCreateDQC(cur_opt, &dup) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && !dup);
+
+                __x_ABI_CWindows_CSystem_CIDispatcherQueue *dq = NULL;
+                CHECK(ctrl->lpVtbl->get_DispatcherQueue(ctrl, &dq) == S_OK && dq);
+                if (dq) {
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueue2 *dq2 = NULL;
+                    CHECK(dq->lpVtbl->QueryInterface(dq, &k_IID_IDispatcherQueue2, (void **)&dq2) == S_OK && dq2);
+                    boolean has_access = 0;
+                    if (dq2) CHECK(dq2->lpVtbl->get_HasThreadAccess(dq2, &has_access) == S_OK && has_access == 1);
+
+                    TestDqHandler hc = { &k_dqh_vtbl, 1, 0, 0, 0, dq2, NULL };
+                    boolean enq = 0;
+                    CHECK(dq->lpVtbl->TryEnqueueWithPriority(dq, DispatcherQueuePriority_High, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)&hc, &enq) == S_OK && enq == 1);
+                    MSG msg;
+                    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    CHECK(hc.ran_count == 1 && hc.ran_tid == GetCurrentThreadId() && hc.had_access == 1 && hc.refs == 1);
+
+                    if (dq2) dq2->lpVtbl->Release(dq2);
+                    dq->lpVtbl->Release(dq);
+                }
+                __x_ABI_CWindows_CFoundation_CIAsyncAction *act = NULL;
+                CHECK(ctrl->lpVtbl->ShutdownQueueAsync(ctrl, &act) == S_OK && act);
+                if (act) {
+                    IAsyncInfo *info = NULL;
+                    CHECK(act->lpVtbl->QueryInterface(act, &k_IID_IAsyncInfo, (void **)&info) == S_OK && info);
+                    if (info) {
+                        AsyncStatus st = Started;
+                        CHECK(info->lpVtbl->get_Status(info, &st) == S_OK && st == Completed);
+                        info->lpVtbl->Release(info);
+                    }
+                    act->lpVtbl->Release(act);
+                }
+                ctrl->lpVtbl->Release(ctrl);
+
+                /* Re-creating after shutdown on same thread succeeds; release with pending item cleans up */
+                CHECK(pCreateDQC(cur_opt, &ctrl) == S_OK && ctrl != NULL);
+                if (ctrl) {
+                    __x_ABI_CWindows_CSystem_CIDispatcherQueue *dq3 = NULL;
+                    CHECK(ctrl->lpVtbl->get_DispatcherQueue(ctrl, &dq3) == S_OK && dq3);
+                    TestDqHandler hpend = { &k_dqh_vtbl, 1, 0, 0, 0, NULL, NULL };
+                    boolean enq3 = 0;
+                    if (dq3) {
+                        CHECK(dq3->lpVtbl->TryEnqueue(dq3, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)&hpend, &enq3) == S_OK && enq3 == 1);
+                        dq3->lpVtbl->Release(dq3);
+                    }
+                    ctrl->lpVtbl->Release(ctrl);
+                    /* Pending item's ref released cleanly on controller teardown */
+                    CHECK(hpend.refs == 1);
+                    MSG drain_m;
+                    while (PeekMessageW(&drain_m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&drain_m);
+                }
+            }
+        }
+        FreeLibrary(hcm);
+    }
+
+    /* twinapi.appcore.dll */
+    HMODULE hta = LoadLibraryA("twinapi.appcore.dll");
+    CHECK(hta != NULL);
+    if (hta) {
+        CHECK(check_pe_eat_has(hta, "RegisterAppStateChangeNotification"));
+        CHECK(check_pe_eat_has(hta, "UnregisterAppStateChangeNotification"));
+        CHECK(check_pe_eat_has(hta, "RegisterAppConstrainedChangeNotification"));
+        CHECK(check_pe_eat_has(hta, "UnregisterAppConstrainedChangeNotification"));
+        ULONG (WINAPI *pReg)(void *, void *, void **) = (void *)GetProcAddress(hta, "RegisterAppStateChangeNotification");
+        void (WINAPI *pUnreg)(void *) = (void *)GetProcAddress(hta, "UnregisterAppStateChangeNotification");
+        ULONG (WINAPI *pRegC)(void *, void *, void **) = (void *)GetProcAddress(hta, "RegisterAppConstrainedChangeNotification");
+        void (WINAPI *pUnregC)(void *) = (void *)GetProcAddress(hta, "UnregisterAppConstrainedChangeNotification");
+        CHECK(pReg && pUnreg && pRegC && pUnregC);
+        if (pReg && pUnreg) {
+            void *r1 = (void *)1, *r2 = NULL;
+            CHECK(pReg((void *)dummy_appstate_cb, NULL, NULL) == ERROR_INVALID_PARAMETER);
+            CHECK(pReg(NULL, NULL, &r1) == ERROR_INVALID_PARAMETER && r1 == NULL);
+            CHECK(pReg((void *)dummy_appstate_cb, (void *)0x1234, &r1) == ERROR_SUCCESS && r1 != NULL);
+            CHECK(pReg((void *)dummy_appstate_cb, NULL, &r2) == ERROR_SUCCESS && r2 != NULL && r2 != r1);
+            pUnreg(r1);
+            pUnreg(r1); /* double-unregister safe */
+            pUnreg(r2);
+            pUnreg(NULL);
+        }
+        if (pRegC && pUnregC) {
+            void *rc = NULL;
+            CHECK(pRegC(NULL, NULL, &rc) == ERROR_INVALID_PARAMETER && rc == NULL);
+            CHECK(pRegC((void *)dummy_appstate_cb, NULL, &rc) == ERROR_SUCCESS && rc != NULL);
+            pUnregC(rc);
+            pUnregC(NULL);
+        }
+        FreeLibrary(hta);
+    }
+}
+
 int main(void)
 {
     hpropsys = LoadLibraryA("propsys.dll");
@@ -467,6 +1298,9 @@ int main(void)
     test_property_keys();
     test_memory_store();
     test_review_regressions();
+    test_propsys_topic408();
+    test_oleacc();
+    test_coremessaging_and_twinapi();
     FreeLibrary(hpropsys);
     if (fail) { fprintf(stderr, "PROPSYS FAIL (%d)\n", fail); return 1; }
     printf("PROPSYS OK\n");
