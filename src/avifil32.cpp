@@ -151,16 +151,18 @@ constexpr HRESULT AVIERR_USERABORT_     = make_avierr(198);
 constexpr HRESULT AVIERR_ERROR_         = make_avierr(199);
 
 /* Hard bounds for untrusted RIFF/AVI parsing & DIB decoding (i386-safe) */
-constexpr size_t   MAX_STREAMS        = 64;
-constexpr size_t   MAX_INDEX_ENTRIES  = 500000;
-constexpr size_t   MAX_FORMAT_SIZE    = 4u * 1024u * 1024u;
-constexpr size_t   MAX_EXTRA_CHUNKS   = 256;
-constexpr size_t   MAX_EXTRA_SIZE     = 16u * 1024u * 1024u;
-constexpr size_t   MAX_CHUNK_BYTES    = 64u * 1024u * 1024u;
-constexpr uint64_t MAX_WRITE_MEM      = 256ULL * 1024ULL * 1024ULL;
-constexpr int      MAX_LIST_DEPTH     = 8;
-constexpr int32_t  MAX_FRAME_DIM      = 16384;
-constexpr uint64_t MAX_FRAME_PIXELS   = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t   MAX_STREAMS            = 64;
+constexpr size_t   MAX_INDEX_ENTRIES      = 500000;
+constexpr size_t   MAX_FORMAT_SIZE        = 4u * 1024u * 1024u;
+constexpr size_t   MAX_EXTRA_CHUNKS       = 256;
+constexpr size_t   MAX_EXTRA_SIZE         = 16u * 1024u * 1024u;
+constexpr size_t   MAX_CHUNK_BYTES        = 64u * 1024u * 1024u;
+constexpr uint64_t MAX_WRITE_MEM          = 256ULL * 1024ULL * 1024ULL;
+constexpr uint64_t MAX_FFMPEG_PREFETCH    = 128ULL * 1024ULL * 1024ULL;
+constexpr size_t   MAX_EDIT_SEGS          = 65536;
+constexpr int      MAX_LIST_DEPTH         = 8;
+constexpr int32_t  MAX_FRAME_DIM          = 16384;
+constexpr uint64_t MAX_FRAME_PIXELS       = 64ULL * 1024ULL * 1024ULL;
 
 /* ================================================================== Windows ABI structs */
 
@@ -451,6 +453,51 @@ static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t len)
     return true;
 }
 
+static bool copy_fd_range(int src_fd, uint64_t src_off, int dst_fd, uint64_t dst_off, uint64_t len)
+{
+    uint8_t buf[65536];
+    uint64_t done = 0;
+    while (done < len) {
+        size_t chunk = (size_t)std::min<uint64_t>(sizeof buf, len - done);
+        if (!pread_exact(src_fd, src_off + done, buf, chunk)) return false;
+        if (!pwrite_exact(dst_fd, dst_off + done, buf, chunk)) return false;
+        done += chunk;
+    }
+    return true;
+}
+
+static uint64_t muldiv_u64(uint64_t a, uint64_t b, uint64_t d, bool round_up)
+{
+    if (d == 0) return UINT64_MAX;
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    uint64_t hi  = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    uint64_t lo  = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    if (round_up) {
+        uint64_t add = d - 1;
+        uint64_t nlo = lo + add;
+        if (nlo < lo) hi++;
+        lo = nlo;
+    }
+    if (hi >= d) return UINT64_MAX;
+    if (hi == 0) return lo / d;
+    uint64_t q = 0, rem = hi;
+    for (int i = 63; i >= 0; i--) {
+        bool top = (rem >> 63) != 0;
+        rem = (rem << 1) | ((lo >> i) & 1ULL);
+        if (top || rem >= d) {
+            rem -= d;
+            q |= (1ULL << i);
+        }
+    }
+    return q;
+}
+
 static int hex_digit(uint8_t c)
 {
     if (c >= '0' && c <= '9') return (int)(c - '0');
@@ -730,6 +777,7 @@ class AviFileImpl final : public IAVIFile_ {
     int  fd_ = -1;
     uint64_t file_size_ = 0;
     uint64_t write_mem_used_ = 0;
+    uint64_t extra_mem_used_ = 0;
     uint64_t next_write_seq_ = 1;
     std::vector<WCHAR> cur_file_w_;
     std::string cur_file_unix_;
@@ -747,8 +795,9 @@ class AviFileImpl final : public IAVIFile_ {
     HRESULT parse_idx1_locked(uint64_t start, uint64_t end, uint64_t movi_fourcc_off, uint64_t movi_end);
     HRESULT scan_movi_locked(uint64_t start, uint64_t end, int depth);
     HRESULT flush_locked();
-    HRESULT flush_avi_locked(int out_fd);
-    HRESULT flush_wav_locked(int out_fd);
+    HRESULT flush_avi_locked(int out_fd, bool update_offsets);
+    HRESULT flush_wav_locked(int out_fd, bool update_offsets);
+    HRESULT materialize_chunks_locked();
     void    recompute_file_info_locked();
     void    reset_state_locked();
 
@@ -812,6 +861,7 @@ void AviFileImpl::reset_state_locked()
     }
     file_size_ = 0;
     write_mem_used_ = 0;
+    extra_mem_used_ = 0;
     next_write_seq_ = 1;
     dirty_ = false;
     writable_ = false;
@@ -851,12 +901,56 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
     char *unix_path = tt_win_to_unix(u8);
     free(u8);
     if (!unix_path) return AVIERR_FILEOPEN_;
+
+    bool same_file = false;
+    if (parent_->fd_ >= 0) {
+        struct stat cur_st{}, dst_st{};
+        if (fstat(parent_->fd_, &cur_st) == 0 && stat(unix_path, &dst_st) == 0 &&
+            cur_st.st_dev == dst_st.st_dev && cur_st.st_ino == dst_st.st_ino) {
+            same_file = true;
+        }
+    }
+
+    if (same_file) {
+        /* Materialize file-backed chunks BEFORE reopening/writing the same inode */
+        HRESULT mhr = parent_->materialize_chunks_locked();
+        if (mhr != AVIERR_OK_) {
+            free(unix_path);
+            return mhr;
+        }
+        int out_fd = parent_->writable_ ? parent_->fd_ : open(unix_path, O_RDWR | O_CLOEXEC, 0666);
+        if (out_fd < 0) {
+            free(unix_path);
+            return AVIERR_FILEOPEN_;
+        }
+        HRESULT hr = parent_->is_wav_ ? parent_->flush_wav_locked(out_fd, true) : parent_->flush_avi_locked(out_fd, true);
+        if (out_fd != parent_->fd_) {
+            if (hr == AVIERR_OK_ && fRemember) {
+                close(parent_->fd_);
+                parent_->fd_ = out_fd;
+                parent_->writable_ = true;
+                parent_->dirty_ = false;
+                parent_->cur_file_unix_ = unix_path;
+                size_t wlen = tt_wcslen(pszFileName);
+                parent_->cur_file_w_.assign(pszFileName, pszFileName + wlen + 1);
+            } else {
+                close(out_fd);
+            }
+        } else if (hr == AVIERR_OK_) {
+            parent_->dirty_ = false;
+        }
+        free(unix_path);
+        return hr;
+    }
+
     int out_fd = open(unix_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
     if (out_fd < 0) {
         free(unix_path);
         return AVIERR_FILEOPEN_;
     }
-    HRESULT hr = parent_->is_wav_ ? parent_->flush_wav_locked(out_fd) : parent_->flush_avi_locked(out_fd);
+    bool update_offsets = (fRemember != 0);
+    HRESULT hr = parent_->is_wav_ ? parent_->flush_wav_locked(out_fd, update_offsets)
+                                  : parent_->flush_avi_locked(out_fd, update_offsets);
     if (hr == AVIERR_OK_ && fRemember) {
         if (parent_->fd_ >= 0) close(parent_->fd_);
         parent_->fd_ = out_fd;
@@ -920,9 +1014,9 @@ void AviFileImpl::recompute_file_info_locked()
                         height = (DWORD)(bih.biHeight < 0 ? -bih.biHeight : bih.biHeight);
                 }
                 if (width == 0 && s.info.rcFrame.right > s.info.rcFrame.left)
-                    width = (DWORD)(s.info.rcFrame.right - s.info.rcFrame.left);
+                    width = (DWORD)((uint32_t)s.info.rcFrame.right - (uint32_t)s.info.rcFrame.left);
                 if (height == 0 && s.info.rcFrame.bottom > s.info.rcFrame.top)
-                    height = (DWORD)(s.info.rcFrame.bottom - s.info.rcFrame.top);
+                    height = (DWORD)((uint32_t)s.info.rcFrame.bottom - (uint32_t)s.info.rcFrame.top);
             }
         } else if (!have_any && !have_video) {
             have_any = true;
@@ -1050,7 +1144,7 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
     bool have_strf = false;
 
     uint64_t pos = start;
-    while (end - pos >= 8) {
+    while (pos <= end && end - pos >= 8) {
         uint8_t ch[8];
         if (!pread_exact(fd_, pos, ch, 8)) return AVIERR_FILEREAD_;
         DWORD fcc = rd_le32(ch);
@@ -1089,9 +1183,10 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
             sd.has_format = true;
             have_strf = true;
         } else if (fcc == FCC_STRD) {
-            if (sz > MAX_EXTRA_SIZE) return AVIERR_BADFORMAT_;
+            if (sz > MAX_EXTRA_SIZE || extra_mem_used_ + sz > MAX_EXTRA_SIZE) return AVIERR_BADFORMAT_;
             sd.strd.resize(sz);
             if (sz > 0 && !pread_exact(fd_, payload, sd.strd.data(), sz)) return AVIERR_FILEREAD_;
+            extra_mem_used_ += sz;
         } else if (fcc == FCC_STRN) {
             if (sz > 4096) return AVIERR_BADFORMAT_;
             if (sz > 0) {
@@ -1101,12 +1196,15 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
                 copy_ascii_to_wide_fixed(sd.info.szName, 64, nm.data(), slen);
             }
         } else if (fcc != FCC_JUNK) {
-            if (sd.extra.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE) {
+            if (sd.extra.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE &&
+                extra_mem_used_ + sz <= MAX_EXTRA_SIZE) {
                 ExtraChunk ec;
                 ec.fcc = fcc;
                 ec.data.resize(sz);
-                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz))
+                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz)) {
+                    extra_mem_used_ += sz;
                     sd.extra.push_back(std::move(ec));
+                }
             }
         }
 
@@ -1116,6 +1214,7 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
     }
 
     if (!have_strh || !have_strf) return AVIERR_BADFORMAT_;
+    if (sd.info.dwSampleSize > MAX_CHUNK_BYTES) return AVIERR_BADFORMAT_;
 
     /* Validate basic format consistency for video/audio */
     if (sd.info.fccType == STREAMTYPE_VIDEO) {
@@ -1137,7 +1236,7 @@ HRESULT AviFileImpl::parse_hdrl_locked(uint64_t start, uint64_t end)
 {
     bool have_avih = false;
     uint64_t pos = start;
-    while (end - pos >= 8) {
+    while (pos <= end && end - pos >= 8) {
         uint8_t ch[8];
         if (!pread_exact(fd_, pos, ch, 8)) return AVIERR_FILEREAD_;
         DWORD fcc = rd_le32(ch);
@@ -1172,12 +1271,15 @@ HRESULT AviFileImpl::parse_hdrl_locked(uint64_t start, uint64_t end)
                 if (hr != AVIERR_OK_) return hr;
             }
         } else if (fcc != FCC_JUNK) {
-            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE) {
+            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE &&
+                extra_mem_used_ + sz <= MAX_EXTRA_SIZE) {
                 ExtraChunk ec;
                 ec.fcc = fcc;
                 ec.data.resize(sz);
-                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz))
+                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz)) {
+                    extra_mem_used_ += sz;
                     file_extra_.push_back(std::move(ec));
+                }
             }
         }
 
@@ -1197,7 +1299,7 @@ HRESULT AviFileImpl::scan_movi_locked(uint64_t start, uint64_t end, int depth)
     for (const auto &s : streams_) total_entries += s.chunks.size();
 
     uint64_t pos = start;
-    while (end - pos >= 8) {
+    while (pos <= end && end - pos >= 8) {
         uint8_t ch[8];
         if (!pread_exact(fd_, pos, ch, 8)) return AVIERR_FILEREAD_;
         DWORD fcc = rd_le32(ch);
@@ -1328,7 +1430,7 @@ HRESULT AviFileImpl::parse_avi_locked()
     uint64_t idx1_start = 0, idx1_end = 0;
 
     uint64_t pos = 12;
-    while (riff_end - pos >= 8) {
+    while (pos <= riff_end && riff_end - pos >= 8) {
         uint8_t ch[8];
         if (!pread_exact(fd_, pos, ch, 8)) return AVIERR_FILEREAD_;
         DWORD fcc = rd_le32(ch);
@@ -1361,12 +1463,15 @@ HRESULT AviFileImpl::parse_avi_locked()
                 idx1_end = payload + sz;
             }
         } else if (fcc != FCC_JUNK) {
-            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE) {
+            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE &&
+                extra_mem_used_ + sz <= MAX_EXTRA_SIZE) {
                 ExtraChunk ec;
                 ec.fcc = fcc;
                 ec.data.resize(sz);
-                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz))
+                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz)) {
+                    extra_mem_used_ += sz;
                     file_extra_.push_back(std::move(ec));
+                }
             }
         }
 
@@ -1414,7 +1519,7 @@ HRESULT AviFileImpl::parse_wav_locked()
     bool have_data = false;
 
     uint64_t pos = 12;
-    while (riff_end - pos >= 8) {
+    while (pos <= riff_end && riff_end - pos >= 8) {
         uint8_t ch[8];
         if (!pread_exact(fd_, pos, ch, 8)) return AVIERR_FILEREAD_;
         DWORD fcc = rd_le32(ch);
@@ -1434,6 +1539,7 @@ HRESULT AviFileImpl::parse_wav_locked()
             sd.info.dwRate  = srate ? srate : 1;
             sd.info.dwSampleSize = align ? align : 1;
         } else if (fcc == FCC_DATA) {
+            if (sd.chunks.size() >= MAX_INDEX_ENTRIES) return AVIERR_BADFORMAT_;
             have_data = true;
             SampleChunk sc;
             sc.file_offset = payload;
@@ -1445,12 +1551,15 @@ HRESULT AviFileImpl::parse_wav_locked()
             sd.chunks.push_back(std::move(sc));
             sd.total_bytes += sz;
         } else if (fcc != FCC_JUNK) {
-            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE) {
+            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE &&
+                extra_mem_used_ + sz <= MAX_EXTRA_SIZE) {
                 ExtraChunk ec;
                 ec.fcc = fcc;
                 ec.data.resize(sz);
-                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz))
+                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz)) {
+                    extra_mem_used_ += sz;
                     file_extra_.push_back(std::move(ec));
+                }
             }
         }
 
@@ -1467,24 +1576,31 @@ HRESULT AviFileImpl::parse_wav_locked()
     return AVIERR_OK_;
 }
 
-HRESULT AviFileImpl::flush_avi_locked(int out_fd)
+HRESULT AviFileImpl::materialize_chunks_locked()
+{
+    for (auto &s : streams_) {
+        if (s.deleted) continue;
+        for (auto &c : s.chunks) {
+            if (c.from_file) {
+                if (c.size > MAX_CHUNK_BYTES) return AVIERR_MEMORY_;
+                if (write_mem_used_ + c.size > MAX_WRITE_MEM) return AVIERR_MEMORY_;
+                c.mem_data.resize(c.size);
+                if (c.size > 0 && !pread_exact(fd_, c.file_offset, c.mem_data.data(), c.size))
+                    return AVIERR_FILEREAD_;
+                c.from_file = false;
+                write_mem_used_ += c.size;
+            }
+        }
+    }
+    return AVIERR_OK_;
+}
+
+HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
 {
     /* Materialize any file-backed chunks before truncating/overwriting out_fd if out_fd == fd_. */
     if (out_fd == fd_) {
-        for (auto &s : streams_) {
-            if (s.deleted) continue;
-            for (auto &c : s.chunks) {
-                if (c.from_file) {
-                    if (c.size > MAX_CHUNK_BYTES) return AVIERR_MEMORY_;
-                    if (write_mem_used_ + c.size > MAX_WRITE_MEM) return AVIERR_MEMORY_;
-                    c.mem_data.resize(c.size);
-                    if (c.size > 0 && !pread_exact(fd_, c.file_offset, c.mem_data.data(), c.size))
-                        return AVIERR_FILEREAD_;
-                    c.from_file = false;
-                    write_mem_used_ += c.size;
-                }
-            }
-        }
+        HRESULT mhr = materialize_chunks_locked();
+        if (mhr != AVIERR_OK_) return mhr;
     }
 
     recompute_file_info_locked();
@@ -1672,9 +1788,11 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd)
 
     std::vector<uint8_t> idx1_buf;
     idx1_buf.reserve(order.size() * 16);
-    std::vector<uint8_t> copy_tmp;
+    std::vector<uint64_t> new_offsets;
+    if (update_offsets) new_offsets.resize(order.size(), 0);
 
-    for (const auto &r : order) {
+    for (size_t k = 0; k < order.size(); k++) {
+        const auto &r = order[k];
         const StreamData &s = streams_[r.orig_sidx];
         const SampleChunk &c = s.chunks[r.cidx];
         DWORD ckid = c.ckid;
@@ -1701,14 +1819,13 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd)
         if (!pwrite_exact(out_fd, wpos, ch, 8)) return AVIERR_FILEWRITE_;
         wpos += 8;
 
+        if (update_offsets) new_offsets[k] = wpos;
         if (c.size > 0) {
             if (!c.from_file) {
                 if (c.mem_data.size() < c.size) return AVIERR_INTERNAL_;
                 if (!pwrite_exact(out_fd, wpos, c.mem_data.data(), c.size)) return AVIERR_FILEWRITE_;
             } else {
-                copy_tmp.resize(c.size);
-                if (!pread_exact(fd_, c.file_offset, copy_tmp.data(), c.size)) return AVIERR_FILEREAD_;
-                if (!pwrite_exact(out_fd, wpos, copy_tmp.data(), c.size)) return AVIERR_FILEWRITE_;
+                if (!copy_fd_range(fd_, c.file_offset, out_fd, wpos, c.size)) return AVIERR_FILEREAD_;
             }
             wpos += c.size;
             if (c.size & 1) {
@@ -1735,6 +1852,21 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd)
     }
 
     if (ftruncate(out_fd, (off_t)wpos) != 0) return AVIERR_FILEWRITE_;
+    if (update_offsets) {
+        for (size_t k = 0; k < order.size(); k++) {
+            const auto &r = order[k];
+            SampleChunk &c = streams_[r.orig_sidx].chunks[r.cidx];
+            c.file_offset = new_offsets[k];
+            if (!c.from_file) {
+                uint64_t msz = c.mem_data.size();
+                write_mem_used_ = (write_mem_used_ >= msz) ? (write_mem_used_ - msz) : 0;
+                c.mem_data.clear();
+                c.mem_data.shrink_to_fit();
+                c.from_file = true;
+            }
+        }
+        file_size_ = wpos;
+    }
     if (out_fd == fd_) {
         file_size_ = wpos;
         dirty_ = false;
@@ -1742,10 +1874,10 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd)
     return AVIERR_OK_;
 }
 
-HRESULT AviFileImpl::flush_wav_locked(int out_fd)
+HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
 {
-    const StreamData *audio = nullptr;
-    for (const auto &s : streams_) {
+    StreamData *audio = nullptr;
+    for (auto &s : streams_) {
         if (!s.deleted && s.info.fccType == STREAMTYPE_AUDIO && s.has_format) {
             audio = &s;
             break;
@@ -1754,18 +1886,8 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd)
     if (!audio) return AVIERR_OK_;
 
     if (out_fd == fd_) {
-        for (auto &s : streams_) {
-            if (s.deleted) continue;
-            for (auto &c : s.chunks) {
-                if (c.from_file) {
-                    if (c.size > MAX_CHUNK_BYTES) return AVIERR_MEMORY_;
-                    c.mem_data.resize(c.size);
-                    if (c.size > 0 && !pread_exact(fd_, c.file_offset, c.mem_data.data(), c.size))
-                        return AVIERR_FILEREAD_;
-                    c.from_file = false;
-                }
-            }
-        }
+        HRESULT mhr = materialize_chunks_locked();
+        if (mhr != AVIERR_OK_) return mhr;
     }
 
     uint64_t fmt_padded = (uint64_t)audio->format.size() + ((uint64_t)audio->format.size() & 1ULL);
@@ -1802,15 +1924,16 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd)
     if (!pwrite_exact(out_fd, wpos, dh, 8)) return AVIERR_FILEWRITE_;
     wpos += 8;
 
-    std::vector<uint8_t> tmp;
-    for (const auto &c : audio->chunks) {
+    std::vector<uint64_t> new_offsets;
+    if (update_offsets) new_offsets.resize(audio->chunks.size(), 0);
+    for (size_t k = 0; k < audio->chunks.size(); k++) {
+        const auto &c = audio->chunks[k];
+        if (update_offsets) new_offsets[k] = wpos;
         if (c.size == 0) continue;
         if (!c.from_file) {
             if (!pwrite_exact(out_fd, wpos, c.mem_data.data(), c.size)) return AVIERR_FILEWRITE_;
         } else {
-            tmp.resize(c.size);
-            if (!pread_exact(fd_, c.file_offset, tmp.data(), c.size)) return AVIERR_FILEREAD_;
-            if (!pwrite_exact(out_fd, wpos, tmp.data(), c.size)) return AVIERR_FILEWRITE_;
+            if (!copy_fd_range(fd_, c.file_offset, out_fd, wpos, c.size)) return AVIERR_FILEREAD_;
         }
         wpos += c.size;
     }
@@ -1821,6 +1944,20 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd)
     }
 
     if (ftruncate(out_fd, (off_t)wpos) != 0) return AVIERR_FILEWRITE_;
+    if (update_offsets) {
+        for (size_t k = 0; k < audio->chunks.size(); k++) {
+            auto &c = audio->chunks[k];
+            c.file_offset = new_offsets[k];
+            if (!c.from_file) {
+                uint64_t msz = c.mem_data.size();
+                write_mem_used_ = (write_mem_used_ >= msz) ? (write_mem_used_ - msz) : 0;
+                c.mem_data.clear();
+                c.mem_data.shrink_to_fit();
+                c.from_file = true;
+            }
+        }
+        file_size_ = wpos;
+    }
     if (out_fd == fd_) {
         file_size_ = wpos;
         dirty_ = false;
@@ -1831,7 +1968,7 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd)
 HRESULT AviFileImpl::flush_locked()
 {
     if (!writable_ || fd_ < 0) return AVIERR_READONLY_;
-    return is_wav_ ? flush_wav_locked(fd_) : flush_avi_locked(fd_);
+    return is_wav_ ? flush_wav_locked(fd_, true) : flush_avi_locked(fd_, true);
 }
 
 HRESULT WINAPI AviFileImpl::Info(AVIFILEINFOW_ *pfi, LONG lSize)
@@ -1876,6 +2013,7 @@ HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_
     if (!writable_) return AVIERR_READONLY_;
     if (streams_.size() >= MAX_STREAMS) return AVIERR_MEMORY_;
     if (is_wav_ && psi->fccType != STREAMTYPE_AUDIO) return AVIERR_UNSUPPORTED_;
+    if (psi->dwSampleSize > MAX_CHUNK_BYTES) return AVIERR_BADPARAM_;
 
     StreamData sd{};
     sd.info = *psi;
@@ -1909,17 +2047,23 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
 
     for (auto &ec : file_extra_) {
         if (ec.fcc == ckid) {
+            uint64_t old_sz = ec.data.size();
+            uint64_t base = extra_mem_used_ >= old_sz ? extra_mem_used_ - old_sz : 0;
+            if (base + (uint64_t)cbData > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
             ec.data.resize((size_t)cbData);
             if (cbData > 0) memcpy(ec.data.data(), lpData, (size_t)cbData);
+            extra_mem_used_ = base + (uint64_t)cbData;
             dirty_ = true;
             return AVIERR_OK_;
         }
     }
     if (file_extra_.size() >= MAX_EXTRA_CHUNKS) return AVIERR_MEMORY_;
+    if (extra_mem_used_ + (uint64_t)cbData > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
     ExtraChunk ec;
     ec.fcc = ckid;
     ec.data.resize((size_t)cbData);
     if (cbData > 0) memcpy(ec.data.data(), lpData, (size_t)cbData);
+    extra_mem_used_ += (uint64_t)cbData;
     file_extra_.push_back(std::move(ec));
     dirty_ = true;
     return AVIERR_OK_;
@@ -1969,6 +2113,12 @@ HRESULT WINAPI AviFileImpl::DeleteStream(DWORD fccType, LONG lParam)
         if (fccType != STREAMTYPE_ANY && s.info.fccType != fccType) continue;
         if (seen == lParam) {
             s.deleted = true;
+            for (const auto &c : s.chunks) {
+                if (!c.from_file) {
+                    uint64_t msz = c.mem_data.size();
+                    write_mem_used_ = (write_mem_used_ >= msz) ? (write_mem_used_ - msz) : 0;
+                }
+            }
             s.chunks.clear();
             dirty_ = true;
             recompute_file_info_locked();
@@ -2303,8 +2453,8 @@ HRESULT WINAPI AviStreamImpl::Write(LONG lStart, LONG lSamples, void *lpBuffer, 
 
     LONG samples_written = lSamples;
     if (s.info.dwSampleSize > 0) {
-        if (cbBuffer % (LONG)s.info.dwSampleSize != 0) return AVIERR_BADSIZE_;
-        samples_written = cbBuffer / (LONG)s.info.dwSampleSize;
+        if ((uint32_t)cbBuffer % s.info.dwSampleSize != 0) return AVIERR_BADSIZE_;
+        samples_written = (LONG)((uint32_t)cbBuffer / s.info.dwSampleSize);
     } else {
         if (samples_written <= 0) samples_written = 1;
     }
@@ -2405,24 +2555,34 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
     StreamData &s = file_->streams_[stream_idx_];
 
     if (fcc == FCC_STRD) {
+        uint64_t old_sz = s.strd.size();
+        uint64_t base = file_->extra_mem_used_ >= old_sz ? file_->extra_mem_used_ - old_sz : 0;
+        if (base + (uint64_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
         s.strd.resize((size_t)cb);
         if (cb > 0) memcpy(s.strd.data(), lp, (size_t)cb);
+        file_->extra_mem_used_ = base + (uint64_t)cb;
         file_->dirty_ = true;
         return AVIERR_OK_;
     }
     for (auto &ec : s.extra) {
         if (ec.fcc == fcc) {
+            uint64_t old_sz = ec.data.size();
+            uint64_t base = file_->extra_mem_used_ >= old_sz ? file_->extra_mem_used_ - old_sz : 0;
+            if (base + (uint64_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
             ec.data.resize((size_t)cb);
             if (cb > 0) memcpy(ec.data.data(), lp, (size_t)cb);
+            file_->extra_mem_used_ = base + (uint64_t)cb;
             file_->dirty_ = true;
             return AVIERR_OK_;
         }
     }
     if (s.extra.size() >= MAX_EXTRA_CHUNKS) return AVIERR_MEMORY_;
+    if (file_->extra_mem_used_ + (uint64_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
     ExtraChunk ec;
     ec.fcc = fcc;
     ec.data.resize((size_t)cb);
     if (cb > 0) memcpy(ec.data.data(), lp, (size_t)cb);
+    file_->extra_mem_used_ += (uint64_t)cb;
     s.extra.push_back(std::move(ec));
     file_->dirty_ = true;
     return AVIERR_OK_;
@@ -2533,11 +2693,14 @@ public:
     {
         if (plBytes) *plBytes = 0;
         if (plSamples) *plSamples = 0;
+        if (lpBuffer && cbBuffer < 0) return AVIERR_BADSIZE_;
+        if (lSamples < 0 && lSamples != AVISTREAMREAD_CONVENIENT_) return AVIERR_BADPARAM_;
         MutexGuard lk(&mutex_);
         int64_t start = (int64_t)info_.dwStart;
         int64_t end = start + (int64_t)info_.dwLength;
         if ((int64_t)lStart < start || (int64_t)lStart >= end)
             return AVIERR_NODATA_;
+        if (lSamples == 0) return AVIERR_OK_;
         if (info_.dwSampleSize == 0) {
             LONG sz = (LONG)payload_.size();
             if (!lpBuffer) { if (plBytes) *plBytes = sz; if (plSamples) *plSamples = 1; return AVIERR_OK_; }
@@ -2548,17 +2711,24 @@ public:
             return AVIERR_OK_;
         }
         uint64_t ss = info_.dwSampleSize;
-        uint64_t rel = (uint64_t)(lStart - (LONG)info_.dwStart);
-        uint64_t avail = (uint64_t)info_.dwLength - rel;
-        uint64_t req = (lSamples == AVISTREAMREAD_CONVENIENT_) ? avail : (lSamples > 0 ? std::min<uint64_t>((uint64_t)lSamples, avail) : 0);
+        uint64_t rel = (uint64_t)((int64_t)lStart - start);
+        if (rel > UINT64_MAX / ss) return AVIERR_NODATA_;
+        uint64_t byte_off = rel * ss;
+        if (byte_off >= payload_.size()) return AVIERR_NODATA_;
+        uint64_t avail_by_len = (uint64_t)info_.dwLength - rel;
+        uint64_t avail_by_buf = (payload_.size() - byte_off) / ss;
+        uint64_t avail = std::min(avail_by_len, avail_by_buf);
+        uint64_t req = (lSamples == AVISTREAMREAD_CONVENIENT_) ? avail : std::min<uint64_t>((uint64_t)lSamples, avail);
+        if (req == 0) return AVIERR_OK_;
         if (lpBuffer) {
-            uint64_t fit = cbBuffer > 0 ? (uint64_t)cbBuffer / ss : 0;
-            if (req > 0 && fit == 0) { if (plBytes) *plBytes = (LONG)ss; return AVIERR_BUFFERTOOSMALL_; }
+            uint64_t fit = (uint64_t)cbBuffer / ss;
+            if (fit == 0) { if (plBytes) *plBytes = (LONG)ss; return AVIERR_BUFFERTOOSMALL_; }
             if (req > fit) req = fit;
         }
+        if (req > (uint64_t)INT32_MAX / ss) req = (uint64_t)INT32_MAX / ss;
         uint64_t bytes = req * ss;
         if (!lpBuffer) { if (plBytes) *plBytes = (LONG)bytes; if (plSamples) *plSamples = (LONG)req; return AVIERR_OK_; }
-        if (bytes > 0) memcpy(lpBuffer, payload_.data() + rel * ss, (size_t)bytes);
+        if (bytes > 0) memcpy(lpBuffer, payload_.data() + byte_off, (size_t)bytes);
         if (plBytes) *plBytes = (LONG)bytes;
         if (plSamples) *plSamples = (LONG)req;
         return AVIERR_OK_;
@@ -2646,8 +2816,8 @@ public:
                     fi.dwScale  = si.dwScale ? si.dwScale : 1;
                     fi.dwRate   = si.dwRate ? si.dwRate : 30;
                     fi.dwLength = si.dwLength;
-                    if (si.rcFrame.right > si.rcFrame.left) fi.dwWidth = (DWORD)(si.rcFrame.right - si.rcFrame.left);
-                    if (si.rcFrame.bottom > si.rcFrame.top) fi.dwHeight = (DWORD)(si.rcFrame.bottom - si.rcFrame.top);
+                    if (si.rcFrame.right > si.rcFrame.left) fi.dwWidth = (DWORD)((uint32_t)si.rcFrame.right - (uint32_t)si.rcFrame.left);
+                    if (si.rcFrame.bottom > si.rcFrame.top) fi.dwHeight = (DWORD)((uint32_t)si.rcFrame.bottom - (uint32_t)si.rcFrame.top);
                 } else if (!have_any && !have_video) {
                     have_any = true;
                     fi.dwScale  = si.dwScale ? si.dwScale : 1;
@@ -2898,26 +3068,36 @@ class EditableStreamImpl final : public IAVIStream_ {
     EditTearOff edit_{ this };
     StreamingTearOff streaming_{ this };
 
+    static inline void *g_editable_vtable = nullptr;
+
+    static EditableStreamImpl *as_editable(IAVIStream_ *p)
+    {
+        if (!p) return nullptr;
+        void *vt = __atomic_load_n(&g_editable_vtable, __ATOMIC_ACQUIRE);
+        return (vt && *(void *const *)p == vt) ? static_cast<EditableStreamImpl *>(p) : nullptr;
+    }
+
     static void release_segs(std::vector<EditSeg> &v)
     {
         for (auto &e : v) if (e.src) e.src->Release();
         v.clear();
     }
 
-    static void coalesce_segs(std::vector<EditSeg> &v)
+    static void coalesce_segs(std::vector<EditSeg> &v, std::vector<EditSeg> &to_release)
     {
         if (v.size() < 2) return;
         std::vector<EditSeg> out;
         out.reserve(v.size());
         for (const auto &s : v) {
             if (s.length <= 0) {
-                if (s.src) s.src->Release();
+                if (s.src) to_release.push_back(s);
                 continue;
             }
             if (!out.empty() && out.back().src == s.src &&
-                (int64_t)out.back().src_start + out.back().length == (int64_t)s.src_start) {
+                (int64_t)out.back().src_start + (int64_t)out.back().length == (int64_t)s.src_start &&
+                (int64_t)out.back().length + (int64_t)s.length <= (int64_t)INT32_MAX) {
                 out.back().length += s.length;
-                if (s.src) s.src->Release();
+                if (s.src) to_release.push_back(s);
             } else {
                 out.push_back(s);
             }
@@ -2959,6 +3139,8 @@ class EditableStreamImpl final : public IAVIStream_ {
 public:
     EditableStreamImpl()
     {
+        void *vt = *(void *const *)this;
+        __atomic_store_n(&g_editable_vtable, vt, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
     }
 
@@ -2977,9 +3159,27 @@ public:
     HRESULT init_from_source(IAVIStream_ *src)
     {
         if (!src) return AVIERR_OK_;
+        if (EditableStreamImpl *other = as_editable(src)) {
+            AVISTREAMINFOW_ si{};
+            std::vector<EditSeg> leaf_segs;
+            {
+                MutexGuard lk(&other->mutex_);
+                if (other->info_.dwLength > (DWORD)INT32_MAX) return AVIERR_BADPARAM_;
+                if (other->segs_.size() > MAX_EDIT_SEGS) return AVIERR_MEMORY_;
+                si = other->info_;
+                leaf_segs = other->segs_;
+                for (auto &s : leaf_segs) if (s.src) s.src->AddRef();
+            }
+            MutexGuard lk(&mutex_);
+            info_ = si;
+            info_.dwEditCount = 0;
+            segs_ = std::move(leaf_segs);
+            return AVIERR_OK_;
+        }
         AVISTREAMINFOW_ si{};
         HRESULT hr = src->Info(&si, sizeof si);
         if (hr != AVIERR_OK_) return hr;
+        if (si.dwLength > (DWORD)INT32_MAX) return AVIERR_BADPARAM_;
         MutexGuard lk(&mutex_);
         info_ = si;
         info_.dwEditCount = 0;
@@ -3180,7 +3380,13 @@ public:
             hr = seg.src->Read(seg.src_start, seg.length, dst ? dst + total_bytes : nullptr,
                                dst ? rem_buf : 0, &got_b, &got_s);
             if (hr != AVIERR_OK_) {
-                if (hr == AVIERR_BUFFERTOOSMALL_ && total_samples == 0 && plBytes) *plBytes = got_b;
+                if (hr == AVIERR_BUFFERTOOSMALL_ && total_samples == 0 && plBytes && got_b >= 0) *plBytes = got_b;
+                break;
+            }
+            if (got_b < 0 || got_s < 0 || (dst && got_b > rem_buf) ||
+                total_bytes > INT32_MAX - got_b || total_samples > INT32_MAX - got_s) {
+                hr = AVIERR_INTERNAL_;
+                total_samples = 0;
                 break;
             }
             total_bytes += got_b;
@@ -3251,16 +3457,22 @@ HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_
         int64_t end   = start + (int64_t)info_.dwLength;
         int64_t req_s = *plStart;
         int64_t req_l = *plLength;
+        bool to_end = (req_l < 0);
         if (req_s < start) {
-            if (req_l >= 0) req_l -= (start - req_s);
+            if (!to_end) req_l -= (start - req_s);
             req_s = start;
         }
         if (req_s >= end) return AVIERR_BADPARAM_;
-        if (req_l < 0 || req_s + req_l > end) req_l = end - req_s;
-        if (req_l <= 0) return AVIERR_BADPARAM_;
+        if (to_end || req_s + req_l > end) req_l = end - req_s;
+        if (req_l <= 0 || req_l > INT32_MAX) return AVIERR_BADPARAM_;
 
         base_info = info_;
         slice = slice_locked(req_s - start, req_l);
+        if (slice.size() > MAX_EDIT_SEGS) {
+            lk.unlock();
+            release_segs(slice);
+            return AVIERR_MEMORY_;
+        }
         actual_start = (LONG)req_s;
         actual_len   = (LONG)req_l;
     }
@@ -3293,13 +3505,15 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
         int64_t end   = start + (int64_t)info_.dwLength;
         int64_t req_s = *plStart;
         int64_t req_l = *plLength;
+        bool to_end = (req_l < 0);
         if (req_s < start) {
-            if (req_l >= 0) req_l -= (start - req_s);
+            if (!to_end) req_l -= (start - req_s);
             req_s = start;
         }
         if (req_s >= end) return AVIERR_BADPARAM_;
-        if (req_l < 0 || req_s + req_l > end) req_l = end - req_s;
-        if (req_l <= 0) return AVIERR_BADPARAM_;
+        if (to_end || req_s + req_l > end) req_l = end - req_s;
+        if (req_l <= 0 || req_l > INT32_MAX) return AVIERR_BADPARAM_;
+        if (segs_.size() + 1 > MAX_EDIT_SEGS) return AVIERR_MEMORY_;
 
         int64_t rel_s = req_s - start;
         int64_t rel_e = rel_s + req_l;
@@ -3313,26 +3527,22 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
             if (send <= rel_s || cur >= rel_e) {
                 kept.push_back(s);
             } else {
-                bool kept_any = false;
                 if (cur < rel_s) {
                     EditSeg left = { s.src, s.src_start, (LONG)(rel_s - cur) };
                     if (left.src) left.src->AddRef();
                     kept.push_back(left);
-                    kept_any = true;
                 }
                 if (send > rel_e) {
                     EditSeg right = { s.src, (LONG)(s.src_start + (rel_e - cur)), (LONG)(send - rel_e) };
                     if (right.src) right.src->AddRef();
                     kept.push_back(right);
-                    kept_any = true;
                 }
-                (void)kept_any;
                 to_release.push_back(s);
             }
             cur = send;
         }
         segs_.swap(kept);
-        coalesce_segs(segs_);
+        coalesce_segs(segs_, to_release);
         info_.dwLength -= (DWORD)req_l;
         info_.dwEditCount++;
         actual_start = (LONG)req_s;
@@ -3360,23 +3570,41 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
     if (!pstream) return AVIERR_BADHANDLE_;
     if (!plPos) return AVIERR_BADPARAM_;
 
-    /* Query source Info() outside mutex_ */
     AVISTREAMINFOW_ src_info{};
-    HRESULT hr = pstream->Info(&src_info, sizeof src_info);
-    if (hr != AVIERR_OK_) return hr;
-
-    int64_t s_start = (int64_t)src_info.dwStart;
-    int64_t s_end   = s_start + (int64_t)src_info.dwLength;
-    if ((int64_t)lStart < s_start || (int64_t)lStart >= s_end) return AVIERR_BADPARAM_;
-    int64_t paste_len = (lLength < 0) ? (s_end - (int64_t)lStart) : std::min<int64_t>(lLength, s_end - (int64_t)lStart);
-    if (paste_len <= 0) return AVIERR_BADPARAM_;
-
-    /* Prepare segments to insert; flatten self-paste to prevent ref cycles / recursion */
     std::vector<EditSeg> ins;
-    bool self_paste = (pstream == static_cast<IAVIStream_ *>(this));
+    int64_t paste_len = 0;
+    EditableStreamImpl *other = as_editable(pstream);
+    bool self_paste = (other == this);
+
     if (!self_paste) {
-        pstream->AddRef();
-        ins.push_back({ pstream, lStart, (LONG)paste_len });
+        if (other) {
+            /* Flatten leaf segments from another EditableStreamImpl under other->mutex_ (never nested with this->mutex_) */
+            MutexGuard olk(&other->mutex_);
+            src_info = other->info_;
+            int64_t s_start = (int64_t)src_info.dwStart;
+            int64_t s_end   = s_start + (int64_t)src_info.dwLength;
+            if ((int64_t)lStart < s_start || (int64_t)lStart >= s_end) return AVIERR_BADPARAM_;
+            paste_len = (lLength < 0) ? (s_end - (int64_t)lStart) : std::min<int64_t>(lLength, s_end - (int64_t)lStart);
+            if (paste_len <= 0 || paste_len > INT32_MAX) return AVIERR_BADPARAM_;
+            ins = other->slice_locked((int64_t)lStart - s_start, paste_len);
+            if (ins.empty()) return AVIERR_BADPARAM_;
+            if (ins.size() > MAX_EDIT_SEGS) {
+                olk.unlock();
+                release_segs(ins);
+                return AVIERR_MEMORY_;
+            }
+        } else {
+            /* External / file stream: query Info() outside mutex_ */
+            HRESULT hr = pstream->Info(&src_info, sizeof src_info);
+            if (hr != AVIERR_OK_) return hr;
+            int64_t s_start = (int64_t)src_info.dwStart;
+            int64_t s_end   = s_start + (int64_t)src_info.dwLength;
+            if ((int64_t)lStart < s_start || (int64_t)lStart >= s_end) return AVIERR_BADPARAM_;
+            paste_len = (lLength < 0) ? (s_end - (int64_t)lStart) : std::min<int64_t>(lLength, s_end - (int64_t)lStart);
+            if (paste_len <= 0 || paste_len > INT32_MAX) return AVIERR_BADPARAM_;
+            pstream->AddRef();
+            ins.push_back({ pstream, lStart, (LONG)paste_len });
+        }
     }
 
     std::vector<EditSeg> to_release;
@@ -3385,8 +3613,18 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
     {
         MutexGuard lk(&mutex_);
         if (self_paste) {
-            ins = slice_locked((int64_t)lStart - (int64_t)info_.dwStart, paste_len);
+            /* Compute self-paste bounds & slice atomically under mutex_ (zero TOCTOU) */
+            src_info = info_;
+            int64_t s_start = (int64_t)info_.dwStart;
+            int64_t s_end   = s_start + (int64_t)info_.dwLength;
+            if ((int64_t)lStart < s_start || (int64_t)lStart >= s_end) return AVIERR_BADPARAM_;
+            paste_len = (lLength < 0) ? (s_end - (int64_t)lStart) : std::min<int64_t>(lLength, s_end - (int64_t)lStart);
+            if (paste_len <= 0 || paste_len > INT32_MAX) return AVIERR_BADPARAM_;
+            ins = slice_locked((int64_t)lStart - s_start, paste_len);
             if (ins.empty()) return AVIERR_BADPARAM_;
+            int64_t actual = 0;
+            for (const auto &e : ins) actual += e.length;
+            paste_len = actual;
         }
         if (info_.fccType == 0) {
             info_ = src_info;
@@ -3406,7 +3644,8 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
             release_segs(ins);
             return AVIERR_BADPARAM_;
         }
-        if ((uint64_t)info_.dwLength + (uint64_t)paste_len > (uint64_t)INT32_MAX) {
+        if ((uint64_t)info_.dwLength + (uint64_t)paste_len > (uint64_t)INT32_MAX ||
+            segs_.size() + ins.size() + 1 > MAX_EDIT_SEGS) {
             lk.unlock();
             release_segs(ins);
             return AVIERR_MEMORY_;
@@ -3440,7 +3679,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
         }
         if (!inserted) next.insert(next.end(), ins.begin(), ins.end());
         segs_.swap(next);
-        coalesce_segs(segs_);
+        coalesce_segs(segs_, to_release);
         info_.dwLength += (DWORD)paste_len;
         info_.dwEditCount++;
         out_pos = (LONG)pos;
@@ -3586,6 +3825,7 @@ struct AviAvFns {
     decltype(&::av_frame_alloc) av_frame_alloc;
     decltype(&::av_frame_free) av_frame_free;
     decltype(&::av_frame_unref) av_frame_unref;
+    decltype(&::av_frame_move_ref) av_frame_move_ref;
     decltype(&::av_mallocz) av_mallocz;
     decltype(&::av_free) av_free;
     decltype(&::sws_getContext) sws_getContext;
@@ -3615,6 +3855,7 @@ static void init_avi_av()
     LSYM(TT_AVU, av_frame_alloc);
     LSYM(TT_AVU, av_frame_free);
     LSYM(TT_AVU, av_frame_unref);
+    LSYM(TT_AVU, av_frame_move_ref);
     LSYM(TT_AVU, av_mallocz);
     LSYM(TT_AVU, av_free);
     LSYM(TT_SWS, sws_getContext);
@@ -3626,6 +3867,7 @@ static void init_avi_av()
         g_avi_av.avcodec_flush_buffers && g_avi_av.avcodec_free_context &&
         g_avi_av.av_packet_alloc && g_avi_av.av_packet_free && g_avi_av.av_packet_unref &&
         g_avi_av.av_frame_alloc && g_avi_av.av_frame_free && g_avi_av.av_frame_unref &&
+        g_avi_av.av_frame_move_ref &&
         g_avi_av.sws_getContext && g_avi_av.sws_scale && g_avi_av.sws_freeContext;
 }
 
@@ -3707,6 +3949,7 @@ class AviGetFrameImpl final : public IGetFrame_ {
 #ifdef TT_HAVE_FFMPEG
     AVCodecContext *av_ctx_ = nullptr;
     AVFrame        *av_frame_ = nullptr;
+    AVFrame        *av_tmp_frame_ = nullptr;
     AVPacket       *av_pkt_ = nullptr;
     SwsContext     *sws_ = nullptr;
     int             sws_w_ = 0, sws_h_ = 0, sws_fmt_ = -1;
@@ -3717,6 +3960,7 @@ class AviGetFrameImpl final : public IGetFrame_ {
         if (g_avi_av.loaded) {
             if (sws_) { g_avi_av.sws_freeContext(sws_); sws_ = nullptr; }
             if (av_frame_) { g_avi_av.av_frame_free(&av_frame_); }
+            if (av_tmp_frame_) { g_avi_av.av_frame_free(&av_tmp_frame_); }
             if (av_pkt_) { g_avi_av.av_packet_free(&av_pkt_); }
             if (av_ctx_) { g_avi_av.avcodec_free_context(&av_ctx_); }
         }
@@ -3806,9 +4050,10 @@ bool AviGetFrameImpl::open_ffmpeg_locked()
         close_ffmpeg();
         return false;
     }
-    av_frame_ = g_avi_av.av_frame_alloc();
-    av_pkt_   = g_avi_av.av_packet_alloc();
-    if (!av_frame_ || !av_pkt_) {
+    av_frame_     = g_avi_av.av_frame_alloc();
+    av_tmp_frame_ = g_avi_av.av_frame_alloc();
+    av_pkt_       = g_avi_av.av_packet_alloc();
+    if (!av_frame_ || !av_tmp_frame_ || !av_pkt_) {
         close_ffmpeg();
         return false;
     }
@@ -3822,8 +4067,9 @@ bool AviGetFrameImpl::decode_ffmpeg_packets_locked(LONG feed_from, LONG target_p
     if (need_flush) g_avi_av.avcodec_flush_buffers(av_ctx_);
 
     bool got_target = false;
+    g_avi_av.av_frame_unref(av_frame_);
     for (size_t i = 0; i < pkts.size(); i++) {
-        LONG cur = feed_from + (LONG)i;
+        int64_t cur = (int64_t)feed_from + (int64_t)i;
         std::vector<uint8_t> &pkt = pkts[i];
         size_t payload_sz = pkt.size();
         pkt.resize(payload_sz + AV_INPUT_BUFFER_PADDING_SIZE, 0);
@@ -3834,13 +4080,26 @@ bool AviGetFrameImpl::decode_ffmpeg_packets_locked(LONG feed_from, LONG target_p
         av_pkt_->pts = cur;
         av_pkt_->dts = cur;
 
-        if (g_avi_av.avcodec_send_packet(av_ctx_, av_pkt_) >= 0) {
-            while (g_avi_av.avcodec_receive_frame(av_ctx_, av_frame_) == 0) {
-                if (cur == target_pos) got_target = true;
+        int sr = g_avi_av.avcodec_send_packet(av_ctx_, av_pkt_);
+        av_pkt_->data = nullptr;
+        av_pkt_->size = 0;
+        if (sr >= 0) {
+            while (g_avi_av.avcodec_receive_frame(av_ctx_, av_tmp_frame_) == 0) {
+                if (cur == (int64_t)target_pos || av_tmp_frame_->pts == (int64_t)target_pos) {
+                    g_avi_av.av_frame_unref(av_frame_);
+                    g_avi_av.av_frame_move_ref(av_frame_, av_tmp_frame_);
+                    got_target = true;
+                } else {
+                    g_avi_av.av_frame_unref(av_tmp_frame_);
+                }
             }
         }
     }
     if (!got_target) return false;
+    if (av_frame_->width <= 0 || av_frame_->height <= 0 ||
+        av_frame_->width > MAX_FRAME_DIM || av_frame_->height > MAX_FRAME_DIM ||
+        av_frame_->format < 0 || !av_frame_->data[0])
+        return false;
     last_ff_pos_ = target_pos;
 
     if (dst_bih_.biBitCount != 24 && dst_bih_.biBitCount != 32) return false;
@@ -4067,6 +4326,12 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
     dst_img_size_ = dsize;
     if (dbih.biBitCount == 8) {
         palette_ = std::move(pal);
+        if (palette_.empty()) {
+            palette_.resize(256);
+            for (int i = 0; i < 256; i++) {
+                palette_[(size_t)i] = { (BYTE)i, (BYTE)i, (BYTE)i, 0 };
+            }
+        }
         dst_bih_.biClrUsed = (DWORD)palette_.size();
     } else {
         palette_ = std::move(pal); /* kept for 8->24/32 conversion, not written into out_dib_ header */
@@ -4121,7 +4386,8 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
         std::vector<uint8_t> pkt((size_t)bytes);
         if (bytes > 0) {
             LONG read_b = 0;
-            if (st->Read(lPos, 1, pkt.data(), bytes, &read_b, nullptr) != AVIERR_OK_) {
+            if (st->Read(lPos, 1, pkt.data(), bytes, &read_b, nullptr) != AVIERR_OK_ ||
+                read_b < 0 || read_b > bytes) {
                 st->Release();
                 return nullptr;
             }
@@ -4176,25 +4442,29 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
             feed_from = (kf >= 0 && kf <= lPos) ? kf : lPos;
             if (lPos - feed_from > 300) feed_from = lPos;
         }
-        /* Pre-read all required packets OUTSIDE mutex_ */
+        /* Pre-read all required packets OUTSIDE mutex_ with cumulative memory cap */
         std::vector<std::vector<uint8_t>> pkts;
-        pkts.reserve((size_t)(lPos - feed_from + 1));
+        pkts.reserve((size_t)((int64_t)lPos - (int64_t)feed_from + 1));
+        uint64_t total_pkt_bytes = 0;
         bool read_ok = true;
-        for (LONG cur = feed_from; cur <= lPos; cur++) {
+        for (int64_t cur = feed_from; cur <= (int64_t)lPos; cur++) {
             LONG bytes = 0;
-            if (st->Read(cur, 1, nullptr, 0, &bytes, nullptr) != AVIERR_OK_ ||
-                bytes < 0 || (size_t)bytes > MAX_CHUNK_BYTES) {
+            if (st->Read((LONG)cur, 1, nullptr, 0, &bytes, nullptr) != AVIERR_OK_ ||
+                bytes < 0 || (size_t)bytes > MAX_CHUNK_BYTES ||
+                total_pkt_bytes + (uint64_t)bytes > MAX_FFMPEG_PREFETCH) {
                 read_ok = false;
                 break;
             }
             std::vector<uint8_t> pkt((size_t)bytes);
             if (bytes > 0) {
                 LONG read_b = 0;
-                if (st->Read(cur, 1, pkt.data(), bytes, &read_b, nullptr) != AVIERR_OK_) {
+                if (st->Read((LONG)cur, 1, pkt.data(), bytes, &read_b, nullptr) != AVIERR_OK_ ||
+                    read_b < 0 || read_b > bytes) {
                     read_ok = false;
                     break;
                 }
                 pkt.resize((size_t)read_b);
+                total_pkt_bytes += (uint64_t)read_b;
             }
             pkts.push_back(std::move(pkt));
         }
@@ -4298,6 +4568,7 @@ struct KernelGlobalApi {
     void  *(WINAPI *GlobalLock)(HANDLE);
     BOOL   (WINAPI *GlobalUnlock)(HANDLE);
     SIZE_T (WINAPI *GlobalSize)(HANDLE);
+    HANDLE (WINAPI *GlobalFree)(HANDLE);
 };
 static KernelGlobalApi g_kglobal{};
 static pthread_once_t g_kglobal_once = PTHREAD_ONCE_INIT;
@@ -4307,6 +4578,7 @@ static void init_kglobal()
     g_kglobal.GlobalLock   = (decltype(g_kglobal.GlobalLock))tt_builtin_lookup("kernel32", "GlobalLock");
     g_kglobal.GlobalUnlock = (decltype(g_kglobal.GlobalUnlock))tt_builtin_lookup("kernel32", "GlobalUnlock");
     g_kglobal.GlobalSize   = (decltype(g_kglobal.GlobalSize))tt_builtin_lookup("kernel32", "GlobalSize");
+    g_kglobal.GlobalFree   = (decltype(g_kglobal.GlobalFree))tt_builtin_lookup("kernel32", "GlobalFree");
 }
 
 } // anonymous namespace
@@ -4490,40 +4762,41 @@ static HRESULT WINAPI tt_AVIMakeFileFromStreams(IAVIFile_ **ppfile, int nStreams
     return AVIERR_OK_;
 }
 
+static const char g_avi_filter_spec[] =
+    "All Multimedia Files\0*.avi;*.wav\0"
+    "Video for Windows (*.avi)\0*.avi\0"
+    "Waveform Audio (*.wav)\0*.wav\0"
+    "All Files (*.*)\0*.*\0";
+
 static HRESULT WINAPI tt_AVIBuildFilterW(WCHAR *szFilter, LONG cbFilter, BOOL fSaving)
 {
     (void)fSaving;
     if (!szFilter) return AVIERR_BADPARAM_;
     if (cbFilter < 2) return AVIERR_BADSIZE_;
 
-    static const char filter_spec[] =
-        "All Multimedia Files\0*.avi;*.wav\0"
-        "Video for Windows (*.avi)\0*.avi\0"
-        "Waveform Audio (*.wav)\0*.wav\0"
-        "All Files (*.*)\0*.*\0";
-    /* filter_spec already ends with \0 plus C-string NUL = double NUL */
-    size_t needed = sizeof(filter_spec);
+    /* g_avi_filter_spec already ends with \0 plus C-string NUL = double NUL */
+    size_t needed = sizeof(g_avi_filter_spec);
     if ((size_t)cbFilter < needed) {
         szFilter[0] = 0;
         szFilter[1] = 0;
         return AVIERR_BUFFERTOOSMALL_;
     }
-    for (size_t i = 0; i < needed; i++) szFilter[i] = (WCHAR)(unsigned char)filter_spec[i];
+    for (size_t i = 0; i < needed; i++) szFilter[i] = (WCHAR)(unsigned char)g_avi_filter_spec[i];
     return AVIERR_OK_;
 }
 
 static HRESULT WINAPI tt_AVIBuildFilterA(char *szFilter, LONG cbFilter, BOOL fSaving)
 {
+    (void)fSaving;
     if (!szFilter) return AVIERR_BADPARAM_;
     if (cbFilter < 2) return AVIERR_BADSIZE_;
-    std::vector<WCHAR> tmp((size_t)cbFilter);
-    HRESULT hr = tt_AVIBuildFilterW(tmp.data(), cbFilter, fSaving);
-    if (hr != AVIERR_OK_) {
+    size_t needed = sizeof(g_avi_filter_spec);
+    if ((size_t)cbFilter < needed) {
         szFilter[0] = 0;
         szFilter[1] = 0;
-        return hr;
+        return AVIERR_BUFFERTOOSMALL_;
     }
-    for (LONG i = 0; i < cbFilter; i++) szFilter[i] = tmp[(size_t)i] < 128 ? (char)tmp[(size_t)i] : '?';
+    memcpy(szFilter, g_avi_filter_spec, needed);
     return AVIERR_OK_;
 }
 
@@ -4611,11 +4884,11 @@ static HRESULT WINAPI tt_AVIMakeStreamFromClipboard(UINT cfFormat, HANDLE hGloba
             hr = AVIERR_BADFORMAT_;
         }
     } else if (cfFormat == CF_WAVE_) {
-        if (gsz >= 12 && rd_le32(ptr) == FCC_RIFF && rd_le32(ptr + 8) == FCC_WAVE) {
+        if (gsz >= 12 && rd_le32(ptr) == FCC_RIFF && rd_le32(ptr + 8) == FCC_WAVE && rd_le32(ptr + 4) >= 4) {
             uint64_t end = std::min<uint64_t>((uint64_t)gsz, 8ULL + (uint64_t)rd_le32(ptr + 4));
             std::vector<uint8_t> fmt, data;
             uint64_t pos = 12;
-            while (end - pos >= 8) {
+            while (pos <= end && end - pos >= 8) {
                 DWORD fcc = rd_le32(ptr + pos);
                 DWORD sz  = rd_le32(ptr + pos + 4);
                 if ((uint64_t)sz > end - (pos + 8)) break;
@@ -4708,17 +4981,16 @@ static LONG WINAPI tt_AVIStreamSampleToTime(IAVIStream_ *pavi, LONG lSample)
     if (!pavi) return -1;
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_ || si.dwRate == 0) return -1;
-    int64_t start = (int64_t)si.dwStart;
-    int64_t end   = start + (int64_t)si.dwLength;
-    int64_t s = lSample;
-    if (s < start) s = start;
-    if (s > end)   s = end;
-    if (s <= 0 || si.dwScale == 0) return 0;
+    if (si.dwScale == 0 || lSample == 0) return 0;
 
-    uint64_t num = (uint64_t)s * (uint64_t)si.dwScale * 1000ULL;
-    uint64_t den = (uint64_t)si.dwRate;
-    if (si.dwRate / si.dwScale >= 1000) num += den - 1;
-    uint64_t ms = num / den;
+    bool neg = (lSample < 0);
+    uint64_t mag = neg ? (uint64_t)(-(int64_t)lSample) : (uint64_t)lSample;
+    bool round_up = (si.dwRate / si.dwScale >= 1000);
+    uint64_t scale_ms = (uint64_t)si.dwScale * 1000ULL;
+    uint64_t ms = muldiv_u64(mag, scale_ms, (uint64_t)si.dwRate, !neg && round_up);
+    if (neg) {
+        return ms >= (uint64_t)INT32_MAX + 1ULL ? INT32_MIN : -(LONG)ms;
+    }
     return ms > (uint64_t)INT32_MAX ? INT32_MAX : (LONG)ms;
 }
 
@@ -4727,16 +4999,11 @@ static LONG WINAPI tt_AVIStreamTimeToSample(IAVIStream_ *pavi, LONG lTime)
     if (!pavi || lTime < 0) return -1;
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_ || si.dwScale == 0) return -1;
+    if (lTime == 0 || si.dwRate == 0) return 0;
 
     uint64_t den = (uint64_t)si.dwScale * 1000ULL;
-    uint64_t num = (uint64_t)si.dwRate * (uint64_t)lTime;
-    if (si.dwRate / si.dwScale >= 1000) num += den - 1;
-    uint64_t sample = num / den;
-
-    uint64_t start = (uint64_t)si.dwStart;
-    uint64_t end   = start + (uint64_t)si.dwLength;
-    if (sample < start) sample = start;
-    if (sample > end)   sample = end;
+    bool round_up = (si.dwRate / si.dwScale >= 1000);
+    uint64_t sample = muldiv_u64((uint64_t)si.dwRate, (uint64_t)lTime, den, round_up);
     return sample > (uint64_t)INT32_MAX ? INT32_MAX : (LONG)sample;
 }
 
@@ -4885,15 +5152,18 @@ static INT_PTR WINAPI tt_AVISaveOptions(HANDLE hwnd, UINT uFlags, int nStreams, 
 static HRESULT WINAPI tt_AVISaveOptionsFree(int nStreams, AVICOMPRESSOPTIONS_ **plpOptions)
 {
     if (nStreams < 0 || (nStreams > 0 && !plpOptions)) return AVIERR_BADPARAM_;
+    pthread_once(&g_kglobal_once, init_kglobal);
     for (int i = 0; i < nStreams; i++) {
         if (!plpOptions[i]) continue;
         if (plpOptions[i]->lpFormat) {
-            tt_heap_free(plpOptions[i]->lpFormat);
+            if (g_kglobal.GlobalFree) g_kglobal.GlobalFree((HANDLE)plpOptions[i]->lpFormat);
+            else tt_heap_free(plpOptions[i]->lpFormat);
             plpOptions[i]->lpFormat = nullptr;
             plpOptions[i]->cbFormat = 0;
         }
         if (plpOptions[i]->lpParms) {
-            tt_heap_free(plpOptions[i]->lpParms);
+            if (g_kglobal.GlobalFree) g_kglobal.GlobalFree((HANDLE)plpOptions[i]->lpParms);
+            else tt_heap_free(plpOptions[i]->lpParms);
             plpOptions[i]->lpParms = nullptr;
             plpOptions[i]->cbParms = 0;
         }
@@ -4967,6 +5237,7 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
                 LONG got_b = 0, got_s = 0;
                 hr = src_streams[(size_t)i]->Read((LONG)pos, 1, need ? buf.data() : nullptr, need, &got_b, &got_s);
                 if (hr != AVIERR_OK_) break;
+                if (got_b < 0 || got_b > need) { hr = AVIERR_INTERNAL_; break; }
                 DWORD flags = (src_streams[(size_t)i]->FindSample((LONG)pos, FIND_PREV_ | FIND_KEY_) == (LONG)pos) ? AVIIF_KEYFRAME_ : 0;
                 hr = dst_streams[(size_t)i]->Write((LONG)out_pos, 1, got_b ? buf.data() : nullptr, got_b, flags, nullptr, nullptr);
                 if (hr == AVIERR_OK_ && lpfnCallback && si.dwLength > 0) {
@@ -4984,6 +5255,7 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
                 LONG got_b = 0, got_s = 0;
                 hr = src_streams[(size_t)i]->Read((LONG)pos, (LONG)take, buf.data(), (LONG)need, &got_b, &got_s);
                 if (hr != AVIERR_OK_ || got_s <= 0) break;
+                if (got_b < 0 || (uint64_t)got_b > need || got_s > take) { hr = AVIERR_INTERNAL_; break; }
                 hr = dst_streams[(size_t)i]->Write((LONG)out_pos, got_s, buf.data(), got_b, AVIIF_KEYFRAME_, nullptr, nullptr);
                 pos += got_s;
                 out_pos += got_s;
