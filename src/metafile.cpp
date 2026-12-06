@@ -564,7 +564,7 @@ static WINAPI UINT tt_GetEnhMetaFileDescriptionW(HGDIOBJ h, UINT n, WCHAR *out)
     UINT nd = get32(&m->data[60]), off = get32(&m->data[64]);
     if (!nd || !off || (uint64_t)off + (uint64_t)nd * 2 > m->data.size()) return 0;   /* 64-bit: a huge count must not wrap past the check */
     if (!out) return nd;
-    UINT c = n < nd ? n : nd; if (c) memcpy(out, m->data.data() + off, c * 2);
+    UINT c = n < nd ? n : nd; if (c) memcpy(out, m->data.data() + off, (size_t)c * 2);
     return c;
 }
 static WINAPI UINT tt_GetEnhMetaFileDescriptionA(HGDIOBJ h, UINT n, char *out)
@@ -589,11 +589,12 @@ static WINAPI UINT tt_GetEnhMetaFilePaletteEntries(HGDIOBJ h, UINT n, void *out)
     if (!out) return np;
     for (size_t off = 0; off + 8 <= m->data.size(); ) {
         DWORD t = get32(&m->data[off]), sz = get32(&m->data[off + 4]);
-        if (sz < 8 || off + sz > m->data.size()) break;
+        if (sz < 8 || sz > m->data.size() - off) break;
         if (t == 14 && sz >= 20) {
             UINT have = get32(&m->data[off + 8]), at = get32(&m->data[off + 12]);
             UINT c = n < have ? n : have;
-            if (c && (uint64_t)off + at + (uint64_t)c * 4 <= m->data.size()) memcpy(out, m->data.data() + off + at, c * 4);
+            if (!c || (uint64_t)off + at + (uint64_t)c * 4 > m->data.size()) return 0;
+            memcpy(out, m->data.data() + off + at, (size_t)c * 4);
             return c;
         }
         off += sz;

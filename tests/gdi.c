@@ -209,6 +209,12 @@ static void test_metafiles(void)
         PALETTEENTRY pe = { 0 };
         CHECK(ep && GetEnhMetaFilePaletteEntries(ep, 0, &pe) == 0 && GetEnhMetaFilePaletteEntries(ep, 1, &pe) == 0);
         if (ep) DeleteEnhMetaFile(ep);
+        /* M1: malformed EMR_EOF claiming 1 palette entry past buffer end must return 0 (not 1) without touching out */
+        d = 1; memcpy(buf + 96, &d, 4);       /* nPalEntries in EOF = 1, offPalEntries still 20 == end */
+        HENHMETAFILE ep2 = SetEnhMetaFileBits(sizeof buf, buf);
+        memset(&pe, 0xAA, sizeof pe);
+        CHECK(ep2 && GetEnhMetaFilePaletteEntries(ep2, 1, &pe) == 0 && pe.peRed == 0xAA && pe.peFlags == 0xAA);
+        if (ep2) DeleteEnhMetaFile(ep2);
     }
     RECT all = { 0, 0, 64, 64 };
     PatBlt(dc, 0, 0, 64, 64, WHITENESS);
