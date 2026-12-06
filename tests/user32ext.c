@@ -1785,6 +1785,148 @@ static void test_wmsize_state_machine(void)
     DestroyWindow(f);
 }
 
+/* Topic 390: GetKeyboardLayout per-thread, GetThreadDesktop/OpenInputDesktop, IsHungAppWindow, GetCurrentMonitorTopologyId */
+struct kbd_desk_arg {
+    HANDLE ready, go_exit;
+    HKL init_hkl, after_hkl, target_hkl;
+    HDESK assign_desk, seen_desk;
+    DWORD tid;
+};
+static DWORD WINAPI kbd_desk_worker(void *p)
+{
+    struct kbd_desk_arg *a = (struct kbd_desk_arg *)p;
+    a->tid = GetCurrentThreadId();
+    a->init_hkl = GetKeyboardLayout(0);
+    if (a->target_hkl) ActivateKeyboardLayout(a->target_hkl, 0);
+    a->after_hkl = GetKeyboardLayout(0);
+    if (a->assign_desk) SetThreadDesktop(a->assign_desk);
+    a->seen_desk = GetThreadDesktop(GetCurrentThreadId());
+    SetEvent(a->ready);
+    WaitForSingleObject(a->go_exit, 5000);
+    return 0;
+}
+struct hung_arg {
+    HWND hwnd;
+    HANDLE ready, go_pump, pumped, go_exit;
+};
+static DWORD WINAPI hung_worker(void *p)
+{
+    struct hung_arg *a = (struct hung_arg *)p;
+    a->hwnd = CreateWindowExW(0, L"STATIC", L"hung", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+    SetEvent(a->ready);
+    /* Sit un-pumped until main thread observes IsHungAppWindow == TRUE (>5s) */
+    WaitForSingleObject(a->go_pump, 10000);
+    MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    SetEvent(a->pumped);
+    WaitForSingleObject(a->go_exit, 5000);
+    DestroyWindow(a->hwnd);
+    return 0;
+}
+static void test_topic_390_user32(void)
+{
+    /* 1. Per-thread GetKeyboardLayout + invalid thread ID */
+    HKL orig = GetKeyboardLayout(0);
+    CHECK(orig != NULL && GetKeyboardLayout(GetCurrentThreadId()) == orig);
+    SetLastError(0xdeadbeef);
+    CHECK(GetKeyboardLayout(0x7FFFFFFF) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    HKL hkl_de = LoadKeyboardLayoutW(L"00000407", 0);
+    HKL hkl_us = LoadKeyboardLayoutW(L"00000409", 0);
+    CHECK(hkl_de != NULL && hkl_us != NULL);
+    ActivateKeyboardLayout(hkl_de, 0);
+    CHECK(GetKeyboardLayout(0) == hkl_de);
+
+    /* 2. GetThreadDesktop / OpenInputDesktop / SwitchDesktop / CloseDesktop */
+    SetLastError(0xdeadbeef);
+    CHECK(GetThreadDesktop(0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetThreadDesktop(0x7FFFFFFF) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    HDESK main_desk = GetThreadDesktop(GetCurrentThreadId());
+    CHECK(main_desk != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(OpenInputDesktop(0x80, FALSE, DESKTOP_READOBJECTS) == NULL && GetLastError() == ERROR_INVALID_FLAGS);
+    HDESK inp = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    CHECK(inp != NULL);
+    DWORD io = 0, need = 0;
+    CHECK(GetUserObjectInformationW(inp, UOI_IO, &io, sizeof io, &need) && io == 1);
+    CHECK(CloseDesktop(inp));
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseDesktop((HDESK)GetProcessWindowStation()) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseWindowStation((HWINSTA)main_desk) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    HDESK alt = CreateDesktopW(L"Topic390AltDesk", NULL, NULL, 0, GENERIC_ALL, NULL);
+    CHECK(alt != NULL && alt != main_desk);
+
+    struct kbd_desk_arg ka;
+    memset(&ka, 0, sizeof ka);
+    ka.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ka.go_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ka.target_hkl = hkl_us;
+    ka.assign_desk = alt;
+    HANDLE kth = CreateThread(NULL, 0, kbd_desk_worker, &ka, 0, NULL);
+    CHECK(WaitForSingleObject(ka.ready, 5000) == WAIT_OBJECT_0);
+    CHECK(ka.after_hkl == hkl_us);
+    CHECK(GetKeyboardLayout(ka.tid) == hkl_us);
+    CHECK(GetKeyboardLayout(GetCurrentThreadId()) == hkl_de);
+    CHECK(GetThreadDesktop(ka.tid) == alt && ka.seen_desk == alt);
+    CHECK(GetThreadDesktop(GetCurrentThreadId()) == main_desk);
+
+    CHECK(SwitchDesktop(alt));
+    HDESK inp2 = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    CHECK(inp2 == alt);
+    io = 0;
+    CHECK(GetUserObjectInformationW(inp2, UOI_IO, &io, sizeof io, &need) && io == 1);
+    CHECK(CloseDesktop(inp2));
+    CHECK(SwitchDesktop(main_desk));
+
+    SetEvent(ka.go_exit);
+    CHECK(WaitForSingleObject(kth, 5000) == WAIT_OBJECT_0);
+    CloseHandle(kth); CloseHandle(ka.ready); CloseHandle(ka.go_exit);
+    /* Exited thread ID is now rejected by both GetKeyboardLayout and GetThreadDesktop */
+    CHECK(GetKeyboardLayout(ka.tid) == NULL);
+    CHECK(GetThreadDesktop(ka.tid) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(CloseDesktop(alt));
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseDesktop(alt) && GetLastError() == ERROR_INVALID_HANDLE);
+    ActivateKeyboardLayout(orig, 0);
+
+    /* 3. IsHungAppWindow: invalid HWND, desktop, active vs hung (>5s) vs freshly pumped */
+    SetLastError(0xdeadbeef);
+    CHECK(!IsHungAppWindow(NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!IsHungAppWindow((HWND)(ULONG_PTR)0xdeadbeef) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(!IsHungAppWindow(GetDesktopWindow()));
+
+    struct hung_arg ha;
+    memset(&ha, 0, sizeof ha);
+    ha.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ha.go_pump = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ha.pumped = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ha.go_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE hth = CreateThread(NULL, 0, hung_worker, &ha, 0, NULL);
+    CHECK(WaitForSingleObject(ha.ready, 5000) == WAIT_OBJECT_0 && ha.hwnd != NULL);
+    CHECK(!IsHungAppWindow(ha.hwnd));
+    Sleep(5200);
+    CHECK(IsHungAppWindow(ha.hwnd));
+    SetEvent(ha.go_pump);
+    CHECK(WaitForSingleObject(ha.pumped, 5000) == WAIT_OBJECT_0);
+    CHECK(!IsHungAppWindow(ha.hwnd));
+    SetEvent(ha.go_exit);
+    CHECK(WaitForSingleObject(hth, 5000) == WAIT_OBJECT_0);
+    CloseHandle(hth); CloseHandle(ha.ready); CloseHandle(ha.go_pump); CloseHandle(ha.pumped); CloseHandle(ha.go_exit);
+
+    /* 4. GetCurrentMonitorTopologyId */
+    typedef UINT (WINAPI *topo_fn)(void);
+    topo_fn pGetTopo = (topo_fn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCurrentMonitorTopologyId");
+    CHECK(pGetTopo != NULL);
+    if (pGetTopo) {
+        UINT id1 = pGetTopo(), id2 = pGetTopo();
+        CHECK(id1 != 0 && id2 == id1);
+    }
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -2248,6 +2390,7 @@ int main(void)
         DestroyWindow(gw);
     }
     test_wmsize_state_machine();
+    test_topic_390_user32();
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

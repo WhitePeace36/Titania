@@ -1721,6 +1721,126 @@ static void test_overflow_and_ub_safety(void)
     }
 }
 
+/* Topic 390: GetMetaRgn/SetMetaRgn + SaveDC/RestoreDC, GdiSetBatchLimit/GdiGetBatchLimit, GetICMProfileA/W */
+static DWORD WINAPI batch_limit_worker(void *p)
+{
+    DWORD *out = (DWORD *)p;
+    out[0] = GdiGetBatchLimit();
+    out[1] = GdiSetBatchLimit(3);
+    out[2] = GdiGetBatchLimit();
+    return 0;
+}
+static void test_topic_390_gdi(void)
+{
+    /* 1. GetMetaRgn / SetMetaRgn / GetRandomRgn + SaveDC / RestoreDC + real clipping */
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateCompatibleBitmap(dc, 100, 100);
+    HGDIOBJ old = SelectObject(dc, bm);
+    HRGN out = CreateRectRgn(0, 0, 1, 1);
+    RECT box;
+
+    CHECK(GetMetaRgn(NULL, out) == -1);
+    CHECK(GetMetaRgn(dc, NULL) == -1);
+    CHECK(SetMetaRgn(NULL) == 0);
+    CHECK(GetMetaRgn(dc, out) == 0);
+    CHECK(GetRandomRgn(dc, out, 2 /* METARGN */) == 0);
+    CHECK(GetRandomRgn(dc, out, 3 /* APIRGN */) == 0);
+
+    int saved0 = SaveDC(dc);
+    CHECK(saved0 > 0);
+    HRGN r1 = CreateRectRgn(10, 10, 50, 50);
+    CHECK(SelectClipRgn(dc, r1) == SIMPLEREGION);
+    CHECK(SetMetaRgn(dc) == SIMPLEREGION);
+    CHECK(GetClipRgn(dc, out) == 0);   /* SetMetaRgn resets clip region to null */
+    CHECK(GetMetaRgn(dc, out) == 1 && GetRgnBox(out, &box) == SIMPLEREGION &&
+          box.left == 10 && box.top == 10 && box.right == 50 && box.bottom == 50);
+    CHECK(GetRandomRgn(dc, out, 2 /* METARGN */) == 1);
+    CHECK(PtVisible(dc, 25, 25) && !PtVisible(dc, 5, 5) && !PtVisible(dc, 60, 60));
+
+    int saved1 = SaveDC(dc);
+    CHECK(saved1 > saved0);
+    HRGN r2 = CreateRectRgn(30, 30, 80, 80);
+    CHECK(SelectClipRgn(dc, r2) == SIMPLEREGION);
+    CHECK(GetRandomRgn(dc, out, 3 /* APIRGN */) == 1 && GetRgnBox(out, &box) == SIMPLEREGION &&
+          box.left == 30 && box.top == 30 && box.right == 50 && box.bottom == 50);
+    CHECK(SetMetaRgn(dc) == SIMPLEREGION);
+    CHECK(GetClipRgn(dc, out) == 0);
+    CHECK(GetMetaRgn(dc, out) == 1 && GetRgnBox(out, &box) == SIMPLEREGION &&
+          box.left == 30 && box.top == 30 && box.right == 50 && box.bottom == 50);
+    CHECK(PtVisible(dc, 40, 40) && !PtVisible(dc, 20, 20));
+
+    /* RestoreDC restores prior meta region, then restores no-meta state */
+    CHECK(RestoreDC(dc, saved1));
+    CHECK(GetMetaRgn(dc, out) == 1 && GetRgnBox(out, &box) == SIMPLEREGION &&
+          box.left == 10 && box.top == 10 && box.right == 50 && box.bottom == 50);
+    CHECK(RestoreDC(dc, saved0));
+    CHECK(GetMetaRgn(dc, out) == 0);
+    CHECK(PtVisible(dc, 5, 5));
+
+    DeleteObject(r1); DeleteObject(r2); DeleteObject(out);
+
+    /* 2. GdiSetBatchLimit / GdiGetBatchLimit (per-thread, 0 -> 20, reject > 20) */
+    DWORD init_lim = GdiGetBatchLimit();
+    CHECK(init_lim == 20);
+    CHECK(GdiSetBatchLimit(7) == 20 && GdiGetBatchLimit() == 7);
+    CHECK(GdiSetBatchLimit(1) == 7 && GdiGetBatchLimit() == 1);
+    CHECK(GdiSetBatchLimit(0) == 1 && GdiGetBatchLimit() == 20);
+    SetLastError(0xdeadbeef);
+    CHECK(GdiSetBatchLimit(21) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && GdiGetBatchLimit() == 20);
+    CHECK(GdiSetBatchLimit(9) == 20 && GdiGetBatchLimit() == 9);
+    DWORD t_out[3] = { 0, 0, 0 };
+    HANDLE th = CreateThread(NULL, 0, batch_limit_worker, t_out, 0, NULL);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    CHECK(t_out[0] == 20 && t_out[1] == 20 && t_out[2] == 3);
+    CHECK(GdiGetBatchLimit() == 9);
+    GdiSetBatchLimit(0);
+
+    /* 3. GetICMProfileW / GetICMProfileA validation & exact buffer sizing */
+    static const WCHAR want_w[] = L"C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+    static const char  want_a[] = "C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+    const DWORD need_len = (DWORD)(sizeof(want_a));   /* 69 incl. NUL */
+    WCHAR wbuf[128]; char abuf[128];
+    DWORD n = 128;
+
+    SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileW(NULL, &n, wbuf) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileA(NULL, &n, abuf) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileW(dc, NULL, wbuf) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileA(dc, NULL, abuf) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* Size query with NULL output buffer */
+    n = 0; SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileW(dc, &n, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == need_len);
+    n = 0; SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileA(dc, &n, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == need_len);
+
+    /* One character short of NUL: fails with ERROR_INSUFFICIENT_BUFFER, leaves buffer intact */
+    wbuf[0] = L'Z'; n = need_len - 1; SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileW(dc, &n, wbuf) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == need_len && wbuf[0] == L'Z');
+    abuf[0] = 'Z'; n = need_len - 1; SetLastError(0xdeadbeef);
+    CHECK(!GetICMProfileA(dc, &n, abuf) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == need_len && abuf[0] == 'Z');
+
+    /* Exact fit */
+    memset(wbuf, 0xCC, sizeof wbuf); n = need_len;
+    CHECK(GetICMProfileW(dc, &n, wbuf) && n == need_len && !wcscmp(wbuf, want_w));
+    memset(abuf, 0xCC, sizeof abuf); n = need_len;
+    CHECK(GetICMProfileA(dc, &n, abuf) && n == need_len && !strcmp(abuf, want_a));
+
+    /* Larger buffer */
+    n = 128;
+    CHECK(GetICMProfileW(dc, &n, wbuf) && n == need_len && !wcscmp(wbuf, want_w));
+    n = 128;
+    CHECK(GetICMProfileA(dc, &n, abuf) && n == need_len && !strcmp(abuf, want_a));
+
+    SelectObject(dc, old);
+    DeleteObject(bm);
+    DeleteDC(dc);
+}
+
 int main(void)
 {
     test_ext_create_region();
@@ -2084,6 +2204,7 @@ int main(void)
     test_gamma_ramp();
     test_uxtheme();
     test_overflow_and_ub_safety();
+    test_topic_390_gdi();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

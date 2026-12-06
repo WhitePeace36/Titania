@@ -1134,6 +1134,185 @@ static void test_msg_waiting_gating(void)
     CloseHandle(th); CloseHandle(a.ready); CloseHandle(a.go_wait); CloseHandle(a.wait_done); CloseHandle(a.done);
 }
 
+/* Topic 390: InSendMessage / InSendMessageEx / ReplyMessage cross-thread & nested behavior */
+#ifndef ISMEX_NOSEND
+#define ISMEX_NOSEND   0x00000000
+#define ISMEX_SEND     0x00000001
+#define ISMEX_NOTIFY   0x00000002
+#define ISMEX_CALLBACK 0x00000004
+#define ISMEX_REPLIED  0x00000008
+#endif
+struct ismex_ctx {
+    HWND hwnd;
+    HANDLE ready, ev_unblocked, ev_done;
+    DWORD seen_same_ex, seen_send_ex, seen_send_rsvd, seen_reply_before, seen_reply_after, seen_smto_ex;
+    DWORD seen_notify_ex, seen_cb_ex, seen_cb_after, seen_cb_null_ex;
+    DWORD seen_outer_before, seen_inner_ex, seen_outer_after;
+    BOOL seen_same_in, seen_send_in, seen_notify_in, seen_cb_in;
+    BOOL reply_rc1, reply_rc2, reply_same_rc, reply_out_rc;
+    LRESULT cb_result;
+    int cb_calls;
+    HWND peer_hwnd;
+};
+static struct ismex_ctx *g_ismex;
+static void CALLBACK ismex_async_cb(HWND h, UINT m, ULONG_PTR data, LRESULT res)
+{
+    struct ismex_ctx *c = (struct ismex_ctx *)data;
+    (void)h; (void)m;
+    c->cb_result = res;
+    c->cb_calls++;
+}
+static LRESULT CALLBACK ismex_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    struct ismex_ctx *c = g_ismex;
+    if (m == WM_USER + 201) {
+        c->seen_same_in = InSendMessage();
+        c->seen_same_ex = InSendMessageEx(NULL);
+        c->reply_same_rc = ReplyMessage(99);
+        return 201;
+    }
+    if (m == WM_USER + 202) {
+        c->seen_send_in = InSendMessage();
+        c->seen_send_ex = InSendMessageEx(NULL);
+        c->seen_send_rsvd = InSendMessageEx((void *)(ULONG_PTR)1);
+        return 0x2020;
+    }
+    if (m == WM_USER + 203) {
+        c->seen_reply_before = InSendMessageEx(NULL);
+        c->reply_rc1 = ReplyMessage(0x12345);
+        c->seen_reply_after = InSendMessageEx(NULL);
+        c->reply_rc2 = ReplyMessage(0x99999);
+        /* Sender MUST already be unblocked by ReplyMessage(0x12345) before we return! */
+        WaitForSingleObject(c->ev_unblocked, 5000);
+        return 0x55555;
+    }
+    if (m == WM_USER + 204) {
+        c->seen_smto_ex = InSendMessageEx(NULL);
+        ReplyMessage(0x777);
+        return 0x888;
+    }
+    if (m == WM_USER + 205) {
+        c->seen_notify_in = InSendMessage();
+        c->seen_notify_ex = InSendMessageEx(NULL);
+        return 0;
+    }
+    if (m == WM_USER + 206) {
+        c->seen_cb_in = InSendMessage();
+        c->seen_cb_ex = InSendMessageEx(NULL);
+        ReplyMessage(0x4242);
+        c->seen_cb_after = InSendMessageEx(NULL);
+        return 0x9999;
+    }
+    if (m == WM_USER + 207) {
+        c->seen_cb_null_ex = InSendMessageEx(NULL);
+        return 0;
+    }
+    if (m == WM_USER + 208) {
+        /* Outer cross-thread SendMessage: calls peer_hwnd on sender thread, which sends WM_USER+209 back here */
+        c->seen_outer_before = InSendMessageEx(NULL);
+        SendMessageW(c->peer_hwnd, WM_USER + 210, 0, 0);
+        c->seen_outer_after = InSendMessageEx(NULL);
+        return 0xA001;
+    }
+    if (m == WM_USER + 209) {
+        c->seen_inner_ex = InSendMessageEx(NULL);
+        ReplyMessage(0xB002);
+        return 0xB999;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static LRESULT CALLBACK ismex_peer_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_USER + 210) {
+        LRESULT r = SendMessageW(g_ismex->hwnd, WM_USER + 209, 0, 0);
+        return r;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI ismex_receiver_thread(void *p)
+{
+    struct ismex_ctx *c = (struct ismex_ctx *)p;
+    WNDCLASSW wc = { 0, ismex_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"IsmexRecv" };
+    RegisterClassW(&wc);
+    c->hwnd = CreateWindowW(L"IsmexRecv", L"r", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+    /* Same-thread SendMessage before signalling ready */
+    SendMessageW(c->hwnd, WM_USER + 201, 0, 0);
+    SetEvent(c->ready);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) DispatchMessageW(&msg);
+    DestroyWindow(c->hwnd);
+    SetEvent(c->ev_done);
+    return 0;
+}
+static void test_in_send_message_and_reply(void)
+{
+    struct ismex_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    g_ismex = &ctx;
+    /* Outside any cross-thread send */
+    CHECK(!InSendMessage());
+    CHECK(InSendMessageEx(NULL) == ISMEX_NOSEND);
+    CHECK(InSendMessageEx((void *)(ULONG_PTR)1) == ISMEX_NOSEND);
+    ctx.reply_out_rc = ReplyMessage(123);
+    CHECK(!ctx.reply_out_rc);
+
+    WNDCLASSW pwc = { 0, ismex_peer_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"IsmexPeer" };
+    RegisterClassW(&pwc);
+    ctx.peer_hwnd = CreateWindowW(L"IsmexPeer", L"p", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+    ctx.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.ev_unblocked = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.ev_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, ismex_receiver_thread, &ctx, 0, NULL);
+    CHECK(WaitForSingleObject(ctx.ready, 5000) == WAIT_OBJECT_0 && ctx.hwnd != NULL);
+
+    /* Same-thread SendMessage */
+    CHECK(!ctx.seen_same_in && ctx.seen_same_ex == ISMEX_NOSEND && !ctx.reply_same_rc);
+
+    /* Cross-thread SendMessage without ReplyMessage */
+    CHECK(SendMessageW(ctx.hwnd, WM_USER + 202, 0, 0) == 0x2020);
+    CHECK(ctx.seen_send_in && ctx.seen_send_ex == ISMEX_SEND && ctx.seen_send_rsvd == ISMEX_NOSEND);
+
+    /* Cross-thread SendMessage with early ReplyMessage unblocking sender immediately */
+    LRESULT r = SendMessageW(ctx.hwnd, WM_USER + 203, 0, 0);
+    CHECK(r == 0x12345);
+    CHECK(ctx.seen_reply_before == ISMEX_SEND && ctx.reply_rc1);
+    CHECK(ctx.seen_reply_after == (ISMEX_SEND | ISMEX_REPLIED) && ctx.reply_rc2);
+    SetEvent(ctx.ev_unblocked);
+
+    /* Cross-thread SendMessageTimeout with ReplyMessage */
+    DWORD_PTR smto_res = 0;
+    CHECK(SendMessageTimeoutW(ctx.hwnd, WM_USER + 204, 0, 0, SMTO_NORMAL, 5000, &smto_res) != 0);
+    CHECK(smto_res == 0x777 && ctx.seen_smto_ex == ISMEX_SEND);
+
+    /* Cross-thread SendNotifyMessage */
+    CHECK(SendNotifyMessageW(ctx.hwnd, WM_USER + 205, 0, 0));
+    /* Cross-thread SendMessageCallback with ReplyMessage + NULL-callback variant */
+    CHECK(SendMessageCallbackW(ctx.hwnd, WM_USER + 206, 0, 0, ismex_async_cb, (ULONG_PTR)&ctx));
+    CHECK(SendMessageCallbackW(ctx.hwnd, WM_USER + 207, 0, 0, NULL, 0));
+    /* Sync barrier + pump callback reply on sender thread */
+    CHECK(SendMessageW(ctx.hwnd, WM_USER + 202, 0, 0) == 0x2020);
+    DWORD t0 = GetTickCount();
+    while (ctx.cb_calls == 0 && GetTickCount() - t0 < 2000) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        Sleep(5);
+    }
+    CHECK(ctx.seen_notify_in && ctx.seen_notify_ex == ISMEX_NOTIFY);
+    CHECK(ctx.seen_cb_in && ctx.seen_cb_ex == ISMEX_CALLBACK && ctx.seen_cb_after == (ISMEX_CALLBACK | ISMEX_REPLIED));
+    CHECK(ctx.cb_calls == 1 && ctx.cb_result == 0x4242);
+    CHECK(ctx.seen_cb_null_ex == ISMEX_CALLBACK);
+
+    /* Nested cross-thread SendMessage: inner frame does not clobber outer frame */
+    CHECK(SendMessageW(ctx.hwnd, WM_USER + 208, 0, 0) == 0xA001);
+    CHECK(ctx.seen_outer_before == ISMEX_SEND && ctx.seen_inner_ex == ISMEX_SEND && ctx.seen_outer_after == ISMEX_SEND);
+
+    PostMessageW(ctx.hwnd, WM_QUIT, 0, 0);
+    CHECK(WaitForSingleObject(ctx.ev_done, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    DestroyWindow(ctx.peer_hwnd);
+    CloseHandle(th); CloseHandle(ctx.ready); CloseHandle(ctx.ev_unblocked); CloseHandle(ctx.ev_done);
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -1165,6 +1344,7 @@ int main(int argc, char **argv)
         test_msgwait_exit_and_unwind();
         test_wake_sleeping_and_cursor_stress();
         test_msg_waiting_gating();
+        test_in_send_message_and_reply();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);
