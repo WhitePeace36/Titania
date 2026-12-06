@@ -16,7 +16,8 @@ int main(int argc, char **argv)
 #else
     const char *name = "steamclient.dll";
 #endif
-    char env[8];
+    char env[32];
+    SetEnvironmentVariableA("TT_LSTEAMCLIENT_DLLMAIN", NULL);
     HMODULE m = LoadLibraryA(name);
     if (disabled) {
 #ifdef _WIN64
@@ -33,10 +34,14 @@ int main(int argc, char **argv)
         int (*ci)(void) = (int (*)(void))GetProcAddress(m, "CreateInterface");
         int (*cb)(void) = (int (*)(void))GetProcAddress(m, "Steam_BGetCallback");
         int (*only)(void) = (int (*)(void))GetProcAddress(m, "OnlyInWindowsClient");
-        CHECK(ci && ci() == 2 && cb && cb() == 2);                /* redirected to lsteamclient */
+        CHECK(ci && ci() == 2 && cb && cb() == 2);                /* redirected to lsteamclient (and its DllMain ran) */
         CHECK(only && only() == 7);                               /* not in lsteamclient: untouched */
-        CHECK(GetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", env, sizeof env) == 0);   /* DllMain skipped */
+        CHECK(GetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", env, sizeof env) == 0);   /* client DllMain skipped */
+        CHECK(GetEnvironmentVariableA("TT_LSTEAMCLIENT_DLLMAIN", env, sizeof env) > 0 && !strcmp(env, "attached"));
         CHECK(GetModuleHandleA("lsteamclient.dll") != NULL);
+        CHECK(FreeLibrary(m));
+        CHECK(GetEnvironmentVariableA("TT_LSTEAMCLIENT_DLLMAIN", env, sizeof env) > 0 && !strcmp(env, "detached"));
+        CHECK(GetModuleHandleA("lsteamclient.dll") == NULL);
     }
     if (!fails) printf("STEAMCLIENT OK\n");
     return fails;

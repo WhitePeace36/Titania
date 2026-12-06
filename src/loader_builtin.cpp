@@ -38,7 +38,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
-    { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "loadperf", "loadperf" }, { "wmi", "kernel32" }, { "tdh", "tdh" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
+    { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "loadperf", "loadperf" }, { "wmi", "kernel32" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
     { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" },
     { "mpr", "mpr" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */

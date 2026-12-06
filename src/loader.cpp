@@ -2645,7 +2645,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (ierr == 193 || (!skip_imports && !resolve_imports(m, &ierr))) {
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
-                module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
+                module_unlink(m);
+                for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
+                free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
+                pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             protect_sections(m);
             if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
@@ -2683,22 +2686,27 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
  * (one reference) the first time one of m's forwarders names it, released when m unloads. */
 static bool init_module(tt_module *m);
-static __thread std::vector<tt_module *> *fwd_sink;   /* active GetProcAddress: targets newly loaded by forwarders */
-tt_loader::FwdAttachGuard::FwdAttachGuard() : prev(fwd_sink), active(true) { fwd_sink = &targets; }
-void tt_loader::FwdAttachGuard::attach()
-{
-    if (active) { fwd_sink = prev; active = false; }
-    if (targets.empty()) return;
-    std::vector<tt_module *> local;
-    local.swap(targets);
-    pthread_mutex_lock(&tt_loader_lock);
-    loader_mirror_enter();
-    for (tt_module *t : local) init_module(t);
-    loader_mirror_leave();
-    for (tt_module *t : local) release_module(t);
-    pthread_mutex_unlock(&tt_loader_lock);
-}
-tt_loader::FwdAttachGuard::~FwdAttachGuard() { attach(); }
+static __thread std::vector<tt_module *> *fwd_sink;   /* active tt_get_proc_address: targets newly loaded by forwarders */
+struct FwdAttachGuard {
+    std::vector<tt_module *> targets;
+    std::vector<tt_module *> *prev;
+    bool active;
+    FwdAttachGuard() : prev(fwd_sink), active(true) { fwd_sink = &targets; }
+    ~FwdAttachGuard() { attach(); }
+    void attach()
+    {
+        if (active) { fwd_sink = prev; active = false; }
+        if (targets.empty()) return;
+        std::vector<tt_module *> local;
+        local.swap(targets);
+        pthread_mutex_lock(&tt_loader_lock);
+        loader_mirror_enter();
+        for (tt_module *t : local) init_module(t);
+        loader_mirror_leave();
+        for (tt_module *t : local) release_module(t);
+        pthread_mutex_unlock(&tt_loader_lock);
+    }
+};
 
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
@@ -2709,12 +2717,19 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
         t = tt::find_module_by_name_locked(dll);
         bool have = t == m;
         for (int i = 0; t && !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == t;
-        if (!have && (t = tt_load_library(dll, NULL)) && t != m) {
-            tt_module **n = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *n);
-            if (n) {
-                m->fwd_deps = n; n[m->nfwd_deps++] = t;
-                if (fwd_sink) { t->refcount++; fwd_sink->push_back(t); }
-            } else tt_free_library((HMODULE)t->base);
+        if (!have && (t = tt_load_library(dll, NULL))) {
+            bool dup = (t == m);
+            for (int i = 0; !dup && i < m->nfwd_deps; i++) dup = m->fwd_deps[i] == t;
+            if (dup) {
+                release_module(t);
+                if (t != m && fwd_sink && !t->initialized) { t->refcount++; fwd_sink->push_back(t); }
+            } else {
+                tt_module **n = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *n);
+                if (n) {
+                    m->fwd_deps = n; n[m->nfwd_deps++] = t;
+                    if (fwd_sink) { t->refcount++; fwd_sink->push_back(t); }
+                } else { release_module(t); t = NULL; }
+            }
         } else if (t && t != m && fwd_sink && !t->initialized) {
             t->refcount++;
             fwd_sink->push_back(t);
@@ -3196,7 +3211,23 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
         return false;
     DWORD err = 0;
     tt_module *ls = tt_load_library("lsteamclient.dll", &err);
-    if (!ls || ls == m) { tt_log("%s: lsteamclient.dll not found; the Windows Steam client runs unredirected\n", m->name); return false; }
+    if (!ls || ls == m) {
+        if (ls == m) release_module(ls);
+        tt_log("%s: lsteamclient.dll not found; the Windows Steam client runs unredirected\n", m->name);
+        return false;
+    }
+    /* Record lsteamclient as a dependency of m so tt_process_attach_module(m) runs its DllMain
+     * (loading lsteamclient.so) and unload_module(m) releases our reference on FreeLibrary. */
+    bool have = false;
+    for (int i = 0; !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == ls;
+    if (have) {
+        release_module(ls);
+    } else {
+        tt_module **deps = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *deps);
+        if (!deps) { release_module(ls); return false; }
+        m->fwd_deps = deps;
+        m->fwd_deps[m->nfwd_deps++] = ls;
+    }
     const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
     auto jump = [](uint8_t *at, void *to) {
 #ifdef __x86_64__
@@ -3499,7 +3530,10 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 {
     if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && (is_kernelbase_only(name) || is_ntdll_only(name))) return NULL;
     if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
-    return find_export(m, name, ordinal, 0);
+    FwdAttachGuard fwd_guard;
+    void *p = find_export(m, name, ordinal, 0);
+    fwd_guard.attach();   /* a forwarder loaded its target: DllMain */
+    return p;
 }
 
 /* ------------------------------------------------------------------ imports */
@@ -3719,11 +3753,11 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
 {
     if (m->init_failed) return false;
-    if (m->builtin) {
+    if (m->builtin || m->initialized) {
         /* Builtins have no DllMain of their own (and builtin_module sets m->initialized = true),
-         * but a builtin forwarder (e.g. api-ms-win-crt-* -> app-local native ucrtbase.dll) can
-         * record native targets in m->fwd_deps that must run DllMain(DLL_PROCESS_ATTACH) before
-         * any importer's DllMain. Traverse m->fwd_deps with a per-call visiting cycle guard. */
+         * and an already-initialized native module can gain new forwarder targets in m->fwd_deps
+         * when a later LoadLibrary resolves a previously-unused forwarder. Traverse m->fwd_deps
+         * with a per-call visiting cycle guard so newly added native targets still attach. */
         if (!m->nfwd_deps) return true;
         for (tt_module *v : visiting) if (v == m) return true;
         visiting.push_back(m);
@@ -3733,8 +3767,8 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
         visiting.pop_back();
         return deps_ok;
     }
-    if (m->initialized) return true;
     m->initialized = true;
+    visiting.push_back(m);
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
     for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting)) deps_ok = false;
@@ -3744,6 +3778,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
             tt_module *dep = tt::find_module_by_name_locked(import_dll_name(m, (const char *)rva(m, d->Name)));
             if (dep && !init_module_rec(dep, visiting)) deps_ok = false;
         }
+    visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
         tt_log("%s: a dependency failed to initialise\n", m->name);
         m->initialized = false; m->init_failed = true;

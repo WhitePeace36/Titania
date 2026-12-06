@@ -114,14 +114,6 @@ void call_tls_callbacks(tt_module *m, DWORD reason);
 char dll_override(const char *lname);
 bool export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd);
 extern tt_export_table *export_tables;
-struct FwdAttachGuard {
-    std::vector<tt_module *> targets;
-    std::vector<tt_module *> *prev;
-    bool active;
-    FwdAttachGuard();
-    ~FwdAttachGuard();
-    void attach();
-};
 bool hidden_export(const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);

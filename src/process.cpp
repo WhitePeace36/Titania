@@ -1144,6 +1144,11 @@ static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
         return (int)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
     }
     tt_process_attach_module(ee);
+    if (ee->init_failed) {
+        tt_free_library((HMODULE)ee->base);
+        tt_log("%s: mscoree.dll failed to initialise\n", exe_path);
+        return (int)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
+    }
     int (WINAPI *cor_exe_main)(void) = (int (WINAPI *)(void))tt_get_proc_address(ee, "_CorExeMain", 0);
     if (!cor_exe_main) {
         tt_log("%s: mscoree.dll has no _CorExeMain\n", exe_path);

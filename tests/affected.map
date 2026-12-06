@@ -229,6 +229,9 @@ src/avicap32.cpp        ^(msctf_scard|export_parity|builtin)\b
 tests/msctf_scard.c     ^msctf_scard\b
 src/cfgmgr32_ext.cpp    ^(setupapi|export_parity|builtin)\b
 src/webservices.cpp     ^(webservices|export_parity|builtin)\b
+src/fltlib.cpp          ^(fltlib|export_parity|builtin)\b
+tests/fltlib.c          ^fltlib\b
+tests/fwd_late_imp.c    ^loader_reentrant\b
 src/webservices_xml.cpp ^(webservices|export_parity|builtin)\b
 src/webservices_channel.cpp ^(webservices|export_parity|builtin)\b
 src/webservices_internal.h ^(webservices|export_parity|builtin)\b

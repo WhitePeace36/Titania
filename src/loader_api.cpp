@@ -426,9 +426,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     char mod_name[64] = "";
     if (perm) {
         memcpy(mod_name, perm->name, sizeof mod_name);
-        FwdAttachGuard fwd_guard;
         p = by_name ? tt_get_proc_address(perm, name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
-        fwd_guard.attach();   /* a forwarder loaded its target: DllMain */
         if (perm->builtin && (HMODULE)perm->base == h) {
             gpa_last = perm;
             pthread_mutex_lock(&gpa_lock);
@@ -454,9 +452,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         memcpy(mod_name, m->name, sizeof mod_name);
-        FwdAttachGuard fwd_guard;
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
-        fwd_guard.attach();   /* a forwarder loaded its target: DllMain */
     }
     if (!p) {
         if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", mod_name, name);
