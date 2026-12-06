@@ -155,11 +155,16 @@ static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_tick_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_100ns(); }
 
+/* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
+ * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. */
+static __thread uint64_t qpc_thread_floor;
+
 /* Lock-free ms_abi leaf invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
  * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls on the fast path; falls back to CLOCK_BOOTTIME
- * on non-invariant TSC, before calibration, during suspend tests, or when dtsc exceeds the validity window. */
+ * on non-invariant/non-tsc clocksource, before calibration, during suspend tests, or out-of-window dtsc. */
 static TT_K32_AI uint64_t qpc_fast_100ns(void)
 {
+    uint64_t v = 0;
 #ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
@@ -169,21 +174,30 @@ static TT_K32_AI uint64_t qpc_fast_100ns(void)
             uint32_t lo, hi;
             __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
             uint64_t tsc = ((uint64_t)hi << 32) | lo;
-            uint64_t tsc0 = tt_qpc_tsc_state.tsc0;
-            uint64_t boot0 = tt_qpc_tsc_state.boot0_100ns;
-            uint64_t mul = tt_qpc_tsc_state.mul;
-            uint64_t max_dtsc = tt_qpc_tsc_state.max_dtsc;
+            uint64_t tsc0 = __atomic_load_n(&tt_qpc_tsc_state.tsc0, __ATOMIC_RELAXED);
+            uint64_t boot0_ns = __atomic_load_n(&tt_qpc_tsc_state.boot0_ns, __ATOMIC_RELAXED);
+            uint64_t mul_ns = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
+            uint64_t max_dtsc = __atomic_load_n(&tt_qpc_tsc_state.max_dtsc, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
                 uint64_t dtsc = tsc - tsc0;
-                if (__builtin_expect(dtsc <= max_dtsc, 1))
-                    return boot0 + (uint64_t)(((__uint128_t)dtsc * mul) >> 40);
+                if (__builtin_expect(dtsc <= max_dtsc, 1)) {
+                    v = (boot0_ns + (uint64_t)(((__uint128_t)dtsc * mul_ns) >> 32)) / 100;
+                    goto clamp;
+                }
                 break;
             }
         }
     }
 #endif
-    return ms_qpc_100ns_slow();
+    v = ms_qpc_100ns_slow();
+#ifdef __x86_64__
+clamp:
+#endif
+    uint64_t prev = qpc_thread_floor;
+    if (__builtin_expect(v < prev, 0)) v = prev;
+    else qpc_thread_floor = v;
+    return v;
 }
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
  * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount

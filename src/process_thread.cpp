@@ -118,12 +118,6 @@ static bool is_current_process(HANDLE h)
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 static DWORD nt_error(LONG st) { return !st ? 0 : st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED; }
 static bool class_ok(DWORD c) { return c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80 || c == 0x100; }
-static void apply_all(void)
-{
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) apply_thread(t);
-    pthread_mutex_unlock(&tt_threads_lock);
-}
 static void set_affinity(DWORD_PTR m)
 {
     pthread_mutex_lock(&tt_threads_lock);
@@ -132,7 +126,7 @@ static void set_affinity(DWORD_PTR m)
     apply_host_threads();
     pthread_mutex_unlock(&tt_threads_lock);
 }
-static void set_io_priority(ULONG v) { __atomic_store_n(&proc_io_priority, v, __ATOMIC_RELAXED); apply_all(); }
+static void set_io_priority(ULONG v) { __atomic_store_n(&proc_io_priority, v, __ATOMIC_RELAXED); }
 void tt_process::apply_pending(tt_thread *t) { if (t->affinity || t->cpu_sets || t->affinity_applied || proc_affinity || tt_proc_cpu_sets) apply_thread(t); }
 static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
@@ -143,12 +137,10 @@ static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
         bool begin = p == 0x10000;
         if (t->background == begin) { tt_set_last_error(begin ? 400 /* THREAD_MODE_ALREADY_BACKGROUND */ : 401 /* THREAD_MODE_NOT_BACKGROUND */); return FALSE; }
         t->background = begin;
-        apply_thread(t);
         return TRUE;
     }
     if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     t->priority = p;
-    apply_thread(t);
     return TRUE;
 }
 static WINAPI int tt_GetThreadPriority(HANDLE h)
@@ -187,7 +179,6 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
         __atomic_store_n(&prio_class, tt_privilege_held(14) ? 0x100u : 0x80u, __ATOMIC_RELAXED);
     } else if (class_ok(c)) __atomic_store_n(&prio_class, c, __ATOMIC_RELAXED);   /* (the broker's thread sets it too) */
     else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    apply_all();
     return TRUE;
 }
 /* another process's priority class (its rights checked); one that does not answer: NORMAL */
@@ -882,7 +873,6 @@ LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il)
         if (!class_ok(v)) return (LONG)0xC000000D;
         if (v == 0x100 && il < high) return no_priv;
         __atomic_store_n(&prio_class, v, __ATOMIC_RELAXED);
-        apply_all();
         return 0;
     case 21: {
         uint64_t m[2]; memcpy(m, d, sizeof m);
@@ -932,7 +922,6 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
         LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15;
         p = p < lo ? lo : p > hi ? hi : p;
         t->priority = p == lo ? -15 : p == hi ? 15 : p - class_base(c);   /* the ends are IDLE / TIME_CRITICAL */
-        apply_thread(t);
         return TRUE;
     }
     case 2: {   /* ThreadDynamicCodePolicy: opting out of ACG needs ProcessDynamicCodePolicy with AllowThreadOptOut

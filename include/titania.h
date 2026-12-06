@@ -1501,7 +1501,6 @@ static inline uint64_t tt_tick_100ns(void) { return tt_boottime_100ns() + tt_tic
 static inline uint64_t tt_tick_ms(void) { return tt_tick_100ns() / 10000; }
 static inline uint64_t tt_unbiased_100ns(void) { return tt_monotonic_100ns() + tt_tick_offset_100ns; }
 /* KUSER_SHARED_DATA clocks (kuser.cpp): refreshed at the timer resolution, read without a call */
-void tt_kuser_follow_nice(pid_t tid);
 static inline uint64_t tt_ksystem_time(const volatile uint32_t *k)   /* KSYSTEM_TIME { LowPart, High1Time, High2Time } */
 {
     uint32_t hi, lo;
@@ -1517,14 +1516,16 @@ static inline uint64_t tt_kuser_system_time(void)      /* SystemTime, 100 ns UTC
     return tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0014);
 }
 /* Cache-line-aligned seqlock for lock-free ms_abi leaf invariant-TSC QPC (kuser.cpp / kernel32.cpp).
- * Enabled on x86-64 CPUs with invariant TSC once calibrated by kuser's 1 ms updater; any out-of-window
- * dtsc (suspend/resume, core skew, updater stall) or suspend-test offset falls back to CLOCK_BOOTTIME. */
+ * Enabled on x86-64 CPUs with invariant TSC and Linux current_clocksource == "tsc" once calibrated by
+ * kuser's 1 ms updater; stores full nanosecond anchor (boot0_ns) and Q32.32 ns/tick multiplier (mul_ns)
+ * so 100 ns QPC readings are strictly monotonic across updates. Any out-of-window dtsc (suspend/resume,
+ * core skew, updater stall) or suspend-test offset falls back to CLOCK_BOOTTIME. */
 struct alignas(64) tt_qpc_tsc {
     uint32_t seq;          /* even = stable, odd = writer updating */
     uint32_t ready;        /* 1 once calibrated and published */
-    uint64_t tsc0;         /* rdtsc anchor at update_clocks() */
-    uint64_t boot0_100ns;  /* CLOCK_BOOTTIME (100 ns) at tsc0 */
-    uint64_t mul;          /* (10000000 << 40) / tsc_hz */
+    uint64_t tsc0;         /* bracketed rdtsc anchor at update_clocks() */
+    uint64_t boot0_ns;     /* CLOCK_BOOTTIME (ns) at tsc0 (strictly monotonic) */
+    uint64_t mul_ns;       /* (1000000000 << 32) / tsc_hz (smoothly slewed if ahead) */
     uint64_t max_dtsc;     /* validity window in TSC ticks (>= 100 ms) */
 };
 extern tt_qpc_tsc tt_qpc_tsc_state;

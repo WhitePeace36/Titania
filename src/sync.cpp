@@ -618,6 +618,12 @@ static TT_AI const struct timespec *ms_to_rel(DWORD ms, struct timespec *ts)
     ts->tv_nsec = (long)(ms % 1000) * 1000000L;
     return ts;
 }
+static TT_AI bool deadline_passed(const struct timespec &deadline)
+{
+    struct timespec now;
+    ms_now(&now);
+    return now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
+}
 
 /* 0 free, 1 locked, 2 locked with sleepers (Drepper) */
 static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
@@ -1287,6 +1293,9 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     deadline.tv_nsec += timeout_rel->tv_nsec;
                     if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
                     have_deadline = true;
+                } else if (deadline_passed(deadline)) {
+                    q_claim(&q, Q_TIMEOUT);
+                    continue;
                 }
                 pabs = &deadline;
             }
@@ -2796,10 +2805,11 @@ static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
 }
 
 /* 1024 cache-line-aligned buckets per table (separate tables for WaitOnAddress and CONDITION_VARIABLE so
- * they never collide), each holding a FIFO doubly-linked list of per-key waiters guarded by a 3-state
+ * they never collide), each holding a doubly-linked list of per-key waiters guarded by a 3-state
  * futex mutex. Wakers have a read-only lockless fast path (b->count == 0 after a seq_cst fence) that
- * never dirties the bucket cache line; single-wake wakes strictly 1 waiter matching exact addr (FIFO),
- * and wake-all wakes all matching waiters in bounded batches without disturbing colliding keys. */
+ * never dirties the bucket cache line; single-wake wakes strictly 1 matching waiter (LIFO / spinning-waiter-first
+ * from b->tail), and wake-all wakes all pre-existing matching waiters (FIFO from b->head) in bounded
+ * batches without disturbing colliding keys. */
 struct addr_bucket;
 struct addr_waiter {
     const volatile void *addr;
@@ -2951,9 +2961,11 @@ TT_COLD_FN static TT_NOSP uintptr_t cold_wake_address_all(uintptr_t bp, uintptr_
         bool more = false;
         ablock(b);
         if (!have_budget) { budget = __atomic_load_n(&b->count, __ATOMIC_RELAXED); have_budget = true; }
-        addr_waiter *w = b->tail;
+        /* Scan FIFO from b->head so woken threads that re-enqueue at b->tail between 64-waiter batches
+         * never steal budget from pre-existing waiters still ahead in the queue. */
+        addr_waiter *w = b->head;
         while (w && budget > 0) {
-            addr_waiter *prev = w->prev;
+            addr_waiter *next = w->next;
             if (w->addr == addr) {
                 if (n == 64) { more = true; break; }
                 addr_unlink(b, w);
@@ -2970,7 +2982,7 @@ TT_COLD_FN static TT_NOSP uintptr_t cold_wake_address_all(uintptr_t bp, uintptr_
                     __atomic_store_n(&w->woken, 2, __ATOMIC_RELEASE);
                 }
             }
-            w = prev;
+            w = next;
         }
         unlk(&b->lock);
         for (int i = 0; i < n; i++) {
@@ -3062,6 +3074,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool cv_sleep_slow(CONDITION_VAR
                 deadline.tv_sec += rel->tv_sec; deadline.tv_nsec += rel->tv_nsec;
                 if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
                 have_deadline = true;
+            } else if (deadline_passed(deadline)) {
+                break;
             }
             pabs = &deadline;
         }
@@ -3215,6 +3229,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
                 deadline.tv_sec += rel->tv_sec; deadline.tv_nsec += rel->tv_nsec;
                 if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
                 have_deadline = true;
+            } else if (deadline_passed(deadline)) {
+                break;
             }
             pabs = &deadline;
         }
