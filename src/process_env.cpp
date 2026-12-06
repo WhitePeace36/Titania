@@ -78,13 +78,12 @@ std::string ascii_lower(const char *s, size_t n)
     return out;
 }
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
-                   const struct stat *pre_st, bool *dir_exists)
+                   const struct stat *pre_st)
 {
     struct stat dst;
     if (pre_st) dst = *pre_st;
-    else if (stat(dir_path, &dst) != 0) { if (dir_exists) *dir_exists = false; return false; }
-    if (!S_ISDIR(dst.st_mode)) { if (dir_exists) *dir_exists = false; return false; }
-    if (dir_exists) *dir_exists = true;
+    else if (stat(dir_path, &dst) != 0) return false;
+    if (!S_ISDIR(dst.st_mode)) return false;
 
     std::string low = ascii_lower(comp, cl);
     CiDirKey key{ dst.st_dev, dst.st_ino };
@@ -118,15 +117,19 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (!d) return false;
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
-    auto ts_ns = [](const struct timespec &t) -> int64_t {
-        return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec;
-    };
+    /* Overflow-safe age comparison: only cache when ctime is older than the kernel coarse-clock
+     * margin (50 ms) or 3 s for coarse 1-2 s filesystems (e.g. FAT32) where tv_nsec == 0. */
     bool cacheable = false;
     if (have_fstat) {
-        int64_t now_ns = ts_ns(now_ts);
-        int64_t ctim_ns = ts_ns(fdst.st_ctim);
-        int64_t margin_ns = (fdst.st_ctim.tv_nsec == 0) ? 2000000000LL : 50000000LL;
-        cacheable = (now_ns >= ctim_ns && (now_ns - ctim_ns) >= margin_ns);
+        time_t dsec = now_ts.tv_sec - fdst.st_ctim.tv_sec;
+        long dnsec = now_ts.tv_nsec - fdst.st_ctim.tv_nsec;
+        if (fdst.st_ctim.tv_nsec == 0) {
+            cacheable = (now_ts.tv_sec > fdst.st_ctim.tv_sec) &&
+                        (dsec > 3 || (dsec == 3 && dnsec >= 0));
+        } else {
+            cacheable = (now_ts.tv_sec >= fdst.st_ctim.tv_sec) &&
+                        (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
+        }
     }
 
     bool matched = false;
@@ -209,7 +212,7 @@ static char *resolve_ci(const char *path, size_t keep = 0)
         size_t leaf_len = plen - dir_len - 1;
         bool clean_prefix = (dir_len >= keep) && (leaf_len <= NAME_MAX);
         if (clean_prefix) {
-            for (size_t i = keep ? keep - 1 : 0; i + 1 < dir_len; i++) {
+            for (size_t i = keep ? keep - 1 : 0; i < dir_len; i++) {
                 if (path[i] == '/' && path[i + 1] == '/') { clean_prefix = false; break; }
             }
         }
@@ -223,7 +226,7 @@ static char *resolve_ci(const char *path, size_t keep = 0)
                 struct stat dst;
                 if (stat(dir_buf, &dst) == 0 && S_ISDIR(dst.st_mode)) {
                     char matched[NAME_MAX + 1];
-                    bool hit = ci_lookup_dir(dir_buf, leaf, leaf_len, matched, &dst, nullptr);
+                    bool hit = ci_lookup_dir(dir_buf, leaf, leaf_len, matched, &dst);
                     if (dir_buf != dir_stack) free(dir_buf);
                     if (!hit) return strdup(path);
                     size_t mlen = strlen(matched);
@@ -261,8 +264,7 @@ static char *resolve_ci(const char *path, size_t keep = 0)
             memcpy(cand, out, ol); memcpy(cand + ol, comp, cl + 1);
             if (lstat(cand, &st) != 0) {
                 char matched[NAME_MAX + 1];
-                bool dir_ok = true;
-                if (ci_lookup_dir(ol ? out : ".", comp, cl, matched, nullptr, &dir_ok)) {
+                if (ci_lookup_dir(ol ? out : ".", comp, cl, matched, nullptr)) {
                     memcpy(comp, matched, strlen(matched) + 1);
                 } else {
                     parent_exists = false;

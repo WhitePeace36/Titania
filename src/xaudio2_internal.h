@@ -209,12 +209,13 @@ struct Resampler {
     }
     void push(const float *src, UINT32 n)
     {
+        if (!n) return;
         fifo.resize((size_t)(frames + n) * ch);
-        if (src) memcpy(&fifo[(size_t)frames * ch], src, (size_t)n * ch * sizeof(float));
-        else memset(&fifo[(size_t)frames * ch], 0, (size_t)n * ch * sizeof(float));
+        if (src) memcpy(fifo.data() + (size_t)frames * ch, src, (size_t)n * ch * sizeof(float));
+        else memset(fifo.data() + (size_t)frames * ch, 0, (size_t)n * ch * sizeof(float));
         frames += n;
     }
-    float *push_space(UINT32 n) { fifo.resize((size_t)(frames + n) * ch); float *p = &fifo[(size_t)frames * ch]; frames += n; return p; }
+    float *push_space(UINT32 n) { fifo.resize((size_t)(frames + n) * ch); float *p = fifo.data() + (size_t)frames * ch; frames += n; return p; }
     bool is_unity(double step) const { return step == 1.0 && pos == floor(pos); }
     /* input frames needed to produce n output frames at this step */
     UINT32 need(UINT32 n, double step) const
@@ -231,7 +232,7 @@ struct Resampler {
         if (step == 1.0 && p == floor(p)) {   /* rates match: a copy, exact */
             UINT32 i = (UINT32)p, avail = frames > i ? frames - i : 0;
             made = n < avail ? n : avail;
-            if (made) memcpy(out, &fifo[(size_t)i * ch], (size_t)made * ch * sizeof(float));
+            if (made) memcpy(out, fifo.data() + (size_t)i * ch, (size_t)made * ch * sizeof(float));
             p += made;
         } else if (ch == 1) {
             for (; made < n; made++) {
@@ -281,7 +282,7 @@ struct Resampler {
         if (from > real_end) from = real_end;
         if (to > real_end) to = real_end;
         if (drop) {
-            memmove(fifo.data(), &fifo[(size_t)drop * ch], (size_t)(frames - drop) * ch * sizeof(float));
+            memmove(fifo.data(), fifo.data() + (size_t)drop * ch, (size_t)(frames - drop) * ch * sizeof(float));
             frames -= drop;
             fifo.resize((size_t)frames * ch);
             if (pad > frames - 1) pad = frames - 1;   /* the history frame is never removed as padding */

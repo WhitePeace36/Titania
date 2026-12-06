@@ -383,7 +383,7 @@ void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 c
         UINT32 dch = d->in_ch, n = frames;
         if ((size_t)n * dch > d->in.size()) n = (UINT32)(d->in.size() / dch);
         if (sn.m_len < (size_t)dch * ch) continue;
-        const float *mat = &snap_mat[sn.m_off];
+        const float *mat = snap_mat.data() + sn.m_off;
         float *dst0 = d->in.data();
         if (ch == 2 && dch == 2) {
             float g00 = mat[0], g01 = mat[1], g10 = mat[2], g11 = mat[3];
@@ -391,11 +391,15 @@ void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 c
                 if (g00 == 1.0f && g11 == 1.0f) {
                     size_t total = (size_t)n * 2;
                     for (size_t i = 0; i < total; i++) dst0[i] += src[i];
-                } else if (g00 != 0.0f || g11 != 0.0f) {
+                } else if (g00 != 0.0f && g11 != 0.0f) {
                     for (UINT32 i = 0; i < n; i++) {
                         dst0[(size_t)i * 2] += src[(size_t)i * 2] * g00;
                         dst0[(size_t)i * 2 + 1] += src[(size_t)i * 2 + 1] * g11;
                     }
+                } else if (g00 != 0.0f) {
+                    for (UINT32 i = 0; i < n; i++) dst0[(size_t)i * 2] += src[(size_t)i * 2] * g00;
+                } else if (g11 != 0.0f) {
+                    for (UINT32 i = 0; i < n; i++) dst0[(size_t)i * 2 + 1] += src[(size_t)i * 2 + 1] * g11;
                 }
             } else {
                 for (UINT32 i = 0; i < n; i++) {
@@ -408,12 +412,16 @@ void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 c
         }
         if (ch == 1 && dch == 2) {
             float g0 = mat[0], g1 = mat[1];
-            if (g0 != 0.0f || g1 != 0.0f) {
+            if (g0 != 0.0f && g1 != 0.0f) {
                 for (UINT32 i = 0; i < n; i++) {
                     float s = src[i];
                     dst0[(size_t)i * 2] += s * g0;
                     dst0[(size_t)i * 2 + 1] += s * g1;
                 }
+            } else if (g0 != 0.0f) {
+                for (UINT32 i = 0; i < n; i++) dst0[(size_t)i * 2] += src[i] * g0;
+            } else if (g1 != 0.0f) {
+                for (UINT32 i = 0; i < n; i++) dst0[(size_t)i * 2 + 1] += src[i] * g1;
             }
             continue;
         }
@@ -664,7 +672,7 @@ void Engine::process_source(Voice *v)
                      * and keep only the final frame at fifo[0] as history in case ratio changes next pass. */
                     UINT32 i0 = (UINT32)v->rs.pos;
                     UINT32 avail = v->rs.frames - i0;
-                    if (avail) memcpy(v->a.data(), &v->rs.fifo[(size_t)i0 * ch], (size_t)avail * ch * sizeof(float));
+                    if (avail) memcpy(v->a.data(), v->rs.fifo.data() + (size_t)i0 * ch, (size_t)avail * ch * sizeof(float));
                     decode_pcm_adpcm(v, f, data, pos, dec_n, v->a.data() + (size_t)avail * ch);
                     if (v->rs.fifo.size() < ch) v->rs.fifo.resize(ch);
                     memcpy(v->rs.fifo.data(), v->a.data() + (size_t)(n - 1) * ch, (size_t)ch * sizeof(float));
