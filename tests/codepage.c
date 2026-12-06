@@ -1230,6 +1230,34 @@ static int test_awmsg(UINT cp, WCHAR ch)
     CHECK(epa && ((ULONG_PTR)epa >> 16) != 0xFFFF && epa == (WNDPROC)GetClassLongPtrA(dea, GCLP_WNDPROC));   /* the procedure itself */
     CHECK(((ULONG)GetWindowLongA(dea, -4 /* GWL_WNDPROC */) >> 16) != 0xFFFF);
     CHECK((WNDPROC)GetWindowLongPtrA(dla, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcA"));
+    CHECK((WNDPROC)GetWindowLongPtrW(dlw, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcW"));
+    CHECK((WNDPROC)GetClassLongPtrA(dla, GCLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcA"));
+    CHECK((WNDPROC)GetClassLongPtrW(dlw, GCLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcW"));
+    {
+        WNDCLASSA dca = { 0 }; WNDCLASSW dcw = { 0 };
+        CHECK(GetClassInfoA(NULL, "#32770", &dca) && dca.lpfnWndProc == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcA"));
+        CHECK(GetClassInfoW(NULL, L"#32770", &dcw) && dcw.lpfnWndProc == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcW"));
+        /* Auto-registered unknown classes expose GetProcAddress-identical DefWindowProcA/W in-image thunks */
+        HWND uka = CreateWindowExA(0, "AwAutoHelperA_375", "a", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+        HWND ukw = CreateWindowExW(0, L"AwAutoHelperW_375", L"w", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+        CHECK(uka && (WNDPROC)GetWindowLongPtrA(uka, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefWindowProcA"));
+        CHECK(ukw && (WNDPROC)GetWindowLongPtrW(ukw, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefWindowProcW"));
+        if (uka) DestroyWindow(uka);
+        if (ukw) DestroyWindow(ukw);
+        /* DefWindowProc/DefDlgProc/DefMDIChildProc in-image thunks translate A<->W through CallWindowProc */
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        WNDPROC uDefA = (WNDPROC)GetProcAddress(u32, "DefWindowProcA");
+        WNDPROC uDefW = (WNDPROC)GetProcAddress(u32, "DefWindowProcW");
+        WNDPROC uMdiA = (WNDPROC)GetProcAddress(u32, "DefMDIChildProcA");
+        WNDPROC uMdiW = (WNDPROC)GetProcAddress(u32, "DefMDIChildProcW");
+        CHECK(uDefA && uDefW && uMdiA && uMdiW);
+        if (uDefA && uDefW && uMdiA && uMdiW) {
+            CHECK(CallWindowProcW(uDefA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcA(uDefW, ha, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcW(uMdiA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcA(uMdiW, ha, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw));
+        }
+    }
     aw_n = 0;
     CHECK(SendMessageW(dla, WM_SETTEXT, 0, (LPARAM)tw) && aw_n >= 1 && aw_log[0].msg == WM_SETTEXT && !lstrcmpA(aw_log[0].texta, ta));
     CHECK(GetWindowTextW(dla, w, 64) == 2 && !lstrcmpW(w, tw));      /* DefDlgProcA -> DefWindowProcA kept it */

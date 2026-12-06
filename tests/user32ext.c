@@ -1701,6 +1701,82 @@ static void test_game_core_user32(HINSTANCE inst)
     }
 }
 
+static int h3_size_n;
+static WPARAM h3_size_wp;
+static int h3_size_w, h3_size_h;
+static LRESULT CALLBACK h3_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_SIZE) {
+        h3_size_n++;
+        h3_size_wp = wp;
+        h3_size_w = LOWORD(lp);
+        h3_size_h = HIWORD(lp);
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void test_wmsize_state_machine(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = h3_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"TitaniaH3SizeTest";
+    CHECK(RegisterClassW(&wc));
+
+    /* 1. GWL_EXSTYLE frame change updates GetClientRect immediately and does not suppress WM_SIZE
+     *    on a subsequent SetWindowPos with the same outer rect and without SWP_FRAMECHANGED. */
+    HWND h = CreateWindowExW(0, L"TitaniaH3SizeTest", L"h3", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                             40, 50, 300, 200, NULL, NULL, wc.hInstance, NULL);
+    CHECK(h != NULL);
+    RECT cr0, cr1, cr2, wr0, wr1;
+    CHECK(GetClientRect(h, &cr0));
+    CHECK(GetWindowRect(h, &wr0));
+    h3_size_n = 0; h3_size_wp = (WPARAM)-1; h3_size_w = h3_size_h = -1;
+    SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) | WS_EX_CLIENTEDGE);
+    CHECK(GetClientRect(h, &cr1));
+    CHECK(cr1.right == cr0.right - 4 && cr1.bottom == cr0.bottom - 4);
+    CHECK(SetWindowPos(h, NULL, wr0.left, wr0.top, wr0.right - wr0.left, wr0.bottom - wr0.top, SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(h3_size_n >= 1 && h3_size_wp == SIZE_RESTORED && h3_size_w == cr1.right && h3_size_h == cr1.bottom);
+
+    h3_size_n = 0; h3_size_wp = (WPARAM)-1; h3_size_w = h3_size_h = -1;
+    SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) & ~WS_EX_CLIENTEDGE);
+    CHECK(GetClientRect(h, &cr2));
+    CHECK(cr2.right == cr0.right && cr2.bottom == cr0.bottom);
+    CHECK(SetWindowPos(h, NULL, wr0.left, wr0.top, wr0.right - wr0.left, wr0.bottom - wr0.top, SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(h3_size_n >= 1 && h3_size_wp == SIZE_RESTORED && h3_size_w == cr0.right && h3_size_h == cr0.bottom);
+
+    /* 2. Non-resizable window maximize -> restore saves/restores normal_rect and emits WM_SIZE(SIZE_RESTORED). */
+    h3_size_n = 0; h3_size_wp = (WPARAM)-1; h3_size_w = h3_size_h = -1;
+    ShowWindow(h, SW_SHOWMAXIMIZED);
+    CHECK(IsZoomed(h));
+    WINDOWPLACEMENT wp = { sizeof wp };
+    CHECK(GetWindowPlacement(h, &wp) && wp.showCmd == SW_SHOWMAXIMIZED &&
+          wp.rcNormalPosition.left == wr0.left && wp.rcNormalPosition.top == wr0.top &&
+          wp.rcNormalPosition.right == wr0.right && wp.rcNormalPosition.bottom == wr0.bottom);
+    h3_size_n = 0; h3_size_wp = (WPARAM)-1; h3_size_w = h3_size_h = -1;
+    ShowWindow(h, SW_RESTORE);
+    CHECK(!IsZoomed(h));
+    CHECK(GetWindowRect(h, &wr1));
+    CHECK(wr1.left == wr0.left && wr1.top == wr0.top && wr1.right == wr0.right && wr1.bottom == wr0.bottom);
+    CHECK(h3_size_n >= 1 && h3_size_wp == SIZE_RESTORED && h3_size_w == cr0.right && h3_size_h == cr0.bottom);
+    DestroyWindow(h);
+
+    /* 3. SetWindowPos(SWP_SHOWWINDOW) on a hidden monitor-sized WS_POPUP|WS_BORDER window keeps
+     *    WM_SIZE in sync with client-rect changes if fullscreen flips on show. */
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND f = CreateWindowExW(0, L"TitaniaH3SizeTest", L"h3fs", WS_POPUP | WS_BORDER,
+                             0, 0, sw, sh, NULL, NULL, wc.hInstance, NULL);
+    CHECK(f != NULL);
+    RECT fc0, fc1;
+    CHECK(GetClientRect(f, &fc0));
+    h3_size_n = 0; h3_size_wp = (WPARAM)-1; h3_size_w = h3_size_h = -1;
+    CHECK(SetWindowPos(f, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW));
+    CHECK(GetClientRect(f, &fc1));
+    if (fc1.right != fc0.right || fc1.bottom != fc0.bottom) {
+        CHECK(h3_size_n >= 1 && h3_size_w == fc1.right && h3_size_h == fc1.bottom);
+    }
+    DestroyWindow(f);
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -2163,6 +2239,7 @@ int main(void)
         DestroyWindow(child);
         DestroyWindow(gw);
     }
+    test_wmsize_state_machine();
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

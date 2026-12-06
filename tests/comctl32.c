@@ -1542,6 +1542,12 @@ static void test_toolbar(void)
     CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 0, (LPARAM)&bi) == 0 && buf[0] == 0);   /* string-list text is not reported */
     bi.cbSize = sizeof bi - 4;
     CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&bi) == -1);   /* failure: cbSize */
+    {
+        struct { TBBUTTONINFOW bi; DWORD extra[2]; } ext = { { sizeof(TBBUTTONINFOW) + 8, TBIF_COMMAND | TBIF_LPARAM } };
+        CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&ext.bi) == 3 && ext.bi.idCommand == 103 && ext.bi.lParam == 13);
+        struct { TBBUTTONINFOA bi; DWORD extra[2]; } exta = { { sizeof(TBBUTTONINFOA) + 8, TBIF_COMMAND | TBIF_LPARAM } };
+        CHECK(SendMessageA(tb, TB_GETBUTTONINFOA, 103, (LPARAM)&exta.bi) == 3 && exta.bi.idCommand == 103 && exta.bi.lParam == 13);
+    }
     bi.cbSize = sizeof bi; bi.dwMask = TBIF_TEXT | TBIF_LPARAM; bi.pszText = L"Renamed"; bi.lParam = 99;
     CHECK(SendMessageW(tb, TB_SETBUTTONINFOW, 101, (LPARAM)&bi));
     CHECK(SendMessageW(tb, TB_GETBUTTONTEXTW, 101, (LPARAM)buf) == 7 && !wcscmp(buf, L"Renamed"));

@@ -509,7 +509,18 @@ static void test_devnotify(void)
         CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICEINFO, &info, &sz) == sizeof info && info.dwType == (DWORD)i);   /* mouse, keyboard */
         /* the name is a Windows device interface path: no runtime name in it */
         char name[256]; UINT nsz = sizeof name;
-        CHECK(GetRawInputDeviceInfoA((HANDLE)devchange[i], RIDI_DEVICENAME, name, &nsz) > 0 && !strncmp(name, "\\\\?\\HID#VID_", 12));
+        UINT need = 0;
+        CHECK(GetRawInputDeviceInfoA((HANDLE)devchange[i], RIDI_DEVICENAME, NULL, &need) == 0 && need > 12);
+        UINT small_sz = need - 1;
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceInfoA((HANDLE)devchange[i], RIDI_DEVICENAME, name, &small_sz) == (UINT)-1 &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && small_sz == need);
+        UINT retA = GetRawInputDeviceInfoA((HANDLE)devchange[i], RIDI_DEVICENAME, name, &nsz);
+        CHECK(retA == need && retA == strlen(name) + 1 && nsz == sizeof name && !strncmp(name, "\\\\?\\HID#VID_", 12));
+        WCHAR wname[256]; UINT wnsz = 256, wneed = 0;
+        CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICENAME, NULL, &wneed) == 0 && wneed == need);
+        UINT retW = GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICENAME, wname, &wnsz);
+        CHECK(retW == wneed && retW == wcslen(wname) + 1 && wnsz == 256);
         for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
         CHECK(!strstr(name, "titania"));
     }
