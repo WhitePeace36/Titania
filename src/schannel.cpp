@@ -77,7 +77,7 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 
 namespace {
 constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458;
-struct sch_cred { SSL_CTX *ssl_ctx; unsigned trust_gen = 0; bool manual, no_reconnect; int min_ver, max_ver; };
+struct sch_cred { SSL_CTX *ssl_ctx; unsigned raw_gen = 0, eff_gen = 0; bool manual, no_reconnect; int min_ver, max_ver; };
 struct sch_ctx {
     sch_cred *cred; SSL *ssl; BIO *rb, *wb;
     unsigned trust_gen = 0;
@@ -99,7 +99,7 @@ struct sch_ctx {
  * verified and manual/unverified sessions are strictly isolated and never cross-reused. */
 static pthread_mutex_t ctx_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static X509_STORE *shared_root_store = nullptr;
-static unsigned ctx_cache_gen = 0;
+static unsigned ctx_cache_raw_gen = 0, ctx_cache_eff_gen = 0;
 static std::unordered_map<uint64_t, SSL_CTX *> ctx_cache;
 static int ssl_ex_idx = -1;
 static pthread_once_t ssl_ex_once = PTHREAD_ONCE_INIT;
@@ -258,41 +258,45 @@ static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
     return 1;
 }
 
-static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_gen)
+static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_gen, unsigned *out_eff_gen)
 {
     pthread_once(&ssl_ex_once, init_ssl_ex);
-    unsigned cur_gen = tt_tls_trust_generation();
+    unsigned cur_raw = tt_tls_trust_generation();
     uint64_t key = ((uint64_t)(uint32_t)min_ver << 32) | (uint32_t)max_ver;
     {
         tt::ScopedLock l(ctx_cache_lock);
-        if (ctx_cache_gen == cur_gen && shared_root_store) {
+        if (ctx_cache_raw_gen == cur_raw && shared_root_store) {
             auto it = ctx_cache.find(key);
             if (it != ctx_cache.end()) {
                 SSL_CTX_up_ref(it->second);
-                if (out_gen) *out_gen = ctx_cache_gen;
+                if (out_raw_gen) *out_raw_gen = ctx_cache_raw_gen;
+                if (out_eff_gen) *out_eff_gen = ctx_cache_eff_gen;
                 return it->second;
             }
         }
     }
-    unsigned store_gen = 0;
-    X509_STORE *fresh_store = (X509_STORE *)tt_tls_get_x509_store(&store_gen);
+    unsigned store_eff = 0;
+    X509_STORE *fresh_store = (X509_STORE *)tt_tls_get_x509_store(&store_eff);
     if (!fresh_store) return nullptr;
 
     std::vector<SSL_CTX *> old_ctxs;
     X509_STORE *old_store = nullptr;
     SSL_CTX *ret = nullptr;
-    unsigned ret_gen = store_gen;
+    unsigned ret_raw = cur_raw, ret_eff = store_eff;
     {
         tt::ScopedLock l(ctx_cache_lock);
-        if (!shared_root_store || (!ctx_cache_gen || (int32_t)(store_gen - ctx_cache_gen) > 0)) {
+        if (!shared_root_store || !ctx_cache_eff_gen || (int32_t)(store_eff - ctx_cache_eff_gen) > 0) {
             for (auto &kv : ctx_cache) old_ctxs.push_back(kv.second);
             ctx_cache.clear();
             old_store = shared_root_store;
             shared_root_store = fresh_store;
             fresh_store = nullptr;
-            ctx_cache_gen = store_gen;
+            ctx_cache_eff_gen = store_eff;
         }
-        ret_gen = ctx_cache_gen;
+        if (!ctx_cache_raw_gen || (int32_t)(cur_raw - ctx_cache_raw_gen) > 0)
+            ctx_cache_raw_gen = cur_raw;
+        ret_raw = ctx_cache_raw_gen;
+        ret_eff = ctx_cache_eff_gen;
         auto it = ctx_cache.find(key);
         if (it != ctx_cache.end()) {
             SSL_CTX_up_ref(it->second);
@@ -318,7 +322,8 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_gen)
     if (fresh_store) X509_STORE_free(fresh_store);
     if (old_store) X509_STORE_free(old_store);
     for (SSL_CTX *oc : old_ctxs) SSL_CTX_free(oc);
-    if (out_gen) *out_gen = ret_gen;
+    if (out_raw_gen) *out_raw_gen = ret_raw;
+    if (out_eff_gen) *out_eff_gen = ret_eff;
     return ret;
 }
 sch_cred *get_cred(SecHandle *h) { return h && h->dwUpper == CRED_MAGIC ? (sch_cred *)h->dwLower : nullptr; }
@@ -411,7 +416,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                      protocols & SP_PROT_TLS1_2_CLIENT ? TLS1_2_VERSION : TLS1_3_VERSION;
         if (!(protocols & (SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_2_CLIENT)) && (protocols & SP_PROT_TLS1_1_CLIENT)) c->max_ver = TLS1_1_VERSION;
     }
-    c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->trust_gen);
+    c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->raw_gen, &c->eff_gen);
     if (!c->ssl_ctx) { delete c; return SEC_E_INTERNAL_ERROR; }
     out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
     if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll;
@@ -431,11 +436,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         c->min_ver = cr->min_ver; c->max_ver = cr->max_ver;
         c->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
         c->no_reconnect = cr->no_reconnect;
-        if (cr->trust_gen == tt_tls_trust_generation()) {
-            c->trust_gen = cr->trust_gen;
+        if (cr->raw_gen == tt_tls_trust_generation()) {
+            c->trust_gen = cr->eff_gen;
             c->ssl = SSL_new(cr->ssl_ctx);
         } else {
-            SSL_CTX *fresh = get_shared_ssl_ctx(cr->min_ver, cr->max_ver, &c->trust_gen);
+            SSL_CTX *fresh = get_shared_ssl_ctx(cr->min_ver, cr->max_ver, nullptr, &c->trust_gen);
             c->ssl = fresh ? SSL_new(fresh) : nullptr;
             if (fresh) SSL_CTX_free(fresh);
         }

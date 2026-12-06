@@ -15,6 +15,7 @@
 
 struct tt_systemtime { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
 struct tt_http_share;   /* cookie jar + connection cache (WinINet: one per process, WinHTTP: per session) */
+struct tt_http_share_box;   /* refcounted CURLSH + cookie jar handle (rotates on TLS trust changes) */
 tt_http_share *tt_http_share_global(void);
 tt_http_share *tt_http_share_new(void);
 void tt_http_share_free(tt_http_share *s);
@@ -68,6 +69,7 @@ struct tt_http_req {
     void *ws_curl = nullptr; void *ws_hdrs = nullptr;          /* after a 101: the libcurl handle (tt_ws_take moves it out) */
     tt_http_share *xfer_share = nullptr;                       /* pinned ref for the active transfer thread */
     tt_http_share *ws_share = nullptr;                         /* pinned ref for ws_curl until tt_ws_take / cleanup */
+    tt_http_share_box *ws_box = nullptr;                       /* pinned CURLSH box for ws_curl until tt_ws_take / cleanup */
     tt_http_req();
     ~tt_http_req();
 };

@@ -79,6 +79,9 @@ struct {
     void *(*get_cert_store)(void *); void *(*d2i_x509)(void *, const unsigned char **, long);   /* SSL_CTX_get_cert_store, d2i_X509 */
     int (*store_add_cert)(void *, void *); void (*x509_free)(void *);                          /* X509_STORE_add_cert, X509_free */
     int (*check_purpose)(void *, int, int);                                                    /* X509_check_purpose */
+    int (*add1_reject)(void *, const void *);                                                  /* X509_add1_reject_object */
+    void *(*obj_txt2obj)(const char *, int); void (*obj_free)(void *);                         /* OBJ_txt2obj, ASN1_OBJECT_free */
+    void (*err_clear_error)(void);                                                             /* ERR_clear_error */
     bool ok;
     /* the peer of a connection (tt_http_tls): SSL_get1_peer_certificate, SSL_get_peer_cert_chain, OPENSSL_sk_num/_value,
      * i2d_X509, SSL_version, SSL_get_current_cipher, SSL_CIPHER_get_bits; the suite id and name need 1.1.1 */
@@ -91,12 +94,14 @@ struct {
 struct OsslTrust {
     unsigned gen = 0;
     std::vector<void *> roots;
+    std::vector<void *> rejected_roots;   /* Disallowed certs marked with X509_add1_reject_object */
     std::unordered_set<std::string> disallowed;
     std::atomic<int> refs{ 1 };
 };
 pthread_mutex_t ossl_trust_mu = PTHREAD_MUTEX_INITIALIZER;
 OsslTrust *ossl_trust_cur = nullptr;
-std::atomic<unsigned> ossl_trust_gen{ 0 };
+std::atomic<unsigned> ossl_trust_raw_gen{ 0 };
+std::atomic<unsigned> ossl_trust_eff_gen{ 0 };
 std::atomic<bool> ossl_trust_has_disallowed{ false };
 
 OsslTrust *ossl_trust_acquire()
@@ -111,6 +116,7 @@ void ossl_trust_release(OsslTrust *t)
 {
     if (!t || t->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     for (void *x : t->roots) ossl.x509_free(x);
+    for (void *x : t->rejected_roots) ossl.x509_free(x);
     delete t;
 }
 
@@ -131,8 +137,13 @@ void ossl_load(void)
     *(void **)&ossl.store_add_cert = dlsym(cu.lib, "X509_STORE_add_cert");
     *(void **)&ossl.x509_free = dlsym(cu.lib, "X509_free");
     *(void **)&ossl.check_purpose = dlsym(cu.lib, "X509_check_purpose");
+    *(void **)&ossl.add1_reject = dlsym(cu.lib, "X509_add1_reject_object");
+    *(void **)&ossl.obj_txt2obj = dlsym(cu.lib, "OBJ_txt2obj");
+    *(void **)&ossl.obj_free = dlsym(cu.lib, "ASN1_OBJECT_free");
+    *(void **)&ossl.err_clear_error = dlsym(cu.lib, "ERR_clear_error");
     *(void **)&ossl.i2d_x509 = dlsym(cu.lib, "i2d_X509");
-    ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
+    ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_current_cert && ossl.i2d_x509 &&
+              ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
     *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get1_peer_certificate");   /* 3.0; before: the same under the old name */
     if (!ossl.peer_cert) *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get_peer_certificate");
     *(void **)&ossl.peer_chain = dlsym(cu.lib, "SSL_get_peer_cert_chain");
@@ -198,11 +209,13 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
     /* Unified Windows Root + Disallowed snapshot from crypt32 (refreshed on Windows thread in tt_http_start). */
     OsslTrust *t = ossl_trust_acquire();
     if (t) {
-        if (void *st = ossl.get_cert_store(ctx))
+        if (void *st = ossl.get_cert_store(ctx)) {
             for (void *x : t->roots) ossl.store_add_cert(st, x);
+            for (void *x : t->rejected_roots) ossl.store_add_cert(st, x);
+            if (ossl.err_clear_error) ossl.err_clear_error();
+        }
     }
-    if (((uintptr_t)parm & 7) || (t && !t->disallowed.empty()))
-        ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
+    ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
     ossl_trust_release(t);
     return CURLE_OK;
 }
@@ -251,42 +264,127 @@ std::string trim(const std::string &s)
 
 /* ---- share: cookies, DNS, TLS sessions, connections ---- */
 constexpr size_t SHARE_LOCK_SLOTS = 32;
+struct tt_http_share_box {
+    std::atomic<int> refs{ 1 };
+    unsigned trust_gen = 0;
+    CURLSH *sh = nullptr;
+    CURL *jar = nullptr;   /* easy handle bound to sh; accessed only under owner share's jar_mu */
+    pthread_mutex_t locks[SHARE_LOCK_SLOTS];
+};
 struct tt_http_share {
     std::atomic<int> refs{ 1 };
     bool is_global = false;
-    unsigned init_trust_gen = 0;
-    CURLSH *sh = nullptr;
-    pthread_mutex_t locks[SHARE_LOCK_SLOTS];
-    pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;
-    CURL *jar = nullptr;   /* easy handle bound to the share: Set/GetCookie go through it */
+    pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;   /* lock order: jar_mu -> sh_mu */
+    pthread_mutex_t sh_mu = PTHREAD_MUTEX_INITIALIZER;
+    tt_http_share_box *box = nullptr;
     pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
 };
 static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p)
 {
     size_t idx = (size_t)d < SHARE_LOCK_SLOTS ? (size_t)d : SHARE_LOCK_SLOTS - 1;
-    pthread_mutex_lock(&((tt_http_share *)p)->locks[idx]);
+    pthread_mutex_lock(&((tt_http_share_box *)p)->locks[idx]);
 }
 static void share_unlock(CURL *, curl_lock_data d, void *p)
 {
     size_t idx = (size_t)d < SHARE_LOCK_SLOTS ? (size_t)d : SHARE_LOCK_SLOTS - 1;
-    pthread_mutex_unlock(&((tt_http_share *)p)->locks[idx]);
+    pthread_mutex_unlock(&((tt_http_share_box *)p)->locks[idx]);
+}
+static tt_http_share_box *box_new(unsigned trust_gen)
+{
+    tt_http_share_box *b = new tt_http_share_box;
+    b->trust_gen = trust_gen;
+    for (auto &m : b->locks) pthread_mutex_init(&m, nullptr);
+    if (!cu_ready()) return b;
+    b->sh = cu.share_init();
+    if (!b->sh) return b;
+    cu.share_setopt(b->sh, CURLSHOPT_LOCKFUNC, share_lock);
+    cu.share_setopt(b->sh, CURLSHOPT_UNLOCKFUNC, share_unlock);
+    cu.share_setopt(b->sh, CURLSHOPT_USERDATA, b);
+    cu.share_setopt(b->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+    cu.share_setopt(b->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    cu.share_setopt(b->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    if (cu_version >= 0x074400) cu.share_setopt(b->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);   /* 7.68+: stable */
+    return b;
+}
+static tt_http_share_box *box_ref(tt_http_share_box *b)
+{
+    if (b) b->refs.fetch_add(1, std::memory_order_relaxed);
+    return b;
+}
+static void box_unref(tt_http_share_box *b)
+{
+    if (!b) return;
+    if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (b->jar) cu.easy_cleanup(b->jar);
+    if (b->sh) cu.share_cleanup(b->sh);
+    for (auto &m : b->locks) pthread_mutex_destroy(&m);
+    delete b;
+}
+/* Must be called under s->jar_mu. */
+static CURL *box_jar(tt_http_share_box *b)
+{
+    if (!b || !b->sh) return nullptr;
+    if (!b->jar) {
+        b->jar = cu.easy_init();
+        if (b->jar) {
+            cu.easy_setopt(b->jar, CURLOPT_SHARE, b->sh);
+            cu.easy_setopt(b->jar, CURLOPT_COOKIEFILE, "");
+        }
+    }
+    return b->jar;
+}
+/* Return a refcounted CURLSH box matching `trust_gen`; when Windows' Root/Disallowed stores
+ * actually changed, rotate to a fresh CURLSH (migrating cookies) so stale keep-alive sockets
+ * and TLS sessions are dropped immediately while full pooling resumes for all future requests. */
+static tt_http_share_box *share_box_for(tt_http_share *s, unsigned trust_gen)
+{
+    if (!s || !cu_ready()) return nullptr;
+    pthread_mutex_lock(&s->sh_mu);
+    if (s->box && s->box->sh && s->box->trust_gen == trust_gen) {
+        tt_http_share_box *b = box_ref(s->box);
+        pthread_mutex_unlock(&s->sh_mu);
+        return b;
+    }
+    pthread_mutex_unlock(&s->sh_mu);
+
+    pthread_mutex_lock(&s->jar_mu);
+    pthread_mutex_lock(&s->sh_mu);
+    if (s->box && s->box->sh && s->box->trust_gen == trust_gen) {
+        tt_http_share_box *b = box_ref(s->box);
+        pthread_mutex_unlock(&s->sh_mu);
+        pthread_mutex_unlock(&s->jar_mu);
+        return b;
+    }
+    tt_http_share_box *cur = s->box;
+    pthread_mutex_unlock(&s->sh_mu);
+
+    curl_slist *cookies = nullptr;
+    if (cur && cur->sh) {
+        if (CURL *oj = box_jar(cur)) cu.easy_getinfo(oj, CURLINFO_COOKIELIST, &cookies);
+    }
+    tt_http_share_box *nb = box_new(trust_gen);
+    if (cookies) {
+        if (CURL *nj = box_jar(nb))
+            for (curl_slist *l = cookies; l; l = l->next)
+                if (l->data) cu.easy_setopt(nj, CURLOPT_COOKIELIST, l->data);
+        cu.slist_free_all(cookies);
+    }
+    pthread_mutex_lock(&s->sh_mu);
+    tt_http_share_box *old = s->box;
+    s->box = nb;
+    tt_http_share_box *ret = box_ref(nb);
+    pthread_mutex_unlock(&s->sh_mu);
+    pthread_mutex_unlock(&s->jar_mu);
+    box_unref(old);
+    return ret;
 }
 
 tt_http_share *tt_http_share_new(void)
 {
     tt_http_share *s = new tt_http_share;
-    s->init_trust_gen = tt_tls_trust_generation();
-    for (auto &m : s->locks) pthread_mutex_init(&m, nullptr);
-    if (!cu_ready()) return s;
-    s->sh = cu.share_init();
-    cu.share_setopt(s->sh, CURLSHOPT_LOCKFUNC, share_lock);
-    cu.share_setopt(s->sh, CURLSHOPT_UNLOCKFUNC, share_unlock);
-    cu.share_setopt(s->sh, CURLSHOPT_USERDATA, s);
-    cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
-    cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-    cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-    if (cu_version >= 0x074400) cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);   /* 7.68+: stable */
+    unsigned gen = ossl_trust_eff_gen.load(std::memory_order_acquire);
+    s->box = box_new(gen ? gen : 1);
     return s;
 }
 static pthread_once_t global_once = PTHREAD_ONCE_INIT;
@@ -302,9 +400,8 @@ static void share_unref(tt_http_share *s)
 {
     if (!s || s->is_global) return;
     if (s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    if (s->jar) cu.easy_cleanup(s->jar);
-    if (s->sh) cu.share_cleanup(s->sh);
-    for (auto &m : s->locks) pthread_mutex_destroy(&m);
+    box_unref(s->box);
+    pthread_mutex_destroy(&s->sh_mu);
     pthread_mutex_destroy(&s->jar_mu);
     pthread_mutex_destroy(&s->chain_mu);
     delete s;
@@ -321,13 +418,13 @@ void tt_http_apply_sec_flags(tt_http_req *r, DWORD flags)
 }
 static CURL *jar_handle(tt_http_share *s)
 {
-    if (!s->sh) return nullptr;
-    if (!s->jar) {
-        s->jar = cu.easy_init();
-        cu.easy_setopt(s->jar, CURLOPT_SHARE, s->sh);
-        cu.easy_setopt(s->jar, CURLOPT_COOKIEFILE, "");
+    if (!s->box) {
+        tt_http_share_box *nb = box_new(ossl_trust_eff_gen.load(std::memory_order_acquire));
+        pthread_mutex_lock(&s->sh_mu);
+        s->box = nb;
+        pthread_mutex_unlock(&s->sh_mu);
     }
-    return s->jar;
+    return box_jar(s->box);
 }
 static std::string url_host(const char *url, std::string *path, bool *secure)
 {
@@ -389,6 +486,7 @@ tt_http_req::~tt_http_req()
 {
     tt_http_stop(this);
     if (ws_curl) { cu.easy_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
+    box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
     share_unref(xfer_share); xfer_share = nullptr;
     pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv);
@@ -577,16 +675,23 @@ struct EasyPool {
 EasyPool &easy_pool() { static EasyPool *p = new EasyPool; return *p; }
 
 /* Must run on a Windows thread (tt_http_start): refreshes libcurl's OpenSSL root/disallowed snapshot
- * whenever crypt32's trust_generation() advances. */
+ * whenever crypt32's TLS trust generation advances. Returns the effective TLS trust generation. */
 unsigned ossl_sync_trust()
 {
-    unsigned cur = tt_tls_trust_generation();
-    if (!ossl_ready()) return cur;
-    if (ossl_trust_gen.load(std::memory_order_acquire) == cur) return cur;
+    unsigned raw = tt_tls_trust_generation();
+    if (!ossl_ready()) return raw;
+    if (ossl_trust_raw_gen.load(std::memory_order_acquire) == raw) {
+        unsigned eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
+        if (eff) return eff;
+    }
     std::vector<std::string> root_ders, dis_ders;
-    unsigned gen = tt_tls_get_trust_ders(root_ders, dis_ders);
+    unsigned eff = tt_tls_get_trust_ders(root_ders, dis_ders);
+    if (ossl_trust_eff_gen.load(std::memory_order_acquire) == eff) {
+        ossl_trust_raw_gen.store(raw, std::memory_order_release);
+        return eff;
+    }
     OsslTrust *t = new OsslTrust;
-    t->gen = gen;
+    t->gen = eff;
     t->roots.reserve(root_ders.size());
     for (const std::string &der : root_ders) {
         const unsigned char *p = (const unsigned char *)der.data();
@@ -596,19 +701,43 @@ unsigned ossl_sync_trust()
         if (ossl.check_purpose) ossl.check_purpose(x, -1, 0);
         t->roots.push_back(x);
     }
-    for (auto &der : dis_ders) t->disallowed.insert(std::move(der));
+    /* Parse Disallowed certs as explicitly rejected trust anchors (X509_add1_reject_object) so
+     * omitted root CAs (RFC 8446 §4.4.2) still resolve to X509_V_ERR_CERT_REJECTED and cannot be
+     * bypassed by SECURITY_FLAG_IGNORE_UNKNOWN_CA. */
+    void *any_eku = (ossl.add1_reject && ossl.obj_txt2obj) ? ossl.obj_txt2obj("2.5.29.37.0", 1) : nullptr;
+    void *srv_eku = (ossl.add1_reject && ossl.obj_txt2obj) ? ossl.obj_txt2obj("1.3.6.1.5.5.7.3.1", 1) : nullptr;
+    t->rejected_roots.reserve(dis_ders.size());
+    for (const std::string &der : dis_ders) {
+        if (ossl.add1_reject && (any_eku || srv_eku)) {
+            const unsigned char *p = (const unsigned char *)der.data();
+            void *x = ossl.d2i_x509(nullptr, &p, (long)der.size());
+            if (x) {
+                if (any_eku) ossl.add1_reject(x, any_eku);
+                if (srv_eku) ossl.add1_reject(x, srv_eku);
+                if (ossl.check_purpose) ossl.check_purpose(x, -1, 0);
+                t->rejected_roots.push_back(x);
+            }
+        }
+        t->disallowed.insert(der);
+    }
+    if (ossl.obj_free) {
+        if (any_eku) ossl.obj_free(any_eku);
+        if (srv_eku) ossl.obj_free(srv_eku);
+    }
+    if (ossl.err_clear_error) ossl.err_clear_error();
     OsslTrust *old = nullptr;
     bool swapped = false;
     pthread_mutex_lock(&ossl_trust_mu);
-    if (!ossl_trust_cur || (int32_t)(gen - ossl_trust_cur->gen) > 0) {
+    if (!ossl_trust_cur || (int32_t)(eff - ossl_trust_cur->gen) > 0) {
         old = ossl_trust_cur;
         ossl_trust_cur = t;
         ossl_trust_has_disallowed.store(!t->disallowed.empty(), std::memory_order_release);
-        ossl_trust_gen.store(gen, std::memory_order_release);
+        ossl_trust_eff_gen.store(eff, std::memory_order_release);
         t = nullptr;
         swapped = true;
     }
-    unsigned out_gen = ossl_trust_cur ? ossl_trust_cur->gen : gen;
+    ossl_trust_raw_gen.store(raw, std::memory_order_release);
+    unsigned out_gen = ossl_trust_cur ? ossl_trust_cur->gen : eff;
     pthread_mutex_unlock(&ossl_trust_mu);
     if (t) ossl_trust_release(t);
     if (old) ossl_trust_release(old);
@@ -620,6 +749,7 @@ void transfer_one(tt_http_req *r)
 {
     pthread_mutex_lock(&r->mu);
     tt_http_share *sh = r->xfer_share;
+    unsigned trust_gen = r->trust_gen;
     r->xfer_share = nullptr;
     if (r->cancel) {
         r->err = TT_HTTP_CANCELLED;
@@ -637,12 +767,12 @@ void transfer_one(tt_http_req *r)
 
     /* a connection or TLS session set up with checks skipped is never shared with strict requests;
      * EasyPool is gated to cookie-enabled strict-shared non-WebSocket handles because libcurl's
-     * cookie engine stays enabled across curl_easy_reset(). If Windows' Root/Disallowed stores
-     * mutated since this share was created, bypass cached connections & TLS sessions so the new
-     * trust policy takes effect immediately while keeping cookies intact. */
-    bool strict_shared = sh && sh->sh && r->verify && !r->ignore_cert;
-    bool trust_stale = sh && r->trust_gen != sh->init_trust_gen;
-    bool poolable = strict_shared && !trust_stale && r->cookies && !r->websocket;
+     * cookie engine stays enabled across curl_easy_reset(). When Windows' Root/Disallowed stores
+     * change, share_box_for() rotates the share's CURLSH (migrating cookies) so stale keep-alive
+     * sockets and TLS sessions are dropped immediately while full pooling continues afterward. */
+    tt_http_share_box *box = (sh && r->verify && !r->ignore_cert) ? share_box_for(sh, trust_gen) : nullptr;
+    bool strict_shared = box && box->sh;
+    bool poolable = strict_shared && r->cookies && !r->websocket;
     CURL *h = poolable ? easy_pool().take() : cu.easy_init();
     if (!h) {
         pthread_mutex_lock(&r->mu);
@@ -650,6 +780,7 @@ void transfer_one(tt_http_req *r)
         r->headers_done = true; r->done = true; r->sent = true;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
+        box_unref(box);
         share_unref(sh);
         pthread_mutex_lock(&r->mu);
         r->joined = true;
@@ -712,12 +843,7 @@ void transfer_one(tt_http_req *r)
         cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
         cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
     }
-    if (strict_shared) cu.easy_setopt(h, CURLOPT_SHARE, sh->sh);
-    if (trust_stale) {
-        cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
-        cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
-        cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
-    }
+    if (strict_shared) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
@@ -744,16 +870,18 @@ void transfer_one(tt_http_req *r)
     pthread_mutex_lock(&r->mu);
     bool keep = r->websocket && r->err == TT_HTTP_OK && r->status == 101;
     if (keep) {
-        r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh;
+        r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh; r->ws_box = box;
         r->joined = true;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
         return;
     }
     pthread_mutex_unlock(&r->mu);
-    bool reusable = (c == CURLE_OK) && poolable;
+    unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
+    bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
     easy_pool().put(h, reusable);
     cu.slist_free_all(hl);
+    box_unref(box);
     share_unref(sh);
     pthread_mutex_lock(&r->mu);
     r->joined = true;
@@ -838,7 +966,7 @@ bool xfer_submit(tt_http_req *r)
 
 /* ---- WebSocket connection ---- */
 struct tt_ws_conn {
-    CURL *h; curl_slist *hl; tt_http_share *share = nullptr; int fd, wake;
+    CURL *h; curl_slist *hl; tt_http_share *share = nullptr; tt_http_share_box *box = nullptr; int fd, wake;
     pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;   /* libcurl calls, never held while waiting */
     std::atomic<bool> cancelled{ false };
 };
@@ -850,14 +978,14 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
     pthread_mutex_unlock(&r->mu);
     tt_http_stop(r);
     pthread_mutex_lock(&r->mu);
-    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs; tt_http_share *sh = r->ws_share;
-    r->ws_curl = r->ws_hdrs = nullptr; r->ws_share = nullptr;
+    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs; tt_http_share *sh = r->ws_share; tt_http_share_box *bx = r->ws_box;
+    r->ws_curl = r->ws_hdrs = nullptr; r->ws_share = nullptr; r->ws_box = nullptr;
     pthread_mutex_unlock(&r->mu);
-    if (!h) { share_unref(sh); return nullptr; }
+    if (!h) { box_unref(bx); share_unref(sh); return nullptr; }
     curl_socket_t fd = CURL_SOCKET_BAD;
-    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { cu.easy_cleanup(h); cu.slist_free_all(hl); share_unref(sh); return nullptr; }
+    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { cu.easy_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
     tt_ws_conn *c = new tt_ws_conn;
-    c->h = h; c->hl = hl; c->share = sh; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    c->h = h; c->hl = hl; c->share = sh; c->box = bx; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     return c;
 }
 static bool ws_wait(tt_ws_conn *c, short ev)
@@ -910,6 +1038,7 @@ void tt_ws_free(tt_ws_conn *c)
     shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket (libcurl would park it in the share's pool) */
     cu.easy_cleanup(c->h);
     cu.slist_free_all(c->hl);
+    box_unref(c->box);
     share_unref(c->share);
     if (c->wake >= 0) close(c->wake);
     pthread_mutex_destroy(&c->io);
@@ -919,19 +1048,21 @@ void tt_ws_free(tt_ws_conn *c)
 bool tt_http_start(tt_http_req *r)
 {
     tt_http_stop(r);
-    if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); share_unref(r->ws_share); r->ws_curl = r->ws_hdrs = nullptr; r->ws_share = nullptr; }
+    if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); box_unref(r->ws_box); share_unref(r->ws_share); r->ws_curl = r->ws_hdrs = nullptr; r->ws_box = nullptr; r->ws_share = nullptr; }
+    bool ready = cu_ready();
+    unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
     r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
     r->effective_url = r->url; r->tls = tt_http_tls();
-    if (!cu_ready()) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
+    if (!ready) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     if (!r->share) r->share = tt_http_share_global();
     r->xfer_share = share_ref(r->share);
+    r->trust_gen = tgen;
     r->started = true; r->joined = false;
     pthread_mutex_unlock(&r->mu);
-    r->trust_gen = ossl_sync_trust();
     if (!xfer_submit(r)) {
         pthread_mutex_lock(&r->mu);
         share_unref(r->xfer_share); r->xfer_share = nullptr;

@@ -29,7 +29,7 @@ enum_cert_t enum_certs()
     return p;
 }
 bool get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &v) { return cert_get_prop(c, id, v); }
-bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData)); }
+bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || (a.pbData && b.pbData && !memcmp(a.pbData, b.pbData, a.cbData))); }
 /* Canonical X.509 Name comparison (RFC 5280 via OpenSSL X509_NAME_cmp), with byte-exact fast path.
  * Ensures CertCompareCertificateName / CertGetSubjectCertificateFromStore match OpenSSL's PKCS#7
  * signer resolution even across PrintableString/UTF8String, case, or whitespace differences. */

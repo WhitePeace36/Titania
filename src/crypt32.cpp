@@ -21,6 +21,8 @@
 #include "ms_roots.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/objects.h>
 #include <openssl/x509v3.h>
 #include <sched.h>
 #include <openssl/pkcs7.h>
@@ -91,7 +93,7 @@ struct store {
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
     std::string path; HANDLE hfile = nullptr; bool commit = false, dirty = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
-    bool readonly = false, permanent = false;
+    bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     std::vector<prop> props;               /* CertSetStoreProperty */
 };
@@ -317,10 +319,14 @@ void copy_missing_props(cprops *to, cprops *from)
 void reg_write_ctx(store *s, context *c);
 void reg_delete_ctx(store *s, context *c);
 void file_save(store *s);
+void tls_trust_changed();
 void persist_change(store *s, context *c, bool removed)
 {
-    if (s->kind == SK_REG) { if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c); trust_changed(); }
-    else if (s->kind == SK_FILE) { s->dirty = true; trust_changed(); }
+    if (s->kind == SK_REG) {
+        if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c);
+        trust_changed();
+        if (s->tls_trust) tls_trust_changed();
+    } else if (s->kind == SK_FILE) { s->dirty = true; trust_changed(); }
 }
 /* the store a collection adds to: its first sibling that allows adding */
 store *add_target(store *s)
@@ -756,10 +762,15 @@ std::string canon_name(const std::string &n)
     for (const char *k : known) if (!strcasecmp(k, n.c_str())) return k;
     return n;
 }
+bool is_tls_trust_name(const std::string &canon)
+{
+    return canon == "Root" || canon == "AuthRoot" || canon == "Disallowed";
+}
 /* one physical store: the registry key of a location (nullptr when it does not exist and may not be made) */
 store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *err)
 {
-    std::string path = std::string(loc_path(loc)) + canon_name(name);
+    std::string cn = canon_name(name);
+    std::string path = std::string(loc_path(loc)) + cn;
     HANDLE k = nullptr;
     std::vector<WCHAR> w = u2w(path);
     LONG r;
@@ -770,7 +781,10 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     if (r) { *err = (DWORD)r; return nullptr; }
     store *s = reg_store(k, flags);
     api<reg_close_t>("advapi32", "RegCloseKey")(k);
-    if (s) s->access |= loc == LOC_LM ? 6 : 2;   /* CERT_ACCESS_STATE_SYSTEM_STORE_FLAG (+ LM_SYSTEM_STORE_FLAG) */
+    if (s) {
+        s->access |= loc == LOC_LM ? 6 : 2;   /* CERT_ACCESS_STATE_SYSTEM_STORE_FLAG (+ LM_SYSTEM_STORE_FLAG) */
+        s->tls_trust = is_tls_trust_name(cn);
+    }
     return s;
 }
 store *collection_new() { store *s = new store(); s->kind = SK_COLLECTION; return s; }
@@ -828,6 +842,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
         *err = r ? (DWORD)r : 0;
         physical_forget(loc, name);
         trust_changed();
+        if (is_tls_trust_name(name)) tls_trust_changed();
         return nullptr;
     }
     store *coll = collection_new();
@@ -889,6 +904,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         if (flags & OPEN_DELETE) {
             for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { std::vector<WCHAR> w = u2w(reg_sub(t)); api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")((HANDLE)para, w.data()); api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")((HANDLE)para, w.data()); }
             trust_changed();
+            tls_trust_changed();
             *err = 0; return nullptr;
         }
         store *s = reg_store((HANDLE)para, flags);
@@ -1029,6 +1045,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
             for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; f = !c->ext; } if (f) ctx_free(c); }
             reg_load(s);
             trust_changed();
+            if (s->tls_trust) tls_trust_changed();
         }
         return TRUE;
     case 2: case 4: case 5: return TRUE;   /* NOTIFY_CHANGE, AUTO_RESYNC, CANCEL_NOTIFY */
@@ -1657,9 +1674,19 @@ void store_coll_add(void *coll, void *s) { if (as_store(coll) && as_store(s)) co
 
 /* ================================================================== unified TLS trust store */
 namespace {
+std::atomic<unsigned> tls_raw_gen{ 1 };
+void tls_trust_changed()
+{
+    /* Keep generation non-zero so 0 always represents an uninitialized cache. */
+    if (tls_raw_gen.fetch_add(1, std::memory_order_acq_rel) == ~0u)
+        tls_raw_gen.fetch_add(1, std::memory_order_acq_rel);
+}
+unsigned tls_raw_generation() { return tls_raw_gen.load(std::memory_order_acquire); }
+
 struct tls_trust_cache {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    unsigned gen = 0;
+    unsigned scan_gen = 0;        /* latest tls_raw_gen scanned */
+    unsigned effective_gen = 0;   /* incremented only when root/disallowed cert sets actually change */
     std::vector<std::string> extra_root_ders;
     std::vector<std::string> disallowed_ders;
     std::unordered_set<std::string> disallowed_set;
@@ -1700,17 +1727,19 @@ void collect_store_cert_ders(store *s, std::vector<std::string> &out)
 }
 
 /* Rebuild the unified TLS trust snapshot (host CAs + MS_WINDOWS_ROOTS + HKCU/HKLM/GP/Enterprise
- * Root + LM AuthRoot minus Disallowed) whenever trust_generation() advances. Must run on a
- * Windows thread because physical_shared() opens registry keys via advapi32. */
+ * Root + LM AuthRoot minus Disallowed) whenever tls_raw_generation() advances. Must run on a
+ * Windows thread because physical_shared() opens registry keys via advapi32. If the effective
+ * cert sets did not change (e.g., property-only edit or no-op resync), keep ossl_store and
+ * effective_gen intact to avoid unnecessary X509_STORE rebuilds or HTTP share rotations. */
 void tls_trust_ensure()
 {
     tls_trust_cache &tc = tls_cache();
-    unsigned cur = trust_generation();
+    unsigned cur = tls_raw_generation();
     {
         tt::ScopedLock l(tc.lock);
-        if (tc.gen == cur) return;
+        if (tc.scan_gen == cur) return;
     }
-    unsigned target = trust_generation();
+    unsigned target = tls_raw_generation();
     std::unordered_set<std::string> dis_set;
     std::vector<std::string> dis_ders;
     for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP }) {
@@ -1750,26 +1779,32 @@ void tls_trust_ensure()
             for (const std::string &der : tmp) add_root_der(der);
         }
     }
+    std::sort(roots.begin(), roots.end());
+    std::sort(dis_ders.begin(), dis_ders.end());
 
     X509_STORE *old_st = nullptr;
     {
         tt::ScopedLock l(tc.lock);
-        if (!tc.gen || (int32_t)(target - tc.gen) > 0) {
-            tc.extra_root_ders = std::move(roots);
-            tc.disallowed_ders = std::move(dis_ders);
-            tc.disallowed_set = std::move(dis_set);
-            old_st = tc.ossl_store;
-            tc.ossl_store = nullptr;
-            tc.ossl_store_gen = 0;
-            tc.gen = target;
-            tls_disallowed_nonempty.store(!tc.disallowed_set.empty(), std::memory_order_release);
+        if (!tc.scan_gen || (int32_t)(target - tc.scan_gen) > 0) {
+            bool changed = !tc.effective_gen || roots != tc.extra_root_ders || dis_ders != tc.disallowed_ders;
+            tc.scan_gen = target;
+            if (changed) {
+                tc.extra_root_ders = std::move(roots);
+                tc.disallowed_ders = std::move(dis_ders);
+                tc.disallowed_set = std::move(dis_set);
+                old_st = tc.ossl_store;
+                tc.ossl_store = nullptr;
+                tc.ossl_store_gen = 0;
+                if (++tc.effective_gen == 0) tc.effective_gen = 1;
+                tls_disallowed_nonempty.store(!tc.disallowed_set.empty(), std::memory_order_release);
+            }
         }
     }
     if (old_st) X509_STORE_free(old_st);
 }
 } // namespace
 
-unsigned tt_tls_trust_generation(void) { return trust_generation(); }
+unsigned tt_tls_trust_generation(void) { return tls_raw_generation(); }
 
 bool tt_tls_has_disallowed(void) { return tls_disallowed_nonempty.load(std::memory_order_acquire); }
 
@@ -1788,24 +1823,25 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
     tt::ScopedLock l(tc.lock);
     roots = tc.extra_root_ders;
     disallowed = tc.disallowed_ders;
-    return tc.gen;
+    return tc.effective_gen;
 }
 
 void *tt_tls_get_x509_store(unsigned *out_gen)
 {
     tls_trust_ensure();
     tls_trust_cache &tc = tls_cache();
-    std::vector<std::string> roots;
+    std::vector<std::string> roots, disallowed;
     unsigned gen = 0;
     {
         tt::ScopedLock l(tc.lock);
-        if (tc.ossl_store && tc.ossl_store_gen == tc.gen) {
+        if (tc.ossl_store && tc.ossl_store_gen == tc.effective_gen) {
             X509_STORE_up_ref(tc.ossl_store);
-            if (out_gen) *out_gen = tc.gen;
+            if (out_gen) *out_gen = tc.effective_gen;
             return tc.ossl_store;
         }
         roots = tc.extra_root_ders;
-        gen = tc.gen;
+        disallowed = tc.disallowed_ders;
+        gen = tc.effective_gen;
     }
     X509_STORE *st = X509_STORE_new();
     if (!st) return nullptr;
@@ -1818,14 +1854,29 @@ void *tt_tls_get_x509_store(unsigned *out_gen)
         X509_STORE_add_cert(st, x);
         X509_free(x);
     }
+    /* Add Disallowed certs as explicitly rejected anchors so chains whose server omits the root
+     * CA on the wire (RFC 8446 §4.4.2) still resolve and fail with X509_V_ERR_CERT_REJECTED. */
+    const ASN1_OBJECT *any_eku = OBJ_nid2obj(NID_anyExtendedKeyUsage);
+    const ASN1_OBJECT *srv_eku = OBJ_nid2obj(NID_server_auth);
+    for (const std::string &der : disallowed) {
+        const unsigned char *p = (const unsigned char *)der.data();
+        X509 *x = d2i_X509(nullptr, &p, (long)der.size());
+        if (!x) continue;
+        if (any_eku) X509_add1_reject_object(x, any_eku);
+        if (srv_eku) X509_add1_reject_object(x, srv_eku);
+        X509_check_purpose(x, -1, 0);
+        X509_STORE_add_cert(st, x);
+        X509_free(x);
+    }
+    ERR_clear_error();
     X509_STORE *old_st = nullptr;
     {
         tt::ScopedLock l(tc.lock);
-        if (tc.gen == gen && !tc.ossl_store) {
+        if (tc.effective_gen == gen && !tc.ossl_store) {
             tc.ossl_store = st;
             tc.ossl_store_gen = gen;
             X509_STORE_up_ref(st);
-        } else if (tc.gen == gen && tc.ossl_store) {
+        } else if (tc.effective_gen == gen && tc.ossl_store) {
             old_st = st;
             st = tc.ossl_store;
             X509_STORE_up_ref(st);

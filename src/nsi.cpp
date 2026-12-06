@@ -602,7 +602,7 @@ void fill_ip_icmpstats(int fam, NSI_IP_ICMPSTATS_DYN *dyn)
     const char *out_pfx = v6 ? "Icmp6OutType" : "IcmpMsg.OutType";
     size_t in_len = strlen(in_pfx), out_len = strlen(out_pfx);
     auto parse_type = [](const char *p) -> int {
-        if (!p || !*p) return -1;
+        if (!p || (unsigned char)*p < '0' || (unsigned char)*p > '9') return -1;
         char *end = nullptr;
         unsigned long v = strtoul(p, &end, 10);
         return (end && *end == '\0' && v < 256) ? (int)v : -1;
