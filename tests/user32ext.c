@@ -1744,6 +1744,14 @@ static void test_wmsize_state_machine(void)
     CHECK(SetWindowPos(h, NULL, wr0.left, wr0.top, wr0.right - wr0.left, wr0.bottom - wr0.top, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(h3_size_n >= 1 && h3_size_wp == SIZE_RESTORED && h3_size_w == cr0.right && h3_size_h == cr0.bottom);
 
+    /* Toggling a frame exstyle bit that does not change a top-level client rect (WS_EX_TOOLWINDOW)
+     * must not trigger a spurious WM_SIZE on a subsequent no-move/no-size SetWindowPos. */
+    h3_size_n = 0;
+    SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) | WS_EX_TOOLWINDOW);
+    CHECK(SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(h3_size_n == 0);
+    SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) & ~WS_EX_TOOLWINDOW);
+
     /* 2. Non-resizable window maximize -> restore saves/restores normal_rect and emits WM_SIZE(SIZE_RESTORED). */
     h3_size_n = 0; h3_size_wp = (WPARAM)-1; h3_size_w = h3_size_h = -1;
     ShowWindow(h, SW_SHOWMAXIMIZED);
