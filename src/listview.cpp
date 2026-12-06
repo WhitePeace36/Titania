@@ -346,7 +346,7 @@ struct listview {
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, textbk = CLR_DEFAULT_;
     int focus = -1, mark = -1, hot = -1;
     int top = 0, xoff = 0, yoff = 0;   /* first visible row (report, list: column), horizontal and icon-view offsets */
-    int list_cx = 0, cached_list_cx = -1;   /* list view column width (0: computed; cached_list_cx: -1 invalid) */
+    int list_cx = 0, cached_list_cx = -1, cached_font_h = -1;   /* list view column width & font height (-1: invalid) */
     UINT cbmask = 0;                   /* LVM_SETCALLBACKMASK */
     POINT down = {}; int down_item = -1;
     std::u16string search; uint64_t search_time = 0;
@@ -405,9 +405,21 @@ int item_image(listview *v, int i, int sub)
 
 /* ------------------------------------------------------------------ geometry */
 
+int lv_font_height(listview *v)
+{
+    if (v->cached_font_h > 0) return v->cached_font_h;
+    window_dc d(v->hwnd, false);
+    if (!d.dc) return 16;
+    gdi g(d.dc);
+    HANDLE o = g.select(v->font ? v->font : default_font());
+    int lh = g.line_height();
+    g.select(o);
+    v->cached_font_h = lh;
+    return lh;
+}
 int row_height(listview *v)
 {
-    int h = font_height(v->hwnd, v->font) + 4;
+    int h = lv_font_height(v) + 4;
     SIZE s = il_size(v->il[1]);
     if (s.cy + 1 > h) h = s.cy + 1;
     if ((v->ex & LVS_EX_CHECKBOXES) && h < 17) h = 17;
@@ -739,7 +751,8 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     }
     v->items.insert(v->items.begin() + at, it);
     if (v->cached_list_cx >= 0) {
-        if (!v->redraw || it.cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
+        int vw = view(v);
+        if (!v->redraw || (vw != LV_LIST && vw != LV_SMALLICON) || it.cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
         else if (at < 2000) {
             int cw = string_width(v->hwnd, v->font, it.text) + small_w(v) + state_w(v) + 12;
             if (cw > v->cached_list_cx) v->cached_list_cx = cw;
@@ -828,7 +841,10 @@ bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
         if (lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
         LVITEMW_ c = copy_base_lvitem(li); c.mask &= ~(UINT)LVIF_STATE;
         apply_item(v, v->items[(size_t)i], &c, ansi);
-        if (changed & LVIF_TEXT) v->cached_list_cx = -1;
+        if (changed & LVIF_TEXT) {
+            v->cached_list_cx = -1;
+            if (view(v) == LV_LIST || view(v) == LV_SMALLICON) update_scroll(v);
+        }
         nm.lParam = v->items[(size_t)i].lparam;
         lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
     }
@@ -932,17 +948,25 @@ bool set_column_width(listview *v, int i, int cx)
     if (view(v) == LV_LIST) { if (i != 0 || cx < 0) return false; v->list_cx = cx; update_scroll(v); redraw(v); return true; }
     if (view(v) != LV_REPORT || i < 0 || i >= (int)v->cols.size()) return false;
     if (cx == -1 || cx == -2) {   /* LVSCW_AUTOSIZE, LVSCW_AUTOSIZE_USEHEADER */
-        int w = 0;
-        for (int k = 0; k < count(v); k++) { int tw = string_width(v->hwnd, v->font, item_text(v, k, i)); if (tw > w) w = tw; }
-        w += 12 + (i == 0 ? small_w(v) + state_w(v) : 0);
-        if (cx == -2) {
-            int hw = string_width(v->hwnd, v->font, v->cols[(size_t)i].text) + 12;
-            if (hw > w) w = hw;
-            if (i == (int)v->cols.size() - 1) {   /* the last column fills the rest */
-                RECT c; client_rect(v->hwnd, &c);
-                int rest = c.right - (total_width(v) - v->cols[(size_t)i].cx);
-                if (rest > w) w = rest;
+        int w = 0, n = count(v);
+        window_dc d(v->hwnd, false);
+        if (d.dc) {
+            gdi g(d.dc);
+            HANDLE of = g.select(v->font ? v->font : default_font());
+            for (int k = 0; k < n; k++) { int tw = g.width(item_text(v, k, i)); if (tw > w) w = tw; }
+            w += 12 + (i == 0 ? small_w(v) + state_w(v) : 0);
+            if (cx == -2) {
+                int hw = g.width(v->cols[(size_t)i].text) + 12;
+                if (hw > w) w = hw;
             }
+            g.select(of);
+        } else {
+            w += 12 + (i == 0 ? small_w(v) + state_w(v) : 0);
+        }
+        if (cx == -2 && i == (int)v->cols.size() - 1) {   /* the last column fills the rest */
+            RECT c; client_rect(v->hwnd, &c);
+            int rest = c.right - (total_width(v) - v->cols[(size_t)i].cx);
+            if (rest > w) w = rest;
         }
         cx = w;
     }
@@ -1265,7 +1289,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;
     case 0x0005: layout_header(v); update_scroll(v); redraw(v); return 0;   /* WM_SIZE */
     case 0x007D: if (wp == (WPARAM)-16) style_changed(v); return 0;        /* WM_STYLECHANGED */
-    case 0x0030: v->font = (HANDLE)wp; v->cached_list_cx = -1; if (v->header) send(v->header, 0x0030, wp, lp); layout_header(v); update_scroll(v); if (lp) redraw(v); return 0;
+    case 0x0030: v->font = (HANDLE)wp; v->cached_list_cx = -1; v->cached_font_h = -1; if (v->header) send(v->header, 0x0030, wp, lp); layout_header(v); update_scroll(v); if (lp) redraw(v); return 0;
     case 0x0031: return (LRESULT)v->font;
     case 0x000B: v->redraw = wp != 0; if (wp) { if (v->scroll_dirty) { v->scroll_dirty = false; update_scroll(v); } invalidate(h); } return 0;      /* WM_SETREDRAW */
     case 0x0087: return 0x1 | 0x80;                                         /* WM_GETDLGCODE: DLGC_WANTARROWS | DLGC_WANTCHARS */
@@ -1472,10 +1496,52 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1021: return 0;                                                                     /* LVM_CREATEDRAGIMAGE */
     case 0x1022: {                                                                             /* LVM_GETVIEWRECT */
         RECT *r = (RECT *)lp;
-        if (!r || view(v) == LV_REPORT || view(v) == LV_LIST) { if (r) { int maxr = 0, maxb = 0; for (int i = 0; i < count(v); i++) { RECT b = bounds(v, i); if (b.right > maxr) maxr = b.right; if (b.bottom > maxb) maxb = b.bottom; } *r = { 0, 0, maxr, maxb }; } return r != nullptr; }
+        if (!r) return FALSE;
+        int n = count(v), vw = view(v);
+        if (vw == LV_REPORT) {
+            int maxr = 0, maxb = 0;
+            if (n > 0) {
+                int tw = total_width(v) - v->xoff;
+                int bot = header_height(v) + (n - v->top) * row_height(v);
+                if (tw > maxr) maxr = tw;
+                if (bot > maxb) maxb = bot;
+            }
+            *r = { 0, 0, maxr, maxb };
+            return TRUE;
+        }
+        if (vw == LV_LIST) {
+            int maxr = 0, maxb = 0;
+            if (n > 0) {
+                int rows = rows_per_column(v), cw = list_col_width(v), rh = row_height(v);
+                int rr = ((n - 1) / rows - v->top + 1) * cw;
+                int bb = (n < rows ? n : rows) * rh;
+                if (rr > maxr) maxr = rr;
+                if (bb > maxb) maxb = bb;
+            }
+            *r = { 0, 0, maxr, maxb };
+            return TRUE;
+        }
+        if (!n) { *r = { 0, 0, 0, 0 }; return TRUE; }
         int l = 0x7FFFFFFF, t = 0x7FFFFFFF, rr = 0, b = 0;
-        for (int i = 0; i < count(v); i++) { RECT x = bounds(v, i); l = std::min<int>(l, x.left); t = std::min<int>(t, x.top); rr = std::max<int>(rr, x.right); b = std::max<int>(b, x.bottom); }
-        *r = count(v) ? RECT{ l, t, rr, b } : RECT{ 0, 0, 0, 0 };
+        bool od = owner_data(v);
+        if (vw == LV_SMALLICON) {
+            int cw = list_col_width(v), rh = row_height(v), per = cells_per_row(v, cw);
+            for (int i = 0; i < n; i++) {
+                int xl, yt;
+                if (!od && v->items[(size_t)i].placed) { xl = v->items[(size_t)i].pos.x - v->xoff; yt = v->items[(size_t)i].pos.y - v->yoff; }
+                else { xl = (i % per) * cw - v->xoff; yt = (i / per) * rh - v->yoff; }
+                l = std::min(l, xl); t = std::min(t, yt); rr = std::max(rr, xl + cw); b = std::max(b, yt + rh);
+            }
+        } else {
+            SIZE sp = icon_spacing(v); int per = cells_per_row(v, sp.cx);
+            for (int i = 0; i < n; i++) {
+                int xl, yt;
+                if (!od && v->items[(size_t)i].placed) { xl = v->items[(size_t)i].pos.x - v->xoff; yt = v->items[(size_t)i].pos.y - v->yoff; }
+                else { xl = (i % per) * sp.cx - v->xoff; yt = (i / per) * sp.cy - v->yoff; }
+                l = std::min(l, xl); t = std::min(t, yt); rr = std::max(rr, xl + sp.cx); b = std::max(b, yt + sp.cy);
+            }
+        }
+        *r = { l, t, rr, b };
         return TRUE;
     }
     case 0x1023: return (LRESULT)real(v->fg, COLOR_WINDOWTEXT);                                /* LVM_GETTEXTCOLOR */

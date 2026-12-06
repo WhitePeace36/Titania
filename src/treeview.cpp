@@ -80,7 +80,7 @@ struct treeview {
     std::unordered_set<node *> live;
     node *sel = nullptr, *drop = nullptr;
     int top = 0, xoff = 0;           /* first visible row, horizontal offset */
-    int indent = 19, item_h = 0;     /* item_h 0: from the font */
+    int indent = 19, item_h = 0, cached_font_h = -1;     /* item_h 0: from the font; cached_font_h: -1 invalid */
     HANDLE il[3] = {}, font = nullptr;
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, line = CLR_DEFAULT_;
     DWORD ex = 0;
@@ -145,10 +145,22 @@ void visible(treeview *t, std::vector<node *> &out)
     }
 }
 int row_of(treeview *t, node *n) { std::vector<node *> v; visible(t, v); auto it = std::find(v.begin(), v.end(), n); return it == v.end() ? -1 : (int)(it - v.begin()); }
+int tv_font_height(treeview *t)
+{
+    if (t->cached_font_h > 0) return t->cached_font_h;
+    window_dc d(t->hwnd, false);
+    if (!d.dc) return 16;
+    gdi g(d.dc);
+    HANDLE o = g.select(t->font ? t->font : default_font());
+    int lh = g.line_height();
+    g.select(o);
+    t->cached_font_h = lh;
+    return lh;
+}
 int item_height(treeview *t)
 {
     if (t->item_h > 0) return t->item_h;
-    int h = font_height(t->hwnd, t->font) + 3;
+    int h = tv_font_height(t) + 3;
     SIZE s = il_size(t->il[0]);
     if (s.cy > h) h = s.cy;
     if (!(tv_style(t) & TVS_NONEVENHEIGHT)) h &= ~1;
@@ -349,7 +361,8 @@ void delete_node(treeview *t, node *n)
     if (t->drop == n) t->drop = nullptr;
     if (t->down_item == n) t->down_item = nullptr;
     node *p = n->parent;
-    p->kids.erase(std::find(p->kids.begin(), p->kids.end(), n));
+    if (!p->kids.empty() && p->kids.back() == n) p->kids.pop_back();
+    else p->kids.erase(std::find(p->kids.begin(), p->kids.end(), n));
     t->live.erase(n);
     delete n;
 }
@@ -392,7 +405,10 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
         else k.push_back(n);
     }
     t->live.insert(n);
-    changed(t);
+    bool vis = true;
+    for (node *p = parent; p && p != &t->root; p = p->parent) if (!expanded(p)) { vis = false; break; }
+    if (vis) changed(t);
+    else if (parent->kids.size() == 1) redraw(t);
     return n;
 }
 bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
@@ -479,7 +495,9 @@ void paint(treeview *t, HDC dc)
     RECT c; client_rect(t->hwnd, &c);
     COLORREF bk = t->bk == CLR_DEFAULT_ ? syscolor(COLOR_WINDOW) : t->bk;
     g.fill_color(c, bk);
-    HANDLE of = g.select(t->font ? t->font : default_font());
+    HANDLE base = t->font ? t->font : default_font();
+    HANDLE of = g.select(base);
+    HANDLE bold_font = nullptr;
     NMTVCUSTOMDRAW_ cd = {};
     cd.nmcd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.nmcd.hdc = dc; cd.nmcd.rc = c;
     LRESULT r = tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW);
@@ -487,6 +505,7 @@ void paint(treeview *t, HDC dc)
     COLORREF lc = t->line == CLR_DEFAULT_ ? syscolor(COLOR_GRAYTEXT) : t->line;
     std::vector<node *> v; visible(t, v);
     int h = item_height(t), rows = rows_visible(t) + 1;
+    int sw = state_w(t), iw = image_w(t);
     if (!(r & 4 /* CDRF_SKIPDEFAULT */))
     for (int row = t->top; row < (int)v.size() && row < t->top + rows; row++) {
         node *n = v[(size_t)row];
@@ -526,32 +545,38 @@ void paint(treeview *t, HDC dc)
             if (!expanded(n)) g.line(bx, mid - 2, bx + 1, mid + 3, syscolor(COLOR_WINDOWTEXT));
         }
         int cx = x;
-        if (state_w(t)) {
+        if (sw) {
             int simg = (int)((n->state & TVIS_STATEIMAGEMASK) >> 12);
             if (t->il[2] && simg) il_draw(t->il[2], simg, dc, cx, y + (h - il_size(t->il[2]).cy) / 2, 0);
             else if ((st & TVS_CHECKBOXES) && simg) { RECT b = { cx + 1, mid - 6, cx + 14, mid + 7 }; g.fctl(b, 4 /* DFC_BUTTON */, (simg == 2 ? 0x400 : 0) | 0x4000); }
-            cx += state_w(t);
+            cx += sw;
         }
-        if (t->il[0]) { int img = image_of(t, n, sel); if (img >= 0) il_draw(t->il[0], img, dc, cx, y + (h - il_size(t->il[0]).cy) / 2, 0); cx += image_w(t); }
-        RECT tr = text_rect(t, n, row);
+        if (t->il[0]) { int img = image_of(t, n, sel); if (img >= 0) il_draw(t->il[0], img, dc, cx, y + (h - il_size(t->il[0]).cy) / 2, 0); cx += iw; }
+        HANDLE ob = nullptr;
+        if (n->state & TVIS_BOLD) {
+            if (!bold_font) bold_font = make_bold_font(base);
+            if (bold_font) ob = g.select(bold_font);
+        }
+        std::u16string txt_str = text_of(t, n);
+        int tw = (!n->cb && n->cached_w >= 0) ? n->cached_w : -1;
+        if (tw < 0) {
+            tw = g.width(txt_str) + 4;
+            if (!n->cb) n->cached_w = tw;
+        }
+        RECT tr = { cx, y, cx + tw, y + h };
         if ((st & TVS_FULLROWSELECT) && hl) tr = { cx, y, c.right, y + h };
         if (hl) g.fill(tr, sysbrush(t->focused || (n->state & TVIS_DROPHILITED) ? COLOR_HIGHLIGHT : COLOR_BTNFACE));
         else if (tbk != CLR_NONE_) g.fill_color(tr, tbk);
-        HANDLE bold = nullptr, ob = nullptr;
-        if (n->state & TVIS_BOLD) {
-            struct LOGFONTW_ { LONG h, w, esc, ori, weight; BYTE it, ul, so, cs, op, cp, q, pf; WCHAR face[32]; } lf;
-            UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *)); UI("gdi32", CreateFontIndirectW, HANDLE (WINAPI *)(const void *));
-            if (GetObjectW_(t->font ? t->font : default_font(), sizeof lf, &lf)) { lf.weight = 700; bold = CreateFontIndirectW_(&lf); ob = g.select(bold); }
-        }
         g.fg(hl && (t->focused || (n->state & TVIS_DROPHILITED)) ? syscolor(COLOR_HIGHLIGHTTEXT) : fg);
         int om = g.mode(1);
         RECT txt = { tr.left + 2, y, tr.right, y + h };
-        g.text(text_of(t, n), txt, 0x4 | 0x20 | 0x800 /* DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX */);
+        g.text(txt_str, txt, 0x4 | 0x20 | 0x800 /* DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX */);
         g.mode(om);
-        if (bold) { g.select(ob); UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
+        if (ob) g.select(ob);
         if (n == t->sel && t->focused) g.focus(tr);
         if (ri & 0x10 /* CDRF_NOTIFYPOSTPAINT */) { cd.nmcd.dwDrawStage = 0x10002; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
     }
+    if (bold_font) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold_font); }
     if (t->mark && t->live.count(t->mark)) {   /* the insert mark: a bar above or below the item's label */
         int row = row_of(t, t->mark);
         if (row >= 0) {
@@ -702,7 +727,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000F: { if (wp) { paint(t, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(t, p.dc); return 0; }
     case 0x0014: return 1;
     case 0x0005: changed(t); return 0;
-    case 0x0030: t->font = (HANDLE)wp; for (node *n : t->live) n->cached_w = -1; changed(t); return 0;
+    case 0x0030: t->font = (HANDLE)wp; t->cached_font_h = -1; for (node *n : t->live) n->cached_w = -1; changed(t); return 0;
     case 0x0031: return (LRESULT)t->font;
     case 0x000B: t->redraw = wp != 0; if (wp) { if (t->scroll_dirty) { t->scroll_dirty = false; update_scroll(t); } invalidate(h); } return 0;
     case 0x0087: return 0x1 | 0x80;   /* DLGC_WANTARROWS | DLGC_WANTCHARS */

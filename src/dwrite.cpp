@@ -33,8 +33,10 @@
 #include <math.h>
 #include <string>
 #include <vector>
+#include <list>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 
 
@@ -64,46 +66,68 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
     return S_OK;
 }
 
-constexpr size_t FACE_LRU_CAP = 48;
-struct FaceLruSlot { std::string key; std::shared_ptr<FaceData> face; uint64_t tick = 0; };
-pthread_mutex_t face_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<std::string, std::weak_ptr<FaceData>> *face_live;
-FaceLruSlot *face_lru;
-uint64_t face_lru_tick;
-
-void face_lru_touch_locked(const std::string &k, const std::shared_ptr<FaceData> &d, std::shared_ptr<FaceData> &evicted)
+ws lower_ascii_ws(const ws &s)
 {
-    if (!face_lru) face_lru = new FaceLruSlot[FACE_LRU_CAP]();
-    uint64_t t = ++face_lru_tick;
-    size_t empty = FACE_LRU_CAP, oldest = 0;
-    for (size_t i = 0; i < FACE_LRU_CAP; i++) {
-        if (face_lru[i].face && face_lru[i].key == k) {
-            face_lru[i].face = d;
-            face_lru[i].tick = t;
-            return;
-        }
-        if (!face_lru[i].face && empty == FACE_LRU_CAP) empty = i;
-        if (face_lru[i].tick < face_lru[oldest].tick) oldest = i;
+    ws r = s;
+    for (char16_t &c : r) if (c < 128) c = (char16_t)tolower(c);
+    return r;
+}
+constexpr size_t FACE_LRU_CAP = 64;
+struct FaceKey {
+    std::string path;
+    int index = 0;
+    bool operator==(const FaceKey &o) const { return index == o.index && path == o.path; }
+};
+struct FaceKeyHash {
+    size_t operator()(const FaceKey &k) const
+    {
+        return std::hash<std::string>{}(k.path) ^ (std::hash<int>{}(k.index) * (size_t)2654435761u);
     }
-    size_t slot = empty < FACE_LRU_CAP ? empty : oldest;
-    evicted = std::move(face_lru[slot].face);
-    face_lru[slot].key = k;
-    face_lru[slot].face = d;
-    face_lru[slot].tick = t;
+};
+struct FaceLruNode { FaceKey key; std::shared_ptr<FaceData> face; };
+using FaceLruList = std::list<FaceLruNode>;
+struct FaceLiveEntry {
+    std::weak_ptr<FaceData> weak;
+    bool in_lru = false;
+    FaceLruList::iterator lru_it;
+};
+pthread_mutex_t face_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash> *face_live;
+FaceLruList *face_lru;
+
+void face_lru_touch_locked(std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>::iterator it,
+                           const std::shared_ptr<FaceData> &d, std::shared_ptr<FaceData> &evicted)
+{
+    if (!face_lru) face_lru = new FaceLruList();
+    if (it->second.in_lru) {
+        it->second.lru_it->face = d;
+        face_lru->splice(face_lru->begin(), *face_lru, it->second.lru_it);
+        return;
+    }
+    if (face_lru->size() >= FACE_LRU_CAP) {
+        auto last = std::prev(face_lru->end());
+        auto oit = face_live->find(last->key);
+        if (oit != face_live->end()) oit->second.in_lru = false;
+        evicted = std::move(last->face);
+        face_lru->erase(last);
+    }
+    face_lru->push_front({ it->first, d });
+    it->second.lru_it = face_lru->begin();
+    it->second.in_lru = true;
 }
 
 /* Each FaceData owns its own FT_Library so distinct faces never share mutable FreeType state. */
 std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
 {
-    std::string k = path + "\n" + std::to_string(index);
+    FaceKey k{ path, index };
     std::shared_ptr<FaceData> evicted;
     {
         tt::ScopedLock cl(face_cache_lock);
-        if (!face_live) face_live = new std::unordered_map<std::string, std::weak_ptr<FaceData>>();
+        if (!face_live) face_live = new std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>();
         auto it = face_live->find(k);
         if (it != face_live->end()) {
-            if (auto s = it->second.lock()) {
-                face_lru_touch_locked(k, s, evicted);
+            if (auto s = it->second.weak.lock()) {
+                face_lru_touch_locked(it, s, evicted);
                 return s;
             }
         }
@@ -118,17 +142,18 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         tt::ScopedLock cl(face_cache_lock);
         auto it = face_live->find(k);
         if (it != face_live->end()) {
-            if (auto s = it->second.lock()) {
-                face_lru_touch_locked(k, s, evicted);
+            if (auto s = it->second.weak.lock()) {
+                face_lru_touch_locked(it, s, evicted);
                 return s;
             }
         }
         if (face_live->size() > 256) {
             for (auto p = face_live->begin(); p != face_live->end(); )
-                p = p->second.expired() ? face_live->erase(p) : std::next(p);
+                p = (!p->second.in_lru && p->second.weak.expired()) ? face_live->erase(p) : std::next(p);
         }
-        (*face_live)[k] = d;
-        face_lru_touch_locked(k, d, evicted);
+        auto ins = face_live->emplace(std::move(k), FaceLiveEntry{});
+        ins.first->second.weak = d;
+        face_lru_touch_locked(ins.first, d, evicted);
     }
     return d;
 }
@@ -147,10 +172,48 @@ UINT16 face_glyph_index(FaceData *d, UINT32 cp)
     tt::ScopedLock l(d->lock);
     FT_Face f = d->face;
     bool symbol = false;
-    if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) symbol = !FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL);
+    if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) {
+        if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) symbol = !FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL);
+    }
     FT_UInt g = FT_Get_Char_Index(f, cp);
     if (!g && symbol && cp < 0x100) g = FT_Get_Char_Index(f, cp + 0xF000);
     return (UINT16)g;
+}
+BOOL face_is_symbol(FaceData *d)
+{
+    tt::ScopedLock l(d->lock);
+    for (int i = 0; i < d->face->num_charmaps; i++) if (d->face->charmaps[i]->encoding == FT_ENCODING_MS_SYMBOL) return TRUE;
+    return FALSE;
+}
+void face_metrics(FaceData *d, DWRITE_FONT_METRICS_ *m)
+{
+    if (!m) return;
+    tt::ScopedLock l(d->lock);
+    FT_Face f = d->face;
+    memset(m, 0, sizeof *m);
+    m->designUnitsPerEm = f->units_per_EM ? f->units_per_EM : 2048;
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f, FT_SFNT_HHEA);
+    if (os2 && os2->version != 0xFFFF) {
+        if (os2->fsSelection & 0x80) {   /* USE_TYPO_METRICS */
+            m->ascent = (UINT16)os2->sTypoAscender; m->descent = (UINT16)-os2->sTypoDescender; m->lineGap = os2->sTypoLineGap;
+        } else {
+            m->ascent = os2->usWinAscent; m->descent = os2->usWinDescent;
+            int gap = hh ? hh->Ascender - hh->Descender + hh->Line_Gap - (os2->usWinAscent + os2->usWinDescent) : 0;
+            m->lineGap = (INT16)(gap > 0 ? gap : 0);
+        }
+        m->capHeight = os2->version >= 2 && os2->sCapHeight ? (UINT16)os2->sCapHeight : (UINT16)(m->designUnitsPerEm * 7 / 10);
+        m->xHeight = os2->version >= 2 && os2->sxHeight ? (UINT16)os2->sxHeight : (UINT16)(m->designUnitsPerEm / 2);
+        m->strikethroughPosition = os2->yStrikeoutPosition; m->strikethroughThickness = (UINT16)os2->yStrikeoutSize;
+    } else {
+        m->ascent = (UINT16)f->ascender; m->descent = (UINT16)-f->descender;
+        m->lineGap = (INT16)(f->height - (f->ascender - f->descender));
+        m->capHeight = (UINT16)(m->designUnitsPerEm * 7 / 10); m->xHeight = (UINT16)(m->designUnitsPerEm / 2);
+        m->strikethroughPosition = (INT16)(m->designUnitsPerEm / 4); m->strikethroughThickness = (UINT16)(m->designUnitsPerEm / 20);
+    }
+    m->underlinePosition = f->underline_position; m->underlineThickness = (UINT16)f->underline_thickness;
+    if (!m->underlineThickness) m->underlineThickness = (UINT16)(m->designUnitsPerEm / 14);
+    if (!m->strikethroughThickness) m->strikethroughThickness = m->underlineThickness;
 }
 
 /* one font of a collection */
@@ -166,17 +229,34 @@ struct FamilyEntry { ws name; std::vector<int> fonts; };
 struct CollectionData {
     std::vector<FontEntry> fonts;
     std::vector<FamilyEntry> families;
+    std::unordered_map<ws, int> family_map;
+    std::unordered_map<FaceKey, int, FaceKeyHash> file_map;
     void group(void)
     {
+        family_map.clear();
+        file_map.clear();
+        file_map.reserve(fonts.size() * 2 + 8);
         for (size_t i = 0; i < fonts.size(); i++) {
-            size_t f = 0;
-            for (; f < families.size(); f++) if (ieq(families[f].name, fonts[i].family)) break;
-            if (f == families.size()) families.push_back({ fonts[i].family, {} });
-            families[f].fonts.push_back((int)i);
-            fonts[i].family_idx = (int)f;
+            ws lf = lower_ascii_ws(fonts[i].family);
+            auto it = family_map.find(lf);
+            int fi;
+            if (it == family_map.end()) {
+                fi = (int)families.size();
+                families.push_back({ fonts[i].family, {} });
+                family_map.emplace(std::move(lf), fi);
+            } else {
+                fi = it->second;
+            }
+            families[(size_t)fi].fonts.push_back((int)i);
+            fonts[i].family_idx = fi;
+            if (!fonts[i].path.empty()) file_map.emplace(FaceKey{ fonts[i].path, fonts[i].index }, (int)i);
         }
     }
-    int find_family(const ws &n) const { for (size_t i = 0; i < families.size(); i++) if (ieq(families[i].name, n)) return (int)i; return -1; }
+    int find_family(const ws &n) const
+    {
+        auto it = family_map.find(lower_ascii_ws(n));
+        return it == family_map.end() ? -1 : it->second;
+    }
 };
 
 int fc_weight_to_dw(int w) { return (int)lround(FcWeightToOpenTypeDouble(w)); }
@@ -259,6 +339,7 @@ void build_system(void)
             alias.fonts.push_back((int)c->fonts.size());
             c->fonts.push_back(e);
         }
+        c->family_map.emplace(lower_ascii_ws(alias.name), fam_idx);
         c->families.push_back(alias);
     }
     system_data = c;
@@ -492,42 +573,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace> {
     }
     UINT32 WINAPI GetIndex() override { return index; }
     int WINAPI GetSimulations() override { return sims; }
-    BOOL WINAPI IsSymbolFont() override
-    {
-        tt::ScopedLock l(data->lock);
-        for (int i = 0; i < data->face->num_charmaps; i++) if (data->face->charmaps[i]->encoding == FT_ENCODING_MS_SYMBOL) return TRUE;
-        return FALSE;
-    }
-    void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override
-    {
-        if (!m) return;
-        tt::ScopedLock l(data->lock);
-        FT_Face f = data->face;
-        memset(m, 0, sizeof *m);
-        m->designUnitsPerEm = f->units_per_EM ? f->units_per_EM : 2048;
-        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
-        TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f, FT_SFNT_HHEA);
-        if (os2 && os2->version != 0xFFFF) {
-            if (os2->fsSelection & 0x80) {   /* USE_TYPO_METRICS */
-                m->ascent = (UINT16)os2->sTypoAscender; m->descent = (UINT16)-os2->sTypoDescender; m->lineGap = os2->sTypoLineGap;
-            } else {
-                m->ascent = os2->usWinAscent; m->descent = os2->usWinDescent;
-                int gap = hh ? hh->Ascender - hh->Descender + hh->Line_Gap - (os2->usWinAscent + os2->usWinDescent) : 0;
-                m->lineGap = (INT16)(gap > 0 ? gap : 0);
-            }
-            m->capHeight = os2->version >= 2 && os2->sCapHeight ? (UINT16)os2->sCapHeight : (UINT16)(m->designUnitsPerEm * 7 / 10);
-            m->xHeight = os2->version >= 2 && os2->sxHeight ? (UINT16)os2->sxHeight : (UINT16)(m->designUnitsPerEm / 2);
-            m->strikethroughPosition = os2->yStrikeoutPosition; m->strikethroughThickness = (UINT16)os2->yStrikeoutSize;
-        } else {
-            m->ascent = (UINT16)f->ascender; m->descent = (UINT16)-f->descender;
-            m->lineGap = (INT16)(f->height - (f->ascender - f->descender));
-            m->capHeight = (UINT16)(m->designUnitsPerEm * 7 / 10); m->xHeight = (UINT16)(m->designUnitsPerEm / 2);
-            m->strikethroughPosition = (INT16)(m->designUnitsPerEm / 4); m->strikethroughThickness = (UINT16)(m->designUnitsPerEm / 20);
-        }
-        m->underlinePosition = f->underline_position; m->underlineThickness = (UINT16)f->underline_thickness;
-        if (!m->underlineThickness) m->underlineThickness = (UINT16)(m->designUnitsPerEm / 14);
-        if (!m->strikethroughThickness) m->strikethroughThickness = m->underlineThickness;
-    }
+    BOOL WINAPI IsSymbolFont() override { return face_is_symbol(data.get()); }
+    void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override { face_metrics(data.get(), m); }
     UINT16 WINAPI GetGlyphCount() override { tt::ScopedLock l(data->lock); return (UINT16)data->face->num_glyphs; }
     HRESULT WINAPI GetDesignGlyphMetrics(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) override
     {
@@ -556,7 +603,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace> {
         tt::ScopedLock l(data->lock);
         FT_Face f = data->face;
         bool symbol = false;
-        if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) symbol = !FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL);
+        if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) {
+            if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) symbol = !FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL);
+        }
         for (UINT32 i = 0; i < n; i++) {
             FT_UInt g = FT_Get_Char_Index(f, cps[i]);
             if (!g && symbol && cps[i] < 0x100) g = FT_Get_Char_Index(f, cps[i] + 0xF000);
@@ -725,7 +774,14 @@ struct Font final : tt::Com<Font, IDWriteFont> {
     int WINAPI GetWeight() override { return (sims & 1) ? 700 : e().weight; }
     int WINAPI GetStretch() override { return e().stretch; }
     int WINAPI GetStyle() override { return (sims & 2) ? 1 : e().style; }
-    BOOL WINAPI IsSymbolFont() override { IDWriteFontFace *f = NULL; if (CreateFontFace(&f)) return FALSE; BOOL r = f->IsSymbolFont(); f->Release(); return r; }
+    BOOL WINAPI IsSymbolFont() override
+    {
+        if (!e().path.empty()) {
+            auto d = open_face_file(e().path, e().index);
+            return d ? face_is_symbol(d.get()) : FALSE;
+        }
+        IDWriteFontFace *f = NULL; if (CreateFontFace(&f)) return FALSE; BOOL r = f->IsSymbolFont(); f->Release(); return r;
+    }
     HRESULT WINAPI GetFaceNames(IDWriteLocalizedStrings **names) override { if (!names) return E_INVALIDARG; *names = strings_of(e().face_name); return S_OK; }
     HRESULT WINAPI GetInformationalStrings(int id, IDWriteLocalizedStrings **s, BOOL *exists) override
     {
@@ -744,7 +800,17 @@ struct Font final : tt::Com<Font, IDWriteFont> {
         return S_OK;
     }
     int WINAPI GetSimulations() override { return sims; }
-    void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override { IDWriteFontFace *f = NULL; if (CreateFontFace(&f)) { if (m) memset(m, 0, sizeof *m); return; } f->GetMetrics(m); f->Release(); }
+    void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override
+    {
+        if (!m) return;
+        if (!e().path.empty()) {
+            auto d = open_face_file(e().path, e().index);
+            if (!d) { memset(m, 0, sizeof *m); return; }
+            face_metrics(d.get(), m);
+            return;
+        }
+        IDWriteFontFace *f = NULL; if (CreateFontFace(&f)) { memset(m, 0, sizeof *m); return; } f->GetMetrics(m); f->Release();
+    }
     HRESULT WINAPI HasCharacter(UINT32 cp, BOOL *exists) override
     {
         if (!exists) return E_INVALIDARG;
@@ -853,10 +919,14 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection> {
         *font = NULL;
         auto ff = as_font_face(face);
         if (!ff) return DWRITE_E_NOFONT;
+        if (!ff->unix_path.empty()) {
+            auto it = data->file_map.find(FaceKey{ ff->unix_path, (int)ff->index });
+            if (it != data->file_map.end()) { *font = new_font(this, data, it->second, ff->sims); return S_OK; }
+            return DWRITE_E_NOFONT;
+        }
         for (size_t i = 0; i < data->fonts.size(); i++) {
             const FontEntry &e = data->fonts[i];
-            bool same = !ff->unix_path.empty() ? e.path == ff->unix_path : (e.file && ff->files.size() && e.file.get() == ff->files[0].get());
-            if (same && (UINT32)e.index == ff->index) { *font = new_font(this, data, (int)i, ff->sims); return S_OK; }
+            if (e.file && ff->files.size() && e.file.get() == ff->files[0].get() && (UINT32)e.index == ff->index) { *font = new_font(this, data, (int)i, ff->sims); return S_OK; }
         }
         return DWRITE_E_NOFONT;
     }
@@ -1170,15 +1240,14 @@ FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, cons
     FcConfigSubstitute(NULL, pat, FcMatchPattern); FcDefaultSubstitute(pat);
     FcResult r;
     FcFontSet *set = FcFontSort(NULL, pat, FcFalse, NULL, &r);
+    std::unordered_set<int> seen;
     for (int i = 0; set && i < set->nfont; i++) {
         FcCharSet *fcs = NULL;
         if (FcPatternGetCharSet(set->fonts[i], FC_CHARSET, 0, &fcs) != FcResultMatch || !fcs) continue;
         int v, index = FcPatternGetInteger(set->fonts[i], FC_INDEX, 0, &v) == FcResultMatch ? (v & 0xFFFF) : 0;
         auto it = by_file.find(fc_string(set->fonts[i], FC_FILE) + '\n' + std::to_string(index));
         if (it == by_file.end()) continue;
-        bool dup = false;
-        for (auto &f : l->fonts) if (f.second == it->second) { dup = true; break; }
-        if (!dup) l->fonts.push_back({ FcCharSetCopy(fcs), it->second });
+        if (seen.insert(it->second).second) l->fonts.push_back({ FcCharSetCopy(fcs), it->second });
     }
     if (set) FcFontSetDestroy(set);
     FcPatternDestroy(pat);

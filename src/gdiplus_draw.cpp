@@ -1259,7 +1259,6 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
     gp::GraphicsLock held(g, gp::GraphicsLock::Adopt{});   /* its end releases the lock */
     if (g->hdc) return Ok;
     const Gdi &f = gdi();
-    f.GdiFlush();
     GpBitmap *b = g->bmp;
     GpStatus st = Ok;
     /* the DIB has the bitmap's size at GetDC time; a bitmap that changed size since (it should not: SelectActiveFrame
@@ -2417,7 +2416,6 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
             RECT_ rc = { (LONG)lrintf(clamp_dev(tl.x + pad)) - x0, (LONG)lrintf(clamp_dev(tl.y)) - y0, (LONG)lrintf(clamp_dev(tl.x + tl.w - pad)) - x0, (LONG)lrintf(clamp_dev(tl.y + tl.h)) - y0 };
             if (rc.right <= rc.left) rc.right = rc.left + 1;
             f.DrawTextW(dc, s, n, &rc, dtf);
-            f.GdiFlush();
             Surf sf;
             st = surf_begin(g, x0, y0, x1, y1, sf);
             if (st == Ok) {
@@ -2503,7 +2501,6 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
             align(dc, 24 /* TA_BASELINE */);
             for (INT i = 0; i < n; i++)
                 textout(dc, (INT)lrintf(dp[i].X) - x0, (INT)lrintf(dp[i].Y) - y0, (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */, nullptr, text + i, 1, nullptr);
-            f.GdiFlush();
             Surf sf;
             st = surf_begin(g, x0, y0, x1, y1, sf);
             if (st == Ok) {
