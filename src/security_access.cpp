@@ -693,18 +693,59 @@ struct LSA_UNICODE_STRING_ {
 };
 static_assert(sizeof(LSA_UNICODE_STRING_) == (TT_64 ? 16 : 8), "LSA_UNICODE_STRING ABI size");
 
+struct LSA_OBJECT_ATTRIBUTES_ {
+    ULONG Length;
+    void *RootDirectory;
+    void *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+};
+static_assert(sizeof(LSA_OBJECT_ATTRIBUTES_) == (TT_64 ? 48 : 24), "LSA_OBJECT_ATTRIBUTES ABI size");
+
 static constexpr LONG ST_LSA_INVALID_HANDLE_         = (LONG)0xC0000008;
 static constexpr LONG ST_LSA_INVALID_PARAMETER_      = (LONG)0xC000000D;
+static constexpr LONG ST_LSA_ACCESS_DENIED_          = (LONG)0xC0000022;
 static constexpr LONG ST_LSA_OBJECT_NAME_NOT_FOUND_  = (LONG)0xC0000034;
 static constexpr LONG ST_LSA_INSUFFICIENT_RESOURCES_ = (LONG)0xC000009A;
 
+static constexpr DWORD LSA_POLICY_CREATE_ACCOUNT_    = 0x00000010u;
+static constexpr DWORD LSA_POLICY_LOOKUP_NAMES_      = 0x00000800u;
+static constexpr DWORD LSA_POLICY_READ_              = 0x00020006u;
+static constexpr DWORD LSA_POLICY_WRITE_             = 0x000207F8u;
+static constexpr DWORD LSA_POLICY_EXECUTE_           = 0x00020801u;
+static constexpr DWORD LSA_POLICY_ALL_ACCESS_        = 0x000F0FFFu;
+static constexpr size_t LSA_MAX_RIGHTS_REG_BYTES_    = 1024u * 1024u;
+
 static pthread_mutex_t lsa_rights_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static DWORD lsa_map_policy_access(DWORD desired)
+{
+    DWORD granted = desired & LSA_POLICY_ALL_ACCESS_;
+    if (desired & 0x80000000u /* GENERIC_READ */)    granted |= LSA_POLICY_READ_;
+    if (desired & 0x40000000u /* GENERIC_WRITE */)   granted |= LSA_POLICY_WRITE_;
+    if (desired & 0x20000000u /* GENERIC_EXECUTE */) granted |= LSA_POLICY_EXECUTE_;
+    if (desired & 0x10000000u /* GENERIC_ALL */)     granted |= LSA_POLICY_ALL_ACCESS_;
+    if (desired & 0x02000000u /* MAXIMUM_ALLOWED */) granted |= LSA_POLICY_ALL_ACCESS_;
+    return granted;
+}
 
 static bool lsa_handle_valid(HANDLE h)
 {
     if (!h) return false;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     return o && o->u.custom.kind == 'L';
+}
+
+static LONG lsa_check_policy(HANDLE h, DWORD required, DWORD *granted_out = nullptr)
+{
+    if (!h) return ST_LSA_INVALID_HANDLE_;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != 'L') return ST_LSA_INVALID_HANDLE_;
+    DWORD granted = (DWORD)(uintptr_t)o->u.custom.data;
+    if (granted_out) *granted_out = granted;
+    if ((granted & required) != required) return ST_LSA_ACCESS_DENIED_;
+    return 0;
 }
 
 static bool lsa_right_ieq(const std::u16string &a, const std::u16string &b)
@@ -778,7 +819,7 @@ static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u
 
     DWORD type = 0, cb = 0;
     LONG r = reg_query(hk, u"Rights", NULL, &type, NULL, &cb);
-    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2 || cb > 1024 * 1024) {
+    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2 || cb > LSA_MAX_RIGHTS_REG_BYTES_) {
         reg_close(hk);
         return false;
     }
@@ -818,6 +859,10 @@ static bool lsa_reg_write_rights(const std::u16string &subkey, const std::vector
 
     std::vector<char16_t> multi;
     for (const auto &s : list) {
+        if ((multi.size() + s.size() + 2) * sizeof(char16_t) > LSA_MAX_RIGHTS_REG_BYTES_) {
+            reg_close(hk);
+            return false;
+        }
         multi.insert(multi.end(), s.begin(), s.end());
         multi.push_back(u'\0');
     }
@@ -852,11 +897,22 @@ static void lsa_reg_delete_rights(const std::u16string &subkey)
 
 static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HANDLE *out)
 {
-    (void)system; (void)attrs;
-    if (!out) return ST_LSA_INVALID_PARAMETER_;
+    if (!out || !attrs) return ST_LSA_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (LONG)pst;
-    *out = scm_handle('L', (intptr_t)access);
+    if (!tt_probe_read_range(attrs, sizeof(LSA_OBJECT_ATTRIBUTES_), &pst)) return (LONG)pst;
+    if (system) {
+        if (!tt_probe_read_range(system, sizeof(LSA_UNICODE_STRING_), &pst)) return (LONG)pst;
+        LSA_UNICODE_STRING_ sys{};
+        memcpy(&sys, system, sizeof sys);
+        if (sys.Length > 0) {
+            if ((sys.Length & 1u) != 0 || sys.Length > sys.MaximumLength || !sys.Buffer)
+                return ST_LSA_INVALID_PARAMETER_;
+            if (!tt_probe_read_range(sys.Buffer, sys.Length, &pst)) return (LONG)pst;
+        }
+    }
+    DWORD granted = lsa_map_policy_access(access);
+    *out = scm_handle('L', (intptr_t)(uintptr_t)granted);
     return 0;
 }
 static WINAPI LONG tt_LsaClose(HANDLE h)
@@ -867,9 +923,11 @@ static WINAPI LONG tt_LsaClose(HANDLE h)
 static WINAPI LONG tt_LsaFreeMemory(void *p) { if (p) tt_heap_free(p); return 0; }
 static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n)
 {
-    if (!lsa_handle_valid(pol)) return ST_LSA_INVALID_HANDLE_;
+    DWORD granted = 0;
+    LONG st = lsa_check_policy(pol, LSA_POLICY_LOOKUP_NAMES_, &granted);
+    if (st) return st;
     std::u16string subkey;
-    LONG st = lsa_validate_sid_subkey(sid, subkey);
+    st = lsa_validate_sid_subkey(sid, subkey);
     if (st) return st;
     std::vector<std::u16string> to_add;
     st = lsa_parse_rights_array(rights, n, to_add);
@@ -877,7 +935,9 @@ static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, U
 
     tt::ScopedLock lk(lsa_rights_lock);
     std::vector<std::u16string> cur;
-    lsa_reg_read_rights(subkey, cur);
+    bool existed = lsa_reg_read_rights(subkey, cur);
+    if (!existed && (granted & LSA_POLICY_CREATE_ACCOUNT_) == 0)
+        return ST_LSA_ACCESS_DENIED_;
     for (const auto &r : to_add) {
         bool exists = false;
         for (const auto &e : cur) {
@@ -890,9 +950,10 @@ static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, U
 }
 static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all, void *rights, ULONG n)
 {
-    if (!lsa_handle_valid(pol)) return ST_LSA_INVALID_HANDLE_;
+    LONG st = lsa_check_policy(pol, LSA_POLICY_LOOKUP_NAMES_);
+    if (st) return st;
     std::u16string subkey;
-    LONG st = lsa_validate_sid_subkey(sid, subkey);
+    st = lsa_validate_sid_subkey(sid, subkey);
     if (st) return st;
     std::vector<std::u16string> to_rm;
     if (!all) {
@@ -932,9 +993,10 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
     *rights = NULL;
     *n = 0;
 
-    if (!lsa_handle_valid(pol)) return ST_LSA_INVALID_HANDLE_;
+    LONG st = lsa_check_policy(pol, LSA_POLICY_LOOKUP_NAMES_);
+    if (st) return st;
     std::u16string subkey;
-    LONG st = lsa_validate_sid_subkey(sid, subkey);
+    st = lsa_validate_sid_subkey(sid, subkey);
     if (st) return st;
 
     tt::ScopedLock lk(lsa_rights_lock);
