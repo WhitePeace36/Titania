@@ -111,6 +111,8 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_ReleaseMutex",
         "tt_ReleaseSemaphore",
         "tt_Sleep",
+        "tt_SleepEx",
+        "tt_DeleteCriticalSection",
         "tt_WaitForSingleObject",
         "tt_WaitForSingleObjectEx",
         "wait_core",
@@ -135,16 +137,20 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_RtlQueryPerformanceCounter",
         "tt_RtlQueryPerformanceFrequency",
         "tt_RtlQueryUnbiasedInterruptTime",
+        "tt_RtlGetSystemTimePrecise",
         "tt_RtlFlsGetValue",
         "tt_RtlFlsSetValue",
         "tt_RtlFlsAlloc",
         "tt_RtlFlsFree",
+        "tt_RtlRunOnceBeginInitialize",
         "tt_RtlRunOnceExecuteOnce",
         "tt_RtlRunOnceComplete",
         "tt_RtlInitializeCriticalSectionEx",
         "tt_RtlInitializeCriticalSectionAndSpinCount",
         "tt_ReinitializeCriticalSection",
         "tt_RtlInitializeResource",
+        "tt_RtlAcquireResourceShared",
+        "tt_RtlAcquireResourceExclusive",
         "tt_RtlReleaseResource",
         "tt_RtlConvertExclusiveToShared",
         "tt_RtlConvertSharedToExclusive",
@@ -154,6 +160,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetOverlappedResultEx",
     ),
     "kernel32.o": (
+        "tt_qpc_fast_100ns",
         "tt_QueryPerformanceCounter",
         "tt_QueryPerformanceFrequency",
         "tt_NtQueryPerformanceCounter",
@@ -174,25 +181,18 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_MsgWaitForMultipleObjects",
         "tt_MsgWaitForMultipleObjectsEx",
         "tt_user32::tt_PeekMessageW",
+        "tt_PeekMessageA",
     ),
     "user32_rawinput.o": (
         "tt_GetRawInputBuffer",
+        "tt_GetRawInputData",
     ),
 }
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
 # canary on main. Reported under --strict; move each symbol into XMM_ENFORCED
 # as soon as its optimization lands.
-XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {
-    ("sync.o", "tt_SleepEx"): "pending: sleep fast path + stack canary",
-    ("sync.o", "tt_DeleteCriticalSection"): "pending: tt_mem_readable -> tt_probe",
-    ("rtl_sync.o", "tt_RtlAcquireResourceShared"): "pending: RWLOCK fast path",
-    ("rtl_sync.o", "tt_RtlAcquireResourceExclusive"): "pending: RWLOCK fast path",
-    ("rtl_sync.o", "tt_RtlGetSystemTimePrecise"): "pending: clock_gettime SysV call + canary",
-    ("rtl_sync.o", "tt_RtlRunOnceBeginInitialize"): "pending: RunOnce fast path + canary",
-    ("user32_rawinput.o", "tt_GetRawInputData"): "pending: rawinput hot path + stack canary",
-    ("user32_msg.o", "tt_PeekMessageA"): "pending: message poll fast path",
-}
+XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -201,23 +201,11 @@ XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {
 # ---------------------------------------------------------------------------
 
 SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
-    # Check 3: Known pending hot-path tt_mem_readable sites
-    ("hot-process-vm-probe", "src/sync.cpp", "tt_DeleteCriticalSection:tt_mem_readable"):
-        "pending: replace tt_mem_readable with zero-syscall tt_probe_read",
-    ("hot-process-vm-probe", "src/user32_rawinput.cpp", "tt_RegisterRawInputDevices:tt_mem_readable"):
-        "pending: replace tt_mem_readable with zero-syscall probe",
-
     # Check 4: Inline asm with `call`
     ("inline-asm-call-clobbers", "include/titania.h", "TT_COLD_CALL"):
         "Verified-safe macro: TT_COLD_FN callee has noinline/cold/used and full caller-saved + memory clobbers",
     ("inline-asm-call-clobbers", "src/vcruntime.cpp", "peek_word"):
         "Verified-safe helper: calls pure-asm tt_peek_word (not guest/C++ code) with explicit memory clobber; intentionally inline to avoid XMM6-15 spills",
-
-    # Check 7: Known pending hot-path builtin lookups in rtl_sync.cpp
-    ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "api:tt_builtin_lookup"):
-        "pending: unused rtl_sync api() template calls uncached SysV tt_builtin_lookup",
-    ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "K32:tt_cached_builtin"):
-        "pending: rtl_sync K32() macro uses tt_cached_builtin",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)
