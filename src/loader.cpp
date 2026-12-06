@@ -595,8 +595,13 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
     } else if (!strcmp(lname, "icmp")) {
         return join_str(buf, bufsz, "IPHLPAPI.", name);
     } else if (!strcmp(lname, "imagehlp")) {
-        if (strcmp(name, "CheckSumMappedFile") && strcmp(name, "MapFileAndCheckSumA") && strcmp(name, "MapFileAndCheckSumW"))
-            return join_str(buf, bufsz, "DBGHELP.", name);
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            if (strcmp(t->dll, "imagehlp")) continue;
+            for (size_t i = 0; i < t->count; i++)
+                if (t->exports[i].name && !strcmp(t->exports[i].name, name) && t->exports[i].fn)
+                    return nullptr;
+        }
+        return join_str(buf, bufsz, "DBGHELP.", name);
     }
     return nullptr;
 }
