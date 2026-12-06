@@ -333,14 +333,23 @@ LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (sz < 0) { fclose(f); return JET_errFileAccessDenied; }
+    if (sz < 12 || sz > 64L * 1024 * 1024) { fclose(f); return JET_errDatabaseCorrupted; }
+    BYTE hdr[8];
+    if (fread(hdr, 1, 8, f) != 8) {
+        fclose(f);
+        return JET_errFileAccessDenied;
+    }
+    if (memcmp(hdr, ESE_MAGIC, 8) != 0) {
+        fclose(f);
+        return JET_errDatabaseCorrupted;
+    }
     std::vector<BYTE> data((size_t)sz);
-    if (sz > 0 && fread(data.data(), 1, (size_t)sz, f) != (size_t)sz) {
+    memcpy(data.data(), hdr, 8);
+    if (fread(data.data() + 8, 1, (size_t)sz - 8, f) != (size_t)sz - 8) {
         fclose(f);
         return JET_errFileAccessDenied;
     }
     fclose(f);
-    if (data.size() < 12 || memcmp(data.data(), ESE_MAGIC, 8) != 0)
-        return JET_errDatabaseCorrupted;
 
     size_t off = 8;
     uint32_t ntables = 0;
@@ -564,14 +573,20 @@ static WINAPI LONG tt_JetInit2(ULONG_PTR *pinstance, ULONG grbit)
     (void)grbit;
     tt::ScopedLock lk(g_ese_lock);
     if (!pinstance) {
-        /* Default implicit instance */
+        /* Default implicit instance accessible via handle 0 (legacy JetInit(NULL) pattern) */
+        EseInstance *existing = find_instance(0);
+        if (existing) {
+            if (existing->initialized) return JET_errAlreadyInitialized;
+            existing->initialized = true;
+            return JET_errSuccess;
+        }
         auto inst = std::make_unique<EseInstance>();
-        inst->handle = g_next_inst++;
+        inst->handle = 0;
         inst->name = "default";
         inst->initialized = true;
         inst->num_params = g_global_num_params;
         inst->str_params = g_global_str_params;
-        g_instances[inst->handle] = std::move(inst);
+        g_instances[0] = std::move(inst);
         return JET_errSuccess;
     }
     if (!tt_mem_writable(pinstance, sizeof(*pinstance)))
@@ -1080,12 +1095,19 @@ static WINAPI LONG tt_JetSetColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULONG col
         }
         return JET_errSuccess;
     }
+    constexpr uint64_t MAX_COL_SIZE = 64ull * 1024 * 1024;
+    if (cbData > MAX_COL_SIZE) return JET_errInvalidBufferSize;
     const BYTE *src = (const BYTE *)pvData;
     auto &dst = cur->update_buf.values[columnid];
     if (grbit & JET_bitSetAppendLV_) {
+        if ((uint64_t)dst.size() + (uint64_t)cbData > MAX_COL_SIZE)
+            return JET_errInvalidBufferSize;
         dst.insert(dst.end(), src, src + cbData);
     } else if (grbit & JET_bitSetOverwriteLV_) {
-        if ((size_t)ib_lv + cbData > dst.size()) dst.resize((size_t)ib_lv + cbData);
+        uint64_t end = (uint64_t)ib_lv + (uint64_t)cbData;
+        if (end > MAX_COL_SIZE)
+            return JET_errInvalidBufferSize;
+        if (end > dst.size()) dst.resize((size_t)end);
         memcpy(dst.data() + ib_lv, src, cbData);
     } else {
         dst.assign(src, src + cbData);

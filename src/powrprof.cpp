@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -276,6 +277,7 @@ GUID g_active_scheme_guid = GUID_BALANCED;
 UINT g_active_legacy_id = 0;
 GLOBAL_POWER_POLICY_ g_global_policy = {};
 std::map<UINT, LegacyScheme> g_legacy_schemes;
+std::set<PwrNotifyEntry *> g_live_pwr_notify;
 
 void init_power_state_locked()
 {
@@ -350,7 +352,9 @@ int scheme_index_locked(const GUID *scheme)
 
 DWORD lookup_setting_locked(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, bool ac, DWORD *out)
 {
-    if (root || !setting) return ERROR_INVALID_PARAMETER;
+    if (root || !setting || !tt_mem_readable(setting, sizeof(*setting))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(*sub))) return ERROR_INVALID_PARAMETER;
     int si = scheme_index_locked(scheme);
     if (si < 0) return ERROR_FILE_NOT_FOUND;
     for (const auto &e : g_pwr_settings) {
@@ -365,6 +369,7 @@ DWORD lookup_setting_locked(HANDLE root, const GUID *scheme, const GUID *sub, co
 DWORD read_value_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *type, BYTE *buf, DWORD *size, bool ac)
 {
     if (!size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER;
     DWORD val = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
@@ -374,6 +379,7 @@ DWORD read_value_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GU
     if (type) *type = 4 /* REG_DWORD */;
     if (!buf) { *size = sizeof(DWORD); return ERROR_SUCCESS; }
     if (*size < sizeof(DWORD)) { *size = sizeof(DWORD); return ERROR_MORE_DATA; }
+    if (!tt_mem_writable(buf, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     memcpy(buf, &val, sizeof(DWORD));
     *size = sizeof(DWORD);
     return ERROR_SUCCESS;
@@ -381,7 +387,11 @@ DWORD read_value_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GU
 
 DWORD write_index_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val, bool ac)
 {
-    if (root || !scheme || !setting) return ERROR_INVALID_PARAMETER;
+    if (root || !scheme || !setting ||
+        !tt_mem_readable(scheme, sizeof(*scheme)) ||
+        !tt_mem_readable(setting, sizeof(*setting)) ||
+        (sub && !tt_mem_readable(sub, sizeof(*sub))))
+        return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
     int si = scheme_index_locked(scheme);
     if (si < 0) return ERROR_FILE_NOT_FOUND;
@@ -461,7 +471,9 @@ static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, voi
     case 11: { /* ProcessorInformation */
         long n = sysconf(_SC_NPROCESSORS_CONF);
         if (n < 1) n = 1;
-        if (!out || outl < (ULONG)n * sizeof(PROC_POWER_INFO_)) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        size_t need = (size_t)n * sizeof(PROC_POWER_INFO_);
+        if (!out || outl < need) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        if (!tt_mem_writable(out, need)) return (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
         PROC_POWER_INFO_ *p = (PROC_POWER_INFO_ *)out;
         for (long i = 0; i < n; i++) {
             std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
@@ -479,18 +491,22 @@ static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, voi
     }
     case 14: case 15: /* LastWakeTime, LastSleepTime */
         if (!out || outl < 8) return (LONG)0xC0000023u;
+        if (!tt_mem_writable(out, 8)) return (LONG)0xC0000005u;
         *(ULONGLONG *)out = 0;
         return 0;
     case 16: /* SystemExecutionState */
         if (!out || outl < 4) return (LONG)0xC0000023u;
+        if (!tt_mem_writable(out, 4)) return (LONG)0xC0000005u;
         *(ULONG *)out = 0x80000000u;
         return 0;
     case 4: /* SystemPowerCapabilities */
         if (!out || outl < sizeof(SYSTEM_POWER_CAPABILITIES_)) return (LONG)0xC0000023u;
+        if (!tt_mem_writable(out, sizeof(SYSTEM_POWER_CAPABILITIES_))) return (LONG)0xC0000005u;
         fill_capabilities((SYSTEM_POWER_CAPABILITIES_ *)out);
         return 0;
     case 5: /* SystemBatteryState */
         if (!out) return (LONG)0xC000000Du;
+        if (outl && !tt_mem_writable(out, outl)) return (LONG)0xC0000005u;
         memset(out, 0, outl);
         if (outl >= 4) { ((BYTE *)out)[0] = 1; ((BYTE *)out)[1] = on_battery_machine(); }
         return 0;
@@ -795,6 +811,8 @@ static WINAPI DWORD tt_PowerWriteDCValueIndex(HANDLE root, const GUID *scheme, c
 static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUID *sub, DWORD spec, ULONG index, BYTE *buf, DWORD *size)
 {
     if (root || !size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(*sub))) return ERROR_INVALID_PARAMETER;
     std::vector<GUID> items;
     if (spec == 16 /* ACCESS_SCHEME */) {
         items = { GUID_BALANCED, GUID_HIGH_PERF, GUID_POWER_SAVER };
@@ -808,7 +826,6 @@ static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUI
     } else {
         return ERROR_INVALID_PARAMETER;
     }
-    (void)scheme;
     if (index >= items.size()) return ERROR_NO_MORE_ITEMS;
     if (!buf) { *size = sizeof(GUID); return ERROR_SUCCESS; }
     if (*size < sizeof(GUID)) { *size = sizeof(GUID); return ERROR_MORE_DATA; }
@@ -821,6 +838,9 @@ static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUI
 static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, BYTE *buf, DWORD *size)
 {
     if (root || !size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(*sub))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(*setting))) return ERROR_INVALID_PARAMETER;
     const char *name = nullptr;
     if (setting) {
         for (const auto &e : g_pwr_settings) {
@@ -862,15 +882,25 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
         if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
     }
     auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, {} };
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        g_live_pwr_notify.insert(e);
+    }
     *reg_handle = (HANDLE)e;
     return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_HANDLE;
+    if (!h) return ERROR_INVALID_HANDLE;
     auto *e = (PwrNotifyEntry *)h;
-    if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 1) return ERROR_INVALID_HANDLE;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        auto it = g_live_pwr_notify.find(e);
+        if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 1)
+            return ERROR_INVALID_HANDLE;
+        g_live_pwr_notify.erase(it);
+    }
     tt::kill_magic(e->magic);
     delete e;
     return ERROR_SUCCESS;
@@ -886,15 +916,25 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
     }
     auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, *setting };
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        g_live_pwr_notify.insert(e);
+    }
     *reg_handle = (HANDLE)e;
     return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_PowerSettingUnregisterNotification(HANDLE h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_HANDLE;
+    if (!h) return ERROR_INVALID_HANDLE;
     auto *e = (PwrNotifyEntry *)h;
-    if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 2) return ERROR_INVALID_HANDLE;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        auto it = g_live_pwr_notify.find(e);
+        if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 2)
+            return ERROR_INVALID_HANDLE;
+        g_live_pwr_notify.erase(it);
+    }
     tt::kill_magic(e->magic);
     delete e;
     return ERROR_SUCCESS;
@@ -905,23 +945,30 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
     if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return E_INVALIDARG;
     auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, {} };
-    *reg_handle = (void *)e;
     /* Windows synchronously invokes the callback once on registration with the current mode */
     int mode = 2; /* EffectivePowerModeBalanced */
     {
         tt::ScopedLock lk(g_pwr_lock);
+        g_live_pwr_notify.insert(e);
         if (guid_eq(g_active_scheme_guid, GUID_HIGH_PERF)) mode = 3; /* HighPerformance */
         else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) mode = 0; /* BatterySaver */
     }
+    *reg_handle = (void *)e;
     cb(mode, ctx);
     return S_OK;
 }
 
 static WINAPI HRESULT tt_PowerUnregisterFromEffectivePowerModeNotifications(void *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return E_INVALIDARG;
+    if (!h) return E_INVALIDARG;
     auto *e = (PwrNotifyEntry *)h;
-    if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 3) return E_INVALIDARG;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        auto it = g_live_pwr_notify.find(e);
+        if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 3)
+            return E_INVALIDARG;
+        g_live_pwr_notify.erase(it);
+    }
     tt::kill_magic(e->magic);
     delete e;
     return S_OK;

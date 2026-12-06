@@ -3358,11 +3358,28 @@ static WINAPI BOOL tt_FreeGPOListW(void *gpo_list)
 static pthread_mutex_t g_appcontainer_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::string> g_appcontainers;
 
+static bool is_valid_appcontainer_name(const WCHAR *name)
+{
+    if (!name || !name[0]) return false;
+    size_t len = 0;
+    for (; name[len]; len++) {
+        WCHAR c = name[len];
+        if (c <= 0x1Fu || c == '\\' || c == '/' || c == ':') return false;
+        if (len > 255) return false;
+    }
+    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
+        return false;
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (name[i] == '.' && name[i + 1] == '.') return false;
+    }
+    return true;
+}
+
 static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *display_name, const WCHAR *desc,
                                                 void *caps, DWORD cap_count, void **pp_sid)
 {
     (void)desc;
-    if (!name || !name[0] || !display_name || !display_name[0] || !pp_sid || !tt_mem_writable(pp_sid, sizeof(*pp_sid)))
+    if (!is_valid_appcontainer_name(name) || !display_name || !display_name[0] || !pp_sid || !tt_mem_writable(pp_sid, sizeof(*pp_sid)))
         return (LONG)0x80070057u; /* E_INVALIDARG */
     if (cap_count && !caps) return (LONG)0x80070057u;
     *pp_sid = nullptr;
@@ -3373,9 +3390,15 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
         tt::ScopedLock lk(g_appcontainer_lock);
         for (const auto &ex : g_appcontainers)
             if (ex == key) return (LONG)0x800700B7u; /* HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) */
+        g_appcontainers.push_back(key);
     }
     LONG hr = tt_DeriveAppContainerSidFromAppContainerName(name, pp_sid);
-    if (hr < 0) return hr;
+    if (hr < 0) {
+        tt::ScopedLock lk(g_appcontainer_lock);
+        auto it = std::find(g_appcontainers.begin(), g_appcontainers.end(), key);
+        if (it != g_appcontainers.end()) g_appcontainers.erase(it);
+        return hr;
+    }
     /* Ensure package profile folder exists under %LOCALAPPDATA%\Packages\<name> */
     static const WCHAR la[] = { 'L','O','C','A','L','A','P','P','D','A','T','A',0 };
     std::u16string base = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local");
@@ -3387,8 +3410,6 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
         mkdir(up, 0755);
         free(up);
     }
-    tt::ScopedLock lk(g_appcontainer_lock);
-    g_appcontainers.push_back(key);
     return 0; /* S_OK */
 }
 

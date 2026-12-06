@@ -3573,6 +3573,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             const char *host = !strcmp(m->builtin_group, "kernel32") ? "kernelbase"
                              : !strcmp(m->builtin_group, "user32")   ? "user32"
                              : !strcmp(m->builtin_group, "msvcrt")   ? "ucrtbase"
+                             : !strcmp(m->builtin_group, "powrprof") ? "powrprof"
                              : nullptr;
             if (host) {
                 void *r = resolve_forwarder_target(m, host, name, 0, depth);

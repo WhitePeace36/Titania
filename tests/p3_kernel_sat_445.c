@@ -182,9 +182,30 @@ static void test_esent(void)
     CHECK(fRetCol(ses, tbl, col_name, got_name, sizeof(got_name), &actual, 0, NULL) == 0 && actual == 5 && memcmp(got_name, "Alice", 5) == 0, "JetRetrieveColumn Name");
     CHECK(fMove(ses, tbl, 1 /* Next */, 0) == -1603 /* JET_errNoCurrentRecord */, "rolled-back row absent");
 
+    /* H2: verify 32-bit overflow / >64 MiB cap in JetSetColumn (JET_bitSetOverwriteLV) is rejected safely */
+    {
+        struct { ULONG cbStruct; ULONG ibLongValue; ULONG itagSequence; } setinfo;
+        setinfo.cbStruct = sizeof(setinfo);
+        setinfo.ibLongValue = 0xFFFFFFF0u;
+        setinfo.itagSequence = 1;
+        CHECK(fPrep(ses, tbl, 0) == 0, "JetPrepareUpdate H2");
+        CHECK(fSetCol(ses, tbl, col_name, "X", 1, 0x4 /* JET_bitSetOverwriteLV */, &setinfo) == -1039 /* JET_errInvalidBufferSize */,
+              "JetSetColumn overflow rejected");
+        CHECK(fPrep(ses, tbl, 3 /* JET_prepCancel */) == 0, "JetPrepareUpdate cancel H2");
+    }
+
     CHECK(fCloseTbl(ses, tbl) == 0, "JetCloseTable reload");
     CHECK(fTerm(inst) == 0, "JetTerm reload");
     DeleteFileW(dbpath);
+
+    /* L2: legacy JetInit(NULL) -> JetBeginSessionW(0) -> JetTerm(0) */
+    {
+        ULONG_PTR ses0 = 0;
+        CHECK(fInit(NULL) == 0, "JetInit(NULL)");
+        CHECK(fBeginSes(0, &ses0, NULL, NULL) == 0 && ses0 != 0, "JetBeginSessionW(0)");
+        CHECK(fEndSes(ses0, 0) == 0, "JetEndSession(0)");
+        CHECK(fTerm(0) == 0, "JetTerm(0)");
+    }
 }
 
 /* ================================================================ 2. mscms */
@@ -329,6 +350,34 @@ static void test_mscms(void)
     CHECK(((pEnumW)GetProcAddress(m, "EnumColorProfilesW"))(NULL, &et, ebuf, &esz, &ecnt) && ecnt == 1, "EnumColorProfilesW associated");
     CHECK(((pDisassocW)GetProcAddress(m, "DisassociateColorProfileFromDeviceW"))(NULL, L"sRGB Color Space Profile.icm", L"TEST_DISPLAY_445"), "DisassociateColorProfileFromDeviceW");
 
+    /* H1 & H6 & M8 regressions: overflow rejections, forged handle rejections, GenerateCopyFilePaths buffer check */
+    {
+        DWORD bad_sz = 0x20;
+        CHECK(!((pSetEl)GetProcAddress(m, "SetColorProfileElement"))(hp, 0x74657374u, 0xFFFFFFF0u, &bad_sz, custom_data),
+              "SetColorProfileElement rejects 32-bit offset+size overflow");
+
+        typedef BOOL (WINAPI *pCheckBits)(HANDLE, void *, DWORD, DWORD, DWORD, DWORD, BYTE *, void *, LPARAM);
+        HANDLE hx2 = ((pCreateXformW)GetProcAddress(m, "CreateColorTransformW"))(&lcs, hp, NULL, 0);
+        if (hx2) {
+            BYTE res_g[4] = {0};
+            CHECK(!((pCheckBits)GetProcAddress(m, "CheckBitmapBits"))(hx2, src_px, 2 /* BM_RGBTRIPLETS */, 2, 1, 1 /* stride < 6 */, res_g, NULL, 0),
+                  "CheckBitmapBits rejects stride < width*bpp");
+            ((pDelXform)GetProcAddress(m, "DeleteColorTransform"))(hx2);
+        }
+
+        /* Forged profile / transform handles with matching magic must be rejected (not deleted!) */
+        DWORD forged_prof[16] = { 0x434D5350u /* PROFILE_MAGIC */ };
+        DWORD forged_xform[16] = { 0x434D5354u /* TRANSFORM_MAGIC */ };
+        CHECK(!((pClose)GetProcAddress(m, "CloseColorProfile"))((HANDLE)forged_prof), "CloseColorProfile rejects forged handle");
+        CHECK(!((pDelXform)GetProcAddress(m, "DeleteColorTransform"))((HANDLE)forged_xform), "DeleteColorTransform rejects forged handle");
+
+        typedef DWORD (WINAPI *pGenPaths)(LPCWSTR, LPCWSTR, BYTE *, DWORD, LPWSTR, DWORD *, LPWSTR, DWORD *, DWORD);
+        WCHAR sdir[4] = {0}, tdir[4] = {0};
+        DWORD slen = 4, tlen = 4;
+        CHECK(((pGenPaths)GetProcAddress(m, "GenerateCopyFilePaths"))(NULL, NULL, NULL, 0, sdir, &slen, tdir, &tlen, 0) == ERROR_INSUFFICIENT_BUFFER && slen > 4,
+              "GenerateCopyFilePaths returns ERROR_INSUFFICIENT_BUFFER on small buffer");
+    }
+
     CHECK(((pClose)GetProcAddress(m, "CloseColorProfile"))(hp), "CloseColorProfile");
     GlobalFree(icc_mem);
 }
@@ -348,6 +397,94 @@ static void WINAPI test_atl_term_cb(DWORD_PTR dw)
 {
     if (dw == 0x1234) g_term_called++;
 }
+
+/* Mock IOleObject control to test C3 (real IOleClientSite vtable) and H3 (Release calls AtlAxGetHost without deadlock) */
+typedef HRESULT (WINAPI *pAtlAxGetHostFn)(HWND, IUnknown **);
+static pAtlAxGetHostFn g_ax_get_host_fn = NULL;
+static HWND g_mock_ole_hwnd = NULL;
+static int g_mock_ole_site_ok = 0;
+static int g_mock_ole_release_reentered = 0;
+
+typedef struct MockOleObj MockOleObj;
+typedef struct MockOleVtbl {
+    HRESULT (WINAPI *QueryInterface)(MockOleObj *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(MockOleObj *);
+    ULONG   (WINAPI *Release)(MockOleObj *);
+    HRESULT (WINAPI *SetClientSite)(MockOleObj *, IOleClientSite *);
+    HRESULT (WINAPI *GetClientSite)(MockOleObj *, IOleClientSite **);
+    HRESULT (WINAPI *SetHostNames)(MockOleObj *, LPCOLESTR, LPCOLESTR);
+    HRESULT (WINAPI *Close)(MockOleObj *, DWORD);
+} MockOleVtbl;
+
+struct MockOleObj {
+    const MockOleVtbl *lpVtbl;
+    LONG ref;
+    IOleClientSite *site;
+};
+
+static HRESULT WINAPI mock_ole_qi(MockOleObj *self, REFIID riid, void **ppv)
+{
+    static const GUID iid_unk = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static const GUID iid_ole = { 0x00000112, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    if (memcmp(riid, &iid_unk, sizeof(GUID)) == 0 || memcmp(riid, &iid_ole, sizeof(GUID)) == 0) {
+        self->lpVtbl->AddRef(self);
+        *ppv = self;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mock_ole_addref(MockOleObj *self) { return (ULONG)InterlockedIncrement(&self->ref); }
+static ULONG WINAPI mock_ole_release(MockOleObj *self)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&self->ref);
+    if (g_ax_get_host_fn && g_mock_ole_hwnd) {
+        IUnknown *h = NULL;
+        /* If g_ax_lock were still held during Release(), this would deadlock immediately! */
+        if (g_ax_get_host_fn(g_mock_ole_hwnd, &h) == S_OK && h) {
+            h->lpVtbl->Release(h);
+        }
+        g_mock_ole_release_reentered++;
+    }
+    if (r == 0 && self->site) {
+        self->site->lpVtbl->Release(self->site);
+        self->site = NULL;
+    }
+    return r;
+}
+static HRESULT WINAPI mock_ole_set_site(MockOleObj *self, IOleClientSite *pSite)
+{
+    if (self->site) {
+        self->site->lpVtbl->Release(self->site);
+        self->site = NULL;
+    }
+    if (pSite) {
+        pSite->lpVtbl->AddRef(pSite);
+        self->site = pSite;
+        /* Exercise IOleClientSite vtable slots 3 (SaveObject) and 5 (GetContainer) */
+        HRESULT hr1 = pSite->lpVtbl->SaveObject(pSite);
+        IOleContainer *cont = (IOleContainer *)(uintptr_t)0x1;
+        HRESULT hr2 = pSite->lpVtbl->GetContainer(pSite, &cont);
+        if (hr1 == S_OK && hr2 == E_NOINTERFACE && cont == NULL)
+            g_mock_ole_site_ok = 1;
+    }
+    return S_OK;
+}
+static HRESULT WINAPI mock_ole_get_site(MockOleObj *self, IOleClientSite **ppSite)
+{
+    *ppSite = self->site;
+    if (self->site) self->site->lpVtbl->AddRef(self->site);
+    return S_OK;
+}
+static HRESULT WINAPI mock_ole_set_host_names(MockOleObj *self, LPCOLESTR a, LPCOLESTR b)
+{ (void)self; (void)a; (void)b; return S_OK; }
+static HRESULT WINAPI mock_ole_close(MockOleObj *self, DWORD opt)
+{ (void)self; (void)opt; return S_OK; }
+
+static const MockOleVtbl g_mock_ole_vtbl = {
+    mock_ole_qi, mock_ole_addref, mock_ole_release,
+    mock_ole_set_site, mock_ole_get_site, mock_ole_set_host_names, mock_ole_close
+};
 
 static void test_atl_and_thunk(void)
 {
@@ -443,10 +580,55 @@ static void test_atl_and_thunk(void)
             RegCloseKey(hk);
         }
         CHECK(reg->lpVtbl->StringUnregister(reg, rgs) == S_OK, "IRegistrar::StringUnregister");
+
+        /* M6: unterminated RGS quote and excessive nesting depth must fail cleanly */
+        CHECK(FAILED(reg->lpVtbl->StringRegister(reg, L"HKCU { 'unterminated")), "RGS unterminated quote rejected");
+        WCHAR deep[512];
+        WCHAR *dp = deep;
+        dp += wsprintfW(dp, L"HKCU ");
+        for (int i = 0; i < 72; i++) dp += wsprintfW(dp, L"{ A ");
+        for (int i = 0; i < 72; i++) *dp++ = L'}';
+        *dp = 0;
+        CHECK(FAILED(reg->lpVtbl->StringRegister(reg, deep)), "RGS nesting >64 rejected");
         reg->lpVtbl->Release(reg);
     }
 
-    /* Test AtlModuleInit / AddTermFunc / CreateWndData / Term */
+    /* C3 & H3: AtlAxAttachControl gives a valid IOleClientSite vtable and does not deadlock on Release */
+    {
+        typedef HRESULT (WINAPI *pAxAttach)(IUnknown *, HWND, IUnknown **);
+        pAxAttach fAttach = (pAxAttach)GetProcAddress(ma, "AtlAxAttachControl");
+        g_ax_get_host_fn = (pAtlAxGetHostFn)GetProcAddress(ma, "AtlAxGetHost");
+        HWND hw = CreateWindowExW(0, L"AtlAxWin", L"", WS_POPUP, 0, 0, 16, 16, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(hw != NULL, "CreateWindowExW(AtlAxWin)");
+        if (hw) {
+            g_mock_ole_hwnd = hw;
+            g_mock_ole_site_ok = 0;
+            g_mock_ole_release_reentered = 0;
+            MockOleObj ctrl1 = { &g_mock_ole_vtbl, 1, NULL };
+            MockOleObj ctrl2 = { &g_mock_ole_vtbl, 1, NULL };
+            IUnknown *host1 = NULL;
+            CHECK(fAttach((IUnknown *)&ctrl1, hw, &host1) == S_OK && host1 != NULL, "AtlAxAttachControl ctrl1");
+            CHECK(g_mock_ole_site_ok == 1, "C3: IOleClientSite SaveObject/GetContainer vtable valid");
+            if (host1) {
+                static const GUID iid_site = { 0x00000118, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                IOleClientSite *cs = NULL;
+                CHECK(host1->lpVtbl->QueryInterface(host1, &iid_site, (void **)&cs) == S_OK && cs != NULL && (void *)cs != (void *)host1,
+                      "C3: QI(IID_IOleClientSite) returns distinct tear-off interface");
+                if (cs) {
+                    CHECK(cs->lpVtbl->SaveObject(cs) == S_OK, "C3: tear-off SaveObject");
+                    cs->lpVtbl->Release(cs);
+                }
+                host1->lpVtbl->Release(host1);
+            }
+            /* Re-attaching ctrl2 releases ctrl1 (which calls AtlAxGetHost inside Release) */
+            CHECK(fAttach((IUnknown *)&ctrl2, hw, NULL) == S_OK, "H3: re-attach ctrl2 without deadlock");
+            DestroyWindow(hw);
+            CHECK(g_mock_ole_release_reentered > 0, "H3: Release re-entered AtlAxGetHost cleanly");
+            g_mock_ole_hwnd = NULL;
+        }
+    }
+
+    /* Test AtlModuleInit / AddTermFunc / CreateWndData / RegisterWndClassInfoW / CreateTargetDC / Term */
     BYTE mod_buf[256];
     memset(mod_buf, 0, sizeof(mod_buf));
     *(UINT *)mod_buf = sizeof(mod_buf);
@@ -455,11 +637,40 @@ static void test_atl_and_thunk(void)
     typedef HRESULT (WINAPI *pAddTerm)(void *, void (WINAPI *)(DWORD_PTR), DWORD_PTR);
     typedef void (WINAPI *pAddWnd)(void *, void *, void *);
     typedef void *(WINAPI *pExtWnd)(void *);
+    typedef ATOM (WINAPI *pRegWciW)(void *, void *, WNDPROC *);
+    typedef HDC (WINAPI *pTargetDC)(HDC, void *);
     CHECK(((pModInit)GetProcAddress(ma, "AtlModuleInit"))(mod_buf, NULL, GetModuleHandleA(NULL)) == S_OK, "AtlModuleInit");
     CHECK(((pAddTerm)GetProcAddress(ma, "AtlModuleAddTermFunc"))(mod_buf, test_atl_term_cb, 0x1234) == S_OK, "AtlModuleAddTermFunc");
     BYTE wdata[32] = {0};
     ((pAddWnd)GetProcAddress(ma, "AtlModuleAddCreateWndData"))(mod_buf, wdata, (void *)(uintptr_t)0xCAFE);
     CHECK(((pExtWnd)GetProcAddress(ma, "AtlModuleExtractCreateWndData"))(mod_buf) == (void *)(uintptr_t)0xCAFE, "AtlModuleExtractCreateWndData");
+
+    /* M5: AtlModuleRegisterWndClassInfoW NUL-terminates m_szAutoName cleanly */
+    {
+        struct {
+            WNDCLASSEXW m_wc;
+            LPCWSTR m_lpszOrigName;
+            WNDPROC pWndProc;
+            LPCWSTR m_lpszCursorID;
+            BOOL m_bSystemCursor;
+            ATOM m_atom;
+            WCHAR m_szAutoName[sizeof("ATL:") + sizeof(void *) * 2];
+        } wci;
+        memset(&wci, 0, sizeof(wci));
+        memset(wci.m_szAutoName, 0x55, sizeof(wci.m_szAutoName));
+        wci.m_wc.cbSize = sizeof(WNDCLASSEXW);
+        wci.m_wc.lpfnWndProc = DefWindowProcW;
+        ATOM at = ((pRegWciW)GetProcAddress(ma, "AtlModuleRegisterWndClassInfoW"))(mod_buf, &wci, NULL);
+        CHECK(at != 0 && wci.m_wc.lpszClassName == wci.m_szAutoName && wcsncmp(wci.m_szAutoName, L"ATL:", 4) == 0 && wcschr(wci.m_szAutoName, 0x5555) == NULL,
+              "M5: AtlModuleRegisterWndClassInfoW NUL-terminated");
+    }
+
+    /* M6: AtlCreateTargetDC rejects out-of-bounds tdDriverNameOffset */
+    {
+        struct { DWORD tdSize; WORD drv, dev, prt, dm; BYTE data[4]; } bad_td = { 16, 64, 0, 0, 0, {0} };
+        CHECK(((pTargetDC)GetProcAddress(ma, "AtlCreateTargetDC"))(NULL, &bad_td) == NULL, "M6: AtlCreateTargetDC rejects OOB offset");
+    }
+
     CHECK(((pModTerm)GetProcAddress(ma, "AtlModuleTerm"))(mod_buf) == S_OK && g_term_called == 1, "AtlModuleTerm invokes term func");
     CoUninitialize();
 }
@@ -555,11 +766,41 @@ static void test_powrprof(void)
     void *eff_h = NULL;
     CHECK(((pRegEff)GetProcAddress(m, "PowerRegisterForEffectivePowerModeNotifications"))(1, (void *)test_eff_mode_cb, (void *)(uintptr_t)0x555, &eff_h) == S_OK && eff_h && g_eff_mode >= 0, "PowerRegisterForEffectivePowerModeNotifications");
 
+    /* H6: forged power notification handle rejected safely */
+    {
+        typedef DWORD (WINAPI *pUnregSR)(HANDLE);
+        DWORD forged_pwr[8] = { 0x5057524Eu /* PWR_NOTIFY_MAGIC */, 1 };
+        CHECK(((pUnregSR)GetProcAddress(m, "PowerUnregisterSuspendResumeNotification"))((HANDLE)forged_pwr) == ERROR_INVALID_HANDLE,
+              "H6: PowerUnregisterSuspendResumeNotification rejects forged handle");
+    }
+
+    /* M7: api-ms-win-power-base-l1-1-0 resolves to powrprof in-image thunk (pointer identity) */
+    {
+        HMODULE mapi = LoadLibraryA("api-ms-win-power-base-l1-1-0.dll");
+        if (mapi) {
+            FARPROC p1 = GetProcAddress(mapi, "CallNtPowerInformation");
+            FARPROC p2 = GetProcAddress(m, "CallNtPowerInformation");
+            CHECK(p1 != NULL && p1 == p2, "M7: api-ms-win-power-base thunk identity matches powrprof");
+        }
+    }
+
     /* Restore balanced */
     CHECK(((pSetAct)GetProcAddress(m, "SetActivePwrScheme"))(0, NULL, NULL), "SetActivePwrScheme(0)");
 }
 
 /* ================================================================ 5. icu / icuuc / icuin */
+static int g_custom_from_u_hits = 0;
+static uint16_t g_custom_from_u_code = 0;
+static void __cdecl test_custom_from_u_cb(const void *ctx, void *args, const uint16_t *codeUnits, int32_t length, int32_t codePoint, int reason, int32_t *err)
+{
+    (void)args; (void)length; (void)codePoint;
+    if (ctx == (const void *)(uintptr_t)0x4451 && reason == 0 /* UCNV_UNASSIGNED */) {
+        g_custom_from_u_hits++;
+        if (codeUnits && length > 0) g_custom_from_u_code = codeUnits[0];
+        *err = 0; /* swallow error (skip) */
+    }
+}
+
 static void test_icu(void)
 {
     HMODULE m_icu = must_load("icu.dll");
@@ -600,6 +841,17 @@ static void test_icu(void)
     int32_t olen = fFmt("en_US", L"User {0} has {1,number,integer} pts ({2,number,#.##})", -1, out, 128, &err, L"Bob", (int32_t)7, (double)3.5);
     CHECK(err <= 0 && olen > 0 && wcsstr(out, L"Bob") && wcsstr(out, L"7") && wcsstr(out, L"3.5"), "u_formatMessage err=%d", err);
 
+    /* M1: plural pattern with digit-prefixed submessages must not misparse {1 item} as arg 1 */
+    {
+        WCHAR pout[128] = {0};
+        err = 0;
+        int32_t plen = fFmt("en_US", L"{0,plural, =0{0 items} one{1 item} other{# items}}", -1, pout, 128, &err, (double)1.0);
+        CHECK(err <= 0 && plen > 0 && wcscmp(pout, L"1 item") == 0, "M1: u_formatMessage plural(1) err=%d", err);
+        err = 0;
+        plen = fFmt("en_US", L"{0,plural, =0{0 items} one{1 item} other{# items}}", -1, pout, 128, &err, (double)5.0);
+        CHECK(err <= 0 && plen > 0 && wcscmp(pout, L"5 items") == 0, "M1: u_formatMessage plural(5) err=%d", err);
+    }
+
     /* Test u_parseMessage */
     typedef void (__cdecl *pParseMsg)(const char *, const WCHAR *, int32_t, const WCHAR *, int32_t, int32_t *, ...);
     pParseMsg fParse = (pParseMsg)GetProcAddress(m_in, "u_parseMessage");
@@ -608,10 +860,15 @@ static void test_icu(void)
     fParse("en_US", L"Count={0,number}", -1, L"Count=12.5", -1, &err, &pval);
     CHECK(err <= 0 && pval > 12.4 && pval < 12.6, "u_parseMessage err=%d val=%f", err, pval);
 
-    /* Test ucnv_safeClone */
+    /* Test ucnv_safeClone + C2: UCNV_*_CALLBACK_* & custom callback ABI bridging */
     typedef void *(__cdecl *pCnvOpen)(const char *, int32_t *);
     typedef void *(__cdecl *pCnvClone)(const void *, void *, int32_t *, int32_t *);
     typedef void  (__cdecl *pCnvClose)(void *);
+    typedef void  (__cdecl *pSetFromCb)(void *, void *, const void *, void **, const void **, int32_t *);
+    typedef void  (__cdecl *pGetFromCb)(const void *, void **, const void **);
+    typedef void  (__cdecl *pSetToCb)(void *, void *, const void *, void **, const void **, int32_t *);
+    typedef int32_t (__cdecl *pFromUChars)(void *, char *, int32_t, const uint16_t *, int32_t, int32_t *);
+    typedef int32_t (__cdecl *pToUChars)(void *, uint16_t *, int32_t, const char *, int32_t, int32_t *);
     pCnvOpen fCnvOpen = (pCnvOpen)GetProcAddress(m_uc, "ucnv_open");
     pCnvClone fCnvClone = (pCnvClone)GetProcAddress(m_uc, "ucnv_safeClone");
     pCnvClose fCnvClose = (pCnvClose)GetProcAddress(m_uc, "ucnv_close");
@@ -626,6 +883,57 @@ static void test_icu(void)
     CHECK(clone != NULL && err >= 0, "ucnv_safeClone err=%d", err);
     if (clone) fCnvClose(clone);
     if (cnv) fCnvClose(cnv);
+
+    /* C2: register exported UCNV_FROM_U_CALLBACK_SKIP, custom Win callback, and UCNV_TO_U_CALLBACK_SKIP on US-ASCII */
+    {
+        pSetFromCb fSetFrom = (pSetFromCb)GetProcAddress(m_uc, "ucnv_setFromUCallBack");
+        pGetFromCb fGetFrom = (pGetFromCb)GetProcAddress(m_uc, "ucnv_getFromUCallBack");
+        pSetToCb   fSetTo   = (pSetToCb)GetProcAddress(m_uc, "ucnv_setToUCallBack");
+        pFromUChars fFromU  = (pFromUChars)GetProcAddress(m_uc, "ucnv_fromUChars");
+        pToUChars   fToU    = (pToUChars)GetProcAddress(m_uc, "ucnv_toUChars");
+        void *cb_from_skip  = (void *)GetProcAddress(m_uc, "UCNV_FROM_U_CALLBACK_SKIP");
+        void *cb_to_skip    = (void *)GetProcAddress(m_uc, "UCNV_TO_U_CALLBACK_SKIP");
+        err = 0;
+        void *ascii = fCnvOpen("US-ASCII", &err);
+        CHECK(ascii != NULL && err == 0, "C2: ucnv_open(US-ASCII)");
+        if (ascii && fSetFrom && fGetFrom && fSetTo && fFromU && fToU) {
+            void *old_cb = NULL, *cur_cb = NULL;
+            const void *old_ctx = NULL, *cur_ctx = NULL;
+            fSetFrom(ascii, cb_from_skip, NULL, &old_cb, &old_ctx, &err);
+            CHECK(err <= 0, "C2: ucnv_setFromUCallBack(SKIP) err=%d", err);
+            fGetFrom(ascii, &cur_cb, &cur_ctx);
+            CHECK(cur_cb == cb_from_skip, "C2: ucnv_getFromUCallBack returns SKIP");
+
+            uint16_t src_u[4] = { 'A', 0x00E9, 'Z', 0 };
+            char dst_a[16] = {0};
+            err = 0;
+            int32_t n = fFromU(ascii, dst_a, sizeof(dst_a), src_u, 3, &err);
+            CHECK(err <= 0 && n == 2 && strcmp(dst_a, "AZ") == 0, "C2: UCNV_FROM_U_CALLBACK_SKIP worked got='%s'", dst_a);
+
+            /* Custom user callback */
+            g_custom_from_u_hits = 0;
+            g_custom_from_u_code = 0;
+            err = 0;
+            fSetFrom(ascii, (void *)test_custom_from_u_cb, (const void *)(uintptr_t)0x4451, &old_cb, &old_ctx, &err);
+            CHECK(err <= 0 && old_cb == cb_from_skip, "C2: ucnv_setFromUCallBack(custom)");
+            memset(dst_a, 0, sizeof(dst_a));
+            err = 0;
+            n = fFromU(ascii, dst_a, sizeof(dst_a), src_u, 3, &err);
+            CHECK(err <= 0 && n == 2 && strcmp(dst_a, "AZ") == 0 && g_custom_from_u_hits == 1 && g_custom_from_u_code == 0x00E9,
+                  "C2: custom Win callback invoked cleanly hits=%d code=0x%x", g_custom_from_u_hits, g_custom_from_u_code);
+
+            /* ToU skip */
+            err = 0;
+            fSetTo(ascii, cb_to_skip, NULL, &old_cb, &old_ctx, &err);
+            CHECK(err <= 0, "C2: ucnv_setToUCallBack(SKIP)");
+            const char bad_bytes[3] = { 'X', (char)0xFF, 'Y' };
+            uint16_t dst_u[16] = {0};
+            err = 0;
+            n = fToU(ascii, dst_u, 16, bad_bytes, 3, &err);
+            CHECK(err <= 0 && n == 2 && dst_u[0] == 'X' && dst_u[1] == 'Y', "C2: UCNV_TO_U_CALLBACK_SKIP worked n=%d", n);
+        }
+        if (ascii) fCnvClose(ascii);
+    }
 }
 
 /* ================================================================ 6. userenv & version */
@@ -680,6 +988,10 @@ static void test_userenv_and_version(void)
         HRESULT hr = ((pCreateAC)GetProcAddress(mu, "CreateAppContainerProfile"))(L"Titania.TestApp445", L"TestApp", L"Desc", NULL, 0, &sid);
         CHECK(hr == S_OK && sid != NULL, "CreateAppContainerProfile hr=0x%lx", (unsigned long)hr);
         if (sid) FreeSid(sid);
+        /* H5: reject path traversal in AppContainer name */
+        sid = NULL;
+        hr = ((pCreateAC)GetProcAddress(mu, "CreateAppContainerProfile"))(L"..\\evil445", L"Evil", L"Desc", NULL, 0, &sid);
+        CHECK(hr == (HRESULT)0x80070057u && sid == NULL, "H5: CreateAppContainerProfile rejects path traversal");
     }
 
     HMODULE mv = must_load("version.dll");
@@ -717,6 +1029,11 @@ static void test_userenv_and_version(void)
         UINT tlen = MAX_PATH;
         DWORD r = fInstW(1, L"vif_src445.bin", L"vif_dst445.bin", tmpdir, tmpdir, NULL, tmpout, &tlen);
         CHECK(r == 0 && GetFileAttributesW(dstf) != INVALID_FILE_ATTRIBUTES, "VerInstallFileW r=0x%lx", (unsigned long)r);
+        /* H4: reject path traversal and verify correct VIF_* constants */
+        CHECK(fInstW(1, L"..\\escape.bin", L"vif_dst445.bin", tmpdir, tmpdir, NULL, tmpout, &tlen) == 0x00010000u /* VIF_CANNOTREADSRC */,
+              "H4: VerInstallFileW rejects src traversal");
+        CHECK(fInstW(1, L"vif_src445.bin", L"..\\escape.bin", tmpdir, tmpdir, NULL, tmpout, &tlen) == 0x00000800u /* VIF_CANNOTCREATE */,
+              "H4: VerInstallFileW rejects dst traversal with VIF_CANNOTCREATE");
         DeleteFileW(srcf); DeleteFileW(dstf);
     }
 }
@@ -761,9 +1078,11 @@ static void test_satellites(void)
         if (plist) fFree(plist);
         BYTE sidbuf[64] = {0}; DWORD ssz = sizeof(sidbuf);
         CHECK(fSid(NULL, GetCurrentProcessId(), 0, sidbuf, &ssz) && ssz == 28, "WinStationGetProcessSid");
-        BYTE qbuf[512] = {0}; ULONG qret = 0;
-        CHECK(fQryW(NULL, 1, 8, qbuf, sizeof(qbuf), &qret) && qret > 0, "WinStationQueryInformationW");
-        CHECK(fQryA(NULL, 1, 8, qbuf, sizeof(qbuf), &qret) && qret > 0, "WinStationQueryInformationA");
+        BYTE qbuf[1216] = {0}; ULONG qret = 0;
+        CHECK(fQryW(NULL, 1, 8, qbuf, sizeof(qbuf), &qret) && qret == 1216 && *(ULONG *)(qbuf + 72) == 1,
+              "M2: WinStationQueryInformationW 1216B layout (ret=%lu)", qret);
+        CHECK(fQryA(NULL, 1, 8, qbuf, sizeof(qbuf), &qret) && qret == 1216 && *(ULONG *)(qbuf + 72) == 1,
+              "M2: WinStationQueryInformationA 1216B layout (ret=%lu)", qret);
         CHECK(fReg(NULL, (HWND)(uintptr_t)0x1234, 0) && fUnreg(NULL, (HWND)(uintptr_t)0x1234), "WinStation console notify");
         SetLastError(0);
         HANDLE vc = fVOpen(NULL, (DWORD)-1, "TESTVC");
@@ -774,25 +1093,51 @@ static void test_satellites(void)
     HMODULE mvss = must_load("vssapi.dll");
     if (mvss) {
         typedef HRESULT (WINAPI *pCreateVss)(void **);
+#ifdef _WIN64
+        typedef void *(__cdecl *pVssCtor)(void *);
+        typedef void  (__cdecl *pVssDtor)(void *);
+#else
+        typedef void *(__attribute__((thiscall)) *pVssCtor)(void *);
+        typedef void  (__attribute__((thiscall)) *pVssDtor)(void *);
+#endif
+        typedef HRESULT (WINAPI *pVssInit)(void *, GUID, LPCWSTR, int, int, int, DWORD, int, BYTE, LPCWSTR);
+        typedef HRESULT (WINAPI *pVssSub)(void *, DWORD);
+        typedef HRESULT (WINAPI *pVssUnsub)(void *);
+
         pCreateVss fInt = (pCreateVss)must_proc(mvss, "vssapi", "CreateVssBackupComponentsInternal");
 #ifdef _WIN64
         pCreateVss fCpp = (pCreateVss)must_proc(mvss, "vssapi", "?CreateVssBackupComponents@@YAJPEAPEAVIVssBackupComponents@@@Z");
-        must_proc(mvss, "vssapi", "??0CVssWriter@@QEAA@XZ");
-        must_proc(mvss, "vssapi", "??1CVssWriter@@UEAA@XZ");
-        must_proc(mvss, "vssapi", "?Initialize@CVssWriter@@QEAAJU_GUID@@PEBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z");
-        must_proc(mvss, "vssapi", "?Subscribe@CVssWriter@@QEAAJK@Z");
-        must_proc(mvss, "vssapi", "?Unsubscribe@CVssWriter@@QEAAJXZ");
+        pVssCtor  fCtor  = (pVssCtor)must_proc(mvss, "vssapi", "??0CVssWriter@@QEAA@XZ");
+        pVssDtor  fDtor  = (pVssDtor)must_proc(mvss, "vssapi", "??1CVssWriter@@UEAA@XZ");
+        pVssInit  fInit  = (pVssInit)must_proc(mvss, "vssapi", "?Initialize@CVssWriter@@QEAAJU_GUID@@PEBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z");
+        pVssSub   fSub   = (pVssSub)must_proc(mvss, "vssapi", "?Subscribe@CVssWriter@@QEAAJK@Z");
+        pVssUnsub fUnsub = (pVssUnsub)must_proc(mvss, "vssapi", "?Unsubscribe@CVssWriter@@QEAAJXZ");
 #else
         pCreateVss fCpp = (pCreateVss)must_proc(mvss, "vssapi", "?CreateVssBackupComponents@@YGJPAPAVIVssBackupComponents@@@Z");
-        must_proc(mvss, "vssapi", "??0CVssWriter@@QAE@XZ");
-        must_proc(mvss, "vssapi", "??1CVssWriter@@UAE@XZ");
-        must_proc(mvss, "vssapi", "?Initialize@CVssWriter@@QAGJU_GUID@@PBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z");
-        must_proc(mvss, "vssapi", "?Subscribe@CVssWriter@@QAGJK@Z");
-        must_proc(mvss, "vssapi", "?Unsubscribe@CVssWriter@@QAGJXZ");
+        pVssCtor  fCtor  = (pVssCtor)must_proc(mvss, "vssapi", "??0CVssWriter@@QAE@XZ");
+        pVssDtor  fDtor  = (pVssDtor)must_proc(mvss, "vssapi", "??1CVssWriter@@UAE@XZ");
+        pVssInit  fInit  = (pVssInit)must_proc(mvss, "vssapi", "?Initialize@CVssWriter@@QAGJU_GUID@@PBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z");
+        pVssSub   fSub   = (pVssSub)must_proc(mvss, "vssapi", "?Subscribe@CVssWriter@@QAGJK@Z");
+        pVssUnsub fUnsub = (pVssUnsub)must_proc(mvss, "vssapi", "?Unsubscribe@CVssWriter@@QAGJXZ");
 #endif
+        /* C1 & L4: actually invoke CVssWriter ctor, Initialize, Subscribe, Unsubscribe, dtor */
+        void *writer_buf[8] = {0};
+        CHECK(fCtor(writer_buf) == writer_buf && writer_buf[0] != NULL, "C1/L4: CVssWriter ctor initializes vptr");
+        GUID wid = { 0x11111111, 0x2222, 0x3333, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        CHECK(fInit(writer_buf, wid, L"TestWriter445", 0, 0, 2, 60000, 0, 0, NULL) == S_OK, "C1: CVssWriter::Initialize");
+        CHECK(fSub(writer_buf, 1) == S_OK, "C1: CVssWriter::Subscribe");
+        CHECK(fUnsub(writer_buf) == S_OK, "C1: CVssWriter::Unsubscribe");
+        fDtor(writer_buf);
+
         IUnknown *pBak = NULL;
         CHECK(fInt((void **)&pBak) == S_OK && pBak != NULL, "CreateVssBackupComponentsInternal");
-        if (pBak) pBak->lpVtbl->Release(pBak);
+        if (pBak) {
+            /* M4: verify slot 35 (SetContext) exists on full IVssBackupComponents vtable */
+            typedef HRESULT (WINAPI *pSetCtx)(void *, LONG);
+            void **vtbl = *(void ***)pBak;
+            CHECK(((pSetCtx)vtbl[35])(pBak, 0) == S_OK, "M4: IVssBackupComponents::SetContext (slot 35)");
+            pBak->lpVtbl->Release(pBak);
+        }
         pBak = NULL;
         CHECK(fCpp((void **)&pBak) == S_OK && pBak != NULL, "CreateVssBackupComponents C++");
         if (pBak) pBak->lpVtbl->Release(pBak);
@@ -837,6 +1182,9 @@ static void test_satellites(void)
         DWORD dep_info[4] = { 1 /* Version 1 */, 0, 0, 0 }; ULONG used = 0;
         CHECK(fDep(hvd, 0, sizeof(dep_info), dep_info, &used) == 0 && used == 8, "GetStorageDependencyInformation");
         CHECK(fDet(hvd, 0, 0) == 21 /* ERROR_NOT_READY */, "DetachVirtualDisk unattached");
+        /* M3: virtdisk handle is CloseHandle-compatible and frees the handle cleanly */
+        CHECK(CloseHandle(hvd), "M3: CloseHandle(virtdisk)");
+        CHECK(fDet(hvd, 0, 0) == ERROR_INVALID_HANDLE, "M3: DetachVirtualDisk after CloseHandle fails");
         DeleteFileW(vdpath);
     }
 

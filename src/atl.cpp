@@ -28,7 +28,129 @@
 #include <string>
 #include <vector>
 
+/* COM interfaces MUST have external linkage (named namespace, never anonymous) so GCC's
+ * IPA devirtualizer cannot assume guest-implemented interfaces have no subclasses and
+ * devirtualize calls to __cxa_pure_virtual. */
+namespace tt_atl_com {
+
+struct IConnectionPoint_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetConnectionInterface(GUID *pIID) = 0;
+    virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI EnumConnections(void **ppEnum) = 0;
+};
+
+struct IConnectionPointContainer_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum) = 0;
+    virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) = 0;
+};
+
+struct IStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) = 0;
+};
+
+struct IPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *pszPropName, void *pVar, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *pszPropName, void *pVar) = 0;
+};
+
+struct IProvideClassInfo2_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassInfo(void **ppTI) = 0;
+    virtual HRESULT WINAPI GetGUID(DWORD dwGuidKind, GUID *pGUID) = 0;
+};
+
+struct ITypeInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeAttr(void **ppTypeAttr) = 0;
+    virtual HRESULT WINAPI GetTypeComp(void **ppTComp) = 0;
+    virtual HRESULT WINAPI GetFuncDesc(UINT index, void **ppFuncDesc) = 0;
+    virtual HRESULT WINAPI GetVarDesc(UINT index, void **ppVarDesc) = 0;
+    virtual HRESULT WINAPI GetNames(LONG memid, WCHAR **rgBstrNames, UINT cMaxNames, UINT *pcNames) = 0;
+    virtual HRESULT WINAPI GetRefTypeOfImplType(UINT index, DWORD *pRefType) = 0;
+    virtual HRESULT WINAPI GetImplTypeFlags(UINT index, INT *pImplTypeFlags) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, LONG *pMemId) = 0;
+    virtual HRESULT WINAPI Invoke(void *pvInstance, LONG memid, WORD wFlags, void *pDispParams, void *pVarResult, void *pExcepInfo, UINT *puArgErr) = 0;
+    virtual HRESULT WINAPI GetDocumentation(LONG memid, WCHAR **pBstrName, WCHAR **pBstrDocString, DWORD *pdwHelpContext, WCHAR **pBstrHelpFile) = 0;
+    virtual HRESULT WINAPI GetDllEntry(LONG memid, int invKind, WCHAR **pBstrDllName, WCHAR **pBstrName, WORD *pwOrdinal) = 0;
+    virtual HRESULT WINAPI GetRefTypeInfo(DWORD hRefType, ITypeInfo_ **ppTInfo) = 0;
+    virtual HRESULT WINAPI AddressOfMember(LONG memid, int invKind, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObj) = 0;
+    virtual HRESULT WINAPI GetMops(LONG memid, WCHAR **pBstrMops) = 0;
+    virtual HRESULT WINAPI GetContainingTypeLib(void **ppTLib, UINT *pIndex) = 0;
+    virtual void WINAPI ReleaseTypeAttr(void *pTypeAttr) = 0;
+};
+
+struct ITypeLib_ : tt::IUnknown {
+    virtual UINT WINAPI GetTypeInfoCount() = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT index, ITypeInfo_ **ppTInfo) = 0;
+    virtual HRESULT WINAPI GetTypeInfoType(UINT index, int *pTKind) = 0;
+    virtual HRESULT WINAPI GetTypeInfoOfGuid(const GUID &guid, ITypeInfo_ **ppTinfo) = 0;
+    virtual HRESULT WINAPI GetLibAttr(void **ppTLibAttr) = 0;
+    virtual HRESULT WINAPI GetTypeComp(void **ppTComp) = 0;
+    virtual HRESULT WINAPI GetDocumentation(INT index, WCHAR **pBstrName, WCHAR **pBstrDocString, DWORD *pdwHelpContext, WCHAR **pBstrHelpFile) = 0;
+    virtual HRESULT WINAPI IsName(WCHAR *szNameBuf, ULONG lHashVal, BOOL *pfName) = 0;
+    virtual HRESULT WINAPI FindName(WCHAR *szNameBuf, ULONG lHashVal, ITypeInfo_ **ppTInfo, LONG *rgMemId, USHORT *pcFound) = 0;
+    virtual void WINAPI ReleaseTLibAttr(void *pTLibAttr) = 0;
+};
+
+struct ICatRegister_ : tt::IUnknown {
+    virtual HRESULT WINAPI RegisterCategories(ULONG cCategories, void *rgCategoryInfo) = 0;
+    virtual HRESULT WINAPI UnRegisterCategories(ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI RegisterClassImplCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI UnRegisterClassImplCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI RegisterClassReqCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI UnRegisterClassReqCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+};
+
+struct IRegistrar_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddReplacement(const WCHAR *key, const WCHAR *item) = 0;
+    virtual HRESULT WINAPI ClearReplacements() = 0;
+    virtual HRESULT WINAPI ResourceRegisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) = 0;
+    virtual HRESULT WINAPI ResourceUnregisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) = 0;
+    virtual HRESULT WINAPI FileRegister(const WCHAR *fileName) = 0;
+    virtual HRESULT WINAPI FileUnregister(const WCHAR *fileName) = 0;
+    virtual HRESULT WINAPI StringRegister(const WCHAR *data) = 0;
+    virtual HRESULT WINAPI StringUnregister(const WCHAR *data) = 0;
+    virtual HRESULT WINAPI ResourceRegister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) = 0;
+    virtual HRESULT WINAPI ResourceUnregister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) = 0;
+};
+
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
+};
+
+struct IAxWinHostWindow_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateControl(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream) = 0;
+    virtual HRESULT WINAPI CreateControlEx(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream, tt::IUnknown **ppUnk, const GUID &iidAdvise, tt::IUnknown *punkSink) = 0;
+    virtual HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) = 0;
+    virtual HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI SetExternalDispatch(void *pDisp) = 0;
+    virtual HRESULT WINAPI SetExternalUIHandler(void *pDisp) = 0;
+};
+
+struct IOleClientSite_ : tt::IUnknown {
+    virtual HRESULT WINAPI SaveObject() = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **ppmk) = 0;
+    virtual HRESULT WINAPI GetContainer(void **ppContainer) = 0;
+    virtual HRESULT WINAPI ShowObject() = 0;
+    virtual HRESULT WINAPI OnShowWindow(BOOL fShow) = 0;
+    virtual HRESULT WINAPI RequestNewObjectLayout() = 0;
+};
+
+struct IOleObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetClientSite(IOleClientSite_ *pClientSite) = 0;
+    virtual HRESULT WINAPI GetClientSite(IOleClientSite_ **ppClientSite) = 0;
+    virtual HRESULT WINAPI SetHostNames(const WCHAR *szContainerApp, const WCHAR *szContainerObj) = 0;
+    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
+};
+
+} /* namespace tt_atl_com */
+
 namespace {
+using namespace tt_atl_com;
 
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111u;
 constexpr HRESULT CONNECT_E_NOCONNECTION_    = (HRESULT)0x80040200u;
@@ -198,111 +320,7 @@ struct ATL_WNDCLASSINFOW_ {
     WCHAR m_szAutoName[sizeof("ATL:") + sizeof(void *) * 2];
 };
 
-/* Minimal COM interfaces used by ATL helpers */
-struct IConnectionPoint_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetConnectionInterface(GUID *pIID) = 0;
-    virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
-    virtual HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) = 0;
-    virtual HRESULT WINAPI Unadvise(DWORD dwCookie) = 0;
-    virtual HRESULT WINAPI EnumConnections(void **ppEnum) = 0;
-};
-
-struct IConnectionPointContainer_ : tt::IUnknown {
-    virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum) = 0;
-    virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) = 0;
-};
-
-struct IStream_ : tt::IUnknown {
-    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
-    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
-    virtual HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) = 0;
-};
-
-struct IPropertyBag_ : tt::IUnknown {
-    virtual HRESULT WINAPI Read(const WCHAR *pszPropName, void *pVar, void *pErrorLog) = 0;
-    virtual HRESULT WINAPI Write(const WCHAR *pszPropName, void *pVar) = 0;
-};
-
-struct IProvideClassInfo2_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetClassInfo(void **ppTI) = 0;
-    virtual HRESULT WINAPI GetGUID(DWORD dwGuidKind, GUID *pGUID) = 0;
-};
-
-struct ITypeInfo_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetTypeAttr(void **ppTypeAttr) = 0;
-    virtual HRESULT WINAPI GetTypeComp(void **ppTComp) = 0;
-    virtual HRESULT WINAPI GetFuncDesc(UINT index, void **ppFuncDesc) = 0;
-    virtual HRESULT WINAPI GetVarDesc(UINT index, void **ppVarDesc) = 0;
-    virtual HRESULT WINAPI GetNames(LONG memid, WCHAR **rgBstrNames, UINT cMaxNames, UINT *pcNames) = 0;
-    virtual HRESULT WINAPI GetRefTypeOfImplType(UINT index, DWORD *pRefType) = 0;
-    virtual HRESULT WINAPI GetImplTypeFlags(UINT index, INT *pImplTypeFlags) = 0;
-    virtual HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, LONG *pMemId) = 0;
-    virtual HRESULT WINAPI Invoke(void *pvInstance, LONG memid, WORD wFlags, void *pDispParams, void *pVarResult, void *pExcepInfo, UINT *puArgErr) = 0;
-    virtual HRESULT WINAPI GetDocumentation(LONG memid, WCHAR **pBstrName, WCHAR **pBstrDocString, DWORD *pdwHelpContext, WCHAR **pBstrHelpFile) = 0;
-    virtual HRESULT WINAPI GetDllEntry(LONG memid, int invKind, WCHAR **pBstrDllName, WCHAR **pBstrName, WORD *pwOrdinal) = 0;
-    virtual HRESULT WINAPI GetRefTypeInfo(DWORD hRefType, ITypeInfo_ **ppTInfo) = 0;
-    virtual HRESULT WINAPI AddressOfMember(LONG memid, int invKind, void **ppv) = 0;
-    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObj) = 0;
-    virtual HRESULT WINAPI GetMops(LONG memid, WCHAR **pBstrMops) = 0;
-    virtual HRESULT WINAPI GetContainingTypeLib(void **ppTLib, UINT *pIndex) = 0;
-    virtual void WINAPI ReleaseTypeAttr(void *pTypeAttr) = 0;
-};
-
-struct ITypeLib_ : tt::IUnknown {
-    virtual UINT WINAPI GetTypeInfoCount() = 0;
-    virtual HRESULT WINAPI GetTypeInfo(UINT index, ITypeInfo_ **ppTInfo) = 0;
-    virtual HRESULT WINAPI GetTypeInfoType(UINT index, int *pTKind) = 0;
-    virtual HRESULT WINAPI GetTypeInfoOfGuid(const GUID &guid, ITypeInfo_ **ppTinfo) = 0;
-    virtual HRESULT WINAPI GetLibAttr(void **ppTLibAttr) = 0;
-    virtual HRESULT WINAPI GetTypeComp(void **ppTComp) = 0;
-    virtual HRESULT WINAPI GetDocumentation(INT index, WCHAR **pBstrName, WCHAR **pBstrDocString, DWORD *pdwHelpContext, WCHAR **pBstrHelpFile) = 0;
-    virtual HRESULT WINAPI IsName(WCHAR *szNameBuf, ULONG lHashVal, BOOL *pfName) = 0;
-    virtual HRESULT WINAPI FindName(WCHAR *szNameBuf, ULONG lHashVal, ITypeInfo_ **ppTInfo, LONG *rgMemId, USHORT *pcFound) = 0;
-    virtual void WINAPI ReleaseTLibAttr(void *pTLibAttr) = 0;
-};
-
-struct ICatRegister_ : tt::IUnknown {
-    virtual HRESULT WINAPI RegisterCategories(ULONG cCategories, void *rgCategoryInfo) = 0;
-    virtual HRESULT WINAPI UnRegisterCategories(ULONG cCategories, const GUID *rgcatid) = 0;
-    virtual HRESULT WINAPI RegisterClassImplCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
-    virtual HRESULT WINAPI UnRegisterClassImplCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
-    virtual HRESULT WINAPI RegisterClassReqCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
-    virtual HRESULT WINAPI UnRegisterClassReqCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
-};
-
-struct IRegistrar_ : tt::IUnknown {
-    virtual HRESULT WINAPI AddReplacement(const WCHAR *key, const WCHAR *item) = 0;
-    virtual HRESULT WINAPI ClearReplacements() = 0;
-    virtual HRESULT WINAPI ResourceRegisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) = 0;
-    virtual HRESULT WINAPI ResourceUnregisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) = 0;
-    virtual HRESULT WINAPI FileRegister(const WCHAR *fileName) = 0;
-    virtual HRESULT WINAPI FileUnregister(const WCHAR *fileName) = 0;
-    virtual HRESULT WINAPI StringRegister(const WCHAR *data) = 0;
-    virtual HRESULT WINAPI StringUnregister(const WCHAR *data) = 0;
-    virtual HRESULT WINAPI ResourceRegister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) = 0;
-    virtual HRESULT WINAPI ResourceUnregister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) = 0;
-};
-
-struct IClassFactory_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObject) = 0;
-    virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
-};
-
-struct IAxWinHostWindow_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateControl(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream) = 0;
-    virtual HRESULT WINAPI CreateControlEx(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream, tt::IUnknown **ppUnk, const GUID &iidAdvise, tt::IUnknown *punkSink) = 0;
-    virtual HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) = 0;
-    virtual HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) = 0;
-    virtual HRESULT WINAPI SetExternalDispatch(void *pDisp) = 0;
-    virtual HRESULT WINAPI SetExternalUIHandler(void *pDisp) = 0;
-};
-
-struct IOleObject_ : tt::IUnknown {
-    virtual HRESULT WINAPI SetClientSite(tt::IUnknown *pClientSite) = 0;
-    virtual HRESULT WINAPI GetClientSite(tt::IUnknown **ppClientSite) = 0;
-    virtual HRESULT WINAPI SetHostNames(const WCHAR *szContainerApp, const WCHAR *szContainerObj) = 0;
-    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
-};
+/* Minimal COM interfaces declared in tt_atl_com above */
 
 /* ------------------------------------------------------------------ RGS Registrar Implementation */
 
@@ -408,6 +426,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         size_t pos = 0;
         const Registrar *reg;
         bool do_register = true;
+        bool bad_syntax = false;
 
         void skip_ws()
         {
@@ -427,16 +446,21 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             }
             if (src[pos] == '\'') {
                 pos++;
+                bool closed = false;
                 while (pos < src.size()) {
                     if (src[pos] == '\'') {
                         if (pos + 1 < src.size() && src[pos + 1] == '\'') {
                             tok.push_back('\''); pos += 2;
                         } else {
-                            pos++; break;
+                            pos++; closed = true; break;
                         }
                     } else {
                         tok.push_back(src[pos++]);
                     }
+                }
+                if (!closed) {
+                    bad_syntax = true;
+                    return false;
                 }
                 tok = reg->expand_tokens(tok);
                 return true;
@@ -486,12 +510,13 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             return S_OK;
         }
 
-        HRESULT parse_block(HANDLE parent_key)
+        HRESULT parse_block(HANDLE parent_key, int depth = 0)
         {
+            if (depth > 64) return DISP_E_EXCEPTION_;
             while (!eof()) {
                 if (peek_char('}')) { pos++; return S_OK; }
                 std::string tok;
-                if (!read_token(tok)) break;
+                if (!read_token(tok)) return bad_syntax ? DISP_E_EXCEPTION_ : S_OK;
                 bool force_remove = false, no_remove = false, is_val = false;
                 std::string ut = upper_ascii(tok);
                 if (ut == "FORCEREMOVE") { force_remove = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
@@ -549,7 +574,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 if (peek_char('{')) {
                     std::string brace;
                     read_token(brace);
-                    HRESULT hr = parse_block(sub);
+                    HRESULT hr = parse_block(sub, depth + 1);
                     if (hr < 0) {
                         if (close_sub) atl_reg_close(sub);
                         free(wkey);
@@ -569,8 +594,8 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
 
     HRESULT run_script(const std::string &script, bool do_register)
     {
-        Parser p{ script, 0, this, do_register };
-        return p.parse_block(nullptr);
+        Parser p{ script, 0, this, do_register, false };
+        return p.parse_block(nullptr, 0);
     }
 
     HRESULT run_resource(const WCHAR *resFileName, const WCHAR *resId, const WCHAR *resType, bool do_register)
@@ -709,12 +734,39 @@ std::map<HWND, AxHostRecord> g_ax_hosts;
 bool g_ax_win_inited = false;
 
 class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
+    struct ClientSiteImpl final : IOleClientSite_ {
+        AxHostWindow *owner_;
+        explicit ClientSiteImpl(AxHostWindow *owner) : owner_(owner) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            return owner_->QueryInterface(iid, out);
+        }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI SaveObject() override { return S_OK; }
+        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **ppmk) override
+        {
+            if (ppmk && tt_mem_writable(ppmk, sizeof(*ppmk))) *ppmk = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetContainer(void **ppContainer) override
+        {
+            if (!ppContainer || !tt_mem_writable(ppContainer, sizeof(*ppContainer))) return E_POINTER;
+            *ppContainer = nullptr;
+            return E_NOINTERFACE;
+        }
+        HRESULT WINAPI ShowObject() override { return S_OK; }
+        HRESULT WINAPI OnShowWindow(BOOL) override { return S_OK; }
+        HRESULT WINAPI RequestNewObjectLayout() override { return E_NOTIMPL; }
+    };
+
     HWND hwnd_ = nullptr;
     tt::IUnknown *control_ = nullptr;
     tt::IUnknown *ext_disp_ = nullptr;
     tt::IUnknown *ext_ui_ = nullptr;
+    ClientSiteImpl client_site_;
 public:
-    explicit AxHostWindow(HWND hwnd) : hwnd_(hwnd) {}
+    explicit AxHostWindow(HWND hwnd) : hwnd_(hwnd), client_site_(this) {}
     ~AxHostWindow()
     {
         if (control_) control_->Release();
@@ -730,7 +782,14 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IAxWinHostWindow_, &IID_IOleClientSite_ });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IOleClientSite_) {
+            AddRef();
+            *out = static_cast<IOleClientSite_ *>(&client_site_);
+            return S_OK;
+        }
+        return qi(iid, out, { &IID_IAxWinHostWindow_ });
     }
     HRESULT WINAPI CreateControl(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream) override
     {
@@ -767,21 +826,27 @@ public:
         set_control(pUnkControl);
         IOleObject_ *ole = nullptr;
         if (pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole) == S_OK && ole) {
-            ole->SetClientSite(static_cast<tt::IUnknown *>(this));
+            ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_));
             ole->Release();
         }
-        tt::ScopedLock lk(g_ax_lock);
-        auto &rec = g_ax_hosts[hWnd];
-        if (rec.host != static_cast<tt::IUnknown *>(this)) {
-            if (rec.host) rec.host->Release();
-            AddRef();
-            rec.host = static_cast<tt::IUnknown *>(this);
+        tt::IUnknown *old_host = nullptr;
+        tt::IUnknown *old_ctrl = nullptr;
+        {
+            tt::ScopedLock lk(g_ax_lock);
+            auto &rec = g_ax_hosts[hWnd];
+            if (rec.host != static_cast<tt::IUnknown *>(this)) {
+                old_host = rec.host;
+                AddRef();
+                rec.host = static_cast<tt::IUnknown *>(this);
+            }
+            if (rec.control != pUnkControl) {
+                old_ctrl = rec.control;
+                pUnkControl->AddRef();
+                rec.control = pUnkControl;
+            }
         }
-        if (rec.control != pUnkControl) {
-            pUnkControl->AddRef();
-            if (rec.control) rec.control->Release();
-            rec.control = pUnkControl;
-        }
+        if (old_ctrl) old_ctrl->Release();
+        if (old_host) old_host->Release();
         return S_OK;
     }
     HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) override
@@ -812,13 +877,26 @@ public:
 static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        tt::ScopedLock lk(g_ax_lock);
-        auto it = g_ax_hosts.find(hwnd);
-        if (it != g_ax_hosts.end()) {
-            if (it->second.control) it->second.control->Release();
-            if (it->second.host) it->second.host->Release();
-            g_ax_hosts.erase(it);
+        tt::IUnknown *ctrl = nullptr;
+        tt::IUnknown *host = nullptr;
+        {
+            tt::ScopedLock lk(g_ax_lock);
+            auto it = g_ax_hosts.find(hwnd);
+            if (it != g_ax_hosts.end()) {
+                ctrl = it->second.control;
+                host = it->second.host;
+                g_ax_hosts.erase(it);
+            }
         }
+        if (ctrl) {
+            IOleObject_ *ole = nullptr;
+            if (ctrl->QueryInterface(IID_IOleObject_, (void **)&ole) == S_OK && ole) {
+                ole->SetClientSite(nullptr);
+                ole->Release();
+            }
+            ctrl->Release();
+        }
+        if (host) host->Release();
     }
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     static void *slot_;
@@ -1003,11 +1081,30 @@ static WINAPI HDC tt_AtlCreateTargetDC(HDC hdc, DVTARGETDEVICE_ *ptd)
         static const WCHAR disp[] = { 'D','I','S','P','L','A','Y',0 };
         return cdc(disp, nullptr, nullptr, nullptr);
     }
+    if (!tt_mem_readable(ptd, offsetof(DVTARGETDEVICE_, tdData))) return nullptr;
+    if (ptd->tdSize < offsetof(DVTARGETDEVICE_, tdData) || ptd->tdSize > 1024u * 1024u) return nullptr;
+    if (!tt_mem_readable(ptd, ptd->tdSize)) return nullptr;
     const BYTE *base = (const BYTE *)ptd;
-    const WCHAR *drv = ptd->tdDriverNameOffset ? (const WCHAR *)(base + ptd->tdDriverNameOffset) : nullptr;
-    const WCHAR *dev = ptd->tdDeviceNameOffset ? (const WCHAR *)(base + ptd->tdDeviceNameOffset) : nullptr;
-    const WCHAR *prt = ptd->tdPortNameOffset   ? (const WCHAR *)(base + ptd->tdPortNameOffset)   : nullptr;
-    const void  *dm  = ptd->tdExtDevmodeOffset ? (const void *)(base + ptd->tdExtDevmodeOffset)  : nullptr;
+    auto checked_wstr = [&](WORD off) -> const WCHAR * {
+        if (!off) return nullptr;
+        if (off >= ptd->tdSize || ptd->tdSize - off < sizeof(WCHAR)) return nullptr;
+        const WCHAR *s = (const WCHAR *)(base + off);
+        size_t max_w = (ptd->tdSize - off) / sizeof(WCHAR);
+        for (size_t i = 0; i < max_w; i++) {
+            if (s[i] == 0) return s;
+        }
+        return nullptr;
+    };
+    const WCHAR *drv = checked_wstr(ptd->tdDriverNameOffset);
+    const WCHAR *dev = checked_wstr(ptd->tdDeviceNameOffset);
+    const WCHAR *prt = checked_wstr(ptd->tdPortNameOffset);
+    if ((ptd->tdDriverNameOffset && !drv) || (ptd->tdDeviceNameOffset && !dev) || (ptd->tdPortNameOffset && !prt))
+        return nullptr;
+    const void *dm = nullptr;
+    if (ptd->tdExtDevmodeOffset) {
+        if (ptd->tdExtDevmodeOffset >= ptd->tdSize) return nullptr;
+        dm = (const void *)(base + ptd->tdExtDevmodeOffset);
+    }
     return cdc(drv, dev, prt, dm);
 }
 
@@ -1139,13 +1236,28 @@ static WINAPI HRESULT tt_AtlIPersistPropertyBag_Load(IPropertyBag_ *pPropBag, vo
 {
     (void)pUnk;
     if (!pPropBag || !pMap || !pThis) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *vc_t)(void *);
+    static void *vc_slot;
+    auto vc = (vc_t)tt_cached_builtin(&vc_slot, "oleaut32", "VariantClear");
     for (ATL_PROPMAP_ENTRY_ *e = pMap; e->pclsidPropPage != nullptr; e++) {
         if (!e->szDesc) continue;
         PROPVARIANT var = {};
         var.vt = e->vt;
         HRESULT hr = pPropBag->Read(e->szDesc, &var, pErrorLog);
+        bool transferred = false;
         if (hr == S_OK && e->dwSizeData && e->dwSizeData <= 8) {
-            memcpy((BYTE *)pThis + e->dwOffsetData, &var.uhVal, e->dwSizeData);
+            bool is_ptr_vt = (var.vt == VT_BSTR || var.vt == VT_UNKNOWN || var.vt == VT_DISPATCH);
+            if (!is_ptr_vt) {
+                memcpy((BYTE *)pThis + e->dwOffsetData, &var.uhVal, e->dwSizeData);
+                transferred = true;
+            } else if (var.vt == e->vt && e->dwSizeData == sizeof(void *)) {
+                memcpy((BYTE *)pThis + e->dwOffsetData, &var.uhVal, sizeof(void *));
+                var.vt = VT_EMPTY;
+                transferred = true;
+            }
+        }
+        if (!transferred && var.vt != VT_EMPTY) {
+            if (vc) vc(&var);
         }
     }
     return S_OK;
@@ -1203,8 +1315,9 @@ void atl_cs_del(ATL_CS *cs)
 
 static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, HINSTANCE h)
 {
-    if (!pM || !tt_mem_writable(pM, sizeof(UINT))) return E_INVALIDARG;
-    if (pM->cbSize < offsetof(ATL_MODULEW_, dwAtlBuildVer)) return E_INVALIDARG;
+    if (!pM || !tt_mem_readable(pM, sizeof(UINT))) return E_INVALIDARG;
+    if (pM->cbSize < offsetof(ATL_MODULEW_, dwAtlBuildVer) || pM->cbSize > 65536u) return E_INVALIDARG;
+    if (!tt_mem_writable(pM, pM->cbSize)) return E_INVALIDARG;
     pM->m_hInst = h;
     pM->m_hInstResource = h;
     pM->m_hInstTypeLib = h;
@@ -1311,14 +1424,17 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
     if (!pM->m_pObjMap) return CLASS_E_CLASSNOTAVAILABLE_;
     for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
         if (*e->pclsid == *rclsid && e->pfnGetClassObject) {
-            if (!e->pCF) {
-                atl_cs_enter(&pM->m_csObjMap);
-                HRESULT hr = S_OK;
-                if (!e->pCF) hr = e->pfnGetClassObject((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&e->pCF);
-                atl_cs_leave(&pM->m_csObjMap);
-                if (hr < 0) return hr;
-            }
-            return e->pCF ? e->pCF->QueryInterface(*riid, ppv) : CLASS_E_CLASSNOTAVAILABLE_;
+            atl_cs_enter(&pM->m_csObjMap);
+            HRESULT hr = S_OK;
+            if (!e->pCF) hr = e->pfnGetClassObject((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&e->pCF);
+            tt::IUnknown *cf = e->pCF;
+            if (cf) cf->AddRef();
+            atl_cs_leave(&pM->m_csObjMap);
+            if (hr < 0) { if (cf) cf->Release(); return hr; }
+            if (!cf) return CLASS_E_CLASSNOTAVAILABLE_;
+            hr = cf->QueryInterface(*riid, ppv);
+            cf->Release();
+            return hr;
         }
     }
     return CLASS_E_CLASSNOTAVAILABLE_;
@@ -1500,9 +1616,11 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoW(ATL_MODULEW_ *pm, ATL_WNDCL
             if (!wci->m_wc.lpszClassName) {
                 char tmp[32];
                 snprintf(tmp, sizeof(tmp), "ATL:%p", (void *)&wci->m_wc);
-                for (size_t i = 0; i < sizeof(wci->m_szAutoName) / sizeof(WCHAR) - 1 && tmp[i]; i++)
+                size_t max_chars = sizeof(wci->m_szAutoName) / sizeof(WCHAR);
+                size_t i = 0;
+                for (; i + 1 < max_chars && tmp[i]; i++)
                     wci->m_szAutoName[i] = (WCHAR)(unsigned char)tmp[i];
-                wci->m_szAutoName[sizeof(wci->m_szAutoName) / sizeof(WCHAR) - 1] = 0;
+                wci->m_szAutoName[i] = 0;
                 wci->m_wc.lpszClassName = wci->m_szAutoName;
             }
             if (!wci->m_wc.hCursor && wci->m_lpszCursorID && lc)

@@ -90,6 +90,7 @@ static WINAPI void *tt_AtlThunk_AllocateData(void)
 {
     tt::ScopedLock lk(g_thunk_lock);
     for (auto &slab : g_slabs) {
+        if (!slab.dual_mapped) continue; /* fallback slabs stay 1-slot-per-page so mprotect never affects siblings */
         for (size_t s = 0; s < THUNK_SLOTS_PER_PAGE; s++) {
             uint64_t bit = 1ull << (s % 64);
             if (!(slab.used_mask[s / 64] & bit)) {
@@ -173,6 +174,15 @@ static WINAPI void tt_AtlThunk_FreeData(void *thunk)
     size_t si = 0, slot = 0;
     if (!find_slot(thunk, si, slot)) return;
     ThunkSlab &slab = g_slabs[si];
+    slab.used_mask[slot / 64] &= ~(1ull << (slot % 64));
+    if (slab.used_mask[0] == 0 && slab.used_mask[1] == 0) {
+        if (slab.dual_mapped && slab.rw_base)
+            munmap(slab.rw_base, THUNK_PAGE_SIZE);
+        if (slab.rx_base)
+            munmap(slab.rx_base, THUNK_PAGE_SIZE);
+        g_slabs.erase(g_slabs.begin() + (ptrdiff_t)si);
+        return;
+    }
     BYTE *dst = slab.rw_base + slot * THUNK_SLOT_SIZE;
     if (!slab.dual_mapped) {
         if (mprotect(slab.rw_base, THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE) == 0) {
@@ -182,7 +192,6 @@ static WINAPI void tt_AtlThunk_FreeData(void *thunk)
     } else {
         memset(dst, 0xCC, THUNK_SLOT_SIZE);
     }
-    slab.used_mask[slot / 64] &= ~(1ull << (slot % 64));
 }
 
 TT_EXPORTS("atlthunk", atlthunk,

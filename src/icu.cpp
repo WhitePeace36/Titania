@@ -6,13 +6,15 @@
  * Windows NLS API. Each export is a thunk (ms_abi on x64, cdecl on x86 as U_EXPORT2) generated
  * by the compiler from the real ICU declaration (icu_thunk deduces the exact signature, doubles
  * and struct returns included). The bulk function list (src/icu_exports.inc) comes from
- * gen/gen_icu.py; uppercase UCNV callbacks, deprecated safeClone functions, and variadic
- * formatting/parsing functions are wired explicitly below.
+ * gen/gen_icu.py; uppercase UCNV callbacks (with x86_64 ms_abi <-> SysV callback bridging),
+ * deprecated safeClone functions, and variadic formatting/parsing functions are wired explicitly.
  *
  * UChar is char16_t on both sides and UBool int8_t, so data passes through unchanged.
  */
 #include "titania.h"
 #include <stdarg.h>
+#include <map>
+#include <memory>
 #include <vector>
 #include <string>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -29,16 +31,222 @@ template <class R, class... A, R (*F)(A...)> struct icu_thunk<F> {
 };
 
 #if TT_64
-/* Bridge from Microsoft x64 __builtin_ms_va_list to SysV x86_64 va_list for ICU's v* functions.
+/* ------------------------------------------------------------------ x86_64 UCNV callback bridge
+ * Host Linux ICU invokes UConverterFromUCallback / UConverterToUCallback using the SysV ABI,
+ * whereas Win64 callers register either our exported ms_abi UCNV_*_CALLBACK_* thunks or their
+ * own ms_abi callback functions. Map built-in thunks directly to host SysV ICU callbacks and
+ * wrap custom Win64 user callbacks with a SysV -> ms_abi trampoline. */
+typedef void (CDECL *WinFromUCallback)(const void *, UConverterFromUnicodeArgs *, const UChar *, int32_t, UChar32, UConverterCallbackReason, UErrorCode *);
+typedef void (CDECL *WinToUCallback)(const void *, UConverterToUnicodeArgs *, const char *, int32_t, UConverterCallbackReason, UErrorCode *);
+
+struct UcnvCbBridge {
+    void *win_fn = nullptr;
+    const void *win_ctx = nullptr;
+};
+
+pthread_mutex_t g_ucnv_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<const UConverter *, std::unique_ptr<UcnvCbBridge>> g_from_cb_map;
+std::map<const UConverter *, std::unique_ptr<UcnvCbBridge>> g_to_cb_map;
+
+static void sysv_from_u_cb_trampoline(const void *context, UConverterFromUnicodeArgs *fromArgs,
+                                      const UChar *codeUnits, int32_t length, UChar32 codePoint,
+                                      UConverterCallbackReason reason, UErrorCode *err)
+{
+    const auto *b = (const UcnvCbBridge *)context;
+    if (b && b->win_fn) {
+        ((WinFromUCallback)b->win_fn)(b->win_ctx, fromArgs, codeUnits, length, codePoint, reason, err);
+    }
+}
+
+static void sysv_to_u_cb_trampoline(const void *context, UConverterToUnicodeArgs *toArgs,
+                                    const char *codeUnits, int32_t length,
+                                    UConverterCallbackReason reason, UErrorCode *err)
+{
+    const auto *b = (const UcnvCbBridge *)context;
+    if (b && b->win_fn) {
+        ((WinToUCallback)b->win_fn)(b->win_ctx, toArgs, codeUnits, length, reason, err);
+    }
+}
+
+UConverterFromUCallback map_win_to_sysv_from_cb(UConverterFromUCallback cb)
+{
+    void *p = (void *)cb;
+    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_STOP>::call)       return &UCNV_FROM_U_CALLBACK_STOP;
+    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_SKIP>::call)       return &UCNV_FROM_U_CALLBACK_SKIP;
+    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_SUBSTITUTE>::call) return &UCNV_FROM_U_CALLBACK_SUBSTITUTE;
+    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_ESCAPE>::call)     return &UCNV_FROM_U_CALLBACK_ESCAPE;
+    return nullptr;
+}
+
+UConverterFromUCallback map_sysv_to_win_from_cb(UConverterFromUCallback cb)
+{
+    if (cb == &UCNV_FROM_U_CALLBACK_STOP)       return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_STOP>::call;
+    if (cb == &UCNV_FROM_U_CALLBACK_SKIP)       return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_SKIP>::call;
+    if (cb == &UCNV_FROM_U_CALLBACK_SUBSTITUTE) return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_SUBSTITUTE>::call;
+    if (cb == &UCNV_FROM_U_CALLBACK_ESCAPE)     return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_ESCAPE>::call;
+    return cb;
+}
+
+UConverterToUCallback map_win_to_sysv_to_cb(UConverterToUCallback cb)
+{
+    void *p = (void *)cb;
+    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_STOP>::call)       return &UCNV_TO_U_CALLBACK_STOP;
+    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_SKIP>::call)       return &UCNV_TO_U_CALLBACK_SKIP;
+    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_SUBSTITUTE>::call) return &UCNV_TO_U_CALLBACK_SUBSTITUTE;
+    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_ESCAPE>::call)     return &UCNV_TO_U_CALLBACK_ESCAPE;
+    return nullptr;
+}
+
+UConverterToUCallback map_sysv_to_win_to_cb(UConverterToUCallback cb)
+{
+    if (cb == &UCNV_TO_U_CALLBACK_STOP)       return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_STOP>::call;
+    if (cb == &UCNV_TO_U_CALLBACK_SKIP)       return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_SKIP>::call;
+    if (cb == &UCNV_TO_U_CALLBACK_SUBSTITUTE) return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_SUBSTITUTE>::call;
+    if (cb == &UCNV_TO_U_CALLBACK_ESCAPE)     return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_ESCAPE>::call;
+    return cb;
+}
+
+template <> struct icu_thunk<&ucnv_setFromUCallBack> {
+    static CDECL void call(UConverter *converter, UConverterFromUCallback newAction, const void *newContext,
+                           UConverterFromUCallback *oldAction, const void **oldContext, UErrorCode *err)
+    {
+        UConverterFromUCallback host_action = newAction;
+        const void *host_ctx = newContext;
+        std::unique_ptr<UcnvCbBridge> next_bridge;
+        if (newAction) {
+            UConverterFromUCallback builtin = map_win_to_sysv_from_cb(newAction);
+            if (builtin) {
+                host_action = builtin;
+            } else {
+                next_bridge = std::make_unique<UcnvCbBridge>();
+                next_bridge->win_fn = (void *)newAction;
+                next_bridge->win_ctx = newContext;
+                host_action = &sysv_from_u_cb_trampoline;
+                host_ctx = next_bridge.get();
+            }
+        }
+        UConverterFromUCallback prev_host_action = nullptr;
+        const void *prev_host_ctx = nullptr;
+        ucnv_setFromUCallBack(converter, host_action, host_ctx, &prev_host_action, &prev_host_ctx, err);
+        if (err && U_FAILURE(*err)) return;
+
+        UConverterFromUCallback out_old_act = map_sysv_to_win_from_cb(prev_host_action);
+        const void *out_old_ctx = prev_host_ctx;
+        if (prev_host_action == &sysv_from_u_cb_trampoline && prev_host_ctx) {
+            const auto *ob = (const UcnvCbBridge *)prev_host_ctx;
+            out_old_act = (UConverterFromUCallback)ob->win_fn;
+            out_old_ctx = ob->win_ctx;
+        }
+        {
+            tt::ScopedLock lk(g_ucnv_cb_lock);
+            if (next_bridge) g_from_cb_map[converter] = std::move(next_bridge);
+            else g_from_cb_map.erase(converter);
+        }
+        if (oldAction) *oldAction = out_old_act;
+        if (oldContext) *oldContext = out_old_ctx;
+    }
+};
+
+template <> struct icu_thunk<&ucnv_setToUCallBack> {
+    static CDECL void call(UConverter *converter, UConverterToUCallback newAction, const void *newContext,
+                           UConverterToUCallback *oldAction, const void **oldContext, UErrorCode *err)
+    {
+        UConverterToUCallback host_action = newAction;
+        const void *host_ctx = newContext;
+        std::unique_ptr<UcnvCbBridge> next_bridge;
+        if (newAction) {
+            UConverterToUCallback builtin = map_win_to_sysv_to_cb(newAction);
+            if (builtin) {
+                host_action = builtin;
+            } else {
+                next_bridge = std::make_unique<UcnvCbBridge>();
+                next_bridge->win_fn = (void *)newAction;
+                next_bridge->win_ctx = newContext;
+                host_action = &sysv_to_u_cb_trampoline;
+                host_ctx = next_bridge.get();
+            }
+        }
+        UConverterToUCallback prev_host_action = nullptr;
+        const void *prev_host_ctx = nullptr;
+        ucnv_setToUCallBack(converter, host_action, host_ctx, &prev_host_action, &prev_host_ctx, err);
+        if (err && U_FAILURE(*err)) return;
+
+        UConverterToUCallback out_old_act = map_sysv_to_win_to_cb(prev_host_action);
+        const void *out_old_ctx = prev_host_ctx;
+        if (prev_host_action == &sysv_to_u_cb_trampoline && prev_host_ctx) {
+            const auto *ob = (const UcnvCbBridge *)prev_host_ctx;
+            out_old_act = (UConverterToUCallback)ob->win_fn;
+            out_old_ctx = ob->win_ctx;
+        }
+        {
+            tt::ScopedLock lk(g_ucnv_cb_lock);
+            if (next_bridge) g_to_cb_map[converter] = std::move(next_bridge);
+            else g_to_cb_map.erase(converter);
+        }
+        if (oldAction) *oldAction = out_old_act;
+        if (oldContext) *oldContext = out_old_ctx;
+    }
+};
+
+template <> struct icu_thunk<&ucnv_getFromUCallBack> {
+    static CDECL void call(const UConverter *converter, UConverterFromUCallback *action, const void **context)
+    {
+        UConverterFromUCallback host_act = nullptr;
+        const void *host_ctx = nullptr;
+        ucnv_getFromUCallBack(converter, &host_act, &host_ctx);
+        if (host_act == &sysv_from_u_cb_trampoline && host_ctx) {
+            const auto *b = (const UcnvCbBridge *)host_ctx;
+            if (action) *action = (UConverterFromUCallback)b->win_fn;
+            if (context) *context = b->win_ctx;
+        } else {
+            if (action) *action = map_sysv_to_win_from_cb(host_act);
+            if (context) *context = host_ctx;
+        }
+    }
+};
+
+template <> struct icu_thunk<&ucnv_getToUCallBack> {
+    static CDECL void call(const UConverter *converter, UConverterToUCallback *action, const void **context)
+    {
+        UConverterToUCallback host_act = nullptr;
+        const void *host_ctx = nullptr;
+        ucnv_getToUCallBack(converter, &host_act, &host_ctx);
+        if (host_act == &sysv_to_u_cb_trampoline && host_ctx) {
+            const auto *b = (const UcnvCbBridge *)host_ctx;
+            if (action) *action = (UConverterToUCallback)b->win_fn;
+            if (context) *context = b->win_ctx;
+        } else {
+            if (action) *action = map_sysv_to_win_to_cb(host_act);
+            if (context) *context = host_ctx;
+        }
+    }
+};
+
+template <> struct icu_thunk<&ucnv_close> {
+    static CDECL void call(UConverter *converter)
+    {
+        ucnv_close(converter);
+        if (converter) {
+            tt::ScopedLock lk(g_ucnv_cb_lock);
+            g_from_cb_map.erase(converter);
+            g_to_cb_map.erase(converter);
+        }
+    }
+};
+
+/* ------------------------------------------------------------------ x86_64 variadic bridge
+ * Bridge from Microsoft x64 __builtin_ms_va_list to SysV x86_64 va_list for ICU's v* functions.
  * Each arg is tagged as either GP (integer/pointer) or FP (double). */
 struct SysVVaBridge {
     alignas(16) uint8_t reg_save[48 + 8 * 16];
+    uint64_t zero_overflow[16];
     std::vector<uint64_t> overflow;
     va_list ap;
 
     void build(tt_va_list ms_ap, const std::vector<bool> &is_fp)
     {
         memset(reg_save, 0, sizeof(reg_save));
+        memset(zero_overflow, 0, sizeof(zero_overflow));
         overflow.clear();
         unsigned gp_idx = 0, fp_idx = 0;
         for (bool fp : is_fp) {
@@ -62,7 +270,10 @@ struct SysVVaBridge {
                 }
             }
         }
-        /* Match GCC x86_64 SysV struct __va_list_tag layout */
+        /* Pad overflow with trailing zeros so ICU can never read past overflow or deref NULL */
+        if (!overflow.empty()) {
+            for (int z = 0; z < 8; z++) overflow.push_back(0);
+        }
         struct SysVTag {
             unsigned int gp_offset;
             unsigned int fp_offset;
@@ -73,76 +284,151 @@ struct SysVVaBridge {
         SysVTag tag{};
         tag.gp_offset = 0;
         tag.fp_offset = 48;
-        tag.overflow_arg_area = overflow.empty() ? nullptr : overflow.data();
+        tag.overflow_arg_area = overflow.empty() ? (void *)zero_overflow : (void *)overflow.data();
         tag.reg_save_area = reg_save;
         memcpy(&ap, &tag, sizeof(tag));
     }
 };
 
-/* Scan an ICU MessageFormat UTF-16 pattern to determine the arg count and whether each
- * positional argument index is a double (true) or integer/pointer (false). */
+/* Recursive ICU MessageFormat pattern scanner that properly tracks plural/select/choice
+ * submessage brace blocks so branch bodies like `one{1 item}` are NOT mistaken for `{1}`. */
+void scan_msg_segment(const UChar *pat, int32_t len, int32_t &pos, bool stop_on_brace,
+                      bool all_ptrs, std::vector<bool> &is_fp, std::vector<bool> &has_type, int depth)
+{
+    if (depth > 32) { pos = len; return; }
+    bool in_quote = false;
+    while (pos < len) {
+        UChar ch = pat[pos];
+        if (ch == '\'') {
+            if (pos + 1 < len && pat[pos + 1] == '\'') { pos += 2; continue; }
+            in_quote = !in_quote;
+            pos++;
+            continue;
+        }
+        if (in_quote) { pos++; continue; }
+        if (ch == '}') {
+            pos++;
+            if (stop_on_brace) return;
+            continue;
+        }
+        if (ch != '{') { pos++; continue; }
+        /* Entered '{' of a placeholder */
+        pos++;
+        while (pos < len && (pat[pos] == ' ' || pat[pos] == '\t')) pos++;
+        int32_t idx = -1;
+        if (pos < len && pat[pos] >= '0' && pat[pos] <= '9') {
+            int32_t v = 0;
+            int32_t j = pos;
+            while (j < len && pat[j] >= '0' && pat[j] <= '9') {
+                v = v * 10 + (pat[j] - '0');
+                if (v > 64) break;
+                j++;
+            }
+            while (j < len && (pat[j] == ' ' || pat[j] == '\t')) j++;
+            /* Only a valid positional arg if immediately followed by '}' or ',' */
+            if (v <= 64 && j < len && (pat[j] == '}' || pat[j] == ',')) {
+                idx = v;
+                pos = j;
+            }
+        }
+        if (idx < 0) {
+            /* Not a positional placeholder — skip to matching '}' */
+            int nest = 1;
+            while (pos < len && nest > 0) {
+                if (pat[pos] == '\'') {
+                    pos++;
+                    while (pos < len && pat[pos] != '\'') pos++;
+                    if (pos < len) pos++;
+                    continue;
+                }
+                if (pat[pos] == '{') nest++;
+                else if (pat[pos] == '}') nest--;
+                pos++;
+            }
+            continue;
+        }
+        if ((size_t)(idx + 1) > is_fp.size()) {
+            is_fp.resize((size_t)idx + 1, false);
+            has_type.resize((size_t)idx + 1, false);
+        }
+        if (pos < len && pat[pos] == '}') {
+            pos++;
+            continue;
+        }
+        /* pos points at ',' */
+        pos++;
+        while (pos < len && (pat[pos] == ' ' || pat[pos] == '\t')) pos++;
+        std::string ftype;
+        while (pos < len && pat[pos] != ',' && pat[pos] != '}' && pat[pos] != ' ' && pat[pos] != '\t') {
+            char c = (pat[pos] < 128) ? (char)pat[pos] : 0;
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c) ftype.push_back(c);
+            pos++;
+        }
+        while (pos < len && (pat[pos] == ' ' || pat[pos] == '\t')) pos++;
+
+        bool is_submsg_type = (ftype == "plural" || ftype == "selectordinal" || ftype == "select");
+        if (is_submsg_type) {
+            if (!all_ptrs && !has_type[(size_t)idx]) {
+                is_fp[(size_t)idx] = (ftype != "select");
+                has_type[(size_t)idx] = true;
+            }
+            if (pos < len && pat[pos] == ',') pos++;
+            /* Parse selector branches: keyword { submessage } ... until outer '}' */
+            while (pos < len) {
+                while (pos < len && (pat[pos] == ' ' || pat[pos] == '\t' || pat[pos] == '\r' || pat[pos] == '\n')) pos++;
+                if (pos >= len) break;
+                if (pat[pos] == '}') { pos++; break; }
+                /* Skip selector keyword (e.g. "offset:1", "=0", "one", "other") up to '{' or '}' */
+                while (pos < len && pat[pos] != '{' && pat[pos] != '}') pos++;
+                if (pos < len && pat[pos] == '{') {
+                    pos++; /* enter branch body */
+                    scan_msg_segment(pat, len, pos, true, all_ptrs, is_fp, has_type, depth + 1);
+                }
+            }
+            continue;
+        }
+
+        /* Optional simple style before '}' */
+        std::string fstyle;
+        if (pos < len && pat[pos] == ',') {
+            pos++;
+            while (pos < len && (pat[pos] == ' ' || pat[pos] == '\t')) pos++;
+            int nest = 0;
+            while (pos < len && (nest > 0 || pat[pos] != '}')) {
+                if (pat[pos] == '{') nest++;
+                else if (pat[pos] == '}') nest--;
+                else if (nest == 0 && fstyle.size() < 32 && pat[pos] != ' ' && pat[pos] != '\t') {
+                    char c = (pat[pos] < 128) ? (char)pat[pos] : 0;
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    if (c) fstyle.push_back(c);
+                }
+                pos++;
+            }
+        }
+        if (pos < len && pat[pos] == '}') pos++;
+
+        if (!all_ptrs && !has_type[(size_t)idx]) {
+            if (ftype == "number") {
+                is_fp[(size_t)idx] = (fstyle != "integer");
+                has_type[(size_t)idx] = true;
+            } else if (ftype == "date" || ftype == "time" || ftype == "choice" ||
+                       ftype == "spellout" || ftype == "ordinal" || ftype == "duration") {
+                is_fp[(size_t)idx] = true;
+                has_type[(size_t)idx] = true;
+            }
+        }
+    }
+}
+
 void analyze_msg_pattern(const UChar *pat, int32_t pat_len, bool all_ptrs, std::vector<bool> &is_fp)
 {
     is_fp.clear();
     if (!pat) return;
     int32_t len = pat_len < 0 ? u_strlen(pat) : pat_len;
-    bool in_quote = false;
-    int depth = 0;
-    for (int32_t i = 0; i < len; i++) {
-        UChar ch = pat[i];
-        if (ch == '\'') {
-            if (i + 1 < len && pat[i + 1] == '\'') { i++; continue; }
-            in_quote = !in_quote;
-            continue;
-        }
-        if (in_quote) continue;
-        if (ch == '}') { if (depth > 0) depth--; continue; }
-        if (ch != '{') continue;
-        depth++;
-        /* Parse argument number after '{' */
-        int32_t j = i + 1;
-        while (j < len && (pat[j] == ' ' || pat[j] == '\t')) j++;
-        if (j >= len || pat[j] < '0' || pat[j] > '9') continue;
-        int32_t idx = 0;
-        while (j < len && pat[j] >= '0' && pat[j] <= '9') {
-            idx = idx * 10 + (pat[j] - '0');
-            if (idx > 64) break;
-            j++;
-        }
-        if (idx > 64) continue;
-        if ((size_t)(idx + 1) > is_fp.size()) is_fp.resize((size_t)idx + 1, false);
-        if (all_ptrs) continue;
-        while (j < len && (pat[j] == ' ' || pat[j] == '\t')) j++;
-        if (j >= len || pat[j] != ',') continue;
-        j++;
-        while (j < len && (pat[j] == ' ' || pat[j] == '\t')) j++;
-        std::string ftype;
-        while (j < len && pat[j] != ',' && pat[j] != '}' && pat[j] != ' ' && pat[j] != '\t') {
-            char c = (pat[j] < 128) ? (char)pat[j] : 0;
-            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-            if (c) ftype.push_back(c);
-            j++;
-        }
-        while (j < len && (pat[j] == ' ' || pat[j] == '\t')) j++;
-        std::string fstyle;
-        if (j < len && pat[j] == ',') {
-            j++;
-            while (j < len && (pat[j] == ' ' || pat[j] == '\t')) j++;
-            while (j < len && pat[j] != ',' && pat[j] != '}' && pat[j] != ' ' && pat[j] != '\t') {
-                char c = (pat[j] < 128) ? (char)pat[j] : 0;
-                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                if (c) fstyle.push_back(c);
-                j++;
-            }
-        }
-        if (ftype == "number") {
-            is_fp[(size_t)idx] = (fstyle != "integer");
-        } else if (ftype == "date" || ftype == "time" || ftype == "choice" ||
-                   ftype == "plural" || ftype == "selectordinal" ||
-                   ftype == "spellout" || ftype == "ordinal" || ftype == "duration") {
-            is_fp[(size_t)idx] = true;
-        }
-    }
+    std::vector<bool> has_type;
+    int32_t pos = 0;
+    scan_msg_segment(pat, len, pos, false, all_ptrs, is_fp, has_type, 0);
 }
 
 void analyze_msg_handle(const UMessageFormat *fmt, bool all_ptrs, std::vector<bool> &is_fp)
