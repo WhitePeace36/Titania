@@ -536,8 +536,9 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     }
     int bps = av.av_get_bytes_per_sample(o.sfmt) * o.channels;
     int out_n = av.swr_get_out_samples(o.swr, f->nb_samples);
-    if (bps <= 0 || o.rate <= 0 || out_n < 0) return E_FAIL;
+    if (bps <= 0 || o.rate <= 0 || out_n < 0 || out_n > INT_MAX - 32) return E_FAIL;
     int max = out_n + 32;
+    if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
     o.audio_tmp.resize((size_t)max * (size_t)bps);
     uint8_t *outp = o.audio_tmp.data();
     int got = av.swr_convert(o.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);

@@ -820,8 +820,9 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
         if (r < 0 || av.swr_init(swr_) < 0) { if (swr_) av.swr_free(&swr_); s_->notify(EC_ERRORABORT, E_FAIL, 0); return 2; }   /* as for the scaler */
     }
     int out_n = av.swr_get_out_samples(swr_, f->nb_samples);
-    if (out_n < 0 || oblock_ <= 0 || orate_ <= 0) return 0;
+    if (out_n < 0 || out_n > INT_MAX - 32 || oblock_ <= 0 || orate_ <= 0) return 0;
     int max = out_n + 32;
+    if ((size_t)max > SIZE_MAX / (size_t)oblock_) return 0;
     audio_tmp_.resize((size_t)max * (size_t)oblock_);
     uint8_t *o = audio_tmp_.data();
     int got = av.swr_convert(swr_, &o, max, (const uint8_t **)f->extended_data, f->nb_samples);

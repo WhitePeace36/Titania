@@ -204,8 +204,9 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
         }
         int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
         int out_n = av.swr_get_out_samples(conv_.swr, f->nb_samples);
-        if (bps <= 0 || conv_.rate <= 0 || out_n < 0) return E_FAIL;
+        if (bps <= 0 || conv_.rate <= 0 || out_n < 0 || out_n > INT_MAX - 32) return E_FAIL;
         int max = out_n + 32;
+        if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
         fifo_head_ = 0;
         fifo_.resize((size_t)max * (size_t)bps);
         uint8_t *outp = fifo_.data();
@@ -436,7 +437,12 @@ public:
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::ScopedLock l(lock_);
         if (!type) {
-            if (!(flags & MFT_SET_TYPE_TEST_ONLY) && out_) { out_->Release(); out_ = nullptr; }
+            if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
+                if (out_) { out_->Release(); out_ = nullptr; }
+                fifo_.clear();
+                fifo_head_ = 0;
+                conv_.reset();
+            }
             return S_OK;
         }
         if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;

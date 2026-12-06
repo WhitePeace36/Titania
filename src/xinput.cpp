@@ -981,8 +981,9 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
         ts.tv_nsec += 100000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         while (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
-            if (pthread_cond_clockwait(&xi.bat_cond, &xi.lock, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
+            int rc = pthread_cond_clockwait(&xi.bat_cond, &xi.lock, CLOCK_MONOTONIC, &ts);
             p = by_id_locked(id);
+            if (rc != 0) break;
         }
     }
     bool ok = false, kick = false;
