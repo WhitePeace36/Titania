@@ -105,8 +105,6 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     for (int i = 0; i < 64; i++) {
         if (user_objects[i].used && user_objects[i].desktop == desktop && !strcasecmp(user_objects[i].name, n)) {
             user_objects[i].refs++;
-            user_objects[i].inherit = inherit != FALSE;
-            user_objects[i].access = access;
             free(n);
             return (HANDLE)(uintptr_t)(0x4E00 + i);
         }
@@ -144,29 +142,23 @@ static WINAPI HANDLE tt_GetThreadDesktop(DWORD t)
     tt::ScopedLock l(user_objects_lock);
     return thread_desktop_locked(ser);
 }
+void tt_user32::desktop_thread_exit(tt_thread *t)
+{
+    if (!t) return;
+    uint64_t ser = t->serial;
+    tt::ScopedLock l(user_objects_lock);
+    thread_desktops.erase(std::remove_if(thread_desktops.begin(), thread_desktops.end(), [&](const auto &e) {
+        return e.first == ser;
+    }), thread_desktops.end());
+}
 static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
 {
     uint64_t ser = tt_ensure_thread()->serial;
-    size_t sz = 0;
-    {
-        tt::ScopedLock l(user_objects_lock);
-        user_object *o = user_obj_locked(h);
-        if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        bool updated = false;
-        for (auto &e : thread_desktops) if (e.first == ser) { e.second = h; updated = true; break; }
-        if (!updated) thread_desktops.push_back({ ser, h });
-        sz = thread_desktops.size();
-    }
-    if (sz > 64) {
-        std::vector<uint64_t> live;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) live.push_back(t->serial);
-        pthread_mutex_unlock(&tt_threads_lock);
-        tt::ScopedLock l(user_objects_lock);
-        thread_desktops.erase(std::remove_if(thread_desktops.begin(), thread_desktops.end(), [&](const auto &e) {
-            return std::find(live.begin(), live.end(), e.first) == live.end();
-        }), thread_desktops.end());
-    }
+    tt::ScopedLock l(user_objects_lock);
+    user_object *o = user_obj_locked(h);
+    if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    for (auto &e : thread_desktops) if (e.first == ser) { e.second = h; return TRUE; }
+    thread_desktops.push_back({ ser, h });
     return TRUE;
 }
 static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; (void)sa; return user_obj_open(name, false, true, FALSE, access); }
@@ -203,13 +195,12 @@ static WINAPI HANDLE tt_OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inheri
 }
 static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access)
 {
+    (void)inherit; (void)access;
     if (flags & ~1u /* DF_ALLOWOTHERACCOUNTHOOK */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     tt::ScopedLock l(user_objects_lock);
     user_object *o = user_obj_locked(input_desktop);
     if (!o || !o->desktop) { input_desktop = (HANDLE)(uintptr_t)0x4E01; o = &user_objects[1]; }
     o->refs++;
-    o->inherit = inherit != FALSE;
-    o->access = access;
     return input_desktop;
 }
 static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
@@ -236,21 +227,21 @@ static WINAPI BOOL tt_CloseWindowStation(HANDLE h)
 }
 static WINAPI BOOL tt_CloseDesktop(HANDLE h)
 {
-    uint64_t my_ser = tt_ensure_thread()->serial;
     tt::ScopedLock l(user_objects_lock);
     user_object *o = user_obj_locked(h);
     if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (o->refs <= 1 && h == thread_desktop_locked(my_ser)) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     if (o->builtin) {
-        if (o->refs > 1) o->refs--;
+        if (o->refs <= 1) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
+        o->refs--;
         return TRUE;
     }
+    /* Check whether h is assigned to ANY live thread (thread_desktops is cleaned deterministically in desktop_thread_exit) */
+    bool in_use = false;
+    for (const auto &e : thread_desktops) if (e.second == h) { in_use = true; break; }
+    if (o->refs <= 1 && in_use) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     if (o->refs > 1) { o->refs--; return TRUE; }
     o->refs = 0; o->used = false;
     if (input_desktop == h) input_desktop = (HANDLE)(uintptr_t)0x4E01;
-    thread_desktops.erase(std::remove_if(thread_desktops.begin(), thread_desktops.end(), [&](const auto &e) {
-        return e.second == h;
-    }), thread_desktops.end());
     return TRUE;
 }
 typedef BOOL (WINAPI *name_enum_w)(WCHAR *, LPARAM);

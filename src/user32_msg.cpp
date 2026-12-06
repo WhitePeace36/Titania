@@ -92,7 +92,7 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (!win && tt_xwin_owner(h, NULL)) {           /* another process's window */
         if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
         /* the result comes back like a reply: the callback runs when this thread next retrieves messages */
-        if (kind == SENT_CALLBACK) return xproc_callback(h, m, w, l, from, cb, data);
+        if (kind == SENT_CALLBACK && cb) return xproc_callback(h, m, w, l, from, cb, data);
         tt_xm_hdr req = {}, rp = {};
         req.op = XM_NOTIFY; req.msg = m; req.from = from ? from : 2; req.wp = (uint64_t)w; req.lp = (uint64_t)(int64_t)l;
         std::vector<uint8_t> out;
@@ -716,10 +716,13 @@ static void drain_internal(struct tt_msgq *q)
 static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
 {
     if (n > 63 || (n && !hs)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
-    struct tt_msgq *q = my_queue();
+    tt_thread *me = tt_ensure_thread();
+    struct tt_msgq *q = queue_of(me);
+    __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     uint32_t saved_mask = mw_mask; bool saved_avail = mw_available;   /* an APC may wait too */
     mw_mask = mask & 0xFFFF & ~QS_INTERNAL_; mw_available = (flags & 4 /* MWMO_INPUTAVAILABLE */) != 0;
     bool all = flags & 1 /* MWMO_WAITALL */, alertable = flags & 2 /* MWMO_ALERTABLE */;
+    if (mw_mask) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     uint64_t deadline = ms == INFINITE ? 0 : now_ms() + ms;
     DWORD r;
     for (;;) {
@@ -740,6 +743,7 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         if (r == WAIT_TIMEOUT && timer_cut) continue;
         break;
     }
+    if (mw_mask) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     mw_mask = saved_mask; mw_available = saved_avail;
     __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     return r;

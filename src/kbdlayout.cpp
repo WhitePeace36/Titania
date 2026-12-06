@@ -544,6 +544,25 @@ HANDLE tt_kbd_load(const WCHAR *klid_str, UINT flags)
     if (flags & 0x1 /* KLF_ACTIVATE */) active_hkl = l->hkl;
     return l->hkl;
 }
+HANDLE tt_kbd_resolve(HANDLE hkl, HANDLE cur, bool set_active)
+{
+    KbdLock g;
+    ensure_locked();
+    if (!nlayouts) return nullptr;
+    HANDLE resolved = nullptr;
+    if ((uintptr_t)hkl == 1 /* HKL_NEXT */ || (uintptr_t)hkl == 0 /* HKL_PREV */) {
+        int idx = 0;
+        HANDLE base = cur ? cur : active_hkl;
+        for (int i = 0; i < nlayouts; i++) if (layouts[i]->hkl == base) { idx = i; break; }
+        resolved = (uintptr_t)hkl == 1 ? layouts[(idx + 1) % nlayouts]->hkl : layouts[(idx + nlayouts - 1) % nlayouts]->hkl;
+    } else if (Layout *l = find(hkl)) {
+        resolved = l->hkl;
+    } else {
+        return nullptr;
+    }
+    if (set_active) active_hkl = resolved;
+    return resolved;
+}
 HANDLE tt_kbd_activate(HANDLE hkl)
 {
     KbdLock g;

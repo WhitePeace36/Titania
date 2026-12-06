@@ -128,13 +128,13 @@ static WINAPI SHORT tt_GetKeyState(int vk) { if (vk < 0 || vk >= 256) return 0; 
 static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED); return TRUE; }
 static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) __atomic_store_n(&key_state[i], s[i], __ATOMIC_RELAXED); return TRUE; }
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
-static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l, c, t); }
-static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(NULL, c, t); }
+static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t); }
+static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(tt_user_thread_hkl(), c, t); }
 static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l);
-static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyExA(c, t, NULL); }
+static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyExA(c, t, tt_user_thread_hkl()); }
 static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
 {
-    UINT r = tt_kbd_map_vk(l, c, t);
+    UINT r = tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t);
     if (t == 2 && (r & 0xFFFF) >= 0x80) {   /* MAPVK_VK_TO_CHAR: the character in the ANSI code page */
         WCHAR w = (WCHAR)r; char a[8]; BOOL lossy = FALSE;
         typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
@@ -206,19 +206,18 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     buf[len] = 0;
     return len;
 }
-static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l, c); }
-static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(NULL, c); }
+static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
+static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(tt_user_thread_hkl(), c); }
 static SHORT vk_scan_a(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     if (((m2w_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
-    return tt_kbd_vk_scan(l, w);
+    return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), w);
 }
-static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, NULL); }
+static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, tt_user_thread_hkl()); }
 static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
 static pthread_mutex_t thread_hkl_lock = PTHREAD_MUTEX_INITIALIZER;
-static HANDLE base_hkl;
 static std::vector<std::pair<uint64_t, HANDLE>> thread_hkls;
 
 static uint64_t find_live_thread_serial_kbd(DWORD tid)
@@ -234,40 +233,39 @@ static uint64_t find_live_thread_serial_kbd(DWORD tid)
 }
 static HANDLE thread_hkl_get(uint64_t ser)
 {
-    HANDLE found = nullptr, base = nullptr;
+    HANDLE found = nullptr;
     {
         tt::ScopedLock g(thread_hkl_lock);
         for (const auto &e : thread_hkls) if (e.first == ser) { found = e.second; break; }
-        base = base_hkl;
     }
-    if (found) return found;
-    return base ? base : tt_kbd_active();
+    return found ? found : tt_kbd_active();
+}
+HANDLE tt_user32::thread_hkl_of(tt_thread *t)
+{
+    return t ? thread_hkl_get(t->serial) : tt_kbd_active();
+}
+HANDLE tt_user_thread_hkl(void)
+{
+    return thread_hkl_get(tt_ensure_thread()->serial);
+}
+void tt_user32::kbd_thread_exit(tt_thread *t)
+{
+    if (!t) return;
+    uint64_t ser = t->serial;
+    tt::ScopedLock g(thread_hkl_lock);
+    thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
+        return e.first == ser;
+    }), thread_hkls.end());
 }
 static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
 {
-    size_t sz = 0;
-    {
-        tt::ScopedLock g(thread_hkl_lock);
-        if (for_process) {
-            base_hkl = hkl;
-            thread_hkls.clear();
-            return;
-        }
-        bool updated = false;
-        for (auto &e : thread_hkls) if (e.first == ser) { e.second = hkl; updated = true; break; }
-        if (!updated) thread_hkls.push_back({ ser, hkl });
-        sz = thread_hkls.size();
+    tt::ScopedLock g(thread_hkl_lock);
+    if (for_process) {
+        thread_hkls.clear();
+        return;
     }
-    if (sz > 64) {
-        std::vector<uint64_t> live;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) live.push_back(t->serial);
-        pthread_mutex_unlock(&tt_threads_lock);
-        tt::ScopedLock g(thread_hkl_lock);
-        thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
-            return std::find(live.begin(), live.end(), e.first) == live.end();
-        }), thread_hkls.end());
-    }
+    for (auto &e : thread_hkls) if (e.first == ser) { e.second = hkl; return; }
+    thread_hkls.push_back({ ser, hkl });
 }
 static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
 {
@@ -288,26 +286,11 @@ static void layout_changed(HANDLE hkl)
 static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
 {
     uint64_t ser = tt_ensure_thread()->serial;
-    HANDLE cur_default = tt_kbd_active();
-    HANDLE prev = nullptr;
-    {
-        tt::ScopedLock g(thread_hkl_lock);
-        if (!base_hkl) base_hkl = cur_default;
-        for (const auto &e : thread_hkls) if (e.first == ser) { prev = e.second; break; }
-        if (!prev) prev = base_hkl;
-    }
-    HANDLE req = l;
-    if ((uintptr_t)l == 1 /* HKL_NEXT */ || (uintptr_t)l == 0 /* HKL_PREV */) {
-        HANDLE list[32];
-        int cnt = tt_kbd_list(32, list);
-        if (cnt <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        int idx = 0;
-        for (int i = 0; i < cnt; i++) if (list[i] == prev) { idx = i; break; }
-        req = (uintptr_t)l == 1 ? list[(idx + 1) % cnt] : list[(idx + cnt - 1) % cnt];
-    }
-    if (!tt_kbd_activate(req)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    HANDLE now = tt_kbd_active();
-    thread_hkl_set(ser, now, (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0);
+    HANDLE prev = thread_hkl_get(ser);
+    bool for_proc = (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0;
+    HANDLE now = tt_kbd_resolve(l, prev, for_proc);
+    if (!now) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    thread_hkl_set(ser, now, for_proc);
     if (now != prev) layout_changed(now);
     return prev;
 }
@@ -315,16 +298,15 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
 {
     if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     uint64_t ser = tt_ensure_thread()->serial;
-    HANDLE cur_default = tt_kbd_active();
     HANDLE prev = thread_hkl_get(ser);
-    if (f & 0x1 /* KLF_ACTIVATE */) {
-        tt::ScopedLock g(thread_hkl_lock);
-        if (!base_hkl) base_hkl = cur_default;
-    }
-    HANDLE h = tt_kbd_load(n, f);
+    bool activate = (f & 0x1 /* KLF_ACTIVATE */) != 0;
+    bool for_proc = (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0;
+    /* Only update global active_hkl inside kbdlayout.cpp when KLF_SETFORPROCESS is also set;
+     * plain KLF_ACTIVATE sets the calling thread's HKL without clobbering other threads. */
+    HANDLE h = tt_kbd_load(n, (activate && for_proc) ? f : (f & ~0x1u));
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (f & 0x1 /* KLF_ACTIVATE */) {
-        thread_hkl_set(ser, h, (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0);
+    if (activate) {
+        thread_hkl_set(ser, h, for_proc);
         if (h != prev) layout_changed(h);
     }
     return h;
@@ -341,12 +323,10 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
 {
     if (!tt_kbd_unload(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    HANDLE fallback = tt_kbd_active();
     tt::ScopedLock g(thread_hkl_lock);
     thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
         return e.second == l;
     }), thread_hkls.end());
-    if (base_hkl == l) base_hkl = fallback;
     return TRUE;
 }
 /* ToUnicode keeps its own dead key state (Windows: the thread's, shared with TranslateMessage; here
@@ -359,7 +339,7 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
     if (!st || !buf || n <= 0) return 0;
     if (scan & 0x8000) return 0;   /* a key release */
     WCHAR c[2], out[3]; bool dead = false;
-    int k = tt_kbd_vk_chars(l, vk, st, c, &dead), m = 0;
+    int k = tt_kbd_vk_chars(l ? l : tt_user_thread_hkl(), vk, st, c, &dead), m = 0;
     if (k <= 0) return 0;
     bool keep = flags & 4;
     if (dead && !tu_dead) {

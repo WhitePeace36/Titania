@@ -141,11 +141,11 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 /* ------------------------------------------------------------------ smaller pieces */
 
 /* the active layout's KLID ("00000407" for German), from the xkb keymap */
-static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } return tt_kbd_name(NULL, buf); }
+static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } return tt_kbd_name(tt_user_thread_hkl(), buf); }
 static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
 {
     if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    WCHAR w[9]; tt_kbd_name(NULL, w);
+    WCHAR w[9]; tt_kbd_name(tt_user_thread_hkl(), w);
     for (int i = 0; i < 9; i++) buf[i] = (char)w[i];
     return TRUE;
 }

@@ -633,6 +633,14 @@ void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
         lx1 = std::min<int64_t>(lx1, (int64_t)dc->origin.x + ce->x2);
         ly1 = std::min<int64_t>(ly1, (int64_t)dc->origin.y + ce->y2);
     }
+    if (dc->s.meta) {
+        if (!pixman_region32_not_empty(&dc->s.meta->r)) return;
+        pixman_box32_t *me = pixman_region32_extents(&dc->s.meta->r);
+        lx0 = std::max<int64_t>(lx0, (int64_t)dc->origin.x + me->x1);
+        ly0 = std::max<int64_t>(ly0, (int64_t)dc->origin.y + me->y1);
+        lx1 = std::min<int64_t>(lx1, (int64_t)dc->origin.x + me->x2);
+        ly1 = std::min<int64_t>(ly1, (int64_t)dc->origin.y + me->y2);
+    }
     if (lx0 >= lx1 || ly0 >= ly1) return;
     x0 = (int)lx0; y0 = (int)ly0; x1 = (int)lx1; y1 = (int)ly1;
     if (!dc->has_dirty) { dc->dirty = { x0, y0, x1, y1 }; dc->has_dirty = true; return; }

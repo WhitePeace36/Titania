@@ -289,12 +289,17 @@ static void free_queue(struct tt_msgq *q)
         tt_sent *n = x->next;
         int z = 0;
         tt_thread *snd = x->sender;   /* (read first: once it says 4, the waiter may free x) */
+        bool is_xproc = !snd && x->xsock != 0;
         if (x->kind != SENT_WAIT) sent_free_unwaited(x);
         /* a waiting one: its sender (or another process's connection thread) frees it once it sees 4; one it
          * abandoned already (2: a timeout) is ours (bug: neither side freed it, with its marshaled data) */
-        else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(x);
-        else if (!snd) tt_futex_wake((uint32_t *)&x->done, 1);   /* (a futex wake on freed memory wakes nobody) */
-        else tt_thread_wake(snd);
+        else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (is_xproc) sent_xunref(x);
+            else free(x);
+        } else if (!snd) {
+            tt_futex_wake((uint32_t *)&x->done, 1);   /* (a futex wake on freed memory wakes nobody) */
+            if (is_xproc) sent_xunref(x);
+        } else tt_thread_wake(snd);
         x = n;
     }
     pthread_mutex_destroy(&q->lock);
@@ -320,6 +325,8 @@ void tt_user_thread_exit(tt_thread *t)
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
     tt_xm_thread_exit();   /* its connections to other processes */
     wehooks_thread_exit(t);   /* its WinEvent hooks */
+    kbd_thread_exit(t);
+    desktop_thread_exit(t);
     reap_retired();
     for (;;) {
         struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
@@ -609,17 +616,18 @@ static void inject_key(const KEYBDINPUT_ &k)
         queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp, false, up ? 0 : key_chars_pack(&ch, 1, false, false));
         return;
     }
+    HANDLE hkl = w ? thread_hkl_of(w->thread) : thread_hkl_of(tt_ensure_thread());
     int evdev = -1;
     uint8_t force_vk = 0;
     if (k.dwFlags & 0x8 /* KEYEVENTF_SCANCODE */) {
         uint8_t sc = (uint8_t)k.wScan; bool e = ext || (k.wScan & 0xFF00) == 0xE000;
-        for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == e && tt_kbd_vk(NULL, (uint32_t)i)) evdev = i; }
+        for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == e && tt_kbd_vk(hkl, (uint32_t)i)) evdev = i; }
     } else {
         WORD vk = k.wVk;
         if (vk == 0x10) vk = 0xA0;                           /* generic modifiers: the left key, or the right one when extended */
         else if (vk == 0x11) vk = ext ? 0xA3 : 0xA2;
         else if (vk == 0x12) vk = ext ? 0xA5 : 0xA4;
-        if (vk && vk < 256) evdev = tt_kbd_evdev(NULL, vk, ext);
+        if (vk && vk < 256) evdev = tt_kbd_evdev(hkl, vk, ext);
         if (evdev >= 0 && tt_kbd_numpad_nav((uint32_t)evdev)) force_vk = (uint8_t)vk;   /* VK_NUMPADn or the navigation key, whatever Num Lock says */
     }
     if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
@@ -631,7 +639,7 @@ static void inject_key(const KEYBDINPUT_ &k)
         if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
         return;
     }
-    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, (uint32_t)evdev);
+    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(hkl, (uint32_t)evdev);
     bool was = (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) != 0;
     key_input(w, (uint32_t)evdev, !up, 0, !up && was, force_vk);
 }

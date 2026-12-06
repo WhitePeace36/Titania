@@ -750,12 +750,12 @@ void tt_user32::post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
 }
 /* the characters a key-down makes (TranslateMessage posts them): WM_CHAR, or WM_SYSCHAR for Alt+key;
  * a dead key makes WM_DEADCHAR and combines with the next character (or both are sent) */
-static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
+static uint64_t key_chars(HANDLE hkl, uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
 {
     WCHAR c[2]; bool dead = false;
     uint8_t ksnap[256];
     for (int i = 0; i < 256; i++) ksnap[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
-    int n = tt_kbd_key_chars(NULL, evdev, vk, ksnap, c, &dead);
+    int n = tt_kbd_key_chars(hkl, evdev, vk, ksnap, c, &dead);
     if (n < 0) {   /* no keymap at all: the compositor's character */
         n = 0;
         if (utf32 && utf32 != 0x7F && !((ksnap[0x11] & 0x80) && utf32 >= 0x20)) {
@@ -901,16 +901,17 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
 {
     uint8_t scan; bool ext;
     if (!tt_kbd_scan(evdev, &scan, &ext)) return;
-    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, evdev);
-    if (uint8_t nav = tt_kbd_numpad_nav(evdev)) if (!force_vk && !(__atomic_load_n(&key_state[0x90], __ATOMIC_RELAXED) & 1)) vk = nav;   /* the keypad without Num Lock */
     /* keyboard messages go to the focus window (a dialog's control, a combo box's field), the
      * active window when nothing has the focus */
     if (tt_window *f = tt_window_get(focus_hwnd)) w = f;
+    HANDLE hkl = w ? thread_hkl_of(w->thread) : NULL;
+    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(hkl, evdev);
+    if (uint8_t nav = tt_kbd_numpad_nav(evdev)) if (!force_vk && !(__atomic_load_n(&key_state[0x90], __ATOMIC_RELAXED) & 1)) vk = nav;   /* the keypad without Num Lock */
     /* AltGr (right Alt on a layout with KLLF_ALTGR) is Ctrl+Alt on Windows: the layout injects a
      * left Ctrl before it goes down and before it comes up, so Ctrl and Alt are both down while it
      * is held. That Ctrl is a key event of its own: DirectInput reports DIK_LCONTROL and raw input
      * a WM_INPUT for it, before the right Alt (bug: only the window messages had it) */
-    if (vk == 0xA5 && (down ? tt_kbd_altgr(NULL) : altgr_ctrl)) {
+    if (vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : altgr_ctrl)) {
         bool cwas = (__atomic_load_n(&key_state[0xA2], __ATOMIC_RELAXED) & 0x80) != 0;
         if (!repeat) tt_dinput_keyboard(0x1D, down);
         set_key_state(0xA2, down);
@@ -926,7 +927,7 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
     bool sys = key_is_sys(vk, down);   /* also for an eaten hot key: Alt was not pressed alone */
     if (down && hotkey_pressed(vk, repeat)) return;
     if (!w) return;
-    post_key_msg(w, vk, scan, ext, down, was, sys, down ? key_chars(evdev, vk, utf32, sys) : 0);
+    post_key_msg(w, vk, scan, ext, down, was, sys, down ? key_chars(hkl, evdev, vk, utf32, sys) : 0);
 }
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
 {

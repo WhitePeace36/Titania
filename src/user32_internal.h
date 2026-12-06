@@ -150,6 +150,7 @@ typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result
                          uint64_t queued_ms;   /* when it was queued (a thread whose oldest one waits 5 s is hung) */
                          uint64_t arg[2];
                          int xsock;            /* another process's SEND/CALL: its connection, + 1 (the receiving thread answers on it) */
+                         uint32_t xrefs;       /* cross-process XM_SEND/XM_CALL refcount (2: connection thread + receiver frame) */
                          uint8_t xkind; uint32_t xcap;
                          volatile uint8_t started;   /* the receiving thread runs it: a window it destroys meanwhile does not end the wait */
                          void *xbuf;           /* LB_GETTEXT / CB_GETLBTEXT of another process: the text the receiver made (malloc) */
@@ -418,6 +419,9 @@ std::vector<tt_window *> visible_children(tt_window *w);
 int w2a_cut(const WCHAR *s, int n, char *out, int cap);
 int wcscmp_ci(const WCHAR *a, const WCHAR *b);
 void wehooks_thread_exit(tt_thread *t);
+void kbd_thread_exit(tt_thread *t);
+void desktop_thread_exit(tt_thread *t);
+HANDLE thread_hkl_of(tt_thread *t);
 void wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me);
 void wev_run(tt_sent *s);
 void window_event(DWORD ev, tt_window *w);
@@ -482,6 +486,14 @@ struct queue_ref {
     queue_ref(const queue_ref &) = delete;
     queue_ref &operator=(const queue_ref &) = delete;
 };
+static inline void sent_xunref(tt_sent *s)
+{
+    if (__atomic_sub_fetch(&s->xrefs, 1, __ATOMIC_ACQ_REL) == 0) {
+        free(s->xbuf);
+        free(s->xpend);
+        free(s);
+    }
+}
 static inline struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 static inline int hwnd_index(HWND h) { return tt_xwin_index(h); }
 /* tt_window_get: inline in the user32 group (PeekMessage, hit-testing and paint call it per window); user32.cpp
@@ -622,7 +634,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         void *t = calloc(rn + 1, to_uni ? 2 : 1);
         if (!t) return 0;
         LRESULT r = call(m, (WPARAM)rn, (LPARAM)t);
-        if (n && lp) {
+        if (n && lp && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {
             int k = 0;
             if (r > 0) {
                 if (r > (LRESULT)rn) r = (LRESULT)rn;
@@ -637,7 +649,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     }
     case 0x000E: case 0x0149: case 0x018A: {   /* the lengths: an ANSI sender gets the length in bytes */
         LRESULT r = call(m, wp, lp);
-        if (!to_uni || r <= 0 || (m != 0x000E && !lb_strings(w, m))) return r;
+        if (!to_uni || r <= 0 || (m != 0x000E && !lb_strings(w, m)) || (tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) return r;
         UINT gm = m == 0x000E ? 0x000D : m == 0x0149 ? 0x0148 : 0x0189;
         WCHAR *t = (WCHAR *)calloc((size_t)r + 2, 2);
         if (!t) return r;
@@ -653,7 +665,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         void *t = calloc((size_t)len * 2 + 2, 1);
         if (!t) return -1;
         LRESULT r = call(m, wp, (LPARAM)t);
-        if (r >= 0) {
+        if (r >= 0 && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {
             if (to_uni) { char *a = tt_w2acp((const WCHAR *)t, (int)(r < len ? r : len)); if (a) { r = (LRESULT)strlen(a); memcpy((void *)lp, a, (size_t)r + 1); free(a); } }
             else { WCHAR *u = tt_acp2w((const char *)t, (int)(r < len ? r : len)); if (u) { r = (LRESULT)tt_wcslen(u); memcpy((void *)lp, u, ((size_t)r + 1) * 2); free(u); } }
         }
@@ -669,7 +681,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         if (!t) return 0;
         *(WORD *)t = (WORD)cap;
         LRESULT r = call(m, wp, (LPARAM)t);
-        if (r > 0) {
+        if (r > 0 && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {
             int k = to_uni ? w2a_cut((const WCHAR *)t, (int)(r < (LRESULT)cap ? r : (LRESULT)cap), (char *)lp, n)
                            : a2w_cut((const char *)t, (int)(r < (LRESULT)cap ? r : (LRESULT)cap), (WCHAR *)lp, n);
             if (k < n) { if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0; }

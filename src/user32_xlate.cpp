@@ -279,14 +279,16 @@ static void sent_finish(tt_sent *s)
 {
     int z = 0;
     if (!s->sender && s->xsock) {
-        if (!__atomic_compare_exchange_n(&s->done, &z, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s->xbuf); free(s); return; }   /* abandoned */
+        if (!__atomic_compare_exchange_n(&s->done, &z, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;   /* abandoned; receiver's sent_xunref() drops its ref when WndProc finishes */
         xm_answer(s);
         __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
         tt_futex_wake((uint32_t *)&s->done, 1);
         return;
     }
+    tt_thread *snd = s->sender;   /* snapshot before CAS: waking sender frees s as soon as done == 1 */
     if (__atomic_compare_exchange_n(&s->done, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        if (s->sender) tt_thread_wake(s->sender);
+        if (snd) tt_thread_wake(snd);
         else tt_futex_wake((uint32_t *)&s->done, 1);   /* another process's: its connection thread waits on done */
     } else free(s);   /* abandoned */
 }
@@ -405,12 +407,13 @@ BOOL tt_user_reply_message(LRESULT r)
     tt_sent *s = f->s;
     f->s = nullptr;
     f->replied = true;
-    f->flags |= ISMEX_REPLIED_;
     if (!s) return TRUE;
     if (s->kind == SENT_NOTIFY) {
+        /* On Windows, ReplyMessage during SendNotifyMessage returns TRUE without setting ISMEX_REPLIED */
         free(s);
         return TRUE;
     }
+    f->flags |= ISMEX_REPLIED_;
     s->result = r;
     if (s->kind == SENT_CALLBACK) {
         if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
@@ -436,12 +439,13 @@ void tt_user32::process_sent(struct tt_msgq *q)
         }
         pthread_mutex_unlock(&q->lock);
         if (!s) return;
-        if (s->kind == SENT_REPLY) { s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
+        if (s->kind == SENT_REPLY) { if (s->cb) s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
         if (s->kind == SENT_WINEVENT) { wev_run(s); sent_free_unwaited(s); continue; }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */
         /* a sender that gave up (timeout): Windows still runs the message. Not one of this process
          * whose parameters point at memory: the sender's buffers may be gone (another process's are
          * copies in s) */
         if (s->kind == SENT_WAIT && s->sender && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2 && pointer_message(s->msg, s->w, s->l)) { free(s); continue; }
+        bool is_xproc = !s->sender && s->xsock != 0;
         tt_window *sw = tt_window_get(s->hwnd);
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         if (s->run) {
@@ -456,7 +460,12 @@ void tt_user32::process_sent(struct tt_msgq *q)
             LRESULT res = s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
                                   : call_wndproc(sw, s->msg, s->w, s->l);
             active_sent_frame = frame.prev;
-            if (frame.replied) continue;   /* ReplyMessage already finished/queued/freed `s` */
+            if (frame.replied) {
+                /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
+                 * we kept s alive across call_wndproc via xrefs so marshaled lParam stays valid until return. */
+                if (is_xproc) sent_xunref(s);
+                continue;
+            }
             s->result = res;
         }
         if (s->kind == SENT_NOTIFY) { free(s); continue; }
@@ -466,6 +475,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
             continue;
         }
         sent_finish(s);
+        if (is_xproc) sent_xunref(s);
     }
 }
 

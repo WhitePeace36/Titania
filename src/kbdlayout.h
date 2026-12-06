@@ -23,4 +23,5 @@ int    tt_kbd_list(int n, HANDLE *out);
 bool   tt_kbd_name(HANDLE hkl, WCHAR out[9]);
 HANDLE tt_kbd_load(const WCHAR *klid, UINT flags);
 HANDLE tt_kbd_activate(HANDLE hkl);
+HANDLE tt_kbd_resolve(HANDLE hkl, HANDLE cur, bool set_active);
 bool   tt_kbd_unload(HANDLE hkl);

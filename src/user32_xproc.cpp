@@ -426,11 +426,12 @@ void tt_user32::xm_answer(tt_sent *s)
 static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
 {
     s->kind = SENT_WAIT; s->sender = NULL; s->xsock = sock + 1;
+    __atomic_store_n(&s->xrefs, 2u, __ATOMIC_RELEASE);   /* 1 for xm_run_wait/tt_user_xm_serve, 1 for process_sent/free_queue */
     if (!queue_sent(w->thread, s)) { free(s); return false; }
     for (;;) {
         int d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
         if (d == 1) return true;
-        if (d == 4) { free(s); return false; }   /* dropped with the thread's queue */
+        if (d == 4) { sent_xunref(s); return false; }   /* dropped with the thread's queue */
         struct timespec ts = { 0, 20000000 };
         tt_futex_wait((uint32_t *)&s->done, (uint32_t)d, &ts);
         if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) == 1) return true;
@@ -439,7 +440,7 @@ static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
         /* a window its own handler destroys still answers (M5) */
         bool gone = (w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished
                     || (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)));
-        if (gone && sent_abandon(s)) return false;
+        if (gone && sent_abandon(s)) { sent_xunref(s); return false; }
     }
 }
 /* XM_CALL operations, on the window's thread */
@@ -555,8 +556,9 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             tt_xm_hdr rh; memcpy(&rh, b.s->xpend, sizeof rh);
             if (!tt_xm_write(sock, &rh, (const uint8_t *)b.s->xpend + sizeof rh, b.s->xpend_n - sizeof rh)) shutdown(sock, SHUT_RDWR);
             free(b.s->xpend);
+            b.s->xpend = NULL;
         }
-        free(b.s);
+        sent_xunref(b.s);
         r->op = 0;   /* answered by the window's thread (xm_answer) */
         return;
     }
@@ -614,8 +616,8 @@ static void *xwatch_thread(void *)
             pthread_mutex_unlock(&xwatch_lock);
             if (x.reply) {
                 tt_xm_hdr h; std::vector<uint8_t> in;
-                if (tt_xm_read(x.fd, &h, &in) && !h.status && h.op == XM_SEND) { x.reply->result = (LRESULT)(int64_t)h.result; queue_sent(x.reply->sender, x.reply); }
-                else free(x.reply);   /* the receiver went: no callback (as on Windows) */
+                if (x.reply->cb && tt_xm_read(x.fd, &h, &in) && !h.status && h.op == XM_SEND) { x.reply->result = (LRESULT)(int64_t)h.result; queue_sent(x.reply->sender, x.reply); }
+                else free(x.reply);   /* the receiver went (or NULL callback): no callback (as on Windows) */
             } else parents = true;
             close(x.fd);
         }
