@@ -116,6 +116,7 @@ src/mfav.cpp            ^(mf|ffmpeg libraries|xaudio2|mci|dshow)
 src/mf_d3d.h            ^mf
 src/mfdxgi.cpp          ^mf(engine|plat|session)
 src/mfformat.cpp        ^mf
+src/mfplay.cpp          ^(mfengine|export_parity)\b
 src/rtworkq.*           ^(rtworkq|mf|evr|dshow|dxva|export_parity)
 src/ffmpeg_libs.h       ^(mf|ffmpeg libraries|xaudio2|mci)
 packaging/ffmpeg.sh     ^(ffmpeg libraries|mfplat source reader|xaudio2 xWMA|mfsession playback|install|steam tool)

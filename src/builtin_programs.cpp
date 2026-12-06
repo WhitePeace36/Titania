@@ -84,7 +84,7 @@ const char *const image_dlls[] = {
     "slc", "sppc", "amsi", "wldp", "apphelp",
     "msvcrt", "user32", "gdi32", "win32u", "imm32", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
-    "mfmediaengine", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "oleacc", "setupapi",
+    "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "oleacc", "setupapi",
     "advpack", "sfc", "newdev", "dbghelp", "imagehlp", "msi", "cabinet", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "msdmo", "hid", "winusb",
     "xinput1_4", "xinput9_1_0", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "winhttp", "wininet", "urlmon", "websocket",

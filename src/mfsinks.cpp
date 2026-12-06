@@ -1243,7 +1243,70 @@ TT_GUID(MFAudioFormat_Dolby_DDPlus_s, 0xa7fb87af, 0x2d02, 0x42fb, 0xa4, 0xd4, 0x
 TT_GUID(MFAudioFormat_ADTS_s, 0x00001600, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 TT_GUID(MFVideoFormat_H263_s, 0x33363248, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
-enum ArchiveKind { ARCHIVE_MPEG4, ARCHIVE_FMPEG4, ARCHIVE_3GP, ARCHIVE_MP3, ARCHIVE_AC3, ARCHIVE_ADTS };
+enum ArchiveKind { ARCHIVE_MPEG4, ARCHIVE_FMPEG4, ARCHIVE_3GP, ARCHIVE_MP3, ARCHIVE_AC3, ARCHIVE_ADTS, ARCHIVE_WAVE };
+
+UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
+{
+    UINT v = 0;
+    return a && a->GetUINT32(k, &v) >= 0 ? v : def;
+}
+
+bool archive_wave_params(IMFMediaType_ *t, WORD *out_tag, WORD *out_ch, DWORD *out_rate,
+                         DWORD *out_avg_bps, WORD *out_block_align, WORD *out_bits)
+{
+    if (!t) return false;
+    GUID major = {}, sub = {};
+    if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
+    if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
+    WORD tag = 0;
+    if (guid_eq(sub, MFAudioFormat_PCM)) tag = 1;           /* WAVE_FORMAT_PCM */
+    else if (guid_eq(sub, MFAudioFormat_Float)) tag = 3;    /* WAVE_FORMAT_IEEE_FLOAT */
+    else return false;
+    UINT ch = 0, rate = 0, bits = 0;
+    if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch || ch > 64) return false;
+    if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate || rate > (UINT)INT_MAX) return false;
+    if (t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0) return false;
+    if (tag == 1) {
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
+    } else {
+        if (bits != 32 && bits != 64) return false;
+    }
+    UINT min_ba = ch * (bits / 8);
+    UINT ba = archive_u32(t, MF_MT_AUDIO_BLOCK_ALIGNMENT, 0);
+    if (!ba) ba = min_ba;
+    if (ba < min_ba || ba > 0xFFFFu) return false;
+    UINT avg = archive_u32(t, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 0);
+    if (!avg) {
+        uint64_t calc = (uint64_t)rate * (uint64_t)ba;
+        if (calc > UINT32_MAX) return false;
+        avg = (UINT)calc;
+    }
+    if (out_tag) *out_tag = tag;
+    if (out_ch) *out_ch = (WORD)ch;
+    if (out_rate) *out_rate = (DWORD)rate;
+    if (out_avg_bps) *out_avg_bps = (DWORD)avg;
+    if (out_block_align) *out_block_align = (WORD)ba;
+    if (out_bits) *out_bits = (WORD)bits;
+    return true;
+}
+
+void archive_put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+void archive_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+HRESULT archive_bs_write_all(IMFByteStream_ *bs, const BYTE *buf, ULONG len)
+{
+    ULONG off = 0;
+    while (off < len) {
+        ULONG done = 0;
+        HRESULT hr = bs->Write(buf + off, len - off, &done);
+        if (hr < 0) return hr;
+        if (!done) return E_FAIL;
+        off += done;
+    }
+    return S_OK;
+}
 
 bool archive_is_elementary(ArchiveKind kind)
 {
@@ -1282,6 +1345,8 @@ bool archive_audio_subtype_ok(ArchiveKind kind, const GUID &sub)
         return guid_eq(sub, MFAudioFormat_Dolby_AC3_s) || guid_eq(sub, MFAudioFormat_Dolby_DDPlus_s);
     case ARCHIVE_ADTS:
         return guid_eq(sub, MFAudioFormat_AAC) || guid_eq(sub, MFAudioFormat_ADTS_s);
+    case ARCHIVE_WAVE:
+        return guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float);
     }
     return false;
 }
@@ -1289,6 +1354,10 @@ bool archive_audio_subtype_ok(ArchiveKind kind, const GUID &sub)
 bool archive_type_supported(ArchiveKind kind, const GUID &stream_major, IMFMediaType_ *t)
 {
     if (!t) return false;
+    if (kind == ARCHIVE_WAVE) {
+        return guid_eq(stream_major, MFMediaType_Audio) &&
+               archive_wave_params(t, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
     GUID major = {}, sub = {};
     if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, stream_major)) return false;
     if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
@@ -1309,14 +1378,9 @@ const char *archive_muxer_name(ArchiveKind kind)
     case ARCHIVE_MP3:    return "mp3";
     case ARCHIVE_AC3:    return "ac3";
     case ARCHIVE_ADTS:   return "adts";
+    case ARCHIVE_WAVE:   return "wav";
     }
     return nullptr;
-}
-
-UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
-{
-    UINT v = 0;
-    return a && a->GetUINT32(k, &v) >= 0 ? v : def;
 }
 
 AVCodecID archive_codec_of(const GUID &major, const GUID &sub, UINT bits)
@@ -1485,6 +1549,15 @@ public:
     bool io_busy_ = false;
     pthread_t io_tid_{};
     bool close_pending_ = false;
+    /* Pure RIFF/WAVE writer state (no external codec / FFmpeg dependency) */
+    bool wav_header_written_ = false;
+    bool wav_finalized_ = false;
+    QWORD wav_base_pos_ = 0;
+    uint64_t wav_data_bytes_ = 0;
+    DWORD wav_header_size_ = 0;
+    DWORD wav_fact_off_ = 0;
+    DWORD wav_data_size_off_ = 0;
+    WORD wav_block_align_ = 0;
 #ifdef TT_HAVE_FFMPEG
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
@@ -1544,10 +1617,113 @@ public:
         for (auto *s : streams_) { s->av_st_ = nullptr; s->last_dts_ = AV_NOPTS_VALUE; }
         header_written_ = false;
         trailer_written_ = false;
+        wav_header_written_ = false;
+        wav_finalized_ = false;
+        wav_data_bytes_ = 0;
     }
 #else
-    void detach_muxer_locked() {}
+    void detach_muxer_locked()
+    {
+        wav_header_written_ = false;
+        wav_finalized_ = false;
+        wav_data_bytes_ = 0;
+    }
 #endif
+
+    /* Pure RIFF/WAVE header writer (called with io_busy_ == true and lock_ NOT held; bs is pinned). */
+    HRESULT wav_ensure_header_unlocked(IMFByteStream_ *bs, const std::vector<IMFMediaType_ *> &types)
+    {
+        if (wav_header_written_) return S_OK;
+        if (!bs) return MF_E_SHUTDOWN;
+        IMFMediaType_ *mt = types.empty() ? nullptr : types[0];
+        WORD tag = 0, ch = 0, ba = 0, bits = 0;
+        DWORD rate = 0, avg_bps = 0;
+        if (!archive_wave_params(mt, &tag, &ch, &rate, &avg_bps, &ba, &bits))
+            return MF_E_INVALIDMEDIATYPE;
+
+        QWORD pos = 0;
+        if (bs->GetCurrentPosition(&pos) < 0) pos = 0;
+        wav_base_pos_ = pos;
+
+        uint8_t hdr[64] = {};
+        DWORD off = 0;
+        memcpy(hdr + off, "RIFF", 4); off += 4;
+        off += 4;   /* RIFF chunk size, filled below and patched on Finalize */
+        memcpy(hdr + off, "WAVE", 4); off += 4;
+        memcpy(hdr + off, "fmt ", 4); off += 4;
+        DWORD fmt_size = (tag == 3) ? 18u : 16u;
+        archive_put_le32(hdr + off, fmt_size); off += 4;
+        archive_put_le16(hdr + off, tag); off += 2;
+        archive_put_le16(hdr + off, ch); off += 2;
+        archive_put_le32(hdr + off, rate); off += 4;
+        archive_put_le32(hdr + off, avg_bps); off += 4;
+        archive_put_le16(hdr + off, ba); off += 2;
+        archive_put_le16(hdr + off, bits); off += 2;
+        if (tag == 3) {
+            archive_put_le16(hdr + off, 0); off += 2;   /* cbSize = 0 */
+            memcpy(hdr + off, "fact", 4); off += 4;
+            archive_put_le32(hdr + off, 4u); off += 4;
+            wav_fact_off_ = off;
+            archive_put_le32(hdr + off, 0u); off += 4;  /* dwSampleLength, patched on Finalize */
+        } else {
+            wav_fact_off_ = 0;
+        }
+        memcpy(hdr + off, "data", 4); off += 4;
+        wav_data_size_off_ = off;
+        archive_put_le32(hdr + off, 0u); off += 4;      /* data chunk size, patched on Finalize */
+        wav_header_size_ = off;
+        wav_block_align_ = ba;
+        archive_put_le32(hdr + 4, wav_header_size_ - 8u);
+
+        HRESULT hr = archive_bs_write_all(bs, hdr, wav_header_size_);
+        if (hr < 0) return hr;
+        wav_header_written_ = true;
+        wav_data_bytes_ = 0;
+        return S_OK;
+    }
+
+    HRESULT wav_finalize_unlocked(IMFByteStream_ *bs, const std::vector<IMFMediaType_ *> &types)
+    {
+        if (!bs) return S_OK;
+        HRESULT hr = wav_ensure_header_unlocked(bs, types);
+        if (hr < 0) return hr;
+        if (wav_finalized_) return S_OK;
+        uint32_t pad = (uint32_t)(wav_data_bytes_ & 1u);
+        if (pad) {
+            BYTE zero = 0;
+            hr = archive_bs_write_all(bs, &zero, 1);
+            if (hr < 0) return hr;
+        }
+        if (wav_data_bytes_ > UINT32_MAX ||
+            (uint64_t)(wav_header_size_ - 8u) + wav_data_bytes_ + pad > UINT32_MAX)
+            return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
+
+        uint32_t data_sz = (uint32_t)wav_data_bytes_;
+        uint32_t riff_sz = (wav_header_size_ - 8u) + data_sz + pad;
+        DWORD caps = 0;
+        bool seekable = (bs->GetCapabilities(&caps) < 0) || !caps || (caps & 4u /* MFBYTESTREAM_IS_SEEKABLE */);
+        if (seekable) {
+            uint8_t le[4];
+            archive_put_le32(le, riff_sz);
+            if (bs->SetCurrentPosition(wav_base_pos_ + 4) >= 0)
+                hr = archive_bs_write_all(bs, le, 4);
+            if (hr >= 0 && wav_fact_off_) {
+                uint32_t samples = wav_block_align_ ? (uint32_t)(wav_data_bytes_ / wav_block_align_) : 0u;
+                archive_put_le32(le, samples);
+                if (bs->SetCurrentPosition(wav_base_pos_ + wav_fact_off_) >= 0)
+                    hr = archive_bs_write_all(bs, le, 4);
+            }
+            if (hr >= 0) {
+                archive_put_le32(le, data_sz);
+                if (bs->SetCurrentPosition(wav_base_pos_ + wav_data_size_off_) >= 0)
+                    hr = archive_bs_write_all(bs, le, 4);
+            }
+            if (hr >= 0)
+                bs->SetCurrentPosition(wav_base_pos_ + wav_header_size_ + wav_data_bytes_ + pad);
+        }
+        wav_finalized_ = true;
+        return hr;
+    }
 
     std::vector<IMFMediaEventQueue_ *> snapshot_queues_locked()
     {
@@ -1746,50 +1922,65 @@ public:
         const BYTE *p = data.bytes.empty() ? nullptr : data.bytes.data();
         DWORD len = (DWORD)data.bytes.size();
 
-#ifdef TT_HAVE_FFMPEG
-        HRESULT mhr = ensure_muxer_unlocked(bs, snap_types);
-        if (mhr >= 0 && fmt_ && s->av_st_) {
-            AVPacket *pkt = av.av_packet_alloc();
-            if (!pkt || av.av_new_packet(pkt, (int)len) < 0) {
-                if (pkt) av.av_packet_free(&pkt);
-                hr = E_OUTOFMEMORY;
-            } else {
-                if (len && p) memcpy(pkt->data, p, len);
-                if (!s->video_ || data.clean) pkt->flags |= AV_PKT_FLAG_KEY;
-                AVRational tb = s->av_st_->time_base;
-                int64_t pts = av.av_rescale_q(data.time, ARCHIVE_TB_100NS, tb);
-                if (pts == AV_NOPTS_VALUE) pts = 0;
-                int64_t dts = data.has_dts ? av.av_rescale_q((LONGLONG)data.dts, ARCHIVE_TB_100NS, tb) : pts;
-                if (dts == AV_NOPTS_VALUE) dts = pts;
-                if (s->last_dts_ != AV_NOPTS_VALUE && dts <= s->last_dts_)
-                    dts = (s->last_dts_ < INT64_MAX) ? (s->last_dts_ + 1) : INT64_MAX;
-                if (pts < dts) pts = dts;
-                s->last_dts_ = dts;
-                pkt->pts = pts;
-                pkt->dts = dts;
-                int64_t dur = data.duration > 0 ? av.av_rescale_q(data.duration, ARCHIVE_TB_100NS, tb) : 0;
-                pkt->duration = (dur == AV_NOPTS_VALUE || dur < 0) ? 0 : dur;
-                pkt->stream_index = s->av_st_->index;
-                if (av.av_interleaved_write_frame(fmt_, pkt) < 0) hr = E_FAIL;
-                av.av_packet_free(&pkt);
+        if (kind_ == ARCHIVE_WAVE) {
+            hr = wav_ensure_header_unlocked(bs, snap_types);
+            if (hr >= 0) {
+                uint64_t new_data = wav_data_bytes_ + len;
+                uint64_t pad = new_data & 1u;
+                if (new_data > UINT32_MAX ||
+                    (uint64_t)(wav_header_size_ - 8u) + new_data + pad > UINT32_MAX) {
+                    hr = (HRESULT)0x80070216;
+                } else if (len) {
+                    hr = archive_bs_write_all(bs, p, len);
+                    if (hr >= 0) wav_data_bytes_ = new_data;
+                }
             }
-        } else if (mhr == MF_E_TOPO_CODEC_NOT_FOUND && archive_is_elementary(kind_)) {
-            ULONG written = 0;
-            hr = len ? bs->Write(p, len, &written) : S_OK;
-            if (hr >= 0 && written != len) hr = E_FAIL;
         } else {
-            hr = mhr < 0 ? mhr : MF_E_TOPO_CODEC_NOT_FOUND;
-        }
+#ifdef TT_HAVE_FFMPEG
+            HRESULT mhr = ensure_muxer_unlocked(bs, snap_types);
+            if (mhr >= 0 && fmt_ && s->av_st_) {
+                AVPacket *pkt = av.av_packet_alloc();
+                if (!pkt || av.av_new_packet(pkt, (int)len) < 0) {
+                    if (pkt) av.av_packet_free(&pkt);
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    if (len && p) memcpy(pkt->data, p, len);
+                    if (!s->video_ || data.clean) pkt->flags |= AV_PKT_FLAG_KEY;
+                    AVRational tb = s->av_st_->time_base;
+                    int64_t pts = av.av_rescale_q(data.time, ARCHIVE_TB_100NS, tb);
+                    if (pts == AV_NOPTS_VALUE) pts = 0;
+                    int64_t dts = data.has_dts ? av.av_rescale_q((LONGLONG)data.dts, ARCHIVE_TB_100NS, tb) : pts;
+                    if (dts == AV_NOPTS_VALUE) dts = pts;
+                    if (s->last_dts_ != AV_NOPTS_VALUE && dts <= s->last_dts_)
+                        dts = (s->last_dts_ < INT64_MAX) ? (s->last_dts_ + 1) : INT64_MAX;
+                    if (pts < dts) pts = dts;
+                    s->last_dts_ = dts;
+                    pkt->pts = pts;
+                    pkt->dts = dts;
+                    int64_t dur = data.duration > 0 ? av.av_rescale_q(data.duration, ARCHIVE_TB_100NS, tb) : 0;
+                    pkt->duration = (dur == AV_NOPTS_VALUE || dur < 0) ? 0 : dur;
+                    pkt->stream_index = s->av_st_->index;
+                    if (av.av_interleaved_write_frame(fmt_, pkt) < 0) hr = E_FAIL;
+                    av.av_packet_free(&pkt);
+                }
+            } else if (mhr == MF_E_TOPO_CODEC_NOT_FOUND && archive_is_elementary(kind_)) {
+                ULONG written = 0;
+                hr = len ? bs->Write(p, len, &written) : S_OK;
+                if (hr >= 0 && written != len) hr = E_FAIL;
+            } else {
+                hr = mhr < 0 ? mhr : MF_E_TOPO_CODEC_NOT_FOUND;
+            }
 #else
-        (void)s;
-        if (archive_is_elementary(kind_)) {
-            ULONG written = 0;
-            hr = len ? bs->Write(p, len, &written) : S_OK;
-            if (hr >= 0 && written != len) hr = E_FAIL;
-        } else {
-            hr = MF_E_TOPO_CODEC_NOT_FOUND;
-        }
+            (void)s;
+            if (archive_is_elementary(kind_)) {
+                ULONG written = 0;
+                hr = len ? bs->Write(p, len, &written) : S_OK;
+                if (hr >= 0 && written != len) hr = E_FAIL;
+            } else {
+                hr = MF_E_TOPO_CODEC_NOT_FOUND;
+            }
 #endif
+        }
 
         if (hr >= 0) {
             tt::ScopedLock l(lock_);
@@ -1956,6 +2147,7 @@ public:
     {
         if (!cb) return E_POINTER;
         IMFByteStream_ *bs = nullptr;
+        std::vector<IMFMediaType_ *> snap_types;
         {
             tt::ScopedLock l(lock_);
             while (io_busy_) {
@@ -1969,17 +2161,30 @@ public:
             io_tid_ = pthread_self();
             bs = bs_;
             if (bs) bs->AddRef();
+            if (kind_ == ARCHIVE_WAVE) {
+                snap_types.reserve(streams_.size());
+                for (auto *st : streams_) {
+                    IMFMediaType_ *mt = st->current_;
+                    if (mt) mt->AddRef();
+                    snap_types.push_back(mt);
+                }
+            }
             AddRef();
         }
 
         HRESULT fin_hr = S_OK;
+        if (kind_ == ARCHIVE_WAVE) {
+            fin_hr = wav_finalize_unlocked(bs, snap_types);
+        } else {
 #ifdef TT_HAVE_FFMPEG
-        if (fmt_ && header_written_ && !trailer_written_) {
-            if (av.av_write_trailer(fmt_) < 0) fin_hr = E_FAIL;
-            trailer_written_ = true;
-        }
+            if (fmt_ && header_written_ && !trailer_written_) {
+                if (av.av_write_trailer(fmt_) < 0) fin_hr = E_FAIL;
+                trailer_written_ = true;
+            }
 #endif
+        }
         if (bs) bs->Flush();
+        for (auto *mt : snap_types) if (mt) mt->Release();
         release_io_and_cleanup(bs);
 
         IMFAsyncResult_ *res = nullptr;
@@ -2046,6 +2251,7 @@ HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **
         if (kind == ARCHIVE_MP3) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_MP3);
         else if (kind == ARCHIVE_AC3) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Dolby_AC3_s);
         else if (kind == ARCHIVE_ADTS) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        else if (kind == ARCHIVE_WAVE) (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
         else if (stream_->video_) (*type)->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         else (*type)->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
     }
@@ -2367,9 +2573,14 @@ static WINAPI HRESULT tt_MFCreateADTSMediaSink(IMFByteStream_ *bs, IMFMediaType_
 {
     return create_audio_archive_sink(ARCHIVE_ADTS, bs, audio, true, out);
 }
+static WINAPI HRESULT tt_MFCreateWAVEMediaSink(IMFByteStream_ *bs, IMFMediaType_ *audio, IMFMediaSink_ **out)
+{
+    return create_audio_archive_sink(ARCHIVE_WAVE, bs, audio, true, out);
+}
 
 TT_EXPORTS("mf", mf_sinks,
     TT_X(MFCreateSampleGrabberSinkActivate), TT_X(MFCreateAudioRenderer), TT_X(MFCreateAudioRendererActivate),
     TT_X(MFCreateVideoRendererActivate), TT_X(MFCreateVideoRenderer),
     TT_X(MFCreateMPEG4MediaSink), TT_X(MFCreateFMPEG4MediaSink), TT_X(MFCreate3GPMediaSink),
     TT_X(MFCreateMP3MediaSink), TT_X(MFCreateAC3MediaSink), TT_X(MFCreateADTSMediaSink))
+TT_EXPORTS("mfsrcsnk", mfsrcsnk_sinks, TT_X(MFCreateWAVEMediaSink))
