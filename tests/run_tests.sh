@@ -334,6 +334,7 @@ run "rtl race (16 threads read an unbuilt export directory while being suspended
 run "export_parity (sechost/dsrole/netutils/wkscli/sfc_os, cross-DLL forwarders, win32u forwarders, single-sided A/W twins)" "EXPORT PARITY OK" env TITANIA_STRICT=1 ../titania export_parity.exe
 run "licensing (slc, sppc, amsi, wldp, apphelp: licensing policies, SL/AMSI/SDB handle tracking, lockdown policy, appcompat, bad/unaligned pointers)" "LICENSING OK" env TITANIA_STRICT=1 ../titania licensing.exe
 run "wintrust_cryptnet (catalog admin/parsing, SIP dispatch, wintrust policy/helpers, cryptnet URL/cache/revocation, softpub, cryptdlg)" "WINTRUST_CRYPTNET OK" env TITANIA_STRICT=1 ../titania wintrust_cryptnet.exe
+run "msasn1 (msasn1 BER/DER/CER runtime, intx/cmp/callbacks, mssign32 PVK plain+encrypted, GetCryptProvFromCert, SignerSignEx)" "MSASN1 MSSIGN32 OK" env TITANIA_STRICT=1 ../titania msasn1.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
 run "MessageBox (a modal dialog: buttons, icons, default button, modality, topmost, Ctrl+C, Help, timeout, errors)" "MSGBOX OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
 run "MessageBox answered at once without a compositor or with TITANIA_MSGBOX=auto" "MSGBOX AUTO OK" env -u TITANIA_MSGBOX WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dialog.exe msgbox-auto

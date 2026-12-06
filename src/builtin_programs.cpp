@@ -79,7 +79,7 @@ const char *const stub_dlls[] = { "mscoree", "taskschd" };
  * winevulkan or the "winspool" alias. */
 const char *const image_dlls[] = {
     "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "loadperf", "cfgmgr32", "netapi32",
-    "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml",
+    "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32",
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase",
     "msvcrt", "user32", "gdi32", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
