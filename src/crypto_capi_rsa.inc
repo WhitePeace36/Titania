@@ -97,7 +97,7 @@ capi_key *rsa_key(EVP_PKEY *pk, DWORD algid, DWORD flags, capi_prov *p)
 {
     capi_key *k = capi_reg(new capi_key());
     EVP_PKEY_up_ref(pk);
-    k->pk = pk; k->algid = algid; k->flags = flags; k->prov = p;
+    k->pk = pk; k->algid = algid; k->flags = flags; k->prov = p; k->prov_id = p ? p->id : 0;
     return k;
 }
 bool has_private(EVP_PKEY *k) { BIGNUM *d = nullptr; bool r = EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_D, &d); BN_clear_free(d); return r; }
@@ -447,7 +447,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         if (algid != CALG_RSA_KEYX_ && algid != CALG_RSA_SIGN_) return fail(NTE_BAD_ALGID);
         EVP_PKEY *k = cr::rsa_from_pubkeyblob(data, len);
         if (!k) return fail(NTE_BAD_DATA_);
-        *out = (ULONG_PTR)rsa_key(k, algid, flags, nullptr);
+        *out = (ULONG_PTR)rsa_key(k, algid, flags, p);
         EVP_PKEY_free(k);
         return TRUE;
     }
@@ -466,14 +466,24 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
     case 1: {   /* SIMPLEBLOB: a session key encrypted with an exchange key */
         if (len < 12) return fail(NTE_BAD_DATA_);
         capi_key *x = pub ? as_ckey(pub) : nullptr;
-        EVP_PKEY *kx = x ? x->pk : p->keys[AT_KEYEXCHANGE_];
         if (pub && !x) return fail(NTE_BAD_KEY);
-        if (!kx || !has_private(kx)) return fail(NTE_NO_KEY__);
+        EVP_PKEY *kx = nullptr;
+        if (x) {
+            kx = x->pk;
+            if (kx) EVP_PKEY_up_ref(kx);
+        } else {
+            tt::ScopedLock l(p->lock);
+            kx = p->keys[AT_KEYEXCHANGE_];
+            if (kx) EVP_PKEY_up_ref(kx);
+        }
+        if (!kx || !has_private(kx)) { if (kx) EVP_PKEY_free(kx); return fail(NTE_NO_KEY__); }
         std::vector<BYTE> enc = rev(data + 12, len - 12), key;
-        if (!rsa_op(kx, false, flags & 0x40 /* CRYPT_OAEP */, enc.data(), enc.size(), key)) return fail(NTE_BAD_DATA_);
+        bool ok = rsa_op(kx, false, flags & 0x40 /* CRYPT_OAEP */, enc.data(), enc.size(), key);
+        EVP_PKEY_free(kx);
+        if (!ok) return fail(NTE_BAD_DATA_);
         if (algid == CALG_AES_) algid = key.size() == 16 ? CALG_AES_128_ : key.size() == 24 ? CALG_AES_192_ : CALG_AES_256_;
         if (!sym_alg(algid)) { OPENSSL_cleanse(key.data(), key.size()); return fail(NTE_BAD_ALGID); }
-        *out = (ULONG_PTR)sym_new(algid, key.data(), (unsigned)key.size(), flags | CRYPT_NO_SALT_);
+        *out = (ULONG_PTR)sym_new(algid, key.data(), (unsigned)key.size(), flags | CRYPT_NO_SALT_, nullptr, p);
         OPENSSL_cleanse(key.data(), key.size());
         return TRUE;
     }

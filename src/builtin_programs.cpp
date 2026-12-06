@@ -81,13 +81,13 @@ const char *const image_dlls[] = {
     "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "cfgmgr32", "netapi32",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml",
     "dhcpcsvc", "dxva2", "esent", "wevtapi", "wmi", "tdh", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
-    "slc", "sppc", "amsi", "wldp", "apphelp",
+    "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase",
     "msvcrt", "user32", "gdi32", "win32u", "imm32", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
     "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "oleacc", "setupapi",
     "advpack", "sfc", "newdev", "dbghelp", "imagehlp", "msi", "cabinet", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "msdmo", "msvfw32", "hid", "winusb",
-    "xinput1_4", "xinput9_1_0", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "winhttp", "wininet", "urlmon", "websocket",
+    "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "winhttp", "wininet", "urlmon", "websocket",
     "rpcrt4", "xmllite", "msxml3", "msxml6", "activeds", "lz32", "icu", "icuuc", "icuin", "normaliz", "vulkan-1",
 };
 struct Program { const char *name; int (*entry)(void); };

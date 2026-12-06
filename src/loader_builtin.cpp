@@ -46,6 +46,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "cryptxml", "cryptxml" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     { "slc", "kernel32" }, { "sppc", "kernel32" }, { "amsi", "kernel32" }, { "wldp", "kernel32" }, { "apphelp", "kernel32" },
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
+    { "rsaenh", "rsaenh" }, { "rsabase", "rsabase" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
@@ -60,6 +61,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* media and input */
     { "winmm", "user32" }, { "mmdevapi", "user32" }, { "audioses", "user32" }, { "avrt", "user32" }, { "ksuser", "user32" }, { "httpapi", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "quartz", "user32" }, { "qedit", "user32" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "hid", "user32" }, { "winusb", "user32" }, { "xinput1_1", "user32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
+    { "gamingtcui", "gamingtcui" },
     /* network and web */
     { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "nsi", "user32" }, { "icmp", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "rasapi32", "user32" }, { "winhttp", "user32" },
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
