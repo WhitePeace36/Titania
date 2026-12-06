@@ -1682,8 +1682,10 @@ int main(int argc, char **argv)
     /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
     {
         struct stat st;
-        if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) || !S_ISREG(st.st_mode)) {
-            int err = errno;
+        int err = 0;
+        if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) != 0) err = errno;
+        else if (!S_ISREG(st.st_mode)) err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        if (err) {
             fprintf(stderr, "titania: cannot read %s\n", exe_path);
             if (tt_process::tt_log_fd() >= 0) {
                 char cwd[PATH_MAX];

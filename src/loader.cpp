@@ -572,7 +572,7 @@ enum : uint32_t {
 extern "C" void tt_RtlUserThreadStart(void);
 extern WINAPI DWORD tt_tp_worker_main(void *arg);
 extern WINAPI DWORD tt_tp_waiter_main(void *arg);
-static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread, TppWaiterpThread) */
+static uint8_t *nt_body, *nt_body_base, *nt_body_ptrs;   /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread, TppWaiterpThread) */
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
@@ -940,7 +940,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     uint32_t names = funcs + 4u * num_funcs;
     uint32_t ords = names + 4u * (uint32_t)n;
     uint32_t str = ords + 2u * (uint32_t)n;
-    bool ok = num_funcs && str - at + strings <= span && n_thunks * LAZY_THUNK <= thunk_end - dir_end && n_thunks * PTR <= table_span;
+    bool ok = num_funcs && num_funcs <= 65536u && str - at + strings <= span && n_thunks * LAZY_THUNK <= thunk_end - dir_end && n_thunks * PTR <= table_span;
     if (num_funcs && !ok) tt_log("%s: export directory of %u funcs / %zu names does not fit its reservation\n", label, num_funcs, n);
     if (reloc_used) *reloc_used = 0;
     if (ok) {
@@ -1395,7 +1395,7 @@ static void k32_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 /* the body's pointer when kernel32 has no GetProcAddress function (cannot happen in a complete build): fail like a
  * missing export instead of jumping to 0 */
 static WINAPI FARPROC k32_body_missing(HMODULE, LPCSTR) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
-static uint8_t *k32_body, *k32_body_base;   /* the body, kernel32's module base (find_export) */
+static uint8_t *k32_body, *k32_body_base, *k32_body_ptrs;   /* the body, kernel32's module base and pointer page (find_export) */
 static uint32_t k32_body_rva(void) { return layout_of("kernel32", true).body_rva; }
 /* ntdll's in-image entry thunks on x86-64: 14 bytes of plain, register/flag/memory-preserving instructions
  * (hookable without relocating a RIP-relative jmp, matching k32_body_code), then jmp [rip + disp] through the
@@ -1444,12 +1444,18 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
 }
 #endif
 static uint32_t nt_body_base_rva(void) { return layout_of("ntdll", true).nt_body_rva; }
-/* Lock-free unwrap of any in-image builtin .text thunk (both x64 and i386: regular lazy_dir export
- * thunks, ntdll nt_body thunks, and x64 kernel32 GetProcAddress body) back to its host ELF function
- * pointer. Returns p unchanged if p is NULL, hooked, or not an in-image builtin thunk. */
+/* Lock-free (when relay is off) unwrap of any in-image builtin .text thunk (both x64 and i386:
+ * regular lazy_dir export thunks, ntdll nt_body thunks, and x64 kernel32 GetProcAddress body) and
+ * TITANIA_RELAY trampolines back to the host ELF function pointer. Returns p unchanged if p is NULL,
+ * hooked, or not an in-image builtin thunk / relay trampoline. */
 extern "C" const void *tt_builtin_thunk_target(const void *p)
 {
     if (!p) return p;
+    auto unwrap_relay = [](const void *fn) -> const void * {
+        const char *dll = nullptr;
+        void *real = nullptr;
+        return fn && relay_lookup(fn, &dll, &real) && real ? real : fn;
+    };
     uintptr_t a = (uintptr_t)p;
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++) {
@@ -1472,15 +1478,16 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
         uintptr_t slot = (uintptr_t)abs_slot;
 #endif
         uintptr_t tbl_lo = (uintptr_t)d.table, tbl_hi = tbl_lo + d.table_span;
-        if (slot < tbl_lo || slot + sizeof(void *) > tbl_hi || (slot - tbl_lo) % sizeof(void *) != 0) return p;
+        if (slot < tbl_lo || slot >= tbl_hi || tbl_hi - slot < sizeof(void *) || (slot - tbl_lo) % sizeof(void *) != 0)
+            return p;
         const void *target = nullptr;
         memcpy(&target, (const void *)slot, sizeof target);
-        return target ? target : p;
+        return target ? unwrap_relay(target) : p;
     }
     uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE);
     if (nb && a >= (uintptr_t)nb && a < (uintptr_t)nb + 0x1000u) {
         const uint8_t *b = (const uint8_t *)p;
-        if ((uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
+        if ((a - (uintptr_t)nb) % 0x20u == 0 && (uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
             !memcmp(b, nt_body_head, NT_BODY_JMP) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
 #ifdef __x86_64__
             int32_t disp;
@@ -1491,9 +1498,13 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
             memcpy(&abs_slot, b + NT_BODY_JMP + 2, 4);
             uintptr_t slot = (uintptr_t)abs_slot;
 #endif
+            uint8_t *ptrs = __atomic_load_n(&nt_body_ptrs, __ATOMIC_RELAXED);
+            uintptr_t plo = (uintptr_t)ptrs, phi = plo + 0x1000u;
+            if (!ptrs || slot < plo || slot >= phi || phi - slot < sizeof(void *) || (slot - plo) % sizeof(void *) != 0)
+                return p;
             const void *target = nullptr;
             memcpy(&target, (const void *)slot, sizeof target);
-            return target ? target : p;
+            return target ? unwrap_relay(target) : p;
         }
     }
 #ifdef __x86_64__
@@ -1504,13 +1515,15 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
             int32_t disp;
             memcpy(&disp, b + K32_BODY_JMP + 2, 4);
             uintptr_t slot = a + K32_BODY_JMP + 6 + (intptr_t)disp;
+            uint8_t *ptrs = __atomic_load_n(&k32_body_ptrs, __ATOMIC_RELAXED);
+            if (!ptrs || slot != (uintptr_t)ptrs) return p;
             const void *target = nullptr;
             memcpy(&target, (const void *)slot, sizeof target);
-            return target ? target : p;
+            return target ? unwrap_relay(target) : p;
         }
     }
 #endif
-    return p;
+    return unwrap_relay(p);
 }
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
@@ -1801,10 +1814,10 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         void *existing = nullptr;
         memcpy(&existing, view_table + (slot - table_rva), PTR);
         if (existing) continue;
-        uint32_t ord_num = ed->Base + (uint32_t)oi;
+        uint64_t ord_num = (uint64_t)ed->Base + oi;
         if (ord_num < fed->Base || ord_num - fed->Base >= fed->NumberOfFunctions) { ret = -1; break; }
         uint32_t ff = 0;
-        memcpy(&ff, dir + (fed->AddressOfFunctions - LAZY_DIR_AT) + 4u * (ord_num - fed->Base), 4);
+        memcpy(&ff, dir + (fed->AddressOfFunctions - LAZY_DIR_AT) + 4u * (size_t)(ord_num - fed->Base), 4);
         if (ff < L.dir_end || ff >= L.thunk_end || (ff - L.dir_end) % LAZY_THUNK != 0) { ret = -1; break; }
         size_t ti = (size_t)(ff - L.dir_end) / LAZY_THUNK;
         if (ti * PTR + PTR > L.table_span) { ret = -1; break; }
@@ -1933,6 +1946,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_instr_kued, (void *)(at + NT_BODY_KUED_OFF), __ATOMIC_RELEASE);
 #endif
             tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            __atomic_store_n(&nt_body_ptrs, m->base + L.data_rva, __ATOMIC_RELAXED);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
         }
@@ -1960,6 +1974,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             mprotect(ptrs, 0x1000, PROT_READ);
             tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
             k32_body_base = m->base;
+            __atomic_store_n(&k32_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&k32_body, at, __ATOMIC_RELEASE);
         }
 #endif
