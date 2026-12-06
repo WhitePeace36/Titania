@@ -933,6 +933,11 @@ static WINAPI NTSTATUS tt_RtlCreateActivationContext(void **handle, const void *
     if (!handle) return (NTSTATUS)0xC000000D;
     if (!tt_probe_write_val(handle, (void *)nullptr, &pst)) return pst;
     if (!data) return (NTSTATUS)0xC000000D;
+    ULONG cb = 0;
+    if (!tt_probe_read_val((const ULONG *)data, &cb, &pst)) return pst;
+    if (cb < offsetof(ACTCTXW_, lpSource) + sizeof(LPCWSTR) || cb > sizeof(ACTCTXW_))
+        return (NTSTATUS)0xC000000D;
+    if (!tt_probe_read_range(data, cb, &pst)) return pst;
     DWORD saved = tt_get_last_error();
     HANDLE h = tt_CreateActCtxW((const ACTCTXW_ *)data);
     DWORD err = tt_get_last_error();
@@ -1006,7 +1011,8 @@ static WINAPI void tt_RtlDeactivateActivationContext(DWORD flags, ULONG_PTR cook
 static WINAPI void tt_RtlFreeActivationContextStack(ACTCTX_STACK_ *stack)
 {
     NTSTATUS pst = 0;
-    if (stack && tt_probe_write_range(stack, sizeof(ACTCTX_STACK_), &pst)) {
+    if (!stack) return;
+    if (tt_probe_write_range(stack, sizeof(ACTCTX_STACK_), &pst)) {
         stack->ActiveFrame = nullptr;
     }
     tt_RtlFreeThreadActivationContextStack();
@@ -1081,6 +1087,9 @@ static WINAPI NTSTATUS tt_RtlQueryActivationContextApplicationSettings(DWORD fla
     if (retlen && !tt_probe_write_range(retlen, sizeof(SIZE_T), &pst)) return pst;
     if (size > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
     if (buf && size && !tt_probe_write_range(buf, size * sizeof(WCHAR), &pst)) return pst;
+    size_t nlen = 0;
+    if (ns && !tt_safe_wcsnlen(ns, 32768, &nlen)) return (NTSTATUS)0xC0000005;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) return (NTSTATUS)0xC0000005;
     DWORD saved = tt_get_last_error();
     BOOL ok = tt_QueryActCtxSettingsW(flags, (HANDLE)h, ns, name, buf, size, retlen);
     DWORD err = tt_get_last_error();

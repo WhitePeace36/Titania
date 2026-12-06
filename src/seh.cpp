@@ -416,13 +416,14 @@ static void run_epilog(const uint8_t *pc, CONTEXT *ctx, DWORD64 base, const RUNT
     }
 }
 
-static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL)
+static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL, bool *out_mach_frame = NULL)
 {
     UNWIND_INFO *info;
     DWORD64 frame = ctx->Rsp;
     bool mach_frame = false, chained = false;
     *data = NULL;
     *frame_ret = ctx->Rsp;
+    if (out_mach_frame) *out_mach_frame = false;
     for (;;) {
         info = (UNWIND_INFO *)(base + fe->UnwindData);
         /* in chained entries the pc is past their prolog: every code has been executed;
@@ -465,6 +466,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
         fe = (RUNTIME_FUNCTION *)&info->codes[(info->CountOfCodes + 1) & ~1];
         chained = true;
     }
+    if (out_mach_frame) *out_mach_frame = mach_frame;
     if (mach_frame) {
         ctx->Rip = *(DWORD64 *)ctx->Rsp;
         ctx->Rsp = *(DWORD64 *)(ctx->Rsp + 24);
@@ -2291,15 +2293,24 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
         if (type && data && !tt_probe_write_val(data, (void *)nullptr, &pst)) return pst;
         return 0;
     }
-    const BYTE *ui = (const BYTE *)(base + fe->UnwindData);
+    RUNTIME_FUNCTION fe_copy = {};
+    if (!tt_probe_read_val(fe, &fe_copy, &pst)) return pst;
+    for (int hops = 0; (fe_copy.UnwindData & 1u) && hops < 32; hops++) {
+        fe = (RUNTIME_FUNCTION *)(base + (fe_copy.UnwindData & ~1u));
+        if (!tt_probe_read_val(fe, &fe_copy, &pst)) return pst;
+    }
+    if (fe_copy.UnwindData & 1u) return (NTSTATUS)0xC00000FF; /* STATUS_BAD_FUNCTION_TABLE */
+    const BYTE *ui = (const BYTE *)(base + fe_copy.UnwindData);
     BYTE vb = 0;
     if (!tt_probe_read_val(ui, &vb, &pst)) return pst;
     BYTE ver = vb & 7u;
     if (ver != 1 && ver != 2) return (NTSTATUS)0xC00000FF; /* STATUS_BAD_FUNCTION_TABLE */
     void *hdata = nullptr;
     DWORD64 frame = 0;
-    PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, ctx, &hdata, &frame, (ctx_ptrs *)ctx_ptr);
+    bool mf = false;
+    PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, ctx, &hdata, &frame, (ctx_ptrs *)ctx_ptr, &mf);
     *frame_ret = frame;
+    if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)(mf ? TRUE : FALSE), &pst)) return pst;
     if (data && !tt_probe_write_val(data, hdata, &pst)) return pst;
     if (handler_ret && !tt_probe_write_val(handler_ret, h, &pst)) return pst;
     return 0;

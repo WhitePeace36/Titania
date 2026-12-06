@@ -679,10 +679,16 @@ static WINAPI HANDLE tt_GetProcessHeap(void) { return PROCESS_HEAP; }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed
  * before, too) fails with ERROR_INVALID_HANDLE. Bug: TRUE for anything */
+static uint32_t g_heap_user_info_count = 0;
+static void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
+static void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p);
+static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h);
+
 static WINAPI BOOL tt_HeapDestroy(HANDLE h)
 {
     xheap *x = xheap_of(h);
     if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    heap_meta_purge_heap(h);
     xheap_destroy(x);
     return TRUE;
 }
@@ -710,8 +716,6 @@ static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
     if (__builtin_expect(!p, 0)) heap_no_memory(h, flags);
     return p;
 }
-static uint32_t g_heap_user_info_count = 0;
-static void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
 static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0 && p, 0)) heap_user_info_erase(p); DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
 /* Outlined cold MS-ABI fallback for rare glibc/bad pointers so tt_HeapSize stays a 0-XMM-spill,
  * 0-stack-canary fast path with a single heap_classify/peek_inline. */
@@ -750,6 +754,8 @@ static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
     DWORD e;
     void *q = heap_realloc_status(p, n, flags & HEAP_ZERO_MEMORY, &e);
     if (!q) { if (e) tt_set_last_error(e); else heap_no_memory(h, flags); }
+    else if (q != p && __builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0))
+        heap_user_info_move(p, q);
     return q;
 }
 /* HeapValidate: the whole heap (NULL), or one block of that heap: FALSE for anything that is not one,
@@ -972,7 +978,7 @@ struct rtl_heap_entry_ {
         struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region;
     };
 };
-struct heap_user_info_ { void *val; ULONG flags; };
+struct heap_user_info_ { HANDLE heap; void *val; ULONG flags; };
 static pthread_mutex_t g_heap_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HANDLE, ULONG> g_heap_compat;
 static std::unordered_map<const void *, heap_user_info_> g_heap_user_info;
@@ -981,6 +987,33 @@ static void __attribute__((noinline, cold)) heap_user_info_erase(const void *p)
 {
     pthread_mutex_lock(&g_heap_meta_lock);
     if (g_heap_user_info.erase(p)) __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_heap_meta_lock);
+}
+
+static void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p)
+{
+    pthread_mutex_lock(&g_heap_meta_lock);
+    auto it = g_heap_user_info.find(old_p);
+    if (it != g_heap_user_info.end()) {
+        heap_user_info_ v = it->second;
+        g_heap_user_info.erase(it);
+        g_heap_user_info[new_p] = v;
+        __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_heap_meta_lock);
+}
+
+static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h)
+{
+    pthread_mutex_lock(&g_heap_meta_lock);
+    g_heap_compat.erase(h);
+    if (!g_heap_user_info.empty()) {
+        for (auto it = g_heap_user_info.begin(); it != g_heap_user_info.end(); ) {
+            if (it->second.heap == h) it = g_heap_user_info.erase(it);
+            else ++it;
+        }
+        __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
@@ -1106,7 +1139,9 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
 {
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     pthread_mutex_lock(&g_heap_meta_lock);
-    g_heap_user_info[ptr].val = user_val;
+    heap_user_info_ &ent = g_heap_user_info[ptr];
+    ent.heap = h;
+    ent.val = user_val;
     __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_heap_meta_lock);
     return TRUE;
@@ -1120,8 +1155,9 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
     }
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     pthread_mutex_lock(&g_heap_meta_lock);
-    ULONG &fl = g_heap_user_info[ptr].flags;
-    fl = (fl & ~clear_flags) | set_flags;
+    heap_user_info_ &ent = g_heap_user_info[ptr];
+    ent.heap = h;
+    ent.flags = (ent.flags & ~clear_flags) | set_flags;
     __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_heap_meta_lock);
     return TRUE;

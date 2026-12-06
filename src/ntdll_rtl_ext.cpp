@@ -138,13 +138,13 @@ static NTSTATUS lznt1_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULONG
         ULONG block = (src_size - sp) > 4096u ? 4096u : (src_size - sp);
         ULONG comp_len = lznt1_compress_chunk(src + sp, block, tmp, block, max_effort);
         if (comp_len != ~0u && comp_len < block) {
-            if (dp + 2u + comp_len > dst_size) return ST_BUFFER_TOO_SMALL;
+            if (dst_size - dp < 2u || dst_size - dp - 2u < comp_len) return ST_BUFFER_TOO_SMALL;
             WORD hdr = (WORD)(0xB000u | (comp_len - 1u));
             memcpy(dst + dp, &hdr, 2);
             memcpy(dst + dp + 2, tmp, comp_len);
             dp += 2u + comp_len;
         } else {
-            if (dp + 2u + block > dst_size) return ST_BUFFER_TOO_SMALL;
+            if (dst_size - dp < 2u || dst_size - dp - 2u < block) return ST_BUFFER_TOO_SMALL;
             WORD hdr = (WORD)(0x3000u | (block - 1u));
             memcpy(dst + dp, &hdr, 2);
             memcpy(dst + dp + 2, src + sp, block);
@@ -204,8 +204,9 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         memcpy(&hdr, sc, 2);
         sc += 2;
         if (!hdr) goto done;
+        if ((hdr & 0x7000u) != 0x3000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG csz = (hdr & 0xFFFu) + 1u;
-        if (sc + csz > se) return ST_BAD_COMPRESSION_BUFFER;
+        if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
         sc += csz;
         offset -= 0x1000u;
     }
@@ -215,8 +216,9 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         memcpy(&hdr, sc, 2);
         sc += 2;
         if (!hdr) goto done;
+        if ((hdr & 0x7000u) != 0x3000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG csz = (hdr & 0xFFFu) + 1u;
-        if (sc + csz > se) return ST_BAD_COMPRESSION_BUFFER;
+        if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
             BYTE tmp[4096];
@@ -243,14 +245,16 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         memcpy(&hdr, sc, 2);
         sc += 2;
         if (!hdr) goto done;
+        if ((hdr & 0x7000u) != 0x3000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG csz = (hdr & 0xFFFu) + 1u;
-        if (sc + csz > se) return ST_BAD_COMPRESSION_BUFFER;
+        if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
         ULONG pad = ((ULONG)(dc - dst) + offset) & 0xFFFu;
         if (pad) {
             ULONG fill = 0x1000u - pad;
-            if (dc + fill >= de) goto done;
-            memset(dc, 0, fill);
-            dc += fill;
+            ULONG rem = (ULONG)(de - dc);
+            ULONG z = fill < rem ? fill : rem;
+            if (z) { memset(dc, 0, z); dc += z; }
+            if (dc >= de) goto done;
         }
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
@@ -274,7 +278,7 @@ static NTSTATUS xpress_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULON
     ULONG sp = 0, dp = 0;
     ULONG nibble_pos = ~0u;
     while (sp < src_size) {
-        if (dp + 4 > dst_size) return ST_BUFFER_TOO_SMALL;
+        if (dst_size - dp < 4u) return ST_BUFFER_TOO_SMALL;
         ULONG flag_pos = dp;
         dp += 4;
         ULONG flags = 0;
@@ -298,14 +302,14 @@ static NTSTATUS xpress_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULON
                 flags |= (1u << bit);
                 ULONG len_m3 = best_len - 3u;
                 WORD tok = (WORD)(((best_disp - 1u) << 3) | (len_m3 < 7u ? len_m3 : 7u));
-                if (dp + 2 > dst_size) return ST_BUFFER_TOO_SMALL;
+                if (dst_size - dp < 2u) return ST_BUFFER_TOO_SMALL;
                 memcpy(dst + dp, &tok, 2);
                 dp += 2;
                 if (len_m3 >= 7u) {
                     ULONG rem_len = len_m3 - 7u;
                     BYTE nib = rem_len < 15u ? (BYTE)rem_len : 15u;
                     if (nibble_pos == ~0u) {
-                        if (dp + 1 > dst_size) return ST_BUFFER_TOO_SMALL;
+                        if (dst_size - dp < 1u) return ST_BUFFER_TOO_SMALL;
                         nibble_pos = dp++;
                         dst[nibble_pos] = nib;
                     } else {
@@ -315,10 +319,10 @@ static NTSTATUS xpress_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULON
                     if (rem_len >= 15u) {
                         ULONG rem2 = rem_len - 15u;
                         if (rem2 < 255u) {
-                            if (dp + 1 > dst_size) return ST_BUFFER_TOO_SMALL;
+                            if (dst_size - dp < 1u) return ST_BUFFER_TOO_SMALL;
                             dst[dp++] = (BYTE)rem2;
                         } else {
-                            if (dp + 3 > dst_size) return ST_BUFFER_TOO_SMALL;
+                            if (dst_size - dp < 3u) return ST_BUFFER_TOO_SMALL;
                             dst[dp++] = 255u;
                             WORD w = (WORD)best_len;
                             memcpy(dst + dp, &w, 2);
@@ -328,7 +332,7 @@ static NTSTATUS xpress_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULON
                 }
                 sp += best_len;
             } else {
-                if (dp + 1 > dst_size) return ST_BUFFER_TOO_SMALL;
+                if (dst_size - dp < 1u) return ST_BUFFER_TOO_SMALL;
                 dst[dp++] = src[sp++];
             }
             bit--;
@@ -347,7 +351,7 @@ static NTSTATUS xpress_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, UL
     ULONG nibble_pos = ~0u;
     while (sp < src_size && dp < dst_size) {
         if (flag_bits == 0) {
-            if (sp + 4 > src_size) break;
+            if (src_size - sp < 4u) break;
             memcpy(&flags, src + sp, 4);
             sp += 4;
             flag_bits = 32;
@@ -359,7 +363,7 @@ static NTSTATUS xpress_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, UL
             if (sp >= src_size) return ST_BAD_COMPRESSION_BUFFER;
             dst[dp++] = src[sp++];
         } else {
-            if (sp + 2 > src_size) return ST_BAD_COMPRESSION_BUFFER;
+            if (src_size - sp < 2u) return ST_BAD_COMPRESSION_BUFFER;
             WORD tok = 0;
             memcpy(&tok, src + sp, 2);
             sp += 2;
@@ -382,12 +386,12 @@ static NTSTATUS xpress_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, UL
                     if (b < 255u) {
                         len = 22u + b;
                     } else {
-                        if (sp + 2 > src_size) return ST_BAD_COMPRESSION_BUFFER;
+                        if (src_size - sp < 2u) return ST_BAD_COMPRESSION_BUFFER;
                         WORD w = 0;
                         memcpy(&w, src + sp, 2);
                         sp += 2;
                         if (w == 0) {
-                            if (sp + 4 > src_size) return ST_BAD_COMPRESSION_BUFFER;
+                            if (src_size - sp < 4u) return ST_BAD_COMPRESSION_BUFFER;
                             memcpy(&len, src + sp, 4);
                             sp += 4;
                         } else {
@@ -399,7 +403,7 @@ static NTSTATUS xpress_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, UL
                 }
             }
             len += 3u;
-            if (disp > dp || dp + len > dst_size) return ST_BAD_COMPRESSION_BUFFER;
+            if (disp > dp || len > dst_size - dp) return ST_BAD_COMPRESSION_BUFFER;
             for (ULONG i = 0; i < len; i++) {
                 dst[dp] = dst[dp - disp];
                 dp++;
@@ -417,9 +421,17 @@ struct ALPC_SECURITY_ATTR_       { ULONG Flags; TT_PAD64(p0) void *QoS; HANDLE C
 struct ALPC_VIEW_ATTR_           { ULONG Flags; TT_PAD64(p0) HANDLE SectionHandle; void *ViewBase; SIZE_T ViewSize; };
 struct ALPC_CONTEXT_ATTR_        { void *PortContext; void *MessageContext; ULONG Sequence; ULONG MessageId; ULONG CallbackId; TT_PAD64(p0) };
 struct ALPC_HANDLE_ATTR_         { ULONG Flags; TT_PAD64(p0) HANDLE Handle; ULONG ObjectType; ULONG DesiredAccess; };
-struct ALPC_TOKEN_ATTR_          { ULONGLONG TokenId; ULONGLONG AuthenticationId; ULONGLONG ModifiedId; };
+struct ALPC_TOKEN_ATTR_          { alignas(8) ULONGLONG TokenId; alignas(8) ULONGLONG AuthenticationId; alignas(8) ULONGLONG ModifiedId; };
 struct ALPC_DIRECT_ATTR_         { HANDLE Event; };
-struct ALPC_WORK_ON_BEHALF_ATTR_ { ULONGLONG Ticket; };
+struct ALPC_WORK_ON_BEHALF_ATTR_ { alignas(8) ULONGLONG Ticket; };
+static_assert(sizeof(ALPC_MESSAGE_ATTRIBUTES_) == 8, "ALPC_MESSAGE_ATTRIBUTES ABI");
+static_assert(sizeof(ALPC_SECURITY_ATTR_) == (TT_64 ? 24 : 12), "ALPC_SECURITY_ATTR ABI");
+static_assert(sizeof(ALPC_VIEW_ATTR_) == (TT_64 ? 32 : 16), "ALPC_VIEW_ATTR ABI");
+static_assert(sizeof(ALPC_CONTEXT_ATTR_) == (TT_64 ? 32 : 20), "ALPC_CONTEXT_ATTR ABI");
+static_assert(sizeof(ALPC_HANDLE_ATTR_) == (TT_64 ? 24 : 16), "ALPC_HANDLE_ATTR ABI");
+static_assert(sizeof(ALPC_TOKEN_ATTR_) == 24, "ALPC_TOKEN_ATTR ABI");
+static_assert(sizeof(ALPC_DIRECT_ATTR_) == (TT_64 ? 8 : 4), "ALPC_DIRECT_ATTR ABI");
+static_assert(sizeof(ALPC_WORK_ON_BEHALF_ATTR_) == 8, "ALPC_WORK_ON_BEHALF_ATTR ABI");
 
 constexpr ULONG ALPC_MSG_SEC_ATTR   = 0x80000000u;
 constexpr ULONG ALPC_MSG_VIEW_ATTR  = 0x40000000u;
@@ -442,6 +454,7 @@ struct RTL_HANDLE_TABLE_ {
     void *ReservedMemory;
     void *MaxHandle;
 };
+static_assert(sizeof(RTL_HANDLE_TABLE_) == (TT_64 ? 48 : 32), "RTL_HANDLE_TABLE ABI");
 
 /* ================================================================== Extended Context */
 
@@ -451,27 +464,31 @@ struct CONTEXT_EX_ {
     CONTEXT_CHUNK_ Legacy;
     CONTEXT_CHUNK_ XState;
 #ifdef __x86_64__
-    ULONG64 align;
+    alignas(8) ULONG64 align;
 #endif
 };
+static_assert(sizeof(CONTEXT_EX_) == (TT_64 ? 32 : 24), "CONTEXT_EX ABI");
 struct XSTATE_FEATURE_ { ULONG Offset; ULONG Size; };
 struct XSTATE_CONFIGURATION_ {
-    ULONG64 EnabledFeatures;
-    ULONG64 EnabledVolatileFeatures;
+    alignas(8) ULONG64 EnabledFeatures;
+    alignas(8) ULONG64 EnabledVolatileFeatures;
     ULONG Size;
     ULONG ControlFlags;
     XSTATE_FEATURE_ Features[64];
-    ULONG64 EnabledSupervisorFeatures;
-    ULONG64 AlignedFeatures;
+    alignas(8) ULONG64 EnabledSupervisorFeatures;
+    alignas(8) ULONG64 AlignedFeatures;
     ULONG AllFeatureSize;
     ULONG AllFeatures[64];
-    ULONG64 EnabledUserVisibleSupervisorFeatures;
+    alignas(8) ULONG64 EnabledUserVisibleSupervisorFeatures;
 };
+static_assert(offsetof(XSTATE_CONFIGURATION_, EnabledUserVisibleSupervisorFeatures) == 816, "XSTATE_CONFIGURATION.EnabledUserVisibleSupervisorFeatures offset");
+static_assert(sizeof(XSTATE_CONFIGURATION_) == 824, "XSTATE_CONFIGURATION ABI");
 struct XSAVE_AREA_HEADER_ {
-    ULONG64 Mask;
-    ULONG64 CompactionMask;
-    ULONG64 Reserved[6];
+    alignas(8) ULONG64 Mask;
+    alignas(8) ULONG64 CompactionMask;
+    alignas(8) ULONG64 Reserved[6];
 };
+static_assert(sizeof(XSAVE_AREA_HEADER_) == 64, "XSAVE_AREA_HEADER ABI");
 
 static const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
@@ -645,7 +662,7 @@ static WINAPI NTSTATUS tt_RtlGetCompressionWorkSpaceSize(USHORT format, ULONG *c
     NTSTATUS st = ST_SUCCESS;
     USHORT fmt = format & COMP_FMT_MASK;
     if (fmt == COMP_FMT_NONE || fmt == COMP_FMT_DEFAULT) return ST_INVALID_PARAMETER;
-    if (fmt != COMP_FMT_LZNT1 && fmt != COMP_FMT_XPRESS && fmt != COMP_FMT_XPRESS_HUFF) return ST_UNSUPPORTED_COMPRESSION;
+    if (fmt != COMP_FMT_LZNT1 && fmt != COMP_FMT_XPRESS) return ST_UNSUPPORTED_COMPRESSION;
     ULONG cws = (fmt == COMP_FMT_LZNT1) ? 0x1000u : 0x4000u;
     ULONG dws = 0x1000u;
     if (compress_ws && !tt_probe_write_val(compress_ws, cws, &st)) return st;
@@ -690,13 +707,17 @@ static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompresse
         if (offset == 0) {
             ret = xpress_decompress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len);
         } else {
-            std::vector<BYTE> full(offset + uncompressed_size);
+            if (offset > UINT32_MAX - uncompressed_size) return ST_INVALID_PARAMETER;
+            ULONG full_sz = offset + uncompressed_size;
+            BYTE *full = (BYTE *)malloc(full_sz);
+            if (!full) return ST_NO_MEMORY;
             ULONG got = 0;
-            ret = xpress_decompress(full.data(), (ULONG)full.size(), compressed, compressed_size, &got);
+            ret = xpress_decompress(full, full_sz, compressed, compressed_size, &got);
             if (ret == ST_SUCCESS) {
                 out_len = got > offset ? (got - offset < uncompressed_size ? got - offset : uncompressed_size) : 0;
-                if (out_len) memcpy(uncompressed, full.data() + offset, out_len);
+                if (out_len) memcpy(uncompressed, full + offset, out_len);
             }
+            free(full);
         }
     }
     if (ret == ST_SUCCESS && final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
@@ -783,39 +804,56 @@ static WINAPI RTL_HANDLE_ *tt_RtlAllocateHandle(RTL_HANDLE_TABLE_ *tab, ULONG *i
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return nullptr;
-    if (!tab->HandleSize || !tab->MaxHandleCount) return nullptr;
+    if (tab->HandleSize < sizeof(RTL_HANDLE_) || !tab->MaxHandleCount) return nullptr;
+    if ((SIZE_T)tab->MaxHandleCount > SIZE_MAX / (SIZE_T)tab->HandleSize) return nullptr;
     LOOKUP_API(valloc, "ntdll", NtAllocateVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG));
     if (!valloc) return nullptr;
+    SIZE_T total_bytes = (SIZE_T)tab->MaxHandleCount * (SIZE_T)tab->HandleSize;
     if (!tab->FirstHandle) {
         void *base = nullptr;
-        SIZE_T max_sz = (SIZE_T)tab->MaxHandleCount * (SIZE_T)tab->HandleSize;
+        SIZE_T max_sz = total_bytes;
         if (valloc((HANDLE)(LONG_PTR)-1, &base, 0, &max_sz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) != ST_SUCCESS)
             return nullptr;
         tab->FirstHandle = base;
         tab->ReservedMemory = base;
-        tab->MaxHandle = (BYTE *)base + (SIZE_T)tab->MaxHandleCount * (SIZE_T)tab->HandleSize;
+        tab->MaxHandle = (BYTE *)base + total_bytes;
     }
     if (!tab->NextFree) {
-        if ((BYTE *)tab->ReservedMemory >= (BYTE *)tab->MaxHandle) return nullptr;
-        void *addr = tab->ReservedMemory;
-        SIZE_T commit = 4096;
-        if (tab->HandleSize > commit) commit = (tab->HandleSize + 4095u) & ~4095u;
+        BYTE *cur_start = (BYTE *)tab->ReservedMemory;
+        BYTE *max_h = (BYTE *)tab->MaxHandle;
+        if (cur_start >= max_h || (SIZE_T)(max_h - cur_start) < tab->HandleSize) return nullptr;
+        /* Pages up to already_committed are already committed; commit the next chunk contiguously */
+        uintptr_t already_committed_u = ((uintptr_t)cur_start + 4095u) & ~(uintptr_t)4095u;
+        BYTE *already_committed = (BYTE *)already_committed_u;
+        SIZE_T commit_step = 4096;
+        if (tab->HandleSize > commit_step) commit_step = ((SIZE_T)tab->HandleSize + 4095u) & ~(SIZE_T)4095u;
+        SIZE_T max_commit_rem = ((uintptr_t)max_h + 4095u) & ~(uintptr_t)4095u;
+        if (already_committed_u >= max_commit_rem) return nullptr;
+        if (commit_step > max_commit_rem - already_committed_u) commit_step = max_commit_rem - already_committed_u;
+        void *addr = already_committed;
+        SIZE_T commit = commit_step;
         if (valloc((HANDLE)(LONG_PTR)-1, &addr, 0, &commit, 0x1000 /* MEM_COMMIT */, 0x04) != ST_SUCCESS)
             return nullptr;
+        BYTE *limit = already_committed + commit;
+        if (limit > max_h) limit = max_h;
+        BYTE *p = cur_start;
         RTL_HANDLE_ *last = nullptr;
-        for (SIZE_T off = 0; off + tab->HandleSize <= commit; off += tab->HandleSize) {
-            BYTE *cur = (BYTE *)tab->ReservedMemory + off;
-            if (cur >= (BYTE *)tab->MaxHandle) break;
-            last = (RTL_HANDLE_ *)cur;
-            last->Next = (RTL_HANDLE_ *)(cur + tab->HandleSize);
+        while ((SIZE_T)(limit - p) >= tab->HandleSize) {
+            RTL_HANDLE_ *h = (RTL_HANDLE_ *)p;
+            if (last) last->Next = h;
+            last = h;
+            p += tab->HandleSize;
         }
         if (!last) return nullptr;
         last->Next = nullptr;
-        tab->NextFree = tab->ReservedMemory;
-        tab->ReservedMemory = (BYTE *)tab->ReservedMemory + commit;
+        tab->NextFree = cur_start;
+        tab->ReservedMemory = p;
     }
     RTL_HANDLE_ *ret = (RTL_HANDLE_ *)tab->NextFree;
     tab->NextFree = ret->Next;
+    /* Sentinel (even, != nullptr and not a valid table pointer) distinguishes freshly allocated
+     * handles from freed handles while keeping bit 0 clear until caller marks RTL_HANDLE_ALLOCATED. */
+    ret->Next = (RTL_HANDLE_ *)(uintptr_t)2;
     if (index) {
         ULONG idx = (ULONG)(((BYTE *)ret - (BYTE *)tab->FirstHandle) / tab->HandleSize);
         tt_probe_write_val(index, idx, &st);
@@ -827,6 +865,12 @@ static WINAPI BOOLEAN tt_RtlFreeHandle(RTL_HANDLE_TABLE_ *tab, RTL_HANDLE_ *h)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !h || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
+    if (!tab->FirstHandle || tab->HandleSize < sizeof(RTL_HANDLE_)) return FALSE;
+    if ((const BYTE *)h < (const BYTE *)tab->FirstHandle || (const BYTE *)h >= (const BYTE *)tab->ReservedMemory) return FALSE;
+    if (((uintptr_t)((const BYTE *)h - (const BYTE *)tab->FirstHandle) % tab->HandleSize) != 0) return FALSE;
+    RTL_HANDLE_ *nxt = nullptr;
+    if (!tt_probe_read_val(&h->Next, &nxt, &st)) return FALSE;
+    if (((uintptr_t)nxt & 1u) == 0 && nxt != (RTL_HANDLE_ *)(uintptr_t)2) return FALSE; /* already free */
     if (!tt_probe_write_range(h, tab->HandleSize, &st)) return FALSE;
     memset(h, 0, tab->HandleSize);
     h->Next = (RTL_HANDLE_ *)tab->NextFree;
@@ -898,6 +942,7 @@ static WINAPI NTSTATUS tt_RtlpNtEnumerateSubKey(HANDLE hkey, UNICODE_STRING *out
     if (!out) return ST_INVALID_PARAMETER;
     UNICODE_STRING u = {};
     if (!tt_probe_read_val(out, &u, &st)) return st;
+    if (!tt_probe_write_range(out, sizeof(UNICODE_STRING), &st)) return st;
     LOOKUP_API(fn, "ntdll", NtEnumerateKey, NTSTATUS (WINAPI *)(HANDLE, ULONG, ULONG, void *, ULONG, ULONG *));
     if (!fn) return ST_NOT_IMPLEMENTED;
     /* KEY_BASIC_INFORMATION: LastWriteTime(8), TitleIndex(4), NameLength(4), Name[] */
@@ -935,22 +980,38 @@ static WINAPI NTSTATUS tt_RtlpNtQueryValueKey(HANDLE hkey, ULONG *result_type, B
     if (!fn) return ST_NOT_IMPLEMENTED;
     /* KEY_VALUE_PARTIAL_INFORMATION: TitleIndex(4), Type(4), DataLength(4), Data[] */
     constexpr ULONG kHdr = 12;
-    ULONG buflen = kHdr + cap;
-    std::vector<BYTE> buf(buflen);
+    BYTE sbuf[256] = {};
+    BYTE *buf = sbuf;
+    BYTE *hbuf = nullptr;
+    ULONG buflen = sizeof(sbuf);
     UNICODE_STRING empty = {};
     ULONG res = 0;
-    NTSTATUS ret = fn(hkey, &empty, 2 /* KeyValuePartialInformation */, buf.data(), buflen, &res);
+    NTSTATUS ret = fn(hkey, &empty, 2 /* KeyValuePartialInformation */, buf, buflen, &res);
+    if ((ret == ST_BUFFER_OVERFLOW || ret == ST_BUFFER_TOO_SMALL) && res > buflen && cap > 0) {
+        hbuf = (BYTE *)malloc(res);
+        if (!hbuf) return ST_NO_MEMORY;
+        buf = hbuf;
+        buflen = res;
+        ret = fn(hkey, &empty, 2 /* KeyValuePartialInformation */, buf, buflen, &res);
+    }
     if (ret == ST_SUCCESS || ret == ST_BUFFER_OVERFLOW) {
         ULONG vtype = 0, dlen = 0;
-        memcpy(&vtype, buf.data() + 4, 4);
-        memcpy(&dlen, buf.data() + 8, 4);
-        if (result_len && !tt_probe_write_val(result_len, dlen, &st)) return st;
-        if (result_type && !tt_probe_write_val(result_type, vtype, &st)) return st;
+        if (res >= kHdr) {
+            memcpy(&vtype, buf + 4, 4);
+            memcpy(&dlen, buf + 8, 4);
+        }
+        if (result_len && !tt_probe_write_val(result_len, dlen, &st)) { free(hbuf); return st; }
+        if (result_type && !tt_probe_write_val(result_type, vtype, &st)) { free(hbuf); return st; }
         if (ret == ST_SUCCESS && dlen) {
-            if (!dest || !tt_probe_write_range(dest, dlen, &st)) return st ? st : ST_ACCESS_VIOLATION;
-            memcpy(dest, buf.data() + kHdr, dlen);
+            if (dlen > cap) {
+                ret = ST_BUFFER_OVERFLOW;
+            } else {
+                if (!dest || !tt_probe_write_range(dest, dlen, &st)) { free(hbuf); return st ? st : ST_ACCESS_VIOLATION; }
+                memcpy(dest, buf + kHdr, dlen);
+            }
         }
     }
+    free(hbuf);
     return ret;
 }
 
@@ -962,11 +1023,25 @@ static WINAPI NTSTATUS tt_RtlpNtSetValueKey(HANDLE hkey, ULONG type, const void 
     return fn(hkey, &empty, 0, type, data, count);
 }
 
+static NTSTATUS validate_reg_handle(HANDLE h)
+{
+    if (!h) return ST_INVALID_HANDLE;
+    LOOKUP_API(qk, "ntdll", NtQueryKey, NTSTATUS (WINAPI *)(HANDLE, ULONG, void *, ULONG, ULONG *));
+    if (!qk) return ST_SUCCESS;
+    BYTE tmp[32] = {};
+    ULONG res = 0;
+    NTSTATUS st = qk(h, 0 /* KeyBasicInformation */, tmp, sizeof(tmp), &res);
+    if (st == ST_SUCCESS || st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) return ST_SUCCESS;
+    return ST_INVALID_HANDLE;
+}
+
 static WINAPI NTSTATUS tt_RtlCheckRegistryKey(ULONG rel, WCHAR *path)
 {
-    if (!(rel & 0xFFu) && !(rel & RTL_REG_HANDLE) && (!path || !path[0])) return ST_OBJECT_PATH_SYNTAX_BAD;
-    if (rel & RTL_REG_HANDLE) return ST_SUCCESS;
-    if ((rel & 0xFFu) <= RTL_REG_USER && (!path || !path[0])) return ST_SUCCESS;
+    if (rel & RTL_REG_HANDLE) return validate_reg_handle((HANDLE)path);
+    size_t plen = 0;
+    if (path && !tt_safe_wcsnlen(path, 32768, &plen)) return ST_ACCESS_VIOLATION;
+    if (!(rel & 0xFFu) && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
+    if ((rel & 0xFFu) <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
     HANDLE hk = nullptr;
     NTSTATUS st = open_reg_rel(rel, path, &hk, false);
     if (st == ST_SUCCESS) {
@@ -979,9 +1054,12 @@ static WINAPI NTSTATUS tt_RtlCheckRegistryKey(ULONG rel, WCHAR *path)
 
 static WINAPI NTSTATUS tt_RtlCreateRegistryKey(ULONG rel, WCHAR *path)
 {
+    if (rel & RTL_REG_HANDLE) return validate_reg_handle((HANDLE)path);
     ULONG base_rel = rel & ~RTL_REG_OPTIONAL;
-    if (!base_rel && (!path || !path[0])) return ST_OBJECT_PATH_SYNTAX_BAD;
-    if (base_rel <= RTL_REG_USER && (!path || !path[0])) return ST_SUCCESS;
+    size_t plen = 0;
+    if (path && !tt_safe_wcsnlen(path, 32768, &plen)) return ST_ACCESS_VIOLATION;
+    if (!base_rel && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
+    if (base_rel <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
     HANDLE hk = nullptr;
     NTSTATUS st = open_reg_rel(base_rel, path, &hk, true);
     if (st == ST_SUCCESS && hk) {
@@ -1034,10 +1112,12 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     RTL_QUERY_REGISTRY_TABLE_ *table, void *ctx, void *env)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!path || !table) return ST_INVALID_PARAMETER;
+    if (!table) return ST_INVALID_PARAMETER;
+    if (!path && ((rel & RTL_REG_HANDLE) || (rel & 0xFFu) == RTL_REG_ABSOLUTE)) return ST_INVALID_PARAMETER;
     LOOKUP_API(qval, "ntdll", NtQueryValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *, ULONG, void *, ULONG, ULONG *));
     LOOKUP_API(eval, "ntdll", NtEnumerateValueKey, NTSTATUS (WINAPI *)(HANDLE, ULONG, ULONG, void *, ULONG, ULONG *));
     LOOKUP_API(dval, "ntdll", NtDeleteValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *));
+    LOOKUP_API(okey, "ntdll", NtOpenKey, NTSTATUS (WINAPI *)(HANDLE *, DWORD, const OA_ *));
     LOOKUP_API(cl,   "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
     LOOKUP_API(exp,  "ntdll", RtlExpandEnvironmentStrings_U, NTSTATUS (WINAPI *)(void *, const UNICODE_STRING *, UNICODE_STRING *, ULONG *));
     if (!qval || !eval) return ST_NOT_IMPLEMENTED;
@@ -1127,6 +1207,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                     dst_us->MaximumLength = (USHORT)dlen;
                 } else if (dst_us->MaximumLength < dlen) {
                     return ST_BUFFER_TOO_SMALL;
+                } else if (dlen && !tt_probe_write_range(dst_us->Buffer, dlen, &st)) {
+                    return st;
                 }
                 if (dlen) memcpy(dst_us->Buffer, data, dlen);
                 dst_us->Length = (USHORT)(dlen >= 2 ? dlen - 2 : dlen);
@@ -1140,8 +1222,13 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 LONG cap = 0;
                 if (!tt_probe_read_val(bin, &cap, &st)) return st;
                 if (cap < 0) {
-                    if ((ULONG)(-cap) >= dlen) memcpy(bin, data, dlen);
-                } else if ((ULONG)cap >= dlen) {
+                    ULONG max_b = (ULONG)(-(int64_t)cap);
+                    if (max_b < dlen) return ST_BUFFER_TOO_SMALL;
+                    if (!tt_probe_write_range(bin, dlen, &st)) return st;
+                    memcpy(bin, data, dlen);
+                } else {
+                    if (cap < 8 || (ULONG)cap - 8u < dlen) return ST_BUFFER_TOO_SMALL;
+                    if (!tt_probe_write_range(bin, (size_t)8u + dlen, &st)) return st;
                     bin[0] = (LONG)dlen;
                     bin[1] = (LONG)type;
                     memcpy(bin + 2, data, dlen);
@@ -1189,14 +1276,26 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (h && h != topkey && cl) cl(h);
             if (q.Flags & RTL_QREG_SUBKEY) {
                 h = nullptr;
-                NTSTATUS os = open_reg_rel(RTL_REG_ABSOLUTE, q.Name, &h, false);
+                if (!q.Name || !okey) { ret = ST_INVALID_PARAMETER; break; }
+                size_t slen = 0;
+                if (!tt_safe_wcsnlen(q.Name, 32768, &slen)) { ret = ST_ACCESS_VIOLATION; break; }
+                UNICODE_STRING sub_us = make_ustr((USHORT)(slen * 2), (USHORT)(slen * 2), (WCHAR *)q.Name);
+                OA_ oa = {};
+                oa.Length = sizeof(OA_);
+                oa.RootDirectory = topkey;
+                oa.ObjectName = &sub_us;
+                oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+                NTSTATUS os = okey(&h, 0x20019u /* KEY_READ */, &oa);
                 if (os) { ret = os; break; }
             } else {
                 h = topkey;
             }
         }
         if (q.Flags & RTL_QREG_NOVALUE) {
-            if (q.QueryRoutine) q.QueryRoutine(q.Name, 0, nullptr, 0, ctx, q.EntryContext);
+            if (q.QueryRoutine) {
+                NTSTATUS r = q.QueryRoutine(q.Name, 0, nullptr, 0, ctx, q.EntryContext);
+                if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) { ret = r; break; }
+            }
             continue;
         }
         if (!h) {
@@ -1206,7 +1305,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         if (!q.Name) {
             if (q.Flags & RTL_QREG_DIRECT) { ret = ST_INVALID_PARAMETER; break; }
             ULONG count = 0;
-            for (ULONG i = 0;; i++) {
+            for (ULONG i = 0;;) {
                 ULONG need = 0;
                 std::vector<BYTE> buf(256);
                 NTSTATUS es = eval(h, i, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
@@ -1219,12 +1318,14 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 count++;
                 NTSTATUS rs = report_val(buf.data(), q);
                 if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; goto done; }
+                bool deleted = false;
                 if ((q.Flags & RTL_QREG_DELETE) && dval) {
                     ULONG nlen = 0;
                     memcpy(&nlen, buf.data() + 16, 4);
                     UNICODE_STRING vn = make_ustr((USHORT)nlen, (USHORT)nlen, (WCHAR *)(buf.data() + 20));
-                    dval(h, &vn);
+                    if (dval(h, &vn) == ST_SUCCESS) deleted = true;
                 }
+                if (!deleted) i++;
             }
             if (count == 0 && (q.Flags & RTL_QREG_REQUIRED)) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
         } else {
@@ -1242,11 +1343,11 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 if (q.Flags & RTL_QREG_REQUIRED) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
                 if (q.DefaultData) {
                     NTSTATUS rs = report_val(nullptr, q);
-                    if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; break; }
+                    if (rs != ST_SUCCESS && ((q.Flags & RTL_QREG_DIRECT) || rs != ST_BUFFER_TOO_SMALL)) { ret = rs; break; }
                 }
             } else {
                 NTSTATUS rs = report_val(buf.data(), q);
-                if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; break; }
+                if (rs != ST_SUCCESS && ((q.Flags & RTL_QREG_DIRECT) || rs != ST_BUFFER_TOO_SMALL)) { ret = rs; break; }
                 if ((q.Flags & RTL_QREG_DELETE) && dval) dval(h, &vn);
             }
         }
@@ -1415,7 +1516,7 @@ static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_
     if (len) tt_probe_write_val(len, cfg->Features[feature_id].Size, &st);
     if (cfg->Features[feature_id].Offset < 512) return nullptr;
     ULONG off = cfg->Features[feature_id].Offset - 512u;
-    if (ex->XState.Length < off + cfg->Features[feature_id].Size) return nullptr;
+    if (off > ex->XState.Length || cfg->Features[feature_id].Size > ex->XState.Length - off) return nullptr;
     return (BYTE *)ex + ex->XState.Offset + off;
 }
 
@@ -1453,6 +1554,7 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
     CONTEXT *dc = (CONTEXT *)tt_RtlLocateLegacyContext(dst, nullptr);
     CONTEXT *sc = (CONTEXT *)tt_RtlLocateLegacyContext(src, nullptr);
     if (!dc || !sc) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(dc, sizeof(CONTEXT), &st) || !tt_probe_read_range(sc, sizeof(CONTEXT), &st)) return st;
     tt_context_copy(dc, sc, flags);
     constexpr ULONG kXState = CONTEXT_ARCH | 0x40u;
     if ((flags & kXState) == kXState) {
@@ -1530,6 +1632,7 @@ struct WOW64_CPU_AREA_INFO_ {
     USHORT Machine;
     void *CpuAreaEnd;
 };
+static_assert(sizeof(WOW64_CPU_AREA_INFO_) == (TT_64 ? 48 : 28), "WOW64_CPU_AREA_INFO ABI");
 
 static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG reserved, WOW64_CPU_AREA_INFO_ *info)
 {
@@ -1636,7 +1739,10 @@ static WINAPI ULONG tt_RtlDosSearchPath_U(const WCHAR *paths, const WCHAR *searc
     if (!spw) return 0;
     DWORD wcap = buf_bytes / sizeof(WCHAR);
     if (buffer && wcap && !tt_probe_write_range(buffer, (size_t)wcap * sizeof(WCHAR), &st)) return 0;
+    if (file_part && !tt_probe_write_range(file_part, sizeof(WCHAR *), &st)) return 0;
+    DWORD saved_err = tt_get_last_error();
     DWORD got = spw(paths, search, ext, wcap, buffer, file_part);
+    tt_set_last_error(saved_err);
     return got * sizeof(WCHAR);
 }
 
@@ -1652,13 +1758,11 @@ static WINAPI void *tt_RtlAddressInSectionTable(const void *nt_hdr, void *base, 
     const BYTE *sec = h + 24 + opt_sz;
     if (nsec && !tt_probe_read_range(sec, (size_t)nsec * 40, &st)) return nullptr;
     for (USHORT i = 0; i < nsec; i++, sec += 40) {
-        DWORD vsize = 0, vaddr = 0, rsize = 0, rptr = 0;
-        memcpy(&vsize, sec + 8, 4);
+        DWORD vaddr = 0, rsize = 0, rptr = 0;
         memcpy(&vaddr, sec + 12, 4);
         memcpy(&rsize, sec + 16, 4);
         memcpy(&rptr,  sec + 20, 4);
-        DWORD span = vsize ? vsize : rsize;
-        if (rva >= vaddr && rva < vaddr + span) {
+        if (rva >= vaddr && rva - vaddr < rsize) {
             return (BYTE *)base + rptr + (rva - vaddr);
         }
     }
@@ -1673,6 +1777,7 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     NTSTATUS st = ST_SUCCESS;
     if (!count) return ST_SUCCESS;
     if (!tids) return ST_INVALID_PARAMETER;
+    if ((size_t)count > SIZE_MAX / sizeof(HANDLE) || count > 65536u) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(tids, (size_t)count * sizeof(HANDLE), &st)) return st;
     /* Validate all thread IDs first before alerting any (atomic validation like Windows/Wine) */
     std::vector<HANDLE> copy(tids, tids + count);
@@ -1743,15 +1848,21 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
 {
     NTSTATUS st = ST_SUCCESS;
     if (!commit_align || !reserve_align || !stack) return ST_INVALID_PARAMETER;
+    if ((commit_align & (commit_align - 1u)) != 0 || (reserve_align & (reserve_align - 1u)) != 0)
+        return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(stack, sizeof(INITIAL_TEB_), &st)) return st;
     if (!reserve) reserve = 0x100000;
     if (!commit) commit = 0x10000;
+    if (reserve > SIZE_MAX - (reserve_align - 1u) || commit > SIZE_MAX - (commit_align - 1u))
+        return ST_INVALID_PARAMETER;
     reserve = (reserve + reserve_align - 1u) & ~(reserve_align - 1u);
     commit  = (commit  + commit_align  - 1u) & ~(commit_align  - 1u);
     if (reserve < commit) reserve = commit;
     if (reserve < 0x100000) reserve = 0x100000;
+    if (reserve > SIZE_MAX - (SIZE_T)0xFFFFu) return ST_INVALID_PARAMETER;
     reserve = (reserve + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
     LOOKUP_API(valloc, "ntdll", NtAllocateVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG));
+    LOOKUP_API(vfree,  "ntdll", NtFreeVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, SIZE_T *, ULONG));
     if (!valloc) return ST_NOT_IMPLEMENTED;
     void *base = nullptr;
     SIZE_T rsz = reserve;
@@ -1759,10 +1870,16 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
     if (ret) return ret;
     void *guard = (BYTE *)base + 4096;
     SIZE_T gsz = 4096;
-    valloc((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
-    void *comm = (BYTE *)base + 8192;
-    SIZE_T csz = reserve - 8192;
-    valloc((HANDLE)(LONG_PTR)-1, &comm, 0, &csz, 0x1000, 0x04);
+    ret = valloc((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
+    if (!ret) {
+        void *comm = (BYTE *)base + 8192;
+        SIZE_T csz = reserve - 8192;
+        ret = valloc((HANDLE)(LONG_PTR)-1, &comm, 0, &csz, 0x1000, 0x04);
+    }
+    if (ret) {
+        if (vfree) { void *fb = base; SIZE_T fsz = 0; vfree((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000); }
+        return ret;
+    }
     stack->OldStackBase = nullptr;
     stack->OldStackLimit = nullptr;
     stack->DeallocationStack = base;
@@ -1839,21 +1956,20 @@ static WINAPI DWORD tt_RtlConvertDeviceFamilyInfoToString(DWORD *family_sz, DWOR
     if (!family_sz || !form_sz) return (DWORD)ST_INVALID_PARAMETER;
     DWORD fsz = 0, dsz = 0;
     if (!tt_probe_read_val(family_sz, &fsz, &st) || !tt_probe_read_val(form_sz, &dsz, &st)) return (DWORD)st;
+    if (!tt_probe_write_range(family_sz, sizeof(DWORD), &st) || !tt_probe_write_range(form_sz, sizeof(DWORD), &st)) return (DWORD)st;
     static const char16_t kDesktop[] = u"Windows.Desktop";
     static const char16_t kUnknown[] = u"Unknown";
     DWORD need_f = sizeof(kDesktop);
     DWORD need_d = sizeof(kUnknown);
     if (fsz < need_f || dsz < need_d) {
-        *family_sz = need_f;
-        *form_sz = need_d;
+        if (!tt_probe_write_val(family_sz, need_f, &st) || !tt_probe_write_val(form_sz, need_d, &st)) return (DWORD)st;
         return (DWORD)ST_BUFFER_TOO_SMALL;
     }
     if (!family || !form) return (DWORD)ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(family, need_f, &st) || !tt_probe_write_range(form, need_d, &st)) return (DWORD)st;
     memcpy(family, kDesktop, need_f);
     memcpy(form, kUnknown, need_d);
-    *family_sz = need_f;
-    *form_sz = need_d;
+    if (!tt_probe_write_val(family_sz, need_f, &st) || !tt_probe_write_val(form_sz, need_d, &st)) return (DWORD)st;
     return ST_SUCCESS;
 }
 
@@ -1894,10 +2010,18 @@ static WINAPI ULONG tt_RtlGetNtGlobalFlags(void)
 
 static WINAPI void tt_RtlAssert(void *failed_assertion, void *file_name, ULONG line_number, const char *message)
 {
-    TT_TRACE("RtlAssert: %s at %s:%lu (%s)\n",
-             failed_assertion ? (const char *)failed_assertion : "(null)",
-             file_name ? (const char *)file_name : "(null)",
-             (unsigned long)line_number, message ? message : "");
+    auto safe_copy = [](const void *src, char *dst, size_t cap, const char *fallback) {
+        if (!src) { snprintf(dst, cap, "%s", fallback); return; }
+        size_t n = 0;
+        if (!tt_safe_strnlen(src, 1, cap - 1, &n)) { snprintf(dst, cap, "<bad-ptr>"); return; }
+        memcpy(dst, src, n);
+        dst[n] = 0;
+    };
+    char a_buf[128], f_buf[128], m_buf[128];
+    safe_copy(failed_assertion, a_buf, sizeof(a_buf), "(null)");
+    safe_copy(file_name, f_buf, sizeof(f_buf), "(null)");
+    safe_copy(message, m_buf, sizeof(m_buf), "");
+    TT_TRACE("RtlAssert: %s at %s:%lu (%s)\n", a_buf, f_buf, (unsigned long)line_number, m_buf);
 }
 
 static WINAPI void tt_RtlCopyMemoryNonTemporal(void *dst, const void *src, SIZE_T len)
@@ -1905,11 +2029,10 @@ static WINAPI void tt_RtlCopyMemoryNonTemporal(void *dst, const void *src, SIZE_
     if (len && dst && src) memmove(dst, src, len);
 }
 
+extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 static WINAPI ULONG tt_RtlNtStatusToDosErrorNoTeb(NTSTATUS status)
 {
-    /* Same mapping as RtlNtStatusToDosError without touching TEB->LastStatusValue */
-    LOOKUP_API(fn, "kernel32", RtlNtStatusToDosError, ULONG (WINAPI *)(NTSTATUS));
-    return fn ? fn(status) : 317u; /* ERROR_MR_MID_NOT_FOUND */
+    return tt_ntstatus_to_dos_error(status);
 }
 
 static WINAPI BOOLEAN tt_RtlIsEcCode(ULONG_PTR addr)

@@ -728,6 +728,225 @@ static void test_time_context_heap_tp_actctx_misc(void)
     DeleteCriticalSection(&cs);
 }
 
+static int g_qreg_del_count = 0;
+static NTSTATUS WINAPI qreg_del_cb(const WCHAR *name, ULONG type, void *data, ULONG len, void *ctx, void *ectx)
+{
+    (void)name; (void)type; (void)data; (void)len; (void)ctx; (void)ectx;
+    g_qreg_del_count++;
+    return 0;
+}
+
+static void test_review_regressions(void)
+{
+    /* C1: XPRESS 32-bit dp+len overflow & RtlDecompressFragment offset+size overflow + M7 LZNT1 bad sig */
+    NTSTATUS (WINAPI *pDecomp)(USHORT, BYTE *, ULONG, BYTE *, ULONG, ULONG *) = (void *)GET_PROC(g_ntdll, RtlDecompressBuffer);
+    NTSTATUS (WINAPI *pDecompFrag)(USHORT, BYTE *, ULONG, BYTE *, ULONG, ULONG, ULONG *, void *) = (void *)GET_PROC(g_ntdll, RtlDecompressFragment);
+    {
+        /* XPRESS stream: flags = 0x0FFFFFFF (4 literals then match: bits 31..28 = 0, bit 27 = 1),
+         * match token: disp=1 (0<<3), len=7 (7), nibble=0x0F, byte=0xFF, word=0x0000, u32=0xFFFFFFFC */
+        BYTE bad_xpress[4 + 4 + 2 + 1 + 1 + 2 + 4];
+        ULONG flags = 0x08000000u; /* bits 31,30,29,28 = 0 (4 literals), bit 27 = 1 (match) */
+        memcpy(bad_xpress + 0, &flags, 4);
+        bad_xpress[4] = 'A'; bad_xpress[5] = 'B'; bad_xpress[6] = 'C'; bad_xpress[7] = 'D';
+        WORD tok = 0x0007u; memcpy(bad_xpress + 8, &tok, 2);
+        bad_xpress[10] = 0x0Fu;
+        bad_xpress[11] = 0xFFu;
+        WORD zw = 0; memcpy(bad_xpress + 12, &zw, 2);
+        ULONG wrap_len = 0xFFFFFFFCu; memcpy(bad_xpress + 14, &wrap_len, 4);
+        BYTE out[64] = {0}; ULONG flen = 0;
+        CHECK(pDecomp(3 /* XPRESS */, out, sizeof(out), bad_xpress, sizeof(bad_xpress), &flen) == (NTSTATUS)0xC0000242,
+              "C1: XPRESS dp+len 32-bit overflow rejected");
+        CHECK(pDecompFrag(3, out, 0x100, bad_xpress, sizeof(bad_xpress), 0xFFFFFFF0u, &flen, NULL) == (NTSTATUS)0xC000000D,
+              "C1: RtlDecompressFragment offset+size wrap rejected");
+        BYTE bad_lznt1[4] = { 0x01, 0x40, 'x', 'y' }; /* signature bits != 0x3000 */
+        CHECK(pDecomp(2 /* LZNT1 */, out, sizeof(out), bad_lznt1, sizeof(bad_lznt1), &flen) == (NTSTATUS)0xC0000242,
+              "M7: LZNT1 invalid chunk signature rejected");
+    }
+
+    /* C2/C3/C4: Security Descriptor regressions */
+    BOOLEAN (WINAPI *pValidRel)(const void *, ULONG, DWORD) = (void *)GET_PROC(g_ntdll, RtlValidRelativeSecurityDescriptor);
+    ULONG (WINAPI *pLenSD)(const void *) = (void *)GET_PROC(g_ntdll, RtlLengthSecurityDescriptor);
+    NTSTATUS (WINAPI *pCopySD)(const void *, void *) = (void *)GET_PROC(g_ntdll, RtlCopySecurityDescriptor);
+    NTSTATUS (WINAPI *pMakeRel)(const void *, void *, DWORD *) = (void *)GET_PROC(g_ntdll, RtlMakeSelfRelativeSD);
+    NTSTATUS (WINAPI *pGetOwner)(const void *, void **, BOOLEAN *) = (void *)GET_PROC(g_ntdll, RtlGetOwnerSecurityDescriptor);
+    BOOLEAN (WINAPI *pEqSid)(const void *, const void *) = (void *)GET_PROC(g_ntdll, RtlEqualSid);
+    {
+        /* C3: 32-bit offset wrap in RtlValidRelativeSecurityDescriptor */
+        BYTE crafted[64]; memset(crafted, 0, sizeof(crafted));
+        crafted[0] = 1; /* Revision */
+        *(WORD *)(crafted + 2) = 0x8000u; /* SE_SELF_RELATIVE */
+        *(DWORD *)(crafted + 4) = 0xFFFFFFFCu; /* Owner offset wraps +8 -> 4 */
+        CHECK(!pValidRel(crafted, sizeof(crafted), 1), "C3: RtlValidRelativeSecurityDescriptor 32-bit wrap rejected");
+
+        /* C2: Non-contiguous self-relative SD copy compacts into exact RtlLengthSecurityDescriptor buffer */
+        BYTE sparse[128]; memset(sparse, 0, sizeof(sparse));
+        sparse[0] = 1;
+        *(WORD *)(sparse + 2) = 0x8000u; /* SE_SELF_RELATIVE */
+        *(DWORD *)(sparse + 4) = 64u; /* Owner at offset 64 (44-byte gap after 20-byte header) */
+        BYTE *osid = sparse + 64;
+        osid[0] = 1; osid[1] = 1; osid[7] = 5; *(DWORD *)(osid + 8) = 18; /* S-1-5-18 */
+        ULONG compact_len = pLenSD(sparse);
+        CHECK(compact_len == 20 + 12, "C2: RtlLengthSecurityDescriptor returns compacted length");
+        BYTE *dst = (BYTE *)malloc(compact_len + 16);
+        memset(dst, 0xA5, compact_len + 16);
+        CHECK(pCopySD(sparse, dst) == 0, "C2: RtlCopySecurityDescriptor on non-contiguous SD");
+        CHECK(pValidRel(dst, compact_len, 1), "C2: copied compacted SD is valid");
+        void *got_owner = NULL; BOOLEAN def = FALSE;
+        CHECK(pGetOwner(dst, &got_owner, &def) == 0 && got_owner && pEqSid(got_owner, osid), "C2: copied owner matches");
+        /* Verify canary past compact_len untouched */
+        int canary_ok = 1;
+        for (ULONG i = compact_len; i < compact_len + 16; i++) if (dst[i] != 0xA5) canary_ok = 0;
+        CHECK(canary_ok, "C2: no OOB write past compact_len");
+        free(dst);
+
+        /* C4: Unprobed bad len pointer returns STATUS_ACCESS_VIOLATION */
+        CHECK(pMakeRel(sparse, NULL, (DWORD *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005,
+              "C4: RtlMakeSelfRelativeSD bad len ptr -> STATUS_ACCESS_VIOLATION");
+    }
+
+    /* H1: RtlpWaitForCriticalSection / RtlpUnWaitCriticalSection does NOT alias Enter/LeaveCriticalSection */
+    {
+        NTSTATUS (WINAPI *pWaitCS)(CRITICAL_SECTION *) = (void *)GET_PROC(g_ntdll, RtlpWaitForCriticalSection);
+        NTSTATUS (WINAPI *pUnWaitCS)(CRITICAL_SECTION *) = (void *)GET_PROC(g_ntdll, RtlpUnWaitCriticalSection);
+        CRITICAL_SECTION cs;
+        InitializeCriticalSection(&cs);
+        /* UnWait on unlocked CS must NOT corrupt CS_FUTEX and deadlock EnterCriticalSection */
+        CHECK(pUnWaitCS(&cs) == 0, "H1: RtlpUnWaitCriticalSection on unlocked CS");
+        EnterCriticalSection(&cs);
+        CHECK(pWaitCS(&cs) == 0, "H1: RtlpWaitForCriticalSection consumes dedicated sem while CS held");
+        LeaveCriticalSection(&cs);
+        CHECK(TryEnterCriticalSection(&cs), "H1: TryEnterCriticalSection still works cleanly");
+        LeaveCriticalSection(&cs);
+        DeleteCriticalSection(&cs);
+    }
+
+    /* H3: RTL_HANDLE_TABLE multi-page non-power-of-two HandleSize (24) + double-free / bad-ptr rejection */
+    {
+        void (WINAPI *pInitHT)(ULONG, ULONG, void *) = (void *)GET_PROC(g_ntdll, RtlInitializeHandleTable);
+        NTSTATUS (WINAPI *pDestHT)(void *) = (void *)GET_PROC(g_ntdll, RtlDestroyHandleTable);
+        void *(WINAPI *pAllocH)(void *, ULONG *) = (void *)GET_PROC(g_ntdll, RtlAllocateHandle);
+        BOOLEAN (WINAPI *pFreeH)(void *, void *) = (void *)GET_PROC(g_ntdll, RtlFreeHandle);
+        BOOLEAN (WINAPI *pValidH)(const void *, const void *) = (void *)GET_PROC(g_ntdll, RtlIsValidHandle);
+        BOOLEAN (WINAPI *pValidIH)(const void *, ULONG, void **) = (void *)GET_PROC(g_ntdll, RtlIsValidIndexHandle);
+        struct { ULONG max_cnt, hsz, un[2]; void *nf, *fh, *rm, *mh; } ht;
+        pInitHT(400, 24, &ht);
+        void *hs[250];
+        int all_ok = 1;
+        for (int i = 0; i < 250; i++) {
+            ULONG idx = 0xFFFFFFFFu;
+            hs[i] = pAllocH(&ht, &idx);
+            if (!hs[i] || idx != (ULONG)i) { all_ok = 0; break; }
+            *(uintptr_t *)hs[i] = 1; /* RTL_HANDLE_ALLOCATED */
+            void *got = NULL;
+            if (!pValidH(&ht, hs[i]) || !pValidIH(&ht, (ULONG)i, &got) || got != hs[i]) { all_ok = 0; break; }
+        }
+        CHECK(all_ok, "H3: RTL_HANDLE_TABLE 250 handles of size 24 across 3 pages all valid");
+        CHECK(pFreeH(&ht, hs[170]) == TRUE, "H3: RtlFreeHandle first free succeeds");
+        CHECK(pFreeH(&ht, hs[170]) == FALSE, "H3: RtlFreeHandle double-free rejected");
+        int bogus_local = 0;
+        CHECK(pFreeH(&ht, &bogus_local) == FALSE, "H3: RtlFreeHandle out-of-range ptr rejected");
+        CHECK(pDestHT(&ht) == 0, "H3: RtlDestroyHandleTable");
+    }
+
+    /* H4: NlsAnsiCodePage matches GetACP() */
+    {
+        const USHORT *pAcp = (const USHORT *)GetProcAddress(g_ntdll, "NlsAnsiCodePage");
+        CHECK(pAcp && *pAcp == (USHORT)GetACP(), "H4: NlsAnsiCodePage matches GetACP()");
+    }
+
+    /* H5: RtlNtStatusToDosErrorNoTeb does NOT overwrite TEB->LastStatusValue */
+    {
+        ULONG (WINAPI *pWithTeb)(NTSTATUS) = (void *)GET_PROC(g_ntdll, RtlNtStatusToDosError);
+        ULONG (WINAPI *pNoTeb)(NTSTATUS) = (void *)GET_PROC(g_ntdll, RtlNtStatusToDosErrorNoTeb);
+        NTSTATUS (WINAPI *pGetLastNt)(void) = (void *)GET_PROC(g_ntdll, RtlGetLastNtStatus);
+        CHECK(pWithTeb((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED, "H5: seed LastStatusValue");
+        CHECK(pGetLastNt() == (NTSTATUS)0xC0000022, "H5: LastStatusValue seeded");
+        CHECK(pNoTeb((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND, "H5: RtlNtStatusToDosErrorNoTeb maps error");
+        CHECK(pGetLastNt() == (NTSTATUS)0xC0000022, "H5: RtlNtStatusToDosErrorNoTeb preserved LastStatusValue");
+    }
+
+    /* C5/H6/M3: Registry regressions (RtlpNtQueryValueKey wrap, SUBKEY, direct bin bounds, DELETE, CheckRegistryKey handle) */
+    {
+        NTSTATUS (WINAPI *pChkKey)(ULONG, WCHAR *) = (void *)GET_PROC(g_ntdll, RtlCheckRegistryKey);
+        NTSTATUS (WINAPI *pQryValKey)(HANDLE, ULONG *, BYTE *, DWORD *, void *) = (void *)GET_PROC(g_ntdll, RtlpNtQueryValueKey);
+        NTSTATUS (WINAPI *pQryVals)(ULONG, const WCHAR *, void *, void *, void *) = (void *)GET_PROC(g_ntdll, RtlQueryRegistryValues);
+        CHECK(pChkKey(0x40000000u /* RTL_REGISTRY_HANDLE */, NULL) == (NTSTATUS)0xC0000008,
+              "M3: RtlCheckRegistryKey(HANDLE, NULL) -> STATUS_INVALID_HANDLE");
+        HKEY hk = NULL, sub = NULL;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest452Reg", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == 0) {
+            BYTE bdata[8] = {1,2,3,4,5,6,7,8};
+            RegSetValueExW(hk, L"", 0, REG_BINARY, bdata, sizeof(bdata));
+            RegSetValueExW(hk, L"BinVal", 0, REG_BINARY, bdata, sizeof(bdata));
+            RegSetValueExW(hk, L"DelA", 0, REG_DWORD, bdata, 4);
+            RegSetValueExW(hk, L"DelB", 0, REG_DWORD, bdata, 4);
+            if (RegCreateKeyExW(hk, L"ChildSub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL) == 0) {
+                DWORD cv = 0x55AAu;
+                RegSetValueExW(sub, L"SubDw", 0, REG_DWORD, (const BYTE *)&cv, sizeof(cv));
+                RegCloseKey(sub);
+            }
+            /* C5: RtlpNtQueryValueKey with huge *result_len = 0xFFFFFFFC */
+            DWORD huge_len = 0xFFFFFFFCu; ULONG rtype = 0; BYTE outb[16] = {0};
+            CHECK(pQryValKey(hk, &rtype, outb, &huge_len, NULL) == 0 && huge_len == 8 && outb[7] == 8,
+                  "C5: RtlpNtQueryValueKey huge cap does not wrap");
+            /* H6: direct binary overflow check (cap=10 < 8+8=16 -> STATUS_BUFFER_TOO_SMALL, canary intact) */
+            struct { void *cb; ULONG flags; const WCHAR *name; void *ctx; ULONG dt; void *dd; ULONG dl; } tbl[3];
+            memset(tbl, 0, sizeof(tbl));
+            BYTE binbuf[32]; memset(binbuf, 0xCC, sizeof(binbuf));
+            *(LONG *)binbuf = 10; /* needs 8 + 8 = 16 */
+            tbl[0].flags = 0x20u; /* DIRECT */
+            tbl[0].name = L"BinVal";
+            tbl[0].ctx = binbuf;
+            CHECK(pQryVals(0x40000000u, (const WCHAR *)hk, tbl, NULL, NULL) == (NTSTATUS)0xC0000023,
+                  "H6: direct binary cap=10 for 8B data returns STATUS_BUFFER_TOO_SMALL");
+            CHECK(binbuf[10] == 0xCC && binbuf[15] == 0xCC, "H6: no 8-byte binary buffer overflow");
+            /* H6: RTL_QUERY_REGISTRY_SUBKEY relative to topkey */
+            DWORD sub_out = 0;
+            memset(tbl, 0, sizeof(tbl));
+            tbl[0].flags = 0x01u | 0x08u; /* SUBKEY | NOVALUE */
+            tbl[0].name = L"ChildSub";
+            tbl[1].flags = 0x20u; /* DIRECT */
+            tbl[1].name = L"SubDw";
+            tbl[1].ctx = &sub_out;
+            CHECK(pQryVals(0x40000000u, (const WCHAR *)hk, tbl, NULL, NULL) == 0 && sub_out == 0x55AAu,
+                  "H6: RTL_QUERY_REGISTRY_SUBKEY opens relative to topkey");
+            /* H6: RTL_QUERY_REGISTRY_DELETE enumerates & deletes all values without skipping */
+            HKEY dhk = NULL;
+            if (RegCreateKeyExW(hk, L"DelSub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &dhk, NULL) == 0) {
+                DWORD v1 = 1, v2 = 2;
+                RegSetValueExW(dhk, L"V1", 0, REG_DWORD, (const BYTE *)&v1, 4);
+                RegSetValueExW(dhk, L"V2", 0, REG_DWORD, (const BYTE *)&v2, 4);
+                g_qreg_del_count = 0;
+                memset(tbl, 0, sizeof(tbl));
+                tbl[0].cb = (void *)qreg_del_cb;
+                tbl[0].flags = 0x40u; /* DELETE */
+                tbl[0].name = NULL;
+                CHECK(pQryVals(0x40000000u, (const WCHAR *)dhk, tbl, NULL, NULL) == 0 && g_qreg_del_count == 2,
+                      "H6: RTL_QUERY_REGISTRY_DELETE visits & deletes all values without skipping");
+                RegCloseKey(dhk);
+            }
+            RegDeleteKeyW(hk, L"ChildSub");
+            RegDeleteKeyW(hk, L"DelSub");
+            RegCloseKey(hk);
+            RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaTest452Reg");
+        }
+    }
+
+    /* M8: RtlLcidToLocaleName size query writes str->Length */
+    {
+        NTSTATUS (WINAPI *pLcid2Name)(DWORD, UNICODE_STRING *, ULONG, BOOLEAN) = (void *)GET_PROC(g_ntdll, RtlLcidToLocaleName);
+        UNICODE_STRING u = { 0, 0, NULL };
+        CHECK(pLcid2Name(0x0409, &u, 0, FALSE) == (NTSTATUS)0xC0000023 && u.Length > 0,
+              "M8: RtlLcidToLocaleName size query writes Length");
+    }
+
+    /* M1: RtlFreeActivationContextStack(NULL) is a no-op */
+    {
+        void (WINAPI *pFreeStack)(void *) = (void *)GET_PROC(g_ntdll, RtlFreeActivationContextStack);
+        pFreeStack(NULL);
+        CHECK(1, "M1: RtlFreeActivationContextStack(NULL) is a safe no-op");
+    }
+}
+
 int main(void)
 {
     g_ntdll = GetModuleHandleA("ntdll.dll");
@@ -741,6 +960,7 @@ int main(void)
     test_nls_oem_locale_idn();
     test_registry();
     test_time_context_heap_tp_actctx_misc();
+    test_review_regressions();
 
     if (g_fail) {
         fprintf(stderr, "P3_NTDLL_452 FAILED (%d errors)\n", g_fail);

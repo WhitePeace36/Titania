@@ -28,9 +28,8 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 }
 /* NTSTATUS -> Win32 error for the statuses Titania and applications produce; Windows answers
  * ERROR_MR_MID_NOT_FOUND (317) for unmapped codes. FACILITY_NTWIN32 statuses carry the error itself. */
-static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
 {
-    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
     static const struct { DWORD st; WORD err; } map[] = {
         { 0x00000103, 997 },  /* PENDING -> IO_PENDING */
         { 0x80000002, 998 },  /* DATATYPE_MISALIGNMENT -> NOACCESS */
@@ -138,6 +137,11 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
     size_t lo = 0, hi = sizeof map / sizeof *map;
     while (lo < hi) { size_t m = (lo + hi) / 2; if (map[m].st == u) return map[m].err; if (map[m].st < u) lo = m + 1; else hi = m; }
     return 317;   /* ERROR_MR_MID_NOT_FOUND */
+}
+static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
+{
+    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
+    return tt_ntstatus_to_dos_error(s);
 }
 
 /* ------------------------------------------------------------------ time */

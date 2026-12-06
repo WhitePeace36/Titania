@@ -43,23 +43,12 @@ struct NLSTABLEINFO_ {
     USHORT      *LowerCaseTable;
 };
 
-/* Exported NLS globals (updated when RtlResetRtlTranslations is called or initialized on load) */
+/* Exported NLS globals (synced by tt_nls_codepage_sync() from tt_codepage_init() and RtlResetRtlTranslations) */
 USHORT  g_NlsAnsiCodePage     = 1252;
 BOOLEAN g_NlsMbCodePageTag    = 0;
 BOOLEAN g_NlsMbOemCodePageTag = 0;
 
 pthread_mutex_t g_nls_lock = PTHREAD_MUTEX_INITIALIZER;
-bool g_nls_custom_active = false;
-NLSTABLEINFO_ g_nls_info = {};
-
-__attribute__((constructor)) static void init_nls_globals(void)
-{
-    g_NlsAnsiCodePage = (USHORT)tt_acp;
-    const cp_table *at = tt_cp_find(tt_acp);
-    const cp_table *ot = tt_cp_find(tt_oemcp);
-    g_NlsMbCodePageTag    = (at && at->maxchar > 1) ? 1 : 0;
-    g_NlsMbOemCodePageTag = (ot && ot->maxchar > 1) ? 1 : 0;
-}
 
 static inline WCHAR upcase_w(WCHAR c)
 {
@@ -271,6 +260,7 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
     UNICODE_STRING u = {};
     STRING_ d = {};
     if (!tt_probe_read_val(src, &u, &st) || !tt_probe_read_val(dst, &d, &st)) return st;
+    if (!tt_probe_write_range(dst, sizeof(*dst), &st)) return st;
     if (u.Length && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &st))) return st ? st : ST_ACCESS_VIOLATION;
     DWORD raw = cp_wc_to_mb(cp, nullptr, 0, u.Buffer, u.Length / 2, upcase);
     DWORD need = raw + (nul_terminate ? 1u : 0u);
@@ -281,9 +271,10 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
         if (!buf) return ST_NO_MEMORY;
         if (raw) cp_wc_to_mb(cp, buf, raw, u.Buffer, u.Length / 2, upcase);
         if (nul_terminate) buf[raw] = 0;
-        dst->Length = (USHORT)raw;
-        dst->MaximumLength = (USHORT)need;
-        dst->Buffer = buf;
+        d.Length = (USHORT)raw;
+        d.MaximumLength = (USHORT)need;
+        d.Buffer = buf;
+        memcpy(dst, &d, sizeof(d));
         return ST_SUCCESS;
     }
     if (d.MaximumLength < need) {
@@ -332,6 +323,17 @@ static bool locale_is_neutral(const tt_nls_locale *loc)
 
 } // namespace
 
+void tt_nls_codepage_sync(void)
+{
+    pthread_mutex_lock(&g_nls_lock);
+    g_NlsAnsiCodePage = (USHORT)tt_acp;
+    const cp_table *at = tt_cp_find(tt_acp);
+    const cp_table *ot = tt_cp_find(tt_oemcp);
+    g_NlsMbCodePageTag    = (at && at->maxchar > 1) ? 1 : 0;
+    g_NlsMbOemCodePageTag = (ot && ot->maxchar > 1) ? 1 : 0;
+    pthread_mutex_unlock(&g_nls_lock);
+}
+
 /* ================================================================== NLS table init */
 
 static WINAPI void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *info)
@@ -351,6 +353,7 @@ static WINAPI void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *info)
         return;
     }
     USHORT hdr_size = ptr[0];
+    if (hdr_size < 13) return;
     info->CodePage             = ptr[1];
     info->MaximumCharacterSize = ptr[2];
     info->DefaultChar          = ptr[3];
@@ -359,12 +362,21 @@ static WINAPI void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *info)
     info->TransUniDefaultChar  = ptr[6];
     memcpy(info->LeadByte, ptr + 7, sizeof(info->LeadByte));
     USHORT *p = ptr + hdr_size;
+    if (!tt_probe_read_range(p, 258 * sizeof(USHORT), &st)) return;
     info->WideCharTable  = p + p[0] + 1;
     info->MultiByteTable = ++p;
     p += 256;
-    if (*p++) p += 256; /* optional OEM glyph table */
+    USHORT oem_flag = 0;
+    if (!tt_probe_read_val(p, &oem_flag, &st)) return;
+    p++;
+    if (oem_flag) {
+        if (!tt_probe_read_range(p, 257 * sizeof(USHORT), &st)) return;
+        p += 256; /* optional OEM glyph table */
+    }
+    USHORT dbcs_cnt = 0;
+    if (!tt_probe_read_val(p, &dbcs_cnt, &st)) return;
     info->DBCSRanges = p;
-    if (*p) {
+    if (dbcs_cnt) {
         info->DBCSCodePage = 1;
         info->DBCSOffsets  = p + 1;
     } else {
@@ -393,8 +405,6 @@ static WINAPI void tt_RtlResetRtlTranslations(const NLSTABLEINFO_ *info)
     NTSTATUS st = ST_SUCCESS;
     if (!info || !tt_probe_read_range(info, sizeof(NLSTABLEINFO_), &st)) return;
     pthread_mutex_lock(&g_nls_lock);
-    g_nls_info = *info;
-    g_nls_custom_active = true;
     g_NlsAnsiCodePage     = info->AnsiTableInfo.CodePage;
     g_NlsMbCodePageTag    = (BOOLEAN)(info->AnsiTableInfo.DBCSCodePage != 0);
     g_NlsMbOemCodePageTag = (BOOLEAN)(info->OemTableInfo.DBCSCodePage != 0);
@@ -405,7 +415,7 @@ static WINAPI NTSTATUS tt_RtlGetLocaleFileMappingAddress(void **ptr, DWORD *lcid
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ptr || !lcid) return ST_INVALID_PARAMETER;
-    /* Synthesize a valid minimal locale mapping header on first call and cache it */
+    /* Synthesize a valid minimal locale.nls mapping header on first call and cache it */
     static void *cached_map = nullptr;
     static DWORD cached_lcid = 0;
     static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -413,6 +423,13 @@ static WINAPI NTSTATUS tt_RtlGetLocaleFileMappingAddress(void **ptr, DWORD *lcid
     if (!cached_map) {
         cached_map = tt_heap_alloc(4096, true);
         cached_lcid = tt_nls_lcid(tt_nls_user());
+        if (cached_map) {
+            DWORD *hdr = (DWORD *)cached_map;
+            hdr[0] = 0x00010000u; /* FormatVersion */
+            hdr[1] = 0x00000040u; /* HeaderSize */
+            hdr[2] = 0x00000001u; /* LocaleCount */
+            hdr[3] = cached_lcid; /* DefaultLcid */
+        }
     }
     void *m = cached_map;
     DWORD lc = cached_lcid;
@@ -432,6 +449,7 @@ static WINAPI WCHAR tt_RtlAnsiCharToUnicodeChar(char **ansi)
     if (!ansi) return 0;
     char *p = nullptr;
     if (!tt_probe_read_val(ansi, &p, &st) || !p) return 0;
+    if (!tt_probe_write_range(ansi, sizeof(*ansi), &st)) return 0;
     unsigned char ch = 0;
     if (!tt_probe_read_val((const unsigned char *)p, &ch, &st)) return 0;
     if (tt_acp == 65001) {
@@ -450,15 +468,14 @@ static WINAPI WCHAR tt_RtlAnsiCharToUnicodeChar(char **ansi)
     if (!t) { *ansi = p + 1; return (WCHAR)ch; }
     if (t->maxchar > 1 && tt_cp_lead(t, ch)) {
         char pair[2] = { (char)ch, 0 };
-        if (tt_probe_read_range(p, 2, &st)) {
-            pair[1] = p[1];
-            WCHAR out = 0;
-            if (tt_cp_mbstowcs(t, 0, pair, 2, &out, 1) > 0) {
-                *ansi = p + 2;
-                return out;
-            }
+        if (!tt_probe_read_range(p, 2, &st)) {
+            *ansi = p + 1;
+            return t->defwc;
         }
+        pair[1] = p[1];
+        WCHAR out = 0;
         *ansi = p + 2;
+        if (tt_cp_mbstowcs(t, 0, pair, 2, &out, 1) > 0) return out;
         return t->defwc;
     }
     *ansi = p + 1;
@@ -603,6 +620,7 @@ static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const
     STRING_ s = {};
     UNICODE_STRING d = {};
     if (!tt_probe_read_val(src, &s, &st) || !tt_probe_read_val(dst, &d, &st)) return st;
+    if (!tt_probe_write_range(dst, sizeof(*dst), &st)) return st;
     if (s.Length && (!s.Buffer || !tt_probe_read_range(s.Buffer, s.Length, &st))) return st ? st : ST_ACCESS_VIOLATION;
     DWORD wchars = s.Length ? cp_mb_to_wc(tt_oemcp, nullptr, 0, s.Buffer, s.Length) : 0;
     DWORD bytes = wchars * sizeof(WCHAR);
@@ -613,9 +631,10 @@ static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const
         if (!buf) return ST_NO_MEMORY;
         if (wchars) cp_mb_to_wc(tt_oemcp, buf, wchars, s.Buffer, s.Length);
         buf[wchars] = 0;
-        dst->Length = (USHORT)bytes;
-        dst->MaximumLength = (USHORT)need;
-        dst->Buffer = buf;
+        d.Length = (USHORT)bytes;
+        d.MaximumLength = (USHORT)need;
+        d.Buffer = buf;
+        memcpy(dst, &d, sizeof(d));
         return ST_SUCCESS;
     }
     if (d.MaximumLength < need) return ST_BUFFER_OVERFLOW;
@@ -661,6 +680,7 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
     if (!str) return ST_INVALID_PARAMETER_2;
     UNICODE_STRING d = {};
     if (!tt_probe_read_val(str, &d, &st)) return st;
+    if (!tt_probe_write_range(str, sizeof(*str), &st)) return st;
     if (lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED */) return ST_INVALID_PARAMETER_1;
     const tt_nls_locale *loc = nullptr;
     if (lcid == 0x0C00 /* LOCALE_CUSTOM_DEFAULT */ || lcid == 0x0400 /* LOCALE_USER_DEFAULT */) loc = tt_nls_user();
@@ -678,16 +698,17 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
         WCHAR *buf = (WCHAR *)tt_heap_alloc(need, false);
         if (!buf) return ST_NO_MEMORY;
         memcpy(buf, name, need);
-        str->Buffer = buf;
-        str->MaximumLength = (USHORT)need;
-        str->Length = (USHORT)bytes;
+        d.Buffer = buf;
+        d.MaximumLength = (USHORT)need;
+        d.Length = (USHORT)bytes;
+        memcpy(str, &d, sizeof(d));
         return ST_SUCCESS;
     }
+    str->Length = (USHORT)bytes;
     if (d.MaximumLength < need) return ST_BUFFER_TOO_SMALL;
     if (!d.Buffer) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(d.Buffer, need, &st)) return st;
     memcpy(d.Buffer, name, need);
-    str->Length = (USHORT)bytes;
     return ST_SUCCESS;
 }
 

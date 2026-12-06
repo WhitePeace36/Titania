@@ -342,10 +342,11 @@ struct emitter {
 };
 
 /* returns false with *err */
-bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow, std::u16string *res, DWORD *err)
+bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow, std::u16string *res, DWORD *err, bool has_width_override = false, ULONG width_override = 0)
 {
-    unsigned w = flags & F_WIDTH;
-    emitter em; em.width = w == F_WIDTH ? 0 : w;
+    unsigned w = has_width_override ? width_override : (flags & F_WIDTH);
+    bool ignore_breaks = has_width_override ? (w == 0xFFFFFFFFu) : (w == F_WIDTH);
+    emitter em; em.width = ignore_breaks ? 0 : w;
     unsigned last = 0;
     const char16_t *p = msg.c_str();
     while (*p) {
@@ -527,7 +528,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     size_t slen = 0;
     if (!tt_safe_wcsnlen(src, 65536, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     std::u16string msg((const char16_t *)src, slen);
-    DWORD fm_flags = (max_width & 0xFFu) | (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
+    DWORD fm_flags = (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
     args_t a;
     const args_t *ap = nullptr;
     if (args) {
@@ -542,7 +543,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     }
     std::u16string res;
     DWORD err = 0;
-    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err)) {
+    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width)) {
         return (NTSTATUS)0xC000000D;
     }
     ULONG need_bytes = (ULONG)((res.size() + 1) * sizeof(WCHAR));

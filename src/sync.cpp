@@ -2737,9 +2737,52 @@ TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)
     }
     return 0;
 }
+struct cs_rtl_sem { uint32_t count; uint32_t refs; };
+static pthread_mutex_t g_cs_sem_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<CRITICAL_SECTION *, cs_rtl_sem *> g_cs_sems;
+static uint32_t g_cs_sem_count = 0;
+
+static void cs_sem_release(cs_rtl_sem *s)
+{
+    if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) free(s);
+}
+static cs_rtl_sem *cs_sem_get(CRITICAL_SECTION *cs)
+{
+    pthread_mutex_lock(&g_cs_sem_lock);
+    cs_rtl_sem *&slot = g_cs_sems[cs];
+    if (!slot) {
+        slot = (cs_rtl_sem *)calloc(1, sizeof(cs_rtl_sem));
+        if (slot) {
+            slot->refs = 1; /* map's reference */
+            __atomic_store_n(&g_cs_sem_count, (uint32_t)g_cs_sems.size(), __ATOMIC_RELEASE);
+        }
+    }
+    cs_rtl_sem *s = slot;
+    if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_cs_sem_lock);
+    return s;
+}
+TT_COLD_FN static TT_NOSP uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
+{
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
+    cs_rtl_sem *drop = nullptr;
+    pthread_mutex_lock(&g_cs_sem_lock);
+    auto it = g_cs_sems.find(cs);
+    if (it != g_cs_sems.end()) {
+        drop = it->second;
+        g_cs_sems.erase(it);
+        __atomic_store_n(&g_cs_sem_count, (uint32_t)g_cs_sems.size(), __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_cs_sem_lock);
+    if (drop) cs_sem_release(drop);
+    return 0;
+}
+
 static WINAPI TT_NOSP void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
 {
     if (!cs) return;
+    if (__builtin_expect(__atomic_load_n(&g_cs_sem_count, __ATOMIC_RELAXED) != 0, 0))
+        TT_COLD_CALL(cs_delete_sem_slow, cs, 0);
     void *d = cs->DebugInfo;
     if (__builtin_expect(d && d != (void *)(LONG_PTR)-1, 0))
         TT_COLD_CALL(cs_delete_debug_slow, cs, d);
@@ -2800,15 +2843,18 @@ static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
     NTSTATUS st = 0;
     if (!cs) return (NTSTATUS)0xC000000D;
     if (!tt_probe_write_range(cs, sizeof(*cs), &st)) return st;
-    uint32_t *f = CS_FUTEX(cs);
+    cs_rtl_sem *s = cs_sem_get(cs);
+    if (!s) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
     for (;;) {
-        uint32_t cur = __atomic_load_n(f, __ATOMIC_ACQUIRE);
+        uint32_t cur = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
         if (cur > 0) {
-            if (__atomic_compare_exchange_n(f, &cur, cur - 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            if (__atomic_compare_exchange_n(&s->count, &cur, cur - 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                cs_sem_release(s);
                 return 0;
+            }
             continue;
         }
-        ms_futex_wait(f, 0, NULL);
+        ms_futex_wait(&s->count, 0, NULL);
     }
 }
 
@@ -2817,9 +2863,11 @@ static WINAPI NTSTATUS tt_RtlpUnWaitCriticalSection(CRITICAL_SECTION *cs)
     NTSTATUS st = 0;
     if (!cs) return (NTSTATUS)0xC000000D;
     if (!tt_probe_write_range(cs, sizeof(*cs), &st)) return st;
-    uint32_t *f = CS_FUTEX(cs);
-    __atomic_fetch_add(f, 1, __ATOMIC_RELEASE);
-    TT_COLD_CALL(cold_futex_wake_one, f, 0);
+    cs_rtl_sem *s = cs_sem_get(cs);
+    if (!s) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    __atomic_fetch_add(&s->count, 1, __ATOMIC_RELEASE);
+    TT_COLD_CALL(cold_futex_wake_one, &s->count, 0);
+    cs_sem_release(s);
     return 0;
 }
 

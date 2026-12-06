@@ -669,6 +669,8 @@ void tt_codepage_init(const char *manifest, size_t manifest_len)
     console_cp = console_out_cp = oem;
     extern void tt_crt_mbcs_startup(void);   /* msvcrt_mbcs.cpp: _mbctype follows the ANSI code page */
     tt_crt_mbcs_startup();
+    extern void tt_nls_codepage_sync(void);  /* ntdll_nls_ext.cpp: NlsAnsiCodePage / NlsMb*CodePageTag */
+    tt_nls_codepage_sync();
 }
 
 /* ---------------------------------------------------------------- queries */
