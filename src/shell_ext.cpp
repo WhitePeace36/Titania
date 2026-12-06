@@ -105,8 +105,7 @@ static std::u16string encode_url(const std::u16string &u)
 /* file:///C:/dir/x -> C:\dir\x (PathCreateFromUrl); empty when it is no local file URL */
 static std::u16string file_url_path(const std::u16string &url)
 {
-    typedef HRESULT (WINAPI *pcfu_t)(LPCWSTR, LPWSTR, DWORD *, DWORD);
-    static pcfu_t pcfu = (pcfu_t)tt_builtin_lookup("shlwapi", "PathCreateFromUrlW");
+    auto pcfu = TT_BUILTIN_FN("shlwapi", PathCreateFromUrlW, HRESULT, LPCWSTR, LPWSTR, DWORD *, DWORD);
     WCHAR buf[1024]; DWORD n = 1024;
     if (!pcfu || pcfu((LPCWSTR)url.c_str(), buf, &n, 0) != 0) return u"";
     std::u16string p = (const char16_t *)buf;
@@ -413,7 +412,7 @@ static int shell_execute(SEIW *e)
     WCHAR idpath[1024];
     const WCHAR *fname = e->lpFile;
     if ((!fname || !*fname) && (e->fMask & SEE_MASK_IDLIST) && e->lpIDList) {
-        static auto path_of = (BOOL (WINAPI *)(const void *, WCHAR *, DWORD, int))tt_builtin_lookup("shell32", "SHGetPathFromIDListEx");
+        auto path_of = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int);
         if (path_of && path_of(e->lpIDList, idpath, 1024, 0) && idpath[0]) fname = idpath;
     }
     if (!fname || !*fname) return 2;   /* SE_ERR_FNF */
@@ -1087,7 +1086,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
 
 static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
 /* item ID lists for file system paths: comdlg.cpp */
-static WINAPI void tt_ILFree(void *pidl) { if (pidl) ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(pidl); }
+static WINAPI void tt_ILFree(void *pidl) { if (pidl) if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(pidl); }
 #define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
 SHELL_NOTIMPL(SHGetDesktopFolder, void **out)
 SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
@@ -1112,9 +1111,9 @@ struct TaskMalloc final : IMalloc_ {
     { if (iid == IID_IUnknown_s || iid == IID_IMalloc_) { *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object */
     ULONG WINAPI Release() override { return 1; }
-    void *WINAPI Alloc(SIZE_T n) override { auto fn = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"); return fn ? fn(n) : nullptr; }
-    void *WINAPI Realloc(void *p, SIZE_T n) override { auto fn = (void *(WINAPI *)(void *, SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemRealloc"); return fn ? fn(p, n) : nullptr; }
-    void WINAPI Free(void *p) override { if (auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree")) fn(p); }
+    void *WINAPI Alloc(SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T); return fn ? fn(n) : nullptr; }
+    void *WINAPI Realloc(void *p, SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemRealloc, void *, void *, SIZE_T); return fn ? fn(p, n) : nullptr; }
+    void WINAPI Free(void *p) override { if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(p); }
     SIZE_T WINAPI GetSize(void *p) override { return p ? tt_heap_size(p) : (SIZE_T)-1; }
     int WINAPI DidAlloc(void *p) override { return p ? -1 : 0; }
     void WINAPI HeapMinimize() override {}
@@ -1193,7 +1192,7 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
  * there overwrote the next 8 bytes of the caller's memory) */
 typedef struct { WORD vt, r1, r2, r3; union { struct { void *p; ULONG_PTR n; }; uint8_t raw[2 * sizeof(void *)]; }; } PROPVARIANT_;
 static_assert(sizeof(PROPVARIANT_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
-static void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
+static void *co_alloc(size_t n) { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T); return fn ? fn(n) : nullptr; }
 static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
 {
     if (!g || !out) return E_INVALIDARG_;

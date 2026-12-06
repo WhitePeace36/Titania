@@ -13,7 +13,6 @@
 
 namespace {
 
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 void *mem_alloc(size_t n)
 {
     typedef void *(WINAPI *la_t)(UINT, SIZE_T);
@@ -51,10 +50,12 @@ bool dpa_reserve(DPA *d, int n)
     if (n < 0) return false;
     if (n <= d->max) return true;
     int grow = d->grow > 0 ? d->grow : 8;
-    if (n > INT_MAX - (grow - 1)) return false;
-    int nmax = ((n + grow - 1) / grow) * grow;
-    if (nmax < n || (size_t)nmax > SIZE_MAX / sizeof(void *)) return false;
-    void **p = (void **)mem_realloc(d->ptrs, (size_t)nmax * sizeof(void *));
+    int rem = 0, nmax = 0;
+    size_t bytes = 0;
+    if (!tt::checked_add(n, grow - 1, &rem)) return false;
+    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n) return false;
+    if (!tt::checked_mul((size_t)nmax, sizeof(void *), &bytes)) return false;
+    void **p = (void **)mem_realloc(d->ptrs, bytes);
     if (!p) return false;
     d->ptrs = p; d->max = nmax;
     return true;
@@ -77,7 +78,15 @@ static WINAPI DPA *tt_DPA_CreateEx(int grow, HANDLE heap)
 }
 static WINAPI DPA *tt_DPA_Create(int grow) { return tt_DPA_CreateEx(grow, nullptr); }
 static WINAPI BOOL tt_DPA_Destroy(DPA *d) { if (!d) return TRUE; mem_free(d->ptrs); mem_free(d); return TRUE; }
-static WINAPI BOOL tt_DPA_Grow(DPA *d, int grow) { if (!d) return FALSE; if (grow > 0) d->grow = std::max(8, (grow + 7) & ~7); return TRUE; }
+static WINAPI BOOL tt_DPA_Grow(DPA *d, int grow)
+{
+    if (!d) return FALSE;
+    if (grow > 0) {
+        int g = 0;
+        d->grow = tt::checked_add(grow, 7, &g) ? std::max(8, g & ~7) : (INT_MAX & ~7);
+    }
+    return TRUE;
+}
 static WINAPI void *tt_DPA_GetPtr(DPA *d, INT_PTR i) { return d && i >= 0 && i < d->count ? d->ptrs[i] : nullptr; }
 static WINAPI int tt_DPA_GetPtrIndex(DPA *d, const void *p)
 {
@@ -204,10 +213,12 @@ static bool dsa_reserve(DSA *d, int n)
     if (n < 0 || d->item_size <= 0) return false;
     if (n <= d->max) return true;
     int grow = d->grow > 0 ? d->grow : 1;
-    if (n > INT_MAX - (grow - 1)) return false;
-    int nmax = ((n + grow - 1) / grow) * grow;
-    if (nmax < n || (size_t)nmax > SIZE_MAX / (size_t)d->item_size) return false;
-    void *p = mem_realloc(d->data, (size_t)nmax * (size_t)d->item_size);
+    int rem = 0, nmax = 0;
+    size_t bytes = 0;
+    if (!tt::checked_add(n, grow - 1, &rem)) return false;
+    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n) return false;
+    if (!tt::checked_mul((size_t)nmax, (size_t)d->item_size, &bytes)) return false;
+    void *p = mem_realloc(d->data, bytes);
     if (!p) return false;
     d->data = p; d->max = nmax;
     return true;
@@ -254,7 +265,7 @@ static WINAPI DSA *tt_DSA_Clone(DSA *d)
     if (!d) return nullptr;
     DSA *c = tt_DSA_Create(d->item_size, d->grow);
     if (!c || !dsa_reserve(c, d->count)) { tt_DSA_Destroy(c); return nullptr; }
-    memcpy(c->data, d->data, (size_t)d->count * d->item_size);
+    if (d->count > 0 && d->data) memcpy(c->data, d->data, (size_t)d->count * (size_t)d->item_size);
     c->count = d->count;
     return c;
 }
@@ -267,9 +278,11 @@ static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
     WCHAR *n = nullptr;
     if (src) {
         size_t len = 0; while (src[len]) len++;
-        n = (WCHAR *)mem_alloc((len + 1) * sizeof(WCHAR));
+        size_t chars = 0, bytes = 0;
+        if (!tt::checked_add(len, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) return FALSE;
+        n = (WCHAR *)mem_alloc(bytes);
         if (!n) return FALSE;
-        memcpy(n, src, (len + 1) * sizeof(WCHAR));
+        memcpy(n, src, bytes);
     }
     mem_free(*dst);
     *dst = n;
@@ -279,7 +292,13 @@ static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
 {
     if (!dst) return FALSE;
     char *n = nullptr;
-    if (src) { size_t len = strlen(src); n = (char *)mem_alloc(len + 1); if (!n) return FALSE; memcpy(n, src, len + 1); }
+    if (src) {
+        size_t len = strlen(src), bytes = 0;
+        if (!tt::checked_add(len, (size_t)1, &bytes)) return FALSE;
+        n = (char *)mem_alloc(bytes);
+        if (!n) return FALSE;
+        memcpy(n, src, bytes);
+    }
     mem_free(*dst);
     *dst = n;
     return TRUE;

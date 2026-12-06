@@ -146,9 +146,12 @@ struct FileStream final : IStream_ {
         st->atime = ft64(fi.a);
         st->grfMode = mode;
         if (!(flags & 1 /* STATFLAG_NONAME */)) {
-            WCHAR *n = (WCHAR *)SHL_API("ole32", CoTaskMemAlloc, void *, size_t)((name.size() + 1) * sizeof(WCHAR));
+            size_t chars = 0, bytes = 0;
+            if (!tt::checked_add(name.size(), (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
+                return E_OUTOFMEMORY;
+            WCHAR *n = (WCHAR *)SHL_API("ole32", CoTaskMemAlloc, void *, size_t)(bytes);
             if (!n) return E_OUTOFMEMORY;
-            put(n, name.c_str(), name.size(), name.size() + 1);
+            put(n, name.c_str(), name.size(), chars);
             st->pwcsName = n;
         }
         return S_OK;
@@ -256,10 +259,12 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
     if (item->size > 0x7fffff00) return FALSE;   /* size math must not wrap */
     DWORD size = item->size & 3 ? ((item->size + 3) & ~3u) + (DWORD)sizeof(DBH) : item->size;
     size_t used = *list ? db_used(*list) : 0;
-    if (used > 0xffffffffu - 4 || size > 0xffffffffu - 4 - used) return FALSE;
+    size_t total = 0;
+    if (!tt::checked_add(used, (size_t)size, &total) || !tt::checked_add(total, (size_t)4, &total) || total > 0xffffffffu)
+        return FALSE;
     DBH *l = *list
-        ? (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, used + size + 4, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
-        : (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, size + 4);
+        ? (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, total, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
+        : (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, total);
     if (!l) return FALSE;
     *list = l;
     DBH *at = (DBH *)((BYTE *)l + used), *dst = at;
@@ -323,7 +328,8 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         if (FAILED(hr) || got != sizeof size || !size) break;
         if (size > 0xffff) {
             uint64_t pos;
-            if (SUCCEEDED(s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos))) s->Seek((int64_t)pos - 4, 0 /* STREAM_SEEK_SET */, nullptr);
+            if (SUCCEEDED(s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos)) && pos >= 4)
+                s->Seek((int64_t)(pos - 4), 0 /* STREAM_SEEK_SET */, nullptr);
             break;
         }
         if (size < sizeof(DBH)) continue;
@@ -333,9 +339,13 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         if (FAILED(hr) || got != size - 4) break;
         if (((DBH *)buf.data())->sig == DB_CONTAINER) continue;   /* SHAddDataBlock refuses these */
         DWORD slot = size & 3 ? ((size + 3) & ~3u) + (DWORD)sizeof(DBH) : size;
-        if (out.size() > 0xffffffffu - 4 || slot > 0xffffffffu - 4 - out.size()) { hr = E_OUTOFMEMORY; break; }
+        size_t next_sz = 0, with_term = 0;
+        if (!tt::checked_add(out.size(), (size_t)slot, &next_sz) ||
+            !tt::checked_add(next_sz, (size_t)4, &with_term) || with_term > 0xffffffffu) {
+            hr = E_OUTOFMEMORY; break;
+        }
         size_t at = out.size();
-        out.resize(at + slot, 0);
+        out.resize(next_sz, 0);
         BYTE *dst = out.data() + at;
         if (slot != size) { DBH c = { slot, DB_CONTAINER }; memcpy(dst, &c, sizeof c); dst += sizeof c; }
         memcpy(dst, buf.data(), size);

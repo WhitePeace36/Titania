@@ -70,19 +70,12 @@ bool read_file(const std::string &p, std::string &out, size_t max = 16u << 20)
     close(fd);
     return n >= 0;
 }
-/* write via a temporary file and rename; unchanged content is left alone */
+/* write via a unique O_EXCL|O_NOFOLLOW temporary file and rename; unchanged content is left alone */
 bool write_file(const std::string &p, const std::string &data, mode_t mode = 0644)
 {
     std::string old;
     if (read_file(p, old) && old == data) return true;
-    std::string tmp = p + ".tmp-titania";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-    if (fd < 0) return false;
-    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
-    ok = !close(fd) && ok;
-    if (ok) ok = !rename(tmp.c_str(), p.c_str());
-    if (!ok) unlink(tmp.c_str());
-    return ok;
+    return tt_write_file_atomic(p.c_str(), data.data(), data.size(), static_cast<unsigned>(mode), false);
 }
 uint64_t fnv1a(const std::string &s)
 {
@@ -247,26 +240,28 @@ struct PE {
         if (pe > n - 24 || memcmp(d + pe, "PE\0\0", 4)) return;
         nsect = rd16(d + pe + 6);
         uint16_t optsz = rd16(d + pe + 20);
-        size_t opt = pe + 24;
-        if (opt + optsz > n || optsz < 2) return;
+        size_t opt = (size_t)pe + 24;
+        if (optsz < 2 || optsz > n - opt) return;
         uint16_t magic = rd16(d + opt);
-        size_t dd = opt + (magic == 0x20B ? 112 : 96);
-        if (dd + 3 * 8 > opt + optsz) return;
+        size_t dd_off = magic == 0x20B ? 112 : 96;
+        if (optsz < dd_off + 3 * 8) return;
+        size_t dd = opt + dd_off;
         rsrc_rva = rd32(d + dd + 2 * 8);
         sect = opt + optsz;
-        if (sect + (size_t)nsect * 40 > n) return;
+        if ((size_t)nsect > (n - sect) / 40) return;
         ok = rsrc_rva != 0;
     }
     /* file offset of an RVA range, or SIZE_MAX */
     size_t off(uint32_t rva, uint32_t len) const
     {
         for (unsigned i = 0; i < nsect; i++) {
-            const uint8_t *s = d + sect + i * 40;
+            const uint8_t *s = d + sect + (size_t)i * 40;
             uint32_t va = rd32(s + 12), vs = rd32(s + 8), raw = rd32(s + 20), rs = rd32(s + 16);
             uint32_t span = vs > rs ? vs : rs;
             if (rva >= va && rva - va < span) {
-                size_t o = (size_t)raw + (rva - va);
-                if (o <= n && len <= n - o && rva - va + (uint64_t)len <= rs) return o;
+                size_t o = 0;
+                if (!tt::checked_add((size_t)raw, (size_t)(rva - va), &o)) return SIZE_MAX;
+                if (o <= n && len <= n - o && (uint64_t)(rva - va) + (uint64_t)len <= rs) return o;
                 return SIZE_MAX;
             }
         }
@@ -277,13 +272,17 @@ struct PE {
     std::vector<Ent> entries(uint32_t dir_off) const
     {
         std::vector<Ent> r;
-        size_t o = off(rsrc_rva + dir_off, 16);
+        uint32_t hdr_rva = 0, ent_rva = 0;
+        if (!tt::checked_add(rsrc_rva, dir_off, &hdr_rva)) return r;
+        size_t o = off(hdr_rva, 16);
         if (o == SIZE_MAX) return r;
         unsigned cnt = rd16(d + o + 12) + rd16(d + o + 14);
-        size_t e = off(rsrc_rva + dir_off + 16, cnt * 8);
-        if (e == SIZE_MAX || cnt > 4096) return r;
+        if (cnt > 4096) return r;
+        if (!tt::checked_add(hdr_rva, 16u, &ent_rva)) return r;
+        size_t e = off(ent_rva, cnt * 8);
+        if (e == SIZE_MAX) return r;
         for (unsigned i = 0; i < cnt; i++) {
-            uint32_t name = rd32(d + e + i * 8), data = rd32(d + e + i * 8 + 4);
+            uint32_t name = rd32(d + e + (size_t)i * 8), data = rd32(d + e + (size_t)i * 8 + 4);
             r.push_back({ (name & 0x80000000u) ? -1 : (int64_t)(name & 0xFFFF), data & 0x7FFFFFFFu, (data & 0x80000000u) != 0 });
         }
         return r;
@@ -300,7 +299,9 @@ struct PE {
             c = l[0].child; dir = l[0].dir;
         }
         if (dir) return b;
-        size_t de = off(rsrc_rva + c, 16);
+        uint32_t leaf_rva = 0;
+        if (!tt::checked_add(rsrc_rva, c, &leaf_rva)) return b;
+        size_t de = off(leaf_rva, 16);
         if (de == SIZE_MAX) return b;
         uint32_t rva = rd32(d + de), sz = rd32(d + de + 4);
         size_t o = off(rva, sz);
@@ -372,8 +373,9 @@ std::string icon_png(const Blob &img, int *px)
     pi.version = PNG_IMAGE_VERSION; pi.width = (png_uint_32)w; pi.height = (png_uint_32)hh; pi.format = PNG_FORMAT_RGBA;
     png_alloc_size_t n = 0;
     if (!png_image_write_to_memory(&pi, nullptr, &n, 0, rgba.data(), 0, nullptr)) return "";
+    if (!n) return "";
     std::string out(n, '\0');
-    if (!png_image_write_to_memory(&pi, &out[0], &n, 0, rgba.data(), 0, nullptr)) return "";
+    if (!png_image_write_to_memory(&pi, out.data(), &n, 0, rgba.data(), 0, nullptr)) return "";
     out.resize(n);
     *px = w;
     return out;
@@ -406,7 +408,7 @@ std::string extract_icon(const std::string &file, int index, int *px)
             auto icons = pe.type(3 /* RT_ICON */);
             const PE::Ent *g = nullptr;
             if (index >= 0 && (size_t)index < groups.size()) g = &groups[(size_t)index];
-            else if (index < 0) for (auto &e : groups) if (e.id == -index) g = &e;
+            else if (index < 0) { int64_t want = -(int64_t)index; for (auto &e : groups) if (e.id == want) { g = &e; break; } }
             if (!g && !groups.empty()) g = &groups[0];
             if (g) {
                 Blob gb = pe.leaf(*g);

@@ -428,17 +428,21 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
     if (narrow) { char *s = tt_w2acp((const WCHAR *)res.c_str(), (int)res.size()); nres = s ? s : ""; free(s); len = nres.size(); }
     if (!len) { tt_set_last_error(E_NO_WORK); return 0; }
     size_t unit = narrow ? 1 : 2;
+    size_t need_chars = 0;
+    if (!tt::checked_add(len, (size_t)1, &need_chars)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (flags & F_ALLOCATE) {
-        size_t n = len + 1 > size ? len + 1 : size;
-        void *p = tt_local_alloc(n * unit, true);
+        size_t n = need_chars > size ? need_chars : size;
+        size_t alloc_bytes = 0;
+        if (!tt::checked_mul(n, unit, &alloc_bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        void *p = tt_local_alloc(alloc_bytes, true);
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        memcpy(p, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), (len + 1) * unit);
+        memcpy(p, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), need_chars * unit);
         *(void **)buf = p;
         return (DWORD)len;
     }
-    if (len + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (need_chars > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(buf, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), (len + 1) * unit);
+    memcpy(buf, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), need_chars * unit);
     return (DWORD)len;
 }
 }

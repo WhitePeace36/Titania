@@ -963,7 +963,6 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
         volatile_records(c.second, p, out);
     }
 }
-int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode = 0644);
 /* rewrite the snapshot with everything in it and start a new log (exclusive lock held) */
 void compact(int hive)
 {
@@ -973,20 +972,22 @@ void compact(int hive)
     load_hive(&fresh, hive, &fd, &dev, &ino, &off);
     if (fd >= 0) close(fd);
     uint64_t epoch = file_epoch(hive) + 1;
-    std::string path = hive_path(hive), tmp;
-    int sfd = open_unique_tmp(path, tmp, 0644);
-    FILE *f = sfd >= 0 ? fdopen(sfd, "w") : nullptr;
-    if (sfd >= 0 && !f) { close(sfd); unlink(tmp.c_str()); tmp.clear(); }
+    std::string path = hive_path(hive);
+    char *sbuf = nullptr;
+    size_t slen = 0;
+    FILE *f = open_memstream(&sbuf, &slen);
     bool ok = f != nullptr;
     if (f) {
         /* "#arch=": Wine's line, which Lutris reads (cabinstall: where a cab's DLLs go) and keeps when it rewrites
          * user.reg; a Titania prefix is always Wine's win64 layout (system32 64-bit, SysWOW64 32-bit) */
         fprintf(f, "TITANIA REGISTRY 1 %llu\n\n#arch=win64\n", (unsigned long long)epoch);
         write_key(f, &fresh, u16(), false, epoch);
-        ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
+        ok = !ferror(f) && !fflush(f);
         ok = !fclose(f) && ok;
     }
-    if (!ok || rename(tmp.c_str(), path.c_str())) { tt_log("registry: cannot write %s\n", tmp.empty() ? path.c_str() : tmp.c_str()); if (!tmp.empty()) unlink(tmp.c_str()); destroy_children(&fresh); return; }
+    if (ok) ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
+    free(sbuf);
+    if (!ok) { tt_log("registry: cannot write %s\n", path.c_str()); destroy_children(&fresh); return; }
     /* the new log: this epoch, and the volatile keys */
     std::string body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + reg.boot_id + "\n";
     volatile_records(&fresh, u16(), body);
@@ -3030,9 +3031,8 @@ void clear_key(Key *k)
 std::string host_path(const char16_t *win)
 {
     if (!win || !*win) return std::string();
-    typedef DWORD (WINAPI *full_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    static full_t full;
-    if (!full) full = (full_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    auto full = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+    if (!full) return std::string();
     WCHAR buf[1024];
     DWORD n = full((LPCWSTR)win, 1024, buf, nullptr);
     if (!n || n >= 1024) return std::string();
@@ -3041,51 +3041,25 @@ std::string host_path(const char16_t *win)
     free(u); free(x);
     return r;
 }
-/* open a unique O_EXCL|O_NOFOLLOW temp file in the same directory as `path` */
-int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode)
-{
-    static uint32_t seq;
-    tmp_out.clear();
-    size_t sl = path.rfind('/');
-    std::string dir = sl == std::string::npos ? std::string() : path.substr(0, sl + 1);
-    size_t base_len = sl == std::string::npos ? path.size() : path.size() - sl - 1;
-    for (int tries = 0; tries < 16; tries++) {
-        uint64_t r = 0;
-        if (syscall(SYS_getrandom, &r, sizeof r, 0) != (ssize_t)sizeof r) {
-            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-            r = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ ((uint64_t)getpid() << 16);
-        }
-        r ^= (uint64_t)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
-        char sfx[32];
-        snprintf(sfx, sizeof sfx, ".tt-%016llx", (unsigned long long)r);
-        std::string cand = base_len > 220 ? dir + sfx : path + sfx;
-        int fd = open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-        if (fd >= 0) { tmp_out = std::move(cand); return fd; }
-        if (errno != EEXIST) return -1;
-    }
-    errno = EEXIST;
-    return -1;
-}
-/* a subtree as a hive file (RegSaveKey, loaded hives): written whole to a unique temp file, then renamed */
+/* a subtree as a hive file (RegSaveKey, loaded hives): written whole via tt_write_file_atomic */
 bool save_tree(Key *k, const std::string &path, bool keep_vol)
 {
-    std::string tmp;
-    int fd = open_unique_tmp(path, tmp, 0644);
-    if (fd < 0) return false;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { int e = errno; close(fd); unlink(tmp.c_str()); errno = e; return false; }
+    char *buf = nullptr;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
+    if (!f) return false;
     fprintf(f, "TITANIA REGISTRY 1\n");
     write_key(f, k, u16(), keep_vol);
-    bool ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
+    bool ok = !ferror(f) && !fflush(f);
     int err = ok ? 0 : errno;
     if (fclose(f)) { if (ok) err = errno; ok = false; }
-    if (!ok || rename(tmp.c_str(), path.c_str())) {
-        if (ok) err = errno;
-        unlink(tmp.c_str());
-        errno = err;
-        return false;
+    if (ok && !tt_write_file_atomic(path.c_str(), buf, len, 0644, true)) {
+        err = errno;
+        ok = false;
     }
-    return true;
+    free(buf);
+    if (!ok) errno = err;
+    return ok;
 }
 /* a hive file into a private tree (safe outside reg.lock: touches no global state): ERROR_SUCCESS, ERROR_FILE_NOT_FOUND or ERROR_BADDB */
 LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr)

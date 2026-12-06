@@ -270,8 +270,10 @@ public:
     {
         if (!pidl) return E_INVALIDARG;
         WCHAR b[1024] = { 0 };
-        bool fs = ((BOOL (WINAPI *)(const void *, WCHAR *, DWORD, int))tt_builtin_lookup("shell32", "SHGetPathFromIDListEx"))(pidl, b, 1024, 0);
-        UINT sz = ((UINT (WINAPI *)(const void *))tt_builtin_lookup("shell32", "ILGetSize"))(pidl);
+        auto p_path = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int);
+        auto p_size = TT_BUILTIN_FN("shell32", ILGetSize, UINT, const void *);
+        bool fs = p_path && p_path(pidl, b, 1024, 0);
+        UINT sz = p_size ? p_size(pidl) : 0;
         tt::ScopedLock g(lock);
         l.env_target.clear();
         l.idlist.clear();

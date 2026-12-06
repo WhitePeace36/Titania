@@ -61,11 +61,11 @@ struct Wire {
     ustr gs()
     {
         uint32_t n = gu();
-        if (bad || (size_t)n > (b.size() - pos) / 2) { bad = true; return ustr(); }
-        if (!need((size_t)n * 2)) return ustr();
+        size_t bytes = 0;
+        if (bad || !tt::checked_mul((size_t)n, (size_t)2, &bytes) || !need(bytes)) { bad = true; return ustr(); }
         ustr v(n, u'\0');
-        if (n) memcpy(&v[0], b.data() + pos, (size_t)n * 2);
-        pos += (size_t)n * 2;
+        if (n) memcpy(v.data(), b.data() + pos, bytes);
+        pos += bytes;
         return v;
     }
     /* null when the record was null or the message is malformed */

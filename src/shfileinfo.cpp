@@ -16,8 +16,7 @@
 #include <vector>
 #include <wctype.h>
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define FN(dll, name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>(dll, #name)
+#define FN(dll, name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_; name##_t const name##_ = ::tt::builtin_fn<name##_t>(name##_slot_, (dll), #name)
 typedef std::u16string ustr;
 typedef void *HKEY;
 

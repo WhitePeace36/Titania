@@ -82,10 +82,7 @@ static char16_t up(char16_t c)
 {
     if (c >= u'a' && c <= u'z') return c - 32;
     if (c < 0x80) return c;
-    typedef WCHAR (WINAPI *cu_t)(WCHAR *);
-    static cu_t f;
-    cu_t fn = __atomic_load_n(&f, __ATOMIC_ACQUIRE);
-    if (!fn) { fn = api<cu_t>("user32", "CharUpperW"); __atomic_store_n(&f, fn, __ATOMIC_RELEASE); }
+    auto fn = TT_BUILTIN_FN("user32", CharUpperW, WCHAR, WCHAR *);
     return fn ? (char16_t)(uintptr_t)fn((WCHAR *)(uintptr_t)c) : c;
 }
 ustr upper(const ustr &s) { ustr r = s; for (auto &c : r) c = up(c); return r; }

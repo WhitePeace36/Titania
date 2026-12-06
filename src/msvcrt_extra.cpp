@@ -21,10 +21,9 @@
 namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); }   /* msvcrt.cpp */
 using tt_crt::crt_strerror;
 namespace {
-template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-#define CRT(name, T) using name##_t = T; static name##_t name##_ = nullptr; if (!name##_) name##_ = crt<name##_t>(#name)
-int *crt_errno() { static int *(CDECL *f)(void); if (!f) f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
+#define CRT(name, T) using name##_t = T; static void *name##_slot_; name##_t const name##_ = ::tt::builtin_fn<name##_t>(name##_slot_, "msvcrt", #name)
+int *crt_errno() { auto f = TT_BUILTIN_CDECL("msvcrt", _errno, int *, void); return f(); }
 int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42, EACCES_ = 13, EDEADLOCK_ = 36, STRUNCATE_ = 80, EBADF_ = 9;
 std::string u8(const WCHAR *w) { std::string s; if (!w) return s; int n = tt_utf16_to_utf8(w, -1, nullptr, 0); if (n > 0) { s.resize((size_t)n); tt_utf16_to_utf8(w, -1, s.data(), n); s.resize((size_t)n - 1); } return s; }
@@ -285,8 +284,8 @@ static DWORD attrs_u8(const char *n)
 /* _access(name, 0) fails, and not with EACCES; the thread's last error is left alone */
 static bool name_free(const std::string &n)
 {
-    static DWORD (WINAPI *gle)(void); static void (WINAPI *sle)(DWORD);
-    if (!gle) { sle = k32<void (WINAPI *)(DWORD)>("SetLastError"); gle = k32<DWORD (WINAPI *)(void)>("GetLastError"); }
+    auto gle = TT_BUILTIN_FN("kernel32", GetLastError, DWORD, void);
+    auto sle = TT_BUILTIN_FN("kernel32", SetLastError, void, DWORD);
     DWORD saved = gle();
     bool r = attrs_u8(n.c_str()) == 0xFFFFFFFF && gle() != 5 /* ERROR_ACCESS_DENIED */;
     sle(saved);

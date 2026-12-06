@@ -925,27 +925,27 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     if (!frames) n = 0;
 #ifdef __x86_64__
     CONTEXT *ctx = (CONTEXT *)ctxp;
-    typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
-    typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
-    static lookup_t lookup; static unwind_t unwind;
-    if (!lookup) { lookup = (lookup_t)tt_builtin_lookup("kernel32", "RtlLookupFunctionEntry"); unwind = (unwind_t)tt_builtin_lookup("kernel32", "RtlVirtualUnwind"); }
-    for (ULONG i = 0; got < n && i < skip + n; i++) {
+    auto lookup = TT_BUILTIN_FN("kernel32", RtlLookupFunctionEntry, RUNTIME_FUNCTION *, DWORD64, DWORD64 *, void *);
+    auto unwind = TT_BUILTIN_FN("kernel32", RtlVirtualUnwind, void *, DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
+    uint64_t limit = (uint64_t)skip + n;
+    for (uint64_t i = 0; got < n && i < limit; i++) {
         DWORD64 pc = ctx->Rip;
         if (!pc || !tt_find_module_by_addr((void *)pc)) break;
         if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
         DWORD64 base = 0, frame = 0; void *data;
-        RUNTIME_FUNCTION *fe = lookup(pc, &base, nullptr);
-        if (fe) unwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
-        else { if (ctx->Rsp < lo || ctx->Rsp + 8 > hi) break; ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; }
+        RUNTIME_FUNCTION *fe = lookup ? lookup(pc, &base, nullptr) : nullptr;
+        if (fe && unwind) unwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
+        else { if (ctx->Rsp < lo || ctx->Rsp > hi || hi - ctx->Rsp < 8) break; ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; }
         if (ctx->Rsp < lo || ctx->Rsp > hi) break;
     }
 #else
     ULONG_PTR *r = (ULONG_PTR *)ctxp;                    /* [0] = caller's EBP, [1] = return address */
     ULONG_PTR ebp = r[0], pc = r[1];
-    for (ULONG i = 0; got < n && i < skip + n; i++) {
+    uint64_t limit = (uint64_t)skip + n;
+    for (uint64_t i = 0; got < n && i < limit; i++) {
         if (!pc || !tt_find_module_by_addr((void *)pc)) break;
         if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
-        if (ebp < lo || ebp + 8 > hi || (ebp & 3)) break;
+        if (ebp < lo || ebp > hi || hi - ebp < 8 || (ebp & 3)) break;
         pc = ((ULONG_PTR *)ebp)[1];
         ULONG_PTR next = ((ULONG_PTR *)ebp)[0];
         if (next <= ebp) break;                            /* frames grow upwards */

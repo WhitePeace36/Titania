@@ -2024,3 +2024,8 @@ inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
         static void *slot_ = nullptr;                                                             \
         return ::tt::builtin_fn<ret (WINAPI *)(__VA_ARGS__)>(slot_, (dll), #sym);                 \
     }())
+#define TT_BUILTIN_CDECL(dll, sym, ret, ...)                                                      \
+    ([]() noexcept -> ret (CDECL *)(__VA_ARGS__) {                                                \
+        static void *slot_ = nullptr;                                                             \
+        return ::tt::builtin_fn<ret (CDECL *)(__VA_ARGS__)>(slot_, (dll), #sym);                  \
+    }())

@@ -763,45 +763,16 @@ bool read_all_fd(int fd, std::vector<unsigned char> &out, size_t max_bytes)
     }
     return true;
 }
-bool write_all_fd(int fd, const void *buf, size_t n)
-{
-    const unsigned char *p = (const unsigned char *)buf;
-    size_t pos = 0;
-    while (pos < n) {
-        ssize_t r = write(fd, p + pos, n - pos);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        pos += (size_t)r;
-    }
-    return true;
-}
 bool write_file_atomic(const std::string &dst, const void *buf, size_t n, unsigned default_mode)
 {
     if (dst.empty()) return false;
-    mode_t mode = (mode_t)default_mode;
+    unsigned mode = default_mode;
     struct stat st;
     if (lstat(dst.c_str(), &st) == 0) {
         if (!S_ISREG(st.st_mode)) return false;
-        mode = st.st_mode & 0777;
+        mode = static_cast<unsigned>(st.st_mode & 0777);
     }
-    BYTE rnd[6] = {};
-    RAND_bytes(rnd, sizeof rnd);
-    char sfx[32];
-    snprintf(sfx, sizeof sfx, ".tmp.%02x%02x%02x%02x%02x%02x",
-             rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]);
-    std::string tmp = dst + sfx;
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-    if (fd < 0) return false;
-    bool ok = write_all_fd(fd, buf, n);
-    if (close(fd) != 0) ok = false;
-    if (!ok || rename(tmp.c_str(), dst.c_str()) != 0) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    return true;
+    return tt_write_file_atomic(dst.c_str(), buf, n, mode, true);
 }
 bool ensure_dir_unix_nofollow(const std::string &path, unsigned mode)
 {

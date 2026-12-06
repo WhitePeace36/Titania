@@ -24,7 +24,7 @@ ARCH    ?= x86_64
 ifeq ($(ARCH),i386)
 BUILD   := build32
 ARCHFLAGS := -m32 -march=i686 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -D_FILE_OFFSET_BITS=64
-PKGLIBS := PKG_CONFIG_LIBDIR=/usr/lib32/pkgconfig:/usr/share/pkgconfig pkg-config
+PKGLIBS := PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=/usr/lib32/pkgconfig:/usr/share/pkgconfig pkg-config
 else
 BUILD   := build
 # -mincoming-stack-boundary=3: Windows inline hooks / packers (AION 2) can call Win32 APIs with RSP 0 mod 16

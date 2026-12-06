@@ -873,9 +873,8 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         if (!g.empty() && g[0] != u'{') g = u"{" + g + u"}";
         GUID clsid;
         if (tt_CLSIDFromString((const WCHAR *)g.c_str(), &clsid) < 0) return (LONG)0x800401E4;
-        typedef LONG (WINAPI *cci_t)(const GUID &, void *, DWORD, const GUID &, void **);
-        static cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-        return cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out);
+        auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, LONG, const GUID &, void *, DWORD, const GUID &, void **);
+        return cci ? cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out) : (LONG)0x800401E4;
     }
     typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
     typedef HRESULT (WINAPI *mpdn_t)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **);
