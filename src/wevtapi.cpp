@@ -372,8 +372,12 @@ bool read_guest_wstr(const WCHAR *p, size_t max_chars, std::u16string &out, DWOR
         return false;
     }
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &len)) {
+    if (!tt_safe_wcsnlen(p, max_chars + 1, &len)) {
         if (err) *err = ERROR_NOACCESS;
+        return false;
+    }
+    if (len > max_chars) {
+        if (err) *err = ERROR_INVALID_PARAMETER;
         return false;
     }
     if (len > 0) {
@@ -589,22 +593,19 @@ bool write_variant_string_array(const std::vector<std::u16string> &items, DWORD 
     }
     size_t total = sizeof(evt_variant);
     if (!items.empty()) {
-        if (items.size() > (SIZE_MAX - total) / sizeof(WCHAR *)) {
+        if (items.size() > ((size_t)UINT32_MAX - total) / sizeof(WCHAR *)) {
             if (err) *err = ERROR_INVALID_PARAMETER;
             return false;
         }
         total += items.size() * sizeof(WCHAR *);
         for (const auto &s : items) {
-            if (s.size() >= (SIZE_MAX - total) / sizeof(WCHAR) - 1) {
+            size_t avail = ((size_t)UINT32_MAX - total) / sizeof(WCHAR);
+            if (avail == 0 || s.size() >= avail) {
                 if (err) *err = ERROR_INVALID_PARAMETER;
                 return false;
             }
             total += (s.size() + 1) * sizeof(WCHAR);
         }
-    }
-    if (total > UINT32_MAX) {
-        if (err) *err = ERROR_INVALID_PARAMETER;
-        return false;
     }
     DWORD needed = (DWORD)total;
     *used = needed;
@@ -720,14 +721,23 @@ bool is_local_server(const std::u16string &srv)
 bool is_valid_channel_path(const std::u16string &path)
 {
     if (path.empty() || path.size() > 255) return false;
-    if (path.front() == u'/' || path.back() == u'/') return false;
-    char16_t prev = 0;
-    for (char16_t c : path) {
+    if (path.front() == u'/' || path.back() == u'/' ||
+        path.front() == u' ' || path.back() == u' ' ||
+        path.front() == u'\t' || path.back() == u'\t') return false;
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= path.size(); i++) {
+        if (i == path.size() || path[i] == u'/') {
+            size_t seg_len = i - seg_start;
+            if (seg_len == 0) return false;
+            if (seg_len == 1 && path[seg_start] == u'.') return false;
+            if (seg_len == 2 && path[seg_start] == u'.' && path[seg_start + 1] == u'.') return false;
+            seg_start = i + 1;
+            continue;
+        }
+        char16_t c = path[i];
         if (c < 0x20u) return false;
         if (c == u'\\' || c == u'*' || c == u'?' || c == u'<' || c == u'>' ||
             c == u'|' || c == u'"' || c == u':') return false;
-        if (c == u'/' && prev == u'/') return false;
-        prev = c;
     }
     return true;
 }
@@ -737,6 +747,8 @@ std::u16string xml_escape_u16(const std::u16string &s)
     std::u16string out;
     out.reserve(s.size());
     for (char16_t c : s) {
+        if ((c < 0x20u && c != 0x09u && c != 0x0Au && c != 0x0Du) || c == 0xFFFEu || c == 0xFFFFu)
+            continue;
         switch (c) {
         case u'&': out += u"&amp;"; break;
         case u'<': out += u"&lt;"; break;
@@ -904,27 +916,27 @@ bool reg_read_u64(HANDLE k, const char16_t *val_name, uint64_t &out)
     return false;
 }
 
-bool reg_write_str(HANDLE k, const char16_t *val_name, const std::u16string &s, DWORD reg_type = REG_SZ_)
+LONG reg_write_str(HANDLE k, const char16_t *val_name, const std::u16string &s, DWORD reg_type = REG_SZ_)
 {
     auto sv = lookup_api<RegSetValueExW_t>("advapi32", "RegSetValueExW");
-    if (!sv) return false;
+    if (!sv) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
     std::vector<WCHAR> buf(s.size() + 1, 0);
     if (!s.empty()) memcpy(buf.data(), s.data(), s.size() * sizeof(WCHAR));
-    return sv(k, (const WCHAR *)val_name, 0, reg_type, buf.data(), (DWORD)(buf.size() * sizeof(WCHAR))) == 0;
+    return sv(k, (const WCHAR *)val_name, 0, reg_type, buf.data(), (DWORD)(buf.size() * sizeof(WCHAR)));
 }
 
-bool reg_write_u32(HANDLE k, const char16_t *val_name, uint32_t v)
+LONG reg_write_u32(HANDLE k, const char16_t *val_name, uint32_t v)
 {
     auto sv = lookup_api<RegSetValueExW_t>("advapi32", "RegSetValueExW");
-    if (!sv) return false;
-    return sv(k, (const WCHAR *)val_name, 0, REG_DWORD_, &v, sizeof(v)) == 0;
+    if (!sv) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
+    return sv(k, (const WCHAR *)val_name, 0, REG_DWORD_, &v, sizeof(v));
 }
 
-bool reg_write_u64(HANDLE k, const char16_t *val_name, uint64_t v)
+LONG reg_write_u64(HANDLE k, const char16_t *val_name, uint64_t v)
 {
     auto sv = lookup_api<RegSetValueExW_t>("advapi32", "RegSetValueExW");
-    if (!sv) return false;
-    return sv(k, (const WCHAR *)val_name, 0, REG_QWORD_, &v, sizeof(v)) == 0;
+    if (!sv) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
+    return sv(k, (const WCHAR *)val_name, 0, REG_QWORD_, &v, sizeof(v));
 }
 
 void reg_delete_val(HANDLE k, const char16_t *val_name)
@@ -1170,50 +1182,51 @@ void load_channel_config(const std::u16string &canonical, ChannelConfigData &cfg
     close(k);
 }
 
-bool save_channel_config(const ChannelConfigData &cfg)
+LONG save_channel_config(const ChannelConfigData &cfg)
 {
-    tt_reg_system reg_sys_;
+    /* No tt_reg_system: caller-initiated HKLM writes must respect Windows registry ACLs. */
     auto create = lookup_api<RegCreateKeyExW_t>("advapi32", "RegCreateKeyExW");
     auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
-    if (!create || !close) return false;
+    if (!create || !close) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
 
     std::u16string sub = std::u16string(WINEVT_CHANNELS_KEY) + u"\\" + cfg.name;
     HANDLE k = nullptr;
-    if (create(reg_hklm(), (const WCHAR *)sub.c_str(), 0, nullptr, 0, REG_KEY_WRITE_, nullptr, &k, nullptr) != 0)
-        return false;
+    LONG rc = create(reg_hklm(), (const WCHAR *)sub.c_str(), 0, nullptr, 0, REG_KEY_WRITE_, nullptr, &k, nullptr);
+    if (rc != ERROR_SUCCESS) return rc;
 
-    bool ok = true;
-    ok &= reg_write_u32(k, u"Enabled", cfg.enabled ? 1u : 0u);
-    ok &= reg_write_u32(k, u"Isolation", cfg.isolation);
-    ok &= reg_write_u32(k, u"Type", cfg.type);
-    if (cfg.has_owning_publisher) ok &= reg_write_str(k, u"OwningPublisher", cfg.owning_publisher);
+    LONG first_err = ERROR_SUCCESS;
+    auto chk = [&](LONG r) { if (first_err == ERROR_SUCCESS && r != ERROR_SUCCESS) first_err = r; };
+    chk(reg_write_u32(k, u"Enabled", cfg.enabled ? 1u : 0u));
+    chk(reg_write_u32(k, u"Isolation", cfg.isolation));
+    chk(reg_write_u32(k, u"Type", cfg.type));
+    if (cfg.has_owning_publisher) chk(reg_write_str(k, u"OwningPublisher", cfg.owning_publisher));
     else reg_delete_val(k, u"OwningPublisher");
-    ok &= reg_write_u32(k, u"ClassicEventlog", cfg.classic_eventlog ? 1u : 0u);
-    ok &= reg_write_str(k, u"ChannelAccess", cfg.access);
-    ok &= reg_write_u32(k, u"Retention", cfg.retention ? 1u : 0u);
-    ok &= reg_write_u32(k, u"AutoBackup", cfg.auto_backup ? 1u : 0u);
-    ok &= reg_write_u64(k, u"MaxSize", cfg.max_size);
-    ok &= reg_write_str(k, u"LogFilePath", cfg.log_file_path, REG_EXPAND_SZ_);
-    if (cfg.has_level) ok &= reg_write_u32(k, u"Level", cfg.level);
+    chk(reg_write_u32(k, u"ClassicEventlog", cfg.classic_eventlog ? 1u : 0u));
+    chk(reg_write_str(k, u"ChannelAccess", cfg.access));
+    chk(reg_write_u32(k, u"Retention", cfg.retention ? 1u : 0u));
+    chk(reg_write_u32(k, u"AutoBackup", cfg.auto_backup ? 1u : 0u));
+    chk(reg_write_u64(k, u"MaxSize", cfg.max_size));
+    chk(reg_write_str(k, u"LogFilePath", cfg.log_file_path, REG_EXPAND_SZ_));
+    if (cfg.has_level) chk(reg_write_u32(k, u"Level", cfg.level));
     else reg_delete_val(k, u"Level");
-    if (cfg.has_keywords) ok &= reg_write_u64(k, u"Keywords", cfg.keywords);
+    if (cfg.has_keywords) chk(reg_write_u64(k, u"Keywords", cfg.keywords));
     else reg_delete_val(k, u"Keywords");
-    if (cfg.has_control_guid) ok &= reg_write_str(k, u"ControlGuid", guid_to_u16(cfg.control_guid));
+    if (cfg.has_control_guid) chk(reg_write_str(k, u"ControlGuid", guid_to_u16(cfg.control_guid)));
     else reg_delete_val(k, u"ControlGuid");
-    if (cfg.has_buffer_size) ok &= reg_write_u32(k, u"BufferSize", cfg.buffer_size);
+    if (cfg.has_buffer_size) chk(reg_write_u32(k, u"BufferSize", cfg.buffer_size));
     else reg_delete_val(k, u"BufferSize");
-    if (cfg.has_min_buffers) ok &= reg_write_u32(k, u"MinBuffers", cfg.min_buffers);
+    if (cfg.has_min_buffers) chk(reg_write_u32(k, u"MinBuffers", cfg.min_buffers));
     else reg_delete_val(k, u"MinBuffers");
-    if (cfg.has_max_buffers) ok &= reg_write_u32(k, u"MaxBuffers", cfg.max_buffers);
+    if (cfg.has_max_buffers) chk(reg_write_u32(k, u"MaxBuffers", cfg.max_buffers));
     else reg_delete_val(k, u"MaxBuffers");
-    if (cfg.has_latency) ok &= reg_write_u32(k, u"Latency", cfg.latency);
+    if (cfg.has_latency) chk(reg_write_u32(k, u"Latency", cfg.latency));
     else reg_delete_val(k, u"Latency");
-    ok &= reg_write_u32(k, u"ClockType", cfg.clock_type);
-    ok &= reg_write_u32(k, u"SidType", cfg.sid_type);
-    ok &= reg_write_u32(k, u"FileMax", cfg.file_max);
+    chk(reg_write_u32(k, u"ClockType", cfg.clock_type));
+    chk(reg_write_u32(k, u"SidType", cfg.sid_type));
+    chk(reg_write_u32(k, u"FileMax", cfg.file_max));
 
     close(k);
-    return ok;
+    return first_err;
 }
 
 /* ------------------------------------------------------------------ Built-in publishers */
@@ -1338,13 +1351,47 @@ void build_empty_evtx_header(uint8_t out[4096])
     memcpy(out + 124, &crc, 4);
 }
 
+bool pread_all(int fd, void *buf, size_t n, off_t off)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = ::pread(fd, p + done, n - done, off + (off_t)done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        done += (size_t)r;
+    }
+    return true;
+}
+
+bool pwrite_all(int fd, const void *buf, size_t n, off_t off)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = ::pwrite(fd, p + done, n - done, off + (off_t)done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        done += (size_t)w;
+    }
+    return true;
+}
+
+std::string classic_evt_path(const std::u16string &canonical)
+{
+    std::string u8 = u16_to_utf8(canonical);
+    std::string fname;
+    for (char c : u8) fname += (c == '/' || c == '\\' || c == '.') ? '_' : c;
+    return std::string(tt_prefix) + "/eventlog/" + fname + ".evt";
+}
+
 DWORD write_empty_evtx_file(const std::u16string &win_path)
 {
     std::string u8 = u16_to_utf8(win_path);
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
-    int fd = ::open(up, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = ::open(up, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         int e = errno;
         free(up);
@@ -1354,14 +1401,7 @@ DWORD write_empty_evtx_file(const std::u16string &win_path)
     }
     uint8_t hdr[4096];
     build_empty_evtx_header(hdr);
-    size_t done = 0;
-    bool ok = true;
-    while (done < sizeof(hdr)) {
-        ssize_t w = ::write(fd, hdr + done, sizeof(hdr) - done);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { ok = false; break; }
-        done += (size_t)w;
-    }
+    bool ok = pwrite_all(fd, hdr, sizeof(hdr), 0);
     ::close(fd);
     if (!ok) {
         ::unlink(up);
@@ -1389,38 +1429,48 @@ DWORD inspect_evtx_file(const std::u16string &win_path, LogInfoData &info)
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
-    struct stat st = {};
-    struct timespec birth = {};
-    DWORD reparse = 0;
-    if (tt_stat_win(up, &st, &reparse, &birth) != 0) {
-        int e = errno;
-        free(up);
-        if (e == ENOENT) return ERROR_FILE_NOT_FOUND;
-        if (e == ENOTDIR) return ERROR_PATH_NOT_FOUND;
-        return ERROR_ACCESS_DENIED;
-    }
-    if (S_ISDIR(st.st_mode)) {
-        free(up);
-        return ERROR_ACCESS_DENIED;
-    }
-    int fd = ::open(up, O_RDONLY | O_CLOEXEC);
+    int fd = ::open(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int open_err = errno;
     free(up);
-    if (fd < 0) return ERROR_ACCESS_DENIED;
+    if (fd < 0) {
+        if (open_err == ENOENT) return ERROR_FILE_NOT_FOUND;
+        if (open_err == ENOTDIR) return ERROR_PATH_NOT_FOUND;
+        return ERROR_ACCESS_DENIED;
+    }
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return ERROR_ACCESS_DENIED;
+    }
+    if (st.st_size < 4096) {
+        ::close(fd);
+        return ERROR_EVT_INVALID_EVENT_DATA_;
+    }
     uint8_t hdr[128] = {};
-    ssize_t rd = ::pread(fd, hdr, sizeof(hdr), 0);
+    bool ok = pread_all(fd, hdr, sizeof(hdr), 0);
     ::close(fd);
-    if (rd < 128 || memcmp(hdr, "ElfFile\0", 8) != 0)
+    if (!ok || memcmp(hdr, "ElfFile\0", 8) != 0)
         return ERROR_EVT_INVALID_EVENT_DATA_;
 
     uint64_t next_rec = 1;
-    uint16_t num_chunks = 0;
-    uint32_t flags = 0;
+    uint32_t hdr_size = 0;
+    uint16_t block_size = 0, num_chunks = 0;
+    uint32_t flags = 0, stored_crc = 0;
     memcpy(&next_rec, hdr + 24, 8);
+    memcpy(&hdr_size, hdr + 32, 4);
+    memcpy(&block_size, hdr + 40, 2);
     memcpy(&num_chunks, hdr + 42, 2);
     memcpy(&flags, hdr + 120, 4);
+    memcpy(&stored_crc, hdr + 124, 4);
+
+    if (hdr_size < 128 || hdr_size > 4096 || block_size < 4096 ||
+        (uint64_t)st.st_size < (uint64_t)block_size ||
+        crc32_ieee(hdr, 120) != stored_crc) {
+        return ERROR_EVT_INVALID_EVENT_DATA_;
+    }
 
     info = LogInfoData{};
-    info.creation_time = birth.tv_sec ? timespec_to_ft(birth) : timespec_to_ft(st.st_ctim);
+    info.creation_time = timespec_to_ft(st.st_ctim);
     info.last_access_time = timespec_to_ft(st.st_atim);
     info.last_write_time = timespec_to_ft(st.st_mtim);
     info.file_size = (uint64_t)st.st_size;
@@ -1445,30 +1495,77 @@ void inspect_channel_log(const std::u16string &canonical, LogInfoData &info)
     info.is_full = false;
 
     /* If classic eventlog.cpp has a backing .evt file for this channel, reflect its live metadata. */
-    std::string u8 = u16_to_utf8(canonical);
-    std::string fname;
-    for (char c : u8) fname += (c == '/' || c == '\\' || c == '.') ? '_' : c;
-    std::string path = std::string(tt_prefix) + "/eventlog/" + fname + ".evt";
-    struct stat st = {};
-    struct timespec birth = {};
-    DWORD reparse = 0;
-    if (tt_stat_win(path.c_str(), &st, &reparse, &birth) != 0 || !S_ISREG(st.st_mode)) return;
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    uint32_t hdr[12] = {};
-    ssize_t rd = ::pread(fd, hdr, sizeof(hdr), 0);
-    ::close(fd);
-    if (rd == (ssize_t)sizeof(hdr) && hdr[0] == 48 && hdr[1] == 0x654c664cu /* LfLe */ && hdr[11] == 48) {
-        info.creation_time = birth.tv_sec ? timespec_to_ft(birth) : timespec_to_ft(st.st_ctim);
-        info.last_access_time = timespec_to_ft(st.st_atim);
-        info.last_write_time = timespec_to_ft(st.st_mtim);
-        info.file_size = (uint64_t)st.st_size;
-        uint32_t cur_rec = hdr[6], old_rec = hdr[7];
-        if (cur_rec >= old_rec && old_rec >= 1) {
-            info.num_records = (uint64_t)(cur_rec - old_rec);
-            info.oldest_record = info.num_records ? (uint64_t)old_rec : 0;
+    std::string path = classic_evt_path(canonical);
+    for (int tries = 0; tries < 8; tries++) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return;
+        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        struct stat st = {}, ps = {};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return;
         }
+        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) {
+            ::close(fd);
+            continue;
+        }
+        uint32_t hdr[12] = {};
+        bool ok = st.st_size >= 88 && pread_all(fd, hdr, sizeof(hdr), 0);
+        ::close(fd);
+        if (ok && hdr[0] == 48 && hdr[1] == 0x654c664cu /* LfLe */ && hdr[11] == 48) {
+            info.creation_time = timespec_to_ft(st.st_ctim);
+            info.last_access_time = timespec_to_ft(st.st_atim);
+            info.last_write_time = timespec_to_ft(st.st_mtim);
+            info.file_size = (uint64_t)st.st_size;
+            uint32_t cur_rec = hdr[6], old_rec = hdr[7];
+            if (cur_rec >= old_rec && old_rec >= 1) {
+                info.num_records = (uint64_t)(cur_rec - old_rec);
+                info.oldest_record = info.num_records ? (uint64_t)old_rec : 0;
+            }
+        }
+        return;
     }
+}
+
+DWORD clear_classic_evt_log(const std::u16string &canonical)
+{
+    std::string path = classic_evt_path(canonical);
+    for (int tries = 0; tries < 8; tries++) {
+        int fd = ::open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno == ENOENT) return ERROR_SUCCESS;
+            return ERROR_ACCESS_DENIED;
+        }
+        while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+        struct stat st = {}, ps = {};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return ERROR_ACCESS_DENIED;
+        }
+        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) {
+            ::close(fd);
+            continue;
+        }
+        uint32_t hdr[12] = {};
+        if (st.st_size >= 88 && pread_all(fd, hdr, sizeof(hdr), 0) &&
+            hdr[0] == 48 && hdr[1] == 0x654c664cu && hdr[11] == 48) {
+            uint32_t cur_rec = hdr[6] >= 1 ? hdr[6] : 1u;
+            hdr[4] = 48; /* StartOffset */
+            hdr[5] = 48; /* EndOffset */
+            hdr[6] = cur_rec;
+            hdr[7] = cur_rec; /* OldestRecordNumber */
+            uint32_t eof[10] = { 40, 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+                                 48, 48, cur_rec, cur_rec, 40 };
+            bool ok = pwrite_all(fd, hdr, sizeof(hdr), 0) &&
+                      pwrite_all(fd, eof, sizeof(eof), 48) &&
+                      ftruncate(fd, 88) == 0;
+            ::close(fd);
+            return ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+        }
+        ::close(fd);
+        return ERROR_SUCCESS;
+    }
+    return ERROR_ACCESS_DENIED;
 }
 
 /* ------------------------------------------------------------------ Handle table & objects */
@@ -1508,6 +1605,26 @@ struct EvtEventData {
     std::u16string xml;
 };
 
+std::u16string format_filetime_iso8601(uint64_t ft)
+{
+    uint64_t unix_sec = 0;
+    uint32_t sub_100ns = 0;
+    constexpr uint64_t kEpochDiff = 11644473600ULL * 10000000ULL;
+    if (ft >= kEpochDiff) {
+        uint64_t rem = ft - kEpochDiff;
+        unix_sec = rem / 10000000ULL;
+        sub_100ns = (uint32_t)(rem % 10000000ULL);
+    }
+    time_t t = (time_t)unix_sec;
+    struct tm g = {};
+    gmtime_r(&t, &g);
+    char buf[64];
+    snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.%07uZ",
+             g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
+             g.tm_hour, g.tm_min, g.tm_sec, (unsigned)sub_100ns);
+    return ascii_to_u16(buf);
+}
+
 std::u16string build_event_xml(const EvtEventData &ev)
 {
     char buf[256];
@@ -1520,10 +1637,14 @@ std::u16string build_event_xml(const EvtEventData &ev)
     }
     xml += ascii_to_u16(buf);
     snprintf(buf, sizeof buf, "<Version>%u</Version><Level>%u</Level><Task>%u</Task><Opcode>%u</Opcode>"
-                              "<Keywords>0x%llx</Keywords><EventRecordID>%llu</EventRecordID>"
-                              "<Execution ProcessID='%u' ThreadID='%u'/>",
+                              "<Keywords>0x%llx</Keywords>",
              (unsigned)ev.version, (unsigned)ev.level, (unsigned)ev.task, (unsigned)ev.opcode,
-             (unsigned long long)ev.keywords, (unsigned long long)ev.record_id,
+             (unsigned long long)ev.keywords);
+    xml += ascii_to_u16(buf);
+    xml += u"<TimeCreated SystemTime='" + format_filetime_iso8601(ev.time_created) + u"'/>";
+    snprintf(buf, sizeof buf, "<EventRecordID>%llu</EventRecordID>"
+                              "<Execution ProcessID='%u' ThreadID='%u'/>",
+             (unsigned long long)ev.record_id,
              (unsigned)ev.process_id, (unsigned)ev.thread_id);
     xml += ascii_to_u16(buf);
     xml += u"<Channel>" + xml_escape_u16(ev.channel) + u"</Channel>";
@@ -1534,20 +1655,32 @@ std::u16string build_event_xml(const EvtEventData &ev)
 
 void load_classic_evt_records(const std::u16string &canonical, bool reverse, std::vector<EvtEventData> &out)
 {
-    std::string u8 = u16_to_utf8(canonical);
-    std::string fname;
-    for (char c : u8) fname += (c == '/' || c == '\\' || c == '.') ? '_' : c;
-    std::string path = std::string(tt_prefix) + "/eventlog/" + fname + ".evt";
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+    std::string path = classic_evt_path(canonical);
+    int fd = -1;
     struct stat st = {};
-    if (fstat(fd, &st) != 0 || st.st_size < 88 || st.st_size > 64 * 1024 * 1024) {
+    for (int tries = 0; tries < 8; tries++) {
+        fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return;
+        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        struct stat ps = {};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return;
+        }
+        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) {
+            ::close(fd);
+            fd = -1;
+            continue;
+        }
+        break;
+    }
+    if (fd < 0) return;
+    if (st.st_size < 88 || st.st_size > 64 * 1024 * 1024) {
         ::close(fd);
         return;
     }
     uint32_t hdr[12] = {};
-    if (::pread(fd, hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
+    if (!pread_all(fd, hdr, sizeof(hdr), 0) ||
         hdr[0] != 48 || hdr[1] != 0x654c664cu || hdr[11] != 48 ||
         hdr[4] < 48 || hdr[4] > hdr[5] || (uint64_t)hdr[5] > (uint64_t)st.st_size) {
         ::close(fd);
@@ -1557,11 +1690,11 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
     std::vector<uint8_t> rec_buf;
     while (off + 56 <= end && out.size() < 4096) {
         uint32_t rec_hdr[14] = {};
-        if (::pread(fd, rec_hdr, sizeof(rec_hdr), (off_t)off) != (ssize_t)sizeof(rec_hdr)) break;
+        if (!pread_all(fd, rec_hdr, sizeof(rec_hdr), (off_t)off)) break;
         uint32_t len = rec_hdr[0];
-        if (len < 60 || len > 0x40000u || len > end - off || rec_hdr[1] != 0x654c664cu) break;
+        if (len < 60 || (len & 3u) != 0 || len > 0x40000u || len > end - off || rec_hdr[1] != 0x654c664cu) break;
         rec_buf.resize(len);
-        if (::pread(fd, rec_buf.data(), len, (off_t)off) != (ssize_t)len) break;
+        if (!pread_all(fd, rec_buf.data(), len, (off_t)off)) break;
         uint32_t tail_len = 0;
         memcpy(&tail_len, rec_buf.data() + len - 4, 4);
         if (tail_len != len) break;
@@ -1792,25 +1925,58 @@ bool render_event_values(const EvtObj &rc, const EvtEventData &ev, DWORD buf_byt
     } else if (rc.rc_flags == EVT_RENDER_CTX_VALUES) {
         vals.resize(rc.rc_paths.size());
         for (size_t i = 0; i < rc.rc_paths.size(); i++) {
-            std::u16string lp = to_lower_u16(rc.rc_paths[i]);
-            if (lp.find(u"channel") != std::u16string::npos) {
-                vals[i].v.Type = EVT_VAR_TYPE_STRING;
-                vals[i].str = ev.channel;
-                vals[i].has_str = true;
-            } else if (lp.find(u"eventid") != std::u16string::npos) {
-                vals[i].v.Type = EVT_VAR_TYPE_UINT16;
-                vals[i].v.UInt16Val = ev.event_id;
-            } else if (lp.find(u"eventrecordid") != std::u16string::npos) {
-                vals[i].v.Type = EVT_VAR_TYPE_UINT64;
-                vals[i].v.UInt64Val = ev.record_id;
-            } else if (lp.find(u"provider") != std::u16string::npos) {
+            std::u16string lp = to_lower_u16(trim_u16(rc.rc_paths[i]));
+            size_t lead = 0;
+            while (lead < lp.size() && lp[lead] == u'/') lead++;
+            if (lead > 0) lp = lp.substr(lead);
+            if (lp == u"event/system/provider/@name") {
                 vals[i].v.Type = EVT_VAR_TYPE_STRING;
                 vals[i].str = ev.provider_name;
                 vals[i].has_str = true;
-            } else if (lp.find(u"level") != std::u16string::npos) {
+            } else if (lp == u"event/system/provider/@guid") {
+                if (ev.has_provider_guid) {
+                    vals[i].v.Type = EVT_VAR_TYPE_GUID;
+                    vals[i].guid = ev.provider_guid;
+                    vals[i].has_guid = true;
+                }
+            } else if (lp == u"event/system/eventid") {
+                vals[i].v.Type = EVT_VAR_TYPE_UINT16;
+                vals[i].v.UInt16Val = ev.event_id;
+            } else if (lp == u"event/system/eventid/@qualifiers") {
+                vals[i].v.Type = EVT_VAR_TYPE_UINT16;
+                vals[i].v.UInt16Val = ev.qualifiers;
+            } else if (lp == u"event/system/version") {
+                vals[i].v.Type = EVT_VAR_TYPE_BYTE;
+                vals[i].v.ByteVal = ev.version;
+            } else if (lp == u"event/system/level") {
                 vals[i].v.Type = EVT_VAR_TYPE_BYTE;
                 vals[i].v.ByteVal = ev.level;
-            } else if (lp.find(u"computer") != std::u16string::npos) {
+            } else if (lp == u"event/system/task") {
+                vals[i].v.Type = EVT_VAR_TYPE_UINT16;
+                vals[i].v.UInt16Val = ev.task;
+            } else if (lp == u"event/system/opcode") {
+                vals[i].v.Type = EVT_VAR_TYPE_BYTE;
+                vals[i].v.ByteVal = ev.opcode;
+            } else if (lp == u"event/system/keywords") {
+                vals[i].v.Type = EVT_VAR_TYPE_HEXINT64;
+                vals[i].v.UInt64Val = ev.keywords;
+            } else if (lp == u"event/system/timecreated/@systemtime") {
+                vals[i].v.Type = EVT_VAR_TYPE_FILETIME;
+                vals[i].v.FileTimeVal = ev.time_created;
+            } else if (lp == u"event/system/eventrecordid") {
+                vals[i].v.Type = EVT_VAR_TYPE_UINT64;
+                vals[i].v.UInt64Val = ev.record_id;
+            } else if (lp == u"event/system/execution/@processid") {
+                vals[i].v.Type = EVT_VAR_TYPE_UINT32;
+                vals[i].v.UInt32Val = ev.process_id;
+            } else if (lp == u"event/system/execution/@threadid") {
+                vals[i].v.Type = EVT_VAR_TYPE_UINT32;
+                vals[i].v.UInt32Val = ev.thread_id;
+            } else if (lp == u"event/system/channel") {
+                vals[i].v.Type = EVT_VAR_TYPE_STRING;
+                vals[i].str = ev.channel;
+                vals[i].has_str = true;
+            } else if (lp == u"event/system/computer") {
                 vals[i].v.Type = EVT_VAR_TYPE_STRING;
                 vals[i].str = ev.computer;
                 vals[i].has_str = true;
@@ -1818,19 +1984,36 @@ bool render_event_values(const EvtObj &rc, const EvtEventData &ev, DWORD buf_byt
         }
     }
 
+    if (vals.size() > (size_t)UINT32_MAX / sizeof(evt_variant)) {
+        if (err) *err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
     size_t total = vals.size() * sizeof(evt_variant);
     for (const auto &p : vals) {
         if (p.has_guid) {
-            total = (total + 3u) & ~size_t(3u);
+            if (total > (size_t)UINT32_MAX - 7u) {
+                if (err) *err = ERROR_INVALID_PARAMETER;
+                return false;
+            }
+            total = (total + 7u) & ~size_t(7u);
+            if (sizeof(GUID) > (size_t)UINT32_MAX - total) {
+                if (err) *err = ERROR_INVALID_PARAMETER;
+                return false;
+            }
             total += sizeof(GUID);
         } else if (p.has_str) {
-            total = (total + 1u) & ~size_t(1u);
+            if (total > (size_t)UINT32_MAX - 7u) {
+                if (err) *err = ERROR_INVALID_PARAMETER;
+                return false;
+            }
+            total = (total + 7u) & ~size_t(7u);
+            size_t avail = ((size_t)UINT32_MAX - total) / sizeof(WCHAR);
+            if (avail == 0 || p.str.size() >= avail) {
+                if (err) *err = ERROR_INVALID_PARAMETER;
+                return false;
+            }
             total += (p.str.size() + 1) * sizeof(WCHAR);
         }
-    }
-    if (total > UINT32_MAX) {
-        if (err) *err = ERROR_INVALID_PARAMETER;
-        return false;
     }
     DWORD needed = (DWORD)total;
     *used = needed;
@@ -1850,13 +2033,13 @@ bool render_event_values(const EvtObj &rc, const EvtEventData &ev, DWORD buf_byt
         for (size_t i = 0; i < vals.size(); i++) {
             evt_variant v = vals[i].v;
             if (vals[i].has_guid) {
-                off = (off + 3u) & ~size_t(3u);
+                off = (off + 7u) & ~size_t(7u);
                 GUID *dst = (GUID *)(base + off);
                 memcpy(dst, &vals[i].guid, sizeof(GUID));
                 v.GuidVal = dst;
                 off += sizeof(GUID);
             } else if (vals[i].has_str) {
-                off = (off + 1u) & ~size_t(1u);
+                off = (off + 7u) & ~size_t(7u);
                 WCHAR *dst = (WCHAR *)(base + off);
                 if (!vals[i].str.empty()) memcpy(dst, vals[i].str.data(), vals[i].str.size() * sizeof(WCHAR));
                 WCHAR nul = 0;
@@ -2300,8 +2483,9 @@ static WINAPI BOOL tt_EvtSaveChannelConfig(HANDLE channel_cfg, DWORD flags)
     ChannelConfigData snap = obj->ch_cfg;
     pthread_mutex_unlock(&obj->lock);
 
-    if (!save_channel_config(snap)) {
-        tt_set_last_error(ERROR_EVT_CONFIGURATION_ERROR_);
+    LONG rc = save_channel_config(snap);
+    if (rc != ERROR_SUCCESS) {
+        tt_set_last_error((DWORD)rc);
         return FALSE;
     }
     return TRUE;
@@ -2472,6 +2656,11 @@ static WINAPI BOOL tt_EvtClearLog(HANDLE session, const WCHAR *channel_path, con
             tt_set_last_error(we);
             return FALSE;
         }
+    }
+    DWORD ce = clear_classic_evt_log(canonical);
+    if (ce != ERROR_SUCCESS) {
+        tt_set_last_error(ce);
+        return FALSE;
     }
     return TRUE;
 }
@@ -2696,12 +2885,14 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
     }
 
     std::vector<EvtEventData> batch;
+    size_t start_pos = 0;
     pthread_mutex_lock(&obj->lock);
     if (obj->cancelled) {
         pthread_mutex_unlock(&obj->lock);
         tt_set_last_error(ERROR_CANCELLED);
         return FALSE;
     }
+    start_pos = obj->event_pos;
     while (batch.size() < event_array_size && obj->event_pos < obj->events.size()) {
         batch.push_back(obj->events[obj->event_pos++]);
     }
@@ -2720,6 +2911,9 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
         HANDLE eh = alloc_handle(std::move(eo));
         if (!eh) {
             for (HANDLE ch : out_handles) close_handle(ch);
+            pthread_mutex_lock(&obj->lock);
+            if (obj->event_pos == start_pos + batch.size()) obj->event_pos = start_pos;
+            pthread_mutex_unlock(&obj->lock);
             tt_set_last_error(ERROR_OUTOFMEMORY);
             return FALSE;
         }
@@ -2728,6 +2922,22 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
     memcpy(event_array, out_handles.data(), out_handles.size() * sizeof(HANDLE));
     *returned = (DWORD)out_handles.size();
     return TRUE;
+}
+
+static bool parse_bookmark_attr(const std::u16string &xml, const char16_t *attr, std::u16string &out)
+{
+    std::u16string lx = to_lower_u16(xml);
+    std::u16string key = to_lower_u16(attr) + u"=";
+    size_t pos = lx.find(key);
+    if (pos == std::u16string::npos) return false;
+    pos += key.size();
+    if (pos >= xml.size()) return false;
+    char16_t q = xml[pos];
+    if (q != u'\'' && q != u'"') return false;
+    size_t end = xml.find(q, pos + 1);
+    if (end == std::u16string::npos) return false;
+    out = xml.substr(pos + 1, end - (pos + 1));
+    return true;
 }
 
 static WINAPI BOOL tt_EvtSeek(HANDLE result_set, int64_t position, HANDLE bookmark, DWORD timeout, DWORD flags)
@@ -2739,12 +2949,16 @@ static WINAPI BOOL tt_EvtSeek(HANDLE result_set, int64_t position, HANDLE bookma
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::u16string bm_xml;
     if (origin == EVT_SEEK_BOOKMARK) {
         auto bm = get_handle(bookmark);
         if (!bm || bm->kind != EvtKind::Bookmark) {
             tt_set_last_error(bookmark ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
+        pthread_mutex_lock(&bm->lock);
+        bm_xml = bm->bookmark_xml;
+        pthread_mutex_unlock(&bm->lock);
     } else if (bookmark != nullptr) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2760,20 +2974,87 @@ static WINAPI BOOL tt_EvtSeek(HANDLE result_set, int64_t position, HANDLE bookma
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
         return FALSE;
     }
-    int64_t base = 0;
-    if (origin == EVT_SEEK_FIRST || origin == EVT_SEEK_BOOKMARK) base = 0;
-    else if (origin == EVT_SEEK_LAST) base = (int64_t)obj->events.size() - 1;
-    else base = (int64_t)obj->event_pos;
-    int64_t target = base + position;
-    if (target < 0 || target >= (int64_t)obj->events.size()) {
-        if (flags & EVT_SEEK_STRICT) {
+    uint64_t sz = (uint64_t)obj->events.size();
+    uint64_t base = 0;
+    if (origin == EVT_SEEK_FIRST) {
+        base = 0;
+    } else if (origin == EVT_SEEK_LAST) {
+        base = sz - 1;
+    } else if (origin == EVT_SEEK_CURRENT) {
+        base = (uint64_t)obj->event_pos;
+    } else {
+        /* EVT_SEEK_BOOKMARK: locate bookmarked RecordId (and Channel if present) */
+        std::u16string rec_s, ch_s;
+        bool has_rec = parse_bookmark_attr(bm_xml, u"RecordId", rec_s);
+        bool has_ch = parse_bookmark_attr(bm_xml, u"Channel", ch_s);
+        if (has_rec && !rec_s.empty()) {
+            uint64_t bm_rec_id = 0;
+            bool ok_num = true;
+            for (char16_t c : rec_s) {
+                if (c < u'0' || c > u'9') { ok_num = false; break; }
+                uint64_t d = (uint64_t)(c - u'0');
+                if (bm_rec_id > (UINT64_MAX - d) / 10u) { ok_num = false; break; }
+                bm_rec_id = bm_rec_id * 10u + d;
+            }
+            bool found = false;
+            if (ok_num) {
+                for (size_t i = 0; i < obj->events.size(); i++) {
+                    if (obj->events[i].record_id == bm_rec_id &&
+                        (!has_ch || ch_s.empty() || eq_ci(obj->events[i].channel, ch_s))) {
+                        base = (uint64_t)i;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                if (flags & EVT_SEEK_STRICT) {
+                    pthread_mutex_unlock(&obj->lock);
+                    tt_set_last_error(ERROR_EVT_QUERY_RESULT_INVALID_POSITION_);
+                    return FALSE;
+                }
+                base = sz;
+                if (ok_num) {
+                    for (size_t i = 0; i < obj->events.size(); i++) {
+                        if (obj->events[i].record_id > bm_rec_id) { base = (uint64_t)i; break; }
+                    }
+                }
+            }
+        } else if (flags & EVT_SEEK_STRICT) {
             pthread_mutex_unlock(&obj->lock);
             tt_set_last_error(ERROR_EVT_QUERY_RESULT_INVALID_POSITION_);
             return FALSE;
+        } else {
+            base = 0;
         }
-        target = target < 0 ? 0 : (int64_t)obj->events.size();
     }
-    obj->event_pos = (size_t)target;
+
+    /* Overflow-safe computation of (base + position) against [0, sz - 1] */
+    bool out_of_range = false;
+    size_t target = 0;
+    if (position < 0) {
+        uint64_t abs_neg = (uint64_t)(-(position + 1)) + 1u;
+        if (abs_neg > base) {
+            out_of_range = true;
+            target = 0;
+        } else {
+            target = (size_t)(base - abs_neg);
+        }
+    } else {
+        uint64_t pos_u = (uint64_t)position;
+        if (base >= sz || pos_u >= sz - base) {
+            out_of_range = true;
+            target = (size_t)sz;
+        } else {
+            target = (size_t)(base + pos_u);
+        }
+    }
+    if (out_of_range && (flags & EVT_SEEK_STRICT)) {
+        pthread_mutex_unlock(&obj->lock);
+        tt_set_last_error(ERROR_EVT_QUERY_RESULT_INVALID_POSITION_);
+        return FALSE;
+    }
+    obj->event_pos = target;
     pthread_mutex_unlock(&obj->lock);
     return TRUE;
 }
@@ -2935,7 +3216,7 @@ static WINAPI BOOL tt_EvtRender(HANDLE context, HANDLE fragment, DWORD flags,
         pthread_mutex_lock(&bm->lock);
         std::u16string xml = bm->bookmark_xml;
         pthread_mutex_unlock(&bm->lock);
-        if (!write_guest_wstr_bytes(xml, buf_size, buf, buf_used, prop_count, 1, &err)) {
+        if (!write_guest_wstr_bytes(xml, buf_size, buf, buf_used, prop_count, 0, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -2955,7 +3236,7 @@ static WINAPI BOOL tt_EvtRender(HANDLE context, HANDLE fragment, DWORD flags,
         pthread_mutex_lock(&ev->lock);
         std::u16string xml = ev->ev_data.xml;
         pthread_mutex_unlock(&ev->lock);
-        if (!write_guest_wstr_bytes(xml, buf_size, buf, buf_used, prop_count, 1, &err)) {
+        if (!write_guest_wstr_bytes(xml, buf_size, buf, buf_used, prop_count, 0, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -3247,8 +3528,8 @@ static WINAPI BOOL tt_EvtGetPublisherMetadataProperty(HANDLE pub_meta, DWORD pro
         break;
     }
     default:
-        v.Type = EVT_VAR_TYPE_NULL;
-        ok = write_variant_scalar(v, buf_size, buf, buf_used, &err);
+        err = ERROR_INVALID_PARAMETER;
+        ok = false;
         break;
     }
     if (!ok) tt_set_last_error(err);
