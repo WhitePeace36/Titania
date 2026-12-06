@@ -54,7 +54,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "wmvcore", "user32" }, { "mf", "user32" }, { "evr", "user32" }, { "mfmediaengine", "user32" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "rtworkq", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "d2d1", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" },
-    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "sfc_os", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" }, { "imagehlp", "user32" }, { "wer", "wer" }, { "msi", "user32" }, { "cabinet", "kernel32" },
+    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "sfc_os", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" }, { "imagehlp", "user32" }, { "wer", "wer" }, { "msi", "user32" }, { "cabinet", "kernel32" },
     /* RichEdit (src/richedit.cpp): loading one registers its window classes */
     { "riched20", "user32" }, { "riched32", "user32" }, { "msftedit", "user32" },
     { "opengl32", "user32" }, { "glu32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },

@@ -202,3 +202,4 @@ src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|expor
 src/gamingtcui.cpp      ^(wintrust_cryptnet|export_parity|builtin)\b
 src/cabinet.cpp         ^(dbghelp|msi|export_parity|builtin)\b
 src/wer.cpp             ^(dbghelp|export_parity|builtin)\b
+src/coremessaging.cpp   ^(propsys|comrt|export_parity|builtin)\b
