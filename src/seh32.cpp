@@ -1131,14 +1131,20 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
 
 /* NtContinue: the thread resumes with ctx; alert: deliver queued user APCs first, as NtTestAlert.
  * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
-extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc)
 {
-    if (!ctx) return (NTSTATUS)0xC0000005;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     alignas(16) CONTEXT local_ctx;
     if (!tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
         return (NTSTATUS)0xC0000005;
-    if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    else if (deliver_apc) tt_run_apcs();
     restore_context(&local_ctx);
+}
+extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+{
+    return nt_continue_impl(ctx, alert != 0, false);
 }
 struct KCONTINUE_ARGUMENT_ {
     ULONG ContinueType;
@@ -1150,21 +1156,19 @@ extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    BOOLEAN alert = FALSE;
-    bool deliver_apc_only = false;
+    bool test_alert = false, deliver_apc = false;
     if ((ULONG_PTR)arg > 0xFFu) {
         KCONTINUE_ARGUMENT_ ka = {};
         if (!tt_probe_read_range(arg, sizeof ka, &pst)) return pst;
         memcpy(&ka, arg, sizeof ka);
         if (ka.ContinueType >= 4u /* KCONTINUE_LAST */ || (ka.ContinueFlags & ~3u))
             return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-        if (ka.ContinueFlags & 1u /* KCONTINUE_FLAG_TEST_ALERT */) alert = TRUE;
-        else if (ka.ContinueFlags & 2u /* KCONTINUE_FLAG_DELIVER_APC */) deliver_apc_only = true;
+        if (ka.ContinueFlags & 1u /* KCONTINUE_FLAG_TEST_ALERT */) test_alert = true;
+        else if (ka.ContinueFlags & 2u /* KCONTINUE_FLAG_DELIVER_APC */) deliver_apc = true;
     } else {
-        alert = (ULONG_PTR)arg != 0;
+        test_alert = (ULONG_PTR)arg != 0;
     }
-    if (deliver_apc_only) tt_run_apcs();
-    return tt_NtContinue(ctx, alert);
+    return nt_continue_impl(ctx, test_alert, deliver_apc);
 }
 extern "C" CDECL void tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {

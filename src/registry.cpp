@@ -2567,7 +2567,8 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
         *g = 0;
         if (!app_checks()) {
-            *g = want ? ((want & 0x02000000) ? 0xF003Fu : tt_key_map(want)) : 0x00800000u;
+            DWORD m = (want & 0x02000000) ? 0xF003Fu : tt_key_map(want);
+            *g = m ? m : 0x00800000u;
             return 0;
         }
         if (made) *g = want & 0x02000000 ? 0xF003F : tt_key_map(want);
@@ -3545,7 +3546,14 @@ tt_object *tt_key_import(const char *path, uint32_t flags, int view)
 bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want)
 {
     *want = granted;
-    if ((opts & 2 /* DUPLICATE_SAME_ACCESS */) || !(granted & KEY_TRACKED)) return true;
+    if (opts & 2 /* DUPLICATE_SAME_ACCESS */) return true;
+    if (!(granted & KEY_TRACKED)) {
+        if (granted) {
+            DWORD m = (access & 0x02000000) ? 0xF003Fu : tt_key_map(access);
+            *want = m ? m : 0x00800000u;
+        }
+        return true;
+    }
     DWORD m = access & 0x02000000 ? granted & ~KEY_TRACKED : tt_key_map(access);
     if (!(m & ~granted)) { *want = m | KEY_TRACKED; return true; }
     if (!src) return false;   /* another process's handle: what it has */

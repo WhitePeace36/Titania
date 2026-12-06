@@ -1081,6 +1081,7 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
     if (params_size && !tt_probe_read_range(params, params_size, &pst)) return (NTSTATUS_)pst;
+    if (params || params_size) return ST_INVALID_PARAMETER;
     if (flags != 0 && flags != 1 /* FLUSH_FLAGS_FILE_DATA_ONLY */ &&
         flags != 2 /* FLUSH_FLAGS_NO_SYNC */ && flags != 4 /* FLUSH_FLAGS_FILE_DATA_SYNC_ONLY */)
         return ST_INVALID_PARAMETER;
@@ -1092,23 +1093,33 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
         int fl = fcntl(o->u.file.fd, F_GETFL);
         if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) return ST_ACCESS_DENIED;
     }
+    NTSTATUS_ flush_st = ST_SUCCESS;
     if (flags != 2 /* FLUSH_FLAGS_NO_SYNC */) {
         if (o->u.file.pipe) {
             extern BOOL tt_pipe_flush(tt_object *o);
-            tt_pipe_flush(o.get());
+            DWORD saved = tt_get_last_error();
+            if (!tt_pipe_flush(o.get())) {
+                DWORD e = tt_get_last_error();
+                flush_st = e == 233 /* ERROR_PIPE_NOT_CONNECTED */ ? (NTSTATUS_)0xC00000B0 /* STATUS_PIPE_DISCONNECTED */
+                         : e == 109 /* ERROR_BROKEN_PIPE */ ? (NTSTATUS_)0xC000014B /* STATUS_PIPE_BROKEN */
+                         : win32_to_status(e);
+            }
+            tt_set_last_error(saved);
         } else if (o->u.file.comm) {
             extern BOOL tt_comm_flush(tt_object *o);
-            tt_comm_flush(o.get());
+            DWORD saved = tt_get_last_error();
+            if (!tt_comm_flush(o.get())) flush_st = win32_to_status(tt_get_last_error());
+            tt_set_last_error(saved);
         } else if (o->u.file.fd >= 0) {
             if (flags == 1 || flags == 4) (void)fdatasync(o->u.file.fd);
             else (void)fsync(o->u.file.fd);
         }
     }
     IOSB out = {};
-    out.Status = ST_SUCCESS;
+    out.Status = flush_st;
     out.Information = 0;
     memcpy(io, &out, sizeof out);
-    return ST_SUCCESS;
+    return flush_st;
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {

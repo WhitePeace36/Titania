@@ -246,8 +246,9 @@ int base_groups(group_def *out, bool elevated)
  * CreateRestrictedToken make independent copies; SetThreadToken and impersonation put a token on a
  * thread (tt_thread::imp_token holds a reference). */
 DWORD imp_kind(int level) { return (2u << 8) | (DWORD)level; }
-/* LUIDs for token ids (AllocateLocallyUniqueId's counter lives in kernel32; these only need to differ) */
-uint32_t next_luid(void) { static uint32_t n = 0x10000; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
+/* LUIDs for token ids and NtAllocateLocallyUniqueId (shared monotonic 64-bit counter) */
+static uint64_t next_luid64(void) { static uint64_t n = 0x100000ull; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
+uint32_t next_luid(void) { return (uint32_t)next_luid64(); }
 token *token_new(DWORD kind)
 {
     token *t = new token();
@@ -1214,8 +1215,7 @@ static WINAPI NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(luid, sizeof(LUID_), &pst)) return (NTSTATUS_S)pst;
-    static uint64_t next_nt_luid = 0x100000ull;
-    uint64_t v = __atomic_add_fetch(&next_nt_luid, 1, __ATOMIC_RELAXED);
+    uint64_t v = next_luid64();
     LUID_ out = { (DWORD)(v & 0xFFFFFFFFu), (LONG)(v >> 32) };
     memcpy(luid, &out, sizeof out);
     return 0;
@@ -1376,7 +1376,9 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     } else {
         for (DWORD luid : del_luids) drop_priv(luid);
     }
-    HANDLE h_out = token_handle(n, 0xF01FF);
+    DWORD have = tt_is_pseudo_token(existing) ? 0xF01FFu : tt_handle_access(existing);
+    DWORD out_acc = (have & 0x00FFFFFFu) ? have : 0xF01FFu;
+    HANDLE h_out = token_handle(n, out_acc);
     if (!h_out) return (NTSTATUS_S)0xC000009A;
     memcpy(out, &h_out, sizeof h_out);
     return 0;

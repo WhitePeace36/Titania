@@ -1982,18 +1982,24 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
  * kernel's probe of the record answers. */
 extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int ddepth);   /* instrcb.cpp */
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
-extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, uintptr_t cur_sp)
 {
-    if (!ctx) return (NTSTATUS)0xC0000005;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     alignas(16) CONTEXT local_ctx;
     if (!tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
         return (NTSTATUS)0xC0000005;
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
-        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, (uintptr_t)__builtin_frame_address(0), ddepth))
+        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth))
             memcpy(&local_ctx, resume, sizeof local_ctx);
     }
-    if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    else if (deliver_apc) tt_run_apcs();
     tt_RtlRestoreContext(&local_ctx, NULL);
+}
+extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+{
+    return nt_continue_impl(ctx, alert != 0, false, (uintptr_t)__builtin_frame_address(0));
 }
 struct KCONTINUE_ARGUMENT_ {
     ULONG ContinueType;
@@ -2005,21 +2011,19 @@ extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    BOOLEAN alert = FALSE;
-    bool deliver_apc_only = false;
+    bool test_alert = false, deliver_apc = false;
     if ((ULONG_PTR)arg > 0xFFu) {
         KCONTINUE_ARGUMENT_ ka = {};
         if (!tt_probe_read_range(arg, sizeof ka, &pst)) return pst;
         memcpy(&ka, arg, sizeof ka);
         if (ka.ContinueType >= 4u /* KCONTINUE_LAST */ || (ka.ContinueFlags & ~3u))
             return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-        if (ka.ContinueFlags & 1u /* KCONTINUE_FLAG_TEST_ALERT */) alert = TRUE;
-        else if (ka.ContinueFlags & 2u /* KCONTINUE_FLAG_DELIVER_APC */) deliver_apc_only = true;
+        if (ka.ContinueFlags & 1u /* KCONTINUE_FLAG_TEST_ALERT */) test_alert = true;
+        else if (ka.ContinueFlags & 2u /* KCONTINUE_FLAG_DELIVER_APC */) deliver_apc = true;
     } else {
-        alert = (ULONG_PTR)arg != 0;
+        test_alert = (ULONG_PTR)arg != 0;
     }
-    if (deliver_apc_only) tt_run_apcs();
-    return tt_NtContinue(ctx, alert);
+    return nt_continue_impl(ctx, test_alert, deliver_apc, (uintptr_t)__builtin_frame_address(0));
 }
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {
