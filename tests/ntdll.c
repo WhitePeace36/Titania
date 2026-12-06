@@ -5623,9 +5623,75 @@ static void test_topic357_parity(void)
                 CHECK(pNtQuerySymbolicLinkObject(ph, &ls, &rl) == ST_MISMATCH);
             }
         }
-        /* Precedence checks for NtWaitForKeyedEvent */
-        CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, &zero) == ST_BAD_P1);
-        CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, (const LARGE_INTEGER *)(INT_PTR)-10000) == ST_AV);
+        /* Precedence checks for NtWaitForKeyedEvent & NtReleaseKeyedEvent (Topic 448):
+         * 1. Odd key -> STATUS_INVALID_PARAMETER_1
+         * 2. KeyedEventHandle validation -> INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED
+         * 3. Optional Timeout probe -> STATUS_ACCESS_VIOLATION */
+        {
+            const LARGE_INTEGER *bad_to = (const LARGE_INTEGER *)(INT_PTR)-10000;
+            typedef NTSTATUS (WINAPI *NKE_Create_t)(HANDLE *, ACCESS_MASK, void *, ULONG);
+            typedef NTSTATUS (WINAPI *NKE_Rel_t)(HANDLE, void *, BOOLEAN, const LARGE_INTEGER *);
+            NKE_Create_t pNtCreateKeyedEvent = (NKE_Create_t)GetProcAddress(nt, "NtCreateKeyedEvent");
+            NKE_Rel_t pNtReleaseKeyedEvent = (NKE_Rel_t)GetProcAddress(nt, "NtReleaseKeyedEvent");
+            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, &zero) == ST_BAD_P1);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, bad_to) == ST_BAD_P1);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, &zero) == ST_MISMATCH);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_MISMATCH);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, NULL) == (NTSTATUS)0xC0000008);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+            CHECK(pNtWaitForKeyedEvent(NULL, (void *)0, FALSE, bad_to) == ST_AV);
+            if (pNtReleaseKeyedEvent) {
+                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, bad_to) == ST_BAD_P1);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_MISMATCH);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+                CHECK(pNtReleaseKeyedEvent(NULL, (void *)0, FALSE, bad_to) == ST_AV);
+            }
+            if (pNtCreateKeyedEvent) {
+                HANDLE ke = NULL;
+                CHECK(pNtCreateKeyedEvent(&ke, 0x001F0003 /* KEYEDEVENT_ALL_ACCESS */, NULL, 0) == 0 && ke);
+                if (ke) {
+                    CHECK(pNtWaitForKeyedEvent(ke, (void *)0, FALSE, bad_to) == ST_AV);
+                    if (pNtReleaseKeyedEvent) CHECK(pNtReleaseKeyedEvent(ke, (void *)0, FALSE, bad_to) == ST_AV);
+                    HANDLE ke_wake_only = NULL;
+                    if (DuplicateHandle(GetCurrentProcess(), ke, GetCurrentProcess(), &ke_wake_only, 2 /* KEYEDEVENT_WAKE */, FALSE, 0)) {
+                        CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000022);
+                        CloseHandle(ke_wake_only);
+                    }
+                    CloseHandle(ke);
+                }
+            }
+            /* Sibling handle-before-timeout/buffer precedence: NtSignalAndWaitForSingleObject & Nt*Timer */
+            typedef NTSTATUS (WINAPI *NSAW_t)(HANDLE, HANDLE, BOOLEAN, const LARGE_INTEGER *);
+            typedef NTSTATUS (WINAPI *NST_t)(HANDLE, const LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
+            typedef NTSTATUS (WINAPI *NCT_t)(HANDLE, BOOLEAN *);
+            typedef NTSTATUS (WINAPI *NQT_t)(HANDLE, int, void *, ULONG, ULONG *);
+            NSAW_t pNSAW = (NSAW_t)GetProcAddress(nt, "NtSignalAndWaitForSingleObject");
+            NST_t pNST = (NST_t)GetProcAddress(nt, "NtSetTimer");
+            NCT_t pNCT = (NCT_t)GetProcAddress(nt, "NtCancelTimer");
+            NQT_t pNQT = (NQT_t)GetProcAddress(nt, "NtQueryTimer");
+            HANDLE ev_p = CreateEventA(NULL, FALSE, FALSE, NULL);
+            if (pNSAW && ev_p) {
+                CHECK(pNSAW((HANDLE)(INT_PTR)-1, ev_p, FALSE, bad_to) == ST_MISMATCH);
+                CHECK(pNSAW((HANDLE)0xdead0, ev_p, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+                CHECK(pNSAW(ev_p, (HANDLE)(INT_PTR)-4, FALSE, bad_to) == ST_MISMATCH);
+                CHECK(pNSAW(ev_p, (HANDLE)0xdead0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+                CHECK(pNSAW(ev_p, ev_p, FALSE, bad_to) == ST_AV);
+                CHECK(WaitForSingleObject(ev_p, 0) == WAIT_TIMEOUT);   /* bad timeout must NOT signal */
+            }
+            if (ev_p) CloseHandle(ev_p);
+            if (pNST) {
+                CHECK(pNST((HANDLE)(INT_PTR)-1, bad_to, NULL, NULL, FALSE, 0, NULL) == ST_MISMATCH);
+                CHECK(pNST((HANDLE)0xdead0, bad_to, NULL, NULL, FALSE, 0, NULL) == (NTSTATUS)0xC0000008);
+            }
+            if (pNCT) {
+                CHECK(pNCT((HANDLE)(INT_PTR)-1, (BOOLEAN *)bad_to) == ST_MISMATCH);
+                CHECK(pNCT((HANDLE)0xdead0, (BOOLEAN *)bad_to) == (NTSTATUS)0xC0000008);
+            }
+            if (pNQT) {
+                CHECK(pNQT((HANDLE)(INT_PTR)-1, 0, (void *)bad_to, 16, NULL) == ST_MISMATCH);
+                CHECK(pNQT((HANDLE)0xdead0, 0, (void *)bad_to, 16, NULL) == (NTSTATUS)0xC0000008);
+            }
+        }
 
         /* NtQuery/SetInformationThread: -1/-4/-5/-6 -> OBJECT_TYPE_MISMATCH; -2 -> SUCCESS */
         for (int i = 0; i < 4; i++) {

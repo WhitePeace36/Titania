@@ -1425,6 +1425,10 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     }
     VkResult r = real_cs(dev, ci, NULL, out);
     if (slot) { tt::ScopedLock l(wsi_lock); slot->sc = r == VK_SUCCESS ? *out : VK_NULL_HANDLE; }
+    if (r == VK_SUCCESS) {
+        tt_window *w = tt_window_get(hwnd);
+        if (w && w->wl) tt_wl_vulkan_set_opaque(w->wl, wls, ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+    }
     if (__builtin_expect(tt_debug, 0)) {   /* a recreation loop shows as a stream of these: the extent against the window's client size and state */
         tt_window *w = tt_window_get(hwnd);
         tt_log("vkCreateSwapchainKHR(surface %#llx, hwnd %p, old %#llx, mode %d, extent %ux%u, client %dx%d, fullscreen %d) -> %d, swapchain %#llx\n",

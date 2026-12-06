@@ -1536,14 +1536,14 @@ static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); boo
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
 static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
-    int64_t due_val = 0; NTSTATUS st = 0;
-    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
-    if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     KeepLastError keep;
-    tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    int64_t due_val = 0;
+    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
+    if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     if (period < 0) return ST_INVALID_PARAMETER;
     bool was = prev ? timer_signaled(r.get()) : false;
     API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
@@ -1554,13 +1554,13 @@ static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, v
 }
 static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
 {
-    NTSTATUS pst = 0;
-    if (state && !tt_probe_write_range(state, sizeof(BOOLEAN), &pst)) return pst;
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (state && !tt_probe_write_range(state, sizeof(BOOLEAN), &pst)) return pst;
     API(cwt, "kernel32", CancelWaitableTimer, BOOL (WINAPI *CancelWaitableTimer_t)(HANDLE));
     if (!cwt(h)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
     if (state) { BOOLEAN b = timer_signaled(r.get()) ? 1 : 0; memcpy(state, &b, sizeof b); }
@@ -1571,13 +1571,13 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 16) return ST_INFO_LENGTH_MISMATCH;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 16, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 16, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     tt_timer_state *ts = tt_tms(r.get());
     bool armed = ts->armed, sig = ts->signaled;
@@ -1594,6 +1594,26 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
 
 static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait, BOOLEAN alertable, const LONGLONG *timeout)
 {
+    /* Match Windows 10/11 handle-before-timeout precedence: validate sig & wait handles and access
+     * rights before probing optional Timeout (and before signaling sig). */
+    if (tt_is_pseudo_handle(sig)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref s = tt::handle(sig, 0);
+    if (!s) return ST_INVALID_HANDLE;
+    if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX)
+        return ST_OBJECT_TYPE_MISMATCH;
+    if (s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) {
+        DWORD srights = tt_handle_access(sig);
+        if (srights && !(srights & 0x2 /* EVENT_MODIFY_STATE / SEMAPHORE_MODIFY_STATE */))
+            return ST_ACCESS_DENIED;
+    }
+    LONG_PTR wv = (LONG_PTR)wait;
+    if (wv == -4 || wv == -5 || wv == -6) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref o = tt::handle(wait, 0);
+    if (!o && wv != -1) return ST_INVALID_HANDLE;
+    if (o) {
+        DWORD wrights = tt_handle_access(wait);
+        if (wrights && !(wrights & 0x100000u /* SYNCHRONIZE */)) return ST_ACCESS_DENIED;
+    }
     DWORD ms = INFINITE;
     if (timeout) {
         int64_t v = 0; NTSTATUS st = 0;
@@ -1668,11 +1688,6 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
 NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)
 {
     if ((ULONG_PTR)key & 1) return ST_INVALID_PARAMETER_1;
-    int64_t tv = 0;
-    if (timeout) {
-        NTSTATUS st = 0;
-        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
-    }
     tt::Ref ref;
     keyed_event *k = &global_keyed;
     if (h) {
@@ -1682,6 +1697,11 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
         DWORD rights = tt_handle_access(h);
         if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
         k = (keyed_event *)ref->u.custom.data;
+    }
+    int64_t tv = 0;
+    if (timeout) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
     }
     keyed_bucket *b = keyed_shard(k, key);
     tt_thread *me_t = tt_thread_has_teb() ? tt_current() : nullptr;

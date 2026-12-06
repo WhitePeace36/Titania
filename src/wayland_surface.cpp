@@ -911,24 +911,28 @@ static void compute_placement(struct tt_wl_window *ww)
     ww->vk_x = (ww->surf_w - ww->vk_w) / 2; ww->vk_y = (ww->surf_h - ww->vk_h) / 2;
 }
 
-static void place_content(struct tt_wl_window *ww, struct wl_subsurface *sub, struct wp_viewport *vp)
+static void place_content(struct tt_wl_window *ww, struct wl_surface *surf, struct wl_subsurface *sub, struct wp_viewport *&vp)
 {
     if (sub) wl_subsurface_set_position(sub, ww->vk_x, ww->vk_y);
-    if (!vp) return;
-    /* leave the source rectangle unset (-1,-1,-1,-1) so the whole attached buffer scales to vk_w x vk_h:
-     * setting source = app_w x app_h raises fatal wp_viewport::out_of_buffer whenever a resize or
-     * DPI-scaled fullscreen transition precedes the swapchain's recreation */
-    if ((ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) && ww->vk_w > 0 && ww->vk_h > 0)
-        wp_viewport_set_destination(vp, ww->vk_w, ww->vk_h);
-    else
-        wp_viewport_set_destination(vp, -1, -1);
+    /* Only attach a wp_viewport when scaling is actually needed; destroy it when returning to 1:1
+     * so compositors (KWin) do not inhibit subsurface direct-scanout & tearing. Leave the source
+     * rectangle unset (-1,-1,-1,-1) so a resize/DPI transition before swapchain recreation never
+     * raises wp_viewport::out_of_buffer. */
+    bool need_scale = (ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) && ww->vk_w > 0 && ww->vk_h > 0;
+    if (need_scale) {
+        if (!vp && wl.viewporter && surf) vp = wp_viewporter_get_viewport(wl.viewporter, surf);
+        if (vp) wp_viewport_set_destination(vp, ww->vk_w, ww->vk_h);
+    } else if (vp) {
+        wp_viewport_destroy(vp);
+        vp = NULL;
+    }
 }
 /* the content subsurfaces (vk_surface, its siblings, and child OpenGL subsurfaces) */
 void tt_wl::update_vk_viewport(struct tt_wl_window *ww)
 {
     compute_placement(ww);
-    place_content(ww, ww->vk_sub, ww->vk_viewport);
-    for (auto *x = ww->vk_extras; x; x = x->next) place_content(ww, x->sub, x->vp);
+    place_content(ww, ww->vk_surface, ww->vk_sub, ww->vk_viewport);
+    for (auto *x = ww->vk_extras; x; x = x->next) place_content(ww, x->s, x->sub, x->vp);
     sync_gl_children(ww, false);
 }
 

@@ -1523,6 +1523,293 @@ static void getserv_concurrent(void)
     for (int i = 0; i < n; i++) CHECK(ctx[i].bad == 0);
 }
 
+/* ---- Topic 448: Deadlock player-burst Winsock2/UDP regressions ---- */
+typedef struct {
+    SOCKET sender;
+    struct sockaddr_in dst;
+    int count;
+} udp_burst_ctx;
+
+static DWORD WINAPI udp_burst_sender(void *arg)
+{
+    udp_burst_ctx *c = (udp_burst_ctx *)arg;
+    for (int i = 0; i < c->count; i++) {
+        DWORD seq = (DWORD)i;
+        sendto(c->sender, (const char *)&seq, sizeof seq, 0, (struct sockaddr *)&c->dst, sizeof c->dst);
+        /* Occasional brief pause so receiver drains to EAGAIN and races reactor on the next burst */
+        if ((i & 7) == 7) Sleep(1);
+    }
+    return 0;
+}
+
+typedef struct {
+    SOCKET sock;
+    DWORD expect;
+    DWORD got;
+    int bad;
+} tcp_drain_ctx;
+
+static DWORD WINAPI tcp_drain_worker(void *arg)
+{
+    tcp_drain_ctx *c = (tcp_drain_ctx *)arg;
+    char buf[8192];
+    DWORD total = 0;
+    while (total < c->expect) {
+        int r = recv(c->sock, buf, sizeof buf, 0);
+        if (r <= 0) { c->bad = 1; break; }
+        for (int i = 0; i < r; i++) {
+            unsigned char want = (unsigned char)((total + (DWORD)i) & 0xFF);
+            if ((unsigned char)buf[i] != want) { c->bad = 2; break; }
+        }
+        if (c->bad) break;
+        total += (DWORD)r;
+    }
+    c->got = total;
+    return 0;
+}
+
+static volatile LONG t448_cb_calls;
+static volatile DWORD t448_cb_err, t448_cb_bytes;
+static void CALLBACK t448_send_cb(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags)
+{
+    (void)ov; (void)flags;
+    t448_cb_err = err;
+    t448_cb_bytes = bytes;
+    InterlockedIncrement(&t448_cb_calls);
+}
+
+static void topic448_udp_burst_and_iov(void)
+{
+    /* 1. UDP burst WSAEventSelect drain + EAGAIN reenable race */
+    {
+        SOCKET r = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        int rbuf = 1 << 20;
+        setsockopt(r, SOL_SOCKET, SO_RCVBUF, (char *)&rbuf, sizeof rbuf);
+        struct sockaddr_in a = { 0 };
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(r, (struct sockaddr *)&a, sizeof a) == 0);
+        int al = sizeof a;
+        getsockname(r, (struct sockaddr *)&a, &al);
+        WSAEVENT ev = WSACreateEvent();
+        CHECK(ev != WSA_INVALID_EVENT);
+        CHECK(WSAEventSelect(r, ev, FD_READ) == 0);
+        udp_burst_ctx ctx = { t, a, 320 };
+        HANDLE th = CreateThread(NULL, 0, udp_burst_sender, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        int received = 0;
+        DWORD deadline = GetTickCount() + 5000;
+        while (received < ctx.count && GetTickCount() < deadline) {
+            DWORD w = WSAWaitForMultipleEvents(1, &ev, FALSE, 500, FALSE);
+            if (w != WSA_WAIT_EVENT_0) break;
+            WSANETWORKEVENTS ne = { 0 };
+            CHECK(WSAEnumNetworkEvents(r, ev, &ne) == 0);
+            for (;;) {
+                DWORD seq = 0;
+                int k = recvfrom(r, (char *)&seq, sizeof seq, 0, NULL, NULL);
+                if (k == (int)sizeof seq) received++;
+                else { CHECK(k == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK); break; }
+            }
+        }
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        CHECK(received == ctx.count);
+        WSACloseEvent(ev);
+        closesocket(r);
+        closesocket(t);
+    }
+
+    /* 2. IP_DONTFRAGMENT = 0 -> IP_PMTUDISC_DONT (2), getsockopt(IP_DONTFRAGMENT) == 0 */
+    {
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        int v = 1, len = sizeof v;
+        CHECK(setsockopt(u, IPPROTO_IP, 14 /* IP_DONTFRAGMENT */, (char *)&v, sizeof v) == 0);
+        v = 0;
+        CHECK(setsockopt(u, IPPROTO_IP, 14 /* IP_DONTFRAGMENT */, (char *)&v, sizeof v) == 0);
+        v = 99; len = sizeof v;
+        CHECK(getsockopt(u, IPPROTO_IP, 14, (char *)&v, &len) == 0 && v == 0);
+        len = sizeof v;
+        CHECK(getsockopt(u, IPPROTO_IP, 71 /* IP_MTU_DISCOVER */, (char *)&v, &len) == 0 && v == 2 /* IP_PMTUDISC_DONT */);
+        closesocket(u);
+    }
+
+    /* 3. Sub-ms select() timeout precision (no rounding 50 us up to 1 ms) */
+    {
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(u, (struct sockaddr *)&a, sizeof a) == 0);
+        LARGE_INTEGER freq, t0, t1;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 40; i++) {
+            fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs);
+            struct timeval tv = { 0, 50 };   /* 50 us */
+            CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
+        }
+        QueryPerformanceCounter(&t1);
+        double elapsed_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        /* If 50 us were rounded up to 1 ms, 40 iterations would take >= 40 ms. */
+        CHECK(elapsed_ms < 35.0);
+        closesocket(u);
+    }
+
+    /* 4. >64 WSABUF scatter-gather UDP send (both sync WSASendTo and overlapped WSASendTo) */
+    {
+        SOCKET r = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(r, (struct sockaddr *)&a, sizeof a) == 0);
+        int al = sizeof a; getsockname(r, (struct sockaddr *)&a, &al);
+        enum { NBUF = 80 };
+        unsigned char chunks[NBUF][4];
+        WSABUF wb[NBUF];
+        for (int i = 0; i < NBUF; i++) {
+            for (int j = 0; j < 4; j++) chunks[i][j] = (unsigned char)((i * 4 + j) & 0xFF);
+            wb[i].buf = (char *)chunks[i];
+            wb[i].len = 4;
+        }
+        DWORD sent = 0;
+        CHECK(WSASendTo(t, wb, NBUF, &sent, 0, (struct sockaddr *)&a, sizeof a, NULL, NULL) == 0 && sent == NBUF * 4);
+        unsigned char got[NBUF * 4];
+        memset(got, 0, sizeof got);
+        CHECK(recv(r, (char *)got, sizeof got, 0) == NBUF * 4);
+        CHECK(memcmp(got, chunks, sizeof got) == 0);
+        /* Overlapped >64 WSABUF UDP send */
+        WSAOVERLAPPED ov = { 0 };
+        ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        sent = 0;
+        int rc = WSASendTo(t, wb, NBUF, &sent, 0, (struct sockaddr *)&a, sizeof a, &ov, NULL);
+        CHECK(rc == 0 || (rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING));
+        DWORD fl = 0;
+        CHECK(WSAGetOverlappedResult(t, &ov, &sent, TRUE, &fl) && sent == NBUF * 4);
+        memset(got, 0, sizeof got);
+        CHECK(recv(r, (char *)got, sizeof got, 0) == NBUF * 4);
+        CHECK(memcmp(got, chunks, sizeof got) == 0);
+        CloseHandle(ov.hEvent);
+        closesocket(r);
+        closesocket(t);
+    }
+
+    /* 5. Leading zero-length WSABUF partial TCP send (sync + overlapped with completion routine) */
+    {
+        enum { HALF = 32768, TOTAL = HALF * 2 };
+        unsigned char *payload = (unsigned char *)malloc(TOTAL);
+        CHECK(payload != NULL);
+        if (payload) {
+            for (int i = 0; i < TOTAL; i++) payload[i] = (unsigned char)(i & 0xFF);
+            char dummy = 0;
+            WSABUF wb[5] = {
+                { 0, NULL },
+                { 0, &dummy },
+                { HALF, (char *)payload },
+                { 0, &dummy },
+                { HALF, (char *)(payload + HALF) },
+            };
+            for (int mode = 0; mode < 2; mode++) {
+                SOCKET c, s;
+                tcp_pair(&c, &s);
+                int small = 4096, nodelay = 1;
+                setsockopt(c, SOL_SOCKET, SO_SNDBUF, (char *)&small, sizeof small);
+                setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&small, sizeof small);
+                setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (char *)&nodelay, sizeof nodelay);
+                setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&nodelay, sizeof nodelay);
+                tcp_drain_ctx dc = { s, TOTAL, 0, 0 };
+                HANDLE th = CreateThread(NULL, 0, tcp_drain_worker, &dc, 0, NULL);
+                CHECK(th != NULL);
+                if (mode == 0) {
+                    DWORD sent = 0;
+                    CHECK(WSASend(c, wb, 5, &sent, 0, NULL, NULL) == 0 && sent == TOTAL);
+                } else {
+                    WSAOVERLAPPED ov = { 0 };
+                    t448_cb_calls = 0; t448_cb_err = 99; t448_cb_bytes = 0;
+                    DWORD sent = 0;
+                    int rc = WSASend(c, wb, 5, &sent, 0, &ov, t448_send_cb);
+                    CHECK(rc == 0 || (rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING));
+                    DWORD dl = GetTickCount() + 5000;
+                    while (!t448_cb_calls && GetTickCount() < dl) SleepEx(50, TRUE);
+                    CHECK(t448_cb_calls == 1 && t448_cb_err == 0 && t448_cb_bytes == TOTAL);
+                }
+                if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+                CHECK(dc.bad == 0 && dc.got == TOTAL);
+                closesocket(c);
+                closesocket(s);
+            }
+            free(payload);
+        }
+    }
+
+    /* 6. Overlapped WSARecvMsg WMSG_CTRUNC + UDP GRO 2-byte UDP_COALESCED_INFO cmsg */
+    {
+        SOCKET r = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(r, (struct sockaddr *)&a, sizeof a) == 0);
+        int al = sizeof a; getsockname(r, (struct sockaddr *)&a, &al);
+        GUID g_rm = WSAID_WSARECVMSG, g_sm = WSAID_WSASENDMSG;
+        LPFN_WSARECVMSG pRecvMsg = NULL;
+        LPFN_WSASENDMSG pSendMsg = NULL;
+        DWORD br = 0;
+        CHECK(WSAIoctl(r, SIO_GET_EXTENSION_FUNCTION_POINTER, &g_rm, sizeof g_rm, &pRecvMsg, sizeof pRecvMsg, &br, NULL, NULL) == 0 && pRecvMsg);
+        CHECK(WSAIoctl(t, SIO_GET_EXTENSION_FUNCTION_POINTER, &g_sm, sizeof g_sm, &pSendMsg, sizeof pSendMsg, &br, NULL, NULL) == 0 && pSendMsg);
+        if (pRecvMsg && pSendMsg) {
+            /* Enable UDP GRO on receiver and send 3x100-byte GSO datagram */
+            DWORD gro_max = 65535;
+            if (setsockopt(r, IPPROTO_UDP, 3 /* UDP_RECV_MAX_COALESCED_SIZE */, (char *)&gro_max, sizeof gro_max) == 0) {
+                char sbuf[300];
+                memset(sbuf, 0x5A, sizeof sbuf);
+                char sc[WSA_CMSG_SPACE(sizeof(DWORD))] = { 0 };
+                WSACMSGHDR *ch = (WSACMSGHDR *)sc;
+                ch->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+                ch->cmsg_level = IPPROTO_UDP;
+                ch->cmsg_type = 2 /* UDP_SEND_MSG_SIZE */;
+                *(DWORD *)WSA_CMSG_DATA(ch) = 100;
+                WSABUF sb = { sizeof sbuf, sbuf };
+                WSAMSG sm = { (struct sockaddr *)&a, sizeof a, &sb, 1, { sizeof sc, sc }, 0 };
+                DWORD sent = 0;
+                if (pSendMsg(t, &sm, 0, &sent, NULL, NULL) == 0 && sent == sizeof sbuf) {
+                    char rbuf[512], ctl[256];
+                    memset(ctl, 0xCC, sizeof ctl);
+                    WSABUF rb = { sizeof rbuf, rbuf };
+                    WSAMSG rm = { NULL, 0, &rb, 1, { sizeof ctl, ctl }, 0 };
+                    DWORD got = 0;
+                    CHECK(pRecvMsg(r, &rm, &got, NULL, NULL) == 0 && got >= 100);
+                    for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&rm); c; c = WSA_CMSG_NXTHDR(&rm, c)) {
+                        if (c->cmsg_level == IPPROTO_UDP && c->cmsg_type == 3 /* UDP_COALESCED_INFO */) {
+                            DWORD seg = 0xFFFFFFFFu;
+                            memcpy(&seg, WSA_CMSG_DATA(c), sizeof seg);
+                            /* Must be exact 100 (upper 16 bits zero, no uninitialized stack garbage) */
+                            CHECK(c->cmsg_len == WSA_CMSG_LEN(sizeof(DWORD)) && seg == 100);
+                        }
+                    }
+                }
+            }
+            /* Overlapped WSARecvMsg WMSG_CTRUNC -> S_BUFFER_OVERFLOW (WSAEMSGSIZE) on a fresh socket */
+            {
+                SOCKET r2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                struct sockaddr_in a2 = { 0 }; a2.sin_family = AF_INET; a2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                CHECK(bind(r2, (struct sockaddr *)&a2, sizeof a2) == 0);
+                int a2l = sizeof a2; getsockname(r2, (struct sockaddr *)&a2, &a2l);
+                DWORD on = 1;
+                CHECK(setsockopt(r2, IPPROTO_IP, IP_PKTINFO, (char *)&on, sizeof on) == 0);
+                char rbuf[32]; WSABUF rb = { sizeof rbuf, rbuf };
+                WSAMSG rm = { NULL, 0, &rb, 1, { 0, NULL }, 0 };
+                WSAOVERLAPPED ov = { 0 };
+                ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+                DWORD got = 0, fl = 0;
+                CHECK(pRecvMsg(r2, &rm, NULL, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+                CHECK(sendto(t, "ctrunc", 6, 0, (struct sockaddr *)&a2, sizeof a2) == 6);
+                CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+                CHECK(!WSAGetOverlappedResult(r2, &ov, &got, FALSE, &fl) && WSAGetLastError() == WSAEMSGSIZE && got == 6);
+                CHECK((rm.dwFlags & MSG_CTRUNC) != 0);
+                CloseHandle(ov.hEvent);
+                closesocket(r2);
+            }
+        }
+        closesocket(r);
+        closesocket(t);
+    }
+}
+
 /* SOCKROBUST_ONLY=name runs that test alone (after the setup) */
 #define RUN(f) do { if (!only || !strcmp(only, #f)) f(); } while (0)
 int main(void)
@@ -1560,6 +1847,7 @@ int main(void)
     RUN(hook_thread_exit);
     RUN(select_large_and_timeval);
     RUN(getserv_concurrent);
+    RUN(topic448_udp_burst_and_iov);
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

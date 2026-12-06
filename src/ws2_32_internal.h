@@ -127,6 +127,7 @@ struct done_op { sock_op *op; DWORD status; };
 using namespace tt_ws2;
 struct tt_sock {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t wm = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for waiters list (order: m -> wm) */
     tt_object *o = nullptr;
     int family = 0, type = 0, proto = 0, state = ST_FRESH;
     bool nonblock = false;
@@ -137,7 +138,7 @@ struct tt_sock {
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
     bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
-    struct sock_waiter *waiters = nullptr;    /* threads blocked in wait_fd on this socket (m) */
+    struct sock_waiter *waiters = nullptr;    /* threads blocked in wait_fd/poll_sockets on this socket (wm) */
     int inflight = 0;                          /* srefs using the fd now (atomic) */
     int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
@@ -145,7 +146,9 @@ struct tt_sock {
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
     std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
-    uint32_t armed = 0;                        /* epoll mask; registered sockets hold an object reference */
+    uint32_t armed = 0;                        /* active epoll mask (0 when disarmed by EPOLLONESHOT/MOD) */
+    bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
+    uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
     DWORD rcv_ms = 0, snd_ms = 0;
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
@@ -176,6 +179,8 @@ struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; soc
 #define SIOCATMARK_W 0x40047307
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
 extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);   /* hbroker.cpp */
+extern void tt_ov_wait_sync(void *ovp);        /* iocp.cpp: ov_wait_buckets Dekker protocol */
+extern void tt_ov_wake_if_needed(void *ovp);   /* iocp.cpp: wake waiters only when bucket count > 0 */
 struct apc_args { ws_cb cb; DWORD err, bytes; WSAOV *ov; };
 #define WSA_FLAG_OVERLAPPED 0x01
 #define WSA_FLAG_NO_HANDLE_INHERIT 0x80
@@ -232,6 +237,7 @@ int host_getaddrinfo(const char *node, const char *service, const addrinfo *hint
 int host_rflags(int f);
 bool is_udp(const tt_sock *s);
 uint64_t mono_ms();
+int64_t mono_ns();
 sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb);
 bool not_started();
 bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */
@@ -241,7 +247,7 @@ int pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark);
 void pins_trim(pin_table *pt);
 LONG post_events(tt_sock *s, LONG fire);
 void protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto);
-void reenable(tt_sock *s, LONG bits);
+void reenable(tt_sock *s, LONG bits, bool consumed = true);
 void retire_fd_locked(tt_sock *s, int fd);
 bool reuse_locked(tt_sock *s);
 bool selected(const tt_sock *s);

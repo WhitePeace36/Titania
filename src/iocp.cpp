@@ -90,6 +90,7 @@ static inline void ov_wake_if_needed(OVERLAPPED_ *ov)
     if (__atomic_load_n(ov_wait_slot(ov), __ATOMIC_SEQ_CST))
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
 }
+void tt_ov_wake_if_needed(void *ovp) { ov_wake_if_needed((OVERLAPPED_ *)ovp); }
 
 /* file.cpp (NtReadFile/NtWriteFile) & ws2_32_sock.cpp (WSAGetOverlappedResult):
  * wait on an OVERLAPPED participating in the ov_wait_buckets Dekker protocol */

@@ -375,7 +375,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     ww->attached_buf = NULL;
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
-    ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
+    ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
     ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
     ww->fs_req = 0; ww->max_req = 0;
     tt_wl_unlock();
@@ -611,11 +611,11 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
     create_surfaces(ww);
     if (!ww->vk_surface) {
         ww->vk_surface = wl_compositor_create_surface(wl.compositor);
+        ww->vk_opaque_state = -1;
         wl_surface_set_user_data(ww->vk_surface, ww);
         ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
         wl_subsurface_set_position(ww->vk_sub, 0, 0);
         wl_subsurface_set_desync(ww->vk_sub);
-        if (wl.viewporter) ww->vk_viewport = wp_viewporter_get_viewport(wl.viewporter, ww->vk_surface);
         for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, top_content(ww));
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
@@ -713,13 +713,12 @@ void tt_wl::attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra 
 static struct wl_surface *create_extra(struct tt_wl_window *ww)
 {
     struct wl_surface *below = top_content(ww);
-    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, NULL, ++ww->vk_z_next, ww->vk_extras };
+    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, NULL, ++ww->vk_z_next, -1, ww->vk_extras };
     ww->vk_extras = x;
     wl_surface_set_user_data(x->s, ww);
     struct wl_region *none = wl_compositor_create_region(wl.compositor);
     wl_surface_set_input_region(x->s, none);
     wl_region_destroy(none);
-    if (wl.viewporter) x->vp = wp_viewporter_get_viewport(wl.viewporter, x->s);
     apply_content_type(x->s, &x->ctype);
     attach_extra(ww, x);
     if (x->sub && below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
@@ -818,6 +817,33 @@ void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
     tt_wl_unlock();
     if (raise) flush();
 }
+/* Declare/clear the opaque region on a Vulkan content subsurface (VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+ * without committing wls (Mesa WSI owns its commits and applies the double-buffered state on present). */
+void tt_wl_vulkan_set_opaque(struct tt_wl_window *ww, void *wls, bool opaque)
+{
+    if (!ww || !wls || !wl.ok || !wl.compositor) return;
+    int want = opaque ? 1 : 0;
+    tt_wl_lock();
+    int *state = NULL;
+    if (wls == ww->vk_surface) state = &ww->vk_opaque_state;
+    else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { state = &x->opaque_state; break; }
+    bool sent = false;
+    if (state && *state != want) {
+        *state = want;
+        struct wl_surface *s = (struct wl_surface *)wls;
+        if (opaque) {
+            struct wl_region *r = wl_compositor_create_region(wl.compositor);
+            wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+            wl_surface_set_opaque_region(s, r);
+            wl_region_destroy(r);
+        } else {
+            wl_surface_set_opaque_region(s, NULL);
+        }
+        sent = true;
+    }
+    tt_wl_unlock();
+    if (sent) flush();
+}
 /* test hook: the content surface on top (NULL: none) */
 void *tt_wl_test_top_content(struct tt_wl_window *ww)
 {
@@ -860,6 +886,7 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww)
         if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
         if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; }
         ww->vk_surface = NULL;
+        ww->vk_opaque_state = -1;
     }
     tt_wl_unlock();
     if (s) flush();

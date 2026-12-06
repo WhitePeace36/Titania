@@ -444,7 +444,7 @@ static bool warp_swallow(struct tt_wl_window *ww, wl_fixed_t x, wl_fixed_t y)
 }
 void tt_wl::warp_dispatch(void)
 {
-    if (!pw.queue) return;
+    if (!pw.queue || !__atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
     wl_display_dispatch_queue_pending(wl.display, pw.queue);
     tt_wl_unlock();

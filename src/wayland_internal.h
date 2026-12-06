@@ -92,7 +92,7 @@ struct tt_wl_window {
     /* further Vulkan surfaces while one holds vk_surface (a second D3D swapchain, bug 282): sibling content
      * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
-    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; uint32_t z; struct vk_extra *next; } *vk_extras;
+    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; uint32_t z; int opaque_state; struct vk_extra *next; } *vk_extras;
     struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
@@ -142,6 +142,7 @@ struct tt_wl_window {
     bool test_replace;                 /* test hook: the next hide gives up the surface (replace_surface) */
     pixman_region32_t in_rgn;
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
+    int vk_opaque_state = -1;   /* opaque region last declared on vk_surface */
     unsigned opaque_decls;  /* test hook: opaque regions declared on the current surface */
     /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
     struct xdg_popup *popup;

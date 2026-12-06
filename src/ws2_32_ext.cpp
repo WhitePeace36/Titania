@@ -71,6 +71,7 @@ static int submit_pending(tt_sock *s, sock_op *op)
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     s->wq.push_back(op);
+    __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     set_wsa(WSA_IO_PENDING);
@@ -186,7 +187,7 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
     if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { fail(); return FALSE; }
-    r.s->wr_shut = true;
+    __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
     if (flags & TF_REUSE_SOCKET) {
         tt::ScopedLock lk(r.s->m);
         if (!reuse_locked(r.s)) { fail(); return FALSE; }
@@ -261,7 +262,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     auto done = [&](DWORD n) {
         *ret = n; set_wsa(0);
         if (ov && cb) {
-            ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
+            ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
             if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
         } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, n, true);
@@ -338,7 +340,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             DWORD n = (DWORD)rows.size();
             *ret = ret_in;
             if (cb) {
-                ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
+                ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
                 apc_args *a = (apc_args *)malloc(sizeof *a);
                 if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
             } else tt_overlapped_complete(r.o.get(), ov, 0, n, false);
@@ -553,7 +556,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     if (ov) {
         *ret = ret_in;
         if (cb) {
-            ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC00000BB, __ATOMIC_RELEASE);
+            ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC00000BB, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
             if (a) { *a = { (ws_cb)cb, WSAEOPNOTSUPP, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
         } else tt_overlapped_complete(r.o.get(), ov, 0xC00000BB /* STATUS_NOT_SUPPORTED */, 0, false);

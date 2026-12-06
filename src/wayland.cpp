@@ -45,6 +45,8 @@ static void drain_deferred(void)
 
 /* ------------------------------------------------------------------ outputs */
 
+static pthread_mutex_t mon_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for wl.monitors/wl.nmonitors (order: tt_wl_lock -> mon_lock) */
+
 static int output_index(struct wl_output *o)
 {
     for (int i = 0; i < wl.nmonitors; i++) if (wl.monitors[i] && wl.monitors[i]->output == o) return i;
@@ -125,24 +127,26 @@ static void add_output(struct wl_output *o, uint32_t name)
     }
     char dev[32]; snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", num);
     for (int i = 0; i < 32; i++) m->device[i] = (WCHAR)dev[i];
-    wl.monitors[wl.nmonitors] = m;
-    wl.output_names[wl.nmonitors] = name;
+    int idx = wl.nmonitors;
+    wl.output_names[idx] = name;
     wl_output_add_listener(o, &output_listener, m);
     if (wl.xdg_output_mgr) {
-        wl.xdg_outputs[wl.nmonitors] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
-        zxdg_output_v1_add_listener(wl.xdg_outputs[wl.nmonitors], &xdg_output_listener, m);
+        wl.xdg_outputs[idx] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
+        zxdg_output_v1_add_listener(wl.xdg_outputs[idx], &xdg_output_listener, m);
     }
-    wl.nmonitors++;
+    {
+        tt::ScopedLock lk(mon_lock);
+        wl.monitors[idx] = m;
+        wl.nmonitors = idx + 1;
+    }
     tt_vblank_mode(o, 0);   /* its vblank counter starts now; the mode event sets the rate */
 }
 
 int tt_wl_monitor_count(void)
 {
     tt_wl_available();
-    tt_wl_lock();
-    int n = wl.nmonitors ? wl.nmonitors : 1;
-    tt_wl_unlock();
-    return n;
+    tt::ScopedLock lk(mon_lock);
+    return wl.nmonitors ? wl.nmonitors : 1;
 }
 tt_monitor *tt_wl_monitor(int i)
 {
@@ -152,13 +156,12 @@ tt_monitor *tt_wl_monitor(int i)
                                    .x = 0, .y = 0, .logical_w = 1920, .logical_h = 1080, .native_w = 1920, .native_h = 1080, .refresh_mhz = 60000,
                                    .scale = 1.0, .emu_w = 0, .emu_h = 0, .emu_bpp = 0, .primary = true, .output = NULL };
     tt_wl_available();
-    tt_wl_lock();
+    tt::ScopedLock lk(mon_lock);
     tt_monitor *m = &headless;
     if (wl.nmonitors) {
         if (i < 0 || i >= wl.nmonitors) i = 0;
         m = wl.monitors[i];
     }
-    tt_wl_unlock();
     return m;
 }
 
@@ -573,6 +576,7 @@ static bool apply_primary(void)
     if (pi < 0) return false;   /* preserve current primary if order_first is not present */
     bool changed = !wl.monitors[pi]->primary || pi != 0;
     if (pi > 0) {
+        tt::ScopedLock lk(mon_lock);
         std::swap(wl.monitors[0], wl.monitors[pi]);
         std::swap(wl.xdg_outputs[0], wl.xdg_outputs[pi]);
         std::swap(wl.output_names[0], wl.output_names[pi]);
@@ -694,15 +698,18 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         }
         bool was_primary = m && m->primary;
         if (m && m->name[0] && !strcmp(m->name, wl.order_first)) wl.order_first[0] = 0;
-        for (int k = i; k + 1 < wl.nmonitors; k++) {
-            wl.monitors[k] = wl.monitors[k + 1];
-            wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
-            wl.output_names[k] = wl.output_names[k + 1];
+        {
+            tt::ScopedLock lk(mon_lock);
+            for (int k = i; k + 1 < wl.nmonitors; k++) {
+                wl.monitors[k] = wl.monitors[k + 1];
+                wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
+                wl.output_names[k] = wl.output_names[k + 1];
+            }
+            wl.nmonitors--;
+            wl.monitors[wl.nmonitors] = NULL;
+            wl.xdg_outputs[wl.nmonitors] = NULL;
+            wl.output_names[wl.nmonitors] = 0;
         }
-        wl.nmonitors--;
-        wl.monitors[wl.nmonitors] = NULL;
-        wl.xdg_outputs[wl.nmonitors] = NULL;
-        wl.output_names[wl.nmonitors] = 0;
         if (was_primary && wl.nmonitors > 0) {
             wl.monitors[0]->primary = true;
             apply_primary();
@@ -730,6 +737,7 @@ static void *event_thread(void *p)
         if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
     for (;;) {
         pres_rearm_due();
+        warp_dispatch();   /* BEFORE prepare_read: never acquire tt_wl_lock() while display->reader_count > 0 */
         tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
@@ -739,7 +747,6 @@ static void *event_thread(void *p)
             flush_pointer_rel();
         }
         if (dead) break;
-        warp_dispatch();   /* replies another thread's read put on the warp queue (nobody reads without us now) */
         wl_display_flush(wl.display);
         if (slow_poll_ms) usleep(slow_poll_ms * 1000);
         struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };

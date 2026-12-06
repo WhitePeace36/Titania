@@ -576,15 +576,32 @@ static void recv_send_msg(void)
     CHECK(sendto(t, "x", 1, 0, (struct sockaddr *)&a, sizeof a) == 1);
     m.Control.len = 1; m.dwFlags = 0; m.namelen = sizeof from;
     CHECK(pRecvMsg(r, &m, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE && m.dwFlags == MSG_CTRUNC);
-    /* overlapped, with a NULL control buffer */
+    /* overlapped, with a NULL control buffer: MSG_CTRUNC completes with STATUS_BUFFER_OVERFLOW (WSAEMSGSIZE) */
     WSAOVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     m.Control.buf = NULL; m.Control.len = 0; m.dwFlags = 0; m.namelen = sizeof from;
     int rc = pRecvMsg(r, &m, NULL, &ov, NULL);
     CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     CHECK(sendto(t, "later", 5, 0, (struct sockaddr *)&a, sizeof a) == 5);
-    DWORD fl;
-    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(r, &ov, &n, FALSE, &fl) && n == 5);
+    DWORD fl = 0;
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 &&
+          !WSAGetOverlappedResult(r, &ov, &n, FALSE, &fl) && WSAGetLastError() == WSAEMSGSIZE && n == 5);
     CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == 0);   /* the packet info had no room */
+    /* overlapped inline path (data already queued) with too-small control buffer: immediate WSAEMSGSIZE */
+    CHECK(sendto(t, "inln", 4, 0, (struct sockaddr *)&a, sizeof a) == 4);
+    Sleep(20);
+    ResetEvent(ov.hEvent);
+    m.Control.buf = NULL; m.Control.len = 0; m.dwFlags = 0; m.namelen = sizeof from; n = 0;
+    CHECK(pRecvMsg(r, &m, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE && n == 4);
+    CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == 0);
+    /* overlapped with adequate control buffer: succeeds cleanly */
+    ResetEvent(ov.hEvent);
+    m.Control.buf = ctl; m.Control.len = sizeof ctl; m.dwFlags = 0; m.namelen = sizeof from;
+    rc = pRecvMsg(r, &m, NULL, &ov, NULL);
+    CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(sendto(t, "good!", 5, 0, (struct sockaddr *)&a, sizeof a) == 5);
+    fl = 0; n = 0;
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 &&
+          WSAGetOverlappedResult(r, &ov, &n, FALSE, &fl) && n == 5 && m.dwFlags == 0 && m.Control.len > 0);
     /* failing cases */
     CHECK(pRecvMsg(r, NULL, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
     h->cmsg_level = IPPROTO_IP; h->cmsg_type = 1234;
@@ -692,12 +709,34 @@ static void socket_options(void)
     CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 1);
     len = sizeof v;
     CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == IP_PMTUDISC_DO);
+    /* IP_DONTFRAGMENT = 0 must map to IP_PMTUDISC_DONT (DF=0), not IP_PMTUDISC_WANT (DF=1) */
+    v = 0;
+    CHECK(setsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, sizeof v) == 0);
+    v = 99; len = sizeof v;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 0);
+    len = sizeof v;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == IP_PMTUDISC_DONT);
     v = IP_PMTUDISC_DONT;
     CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == 0);
     len = sizeof v;
     CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 0);
     v = 9;
     CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    /* IPv6 IPV6_DONTFRAG round-trip */
+    {
+        SOCKET u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        if (u6 != INVALID_SOCKET) {
+            v = 1;
+            CHECK(setsockopt(u6, IPPROTO_IPV6, 14 /* IPV6_DONTFRAG */, (char *)&v, sizeof v) == 0);
+            v = 0; len = sizeof v;
+            CHECK(getsockopt(u6, IPPROTO_IPV6, 14, (char *)&v, &len) == 0 && v == 1);
+            v = 0;
+            CHECK(setsockopt(u6, IPPROTO_IPV6, 14, (char *)&v, sizeof v) == 0);
+            v = 99; len = sizeof v;
+            CHECK(getsockopt(u6, IPPROTO_IPV6, 14, (char *)&v, &len) == 0 && v == 0);
+            closesocket(u6);
+        }
+    }
     /* IP_RECVECN reads back */
     v = 1;
     CHECK(setsockopt(u, IPPROTO_IP, IP_RECVECN, (char *)&v, sizeof v) == 0);

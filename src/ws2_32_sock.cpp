@@ -45,17 +45,19 @@ static void sock_teardown(tt_object *o)
     std::vector<sock_op *> c;
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); return; }
-    s->closed = true;
-    abort_waiters_locked(s);   /* before the fd closes: a blocked call must not sleep on, or read from, its reuse */
+    int fd = o->u.file.fd;
+    __atomic_store_n(&s->closed, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&o->u.file.fd, -1, __ATOMIC_SEQ_CST);
+    abort_waiters_locked(s);   /* publish closed/fd=-1 before aborting waiters under wm */
     for (sock_op *op : s->rq) c.push_back(op);
     for (sock_op *op : s->wq) c.push_back(op);
     for (sock_op *op : s->notes) c.push_back(op);
     s->rq.clear(); s->wq.clear(); s->notes.clear();
+    __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
     cancel_accepted_locked(s, nullptr, nullptr, c);
-    int fd = o->u.file.fd;
-    if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->armed = 0; defer_release(o); }
+    if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
     tt_object *ev = s->ev; s->ev = nullptr; s->mask = 0; s->hwnd = nullptr;
-    __atomic_store_n(&o->u.file.fd, -1, __ATOMIC_SEQ_CST);
     retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
@@ -79,7 +81,7 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (shutdown(r.fd, how)) return fail();
-    if (how != SHUT_RD) r.s->wr_shut = true;
+    if (how != SHUT_RD) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -115,7 +117,7 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
         if (!wait_fd(r.s, r.fd, POLLIN, 0)) break;
     }
     int e = errno;
-    reenable(r.s, WS_FD_ACCEPT);
+    if (fd >= 0 || e == EAGAIN) reenable(r.s, WS_FD_ACCEPT, fd >= 0);
     if (fd < 0) { errno = e; fail(); return INVALID_SOCKET; }
     tt_sock *ns = nullptr;
     SOCKET out = sock_handle(fd, r.s->family, r.s->type, r.s->proto, true, &ns);
@@ -159,13 +161,13 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     int rc;
     do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
-    if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE); set_connected(r.s); return 0; }
+    if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); return 0; }
     if (errno != EINPROGRESS) {
         if (tt_debug) { char b[80] = ""; int e = errno; fmt_peer(ss, b, sizeof b); TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e)); errno = e; }
         return fail();
     }
+    reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true);
     set_state(r.s, ST_CONNECTING);
-    reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE);
     if (tt_debug) { char b[80] = ""; int e = errno; fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
@@ -522,7 +524,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         ip_mreq_source m; memcpy(&m.imr_multiaddr, val, 4); memcpy(&m.imr_sourceaddr, val + 4, 4); memcpy(&m.imr_interface, val + 8, 4);
         return sso(s, IPPROTO_IP, ho, &m, sizeof m);
     }
-    case 14: { int p = v ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT; return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
+    case 14: { int p = v ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT; return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
     case 71: { if (v < 0 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
     }
     if (level == 41 && opt == 71) { if (v < 0 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &p, sizeof p); }
@@ -533,7 +535,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         pthread_mutex_unlock(&r.s->m);
         int on = (o & both) != 0;
         if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
-        tt::ScopedLock l(r.s->m); r.s->rcv_opts = o;
+        tt::ScopedLock l(r.s->m); __atomic_store_n(&r.s->rcv_opts, o, __ATOMIC_RELAXED);
         return 0;
     }
     set_wsa(WSAENOPROTOOPT);
@@ -679,19 +681,23 @@ struct sref_array {
  * dead descriptor or reported a reused one's readiness for the closed socket). A UDP error that is
  * nothing on Windows (udp_poll_err) is no readiness, and the wait goes on for the rest of the timeout
  * when nothing else is ready. */
-static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
+static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone)
 {
     auto sk = [&](size_t i) -> tt_sock * { return p[i].fd >= 0 ? refs[i].s : nullptr; };
-    uint64_t end = ms > 0 ? mono_ms() + (uint64_t)ms : 0;
+    int64_t end = 0;
+    if (timeout_ns > 0) {
+        int64_t now0 = mono_ns();
+        end = timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns;
+    }
     /* a reset found before (by a send, a wait) is readiness until a receive reports it (bug: select said
        not readable while recv failed) */
     bool pend = false;
     for (size_t i = 0; i < n; i++) if (tt_sock *s = sk(i); s && (p[i].events & POLLIN) && is_udp(s) && udp_readable_pending(s)) { pend = true; break; }
-    if (pend) ms = 0;
+    if (pend) timeout_ns = 0;
     /* alertable like wait_fd: APCs run while it waits and the wait goes on (Wine sock.c test_select:
        an APC queued before a select that times out runs, one before a select that is ready at once
        does not) */
-    tt_thread *me = ms ? sock_thread() : nullptr;
+    tt_thread *me = timeout_ns ? sock_thread() : nullptr;
     const sigset_t *open = nullptr;
     sock_waiter wsmall[32]; std::unique_ptr<sock_waiter[]> wbig; sock_waiter *w = wsmall;
     if (me) {
@@ -699,15 +705,39 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
         if (n > 32) { wbig.reset(new sock_waiter[n]); w = wbig.get(); }
     }
     auto unregister = [&](size_t k) { for (size_t i = 0; i < k; i++) if (sk(i)) waiter_remove(sk(i), &w[i]); };
+    auto rem_ts = [&](timespec &ts) -> timespec * {
+        if (timeout_ns < 0) return nullptr;
+        if (timeout_ns == 0) { ts = { 0, 0 }; return &ts; }
+        int64_t sec = timeout_ns / 1000000000LL;
+        long nsec = (long)(timeout_ns % 1000000000LL);
+        if (sec > INT_MAX) { sec = INT_MAX; nsec = 0; }   /* never wrap 32-bit time_t negative on i386 */
+        ts = { (time_t)sec, nsec };
+        return &ts;
+    };
+    bool probed = false;
     for (;;) {
         int r;
+        /* Fast probe when data is already ready: avoids waiter_add/waiter_remove locking on hot select() loops. */
+        if (me && !probed) {
+            probed = true;
+            do r = poll(p, n, 0); while (r < 0 && errno == EINTR);
+            if (r > 0) goto check_ready;
+        }
         for (;;) {
-            if (!me) { r = poll(p, n, ms); if (r < 0 && errno == EINTR) continue; break; }
+            if (!me) {
+                timespec ts;
+                r = ppoll(p, n, rem_ts(ts), nullptr);
+                if (r < 0 && errno == EINTR) {
+                    if (timeout_ns > 0) { int64_t now = mono_ns(); if (now >= end) { r = 0; break; } timeout_ns = end - now; }
+                    continue;
+                }
+                break;
+            }
             size_t k = 0;
             for (; k < n; k++) if (tt_sock *s = sk(k)) { w[k] = { nullptr, sockwake_tid, false, s, nullptr, me }; if (waiter_add(s, &w[k], p[k].fd) < 0) break; }
             if (k < n) { unregister(k); r = 0; break; }   /* closed meanwhile: gone below */
-            timespec ts, *tp = nullptr;
-            if (ms >= 0) { ts = { ms / 1000, (long)(ms % 1000) * 1000000 }; tp = &ts; }
+            timespec ts;
+            timespec *tp = rem_ts(ts);
             __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(p, n, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
             else r = ppoll(p, n, tp, open);
@@ -719,8 +749,9 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
             if (aborted) { r = 0; break; }
             if (r >= 0 || e != EINTR) { errno = e; break; }
             if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
-            if (ms > 0) { uint64_t now = mono_ms(); if (now >= end) { r = 0; break; } ms = (int)(end - now); }
+            if (timeout_ns > 0) { int64_t now = mono_ns(); if (now >= end) { r = 0; break; } timeout_ns = end - now; }
         }
+    check_ready:
         if (r < 0) return r;
         /* a socket closed while it was polled (its fd retired, still ours: no foreign readiness) */
         bool any_gone = false;
@@ -739,8 +770,8 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
                 if (!p[i].revents) dropped++;
             }
         if (dropped < r) return r - dropped;
-        if (ms > 0) { uint64_t now = mono_ms(); if (now >= end) return 0; ms = (int)(end - now); }
-        else if (!ms) return 0;
+        if (timeout_ns > 0) { int64_t now = mono_ns(); if (now >= end) return 0; timeout_ns = end - now; }
+        else if (!timeout_ns) return 0;
     }
 }
 static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *es, const WS_TIMEVAL *tv)
@@ -761,12 +792,18 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         counts[i] = n;
         cap += n;
     }
-    int ms = -1;
+    int64_t timeout_ns = -1;
     if (tv) {
         if (!user_readable(tv, sizeof *tv)) return fault();
         if (tv->tv_sec < 0 || tv->tv_usec < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-        int64_t total_ms = (int64_t)tv->tv_sec * 1000 + ((int64_t)tv->tv_usec + 999) / 1000;
-        ms = total_ms > INT_MAX ? INT_MAX : (int)total_ms;
+        constexpr int64_t MAX_SEC = (INT64_MAX / 1000000000LL) - 1;
+        int64_t sec = tv->tv_sec, usec = tv->tv_usec;
+        if (sec >= MAX_SEC) timeout_ns = INT64_MAX;
+        else {
+            int64_t ns = sec * 1000000000LL;
+            int64_t uns = usec > (INT64_MAX - ns) / 1000LL ? (INT64_MAX - ns) : usec * 1000LL;
+            timeout_ns = ns + uns;
+        }
     }
     /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
     pollfd psmall[8]; std::vector<pollfd> pbig;
@@ -813,7 +850,7 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     add(rs, counts[0], 1, POLLIN); add(ws, counts[1], 2, POLLOUT); add(es, counts[2], 4, POLLPRI);
     if (bad) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (!cnt) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no sockets at all, also with a timeout (bug: it slept) */
-    if (poll_sockets(pfd, refs.p, cnt, ms, gone) < 0) return fail();
+    if (poll_sockets(pfd, refs.p, cnt, timeout_ns, gone) < 0) return fail();
     /* a socket closed during the select: readable when it is in the read set, else the select fails
        with WSAENOTSOCK (Windows, Wine sock.c test_select "close the socket currently being selected") */
     for (size_t i = 0; i < cnt; i++)
@@ -872,7 +909,8 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         p[i].events = ev;
         p[i].revents = 0;
     }
-    int r = poll_sockets(p, refs.p, n, timeout, gone);
+    int64_t timeout_ns = timeout < 0 ? -1 : (int64_t)timeout * 1000000LL;
+    int r = poll_sockets(p, refs.p, n, timeout_ns, gone);
     if (r < 0) return fail();
     r = 0;
     for (ULONG i = 0; i < n; i++) {
@@ -1081,7 +1119,6 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (sent) *sent = (DWORD)k;
     return 0;
 }
-extern void tt_ov_wait_sync(void *ovp);   /* iocp.cpp: ov_wait_buckets Dekker protocol */
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {
     /* bug: any handle value was accepted. Only the handle's kind is checked: adopting a file handle as a
