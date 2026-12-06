@@ -1130,6 +1130,21 @@ static void topic345_tests(void)
 
 static volatile LONG h6_32_ready, h6_32_stop;
 static volatile DWORD h6_32_eflags;
+
+static volatile int t369_uef32_hits;
+static volatile ULONG_PTR t369_uef32_expect, t369_uef32_addr;
+static LONG WINAPI t369_uef32(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress == t369_uef32_expect) {
+        t369_uef32_hits++;
+        t369_uef32_addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress;
+        ep->ContextRecord->Eip += 2;   /* skip 8b 00 (mov eax, [eax]) */
+        ep->ContextRecord->Eax = 0x13572468u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 static DWORD WINAPI h6_32_spin_thread(LPVOID arg)
 {
     (void)arg;
@@ -1344,6 +1359,31 @@ int main(int argc, char **argv)
             CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
             CloseHandle(th);
             CHECK((h6_32_eflags & 0x7000u) == 0 && (h6_32_eflags & 0x202u) == 0x202u);
+        }
+    }
+
+    /* Topic 369: ntdll!RtlSetUnhandledExceptionFilter (i386 stdcall, not on kernel32) */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        void (WINAPI *pRtlSetUef)(LPTOP_LEVEL_EXCEPTION_FILTER) = (void *)GetProcAddress(nt, "RtlSetUnhandledExceptionFilter");
+        CHECK(pRtlSetUef != NULL);
+        CHECK(GetProcAddress(k32, "RtlSetUnhandledExceptionFilter") == NULL);
+        if (pRtlSetUef) {
+            /* xor eax, eax; mov eax, [eax]; ret */
+            code_mem[0] = 0x31; code_mem[1] = 0xC0;
+            code_mem[2] = 0x8B; code_mem[3] = 0x00;
+            code_mem[4] = 0xC3;
+            FlushInstructionCache(GetCurrentProcess(), code_mem, 16);
+            LPTOP_LEVEL_EXCEPTION_FILTER orig = SetUnhandledExceptionFilter(NULL);
+            /* Repeated stdcall invocations confirm 4-byte stack cleanup (ret 4) */
+            for (int iter = 0; iter < 8; iter++) pRtlSetUef(t369_uef32);
+            t369_uef32_hits = 0; t369_uef32_addr = 0; t369_uef32_expect = (ULONG_PTR)(code_mem + 2);
+            DWORD res = ((DWORD (*)(void))code_mem)();
+            LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(orig);
+            CHECK(t369_uef32_hits == 1 && t369_uef32_addr == (ULONG_PTR)(code_mem + 2));
+            CHECK(res == 0x13572468u);
+            CHECK(prev == t369_uef32);
         }
     }
 

@@ -51,7 +51,7 @@ static void resolve(void)
 /* the callback: counts and records r10, rax, rcx, rsp (at its entry) and the thread of each call in 256 slots;
  * with the TEB's InstrumentationCallbackDisabled set it only counts in cb_skipped, as callbacks do */
 volatile LONG cb_count, cb_skipped;
-volatile ULONG_PTR cb_r10[256], cb_rax[256], cb_rcx[256], cb_rsp[256], cb_tid[256];
+volatile ULONG_PTR cb_r10[256], cb_rax[256], cb_rcx[256], cb_r11[256], cb_efl[256], cb_rsp[256], cb_tid[256];
 volatile LONG cb_raise_count, cb_raise_arm;
 volatile ULONG_PTR ldr_raise_target;
 void instr_cb(void);
@@ -59,9 +59,9 @@ void instr_cb_raise(void);
 void instr_cb_ldr_raise(void);
 void instr_cb_pass(void);
 __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
+        "    pushfq\n"
         "    cmpb $0, %gs:0x2ec\n"
         "    jne 8f\n"
-        "    pushfq\n"
         "    pushq %rax\n"
         "    pushq %rdx\n"
         "    pushq %rcx\n"
@@ -70,6 +70,11 @@ __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         "    andl $255, %edx\n"
         "    leaq cb_r10(%rip), %rcx\n"
         "    movq %r10, (%rcx,%rdx,8)\n"
+        "    leaq cb_r11(%rip), %rcx\n"
+        "    movq %r11, (%rcx,%rdx,8)\n"
+        "    movq 24(%rsp), %rax\n"
+        "    leaq cb_efl(%rip), %rcx\n"
+        "    movq %rax, (%rcx,%rdx,8)\n"
         "    movq 16(%rsp), %rax\n"
         "    leaq cb_rax(%rip), %rcx\n"
         "    movq %rax, (%rcx,%rdx,8)\n"
@@ -88,6 +93,7 @@ __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         "    popfq\n"
         "    jmp *%r10\n"
         "8:  lock incl cb_skipped(%rip)\n"
+        "    popfq\n"
         "    jmp *%r10\n"
         /* a callback that raises a breakpoint inside itself once armed (InstrumentationCallbackDisabled set around it:
          * the exception's own transition passes through) */
@@ -243,8 +249,80 @@ static void test_direct(void)
     reset();
     CHECK(((close_fn)(code + 128))((HANDLE)(ULONG_PTR)0x7FF0) == ST_INVALID_HANDLE);
     CHECK(cb_count == 1 && cb_rax[0] == (ULONG)ST_INVALID_HANDLE && cb_r10[0] == (ULONG_PTR)(code + 138));
+    /* Topic 369: direct syscall with callback installed delivers guest RFLAGS in both R11 and RFLAGS
+     * (and RCX = callback, R10 = return RIP), and restores guest RFLAGS after callback's jmp *r10 */
+    {
+        const ULONG_PTR mask = 0x08D5u; /* CF(0) PF(2) AF(4) ZF(6) SF(7) OF(11) */
+        const ULONG_PTR want_f = 0x0845u; /* CF=1 PF=1 ZF=1 OF=1 */
+        ULONG_PTR want_rip = 0, got_efl = 0;
+        NTSTATUS dst = 0;
+        reset();
+        __asm__ volatile(
+            "pushfq\n\t"
+            "popq %%rsi\n\t"
+            "movq %%rsi, %%rdi\n\t"
+            "andq $~0x08D5, %%rdi\n\t"
+            "orq %[wf], %%rdi\n\t"
+            "leaq 1f(%%rip), %[wrip]\n\t"
+            "movq $0x7FF0, %%r10\n\t"
+            "movl %[ssn], %%eax\n\t"
+            "pushq %%rdi\n\t"
+            "popfq\n\t"
+            "syscall\n\t"
+            "1:\n\t"
+            "pushfq\n\t"
+            "popq %[efl]\n\t"
+            "movl %%eax, %[st]\n\t"
+            "pushq %%rsi\n\t"
+            "popfq\n\t"
+            : [st] "=&r"(dst), [efl] "=&r"(got_efl), [wrip] "=&r"(want_rip)
+            : [ssn] "rm"(n_close), [wf] "rm"(want_f)
+            : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "cc", "memory");
+        CHECKX((ULONG)dst, (ULONG)ST_INVALID_HANDLE);
+        CHECK(cb_count == 1);
+        CHECKX(cb_r10[0], want_rip);
+        CHECKX(cb_rcx[0], (ULONG_PTR)instr_cb);
+        CHECKX(cb_r11[0] & mask, want_f);
+        CHECKX(cb_efl[0] & mask, want_f);
+        CHECKX(got_efl & mask, want_f);
+    }
     /* a jump to the "syscall" inside ntdll's stub (an indirect system call) comes back to the stub's "ret" */
     VirtualFree(code, 0, MEM_RELEASE);
+}
+
+/* Topic 369: when tt_instr_callback is cleared mid-syscall inside tt_instr_nt_entry (jz 6f),
+ * the fallback return preserves sysretq registers: RCX = stub + 0x14 (post-syscall ret) and R11 = RFLAGS. */
+static void test_instr_clear_sysret(void)
+{
+    CHECK(set_cb((void *)instr_cb) == 0);
+    reset();
+    ICB clr = { 0, 0, NULL };
+    HANDLE proc = GetCurrentProcess();
+    ULONG_PTR got_rcx = 0, got_r11 = 0, got_efl = 0;
+    NTSTATUS st = 1;
+    register HANDLE r_h __asm__("rcx") = proc;
+    register ULONG_PTR r_cls __asm__("rdx") = 40;
+    register void *r_buf __asm__("r8") = &clr;
+    register ULONG_PTR r_len __asm__("r9") = sizeof clr;
+    register void *r_fn __asm__("rax") = (void *)sip;
+    register ULONG_PTR r_r11 __asm__("r11");
+    __asm__ volatile(
+        "subq $0x20, %%rsp\n\t"
+        "call *%%rax\n\t"
+        "pushfq\n\t"
+        "popq %[efl]\n\t"
+        "addq $0x20, %%rsp\n\t"
+        : "+r"(r_fn), "+r"(r_h), "=&r"(r_r11), [efl] "=&r"(got_efl), "+r"(r_cls), "+r"(r_buf), "+r"(r_len)
+        :
+        : "r10", "cc", "memory");
+    st = (NTSTATUS)(ULONG_PTR)r_fn;
+    got_rcx = (ULONG_PTR)r_h;
+    got_r11 = r_r11;
+    CHECKX(st, 0);
+    CHECK(cb_count == 0);
+    CHECKX(got_rcx, stub_ret((void *)sip));
+    CHECKX(got_r11 & 0x202u, 0x202u);
+    CHECKX(got_r11, got_efl);
 }
 
 /* KiUserExceptionDispatcher: once per exception, Windows' stack layout */
@@ -1091,6 +1169,7 @@ int main(int argc, char **argv)
     test_hooks_robustness();
     test_other_process();
     test_win32u_instr();
+    test_instr_clear_sysret();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("INSTRCB OK\n");
     return 0;

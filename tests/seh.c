@@ -952,6 +952,30 @@ static int child_diag_mode(const char *mode)
         RaiseException(0xE06D7363, 0, 4, args);
         return 1;
     }
+    if (!strcmp(mode, "av_rip16") || !strcmp(mode, "av_rip_page")) {
+        /* 2 pages: first page PAGE_NOACCESS for av_rip_page so code@(RIP-16) crosses page boundary */
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!pg) return 2;
+        if (!strcmp(mode, "av_rip_page")) {
+            DWORD old = 0;
+            VirtualProtect(pg, 0x1000, PAGE_NOACCESS, &old);
+            /* 4 preceding bytes (90 90 31 c0 = nop; nop; xor eax, eax) then 8b 00 (mov eax, [rax]) at page+4 */
+            BYTE *c = pg + 0x1000;
+            c[0] = 0x90; c[1] = 0x90; c[2] = 0x31; c[3] = 0xC0;
+            c[4] = 0x8B; c[5] = 0x00; c[6] = 0xC3;
+            FlushInstructionCache(GetCurrentProcess(), c, 16);
+            ((void (*)(void))c)();
+        } else {
+            BYTE *c = pg + 0x100;
+            /* 16 bytes: 14 NOPs + xor eax, eax (31 c0), then mov eax, [rax] (8b 00) + ret (c3) */
+            memset(c, 0x90, 14);
+            c[14] = 0x31; c[15] = 0xC0;
+            c[16] = 0x8B; c[17] = 0x00; c[18] = 0xC3;
+            FlushInstructionCache(GetCurrentProcess(), c, 32);
+            ((void (*)(void))c)();
+        }
+        return 3;
+    }
     return -1;
 }
 
@@ -1019,6 +1043,24 @@ static int diag_debug_tests(void)
            && strstr(out, "Delphi exception: hi???\xC3\xA9?!") != NULL;
     printf("diagdbg dl_caught: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
     if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+
+    /* Topic 369: code@(RIP-16) dump under TITANIA_DEBUG=1 (normal and page-boundary) */
+    out[0] = 0;
+    code = run_child_tail("av_rip16", out, sizeof out);
+    pass = code == STATUS_ACCESS_VIOLATION
+           && strstr(out, "(RIP-16): 90 90 90 90 90 90 90 90 90 90 90 90 90 90 31 c0") != NULL
+           && strstr(out, ": 8b 00 c3") != NULL;
+    printf("diagdbg av_rip16: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
+    if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+
+    out[0] = 0;
+    code = run_child_tail("av_rip_page", out, sizeof out);
+    pass = code == STATUS_ACCESS_VIOLATION
+           && strstr(out, "(RIP-4): 90 90 31 c0") != NULL
+           && strstr(out, ": 8b 00 c3") != NULL;
+    printf("diagdbg av_rip_page: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
+    if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+
     if (ok) printf("SEH DIAG OK\n");
     return ok ? 0 : 1;
 }
@@ -1715,6 +1757,210 @@ static int seh_context_parity_364(void)
     printf("seh_context_parity_364: %s\n", ok ? "ok" : "FAIL");
     return ok;
 }
+
+/* Topic 369: ntdll!RtlSetUnhandledExceptionFilter, ntdll!RtlLookupFunctionTable,
+ * unsorted RtlAddFunctionTable (min/max scan), overlapping dynamic tables, and code@(RIP-16) dump. */
+static volatile int t369_uef_hits;
+static volatile ULONG_PTR t369_uef_addr, t369_uef_expect;
+static LONG WINAPI t369_uef(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress == t369_uef_expect) {
+        t369_uef_hits++;
+        t369_uef_addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress;
+        ep->ContextRecord->Rip += 2;   /* skip 8b 00 (mov eax, [rax]) */
+        ep->ContextRecord->Rax = 0x12345678u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static volatile int t369_jit_handler_hits;
+static EXCEPTION_DISPOSITION WINAPI t369_jit_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, void *disp)
+{
+    (void)frame; (void)disp;
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && !(rec->ExceptionFlags & 6)) {
+        t369_jit_handler_hits++;
+        ctx->Rip += 2;   /* skip 8b 00 */
+        ctx->Rax = 0xCAFEBABEu;
+        return ExceptionContinueExecution;
+    }
+    return ExceptionContinueSearch;
+}
+static volatile int t369_cb_a_calls, t369_cb_b_calls;
+static RUNTIME_FUNCTION t369_cb_b_rf[1];
+static RUNTIME_FUNCTION *WINAPI t369_cb_null(DWORD64 pc, void *ctx)
+{
+    (void)pc; (void)ctx;
+    t369_cb_a_calls++;
+    return NULL;
+}
+static RUNTIME_FUNCTION *WINAPI t369_cb_hit(DWORD64 pc, void *ctx)
+{
+    (void)pc; (void)ctx;
+    t369_cb_b_calls++;
+    return &t369_cb_b_rf[0];
+}
+
+static int topic369_seh_tests(void)
+{
+    int ok = 1;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+
+    /* 1. ntdll!RtlSetUnhandledExceptionFilter (not on kernel32) */
+    void (WINAPI *pRtlSetUef)(LPTOP_LEVEL_EXCEPTION_FILTER) = (void *)GetProcAddress(nt, "RtlSetUnhandledExceptionFilter");
+    if (!pRtlSetUef || GetProcAddress(k32, "RtlSetUnhandledExceptionFilter") != NULL) {
+        printf("369 RtlSetUnhandledExceptionFilter export FAIL\n");
+        ok = 0;
+    } else {
+        BYTE *code = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!code) ok = 0;
+        else {
+            /* xor eax, eax; mov eax, [rax]; ret */
+            code[0] = 0x31; code[1] = 0xC0;
+            code[2] = 0x8B; code[3] = 0x00;
+            code[4] = 0xC3;
+            FlushInstructionCache(GetCurrentProcess(), code, 16);
+            LPTOP_LEVEL_EXCEPTION_FILTER orig = SetUnhandledExceptionFilter(NULL);
+            pRtlSetUef(t369_uef);
+            t369_uef_hits = 0; t369_uef_addr = 0; t369_uef_expect = (ULONG_PTR)(code + 2);
+            DWORD res = ((DWORD (*)(void))code)();
+            LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(orig);
+            if (t369_uef_hits != 1 || t369_uef_addr != (ULONG_PTR)(code + 2) || res != 0x12345678u || prev != t369_uef) {
+                printf("369 RtlSetUnhandledExceptionFilter behavior FAIL: hits=%d res=%#lx prev=%p\n",
+                       t369_uef_hits, res, prev);
+                ok = 0;
+            }
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+    }
+
+    /* 2. ntdll!RtlLookupFunctionTable (not on kernel32) */
+    RUNTIME_FUNCTION *(WINAPI *pRtlLookupTab)(DWORD64, DWORD64 *, ULONG *) =
+        (void *)GetProcAddress(nt, "RtlLookupFunctionTable");
+    if (!pRtlLookupTab || GetProcAddress(k32, "RtlLookupFunctionTable") != NULL) {
+        printf("369 RtlLookupFunctionTable export FAIL\n");
+        ok = 0;
+    } else {
+        DWORD64 img = 0; ULONG len = 0;
+        RUNTIME_FUNCTION *tab = pRtlLookupTab((DWORD64)(ULONG_PTR)&topic369_seh_tests, &img, &len);
+        if (!tab || img != (DWORD64)(ULONG_PTR)GetModuleHandleA(NULL) || len == 0 || (len % sizeof(RUNTIME_FUNCTION)) != 0) {
+            printf("369 RtlLookupFunctionTable module FAIL: tab=%p img=%#llx len=%lu\n", tab, (unsigned long long)img, len);
+            ok = 0;
+        } else {
+            DWORD rva = (DWORD)((DWORD64)(ULONG_PTR)&topic369_seh_tests - img);
+            int found = 0;
+            for (ULONG i = 0; i < len / sizeof(RUNTIME_FUNCTION); i++) {
+                if (rva >= tab[i].BeginAddress && rva < tab[i].EndAddress) { found = 1; break; }
+            }
+            if (!found) { printf("369 RtlLookupFunctionTable entry search FAIL\n"); ok = 0; }
+        }
+        img = 0xDEADBEEF; len = 999;
+        if (pRtlLookupTab(0x1234, &img, &len) != NULL || img != 0 || len != 0) {
+            printf("369 RtlLookupFunctionTable unmapped FAIL: img=%#llx len=%lu\n", (unsigned long long)img, len);
+            ok = 0;
+        }
+    }
+
+    /* 3. Unsorted RtlAddFunctionTable (min/max scan + trailing zero entry) + real SEH dispatch */
+    {
+        BYTE *mem = (BYTE *)VirtualAlloc(NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!mem) ok = 0;
+        else {
+            DWORD64 base = (DWORD64)(ULONG_PTR)mem;
+            /* Unwind info at offset 0x1000 with EHANDLER pointing to a jmp-to-t369_jit_handler thunk at offset 0x1040 */
+            BYTE *ui = mem + 0x1000;
+            ui[0] = 1 | (1 << 3); /* Version=1, Flags=UNW_FLAG_EHANDLER */
+            ui[1] = 0;            /* SizeOfProlog */
+            ui[2] = 0;            /* CountOfCodes */
+            ui[3] = 0;            /* FrameRegister/Offset */
+            DWORD handler_rva = 0x1040;
+            memcpy(ui + 4, &handler_rva, 4);
+            /* Handler thunk at 0x1040: mov rax, &t369_jit_handler; jmp rax */
+            BYTE *ht = mem + 0x1040;
+            void *hfn = (void *)t369_jit_handler;
+            ht[0] = 0x48; ht[1] = 0xB8; memcpy(ht + 2, &hfn, 8); ht[10] = 0xFF; ht[11] = 0xE0;
+            /* Faulting JIT function at 0x100: xor eax, eax; mov eax, [rax]; ret */
+            BYTE *fn1 = mem + 0x100;
+            fn1[0] = 0x31; fn1[1] = 0xC0; fn1[2] = 0x8B; fn1[3] = 0x00; fn1[4] = 0xC3;
+            FlushInstructionCache(GetCurrentProcess(), mem, 0x2000);
+
+            /* Deliberately unsorted + trailing zero entry: [0x300, 0x380), [0x100, 0x180), {0, 0, 0} */
+            static RUNTIME_FUNCTION rf_unsorted[3];
+            rf_unsorted[0].BeginAddress = 0x300; rf_unsorted[0].EndAddress = 0x380; rf_unsorted[0].UnwindData = 0x1000;
+            rf_unsorted[1].BeginAddress = 0x100; rf_unsorted[1].EndAddress = 0x180; rf_unsorted[1].UnwindData = 0x1000;
+            rf_unsorted[2].BeginAddress = 0;     rf_unsorted[2].EndAddress = 0;     rf_unsorted[2].UnwindData = 0;
+
+            if (!RtlAddFunctionTable(rf_unsorted, 3, base)) ok = 0;
+            DWORD64 b = 0;
+            if (RtlLookupFunctionEntry(base + 0x102, &b, NULL) != &rf_unsorted[1] || b != base) {
+                printf("369 unsorted lookup[1] FAIL\n"); ok = 0;
+            }
+            if (RtlLookupFunctionEntry(base + 0x320, &b, NULL) != &rf_unsorted[0] || b != base) {
+                printf("369 unsorted lookup[0] FAIL\n"); ok = 0;
+            }
+            if (RtlLookupFunctionEntry(base + 0x200, &b, NULL) != NULL) {
+                printf("369 unsorted gap FAIL\n"); ok = 0;
+            }
+            if (pRtlLookupTab) {
+                DWORD64 tb = 0; ULONG tl = 0;
+                if (pRtlLookupTab(base + 0x102, &tb, &tl) != rf_unsorted || tb != base || tl != sizeof rf_unsorted) {
+                    printf("369 RtlLookupFunctionTable dynamic FAIL\n"); ok = 0;
+                }
+            }
+            /* Real SEH dispatch through unsorted dynamic function table */
+            t369_jit_handler_hits = 0;
+            DWORD jres = ((DWORD (*)(void))fn1)();
+            if (t369_jit_handler_hits != 1 || jres != 0xCAFEBABEu) {
+                printf("369 unsorted SEH dispatch FAIL: hits=%d res=%#lx\n", t369_jit_handler_hits, jres);
+                ok = 0;
+            }
+            if (!RtlDeleteFunctionTable(rf_unsorted)) ok = 0;
+
+            /* 4. Overlapping dynamic tables: inner added first, outer with gap added second (LIFO scans outer first!) */
+            static RUNTIME_FUNCTION rf_inner[1], rf_outer[2];
+            rf_inner[0].BeginAddress = 0x200; rf_inner[0].EndAddress = 0x280; rf_inner[0].UnwindData = 0x1000;
+            rf_outer[0].BeginAddress = 0x100; rf_outer[0].EndAddress = 0x180; rf_outer[0].UnwindData = 0x1000;
+            rf_outer[1].BeginAddress = 0x400; rf_outer[1].EndAddress = 0x480; rf_outer[1].UnwindData = 0x1000;
+            if (!RtlAddFunctionTable(rf_inner, 1, base) || !RtlAddFunctionTable(rf_outer, 2, base)) ok = 0;
+            b = 0;
+            if (RtlLookupFunctionEntry(base + 0x220, &b, NULL) != &rf_inner[0] || b != base) {
+                printf("369 overlapping static table FAIL\n"); ok = 0;
+            }
+            if (RtlLookupFunctionEntry(base + 0x120, &b, NULL) != &rf_outer[0] || b != base) {
+                printf("369 overlapping outer[0] FAIL\n"); ok = 0;
+            }
+            if (RtlLookupFunctionEntry(base + 0x420, &b, NULL) != &rf_outer[1] || b != base) {
+                printf("369 overlapping outer[1] FAIL\n"); ok = 0;
+            }
+            if (pRtlLookupTab) {
+                DWORD64 tb = 0; ULONG tl = 0;
+                if (pRtlLookupTab(base + 0x220, &tb, &tl) != rf_inner || tb != base || tl != sizeof rf_inner) {
+                    printf("369 overlapping RtlLookupFunctionTable FAIL\n"); ok = 0;
+                }
+            }
+            if (!RtlDeleteFunctionTable(rf_outer) || !RtlDeleteFunctionTable(rf_inner)) ok = 0;
+
+            /* Overlapping callback tables: first callback returns NULL, second returns entry */
+            t369_cb_b_rf[0].BeginAddress = 0x500; t369_cb_b_rf[0].EndAddress = 0x580; t369_cb_b_rf[0].UnwindData = 0x1000;
+            t369_cb_a_calls = t369_cb_b_calls = 0;
+            if (!RtlInstallFunctionTableCallback((base + 0x2000) | 3, base, 0x1000, t369_cb_hit, NULL, NULL) ||
+                !RtlInstallFunctionTableCallback((base + 0x2100) | 3, base, 0x1000, t369_cb_null, NULL, NULL)) ok = 0;
+            b = 0;
+            if (RtlLookupFunctionEntry(base + 0x520, &b, NULL) != &t369_cb_b_rf[0] || b != base ||
+                t369_cb_a_calls != 1 || t369_cb_b_calls != 1) {
+                printf("369 overlapping callbacks FAIL: a=%d b=%d\n", t369_cb_a_calls, t369_cb_b_calls);
+                ok = 0;
+            }
+            if (!RtlDeleteFunctionTable((RUNTIME_FUNCTION *)((base + 0x2100) | 3)) ||
+                !RtlDeleteFunctionTable((RUNTIME_FUNCTION *)((base + 0x2000) | 3))) ok = 0;
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    }
+
+    printf("topic369_seh_tests: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -1768,6 +2014,7 @@ int main(int argc, char **argv) {
     if (!misaligned_context_calls()) ok = 0;
     if (!md5_seh_tests()) ok = 0;
     if (!seh_context_parity_364()) ok = 0;
+    if (!topic369_seh_tests()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;

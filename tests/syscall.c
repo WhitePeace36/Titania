@@ -1390,6 +1390,144 @@ static void test_stub_in_image(void)
         CHECKX(GetLastError(), 0x13572468u);
     }
 }
+
+/* Topic 369: Hardware sysretq guarantees RCX = return RIP (instruction immediately after syscall),
+ * R11 = guest RFLAGS, and RFLAGS restored on direct syscall return across all paths (normal, error,
+ * unimplemented, invalid SSN, DF=1, and int 0x2e). */
+struct sysret_probe {
+    NTSTATUS status;
+    ULONG_PTR rcx, r11, efl, want_rip;
+    DWORD probed_bytes;
+};
+static void run_sysret_probe(DWORD ssn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR set_flags, int use_int2e, struct sysret_probe *out)
+{
+    ULONG_PTR got_rcx = 0, got_r11 = 0, got_efl = 0, want_rip = 0;
+    NTSTATUS st = 0;
+    DWORD probed = 0;
+    if (!use_int2e) {
+        __asm__ volatile(
+            "pushfq\n\t"
+            "popq %%rsi\n\t"
+            "movq %%rsi, %%rdi\n\t"
+            "andq $~0x0CD5, %%rdi\n\t"
+            "orq %[flags], %%rdi\n\t"
+            "leaq 1f(%%rip), %[want]\n\t"
+            "movq %[a1], %%r10\n\t"
+            "movq %[a2], %%rdx\n\t"
+            "movl %[ssn], %%eax\n\t"
+            "pushq %%rdi\n\t"
+            "popfq\n\t"
+            "syscall\n\t"
+            "1:\n\t"
+            "pushfq\n\t"
+            "cld\n\t"
+            "popq %[efl]\n\t"
+            "movq %%rcx, %[rcx]\n\t"
+            "movq %%r11, %[r11]\n\t"
+            "movl %%eax, %[st]\n\t"
+            "movl (%%rcx), %[probed]\n\t"
+            "pushq %%rsi\n\t"
+            "popfq\n\t"
+            : [st] "=&r"(st), [rcx] "=&r"(got_rcx), [r11] "=&r"(got_r11),
+              [efl] "=&r"(got_efl), [want] "=&r"(want_rip), [probed] "=&r"(probed)
+            : [ssn] "rm"(ssn), [a1] "rm"(a1), [a2] "rm"(a2), [flags] "rm"(set_flags)
+            : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "cc", "memory");
+    } else {
+        __asm__ volatile(
+            "pushfq\n\t"
+            "popq %%rsi\n\t"
+            "movq %%rsi, %%rdi\n\t"
+            "andq $~0x0CD5, %%rdi\n\t"
+            "orq %[flags], %%rdi\n\t"
+            "leaq 1f(%%rip), %[want]\n\t"
+            "movq %[a1], %%r10\n\t"
+            "movq %[a2], %%rdx\n\t"
+            "movl %[ssn], %%eax\n\t"
+            "pushq %%rdi\n\t"
+            "popfq\n\t"
+            "int $0x2e\n\t"
+            "1:\n\t"
+            "pushfq\n\t"
+            "cld\n\t"
+            "popq %[efl]\n\t"
+            "movq %%rcx, %[rcx]\n\t"
+            "movq %%r11, %[r11]\n\t"
+            "movl %%eax, %[st]\n\t"
+            "movl (%%rcx), %[probed]\n\t"
+            "pushq %%rsi\n\t"
+            "popfq\n\t"
+            : [st] "=&r"(st), [rcx] "=&r"(got_rcx), [r11] "=&r"(got_r11),
+              [efl] "=&r"(got_efl), [want] "=&r"(want_rip), [probed] "=&r"(probed)
+            : [ssn] "rm"(ssn), [a1] "rm"(a1), [a2] "rm"(a2), [flags] "rm"(set_flags)
+            : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "cc", "memory");
+    }
+    out->status = st; out->rcx = got_rcx; out->r11 = got_r11; out->efl = got_efl;
+    out->want_rip = want_rip; out->probed_bytes = probed;
+}
+static void test_sysret_regs(void)
+{
+    printf("sysret regs\n");
+    struct sysret_probe p;
+    const ULONG_PTR mask = 0x0CD5u; /* CF(0) PF(2) AF(4) ZF(6) SF(7) DF(10) OF(11) */
+    const ULONG_PTR f1 = 0x0845u;   /* CF=1, PF=1, ZF=1, OF=1, SF=0, DF=0 */
+    const ULONG_PTR f2 = 0x0080u;   /* SF=1, CF=0, PF=0, ZF=0, OF=0, DF=0 */
+    const ULONG_PTR fdf = 0x0441u;  /* DF=1, ZF=1, CF=1 */
+
+    /* 1. NtClose(invalid) via direct syscall */
+    run_sysret_probe(N_CLOSE, 0x7FFFFFF0, 0, f1, 0, &p);
+    CHECKX(p.status, ST_INVALID_HANDLE);
+    CHECKX(p.rcx, p.want_rip);
+    CHECKX(p.r11 & mask, f1);
+    CHECKX(p.efl & mask, f1);
+    CHECKX(p.r11 & 0x202u, 0x202u);
+    CHECKX(p.r11, p.efl);
+    CHECKX(p.probed_bytes, *(const DWORD *)p.want_rip);
+
+    /* 2. NtQueryPerformanceCounter (success path) via direct syscall */
+    LARGE_INTEGER cnt = { { 0 } }, freq = { { 0 } };
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    unsigned char *qpc = (unsigned char *)GetProcAddress(nt, "NtQueryPerformanceCounter");
+    CHECK(qpc != NULL);
+    if (qpc) {
+        DWORD n_qpc = 0; memcpy(&n_qpc, qpc + 4, 4);
+        run_sysret_probe(n_qpc, (ULONG_PTR)&cnt, (ULONG_PTR)&freq, f2, 0, &p);
+        CHECKX(p.status, ST_SUCCESS);
+        CHECK(cnt.QuadPart > 0 && freq.QuadPart > 0);
+        CHECKX(p.rcx, p.want_rip);
+        CHECKX(p.r11 & mask, f2);
+        CHECKX(p.efl & mask, f2);
+        CHECKX(p.r11, p.efl);
+    }
+
+    /* 3. Unimplemented syscall (NtAcceptConnectPort) */
+    run_sysret_probe(N_ACCEPT_CONNECT_PORT, 0, 0, f1, 0, &p);
+    CHECKX(p.status, ST_NOT_IMPLEMENTED);
+    CHECKX(p.rcx, p.want_rip);
+    CHECKX(p.r11 & mask, f1);
+    CHECKX(p.efl & mask, f1);
+
+    /* 4. Invalid SSN (0x0FFF -> STATUS_INVALID_SYSTEM_SERVICE) */
+    run_sysret_probe(0x0FFF, 0, 0, f1, 0, &p);
+    CHECKX(p.status, ST_INVALID_SYSTEM_SERVICE);
+    CHECKX(p.rcx, p.want_rip);
+    CHECKX(p.r11 & mask, f1);
+    CHECKX(p.efl & mask, f1);
+    CHECKX(p.probed_bytes, *(const DWORD *)p.want_rip);
+
+    /* 5. DF=1 preserved across C builtin call */
+    run_sysret_probe(N_YIELD, 0, 0, fdf, 0, &p);
+    CHECK(p.status == ST_SUCCESS || p.status == 0x40000024);
+    CHECKX(p.rcx, p.want_rip);
+    CHECKX(p.r11 & mask, fdf);
+    CHECKX(p.efl & mask, fdf);
+
+    /* 6. int 0x2e also preserves RFLAGS and returns valid RCX/R11 */
+    run_sysret_probe(N_CLOSE, 0x7FFFFFF0, 0, f1, 1, &p);
+    CHECKX(p.status, ST_INVALID_HANDLE);
+    CHECKX(p.rcx, p.want_rip);
+    CHECKX(p.r11 & mask, f1);
+    CHECKX(p.efl & mask, f1);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -1412,6 +1550,7 @@ int main(int argc, char **argv)
     test_win32u();
 #ifdef _WIN64
     test_stub_in_image();
+    test_sysret_regs();
 #endif
     test_p1_6_syscalls();
     test_disk();
