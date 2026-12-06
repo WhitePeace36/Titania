@@ -275,7 +275,7 @@ static void bstr_marshal_w(WireWrite &ww, BSTR *s)
     uint64_t bytes = bstr_bytes(*s);
     uint64_t chars = (bytes + 1ull) / 2ull;
     uint64_t wire_bytes = chars * 2ull;
-    if (chars > 0xFFFFFFFFull || wire_bytes > SIZE_MAX) { ww.fail(RPC_S_INVALID_BOUND); return; }
+    if (bytes == 0xFFFFFFFFu || wire_bytes > 0xFFFFFFFEull || wire_bytes > SIZE_MAX) { ww.fail(RPC_S_INVALID_BOUND); return; }
     if (!ww.put<DWORD>((DWORD)chars)) return;                        /* FLAGGED_WORD_BLOB: max count, */
     if (!ww.put<DWORD>(*s ? (DWORD)bytes : 0xFFFFFFFFu)) return;     /* byte length (all ones: a null BSTR), */
     if (!ww.put<DWORD>((DWORD)chars)) return;                        /* count, the characters */

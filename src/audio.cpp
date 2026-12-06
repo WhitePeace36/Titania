@@ -1056,7 +1056,9 @@ public:
     {
         if (!wf || !period) return E_POINTER;
         MixFmt m = mix_format();
-        *wf = &make_float_format(m.rate, m.channels, m.mask)->Format;
+        WAVEFORMATEXTENSIBLE *x = make_float_format(m.rate, m.channels, m.mask);
+        if (!x) return E_OUTOFMEMORY;
+        *wf = &x->Format;
         *period = (UINT32)((UINT64)m.rate * DEF_PERIOD / 10000000);
         return S_OK;
     }

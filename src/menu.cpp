@@ -119,18 +119,40 @@ static menu *new_menu(bool popup)
     menu_slots[idx].gen = gen;
     return m;
 }
-static void free_menu(menu *m)
+static menu *claim_menu(HMENU h)
 {
-    if (!m) return;
-    for (item &i : m->items) if (i.sub && menu_alive(i.sub)) free_menu(i.sub);
-    {
-        tt::ScopedLock l(menu_lock);
-        uintptr_t raw = (uintptr_t)m->handle;
-        size_t idx = ((uint32_t)raw >> 2) & 0xFFFFu;
-        if (idx < menu_slots.size() && menu_slots[idx].m == m) menu_slots[idx].m = nullptr;
+    uintptr_t raw = (uintptr_t)h;
+    if (!raw || raw > 0x7FFFFFFFu) return nullptr;
+    uint32_t v = (uint32_t)raw;
+    if ((v & 0x00F00003u) != MENU_HANDLE_TAG) return nullptr;
+    size_t idx = (v >> 2) & 0xFFFFu;
+    tt::ScopedLock l(menu_lock);
+    if (idx >= menu_slots.size()) return nullptr;
+    menu *m = menu_slots[idx].m;
+    if (!m || m->handle != h) return nullptr;
+    menu_slots[idx].m = nullptr;
+    return m;
+}
+static bool claim_menu_ptr(menu *m)
+{
+    if (!m) return false;
+    tt::ScopedLock l(menu_lock);
+    for (menu_slot &s : menu_slots) {
+        if (s.m == m) { s.m = nullptr; return true; }
+    }
+    return false;
+}
+static void free_menu_claimed(menu *m)
+{
+    for (item &i : m->items) {
+        if (i.sub && claim_menu_ptr(i.sub)) free_menu_claimed(i.sub);
     }
     tt::kill_magic(m->magic);
     delete m;
+}
+static void free_menu(menu *m)
+{
+    if (claim_menu_ptr(m)) free_menu_claimed(m);
 }
 /* MF_BYCOMMAND searches submenus too; *owner gets the menu holding the item */
 static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, int *index = nullptr)
@@ -153,9 +175,9 @@ static WINAPI HMENU tt_CreatePopupMenu(void) { return menu_handle(new_menu(true)
 static WINAPI BOOL tt_IsMenu(HMENU h) { return get_menu(h) != nullptr; }
 static WINAPI BOOL tt_DestroyMenu(HMENU h)
 {
-    menu *m = get_menu(h);
+    menu *m = claim_menu(h);
     if (!m) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
-    free_menu(m);
+    free_menu_claimed(m);
     return TRUE;
 }
 static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text)
@@ -213,7 +235,7 @@ static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
     if (!i) { tt_set_last_error(1456); return false; }
     menu *sub = i->sub;
     o->items.erase(o->items.begin() + k);
-    if (destroy && sub && menu_alive(sub)) free_menu(sub);
+    if (destroy && sub) free_menu(sub);
     return true;
 }
 static WINAPI BOOL tt_RemoveMenu(HMENU h, UINT pos, UINT flags) { return remove_item(h, pos, flags, false); }

@@ -203,6 +203,16 @@ static void test_h5_hmenu_haccel(void)
     CHECK(hm2 != NULL && hm2 != hm && (ULONG_PTR)hm2 <= 0x7FFFFFFFu);
     CHECK(!IsMenu(hm));
     CHECK(DestroyMenu(hm2));
+    CHECK(!DestroyMenu(hm2));
+
+    /* Cyclic submenu destruction must terminate cleanly without stack overflow or double-free */
+    HMENU cyc_a = CreatePopupMenu(), cyc_b = CreatePopupMenu();
+    CHECK(cyc_a && cyc_b);
+    CHECK(AppendMenuW(cyc_a, MF_POPUP, (UINT_PTR)cyc_b, L"B"));
+    CHECK(AppendMenuW(cyc_b, MF_POPUP, (UINT_PTR)cyc_a, L"A"));
+    CHECK(DestroyMenu(cyc_a));
+    CHECK(!IsMenu(cyc_a) && !IsMenu(cyc_b));
+    CHECK(!DestroyMenu(cyc_a) && !DestroyMenu(cyc_b));
 
     ACCEL acc[2] = { { FVIRTKEY | FCONTROL, 'S', 42 }, { FVIRTKEY | FALT, 'Q', 99 } };
     HACCEL ha = CreateAcceleratorTableW(acc, 2);
