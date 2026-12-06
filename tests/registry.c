@@ -1903,6 +1903,8 @@ static void test_nt_key_parity(void)
     LONG (WINAPI *pNtEnumerateValueKey)(HANDLE, ULONG, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtEnumerateValueKey");
     LONG (WINAPI *pNtRenameKey)(HANDLE, US_ *) = (void *)GetProcAddress(nt, "NtRenameKey");
     LONG (WINAPI *pNtQueryMultipleValueKey)(HANDLE, KVE_ *, ULONG, void *, ULONG *, ULONG *) = (void *)GetProcAddress(nt, "NtQueryMultipleValueKey");
+    LONG (WINAPI *pNtNotifyChangeMultipleKeys)(HANDLE, ULONG, OA_ *, HANDLE, void *, void *, void *, ULONG, BOOLEAN, void *, ULONG, BOOLEAN) =
+        (void *)GetProcAddress(nt, "NtNotifyChangeMultipleKeys");
     LONG (WINAPI *pNtSaveKey)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtSaveKey");
     LONG (WINAPI *pNtRestoreKey)(HANDLE, HANDLE, ULONG) = (void *)GetProcAddress(nt, "NtRestoreKey");
     LONG (WINAPI *pNtQueryLicenseValue)(US_ *, ULONG *, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryLicenseValue");
@@ -1958,6 +1960,18 @@ static void test_nt_key_parity(void)
     CHECK(pNtQueryMultipleValueKey(hk, &kve, 1, mbuf, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey bad ValueName");
     CHECK(pNtQueryMultipleValueKey(hk, (KVE_ *)ro, 1, mbuf, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey ro list");
     CHECK(pNtQueryMultipleValueKey(hk, &kve, 1, ro, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey ro buf");
+    /* Review 372 H1: mul_overflow on count * sizeof(...) must return STATUS_ACCESS_VIOLATION (never STATUS_SUCCESS on i386) */
+    CHECK(pNtQueryMultipleValueKey(hk, &kve, 0x10000001u, mbuf, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey mul_overflow");
+    CHECK(pNtQueryMultipleValueKey(hk, &kve, 0xFFFFFFFFu, mbuf, &mlen, &ret) == ST_AV, "NtQueryMultipleValueKey max count");
+    if (pNtNotifyChangeMultipleKeys) {
+        HANDLE nev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        ULONG_PTR nio[2] = { 0, 0 };
+        CHECK(pNtNotifyChangeMultipleKeys(hk, 0x10000001u, &koa_noinh, nev, NULL, NULL, nio, 1, FALSE, NULL, 0, TRUE) == ST_AV,
+              "NtNotifyChangeMultipleKeys mul_overflow");
+        CHECK(pNtNotifyChangeMultipleKeys(hk, 0xFFFFFFFFu, &koa_noinh, nev, NULL, NULL, nio, 1, FALSE, NULL, 0, TRUE) == ST_AV,
+              "NtNotifyChangeMultipleKeys max count");
+        if (nev) CloseHandle(nev);
+    }
     CHECK(pNtQueryLicenseValue(&bad_us, NULL, mbuf, sizeof mbuf, &ret) == ST_AV, "NtQueryLicenseValue bad name");
     CHECK(pNtQueryLicenseValue(&vus, (ULONG *)ro, mbuf, sizeof mbuf, &ret) == ST_AV, "NtQueryLicenseValue ro type");
     CHECK(pNtQueryLicenseValue(&vus, NULL, mbuf, sizeof mbuf, (ULONG *)ro) == ST_AV, "NtQueryLicenseValue ro ret");

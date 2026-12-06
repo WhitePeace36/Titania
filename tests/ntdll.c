@@ -5969,6 +5969,30 @@ static void test_topic372_parity(void)
         CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 && dup != NULL);
         if (dup) CloseHandle(dup);
         CHECK(RevertToSelf());
+        /* Review 372 M2: pseudo-token tp == NULL rules and PROCESS_DUP_HANDLE check before !self_process(sp) */
+        const NTSTATUS ST_INVH = (NTSTATUS)0xC0000008;
+        dup = NULL;
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, &dup, 0, 0, 0) == ST_INVH);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, NULL, 0, 0, 0) == ST_INVH);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, &dup, 0, 0, DUPLICATE_CLOSE_SOURCE) == ST_INVH);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE) == 0);
+        HANDLE p_nodup = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        CHECK(p_nodup != NULL);
+        if (p_nodup) {
+            CHECK(pNtDuplicateObject(p_nodup, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_DENIED);
+            CloseHandle(p_nodup);
+        }
+        {
+            struct { ULONG_PTR r0, r1, r2, r3, pid, ppid; } pbi_m2 = { 0 };
+            if (pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 0, &pbi_m2, sizeof pbi_m2, NULL) == 0 &&
+                pbi_m2.ppid > 1 && pbi_m2.ppid != (ULONG_PTR)GetCurrentProcessId()) {
+                HANDLE pp_nodup = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pbi_m2.ppid);
+                if (pp_nodup) {
+                    CHECK(pNtDuplicateObject(pp_nodup, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_DENIED);
+                    CloseHandle(pp_nodup);
+                }
+            }
+        }
     }
 
     /* ---- C3: NtQuerySection SECTION_QUERY enforcement ---- */

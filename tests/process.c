@@ -4698,7 +4698,7 @@ static void test_parent_sysinfo_toolhelp(void)
         int found_th = 0;
         if (Process32FirstW(snap, &pe)) {
             do {
-                if (pe.th32ProcessID == ppid) { found_th = 1; CHECK(pe.szExeFile[0] != 0); break; }
+                if (pe.th32ProcessID == ppid) { found_th = 1; CHECK(pe.szExeFile[0] != 0 && pe.cntThreads >= 1); break; }
             } while (Process32NextW(snap, &pe));
         }
         CHECK(found_th);
