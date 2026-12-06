@@ -1,0 +1,2167 @@
+/*
+ * winscard.dll: Windows PC/SC Smart Card API (Resource Manager, Reader/Card DB,
+ * Status Change notifications, Card Cache, and exported PCI globals).
+ *
+ * Implements a thread-safe in-memory PC/SC resource manager database, tracked
+ * SCARD_AUTOALLOCATE allocations, monotonic-clock SCardGetStatusChange waits
+ * woken by SCardCancel or reader DB changes, and the three exported
+ * SCARD_IO_REQUEST data globals (g_rgSCardT0Pci, g_rgSCardT1Pci, g_rgSCardRawPci).
+ */
+#include "titania.h"
+#include "com.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <new>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+/* ================================================================== Constants & types */
+
+typedef ULONG_PTR SCARDCONTEXT_;
+typedef ULONG_PTR SCARDHANDLE_;
+typedef const BYTE *LPCBYTE_;
+typedef DWORD *LPDWORD;
+
+constexpr LONG  SCARD_S_SUCCESS_             = 0x00000000L;
+constexpr LONG  SCARD_F_INTERNAL_ERROR_      = (LONG)0x80100001UL;
+constexpr LONG  SCARD_E_CANCELLED_           = (LONG)0x80100002UL;
+constexpr LONG  SCARD_E_INVALID_HANDLE_      = (LONG)0x80100003UL;
+constexpr LONG  SCARD_E_INVALID_PARAMETER_   = (LONG)0x80100004UL;
+constexpr LONG  SCARD_E_NO_MEMORY_           = (LONG)0x80100006UL;
+constexpr LONG  SCARD_E_INSUFFICIENT_BUFFER_ = (LONG)0x80100008UL;
+constexpr LONG  SCARD_E_UNKNOWN_READER_      = (LONG)0x80100009UL;
+constexpr LONG  SCARD_E_TIMEOUT_             = (LONG)0x8010000AUL;
+constexpr LONG  SCARD_E_SHARING_VIOLATION_   = (LONG)0x8010000BUL;
+constexpr LONG  SCARD_E_NO_SMARTCARD_        = (LONG)0x8010000CUL;
+constexpr LONG  SCARD_E_UNKNOWN_CARD_        = (LONG)0x8010000DUL;
+constexpr LONG  SCARD_E_PROTO_MISMATCH_      = (LONG)0x8010000FUL;
+constexpr LONG  SCARD_E_INVALID_VALUE_       = (LONG)0x80100011UL;
+constexpr LONG  SCARD_E_NOT_TRANSACTED_      = (LONG)0x80100016UL;
+constexpr LONG  SCARD_E_DUPLICATE_READER_    = (LONG)0x8010001BUL;
+constexpr LONG  SCARD_E_UNSUPPORTED_FEATURE_ = (LONG)0x80100022UL;
+constexpr LONG  SCARD_E_NO_READERS_AVAILABLE_= (LONG)0x8010002EUL;
+constexpr LONG  SCARD_W_CACHE_ITEM_NOT_FOUND_= (LONG)0x80100070UL;
+constexpr LONG  SCARD_W_CACHE_ITEM_STALE_    = (LONG)0x80100071UL;
+
+constexpr DWORD SCARD_AUTOALLOCATE_   = 0xFFFFFFFFu;
+constexpr DWORD SCARD_SCOPE_USER_     = 0;
+constexpr DWORD SCARD_SCOPE_TERMINAL_ = 1;
+constexpr DWORD SCARD_SCOPE_SYSTEM_   = 2;
+
+constexpr DWORD SCARD_PROTOCOL_UNDEFINED_ = 0x00000000u;
+constexpr DWORD SCARD_PROTOCOL_T0_        = 0x00000001u;
+constexpr DWORD SCARD_PROTOCOL_T1_        = 0x00000002u;
+constexpr DWORD SCARD_PROTOCOL_RAW_       = 0x00010000u;
+
+constexpr DWORD SCARD_SHARE_EXCLUSIVE_ = 1;
+constexpr DWORD SCARD_SHARE_SHARED_    = 2;
+constexpr DWORD SCARD_SHARE_DIRECT_    = 3;
+
+constexpr DWORD SCARD_LEAVE_CARD_   = 0;
+constexpr DWORD SCARD_RESET_CARD_   = 1;
+constexpr DWORD SCARD_UNPOWER_CARD_ = 2;
+constexpr DWORD SCARD_EJECT_CARD_   = 3;
+
+constexpr DWORD SCARD_STATE_UNAWARE_ = 0x00000000u;
+constexpr DWORD SCARD_STATE_IGNORE_  = 0x00000001u;
+constexpr DWORD SCARD_STATE_CHANGED_ = 0x00000002u;
+constexpr DWORD SCARD_STATE_UNKNOWN_ = 0x00000004u;
+constexpr DWORD SCARD_STATE_EMPTY_   = 0x00000010u;
+
+constexpr DWORD SCARD_ABSENT_        = 1;
+constexpr DWORD SCARD_READER_TYPE_USB_ = 0x08;
+constexpr DWORD MAX_ATR_LEN_         = 36;
+constexpr DWORD MAX_CACHE_BYTES_     = 16u * 1024u * 1024u;
+
+struct SCARD_IO_REQUEST_ {
+    DWORD dwProtocol;
+    DWORD cbPciLength;
+};
+static_assert(sizeof(SCARD_IO_REQUEST_) == 8);
+
+struct SCARD_READERSTATEA_ {
+    LPCSTR szReader;
+    void  *pvUserData;
+    DWORD  dwCurrentState;
+    DWORD  dwEventState;
+    DWORD  cbAtr;
+    BYTE   rgbAtr[36];
+};
+
+struct SCARD_READERSTATEW_ {
+    LPCWSTR szReader;
+    void   *pvUserData;
+    DWORD   dwCurrentState;
+    DWORD   dwEventState;
+    DWORD   cbAtr;
+    BYTE    rgbAtr[36];
+};
+
+struct SCARD_ATRMASK_ {
+    DWORD cbAtr;
+    BYTE  rgbAtr[36];
+    BYTE  rgbMask[36];
+};
+
+/* ================================================================== String helpers */
+
+static bool read_ansi_str(LPCSTR s, std::string &out, size_t max_len = 4096)
+{
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, max_len, &len)) return false;
+    out.assign(s, len);
+    return true;
+}
+
+static bool read_wide_to_utf8(LPCWSTR s, std::string &out, size_t max_len = 4096)
+{
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, max_len, &len)) return false;
+    if (len == 0) {
+        out.clear();
+        return true;
+    }
+    int need = tt_utf16_to_utf8(s, (int)len, nullptr, 0);
+    if (need < 0) return false;
+    out.resize((size_t)need);
+    if (need > 0) tt_utf16_to_utf8(s, (int)len, out.data(), need);
+    return true;
+}
+
+static bool read_multi_ansi(LPCSTR ms, std::vector<std::string> &out)
+{
+    out.clear();
+    if (!ms) return true;
+    const char *p = ms;
+    for (int count = 0; count < 1024; count++) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(p, 1, 4096, &len)) return false;
+        if (len == 0) break;
+        out.emplace_back(p, len);
+        p += len + 1;
+    }
+    return true;
+}
+
+static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
+{
+    out.clear();
+    if (!ms) return true;
+    const WCHAR *p = ms;
+    for (int count = 0; count < 1024; count++) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(p, 4096, &len)) return false;
+        if (len == 0) break;
+        int need = tt_utf16_to_utf8(p, (int)len, nullptr, 0);
+        if (need < 0) return false;
+        std::string s((size_t)need, '\0');
+        if (need > 0) tt_utf16_to_utf8(p, (int)len, s.data(), need);
+        out.push_back(std::move(s));
+        p += len + 1;
+    }
+    return true;
+}
+
+static std::u16string utf8_to_u16(const std::string &s)
+{
+    if (s.empty()) return {};
+    int need = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return {};
+    std::u16string out((size_t)need, 0);
+    tt_utf8_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)out.data(), need);
+    return out;
+}
+
+static bool is_pnp_notification(const std::string &name)
+{
+    return name == "\\\\?PnP?\\Notification";
+}
+
+/* ================================================================== Resource Manager State */
+
+struct ReaderEntry {
+    std::string name;
+    std::string device_name;
+    std::set<std::string> groups;
+};
+
+struct CardTypeEntry {
+    std::string name;
+    GUID primary_provider {};
+    bool has_primary_provider = false;
+    std::vector<GUID> interfaces;
+    std::vector<BYTE> atr;
+    std::vector<BYTE> atr_mask;
+    std::unordered_map<DWORD, std::string> provider_names;
+};
+
+struct CacheKey {
+    GUID card_id;
+    std::string name;
+    bool operator<(const CacheKey &o) const
+    {
+        int c = memcmp(&card_id, &o.card_id, sizeof(GUID));
+        if (c != 0) return c < 0;
+        return name < o.name;
+    }
+};
+
+struct CacheEntry {
+    DWORD freshness = 0;
+    std::vector<BYTE> data;
+};
+
+struct ContextObj {
+    SCARDCONTEXT_ handle = 0;
+    DWORD scope = SCARD_SCOPE_USER_;
+    bool alive = true;
+    bool cancelled = false;
+    uint32_t waiting = 0;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+};
+
+struct CardHandleObj {
+    SCARDHANDLE_ handle = 0;
+    SCARDCONTEXT_ ctx = 0;
+    std::string reader;
+    DWORD share_mode = 0;
+    DWORD active_protocol = 0;
+    DWORD transmit_count = 0;
+    bool in_transaction = false;
+    std::unordered_map<DWORD, std::vector<BYTE>> attribs;
+};
+
+static pthread_mutex_t g_scard_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_db_initialized = false;
+static ULONG_PTR g_next_ctx = 0x53430001u;
+static ULONG_PTR g_next_card = 0x53480001u;
+static uint64_t g_db_generation = 1;
+
+static std::unordered_map<SCARDCONTEXT_, ContextObj *> g_contexts;
+static std::unordered_map<SCARDHANDLE_, CardHandleObj *> g_cards;
+static std::unordered_map<void *, SCARDCONTEXT_> g_auto_allocs;
+static std::set<std::string> g_reader_groups;
+static std::map<std::string, ReaderEntry> g_readers;
+static std::map<std::string, CardTypeEntry> g_card_types;
+static std::map<CacheKey, CacheEntry> g_cache;
+
+static HANDLE g_started_event = nullptr;
+static LONG   g_started_refs = 0;
+static HANDLE g_new_reader_event = nullptr;
+static LONG   g_new_reader_refs = 0;
+
+static void ensure_db_locked(void)
+{
+    if (g_db_initialized) return;
+    g_db_initialized = true;
+    g_reader_groups.insert("SCard$DefaultReaders");
+}
+
+static bool context_valid_locked(SCARDCONTEXT_ h, bool allow_null)
+{
+    if (h == 0) return allow_null;
+    auto it = g_contexts.find(h);
+    return it != g_contexts.end() && it->second && it->second->alive;
+}
+
+static void notify_all_waiters_locked(void)
+{
+    g_db_generation++;
+    for (auto &kv : g_contexts) {
+        if (kv.second && kv.second->waiting > 0)
+            pthread_cond_broadcast(&kv.second->cv);
+    }
+}
+
+static void *scard_auto_alloc_locked(SCARDCONTEXT_ ctx, size_t bytes)
+{
+    if (bytes == 0) bytes = 1;
+    void *p = tt_heap_alloc(bytes, true);
+    if (!p) return nullptr;
+    g_auto_allocs[p] = ctx;
+    return p;
+}
+
+/* Output helper for ANSI/UTF-16 multi-string (elements separated by NUL, terminated by double NUL). */
+static LONG write_multi_string_a(SCARDCONTEXT_ ctx, const std::vector<std::string> &items,
+                                 LPSTR dst, LPDWORD pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    std::vector<char> buf;
+    for (const auto &s : items) {
+        buf.insert(buf.end(), s.begin(), s.end());
+        buf.push_back('\0');
+    }
+    if (buf.empty()) buf.push_back('\0');
+    buf.push_back('\0');
+    DWORD needed = (DWORD)buf.size();
+
+    if (!dst) {
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+
+    if (*pcch == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(dst, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(ctx, buf.size());
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        memcpy(mem, buf.data(), buf.size());
+        memcpy(dst, &mem, sizeof(void *));
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+
+    if (*pcch < needed) {
+        *pcch = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    if (!tt_mem_writable(dst, buf.size())) return SCARD_E_INVALID_PARAMETER_;
+    memcpy(dst, buf.data(), buf.size());
+    *pcch = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG write_multi_string_w(SCARDCONTEXT_ ctx, const std::vector<std::string> &items,
+                                 LPWSTR dst, LPDWORD pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    std::vector<WCHAR> buf;
+    for (const auto &s : items) {
+        std::u16string w = utf8_to_u16(s);
+        for (char16_t ch : w) buf.push_back((WCHAR)ch);
+        buf.push_back(0);
+    }
+    if (buf.empty()) buf.push_back(0);
+    buf.push_back(0);
+    DWORD needed = (DWORD)buf.size();
+    size_t bytes = buf.size() * sizeof(WCHAR);
+
+    if (!dst) {
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+
+    if (*pcch == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(dst, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(ctx, bytes);
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        memcpy(mem, buf.data(), bytes);
+        memcpy(dst, &mem, sizeof(void *));
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+
+    if (*pcch < needed) {
+        *pcch = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    if (!tt_mem_writable(dst, bytes)) return SCARD_E_INVALID_PARAMETER_;
+    memcpy(dst, buf.data(), bytes);
+    *pcch = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG write_single_string_a(SCARDCONTEXT_ ctx, const std::string &s, LPSTR dst, LPDWORD pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    DWORD needed = (DWORD)(s.size() + 1);
+    if (!dst) {
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcch == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(dst, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(ctx, needed);
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        memcpy(mem, s.c_str(), needed);
+        memcpy(dst, &mem, sizeof(void *));
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcch < needed) {
+        *pcch = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    if (!tt_mem_writable(dst, needed)) return SCARD_E_INVALID_PARAMETER_;
+    memcpy(dst, s.c_str(), needed);
+    *pcch = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG write_single_string_w(SCARDCONTEXT_ ctx, const std::string &s, LPWSTR dst, LPDWORD pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    std::u16string w = utf8_to_u16(s);
+    DWORD needed = (DWORD)(w.size() + 1);
+    size_t bytes = (size_t)needed * sizeof(WCHAR);
+    if (!dst) {
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcch == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(dst, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(ctx, bytes);
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        if (!w.empty()) memcpy(mem, w.data(), w.size() * sizeof(WCHAR));
+        ((WCHAR *)mem)[w.size()] = 0;
+        memcpy(dst, &mem, sizeof(void *));
+        *pcch = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcch < needed) {
+        *pcch = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    if (!tt_mem_writable(dst, bytes)) return SCARD_E_INVALID_PARAMETER_;
+    if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
+    dst[w.size()] = 0;
+    *pcch = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static std::vector<std::string> query_readers_locked(const std::vector<std::string> &groups)
+{
+    ensure_db_locked();
+    bool all = groups.empty();
+    for (const auto &g : groups) {
+        if (g == "SCard$AllReaders" || g == "SCard$LocalReaders" || g == "SCard$SystemReaders") {
+            all = true;
+            break;
+        }
+    }
+    std::vector<std::string> res;
+    for (const auto &kv : g_readers) {
+        if (all) {
+            res.push_back(kv.first);
+            continue;
+        }
+        bool match = false;
+        for (const auto &g : groups) {
+            if (kv.second.groups.count(g)) {
+                match = true;
+                break;
+            }
+        }
+        if (match) res.push_back(kv.first);
+    }
+    return res;
+}
+
+static bool atr_matches(const CardTypeEntry &ct, const BYTE *pbAtr)
+{
+    if (!pbAtr) return true;
+    if (ct.atr.empty()) return false;
+    for (size_t i = 0; i < ct.atr.size(); i++) {
+        BYTE mask = i < ct.atr_mask.size() ? ct.atr_mask[i] : 0xFF;
+        if ((pbAtr[i] & mask) != (ct.atr[i] & mask)) return false;
+    }
+    return true;
+}
+
+static bool interfaces_match(const CardTypeEntry &ct, const GUID *guids, DWORD count)
+{
+    if (!guids || count == 0) return true;
+    for (DWORD i = 0; i < count; i++) {
+        bool found = false;
+        for (const GUID &g : ct.interfaces) {
+            if (g == guids[i]) { found = true; break; }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+static LONG list_cards_impl(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr, const GUID *rgguidInterfaces,
+                            DWORD cguidInterfaceCount, std::vector<std::string> &out)
+{
+    if (pbAtr && !tt_mem_readable(pbAtr, 1)) return SCARD_E_INVALID_PARAMETER_;
+    if (cguidInterfaceCount > 0) {
+        if (!rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)cguidInterfaceCount, sizeof(GUID), &bytes) ||
+            !tt_mem_readable(rgguidInterfaces, bytes))
+            return SCARD_E_INVALID_PARAMETER_;
+    }
+
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    for (const auto &kv : g_card_types) {
+        const CardTypeEntry &ct = kv.second;
+        if (pbAtr) {
+            if (ct.atr.empty() || !tt_mem_readable(pbAtr, ct.atr.size())) continue;
+            if (!atr_matches(ct, pbAtr)) continue;
+        }
+        if (!interfaces_match(ct, rgguidInterfaces, cguidInterfaceCount)) continue;
+        out.push_back(kv.first);
+    }
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG introduce_card_type_impl(SCARDCONTEXT_ hContext, const std::string &name,
+                                     const GUID *pguidPrimaryProvider, const GUID *rgguidInterfaces,
+                                     DWORD dwInterfaceCount, LPCBYTE_ pbAtr, LPCBYTE_ pbAtrMask,
+                                     DWORD cbAtrLen)
+{
+    if (name.empty() || cbAtrLen > MAX_ATR_LEN_) return SCARD_E_INVALID_PARAMETER_;
+    if (pguidPrimaryProvider && !tt_mem_readable(pguidPrimaryProvider, sizeof(GUID)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (dwInterfaceCount > 0) {
+        if (!rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)dwInterfaceCount, sizeof(GUID), &bytes) ||
+            !tt_mem_readable(rgguidInterfaces, bytes))
+            return SCARD_E_INVALID_PARAMETER_;
+    }
+    if (cbAtrLen > 0) {
+        if (!pbAtr || !tt_mem_readable(pbAtr, cbAtrLen)) return SCARD_E_INVALID_PARAMETER_;
+        if (pbAtrMask && !tt_mem_readable(pbAtrMask, cbAtrLen)) return SCARD_E_INVALID_PARAMETER_;
+    }
+
+    CardTypeEntry entry;
+    entry.name = name;
+    if (pguidPrimaryProvider) {
+        entry.primary_provider = *pguidPrimaryProvider;
+        entry.has_primary_provider = true;
+    }
+    if (dwInterfaceCount > 0)
+        entry.interfaces.assign(rgguidInterfaces, rgguidInterfaces + dwInterfaceCount);
+    if (cbAtrLen > 0) {
+        entry.atr.assign(pbAtr, pbAtr + cbAtrLen);
+        if (pbAtrMask)
+            entry.atr_mask.assign(pbAtrMask, pbAtrMask + cbAtrLen);
+        else
+            entry.atr_mask.assign(cbAtrLen, 0xFF);
+    }
+
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    g_card_types[name] = std::move(entry);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+template <class ReaderStateT>
+static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
+                                   ReaderStateT *rgReaderStates, DWORD cReaders, bool is_wide)
+{
+    if (cReaders == 0) {
+        pthread_mutex_lock(&g_scard_lock);
+        bool ok = context_valid_locked(hContext, false);
+        pthread_mutex_unlock(&g_scard_lock);
+        return ok ? SCARD_S_SUCCESS_ : SCARD_E_INVALID_HANDLE_;
+    }
+    if (!rgReaderStates) return SCARD_E_INVALID_PARAMETER_;
+    size_t total_bytes = 0;
+    if (__builtin_mul_overflow((size_t)cReaders, sizeof(ReaderStateT), &total_bytes) ||
+        !tt_mem_writable(rgReaderStates, total_bytes))
+        return SCARD_E_INVALID_PARAMETER_;
+
+    /* Snapshot reader names outside the lock. */
+    std::vector<std::string> names(cReaders);
+    std::vector<bool> ignored(cReaders, false);
+    for (DWORD i = 0; i < cReaders; i++) {
+        if (rgReaderStates[i].dwCurrentState & SCARD_STATE_IGNORE_) {
+            ignored[i] = true;
+            continue;
+        }
+        if (!rgReaderStates[i].szReader) return SCARD_E_INVALID_PARAMETER_;
+        bool ok = is_wide
+            ? read_wide_to_utf8((LPCWSTR)rgReaderStates[i].szReader, names[i])
+            : read_ansi_str((LPCSTR)rgReaderStates[i].szReader, names[i]);
+        if (!ok) return SCARD_E_INVALID_PARAMETER_;
+    }
+
+    struct timespec deadline {};
+    bool has_deadline = (dwTimeout != 0 && dwTimeout != 0xFFFFFFFFu);
+    if (has_deadline) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        uint64_t add_ns = (uint64_t)dwTimeout * 1000000ULL;
+        uint64_t ns = (uint64_t)deadline.tv_nsec + (add_ns % 1000000000ULL);
+        deadline.tv_sec += (time_t)(add_ns / 1000000000ULL) + (time_t)(ns / 1000000000ULL);
+        deadline.tv_nsec = (long)(ns % 1000000000ULL);
+    }
+
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    auto cit = g_contexts.find(hContext);
+    if (cit == g_contexts.end() || !cit->second || !cit->second->alive) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    ContextObj *ctx = cit->second;
+
+    auto evaluate = [&]() -> bool {
+        bool any_changed = false;
+        DWORD rdr_count = (DWORD)std::min(g_readers.size(), (size_t)0xFFFFu);
+        for (DWORD i = 0; i < cReaders; i++) {
+            if (ignored[i]) {
+                rgReaderStates[i].dwEventState = SCARD_STATE_IGNORE_;
+                continue;
+            }
+            DWORD cur = rgReaderStates[i].dwCurrentState;
+            DWORD ev = 0;
+            bool changed = false;
+            if (is_pnp_notification(names[i])) {
+                DWORD cur_cnt = (cur >> 16) & 0xFFFFu;
+                ev = (rdr_count << 16);
+                if (cur == SCARD_STATE_UNAWARE_ || cur_cnt != rdr_count) {
+                    ev |= SCARD_STATE_CHANGED_;
+                    changed = true;
+                }
+            } else if (g_readers.count(names[i])) {
+                ev = SCARD_STATE_EMPTY_;
+                if (cur == SCARD_STATE_UNAWARE_ || ((cur & ~SCARD_STATE_CHANGED_) != ev)) {
+                    ev |= SCARD_STATE_CHANGED_;
+                    changed = true;
+                }
+            } else {
+                ev = SCARD_STATE_UNKNOWN_;
+                if (cur == SCARD_STATE_UNAWARE_ || !(cur & SCARD_STATE_UNKNOWN_)) {
+                    ev |= SCARD_STATE_CHANGED_;
+                    changed = true;
+                }
+            }
+            rgReaderStates[i].dwEventState = ev;
+            rgReaderStates[i].cbAtr = 0;
+            if (changed) any_changed = true;
+        }
+        return any_changed;
+    };
+
+    if (evaluate()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_S_SUCCESS_;
+    }
+    if (dwTimeout == 0) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_TIMEOUT_;
+    }
+
+    ctx->waiting++;
+    LONG result = SCARD_S_SUCCESS_;
+    for (;;) {
+        if (!ctx->alive || ctx->cancelled) {
+            result = SCARD_E_CANCELLED_;
+            break;
+        }
+        if (evaluate()) {
+            result = SCARD_S_SUCCESS_;
+            break;
+        }
+        int wr;
+        if (has_deadline)
+            wr = pthread_cond_clockwait(&ctx->cv, &g_scard_lock, CLOCK_MONOTONIC, &deadline);
+        else
+            wr = pthread_cond_wait(&ctx->cv, &g_scard_lock);
+        if (!ctx->alive || ctx->cancelled) {
+            result = SCARD_E_CANCELLED_;
+            break;
+        }
+        if (evaluate()) {
+            result = SCARD_S_SUCCESS_;
+            break;
+        }
+        if (wr == ETIMEDOUT) {
+            result = SCARD_E_TIMEOUT_;
+            break;
+        }
+    }
+    ctx->waiting--;
+    if (ctx->waiting == 0) ctx->cancelled = false;
+    bool should_free = (!ctx->alive && ctx->waiting == 0);
+    pthread_mutex_unlock(&g_scard_lock);
+    if (should_free) {
+        pthread_cond_destroy(&ctx->cv);
+        delete ctx;
+    }
+    return result;
+}
+
+static LONG connect_impl(SCARDCONTEXT_ hContext, const std::string &reader, DWORD dwShareMode,
+                         DWORD dwPreferredProtocols, SCARDHANDLE_ *phCard, LPDWORD pdwActiveProtocol)
+{
+    if (!phCard || !tt_mem_writable(phCard, sizeof(SCARDHANDLE_))) return SCARD_E_INVALID_PARAMETER_;
+    if (pdwActiveProtocol && !tt_mem_writable(pdwActiveProtocol, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (dwShareMode != SCARD_SHARE_EXCLUSIVE_ && dwShareMode != SCARD_SHARE_SHARED_ &&
+        dwShareMode != SCARD_SHARE_DIRECT_)
+        return SCARD_E_INVALID_VALUE_;
+    if (dwShareMode != SCARD_SHARE_DIRECT_ && !pdwActiveProtocol)
+        return SCARD_E_INVALID_PARAMETER_;
+    if (dwShareMode != SCARD_SHARE_DIRECT_ && dwPreferredProtocols == 0)
+        return SCARD_E_INVALID_VALUE_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (!g_readers.count(reader)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_READER_;
+    }
+    if (dwShareMode != SCARD_SHARE_DIRECT_) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_NO_SMARTCARD_;
+    }
+
+    CardHandleObj *card = new (std::nothrow) CardHandleObj();
+    if (!card) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_NO_MEMORY_;
+    }
+    card->handle = g_next_card++;
+    card->ctx = hContext;
+    card->reader = reader;
+    card->share_mode = dwShareMode;
+    card->active_protocol = SCARD_PROTOCOL_UNDEFINED_;
+    g_cards[card->handle] = card;
+    *phCard = card->handle;
+    if (pdwActiveProtocol) *pdwActiveProtocol = SCARD_PROTOCOL_UNDEFINED_;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG read_cache_impl(SCARDCONTEXT_ hContext, const GUID *cardId, DWORD freshness,
+                            const std::string &lookupName, BYTE *data, DWORD *dataLen)
+{
+    if (!cardId || !tt_mem_readable(cardId, sizeof(GUID))) return SCARD_E_INVALID_PARAMETER_;
+    if (!dataLen || !tt_mem_writable(dataLen, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (lookupName.empty()) return SCARD_E_INVALID_PARAMETER_;
+
+    CacheKey key { *cardId, lookupName };
+    std::vector<BYTE> found;
+    pthread_mutex_lock(&g_scard_lock);
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_cache.find(key);
+    if (it == g_cache.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_W_CACHE_ITEM_NOT_FOUND_;
+    }
+    if (it->second.freshness != freshness) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_W_CACHE_ITEM_STALE_;
+    }
+    found = it->second.data;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    DWORD needed = (DWORD)found.size();
+    if (!data) {
+        *dataLen = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*dataLen == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(data, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(hContext, needed);
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        if (needed) memcpy(mem, found.data(), needed);
+        memcpy(data, &mem, sizeof(void *));
+        *dataLen = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*dataLen < needed) {
+        *dataLen = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    if (needed) {
+        if (!tt_mem_writable(data, needed)) return SCARD_E_INVALID_PARAMETER_;
+        memcpy(data, found.data(), needed);
+    }
+    *dataLen = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG write_cache_impl(SCARDCONTEXT_ hContext, const GUID *cardId, DWORD freshness,
+                             const std::string &lookupName, const BYTE *data, DWORD dataLen)
+{
+    if (!cardId || !tt_mem_readable(cardId, sizeof(GUID))) return SCARD_E_INVALID_PARAMETER_;
+    if (lookupName.empty() || dataLen > MAX_CACHE_BYTES_) return SCARD_E_INVALID_PARAMETER_;
+    if (dataLen > 0 && (!data || !tt_mem_readable(data, dataLen))) return SCARD_E_INVALID_PARAMETER_;
+
+    CacheKey key { *cardId, lookupName };
+    CacheEntry entry;
+    entry.freshness = freshness;
+    if (dataLen > 0) entry.data.assign(data, data + dataLen);
+
+    pthread_mutex_lock(&g_scard_lock);
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_cache.find(key);
+    if (it != g_cache.end() && !it->second.data.empty())
+        explicit_bzero(it->second.data.data(), it->second.data.size());
+    g_cache[key] = std::move(entry);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+} // anonymous namespace
+
+/* ================================================================== Exported PCI data globals */
+
+static const SCARD_IO_REQUEST_ g_rgSCardT0Pci_data  = { SCARD_PROTOCOL_T0_,  sizeof(SCARD_IO_REQUEST_) };
+static const SCARD_IO_REQUEST_ g_rgSCardT1Pci_data  = { SCARD_PROTOCOL_T1_,  sizeof(SCARD_IO_REQUEST_) };
+static const SCARD_IO_REQUEST_ g_rgSCardRawPci_data = { SCARD_PROTOCOL_RAW_, sizeof(SCARD_IO_REQUEST_) };
+
+/* ================================================================== Exported API functions */
+
+static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserved1,
+                                            const void *pvReserved2, SCARDCONTEXT_ *phContext)
+{
+    (void)pvReserved1;
+    (void)pvReserved2;
+    if (!phContext || !tt_mem_writable(phContext, sizeof(SCARDCONTEXT_)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (dwScope != SCARD_SCOPE_USER_ && dwScope != SCARD_SCOPE_TERMINAL_ &&
+        dwScope != SCARD_SCOPE_SYSTEM_)
+        return SCARD_E_INVALID_VALUE_;
+
+    ContextObj *ctx = new (std::nothrow) ContextObj();
+    if (!ctx) return SCARD_E_NO_MEMORY_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    ctx->handle = g_next_ctx++;
+    ctx->scope = dwScope;
+    g_contexts[ctx->handle] = ctx;
+    *phContext = ctx->handle;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
+{
+    ContextObj *to_delete = nullptr;
+    std::vector<CardHandleObj *> dead_cards;
+
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_contexts.find(hContext);
+    if (it == g_contexts.end() || !it->second || !it->second->alive) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    ContextObj *ctx = it->second;
+    ctx->alive = false;
+    ctx->cancelled = true;
+    g_contexts.erase(it);
+    if (ctx->waiting > 0)
+        pthread_cond_broadcast(&ctx->cv);
+    else
+        to_delete = ctx;
+
+    for (auto cit = g_cards.begin(); cit != g_cards.end(); ) {
+        if (cit->second->ctx == hContext) {
+            dead_cards.push_back(cit->second);
+            cit = g_cards.erase(cit);
+        } else {
+            ++cit;
+        }
+    }
+    pthread_mutex_unlock(&g_scard_lock);
+
+    for (CardHandleObj *c : dead_cards) delete c;
+    if (to_delete) {
+        pthread_cond_destroy(&to_delete->cv);
+        delete to_delete;
+    }
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardIsValidContext(SCARDCONTEXT_ hContext)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    bool ok = context_valid_locked(hContext, false);
+    pthread_mutex_unlock(&g_scard_lock);
+    return ok ? SCARD_S_SUCCESS_ : SCARD_E_INVALID_HANDLE_;
+}
+
+static LONG WINAPI tt_SCardCancel(SCARDCONTEXT_ hContext)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_contexts.find(hContext);
+    if (it == g_contexts.end() || !it->second || !it->second->alive) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (it->second->waiting > 0) {
+        it->second->cancelled = true;
+        pthread_cond_broadcast(&it->second->cv);
+    }
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardFreeMemory(SCARDCONTEXT_ hContext, const void *pvMem)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (!pvMem) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_S_SUCCESS_;
+    }
+    auto it = g_auto_allocs.find((void *)pvMem);
+    if (it == g_auto_allocs.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_PARAMETER_;
+    }
+    g_auto_allocs.erase(it);
+    pthread_mutex_unlock(&g_scard_lock);
+    tt_heap_free((void *)pvMem);
+    return SCARD_S_SUCCESS_;
+}
+
+static HANDLE WINAPI tt_SCardAccessStartedEvent(void)
+{
+    auto create_ev = (HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCWSTR))
+        tt_builtin_lookup("kernel32", "CreateEventW");
+    pthread_mutex_lock(&g_scard_lock);
+    if (!g_started_event && create_ev)
+        g_started_event = create_ev(nullptr, TRUE, TRUE, nullptr);
+    if (g_started_event) g_started_refs++;
+    HANDLE h = g_started_event;
+    pthread_mutex_unlock(&g_scard_lock);
+    return h;
+}
+
+static void WINAPI tt_SCardReleaseStartedEvent(void)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    if (g_started_refs > 0) g_started_refs--;
+    pthread_mutex_unlock(&g_scard_lock);
+}
+
+static HANDLE WINAPI tt_SCardAccessNewReaderEvent(void)
+{
+    auto create_ev = (HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCWSTR))
+        tt_builtin_lookup("kernel32", "CreateEventW");
+    pthread_mutex_lock(&g_scard_lock);
+    if (!g_new_reader_event && create_ev)
+        g_new_reader_event = create_ev(nullptr, TRUE, FALSE, nullptr);
+    if (g_new_reader_event) g_new_reader_refs++;
+    HANDLE h = g_new_reader_event;
+    pthread_mutex_unlock(&g_scard_lock);
+    return h;
+}
+
+static void WINAPI tt_SCardReleaseNewReaderEvent(void)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    if (g_new_reader_refs > 0) g_new_reader_refs--;
+    pthread_mutex_unlock(&g_scard_lock);
+}
+
+static LONG WINAPI tt_SCardReleaseAllEvents(void)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    g_started_refs = 0;
+    g_new_reader_refs = 0;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardListReaderGroupsA(SCARDCONTEXT_ hContext, LPSTR mszGroups, LPDWORD pcchGroups)
+{
+    std::vector<std::string> groups;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    groups.assign(g_reader_groups.begin(), g_reader_groups.end());
+    pthread_mutex_unlock(&g_scard_lock);
+    return write_multi_string_a(hContext, groups, mszGroups, pcchGroups);
+}
+
+static LONG WINAPI tt_SCardListReaderGroupsW(SCARDCONTEXT_ hContext, LPWSTR mszGroups, LPDWORD pcchGroups)
+{
+    std::vector<std::string> groups;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    groups.assign(g_reader_groups.begin(), g_reader_groups.end());
+    pthread_mutex_unlock(&g_scard_lock);
+    return write_multi_string_w(hContext, groups, mszGroups, pcchGroups);
+}
+
+static LONG WINAPI tt_SCardListReadersA(SCARDCONTEXT_ hContext, LPCSTR mszGroups,
+                                        LPSTR mszReaders, LPDWORD pcchReaders)
+{
+    if (!pcchReaders || !tt_mem_writable(pcchReaders, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    std::vector<std::string> groups;
+    if (!read_multi_ansi(mszGroups, groups)) return SCARD_E_INVALID_PARAMETER_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    std::vector<std::string> readers = query_readers_locked(groups);
+    pthread_mutex_unlock(&g_scard_lock);
+
+    if (readers.empty()) return SCARD_E_NO_READERS_AVAILABLE_;
+    return write_multi_string_a(hContext, readers, mszReaders, pcchReaders);
+}
+
+static LONG WINAPI tt_SCardListReadersW(SCARDCONTEXT_ hContext, LPCWSTR mszGroups,
+                                        LPWSTR mszReaders, LPDWORD pcchReaders)
+{
+    if (!pcchReaders || !tt_mem_writable(pcchReaders, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    std::vector<std::string> groups;
+    if (!read_multi_wide(mszGroups, groups)) return SCARD_E_INVALID_PARAMETER_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    std::vector<std::string> readers = query_readers_locked(groups);
+    pthread_mutex_unlock(&g_scard_lock);
+
+    if (readers.empty()) return SCARD_E_NO_READERS_AVAILABLE_;
+    return write_multi_string_w(hContext, readers, mszReaders, pcchReaders);
+}
+
+static LONG WINAPI tt_SCardListCardsA(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr,
+                                      const GUID *rgguidInterfaces, DWORD cguidInterfaceCount,
+                                      LPSTR mszCards, LPDWORD pcchCards)
+{
+    std::vector<std::string> cards;
+    LONG r = list_cards_impl(hContext, pbAtr, rgguidInterfaces, cguidInterfaceCount, cards);
+    if (r != SCARD_S_SUCCESS_) return r;
+    return write_multi_string_a(hContext, cards, mszCards, pcchCards);
+}
+
+static LONG WINAPI tt_SCardListCardsW(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr,
+                                      const GUID *rgguidInterfaces, DWORD cguidInterfaceCount,
+                                      LPWSTR mszCards, LPDWORD pcchCards)
+{
+    std::vector<std::string> cards;
+    LONG r = list_cards_impl(hContext, pbAtr, rgguidInterfaces, cguidInterfaceCount, cards);
+    if (r != SCARD_S_SUCCESS_) return r;
+    return write_multi_string_w(hContext, cards, mszCards, pcchCards);
+}
+
+static LONG list_interfaces_impl(SCARDCONTEXT_ hContext, const std::string &cardName,
+                                 GUID *pguidInterfaces, LPDWORD pcguidInterfaces)
+{
+    if (cardName.empty() || !pcguidInterfaces || !tt_mem_writable(pcguidInterfaces, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+
+    std::vector<GUID> guids;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_card_types.find(cardName);
+    if (it == g_card_types.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_CARD_;
+    }
+    guids = it->second.interfaces;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    DWORD needed = (DWORD)guids.size();
+    if (!pguidInterfaces) {
+        *pcguidInterfaces = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcguidInterfaces == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(pguidInterfaces, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        size_t bytes = guids.size() * sizeof(GUID);
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(hContext, bytes);
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        if (bytes) memcpy(mem, guids.data(), bytes);
+        memcpy(pguidInterfaces, &mem, sizeof(void *));
+        *pcguidInterfaces = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcguidInterfaces < needed) {
+        *pcguidInterfaces = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    size_t bytes = guids.size() * sizeof(GUID);
+    if (bytes) {
+        if (!tt_mem_writable(pguidInterfaces, bytes)) return SCARD_E_INVALID_PARAMETER_;
+        memcpy(pguidInterfaces, guids.data(), bytes);
+    }
+    *pcguidInterfaces = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardListInterfacesA(SCARDCONTEXT_ hContext, LPCSTR szCard,
+                                           GUID *pguidInterfaces, LPDWORD pcguidInterfaces)
+{
+    std::string card;
+    if (!read_ansi_str(szCard, card)) return SCARD_E_INVALID_PARAMETER_;
+    return list_interfaces_impl(hContext, card, pguidInterfaces, pcguidInterfaces);
+}
+
+static LONG WINAPI tt_SCardListInterfacesW(SCARDCONTEXT_ hContext, LPCWSTR szCard,
+                                           GUID *pguidInterfaces, LPDWORD pcguidInterfaces)
+{
+    std::string card;
+    if (!read_wide_to_utf8(szCard, card)) return SCARD_E_INVALID_PARAMETER_;
+    return list_interfaces_impl(hContext, card, pguidInterfaces, pcguidInterfaces);
+}
+
+static LONG WINAPI tt_SCardIntroduceReaderGroupA(SCARDCONTEXT_ hContext, LPCSTR szGroupName)
+{
+    std::string grp;
+    if (!read_ansi_str(szGroupName, grp) || grp.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    g_reader_groups.insert(grp);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardIntroduceReaderGroupW(SCARDCONTEXT_ hContext, LPCWSTR szGroupName)
+{
+    std::string grp;
+    if (!read_wide_to_utf8(szGroupName, grp) || grp.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    g_reader_groups.insert(grp);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG forget_reader_group_impl(SCARDCONTEXT_ hContext, const std::string &grp)
+{
+    if (grp.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    g_reader_groups.erase(grp);
+    for (auto &kv : g_readers) kv.second.groups.erase(grp);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardForgetReaderGroupA(SCARDCONTEXT_ hContext, LPCSTR szGroupName)
+{
+    std::string grp;
+    if (!read_ansi_str(szGroupName, grp)) return SCARD_E_INVALID_PARAMETER_;
+    return forget_reader_group_impl(hContext, grp);
+}
+
+static LONG WINAPI tt_SCardForgetReaderGroupW(SCARDCONTEXT_ hContext, LPCWSTR szGroupName)
+{
+    std::string grp;
+    if (!read_wide_to_utf8(szGroupName, grp)) return SCARD_E_INVALID_PARAMETER_;
+    return forget_reader_group_impl(hContext, grp);
+}
+
+static LONG introduce_reader_impl(SCARDCONTEXT_ hContext, const std::string &name,
+                                  const std::string &dev)
+{
+    if (name.empty() || dev.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_readers.find(name);
+    if (it != g_readers.end()) {
+        if (it->second.device_name != dev) {
+            pthread_mutex_unlock(&g_scard_lock);
+            return SCARD_E_DUPLICATE_READER_;
+        }
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_S_SUCCESS_;
+    }
+    ReaderEntry re;
+    re.name = name;
+    re.device_name = dev;
+    re.groups.insert("SCard$DefaultReaders");
+    g_readers[name] = std::move(re);
+    notify_all_waiters_locked();
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardIntroduceReaderA(SCARDCONTEXT_ hContext, LPCSTR szReaderName, LPCSTR szDeviceName)
+{
+    std::string r, d;
+    if (!read_ansi_str(szReaderName, r) || !read_ansi_str(szDeviceName, d))
+        return SCARD_E_INVALID_PARAMETER_;
+    return introduce_reader_impl(hContext, r, d);
+}
+
+static LONG WINAPI tt_SCardIntroduceReaderW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName, LPCWSTR szDeviceName)
+{
+    std::string r, d;
+    if (!read_wide_to_utf8(szReaderName, r) || !read_wide_to_utf8(szDeviceName, d))
+        return SCARD_E_INVALID_PARAMETER_;
+    return introduce_reader_impl(hContext, r, d);
+}
+
+static LONG forget_reader_impl(SCARDCONTEXT_ hContext, const std::string &name)
+{
+    if (name.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_readers.find(name);
+    if (it == g_readers.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_READER_;
+    }
+    g_readers.erase(it);
+    notify_all_waiters_locked();
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardForgetReaderA(SCARDCONTEXT_ hContext, LPCSTR szReaderName)
+{
+    std::string r;
+    if (!read_ansi_str(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    return forget_reader_impl(hContext, r);
+}
+
+static LONG WINAPI tt_SCardForgetReaderW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName)
+{
+    std::string r;
+    if (!read_wide_to_utf8(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    return forget_reader_impl(hContext, r);
+}
+
+static LONG add_reader_to_group_impl(SCARDCONTEXT_ hContext, const std::string &reader, const std::string &group)
+{
+    if (reader.empty() || group.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_readers.find(reader);
+    if (it == g_readers.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_READER_;
+    }
+    g_reader_groups.insert(group);
+    it->second.groups.insert(group);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardAddReaderToGroupA(SCARDCONTEXT_ hContext, LPCSTR szReaderName, LPCSTR szGroupName)
+{
+    std::string r, g;
+    if (!read_ansi_str(szReaderName, r) || !read_ansi_str(szGroupName, g))
+        return SCARD_E_INVALID_PARAMETER_;
+    return add_reader_to_group_impl(hContext, r, g);
+}
+
+static LONG WINAPI tt_SCardAddReaderToGroupW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName, LPCWSTR szGroupName)
+{
+    std::string r, g;
+    if (!read_wide_to_utf8(szReaderName, r) || !read_wide_to_utf8(szGroupName, g))
+        return SCARD_E_INVALID_PARAMETER_;
+    return add_reader_to_group_impl(hContext, r, g);
+}
+
+static LONG remove_reader_from_group_impl(SCARDCONTEXT_ hContext, const std::string &reader, const std::string &group)
+{
+    if (reader.empty() || group.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_readers.find(reader);
+    if (it == g_readers.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_READER_;
+    }
+    it->second.groups.erase(group);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardRemoveReaderFromGroupA(SCARDCONTEXT_ hContext, LPCSTR szReaderName, LPCSTR szGroupName)
+{
+    std::string r, g;
+    if (!read_ansi_str(szReaderName, r) || !read_ansi_str(szGroupName, g))
+        return SCARD_E_INVALID_PARAMETER_;
+    return remove_reader_from_group_impl(hContext, r, g);
+}
+
+static LONG WINAPI tt_SCardRemoveReaderFromGroupW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName, LPCWSTR szGroupName)
+{
+    std::string r, g;
+    if (!read_wide_to_utf8(szReaderName, r) || !read_wide_to_utf8(szGroupName, g))
+        return SCARD_E_INVALID_PARAMETER_;
+    return remove_reader_from_group_impl(hContext, r, g);
+}
+
+static LONG WINAPI tt_SCardIntroduceCardTypeA(SCARDCONTEXT_ hContext, LPCSTR szCardName,
+                                              const GUID *pguidPrimaryProvider,
+                                              const GUID *rgguidInterfaces, DWORD dwInterfaceCount,
+                                              LPCBYTE_ pbAtr, LPCBYTE_ pbAtrMask, DWORD cbAtrLen)
+{
+    std::string name;
+    if (!read_ansi_str(szCardName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return introduce_card_type_impl(hContext, name, pguidPrimaryProvider, rgguidInterfaces,
+                                    dwInterfaceCount, pbAtr, pbAtrMask, cbAtrLen);
+}
+
+static LONG WINAPI tt_SCardIntroduceCardTypeW(SCARDCONTEXT_ hContext, LPCWSTR szCardName,
+                                              const GUID *pguidPrimaryProvider,
+                                              const GUID *rgguidInterfaces, DWORD dwInterfaceCount,
+                                              LPCBYTE_ pbAtr, LPCBYTE_ pbAtrMask, DWORD cbAtrLen)
+{
+    std::string name;
+    if (!read_wide_to_utf8(szCardName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return introduce_card_type_impl(hContext, name, pguidPrimaryProvider, rgguidInterfaces,
+                                    dwInterfaceCount, pbAtr, pbAtrMask, cbAtrLen);
+}
+
+static LONG forget_card_type_impl(SCARDCONTEXT_ hContext, const std::string &name)
+{
+    if (name.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_card_types.find(name);
+    if (it == g_card_types.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_CARD_;
+    }
+    g_card_types.erase(it);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardForgetCardTypeA(SCARDCONTEXT_ hContext, LPCSTR szCardName)
+{
+    std::string name;
+    if (!read_ansi_str(szCardName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return forget_card_type_impl(hContext, name);
+}
+
+static LONG WINAPI tt_SCardForgetCardTypeW(SCARDCONTEXT_ hContext, LPCWSTR szCardName)
+{
+    std::string name;
+    if (!read_wide_to_utf8(szCardName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return forget_card_type_impl(hContext, name);
+}
+
+static LONG get_provider_id_impl(SCARDCONTEXT_ hContext, const std::string &card, GUID *pguid)
+{
+    if (card.empty() || !pguid || !tt_mem_writable(pguid, sizeof(GUID)))
+        return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_card_types.find(card);
+    if (it == g_card_types.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_CARD_;
+    }
+    *pguid = it->second.primary_provider;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardGetProviderIdA(SCARDCONTEXT_ hContext, LPCSTR szCard, GUID *pguidProviderId)
+{
+    std::string card;
+    if (!read_ansi_str(szCard, card)) return SCARD_E_INVALID_PARAMETER_;
+    return get_provider_id_impl(hContext, card, pguidProviderId);
+}
+
+static LONG WINAPI tt_SCardGetProviderIdW(SCARDCONTEXT_ hContext, LPCWSTR szCard, GUID *pguidProviderId)
+{
+    std::string card;
+    if (!read_wide_to_utf8(szCard, card)) return SCARD_E_INVALID_PARAMETER_;
+    return get_provider_id_impl(hContext, card, pguidProviderId);
+}
+
+static LONG get_card_provider_name_impl(SCARDCONTEXT_ hContext, const std::string &card,
+                                        DWORD dwProviderId, std::string &out)
+{
+    if (card.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_card_types.find(card);
+    if (it == g_card_types.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_CARD_;
+    }
+    auto pit = it->second.provider_names.find(dwProviderId);
+    if (pit == it->second.provider_names.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_VALUE_;
+    }
+    out = pit->second;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardGetCardTypeProviderNameA(SCARDCONTEXT_ hContext, LPCSTR szCardName,
+                                                    DWORD dwProviderId, LPSTR szProvider,
+                                                    LPDWORD pcchProvider)
+{
+    std::string card, prov;
+    if (!read_ansi_str(szCardName, card)) return SCARD_E_INVALID_PARAMETER_;
+    LONG r = get_card_provider_name_impl(hContext, card, dwProviderId, prov);
+    if (r != SCARD_S_SUCCESS_) return r;
+    return write_single_string_a(hContext, prov, szProvider, pcchProvider);
+}
+
+static LONG WINAPI tt_SCardGetCardTypeProviderNameW(SCARDCONTEXT_ hContext, LPCWSTR szCardName,
+                                                    DWORD dwProviderId, LPWSTR szProvider,
+                                                    LPDWORD pcchProvider)
+{
+    std::string card, prov;
+    if (!read_wide_to_utf8(szCardName, card)) return SCARD_E_INVALID_PARAMETER_;
+    LONG r = get_card_provider_name_impl(hContext, card, dwProviderId, prov);
+    if (r != SCARD_S_SUCCESS_) return r;
+    return write_single_string_w(hContext, prov, szProvider, pcchProvider);
+}
+
+static LONG set_card_provider_name_impl(SCARDCONTEXT_ hContext, const std::string &card,
+                                        DWORD dwProviderId, const std::string &prov)
+{
+    if (card.empty() || prov.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_card_types.find(card);
+    if (it == g_card_types.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_CARD_;
+    }
+    it->second.provider_names[dwProviderId] = prov;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardSetCardTypeProviderNameA(SCARDCONTEXT_ hContext, LPCSTR szCardName,
+                                                    DWORD dwProviderId, LPCSTR szProvider)
+{
+    std::string card, prov;
+    if (!read_ansi_str(szCardName, card) || !read_ansi_str(szProvider, prov))
+        return SCARD_E_INVALID_PARAMETER_;
+    return set_card_provider_name_impl(hContext, card, dwProviderId, prov);
+}
+
+static LONG WINAPI tt_SCardSetCardTypeProviderNameW(SCARDCONTEXT_ hContext, LPCWSTR szCardName,
+                                                    DWORD dwProviderId, LPCWSTR szProvider)
+{
+    std::string card, prov;
+    if (!read_wide_to_utf8(szCardName, card) || !read_wide_to_utf8(szProvider, prov))
+        return SCARD_E_INVALID_PARAMETER_;
+    return set_card_provider_name_impl(hContext, card, dwProviderId, prov);
+}
+
+template <class ReaderStateT>
+static LONG locate_cards_impl(SCARDCONTEXT_ hContext, ReaderStateT *rgReaderStates,
+                              DWORD cReaders, bool is_wide)
+{
+    if (cReaders == 0) {
+        pthread_mutex_lock(&g_scard_lock);
+        bool ok = context_valid_locked(hContext, false);
+        pthread_mutex_unlock(&g_scard_lock);
+        return ok ? SCARD_S_SUCCESS_ : SCARD_E_INVALID_HANDLE_;
+    }
+    if (!rgReaderStates) return SCARD_E_INVALID_PARAMETER_;
+    size_t total = 0;
+    if (__builtin_mul_overflow((size_t)cReaders, sizeof(ReaderStateT), &total) ||
+        !tt_mem_writable(rgReaderStates, total))
+        return SCARD_E_INVALID_PARAMETER_;
+
+    std::vector<std::string> names(cReaders);
+    std::vector<bool> ignored(cReaders, false);
+    for (DWORD i = 0; i < cReaders; i++) {
+        if (rgReaderStates[i].dwCurrentState & SCARD_STATE_IGNORE_) {
+            ignored[i] = true;
+            continue;
+        }
+        bool ok = is_wide
+            ? read_wide_to_utf8((LPCWSTR)rgReaderStates[i].szReader, names[i])
+            : read_ansi_str((LPCSTR)rgReaderStates[i].szReader, names[i]);
+        if (!ok) return SCARD_E_INVALID_PARAMETER_;
+    }
+
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, false)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    for (DWORD i = 0; i < cReaders; i++) {
+        if (ignored[i]) {
+            rgReaderStates[i].dwEventState = SCARD_STATE_IGNORE_;
+            continue;
+        }
+        rgReaderStates[i].dwEventState = g_readers.count(names[i]) ? SCARD_STATE_EMPTY_ : SCARD_STATE_UNKNOWN_;
+        rgReaderStates[i].cbAtr = 0;
+    }
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardLocateCardsA(SCARDCONTEXT_ hContext, LPCSTR mszCards,
+                                        SCARD_READERSTATEA_ *rgReaderStates, DWORD cReaders)
+{
+    std::vector<std::string> cards;
+    if (mszCards && !read_multi_ansi(mszCards, cards)) return SCARD_E_INVALID_PARAMETER_;
+    return locate_cards_impl(hContext, rgReaderStates, cReaders, false);
+}
+
+static LONG WINAPI tt_SCardLocateCardsW(SCARDCONTEXT_ hContext, LPCWSTR mszCards,
+                                        SCARD_READERSTATEW_ *rgReaderStates, DWORD cReaders)
+{
+    std::vector<std::string> cards;
+    if (mszCards && !read_multi_wide(mszCards, cards)) return SCARD_E_INVALID_PARAMETER_;
+    return locate_cards_impl(hContext, rgReaderStates, cReaders, true);
+}
+
+static LONG WINAPI tt_SCardLocateCardsByATRA(SCARDCONTEXT_ hContext, SCARD_ATRMASK_ *rgAtrMasks,
+                                             DWORD cAtrs, SCARD_READERSTATEA_ *rgReaderStates,
+                                             DWORD cReaders)
+{
+    if (cAtrs > 0) {
+        size_t bytes = 0;
+        if (!rgAtrMasks || __builtin_mul_overflow((size_t)cAtrs, sizeof(SCARD_ATRMASK_), &bytes) ||
+            !tt_mem_readable(rgAtrMasks, bytes))
+            return SCARD_E_INVALID_PARAMETER_;
+    }
+    return locate_cards_impl(hContext, rgReaderStates, cReaders, false);
+}
+
+static LONG WINAPI tt_SCardLocateCardsByATRW(SCARDCONTEXT_ hContext, SCARD_ATRMASK_ *rgAtrMasks,
+                                             DWORD cAtrs, SCARD_READERSTATEW_ *rgReaderStates,
+                                             DWORD cReaders)
+{
+    if (cAtrs > 0) {
+        size_t bytes = 0;
+        if (!rgAtrMasks || __builtin_mul_overflow((size_t)cAtrs, sizeof(SCARD_ATRMASK_), &bytes) ||
+            !tt_mem_readable(rgAtrMasks, bytes))
+            return SCARD_E_INVALID_PARAMETER_;
+    }
+    return locate_cards_impl(hContext, rgReaderStates, cReaders, true);
+}
+
+static LONG get_device_type_id_impl(SCARDCONTEXT_ hContext, const std::string &reader, LPDWORD pdwType)
+{
+    if (reader.empty() || !pdwType || !tt_mem_writable(pdwType, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (!g_readers.count(reader)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_READER_;
+    }
+    *pdwType = SCARD_READER_TYPE_USB_;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardGetDeviceTypeIdA(SCARDCONTEXT_ hContext, LPCSTR szReaderName, LPDWORD pdwDeviceTypeId)
+{
+    std::string r;
+    if (!read_ansi_str(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    return get_device_type_id_impl(hContext, r, pdwDeviceTypeId);
+}
+
+static LONG WINAPI tt_SCardGetDeviceTypeIdW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName, LPDWORD pdwDeviceTypeId)
+{
+    std::string r;
+    if (!read_wide_to_utf8(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    return get_device_type_id_impl(hContext, r, pdwDeviceTypeId);
+}
+
+static LONG get_reader_dev_inst_impl(SCARDCONTEXT_ hContext, const std::string &reader, std::string &dev)
+{
+    if (reader.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    auto it = g_readers.find(reader);
+    if (it == g_readers.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNKNOWN_READER_;
+    }
+    dev = it->second.device_name;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardGetReaderDeviceInstanceIdA(SCARDCONTEXT_ hContext, LPCSTR szReaderName,
+                                                      LPSTR szDeviceInstanceId, LPDWORD pcchDeviceInstanceId)
+{
+    std::string r, dev;
+    if (!read_ansi_str(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    LONG rc = get_reader_dev_inst_impl(hContext, r, dev);
+    if (rc != SCARD_S_SUCCESS_) return rc;
+    return write_single_string_a(hContext, dev, szDeviceInstanceId, pcchDeviceInstanceId);
+}
+
+static LONG WINAPI tt_SCardGetReaderDeviceInstanceIdW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName,
+                                                      LPWSTR szDeviceInstanceId, LPDWORD pcchDeviceInstanceId)
+{
+    std::string r, dev;
+    if (!read_wide_to_utf8(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    LONG rc = get_reader_dev_inst_impl(hContext, r, dev);
+    if (rc != SCARD_S_SUCCESS_) return rc;
+    return write_single_string_w(hContext, dev, szDeviceInstanceId, pcchDeviceInstanceId);
+}
+
+static LONG WINAPI tt_SCardGetStatusChangeA(SCARDCONTEXT_ hContext, DWORD dwTimeout,
+                                            SCARD_READERSTATEA_ *rgReaderStates, DWORD cReaders)
+{
+    return get_status_change_impl(hContext, dwTimeout, rgReaderStates, cReaders, false);
+}
+
+static LONG WINAPI tt_SCardGetStatusChangeW(SCARDCONTEXT_ hContext, DWORD dwTimeout,
+                                            SCARD_READERSTATEW_ *rgReaderStates, DWORD cReaders)
+{
+    return get_status_change_impl(hContext, dwTimeout, rgReaderStates, cReaders, true);
+}
+
+static LONG WINAPI tt_SCardConnectA(SCARDCONTEXT_ hContext, LPCSTR szReader, DWORD dwShareMode,
+                                    DWORD dwPreferredProtocols, SCARDHANDLE_ *phCard,
+                                    LPDWORD pdwActiveProtocol)
+{
+    std::string r;
+    if (!read_ansi_str(szReader, r)) return SCARD_E_INVALID_PARAMETER_;
+    return connect_impl(hContext, r, dwShareMode, dwPreferredProtocols, phCard, pdwActiveProtocol);
+}
+
+static LONG WINAPI tt_SCardConnectW(SCARDCONTEXT_ hContext, LPCWSTR szReader, DWORD dwShareMode,
+                                    DWORD dwPreferredProtocols, SCARDHANDLE_ *phCard,
+                                    LPDWORD pdwActiveProtocol)
+{
+    std::string r;
+    if (!read_wide_to_utf8(szReader, r)) return SCARD_E_INVALID_PARAMETER_;
+    return connect_impl(hContext, r, dwShareMode, dwPreferredProtocols, phCard, pdwActiveProtocol);
+}
+
+static LONG WINAPI tt_SCardReconnect(SCARDHANDLE_ hCard, DWORD dwShareMode, DWORD dwPreferredProtocols,
+                                     DWORD dwInitialization, LPDWORD pdwActiveProtocol)
+{
+    if (dwShareMode != SCARD_SHARE_EXCLUSIVE_ && dwShareMode != SCARD_SHARE_SHARED_ &&
+        dwShareMode != SCARD_SHARE_DIRECT_)
+        return SCARD_E_INVALID_VALUE_;
+    if (dwInitialization > SCARD_EJECT_CARD_) return SCARD_E_INVALID_VALUE_;
+    if (pdwActiveProtocol && !tt_mem_writable(pdwActiveProtocol, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (dwShareMode != SCARD_SHARE_DIRECT_) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_NO_SMARTCARD_;
+    }
+    it->second->share_mode = dwShareMode;
+    it->second->active_protocol = SCARD_PROTOCOL_UNDEFINED_;
+    (void)dwPreferredProtocols;
+    if (pdwActiveProtocol) *pdwActiveProtocol = SCARD_PROTOCOL_UNDEFINED_;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardDisconnect(SCARDHANDLE_ hCard, DWORD dwDisposition)
+{
+    if (dwDisposition > SCARD_EJECT_CARD_) return SCARD_E_INVALID_VALUE_;
+    CardHandleObj *card = nullptr;
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    card = it->second;
+    g_cards.erase(it);
+    pthread_mutex_unlock(&g_scard_lock);
+    delete card;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardBeginTransaction(SCARDHANDLE_ hCard)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    it->second->in_transaction = true;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardEndTransaction(SCARDHANDLE_ hCard, DWORD dwDisposition)
+{
+    if (dwDisposition > SCARD_EJECT_CARD_) return SCARD_E_INVALID_VALUE_;
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (!it->second->in_transaction) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_NOT_TRANSACTED_;
+    }
+    it->second->in_transaction = false;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardCancelTransaction(SCARDHANDLE_ hCard)
+{
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    it->second->in_transaction = false;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardState(SCARDHANDLE_ hCard, LPDWORD pdwState, LPDWORD pdwProtocol,
+                                 BYTE *pbAtr, LPDWORD pcbAtrLen)
+{
+    if (pdwState && !tt_mem_writable(pdwState, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (pdwProtocol && !tt_mem_writable(pdwProtocol, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (pcbAtrLen && !tt_mem_writable(pcbAtrLen, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    (void)pbAtr;
+
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    DWORD proto = it->second->active_protocol;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    if (pdwState) *pdwState = SCARD_ABSENT_;
+    if (pdwProtocol) *pdwProtocol = proto;
+    if (pcbAtrLen) *pcbAtrLen = 0;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardStatusA(SCARDHANDLE_ hCard, LPSTR szReaderName, LPDWORD pcchReaderLen,
+                                   LPDWORD pdwState, LPDWORD pdwProtocol, BYTE *pbAtr, LPDWORD pcbAtrLen)
+{
+    if (szReaderName && !pcchReaderLen) return SCARD_E_INVALID_PARAMETER_;
+    if (pbAtr && !pcbAtrLen) return SCARD_E_INVALID_PARAMETER_;
+    if (pdwState && !tt_mem_writable(pdwState, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (pdwProtocol && !tt_mem_writable(pdwProtocol, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (pcbAtrLen && !tt_mem_writable(pcbAtrLen, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    (void)pbAtr;
+
+    std::string reader;
+    SCARDCONTEXT_ ctx = 0;
+    DWORD proto = 0;
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    reader = it->second->reader;
+    ctx = it->second->ctx;
+    proto = it->second->active_protocol;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    if (pcchReaderLen) {
+        std::vector<std::string> items = { reader };
+        LONG r = write_multi_string_a(ctx, items, szReaderName, pcchReaderLen);
+        if (r != SCARD_S_SUCCESS_) return r;
+    }
+    if (pdwState) *pdwState = SCARD_ABSENT_;
+    if (pdwProtocol) *pdwProtocol = proto;
+    if (pcbAtrLen) *pcbAtrLen = 0;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardStatusW(SCARDHANDLE_ hCard, LPWSTR szReaderName, LPDWORD pcchReaderLen,
+                                   LPDWORD pdwState, LPDWORD pdwProtocol, BYTE *pbAtr, LPDWORD pcbAtrLen)
+{
+    if (szReaderName && !pcchReaderLen) return SCARD_E_INVALID_PARAMETER_;
+    if (pbAtr && !pcbAtrLen) return SCARD_E_INVALID_PARAMETER_;
+    if (pdwState && !tt_mem_writable(pdwState, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (pdwProtocol && !tt_mem_writable(pdwProtocol, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    if (pcbAtrLen && !tt_mem_writable(pcbAtrLen, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+    (void)pbAtr;
+
+    std::string reader;
+    SCARDCONTEXT_ ctx = 0;
+    DWORD proto = 0;
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    reader = it->second->reader;
+    ctx = it->second->ctx;
+    proto = it->second->active_protocol;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    if (pcchReaderLen) {
+        std::vector<std::string> items = { reader };
+        LONG r = write_multi_string_w(ctx, items, szReaderName, pcchReaderLen);
+        if (r != SCARD_S_SUCCESS_) return r;
+    }
+    if (pdwState) *pdwState = SCARD_ABSENT_;
+    if (pdwProtocol) *pdwProtocol = proto;
+    if (pcbAtrLen) *pcbAtrLen = 0;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardTransmit(SCARDHANDLE_ hCard, const SCARD_IO_REQUEST_ *pioSendPci,
+                                    LPCBYTE_ pbSendBuffer, DWORD cbSendLength,
+                                    SCARD_IO_REQUEST_ *pioRecvPci, BYTE *pbRecvBuffer,
+                                    LPDWORD pcbRecvLength)
+{
+    if (!pioSendPci || !tt_mem_readable(pioSendPci, sizeof(SCARD_IO_REQUEST_)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (cbSendLength > 0 && (!pbSendBuffer || !tt_mem_readable(pbSendBuffer, cbSendLength)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (!pcbRecvLength || !tt_mem_writable(pcbRecvLength, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (pioRecvPci && !tt_mem_writable(pioRecvPci, sizeof(SCARD_IO_REQUEST_)))
+        return SCARD_E_INVALID_PARAMETER_;
+    (void)pbRecvBuffer;
+
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    if (it->second->active_protocol == SCARD_PROTOCOL_UNDEFINED_) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_NO_SMARTCARD_;
+    }
+    it->second->transmit_count++;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_E_NO_SMARTCARD_;
+}
+
+static LONG WINAPI tt_SCardControl(SCARDHANDLE_ hCard, DWORD dwControlCode,
+                                   const void *lpInBuffer, DWORD nInBufferSize,
+                                   void *lpOutBuffer, DWORD nOutBufferSize,
+                                   LPDWORD lpBytesReturned)
+{
+    (void)dwControlCode;
+    if (nInBufferSize > 0 && (!lpInBuffer || !tt_mem_readable(lpInBuffer, nInBufferSize)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (nOutBufferSize > 0 && (!lpOutBuffer || !tt_mem_writable(lpOutBuffer, nOutBufferSize)))
+        return SCARD_E_INVALID_PARAMETER_;
+    if (!lpBytesReturned || !tt_mem_writable(lpBytesReturned, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    bool valid = g_cards.count(hCard) != 0;
+    pthread_mutex_unlock(&g_scard_lock);
+    if (!valid) return SCARD_E_INVALID_HANDLE_;
+    *lpBytesReturned = 0;
+    return SCARD_E_UNSUPPORTED_FEATURE_;
+}
+
+static LONG WINAPI tt_SCardGetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, BYTE *pbAttr, LPDWORD pcbAttrLen)
+{
+    if (!pcbAttrLen || !tt_mem_writable(pcbAttrLen, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
+
+    std::vector<BYTE> val;
+    SCARDCONTEXT_ ctx = 0;
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    ctx = it->second->ctx;
+    auto ait = it->second->attribs.find(dwAttrId);
+    if (ait == it->second->attribs.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_UNSUPPORTED_FEATURE_;
+    }
+    val = ait->second;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    DWORD needed = (DWORD)val.size();
+    if (!pbAttr) {
+        *pcbAttrLen = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcbAttrLen == SCARD_AUTOALLOCATE_) {
+        if (!tt_mem_writable(pbAttr, sizeof(void *))) return SCARD_E_INVALID_PARAMETER_;
+        pthread_mutex_lock(&g_scard_lock);
+        void *mem = scard_auto_alloc_locked(ctx, needed);
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!mem) return SCARD_E_NO_MEMORY_;
+        if (needed) memcpy(mem, val.data(), needed);
+        memcpy(pbAttr, &mem, sizeof(void *));
+        *pcbAttrLen = needed;
+        return SCARD_S_SUCCESS_;
+    }
+    if (*pcbAttrLen < needed) {
+        *pcbAttrLen = needed;
+        return SCARD_E_INSUFFICIENT_BUFFER_;
+    }
+    if (needed) {
+        if (!tt_mem_writable(pbAttr, needed)) return SCARD_E_INVALID_PARAMETER_;
+        memcpy(pbAttr, val.data(), needed);
+    }
+    *pcbAttrLen = needed;
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardSetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, LPCBYTE_ pbAttr, DWORD cbAttrLen)
+{
+    if (cbAttrLen > 65536) return SCARD_E_INVALID_PARAMETER_;
+    if (cbAttrLen > 0 && (!pbAttr || !tt_mem_readable(pbAttr, cbAttrLen)))
+        return SCARD_E_INVALID_PARAMETER_;
+
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    std::vector<BYTE> v;
+    if (cbAttrLen > 0) v.assign(pbAttr, pbAttr + cbAttrLen);
+    it->second->attribs[dwAttrId] = std::move(v);
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardGetTransmitCount(SCARDHANDLE_ hCard, LPDWORD pcTransmitCount)
+{
+    if (!pcTransmitCount || !tt_mem_writable(pcTransmitCount, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    auto it = g_cards.find(hCard);
+    if (it == g_cards.end()) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    *pcTransmitCount = it->second->transmit_count;
+    pthread_mutex_unlock(&g_scard_lock);
+    return SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardReadCacheA(SCARDCONTEXT_ hContext, GUID *CardIdentifier,
+                                      DWORD FreshnessCounter, LPSTR LookupName,
+                                      BYTE *Data, DWORD *DataLen)
+{
+    std::string name;
+    if (!read_ansi_str(LookupName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return read_cache_impl(hContext, CardIdentifier, FreshnessCounter, name, Data, DataLen);
+}
+
+static LONG WINAPI tt_SCardReadCacheW(SCARDCONTEXT_ hContext, GUID *CardIdentifier,
+                                      DWORD FreshnessCounter, LPWSTR LookupName,
+                                      BYTE *Data, DWORD *DataLen)
+{
+    std::string name;
+    if (!read_wide_to_utf8(LookupName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return read_cache_impl(hContext, CardIdentifier, FreshnessCounter, name, Data, DataLen);
+}
+
+static LONG WINAPI tt_SCardWriteCacheA(SCARDCONTEXT_ hContext, GUID *CardIdentifier,
+                                       DWORD FreshnessCounter, LPSTR LookupName,
+                                       BYTE *Data, DWORD DataLen)
+{
+    std::string name;
+    if (!read_ansi_str(LookupName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return write_cache_impl(hContext, CardIdentifier, FreshnessCounter, name, Data, DataLen);
+}
+
+static LONG WINAPI tt_SCardWriteCacheW(SCARDCONTEXT_ hContext, GUID *CardIdentifier,
+                                       DWORD FreshnessCounter, LPWSTR LookupName,
+                                       BYTE *Data, DWORD DataLen)
+{
+    std::string name;
+    if (!read_wide_to_utf8(LookupName, name)) return SCARD_E_INVALID_PARAMETER_;
+    return write_cache_impl(hContext, CardIdentifier, FreshnessCounter, name, Data, DataLen);
+}
+
+static DWORD WINAPI tt_ClassInstall32(DWORD InstallFunction, void *DeviceInfoSet, void *DeviceInfoData)
+{
+    (void)InstallFunction;
+    (void)DeviceInfoSet;
+    (void)DeviceInfoData;
+    return 0xE000020Eu; /* ERROR_DI_DO_DEFAULT */
+}
+
+TT_EXPORTS("winscard", winscard,
+    TT_X(ClassInstall32),
+    TT_X(SCardAccessNewReaderEvent),
+    TT_X(SCardAccessStartedEvent),
+    TT_X(SCardAddReaderToGroupA),
+    TT_X(SCardAddReaderToGroupW),
+    TT_X(SCardBeginTransaction),
+    TT_X(SCardCancel),
+    TT_X(SCardCancelTransaction),
+    TT_X(SCardConnectA),
+    TT_X(SCardConnectW),
+    TT_X(SCardControl),
+    TT_X(SCardDisconnect),
+    TT_X(SCardEndTransaction),
+    TT_X(SCardEstablishContext),
+    TT_X(SCardForgetCardTypeA),
+    TT_X(SCardForgetCardTypeW),
+    TT_X(SCardForgetReaderA),
+    TT_X(SCardForgetReaderGroupA),
+    TT_X(SCardForgetReaderGroupW),
+    TT_X(SCardForgetReaderW),
+    TT_X(SCardFreeMemory),
+    TT_X(SCardGetAttrib),
+    TT_X(SCardGetCardTypeProviderNameA),
+    TT_X(SCardGetCardTypeProviderNameW),
+    TT_X(SCardGetDeviceTypeIdA),
+    TT_X(SCardGetDeviceTypeIdW),
+    TT_X(SCardGetProviderIdA),
+    TT_X(SCardGetProviderIdW),
+    TT_X(SCardGetReaderDeviceInstanceIdA),
+    TT_X(SCardGetReaderDeviceInstanceIdW),
+    TT_X(SCardGetStatusChangeA),
+    TT_X(SCardGetStatusChangeW),
+    TT_X(SCardGetTransmitCount),
+    TT_X(SCardIntroduceCardTypeA),
+    TT_X(SCardIntroduceCardTypeW),
+    TT_X(SCardIntroduceReaderA),
+    TT_X(SCardIntroduceReaderGroupA),
+    TT_X(SCardIntroduceReaderGroupW),
+    TT_X(SCardIntroduceReaderW),
+    TT_X(SCardIsValidContext),
+    TT_X(SCardListCardsA),
+    TT_X(SCardListCardsW),
+    TT_X(SCardListInterfacesA),
+    TT_X(SCardListInterfacesW),
+    TT_X(SCardListReaderGroupsA),
+    TT_X(SCardListReaderGroupsW),
+    TT_X(SCardListReadersA),
+    TT_X(SCardListReadersW),
+    TT_X(SCardLocateCardsA),
+    TT_X(SCardLocateCardsByATRA),
+    TT_X(SCardLocateCardsByATRW),
+    TT_X(SCardLocateCardsW),
+    TT_X(SCardReadCacheA),
+    TT_X(SCardReadCacheW),
+    TT_X(SCardReconnect),
+    TT_X(SCardReleaseAllEvents),
+    TT_X(SCardReleaseContext),
+    TT_X(SCardReleaseNewReaderEvent),
+    TT_X(SCardReleaseStartedEvent),
+    TT_X(SCardRemoveReaderFromGroupA),
+    TT_X(SCardRemoveReaderFromGroupW),
+    TT_X(SCardSetAttrib),
+    TT_X(SCardSetCardTypeProviderNameA),
+    TT_X(SCardSetCardTypeProviderNameW),
+    TT_X(SCardState),
+    TT_X(SCardStatusA),
+    TT_X(SCardStatusW),
+    TT_X(SCardTransmit),
+    TT_X(SCardWriteCacheA),
+    TT_X(SCardWriteCacheW),
+    { "g_rgSCardRawPci", (void *)&g_rgSCardRawPci_data },
+    { "g_rgSCardT0Pci",  (void *)&g_rgSCardT0Pci_data },
+    { "g_rgSCardT1Pci",  (void *)&g_rgSCardT1Pci_data }
+)

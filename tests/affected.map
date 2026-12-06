@@ -216,3 +216,7 @@ src/hhctrl.cpp          ^(WinINet|export_parity|builtin)\b
 src/loadperf.cpp        ^(msi|perflib|export_parity|builtin)\b
 src/newdev.cpp          ^(msi|setupapi|export_parity|builtin)\b
 src/msi_ext.cpp         ^(msi|Authenticode|export_parity|builtin)\b
+src/msctf.cpp           ^(msctf_scard|ime|comrt|export_parity|builtin)\b
+src/winscard.cpp        ^(msctf_scard|export_parity|builtin)\b
+src/avicap32.cpp        ^(msctf_scard|export_parity|builtin)\b
+tests/msctf_scard.c     ^msctf_scard\b

@@ -1,0 +1,847 @@
+/*
+ * avicap32.dll: Video for Windows (VFW) capture window & V4L2 driver enumeration.
+ *
+ * Implements all 4 exports:
+ *   capCreateCaptureWindowA / capCreateCaptureWindowW
+ *   capGetDriverDescriptionA / capGetDriverDescriptionW
+ *
+ * Uses Linux V4L2 (/dev/video*) when capture devices exist, and provides a real
+ * Win32 capture window class supporting WM_CAP_* control messages.
+ */
+#include "titania.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr WORD MAX_VFW_DRIVERS = 10;
+constexpr int  MAX_V4L_SCAN    = 64;
+
+constexpr UINT WM_USER_          = 0x0400;
+constexpr UINT WM_NCDESTROY_     = 0x0082;
+constexpr DWORD WS_CHILD_        = 0x40000000u;
+constexpr DWORD BI_RGB_          = 0;
+
+constexpr UINT WM_CAP_START_                    = WM_USER_;
+constexpr UINT WM_CAP_UNICODE_START_            = WM_USER_ + 100;
+constexpr UINT WM_CAP_GET_CAPSTREAMPTR_         = WM_CAP_START_ + 1;
+constexpr UINT WM_CAP_SET_CALLBACK_ERRORA_      = WM_CAP_START_ + 2;
+constexpr UINT WM_CAP_SET_CALLBACK_STATUSA_     = WM_CAP_START_ + 3;
+constexpr UINT WM_CAP_SET_CALLBACK_ERRORW_      = WM_CAP_UNICODE_START_ + 2;
+constexpr UINT WM_CAP_SET_CALLBACK_STATUSW_     = WM_CAP_UNICODE_START_ + 3;
+constexpr UINT WM_CAP_SET_CALLBACK_YIELD_       = WM_CAP_START_ + 4;
+constexpr UINT WM_CAP_SET_CALLBACK_FRAME_       = WM_CAP_START_ + 5;
+constexpr UINT WM_CAP_SET_CALLBACK_VIDEOSTREAM_ = WM_CAP_START_ + 6;
+constexpr UINT WM_CAP_SET_CALLBACK_WAVESTREAM_  = WM_CAP_START_ + 7;
+constexpr UINT WM_CAP_GET_USER_DATA_            = WM_CAP_START_ + 8;
+constexpr UINT WM_CAP_SET_USER_DATA_            = WM_CAP_START_ + 9;
+constexpr UINT WM_CAP_DRIVER_CONNECT_           = WM_CAP_START_ + 10;
+constexpr UINT WM_CAP_DRIVER_DISCONNECT_        = WM_CAP_START_ + 11;
+constexpr UINT WM_CAP_DRIVER_GET_NAMEA_         = WM_CAP_START_ + 12;
+constexpr UINT WM_CAP_DRIVER_GET_VERSIONA_      = WM_CAP_START_ + 13;
+constexpr UINT WM_CAP_DRIVER_GET_NAMEW_         = WM_CAP_UNICODE_START_ + 12;
+constexpr UINT WM_CAP_DRIVER_GET_VERSIONW_      = WM_CAP_UNICODE_START_ + 13;
+constexpr UINT WM_CAP_DRIVER_GET_CAPS_          = WM_CAP_START_ + 14;
+constexpr UINT WM_CAP_FILE_SET_CAPTURE_FILEA_   = WM_CAP_START_ + 20;
+constexpr UINT WM_CAP_FILE_GET_CAPTURE_FILEA_   = WM_CAP_START_ + 21;
+constexpr UINT WM_CAP_FILE_SET_CAPTURE_FILEW_   = WM_CAP_UNICODE_START_ + 20;
+constexpr UINT WM_CAP_FILE_GET_CAPTURE_FILEW_   = WM_CAP_UNICODE_START_ + 21;
+constexpr UINT WM_CAP_GET_VIDEOFORMAT_          = WM_CAP_START_ + 44;
+constexpr UINT WM_CAP_SET_VIDEOFORMAT_          = WM_CAP_START_ + 45;
+constexpr UINT WM_CAP_SET_PREVIEW_              = WM_CAP_START_ + 50;
+constexpr UINT WM_CAP_SET_OVERLAY_              = WM_CAP_START_ + 51;
+constexpr UINT WM_CAP_SET_PREVIEWRATE_          = WM_CAP_START_ + 52;
+constexpr UINT WM_CAP_SET_SCALE_                = WM_CAP_START_ + 53;
+constexpr UINT WM_CAP_GET_STATUS_               = WM_CAP_START_ + 54;
+constexpr UINT WM_CAP_SET_SCROLL_               = WM_CAP_START_ + 55;
+constexpr UINT WM_CAP_GRAB_FRAME_               = WM_CAP_START_ + 60;
+constexpr UINT WM_CAP_GRAB_FRAME_NOSTOP_        = WM_CAP_START_ + 61;
+constexpr UINT WM_CAP_SET_SEQUENCE_SETUP_       = WM_CAP_START_ + 64;
+constexpr UINT WM_CAP_GET_SEQUENCE_SETUP_       = WM_CAP_START_ + 65;
+constexpr UINT WM_CAP_STOP_                     = WM_CAP_START_ + 68;
+constexpr UINT WM_CAP_ABORT_                    = WM_CAP_START_ + 69;
+constexpr UINT WM_CAP_SET_CALLBACK_CAPCONTROL_  = WM_CAP_START_ + 85;
+
+struct POINT_ {
+    LONG x;
+    LONG y;
+};
+
+struct BITMAPINFOHEADER_ {
+    DWORD biSize;
+    LONG  biWidth;
+    LONG  biHeight;
+    WORD  biPlanes;
+    WORD  biBitCount;
+    DWORD biCompression;
+    DWORD biSizeImage;
+    LONG  biXPelsPerMeter;
+    LONG  biYPelsPerMeter;
+    DWORD biClrUsed;
+    DWORD biClrImportant;
+};
+
+struct CAPDRIVERCAPS_ {
+    UINT   wDeviceIndex;
+    BOOL   fHasOverlay;
+    BOOL   fHasDlgVideoSource;
+    BOOL   fHasDlgVideoFormat;
+    BOOL   fHasDlgVideoDisplay;
+    BOOL   fCaptureInitialized;
+    BOOL   fDriverSuppliesPalettes;
+    HANDLE hVideoIn;
+    HANDLE hVideoOut;
+    HANDLE hVideoExtIn;
+    HANDLE hVideoExtOut;
+};
+
+struct CAPSTATUS_ {
+    UINT    uiImageWidth;
+    UINT    uiImageHeight;
+    BOOL    fLiveWindow;
+    BOOL    fOverlayWindow;
+    BOOL    fScale;
+    POINT_  ptScroll;
+    BOOL    fUsingDefaultPalette;
+    BOOL    fAudioHardware;
+    BOOL    fCapFileExists;
+    DWORD   dwCurrentVideoFrame;
+    DWORD   dwCurrentVideoFramesDropped;
+    DWORD   dwCurrentWaveSamples;
+    DWORD   dwCurrentTimeElapsedMS;
+    HANDLE  hPalCurrent;
+    BOOL    fCapturingNow;
+    DWORD   dwReturn;
+    UINT    wNumVideoAllocated;
+    UINT    wNumAudioAllocated;
+};
+
+struct CAPTUREPARMS_ {
+    DWORD dwRequestMicroSecPerFrame;
+    BOOL  fMakeUserHitOKToCapture;
+    UINT  wPercentDropForError;
+    BOOL  fYield;
+    DWORD dwIndexSize;
+    UINT  wChunkGranularity;
+    BOOL  fUsingDOSMemory;
+    UINT  wNumVideoRequested;
+    BOOL  fCaptureAudio;
+    UINT  wNumAudioRequested;
+    UINT  vKeyAbort;
+    BOOL  fAbortLeftMouse;
+    BOOL  fAbortRightMouse;
+    BOOL  fLimitEnabled;
+    UINT  wTimeLimit;
+    BOOL  fMCIControl;
+    BOOL  fStepMCIDevice;
+    DWORD dwMCIStartTime;
+    DWORD dwMCIStopTime;
+    BOOL  fStepCaptureAt2x;
+    UINT  wStepCaptureAverageFrames;
+    DWORD dwAudioBufferSize;
+    BOOL  fDisableWriteCache;
+    UINT  AVStreamMaster;
+};
+
+struct VIDEOHDR_ {
+    BYTE     *lpData;
+    DWORD     dwBufferLength;
+    DWORD     dwBytesUsed;
+    DWORD     dwTimeCaptured;
+    DWORD_PTR dwUser;
+    DWORD     dwFlags;
+    DWORD_PTR dwReserved[4];
+};
+
+typedef LRESULT (WINAPI *CAPVIDEOCALLBACK_)(HWND, VIDEOHDR_ *);
+
+struct WNDCLASSW_ {
+    UINT      style;
+    LRESULT (WINAPI *lpfnWndProc)(HWND, UINT, WPARAM, LPARAM);
+    int       cbClsExtra;
+    int       cbWndExtra;
+    HINSTANCE hInstance;
+    HANDLE    hIcon;
+    HANDLE    hCursor;
+    HANDLE    hbrBackground;
+    LPCWSTR   lpszMenuName;
+    LPCWSTR   lpszClassName;
+};
+
+template <class F>
+static F u32(const char *name)
+{
+    return (F)tt_builtin_lookup("user32", name);
+}
+
+static int xioctl(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do {
+        r = ioctl(fd, req, arg);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+struct V4lDriverInfo {
+    std::string dev_path;
+    std::string name;
+    std::string version;
+};
+
+static bool query_v4l_driver(WORD index, V4lDriverInfo &out)
+{
+    if (index >= MAX_VFW_DRIVERS) return false;
+
+    WORD found = 0;
+    for (int i = 0; i < MAX_V4L_SCAN; i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/video%d", i);
+        struct stat st {};
+        if (stat(path, &st) < 0 || !S_ISCHR(st.st_mode)) continue;
+
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        struct v4l2_capability caps {};
+        bool is_cap = false;
+        if (xioctl(fd, VIDIOC_QUERYCAP, &caps) == 0) {
+#ifdef V4L2_CAP_DEVICE_CAPS
+            if (caps.capabilities & V4L2_CAP_DEVICE_CAPS)
+                is_cap = (caps.device_caps & V4L2_CAP_VIDEO_CAPTURE) != 0;
+            else
+#endif
+                is_cap = (caps.capabilities & V4L2_CAP_VIDEO_CAPTURE) != 0;
+        }
+        close(fd);
+        if (!is_cap) continue;
+
+        if (found == index) {
+            out.dev_path = path;
+            char card_buf[sizeof(caps.card) + 1];
+            memcpy(card_buf, caps.card, sizeof(caps.card));
+            card_buf[sizeof(caps.card)] = '\0';
+            char drv_buf[sizeof(caps.driver) + 1];
+            memcpy(drv_buf, caps.driver, sizeof(caps.driver));
+            drv_buf[sizeof(caps.driver)] = '\0';
+            char ver_buf[128];
+            snprintf(ver_buf, sizeof ver_buf, "%s v%u.%u.%u", drv_buf,
+                     (caps.version >> 16) & 0xffu,
+                     (caps.version >> 8) & 0xffu,
+                     caps.version & 0xffu);
+            out.name = card_buf[0] ? card_buf : path;
+            out.version = ver_buf;
+            return true;
+        }
+        found++;
+    }
+    return false;
+}
+
+static void copy_utf8_to_ansi(const std::string &src, LPSTR dst, INT cb)
+{
+    if (!dst || cb <= 0) return;
+    size_t cap = std::min((size_t)cb, (size_t)65536);
+    size_t n = std::min(src.size(), cap - 1);
+    if (!tt_mem_writable(dst, n + 1)) return;
+    if (n) memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+static void copy_utf8_to_wide(const std::string &src, LPWSTR dst, INT cch)
+{
+    if (!dst || cch <= 0) return;
+    size_t cap = std::min((size_t)cch, (size_t)65536);
+    int needed = tt_utf8_to_utf16(src.c_str(), (int)src.size(), nullptr, 0);
+    if (needed < 0) {
+        if (tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
+        return;
+    }
+    std::vector<WCHAR> tmp((size_t)needed + 1, 0);
+    if (needed > 0)
+        tt_utf8_to_utf16(src.c_str(), (int)src.size(), tmp.data(), needed);
+    size_t copy_n = std::min((size_t)needed, cap - 1);
+    if (!tt_mem_writable(dst, (copy_n + 1) * sizeof(WCHAR))) return;
+    if (copy_n) memcpy(dst, tmp.data(), copy_n * sizeof(WCHAR));
+    dst[copy_n] = 0;
+}
+
+struct CapWindowState {
+    LONG_PTR user_data = 0;
+    bool     connected = false;
+    UINT     driver_index = 0;
+    int      v4l_fd = -1;
+    std::string driver_name;
+    std::string driver_ver;
+
+    bool     preview = false;
+    bool     overlay = false;
+    bool     scale = false;
+    bool     capturing = false;
+    DWORD    preview_rate_ms = 66;
+    POINT_   scroll = { 0, 0 };
+    DWORD    frames_captured = 0;
+
+    std::vector<uint8_t> video_fmt;
+    CAPTUREPARMS_        parms {};
+    std::u16string       cap_file = u"CAPTURE.AVI";
+
+    void *cb_error_a = nullptr;
+    void *cb_error_w = nullptr;
+    void *cb_status_a = nullptr;
+    void *cb_status_w = nullptr;
+    void *cb_yield = nullptr;
+    void *cb_frame = nullptr;
+    void *cb_videostream = nullptr;
+    void *cb_wavestream = nullptr;
+    void *cb_capcontrol = nullptr;
+
+    CapWindowState()
+    {
+        BITMAPINFOHEADER_ bih {};
+        bih.biSize = sizeof(BITMAPINFOHEADER_);
+        bih.biWidth = 320;
+        bih.biHeight = 240;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biCompression = BI_RGB_;
+        bih.biSizeImage = 320u * 240u * 3u;
+        video_fmt.resize(sizeof(BITMAPINFOHEADER_));
+        memcpy(video_fmt.data(), &bih, sizeof(BITMAPINFOHEADER_));
+
+        parms.dwRequestMicroSecPerFrame = 66667;
+        parms.wPercentDropForError = 10;
+        parms.dwIndexSize = 34952;
+        parms.wNumVideoRequested = 32;
+        parms.fCaptureAudio = TRUE;
+        parms.wNumAudioRequested = 4;
+        parms.vKeyAbort = 0x1B; /* VK_ESCAPE */
+        parms.fAbortLeftMouse = TRUE;
+        parms.fAbortRightMouse = TRUE;
+    }
+
+    ~CapWindowState()
+    {
+        if (v4l_fd >= 0) {
+            close(v4l_fd);
+            v4l_fd = -1;
+        }
+    }
+};
+
+static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, CapWindowState *> g_cap_windows;
+static bool g_class_registered = false;
+static const WCHAR kCapClassName[] = { 'T', 'i', 't', 'a', 'n', 'i', 'a', 'A', 'v', 'i', 'C', 'a', 'p', 0 };
+
+static CapWindowState *get_or_create_state_locked(HWND hwnd)
+{
+    auto it = g_cap_windows.find(hwnd);
+    if (it != g_cap_windows.end()) return it->second;
+    CapWindowState *st = new (std::nothrow) CapWindowState();
+    if (!st) return nullptr;
+    g_cap_windows[hwnd] = st;
+    return st;
+}
+
+static void disconnect_driver_locked(CapWindowState *st)
+{
+    if (st->v4l_fd >= 0) {
+        close(st->v4l_fd);
+        st->v4l_fd = -1;
+    }
+    st->connected = false;
+    st->preview = false;
+    st->overlay = false;
+    st->capturing = false;
+    st->driver_name.clear();
+    st->driver_ver.clear();
+}
+
+static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCDESTROY_) {
+        CapWindowState *st = nullptr;
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end()) {
+            st = it->second;
+            g_cap_windows.erase(it);
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        delete st;
+        auto defw = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("DefWindowProcW");
+        return defw ? defw(hwnd, msg, wp, lp) : 0;
+    }
+
+    if (msg < WM_CAP_START_ || msg > WM_CAP_UNICODE_START_ + 100) {
+        auto defw = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("DefWindowProcW");
+        return defw ? defw(hwnd, msg, wp, lp) : 0;
+    }
+
+    switch (msg) {
+    case WM_CAP_SET_USER_DATA_: {
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->user_data = (LONG_PTR)lp;
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_GET_USER_DATA_: {
+        LONG_PTR ud = 0;
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end()) ud = it->second->user_data;
+        pthread_mutex_unlock(&g_cap_lock);
+        return (LRESULT)ud;
+    }
+    case WM_CAP_DRIVER_CONNECT_: {
+        WORD idx = (WORD)wp;
+        V4lDriverInfo info;
+        if (!query_v4l_driver(idx, info)) return FALSE;
+        int fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return FALSE;
+
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (!st) {
+            pthread_mutex_unlock(&g_cap_lock);
+            close(fd);
+            return FALSE;
+        }
+        disconnect_driver_locked(st);
+        st->v4l_fd = fd;
+        st->driver_index = idx;
+        st->driver_name = info.name;
+        st->driver_ver = info.version;
+        st->connected = true;
+        pthread_mutex_unlock(&g_cap_lock);
+        return TRUE;
+    }
+    case WM_CAP_DRIVER_DISCONNECT_: {
+        bool was_connected = false;
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end() && it->second->connected) {
+            was_connected = true;
+            disconnect_driver_locked(it->second);
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        return was_connected ? TRUE : FALSE;
+    }
+    case WM_CAP_DRIVER_GET_NAMEA_:
+    case WM_CAP_DRIVER_GET_NAMEW_:
+    case WM_CAP_DRIVER_GET_VERSIONA_:
+    case WM_CAP_DRIVER_GET_VERSIONW_: {
+        if (!lp || (INT)wp <= 0) return FALSE;
+        std::string val;
+        bool connected = false;
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end() && it->second->connected) {
+            connected = true;
+            val = (msg == WM_CAP_DRIVER_GET_NAMEA_ || msg == WM_CAP_DRIVER_GET_NAMEW_)
+                ? it->second->driver_name
+                : it->second->driver_ver;
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        if (!connected) return FALSE;
+        if (msg == WM_CAP_DRIVER_GET_NAMEA_ || msg == WM_CAP_DRIVER_GET_VERSIONA_)
+            copy_utf8_to_ansi(val, (LPSTR)lp, (INT)wp);
+        else
+            copy_utf8_to_wide(val, (LPWSTR)lp, (INT)wp);
+        return TRUE;
+    }
+    case WM_CAP_DRIVER_GET_CAPS_: {
+        if (wp < sizeof(CAPDRIVERCAPS_) || !lp || !tt_mem_writable((void *)lp, sizeof(CAPDRIVERCAPS_)))
+            return FALSE;
+        CAPDRIVERCAPS_ caps {};
+        bool connected = false;
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end() && it->second->connected) {
+            connected = true;
+            caps.wDeviceIndex = it->second->driver_index;
+            caps.fCaptureInitialized = TRUE;
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        memcpy((void *)lp, &caps, sizeof caps);
+        return connected ? TRUE : FALSE;
+    }
+    case WM_CAP_GET_STATUS_: {
+        if (wp < sizeof(CAPSTATUS_) || !lp || !tt_mem_writable((void *)lp, sizeof(CAPSTATUS_)))
+            return FALSE;
+        CAPSTATUS_ status {};
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) {
+            if (st->connected && st->video_fmt.size() >= sizeof(BITMAPINFOHEADER_)) {
+                BITMAPINFOHEADER_ bih {};
+                memcpy(&bih, st->video_fmt.data(), sizeof bih);
+                status.uiImageWidth = bih.biWidth > 0 ? (UINT)bih.biWidth : 0;
+                status.uiImageHeight = bih.biHeight >= 0 ? (UINT)bih.biHeight : (UINT)(-bih.biHeight);
+            }
+            status.fLiveWindow = st->preview ? TRUE : FALSE;
+            status.fOverlayWindow = st->overlay ? TRUE : FALSE;
+            status.fScale = st->scale ? TRUE : FALSE;
+            status.ptScroll = st->scroll;
+            status.fUsingDefaultPalette = TRUE;
+            status.dwCurrentVideoFrame = st->frames_captured;
+            status.fCapturingNow = st->capturing ? TRUE : FALSE;
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        memcpy((void *)lp, &status, sizeof status);
+        return TRUE;
+    }
+    case WM_CAP_GET_VIDEOFORMAT_: {
+        std::vector<uint8_t> fmt;
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) fmt = st->video_fmt;
+        pthread_mutex_unlock(&g_cap_lock);
+        if (!lp) return (LRESULT)fmt.size();
+        if (wp < fmt.size() || !tt_mem_writable((void *)lp, fmt.size())) return 0;
+        if (!fmt.empty()) memcpy((void *)lp, fmt.data(), fmt.size());
+        return (LRESULT)fmt.size();
+    }
+    case WM_CAP_SET_VIDEOFORMAT_: {
+        if (wp < sizeof(BITMAPINFOHEADER_) || wp > 65536 || !lp || !tt_mem_readable((const void *)lp, (size_t)wp))
+            return FALSE;
+        BITMAPINFOHEADER_ bih {};
+        memcpy(&bih, (const void *)lp, sizeof bih);
+        if (bih.biSize < sizeof(BITMAPINFOHEADER_) || bih.biSize > (DWORD)wp ||
+            bih.biWidth <= 0 || bih.biHeight == 0)
+            return FALSE;
+        std::vector<uint8_t> fmt((size_t)wp);
+        memcpy(fmt.data(), (const void *)lp, (size_t)wp);
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->video_fmt = std::move(fmt);
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_SET_PREVIEW_: {
+        bool ok = false;
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) {
+            if (!wp) {
+                st->preview = false;
+                ok = true;
+            } else if (st->connected) {
+                st->preview = true;
+                ok = true;
+            }
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        return ok ? TRUE : FALSE;
+    }
+    case WM_CAP_SET_OVERLAY_: {
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->overlay = false;
+        pthread_mutex_unlock(&g_cap_lock);
+        return wp ? FALSE : TRUE;
+    }
+    case WM_CAP_SET_PREVIEWRATE_: {
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->preview_rate_ms = (DWORD)wp;
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_SET_SCALE_: {
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->scale = (wp != 0);
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_SET_SCROLL_: {
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(POINT_))) return FALSE;
+        POINT_ pt {};
+        memcpy(&pt, (const void *)lp, sizeof pt);
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->scroll = pt;
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_SET_SEQUENCE_SETUP_: {
+        if (wp < sizeof(CAPTUREPARMS_) || !lp || !tt_mem_readable((const void *)lp, sizeof(CAPTUREPARMS_)))
+            return FALSE;
+        CAPTUREPARMS_ p {};
+        memcpy(&p, (const void *)lp, sizeof p);
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->parms = p;
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_GET_SEQUENCE_SETUP_: {
+        if (wp < sizeof(CAPTUREPARMS_) || !lp || !tt_mem_writable((void *)lp, sizeof(CAPTUREPARMS_)))
+            return FALSE;
+        CAPTUREPARMS_ p {};
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) p = st->parms;
+        pthread_mutex_unlock(&g_cap_lock);
+        memcpy((void *)lp, &p, sizeof p);
+        return TRUE;
+    }
+    case WM_CAP_FILE_SET_CAPTURE_FILEA_: {
+        if (!lp) return FALSE;
+        size_t len = 0;
+        if (!tt_safe_strnlen((const void *)lp, 1, 4096, &len)) return FALSE;
+        int wlen = tt_utf8_to_utf16((const char *)lp, (int)len, nullptr, 0);
+        if (wlen < 0) return FALSE;
+        std::u16string ws((size_t)wlen, 0);
+        if (wlen > 0) tt_utf8_to_utf16((const char *)lp, (int)len, (WCHAR *)ws.data(), wlen);
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->cap_file = std::move(ws);
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_FILE_SET_CAPTURE_FILEW_: {
+        if (!lp) return FALSE;
+        size_t len = 0;
+        if (!tt_safe_wcsnlen((const WCHAR *)lp, 4096, &len)) return FALSE;
+        std::u16string ws((const char16_t *)lp, len);
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) st->cap_file = std::move(ws);
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_FILE_GET_CAPTURE_FILEA_: {
+        if (!lp || (INT)wp <= 0) return FALSE;
+        std::u16string ws;
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) ws = st->cap_file;
+        pthread_mutex_unlock(&g_cap_lock);
+        int ulen = tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), nullptr, 0);
+        std::string s;
+        if (ulen > 0) {
+            s.resize((size_t)ulen);
+            tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), s.data(), ulen);
+        }
+        copy_utf8_to_ansi(s, (LPSTR)lp, (INT)wp);
+        return TRUE;
+    }
+    case WM_CAP_FILE_GET_CAPTURE_FILEW_: {
+        if (!lp || (INT)wp <= 0) return FALSE;
+        size_t max_chars = std::min((size_t)wp, (size_t)65536);
+        std::u16string ws;
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) ws = st->cap_file;
+        pthread_mutex_unlock(&g_cap_lock);
+        size_t n = std::min(ws.size(), max_chars - 1);
+        if (!tt_mem_writable((void *)lp, (n + 1) * sizeof(WCHAR))) return FALSE;
+        WCHAR *dst = (WCHAR *)lp;
+        if (n) memcpy(dst, ws.data(), n * sizeof(WCHAR));
+        dst[n] = 0;
+        return TRUE;
+    }
+    case WM_CAP_SET_CALLBACK_ERRORA_:
+    case WM_CAP_SET_CALLBACK_ERRORW_:
+    case WM_CAP_SET_CALLBACK_STATUSA_:
+    case WM_CAP_SET_CALLBACK_STATUSW_:
+    case WM_CAP_SET_CALLBACK_YIELD_:
+    case WM_CAP_SET_CALLBACK_FRAME_:
+    case WM_CAP_SET_CALLBACK_VIDEOSTREAM_:
+    case WM_CAP_SET_CALLBACK_WAVESTREAM_:
+    case WM_CAP_SET_CALLBACK_CAPCONTROL_: {
+        pthread_mutex_lock(&g_cap_lock);
+        CapWindowState *st = get_or_create_state_locked(hwnd);
+        if (st) {
+            void *cb = (void *)lp;
+            switch (msg) {
+            case WM_CAP_SET_CALLBACK_ERRORA_:      st->cb_error_a = cb; break;
+            case WM_CAP_SET_CALLBACK_ERRORW_:      st->cb_error_w = cb; break;
+            case WM_CAP_SET_CALLBACK_STATUSA_:     st->cb_status_a = cb; break;
+            case WM_CAP_SET_CALLBACK_STATUSW_:     st->cb_status_w = cb; break;
+            case WM_CAP_SET_CALLBACK_YIELD_:       st->cb_yield = cb; break;
+            case WM_CAP_SET_CALLBACK_FRAME_:       st->cb_frame = cb; break;
+            case WM_CAP_SET_CALLBACK_VIDEOSTREAM_: st->cb_videostream = cb; break;
+            case WM_CAP_SET_CALLBACK_WAVESTREAM_:  st->cb_wavestream = cb; break;
+            case WM_CAP_SET_CALLBACK_CAPCONTROL_:  st->cb_capcontrol = cb; break;
+            default: break;
+            }
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        return st ? TRUE : FALSE;
+    }
+    case WM_CAP_GRAB_FRAME_:
+    case WM_CAP_GRAB_FRAME_NOSTOP_: {
+        CAPVIDEOCALLBACK_ frame_cb = nullptr;
+        bool connected = false;
+        DWORD img_size = 0;
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end() && it->second->connected) {
+            connected = true;
+            if (msg == WM_CAP_GRAB_FRAME_) it->second->preview = false;
+            it->second->frames_captured++;
+            frame_cb = (CAPVIDEOCALLBACK_)it->second->cb_frame;
+            if (it->second->video_fmt.size() >= sizeof(BITMAPINFOHEADER_)) {
+                BITMAPINFOHEADER_ bih {};
+                memcpy(&bih, it->second->video_fmt.data(), sizeof bih);
+                img_size = bih.biSizeImage;
+            }
+        }
+        pthread_mutex_unlock(&g_cap_lock);
+        if (!connected) return FALSE;
+        if (frame_cb) {
+            DWORD buf_sz = std::min(img_size ? img_size : 320u * 240u * 3u, 16u * 1024u * 1024u);
+            std::vector<BYTE> frame(buf_sz, 0);
+            VIDEOHDR_ hdr {};
+            hdr.lpData = frame.data();
+            hdr.dwBufferLength = buf_sz;
+            hdr.dwBytesUsed = buf_sz;
+            hdr.dwFlags = 1; /* VHDR_DONE */
+            frame_cb(hwnd, &hdr);
+        }
+        return TRUE;
+    }
+    case WM_CAP_STOP_:
+    case WM_CAP_ABORT_: {
+        pthread_mutex_lock(&g_cap_lock);
+        auto it = g_cap_windows.find(hwnd);
+        if (it != g_cap_windows.end()) it->second->capturing = false;
+        pthread_mutex_unlock(&g_cap_lock);
+        return TRUE;
+    }
+    case WM_CAP_GET_CAPSTREAMPTR_:
+        return 0;
+    default:
+        return FALSE;
+    }
+}
+
+static bool ensure_cap_class(void)
+{
+    pthread_mutex_lock(&g_cap_lock);
+    bool done = g_class_registered;
+    pthread_mutex_unlock(&g_cap_lock);
+    if (done) return true;
+
+    auto reg = u32<WORD (WINAPI *)(const WNDCLASSW_ *)>("RegisterClassW");
+    auto load_cur = u32<HANDLE (WINAPI *)(HINSTANCE, LPCWSTR)>("LoadCursorW");
+    if (!reg) return false;
+
+    WNDCLASSW_ wc {};
+    wc.lpfnWndProc = avicap_wndproc;
+    wc.hCursor = load_cur ? load_cur(nullptr, (LPCWSTR)(uintptr_t)32512 /* IDC_ARROW */) : nullptr;
+    wc.hbrBackground = (HANDLE)(uintptr_t)16; /* COLOR_BTNFACE + 1 */
+    wc.lpszClassName = kCapClassName;
+
+    WORD atom = reg(&wc);
+    if (!atom && tt_get_last_error() != ERROR_CLASS_ALREADY_EXISTS)
+        return false;
+
+    pthread_mutex_lock(&g_cap_lock);
+    g_class_registered = true;
+    pthread_mutex_unlock(&g_cap_lock);
+    return true;
+}
+
+} // anonymous namespace
+
+static HWND WINAPI tt_capCreateCaptureWindowW(LPCWSTR lpszWindowName, DWORD dwStyle,
+                                              INT x, INT y, INT nWidth, INT nHeight,
+                                              HWND hwndParent, INT nID)
+{
+    std::u16string title;
+    const WCHAR *title_ptr = nullptr;
+    if (lpszWindowName) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(lpszWindowName, 4096, &len)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        title.assign((const char16_t *)lpszWindowName, len);
+        title_ptr = (const WCHAR *)title.c_str();
+    }
+
+    if (!ensure_cap_class()) return nullptr;
+
+    auto create_w = u32<HWND (WINAPI *)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int,
+                                        HWND, HMENU, HINSTANCE, void *)>("CreateWindowExW");
+    if (!create_w) return nullptr;
+
+    HMENU menu = (dwStyle & WS_CHILD_) ? (HMENU)(INT_PTR)nID : nullptr;
+    HWND hwnd = create_w(0, kCapClassName, title_ptr, dwStyle, x, y, nWidth, nHeight,
+                         hwndParent, menu, nullptr, nullptr);
+    if (hwnd) {
+        pthread_mutex_lock(&g_cap_lock);
+        get_or_create_state_locked(hwnd);
+        pthread_mutex_unlock(&g_cap_lock);
+    }
+    return hwnd;
+}
+
+static HWND WINAPI tt_capCreateCaptureWindowA(LPCSTR lpszWindowName, DWORD dwStyle,
+                                              INT x, INT y, INT nWidth, INT nHeight,
+                                              HWND hwndParent, INT nID)
+{
+    std::u16string title;
+    const WCHAR *title_ptr = nullptr;
+    if (lpszWindowName) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(lpszWindowName, 1, 4096, &len)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        int wlen = tt_utf8_to_utf16(lpszWindowName, (int)len, nullptr, 0);
+        if (wlen < 0) return nullptr;
+        title.resize((size_t)wlen);
+        if (wlen > 0) tt_utf8_to_utf16(lpszWindowName, (int)len, (WCHAR *)title.data(), wlen);
+        title_ptr = (const WCHAR *)title.c_str();
+    }
+    return tt_capCreateCaptureWindowW(title_ptr, dwStyle, x, y, nWidth, nHeight, hwndParent, nID);
+}
+
+static BOOL WINAPI tt_capGetDriverDescriptionW(WORD wDriverIndex, LPWSTR lpszName, INT cbName,
+                                               LPWSTR lpszVer, INT cbVer)
+{
+    V4lDriverInfo info;
+    if (!query_v4l_driver(wDriverIndex, info)) return FALSE;
+    copy_utf8_to_wide(info.name, lpszName, cbName);
+    copy_utf8_to_wide(info.version, lpszVer, cbVer);
+    return TRUE;
+}
+
+static BOOL WINAPI tt_capGetDriverDescriptionA(WORD wDriverIndex, LPSTR lpszName, INT cbName,
+                                               LPSTR lpszVer, INT cbVer)
+{
+    V4lDriverInfo info;
+    if (!query_v4l_driver(wDriverIndex, info)) return FALSE;
+    copy_utf8_to_ansi(info.name, lpszName, cbName);
+    copy_utf8_to_ansi(info.version, lpszVer, cbVer);
+    return TRUE;
+}
+
+TT_EXPORTS("avicap32", avicap32,
+    TT_X(capCreateCaptureWindowA),
+    TT_X(capCreateCaptureWindowW),
+    TT_X(capGetDriverDescriptionA),
+    TT_X(capGetDriverDescriptionW)
+)
