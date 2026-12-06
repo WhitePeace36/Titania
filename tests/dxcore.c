@@ -1554,15 +1554,37 @@ static void test_d3dkmt_objects(void)
         CHECK(pOpenKm2(&ok2) == ST_SUCCESS && ok2.hKeyedMutex != 0);
         CHECK(memcmp(open_buf, init_data, sizeof init_data) == 0);
 
-        /* Relative timeout ~20ms on wrong key */
+        /* Relative timeout ~20ms on wrong key: must NOT clobber caller buffer or size (H1) */
+        char sentinel_buf[16];
+        memset(sentinel_buf, 0x5A, sizeof sentinel_buf);
         LARGE_INTEGER rel20; rel20.QuadPart = -200000LL;
-        KMT_ACQKM2 aq2 = { ck2.hKeyedMutex, 42, &rel20, 0, open_buf, sizeof open_buf };
+        KMT_ACQKM2 aq2 = { ck2.hKeyedMutex, 42, &rel20, 0, sentinel_buf, sizeof sentinel_buf };
         CHECK(pAcqKm2(&aq2) == ST_TIMEOUT);
+        CHECK(aq2.PrivateRuntimeDataSize == sizeof sentinel_buf && (unsigned char)sentinel_buf[0] == 0x5A && (unsigned char)sentinel_buf[15] == 0x5A);
 
-        /* Acquire key 0, check private data, release key 1 with new private data + fence */
+        /* H1: pPrivateRuntimeData == NULL with non-zero size -> STATUS_INVALID_PARAMETER */
+        {
+            KMT_ACQKM2 bad_aq = { ck2.hKeyedMutex, 0, &rel20, 0, NULL, 16 };
+            CHECK(pAcqKm2(&bad_aq) == ST_INVALID_PARAMETER);
+            /* H1: invalid handle validated BEFORE probing bad timeout pointer */
+            bad_aq.hKeyedMutex = 0x4000FFFFu;
+            bad_aq.pTimeout = (const LARGE_INTEGER *)(ULONG_PTR)0x1000;
+            bad_aq.PrivateRuntimeDataSize = 0;
+            CHECK(pAcqKm2(&bad_aq) == ST_INVALID_PARAMETER);
+            /* H1: too-small non-NULL buffer returns ST_BUFFER_TOO_SMALL without acquiring mutex */
+            char tiny[4] = { 0 };
+            KMT_ACQKM2 small_aq = { ck2.hKeyedMutex, 0, NULL, 0, tiny, sizeof tiny };
+            CHECK(pAcqKm2(&small_aq) == ST_BUFFER_TOO_SMALL && small_aq.PrivateRuntimeDataSize == sizeof init_data);
+            /* M3: OpenKeyedMutex2 with non-NULL buffer and size == 0 returns ST_BUFFER_TOO_SMALL */
+            KMT_OPENKM2 ok_zero = { ck2.hSharedHandle, 0, tiny, 0 };
+            CHECK(pOpenKm2(&ok_zero) == ST_BUFFER_TOO_SMALL && ok_zero.hKeyedMutex == 0);
+        }
+
+        /* Acquire key 0 (proves previous ST_BUFFER_TOO_SMALL did NOT acquire), check private data, release key 1 */
         memset(open_buf, 0, sizeof open_buf);
         aq2.Key = 0;
         aq2.pTimeout = NULL;
+        aq2.pPrivateRuntimeData = open_buf;
         aq2.PrivateRuntimeDataSize = sizeof open_buf;
         CHECK(pAcqKm2(&aq2) == ST_SUCCESS && aq2.PrivateRuntimeDataSize == sizeof init_data);
         CHECK(memcmp(open_buf, init_data, sizeof init_data) == 0);
@@ -1598,11 +1620,37 @@ static void test_d3dkmt_objects(void)
         rl2.PrivateRuntimeDataSize = 0;
         CHECK(pRelKm2(&rl2) == ST_SUCCESS);
 
-        WaitForSingleObject(th, 2000);
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
         CloseHandle(th);
         CloseHandle(ta.ready_ev);
         CHECK(ta.status == ST_SUCCESS && ta.got_fence == 99 && ta.got_size == sizeof next_data);
         CHECK(memcmp(ta.got_data, next_data, sizeof next_data) == 0);
+
+        /* H2: Destroying a keyed-mutex handle while a thread is blocked in Acquire wakes waiter without deadlock */
+        {
+            KMT_OPENKM2 ok3 = { ck2.hSharedHandle, 0, NULL, 0 };
+            CHECK(pOpenKm2(&ok3) == ST_SUCCESS && ok3.hKeyedMutex != 0);
+            KmThreadArg h2_arg = { 0 };
+            h2_arg.pAcq2 = pAcqKm2;
+            h2_arg.hKm = ok3.hKeyedMutex;
+            h2_arg.acq_key = 999; /* will block */
+            h2_arg.ready_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            HANDLE h2_th = CreateThread(NULL, 0, km_acquire_thread, &h2_arg, 0, NULL);
+            CHECK(h2_th != NULL);
+            CHECK(WaitForSingleObject(h2_arg.ready_ev, 5000) == WAIT_OBJECT_0);
+            Sleep(20);
+            KMT_DESTROYKM dk3 = { ok3.hKeyedMutex };
+            CHECK(pDestroyKm(&dk3) == ST_SUCCESS);
+            CHECK(WaitForSingleObject(h2_th, 10000) == WAIT_OBJECT_0);
+            CloseHandle(h2_th);
+            CloseHandle(h2_arg.ready_ev);
+            CHECK(h2_arg.status == ST_INVALID_HANDLE);
+            /* Sibling handles remain completely usable (not abandoned or deadlocked) */
+            KMT_ACQKM2 chk = { ok2.hKeyedMutex, 3, NULL, 0, NULL, 0 };
+            CHECK(pAcqKm2(&chk) == ST_SUCCESS);
+            KMT_RELKM2 chk_r = { ok2.hKeyedMutex, 3, 777, NULL, 0 };
+            CHECK(pRelKm2(&chk_r) == ST_SUCCESS);
+        }
 
         /* Abandonment: acquire key 3 on ck2, then destroy ck2 without releasing -> ok2 sees ST_ABANDONED_WAIT_0 */
         aq2.Key = 3;
@@ -1706,6 +1754,21 @@ static void test_d3dkmt_objects(void)
         oreq2.TotalPrivateDriverDataBufferSize = sizeof got_tot;
         CHECK(pOpenRes2(&oreq2) == ST_SUCCESS && oreq2.hResource != 0 && oa2[0].hAllocation != 0 && oa2[1].hAllocation != 0);
 
+        /* M4: OpenResource with NULL pTotalPrivateDriverDataBuffer emits 0 PrivateDriverDataSize alongside NULL ptr */
+        {
+            KMT_OPENALLOC1 oa_null[2] = { { 0 }, { 0 } };
+            KMT_OPENRES oreq_null = { 0 };
+            oreq_null.hDevice = cd2.hDevice;
+            oreq_null.hGlobalShare = ca.hGlobalShare;
+            oreq_null.NumAllocations = 2;
+            oreq_null.pOpenAllocationInfo = oa_null;
+            CHECK(pOpenRes1(&oreq_null) == ST_SUCCESS && oreq_null.hResource != 0);
+            CHECK(oa_null[0].pPrivateDriverData == NULL && oa_null[0].PrivateDriverDataSize == 0);
+            CHECK(oa_null[1].pPrivateDriverData == NULL && oa_null[1].PrivateDriverDataSize == 0);
+            KMT_DESTROYALLOC2 da_null = { cd2.hDevice, oreq_null.hResource, NULL, 0, 0 };
+            CHECK(pDestroyAlloc2(&da_null) == ST_SUCCESS);
+        }
+
         KMT_DESTROYALLOC da1 = { cd1.hDevice, ca.hResource, NULL, 0 };
         KMT_DESTROYALLOC2 da2 = { cd2.hDevice, oreq.hResource, NULL, 0, 0 };
         KMT_DESTROYALLOC2 da3 = { cd2.hDevice, oreq2.hResource, NULL, 0, 0 };
@@ -1767,6 +1830,13 @@ static void test_d3dkmt_objects(void)
         CHECK(pQueryResNt(&qn) == ST_SUCCESS && qn.NumAllocations == 1 && qn.PrivateRuntimeDataSize == sizeof res_rt);
         CHECK(memcmp(qrt, res_rt, sizeof res_rt) == 0);
 
+        /* M3: OpenKeyedMutexFromNtHandle with non-NULL buffer and size == 0 returns ST_BUFFER_TOO_SMALL */
+        {
+            char tiny_km[4] = { 0 };
+            KMT_OPENKM_NT okm_zero = { on.hNtHandle, 0, tiny_km, 0 };
+            CHECK(pOpenKmNt(&okm_zero) == ST_BUFFER_TOO_SMALL && okm_zero.PrivateRuntimeDataSize == sizeof km_rt && okm_zero.hKeyedMutex == 0);
+        }
+
         /* OpenKeyedMutexFromNtHandle standalone */
         char km_out[12] = { 0 };
         KMT_OPENKM_NT okm_nt = { on.hNtHandle, 0, km_out, sizeof km_out };
@@ -1792,11 +1862,12 @@ static void test_d3dkmt_objects(void)
 
         /* Cross-handle interaction on bundled keyed mutex & monitored fence */
         KMT_ACQKM2 aq = { ckm.hKeyedMutex, 5, NULL, 0, NULL, 0 };
-        CHECK(pAcqKm2(&aq) == ST_SUCCESS);
+        CHECK(pAcqKm2(&aq) == ST_SUCCESS && aq.PrivateRuntimeDataSize == sizeof km_rt);
         KMT_RELKM2 rl = { ckm.hKeyedMutex, 6, 321, NULL, 0 };
         CHECK(pRelKm2(&rl) == ST_SUCCESS);
         aq.hKeyedMutex = orn.hKeyedMutex;
         aq.Key = 6;
+        aq.PrivateRuntimeDataSize = 0;
         CHECK(pAcqKm2(&aq) == ST_SUCCESS && aq.FenceValue == 321);
         rl.hKeyedMutex = orn.hKeyedMutex;
         rl.Key = 7;
@@ -1818,6 +1889,60 @@ static void test_d3dkmt_objects(void)
         CHECK(CloseHandle(on.hNtHandle));
         CHECK(CloseHandle(hBundle));
         if (sysmem) VirtualFree(sysmem, 0, MEM_RELEASE);
+    }
+
+    /* M1: Destroying a monitored fence with pending hAsyncEvent waits (single & WAIT_ALL) prunes cleanly */
+    {
+        KMT_CREATESYNC2 f1 = { 0 }, f2 = { 0 };
+        f1.hDevice = cd1.hDevice; f1.Info.Type = 5; f1.Info.MonitoredFence.InitialFenceValue = 0;
+        f2.hDevice = cd1.hDevice; f2.Info.Type = 5; f2.Info.MonitoredFence.InitialFenceValue = 0;
+        CHECK(pCreateSync2(&f1) == ST_SUCCESS && pCreateSync2(&f2) == ST_SUCCESS);
+        HANDLE ev1 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        UINT64 t1 = 100;
+        UINT pair[2] = { f1.hSyncObject, f2.hSyncObject };
+        UINT64 tp[2] = { 100, 100 };
+        KMT_WAIT_CPU w1 = { cd1.hDevice, 1, &f1.hSyncObject, &t1, ev1, 0 };
+        KMT_WAIT_CPU w2 = { cd1.hDevice, 2, pair, tp, ev2, 0 /* WAIT_ALL: f1 unreached, f2 dies */ };
+        CHECK(pWaitCpu(&w1) == ST_SUCCESS && pWaitCpu(&w2) == ST_SUCCESS);
+        KMT_DESTROYSYNC df2 = { f2.hSyncObject }, df1 = { f1.hSyncObject };
+        CHECK(pDestroySync(&df2) == ST_SUCCESS);
+        CHECK(pDestroySync(&df1) == ST_SUCCESS);
+        CHECK(WaitForSingleObject(ev1, 0) == WAIT_TIMEOUT && WaitForSingleObject(ev2, 0) == WAIT_TIMEOUT);
+        CloseHandle(ev1);
+        CloseHandle(ev2);
+    }
+
+    /* M2: win32u!NtGdiDdDDI* forwarder parity smoke check for newly added functions */
+    {
+        HMODULE w32u = LoadLibraryA("win32u.dll");
+        CHECK(w32u != NULL);
+        if (w32u) {
+            kmt_fn pNtCS2 = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDICreateSynchronizationObject2");
+            kmt_fn pNtAKM2 = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDIAcquireKeyedMutex2");
+            kmt_fn pNtCA1 = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDICreateAllocation");
+            kmt_fn pNtCA2 = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDICreateAllocation2");
+            kmt_fn pNtSig = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDISignalSynchronizationObjectFromCpu");
+            kmt_fn pNtWait = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDIWaitForSynchronizationObjectFromCpu");
+            CHECK(pNtCS2 && pNtAKM2 && pNtCA1 && pNtCA2 && pNtSig && pNtWait);
+            if (pNtCS2 && pNtAKM2 && pNtCA1 && pNtCA2 && pNtSig && pNtWait) {
+                CHECK(pNtCA1(NULL) == ST_INVALID_PARAMETER);
+                CHECK(pNtCA2(NULL) == ST_INVALID_PARAMETER);
+                CHECK(pNtAKM2(NULL) == ST_INVALID_PARAMETER);
+                KMT_CREATESYNC2 cs = { 0 };
+                cs.hDevice = cd1.hDevice;
+                cs.Info.Type = 5;
+                cs.Info.MonitoredFence.InitialFenceValue = 42;
+                CHECK(pNtCS2(&cs) == ST_SUCCESS && cs.hSyncObject != 0);
+                UINT64 v99 = 99;
+                KMT_SIGNAL_CPU sig = { cd1.hDevice, 1, &cs.hSyncObject, &v99, 0 };
+                CHECK(pNtSig(&sig) == ST_SUCCESS);
+                KMT_WAIT_CPU w = { cd1.hDevice, 1, &cs.hSyncObject, &v99, NULL, 0 };
+                CHECK(pNtWait(&w) == ST_SUCCESS);
+                KMT_DESTROYSYNC ds = { cs.hSyncObject };
+                CHECK(pDestroySync(&ds) == ST_SUCCESS);
+            }
+        }
     }
 
     CHECK(pDestroyDev(&cd1.hDevice) == ST_SUCCESS);
