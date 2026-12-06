@@ -272,6 +272,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         ww->shown = false;
         ww->configured = false;   /* the new role objects get their own first configure */
         ww->cfg_fullscreen = ww->cfg_maximized = false;
+        pres_defer_remove(ww);
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
         update_inhibit(ww);
@@ -334,7 +335,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     }
     free(ww->pend); ww->pend = NULL; ww->pend_composed = false;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
+    if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
+    pres_defer_remove(ww);
+    ww->pres_anchored = false;
     if (ww->ksi) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi); ww->ksi = NULL; }
     if (ww->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj);
     ww->syncobj = NULL;
@@ -639,8 +643,9 @@ void tt_wl::own_tearing(struct tt_wl_window *ww, bool mine)
  * A window that presents through a swapchain (a Vulkan surface: DXVK, VKD3D-Proton, native Vulkan;
  * or an OpenGL window surface) is a game to the compositor: KWin's adaptive-sync policy and HDMI ALLM
  * key off the "game" content type. GDI-only windows keep the default (no object). The type goes on
- * the toplevel's own surface (the window the compositor knows), never on the content subsurface,
- * which Mesa's WSI owns. TITANIA_CONTENT_TYPE=none|game|video|photo replaces "game" (none: no hint). */
+ * both the toplevel's own surface and the scanned-out content subsurface (KWin's
+ * SurfaceItemWayland::contentType() reads from the subsurface; Mesa WSI/EGL does not bind
+ * wp_content_type_v1). TITANIA_CONTENT_TYPE=none|game|video|photo replaces "game" (none: no hint). */
 struct tt_wl_ct_t tt_wl::ct;
 static int content_type_wanted(void)
 {
@@ -655,15 +660,27 @@ static int content_type_wanted(void)
     }
     return ct.type;
 }
+/* under the lock: attach wp_content_type_v1 to surface s if not already present (caller commits if owned) */
+static bool apply_content_type(struct wl_surface *s, struct wp_content_type_v1 **slot)
+{
+    int t = content_type_wanted();
+    if (!ct.mgr || !s || *slot || t == WP_CONTENT_TYPE_V1_TYPE_NONE) return false;
+    *slot = wp_content_type_manager_v1_get_surface_content_type(ct.mgr, s);
+    wp_content_type_v1_set_content_type(*slot, (uint32_t)t);
+    return true;
+}
 /* under the lock: ww got a swapchain */
 static void content_type_swapchain(struct tt_wl_window *ww)
 {
     int t = content_type_wanted();
-    if (!ct.mgr || !ww->surface || ww->ctype || t == WP_CONTENT_TYPE_V1_TYPE_NONE) return;
-    ww->ctype = wp_content_type_manager_v1_get_surface_content_type(ct.mgr, ww->surface);
-    wp_content_type_v1_set_content_type(ww->ctype, (uint32_t)t);
-    ww->ctype_value = t;
-    if (ww->configured && ww->shown) wl_surface_commit(ww->surface);   /* double-buffered */
+    if (!ct.mgr || t == WP_CONTENT_TYPE_V1_TYPE_NONE) return;
+    if (apply_content_type(ww->surface, &ww->ctype)) {
+        ww->ctype_value = t;
+        if (ww->configured && ww->shown) wl_surface_commit(ww->surface);   /* double-buffered */
+    }
+    /* Set on vk_surface without committing it (Mesa WSI/EGL owns vk_surface commits and picks up
+     * the double-buffered content type on its next frame commit). */
+    if (ww->vk_surface) apply_content_type(ww->vk_surface, &ww->vk_ctype);
 }
 /* test hooks: the content type sent for ww (0 none/no object) */
 int tt_wl_test_content_type(struct tt_wl_window *ww) { return ww && ww->ctype ? ww->ctype_value : 0; }
@@ -694,13 +711,14 @@ void tt_wl::attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra 
 static struct wl_surface *create_extra(struct tt_wl_window *ww)
 {
     struct wl_surface *below = top_content(ww);
-    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, ++ww->vk_z_next, ww->vk_extras };
+    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, NULL, ++ww->vk_z_next, ww->vk_extras };
     ww->vk_extras = x;
     wl_surface_set_user_data(x->s, ww);
     struct wl_region *none = wl_compositor_create_region(wl.compositor);
     wl_surface_set_input_region(x->s, none);
     wl_region_destroy(none);
     if (wl.viewporter) x->vp = wp_viewporter_get_viewport(wl.viewporter, x->s);
+    apply_content_type(x->s, &x->ctype);
     attach_extra(ww, x);
     if (x->sub && below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
     for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, x->s);
@@ -716,6 +734,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww)
 static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x)
 {
     for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) if (*p == x) { *p = x->next; break; }
+    if (x->ctype) wp_content_type_v1_destroy(x->ctype);
     if (x->vp) wp_viewport_destroy(x->vp);
     if (x->sub) wl_subsurface_destroy(x->sub);
     wl_surface_destroy(x->s);
@@ -828,7 +847,11 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww)
     struct wl_surface *s = ww->vk_surface;
     if (s) {
         if (ww->tearing) { wp_tearing_control_v1_destroy(ww->tearing); ww->tearing = NULL; }
+        if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
         if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
+        pres_defer_remove(ww);
+        ww->fb_content = NULL;
+        ww->pres_anchored = false;
         if (ww->vk_viewport) { wp_viewport_destroy(ww->vk_viewport); ww->vk_viewport = NULL; }
         if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
         if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
@@ -1007,6 +1030,7 @@ struct tt_wl_child *tt_wl_child_create(struct tt_wl_window *ww, HWND hwnd, void 
         wp_tearing_control_v1_set_presentation_hint(c->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     }
     content_type_swapchain(ww);
+    apply_content_type(c->s, &c->ctype);
     c->next = ww->gl_children;
     ww->gl_children = c;
     sync_gl_child_locked(ww, c, true);
@@ -1043,6 +1067,7 @@ bool tt_wl_child_sync(struct tt_wl_child *c, struct tt_wl_window *new_ww)
                 wp_tearing_control_v1_set_presentation_hint(c->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
             }
             content_type_swapchain(new_ww);
+            apply_content_type(c->s, &c->ctype);
             c->next = new_ww->gl_children;
             new_ww->gl_children = c;
         } else {

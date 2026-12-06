@@ -164,17 +164,82 @@ tt_monitor *tt_wl_monitor(int i)
 
 /* ------------------------------------------------------------------ vblank timing (vblank.cpp) */
 
+static std::vector<struct tt_wl_window *> pres_deferred;
+static int64_t pres_next_due_ns;
+static void pres_update_due_locked(void)
+{
+    int64_t soonest = INT64_MAX;
+    for (struct tt_wl_window *w : pres_deferred)
+        if (w->pres_next_ns > 0 && w->pres_next_ns < soonest) soonest = w->pres_next_ns;
+    __atomic_store_n(&pres_next_due_ns, soonest == INT64_MAX ? 0 : soonest, __ATOMIC_RELEASE);
+}
+static void pres_defer_locked(struct tt_wl_window *ww, int64_t when_ns)
+{
+    ww->pres_next_ns = when_ns;
+    if (std::find(pres_deferred.begin(), pres_deferred.end(), ww) == pres_deferred.end())
+        pres_deferred.push_back(ww);
+    pres_update_due_locked();
+}
+void tt_wl::pres_defer_remove(struct tt_wl_window *ww)
+{
+    if (!ww || !ww->pres_next_ns) return;
+    ww->pres_next_ns = 0;
+    pres_deferred.erase(std::remove(pres_deferred.begin(), pres_deferred.end(), ww), pres_deferred.end());
+    pres_update_due_locked();
+}
+static void pres_rearm_due(void)
+{
+    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
+    if (!due) return;
+    int64_t now = mono_ns();
+    if (now < due) return;
+    tt_wl_lock();
+    size_t w = 0;
+    for (size_t i = 0; i < pres_deferred.size(); i++) {
+        struct tt_wl_window *ww = pres_deferred[i];
+        if (!ww->vk_surface || !ww->shown || ww->fb_content || ww->pres_next_ns <= 0) {
+            ww->pres_next_ns = 0;
+            continue;
+        }
+        if (now >= ww->pres_next_ns) {
+            ww->pres_next_ns = 0;
+            pres_request(ww, true);
+            continue;
+        }
+        pres_deferred[w++] = ww;
+    }
+    pres_deferred.resize(w);
+    pres_update_due_locked();
+    tt_wl_unlock();
+}
+static int pres_poll_timeout_ms(void)
+{
+    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
+    if (!due) return -1;
+    int64_t rem = due - mono_ns();
+    if (rem <= 0) return 0;
+    return (int)std::min<int64_t>(60000, (rem + 999999) / 1000000);
+}
 static void pres_clock_id(void *d, struct wp_presentation *p, uint32_t clk) { (void)d; (void)p; wl.pres_clock = (clockid_t)clk; }
 static const struct wp_presentation_listener pres_listener = { pres_clock_id };
 static void fb_sync_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)f; ((pres_req *)d)->out = o; }
-static void fb_finish(pres_req *r, struct wp_presentation_feedback *f)
+static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool presented)
 {
     wp_presentation_feedback_destroy(f);
     tt_wl_lock();
     struct tt_wl_window *ww = r->ww;
     if (r->content) {
-        if (ww->fb_content == r) ww->fb_content = NULL;
-        if (ww->vk_surface) pres_request(ww, true);
+        if (ww->fb_content == r) {
+            ww->fb_content = NULL;
+            if (presented) ww->pres_anchored = true;
+            if (ww->vk_surface && ww->shown) {
+                /* Throttle vk_surface feedback to 4 Hz (250 ms) once anchored (50 ms backoff while
+                 * unanchored) so 200-400 FPS games do not contend on display->mutex every frame while
+                 * still re-anchoring quickly after mode/VRR changes or vblank resets. */
+                int64_t delay = (presented || ww->pres_anchored) ? 250000000LL : 50000000LL;
+                pres_defer_locked(ww, mono_ns() + delay);
+            }
+        }
     } else if (ww->fb_main == r) ww->fb_main = NULL;
     tt_wl_unlock();
     delete r;
@@ -203,9 +268,9 @@ static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t s
 {
     pres_req *r = (pres_req *)d;
     fb_report(r->ww, r->out, sec_hi, sec_lo, nsec, refresh, seq_hi, seq_lo, flags);
-    fb_finish(r, f);
+    fb_finish(r, f, true);
 }
-static void fb_discarded(void *d, struct wp_presentation_feedback *f) { fb_finish((pres_req *)d, f); }
+static void fb_discarded(void *d, struct wp_presentation_feedback *f) { fb_finish((pres_req *)d, f, false); }
 static const struct wp_presentation_feedback_listener fb_listener = { fb_sync_output, fb_presented, fb_discarded };
 /* under the lock, before the commit it is for */
 void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
@@ -213,6 +278,7 @@ void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
     struct wl_surface *s = content ? top_content(ww) : ww->surface;   /* content: the presenting one (bug 282) */
     pres_req *&cur = content ? ww->fb_content : ww->fb_main;
     if (!wl.presentation || !s || cur) return;
+    if (content) pres_defer_remove(ww);
     cur = new pres_req{ ww, content, NULL, s };
     wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, s), &fb_listener, cur);
 }
@@ -663,6 +729,7 @@ static void *event_thread(void *p)
     if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
         if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
     for (;;) {
+        pres_rearm_due();
         tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
@@ -676,7 +743,7 @@ static void *event_thread(void *p)
         wl_display_flush(wl.display);
         if (slow_poll_ms) usleep(slow_poll_ms * 1000);
         struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };
-        if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, -1) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
+        if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, pres_poll_timeout_ms()) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl.display) < 0) break; }
         else wl_display_cancel_read(wl.display);
         /* the compositor's last events (a protocol error is sent just before the hangup) are

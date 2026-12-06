@@ -1261,6 +1261,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     update_vk_viewport(ww);
     attach_background(ww);
     pres_request(ww, false);
+    if (ww->vk_surface && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;

@@ -92,7 +92,7 @@ struct tt_wl_window {
     /* further Vulkan surfaces while one holds vk_surface (a second D3D swapchain, bug 282): sibling content
      * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
-    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; uint32_t z; struct vk_extra *next; } *vk_extras;
+    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; uint32_t z; struct vk_extra *next; } *vk_extras;
     struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
@@ -143,7 +143,7 @@ struct tt_wl_window {
     struct tt_wl_window *parent;
     bool is_popup, grab, mapped_parent_fallback;
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
-    struct wp_content_type_v1 *ctype;   /* content-type-v1: "game" once the window has a swapchain */
+    struct wp_content_type_v1 *ctype, *vk_ctype;   /* content-type-v1: "game" on toplevel and content subsurface */
     int ctype_value;
     struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
     bool ksi_active;                                   /* the compositor's last word: active or inactive */
@@ -170,6 +170,8 @@ struct tt_wl_window {
     /* vblank timing (vblank.cpp): one outstanding wp_presentation feedback per surface, and the
      * outputs the toplevel surface is on (wl_surface.enter/leave) */
     struct pres_req *fb_main, *fb_content;
+    int64_t pres_next_ns;          /* earliest CLOCK_MONOTONIC time to re-arm fb_content (0: none) */
+    bool pres_anchored;            /* fb_content has received at least one presented event */
     struct wl_output *out_last;    /* the output entered last and not left since */
     struct wl_output *outs[16];    /* entered wl_outputs (stable pointers across monitor hotplug/primary swaps) */
     int nouts;
@@ -372,6 +374,7 @@ extern const struct wl_pointer_listener pointer_listener;
 void flush_pointer_rel(void);
 void reset_pointer_frame(void);
 void pres_request(struct tt_wl_window *ww, bool content);
+void pres_defer_remove(struct tt_wl_window *ww);
 void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state);
 extern const struct zwp_relative_pointer_v1_listener relptr_listener;
 void stop_repeat(void);
