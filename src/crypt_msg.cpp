@@ -1252,7 +1252,17 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             return TRUE;
         }
     }
-    if (tt_debug) TT_TRACE("CryptQueryObject(type=%u, ect=%#x, size=%zu): no matching content\n", (unsigned)t, (unsigned)ect, data.size());
+    if (tt_debug) {
+        if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
+            char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
+            TT_TRACE("CryptQueryObject(type=1, file='%s', ect=%#x, size=%zu): no matching content\n",
+                     u ? u : "(null)", (unsigned)ect, data.size());
+            free(u);
+        } else {
+            TT_TRACE("CryptQueryObject(type=%u, ect=%#x, size=%zu): no matching content\n",
+                     (unsigned)t, (unsigned)ect, data.size());
+        }
+    }
     tt_set_last_error(E_NO_MATCH);
     return FALSE;
 }

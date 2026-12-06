@@ -1521,9 +1521,10 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     if (!f) return false;
     char line[512]; uintptr_t lo, hi, prev_hi = 0, top = tt_max_app_address() + 1; char perms[8];
     bool found = false, in_space = (uintptr_t)a < top;
-    /* a host library or the runtime itself (the code of the builtin DLLs): consecutive private mappings of one
-     * file, one of them executable (no cap on their number: the parse has none). Reported as an image, as the DLL would be on Windows (bug: MEM_PRIVATE; programs
-     * check that code they are about to call lies in an image). */
+    /* Host file-backed mappings (ELFs like titania / libc.so.6, or mapped data files): group consecutive
+     * private mappings of one file under one AllocationBase. Only report MEM_IMAGE when the mapping starts
+     * with a PE 'MZ' header (and has an executable segment); non-PE host ELFs are MEM_MAPPED, matching
+     * Windows semantics now that all builtin DLLs expose in-image MEM_IMAGE PE .text thunks. */
     unsigned long long ser_ino = 0; uintptr_t ser_lo = 0, ser_hi = 0; bool ser_exec = false, in_series = false;
     auto hole = [&](uintptr_t end) {
         if (in_space && end > top) end = top;
@@ -1555,7 +1556,14 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
         prev_hi = hi;
     }
     fclose(f);
-    if (in_series && ser_exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)ser_lo; mbi->AllocationProtect = 0x80; }
+    if (in_series) {
+        uint16_t mz = 0;
+        if (ser_exec && tt_peek_u16((const void *)ser_lo, &mz) && mz == 0x5A4D) {
+            mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)ser_lo; mbi->AllocationProtect = 0x80;
+        } else {
+            mbi->Type = MEM_MAPPED; mbi->AllocationBase = (void *)ser_lo;
+        }
+    }
     if (!found && in_space) hole(top);   /* above the last mapping */
     return found;
 }
@@ -1581,18 +1589,26 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     uintptr_t hi = in_space && v.hi > top ? top : v.hi;
     host_private(a, v.lo, hi, prot_to_win(v.prot), mbi);
     if (v.file) {
-        /* a host library or the runtime itself (the code of the builtin DLLs): consecutive private mappings of one file,
-         * one of them executable (no cap on their number: the parse has none). Reported as an image, as the DLL would be on Windows (bug: MEM_PRIVATE; programs check
-         * that code they are about to call lies in an image). */
-        uintptr_t slo = v.lo, shi = v.hi; bool exec = v.prot & PROT_EXEC;
+        /* Host file-backed mappings (ELFs like titania / libc.so.6, or mapped data files): group consecutive
+         * private mappings of one file under one AllocationBase. Only report MEM_IMAGE when the mapping starts
+         * with a PE 'MZ' header (and has an executable segment); non-PE host ELFs are MEM_MAPPED, matching
+         * Windows semantics now that all builtin DLLs expose in-image MEM_IMAGE PE .text thunks. */
+        uintptr_t slo = v.lo;
+        bool exec = (v.prot & PROT_EXEC) != 0;
         tt_host_vma_info w;
         while (slo && tt_host_vma(slo - 1, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.hi == slo) {
             slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0;
         }
-        while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
-            shi = w.hi; exec |= (w.prot & PROT_EXEC) != 0;
+        uint16_t mz = 0;
+        bool is_pe = tt_peek_u16((const void *)slo, &mz) && mz == 0x5A4D;
+        if (is_pe && !exec) {
+            uintptr_t shi = v.hi;
+            while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
+                shi = w.hi; exec |= (w.prot & PROT_EXEC) != 0;
+            }
         }
-        if (exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)slo; mbi->AllocationProtect = 0x80; }
+        if (is_pe && exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)slo; mbi->AllocationProtect = 0x80; }
+        else { mbi->Type = MEM_MAPPED; mbi->AllocationBase = (void *)slo; }
     }
     return true;
 }
@@ -1704,7 +1720,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         while (lo < hi) { int m = (lo + hi) / 2; if (vm_pool[m].hi <= a) lo = m + 1; else hi = m; }
         if (lo < vm_npool && vm_pool[lo].lo < e) e = vm_pool[lo].lo;
         if (lo > 0 && vm_pool[lo - 1].hi > b) b = vm_pool[lo - 1].hi;
-        if (mbi->AllocationBase == mbi->BaseAddress && mbi->Type != MEM_IMAGE) mbi->AllocationBase = (void *)b;
+        if (mbi->AllocationBase == mbi->BaseAddress && mbi->Type == MEM_PRIVATE) mbi->AllocationBase = (void *)b;
         mbi->BaseAddress = (void *)b; mbi->RegionSize = e - b;
     }
     query_from_page(addr, mbi);
