@@ -827,6 +827,14 @@ static void reset_autoproxy_tests(void)
                     WINHTTP_RESET_DISCARD_RESOLVERS | WINHTTP_RESET_NOTIFY_NETWORK_ALIVE) == ERROR_SUCCESS,
           "reset combined flags");
 
+    /* L3: WinHttpSetOption(WINHTTP_OPTION_PROXY) rejects short buffer */
+    {
+        DWORD tiny = 0;
+        SetLastError(0);
+        CHECK(!WinHttpSetOption(s, WINHTTP_OPTION_PROXY, &tiny, sizeof tiny) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "WinHttpSetOption PROXY short len");
+    }
+
     /* Session remains usable after reset */
     CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && status_of(r) == 200,
           "request after WinHttpResetAutoProxy");
@@ -1283,6 +1291,142 @@ static void websocket_dll_tests(void)
         a.DeleteHandle(cli);   /* double delete safe */
         a.DeleteHandle(NULL);  /* NULL delete safe */
         a.DeleteHandle(srv);
+    }
+
+    /* 9. Review 397 regressions: C1 (mid-frame PING/PONG wire order & coalescing),
+     * H1 (non-minimal lengths), H2 (oversized send guard), M2 (pre-queued recv after CLOSE),
+     * M3 (fail-fast UTF-8 2nd byte), L4 (zero buf_count on recv error) */
+    {
+        /* C1: server sends 200-byte binary frame in 32-byte chunks; client sends 2 PINGs mid-frame */
+        ULONG small_bsz = 32;
+        TT_WS_PROPERTY sp[2] = {
+            { TT_WS_PROP_RECV_BUF, &small_bsz, sizeof small_bsz },
+            { TT_WS_PROP_SEND_BUF, &small_bsz, sizeof small_bsz },
+        };
+        TT_WS_HANDLE c2 = NULL, s2 = NULL;
+        CHECK(a.CreateClient(sp, 2, &c2) == S_OK && a.CreateServer(sp, 2, &s2) == S_OK, "C1 create");
+        TT_WS_HTTP_HEADER *ch = NULL, *sh = NULL; ULONG cc = 0, sc = 0;
+        CHECK(a.BeginClientHandshake(c2, NULL, 0, NULL, 0, NULL, 0, &ch, &cc) == S_OK &&
+              a.BeginServerHandshake(s2, NULL, NULL, 0, ch, cc, &sh, &sc) == S_OK &&
+              a.EndClientHandshake(c2, sh, sc, NULL, NULL, NULL) == S_OK &&
+              a.EndServerHandshake(s2) == S_OK, "C1 handshake");
+
+        BYTE payload200[200];
+        for (int i = 0; i < 200; i++) payload200[i] = (BYTE)(i ^ 0x5A);
+        TT_WS_BUFFER sbuf200 = { .Data = { payload200, sizeof payload200 } };
+        CHECK(a.Send(s2, TT_WS_BUF_BIN_MSG, &sbuf200, (PVOID)0xC1) == S_OK, "C1 server send 200");
+
+        /* Emit ONLY the first 32-byte chunk of the 200-byte frame */
+        BYTE s_wire[512]; size_t s_wlen = 0;
+        {
+            TT_WS_BUFFER b[2]; ULONG bc = 2; int act = 0; DWORD bt = 0; PVOID app = NULL, actx = NULL;
+            CHECK(a.GetAction(s2, TT_WS_QUEUE_SEND, b, &bc, &act, &bt, &app, &actx) == S_OK &&
+                  act == TT_WS_ACT_SEND_NET && b[0].Data.ulBufferLength == 32, "C1 first chunk 32B");
+            memcpy(s_wire, b[0].Data.pbBuffer, 32);
+            s_wlen = 32;
+            a.CompleteAction(s2, actx, 32);
+        }
+
+        /* Now client sends two PINGs ("p1", "p2") while server is mid-frame */
+        TT_WS_BUFFER p1 = { .Data = { (BYTE *)"p1", 2 } };
+        TT_WS_BUFFER p2 = { .Data = { (BYTE *)"p2", 2 } };
+        TT_WS_BUFFER tail = { .Data = { (BYTE *)"ok", 2 } };
+        CHECK(a.Send(c2, TT_WS_BUF_PING_PONG, &p1, NULL) == S_OK &&
+              a.Send(c2, TT_WS_BUF_PING_PONG, &p2, NULL) == S_OK &&
+              a.Send(c2, TT_WS_BUF_UTF8_MSG, &tail, NULL) == S_OK, "C1 cli pings+ok");
+        BYTE c_wire[256]; size_t c_wlen = 0; int cdone = 0;
+        CHECK(ws_pump_send(&a, c2, c_wire, sizeof c_wire, &c_wlen, NULL, &cdone) == 0 && cdone == 3, "C1 pump pings");
+        CHECK(a.Receive(s2, NULL, NULL) == S_OK, "C1 srv recv pings");
+        size_t cwpos = 0, olen = 0; DWORD otype = 0;
+        CHECK(ws_pump_recv_one(&a, s2, c_wire, c_wlen, &cwpos, rbuf, sizeof rbuf, &olen, &otype, NULL, NULL) == 0 &&
+              otype == TT_WS_BUF_UTF8_MSG && olen == 2 && !memcmp(rbuf, "ok", 2), "C1 srv consumed pings+ok");
+
+        /* Finish pumping server sends: remaining 200-byte frame FIRST, then coalesced PONG "p2" AFTER */
+        size_t rem_wlen = 0; int sdone = 0;
+        CHECK(ws_pump_send(&a, s2, s_wire + s_wlen, sizeof s_wire - s_wlen, &rem_wlen, NULL, &sdone) == 0 &&
+              sdone == 1, "C1 finish server send sdone=%d", sdone);
+        s_wlen += rem_wlen;
+        /* Exact wire layout: 4+200 bytes for binary frame, followed by 2+2 bytes for coalesced PONG "p2" */
+        CHECK(s_wlen == 204 + 4 && s_wire[204] == 0x8A && s_wire[205] == 2 &&
+              s_wire[206] == 'p' && s_wire[207] == '2',
+              "C1 PONG appended after frame boundary s_wlen=%zu", s_wlen);
+
+        /* Client decodes the full 200-byte frame cleanly without corruption */
+        BYTE c_out[256]; size_t c_got = 0, swpos = 0; DWORD last_t = 0;
+        while (c_got < sizeof payload200) {
+            CHECK(a.Receive(c2, NULL, NULL) == S_OK, "C1 cli queue recv");
+            size_t chunk = 0;
+            CHECK(ws_pump_recv_one(&a, c2, s_wire, s_wlen, &swpos, rbuf, sizeof rbuf, &chunk, &last_t, NULL, NULL) == 0,
+                  "C1 cli recv chunk");
+            memcpy(c_out + c_got, rbuf, chunk);
+            c_got += chunk;
+        }
+        CHECK(c_got == sizeof payload200 && last_t == TT_WS_BUF_BIN_MSG &&
+              !memcmp(c_out, payload200, sizeof payload200), "C1 client received intact 200B frame");
+
+        /* H2: oversized ulBufferLength must fail cleanly with E_OUTOFMEMORY */
+        {
+            BYTE dummy = 0;
+            TT_WS_BUFFER huge = { .Data = { &dummy, 0xFFFFFFF8u } };
+            CHECK(a.Send(c2, TT_WS_BUF_BIN_MSG, &huge, NULL) == (HRESULT)0x8007000EL, "H2 oversized send rejected");
+        }
+
+        /* M3: fail-fast UTF-8 validation on invalid 2nd byte (surrogate 0xED 0xA0 with FIN=0) */
+        {
+            BYTE bad_utf8[2] = { 0xED, 0xA0 };
+            TT_WS_BUFFER bu = { .Data = { bad_utf8, 2 } };
+            CHECK(a.Send(c2, TT_WS_BUF_UTF8_FRAG, &bu, NULL) == (HRESULT)0x83760002L, "M3 send surrogate 2nd byte");
+        }
+
+        /* M2: pre-queue two WebSocketReceive calls before CLOSE; second must NOT read post-close bytes */
+        {
+            TT_WS_BUFFER cls = { .CloseStatus = { NULL, 0, 1000 } };
+            CHECK(a.Send(c2, TT_WS_BUF_CLOSE, &cls, NULL) == S_OK, "M2 cli close");
+            size_t clw = 0; int cd = 0;
+            CHECK(ws_pump_send(&a, c2, c_wire, sizeof c_wire, &clw, NULL, &cd) == 0 && cd == 1, "M2 pump close");
+            CHECK(a.Receive(s2, NULL, (PVOID)1) == S_OK && a.Receive(s2, NULL, (PVOID)2) == S_OK, "M2 pre-queue 2 recvs");
+            size_t p = 0, ol = 0; DWORD ot = 0; USHORT cs = 0;
+            CHECK(ws_pump_recv_one(&a, s2, c_wire, clw, &p, rbuf, sizeof rbuf, &ol, &ot, &cs, NULL) == 0 &&
+                  ot == TT_WS_BUF_CLOSE && cs == 1000, "M2 first recv got CLOSE");
+            TT_WS_BUFFER b[1]; ULONG bc = 1; int act = 99; PVOID actx = NULL;
+            CHECK(a.GetAction(s2, TT_WS_QUEUE_RECV, b, &bc, &act, NULL, NULL, &actx) == S_OK &&
+                  act == TT_WS_ACT_NONE && bc == 0, "M2 second pre-queued recv stopped act=%d bc=%lu", act, bc);
+            CHECK(a.Receive(s2, NULL, NULL) == (HRESULT)0x83760001L, "M2 post-close Receive rejected");
+        }
+        a.DeleteHandle(c2);
+        a.DeleteHandle(s2);
+
+        /* H1 & M3 & L4 on fresh client/server handles: non-minimal lengths & fail-fast RX UTF-8 */
+        const BYTE cases[4][12] = {
+            /* len7==126 with plen=5 (<126) */
+            { 0x82, 0x7E, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o' },
+            /* control PING with len7==126 and plen=2 */
+            { 0x89, 0x7E, 0x00, 0x02, 'h', 'i' },
+            /* len7==127 with plen=256 (<65536) */
+            { 0x82, 0x7F, 0, 0, 0, 0, 0, 0, 0x01, 0x00 },
+            /* text fragment (FIN=0) with overlong 2nd byte 0xE0 0x80 */
+            { 0x01, 0x02, 0xE0, 0x80 },
+        };
+        const size_t case_lens[4] = { 9, 6, 10, 4 };
+        for (int k = 0; k < 4; k++) {
+            TT_WS_HANDLE tc = NULL, ts = NULL;
+            CHECK(a.CreateClient(NULL, 0, &tc) == S_OK && a.CreateServer(NULL, 0, &ts) == S_OK, "H1/M3 create %d", k);
+            TT_WS_HTTP_HEADER *h1 = NULL, *h2 = NULL; ULONG n1 = 0, n2 = 0;
+            CHECK(a.BeginClientHandshake(tc, NULL, 0, NULL, 0, NULL, 0, &h1, &n1) == S_OK &&
+                  a.BeginServerHandshake(ts, NULL, NULL, 0, h1, n1, &h2, &n2) == S_OK &&
+                  a.EndClientHandshake(tc, h2, n2, NULL, NULL, NULL) == S_OK, "H1/M3 hs %d", k);
+            CHECK(a.Receive(tc, NULL, NULL) == S_OK, "H1/M3 queue recv %d", k);
+            TT_WS_BUFFER b[1]; ULONG bc = 1; int act = 0; PVOID actx = NULL;
+            CHECK(a.GetAction(tc, TT_WS_QUEUE_RECV, b, &bc, &act, NULL, NULL, &actx) == S_OK &&
+                  act == TT_WS_ACT_RECV_NET, "H1/M3 get net %d", k);
+            memcpy(b[0].Data.pbBuffer, cases[k], case_lens[k]);
+            a.CompleteAction(tc, actx, (ULONG)case_lens[k]);
+            bc = 1; act = 99; actx = NULL;
+            HRESULT hr = a.GetAction(tc, TT_WS_QUEUE_RECV, b, &bc, &act, NULL, NULL, &actx);
+            CHECK(hr == (HRESULT)0x83760002L && bc == 0, "H1/M3/L4 case %d rejected hr=%#lx bc=%lu", k, hr, bc);
+            a.DeleteHandle(tc);
+            a.DeleteHandle(ts);
+        }
     }
 
     FreeLibrary(mod);

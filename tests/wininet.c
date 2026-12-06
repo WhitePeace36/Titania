@@ -718,6 +718,57 @@ static void url_cache_tests(void)
         CHECK(c_found1 == 0 && c_found3 == 1, "cookie filter c1=%d c3=%d", c_found1, c_found3);
     }
 
+    /* 8. Review 397 regressions: H4 (verbatim \\?\..\ traversal never deletes outside INetCache),
+     * M4 (re-commit of same file while retired locked entry exists), L2 (RetrieveFile on no-file entry) */
+    {
+        /* H4: commit a file outside INetCache via \\?\...\INetCache\..\outside.txt and delete entry */
+        WCHAR local_app[MAX_PATH] = { 0 };
+        DWORD nenv = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+        if (nenv > 0 && nenv < MAX_PATH - 80) {
+            WCHAR outside[MAX_PATH], verbatim[MAX_PATH + 32];
+            swprintf(outside, MAX_PATH, L"%ls\\Microsoft\\Windows\\tt_outside_397.txt", local_app);
+            swprintf(verbatim, MAX_PATH + 32, L"\\\\?\\%ls\\Microsoft\\Windows\\INetCache\\..\\tt_outside_397.txt", local_app);
+            write_file_bytes_w(outside, "DO_NOT_DELETE", 13);
+            const WCHAR *url_trav = L"https://cache-test.example/verbatim-traversal";
+            DeleteUrlCacheEntryW(url_trav);
+            CHECK(CommitUrlCacheEntryW(url_trav, verbatim, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, L"txt", NULL),
+                  "H4 commit verbatim traversal");
+            CHECK(DeleteUrlCacheEntryW(url_trav), "H4 delete cache entry");
+            CHECK(GetFileAttributesW(outside) != INVALID_FILE_ATTRIBUTES,
+                  "H4 file outside INetCache MUST NOT be deleted!");
+            DeleteFileW(outside);
+        }
+
+        /* M4: delete locked entry -> re-commit same file -> unlock retired entry must NOT delete live file */
+        const WCHAR *url_m4 = L"https://cache-test.example/recommit-retired";
+        DeleteUrlCacheEntryW(url_m4);
+        WCHAR wfile_m4[MAX_PATH] = { 0 };
+        CHECK(CreateUrlCacheEntryW(url_m4, 16, L"dat", wfile_m4, 0), "M4 create");
+        write_file_bytes_w(wfile_m4, "ALIVE", 5);
+        CHECK(CommitUrlCacheEntryW(url_m4, wfile_m4, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, L"dat", NULL), "M4 commit #1");
+        BYTE buf[2048]; DWORD cb = sizeof buf;
+        CHECK(RetrieveUrlCacheEntryFileW(url_m4, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0), "M4 lock #1");
+        CHECK(DeleteUrlCacheEntryW(url_m4), "M4 delete while locked");
+        CHECK(CommitUrlCacheEntryW(url_m4, wfile_m4, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, L"dat", NULL), "M4 recommit same file");
+        CHECK(UnlockUrlCacheEntryFileW(url_m4, 0), "M4 unlock retired entry");
+        CHECK(GetFileAttributesW(wfile_m4) != INVALID_FILE_ATTRIBUTES, "M4 live file survived retired unlock");
+        cb = sizeof buf;
+        CHECK(RetrieveUrlCacheEntryFileW(url_m4, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0), "M4 retrieve recommitted");
+        CHECK(UnlockUrlCacheEntryFileW(url_m4, 0), "M4 unlock recommitted");
+        CHECK(DeleteUrlCacheEntryW(url_m4), "M4 final delete");
+        CHECK(GetFileAttributesW(wfile_m4) == INVALID_FILE_ATTRIBUTES, "M4 final file deleted");
+
+        /* L2: RetrieveUrlCacheEntryFile on metadata-only entry (no local file) fails with ERROR_FILE_NOT_FOUND */
+        const WCHAR *url_nf = L"https://cache-test.example/no-backing-file";
+        DeleteUrlCacheEntryW(url_nf);
+        CHECK(CommitUrlCacheEntryW(url_nf, NULL, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, NULL, NULL), "L2 commit no-file");
+        cb = sizeof buf;
+        SetLastError(0);
+        CHECK(!RetrieveUrlCacheEntryFileW(url_nf, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND, "L2 retrieve no-file err=%lu", GetLastError());
+        CHECK(DeleteUrlCacheEntryW(url_nf), "L2 delete no-file");
+    }
+
     /* Cleanup */
     CHECK(DeleteUrlCacheEntryW(url1_w), "Delete url1");
     CHECK(DeleteUrlCacheEntryA(url3_a), "Delete url3");
