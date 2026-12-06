@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 
 /* ------------------------------------------------------------------ misc user32 */
@@ -792,7 +793,8 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
         uint8_t vk = (uint8_t)wp;
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) set_key_state(vk, true);
         else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) set_key_state(vk, false);
-        queue_input(f->thread, f->hwnd, msg, wp, lp, false, m->stamp);
+        if (queue_input(f->thread, f->hwnd, msg, wp, lp, false, m->stamp))
+            input_source_enqueue(f->thread, TT_SRC_KEYBOARD, IMDT_KEYBOARD_, IMO_HARDWARE_);
         return;
     }
     UINT msg = m->id;
@@ -813,13 +815,15 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     if (wheel) {   /* to the focus under E, else the window under the pointer */
         tt_window *t = tt_window_get(focus_hwnd);
         if (!t || embed_root(t) != eh) t = deepest_child(e, pt);
-        queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)));
+        if (queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF))))
+            input_source_enqueue(t->thread, TT_SRC_MOUSEBTN, IMDT_MOUSE_, IMO_HARDWARE_);
         return;
     }
     tt_window *t = tt_window_get(capture_hwnd);
     if (!t) t = deepest_child(e, pt);
     LONG cx, cy; client_origin(t, &cx, &cy);
-    queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true);
+    if (queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true))
+        input_source_enqueue(t->thread, msg == WM_MOUSEMOVE ? TT_SRC_MOUSEMOVE : TT_SRC_MOUSEBTN, IMDT_MOUSE_, IMO_HARDWARE_);
     if (msg == WM_MOUSEMOVE) track_motion();
 }
 /* the parent's process took the keyboard focus back: the focus under E goes (on its thread) */
@@ -933,20 +937,37 @@ bool tt_user32::hit_test_input(MSG *m, bool remove)
 {
     UINT msg = m->message;
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
+    uint16_t src_kind = msg == WM_MOUSEMOVE ? TT_SRC_MOUSEMOVE : TT_SRC_MOUSEBTN;
+    auto drop_src = [&]() -> bool {
+        if (remove) input_source_pop(tt_ensure_thread(), src_kind, NULL, NULL);
+        return false;
+    };
     tt_window *w = tt_window_get(m->hwnd);
-    if (!w) return false;
+    if (!w) return drop_src();
     if (tt_window *c = tt_window_get(capture_hwnd)) { retarget(m, c); return true; }   /* captured since it was queued */
+    struct src_guard {
+        uint32_t dev, org;
+        src_guard(uint16_t kind_) : dev(cur_input_src_device), org(cur_input_src_origin)
+        {
+            uint8_t d = IMDT_UNAVAILABLE_, o = IMO_UNAVAILABLE_;
+            if (input_source_peek(tt_ensure_thread(), kind_, &d, &o)) {
+                cur_input_src_device = d;
+                cur_input_src_origin = o;
+            }
+        }
+        ~src_guard() { cur_input_src_device = dev; cur_input_src_origin = org; }
+    } sg(src_kind);
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
     for (int depth = 0;; depth++) {
-        if (depth >= 64) return false;
+        if (depth >= 64) return drop_src();
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
-        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
+        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL; if (!p) return drop_src(); w = p; continue; }
         break;
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
         send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
-        return false;
+        return drop_src();
     }
     UINT out = msg;   /* the message delivered: double clicks, then the client or non-client form */
     bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
@@ -974,7 +995,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove)
     bool eat = false;
     if (press) {
         send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
-        if (!tt_window_get(w->hwnd)) return false;
+        if (!tt_window_get(w->hwnd)) return drop_src();
         if (w->hwnd != active_hwnd) {
             tt_window *top = w;
             while ((tt_is_child(top)) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
@@ -989,10 +1010,11 @@ bool tt_user32::hit_test_input(MSG *m, bool remove)
             }
         }
     }
-    if (!tt_window_get(w->hwnd)) return false;
+    if (!tt_window_get(w->hwnd)) return drop_src();
     /* the raw message, even for non-client input */
     send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
-    return !eat;
+    if (eat) return drop_src();
+    return true;
 }
 static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
 static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }
@@ -1176,6 +1198,130 @@ TT_EXPORTS("user32", user32_more,
     TT_X(InvalidateRgn), TT_X(ValidateRgn), TT_X(SubtractRect), TT_X(GetKeyboardType), TT_X(RealGetWindowClassW), TT_X(RealGetWindowClassA),
     TT_X(ToAscii), TT_X(ToAsciiEx))
 
+/* ------------------------------------------------------------------ Touch Hit Testing APIs */
+
+enum {
+    TOUCH_HIT_TESTING_DEFAULT_ = 0x0,
+    TOUCH_HIT_TESTING_CLIENT_  = 0x1,
+    TOUCH_HIT_TESTING_NONE_    = 0x2,
+    TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_  = 0x0,
+    TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ = 0xFFF,
+};
+
+struct TOUCH_HIT_TESTING_INPUT_ {
+    uint32_t pointerId;
+    POINT point;
+    RECT boundingBox;
+    RECT nonOccludedBoundingBox;
+    uint32_t orientation;
+};
+static_assert(sizeof(TOUCH_HIT_TESTING_INPUT_) == 48, "TOUCH_HIT_TESTING_INPUT ABI size");
+
+struct TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ {
+    uint16_t score;
+    POINT adjustedPoint;
+};
+static_assert(sizeof(TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_) == 12 &&
+              offsetof(TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_, adjustedPoint) == 4,
+              "TOUCH_HIT_TESTING_PROXIMITY_EVALUATION ABI size");
+
+static WINAPI BOOL tt_RegisterTouchHitTestingWindow(HWND hwnd, ULONG value)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (value != TOUCH_HIT_TESTING_DEFAULT_ && value != TOUCH_HIT_TESTING_CLIENT_ && value != TOUCH_HIT_TESTING_NONE_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    __atomic_store_n(&w->touch_hit_testing, (uint8_t)value, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
+                                              const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
+                                              TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)
+{
+    if (!controlBoundingBox || !pHitTestingInput || !pProximityEvaluation) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (controlBoundingBox->left > controlBoundingBox->right || controlBoundingBox->top > controlBoundingBox->bottom) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    POINT pt = pHitTestingInput->point;
+    if (controlBoundingBox->left == controlBoundingBox->right || controlBoundingBox->top == controlBoundingBox->bottom) {
+        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+        pProximityEvaluation->adjustedPoint = pt;
+        return TRUE;
+    }
+    if (pt.x >= controlBoundingBox->left && pt.x < controlBoundingBox->right &&
+        pt.y >= controlBoundingBox->top && pt.y < controlBoundingBox->bottom) {
+        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_;
+        pProximityEvaluation->adjustedPoint = pt;
+        return TRUE;
+    }
+    RECT tb = pHitTestingInput->nonOccludedBoundingBox;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) tb = pHitTestingInput->boundingBox;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) {
+        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+        pProximityEvaluation->adjustedPoint = pt;
+        return TRUE;
+    }
+    LONG ix0 = tb.left > controlBoundingBox->left ? tb.left : controlBoundingBox->left;
+    LONG iy0 = tb.top > controlBoundingBox->top ? tb.top : controlBoundingBox->top;
+    LONG ix1 = tb.right < controlBoundingBox->right ? tb.right : controlBoundingBox->right;
+    LONG iy1 = tb.bottom < controlBoundingBox->bottom ? tb.bottom : controlBoundingBox->bottom;
+    if (ix0 >= ix1 || iy0 >= iy1) {
+        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+        pProximityEvaluation->adjustedPoint = pt;
+        return TRUE;
+    }
+    POINT adj = {
+        pt.x < ix0 ? ix0 : (pt.x >= ix1 ? ix1 - 1 : pt.x),
+        pt.y < iy0 ? iy0 : (pt.y >= iy1 ? iy1 - 1 : pt.y),
+    };
+    double dx = (double)(adj.x - pt.x);
+    double dy = (double)(adj.y - pt.y);
+    double dist = sqrt(dx * dx + dy * dy);
+    double rx = (double)(tb.right - tb.left) * 0.5;
+    double ry = (double)(tb.bottom - tb.top) * 0.5;
+    double radius = sqrt(rx * rx + ry * ry);
+    int score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
+    if (radius > 0.0) {
+        double frac = dist / radius;
+        if (frac > 1.0) frac = 1.0;
+        score = (int)(frac * (double)(TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1) + 0.5);
+        if (score < 1) score = 1;
+        if (score >= TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_) score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
+    }
+    pProximityEvaluation->score = (uint16_t)score;
+    pProximityEvaluation->adjustedPoint = adj;
+    return TRUE;
+}
+
+static WINAPI LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
+                                                                const TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)
+{
+    if (!pHitTestingInput || !pProximityEvaluation) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    uint32_t score = pProximityEvaluation->score;
+    if (score > TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_) score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+    int64_t dx64 = (int64_t)pProximityEvaluation->adjustedPoint.x - (int64_t)pHitTestingInput->point.x;
+    int64_t dy64 = (int64_t)pProximityEvaluation->adjustedPoint.y - (int64_t)pHitTestingInput->point.y;
+    if (dx64 < -512) dx64 = -512;
+    else if (dx64 > 511) dx64 = 511;
+    if (dy64 < -512) dy64 = -512;
+    else if (dy64 > 511) dy64 = 511;
+    uint32_t packed = (score & 0xFFFu) | (((uint32_t)(int32_t)dx64 & 0x3FFu) << 12) | (((uint32_t)(int32_t)dy64 & 0x3FFu) << 22);
+    return (LRESULT)(ULONG_PTR)packed;
+}
+
 TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
     TT_X(AllowSetForegroundWindow),
     TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow), TT_X(GetCurrentMonitorTopologyId),
@@ -1184,4 +1330,4 @@ TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW
     TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx), TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect),
     TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect), TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect),
     TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW), TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW),
-    TT_X(IsCharLowerW))
+    TT_X(IsCharLowerW), TT_X(RegisterTouchHitTestingWindow), TT_X(EvaluateProximityToRect), TT_X(PackTouchHitTestingProximityEvaluation))

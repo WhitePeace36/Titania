@@ -156,6 +156,15 @@ typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result
                          void *xbuf;           /* LB_GETTEXT / CB_GETLBTEXT of another process: the text the receiver made (malloc) */
                          void *xpend; size_t xpend_n;   /* the reply the receiving thread could not send (the socket was full): its connection thread sends it */
                        } tt_sent;
+struct tt_input_src_ent { uint16_t kind; uint8_t device, origin; };
+enum { TT_SRC_MOUSEBTN = 1, TT_SRC_KEYBOARD = 2, TT_SRC_RAWINPUT = 3, TT_SRC_MOUSEMOVE = 4 };
+enum {
+    IMDT_UNAVAILABLE_ = 0x00, IMDT_KEYBOARD_ = 0x01, IMDT_MOUSE_ = 0x02,
+    IMDT_TOUCH_ = 0x04, IMDT_PEN_ = 0x08, IMDT_TOUCHPAD_ = 0x10,
+};
+enum {
+    IMO_UNAVAILABLE_ = 0x00, IMO_HARDWARE_ = 0x01, IMO_INJECTED_ = 0x02, IMO_SYSTEM_ = 0x04,
+};
 struct tt_msgq {
     pthread_mutex_t lock;
     MSG ring[QMAX];
@@ -165,6 +174,8 @@ struct tt_msgq {
     uint32_t pointer_frame_id[QMAX]; /* pointer frameId for QS_POINTER_ entries (0 for non-pointer messages) */
     LPARAM extra[QMAX];        /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
     int head, tail;
+    tt_input_src_ent src_ring[64]; /* per-thread input message source history (GetCurrentInputMessageSource) */
+    uint8_t src_head, src_tail;
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
@@ -294,6 +305,14 @@ bool hwnd_matches(HWND filter, HWND h);
 extern __thread ULONG_PTR injected_extra;
 extern __thread LPARAM last_msg_extra;
 extern __thread bool in_send_input;
+extern __thread bool in_system_cursor_move;
+extern __thread uint32_t cur_input_src_device;
+extern __thread uint32_t cur_input_src_origin;
+void mouse_move_record(LONG x, LONG y, ULONG_PTR extra);
+void input_source_enqueue(tt_thread *t, uint16_t kind, uint8_t device, uint8_t origin);
+bool input_source_peek(tt_thread *t, uint16_t kind, uint8_t *device, uint8_t *origin);
+bool input_source_pop(tt_thread *t, uint16_t kind, uint8_t *device, uint8_t *origin);
+LRESULT call_wndproc_dispatch(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode);
 bool is_descendant(const tt_window *c, HWND root);
 uint64_t key_chars_pack(const WCHAR *c, int n, bool dead, bool sys);
 bool key_class(uint16_t qs, UINT msg);
@@ -468,6 +487,7 @@ static inline void cursor_pos_store(LONG x, LONG y)
 {
     uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
     __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
+    mouse_move_record(x, y, in_send_input ? injected_extra : 0);
 }
 struct queue_ref {
     struct tt_msgq *q;
@@ -546,6 +566,7 @@ static inline bool takes_unicode(const tt_window *w, const void *p, bool unicode
 static inline bool proc_is_handle(const void *p) { return ((uintptr_t)p >> 16) == 0xFFFF; }
 static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
 {
+    if (slot == MAP_DISPATCH) return call_wndproc_dispatch(w, m, wp, lp, from_unicode);
     if (!w || !w->proc) return 0;
     WNDPROC p = w->proc;
     if (__builtin_expect(xlate_msg(m), 0)) {

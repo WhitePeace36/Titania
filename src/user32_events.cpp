@@ -56,7 +56,8 @@ void tt_user_on_grab_end(tt_window *w)
         clear_mouse_buttons();
         if (tt_window *t = tt_window_get(c)) {
             POINT p = cursor_pos_get(); LONG ox, oy; client_origin(t, &ox, &oy);
-            queue_input(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF)));
+            if (queue_input(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF))))
+                input_source_enqueue(t->thread, TT_SRC_MOUSEBTN, IMDT_MOUSE_, IMO_SYSTEM_);
         }
     }
     if (w->thread) tt_thread_wake_msg(w->thread);
@@ -553,6 +554,112 @@ static uint32_t raw_next = 1;
 pthread_mutex_t tt_user32::raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static double raw_acc_x, raw_acc_y;
 __thread bool tt_user32::in_send_input;                         /* raw input from SendInput carries its dwExtraInfo */
+__thread bool tt_user32::in_system_cursor_move;                 /* SetCursorPos / ClipCursor generated WM_MOUSEMOVE */
+__thread uint32_t tt_user32::cur_input_src_device;              /* per-thread GetCurrentInputMessageSource deviceType */
+__thread uint32_t tt_user32::cur_input_src_origin;              /* per-thread GetCurrentInputMessageSource originId */
+
+void tt_user32::input_source_enqueue(tt_thread *t, uint16_t kind, uint8_t device, uint8_t origin)
+{
+    if (!t) return;
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return;
+    pthread_mutex_lock(&q->lock);
+    if (kind == TT_SRC_MOUSEMOVE) {
+        for (uint8_t i = q->src_tail; i != q->src_head; ) {
+            i = (uint8_t)((i + 63) & 63);
+            if (q->src_ring[i].kind == TT_SRC_MOUSEMOVE) {
+                q->src_ring[i].device = device;
+                q->src_ring[i].origin = origin;
+                pthread_mutex_unlock(&q->lock);
+                return;
+            }
+            if (q->src_ring[i].kind == TT_SRC_MOUSEBTN) break;
+        }
+    }
+    uint8_t next = (uint8_t)((q->src_tail + 1) & 63);
+    if (next == q->src_head) q->src_head = (uint8_t)((q->src_head + 1) & 63);
+    q->src_ring[q->src_tail] = { kind, device, origin };
+    q->src_tail = next;
+    pthread_mutex_unlock(&q->lock);
+}
+
+bool tt_user32::input_source_peek(tt_thread *t, uint16_t kind, uint8_t *device, uint8_t *origin)
+{
+    if (!t) return false;
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return false;
+    pthread_mutex_lock(&q->lock);
+    for (uint8_t i = q->src_head; i != q->src_tail; i = (uint8_t)((i + 1) & 63)) {
+        if (q->src_ring[i].kind == kind) {
+            if (device) *device = q->src_ring[i].device;
+            if (origin) *origin = q->src_ring[i].origin;
+            pthread_mutex_unlock(&q->lock);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(&q->lock);
+    return false;
+}
+
+bool tt_user32::input_source_pop(tt_thread *t, uint16_t kind, uint8_t *device, uint8_t *origin)
+{
+    if (!t) return false;
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return false;
+    pthread_mutex_lock(&q->lock);
+    for (uint8_t i = q->src_head; i != q->src_tail; i = (uint8_t)((i + 1) & 63)) {
+        if (q->src_ring[i].kind == kind) {
+            if (device) *device = q->src_ring[i].device;
+            if (origin) *origin = q->src_ring[i].origin;
+            for (uint8_t j = i; ; ) {
+                uint8_t nxt = (uint8_t)((j + 1) & 63);
+                if (nxt == q->src_tail) { q->src_tail = j; break; }
+                q->src_ring[j] = q->src_ring[nxt];
+                j = nxt;
+            }
+            pthread_mutex_unlock(&q->lock);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(&q->lock);
+    return false;
+}
+
+LRESULT tt_user32::call_wndproc_dispatch(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode)
+{
+    if (!w || !w->proc) return 0;
+    uint32_t prev_dev = cur_input_src_device, prev_org = cur_input_src_origin;
+    uint8_t dev = IMDT_UNAVAILABLE_, org = IMO_UNAVAILABLE_;
+    if (m == WM_MOUSEMOVE || m == 0x00A0 /* WM_NCMOUSEMOVE */) {
+        input_source_pop(tt_ensure_thread(), TT_SRC_MOUSEMOVE, &dev, &org);
+    } else if ((m >= 0x0201 && m <= 0x020E) || (m >= 0x00A1 && m <= 0x00AD)) {
+        input_source_pop(tt_ensure_thread(), TT_SRC_MOUSEBTN, &dev, &org);
+    } else if (m >= 0x0100 && m <= 0x0109) {
+        input_source_pop(tt_ensure_thread(), TT_SRC_KEYBOARD, &dev, &org);
+    } else if (m == WM_INPUT) {
+        input_source_pop(tt_ensure_thread(), TT_SRC_RAWINPUT, &dev, &org);
+    } else if (m == 0x0240 /* WM_TOUCH */ || (m >= 0x0241 && m <= 0x0257 /* WM_POINTER* */)) {
+        dev = IMDT_TOUCH_;
+        org = IMO_HARDWARE_;
+    }
+    cur_input_src_device = dev;
+    cur_input_src_origin = org;
+    WNDPROC p = w->proc;
+    LRESULT r;
+    if (__builtin_expect(xlate_msg(m), 0)) {
+        bool to = takes_unicode(w, (const void *)p, w->proc_unicode, m);
+        if (to != from_unicode) r = call_wndproc_xlate(w, p, m, wp, lp, to, MAP_DISPATCH);
+        else r = call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
+    } else {
+        r = call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
+    }
+    cur_input_src_device = prev_dev;
+    cur_input_src_origin = prev_org;
+    return r;
+}
 
 static HANDLE raw_push_locked(const RAWINPUT *ri)           /* raw_lock held */
 {
@@ -678,7 +785,9 @@ void tt_user32::post_raw(RAWINPUT *ri)
     if (!t) return;
     ri->wParam = fg ? 0 /* RIM_INPUT */ : 1 /* RIM_INPUTSINK */;
     if (in_send_input) { if (ri->dwType == 0) ri->d.mouse.ulExtraInformation = (ULONG)injected_extra; else ri->d.kb.ExtraInformation = (ULONG)injected_extra; }
-    queue_raw(t->thread, t->hwnd, ri);
+    if (queue_raw(t->thread, t->hwnd, ri))
+        input_source_enqueue(t->thread, TT_SRC_RAWINPUT, ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_,
+                             in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_);
 }
 /* RIDEV_NOLEGACY: the device makes no window messages (WM_KEY*, WM_CHAR; WM_MOUSEMOVE, buttons, wheel,
  * also the WM_MOUSEMOVE of SetCursorPos), as in Wine's Windows-verified tests (bug: they all came) */
@@ -734,7 +843,8 @@ static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool 
     LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
     UINT km = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
     if (tt_xembed_route_key(focus_hwnd, km, generic_vk(vk), lp, xc)) return;   /* the focus is in a child of another process */
-    queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), generic_vk(vk), lp, false, xc);
+    if (queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), generic_vk(vk), lp, false, xc))
+        input_source_enqueue(w->thread, TT_SRC_KEYBOARD, IMDT_KEYBOARD_, in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_);
 }
 static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was)
 {
@@ -784,7 +894,12 @@ static uint64_t key_chars(HANDLE hkl, uint32_t evdev, uint8_t vk, uint32_t utf32
  * then saw, and an A loop on a builtin control got UTF-16 codes from GetMessageA) */
 void tt_user32::post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
-    for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, msg, c[i], lp);
+    uint8_t dev = IMDT_UNAVAILABLE_, org = IMO_UNAVAILABLE_;
+    bool has_src = input_source_peek(w->thread, TT_SRC_KEYBOARD, &dev, &org);
+    for (int i = 0; i < n; i++) {
+        if (queue_post(w->thread, w->hwnd, msg, c[i], lp) && has_src)
+            input_source_enqueue(w->thread, TT_SRC_KEYBOARD, dev, org);
+    }
 }
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
@@ -987,7 +1102,10 @@ void tt_user32::post_mouse(tt_window *w, UINT msg, WPARAM extra)
     if (!t) return;
     LONG ox, oy; client_origin(t, &ox, &oy);
     LPARAM lp = (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF));
-    queue_input(t->thread, t->hwnd, msg, mouse_keys() | extra, lp, hw);
+    if (queue_input(t->thread, t->hwnd, msg, mouse_keys() | extra, lp, hw)) {
+        uint8_t org = in_send_input ? IMO_INJECTED_ : (in_system_cursor_move ? IMO_SYSTEM_ : IMO_HARDWARE_);
+        input_source_enqueue(t->thread, msg == WM_MOUSEMOVE ? TT_SRC_MOUSEMOVE : TT_SRC_MOUSEBTN, IMDT_MOUSE_, org);
+    }
 }
 
 void tt_user_on_pointer_enter(tt_window *w, bool entered)
@@ -1072,7 +1190,8 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
     if (!t || raw_nolegacy(raw_mouse_rt)) return;
     LPARAM lp = (LPARAM)(((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF));   /* wheel uses screen coords */
-    queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp);
+    if (queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp))
+        input_source_enqueue(t->thread, TT_SRC_MOUSEBTN, IMDT_MOUSE_, in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_);
 }
 
 TT_EXPORTS("user32", user32_events, TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), TT_X(CallWindowProcA), TT_X(RegisterHotKey),

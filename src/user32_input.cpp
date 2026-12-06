@@ -399,7 +399,10 @@ static void cursor_moved(POINT old, POINT cur)
     if (old.x == cur.x && old.y == cur.y) return;
     tt_window *t = cursor_root(cur);
     if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
+    bool prev_sys = in_system_cursor_move;
+    in_system_cursor_move = true;
     post_mouse(t, WM_MOUSEMOVE, 0);
+    in_system_cursor_move = prev_sys;
 }
 WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
 {
@@ -698,10 +701,132 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
 }
 /* ICONINFO { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; }: 32 bytes on x64, 20 on x86 */
 
+/* ------------------------------------------------------------------ GetMouseMovePointsEx & GetCurrentInputMessageSource */
+
+struct MOUSEMOVEPOINT_ {
+    int x;
+    int y;
+    DWORD time;
+    ULONG_PTR dwExtraInfo;
+};
+static_assert(sizeof(MOUSEMOVEPOINT_) == (TT_64 ? 24 : 16), "MOUSEMOVEPOINT ABI size");
+
+struct INPUT_MESSAGE_SOURCE_ {
+    DWORD deviceType;
+    DWORD originId;
+};
+static_assert(sizeof(INPUT_MESSAGE_SOURCE_) == 8, "INPUT_MESSAGE_SOURCE ABI size");
+
+enum { MMOVE_RING = 64, GMMP_USE_DISPLAY_POINTS_ = 1, GMMP_USE_HIGH_RESOLUTION_POINTS_ = 2, ERROR_POINT_NOT_FOUND_ = 1171 };
+
+static pthread_mutex_t mmove_lock = PTHREAD_MUTEX_INITIALIZER;
+static MOUSEMOVEPOINT_ mmove_ring[MMOVE_RING];
+static uint32_t mmove_head;   /* next write slot (modulo MMOVE_RING) */
+static uint32_t mmove_count;  /* number of valid points in ring (0..MMOVE_RING) */
+
+void tt_user32::mouse_move_record(LONG x, LONG y, ULONG_PTR extra)
+{
+    DWORD t = msg_time();
+    pthread_mutex_lock(&mmove_lock);
+    mmove_ring[mmove_head] = { (int)x, (int)y, t, extra };
+    mmove_head = (mmove_head + 1u) % MMOVE_RING;
+    if (mmove_count < MMOVE_RING) mmove_count++;
+    pthread_mutex_unlock(&mmove_lock);
+}
+
+static int scale_hires_coord(int coord, LONG origin, int64_t extent)
+{
+    if (extent <= 1) return 0;
+    int64_t r = ((int64_t)(coord - origin) * 65535 + (extent - 1) / 2) / (extent - 1);
+    if (r < 0) r = 0;
+    if (r > 65535) r = 65535;
+    return (int)r;
+}
+
+static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MOUSEMOVEPOINT_ *lpptBuf, int nBufPoints, DWORD resolution)
+{
+    if (cbSize != sizeof(MOUSEMOVEPOINT_) || nBufPoints < 0 || nBufPoints > MMOVE_RING) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    if (!lppt || (nBufPoints > 0 && !lpptBuf)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return -1;
+    }
+    if (resolution != GMMP_USE_DISPLAY_POINTS_ && resolution != GMMP_USE_HIGH_RESOLUTION_POINTS_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    MOUSEMOVEPOINT_ snap[MMOVE_RING];
+    uint32_t cnt = 0;
+    pthread_mutex_lock(&mmove_lock);
+    cnt = mmove_count;
+    for (uint32_t age = 0; age < cnt; age++) {
+        uint32_t idx = (mmove_head + MMOVE_RING - 1u - age) % MMOVE_RING;
+        snap[age] = mmove_ring[idx];
+    }
+    pthread_mutex_unlock(&mmove_lock);
+
+    RECT v = monitor_rect(0);
+    for (int i = 1; i < tt_wl_monitor_count(); i++) {
+        RECT m = monitor_rect(i);
+        if (m.left < v.left) v.left = m.left;
+        if (m.top < v.top) v.top = m.top;
+        if (m.right > v.right) v.right = m.right;
+        if (m.bottom > v.bottom) v.bottom = m.bottom;
+    }
+    int64_t vw = (int64_t)v.right - v.left;
+    int64_t vh = (int64_t)v.bottom - v.top;
+
+    int match = -1;
+    for (uint32_t age = 0; age < cnt; age++) {
+        if (snap[age].x == lppt->x && snap[age].y == lppt->y && (!lppt->time || snap[age].time == lppt->time)) {
+            match = (int)age;
+            break;
+        }
+    }
+    if (match < 0 && resolution == GMMP_USE_HIGH_RESOLUTION_POINTS_) {
+        for (uint32_t age = 0; age < cnt; age++) {
+            int hx = scale_hires_coord(snap[age].x, v.left, vw);
+            int hy = scale_hires_coord(snap[age].y, v.top, vh);
+            if (hx == lppt->x && hy == lppt->y && (!lppt->time || snap[age].time == lppt->time)) {
+                match = (int)age;
+                break;
+            }
+        }
+    }
+    if (match < 0) {
+        tt_set_last_error(ERROR_POINT_NOT_FOUND_);
+        return -1;
+    }
+    int avail = (int)cnt - match;
+    int out_n = avail < nBufPoints ? avail : nBufPoints;
+    for (int i = 0; i < out_n; i++) {
+        MOUSEMOVEPOINT_ pt = snap[match + i];
+        if (resolution == GMMP_USE_HIGH_RESOLUTION_POINTS_) {
+            pt.x = scale_hires_coord(pt.x, v.left, vw);
+            pt.y = scale_hires_coord(pt.y, v.top, vh);
+        }
+        lpptBuf[i] = pt;
+    }
+    return out_n;
+}
+
+static WINAPI BOOL tt_GetCurrentInputMessageSource(INPUT_MESSAGE_SOURCE_ *src)
+{
+    if (!src) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    src->deviceType = cur_input_src_device;
+    src->originId = cur_input_src_origin;
+    return TRUE;
+}
+
 TT_EXPORTS("user32", user32_input, TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(DrawIcon), TT_X(CopyImage), TT_X(GetAsyncKeyState), TT_X(GetKeyState),
     TT_X(GetKeyboardState), TT_X(SetKeyboardState), TT_X(MapVirtualKeyW), TT_X(MapVirtualKeyExW), TT_X(MapVirtualKeyA), TT_X(MapVirtualKeyExA),
     TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout), TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout),
     TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA), TT_X(VkKeyScanExW),
     TT_X(ToUnicode), TT_X(ToUnicodeEx), TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos),
     { "SetPhysicalCursorPos", (void *)tt_SetCursorPos }, TT_X(ClipCursor), TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor),
-    TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA))
+    TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA), TT_X(GetMouseMovePointsEx), TT_X(GetCurrentInputMessageSource))
