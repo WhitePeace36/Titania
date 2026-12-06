@@ -1739,10 +1739,38 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     }
     return sizeof *mbi;
 }
+extern "C" const void *tt_builtin_thunk_target(const void *);
+static void trace_virtual_query_builtin(const void *addr, const void *caller)
+{
+    void tt_trace_builtin_probe(const char *, const void *, const void *);
+    void tt_code_name(const void *, char *, size_t);
+    if (tt_code_is_titania(caller)) return;
+    /* Direct titania ELF / TITANIA_RELAY trampoline probes (outside every module image). */
+    tt_trace_builtin_probe("VirtualQuery", addr, caller);
+    /* In-image builtin PE .text thunks (universal compact builtin EATs, e.g. gdi32.dll+0x...). */
+    bool in_builtin = false;
+    {
+        tt::ModListRead rd;
+        tt_module *m = tt_find_module_by_addr(addr);
+        in_builtin = m && m->builtin;
+    }
+    if (in_builtin) {
+        const void *target = tt_builtin_thunk_target(addr);
+        if (target != addr && tt_code_is_titania(target)) {
+            static int thunk_n;
+            if (__atomic_fetch_add(&thunk_n, 1, __ATOMIC_RELAXED) < 50) {
+                char c[96], a[96];
+                tt_code_name(caller, c, sizeof c);
+                tt_code_name(addr, a, sizeof a);
+                tt_log("VirtualQuery(%s) from %s: an address of a builtin function (in-image thunk)\n", a, c);
+            }
+        }
+    }
+}
 static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
 {
     DWORD e;
-    if (tt_debug) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("VirtualQuery", addr, __builtin_return_address(0)); }
+    if (__builtin_expect(tt_debug, 0)) trace_virtual_query_builtin(addr, __builtin_return_address(0));
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
     if (!r) tt_set_last_error(e);
     return r;
