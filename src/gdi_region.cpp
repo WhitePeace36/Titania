@@ -380,17 +380,51 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
     if (!dc || !r) return -1;
-    if (which == 4 /* SYSRGN: the visible area in screen coordinates */) {
+    switch (which) {
+    case 1:   /* CLIPRGN */
+        if (!dc->s.clip) return 0;
+        pixman_region32_copy(&r->r, &dc->s.clip->r);
+        return 1;
+    case 2:   /* METARGN */
+        if (!dc->s.meta) return 0;
+        pixman_region32_copy(&r->r, &dc->s.meta->r);
+        return 1;
+    case 3:   /* APIRGN: intersection of clip and meta */
+        if (!dc->s.clip && !dc->s.meta) return 0;
+        if (dc->s.clip && dc->s.meta) pixman_region32_intersect(&r->r, &dc->s.clip->r, &dc->s.meta->r);
+        else pixman_region32_copy(&r->r, dc->s.clip ? &dc->s.clip->r : &dc->s.meta->r);
+        return 1;
+    case 4:   /* SYSRGN: the visible area in screen coordinates */
         pixman_region32_fini(&r->r);
         pixman_region32_init_rect(&r->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
         return 1;
+    default:
+        return -1;
     }
-    if (!dc->s.clip) return 0;
-    pixman_region32_copy(&r->r, &dc->s.clip->r);
+}
+static WINAPI int tt_GetMetaRgn(HDC h, HGDIOBJ rgn)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc || !r) return -1;
+    if (!dc->s.meta) return 0;
+    pixman_region32_copy(&r->r, &dc->s.meta->r);
     return 1;
 }
-static WINAPI int tt_GetMetaRgn(HDC h, HGDIOBJ rgn) { (void)h; (void)rgn; return 0; }
-static WINAPI int tt_SetMetaRgn(HDC h) { return clip_type(gdi_get_dc(h)); }
+static WINAPI int tt_SetMetaRgn(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0;
+    if (dc->s.clip) {
+        if (dc->s.meta) {
+            pixman_region32_intersect(&dc->s.meta->r, &dc->s.meta->r, &dc->s.clip->r);
+            delete dc->s.clip;
+        } else {
+            dc->s.meta = dc->s.clip;
+        }
+        dc->s.clip = nullptr;
+    }
+    return clip_type(dc);
+}
 static WINAPI BOOL tt_PtVisible(HDC h, int x, int y)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -748,8 +782,16 @@ static WINAPI BOOL tt_GdiFlush(void)
     dispatch_presents(jobs);
     return TRUE;
 }
-static WINAPI DWORD tt_GdiSetBatchLimit(DWORD n) { (void)n; return 1; }
-static WINAPI DWORD tt_GdiGetBatchLimit(void) { return 1; }
+static __thread DWORD gdi_batch_limit = 20;
+static WINAPI DWORD tt_GdiGetBatchLimit(void) { return gdi_batch_limit; }
+static WINAPI DWORD tt_GdiSetBatchLimit(DWORD n)
+{
+    if (n > 20) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    DWORD prev = gdi_batch_limit;
+    gdi_batch_limit = n ? n : 20;
+    if (gdi_batch_limit == 1) tt_GdiFlush();
+    return prev;
+}
 /* GdiInitializeLanguagePack: Windows loads LPK (complex-script layout) here; Chromium calls it before its sandbox
  * lockdown. Titania's text layout is always present: success (non-zero), any argument */
 static WINAPI DWORD tt_GdiInitializeLanguagePack(DWORD arg) { (void)arg; return TRUE; }

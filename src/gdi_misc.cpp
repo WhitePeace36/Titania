@@ -401,8 +401,43 @@ static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, vo
     if (esc == 8 && in && n >= 4) return print_escape_supported(*(const int *)in) ? 1 : 0;   /* QUERYESCSUPPORT */
     return 0;
 }
-static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name)
+{
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    {
+        gdi_guard g;
+        if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
+    static const char16_t path[] = u"C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+    static_assert(sizeof(char16_t) == sizeof(WCHAR), "WCHAR size");
+    const DWORD need = (DWORD)(sizeof path / sizeof path[0]);
+    if (!name || *n < need) {
+        *n = need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(name, path, sizeof path);
+    *n = need;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
+{
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    {
+        gdi_guard g;
+        if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
+    static const char path[] = "C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+    const DWORD need = (DWORD)sizeof path;
+    if (!name || *n < need) {
+        *n = need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(name, path, sizeof path);
+    *n = need;
+    return TRUE;
+}
 static WINAPI int tt_SetICMMode(HDC h, int m) { (void)h; return m == 1 ? 1 : 0; }
 /* Gamma ramps. Wayland gives ordinary clients no gamma control, and Titania never changes the user's
    display gamma globally, so the ramp in effect is always the identity: GetDeviceGammaRamp reports it,

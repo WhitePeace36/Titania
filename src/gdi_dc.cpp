@@ -27,6 +27,7 @@ static void state_release(gdi_dcstate &s)
 {
     for (HGDIOBJ h : { s.pen, s.brush, s.font, s.palette }) deselect(gdi_get(h));
     if (s.clip) { delete s.clip; s.clip = nullptr; }
+    if (s.meta) { delete s.meta; s.meta = nullptr; }
 }
 gdi_region *tt_gdi::region_copy(const gdi_region *r)
 {
@@ -197,6 +198,7 @@ static WINAPI int tt_SaveDC(HDC h)
     if (dc->mf) tt_mf_int(dc, MF_SAVEDC, 0);
     gdi_dcstate c = dc->s;
     c.clip = region_copy(dc->s.clip);
+    c.meta = region_copy(dc->s.meta);
     for (HGDIOBJ o : { c.pen, c.brush, c.font, c.palette }) select_ref(o);
     dc->saved.push_back(c);
     return (int)dc->saved.size();
@@ -644,11 +646,12 @@ void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out)
     int x1 = std::min<int>(sw, dc->origin.x + dc->vis.right), y1 = std::min<int>(sh, dc->origin.y + dc->vis.bottom);
     pixman_region32_init_rect(out, x0, y0, (unsigned)std::max(0, x1 - x0), (unsigned)std::max(0, y1 - y0));
     if (dc->visrgn) pixman_region32_intersect(out, out, dc->visrgn);   /* window DCs: children, siblings, the update region */
-    if (dc->s.clip) {
-        /* Translate the bounded surface rect out instead of dc->s.clip->r so INT_MAX/INT_MIN
+    if (dc->s.clip || dc->s.meta) {
+        /* Translate the bounded surface rect out instead of dc->s.clip->r / dc->s.meta->r so INT_MAX/INT_MIN
          * clip regions on child windows cannot overflow pixman_region32_translate (also avoids copying clip). */
         pixman_region32_translate(out, -dc->origin.x, -dc->origin.y);
-        pixman_region32_intersect(out, out, &dc->s.clip->r);
+        if (dc->s.clip) pixman_region32_intersect(out, out, &dc->s.clip->r);
+        if (dc->s.meta) pixman_region32_intersect(out, out, &dc->s.meta->r);
         pixman_region32_translate(out, dc->origin.x, dc->origin.y);
     }
 }

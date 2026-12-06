@@ -98,6 +98,7 @@ struct gdi_dcstate {
     POINT brush_org = {};
     double cur_x = 0, cur_y = 0;   /* current position, logical */
     gdi_region *clip = nullptr;    /* application clip region, device coordinates (owned copy) */
+    gdi_region *meta = nullptr;    /* meta region (SetMetaRgn/GetMetaRgn), device coordinates (owned copy) */
 };
 
 struct gdi_dc : gdi_obj {
