@@ -316,11 +316,11 @@ static void test_vidpn_owner(void)
         typedef LONG (WINAPI *share_fn)(UINT, const UINT *, void *, DWORD, HANDLE *);
         share_fn share = (share_fn)(void *)GetProcAddress(g, "D3DKMTShareObjects");
         HANDLE shared = NULL;
-        CHECK(share && share(0, NULL, NULL, 0, &shared) == (LONG)0xC00000BB);
+        CHECK(share && share(0, NULL, NULL, 0, &shared) == (LONG)0xC000000D);
 #ifdef __i386__
         if (share) {
             unsigned a[5] = { 0, 0, 0, 0, (unsigned)(uintptr_t)&shared }, eax = 0;
-            CHECK(abi32_esp_drift((const void *)share, a, 5, 0, &eax) == 0 && eax == 0xC00000BBu);
+            CHECK(abi32_esp_drift((const void *)share, a, 5, 0, &eax) == 0 && eax == 0xC000000Du);
         }
 #endif
     }
