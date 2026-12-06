@@ -183,7 +183,7 @@ WINAPI void tt_user32::tt_PostQuitMessage(int code)
     q->quit = true; q->quit_code = code;
     pthread_mutex_unlock(&q->lock);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_POSTED_, __ATOMIC_RELEASE);
-    tt_thread_wake(q->owner);
+    tt_thread_wake_msg(q->owner);
 }
 
 static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
@@ -631,9 +631,14 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
 static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
+    if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
+    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-        if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
+        if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) {
+            __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+            return m->message != WM_QUIT;
+        }
         int64_t t = next_timer_ms();
         struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
@@ -860,7 +865,7 @@ static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void
     t->hwnd = h; t->id = id; t->ms = ms; t->due = now_ms() + t->ms; t->proc = proc;
     timers_changed_locked(q);
     pthread_mutex_unlock(&q->lock);
-    tt_thread_wake(q->owner);
+    tt_thread_wake_msg(q->owner);
     return id ? id : 1;
 }
 static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)

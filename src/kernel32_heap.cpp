@@ -119,6 +119,7 @@ struct xheap {
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
     xseg *spare;
+    xseg *dead_segs;                   /* empty extra segments unlinked under h->lock, VirtualFree'd after unlock */
     size_t keep;
     DWORD flags;
     bool fixed;
@@ -168,7 +169,21 @@ static inline bool xh_enter(xheap *h)
     pthread_mutex_lock(&h->lock);
     return true;
 }
-static inline void xh_leave(xheap *h, bool taken) { if (taken) pthread_mutex_unlock(&h->lock); }
+static __attribute__((noinline, cold)) void xh_free_dead(xseg *s)
+{
+    while (s) {
+        xseg *next = s->next;
+        tt_VirtualFree(s, 0, MEM_RELEASE);
+        s = next;
+    }
+}
+static inline void xh_leave(xheap *h, bool taken)
+{
+    xseg *dead = h->dead_segs;
+    if (dead) h->dead_segs = NULL;
+    if (taken) pthread_mutex_unlock(&h->lock);
+    if (__builtin_expect(dead != NULL, 0)) xh_free_dead(dead);
+}
 static inline unsigned xh_bin(size_t sz)
 {
     if (sz < 1024) return (unsigned)(sz >> 4);
@@ -375,7 +390,9 @@ static void xh_release(xheap *h, xchunk *c)
     if (s && (h->spare || s->size > h->keep)) {
         s->prev->next = s->next;
         if (s->next) s->next->prev = s->prev;
-        tt_VirtualFree(s, 0, MEM_RELEASE);
+        s->prev = NULL;
+        s->next = h->dead_segs;
+        h->dead_segs = s;
     } else {
         if (s) h->spare = s;
         xh_link(h, c);

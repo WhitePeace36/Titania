@@ -67,6 +67,85 @@ volatile uint32_t tt_kuser_unbiased[3];         /* the unbiased interrupt time a
 static uint64_t bias_100ns, unbiased_last;      /* under update_lock */
 static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
+tt_qpc_tsc tt_qpc_tsc_state;                    /* seqlock for leaf ms_abi invariant-TSC QPC */
+
+#ifdef __x86_64__
+static bool tsc_enabled;                        /* invariant TSC present and no clock/suspend test overrides */
+static uint64_t tsc_cal0, raw_ns_cal0;          /* startup calibration baseline (CLOCK_MONOTONIC_RAW) */
+static uint64_t tsc_base_mul, tsc_max_dtsc;     /* calibrated (10000000 << 40) / tsc_hz and validity window */
+static uint64_t tsc_prev_tsc0, tsc_prev_boot0, tsc_prev_mul;
+static int tsc_refine_stage;                    /* 0: uncalibrated, 1..3: refined at 5 ms / 50 ms / 250 ms / 1 s */
+
+static bool has_invariant_tsc(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    __asm__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u));
+    if (eax < 0x80000007u) return false;
+    __asm__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000007u));
+    return (edx & (1u << 8)) != 0;
+}
+static inline uint64_t read_tsc_ordered(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+static uint64_t raw_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_100ns)
+{
+    if (!tsc_enabled || __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) return;
+    static const uint64_t stage_ns[4] = { 5000000ull, 50000000ull, 250000000ull, 1000000000ull };
+    if (tsc_refine_stage < 4) {
+        uint64_t rnow = raw_mono_ns();
+        uint64_t dns = rnow - raw_ns_cal0;
+        if (dns >= stage_ns[tsc_refine_stage]) {
+            uint64_t dtsc = tsc_now - tsc_cal0;
+            if (dtsc > 0) {
+                uint64_t hz = (uint64_t)(((__uint128_t)dtsc * 1000000000ull) / dns);
+                if (hz >= 100000000ull && hz <= 20000000000ull) {
+                    tsc_base_mul = (uint64_t)(((__uint128_t)10000000ull << 40) / hz);
+                    uint64_t win_ms = (uint64_t)default_us / 1000 * 4;
+                    if (win_ms < 100) win_ms = 100;
+                    if (win_ms > 2000) win_ms = 2000;
+                    tsc_max_dtsc = (hz / 1000) * win_ms;
+                }
+            }
+            tsc_refine_stage++;
+        }
+    }
+    if (!tsc_base_mul) return;
+    uint64_t new_boot0 = boot_100ns;
+    uint64_t cur_mul = tsc_base_mul;
+    if (tsc_prev_mul) {
+        uint64_t dtsc = tsc_now - tsc_prev_tsc0;
+        if (dtsc <= tsc_max_dtsc) {
+            uint64_t pred = tsc_prev_boot0 + (uint64_t)(((__uint128_t)dtsc * tsc_prev_mul) >> 40);
+            if (new_boot0 < pred && pred - new_boot0 < 5000) {
+                /* Keep strict monotonicity across small NTP/vDSO jitter while gently converging mul */
+                new_boot0 = pred;
+                cur_mul = tsc_base_mul - (tsc_base_mul >> 13);
+            }
+        }
+    }
+    tsc_prev_tsc0 = tsc_now;
+    tsc_prev_boot0 = new_boot0;
+    tsc_prev_mul = cur_mul;
+    uint32_t s = tt_qpc_tsc_state.seq;
+    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    tt_qpc_tsc_state.tsc0 = tsc_now;
+    tt_qpc_tsc_state.boot0_100ns = new_boot0;
+    tt_qpc_tsc_state.mul = cur_mul;
+    tt_qpc_tsc_state.max_dtsc = tsc_max_dtsc;
+    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_qpc_tsc_state.ready, 1, __ATOMIC_RELEASE);
+}
+#endif
 
 template <typename T> static void put(size_t off, T v) { memcpy(rw + off, &v, sizeof v); }
 /* KSYSTEM_TIME { LowPart, High1Time, High2Time }: High2Time, then LowPart and High1Time in one 64-bit
@@ -99,7 +178,13 @@ static void update_clocks(void)
      * when the cache disagrees with the clocks). Bugs: the check needed two MONOTONIC/BOOTTIME/MONOTONIC
      * readings within 200 ns each, which a clocksource that is a system call never delivers (the bias then
      * kept its value of before the suspend for good), and made up to 78 clock reads every tick there. */
+#ifdef __x86_64__
+    uint64_t tsc_sample = tsc_enabled ? read_tsc_ordered() : 0;
+#endif
     uint64_t it = tt_tick_100ns(), ub = tt_unbiased_100ns();
+#ifdef __x86_64__
+    if (tsc_enabled) qpc_tsc_update_locked(tsc_sample, it - tt_tick_offset_100ns);
+#endif
     uint64_t est = it > ub ? it - ub : 0;
     if (est > bias_100ns + 1000 || est + 1000 < bias_100ns) {
         int64_t bias = tt_suspend_bias_ns();
@@ -308,7 +393,21 @@ void tt_kuser_init(void)
      * the API then reads the clock itself (tt_kuser_mapped stays false) */
     const char *no = getenv("TITANIA_TEST_NO_TICK_UPDATER");   /* tests: the paths that cannot rely on the updater */
     if (no && no[0] == '1' && !no[1]) TT_TRACE("KUSER_SHARED_DATA: TITANIA_TEST_NO_TICK_UPDATER\n");
-    else if (!pthread_create(&t, &a, updater, nullptr)) tt_kuser_mapped = true;
-    else TT_TRACE("KUSER_SHARED_DATA: no updater thread, the clocks in the page are not kept current\n");
+    else {
+#ifdef __x86_64__
+        if (has_invariant_tsc() && !getenv("TITANIA_TEST_SUSPEND_OFFSET_MS") && !getenv("TITANIA_TEST_SLOW_CLOCK_US")) {
+            tsc_cal0 = read_tsc_ordered();
+            raw_ns_cal0 = raw_mono_ns();
+            tsc_enabled = true;
+        }
+#endif
+        if (!pthread_create(&t, &a, updater, nullptr)) tt_kuser_mapped = true;
+        else {
+#ifdef __x86_64__
+            tsc_enabled = false;
+#endif
+            TT_TRACE("KUSER_SHARED_DATA: no updater thread, the clocks in the page are not kept current\n");
+        }
+    }
     pthread_attr_destroy(&a);
 }

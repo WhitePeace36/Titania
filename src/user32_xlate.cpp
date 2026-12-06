@@ -266,7 +266,7 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
     pthread_mutex_unlock(&q->lock);
     if (drop) sent_free_unwaited(drop);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_SENDMESSAGE_, __ATOMIC_RELEASE);
-    tt_thread_wake(t);
+    tt_thread_wake_msg(t);
     if (__atomic_load_n(&q->xwaiting, __ATOMIC_SEQ_CST)) { uint64_t one = 1; ssize_t k = write(q->xwait_fd1 - 1, &one, sizeof one); (void)k; }   /* it waits for another process */
     return true;
 }
@@ -332,9 +332,11 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;
     int gave_up = 0;   /* 1 timeout, 2 the receiver went away */
     int d;
+    bool pump_sent_msg = !(flags & SMTO_BLOCK_);
+    if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     while (!(d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE))) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-        struct tt_msgq *mq = (flags & SMTO_BLOCK_) ? NULL : __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);   /* made by whoever sends to us first */
+        struct tt_msgq *mq = pump_sent_msg ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;   /* made by whoever sends to us first */
         if (mq && mq != &dead_queue && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); continue; }
         if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) break;
         long wait_ns = 5000000;
@@ -354,6 +356,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
          * a message not started yet is given up with its window (M5: the result was lost) */
         if ((w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished) { gave_up = 2; break; }
     }
+    if (pump_sent_msg) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     if (d == 4 || (gave_up && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 4)) {   /* dropped with the receiving thread's queue */
         free(s);
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);

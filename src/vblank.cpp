@@ -58,6 +58,7 @@ struct slot {
 slot slots[17];                    /* 16 monitors (wayland.cpp) + the headless one */
 pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event and mode change */
+uint32_t vblank_waiters;           /* threads currently blocked in tt_vblank_wait (Dekker-ordered with wake_word) */
 
 const int64_t min_period_ns = 500000, max_period_ns = 1000000000;   /* 2 kHz .. 1 Hz */
 
@@ -108,8 +109,9 @@ void write_begin(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAX
 void write_end(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE); }
 void wake_waiters(void)
 {
-    __atomic_add_fetch(&wake_word, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &wake_word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    __atomic_add_fetch(&wake_word, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vblank_waiters, __ATOMIC_SEQ_CST) > 0)
+        syscall(SYS_futex, &wake_word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
 
 /* under write_lock: the output's mode changed. The vblanks counted so far stay counted: the grid
@@ -280,6 +282,7 @@ void tt_vblank_wait(int mon, int64_t after_ns)
     tt_vblank_info v;
     tt_vblank_query(mon, after_ns, &v);
     const uint64_t count0 = v.count;
+    __atomic_add_fetch(&vblank_waiters, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t w = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
         int64_t now = mono_ns();
@@ -289,5 +292,6 @@ void tt_vblank_wait(int mon, int64_t after_ns)
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         syscall(SYS_futex, &wake_word, FUTEX_WAIT_BITSET_PRIVATE, w, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
+    __atomic_sub_fetch(&vblank_waiters, 1, __ATOMIC_RELEASE);
     if (slack > 1000) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);
 }

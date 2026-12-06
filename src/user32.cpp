@@ -150,9 +150,11 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             q->xc[last] = xc;
             q->pointer_frame_id[last] = pointer_frame_id;
             q->extra[last] = in_send_input ? (LPARAM)injected_extra : 0;
-            __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
+            uint32_t bit = qs_report(qs);
+            uint32_t prev_changed = __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
-            tt_thread_wake(t);
+            if (!(m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_ && (prev_changed & bit)))
+                tt_thread_wake_msg(t);
             return true;
         }
     }
@@ -196,7 +198,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
-    tt_thread_wake(t);
+    tt_thread_wake_msg(t);
     return true;
 }
 

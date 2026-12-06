@@ -148,45 +148,82 @@ static uint64_t now_filetime(void)
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + TICKS_1601_TO_1970;
 }
-/* QueryPerformanceCounter: CLOCK_BOOTTIME through the vDSO in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
- * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
- * and the interrupt time across a suspend (bug: it read CLOCK_MONOTONIC, which stops; after a resume QPC and
- * GetTickCount deltas disagreed by the time suspended. Wine reads CLOCK_MONOTONIC(_RAW)). Only the unbiased
- * interrupt time leaves the suspended time out. */
-static WINAPI BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)tt_qpc_100ns(); return TRUE; }
-static WINAPI BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
-/* GetTickCount, GetTickCount64 and timeGetTime read the interrupt-time clock through the vDSO (tt_tick_ms:
- * CLOCK_BOOTTIME, precise, not a _COARSE clock, which steps at the kernel's HZ). Like Windows' they count the
- * time the machine spent in sleep or hibernation (bug: they read CLOCK_MONOTONIC, which stops while the host
- * is suspended; Wine has the same bug). Windows reads KUSER_SHARED_DATA here; our page (kuser.cpp) is filled
- * from the same clock by a thread, and a busy game can delay a thread: a frame loop that moves its camera by
- * GetTickCount deltas must not stutter because the updater was late. The page serves code that reads
- * 0x7FFE0000 itself; it trails these functions by at most its period (1 ms) plus the updater's wake-up
- * latency. All three are the same millisecond counter, so GetTickCount() == (DWORD)GetTickCount64() ==
- * timeGetTime() at one instant. QPC is the same clock (include/titania.h); the unbiased interrupt time trails
- * both by the suspended time, which is the page's InterruptTimeBias. */
+#define TT_K32_NOSP __attribute__((no_stack_protector))
+#define TT_K32_AI inline __attribute__((always_inline))
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_tick_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_100ns(); }
-static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tt_tick_ms(); }
-static WINAPI ULONGLONG tt_GetTickCount64(void) { return tt_tick_ms(); }
-static WINAPI DWORD tt_timeGetTime(void) { return (DWORD)tt_tick_ms(); }
-static WINAPI void tt_GetSystemTimeAsFileTime(FILETIME *ft) { uint64_t t = now_filetime(); ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32); }
-static WINAPI void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft) { tt_GetSystemTimeAsFileTime(ft); }
+
+/* Lock-free ms_abi leaf invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
+ * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls on the fast path; falls back to CLOCK_BOOTTIME
+ * on non-invariant TSC, before calibration, during suspend tests, or when dtsc exceeds the validity window. */
+static TT_K32_AI uint64_t qpc_fast_100ns(void)
+{
+#ifdef __x86_64__
+    if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s1 = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(s1 & 1, 0)) { __builtin_ia32_pause(); continue; }
+            uint32_t lo, hi;
+            __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+            uint64_t tsc = ((uint64_t)hi << 32) | lo;
+            uint64_t tsc0 = tt_qpc_tsc_state.tsc0;
+            uint64_t boot0 = tt_qpc_tsc_state.boot0_100ns;
+            uint64_t mul = tt_qpc_tsc_state.mul;
+            uint64_t max_dtsc = tt_qpc_tsc_state.max_dtsc;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
+                uint64_t dtsc = tsc - tsc0;
+                if (__builtin_expect(dtsc <= max_dtsc, 1))
+                    return boot0 + (uint64_t)(((__uint128_t)dtsc * mul) >> 40);
+                break;
+            }
+        }
+    }
+#endif
+    return ms_qpc_100ns_slow();
+}
+/* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
+ * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
+ * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out. */
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)qpc_fast_100ns(); return TRUE; }
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
+/* GetTickCount, GetTickCount64 and timeGetTime derive milliseconds from the same CLOCK_BOOTTIME /
+ * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
+static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)((qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }
+static WINAPI TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return (qpc_fast_100ns() + tt_tick_offset_100ns) / 10000; }
+static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)((qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }
+static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
+{
+    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
+}
+static WINAPI TT_K32_NOSP void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft)
+{
+    uint64_t t = ms_now_filetime_slow();
+    ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
+}
 /* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock): with the
  * suspended time; the unbiased one without it (InterruptTime - InterruptTimeBias), on CLOCK_MONOTONIC */
-static WINAPI void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_tick_100ns(); }
-static WINAPI BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
+static WINAPI TT_K32_NOSP void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_tick_100ns(); }
+static WINAPI TT_K32_NOSP BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : ms_unbiased_100ns();
     return TRUE;
 }
-static WINAPI NTSTATUS tt_NtQuerySystemTime(LONGLONG *t) { *t = (LONGLONG)now_filetime(); return 0; }
+static WINAPI TT_K32_NOSP NTSTATUS tt_NtQuerySystemTime(LONGLONG *t)
+{
+    *t = (LONGLONG)(__builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow());
+    return 0;
+}
 /* the frequency is optional; a NULL counter is STATUS_ACCESS_VIOLATION (Windows probes it; bug: it crashed) */
-static WINAPI NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LONGLONG *f)
+static WINAPI TT_K32_NOSP NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LONGLONG *f)
 {
     if (!c) return (NTSTATUS)0xC0000005;
-    *c = (LONGLONG)tt_qpc_100ns(); if (f) *f = 10000000;
+    *c = (LONGLONG)qpc_fast_100ns(); if (f) *f = 10000000;
     return 0;
 }
 

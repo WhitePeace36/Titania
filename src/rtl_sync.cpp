@@ -323,13 +323,14 @@ static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlD
 
 /* ================================================================== clocks */
 
-static WINAPI BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { K32(qpc, QueryPerformanceCounter, BOOL (WINAPI *QueryPerformanceCounter_t)(LONGLONG *)); return (BOOLEAN)qpc(c); }
-static WINAPI BOOLEAN tt_RtlQueryPerformanceFrequency(LONGLONG *f) { K32(qpf, QueryPerformanceFrequency, BOOL (WINAPI *QueryPerformanceFrequency_t)(LONGLONG *)); return (BOOLEAN)qpf(f); }
+static WINAPI __attribute__((noinline, cold)) ULONGLONG ms_unbiased_100ns_rtl(void) { return tt_unbiased_100ns(); }
+static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { K32(qpc, QueryPerformanceCounter, BOOL (WINAPI *QueryPerformanceCounter_t)(LONGLONG *)); return (BOOLEAN)qpc(c); }
+static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceFrequency(LONGLONG *f) { if (f) *f = 10000000; return TRUE; }
 static WINAPI LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)realtime_100ns(); }
-static WINAPI BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
+static WINAPI TT_NOSP BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) return FALSE;
-    *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : tt_unbiased_100ns();   /* kernel32's QueryUnbiasedInterruptTime */
+    *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : ms_unbiased_100ns_rtl();   /* kernel32's QueryUnbiasedInterruptTime */
     return TRUE;
 }
 

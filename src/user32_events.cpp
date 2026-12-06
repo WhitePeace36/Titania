@@ -59,7 +59,7 @@ void tt_user_on_grab_end(tt_window *w)
             queue_input(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF)));
         }
     }
-    if (w->thread) tt_thread_wake(w->thread);
+    if (w->thread) tt_thread_wake_msg(w->thread);
 }
 static void move_size_loop(HWND h, int wmsz)
 {
@@ -73,6 +73,7 @@ static void move_size_loop(HWND h, int wmsz)
     set_capture(h);
     tt_thread *me = tt_ensure_thread();
     bool quit = false; int quit_code = 0;
+    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     while (tt_wl_grab_active(top->wl) && tt_window_get(h)) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         MSG m;
@@ -90,6 +91,7 @@ static void move_size_loop(HWND h, int wmsz)
             tt_futex_wait(&me->wake_seq, seq, &ts);
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
+    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     clear_mouse_buttons();
     if (capture_hwnd == h) { capture_hwnd = NULL; if (tt_window_get(h)) send_message(h, 0x0215 /* WM_CAPTURECHANGED */, 0, 0); }
     if (tt_window_get(h)) send_message(h, 0x0232 /* WM_EXITSIZEMOVE */, 0, 0);
@@ -402,7 +404,7 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
     }
     put(TT_WM_CALL, (WPARAM)fn, (LPARAM)arg, QS_INTERNAL_ | QS_KEY_, 0);
     pthread_mutex_unlock(&q->lock);
-    tt_thread_wake(w->thread);
+    tt_thread_wake_msg(w->thread);
     return true;
 }
 void tt_user_on_close(tt_window *w) { queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF060, 0); }
@@ -628,7 +630,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
-    tt_thread_wake(t);
+    tt_thread_wake_msg(t);
     return true;
 }
 

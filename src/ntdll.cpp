@@ -1928,35 +1928,7 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     if (dh(sp, src, tp, dst, access, (attrs & 2) != 0, opts)) return ST_SUCCESS;
     return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
 }
-/* NT timeouts: NULL = infinite, negative = relative 100 ns, positive = absolute FILETIME */
-static __attribute__((noinline)) DWORD timeout_abs_ms(int64_t v)
-{
-    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-    int64_t rel = v - to_ft(now);
-    if (rel <= 0) return 0;
-    uint64_t ms = ((uint64_t)rel + 9999) / 10000;
-    return ms >= 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)ms;
-}
-static inline DWORD timeout_val_ms(int64_t v)
-{
-    if (v == 0) return 0;
-    if (v > 0) return timeout_abs_ms(v);
-    uint64_t d = 0 - (uint64_t)v;   /* unsigned: INT64_MIN ("forever") has no positive counterpart */
-    /* bug: the millisecond count was cut to 32 bits, so a very long timeout became some short one */
-    uint64_t ms = (d + 9999) / 10000;
-    return ms >= 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)ms;
-}
-/* a failed wait (the wait core reports Win32 codes) as the NT status; the caller's last error stays.
- * Bug: every failure was STATUS_INVALID_HANDLE and the last error was overwritten. */
-static NTSTATUS_ wait_failure(DWORD saved_error, ULONG n)
-{
-    DWORD e = tt_get_last_error();
-    tt_set_last_error(saved_error);
-    if (e == 5) return ST_ACCESS_DENIED;                                    /* no SYNCHRONIZE */
-    if (e == 87) return n == 0 || n > 64 ? (NTSTATUS_)0xC00000EF /* STATUS_INVALID_PARAMETER_1 */ : (NTSTATUS_)0xC0000030 /* STATUS_INVALID_PARAMETER_MIX: an object twice in a wait-all */;
-    return ST_INVALID_HANDLE;
-}
-static WINAPI NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)
 {
     if (n == 0 || n > 64) return (NTSTATUS_)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
     if (type != 0 && type != 1) return (NTSTATUS_)0xC00000F1;   /* STATUS_INVALID_PARAMETER_3 */
@@ -1970,18 +1942,9 @@ static WINAPI NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, i
             return tt_peek_fault_vm == 1 ? (NTSTATUS_)0x80000001 : ST_ACCESS_VIOLATION;
         local_hs[i] = (HANDLE)hv;
     }
-    DWORD ms = 0xFFFFFFFF;
-    if (t) {
-        int64_t v = 0; NTSTATUS st = 0;
-        if (!tt_probe_read_i64(t, &v, &st)) return (NTSTATUS_)st;
-        ms = timeout_val_ms(v);
-    }
-    DWORD saved = tt_get_last_error();
-    DWORD r = tt_wait(n, local_hs, type == 0 /* WaitAll */, ms, alertable);
-    if (r == 0xFFFFFFFF) return wait_failure(saved, n);
-    return (NTSTATUS_)r;   /* WAIT_OBJECT_0+i, WAIT_ABANDONED_0+i, STATUS_TIMEOUT (0x102), STATUS_USER_APC (0xC0) */
+    return (NTSTATUS_)tt_wait_multi_nt(n, local_hs, type == 0 /* WaitAll */, alertable, t);
 }
-static __attribute__((noinline)) void trace_direct_wait_single(HANDLE h, BOOLEAN alertable, const LONGLONG *t,
+static WINAPI __attribute__((noinline, cold)) void trace_direct_wait_single(HANDLE h, BOOLEAN alertable, const LONGLONG *t,
                                                                NTSTATUS_ st, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
@@ -1992,21 +1955,9 @@ static __attribute__((noinline)) void trace_direct_wait_single(HANDLE h, BOOLEAN
     TT_TRACE("NtWaitForSingleObject(h=%p, alertable=%u, t=%p) -> %#x from %s\n",
              h, (unsigned)alertable, (const void *)t, (unsigned)st, c);
 }
-static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const LONGLONG *t)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const LONGLONG *t)
 {
-    DWORD ms = 0xFFFFFFFF;
-    if (t) {
-        int64_t v = 0; NTSTATUS st = 0;
-        if (!tt_probe_read_i64(t, &v, &st)) {
-            if (__builtin_expect(tt_debug, 0))
-                trace_direct_wait_single(h, alertable, t, (NTSTATUS_)st, __builtin_return_address(0));
-            return (NTSTATUS_)st;
-        }
-        ms = timeout_val_ms(v);
-    }
-    DWORD saved = tt_get_last_error();
-    DWORD r = tt_wait_single(h, ms, alertable);
-    NTSTATUS_ st = r == 0xFFFFFFFF ? wait_failure(saved, 1) : (NTSTATUS_)r;
+    NTSTATUS_ st = (NTSTATUS_)tt_wait_single_nt(h, alertable, t);
     if (__builtin_expect(tt_debug, 0))
         trace_direct_wait_single(h, alertable, t, st, __builtin_return_address(0));
     return st;

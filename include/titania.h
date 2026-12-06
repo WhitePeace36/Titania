@@ -419,6 +419,7 @@ typedef struct tt_thread {
     struct tt_apc *apcs;            /* queued user APCs (apc_lock) */
     uint32_t apc_lock;              /* tt_lock word: the APC queue (native threads queue APCs too) */
     uint32_t wake_sleeping;         /* 1 while blocked on wake_seq in a wait: wakers skip the futex call otherwise */
+    uint32_t msg_waiting;           /* > 0 while waiting on the message queue (GetMessage/MsgWait/move_size/send_message_ex) */
     struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
     int in_alertable;
     uint32_t sock_wait;             /* 1 while in a blocking Winsock wait (ws2_32.cpp): an APC kicks it with a signal */
@@ -657,7 +658,7 @@ extern unsigned tt_modlist_epoch, tt_modlist_readers[2];
 /* no-suspend regions (described further down, with the lock wrappers) */
 extern __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
 void tt_nosuspend_leave_slow(void) __attribute__((noinline, cold));
-static inline void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+static inline __attribute__((always_inline)) void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
 static inline unsigned tt_modlist_read_begin(void)
 {
@@ -1075,7 +1076,10 @@ HANDLE tt_std_handle(int fd);
 DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
 DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitForSingleObject: pseudo handles too */
+WINAPI NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *timeout);
+WINAPI NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *handles, bool wait_all, bool alertable, const LONGLONG *timeout);
 void tt_thread_wake(tt_thread *t);
+void tt_thread_wake_msg(tt_thread *t);
 int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
 void tt_thread_finished(tt_thread *t);
 DWORD tt_thread_id(tt_thread *t);   /* its Windows thread ID (waits for a just-created thread to start) */
@@ -1508,6 +1512,22 @@ static inline uint64_t tt_kuser_interrupt_time(void)   /* InterruptTime, 100 ns 
 {
     return tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0008);
 }
+static inline uint64_t tt_kuser_system_time(void)      /* SystemTime, 100 ns UTC FILETIME */
+{
+    return tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0014);
+}
+/* Cache-line-aligned seqlock for lock-free ms_abi leaf invariant-TSC QPC (kuser.cpp / kernel32.cpp).
+ * Enabled on x86-64 CPUs with invariant TSC once calibrated by kuser's 1 ms updater; any out-of-window
+ * dtsc (suspend/resume, core skew, updater stall) or suspend-test offset falls back to CLOCK_BOOTTIME. */
+struct alignas(64) tt_qpc_tsc {
+    uint32_t seq;          /* even = stable, odd = writer updating */
+    uint32_t ready;        /* 1 once calibrated and published */
+    uint64_t tsc0;         /* rdtsc anchor at update_clocks() */
+    uint64_t boot0_100ns;  /* CLOCK_BOOTTIME (100 ns) at tsc0 */
+    uint64_t mul;          /* (10000000 << 40) / tsc_hz */
+    uint64_t max_dtsc;     /* validity window in TSC ticks (>= 100 ms) */
+};
+extern tt_qpc_tsc tt_qpc_tsc_state;
 /* the unbiased interrupt time at the page's last tick (InterruptTime - InterruptTimeBias), kept by the updater
  * in process memory as a KSYSTEM_TIME: a reader of the two page fields can pair a new InterruptTime with an old
  * bias at the moment the bias changes (after a resume); this value never steps back */
