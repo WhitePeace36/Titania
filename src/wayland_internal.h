@@ -385,7 +385,7 @@ void update_vk_viewport(struct tt_wl_window *ww);
 bool size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
-void sync_gl_children(struct tt_wl_window *ww, bool commit_parent);
+bool sync_gl_children(struct tt_wl_window *ww, bool commit_parent);
 void detach_gl_children(struct tt_wl_window *ww);
 void warp_dispatch(void);
 void warp_forget(struct tt_wl_window *ww);

@@ -1,6 +1,13 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
 
+void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
+{
+    for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
+    return w ? w->wl : NULL;
+}
+
 /* ------------------------------------------------------------------ WinEvent hooks (SetWinEventHook)
  * Hooks are kept per process, newest first; unhooked ones stay in the list marked dead (an event being
  * delivered may hold one). Who gets an event, as on Windows:
@@ -684,7 +691,10 @@ WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
         call_wndproc(w, WM_ACTIVATE, w->minimized ? 0x10001 : 1, (LPARAM)prev);   /* HIWORD: fMinimized */
         call_wndproc(w, WM_SETFOCUS, (WPARAM)prev, 0);
     }
-    if (show != was) { embed_sync(w); tt_xembed_relayout(); }
+    if (show != was) {
+        if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
+        embed_sync(w); tt_xembed_relayout();
+    }
     return was;
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
@@ -783,6 +793,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     if (pw && (pw->dpi_ctx & 0xf) != (w->dpi_ctx & 0xf) && !pw->dpi_hosting && !w->dpi_hosting) {
         tt_set_last_error(5023 /* ERROR_INVALID_STATE */); return NULL;
     }
+    struct tt_wl_window *old_ww = gl_ancestor_wl(w);
     HWND o = w->parent;
     w->parent = p == tt_GetDesktopWindow() ? NULL : p;
     if (pw) w->dpi_ctx = pw->dpi_ctx;
@@ -794,6 +805,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         }
         sync_toplevel(w);
         embed_sync(w);   /* its pixels and input go to the new parent's process, or come back */
+        if (old_ww) tt_wl_sync_gl_children(old_ww);
     }
     return o ? o : tt_GetDesktopWindow();   /* a top-level window's parent is the desktop */
 }

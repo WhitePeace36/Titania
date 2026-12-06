@@ -1,6 +1,13 @@
 /* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
 #include "user32_internal.h"
 
+void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
+{
+    for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
+    return w ? w->wl : NULL;
+}
+
 /* ------------------------------------------------------------------ text */
 
 /* the stored title (what DefWindowProc does with WM_SETTEXT) */
@@ -192,7 +199,11 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
-    if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
+    if (changed) {
+        if (w->visible) sync_backend(w);
+        if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
+        send_size_move(w);
+    }
     if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
     bool moved = old.left != w->rect.left || old.top != w->rect.top;
     if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
