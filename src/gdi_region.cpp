@@ -461,7 +461,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
             for (int y = 0; y < std::min(ch, b->h); y++) memcpy(m + (long)y * stride, b->top + (long)y * b->pitch, (size_t)std::min(cw, b->w) * 4);
             e.backing.reset(m, free);
             b->mem = b->top = m; b->w = cw; b->h = ch; b->stride = b->pitch = stride;
-            e.seq = tt_wl_next_present_seq();
+            e.seq++;
             if (top->wl) tt_wl_set_gdi_min_seq(top->wl, e.seq);
         }
         return b;
@@ -558,7 +558,7 @@ static void collect_surface_locked(surface_entry &e, std::vector<pending_present
     tt_window *top = tt_window_get(e.top);
     if (!top) return;
     gdi_bitmap *b = e.bmp;
-    e.seq = tt_wl_next_present_seq();
+    e.seq++;
     out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true, e.seq });
 }
 static void dispatch_presents(const std::vector<pending_present> &jobs)

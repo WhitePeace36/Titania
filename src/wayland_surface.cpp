@@ -71,6 +71,11 @@ void tt_wl::buf_retire(struct tt_wl_buf *mb)
 
 static void apply_alpha_modifier(struct tt_wl_window *ww);
 static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha);
+static void send_full_damage(struct wl_surface *s)
+{
+    if (wl_surface_get_version(s) >= 4) wl_surface_damage_buffer(s, 0, 0, INT32_MAX, INT32_MAX);
+    else wl_surface_damage(s, 0, 0, INT32_MAX, INT32_MAX);
+}
 void tt_wl::attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
@@ -82,6 +87,8 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
             declare_opaque(ww, g->alpha);
             apply_alpha_modifier(ww);
             if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+            ww->attached_surf_w = ww->surf_w;
+            ww->attached_surf_h = ww->surf_h;
             return;
         }
         if (g->busy > 0) {
@@ -90,6 +97,9 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
             if (copy_idx >= 0) {
                 tt_wl_window::gdi_buf *ng = &ww->gdi[copy_idx];
                 memcpy(ng->px, g->px, (size_t)g->w * (size_t)g->h * 4);
+                ng->valid = g->valid;
+                ng->compose_gen = g->compose_gen;
+                ng->dirty = g->dirty;
                 ww->gdi_last = copy_idx;
                 g = ng;
             } else {
@@ -102,8 +112,11 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
             g->busy++;
             wl_surface_attach(ww->surface, g->b, 0, 0);
             ww->attached_buf = g->b;
+            ww->attached_surf_w = ww->surf_w;
+            ww->attached_surf_h = ww->surf_h;
+            ww->attached_compose_gen = g->compose_gen;
             if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
-            wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+            send_full_damage(ww->surface);
             return;
         }
     }
@@ -111,6 +124,8 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
     if (wl.viewporter) {
         if (ww->bg && ww->bg->busy > 0 && ww->attached_buf == ww->bg->b) {
             wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+            ww->attached_surf_w = ww->surf_w;
+            ww->attached_surf_h = ww->surf_h;
             return;
         }
         if (ww->bg && ww->bg->busy > 0) {
@@ -122,6 +137,8 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
         ww->attached_buf = ww->bg->b;
+        ww->attached_surf_w = ww->surf_w;
+        ww->attached_surf_h = ww->surf_h;
         wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     } else {
         if (ww->bg && ww->attached_buf == ww->bg->b) ww->attached_buf = NULL;
@@ -131,8 +148,10 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
         ww->attached_buf = ww->bg->b;
+        ww->attached_surf_w = ww->surf_w;
+        ww->attached_surf_h = ww->surf_h;
     }
-    wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+    send_full_damage(ww->surface);
 }
 
 /* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
@@ -163,9 +182,64 @@ static void apply_alpha_modifier(struct tt_wl_window *ww)
 }
 struct compose_snap {
     bool alpha, c_key_on, c_clip_on, c_pixel_alpha;
-    uint32_t ca, c_key;
+    uint32_t ca, c_key, gen;
     std::vector<pixman_box32_t> boxes;
 };
+static inline RECT rect_clamp(RECT r, int w, int h)
+{
+    LONG x1 = std::max<LONG>(0, std::min<LONG>(w, r.left));
+    LONG y1 = std::max<LONG>(0, std::min<LONG>(h, r.top));
+    LONG x2 = std::max<LONG>(x1, std::min<LONG>(w, r.right));
+    LONG y2 = std::max<LONG>(y1, std::min<LONG>(h, r.bottom));
+    return { x1, y1, x2, y2 };
+}
+static inline bool rect_empty(const RECT &r) { return r.right <= r.left || r.bottom <= r.top; }
+static inline RECT rect_union(const RECT &a, const RECT &b)
+{
+    return { std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right), std::max(a.bottom, b.bottom) };
+}
+static inline bool rects_overlap(const RECT &a, const RECT &b)
+{
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+/* Maintain pairwise-disjoint clamped dirty rectangles (coalescing overlaps) so partial copy/compose
+ * visits every dirty pixel at most once without heap allocations. */
+static void gdi_rects_add(tt_wl_window::gdi_rect_list &list, const RECT *r, int w, int h)
+{
+    if (list.full) return;
+    if (!r) { list.full = true; list.count = 0; return; }
+    RECT c = rect_clamp(*r, w, h);
+    if (rect_empty(c)) return;
+    if (c.left == 0 && c.top == 0 && c.right == w && c.bottom == h) { list.full = true; list.count = 0; return; }
+    for (;;) {
+        bool merged = false;
+        for (int i = 0; i < list.count; i++) {
+            if (rects_overlap(list.rects[i], c)) {
+                c = rect_union(list.rects[i], c);
+                list.rects[i] = list.rects[--list.count];
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) break;
+    }
+    if (c.left == 0 && c.top == 0 && c.right == w && c.bottom == h) { list.full = true; list.count = 0; return; }
+    if (list.count < 8) {
+        list.rects[list.count++] = c;
+    } else {
+        for (int i = 0; i < list.count; i++) c = rect_union(c, list.rects[i]);
+        if (c.left == 0 && c.top == 0 && c.right == w && c.bottom == h) { list.full = true; list.count = 0; }
+        else { list.rects[0] = c; list.count = 1; }
+    }
+}
+static uint64_t gdi_rects_area(const tt_wl_window::gdi_rect_list &list, int w, int h)
+{
+    if (list.full) return (uint64_t)w * (uint64_t)h;
+    uint64_t a = 0;
+    for (int i = 0; i < list.count; i++)
+        a += (uint64_t)(list.rects[i].right - list.rects[i].left) * (uint64_t)(list.rects[i].bottom - list.rects[i].top);
+    return a;
+}
 static void snap_compose_locked(const struct tt_wl_window *ww, compose_snap &s)
 {
     s.alpha = ww->alpha;
@@ -174,6 +248,7 @@ static void snap_compose_locked(const struct tt_wl_window *ww, compose_snap &s)
     s.c_key = ww->c_key;
     s.c_pixel_alpha = ww->c_pixel_alpha;
     s.c_clip_on = ww->c_clip_on;
+    s.gen = ww->compose_gen;
     s.boxes.clear();
     if (s.c_clip_on) {
         int nb = 0;
@@ -181,16 +256,21 @@ static void snap_compose_locked(const struct tt_wl_window *ww, compose_snap &s)
         if (nb > 0) s.boxes.assign(bx, bx + nb);
     }
 }
-static void compose_frame_snap(const compose_snap &s, uint32_t *px, int w, int h)
+static void compose_rect_snap(const compose_snap &s, uint32_t *px, int w, int h, int rx1, int ry1, int rx2, int ry2)
 {
     if (!s.alpha) return;
     if (s.ca == 255 && s.c_pixel_alpha && !s.c_key_on && !s.c_clip_on) return;   /* UpdateLayeredWindow's pixels as they are */
+    rx1 = std::max(0, std::min(w, rx1));
+    ry1 = std::max(0, std::min(h, ry1));
+    rx2 = std::max(rx1, std::min(w, rx2));
+    ry2 = std::max(ry1, std::min(h, ry2));
+    if (rx2 <= rx1 || ry2 <= ry1) return;
     int nb = (int)s.boxes.size();
     const pixman_box32_t *bx = s.boxes.data();
     int bi = 0;
-    for (int y = 0; y < h; y++) {
+    for (int y = ry1; y < ry2; y++) {
         uint32_t *row = px + (size_t)y * w;
-        for (int x = 0; x < w; x++) {
+        for (int x = rx1; x < rx2; x++) {
             uint32_t p = row[x];
             if (s.c_key_on && (p & 0xFFFFFF) == s.c_key) { row[x] = 0; continue; }
             if (!s.c_pixel_alpha) p |= 0xFF000000u;
@@ -200,35 +280,114 @@ static void compose_frame_snap(const compose_snap &s, uint32_t *px, int w, int h
             }
             row[x] = p;
         }
-        if (s.c_clip_on) {   /* the region's bands (y-x banded rectangles): everything outside the spans of row y goes */
+        if (s.c_clip_on) {   /* the region's bands (y-x banded rectangles): everything in [rx1, rx2) outside the spans of row y goes */
             while (bi < nb && bx[bi].y2 <= y) bi++;
-            int x0 = 0;
+            int x0 = rx1;
             for (int k = bi; k < nb && bx[k].y1 <= y; k++) {
                 if (bx[k].y2 <= y) continue;
-                int a = std::max(0, std::min(w, (int)bx[k].x1)), b = std::max(0, std::min(w, (int)bx[k].x2));
+                int a = std::max(rx1, std::min(rx2, (int)bx[k].x1)), b = std::max(rx1, std::min(rx2, (int)bx[k].x2));
                 if (a > x0) memset(row + x0, 0, (size_t)(a - x0) * 4);
                 if (b > x0) x0 = b;
             }
-            if (x0 < w) memset(row + x0, 0, (size_t)(w - x0) * 4);
+            if (x0 < rx2) memset(row + x0, 0, (size_t)(rx2 - x0) * 4);
+        }
+    }
+}
+static void copy_rect_rows(uint32_t *dst, const uint32_t *src, int w, long src_pitch, int x1, int y1, int x2, int y2)
+{
+    size_t nbytes = (size_t)(x2 - x1) * 4;
+    for (int y = y1; y < y2; y++)
+        memcpy(dst + (size_t)y * w + x1, src + (long)y * src_pitch + x1, nbytes);
+}
+static void copy_and_compose_rects(uint32_t *dst, const uint32_t *src, int w, int h, long src_pitch, const compose_snap &cs, const tt_wl_window::gdi_rect_list &list)
+{
+    if (list.full) {
+        copy_rect_rows(dst, src, w, src_pitch, 0, 0, w, h);
+        compose_rect_snap(cs, dst, w, h, 0, 0, w, h);
+        return;
+    }
+    for (int i = 0; i < list.count; i++) {
+        const RECT &r = list.rects[i];
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        copy_rect_rows(dst, src, w, src_pitch, r.left, r.top, r.right, r.bottom);
+        compose_rect_snap(cs, dst, w, h, r.left, r.top, r.right, r.bottom);
+    }
+}
+static void copy_composed_rects(uint32_t *dst, const uint32_t *src, int w, int h, const tt_wl_window::gdi_rect_list &list)
+{
+    if (list.full) {
+        memcpy(dst, src, (size_t)w * (size_t)h * 4);
+        return;
+    }
+    for (int i = 0; i < list.count; i++) {
+        const RECT &r = list.rects[i];
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        copy_rect_rows(dst, src, w, w, r.left, r.top, r.right, r.bottom);
+    }
+}
+static void gdi_mark_committed_locked(struct tt_wl_window *ww, int slot, uint32_t cgen, const RECT *dmg)
+{
+    tt_wl_window::gdi_buf *g = &ww->gdi[slot];
+    g->valid = true;
+    g->compose_gen = cgen;
+    g->dirty.count = 0;
+    g->dirty.full = false;
+    for (int j = 0; j < 3; j++) {
+        if (j == slot || !ww->gdi[j].valid) continue;
+        if (ww->gdi[j].w != g->w || ww->gdi[j].h != g->h || ww->gdi[j].alpha != g->alpha || ww->gdi[j].compose_gen != cgen) {
+            ww->gdi[j].dirty.full = true;
+            ww->gdi[j].dirty.count = 0;
+        } else {
+            gdi_rects_add(ww->gdi[j].dirty, dmg, ww->gdi[j].w, ww->gdi[j].h);
         }
     }
 }
 static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
 {
+    bool prev_gdi = false;
+    if (ww->attached_buf && ww->attached_compose_gen == g->compose_gen &&
+        ww->attached_surf_w == ww->surf_w && ww->attached_surf_h == ww->surf_h) {
+        for (int i = 0; i < 3; i++) {
+            if (ww->gdi[i].b == ww->attached_buf &&
+                ww->gdi[i].w == g->w && ww->gdi[i].h == g->h &&
+                ww->gdi[i].alpha == g->alpha) {
+                prev_gdi = true;
+                break;
+            }
+        }
+    }
     g->busy++;
     declare_opaque(ww, g->alpha);
     apply_alpha_modifier(ww);
     wl_surface_attach(ww->surface, g->b, 0, 0);
     ww->attached_buf = g->b;
+    ww->attached_surf_w = ww->surf_w;
+    ww->attached_surf_h = ww->surf_h;
+    ww->attached_compose_gen = g->compose_gen;
     if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
-    /* wl_surface_damage_buffer takes buffer coordinates [0, g->w] x [0, g->h] regardless of viewport scaling. */
-    if (damage) {
-        int32_t x1 = std::max<int32_t>(0, std::min<int32_t>(g->w, damage->left));
-        int32_t y1 = std::max<int32_t>(0, std::min<int32_t>(g->h, damage->top));
-        int32_t x2 = std::max<int32_t>(x1, std::min<int32_t>(g->w, damage->right));
-        int32_t y2 = std::max<int32_t>(y1, std::min<int32_t>(g->h, damage->bottom));
-        if (x2 > x1 && y2 > y1) wl_surface_damage_buffer(ww->surface, x1, y1, x2 - x1, y2 - y1);
-    } else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+    RECT rec_dmg = { 0, 0, g->w, g->h };
+    /* wl_surface_damage_buffer takes buffer coordinates [0, g->w] x [0, g->h] regardless of viewport scaling;
+     * force full damage on first attach, bg->gdi switch, resize, alpha/compose change, or viewport resize. */
+    if (damage && prev_gdi) {
+        RECT c = rect_clamp(*damage, g->w, g->h);
+        rec_dmg = c;
+        if (!rect_empty(c)) {
+            if (wl_surface_get_version(ww->surface) >= 4) {
+                wl_surface_damage_buffer(ww->surface, c.left, c.top, c.right - c.left, c.bottom - c.top);
+            } else {
+                int sw = ww->surf_w > 0 ? ww->surf_w : g->w;
+                int sh = ww->surf_h > 0 ? ww->surf_h : g->h;
+                double sx = (double)sw / g->w, sy = (double)sh / g->h;
+                int32_t sx1 = std::max<int32_t>(0, std::min<int32_t>(sw, (int32_t)floor(c.left * sx)));
+                int32_t sy1 = std::max<int32_t>(0, std::min<int32_t>(sh, (int32_t)floor(c.top * sy)));
+                int32_t sx2 = std::max<int32_t>(sx1, std::min<int32_t>(sw, (int32_t)ceil(c.right * sx)));
+                int32_t sy2 = std::max<int32_t>(sy1, std::min<int32_t>(sh, (int32_t)ceil(c.bottom * sy)));
+                if (sx2 > sx1 && sy2 > sy1) wl_surface_damage(ww->surface, sx1, sy1, sx2 - sx1, sy2 - sy1);
+            }
+        }
+    } else {
+        send_full_damage(ww->surface);
+    }
     if (!pace_commit(ww)) pres_request(ww, false);
     sync_gl_children(ww, false);
     wl_surface_commit(ww->surface);
@@ -236,7 +395,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
         int i = ww->nframes++;
         if (i < 64) {
             ww->frame_px[i] = ww->probe_x < g->w && ww->probe_y < g->h ? g->px[(size_t)ww->probe_y * g->w + ww->probe_x] & 0xFFFFFF : 0xFFFFFFFF;
-            ww->frame_damage[i] = damage ? *damage : RECT{ 0, 0, g->w, g->h };
+            ww->frame_damage[i] = rec_dmg;
         }
     }
     tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
@@ -244,38 +403,73 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
 /* the compositor gave a buffer back: a frame that found no free buffer goes out now. Compositors may
  * hold several buffers at once (KWin keeps them until it has drawn its next frame); such a frame used
  * to be dropped, and the window showed stale content until something else repainted it (Inno
- * Setup's wizard pages after Next stayed white or half-drawn on KWin). */
-static bool drain_pend_locked(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
+ * Setup's wizard pages after Next stayed white or half-drawn on KWin).
+ * Called with tt_wl_lock() held; always returns with tt_wl_lock() unlocked. */
+static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
 {
-    if (!ww || !ww->pend) return false;
-    uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
-    if ((ww->pend_seq && ww->pend_seq < min_seq) || (ww->pend_seq && ww->pend_seq <= ww->gdi_committed_seq)) {
-        free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
-        return false;
-    }
-    if (g->w != ww->pend_w || g->h != ww->pend_h || g->alpha != ww->pend_alpha) {
-        if (ww->gdi_last == (int)(g - ww->gdi)) ww->gdi_last = -1;
-        gdi_buf_free(g);
-        if (!gdi_buf_create(g, ww->pend_w, ww->pend_h, ww->pend_alpha)) return false;
-    }
-    if (!g->b) return false;
-    memcpy(g->px, ww->pend, (size_t)g->w * g->h * 4);
-    if (!ww->pend_composed) {
+    bool need_flush = false;
+    while (ww && ww->pend && g->busy == 0 && !g->writing && !g->retired) {
+        uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+        if ((ww->pend_seq && ww->pend_seq < min_seq) || (ww->pend_seq && ww->pend_seq <= ww->gdi_committed_seq)) {
+            free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
+            break;
+        }
+        int slot = (int)(g - ww->gdi);
+        if (g->w != ww->pend_w || g->h != ww->pend_h || g->alpha != ww->pend_alpha) {
+            if (ww->gdi_last == slot) ww->gdi_last = -1;
+            gdi_buf_free(g);
+            if (!gdi_buf_create(g, ww->pend_w, ww->pend_h, ww->pend_alpha)) break;
+        }
+        if (!g->b) break;
+        uint32_t *pend_px = ww->pend;
+        int pw = ww->pend_w, ph = ww->pend_h;
+        bool pcomposed = ww->pend_composed;
+        uint32_t pcgen = ww->pend_compose_gen;
+        uint64_t pseq = ww->pend_seq;
+        bool pfull = ww->pend_full;
+        RECT pdmg = ww->pend_damage;
+        ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
+        if (!pfull && pseq != ww->gdi_committed_seq + 1) pfull = true;
+        tt_wl_window::gdi_rect_list copy_list = {};
+        if (!g->valid || g->compose_gen != pcgen || g->dirty.full || pfull) {
+            copy_list.full = true;
+        } else {
+            copy_list = g->dirty;
+            gdi_rects_add(copy_list, &pdmg, pw, ph);
+        }
         compose_snap cs;
-        snap_compose_locked(ww, cs);
-        compose_frame_snap(cs, g->px, g->w, g->h);
+        if (!pcomposed) snap_compose_locked(ww, cs);
+        g->writing = true;
+        uint32_t *dst_px = g->px;
+        tt_wl_unlock();
+        if (pcomposed) copy_composed_rects(dst_px, pend_px, pw, ph, copy_list);
+        else copy_and_compose_rects(dst_px, pend_px, pw, ph, pw, cs, copy_list);
+        free(pend_px);
+        tt_wl_lock();
+        g->writing = false;
+        if (g->retired) {
+            if (g->busy == 0) { gdi_buf_free(g); need_flush = true; }
+            tt_wl_unlock();
+            return need_flush;
+        }
+        min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+        if (pseq >= min_seq && pseq > ww->gdi_committed_seq) {
+            ww->gdi_committed_seq = pseq;
+            ww->gdi_last = slot;
+            gdi_mark_committed_locked(ww, slot, pcomposed ? pcgen : cs.gen, pfull ? NULL : &pdmg);
+            if (ww->configured && ww->shown && ww->surface) {
+                gdi_commit(ww, g, pfull ? NULL : &pdmg);
+                need_flush = true;
+                break;
+            }
+        } else {
+            g->valid = false;
+            g->dirty.full = true;
+            g->dirty.count = 0;
+        }
     }
-    bool full = ww->pend_full;
-    RECT dmg = ww->pend_damage;
-    uint64_t pseq = ww->pend_seq;
-    free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
-    if (pseq > ww->gdi_committed_seq) ww->gdi_committed_seq = pseq;
-    ww->gdi_last = (int)(g - ww->gdi);
-    if (ww->configured && ww->shown && ww->surface) {
-        gdi_commit(ww, g, full ? NULL : &dmg);
-        return true;
-    }
-    return false;
+    tt_wl_unlock();
+    return need_flush;
 }
 static void gdi_buf_release(void *d, struct wl_buffer *b)
 {
@@ -290,8 +484,7 @@ static void gdi_buf_release(void *d, struct wl_buffer *b)
         flush();
         return;
     }
-    bool sent = drain_pend_locked(g->owner, g);
-    tt_wl_unlock();
+    bool sent = drain_pend_unlock(g->owner, g);
     if (sent) flush();
 }
 static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
@@ -308,6 +501,7 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
     close(fd);
     if (!g->b) { munmap(px, size); return false; }
     g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = 0; g->alpha = alpha; g->writing = false; g->retired = false;
+    g->valid = false; g->compose_gen = 0; g->dirty.count = 0; g->dirty.full = true;
     wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
     return true;
 }
@@ -384,21 +578,38 @@ bool tt_wl_test_fake_pointer(int op, double x, double y)
     tt_wl_unlock();
     return ok;
 }
-void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
-/* layered windows (SetLayeredWindowAttributes, UpdateLayeredWindow) and window regions: see compose_frame.
+void tt_wl_set_alpha(struct tt_wl_window *ww, bool on)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    if (ww->alpha != on) { ww->alpha = on; ww->compose_gen++; }
+    tt_wl_unlock();
+}
+/* layered windows (SetLayeredWindowAttributes, UpdateLayeredWindow) and window regions: see compose_rect_snap.
  * key: COLORREF, or ~0u for none; clip: buffer pixels, NULL for none. The next presented frame shows it. */
 void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, const pixman_region32_t *clip, bool pixel_alpha)
 {
     if (!ww) return;
     tt_wl_lock();
-    ww->c_alpha = const_alpha < 0 ? 0 : const_alpha > 255 ? 255 : const_alpha;
-    ww->c_key_on = key != ~0u;
-    ww->c_key = ((key & 0xFF) << 16) | (key & 0xFF00) | ((key >> 16) & 0xFF);
+    int new_ca = const_alpha < 0 ? 0 : const_alpha > 255 ? 255 : const_alpha;
+    bool new_key_on = key != ~0u;
+    uint32_t new_key = ((key & 0xFF) << 16) | (key & 0xFF00) | ((key >> 16) & 0xFF);
+    bool new_clip_on = clip != nullptr;
+    bool clip_changed = (ww->c_clip_on != new_clip_on) ||
+        (new_clip_on && !pixman_region32_equal(&ww->c_clip, (pixman_region32_t *)clip));
+    bool new_alpha = pixel_alpha || new_key_on || new_clip_on || (new_ca < 255 && !wl.alpha_mgr);
+    bool px_changed = (ww->alpha != new_alpha) || (ww->c_key_on != new_key_on) ||
+        (new_key_on && ww->c_key != new_key) || clip_changed || (ww->c_pixel_alpha != pixel_alpha) ||
+        (!wl.alpha_mgr && ww->c_alpha != new_ca);
+    ww->c_alpha = new_ca;
+    ww->c_key_on = new_key_on;
+    ww->c_key = new_key;
     if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
-    ww->c_clip_on = clip != nullptr;
+    ww->c_clip_on = new_clip_on;
     if (clip) { pixman_region32_init(&ww->c_clip); pixman_region32_copy(&ww->c_clip, (pixman_region32_t *)clip); }
     ww->c_pixel_alpha = pixel_alpha;
-    ww->alpha = pixel_alpha || ww->c_key_on || ww->c_clip_on || (ww->c_alpha < 255 && !wl.alpha_mgr);
+    ww->alpha = new_alpha;
+    if (px_changed) ww->compose_gen++;
     tt_wl_unlock();
 }
 /* SetLayeredWindowAttributes changing only the constant alpha: when the compositor applies it
@@ -478,12 +689,24 @@ void tt_wl_set_gdi_min_seq(struct tt_wl_window *ww, uint64_t seq)
 static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha)
 {
     int pick = -1;
-    /* Pass 0 avoids ww->gdi_last so attach_background() keeps a stable last frame while we write. */
-    for (int pass = 0; pass < 2 && pick < 0; pass++)
-        for (int i = 0; i < 3 && pick < 0; i++) {
+    /* Pass 0 avoids ww->gdi_last so attach_background() keeps a stable last frame while we write.
+     * Among matching free buffers, prefer a valid buffer with the smallest dirty area so partial
+     * updates ping-pong across already-warmed buffers instead of waking a cold third slot. */
+    for (int pass = 0; pass < 2 && pick < 0; pass++) {
+        uint64_t best_area = UINT64_MAX;
+        bool best_valid = false;
+        for (int i = 0; i < 3; i++) {
             if (pass == 0 && i == ww->gdi_last) continue;
-            if (ww->gdi[i].busy == 0 && !ww->gdi[i].writing && !ww->gdi[i].retired && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == want_alpha) pick = i;
+            tt_wl_window::gdi_buf &b = ww->gdi[i];
+            if (b.busy == 0 && !b.writing && !b.retired && b.b && b.w == w && b.h == h && b.alpha == want_alpha) {
+                bool v = b.valid && b.compose_gen == ww->compose_gen;
+                uint64_t area = v ? gdi_rects_area(b.dirty, w, h) : UINT64_MAX;
+                if (pick < 0 || (v && !best_valid) || (v == best_valid && area < best_area)) {
+                    pick = i; best_valid = v; best_area = area;
+                }
+            }
         }
+    }
     for (int pass = 0; pass < 2 && pick < 0; pass++)
         for (int i = 0; i < 3 && pick < 0; i++) {
             if (pass == 0 && i == ww->gdi_last) continue;
@@ -498,9 +721,9 @@ static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage, uint64_t seq)
 {
     if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
-    uint64_t my_seq = seq ? seq : tt_wl_next_present_seq();
-    if (my_seq < __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE)) return;
+    if (seq && seq < __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
+    uint64_t my_seq = seq ? seq : (std::max(ww->gdi_committed_seq, ww->pend_seq) + 1);
     if ((!ww->surface && !ww->win) || my_seq < __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE) || my_seq <= ww->gdi_committed_seq) {
         tt_wl_unlock();
         return;
@@ -509,26 +732,31 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     int pick = pick_free_gdi_locked(ww, w, h, want_alpha);
     compose_snap cs;
     snap_compose_locked(ww, cs);
-    bool has_dmg = damage != NULL;
-    RECT dmg = has_dmg ? *damage : RECT{};
+    uint64_t expected_seq = (ww->pend && ww->pend_seq > ww->gdi_committed_seq) ? ww->pend_seq + 1 : ww->gdi_committed_seq + 1;
+    bool has_dmg = (seq != 0) && (damage != NULL) && (my_seq == expected_seq);
+    RECT dmg = has_dmg ? rect_clamp(*damage, w, h) : RECT{ 0, 0, w, h };
     if (pick >= 0) {
         if (ww->pend && my_seq >= ww->pend_seq) {   /* this frame replaces a held one, whose damage was never sent */
-            if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h) has_dmg = false;
-            else {
-                dmg.left = std::min(dmg.left, ww->pend_damage.left); dmg.top = std::min(dmg.top, ww->pend_damage.top);
-                dmg.right = std::max(dmg.right, ww->pend_damage.right); dmg.bottom = std::max(dmg.bottom, ww->pend_damage.bottom);
-            }
+            if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h || ww->pend_alpha != want_alpha || ww->pend_compose_gen != cs.gen)
+                has_dmg = false;
+            else
+                dmg = rect_union(dmg, rect_clamp(ww->pend_damage, w, h));
             free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
         }
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
+        tt_wl_window::gdi_rect_list copy_list = {};
+        if (!g->valid || g->compose_gen != cs.gen || g->dirty.full || !has_dmg) {
+            copy_list.full = true;
+        } else {
+            copy_list = g->dirty;
+            gdi_rects_add(copy_list, &dmg, w, h);
+        }
         g->writing = true;
         g->retired = false;
         uint32_t *dst_px = g->px;
         tt_wl_unlock();
-        /* Copy and compose outside tt_wl_lock() so Wayland input/events are never blocked by CPU blits. */
-        for (int y = 0; y < h; y++) memcpy(dst_px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
-        compose_frame_snap(cs, dst_px, w, h);
-        bool committed = false;
+        /* Copy and compose only the dirty rectangles outside tt_wl_lock(). */
+        copy_and_compose_rects(dst_px, px, w, h, pitch, cs, copy_list);
         tt_wl_lock();
         g->writing = false;
         if (g->retired) {
@@ -542,30 +770,40 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq) {
             ww->gdi_committed_seq = my_seq;
             ww->gdi_last = pick;
+            gdi_mark_committed_locked(ww, pick, cs.gen, has_dmg ? &dmg : NULL);
             if (want_alpha && tt_debug > 1) {   /* layered window: what the corners and the centre carry */
                 static int shown;
                 if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
             }
             if (ww->configured && ww->shown && ww->surface) {
                 gdi_commit(ww, g, has_dmg ? &dmg : NULL);
-                committed = true;
-            } else if (g->busy == 0) {
-                committed = drain_pend_locked(ww, g);
+                tt_wl_unlock();
+                flush();
+                return;
             }
-        } else if (g->busy == 0) {
-            committed = drain_pend_locked(ww, g);
+            if (g->busy == 0) {
+                if (drain_pend_unlock(ww, g)) flush();
+                return;
+            }
+        } else {
+            g->valid = false;
+            g->dirty.full = true;
+            g->dirty.count = 0;
+            if (g->busy == 0) {
+                if (drain_pend_unlock(ww, g)) flush();
+                return;
+            }
         }
         tt_wl_unlock();
-        if (committed) flush();
         return;
     }
     /* All three buffers are with the compositor: copy & compose into a detached buffer outside tt_wl_lock(). */
     tt_wl_unlock();
     uint32_t *buf = (uint32_t *)malloc((size_t)w * h * 4);
     if (!buf) return;
-    for (int y = 0; y < h; y++) memcpy(buf + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
-    compose_frame_snap(cs, buf, w, h);
-    bool committed = false;
+    tt_wl_window::gdi_rect_list full_list = {};
+    full_list.full = true;
+    copy_and_compose_rects(buf, px, w, h, pitch, cs, full_list);
     tt_wl_lock();
     uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
     if ((!ww->surface && !ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
@@ -573,35 +811,75 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         free(buf);
         return;
     }
+    expected_seq = (ww->pend && ww->pend_seq > ww->gdi_committed_seq) ? ww->pend_seq + 1 : ww->gdi_committed_seq + 1;
+    if (has_dmg && my_seq != expected_seq) has_dmg = false;
     if (ww->pend) {
-        if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h) has_dmg = false;
-        else {
-            dmg.left = std::min(dmg.left, ww->pend_damage.left); dmg.top = std::min(dmg.top, ww->pend_damage.top);
-            dmg.right = std::max(dmg.right, ww->pend_damage.right); dmg.bottom = std::max(dmg.bottom, ww->pend_damage.bottom);
-        }
+        if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h || ww->pend_alpha != want_alpha || ww->pend_compose_gen != cs.gen)
+            has_dmg = false;
+        else
+            dmg = rect_union(dmg, rect_clamp(ww->pend_damage, w, h));
         free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
     }
     /* Re-check for a free buffer so ww->pend is never stranded if all buffers released while unlocked. */
     pick = pick_free_gdi_locked(ww, w, h, want_alpha);
     if (pick >= 0) {
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
-        memcpy(g->px, buf, (size_t)w * h * 4);
-        free(buf);
-        ww->gdi_committed_seq = my_seq;
-        ww->gdi_last = pick;
-        if (ww->configured && ww->shown && ww->surface) {
-            gdi_commit(ww, g, has_dmg ? &dmg : NULL);
-            committed = true;
+        tt_wl_window::gdi_rect_list copy_list = {};
+        if (!g->valid || g->compose_gen != cs.gen || g->dirty.full || !has_dmg) {
+            copy_list.full = true;
+        } else {
+            copy_list = g->dirty;
+            gdi_rects_add(copy_list, &dmg, w, h);
         }
-    } else {
-        ww->pend = buf;
-        ww->pend_w = w; ww->pend_h = h; ww->pend_alpha = want_alpha; ww->pend_composed = true;
-        ww->pend_seq = my_seq;
-        ww->pend_full = !has_dmg;
-        if (has_dmg) ww->pend_damage = dmg;
+        g->writing = true;
+        g->retired = false;
+        uint32_t *dst_px = g->px;
+        tt_wl_unlock();
+        copy_composed_rects(dst_px, buf, w, h, copy_list);
+        free(buf);
+        tt_wl_lock();
+        g->writing = false;
+        if (g->retired) {
+            bool freed = false;
+            if (g->busy == 0) { gdi_buf_free(g); freed = true; }
+            tt_wl_unlock();
+            if (freed) flush();
+            return;
+        }
+        min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+        if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq) {
+            ww->gdi_committed_seq = my_seq;
+            ww->gdi_last = pick;
+            gdi_mark_committed_locked(ww, pick, cs.gen, has_dmg ? &dmg : NULL);
+            if (ww->configured && ww->shown && ww->surface) {
+                gdi_commit(ww, g, has_dmg ? &dmg : NULL);
+                tt_wl_unlock();
+                flush();
+                return;
+            }
+            if (g->busy == 0) {
+                if (drain_pend_unlock(ww, g)) flush();
+                return;
+            }
+        } else {
+            g->valid = false;
+            g->dirty.full = true;
+            g->dirty.count = 0;
+            if (g->busy == 0) {
+                if (drain_pend_unlock(ww, g)) flush();
+                return;
+            }
+        }
+        tt_wl_unlock();
+        return;
     }
+    ww->pend = buf;
+    ww->pend_w = w; ww->pend_h = h; ww->pend_alpha = want_alpha; ww->pend_composed = true;
+    ww->pend_compose_gen = cs.gen;
+    ww->pend_seq = my_seq;
+    ww->pend_full = !has_dmg;
+    if (has_dmg) ww->pend_damage = dmg;
     tt_wl_unlock();
-    if (committed) flush();
 }
 
 /* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ

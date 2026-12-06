@@ -611,13 +611,21 @@ void gdi_touched(gdi_dc *dc, const RECT *changed)
 void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
 {
     if (!dc->surface || !dc->surface->window_surface) return;
-    /* only what the DC can reach changed (a BeginPaint DC: the update region); the damage sent to the
-     * compositor stays as small as the paint */
-    x0 = std::max<int>(x0, dc->origin.x + dc->vis.left); y0 = std::max<int>(y0, dc->origin.y + dc->vis.top);
-    x1 = std::min<int>(x1, dc->origin.x + dc->vis.right); y1 = std::min<int>(y1, dc->origin.y + dc->vis.bottom);
+    /* only what the DC can reach changed (a BeginPaint DC: the update region; also clip region and surface bounds);
+     * the damage sent to the compositor stays as small as the paint */
+    x0 = std::max<int>(x0, std::max<int>(0, dc->origin.x + dc->vis.left));
+    y0 = std::max<int>(y0, std::max<int>(0, dc->origin.y + dc->vis.top));
+    x1 = std::min<int>(x1, std::min<int>(dc->surface->w, dc->origin.x + dc->vis.right));
+    y1 = std::min<int>(y1, std::min<int>(dc->surface->h, dc->origin.y + dc->vis.bottom));
     if (dc->visrgn) {
         pixman_box32_t *e = pixman_region32_extents(dc->visrgn);
         x0 = std::max(x0, e->x1); y0 = std::max(y0, e->y1); x1 = std::min(x1, e->x2); y1 = std::min(y1, e->y2);
+    }
+    if (dc->s.clip) {
+        if (!pixman_region32_not_empty(&dc->s.clip->r)) return;
+        pixman_box32_t *ce = pixman_region32_extents(&dc->s.clip->r);
+        x0 = std::max<int>(x0, dc->origin.x + ce->x1); y0 = std::max<int>(y0, dc->origin.y + ce->y1);
+        x1 = std::min<int>(x1, dc->origin.x + ce->x2); y1 = std::min<int>(y1, dc->origin.y + ce->y2);
     }
     if (x0 >= x1 || y0 >= y1) return;
     if (!dc->has_dirty) { dc->dirty = { x0, y0, x1, y1 }; dc->has_dirty = true; return; }

@@ -97,6 +97,8 @@ struct tt_wl_window {
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
     struct wl_buffer *attached_buf; /* wl_buffer currently attached to ww->surface (NULL if none) */
+    int attached_surf_w, attached_surf_h;
+    uint32_t attached_compose_gen;
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
@@ -111,12 +113,15 @@ struct tt_wl_window {
     int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
     uint32_t max_req = 0;     /* the last set_(un)maximized request (max_seq), 0 none */
     int64_t max_req_ns = 0;   /* when it was sent (CLOCK_MONOTONIC) */
-    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; uint32_t busy; bool alpha, writing, retired; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    struct gdi_rect_list { RECT rects[8]; int count; bool full; };
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; uint32_t busy; bool alpha, writing, retired, valid; uint32_t compose_gen; gdi_rect_list dirty; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
     uint64_t gdi_committed_seq, gdi_min_seq;   /* serialize concurrent presents and drop pre-resize snapshots */
+    uint32_t compose_gen;   /* bumped whenever pixel-affecting compose settings change */
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
     int pend_w, pend_h;
     bool pend_alpha, pend_composed;
+    uint32_t pend_compose_gen;
     uint64_t pend_seq;
     RECT pend_damage;       /* what changed since the frame committed last (pend_full: all of it) */
     bool pend_full;
