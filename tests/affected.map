@@ -227,3 +227,8 @@ src/winscard.cpp        ^(msctf_scard|export_parity|builtin)\b
 src/avicap32.cpp        ^(msctf_scard|export_parity|builtin)\b
 tests/msctf_scard.c     ^msctf_scard\b
 src/cfgmgr32_ext.cpp    ^(setupapi|export_parity|builtin)\b
+src/webservices.cpp     ^(webservices|export_parity|builtin)\b
+src/webservices_xml.cpp ^(webservices|export_parity|builtin)\b
+src/webservices_channel.cpp ^(webservices|export_parity|builtin)\b
+src/webservices_internal.h ^(webservices|export_parity|builtin)\b
+tests/webservices.c     ^webservices\b

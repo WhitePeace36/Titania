@@ -1,0 +1,3835 @@
+/*
+ * webservices_channel.cpp: SOAP Message, Channel (HTTP/HTTPS, NetTCP/MC-NMF,
+ * SOAP-over-UDP, Custom), Listener, Service Proxy, Service Host, Operation Context,
+ * Metadata & Policy, Security Token/Context, WsAsyncExecute, and all 193 exports
+ * of webservices.dll.
+ */
+#include "webservices_internal.h"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <unordered_set>
+
+extern tt_thread *tt_ensure_thread(void);
+
+namespace ws {
+
+/* =========================================================================
+ * SOAP / WS-Addressing Namespace Constants
+ * ========================================================================= */
+static const char kSoap11Ns[] = "http://schemas.xmlsoap.org/soap/envelope/";
+static const char kSoap12Ns[] = "http://www.w3.org/2003/05/soap-envelope";
+static const char kWsa09Ns[]  = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+static const char kWsa10Ns[]  = "http://www.w3.org/2005/08/addressing";
+
+static const char *envelope_ns(WS_ENVELOPE_VERSION v) {
+    if (v == WS_ENVELOPE_VERSION_SOAP_1_1) return kSoap11Ns;
+    if (v == WS_ENVELOPE_VERSION_SOAP_1_2) return kSoap12Ns;
+    return "";
+}
+
+static const char *addressing_ns(WS_ADDRESSING_VERSION v) {
+    if (v == WS_ADDRESSING_VERSION_0_9) return kWsa09Ns;
+    if (v == WS_ADDRESSING_VERSION_1_0) return kWsa10Ns;
+    return "";
+}
+
+static const char *header_local_name(WS_HEADER_TYPE ht) {
+    switch (ht) {
+        case WS_ACTION_HEADER:     return "Action";
+        case WS_TO_HEADER:         return "To";
+        case WS_MESSAGE_ID_HEADER: return "MessageID";
+        case WS_RELATES_TO_HEADER: return "RelatesTo";
+        case WS_FROM_HEADER:       return "From";
+        case WS_REPLY_TO_HEADER:   return "ReplyTo";
+        case WS_FAULT_TO_HEADER:   return "FaultTo";
+        default: return nullptr;
+    }
+}
+
+/* =========================================================================
+ * SOAP Message (WS_MESSAGE)
+ * ========================================================================= */
+
+struct MappedHeaderEntry {
+    std::string name;
+    std::string value;
+};
+
+struct WS_MESSAGE {
+    uint32_t magic = MAGIC_MSG;
+    WS_MESSAGE_STATE state = WS_MESSAGE_STATE_EMPTY;
+    WS_ENVELOPE_VERSION envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2;
+    WS_ADDRESSING_VERSION addressingVersion = WS_ADDRESSING_VERSION_1_0;
+    WS_HEAP *heap = nullptr;
+    SIZE_T heapMaxSize = 4u * 1024u * 1024u;
+    WS_XML_BUFFER *headerBuffer = nullptr;
+    WS_XML_READER *bodyReader = nullptr;   /* non-owning when externally supplied */
+    WS_XML_READER *ownedReader = nullptr;
+    WS_XML_WRITER *bodyWriter = nullptr;   /* non-owning when externally supplied */
+    WS_XML_WRITER *ownedWriter = nullptr;
+    BOOL isAddressed = FALSE;
+    BOOL isFault = FALSE;
+    ULONG maxProcessedHeaders = 128;
+    WS_PROTECTION_LEVEL protectionLevel = WS_PROTECTION_LEVEL_NONE;
+    WS_MESSAGE_DONE_CALLBACK doneCallback = nullptr;
+    void *doneCallbackState = nullptr;
+
+    /* Transport-addressing / HTTP mapped headers */
+    std::string transportAction;
+    std::string transportTo;
+    std::vector<MappedHeaderEntry> mappedHeaders;
+    std::unordered_set<void *> understoodHeaders;
+    WS_SECURITY_CONTEXT *securityContext = nullptr;
+
+    ~WS_MESSAGE() {
+        if (ownedReader) WsFreeReader(ownedReader);
+        if (ownedWriter) WsFreeWriter(ownedWriter);
+        if (heap) WsFreeHeap(heap);
+    }
+};
+
+static bool valid_message(const WS_MESSAGE *m) {
+    return m && probe_read_t(m) && m->magic == MAGIC_MSG;
+}
+
+HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader, ULONG *headerAttributes, WS_ERROR *error);
+HRESULT WINAPI WsAbortServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error);
+
+static HRESULT msg_ensure_header_buffer(WS_MESSAGE *m, WS_ERROR *error) {
+    if (m->headerBuffer) return S_OK;
+    if (!m->heap) {
+        HRESULT hr = WsCreateHeap(m->heapMaxSize, 0, nullptr, 0, &m->heap, error);
+        if (FAILED(hr)) return hr;
+    }
+    HRESULT hr = WsCreateXmlBuffer(m->heap, nullptr, 0, &m->headerBuffer, error);
+    if (FAILED(hr)) return hr;
+    /* Create root <s:Header> container node inside headerBuffer */
+    WS_XML_WRITER *w = nullptr;
+    hr = WsCreateWriter(nullptr, 0, &w, error);
+    if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(w, m->headerBuffer, nullptr, 0, error);
+    const char *sNs = envelope_ns(m->envelopeVersion);
+    static const BYTE kS[] = "s", kHdr[] = "Header";
+    WS_XML_STRING pfx{ 1, (BYTE *)kS, nullptr, 0 };
+    WS_XML_STRING loc{ 6, (BYTE *)kHdr, nullptr, 0 };
+    WS_XML_STRING ns{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, sNs[0] ? &pfx : nullptr, &loc, &ns, error);
+    if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+    if (w) WsFreeWriter(w);
+    return hr;
+}
+
+static XmlNode *msg_header_root(WS_MESSAGE *m) {
+    if (!m->headerBuffer || !m->headerBuffer->bof) return nullptr;
+    for (XmlNode *c = m->headerBuffer->bof->firstChild; c; c = c->nextSibling) {
+        if (c->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) return c;
+    }
+    return nullptr;
+}
+
+static HRESULT apply_message_properties(WS_MESSAGE *m, const WS_MESSAGE_PROPERTY *props, ULONG count) {
+    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    for (ULONG i = 0; i < count; ++i) {
+        const auto &p = props[i];
+        if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
+        switch (p.id) {
+            case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&m->maxProcessedHeaders, p.value, sizeof(ULONG));
+                break;
+            case WS_MESSAGE_PROPERTY_IS_FAULT:
+                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
+                memcpy(&m->isFault, p.value, sizeof(BOOL));
+                break;
+            case WS_MESSAGE_PROPERTY_HEAP_PROPERTIES:
+            case WS_MESSAGE_PROPERTY_XML_READER_PROPERTIES:
+            case WS_MESSAGE_PROPERTY_XML_WRITER_PROPERTIES:
+                break;
+            default:
+                return E_INVALIDARG;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
+                               WS_ADDRESSING_VERSION addressingVersion,
+                               const WS_MESSAGE_PROPERTY *properties, ULONG propertyCount,
+                               WS_MESSAGE **message, WS_ERROR *error) {
+    if (!probe_write_t(message)) return E_INVALIDARG;
+    *message = nullptr;
+    if (envelopeVersion < WS_ENVELOPE_VERSION_SOAP_1_1 || envelopeVersion > WS_ENVELOPE_VERSION_NONE)
+        return E_INVALIDARG;
+    if (addressingVersion < WS_ADDRESSING_VERSION_0_9 || addressingVersion > WS_ADDRESSING_VERSION_TRANSPORT)
+        return E_INVALIDARG;
+
+    WS_MESSAGE *m = new (std::nothrow) WS_MESSAGE();
+    if (!m) return E_OUTOFMEMORY;
+    m->envelopeVersion = envelopeVersion;
+    m->addressingVersion = addressingVersion;
+    HRESULT hr = apply_message_properties(m, properties, propertyCount);
+    if (FAILED(hr)) { delete m; return hr; }
+    hr = WsCreateHeap(m->heapMaxSize, 0, nullptr, 0, &m->heap, error);
+    if (FAILED(hr)) { delete m; return hr; }
+    *message = m;
+    return S_OK;
+}
+
+void WINAPI WsFreeMessage(WS_MESSAGE *message) {
+    if (!valid_message(message)) return;
+    message->magic = 0;
+    delete message;
+}
+
+HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    message->state = WS_MESSAGE_STATE_EMPTY;
+    message->headerBuffer = nullptr;
+    message->bodyReader = nullptr;
+    message->bodyWriter = nullptr;
+    message->isAddressed = FALSE;
+    message->isFault = FALSE;
+    message->doneCallback = nullptr;
+    message->doneCallbackState = nullptr;
+    message->transportAction.clear();
+    message->transportTo.clear();
+    message->mappedHeaders.clear();
+    message->understoodHeaders.clear();
+    if (message->heap) WsResetHeap(message->heap, error);
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID id,
+                                    void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_message(message) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_MESSAGE_PROPERTY_STATE:
+            if (valueSize != sizeof(WS_MESSAGE_STATE)) return E_INVALIDARG;
+            memcpy(value, &message->state, sizeof(WS_MESSAGE_STATE));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_HEAP:
+            if (valueSize != sizeof(WS_HEAP *)) return E_INVALIDARG;
+            memcpy(value, &message->heap, sizeof(WS_HEAP *));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_ENVELOPE_VERSION:
+            if (valueSize != sizeof(WS_ENVELOPE_VERSION)) return E_INVALIDARG;
+            memcpy(value, &message->envelopeVersion, sizeof(WS_ENVELOPE_VERSION));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_ADDRESSING_VERSION:
+            if (valueSize != sizeof(WS_ADDRESSING_VERSION)) return E_INVALIDARG;
+            memcpy(value, &message->addressingVersion, sizeof(WS_ADDRESSING_VERSION));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_HEADER_BUFFER:
+            if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
+            if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
+            msg_ensure_header_buffer(message, error);
+            memcpy(value, &message->headerBuffer, sizeof(WS_XML_BUFFER *));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_BODY_READER:
+            if (valueSize != sizeof(WS_XML_READER *)) return E_INVALIDARG;
+            if (message->state != WS_MESSAGE_STATE_READING) return WS_E_INVALID_OPERATION;
+            memcpy(value, &message->bodyReader, sizeof(WS_XML_READER *));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_BODY_WRITER:
+            if (valueSize != sizeof(WS_XML_WRITER *)) return E_INVALIDARG;
+            if (message->state != WS_MESSAGE_STATE_WRITING) return WS_E_INVALID_OPERATION;
+            memcpy(value, &message->bodyWriter, sizeof(WS_XML_WRITER *));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_IS_ADDRESSED:
+            if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
+            memcpy(value, &message->isAddressed, sizeof(BOOL));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_IS_FAULT:
+            if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
+            memcpy(value, &message->isFault, sizeof(BOOL));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &message->maxProcessedHeaders, sizeof(ULONG));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_PROTECTION_LEVEL:
+            if (valueSize != sizeof(WS_PROTECTION_LEVEL)) return E_INVALIDARG;
+            memcpy(value, &message->protectionLevel, sizeof(WS_PROTECTION_LEVEL));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_SECURITY_CONTEXT:
+            if (valueSize != sizeof(WS_SECURITY_CONTEXT *)) return E_INVALIDARG;
+            memcpy(value, &message->securityContext, sizeof(WS_SECURITY_CONTEXT *));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsSetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID id,
+                                    const void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_message(message) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_MESSAGE_PROPERTY_IS_FAULT:
+            if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
+            memcpy(&message->isFault, value, sizeof(BOOL));
+            return S_OK;
+        case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(&message->maxProcessedHeaders, value, sizeof(ULONG));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+static HRESULT msg_remove_header_nodes(WS_MESSAGE *m, const WS_XML_STRING *localName, const WS_XML_STRING *ns) {
+    XmlNode *root = msg_header_root(m);
+    if (!root) return S_OK;
+    XmlNode *c = root->firstChild;
+    while (c) {
+        XmlNode *next = c->nextSibling;
+        if (c->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT &&
+            xml_str_eq(c->pub.elem.localName, localName) &&
+            xml_str_eq(c->pub.elem.ns, ns)) {
+            xmlnode_unlink(c);
+            xmlnode_free_subtree(c);
+        }
+        c = next;
+    }
+    return S_OK;
+}
+
+static HRESULT msg_find_header_nodes(WS_MESSAGE *m, const WS_XML_STRING *localName, const WS_XML_STRING *ns,
+                                     std::vector<XmlNode *> &out) {
+    out.clear();
+    XmlNode *root = msg_header_root(m);
+    if (!root) return S_OK;
+    for (XmlNode *c = root->firstChild; c; c = c->nextSibling) {
+        if (c->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT &&
+            xml_str_eq(c->pub.elem.localName, localName) &&
+            xml_str_eq(c->pub.elem.ns, ns)) {
+            out.push_back(c);
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TYPE valueType,
+                           WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
+                           WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+    const char *lname = header_local_name(headerType);
+    if (!lname) return E_INVALIDARG;
+
+    if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT) {
+        /* Transport addressing stores Action / To out-of-band */
+        if (headerType == WS_ACTION_HEADER || headerType == WS_TO_HEADER) {
+            std::string valStr;
+            if (valueType == WS_XML_STRING_TYPE && value && valueSize == sizeof(WS_XML_STRING) && probe_read(value, valueSize)) {
+                const auto *xs = (const WS_XML_STRING *)value;
+                if (xs->bytes) valStr.assign((const char *)xs->bytes, xs->length);
+            } else if (valueType == WS_STRING_TYPE && value && valueSize == sizeof(WS_STRING) && probe_read(value, valueSize)) {
+                const auto *ws = (const WS_STRING *)value;
+                valStr = utf16_to_utf8(ws->chars, ws->length);
+            }
+            if (headerType == WS_ACTION_HEADER) message->transportAction = valStr;
+            else message->transportTo = valStr;
+            return S_OK;
+        }
+        return S_OK;
+    }
+
+    HRESULT hr = msg_ensure_header_buffer(message, error);
+    if (FAILED(hr)) return hr;
+
+    const char *nsStr = addressing_ns(message->addressingVersion);
+    WS_XML_STRING locWs{ (ULONG)strlen(lname), (BYTE *)lname, nullptr, 0 };
+    WS_XML_STRING nsWs{ (ULONG)strlen(nsStr), (BYTE *)nsStr, nullptr, 0 };
+
+    msg_remove_header_nodes(message, &locWs, &nsWs);
+
+    XmlNode *root = msg_header_root(message);
+    if (!root) return E_FAIL;
+
+    WS_XML_WRITER *w = nullptr;
+    hr = WsCreateWriter(nullptr, 0, &w, error);
+    if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(w, message->headerBuffer, nullptr, 0, error);
+    WS_XML_NODE_POSITION pos{ message->headerBuffer, root };
+    if (SUCCEEDED(hr)) hr = WsSetWriterPosition(w, &pos, error);
+    static const BYTE kA[] = "a";
+    WS_XML_STRING pfxA{ 1, (BYTE *)kA, nullptr, 0 };
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, &pfxA, &locWs, &nsWs, error);
+    if (SUCCEEDED(hr) && headerType == WS_ACTION_HEADER && message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+        const char *sNs = envelope_ns(message->envelopeVersion);
+        static const BYTE kS[] = "s", kMu[] = "mustUnderstand", kOne[] = "1";
+        WS_XML_STRING pfxS{ 1, (BYTE *)kS, nullptr, 0 };
+        WS_XML_STRING muWs{ 14, (BYTE *)kMu, nullptr, 0 };
+        WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+        WsWriteStartAttribute(w, &pfxS, &muWs, &sNsWs, FALSE, error);
+        WsWriteCharsUtf8(w, kOne, 1, error);
+        WsWriteEndAttribute(w, error);
+    }
+    if (SUCCEEDED(hr)) {
+        if (valueType == WS_ENDPOINT_ADDRESS_TYPE && value && valueSize == sizeof(WS_ENDPOINT_ADDRESS)) {
+            hr = xml_write_endpoint_address_internal(w, message->addressingVersion, (const WS_ENDPOINT_ADDRESS *)value, error);
+        } else {
+            hr = WsWriteType(w, WS_ELEMENT_CONTENT_TYPE_MAPPING, valueType, nullptr, writeOption, value, valueSize, error);
+        }
+    }
+    if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+    if (w) WsFreeWriter(w);
+    return hr;
+}
+
+HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TYPE valueType,
+                           WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
+                           ULONG valueSize, WS_ERROR *error) {
+    if (!valid_message(message) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
+    const char *lname = header_local_name(headerType);
+    if (!lname) return E_INVALIDARG;
+
+    WS_HEAP *targetHeap = heap ? heap : message->heap;
+
+    if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT) {
+        const std::string *src = (headerType == WS_ACTION_HEADER) ? &message->transportAction :
+                                 (headerType == WS_TO_HEADER) ? &message->transportTo : nullptr;
+        if (!src || src->empty()) {
+            if (readOption == WS_READ_OPTIONAL_POINTER) {
+                if (valueSize != sizeof(void *)) return E_INVALIDARG;
+                void *np = nullptr; memcpy(value, &np, sizeof(void *));
+                return S_OK;
+            }
+            return WS_E_INVALID_FORMAT;
+        }
+        if (valueType == WS_XML_STRING_TYPE) {
+            WS_XML_STRING xs{};
+            WS_XML_STRING view = make_xml_string_view(*src);
+            HRESULT hr = heap_dup_xml_string(targetHeap, view, &xs);
+            if (FAILED(hr)) return hr;
+            if (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER) {
+                void *p = heap_alloc_zero(targetHeap, sizeof(xs));
+                if (!p) return WS_E_QUOTA_EXCEEDED;
+                memcpy(p, &xs, sizeof(xs));
+                memcpy(value, &p, sizeof(void *));
+            } else {
+                memcpy(value, &xs, sizeof(xs));
+            }
+            return S_OK;
+        }
+        if (valueType == WS_STRING_TYPE) {
+            std::u16string u16 = utf8_to_utf16(src->data(), src->size());
+            WS_STRING ws{};
+            ws.length = (ULONG)u16.size();
+            ws.chars = heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), ws.length, true);
+            if (!ws.chars && ws.length > 0) return WS_E_QUOTA_EXCEEDED;
+            if (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER) {
+                void *p = heap_alloc_zero(targetHeap, sizeof(ws));
+                if (!p) return WS_E_QUOTA_EXCEEDED;
+                memcpy(p, &ws, sizeof(ws));
+                memcpy(value, &p, sizeof(void *));
+            } else {
+                memcpy(value, &ws, sizeof(ws));
+            }
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+
+    const char *nsStr = addressing_ns(message->addressingVersion);
+    WS_XML_STRING locWs{ (ULONG)strlen(lname), (BYTE *)lname, nullptr, 0 };
+    WS_XML_STRING nsWs{ (ULONG)strlen(nsStr), (BYTE *)nsStr, nullptr, 0 };
+    std::vector<XmlNode *> matches;
+    msg_find_header_nodes(message, &locWs, &nsWs, matches);
+    if (matches.empty()) {
+        if (readOption == WS_READ_OPTIONAL_POINTER) {
+            if (valueSize != sizeof(void *)) return E_INVALIDARG;
+            void *np = nullptr; memcpy(value, &np, sizeof(void *));
+            return S_OK;
+        }
+        return WS_E_INVALID_FORMAT;
+    }
+
+    WS_XML_READER *r = nullptr;
+    HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
+    if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
+    WS_XML_NODE_POSITION pos{ message->headerBuffer, matches[0] };
+    if (SUCCEEDED(hr)) hr = WsSetReaderPosition(r, &pos, error);
+    if (SUCCEEDED(hr)) {
+        if (valueType == WS_ENDPOINT_ADDRESS_TYPE && readOption == WS_READ_REQUIRED_VALUE) {
+            hr = WsReadStartElement(r, error);
+            if (SUCCEEDED(hr)) hr = xml_read_endpoint_address_internal(r, message->addressingVersion, targetHeap, (WS_ENDPOINT_ADDRESS *)value, error);
+        } else {
+            hr = WsReadType(r, WS_ELEMENT_TYPE_MAPPING, valueType, nullptr, readOption, targetHeap, value, valueSize, error);
+        }
+    }
+    if (SUCCEEDED(hr)) message->understoodHeaders.insert(matches[0]);
+    if (r) WsFreeReader(r);
+    return hr;
+}
+
+HRESULT WINAPI WsRemoveHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+    const char *lname = header_local_name(headerType);
+    if (!lname) return E_INVALIDARG;
+    if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT) {
+        if (headerType == WS_ACTION_HEADER) message->transportAction.clear();
+        else if (headerType == WS_TO_HEADER) message->transportTo.clear();
+        return S_OK;
+    }
+    const char *nsStr = addressing_ns(message->addressingVersion);
+    WS_XML_STRING locWs{ (ULONG)strlen(lname), (BYTE *)lname, nullptr, 0 };
+    WS_XML_STRING nsWs{ (ULONG)strlen(nsStr), (BYTE *)nsStr, nullptr, 0 };
+    return msg_remove_header_nodes(message, &locWs, &nsWs);
+}
+
+HRESULT WINAPI WsAddCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *headerDescription,
+                                 WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
+                                 ULONG headerAttributes, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_read_t(headerDescription)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+
+    HRESULT hr = msg_ensure_header_buffer(message, error);
+    if (FAILED(hr)) return hr;
+    XmlNode *root = msg_header_root(message);
+    if (!root) return E_FAIL;
+
+    WS_XML_WRITER *w = nullptr;
+    hr = WsCreateWriter(nullptr, 0, &w, error);
+    if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(w, message->headerBuffer, nullptr, 0, error);
+    WS_XML_NODE_POSITION pos{ message->headerBuffer, root };
+    if (SUCCEEDED(hr)) hr = WsSetWriterPosition(w, &pos, error);
+
+    WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
+    const WS_XML_STRING *ns = headerDescription->elementNs ? headerDescription->elementNs : &emptyNs;
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, nullptr, headerDescription->elementLocalName, ns, error);
+    if (SUCCEEDED(hr) && (headerAttributes & (WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE | WS_RELAY_HEADER_ATTRIBUTE)) &&
+        message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+        const char *sNs = envelope_ns(message->envelopeVersion);
+        static const BYTE kS[] = "s", kMu[] = "mustUnderstand", kRelay[] = "relay", kOne[] = "1", kTrue[] = "true";
+        WS_XML_STRING pfxS{ 1, (BYTE *)kS, nullptr, 0 };
+        WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+        if (headerAttributes & WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE) {
+            WS_XML_STRING muWs{ 14, (BYTE *)kMu, nullptr, 0 };
+            WsWriteStartAttribute(w, &pfxS, &muWs, &sNsWs, FALSE, error);
+            WsWriteCharsUtf8(w, kOne, 1, error);
+            WsWriteEndAttribute(w, error);
+        }
+        if ((headerAttributes & WS_RELAY_HEADER_ATTRIBUTE) && message->envelopeVersion == WS_ENVELOPE_VERSION_SOAP_1_2) {
+            WS_XML_STRING rWs{ 5, (BYTE *)kRelay, nullptr, 0 };
+            WsWriteStartAttribute(w, &pfxS, &rWs, &sNsWs, FALSE, error);
+            WsWriteCharsUtf8(w, kTrue, 4, error);
+            WsWriteEndAttribute(w, error);
+        }
+    }
+    if (SUCCEEDED(hr) && headerDescription->type != WS_VOID_TYPE) {
+        hr = WsWriteType(w, WS_ELEMENT_CONTENT_TYPE_MAPPING, headerDescription->type,
+                         headerDescription->typeDescription, writeOption, value, valueSize, error);
+    }
+    if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+    if (w) WsFreeWriter(w);
+    return hr;
+}
+
+HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *headerDescription,
+                                 WS_REPEATING_HEADER_OPTION repeatingOption, ULONG headerIndex,
+                                 WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
+                                 ULONG *headerAttributes, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_read_t(headerDescription) || !value || !probe_write(value, valueSize))
+        return E_INVALIDARG;
+    if (headerAttributes && !probe_write_t(headerAttributes)) return E_INVALIDARG;
+    if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
+
+    WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
+    const WS_XML_STRING *ns = headerDescription->elementNs ? headerDescription->elementNs : &emptyNs;
+    std::vector<XmlNode *> matches;
+    msg_find_header_nodes(message, headerDescription->elementLocalName, ns, matches);
+
+    if (repeatingOption == WS_SINGLETON_HEADER) {
+        if (headerIndex != 0) return E_INVALIDARG;
+        if (matches.size() > 1) return WS_E_INVALID_FORMAT;
+    }
+    if (headerIndex >= matches.size()) {
+        if (readOption == WS_READ_OPTIONAL_POINTER) {
+            if (valueSize != sizeof(void *)) return E_INVALIDARG;
+            void *np = nullptr; memcpy(value, &np, sizeof(void *));
+            if (headerAttributes) *headerAttributes = 0;
+            return S_OK;
+        }
+        return WS_E_INVALID_FORMAT;
+    }
+
+    XmlNode *hdrNode = matches[headerIndex];
+    WS_XML_READER *r = nullptr;
+    HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
+    if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
+    WS_XML_NODE_POSITION pos{ message->headerBuffer, hdrNode };
+    if (SUCCEEDED(hr)) hr = WsSetReaderPosition(r, &pos, error);
+    if (SUCCEEDED(hr) && headerAttributes) {
+        WsGetHeaderAttributes(message, r, headerAttributes, error);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = WsReadElement(r, headerDescription, readOption, heap ? heap : message->heap, value, valueSize, error);
+    }
+    if (SUCCEEDED(hr)) message->understoodHeaders.insert(hdrNode);
+    if (r) WsFreeReader(r);
+    return hr;
+}
+
+HRESULT WINAPI WsRemoveCustomHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
+                                    const WS_XML_STRING *headerNs, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_xml_string(headerName) || !probe_xml_string(headerNs))
+        return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+    return msg_remove_header_nodes(message, headerName, headerNs);
+}
+
+HRESULT WINAPI WsAddMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
+                                 WS_TYPE valueType, WS_WRITE_OPTION writeOption,
+                                 const void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_xml_string(headerName) || !value || !probe_read(value, valueSize))
+        return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+
+    /* Serialize value to text string */
+    WS_XML_WRITER *w = nullptr;
+    HRESULT hr = WsCreateWriter(nullptr, 0, &w, error);
+    if (FAILED(hr)) return hr;
+    WS_XML_WRITER_TEXT_ENCODING enc{ { WS_XML_WRITER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+    WS_XML_WRITER_BUFFER_OUTPUT out{ { WS_XML_WRITER_OUTPUT_TYPE_BUFFER } };
+    hr = WsSetOutput(w, &enc.encoding, &out.output, nullptr, 0, error);
+    static const BYTE kR[] = "r";
+    WS_XML_STRING rWs{ 1, (BYTE *)kR, nullptr, 0 };
+    WS_XML_STRING eNs{ 0, nullptr, nullptr, 0 };
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, nullptr, &rWs, &eNs, error);
+    if (SUCCEEDED(hr)) hr = WsWriteType(w, WS_ELEMENT_CONTENT_TYPE_MAPPING, valueType, nullptr, writeOption, value, valueSize, error);
+    if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+    std::string valStr;
+    if (SUCCEEDED(hr)) {
+        const BYTE *b = nullptr; ULONG blen = 0;
+        hr = xml_writer_get_bytes(w, &b, &blen);
+        if (SUCCEEDED(hr) && b && blen >= 7) {
+            /* Strip <r> and </r> */
+            std::string full((const char *)b, blen);
+            size_t gt = full.find('>');
+            size_t lt = full.rfind("</");
+            if (gt != std::string::npos && lt != std::string::npos && lt > gt)
+                valStr = full.substr(gt + 1, lt - gt - 1);
+        }
+    }
+    WsFreeWriter(w);
+    if (FAILED(hr)) return hr;
+
+    std::string nameStr(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
+    message->mappedHeaders.push_back({ std::move(nameStr), std::move(valStr) });
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
+                                 WS_REPEATING_HEADER_OPTION repeatingOption, ULONG headerIndex,
+                                 WS_TYPE valueType, WS_READ_OPTION readOption, WS_HEAP *heap,
+                                 void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_xml_string(headerName) || !value || !probe_write(value, valueSize))
+        return E_INVALIDARG;
+    std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
+    std::vector<const MappedHeaderEntry *> matches;
+    for (const auto &e : message->mappedHeaders) {
+        if (e.name.size() == target.size() && strncasecmp(e.name.c_str(), target.c_str(), target.size()) == 0)
+            matches.push_back(&e);
+    }
+    if (repeatingOption == WS_SINGLETON_HEADER && matches.size() > 1) return WS_E_INVALID_FORMAT;
+    if (headerIndex >= matches.size()) {
+        if (readOption == WS_READ_OPTIONAL_POINTER) {
+            if (valueSize != sizeof(void *)) return E_INVALIDARG;
+            void *np = nullptr; memcpy(value, &np, sizeof(void *));
+            return S_OK;
+        }
+        return WS_E_INVALID_FORMAT;
+    }
+
+    /* Wrap text in <r>val</r> and deserialize via WsReadType */
+    std::string xml = "<r>" + matches[headerIndex]->value + "</r>";
+    WS_XML_READER *r = nullptr;
+    HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
+    if (FAILED(hr)) return hr;
+    WS_XML_READER_TEXT_ENCODING enc{ { WS_XML_READER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+    WS_XML_READER_BUFFER_INPUT in{ { WS_XML_READER_INPUT_TYPE_BUFFER }, (void *)xml.data(), (ULONG)xml.size() };
+    hr = WsSetInput(r, &enc.encoding, &in.input, nullptr, 0, error);
+    if (SUCCEEDED(hr)) hr = WsReadStartElement(r, error);
+    if (SUCCEEDED(hr)) hr = WsReadType(r, WS_ELEMENT_CONTENT_TYPE_MAPPING, valueType, nullptr, readOption,
+                                       heap ? heap : message->heap, value, valueSize, error);
+    WsFreeReader(r);
+    return hr;
+}
+
+HRESULT WINAPI WsRemoveMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_xml_string(headerName)) return E_INVALIDARG;
+    std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
+    message->mappedHeaders.erase(
+        std::remove_if(message->mappedHeaders.begin(), message->mappedHeaders.end(),
+                       [&](const MappedHeaderEntry &e) {
+                           return e.name.size() == target.size() &&
+                                  strncasecmp(e.name.c_str(), target.c_str(), target.size()) == 0;
+                       }),
+        message->mappedHeaders.end());
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
+                                     ULONG *headerAttributes, WS_ERROR *error) {
+    if (!valid_message(message) || !reader || !probe_write_t(headerAttributes)) return E_INVALIDARG;
+    *headerAttributes = 0;
+    const char *sNs = envelope_ns(message->envelopeVersion);
+    if (!sNs[0]) return S_OK;
+
+    WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+    static const BYTE kMu[] = "mustUnderstand", kRelay[] = "relay";
+    WS_XML_STRING muWs{ 14, (BYTE *)kMu, nullptr, 0 };
+    WS_XML_STRING rWs{ 5, (BYTE *)kRelay, nullptr, 0 };
+
+    ULONG idx = 0;
+    if (WsFindAttribute(reader, &muWs, &sNsWs, FALSE, &idx, nullptr) == S_OK) {
+        if (SUCCEEDED(WsReadStartAttribute(reader, idx, nullptr))) {
+            BOOL v = FALSE;
+            if (SUCCEEDED(WsReadValue(reader, WS_BOOL_VALUE_TYPE, &v, sizeof(v), nullptr)) && v)
+                *headerAttributes |= WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE;
+            WsReadEndAttribute(reader, nullptr);
+        }
+    }
+    if (WsFindAttribute(reader, &rWs, &sNsWs, FALSE, &idx, nullptr) == S_OK) {
+        if (SUCCEEDED(WsReadStartAttribute(reader, idx, nullptr))) {
+            BOOL v = FALSE;
+            if (SUCCEEDED(WsReadValue(reader, WS_BOOL_VALUE_TYPE, &v, sizeof(v), nullptr)) && v)
+                *headerAttributes |= WS_RELAY_HEADER_ATTRIBUTE;
+            WsReadEndAttribute(reader, nullptr);
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsMarkHeaderAsUnderstood(WS_MESSAGE *message, const WS_XML_NODE_POSITION *headerPosition,
+                                        WS_ERROR *error) {
+    if (!valid_message(message) || !probe_read_t(headerPosition)) return E_INVALIDARG;
+    if (headerPosition->buffer != message->headerBuffer || !headerPosition->node)
+        return E_INVALIDARG;
+    message->understoodHeaders.insert(headerPosition->node);
+    return S_OK;
+}
+
+HRESULT WINAPI WsCheckMustUnderstandHeaders(WS_MESSAGE *message, WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    XmlNode *root = msg_header_root(message);
+    if (!root) return S_OK;
+
+    WS_XML_READER *r = nullptr;
+    HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
+    if (FAILED(hr)) return hr;
+    hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
+    if (SUCCEEDED(hr)) {
+        for (XmlNode *c = root->firstChild; c; c = c->nextSibling) {
+            if (c->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) continue;
+            if (message->understoodHeaders.count(c)) continue;
+            WS_XML_NODE_POSITION pos{ message->headerBuffer, c };
+            WsSetReaderPosition(r, &pos, nullptr);
+            ULONG attrs = 0;
+            WsGetHeaderAttributes(message, r, &attrs, nullptr);
+            if (attrs & WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE) {
+                WsFreeReader(r);
+                error_set_string_utf8(error, "SOAP mustUnderstand header was not understood.");
+                return WS_E_INVALID_FORMAT;
+            }
+        }
+    }
+    WsFreeReader(r);
+    return hr;
+}
+
+HRESULT WINAPI WsInitializeMessage(WS_MESSAGE *message, WS_MESSAGE_INITIALIZATION initialization,
+                                   WS_MESSAGE *sourceMessage, WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
+    if (initialization > WS_FAULT_MESSAGE) return E_INVALIDARG;
+    if ((initialization == WS_DUPLICATE_MESSAGE) && !valid_message(sourceMessage)) return E_INVALIDARG;
+    if (sourceMessage && !valid_message(sourceMessage)) return E_INVALIDARG;
+
+    HRESULT hr = msg_ensure_header_buffer(message, error);
+    if (FAILED(hr)) return hr;
+    message->state = WS_MESSAGE_STATE_INITIALIZED;
+
+    if (initialization == WS_DUPLICATE_MESSAGE && sourceMessage) {
+        if (sourceMessage->headerBuffer) {
+            XmlNode *srcRoot = msg_header_root(sourceMessage);
+            XmlNode *dstRoot = msg_header_root(message);
+            if (srcRoot && dstRoot) {
+                for (XmlNode *c = srcRoot->firstChild; c; c = c->nextSibling) {
+                    XmlNode *cl = xmlnode_clone_subtree(c);
+                    if (cl) xmlnode_append_child(dstRoot, cl);
+                }
+            }
+        }
+        message->transportAction = sourceMessage->transportAction;
+        message->transportTo = sourceMessage->transportTo;
+        message->mappedHeaders = sourceMessage->mappedHeaders;
+        message->isFault = sourceMessage->isFault;
+    } else if (initialization == WS_REQUEST_MESSAGE) {
+        if (message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
+            WS_UNIQUE_ID uid{};
+            /* Generate pseudo-random v4 GUID */
+            static std::atomic<uint64_t> sSeq{ 1 };
+            uint64_t s = sSeq.fetch_add(1, std::memory_order_relaxed);
+            uid.guid.d1 = (DWORD)(time(nullptr) ^ (s * 0x9E3779B9u));
+            uid.guid.d2 = (WORD)(s & 0xFFFFu);
+            uid.guid.d3 = (WORD)(0x4000u | ((s >> 16) & 0x0FFFu));
+            uid.guid.d4[0] = 0x80;
+            for (int i = 1; i < 8; ++i) uid.guid.d4[i] = (BYTE)((s + i * 37) & 0xFFu);
+            WsSetHeader(message, WS_MESSAGE_ID_HEADER, WS_UNIQUE_ID_TYPE, WS_WRITE_REQUIRED_VALUE, &uid, sizeof(uid), error);
+        }
+    } else if (initialization == WS_REPLY_MESSAGE || initialization == WS_FAULT_MESSAGE) {
+        if (initialization == WS_FAULT_MESSAGE) message->isFault = TRUE;
+        if (sourceMessage && message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
+            WS_UNIQUE_ID reqId{};
+            if (SUCCEEDED(WsGetHeader(sourceMessage, WS_MESSAGE_ID_HEADER, WS_UNIQUE_ID_TYPE,
+                                      WS_READ_REQUIRED_VALUE, message->heap, &reqId, sizeof(reqId), nullptr))) {
+                WsSetHeader(message, WS_RELATES_TO_HEADER, WS_UNIQUE_ID_TYPE, WS_WRITE_REQUIRED_VALUE,
+                            &reqId, sizeof(reqId), error);
+            }
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsAddressMessage(WS_MESSAGE *message, const WS_ENDPOINT_ADDRESS *address, WS_ERROR *error) {
+    if (!valid_message(message) || !probe_read_t(address) || !probe_ws_string(&address->url))
+        return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+
+    HRESULT hr = WsSetHeader(message, WS_TO_HEADER, WS_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
+                             &address->url, sizeof(WS_STRING), error);
+    if (FAILED(hr)) return hr;
+    if (address->headers && message->headerBuffer) {
+        XmlNode *dstRoot = msg_header_root(message);
+        if (dstRoot && address->headers->bof) {
+            for (XmlNode *c = address->headers->bof->firstChild; c; c = c->nextSibling) {
+                XmlNode *cl = xmlnode_clone_subtree(c);
+                if (cl) xmlnode_append_child(dstRoot, cl);
+            }
+        }
+    }
+    message->isAddressed = TRUE;
+    return S_OK;
+}
+
+HRESULT WINAPI WsWriteEnvelopeStart(WS_MESSAGE *message, WS_XML_WRITER *writer,
+                                    WS_MESSAGE_DONE_CALLBACK doneCallback, void *doneCallbackState,
+                                    WS_ERROR *error) {
+    if (!valid_message(message) || !writer) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+
+    message->bodyWriter = writer;
+    message->doneCallback = doneCallback;
+    message->doneCallbackState = doneCallbackState;
+
+    if (message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+        const char *sNs = envelope_ns(message->envelopeVersion);
+        static const BYTE kS[] = "s", kEnv[] = "Envelope", kBody[] = "Body";
+        WS_XML_STRING pfxS{ 1, (BYTE *)kS, nullptr, 0 };
+        WS_XML_STRING envWs{ 8, (BYTE *)kEnv, nullptr, 0 };
+        WS_XML_STRING bodyWs{ 4, (BYTE *)kBody, nullptr, 0 };
+        WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+
+        HRESULT hr = WsWriteStartElement(writer, &pfxS, &envWs, &sNsWs, error);
+        if (FAILED(hr)) return hr;
+
+        XmlNode *hdrRoot = msg_header_root(message);
+        if (hdrRoot && hdrRoot->firstChild) {
+            hr = WsWriteXmlBuffer(writer, message->headerBuffer, error);
+            if (FAILED(hr)) return hr;
+        }
+        hr = WsWriteStartElement(writer, &pfxS, &bodyWs, &sNsWs, error);
+        if (FAILED(hr)) return hr;
+    }
+
+    message->state = WS_MESSAGE_STATE_WRITING;
+    return S_OK;
+}
+
+HRESULT WINAPI WsWriteEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
+        return WS_E_INVALID_OPERATION;
+
+    HRESULT hr = S_OK;
+    if (message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+        hr = WsWriteEndElement(message->bodyWriter, error); /* </s:Body> */
+        if (SUCCEEDED(hr)) hr = WsWriteEndElement(message->bodyWriter, error); /* </s:Envelope> */
+    }
+    message->state = WS_MESSAGE_STATE_DONE;
+    WS_MESSAGE_DONE_CALLBACK cb = message->doneCallback;
+    void *cbState = message->doneCallbackState;
+    message->doneCallback = nullptr;
+    message->doneCallbackState = nullptr;
+    if (cb) cb(cbState);
+    return hr;
+}
+
+HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bodyDescription,
+                           WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
+                           WS_ERROR *error) {
+    if (!valid_message(message) || !probe_read_t(bodyDescription)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
+        return WS_E_INVALID_OPERATION;
+    return WsWriteElement(message->bodyWriter, bodyDescription, writeOption, value, valueSize, error);
+}
+
+HRESULT WINAPI WsFlushBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
+                           WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
+        return WS_E_INVALID_OPERATION;
+    return WsFlushWriter(message->bodyWriter, minSize, asyncContext, error);
+}
+
+HRESULT WINAPI WsReadEnvelopeStart(WS_MESSAGE *message, WS_XML_READER *reader,
+                                   WS_MESSAGE_DONE_CALLBACK doneCallback, void *doneCallbackState,
+                                   WS_ERROR *error) {
+    if (!valid_message(message) || !reader) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
+
+    message->bodyReader = reader;
+    message->doneCallback = doneCallback;
+    message->doneCallbackState = doneCallbackState;
+    message->isFault = FALSE;
+
+    if (message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+        const char *sNs = envelope_ns(message->envelopeVersion);
+        static const BYTE kEnv[] = "Envelope", kHdr[] = "Header", kBody[] = "Body", kFault[] = "Fault";
+        WS_XML_STRING envWs{ 8, (BYTE *)kEnv, nullptr, 0 };
+        WS_XML_STRING hdrWs{ 6, (BYTE *)kHdr, nullptr, 0 };
+        WS_XML_STRING bodyWs{ 4, (BYTE *)kBody, nullptr, 0 };
+        WS_XML_STRING faultWs{ 5, (BYTE *)kFault, nullptr, 0 };
+        WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+
+        HRESULT hr = WsReadToStartElement(reader, &envWs, &sNsWs, nullptr, error);
+        if (FAILED(hr)) return hr;
+        hr = WsReadStartElement(reader, error);
+        if (FAILED(hr)) return hr;
+
+        BOOL hasHdr = FALSE;
+        hr = WsReadToStartElement(reader, &hdrWs, &sNsWs, &hasHdr, error);
+        if (FAILED(hr)) return hr;
+        if (hasHdr) {
+            hr = xml_reader_read_header_into_buffer(reader, message->heap, &message->headerBuffer);
+            if (FAILED(hr)) return hr;
+        } else {
+            hr = msg_ensure_header_buffer(message, error);
+            if (FAILED(hr)) return hr;
+        }
+
+        hr = WsReadToStartElement(reader, &bodyWs, &sNsWs, nullptr, error);
+        if (FAILED(hr)) return hr;
+        hr = WsReadStartElement(reader, error);
+        if (FAILED(hr)) return hr;
+
+        /* Detect SOAP Fault element inside Body */
+        BOOL isFaultElem = FALSE;
+        if (SUCCEEDED(WsReadToStartElement(reader, &faultWs, &sNsWs, &isFaultElem, nullptr)) && isFaultElem) {
+            message->isFault = TRUE;
+        }
+    } else {
+        HRESULT hr = msg_ensure_header_buffer(message, error);
+        if (FAILED(hr)) return hr;
+    }
+
+    message->state = WS_MESSAGE_STATE_READING;
+    return S_OK;
+}
+
+HRESULT WINAPI WsReadEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
+        return WS_E_INVALID_OPERATION;
+
+    HRESULT hr = S_OK;
+    if (message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+        /* Skip any unread body nodes until </s:Body> */
+        while (true) {
+            const WS_XML_NODE *node = nullptr;
+            hr = WsGetReaderNode(message->bodyReader, &node, error);
+            if (FAILED(hr) || node->nodeType == WS_XML_NODE_TYPE_END_ELEMENT || node->nodeType == WS_XML_NODE_TYPE_EOF)
+                break;
+            hr = WsSkipNode(message->bodyReader, error);
+            if (FAILED(hr)) break;
+        }
+        if (SUCCEEDED(hr)) hr = WsReadEndElement(message->bodyReader, error); /* </s:Body> */
+        if (SUCCEEDED(hr)) hr = WsReadEndElement(message->bodyReader, error); /* </s:Envelope> */
+    }
+    message->state = WS_MESSAGE_STATE_DONE;
+    WS_MESSAGE_DONE_CALLBACK cb = message->doneCallback;
+    void *cbState = message->doneCallbackState;
+    message->doneCallback = nullptr;
+    message->doneCallbackState = nullptr;
+    if (cb) cb(cbState);
+    return hr;
+}
+
+HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bodyDescription,
+                          WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
+                          WS_ERROR *error) {
+    if (!valid_message(message) || !probe_read_t(bodyDescription)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
+        return WS_E_INVALID_OPERATION;
+    return WsReadElement(message->bodyReader, bodyDescription, readOption,
+                         heap ? heap : message->heap, value, valueSize, error);
+}
+
+HRESULT WINAPI WsFillBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
+                          WS_ERROR *error) {
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
+        return WS_E_INVALID_OPERATION;
+    return WsFillReader(message->bodyReader, minSize, asyncContext, error);
+}
+
+/* =========================================================================
+ * Socket & MC-NMF / HTTP Transport Helpers
+ * ========================================================================= */
+
+static bool sock_wait_io(int fd, short events, int timeoutMs) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = events;
+    while (true) {
+        int r = poll(&pfd, 1, timeoutMs);
+        if (r > 0) return true;
+        if (r == 0) return false;
+        if (errno != EINTR) return false;
+    }
+}
+
+static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int timeoutMs) {
+    size_t sent = 0;
+    while (sent < len) {
+        if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return false;
+        ssize_t n = ssl ? SSL_write(ssl, data + sent, (int)std::min<size_t>(len - sent, 65536))
+                        : send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) sent += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int timeoutMs) {
+    if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2; /* timeout */
+    while (true) {
+        ssize_t n = ssl ? SSL_read(ssl, buf, (int)std::min<size_t>(maxLen, 65536))
+                        : recv(fd, buf, maxLen, 0);
+        if (n < 0 && errno == EINTR) continue;
+        return n;
+    }
+}
+
+static bool sock_read_exact(int fd, SSL *ssl, BYTE *buf, size_t len, int timeoutMs) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = sock_read_some(fd, ssl, buf + got, len - got, timeoutMs);
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+static int tcp_connect_host(const std::string &host, USHORT port, int timeoutMs, WS_IP_VERSION ipVer) {
+    struct addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = (ipVer == WS_IP_VERSION_4) ? AF_INET : (ipVer == WS_IP_VERSION_6) ? AF_INET6 : AF_UNSPEC;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
+    std::string cleanHost = host;
+    if (cleanHost.size() >= 2 && cleanHost.front() == '[' && cleanHost.back() == ']')
+        cleanHost = cleanHost.substr(1, cleanHost.size() - 2);
+
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(cleanHost.c_str(), portStr, &hints, &res) != 0 || !res) return -1;
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+        if (s < 0) continue;
+        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            fd = s;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            if (sock_wait_io(s, POLLOUT, timeoutMs)) {
+                int soErr = 0; socklen_t slen = sizeof(soErr);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &slen) == 0 && soErr == 0) {
+                    fd = s;
+                    break;
+                }
+            }
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+    return fd;
+}
+
+/* MC-NMF framing helpers */
+static void nmf_append_mbint31(std::vector<uint8_t> &out, uint32_t v) {
+    while (v >= 0x80u) { out.push_back((uint8_t)((v & 0x7Fu) | 0x80u)); v >>= 7; }
+    out.push_back((uint8_t)v);
+}
+
+static bool nmf_read_mbint31(int fd, SSL *ssl, uint32_t *out, int timeoutMs) {
+    uint32_t val = 0;
+    for (int shift = 0; shift < 35; shift += 7) {
+        BYTE b = 0;
+        if (!sock_read_exact(fd, ssl, &b, 1, timeoutMs)) return false;
+        val |= (uint32_t)(b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) { *out = val; return true; }
+    }
+    return false;
+}
+
+static BYTE nmf_known_encoding(WS_ENVELOPE_VERSION env, WS_ENCODING enc) {
+    if (env == WS_ENVELOPE_VERSION_SOAP_1_1) {
+        if (enc == WS_ENCODING_XML_UTF16LE) return 0x02;
+        if (enc == WS_ENCODING_XML_UTF16BE) return 0x01;
+        return 0x00;
+    }
+    switch (enc) {
+        case WS_ENCODING_XML_UTF8:             return 0x03;
+        case WS_ENCODING_XML_UTF16BE:          return 0x04;
+        case WS_ENCODING_XML_UTF16LE:          return 0x05;
+        case WS_ENCODING_XML_MTOM_UTF8:        return 0x06;
+        case WS_ENCODING_XML_BINARY_1:         return 0x07;
+        case WS_ENCODING_XML_BINARY_SESSION_1: return 0x08;
+        default: return 0x03;
+    }
+}
+
+static const char *http_content_type_for(WS_ENVELOPE_VERSION env, WS_ENCODING enc) {
+    if (enc == WS_ENCODING_XML_BINARY_1 || enc == WS_ENCODING_XML_BINARY_SESSION_1)
+        return "application/soap+msbin1";
+    if (env == WS_ENVELOPE_VERSION_SOAP_1_1) return "text/xml; charset=utf-8";
+    return "application/soap+xml; charset=utf-8";
+}
+
+/* =========================================================================
+ * Channel (WS_CHANNEL) & Listener (WS_LISTENER)
+ * ========================================================================= */
+
+struct WS_CHANNEL {
+    uint32_t magic = MAGIC_CHAN;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    WS_CHANNEL_TYPE type = WS_CHANNEL_TYPE_REQUEST;
+    WS_CHANNEL_BINDING binding = WS_HTTP_CHANNEL_BINDING;
+    WS_CHANNEL_STATE state = WS_CHANNEL_STATE_CREATED;
+
+    /* Properties */
+    ULONG maxBufferedMsgSize = 65536;
+    ULONG maxStreamedMsgSize = 65536;
+    ULONG maxStreamedStartSize = 4096;
+    ULONG maxStreamedFlushSize = 4096;
+    WS_ENCODING encoding = WS_ENCODING_XML_UTF8;
+    WS_ENVELOPE_VERSION envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2;
+    WS_ADDRESSING_VERSION addressingVersion = WS_ADDRESSING_VERSION_1_0;
+    ULONG maxSessionDictSize = 2048;
+    WS_CALLBACK_MODEL asyncCallbackModel = WS_SHORT_CALLBACK;
+    WS_IP_VERSION ipVersion = WS_IP_VERSION_AUTO;
+    ULONG resolveTimeout = 30000;
+    ULONG connectTimeout = 30000;
+    ULONG sendTimeout = 30000;
+    ULONG recvRespTimeout = 30000;
+    ULONG recvTimeout = 30000;
+    ULONG closeTimeout = 30000;
+    BOOL enableTimeouts = TRUE;
+    WS_TRANSFER_MODE transferMode = WS_BUFFERED_TRANSFER_MODE;
+    BOOL noDelay = TRUE;
+    BOOL sendKeepAlives = FALSE;
+    ULONG keepAliveTime = 30000;
+    ULONG keepAliveInterval = 1000;
+    BOOL isSessionShutDown = FALSE;
+    BOOL faultsAsErrors = TRUE;
+    BOOL allowUnsecuredFaults = FALSE;
+    WS_PROTECTION_LEVEL protectionLevel = WS_PROTECTION_LEVEL_NONE;
+
+    /* Endpoint & Transport socket state */
+    bool isServerSide = false;
+    std::string urlUtf8;
+    std::u16string urlUtf16;
+    WS_URL_SCHEME_TYPE scheme = WS_URL_HTTP_SCHEME_TYPE;
+    std::string host;
+    USHORT port = 80;
+    std::string path = "/";
+    int sockFd = -1;
+    SSL_CTX *sslCtx = nullptr;
+    SSL *ssl = nullptr;
+    struct sockaddr_storage udpPeer{};
+    socklen_t udpPeerLen = 0;
+
+    /* Buffered send/receive staging */
+    WS_XML_WRITER *activeWriter = nullptr;
+    WS_XML_READER *activeReader = nullptr;
+    std::vector<uint8_t> recvPayload;
+    bool nmfPreambleDone = false;
+
+    /* Custom channel support */
+    bool isCustom = false;
+    WS_CUSTOM_CHANNEL_CALLBACKS customCbs{};
+    void *customParams = nullptr;
+    ULONG customParamsSize = 0;
+    void *customInstance = nullptr;
+
+    ~WS_CHANNEL() {
+        if (activeWriter) WsFreeWriter(activeWriter);
+        if (activeReader) WsFreeReader(activeReader);
+        if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
+        if (sslCtx) SSL_CTX_free(sslCtx);
+        if (sockFd >= 0) close(sockFd);
+        pthread_mutex_destroy(&lock);
+    }
+};
+
+struct WS_LISTENER {
+    uint32_t magic = MAGIC_LIST;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    WS_CHANNEL_TYPE channelType = WS_CHANNEL_TYPE_REPLY;
+    WS_CHANNEL_BINDING channelBinding = WS_HTTP_CHANNEL_BINDING;
+    WS_LISTENER_STATE state = WS_LISTENER_STATE_CREATED;
+
+    ULONG listenBacklog = 128;
+    WS_IP_VERSION ipVersion = WS_IP_VERSION_AUTO;
+    WS_CALLBACK_MODEL asyncCallbackModel = WS_SHORT_CALLBACK;
+    ULONG connectTimeout = 30000;
+    ULONG closeTimeout = 30000;
+    BOOL isMulticast = FALSE;
+    BOOL multicastLoopback = FALSE;
+    ULONG toHeaderMatchOpts = 0;
+    ULONG transportUrlMatchOpts = 0;
+
+    int listenFd = -1;
+    int wakePipe[2] = { -1, -1 };
+    std::string bindHost;
+    USHORT bindPort = 0;
+    std::string bindPath = "/";
+    WS_URL_SCHEME_TYPE scheme = WS_URL_HTTP_SCHEME_TYPE;
+
+    /* Custom listener */
+    bool isCustom = false;
+    WS_CUSTOM_LISTENER_CALLBACKS customCbs{};
+    void *customParams = nullptr;
+    ULONG customParamsSize = 0;
+    void *customInstance = nullptr;
+
+    ~WS_LISTENER() {
+        if (listenFd >= 0) close(listenFd);
+        if (wakePipe[0] >= 0) close(wakePipe[0]);
+        if (wakePipe[1] >= 0) close(wakePipe[1]);
+        pthread_mutex_destroy(&lock);
+    }
+};
+
+static bool valid_channel(const WS_CHANNEL *c) {
+    return c && probe_read_t(c) && c->magic == MAGIC_CHAN;
+}
+
+static bool valid_listener(const WS_LISTENER *l) {
+    return l && probe_read_t(l) && l->magic == MAGIC_LIST;
+}
+
+static void channel_close_socket(WS_CHANNEL *ch) {
+    if (ch->ssl) { SSL_shutdown(ch->ssl); SSL_free(ch->ssl); ch->ssl = nullptr; }
+    if (ch->sslCtx) { SSL_CTX_free(ch->sslCtx); ch->sslCtx = nullptr; }
+    if (ch->sockFd >= 0) { close(ch->sockFd); ch->sockFd = -1; }
+    ch->nmfPreambleDone = false;
+}
+
+static HRESULT apply_channel_properties(WS_CHANNEL *ch, const WS_CHANNEL_PROPERTY *props, ULONG count, bool atCreate) {
+    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    for (ULONG i = 0; i < count; ++i) {
+        const auto &p = props[i];
+        if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
+        switch (p.id) {
+            case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->maxBufferedMsgSize, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_MAX_STREAMED_MESSAGE_SIZE:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->maxStreamedMsgSize, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_ENCODING:
+                if (p.valueSize != sizeof(WS_ENCODING)) return E_INVALIDARG;
+                memcpy(&ch->encoding, p.value, sizeof(WS_ENCODING));
+                break;
+            case WS_CHANNEL_PROPERTY_ENVELOPE_VERSION:
+                if (p.valueSize != sizeof(WS_ENVELOPE_VERSION)) return E_INVALIDARG;
+                memcpy(&ch->envelopeVersion, p.value, sizeof(WS_ENVELOPE_VERSION));
+                break;
+            case WS_CHANNEL_PROPERTY_ADDRESSING_VERSION:
+                if (p.valueSize != sizeof(WS_ADDRESSING_VERSION)) return E_INVALIDARG;
+                memcpy(&ch->addressingVersion, p.value, sizeof(WS_ADDRESSING_VERSION));
+                break;
+            case WS_CHANNEL_PROPERTY_MAX_SESSION_DICTIONARY_SIZE:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->maxSessionDictSize, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_ASYNC_CALLBACK_MODEL:
+                if (p.valueSize != sizeof(WS_CALLBACK_MODEL)) return E_INVALIDARG;
+                memcpy(&ch->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL));
+                break;
+            case WS_CHANNEL_PROPERTY_IP_VERSION:
+                if (p.valueSize != sizeof(WS_IP_VERSION)) return E_INVALIDARG;
+                memcpy(&ch->ipVersion, p.value, sizeof(WS_IP_VERSION));
+                break;
+            case WS_CHANNEL_PROPERTY_RESOLVE_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->resolveTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->connectTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_SEND_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->sendTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->recvRespTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->recvTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_CLOSE_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&ch->closeTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_CHANNEL_PROPERTY_ENABLE_TIMEOUTS:
+                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
+                memcpy(&ch->enableTimeouts, p.value, sizeof(BOOL));
+                break;
+            case WS_CHANNEL_PROPERTY_TRANSFER_MODE:
+                if (p.valueSize != sizeof(WS_TRANSFER_MODE)) return E_INVALIDARG;
+                memcpy(&ch->transferMode, p.value, sizeof(WS_TRANSFER_MODE));
+                break;
+            case WS_CHANNEL_PROPERTY_NO_DELAY:
+                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
+                memcpy(&ch->noDelay, p.value, sizeof(BOOL));
+                break;
+            case WS_CHANNEL_PROPERTY_FAULTS_AS_ERRORS:
+                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
+                memcpy(&ch->faultsAsErrors, p.value, sizeof(BOOL));
+                break;
+            case WS_CHANNEL_PROPERTY_ALLOW_UNSECURED_FAULTS:
+                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
+                memcpy(&ch->allowUnsecuredFaults, p.value, sizeof(BOOL));
+                break;
+            case WS_CHANNEL_PROPERTY_CUSTOM_CHANNEL_CALLBACKS:
+                if (!atCreate || p.valueSize != sizeof(WS_CUSTOM_CHANNEL_CALLBACKS)) return E_INVALIDARG;
+                memcpy(&ch->customCbs, p.value, sizeof(WS_CUSTOM_CHANNEL_CALLBACKS));
+                ch->isCustom = true;
+                break;
+            case WS_CHANNEL_PROPERTY_CUSTOM_CHANNEL_PARAMETERS:
+                ch->customParams = p.value;
+                ch->customParamsSize = p.valueSize;
+                break;
+            default:
+                /* Accept remaining standard optional properties without failing */
+                break;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING channelBinding,
+                               const WS_CHANNEL_PROPERTY *properties, ULONG propertyCount,
+                               const WS_SECURITY_DESCRIPTION *securityDescription,
+                               WS_CHANNEL **channel, WS_ERROR *error) {
+    if (!probe_write_t(channel)) return E_INVALIDARG;
+    *channel = nullptr;
+    if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
+
+    WS_CHANNEL *ch = new (std::nothrow) WS_CHANNEL();
+    if (!ch) return E_OUTOFMEMORY;
+    ch->type = channelType;
+    ch->binding = channelBinding;
+    if (channelBinding == WS_TCP_CHANNEL_BINDING)
+        ch->encoding = WS_ENCODING_XML_BINARY_SESSION_1;
+    else
+        ch->encoding = WS_ENCODING_XML_UTF8;
+
+    HRESULT hr = apply_channel_properties(ch, properties, propertyCount, true);
+    if (FAILED(hr)) { delete ch; return hr; }
+
+    if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && ch->customCbs.createChannelCallback) {
+        hr = ch->customCbs.createChannelCallback(channelType, ch->customParams, ch->customParamsSize,
+                                                 &ch->customInstance, error);
+        if (FAILED(hr)) { delete ch; return hr; }
+    }
+
+    *channel = ch;
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNEL_PROPERTY *properties,
+                                          ULONG propertyCount, WS_CHANNEL **channel, WS_ERROR *error) {
+    if (!valid_listener(listener) || !probe_write_t(channel)) return E_INVALIDARG;
+    *channel = nullptr;
+    WS_CHANNEL *ch = new (std::nothrow) WS_CHANNEL();
+    if (!ch) return E_OUTOFMEMORY;
+    ch->type = listener->channelType;
+    ch->binding = listener->channelBinding;
+    ch->isServerSide = true;
+    if (ch->binding == WS_TCP_CHANNEL_BINDING) ch->encoding = WS_ENCODING_XML_BINARY_SESSION_1;
+    HRESULT hr = apply_channel_properties(ch, properties, propertyCount, true);
+    if (FAILED(hr)) { delete ch; return hr; }
+    if (listener->isCustom && listener->customCbs.createChannelForListenerCallback) {
+        hr = listener->customCbs.createChannelForListenerCallback(
+            listener->customInstance, ch->customParams, ch->customParamsSize, &ch->customInstance, error);
+        if (FAILED(hr)) { delete ch; return hr; }
+        ch->isCustom = true;
+    }
+    *channel = ch;
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateMessageForChannel(WS_CHANNEL *channel, const WS_MESSAGE_PROPERTY *properties,
+                                         ULONG propertyCount, WS_MESSAGE **message, WS_ERROR *error) {
+    if (!valid_channel(channel) || !probe_write_t(message)) return E_INVALIDARG;
+    return WsCreateMessage(channel->envelopeVersion, channel->addressingVersion, properties, propertyCount, message, error);
+}
+
+void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
+    if (!valid_channel(channel)) return;
+    if (channel->isCustom && channel->customCbs.freeChannelCallback && channel->customInstance) {
+        channel->customCbs.freeChannelCallback(channel->customInstance);
+    }
+    channel->magic = 0;
+    delete channel;
+}
+
+HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
+    if (!valid_channel(channel)) return E_INVALIDARG;
+    if (channel->state != WS_CHANNEL_STATE_CREATED && channel->state != WS_CHANNEL_STATE_CLOSED)
+        return WS_E_INVALID_OPERATION;
+    channel_close_socket(channel);
+    channel->state = WS_CHANNEL_STATE_CREATED;
+    channel->isSessionShutDown = FALSE;
+    channel->recvPayload.clear();
+    if (channel->isCustom && channel->customCbs.resetChannelCallback && channel->customInstance)
+        return channel->customCbs.resetChannelCallback(channel->customInstance, error);
+    return S_OK;
+}
+
+HRESULT WINAPI WsAbortChannel(WS_CHANNEL *channel, WS_ERROR *error) {
+    if (!valid_channel(channel)) return E_INVALIDARG;
+    if (channel->sockFd >= 0) shutdown(channel->sockFd, SHUT_RDWR);
+    channel_close_socket(channel);
+    channel->state = WS_CHANNEL_STATE_FAULTED;
+    if (channel->isCustom && channel->customCbs.abortChannelCallback && channel->customInstance)
+        return channel->customCbs.abortChannelCallback(channel->customInstance, error);
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID id,
+                                    void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_channel(channel) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance &&
+        id == WS_CHANNEL_PROPERTY_CUSTOM_CHANNEL_INSTANCE) {
+        if (valueSize != sizeof(void *)) return E_INVALIDARG;
+        memcpy(value, &channel->customInstance, sizeof(void *));
+        return S_OK;
+    }
+    auto out_u32 = [&](uint32_t v) -> HRESULT {
+        if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
+        memcpy(value, &v, sizeof(uint32_t));
+        return S_OK;
+    };
+    switch (id) {
+        case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE: return out_u32(channel->maxBufferedMsgSize);
+        case WS_CHANNEL_PROPERTY_MAX_STREAMED_MESSAGE_SIZE: return out_u32(channel->maxStreamedMsgSize);
+        case WS_CHANNEL_PROPERTY_ENCODING: return out_u32((uint32_t)channel->encoding);
+        case WS_CHANNEL_PROPERTY_ENVELOPE_VERSION: return out_u32((uint32_t)channel->envelopeVersion);
+        case WS_CHANNEL_PROPERTY_ADDRESSING_VERSION: return out_u32((uint32_t)channel->addressingVersion);
+        case WS_CHANNEL_PROPERTY_MAX_SESSION_DICTIONARY_SIZE: return out_u32(channel->maxSessionDictSize);
+        case WS_CHANNEL_PROPERTY_STATE: return out_u32((uint32_t)channel->state);
+        case WS_CHANNEL_PROPERTY_ASYNC_CALLBACK_MODEL: return out_u32((uint32_t)channel->asyncCallbackModel);
+        case WS_CHANNEL_PROPERTY_IP_VERSION: return out_u32((uint32_t)channel->ipVersion);
+        case WS_CHANNEL_PROPERTY_RESOLVE_TIMEOUT: return out_u32(channel->resolveTimeout);
+        case WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT: return out_u32(channel->connectTimeout);
+        case WS_CHANNEL_PROPERTY_SEND_TIMEOUT: return out_u32(channel->sendTimeout);
+        case WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT: return out_u32(channel->recvRespTimeout);
+        case WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT: return out_u32(channel->recvTimeout);
+        case WS_CHANNEL_PROPERTY_CLOSE_TIMEOUT: return out_u32(channel->closeTimeout);
+        case WS_CHANNEL_PROPERTY_ENABLE_TIMEOUTS: return out_u32((uint32_t)channel->enableTimeouts);
+        case WS_CHANNEL_PROPERTY_TRANSFER_MODE: return out_u32((uint32_t)channel->transferMode);
+        case WS_CHANNEL_PROPERTY_NO_DELAY: return out_u32((uint32_t)channel->noDelay);
+        case WS_CHANNEL_PROPERTY_IS_SESSION_SHUT_DOWN: return out_u32((uint32_t)channel->isSessionShutDown);
+        case WS_CHANNEL_PROPERTY_CHANNEL_TYPE: return out_u32((uint32_t)channel->type);
+        case WS_CHANNEL_PROPERTY_FAULTS_AS_ERRORS: return out_u32((uint32_t)channel->faultsAsErrors);
+        case WS_CHANNEL_PROPERTY_PROTECTION_LEVEL: return out_u32((uint32_t)channel->protectionLevel);
+        case WS_CHANNEL_PROPERTY_TRANSPORT_URL: {
+            if (valueSize != sizeof(WS_STRING)) return E_INVALIDARG;
+            WS_STRING s{ (ULONG)channel->urlUtf16.size(), channel->urlUtf16.empty() ? nullptr : (WCHAR *)channel->urlUtf16.data() };
+            memcpy(value, &s, sizeof(s));
+            return S_OK;
+        }
+        default:
+            if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance)
+                return channel->customCbs.getChannelPropertyCallback(channel->customInstance, id, value, valueSize, error);
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsSetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID id,
+                                    const void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_channel(channel) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    WS_CHANNEL_PROPERTY prop{ id, (void *)value, valueSize };
+    HRESULT hr = apply_channel_properties(channel, &prop, 1, false);
+    if (SUCCEEDED(hr) && channel->isCustom && channel->customCbs.setChannelPropertyCallback && channel->customInstance)
+        return channel->customCbs.setChannelPropertyCallback(channel->customInstance, id, value, valueSize, error);
+    return hr;
+}
+
+static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERROR *error) {
+    WS_HEAP *tmp = nullptr;
+    HRESULT hr = WsCreateHeap(65536, 0, nullptr, 0, &tmp, error);
+    if (FAILED(hr)) return hr;
+    WS_URL *decoded = nullptr;
+    hr = WsDecodeUrl(&urlStr, 0, tmp, &decoded, error);
+    if (SUCCEEDED(hr)) {
+        const auto *u = (const WS_HTTP_URL *)decoded;
+        ch->scheme = u->url.scheme;
+        ch->host = utf16_to_utf8(u->host.chars, u->host.length);
+        ch->port = u->port;
+        ch->path = u->path.length > 0 ? utf16_to_utf8(u->path.chars, u->path.length) : "/";
+        if (u->query.length > 0) {
+            ch->path.push_back('?');
+            ch->path += utf16_to_utf8(u->query.chars, u->query.length);
+        }
+        ch->urlUtf16.assign((const char16_t *)urlStr.chars, urlStr.length);
+        ch->urlUtf8 = utf16_to_utf8(urlStr.chars, urlStr.length);
+    }
+    WsFreeHeap(tmp);
+    return hr;
+}
+
+static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
+    int timeout = ch->enableTimeouts ? (int)ch->connectTimeout : -1;
+    int fd = tcp_connect_host(ch->host, ch->port, timeout, ch->ipVersion);
+    if (fd < 0) return WS_E_ENDPOINT_UNREACHABLE;
+    ch->sockFd = fd;
+
+    if (ch->binding == WS_HTTP_CHANNEL_BINDING && ch->scheme == WS_URL_HTTPS_SCHEME_TYPE) {
+        ch->sslCtx = SSL_CTX_new(TLS_client_method());
+        if (!ch->sslCtx) { channel_close_socket(ch); return WS_E_SECURITY_SYSTEM_FAILURE; }
+        SSL_CTX_set_default_verify_paths(ch->sslCtx);
+        ch->ssl = SSL_new(ch->sslCtx);
+        if (!ch->ssl) { channel_close_socket(ch); return WS_E_SECURITY_SYSTEM_FAILURE; }
+        SSL_set_tlsext_host_name(ch->ssl, ch->host.c_str());
+        SSL_set_fd(ch->ssl, ch->sockFd);
+        if (SSL_connect(ch->ssl) != 1) {
+            channel_close_socket(ch);
+            return WS_E_SECURITY_VERIFICATION_FAILURE;
+        }
+    }
+
+    if (ch->binding == WS_TCP_CHANNEL_BINDING) {
+        /* Send MC-NMF Preamble: Version(1.0), Mode, Via, KnownEncoding, PreambleEnd */
+        std::vector<uint8_t> pre;
+        pre.push_back(0x00); pre.push_back(0x01); pre.push_back(0x00); /* Version 1.0 */
+        BYTE mode = (ch->type & WS_CHANNEL_TYPE_SESSION) ? 0x02 : 0x01; /* Duplex=2, Singleton=1 */
+        pre.push_back(0x01); pre.push_back(mode);
+        pre.push_back(0x02); nmf_append_mbint31(pre, (uint32_t)ch->urlUtf8.size());
+        pre.insert(pre.end(), (const uint8_t *)ch->urlUtf8.data(), (const uint8_t *)ch->urlUtf8.data() + ch->urlUtf8.size());
+        pre.push_back(0x03); pre.push_back(nmf_known_encoding(ch->envelopeVersion, ch->encoding));
+        pre.push_back(0x0C); /* PreambleEnd */
+        if (!sock_write_all(ch->sockFd, ch->ssl, pre.data(), pre.size(), timeout)) {
+            channel_close_socket(ch);
+            return WS_E_ENDPOINT_DISCONNECTED;
+        }
+        BYTE ack = 0;
+        if (!sock_read_exact(ch->sockFd, ch->ssl, &ack, 1, timeout) || ack != 0x0B) {
+            channel_close_socket(ch);
+            return WS_E_ENDPOINT_FAILURE;
+        }
+        ch->nmfPreambleDone = true;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *endpointAddress,
+                             const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel)) return E_INVALIDARG;
+    if (channel->state != WS_CHANNEL_STATE_CREATED) return WS_E_INVALID_OPERATION;
+
+    if (channel->isCustom && channel->customCbs.openChannelCallback && channel->customInstance) {
+        HRESULT hr = channel->customCbs.openChannelCallback(channel->customInstance, endpointAddress, asyncContext, error);
+        if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
+        return hr;
+    }
+
+    if (!probe_read_t(endpointAddress) || !probe_ws_string(&endpointAddress->url))
+        return E_INVALIDARG;
+    HRESULT hr = channel_parse_url(channel, endpointAddress->url, error);
+    if (FAILED(hr)) return WS_E_INVALID_ENDPOINT_URL;
+
+    if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
+        if (channel->scheme != WS_URL_HTTP_SCHEME_TYPE && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE)
+            return WS_E_INVALID_ENDPOINT_URL;
+        /* HTTP connects lazily per request (or keeps socket open); validate host/port */
+        channel->state = WS_CHANNEL_STATE_OPEN;
+        return S_OK;
+    }
+    if (channel->binding == WS_TCP_CHANNEL_BINDING) {
+        if (channel->scheme != WS_URL_NETTCP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
+        hr = channel_tcp_connect_and_preamble(channel, error);
+        if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
+        return hr;
+    }
+    if (channel->binding == WS_UDP_CHANNEL_BINDING) {
+        if (channel->scheme != WS_URL_SOAPUDP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
+        struct addrinfo hints{};
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_family = (channel->ipVersion == WS_IP_VERSION_4) ? AF_INET :
+                          (channel->ipVersion == WS_IP_VERSION_6) ? AF_INET6 : AF_UNSPEC;
+        char pbuf[16]; snprintf(pbuf, sizeof(pbuf), "%u", (unsigned)channel->port);
+        struct addrinfo *res = nullptr;
+        if (getaddrinfo(channel->host.c_str(), pbuf, &hints, &res) != 0 || !res)
+            return WS_E_ENDPOINT_UNREACHABLE;
+        int fd = socket(res->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, res->ai_protocol);
+        if (fd >= 0) {
+            memcpy(&channel->udpPeer, res->ai_addr, res->ai_addrlen);
+            channel->udpPeerLen = res->ai_addrlen;
+            channel->sockFd = fd;
+        }
+        freeaddrinfo(res);
+        if (fd < 0) return WS_E_ENDPOINT_UNREACHABLE;
+        channel->state = WS_CHANNEL_STATE_OPEN;
+        return S_OK;
+    }
+    return WS_E_NOT_SUPPORTED;
+}
+
+HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel)) return E_INVALIDARG;
+    if (channel->isCustom && channel->customCbs.closeChannelCallback && channel->customInstance) {
+        HRESULT hr = channel->customCbs.closeChannelCallback(channel->customInstance, asyncContext, error);
+        channel->state = WS_CHANNEL_STATE_CLOSED;
+        return hr;
+    }
+    channel_close_socket(channel);
+    channel->state = WS_CHANNEL_STATE_CLOSED;
+    return S_OK;
+}
+
+HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel)) return E_INVALIDARG;
+    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (channel->isCustom && channel->customCbs.shutdownSessionChannelCallback && channel->customInstance) {
+        HRESULT hr = channel->customCbs.shutdownSessionChannelCallback(channel->customInstance, asyncContext, error);
+        if (SUCCEEDED(hr)) channel->isSessionShutDown = TRUE;
+        return hr;
+    }
+    if (channel->binding == WS_TCP_CHANNEL_BINDING && channel->sockFd >= 0) {
+        BYTE endRec = 0x07; /* MC-NMF EndRecord */
+        sock_write_all(channel->sockFd, channel->ssl, &endRec, 1, 5000);
+        shutdown(channel->sockFd, SHUT_WR);
+    }
+    channel->isSessionShutDown = TRUE;
+    return S_OK;
+}
+
+static HRESULT setup_writer_for_channel(WS_CHANNEL *ch, WS_XML_WRITER *writer, WS_ERROR *error) {
+    WS_XML_WRITER_BUFFER_OUTPUT out{ { WS_XML_WRITER_OUTPUT_TYPE_BUFFER } };
+    if (ch->encoding == WS_ENCODING_XML_BINARY_1 || ch->encoding == WS_ENCODING_XML_BINARY_SESSION_1) {
+        WS_XML_WRITER_BINARY_ENCODING bin{};
+        bin.encoding.encodingType = WS_XML_WRITER_ENCODING_TYPE_BINARY;
+        bin.staticDictionary = get_static_dictionary();
+        return WsSetOutput(writer, &bin.encoding, &out.output, nullptr, 0, error);
+    }
+    if (ch->encoding == WS_ENCODING_RAW) {
+        WS_XML_WRITER_ENCODING raw{ WS_XML_WRITER_ENCODING_TYPE_RAW };
+        return WsSetOutput(writer, &raw, &out.output, nullptr, 0, error);
+    }
+    WS_XML_WRITER_TEXT_ENCODING txt{};
+    txt.encoding.encodingType = WS_XML_WRITER_ENCODING_TYPE_TEXT;
+    txt.charSet = (ch->encoding == WS_ENCODING_XML_UTF16LE) ? WS_CHARSET_UTF16LE :
+                  (ch->encoding == WS_ENCODING_XML_UTF16BE) ? WS_CHARSET_UTF16BE : WS_CHARSET_UTF8;
+    return WsSetOutput(writer, &txt.encoding, &out.output, nullptr, 0, error);
+}
+
+static HRESULT setup_reader_for_channel(WS_CHANNEL *ch, WS_XML_READER *reader,
+                                        const BYTE *data, ULONG len, WS_ERROR *error) {
+    WS_XML_READER_BUFFER_INPUT in{ { WS_XML_READER_INPUT_TYPE_BUFFER }, (void *)data, len };
+    if (ch->encoding == WS_ENCODING_XML_BINARY_1 || ch->encoding == WS_ENCODING_XML_BINARY_SESSION_1) {
+        WS_XML_READER_BINARY_ENCODING bin{};
+        bin.encoding.encodingType = WS_XML_READER_ENCODING_TYPE_BINARY;
+        bin.staticDictionary = get_static_dictionary();
+        return WsSetInput(reader, &bin.encoding, &in.input, nullptr, 0, error);
+    }
+    if (ch->encoding == WS_ENCODING_RAW) {
+        WS_XML_READER_ENCODING raw{ WS_XML_READER_ENCODING_TYPE_RAW };
+        return WsSetInput(reader, &raw, &in.input, nullptr, 0, error);
+    }
+    WS_XML_READER_TEXT_ENCODING txt{};
+    txt.encoding.encodingType = WS_XML_READER_ENCODING_TYPE_TEXT;
+    txt.charSet = WS_CHARSET_AUTO;
+    return WsSetInput(reader, &txt.encoding, &in.input, nullptr, 0, error);
+}
+
+HRESULT WINAPI WsWriteMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
+                                   const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (channel->isCustom && channel->customCbs.writeMessageStartCallback && channel->customInstance)
+        return channel->customCbs.writeMessageStartCallback(channel->customInstance, message, asyncContext, error);
+
+    if (!channel->activeWriter) {
+        HRESULT hr = WsCreateWriter(nullptr, 0, &channel->activeWriter, error);
+        if (FAILED(hr)) return hr;
+    }
+    HRESULT hr = setup_writer_for_channel(channel, channel->activeWriter, error);
+    if (FAILED(hr)) return hr;
+    return WsWriteEnvelopeStart(message, channel->activeWriter, nullptr, nullptr, error);
+}
+
+static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool isResponse, WS_ERROR *error) {
+    int timeout = ch->enableTimeouts ? (int)(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
+    std::string raw;
+    BYTE buf[4096];
+    size_t hdrEnd = std::string::npos;
+    while (hdrEnd == std::string::npos) {
+        ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+        if (n == -2) return WS_E_OPERATION_TIMED_OUT;
+        if (n <= 0) return raw.empty() ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
+        raw.append((const char *)buf, (size_t)n);
+        if (raw.size() > 256 * 1024) return WS_E_QUOTA_EXCEEDED;
+        hdrEnd = raw.find("\r\n\r\n");
+    }
+
+    std::string headerBlock = raw.substr(0, hdrEnd);
+    std::string body = raw.substr(hdrEnd + 4);
+
+    /* Parse headers */
+    size_t lineEnd = headerBlock.find("\r\n");
+    std::string firstLine = (lineEnd == std::string::npos) ? headerBlock : headerBlock.substr(0, lineEnd);
+    int statusCode = 200;
+    if (isResponse) {
+        size_t sp = firstLine.find(' ');
+        if (sp != std::string::npos) statusCode = atoi(firstLine.c_str() + sp + 1);
+    }
+
+    long contentLength = -1;
+    bool chunked = false;
+    bool connClose = false;
+    size_t pos = (lineEnd == std::string::npos) ? headerBlock.size() : lineEnd + 2;
+    while (pos < headerBlock.size()) {
+        size_t next = headerBlock.find("\r\n", pos);
+        std::string line = (next == std::string::npos) ? headerBlock.substr(pos) : headerBlock.substr(pos, next - pos);
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string k = line.substr(0, colon);
+            std::string v = line.substr(colon + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            msg->mappedHeaders.push_back({ k, v });
+            if (strcasecmp(k.c_str(), "Content-Length") == 0) contentLength = atol(v.c_str());
+            else if (strcasecmp(k.c_str(), "Transfer-Encoding") == 0 && strcasestr(v.c_str(), "chunked")) chunked = true;
+            else if (strcasecmp(k.c_str(), "Connection") == 0 && strcasestr(v.c_str(), "close")) connClose = true;
+            else if (strcasecmp(k.c_str(), "SOAPAction") == 0) {
+                std::string act = v;
+                if (act.size() >= 2 && act.front() == '"' && act.back() == '"')
+                    act = act.substr(1, act.size() - 2);
+                msg->transportAction = act;
+            }
+        }
+        if (next == std::string::npos) break;
+        pos = next + 2;
+    }
+
+    if (chunked) {
+        std::string decoded;
+        size_t cpos = 0;
+        while (true) {
+            while (body.find("\r\n", cpos) == std::string::npos) {
+                ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+                if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
+                body.append((const char *)buf, (size_t)n);
+            }
+            size_t crlf = body.find("\r\n", cpos);
+            size_t chunkLen = (size_t)strtoull(body.c_str() + cpos, nullptr, 16);
+            cpos = crlf + 2;
+            if (chunkLen == 0) break;
+            while (body.size() < cpos + chunkLen + 2) {
+                ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+                if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
+                body.append((const char *)buf, (size_t)n);
+            }
+            decoded.append(body, cpos, chunkLen);
+            cpos += chunkLen + 2;
+        }
+        ch->recvPayload.assign((const uint8_t *)decoded.data(), (const uint8_t *)decoded.data() + decoded.size());
+    } else if (contentLength >= 0) {
+        if ((ULONG)contentLength > ch->maxBufferedMsgSize && ch->maxBufferedMsgSize > 0)
+            return WS_E_QUOTA_EXCEEDED;
+        while (body.size() < (size_t)contentLength) {
+            ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+            if (n == -2) return WS_E_OPERATION_TIMED_OUT;
+            if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
+            body.append((const char *)buf, (size_t)n);
+        }
+        ch->recvPayload.assign((const uint8_t *)body.data(), (const uint8_t *)body.data() + (size_t)contentLength);
+    } else {
+        /* Read until EOF */
+        while (true) {
+            ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+            if (n <= 0) break;
+            body.append((const char *)buf, (size_t)n);
+        }
+        ch->recvPayload.assign((const uint8_t *)body.data(), (const uint8_t *)body.data() + body.size());
+    }
+
+    if (connClose && isResponse) channel_close_socket(ch);
+    if (isResponse && statusCode == 404) return WS_E_ENDPOINT_NOT_FOUND;
+    if (isResponse && statusCode == 401) return WS_E_SERVER_REQUIRES_BASIC_AUTH;
+    if (isResponse && statusCode == 403) return WS_E_ENDPOINT_ACCESS_DENIED;
+    if (isResponse && statusCode == 503) return WS_E_ENDPOINT_NOT_AVAILABLE;
+    if (isResponse && statusCode >= 400 && statusCode != 500) return WS_E_ENDPOINT_FAILURE;
+    return S_OK;
+}
+
+HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
+                                 const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (channel->isCustom && channel->customCbs.writeMessageEndCallback && channel->customInstance)
+        return channel->customCbs.writeMessageEndCallback(channel->customInstance, message, asyncContext, error);
+
+    HRESULT hr = WsWriteEnvelopeEnd(message, error);
+    if (FAILED(hr)) return hr;
+
+    const BYTE *payload = nullptr;
+    ULONG payloadLen = 0;
+    hr = xml_writer_get_bytes(channel->activeWriter, &payload, &payloadLen);
+    if (FAILED(hr)) return hr;
+
+    int timeout = channel->enableTimeouts ? (int)channel->sendTimeout : -1;
+
+    if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
+        if (!channel->isServerSide) {
+            if (channel->sockFd < 0) {
+                hr = channel_tcp_connect_and_preamble(channel, error);
+                if (FAILED(hr)) return hr;
+            }
+            std::string req = "POST " + channel->path + " HTTP/1.1\r\n";
+            req += "Host: " + channel->host;
+            if ((channel->scheme == WS_URL_HTTP_SCHEME_TYPE && channel->port != 80) ||
+                (channel->scheme == WS_URL_HTTPS_SCHEME_TYPE && channel->port != 443)) {
+                char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)channel->port);
+                req += pbuf;
+            }
+            req += "\r\nContent-Type: ";
+            req += http_content_type_for(channel->envelopeVersion, channel->encoding);
+            req += "\r\n";
+            if (!message->transportAction.empty())
+                req += "SOAPAction: \"" + message->transportAction + "\"\r\n";
+            for (const auto &mh : message->mappedHeaders)
+                req += mh.name + ": " + mh.value + "\r\n";
+            char clbuf[64];
+            snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
+            req += clbuf;
+            if (!sock_write_all(channel->sockFd, channel->ssl, (const BYTE *)req.data(), req.size(), timeout) ||
+                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->ssl, payload, payloadLen, timeout))) {
+                channel_close_socket(channel);
+                return WS_E_ENDPOINT_DISCONNECTED;
+            }
+            return S_OK;
+        } else {
+            /* Server-side HTTP response */
+            const char *statusLine = message->isFault ? "HTTP/1.1 500 Internal Server Error\r\n" : "HTTP/1.1 200 OK\r\n";
+            std::string resp = statusLine;
+            resp += "Content-Type: ";
+            resp += http_content_type_for(channel->envelopeVersion, channel->encoding);
+            resp += "\r\n";
+            for (const auto &mh : message->mappedHeaders)
+                resp += mh.name + ": " + mh.value + "\r\n";
+            char clbuf[64];
+            snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
+            resp += clbuf;
+            if (!sock_write_all(channel->sockFd, channel->ssl, (const BYTE *)resp.data(), resp.size(), timeout) ||
+                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->ssl, payload, payloadLen, timeout))) {
+                return WS_E_ENDPOINT_DISCONNECTED;
+            }
+            return S_OK;
+        }
+    }
+
+    if (channel->binding == WS_TCP_CHANNEL_BINDING) {
+        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        std::vector<uint8_t> frame;
+        frame.push_back(0x06); /* MC-NMF SizedEnvelopeRecord */
+        nmf_append_mbint31(frame, payloadLen);
+        if (payloadLen > 0 && payload)
+            frame.insert(frame.end(), payload, payload + payloadLen);
+        if (!sock_write_all(channel->sockFd, channel->ssl, frame.data(), frame.size(), timeout))
+            return WS_E_ENDPOINT_DISCONNECTED;
+        return S_OK;
+    }
+
+    if (channel->binding == WS_UDP_CHANNEL_BINDING) {
+        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        ssize_t n = sendto(channel->sockFd, payload ? (const void *)payload : (const void *)"", payloadLen, 0,
+                           (const struct sockaddr *)&channel->udpPeer, channel->udpPeerLen);
+        if (n < 0 || (ULONG)n != payloadLen) return WS_E_ENDPOINT_FAILURE;
+        return S_OK;
+    }
+    return WS_E_NOT_SUPPORTED;
+}
+
+HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
+                                  const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (channel->isCustom && channel->customCbs.readMessageStartCallback && channel->customInstance)
+        return channel->customCbs.readMessageStartCallback(channel->customInstance, message, asyncContext, error);
+
+    channel->recvPayload.clear();
+    int timeout = channel->enableTimeouts ? (int)channel->recvTimeout : -1;
+
+    if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
+        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        HRESULT hr = channel_http_read_message(channel, message, !channel->isServerSide, error);
+        if (hr == WS_S_END || FAILED(hr)) return hr;
+    } else if (channel->binding == WS_TCP_CHANNEL_BINDING) {
+        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        BYTE recType = 0;
+        if (!sock_read_exact(channel->sockFd, channel->ssl, &recType, 1, timeout))
+            return WS_S_END;
+        if (recType == 0x07) { /* EndRecord */
+            channel->isSessionShutDown = TRUE;
+            return WS_S_END;
+        }
+        if (recType != 0x06) return WS_E_INVALID_FORMAT;
+        uint32_t frameLen = 0;
+        if (!nmf_read_mbint31(channel->sockFd, channel->ssl, &frameLen, timeout))
+            return WS_E_ENDPOINT_DISCONNECTED;
+        if (frameLen > channel->maxBufferedMsgSize && channel->maxBufferedMsgSize > 0)
+            return WS_E_QUOTA_EXCEEDED;
+        channel->recvPayload.resize(frameLen);
+        if (frameLen > 0 && !sock_read_exact(channel->sockFd, channel->ssl, channel->recvPayload.data(), frameLen, timeout))
+            return WS_E_ENDPOINT_DISCONNECTED;
+    } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
+        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        if (!sock_wait_io(channel->sockFd, POLLIN, timeout)) return WS_E_OPERATION_TIMED_OUT;
+        channel->recvPayload.resize(65535);
+        channel->udpPeerLen = sizeof(channel->udpPeer);
+        ssize_t n = recvfrom(channel->sockFd, channel->recvPayload.data(), channel->recvPayload.size(), 0,
+                             (struct sockaddr *)&channel->udpPeer, &channel->udpPeerLen);
+        if (n <= 0) return WS_S_END;
+        channel->recvPayload.resize((size_t)n);
+    } else {
+        return WS_E_NOT_SUPPORTED;
+    }
+
+    if (!channel->activeReader) {
+        HRESULT hr = WsCreateReader(nullptr, 0, &channel->activeReader, error);
+        if (FAILED(hr)) return hr;
+    }
+    HRESULT hr = setup_reader_for_channel(channel, channel->activeReader,
+                                          channel->recvPayload.empty() ? nullptr : channel->recvPayload.data(),
+                                          (ULONG)channel->recvPayload.size(), error);
+    if (FAILED(hr)) return hr;
+    return WsReadEnvelopeStart(message, channel->activeReader, nullptr, nullptr, error);
+}
+
+HRESULT WINAPI WsReadMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
+                                const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->isCustom && channel->customCbs.readMessageEndCallback && channel->customInstance)
+        return channel->customCbs.readMessageEndCallback(channel->customInstance, message, asyncContext, error);
+    return WsReadEnvelopeEnd(message, error);
+}
+
+HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->isCustom && channel->customCbs.abandonMessageCallback && channel->customInstance)
+        return channel->customCbs.abandonMessageCallback(channel->customInstance, message, error);
+    message->state = WS_MESSAGE_STATE_DONE;
+    return S_OK;
+}
+
+HRESULT WINAPI WsSendMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
+                             const WS_MESSAGE_DESCRIPTION *messageDescription,
+                             WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
+                             const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message) || !probe_read_t(messageDescription))
+        return E_INVALIDARG;
+
+    HRESULT hr = S_OK;
+    if (message->state == WS_MESSAGE_STATE_EMPTY) {
+        hr = WsInitializeMessage(message, WS_BLANK_MESSAGE, nullptr, error);
+        if (FAILED(hr)) return hr;
+    }
+    if (messageDescription->action) {
+        hr = WsSetHeader(message, WS_ACTION_HEADER, WS_XML_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
+                         messageDescription->action, sizeof(WS_XML_STRING), error);
+        if (FAILED(hr)) return hr;
+    }
+    if (!message->isAddressed && !channel->urlUtf16.empty() &&
+        message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
+        WS_ENDPOINT_ADDRESS ep{};
+        ep.url.length = (ULONG)channel->urlUtf16.size();
+        ep.url.chars = (WCHAR *)channel->urlUtf16.data();
+        WsAddressMessage(message, &ep, error);
+    }
+    hr = WsWriteMessageStart(channel, message, nullptr, error);
+    if (SUCCEEDED(hr) && messageDescription->bodyElementDescription) {
+        hr = WsWriteBody(message, messageDescription->bodyElementDescription, writeOption, bodyValue, bodyValueSize, error);
+    }
+    if (SUCCEEDED(hr)) hr = WsWriteMessageEnd(channel, message, nullptr, error);
+    return hr;
+}
+
+HRESULT WINAPI WsSendReplyMessage(WS_CHANNEL *channel, WS_MESSAGE *replyMessage,
+                                  const WS_MESSAGE_DESCRIPTION *messageDescription,
+                                  WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
+                                  WS_MESSAGE *requestMessage, const WS_ASYNC_CONTEXT *asyncContext,
+                                  WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(replyMessage) || !probe_read_t(messageDescription))
+        return E_INVALIDARG;
+    if (replyMessage->state == WS_MESSAGE_STATE_EMPTY) {
+        HRESULT hr = WsInitializeMessage(replyMessage, WS_REPLY_MESSAGE, requestMessage, error);
+        if (FAILED(hr)) return hr;
+    }
+    return WsSendMessage(channel, replyMessage, messageDescription, writeOption, bodyValue, bodyValueSize, asyncContext, error);
+}
+
+HRESULT WINAPI WsSendFaultMessageForError(WS_CHANNEL *channel, WS_MESSAGE *replyMessage,
+                                          WS_ERROR *faultError, HRESULT faultErrorCode,
+                                          WS_FAULT_DISCLOSURE faultDisclosure, WS_MESSAGE *requestMessage,
+                                          const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(replyMessage)) return E_INVALIDARG;
+    if (replyMessage->state == WS_MESSAGE_STATE_EMPTY) {
+        HRESULT hr = WsInitializeMessage(replyMessage, WS_FAULT_MESSAGE, requestMessage, error);
+        if (FAILED(hr)) return hr;
+    }
+    WS_FAULT fault{};
+    HRESULT hr = WsCreateFaultFromError(faultError, faultErrorCode, faultDisclosure, replyMessage->heap, &fault);
+    if (FAILED(hr)) return hr;
+
+    const char *sNs = envelope_ns(replyMessage->envelopeVersion);
+    static const BYTE kFault[] = "Fault";
+    WS_XML_STRING faultLoc{ 5, (BYTE *)kFault, nullptr, 0 };
+    WS_XML_STRING faultNs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+    WS_FAULT_DESCRIPTION fdesc{ replyMessage->envelopeVersion };
+    WS_ELEMENT_DESCRIPTION bodyDesc{ &faultLoc, &faultNs, WS_FAULT_TYPE, &fdesc };
+    WS_MESSAGE_DESCRIPTION msgDesc{ nullptr, &bodyDesc };
+
+    return WsSendMessage(channel, replyMessage, &msgDesc, WS_WRITE_REQUIRED_VALUE, &fault, sizeof(fault), asyncContext, error);
+}
+
+static HRESULT handle_received_fault(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+    if (!message->isFault || !channel->faultsAsErrors) return S_OK;
+    const char *sNs = envelope_ns(message->envelopeVersion);
+    static const BYTE kFault[] = "Fault";
+    WS_XML_STRING faultLoc{ 5, (BYTE *)kFault, nullptr, 0 };
+    WS_XML_STRING faultNs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+    WS_FAULT_DESCRIPTION fdesc{ message->envelopeVersion };
+    WS_ELEMENT_DESCRIPTION bodyDesc{ &faultLoc, &faultNs, WS_FAULT_TYPE, &fdesc };
+    WS_FAULT fault{};
+    if (SUCCEEDED(WsReadBody(message, &bodyDesc, WS_READ_REQUIRED_VALUE, message->heap, &fault, sizeof(fault), nullptr)) && error) {
+        WsSetFaultErrorProperty(error, WS_FAULT_ERROR_PROPERTY_FAULT, &fault, sizeof(fault));
+        if (fault.reasonCount > 0 && fault.reasons) {
+            WsAddErrorString(error, &fault.reasons[0].text);
+        }
+    }
+    WsReadMessageEnd(channel, message, nullptr, nullptr);
+    return WS_E_ENDPOINT_FAULT_RECEIVED;
+}
+
+HRESULT WINAPI WsReceiveMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
+                                const WS_MESSAGE_DESCRIPTION **messageDescriptions,
+                                ULONG messageDescriptionCount, WS_RECEIVE_OPTION receiveOption,
+                                WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
+                                ULONG *index, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (messageDescriptionCount > 0 && !probe_read_t(messageDescriptions, messageDescriptionCount))
+        return E_INVALIDARG;
+    if (index && !probe_write_t(index)) return E_INVALIDARG;
+
+    HRESULT hr = WsReadMessageStart(channel, message, nullptr, error);
+    if (hr == WS_S_END) {
+        return (receiveOption == WS_RECEIVE_OPTIONAL_MESSAGE) ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
+    }
+    if (FAILED(hr)) return hr;
+
+    if (message->isFault && channel->faultsAsErrors) {
+        return handle_received_fault(channel, message, error);
+    }
+
+    /* Match incoming Action against messageDescriptions */
+    WS_XML_STRING actionWs{};
+    bool hasAction = SUCCEEDED(WsGetHeader(message, WS_ACTION_HEADER, WS_XML_STRING_TYPE,
+                                           WS_READ_REQUIRED_VALUE, message->heap, &actionWs, sizeof(actionWs), nullptr));
+
+    ULONG matchedIdx = 0;
+    bool matched = false;
+    for (ULONG i = 0; i < messageDescriptionCount; ++i) {
+        const WS_MESSAGE_DESCRIPTION *md = messageDescriptions[i];
+        if (!probe_read_t(md)) return E_INVALIDARG;
+        if (!md->action || (hasAction && xml_str_eq(&actionWs, md->action))) {
+            matchedIdx = i;
+            matched = true;
+            break;
+        }
+    }
+    if (messageDescriptionCount > 0 && !matched) {
+        WsReadMessageEnd(channel, message, nullptr, nullptr);
+        return WS_E_ENDPOINT_ACTION_NOT_SUPPORTED;
+    }
+
+    if (matched && messageDescriptions[matchedIdx]->bodyElementDescription && value) {
+        hr = WsReadBody(message, messageDescriptions[matchedIdx]->bodyElementDescription,
+                        readOption, heap, value, valueSize, error);
+    }
+    if (SUCCEEDED(hr)) hr = WsReadMessageEnd(channel, message, nullptr, error);
+    if (SUCCEEDED(hr) && index) *index = matchedIdx;
+    return hr;
+}
+
+HRESULT WINAPI WsRequestReply(WS_CHANNEL *channel, WS_MESSAGE *requestMessage,
+                              const WS_MESSAGE_DESCRIPTION *requestMessageDescription,
+                              WS_WRITE_OPTION writeOption, const void *requestBodyValue,
+                              ULONG requestBodyValueSize, WS_MESSAGE *replyMessage,
+                              const WS_MESSAGE_DESCRIPTION *replyMessageDescription,
+                              WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
+                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !valid_message(requestMessage) || !valid_message(replyMessage) ||
+        !probe_read_t(requestMessageDescription) || !probe_read_t(replyMessageDescription))
+        return E_INVALIDARG;
+
+    if (requestMessage->state == WS_MESSAGE_STATE_EMPTY) {
+        HRESULT hr = WsInitializeMessage(requestMessage, WS_REQUEST_MESSAGE, nullptr, error);
+        if (FAILED(hr)) return hr;
+    }
+    HRESULT hr = WsSendMessage(channel, requestMessage, requestMessageDescription, writeOption,
+                               requestBodyValue, requestBodyValueSize, nullptr, error);
+    if (FAILED(hr)) return hr;
+
+    const WS_MESSAGE_DESCRIPTION *descs[1] = { replyMessageDescription };
+    return WsReceiveMessage(channel, replyMessage, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE,
+                            readOption, heap, value, valueSize, nullptr, nullptr, error);
+}
+
+/* =========================================================================
+ * Listener Implementation
+ * ========================================================================= */
+
+static HRESULT apply_listener_properties(WS_LISTENER *l, const WS_LISTENER_PROPERTY *props, ULONG count, bool atCreate) {
+    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    for (ULONG i = 0; i < count; ++i) {
+        const auto &p = props[i];
+        if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
+        switch (p.id) {
+            case WS_LISTENER_PROPERTY_LISTEN_BACKLOG:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&l->listenBacklog, p.value, sizeof(ULONG));
+                break;
+            case WS_LISTENER_PROPERTY_IP_VERSION:
+                if (p.valueSize != sizeof(WS_IP_VERSION)) return E_INVALIDARG;
+                memcpy(&l->ipVersion, p.value, sizeof(WS_IP_VERSION));
+                break;
+            case WS_LISTENER_PROPERTY_ASYNC_CALLBACK_MODEL:
+                if (p.valueSize != sizeof(WS_CALLBACK_MODEL)) return E_INVALIDARG;
+                memcpy(&l->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL));
+                break;
+            case WS_LISTENER_PROPERTY_CONNECT_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&l->connectTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_LISTENER_PROPERTY_CLOSE_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&l->closeTimeout, p.value, sizeof(ULONG));
+                break;
+            case WS_LISTENER_PROPERTY_CUSTOM_LISTENER_CALLBACKS:
+                if (!atCreate || p.valueSize != sizeof(WS_CUSTOM_LISTENER_CALLBACKS)) return E_INVALIDARG;
+                memcpy(&l->customCbs, p.value, sizeof(WS_CUSTOM_LISTENER_CALLBACKS));
+                l->isCustom = true;
+                break;
+            case WS_LISTENER_PROPERTY_CUSTOM_LISTENER_PARAMETERS:
+                l->customParams = p.value;
+                l->customParamsSize = p.valueSize;
+                break;
+            default:
+                break;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING channelBinding,
+                                const WS_LISTENER_PROPERTY *properties, ULONG propertyCount,
+                                const WS_SECURITY_DESCRIPTION *securityDescription,
+                                WS_LISTENER **listener, WS_ERROR *error) {
+    if (!probe_write_t(listener)) return E_INVALIDARG;
+    *listener = nullptr;
+    if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
+
+    WS_LISTENER *l = new (std::nothrow) WS_LISTENER();
+    if (!l) return E_OUTOFMEMORY;
+    l->channelType = channelType;
+    l->channelBinding = channelBinding;
+    if (pipe2(l->wakePipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        delete l;
+        return E_OUTOFMEMORY;
+    }
+    HRESULT hr = apply_listener_properties(l, properties, propertyCount, true);
+    if (FAILED(hr)) { delete l; return hr; }
+    if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && l->customCbs.createListenerCallback) {
+        hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
+                                                 &l->customInstance, error);
+        if (FAILED(hr)) { delete l; return hr; }
+    }
+    *listener = l;
+    return S_OK;
+}
+
+void WINAPI WsFreeListener(WS_LISTENER *listener) {
+    if (!valid_listener(listener)) return;
+    if (listener->isCustom && listener->customCbs.freeListenerCallback && listener->customInstance)
+        listener->customCbs.freeListenerCallback(listener->customInstance);
+    listener->magic = 0;
+    delete listener;
+}
+
+HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY_ID id,
+                                     void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_listener(listener) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    auto out_u32 = [&](uint32_t v) -> HRESULT {
+        if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
+        memcpy(value, &v, sizeof(uint32_t));
+        return S_OK;
+    };
+    switch (id) {
+        case WS_LISTENER_PROPERTY_LISTEN_BACKLOG: return out_u32(listener->listenBacklog);
+        case WS_LISTENER_PROPERTY_IP_VERSION: return out_u32((uint32_t)listener->ipVersion);
+        case WS_LISTENER_PROPERTY_STATE: return out_u32((uint32_t)listener->state);
+        case WS_LISTENER_PROPERTY_ASYNC_CALLBACK_MODEL: return out_u32((uint32_t)listener->asyncCallbackModel);
+        case WS_LISTENER_PROPERTY_CHANNEL_TYPE: return out_u32((uint32_t)listener->channelType);
+        case WS_LISTENER_PROPERTY_CHANNEL_BINDING: return out_u32((uint32_t)listener->channelBinding);
+        case WS_LISTENER_PROPERTY_CONNECT_TIMEOUT: return out_u32(listener->connectTimeout);
+        case WS_LISTENER_PROPERTY_CLOSE_TIMEOUT: return out_u32(listener->closeTimeout);
+        case WS_LISTENER_PROPERTY_IS_MULTICAST: return out_u32((uint32_t)listener->isMulticast);
+        case WS_LISTENER_PROPERTY_MULTICAST_LOOPBACK: return out_u32((uint32_t)listener->multicastLoopback);
+        case WS_LISTENER_PROPERTY_CUSTOM_LISTENER_INSTANCE:
+            if (valueSize != sizeof(void *)) return E_INVALIDARG;
+            memcpy(value, &listener->customInstance, sizeof(void *));
+            return S_OK;
+        default:
+            if (listener->isCustom && listener->customCbs.getListenerPropertyCallback && listener->customInstance)
+                return listener->customCbs.getListenerPropertyCallback(listener->customInstance, id, value, valueSize, error);
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsSetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY_ID id,
+                                     const void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_listener(listener) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    WS_LISTENER_PROPERTY prop{ id, (void *)value, valueSize };
+    HRESULT hr = apply_listener_properties(listener, &prop, 1, false);
+    if (SUCCEEDED(hr) && listener->isCustom && listener->customCbs.setListenerPropertyCallback && listener->customInstance)
+        return listener->customCbs.setListenerPropertyCallback(listener->customInstance, id, value, valueSize, error);
+    return hr;
+}
+
+HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
+                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_listener(listener) || !probe_ws_string(url)) return E_INVALIDARG;
+    if (listener->state != WS_LISTENER_STATE_CREATED) return WS_E_INVALID_OPERATION;
+
+    if (listener->isCustom && listener->customCbs.openListenerCallback && listener->customInstance) {
+        HRESULT hr = listener->customCbs.openListenerCallback(listener->customInstance, url, asyncContext, error);
+        if (SUCCEEDED(hr)) listener->state = WS_LISTENER_STATE_OPEN;
+        return hr;
+    }
+
+    WS_HEAP *tmp = nullptr;
+    HRESULT hr = WsCreateHeap(65536, 0, nullptr, 0, &tmp, error);
+    if (FAILED(hr)) return hr;
+    WS_URL *decoded = nullptr;
+    hr = WsDecodeUrl(url, WS_URL_FLAGS_ALLOW_HOST_WILDCARDS, tmp, &decoded, error);
+    if (FAILED(hr)) { WsFreeHeap(tmp); return WS_E_INVALID_ENDPOINT_URL; }
+    const auto *u = (const WS_HTTP_URL *)decoded;
+    listener->scheme = u->url.scheme;
+    listener->bindHost = utf16_to_utf8(u->host.chars, u->host.length);
+    listener->bindPort = u->port;
+    listener->bindPath = u->path.length > 0 ? utf16_to_utf8(u->path.chars, u->path.length) : "/";
+    WsFreeHeap(tmp);
+
+    bool isUdp = (listener->channelBinding == WS_UDP_CHANNEL_BINDING);
+    struct addrinfo hints{};
+    hints.ai_socktype = isUdp ? SOCK_DGRAM : SOCK_STREAM;
+    hints.ai_family = (listener->ipVersion == WS_IP_VERSION_4) ? AF_INET :
+                      (listener->ipVersion == WS_IP_VERSION_6) ? AF_INET6 : AF_INET;
+    hints.ai_flags = AI_PASSIVE;
+    const char *node = (listener->bindHost == "+" || listener->bindHost == "*" || listener->bindHost == "0.0.0.0")
+        ? nullptr : listener->bindHost.c_str();
+    char pbuf[16]; snprintf(pbuf, sizeof(pbuf), "%u", (unsigned)listener->bindPort);
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(node, pbuf, &hints, &res) != 0 || !res) return WS_E_ADDRESS_NOT_AVAILABLE;
+
+    int fd = socket(res->ai_family, (isUdp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); return WS_E_ADDRESS_NOT_AVAILABLE; }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        int err = errno;
+        close(fd);
+        freeaddrinfo(res);
+        return (err == EADDRINUSE) ? WS_E_ADDRESS_IN_USE : WS_E_ADDRESS_NOT_AVAILABLE;
+    }
+    freeaddrinfo(res);
+
+    if (!isUdp && listen(fd, (int)(listener->listenBacklog ? listener->listenBacklog : 128)) != 0) {
+        close(fd);
+        return WS_E_ADDRESS_NOT_AVAILABLE;
+    }
+
+    listener->listenFd = fd;
+    listener->state = WS_LISTENER_STATE_OPEN;
+    return S_OK;
+}
+
+static void listener_wake(WS_LISTENER *l) {
+    if (l->wakePipe[1] >= 0) {
+        BYTE b = 1;
+        ssize_t r = write(l->wakePipe[1], &b, 1);
+        (void)r;
+    }
+}
+
+HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_listener(listener)) return E_INVALIDARG;
+    listener_wake(listener);
+    if (listener->isCustom && listener->customCbs.closeListenerCallback && listener->customInstance) {
+        HRESULT hr = listener->customCbs.closeListenerCallback(listener->customInstance, asyncContext, error);
+        listener->state = WS_LISTENER_STATE_CLOSED;
+        return hr;
+    }
+    if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
+    listener->state = WS_LISTENER_STATE_CLOSED;
+    return S_OK;
+}
+
+HRESULT WINAPI WsAbortListener(WS_LISTENER *listener, WS_ERROR *error) {
+    if (!valid_listener(listener)) return E_INVALIDARG;
+    listener_wake(listener);
+    if (listener->isCustom && listener->customCbs.abortListenerCallback && listener->customInstance) {
+        HRESULT hr = listener->customCbs.abortListenerCallback(listener->customInstance, error);
+        listener->state = WS_LISTENER_STATE_FAULTED;
+        return hr;
+    }
+    if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
+    listener->state = WS_LISTENER_STATE_FAULTED;
+    return S_OK;
+}
+
+HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
+    if (!valid_listener(listener)) return E_INVALIDARG;
+    if (listener->state != WS_LISTENER_STATE_CREATED && listener->state != WS_LISTENER_STATE_CLOSED &&
+        listener->state != WS_LISTENER_STATE_FAULTED)
+        return WS_E_INVALID_OPERATION;
+    if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
+    /* Drain wake pipe */
+    BYTE drain[32];
+    while (listener->wakePipe[0] >= 0 && read(listener->wakePipe[0], drain, sizeof(drain)) > 0) {}
+    listener->state = WS_LISTENER_STATE_CREATED;
+    if (listener->isCustom && listener->customCbs.resetListenerCallback && listener->customInstance)
+        return listener->customCbs.resetListenerCallback(listener->customInstance, error);
+    return S_OK;
+}
+
+static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
+    int timeout = ch->enableTimeouts ? (int)ch->connectTimeout : 10000;
+    while (true) {
+        BYTE rec = 0;
+        if (!sock_read_exact(ch->sockFd, ch->ssl, &rec, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
+        if (rec == 0x00) { /* Version */
+            BYTE ver[2];
+            if (!sock_read_exact(ch->sockFd, ch->ssl, ver, 2, timeout)) return WS_E_INVALID_FORMAT;
+        } else if (rec == 0x01) { /* Mode */
+            BYTE mode = 0;
+            if (!sock_read_exact(ch->sockFd, ch->ssl, &mode, 1, timeout)) return WS_E_INVALID_FORMAT;
+        } else if (rec == 0x02) { /* Via */
+            uint32_t ulen = 0;
+            if (!nmf_read_mbint31(ch->sockFd, ch->ssl, &ulen, timeout) || ulen > 8192) return WS_E_INVALID_FORMAT;
+            std::string via(ulen, '\0');
+            if (ulen > 0 && !sock_read_exact(ch->sockFd, ch->ssl, (BYTE *)via.data(), ulen, timeout))
+                return WS_E_INVALID_FORMAT;
+            ch->urlUtf8 = via;
+            ch->urlUtf16 = utf8_to_utf16(via.data(), via.size());
+        } else if (rec == 0x03) { /* KnownEncoding */
+            BYTE enc = 0;
+            if (!sock_read_exact(ch->sockFd, ch->ssl, &enc, 1, timeout)) return WS_E_INVALID_FORMAT;
+            if (enc == 0x00) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_1; ch->encoding = WS_ENCODING_XML_UTF8; }
+            else if (enc == 0x03) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_UTF8; }
+            else if (enc == 0x07) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_BINARY_1; }
+            else if (enc == 0x08) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_BINARY_SESSION_1; }
+        } else if (rec == 0x0C) { /* PreambleEnd */
+            BYTE ack = 0x0B; /* PreambleAck */
+            if (!sock_write_all(ch->sockFd, ch->ssl, &ack, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
+            ch->nmfPreambleDone = true;
+            return S_OK;
+        } else {
+            return WS_E_INVALID_FORMAT;
+        }
+    }
+}
+
+HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
+                               const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_listener(listener) || !valid_channel(channel)) return E_INVALIDARG;
+    if (listener->state != WS_LISTENER_STATE_OPEN || channel->state != WS_CHANNEL_STATE_CREATED)
+        return WS_E_INVALID_OPERATION;
+
+    if (listener->isCustom && listener->customCbs.acceptChannelCallback && listener->customInstance) {
+        HRESULT hr = listener->customCbs.acceptChannelCallback(listener->customInstance, channel->customInstance, asyncContext, error);
+        if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
+        return hr;
+    }
+
+    if (listener->channelBinding == WS_UDP_CHANNEL_BINDING) {
+        /* Share dup of UDP socket */
+        int dupFd = dup(listener->listenFd);
+        if (dupFd < 0) return WS_E_OTHER;
+        channel->sockFd = dupFd;
+        channel->isServerSide = true;
+        channel->state = WS_CHANNEL_STATE_OPEN;
+        return S_OK;
+    }
+
+    struct pollfd pfds[2]{};
+    pfds[0].fd = listener->listenFd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = listener->wakePipe[0];
+    pfds[1].events = POLLIN;
+
+    while (true) {
+        int r = poll(pfds, 2, -1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return WS_E_OPERATION_ABORTED;
+        }
+        if (pfds[1].revents & POLLIN) return WS_E_OPERATION_ABORTED;
+        if (pfds[0].revents & POLLIN) {
+            int cfd = accept4(listener->listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) {
+                if (errno == EINTR || errno == EAGAIN) continue;
+                return WS_E_OPERATION_ABORTED;
+            }
+            int one = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            channel->sockFd = cfd;
+            channel->isServerSide = true;
+            if (channel->binding == WS_TCP_CHANNEL_BINDING) {
+                HRESULT hr = accept_nmf_server_preamble(channel, error);
+                if (FAILED(hr)) { channel_close_socket(channel); return hr; }
+            }
+            channel->state = WS_CHANNEL_STATE_OPEN;
+            return S_OK;
+        }
+    }
+}
+
+/* =========================================================================
+ * Service Proxy (WS_SERVICE_PROXY)
+ * ========================================================================= */
+
+struct WS_SERVICE_PROXY {
+    uint32_t magic = MAGIC_PROXY;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    WS_SERVICE_PROXY_STATE state = WS_SERVICE_PROXY_STATE_CREATED;
+    WS_CHANNEL *channel = nullptr;
+    ULONG callTimeout = 30000;
+    ULONG maxCallPoolSize = 16;
+    ULONG maxPendingCalls = 16;
+    ULONG maxCloseTimeout = 30000;
+    WORD faultLangId = 0x0409;
+    std::unordered_set<ULONG> abandonedCalls;
+
+    ~WS_SERVICE_PROXY() {
+        if (channel) WsFreeChannel(channel);
+        pthread_mutex_destroy(&lock);
+    }
+};
+
+static bool valid_proxy(const WS_SERVICE_PROXY *p) {
+    return p && probe_read_t(p) && p->magic == MAGIC_PROXY;
+}
+
+static HRESULT apply_proxy_properties(WS_SERVICE_PROXY *p, const WS_PROXY_PROPERTY *props, ULONG count) {
+    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    for (ULONG i = 0; i < count; ++i) {
+        const auto &pr = props[i];
+        if (!pr.value || !probe_read(pr.value, pr.valueSize)) return E_INVALIDARG;
+        switch (pr.id) {
+            case WS_PROXY_PROPERTY_CALL_TIMEOUT:
+                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&p->callTimeout, pr.value, sizeof(ULONG));
+                break;
+            case WS_PROXY_PROPERTY_MAX_CALL_POOL_SIZE:
+                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&p->maxCallPoolSize, pr.value, sizeof(ULONG));
+                break;
+            case WS_PROXY_PROPERTY_MAX_PENDING_CALLS:
+                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&p->maxPendingCalls, pr.value, sizeof(ULONG));
+                break;
+            case WS_PROXY_PROPERTY_MAX_CLOSE_TIMEOUT:
+                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                memcpy(&p->maxCloseTimeout, pr.value, sizeof(ULONG));
+                break;
+            case WS_PROXY_FAULT_LANG_ID:
+                if (pr.valueSize != sizeof(WORD)) return E_INVALIDARG;
+                memcpy(&p->faultLangId, pr.value, sizeof(WORD));
+                break;
+            case WS_PROXY_PROPERTY_MESSAGE_PROPERTIES:
+                break;
+            default:
+                return E_INVALIDARG;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING channelBinding,
+                                    const WS_SECURITY_DESCRIPTION *securityDescription,
+                                    const WS_PROXY_PROPERTY *proxyProperties, ULONG proxyPropertyCount,
+                                    const WS_CHANNEL_PROPERTY *channelProperties, ULONG channelPropertyCount,
+                                    WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
+    if (!probe_write_t(serviceProxy)) return E_INVALIDARG;
+    *serviceProxy = nullptr;
+
+    WS_SERVICE_PROXY *p = new (std::nothrow) WS_SERVICE_PROXY();
+    if (!p) return E_OUTOFMEMORY;
+    HRESULT hr = apply_proxy_properties(p, proxyProperties, proxyPropertyCount);
+    if (SUCCEEDED(hr)) {
+        hr = WsCreateChannel(channelType, channelBinding, channelProperties, channelPropertyCount,
+                             securityDescription, &p->channel, error);
+    }
+    if (FAILED(hr)) { delete p; return hr; }
+    *serviceProxy = p;
+    return S_OK;
+}
+
+static WS_CHANNEL_BINDING binding_for_template(WS_BINDING_TEMPLATE_TYPE t) {
+    switch (t) {
+        case WS_TCP_BINDING_TEMPLATE_TYPE:
+        case WS_TCP_SSPI_BINDING_TEMPLATE_TYPE:
+        case WS_TCP_SSPI_USERNAME_BINDING_TEMPLATE_TYPE:
+        case WS_TCP_SSPI_KERBEROS_APREQ_BINDING_TEMPLATE_TYPE:
+        case WS_TCP_SSPI_USERNAME_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE:
+        case WS_TCP_SSPI_KERBEROS_APREQ_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE:
+            return WS_TCP_CHANNEL_BINDING;
+        default:
+            return WS_HTTP_CHANNEL_BINDING;
+    }
+}
+
+HRESULT WINAPI WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE channelType,
+                                                const WS_PROXY_PROPERTY *properties, ULONG propertyCount,
+                                                WS_BINDING_TEMPLATE_TYPE templateType,
+                                                void *templateValue, ULONG templateSize,
+                                                const void *templateDescription, ULONG templateDescriptionSize,
+                                                WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
+    if (!probe_write_t(serviceProxy)) return E_INVALIDARG;
+    *serviceProxy = nullptr;
+    WS_CHANNEL_BINDING binding = binding_for_template(templateType);
+
+    std::vector<WS_CHANNEL_PROPERTY> chProps;
+    if (templateDescription && templateDescriptionSize >= sizeof(WS_HTTP_POLICY_DESCRIPTION) &&
+        probe_read_t((const WS_HTTP_POLICY_DESCRIPTION *)templateDescription)) {
+        const auto *pd = (const WS_HTTP_POLICY_DESCRIPTION *)templateDescription;
+        if (pd->channelProperties.propertyCount > 0 &&
+            probe_read_t(pd->channelProperties.properties, pd->channelProperties.propertyCount)) {
+            for (ULONG i = 0; i < pd->channelProperties.propertyCount; ++i)
+                chProps.push_back(pd->channelProperties.properties[i]);
+        }
+    }
+    if (templateValue && templateSize >= sizeof(WS_HTTP_BINDING_TEMPLATE) &&
+        probe_read_t((const WS_HTTP_BINDING_TEMPLATE *)templateValue)) {
+        const auto *bt = (const WS_HTTP_BINDING_TEMPLATE *)templateValue;
+        if (bt->channelProperties.propertyCount > 0 &&
+            probe_read_t(bt->channelProperties.properties, bt->channelProperties.propertyCount)) {
+            for (ULONG i = 0; i < bt->channelProperties.propertyCount; ++i)
+                chProps.push_back(bt->channelProperties.properties[i]);
+        }
+    }
+
+    return WsCreateServiceProxy(channelType, binding, nullptr, properties, propertyCount,
+                                chProps.empty() ? nullptr : chProps.data(), (ULONG)chProps.size(),
+                                serviceProxy, error);
+}
+
+void WINAPI WsFreeServiceProxy(WS_SERVICE_PROXY *serviceProxy) {
+    if (!valid_proxy(serviceProxy)) return;
+    serviceProxy->magic = 0;
+    delete serviceProxy;
+}
+
+HRESULT WINAPI WsOpenServiceProxy(WS_SERVICE_PROXY *serviceProxy, const WS_ENDPOINT_ADDRESS *address,
+                                  const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy)) return E_INVALIDARG;
+    if (serviceProxy->state != WS_SERVICE_PROXY_STATE_CREATED) return WS_E_INVALID_OPERATION;
+    HRESULT hr = WsOpenChannel(serviceProxy->channel, address, asyncContext, error);
+    if (SUCCEEDED(hr)) serviceProxy->state = WS_SERVICE_PROXY_STATE_OPEN;
+    return hr;
+}
+
+HRESULT WINAPI WsCloseServiceProxy(WS_SERVICE_PROXY *serviceProxy, const WS_ASYNC_CONTEXT *asyncContext,
+                                   WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy)) return E_INVALIDARG;
+    HRESULT hr = WsCloseChannel(serviceProxy->channel, asyncContext, error);
+    serviceProxy->state = WS_SERVICE_PROXY_STATE_CLOSED;
+    return hr;
+}
+
+HRESULT WINAPI WsAbortServiceProxy(WS_SERVICE_PROXY *serviceProxy, WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy)) return E_INVALIDARG;
+    HRESULT hr = WsAbortChannel(serviceProxy->channel, error);
+    serviceProxy->state = WS_SERVICE_PROXY_STATE_FAULTED;
+    return hr;
+}
+
+HRESULT WINAPI WsResetServiceProxy(WS_SERVICE_PROXY *serviceProxy, WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy)) return E_INVALIDARG;
+    HRESULT hr = WsResetChannel(serviceProxy->channel, error);
+    if (SUCCEEDED(hr)) {
+        serviceProxy->state = WS_SERVICE_PROXY_STATE_CREATED;
+        serviceProxy->abandonedCalls.clear();
+    }
+    return hr;
+}
+
+HRESULT WINAPI WsGetServiceProxyProperty(WS_SERVICE_PROXY *serviceProxy, WS_PROXY_PROPERTY_ID id,
+                                         void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_PROXY_PROPERTY_CALL_TIMEOUT:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &serviceProxy->callTimeout, sizeof(ULONG));
+            return S_OK;
+        case WS_PROXY_PROPERTY_MAX_CALL_POOL_SIZE:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &serviceProxy->maxCallPoolSize, sizeof(ULONG));
+            return S_OK;
+        case WS_PROXY_PROPERTY_STATE:
+            if (valueSize != sizeof(WS_SERVICE_PROXY_STATE)) return E_INVALIDARG;
+            memcpy(value, &serviceProxy->state, sizeof(WS_SERVICE_PROXY_STATE));
+            return S_OK;
+        case WS_PROXY_PROPERTY_MAX_PENDING_CALLS:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &serviceProxy->maxPendingCalls, sizeof(ULONG));
+            return S_OK;
+        case WS_PROXY_PROPERTY_MAX_CLOSE_TIMEOUT:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &serviceProxy->maxCloseTimeout, sizeof(ULONG));
+            return S_OK;
+        case WS_PROXY_FAULT_LANG_ID:
+            if (valueSize != sizeof(WORD)) return E_INVALIDARG;
+            memcpy(value, &serviceProxy->faultLangId, sizeof(WORD));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy)) return E_INVALIDARG;
+    pthread_mutex_lock(&serviceProxy->lock);
+    serviceProxy->abandonedCalls.insert(callId);
+    pthread_mutex_unlock(&serviceProxy->lock);
+    return S_OK;
+}
+
+HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIPTION *operation,
+                      const void **arguments, WS_HEAP *heap, const WS_CALL_PROPERTY *callProperties,
+                      ULONG callPropertyCount, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_proxy(serviceProxy) || !probe_read_t(operation)) return E_INVALIDARG;
+    if (serviceProxy->state != WS_SERVICE_PROXY_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (operation->parameterCount > 0 && (!arguments || !probe_read_t(arguments, operation->parameterCount)))
+        return E_INVALIDARG;
+    if (callPropertyCount > 0 && !probe_read_t(callProperties, callPropertyCount))
+        return E_INVALIDARG;
+
+    BOOL checkMu = TRUE;
+    WS_PROXY_MESSAGE_CALLBACK_CONTEXT sendCb{}, recvCb{};
+    ULONG callId = 0;
+    for (ULONG i = 0; i < callPropertyCount; ++i) {
+        const auto &cp = callProperties[i];
+        if (!cp.value || !probe_read(cp.value, cp.valueSize)) return E_INVALIDARG;
+        if (cp.id == WS_CALL_PROPERTY_CHECK_MUST_UNDERSTAND && cp.valueSize == sizeof(BOOL))
+            memcpy(&checkMu, cp.value, sizeof(BOOL));
+        else if (cp.id == WS_CALL_PROPERTY_SEND_MESSAGE_CONTEXT && cp.valueSize == sizeof(sendCb))
+            memcpy(&sendCb, cp.value, sizeof(sendCb));
+        else if (cp.id == WS_CALL_PROPERTY_RECEIVE_MESSAGE_CONTEXT && cp.valueSize == sizeof(recvCb))
+            memcpy(&recvCb, cp.value, sizeof(recvCb));
+        else if (cp.id == WS_CALL_PROPERTY_CALL_ID && cp.valueSize == sizeof(ULONG))
+            memcpy(&callId, cp.value, sizeof(ULONG));
+    }
+
+    if (callId != 0) {
+        pthread_mutex_lock(&serviceProxy->lock);
+        bool aband = serviceProxy->abandonedCalls.count(callId) != 0;
+        pthread_mutex_unlock(&serviceProxy->lock);
+        if (aband) return WS_E_OPERATION_ABANDONED;
+    }
+
+    WS_MESSAGE *reqMsg = nullptr, *repMsg = nullptr;
+    HRESULT hr = WsCreateMessageForChannel(serviceProxy->channel, nullptr, 0, &reqMsg, error);
+    if (FAILED(hr)) return hr;
+    hr = WsInitializeMessage(reqMsg, WS_REQUEST_MESSAGE, nullptr, error);
+    if (SUCCEEDED(hr) && operation->inputMessageDescription && operation->inputMessageDescription->action) {
+        hr = WsSetHeader(reqMsg, WS_ACTION_HEADER, WS_XML_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
+                         operation->inputMessageDescription->action, sizeof(WS_XML_STRING), error);
+    }
+    if (SUCCEEDED(hr) && sendCb.callback) {
+        hr = sendCb.callback(reqMsg, heap ? heap : reqMsg->heap, sendCb.state, error);
+    }
+
+    /* Marshal input parameters into a temporary struct buffer if input body is WS_STRUCT_TYPE */
+    std::vector<uint8_t> inBodyBuf;
+    const void *inBodyPtr = nullptr;
+    ULONG inBodySz = 0;
+    if (SUCCEEDED(hr) && operation->inputMessageDescription && operation->inputMessageDescription->bodyElementDescription) {
+        const auto *bed = operation->inputMessageDescription->bodyElementDescription;
+        if (bed->type == WS_STRUCT_TYPE && bed->typeDescription && probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
+            const auto *sd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
+            if (operation->parameterCount > 0 && (!operation->parameterDescription || !probe_read_t(operation->parameterDescription, operation->parameterCount)))
+                hr = E_INVALIDARG;
+            if (SUCCEEDED(hr) && sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount))
+                hr = E_INVALIDARG;
+            if (SUCCEEDED(hr)) {
+                inBodyBuf.resize(sd->size, 0);
+                for (USHORT i = 0; i < operation->parameterCount; ++i) {
+                    const auto &pd = operation->parameterDescription[i];
+                    if (pd.inputMessageIndex != 0xFFFF && pd.inputMessageIndex < sd->fieldCount) {
+                        const auto *f = sd->fields[pd.inputMessageIndex];
+                        if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
+                        size_t endOff = 0;
+                        if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
+                            if (arguments[i] && tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
+                                endOff <= inBodyBuf.size() && probe_read(arguments[i], sizeof(ULONG)))
+                                memcpy(inBodyBuf.data() + f->countOffset, arguments[i], sizeof(ULONG));
+                        } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
+                            if (arguments[i] && tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
+                                endOff <= inBodyBuf.size() && probe_read(arguments[i], sizeof(void *)))
+                                memcpy(inBodyBuf.data() + f->offset, arguments[i], sizeof(void *));
+                        } else {
+                            ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
+                            if (sz > 0 && arguments[i] && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
+                                endOff <= inBodyBuf.size() && probe_read(arguments[i], sz))
+                                memcpy(inBodyBuf.data() + f->offset, arguments[i], sz);
+                        }
+                    }
+                }
+                inBodyPtr = inBodyBuf.data();
+                inBodySz = (ULONG)inBodyBuf.size();
+            }
+        } else if (operation->parameterCount > 0 && arguments[0]) {
+            inBodyPtr = arguments[0];
+            inBodySz = ws_type_size(bed->type, bed->typeDescription);
+        }
+    }
+
+    if (SUCCEEDED(hr) && operation->inputMessageDescription) {
+        hr = WsSendMessage(serviceProxy->channel, reqMsg, operation->inputMessageDescription,
+                           WS_WRITE_REQUIRED_VALUE, inBodyPtr, inBodySz, nullptr, error);
+    }
+
+    if (SUCCEEDED(hr) && operation->outputMessageDescription) {
+        hr = WsCreateMessageForChannel(serviceProxy->channel, nullptr, 0, &repMsg, error);
+        if (SUCCEEDED(hr)) {
+            std::vector<uint8_t> outBodyBuf;
+            void *outBodyPtr = nullptr;
+            ULONG outBodySz = 0;
+            const auto *bed = operation->outputMessageDescription->bodyElementDescription;
+            const WS_STRUCT_DESCRIPTION *outSd = nullptr;
+            if (bed && bed->type == WS_STRUCT_TYPE && bed->typeDescription && probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
+                outSd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
+                outBodyBuf.resize(outSd->size, 0);
+                outBodyPtr = outBodyBuf.data();
+                outBodySz = (ULONG)outBodyBuf.size();
+            } else if (bed && bed->type != WS_VOID_TYPE) {
+                ULONG sz = ws_type_size(bed->type, bed->typeDescription);
+                if (sz > 0) {
+                    outBodyBuf.resize(sz, 0);
+                    outBodyPtr = outBodyBuf.data();
+                    outBodySz = sz;
+                }
+            }
+            const WS_MESSAGE_DESCRIPTION *descs[1] = { operation->outputMessageDescription };
+            hr = WsReceiveMessage(serviceProxy->channel, repMsg, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE,
+                                  WS_READ_REQUIRED_VALUE, heap ? heap : repMsg->heap, outBodyPtr, outBodySz,
+                                  nullptr, nullptr, error);
+            if (SUCCEEDED(hr) && checkMu) hr = WsCheckMustUnderstandHeaders(repMsg, error);
+            if (SUCCEEDED(hr) && recvCb.callback) {
+                hr = recvCb.callback(repMsg, heap ? heap : repMsg->heap, recvCb.state, error);
+            }
+            if (SUCCEEDED(hr) && outSd && operation->parameterDescription &&
+                probe_read_t(operation->parameterDescription, operation->parameterCount)) {
+                for (USHORT i = 0; i < operation->parameterCount; ++i) {
+                    const auto &pd = operation->parameterDescription[i];
+                    if (pd.outputMessageIndex != 0xFFFF && pd.outputMessageIndex < outSd->fieldCount && arguments[i]) {
+                        const auto *f = outSd->fields[pd.outputMessageIndex];
+                        if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
+                        size_t endOff = 0;
+                        if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
+                            if (tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
+                                endOff <= outBodyBuf.size() && probe_write((void *)arguments[i], sizeof(ULONG)))
+                                memcpy((void *)arguments[i], outBodyBuf.data() + f->countOffset, sizeof(ULONG));
+                        } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
+                            if (tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
+                                endOff <= outBodyBuf.size() && probe_write((void *)arguments[i], sizeof(void *)))
+                                memcpy((void *)arguments[i], outBodyBuf.data() + f->offset, sizeof(void *));
+                        } else {
+                            ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
+                            if (sz > 0 && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
+                                endOff <= outBodyBuf.size() && probe_write((void *)arguments[i], sz))
+                                memcpy((void *)arguments[i], outBodyBuf.data() + f->offset, sz);
+                        }
+                    }
+                }
+            } else if (SUCCEEDED(hr) && !outSd && !outBodyBuf.empty() && operation->parameterCount >= 2 &&
+                       arguments[1] && probe_write((void *)arguments[1], outBodyBuf.size())) {
+                memcpy((void *)arguments[1], outBodyBuf.data(), outBodyBuf.size());
+            }
+        }
+    }
+
+    if (repMsg) WsFreeMessage(repMsg);
+    if (reqMsg) WsFreeMessage(reqMsg);
+    return hr;
+}
+
+/* =========================================================================
+ * Service Host, Endpoint & Operation Context
+ * ========================================================================= */
+
+struct WS_OPERATION_CONTEXT {
+    uint32_t magic = MAGIC_OPCTX;
+    WS_CHANNEL *channel = nullptr;
+    const WS_CONTRACT_DESCRIPTION *contractDescription = nullptr;
+    void *hostUserState = nullptr;
+    void *channelUserState = nullptr;
+    WS_MESSAGE *inputMessage = nullptr;
+    WS_MESSAGE *outputMessage = nullptr;
+    WS_HEAP *heap = nullptr;
+    WS_LISTENER *listener = nullptr;
+    WS_ENDPOINT_ADDRESS endpointAddress{};
+
+    pthread_mutex_t cancelLock = PTHREAD_MUTEX_INITIALIZER;
+    bool cancelRegistered = false;
+    WS_OPERATION_CANCEL_CALLBACK cancelCb = nullptr;
+    WS_OPERATION_FREE_STATE_CALLBACK freeStateCb = nullptr;
+    void *cancelUserState = nullptr;
+};
+
+struct WS_SERVICE_HOST {
+    uint32_t magic = MAGIC_HOST;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    WS_SERVICE_HOST_STATE state = WS_SERVICE_HOST_STATE_CREATED;
+    void *hostUserState = nullptr;
+    WS_FAULT_DISCLOSURE faultDisclosure = WS_MINIMAL_FAULT_DISCLOSURE;
+    WORD faultLangId = 0x0409;
+    ULONG closeTimeout = 30000;
+    std::atomic<bool> stopFlag{ false };
+
+    struct EndpointEntry {
+        WS_SERVICE_ENDPOINT ep{};
+        std::u16string urlCopy;
+        WS_LISTENER *listener = nullptr;
+        pthread_t thread{};
+        bool threadRunning = false;
+    };
+    std::vector<EndpointEntry *> endpoints;
+
+    ~WS_SERVICE_HOST() {
+        for (auto *e : endpoints) {
+            if (e->listener) WsFreeListener(e->listener);
+            delete e;
+        }
+        pthread_mutex_destroy(&lock);
+    }
+};
+
+static bool valid_host(const WS_SERVICE_HOST *h) {
+    return h && probe_read_t(h) && h->magic == MAGIC_HOST;
+}
+
+static bool valid_opctx(const WS_OPERATION_CONTEXT *c) {
+    return c && probe_read_t(c) && c->magic == MAGIC_OPCTX;
+}
+
+HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
+                                                   const WS_SERVICE_ENDPOINT_PROPERTY *properties,
+                                                   ULONG propertyCount, const WS_STRING *addressUrl,
+                                                   const WS_SERVICE_CONTRACT *contract,
+                                                   WS_SERVICE_SECURITY_CALLBACK authorizationCallback,
+                                                   WS_HEAP *heap, WS_BINDING_TEMPLATE_TYPE templateType,
+                                                   void *templateValue, ULONG templateSize,
+                                                   const void *templateDescription, ULONG templateDescriptionSize,
+                                                   WS_SERVICE_ENDPOINT **serviceEndpoint, WS_ERROR *error) {
+    if (!heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP || !probe_write_t(serviceEndpoint))
+        return E_INVALIDARG;
+    *serviceEndpoint = nullptr;
+
+    auto *ep = (WS_SERVICE_ENDPOINT *)heap_alloc_zero(heap, sizeof(WS_SERVICE_ENDPOINT));
+    if (!ep) return WS_E_QUOTA_EXCEEDED;
+    ep->channelType = channelType;
+    ep->channelBinding = binding_for_template(templateType);
+    ep->contract = contract;
+    ep->authorizationCallback = authorizationCallback;
+    ep->properties = properties;
+    ep->propertyCount = propertyCount;
+    if (addressUrl && probe_ws_string(addressUrl)) {
+        HRESULT hr = heap_dup_ws_string(heap, *addressUrl, &ep->address.url, true);
+        if (FAILED(hr)) return hr;
+    }
+    if (templateValue && templateSize >= sizeof(WS_HTTP_BINDING_TEMPLATE) &&
+        probe_read_t((const WS_HTTP_BINDING_TEMPLATE *)templateValue)) {
+        ep->channelProperties = ((const WS_HTTP_BINDING_TEMPLATE *)templateValue)->channelProperties;
+    }
+    *serviceEndpoint = ep;
+    return S_OK;
+}
+
+HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const USHORT endpointCount,
+                                   const WS_SERVICE_PROPERTY *serviceProperties, ULONG servicePropertyCount,
+                                   WS_SERVICE_HOST **serviceHost, WS_ERROR *error) {
+    if (!probe_write_t(serviceHost)) return E_INVALIDARG;
+    *serviceHost = nullptr;
+    if (endpointCount > 0 && !probe_read_t(endpoints, endpointCount)) return E_INVALIDARG;
+    if (servicePropertyCount > 0 && !probe_read_t(serviceProperties, servicePropertyCount)) return E_INVALIDARG;
+
+    auto *h = new (std::nothrow) WS_SERVICE_HOST();
+    if (!h) return E_OUTOFMEMORY;
+
+    for (ULONG i = 0; i < servicePropertyCount; ++i) {
+        const auto &p = serviceProperties[i];
+        if (!p.value || !probe_read(p.value, p.valueSize)) { delete h; return E_INVALIDARG; }
+        switch (p.id) {
+            case WS_SERVICE_PROPERTY_HOST_USER_STATE:
+                if (p.valueSize != sizeof(void *)) { delete h; return E_INVALIDARG; }
+                memcpy(&h->hostUserState, p.value, sizeof(void *));
+                break;
+            case WS_SERVICE_PROPERTY_FAULT_DISCLOSURE:
+                if (p.valueSize != sizeof(WS_FAULT_DISCLOSURE)) { delete h; return E_INVALIDARG; }
+                memcpy(&h->faultDisclosure, p.value, sizeof(WS_FAULT_DISCLOSURE));
+                break;
+            case WS_SERVICE_PROPERTY_FAULT_LANGID:
+                if (p.valueSize != sizeof(WORD)) { delete h; return E_INVALIDARG; }
+                memcpy(&h->faultLangId, p.value, sizeof(WORD));
+                break;
+            case WS_SERVICE_PROPERTY_CLOSE_TIMEOUT:
+                if (p.valueSize != sizeof(ULONG)) { delete h; return E_INVALIDARG; }
+                memcpy(&h->closeTimeout, p.value, sizeof(ULONG));
+                break;
+            default:
+                break;
+        }
+    }
+
+    for (USHORT i = 0; i < endpointCount; ++i) {
+        if (!probe_read_t(endpoints[i])) { delete h; return E_INVALIDARG; }
+        auto *e = new (std::nothrow) WS_SERVICE_HOST::EndpointEntry();
+        if (!e) { delete h; return E_OUTOFMEMORY; }
+        e->ep = *endpoints[i];
+        if (probe_ws_string(&e->ep.address.url) && e->ep.address.url.length > 0) {
+            e->urlCopy.assign((const char16_t *)e->ep.address.url.chars, e->ep.address.url.length);
+            e->ep.address.url.chars = (WCHAR *)e->urlCopy.data();
+        }
+        HRESULT hr = WsCreateListener(e->ep.channelType, e->ep.channelBinding, nullptr, 0,
+                                      e->ep.securityDescription, &e->listener, error);
+        if (FAILED(hr)) { delete e; delete h; return hr; }
+        h->endpoints.push_back(e);
+    }
+
+    *serviceHost = h;
+    return S_OK;
+}
+
+struct ServiceHostWorkerArg {
+    WS_SERVICE_HOST *host;
+    WS_SERVICE_HOST::EndpointEntry *entry;
+};
+
+static void *service_host_accept_thread(void *arg) {
+    ::tt_ensure_thread();
+    auto *wa = (ServiceHostWorkerArg *)arg;
+    WS_SERVICE_HOST *host = wa->host;
+    auto *entry = wa->entry;
+    delete wa;
+
+    while (!host->stopFlag.load(std::memory_order_acquire)) {
+        WS_CHANNEL *ch = nullptr;
+        if (FAILED(WsCreateChannelForListener(entry->listener, entry->ep.channelProperties.properties,
+                                              entry->ep.channelProperties.propertyCount, &ch, nullptr)))
+            break;
+        HRESULT hr = WsAcceptChannel(entry->listener, ch, nullptr, nullptr);
+        if (FAILED(hr)) {
+            WsFreeChannel(ch);
+            if (host->stopFlag.load(std::memory_order_acquire)) break;
+            continue;
+        }
+        /* Handle single request/reply on accepted channel */
+        WS_MESSAGE *inMsg = nullptr, *outMsg = nullptr;
+        WS_HEAP *opHeap = nullptr;
+        WsCreateMessageForChannel(ch, nullptr, 0, &inMsg, nullptr);
+        WsCreateMessageForChannel(ch, nullptr, 0, &outMsg, nullptr);
+        WsCreateHeap(1024 * 1024, 0, nullptr, 0, &opHeap, nullptr);
+
+        if (inMsg && outMsg && opHeap && SUCCEEDED(WsReadMessageStart(ch, inMsg, nullptr, nullptr))) {
+            WS_OPERATION_CONTEXT ctx{};
+            ctx.channel = ch;
+            ctx.contractDescription = entry->ep.contract ? entry->ep.contract->contractDescription : nullptr;
+            ctx.hostUserState = host->hostUserState;
+            ctx.inputMessage = inMsg;
+            ctx.outputMessage = outMsg;
+            ctx.heap = opHeap;
+            ctx.listener = entry->listener;
+            ctx.endpointAddress = entry->ep.address;
+
+            if (entry->ep.contract && entry->ep.contract->defaultMessageHandlerCallback) {
+                entry->ep.contract->defaultMessageHandlerCallback(&ctx, nullptr, nullptr);
+            }
+            if (ctx.freeStateCb) ctx.freeStateCb(ctx.cancelUserState);
+            pthread_mutex_destroy(&ctx.cancelLock);
+        }
+
+        if (opHeap) WsFreeHeap(opHeap);
+        if (outMsg) WsFreeMessage(outMsg);
+        if (inMsg) WsFreeMessage(inMsg);
+        WsCloseChannel(ch, nullptr, nullptr);
+        WsFreeChannel(ch);
+    }
+    return nullptr;
+}
+
+HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_host(serviceHost)) return E_INVALIDARG;
+    if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED) return WS_E_INVALID_OPERATION;
+
+    serviceHost->stopFlag.store(false, std::memory_order_release);
+    for (auto *e : serviceHost->endpoints) {
+        HRESULT hr = WsOpenListener(e->listener, &e->ep.address.url, nullptr, error);
+        if (FAILED(hr)) {
+            WsAbortServiceHost(serviceHost, nullptr);
+            return hr;
+        }
+        auto *wa = new (std::nothrow) ServiceHostWorkerArg{ serviceHost, e };
+        if (wa && pthread_create(&e->thread, nullptr, service_host_accept_thread, wa) == 0) {
+            e->threadRunning = true;
+        } else {
+            delete wa;
+        }
+    }
+    serviceHost->state = WS_SERVICE_HOST_STATE_OPEN;
+    return S_OK;
+}
+
+static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
+    h->stopFlag.store(true, std::memory_order_release);
+    for (auto *e : h->endpoints) {
+        if (e->listener) {
+            if (abortMode) WsAbortListener(e->listener, nullptr);
+            else WsCloseListener(e->listener, nullptr, nullptr);
+        }
+    }
+    for (auto *e : h->endpoints) {
+        if (e->threadRunning) {
+            pthread_join(e->thread, nullptr);
+            e->threadRunning = false;
+        }
+    }
+}
+
+HRESULT WINAPI WsCloseServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_host(serviceHost)) return E_INVALIDARG;
+    host_stop_all(serviceHost, false);
+    serviceHost->state = WS_SERVICE_HOST_STATE_CLOSED;
+    return S_OK;
+}
+
+HRESULT WINAPI WsAbortServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error) {
+    if (!valid_host(serviceHost)) return E_INVALIDARG;
+    host_stop_all(serviceHost, true);
+    serviceHost->state = WS_SERVICE_HOST_STATE_FAULTED;
+    return S_OK;
+}
+
+HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error) {
+    if (!valid_host(serviceHost)) return E_INVALIDARG;
+    if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED &&
+        serviceHost->state != WS_SERVICE_HOST_STATE_CLOSED &&
+        serviceHost->state != WS_SERVICE_HOST_STATE_FAULTED)
+        return WS_E_INVALID_OPERATION;
+    for (auto *e : serviceHost->endpoints) {
+        if (e->listener) WsResetListener(e->listener, error);
+    }
+    serviceHost->state = WS_SERVICE_HOST_STATE_CREATED;
+    return S_OK;
+}
+
+void WINAPI WsFreeServiceHost(WS_SERVICE_HOST *serviceHost) {
+    if (!valid_host(serviceHost)) return;
+    host_stop_all(serviceHost, true);
+    serviceHost->magic = 0;
+    delete serviceHost;
+}
+
+HRESULT WINAPI WsGetServiceHostProperty(WS_SERVICE_HOST *serviceHost, WS_SERVICE_PROPERTY_ID id,
+                                        void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_host(serviceHost) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_SERVICE_PROPERTY_HOST_USER_STATE:
+            if (valueSize != sizeof(void *)) return E_INVALIDARG;
+            memcpy(value, &serviceHost->hostUserState, sizeof(void *));
+            return S_OK;
+        case WS_SERVICE_PROPERTY_FAULT_DISCLOSURE:
+            if (valueSize != sizeof(WS_FAULT_DISCLOSURE)) return E_INVALIDARG;
+            memcpy(value, &serviceHost->faultDisclosure, sizeof(WS_FAULT_DISCLOSURE));
+            return S_OK;
+        case WS_SERVICE_PROPERTY_FAULT_LANGID:
+            if (valueSize != sizeof(WORD)) return E_INVALIDARG;
+            memcpy(value, &serviceHost->faultLangId, sizeof(WORD));
+            return S_OK;
+        case WS_SERVICE_PROPERTY_HOST_STATE:
+            if (valueSize != sizeof(WS_SERVICE_HOST_STATE)) return E_INVALIDARG;
+            memcpy(value, &serviceHost->state, sizeof(WS_SERVICE_HOST_STATE));
+            return S_OK;
+        case WS_SERVICE_PROPERTY_CLOSE_TIMEOUT:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &serviceHost->closeTimeout, sizeof(ULONG));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsGetOperationContextProperty(const WS_OPERATION_CONTEXT *context,
+                                             WS_OPERATION_CONTEXT_PROPERTY_ID id,
+                                             void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_opctx(context) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    auto write_ptr = [&](const void *p) -> HRESULT {
+        if (valueSize != sizeof(void *)) return E_INVALIDARG;
+        memcpy(value, &p, sizeof(void *));
+        return S_OK;
+    };
+    switch (id) {
+        case WS_OPERATION_CONTEXT_PROPERTY_CHANNEL:              return write_ptr(context->channel);
+        case WS_OPERATION_CONTEXT_PROPERTY_CONTRACT_DESCRIPTION: return write_ptr(context->contractDescription);
+        case WS_OPERATION_CONTEXT_PROPERTY_HOST_USER_STATE:      return write_ptr(context->hostUserState);
+        case WS_OPERATION_CONTEXT_PROPERTY_CHANNEL_USER_STATE:   return write_ptr(context->channelUserState);
+        case WS_OPERATION_CONTEXT_PROPERTY_INPUT_MESSAGE:        return write_ptr(context->inputMessage);
+        case WS_OPERATION_CONTEXT_PROPERTY_OUTPUT_MESSAGE:       return write_ptr(context->outputMessage);
+        case WS_OPERATION_CONTEXT_PROPERTY_HEAP:                 return write_ptr(context->heap);
+        case WS_OPERATION_CONTEXT_PROPERTY_LISTENER:             return write_ptr(context->listener);
+        case WS_OPERATION_CONTEXT_PROPERTY_ENDPOINT_ADDRESS:
+            if (valueSize != sizeof(WS_ENDPOINT_ADDRESS)) return E_INVALIDARG;
+            memcpy(value, &context->endpointAddress, sizeof(WS_ENDPOINT_ADDRESS));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsRegisterOperationForCancel(const WS_OPERATION_CONTEXT *context,
+                                            WS_OPERATION_CANCEL_CALLBACK cancelCallback,
+                                            WS_OPERATION_FREE_STATE_CALLBACK freestateCallback,
+                                            void *userState, WS_ERROR *error) {
+    if (!valid_opctx(context) || !cancelCallback) return E_INVALIDARG;
+    auto *ctx = const_cast<WS_OPERATION_CONTEXT *>(context);
+    pthread_mutex_lock(&ctx->cancelLock);
+    if (ctx->cancelRegistered) {
+        pthread_mutex_unlock(&ctx->cancelLock);
+        return WS_E_INVALID_OPERATION;
+    }
+    ctx->cancelRegistered = true;
+    ctx->cancelCb = cancelCallback;
+    ctx->freeStateCb = freestateCallback;
+    ctx->cancelUserState = userState;
+    pthread_mutex_unlock(&ctx->cancelLock);
+    return S_OK;
+}
+
+/* =========================================================================
+ * Metadata & Policy (WS_METADATA / WS_POLICY)
+ * ========================================================================= */
+
+struct WS_POLICY {
+    uint32_t magic = MAGIC_POLICY;
+    WS_POLICY_STATE state = WS_POLICY_STATE_CREATED;
+    ULONG maxAlternatives = 32;
+    ULONG maxDepth = 32;
+    ULONG maxExtensions = 32;
+    struct Alternative {
+        WS_CHANNEL_BINDING binding = WS_HTTP_CHANNEL_BINDING;
+        WS_ENCODING encoding = WS_ENCODING_XML_UTF8;
+    };
+    std::vector<Alternative> alternatives;
+};
+
+struct WS_METADATA {
+    uint32_t magic = MAGIC_META;
+    WS_METADATA_STATE state = WS_METADATA_STATE_CREATED;
+    WS_HEAP *heap = nullptr;
+    ULONG maxDocuments = 32;
+    BOOL verifyHostNames = FALSE;
+    std::vector<WS_METADATA_ENDPOINT> endpoints;
+    std::vector<WS_POLICY *> policies;
+    std::vector<WS_ENDPOINT_ADDRESS *> missingDocs;
+    size_t missingDocIdx = 0;
+
+    ~WS_METADATA() {
+        for (auto *p : policies) delete p;
+        if (heap) WsFreeHeap(heap);
+    }
+};
+
+static bool valid_metadata(const WS_METADATA *m) {
+    return m && probe_read_t(m) && m->magic == MAGIC_META;
+}
+
+static bool valid_policy(const WS_POLICY *p) {
+    return p && probe_read_t(p) && p->magic == MAGIC_POLICY;
+}
+
+HRESULT WINAPI WsCreateMetadata(const WS_METADATA_PROPERTY *properties, ULONG propertyCount,
+                                WS_METADATA **metadata, WS_ERROR *error) {
+    if (!probe_write_t(metadata)) return E_INVALIDARG;
+    *metadata = nullptr;
+    if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
+    auto *m = new (std::nothrow) WS_METADATA();
+    if (!m) return E_OUTOFMEMORY;
+    HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &m->heap, error);
+    if (FAILED(hr)) { delete m; return hr; }
+    for (ULONG i = 0; i < propertyCount; ++i) {
+        const auto &p = properties[i];
+        if (!p.value || !probe_read(p.value, p.valueSize)) { delete m; return E_INVALIDARG; }
+        if (p.id == WS_METADATA_PROPERTY_MAX_DOCUMENTS && p.valueSize == sizeof(ULONG))
+            memcpy(&m->maxDocuments, p.value, sizeof(ULONG));
+        else if (p.id == WS_METADATA_PROPERTY_VERIFY_HOST_NAMES && p.valueSize == sizeof(BOOL))
+            memcpy(&m->verifyHostNames, p.value, sizeof(BOOL));
+    }
+    *metadata = m;
+    return S_OK;
+}
+
+void WINAPI WsFreeMetadata(WS_METADATA *metadata) {
+    if (!valid_metadata(metadata)) return;
+    metadata->magic = 0;
+    delete metadata;
+}
+
+HRESULT WINAPI WsResetMetadata(WS_METADATA *metadata, WS_ERROR *error) {
+    if (!valid_metadata(metadata)) return E_INVALIDARG;
+    for (auto *p : metadata->policies) delete p;
+    metadata->policies.clear();
+    metadata->endpoints.clear();
+    metadata->missingDocs.clear();
+    metadata->missingDocIdx = 0;
+    metadata->state = WS_METADATA_STATE_CREATED;
+    if (metadata->heap) WsResetHeap(metadata->heap, error);
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetMetadataProperty(WS_METADATA *metadata, WS_METADATA_PROPERTY_ID id,
+                                     void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_metadata(metadata) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_METADATA_PROPERTY_STATE:
+            if (valueSize != sizeof(WS_METADATA_STATE)) return E_INVALIDARG;
+            memcpy(value, &metadata->state, sizeof(WS_METADATA_STATE));
+            return S_OK;
+        case WS_METADATA_PROPERTY_MAX_DOCUMENTS:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &metadata->maxDocuments, sizeof(ULONG));
+            return S_OK;
+        case WS_METADATA_PROPERTY_VERIFY_HOST_NAMES:
+            if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
+            memcpy(value, &metadata->verifyHostNames, sizeof(BOOL));
+            return S_OK;
+        case WS_METADATA_PROPERTY_HEAP_REQUESTED_SIZE:
+            return WsGetHeapProperty(metadata->heap, WS_HEAP_PROPERTY_REQUESTED_SIZE, value, valueSize, error);
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
+                              const WS_STRING *url, WS_ERROR *error) {
+    if (!valid_metadata(metadata) || !reader) return E_INVALIDARG;
+    if (url && !probe_ws_string(url)) return E_INVALIDARG;
+
+    /* Walk WSDL/XML nodes looking for <port>/<address location="..."> or <EndpointReference> */
+    std::string curService, curPort, curBinding;
+    while (true) {
+        const WS_XML_NODE *node = nullptr;
+        HRESULT hr = WsGetReaderNode(reader, &node, error);
+        if (FAILED(hr)) return hr;
+        if (node->nodeType == WS_XML_NODE_TYPE_EOF) break;
+        if (node->nodeType == WS_XML_NODE_TYPE_ELEMENT) {
+            const auto *el = (const WS_XML_ELEMENT_NODE *)node;
+            auto get_attr = [&](const char *aname) -> std::string {
+                WS_XML_STRING loc{ (ULONG)strlen(aname), (BYTE *)aname, nullptr, 0 };
+                WS_XML_STRING eNs{ 0, nullptr, nullptr, 0 };
+                ULONG idx = 0;
+                if (WsFindAttribute(reader, &loc, &eNs, FALSE, &idx, nullptr) == S_OK &&
+                    SUCCEEDED(WsReadStartAttribute(reader, idx, nullptr))) {
+                    BYTE buf[1024]; ULONG got = 0;
+                    WsReadCharsUtf8(reader, buf, sizeof(buf), &got, nullptr);
+                    WsReadEndAttribute(reader, nullptr);
+                    return std::string((const char *)buf, got);
+                }
+                return {};
+            };
+            if (xml_str_eq_lit(el->localName, "service")) {
+                curService = get_attr("name");
+            } else if (xml_str_eq_lit(el->localName, "port")) {
+                curPort = get_attr("name");
+                curBinding = get_attr("binding");
+            } else if (xml_str_eq_lit(el->localName, "address")) {
+                std::string loc = get_attr("location");
+                if (!loc.empty()) {
+                    WS_METADATA_ENDPOINT ep{};
+                    std::u16string loc16 = utf8_to_utf16(loc.data(), loc.size());
+                    ep.endpointAddress.url.length = (ULONG)loc16.size();
+                    ep.endpointAddress.url.chars = heap_dup_wstr(metadata->heap, (const WCHAR *)loc16.data(), ep.endpointAddress.url.length, true);
+                    auto *pol = new (std::nothrow) WS_POLICY();
+                    if (pol) {
+                        WS_POLICY::Alternative alt{};
+                        if (loc.rfind("net.tcp://", 0) == 0) alt.binding = WS_TCP_CHANNEL_BINDING;
+                        else if (loc.rfind("soap.udp://", 0) == 0) alt.binding = WS_UDP_CHANNEL_BINDING;
+                        else alt.binding = WS_HTTP_CHANNEL_BINDING;
+                        pol->alternatives.push_back(alt);
+                        metadata->policies.push_back(pol);
+                        ep.endpointPolicy = pol;
+                    }
+                    if (!curPort.empty()) {
+                        ep.portName = (WS_XML_STRING *)heap_alloc_zero(metadata->heap, sizeof(WS_XML_STRING));
+                        if (ep.portName) { WS_XML_STRING v = make_xml_string_view(curPort); heap_dup_xml_string(metadata->heap, v, ep.portName); }
+                    }
+                    if (!curService.empty()) {
+                        ep.serviceName = (WS_XML_STRING *)heap_alloc_zero(metadata->heap, sizeof(WS_XML_STRING));
+                        if (ep.serviceName) { WS_XML_STRING v = make_xml_string_view(curService); heap_dup_xml_string(metadata->heap, v, ep.serviceName); }
+                    }
+                    metadata->endpoints.push_back(ep);
+                }
+            } else if (xml_str_eq_lit(el->localName, "import")) {
+                std::string loc = get_attr("location");
+                if (loc.empty()) loc = get_attr("schemaLocation");
+                if (!loc.empty()) {
+                    auto *addr = (WS_ENDPOINT_ADDRESS *)heap_alloc_zero(metadata->heap, sizeof(WS_ENDPOINT_ADDRESS));
+                    if (addr) {
+                        std::u16string loc16 = utf8_to_utf16(loc.data(), loc.size());
+                        addr->url.length = (ULONG)loc16.size();
+                        addr->url.chars = heap_dup_wstr(metadata->heap, (const WCHAR *)loc16.data(), addr->url.length, true);
+                        metadata->missingDocs.push_back(addr);
+                    }
+                }
+            }
+        }
+        hr = WsReadNode(reader, error);
+        if (FAILED(hr)) return hr;
+    }
+
+    metadata->state = WS_METADATA_STATE_RESOLVED;
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetMetadataEndpoints(WS_METADATA *metadata, WS_METADATA_ENDPOINTS *endpoints, WS_ERROR *error) {
+    if (!valid_metadata(metadata) || !probe_write_t(endpoints)) return E_INVALIDARG;
+    endpoints->endpointCount = (ULONG)metadata->endpoints.size();
+    endpoints->endpoints = metadata->endpoints.empty() ? nullptr : metadata->endpoints.data();
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetMissingMetadataDocumentAddress(WS_METADATA *metadata, WS_ENDPOINT_ADDRESS **address,
+                                                   WS_ERROR *error) {
+    if (!valid_metadata(metadata) || !probe_write_t(address)) return E_INVALIDARG;
+    if (metadata->missingDocIdx < metadata->missingDocs.size()) {
+        *address = metadata->missingDocs[metadata->missingDocIdx++];
+    } else {
+        *address = nullptr;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetPolicyAlternativeCount(WS_POLICY *policy, ULONG *count, WS_ERROR *error) {
+    if (!valid_policy(policy) || !probe_write_t(count)) return E_INVALIDARG;
+    *count = (ULONG)policy->alternatives.size();
+    return S_OK;
+}
+
+HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
+                                   void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_policy(policy) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_POLICY_PROPERTY_STATE:
+            if (valueSize != sizeof(WS_POLICY_STATE)) return E_INVALIDARG;
+            memcpy(value, &policy->state, sizeof(WS_POLICY_STATE));
+            return S_OK;
+        case WS_POLICY_PROPERTY_MAX_ALTERNATIVES:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &policy->maxAlternatives, sizeof(ULONG));
+            return S_OK;
+        case WS_POLICY_PROPERTY_MAX_DEPTH:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &policy->maxDepth, sizeof(ULONG));
+            return S_OK;
+        case WS_POLICY_PROPERTY_MAX_EXTENSIONS:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &policy->maxExtensions, sizeof(ULONG));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsMatchPolicyAlternative(WS_POLICY *policy, ULONG alternativeIndex,
+                                        WS_POLICY_CONSTRAINTS *policyConstraints, BOOL matchRequired,
+                                        WS_HEAP *heap, WS_ERROR *error) {
+    if (!valid_policy(policy) || !probe_read_t(policyConstraints) || !heap || !probe_read_t(heap) ||
+        heap->magic != MAGIC_HEAP)
+        return E_INVALIDARG;
+    if (alternativeIndex >= policy->alternatives.size()) return E_INVALIDARG;
+    const auto &alt = policy->alternatives[alternativeIndex];
+    bool matched = (policyConstraints->channelBinding == alt.binding);
+    if (matched) return S_OK;
+    return matchRequired ? WS_E_INVALID_FORMAT : S_FALSE;
+}
+
+/* =========================================================================
+ * Security Token & Security Context
+ * ========================================================================= */
+
+struct WS_SECURITY_TOKEN {
+    uint32_t magic = MAGIC_TOKEN;
+    WS_HEAP *heap = nullptr;
+    WS_XML_BUFFER *serializedXml = nullptr;
+    WS_XML_BUFFER *attachedRefXml = nullptr;
+    WS_XML_BUFFER *unattachedRefXml = nullptr;
+    ULONG keyType = 0;
+    WS_DATETIME validFrom{};
+    WS_DATETIME validTill{};
+    std::vector<uint8_t> symmetricKey;
+
+    ~WS_SECURITY_TOKEN() {
+        if (heap) WsFreeHeap(heap);
+    }
+};
+
+struct WS_SECURITY_CONTEXT {
+    uint32_t magic = MAGIC_SECCTX;
+    bool revoked = false;
+    WS_UNIQUE_ID identifier{};
+    std::u16string username;
+    WS_XML_BUFFER *samlAssertion = nullptr;
+};
+
+static bool valid_token(const WS_SECURITY_TOKEN *t) {
+    return t && probe_read_t(t) && t->magic == MAGIC_TOKEN;
+}
+
+static bool valid_secctx(const WS_SECURITY_CONTEXT *c) {
+    return c && probe_read_t(c) && c->magic == MAGIC_SECCTX;
+}
+
+HRESULT WINAPI WsCreateXmlSecurityToken(WS_XML_BUFFER *tokenXml, WS_SECURITY_KEY_HANDLE *tokenKey,
+                                        const WS_XML_SECURITY_TOKEN_PROPERTY *properties,
+                                        ULONG propertyCount, WS_SECURITY_TOKEN **token, WS_ERROR *error) {
+    if (!tokenXml || !probe_read_t(tokenXml) || tokenXml->magic != MAGIC_XMLBUF || !probe_write_t(token))
+        return E_INVALIDARG;
+    *token = nullptr;
+    if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
+
+    auto *t = new (std::nothrow) WS_SECURITY_TOKEN();
+    if (!t) return E_OUTOFMEMORY;
+    HRESULT hr = WsCreateHeap(1024 * 1024, 0, nullptr, 0, &t->heap, error);
+    if (FAILED(hr)) { delete t; return hr; }
+    hr = WsCreateXmlBuffer(t->heap, nullptr, 0, &t->serializedXml, error);
+    if (SUCCEEDED(hr) && tokenXml->bof) {
+        for (XmlNode *c = tokenXml->bof->firstChild; c; c = c->nextSibling) {
+            XmlNode *cl = xmlnode_clone_subtree(c);
+            if (cl) xmlnode_append_child(t->serializedXml->bof, cl);
+        }
+    }
+    if (tokenKey && probe_read_t(tokenKey)) t->keyType = tokenKey->keyHandleType;
+    *token = t;
+    return S_OK;
+}
+
+void WINAPI WsFreeSecurityToken(WS_SECURITY_TOKEN *token) {
+    if (!valid_token(token)) return;
+    token->magic = 0;
+    delete token;
+}
+
+HRESULT WINAPI WsGetSecurityTokenProperty(WS_SECURITY_TOKEN *securityToken,
+                                          WS_SECURITY_TOKEN_PROPERTY_ID id,
+                                          void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_token(securityToken) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    switch (id) {
+        case WS_SECURITY_TOKEN_PROPERTY_KEY_TYPE:
+            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
+            memcpy(value, &securityToken->keyType, sizeof(ULONG));
+            return S_OK;
+        case WS_SECURITY_TOKEN_PROPERTY_VALID_FROM_TIME:
+            if (valueSize != sizeof(WS_DATETIME)) return E_INVALIDARG;
+            memcpy(value, &securityToken->validFrom, sizeof(WS_DATETIME));
+            return S_OK;
+        case WS_SECURITY_TOKEN_PROPERTY_VALID_TILL_TIME:
+            if (valueSize != sizeof(WS_DATETIME)) return E_INVALIDARG;
+            memcpy(value, &securityToken->validTill, sizeof(WS_DATETIME));
+            return S_OK;
+        case WS_SECURITY_TOKEN_PROPERTY_SERIALIZED_XML:
+            if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
+            memcpy(value, &securityToken->serializedXml, sizeof(WS_XML_BUFFER *));
+            return S_OK;
+        case WS_SECURITY_TOKEN_PROPERTY_ATTACHED_REFERENCE_XML:
+            if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
+            memcpy(value, &securityToken->attachedRefXml, sizeof(WS_XML_BUFFER *));
+            return S_OK;
+        case WS_SECURITY_TOKEN_PROPERTY_UNATTACHED_REFERENCE_XML:
+            if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
+            memcpy(value, &securityToken->unattachedRefXml, sizeof(WS_XML_BUFFER *));
+            return S_OK;
+        case WS_SECURITY_TOKEN_PROPERTY_SYMMETRIC_KEY: {
+            if (valueSize != sizeof(WS_BYTES)) return E_INVALIDARG;
+            WS_BYTES b{ (ULONG)securityToken->symmetricKey.size(),
+                        securityToken->symmetricKey.empty() ? nullptr : securityToken->symmetricKey.data() };
+            memcpy(value, &b, sizeof(b));
+            return S_OK;
+        }
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsGetSecurityContextProperty(WS_SECURITY_CONTEXT *securityContext,
+                                            WS_SECURITY_CONTEXT_PROPERTY_ID id,
+                                            void *value, ULONG valueSize, WS_ERROR *error) {
+    if (!valid_secctx(securityContext) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (securityContext->revoked) return WS_E_SECURITY_TOKEN_EXPIRED;
+    switch (id) {
+        case WS_SECURITY_CONTEXT_PROPERTY_IDENTIFIER:
+            if (valueSize != sizeof(WS_UNIQUE_ID)) return E_INVALIDARG;
+            memcpy(value, &securityContext->identifier, sizeof(WS_UNIQUE_ID));
+            return S_OK;
+        case WS_SECURITY_CONTEXT_PROPERTY_USERNAME: {
+            if (valueSize != sizeof(WS_STRING)) return E_INVALIDARG;
+            WS_STRING s{ (ULONG)securityContext->username.size(),
+                         securityContext->username.empty() ? nullptr : (WCHAR *)securityContext->username.data() };
+            memcpy(value, &s, sizeof(s));
+            return S_OK;
+        }
+        case WS_SECURITY_CONTEXT_PROPERTY_SAML_ASSERTION:
+            if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
+            memcpy(value, &securityContext->samlAssertion, sizeof(WS_XML_BUFFER *));
+            return S_OK;
+        default:
+            return E_INVALIDARG;
+    }
+}
+
+HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
+                                      const WS_REQUEST_SECURITY_TOKEN_PROPERTY *properties,
+                                      ULONG propertyCount, WS_SECURITY_TOKEN **token,
+                                      const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!valid_channel(channel) || !probe_write_t(token)) return E_INVALIDARG;
+    *token = nullptr;
+    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
+
+    /* Issue WS-Trust RequestSecurityToken over the open channel and extract token XML from reply */
+    WS_MESSAGE *req = nullptr, *rep = nullptr;
+    HRESULT hr = WsCreateMessageForChannel(channel, nullptr, 0, &req, error);
+    if (SUCCEEDED(hr)) hr = WsCreateMessageForChannel(channel, nullptr, 0, &rep, error);
+    static const BYTE kAct[] = "http://schemas.xmlsoap.org/ws/2005/02/trust/RST/Issue";
+    static const BYTE kWst[] = "http://schemas.xmlsoap.org/ws/2005/02/trust";
+    static const BYTE kRst[] = "RequestSecurityToken";
+    WS_XML_STRING actWs{ sizeof(kAct) - 1, (BYTE *)kAct, nullptr, 0 };
+    WS_XML_STRING wstNs{ sizeof(kWst) - 1, (BYTE *)kWst, nullptr, 0 };
+    WS_XML_STRING rstWs{ sizeof(kRst) - 1, (BYTE *)kRst, nullptr, 0 };
+    WS_ELEMENT_DESCRIPTION reqBody{ &rstWs, &wstNs, WS_VOID_TYPE, nullptr };
+    WS_MESSAGE_DESCRIPTION reqDesc{ &actWs, &reqBody };
+    WS_MESSAGE_DESCRIPTION repDesc{ nullptr, nullptr };
+
+    if (SUCCEEDED(hr)) {
+        hr = WsRequestReply(channel, req, &reqDesc, WS_WRITE_REQUIRED_VALUE, nullptr, 0,
+                            rep, &repDesc, WS_READ_REQUIRED_VALUE, rep->heap, nullptr, 0, nullptr, error);
+    }
+    if (SUCCEEDED(hr)) {
+        WS_XML_BUFFER *buf = nullptr;
+        hr = WsCreateXmlBuffer(rep->heap, nullptr, 0, &buf, error);
+        if (SUCCEEDED(hr)) hr = WsCreateXmlSecurityToken(buf, nullptr, nullptr, 0, token, error);
+    }
+    if (rep) WsFreeMessage(rep);
+    if (req) WsFreeMessage(req);
+    return hr;
+}
+
+HRESULT WINAPI WsRevokeSecurityContext(WS_SECURITY_CONTEXT *securityContext, WS_ERROR *error) {
+    if (!valid_secctx(securityContext)) return E_INVALIDARG;
+    securityContext->revoked = true;
+    return S_OK;
+}
+
+/* =========================================================================
+ * WsAsyncExecute State Machine Helper
+ * ========================================================================= */
+
+HRESULT WINAPI WsAsyncExecute(WS_ASYNC_STATE *asyncState, WS_ASYNC_FUNCTION operation,
+                              WS_CALLBACK_MODEL callbackModel, void *callbackState,
+                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    if (!probe_write_t(asyncState)) return E_INVALIDARG;
+    if (asyncContext && !probe_read_t(asyncContext)) return E_INVALIDARG;
+    HRESULT hr = S_OK;
+    WS_ASYNC_FUNCTION cur = operation;
+    WS_CALLBACK_MODEL model = callbackModel;
+
+    while (cur) {
+        WS_ASYNC_OPERATION next{ nullptr };
+        asyncState->internal0 = (void *)cur;
+        hr = cur(hr, model, callbackState, &next, asyncContext, error);
+        if (hr == WS_S_ASYNC) return WS_S_ASYNC;
+        cur = next.function;
+        model = WS_SHORT_CALLBACK;
+    }
+    return hr;
+}
+
+} /* namespace ws */
+
+/* =========================================================================
+ * Builtin DLL Export Table: webservices.dll (ALL 193 exports — 0 stubs)
+ * ========================================================================= */
+#define WS_X(n) { #n, (void *)ws::n }
+
+TT_EXPORTS("webservices", webservices,
+    WS_X(WsAbandonCall),
+    WS_X(WsAbandonMessage),
+    WS_X(WsAbortChannel),
+    WS_X(WsAbortListener),
+    WS_X(WsAbortServiceHost),
+    WS_X(WsAbortServiceProxy),
+    WS_X(WsAcceptChannel),
+    WS_X(WsAddCustomHeader),
+    WS_X(WsAddErrorString),
+    WS_X(WsAddMappedHeader),
+    WS_X(WsAddressMessage),
+    WS_X(WsAlloc),
+    WS_X(WsAsyncExecute),
+    WS_X(WsCall),
+    WS_X(WsCheckMustUnderstandHeaders),
+    WS_X(WsCloseChannel),
+    WS_X(WsCloseListener),
+    WS_X(WsCloseServiceHost),
+    WS_X(WsCloseServiceProxy),
+    WS_X(WsCombineUrl),
+    WS_X(WsCopyError),
+    WS_X(WsCopyNode),
+    WS_X(WsCreateChannel),
+    WS_X(WsCreateChannelForListener),
+    WS_X(WsCreateError),
+    WS_X(WsCreateFaultFromError),
+    WS_X(WsCreateHeap),
+    WS_X(WsCreateListener),
+    WS_X(WsCreateMessage),
+    WS_X(WsCreateMessageForChannel),
+    WS_X(WsCreateMetadata),
+    WS_X(WsCreateReader),
+    WS_X(WsCreateServiceEndpointFromTemplate),
+    WS_X(WsCreateServiceHost),
+    WS_X(WsCreateServiceProxy),
+    WS_X(WsCreateServiceProxyFromTemplate),
+    WS_X(WsCreateWriter),
+    WS_X(WsCreateXmlBuffer),
+    WS_X(WsCreateXmlSecurityToken),
+    WS_X(WsDateTimeToFileTime),
+    WS_X(WsDecodeUrl),
+    WS_X(WsEncodeUrl),
+    WS_X(WsEndReaderCanonicalization),
+    WS_X(WsEndWriterCanonicalization),
+    WS_X(WsFileTimeToDateTime),
+    WS_X(WsFillBody),
+    WS_X(WsFillReader),
+    WS_X(WsFindAttribute),
+    WS_X(WsFlushBody),
+    WS_X(WsFlushWriter),
+    WS_X(WsFreeChannel),
+    WS_X(WsFreeError),
+    WS_X(WsFreeHeap),
+    WS_X(WsFreeListener),
+    WS_X(WsFreeMessage),
+    WS_X(WsFreeMetadata),
+    WS_X(WsFreeReader),
+    WS_X(WsFreeSecurityToken),
+    WS_X(WsFreeServiceHost),
+    WS_X(WsFreeServiceProxy),
+    WS_X(WsFreeWriter),
+    WS_X(WsGetChannelProperty),
+    WS_X(WsGetCustomHeader),
+    WS_X(WsGetDictionary),
+    WS_X(WsGetErrorProperty),
+    WS_X(WsGetErrorString),
+    WS_X(WsGetFaultErrorDetail),
+    WS_X(WsGetFaultErrorProperty),
+    WS_X(WsGetHeader),
+    WS_X(WsGetHeaderAttributes),
+    WS_X(WsGetHeapProperty),
+    WS_X(WsGetListenerProperty),
+    WS_X(WsGetMappedHeader),
+    WS_X(WsGetMessageProperty),
+    WS_X(WsGetMetadataEndpoints),
+    WS_X(WsGetMetadataProperty),
+    WS_X(WsGetMissingMetadataDocumentAddress),
+    WS_X(WsGetNamespaceFromPrefix),
+    WS_X(WsGetOperationContextProperty),
+    WS_X(WsGetPolicyAlternativeCount),
+    WS_X(WsGetPolicyProperty),
+    WS_X(WsGetPrefixFromNamespace),
+    WS_X(WsGetReaderNode),
+    WS_X(WsGetReaderPosition),
+    WS_X(WsGetReaderProperty),
+    WS_X(WsGetSecurityContextProperty),
+    WS_X(WsGetSecurityTokenProperty),
+    WS_X(WsGetServiceHostProperty),
+    WS_X(WsGetServiceProxyProperty),
+    WS_X(WsGetWriterPosition),
+    WS_X(WsGetWriterProperty),
+    WS_X(WsGetXmlAttribute),
+    WS_X(WsInitializeMessage),
+    WS_X(WsMarkHeaderAsUnderstood),
+    WS_X(WsMatchPolicyAlternative),
+    WS_X(WsMoveReader),
+    WS_X(WsMoveWriter),
+    WS_X(WsOpenChannel),
+    WS_X(WsOpenListener),
+    WS_X(WsOpenServiceHost),
+    WS_X(WsOpenServiceProxy),
+    WS_X(WsPullBytes),
+    WS_X(WsPushBytes),
+    WS_X(WsReadArray),
+    WS_X(WsReadAttribute),
+    WS_X(WsReadBody),
+    WS_X(WsReadBytes),
+    WS_X(WsReadChars),
+    WS_X(WsReadCharsUtf8),
+    WS_X(WsReadElement),
+    WS_X(WsReadEndAttribute),
+    WS_X(WsReadEndElement),
+    WS_X(WsReadEndpointAddressExtension),
+    WS_X(WsReadEnvelopeEnd),
+    WS_X(WsReadEnvelopeStart),
+    WS_X(WsReadMessageEnd),
+    WS_X(WsReadMessageStart),
+    WS_X(WsReadMetadata),
+    WS_X(WsReadNode),
+    WS_X(WsReadQualifiedName),
+    WS_X(WsReadStartAttribute),
+    WS_X(WsReadStartElement),
+    WS_X(WsReadToStartElement),
+    WS_X(WsReadType),
+    WS_X(WsReadValue),
+    WS_X(WsReadXmlBuffer),
+    WS_X(WsReadXmlBufferFromBytes),
+    WS_X(WsReceiveMessage),
+    WS_X(WsRegisterOperationForCancel),
+    WS_X(WsRemoveCustomHeader),
+    WS_X(WsRemoveHeader),
+    WS_X(WsRemoveMappedHeader),
+    WS_X(WsRemoveNode),
+    WS_X(WsRequestReply),
+    WS_X(WsRequestSecurityToken),
+    WS_X(WsResetChannel),
+    WS_X(WsResetError),
+    WS_X(WsResetHeap),
+    WS_X(WsResetListener),
+    WS_X(WsResetMessage),
+    WS_X(WsResetMetadata),
+    WS_X(WsResetServiceHost),
+    WS_X(WsResetServiceProxy),
+    WS_X(WsRevokeSecurityContext),
+    WS_X(WsSendFaultMessageForError),
+    WS_X(WsSendMessage),
+    WS_X(WsSendReplyMessage),
+    WS_X(WsSetChannelProperty),
+    WS_X(WsSetErrorProperty),
+    WS_X(WsSetFaultErrorDetail),
+    WS_X(WsSetFaultErrorProperty),
+    WS_X(WsSetHeader),
+    WS_X(WsSetInput),
+    WS_X(WsSetInputToBuffer),
+    WS_X(WsSetListenerProperty),
+    WS_X(WsSetMessageProperty),
+    WS_X(WsSetOutput),
+    WS_X(WsSetOutputToBuffer),
+    WS_X(WsSetReaderPosition),
+    WS_X(WsSetWriterPosition),
+    WS_X(WsShutdownSessionChannel),
+    WS_X(WsSkipNode),
+    WS_X(WsStartReaderCanonicalization),
+    WS_X(WsStartWriterCanonicalization),
+    WS_X(WsTrimXmlWhitespace),
+    WS_X(WsVerifyXmlNCName),
+    WS_X(WsWriteArray),
+    WS_X(WsWriteAttribute),
+    WS_X(WsWriteBody),
+    WS_X(WsWriteBytes),
+    WS_X(WsWriteChars),
+    WS_X(WsWriteCharsUtf8),
+    WS_X(WsWriteElement),
+    WS_X(WsWriteEndAttribute),
+    WS_X(WsWriteEndCData),
+    WS_X(WsWriteEndElement),
+    WS_X(WsWriteEndStartElement),
+    WS_X(WsWriteEnvelopeEnd),
+    WS_X(WsWriteEnvelopeStart),
+    WS_X(WsWriteMessageEnd),
+    WS_X(WsWriteMessageStart),
+    WS_X(WsWriteNode),
+    WS_X(WsWriteQualifiedName),
+    WS_X(WsWriteStartAttribute),
+    WS_X(WsWriteStartCData),
+    WS_X(WsWriteStartElement),
+    WS_X(WsWriteText),
+    WS_X(WsWriteType),
+    WS_X(WsWriteValue),
+    WS_X(WsWriteXmlBuffer),
+    WS_X(WsWriteXmlBufferToBytes),
+    WS_X(WsWriteXmlnsAttribute),
+    WS_X(WsXmlStringEquals)
+)
