@@ -279,8 +279,9 @@ public:
     }
     HRESULT WINAPI CommonPrefixWith(IMoniker_fs *other, IMoniker_fs **pp) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        if (IsEqual(other) == S_OK && pp) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        if (IsEqual(other) == S_OK) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
         return (HRESULT)0x800401EE /* MK_E_NOPREFIX */;
     }
     HRESULT WINAPI RelativePathTo(IMoniker_fs *, IMoniker_fs **pp) override
@@ -328,24 +329,56 @@ std::string get_xdg_trash_dir()
     return {};
 }
 
-std::string url_decode(const std::string &s)
+bool url_decode_safe(const std::string &s, std::string &out)
 {
-    std::string out;
+    out.clear();
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\0') return false;
         if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
             auto hex = [](char c) -> int {
                 if (c >= '0' && c <= '9') return c - '0';
                 if (c >= 'a' && c <= 'f') return c - 'a' + 10;
                 return c - 'A' + 10;
             };
-            out.push_back((char)((hex(s[i + 1]) << 4) | hex(s[i + 2])));
+            unsigned char ch = (unsigned char)((hex(s[i + 1]) << 4) | hex(s[i + 2]));
+            if (ch == 0) return false;   /* reject embedded NUL (%00) */
+            out.push_back((char)ch);
             i += 2;
         } else {
             out.push_back(s[i]);
         }
     }
-    return out;
+    return true;
+}
+
+/* Lexically normalize an absolute Unix path, rejecting non-absolute paths, NULs, and ".." segments. */
+bool canonicalize_abs_unix_lexical(const std::string &in, std::string &out)
+{
+    out.clear();
+    if (in.empty() || in[0] != '/' || in.find('\0') != std::string::npos) return false;
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < in.size()) {
+        while (i < in.size() && in[i] == '/') i++;
+        if (i >= in.size()) break;
+        size_t j = in.find('/', i);
+        std::string seg = (j == std::string::npos) ? in.substr(i) : in.substr(i, j - i);
+        if (seg == "..") return false;
+        if (seg != ".") parts.push_back(std::move(seg));
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    if (parts.empty()) { out = "/"; return true; }
+    for (const auto &p : parts) { out.push_back('/'); out += p; }
+    return true;
+}
+
+bool is_safe_trash_item_name(const std::string &item)
+{
+    if (item.empty() || item == "." || item == "..") return false;
+    if (item.find('/') != std::string::npos || item.find('\0') != std::string::npos) return false;
+    return true;
 }
 
 bool path_has_prefix(const std::string &path, const std::string &prefix)
@@ -392,26 +425,28 @@ void recursive_unlink(const std::string &p, int depth = 0)
     rmdir(p.c_str());
 }
 
-/* Compute safe Unix prefix filter for Recycle Bin ops: ALWAYS confined to Titania C:\ prefix! */
-std::string recycle_scope_unix_prefix(const WCHAR *root_w)
+/* Compute safe Unix prefix filter for Recycle Bin ops: ALWAYS confined to Titania C:\ prefix!
+ * Caller must already have probed root_w into root_str (empty means whole C:\ prefix). */
+std::string recycle_scope_unix_prefix(const wstr &root_str)
 {
     char *c_root = tt_win_to_unix("C:\\");
     if (!c_root) return {};
     char *c_real = realpath(c_root, nullptr);
-    std::string prefix_root = c_real ? c_real : c_root;
+    std::string raw_prefix = c_real ? c_real : c_root;
     free(c_real);
     free(c_root);
-    if (prefix_root.empty() || prefix_root == "/") return {};
-    if (!root_w || !*root_w) return prefix_root;
-    wstr rw;
-    if (!safe_read_w(root_w, rw) || rw.empty()) return prefix_root;
-    tt::U8 u(rw.c_str());
+    std::string prefix_root;
+    if (!canonicalize_abs_unix_lexical(raw_prefix, prefix_root) || prefix_root == "/") return {};
+    if (root_str.empty()) return prefix_root;
+    tt::U8 u(root_str.c_str());
     char *u_root = tt_win_to_unix(u.c_str());
     if (!u_root) return {};
     char *u_real = realpath(u_root, nullptr);
-    std::string req = u_real ? u_real : u_root;
+    std::string raw_req = u_real ? u_real : u_root;
     free(u_real);
     free(u_root);
+    std::string req;
+    if (!canonicalize_abs_unix_lexical(raw_req, req)) return {};
     /* Safety invariant: never scope to host / or anything outside Titania's prefix C:\! */
     if (!path_has_prefix(req, prefix_root)) return {};
     return req;
@@ -427,13 +462,24 @@ bool read_trashinfo_orig_path(const std::string &info_path, std::string &orig_pa
         if (strncmp(line, "Path=", 5) == 0) {
             size_t n = strlen(line);
             while (n > 5 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-            orig_path = url_decode(std::string(line + 5));
-            found = !orig_path.empty();
+            std::string decoded;
+            if (url_decode_safe(std::string(line + 5), decoded) &&
+                canonicalize_abs_unix_lexical(decoded, orig_path))
+                found = true;
             break;
         }
     }
     fclose(f);
     return found;
+}
+
+void clear_propvar_fs(PROPVARIANT *pv)
+{
+    if (!pv) return;
+    if (auto fn = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *))
+        fn(pv);
+    else
+        memset(pv, 0, sizeof(*pv));
 }
 
 }   /* namespace */
@@ -541,7 +587,11 @@ static WINAPI BOOL tt_RegenerateUserEnvironment(void **ppEnv, BOOL bSetCurrentEn
                 while (!(src[n] == 0 && src[n + 1] == 0) && n < 262144) n++;
                 size_t bytes = (n + 2) * sizeof(WCHAR);
                 WCHAR *copy = (WCHAR *)tt_heap_alloc(bytes, false);
-                if (copy) memcpy(copy, src, bytes);
+                if (copy) {
+                    memcpy(copy, src, n * sizeof(WCHAR));
+                    copy[n] = 0;
+                    copy[n + 1] = 0;
+                }
                 free_env(src);
                 *ppEnv = copy;
                 return copy != nullptr ? TRUE : FALSE;
@@ -629,23 +679,24 @@ static WINAPI DWORD tt_SheChangeDirA(char *pszPath)
 static WINAPI DWORD tt_SheGetDirW(DWORD iDrive, WCHAR *pszBuf)
 {
     if (!pszBuf || !tt_mem_writable(pszBuf, 260 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
-    auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
-    auto scd = TT_BUILTIN_FN("kernel32", SetCurrentDirectoryW, BOOL, const WCHAR *);
-    if (!gcd || !scd) return ERROR_CALL_NOT_IMPLEMENTED;
-    WCHAR orig[1024] = { 0 };
-    if (iDrive >= 1 && iDrive <= 26) {
-        gcd(1024, orig);
-        WCHAR drv[3] = { (WCHAR)(u'A' + (iDrive - 1)), u':', 0 };
-        if (!scd(drv)) {
-            DWORD err = tt_get_last_error();
-            return err ? err : ERROR_INVALID_DRIVE;
-        }
-    } else if (iDrive > 26) {
-        return ERROR_INVALID_DRIVE;
+    if (iDrive == 0) {
+        auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
+        if (!gcd) return ERROR_CALL_NOT_IMPLEMENTED;
+        DWORD ret = gcd(260, pszBuf);
+        if (ret == 0) return tt_get_last_error() ? tt_get_last_error() : ERROR_PATH_NOT_FOUND;
+        if (ret >= 260) return ERROR_INSUFFICIENT_BUFFER;
+        return 0;
     }
-    DWORD ret = gcd(260, pszBuf);
-    if (iDrive >= 1 && iDrive <= 26 && orig[0]) scd(orig);
-    return ret ? 0 : (tt_get_last_error() ? tt_get_last_error() : ERROR_PATH_NOT_FOUND);
+    if (iDrive > 26) return ERROR_INVALID_DRIVE;
+    if (tt_DriveType((int)(iDrive - 1)) == 1 /* DRIVE_NO_ROOT_DIR */) return ERROR_INVALID_DRIVE;
+    /* Query per-drive current directory without mutating process-wide CWD (thread-safe). */
+    WCHAR spec[4] = { (WCHAR)(u'A' + (iDrive - 1)), u':', u'.', 0 };
+    auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    if (!gfp) return ERROR_CALL_NOT_IMPLEMENTED;
+    DWORD ret = gfp(spec, 260, pszBuf, nullptr);
+    if (ret == 0) return tt_get_last_error() ? tt_get_last_error() : ERROR_PATH_NOT_FOUND;
+    if (ret >= 260) return ERROR_INSUFFICIENT_BUFFER;
+    return 0;
 }
 
 static WINAPI DWORD tt_SheGetDirA(DWORD iDrive, char *pszBuf)
@@ -844,8 +895,9 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
     auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
     if (gcd) {
         WCHAR cwd[260] = { 0 };
-        if (gcd(260, cwd) > 0) {
-            wstr d(cwd);
+        DWORD n = gcd(260, cwd);
+        if (n > 0 && n < 260) {
+            wstr d(cwd, n);
             if (!d.empty() && d.back() != u'\\') d.push_back(u'\\');
             if (try_candidate(d + p)) return TRUE;
         }
@@ -857,8 +909,9 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
         DWORD need = ge((const WCHAR *)u"PATH", nullptr, 0);
         if (need > 0 && need < 32768) {
             std::vector<WCHAR> penv(need, 0);
-            if (ge((const WCHAR *)u"PATH", penv.data(), need) > 0) {
-                wstr all(penv.data());
+            DWORD got = ge((const WCHAR *)u"PATH", penv.data(), need);
+            if (got > 0 && got < need) {
+                wstr all(penv.data(), got);
                 size_t pos = 0;
                 while (pos < all.size()) {
                     size_t semi = all.find(u';', pos);
@@ -885,6 +938,15 @@ static WINAPI HRESULT tt_SHPathPrepareForWriteW(HWND hwnd, tt::IUnknown *punkEna
     wstr p;
     if (!safe_read_w(pszPath, p) || p.empty()) return E_INVALIDARG;
 
+    /* Strip filename component FIRST when SHPPFW_IGNOREFILENAME is set */
+    if (dwFlags & 0x00000004 /* SHPPFW_IGNOREFILENAME */) {
+        size_t pos = p.find_last_of(W(u"\\/"));
+        if (pos == wstr::npos) return E_INVALIDARG;
+        p = p.substr(0, pos);
+        if (p.size() == 2 && p[1] == u':') p.push_back(u'\\');
+        if (p.empty()) return E_INVALIDARG;
+    }
+
     auto gfa = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
     if (!gfa) return E_FAIL;
     DWORD attr = gfa(p.c_str());
@@ -898,15 +960,6 @@ static WINAPI HRESULT tt_SHPathPrepareForWriteW(HWND hwnd, tt::IUnknown *punkEna
         int rc = scd(hwnd, p.c_str(), nullptr);
         if (rc == 0 || rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS) return S_OK;
         return (HRESULT)(0x80070000u | (rc & 0xFFFFu));
-    }
-    /* Check parent if SHPPFW_IGNOREFILENAME */
-    if (dwFlags & 0x00000004 /* SHPPFW_IGNOREFILENAME */) {
-        size_t pos = p.find_last_of(W(u"\\/"));
-        if (pos != wstr::npos) {
-            wstr parent = p.substr(0, pos);
-            if (parent.size() == 2 && parent[1] == u':') parent.push_back(u'\\');
-            return tt_SHPathPrepareForWriteW(hwnd, punkEnableModless, parent.c_str(), dwFlags & ~0x00000004u);
-        }
     }
     return (HRESULT)0x80070003 /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */;
 }
@@ -927,11 +980,13 @@ static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBI
     if (!pSHQueryRBInfo || !tt_mem_writable(pSHQueryRBInfo, sizeof(DWORD))) return E_INVALIDARG;
     if (pSHQueryRBInfo->cbSize < sizeof(SHQUERYRBINFO_s32) || !tt_mem_writable(pSHQueryRBInfo, sizeof(SHQUERYRBINFO_s32)))
         return E_INVALIDARG;
+    wstr root_str;
+    if (pszRootPath && !safe_read_w(pszRootPath, root_str)) return E_INVALIDARG;
     pSHQueryRBInfo->i64Size = 0;
     pSHQueryRBInfo->i64NumItems = 0;
 
     std::string trash = get_xdg_trash_dir();
-    std::string scope = recycle_scope_unix_prefix(pszRootPath);
+    std::string scope = recycle_scope_unix_prefix(root_str);
     if (trash.empty() || scope.empty()) return S_OK;
 
     std::string info_dir = trash + "/info";
@@ -943,10 +998,11 @@ static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBI
     while (struct dirent *e = readdir(d)) {
         std::string nm(e->d_name);
         if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
+        std::string item_name = nm.substr(0, nm.size() - 10);
+        if (!is_safe_trash_item_name(item_name)) continue;
         std::string orig;
         if (!read_trashinfo_orig_path(info_dir + "/" + nm, orig)) continue;
         if (!path_has_prefix(orig, scope)) continue;
-        std::string item_name = nm.substr(0, nm.size() - 10);
         total_size += recursive_path_size(files_dir + "/" + item_name);
         total_items++;
     }
@@ -968,8 +1024,10 @@ static WINAPI HRESULT tt_SHQueryRecycleBinA(const char *pszRootPath, SHQUERYRBIN
 static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath, DWORD dwFlags)
 {
     (void)hwnd; (void)dwFlags;
+    wstr root_str;
+    if (pszRootPath && !safe_read_w(pszRootPath, root_str)) return E_INVALIDARG;
     std::string trash = get_xdg_trash_dir();
-    std::string scope = recycle_scope_unix_prefix(pszRootPath);
+    std::string scope = recycle_scope_unix_prefix(root_str);
     if (trash.empty() || scope.empty()) return S_OK;
 
     std::string info_dir = trash + "/info";
@@ -981,10 +1039,12 @@ static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath,
     while (struct dirent *e = readdir(d)) {
         std::string nm(e->d_name);
         if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
+        std::string item_name = nm.substr(0, nm.size() - 10);
+        if (!is_safe_trash_item_name(item_name)) continue;
         std::string orig;
         if (!read_trashinfo_orig_path(info_dir + "/" + nm, orig)) continue;
         if (!path_has_prefix(orig, scope)) continue;
-        doomed.push_back(nm.substr(0, nm.size() - 10));
+        doomed.push_back(std::move(item_name));
     }
     closedir(d);
 
@@ -1030,14 +1090,18 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
     }
     auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
     WCHAR full_buf[260] = { 0 };
-    if (gfp && gfp(cand.c_str(), 260, full_buf, nullptr) > 0) cand = full_buf;
+    if (gfp) {
+        DWORD n = gfp(cand.c_str(), 260, full_buf, nullptr);
+        if (n > 0 && n < 260) cand.assign(full_buf, n);
+    }
 
     if (!file_exists_w(cand)) {
         /* Try SearchPathW */
         auto sp = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
         WCHAR found[260] = { 0 };
-        if (sp && sp(nullptr, file.c_str(), (const WCHAR *)u".exe", 260, found, nullptr) > 0) {
-            cand = found;
+        DWORD n = sp ? sp(nullptr, file.c_str(), (const WCHAR *)u".exe", 260, found, nullptr) : 0;
+        if (n > 0 && n < 260) {
+            cand.assign(found, n);
         } else {
             return (HINSTANCE)(uintptr_t)2 /* SE_ERR_FNF */;
         }
@@ -1082,11 +1146,16 @@ static WINAPI HINSTANCE tt_FindExecutableA(const char *lpFile, const char *lpDir
 
 static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemplate, WCHAR **ppszApplication, WCHAR **ppszCommandLine, WCHAR **ppszParameters)
 {
-    if (ppszApplication && tt_mem_writable(ppszApplication, sizeof(*ppszApplication))) *ppszApplication = nullptr;
-    if (ppszCommandLine && tt_mem_writable(ppszCommandLine, sizeof(*ppszCommandLine))) *ppszCommandLine = nullptr;
-    if (ppszParameters  && tt_mem_writable(ppszParameters,  sizeof(*ppszParameters)))  *ppszParameters  = nullptr;
-    if (!pszCmdTemplate || !ppszApplication || !tt_mem_writable(ppszApplication, sizeof(*ppszApplication)))
-        return E_INVALIDARG;
+    if (!ppszApplication || !tt_mem_writable(ppszApplication, sizeof(*ppszApplication)))
+        return E_POINTER;
+    if (ppszCommandLine && !tt_mem_writable(ppszCommandLine, sizeof(*ppszCommandLine)))
+        return E_POINTER;
+    if (ppszParameters && !tt_mem_writable(ppszParameters, sizeof(*ppszParameters)))
+        return E_POINTER;
+    *ppszApplication = nullptr;
+    if (ppszCommandLine) *ppszCommandLine = nullptr;
+    if (ppszParameters) *ppszParameters = nullptr;
+    if (!pszCmdTemplate) return E_INVALIDARG;
 
     wstr raw;
     if (!safe_read_w(pszCmdTemplate, raw)) return E_INVALIDARG;
@@ -1097,7 +1166,8 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
         DWORD need = exp(raw.c_str(), nullptr, 0);
         if (need > 0 && need < 32768) {
             std::vector<WCHAR> tmp(need, 0);
-            if (exp(raw.c_str(), tmp.data(), need) > 0) expanded = tmp.data();
+            DWORD got = exp(raw.c_str(), tmp.data(), need);
+            if (got > 0 && got <= need) expanded = tmp.data();
         }
     }
     /* Skip leading spaces */
@@ -1130,19 +1200,28 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
     if (!file_exists_w(app)) {
         auto sp = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
         WCHAR resolved[1024] = { 0 };
-        if (sp && sp(nullptr, app.c_str(), (const WCHAR *)u".exe", 1024, resolved, nullptr) > 0)
-            app = resolved;
+        DWORD got = sp ? sp(nullptr, app.c_str(), (const WCHAR *)u".exe", 1024, resolved, nullptr) : 0;
+        if (got > 0 && got < 1024) app.assign(resolved, got);
     }
 
     wstr cmdline = wstr(W(u"\"")) + app + W(u"\"");
     if (!params.empty()) { cmdline.push_back(u' '); cmdline += params; }
 
-    *ppszApplication = co_dup_w(app);
-    if (!*ppszApplication) return E_OUTOFMEMORY;
-    if (ppszCommandLine && tt_mem_writable(ppszCommandLine, sizeof(*ppszCommandLine)))
-        *ppszCommandLine = co_dup_w(cmdline);
-    if (ppszParameters && tt_mem_writable(ppszParameters, sizeof(*ppszParameters)))
-        *ppszParameters = co_dup_w(params);
+    auto co_free = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *);
+    WCHAR *out_app = co_dup_w(app);
+    WCHAR *out_cmd = ppszCommandLine ? co_dup_w(cmdline) : nullptr;
+    WCHAR *out_par = ppszParameters  ? co_dup_w(params)  : nullptr;
+    if (!out_app || (ppszCommandLine && !out_cmd) || (ppszParameters && !out_par)) {
+        if (co_free) {
+            if (out_app) co_free(out_app);
+            if (out_cmd) co_free(out_cmd);
+            if (out_par) co_free(out_par);
+        }
+        return E_OUTOFMEMORY;
+    }
+    *ppszApplication = out_app;
+    if (ppszCommandLine) *ppszCommandLine = out_cmd;
+    if (ppszParameters)  *ppszParameters  = out_par;
     return S_OK;
 }
 
@@ -1229,6 +1308,7 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
         return E_INVALIDARG;
     *ppstg = nullptr;
     if (puCodePage && !tt_mem_writable(puCodePage, sizeof(*puCodePage))) return E_INVALIDARG;
+    if (dwDisposition < 1 || dwDisposition > 4) return E_INVALIDARG;
 
     HRESULT hr = psstg->Open(*fmtid, grfMode, ppstg);
     switch (dwDisposition) {
@@ -1255,9 +1335,6 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
         break;
     case 3 /* OPEN_EXISTING */:
         break;
-    default:
-        if (hr >= 0 && *ppstg) { (*ppstg)->Release(); *ppstg = nullptr; }
-        return E_INVALIDARG;
     }
 
     if (hr >= 0 && *ppstg && puCodePage) {
@@ -1267,6 +1344,7 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
             *puCodePage = (UINT)(USHORT)pv.boolVal;
         else
             *puCodePage = 1200; /* CP_WINUNICODE */
+        clear_propvar_fs(&pv);
     }
     return hr;
 }
@@ -1306,6 +1384,7 @@ static WINAPI HRESULT tt_SHPropStgWriteMultiple(IPropertyStorage_s32 *pps, UINT 
             *puCodePage = (UINT)(USHORT)pv.boolVal;
         else
             *puCodePage = 1200;
+        clear_propvar_fs(&pv);
     }
     return pps->WriteMultiple(cpspec, rgpspec, rgvar, propidNameFirst);
 }

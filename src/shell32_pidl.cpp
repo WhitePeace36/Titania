@@ -246,22 +246,37 @@ WCHAR *co_dup_wstr(const wstr &s)
     return p;
 }
 
-/* Safely measure a PIDL in bytes (including terminating 2-byte 0); returns 0 if invalid/unreadable. */
-size_t safe_pidl_size(const void *pidl)
+/* Safely measure a PIDL in bytes (including terminating 2-byte 0) within max_bytes; returns 0 if invalid/unreadable. */
+size_t safe_pidl_size_bounded(const void *pidl, size_t max_bytes)
 {
-    if (!pidl) return 0;
+    if (!pidl || max_bytes < 2) return 0;
+    size_t cap = max_bytes < PIDL_MAX_BYTES ? max_bytes : PIDL_MAX_BYTES;
     const uint8_t *p = (const uint8_t *)pidl;
     size_t off = 0;
-    while (off + 2 <= PIDL_MAX_BYTES) {
+    while (off + 2 <= cap) {
         if (!tt_mem_readable(p + off, 2)) return 0;
         uint16_t cb = 0;
         memcpy(&cb, p + off, 2);
         if (cb == 0) return off + 2;
-        if (cb < 2 || off + cb > PIDL_MAX_BYTES - 2) return 0;
+        if (cb < 2 || off + cb > cap - 2) return 0;
         if (!tt_mem_readable(p + off, cb)) return 0;
         off += cb;
     }
     return 0;
+}
+
+size_t safe_pidl_size(const void *pidl)
+{
+    return safe_pidl_size_bounded(pidl, PIDL_MAX_BYTES);
+}
+
+void clear_propvar(PROPVARIANT *pv)
+{
+    if (!pv) return;
+    if (auto fn = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *))
+        fn(pv);
+    else
+        memset(pv, 0, sizeof(*pv));
 }
 
 bool is_desktop_pidl(const void *pidl)
@@ -951,31 +966,37 @@ public:
         if (!pclsid || !tt_mem_writable(pclsid, sizeof(*pclsid))) return E_POINTER;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
-        if (pv.vt == VT_CLSID && pv.puuid) { *pclsid = *pv.puuid; return S_OK; }
-        return E_FAIL;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
+        HRESULT ret = E_FAIL;
+        if (pv.vt == VT_CLSID && pv.puuid) { *pclsid = *pv.puuid; ret = S_OK; }
+        clear_propvar(&pv);
+        return ret;
     }
     HRESULT WINAPI GetFileTime(const PROPERTYKEY &key, FILETIME_s32 *pft) override
     {
         if (!pft || !tt_mem_writable(pft, sizeof(*pft))) return E_POINTER;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
+        HRESULT ret = E_FAIL;
         if (pv.vt == 64 /* VT_FILETIME */) {
             pft->dwLowDateTime = (DWORD)(pv.uhVal & 0xFFFFFFFFu);
             pft->dwHighDateTime = (DWORD)(pv.uhVal >> 32);
-            return S_OK;
+            ret = S_OK;
         }
-        return E_FAIL;
+        clear_propvar(&pv);
+        return ret;
     }
     HRESULT WINAPI GetInt32(const PROPERTYKEY &key, int *pi) override
     {
         if (!pi || !tt_mem_writable(pi, sizeof(*pi))) return E_POINTER;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
-        if (pv.vt == VT_I4 || pv.vt == VT_INT) { *pi = (int)pv.lVal; return S_OK; }
-        return E_FAIL;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
+        HRESULT ret = E_FAIL;
+        if (pv.vt == VT_I4 || pv.vt == VT_INT) { *pi = (int)pv.lVal; ret = S_OK; }
+        clear_propvar(&pv);
+        return ret;
     }
     HRESULT WINAPI GetString(const PROPERTYKEY &key, WCHAR **ppsz) override
     {
@@ -983,8 +1004,9 @@ public:
         *ppsz = nullptr;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
         if (pv.vt == VT_LPWSTR && pv.pwszVal) { *ppsz = pv.pwszVal; return S_OK; }
+        clear_propvar(&pv);
         return E_FAIL;
     }
     HRESULT WINAPI GetUInt32(const PROPERTYKEY &key, ULONG *pui) override
@@ -992,27 +1014,33 @@ public:
         if (!pui || !tt_mem_writable(pui, sizeof(*pui))) return E_POINTER;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
-        if (pv.vt == VT_UI4 || pv.vt == VT_UINT) { *pui = pv.ulVal; return S_OK; }
-        return E_FAIL;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
+        HRESULT ret = E_FAIL;
+        if (pv.vt == VT_UI4 || pv.vt == VT_UINT) { *pui = pv.ulVal; ret = S_OK; }
+        clear_propvar(&pv);
+        return ret;
     }
     HRESULT WINAPI GetUInt64(const PROPERTYKEY &key, ULONGLONG *pull) override
     {
         if (!pull || !tt_mem_writable(pull, sizeof(*pull))) return E_POINTER;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
-        if (pv.vt == VT_UI8) { *pull = pv.uhVal; return S_OK; }
-        return E_FAIL;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
+        HRESULT ret = E_FAIL;
+        if (pv.vt == VT_UI8) { *pull = pv.uhVal; ret = S_OK; }
+        clear_propvar(&pv);
+        return ret;
     }
     HRESULT WINAPI GetBool(const PROPERTYKEY &key, BOOL *pf) override
     {
         if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER;
         PROPVARIANT pv = {};
         HRESULT hr = GetProperty(key, &pv);
-        if (hr != S_OK) return hr;
-        if (pv.vt == VT_BOOL) { *pf = pv.boolVal != 0 ? TRUE : FALSE; return S_OK; }
-        return E_FAIL;
+        if (hr != S_OK) { clear_propvar(&pv); return hr; }
+        HRESULT ret = E_FAIL;
+        if (pv.vt == VT_BOOL) { *pf = pv.boolVal != 0 ? TRUE : FALSE; ret = S_OK; }
+        clear_propvar(&pv);
+        return ret;
     }
 };
 
@@ -1226,20 +1254,25 @@ public:
         size_t off_cur = total;
         std::vector<UINT> offsets;
         offsets.reserve(item_pidls_.size() + 1);
+        if (off_cur > UINT32_MAX) return E_OUTOFMEMORY;
         offsets.push_back((UINT)off_cur);
-        if (!tt::checked_add(off_cur, folder_pidl_.size(), &off_cur)) return E_OUTOFMEMORY;
+        if (!tt::checked_add(off_cur, folder_pidl_.size(), &off_cur) || off_cur > UINT32_MAX) return E_OUTOFMEMORY;
         for (const auto &it : item_pidls_) {
             offsets.push_back((UINT)off_cur);
-            if (!tt::checked_add(off_cur, it.size(), &off_cur)) return E_OUTOFMEMORY;
+            if (!tt::checked_add(off_cur, it.size(), &off_cur) || off_cur > UINT32_MAX) return E_OUTOFMEMORY;
         }
-        auto galloc = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
-        auto glock  = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
+        auto galloc  = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
+        auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
         auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
+        auto gfree   = TT_BUILTIN_FN("kernel32", GlobalFree, HANDLE, HANDLE);
         if (!galloc || !glock || !gunlock) return E_FAIL;
         HANDLE hg = galloc(0x0042 /* GHND */, off_cur);
         if (!hg) return E_OUTOFMEMORY;
         uint8_t *dst = (uint8_t *)glock(hg);
-        if (!dst) return E_OUTOFMEMORY;
+        if (!dst) {
+            if (gfree) gfree(hg);
+            return E_OUTOFMEMORY;
+        }
         UINT cidl = (UINT)item_pidls_.size();
         memcpy(dst, &cidl, sizeof(UINT));
         memcpy(dst + sizeof(UINT), offsets.data(), offsets.size() * sizeof(UINT));
@@ -1291,6 +1324,17 @@ HRESULT tt_shell32_get_desktop_folder(void **out)
     auto *sf = new ShellFolderImpl(wstr{}, true);
     HRESULT hr = sf->QueryInterface(IID_IShellFolder_s32, out);
     sf->Release();
+    return hr;
+}
+
+HRESULT tt_shell32_create_item_for_path(const WCHAR *path, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    wstr w = (path && *path) ? wstr(path) : wstr{};
+    auto *item = new ShellItem2Impl(w);
+    HRESULT hr = item->QueryInterface(iid, out);
+    item->Release();
     return hr;
 }
 
@@ -1491,8 +1535,12 @@ static WINAPI HRESULT tt_ILSaveToStream(IStream_s32 *pstm, const void *pidl)
     pstm->AddRef();
     ULONG written = 0;
     HRESULT hr = pstm->Write(&wlen, sizeof(wlen), &written);
-    if (hr >= 0 && wlen > 0)
+    if (hr >= 0 && written != sizeof(wlen)) hr = (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
+    if (hr >= 0 && wlen > 0) {
+        written = 0;
         hr = pstm->Write(pidl, wlen, &written);
+        if (hr >= 0 && written != wlen) hr = (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
+    }
     pstm->Release();
     return hr >= 0 ? S_OK : hr;
 }
@@ -1687,7 +1735,7 @@ static WINAPI HRESULT tt_SHGetNameFromIDList(const void *pidl, DWORD sigdnName, 
     parent->Release();
     if (hr < 0) return hr;
     auto s2s = TT_BUILTIN_FN("shlwapi", StrRetToStrW, HRESULT, STRRET_s32 *, const void *, WCHAR **);
-    if (s2s) return s2s(&sr, pidl, ppszName);
+    if (s2s) return s2s(&sr, child, ppszName);
     if (sr.uType == 0 && sr.pOleStr) { *ppszName = sr.pOleStr; return S_OK; }
     return E_FAIL;
 }
@@ -1716,15 +1764,21 @@ static WINAPI HRESULT tt_SHGetDataFromIDListW(IShellFolder_s32 *psf, const void 
     if (!psf || !pidl || !pv || cb <= 0 || !tt_mem_readable(psf, sizeof(void *)) || !tt_mem_writable(pv, (size_t)cb)) return E_INVALIDARG;
     if (!safe_pidl_size(pidl)) return E_INVALIDARG;
 
-    /* Resolve full path through psf or TTP1 */
-    wstr full = pidl_to_path_w(pidl);
-    if (full.empty()) {
-        STRRET_s32 sr = {};
-        if (psf->GetDisplayNameOf(pidl, 0x8000 /* SHGDN_FORPARSING */, &sr) == S_OK && sr.uType == 0 && sr.pOleStr) {
+    /* Resolve full parsing path through psf first (pidl is relative to psf), fallback to TTP1 */
+    wstr full;
+    STRRET_s32 sr = {};
+    if (psf->GetDisplayNameOf(pidl, 0x8000 /* SHGDN_FORPARSING */, &sr) == S_OK) {
+        WCHAR *str = nullptr;
+        auto s2s = TT_BUILTIN_FN("shlwapi", StrRetToStrW, HRESULT, STRRET_s32 *, const void *, WCHAR **);
+        if (s2s && s2s(&sr, pidl, &str) == S_OK && str) {
+            full = str;
+            sh_free_mem(str);
+        } else if (sr.uType == 0 && sr.pOleStr) {
             full = sr.pOleStr;
             sh_free_mem(sr.pOleStr);
         }
     }
+    if (full.empty()) full = pidl_to_path_w(pidl);
 
     if (nFormat == 1 /* SHGDFIL_FINDDATA */) {
         if ((size_t)cb < sizeof(WIN32_FIND_DATAW_s32)) return E_INVALIDARG;
@@ -2019,7 +2073,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     }
     UINT parent_off = 0;
     memcpy(&parent_off, base + sizeof(UINT), sizeof(UINT));
-    if (parent_off >= gbytes) {
+    if (parent_off >= gbytes || !safe_pidl_size_bounded(base + parent_off, (size_t)(gbytes - parent_off))) {
         gunlock(med.hGlobal);
         if (rel_med) rel_med(&med);
         return E_FAIL;
@@ -2029,7 +2083,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     for (UINT i = 0; i < cidl; i++) {
         UINT off = 0;
         memcpy(&off, base + sizeof(UINT) * (2 + i), sizeof(UINT));
-        if (off >= gbytes) { hr = E_FAIL; break; }
+        if (off >= gbytes || !safe_pidl_size_bounded(base + off, (size_t)(gbytes - off))) { hr = E_FAIL; break; }
         IShellItem_s32 *it = nullptr;
         hr = tt_SHCreateShellItem(parent_pidl, nullptr, base + off, &it);
         if (hr < 0 || !it) break;
@@ -2127,7 +2181,11 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
 {
     if (!ppdtobj || !tt_mem_writable(ppdtobj, sizeof(*ppdtobj))) return E_POINTER;
     *ppdtobj = nullptr;
-    if (cidl > 0 && (!apidl || !tt_mem_readable(apidl, (size_t)cidl * sizeof(void *)))) return E_INVALIDARG;
+    if (cidl > 0) {
+        size_t bytes = 0;
+        if (!apidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_mem_readable(apidl, bytes))
+            return E_INVALIDARG;
+    }
 
     std::vector<uint8_t> folder;
     if (pidlFolder) {

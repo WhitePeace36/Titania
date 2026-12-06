@@ -329,6 +329,54 @@ static void test_pidl_and_items(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *
         IEnumFORMATETC_Release(ef);
     }
 
+    /* C3: Malformed/unterminated TTP1 PIDL must not crash or over-read */
+    BYTE badTtp1[10] = { 8, 0, 'T', 'T', 'P', '1', 'X', 0, 0, 0 };
+    WCHAR badOut[MAX_PATH] = { 0 };
+    CHECK(SHGetPathFromIDListW((LPCITEMIDLIST)badTtp1, badOut) && badOut[0] == L'X' && badOut[1] == 0, "C3 bounded TTP1 decode");
+
+    /* H2: Huge cidl 32-bit size_t overflow rejected cleanly */
+    IDataObject *badDto = NULL;
+    CHECK(FAILED(CIDLData_CreateFromIDArray(NULL, 0x40000001u, (LPCITEMIDLIST *)&pidlDir, &badDto)) && badDto == NULL,
+          "H2 CIDLData_CreateFromIDArray overflow rejected");
+
+    /* H4: Relative child PIDL resolved via subfolder psf, not CWD */
+    IShellFolder *desktop2 = NULL;
+    if (SUCCEEDED(SHGetDesktopFolder(&desktop2)) && desktop2) {
+        IShellFolder *subSf = NULL;
+        if (SUCCEEDED(SHBindToObject(desktop2, pidlDir, NULL, &IID_IShellFolder, (void **)&subSf)) && subSf) {
+            LPITEMIDLIST relChild = NULL;
+            WCHAR relName[] = L"test444.txt";
+            if (SUCCEEDED(IShellFolder_ParseDisplayName(subSf, NULL, NULL, relName, NULL, &relChild, NULL)) && relChild) {
+                WIN32_FIND_DATAW rfd = { 0 };
+                CHECK(SUCCEEDED(SHGetDataFromIDListW(subSf, relChild, SHGDFIL_FINDDATA, &rfd, sizeof(rfd))) &&
+                      rfd.nFileSizeLow == 8, "H4 SHGetDataFromIDListW relative child size=%lu", (unsigned long)rfd.nFileSizeLow);
+                pSHFree(relChild);
+            }
+            IShellFolder_Release(subSf);
+        }
+        IShellFolder_Release(desktop2);
+    }
+
+    /* H3 + L6: SHCreateItemFromParsingName returns IShellItem2 & GetCLSID/GetInt32 clear PROPVARIANT */
+    IShellItem2 *it2 = NULL;
+    CHECK(SUCCEEDED(SHCreateItemFromParsingName(tmpFile, NULL, &IID_IShellItem2, (void **)&it2)) && it2 != NULL,
+          "L6 SHCreateItemFromParsingName -> IShellItem2");
+    if (it2) {
+        PROPERTYKEY pkGuid = { { 0x22222222, 0x3333, 0x4444, { 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc } }, 7 };
+        GUID wantGuid = { 0xDEADBEEF, 0x1234, 0x5678, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        PROPVARIANT pvG;
+        memset(&pvG, 0, sizeof(pvG));
+        pvG.vt = VT_CLSID;
+        pvG.puuid = &wantGuid;
+        CHECK(SUCCEEDED(pSHSetTemp((IShellItem *)it2, &pkGuid, &pvG)), "H3 set VT_CLSID temp prop");
+        GUID gotGuid = { 0 };
+        CHECK(SUCCEEDED(IShellItem2_GetCLSID(it2, &pkGuid, &gotGuid)) &&
+              memcmp(&gotGuid, &wantGuid, sizeof(GUID)) == 0, "H3 IShellItem2::GetCLSID");
+        int dummyInt = 0;
+        CHECK(FAILED(IShellItem2_GetInt32(it2, &pkGuid, &dummyInt)), "H3 GetInt32 type mismatch fails cleanly");
+        IShellItem2_Release(it2);
+    }
+
     if (itDir) IShellItem_Release(itDir);
     if (itFile) IShellItem_Release(itFile);
     if (itRel) IShellItem_Release(itRel);
@@ -377,6 +425,9 @@ static void test_fs_and_reg(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmpF
     CHECK(pSheGetDirW(0, origCwd) == 0 && origCwd[0] != 0, "SheGetDirW(0)");
     CHECK(pSheChgDirW((LPWSTR)tmpDir) == 0, "SheChangeDirW(tmpDir)");
     CHECK(pSheGetDirW(0, curCwd) == 0 && wcsstr(curCwd, L"tt444") != NULL, "SheGetDirW after chdir");
+    /* H6: SheGetDirW(3) queries C: without mutating process CWD */
+    WCHAR drvCwd[MAX_PATH] = { 0 };
+    CHECK(pSheGetDirW(3, drvCwd) == 0 && (drvCwd[0] == L'C' || drvCwd[0] == L'c') && drvCwd[1] == L':', "H6 SheGetDirW(C:)");
     pSheChgDirW(origCwd);
 
     /* PathCleanupSpec / PathIsExe / PathYetAnotherMakeUniqueName / PathResolve / SHPathPrepareForWrite */
@@ -396,7 +447,19 @@ static void test_fs_and_reg(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmpF
     CHECK(GetFileAttributesW(subDir) != INVALID_FILE_ATTRIBUTES, "prep_sub created");
     RemoveDirectoryW(subDir);
 
-    /* Recycle Bin (exact ABI size check + safe prefix query) */
+    /* H7: SHPPFW_IGNOREFILENAME strips filename BEFORE dir creation / attribute check */
+    WCHAR ignFile[MAX_PATH], ignDir[MAX_PATH];
+    swprintf(ignDir, MAX_PATH, L"%ls\\ign_sub", tmpDir);
+    swprintf(ignFile, MAX_PATH, L"%ls\\ign_sub\\leaf.txt", tmpDir);
+    CHECK(SHPathPrepareForWriteW(NULL, NULL, ignFile, SHPPFW_IGNOREFILENAME | SHPPFW_DIRCREATE) == S_OK,
+          "H7 SHPathPrepareForWriteW IGNOREFILENAME|DIRCREATE");
+    CHECK((GetFileAttributesW(ignDir) & FILE_ATTRIBUTE_DIRECTORY) != 0, "H7 parent dir created");
+    CHECK(GetFileAttributesW(ignFile) == INVALID_FILE_ATTRIBUTES, "H7 leaf file NOT created as dir");
+    RemoveDirectoryW(ignDir);
+    CHECK(SHPathPrepareForWriteW(NULL, NULL, tmpFile, SHPPFW_IGNOREFILENAME) == S_OK,
+          "H7 SHPathPrepareForWriteW IGNOREFILENAME on existing file returns S_OK");
+
+    /* Recycle Bin (exact ABI size check + safe prefix query + C2 invalid pointer rejection) */
     SHQUERYRBINFO rbi;
     memset(&rbi, 0, sizeof(rbi));
     rbi.cbSize = sizeof(rbi);
@@ -406,6 +469,8 @@ static void test_fs_and_reg(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmpF
     CHECK(sizeof(rbi) == 20, "SHQUERYRBINFO i386 size==20");
 #endif
     CHECK(SHQueryRecycleBinW(tmpDir, &rbi) == S_OK, "SHQueryRecycleBinW");
+    CHECK(FAILED(SHQueryRecycleBinW((LPCWSTR)(uintptr_t)0x1234, &rbi)), "C2 SHQueryRecycleBinW rejects bad root ptr");
+    CHECK(FAILED(SHEmptyRecycleBinW(NULL, (LPCWSTR)(uintptr_t)0x1234, 0)), "C2 SHEmptyRecycleBinW rejects bad root ptr");
     rbi.cbSize = 4;
     CHECK(FAILED(SHQueryRecycleBinW(tmpDir, &rbi)), "SHQueryRecycleBinW bad cbSize fails");
 
@@ -463,6 +528,8 @@ static void test_fs_and_reg(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmpF
 static BOOL g_got_new_delivery = FALSE;
 static LONG g_new_delivery_ev = 0;
 static WCHAR g_new_delivery_path[MAX_PATH] = { 0 };
+static BOOL g_got_async_dword = FALSE;
+static void *g_async_dw0 = NULL;
 static HMODULE g_sh32_for_wnd = NULL;
 
 static LRESULT CALLBACK shcn_wndproc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -475,10 +542,15 @@ static LRESULT CALLBACK shcn_wndproc(HWND h, UINT msg, WPARAM wParam, LPARAM lPa
         LPITEMIDLIST *pidls = NULL;
         LONG ev = 0;
         HANDLE hLock = pLock((HANDLE)wParam, (DWORD)lParam, &pidls, &ev);
-        if (hLock && pidls && pidls[0]) {
-            g_got_new_delivery = TRUE;
-            g_new_delivery_ev = ev;
-            SHGetPathFromIDListW(pidls[0], g_new_delivery_path);
+        if (hLock && pidls) {
+            if (ev == SHCNE_CREATE && pidls[0]) {
+                g_got_new_delivery = TRUE;
+                g_new_delivery_ev = ev;
+                SHGetPathFromIDListW(pidls[0], g_new_delivery_path);
+            } else if (ev == SHCNE_FREESPACE) {
+                g_got_async_dword = TRUE;
+                g_async_dw0 = (void *)pidls[0];
+            }
             pUnlock(hLock);
         }
         return 0;
@@ -491,13 +563,28 @@ static void test_ui_and_misc(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmp
     /* System ImageLists & SHGetImageList */
     HIMAGELIST hLarge = NULL, hSmall = NULL;
     CHECK(Shell_GetImageLists(&hLarge, &hSmall) && hLarge != NULL && hSmall != NULL, "Shell_GetImageLists");
-    static const GUID kIID_IImageList = { 0x46eb5926, 0x582e, 0x4017, { 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50 } };
+    static const GUID kIID_IImageList  = { 0x46eb5926, 0x582e, 0x4017, { 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50 } };
+    static const GUID kIID_IImageList2 = { 0x192b9d83, 0x50fc, 0x457b, { 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1 } };
     IImageList *il = NULL;
     CHECK(SUCCEEDED(SHGetImageList(SHIL_LARGE, &kIID_IImageList, (void **)&il)) && il != NULL, "SHGetImageList(LARGE)");
     if (il) {
         int cx = 0, cy = 0;
         CHECK(SUCCEEDED(IImageList_GetIconSize(il, &cx, &cy)) && cx == 32 && cy == 32, "IImageList size=%dx%d", cx, cy);
+        CHECK(FAILED(IImageList_GetIconSize(il, NULL, &cy)), "L3 GetIconSize NULL rejected");
+        IImageList *cloned = NULL;
+        CHECK(SUCCEEDED(IImageList_Clone(il, &kIID_IImageList, (void **)&cloned)) && cloned != NULL, "H9 IImageList::Clone");
+        if (cloned) IImageList_Release(cloned);
         IImageList_Release(il);
+    }
+    /* C1: IImageList2 extended vtable methods */
+    IImageList2 *il2 = NULL;
+    CHECK(SUCCEEDED(SHGetImageList(SHIL_LARGE, &kIID_IImageList2, (void **)&il2)) && il2 != NULL, "C1 SHGetImageList(IImageList2)");
+    if (il2) {
+        int ox = 0, oy = 0;
+        CHECK(SUCCEEDED(IImageList2_GetOriginalSize(il2, 0, 0, &ox, &oy)) && ox == 32 && oy == 32, "C1 IImageList2::GetOriginalSize");
+        IMAGELISTSTATS stats = { sizeof(stats), 0, 0, 0 };
+        CHECK(SUCCEEDED(IImageList2_GetStatistics(il2, &stats)), "C1 IImageList2::GetStatistics");
+        IImageList2_Release(il2);
     }
     IImageList *ilXL = NULL;
     CHECK(SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, &kIID_IImageList, (void **)&ilXL)) && ilXL != NULL, "SHGetImageList(EXTRALARGE)");
@@ -539,7 +626,19 @@ static void test_ui_and_misc(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmp
         dcm.psf = desktop;
         IContextMenu *cm = NULL;
         CHECK(SUCCEEDED(SHCreateDefaultContextMenu(&dcm, &IID_IContextMenu, (void **)&cm)) && cm != NULL, "SHCreateDefaultContextMenu");
-        if (cm) IContextMenu_Release(cm);
+        if (cm) {
+            CMINVOKECOMMANDINFO badCi;
+            memset(&badCi, 0, sizeof(badCi));
+            badCi.cbSize = 4;
+            CHECK(FAILED(IContextMenu_InvokeCommand(cm, &badCi)), "H10 InvokeCommand small cbSize rejected");
+            IContextMenu_Release(cm);
+        }
+        CSFV badCsfv;
+        memset(&badCsfv, 0, sizeof(badCsfv));
+        badCsfv.cbSize = 4;
+        badCsfv.pshf = desktop;
+        IShellView *badSv = NULL;
+        CHECK(FAILED(SHCreateShellFolderViewEx(&badCsfv, &badSv)) && badSv == NULL, "L1 SHCreateShellFolderViewEx bad cbSize rejected");
         IShellFolder_Release(desktop);
     }
 
@@ -563,11 +662,16 @@ static void test_ui_and_misc(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmp
     CHECK(hw != NULL, "CreateWindowExW for SHCN");
     if (hw) {
         SHChangeNotifyEntry entry = { NULL, TRUE };
-        ULONG regId = SHChangeNotifyRegister(hw, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_CREATE, WM_APP + 44, 1, &entry);
+        ULONG regId = SHChangeNotifyRegister(hw, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_CREATE | SHCNE_FREESPACE, WM_APP + 44, 1, &entry);
         CHECK(regId != 0, "SHChangeNotifyRegister NewDelivery");
         SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, tmpFile, NULL);
         CHECK(g_got_new_delivery && g_new_delivery_ev == SHCNE_CREATE && wcsstr(g_new_delivery_path, L"test444.txt") != NULL,
               "SHChangeNotification_Lock roundtrip ev=0x%lx path=%ls", g_new_delivery_ev, g_new_delivery_path);
+        /* H8: async SHCNRF_NewDelivery with SHCNF_DWORD preserves payload and unlocks/frees cleanly */
+        SHChangeNotify(SHCNE_FREESPACE, SHCNF_DWORD, (void *)(uintptr_t)0x1234, (void *)(uintptr_t)0x5678);
+        MSG m;
+        while (PeekMessageW(&m, hw, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        CHECK(g_got_async_dword && g_async_dw0 == (void *)(uintptr_t)0x1234, "H8 async SHCNF_DWORD delivery");
         CHECK(SHChangeNotifyDeregister(regId), "SHChangeNotifyDeregister");
         DestroyWindow(hw);
     }
@@ -575,14 +679,32 @@ static void test_ui_and_misc(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmp
     /* ReadCabinetState, SHGetSettings/SHGetSetSettings, SHRestricted, FolderCustomSettings, LocalizedName, UnreadMail */
     CABINETSTATE cs = { 0 };
     CHECK(ReadCabinetState(&cs, sizeof(cs)) && cs.cLength == sizeof(cs), "ReadCabinetState");
+    /* H1: SHELLFLAGSTATE / SHELLSTATE exact bitfield verification */
     SHELLFLAGSTATE sfs = { 0 };
     SHGetSettings(&sfs, SSF_SHOWEXTENSIONS | SSF_SHOWINFOTIP);
+    CHECK(sfs.fShowInfoTip != 0, "H1 SHGetSettings default fShowInfoTip=%d", (int)sfs.fShowInfoTip);
+    SHELLSTATE ssSet = { 0 }, ssGet = { 0 };
+    ssSet.fShowExtensions = 1;
+    ssSet.fDontPrettyPath = 1;
+    ssSet.fShowCompColor = 1;
+    ssSet.fHideIcons = 1;
+    ssSet.fShowSysFiles = 1;
+    ssSet.fMapNetDrvBtn = 1;
+    DWORD ssMask = SSF_SHOWEXTENSIONS | SSF_DONTPRETTYPATH | SSF_SHOWCOMPCOLOR | SSF_HIDEICONS | SSF_SHOWSYSFILES | SSF_MAPNETDRVBUTTON;
+    SHGetSetSettings(&ssSet, ssMask, TRUE);
+    SHGetSetSettings(&ssGet, ssMask, FALSE);
+    CHECK(ssGet.fShowExtensions && ssGet.fDontPrettyPath && ssGet.fShowCompColor && ssGet.fHideIcons && ssGet.fShowSysFiles && ssGet.fMapNetDrvBtn,
+          "H1 SHGetSetSettings bitfields roundtrip");
+    memset(&ssSet, 0, sizeof(ssSet));
+    SHGetSetSettings(&ssSet, ssMask, TRUE);
+
     CHECK(SHRestricted(REST_NORUN) == 0, "SHRestricted(REST_NORUN)==0");
 
     SHFOLDERCUSTOMSETTINGS fcs = { 0 };
     fcs.dwSize = sizeof(fcs);
     fcs.dwMask = FCSM_INFOTIP;
     fcs.pszInfoTip = (LPWSTR)L"Tip444";
+    CHECK(FAILED(SHGetSetFolderCustomSettings(&fcs, tmpDir, 0)), "L2 SHGetSetFolderCustomSettings rw==0 rejected");
     CHECK(SUCCEEDED(SHGetSetFolderCustomSettings(&fcs, tmpDir, FCS_FORCEWRITE)), "SHGetSetFolderCustomSettings write");
     WCHAR tipOut[64] = { 0 };
     fcs.pszInfoTip = tipOut;

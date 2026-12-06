@@ -963,9 +963,10 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
         LONG event;
         DWORD pidl1_size;
         DWORD pidl2_size;
+        DWORD flags;       /* bit 0 = async (Unlock frees handle), bit 1 = SHCNF_DWORD (pidls hold a/b) */
         const void *pidls[2];
     };
-    auto make_new_delivery = [&](DWORD *pid_out) -> HANDLE {
+    auto make_new_delivery = [&](DWORD *pid_out, bool async_delivery) -> HANDLE {
         if (!pShAlloc || !pGetPid) return nullptr;
         DWORD pid = pGetPid();
         if (pid_out) *pid_out = pid;
@@ -980,6 +981,11 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
         hdr->event = ev;
         hdr->pidl1_size = (DWORD)sz1;
         hdr->pidl2_size = (DWORD)sz2;
+        hdr->flags = (async_delivery ? 1u : 0u) | (is_dword ? 2u : 0u);
+        if (is_dword) {
+            hdr->pidls[0] = a;
+            hdr->pidls[1] = b;
+        }
         if (sz1) memcpy(buf.data() + sizeof(shcn_new_delivery_hdr), pidl1.data(), sz1);
         if (sz2) memcpy(buf.data() + sizeof(shcn_new_delivery_hdr) + off1, pidl2.data(), sz2);
         return pShAlloc(buf.data(), (DWORD)total, pid);
@@ -994,7 +1000,7 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
             if (!pSend || !tt_window_get(t.hwnd)) continue;
             if (t.new_delivery) {
                 DWORD pid = 0;
-                HANDLE hnd = make_new_delivery(&pid);
+                HANDLE hnd = make_new_delivery(&pid, false);
                 if (hnd) {
                     pSend(t.hwnd, t.msg, (WPARAM)hnd, (LPARAM)pid);
                     if (pShFree) pShFree(hnd, pid);
@@ -1020,7 +1026,7 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
             if (!pPost || !tt_window_get(t.hwnd)) continue;
             if (t.new_delivery) {
                 DWORD pid = 0;
-                HANDLE hnd = make_new_delivery(&pid);
+                HANDLE hnd = make_new_delivery(&pid, true);
                 if (hnd && !pPost(t.hwnd, t.msg, (WPARAM)hnd, (LPARAM)pid)) {
                     if (pShFree) pShFree(hnd, pid);
                 }

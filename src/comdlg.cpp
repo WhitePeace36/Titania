@@ -67,7 +67,13 @@ static void *pidl_for(const wstr &path)
 /* shelllink.cpp / shell_ext.cpp: the list of a path that need not exist */
 void *tt_pidl_from_path(const WCHAR *path) { return path && *path ? pidl_for(wstr(path)) : nullptr; }
 static void *pidl_desktop() { BYTE *p = (BYTE *)co_alloc(2); *(USHORT *)p = 0; return p; }
-static bool pidl_is_desktop(const void *pidl) { return pidl && !*(const USHORT *)pidl; }
+static bool pidl_is_desktop(const void *pidl)
+{
+    if (!pidl || !tt_mem_readable(pidl, 2)) return false;
+    USHORT cb = 0;
+    memcpy(&cb, pidl, 2);
+    return cb == 0;
+}
 /* the path of a list built here (single or multi-segment TTP1); "" otherwise */
 static wstr pidl_path(const void *pidl)
 {
@@ -76,11 +82,17 @@ static wstr pidl_path(const void *pidl)
     size_t off = 0;
     wstr acc;
     while (off + 2 <= 65536) {
+        if (!tt_mem_readable(p + off, 2)) return wstr();
         USHORT cb = 0;
         memcpy(&cb, p + off, 2);
         if (!cb) break;
-        if (cb < 8 || off + cb > 65536 - 2 || memcmp(p + off + 2, PIDL_MAGIC, 4)) return wstr();
-        wstr seg((const WCHAR *)(p + off + 6));
+        if (cb < 8 || off + cb > 65536 - 2 || !tt_mem_readable(p + off, cb) || memcmp(p + off + 2, PIDL_MAGIC, 4))
+            return wstr();
+        size_t max_chars = (cb - 6) / sizeof(WCHAR);
+        if (!max_chars) return wstr();
+        std::vector<WCHAR> tmp(max_chars + 1, 0);
+        memcpy(tmp.data(), p + off + 6, max_chars * sizeof(WCHAR));
+        wstr seg(tmp.data());
         if (seg.empty()) return wstr();
         if (acc.empty() || (seg.size() >= 2 && seg[1] == u':') || (seg.size() >= 2 && seg[0] == u'\\' && seg[1] == u'\\'))
             acc = seg;
@@ -98,9 +110,16 @@ static UINT pidl_size(const void *pidl)
 {
     if (!pidl) return 0;
     const BYTE *p = (const BYTE *)pidl;
-    UINT n = 0;
-    while (*(const USHORT *)(p + n)) n += *(const USHORT *)(p + n);
-    return n + 2;
+    size_t n = 0;
+    while (n + 2 <= 65536) {
+        if (!tt_mem_readable(p + n, 2)) return 0;
+        USHORT cb = 0;
+        memcpy(&cb, p + n, 2);
+        if (!cb) return (UINT)(n + 2);
+        if (cb < 2 || n + cb > 65536 - 2 || !tt_mem_readable(p + n, cb)) return 0;
+        n += cb;
+    }
+    return 0;
 }
 static wstr desktop_path()
 {
@@ -145,15 +164,25 @@ static WINAPI void *tt_ILClone(const void *pidl)
 {
     if (!pidl) return nullptr;
     UINT n = pidl_size(pidl);
+    if (!n) return nullptr;
     void *p = co_alloc(n);
-    memcpy(p, pidl, n);
+    if (p) memcpy(p, pidl, n);
     return p;
 }
 static WINAPI void *tt_ILFindLastID(const void *pidl)
 {
     if (!pidl) return nullptr;
+    UINT total = pidl_size(pidl);
+    if (!total) return nullptr;
     const BYTE *p = (const BYTE *)pidl, *last = p;
-    while (*(const USHORT *)p) { last = p; p += *(const USHORT *)p; }
+    size_t off = 0;
+    while (off + 2 < total) {
+        USHORT cb = 0;
+        memcpy(&cb, p + off, 2);
+        if (!cb) break;
+        last = p + off;
+        off += cb;
+    }
     return (void *)last;
 }
 static WINAPI BOOL tt_ILIsEqual(const void *a, const void *b)
@@ -271,6 +300,8 @@ struct IFileSaveDialog_ : IFileDialog_ {
     virtual HRESULT WINAPI ApplyProperties(IShellItem_ *si, void *store, HWND h, void *sink) = 0;
 };
 
+extern HRESULT tt_shell32_create_item_for_path(const WCHAR *path, const GUID &iid, void **out);   /* shell32_pidl.cpp */
+
 namespace {
 
 /* the path of a shell item, ours or anyone's (through its file system path) */
@@ -371,10 +402,7 @@ public:
 
 HRESULT item_out(const wstr &path, const GUID &iid, void **out)
 {
-    ShellItem *it = new ShellItem(path);
-    HRESULT hr = it->QueryInterface(iid, out);
-    it->Release();
-    return hr;
+    return ::tt_shell32_create_item_for_path(path.c_str(), iid, out);
 }
 
 }   /* namespace */
