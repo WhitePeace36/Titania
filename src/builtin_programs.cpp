@@ -84,7 +84,7 @@ const char *const image_dlls[] = {
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase",
     "msvcrt", "user32", "gdi32", "win32u", "imm32", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
-    "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "oleacc", "coremessaging", "twinapi.appcore", "setupapi",
+    "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi",
     "advpack", "sfc", "newdev", "dbghelp", "imagehlp", "wer", "msi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "hid", "winusb",
     "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "winhttp", "wininet", "urlmon", "websocket",

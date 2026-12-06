@@ -3765,62 +3765,6 @@ static WINAPI HANDLE tt_GetProcessHandleFromHwnd(HWND hwnd)
     if (!pGwtp || !pOp || !pGwtp(hwnd, &pid) || !pid) return nullptr;
     return pOp(0x00100078u /* PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | SYNCHRONIZE */, TRUE, pid);
 }
-static WINAPI BOOL tt_UiaClientsAreListening(void) { return FALSE; }
-/* UiaLookupId: the UIA_*Id of a property/pattern/event/control type/text attribute GUID (0: unknown) */
-#include "uia_ids.h"
-static WINAPI int tt_UiaLookupId(int type, const GUID *guid)
-{
-    if (!guid) return 0;
-    const tt_uia_id *t; size_t n;
-    switch (type) {
-    case 0: t = uia_property_ids; n = sizeof uia_property_ids / sizeof *t; break;   /* AutomationIdentifierType_Property */
-    case 1: t = uia_pattern_ids; n = sizeof uia_pattern_ids / sizeof *t; break;
-    case 2: t = uia_event_ids; n = sizeof uia_event_ids / sizeof *t; break;
-    case 3: t = uia_controltype_ids; n = sizeof uia_controltype_ids / sizeof *t; break;
-    case 4: t = uia_textattribute_ids; n = sizeof uia_textattribute_ids / sizeof *t; break;
-    default: return 0;   /* landmark types, annotations, changes, styles */
-    }
-    for (size_t i = 0; i < n; i++) if (!memcmp(&t[i].guid, guid, sizeof *guid)) return t[i].id;
-    return 0;
-}
-static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND h, WPARAM w, LPARAM l, void *el) { (void)h; (void)w; (void)l; (void)el; return 0; }
-SHELL_NOTIMPL(UiaHostProviderFromHwnd, HWND h, void **out)
-static WINAPI HRESULT tt_UiaRaiseAutomationEvent(void *p, int id) { (void)p; (void)id; return 0; }
-struct variant_by_value { uint8_t b[sizeof(void *) == 8 ? 24 : 16]; };   /* a VARIANT argument (x86: 16 bytes on the stack) */
-static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(void *p, int id, variant_by_value o, variant_by_value n) { (void)p; (void)id; (void)o; (void)n; return 0; }
-static WINAPI HRESULT tt_UiaRaiseStructureChangedEvent(void *p, int t, int *ids, int n) { (void)p; (void)t; (void)ids; (void)n; return 0; }
-static WINAPI HRESULT tt_UiaDisconnectProvider(void *p) { (void)p; return 0; }
-static WINAPI HRESULT tt_UiaDisconnectAllProviders(void) { return 0; }
-/* UiaGetReservedMixedAttributeValue / UiaGetReservedNotSupportedValue: the two sentinel objects a text attribute
- * value is compared against, one process-wide object each that is never freed (reference counting does nothing),
- * with IUnknown only. WPF's TextPatternIdentifiers fetch them in a static constructor: E_NOTIMPL there made every
- * WPF window fail at its first keyboard focus (TypeInitializationException in AutomationPeer). */
-namespace {
-struct UiaReserved final : tt::IUnknown {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (!out) return (HRESULT)0x80004003;   /* E_POINTER */
-        if (iid == IID_IUnknown) { *out = this; return 0; }
-        *out = nullptr;
-        return (HRESULT)0x80004002;             /* E_NOINTERFACE */
-    }
-    ULONG WINAPI AddRef() override { return 1; }
-    ULONG WINAPI Release() override { return 1; }
-};
-UiaReserved uia_mixed, uia_not_supported;
-}
-static WINAPI HRESULT tt_UiaGetReservedMixedAttributeValue(void **out)
-{
-    if (!out) return (HRESULT)0x80070057;   /* E_INVALIDARG */
-    *out = static_cast<tt::IUnknown *>(&uia_mixed);
-    return 0;
-}
-static WINAPI HRESULT tt_UiaGetReservedNotSupportedValue(void **out)
-{
-    if (!out) return (HRESULT)0x80070057;
-    *out = static_cast<tt::IUnknown *>(&uia_not_supported);
-    return 0;
-}
 
 /* ------------------------------------------------------------------ virtual desktops: there is one */
 
@@ -3923,7 +3867,3 @@ TT_EXPORTS("oleacc", oleacc,
     TT_X(CreateStdAccessibleObject), TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject),
     TT_X(GetOleaccVersionInfo), TT_X(GetRoleTextA), TT_X(GetRoleTextW), TT_X(GetStateTextA), TT_X(GetStateTextW),
     TT_X(GetProcessHandleFromHwnd))
-TT_EXPORTS("uiautomationcore", uia,
-    TT_X(UiaClientsAreListening), TT_X(UiaLookupId), TT_X(UiaReturnRawElementProvider), TT_X(UiaHostProviderFromHwnd), TT_X(UiaRaiseAutomationEvent),
-    TT_X(UiaRaiseAutomationPropertyChangedEvent), TT_X(UiaRaiseStructureChangedEvent), TT_X(UiaDisconnectProvider), TT_X(UiaDisconnectAllProviders),
-    TT_X(UiaGetReservedMixedAttributeValue), TT_X(UiaGetReservedNotSupportedValue))
