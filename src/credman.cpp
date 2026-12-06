@@ -759,6 +759,387 @@ static WINAPI BOOL tt_CredGetSessionTypes(DWORD n, DWORD *persist)
     return TRUE;
 }
 
+/* ---- CredMarshalCredential / CredUnmarshalCredential / CredIsMarshaledCredential ---- */
+namespace {
+enum {
+    CERT_CREDENTIAL_TYPE_ = 1,
+    USERNAME_TARGET_CREDENTIAL_TYPE_ = 2,
+    BINARY_BLOB_CREDENTIAL_TYPE_ = 3,
+    CERT_HASH_LENGTH_ = 20,
+    MAX_MARSHAL_BLOB_ = 65536
+};
+struct CERT_CREDENTIAL_INFO_ { DWORD cbSize; BYTE rgbHashOfCert[CERT_HASH_LENGTH_]; };
+struct USERNAME_TARGET_CREDENTIAL_INFO_ { WCHAR *UserName; };
+struct BINARY_BLOB_CREDENTIAL_INFO_ { DWORD cbBlob; BYTE *pbBlob; };
+
+template <class C> struct CRED_TARGET_INFO_ {
+    C *TargetName;
+    C *NetbiosServerName;
+    C *DnsServerName;
+    C *NetbiosDomainName;
+    C *DnsDomainName;
+    C *DnsTreeName;
+    C *PackageName;
+    DWORD Flags;
+    DWORD CredTypeCount;
+    DWORD *CredTypes;
+};
+
+static size_t cred_b64_encode(const BYTE *bin, size_t len, WCHAR *out)
+{
+    static const char enc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#-";
+    size_t n = 0;
+    while (len > 0) {
+        out[n++] = (WCHAR)enc[bin[0] & 0x3fu];
+        unsigned x = (bin[0] & 0xc0u) >> 6;
+        if (len == 1) { out[n++] = (WCHAR)enc[x]; break; }
+        out[n++] = (WCHAR)enc[((bin[1] & 0x0fu) << 2) | x];
+        x = (bin[1] & 0xf0u) >> 4;
+        if (len == 2) { out[n++] = (WCHAR)enc[x]; break; }
+        out[n++] = (WCHAR)enc[((bin[2] & 0x03u) << 4) | x];
+        out[n++] = (WCHAR)enc[(bin[2] & 0xfcu) >> 2];
+        bin += 3;
+        len -= 3;
+    }
+    return n;
+}
+
+static unsigned cred_b64_val(WCHAR c)
+{
+    if (c >= 'A' && c <= 'Z') return (unsigned)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (unsigned)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (unsigned)(c - '0' + 52);
+    if (c == '#') return 62;
+    if (c == '-') return 63;
+    return 64;
+}
+
+static bool cred_b64_decode(const WCHAR *in, size_t len, BYTE *buf)
+{
+    size_t i = 0;
+    const WCHAR *p = in;
+    while (len >= 4) {
+        unsigned c0 = cred_b64_val(p[0]), c1 = cred_b64_val(p[1]), c2 = cred_b64_val(p[2]), c3 = cred_b64_val(p[3]);
+        if ((c0 | c1 | c2 | c3) > 63) return false;
+        buf[i + 0] = (BYTE)((c1 << 6) | c0);
+        buf[i + 1] = (BYTE)((c2 << 4) | (c1 >> 2));
+        buf[i + 2] = (BYTE)((c3 << 2) | (c2 >> 4));
+        len -= 4; i += 3; p += 4;
+    }
+    if (len == 3) {
+        unsigned c0 = cred_b64_val(p[0]), c1 = cred_b64_val(p[1]), c2 = cred_b64_val(p[2]);
+        if ((c0 | c1 | c2) > 63) return false;
+        buf[i + 0] = (BYTE)((c1 << 6) | c0);
+        buf[i + 1] = (BYTE)((c2 << 4) | (c1 >> 2));
+    } else if (len == 2) {
+        unsigned c0 = cred_b64_val(p[0]), c1 = cred_b64_val(p[1]);
+        if ((c0 | c1) > 63) return false;
+        buf[i + 0] = (BYTE)((c1 << 6) | c0);
+    } else if (len == 1) {
+        return false;
+    }
+    return true;
+}
+
+static size_t cred_b64_len(size_t byte_len)
+{
+    return (byte_len * 4u + 2u) / 3u;
+}
+} // namespace
+
+static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out)
+{
+    if (!cred || !out || !tt_mem_writable(out, sizeof(WCHAR *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *out = nullptr;
+    WCHAR *p = nullptr;
+    if (type == CERT_CREDENTIAL_TYPE_) {
+        if (!tt_mem_readable(cred, sizeof(CERT_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        CERT_CREDENTIAL_INFO_ ci{};
+        memcpy(&ci, cred, sizeof ci);
+        if (ci.cbSize < sizeof(ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        size_t chars = 3 + cred_b64_len(CERT_HASH_LENGTH_) + 1;
+        p = (WCHAR *)malloc(chars * sizeof(WCHAR));
+        if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
+        size_t n = cred_b64_encode(ci.rgbHashOfCert, CERT_HASH_LENGTH_, p + 3);
+        p[3 + n] = 0;
+        explicit_bzero(&ci, sizeof ci);
+    } else if (type == USERNAME_TARGET_CREDENTIAL_TYPE_) {
+        if (!tt_mem_readable(cred, sizeof(USERNAME_TARGET_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        USERNAME_TARGET_CREDENTIAL_INFO_ ui{};
+        memcpy(&ui, cred, sizeof ui);
+        size_t wlen = 0;
+        if (!ui.UserName || !tt_safe_wcsnlen(ui.UserName, CRED_MAX_USERNAME_LENGTH + 1, &wlen) || wlen == 0 || wlen > CRED_MAX_USERNAME_LENGTH) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        DWORD bytes = (DWORD)(wlen * sizeof(WCHAR));
+        size_t chars = 3 + cred_b64_len(sizeof(DWORD)) + cred_b64_len(bytes) + 1;
+        p = (WCHAR *)malloc(chars * sizeof(WCHAR));
+        if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
+        size_t n = cred_b64_encode((const BYTE *)&bytes, sizeof(DWORD), p + 3);
+        n += cred_b64_encode((const BYTE *)ui.UserName, bytes, p + 3 + n);
+        p[3 + n] = 0;
+    } else if (type == BINARY_BLOB_CREDENTIAL_TYPE_) {
+        if (!tt_mem_readable(cred, sizeof(BINARY_BLOB_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        BINARY_BLOB_CREDENTIAL_INFO_ bi{};
+        memcpy(&bi, cred, sizeof bi);
+        if (bi.cbBlob == 0 || bi.cbBlob > MAX_MARSHAL_BLOB_ || !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        size_t chars = 3 + cred_b64_len(sizeof(DWORD)) + cred_b64_len(bi.cbBlob) + 1;
+        p = (WCHAR *)malloc(chars * sizeof(WCHAR));
+        if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
+        size_t n = cred_b64_encode((const BYTE *)&bi.cbBlob, sizeof(DWORD), p + 3);
+        n += cred_b64_encode(bi.pbBlob, bi.cbBlob, p + 3 + n);
+        p[3 + n] = 0;
+    } else {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *out = p;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CredMarshalCredentialA(DWORD type, void *cred, char **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(char *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = nullptr;
+    WCHAR *w = nullptr;
+    if (!tt_CredMarshalCredentialW(type, cred, &w)) return FALSE;
+    size_t len = tt_wcslen(w);
+    char *a = (char *)malloc(len + 1);
+    if (!a) { free(w); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+    for (size_t i = 0; i <= len; i++) a[i] = (char)(w[i] & 0x7fu);
+    explicit_bzero(w, (len + 1) * sizeof(WCHAR));
+    free(w);
+    *out = a;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_out, void **out)
+{
+    if (!type_out || !out || !tt_mem_writable(type_out, sizeof(DWORD)) || !tt_mem_writable(out, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *out = nullptr;
+    size_t total_len = 0;
+    if (!cred || !tt_safe_wcsnlen(cred, 131072, &total_len) || total_len < 4 || cred[0] != '@' || cred[1] != '@') {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    unsigned t = cred_b64_val(cred[2]);
+    if (t > 63) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t len = total_len - 3;
+    *type_out = t;
+    if (t == CERT_CREDENTIAL_TYPE_) {
+        BYTE hash[CERT_HASH_LENGTH_];
+        if (len != 27 || !cred_b64_decode(cred + 3, len, hash)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        auto *ci = (CERT_CREDENTIAL_INFO_ *)malloc(sizeof(CERT_CREDENTIAL_INFO_));
+        if (!ci) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        ci->cbSize = sizeof(*ci);
+        memcpy(ci->rgbHashOfCert, hash, CERT_HASH_LENGTH_);
+        explicit_bzero(hash, sizeof hash);
+        *out = ci;
+        return TRUE;
+    }
+    if (t == USERNAME_TARGET_CREDENTIAL_TYPE_) {
+        DWORD sz = 0;
+        if (len < 9 || !cred_b64_decode(cred + 3, 6, (BYTE *)&sz) || sz == 0 || (sz & 1u) != 0 ||
+            sz > CRED_MAX_USERNAME_LENGTH * sizeof(WCHAR) || len - 6 != cred_b64_len(sz)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        size_t alloc_sz = 0;
+        if (!tt::checked_add(sizeof(USERNAME_TARGET_CREDENTIAL_INFO_), (size_t)sz + sizeof(WCHAR), &alloc_sz)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        auto *ui = (USERNAME_TARGET_CREDENTIAL_INFO_ *)malloc(alloc_sz);
+        if (!ui) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        WCHAR *buf = (WCHAR *)(ui + 1);
+        if (!cred_b64_decode(cred + 9, len - 6, (BYTE *)buf)) {
+            free(ui);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        buf[sz / sizeof(WCHAR)] = 0;
+        ui->UserName = buf;
+        *out = ui;
+        return TRUE;
+    }
+    if (t == BINARY_BLOB_CREDENTIAL_TYPE_) {
+        DWORD sz = 0;
+        if (len < 8 || !cred_b64_decode(cred + 3, 6, (BYTE *)&sz) || sz == 0 ||
+            sz > MAX_MARSHAL_BLOB_ || len - 6 != cred_b64_len(sz)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        size_t alloc_sz = 0;
+        if (!tt::checked_add(sizeof(BINARY_BLOB_CREDENTIAL_INFO_), (size_t)sz, &alloc_sz)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        auto *bi = (BINARY_BLOB_CREDENTIAL_INFO_ *)malloc(alloc_sz);
+        if (!bi) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        BYTE *buf = (BYTE *)(bi + 1);
+        if (!cred_b64_decode(cred + 9, len - 6, buf)) {
+            free(bi);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        bi->cbBlob = sz;
+        bi->pbBlob = buf;
+        *out = bi;
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CredUnmarshalCredentialA(const char *cred, DWORD *type_out, void **out)
+{
+    size_t slen = 0;
+    if (!cred || !tt_safe_strnlen(cred, 1, 131072, &slen)) {
+        if (type_out && tt_mem_writable(type_out, sizeof(DWORD))) *type_out = 0;
+        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::A16 w(cred);
+    return tt_CredUnmarshalCredentialW(w.c_str(), type_out, out);
+}
+
+static WINAPI BOOL tt_CredIsMarshaledCredentialW(const WCHAR *name)
+{
+    size_t total_len = 0;
+    if (name && tt_safe_wcsnlen(name, 131072, &total_len) && total_len >= 4 &&
+        name[0] == '@' && name[1] == '@' && name[2] > 'A') {
+        unsigned t = (unsigned)(name[2] - 'A');
+        size_t len = total_len - 3;
+        if (t == CERT_CREDENTIAL_TYPE_) {
+            BYTE hash[CERT_HASH_LENGTH_];
+            if (len == 27 && cred_b64_decode(name + 3, len, hash)) {
+                explicit_bzero(hash, sizeof hash);
+                return TRUE;
+            }
+        } else if (t == USERNAME_TARGET_CREDENTIAL_TYPE_) {
+            DWORD sz = 0;
+            if (len >= 9 && cred_b64_decode(name + 3, 6, (BYTE *)&sz) && sz > 0 && (sz & 1u) == 0 &&
+                sz <= CRED_MAX_USERNAME_LENGTH * sizeof(WCHAR) && len - 6 == cred_b64_len(sz))
+                return TRUE;
+        } else if (t == BINARY_BLOB_CREDENTIAL_TYPE_) {
+            DWORD sz = 0;
+            if (len >= 8 && cred_b64_decode(name + 3, 6, (BYTE *)&sz) && sz > 0 &&
+                sz <= MAX_MARSHAL_BLOB_ && len - 6 == cred_b64_len(sz))
+                return TRUE;
+        }
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CredIsMarshaledCredentialA(const char *name)
+{
+    size_t slen = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 131072, &slen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::A16 w(name);
+    return tt_CredIsMarshaledCredentialW(w.c_str());
+}
+
+template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD flags, DWORD *count, CREDENTIAL_<C> ***out)
+{
+    if (!count || !out || !tt_mem_writable(count, sizeof(DWORD)) || !tt_mem_writable(out, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *count = 0; *out = nullptr;
+    if (flags & ~1u /* CRED_CACHE_TARGET_INFORMATION */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (!ti || !tt_mem_readable(ti, sizeof(*ti))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    CRED_TARGET_INFO_<C> info{};
+    memcpy(&info, ti, sizeof info);
+    std::vector<DWORD> types;
+    if (info.CredTypeCount > 0) {
+        if (info.CredTypeCount > 64 || !info.CredTypes || !tt_mem_readable(info.CredTypes, info.CredTypeCount * sizeof(DWORD))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        types.assign(info.CredTypes, info.CredTypes + info.CredTypeCount);
+    }
+    std::vector<wstr> targets;
+    auto add_target = [&](const C *s) {
+        if (!s) return true;
+        size_t slen = 0;
+        if (!tt_safe_strnlen(s, sizeof(C), CRED_MAX_GENERIC_TARGET_NAME_LENGTH + 1, &slen)) return false;
+        if (slen > 0) targets.push_back(in_str(s));
+        return true;
+    };
+    if (!add_target(info.TargetName) || !add_target(info.DnsServerName) || !add_target(info.NetbiosServerName) ||
+        !add_target(info.DnsDomainName) || !add_target(info.NetbiosDomainName) || !add_target(info.DnsTreeName)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (targets.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+
+    tt::ScopedLock l(cred_lock);
+    std::vector<cred_rec> all, v;
+    DWORD err = 0;
+    if (!store_list(NULL, &all, &err)) { tt_set_last_error(err); return FALSE; }
+    for (const cred_rec &r : all) {
+        bool type_ok = false;
+        if (!types.empty()) {
+            for (DWORD tp : types) if (tp == r.type) { type_ok = true; break; }
+        } else {
+            type_ok = (r.type == CRED_TYPE_DOMAIN_PASSWORD || r.type == CRED_TYPE_DOMAIN_CERTIFICATE ||
+                       r.type == CRED_TYPE_DOMAIN_VISIBLE_PASSWORD || r.type == CRED_TYPE_DOMAIN_EXTENDED);
+        }
+        if (!type_ok) continue;
+        bool name_ok = false;
+        for (const wstr &t : targets) {
+            if (target_eq(r.target, t) || filter_match(r.target, t)) { name_ok = true; break; }
+        }
+        if (name_ok) v.push_back(r);
+    }
+    for (cred_rec &r : all) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+    if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    size_t total = align8(v.size() * sizeof(void *));
+    for (const cred_rec &r : v) total += out_size<C>(r);
+    char *b = (char *)malloc(total);
+    if (!b) {
+        for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    CREDENTIAL_<C> **arr = (CREDENTIAL_<C> **)b;
+    char *p = b + align8(v.size() * sizeof(void *));
+    for (size_t i = 0; i < v.size(); i++) { arr[i] = out_fill<C>(v[i], p); p += out_size<C>(v[i]); }
+    for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+    *count = (DWORD)v.size();
+    *out = arr;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CredReadDomainCredentialsW(CRED_TARGET_INFO_<WCHAR> *ti, DWORD flags, DWORD *n, CREDENTIALW_ ***out)
+{ return cred_read_domain<WCHAR>(ti, flags, n, out); }
+static WINAPI BOOL tt_CredReadDomainCredentialsA(CRED_TARGET_INFO_<char> *ti, DWORD flags, DWORD *n, CREDENTIALA_ ***out)
+{ return cred_read_domain<char>(ti, flags, n, out); }
+
 TT_EXPORTS("advapi32", credman,
     TT_X(CredWriteW), TT_X(CredWriteA), TT_X(CredReadW), TT_X(CredReadA), TT_X(CredDeleteW), TT_X(CredDeleteA),
-    TT_X(CredEnumerateW), TT_X(CredEnumerateA), TT_X(CredFree), TT_X(CredGetSessionTypes))
+    TT_X(CredEnumerateW), TT_X(CredEnumerateA), TT_X(CredFree), TT_X(CredGetSessionTypes),
+    TT_X(CredMarshalCredentialW), TT_X(CredMarshalCredentialA), TT_X(CredUnmarshalCredentialW), TT_X(CredUnmarshalCredentialA),
+    TT_X(CredIsMarshaledCredentialW), TT_X(CredIsMarshaledCredentialA),
+    TT_X(CredReadDomainCredentialsW), TT_X(CredReadDomainCredentialsA))

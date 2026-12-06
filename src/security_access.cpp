@@ -876,7 +876,7 @@ static bool lsa_handle_valid(HANDLE h)
 {
     if (!h) return false;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    return o && o->u.custom.kind == 'L';
+    return o && (o->u.custom.kind == 'L' || o->u.custom.kind == 'T' || o->u.custom.kind == 'S');
 }
 
 static LONG lsa_check_policy(HANDLE h, DWORD required, DWORD *granted_out = nullptr)
@@ -1175,6 +1175,22 @@ static WINAPI ULONG tt_LsaNtStatusToWinError(LONG st)
     typedef ULONG (WINAPI *conv_t)(LONG);
     static void *conv_slot_; conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
     return conv ? conv(st) : (st ? 317 /* ERROR_MR_MID_NOT_FOUND */ : 0);
+}
+
+namespace tt_sec {
+LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out)
+{
+    return lsa_check_policy(h, required, granted_out);
+}
+HANDLE lsa_alloc_custom_handle(int kind, intptr_t data)
+{
+    return scm_handle(kind, data);
+}
+bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out)
+{
+    tt::ScopedLock lk(lsa_rights_lock);
+    return lsa_reg_read_rights(subkey, out);
+}
 }
 
 /* ------------------------------------------------------------------ the ntdll token calls (they were unresolved: 0 = success, nothing done) */

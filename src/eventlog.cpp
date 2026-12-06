@@ -160,6 +160,20 @@ struct LogFile {
         close();
         return ok;
     }
+    bool open_backup(const std::string &path)
+    {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { err = (errno == ENOENT || errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; return false; }
+        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size < (off_t)(sizeof(ELFHDR) + sizeof(ELFEOF)) ||
+            !pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
+            close();
+            err = ERROR_EVENTLOG_FILE_CORRUPT_;
+            return false;
+        }
+        return true;
+    }
     bool open(const std::string &name, bool exclusive, bool writer)
     {
         log = name;
@@ -361,10 +375,21 @@ bool to_ansi(const std::vector<uint8_t> &v, std::vector<uint8_t> *out)
  * so a log that changed underneath is walked again instead of trusted) and its limits */
 struct EvHandle {
     std::string log; std::u16string source; DWORD max = 0, retention = 0;
+    bool is_backup = false; std::string backup_path;
     int refs = 1;                                  /* the handle list's, and each call's (under lock) */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; /* the read position */
     bool started = false; DWORD next = 0, next_off = 0;
+    tt_object *notify_evt = nullptr;               /* guarded by lock */
+    ~EvHandle() { if (notify_evt) tt_object_release(notify_evt); }
 };
+bool open_handle_log(const EvHandle *e, LogFile &f, bool exclusive, bool writer)
+{
+    if (e->is_backup) {
+        if (exclusive || writer) { f.err = ERROR_ACCESS_DENIED; return false; }
+        return f.open_backup(e->backup_path);
+    }
+    return f.open(e->log, exclusive, writer);
+}
 std::vector<EvHandle *> handles;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* the handle list; the files' own flock orders processes */
 /* a handle in use: a CloseEventLog meanwhile cannot free it */
@@ -430,6 +455,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     r.EventID = id; r.EventType = type; r.EventCategory = cat;
     std::vector<uint8_t> rec = build(false, r, e->source.c_str(), (const char16_t *)comp, (const uint8_t *)sid, sidlen, strs, (const uint8_t *)data, dlen);
     if (rec.size() > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     LogFile f;
     if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
     DWORD err = f.append(rec, e->max, e->retention);
@@ -438,6 +464,20 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
         else err = f.err ? f.err : (DWORD)ERROR_EVENTLOG_FILE_CORRUPT_;
     }
     if (err) { tt_set_last_error(err); return FALSE; }
+    std::vector<tt_object *> to_signal;
+    {
+        tt::ScopedLock l(lock);
+        for (EvHandle *x : handles) {
+            if (!x->is_backup && x->log == e->log && x->notify_evt) {
+                __atomic_add_fetch(&x->notify_evt->refs, 1, __ATOMIC_RELAXED);
+                to_signal.push_back(x->notify_evt);
+            }
+        }
+    }
+    for (tt_object *ev : to_signal) {
+        tt_event_set(ev);
+        tt_object_release(ev);
+    }
     if (tt_debug) { tt::U8 s((const WCHAR *)e->source.c_str()); tt_log("event log %s: %s, type %u, id %#x, %u strings\n", e->log.c_str(), s.c_str(), type, id, (unsigned)strs.size()); }
     return TRUE;
 }
@@ -454,7 +494,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock pl(e->m);
     LogFile f;
-    if (!f.open(e->log, false, false)) { tt_set_last_error(f.err); return FALSE; }
+    if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
     DWORD oldest = f.h.OldestRecordNumber, end = f.h.CurrentRecordNumber;   /* records [oldest, end) */
     DWORD at;
     if (seek) {
@@ -525,45 +565,50 @@ static BOOL counts(HANDLE h, DWORD *out, bool oldest)
     Use u(h);
     if (!u.e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     LogFile f;
-    if (!f.open(u.e->log, false, false)) { tt_set_last_error(f.err); return FALSE; }
+    if (!open_handle_log(u.e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
     DWORD n = f.h.CurrentRecordNumber - f.h.OldestRecordNumber;
     *out = !oldest ? n : n ? f.h.OldestRecordNumber : 0;   /* an empty log has no oldest record */
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumberOfEventLogRecords(HANDLE h, DWORD *count) { return counts(h, count, false); }
 static WINAPI BOOL tt_GetOldestEventLogRecord(HANDLE h, DWORD *oldest) { return counts(h, oldest, true); }
+/* write a standalone .evt backup of an open LogFile (CREATE_NEW: fails with ERROR_ALREADY_EXISTS) */
+static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
+{
+    typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto cf = lookup<cf_t>("kernel32", "CreateFileW"); auto wf = lookup<wf_t>("kernel32", "WriteFile"); auto ch = lookup<ch_t>("kernel32", "CloseHandle");
+    if (!cf || !wf || !ch) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    HANDLE b = cf((const WCHAR *)backup, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */, 0x80, NULL);
+    if (b == (HANDLE)(intptr_t)-1) { if (tt_get_last_error() == ERROR_FILE_EXISTS_) tt_set_last_error(ERROR_ALREADY_EXISTS_); return FALSE; }
+    ELFHDR bh = f.h;
+    DWORD live = f.h.EndOffset - f.h.StartOffset;
+    bh.StartOffset = 48; bh.EndOffset = 48 + live;
+    ELFEOF be = eof_of(bh);
+    DWORD w = 0;
+    bool ok = wf(b, &bh, sizeof bh, &w, NULL) && w == sizeof bh;
+    std::vector<uint8_t> buf(1 << 20);
+    for (DWORD d = 0; ok && d < live;) {
+        DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
+        ok = pread_all(f.fd, buf.data(), k, f.h.StartOffset + d) && wf(b, buf.data(), k, &w, NULL) && w == k;
+        d += k;
+    }
+    ok = ok && wf(b, &be, sizeof be, &w, NULL) && w == sizeof be;
+    ch(b);
+    if (!ok) { tt_set_last_error(29 /* ERROR_WRITE_FAULT */); return FALSE; }
+    return TRUE;
+}
 /* the backup is the log as a .evt of its own (header, the records, the end record); an existing file is not
  * replaced (ERROR_ALREADY_EXISTS) */
 static BOOL clear_log(HANDLE h, const char16_t *backup)
 {
     Use u(h);
     EvHandle *e = u.e;
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     LogFile f;
     if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
-    if (backup) {
-        typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        auto cf = lookup<cf_t>("kernel32", "CreateFileW"); auto wf = lookup<wf_t>("kernel32", "WriteFile"); auto ch = lookup<ch_t>("kernel32", "CloseHandle");
-        HANDLE b = cf((const WCHAR *)backup, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */, 0x80, NULL);
-        if (b == (HANDLE)(intptr_t)-1) { if (tt_get_last_error() == ERROR_FILE_EXISTS_) tt_set_last_error(ERROR_ALREADY_EXISTS_); return FALSE; }
-        ELFHDR bh = f.h;
-        DWORD live = f.h.EndOffset - f.h.StartOffset;
-        bh.StartOffset = 48; bh.EndOffset = 48 + live;
-        ELFEOF be = eof_of(bh);
-        DWORD w = 0;
-        bool ok = wf(b, &bh, sizeof bh, &w, NULL) && w == sizeof bh;
-        std::vector<uint8_t> buf(1 << 20);
-        for (DWORD d = 0; ok && d < live;) {
-            DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
-            ok = pread_all(f.fd, buf.data(), k, f.h.StartOffset + d) && wf(b, buf.data(), k, &w, NULL) && w == k;
-            d += k;
-        }
-        ok = ok && wf(b, &be, sizeof be, &w, NULL) && w == sizeof be;
-        ch(b);
-        if (!ok) { tt_set_last_error(29 /* ERROR_WRITE_FAULT */); return FALSE; }
-    }
+    if (backup && !write_backup_file(f, backup)) return FALSE;
     ELFHDR n = f.h;
     n.StartOffset = n.EndOffset = 48;
     n.OldestRecordNumber = n.CurrentRecordNumber;   /* numbers go on, as on Vista and later */
@@ -573,7 +618,119 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
 static WINAPI BOOL tt_ClearEventLogW(HANDLE h, const WCHAR *backup) { return clear_log(h, (const char16_t *)backup); }
 static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup) { tt::A16 b(backup); return clear_log(h, backup ? (const char16_t *)b.c_str() : nullptr); }
 
+static BOOL backup_log(HANDLE h, const char16_t *backup)
+{
+    size_t blen = 0;
+    if (!backup || !tt_safe_wcsnlen((const WCHAR *)backup, 32768, &blen) || blen == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    LogFile f;
+    if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
+    return write_backup_file(f, backup);
+}
+static WINAPI BOOL tt_BackupEventLogW(HANDLE h, const WCHAR *backup) { return backup_log(h, (const char16_t *)backup); }
+static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
+{
+    size_t slen = 0;
+    if (!backup || !tt_safe_strnlen(backup, 1, 32768, &slen) || slen == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::A16 b(backup);
+    return backup_log(h, (const char16_t *)b.c_str());
+}
+
+static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
+{
+    size_t flen = 0;
+    if (!file || !tt_safe_wcsnlen((const WCHAR *)file, 32768, &flen) || flen == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (server) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen((const WCHAR *)server, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+    }
+    tt::U8 u8((const WCHAR *)file);
+    char *upath = tt_win_to_unix(u8.c_str());
+    if (!upath) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    std::string path = upath;
+    free(upath);
+    LogFile f;
+    if (!f.open_backup(path)) { tt_set_last_error(f.err); return NULL; }
+    EvHandle *e = new EvHandle();
+    e->is_backup = true;
+    e->backup_path = std::move(path);
+    e->source = file;
+    e->max = f.h.MaxSize ? f.h.MaxSize : (20u << 20);
+    e->retention = f.h.Retention;
+    tt::ScopedLock l(lock);
+    handles.push_back(e);
+    return (HANDLE)e;
+}
+static WINAPI HANDLE tt_OpenBackupEventLogW(const WCHAR *server, const WCHAR *file)
+{
+    return open_backup_handle((const char16_t *)server, (const char16_t *)file);
+}
+static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file)
+{
+    size_t flen = 0;
+    if (!file || !tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    size_t slen = 0;
+    if (server && !tt_safe_strnlen(server, 1, 260, &slen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    tt::A16 s(server), f(file);
+    return open_backup_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)f.c_str());
+}
+
+static WINAPI BOOL tt_GetEventLogInformation(HANDLE h, DWORD level, void *buf, DWORD size, DWORD *needed)
+{
+    if (level != 0 /* EVENTLOG_FULL_INFO */) { tt_set_last_error(124 /* ERROR_INVALID_LEVEL */); return FALSE; }
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    *needed = sizeof(DWORD);
+    if (size < sizeof(DWORD)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!buf || !tt_mem_writable(buf, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    LogFile f;
+    if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
+    DWORD live = f.h.EndOffset >= f.h.StartOffset ? (f.h.EndOffset - f.h.StartOffset) : 0;
+    DWORD full = (e->retention == 0xFFFFFFFFu && (uint64_t)live + sizeof(ELFHDR) + sizeof(ELFEOF) >= e->max) ? 1u : 0u;
+    memcpy(buf, &full, sizeof(DWORD));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NotifyChangeEventLog(HANDLE h, HANDLE evt)
+{
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::Ref eo = tt::handle(evt, TT_OBJ_EVENT);
+    if (!eo) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_object *old = nullptr;
+    {
+        tt::ScopedLock l(lock);
+        old = e->notify_evt;
+        e->notify_evt = eo.release();
+    }
+    if (old) tt_object_release(old);
+    return TRUE;
+}
+
 TT_EXPORTS("advapi32", eventlog,
     TT_X(RegisterEventSourceW), TT_X(RegisterEventSourceA), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(ReportEventA),
     TT_X(OpenEventLogW), TT_X(OpenEventLogA), TT_X(CloseEventLog), TT_X(ReadEventLogW), TT_X(ReadEventLogA),
-    TT_X(GetNumberOfEventLogRecords), TT_X(GetOldestEventLogRecord), TT_X(ClearEventLogW), TT_X(ClearEventLogA))
+    TT_X(GetNumberOfEventLogRecords), TT_X(GetOldestEventLogRecord), TT_X(ClearEventLogW), TT_X(ClearEventLogA),
+    TT_X(BackupEventLogW), TT_X(BackupEventLogA), TT_X(OpenBackupEventLogW), TT_X(OpenBackupEventLogA),
+    TT_X(GetEventLogInformation), TT_X(NotifyChangeEventLog))

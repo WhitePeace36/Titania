@@ -1,0 +1,972 @@
+/*
+ * crypt32_ext.cpp: extended crypt32 system/physical store registration, CTL usage verification,
+ * key-prov discovery, key identifier properties, I_CertUpdateStore, and I_Crypt* internal helpers.
+ */
+#include "crypt_int.h"
+#include <algorithm>
+#include <openssl/evp.h>
+#include <pthread.h>
+#include <string.h>
+#include <unordered_map>
+
+using namespace cr;
+
+namespace {
+
+template <class F> inline F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+
+constexpr DWORD CERT_SYS_STORE_RELOCATE_FLAG_   = 0x80000000u;
+constexpr DWORD CERT_SYS_STORE_LOC_MASK_        = 0x00FF0000u;
+constexpr DWORD CERT_SYS_STORE_CURRENT_USER_    = 0x00010000u;
+constexpr DWORD CERT_SYS_STORE_LOCAL_MACHINE_   = 0x00020000u;
+constexpr DWORD CERT_SYS_STORE_CURRENT_SERVICE_ = 0x00040000u;
+constexpr DWORD CERT_SYS_STORE_SERVICES_        = 0x00050000u;
+constexpr DWORD CERT_SYS_STORE_USERS_           = 0x00060000u;
+constexpr DWORD CERT_SYS_STORE_CU_GP_           = 0x00070000u;
+constexpr DWORD CERT_SYS_STORE_LM_GP_           = 0x00080000u;
+constexpr DWORD CERT_SYS_STORE_LM_ENT_          = 0x00090000u;
+
+struct CERT_SYS_RELOC_PARA_ { HANDLE hKeyBase; const WCHAR *pwszSystemStore; };
+struct CERT_PHYS_STORE_INFO_ {
+    DWORD cbSize;
+    const char *pszOpenStoreProvider;
+    DWORD dwOpenEncodingType;
+    DWORD dwOpenFlags;
+    BLOB OpenParameters;
+    DWORD dwFlags;
+    DWORD dwPriority;
+};
+struct CERT_SYS_STORE_INFO_ { DWORD cbSize; };
+
+static HANDLE sys_store_root(DWORD flags)
+{
+    DWORD loc = flags & CERT_SYS_STORE_LOC_MASK_;
+    if (loc == CERT_SYS_STORE_LOCAL_MACHINE_ || loc == CERT_SYS_STORE_SERVICES_ ||
+        loc == CERT_SYS_STORE_LM_GP_ || loc == CERT_SYS_STORE_LM_ENT_)
+        return (HANDLE)(LONG_PTR)(int)0x80000002; /* HKLM */
+    if (loc == CERT_SYS_STORE_USERS_)
+        return (HANDLE)(LONG_PTR)(int)0x80000003; /* HKU */
+    return (HANDLE)(LONG_PTR)(int)0x80000001; /* HKCU */
+}
+
+static const char *sys_store_base_path(DWORD flags)
+{
+    DWORD loc = flags & CERT_SYS_STORE_LOC_MASK_;
+    if (loc == CERT_SYS_STORE_CU_GP_ || loc == CERT_SYS_STORE_LM_GP_)
+        return "Software\\Policies\\Microsoft\\SystemCertificates\\";
+    if (loc == CERT_SYS_STORE_LM_ENT_)
+        return "Software\\Microsoft\\EnterpriseCertificates\\";
+    return "Software\\Microsoft\\SystemCertificates\\";
+}
+
+static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std::string &path_out)
+{
+    if (!pv) return false;
+    if (flags & CERT_SYS_STORE_RELOCATE_FLAG_) {
+        if (!tt_mem_readable(pv, sizeof(CERT_SYS_RELOC_PARA_))) return false;
+        CERT_SYS_RELOC_PARA_ rp{};
+        memcpy(&rp, pv, sizeof rp);
+        size_t len = 0;
+        if (!rp.pwszSystemStore || !tt_safe_wcsnlen(rp.pwszSystemStore, 512, &len) || len == 0) return false;
+        root_out = rp.hKeyBase ? rp.hKeyBase : sys_store_root(flags);
+        path_out = w2u(rp.pwszSystemStore);
+        return true;
+    }
+    size_t len = 0;
+    if (!tt_safe_wcsnlen((const WCHAR *)pv, 512, &len) || len == 0) return false;
+    root_out = sys_store_root(flags);
+    path_out = std::string(sys_store_base_path(flags)) + w2u((const WCHAR *)pv);
+    return true;
+}
+
+/* ---- CTL Verification structures ---- */
+struct CTL_ANY_SUBJECT_INFO_ { ALGID SubjectAlgorithm; BLOB SubjectIdentifier; };
+struct CTL_VERIFY_USAGE_PARA_ {
+    DWORD cbSize;
+    BLOB ListIdentifier;
+    DWORD cCtlStore;
+    void **rghCtlStore;
+    DWORD cSignerStore;
+    void **rghSignerStore;
+};
+struct CTL_VERIFY_USAGE_STATUS_ {
+    DWORD cbSize;
+    DWORD dwError;
+    DWORD dwFlags;
+    const CTL_CONTEXT **ppCtl;
+    DWORD dwCtlEntryIndex;
+    const CERT_CONTEXT **ppSigner;
+    DWORD dwSignerIndex;
+};
+
+static bool oid_list_contains(const USAGE &u, const char *oid)
+{
+    if (!oid) return false;
+    for (DWORD i = 0; i < u.cUsageIdentifier; i++) {
+        if (u.rgpszUsageIdentifier && u.rgpszUsageIdentifier[i] && !strcmp(u.rgpszUsageIdentifier[i], oid))
+            return true;
+    }
+    return false;
+}
+
+/* ---- Key Identifier property store ---- */
+pthread_mutex_t keyid_lock = PTHREAD_MUTEX_INITIALIZER;
+struct keyid_key {
+    DWORD flags;
+    std::string id_hex;
+    DWORD prop_id;
+    bool operator==(const keyid_key &o) const { return flags == o.flags && prop_id == o.prop_id && id_hex == o.id_hex; }
+};
+struct keyid_entry { keyid_key k; std::vector<BYTE> data; };
+std::vector<keyid_entry> g_keyid_props;
+
+/* ---- LRU Cache ---- */
+struct lru_entry {
+    DWORD magic = 0x4555524C; /* 'LRUE' */
+    std::vector<BYTE> key;
+    void *data = nullptr;
+};
+struct lru_cache {
+    DWORD magic = 0x4355524C; /* 'LRUC' */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    DWORD max_entries = 128;
+    void (WINAPI *on_removal)(void *, void *) = nullptr;
+    std::vector<lru_entry *> entries;
+};
+pthread_mutex_t lru_table_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<lru_cache *> g_lru_caches;
+
+static bool lru_cache_valid(void *h)
+{
+    tt::ScopedLock lk(lru_table_lock);
+    for (auto *c : g_lru_caches) if (c == h && c->magic == 0x4355524C) return true;
+    return false;
+}
+
+/* ---- Default CryptProv cache ---- */
+pthread_mutex_t defprov_lock = PTHREAD_MUTEX_INITIALIZER;
+ULONG_PTR g_default_prov = 0;
+
+/* ---- OSS Global & ASN.1 Module tables ---- */
+pthread_mutex_t oss_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<void *> g_oss_globals;
+
+struct asn1_mod_slot {
+    bool active = false;
+    void *module = nullptr;
+    void *encoder = nullptr;
+    void *decoder = nullptr;
+};
+pthread_mutex_t asn1_mod_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<asn1_mod_slot> g_asn1_mods;
+
+} // namespace
+
+/* ================================================================== System / Physical Store APIs */
+
+static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreW(const WCHAR *store_name, const BYTE *der, DWORD cb)
+{
+    size_t len = 0;
+    if (!store_name || !tt_safe_wcsnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    auto open_sys = api<void *(WINAPI *)(ULONG_PTR, const WCHAR *)>("crypt32", "CertOpenSystemStoreW");
+    auto add_enc = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddEncodedCertificateToStore");
+    auto close_st = api<BOOL (WINAPI *)(void *, DWORD)>("crypt32", "CertCloseStore");
+    if (!open_sys || !add_enc || !close_st) return fail(E_NOTIMPL_);
+    void *st = open_sys(0, store_name);
+    if (!st) return FALSE;
+    BOOL ok = add_enc(st, 1 /* X509_ASN_ENCODING */, der, cb, 2 /* CERT_STORE_ADD_USE_EXISTING */, nullptr);
+    DWORD err = tt_get_last_error();
+    close_st(st, 0);
+    if (!ok) tt_set_last_error(err);
+    return ok;
+}
+
+static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_name, const BYTE *der, DWORD cb)
+{
+    size_t len = 0;
+    if (!store_name || !tt_safe_strnlen(store_name, 1, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    tt::A16 w(store_name);
+    return tt_CertAddEncodedCertificateToSystemStoreW(w.c_str(), der, cb);
+}
+
+static WINAPI BOOL tt_CertRegisterSystemStore(const void *store, DWORD flags, CERT_SYS_STORE_INFO_ *info, void *reserved)
+{
+    (void)info;
+    if (reserved) return fail(E_INVALIDARG_);
+    HANDLE root = nullptr;
+    std::string sub;
+    if (!extract_sys_store(store, flags, root, sub)) return fail(E_INVALIDARG_);
+    typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *cl_t)(HANDLE);
+    auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
+    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
+    if (!rcreate || !rclose) return fail(E_NOTIMPL_);
+    std::vector<WCHAR> wsub = u2w(sub);
+    HANDLE hk = nullptr;
+    LONG rc = rcreate(root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
+    if (rc != 0 || !hk) return fail((DWORD)rc);
+    rclose(hk);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
+{
+    HANDLE root = nullptr;
+    std::string sub;
+    if (!extract_sys_store(store, flags, root, sub)) return fail(E_INVALIDARG_);
+    typedef LONG (WINAPI *rdt_t)(HANDLE, const WCHAR *);
+    auto rdeltree = api<rdt_t>("advapi32", "RegDeleteTreeW");
+    auto rdelkey = api<rdt_t>("advapi32", "RegDeleteKeyW");
+    if (!rdelkey) return fail(E_NOTIMPL_);
+    std::vector<WCHAR> wsub = u2w(sub);
+    LONG rc = rdeltree ? rdeltree(root, wsub.data()) : rdelkey(root, wsub.data());
+    if (rc != 0) return fail((DWORD)rc);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name,
+                                                const CERT_PHYS_STORE_INFO_ *info, void *reserved)
+{
+    if (reserved || !phys_name || !info || !tt_mem_readable(info, sizeof(DWORD)) || info->cbSize < sizeof(CERT_PHYS_STORE_INFO_) ||
+        !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)))
+        return fail(E_INVALIDARG_);
+    size_t plen = 0;
+    if (!tt_safe_wcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
+    HANDLE root = nullptr;
+    std::string sub;
+    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
+
+    typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *cl_t)(HANDLE);
+    auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
+    auto rset = api<rs_t>("advapi32", "RegSetValueExW");
+    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
+    if (!rcreate || !rset || !rclose) return fail(E_NOTIMPL_);
+
+    std::string full = sub + "\\PhysicalStores\\" + w2u(phys_name);
+    std::vector<WCHAR> wfull = u2w(full);
+    HANDLE hk = nullptr;
+    LONG rc = rcreate(root, wfull.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
+    if (rc != 0 || !hk) return fail((DWORD)rc);
+    rset(hk, (const WCHAR *)u"OpenFlags", 0, 4, (const BYTE *)&info->dwOpenFlags, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"Flags", 0, 4, (const BYTE *)&info->dwFlags, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"Priority", 0, 4, (const BYTE *)&info->dwPriority, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"OpenEncodingType", 0, 4, (const BYTE *)&info->dwOpenEncodingType, sizeof(DWORD));
+    rclose(hk);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
+{
+    size_t plen = 0;
+    if (!phys_name || !tt_safe_wcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
+    HANDLE root = nullptr;
+    std::string sub;
+    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
+    typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
+    auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
+    if (!rdel) return fail(E_NOTIMPL_);
+    std::string full = sub + "\\PhysicalStores\\" + w2u(phys_name);
+    std::vector<WCHAR> wfull = u2w(full);
+    LONG rc = rdel(root, wfull.data());
+    if (rc != 0) return fail((DWORD)rc);
+    return TRUE;
+}
+
+typedef BOOL (WINAPI *enum_phys_cb)(const void *pvSys, DWORD dwFlags, const WCHAR *pwszStore,
+                                    CERT_PHYS_STORE_INFO_ *pInfo, void *pvReserved, void *pvArg);
+
+static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, void *arg, enum_phys_cb cb)
+{
+    if (!cb) return fail(E_INVALIDARG_);
+    HANDLE root = nullptr;
+    std::string sub;
+    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
+
+    struct phys_rec { std::vector<WCHAR> name; CERT_PHYS_STORE_INFO_ info; };
+    std::vector<phys_rec> recs;
+
+    /* Always include the .Default registry physical store */
+    {
+        phys_rec def{};
+        def.name = u2w(".Default");
+        def.info.cbSize = sizeof(def.info);
+        def.info.pszOpenStoreProvider = (const char *)13 /* CERT_STORE_PROV_SYSTEM_REGISTRY_W */;
+        def.info.dwPriority = 0;
+        recs.push_back(std::move(def));
+    }
+
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *re_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+    typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rc_t)(HANDLE);
+    auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+    auto renum = api<re_t>("advapi32", "RegEnumKeyExW");
+    auto rquery = api<rq_t>("advapi32", "RegQueryValueExW");
+    auto rclose = api<rc_t>("advapi32", "RegCloseKey");
+    if (ropen && renum && rclose) {
+        std::vector<WCHAR> wphys = u2w(sub + "\\PhysicalStores");
+        HANDLE hk = nullptr;
+        if (ropen(root, wphys.data(), 0, 0x20019, &hk) == 0 && hk) {
+            for (DWORD i = 0;; i++) {
+                WCHAR nm[256] = {};
+                DWORD nl = 256;
+                if (renum(hk, i, nm, &nl, nullptr, nullptr, nullptr, nullptr) != 0) break;
+                if (!wicmp(nm, (const WCHAR *)u".Default")) continue;
+                phys_rec r{};
+                r.name.assign(nm, nm + nl + 1);
+                r.name.back() = 0;
+                r.info.cbSize = sizeof(r.info);
+                r.info.pszOpenStoreProvider = (const char *)13;
+                HANDLE sk = nullptr;
+                if (rquery && ropen(hk, nm, 0, 0x20019, &sk) == 0 && sk) {
+                    DWORD t = 0, cb_sz = sizeof(DWORD);
+                    rquery(sk, (const WCHAR *)u"OpenFlags", nullptr, &t, (BYTE *)&r.info.dwOpenFlags, &cb_sz);
+                    cb_sz = sizeof(DWORD);
+                    rquery(sk, (const WCHAR *)u"Flags", nullptr, &t, (BYTE *)&r.info.dwFlags, &cb_sz);
+                    cb_sz = sizeof(DWORD);
+                    rquery(sk, (const WCHAR *)u"Priority", nullptr, &t, (BYTE *)&r.info.dwPriority, &cb_sz);
+                    cb_sz = sizeof(DWORD);
+                    rquery(sk, (const WCHAR *)u"OpenEncodingType", nullptr, &t, (BYTE *)&r.info.dwOpenEncodingType, &cb_sz);
+                    rclose(sk);
+                }
+                recs.push_back(std::move(r));
+            }
+            rclose(hk);
+        }
+    }
+
+    for (auto &r : recs) {
+        if (!cb(sys_store, flags, r.name.data(), &r.info, nullptr, arg)) return FALSE;
+    }
+    return TRUE;
+}
+
+/* ================================================================== CertVerifyCTLUsage */
+
+static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj, const USAGE *subj_usage,
+                                         DWORD flags, const CTL_VERIFY_USAGE_PARA_ *para,
+                                         CTL_VERIFY_USAGE_STATUS_ *status)
+{
+    (void)flags;
+    if (!subj || !subj_usage || !para || !status ||
+        !tt_mem_readable(subj_usage, sizeof(USAGE)) ||
+        !tt_mem_readable(para, sizeof(DWORD)) || para->cbSize < sizeof(CTL_VERIFY_USAGE_PARA_) ||
+        !tt_mem_readable(para, sizeof(CTL_VERIFY_USAGE_PARA_)) ||
+        !tt_mem_writable(status, sizeof(DWORD)) || status->cbSize < sizeof(CTL_VERIFY_USAGE_STATUS_) ||
+        !tt_mem_writable(status, sizeof(CTL_VERIFY_USAGE_STATUS_)))
+        return fail(E_INVALIDARG_);
+
+    if (!(enc & 0xFFFFu)) return fail(E_UNEXPECTED_ENCODING);
+
+    if (subj_usage->cUsageIdentifier > 1024) return fail(E_INVALIDARG_);
+    if (subj_usage->cUsageIdentifier > 0) {
+        if (!subj_usage->rgpszUsageIdentifier ||
+            !tt_mem_readable(subj_usage->rgpszUsageIdentifier, subj_usage->cUsageIdentifier * sizeof(char *)))
+            return fail(E_INVALIDARG_);
+        for (DWORD u = 0; u < subj_usage->cUsageIdentifier; u++) {
+            size_t ulen = 0;
+            if (!subj_usage->rgpszUsageIdentifier[u] || !tt_safe_strnlen(subj_usage->rgpszUsageIdentifier[u], 1, 512, &ulen))
+                return fail(E_INVALIDARG_);
+        }
+    }
+    if (para->ListIdentifier.cbData > 0) {
+        if (para->ListIdentifier.cbData > 65536 || !para->ListIdentifier.pbData ||
+            !tt_mem_readable(para->ListIdentifier.pbData, para->ListIdentifier.cbData))
+            return fail(E_INVALIDARG_);
+    }
+
+    status->dwError = E_NOT_FOUND;
+    status->dwFlags = 0;
+    status->dwCtlEntryIndex = 0;
+    status->dwSignerIndex = 0;
+    if (status->ppCtl && tt_mem_writable(status->ppCtl, sizeof(void *))) *status->ppCtl = nullptr;
+    if (status->ppSigner && tt_mem_writable(status->ppSigner, sizeof(void *))) *status->ppSigner = nullptr;
+
+    /* Compute subject identifier bytes */
+    std::vector<BYTE> subj_sha1, subj_md5, subj_raw;
+    if (subj_type == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+        if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
+        const auto *cc = (const CERT_CONTEXT *)subj;
+        if (!cc->pbCertEncoded || !cc->cbCertEncoded || !tt_mem_readable(cc->pbCertEncoded, cc->cbCertEncoded))
+            return fail(E_INVALIDARG_);
+        subj_sha1.resize(20);
+        unsigned int dlen = 20;
+        EVP_Digest(cc->pbCertEncoded, cc->cbCertEncoded, subj_sha1.data(), &dlen, EVP_sha1(), nullptr);
+        subj_md5.resize(16);
+        dlen = 16;
+        EVP_Digest(cc->pbCertEncoded, cc->cbCertEncoded, subj_md5.data(), &dlen, EVP_md5(), nullptr);
+    } else if (subj_type == 2 /* CTL_ANY_SUBJECT_TYPE */) {
+        if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_))) return fail(E_INVALIDARG_);
+        const auto *any = (const CTL_ANY_SUBJECT_INFO_ *)subj;
+        if (!any->SubjectIdentifier.pbData || !any->SubjectIdentifier.cbData ||
+            !tt_mem_readable(any->SubjectIdentifier.pbData, any->SubjectIdentifier.cbData))
+            return fail(E_INVALIDARG_);
+        subj_raw.assign(any->SubjectIdentifier.pbData, any->SubjectIdentifier.pbData + any->SubjectIdentifier.cbData);
+    } else {
+        return fail(E_INVALIDARG_);
+    }
+
+    /* Gather stores to search */
+    std::vector<void *> stores;
+    void *owned_trust = nullptr;
+    if (para->cCtlStore > 0) {
+        if (para->cCtlStore > 256 || !para->rghCtlStore || !tt_mem_readable(para->rghCtlStore, para->cCtlStore * sizeof(void *)))
+            return fail(E_INVALIDARG_);
+        for (DWORD i = 0; i < para->cCtlStore; i++) if (para->rghCtlStore[i]) stores.push_back(para->rghCtlStore[i]);
+    } else {
+        owned_trust = system_store_open("Trust");
+        if (owned_trust) stores.push_back(owned_trust);
+    }
+
+    auto enum_ctls = api<const CTL_CONTEXT *(WINAPI *)(void *, const CTL_CONTEXT *)>("crypt32", "CertEnumCTLsInStore");
+    auto dup_ctl = api<const CTL_CONTEXT *(WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertDuplicateCTLContext");
+    auto free_ctl = api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertFreeCTLContext");
+    bool matched = false;
+
+    if (enum_ctls && dup_ctl && free_ctl) {
+        for (void *st : stores) {
+            if (!safe_store_is(st)) continue;
+            const CTL_CONTEXT *ctl = nullptr;
+            while ((ctl = enum_ctls(st, ctl)) != nullptr) {
+                if (!ctl->pCtlInfo) continue;
+                const CTL_INFO *ci = ctl->pCtlInfo;
+                /* Check list identifier if requested */
+                if (para->ListIdentifier.cbData > 0) {
+                    if (ci->ListIdentifier.cbData != para->ListIdentifier.cbData ||
+                        memcmp(ci->ListIdentifier.pbData, para->ListIdentifier.pbData, para->ListIdentifier.cbData) != 0)
+                        continue;
+                }
+                /* Check all requested usage OIDs are present in CTL's SubjectUsage */
+                bool usage_ok = true;
+                for (DWORD u = 0; u < subj_usage->cUsageIdentifier; u++) {
+                    if (!oid_list_contains(ci->SubjectUsage, subj_usage->rgpszUsageIdentifier[u])) {
+                        usage_ok = false;
+                        break;
+                    }
+                }
+                if (!usage_ok) continue;
+                /* Search CTL entries for subject identifier */
+                for (DWORD idx = 0; idx < ci->cCTLEntry; idx++) {
+                    const BLOB &id = ci->rgCTLEntry[idx].SubjectIdentifier;
+                    bool hit = false;
+                    if (subj_type == 1) {
+                        if (id.cbData == 20 && memcmp(id.pbData, subj_sha1.data(), 20) == 0) hit = true;
+                        else if (id.cbData == 16 && memcmp(id.pbData, subj_md5.data(), 16) == 0) hit = true;
+                    } else {
+                        if (id.cbData == subj_raw.size() && memcmp(id.pbData, subj_raw.data(), id.cbData) == 0) hit = true;
+                    }
+                    if (hit) {
+                        status->dwError = 0;
+                        status->dwCtlEntryIndex = idx;
+                        if (status->ppCtl && tt_mem_writable(status->ppCtl, sizeof(void *)))
+                            *status->ppCtl = dup_ctl(ctl);
+                        matched = true;
+                        free_ctl(ctl);
+                        break;
+                    }
+                }
+                if (matched) break;
+            }
+            if (matched) break;
+        }
+    }
+    if (owned_trust) store_close(owned_trust);
+    if (!matched) return fail(E_NOT_FOUND);
+    return TRUE;
+}
+
+/* ================================================================== CryptFindCertificateKeyProvInfo */
+
+static WINAPI BOOL tt_CryptFindCertificateKeyProvInfo(const CERT_CONTEXT *cert, DWORD flags, void *reserved)
+{
+    if (reserved || !cert || !tt_mem_readable(cert, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
+    auto acq = api<BOOL (WINAPI *)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *)>("crypt32", "CryptAcquireCertificatePrivateKey");
+    if (!acq) return fail(E_NO_KEY_PROPERTY);
+    ULONG_PTR hprov = 0;
+    DWORD spec = 0;
+    BOOL caller_free = FALSE;
+    DWORD acq_flags = 0x00000040u /* CRYPT_ACQUIRE_SILENT_FLAG */ | 0x00020000u /* CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG */;
+    if (flags & 0x00000001u /* CRYPT_FIND_USER_KEYSET_FLAG */) {}
+    if (acq(cert, acq_flags, nullptr, &hprov, &spec, &caller_free)) {
+        if (caller_free && hprov) {
+            if (spec == 0xFFFFFFFFu /* CERT_NCRYPT_KEY_SPEC */) {
+                auto nf = api<LONG (WINAPI *)(ULONG_PTR)>("ncrypt", "NCryptFreeObject");
+                if (nf) nf(hprov);
+            } else {
+                auto rel = api<BOOL (WINAPI *)(ULONG_PTR, DWORD)>("advapi32", "CryptReleaseContext");
+                if (rel) rel(hprov, 0);
+            }
+        }
+        return TRUE;
+    }
+    return fail(E_NO_KEY_PROPERTY);
+}
+
+/* ================================================================== CryptSetKeyIdentifierProperty */
+
+static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD prop_id, DWORD flags,
+                                                    const WCHAR *computer, void *reserved, const void *data)
+{
+    (void)computer;
+    if (reserved || !key_id || !tt_mem_readable(key_id, sizeof(BLOB)) ||
+        key_id->cbData == 0 || key_id->cbData > 1024 || !key_id->pbData ||
+        !tt_mem_readable(key_id->pbData, key_id->cbData))
+        return fail(E_INVALIDARG_);
+    static const char hx[] = "0123456789ABCDEF";
+    std::string id_hex;
+    id_hex.reserve(key_id->cbData * 2);
+    for (DWORD i = 0; i < key_id->cbData; i++) {
+        id_hex.push_back(hx[key_id->pbData[i] >> 4]);
+        id_hex.push_back(hx[key_id->pbData[i] & 15]);
+    }
+    keyid_key k{ flags & 0x00FF0000u, std::move(id_hex), prop_id };
+
+    if (!data) {
+        tt::ScopedLock lk(keyid_lock);
+        for (size_t i = 0; i < g_keyid_props.size(); i++) {
+            if (g_keyid_props[i].k == k) {
+                g_keyid_props.erase(g_keyid_props.begin() + (long)i);
+                return TRUE;
+            }
+        }
+        return TRUE;
+    }
+    if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
+    BLOB b{};
+    memcpy(&b, data, sizeof b);
+    if (b.cbData > 65536 || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
+        return fail(E_INVALIDARG_);
+
+    tt::ScopedLock lk(keyid_lock);
+    for (auto &e : g_keyid_props) {
+        if (e.k == k) {
+            e.data.assign(b.pbData, b.pbData + b.cbData);
+            return TRUE;
+        }
+    }
+    g_keyid_props.push_back({ std::move(k), b.cbData ? std::vector<BYTE>(b.pbData, b.pbData + b.cbData) : std::vector<BYTE>() });
+    return TRUE;
+}
+
+/* ================================================================== I_CertUpdateStore */
+
+static WINAPI BOOL tt_I_CertUpdateStore(void *store1, void *store2, DWORD flags, void *reserved)
+{
+    (void)flags; (void)reserved;
+    if (!safe_store_is(store1) || !safe_store_is(store2)) return fail(E_INVALIDARG_);
+
+    auto enum_cert = api<const CERT_CONTEXT *(WINAPI *)(void *, const CERT_CONTEXT *)>("crypt32", "CertEnumCertificatesInStore");
+    auto dup_cert  = api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext");
+    auto del_cert  = api<BOOL (WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDeleteCertificateFromStore");
+    auto add_cert  = api<BOOL (WINAPI *)(void *, const CERT_CONTEXT *, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddCertificateContextToStore");
+    if (enum_cert && dup_cert && del_cert && add_cert) {
+        std::vector<const CERT_CONTEXT *> to_del;
+        const CERT_CONTEXT *c = nullptr;
+        while ((c = enum_cert(store1, c)) != nullptr) {
+            if (!store_has_cert(store2, c)) to_del.push_back(dup_cert(c));
+        }
+        for (const CERT_CONTEXT *d : to_del) del_cert(d);
+        c = nullptr;
+        while ((c = enum_cert(store2, c)) != nullptr)
+            add_cert(store1, c, 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
+    }
+
+    auto enum_crl = api<const CRL_CONTEXT *(WINAPI *)(void *, const CRL_CONTEXT *)>("crypt32", "CertEnumCRLsInStore");
+    auto dup_crl  = api<const CRL_CONTEXT *(WINAPI *)(const CRL_CONTEXT *)>("crypt32", "CertDuplicateCRLContext");
+    auto del_crl  = api<BOOL (WINAPI *)(const CRL_CONTEXT *)>("crypt32", "CertDeleteCRLFromStore");
+    auto add_crl  = api<BOOL (WINAPI *)(void *, const CRL_CONTEXT *, DWORD, const CRL_CONTEXT **)>("crypt32", "CertAddCRLContextToStore");
+    if (enum_crl && dup_crl && del_crl && add_crl) {
+        std::vector<const CRL_CONTEXT *> s2_crls = store_crls(store2);
+        std::vector<const CRL_CONTEXT *> to_del;
+        const CRL_CONTEXT *r = nullptr;
+        while ((r = enum_crl(store1, r)) != nullptr) {
+            bool found = false;
+            for (const CRL_CONTEXT *x : s2_crls) {
+                if (x->cbCrlEncoded == r->cbCrlEncoded && memcmp(x->pbCrlEncoded, r->pbCrlEncoded, r->cbCrlEncoded) == 0) {
+                    found = true; break;
+                }
+            }
+            if (!found) to_del.push_back(dup_crl(r));
+        }
+        for (const CRL_CONTEXT *d : to_del) del_crl(d);
+        for (const CRL_CONTEXT *x : s2_crls) {
+            add_crl(store1, x, 3, nullptr);
+            crl_free(x);
+        }
+    }
+
+    auto enum_ctl = api<const CTL_CONTEXT *(WINAPI *)(void *, const CTL_CONTEXT *)>("crypt32", "CertEnumCTLsInStore");
+    auto dup_ctl  = api<const CTL_CONTEXT *(WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertDuplicateCTLContext");
+    auto del_ctl  = api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertDeleteCTLFromStore");
+    auto add_ctl  = api<BOOL (WINAPI *)(void *, const CTL_CONTEXT *, DWORD, const CTL_CONTEXT **)>("crypt32", "CertAddCTLContextToStore");
+    auto free_ctl = api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertFreeCTLContext");
+    if (enum_ctl && dup_ctl && del_ctl && add_ctl && free_ctl) {
+        std::vector<const CTL_CONTEXT *> s2_ctls;
+        const CTL_CONTEXT *t = nullptr;
+        while ((t = enum_ctl(store2, t)) != nullptr) s2_ctls.push_back(dup_ctl(t));
+        std::vector<const CTL_CONTEXT *> to_del;
+        t = nullptr;
+        while ((t = enum_ctl(store1, t)) != nullptr) {
+            bool found = false;
+            for (const CTL_CONTEXT *x : s2_ctls) {
+                if (x->cbCtlEncoded == t->cbCtlEncoded && memcmp(x->pbCtlEncoded, t->pbCtlEncoded, t->cbCtlEncoded) == 0) {
+                    found = true; break;
+                }
+            }
+            if (!found) to_del.push_back(dup_ctl(t));
+        }
+        for (const CTL_CONTEXT *d : to_del) del_ctl(d);
+        for (const CTL_CONTEXT *x : s2_ctls) {
+            add_ctl(store1, x, 3, nullptr);
+            free_ctl(x);
+        }
+    }
+    return TRUE;
+}
+
+/* ================================================================== I_Crypt* TLS */
+
+static WINAPI DWORD tt_I_CryptAllocTls(void)
+{
+    auto fn = api<DWORD (WINAPI *)(void)>("kernel32", "TlsAlloc");
+    return fn ? fn() : 0xFFFFFFFFu;
+}
+
+static WINAPI void *tt_I_CryptGetTls(DWORD idx)
+{
+    auto fn = api<void *(WINAPI *)(DWORD)>("kernel32", "TlsGetValue");
+    return fn ? fn(idx) : nullptr;
+}
+
+static WINAPI BOOL tt_I_CryptSetTls(DWORD idx, void *val)
+{
+    auto fn = api<BOOL (WINAPI *)(DWORD, void *)>("kernel32", "TlsSetValue");
+    return fn ? fn(idx, val) : FALSE;
+}
+
+static WINAPI void *tt_I_CryptDetachTls(DWORD idx)
+{
+    void *v = tt_I_CryptGetTls(idx);
+    tt_I_CryptSetTls(idx, nullptr);
+    return v;
+}
+
+static WINAPI BOOL tt_I_CryptFreeTls(DWORD idx, DWORD reserved)
+{
+    (void)reserved;
+    auto fn = api<BOOL (WINAPI *)(DWORD)>("kernel32", "TlsFree");
+    BOOL ok = fn ? fn(idx) : FALSE;
+    if (!ok) tt_set_last_error(E_INVALIDARG_);
+    return ok;
+}
+
+/* ================================================================== I_Crypt* LRU Cache */
+
+struct LRU_CONFIG_ {
+    DWORD dwFlags;
+    void *pfnHash;
+    void (WINAPI *pfnOnRemoval)(void *, void *);
+    DWORD cBuckets;
+    DWORD cMaxEntries;
+};
+
+static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
+{
+    if (!config || !out || !tt_mem_readable(config, 20) || !tt_mem_writable(out, sizeof(void *)))
+        return fail(E_INVALIDARG_);
+    auto *c = new lru_cache();
+    if (tt_mem_readable(config, sizeof(LRU_CONFIG_))) {
+        LRU_CONFIG_ cfg{};
+        memcpy(&cfg, config, sizeof cfg);
+        if (cfg.cMaxEntries > 0 && cfg.cMaxEntries <= 65536) c->max_entries = cfg.cMaxEntries;
+        c->on_removal = cfg.pfnOnRemoval;
+    }
+    {
+        tt::ScopedLock lk(lru_table_lock);
+        g_lru_caches.push_back(c);
+    }
+    *out = c;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptCreateLruEntry(void *h, ULONG_PTR id_ptr, ULONG_PTR data_ptr)
+{
+    if (!lru_cache_valid(h)) return fail(E_INVALIDARG_);
+    auto *c = (lru_cache *)h;
+    const BLOB *id = (const BLOB *)id_ptr;
+    std::vector<BYTE> key;
+    if (id && tt_mem_readable(id, sizeof(BLOB)) && id->cbData > 0 && id->cbData <= 65536 &&
+        id->pbData && tt_mem_readable(id->pbData, id->cbData)) {
+        key.assign(id->pbData, id->pbData + id->cbData);
+    } else {
+        key.resize(sizeof(ULONG_PTR));
+        memcpy(key.data(), &id_ptr, sizeof(ULONG_PTR));
+    }
+    auto *e = new lru_entry();
+    e->key = std::move(key);
+    e->data = (void *)data_ptr;
+    lru_entry *evicted = nullptr;
+    void (WINAPI *on_rem)(void *, void *) = nullptr;
+    {
+        tt::ScopedLock lk(c->lock);
+        c->entries.push_back(e);
+        if (c->entries.size() > c->max_entries) {
+            evicted = c->entries.front();
+            c->entries.erase(c->entries.begin());
+            on_rem = c->on_removal;
+        }
+    }
+    if (evicted) {
+        if (on_rem) on_rem(evicted->data, nullptr);
+        evicted->magic = 0;
+        delete evicted;
+    }
+    return TRUE;
+}
+
+static WINAPI void *tt_I_CryptFindLruEntry(ULONG_PTR h_arg, ULONG_PTR id_arg)
+{
+    void *h = (void *)h_arg;
+    if (!lru_cache_valid(h)) return nullptr;
+    auto *c = (lru_cache *)h;
+    const BLOB *id = (const BLOB *)id_arg;
+    std::vector<BYTE> key;
+    if (id && tt_mem_readable(id, sizeof(BLOB)) && id->cbData > 0 && id->cbData <= 65536 &&
+        id->pbData && tt_mem_readable(id->pbData, id->cbData)) {
+        key.assign(id->pbData, id->pbData + id->cbData);
+    } else {
+        key.resize(sizeof(ULONG_PTR));
+        memcpy(key.data(), &id_arg, sizeof(ULONG_PTR));
+    }
+    tt::ScopedLock lk(c->lock);
+    for (auto *e : c->entries) {
+        if (e->key == key) return e;
+    }
+    return nullptr;
+}
+
+static WINAPI void *tt_I_CryptFindLruEntryData(ULONG_PTR h_arg, ULONG_PTR id_arg, ULONG_PTR entry_out_arg)
+{
+    void *found = tt_I_CryptFindLruEntry(h_arg, id_arg);
+    if (entry_out_arg && tt_mem_writable((void *)entry_out_arg, sizeof(void *)))
+        *(void **)entry_out_arg = found;
+    return found ? ((lru_entry *)found)->data : nullptr;
+}
+
+static WINAPI DWORD tt_I_CryptFlushLruCache(void *h, ULONG_PTR flags, ULONG_PTR reserved)
+{
+    (void)flags; (void)reserved;
+    if (!lru_cache_valid(h)) return 0;
+    auto *c = (lru_cache *)h;
+    std::vector<lru_entry *> gone;
+    void (WINAPI *on_rem)(void *, void *) = nullptr;
+    {
+        tt::ScopedLock lk(c->lock);
+        gone.swap(c->entries);
+        on_rem = c->on_removal;
+    }
+    for (auto *e : gone) {
+        if (on_rem) on_rem(e->data, nullptr);
+        e->magic = 0;
+        delete e;
+    }
+    return 0;
+}
+
+static WINAPI void *tt_I_CryptFreeLruCache(void *h, ULONG_PTR flags, ULONG_PTR reserved)
+{
+    (void)flags; (void)reserved;
+    lru_cache *gone = nullptr;
+    {
+        tt::ScopedLock lk(lru_table_lock);
+        for (auto it = g_lru_caches.begin(); it != g_lru_caches.end(); ++it) {
+            if (*it == h && (*it)->magic == 0x4355524C) {
+                gone = *it;
+                g_lru_caches.erase(it);
+                break;
+            }
+        }
+    }
+    if (!gone) return nullptr;
+    std::vector<lru_entry *> entries;
+    void (WINAPI *on_rem)(void *, void *) = nullptr;
+    {
+        tt::ScopedLock lk(gone->lock);
+        entries.swap(gone->entries);
+        on_rem = gone->on_removal;
+    }
+    for (auto *e : entries) {
+        if (on_rem) on_rem(e->data, nullptr);
+        e->magic = 0;
+        delete e;
+    }
+    gone->magic = 0;
+    delete gone;
+    return nullptr;
+}
+
+/* ================================================================== I_CryptGetDefaultCryptProv / Registry / OSS / ASN1 */
+
+static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProv(DWORD algid)
+{
+    (void)algid;
+    auto acq = api<BOOL (WINAPI *)(ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD)>("advapi32", "CryptAcquireContextW");
+    auto addref = api<BOOL (WINAPI *)(ULONG_PTR, DWORD *, DWORD)>("advapi32", "CryptContextAddRef");
+    if (!acq || !addref) { tt_set_last_error(E_INVALIDARG_); return 0; }
+    tt::ScopedLock lk(defprov_lock);
+    if (!g_default_prov) {
+        if (!acq(&g_default_prov, nullptr, nullptr, 24 /* PROV_RSA_AES */, 0xF0000000u /* CRYPT_VERIFYCONTEXT */)) {
+            if (!acq(&g_default_prov, nullptr, nullptr, 1 /* PROV_RSA_FULL */, 0xF0000000u)) {
+                tt_set_last_error(E_INVALIDARG_);
+                return 0;
+            }
+        }
+    }
+    addref(g_default_prov, nullptr, 0);
+    return g_default_prov;
+}
+
+static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WCHAR *name, DWORD *val)
+{
+    if (!val || !tt_mem_writable(val, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    *val = 0;
+    size_t nlen = 0;
+    if (!name || !tt_safe_wcsnlen(name, 256, &nlen) || nlen == 0) return FALSE;
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rc_t)(HANDLE);
+    auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+    auto rquery = api<rq_t>("advapi32", "RegQueryValueExW");
+    auto rclose = api<rc_t>("advapi32", "RegCloseKey");
+    if (!ropen || !rquery || !rclose) return FALSE;
+    HANDLE hk = nullptr;
+    if (ropen((HANDLE)(LONG_PTR)(int)0x80000002,
+              (const WCHAR *)u"Software\\Policies\\Microsoft\\SystemCertificates\\TrustedPublisher\\Safer",
+              0, 0x20019, &hk) != 0 || !hk)
+        return FALSE;
+    DWORD type = 0, cb = sizeof(DWORD);
+    BOOL ok = rquery(hk, name, nullptr, &type, (BYTE *)val, &cb) == 0 && type == 4 && cb == sizeof(DWORD);
+    rclose(hk);
+    return ok;
+}
+
+static WINAPI DWORD tt_I_CryptInstallOssGlobal(ULONG_PTR pglobal, DWORD flags, ULONG_PTR reserved)
+{
+    (void)flags; (void)reserved;
+    tt::ScopedLock lk(oss_lock);
+    g_oss_globals.push_back((void *)pglobal);
+    return (DWORD)g_oss_globals.size();
+}
+
+static WINAPI void *tt_I_CryptGetOssGlobal(DWORD handle)
+{
+    tt::ScopedLock lk(oss_lock);
+    if (handle == 0 || handle > g_oss_globals.size()) return nullptr;
+    return g_oss_globals[handle - 1];
+}
+
+static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void *reserved)
+{
+    (void)flags; (void)reserved;
+    if (!pModule) return 0;
+    tt::ScopedLock lk(asn1_mod_lock);
+    for (size_t i = 0; i < g_asn1_mods.size(); i++) {
+        if (!g_asn1_mods[i].active) {
+            g_asn1_mods[i] = { true, pModule, nullptr, nullptr };
+            return (DWORD)(i + 1);
+        }
+    }
+    g_asn1_mods.push_back({ true, pModule, nullptr, nullptr });
+    return (DWORD)g_asn1_mods.size();
+}
+
+static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
+{
+    void *enc = nullptr, *dec = nullptr;
+    {
+        tt::ScopedLock lk(asn1_mod_lock);
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) return fail(E_INVALIDARG_);
+        enc = g_asn1_mods[h - 1].encoder;
+        dec = g_asn1_mods[h - 1].decoder;
+        g_asn1_mods[h - 1] = {};
+    }
+    if (enc) {
+        auto fn = api<void (WINAPI *)(void *)>("msasn1", "ASN1_CloseEncoder");
+        if (fn) fn(enc);
+    }
+    if (dec) {
+        auto fn = api<void (WINAPI *)(void *)>("msasn1", "ASN1_CloseDecoder");
+        if (fn) fn(dec);
+    }
+    return TRUE;
+}
+
+static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
+{
+    void *mod = nullptr;
+    {
+        tt::ScopedLock lk(asn1_mod_lock);
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) return nullptr;
+        if (g_asn1_mods[h - 1].encoder) return g_asn1_mods[h - 1].encoder;
+        mod = g_asn1_mods[h - 1].module;
+    }
+    typedef int (WINAPI *ce_t)(void *, void **, BYTE *, ULONG, void *);
+    auto ce = api<ce_t>("msasn1", "ASN1_CreateEncoder");
+    if (!ce) return nullptr;
+    void *enc = nullptr;
+    if (ce(mod, &enc, nullptr, 0, nullptr) != 0 || !enc) return nullptr;
+    tt::ScopedLock lk(asn1_mod_lock);
+    if (h <= g_asn1_mods.size() && g_asn1_mods[h - 1].active && !g_asn1_mods[h - 1].encoder) {
+        g_asn1_mods[h - 1].encoder = enc;
+        return enc;
+    }
+    void *existing = (h <= g_asn1_mods.size() && g_asn1_mods[h - 1].active) ? g_asn1_mods[h - 1].encoder : nullptr;
+    if (existing != enc) {
+        auto cl = api<void (WINAPI *)(void *)>("msasn1", "ASN1_CloseEncoder");
+        if (cl) cl(enc);
+    }
+    return existing;
+}
+
+static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
+{
+    void *mod = nullptr;
+    {
+        tt::ScopedLock lk(asn1_mod_lock);
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) return nullptr;
+        if (g_asn1_mods[h - 1].decoder) return g_asn1_mods[h - 1].decoder;
+        mod = g_asn1_mods[h - 1].module;
+    }
+    typedef int (WINAPI *cd_t)(void *, void **, BYTE *, ULONG, void *);
+    auto cd = api<cd_t>("msasn1", "ASN1_CreateDecoder");
+    if (!cd) return nullptr;
+    void *dec = nullptr;
+    if (cd(mod, &dec, nullptr, 0, nullptr) != 0 || !dec) return nullptr;
+    tt::ScopedLock lk(asn1_mod_lock);
+    if (h <= g_asn1_mods.size() && g_asn1_mods[h - 1].active && !g_asn1_mods[h - 1].decoder) {
+        g_asn1_mods[h - 1].decoder = dec;
+        return dec;
+    }
+    void *existing = (h <= g_asn1_mods.size() && g_asn1_mods[h - 1].active) ? g_asn1_mods[h - 1].decoder : nullptr;
+    if (existing != dec) {
+        auto cl = api<void (WINAPI *)(void *)>("msasn1", "ASN1_CloseDecoder");
+        if (cl) cl(dec);
+    }
+    return existing;
+}
+
+TT_EXPORTS("crypt32", crypt32_ext,
+    TT_X(CertAddEncodedCertificateToSystemStoreA), TT_X(CertAddEncodedCertificateToSystemStoreW),
+    TT_X(CertRegisterSystemStore), TT_X(CertUnregisterSystemStore),
+    TT_X(CertRegisterPhysicalStore), TT_X(CertUnregisterPhysicalStore), TT_X(CertEnumPhysicalStore),
+    TT_X(CertVerifyCTLUsage), TT_X(CryptFindCertificateKeyProvInfo), TT_X(CryptSetKeyIdentifierProperty),
+    TT_X(I_CertUpdateStore),
+    TT_X(I_CryptAllocTls), TT_X(I_CryptDetachTls), TT_X(I_CryptGetTls), TT_X(I_CryptSetTls), TT_X(I_CryptFreeTls),
+    TT_X(I_CryptCreateLruCache), TT_X(I_CryptCreateLruEntry), TT_X(I_CryptFindLruEntry),
+    TT_X(I_CryptFindLruEntryData), TT_X(I_CryptFlushLruCache), TT_X(I_CryptFreeLruCache),
+    TT_X(I_CryptGetDefaultCryptProv), TT_X(I_CryptReadTrustedPublisherDWORDValueFromRegistry),
+    TT_X(I_CryptInstallOssGlobal), TT_X(I_CryptGetOssGlobal),
+    TT_X(I_CryptInstallAsn1Module), TT_X(I_CryptUninstallAsn1Module),
+    TT_X(I_CryptGetAsn1Decoder), TT_X(I_CryptGetAsn1Encoder))

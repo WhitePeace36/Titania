@@ -271,3 +271,6 @@ src/shell32_pidl.cpp    ^(p3_shell32_444|filedlg|shelllink|shfileop|shelldefault
 src/shell32_fs.cpp      ^(p3_shell32_444|shfileop|shlwapi|registry|export_parity|builtin)\b
 src/shell32_ui.cpp      ^(p3_shell32_444|filedlg|shfileop|shelldefaults|trayicon|oledrag|export_parity|builtin)\b
 tests/p3_shell32_444.c  ^p3_shell32_444\b
+src/advapi32_ext.cpp    ^(p3_sec_442|security|services|eventlog|credman|export_parity|builtin)\b
+src/crypt32_ext.cpp     ^(p3_sec_442|crypt32|Authenticode|export_parity|builtin)\b
+tests/p3_sec_442.c      ^p3_sec_442\b

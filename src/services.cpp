@@ -1328,6 +1328,200 @@ static WINAPI BOOL tt_SetServiceBits(void *h, DWORD bits, BOOL set, BOOL immedia
     r->bits = set ? r->bits | bits : r->bits & ~bits;
     return TRUE;
 }
+/* ---- SCM database lock (LockServiceDatabase / UnlockServiceDatabase / QueryServiceLockStatus) ---- */
+namespace {
+pthread_mutex_t scm_db_lock = PTHREAD_MUTEX_INITIALIZER;
+struct scm_lock_obj { DWORD magic; };
+scm_lock_obj *active_db_lock = nullptr;
+std::string active_db_lock_owner;
+time_t active_db_lock_since = 0;
+
+template <class C> struct QSLS_ {
+    DWORD fIsLocked;
+    C *lpLockOwner;
+    DWORD dwLockDuration;
+};
+TT_ASSERT64(sizeof(QSLS_<WCHAR>) == 24 && sizeof(QSLS_<char>) == 24, "QUERY_SERVICE_LOCK_STATUS64");
+#ifdef __i386__
+static_assert(sizeof(QSLS_<WCHAR>) == 12 && sizeof(QSLS_<char>) == 12, "QUERY_SERVICE_LOCK_STATUS32");
+#endif
+
+struct SERVICE_NOTIFY_2W_ {
+    DWORD dwVersion;
+    void (WINAPI *pfnNotifyCallback)(void *);
+    void *pContext;
+    DWORD dwNotificationStatus;
+    DWORD ServiceStatus[9];   /* SERVICE_STATUS_PROCESS */
+    DWORD dwNotificationTriggered;
+    WCHAR *pszServiceNames;
+};
+} // namespace
+
+static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
+{
+    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    DWORD granted = tt_handle_access(scm);
+    if (granted && !(granted & 0x8 /* SC_MANAGER_LOCK */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return nullptr; }
+    tt::ScopedLock l(scm_db_lock);
+    if (active_db_lock) { tt_set_last_error(1055 /* ERROR_SERVICE_DATABASE_LOCKED */); return nullptr; }
+    auto *obj = new scm_lock_obj{ 0x4B434C53 };
+    active_db_lock = obj;
+    active_db_lock_since = time(nullptr);
+    WCHAR user[256] = {};
+    DWORD ulen = 256;
+    auto gun = adv<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetUserNameW");
+    active_db_lock_owner = (gun && gun(user, &ulen)) ? w8(user) : "Administrator";
+    return obj;
+}
+
+static WINAPI BOOL tt_UnlockServiceDatabase(void *lock)
+{
+    if (!lock) { tt_set_last_error(1071 /* ERROR_INVALID_SERVICE_LOCK */); return FALSE; }
+    tt::ScopedLock l(scm_db_lock);
+    if (!active_db_lock || lock != active_db_lock) { tt_set_last_error(1071 /* ERROR_INVALID_SERVICE_LOCK */); return FALSE; }
+    delete active_db_lock;
+    active_db_lock = nullptr;
+    active_db_lock_owner.clear();
+    active_db_lock_since = 0;
+    return TRUE;
+}
+
+template <class C> static BOOL query_lock_status(HANDLE scm, QSLS_<C> *out, DWORD size, DWORD *needed)
+{
+    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD granted = tt_handle_access(scm);
+    if (granted && !(granted & 0x10 /* SC_MANAGER_QUERY_LOCK_STATUS */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool locked = false;
+    std::string owner;
+    DWORD dur = 0;
+    {
+        tt::ScopedLock l(scm_db_lock);
+        if (active_db_lock) {
+            locked = true;
+            owner = active_db_lock_owner;
+            time_t now = time(nullptr);
+            dur = now > active_db_lock_since ? (DWORD)(now - active_db_lock_since) : 0;
+        }
+    }
+    size_t str_chars = sizeof(C) == 1 ? ua(owner).size() + 1 : wlen(owner);
+    size_t req = sizeof(QSLS_<C>) + str_chars * sizeof(C);
+    *needed = (DWORD)req;
+    if (!out || size < req) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_mem_writable(out, req)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    out->fIsLocked = locked ? 1u : 0u;
+    out->dwLockDuration = dur;
+    C *str = (C *)((BYTE *)out + sizeof(QSLS_<C>));
+    put_str(str, owner, &out->lpLockOwner);
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryServiceLockStatusW(HANDLE scm, QSLS_<WCHAR> *out, DWORD size, DWORD *needed) { return query_lock_status<WCHAR>(scm, out, size, needed); }
+static WINAPI BOOL tt_QueryServiceLockStatusA(HANDLE scm, QSLS_<char> *out, DWORD size, DWORD *needed) { return query_lock_status<char>(scm, out, size, needed); }
+
+template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count)
+{
+    svc_handle target;
+    if (!service_of(h, target)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(target, 0x8 /* SERVICE_ENUMERATE_DEPENDENTS */)) return FALSE;
+    if (!need || !count || !tt_mem_writable(need, sizeof(DWORD)) || !tt_mem_writable(count, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
+    *need = 0; *count = 0;
+    if (state < 1 || state > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string target_l = lower(target.name);
+    std::vector<view> pick;
+    for (const std::string &n : installed()) {
+        config c;
+        if (!load_config(n, c) || c.deps.empty()) continue;
+        bool depends = false;
+        size_t pos = 0;
+        while (pos < c.deps.size()) {
+            size_t semi = c.deps.find(';', pos);
+            std::string dep = c.deps.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+            if (!dep.empty() && lower(dep) == target_l) { depends = true; break; }
+            if (semi == std::string::npos) break;
+            pos = semi + 1;
+        }
+        if (!depends) continue;
+        view v;
+        if (!view_of(svc_handle{ n, -1 }, v)) continue;
+        bool active = v.st.state != SVC_STOPPED;
+        if ((state == 1 && active) || (state == 2 && !active) || state == 3) pick.push_back(v);
+    }
+    std::sort(pick.begin(), pick.end(), [](const view &a, const view &b) { return strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
+    const size_t P = sizeof(void *);
+    size_t entry = ((2 * P + 28) + P - 1) & ~(P - 1);
+    auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
+    size_t req = 0;
+    for (const view &v : pick) req += entry + (clen(v.name) + clen(v.display)) * sizeof(C);
+    if (pick.empty()) return TRUE;
+    if (!buf || size < req) {
+        *need = (DWORD)req;
+        tt_set_last_error(ERROR_MORE_DATA_);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf, req)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    C *str = (C *)(buf + entry * pick.size());
+    for (size_t k = 0; k < pick.size(); k++) {
+        const view &v = pick[k];
+        BYTE *e = buf + entry * k;
+        put_str(str, v.name, (C **)e);
+        put_str(str, v.display, (C **)(e + P));
+        fill_status(v.st, (DWORD *)(e + 2 * P));
+    }
+    *count = (DWORD)pick.size();
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumDependentServicesW(HANDLE h, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count)
+{ return enum_dependent_services<WCHAR>(h, state, buf, size, need, count); }
+static WINAPI BOOL tt_EnumDependentServicesA(HANDLE h, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count)
+{ return enum_dependent_services<char>(h, state, buf, size, need, count); }
+
+static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_NOTIFY_2W_ *notify)
+{
+    svc_handle s;
+    bool scm = is_scm(h);
+    if (!scm && !service_of(h, s)) return ERROR_INVALID_HANDLE;
+    if (!mask || (mask & ~0x3FFu)) return ERROR_INVALID_PARAMETER;
+    if (!notify || !tt_mem_writable(notify, sizeof(*notify))) return ERROR_INVALID_PARAMETER;
+    if (notify->dwVersion != 2 /* SERVICE_NOTIFY_STATUS_CHANGE */ || !notify->pfnNotifyCallback) return ERROR_INVALID_PARAMETER;
+    if (scm) {
+        DWORD granted = tt_handle_access(h);
+        if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) return ERROR_ACCESS_DENIED;
+        if (!(mask & (0x80u /* SERVICE_NOTIFY_CREATED */ | 0x100u /* SERVICE_NOTIFY_DELETED */))) return ERROR_INVALID_PARAMETER;
+        return 0 /* ERROR_SUCCESS */;
+    }
+    if (!(s.access & 4 /* SERVICE_QUERY_STATUS */)) return ERROR_ACCESS_DENIED;
+    view v;
+    if (!view_of(s, v)) return ERROR_SERVICE_DOES_NOT_EXIST;
+    DWORD state_bit = 0;
+    switch (v.st.state) {
+    case SVC_STOPPED:          state_bit = 0x01; break;
+    case SVC_START_PENDING:    state_bit = 0x02; break;
+    case SVC_STOP_PENDING:     state_bit = 0x04; break;
+    case SVC_RUNNING:          state_bit = 0x08; break;
+    case SVC_CONTINUE_PENDING: state_bit = 0x10; break;
+    case SVC_PAUSE_PENDING:    state_bit = 0x20; break;
+    case SVC_PAUSED:           state_bit = 0x40; break;
+    default: break;
+    }
+    if (mask & state_bit) {
+        notify->dwNotificationStatus = 0;
+        fill_status(v.st, notify->ServiceStatus);
+        notify->ServiceStatus[7] = v.st.state == SVC_STOPPED ? 0 : v.st.pid;
+        notify->ServiceStatus[8] = 0;
+        notify->dwNotificationTriggered = state_bit;
+        notify->pszServiceNames = nullptr;
+        typedef DWORD (WINAPI *qapc_t)(void *, HANDLE, ULONG_PTR);
+        typedef HANDLE (WINAPI *gct_t)(void);
+        auto qapc = k32<qapc_t>("QueueUserAPC");
+        auto gct = k32<gct_t>("GetCurrentThread");
+        if (qapc && gct) qapc((void *)notify->pfnNotifyCallback, gct(), (ULONG_PTR)notify);
+    }
+    return 0 /* ERROR_SUCCESS */;
+}
+
 /* the session's boot was accepted at logon (Windows' default, AutoAcceptBoot), so a later call is too late */
 static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok) { (void)ok; tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */); return FALSE; }
 
@@ -1339,4 +1533,6 @@ TT_EXPORTS("advapi32", services,
     TT_X(ControlServiceExW), TT_X(ControlServiceExA), TT_X(GetServiceDisplayNameW), TT_X(GetServiceDisplayNameA), TT_X(GetServiceKeyNameW),
     TT_X(GetServiceKeyNameA), TT_X(EnumServicesStatusExW), TT_X(EnumServicesStatusExA), TT_X(EnumServicesStatusW), TT_X(EnumServicesStatusA), TT_X(StartServiceCtrlDispatcherW), TT_X(StartServiceCtrlDispatcherA),
     TT_X(RegisterServiceCtrlHandlerExW), TT_X(RegisterServiceCtrlHandlerExA), TT_X(RegisterServiceCtrlHandlerW), TT_X(RegisterServiceCtrlHandlerA),
-    TT_X(SetServiceStatus), TT_X(SetServiceBits), TT_X(QueryServiceObjectSecurity), TT_X(SetServiceObjectSecurity), TT_X(NotifyBootConfigStatus))
+    TT_X(SetServiceStatus), TT_X(SetServiceBits), TT_X(QueryServiceObjectSecurity), TT_X(SetServiceObjectSecurity), TT_X(NotifyBootConfigStatus),
+    TT_X(LockServiceDatabase), TT_X(UnlockServiceDatabase), TT_X(QueryServiceLockStatusW), TT_X(QueryServiceLockStatusA),
+    TT_X(EnumDependentServicesW), TT_X(EnumDependentServicesA), TT_X(NotifyServiceStatusChangeW))
