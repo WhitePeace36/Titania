@@ -543,6 +543,118 @@ static void test_multi_device_dispatch_pair(VkInstance inst, VkPhysicalDevice pd
     if (d1 && dd1) dd1(d1, NULL);
 }
 
+/* Topic 403: Multi-instance lifecycle & probe-instance teardown safety:
+ * creating/destroying probe VkInstances (with different or no extensions, including concurrently
+ * on background threads) must never break vkGetPhysicalDeviceWin32PresentationSupportKHR,
+ * vkGetInstanceProcAddr, or device creation on surviving instances, and passing a destroyed
+ * instance to vkGetInstanceProcAddr must return NULL cleanly without UAF. */
+typedef VkBool32 (VKAPI_PTR *PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR_)(VkPhysicalDevice, uint32_t);
+static volatile LONG probe_stop;
+static LONG probe_fails;
+static DWORD WINAPI probe_inst_churn_thread(void *arg)
+{
+    (void)arg;
+    PFN_vkCreateInstance ci_fn = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+    if (!ci_fn) return 0;
+    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkinfo-probe", 1, "titania-test", 1, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
+    for (int iter = 0; iter < 12 && !InterlockedCompareExchange(&probe_stop, 0, 0); iter++) {
+        VkInstance p = VK_NULL_HANDLE;
+        if (ci_fn(&ci, NULL, &p) != VK_SUCCESS || !p) {
+            InterlockedIncrement(&probe_fails);
+            break;
+        }
+        PFN_vkEnumeratePhysicalDevices epd = (PFN_vkEnumeratePhysicalDevices)gipa(p, "vkEnumeratePhysicalDevices");
+        PFN_vkDestroyInstance di = (PFN_vkDestroyInstance)gipa(p, "vkDestroyInstance");
+        uint32_t n = 4; VkPhysicalDevice pds[4];
+        if (epd) epd(p, &n, pds);
+        if (di) di(p, NULL);
+    }
+    return 0;
+}
+
+static void test_multi_instance_probe_teardown(VkInstance main_inst, VkPhysicalDevice main_pd)
+{
+    LOAD(NULL, vkCreateInstance);
+    LOAD(main_inst, vkDestroyInstance);
+    LOAD(main_inst, vkGetPhysicalDeviceProperties);
+    LOAD(main_inst, vkEnumeratePhysicalDevices);
+    LOAD(main_inst, vkEnumeratePhysicalDeviceGroups);
+    LOAD(main_inst, vkCreateDevice);
+    LOAD(main_inst, vkGetDeviceProcAddr);
+    PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR_ win32_pres =
+        (PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR_)gipa(main_inst, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
+    CHECKT(win32_pres != NULL);
+
+    /* Exercise vkEnumeratePhysicalDeviceGroups mapping path if available (Vulkan 1.1+) */
+    if (vkEnumeratePhysicalDeviceGroups) {
+        uint32_t gc = 0;
+        VkResult gr = vkEnumeratePhysicalDeviceGroups(main_inst, &gc, NULL);
+        if (gr == VK_SUCCESS && gc > 0) {
+            if (gc > 8) gc = 8;
+            VkPhysicalDeviceGroupProperties gps[8];
+            for (uint32_t i = 0; i < gc; i++) { memset(&gps[i], 0, sizeof gps[i]); gps[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES; }
+            CHECKT(vkEnumeratePhysicalDeviceGroups(main_inst, &gc, gps) == VK_SUCCESS || gc > 0);
+        }
+    }
+
+    /* Create a 0-extension probe instance (no VK_KHR_win32_surface) alongside main_inst */
+    VkApplicationInfo pai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "probe", 1, "titania-test", 1, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo pci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &pai, 0, NULL, 0, NULL };
+    VkInstance probe1 = VK_NULL_HANDLE, probe2 = VK_NULL_HANDLE;
+    CHECKT(vkCreateInstance(&pci, NULL, &probe1) == VK_SUCCESS && probe1 != VK_NULL_HANDLE);
+    CHECKT(vkCreateInstance(&pci, NULL, &probe2) == VK_SUCCESS && probe2 != VK_NULL_HANDLE);
+
+    if (probe1) {
+        uint32_t pn = 4; VkPhysicalDevice ppds[4];
+        CHECKT(vkEnumeratePhysicalDevices(probe1, &pn, ppds) == VK_SUCCESS && pn > 0);
+    }
+    /* Query main_pd presentation support while 0-extension probe instances are the newest instances */
+    if (win32_pres) (void)win32_pres(main_pd, 0);
+
+    /* Destroy probe1 then probe2, then verify stale instance lookup returns NULL safely */
+    if (probe1) {
+        vkDestroyInstance(probe1, NULL);
+        CHECKT(gipa(probe1, "vkEnumeratePhysicalDevices") == NULL);
+    }
+    if (probe2) {
+        vkDestroyInstance(probe2, NULL);
+        CHECKT(gipa(probe2, "vkEnumeratePhysicalDevices") == NULL);
+    }
+
+    /* Concurrent probe-instance churn thread racing against main_inst queries */
+    probe_stop = 0; probe_fails = 0;
+    HANDLE th = CreateThread(NULL, 0, probe_inst_churn_thread, NULL, 0, NULL);
+    CHECKT(th != NULL);
+    for (int i = 0; i < 64; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(main_pd, &p);
+        CHECKT(p.deviceName[0] != 0);
+        CHECKT(gipa(main_inst, "vkGetPhysicalDeviceProperties") != NULL);
+        if (win32_pres) (void)win32_pres(main_pd, 0);
+    }
+    InterlockedExchange(&probe_stop, 1);
+    if (th) { WaitForSingleObject(th, 30000); CloseHandle(th); }
+    CHECKT(probe_fails == 0);
+
+    /* Surviving main_inst can still create and destroy a logical device cleanly */
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+    VkDevice dev = VK_NULL_HANDLE;
+    CHECKT(vkCreateDevice(main_pd, &dci, NULL, &dev) == VK_SUCCESS && dev != VK_NULL_HANDLE);
+    if (dev) {
+        PFN_vkDeviceWaitIdle dwi = (PFN_vkDeviceWaitIdle)vkGetDeviceProcAddr(dev, "vkDeviceWaitIdle");
+        PFN_vkDestroyDevice dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+        CHECKT(dwi && dwi(dev) == VK_SUCCESS);
+        if (dd) {
+            dd(VK_NULL_HANDLE, NULL);   /* spec no-op */
+            dd(dev, NULL);
+        }
+    }
+    vkDestroyInstance(VK_NULL_HANDLE, NULL);   /* spec no-op */
+}
+
 int main(int argc, char **argv) {
     resume_mode = argc > 1 && !strcmp(argv[1], "resume");
     if (!vk_init()) return 1;
@@ -602,6 +714,7 @@ int main(int argc, char **argv) {
         test_pnext_and_discriminants(inst, pds[0], dbg_utils);
         test_multi_device_dispatch_pair(inst, pds[0], pds[0]);
         if (nd > 1) test_multi_device_dispatch_pair(inst, pds[0], pds[1]);
+        test_multi_instance_probe_teardown(inst, pds[0]);
     }
     printf("vkGetInstanceProcAddr(vkCreateXlibSurfaceKHR) = %p (hidden)\n", (void *)gipa(inst, "vkCreateXlibSurfaceKHR"));
     vkDestroyInstance(inst, NULL);

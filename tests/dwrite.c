@@ -243,6 +243,118 @@ static HRESULT STDMETHODCALLTYPE foreign_ff_analyze(IDWriteFontFile *s, BOOL *su
 static IDWriteFontFileVtbl foreign_ff_vtbl = { foreign_ff_qi, foreign_ff_ref, foreign_ff_ref, foreign_ff_key, foreign_ff_loader, foreign_ff_analyze };
 static IDWriteFontFile foreign_ff = { &foreign_ff_vtbl };
 
+/* Wildcard-QI COM mock: returns S_OK + *o = s for EVERY IID (tests vtable identity verification
+ * in addition to private-IID QueryInterface so buggy/adversarial COM wrappers cannot cause UB). */
+static HRESULT STDMETHODCALLTYPE wildcard_qi(IUnknown *s, REFIID r, void **o)
+{ (void)r; *o = s; return S_OK; }
+static ULONG STDMETHODCALLTYPE wildcard_ref(IUnknown *s) { (void)s; return 1; }
+static IUnknownVtbl wildcard_vtbl = { wildcard_qi, wildcard_ref, wildcard_ref };
+static IUnknown wildcard_obj = { &wildcard_vtbl };
+
+/* Custom app-implemented IDWriteFontFile backed by our custom memory loader (wildcard QI too!) */
+static HRESULT STDMETHODCALLTYPE custom_ff_qi(IDWriteFontFile *s, REFIID r, void **o)
+{ (void)r; *o = s; return S_OK; }
+static ULONG STDMETHODCALLTYPE custom_ff_ref(IDWriteFontFile *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE custom_ff_key(IDWriteFontFile *s, const void **k, UINT32 *n)
+{ (void)s; static const char kbuf[2] = "w"; *k = kbuf; *n = 1; return S_OK; }
+static HRESULT STDMETHODCALLTYPE custom_ff_loader(IDWriteFontFile *s, IDWriteFontFileLoader **l)
+{ (void)s; *l = &loader; return S_OK; }
+static HRESULT STDMETHODCALLTYPE custom_ff_analyze(IDWriteFontFile *s, BOOL *sup, DWRITE_FONT_FILE_TYPE *ft, DWRITE_FONT_FACE_TYPE *fct, UINT32 *nf)
+{ (void)s; *sup = TRUE; *ft = DWRITE_FONT_FILE_TYPE_TRUETYPE; *fct = DWRITE_FONT_FACE_TYPE_TRUETYPE; *nf = 1; return S_OK; }
+static IDWriteFontFileVtbl custom_ff_vtbl = { custom_ff_qi, custom_ff_ref, custom_ff_ref, custom_ff_key, custom_ff_loader, custom_ff_analyze };
+static IDWriteFontFile custom_ff = { &custom_ff_vtbl };
+
+/* No-op geometry sink safe for concurrent multi-thread GetGlyphRunOutline stress */
+static void STDMETHODCALLTYPE mt_sink_fill(ID2D1SimplifiedGeometrySink *s, D2D1_FILL_MODE m) { (void)s; (void)m; }
+static void STDMETHODCALLTYPE mt_sink_flags(ID2D1SimplifiedGeometrySink *s, D2D1_PATH_SEGMENT f) { (void)s; (void)f; }
+static void STDMETHODCALLTYPE mt_sink_begin(ID2D1SimplifiedGeometrySink *s, D2D1_POINT_2F p, D2D1_FIGURE_BEGIN b) { (void)s; (void)p; (void)b; }
+static void STDMETHODCALLTYPE mt_sink_lines(ID2D1SimplifiedGeometrySink *s, const D2D1_POINT_2F *p, UINT32 n) { (void)s; (void)p; (void)n; }
+static void STDMETHODCALLTYPE mt_sink_beziers(ID2D1SimplifiedGeometrySink *s, const D2D1_BEZIER_SEGMENT *b, UINT32 n) { (void)s; (void)b; (void)n; }
+static void STDMETHODCALLTYPE mt_sink_end(ID2D1SimplifiedGeometrySink *s, D2D1_FIGURE_END e) { (void)s; (void)e; }
+static HRESULT STDMETHODCALLTYPE mt_sink_close(ID2D1SimplifiedGeometrySink *s) { (void)s; return S_OK; }
+static ID2D1SimplifiedGeometrySinkVtbl mt_sink_vtbl = { sink_qi, sink_ref, sink_ref, mt_sink_fill, mt_sink_flags, mt_sink_begin, mt_sink_lines, mt_sink_beziers, mt_sink_end, mt_sink_close };
+static ID2D1SimplifiedGeometrySink mt_sink = { &mt_sink_vtbl };
+
+typedef struct {
+    IDWriteFactory *f;
+    IDWriteFontCollection *coll;
+    IDWriteFont *font;
+    IDWriteFontFace *face;
+    IDWriteTextFormat *fmt;
+    UINT16 g0;
+    int tid;
+    LONG fails;
+} dw_mt_ctx;
+
+static DWORD WINAPI dw_mt_worker(void *arg)
+{
+    dw_mt_ctx *c = (dw_mt_ctx *)arg;
+    UINT32 fcnt = IDWriteFontCollection_GetFontFamilyCount(c->coll);
+    for (int iter = 0; iter < 80; iter++) {
+        /* 1. Shared font/face concurrent FreeType queries */
+        BOOL has = FALSE;
+        if (IDWriteFont_HasCharacter(c->font, (UINT32)('A' + ((iter + c->tid) % 26)), &has) != S_OK || !has)
+            InterlockedIncrement(&c->fails);
+        DWRITE_FONT_METRICS fm; memset(&fm, 0, sizeof fm);
+        IDWriteFontFace_GetMetrics(c->face, &fm);
+        if (fm.designUnitsPerEm == 0) InterlockedIncrement(&c->fails);
+        UINT32 cps[4] = { 'A', 'g', 'M', '0' };
+        UINT16 gl[4] = { 0 };
+        if (IDWriteFontFace_GetGlyphIndices(c->face, cps, 4, gl) != S_OK || !gl[0])
+            InterlockedIncrement(&c->fails);
+        DWRITE_GLYPH_METRICS gm[4];
+        if (IDWriteFontFace_GetDesignGlyphMetrics(c->face, gl, 4, gm, FALSE) != S_OK || gm[0].advanceWidth == 0)
+            InterlockedIncrement(&c->fails);
+        FLOAT adv[1] = { 16.0f };
+        if (IDWriteFontFace_GetGlyphRunOutline(c->face, 24.0f, &c->g0, adv, NULL, 1, FALSE, FALSE, &mt_sink) != S_OK)
+            InterlockedIncrement(&c->fails);
+        const void *tbl = NULL; UINT32 tsz = 0; void *tctx = NULL; BOOL tex = FALSE;
+        if (IDWriteFontFace_TryGetFontTable(c->face, DWRITE_MAKE_OPENTYPE_TAG('h','e','a','d'), &tbl, &tsz, &tctx, &tex) != S_OK)
+            InterlockedIncrement(&c->fails);
+        if (tex) IDWriteFontFace_ReleaseFontTable(c->face, tctx);
+        DWRITE_GLYPH_RUN run = { c->face, 18.0f + (FLOAT)(c->tid * 2), 1, &c->g0, adv, NULL, FALSE, 0 };
+        IDWriteGlyphRunAnalysis *ga = NULL;
+        if (IDWriteFactory_CreateGlyphRunAnalysis(c->f, &run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 20, &ga) == S_OK && ga) {
+            RECT r;
+            if (IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(ga, DWRITE_TEXTURE_CLEARTYPE_3x1, &r) != S_OK)
+                InterlockedIncrement(&c->fails);
+            IDWriteGlyphRunAnalysis_Release(ga);
+        } else {
+            InterlockedIncrement(&c->fails);
+        }
+        /* 2. Distinct face lookup across collection (exercises face_cache_lock + per-face FT_Library) */
+        if (fcnt > 0) {
+            UINT32 idx = (UINT32)((iter * 7 + c->tid * 13) % (fcnt < 32 ? fcnt : 32));
+            IDWriteFontFamily *ff = NULL;
+            if (IDWriteFontCollection_GetFontFamily(c->coll, idx, &ff) == S_OK && ff) {
+                IDWriteFont *fn = NULL;
+                if (IDWriteFontFamily_GetFont(ff, 0, &fn) == S_OK && fn) {
+                    DWRITE_FONT_METRICS m2; memset(&m2, 0, sizeof m2);
+                    IDWriteFont_GetMetrics(fn, &m2);
+                    if (m2.designUnitsPerEm == 0) InterlockedIncrement(&c->fails);
+                    IDWriteFont_Release(fn);
+                }
+                IDWriteFontFamily_Release(ff);
+            }
+        }
+        /* 3. Concurrent SetLineSpacing / GetLineSpacing (atomic tuple check under LayoutLock) */
+        if (c->fmt) {
+            if (c->tid & 1) {
+                FLOAT sp = (iter & 1) ? 20.0f : 32.0f;
+                FLOAT bl = (iter & 1) ? 16.0f : 26.0f;
+                IDWriteTextFormat_SetLineSpacing(c->fmt, DWRITE_LINE_SPACING_METHOD_UNIFORM, sp, bl);
+            } else {
+                DWRITE_LINE_SPACING_METHOD meth = 0; FLOAT sp = 0, bl = 0;
+                if (IDWriteTextFormat_GetLineSpacing(c->fmt, &meth, &sp, &bl) == S_OK && meth == DWRITE_LINE_SPACING_METHOD_UNIFORM) {
+                    if (!((sp == 20.0f && bl == 16.0f) || (sp == 32.0f && bl == 26.0f)))
+                        InterlockedIncrement(&c->fails);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static IDWriteFontFace *reent_face;
 static int reent_calls, reent_ok;
 static void STDMETHODCALLTYPE reent_begin(ID2D1SimplifiedGeometrySink *s, D2D1_POINT_2F p, D2D1_FIGURE_BEGIN b)
@@ -290,6 +402,73 @@ static void test_audit_dwrite(IDWriteFactory *f, IDWriteFontCollection *coll, ID
         CHECK(IDWriteFont_HasCharacter(font, (UINT32)('A' + (i % 26)), &h) == S_OK && h);
     }
     CHECK(IDWriteFont_HasCharacter(font, 0x10FFFF, &has_nul) == S_OK && !has_nul);
+
+    /* 4. Topic 403: Wildcard-QI COM wrappers rejected without type-confusion / memory corruption,
+     *    and valid custom IDWriteFontFile with wildcard QI still loads cleanly via COM stream fallback. */
+    out_font = (IDWriteFont *)(uintptr_t)0xdeadbeef;
+    CHECK(IDWriteFontCollection_GetFontFromFontFace(coll, (IDWriteFontFace *)&wildcard_obj, &out_font) == DWRITE_E_NOFONT && out_font == NULL);
+    DWRITE_GLYPH_RUN wild_run = { (IDWriteFontFace *)&wildcard_obj, 16.0f, 1, &g0, &adv, NULL, FALSE, 0 };
+    ga = (IDWriteGlyphRunAnalysis *)(uintptr_t)0xdeadbeef;
+    CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &wild_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == E_INVALIDARG);
+    memset(&lf, 0, sizeof lf); is_sys = TRUE;
+    CHECK(IDWriteGdiInterop_ConvertFontToLOGFONT(gdi, (IDWriteFont *)&wildcard_obj, &lf, &is_sys) == E_INVALIDARG);
+    CHECK(IDWriteGdiInterop_ConvertFontFaceToLOGFONT(gdi, (IDWriteFontFace *)&wildcard_obj, &lf) == DWRITE_E_NOFONT);
+    {
+        IDWriteTextAnalyzer *ta = NULL;
+        if (IDWriteFactory_CreateTextAnalyzer(f, &ta) == S_OK && ta) {
+            DWRITE_SCRIPT_ANALYSIS sa = { 0, DWRITE_SCRIPT_SHAPES_DEFAULT };
+            UINT16 cl[8], gl[16]; DWRITE_SHAPING_TEXT_PROPERTIES tp[8]; DWRITE_SHAPING_GLYPH_PROPERTIES gp[16]; UINT32 gn = 0;
+            CHECK(IDWriteTextAnalyzer_GetGlyphs(ta, L"123", 3, face, FALSE, FALSE, &sa, L"en-US",
+                  (IDWriteNumberSubstitution *)&wildcard_obj, NULL, NULL, 0, 16, cl, tp, gl, gp, &gn) == S_OK && gn == 3);
+            IDWriteTextAnalyzer_Release(ta);
+        }
+    }
+    if (font_bytes) {
+        IDWriteFontFile *cff = &custom_ff;
+        IDWriteFontFace *cface = NULL;
+        CHECK(IDWriteFactory_CreateFontFace(f, DWRITE_FONT_FACE_TYPE_TRUETYPE, 1, &cff, 0, DWRITE_FONT_SIMULATIONS_NONE, &cface) == S_OK && cface != NULL);
+        if (cface) {
+            UINT32 cpA = 'A'; UINT16 cg = 0;
+            CHECK(IDWriteFontFace_GetGlyphIndices(cface, &cpA, 1, &cg) == S_OK && cg == g0);
+            IDWriteFontFace_Release(cface);
+        }
+        /* Negative/huge faceIndex must be rejected rather than triggering FT_New_Face query mode */
+        cface = NULL;
+        CHECK(IDWriteFactory_CreateFontFace(f, DWRITE_FONT_FACE_TYPE_TRUETYPE, 1, &cff, 0x80000000u, DWRITE_FONT_SIMULATIONS_NONE, &cface) == E_INVALIDARG && cface == NULL);
+    }
+    /* Zero / negative emSize in CreateGlyphRunAnalysis */
+    {
+        DWRITE_GLYPH_RUN neg_run = { face, -4.0f, 1, &g0, &adv, NULL, FALSE, 0 };
+        ga = NULL;
+        CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &neg_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == E_INVALIDARG && !ga);
+        DWRITE_GLYPH_RUN zero_run = { face, 0.0f, 1, &g0, &adv, NULL, FALSE, 0 };
+        CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &zero_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == S_OK && ga != NULL);
+        if (ga) {
+            RECT r; CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(ga, DWRITE_TEXTURE_CLEARTYPE_3x1, &r) == S_OK && r.left == r.right && r.top == r.bottom);
+            IDWriteGlyphRunAnalysis_Release(ga);
+        }
+    }
+
+    /* 5. Topic 403: Multi-thread concurrent FreeType face/glyph/rasterization & format lock stress */
+    {
+        IDWriteTextFormat *mt_fmt = NULL;
+        CHECK(IDWriteFactory_CreateTextFormat(f, L"Arial", coll, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-US", &mt_fmt) == S_OK && mt_fmt);
+        if (mt_fmt) IDWriteTextFormat_SetLineSpacing(mt_fmt, DWRITE_LINE_SPACING_METHOD_UNIFORM, 20.0f, 16.0f);
+        dw_mt_ctx ctx[4];
+        HANDLE th[4];
+        for (int k = 0; k < 4; k++) {
+            ctx[k].f = f; ctx[k].coll = coll; ctx[k].font = font; ctx[k].face = face;
+            ctx[k].fmt = mt_fmt; ctx[k].g0 = g0; ctx[k].tid = k; ctx[k].fails = 0;
+            th[k] = CreateThread(NULL, 0, dw_mt_worker, &ctx[k], 0, NULL);
+            CHECK(th[k] != NULL);
+        }
+        CHECK(WaitForMultipleObjects(4, th, TRUE, 60000) == WAIT_OBJECT_0);
+        for (int k = 0; k < 4; k++) {
+            CloseHandle(th[k]);
+            CHECK(ctx[k].fails == 0);
+        }
+        if (mt_fmt) IDWriteTextFormat_Release(mt_fmt);
+    }
 }
 
 static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, IDWriteFontFace *latin)
