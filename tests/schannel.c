@@ -483,6 +483,88 @@ int main(int argc, char **argv)
         port = main_port;
     } else printf("skip: no chain server port\n");
 
+    /* Topic 385: Unified TLS trust-store (custom Root CA + Disallowed override + live generation
+     * refresh on the same CredHandle + session-cache invalidation when trust changes). */
+    {
+        /* 1. Fetch the server's self-signed localhost certificate via manual validation. */
+        SCHANNEL_CRED sm = { 0 };
+        sm.dwVersion = SCHANNEL_CRED_VERSION;
+        sm.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+        sm.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        CredHandle mc; TimeStamp me;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sm, NULL, NULL, &mc, &me) == SEC_E_OK, "trust-store manual cred");
+        SOCKET s0 = dial(); CtxtHandle x0; rlen = 0;
+        CHECK(handshake(s0, &mc, &x0, "localhost") == SEC_E_OK, "trust-store manual handshake");
+        PCCERT_CONTEXT srv = NULL;
+        CHECK(QueryContextAttributesA(&x0, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &srv) == SEC_E_OK && srv != NULL, "trust-store remote cert");
+        DeleteSecurityContext(&x0); closesocket(s0); FreeCredentialsHandle(&mc);
+
+        if (srv) {
+            /* 2. Acquire ONE automatic-validation credential and keep reusing it across store mutations. */
+            SCHANNEL_CRED sv = { 0 };
+            sv.dwVersion = SCHANNEL_CRED_VERSION;
+            sv.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+            CredHandle vc; TimeStamp ve;
+            CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sv, NULL, NULL, &vc, &ve) == SEC_E_OK, "trust-store auto cred");
+
+            /* Before adding to Root: rejected as untrusted. */
+            SOCKET st1 = dial(); CtxtHandle xt1; rlen = 0;
+            SECURITY_STATUS r1 = handshake(st1, &vc, &xt1, "localhost");
+            CHECK(r1 == SEC_E_UNTRUSTED_ROOT, "before Root add: expected UNTRUSTED_ROOT, got %#lx", r1);
+            DeleteSecurityContext(&xt1); closesocket(st1);
+
+            /* 3. Add server cert to HKCU Root store -> same CredHandle MUST immediately trust it. */
+            HCERTSTORE hRoot = CertOpenSystemStoreW(0, L"Root");
+            HCERTSTORE hDis  = CertOpenSystemStoreW(0, L"Disallowed");
+            CHECK(hRoot != NULL && hDis != NULL, "open Root/Disallowed stores");
+            PCCERT_CONTEXT added_root = NULL, added_dis = NULL;
+            if (hRoot && hDis) {
+                CHECK(CertAddCertificateContextToStore(hRoot, srv, CERT_STORE_ADD_REPLACE_EXISTING, &added_root) && added_root, "add to Root");
+
+                SOCKET st2 = dial(); CtxtHandle xt2; rlen = 0;
+                SECURITY_STATUS r2 = handshake(st2, &vc, &xt2, "localhost");
+                CHECK(r2 == SEC_E_OK, "after Root add: expected SEC_E_OK, got %#lx", r2);
+                if (r2 == SEC_E_OK) CHECK(roundtrip(st2, &xt2, "root-ok", 7), "after Root add roundtrip");
+                DeleteSecurityContext(&xt2); closesocket(st2);
+
+                /* Second handshake (exercises cached session under current trust generation). */
+                SOCKET st2b = dial(); CtxtHandle xt2b; rlen = 0;
+                SECURITY_STATUS r2b = handshake(st2b, &vc, &xt2b, "localhost");
+                CHECK(r2b == SEC_E_OK, "after Root add (2nd): expected SEC_E_OK, got %#lx", r2b);
+                DeleteSecurityContext(&xt2b); closesocket(st2b);
+
+                /* 4. Add cert to Disallowed -> MUST immediately reject even though still in Root and session was cached! */
+                CHECK(CertAddCertificateContextToStore(hDis, srv, CERT_STORE_ADD_REPLACE_EXISTING, &added_dis) && added_dis, "add to Disallowed");
+                SOCKET st3 = dial(); CtxtHandle xt3; rlen = 0;
+                SECURITY_STATUS r3 = handshake(st3, &vc, &xt3, "localhost");
+                CHECK(r3 == SEC_E_UNTRUSTED_ROOT, "after Disallowed add: expected UNTRUSTED_ROOT, got %#lx", r3);
+                DeleteSecurityContext(&xt3); closesocket(st3);
+
+                /* 5. Remove cert from Disallowed -> MUST immediately succeed again. */
+                CHECK(CertDeleteCertificateFromStore(added_dis), "delete from Disallowed");
+                added_dis = NULL;
+                SOCKET st4 = dial(); CtxtHandle xt4; rlen = 0;
+                SECURITY_STATUS r4 = handshake(st4, &vc, &xt4, "localhost");
+                CHECK(r4 == SEC_E_OK, "after Disallowed delete: expected SEC_E_OK, got %#lx", r4);
+                DeleteSecurityContext(&xt4); closesocket(st4);
+
+                /* 6. Remove cert from Root -> MUST immediately fail as untrusted again. */
+                CHECK(CertDeleteCertificateFromStore(added_root), "delete from Root");
+                added_root = NULL;
+                SOCKET st5 = dial(); CtxtHandle xt5; rlen = 0;
+                SECURITY_STATUS r5 = handshake(st5, &vc, &xt5, "localhost");
+                CHECK(r5 == SEC_E_UNTRUSTED_ROOT, "after Root delete: expected UNTRUSTED_ROOT, got %#lx", r5);
+                DeleteSecurityContext(&xt5); closesocket(st5);
+            }
+            if (added_dis) CertDeleteCertificateFromStore(added_dis);
+            if (added_root) CertDeleteCertificateFromStore(added_root);
+            if (hDis) CertCloseStore(hDis, 0);
+            if (hRoot) CertCloseStore(hRoot, 0);
+            FreeCredentialsHandle(&vc);
+            CertFreeCertificateContext(srv);
+        }
+    }
+
     if (!fails) printf("SCHANNEL OK\n");
     return fails != 0;
 }

@@ -4472,6 +4472,78 @@ static void test_optional_null_stores(void)
     CHECK(CertCloseStore(mem, CERT_CLOSE_STORE_CHECK_FLAG));
 }
 
+/* Topic 385: Canonical X.509 Name matching in CertCompareCertificateName, CertCompareCertificate,
+ * and CertGetSubjectCertificateFromStore (matching OpenSSL PKCS#7 canonicalization across
+ * PrintableString/UTF8String, case, and collapsed whitespace). */
+static void test_canonical_name_matching(void)
+{
+    /* CN=Titania Test (PrintableString) vs CN="  titania   TEST  " (UTF8String) vs CN=Other Name */
+    static const BYTE dn_print[] = {
+        0x30, 0x17, 0x31, 0x15, 0x30, 0x13, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x13, 0x0c, 'T','i','t','a','n','i','a',' ','T','e','s','t'
+    };
+    static const BYTE dn_utf8_ws[] = {
+        0x30, 0x1d, 0x31, 0x1b, 0x30, 0x19, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x0c, 0x12, ' ',' ','t','i','t','a','n','i','a',' ',' ',' ','T','E','S','T',' ',' '
+    };
+    static const BYTE dn_other[] = {
+        0x30, 0x15, 0x31, 0x13, 0x30, 0x11, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x13, 0x0a, 'O','t','h','e','r',' ','N','a','m','e'
+    };
+    CERT_NAME_BLOB b_print = { sizeof dn_print, (BYTE *)dn_print };
+    CERT_NAME_BLOB b_utf8  = { sizeof dn_utf8_ws, (BYTE *)dn_utf8_ws };
+    CERT_NAME_BLOB b_other = { sizeof dn_other, (BYTE *)dn_other };
+    CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_utf8));
+    CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_utf8, &b_print));
+    CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_other));
+
+    /* Mutate a copy of leaf->pCertInfo->Issuer (flip ASCII case + PrintableString<->UTF8String tag)
+     * and verify CertCompareCertificate and CertGetSubjectCertificateFromStore still match leaf. */
+    HCERTSTORE mem = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    PCCERT_CONTEXT leaf = NULL;
+    CHECK(mem && CertAddEncodedCertificateToStore(mem, X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der, CERT_STORE_ADD_NEW, &leaf) && leaf);
+    if (leaf) {
+        DWORD n = leaf->pCertInfo->Issuer.cbData;
+        BYTE *alt = (BYTE *)malloc(n);
+        CHECK(alt != NULL);
+        if (alt) {
+            memcpy(alt, leaf->pCertInfo->Issuer.pbData, n);
+            /* Find first PrintableString (0x13) or UTF8String (0x0c) inside an RDN AttributeValue
+             * (preceded by a short OID 06 03 55 04 ..) and flip tag + ASCII letter case. */
+            int mutated = 0;
+            for (DWORD i = 5; i + 2 < n; i++) {
+                if (alt[i - 5] == 0x06 && alt[i - 4] == 0x03 && alt[i - 3] == 0x55 && alt[i - 2] == 0x04 &&
+                    (alt[i] == 0x13 || alt[i] == 0x0c)) {
+                    DWORD slen = alt[i + 1];
+                    if (i + 2 + slen <= n && slen > 0) {
+                        alt[i] = (alt[i] == 0x13) ? 0x0c : 0x13;
+                        for (DWORD j = 0; j < slen; j++) {
+                            BYTE ch = alt[i + 2 + j];
+                            if (ch >= 'A' && ch <= 'Z') { alt[i + 2 + j] = (BYTE)(ch + 32); mutated = 1; }
+                            else if (ch >= 'a' && ch <= 'z') { alt[i + 2 + j] = (BYTE)(ch - 32); mutated = 1; }
+                        }
+                        if (mutated) break;
+                    }
+                }
+            }
+            CHECK(mutated && memcmp(alt, leaf->pCertInfo->Issuer.pbData, n) != 0);
+            CERT_INFO probe; memset(&probe, 0, sizeof probe);
+            probe.Issuer.cbData = n;
+            probe.Issuer.pbData = alt;
+            probe.SerialNumber = leaf->pCertInfo->SerialNumber;
+            CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &probe.Issuer, &leaf->pCertInfo->Issuer));
+            CHECK(CertCompareCertificate(X509_ASN_ENCODING, &probe, leaf->pCertInfo));
+            PCCERT_CONTEXT found = CertGetSubjectCertificateFromStore(mem, X509_ASN_ENCODING, &probe);
+            CHECK(found != NULL && found->cbCertEncoded == leaf->cbCertEncoded &&
+                  !memcmp(found->pbCertEncoded, leaf->pbCertEncoded, leaf->cbCertEncoded));
+            if (found) CertFreeCertificateContext(found);
+            free(alt);
+        }
+        CertFreeCertificateContext(leaf);
+    }
+    if (mem) CHECK(CertCloseStore(mem, CERT_CLOSE_STORE_CHECK_FLAG));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "dpapi_race")) return run_dpapi_race_child(argv[2]);
@@ -4512,6 +4584,7 @@ int main(int argc, char **argv)
     test_resync_and_file_save();
     test_dpapi_key_race();
     test_optional_null_stores();
+    test_canonical_name_matching();
     printf("%d checks, %d failures\n", checks, fails);
     if (!fails) printf("CRYPT32 OK\n");
     return fails != 0;

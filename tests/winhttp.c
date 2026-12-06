@@ -728,6 +728,114 @@ int main(int argc, char **argv)
             CHECK(!WinHttpSendRequest(r3, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
                   "strict request on same session must not reuse unverified TLS session (err %lu)", GetLastError());
             WinHttpCloseHandle(r3);
+            /* 4. Narrow CN-only and WRONG_USAGE-only flags must still reject untrusted CA */
+            DWORD f_cn = SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+            HINTERNET r4 = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+            CHECK(r4 && WinHttpSetOption(r4, WINHTTP_OPTION_SECURITY_FLAGS, &f_cn, sizeof f_cn), "set cn-only ignore");
+            SetLastError(0);
+            CHECK(!WinHttpSendRequest(r4, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                  "cn-only ignore must still reject untrusted CA (err %lu)", GetLastError());
+            WinHttpCloseHandle(r4);
+            DWORD f_usage = SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            HINTERNET r5 = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+            CHECK(r5 && WinHttpSetOption(r5, WINHTTP_OPTION_SECURITY_FLAGS, &f_usage, sizeof f_usage), "set usage-only ignore");
+            SetLastError(0);
+            CHECK(!WinHttpSendRequest(r5, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                  "usage-only ignore must still reject untrusted CA (err %lu)", GetLastError());
+            WinHttpCloseHandle(r5);
+            WinHttpCloseHandle(c);
+            WinHttpCloseHandle(s);
+        }
+        /* Topic 385: Unified TLS trust-store in WinHTTP (custom Root CA + Disallowed root/leaf
+         * override + live generation refresh bypassing stale CURLSH keep-alive connections). */
+        {
+            HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+            HINTERNET c = WinHttpConnect(s, L"127.0.0.1", tls_port, 0);
+            /* Fetch server's leaf + custom Root CA chain using all-ignore once. */
+            HINTERNET r0 = tls_open(c, L"GET", L"/hello");
+            CHECK(WinHttpSendRequest(r0, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r0, NULL) && status_of(r0) == 200, "trust fetch");
+            const CERT_CHAIN_CONTEXT *ch = NULL; DWORD clen = sizeof ch;
+            CHECK(WinHttpQueryOption(r0, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &ch, &clen) && ch && ch->cChain > 0 && ch->rgpChain[0]->cElement >= 2,
+                  "trust chain has leaf + CA");
+            PCCERT_CONTEXT leaf = NULL, ca = NULL;
+            if (ch && ch->cChain > 0 && ch->rgpChain[0]->cElement >= 2) {
+                leaf = CertDuplicateCertificateContext(ch->rgpChain[0]->rgpElement[0]->pCertContext);
+                ca   = CertDuplicateCertificateContext(ch->rgpChain[0]->rgpElement[1]->pCertContext);
+            }
+            if (ch) CertFreeCertificateChain(ch);
+            WinHttpCloseHandle(r0);
+
+            if (leaf && ca) {
+                HCERTSTORE hRoot = CertOpenSystemStoreW(0, L"Root");
+                HCERTSTORE hDis  = CertOpenSystemStoreW(0, L"Disallowed");
+                CHECK(hRoot && hDis, "winhttp open Root/Disallowed");
+                PCCERT_CONTEXT added_ca = NULL, added_dis = NULL;
+                if (hRoot && hDis) {
+                    /* 1. Add custom CA to Root -> strict HTTPS request on SAME session succeeds! */
+                    CHECK(CertAddCertificateContextToStore(hRoot, ca, CERT_STORE_ADD_REPLACE_EXISTING, &added_ca) && added_ca, "winhttp add CA to Root");
+                    for (int k = 0; k < 2; k++) {
+                        HINTERNET rk = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                        CHECK(rk && WinHttpSendRequest(rk, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(rk, NULL) && status_of(rk) == 200,
+                              "winhttp strict TLS after Root add (%d)", k);
+                        WinHttpCloseHandle(rk);
+                    }
+                    /* 2. Add CA to Disallowed -> strict request on SAME session immediately fails! */
+                    CHECK(CertAddCertificateContextToStore(hDis, ca, CERT_STORE_ADD_REPLACE_EXISTING, &added_dis) && added_dis, "winhttp add CA to Disallowed");
+                    {
+                        HINTERNET rd = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                        SetLastError(0);
+                        CHECK(!WinHttpSendRequest(rd, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                              "winhttp strict TLS must reject Disallowed CA (err %lu)", GetLastError());
+                        WinHttpCloseHandle(rd);
+                    }
+                    /* 3. Narrow IGNORE_UNKNOWN_CA must NOT bypass explicit Disallowed distrust! */
+                    {
+                        HINTERNET ri = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                        DWORD f_ca = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+                        CHECK(ri && WinHttpSetOption(ri, WINHTTP_OPTION_SECURITY_FLAGS, &f_ca, sizeof f_ca), "winhttp set IGNORE_UNKNOWN_CA");
+                        SetLastError(0);
+                        CHECK(!WinHttpSendRequest(ri, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                              "winhttp IGNORE_UNKNOWN_CA must not bypass Disallowed CA (err %lu)", GetLastError());
+                        WinHttpCloseHandle(ri);
+                    }
+                    /* 4. Remove CA from Disallowed -> strict request immediately succeeds again. */
+                    CHECK(CertDeleteCertificateFromStore(added_dis), "winhttp remove CA from Disallowed");
+                    added_dis = NULL;
+                    {
+                        HINTERNET rok = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                        CHECK(rok && WinHttpSendRequest(rok, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(rok, NULL) && status_of(rok) == 200,
+                              "winhttp strict TLS after Disallowed CA removed");
+                        WinHttpCloseHandle(rok);
+                    }
+                    /* 5. Disallow the leaf cert specifically -> strict request immediately fails! */
+                    CHECK(CertAddCertificateContextToStore(hDis, leaf, CERT_STORE_ADD_REPLACE_EXISTING, &added_dis) && added_dis, "winhttp add leaf to Disallowed");
+                    {
+                        HINTERNET rl = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                        SetLastError(0);
+                        CHECK(!WinHttpSendRequest(rl, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                              "winhttp strict TLS must reject Disallowed leaf (err %lu)", GetLastError());
+                        WinHttpCloseHandle(rl);
+                    }
+                    CHECK(CertDeleteCertificateFromStore(added_dis), "winhttp remove leaf from Disallowed");
+                    added_dis = NULL;
+                    /* 6. Remove CA from Root -> strict request immediately fails again! */
+                    CHECK(CertDeleteCertificateFromStore(added_ca), "winhttp remove CA from Root");
+                    added_ca = NULL;
+                    {
+                        HINTERNET rfail = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                        SetLastError(0);
+                        CHECK(!WinHttpSendRequest(rfail, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                              "winhttp strict TLS must reject after Root CA removed (err %lu)", GetLastError());
+                        WinHttpCloseHandle(rfail);
+                    }
+                }
+                if (added_dis) CertDeleteCertificateFromStore(added_dis);
+                if (added_ca) CertDeleteCertificateFromStore(added_ca);
+                if (hDis) CertCloseStore(hDis, 0);
+                if (hRoot) CertCloseStore(hRoot, 0);
+            }
+            if (leaf) CertFreeCertificateContext(leaf);
+            if (ca) CertFreeCertificateContext(ca);
             WinHttpCloseHandle(c);
             WinHttpCloseHandle(s);
         }

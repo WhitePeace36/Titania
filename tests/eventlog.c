@@ -538,6 +538,63 @@ static void test_evt_subscribe(void)
     CloseHandle(ev);
 }
 
+/* Topic 385: Concurrent read-only readers (O_RDONLY + LOCK_SH) and empty-log reclaim append (live == 0). */
+struct ro_reader_arg { DWORD expected, oldest; };
+static DWORD WINAPI ro_reader_thread(void *arg)
+{
+    const struct ro_reader_arg *a = (const struct ro_reader_arg *)arg;
+    HANDLE h = OpenEventLogA(NULL, "TTSmall");
+    if (!h) return 1;
+    BYTE buf[4096];
+    for (int i = 0; i < 40; i++) {
+        DWORD n = 0, rd = 0, need = 0;
+        if (!GetNumberOfEventLogRecords(h, &n) || n != a->expected) { CloseEventLog(h); return 2; }
+        if (!ReadEventLogA(h, EVENTLOG_SEEK_READ | EVENTLOG_FORWARDS_READ, a->oldest, buf, sizeof buf, &rd, &need) || rd < sizeof(EVENTLOGRECORD)) {
+            CloseEventLog(h);
+            return 3;
+        }
+    }
+    CloseEventLog(h);
+    return 0;
+}
+static void test_concurrent_readers_and_empty_reclaim(void)
+{
+    make_log("TTSmall", 0x10000, 0, TRUE);
+    HANDLE h = OpenEventLogA(NULL, "TTSmall");
+    CHECK(h != NULL && ClearEventLogA(h, NULL));
+    /* Populate 5 records and run 4 concurrent read-only reader threads under LOCK_SH. */
+    for (int i = 0; i < 5; i++)
+        CHECK(ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 9100 + i, NULL, 0, 0, NULL, NULL));
+    struct ro_reader_arg arg = { 5, 0 };
+    CHECK(GetOldestEventLogRecord(h, &arg.oldest) && arg.oldest > 0);
+    HANDLE ts[4];
+    for (int i = 0; i < 4; i++) ts[i] = CreateThread(NULL, 0, ro_reader_thread, &arg, 0, NULL);
+    for (int i = 0; i < 4; i++) {
+        CHECK(ts[i] && WaitForSingleObject(ts[i], 15000) == WAIT_OBJECT_0);
+        DWORD rc = 99;
+        if (ts[i]) { GetExitCodeThread(ts[i], &rc); CloseHandle(ts[i]); }
+        CHECK(rc == 0);
+    }
+    /* Exercise empty-log front reclaim (live == 0): MaxSize minimum is 64 KiB, so write two
+     * 40 KiB records; the second evicts the first completely (n.StartOffset == n.EndOffset, live == 0). */
+    make_log("TTTiny", 0x10000, 0, TRUE);
+    HANDLE ht = OpenEventLogA(NULL, "TTTiny");
+    CHECK(ht != NULL && ClearEventLogA(ht, NULL));
+    static BYTE big[40000];
+    static BYTE rbuf[44000];
+    memset(big, 0x5a, sizeof big);
+    CHECK(ReportEventA(ht, EVENTLOG_INFORMATION_TYPE, 0, 9201, NULL, 0, sizeof big, NULL, big));
+    CHECK(ReportEventA(ht, EVENTLOG_INFORMATION_TYPE, 0, 9202, NULL, 0, sizeof big, NULL, big));
+    DWORD n = 0, oldest = 0, rd = 0, need = 0;
+    CHECK(GetNumberOfEventLogRecords(ht, &n) && n == 1);
+    CHECK(GetOldestEventLogRecord(ht, &oldest));
+    CHECK(ReadEventLogA(ht, EVENTLOG_SEEK_READ | EVENTLOG_FORWARDS_READ, oldest, rbuf, sizeof rbuf, &rd, &need) && rd >= sizeof(EVENTLOGRECORD));
+    EVENTLOGRECORD *e = (EVENTLOGRECORD *)rbuf;
+    CHECK(e->EventID == 9202 && e->DataLength == sizeof big);
+    CloseEventLog(ht);
+    CloseEventLog(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -548,6 +605,7 @@ int main(int argc, char **argv)
     test_corrupt();
     test_limits();
     test_reader_race();
+    test_concurrent_readers_and_empty_reclaim();
     test_evt_subscribe();
     if (fails) { printf("EVENTLOG FAILED (%d)\n", fails); return 1; }
     printf("EVENTLOG OK\n");

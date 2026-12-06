@@ -1215,6 +1215,37 @@ int main(int argc, char **argv)
     test_dnsapi_more();
     test_dnsapi_msg();
     dhcp_api();
+    /* Topic 385: SNMP single-pass ICMP stats consistency & cached adapter snapshot stability */
+    {
+        MIB_ICMP ic4 = { 0 };
+        MIB_ICMP_EX ic4ex = { 0 }, ic6ex = { 0 };
+        CHECK(GetIcmpStatistics(&ic4) == NO_ERROR);
+        CHECK(GetIcmpStatisticsEx(&ic4ex, AF_INET) == NO_ERROR);
+        CHECK(GetIcmpStatisticsEx(&ic6ex, AF_INET6) == NO_ERROR);
+        /* Within the same instant, IPv4 ICMP totals in Ex must be >= earlier non-Ex snapshot */
+        CHECK(ic4ex.icmpInStats.dwMsgs >= ic4.stats.icmpInStats.dwMsgs);
+        CHECK(ic4ex.icmpOutStats.dwMsgs >= ic4.stats.icmpOutStats.dwMsgs);
+        CHECK(ic4ex.icmpInStats.dwErrors >= ic4.stats.icmpInStats.dwErrors);
+        CHECK(ic4ex.icmpOutStats.dwErrors >= ic4.stats.icmpOutStats.dwErrors);
+        /* Cached interfaces() calls within TTL and after TTL expiry return consistent adapter sets */
+        DWORD n1 = 0, n2 = 0, n3 = 0;
+        CHECK(GetNumberOfInterfaces(&n1) == NO_ERROR && n1 > 0);
+        CHECK(GetNumberOfInterfaces(&n2) == NO_ERROR && n2 == n1);
+        MIB_IF_TABLE2 *t1 = NULL, *t2 = NULL;
+        CHECK(GetIfTable2(&t1) == NO_ERROR && t1 && t1->NumEntries == n1);
+        Sleep(280);   /* past 250 ms TTL: force refresh */
+        CHECK(GetNumberOfInterfaces(&n3) == NO_ERROR && n3 == n1);
+        CHECK(GetIfTable2(&t2) == NO_ERROR && t2 && t2->NumEntries == n3);
+        if (t1 && t2 && t1->NumEntries == t2->NumEntries) {
+            for (ULONG i = 0; i < t1->NumEntries; i++) {
+                CHECK(t1->Table[i].InterfaceIndex == t2->Table[i].InterfaceIndex);
+                CHECK(t1->Table[i].InterfaceLuid.Value == t2->Table[i].InterfaceLuid.Value);
+            }
+        }
+        if (t1) FreeMibTable(t1);
+        if (t2) FreeMibTable(t2);
+    }
+
     WSACleanup();   /* after the DNS tests: their loopback responder is a Winsock socket (it ran after WSACleanup, which Windows refuses) */
     if (!fails) printf("IPHLPAPI OK\n");
     return fails;
