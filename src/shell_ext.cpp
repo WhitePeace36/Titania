@@ -357,7 +357,8 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
     typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
     std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
     tt_spawn_elevate = ieq(verb, "runas");   /* UAC: the child runs elevated */
-    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, e->lpDirectory, &si, &pi);
+    const WCHAR *cwd = (e->lpDirectory && *e->lpDirectory) ? e->lpDirectory : nullptr;
+    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi);
     tt_spawn_elevate = false;
     if (!ok) return 2;
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);

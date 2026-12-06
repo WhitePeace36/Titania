@@ -1493,6 +1493,9 @@ static void run_in_other_runtime(char **argv, const char *exe)
     if (!TT_64 && managed) return;
     fprintf(stderr, "titania: %s is a %d-bit program and the %d-bit runtime was not found (make %s; or set %s)\n", exe,
             TT_64 ? 32 : 64, TT_64 ? 32 : 64, TT_64 ? "all32" : "runtime", TT_64 ? "TITANIA32" : "TITANIA64");
+    if (tt_process::tt_log_fd() >= 0)
+        tt_log("%s is a %d-bit program and the %d-bit runtime was not found (make %s; or set %s)\n", exe,
+               TT_64 ? 32 : 64, TT_64 ? 32 : 64, TT_64 ? "all32" : "runtime", TT_64 ? "TITANIA32" : "TITANIA64");
     exit(2);
 }
 
@@ -1677,7 +1680,18 @@ int main(int argc, char **argv)
         return 2;
     }
     /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
-    { struct stat st; if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) || !S_ISREG(st.st_mode)) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; } }
+    {
+        struct stat st;
+        if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) || !S_ISREG(st.st_mode)) {
+            int err = errno;
+            fprintf(stderr, "titania: cannot read %s\n", exe_path);
+            if (tt_process::tt_log_fd() >= 0) {
+                char cwd[PATH_MAX];
+                tt_log("cannot read %s (errno=%d, cwd=%s)\n", exe_path, err, getcwd(cwd, sizeof cwd) ? cwd : "?");
+            }
+            return 2;
+        }
+    }
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
      * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; with BattlEye on, the
      * default, and a BattlEye runtime). The original's path goes along as a Z: path */

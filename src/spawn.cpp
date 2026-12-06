@@ -733,6 +733,18 @@ struct spawn_opts {
 
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
 {
+    /* Windows resolves the executable image relative to the caller's current directory, never
+     * lpCurrentDirectory. Canonicalize a relative opt.exe to an absolute path here (preserving
+     * symlinks, matching tt_unix_to_win) before tt_anticheat_launcher, eos_bootstrapper auto-cwd,
+     * and posix_spawn_file_actions_addchdir_np(&fa, opt.cwd) so a child chdir never breaks exec. */
+    if (!opt.exe.empty() && opt.exe[0] != '/') {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof cwd)) {
+            std::string base = cwd;
+            if (base.empty() || base.back() != '/') base += '/';
+            opt.exe = base + opt.exe;
+        }
+    }
     { extern void tt_registry_flush(void); tt_registry_flush(); }   /* child reads the WAL; avoid full compaction storm on CreateProcess */
     /* the child's foreground permission (Windows: a process the foreground one starts may take the foreground): an
      * xdg_activation token in its host environment, used by its first window. Asked for now, so the compositor's round
@@ -1022,7 +1034,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!pi || (!app && !cmdline)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     spawn_opts opt;
     opt.cmd = cmdline ? W(cmdline) : u"\"" + W(app) + u"\"";
-    if (tt_debug) { char *a = app ? tt_w2u(app, -1) : NULL, *c = tt_w2u((const WCHAR *)opt.cmd.c_str(), -1); tt_log("CreateProcess(app=%s, cmd=%s, flags=%#x)\n", a ? a : "(null)", c, flags); free(a); free(c); }
+    if (tt_debug) {
+        char *a = app ? tt_w2u(app, -1) : NULL, *c = tt_w2u((const WCHAR *)opt.cmd.c_str(), -1), *d = dir ? tt_w2u(dir, -1) : NULL;
+        tt_log("CreateProcess(app=%s, cmd=%s, dir=%s, flags=%#x)\n", a ? a : "(null)", c, d ? d : "(null)", flags);
+        free(a); free(c); free(d);
+    }
     if (app ? !find_exe(W(app), opt.exe) : !program_from_cmdline(opt.cmd, opt.exe)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
     opt.batch = opt.exe.size() > 4 && (!strcasecmp(opt.exe.c_str() + opt.exe.size() - 4, ".bat") || !strcasecmp(opt.exe.c_str() + opt.exe.size() - 4, ".cmd")) && !is_pe(opt.exe);
