@@ -11,7 +11,14 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "lnk.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -317,8 +324,145 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
     }
     return r;
 }
-/* the recent-documents list is not kept */
-static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv) { (void)flags; (void)pv; }
+/* SHAddToRecentDocs: manages .lnk entries in the prefix's Recent folder safely (O_NOFOLLOW) */
+static pthread_mutex_t recent_docs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<std::string> recent_docs_tracked;
+
+static std::string recent_docs_dir_unix(bool create)
+{
+    WCHAR wdir[520] = {};
+    auto get_folder = api<LONG (WINAPI *)(HWND, int, HANDLE, DWORD, LPWSTR)>("shell32", "SHGetFolderPathW");
+    if (!get_folder) return {};
+    int csidl = 0x0008 /* CSIDL_RECENT */ | (create ? 0x8000 /* CSIDL_FLAG_CREATE */ : 0);
+    if (get_folder(nullptr, csidl, nullptr, 0, wdir) < 0 || !wdir[0]) return {};
+    tt::U8 u8(wdir);
+    if (!u8.c_str() || !u8.c_str()[0]) return {};
+    char *unix_p = tt_win_to_unix(u8.c_str());
+    if (!unix_p) return {};
+    std::string out(unix_p);
+    free(unix_p);
+    return out;
+}
+
+static bool recent_safe_basename(const std::u16string &path, std::string &out_utf8)
+{
+    size_t pos = path.find_last_of(u"\\/");
+    std::u16string base = (pos == std::u16string::npos) ? path : path.substr(pos + 1);
+    while (!base.empty() && (base.back() == u' ' || base.back() == u'.')) base.pop_back();
+    if (base.empty() || base == u"." || base == u"..") return false;
+    for (char16_t c : base) {
+        if (c < 0x20 || c == u'/' || c == u'\\' || c == u':' || c == u'*' || c == u'?' ||
+            c == u'"' || c == u'<' || c == u'>' || c == u'|') return false;
+    }
+    tt::U8 u8(reinterpret_cast<const WCHAR *>(base.c_str()), (int)base.size());
+    if (!u8.c_str() || !u8.c_str()[0]) return false;
+    out_utf8 = std::string(u8.c_str()) + ".lnk";
+    return out_utf8.size() <= 250;
+}
+
+static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
+{
+    if (!pv) {
+        std::string dir = recent_docs_dir_unix(false);
+        pthread_mutex_lock(&recent_docs_lock);
+        if (!dir.empty()) {
+            int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dfd >= 0) {
+                DIR *d = fdopendir(dfd);
+                if (d) {
+                    struct dirent *de;
+                    while ((de = readdir(d)) != nullptr) {
+                        const char *name = de->d_name;
+                        size_t nlen = strlen(name);
+                        if (nlen <= 4 || strcmp(name + nlen - 4, ".lnk") != 0) continue;
+                        struct stat st;
+                        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+                            unlinkat(dfd, name, 0);
+                        }
+                    }
+                    closedir(d);
+                } else {
+                    close(dfd);
+                }
+            }
+        }
+        recent_docs_tracked.clear();
+        pthread_mutex_unlock(&recent_docs_lock);
+        return;
+    }
+
+    std::u16string target;
+    UINT kind = flags & 0xFFFFu;
+    if (kind == 0x0002 /* SHARD_PATHA */) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(pv, 1, 32768, &len) || len == 0) return;
+        WCHAR *w = tt_acp2w((const char *)pv, (int)len);
+        if (!w) return;
+        target.assign(reinterpret_cast<const char16_t *>(w));
+        free(w);
+    } else if (kind == 0x0003 /* SHARD_PATHW */) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen((const WCHAR *)pv, 32768, &len) || len == 0) return;
+        target.resize(len);
+        memcpy(target.data(), pv, len * sizeof(WCHAR));
+    } else if (kind == 0x0001 /* SHARD_PIDL */) {
+        /* Probe entire PIDL chain up to the terminating 0-length SHITEMID before handing to shell32 */
+        const BYTE *p = (const BYTE *)pv;
+        size_t walked = 0;
+        bool pidl_ok = false;
+        while (walked + sizeof(USHORT) <= 65536) {
+            if (!tt_mem_readable(p, sizeof(USHORT))) break;
+            USHORT cb = 0;
+            memcpy(&cb, p, sizeof cb);
+            if (cb == 0) { pidl_ok = true; break; }
+            if (cb < sizeof(USHORT) || walked + cb > 65536 || !tt_mem_readable(p, cb)) break;
+            p += cb;
+            walked += cb;
+        }
+        if (!pidl_ok) return;
+        WCHAR buf[1024] = {};
+        auto from_pidl = api<BOOL (WINAPI *)(const void *, WCHAR *)>("shell32", "SHGetPathFromIDListW");
+        if (!from_pidl || !from_pidl(pv, buf) || !buf[0]) return;
+        target.assign(reinterpret_cast<const char16_t *>(buf));
+    } else {
+        return;
+    }
+
+    std::string lnk_name;
+    if (!recent_safe_basename(target, lnk_name)) return;
+
+    std::string dir = recent_docs_dir_unix(true);
+    if (dir.empty()) return;
+
+    tt_lnk l;
+    l.path.assign(reinterpret_cast<const WCHAR *>(target.data()), target.size());
+    std::vector<uint8_t> blob = tt_lnk_build(l);
+    if (blob.empty()) return;
+
+    pthread_mutex_lock(&recent_docs_lock);
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd >= 0) {
+        int fd = openat(dfd, lnk_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            size_t off = 0;
+            bool ok = true;
+            while (off < blob.size()) {
+                ssize_t wr = write(fd, blob.data() + off, blob.size() - off);
+                if (wr < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                off += (size_t)wr;
+            }
+            close(fd);
+            if (ok) recent_docs_tracked.insert(lnk_name);
+            else unlinkat(dfd, lnk_name.c_str(), 0);
+        }
+        close(dfd);
+    }
+    pthread_mutex_unlock(&recent_docs_lock);
+}
 static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
 {
     if (!buf || !cap) return nullptr;

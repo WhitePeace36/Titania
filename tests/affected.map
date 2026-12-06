@@ -86,6 +86,7 @@ src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across
 src/user32_xlate.cpp    ^codepage awmsg|^window \(|^msgqueue|ANSI entry points|^combobox
 src/user32_xproc.cpp    ^xwindow|embedded|^winhier
 src/user32_pointer.cpp  ^user32|export_parity|syscall
+src/dde.cpp             ^(user32|export_parity|builtin)\b
 src/vulkan.cpp          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
 gen/gen_vulkan*.py      ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
 src/builtin_programs.cpp ^(lutris tool|builtin|msi|services|comlocal|steambridge|anticheat|setupapi)

@@ -87,6 +87,7 @@ typedef struct tt_window {
     bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
     bool frame_dirty;                    /* SetWindowLong changed client rect before next SetWindowPos delivered WM_SIZE */
     bool cfg_maximized;                  /* last maximized state confirmed by a compositor configure */
+    bool tiled;                          /* compositor tiled/snapped state (IsWindowArranged) */
     bool has_normal_rect;                /* normal_rect holds the saved floating rect */
     RECT normal_rect;
     uint32_t lw_key, ulw_key;

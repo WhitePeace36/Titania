@@ -1,5 +1,6 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
+extern int tt_mouse_buttons_swapped;
 
 /* ------------------------------------------------------------------ monitors & display modes */
 
@@ -1122,7 +1123,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 16: return p.right - p.left;                  /* SM_CXFULLSCREEN */
     case 17: return p.bottom - p.top - 23;
     case 19: return 1;                                 /* SM_MOUSEPRESENT */
-    case 23: return 0;                                 /* SM_SWAPBUTTON */
+    case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
     case 28: case 29: return 1;                        /* SM_CXMIN */
     case 30: case 31: return 23;
     case 32: case 33: return 8;                        /* SM_CXFRAME */

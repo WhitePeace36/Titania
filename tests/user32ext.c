@@ -2,6 +2,9 @@
 #define _WIN32_WINNT 0x0A00
 #define WINVER 0x0A00
 #include <windows.h>
+#include <ddeml.h>
+#include <shlobj.h>
+#include <shlwapi.h>
 #include "abi32.h"
 #include <limits.h>
 #include <stdio.h>
@@ -2313,6 +2316,477 @@ static void test_topic_402_input(void)
     }
 }
 
+/* ---- Topic 422: Real DDEML engine + P1-8 / P1-1 stub burn-down ---- */
+static DWORD dde422_srv_inst, dde422_cli_inst;
+static HSZ dde422_hsz_svc, dde422_hsz_topic, dde422_hsz_item, dde422_hsz_appowned;
+static HDDEDATA dde422_appowned_data;
+static int dde422_connect_cnt, dde422_confirm_cnt, dde422_disconnect_cnt;
+static int dde422_register_cnt, dde422_unregister_cnt;
+static int dde422_advreq_cnt, dde422_advdata_cnt, dde422_advstop_cnt;
+static char dde422_poked[64], dde422_executed[64], dde422_adv_got[64];
+
+static HDDEDATA CALLBACK dde422_server_cb(UINT wType, UINT wFmt, HCONV hConv, HSZ hsz1, HSZ hsz2,
+                                          HDDEDATA hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
+{
+    (void)hConv; (void)dwData1; (void)dwData2;
+    switch (wType) {
+    case XTYP_CONNECT:
+        if (DdeCmpStringHandles(hsz2, dde422_hsz_svc) == 0 && DdeCmpStringHandles(hsz1, dde422_hsz_topic) == 0) {
+            dde422_connect_cnt++;
+            return (HDDEDATA)TRUE;
+        }
+        return (HDDEDATA)FALSE;
+    case XTYP_CONNECT_CONFIRM:
+        dde422_confirm_cnt++;
+        return NULL;
+    case XTYP_DISCONNECT:
+        dde422_disconnect_cnt++;
+        return NULL;
+    case XTYP_REQUEST:
+        if (wFmt == CF_TEXT && DdeCmpStringHandles(hsz2, dde422_hsz_item) == 0) {
+            HDDEDATA d = DdeCreateDataHandle(dde422_srv_inst, (LPBYTE)"HELLO-", 6, 0, hsz2, CF_TEXT, 0);
+            if (d) d = DdeAddData(d, (LPBYTE)"DDEML", 6, 6);
+            return d;
+        }
+        if (wFmt == CF_TEXT && DdeCmpStringHandles(hsz2, dde422_hsz_appowned) == 0) {
+            return dde422_appowned_data;
+        }
+        return NULL;
+    case XTYP_POKE:
+        if (hData) {
+            memset(dde422_poked, 0, sizeof dde422_poked);
+            DdeGetData(hData, (LPBYTE)dde422_poked, sizeof(dde422_poked) - 1, 0);
+            return (HDDEDATA)DDE_FACK;
+        }
+        return (HDDEDATA)DDE_FNOTPROCESSED;
+    case XTYP_EXECUTE:
+        if (hData) {
+            memset(dde422_executed, 0, sizeof dde422_executed);
+            DdeGetData(hData, (LPBYTE)dde422_executed, sizeof(dde422_executed) - 1, 0);
+            return (HDDEDATA)DDE_FACK;
+        }
+        return (HDDEDATA)DDE_FNOTPROCESSED;
+    case XTYP_ADVSTART:
+        if (wFmt == CF_TEXT && DdeCmpStringHandles(hsz2, dde422_hsz_item) == 0) return (HDDEDATA)TRUE;
+        return (HDDEDATA)FALSE;
+    case XTYP_ADVREQ:
+        dde422_advreq_cnt++;
+        return DdeCreateDataHandle(dde422_srv_inst, (LPBYTE)"ADV-UPDATE", 11, 0, hsz2, CF_TEXT, 0);
+    case XTYP_ADVSTOP:
+        dde422_advstop_cnt++;
+        return NULL;
+    default:
+        return NULL;
+    }
+}
+
+static HDDEDATA CALLBACK dde422_client_cb(UINT wType, UINT wFmt, HCONV hConv, HSZ hsz1, HSZ hsz2,
+                                          HDDEDATA hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
+{
+    (void)wFmt; (void)hConv; (void)hsz1; (void)hsz2; (void)dwData1; (void)dwData2;
+    switch (wType) {
+    case XTYP_REGISTER:
+        dde422_register_cnt++;
+        return NULL;
+    case XTYP_UNREGISTER:
+        dde422_unregister_cnt++;
+        return NULL;
+    case XTYP_ADVDATA:
+        dde422_advdata_cnt++;
+        if (hData) {
+            memset(dde422_adv_got, 0, sizeof dde422_adv_got);
+            DdeGetData(hData, (LPBYTE)dde422_adv_got, sizeof(dde422_adv_got) - 1, 0);
+        }
+        return (HDDEDATA)DDE_FACK;
+    default:
+        return NULL;
+    }
+}
+
+static volatile LONG bi422_unblock_ok, bi422_unblock_err;
+static volatile LONG bi422_reblock_ok, bi422_reblock_err;
+static DWORD WINAPI bi422_other_thread(void *p)
+{
+    (void)p;
+    SetLastError(0);
+    bi422_unblock_ok = BlockInput(FALSE) ? 1 : 0;
+    bi422_unblock_err = (LONG)GetLastError();
+    SetLastError(0);
+    bi422_reblock_ok = BlockInput(TRUE) ? 1 : 0;
+    bi422_reblock_err = (LONG)GetLastError();
+    return 0;
+}
+
+static int mdi422_sysclose_cnt, mdi422_next_cnt, mdi422_prev_cnt;
+static LRESULT CALLBACK mdi422_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_SYSCOMMAND && w == SC_CLOSE) { mdi422_sysclose_cnt++; return 0; }
+    if (m == WM_MDINEXT) { if (l) mdi422_prev_cnt++; else mdi422_next_cnt++; return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void test_topic_422_dde_and_stubs(void)
+{
+    /* 1. DDEML ABI & full round-trip */
+    CHECK(sizeof(CONVCONTEXT) == 36);
+    CHECK(sizeof(CONVINFO) == (sizeof(void *) == 8 ? 144 : 96));
+    CHECK(sizeof(HSZPAIR) == (sizeof(void *) == 8 ? 16 : 8));
+
+    CHECK(DdeInitializeW(NULL, dde422_server_cb, APPCLASS_STANDARD, 0) == DMLERR_INVALIDPARAMETER);
+    {
+        DWORD bad_inst = 0;
+        CHECK(DdeInitializeW(&bad_inst, dde422_server_cb, APPCLASS_STANDARD, 1) == DMLERR_INVALIDPARAMETER);
+    }
+
+    dde422_srv_inst = 0;
+    dde422_cli_inst = 0;
+    CHECK(DdeInitializeW(&dde422_srv_inst, dde422_server_cb, APPCLASS_STANDARD, 0) == DMLERR_NO_ERROR && dde422_srv_inst != 0);
+    CHECK(DdeInitializeW(&dde422_cli_inst, dde422_client_cb, APPCLASS_STANDARD | APPCMD_CLIENTONLY, 0) == DMLERR_NO_ERROR &&
+          dde422_cli_inst != 0 && dde422_cli_inst != dde422_srv_inst);
+
+    /* String handles: W & A, case-insensitive compare, keep/free, empty -> NULL */
+    CHECK(DdeCreateStringHandleW(dde422_srv_inst, L"", CP_WINUNICODE) == NULL);
+    dde422_hsz_svc = DdeCreateStringHandleW(dde422_srv_inst, L"TitaniaSvc422", CP_WINUNICODE);
+    HSZ hsz_svc_lower = DdeCreateStringHandleA(dde422_cli_inst, "titaniasvc422", CP_WINANSI);
+    dde422_hsz_topic = DdeCreateStringHandleW(dde422_srv_inst, L"MainTopic", CP_WINUNICODE);
+    dde422_hsz_item = DdeCreateStringHandleW(dde422_srv_inst, L"ItemOne", CP_WINUNICODE);
+    dde422_hsz_appowned = DdeCreateStringHandleW(dde422_srv_inst, L"AppOwnedItem", CP_WINUNICODE);
+    CHECK(dde422_hsz_svc && hsz_svc_lower && dde422_hsz_topic && dde422_hsz_item && dde422_hsz_appowned);
+    CHECK(DdeCmpStringHandles(dde422_hsz_svc, hsz_svc_lower) == 0);
+    CHECK(DdeCmpStringHandles(dde422_hsz_item, dde422_hsz_topic) < 0);
+    CHECK(DdeCmpStringHandles(dde422_hsz_topic, dde422_hsz_item) > 0);
+    CHECK(DdeKeepStringHandle(dde422_cli_inst, hsz_svc_lower));
+    CHECK(DdeFreeStringHandle(dde422_cli_inst, hsz_svc_lower));
+
+    WCHAR qbuf_w[64] = { 0 };
+    char qbuf_a[64] = { 0 };
+    CHECK(DdeQueryStringW(dde422_srv_inst, dde422_hsz_svc, NULL, 0, CP_WINUNICODE) == 13);
+    CHECK(DdeQueryStringW(dde422_srv_inst, dde422_hsz_svc, qbuf_w, 64, CP_WINUNICODE) == 13 && wcscmp(qbuf_w, L"TitaniaSvc422") == 0);
+    CHECK(DdeQueryStringA(dde422_cli_inst, hsz_svc_lower, NULL, 0, CP_WINANSI) == 13);
+    CHECK(DdeQueryStringA(dde422_cli_inst, hsz_svc_lower, qbuf_a, 64, CP_WINANSI) == 13 && strcmp(qbuf_a, "TitaniaSvc422") == 0);
+
+    /* Service registration -> XTYP_REGISTER delivered to client */
+    dde422_register_cnt = dde422_unregister_cnt = 0;
+    CHECK(DdeNameService(dde422_srv_inst, dde422_hsz_svc, NULL, DNS_REGISTER) != NULL);
+    CHECK(dde422_register_cnt == 1);
+
+    /* App-owned data handle for reuse test */
+    dde422_appowned_data = DdeCreateDataHandle(dde422_srv_inst, (LPBYTE)"PERSIST422", 11, 0, dde422_hsz_appowned, CF_TEXT, HDATA_APPOWNED);
+    CHECK(dde422_appowned_data != NULL);
+
+    /* Connect -> XTYP_CONNECT + XTYP_CONNECT_CONFIRM */
+    dde422_connect_cnt = dde422_confirm_cnt = dde422_disconnect_cnt = 0;
+    HCONV hConv = DdeConnect(dde422_cli_inst, hsz_svc_lower, dde422_hsz_topic, NULL);
+    CHECK(hConv != NULL && dde422_connect_cnt == 1 && dde422_confirm_cnt == 1);
+
+    /* DdeSetUserHandle + DdeQueryConvInfo */
+    CHECK(DdeSetUserHandle(hConv, QID_SYNC, (DWORD_PTR)0x422CAFEu));
+    CONVINFO ci;
+    memset(&ci, 0, sizeof ci);
+    ci.cb = sizeof ci;
+    CHECK(DdeQueryConvInfo(hConv, QID_SYNC, &ci) == sizeof ci);
+    CHECK(ci.hUser == (DWORD_PTR)0x422CAFEu);
+    CHECK((ci.wStatus & (ST_CONNECTED | ST_CLIENT | ST_ISLOCAL)) == (ST_CONNECTED | ST_CLIENT | ST_ISLOCAL));
+    CHECK(ci.wConvst == XST_CONNECTED);
+    CHECK(ci.hConvPartner != NULL);
+    CHECK(DdeCmpStringHandles(ci.hszServiceReq, dde422_hsz_svc) == 0);
+    CHECK(DdeCmpStringHandles(ci.hszTopic, dde422_hsz_topic) == 0);
+
+    /* XTYP_REQUEST with DdeAccessData/DdeUnaccessData + DdeGetData offset */
+    DWORD xres = 0;
+    HDDEDATA hReq = DdeClientTransaction(NULL, 0, hConv, dde422_hsz_item, CF_TEXT, XTYP_REQUEST, 5000, &xres);
+    CHECK(hReq != NULL && (xres & DDE_FACK));
+    if (hReq) {
+        DWORD dsz = 0;
+        LPBYTE ptr = DdeAccessData(hReq, &dsz);
+        CHECK(ptr != NULL && dsz == 12 && memcmp(ptr, "HELLO-DDEML", 12) == 0);
+        CHECK(DdeUnaccessData(hReq));
+        char sub[16] = { 0 };
+        CHECK(DdeGetData(hReq, (LPBYTE)sub, 6, 6) == 6 && strcmp(sub, "DDEML") == 0);
+        CHECK(DdeFreeDataHandle(hReq));
+    }
+
+    /* XTYP_REQUEST returning HDATA_APPOWNED: client free does not destroy server handle */
+    HDDEDATA hOwn1 = DdeClientTransaction(NULL, 0, hConv, dde422_hsz_appowned, CF_TEXT, XTYP_REQUEST, 5000, &xres);
+    CHECK(hOwn1 != NULL);
+    if (hOwn1) {
+        char buf[16] = { 0 };
+        CHECK(DdeGetData(hOwn1, (LPBYTE)buf, sizeof buf, 0) == 11 && strcmp(buf, "PERSIST422") == 0);
+        CHECK(DdeFreeDataHandle(hOwn1));
+    }
+    {
+        char verify_srv[16] = { 0 };
+        CHECK(DdeGetData(dde422_appowned_data, (LPBYTE)verify_srv, sizeof verify_srv, 0) == 11 && strcmp(verify_srv, "PERSIST422") == 0);
+    }
+
+    /* XTYP_POKE */
+    xres = 0;
+    CHECK(DdeClientTransaction((LPBYTE)"POKE-422", 9, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) != NULL);
+    CHECK((xres & DDE_FACK) && strcmp(dde422_poked, "POKE-422") == 0);
+
+    /* XTYP_EXECUTE */
+    xres = 0;
+    CHECK(DdeClientTransaction((LPBYTE)"[Open(\"test\")]", 15, hConv, NULL, 0, XTYP_EXECUTE, 5000, &xres) != NULL);
+    CHECK((xres & DDE_FACK) && strcmp(dde422_executed, "[Open(\"test\")]") == 0);
+
+    /* XTYP_ADVSTART -> DdePostAdvise -> XTYP_ADVSTOP */
+    dde422_advreq_cnt = dde422_advdata_cnt = dde422_advstop_cnt = 0;
+    CHECK(DdeClientTransaction(NULL, 0, hConv, dde422_hsz_item, CF_TEXT, XTYP_ADVSTART, 5000, &xres) != NULL);
+    CHECK(DdePostAdvise(dde422_srv_inst, dde422_hsz_topic, dde422_hsz_item));
+    CHECK(dde422_advreq_cnt == 1 && dde422_advdata_cnt == 1 && strcmp(dde422_adv_got, "ADV-UPDATE") == 0);
+    CHECK(DdeClientTransaction(NULL, 0, hConv, dde422_hsz_item, CF_TEXT, XTYP_ADVSTOP, 5000, &xres) != NULL);
+    CHECK(dde422_advstop_cnt == 1);
+
+    /* DdeConnectList / DdeQueryNextServer / DdeDisconnectList */
+    HCONVLIST hList = DdeConnectList(dde422_cli_inst, hsz_svc_lower, dde422_hsz_topic, NULL, NULL);
+    CHECK(hList != NULL);
+    if (hList) {
+        HCONV c1 = DdeQueryNextServer(hList, NULL);
+        CHECK(c1 != NULL && DdeQueryNextServer(hList, c1) == NULL);
+        CHECK(DdeDisconnectList(hList));
+    }
+
+    /* DdeEnableCallback / DdeImpersonateClient / DdeAbandonTransaction */
+    CHECK(DdeEnableCallback(dde422_cli_inst, hConv, EC_DISABLE));
+    CHECK(!DdeEnableCallback(dde422_cli_inst, hConv, EC_QUERYWAITING));
+    CHECK(DdeEnableCallback(dde422_cli_inst, hConv, EC_ENABLEALL));
+    CHECK(DdeImpersonateClient(hConv));
+    RevertToSelf();
+    CHECK(DdeAbandonTransaction(dde422_cli_inst, hConv, 0));
+
+    /* DdeDisconnect + DdeNameService(DNS_UNREGISTER) + DdeUninitialize */
+    CHECK(DdeDisconnect(hConv));
+    CHECK(dde422_disconnect_cnt >= 1);
+    CHECK(DdeFreeDataHandle(dde422_appowned_data));
+    CHECK(DdeNameService(dde422_srv_inst, dde422_hsz_svc, NULL, DNS_UNREGISTER) != NULL);
+    CHECK(dde422_unregister_cnt == 1);
+    CHECK(DdeFreeStringHandle(dde422_cli_inst, hsz_svc_lower));
+    CHECK(DdeFreeStringHandle(dde422_srv_inst, dde422_hsz_svc));
+    CHECK(DdeFreeStringHandle(dde422_srv_inst, dde422_hsz_topic));
+    CHECK(DdeFreeStringHandle(dde422_srv_inst, dde422_hsz_item));
+    CHECK(DdeFreeStringHandle(dde422_srv_inst, dde422_hsz_appowned));
+    CHECK(DdeUninitialize(dde422_cli_inst));
+    CHECK(DdeUninitialize(dde422_srv_inst));
+
+    /* 2. SwapMouseButton + GetSystemMetrics(SM_SWAPBUTTON) */
+    {
+        BOOL orig = SwapMouseButton(TRUE);
+        CHECK(GetSystemMetrics(SM_SWAPBUTTON) == 1);
+        CHECK(SwapMouseButton(TRUE) == TRUE);
+        CHECK(SwapMouseButton(FALSE) == TRUE);
+        CHECK(GetSystemMetrics(SM_SWAPBUTTON) == 0);
+        SwapMouseButton(orig);
+    }
+
+    /* 3. BlockInput */
+    {
+        CHECK(BlockInput(FALSE) == TRUE);
+        CHECK(BlockInput(TRUE) == TRUE);
+        CHECK(BlockInput(TRUE) == FALSE);
+        HANDLE th = CreateThread(NULL, 0, bi422_other_thread, NULL, 0, NULL);
+        CHECK(th != NULL && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        if (th) CloseHandle(th);
+        CHECK(bi422_unblock_ok == 0 && bi422_unblock_err == ERROR_ACCESS_DENIED);
+        CHECK(bi422_reblock_ok == 0 && bi422_reblock_err == ERROR_ACCESS_DENIED);
+        CHECK(BlockInput(FALSE) == TRUE);
+        CHECK(BlockInput(FALSE) == TRUE);
+    }
+
+    /* 4. IsWindowArranged */
+    {
+        BOOL (WINAPI *pIsArranged)(HWND) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "IsWindowArranged");
+        CHECK(pIsArranged != NULL);
+        if (pIsArranged) {
+            SetLastError(0);
+            CHECK(!pIsArranged((HWND)(ULONG_PTR)0xDEAD422u) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+            HWND w = CreateWindowExW(0, L"STATIC", L"arr", WS_OVERLAPPEDWINDOW, 10, 10, 120, 80, NULL, NULL, NULL, NULL);
+            CHECK(w != NULL && !pIsArranged(w));
+            if (w) DestroyWindow(w);
+        }
+    }
+
+    /* 5. TranslateMDISysAccel */
+    {
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = mdi422_proc;
+        wc.lpszClassName = L"TTMdi422Client";
+        RegisterClassW(&wc);
+        HWND mc = CreateWindowExW(0, L"TTMdi422Client", L"mdi", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        CHECK(mc != NULL);
+
+        MSG m = { 0 };
+        SetLastError(0);
+        CHECK(!TranslateMDISysAccel((HWND)(ULONG_PTR)0xDEAD422u, &m) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        SetLastError(0);
+        CHECK(!TranslateMDISysAccel(mc, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Hold Ctrl via SendInput, test Ctrl+F4, Ctrl+F6, Ctrl+Shift+Tab, then release */
+        INPUT k = { 0 };
+        k.type = INPUT_KEYBOARD; k.ki.wVk = VK_CONTROL;
+        SendInput(1, &k, sizeof k);
+
+        mdi422_sysclose_cnt = mdi422_next_cnt = mdi422_prev_cnt = 0;
+        m.hwnd = mc; m.message = WM_KEYDOWN; m.wParam = VK_F4;
+        CHECK(TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 1);
+        m.wParam = VK_F6;
+        CHECK(TranslateMDISysAccel(mc, &m) && mdi422_next_cnt == 1);
+
+        INPUT ks = { 0 };
+        ks.type = INPUT_KEYBOARD; ks.ki.wVk = VK_SHIFT;
+        SendInput(1, &ks, sizeof ks);
+        m.wParam = VK_TAB;
+        CHECK(TranslateMDISysAccel(mc, &m) && mdi422_prev_cnt == 1);
+
+        ks.ki.dwFlags = KEYEVENTF_KEYUP; SendInput(1, &ks, sizeof ks);
+        k.ki.dwFlags = KEYEVENTF_KEYUP; SendInput(1, &k, sizeof k);
+
+        m.wParam = VK_F4;
+        CHECK(!TranslateMDISysAccel(mc, &m));
+        DestroyWindow(mc);
+    }
+
+    /* 6. AttachConsole / AllocConsole / FreeConsole */
+    {
+        CHECK(FreeConsole());
+        SetLastError(0);
+        CHECK(!AttachConsole(0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!AttachConsole(0x7FFFFF00u) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!AttachConsole(GetCurrentProcessId()) && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(AllocConsole());
+        SetLastError(0);
+        CHECK(!AttachConsole(ATTACH_PARENT_PROCESS) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(FreeConsole());
+    }
+
+    /* 7. RegisterGPNotification / UnregisterGPNotification */
+    {
+        HMODULE ue = LoadLibraryW(L"userenv.dll");
+        BOOL (WINAPI *pRegGP)(HANDLE, BOOL) = ue ? (void *)GetProcAddress(ue, "RegisterGPNotification") : NULL;
+        BOOL (WINAPI *pUnregGP)(HANDLE) = ue ? (void *)GetProcAddress(ue, "UnregisterGPNotification") : NULL;
+        CHECK(pRegGP != NULL && pUnregGP != NULL);
+        if (pRegGP && pUnregGP) {
+            SetLastError(0);
+            CHECK(!pRegGP((HANDLE)(ULONG_PTR)0xDEAD422u, FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+            HANDLE mx = CreateMutexW(NULL, FALSE, NULL);
+            SetLastError(0);
+            CHECK(!pRegGP(mx, FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+            CloseHandle(mx);
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(ev != NULL && pRegGP(ev, FALSE));
+            CHECK(pUnregGP(ev));
+            SetLastError(0);
+            CHECK(!pUnregGP(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+            CloseHandle(ev);
+        }
+    }
+
+    /* 8. LogonUserW / LogonUserA */
+    {
+        HANDLE tok = (HANDLE)(ULONG_PTR)0x1;
+        WCHAR uname[128] = { 0 };
+        DWORD ulen = 128;
+        CHECK(GetUserNameW(uname, &ulen) && uname[0]);
+        SetLastError(0);
+        CHECK(!LogonUserW(uname, L".", L"", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, NULL) &&
+              GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!LogonUserW(L"NoSuchTitaniaUser422", L".", L"secret", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok) &&
+              GetLastError() == ERROR_LOGON_FAILURE && tok == NULL);
+        CHECK(LogonUserW(uname, L".", L"pw", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok) && tok != NULL);
+        if (tok) {
+            TOKEN_TYPE tt = 0; DWORD rlen = 0;
+            CHECK(GetTokenInformation(tok, TokenType, &tt, sizeof tt, &rlen) && tt == TokenPrimary);
+            CloseHandle(tok);
+        }
+        tok = NULL;
+        CHECK(LogonUserW(uname, L".", L"pw", LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &tok) && tok != NULL);
+        if (tok) {
+            TOKEN_TYPE tt = 0; DWORD rlen = 0;
+            CHECK(GetTokenInformation(tok, TokenType, &tt, sizeof tt, &rlen) && tt == TokenImpersonation);
+            CloseHandle(tok);
+        }
+        char uname_a[128] = { 0 };
+        DWORD ulen_a = 128;
+        CHECK(GetUserNameA(uname_a, &ulen_a) && uname_a[0]);
+        tok = NULL;
+        CHECK(LogonUserA(uname_a, ".", "pw422", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok) && tok != NULL);
+        if (tok) CloseHandle(tok);
+    }
+
+    /* 9. SHAddToRecentDocs */
+    {
+        WCHAR recent_dir[MAX_PATH] = { 0 };
+        CHECK(SHGetFolderPathW(NULL, CSIDL_RECENT | CSIDL_FLAG_CREATE, NULL, 0, recent_dir) == S_OK && recent_dir[0]);
+        SHAddToRecentDocs(0, NULL); /* clear first */
+        SHAddToRecentDocs(SHARD_PATHW, L"C:\\temp\\doc422_w.txt");
+        SHAddToRecentDocs(SHARD_PATHA, "C:\\temp\\doc422_a.txt");
+        WCHAR lnk_w[MAX_PATH], lnk_a[MAX_PATH];
+        _snwprintf(lnk_w, MAX_PATH, L"%ls\\doc422_w.txt.lnk", recent_dir);
+        _snwprintf(lnk_a, MAX_PATH, L"%ls\\doc422_a.txt.lnk", recent_dir);
+        CHECK(GetFileAttributesW(lnk_w) != INVALID_FILE_ATTRIBUTES);
+        CHECK(GetFileAttributesW(lnk_a) != INVALID_FILE_ATTRIBUTES);
+        SHAddToRecentDocs(0, NULL); /* clear all */
+        CHECK(GetFileAttributesW(lnk_w) == INVALID_FILE_ATTRIBUTES);
+        CHECK(GetFileAttributesW(lnk_a) == INVALID_FILE_ATTRIBUTES);
+    }
+
+    /* 10. SHAutoComplete */
+    {
+        CHECK(SHAutoComplete(NULL, SHACF_DEFAULT) == E_INVALIDARG);
+        CHECK(SHAutoComplete((HWND)(ULONG_PTR)0xDEAD422u, SHACF_DEFAULT) == E_INVALIDARG);
+        HWND ed = CreateWindowExW(0, L"EDIT", L"", WS_OVERLAPPEDWINDOW, 0, 0, 100, 24, NULL, NULL, NULL, NULL);
+        CHECK(ed != NULL);
+        if (ed) {
+            CHECK(SHAutoComplete(ed, SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOSUGGEST_FORCE_OFF) == E_INVALIDARG);
+            CHECK(SHAutoComplete(ed, SHACF_FILESYSTEM | SHACF_AUTOSUGGEST_FORCE_ON) == S_OK);
+            HANDLE prop = GetPropW(ed, L"TitaniaAutoCompleteFlags");
+            CHECK((DWORD)(ULONG_PTR)prop == (SHACF_FILESYSTEM | SHACF_AUTOSUGGEST_FORCE_ON));
+            DestroyWindow(ed);
+        }
+    }
+
+    /* 11. wglGetDefaultProcAddress & wglCopyContext */
+    {
+        HMODULE ogl = LoadLibraryW(L"opengl32.dll");
+        void *(WINAPI *pWglDef)(LPCSTR) = ogl ? (void *)GetProcAddress(ogl, "wglGetDefaultProcAddress") : NULL;
+        CHECK(pWglDef != NULL);
+        if (pWglDef) {
+            CHECK(pWglDef(NULL) == NULL);
+            CHECK(pWglDef("") == NULL);
+            CHECK(pWglDef("glNoSuchProc422") == NULL);
+            void *pClear = pWglDef("glClear");
+            void *pSwap = pWglDef("wglSwapIntervalEXT");
+            /* When EGL/Mesa is available, both resolve to real thunks */
+            HWND gw = CreateWindowExW(0, L"STATIC", L"gl", WS_OVERLAPPEDWINDOW, 0, 0, 32, 32, NULL, NULL, NULL, NULL);
+            HDC dc = gw ? GetDC(gw) : NULL;
+            PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+            int pf = dc ? ChoosePixelFormat(dc, &pfd) : 0;
+            if (pf && SetPixelFormat(dc, pf, &pfd)) {
+                CHECK(pClear != NULL && pSwap != NULL);
+                SetLastError(0);
+                CHECK(!wglCopyContext(NULL, NULL, 0xFFFFFFFFu) && GetLastError() == ERROR_INVALID_HANDLE);
+                HGLRC c1 = wglCreateContext(dc), c2 = wglCreateContext(dc);
+                CHECK(c1 != NULL && c2 != NULL);
+                if (c1 && c2) {
+                    SetLastError(0);
+                    CHECK(!wglCopyContext(c1, c2, 0x00800000u) && GetLastError() == ERROR_INVALID_PARAMETER);
+                    CHECK(wglCopyContext(c1, c2, 0xFFFFFFFFu));
+                    CHECK(wglMakeCurrent(dc, c2));
+                    SetLastError(0);
+                    CHECK(!wglCopyContext(c1, c2, 0xFFFFFFFFu) && GetLastError() == ERROR_BUSY);
+                    wglMakeCurrent(NULL, NULL);
+                    wglDeleteContext(c2);
+                    wglDeleteContext(c1);
+                }
+            }
+            if (dc) ReleaseDC(gw, dc);
+            if (gw) DestroyWindow(gw);
+        }
+    }
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -2778,6 +3252,7 @@ int main(void)
     test_wmsize_state_machine();
     test_topic_390_user32();
     test_topic_402_input();
+    test_topic_422_dde_and_stubs();
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

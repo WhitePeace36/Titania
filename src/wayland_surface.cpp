@@ -1473,16 +1473,18 @@ void tt_wl::grab_resize_state(struct tt_wl_window *ww, bool resizing)
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
-    bool pending_fs = false, pending_max = false, pending_act = false, resizing = false;
+    bool pending_fs = false, pending_max = false, pending_act = false, pending_tiled = false, resizing = false;
     for (uint32_t *s = (uint32_t *)states->data; (const char *)s < (const char *)states->data + states->size; s++) {
         if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) pending_fs = true;
         else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) pending_max = true;
         else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) pending_act = true;
         else if (*s == XDG_TOPLEVEL_STATE_RESIZING) resizing = true;
+        else if (*s >= 5 && *s <= 8) pending_tiled = true; /* XDG_TOPLEVEL_STATE_TILED_LEFT..BOTTOM */
     }
     tt_wl_lock();
     ww->pending_w = w; ww->pending_h = h;
     ww->pending_fs = pending_fs; ww->pending_max = pending_max; ww->pending_act = pending_act;
+    ww->pending_tiled = pending_tiled;
     tt_wl_unlock();
     grab_resize_state(ww, resizing);
 }
@@ -1515,6 +1517,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     /* Do not clobber requested ww->fullscreen with an earlier pre-request configure while fs_req is unsettled. */
     if (!ww->fs_req || settled) ww->fullscreen = ww->pending_fs;
     ww->cfg_maximized = ww->pending_max;
+    ww->cfg_tiled = ww->pending_tiled;
+    if (ww->win) __atomic_store_n(&ww->win->tiled, ww->cfg_tiled && !ww->cfg_maximized && !ww->cfg_fullscreen, __ATOMIC_RELAXED);
     /* Do not clobber requested ww->maximized with an earlier pre-request configure while max_req is unsettled. */
     if (!ww->max_req || m_settled) {
         ww->maximized = ww->pending_max;

@@ -200,6 +200,7 @@ struct glctx {
     EGLContext ctx;
     std::vector<EGLint> attrs;
     EGLenum api;
+    int fmt;
     glctx *share;
     bool used;
     pid_t owner;   /* thread it is current on, 0: none */
@@ -970,15 +971,16 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     DWORD err = ERROR_INVALID_VERSION_ARB;
     glctx *c = create_ctx(share_h, attrs, api, &err);
     if (!c) { tt_set_last_error(err); return nullptr; }
+    c->fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
     return c;
 }
 static WINAPI void *tt_wglCreateContext(HDC dc)
 {
-    (void)dc;
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     /* the newest compatibility-profile version, like a Windows ICD */
     glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, nullptr);
-    if (!c) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    if (!c) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
+    c->fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
     return c;
 }
 static WINAPI void *tt_wglCreateLayerContext(HDC dc, int layer)
@@ -1045,7 +1047,42 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     h_eglDestroyContext(dpy, old);
     return TRUE;
 }
-static WINAPI BOOL tt_wglCopyContext(void *a, void *b, UINT mask) { (void)a; (void)b; (void)mask; tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+static WINAPI BOOL tt_wglCopyContext(void *ha, void *hb, UINT mask)
+{
+    if (!ha || !hb) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    /* Valid GL_*_BIT attrib mask: 0..0x000FFFFF | GL_MULTISAMPLE_BIT (0x20000000), or GL_ALL_ATTRIB_BITS (0xFFFFFFFF) */
+    if (mask != 0xFFFFFFFFu && (mask & ~0x200FFFFFu)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    pthread_mutex_lock(&gl_lock);
+    auto ita = contexts.find(ha), itb = contexts.find(hb);
+    if (ita == contexts.end() || itb == contexts.end()) {
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    glctx *src = ita->second, *dst = itb->second;
+    if (dst->owner != 0 || (src->owner != 0 && src->owner != me)) {
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_BUSY_);
+        return FALSE;
+    }
+    if (src->api != dst->api || (src->fmt && dst->fmt && src->fmt != dst->fmt)) {
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+        return FALSE;
+    }
+    if (src != dst && mask != 0) {
+        dst->dbg = src->dbg;
+        dst->dbg_user = src->dbg_user;
+        dst->dbg_amd = src->dbg_amd;
+        dst->dbg_amd_user = src->dbg_amd_user;
+    }
+    pthread_mutex_unlock(&gl_lock);
+    return TRUE;
+}
 
 static WINAPI BOOL tt_wglSwapIntervalEXT(int n)
 {
@@ -1167,7 +1204,7 @@ static WINAPI int tt_wglGetLayerPaletteEntries(HDC dc, int plane, int first, int
 static WINAPI int tt_wglSetLayerPaletteEntries(HDC dc, int plane, int first, int count, const void *in)
 { (void)plane; (void)first; (void)count; (void)in; no_layer_palette(dc); return 0; }
 static WINAPI BOOL tt_wglRealizeLayerPalette(HDC dc, int plane, BOOL realize) { (void)plane; (void)realize; no_layer_palette(dc); return FALSE; }
-static WINAPI void *tt_wglGetDefaultProcAddress(const char *n) { (void)n; return nullptr; }
+static WINAPI void *tt_wglGetDefaultProcAddress(const char *name);
 
 /* ------------------------------------------------------------------ wglGetProcAddress */
 
@@ -1195,6 +1232,22 @@ static WINAPI void *tt_wglGetProcAddress(const char *name)
     for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
     const gl_func *f = gl_find(name);
     return f && *f->host != (void *)gl_noop ? f->thunk : nullptr;
+}
+static WINAPI void *tt_wglGetDefaultProcAddress(const char *name)
+{
+    size_t len = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
+    for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
+    const gl_func *f = gl_find(name);
+    if (!f) return nullptr;
+    void *cur = __atomic_load_n(f->host, __ATOMIC_ACQUIRE);
+    if (cur == (void *)gl_noop && h_eglGetProcAddress) {
+        if (void *p = (void *)h_eglGetProcAddress(name)) {
+            __atomic_store_n(f->host, p, __ATOMIC_RELEASE);
+            cur = p;
+        }
+    }
+    return cur != (void *)gl_noop ? f->thunk : nullptr;
 }
 /* glu32 (src/glu.cpp): where the host function lands at the first WGL call; constant, never NULL (gl_noop) */
 void **tt_gl_host_slot(const char *name) { const gl_func *f = gl_find(name); return f ? f->host : nullptr; }

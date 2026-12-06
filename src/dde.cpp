@@ -1,0 +1,2123 @@
+/*
+ * dde.cpp: Windows DDEML (Dynamic Data Exchange Management Library) in-process engine.
+ *
+ * Implements the user32 DDEML API: instance lifecycle, case-insensitive refcounted string
+ * handles (HSZ), byte-buffer data handles (HDDEDATA) with HDATA_APPOWNED semantics, service
+ * registration/unregistration notifications, synchronous/asynchronous conversations and
+ * conversation lists, transactions (XTYP_REQUEST/POKE/EXECUTE/ADVSTART/ADVSTOP), advise
+ * loops (DdePostAdvise), conversation queries, and DDE QOS/impersonation helpers.
+ *
+ * Locking discipline: all internal state is protected by dde_lock, and every guest
+ * PFNCALLBACK is invoked strictly outside dde_lock using opaque handle lookups after
+ * re-acquiring the lock so reentrant callbacks cannot cause deadlocks or use-after-free.
+ */
+#include "titania.h"
+#include "user.h"
+#include <pthread.h>
+#include <wctype.h>
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+/* DDEML constants (ddeml.h) */
+constexpr UINT CP_WINANSI_ = 1004;
+constexpr UINT CP_WINUNICODE_ = 1200;
+
+constexpr UINT DMLERR_NO_ERROR_ = 0x0000;
+constexpr UINT DMLERR_ADVACKTIMEOUT_ = 0x4000;
+constexpr UINT DMLERR_BUSY_ = 0x4001;
+constexpr UINT DMLERR_DATAACKTIMEOUT_ = 0x4002;
+constexpr UINT DMLERR_DLL_NOT_INITIALIZED_ = 0x4003;
+constexpr UINT DMLERR_DLL_USAGE_ = 0x4004;
+constexpr UINT DMLERR_EXECACKTIMEOUT_ = 0x4005;
+constexpr UINT DMLERR_INVALIDPARAMETER_ = 0x4006;
+constexpr UINT DMLERR_MEMORY_ERROR_ = 0x4008;
+constexpr UINT DMLERR_NOTPROCESSED_ = 0x4009;
+constexpr UINT DMLERR_NO_CONV_ESTABLISHED_ = 0x400A;
+constexpr UINT DMLERR_POKEACKTIMEOUT_ = 0x400B;
+constexpr UINT DMLERR_SERVER_DIED_ = 0x400E;
+constexpr UINT DMLERR_SYS_ERROR_ = 0x400F;
+constexpr UINT DMLERR_UNFOUND_QUEUE_ID_ = 0x4011;
+
+constexpr UINT XTYPF_NOBLOCK_ = 0x0002;
+constexpr UINT XTYPF_NODATA_ = 0x0004;
+constexpr UINT XTYPF_ACKREQ_ = 0x0008;
+
+constexpr UINT XCLASS_BOOL_ = 0x1000;
+constexpr UINT XCLASS_DATA_ = 0x2000;
+constexpr UINT XCLASS_FLAGS_ = 0x4000;
+constexpr UINT XCLASS_NOTIFICATION_ = 0x8000;
+
+constexpr UINT XTYP_ADVDATA_ = (0x0010 | XCLASS_FLAGS_);
+constexpr UINT XTYP_ADVREQ_ = (0x0020 | XCLASS_DATA_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_ADVSTART_ = (0x0030 | XCLASS_BOOL_);
+constexpr UINT XTYP_ADVSTOP_ = (0x0040 | XCLASS_NOTIFICATION_);
+constexpr UINT XTYP_EXECUTE_ = (0x0050 | XCLASS_FLAGS_);
+constexpr UINT XTYP_CONNECT_ = (0x0060 | XCLASS_BOOL_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_CONNECT_CONFIRM_ = (0x0070 | XCLASS_NOTIFICATION_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_XACT_COMPLETE_ = (0x0080 | XCLASS_NOTIFICATION_);
+constexpr UINT XTYP_POKE_ = (0x0090 | XCLASS_FLAGS_);
+constexpr UINT XTYP_REGISTER_ = (0x00A0 | XCLASS_NOTIFICATION_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_REQUEST_ = (0x00B0 | XCLASS_DATA_);
+constexpr UINT XTYP_DISCONNECT_ = (0x00C0 | XCLASS_NOTIFICATION_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_UNREGISTER_ = (0x00D0 | XCLASS_NOTIFICATION_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_WILDCONNECT_ = (0x00E0 | XCLASS_DATA_ | XTYPF_NOBLOCK_);
+constexpr UINT XTYP_MASK_ = 0x00F0;
+
+constexpr DWORD TIMEOUT_ASYNC_ = 0xFFFFFFFFu;
+constexpr DWORD QID_SYNC_ = 0xFFFFFFFFu;
+
+constexpr UINT XST_NULL_ = 0;
+constexpr UINT XST_CONNECTED_ = 2;
+constexpr UINT XST_DATARCVD_ = 6;
+constexpr UINT XST_POKEACKRCVD_ = 8;
+constexpr UINT XST_EXECACKRCVD_ = 10;
+constexpr UINT XST_ADVACKRCVD_ = 13;
+constexpr UINT XST_UNADVACKRCVD_ = 14;
+
+constexpr UINT ST_CONNECTED_ = 0x0001;
+constexpr UINT ST_ADVISE_ = 0x0002;
+constexpr UINT ST_ISLOCAL_ = 0x0004;
+constexpr UINT ST_BLOCKED_ = 0x0008;
+constexpr UINT ST_CLIENT_ = 0x0010;
+constexpr UINT ST_TERMINATED_ = 0x0020;
+constexpr UINT ST_INLIST_ = 0x0040;
+constexpr UINT ST_BLOCKNEXT_ = 0x0080;
+constexpr UINT ST_ISSELF_ = 0x0100;
+
+constexpr DWORD CBF_FAIL_SELFCONNECTIONS_ = 0x00001000u;
+constexpr DWORD CBF_FAIL_CONNECTIONS_ = 0x00002000u;
+constexpr DWORD CBF_FAIL_ADVISES_ = 0x00004000u;
+constexpr DWORD CBF_FAIL_EXECUTES_ = 0x00008000u;
+constexpr DWORD CBF_FAIL_POKES_ = 0x00010000u;
+constexpr DWORD CBF_FAIL_REQUESTS_ = 0x00020000u;
+constexpr DWORD CBF_SKIP_CONNECT_CONFIRMS_ = 0x00040000u;
+constexpr DWORD CBF_SKIP_REGISTRATIONS_ = 0x00080000u;
+constexpr DWORD CBF_SKIP_UNREGISTRATIONS_ = 0x00100000u;
+constexpr DWORD CBF_SKIP_DISCONNECTS_ = 0x00200000u;
+
+constexpr DWORD APPCMD_CLIENTONLY_ = 0x00000010u;
+constexpr DWORD APPCMD_FILTERINITS_ = 0x00000020u;
+
+constexpr UINT EC_ENABLEALL_ = 0;
+constexpr UINT EC_ENABLEONE_ = ST_BLOCKNEXT_;
+constexpr UINT EC_DISABLE_ = ST_BLOCKED_;
+constexpr UINT EC_QUERYWAITING_ = 2;
+
+constexpr UINT DNS_REGISTER_ = 0x0001;
+constexpr UINT DNS_UNREGISTER_ = 0x0002;
+constexpr UINT DNS_FILTERON_ = 0x0004;
+constexpr UINT DNS_FILTEROFF_ = 0x0008;
+
+constexpr UINT HDATA_APPOWNED_ = 0x0001;
+
+constexpr UINT DDE_FACK_ = 0x8000;
+constexpr UINT DDE_FBUSY_ = 0x4000;
+constexpr UINT DDE_FNOTPROCESSED_ = 0x0000;
+
+constexpr size_t MAX_DDE_DATA_BYTES = 256u * 1024u * 1024u;
+constexpr size_t MAX_DDE_STRING_CHARS = 65535u;
+
+static inline HANDLE cbr_block() { return (HANDLE)(intptr_t)-1; }
+static inline HANDLE dde_true_handle() { return (HANDLE)(uintptr_t)1; }
+
+typedef HANDLE (WINAPI *PFNCALLBACK_)(UINT wType, UINT wFmt, HANDLE hConv, HANDLE hsz1, HANDLE hsz2,
+                                      HANDLE hData, ULONG_PTR dwData1, ULONG_PTR dwData2);
+
+struct SQOS_ {
+    DWORD Length;
+    DWORD ImpersonationLevel;
+    BYTE ContextTrackingMode;
+    BYTE EffectiveOnly;
+};
+static_assert(sizeof(SQOS_) == 12, "SECURITY_QUALITY_OF_SERVICE size");
+
+struct CONVCONTEXT_ {
+    UINT cb;
+    UINT wFlags;
+    UINT wCountryID;
+    int iCodePage;
+    DWORD dwLangID;
+    DWORD dwSecurity;
+    SQOS_ qos;
+};
+static_assert(sizeof(CONVCONTEXT_) == 36, "CONVCONTEXT size");
+
+struct CONVINFO_ {
+    DWORD cb;
+    DWORD_PTR hUser;
+    HANDLE hConvPartner;
+    HANDLE hszSvcPartner;
+    HANDLE hszServiceReq;
+    HANDLE hszTopic;
+    HANDLE hszItem;
+    UINT wFmt;
+    UINT wType;
+    UINT wStatus;
+    UINT wConvst;
+    UINT wLastError;
+    HANDLE hConvList;
+    CONVCONTEXT_ ConvCtxt;
+    HWND hwnd;
+    HWND hwndPartner;
+};
+static_assert(sizeof(CONVINFO_) == (TT_64 ? 144 : 96), "CONVINFO size");
+
+struct HSZPAIR_ {
+    HANDLE hszSvc;
+    HANDLE hszTopic;
+};
+static_assert(sizeof(HSZPAIR_) == (TT_64 ? 16 : 8), "HSZPAIR size");
+
+struct DdeString {
+    HANDLE handle = nullptr;
+    std::u16string text;
+    std::u16string lower;
+    uint32_t internal_refs = 0;
+    std::unordered_map<DWORD, uint32_t> inst_refs;
+
+    uint32_t total_refs() const {
+        uint32_t n = internal_refs;
+        for (const auto &kv : inst_refs) n += kv.second;
+        return n;
+    }
+};
+
+struct DdeData {
+    HANDLE handle = nullptr;
+    DWORD owner_inst = 0;
+    std::vector<uint8_t> bytes;
+    UINT fmt = 0;
+    bool app_owned = false;
+    uint32_t access_count = 0;
+};
+
+struct AdviseLink {
+    HANDLE hszItem = nullptr;
+    UINT fmt = 0;
+    bool nodata = false;
+    bool ackreq = false;
+};
+
+struct DdeConv {
+    HANDLE handle = nullptr;
+    HANDLE partner = nullptr;
+    DWORD inst_id = 0;
+    DWORD partner_inst_id = 0;
+    bool is_client = false;
+    DWORD_PTR user_handle = 0;
+    HANDLE hsz_svc_partner = nullptr;
+    HANDLE hsz_service_req = nullptr;
+    HANDLE hsz_topic = nullptr;
+    HANDLE hsz_item = nullptr;
+    UINT fmt = 0;
+    UINT last_type = 0;
+    UINT status = 0;
+    UINT convst = XST_NULL_;
+    UINT last_error = DMLERR_NO_ERROR_;
+    HANDLE conv_list = nullptr;
+    CONVCONTEXT_ ctx = {};
+    std::vector<AdviseLink> advises;
+};
+
+struct DdeConvList {
+    HANDLE handle = nullptr;
+    DWORD inst_id = 0;
+    std::vector<HANDLE> convs;
+};
+
+struct DdeInstance {
+    DWORD id = 0;
+    PFNCALLBACK_ cb = nullptr;
+    DWORD af_cmd = 0;
+    bool unicode = true;
+    bool filter_on = false;
+    UINT cb_state = EC_ENABLEALL_;
+    UINT last_error = DMLERR_NO_ERROR_;
+    bool uninitializing = false;
+    std::vector<HANDLE> services;
+};
+
+static pthread_mutex_t dde_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t next_inst_id = 1;
+static uint32_t next_hsz_id = 1;
+static uint32_t next_data_id = 1;
+static uint32_t next_conv_id = 1;
+static uint32_t next_list_id = 1;
+static DWORD next_tx_id = 1;
+
+static std::unordered_map<DWORD, std::unique_ptr<DdeInstance>> instances;
+static std::unordered_map<uintptr_t, std::unique_ptr<DdeString>> strings_by_handle;
+static std::unordered_map<std::u16string, uintptr_t> strings_by_lower;
+static std::unordered_map<uintptr_t, std::unique_ptr<DdeData>> data_handles;
+static std::unordered_map<uintptr_t, std::unique_ptr<DdeConv>> convs;
+static std::unordered_map<uintptr_t, std::unique_ptr<DdeConvList>> conv_lists;
+static std::unordered_map<HWND, SQOS_> hwnd_qos;
+static uint8_t empty_data_sentinel[1] = { 0 };
+
+static inline uintptr_t make_tag_handle(uint32_t tag_hi, uint32_t seq)
+{
+    return ((uintptr_t)tag_hi << 20) | (uintptr_t)(seq & 0xFFFFFu);
+}
+
+static std::u16string to_lower_u16(const std::u16string &s)
+{
+    std::u16string out;
+    out.reserve(s.size());
+    for (char16_t c : s) out.push_back((char16_t)towlower((wint_t)c));
+    return out;
+}
+
+static CONVCONTEXT_ default_conv_context(bool unicode)
+{
+    CONVCONTEXT_ cc = {};
+    cc.cb = sizeof(CONVCONTEXT_);
+    cc.iCodePage = unicode ? (int)CP_WINUNICODE_ : (int)CP_WINANSI_;
+    cc.qos.Length = sizeof(SQOS_);
+    cc.qos.ImpersonationLevel = 2; /* SecurityImpersonation */
+    cc.qos.ContextTrackingMode = 1; /* SECURITY_DYNAMIC_TRACKING */
+    cc.qos.EffectiveOnly = 1;
+    return cc;
+}
+
+static DdeInstance *find_inst_locked(DWORD id)
+{
+    auto it = instances.find(id);
+    if (it == instances.end() || it->second->uninitializing) return nullptr;
+    return it->second.get();
+}
+
+static void set_inst_err_locked(DWORD id, UINT err)
+{
+    if (DdeInstance *in = find_inst_locked(id)) in->last_error = err;
+}
+
+static DdeString *find_hsz_locked(HANDLE h)
+{
+    if (!h) return nullptr;
+    auto it = strings_by_handle.find((uintptr_t)h);
+    return it != strings_by_handle.end() ? it->second.get() : nullptr;
+}
+
+static void hsz_add_internal_ref_locked(HANDLE h)
+{
+    if (DdeString *s = find_hsz_locked(h)) s->internal_refs++;
+}
+
+static void hsz_release_internal_ref_locked(HANDLE h)
+{
+    DdeString *s = find_hsz_locked(h);
+    if (!s) return;
+    if (s->internal_refs > 0) s->internal_refs--;
+    if (s->total_refs() == 0) {
+        strings_by_lower.erase(s->lower);
+        strings_by_handle.erase((uintptr_t)h);
+    }
+}
+
+static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text)
+{
+    std::u16string low = to_lower_u16(text);
+    auto it = strings_by_lower.find(low);
+    if (it != strings_by_lower.end()) {
+        auto sit = strings_by_handle.find(it->second);
+        if (sit != strings_by_handle.end()) {
+            sit->second->inst_refs[inst_id]++;
+            return sit->second->handle;
+        }
+        strings_by_lower.erase(it);
+    }
+    uintptr_t hval = 0;
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        uint32_t seq = next_hsz_id++;
+        if ((seq & 0xFFFFFu) == 0) seq = next_hsz_id++;
+        uintptr_t cand = make_tag_handle(0x535u, seq);
+        if (strings_by_handle.find(cand) == strings_by_handle.end()) { hval = cand; break; }
+    }
+    if (!hval) return nullptr;
+    auto entry = std::make_unique<DdeString>();
+    entry->handle = (HANDLE)hval;
+    entry->text = text;
+    entry->lower = low;
+    entry->inst_refs[inst_id] = 1;
+    HANDLE res = entry->handle;
+    strings_by_lower[low] = hval;
+    strings_by_handle[hval] = std::move(entry);
+    return res;
+}
+
+static HANDLE data_alloc_locked(DWORD inst_id, const void *src, size_t cb, size_t off, UINT fmt, bool app_owned)
+{
+    size_t total = 0;
+    if (__builtin_add_overflow(cb, off, &total) || total > MAX_DDE_DATA_BYTES) return nullptr;
+    uintptr_t hval = 0;
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        uint32_t seq = next_data_id++;
+        if ((seq & 0xFFFFFu) == 0) seq = next_data_id++;
+        uintptr_t cand = make_tag_handle(0x444u, seq);
+        if (data_handles.find(cand) == data_handles.end()) { hval = cand; break; }
+    }
+    if (!hval) return nullptr;
+    auto d = std::make_unique<DdeData>();
+    d->handle = (HANDLE)hval;
+    d->owner_inst = inst_id;
+    d->fmt = fmt;
+    d->app_owned = app_owned;
+    d->bytes.assign(total, 0);
+    if (src && cb > 0) memcpy(d->bytes.data() + off, src, cb);
+    HANDLE res = d->handle;
+    data_handles[hval] = std::move(d);
+    return res;
+}
+
+static DdeData *find_data_locked(HANDLE h)
+{
+    if (!h || h == cbr_block() || h == dde_true_handle()) return nullptr;
+    auto it = data_handles.find((uintptr_t)h);
+    return it != data_handles.end() ? it->second.get() : nullptr;
+}
+
+static DdeConv *find_conv_locked(HANDLE h)
+{
+    if (!h) return nullptr;
+    auto it = convs.find((uintptr_t)h);
+    return it != convs.end() ? it->second.get() : nullptr;
+}
+
+static DdeConvList *find_list_locked(HANDLE h)
+{
+    if (!h) return nullptr;
+    auto it = conv_lists.find((uintptr_t)h);
+    return it != conv_lists.end() ? it->second.get() : nullptr;
+}
+
+static HANDLE alloc_conv_handle_locked()
+{
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        uint32_t seq = next_conv_id++;
+        if ((seq & 0xFFFFFu) == 0) seq = next_conv_id++;
+        uintptr_t cand = make_tag_handle(0x434u, seq);
+        if (convs.find(cand) == convs.end()) return (HANDLE)cand;
+    }
+    return nullptr;
+}
+
+static HANDLE alloc_list_handle_locked()
+{
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        uint32_t seq = next_list_id++;
+        if ((seq & 0xFFFFFu) == 0) seq = next_list_id++;
+        uintptr_t cand = make_tag_handle(0x4C4u, seq);
+        if (conv_lists.find(cand) == conv_lists.end()) return (HANDLE)cand;
+    }
+    return nullptr;
+}
+
+static void conv_release_refs_locked(DdeConv *c)
+{
+    if (!c) return;
+    hsz_release_internal_ref_locked(c->hsz_svc_partner);
+    hsz_release_internal_ref_locked(c->hsz_service_req);
+    hsz_release_internal_ref_locked(c->hsz_topic);
+    hsz_release_internal_ref_locked(c->hsz_item);
+    for (const auto &a : c->advises) hsz_release_internal_ref_locked(a.hszItem);
+    c->advises.clear();
+    c->hsz_svc_partner = c->hsz_service_req = c->hsz_topic = c->hsz_item = nullptr;
+}
+
+static bool inst_cb_allowed_locked(DdeInstance *in, DdeConv *c)
+{
+    if (!in || !in->cb) return false;
+    if (in->cb_state == EC_DISABLE_) return false;
+    if (c && (c->status & ST_BLOCKED_)) return false;
+    if (in->cb_state == EC_ENABLEONE_) in->cb_state = EC_DISABLE_;
+    if (c && (c->status & ST_BLOCKNEXT_)) {
+        c->status &= ~ST_BLOCKNEXT_;
+        c->status |= ST_BLOCKED_;
+    }
+    return true;
+}
+
+static bool inst_has_service_locked(const DdeInstance *in, HANDLE hsz)
+{
+    for (HANDLE s : in->services) if (s == hsz) return true;
+    return false;
+}
+
+static bool read_conv_context(const CONVCONTEXT_ *pCC, bool unicode, CONVCONTEXT_ &out)
+{
+    out = default_conv_context(unicode);
+    if (!pCC) return true;
+    if (!tt_mem_readable(pCC, sizeof(UINT))) return false;
+    UINT cb = 0;
+    memcpy(&cb, pCC, sizeof cb);
+    if (cb < sizeof(UINT)) return false;
+    size_t n = std::min<size_t>(cb, sizeof(CONVCONTEXT_));
+    if (!tt_mem_readable(pCC, n)) return false;
+    memcpy(&out, pCC, n);
+    out.cb = sizeof(CONVCONTEXT_);
+    if (!out.iCodePage) out.iCodePage = unicode ? (int)CP_WINUNICODE_ : (int)CP_WINANSI_;
+    return true;
+}
+
+struct PendingNotify {
+    PFNCALLBACK_ cb = nullptr;
+    UINT type = 0;
+    UINT fmt = 0;
+    HANDLE conv = nullptr;
+    HANDLE hsz1 = nullptr;
+    HANDLE hsz2 = nullptr;
+    HANDLE data = nullptr;
+    ULONG_PTR d1 = 0;
+    ULONG_PTR d2 = 0;
+};
+
+static void dispatch_notifications_unlocked(const std::vector<PendingNotify> &list)
+{
+    for (const auto &n : list) {
+        if (n.cb) n.cb(n.type, n.fmt, n.conv, n.hsz1, n.hsz2, n.data, n.d1, n.d2);
+    }
+}
+
+/* Connect a single pair (client_inst -> server_inst) on (hszService, hszTopic).
+ * Caller must NOT hold dde_lock. */
+static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, HANDLE hszService, HANDLE hszTopic,
+                                    const CONVCONTEXT_ &cc, HANDLE hConvList, bool already_accepted)
+{
+    PFNCALLBACK_ srv_cb = nullptr;
+    bool is_self = (client_inst_id == server_inst_id);
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *cli = find_inst_locked(client_inst_id);
+    DdeInstance *srv = find_inst_locked(server_inst_id);
+    if (!cli || !srv || !srv->cb) { pthread_mutex_unlock(&dde_lock); return nullptr; }
+    if ((srv->af_cmd & APPCMD_CLIENTONLY_) || (srv->af_cmd & CBF_FAIL_CONNECTIONS_)) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (is_self && (srv->af_cmd & CBF_FAIL_SELFCONNECTIONS_)) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (!already_accepted && !inst_cb_allowed_locked(srv, nullptr)) { pthread_mutex_unlock(&dde_lock); return nullptr; }
+    srv_cb = srv->cb;
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszTopic);
+    pthread_mutex_unlock(&dde_lock);
+
+    bool accepted = already_accepted;
+    if (!accepted) {
+        CONVCONTEXT_ cc_copy = cc;
+        HANDLE ret = srv_cb(XTYP_CONNECT_, 0, nullptr, hszTopic, hszService, nullptr,
+                            (ULONG_PTR)&cc_copy, is_self ? 1u : 0u);
+        accepted = (ret != nullptr && ret != cbr_block());
+    }
+
+    if (!accepted) {
+        pthread_mutex_lock(&dde_lock);
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    HANDLE hCli = nullptr, hSrv = nullptr;
+    PFNCALLBACK_ confirm_cb = nullptr;
+    pthread_mutex_lock(&dde_lock);
+    cli = find_inst_locked(client_inst_id);
+    srv = find_inst_locked(server_inst_id);
+    if (!cli || !srv) {
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    hCli = alloc_conv_handle_locked();
+    if (!hCli) {
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    auto c_cli = std::make_unique<DdeConv>();
+    c_cli->handle = hCli;
+    convs[(uintptr_t)hCli] = std::move(c_cli);
+    hSrv = alloc_conv_handle_locked();
+    if (!hSrv) {
+        convs.erase((uintptr_t)hCli);
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    auto c_srv = std::make_unique<DdeConv>();
+    c_srv->handle = hSrv;
+
+    DdeConv *pc = convs[(uintptr_t)hCli].get();
+    pc->partner = hSrv;
+    pc->inst_id = client_inst_id;
+    pc->partner_inst_id = server_inst_id;
+    pc->is_client = true;
+    pc->hsz_svc_partner = hszService;
+    pc->hsz_service_req = hszService;
+    pc->hsz_topic = hszTopic;
+    pc->status = ST_CONNECTED_ | ST_ISLOCAL_ | ST_CLIENT_ | (is_self ? ST_ISSELF_ : 0u) | (hConvList ? ST_INLIST_ : 0u);
+    pc->convst = XST_CONNECTED_;
+    pc->conv_list = hConvList;
+    pc->ctx = cc;
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszTopic);
+
+    c_srv->partner = hCli;
+    c_srv->inst_id = server_inst_id;
+    c_srv->partner_inst_id = client_inst_id;
+    c_srv->is_client = false;
+    c_srv->hsz_svc_partner = hszService;
+    c_srv->hsz_service_req = hszService;
+    c_srv->hsz_topic = hszTopic;
+    c_srv->status = ST_CONNECTED_ | ST_ISLOCAL_ | (is_self ? ST_ISSELF_ : 0u);
+    c_srv->convst = XST_CONNECTED_;
+    c_srv->ctx = cc;
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszTopic);
+
+    DdeConv *ps = c_srv.get();
+    convs[(uintptr_t)hSrv] = std::move(c_srv);
+
+    /* Register in HCONVLIST before XTYP_CONNECT_CONFIRM_ so reentrant DdeDisconnect removes it cleanly */
+    if (hConvList) {
+        if (DdeConvList *cl = find_list_locked(hConvList)) cl->convs.push_back(hCli);
+    }
+
+    if (!(srv->af_cmd & CBF_SKIP_CONNECT_CONFIRMS_) && inst_cb_allowed_locked(srv, ps)) {
+        confirm_cb = srv->cb;
+    }
+    pthread_mutex_unlock(&dde_lock);
+
+    if (confirm_cb) {
+        confirm_cb(XTYP_CONNECT_CONFIRM_, 0, hSrv, hszTopic, hszService, nullptr, 0, is_self ? 1u : 0u);
+    }
+
+    pthread_mutex_lock(&dde_lock);
+    hsz_release_internal_ref_locked(hszService);
+    hsz_release_internal_ref_locked(hszTopic);
+    pthread_mutex_unlock(&dde_lock);
+    return hCli;
+}
+
+static std::vector<DWORD> collect_candidate_servers_locked(DWORD client_inst_id, HANDLE hszService)
+{
+    std::vector<DWORD> registered_matches;
+    std::vector<DWORD> open_servers;
+    for (const auto &kv : instances) {
+        const DdeInstance *in = kv.second.get();
+        if (!in || in->uninitializing || !in->cb) continue;
+        if (in->af_cmd & (APPCMD_CLIENTONLY_ | CBF_FAIL_CONNECTIONS_)) continue;
+        if (in->id == client_inst_id && (in->af_cmd & CBF_FAIL_SELFCONNECTIONS_)) continue;
+        if (hszService) {
+            if (inst_has_service_locked(in, hszService)) {
+                registered_matches.push_back(in->id);
+            } else if (!in->filter_on) {
+                open_servers.push_back(in->id);
+            }
+        } else {
+            if (!in->filter_on || !in->services.empty()) open_servers.push_back(in->id);
+        }
+    }
+    std::sort(registered_matches.begin(), registered_matches.end());
+    std::sort(open_servers.begin(), open_servers.end());
+    registered_matches.insert(registered_matches.end(), open_servers.begin(), open_servers.end());
+    return registered_matches;
+}
+
+static BOOL disconnect_conv_impl(HANDLE hConv)
+{
+    PendingNotify note = {};
+    bool have_note = false;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeConv *c = find_conv_locked(hConv);
+    if (!c) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    HANDLE partner_h = c->partner;
+    DWORD partner_inst = c->partner_inst_id;
+    bool is_self = (c->inst_id == partner_inst);
+    bool was_connected = (c->status & ST_CONNECTED_) != 0;
+
+    if (c->conv_list) {
+        if (DdeConvList *cl = find_list_locked(c->conv_list)) {
+            auto it = std::find(cl->convs.begin(), cl->convs.end(), hConv);
+            if (it != cl->convs.end()) cl->convs.erase(it);
+        }
+    }
+
+    if (DdeConv *p = find_conv_locked(partner_h)) {
+        p->status &= ~ST_CONNECTED_;
+        p->status |= ST_TERMINATED_;
+        p->partner = nullptr;
+        for (const auto &a : p->advises) hsz_release_internal_ref_locked(a.hszItem);
+        p->advises.clear();
+        if (was_connected) {
+            DdeInstance *pin = find_inst_locked(partner_inst);
+            if (pin && pin->cb && !(pin->af_cmd & CBF_SKIP_DISCONNECTS_) && inst_cb_allowed_locked(pin, p)) {
+                note.cb = pin->cb;
+                note.type = XTYP_DISCONNECT_;
+                note.conv = partner_h;
+                note.d2 = is_self ? 1u : 0u;
+                have_note = true;
+            }
+        }
+    }
+
+    conv_release_refs_locked(c);
+    convs.erase((uintptr_t)hConv);
+    pthread_mutex_unlock(&dde_lock);
+
+    if (have_note && note.cb) {
+        note.cb(note.type, 0, note.conv, nullptr, nullptr, nullptr, 0, note.d2);
+    }
+    return TRUE;
+}
+
+} /* namespace */
+
+/* ------------------------------------------------------------------ Instance lifecycle */
+
+static UINT dde_init_common(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCmd, DWORD ulRes, bool unicode)
+{
+    if (ulRes != 0) return DMLERR_INVALIDPARAMETER_;
+    if (!pidInst || !tt_mem_writable(pidInst, sizeof(DWORD))) return DMLERR_INVALIDPARAMETER_;
+
+    DWORD existing = 0;
+    memcpy(&existing, pidInst, sizeof existing);
+
+    pthread_mutex_lock(&dde_lock);
+    if (existing != 0) {
+        DdeInstance *in = find_inst_locked(existing);
+        if (!in) {
+            pthread_mutex_unlock(&dde_lock);
+            return DMLERR_INVALIDPARAMETER_;
+        }
+        in->af_cmd = afCmd;
+        in->filter_on = (afCmd & APPCMD_FILTERINITS_) != 0;
+        pthread_mutex_unlock(&dde_lock);
+        return DMLERR_NO_ERROR_;
+    }
+
+    /* pfnCallback may be NULL (e.g. APPCMD_CLIENTONLY synchronous clients) */
+
+    DWORD id = 0;
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        DWORD cand = next_inst_id++;
+        if (cand == 0) cand = next_inst_id++;
+        if (instances.find(cand) == instances.end()) { id = cand; break; }
+    }
+    if (!id) {
+        pthread_mutex_unlock(&dde_lock);
+        return DMLERR_MEMORY_ERROR_;
+    }
+
+    auto in = std::make_unique<DdeInstance>();
+    in->id = id;
+    in->cb = pfnCallback;
+    in->af_cmd = afCmd;
+    in->unicode = unicode;
+    in->filter_on = (afCmd & APPCMD_FILTERINITS_) != 0;
+    in->cb_state = EC_ENABLEALL_;
+    in->last_error = DMLERR_NO_ERROR_;
+    instances[id] = std::move(in);
+    pthread_mutex_unlock(&dde_lock);
+
+    memcpy(pidInst, &id, sizeof id);
+    return DMLERR_NO_ERROR_;
+}
+
+static WINAPI UINT tt_DdeInitializeW(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCmd, DWORD ulRes)
+{
+    return dde_init_common(pidInst, pfnCallback, afCmd, ulRes, true);
+}
+
+static WINAPI UINT tt_DdeInitializeA(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCmd, DWORD ulRes)
+{
+    return dde_init_common(pidInst, pfnCallback, afCmd, ulRes, false);
+}
+
+static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
+{
+    std::vector<HANDLE> to_disconnect;
+    std::vector<PendingNotify> unreg_notes;
+    std::vector<HANDLE> held_hszs;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    in->uninitializing = true;
+
+    /* Collect all conversations owned by this instance */
+    for (const auto &kv : convs) {
+        if (kv.second && kv.second->inst_id == idInst) to_disconnect.push_back(kv.second->handle);
+    }
+
+    /* Collect service unregistration notifications for other instances */
+    for (HANDLE svc : in->services) {
+        for (const auto &kv : instances) {
+            DdeInstance *other = kv.second.get();
+            if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
+            if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
+            if (!inst_cb_allowed_locked(other, nullptr)) continue;
+            hsz_add_internal_ref_locked(svc);
+            held_hszs.push_back(svc);
+            PendingNotify n;
+            n.cb = other->cb;
+            n.type = XTYP_UNREGISTER_;
+            n.hsz1 = svc;
+            n.hsz2 = svc;
+            unreg_notes.push_back(n);
+        }
+        hsz_release_internal_ref_locked(svc);
+    }
+    in->services.clear();
+
+    /* Free conversation lists owned by this instance */
+    for (auto it = conv_lists.begin(); it != conv_lists.end(); ) {
+        if (it->second && it->second->inst_id == idInst) it = conv_lists.erase(it);
+        else ++it;
+    }
+
+    /* Free data handles owned by this instance */
+    for (auto it = data_handles.begin(); it != data_handles.end(); ) {
+        if (it->second && it->second->owner_inst == idInst) it = data_handles.erase(it);
+        else ++it;
+    }
+
+    pthread_mutex_unlock(&dde_lock);
+
+    for (HANDLE h : to_disconnect) disconnect_conv_impl(h);
+    dispatch_notifications_unlocked(unreg_notes);
+
+    pthread_mutex_lock(&dde_lock);
+    for (HANDLE h : held_hszs) hsz_release_internal_ref_locked(h);
+
+    /* Release all HSZ references held by this instance */
+    for (auto it = strings_by_handle.begin(); it != strings_by_handle.end(); ) {
+        DdeString *s = it->second.get();
+        s->inst_refs.erase(idInst);
+        if (s->total_refs() == 0) {
+            strings_by_lower.erase(s->lower);
+            it = strings_by_handle.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    instances.erase(idInst);
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+static WINAPI UINT tt_DdeGetLastError(DWORD idInst)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        UINT err = instances.empty() ? DMLERR_DLL_NOT_INITIALIZED_ : DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return err;
+    }
+    UINT err = in->last_error;
+    in->last_error = DMLERR_NO_ERROR_;
+    pthread_mutex_unlock(&dde_lock);
+    return err;
+}
+
+static WINAPI BOOL tt_DdeEnableCallback(DWORD idInst, HANDLE hConv, UINT wCmd)
+{
+    if (wCmd != EC_ENABLEALL_ && wCmd != EC_ENABLEONE_ && wCmd != EC_DISABLE_ && wCmd != EC_QUERYWAITING_) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+
+    if (wCmd == EC_QUERYWAITING_) {
+        if (hConv) {
+            DdeConv *c = find_conv_locked(hConv);
+            if (!c || c->inst_id != idInst) {
+                in->last_error = DMLERR_INVALIDPARAMETER_;
+                pthread_mutex_unlock(&dde_lock);
+                return FALSE;
+            }
+        }
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE; /* synchronous in-process engine has no queued waiting callbacks */
+    }
+
+    auto apply = [&](DdeConv *c) {
+        if (wCmd == EC_ENABLEALL_) c->status &= ~(ST_BLOCKED_ | ST_BLOCKNEXT_);
+        else if (wCmd == EC_DISABLE_) { c->status &= ~ST_BLOCKNEXT_; c->status |= ST_BLOCKED_; }
+        else if (wCmd == EC_ENABLEONE_) { c->status &= ~ST_BLOCKED_; c->status |= ST_BLOCKNEXT_; }
+    };
+
+    if (hConv) {
+        DdeConv *c = find_conv_locked(hConv);
+        if (!c || c->inst_id != idInst) {
+            in->last_error = DMLERR_INVALIDPARAMETER_;
+            pthread_mutex_unlock(&dde_lock);
+            return FALSE;
+        }
+        apply(c);
+    } else {
+        in->cb_state = wCmd;
+        for (auto &kv : convs) {
+            if (kv.second && kv.second->inst_id == idInst) apply(kv.second.get());
+        }
+    }
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ String handles (HSZ) */
+
+static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iCodePage)
+{
+    if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_ && iCodePage != (int)CP_WINANSI_) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    size_t len = 0;
+    if (!psz || !tt_safe_wcsnlen(psz, MAX_DDE_STRING_CHARS + 1, &len)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (len == 0) return nullptr;
+    if (len > MAX_DDE_STRING_CHARS) len = MAX_DDE_STRING_CHARS;
+
+    std::u16string str(len, u'\0');
+    memcpy(str.data(), psz, len * sizeof(WCHAR));
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    HANDLE h = hsz_intern_locked(idInst, str);
+    if (!h) in->last_error = DMLERR_MEMORY_ERROR_;
+    pthread_mutex_unlock(&dde_lock);
+    return h;
+}
+
+static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCodePage)
+{
+    if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_ && iCodePage != (int)CP_WINUNICODE_) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    size_t len = 0;
+    if (!psz || !tt_safe_strnlen(psz, 1, MAX_DDE_STRING_CHARS + 1, &len)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (len == 0) return nullptr;
+    if (len > MAX_DDE_STRING_CHARS) len = MAX_DDE_STRING_CHARS;
+
+    WCHAR *w = tt_acp2w(psz, (int)len);
+    if (!w) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    HANDLE h = tt_DdeCreateStringHandleW(idInst, w, (int)CP_WINUNICODE_);
+    free(w);
+    return h;
+}
+
+static WINAPI BOOL tt_DdeKeepStringHandle(DWORD idInst, HANDLE hsz)
+{
+    if (!hsz) return TRUE;
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    DdeString *s = find_hsz_locked(hsz);
+    if (!s) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    s->inst_refs[idInst]++;
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DdeFreeStringHandle(DWORD idInst, HANDLE hsz)
+{
+    if (!hsz) return TRUE;
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    DdeString *s = find_hsz_locked(hsz);
+    if (!s) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    auto rit = s->inst_refs.find(idInst);
+    if (rit != s->inst_refs.end()) {
+        if (rit->second > 1) rit->second--;
+        else s->inst_refs.erase(rit);
+    }
+    if (s->total_refs() == 0) {
+        strings_by_lower.erase(s->lower);
+        strings_by_handle.erase((uintptr_t)hsz);
+    }
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWORD cchMax, int iCodePage)
+{
+    if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_ && iCodePage != (int)CP_WINANSI_) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+
+    std::u16string text;
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    if (!hsz) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    DdeString *s = find_hsz_locked(hsz);
+    if (!s) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    text = s->text;
+    pthread_mutex_unlock(&dde_lock);
+
+    if (!psz) return (DWORD)text.size();
+    if (cchMax == 0) return 0;
+
+    size_t copy_chars = std::min<size_t>(text.size(), (size_t)cchMax - 1);
+    size_t write_bytes = 0;
+    if (__builtin_mul_overflow(copy_chars + 1, sizeof(WCHAR), &write_bytes) || !tt_mem_writable(psz, write_bytes)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    if (copy_chars > 0) memcpy(psz, text.data(), copy_chars * sizeof(WCHAR));
+    WCHAR nul = 0;
+    memcpy(psz + copy_chars, &nul, sizeof nul);
+    return (DWORD)copy_chars;
+}
+
+static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWORD cchMax, int iCodePage)
+{
+    if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_ && iCodePage != (int)CP_WINUNICODE_) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+
+    std::u16string text;
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    if (!hsz) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    DdeString *s = find_hsz_locked(hsz);
+    if (!s) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    text = s->text;
+    pthread_mutex_unlock(&dde_lock);
+
+    int need = tt_utf16_to_acp(reinterpret_cast<const WCHAR *>(text.data()), (int)text.size(), nullptr, 0);
+    if (need < 0) need = 0;
+    if (!psz) return (DWORD)need;
+    if (cchMax == 0) return 0;
+
+    std::vector<char> tmp((size_t)need + 1, 0);
+    if (need > 0) tt_utf16_to_acp(reinterpret_cast<const WCHAR *>(text.data()), (int)text.size(), tmp.data(), need);
+
+    size_t copy_chars = std::min<size_t>((size_t)need, (size_t)cchMax - 1);
+    if (!tt_mem_writable(psz, copy_chars + 1)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    if (copy_chars > 0) memcpy(psz, tmp.data(), copy_chars);
+    psz[copy_chars] = 0;
+    return (DWORD)copy_chars;
+}
+
+static WINAPI int tt_DdeCmpStringHandles(HANDLE hsz1, HANDLE hsz2)
+{
+    if (hsz1 == hsz2) return 0;
+    if (!hsz1) return -1;
+    if (!hsz2) return 1;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeString *s1 = find_hsz_locked(hsz1);
+    DdeString *s2 = find_hsz_locked(hsz2);
+    int r = 0;
+    if (!s1 && !s2) r = ((uintptr_t)hsz1 < (uintptr_t)hsz2) ? -1 : 1;
+    else if (!s1) r = -1;
+    else if (!s2) r = 1;
+    else if (s1->lower < s2->lower) r = -1;
+    else if (s1->lower > s2->lower) r = 1;
+    else r = 0;
+    pthread_mutex_unlock(&dde_lock);
+    return r;
+}
+
+/* ------------------------------------------------------------------ Data handles (HDDEDATA) */
+
+static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, DWORD cbOff,
+                                             HANDLE hszItem, UINT wFmt, UINT afCmd)
+{
+    (void)hszItem;
+    size_t total = 0;
+    if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > MAX_DDE_DATA_BYTES) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (pSrc && cb > 0 && !tt_mem_readable(pSrc, cb)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    HANDLE h = data_alloc_locked(idInst, pSrc, cb, cbOff, wFmt, (afCmd & HDATA_APPOWNED_) != 0);
+    if (!h) in->last_error = DMLERR_MEMORY_ERROR_;
+    pthread_mutex_unlock(&dde_lock);
+    return h;
+}
+
+static WINAPI HANDLE tt_DdeAddData(HANDLE hData, BYTE *pSrc, DWORD cb, DWORD cbOff)
+{
+    size_t total = 0;
+    if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > MAX_DDE_DATA_BYTES) {
+        return nullptr;
+    }
+    if (pSrc && cb > 0 && !tt_mem_readable(pSrc, cb)) return nullptr;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeData *d = find_data_locked(hData);
+    if (!d) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (d->access_count > 0) {
+        set_inst_err_locked(d->owner_inst, DMLERR_DLL_USAGE_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (total > d->bytes.size()) d->bytes.resize(total, 0);
+    if (pSrc && cb > 0) memcpy(d->bytes.data() + cbOff, pSrc, cb);
+    pthread_mutex_unlock(&dde_lock);
+    return hData;
+}
+
+static WINAPI DWORD tt_DdeGetData(HANDLE hData, BYTE *pDst, DWORD cbMax, DWORD cbOff)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeData *d = find_data_locked(hData);
+    if (!d) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    size_t avail = (cbOff < d->bytes.size()) ? (d->bytes.size() - cbOff) : 0;
+    if (!pDst) {
+        pthread_mutex_unlock(&dde_lock);
+        return (DWORD)avail;
+    }
+    size_t n = std::min<size_t>(avail, cbMax);
+    if (n == 0) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    std::vector<uint8_t> copy(d->bytes.begin() + cbOff, d->bytes.begin() + cbOff + n);
+    DWORD owner = d->owner_inst;
+    pthread_mutex_unlock(&dde_lock);
+
+    if (!tt_mem_writable(pDst, n)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(owner, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    memcpy(pDst, copy.data(), n);
+    return (DWORD)n;
+}
+
+static WINAPI BYTE *tt_DdeAccessData(HANDLE hData, DWORD *pcbDataSize)
+{
+    if (pcbDataSize && !tt_mem_writable(pcbDataSize, sizeof(DWORD))) return nullptr;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeData *d = find_data_locked(hData);
+    if (!d) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    d->access_count++;
+    DWORD sz = (DWORD)d->bytes.size();
+    BYTE *ptr = d->bytes.empty() ? empty_data_sentinel : d->bytes.data();
+    pthread_mutex_unlock(&dde_lock);
+
+    if (pcbDataSize) memcpy(pcbDataSize, &sz, sizeof sz);
+    return ptr;
+}
+
+static WINAPI BOOL tt_DdeUnaccessData(HANDLE hData)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeData *d = find_data_locked(hData);
+    if (!d) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    if (d->access_count > 0) d->access_count--;
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DdeFreeDataHandle(HANDLE hData)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeData *d = find_data_locked(hData);
+    if (!d) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    data_handles.erase((uintptr_t)hData);
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ Service registration & Conversations */
+
+static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, UINT afCmd)
+{
+    if (hsz2 != nullptr) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if ((afCmd & (DNS_REGISTER_ | DNS_UNREGISTER_ | DNS_FILTERON_ | DNS_FILTEROFF_)) == 0) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    std::vector<PendingNotify> notes;
+    std::vector<HANDLE> held_hszs;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (in->af_cmd & APPCMD_CLIENTONLY_) {
+        in->last_error = DMLERR_DLL_USAGE_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    if (afCmd & DNS_FILTERON_) in->filter_on = true;
+    if (afCmd & DNS_FILTEROFF_) in->filter_on = false;
+
+    if (afCmd & DNS_REGISTER_) {
+        if (!hsz1 || !find_hsz_locked(hsz1)) {
+            in->last_error = DMLERR_INVALIDPARAMETER_;
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        if (!inst_has_service_locked(in, hsz1)) {
+            hsz_add_internal_ref_locked(hsz1);
+            in->services.push_back(hsz1);
+            for (const auto &kv : instances) {
+                DdeInstance *other = kv.second.get();
+                if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
+                if (other->af_cmd & CBF_SKIP_REGISTRATIONS_) continue;
+                if (!inst_cb_allowed_locked(other, nullptr)) continue;
+                hsz_add_internal_ref_locked(hsz1);
+                held_hszs.push_back(hsz1);
+                PendingNotify n;
+                n.cb = other->cb;
+                n.type = XTYP_REGISTER_;
+                n.hsz1 = hsz1;
+                n.hsz2 = hsz1;
+                notes.push_back(n);
+            }
+        }
+    }
+
+    if (afCmd & DNS_UNREGISTER_) {
+        std::vector<HANDLE> removed;
+        if (!hsz1) {
+            removed = std::move(in->services);
+            in->services.clear();
+        } else {
+            auto it = std::find(in->services.begin(), in->services.end(), hsz1);
+            if (it != in->services.end()) {
+                removed.push_back(*it);
+                in->services.erase(it);
+            }
+        }
+        for (HANDLE svc : removed) {
+            for (const auto &kv : instances) {
+                DdeInstance *other = kv.second.get();
+                if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
+                if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
+                if (!inst_cb_allowed_locked(other, nullptr)) continue;
+                hsz_add_internal_ref_locked(svc);
+                held_hszs.push_back(svc);
+                PendingNotify n;
+                n.cb = other->cb;
+                n.type = XTYP_UNREGISTER_;
+                n.hsz1 = svc;
+                n.hsz2 = svc;
+                notes.push_back(n);
+            }
+            hsz_release_internal_ref_locked(svc);
+        }
+    }
+    pthread_mutex_unlock(&dde_lock);
+
+    dispatch_notifications_unlocked(notes);
+
+    if (!held_hszs.empty()) {
+        pthread_mutex_lock(&dde_lock);
+        for (HANDLE h : held_hszs) hsz_release_internal_ref_locked(h);
+        pthread_mutex_unlock(&dde_lock);
+    }
+    return dde_true_handle();
+}
+
+static WINAPI HANDLE tt_DdeConnect(DWORD idInst, HANDLE hszService, HANDLE hszTopic, CONVCONTEXT_ *pCC)
+{
+    bool unicode = true;
+    std::vector<DWORD> candidates;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    unicode = in->unicode;
+    if ((hszService && !find_hsz_locked(hszService)) || (hszTopic && !find_hsz_locked(hszTopic))) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    candidates = collect_candidate_servers_locked(idInst, hszService);
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszTopic);
+    pthread_mutex_unlock(&dde_lock);
+
+    CONVCONTEXT_ cc;
+    if (!read_conv_context(pCC, unicode, cc)) {
+        pthread_mutex_lock(&dde_lock);
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    HANDLE hConv = nullptr;
+    for (DWORD srv_id : candidates) {
+        hConv = establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, nullptr, false);
+        if (hConv) break;
+    }
+
+    pthread_mutex_lock(&dde_lock);
+    hsz_release_internal_ref_locked(hszService);
+    hsz_release_internal_ref_locked(hszTopic);
+    if (!hConv) set_inst_err_locked(idInst, DMLERR_NO_CONV_ESTABLISHED_);
+    pthread_mutex_unlock(&dde_lock);
+    return hConv;
+}
+
+static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE hszTopic,
+                                        HANDLE hConvList, CONVCONTEXT_ *pCC)
+{
+    bool unicode = true;
+    std::vector<DWORD> candidates;
+    std::vector<HANDLE> old_convs;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    unicode = in->unicode;
+    if ((hszService && !find_hsz_locked(hszService)) || (hszTopic && !find_hsz_locked(hszTopic))) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (hConvList) {
+        DdeConvList *old_cl = find_list_locked(hConvList);
+        if (!old_cl || old_cl->inst_id != idInst) {
+            in->last_error = DMLERR_INVALIDPARAMETER_;
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        old_convs = old_cl->convs;
+    }
+    candidates = collect_candidate_servers_locked(idInst, hszService);
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszTopic);
+    pthread_mutex_unlock(&dde_lock);
+
+    CONVCONTEXT_ cc;
+    if (!read_conv_context(pCC, unicode, cc)) {
+        pthread_mutex_lock(&dde_lock);
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    HANDLE list_h = hConvList;
+    if (!list_h) {
+        pthread_mutex_lock(&dde_lock);
+        list_h = alloc_list_handle_locked();
+        if (list_h) {
+            auto cl = std::make_unique<DdeConvList>();
+            cl->handle = list_h;
+            cl->inst_id = idInst;
+            conv_lists[(uintptr_t)list_h] = std::move(cl);
+        }
+        pthread_mutex_unlock(&dde_lock);
+        if (!list_h) {
+            pthread_mutex_lock(&dde_lock);
+            hsz_release_internal_ref_locked(hszService);
+            hsz_release_internal_ref_locked(hszTopic);
+            set_inst_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+    }
+
+    for (DWORD srv_id : candidates) {
+        if (!hszService || !hszTopic) {
+            /* Wildcard connect: ask server via XTYP_WILDCONNECT */
+            PFNCALLBACK_ srv_cb = nullptr;
+            bool is_self = (srv_id == idInst);
+            pthread_mutex_lock(&dde_lock);
+            DdeInstance *srv = find_inst_locked(srv_id);
+            if (srv && srv->cb && inst_cb_allowed_locked(srv, nullptr)) srv_cb = srv->cb;
+            pthread_mutex_unlock(&dde_lock);
+            if (!srv_cb) continue;
+
+            CONVCONTEXT_ cc_copy = cc;
+            HANDLE hPairs = srv_cb(XTYP_WILDCONNECT_, 0, nullptr, hszTopic, hszService, nullptr,
+                                   (ULONG_PTR)&cc_copy, is_self ? 1u : 0u);
+            if (!hPairs || hPairs == cbr_block()) continue;
+
+            std::vector<HSZPAIR_> pairs;
+            pthread_mutex_lock(&dde_lock);
+            if (DdeData *pd = find_data_locked(hPairs)) {
+                size_t count = pd->bytes.size() / sizeof(HSZPAIR_);
+                for (size_t i = 0; i < count; i++) {
+                    HSZPAIR_ hp;
+                    memcpy(&hp, pd->bytes.data() + i * sizeof(HSZPAIR_), sizeof hp);
+                    if (!hp.hszSvc && !hp.hszTopic) break;
+                    if ((!hp.hszSvc || find_hsz_locked(hp.hszSvc)) && (!hp.hszTopic || find_hsz_locked(hp.hszTopic))) {
+                        hsz_add_internal_ref_locked(hp.hszSvc);
+                        hsz_add_internal_ref_locked(hp.hszTopic);
+                        pairs.push_back(hp);
+                    }
+                }
+                if (!pd->app_owned) data_handles.erase((uintptr_t)hPairs);
+            }
+            pthread_mutex_unlock(&dde_lock);
+
+            for (const auto &hp : pairs) {
+                establish_single_conv(idInst, srv_id, hp.hszSvc, hp.hszTopic, cc, list_h, true);
+            }
+            if (!pairs.empty()) {
+                pthread_mutex_lock(&dde_lock);
+                for (const auto &hp : pairs) {
+                    hsz_release_internal_ref_locked(hp.hszSvc);
+                    hsz_release_internal_ref_locked(hp.hszTopic);
+                }
+                pthread_mutex_unlock(&dde_lock);
+            }
+        } else {
+            establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, list_h, false);
+        }
+    }
+
+    pthread_mutex_lock(&dde_lock);
+    hsz_release_internal_ref_locked(hszService);
+    hsz_release_internal_ref_locked(hszTopic);
+    DdeConvList *cl = find_list_locked(list_h);
+    bool empty_list = (!cl || cl->convs.empty());
+    if (empty_list) {
+        if (!hConvList && cl) conv_lists.erase((uintptr_t)list_h);
+        set_inst_err_locked(idInst, DMLERR_NO_CONV_ESTABLISHED_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    pthread_mutex_unlock(&dde_lock);
+    return list_h;
+}
+
+static WINAPI HANDLE tt_DdeQueryNextServer(HANDLE hConvList, HANDLE hConvPrev)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeConvList *cl = find_list_locked(hConvList);
+    if (!cl || cl->convs.empty()) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    HANDLE res = nullptr;
+    if (!hConvPrev) {
+        res = cl->convs.front();
+    } else {
+        for (size_t i = 0; i < cl->convs.size(); i++) {
+            if (cl->convs[i] == hConvPrev) {
+                if (i + 1 < cl->convs.size()) res = cl->convs[i + 1];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&dde_lock);
+    return res;
+}
+
+static WINAPI BOOL tt_DdeDisconnect(HANDLE hConv)
+{
+    return disconnect_conv_impl(hConv);
+}
+
+static WINAPI BOOL tt_DdeDisconnectList(HANDLE hConvList)
+{
+    std::vector<HANDLE> to_disc;
+    pthread_mutex_lock(&dde_lock);
+    DdeConvList *cl = find_list_locked(hConvList);
+    if (!cl) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    to_disc = std::move(cl->convs);
+    conv_lists.erase((uintptr_t)hConvList);
+    pthread_mutex_unlock(&dde_lock);
+
+    for (HANDLE c : to_disc) disconnect_conv_impl(c);
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_DdeReconnect(HANDLE hConv)
+{
+    DWORD inst_id = 0;
+    HANDLE svc = nullptr, topic = nullptr;
+    CONVCONTEXT_ cc = {};
+
+    pthread_mutex_lock(&dde_lock);
+    DdeConv *c = find_conv_locked(hConv);
+    if (!c || !c->is_client) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    inst_id = c->inst_id;
+    svc = c->hsz_service_req;
+    topic = c->hsz_topic;
+    cc = c->ctx;
+    hsz_add_internal_ref_locked(svc);
+    hsz_add_internal_ref_locked(topic);
+    pthread_mutex_unlock(&dde_lock);
+
+    HANDLE new_conv = tt_DdeConnect(inst_id, svc, topic, &cc);
+
+    pthread_mutex_lock(&dde_lock);
+    hsz_release_internal_ref_locked(svc);
+    hsz_release_internal_ref_locked(topic);
+    pthread_mutex_unlock(&dde_lock);
+    return new_conv;
+}
+
+static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE hConv, HANDLE hszItem,
+                                             UINT wFmt, UINT wType, DWORD dwTimeout, DWORD *pdwResult)
+{
+    if (pdwResult) {
+        if (!tt_mem_writable(pdwResult, sizeof(DWORD))) return nullptr;
+        DWORD zero = 0;
+        memcpy(pdwResult, &zero, sizeof zero);
+    }
+
+    UINT base_type = wType & ~(XTYPF_NODATA_ | XTYPF_ACKREQ_ | XTYPF_NOBLOCK_);
+    bool valid_type = (base_type == XTYP_REQUEST_ || base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_ ||
+                       base_type == XTYP_ADVSTART_ || base_type == XTYP_ADVSTOP_);
+
+    /* Probe raw input buffer BEFORE locking or consuming EC_ENABLEONE_ */
+    bool raw_in_data = (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) && (cbData != 0xFFFFFFFFu);
+    std::vector<uint8_t> raw_in_copy;
+    if (raw_in_data) {
+        if (cbData > MAX_DDE_DATA_BYTES || (cbData > 0 && (!pData || !tt_mem_readable(pData, cbData)))) {
+            pthread_mutex_lock(&dde_lock);
+            if (DdeConv *c = find_conv_locked(hConv)) set_inst_err_locked(c->inst_id, DMLERR_INVALIDPARAMETER_);
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        if (cbData > 0) {
+            raw_in_copy.resize(cbData);
+            memcpy(raw_in_copy.data(), pData, cbData);
+        }
+    }
+
+    DWORD cli_inst_id = 0, srv_inst_id = 0;
+    HANDLE hSrvConv = nullptr, hTopic = nullptr;
+    PFNCALLBACK_ srv_cb = nullptr, cli_cb = nullptr;
+    HANDLE hInData = nullptr;
+    bool free_in_data = false;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeConv *c = find_conv_locked(hConv);
+    if (!c || !c->is_client) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    cli_inst_id = c->inst_id;
+    DdeInstance *cli = find_inst_locked(cli_inst_id);
+    if (!cli) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (!valid_type || (hszItem && !find_hsz_locked(hszItem))) {
+        cli->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (!(c->status & ST_CONNECTED_) || (c->status & ST_TERMINATED_)) {
+        cli->last_error = DMLERR_SERVER_DIED_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    DdeConv *sc = find_conv_locked(c->partner);
+    DdeInstance *srv = sc ? find_inst_locked(sc->inst_id) : nullptr;
+    if (!sc || !srv || !srv->cb) {
+        cli->last_error = DMLERR_SERVER_DIED_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    /* Check server callback filter flags */
+    bool filtered = (base_type == XTYP_REQUEST_ && (srv->af_cmd & CBF_FAIL_REQUESTS_)) ||
+                    (base_type == XTYP_POKE_ && (srv->af_cmd & CBF_FAIL_POKES_)) ||
+                    (base_type == XTYP_EXECUTE_ && (srv->af_cmd & CBF_FAIL_EXECUTES_)) ||
+                    ((base_type == XTYP_ADVSTART_ || base_type == XTYP_ADVSTOP_) && (srv->af_cmd & CBF_FAIL_ADVISES_));
+    if (filtered) {
+        cli->last_error = DMLERR_NOTPROCESSED_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (!inst_cb_allowed_locked(srv, sc)) {
+        cli->last_error = DMLERR_BUSY_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    /* Prepare input data handle for POKE / EXECUTE */
+    if (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) {
+        if (cbData == 0xFFFFFFFFu) {
+            HANDLE provided = (HANDLE)pData;
+            DdeData *pd = find_data_locked(provided);
+            if (!pd) {
+                cli->last_error = DMLERR_INVALIDPARAMETER_;
+                pthread_mutex_unlock(&dde_lock);
+                return nullptr;
+            }
+            hInData = provided;
+            free_in_data = !pd->app_owned;
+        } else {
+            hInData = data_alloc_locked(srv->id, raw_in_copy.empty() ? nullptr : raw_in_copy.data(),
+                                        raw_in_copy.size(), 0, wFmt, false);
+            if (!hInData) {
+                cli->last_error = DMLERR_MEMORY_ERROR_;
+                pthread_mutex_unlock(&dde_lock);
+                return nullptr;
+            }
+            free_in_data = true;
+        }
+    }
+
+    srv_inst_id = srv->id;
+    hSrvConv = sc->handle;
+    hTopic = c->hsz_topic;
+    srv_cb = srv->cb;
+    c->last_type = base_type;
+    c->fmt = wFmt;
+    hsz_release_internal_ref_locked(c->hsz_item);
+    c->hsz_item = hszItem;
+    hsz_add_internal_ref_locked(hszItem);
+    hsz_add_internal_ref_locked(hTopic);
+    hsz_add_internal_ref_locked(hszItem);
+    pthread_mutex_unlock(&dde_lock);
+
+    HANDLE srv_ret = srv_cb(base_type, wFmt, hSrvConv, hTopic, hszItem, hInData, 0, 0);
+
+    HANDLE result_handle = nullptr;
+    DWORD out_flags = 0;
+    bool is_async = (dwTimeout == TIMEOUT_ASYNC_);
+    DWORD async_tx_id = 0;
+
+    pthread_mutex_lock(&dde_lock);
+    if (free_in_data && hInData) {
+        if (DdeData *ind = find_data_locked(hInData)) {
+            if (!ind->app_owned) data_handles.erase((uintptr_t)hInData);
+        }
+    }
+
+    c = find_conv_locked(hConv);
+    sc = c ? find_conv_locked(c->partner) : nullptr;
+    cli = find_inst_locked(cli_inst_id);
+
+    if (base_type == XTYP_REQUEST_) {
+        if (srv_ret == cbr_block()) {
+            if (cli) cli->last_error = DMLERR_DATAACKTIMEOUT_;
+        } else if (srv_ret != nullptr) {
+            DdeData *rd = find_data_locked(srv_ret);
+            if (rd) {
+                if (rd->app_owned) {
+                    /* Return a client-owned copy so client's DdeFreeDataHandle doesn't free server's HDATA_APPOWNED */
+                    result_handle = data_alloc_locked(cli_inst_id, rd->bytes.data(), rd->bytes.size(), 0, wFmt, false);
+                } else {
+                    rd->owner_inst = cli_inst_id;
+                    result_handle = srv_ret;
+                }
+            } else {
+                result_handle = srv_ret;
+            }
+            if (result_handle) {
+                out_flags = DDE_FACK_;
+                if (c) c->convst = XST_DATARCVD_;
+            } else if (cli) {
+                cli->last_error = DMLERR_MEMORY_ERROR_;
+            }
+        } else {
+            if (cli) cli->last_error = DMLERR_NOTPROCESSED_;
+        }
+    } else if (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) {
+        uintptr_t fl = (uintptr_t)srv_ret;
+        if (srv_ret == cbr_block()) {
+            out_flags = DDE_FBUSY_;
+            if (cli) cli->last_error = (base_type == XTYP_POKE_) ? DMLERR_POKEACKTIMEOUT_ : DMLERR_EXECACKTIMEOUT_;
+        } else if (fl & DDE_FACK_) {
+            out_flags = (DWORD)fl;
+            result_handle = dde_true_handle();
+            if (c) c->convst = (base_type == XTYP_POKE_) ? XST_POKEACKRCVD_ : XST_EXECACKRCVD_;
+        } else if (fl & DDE_FBUSY_) {
+            out_flags = (DWORD)fl;
+            if (cli) cli->last_error = DMLERR_BUSY_;
+        } else {
+            out_flags = (DWORD)fl;
+            if (cli) cli->last_error = DMLERR_NOTPROCESSED_;
+        }
+    } else if (base_type == XTYP_ADVSTART_) {
+        if (srv_ret == cbr_block()) {
+            if (cli) cli->last_error = DMLERR_ADVACKTIMEOUT_;
+        } else if (srv_ret != nullptr) {
+            result_handle = dde_true_handle();
+            out_flags = DDE_FACK_;
+            if (c) {
+                c->status |= ST_ADVISE_;
+                c->convst = XST_ADVACKRCVD_;
+            }
+            if (sc) {
+                sc->status |= ST_ADVISE_;
+                bool exists = false;
+                for (auto &a : sc->advises) {
+                    if (a.hszItem == hszItem && a.fmt == wFmt) {
+                        a.nodata = (wType & XTYPF_NODATA_) != 0;
+                        a.ackreq = (wType & XTYPF_ACKREQ_) != 0;
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    hsz_add_internal_ref_locked(hszItem);
+                    sc->advises.push_back({ hszItem, wFmt, (wType & XTYPF_NODATA_) != 0, (wType & XTYPF_ACKREQ_) != 0 });
+                }
+            }
+        } else {
+            if (cli) cli->last_error = DMLERR_NOTPROCESSED_;
+        }
+    } else if (base_type == XTYP_ADVSTOP_) {
+        result_handle = dde_true_handle();
+        out_flags = DDE_FACK_;
+        if (c) c->convst = XST_UNADVACKRCVD_;
+        if (sc) {
+            for (auto it = sc->advises.begin(); it != sc->advises.end(); ) {
+                bool match_item = (!hszItem || it->hszItem == hszItem);
+                bool match_fmt = (!wFmt || it->fmt == wFmt);
+                if (match_item && match_fmt) {
+                    hsz_release_internal_ref_locked(it->hszItem);
+                    it = sc->advises.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (sc->advises.empty()) {
+                sc->status &= ~ST_ADVISE_;
+                if (c) c->status &= ~ST_ADVISE_;
+            }
+        }
+    }
+
+    cli_cb = nullptr;
+    if (is_async && result_handle) {
+        async_tx_id = next_tx_id++;
+        while (async_tx_id == 0 || async_tx_id == QID_SYNC_) async_tx_id = next_tx_id++;
+        if (cli && inst_cb_allowed_locked(cli, c)) cli_cb = cli->cb;
+    }
+    if (!is_async) {
+        hsz_release_internal_ref_locked(hTopic);
+        hsz_release_internal_ref_locked(hszItem);
+    }
+    (void)srv_inst_id;
+    pthread_mutex_unlock(&dde_lock);
+
+    if (is_async) {
+        if (pdwResult) memcpy(pdwResult, &async_tx_id, sizeof async_tx_id);
+        HANDLE xact_data = (base_type == XTYP_REQUEST_) ? result_handle : nullptr;
+        if (result_handle && cli_cb) {
+            cli_cb(XTYP_XACT_COMPLETE_, wFmt, hConv, hTopic, hszItem, xact_data, (ULONG_PTR)async_tx_id, (ULONG_PTR)out_flags);
+        }
+        pthread_mutex_lock(&dde_lock);
+        if (xact_data) {
+            if (DdeData *xd = find_data_locked(xact_data)) {
+                if (!xd->app_owned) data_handles.erase((uintptr_t)xact_data);
+            }
+        }
+        hsz_release_internal_ref_locked(hTopic);
+        hsz_release_internal_ref_locked(hszItem);
+        pthread_mutex_unlock(&dde_lock);
+        return result_handle ? dde_true_handle() : nullptr;
+    }
+
+    if (pdwResult) memcpy(pdwResult, &out_flags, sizeof out_flags);
+    return result_handle;
+}
+
+static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszItem)
+{
+    struct AdvJob {
+        HANDLE srv_conv;
+        HANDLE cli_conv;
+        HANDLE topic;
+        HANDLE item;
+        UINT fmt;
+        bool nodata;
+    };
+    std::vector<AdvJob> jobs;
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *srv = find_inst_locked(idInst);
+    if (!srv) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    if ((hszTopic && !find_hsz_locked(hszTopic)) || (hszItem && !find_hsz_locked(hszItem))) {
+        srv->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+
+    for (const auto &kv : convs) {
+        DdeConv *sc = kv.second.get();
+        if (!sc || sc->is_client || sc->inst_id != idInst) continue;
+        if (!(sc->status & ST_CONNECTED_)) continue;
+        if (hszTopic && sc->hsz_topic != hszTopic) continue;
+        DdeConv *cc = find_conv_locked(sc->partner);
+        DdeInstance *cli = cc ? find_inst_locked(cc->inst_id) : nullptr;
+        if (!cc || !cli || !cli->cb) continue;
+        for (const auto &a : sc->advises) {
+            if (hszItem && a.hszItem != hszItem) continue;
+            hsz_add_internal_ref_locked(sc->hsz_topic);
+            hsz_add_internal_ref_locked(a.hszItem);
+            jobs.push_back({ sc->handle, cc->handle, sc->hsz_topic, a.hszItem, a.fmt, a.nodata });
+        }
+    }
+    pthread_mutex_unlock(&dde_lock);
+
+    size_t remaining = jobs.size();
+    for (const auto &j : jobs) {
+        remaining--;
+        HANDLE hAdvData = nullptr;
+        bool send_adv = true;
+
+        if (!j.nodata) {
+            PFNCALLBACK_ srv_cb = nullptr;
+            pthread_mutex_lock(&dde_lock);
+            DdeConv *sc = find_conv_locked(j.srv_conv);
+            DdeInstance *s_in = (sc && (sc->status & ST_CONNECTED_)) ? find_inst_locked(sc->inst_id) : nullptr;
+            if (s_in && s_in->cb && inst_cb_allowed_locked(s_in, sc)) srv_cb = s_in->cb;
+            pthread_mutex_unlock(&dde_lock);
+            if (!srv_cb) {
+                send_adv = false;
+            } else {
+                hAdvData = srv_cb(XTYP_ADVREQ_, j.fmt, j.srv_conv, j.topic, j.item, nullptr, (ULONG_PTR)remaining, 0);
+                if (!hAdvData || hAdvData == cbr_block()) {
+                    hAdvData = nullptr;
+                    send_adv = false;
+                }
+            }
+        }
+
+        if (send_adv) {
+            PFNCALLBACK_ cli_cb = nullptr;
+            pthread_mutex_lock(&dde_lock);
+            DdeConv *cc = find_conv_locked(j.cli_conv);
+            DdeInstance *c_in = (cc && (cc->status & ST_CONNECTED_)) ? find_inst_locked(cc->inst_id) : nullptr;
+            if (c_in && c_in->cb && inst_cb_allowed_locked(c_in, cc)) cli_cb = c_in->cb;
+            pthread_mutex_unlock(&dde_lock);
+            if (cli_cb) {
+                cli_cb(XTYP_ADVDATA_, j.fmt, j.cli_conv, j.topic, j.item, hAdvData, 0, 0);
+            }
+        }
+
+        pthread_mutex_lock(&dde_lock);
+        if (hAdvData) {
+            if (DdeData *ad = find_data_locked(hAdvData)) {
+                if (!ad->app_owned) data_handles.erase((uintptr_t)hAdvData);
+            }
+        }
+        hsz_release_internal_ref_locked(j.topic);
+        hsz_release_internal_ref_locked(j.item);
+        pthread_mutex_unlock(&dde_lock);
+    }
+    return TRUE;
+}
+
+static WINAPI UINT tt_DdeQueryConvInfo(HANDLE hConv, DWORD idTransaction, CONVINFO_ *pConvInfo)
+{
+    (void)idTransaction;
+    if (!pConvInfo || !tt_mem_readable(pConvInfo, sizeof(DWORD))) return 0;
+    DWORD req_cb = 0;
+    memcpy(&req_cb, pConvInfo, sizeof req_cb);
+    if (req_cb < sizeof(DWORD)) return 0;
+
+    size_t copy_len = std::min<size_t>(req_cb, sizeof(CONVINFO_));
+    if (!tt_mem_writable(pConvInfo, copy_len)) return 0;
+
+    CONVINFO_ ci = {};
+    pthread_mutex_lock(&dde_lock);
+    DdeConv *c = find_conv_locked(hConv);
+    if (!c) {
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    ci.cb = (DWORD)copy_len;
+    ci.hUser = c->user_handle;
+    ci.hConvPartner = c->partner;
+    ci.hszSvcPartner = c->hsz_svc_partner;
+    ci.hszServiceReq = c->hsz_service_req;
+    ci.hszTopic = c->hsz_topic;
+    ci.hszItem = c->hsz_item;
+    ci.wFmt = c->fmt;
+    ci.wType = c->last_type;
+    ci.wStatus = c->status;
+    ci.wConvst = c->convst;
+    ci.wLastError = c->last_error;
+    ci.hConvList = c->conv_list;
+    ci.ConvCtxt = c->ctx;
+    ci.hwnd = nullptr;
+    ci.hwndPartner = nullptr;
+    pthread_mutex_unlock(&dde_lock);
+
+    memcpy(pConvInfo, &ci, copy_len);
+    return (UINT)copy_len;
+}
+
+static WINAPI BOOL tt_DdeSetUserHandle(HANDLE hConv, DWORD id, DWORD_PTR hUser)
+{
+    (void)id;
+    pthread_mutex_lock(&dde_lock);
+    DdeConv *c = find_conv_locked(hConv);
+    if (!c) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    c->user_handle = hUser;
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DdeAbandonTransaction(DWORD idInst, HANDLE hConv, DWORD idTransaction)
+{
+    (void)idTransaction;
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    if (hConv) {
+        DdeConv *c = find_conv_locked(hConv);
+        if (!c || c->inst_id != idInst) {
+            in->last_error = DMLERR_INVALIDPARAMETER_;
+            pthread_mutex_unlock(&dde_lock);
+            return FALSE;
+        }
+    }
+    pthread_mutex_unlock(&dde_lock);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DdeImpersonateClient(HANDLE hConv)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeConv *c = find_conv_locked(hConv);
+    bool ok = (c != nullptr);
+    DWORD inst_id = c ? c->inst_id : 0;
+    pthread_mutex_unlock(&dde_lock);
+
+    if (!ok) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    auto imp = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("advapi32", "ImpersonateSelf");
+    if (!imp || !imp(2 /* SecurityImpersonation */)) {
+        pthread_mutex_lock(&dde_lock);
+        set_inst_err_locked(inst_id, DMLERR_SYS_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosNew, SQOS_ *pqosPrev)
+{
+    if (!tt_window_get(hwndClient)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pqosNew || !tt_mem_readable(pqosNew, sizeof(SQOS_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    SQOS_ next = {};
+    memcpy(&next, pqosNew, sizeof next);
+    if (next.Length < sizeof(SQOS_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pqosPrev && !tt_mem_writable(pqosPrev, sizeof(SQOS_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    SQOS_ prev = { sizeof(SQOS_), 2 /* SecurityImpersonation */, 1 /* SECURITY_DYNAMIC_TRACKING */, 1 };
+    pthread_mutex_lock(&dde_lock);
+    if (hwnd_qos.size() > 256) {
+        for (auto it = hwnd_qos.begin(); it != hwnd_qos.end(); ) {
+            if (!tt_window_get(it->first)) it = hwnd_qos.erase(it);
+            else ++it;
+        }
+    }
+    auto it = hwnd_qos.find(hwndClient);
+    if (it != hwnd_qos.end()) prev = it->second;
+    hwnd_qos[hwndClient] = next;
+    pthread_mutex_unlock(&dde_lock);
+
+    if (pqosPrev) memcpy(pqosPrev, &prev, sizeof prev);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ImpersonateDdeClientWindow(HWND hWndClient, HWND hWndServer)
+{
+    if (!tt_window_get(hWndClient) || !tt_window_get(hWndServer)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    auto imp = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("advapi32", "ImpersonateSelf");
+    return imp ? imp(2 /* SecurityImpersonation */) : FALSE;
+}
+
+TT_EXPORTS("user32", user32_dde,
+    TT_X(DdeInitializeA), TT_X(DdeInitializeW), TT_X(DdeUninitialize),
+    TT_X(DdeGetLastError), TT_X(DdeEnableCallback),
+    TT_X(DdeCreateStringHandleA), TT_X(DdeCreateStringHandleW),
+    TT_X(DdeFreeStringHandle), TT_X(DdeKeepStringHandle),
+    TT_X(DdeQueryStringA), TT_X(DdeQueryStringW), TT_X(DdeCmpStringHandles),
+    TT_X(DdeCreateDataHandle), TT_X(DdeAddData), TT_X(DdeGetData),
+    TT_X(DdeAccessData), TT_X(DdeUnaccessData), TT_X(DdeFreeDataHandle),
+    TT_X(DdeNameService), TT_X(DdeConnect), TT_X(DdeConnectList),
+    TT_X(DdeQueryNextServer), TT_X(DdeDisconnect), TT_X(DdeDisconnectList),
+    TT_X(DdeReconnect), TT_X(DdeClientTransaction), TT_X(DdePostAdvise),
+    TT_X(DdeQueryConvInfo), TT_X(DdeSetUserHandle), TT_X(DdeImpersonateClient),
+    TT_X(DdeAbandonTransaction), TT_X(DdeSetQualityOfService),
+    TT_X(ImpersonateDdeClientWindow))

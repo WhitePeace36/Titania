@@ -7,6 +7,7 @@
 #include "kernel32_internal.h"
 #include "module_lookup.h"
 #include "timezones.h"
+#include <signal.h>
 /* ------------------------------------------------------------------ last error */
 
 static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
@@ -895,10 +896,85 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
     if (k == 'i') console_input_mode = m; else { console_output_mode = m; tt_console_buffer_mode(h, nullptr, &m); }
     return TRUE;
 }
+static pthread_mutex_t console_attach_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool console_attach_init = false;
+static bool console_attached = false;
+static bool console_has_tty(void)
+{
+    return tt_console_tty_kind(tt_std_handle(0)) != 0 ||
+           tt_console_tty_kind(tt_std_handle(1)) != 0 ||
+           tt_console_tty_kind(tt_std_handle(2)) != 0;
+}
+static void console_ensure_init_locked(void)
+{
+    if (!console_attach_init) {
+        console_attach_init = true;
+        console_attached = console_has_tty();
+    }
+}
 static WINAPI HWND tt_GetConsoleWindow(void) { return NULL; }
-static WINAPI BOOL tt_AllocConsole(void) { return TRUE; }
-static WINAPI BOOL tt_FreeConsole(void) { return TRUE; }
-static WINAPI BOOL tt_AttachConsole(DWORD p) { (void)p; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* no console to attach to (GetConsoleWindow is NULL) */
+static WINAPI BOOL tt_AllocConsole(void)
+{
+    pthread_mutex_lock(&console_attach_lock);
+    console_ensure_init_locked();
+    if (console_attached) {
+        pthread_mutex_unlock(&console_attach_lock);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    console_attached = true;
+    pthread_mutex_unlock(&console_attach_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_FreeConsole(void)
+{
+    pthread_mutex_lock(&console_attach_lock);
+    console_attach_init = true;
+    console_attached = false;
+    pthread_mutex_unlock(&console_attach_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
+{
+    pthread_mutex_lock(&console_attach_lock);
+    console_ensure_init_locked();
+    if (console_attached) {
+        pthread_mutex_unlock(&console_attach_lock);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (dwProcessId == 0) {
+        pthread_mutex_unlock(&console_attach_lock);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (dwProcessId == (DWORD)-1 /* ATTACH_PARENT_PROCESS */) {
+        if (console_has_tty()) {
+            console_attached = true;
+            pthread_mutex_unlock(&console_attach_lock);
+            return TRUE;
+        }
+        pthread_mutex_unlock(&console_attach_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (dwProcessId == (DWORD)getpid()) {
+        pthread_mutex_unlock(&console_attach_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_unlock(&console_attach_lock);
+    if (dwProcessId > 0x7FFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (kill((pid_t)dwProcessId, 0) != 0 && errno == ESRCH) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
 /* terminals select text themselves: the console never has a selection (CONSOLE_SELECTION_INFO) */
 static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
 {

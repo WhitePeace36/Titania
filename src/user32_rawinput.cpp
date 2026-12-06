@@ -595,7 +595,11 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *t)
 }
 UINT tt_double_click_time = 500;   /* SetDoubleClickTime (user32_more.cpp) */
 WINAPI UINT tt_user32::tt_GetDoubleClickTime(void) { return __atomic_load_n(&tt_double_click_time, __ATOMIC_RELAXED); }
-static WINAPI BOOL tt_SwapMouseButton(BOOL s) { (void)s; return FALSE; }
+int tt_mouse_buttons_swapped = 0;   /* SM_SWAPBUTTON (user32_display.cpp) */
+static WINAPI BOOL tt_SwapMouseButton(BOOL s)
+{
+    return __atomic_exchange_n(&tt_mouse_buttons_swapped, s ? 1 : 0, __ATOMIC_RELAXED) ? TRUE : FALSE;
+}
 /* SendInput: injected events take the path of real input (window messages, raw input, DirectInput) */
 struct KEYBDINPUT_ { WORD wVk, wScan; DWORD dwFlags, time; ULONG_PTR dwExtraInfo; };
 struct MOUSEINPUT_ { LONG dx, dy; DWORD mouseData, dwFlags, time; ULONG_PTR dwExtraInfo; };
@@ -716,7 +720,27 @@ static WINAPI void tt_mouse_event(DWORD f, DWORD x, DWORD y, DWORD d, ULONG_PTR 
     INPUT_ i = {}; i.type = 0; i.mi.dx = (LONG)x; i.mi.dy = (LONG)y; i.mi.mouseData = d; i.mi.dwFlags = f; i.mi.dwExtraInfo = e;
     tt_SendInput(1, &i, sizeof i);
 }
-static WINAPI BOOL tt_BlockInput(BOOL b) { (void)b; return TRUE; }
+static DWORD tt_block_input_owner_tid = 0;
+static WINAPI BOOL tt_BlockInput(BOOL b)
+{
+    DWORD tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 1u;
+    if (!tid) tid = 1u;
+    if (b) {
+        DWORD expected = 0;
+        if (__atomic_compare_exchange_n(&tt_block_input_owner_tid, &expected, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return TRUE;
+        if (expected != tid) tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    DWORD owner = __atomic_load_n(&tt_block_input_owner_tid, __ATOMIC_ACQUIRE);
+    if (owner == 0) return TRUE;
+    if (owner != tid) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    return TRUE;
+}
 
 TT_EXPORTS("user32", user32_testhooks_rawinput, TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest))
 TT_EXPORTS("user32", user32_rawinput, TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList),

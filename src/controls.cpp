@@ -657,7 +657,30 @@ static WINAPI LRESULT tt_DefMDIChildProcW(HWND h, UINT m, WPARAM wp, LPARAM lp) 
 static WINAPI LRESULT tt_DefMDIChildProcA(HWND h, UINT m, WPARAM wp, LPARAM lp) { U32(defproc_t, DefWindowProcA); return DefWindowProcA_ ? DefWindowProcA_(h, m, wp, lp) : 0; }
 extern const void *const tt_defmdichildproc_a = (const void *)tt_DefMDIChildProcA;   /* user32.cpp takes_unicode: an ANSI procedure */
 extern const void *const tt_defmdichildproc_w = (const void *)tt_DefMDIChildProcW;
-static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg) { (void)h; (void)msg; return FALSE; }
+static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!msg || !tt_mem_readable(msg, sizeof(MSG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    MSG m = {};
+    memcpy(&m, msg, sizeof m);
+    if (m.message != 0x0100 /* WM_KEYDOWN */ && m.message != 0x0104 /* WM_SYSKEYDOWN */) return FALSE;
+    U32(SHORT (WINAPI *)(int), GetKeyState);
+    if (!GetKeyState_ || GetKeyState_(0x11 /* VK_CONTROL */) >= 0 || GetKeyState_(0x12 /* VK_MENU */) < 0) return FALSE;
+    U32(LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), SendMessageW);
+    if (!SendMessageW_) return FALSE;
+    if (m.wParam == 0x73 /* VK_F4 */) {
+        HWND active = (HWND)(ULONG_PTR)SendMessageW_(h, 0x0229 /* WM_MDIGETACTIVE */, 0, 0);
+        SendMessageW_(active ? active : h, 0x0112 /* WM_SYSCOMMAND */, 0xF060 /* SC_CLOSE */, 0);
+        return TRUE;
+    }
+    if (m.wParam == 0x75 /* VK_F6 */ || m.wParam == 0x09 /* VK_TAB */) {
+        BOOL prev = (GetKeyState_(0x10 /* VK_SHIFT */) < 0) ? TRUE : FALSE;
+        HWND active = (HWND)(ULONG_PTR)SendMessageW_(h, 0x0229 /* WM_MDIGETACTIVE */, 0, 0);
+        SendMessageW_(h, 0x0224 /* WM_MDINEXT */, (WPARAM)active, (LPARAM)prev);
+        return TRUE;
+    }
+    return FALSE;
+}
 /* OEM conversion: ASCII is identical in CP437/850; other bytes are passed through */
 static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
 

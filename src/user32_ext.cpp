@@ -345,29 +345,13 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a) { if (!tt_window_get(h) || !a) return FALSE; *a = 0; return TRUE; }
 static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a) { (void)a; return tt_window_get(h) != nullptr; }
-static WINAPI BOOL tt_IsWindowArranged(HWND h) { (void)h; return FALSE; }
-/* Wayland has no global hotkeys */
-/* OEM code page conversions: ASCII passes through, the rest becomes '?' (CP437 tables are not built in) */
-/* DDE: no other DDE applications exist */
-static WINAPI UINT tt_DdeInitializeW(DWORD *inst, void *cb, DWORD cmd, DWORD res) { (void)cb; (void)cmd; (void)res; if (!inst) return 0x4006; /* DMLERR_INVALIDPARAMETER */ *inst = 1; return 0; }
-static WINAPI UINT tt_DdeInitializeA(DWORD *inst, void *cb, DWORD cmd, DWORD res) { return tt_DdeInitializeW(inst, cb, cmd, res); }
-static WINAPI BOOL tt_DdeUninitialize(DWORD inst) { (void)inst; return TRUE; }
-static WINAPI HANDLE tt_DdeConnect(DWORD inst, HANDLE svc, HANDLE topic, void *cc) { (void)inst; (void)svc; (void)topic; (void)cc; return nullptr; }
-static WINAPI BOOL tt_DdeDisconnect(HANDLE c) { (void)c; return FALSE; }
-static WINAPI UINT tt_DdeGetLastError(DWORD inst) { (void)inst; return 0x400A; /* DMLERR_NO_CONV_ESTABLISHED */ }
-static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD inst, LPCWSTR s, int cp) { (void)inst; (void)cp; return (s && s[0]) ? (HANDLE)(uintptr_t)0xDDE1 : nullptr; }
-static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD inst, LPCSTR s, int cp)
+static WINAPI BOOL tt_IsWindowArranged(HWND h)
 {
-    if (!s || !s[0] || (cp && cp != 1004 /* CP_WINANSI */ && cp != 1200 /* CP_WINUNICODE */)) return nullptr;
-    WCHAR *w = tt_acp2w(s, -1);
-    if (!w) return nullptr;
-    HANDLE h = tt_DdeCreateStringHandleW(inst, w, 1200 /* CP_WINUNICODE */);
-    free(w);
-    return h;
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    if (!w->visible || w->minimized || w->maximized || w->fullscreen || tt_is_child(w)) return FALSE;
+    return __atomic_load_n(&w->tiled, __ATOMIC_RELAXED) ? TRUE : FALSE;
 }
-static WINAPI BOOL tt_DdeFreeStringHandle(DWORD inst, HANDLE h) { (void)inst; (void)h; return TRUE; }
-static WINAPI HANDLE tt_DdeClientTransaction(void *data, DWORD n, HANDLE conv, HANDLE item, UINT fmt, UINT type, DWORD timeout, DWORD *result)
-{ (void)data; (void)n; (void)conv; (void)item; (void)fmt; (void)type; (void)timeout; if (result) *result = 0; return nullptr; }
 /* drawing helpers: they draw through gdi32, whose device contexts are still placeholders */
 static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags) { (void)dc; (void)flags; return tt_window_get(h) != nullptr; }
 
@@ -405,7 +389,4 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes), TT_X(SetLayeredWindowAttributes), TT_X(SetWindowRgn),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect),
     TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
-    TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged),
-    TT_X(DdeInitializeW), TT_X(DdeInitializeA), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError),
-    TT_X(DdeCreateStringHandleW), TT_X(DdeCreateStringHandleA),
-    TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))
+    TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(PrintWindow))

@@ -272,7 +272,8 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     } else if (!show && ww->shown) {
         ww->shown = false;
         ww->configured = false;   /* the new role objects get their own first configure */
-        ww->cfg_fullscreen = ww->cfg_maximized = false;
+        ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
+        if (ww->win) __atomic_store_n(&ww->win->tiled, false, __ATOMIC_RELAXED);
         pres_defer_remove(ww);
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
@@ -375,7 +376,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
-    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = false;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
     ww->fs_req = 0; ww->max_req = 0;
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);

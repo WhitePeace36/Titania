@@ -4185,9 +4185,41 @@ TT_EXPORTS("ntdll", ntdll_procparams,
     TT_X(RtlDestroyProcessParameters), TT_X(RtlNormalizeProcessParams),
     TT_X(RtlDeNormalizeProcessParams))
 
-/* Group Policy change notifications: no policy engine, so nothing is ever signalled */
-static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine) { (void)ev; (void)machine; return TRUE; }
-static WINAPI BOOL tt_UnregisterGPNotification(HANDLE ev) { (void)ev; return TRUE; }
+/* Group Policy change notifications: tracked event registrations validated against live event handles */
+struct gp_notify_entry { HANDLE ev; bool machine; };
+static pthread_mutex_t gp_notify_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<gp_notify_entry> gp_notify_list;
+static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine)
+{
+    tt_object *o = tt_handle_get(ev, TT_OBJ_EVENT);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt_object_release(o);
+    pthread_mutex_lock(&gp_notify_lock);
+    bool found = false;
+    for (auto &e : gp_notify_list) {
+        if (e.ev == ev) { e.machine = (machine != FALSE); found = true; break; }
+    }
+    if (!found) gp_notify_list.push_back({ ev, machine != FALSE });
+    pthread_mutex_unlock(&gp_notify_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_UnregisterGPNotification(HANDLE ev)
+{
+    pthread_mutex_lock(&gp_notify_lock);
+    for (auto it = gp_notify_list.begin(); it != gp_notify_list.end(); ++it) {
+        if (it->ev == ev) {
+            gp_notify_list.erase(it);
+            pthread_mutex_unlock(&gp_notify_lock);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&gp_notify_lock);
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
 static WINAPI BOOL tt_RefreshPolicy(BOOL machine) { (void)machine; return TRUE; }
 static WINAPI BOOL tt_RefreshPolicyEx(BOOL machine, DWORD opts) { (void)machine; (void)opts; return TRUE; }
 TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterGPNotification), TT_X(RefreshPolicy), TT_X(RefreshPolicyEx))

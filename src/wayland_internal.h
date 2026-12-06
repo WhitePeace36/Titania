@@ -104,11 +104,11 @@ struct tt_wl_window {
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
     int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;
-    bool configured, shown, fullscreen, maximized, cfg_fullscreen, cfg_maximized, activated, resizable, decorated;
+    bool configured, shown, fullscreen, maximized, cfg_fullscreen, cfg_maximized, cfg_tiled, activated, resizable, decorated;
     int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */
     bool remote_content;    /* another process has presented a frame on vk_surface */
     int pending_w, pending_h;
-    bool pending_fs, pending_max, pending_act;
+    bool pending_fs, pending_max, pending_act, pending_tiled;
     uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
     int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
     uint32_t max_req = 0;     /* the last set_(un)maximized request (max_seq), 0 none */

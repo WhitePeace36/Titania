@@ -468,19 +468,161 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
+static bool ascii_ieq_u16(const std::u16string &w, const char *a)
+{
+    if (!a) return false;
+    size_t i = 0;
+    for (; i < w.size() && a[i]; i++) {
+        if (w[i] >= 0x80) return false;
+        if (tolower((unsigned char)w[i]) != tolower((unsigned char)a[i])) return false;
+    }
+    return i == w.size() && a[i] == 0;
+}
 static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHAR *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
-    (void)user; (void)dom; (void)pw; (void)type; (void)prov;
-    if (tok) *tok = NULL;
-    tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
-    return FALSE;
+    if (tok) {
+        if (!tt_mem_writable(tok, sizeof(HANDLE))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        HANDLE null_h = NULL;
+        memcpy(tok, &null_h, sizeof null_h);
+    }
+
+    size_t ulen = 0, dlen = 0, plen = 0;
+    if (!user || !tt_safe_wcsnlen(user, 513, &ulen) || ulen == 0 || ulen > 512) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (dom && (!tt_safe_wcsnlen(dom, 513, &dlen) || dlen > 512)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pw && (!tt_safe_wcsnlen(pw, 1025, &plen) || plen > 1024)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Valid LOGON32_LOGON_* types: INTERACTIVE(2), NETWORK(3), BATCH(4), SERVICE(5),
+     * UNLOCK(7), NETWORK_CLEARTEXT(8), NEW_CREDENTIALS(9) */
+    if (type < 2 || type == 6 || type > 9) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Valid LOGON32_PROVIDER_* values: DEFAULT(0), WINNT35(1), WINNT40(2), WINNT50(3), VIRTUAL(4) */
+    if (prov > 4) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::u16string uname(ulen, u'\0');
+    memcpy(uname.data(), user, ulen * sizeof(WCHAR));
+    std::u16string dname;
+    if (dom && dlen) {
+        dname.resize(dlen);
+        memcpy(dname.data(), dom, dlen * sizeof(WCHAR));
+    }
+
+    /* Support DOMAIN\user and user@domain when domain is omitted */
+    if (dname.empty()) {
+        size_t bs = uname.find(u'\\');
+        if (bs != std::u16string::npos) {
+            dname = uname.substr(0, bs);
+            uname = uname.substr(bs + 1);
+        } else {
+            size_t at = uname.find(u'@');
+            if (at != std::u16string::npos) {
+                dname = uname.substr(at + 1);
+                uname = uname.substr(0, at);
+            }
+        }
+    }
+
+    const char *cur_user = tt_user_name();
+    std::string comp = tt_fp::host_computer_name();
+    bool dom_ok = dname.empty() || dname == u"." || ascii_ieq_u16(dname, comp.c_str()) || ascii_ieq_u16(dname, "localhost");
+    if (!dom_ok) {
+        auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameW");
+        WCHAR cbuf[64] = {};
+        DWORD clen = 64;
+        if (get_comp && get_comp(cbuf, &clen) && clen == dname.size()) {
+            bool eq = true;
+            for (DWORD i = 0; i < clen; i++) {
+                if (towlower((wint_t)cbuf[i]) != towlower((wint_t)dname[i])) { eq = false; break; }
+            }
+            if (eq) dom_ok = true;
+        }
+    }
+    bool user_ok = !uname.empty() && ascii_ieq_u16(uname, cur_user);
+
+    if (!dom_ok || !user_ok) {
+        tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
+        return FALSE;
+    }
+    if (!tok) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    /* LOGON32_LOGON_NETWORK(3) yields an impersonation token; other logon types yield a primary token */
+    DWORD kind = (type == 3) ? imp_kind(2 /* SecurityImpersonation */) : KIND_PRIMARY;
+    token *t = token_copy(process_token(), kind);
+    if (!t) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    HANDLE h = token_handle(t, 0xF01FF /* TOKEN_ALL_ACCESS */);
+    token_unref(t);
+    if (!h) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    memcpy(tok, &h, sizeof h);
+    return TRUE;
 }
 static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
-    (void)user; (void)dom; (void)pw; (void)type; (void)prov;
-    if (tok) *tok = NULL;
-    tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
-    return FALSE;
+    if (tok) {
+        if (!tt_mem_writable(tok, sizeof(HANDLE))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        HANDLE null_h = NULL;
+        memcpy(tok, &null_h, sizeof null_h);
+    }
+
+    size_t ulen = 0, dlen = 0, plen = 0;
+    if (!user || !tt_safe_strnlen(user, 1, 513, &ulen) || ulen == 0 || ulen > 512) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (dom && (!tt_safe_strnlen(dom, 1, 513, &dlen) || dlen > 512)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pw && (!tt_safe_strnlen(pw, 1, 1025, &plen) || plen > 1024)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    auto to_w = [](const char *s, size_t n, std::vector<WCHAR> &out) -> bool {
+        if (!s) return true;
+        int need = tt_acp_to_utf16(s, (int)n, nullptr, 0);
+        if (need < 0) return false;
+        out.assign((size_t)need + 1, 0);
+        if (need > 0) tt_acp_to_utf16(s, (int)n, out.data(), need);
+        return true;
+    };
+
+    std::vector<WCHAR> wu, wd, wp;
+    if (!to_w(user, ulen, wu) || (dom && !to_w(dom, dlen, wd)) || (pw && !to_w(pw, plen, wp))) {
+        if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    BOOL ok = tt_LogonUserW(wu.data(), dom ? wd.data() : nullptr, pw ? wp.data() : nullptr, type, prov, tok);
+    if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
+    return ok;
 }
 /* ------------------------------------------------------------------ tokens across CreateProcess */
 
