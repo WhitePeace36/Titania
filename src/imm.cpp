@@ -520,6 +520,15 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
 static DWORD candidate_list(void *himc, DWORD index, void *buf, DWORD len) { (void)himc; (void)index; (void)buf; (void)len; return 0; }
 static WINAPI DWORD tt_ImmGetCandidateListW(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
 static WINAPI DWORD tt_ImmGetCandidateListA(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
+static DWORD candidate_list_count(void *himc, DWORD *count)
+{
+    if (count) *count = 0;
+    imc_ref c = ctx_of(himc);
+    if (!c || !count) return 0;
+    return 0;
+}
+static WINAPI DWORD tt_ImmGetCandidateListCountW(void *himc, DWORD *count) { return candidate_list_count(himc, count); }
+static WINAPI DWORD tt_ImmGetCandidateListCountA(void *himc, DWORD *count) { return candidate_list_count(himc, count); }
 /* the thread's hidden IME window */
 static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h)
 {
@@ -566,5 +575,5 @@ TT_EXPORTS("imm32", imm32_core,
     TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmDisableTextFrameService), TT_X(ImmIsIME), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
     TT_X(ImmGetConversionStatus), TT_X(ImmSetConversionStatus), TT_X(ImmGetCompositionStringW), TT_X(ImmGetCompositionStringA),
     TT_X(ImmSetCompositionStringW), TT_X(ImmSetCompositionStringA), TT_X(ImmNotifyIME), TT_X(ImmSetCompositionWindow),
-    TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetCandidateListW), TT_X(ImmGetCandidateListA), TT_X(ImmGetDefaultIMEWnd),
+    TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetCandidateListW), TT_X(ImmGetCandidateListA), TT_X(ImmGetCandidateListCountW), TT_X(ImmGetCandidateListCountA), TT_X(ImmGetDefaultIMEWnd),
     TT_X(ImmGetIMEFileNameW), TT_X(ImmGetIMEFileNameA), TT_X(ImmGetProperty), TT_X(TitaniaInjectIme))

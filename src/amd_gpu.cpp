@@ -341,7 +341,7 @@ void *tt_amd_native_proc(const char *dll, const char *fn)
 {
     DWORD err;
     tt_module *m = tt_load_library(dll, &err);
-    if (m) tt_process_attach_all();   /* DllMain of DXVK / VKD3D-Proton */
+    if (m) tt_process_attach_module(m);   /* DllMain of DXVK / VKD3D-Proton */
     return m ? tt_get_proc_address(m, fn, 0) : nullptr;
 }
 

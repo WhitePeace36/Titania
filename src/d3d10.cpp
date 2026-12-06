@@ -67,7 +67,7 @@ static void *native(const char *dll, const char *fn)
 {
     DWORD err;
     tt_module *m = tt_load_library(dll, &err);
-    if (m) { extern void tt_process_attach_all(void); tt_process_attach_all(); }   /* DllMain: DXVK's globals */
+    if (m) tt_process_attach_module(m);   /* DllMain: DXVK's globals */
     void *p = m ? tt_get_proc_address(m, fn, 0) : nullptr;
     if (!p) TT_FIXME("%s!%s not available: put DXVK's %s next to the game or in TITANIA_DLL_PATH\n", dll, fn, dll);
     return p;

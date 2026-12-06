@@ -208,3 +208,4 @@ src/coremessaging.cpp   ^(propsys|comrt|export_parity|builtin)\b
 src/uiautomation.cpp    ^(propsys|user32 resources|comrt|export_parity|builtin)\b
 src/ninput.cpp          ^(propsys|export_parity|builtin)\b
 src/imagehlp.cpp        ^(security|dbghelp|rtl|Authenticode|export_parity|builtin)\b
+src/wldap32.cpp         ^(wldap32|dllpath|export_parity|builtin)\b

@@ -1143,7 +1143,7 @@ static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
                "(titania --install-redist dotnet48 installs it)\n", exe_path, ver[0] ? ver : "?");
         return (int)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
     }
-    tt_process_attach_all();
+    tt_process_attach_module(ee);
     int (WINAPI *cor_exe_main)(void) = (int (WINAPI *)(void))tt_get_proc_address(ee, "_CorExeMain", 0);
     if (!cor_exe_main) {
         tt_log("%s: mscoree.dll has no _CorExeMain\n", exe_path);

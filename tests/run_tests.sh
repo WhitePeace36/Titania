@@ -488,6 +488,8 @@ else skip "mfplat source reader" "no ffmpeg(1), or no FFmpeg for this runtime (t
 #@ mfmedia
 run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe
 run "unload (FreeLibrary: DLL_PROCESS_DETACH, atexit, TLS callbacks, dependencies, unmapping, PIN, LdrUnloadDll, lookups racing FreeLibrary)" "UNLOAD OK" env TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania unload.exe
+run "loader_reentrant (re-entrant LoadLibraryExW inside DllMain does not prematurely attach pending static imports)" "LOADER_REENTRANT OK" env TITANIA_STRICT=1 ../titania loader_reentrant.exe
+run "wldap32 (ordinals, BER round-trip, UTF-8/DN/filter helpers, controls, options, TCP LDAPv3 wire bind/search/unbind)" "WLDAP32 OK" env TITANIA_STRICT=1 ../titania wldap32.exe
 run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combobox.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 # bug: every process read the CPU topology's cores, caches, packages and nodes from sysfs (~3000 system calls) in main();

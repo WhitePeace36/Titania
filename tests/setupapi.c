@@ -2326,6 +2326,56 @@ static void test_wow64(void)
     CHECK(!exists("C:\\windows\\SysWOW64\\tt_wow.txt"));
 }
 
+static void test_driver_store_location(void)
+{
+    typedef BOOL (WINAPI *loc_w_t)(PCWSTR, const void *, PCWSTR, PWSTR, DWORD, PDWORD);
+    typedef BOOL (WINAPI *loc_a_t)(PCSTR, const void *, PCSTR, PSTR, DWORD, PDWORD);
+    HMODULE sa = GetModuleHandleA("setupapi.dll");
+    loc_w_t locW = (loc_w_t)(void *)GetProcAddress(sa, "SetupGetInfDriverStoreLocationW");
+    loc_a_t locA = (loc_a_t)(void *)GetProcAddress(sa, "SetupGetInfDriverStoreLocationA");
+    CHECK(locW != NULL && locA != NULL);
+    if (!locW || !locA) return;
+
+    write_text(T "\\ds_test.inf", "[Version]\r\nSignature=\"$Windows NT$\"\r\n");
+
+    DWORD req = 0;
+    /* Invalid args */
+    SetLastError(0);
+    CHECK(!locW(NULL, NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!locA("", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, NULL, 10, &req) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* Nonexistent INF */
+    SetLastError(0);
+    CHECK(!locA("C:\\setupapi_test\\no_such_ds.inf", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* Existing INF (wide): sizing query, insufficient buffer, success */
+    req = 0;
+    CHECK(locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, NULL, 0, &req) && req > 10);
+    WCHAR wbuf[MAX_PATH] = { 0 };
+    SetLastError(0);
+    CHECK(!locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, wbuf, 4, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(locW(L"C:\\setupapi_test\\ds_test.inf", NULL, NULL, wbuf, MAX_PATH, &req));
+    CHECK(wcsstr(wbuf, L"ds_test.inf") != NULL);
+
+    /* Existing INF (ANSI) */
+    char abuf[MAX_PATH] = { 0 };
+    req = 0;
+    CHECK(locA("C:\\setupapi_test\\ds_test.inf", NULL, NULL, abuf, MAX_PATH, &req));
+    CHECK(strstr(abuf, "ds_test.inf") != NULL);
+
+    /* Bare name lookup in %windir%\inf */
+    char infdir[MAX_PATH], bare_path[MAX_PATH];
+    GetWindowsDirectoryA(infdir, MAX_PATH);
+    snprintf(bare_path, sizeof bare_path, "%s\\inf\\tt_ds_bare.inf", infdir);
+    write_text(bare_path, "[Version]\r\nSignature=\"$Windows NT$\"\r\n");
+    abuf[0] = 0;
+    CHECK(locA("tt_ds_bare.inf", NULL, NULL, abuf, MAX_PATH, &req) && strstr(abuf, "tt_ds_bare.inf") != NULL);
+    DeleteFileA(bare_path);
+}
+
 int main(void)
 {
     char dir[MAX_PATH], *s;
@@ -2348,6 +2398,7 @@ int main(void)
     test_delreg_root();
     test_hostile();
     test_wow64();
+    test_driver_store_location();
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest");
     if (!fails) printf("SETUPAPI OK\n");
     return fails != 0;

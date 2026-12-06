@@ -2674,7 +2674,24 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
  * (one reference) the first time one of m's forwarders names it, released when m unloads. */
-unsigned tt_loader::fwd_loads;   /* targets added by lookups: GetProcAddress then initialises them */
+static bool init_module(tt_module *m);
+static __thread std::vector<tt_module *> *fwd_sink;   /* active GetProcAddress: targets newly loaded by forwarders */
+tt_loader::FwdAttachGuard::FwdAttachGuard() : prev(fwd_sink), active(true) { fwd_sink = &targets; }
+void tt_loader::FwdAttachGuard::attach()
+{
+    if (active) { fwd_sink = prev; active = false; }
+    if (targets.empty()) return;
+    std::vector<tt_module *> local;
+    local.swap(targets);
+    pthread_mutex_lock(&tt_loader_lock);
+    loader_mirror_enter();
+    for (tt_module *t : local) init_module(t);
+    loader_mirror_leave();
+    for (tt_module *t : local) release_module(t);
+    pthread_mutex_unlock(&tt_loader_lock);
+}
+tt_loader::FwdAttachGuard::~FwdAttachGuard() { attach(); }
+
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
     if (depth > 8) return NULL;
@@ -2686,8 +2703,13 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
         for (int i = 0; t && !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == t;
         if (!have && (t = tt_load_library(dll, NULL)) && t != m) {
             tt_module **n = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *n);
-            if (n) { m->fwd_deps = n; n[m->nfwd_deps++] = t; fwd_loads++; }
-            else tt_free_library((HMODULE)t->base);
+            if (n) {
+                m->fwd_deps = n; n[m->nfwd_deps++] = t;
+                if (fwd_sink) { t->refcount++; fwd_sink->push_back(t); }
+            } else tt_free_library((HMODULE)t->base);
+        } else if (t && t != m && fwd_sink && !t->initialized) {
+            t->refcount++;
+            fwd_sink->push_back(t);
         }
     }
     if (!t) return NULL;
@@ -3786,12 +3808,30 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
 }
 void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + (TT_64 ? 0x110 : 0x0A0) /* PEB.LoaderLock */) = &loader_lock_mirror; }
 
+void tt_process_attach_module(tt_module *m)
+{
+    if (!m) return;
+    pthread_mutex_lock(&tt_loader_lock);
+    loader_mirror_enter();
+    init_module(m);
+    loader_mirror_leave();
+    pthread_mutex_unlock(&tt_loader_lock);
+}
+
 void tt_process_attach_all(void)
 {
     pthread_mutex_lock(&tt_loader_lock);
+    /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
+     * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
+    std::vector<tt_module *> snap;
+    for (tt_module *m = tt_modules; m; m = m->next) {
+        m->refcount++;
+        snap.push_back(m);
+    }
     loader_mirror_enter();
-    for (tt_module *m = tt_modules; m; m = m->next) init_module(m);
+    for (tt_module *m : snap) init_module(m);
     loader_mirror_leave();
+    for (tt_module *m : snap) release_module(m);
     __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
 }

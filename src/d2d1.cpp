@@ -54,7 +54,7 @@ static void *native_proc(const char *dll, const char *fn)
 {
     DWORD err;
     tt_module *m = tt_load_library(dll, &err);
-    if (m) ::tt_process_attach_all();
+    if (m) ::tt_process_attach_module(m);
     void *p = m ? tt_get_proc_address(m, fn, 0) : nullptr;
     if (!p) TT_FIXME("d2d1: %s!%s not available: put DXVK's %s next to the program or in TITANIA_DLL_PATH\n", dll, fn, dll);
     return p;

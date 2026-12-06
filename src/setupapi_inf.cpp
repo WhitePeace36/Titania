@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "msi.h"
 #include "cab.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
@@ -1047,6 +1048,67 @@ BOOL get_inf_information(const void *spec, DWORD search, bool wide, SP_INF_INFOR
 }
 WINAPI BOOL tt_SetupGetInfInformationW(const void *spec, DWORD search, SP_INF_INFORMATION *buf, DWORD size, DWORD *req) { return get_inf_information(spec, search, true, buf, size, req); }
 WINAPI BOOL tt_SetupGetInfInformationA(const void *spec, DWORD search, SP_INF_INFORMATION *buf, DWORD size, DWORD *req) { return get_inf_information(spec, search, false, buf, size, req); }
+
+bool inf_file_exists(const ustr &p)
+{
+    DWORD a = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(wc(p));
+    return a != 0xFFFFFFFFu && !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
+}
+
+bool resolve_driver_store_inf(const ustr &name, ustr &resolved)
+{
+    if (name.find_first_of(u"\\/") != ustr::npos) {
+        ustr fp = full_path(name);
+        if (inf_file_exists(fp)) { resolved = fp; return true; }
+        return false;
+    }
+    /* Check DriverStore\FileRepository subdirectories first, then %windir%\inf and %windir%\System32 */
+    ustr repo = system_dir() + u"\\DriverStore\\FileRepository";
+    if (char *urepo = tt_win_to_unix(u8(repo).c_str())) {
+        if (DIR *d = opendir(urepo)) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+                WCHAR *wsub = tt_u2w(de->d_name, -1);
+                if (!wsub) continue;
+                ustr cand = repo + u"\\" + wz(wsub) + u"\\" + name;
+                free(wsub);
+                if (inf_file_exists(cand)) { resolved = cand; closedir(d); free(urepo); return true; }
+            }
+            closedir(d);
+        }
+        free(urepo);
+    }
+    ustr infp = windows_dir() + u"\\inf\\" + name;
+    if (inf_file_exists(infp)) { resolved = infp; return true; }
+    ustr sysp = system_dir() + u"\\" + name;
+    if (inf_file_exists(sysp)) { resolved = sysp; return true; }
+    return false;
+}
+
+WINAPI BOOL tt_SetupGetInfDriverStoreLocationW(const WCHAR *file, const void *alt_platform, const WCHAR *locale, WCHAR *buf, DWORD size, DWORD *req)
+{
+    (void)locale;
+    if (!file || !file[0] || (!buf && size > 0)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (alt_platform && *(const DWORD *)alt_platform < 20) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr resolved;
+    if (!resolve_driver_store_inf(wz(file), resolved)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    if (!out_w(resolved, buf, size, req)) return FALSE;
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI BOOL tt_SetupGetInfDriverStoreLocationA(const char *file, const void *alt_platform, const char *locale, char *buf, DWORD size, DWORD *req)
+{
+    (void)locale;
+    if (!file || !file[0] || (!buf && size > 0)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (alt_platform && *(const DWORD *)alt_platform < 20) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr resolved;
+    if (!resolve_driver_store_inf(from_a(file), resolved)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    if (!out_a(resolved, buf, size, req)) return FALSE;
+    set_error(0);
+    return TRUE;
+}
 bool info_rec(const SP_INF_INFORMATION *info, UINT index, const char16_t **path, const char16_t **ver)
 {
     if (!info || index >= info->InfCount) return false;
@@ -2427,6 +2489,7 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(SetupGetLineCountW), TT_X(SetupGetLineCountA), TT_X(SetupGetLineByIndexW), TT_X(SetupGetLineByIndexA),
     TT_X(SetupEnumInfSectionsW), TT_X(SetupEnumInfSectionsA), TT_X(SetupSetDirectoryIdW), TT_X(SetupSetDirectoryIdA),
     TT_X(SetupGetInfInformationW), TT_X(SetupGetInfInformationA), TT_X(SetupQueryInfFileInformationW), TT_X(SetupQueryInfFileInformationA),
+    TT_X(SetupGetInfDriverStoreLocationW), TT_X(SetupGetInfDriverStoreLocationA),
     TT_X(SetupQueryInfVersionInformationW), TT_X(SetupQueryInfVersionInformationA),
     TT_X(SetupOpenFileQueue), TT_X(SetupCloseFileQueue), TT_X(SetupQueueCopyW), TT_X(SetupQueueCopyA), TT_X(SetupQueueDefaultCopyW),
     TT_X(SetupQueueDefaultCopyA), TT_X(SetupQueueDeleteW), TT_X(SetupQueueDeleteA), TT_X(SetupQueueRenameW), TT_X(SetupQueueRenameA),

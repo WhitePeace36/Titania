@@ -17,7 +17,7 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     free(dir);
     if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
     pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
-    tt_process_attach_all();
+    tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE: unloaded again */
         tt_free_library((HMODULE)m->base);
         pthread_mutex_unlock(&tt_loader_lock);
@@ -310,7 +310,7 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     if (!h) {
         /* pure builtin DLLs and API sets count as always present (like Windows' known DLLs);
          * never auto-load fallback builtins (e.g. ucrtbase.dll) from disk inside GetModuleHandle,
-         * which would map a native DLL without running tt_process_attach_all(). */
+         * which would map a native DLL without running tt_process_attach_module(). */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
         const char *g = builtin_group(lname);
         bool apiset = !strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11);
@@ -426,9 +426,9 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     char mod_name[64] = "";
     if (perm) {
         memcpy(mod_name, perm->name, sizeof mod_name);
-        unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
+        FwdAttachGuard fwd_guard;
         p = by_name ? tt_get_proc_address(perm, name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
-        if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
+        fwd_guard.attach();   /* a forwarder loaded its target: DllMain */
         if (perm->builtin && (HMODULE)perm->base == h) {
             gpa_last = perm;
             pthread_mutex_lock(&gpa_lock);
@@ -454,9 +454,9 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         memcpy(mod_name, m->name, sizeof mod_name);
-        unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
+        FwdAttachGuard fwd_guard;
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
-        if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
+        fwd_guard.attach();   /* a forwarder loaded its target: DllMain */
     }
     if (!p) {
         if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", mod_name, name);

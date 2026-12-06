@@ -802,6 +802,7 @@ void tt_global_free(void *h);
 bool tt_global_size(void *h, size_t *n);              /* false: not a (live) handle */
 void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed with LocalFree) */
 void tt_process_attach_all(void);
+void tt_process_attach_module(tt_module *m);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
 void tt_tls_alloc_for_thread(tt_thread *t);
 void *tt_builtin_lookup(const char *dll, const char *func);

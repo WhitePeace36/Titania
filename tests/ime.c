@@ -284,6 +284,16 @@ int main(void)
         CHECK(count(WM_IME_CHAR) == 2 && count(WM_CHAR) == 2 && notes[find(WM_CHAR, 0)].wp == 'h');
         DestroyWindow(aw);
     } else printf("ime: no test hook (TITANIA_TEST_HOOKS=1)\n");
+    /* ImmGetCandidateListCountA/W: 0 candidate lists on Wayland text-input-v3 */
+    {
+        DWORD cnt = 99;
+        CHECK(ImmGetCandidateListCountW(def, &cnt) == 0 && cnt == 0);
+        cnt = 99;
+        CHECK(ImmGetCandidateListCountA(def, &cnt) == 0 && cnt == 0);
+        cnt = 99;
+        CHECK(ImmGetCandidateListCountW(NULL, &cnt) == 0 && cnt == 0);
+        CHECK(ImmGetCandidateListCountW(def, NULL) == 0);
+    }
     /* ImmDisableIME: no contexts for this thread any more */
     CHECK(ImmDisableIME(0) && ImmGetContext(w) == NULL);
     DestroyWindow(w);
