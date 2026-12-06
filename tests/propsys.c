@@ -1793,8 +1793,16 @@ static void test_ninput(void)
           INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING |
           INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA }
     };
+    CHECK(pSetCfg(ctx, 0, NULL) == E_INVALIDARG);
     CHECK(pSetCfg(ctx, 0, cfgs) == E_INVALIDARG);
     CHECK(pSetCfg(ctx, 2, NULL) == E_POINTER);
+    /* INTERACTION_CONFIGURATION_FLAG_MAX (0xFFFFFFFF) accepted and round-trips (M2) */
+    INTERACTION_CONTEXT_CONFIGURATION max_cfg = { INTERACTION_ID_HOLD, INTERACTION_CONFIGURATION_FLAG_MAX };
+    CHECK(pSetCfg(ctx, 1, &max_cfg) == S_OK);
+    INTERACTION_CONTEXT_CONFIGURATION max_got = { INTERACTION_ID_HOLD, 0 };
+    CHECK(pGetCfg(ctx, 1, &max_got) == S_OK && max_got.enable == INTERACTION_CONFIGURATION_FLAG_MAX);
+    max_cfg.enable = INTERACTION_CONFIGURATION_FLAG_NONE;
+    CHECK(pSetCfg(ctx, 1, &max_cfg) == S_OK);
     CHECK(pSetCfg(ctx, 2, cfgs) == S_OK);
     INTERACTION_CONTEXT_CONFIGURATION bad_cfgs[2] = {
         { INTERACTION_ID_TAP, INTERACTION_CONFIGURATION_FLAG_NONE },
@@ -1906,11 +1914,34 @@ static void test_ninput(void)
     CHECK(pProcFrm(ctx, 2, 2, pinch) == S_OK);
     CHECK(st.last_scale > 1.9f && st.last_expansion > 90.0f);
 
+    /* Overflow check in ProcessPointerFramesInteractionContext returns E_INVALIDARG (L2) */
+    CHECK(pProcFrm(ctx, 0x10000u, 0x10000u, pinch) == E_INVALIDARG);
+
     /* Stop cancels in-progress manipulation */
     CHECK(pStop(ctx) == S_OK);
     CHECK(st.cancel_events >= 1);
     CHECK(pGetState(ctx, NULL, &ist) == S_OK && ist == INTERACTION_STATE_IDLE);
+
+    /* Start another manipulation, then call ResetInteractionContext (M1):
+       must NOT emit cancel callback, must reset state + config + properties + parameters */
+    CHECK(pProcFrm(ctx, 2, 2, pinch) == S_OK);
+    CHECK(pGetState(ctx, NULL, &ist) == S_OK && ist == INTERACTION_STATE_IN_INTERACTION);
+    int cancel_before_reset = st.cancel_events;
+    int manip_before_reset = st.manip_events;
     CHECK(pReset(ctx) == S_OK);
+    CHECK(st.cancel_events == cancel_before_reset && st.manip_events == manip_before_reset);
+    CHECK(pGetState(ctx, NULL, &ist) == S_OK && ist == INTERACTION_STATE_IDLE);
+    got_cfgs[0].enable = 0x1234; got_cfgs[1].enable = 0x5678;
+    CHECK(pGetCfg(ctx, 2, got_cfgs) == S_OK &&
+          got_cfgs[0].enable == INTERACTION_CONFIGURATION_FLAG_NONE &&
+          got_cfgs[1].enable == INTERACTION_CONFIGURATION_FLAG_NONE);
+    pv = 99;
+    CHECK(pGetProp(ctx, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS, &pv) == S_OK && pv == 0);
+    CHECK(pGetProp(ctx, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, &pv) == S_OK && pv == 1);
+    fv = 99.0f;
+    CHECK(pGetInert(ctx, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &fv) == S_OK && fv > 0.0009f && fv < 0.0011f);
+    CHECK(pGetCS(ctx, CROSS_SLIDE_THRESHOLD_SELECT_START, &fv) == S_OK && fv > 199.5f && fv < 200.5f);
+    CHECK(pGetWheel(ctx, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y, &fv) == S_OK && fv > 0.99f && fv < 1.01f);
 
     CHECK(pDestroy(ctx) == S_OK);
     CHECK(pDestroy(ctx) == E_HANDLE); /* double destroy rejected */
@@ -2125,12 +2156,26 @@ static void test_uiautomation(void)
     /* Initially no clients listening (Chromium/WebView2 fast-path) */
     CHECK(pListening() == FALSE);
 
-    /* UiaLookupId across all 5 categories including extra GUIDs */
+    /* UiaLookupId across all 5 categories including official SDK TextAttribute GUIDs (H1) */
     CHECK(pLookup(AutomationIdentifierType_Property, &Name_Property_GUID) == UIA_NamePropertyId);
     CHECK(pLookup(AutomationIdentifierType_Property, &NewNativeWindowHandle_Property_GUID) == UIA_NativeWindowHandlePropertyId);
     CHECK(pLookup(AutomationIdentifierType_Pattern, &Text_Pattern2_GUID) == UIA_TextPattern2Id);
     CHECK(pLookup(AutomationIdentifierType_Event, &Invoke_Invoked_Event_GUID) == UIA_Invoke_InvokedEventId);
     CHECK(pLookup(AutomationIdentifierType_ControlType, &Window_Control_GUID) == UIA_WindowControlTypeId);
+    static const GUID k_ta_anim  = { 0x628209f0, 0x7c9a, 0x4d57, { 0xbe,0x64,0x1f,0x18,0x36,0x57,0x1f,0xf5 } };
+    static const GUID k_ta_bg    = { 0xfdc49a07, 0x583d, 0x4f17, { 0xad,0x27,0x77,0xfc,0x83,0x2a,0x3c,0x0b } };
+    static const GUID k_ta_fname = { 0x64e63ba8, 0xf2e5, 0x476e, { 0xa4,0x77,0x17,0x34,0xfe,0xaa,0xf7,0x26 } };
+    static const GUID k_ta_fsize = { 0xdc5eeeff, 0x0506, 0x4673, { 0x93,0xf2,0x37,0x7e,0x4a,0x8e,0x01,0xf1 } };
+    static const GUID k_ta_fwt   = { 0x6fc02359, 0xb316, 0x4f5f, { 0xb4,0x01,0xf1,0xce,0x55,0x74,0x18,0x53 } };
+    static const GUID k_ta_fg    = { 0x72d1c95d, 0x5e60, 0x471a, { 0x96,0xb1,0x6c,0x1b,0x3b,0x77,0xa4,0x36 } };
+    static const GUID k_ta_ital  = { 0xfce12a56, 0x1336, 0x4a34, { 0x96,0x63,0x1b,0xab,0x47,0x23,0x93,0x20 } };
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_anim)  == 40000);
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_bg)    == 40001);
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_fname) == 40005);
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_fsize) == 40006);
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_fwt)   == 40007);
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_fg)    == 40008);
+    CHECK(pLookup(AutomationIdentifierType_TextAttribute, &k_ta_ital)  == 40014);
     CHECK(pLookup(AutomationIdentifierType_Property, NULL) == 0);
 
     /* Sentinels */
@@ -2316,6 +2361,18 @@ static void test_uiautomation(void)
     CHECK(pAddEv(nparent, UIA_ChangesEventId, test_uia_ev_cb, TreeScope_Element, NULL, 0, &creq, &hev7) == S_OK && hev7);
 
     CHECK(pRaiseEv(&g_test_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
+    /* Windowless provider must NOT bypass active UiaEventAddWindow filter (M3) */
+    TestUiaProv winless_prov = { { &k_tup_vtbl }, 1, NULL, L"Windowless", UIA_CustomControlTypeId };
+    int simple_before_winless = g_uia_ev_simple;
+    CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
+    CHECK(g_uia_ev_simple == simple_before_winless);
+    /* Also verify UiaAddEvent(NULL) + UiaEventAddWindow rejects windowless providers */
+    HUIAEVENT hev_winonly = NULL;
+    CHECK(pAddEv(NULL, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == S_OK && hev_winonly);
+    CHECK(pEvAddWin(hev_winonly, hparent) == S_OK);
+    CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
+    CHECK(g_uia_ev_simple == simple_before_winless);
+    CHECK(pRemEv(hev_winonly) == S_OK);
     VARIANT vo, vn; VariantInit(&vo); VariantInit(&vn);
     vo.vt = VT_I4; vo.lVal = 1; vn.vt = VT_I4; vn.lVal = 2;
     /* Filtered-out property does NOT fire hev2 */
@@ -2383,6 +2440,18 @@ static void test_uiautomation(void)
             CHECK(uia->lpVtbl->AddAutomationEventHandler(uia, UIA_Invoke_InvokedEventId, el_p, TreeScope_Element, NULL, &com_h.iface) == S_OK);
             CHECK(pListening() == TRUE);
             CHECK(pRaiseEv(&g_test_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
+    /* Windowless provider must NOT bypass active UiaEventAddWindow filter (M3) */
+    TestUiaProv winless_prov = { { &k_tup_vtbl }, 1, NULL, L"Windowless", UIA_CustomControlTypeId };
+    int simple_before_winless = g_uia_ev_simple;
+    CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
+    CHECK(g_uia_ev_simple == simple_before_winless);
+    /* Also verify UiaAddEvent(NULL) + UiaEventAddWindow rejects windowless providers */
+    HUIAEVENT hev_winonly = NULL;
+    CHECK(pAddEv(NULL, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == S_OK && hev_winonly);
+    CHECK(pEvAddWin(hev_winonly, hparent) == S_OK);
+    CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
+    CHECK(g_uia_ev_simple == simple_before_winless);
+    CHECK(pRemEv(hev_winonly) == S_OK);
             CHECK(com_h.fired == 1);
             CHECK(uia->lpVtbl->RemoveAllEventHandlers(uia) == S_OK);
             CHECK(pListening() == FALSE);
@@ -2405,19 +2474,77 @@ static void test_uiautomation(void)
                   r_out.left == 10 && r_out.top == 20 && r_out.right == 110 && r_out.bottom == 80);
             VariantClear(&rv);
 
+            /* Malformed SAFEARRAY rejection (H2) */
+            SAFEARRAY *bad_i4 = SafeArrayCreateVector(VT_I4, 0, 2);
+            SAFEARRAY *bad_u1 = SafeArrayCreateVector(VT_UI1, 0, 8);
+            SAFEARRAY *bad_r8_2 = SafeArrayCreateVector(VT_R8, 0, 2);
+            SAFEARRAY *bad_r8_3 = SafeArrayCreateVector(VT_R8, 0, 3);
+            if (bad_i4 && bad_u1 && bad_r8_2 && bad_r8_3) {
+                IUIAutomationCondition *bad_cond = NULL;
+                CHECK(uia->lpVtbl->CreateAndConditionFromArray(uia, bad_i4, &bad_cond) == E_INVALIDARG && bad_cond == NULL);
+                CHECK(uia->lpVtbl->CreateOrConditionFromArray(uia, bad_i4, &bad_cond) == E_INVALIDARG && bad_cond == NULL);
+
+                int *bad_ints = NULL, bad_icnt = 0;
+                CHECK(uia->lpVtbl->IntSafeArrayToNativeArray(uia, bad_u1, &bad_ints, &bad_icnt) == E_INVALIDARG);
+
+                VARIANT bad_rv; VariantInit(&bad_rv);
+                bad_rv.vt = VT_ARRAY | VT_R8; bad_rv.parray = bad_r8_2;
+                RECT bad_rc = { 0 };
+                CHECK(uia->lpVtbl->VariantToRect(uia, bad_rv, &bad_rc) == E_INVALIDARG);
+
+                RECT *bad_rcs = NULL; int bad_rcnt = 0;
+                CHECK(uia->lpVtbl->SafeArrayToRectNativeArray(uia, bad_u1, &bad_rcs, &bad_rcnt) == E_INVALIDARG);
+                CHECK(uia->lpVtbl->SafeArrayToRectNativeArray(uia, bad_r8_3, &bad_rcs, &bad_rcnt) == E_INVALIDARG);
+            }
+            if (bad_i4) SafeArrayDestroy(bad_i4);
+            if (bad_u1) SafeArrayDestroy(bad_u1);
+            if (bad_r8_2) SafeArrayDestroy(bad_r8_2);
+            if (bad_r8_3) SafeArrayDestroy(bad_r8_3);
+
+            /* Null out-pointer checks return E_POINTER (L3) */
+            CHECK(el_p->lpVtbl->GetCachedParent(el_p, NULL) == E_POINTER);
+            CHECK(el_p->lpVtbl->GetCachedChildren(el_p, NULL) == E_POINTER);
+            CHECK(el_p->lpVtbl->get_CurrentLabeledBy(el_p, NULL) == E_POINTER);
+            CHECK(el_p->lpVtbl->get_CurrentControllerFor(el_p, NULL) == E_POINTER);
+            CHECK(el_p->lpVtbl->get_CurrentDescribedBy(el_p, NULL) == E_POINTER);
+            CHECK(el_p->lpVtbl->get_CurrentFlowsTo(el_p, NULL) == E_POINTER);
+
             IUnknown *rns = NULL;
             CHECK(uia->lpVtbl->get_ReservedNotSupportedValue(uia, &rns) == S_OK && rns == ns);
             VARIANT nsv; VariantInit(&nsv); nsv.vt = VT_UNKNOWN; nsv.punkVal = rns;
             BOOL is_ns = FALSE;
             CHECK(uia->lpVtbl->CheckNotSupported(uia, nsv, &is_ns) == S_OK && is_ns == TRUE);
         }
+        /* CLSID_CUIAutomation (v1) must NOT expose IID_IUIAutomation2 (H3) */
+        IUIAutomation2 *no_v2 = NULL;
+        CHECK(uia->lpVtbl->QueryInterface(uia, &IID_IUIAutomation2, (void **)&no_v2) == E_NOINTERFACE && no_v2 == NULL);
         if (el_p) el_p->lpVtbl->Release(el_p);
         if (el_c) el_c->lpVtbl->Release(el_c);
         uia->lpVtbl->Release(uia);
     }
-    IUIAutomation *uia8 = NULL;
-    CHECK(CoCreateInstance(&CLSID_CUIAutomation8, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&uia8) == S_OK && uia8 != NULL);
-    if (uia8) uia8->lpVtbl->Release(uia8);
+    /* CLSID_CUIAutomation8 exposes IID_IUIAutomation2 + AutoSetFocus/ConnectionTimeout/TransactionTimeout (H3) */
+    IUIAutomation2 *uia2 = NULL;
+    CHECK(CoCreateInstance(&CLSID_CUIAutomation8, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation2, (void **)&uia2) == S_OK && uia2 != NULL);
+    if (uia2) {
+        BOOL asf = FALSE;
+        DWORD ct = 0, tt = 0;
+        CHECK(uia2->lpVtbl->get_AutoSetFocus(uia2, NULL) == E_POINTER);
+        CHECK(uia2->lpVtbl->get_ConnectionTimeout(uia2, NULL) == E_POINTER);
+        CHECK(uia2->lpVtbl->get_TransactionTimeout(uia2, NULL) == E_POINTER);
+        CHECK(uia2->lpVtbl->get_AutoSetFocus(uia2, &asf) == S_OK && asf == TRUE);
+        CHECK(uia2->lpVtbl->put_AutoSetFocus(uia2, FALSE) == S_OK);
+        CHECK(uia2->lpVtbl->get_AutoSetFocus(uia2, &asf) == S_OK && asf == FALSE);
+        CHECK(uia2->lpVtbl->get_ConnectionTimeout(uia2, &ct) == S_OK && ct == 2000);
+        CHECK(uia2->lpVtbl->put_ConnectionTimeout(uia2, 4500) == S_OK);
+        CHECK(uia2->lpVtbl->get_ConnectionTimeout(uia2, &ct) == S_OK && ct == 4500);
+        CHECK(uia2->lpVtbl->get_TransactionTimeout(uia2, &tt) == S_OK && tt == 20000);
+        CHECK(uia2->lpVtbl->put_TransactionTimeout(uia2, 12345) == S_OK);
+        CHECK(uia2->lpVtbl->get_TransactionTimeout(uia2, &tt) == S_OK && tt == 12345);
+        IUIAutomation *uia8_base = NULL;
+        CHECK(uia2->lpVtbl->QueryInterface(uia2, &IID_IUIAutomation, (void **)&uia8_base) == S_OK && uia8_base != NULL);
+        if (uia8_base) uia8_base->lpVtbl->Release(uia8_base);
+        uia2->lpVtbl->Release(uia2);
+    }
     CoUninitialize();
 
     /* UiaDisconnectProvider releases tracked references cleanly & invalidates nodes */

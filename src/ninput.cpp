@@ -328,19 +328,6 @@ InteractionContext *acquire_ctx(HANDLE h)
     return ctx;
 }
 
-bool valid_config_flags(UINT32 id, UINT32 flags)
-{
-    switch (id) {
-    case INTERACTION_ID_MANIPULATION_:  return (flags & ~CFG_MANIPULATION_ALL_) == 0;
-    case INTERACTION_ID_TAP_:           return (flags & ~CFG_TAP_ALL_) == 0;
-    case INTERACTION_ID_SECONDARY_TAP_: return (flags & ~CFG_SECONDARY_TAP_) == 0;
-    case INTERACTION_ID_HOLD_:          return (flags & ~CFG_HOLD_ALL_) == 0;
-    case INTERACTION_ID_DRAG_:          return (flags & ~CFG_DRAG_) == 0;
-    case INTERACTION_ID_CROSS_SLIDE_:   return (flags & ~CFG_CROSS_SLIDE_ALL_) == 0;
-    default: return false;
-    }
-}
-
 void extract_xy(const InteractionContext *ctx, const POINTER_INFO_ &pi, float *out_x, float *out_y)
 {
     if (ctx->measurement_units == 0 && (pi.ptHimetricLocation.x != 0 || pi.ptHimetricLocation.y != 0)) {
@@ -381,6 +368,35 @@ void reset_active_state_locked(InteractionContext *ctx)
     ctx->has_prev_tap = false;
     ctx->pointers.clear();
     ctx->buffered.clear();
+}
+
+void reset_defaults_locked(InteractionContext *ctx)
+{
+    reset_active_state_locked(ctx);
+    ctx->measurement_units = 0;
+    ctx->ui_feedback = 1;
+    ctx->filter_pointers = 1;
+    memset(ctx->config_flags, 0, sizeof ctx->config_flags);
+    ctx->inertia_params[0] = 0.001f;
+    ctx->inertia_params[1] = INVALID_PARAM_FLOAT;
+    ctx->inertia_params[2] = 0.0001f;
+    ctx->inertia_params[3] = INVALID_PARAM_FLOAT;
+    ctx->inertia_params[4] = 0.001f;
+    ctx->inertia_params[5] = INVALID_PARAM_FLOAT;
+    ctx->cross_slide_dist[0] = 200.0f;
+    ctx->cross_slide_dist[1] = 500.0f;
+    ctx->cross_slide_dist[2] = 1000.0f;
+    ctx->cross_slide_dist[3] = 1500.0f;
+    ctx->wheel_params[0] = 1.0f;
+    ctx->wheel_params[1] = 1.0f;
+    ctx->wheel_params[2] = 1.0f;
+    ctx->wheel_params[3] = 0.0f;
+    ctx->wheel_params[4] = 1.0f;
+    ctx->wheel_params[5] = 1.0f;
+    ctx->pivot_x = 0.0f;
+    ctx->pivot_y = 0.0f;
+    ctx->pivot_radius = 0.0f;
+    ctx->has_pivot = false;
 }
 
 void compute_centroid_span_angle(const InteractionContext *ctx, float *cx, float *cy, float *span, float *angle, size_t *down_n)
@@ -877,8 +893,8 @@ static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
     InteractionContext *ctx = acquire_ctx(interactionContext);
     if (!ctx) return E_HANDLE_;
 
-    if (!configuration) { ctx->release(); return E_POINTER_; }
     if (configurationCount == 0 || configurationCount > 64) { ctx->release(); return E_INVALIDARG_; }
+    if (!configuration) { ctx->release(); return E_POINTER_; }
 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)configurationCount, sizeof(INTERACTION_CONTEXT_CONFIGURATION_), &bytes) ||
@@ -892,8 +908,7 @@ static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
 
     for (UINT32 i = 0; i < configurationCount; ++i) {
         if (copy[i].interactionId == INTERACTION_ID_NONE_ ||
-            copy[i].interactionId > INTERACTION_ID_CROSS_SLIDE_ ||
-            !valid_config_flags(copy[i].interactionId, copy[i].enable)) {
+            copy[i].interactionId > INTERACTION_ID_CROSS_SLIDE_) {
             ctx->release();
             return E_INVALIDARG_;
         }
@@ -1331,10 +1346,13 @@ static WINAPI HRESULT tt_ProcessPointerFramesInteractionContext(
     size_t total = 0, bytes = 0;
     if (__builtin_mul_overflow((size_t)entriesCount, (size_t)pointerCount, &total) ||
         total > MAX_FRAME_ENTRIES ||
-        __builtin_mul_overflow(total, sizeof(POINTER_INFO_), &bytes) ||
-        !tt_mem_readable(pointerInfo, bytes)) {
+        __builtin_mul_overflow(total, sizeof(POINTER_INFO_), &bytes)) {
         ctx->release();
-        return total > MAX_FRAME_ENTRIES ? E_INVALIDARG_ : E_POINTER_;
+        return E_INVALIDARG_;
+    }
+    if (!tt_mem_readable(pointerInfo, bytes)) {
+        ctx->release();
+        return E_POINTER_;
     }
 
     std::vector<POINTER_INFO_> copy(total);
@@ -1480,18 +1498,12 @@ static WINAPI HRESULT tt_ResetInteractionContext(HANDLE interactionContext)
     InteractionContext *ctx = acquire_ctx(interactionContext);
     if (!ctx) return E_HANDLE_;
 
-    std::vector<INTERACTION_CONTEXT_OUTPUT_> outputs;
-    INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb = nullptr;
-    void *client_data = nullptr;
-
+    /* MSDN: ResetInteractionContext resets state, configuration, and parameters to defaults
+     * without emitting output callbacks (unlike StopInteractionContext). */
     pthread_mutex_lock(&ctx->lock);
-    emit_cancel_locked(ctx, outputs);
-    reset_active_state_locked(ctx);
-    cb = ctx->callback;
-    client_data = ctx->client_data;
+    reset_defaults_locked(ctx);
     pthread_mutex_unlock(&ctx->lock);
 
-    dispatch_outputs(cb, client_data, outputs);
     ctx->release();
     return S_OK_;
 }
