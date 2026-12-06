@@ -37,6 +37,12 @@ recurring across new code:
        tables outside explicitly allowlisted tombstones, and verifies
        `src/loader_builtin.cpp` retains `Zw*` alias synthesis and duplicate
        export checks.
+  9. no-win-linux-sched:
+       Flags Linux scheduling/priority mutations (`setpriority`,
+       `sched_setscheduler`, `SYS_ioprio_set`, `MakeThreadRealtime*`,
+       `MakeThreadHighPriority*`) in Windows priority/MMCSS API files
+       (`src/process_thread.cpp`, `src/avrt.cpp`, `src/ntdll.cpp`,
+       `src/kernel32.cpp`) so Windows apps never fight host Linux schedulers.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -203,6 +209,34 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "pending: unused rtl_sync api() template calls uncached SysV tt_builtin_lookup",
     ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "K32:tt_cached_builtin"):
         "pending: rtl_sync K32() macro uses tt_cached_builtin",
+
+    # Check 9: Pending Topic 365 removal of Linux thread scheduling mutations from Windows priority/MMCSS APIs
+    ("no-win-linux-sched", "src/process_thread.cpp", "apply_thread:setpriority"):
+        "Topic 365 pending: Windows priority APIs must not alter Linux nice",
+    ("no-win-linux-sched", "src/process_thread.cpp", "apply_thread:SYS_ioprio_set"):
+        "Topic 365 pending: Windows priority APIs must not alter Linux ioprio",
+    ("no-win-linux-sched", "src/process_thread.cpp", "tt_SetPriorityClass:setpriority"):
+        "Topic 365 pending: Windows priority APIs must not alter Linux nice",
+    ("no-win-linux-sched", "src/avrt.cpp", "set_sched:sched_setscheduler"):
+        "Topic 365 pending: MMCSS must not alter Linux scheduling policy",
+    ("no-win-linux-sched", "src/avrt.cpp", "set_sched:setpriority"):
+        "Topic 365 pending: MMCSS must not alter Linux nice",
+    ("no-win-linux-sched", "src/avrt.cpp", "xcpu_handler:sched_setscheduler"):
+        "Topic 365 pending: MMCSS must not alter Linux scheduling policy",
+    ("no-win-linux-sched", "src/avrt.cpp", "xcpu_handler:setpriority"):
+        "Topic 365 pending: MMCSS must not alter Linux nice",
+    ("no-win-linux-sched", "src/avrt.cpp", "try_rt:sched_setscheduler"):
+        "Topic 365 pending: MMCSS must not alter Linux scheduling policy",
+    ("no-win-linux-sched", "src/avrt.cpp", "apply_nice:setpriority"):
+        "Topic 365 pending: MMCSS must not alter Linux nice",
+    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadRealtimeWithPID"):
+        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
+    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadHighPriorityWithPID"):
+        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
+    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadRealtime"):
+        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
+    ("no-win-linux-sched", "src/avrt.cpp", "broker_call:MakeThreadHighPriority"):
+        "Topic 365 pending: MMCSS must not invoke rtkit/Realtime portal",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)
@@ -1085,6 +1119,67 @@ def check_exports_and_loader(files: Sequence[Tuple[str, str]], cache: "CodeCache
 
 
 # ---------------------------------------------------------------------------
+# Check 9: No Linux scheduling/priority mutations in Windows priority/MMCSS APIs
+# ---------------------------------------------------------------------------
+
+WIN_SCHED_FILES = {
+    "src/process_thread.cpp",
+    "src/avrt.cpp",
+    "src/ntdll.cpp",
+    "src/kernel32.cpp",
+}
+_LINUX_SCHED_SYM_RE = re.compile(r"\b(setpriority|sched_setscheduler|SYS_ioprio_set)\b")
+_RTKIT_METHOD_RE = re.compile(r'"(MakeThreadRealtime(?:WithPID)?|MakeThreadHighPriority(?:WithPID)?)"')
+
+
+def check_no_win_linux_sched(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if rel not in WIN_SCHED_FILES:
+            continue
+        raw = cache.raw(rel)
+        if not (
+            "setpriority" in raw
+            or "sched_setscheduler" in raw
+            or "SYS_ioprio_set" in raw
+            or "MakeThreadRealtime" in raw
+            or "MakeThreadHighPriority" in raw
+        ):
+            continue
+        code = cache.stripped(rel)
+        nostr = cache.stripped_no_strings(rel)
+        for m in _LINUX_SCHED_SYM_RE.finditer(nostr):
+            sym = m.group(1)
+            line = _line_no(code, m.start())
+            enclosing, _ = find_enclosing_function(code, m.start())
+            findings.append(Finding(
+                check="no-win-linux-sched",
+                path=rel,
+                line=line,
+                key=f"{enclosing}:{sym}",
+                message=(
+                    f"in `{enclosing}`: `{sym}` alters Linux thread scheduling from a Windows priority/MMCSS API "
+                    "(record Windows state only; leave Linux nice/scheduling to host OS / ananicy-cpp / scx_elara)"
+                ),
+            ))
+        for m in _RTKIT_METHOD_RE.finditer(code):
+            method = m.group(1)
+            line = _line_no(code, m.start())
+            enclosing, _ = find_enclosing_function(code, m.start())
+            findings.append(Finding(
+                check="no-win-linux-sched",
+                path=rel,
+                line=line,
+                key=f"{enclosing}:{method}",
+                message=(
+                    f"in `{enclosing}`: rtkit/portal method `{method}` alters Linux thread scheduling from a Windows priority/MMCSS API "
+                    "(record Windows state only; leave Linux nice/scheduling to host OS / ananicy-cpp / scx_elara)"
+                ),
+            ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Baseline matching & runner
 # ---------------------------------------------------------------------------
 
@@ -1135,6 +1230,7 @@ def run_audit(
     all_findings.extend(check_sizeof_type_discrim(files, cache))
     all_findings.extend(check_hot_path_alloc_or_lookup(files, cache))
     all_findings.extend(check_exports_and_loader(files, cache))
+    all_findings.extend(check_no_win_linux_sched(files, cache))
 
     if apply_baseline:
         violations, baselined, stale = apply_source_baseline(all_findings)
@@ -1212,6 +1308,9 @@ def run_self_test() -> int:
                '}\n')
         _write(clean_root, "src/good_exports.cpp",
                'TT_EXPORTS("kernel32", good_tab, TT_X(Foo), { "Bar", (void *)tt_Bar })\n')
+        _write(clean_root, "src/process_thread.cpp",
+               '/* Do not call setpriority or sched_setscheduler here */\n'
+               'static void apply_thread(int prio) { (void)prio; }\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
@@ -1266,6 +1365,18 @@ def run_self_test() -> int:
                'TT_EXPORTS("kernel32", bad_tab, { "OopsNull", nullptr })\n')
         _write(bad_root, "src/bad_exports_zero.cpp",
                'TT_EXPORTS("kernel32", bad_tab2, { "OopsZero", (void *)0 })\n')
+        # Check 9 violations (Linux scheduling mutations in process_thread.cpp / avrt.cpp)
+        _write(bad_root, "src/process_thread.cpp",
+               'static void bad_prio(int tid) {\n'
+               '    setpriority(0, tid, 0);\n'
+               '    syscall(SYS_ioprio_set, 1, tid, 0);\n'
+               '}\n')
+        _write(bad_root, "src/avrt.cpp",
+               'static void bad_mmcss(int tid) {\n'
+               '    sched_setscheduler(tid, 0, nullptr);\n'
+               '    const char *m = "MakeThreadRealtime";\n'
+               '    (void)m;\n'
+               '}\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -1305,6 +1416,15 @@ def run_self_test() -> int:
             and any("OopsNull" in f.message for f in c8)
             and any("OopsZero" in f.message for f in c8),
             f"check 8 (M2) catches both nullptr and `(void *)0` in TT_EXPORTS (got {len(c8)})",
+        )
+        c9 = by_check.get("no-win-linux-sched", [])
+        expect(
+            len(c9) == 4
+            and any("setpriority" in f.message for f in c9)
+            and any("SYS_ioprio_set" in f.message for f in c9)
+            and any("sched_setscheduler" in f.message for f in c9)
+            and any("MakeThreadRealtime" in f.message for f in c9),
+            f"check 9 catches setpriority, SYS_ioprio_set, sched_setscheduler, and MakeThreadRealtime (got {len(c9)})",
         )
 
         # Unit check for L1 canonical symbol normalization & H2 nested __attribute__
