@@ -1070,9 +1070,39 @@ std::string resolve_cache_dir_win()
 
 bool is_inside_dir(const std::string &path, const std::string &dir)
 {
-    if (dir.empty() || path.size() <= dir.size()) return false;
-    if (path.compare(0, dir.size(), dir) != 0) return false;
-    return path[dir.size()] == '/';
+    if (dir.empty() || path.empty()) return false;
+    struct stat lst;
+    if (lstat(path.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
+    char *dir_real = realpath(dir.c_str(), nullptr);
+    char *path_real = realpath(path.c_str(), nullptr);
+    if (!dir_real || !path_real) {
+        free(dir_real);
+        free(path_real);
+        return false;
+    }
+    std::string dr = dir_real, pr = path_real;
+    free(dir_real);
+    free(path_real);
+    while (dr.size() > 1 && dr.back() == '/') dr.pop_back();
+    if (pr.size() <= dr.size()) return false;
+    if (pr.compare(0, dr.size(), dr) != 0) return false;
+    return pr[dr.size()] == '/';
+}
+
+void safe_unlink_cache_file(const std::string &path)
+{
+    if (!path.empty() && is_inside_dir(path, g_cache_dir_unix))
+        unlink(path.c_str());
+}
+
+bool same_unix_file(const std::string &a, const std::string &b)
+{
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    struct stat sa, sb;
+    if (stat(a.c_str(), &sa) == 0 && stat(b.c_str(), &sb) == 0)
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    return false;
 }
 
 uint64_t fnv1a_64(const std::string &s)
@@ -1124,22 +1154,10 @@ std::string extract_ext_from_path(const std::string &path)
     return sanitize_ext(base.substr(dot + 1));
 }
 
-bool write_all_fd(int fd, const void *buf, size_t n)
-{
-    const BYTE *p = (const BYTE *)buf;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w = write(fd, p + off, n - off);
-        if (w < 0) { if (errno == EINTR) continue; return false; }
-        off += (size_t)w;
-    }
-    return true;
-}
-
 bool read_all_fd(int fd, std::vector<BYTE> &out)
 {
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size > 64 * 1024 * 1024) return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 64 * 1024 * 1024) return false;
     out.resize((size_t)st.st_size);
     size_t off = 0;
     while (off < out.size()) {
@@ -1227,13 +1245,7 @@ void save_index_locked()
     }
 
     std::string idx = g_cache_dir_unix + "/index.dat";
-    char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.tmp-%d-%u", idx.c_str(), (int)getpid(), ++g_cache_file_seq);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    bool ok = write_all_fd(fd, buf.data(), buf.size());
-    if (close(fd) != 0) ok = false;
-    if (!ok || rename(tmp, idx.c_str()) != 0) unlink(tmp);
+    tt_write_file_atomic(idx.c_str(), buf.data(), buf.size(), 0644, true);
 }
 
 void ensure_cache_init_locked()
@@ -1256,7 +1268,7 @@ void ensure_cache_init_locked()
     if (g_cache_dir_unix.empty()) return;
 
     std::string idx = g_cache_dir_unix + "/index.dat";
-    int fd = open(idx.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     std::vector<BYTE> raw;
     bool ok = read_all_fd(fd, raw);
@@ -1290,14 +1302,15 @@ void ensure_cache_init_locked()
         e.expire_time = ex;
         e.last_access = la;
         e.last_sync = ls;
-        e.owned_file = (owned != 0);
+        e.owned_file = false;
         if (!e.local_file_win.empty()) {
             char *lu = tt_win_to_unix(e.local_file_win.c_str());
             if (lu) { e.local_file_unix = lu; free(lu); }
             struct stat st;
-            if (e.local_file_unix.empty() || stat(e.local_file_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+            if (e.local_file_unix.empty() || lstat(e.local_file_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
                 continue;
             e.file_size = (ULONGLONG)st.st_size;
+            e.owned_file = (owned != 0) && is_inside_dir(e.local_file_unix, g_cache_dir_unix);
         }
         if (!e.url.empty()) (*g_cache_entries)[e.url] = std::move(e);
     }
@@ -1411,7 +1424,7 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
     uint64_t h = fnv1a_64(url);
 
     /* Guarantee full Windows path fits within MAX_PATH (260 chars including NUL) */
-    size_t suffix_len = 1 + 8 + 1 + 8 + (safe_ext.empty() ? 0 : 1 + safe_ext.size());
+    size_t suffix_len = 1 + 8 + 1 + 4 + 1 + 8 + (safe_ext.empty() ? 0 : 1 + safe_ext.size());
     size_t avail = (content_win.size() + 1 + suffix_len + 1 < MAX_PATH)
                        ? (MAX_PATH - 1 - content_win.size() - 1 - suffix_len)
                        : 0;
@@ -1423,18 +1436,21 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
     if (stem.size() > avail) stem.resize(avail);
 
     std::string win_path;
+    std::string created_unix;
+    unsigned pid_mix = ((unsigned)getpid() ^ (unsigned)(tt_qpc_100ns() & 0xFFFFu)) & 0xFFFFu;
     int fd = -1;
     for (int tries = 0; tries < 64; tries++) {
         DWORD seq = ++g_cache_file_seq;
         char fname[128];
         if (!safe_ext.empty())
-            snprintf(fname, sizeof fname, "%s_%08x_%x.%s", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), seq, safe_ext.c_str());
+            snprintf(fname, sizeof fname, "%s_%08x_%04x_%x.%s", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), pid_mix, seq, safe_ext.c_str());
         else
-            snprintf(fname, sizeof fname, "%s_%08x_%x", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), seq);
+            snprintf(fname, sizeof fname, "%s_%08x_%04x_%x", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), pid_mix, seq);
         std::string u_path = content_unix + "/" + fname;
         fd = open(u_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (fd >= 0) {
             close(fd);
+            created_unix = std::move(u_path);
             win_path = content_win + "\\" + fname;
             break;
         }
@@ -1449,6 +1465,7 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
 
     std::vector<C> enc = encode_str<C>(win_path);
     if (enc.size() >= MAX_PATH) {
+        if (!created_unix.empty()) unlink(created_unix.c_str());
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -1488,10 +1505,17 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
         CacheEntry old = std::move(it->second);
         g_cache_entries->erase(it);
         if (old.lock_count > 0) {
-            if (old.local_file_unix == local_unix) old.owned_file = false;
+            if (same_unix_file(old.local_file_unix, local_unix)) old.owned_file = false;
             g_cache_retired->push_back(std::move(old));
-        } else if (old.owned_file && !old.local_file_unix.empty() && old.local_file_unix != local_unix) {
-            unlink(old.local_file_unix.c_str());
+        } else if (old.owned_file && !old.local_file_unix.empty() && !same_unix_file(old.local_file_unix, local_unix)) {
+            safe_unlink_cache_file(old.local_file_unix);
+        }
+    }
+    /* Ensure any retired locked entry referencing the same backing file will not unlink it on unlock */
+    if (!local_unix.empty()) {
+        for (auto &ret : *g_cache_retired) {
+            if (ret.owned_file && same_unix_file(ret.local_file_unix, local_unix))
+                ret.owned_file = false;
         }
     }
 
@@ -1582,6 +1606,14 @@ template <class C> BOOL cache_retrieve_file(const std::string &url, void *info, 
         return FALSE;
     }
     CacheEntry &e = it->second;
+    struct stat fst;
+    if (e.local_file_unix.empty() ||
+        (e.owned_file ? lstat(e.local_file_unix.c_str(), &fst) : stat(e.local_file_unix.c_str(), &fst)) != 0 ||
+        !S_ISREG(fst.st_mode)) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
     /* Check buffer size BEFORE mutating lock_count / hit_rate */
     std::vector<C> v_url, v_file, v_hdr, v_ext;
     size_t need = calc_entry_bytes<C>(e, v_url, v_file, v_hdr, v_ext);
@@ -1615,8 +1647,7 @@ BOOL cache_unlock_file(const std::string &url, DWORD reserved)
         if (rit->url == url && rit->lock_count > 0) {
             rit->lock_count--;
             if (rit->lock_count == 0) {
-                if (rit->owned_file && !rit->local_file_unix.empty())
-                    unlink(rit->local_file_unix.c_str());
+                if (rit->owned_file) safe_unlink_cache_file(rit->local_file_unix);
                 g_cache_retired->erase(rit);
             }
             pthread_mutex_unlock(&g_cache_mu);
@@ -1655,12 +1686,22 @@ template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *in
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return nullptr;
     }
-    int fd = open(e.local_file_unix.c_str(), O_RDONLY | O_CLOEXEC);
+    int open_flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (e.owned_file ? O_NOFOLLOW : 0);
+    int fd = open(e.local_file_unix.c_str(), open_flags);
     if (fd < 0) {
         pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return nullptr;
     }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     e.lock_count++;
     e.hit_rate++;
     e.last_access = tt_kuser_system_time();
@@ -1692,8 +1733,8 @@ BOOL cache_delete_entry(const std::string &url)
     if (e.lock_count > 0) {
         /* Mark delete-on-unlock: keep file on disk until last Retrieve/Stream lock releases */
         g_cache_retired->push_back(std::move(e));
-    } else if (e.owned_file && !e.local_file_unix.empty()) {
-        unlink(e.local_file_unix.c_str());
+    } else if (e.owned_file) {
+        safe_unlink_cache_file(e.local_file_unix);
     }
     save_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
@@ -1922,8 +1963,7 @@ static WINAPI BOOL tt_UnlockUrlCacheEntryStream(HANDLE h, DWORD reserved)
             if (rit->id == st->entry_id && rit->lock_count > 0) {
                 rit->lock_count--;
                 if (rit->lock_count == 0) {
-                    if (rit->owned_file && !rit->local_file_unix.empty())
-                        unlink(rit->local_file_unix.c_str());
+                    if (rit->owned_file) safe_unlink_cache_file(rit->local_file_unix);
                     g_cache_retired->erase(rit);
                 }
                 break;

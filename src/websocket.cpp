@@ -125,6 +125,7 @@ constexpr ULONG WS_MIN_BUF_SIZE     = 16;
 constexpr ULONG WS_MAX_BUF_SIZE     = 64u * 1024u * 1024u;
 constexpr ULONG WS_DEFAULT_KEEPALIVE_MS = 30000;
 constexpr size_t WS_MAX_QUEUE_DEPTH = 4096;
+constexpr size_t WS_MAX_FRAME_PAYLOAD = 256u * 1024u * 1024u;
 
 enum {
     OP_CONT   = 0,
@@ -244,13 +245,14 @@ bool valid_token_str(const std::string &s)
     return true;
 }
 
-/* Streaming RFC 3629 UTF-8 validator (rejects overlongs, surrogates, > U+10FFFF). */
+/* Streaming RFC 3629 / RFC 6455 §8.1 UTF-8 validator (fail-fast on invalid 2nd byte:
+ * rejects overlongs, UTF-16 surrogates, and codepoints > U+10FFFF immediately). */
 struct Utf8State {
-    uint32_t cp = 0;
     uint8_t expect = 0;
-    uint8_t min_len = 0;
+    uint8_t lo = 0x80;
+    uint8_t hi = 0xBF;
 
-    void reset() { cp = 0; expect = 0; min_len = 0; }
+    void reset() { expect = 0; lo = 0x80; hi = 0xBF; }
 
     bool feed(const BYTE *p, size_t n)
     {
@@ -258,20 +260,19 @@ struct Utf8State {
             BYTE b = p[i];
             if (expect == 0) {
                 if (b < 0x80) continue;
-                else if (b >= 0xC2 && b <= 0xDF) { cp = b & 0x1F; expect = 1; min_len = 2; }
-                else if (b >= 0xE0 && b <= 0xEF) { cp = b & 0x0F; expect = 2; min_len = 3; }
-                else if (b >= 0xF0 && b <= 0xF4) { cp = b & 0x07; expect = 3; min_len = 4; }
+                else if (b >= 0xC2 && b <= 0xDF) { expect = 1; lo = 0x80; hi = 0xBF; }
+                else if (b == 0xE0) { expect = 2; lo = 0xA0; hi = 0xBF; }
+                else if ((b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF)) { expect = 2; lo = 0x80; hi = 0xBF; }
+                else if (b == 0xED) { expect = 2; lo = 0x80; hi = 0x9F; }
+                else if (b == 0xF0) { expect = 3; lo = 0x90; hi = 0xBF; }
+                else if (b >= 0xF1 && b <= 0xF3) { expect = 3; lo = 0x80; hi = 0xBF; }
+                else if (b == 0xF4) { expect = 3; lo = 0x80; hi = 0x8F; }
                 else return false;
             } else {
-                if ((b & 0xC0) != 0x80) return false;
-                cp = (cp << 6) | (b & 0x3F);
+                if (b < lo || b > hi) return false;
+                lo = 0x80;
+                hi = 0xBF;
                 expect--;
-                if (expect == 0) {
-                    if (min_len == 3 && cp < 0x800) return false;
-                    if (min_len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
-                    if (cp >= 0xD800 && cp <= 0xDFFF) return false;
-                    cp = 0; min_len = 0;
-                }
             }
         }
         return true;
@@ -354,6 +355,8 @@ struct WsHandle {
     bool close_sent = false;
     Utf8State tx_utf8;
     std::deque<SendItem> send_queue;
+    bool has_pending_pong = false;
+    std::vector<BYTE> pending_pong_payload;
     bool send_in_flight = false;
     ActionKind send_act_kind = ACT_NONE;
     uintptr_t send_act_token = 0;
@@ -526,6 +529,7 @@ void build_header_array(WsHandle *h, const std::vector<std::pair<std::string, st
 std::vector<BYTE> build_wire_frame(int op, bool fin, bool mask, const BYTE *payload, size_t len)
 {
     size_t hdr_len = 2 + (len < 126 ? 0 : (len < 65536 ? 2 : 8)) + (mask ? 4 : 0);
+    if (len > SIZE_MAX - hdr_len) return {};
     std::vector<BYTE> out(hdr_len + len);
     size_t at = 0;
     out[at++] = (BYTE)((fin ? 0x80u : 0u) | (unsigned)(op & 0x0F));
@@ -583,6 +587,19 @@ HRESULT emit_send_action(WsHandle *h, WEB_SOCKET_BUFFER *bufs, ULONG *buf_count,
                          PVOID *app_ctx, PVOID *act_ctx)
 {
     if (h->send_in_flight) return WS_S_OK;
+    /* Promote a coalesced automatic PONG only at a frame boundary (never splice into a
+     * partially-transmitted frame whose wire_offset > 0). */
+    if (h->has_pending_pong && (h->send_queue.empty() || h->send_queue.front().wire_offset == 0)) {
+        SendItem pong;
+        pong.wire = build_wire_frame(OP_PONG, true, h->is_client && !h->disable_masking,
+                                     h->pending_pong_payload.data(), h->pending_pong_payload.size());
+        pong.buf_type = WEB_SOCKET_PING_PONG_BUFFER_TYPE;
+        pong.app_ctx = nullptr;
+        pong.is_internal = true;
+        h->has_pending_pong = false;
+        h->pending_pong_payload.clear();
+        if (!pong.wire.empty()) h->send_queue.push_front(std::move(pong));
+    }
     while (!h->send_queue.empty()) {
         SendItem &it = h->send_queue.front();
         if (it.wire_offset < it.wire.size()) {
@@ -626,17 +643,10 @@ HRESULT emit_send_action(WsHandle *h, WEB_SOCKET_BUFFER *bufs, ULONG *buf_count,
 void enqueue_internal_pong(WsHandle *h, const BYTE *payload, size_t len)
 {
     if (h->close_sent) return;
-    SendItem pong;
-    pong.wire = build_wire_frame(OP_PONG, true, h->is_client && !h->disable_masking, payload, len);
-    pong.buf_type = WEB_SOCKET_PING_PONG_BUFFER_TYPE;
-    pong.app_ctx = nullptr;
-    pong.is_internal = true;
-    /* Place ahead of non-in-flight sends so PONG is flushed promptly */
-    if (h->send_in_flight && !h->send_queue.empty()) {
-        h->send_queue.insert(h->send_queue.begin() + 1, std::move(pong));
-    } else {
-        h->send_queue.push_front(std::move(pong));
-    }
+    /* RFC 6455 §5.5.2: coalesce multiple unacknowledged PINGs into the latest payload so
+     * a peer flooding PINGs cannot grow memory unboundedly, and emit only at frame boundaries. */
+    h->pending_pong_payload.assign(payload, payload + len);
+    h->has_pending_pong = true;
 }
 
 HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
@@ -645,6 +655,11 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
                          PVOID *app_ctx, PVOID *act_ctx)
 {
     if (h->recv_in_flight || h->recv_queue.empty()) return WS_S_OK;
+    if (h->rx_close_received || h->rx_close_delivered) {
+        h->recv_queue.clear();
+        *buf_count = 0;
+        return WS_S_OK;
+    }
     if (h->rx_proto_err != WS_S_OK) return h->rx_proto_err;
 
     RecvReq &req = h->recv_queue.front();
@@ -673,10 +688,12 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
             uint64_t plen = len7;
             if (len7 == 126) {
                 plen = ((uint64_t)p[2] << 8) | p[3];
+                if (plen < 126) { h->rx_proto_err = WS_E_INVALID_PROTOCOL_FORMAT; return h->rx_proto_err; }
             } else if (len7 == 127) {
                 if (p[2] & 0x80u) { h->rx_proto_err = WS_E_INVALID_PROTOCOL_FORMAT; return h->rx_proto_err; }
                 plen = 0;
                 for (int i = 0; i < 8; i++) plen = (plen << 8) | p[2 + i];
+                if (plen < 65536) { h->rx_proto_err = WS_E_INVALID_PROTOCOL_FORMAT; return h->rx_proto_err; }
             }
 
             bool is_ctrl = (op >= 8);
@@ -752,12 +769,6 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
                     h->rx_proto_err = WS_E_INVALID_PROTOCOL_FORMAT;
                     return h->rx_proto_err;
                 }
-            }
-            if (*buf_count < 1) {
-                /* Wait: we already consumed the close frame; keep it in rx_out_buf? Better: check buf_count before consuming! */
-                /* Since we didn't check before, restore would be ugly; instead we check *buf_count >= 1 at top of emit_recv_action. */
-                *buf_count = 1;
-                return WS_E_INSUFFICIENT_BUFFER;
             }
             BYTE *rptr = nullptr;
             if (rlen) {
@@ -865,7 +876,8 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
     }
 
     /* If a PING just queued an automatic PONG and caller asked for ALL queues, flush PONG first */
-    if (queued_pong && allow_send_fallback && !h->send_in_flight && !h->send_queue.empty()) {
+    if (queued_pong && allow_send_fallback && !h->send_in_flight &&
+        (h->has_pending_pong || !h->send_queue.empty())) {
         return emit_send_action(h, bufs, buf_count, action, buf_type, app_ctx, act_ctx);
     }
 
@@ -947,6 +959,8 @@ static WINAPI void tt_WebSocketAbortHandle(WEB_SOCKET_HANDLE hWebSocket)
     pthread_mutex_lock(&h->mu);
     h->aborted = true;
     h->send_queue.clear();
+    h->has_pending_pong = false;
+    h->pending_pong_payload.clear();
     h->recv_queue.clear();
     h->send_in_flight = false;
     h->recv_in_flight = false;
@@ -986,8 +1000,9 @@ static WINAPI HRESULT tt_WebSocketBeginClientHandshake(
 
     pthread_mutex_lock(&h->mu);
     if (!h->is_client || h->aborted || h->state != WS_CREATED) {
+        HRESULT err = h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
         pthread_mutex_unlock(&h->mu);
-        return h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
+        return err;
     }
 
     for (ULONG i = 0; i < ulInitialHeaderCount; i++) {
@@ -1063,8 +1078,9 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
 
     pthread_mutex_lock(&h->mu);
     if (!h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED) {
+        HRESULT err = h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
         pthread_mutex_unlock(&h->mu);
-        return h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
+        return err;
     }
 
     std::vector<std::string> upgrade_vals, conn_vals, accept_vals, proto_vals, ext_vals;
@@ -1175,8 +1191,9 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
 
     pthread_mutex_lock(&h->mu);
     if (h->is_client || h->aborted || h->state != WS_CREATED) {
+        HRESULT err = h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
         pthread_mutex_unlock(&h->mu);
-        return h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
+        return err;
     }
 
     std::vector<std::string> upgrade_vals, conn_vals, key_vals, ver_vals, proto_vals, ext_vals;
@@ -1288,8 +1305,9 @@ static WINAPI HRESULT tt_WebSocketEndServerHandshake(WEB_SOCKET_HANDLE hWebSocke
 
     pthread_mutex_lock(&h->mu);
     if (h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED) {
+        HRESULT err = h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
         pthread_mutex_unlock(&h->mu);
-        return h->aborted ? WS_E_ABORT : WS_E_INVALID_PROTOCOL_OPERATION;
+        return err;
     }
     h->hdr_array.clear();
     h->hdr_strings.clear();
@@ -1347,6 +1365,11 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
             if (pBuffer->Data.ulBufferLength > 0 && !pBuffer->Data.pbBuffer) {
                 pthread_mutex_unlock(&h->mu);
                 return WS_E_INVALIDARG;
+            }
+            if ((size_t)pBuffer->Data.ulBufferLength > WS_MAX_FRAME_PAYLOAD ||
+                (size_t)pBuffer->Data.ulBufferLength > SIZE_MAX - 14) {
+                pthread_mutex_unlock(&h->mu);
+                return WS_E_OUTOFMEMORY;
             }
             payload = pBuffer->Data.pbBuffer;
             plen = pBuffer->Data.ulBufferLength;
@@ -1448,7 +1471,7 @@ static WINAPI HRESULT tt_WebSocketReceive(WEB_SOCKET_HANDLE hWebSocket,
         pthread_mutex_unlock(&h->mu);
         return WS_E_ABORT;
     }
-    if (h->state != WS_OPEN || h->rx_close_delivered) {
+    if (h->state != WS_OPEN || h->rx_close_received || h->rx_close_delivered) {
         pthread_mutex_unlock(&h->mu);
         return WS_E_INVALID_PROTOCOL_OPERATION;
     }
@@ -1508,10 +1531,11 @@ static WINAPI HRESULT tt_WebSocketGetAction(WEB_SOCKET_HANDLE hWebSocket,
     bool want_send = (eActionQueue & WEB_SOCKET_SEND_ACTION_QUEUE) != 0;
     bool want_recv = (eActionQueue & WEB_SOCKET_RECEIVE_ACTION_QUEUE) != 0;
 
-    if (want_send && !h->send_in_flight && !h->send_queue.empty()) {
+    if (want_send && !h->send_in_flight && (h->has_pending_pong || !h->send_queue.empty())) {
         hr = emit_send_action(h.get(), pDataBuffers, pulDataBufferCount, pAction,
                               pBufferType, pvApplicationContext, pvActionContext);
         if (hr != WS_S_OK || *pAction != WEB_SOCKET_NO_ACTION) {
+            if (hr != WS_S_OK && hr != WS_E_INSUFFICIENT_BUFFER) *pulDataBufferCount = 0;
             pthread_mutex_unlock(&h->mu);
             return hr;
         }
@@ -1525,6 +1549,7 @@ static WINAPI HRESULT tt_WebSocketGetAction(WEB_SOCKET_HANDLE hWebSocket,
         }
         hr = emit_recv_action(h.get(), want_send, pDataBuffers, pulDataBufferCount, pAction,
                               pBufferType, pvApplicationContext, pvActionContext);
+        if (hr != WS_S_OK && hr != WS_E_INSUFFICIENT_BUFFER) *pulDataBufferCount = 0;
         pthread_mutex_unlock(&h->mu);
         return hr;
     }

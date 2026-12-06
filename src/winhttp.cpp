@@ -881,7 +881,8 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     case 114:   /* UPGRADE_TO_WEB_SOCKET: request handles only, no value */
         if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
         h->ws_upgrade = true; break;
-    case 38: if (buf) {
+    case 38: {
+        if (!buf || len < sizeof(PROXY_INFO)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         PROXY_INFO *p = (PROXY_INFO *)buf;
         whandle *s = session_of(h.get());
         if (s) {
