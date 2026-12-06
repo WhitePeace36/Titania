@@ -83,6 +83,7 @@ struct tt_wl_window {
     struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; uint32_t z; struct vk_extra *next; } *vk_extras;
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
+    struct wl_buffer *attached_buf; /* wl_buffer currently attached to ww->surface (NULL if none) */
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */

@@ -10,7 +10,6 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <wctype.h>
 #include <algorithm>
@@ -74,13 +73,21 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
 
     uint8_t coff[26];
     if (!pread_all(fd, coff, sizeof coff, pe64)) { close(fd); return false; }
+    if (memcmp(coff, "PE\0\0", 4) != 0) { close(fd); return false; }
     uint16_t nsec = 0, optsize = 0, magic = 0;
     memcpy(&nsec, coff + 6, 2);
     memcpy(&optsize, coff + 20, 2);
     memcpy(&magic, coff + 24, 2);
+    if (magic != 0x10B && magic != 0x20B) { close(fd); return false; }
 
-    uint64_t dd_off = 24u + (magic == 0x20B ? 112u : 96u);
-    if (fsize - pe64 < dd_off + 24u || fsize - pe64 < 24u + (uint64_t)optsize) { close(fd); return false; }
+    uint64_t dd_rel = magic == 0x20B ? 112u : 96u;
+    uint64_t dd_off = 24u + dd_rel;
+    if ((uint64_t)optsize < dd_rel + 24u || fsize - pe64 < dd_off + 24u || fsize - pe64 < 24u + (uint64_t)optsize) {
+        close(fd);
+        return false;
+    }
+    uint32_t num_rva = 0;
+    if (!pread_all(fd, &num_rva, sizeof num_rva, pe64 + dd_off - 4u) || num_rva <= 2u) { close(fd); return false; }
 
     uint32_t res_dir[2] = {};
     if (!pread_all(fd, res_dir, sizeof res_dir, pe64 + dd_off + 2u * 8u) || !res_dir[0]) { close(fd); return false; }

@@ -70,31 +70,67 @@ void tt_wl::buf_retire(struct tt_wl_buf *mb)
 }
 
 static void apply_alpha_modifier(struct tt_wl_window *ww);
+static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha);
 void tt_wl::attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && !ww->gdi[ww->gdi_last].writing && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
-        declare_opaque(ww, ww->gdi[ww->gdi_last].alpha);
-        apply_alpha_modifier(ww);
-        ww->gdi[ww->gdi_last].busy++;
-        wl_surface_attach(ww->surface, ww->gdi[ww->gdi_last].b, 0, 0);
-        if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
-        wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
-        return;
+        tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
+        if (g->busy > 0 && ww->attached_buf == g->b) {
+            /* Never re-attach an already-busy wl_buffer: refcounting compositors only emit
+             * wl_buffer.release on 1->0, so keeping the existing buffer avoids busy++ starvation. */
+            declare_opaque(ww, g->alpha);
+            apply_alpha_modifier(ww);
+            if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+            return;
+        }
+        if (g->busy > 0) {
+            /* Surface was detached/replaced before compositor released g->b: clone into a free slot. */
+            int copy_idx = pick_free_gdi_locked(ww, g->w, g->h, g->alpha);
+            if (copy_idx >= 0) {
+                tt_wl_window::gdi_buf *ng = &ww->gdi[copy_idx];
+                memcpy(ng->px, g->px, (size_t)g->w * (size_t)g->h * 4);
+                ww->gdi_last = copy_idx;
+                g = ng;
+            } else {
+                g = NULL;
+            }
+        }
+        if (g) {
+            declare_opaque(ww, g->alpha);
+            apply_alpha_modifier(ww);
+            g->busy++;
+            wl_surface_attach(ww->surface, g->b, 0, 0);
+            ww->attached_buf = g->b;
+            if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+            wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+            return;
+        }
     }
     declare_opaque(ww, false);
     if (wl.viewporter) {
+        if (ww->bg && ww->bg->busy > 0 && ww->attached_buf == ww->bg->b) {
+            wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+            return;
+        }
+        if (ww->bg && ww->bg->busy > 0) {
+            buf_retire(ww->bg);
+            ww->bg = NULL;
+        }
         if (!ww->bg) ww->bg = buf_wrap(solid_buffer(0xFF000000, 1, 1));
         if (!ww->bg) return;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
+        ww->attached_buf = ww->bg->b;
         wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     } else {
+        if (ww->bg && ww->attached_buf == ww->bg->b) ww->attached_buf = NULL;
         buf_retire(ww->bg);
         ww->bg = buf_wrap(solid_buffer(0xFF000000, ww->surf_w, ww->surf_h));
         if (!ww->bg) return;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
+        ww->attached_buf = ww->bg->b;
     }
     wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
 }
@@ -103,6 +139,7 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
  * them) and committed with its damage */
 void tt_wl::gdi_buf_free(tt_wl_window::gdi_buf *g)
 {
+    if (g->owner && g->b && g->owner->attached_buf == g->b) g->owner->attached_buf = NULL;
     if (g->b) wl_buffer_destroy(g->b);
     if (g->px) munmap(g->px, g->size);
     struct tt_wl_window *owner = g->owner;
@@ -182,6 +219,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     declare_opaque(ww, g->alpha);
     apply_alpha_modifier(ww);
     wl_surface_attach(ww->surface, g->b, 0, 0);
+    ww->attached_buf = g->b;
     if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     /* wl_surface_damage_buffer takes buffer coordinates [0, g->w] x [0, g->h] regardless of viewport scaling. */
     if (damage) {

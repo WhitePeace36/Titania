@@ -137,7 +137,7 @@ static void popup_unmap(struct tt_wl_window *ww)
     grab_remove(ww);
     if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
-    if (ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
+    if (ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
 }
 void tt_wl_popup_update(struct tt_wl_window *ww)
 {
@@ -202,7 +202,7 @@ static int replace_surface(struct tt_wl_window *ww)
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); }
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
-    ww->surface = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
+    ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
     ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
     ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
@@ -277,7 +277,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         ww->test_replace = false;
         ww->pace_hide_waiting = ww->pace_waiting;
         ww->pace_hide_wait_sent = ww->pace_wait_sent;
-        if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
+        if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
         /* xdg requires re-creating the role objects to map again (destroying the toplevel unmaps) */
         drop_dialog(ww);
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
@@ -363,6 +363,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
     if (ww->surface) wl_surface_destroy(ww->surface);
+    ww->attached_buf = NULL;
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
