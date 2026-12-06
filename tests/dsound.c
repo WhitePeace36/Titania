@@ -2531,6 +2531,123 @@ static void test_capture(void)
     }
 }
 
+/* ------------------------------------------------------------------ DirectSoundBufferConfig */
+
+static const GUID CLSID_DirectSoundBufferConfig_t = { 0xb2f586d4, 0x5558, 0x49d1, { 0xa0, 0x7b, 0x32, 0x49, 0xdb, 0xbb, 0x33, 0xc2 } };
+static const GUID IID_IDirectMusicObject_t        = { 0xd2ac28b5, 0xb39b, 0x11d1, { 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd } };
+
+typedef struct { DWORD dwVersionMS, dwVersionLS; } DMUS_VERSION_t;
+typedef struct {
+    DWORD dwSize, dwValidData;
+    GUID guidObject, guidClass;
+    FILETIME ftDate;
+    DMUS_VERSION_t vVersion;
+    WCHAR wszName[64], wszCategory[64], wszFileName[260];
+    LONGLONG llMemLength;
+    BYTE *pbMemData;
+    IStream *pStream;
+} DMUS_OBJECTDESC_t;
+
+typedef struct IDirectMusicObject_t IDirectMusicObject_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IDirectMusicObject_t *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(IDirectMusicObject_t *);
+    ULONG (WINAPI *Release)(IDirectMusicObject_t *);
+    HRESULT (WINAPI *GetDescriptor)(IDirectMusicObject_t *, DMUS_OBJECTDESC_t *);
+    HRESULT (WINAPI *SetDescriptor)(IDirectMusicObject_t *, DMUS_OBJECTDESC_t *);
+    HRESULT (WINAPI *ParseDescriptor)(IDirectMusicObject_t *, IStream *, DMUS_OBJECTDESC_t *);
+} IDirectMusicObject_t_vtbl;
+struct IDirectMusicObject_t { const IDirectMusicObject_t_vtbl *vt; };
+
+static void test_buffer_config(void)
+{
+    IPersistStream *ps = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundBufferConfig_t, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistStream, (void **)&ps), S_OK);
+    CHECK(ps != NULL);
+    if (!ps) return;
+
+    GUID clsid = { 0 };
+    CHECK_HR(IPersistStream_GetClassID(ps, NULL), E_POINTER);
+    CHECK_HR(IPersistStream_GetClassID(ps, &clsid), S_OK);
+    CHECK(IsEqualGUID(&clsid, &CLSID_DirectSoundBufferConfig_t));
+    CHECK_HR(IPersistStream_IsDirty(ps), S_FALSE);
+
+    /* Load / GetSizeMax / Save roundtrip */
+    IStream *in_stm = NULL, *out_stm = NULL;
+    CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &in_stm), S_OK);
+    CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &out_stm), S_OK);
+    if (in_stm && out_stm) {
+        const BYTE payload[] = { 'R', 'I', 'F', 'F', 8, 0, 0, 0, 'D', 'S', 'B', 'C', 1, 2, 3, 4 };
+        ULONG wrote = 0, got = 0;
+        LARGE_INTEGER z = { 0 };
+        CHECK_HR(IStream_Write(in_stm, payload, sizeof(payload), &wrote), S_OK);
+        CHECK_HR(IStream_Seek(in_stm, z, STREAM_SEEK_SET, NULL), S_OK);
+        CHECK_HR(IPersistStream_Load(ps, NULL), E_POINTER);
+        CHECK_HR(IPersistStream_Load(ps, in_stm), S_OK);
+        ULARGE_INTEGER sz = { 0 };
+        CHECK_HR(IPersistStream_GetSizeMax(ps, NULL), E_POINTER);
+        CHECK_HR(IPersistStream_GetSizeMax(ps, &sz), S_OK);
+        CHECK(sz.QuadPart == sizeof(payload));
+        CHECK_HR(IPersistStream_Save(ps, NULL, TRUE), E_POINTER);
+        CHECK_HR(IPersistStream_Save(ps, out_stm, TRUE), S_OK);
+        CHECK_HR(IStream_Seek(out_stm, z, STREAM_SEEK_SET, NULL), S_OK);
+        BYTE back[32] = { 0 };
+        CHECK_HR(IStream_Read(out_stm, back, sizeof(back), &got), S_OK);
+        CHECK(got == sizeof(payload) && memcmp(back, payload, sizeof(payload)) == 0);
+    }
+
+    /* IDirectMusicObject descriptor roundtrip */
+    IDirectMusicObject_t *dmo = NULL;
+    CHECK_HR(IPersistStream_QueryInterface(ps, &IID_IDirectMusicObject_t, (void **)&dmo), S_OK);
+    CHECK(dmo != NULL);
+    if (dmo) {
+        DMUS_OBJECTDESC_t d = { 0 };
+        CHECK_HR(dmo->vt->GetDescriptor(dmo, NULL), E_POINTER);
+        CHECK_HR(dmo->vt->GetDescriptor(dmo, &d), E_INVALIDARG);   /* dwSize == 0 */
+        d.dwSize = sizeof(d);
+        CHECK_HR(dmo->vt->GetDescriptor(dmo, &d), S_OK);
+        CHECK(IsEqualGUID(&d.guidClass, &CLSID_DirectSoundBufferConfig_t) && (d.dwValidData & 0x002) && (d.dwValidData & 0x200));
+
+        DMUS_OBJECTDESC_t setd = { 0 };
+        setd.dwSize = sizeof(setd);
+        setd.dwValidData = 0x004 | 0x001;   /* DMUS_OBJ_NAME | DMUS_OBJ_OBJECT */
+        setd.guidObject = IID_IDirectMusicObject_t;
+        lstrcpyW(setd.wszName, L"BufCfgTest");
+        CHECK_HR(dmo->vt->SetDescriptor(dmo, &setd), S_OK);
+        CHECK_HR(IPersistStream_IsDirty(ps), S_OK);
+
+        memset(&d, 0, sizeof(d));
+        d.dwSize = sizeof(d);
+        CHECK_HR(dmo->vt->GetDescriptor(dmo, &d), S_OK);
+        CHECK(lstrcmpW(d.wszName, L"BufCfgTest") == 0 && IsEqualGUID(&d.guidObject, &IID_IDirectMusicObject_t));
+
+        if (in_stm) {
+            DMUS_OBJECTDESC_t pd = { 0 };
+            pd.dwSize = sizeof(pd);
+            CHECK_HR(dmo->vt->ParseDescriptor(dmo, in_stm, &pd), S_OK);
+            CHECK(IsEqualGUID(&pd.guidClass, &CLSID_DirectSoundBufferConfig_t) && pd.dwValidData == 0x002);
+        }
+        dmo->vt->Release(dmo);
+    }
+    if (in_stm) IStream_Release(in_stm);
+    if (out_stm) IStream_Release(out_stm);
+    IPersistStream_Release(ps);
+
+    /* Also accessible via dsound.dll DllGetClassObject */
+    HMODULE dsmod = GetModuleHandleA("dsound.dll");
+    HRESULT (WINAPI *pGco)(REFCLSID, REFIID, void **) = dsmod ? (void *)GetProcAddress(dsmod, "DllGetClassObject") : NULL;
+    if (pGco) {
+        IClassFactory *cf = NULL;
+        CHECK_HR(pGco(&CLSID_DirectSoundBufferConfig_t, &IID_IClassFactory, (void **)&cf), S_OK);
+        if (cf) {
+            IUnknown *u = NULL;
+            CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IUnknown, (void **)&u), S_OK);
+            if (u) IUnknown_Release(u);
+            IClassFactory_Release(cf);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(void)
@@ -2543,6 +2660,7 @@ int main(void)
     test_enumerate();
 
     test_dllgetclassobject();
+    test_buffer_config();
     test_private();
     test_refcount();
     test_create();
