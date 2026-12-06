@@ -17,7 +17,6 @@ namespace {
 constexpr LONG WER_S_OK                   = 0;
 constexpr LONG WER_E_INVALIDARG           = (LONG)0x80070057u;
 constexpr LONG WER_E_ACCESSDENIED         = (LONG)0x80070005u;
-constexpr LONG WER_E_OUTOFMEMORY          = (LONG)0x8007000Eu;
 constexpr LONG WER_E_ENVVAR_NOT_FOUND     = (LONG)0x800700CBu; /* HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND) */
 constexpr LONG WER_E_LENGTH_EXCEEDED_     = (LONG)0x80070503u; /* HRESULT_FROM_WIN32(ERROR_PARAMETER_QUOTA_EXCEEDED) */
 
@@ -156,20 +155,18 @@ std::shared_ptr<WerReport> lookup_wer_report(HANDLE h)
     return rep;
 }
 
-size_t wlen_bounded(const WCHAR *s, size_t max_chars)
+bool read_guest_wstr(const WCHAR *s, size_t max_chars, std::u16string &out, bool *exceeded)
 {
-    if (!s) return 0;
-    size_t n = 0;
-    while (n <= max_chars && s[n] != 0) n++;
-    return n;
-}
-
-std::u16string wcopy_bounded(const WCHAR *s, size_t max_chars)
-{
-    if (!s) return {};
-    size_t n = 0;
-    while (n < max_chars && s[n] != 0) n++;
-    return std::u16string((const char16_t *)s, n);
+    if (exceeded) *exceeded = false;
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, max_chars + 1, &len)) return false;
+    if (len > max_chars) {
+        if (exceeded) *exceeded = true;
+        return false;
+    }
+    out.assign((const char16_t *)s, len);
+    return true;
 }
 
 LONG hresult_from_win32(LONG err)
@@ -178,14 +175,18 @@ LONG hresult_from_win32(LONG err)
     return (err < 0) ? err : (LONG)(0x80070000u | ((uint32_t)err & 0xFFFFu));
 }
 
-const WCHAR *excluded_basename(const WCHAR *exe_name)
+bool excluded_basename(const WCHAR *exe_name, std::u16string &out)
 {
-    if (!exe_name || !exe_name[0]) return nullptr;
-    const WCHAR *last_sep = nullptr;
-    for (const WCHAR *p = exe_name; *p; p++)
-        if (*p == L'\\' || *p == L'/') last_sep = p;
-    const WCHAR *base = last_sep ? (last_sep + 1) : exe_name;
-    return base[0] ? base : nullptr;
+    if (!exe_name) return false;
+    size_t len = 0;
+    /* MSDN: maximum length is MAX_PATH (260 WCHARs including NUL) */
+    if (!tt_safe_wcsnlen(exe_name, 260, &len) || len == 0 || len >= 260) return false;
+    std::u16string full((const char16_t *)exe_name, len);
+    size_t pos = full.find_last_of(u"\\/");
+    std::u16string base = (pos == std::u16string::npos) ? std::move(full) : full.substr(pos + 1);
+    if (base.empty() || base == u"." || base == u"..") return false;
+    out = std::move(base);
+    return true;
 }
 
 const char16_t WER_EXCLUDED_REG_PATH[] = u"Software\\Microsoft\\Windows\\Windows Error Reporting\\ExcludedApplications";
@@ -195,14 +196,19 @@ const char16_t WER_EXCLUDED_REG_PATH[] = u"Software\\Microsoft\\Windows\\Windows
 static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
                                       WER_REPORT_INFORMATION_ *pReportInformation, HANDLE *phReportHandle)
 {
-    if (phReportHandle) *phReportHandle = nullptr;
-    if (!phReportHandle || !pwzEventType || !pwzEventType[0]) return WER_E_INVALIDARG;
+    if (phReportHandle) {
+        if (!tt_mem_writable(phReportHandle, sizeof(HANDLE))) return WER_E_INVALIDARG;
+        *phReportHandle = nullptr;
+    }
+    if (!phReportHandle || !pwzEventType) return WER_E_INVALIDARG;
     if (repType < 0 || repType >= WER_REPORT_INVALID_) return WER_E_INVALIDARG;
 
-    size_t ev_len = wlen_bounded(pwzEventType, WER_MAX_EVENT_NAME_LEN);
-    if (ev_len > WER_MAX_EVENT_NAME_LEN) return WER_E_INVALIDARG;
+    std::u16string ev;
+    if (!read_guest_wstr(pwzEventType, WER_MAX_EVENT_NAME_LEN, ev, nullptr) || ev.empty())
+        return WER_E_INVALIDARG;
 
     if (pReportInformation) {
+        if (!tt_mem_readable(pReportInformation, sizeof(DWORD))) return WER_E_INVALIDARG;
         DWORD sz = pReportInformation->dwSize;
         if (sz != sizeof(WER_REPORT_INFORMATION_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V3_) &&
@@ -210,10 +216,11 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
             sz != sizeof(WER_REPORT_INFORMATION_V5_)) {
             return WER_E_INVALIDARG;
         }
+        if (!tt_mem_readable(pReportInformation, sz)) return WER_E_INVALIDARG;
     }
 
     auto rep = std::make_shared<WerReport>();
-    rep->event_type.assign((const char16_t *)pwzEventType, ev_len);
+    rep->event_type = std::move(ev);
     rep->report_type = repType;
     if (pReportInformation) {
         memcpy(&rep->info, pReportInformation, sizeof(WER_REPORT_INFORMATION_));
@@ -245,14 +252,19 @@ static WINAPI LONG tt_WerReportSetParameter(HANDLE hReportHandle, DWORD dwparamI
     if (!rep) return WER_E_INVALIDARG;
     if (dwparamID >= WER_MAX_PARAM_COUNT_ || !pwzValue) return WER_E_INVALIDARG;
 
-    if (pwzName && wlen_bounded(pwzName, WER_MAX_SIG_NAME_LEN) > WER_MAX_SIG_NAME_LEN)
-        return WER_E_LENGTH_EXCEEDED_;
-    if (wlen_bounded(pwzValue, WER_MAX_PARAM_LEN) > WER_MAX_PARAM_LEN)
-        return WER_E_LENGTH_EXCEEDED_;
+    std::u16string name;
+    if (pwzName) {
+        bool exceeded = false;
+        if (!read_guest_wstr(pwzName, WER_MAX_SIG_NAME_LEN, name, &exceeded))
+            return exceeded ? WER_E_LENGTH_EXCEEDED_ : WER_E_INVALIDARG;
+    } else {
+        name = std::u16string(u"P") + (char16_t)(u'0' + dwparamID);
+    }
 
-    std::u16string name = pwzName ? wcopy_bounded(pwzName, WER_MAX_SIG_NAME_LEN)
-                                  : (std::u16string(u"P") + (char16_t)(u'0' + dwparamID));
-    std::u16string val = wcopy_bounded(pwzValue, WER_MAX_PARAM_LEN);
+    std::u16string val;
+    bool val_exceeded = false;
+    if (!read_guest_wstr(pwzValue, WER_MAX_PARAM_LEN, val, &val_exceeded))
+        return val_exceeded ? WER_E_LENGTH_EXCEEDED_ : WER_E_INVALIDARG;
 
     pthread_mutex_lock(&rep->lock);
     rep->params[dwparamID].set = true;
@@ -268,7 +280,12 @@ static WINAPI LONG tt_WerReportSetUIOption(HANDLE hReportHandle, int repUITypeID
     if (!rep) return WER_E_INVALIDARG;
     if (repUITypeID < WER_UI_FIRST_ || repUITypeID >= WER_UI_MAX_) return WER_E_INVALIDARG;
 
-    std::u16string val = pwzValue ? wcopy_bounded(pwzValue, 1024) : std::u16string();
+    std::u16string val;
+    if (pwzValue) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(pwzValue, 1024, &len)) return WER_E_INVALIDARG;
+        val.assign((const char16_t *)pwzValue, len);
+    }
     pthread_mutex_lock(&rep->lock);
     rep->ui_options[repUITypeID] = std::move(val);
     pthread_mutex_unlock(&rep->lock);
@@ -279,12 +296,15 @@ static WINAPI LONG tt_WerReportAddFile(HANDLE hReportHandle, const WCHAR *pwzPat
 {
     auto rep = lookup_wer_report(hReportHandle);
     if (!rep) return WER_E_INVALIDARG;
-    if (!pwzPath || !pwzPath[0]) return WER_E_INVALIDARG;
+    if (!pwzPath) return WER_E_INVALIDARG;
     if (repFileType < WER_FILE_TYPE_FIRST_ || repFileType >= WER_FILE_TYPE_MAX_) return WER_E_INVALIDARG;
     if (dwFileFlags & ~WER_FILE_ALLOWED_FLAGS) return WER_E_INVALIDARG;
 
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(pwzPath, 32768, &len) || len == 0) return WER_E_INVALIDARG;
+
     WerFileEntry entry;
-    entry.path = wcopy_bounded(pwzPath, 32768);
+    entry.path.assign((const char16_t *)pwzPath, len);
     entry.type = repFileType;
     entry.flags = dwFileFlags;
 
@@ -305,13 +325,18 @@ static WINAPI LONG tt_WerReportAddDump(HANDLE hReportHandle, HANDLE hProcess, HA
     if (dumpType < WER_DUMP_TYPE_FIRST_ || dumpType >= WER_DUMP_TYPE_MAX_) return WER_E_INVALIDARG;
     if (dwFlags & ~WER_DUMP_ALLOWED_FLAGS) return WER_E_INVALIDARG;
 
+    if (pExceptionParam && !tt_mem_readable(pExceptionParam, sizeof(WER_EXCEPTION_INFORMATION_)))
+        return WER_E_INVALIDARG;
+
     if (pDumpCustomOptions) {
+        if (!tt_mem_readable(pDumpCustomOptions, sizeof(DWORD))) return WER_E_INVALIDARG;
         DWORD sz = pDumpCustomOptions->dwSize;
         if (sz != sizeof(WER_DUMP_CUSTOM_OPTIONS_) &&
             sz != sizeof(WER_DUMP_CUSTOM_OPTIONS_V2_) &&
             sz != sizeof(WER_DUMP_CUSTOM_OPTIONS_V3_)) {
             return WER_E_INVALIDARG;
         }
+        if (!tt_mem_readable(pDumpCustomOptions, sz)) return WER_E_INVALIDARG;
     }
 
     static void *gpid_slot;
@@ -338,7 +363,7 @@ static WINAPI LONG tt_WerReportSubmit(HANDLE hReportHandle, int consent, DWORD d
     auto rep = lookup_wer_report(hReportHandle);
     if (!rep) return WER_E_INVALIDARG;
     if (consent < WER_CONSENT_FIRST_ || consent >= WER_CONSENT_MAX_) return WER_E_INVALIDARG;
-    if (!pSubmitResult) return WER_E_INVALIDARG;
+    if (pSubmitResult && !tt_mem_writable(pSubmitResult, sizeof(int))) return WER_E_INVALIDARG;
 
     pthread_mutex_lock(&rep->lock);
     rep->submitted = true;
@@ -349,7 +374,8 @@ static WINAPI LONG tt_WerReportSubmit(HANDLE hReportHandle, int consent, DWORD d
     TT_TRACE("wer: WerReportSubmit(handle=%p, consent=%d, files=%zu, dumps=%zu) -> offline/disabled\n",
              hReportHandle, consent, nfiles, ndumps);
 
-    *pSubmitResult = (consent == WER_CONSENT_DENIED_) ? WER_SUBMIT_CANCELLED_ : WER_SUBMIT_DISABLED_;
+    if (pSubmitResult)
+        *pSubmitResult = (consent == WER_CONSENT_DENIED_) ? WER_SUBMIT_CANCELLED_ : WER_SUBMIT_DISABLED_;
     return WER_S_OK;
 }
 
@@ -371,8 +397,8 @@ static WINAPI LONG tt_WerReportCloseHandle(HANDLE hReportHandle)
 
 static WINAPI LONG tt_WerAddExcludedApplication(const WCHAR *pwzExeName, BOOL bAllUsers)
 {
-    const WCHAR *base = excluded_basename(pwzExeName);
-    if (!base) return WER_E_INVALIDARG;
+    std::u16string base;
+    if (!excluded_basename(pwzExeName, base)) return WER_E_INVALIDARG;
 
     static void *create_slot, *set_slot, *close_slot;
     typedef LONG (WINAPI *reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
@@ -389,15 +415,15 @@ static WINAPI LONG tt_WerAddExcludedApplication(const WCHAR *pwzExeName, BOOL bA
     if (r != 0) return hresult_from_win32(r);
 
     DWORD one = 1;
-    r = rset(hkey, base, 0, 4 /* REG_DWORD */, &one, sizeof(one));
+    r = rset(hkey, (const WCHAR *)base.c_str(), 0, 4 /* REG_DWORD */, &one, sizeof(one));
     rclose(hkey);
     return hresult_from_win32(r);
 }
 
 static WINAPI LONG tt_WerRemoveExcludedApplication(const WCHAR *pwzExeName, BOOL bAllUsers)
 {
-    const WCHAR *base = excluded_basename(pwzExeName);
-    if (!base) return WER_E_INVALIDARG;
+    std::u16string base;
+    if (!excluded_basename(pwzExeName, base)) return WER_E_INVALIDARG;
 
     static void *open_slot, *del_slot, *close_slot;
     typedef LONG (WINAPI *reg_open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
@@ -414,7 +440,7 @@ static WINAPI LONG tt_WerRemoveExcludedApplication(const WCHAR *pwzExeName, BOOL
     if (r == 2 /* ERROR_FILE_NOT_FOUND */) return WER_E_ENVVAR_NOT_FOUND;
     if (r != 0) return hresult_from_win32(r);
 
-    r = rdel(hkey, base);
+    r = rdel(hkey, (const WCHAR *)base.c_str());
     rclose(hkey);
     if (r == 2 /* ERROR_FILE_NOT_FOUND */) return WER_E_ENVVAR_NOT_FOUND;
     return hresult_from_win32(r);
