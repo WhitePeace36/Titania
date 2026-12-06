@@ -1,231 +1,2594 @@
 /*
- * Performance counters (pdh.dll): the counters programs actually ask for, from /proc.
+ * Performance Data Helper (pdh.dll) backed by real Linux /proc metrics.
  *
- *   \Processor(_Total)\% Processor Time            (also "Processor Information", "% Processor Utility")
- *   \Processor(_Total)\% Idle Time
- *   \Memory\Available Bytes | KBytes | MBytes
- *   \Memory\Committed Bytes, \Memory\Commit Limit
- *   \System\Processor Queue Length                 (runnable tasks minus running ones)
- *
- * Anything else fails with PDH_CSTATUS_NO_COUNTER, which callers handle. Rates need two
- * collections, as on Windows: the first PdhGetFormattedCounterValue after one sample is
- * PDH_INVALID_DATA. Paths are matched case-insensitively; localised names are not known.
+ * Supported objects & counters:
+ *   \Processor(<_Total|0..N-1|*>)\% Processor Time | % Processor Utility | % Idle Time |
+ *                                 % User Time | % Privileged Time | % Interrupt Time |
+ *                                 % DPC Time | Interrupts/sec
+ *   \Processor Information(<0,_Total|_Total|0..N-1|*>)  (alias for Processor)
+ *   \Memory\Available Bytes | Available KBytes | Available MBytes | Committed Bytes |
+ *           Commit Limit | Pool Paged Bytes | Pool Nonpaged Bytes | Page Faults/sec | Pages/sec
+ *   \System\Processor Queue Length | Processes | Threads | System Up Time |
+ *           Context Switches/sec | System Calls/sec
+ *   \Process(<_Total|<name>|*>)\ID Process | Working Set | Working Set - Private |
+ *                               Private Bytes | Virtual Bytes | Page File Bytes |
+ *                               Thread Count | Handle Count | % Processor Time | Elapsed Time
+ *   \PhysicalDisk(<_Total|<dev>|*>) / \LogicalDisk(<_Total|<dev>|*>)
+ *   \Network Interface(<iface|*>)
  */
 #include "titania.h"
+#include <algorithm>
+#include <ctype.h>
+#include <dirent.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <string>
+#include <time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit); /* ntdll_sysinfo.cpp */
+
+namespace {
+
 typedef LONG PDH_STATUS;
-static const PDH_STATUS PDH_CSTATUS_NO_COUNTER = (PDH_STATUS)0xC0000BB9, PDH_INVALID_HANDLE = (PDH_STATUS)0xC0000BBC,
-                        PDH_INVALID_ARGUMENT = (PDH_STATUS)0xC0000BBD, PDH_INVALID_DATA = (PDH_STATUS)0xC0000BC6,
-                        PDH_CSTATUS_INVALID_DATA = (PDH_STATUS)0xC0000BBA;
-enum : DWORD { PDH_FMT_LONG = 0x100, PDH_FMT_DOUBLE = 0x200, PDH_FMT_LARGE = 0x400, PDH_FMT_NOCAP100 = 0x8000 };
 
-enum kind { K_CPU, K_IDLE, K_AVAIL, K_COMMITTED, K_COMMIT_LIMIT, K_QUEUE };
-struct cpu_sample { uint64_t busy, total; };
-struct query;
-struct counter { uint32_t magic; query *q; kind k; double scale; cpu_sample prev, cur; int samples; double value; };
-struct query { uint32_t magic; std::vector<counter *> counters; };
-static const uint32_t QMAGIC = 0x51484450, CMAGIC = 0x43484450;
-struct PDH_FMT_COUNTERVALUE_ { DWORD CStatus; union { LONG longValue; double doubleValue; LONGLONG largeValue; const char *a; const WCHAR *w; }; };
+constexpr PDH_STATUS PDH_CSTATUS_VALID_DATA_    = (PDH_STATUS)0x00000000;
+constexpr PDH_STATUS PDH_CSTATUS_NEW_DATA_      = (PDH_STATUS)0x00000001;
+constexpr PDH_STATUS PDH_CSTATUS_NO_MACHINE_    = (PDH_STATUS)0x800007D0;
+constexpr PDH_STATUS PDH_CSTATUS_NO_INSTANCE_   = (PDH_STATUS)0x800007D1;
+constexpr PDH_STATUS PDH_MORE_DATA_             = (PDH_STATUS)0x800007D2;
+constexpr PDH_STATUS PDH_NO_DATA_               = (PDH_STATUS)0x800007D5;
+constexpr PDH_STATUS PDH_CSTATUS_NO_OBJECT_     = (PDH_STATUS)0xC0000BB8;
+constexpr PDH_STATUS PDH_CSTATUS_NO_COUNTER_    = (PDH_STATUS)0xC0000BB9;
+constexpr PDH_STATUS PDH_CSTATUS_INVALID_DATA_  = (PDH_STATUS)0xC0000BBA;
+constexpr PDH_STATUS PDH_INVALID_HANDLE_        = (PDH_STATUS)0xC0000BBC;
+constexpr PDH_STATUS PDH_INVALID_ARGUMENT_      = (PDH_STATUS)0xC0000BBD;
+constexpr PDH_STATUS PDH_CSTATUS_BAD_COUNTERNAME_ = (PDH_STATUS)0xC0000BC0;
+constexpr PDH_STATUS PDH_INVALID_DATA_          = (PDH_STATUS)0xC0000BC6;
+constexpr PDH_STATUS PDH_FILE_NOT_FOUND_        = (PDH_STATUS)0xC0000BD1;
+constexpr PDH_STATUS PDH_STRING_NOT_FOUND_      = (PDH_STATUS)0xC0000BD4;
+constexpr PDH_STATUS PDH_UNKNOWN_LOG_FORMAT_    = (PDH_STATUS)0xC0000BD6;
+constexpr PDH_STATUS PDH_INVALID_DATASOURCE_    = (PDH_STATUS)0xC0000BDD;
 
-static bool cpu_read(cpu_sample *s)
+constexpr DWORD PDH_CVERSION_WIN50_ = 0x0500;
+constexpr DWORD PDH_VERSION_        = 0x0503;
+
+enum : DWORD {
+    PDH_FMT_RAW_      = 0x0010,
+    PDH_FMT_ANSI_     = 0x0020,
+    PDH_FMT_UNICODE_  = 0x0040,
+    PDH_FMT_LONG_     = 0x0100,
+    PDH_FMT_DOUBLE_   = 0x0200,
+    PDH_FMT_LARGE_    = 0x0400,
+    PDH_FMT_NOSCALE_  = 0x1000,
+    PDH_FMT_1000_     = 0x2000,
+    PDH_FMT_NODATA_   = 0x4000,
+    PDH_FMT_NOCAP100_ = 0x8000,
+};
+
+constexpr DWORD PDH_NOEXPANDCOUNTERS_  = 1;
+constexpr DWORD PDH_NOEXPANDINSTANCES_ = 2;
+constexpr DWORD PDH_REFRESHCOUNTERS_   = 4;
+
+constexpr DWORD DATA_SOURCE_REGISTRY_  = 1;
+constexpr DWORD DATA_SOURCE_LOGFILE_   = 2;
+constexpr DWORD DATA_SOURCE_WBEM_      = 4;
+
+constexpr DWORD PDH_LOG_TYPE_UNDEFINED_     = 0;
+constexpr DWORD PDH_LOG_TYPE_CSV_           = 1;
+constexpr DWORD PDH_LOG_TYPE_TSV_           = 2;
+constexpr DWORD PDH_LOG_TYPE_TRACE_GENERIC_ = 5;
+constexpr DWORD PDH_LOG_TYPE_PERFMON_       = 6;
+constexpr DWORD PDH_LOG_TYPE_BINARY_        = 8;
+
+constexpr LONG PDH_MIN_SCALE_ = -7;
+constexpr LONG PDH_MAX_SCALE_ = 7;
+
+/* WinPerf counter types */
+constexpr DWORD PERF_COUNTER_RAWCOUNT_       = 0x00010000;
+constexpr DWORD PERF_COUNTER_LARGE_RAWCOUNT_ = 0x00010100;
+constexpr DWORD PERF_COUNTER_COUNTER_        = 0x10410400;
+constexpr DWORD PERF_100NSEC_TIMER_          = 0x20510500;
+constexpr DWORD PERF_100NSEC_TIMER_INV_      = 0x21510500;
+constexpr DWORD PERF_ELAPSED_TIME_           = 0x30240500;
+
+/* Windows ABI structures (8-byte aligned 64-bit fields on both x64 and i386) */
+struct PDH_FILETIME_ {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+};
+static_assert(sizeof(PDH_FILETIME_) == 8, "PDH_FILETIME");
+
+struct PDH_RAW_COUNTER_ {
+    DWORD CStatus;
+    PDH_FILETIME_ TimeStamp;
+    LONGLONG FirstValue;
+    LONGLONG SecondValue;
+    DWORD MultiCount;
+};
+static_assert(sizeof(PDH_RAW_COUNTER_) == 40, "PDH_RAW_COUNTER");
+
+struct PDH_FMT_COUNTERVALUE_ {
+    DWORD CStatus;
+    union {
+        LONG longValue;
+        DOUBLE doubleValue;
+        LONGLONG largeValue;
+        const char *AnsiStringValue;
+        const WCHAR *WideStringValue;
+    };
+};
+static_assert(sizeof(PDH_FMT_COUNTERVALUE_) == 16, "PDH_FMT_COUNTERVALUE");
+
+template <class C> struct PDH_FMT_COUNTERVALUE_ITEM_T {
+    C *szName;
+    PDH_FMT_COUNTERVALUE_ FmtValue;
+};
+static_assert(sizeof(PDH_FMT_COUNTERVALUE_ITEM_T<char>) == 24, "PDH_FMT_COUNTERVALUE_ITEM_A");
+static_assert(sizeof(PDH_FMT_COUNTERVALUE_ITEM_T<WCHAR>) == 24, "PDH_FMT_COUNTERVALUE_ITEM_W");
+
+template <class C> struct PDH_RAW_COUNTER_ITEM_T {
+    C *szName;
+    PDH_RAW_COUNTER_ RawValue;
+};
+static_assert(sizeof(PDH_RAW_COUNTER_ITEM_T<char>) == 48, "PDH_RAW_COUNTER_ITEM_A");
+static_assert(sizeof(PDH_RAW_COUNTER_ITEM_T<WCHAR>) == 48, "PDH_RAW_COUNTER_ITEM_W");
+
+struct PDH_STATISTICS_ {
+    DWORD dwFormat;
+    DWORD count;
+    PDH_FMT_COUNTERVALUE_ min;
+    PDH_FMT_COUNTERVALUE_ max;
+    PDH_FMT_COUNTERVALUE_ mean;
+};
+static_assert(sizeof(PDH_STATISTICS_) == 56, "PDH_STATISTICS");
+
+template <class C> struct PDH_COUNTER_PATH_ELEMENTS_T {
+    C *szMachineName;
+    C *szObjectName;
+    C *szInstanceName;
+    C *szParentInstance;
+    DWORD dwInstanceIndex;
+    C *szCounterName;
+};
+static_assert(sizeof(PDH_COUNTER_PATH_ELEMENTS_T<char>) == (TT_64 ? 48 : 24), "PDH_COUNTER_PATH_ELEMENTS_A");
+static_assert(sizeof(PDH_COUNTER_PATH_ELEMENTS_T<WCHAR>) == (TT_64 ? 48 : 24), "PDH_COUNTER_PATH_ELEMENTS_W");
+
+struct PDH_GUID_ {
+    DWORD Data1;
+    WORD Data2;
+    WORD Data3;
+    BYTE Data4[8];
+};
+static_assert(sizeof(PDH_GUID_) == 16, "PDH_GUID");
+
+template <class C> struct PDH_DATA_ITEM_PATH_ELEMENTS_T {
+    C *szMachineName;
+    PDH_GUID_ ObjectGUID;
+    DWORD dwItemId;
+    C *szInstanceName;
+};
+static_assert(sizeof(PDH_DATA_ITEM_PATH_ELEMENTS_T<char>) == (TT_64 ? 40 : 28), "PDH_DATA_ITEM_PATH_ELEMENTS_A");
+
+template <class C> struct PDH_COUNTER_INFO_T {
+    DWORD dwLength;
+    DWORD dwType;
+    DWORD CVersion;
+    DWORD CStatus;
+    LONG lScale;
+    LONG lDefaultScale;
+    DWORD_PTR dwUserData;
+    DWORD_PTR dwQueryUserData;
+    C *szFullPath;
+    union {
+        PDH_DATA_ITEM_PATH_ELEMENTS_T<C> DataItemPath;
+        PDH_COUNTER_PATH_ELEMENTS_T<C> CounterPath;
+    };
+    C *szExplainText;
+    DWORD DataBuffer[1];
+};
+static_assert(sizeof(PDH_COUNTER_INFO_T<char>) == (TT_64 ? 112 : 72), "PDH_COUNTER_INFO_A");
+static_assert(sizeof(PDH_COUNTER_INFO_T<WCHAR>) == (TT_64 ? 112 : 72), "PDH_COUNTER_INFO_W");
+
+/* ---- Guest pointer/string probing helpers ---- */
+constexpr size_t PDH_MAX_STR = 4096;
+
+bool read_guest_str_a(const char *p, std::string &out)
 {
-    FILE *f = fopen("/proc/stat", "re");
-    if (!f) return false;
-    unsigned long long v[10] = {};
-    int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9]);
-    fclose(f);
-    if (n < 4) return false;
-    uint64_t idle = v[3] + v[4], total = 0;
-    for (int i = 0; i < 8; i++) total += v[i];   /* guest time is already in user/nice */
-    s->busy = total - idle; s->total = total;
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_strnlen(p, 1, PDH_MAX_STR, &len)) return false;
+    out.assign(p, len);
     return true;
 }
-extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);   /* ntdll_sysinfo.cpp */
-static uint64_t meminfo(const char *key)
+
+bool read_guest_str_w(const WCHAR *p, std::string &out)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(p, PDH_MAX_STR, &len)) return false;
+    std::vector<WCHAR> tmp(len + 1);
+    if (len) memcpy(tmp.data(), p, len * sizeof(WCHAR));
+    tmp[len] = 0;
+    char *u = tt_w2u(tmp.data(), (int)len);
+    if (!u) return false;
+    out.assign(u);
+    free(u);
+    return true;
+}
+
+bool read_opt_guest_str_a(const char *p, bool &present, std::string &out)
+{
+    if (!p) { present = false; out.clear(); return true; }
+    present = true;
+    return read_guest_str_a(p, out);
+}
+
+bool read_opt_guest_str_w(const WCHAR *p, bool &present, std::string &out)
+{
+    if (!p) { present = false; out.clear(); return true; }
+    present = true;
+    return read_guest_str_w(p, out);
+}
+
+std::basic_string<WCHAR> to_u16(const std::string &s)
+{
+    if (s.empty()) return {};
+    int n = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::basic_string<WCHAR> w((size_t)n, 0);
+    tt_utf8_to_utf16(s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+size_t encoded_len_chars(const std::string &s, bool wide)
+{
+    if (!wide) return s.size();
+    if (s.empty()) return 0;
+    int n = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
+    return n > 0 ? (size_t)n : 0;
+}
+
+PDH_STATUS copy_string_out_a(const std::string &src, char *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    DWORD cap = *pcch;
+    DWORD need = (DWORD)(src.size() + 1);
+    if (!buf || cap < need) {
+        *pcch = need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(buf, need)) return PDH_INVALID_ARGUMENT_;
+    memcpy(buf, src.c_str(), need);
+    *pcch = need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+PDH_STATUS copy_string_out_w(const std::string &src, WCHAR *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    std::basic_string<WCHAR> w = to_u16(src);
+    DWORD cap = *pcch;
+    DWORD need = (DWORD)(w.size() + 1);
+    if (!buf || cap < need) {
+        *pcch = need;
+        return PDH_MORE_DATA_;
+    }
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return PDH_INVALID_ARGUMENT_;
+    if (!w.empty()) memcpy(buf, w.data(), w.size() * sizeof(WCHAR));
+    buf[w.size()] = 0;
+    *pcch = need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+PDH_STATUS copy_multistr_out_a(const std::vector<std::string> &items, char *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    size_t need = 1; /* trailing double-NUL */
+    if (items.empty()) need = 2;
+    else {
+        for (const auto &s : items) {
+            if (__builtin_add_overflow(need, s.size() + 1, &need)) return PDH_INVALID_ARGUMENT_;
+        }
+    }
+    if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
+    DWORD cap = *pcch;
+    if (!buf || cap < (DWORD)need) {
+        *pcch = (DWORD)need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(buf, need)) return PDH_INVALID_ARGUMENT_;
+    char *p = buf;
+    if (items.empty()) {
+        p[0] = 0;
+        p[1] = 0;
+    } else {
+        for (const auto &s : items) {
+            memcpy(p, s.c_str(), s.size() + 1);
+            p += s.size() + 1;
+        }
+        *p = 0;
+    }
+    *pcch = (DWORD)need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+PDH_STATUS copy_multistr_out_w(const std::vector<std::string> &items, WCHAR *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    std::vector<std::basic_string<WCHAR>> witems;
+    witems.reserve(items.size());
+    size_t need = 1;
+    if (items.empty()) need = 2;
+    else {
+        for (const auto &s : items) {
+            witems.push_back(to_u16(s));
+            if (__builtin_add_overflow(need, witems.back().size() + 1, &need)) return PDH_INVALID_ARGUMENT_;
+        }
+    }
+    if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
+    DWORD cap = *pcch;
+    if (!buf || cap < (DWORD)need) {
+        *pcch = (DWORD)need;
+        return PDH_MORE_DATA_;
+    }
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return PDH_INVALID_ARGUMENT_;
+    WCHAR *p = buf;
+    if (witems.empty()) {
+        p[0] = 0;
+        p[1] = 0;
+    } else {
+        for (const auto &w : witems) {
+            if (!w.empty()) memcpy(p, w.data(), w.size() * sizeof(WCHAR));
+            p[w.size()] = 0;
+            p += w.size() + 1;
+        }
+        *p = 0;
+    }
+    *pcch = (DWORD)need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+/* ---- Local machine & time helpers ---- */
+std::string local_hostname()
+{
+    char h[256] = {};
+    if (gethostname(h, sizeof(h) - 1) == 0 && h[0]) return h;
+    return "LOCALHOST";
+}
+
+bool is_local_machine(const std::string &m)
+{
+    if (m.empty()) return true;
+    const char *p = m.c_str();
+    if (p[0] == '\\' && p[1] == '\\') p += 2;
+    if (!*p || !strcmp(p, ".") || !strcasecmp(p, "localhost")) return true;
+    std::string host = local_hostname();
+    return !strcasecmp(p, host.c_str());
+}
+
+LONGLONG now_filetime_100ns()
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ((LONGLONG)ts.tv_sec + 11644473600LL) * 10000000LL + (LONGLONG)(ts.tv_nsec / 100);
+}
+
+PDH_FILETIME_ to_pdh_filetime(LONGLONG t)
+{
+    PDH_FILETIME_ ft;
+    ft.dwLowDateTime = (DWORD)(t & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = (DWORD)((ULONGLONG)t >> 32);
+    return ft;
+}
+
+bool wild_match_ci(const char *pat, const char *s)
+{
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return true;
+            for (; *s; s++) if (wild_match_ci(pat, s)) return true;
+            return false;
+        }
+        if (!*s) return false;
+        if (*pat != '?' && tolower((unsigned char)*pat) != tolower((unsigned char)*s)) return false;
+        pat++;
+        s++;
+    }
+    return *s == 0;
+}
+
+/* ---- Windows English Performance Counter Index Table (Perflib 009) ---- */
+struct perf_index_entry {
+    DWORD index;
+    const char *name;
+};
+
+static const perf_index_entry kPerfIndexTable[] = {
+    {    2, "System" },
+    {    4, "Memory" },
+    {    6, "% Processor Time" },
+    {   10, "File Read Operations/sec" },
+    {   12, "File Write Operations/sec" },
+    {   14, "File Control Operations/sec" },
+    {   24, "Available Bytes" },
+    {   26, "Committed Bytes" },
+    {   28, "Page Faults/sec" },
+    {   30, "Commit Limit" },
+    {   36, "Write Copies/sec" },
+    {   40, "Pages/sec" },
+    {   44, "Processor Queue Length" },
+    {   56, "Pool Paged Bytes" },
+    {   58, "Pool Nonpaged Bytes" },
+    {   64, "Pool Paged Allocs" },
+    {  142, "% User Time" },
+    {  144, "% Privileged Time" },
+    {  148, "Interrupts/sec" },
+    {  150, "Context Switches/sec" },
+    {  152, "System Calls/sec" },
+    {  172, "Virtual Bytes Peak" },
+    {  174, "Virtual Bytes" },
+    {  178, "Working Set Peak" },
+    {  180, "Working Set" },
+    {  182, "Page File Bytes Peak" },
+    {  184, "Page File Bytes" },
+    {  186, "Private Bytes" },
+    {  198, "Current Disk Queue Length" },
+    {  200, "% Disk Time" },
+    {  202, "% Disk Read Time" },
+    {  204, "% Disk Write Time" },
+    {  212, "Disk Transfers/sec" },
+    {  214, "Disk Reads/sec" },
+    {  216, "Disk Writes/sec" },
+    {  218, "Disk Bytes/sec" },
+    {  220, "Disk Read Bytes/sec" },
+    {  222, "Disk Write Bytes/sec" },
+    {  230, "Process" },
+    {  232, "Thread" },
+    {  234, "PhysicalDisk" },
+    {  236, "LogicalDisk" },
+    {  238, "Processor" },
+    {  248, "Processes" },
+    {  250, "Threads" },
+    {  264, "Bytes Received/sec" },
+    {  388, "Bytes Total/sec" },
+    {  506, "Bytes Sent/sec" },
+    {  510, "Network Interface" },
+    {  674, "System Up Time" },
+    {  680, "Thread Count" },
+    {  684, "Elapsed Time" },
+    {  696, "% DPC Time" },
+    {  698, "% Interrupt Time" },
+    {  784, "ID Process" },
+    {  786, "Creating Process ID" },
+    {  804, "ID Thread" },
+    {  952, "Handle Count" },
+    { 1380, "Available KBytes" },
+    { 1382, "Available MBytes" },
+    { 1408, "Working Set - Private" },
+    { 1482, "% Idle Time" },
+    { 1746, "% Idle Time" },
+    { 1846, "Processor Information" },
+    { 1848, "% Processor Utility" },
+};
+
+/* ---- Counter catalog & Linux /proc samplers ---- */
+enum counter_kind {
+    K_CPU_TIME,
+    K_CPU_IDLE,
+    K_CPU_USER,
+    K_CPU_PRIV,
+    K_CPU_IRQ,
+    K_CPU_DPC,
+    K_CPU_INTR_RATE,
+    K_MEM_AVAIL,
+    K_MEM_COMMITTED,
+    K_MEM_COMMIT_LIMIT,
+    K_MEM_POOL_PAGED,
+    K_MEM_POOL_NONPAGED,
+    K_MEM_PAGE_FAULTS,
+    K_SYS_QUEUE,
+    K_SYS_PROCESSES,
+    K_SYS_THREADS,
+    K_SYS_UPTIME,
+    K_SYS_CTXT_RATE,
+    K_SYS_SYSCALL_RATE,
+    K_PROC_PID,
+    K_PROC_WS,
+    K_PROC_WS_PRIV,
+    K_PROC_PRIV_BYTES,
+    K_PROC_VIRT_BYTES,
+    K_PROC_PF_BYTES,
+    K_PROC_THREADS,
+    K_PROC_HANDLES,
+    K_PROC_CPU_TIME,
+    K_PROC_ELAPSED,
+    K_DISK_TIME,
+    K_DISK_IDLE,
+    K_DISK_READ_BYTES,
+    K_DISK_WRITE_BYTES,
+    K_DISK_TOTAL_BYTES,
+    K_DISK_READS,
+    K_DISK_WRITES,
+    K_DISK_TRANSFERS,
+    K_DISK_QUEUE,
+    K_NET_TOTAL_BYTES,
+    K_NET_RECV_BYTES,
+    K_NET_SENT_BYTES,
+};
+
+struct counter_desc {
+    const char *name;
+    counter_kind kind;
+    DWORD perf_type;
+    double base_scale;
+    bool is_percent;
+    bool needs_two_samples;
+    const char *explain;
+};
+
+struct object_desc {
+    const char *name;
+    bool has_instances;
+    const char *default_counter;
+    const counter_desc *counters;
+    size_t num_counters;
+};
+
+static const counter_desc kProcessorCounters[] = {
+    { "% Processor Time",    K_CPU_TIME,      PERF_100NSEC_TIMER_INV_, 1.0, true,  true,  "Percentage of elapsed time that the processor spends to execute a non-Idle thread." },
+    { "% Processor Utility", K_CPU_TIME,      PERF_100NSEC_TIMER_INV_, 1.0, true,  true,  "Amount of work a processor is completing, as a percentage of nominal capacity." },
+    { "% Idle Time",         K_CPU_IDLE,      PERF_100NSEC_TIMER_,     1.0, true,  true,  "Percentage of time the processor is idle." },
+    { "% User Time",         K_CPU_USER,      PERF_100NSEC_TIMER_,     1.0, true,  true,  "Percentage of non-idle processor time spent in user mode." },
+    { "% Privileged Time",   K_CPU_PRIV,      PERF_100NSEC_TIMER_,     1.0, true,  true,  "Percentage of non-idle processor time spent in privileged mode." },
+    { "% Interrupt Time",    K_CPU_IRQ,       PERF_100NSEC_TIMER_,     1.0, true,  true,  "Percentage of time the processor spends receiving and servicing hardware interrupts." },
+    { "% DPC Time",          K_CPU_DPC,       PERF_100NSEC_TIMER_,     1.0, true,  true,  "Percentage of time the processor spends servicing deferred procedure calls." },
+    { "Interrupts/sec",      K_CPU_INTR_RATE, PERF_COUNTER_COUNTER_,   1.0, false, true,  "Average rate, in incidents per second, at which the processor received and serviced hardware interrupts." },
+};
+
+static const counter_desc kMemoryCounters[] = {
+    { "Available Bytes",     K_MEM_AVAIL,         PERF_COUNTER_LARGE_RAWCOUNT_, 1.0,                 false, false, "Amount of physical memory immediately available for allocation." },
+    { "Available KBytes",    K_MEM_AVAIL,         PERF_COUNTER_LARGE_RAWCOUNT_, 1.0 / 1024.0,        false, false, "Amount of physical memory immediately available, in kilobytes." },
+    { "Available MBytes",    K_MEM_AVAIL,         PERF_COUNTER_LARGE_RAWCOUNT_, 1.0 / (1024.0*1024), false, false, "Amount of physical memory immediately available, in megabytes." },
+    { "Committed Bytes",     K_MEM_COMMITTED,     PERF_COUNTER_LARGE_RAWCOUNT_, 1.0,                 false, false, "Amount of committed virtual memory, in bytes." },
+    { "Commit Limit",        K_MEM_COMMIT_LIMIT,  PERF_COUNTER_LARGE_RAWCOUNT_, 1.0,                 false, false, "Amount of virtual memory that can be committed without having to extend the paging file." },
+    { "Pool Paged Bytes",    K_MEM_POOL_PAGED,    PERF_COUNTER_LARGE_RAWCOUNT_, 1.0,                 false, false, "Size, in bytes, of the paged kernel pool." },
+    { "Pool Nonpaged Bytes", K_MEM_POOL_NONPAGED, PERF_COUNTER_LARGE_RAWCOUNT_, 1.0,                 false, false, "Size, in bytes, of the nonpaged kernel pool." },
+    { "Page Faults/sec",     K_MEM_PAGE_FAULTS,   PERF_COUNTER_COUNTER_,        1.0,                 false, true,  "Average number of pages faulted per second." },
+    { "Pages/sec",           K_MEM_PAGE_FAULTS,   PERF_COUNTER_COUNTER_,        1.0,                 false, true,  "Rate at which pages are read from or written to disk." },
+};
+
+static const counter_desc kSystemCounters[] = {
+    { "Processor Queue Length", K_SYS_QUEUE,        PERF_COUNTER_RAWCOUNT_, 1.0, false, false, "Number of threads in the processor queue." },
+    { "Processes",              K_SYS_PROCESSES,    PERF_COUNTER_RAWCOUNT_, 1.0, false, false, "Number of processes in the computer at the time of data collection." },
+    { "Threads",                K_SYS_THREADS,      PERF_COUNTER_RAWCOUNT_, 1.0, false, false, "Number of threads in the computer at the time of data collection." },
+    { "System Up Time",         K_SYS_UPTIME,       PERF_ELAPSED_TIME_,     1.0, false, false, "Elapsed time (in seconds) that the computer has been running since it was last started." },
+    { "Context Switches/sec",   K_SYS_CTXT_RATE,    PERF_COUNTER_COUNTER_,  1.0, false, true,  "Combined rate at which all processors on the computer are switched from one thread to another." },
+    { "System Calls/sec",       K_SYS_SYSCALL_RATE, PERF_COUNTER_COUNTER_,  1.0, false, true,  "Combined rate of calls to operating system service routines by all processes." },
+};
+
+static const counter_desc kProcessCounters[] = {
+    { "% Processor Time",      K_PROC_CPU_TIME,   PERF_100NSEC_TIMER_,          1.0, true,  true,  "Percentage of elapsed time that all of the threads of this process used the processor." },
+    { "ID Process",            K_PROC_PID,        PERF_COUNTER_RAWCOUNT_,       1.0, false, false, "Unique identifier of this process." },
+    { "Working Set",           K_PROC_WS,         PERF_COUNTER_LARGE_RAWCOUNT_, 1.0, false, false, "Current size, in bytes, of the Working Set of this process." },
+    { "Working Set - Private", K_PROC_WS_PRIV,    PERF_COUNTER_LARGE_RAWCOUNT_, 1.0, false, false, "Size of working set, in bytes, that is use for this process only." },
+    { "Private Bytes",         K_PROC_PRIV_BYTES, PERF_COUNTER_LARGE_RAWCOUNT_, 1.0, false, false, "Current size, in bytes, that this process has allocated that cannot be shared." },
+    { "Virtual Bytes",         K_PROC_VIRT_BYTES, PERF_COUNTER_LARGE_RAWCOUNT_, 1.0, false, false, "Current size, in bytes, of the virtual address space the process is using." },
+    { "Page File Bytes",       K_PROC_PF_BYTES,   PERF_COUNTER_LARGE_RAWCOUNT_, 1.0, false, false, "Current amount of virtual memory, in bytes, that this process has reserved for use in the paging file." },
+    { "Thread Count",          K_PROC_THREADS,    PERF_COUNTER_RAWCOUNT_,       1.0, false, false, "Number of threads currently active in this process." },
+    { "Handle Count",          K_PROC_HANDLES,    PERF_COUNTER_RAWCOUNT_,       1.0, false, false, "Total number of handles currently open by this process." },
+    { "Elapsed Time",          K_PROC_ELAPSED,    PERF_ELAPSED_TIME_,           1.0, false, false, "Total elapsed time, in seconds, that this process has been running." },
+};
+
+static const counter_desc kDiskCounters[] = {
+    { "% Disk Time",               K_DISK_TIME,        PERF_100NSEC_TIMER_,    1.0, true,  true,  "Percentage of elapsed time that the selected disk drive was busy servicing read or write requests." },
+    { "% Idle Time",               K_DISK_IDLE,        PERF_100NSEC_TIMER_,    1.0, true,  true,  "Percentage of time during the sample interval that the disk was idle." },
+    { "Disk Read Bytes/sec",       K_DISK_READ_BYTES,  PERF_COUNTER_COUNTER_,  1.0, false, true,  "Rate at which bytes are transferred from the disk during read operations." },
+    { "Disk Write Bytes/sec",      K_DISK_WRITE_BYTES, PERF_COUNTER_COUNTER_,  1.0, false, true,  "Rate at which bytes are transferred to the disk during write operations." },
+    { "Disk Bytes/sec",            K_DISK_TOTAL_BYTES, PERF_COUNTER_COUNTER_,  1.0, false, true,  "Rate bytes are transferred to or from the disk during write or read operations." },
+    { "Disk Reads/sec",            K_DISK_READS,       PERF_COUNTER_COUNTER_,  1.0, false, true,  "Rate of read operations on the disk." },
+    { "Disk Writes/sec",           K_DISK_WRITES,      PERF_COUNTER_COUNTER_,  1.0, false, true,  "Rate of write operations on the disk." },
+    { "Disk Transfers/sec",        K_DISK_TRANSFERS,   PERF_COUNTER_COUNTER_,  1.0, false, true,  "Rate of read and write operations on the disk." },
+    { "Current Disk Queue Length", K_DISK_QUEUE,       PERF_COUNTER_RAWCOUNT_, 1.0, false, false, "Number of requests outstanding on the disk at the time the performance data is collected." },
+};
+
+static const counter_desc kNetCounters[] = {
+    { "Bytes Total/sec",    K_NET_TOTAL_BYTES, PERF_COUNTER_COUNTER_, 1.0, false, true, "Rate at which bytes are sent and received over each network adapter." },
+    { "Bytes Received/sec", K_NET_RECV_BYTES,  PERF_COUNTER_COUNTER_, 1.0, false, true, "Rate at which bytes are received over each network adapter." },
+    { "Bytes Sent/sec",     K_NET_SENT_BYTES,  PERF_COUNTER_COUNTER_, 1.0, false, true, "Rate at which bytes are sent over each network adapter." },
+};
+
+static const object_desc kObjects[] = {
+    { "Processor",             true,  "% Processor Time",       kProcessorCounters, sizeof(kProcessorCounters) / sizeof(kProcessorCounters[0]) },
+    { "Processor Information", true,  "% Processor Time",       kProcessorCounters, sizeof(kProcessorCounters) / sizeof(kProcessorCounters[0]) },
+    { "Memory",                false, "Available Bytes",        kMemoryCounters,    sizeof(kMemoryCounters) / sizeof(kMemoryCounters[0]) },
+    { "System",                false, "Processor Queue Length", kSystemCounters,    sizeof(kSystemCounters) / sizeof(kSystemCounters[0]) },
+    { "Process",               true,  "% Processor Time",       kProcessCounters,   sizeof(kProcessCounters) / sizeof(kProcessCounters[0]) },
+    { "PhysicalDisk",          true,  "% Disk Time",            kDiskCounters,      sizeof(kDiskCounters) / sizeof(kDiskCounters[0]) },
+    { "LogicalDisk",           true,  "% Disk Time",            kDiskCounters,      sizeof(kDiskCounters) / sizeof(kDiskCounters[0]) },
+    { "Network Interface",     true,  "Bytes Total/sec",        kNetCounters,       sizeof(kNetCounters) / sizeof(kNetCounters[0]) },
+};
+
+const object_desc *find_object(const std::string &name)
+{
+    for (const auto &o : kObjects)
+        if (!strcasecmp(o.name, name.c_str())) return &o;
+    return nullptr;
+}
+
+const counter_desc *find_counter(const object_desc *obj, const std::string &name)
+{
+    if (!obj) return nullptr;
+    for (size_t i = 0; i < obj->num_counters; i++)
+        if (!strcasecmp(obj->counters[i].name, name.c_str())) return &obj->counters[i];
+    return nullptr;
+}
+
+/* ---- Linux /proc readers ---- */
+struct cpu_times {
+    uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    uint64_t total() const { return user + nice + sys + idle + iowait + irq + softirq + steal; }
+    uint64_t busy() const { return total() - (idle + iowait); }
+};
+
+struct proc_stat_snapshot {
+    cpu_times total_cpu;
+    std::vector<cpu_times> per_cpu;
+    uint64_t intr_total = 0;
+    uint64_t ctxt_total = 0;
+    bool valid = false;
+};
+
+proc_stat_snapshot read_proc_stat()
+{
+    proc_stat_snapshot snap;
+    FILE *f = fopen("/proc/stat", "re");
+    if (!f) return snap;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "cpu ", 4)) {
+            unsigned long long v[8] = {};
+            int n = sscanf(line + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                           &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+            if (n >= 4) {
+                snap.total_cpu = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] };
+                snap.valid = true;
+            }
+        } else if (!strncmp(line, "cpu", 3) && isdigit((unsigned char)line[3])) {
+            unsigned idx = 0;
+            unsigned long long v[8] = {};
+            int n = sscanf(line + 3, "%u %llu %llu %llu %llu %llu %llu %llu %llu",
+                           &idx, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+            if (n >= 5 && idx < 4096) {
+                if (snap.per_cpu.size() <= idx) snap.per_cpu.resize(idx + 1);
+                snap.per_cpu[idx] = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] };
+            }
+        } else if (!strncmp(line, "intr ", 5)) {
+            snap.intr_total = strtoull(line + 5, nullptr, 10);
+        } else if (!strncmp(line, "ctxt ", 5)) {
+            snap.ctxt_total = strtoull(line + 5, nullptr, 10);
+        }
+    }
+    fclose(f);
+    return snap;
+}
+
+uint64_t read_meminfo_bytes(const char *key)
 {
     FILE *f = fopen("/proc/meminfo", "re");
     if (!f) return 0;
-    char line[128]; uint64_t r = 0; size_t kl = strlen(key);
-    while (fgets(line, sizeof line, f))
-        if (!strncmp(line, key, kl) && line[kl] == ':') { r = strtoull(line + kl + 1, NULL, 10) * 1024; break; }
+    char line[128];
+    uint64_t r = 0;
+    size_t kl = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, key, kl) && line[kl] == ':') {
+            r = strtoull(line + kl + 1, nullptr, 10) * 1024ULL;
+            break;
+        }
+    }
     fclose(f);
     return r;
 }
-static double queue_length()
+
+uint64_t read_vmstat_val(const char *key)
 {
-    FILE *f = fopen("/proc/loadavg", "re");
+    FILE *f = fopen("/proc/vmstat", "re");
     if (!f) return 0;
-    double a, b, c; int running = 0, total = 0;
-    int n = fscanf(f, "%lf %lf %lf %d/%d", &a, &b, &c, &running, &total);
+    char line[128];
+    uint64_t r = 0;
+    size_t kl = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, key, kl) && line[kl] == ' ') {
+            r = strtoull(line + kl + 1, nullptr, 10);
+            break;
+        }
+    }
     fclose(f);
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    return n == 5 && running > cpus ? running - cpus : 0;
+    return r;
 }
 
-/* "\\machine\Object(instance)\Counter" -> kind */
-static bool parse(const char *p, kind *k, double *scale)
+double read_uptime_sec()
 {
-    *scale = 1;
-    if (p[0] == '\\' && p[1] == '\\') { p = strchr(p + 2, '\\'); if (!p) return false; }   /* a machine name: ours */
-    if (*p == '\\') p++;
-    const char *cs = strrchr(p, '\\');
-    if (!cs) return false;
-    std::string obj(p, cs - p), ctr(cs + 1);
-    std::string inst;
-    size_t lp = obj.find('(');
-    if (lp != std::string::npos) { inst = obj.substr(lp + 1, obj.find(')') - lp - 1); obj.resize(lp); }
-    auto eq = [](const std::string &a, const char *b) { return !strcasecmp(a.c_str(), b); };
-    if (eq(obj, "Processor") || eq(obj, "Processor Information")) {
-        if (!inst.empty() && !eq(inst, "_Total") && !eq(inst, "0,_Total")) return false;
-        if (eq(ctr, "% Processor Time") || eq(ctr, "% Processor Utility")) { *k = K_CPU; return true; }
-        if (eq(ctr, "% Idle Time")) { *k = K_IDLE; return true; }
-        return false;
-    }
-    if (eq(obj, "Memory")) {
-        if (eq(ctr, "Available Bytes")) { *k = K_AVAIL; return true; }
-        if (eq(ctr, "Available KBytes")) { *k = K_AVAIL; *scale = 1.0 / 1024; return true; }
-        if (eq(ctr, "Available MBytes")) { *k = K_AVAIL; *scale = 1.0 / (1024 * 1024); return true; }
-        if (eq(ctr, "Committed Bytes")) { *k = K_COMMITTED; return true; }
-        if (eq(ctr, "Commit Limit")) { *k = K_COMMIT_LIMIT; return true; }
-        return false;
-    }
-    if (eq(obj, "System") && eq(ctr, "Processor Queue Length")) { *k = K_QUEUE; return true; }
-    return false;
+    FILE *f = fopen("/proc/uptime", "re");
+    if (!f) return 0.0;
+    double up = 0.0;
+    if (fscanf(f, "%lf", &up) != 1) up = 0.0;
+    fclose(f);
+    return up;
 }
+
+void read_loadavg_tasks(int *running, int *total)
+{
+    *running = 0;
+    *total = 0;
+    FILE *f = fopen("/proc/loadavg", "re");
+    if (!f) return;
+    double a, b, c;
+    int r = 0, t = 0;
+    if (fscanf(f, "%lf %lf %lf %d/%d", &a, &b, &c, &r, &t) == 5) {
+        *running = r;
+        *total = t;
+    }
+    fclose(f);
+}
+
+struct proc_info {
+    pid_t pid = 0;
+    std::string name; /* instance name (deduplicated) */
+    uint64_t vm_size = 0;
+    uint64_t vm_rss = 0;
+    uint64_t rss_anon = 0;
+    uint64_t vm_data = 0;
+    uint64_t vm_swap = 0;
+    uint64_t utime = 0;
+    uint64_t stime = 0;
+    uint64_t start_ticks = 0;
+    uint32_t threads = 1;
+    uint32_t handles = 0;
+};
+
+std::string current_win_proc_name()
+{
+    if (tt_main_module && tt_main_module->name[0]) {
+        std::string n = tt_main_module->name;
+        if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".exe"))
+            n.resize(n.size() - 4);
+        if (!n.empty()) return n;
+    }
+    return "titania";
+}
+
+bool read_single_proc(pid_t pid, proc_info &pi, bool count_fds)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "re");
+    if (!f) return false;
+    char buf[1024];
+    size_t nr = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (!nr) return false;
+    buf[nr] = 0;
+
+    char *lp = strchr(buf, '(');
+    char *rp = strrchr(buf, ')');
+    if (!lp || !rp || rp <= lp) return false;
+    pi.pid = pid;
+    if (pid == getpid()) pi.name = current_win_proc_name();
+    else pi.name.assign(lp + 1, (size_t)(rp - lp - 1));
+
+    /* Fields after ') ': state(3), ppid(4), pgrp(5), session(6), tty(7), tpgid(8), flags(9),
+     * minflt(10), cminflt(11), majflt(12), cmajflt(13), utime(14), stime(15), cutime(16), cstime(17),
+     * priority(18), nice(19), num_threads(20), itrealvalue(21), starttime(22), vsize(23), rss(24) */
+    const char *p = rp + 1;
+    while (*p == ' ') p++;
+    unsigned long long ut = 0, st = 0, nthr = 1, startt = 0, vsize = 0;
+    long rss_pages = 0;
+    int field = 3;
+    while (*p && field <= 24) {
+        char *end = nullptr;
+        if (field == 3) {
+            while (*p && *p != ' ') p++;
+        } else {
+            unsigned long long val = strtoull(p, &end, 10);
+            if (end == p) break;
+            if (field == 14) ut = val;
+            else if (field == 15) st = val;
+            else if (field == 20) nthr = val;
+            else if (field == 22) startt = val;
+            else if (field == 23) vsize = val;
+            else if (field == 24) rss_pages = (long)val;
+            p = end;
+        }
+        while (*p == ' ') p++;
+        field++;
+    }
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    pi.utime = ut;
+    pi.stime = st;
+    pi.threads = (uint32_t)(nthr ? nthr : 1);
+    pi.start_ticks = startt;
+    pi.vm_size = vsize;
+    pi.vm_rss = rss_pages > 0 ? (uint64_t)rss_pages * (uint64_t)pgsz : 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE *sf = fopen(path, "re");
+    if (sf) {
+        char line[128];
+        while (fgets(line, sizeof(line), sf)) {
+            if (!strncmp(line, "RssAnon:", 8)) pi.rss_anon = strtoull(line + 8, nullptr, 10) * 1024ULL;
+            else if (!strncmp(line, "VmData:", 7)) pi.vm_data = strtoull(line + 7, nullptr, 10) * 1024ULL;
+            else if (!strncmp(line, "VmSwap:", 7)) pi.vm_swap = strtoull(line + 7, nullptr, 10) * 1024ULL;
+        }
+        fclose(sf);
+    }
+    if (!pi.rss_anon) pi.rss_anon = pi.vm_rss;
+    if (!pi.vm_data) pi.vm_data = pi.rss_anon;
+
+    if (count_fds) {
+        snprintf(path, sizeof(path), "/proc/%d/fd", (int)pid);
+        DIR *d = opendir(path);
+        if (d) {
+            uint32_t cnt = 0;
+            struct dirent *de;
+            while ((de = readdir(d)) != nullptr) {
+                if (de->d_name[0] != '.') cnt++;
+            }
+            closedir(d);
+            pi.handles = cnt;
+        }
+    }
+    return true;
+}
+
+std::vector<proc_info> enumerate_procs(bool include_details, size_t max_procs = 2048)
+{
+    std::vector<proc_info> out;
+    std::unordered_map<std::string, int> name_counts;
+    pid_t self_pid = getpid();
+    {
+        proc_info self_pi;
+        if (read_single_proc(self_pid, self_pi, include_details)) {
+            std::string lower = self_pi.name;
+            for (char &ch : lower) ch = (char)tolower((unsigned char)ch);
+            name_counts[lower]++;
+            out.push_back(std::move(self_pi));
+        }
+    }
+    DIR *d = opendir("/proc");
+    if (!d) return out;
+    struct dirent *de;
+    while ((de = readdir(d)) != nullptr && out.size() < max_procs) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        char *end = nullptr;
+        long pid = strtol(de->d_name, &end, 10);
+        if (!end || *end != 0 || pid <= 0 || pid == (long)self_pid) continue;
+        proc_info pi;
+        if (!read_single_proc((pid_t)pid, pi, false)) continue;
+        std::string lower = pi.name;
+        for (char &ch : lower) ch = (char)tolower((unsigned char)ch);
+        int idx = name_counts[lower]++;
+        if (idx > 0) pi.name += "#" + std::to_string(idx);
+        out.push_back(std::move(pi));
+    }
+    closedir(d);
+    return out;
+}
+
+struct disk_stat {
+    std::string name;
+    uint64_t reads = 0, writes = 0, read_bytes = 0, write_bytes = 0, io_ms = 0, in_flight = 0;
+};
+
+std::vector<disk_stat> read_diskstats()
+{
+    std::vector<disk_stat> out;
+    FILE *f = fopen("/proc/diskstats", "re");
+    if (!f) return out;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned maj = 0, min = 0;
+        char dev[64] = {};
+        unsigned long long rd = 0, rdm = 0, rds = 0, rdt = 0, wr = 0, wrm = 0, wrs = 0, wrt = 0, infl = 0, iot = 0;
+        int n = sscanf(line, " %u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &maj, &min, dev, &rd, &rdm, &rds, &rdt, &wr, &wrm, &wrs, &wrt, &infl, &iot);
+        if (n >= 13 && strncmp(dev, "loop", 4) != 0 && strncmp(dev, "ram", 3) != 0) {
+            disk_stat ds;
+            ds.name = dev;
+            ds.reads = rd;
+            ds.writes = wr;
+            ds.read_bytes = rds * 512ULL;
+            ds.write_bytes = wrs * 512ULL;
+            ds.in_flight = infl;
+            ds.io_ms = iot;
+            out.push_back(std::move(ds));
+            if (out.size() >= 32) break;
+        }
+    }
+    fclose(f);
+    return out;
+}
+
+struct net_stat {
+    std::string name;
+    uint64_t rx_bytes = 0, tx_bytes = 0;
+};
+
+std::vector<net_stat> read_netdev()
+{
+    std::vector<net_stat> out;
+    FILE *f = fopen("/proc/net/dev", "re");
+    if (!f) return out;
+    char line[512];
+    int lineno = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (++lineno <= 2) continue;
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = 0;
+        char *nm = line;
+        while (*nm == ' ' || *nm == '\t') nm++;
+        unsigned long long rx_b = 0, rx_p = 0, rx_e = 0, rx_d = 0, rx_f = 0, rx_fr = 0, rx_c = 0, rx_m = 0;
+        unsigned long long tx_b = 0;
+        if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &rx_b, &rx_p, &rx_e, &rx_d, &rx_f, &rx_fr, &rx_c, &rx_m, &tx_b) == 9) {
+            net_stat ns;
+            ns.name = nm;
+            ns.rx_bytes = rx_b;
+            ns.tx_bytes = tx_b;
+            out.push_back(std::move(ns));
+            if (out.size() >= 32) break;
+        }
+    }
+    fclose(f);
+    if (out.empty()) out.push_back({ "Loopback", 0, 0 });
+    return out;
+}
+
+std::vector<std::string> enumerate_instances_for_object(const std::string &obj_name)
+{
+    std::vector<std::string> insts;
+    if (!strcasecmp(obj_name.c_str(), "Processor") || !strcasecmp(obj_name.c_str(), "Processor Information")) {
+        insts.push_back("_Total");
+        proc_stat_snapshot st = read_proc_stat();
+        size_t ncpu = st.per_cpu.size();
+        if (!ncpu) {
+            long n = sysconf(_SC_NPROCESSORS_ONLN);
+            ncpu = n > 0 ? (size_t)n : 1;
+        }
+        for (size_t i = 0; i < ncpu; i++) insts.push_back(std::to_string(i));
+    } else if (!strcasecmp(obj_name.c_str(), "Process")) {
+        insts.push_back("_Total");
+        auto procs = enumerate_procs(false);
+        for (const auto &p : procs) insts.push_back(p.name);
+    } else if (!strcasecmp(obj_name.c_str(), "PhysicalDisk") || !strcasecmp(obj_name.c_str(), "LogicalDisk")) {
+        insts.push_back("_Total");
+        auto disks = read_diskstats();
+        for (const auto &dk : disks) insts.push_back(dk.name);
+    } else if (!strcasecmp(obj_name.c_str(), "Network Interface")) {
+        auto nets = read_netdev();
+        for (const auto &nt : nets) insts.push_back(nt.name);
+    }
+    return insts;
+}
+
+/* ---- Counter path parsing & formatting ---- */
+struct parsed_path {
+    std::string machine;
+    std::string object;
+    std::string instance;
+    std::string parent;
+    DWORD instance_index = 0;
+    bool has_instance = false;
+    std::string counter;
+};
+
+/* Parses "\\machine\Object(parent/inst#idx)\Counter" or "\Object(inst)\Counter" */
+bool parse_counter_path_syntax(const std::string &path, parsed_path &out)
+{
+    out = parsed_path{};
+    if (path.empty() || path[0] != '\\') return false;
+    size_t pos = 0;
+    if (path.size() >= 2 && path[1] == '\\') {
+        size_t next = path.find('\\', 2);
+        if (next == std::string::npos || next == 2) return false;
+        out.machine = path.substr(0, next); /* includes leading \\ */
+        pos = next + 1;
+    } else {
+        pos = 1;
+    }
+    if (pos >= path.size()) return false;
+
+    /* Find the separator between Object[(Instance)] and Counter.
+     * Parentheses may enclose '/' (parent/instance), but '\' separates object and counter. */
+    size_t lp = path.find('(', pos);
+    size_t slash = path.find('\\', pos);
+    if (lp != std::string::npos && (slash == std::string::npos || lp < slash)) {
+        size_t rp = path.find(')', lp + 1);
+        if (rp == std::string::npos || rp == lp + 1) return false; /* unclosed or empty () */
+        slash = path.find('\\', rp + 1);
+        if (slash != rp + 1) return false; /* must be immediately followed by '\' */
+        out.object = path.substr(pos, lp - pos);
+        std::string inst_raw = path.substr(lp + 1, rp - lp - 1);
+        out.has_instance = true;
+        size_t fslash = inst_raw.find('/');
+        if (fslash != std::string::npos) {
+            out.parent = inst_raw.substr(0, fslash);
+            inst_raw = inst_raw.substr(fslash + 1);
+        }
+        size_t hash = inst_raw.rfind('#');
+        if (hash != std::string::npos && hash + 1 < inst_raw.size()) {
+            char *end = nullptr;
+            unsigned long idx = strtoul(inst_raw.c_str() + hash + 1, &end, 10);
+            if (end && *end == 0) {
+                out.instance_index = (DWORD)idx;
+                inst_raw.resize(hash);
+            }
+        }
+        out.instance = inst_raw;
+    } else {
+        if (slash == std::string::npos) return false;
+        out.object = path.substr(pos, slash - pos);
+    }
+
+    if (out.object.empty() || slash + 1 >= path.size()) return false;
+    out.counter = path.substr(slash + 1);
+    if (out.counter.empty() || out.counter.find('\\') != std::string::npos) return false;
+    return true;
+}
+
+std::string build_counter_path_str(const std::string &machine, const std::string &object,
+                                   const std::string &parent, const std::string &instance,
+                                   DWORD idx, const std::string &counter)
+{
+    std::string r;
+    if (!machine.empty()) {
+        if (machine.size() < 2 || machine[0] != '\\' || machine[1] != '\\') r += "\\\\";
+        r += machine;
+    }
+    r += "\\";
+    r += object;
+    if (!instance.empty()) {
+        r += "(";
+        if (!parent.empty()) { r += parent; r += "/"; }
+        r += instance;
+        if (idx > 0 && idx != 0xFFFFFFFFu) { r += "#"; r += std::to_string(idx); }
+        r += ")";
+    }
+    r += "\\";
+    r += counter;
+    return r;
+}
+
+/* ---- Query & Counter objects ---- */
+struct inst_sample {
+    std::string name;
+    PDH_RAW_COUNTER_ prev = {};
+    PDH_RAW_COUNTER_ cur = {};
+    int samples = 0;
+};
+
+struct query;
+struct counter {
+    uint32_t magic = 0;
+    query *q = nullptr;
+    const object_desc *obj = nullptr;
+    const counter_desc *desc = nullptr;
+    parsed_path path;
+    std::string full_path;
+    DWORD_PTR user_data = 0;
+    LONG scale_factor = 0;
+    bool is_wildcard_inst = false;
+    std::vector<inst_sample> instances;
+};
+
+struct query {
+    uint32_t magic = 0;
+    DWORD_PTR user_data = 0;
+    std::vector<counter *> counters;
+    /* Background collection thread for PdhCollectQueryDataEx */
+    bool has_bg = false;
+    bool stop_bg = false;
+    DWORD bg_interval_sec = 0;
+    HANDLE bg_event = nullptr;
+    pthread_t bg_thread = 0;
+    pthread_cond_t bg_cond = PTHREAD_COND_INITIALIZER;
+};
+
+constexpr uint32_t QMAGIC = 0x51484450u;
+constexpr uint32_t CMAGIC = 0x43484450u;
 
 static pthread_mutex_t pdh_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<query *> live_queries;
 static std::unordered_set<counter *> live_counters;
+static DWORD default_realtime_source = DATA_SOURCE_REGISTRY_;
 
-static query *as_query_locked(void *h)
+query *as_query_locked(void *h)
 {
     if (!h) return nullptr;
     auto it = live_queries.find((query *)h);
     return it != live_queries.end() && (*it)->magic == QMAGIC ? *it : nullptr;
 }
-static counter *as_counter_locked(void *h)
+
+counter *as_counter_locked(void *h)
 {
     if (!h) return nullptr;
     auto it = live_counters.find((counter *)h);
     return it != live_counters.end() && (*it)->magic == CMAGIC ? *it : nullptr;
 }
 
+/* ---- Sampling & raw/formatted calculation ---- */
+struct collect_cache {
+    LONGLONG now_ft = 0;
+    bool have_stat = false;
+    proc_stat_snapshot stat;
+    bool have_procs = false;
+    std::vector<proc_info> procs;
+    bool have_disks = false;
+    std::vector<disk_stat> disks;
+    bool have_nets = false;
+    std::vector<net_stat> nets;
+    bool have_commit = false;
+    unsigned long long commit_ch = 0, commit_lim = 0;
+};
+
+bool sample_one_instance(const counter_desc *desc, const std::string &inst_name, collect_cache &cache, PDH_RAW_COUNTER_ &raw)
+{
+    raw = {};
+    raw.CStatus = PDH_CSTATUS_VALID_DATA_;
+    raw.TimeStamp = to_pdh_filetime(cache.now_ft);
+    raw.MultiCount = 1;
+
+    switch (desc->kind) {
+    case K_CPU_TIME:
+    case K_CPU_IDLE:
+    case K_CPU_USER:
+    case K_CPU_PRIV:
+    case K_CPU_IRQ:
+    case K_CPU_DPC:
+    case K_CPU_INTR_RATE: {
+        if (!cache.have_stat) { cache.stat = read_proc_stat(); cache.have_stat = true; }
+        if (!cache.stat.valid) { raw.CStatus = PDH_CSTATUS_INVALID_DATA_; return false; }
+        if (desc->kind == K_CPU_INTR_RATE) {
+            raw.FirstValue = (LONGLONG)cache.stat.intr_total;
+            raw.SecondValue = cache.now_ft;
+            return true;
+        }
+        const cpu_times *ct = &cache.stat.total_cpu;
+        if (!inst_name.empty() && strcasecmp(inst_name.c_str(), "_Total") != 0 && strcasecmp(inst_name.c_str(), "0,_Total") != 0) {
+            const char *s = inst_name.c_str();
+            const char *comma = strchr(s, ',');
+            if (comma) s = comma + 1;
+            char *end = nullptr;
+            unsigned long idx = strtoul(s, &end, 10);
+            if (!end || *end != 0 || idx >= cache.stat.per_cpu.size()) {
+                raw.CStatus = PDH_CSTATUS_NO_INSTANCE_;
+                return false;
+            }
+            ct = &cache.stat.per_cpu[idx];
+        }
+        uint64_t num = 0;
+        if (desc->kind == K_CPU_TIME) num = ct->busy();
+        else if (desc->kind == K_CPU_IDLE) num = ct->idle + ct->iowait;
+        else if (desc->kind == K_CPU_USER) num = ct->user + ct->nice;
+        else if (desc->kind == K_CPU_PRIV) num = ct->sys + ct->irq + ct->softirq;
+        else if (desc->kind == K_CPU_IRQ) num = ct->irq;
+        else if (desc->kind == K_CPU_DPC) num = ct->softirq;
+        raw.FirstValue = (LONGLONG)num;
+        raw.SecondValue = (LONGLONG)ct->total();
+        return true;
+    }
+    case K_MEM_AVAIL:
+        raw.FirstValue = (LONGLONG)read_meminfo_bytes("MemAvailable");
+        return true;
+    case K_MEM_COMMITTED:
+        if (!cache.have_commit) { tt_commit_kb(&cache.commit_ch, &cache.commit_lim); cache.have_commit = true; }
+        raw.FirstValue = (LONGLONG)(cache.commit_ch * 1024ULL);
+        return true;
+    case K_MEM_COMMIT_LIMIT:
+        if (!cache.have_commit) { tt_commit_kb(&cache.commit_ch, &cache.commit_lim); cache.have_commit = true; }
+        raw.FirstValue = (LONGLONG)(cache.commit_lim * 1024ULL);
+        return true;
+    case K_MEM_POOL_PAGED:
+        raw.FirstValue = (LONGLONG)read_meminfo_bytes("SReclaimable");
+        return true;
+    case K_MEM_POOL_NONPAGED:
+        raw.FirstValue = (LONGLONG)read_meminfo_bytes("SUnreclaim");
+        return true;
+    case K_MEM_PAGE_FAULTS:
+        raw.FirstValue = (LONGLONG)read_vmstat_val("pgfault");
+        raw.SecondValue = cache.now_ft;
+        return true;
+    case K_SYS_QUEUE: {
+        int running = 0, total = 0;
+        read_loadavg_tasks(&running, &total);
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        raw.FirstValue = (running > cpus && cpus > 0) ? (LONGLONG)(running - cpus) : 0;
+        return true;
+    }
+    case K_SYS_PROCESSES: {
+        if (!cache.have_procs) { cache.procs = enumerate_procs(false); cache.have_procs = true; }
+        raw.FirstValue = (LONGLONG)cache.procs.size();
+        return true;
+    }
+    case K_SYS_THREADS: {
+        int running = 0, total = 0;
+        read_loadavg_tasks(&running, &total);
+        raw.FirstValue = (LONGLONG)total;
+        return true;
+    }
+    case K_SYS_UPTIME:
+        raw.FirstValue = (LONGLONG)read_uptime_sec();
+        return true;
+    case K_SYS_CTXT_RATE:
+        if (!cache.have_stat) { cache.stat = read_proc_stat(); cache.have_stat = true; }
+        raw.FirstValue = (LONGLONG)cache.stat.ctxt_total;
+        raw.SecondValue = cache.now_ft;
+        return true;
+    case K_SYS_SYSCALL_RATE:
+        raw.FirstValue = 0;
+        raw.SecondValue = cache.now_ft;
+        return true;
+    case K_PROC_PID:
+    case K_PROC_WS:
+    case K_PROC_WS_PRIV:
+    case K_PROC_PRIV_BYTES:
+    case K_PROC_VIRT_BYTES:
+    case K_PROC_PF_BYTES:
+    case K_PROC_THREADS:
+    case K_PROC_HANDLES:
+    case K_PROC_CPU_TIME:
+    case K_PROC_ELAPSED: {
+        if (!cache.have_procs) { cache.procs = enumerate_procs(true); cache.have_procs = true; }
+        proc_info agg;
+        bool is_total = inst_name.empty() || !strcasecmp(inst_name.c_str(), "_Total");
+        bool matched = false;
+        if (is_total) {
+            matched = true;
+            for (const auto &p : cache.procs) {
+                agg.vm_rss += p.vm_rss;
+                agg.rss_anon += p.rss_anon;
+                agg.vm_data += p.vm_data;
+                agg.vm_size += p.vm_size;
+                agg.vm_swap += p.vm_swap;
+                agg.threads += p.threads;
+                agg.handles += p.handles;
+                agg.utime += p.utime;
+                agg.stime += p.stime;
+            }
+        } else {
+            for (const auto &p : cache.procs) {
+                if (!strcasecmp(p.name.c_str(), inst_name.c_str())) {
+                    agg = p;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) { raw.CStatus = PDH_CSTATUS_NO_INSTANCE_; return false; }
+        switch (desc->kind) {
+        case K_PROC_PID:        raw.FirstValue = (LONGLONG)agg.pid; break;
+        case K_PROC_WS:         raw.FirstValue = (LONGLONG)agg.vm_rss; break;
+        case K_PROC_WS_PRIV:    raw.FirstValue = (LONGLONG)agg.rss_anon; break;
+        case K_PROC_PRIV_BYTES: raw.FirstValue = (LONGLONG)agg.vm_data; break;
+        case K_PROC_VIRT_BYTES: raw.FirstValue = (LONGLONG)agg.vm_size; break;
+        case K_PROC_PF_BYTES:   raw.FirstValue = (LONGLONG)agg.vm_swap; break;
+        case K_PROC_THREADS:    raw.FirstValue = (LONGLONG)agg.threads; break;
+        case K_PROC_HANDLES:    raw.FirstValue = (LONGLONG)agg.handles; break;
+        case K_PROC_CPU_TIME: {
+            if (!cache.have_stat) { cache.stat = read_proc_stat(); cache.have_stat = true; }
+            raw.FirstValue = (LONGLONG)(agg.utime + agg.stime);
+            raw.SecondValue = (LONGLONG)cache.stat.total_cpu.total();
+            break;
+        }
+        case K_PROC_ELAPSED: {
+            long hz = sysconf(_SC_CLK_TCK);
+            if (hz <= 0) hz = 100;
+            double up = read_uptime_sec();
+            double start_s = (double)agg.start_ticks / (double)hz;
+            raw.FirstValue = (LONGLONG)(up > start_s ? up - start_s : 0.0);
+            break;
+        }
+        default: break;
+        }
+        return true;
+    }
+    case K_DISK_TIME:
+    case K_DISK_IDLE:
+    case K_DISK_READ_BYTES:
+    case K_DISK_WRITE_BYTES:
+    case K_DISK_TOTAL_BYTES:
+    case K_DISK_READS:
+    case K_DISK_WRITES:
+    case K_DISK_TRANSFERS:
+    case K_DISK_QUEUE: {
+        if (!cache.have_disks) { cache.disks = read_diskstats(); cache.have_disks = true; }
+        disk_stat agg;
+        bool is_total = inst_name.empty() || !strcasecmp(inst_name.c_str(), "_Total");
+        bool matched = is_total;
+        for (const auto &dk : cache.disks) {
+            if (is_total || !strcasecmp(dk.name.c_str(), inst_name.c_str())) {
+                agg.reads += dk.reads;
+                agg.writes += dk.writes;
+                agg.read_bytes += dk.read_bytes;
+                agg.write_bytes += dk.write_bytes;
+                agg.io_ms += dk.io_ms;
+                agg.in_flight += dk.in_flight;
+                matched = true;
+                if (!is_total) break;
+            }
+        }
+        if (!matched) { raw.CStatus = PDH_CSTATUS_NO_INSTANCE_; return false; }
+        switch (desc->kind) {
+        case K_DISK_TIME:        raw.FirstValue = (LONGLONG)agg.io_ms * 10000LL; raw.SecondValue = cache.now_ft; break;
+        case K_DISK_IDLE:        raw.FirstValue = (LONGLONG)agg.io_ms * 10000LL; raw.SecondValue = cache.now_ft; break;
+        case K_DISK_READ_BYTES:  raw.FirstValue = (LONGLONG)agg.read_bytes;  raw.SecondValue = cache.now_ft; break;
+        case K_DISK_WRITE_BYTES: raw.FirstValue = (LONGLONG)agg.write_bytes; raw.SecondValue = cache.now_ft; break;
+        case K_DISK_TOTAL_BYTES: raw.FirstValue = (LONGLONG)(agg.read_bytes + agg.write_bytes); raw.SecondValue = cache.now_ft; break;
+        case K_DISK_READS:       raw.FirstValue = (LONGLONG)agg.reads;  raw.SecondValue = cache.now_ft; break;
+        case K_DISK_WRITES:      raw.FirstValue = (LONGLONG)agg.writes; raw.SecondValue = cache.now_ft; break;
+        case K_DISK_TRANSFERS:   raw.FirstValue = (LONGLONG)(agg.reads + agg.writes); raw.SecondValue = cache.now_ft; break;
+        case K_DISK_QUEUE:       raw.FirstValue = (LONGLONG)agg.in_flight; break;
+        default: break;
+        }
+        return true;
+    }
+    case K_NET_TOTAL_BYTES:
+    case K_NET_RECV_BYTES:
+    case K_NET_SENT_BYTES: {
+        if (!cache.have_nets) { cache.nets = read_netdev(); cache.have_nets = true; }
+        net_stat agg;
+        bool matched = false;
+        for (const auto &nt : cache.nets) {
+            if (inst_name.empty() || !strcasecmp(nt.name.c_str(), inst_name.c_str())) {
+                agg = nt;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) { raw.CStatus = PDH_CSTATUS_NO_INSTANCE_; return false; }
+        if (desc->kind == K_NET_RECV_BYTES) raw.FirstValue = (LONGLONG)agg.rx_bytes;
+        else if (desc->kind == K_NET_SENT_BYTES) raw.FirstValue = (LONGLONG)agg.tx_bytes;
+        else raw.FirstValue = (LONGLONG)(agg.rx_bytes + agg.tx_bytes);
+        raw.SecondValue = cache.now_ft;
+        return true;
+    }
+    }
+    return false;
+}
+
+PDH_STATUS compute_formatted_from_raw(const counter_desc *desc, LONG scale_factor, DWORD fmt,
+                                      const PDH_RAW_COUNTER_ *r1, const PDH_RAW_COUNTER_ *r2,
+                                      PDH_FMT_COUNTERVALUE_ *out)
+{
+    if (!desc || !r1 || !out) return PDH_INVALID_ARGUMENT_;
+    if (r1->CStatus != PDH_CSTATUS_VALID_DATA_ && r1->CStatus != PDH_CSTATUS_NEW_DATA_) {
+        out->CStatus = r1->CStatus;
+        out->largeValue = 0;
+        return PDH_INVALID_DATA_;
+    }
+
+    double x = 0.0;
+    if (desc->needs_two_samples) {
+        if (!r2 || (r2->CStatus != PDH_CSTATUS_VALID_DATA_ && r2->CStatus != PDH_CSTATUS_NEW_DATA_)) {
+            out->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+            out->largeValue = 0;
+            return PDH_INVALID_DATA_;
+        }
+        LONGLONG dn = r1->FirstValue - r2->FirstValue;
+        LONGLONG dd = r1->SecondValue - r2->SecondValue;
+        if (dd <= 0) {
+            out->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+            out->largeValue = 0;
+            return PDH_INVALID_DATA_;
+        }
+        if (desc->is_percent) {
+            if (desc->kind == K_DISK_IDLE) {
+                double busy = 100.0 * (double)dn / (double)dd;
+                x = 100.0 - busy;
+            } else {
+                x = 100.0 * (double)dn / (double)dd;
+            }
+            if (!(fmt & PDH_FMT_NOCAP100_) && x > 100.0) x = 100.0;
+            if (x < 0.0) x = 0.0;
+        } else {
+            /* Per-second rate: SecondValue holds 100ns FILETIME ticks */
+            double dt_sec = (double)dd / 10000000.0;
+            x = dt_sec > 0.0 ? (double)dn / dt_sec : 0.0;
+            if (x < 0.0) x = 0.0;
+        }
+    } else {
+        x = (double)r1->FirstValue * desc->base_scale;
+    }
+
+    if (!(fmt & PDH_FMT_NOSCALE_) && scale_factor != 0) {
+        x *= pow(10.0, (double)scale_factor);
+    }
+    if (fmt & PDH_FMT_1000_) {
+        x *= 1000.0;
+    }
+
+    out->CStatus = PDH_CSTATUS_VALID_DATA_;
+    if (fmt & PDH_FMT_DOUBLE_) out->doubleValue = x;
+    else if (fmt & PDH_FMT_LARGE_) out->largeValue = (LONGLONG)x;
+    else out->longValue = (LONG)x;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+PDH_STATUS collect_query_locked(query *q, LONGLONG *out_time)
+{
+    LONGLONG now = now_filetime_100ns();
+    if (out_time) *out_time = now;
+    if (q->counters.empty()) return PDH_NO_DATA_;
+
+    collect_cache cache;
+    cache.now_ft = now;
+
+    for (counter *c : q->counters) {
+        if (c->is_wildcard_inst) {
+            std::vector<std::string> insts = enumerate_instances_for_object(c->obj->name);
+            std::unordered_map<std::string, inst_sample> prev_map;
+            for (auto &old : c->instances) prev_map[old.name] = old;
+            std::vector<inst_sample> updated;
+            updated.reserve(insts.size());
+            for (const auto &nm : insts) {
+                if (!wild_match_ci(c->path.instance.c_str(), nm.c_str())) continue;
+                inst_sample is;
+                auto it = prev_map.find(nm);
+                if (it != prev_map.end()) is = it->second;
+                else is.name = nm;
+                PDH_RAW_COUNTER_ r = {};
+                sample_one_instance(c->desc, nm, cache, r);
+                is.prev = is.cur;
+                is.cur = r;
+                is.samples++;
+                updated.push_back(std::move(is));
+            }
+            c->instances = std::move(updated);
+        } else {
+            if (c->instances.empty()) {
+                inst_sample is;
+                is.name = c->path.has_instance ? c->path.instance : "";
+                c->instances.push_back(std::move(is));
+            }
+            inst_sample &is = c->instances[0];
+            PDH_RAW_COUNTER_ r = {};
+            sample_one_instance(c->desc, is.name, cache, r);
+            is.prev = is.cur;
+            is.cur = r;
+            is.samples++;
+        }
+    }
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+void *bg_collect_thread_fn(void *arg)
+{
+    query *q = (query *)arg;
+    typedef BOOL (WINAPI *se_t)(HANDLE);
+    se_t set_event = (se_t)tt_builtin_lookup("kernel32", "SetEvent");
+    pthread_mutex_lock(&pdh_lock);
+    while (!q->stop_bg) {
+        if (q->bg_interval_sec == 0) {
+            pthread_cond_wait(&q->bg_cond, &pdh_lock);
+            continue;
+        }
+        struct timespec ts = {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        DWORD secs = std::min<DWORD>(q->bg_interval_sec, 86400u);
+        ts.tv_sec += (time_t)secs;
+        pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
+        if (q->stop_bg || q->bg_interval_sec == 0) continue;
+        collect_query_locked(q, nullptr);
+        HANDLE ev = q->bg_event;
+        pthread_mutex_unlock(&pdh_lock);
+        if (ev && set_event) set_event(ev);
+        pthread_mutex_lock(&pdh_lock);
+    }
+    pthread_mutex_unlock(&pdh_lock);
+    return nullptr;
+}
+
+/* ---- Path validation helper ---- */
+PDH_STATUS validate_path_str(const std::string &path_str, const object_desc **out_obj,
+                             const counter_desc **out_desc, parsed_path *out_pp, bool collapse_no_obj)
+{
+    if (path_str.empty()) return PDH_INVALID_ARGUMENT_;
+    parsed_path pp;
+    if (!parse_counter_path_syntax(path_str, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
+    if (!is_local_machine(pp.machine)) return PDH_CSTATUS_NO_MACHINE_;
+    const object_desc *obj = find_object(pp.object);
+    if (!obj) return collapse_no_obj ? PDH_CSTATUS_NO_COUNTER_ : PDH_CSTATUS_NO_OBJECT_;
+    const counter_desc *desc = find_counter(obj, pp.counter);
+    if (!desc) return PDH_CSTATUS_NO_COUNTER_;
+    if (pp.has_instance && !obj->has_instances) return PDH_CSTATUS_NO_COUNTER_;
+    if (out_obj) *out_obj = obj;
+    if (out_desc) *out_desc = desc;
+    if (out_pp) *out_pp = std::move(pp);
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+} // namespace
+
+/* ================================================================== Exported PDH APIs */
+
+static WINAPI PDH_STATUS tt_PdhGetDllVersion(DWORD *ver)
+{
+    if (!ver || !tt_mem_writable(ver, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    *ver = PDH_VERSION_;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
 static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void **out)
 {
-    (void)user;
-    if (!out) return PDH_INVALID_ARGUMENT;
-    if (src && *src) return (PDH_STATUS)0x800007D0;   /* PDH_CSTATUS_NO_MACHINE: log files are not supported */
-    query *q = new query(); q->magic = QMAGIC;
-    { tt::ScopedLock l(pdh_lock); live_queries.insert(q); }
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
+    if (src) {
+        std::string s;
+        if (!read_guest_str_w(src, s)) return PDH_INVALID_ARGUMENT_;
+        if (!s.empty()) return PDH_CSTATUS_NO_MACHINE_; /* log files not supported */
+    }
+    query *q = new query();
+    q->magic = QMAGIC;
+    q->user_data = user;
+    {
+        tt::ScopedLock l(pdh_lock);
+        live_queries.insert(q);
+    }
     *out = q;
-    return 0;
+    return PDH_CSTATUS_VALID_DATA_;
 }
+
 static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void **out)
-{ return tt_PdhOpenQueryW(src && *src ? (const WCHAR *)u"x" : NULL, user, out); }
-static PDH_STATUS add_counter(void *hq, const char *path, void **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
+    if (src) {
+        std::string s;
+        if (!read_guest_str_a(src, s)) return PDH_INVALID_ARGUMENT_;
+        if (!s.empty()) return PDH_CSTATUS_NO_MACHINE_;
+    }
+    query *q = new query();
+    q->magic = QMAGIC;
+    q->user_data = user;
+    {
+        tt::ScopedLock l(pdh_lock);
+        live_queries.insert(q);
+    }
+    *out = q;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_PTR user, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(hq);
-    if (!q) return PDH_INVALID_HANDLE;
-    if (!path || !out) return PDH_INVALID_ARGUMENT;
-    kind k; double scale;
-    if (!parse(path, &k, &scale)) return PDH_CSTATUS_NO_COUNTER;
-    counter *c = new counter(); c->magic = CMAGIC; c->q = q; c->k = k; c->scale = scale;
+    if (!q) return PDH_INVALID_HANDLE_;
+
+    const object_desc *obj = nullptr;
+    const counter_desc *desc = nullptr;
+    parsed_path pp;
+    /* collapse_no_obj=true preserves PDH_CSTATUS_NO_COUNTER for unknown \Nonsense\Nothing */
+    PDH_STATUS st = validate_path_str(path_str, &obj, &desc, &pp, true);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+
+    counter *c = new counter();
+    c->magic = CMAGIC;
+    c->q = q;
+    c->obj = obj;
+    c->desc = desc;
+    c->path = std::move(pp);
+    c->full_path = path_str;
+    c->user_data = user;
+    c->is_wildcard_inst = c->path.has_instance &&
+        (c->path.instance.find('*') != std::string::npos || c->path.instance.find('?') != std::string::npos);
     q->counters.push_back(c);
     live_counters.insert(c);
     *out = c;
-    return 0;
+    return PDH_CSTATUS_VALID_DATA_;
 }
+
 static WINAPI PDH_STATUS tt_PdhAddCounterW(void *q, const WCHAR *path, DWORD_PTR user, void **out)
-{ (void)user; tt::U8 p(path); return add_counter(q, p.c_str(), out); }
+{
+    std::string s;
+    if (!read_guest_str_w(path, s)) return PDH_INVALID_ARGUMENT_;
+    return add_counter_impl(q, s, user, out);
+}
+
 static WINAPI PDH_STATUS tt_PdhAddCounterA(void *q, const char *path, DWORD_PTR user, void **out)
-{ (void)user; return add_counter(q, path, out); }
+{
+    std::string s;
+    if (!read_guest_str_a(path, s)) return PDH_INVALID_ARGUMENT_;
+    return add_counter_impl(q, s, user, out);
+}
+
 static WINAPI PDH_STATUS tt_PdhAddEnglishCounterW(void *q, const WCHAR *path, DWORD_PTR user, void **out)
-{ (void)user; tt::U8 p(path); return add_counter(q, p.c_str(), out); }
+{
+    return tt_PdhAddCounterW(q, path, user, out);
+}
+
 static WINAPI PDH_STATUS tt_PdhAddEnglishCounterA(void *q, const char *path, DWORD_PTR user, void **out)
-{ (void)user; return add_counter(q, path, out); }
+{
+    return tt_PdhAddCounterA(q, path, user, out);
+}
+
 static WINAPI PDH_STATUS tt_PdhValidatePathW(const WCHAR *path)
-{ tt::U8 p(path); kind k; double s; return p.c_str() && parse(p.c_str(), &k, &s) ? 0 : PDH_CSTATUS_NO_COUNTER; }
+{
+    std::string s;
+    if (!read_guest_str_w(path, s)) return PDH_INVALID_ARGUMENT_;
+    return validate_path_str(s, nullptr, nullptr, nullptr, false);
+}
+
 static WINAPI PDH_STATUS tt_PdhValidatePathA(const char *path)
-{ kind k; double s; return path && parse(path, &k, &s) ? 0 : PDH_CSTATUS_NO_COUNTER; }
+{
+    std::string s;
+    if (!read_guest_str_a(path, s)) return PDH_INVALID_ARGUMENT_;
+    return validate_path_str(s, nullptr, nullptr, nullptr, false);
+}
+
+static WINAPI PDH_STATUS tt_PdhValidatePathExW(void *hDataSource, const WCHAR *path)
+{
+    if (hDataSource != nullptr && hDataSource != (void *)(LONG_PTR)-1) return PDH_INVALID_HANDLE_;
+    return tt_PdhValidatePathW(path);
+}
+
+static WINAPI PDH_STATUS tt_PdhValidatePathExA(void *hDataSource, const char *path)
+{
+    if (hDataSource != nullptr && hDataSource != (void *)(LONG_PTR)-1) return PDH_INVALID_HANDLE_;
+    return tt_PdhValidatePathA(path);
+}
+
+static WINAPI PDH_STATUS tt_PdhBindInputDataSourceA(void **phDataSource, const char *log_list)
+{
+    if (!phDataSource || !tt_mem_writable(phDataSource, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
+    bool present = false;
+    std::string s;
+    if (!read_opt_guest_str_a(log_list, present, s)) return PDH_INVALID_ARGUMENT_;
+    if (!present || s.empty()) {
+        *phDataSource = nullptr; /* H_REALTIME_DATASOURCE */
+        return PDH_CSTATUS_VALID_DATA_;
+    }
+    char *u = tt_win_to_unix(s.c_str());
+    bool exists = u && access(u, F_OK) == 0;
+    free(u);
+    return exists ? PDH_UNKNOWN_LOG_FORMAT_ : PDH_FILE_NOT_FOUND_;
+}
+
+static WINAPI PDH_STATUS tt_PdhBindInputDataSourceW(void **phDataSource, const WCHAR *log_list)
+{
+    if (!phDataSource || !tt_mem_writable(phDataSource, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
+    bool present = false;
+    std::string s;
+    if (!read_opt_guest_str_w(log_list, present, s)) return PDH_INVALID_ARGUMENT_;
+    if (!present || s.empty()) {
+        *phDataSource = nullptr;
+        return PDH_CSTATUS_VALID_DATA_;
+    }
+    char *u = tt_win_to_unix(s.c_str());
+    bool exists = u && access(u, F_OK) == 0;
+    free(u);
+    return exists ? PDH_UNKNOWN_LOG_FORMAT_ : PDH_FILE_NOT_FOUND_;
+}
+
+static WINAPI PDH_STATUS tt_PdhConnectMachineA(const char *machine)
+{
+    bool present = false;
+    std::string s;
+    if (!read_opt_guest_str_a(machine, present, s)) return PDH_INVALID_ARGUMENT_;
+    return is_local_machine(s) ? PDH_CSTATUS_VALID_DATA_ : PDH_CSTATUS_NO_MACHINE_;
+}
+
+static WINAPI PDH_STATUS tt_PdhConnectMachineW(const WCHAR *machine)
+{
+    bool present = false;
+    std::string s;
+    if (!read_opt_guest_str_w(machine, present, s)) return PDH_INVALID_ARGUMENT_;
+    return is_local_machine(s) ? PDH_CSTATUS_VALID_DATA_ : PDH_CSTATUS_NO_MACHINE_;
+}
+
+static WINAPI PDH_STATUS tt_PdhSetDefaultRealTimeDataSource(DWORD src_id)
+{
+    if (src_id != DATA_SOURCE_REGISTRY_ && src_id != DATA_SOURCE_WBEM_) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    default_realtime_source = src_id;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhMakeCounterPathA(PDH_COUNTER_PATH_ELEMENTS_T<char> *el, char *buf, DWORD *pcch, DWORD flags)
+{
+    if (!el || !pcch || !tt_mem_readable(el, sizeof(*el))) return PDH_INVALID_ARGUMENT_;
+    if (flags & ~3u) return PDH_INVALID_ARGUMENT_;
+    bool hm = false, hi = false, hp = false;
+    std::string mach, obj, inst, parent, ctr;
+    if (!read_opt_guest_str_a(el->szMachineName, hm, mach) ||
+        !read_guest_str_a(el->szObjectName, obj) || obj.empty() ||
+        !read_opt_guest_str_a(el->szInstanceName, hi, inst) ||
+        !read_opt_guest_str_a(el->szParentInstance, hp, parent) ||
+        !read_guest_str_a(el->szCounterName, ctr) || ctr.empty())
+        return PDH_INVALID_ARGUMENT_;
+    std::string full = build_counter_path_str(mach, obj, parent, inst, el->dwInstanceIndex, ctr);
+    return copy_string_out_a(full, buf, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhMakeCounterPathW(PDH_COUNTER_PATH_ELEMENTS_T<WCHAR> *el, WCHAR *buf, DWORD *pcch, DWORD flags)
+{
+    if (!el || !pcch || !tt_mem_readable(el, sizeof(*el))) return PDH_INVALID_ARGUMENT_;
+    if (flags & ~3u) return PDH_INVALID_ARGUMENT_;
+    bool hm = false, hi = false, hp = false;
+    std::string mach, obj, inst, parent, ctr;
+    if (!read_opt_guest_str_w(el->szMachineName, hm, mach) ||
+        !read_guest_str_w(el->szObjectName, obj) || obj.empty() ||
+        !read_opt_guest_str_w(el->szInstanceName, hi, inst) ||
+        !read_opt_guest_str_w(el->szParentInstance, hp, parent) ||
+        !read_guest_str_w(el->szCounterName, ctr) || ctr.empty())
+        return PDH_INVALID_ARGUMENT_;
+    std::string full = build_counter_path_str(mach, obj, parent, inst, el->dwInstanceIndex, ctr);
+    return copy_string_out_w(full, buf, pcch);
+}
+
+template <class C>
+static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNTER_PATH_ELEMENTS_T<C> *el,
+                                          DWORD *pdwBufferSize, DWORD flags)
+{
+    if (!pdwBufferSize || !tt_mem_writable(pdwBufferSize, sizeof(DWORD)) || flags != 0)
+        return PDH_INVALID_ARGUMENT_;
+    parsed_path pp;
+    if (!parse_counter_path_syntax(path_str, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
+
+    constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
+    auto str_bytes = [&](const std::string &s, bool include) -> size_t {
+        if (!include) return 0;
+        return (encoded_len_chars(s, wide) + 1) * sizeof(C);
+    };
+    size_t need = sizeof(PDH_COUNTER_PATH_ELEMENTS_T<C>);
+    need += str_bytes(pp.machine, !pp.machine.empty());
+    need += str_bytes(pp.object, true);
+    need += str_bytes(pp.instance, pp.has_instance);
+    need += str_bytes(pp.parent, !pp.parent.empty());
+    need += str_bytes(pp.counter, true);
+    if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
+
+    DWORD cap = *pdwBufferSize;
+    if (!el || cap < (DWORD)need) {
+        *pdwBufferSize = (DWORD)need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(el, need)) return PDH_INVALID_ARGUMENT_;
+
+    memset(el, 0, sizeof(*el));
+    el->dwInstanceIndex = pp.instance_index;
+    uint8_t *dst = (uint8_t *)(el + 1);
+    auto emit = [&](const std::string &s, bool include) -> C * {
+        if (!include) return nullptr;
+        C *ret = (C *)dst;
+        if constexpr (sizeof(C) == 1) {
+            memcpy(dst, s.c_str(), s.size() + 1);
+            dst += s.size() + 1;
+        } else {
+            std::basic_string<WCHAR> w = to_u16(s);
+            if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
+            ((WCHAR *)dst)[w.size()] = 0;
+            dst += (w.size() + 1) * sizeof(WCHAR);
+        }
+        return ret;
+    };
+    el->szMachineName    = emit(pp.machine, !pp.machine.empty());
+    el->szObjectName     = emit(pp.object, true);
+    el->szInstanceName   = emit(pp.instance, pp.has_instance);
+    el->szParentInstance = emit(pp.parent, !pp.parent.empty());
+    el->szCounterName    = emit(pp.counter, true);
+    *pdwBufferSize = (DWORD)need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhParseCounterPathA(const char *path, PDH_COUNTER_PATH_ELEMENTS_T<char> *el, DWORD *sz, DWORD flags)
+{
+    std::string s;
+    if (!read_guest_str_a(path, s)) return PDH_INVALID_ARGUMENT_;
+    return parse_counter_path_impl<char>(s, el, sz, flags);
+}
+
+static WINAPI PDH_STATUS tt_PdhParseCounterPathW(const WCHAR *path, PDH_COUNTER_PATH_ELEMENTS_T<WCHAR> *el, DWORD *sz, DWORD flags)
+{
+    std::string s;
+    if (!read_guest_str_w(path, s)) return PDH_INVALID_ARGUMENT_;
+    return parse_counter_path_impl<WCHAR>(s, el, sz, flags);
+}
+
+static WINAPI PDH_STATUS tt_PdhLookupPerfIndexByNameA(const char *machine, const char *name, DWORD *out_idx)
+{
+    if (!out_idx || !tt_mem_writable(out_idx, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    bool hm = false;
+    std::string m, nm;
+    if (!read_opt_guest_str_a(machine, hm, m) || !read_guest_str_a(name, nm) || nm.empty())
+        return PDH_INVALID_ARGUMENT_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    for (const auto &e : kPerfIndexTable) {
+        if (!strcasecmp(e.name, nm.c_str())) {
+            *out_idx = e.index;
+            return PDH_CSTATUS_VALID_DATA_;
+        }
+    }
+    return PDH_STRING_NOT_FOUND_;
+}
+
+static WINAPI PDH_STATUS tt_PdhLookupPerfIndexByNameW(const WCHAR *machine, const WCHAR *name, DWORD *out_idx)
+{
+    if (!out_idx || !tt_mem_writable(out_idx, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    bool hm = false;
+    std::string m, nm;
+    if (!read_opt_guest_str_w(machine, hm, m) || !read_guest_str_w(name, nm) || nm.empty())
+        return PDH_INVALID_ARGUMENT_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    for (const auto &e : kPerfIndexTable) {
+        if (!strcasecmp(e.name, nm.c_str())) {
+            *out_idx = e.index;
+            return PDH_CSTATUS_VALID_DATA_;
+        }
+    }
+    return PDH_STRING_NOT_FOUND_;
+}
+
+static WINAPI PDH_STATUS tt_PdhLookupPerfNameByIndexA(const char *machine, DWORD idx, char *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    bool hm = false;
+    std::string m;
+    if (!read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    for (const auto &e : kPerfIndexTable) {
+        if (e.index == idx) return copy_string_out_a(e.name, buf, pcch);
+    }
+    return PDH_INVALID_ARGUMENT_;
+}
+
+static WINAPI PDH_STATUS tt_PdhLookupPerfNameByIndexW(const WCHAR *machine, DWORD idx, WCHAR *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    bool hm = false;
+    std::string m;
+    if (!read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    for (const auto &e : kPerfIndexTable) {
+        if (e.index == idx) return copy_string_out_w(e.name, buf, pcch);
+    }
+    return PDH_INVALID_ARGUMENT_;
+}
+
+static WINAPI PDH_STATUS tt_PdhEnumObjectsA(const char *src, const char *machine, char *list, DWORD *pcch, DWORD detail, BOOL refresh)
+{
+    (void)detail; (void)refresh;
+    bool hs = false, hm = false;
+    std::string s, m;
+    if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    std::vector<std::string> objs;
+    for (const auto &o : kObjects) objs.emplace_back(o.name);
+    return copy_multistr_out_a(objs, list, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhEnumObjectsW(const WCHAR *src, const WCHAR *machine, WCHAR *list, DWORD *pcch, DWORD detail, BOOL refresh)
+{
+    (void)detail; (void)refresh;
+    bool hs = false, hm = false;
+    std::string s, m;
+    if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    std::vector<std::string> objs;
+    for (const auto &o : kObjects) objs.emplace_back(o.name);
+    return copy_multistr_out_w(objs, list, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhEnumObjectItemsA(const char *src, const char *machine, const char *obj_name,
+                                                char *ctr_list, DWORD *ctr_len, char *inst_list, DWORD *inst_len,
+                                                DWORD detail, DWORD flags)
+{
+    (void)detail;
+    if (flags != 0 || (ctr_list && !ctr_len) || (inst_list && !inst_len)) return PDH_INVALID_ARGUMENT_;
+    bool hs = false, hm = false;
+    std::string s, m, on;
+    if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m) ||
+        !read_guest_str_a(obj_name, on) || on.empty())
+        return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    const object_desc *obj = find_object(on);
+    if (!obj) return PDH_CSTATUS_NO_OBJECT_;
+
+    std::vector<std::string> ctrs;
+    for (size_t i = 0; i < obj->num_counters; i++) ctrs.emplace_back(obj->counters[i].name);
+    std::vector<std::string> insts = obj->has_instances ? enumerate_instances_for_object(obj->name) : std::vector<std::string>{};
+
+    bool more = false;
+    if (ctr_len) {
+        if (!tt_mem_writable(ctr_len, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+        PDH_STATUS r = copy_multistr_out_a(ctrs, ctr_list, ctr_len);
+        if (r == PDH_MORE_DATA_) more = true;
+        else if (r != PDH_CSTATUS_VALID_DATA_) return r;
+    }
+    if (inst_len) {
+        if (!tt_mem_writable(inst_len, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+        if (!obj->has_instances) {
+            *inst_len = 0;
+        } else {
+            PDH_STATUS r = copy_multistr_out_a(insts, inst_list, inst_len);
+            if (r == PDH_MORE_DATA_) more = true;
+            else if (r != PDH_CSTATUS_VALID_DATA_) return r;
+        }
+    }
+    return more ? PDH_MORE_DATA_ : PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhEnumObjectItemsW(const WCHAR *src, const WCHAR *machine, const WCHAR *obj_name,
+                                                WCHAR *ctr_list, DWORD *ctr_len, WCHAR *inst_list, DWORD *inst_len,
+                                                DWORD detail, DWORD flags)
+{
+    (void)detail;
+    if (flags != 0 || (ctr_list && !ctr_len) || (inst_list && !inst_len)) return PDH_INVALID_ARGUMENT_;
+    bool hs = false, hm = false;
+    std::string s, m, on;
+    if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m) ||
+        !read_guest_str_w(obj_name, on) || on.empty())
+        return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    const object_desc *obj = find_object(on);
+    if (!obj) return PDH_CSTATUS_NO_OBJECT_;
+
+    std::vector<std::string> ctrs;
+    for (size_t i = 0; i < obj->num_counters; i++) ctrs.emplace_back(obj->counters[i].name);
+    std::vector<std::string> insts = obj->has_instances ? enumerate_instances_for_object(obj->name) : std::vector<std::string>{};
+
+    bool more = false;
+    if (ctr_len) {
+        if (!tt_mem_writable(ctr_len, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+        PDH_STATUS r = copy_multistr_out_w(ctrs, ctr_list, ctr_len);
+        if (r == PDH_MORE_DATA_) more = true;
+        else if (r != PDH_CSTATUS_VALID_DATA_) return r;
+    }
+    if (inst_len) {
+        if (!tt_mem_writable(inst_len, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+        if (!obj->has_instances) {
+            *inst_len = 0;
+        } else {
+            PDH_STATUS r = copy_multistr_out_w(insts, inst_list, inst_len);
+            if (r == PDH_MORE_DATA_) more = true;
+            else if (r != PDH_CSTATUS_VALID_DATA_) return r;
+        }
+    }
+    return more ? PDH_MORE_DATA_ : PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS expand_wildcard_paths(const std::string &wild_path, DWORD flags, std::vector<std::string> &out)
+{
+    parsed_path pp;
+    if (!parse_counter_path_syntax(wild_path, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
+    if (!is_local_machine(pp.machine)) return PDH_CSTATUS_NO_MACHINE_;
+
+    bool matched_obj = false;
+    for (const auto &o : kObjects) {
+        if (!wild_match_ci(pp.object.c_str(), o.name)) continue;
+        matched_obj = true;
+
+        std::vector<std::string> insts;
+        if (o.has_instances && pp.has_instance) {
+            if (flags & PDH_NOEXPANDINSTANCES_) {
+                insts.push_back(pp.instance);
+            } else {
+                auto all_insts = enumerate_instances_for_object(o.name);
+                for (const auto &inm : all_insts)
+                    if (wild_match_ci(pp.instance.c_str(), inm.c_str())) insts.push_back(inm);
+            }
+        } else if (!o.has_instances && !pp.has_instance) {
+            insts.push_back("");
+        } else {
+            continue;
+        }
+
+        std::vector<std::string> ctrs;
+        if (flags & PDH_NOEXPANDCOUNTERS_) {
+            ctrs.push_back(pp.counter);
+        } else {
+            for (size_t i = 0; i < o.num_counters; i++)
+                if (wild_match_ci(pp.counter.c_str(), o.counters[i].name))
+                    ctrs.emplace_back(o.counters[i].name);
+        }
+
+        for (const auto &inm : insts) {
+            for (const auto &cnm : ctrs) {
+                out.push_back(build_counter_path_str(pp.machine, o.name, pp.parent, inm, pp.instance_index, cnm));
+            }
+        }
+    }
+    if (!matched_obj) return PDH_CSTATUS_NO_OBJECT_;
+    if (out.empty()) return PDH_CSTATUS_NO_COUNTER_;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhExpandWildCardPathA(const char *src, const char *wild, char *out_list, DWORD *pcch, DWORD flags)
+{
+    bool hs = false;
+    std::string s, w;
+    if (!read_opt_guest_str_a(src, hs, s) || !read_guest_str_a(wild, w) || !pcch) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    std::vector<std::string> expanded;
+    PDH_STATUS st = expand_wildcard_paths(w, flags, expanded);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    return copy_multistr_out_a(expanded, out_list, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhExpandWildCardPathW(const WCHAR *src, const WCHAR *wild, WCHAR *out_list, DWORD *pcch, DWORD flags)
+{
+    bool hs = false;
+    std::string s, w;
+    if (!read_opt_guest_str_w(src, hs, s) || !read_guest_str_w(wild, w) || !pcch) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    std::vector<std::string> expanded;
+    PDH_STATUS st = expand_wildcard_paths(w, flags, expanded);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    return copy_multistr_out_w(expanded, out_list, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhExpandCounterPathA(const char *wild, char *out_list, DWORD *pcch)
+{
+    return tt_PdhExpandWildCardPathA(nullptr, wild, out_list, pcch, 0);
+}
+
+static WINAPI PDH_STATUS tt_PdhExpandCounterPathW(const WCHAR *wild, WCHAR *out_list, DWORD *pcch)
+{
+    return tt_PdhExpandWildCardPathW(nullptr, wild, out_list, pcch, 0);
+}
 
 static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
 {
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(hq);
-    if (!q) return PDH_INVALID_HANDLE;
-    cpu_sample cpu = {}; bool have_cpu = false;
-    for (counter *c : q->counters) {
-        switch (c->k) {
-        case K_CPU: case K_IDLE:
-            if (!have_cpu) have_cpu = cpu_read(&cpu);
-            c->prev = c->cur; c->cur = cpu; c->samples++;
-            break;
-        case K_AVAIL: c->value = (double)meminfo("MemAvailable"); c->samples++; break;
-        /* the charge and limit SystemPerformanceInformation reports (bug: Linux' CommitLimit, an
-         * overcommit-ratio figure that can stand below the charge) */
-        case K_COMMITTED: { unsigned long long ch; tt_commit_kb(&ch, nullptr); c->value = (double)ch * 1024; c->samples++; break; }
-        case K_COMMIT_LIMIT: { unsigned long long li; tt_commit_kb(nullptr, &li); c->value = (double)li * 1024; c->samples++; break; }
-        case K_QUEUE: c->value = queue_length(); c->samples++; break;
+    if (!q) return PDH_INVALID_HANDLE_;
+    return collect_query_locked(q, nullptr);
+}
+
+static WINAPI PDH_STATUS tt_PdhCollectQueryDataWithTime(void *hq, LONGLONG *pllTimeStamp)
+{
+    if (!pllTimeStamp || !tt_mem_writable(pllTimeStamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    query *q = as_query_locked(hq);
+    if (!q) return PDH_INVALID_HANDLE_;
+    LONGLONG ts = 0;
+    PDH_STATUS st = collect_query_locked(q, &ts);
+    *pllTimeStamp = ts;
+    return st;
+}
+
+static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, HANDLE hNewDataEvent)
+{
+    PDH_STATUS st = PDH_CSTATUS_VALID_DATA_;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q) return PDH_INVALID_HANDLE_;
+        st = collect_query_locked(q, nullptr);
+        if (st == PDH_CSTATUS_VALID_DATA_) {
+            q->bg_interval_sec = interval_sec;
+            q->bg_event = hNewDataEvent;
+            if (interval_sec > 0 && !q->has_bg) {
+                q->stop_bg = false;
+                if (pthread_create(&q->bg_thread, nullptr, bg_collect_thread_fn, q) == 0)
+                    q->has_bg = true;
+            } else if (q->has_bg) {
+                pthread_cond_signal(&q->bg_cond);
+            }
         }
     }
-    return 0;
+    if (st == PDH_CSTATUS_VALID_DATA_ && hNewDataEvent) {
+        typedef BOOL (WINAPI *se_t)(HANDLE);
+        if (se_t set_event = (se_t)tt_builtin_lookup("kernel32", "SetEvent"))
+            set_event(hNewDataEvent);
+    }
+    return st;
 }
+
 static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWORD *type, PDH_FMT_COUNTERVALUE_ *v)
 {
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
+    if (type && !tt_mem_writable(type, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE;
-    if (!v) return PDH_INVALID_ARGUMENT;
-    if (type) *type = 0;
-    double x;
-    if (c->k == K_CPU || c->k == K_IDLE) {
-        uint64_t dt = c->cur.total - c->prev.total;
-        if (c->samples < 2 || !dt) { v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA; v->largeValue = 0; return PDH_INVALID_DATA; }
-        x = 100.0 * (double)(c->cur.busy - c->prev.busy) / (double)dt;
-        if (c->k == K_IDLE) x = 100.0 - x;
-        if (!(fmt & PDH_FMT_NOCAP100) && x > 100) x = 100;
-        if (x < 0) x = 0;
-    } else {
-        if (!c->samples) { v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA; v->largeValue = 0; return PDH_INVALID_DATA; }
-        x = c->value * c->scale;
+    if (!c) return PDH_INVALID_HANDLE_;
+    if (type) *type = c->desc->perf_type;
+    if (c->instances.empty() || c->instances[0].samples == 0) {
+        v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+        v->largeValue = 0;
+        return PDH_INVALID_DATA_;
     }
-    v->CStatus = 0;
-    if (fmt & PDH_FMT_DOUBLE) v->doubleValue = x;
-    else if (fmt & PDH_FMT_LARGE) v->largeValue = (LONGLONG)x;
-    else v->longValue = (LONG)x;
-    return 0;
+    const inst_sample &is = c->instances[0];
+    const PDH_RAW_COUNTER_ *r2 = (is.samples >= 2) ? &is.prev : nullptr;
+    return compute_formatted_from_raw(c->desc, c->scale_factor, fmt, &is.cur, r2, v);
 }
+
+static WINAPI PDH_STATUS tt_PdhGetRawCounterValue(void *hc, DWORD *type, PDH_RAW_COUNTER_ *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
+    if (type && !tt_mem_writable(type, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+    if (type) *type = c->desc->perf_type;
+    if (c->instances.empty() || c->instances[0].samples == 0) {
+        memset(v, 0, sizeof(*v));
+        v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+        return PDH_INVALID_DATA_;
+    }
+    *v = c->instances[0].cur;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhCalculateCounterFromRawValue(void *hc, DWORD fmt, PDH_RAW_COUNTER_ *raw1,
+                                                           PDH_RAW_COUNTER_ *raw2, PDH_FMT_COUNTERVALUE_ *fmtv)
+{
+    if (!raw1 || !fmtv || !tt_mem_readable(raw1, sizeof(*raw1)) || !tt_mem_writable(fmtv, sizeof(*fmtv)))
+        return PDH_INVALID_ARGUMENT_;
+    if (raw2 && !tt_mem_readable(raw2, sizeof(*raw2))) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+    return compute_formatted_from_raw(c->desc, c->scale_factor, fmt, raw1, raw2, fmtv);
+}
+
+static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWORD first_entry, DWORD num_entries,
+                                                       PDH_RAW_COUNTER_ *raw_arr, PDH_STATISTICS_ *data)
+{
+    if (!raw_arr || !data || !num_entries || first_entry >= num_entries || !tt_mem_writable(data, sizeof(*data)))
+        return PDH_INVALID_ARGUMENT_;
+    size_t arr_bytes = 0;
+    if (__builtin_mul_overflow((size_t)num_entries, sizeof(PDH_RAW_COUNTER_), &arr_bytes) ||
+        !tt_mem_readable(raw_arr, arr_bytes))
+        return PDH_INVALID_ARGUMENT_;
+
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+
+    memset(data, 0, sizeof(*data));
+    data->dwFormat = fmt;
+    DWORD calc_fmt = (fmt & ~(PDH_FMT_LONG_ | PDH_FMT_LARGE_)) | PDH_FMT_DOUBLE_;
+
+    double vmin = 0.0, vmax = 0.0, vsum = 0.0;
+    DWORD valid_cnt = 0;
+    if (c->desc->needs_two_samples) {
+        for (DWORD i = 1; i < num_entries; i++) {
+            DWORD idx_prev = (first_entry + i - 1) % num_entries;
+            DWORD idx_cur  = (first_entry + i) % num_entries;
+            PDH_FMT_COUNTERVALUE_ fv = {};
+            if (compute_formatted_from_raw(c->desc, c->scale_factor, calc_fmt,
+                                           &raw_arr[idx_cur], &raw_arr[idx_prev], &fv) == PDH_CSTATUS_VALID_DATA_) {
+                double val = fv.doubleValue;
+                if (!valid_cnt || val < vmin) vmin = val;
+                if (!valid_cnt || val > vmax) vmax = val;
+                vsum += val;
+                valid_cnt++;
+            }
+        }
+    } else {
+        for (DWORD i = 0; i < num_entries; i++) {
+            DWORD idx = (first_entry + i) % num_entries;
+            PDH_FMT_COUNTERVALUE_ fv = {};
+            if (compute_formatted_from_raw(c->desc, c->scale_factor, calc_fmt,
+                                           &raw_arr[idx], nullptr, &fv) == PDH_CSTATUS_VALID_DATA_) {
+                double val = fv.doubleValue;
+                if (!valid_cnt || val < vmin) vmin = val;
+                if (!valid_cnt || val > vmax) vmax = val;
+                vsum += val;
+                valid_cnt++;
+            }
+        }
+    }
+
+    data->count = valid_cnt;
+    if (!valid_cnt) {
+        data->min.CStatus = data->max.CStatus = data->mean.CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+        return PDH_CSTATUS_VALID_DATA_;
+    }
+    double vmean = vsum / (double)valid_cnt;
+    auto store = [&](PDH_FMT_COUNTERVALUE_ &dst, double val) {
+        dst.CStatus = PDH_CSTATUS_VALID_DATA_;
+        if (fmt & PDH_FMT_DOUBLE_) dst.doubleValue = val;
+        else if (fmt & PDH_FMT_LARGE_) dst.largeValue = (LONGLONG)val;
+        else dst.longValue = (LONG)val;
+    };
+    store(data->min, vmin);
+    store(data->max, vmax);
+    store(data->mean, vmean);
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+template <class C>
+static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, DWORD *item_cnt,
+                                           PDH_FMT_COUNTERVALUE_ITEM_T<C> *items)
+{
+    if (!buf_sz || !item_cnt || !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
+        return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+    if (c->instances.empty()) {
+        *buf_sz = 0;
+        *item_cnt = 0;
+        return PDH_NO_DATA_;
+    }
+
+    constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
+    size_t count = c->instances.size();
+    size_t array_bytes = 0;
+    if (__builtin_mul_overflow(count, sizeof(PDH_FMT_COUNTERVALUE_ITEM_T<C>), &array_bytes))
+        return PDH_INVALID_ARGUMENT_;
+    size_t need = array_bytes;
+    for (const auto &is : c->instances) {
+        size_t slen = (encoded_len_chars(is.name, wide) + 1) * sizeof(C);
+        if (__builtin_add_overflow(need, slen, &need)) return PDH_INVALID_ARGUMENT_;
+    }
+    if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
+
+    DWORD cap = *buf_sz;
+    *item_cnt = (DWORD)count;
+    if (!items || cap < (DWORD)need) {
+        *buf_sz = (DWORD)need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(items, need)) return PDH_INVALID_ARGUMENT_;
+
+    uint8_t *str_dst = (uint8_t *)items + array_bytes;
+    bool any_valid = false;
+    for (size_t i = 0; i < count; i++) {
+        const inst_sample &is = c->instances[i];
+        items[i].szName = (C *)str_dst;
+        if constexpr (sizeof(C) == 1) {
+            memcpy(str_dst, is.name.c_str(), is.name.size() + 1);
+            str_dst += is.name.size() + 1;
+        } else {
+            std::basic_string<WCHAR> w = to_u16(is.name);
+            if (!w.empty()) memcpy(str_dst, w.data(), w.size() * sizeof(WCHAR));
+            ((WCHAR *)str_dst)[w.size()] = 0;
+            str_dst += (w.size() + 1) * sizeof(WCHAR);
+        }
+        const PDH_RAW_COUNTER_ *r2 = (is.samples >= 2) ? &is.prev : nullptr;
+        if (is.samples > 0 &&
+            compute_formatted_from_raw(c->desc, c->scale_factor, fmt, &is.cur, r2, &items[i].FmtValue) == PDH_CSTATUS_VALID_DATA_) {
+            any_valid = true;
+        } else if (is.samples == 0) {
+            items[i].FmtValue.CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+            items[i].FmtValue.largeValue = 0;
+        }
+    }
+    *buf_sz = (DWORD)need;
+    return any_valid ? PDH_CSTATUS_VALID_DATA_ : PDH_INVALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhGetFormattedCounterArrayA(void *hc, DWORD fmt, DWORD *sz, DWORD *cnt, PDH_FMT_COUNTERVALUE_ITEM_T<char> *items)
+{ return get_formatted_array_impl<char>(hc, fmt, sz, cnt, items); }
+
+static WINAPI PDH_STATUS tt_PdhGetFormattedCounterArrayW(void *hc, DWORD fmt, DWORD *sz, DWORD *cnt, PDH_FMT_COUNTERVALUE_ITEM_T<WCHAR> *items)
+{ return get_formatted_array_impl<WCHAR>(hc, fmt, sz, cnt, items); }
+
+template <class C>
+static PDH_STATUS get_raw_array_impl(void *hc, DWORD *buf_sz, DWORD *item_cnt, PDH_RAW_COUNTER_ITEM_T<C> *items)
+{
+    if (!buf_sz || !item_cnt || !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
+        return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+    if (c->instances.empty()) {
+        *buf_sz = 0;
+        *item_cnt = 0;
+        return PDH_NO_DATA_;
+    }
+
+    constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
+    size_t count = c->instances.size();
+    size_t array_bytes = 0;
+    if (__builtin_mul_overflow(count, sizeof(PDH_RAW_COUNTER_ITEM_T<C>), &array_bytes))
+        return PDH_INVALID_ARGUMENT_;
+    size_t need = array_bytes;
+    for (const auto &is : c->instances) {
+        size_t slen = (encoded_len_chars(is.name, wide) + 1) * sizeof(C);
+        if (__builtin_add_overflow(need, slen, &need)) return PDH_INVALID_ARGUMENT_;
+    }
+    if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
+
+    DWORD cap = *buf_sz;
+    *item_cnt = (DWORD)count;
+    if (!items || cap < (DWORD)need) {
+        *buf_sz = (DWORD)need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(items, need)) return PDH_INVALID_ARGUMENT_;
+
+    uint8_t *str_dst = (uint8_t *)items + array_bytes;
+    for (size_t i = 0; i < count; i++) {
+        const inst_sample &is = c->instances[i];
+        items[i].szName = (C *)str_dst;
+        if constexpr (sizeof(C) == 1) {
+            memcpy(str_dst, is.name.c_str(), is.name.size() + 1);
+            str_dst += is.name.size() + 1;
+        } else {
+            std::basic_string<WCHAR> w = to_u16(is.name);
+            if (!w.empty()) memcpy(str_dst, w.data(), w.size() * sizeof(WCHAR));
+            ((WCHAR *)str_dst)[w.size()] = 0;
+            str_dst += (w.size() + 1) * sizeof(WCHAR);
+        }
+        items[i].RawValue = is.cur;
+    }
+    *buf_sz = (DWORD)need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhGetRawCounterArrayA(void *hc, DWORD *sz, DWORD *cnt, PDH_RAW_COUNTER_ITEM_T<char> *items)
+{ return get_raw_array_impl<char>(hc, sz, cnt, items); }
+
+static WINAPI PDH_STATUS tt_PdhGetRawCounterArrayW(void *hc, DWORD *sz, DWORD *cnt, PDH_RAW_COUNTER_ITEM_T<WCHAR> *items)
+{ return get_raw_array_impl<WCHAR>(hc, sz, cnt, items); }
+
+template <class C>
+static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz, PDH_COUNTER_INFO_T<C> *buf)
+{
+    if (!buf_sz || !tt_mem_writable(buf_sz, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+
+    constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
+    std::string explain_str = (explain && c->desc->explain) ? c->desc->explain : "";
+    auto str_bytes = [&](const std::string &s, bool inc) -> size_t {
+        if (!inc) return 0;
+        return (encoded_len_chars(s, wide) + 1) * sizeof(C);
+    };
+
+    size_t need = sizeof(PDH_COUNTER_INFO_T<C>);
+    need += str_bytes(c->full_path, true);
+    need += str_bytes(c->path.machine, !c->path.machine.empty());
+    need += str_bytes(c->path.object, true);
+    need += str_bytes(c->path.instance, c->path.has_instance);
+    need += str_bytes(c->path.parent, !c->path.parent.empty());
+    need += str_bytes(c->path.counter, true);
+    need += str_bytes(explain_str, explain != 0);
+    if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
+
+    DWORD cap = *buf_sz;
+    if (!buf || cap < (DWORD)need) {
+        *buf_sz = (DWORD)need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(buf, need)) return PDH_INVALID_ARGUMENT_;
+
+    memset(buf, 0, sizeof(*buf));
+    buf->dwLength = (DWORD)need;
+    buf->dwType = c->desc->perf_type;
+    buf->CVersion = PDH_CVERSION_WIN50_;
+    buf->CStatus = (!c->instances.empty() && c->instances[0].samples > 0) ? c->instances[0].cur.CStatus : PDH_CSTATUS_VALID_DATA_;
+    buf->lScale = c->scale_factor;
+    buf->lDefaultScale = 0;
+    buf->dwUserData = c->user_data;
+    buf->dwQueryUserData = c->q ? c->q->user_data : 0;
+    buf->CounterPath.dwInstanceIndex = c->path.instance_index;
+
+    uint8_t *dst = (uint8_t *)(buf + 1);
+    auto emit = [&](const std::string &s, bool inc) -> C * {
+        if (!inc) return nullptr;
+        C *ret = (C *)dst;
+        if constexpr (sizeof(C) == 1) {
+            memcpy(dst, s.c_str(), s.size() + 1);
+            dst += s.size() + 1;
+        } else {
+            std::basic_string<WCHAR> w = to_u16(s);
+            if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
+            ((WCHAR *)dst)[w.size()] = 0;
+            dst += (w.size() + 1) * sizeof(WCHAR);
+        }
+        return ret;
+    };
+
+    buf->szFullPath                   = emit(c->full_path, true);
+    buf->CounterPath.szMachineName    = emit(c->path.machine, !c->path.machine.empty());
+    buf->CounterPath.szObjectName     = emit(c->path.object, true);
+    buf->CounterPath.szInstanceName   = emit(c->path.instance, c->path.has_instance);
+    buf->CounterPath.szParentInstance = emit(c->path.parent, !c->path.parent.empty());
+    buf->CounterPath.szCounterName    = emit(c->path.counter, true);
+    buf->szExplainText                = emit(explain_str, explain != 0);
+    *buf_sz = (DWORD)need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhGetCounterInfoA(void *hc, BOOLEAN explain, DWORD *sz, PDH_COUNTER_INFO_T<char> *buf)
+{ return get_counter_info_impl<char>(hc, explain, sz, buf); }
+
+static WINAPI PDH_STATUS tt_PdhGetCounterInfoW(void *hc, BOOLEAN explain, DWORD *sz, PDH_COUNTER_INFO_T<WCHAR> *buf)
+{ return get_counter_info_impl<WCHAR>(hc, explain, sz, buf); }
+
+static WINAPI PDH_STATUS tt_PdhGetCounterTimeBase(void *hc, LONGLONG *pTimeBase)
+{
+    if (!pTimeBase || !tt_mem_writable(pTimeBase, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
+    *pTimeBase = 10000000LL; /* 100ns ticks per second */
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhSetCounterScaleFactor(void *hc, LONG lFactor)
+{
+    if (lFactor < PDH_MIN_SCALE_ || lFactor > PDH_MAX_SCALE_) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
+    if (!c) return PDH_INVALID_HANDLE_;
+    c->scale_factor = lFactor;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhGetDefaultPerfObjectA(const char *src, const char *machine, char *buf, DWORD *pcch)
+{
+    bool hs = false, hm = false;
+    std::string s, m;
+    if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    return copy_string_out_a("Processor", buf, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhGetDefaultPerfObjectW(const WCHAR *src, const WCHAR *machine, WCHAR *buf, DWORD *pcch)
+{
+    bool hs = false, hm = false;
+    std::string s, m;
+    if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    return copy_string_out_w("Processor", buf, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhGetDefaultPerfCounterA(const char *src, const char *machine, const char *obj_name, char *buf, DWORD *pcch)
+{
+    bool hs = false, hm = false;
+    std::string s, m, on;
+    if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m) ||
+        !read_guest_str_a(obj_name, on) || on.empty())
+        return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    const object_desc *obj = find_object(on);
+    if (!obj) return PDH_CSTATUS_NO_OBJECT_;
+    return copy_string_out_a(obj->default_counter, buf, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhGetDefaultPerfCounterW(const WCHAR *src, const WCHAR *machine, const WCHAR *obj_name, WCHAR *buf, DWORD *pcch)
+{
+    bool hs = false, hm = false;
+    std::string s, m, on;
+    if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m) ||
+        !read_guest_str_w(obj_name, on) || on.empty())
+        return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    const object_desc *obj = find_object(on);
+    if (!obj) return PDH_CSTATUS_NO_OBJECT_;
+    return copy_string_out_w(obj->default_counter, buf, pcch);
+}
+
+static PDH_STATUS detect_log_file_type(const std::string &path, DWORD *out_type)
+{
+    if (!out_type || !tt_mem_writable(out_type, sizeof(DWORD)) || path.empty()) return PDH_INVALID_ARGUMENT_;
+    size_t dot = path.rfind('.');
+    if (dot != std::string::npos) {
+        const char *ext = path.c_str() + dot;
+        if (!strcasecmp(ext, ".csv")) { *out_type = PDH_LOG_TYPE_CSV_; return PDH_CSTATUS_VALID_DATA_; }
+        if (!strcasecmp(ext, ".tsv")) { *out_type = PDH_LOG_TYPE_TSV_; return PDH_CSTATUS_VALID_DATA_; }
+        if (!strcasecmp(ext, ".blg")) { *out_type = PDH_LOG_TYPE_BINARY_; return PDH_CSTATUS_VALID_DATA_; }
+        if (!strcasecmp(ext, ".etl")) { *out_type = PDH_LOG_TYPE_TRACE_GENERIC_; return PDH_CSTATUS_VALID_DATA_; }
+        if (!strcasecmp(ext, ".log")) { *out_type = PDH_LOG_TYPE_PERFMON_; return PDH_CSTATUS_VALID_DATA_; }
+    }
+    *out_type = PDH_LOG_TYPE_UNDEFINED_;
+    return PDH_UNKNOWN_LOG_FORMAT_;
+}
+
+static WINAPI PDH_STATUS tt_PdhGetLogFileTypeA(const char *path, DWORD *out_type)
+{
+    std::string s;
+    if (!read_guest_str_a(path, s)) return PDH_INVALID_ARGUMENT_;
+    return detect_log_file_type(s, out_type);
+}
+
+static WINAPI PDH_STATUS tt_PdhGetLogFileTypeW(const WCHAR *path, DWORD *out_type)
+{
+    std::string s;
+    if (!read_guest_str_w(path, s)) return PDH_INVALID_ARGUMENT_;
+    return detect_log_file_type(s, out_type);
+}
+
 static WINAPI PDH_STATUS tt_PdhRemoveCounter(void *hc)
 {
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE;
+    if (!c) return PDH_INVALID_HANDLE_;
     live_counters.erase(c);
     auto &v = c->q->counters;
-    for (size_t i = 0; i < v.size(); i++) if (v[i] == c) { v.erase(v.begin() + i); break; }
-    tt::kill_magic(c->magic); delete c;
-    return 0;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (v[i] == c) { v.erase(v.begin() + (long)i); break; }
+    }
+    tt::kill_magic(c->magic);
+    delete c;
+    return PDH_CSTATUS_VALID_DATA_;
 }
+
 static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
 {
-    tt::ScopedLock l(pdh_lock);
-    query *q = as_query_locked(hq);
-    if (!q) return PDH_INVALID_HANDLE;
-    live_queries.erase(q);
-    for (counter *c : q->counters) { live_counters.erase(c); tt::kill_magic(c->magic); delete c; }
-    tt::kill_magic(q->magic); delete q;
-    return 0;
+    query *q = nullptr;
+    bool join_it = false;
+    pthread_t th = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        q = as_query_locked(hq);
+        if (!q) return PDH_INVALID_HANDLE_;
+        live_queries.erase(q);
+        for (counter *c : q->counters) live_counters.erase(c);
+        if (q->has_bg) {
+            q->stop_bg = true;
+            q->has_bg = false;
+            th = q->bg_thread;
+            join_it = true;
+            pthread_cond_signal(&q->bg_cond);
+        }
+    }
+    if (join_it) pthread_join(th, nullptr);
+    for (counter *c : q->counters) {
+        tt::kill_magic(c->magic);
+        delete c;
+    }
+    pthread_cond_destroy(&q->bg_cond);
+    tt::kill_magic(q->magic);
+    delete q;
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
 TT_EXPORTS("pdh", pdh,
-    TT_X(PdhOpenQueryW), TT_X(PdhOpenQueryA), TT_X(PdhAddCounterW), TT_X(PdhAddCounterA), TT_X(PdhAddEnglishCounterW),
-    TT_X(PdhAddEnglishCounterA), TT_X(PdhValidatePathW), TT_X(PdhValidatePathA), TT_X(PdhCollectQueryData),
-    TT_X(PdhGetFormattedCounterValue), TT_X(PdhRemoveCounter), TT_X(PdhCloseQuery))
+    { "PdhOpenQuery", (void *)tt_PdhOpenQueryA },
+    TT_X(PdhOpenQueryW), TT_X(PdhOpenQueryA),
+    TT_X(PdhGetDllVersion),
+    TT_X(PdhBindInputDataSourceA), TT_X(PdhBindInputDataSourceW),
+    TT_X(PdhConnectMachineA), TT_X(PdhConnectMachineW),
+    TT_X(PdhSetDefaultRealTimeDataSource),
+    TT_X(PdhAddCounterW), TT_X(PdhAddCounterA),
+    TT_X(PdhAddEnglishCounterW), TT_X(PdhAddEnglishCounterA),
+    TT_X(PdhMakeCounterPathA), TT_X(PdhMakeCounterPathW),
+    TT_X(PdhParseCounterPathA), TT_X(PdhParseCounterPathW),
+    TT_X(PdhValidatePathW), TT_X(PdhValidatePathA),
+    TT_X(PdhValidatePathExA), TT_X(PdhValidatePathExW),
+    TT_X(PdhLookupPerfIndexByNameA), TT_X(PdhLookupPerfIndexByNameW),
+    TT_X(PdhLookupPerfNameByIndexA), TT_X(PdhLookupPerfNameByIndexW),
+    TT_X(PdhEnumObjectsA), TT_X(PdhEnumObjectsW),
+    TT_X(PdhEnumObjectItemsA), TT_X(PdhEnumObjectItemsW),
+    TT_X(PdhExpandWildCardPathA), TT_X(PdhExpandWildCardPathW),
+    TT_X(PdhExpandCounterPathA), TT_X(PdhExpandCounterPathW),
+    TT_X(PdhCollectQueryData), TT_X(PdhCollectQueryDataEx), TT_X(PdhCollectQueryDataWithTime),
+    TT_X(PdhGetFormattedCounterValue), TT_X(PdhGetRawCounterValue),
+    TT_X(PdhCalculateCounterFromRawValue), TT_X(PdhComputeCounterStatistics),
+    TT_X(PdhGetFormattedCounterArrayA), TT_X(PdhGetFormattedCounterArrayW),
+    TT_X(PdhGetRawCounterArrayA), TT_X(PdhGetRawCounterArrayW),
+    TT_X(PdhGetCounterInfoA), TT_X(PdhGetCounterInfoW),
+    TT_X(PdhGetCounterTimeBase), TT_X(PdhSetCounterScaleFactor),
+    TT_X(PdhGetDefaultPerfObjectA), TT_X(PdhGetDefaultPerfObjectW),
+    TT_X(PdhGetDefaultPerfCounterA), TT_X(PdhGetDefaultPerfCounterW),
+    TT_X(PdhGetLogFileTypeA), TT_X(PdhGetLogFileTypeW),
+    TT_X(PdhRemoveCounter), TT_X(PdhCloseQuery))

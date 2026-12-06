@@ -10,6 +10,8 @@
 #include <dbghelp.h>
 #include <compressapi.h>
 #include <werapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1615,6 +1617,819 @@ static void test_wer(void)
     FreeLibrary(wer);
 }
 
+/* ------------------------------------------------------------------ Topic 413: pdh.dll & dbghelp.dll */
+
+_Static_assert(sizeof(PDH_RAW_COUNTER) == 40, "PDH_RAW_COUNTER size");
+_Static_assert(sizeof(PDH_FMT_COUNTERVALUE) == 16, "PDH_FMT_COUNTERVALUE size");
+_Static_assert(sizeof(PDH_FMT_COUNTERVALUE_ITEM_A) == 24, "PDH_FMT_COUNTERVALUE_ITEM_A size");
+_Static_assert(sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) == 24, "PDH_FMT_COUNTERVALUE_ITEM_W size");
+_Static_assert(sizeof(PDH_RAW_COUNTER_ITEM_A) == 48, "PDH_RAW_COUNTER_ITEM_A size");
+_Static_assert(sizeof(PDH_RAW_COUNTER_ITEM_W) == 48, "PDH_RAW_COUNTER_ITEM_W size");
+_Static_assert(sizeof(PDH_STATISTICS) == 56, "PDH_STATISTICS size");
+#ifdef _WIN64
+_Static_assert(sizeof(PDH_COUNTER_PATH_ELEMENTS_A) == 48, "PDH_COUNTER_PATH_ELEMENTS_A x64");
+_Static_assert(sizeof(PDH_COUNTER_INFO_A) == 112, "PDH_COUNTER_INFO_A x64");
+_Static_assert(sizeof(SRCCODEINFO) == 560, "SRCCODEINFO x64");
+_Static_assert(sizeof(SRCCODEINFOW) == 1080, "SRCCODEINFOW x64");
+#else
+_Static_assert(sizeof(PDH_COUNTER_PATH_ELEMENTS_A) == 24, "PDH_COUNTER_PATH_ELEMENTS_A i386");
+_Static_assert(sizeof(PDH_COUNTER_INFO_A) == 72, "PDH_COUNTER_INFO_A i386");
+_Static_assert(sizeof(SRCCODEINFO) == 552, "SRCCODEINFO i386");
+_Static_assert(sizeof(SRCCODEINFOW) == 1072, "SRCCODEINFOW i386");
+#endif
+
+static int multisz_contains_a(const char *msz, const char *needle)
+{
+    for (const char *p = msz; *p; p += strlen(p) + 1)
+        if (!_stricmp(p, needle)) return 1;
+    return 0;
+}
+
+static int multisz_contains_w(const WCHAR *msz, const WCHAR *needle)
+{
+    for (const WCHAR *p = msz; *p; p += wcslen(p) + 1)
+        if (!_wcsicmp(p, needle)) return 1;
+    return 0;
+}
+
+static void test_pdh_413(void)
+{
+    HMODULE pdh = LoadLibraryA("pdh.dll");
+    CHECK(pdh != NULL);
+    if (!pdh) return;
+
+    typedef PDH_STATUS (WINAPI *pfn_OpenQuery)(LPCSTR, DWORD_PTR, PDH_HQUERY *);
+    typedef PDH_STATUS (WINAPI *pfn_GetLogFileTypeA)(LPCSTR, LPDWORD);
+    typedef PDH_STATUS (WINAPI *pfn_GetLogFileTypeW)(LPCWSTR, LPDWORD);
+    pfn_OpenQuery pOpenQuery = (pfn_OpenQuery)GetProcAddress(pdh, "PdhOpenQuery");
+    pfn_GetLogFileTypeA pLogTypeA = (pfn_GetLogFileTypeA)GetProcAddress(pdh, "PdhGetLogFileTypeA");
+    pfn_GetLogFileTypeW pLogTypeW = (pfn_GetLogFileTypeW)GetProcAddress(pdh, "PdhGetLogFileTypeW");
+    CHECK(pOpenQuery != NULL && pLogTypeA != NULL && pLogTypeW != NULL);
+
+    /* Version, bind, connect, default real-time data source */
+    DWORD ver = 0;
+    CHECK(PdhGetDllVersion(&ver) == ERROR_SUCCESS && ver >= PDH_CVERSION_WIN50);
+    CHECK(PdhGetDllVersion(NULL) == PDH_INVALID_ARGUMENT);
+
+    PDH_HLOG hlog = (PDH_HLOG)(ULONG_PTR)0x1234;
+    CHECK(PdhBindInputDataSourceA(&hlog, NULL) == ERROR_SUCCESS && hlog == H_REALTIME_DATASOURCE);
+    hlog = (PDH_HLOG)(ULONG_PTR)0x1234;
+    CHECK(PdhBindInputDataSourceW(&hlog, L"") == ERROR_SUCCESS && hlog == H_REALTIME_DATASOURCE);
+    CHECK(PdhBindInputDataSourceA(NULL, NULL) == PDH_INVALID_ARGUMENT);
+    CHECK(PdhBindInputDataSourceA(&hlog, "C:\\no_such_log_413.blg") == PDH_FILE_NOT_FOUND);
+
+    CHECK(PdhConnectMachineA(NULL) == ERROR_SUCCESS);
+    CHECK(PdhConnectMachineA(".") == ERROR_SUCCESS);
+    CHECK(PdhConnectMachineW(L"\\\\localhost") == ERROR_SUCCESS);
+    CHECK(PdhConnectMachineA("\\\\NO_SUCH_REMOTE_MACHINE_413") == PDH_CSTATUS_NO_MACHINE);
+
+    CHECK(PdhSetDefaultRealTimeDataSource(DATA_SOURCE_REGISTRY) == ERROR_SUCCESS);
+    CHECK(PdhSetDefaultRealTimeDataSource(DATA_SOURCE_WBEM) == ERROR_SUCCESS);
+    CHECK(PdhSetDefaultRealTimeDataSource(DATA_SOURCE_REGISTRY) == ERROR_SUCCESS);
+    CHECK(PdhSetDefaultRealTimeDataSource(999) == PDH_INVALID_ARGUMENT);
+
+    /* PdhMakeCounterPathA/W + PdhParseCounterPathA/W roundtrip */
+    {
+        PDH_COUNTER_PATH_ELEMENTS_A el = { "\\\\MYHOST", "Process", "app", "parent", 2, "Working Set" };
+        DWORD cch = 0;
+        CHECK(PdhMakeCounterPathA(&el, NULL, &cch, 0) == PDH_MORE_DATA && cch > 20);
+        char path[256] = {};
+        CHECK(PdhMakeCounterPathA(&el, path, &cch, 0) == ERROR_SUCCESS);
+        CHECK(!strcmp(path, "\\\\MYHOST\\Process(parent/app#2)\\Working Set"));
+
+        DWORD bsz = 0;
+        CHECK(PdhParseCounterPathA(path, NULL, &bsz, 0) == PDH_MORE_DATA && bsz > sizeof(PDH_COUNTER_PATH_ELEMENTS_A));
+        BYTE pbuf[512] = {};
+        PDH_COUNTER_PATH_ELEMENTS_A *pe = (PDH_COUNTER_PATH_ELEMENTS_A *)pbuf;
+        bsz = sizeof(pbuf);
+        CHECK(PdhParseCounterPathA(path, pe, &bsz, 0) == ERROR_SUCCESS);
+        CHECK(pe->szMachineName && !strcmp(pe->szMachineName, "\\\\MYHOST"));
+        CHECK(pe->szObjectName && !strcmp(pe->szObjectName, "Process"));
+        CHECK(pe->szParentInstance && !strcmp(pe->szParentInstance, "parent"));
+        CHECK(pe->szInstanceName && !strcmp(pe->szInstanceName, "app"));
+        CHECK(pe->dwInstanceIndex == 2);
+        CHECK(pe->szCounterName && !strcmp(pe->szCounterName, "Working Set"));
+        CHECK(PdhParseCounterPathA("bad_path_without_slash", pe, &bsz, 0) == PDH_CSTATUS_BAD_COUNTERNAME);
+
+        PDH_COUNTER_PATH_ELEMENTS_W elw = { NULL, L"Processor", L"_Total", NULL, 0, L"% Processor Time" };
+        WCHAR wpath[256] = {};
+        DWORD wcch = 256;
+        CHECK(PdhMakeCounterPathW(&elw, wpath, &wcch, 0) == ERROR_SUCCESS);
+        CHECK(!wcscmp(wpath, L"\\Processor(_Total)\\% Processor Time"));
+        BYTE wpbuf[1024] = {};
+        DWORD wbsz = sizeof(wpbuf);
+        PDH_COUNTER_PATH_ELEMENTS_W *pew = (PDH_COUNTER_PATH_ELEMENTS_W *)wpbuf;
+        CHECK(PdhParseCounterPathW(wpath, pew, &wbsz, 0) == ERROR_SUCCESS);
+        CHECK(pew->szMachineName == NULL && pew->szParentInstance == NULL);
+        CHECK(pew->szObjectName && !wcscmp(pew->szObjectName, L"Processor"));
+        CHECK(pew->szInstanceName && !wcscmp(pew->szInstanceName, L"_Total"));
+        CHECK(pew->szCounterName && !wcscmp(pew->szCounterName, L"% Processor Time"));
+    }
+
+    /* PdhValidatePathA/W + PdhValidatePathExA/W */
+    CHECK(PdhValidatePathA("\\Processor(_Total)\\% Processor Time") == ERROR_SUCCESS);
+    CHECK(PdhValidatePathW(L"\\Memory\\Available MBytes") == ERROR_SUCCESS);
+    CHECK(PdhValidatePathA("\\Process(_Total)\\Working Set") == ERROR_SUCCESS);
+    CHECK(PdhValidatePathA("\\NoSuchObj\\NoSuchCtr") == PDH_CSTATUS_NO_OBJECT);
+    CHECK(PdhValidatePathA("\\Memory\\NoSuchCtr") == PDH_CSTATUS_NO_COUNTER);
+    CHECK(PdhValidatePathA("not_a_counter_path") == PDH_CSTATUS_BAD_COUNTERNAME);
+    CHECK(PdhValidatePathExA(H_REALTIME_DATASOURCE, "\\System\\Processor Queue Length") == ERROR_SUCCESS);
+    CHECK(PdhValidatePathExW(H_REALTIME_DATASOURCE, L"\\Memory\\Committed Bytes") == ERROR_SUCCESS);
+    CHECK(PdhValidatePathExA((PDH_HLOG)(ULONG_PTR)0x4321, "\\Memory\\Available Bytes") == PDH_INVALID_HANDLE);
+
+    /* PdhLookupPerfIndexByNameA/W + PdhLookupPerfNameByIndexA/W */
+    {
+        static const struct { DWORD idx; const char *name; } pairs[] = {
+            { 238, "Processor" }, { 6, "% Processor Time" }, { 2, "System" }, { 4, "Memory" },
+            { 1382, "Available MBytes" }, { 24, "Available Bytes" }, { 26, "Committed Bytes" },
+            { 230, "Process" }, { 180, "Working Set" }, { 186, "Private Bytes" },
+            { 784, "ID Process" }, { 680, "Thread Count" }, { 952, "Handle Count" },
+            { 234, "PhysicalDisk" }, { 510, "Network Interface" },
+        };
+        for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+            DWORD idx = 0;
+            CHECK(PdhLookupPerfIndexByNameA(NULL, pairs[i].name, &idx) == ERROR_SUCCESS && idx == pairs[i].idx);
+            char nbuf[128] = {};
+            DWORD ncch = 0;
+            CHECK(PdhLookupPerfNameByIndexA(NULL, pairs[i].idx, NULL, &ncch) == PDH_MORE_DATA && ncch == strlen(pairs[i].name) + 1);
+            CHECK(PdhLookupPerfNameByIndexA(NULL, pairs[i].idx, nbuf, &ncch) == ERROR_SUCCESS && !strcmp(nbuf, pairs[i].name));
+        }
+        DWORD idx = 0;
+        CHECK(PdhLookupPerfIndexByNameW(NULL, L"Processor", &idx) == ERROR_SUCCESS && idx == 238);
+        WCHAR wnbuf[128] = {};
+        DWORD wncch = 128;
+        CHECK(PdhLookupPerfNameByIndexW(NULL, 1382, wnbuf, &wncch) == ERROR_SUCCESS && !wcscmp(wnbuf, L"Available MBytes"));
+        CHECK(PdhLookupPerfIndexByNameA(NULL, "NoSuchPerfCounter413", &idx) == PDH_STRING_NOT_FOUND);
+        CHECK(PdhLookupPerfNameByIndexA(NULL, 999999, NULL, &wncch) == PDH_INVALID_ARGUMENT);
+    }
+
+    /* PdhEnumObjectsA/W + PdhEnumObjectItemsA/W + PdhExpandWildCardPath/CounterPath */
+    {
+        DWORD occh = 0;
+        CHECK(PdhEnumObjectsA(NULL, NULL, NULL, &occh, PERF_DETAIL_WIZARD, TRUE) == PDH_MORE_DATA && occh > 20);
+        char *obuf = (char *)calloc(occh, 1);
+        CHECK(obuf && PdhEnumObjectsA(NULL, NULL, obuf, &occh, PERF_DETAIL_WIZARD, FALSE) == ERROR_SUCCESS);
+        if (obuf) {
+            CHECK(multisz_contains_a(obuf, "Processor"));
+            CHECK(multisz_contains_a(obuf, "Memory"));
+            CHECK(multisz_contains_a(obuf, "System"));
+            CHECK(multisz_contains_a(obuf, "Process"));
+            CHECK(multisz_contains_a(obuf, "PhysicalDisk"));
+            CHECK(multisz_contains_a(obuf, "Network Interface"));
+            free(obuf);
+        }
+
+        DWORD wocch = 0;
+        CHECK(PdhEnumObjectsW(NULL, NULL, NULL, &wocch, PERF_DETAIL_WIZARD, TRUE) == PDH_MORE_DATA && wocch > 20);
+        WCHAR *wobuf = (WCHAR *)calloc(wocch, sizeof(WCHAR));
+        CHECK(wobuf && PdhEnumObjectsW(NULL, NULL, wobuf, &wocch, PERF_DETAIL_WIZARD, FALSE) == ERROR_SUCCESS);
+        if (wobuf) {
+            CHECK(multisz_contains_w(wobuf, L"Processor") && multisz_contains_w(wobuf, L"Memory"));
+            free(wobuf);
+        }
+
+        /* Processor object items: counters + _Total & 0 instances */
+        DWORD ccch = 0, icch = 0;
+        CHECK(PdhEnumObjectItemsA(NULL, NULL, "Processor", NULL, &ccch, NULL, &icch, PERF_DETAIL_WIZARD, 0) == PDH_MORE_DATA);
+        CHECK(ccch > 10 && icch > 6);
+        char *cbuf = (char *)calloc(ccch, 1);
+        char *ibuf = (char *)calloc(icch, 1);
+        CHECK(cbuf && ibuf && PdhEnumObjectItemsA(NULL, NULL, "Processor", cbuf, &ccch, ibuf, &icch, PERF_DETAIL_WIZARD, 0) == ERROR_SUCCESS);
+        if (cbuf && ibuf) {
+            CHECK(multisz_contains_a(cbuf, "% Processor Time") && multisz_contains_a(cbuf, "% Idle Time"));
+            CHECK(multisz_contains_a(ibuf, "_Total") && multisz_contains_a(ibuf, "0"));
+        }
+        free(cbuf); free(ibuf);
+
+        /* Memory object has no instances (inst_len == 0) */
+        ccch = 0; icch = 99;
+        CHECK(PdhEnumObjectItemsW(NULL, NULL, L"Memory", NULL, &ccch, NULL, &icch, PERF_DETAIL_WIZARD, 0) == PDH_MORE_DATA);
+        CHECK(ccch > 10 && icch == 0);
+        WCHAR *wcbuf = (WCHAR *)calloc(ccch, sizeof(WCHAR));
+        CHECK(wcbuf && PdhEnumObjectItemsW(NULL, NULL, L"Memory", wcbuf, &ccch, NULL, &icch, PERF_DETAIL_WIZARD, 0) == ERROR_SUCCESS);
+        if (wcbuf) {
+            CHECK(multisz_contains_w(wcbuf, L"Available MBytes") && multisz_contains_w(wcbuf, L"Committed Bytes"));
+            free(wcbuf);
+        }
+        CHECK(PdhEnumObjectItemsA(NULL, NULL, "NoSuchObject413", NULL, &ccch, NULL, &icch, PERF_DETAIL_WIZARD, 0) == PDH_CSTATUS_NO_OBJECT);
+
+        /* PdhExpandWildCardPathA/W + PdhExpandCounterPathA/W */
+        DWORD ecch = 0;
+        CHECK(PdhExpandWildCardPathA(NULL, "\\Processor(*)\\% Processor Time", NULL, &ecch, 0) == PDH_MORE_DATA && ecch > 30);
+        char *ebuf = (char *)calloc(ecch, 1);
+        CHECK(ebuf && PdhExpandWildCardPathA(NULL, "\\Processor(*)\\% Processor Time", ebuf, &ecch, 0) == ERROR_SUCCESS);
+        if (ebuf) {
+            CHECK(multisz_contains_a(ebuf, "\\Processor(_Total)\\% Processor Time"));
+            CHECK(multisz_contains_a(ebuf, "\\Processor(0)\\% Processor Time"));
+            free(ebuf);
+        }
+
+        DWORD wecch = 0;
+        CHECK(PdhExpandCounterPathW(L"\\Processor(*)\\% Idle Time", NULL, &wecch) == PDH_MORE_DATA && wecch > 30);
+        WCHAR *webuf = (WCHAR *)calloc(wecch, sizeof(WCHAR));
+        CHECK(webuf && PdhExpandCounterPathW(L"\\Processor(*)\\% Idle Time", webuf, &wecch) == ERROR_SUCCESS);
+        if (webuf) {
+            CHECK(multisz_contains_w(webuf, L"\\Processor(_Total)\\% Idle Time"));
+            free(webuf);
+        }
+    }
+
+    /* Full live query: OpenQuery, AddEnglishCounter, CollectWithTime, Raw, Calc, Arrays, CounterInfo, Scale, Stats, CollectEx */
+    {
+        PDH_HQUERY q = NULL;
+        CHECK(pOpenQuery && pOpenQuery(NULL, 0x1234, &q) == ERROR_SUCCESS && q != NULL);
+        CHECK(PdhCollectQueryData(q) == PDH_NO_DATA);
+
+        PDH_HCOUNTER h_cpu = NULL, h_cpu_all = NULL, h_mem = NULL, h_proc_pid = NULL, h_proc_ws = NULL;
+        CHECK(PdhAddEnglishCounterA(q, "\\Processor(_Total)\\% Processor Time", 0x5678, &h_cpu) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterA(q, "\\Processor(*)\\% Processor Time", 0, &h_cpu_all) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterA(q, "\\Memory\\Available Bytes", 0, &h_mem) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterA(q, "\\Process(dbghelp)\\ID Process", 0, &h_proc_pid) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterW(q, L"\\Process(dbghelp)\\Working Set", 0, &h_proc_ws) == ERROR_SUCCESS);
+
+        LONGLONG ts1 = 0, ts2 = 0;
+        CHECK(PdhCollectQueryDataWithTime(q, &ts1) == ERROR_SUCCESS && ts1 > 100000000000000000LL);
+
+        PDH_RAW_COUNTER r1 = {}, r2 = {};
+        DWORD ctype = 0;
+        CHECK(PdhGetRawCounterValue(h_cpu, &ctype, &r1) == ERROR_SUCCESS && r1.CStatus == PDH_CSTATUS_VALID_DATA && r1.SecondValue > 0);
+        CHECK(ctype != 0);
+
+        /* Current process metrics from /proc/<pid> */
+        PDH_FMT_COUNTERVALUE fv = {};
+        CHECK(PdhGetFormattedCounterValue(h_proc_pid, PDH_FMT_LONG, NULL, &fv) == ERROR_SUCCESS && fv.longValue == (LONG)GetCurrentProcessId());
+        CHECK(PdhGetFormattedCounterValue(h_proc_ws, PDH_FMT_LARGE, NULL, &fv) == ERROR_SUCCESS && fv.largeValue > 0);
+
+        volatile double spin = 0;
+        for (int i = 0; i < 5000000; i++) spin += i * 0.5;
+        Sleep(30);
+        CHECK(PdhCollectQueryDataWithTime(q, &ts2) == ERROR_SUCCESS && ts2 >= ts1);
+        CHECK(PdhGetRawCounterValue(h_cpu, NULL, &r2) == ERROR_SUCCESS && r2.SecondValue >= r1.SecondValue);
+
+        /* PdhCalculateCounterFromRawValue */
+        PDH_FMT_COUNTERVALUE cfv = {};
+        CHECK(PdhCalculateCounterFromRawValue(h_cpu, PDH_FMT_DOUBLE, &r2, &r1, &cfv) == ERROR_SUCCESS &&
+              cfv.CStatus == PDH_CSTATUS_VALID_DATA && cfv.doubleValue >= 0.0 && cfv.doubleValue <= 100.0);
+
+        /* PdhGetFormattedCounterArrayA/W + PdhGetRawCounterArrayA/W */
+        DWORD asz = 0, acnt = 0;
+        CHECK(PdhGetFormattedCounterArrayA(h_cpu_all, PDH_FMT_DOUBLE, &asz, &acnt, NULL) == PDH_MORE_DATA && acnt >= 2 && asz >= acnt * sizeof(PDH_FMT_COUNTERVALUE_ITEM_A));
+        BYTE *abuf = (BYTE *)calloc(asz, 1);
+        CHECK(abuf && PdhGetFormattedCounterArrayA(h_cpu_all, PDH_FMT_DOUBLE, &asz, &acnt, (PPDH_FMT_COUNTERVALUE_ITEM_A)abuf) == ERROR_SUCCESS);
+        if (abuf) {
+            PPDH_FMT_COUNTERVALUE_ITEM_A it = (PPDH_FMT_COUNTERVALUE_ITEM_A)abuf;
+            int saw_tot = 0, saw_0 = 0;
+            for (DWORD i = 0; i < acnt; i++) {
+                if (it[i].szName && !strcmp(it[i].szName, "_Total")) saw_tot = 1;
+                if (it[i].szName && !strcmp(it[i].szName, "0")) saw_0 = 1;
+                CHECK(it[i].FmtValue.doubleValue >= 0.0 && it[i].FmtValue.doubleValue <= 100.0);
+            }
+            CHECK(saw_tot && saw_0);
+            free(abuf);
+        }
+
+        DWORD rasz = 0, racnt = 0;
+        CHECK(PdhGetRawCounterArrayW(h_cpu_all, &rasz, &racnt, NULL) == PDH_MORE_DATA && racnt >= 2);
+        BYTE *rabuf = (BYTE *)calloc(rasz, 1);
+        CHECK(rabuf && PdhGetRawCounterArrayW(h_cpu_all, &rasz, &racnt, (PPDH_RAW_COUNTER_ITEM_W)rabuf) == ERROR_SUCCESS);
+        if (rabuf) {
+            PPDH_RAW_COUNTER_ITEM_W rit = (PPDH_RAW_COUNTER_ITEM_W)rabuf;
+            CHECK(rit[0].szName != NULL && rit[0].RawValue.SecondValue > 0);
+            free(rabuf);
+        }
+
+        /* PdhGetCounterInfoA/W + PdhGetCounterTimeBase + PdhSetCounterScaleFactor */
+        DWORD isz = 0;
+        CHECK(PdhGetCounterInfoA(h_cpu, TRUE, &isz, NULL) == PDH_MORE_DATA && isz > sizeof(PDH_COUNTER_INFO_A));
+        BYTE *cibuf = (BYTE *)calloc(isz, 1);
+        CHECK(cibuf && PdhGetCounterInfoA(h_cpu, TRUE, &isz, (PPDH_COUNTER_INFO_A)cibuf) == ERROR_SUCCESS);
+        if (cibuf) {
+            PPDH_COUNTER_INFO_A ci = (PPDH_COUNTER_INFO_A)cibuf;
+            CHECK(ci->dwUserData == 0x5678 && ci->dwQueryUserData == 0x1234);
+            CHECK(ci->szFullPath && !strcmp(ci->szFullPath, "\\Processor(_Total)\\% Processor Time"));
+            CHECK(ci->szObjectName && !strcmp(ci->szObjectName, "Processor"));
+            CHECK(ci->szInstanceName && !strcmp(ci->szInstanceName, "_Total"));
+            CHECK(ci->szCounterName && !strcmp(ci->szCounterName, "% Processor Time"));
+            CHECK(ci->szExplainText && strlen(ci->szExplainText) > 5);
+            free(cibuf);
+        }
+
+        DWORD wisz = 0;
+        CHECK(PdhGetCounterInfoW(h_cpu, FALSE, &wisz, NULL) == PDH_MORE_DATA && wisz > sizeof(PDH_COUNTER_INFO_W));
+        BYTE *wcibuf = (BYTE *)calloc(wisz, 1);
+        CHECK(wcibuf && PdhGetCounterInfoW(h_cpu, FALSE, &wisz, (PPDH_COUNTER_INFO_W)wcibuf) == ERROR_SUCCESS);
+        if (wcibuf) {
+            PPDH_COUNTER_INFO_W ciw = (PPDH_COUNTER_INFO_W)wcibuf;
+            CHECK(ciw->szObjectName && !wcscmp(ciw->szObjectName, L"Processor"));
+            CHECK(ciw->szExplainText == NULL);
+            free(wcibuf);
+        }
+
+        LONGLONG tbase = 0;
+        CHECK(PdhGetCounterTimeBase(h_cpu, &tbase) == ERROR_SUCCESS && tbase == 10000000LL);
+
+        /* Scale factor */
+        PDH_FMT_COUNTERVALUE m0 = {}, m_scaled = {}, m_noscale = {};
+        CHECK(PdhGetFormattedCounterValue(h_mem, PDH_FMT_DOUBLE, NULL, &m0) == ERROR_SUCCESS && m0.doubleValue > 0);
+        CHECK(PdhSetCounterScaleFactor(h_mem, -3) == ERROR_SUCCESS);
+        CHECK(PdhGetFormattedCounterValue(h_mem, PDH_FMT_DOUBLE, NULL, &m_scaled) == ERROR_SUCCESS);
+        CHECK(m_scaled.doubleValue > 0 && m_scaled.doubleValue < m0.doubleValue * 0.002);
+        CHECK(PdhGetFormattedCounterValue(h_mem, PDH_FMT_DOUBLE | PDH_FMT_NOSCALE, NULL, &m_noscale) == ERROR_SUCCESS);
+        CHECK(m_noscale.doubleValue == m0.doubleValue);
+        CHECK(PdhSetCounterScaleFactor(h_mem, 8) == PDH_INVALID_ARGUMENT);
+        CHECK(PdhSetCounterScaleFactor(h_mem, -8) == PDH_INVALID_ARGUMENT);
+        CHECK(PdhSetCounterScaleFactor(h_mem, 0) == ERROR_SUCCESS);
+
+        /* PdhComputeCounterStatistics (instantaneous + circular wraparound) */
+        {
+            PDH_RAW_COUNTER samples[4];
+            memset(samples, 0, sizeof(samples));
+            samples[0].FirstValue = 400;
+            samples[1].FirstValue = 100;
+            samples[2].FirstValue = 200;
+            samples[3].FirstValue = 300;
+            PDH_STATISTICS st = {};
+            CHECK(PdhComputeCounterStatistics(h_mem, PDH_FMT_DOUBLE, 1, 4, samples, &st) == ERROR_SUCCESS);
+            CHECK(st.count == 4 && st.min.doubleValue == 100.0 && st.max.doubleValue == 400.0 && st.mean.doubleValue == 250.0);
+        }
+        /* PdhComputeCounterStatistics on rate counter (CPU: 3 samples -> 2 deltas: 25% and 75%, mean 50%) */
+        {
+            PDH_RAW_COUNTER cs[3];
+            memset(cs, 0, sizeof(cs));
+            cs[0].FirstValue = 0;   cs[0].SecondValue = 1000;
+            cs[1].FirstValue = 25;  cs[1].SecondValue = 1100;
+            cs[2].FirstValue = 100; cs[2].SecondValue = 1200;
+            PDH_STATISTICS st = {};
+            CHECK(PdhComputeCounterStatistics(h_cpu, PDH_FMT_DOUBLE, 0, 3, cs, &st) == ERROR_SUCCESS);
+            CHECK(st.count == 2 && st.min.doubleValue == 25.0 && st.max.doubleValue == 75.0 && st.mean.doubleValue == 50.0);
+        }
+
+        /* PdhCollectQueryDataEx signals event */
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(ev != NULL);
+        if (ev) {
+            CHECK(PdhCollectQueryDataEx(q, 0, ev) == ERROR_SUCCESS);
+            CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);
+            CloseHandle(ev);
+        }
+
+        /* Defaults & log file types */
+        char defo[64] = {}, defc[64] = {};
+        DWORD dl = sizeof(defo);
+        CHECK(PdhGetDefaultPerfObjectA(NULL, NULL, defo, &dl) == ERROR_SUCCESS && !strcmp(defo, "Processor"));
+        dl = sizeof(defc);
+        CHECK(PdhGetDefaultPerfCounterA(NULL, NULL, "Memory", defc, &dl) == ERROR_SUCCESS && !strcmp(defc, "Available Bytes"));
+        WCHAR wdefo[64] = {}, wdefc[64] = {};
+        dl = 64;
+        CHECK(PdhGetDefaultPerfObjectW(NULL, NULL, wdefo, &dl) == ERROR_SUCCESS && !wcscmp(wdefo, L"Processor"));
+        dl = 64;
+        CHECK(PdhGetDefaultPerfCounterW(NULL, NULL, L"Processor", wdefc, &dl) == ERROR_SUCCESS && !wcscmp(wdefc, L"% Processor Time"));
+
+        DWORD lt = 99;
+        CHECK(pLogTypeA && pLogTypeA("trace.csv", &lt) == ERROR_SUCCESS && lt == PDH_LOG_TYPE_CSV);
+        CHECK(pLogTypeW && pLogTypeW(L"perf.blg", &lt) == ERROR_SUCCESS && lt == PDH_LOG_TYPE_BINARY);
+        CHECK(pLogTypeA && pLogTypeA("weird.xyz", &lt) == PDH_UNKNOWN_LOG_FORMAT);
+
+        /* PAGE_NOACCESS guest probe hardening */
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        if (noacc) {
+            CHECK(PdhGetDllVersion((LPDWORD)noacc) == PDH_INVALID_ARGUMENT);
+            CHECK(PdhCollectQueryDataWithTime(q, (LONGLONG *)noacc) == PDH_INVALID_ARGUMENT);
+            CHECK(PdhValidatePathA((LPCSTR)noacc) == PDH_INVALID_ARGUMENT);
+            CHECK(PdhGetRawCounterValue(h_cpu, NULL, (PPDH_RAW_COUNTER)noacc) == PDH_INVALID_ARGUMENT);
+            VirtualFree(noacc, 0, MEM_RELEASE);
+        }
+
+        CHECK(PdhCloseQuery(q) == ERROR_SUCCESS);
+    }
+
+    FreeLibrary(pdh);
+}
+
+/* Synthetic MSF 7.00 PDB with Stream 1 (GUID + age + /names), Stream 3 (DBI), Stream 4 (/names), Stream 5 (Module C13 lines) */
+static BOOL write_test_pdb_lines_413(const char *path, const GUID *guid, DWORD age)
+{
+    BYTE *img = (BYTE *)calloc(10, 4096);
+    if (!img) return FALSE;
+
+    /* Stream 1 (block 4): PDB Info with named stream "/names" -> stream 4 */
+    BYTE *s1 = img + 4 * 4096;
+    size_t o1 = 0;
+    o1 = pdb_append_u32(s1, o1, 20000404);
+    o1 = pdb_append_u32(s1, o1, 0x55667788u); /* signature */
+    o1 = pdb_append_u32(s1, o1, age);
+    memcpy(s1 + o1, guid, 16); o1 += 16;
+    o1 = pdb_append_u32(s1, o1, 7); /* names buffer size: "/names\0" */
+    o1 = pdb_append_str(s1, o1, "/names");
+    o1 = pdb_append_u32(s1, o1, 1); /* hash size */
+    o1 = pdb_append_u32(s1, o1, 2); /* hash cap */
+    o1 = pdb_append_u32(s1, o1, 1); /* present words */
+    o1 = pdb_append_u32(s1, o1, 1); /* present bit 0 */
+    o1 = pdb_append_u32(s1, o1, 0); /* deleted words */
+    o1 = pdb_append_u32(s1, o1, 0); /* key offset 0 ("/names") */
+    o1 = pdb_append_u32(s1, o1, 4); /* stream 4 */
+
+    /* Stream 4 (block 6): /names string table */
+    BYTE *s4 = img + 6 * 4096;
+    size_t o4 = 0;
+    o4 = pdb_append_u32(s4, o4, 0xEFFEEFFEu);
+    o4 = pdb_append_u32(s4, o4, 1);
+    size_t nsz_off = o4; o4 += 4;
+    size_t nstart = o4;
+    s4[o4++] = 0; /* offset 0 = empty string */
+    DWORD off_main = (DWORD)(o4 - nstart);
+    o4 = pdb_append_str(s4, o4, "C:\\src\\main_413.c");
+    DWORD off_util = (DWORD)(o4 - nstart);
+    o4 = pdb_append_str(s4, o4, "C:\\src\\util_413.c");
+    pdb_append_u32(s4, nsz_off, (DWORD)(o4 - nstart));
+
+    /* Stream 5 (block 7): Module stream with C13 DEBUG_S_FILECHKSMS (0xF4) + DEBUG_S_LINES (0xF2) */
+    BYTE *s5 = img + 7 * 4096;
+    size_t o5 = 0;
+    /* Subsection 1: DEBUG_S_FILECHKSMS (0xF4) */
+    o5 = pdb_append_u32(s5, o5, 0xF4u);
+    size_t fchk_len_off = o5; o5 += 4;
+    size_t fchk_start = o5;
+    DWORD fid_main = 0;
+    o5 = pdb_append_u32(s5, o5, off_main);
+    s5[o5++] = 0; s5[o5++] = 0; s5[o5++] = 0; s5[o5++] = 0; /* hash_len=0, type=0, 2 pad -> 8 bytes */
+    DWORD fid_util = (DWORD)(o5 - fchk_start);
+    o5 = pdb_append_u32(s5, o5, off_util);
+    s5[o5++] = 0; s5[o5++] = 0; s5[o5++] = 0; s5[o5++] = 0;
+    pdb_append_u32(s5, fchk_len_off, (DWORD)(o5 - fchk_start));
+
+    /* Subsection 2: DEBUG_S_LINES (0xF2): seg=1 (rva 0x1000), off_con=0x100 */
+    o5 = pdb_append_u32(s5, o5, 0xF2u);
+    size_t lines_len_off = o5; o5 += 4;
+    size_t lines_start = o5;
+    o5 = pdb_append_u32(s5, o5, 0x100); /* off_con */
+    o5 = pdb_append_u16(s5, o5, 1);     /* seg_con */
+    o5 = pdb_append_u16(s5, o5, 0);     /* flags */
+    o5 = pdb_append_u32(s5, o5, 0x80);  /* len_con */
+    /* File block 1: main_413.c lines 10 (@ +0x00) and 20 (@ +0x10) */
+    o5 = pdb_append_u32(s5, o5, fid_main);
+    o5 = pdb_append_u32(s5, o5, 2);
+    o5 = pdb_append_u32(s5, o5, 12 + 2 * 8);
+    o5 = pdb_append_u32(s5, o5, 0x00); o5 = pdb_append_u32(s5, o5, 10u | 0x80000000u);
+    o5 = pdb_append_u32(s5, o5, 0x10); o5 = pdb_append_u32(s5, o5, 20u | 0x80000000u);
+    /* File block 2: util_413.c line 42 (@ +0x30) */
+    o5 = pdb_append_u32(s5, o5, fid_util);
+    o5 = pdb_append_u32(s5, o5, 1);
+    o5 = pdb_append_u32(s5, o5, 12 + 1 * 8);
+    o5 = pdb_append_u32(s5, o5, 0x30); o5 = pdb_append_u32(s5, o5, 42u | 0x80000000u);
+    pdb_append_u32(s5, lines_len_off, (DWORD)(o5 - lines_start));
+
+    /* Stream 3 (block 5): DBI stream with 1 module entry pointing to Stream 5 */
+    BYTE *s3 = img + 5 * 4096;
+    size_t mod_start = 64;
+    size_t mp = mod_start;
+    pdb_append_u16(s3, mp + 34, 5); /* ModuleSymStream = 5 */
+    pdb_append_u32(s3, mp + 36, 0); /* SymByteSize */
+    pdb_append_u32(s3, mp + 40, 0); /* C11ByteSize */
+    pdb_append_u32(s3, mp + 44, (DWORD)o5); /* C13ByteSize */
+    mp += 64;
+    mp = pdb_append_str(s3, mp, "main_413.obj");
+    mp = pdb_append_str(s3, mp, "main_413.obj");
+    while (mp & 3) s3[mp++] = 0;
+    DWORD mod_info_sz = (DWORD)(mp - mod_start);
+
+    pdb_append_u32(s3, 0, 0xFFFFFFFFu); /* VersionSignature */
+    pdb_append_u32(s3, 4, 19990903u);   /* VersionHeader */
+    pdb_append_u32(s3, 8, age);
+    pdb_append_u32(s3, 24, mod_info_sz);
+
+    /* Block 3: Stream directory (6 streams: 0..5) */
+    BYTE *dir = img + 3 * 4096;
+    size_t od = 0;
+    od = pdb_append_u32(dir, od, 6);
+    od = pdb_append_u32(dir, od, 0);         /* stream 0 */
+    od = pdb_append_u32(dir, od, (DWORD)o1); /* stream 1: PDB info */
+    od = pdb_append_u32(dir, od, 0);         /* stream 2: TPI (empty) */
+    od = pdb_append_u32(dir, od, (DWORD)mp); /* stream 3: DBI */
+    od = pdb_append_u32(dir, od, (DWORD)o4); /* stream 4: /names */
+    od = pdb_append_u32(dir, od, (DWORD)o5); /* stream 5: module C13 lines */
+    od = pdb_append_u32(dir, od, 4); /* stream 1 block */
+    od = pdb_append_u32(dir, od, 5); /* stream 3 block */
+    od = pdb_append_u32(dir, od, 6); /* stream 4 block */
+    od = pdb_append_u32(dir, od, 7); /* stream 5 block */
+
+    /* Block 2: Directory block map */
+    pdb_append_u32(img + 2 * 4096, 0, 3);
+
+    /* Block 0: Superblock */
+    static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
+    memcpy(img, magic, 32);
+    size_t os = 32;
+    os = pdb_append_u32(img, os, 4096);
+    os = pdb_append_u32(img, os, 1);
+    os = pdb_append_u32(img, os, 8);
+    os = pdb_append_u32(img, os, (DWORD)od);
+    os = pdb_append_u32(img, os, 0);
+    os = pdb_append_u32(img, os, 2);
+
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) { free(img); return FALSE; }
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, img, 8 * 4096, &wr, NULL) && wr == 8 * 4096;
+    CloseHandle(hf);
+    free(img);
+    return ok;
+}
+
+static int g_413_modex_cnt, g_413_modex_saw_exe;
+static BOOL CALLBACK cb_modex_a(PCSTR name, DWORD64 base, ULONG size, PVOID ctx)
+{
+    (void)name; (void)size;
+    g_413_modex_cnt++;
+    if (base == (DWORD64)(ULONG_PTR)GetModuleHandleA(NULL)) g_413_modex_saw_exe = 1;
+    return ctx ? FALSE : TRUE;
+}
+static BOOL CALLBACK cb_modex_w(PCWSTR name, DWORD64 base, ULONG size, PVOID ctx)
+{
+    (void)name; (void)size;
+    g_413_modex_cnt++;
+    if (base == (DWORD64)(ULONG_PTR)GetModuleHandleA(NULL)) g_413_modex_saw_exe = 1;
+    return ctx ? FALSE : TRUE;
+}
+
+static BOOL CALLBACK cb_dirtree_all_a(PCSTR path, PVOID ctx)
+{
+    (void)path;
+    (*(int *)ctx)++;
+    return FALSE; /* FALSE = keep searching */
+}
+static BOOL CALLBACK cb_dirtree_stop_a(PCSTR path, PVOID ctx)
+{
+    (void)path;
+    (*(int *)ctx)++;
+    return TRUE; /* TRUE = found & stop */
+}
+static BOOL CALLBACK cb_dirtree_stop_w(PCWSTR path, PVOID ctx)
+{
+    (void)path;
+    (*(int *)ctx)++;
+    return TRUE;
+}
+
+static BOOL CALLBACK cb_fex_w_accept(HANDLE h, PCWSTR path, PVOID ctx)
+{
+    (void)h; (void)path;
+    (*(int *)ctx)++;
+    return TRUE;
+}
+static BOOL CALLBACK cb_fex_w_reject(HANDLE h, PCWSTR path, PVOID ctx)
+{
+    (void)h; (void)path;
+    (*(int *)ctx)++;
+    return FALSE;
+}
+
+static BOOL CALLBACK cb_sffip_reject_then_accept_a(PCSTR path, PVOID ctx)
+{
+    (void)path;
+    int *cnt = (int *)ctx;
+    (*cnt)++;
+    /* PFINDFILEINPATHCALLBACK: TRUE = continue searching, FALSE = accept & stop */
+    return (*cnt == 1) ? TRUE : FALSE;
+}
+static BOOL CALLBACK cb_sffip_accept_w(PCWSTR path, PVOID ctx)
+{
+    (void)path;
+    (*(int *)ctx)++;
+    return FALSE; /* FALSE = accept & stop */
+}
+
+struct enum_lines_ctx_413 { int count; int stop_at; DWORD lines[8]; DWORD64 addrs[8]; };
+static BOOL CALLBACK cb_enum_lines_a(PSRCCODEINFO sci, PVOID ctx)
+{
+    struct enum_lines_ctx_413 *c = (struct enum_lines_ctx_413 *)ctx;
+    if (c->count < 8) {
+        c->lines[c->count] = sci->LineNumber;
+        c->addrs[c->count] = sci->Address;
+    }
+    c->count++;
+    if (c->stop_at && c->count >= c->stop_at) return FALSE;
+    return TRUE;
+}
+static BOOL CALLBACK cb_enum_lines_w(PSRCCODEINFOW sci, PVOID ctx)
+{
+    struct enum_lines_ctx_413 *c = (struct enum_lines_ctx_413 *)ctx;
+    if (c->count < 8) {
+        c->lines[c->count] = sci->LineNumber;
+        c->addrs[c->count] = sci->Address;
+    }
+    c->count++;
+    if (c->stop_at && c->count >= c->stop_at) return FALSE;
+    return TRUE;
+}
+
+static void test_dbghelp_413(void)
+{
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    CHECK(dh != NULL);
+    if (!dh) return;
+
+    typedef BOOL (WINAPI *pfn_EnumModEx)(HANDLE, PENUMLOADED_MODULES_CALLBACK64, PVOID);
+    typedef BOOL (WINAPI *pfn_EnumModExW)(HANDLE, PENUMLOADED_MODULES_CALLBACKW64, PVOID);
+    typedef BOOL (WINAPI *pfn_EnumDirTree)(HANDLE, PCSTR, PCSTR, PSTR, PENUMDIRTREE_CALLBACK, PVOID);
+    typedef BOOL (WINAPI *pfn_EnumDirTreeW)(HANDLE, PCWSTR, PCWSTR, PWSTR, BOOL (CALLBACK *)(PCWSTR, PVOID), PVOID);
+    typedef BOOL (WINAPI *pfn_SearchTree)(PCSTR, PCSTR, PSTR);
+    typedef BOOL (WINAPI *pfn_SearchTreeW)(PCWSTR, PCWSTR, PWSTR);
+    typedef HANDLE (WINAPI *pfn_FindExe)(PCSTR, PCSTR, PSTR);
+    typedef HANDLE (WINAPI *pfn_FindExeEx)(PCSTR, PCSTR, PSTR, PFIND_EXE_FILE_CALLBACK, PVOID);
+    typedef HANDLE (WINAPI *pfn_FindExeExW)(PCWSTR, PCWSTR, PWSTR, PFIND_EXE_FILE_CALLBACKW, PVOID);
+    typedef HANDLE (WINAPI *pfn_FindDbgExW)(PCWSTR, PCWSTR, PWSTR, PFIND_DEBUG_FILE_CALLBACKW, PVOID);
+    typedef BOOL (WINAPI *pfn_SymFind)(HANDLE, PCSTR, PCSTR, PVOID, DWORD, DWORD, DWORD, PSTR, PFINDFILEINPATHCALLBACK, PVOID);
+    typedef BOOL (WINAPI *pfn_SymFindW)(HANDLE, PCWSTR, PCWSTR, PVOID, DWORD, DWORD, DWORD, PWSTR, PFINDFILEINPATHCALLBACKW, PVOID);
+    typedef BOOL (WINAPI *pfn_SymGetSymFile)(HANDLE, PCSTR, PCSTR, DWORD, PSTR, size_t, PSTR, size_t);
+    typedef BOOL (WINAPI *pfn_SymGetSymFileW)(HANDLE, PCWSTR, PCWSTR, DWORD, PWSTR, size_t, PWSTR, size_t);
+    typedef BOOL (WINAPI *pfn_SymEnumLines)(HANDLE, ULONG64, PCSTR, PCSTR, PSYM_ENUMLINES_CALLBACK, PVOID);
+    typedef BOOL (WINAPI *pfn_SymEnumLinesW)(HANDLE, ULONG64, PCWSTR, PCWSTR, PSYM_ENUMLINES_CALLBACKW, PVOID);
+
+    pfn_EnumModEx pEnumModEx = (pfn_EnumModEx)GetProcAddress(dh, "EnumerateLoadedModulesEx");
+    pfn_EnumModExW pEnumModExW = (pfn_EnumModExW)GetProcAddress(dh, "EnumerateLoadedModulesExW");
+    pfn_EnumDirTree pEnumTree = (pfn_EnumDirTree)GetProcAddress(dh, "EnumDirTree");
+    pfn_EnumDirTreeW pEnumTreeW = (pfn_EnumDirTreeW)GetProcAddress(dh, "EnumDirTreeW");
+    pfn_SearchTree pSearchTree = (pfn_SearchTree)GetProcAddress(dh, "SearchTreeForFile");
+    pfn_SearchTreeW pSearchTreeW = (pfn_SearchTreeW)GetProcAddress(dh, "SearchTreeForFileW");
+    pfn_FindExe pFindExe = (pfn_FindExe)GetProcAddress(dh, "FindExecutableImage");
+    pfn_FindExeEx pFindExeEx = (pfn_FindExeEx)GetProcAddress(dh, "FindExecutableImageEx");
+    pfn_FindExeExW pFindExeExW = (pfn_FindExeExW)GetProcAddress(dh, "FindExecutableImageExW");
+    pfn_FindDbgExW pFindDbgExW = (pfn_FindDbgExW)GetProcAddress(dh, "FindDebugInfoFileExW");
+    pfn_SymFind pSymFind = (pfn_SymFind)GetProcAddress(dh, "SymFindFileInPath");
+    pfn_SymFindW pSymFindW = (pfn_SymFindW)GetProcAddress(dh, "SymFindFileInPathW");
+    pfn_SymGetSymFile pSymGetSym = (pfn_SymGetSymFile)GetProcAddress(dh, "SymGetSymbolFile");
+    pfn_SymGetSymFileW pSymGetSymW = (pfn_SymGetSymFileW)GetProcAddress(dh, "SymGetSymbolFileW");
+    pfn_SymEnumLines pSymEnumLines = (pfn_SymEnumLines)GetProcAddress(dh, "SymEnumLines");
+    pfn_SymEnumLinesW pSymEnumLinesW = (pfn_SymEnumLinesW)GetProcAddress(dh, "SymEnumLinesW");
+
+    CHECK(pEnumModEx && pEnumModExW && pEnumTree && pEnumTreeW && pSearchTree && pSearchTreeW);
+    CHECK(pFindExe && pFindExeEx && pFindExeExW && pFindDbgExW);
+    CHECK(pSymFind && pSymFindW && pSymGetSym && pSymGetSymW && pSymEnumLines && pSymEnumLinesW);
+    if (!pEnumModEx || !pEnumModExW || !pEnumTree || !pEnumTreeW || !pSearchTree || !pSearchTreeW ||
+        !pFindExe || !pFindExeEx || !pFindExeExW || !pFindDbgExW || !pSymFind || !pSymFindW ||
+        !pSymGetSym || !pSymGetSymW || !pSymEnumLines || !pSymEnumLinesW)
+        return;
+
+    /* 1. EnumerateLoadedModulesEx / ExW (and cancellation) */
+    g_413_modex_cnt = g_413_modex_saw_exe = 0;
+    CHECK(pEnumModEx(proc, cb_modex_a, NULL) && g_413_modex_cnt >= 2 && g_413_modex_saw_exe);
+    g_413_modex_cnt = 0;
+    CHECK(pEnumModEx(proc, cb_modex_a, (void *)1) && g_413_modex_cnt == 1);
+    g_413_modex_cnt = g_413_modex_saw_exe = 0;
+    CHECK(pEnumModExW(proc, cb_modex_w, NULL) && g_413_modex_cnt >= 2 && g_413_modex_saw_exe);
+    CHECK(!pEnumModExW(proc, NULL, NULL));
+
+    /* 2. Temp directory tree for EnumDirTree / SearchTreeForFile / FindExecutableImage / FindDebugInfoFileExW / SymFindFileInPath */
+    char tmp[MAX_PATH] = {}, root[MAX_PATH] = {}, d1[MAX_PATH] = {}, d2[MAX_PATH] = {}, f1[MAX_PATH] = {}, f2[MAX_PATH] = {};
+    GetTempPathA(sizeof(tmp), tmp);
+    snprintf(root, sizeof(root), "%stt_dbg413_%lu", tmp, (unsigned long)GetCurrentProcessId());
+    snprintf(d1, sizeof(d1), "%s\\dir1", root);
+    snprintf(d2, sizeof(d2), "%s\\dir2", root);
+    snprintf(f1, sizeof(f1), "%s\\target_413.bin", d1);
+    snprintf(f2, sizeof(f2), "%s\\target_413.bin", d2);
+    CreateDirectoryA(root, NULL);
+    CreateDirectoryA(d1, NULL);
+    CreateDirectoryA(d2, NULL);
+    {
+        HANDLE h = CreateFileA(f1, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = CreateFileA(f2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+
+    char outa[MAX_PATH] = {};
+    WCHAR outw[MAX_PATH] = {}, wroot[MAX_PATH] = {}, wd1[MAX_PATH] = {}, wd2[MAX_PATH] = {};
+    MultiByteToWideChar(CP_ACP, 0, root, -1, wroot, MAX_PATH);
+    MultiByteToWideChar(CP_ACP, 0, d1, -1, wd1, MAX_PATH);
+    MultiByteToWideChar(CP_ACP, 0, d2, -1, wd2, MAX_PATH);
+
+    CHECK(pSearchTree(root, "target_413.bin", outa) && strstr(outa, "target_413.bin") != NULL);
+    CHECK(pSearchTreeW(wroot, L"target_413.bin", outw) && wcsstr(outw, L"target_413.bin") != NULL);
+    CHECK(!pSearchTree(root, "no_such_413.bin", outa));
+
+    int hits = 0;
+    CHECK(!pEnumTree(proc, root, "target_413.bin", outa, cb_dirtree_all_a, &hits) && hits == 2);
+    hits = 0; outa[0] = 0;
+    CHECK(pEnumTree(proc, root, "target_413.bin", outa, cb_dirtree_stop_a, &hits) && hits == 1 && strstr(outa, "target_413.bin") != NULL);
+    hits = 0; outw[0] = 0;
+    CHECK(pEnumTreeW(proc, wroot, L"target_413.bin", outw, cb_dirtree_stop_w, &hits) && hits == 1 && wcsstr(outw, L"target_413.bin") != NULL);
+
+    /* 3. FindExecutableImage{,Ex,ExW} & FindDebugInfoFileExW */
+    char multi_sp[MAX_PATH * 2] = {};
+    snprintf(multi_sp, sizeof(multi_sp), "%s;%s", d1, d2);
+    WCHAR wmulti_sp[MAX_PATH * 2] = {};
+    MultiByteToWideChar(CP_ACP, 0, multi_sp, -1, wmulti_sp, MAX_PATH * 2);
+
+    outa[0] = 0;
+    HANDLE hf = pFindExe("target_413.bin", multi_sp, outa);
+    CHECK(hf != NULL && strstr(outa, "dir1") != NULL);
+    if (hf) CloseHandle(hf);
+
+    hits = 0; outa[0] = 0;
+    hf = pFindExeEx("target_413.bin", multi_sp, outa, dbg_file_accept, &hits);
+    CHECK(hf != NULL && hits == 1);
+    if (hf) CloseHandle(hf);
+
+    hits = 0; outw[0] = 0;
+    hf = pFindExeExW(L"target_413.bin", wmulti_sp, outw, cb_fex_w_accept, &hits);
+    CHECK(hf != NULL && hits == 1 && wcsstr(outw, L"target_413.bin") != NULL);
+    if (hf) CloseHandle(hf);
+
+    hits = 0;
+    hf = pFindDbgExW(L"target_413.bin", wmulti_sp, outw, cb_fex_w_reject, &hits);
+    CHECK(hf == NULL && hits == 2); /* rejected both dir1 and dir2 */
+
+    /* 4. Synthetic PDB with GUID + age + real C13 line table */
+    GUID pdb_guid = { 0x11223344u, 0x5566u, 0x7788u, { 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01 } };
+    GUID wrong_guid = { 0xDEADBEEFu, 0x1111u, 0x2222u, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    char pdb1[MAX_PATH] = {}, pdb2[MAX_PATH] = {};
+    snprintf(pdb1, sizeof(pdb1), "%s\\tt_lines_413.pdb", d1);
+    snprintf(pdb2, sizeof(pdb2), "%s\\tt_lines_413.pdb", d2);
+    CHECK(write_test_pdb_lines_413(pdb1, &pdb_guid, 3));
+    CHECK(write_test_pdb_lines_413(pdb2, &pdb_guid, 3));
+
+    /* SymFindFileInPath{,W}: GUID + age matching + callback convention */
+    outa[0] = 0;
+    CHECK(pSymFind(proc, multi_sp, "tt_lines_413.pdb", &pdb_guid, 3, 0, SSRVOPT_GUIDPTR, outa, NULL, NULL));
+    CHECK(strstr(outa, "dir1") != NULL && strstr(outa, "tt_lines_413.pdb") != NULL);
+    CHECK(!pSymFind(proc, multi_sp, "tt_lines_413.pdb", &wrong_guid, 3, 0, SSRVOPT_GUIDPTR, outa, NULL, NULL));
+    CHECK(!pSymFind(proc, multi_sp, "tt_lines_413.pdb", &pdb_guid, 99, 0, SSRVOPT_GUIDPTR, outa, NULL, NULL));
+
+    hits = 0; outa[0] = 0;
+    CHECK(pSymFind(proc, multi_sp, "tt_lines_413.pdb", &pdb_guid, 3, 0, SSRVOPT_GUIDPTR, outa, cb_sffip_reject_then_accept_a, &hits));
+    CHECK(hits == 2 && strstr(outa, "dir2") != NULL);
+
+    hits = 0; outw[0] = 0;
+    CHECK(pSymFindW(proc, wmulti_sp, L"tt_lines_413.pdb", &pdb_guid, 3, 0, SSRVOPT_GUIDPTR, outw, cb_sffip_accept_w, &hits));
+    CHECK(hits == 1 && wcsstr(outw, L"tt_lines_413.pdb") != NULL);
+
+    /* SymGetSymbolFile{,W} */
+    char symout[MAX_PATH] = {}, dbgout[MAX_PATH] = {};
+    CHECK(pSymGetSym(proc, multi_sp, "tt_lines_413.exe", 2 /* sfPdb */, symout, sizeof(symout), dbgout, sizeof(dbgout)));
+    CHECK(strstr(symout, "tt_lines_413.pdb") != NULL);
+    SetLastError(0);
+    CHECK(!pSymGetSym(proc, multi_sp, "tt_lines_413.exe", 2, symout, 4, NULL, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    WCHAR wsymout[MAX_PATH] = {};
+    CHECK(pSymGetSymW(proc, wmulti_sp, L"tt_lines_413.exe", 2, wsymout, MAX_PATH, NULL, 0) && wcsstr(wsymout, L"tt_lines_413.pdb") != NULL);
+
+    /* 5. Real PDB C13 lines: SymGetLineFromAddr{64,W64}, SymGetLineNext/Prev{64,W64}, SymGetLineFromName{64,W64}, SymEnumLines{,W} */
+    DWORD64 base = 0x54000000ULL;
+    CHECK(SymLoadModule64(proc, NULL, pdb1, "tt_lines_413", base, 0x10000) == base);
+
+    IMAGEHLP_LINE64 l64 = { sizeof(l64) };
+    DWORD disp = 99;
+    /* seg=1 -> rva 0x1000, off_con=0x100 -> lines at base+0x1100 (line 10), base+0x1110 (line 20), base+0x1130 (line 42) */
+    CHECK(SymGetLineFromAddr64(proc, base + 0x1104, &disp, &l64));
+    CHECK(disp == 4 && l64.LineNumber == 10 && l64.Address == base + 0x1100 && l64.FileName && strstr(l64.FileName, "main_413.c"));
+
+    /* Step forward through all 3 lines and hit end */
+    CHECK(SymGetLineNext64(proc, &l64) && l64.LineNumber == 20 && l64.Address == base + 0x1110);
+    CHECK(SymGetLineNext64(proc, &l64) && l64.LineNumber == 42 && l64.Address == base + 0x1130 && strstr(l64.FileName, "util_413.c"));
+    SetLastError(0);
+    CHECK(!SymGetLineNext64(proc, &l64) && GetLastError() == ERROR_NOT_FOUND);
+    /* Step backward to start and hit beginning */
+    CHECK(SymGetLinePrev64(proc, &l64) && l64.LineNumber == 20 && l64.Address == base + 0x1110);
+    CHECK(SymGetLinePrev64(proc, &l64) && l64.LineNumber == 10 && l64.Address == base + 0x1100);
+    SetLastError(0);
+    CHECK(!SymGetLinePrev64(proc, &l64) && GetLastError() == ERROR_NOT_FOUND);
+
+    /* Wide variants */
+    IMAGEHLP_LINEW64 lw64 = { sizeof(lw64) };
+    disp = 99;
+    CHECK(SymGetLineFromAddrW64(proc, base + 0x1110, &disp, &lw64));
+    CHECK(disp == 0 && lw64.LineNumber == 20 && lw64.FileName && wcsstr(lw64.FileName, L"main_413.c"));
+    CHECK(SymGetLineNextW64(proc, &lw64) && lw64.LineNumber == 42 && wcsstr(lw64.FileName, L"util_413.c"));
+    CHECK(SymGetLinePrevW64(proc, &lw64) && lw64.LineNumber == 20);
+
+    /* SymGetLineFromName64 / W64 */
+    LONG ndisp = 99;
+    memset(&l64, 0, sizeof(l64)); l64.SizeOfStruct = sizeof(l64);
+    CHECK(SymGetLineFromName64(proc, "tt_lines_413", "util_413.c", 40, &ndisp, &l64));
+    CHECK(l64.LineNumber == 42 && ndisp == 2 && l64.Address == base + 0x1130);
+
+    /* SymEnumLines / SymEnumLinesW */
+    struct enum_lines_ctx_413 lctx = {};
+    CHECK(pSymEnumLines(proc, base, NULL, NULL, cb_enum_lines_a, &lctx));
+    CHECK(lctx.count == 3 && lctx.lines[0] == 10 && lctx.lines[1] == 20 && lctx.lines[2] == 42);
+
+    memset(&lctx, 0, sizeof(lctx));
+    CHECK(pSymEnumLines(proc, base, NULL, "*util_413*", cb_enum_lines_a, &lctx));
+    CHECK(lctx.count == 1 && lctx.lines[0] == 42);
+
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.stop_at = 2;
+    CHECK(pSymEnumLinesW(proc, base, NULL, NULL, cb_enum_lines_w, &lctx) && lctx.count == 2);
+
+    CHECK(SymUnloadModule64(proc, base));
+
+    /* Cleanup temp files and directories */
+    DeleteFileA(pdb1); DeleteFileA(pdb2);
+    DeleteFileA(f1); DeleteFileA(f2);
+    RemoveDirectoryA(d1); RemoveDirectoryA(d2); RemoveDirectoryA(root);
+    FreeLibrary(dh);
+}
+
 int main(void)
 {
     proc = GetCurrentProcess();
@@ -1628,6 +2443,8 @@ int main(void)
     test_minidump();
     test_cabinet_compress();
     test_wer();
+    test_pdh_413();
+    test_dbghelp_413();
     CHECK(SymCleanup(proc));
     SetLastError(0xdeadbeef);
     CHECK(!SymCleanup(proc) && GetLastError() == ERROR_INVALID_HANDLE);
