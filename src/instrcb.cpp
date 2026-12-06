@@ -144,6 +144,8 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa_register %rbp\n"
         "    movl %eax, %eax\n"
         "    pushq %rax\n"                       /* [rbp - 8]: the number */
+        "    pushfq\n"                           /* [rbp - 16]: guest RFLAGS (sysretq puts RFLAGS in R11 and restores it) */
+        "    cld\n"                              /* System V / Win64 ABI requires DF=0 before C calls */
         "    cmpl $0x1000, %eax\n"               /* bit 12: win32u's table */
         "    jae 7f\n"
         "    leaq tt_nt_syscall_fn(%rip), %r11\n"
@@ -172,25 +174,33 @@ __asm__(".pushsection .text\n"
         "4:  movl -8(%rbp), %ecx\n"              /* a number without a builtin */
         "    call tt_syscall_unimplemented\n"
         "5:  movq -8(%rbp), %r10\n"
+        "    movq -16(%rbp), %r11\n"             /* guest RFLAGS */
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
-        "    movq tt_instr_callback(%rip), %rcx\n"
-        "    testq %rcx, %rcx\n"
-        "    jz 6f\n"
         "    cmpq $0x1000, %r10\n"
         "    jae 9f\n"
         "    shlq $5, %r10\n"
         "    addq tt_instr_stub_base(%rip), %r10\n"
         "10: addq $0x14, %r10\n"                 /* the stub's \"ret\" after its \"syscall\" */
-        "    pushfq\n"
-        "    popq %r11\n"
+        "    movq tt_instr_callback(%rip), %rcx\n"
+        "    testq %rcx, %rcx\n"
+        "    jz 6f\n"
+        "    pushq %r11\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    popfq\n"
+        "    .cfi_adjust_cfa_offset -8\n"
         "    jmp *%rcx\n"
         "9:  subq $0x1000, %r10\n"
         "    shlq $5, %r10\n"
         "    addq tt_instr_w32_stub_base(%rip), %r10\n"
         "    jmp 10b\n"
-        "6:  ret\n"
+        "6:  movq %r10, %rcx\n"                  /* sysretq parity: RCX = stub's post-syscall ret, R11 = RFLAGS */
+        "    pushq %r11\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    popfq\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"
         /* tt_instr_kiuser_call(entry, fn, a1, a2, a3, regs) (ms_abi): a transition to user mode at entry
