@@ -372,6 +372,14 @@ static const struct wl_callback_listener warp_done_listener = { warp_done };
  * of the content subsurface); false when the point is not on it */
 static bool app_to_surface(struct tt_wl_window *ww, double ax, double ay, bool vk, double *sx, double *sy)
 {
+    if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) {
+        /* 1:1 unscaled surface: (vk_x, vk_y) is (content_x, content_y), the client area's offset
+         * inside ww->surface (menu bar, left scrollbar), not fullscreen letterboxing. */
+        double x = vk ? ax - ww->vk_x : ax, y = vk ? ay - ww->vk_y : ay;
+        int w = vk ? ww->surf_w - ww->vk_x : ww->surf_w, h = vk ? ww->surf_h - ww->vk_y : ww->surf_h;
+        *sx = x; *sy = y;
+        return x >= 0 && y >= 0 && x < w && y < h;
+    }
     int w = ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
     double x = ax * w / (ww->app_w > 0 ? ww->app_w : 1), y = ay * h / (ww->app_h > 0 ? ww->app_h : 1);
     if (!vk) { x += ww->vk_x; y += ww->vk_y; w = ww->surf_w; h = ww->surf_h; }
@@ -476,7 +484,9 @@ static bool confine_region(struct tt_wl_window *ww, bool vk, int r[4], bool *emp
     double x0, y0, x1, y1;
     app_to_surface(ww, wl.confine_rect[0], wl.confine_rect[1], vk, &x0, &y0);
     app_to_surface(ww, wl.confine_rect[2], wl.confine_rect[3], vk, &x1, &y1);
-    int w = vk && ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = vk && ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
+    bool unscaled = ww->app_w == ww->surf_w && ww->app_h == ww->surf_h;
+    int w = vk ? (unscaled ? ww->surf_w - ww->vk_x : (ww->vk_w > 0 ? ww->vk_w : ww->surf_w)) : ww->surf_w;
+    int h = vk ? (unscaled ? ww->surf_h - ww->vk_y : (ww->vk_h > 0 ? ww->vk_h : ww->surf_h)) : ww->surf_h;
     if (w <= 0 || h <= 0) { *empty = true; return false; }
     /* rounded outward (as winewayland): up to one logical unit more than asked, never a pixel of it cut off;
      * clamp in double before narrowing to int so extreme clips (e.g. INT_MAX on an upscaled surface) never overflow */
@@ -581,10 +591,18 @@ void tt_wl_pointer_confine(tt_window *w, const RECT *r)
 }
 
 static struct wl_surface *pointer_surface;
-/* surface-local pointer position -> application client coordinates */
+/* surface-local pointer position -> application surface coordinates */
 static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
 {
     double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
+    if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) {
+        /* 1:1 unscaled surface: (vk_x, vk_y) is (content_x, content_y) inside ww->surface.
+         * Events on ww->surface are already in surface coordinates; events on vk_surface must
+         * add (vk_x, vk_y) so tt_user_on_pointer_motion receives surface-origin coordinates. */
+        if (pointer_surface && pointer_surface == ww->vk_surface) { x += ww->vk_x; y += ww->vk_y; }
+        *ax = x; *ay = y;
+        return;
+    }
     if (pointer_surface != ww->vk_surface) { x -= ww->vk_x; y -= ww->vk_y; }   /* events on the parent (letterbox bars) */
     int w = ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
     *ax = x * ww->app_w / (w ? w : 1); *ay = y * ww->app_h / (h ? h : 1);
