@@ -2,15 +2,17 @@
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
 
-/* ---- priorities and affinity: kept as Windows reports them and applied to the Linux thread as far as the
- * system allows (lowering always works; raising needs CAP_SYS_NICE or RLIMIT_NICE, otherwise the value is
- * only recorded, as a non-elevated Windows process would see a clamp) */
+/* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
+ * NtSetInformationThread/Process, ThreadPriority/BasePriority/IoPriority) intentionally record and
+ * report Windows state ONLY for API parity. They MUST NOT call Linux setpriority() or SYS_ioprio_set
+ * (or alter host scheduling policy) so Windows apps never fight host Linux schedulers (ananicy-cpp,
+ * scx_elara, gamemode, etc.) or accidentally demote nice -5 game threads. Hard CPU affinity and CPU
+ * sets continue to apply via sched_setaffinity(). */
 static DWORD prio_class = 0x20;                 /* NORMAL_PRIORITY_CLASS */
 static bool proc_background;
 static DWORD_PTR proc_affinity;                 /* 0: every CPU */
 static bool proc_boost_disabled;                /* SetProcessPriorityBoost: recorded (Linux has no priority boost) */
 static ULONG proc_io_priority = 2;              /* IO_PRIORITY_HINT: IoPriorityNormal */
-static bool io_applied;                         /* a thread got a Linux I/O priority from it */
 /* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
 static DWORD_PTR system_mask(void)
 {
@@ -22,22 +24,15 @@ static DWORD_PTR system_mask(void)
     return m;
 }
 static DWORD_PTR process_mask(void) { return proc_affinity ? proc_affinity : system_mask(); }
-static int class_nice(DWORD c)
+__attribute__((constructor)) static void process_thread_startup_init(void)
 {
-    switch (c) { case 0x40: return 10; case 0x4000: return 5; case 0x8000: return -5; case 0x80: return -10; case 0x100: return -15; default: return 0; }
+    /* 1 us timer slack inherited across clone()/pthread_create() by every Win32 and helper thread */
+    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
 }
 /* the base priority of a priority class (a thread at THREAD_PRIORITY_NORMAL) */
 static LONG class_base(DWORD c)
 {
     switch (c) { case 0x40: return 4; case 0x4000: return 6; case 0x8000: return 10; case 0x80: return 13; case 0x100: return 24; default: return 8; }
-}
-static int thread_nice(const tt_thread *t)
-{
-    if (t->background || proc_background) return 19;
-    if (t->priority == -15) return 19;                                        /* THREAD_PRIORITY_IDLE */
-    if (t->priority == 15) return -15;                                        /* THREAD_PRIORITY_TIME_CRITICAL */
-    int n = class_nice(__atomic_load_n(&prio_class, __ATOMIC_RELAXED)) - 2 * t->priority;
-    return n < -20 ? -20 : n > 19 ? 19 : n;
 }
 /* CPU sets (SetProcessDefaultCpuSets as logical indexes, 0: none; ntdll_sysinfo.cpp) are soft: they narrow the
  * hard affinity (thread mask within the process mask) but never widen it, and when they share no CPU with it
@@ -47,17 +42,8 @@ static void apply_thread(tt_thread *t)
 {
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
-    setpriority(PRIO_PROCESS, (id_t)tid, thread_nice(t));
-    /* the process's I/O priority on each thread (Linux keeps it per thread): very low = the idle class, low = best
-     * effort 7, normal = none (follows the nice value, so background mode lowers it too), high = best effort 0;
-     * Titania's own host threads (apply_host_threads) keep theirs, as they do no program I/O */
-    ULONG io = __atomic_load_n(&proc_io_priority, __ATOMIC_RELAXED);
-    if (io != 2 || __atomic_load_n(&io_applied, __ATOMIC_RELAXED)) {
-        int v = io == 0 ? 3 << 13 : io == 1 ? (2 << 13) | 7 : io >= 3 ? 2 << 13 : 0;
-        syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS: one thread */, (int)tid, v);
-        __atomic_store_n(&io_applied, true, __ATOMIC_RELAXED);
-    }
-    tt_kuser_follow_nice(tid);                                                /* the KUSER updater must not fall behind it */
+    /* Windows priority/class/background/I/O-priority calls intentionally do not touch Linux nice/ioprio;
+     * leave host scheduling policy to the OS / ananicy-cpp / scx_elara. */
     /* the Linux affinity is Titania's only while a Windows mask or CPU set narrows the thread: otherwise it is
      * left alone (taskset, gamemode pinning), and a thread Titania pinned goes back to the whole startup set
      * (including CPUs beyond the 64 / 32 a processor group shows), not to the CPUs the mask can name */
@@ -147,8 +133,7 @@ static void set_affinity(DWORD_PTR m)
     pthread_mutex_unlock(&tt_threads_lock);
 }
 static void set_io_priority(ULONG v) { __atomic_store_n(&proc_io_priority, v, __ATOMIC_RELAXED); apply_all(); }
-void tt_process::apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || __atomic_load_n(&prio_class, __ATOMIC_RELAXED) != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets
-                                                  || proc_io_priority != 2) apply_thread(t); }
+void tt_process::apply_pending(tt_thread *t) { if (t->affinity || t->cpu_sets || t->affinity_applied || proc_affinity || tt_proc_cpu_sets) apply_thread(t); }
 static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
@@ -188,14 +173,7 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
             c = 0x80; memcpy(d, &c, 4);
             st = tt_process_info_remote(h, true, 18, d, &reached);
         }
-        if (!reached) {   /* not a Titania process that answers: its main thread's nice value, as far as Linux lets us */
-            extern bool tt_spawn_ended(HANDLE h);
-            DWORD pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h);
-            /* not once it has ended: its pid may be another process's by now (review 248 L2; an ended one was answered
-             * with success above, as for the other settings) */
-            if (pid && !tt_spawn_ended(h)) setpriority(PRIO_PROCESS, (id_t)pid, class_nice(c));
-            return TRUE;
-        }
+        if (!reached) return TRUE;   /* non-Titania target: do not alter host nice */
         if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
         return TRUE;
     }
