@@ -1565,6 +1565,377 @@ static void test_devenum_cfgmgr32(void)
     FreeLibrary(cm);
 }
 
+static void test_devenum_topic386(void)
+{
+    HMODULE cm = LoadLibraryA("cfgmgr32.dll");
+    HMODULE sa = GetModuleHandleA("setupapi.dll");
+    HMODULE cc = LoadLibraryA("comctl32.dll");
+    CHECK(cm && sa && cc);
+    if (!cm || !sa || !cc) return;
+
+    static const GUID g_hid = { 0x745a17a0, 0x74d3, 0x11d0, { 0xb6, 0xfe, 0x00, 0xa0, 0xc9, 0x0f, 0x57, 0xda } };
+    static const GUID g_sys = { 0x4d36e97d, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+    static const GUID g_bad = { 0xdeadbeef, 0x0001, 0x0002, { 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a } };
+    static const GUID g_inf_cls = { 0xaabbccdd, 0x1122, 0x3344, { 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x11, 0x22 } };
+    static const GUID g_if_t = { 0x22334455, 0x6677, 0x8899, { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x03, 0x86 } };
+    static const DEVPROPKEY k_custom_str = { { 0x12345678, 0x9abc, 0x4def, { 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } }, 2 };
+    static const DEVPROPKEY k_custom_u32 = { { 0x12345678, 0x9abc, 0x4def, { 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } }, 3 };
+    static const DEVPROPKEY k_if_custom  = { { 0x87654321, 0x4321, 0x4abc, { 0x90, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70 } }, 5 };
+    HMACHINE bogus = (HMACHINE)(ULONG_PTR)0x12345;
+
+    /* Verify new CM_* exports exist in BOTH cfgmgr32 and setupapi */
+    {
+        static const char *const cm_names[] = {
+            "CM_Get_Class_NameA", "CM_Get_Class_NameW", "CM_Get_Class_Name_ExA", "CM_Get_Class_Name_ExW",
+            "CM_Get_Depth", "CM_Get_Depth_Ex",
+            "CM_Get_DevNode_Custom_PropertyA", "CM_Get_DevNode_Custom_PropertyW",
+            "CM_Get_DevNode_Custom_Property_ExA", "CM_Get_DevNode_Custom_Property_ExW",
+            "CMP_WaitNoPendingInstallEvents"
+        };
+        for (size_t i = 0; i < sizeof cm_names / sizeof cm_names[0]; i++) {
+            CHECK(GetProcAddress(cm, cm_names[i]) != NULL);
+            CHECK(GetProcAddress(sa, cm_names[i]) != NULL);
+        }
+        DWORD (WINAPI *pWaitCm)(DWORD) = (void *)GetProcAddress(cm, "CMP_WaitNoPendingInstallEvents");
+        DWORD (WINAPI *pWaitSa)(DWORD) = (void *)GetProcAddress(sa, "CMP_WaitNoPendingInstallEvents");
+        if (pWaitCm && pWaitSa) {
+            CHECK(pWaitCm(0) == WAIT_OBJECT_0);
+            CHECK(pWaitSa(50) == WAIT_OBJECT_0);
+        }
+    }
+
+    /* ---- 1. SetupDiSetDevicePropertyW, SetupDiSetDeviceInterfacePropertyW, CustomDeviceProperty, CM_Get_DevNode_Custom_Property ---- */
+    {
+        BOOL (WINAPI *pGetDevProp)(HDEVINFO, PSP_DEVINFO_DATA, const DEVPROPKEY *, DEVPROPTYPE *, PBYTE, DWORD, PDWORD, DWORD) =
+            (void *)GetProcAddress(sa, "SetupDiGetDevicePropertyW");
+        BOOL (WINAPI *pSetDevProp)(HDEVINFO, PSP_DEVINFO_DATA, const DEVPROPKEY *, DEVPROPTYPE, const BYTE *, DWORD, DWORD) =
+            (void *)GetProcAddress(sa, "SetupDiSetDevicePropertyW");
+        BOOL (WINAPI *pDevKeys)(HDEVINFO, PSP_DEVINFO_DATA, DEVPROPKEY *, DWORD, PDWORD, DWORD) =
+            (void *)GetProcAddress(sa, "SetupDiGetDevicePropertyKeys");
+        BOOL (WINAPI *pGetIfProp)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, const DEVPROPKEY *, DEVPROPTYPE *, PBYTE, DWORD, PDWORD, DWORD) =
+            (void *)GetProcAddress(sa, "SetupDiGetDeviceInterfacePropertyW");
+        BOOL (WINAPI *pSetIfProp)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, const DEVPROPKEY *, DEVPROPTYPE, const BYTE *, DWORD, DWORD) =
+            (void *)GetProcAddress(sa, "SetupDiSetDeviceInterfacePropertyW");
+        BOOL (WINAPI *pIfKeys)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, DEVPROPKEY *, DWORD, PDWORD, DWORD) =
+            (void *)GetProcAddress(sa, "SetupDiGetDeviceInterfacePropertyKeys");
+        CONFIGRET (WINAPI *pCmGetDevProp)(DEVINST, const DEVPROPKEY *, DEVPROPTYPE *, BYTE *, ULONG *, ULONG) =
+            (void *)GetProcAddress(cm, "CM_Get_DevNode_PropertyW");
+        CONFIGRET (WINAPI *pCmGetIfProp)(const WCHAR *, const DEVPROPKEY *, DEVPROPTYPE *, BYTE *, ULONG *, ULONG) =
+            (void *)GetProcAddress(cm, "CM_Get_Device_Interface_PropertyW");
+        CHECK(pGetDevProp && pSetDevProp && pDevKeys && pGetIfProp && pSetIfProp && pIfKeys && pCmGetDevProp && pCmGetIfProp);
+
+        HDEVINFO set = SetupDiCreateDeviceInfoList(&g_sys, NULL);
+        CHECK(set != INVALID_HANDLE_VALUE);
+        SP_DEVINFO_DATA di = { sizeof di };
+        CHECK(SetupDiCreateDeviceInfoA(set, "ROOT\\TITANIA_T386\\0000", &g_sys, "Topic 386 Device", NULL, 0, &di));
+        CHECK(SetupDiRegisterDeviceInfo(set, &di, 0, NULL, NULL, NULL));
+
+        if (pGetDevProp && pSetDevProp && pDevKeys && pCmGetDevProp) {
+            const WCHAR sval[] = L"Hello Custom Prop";
+            DWORD uval = 0xCAFEBABEu, got_u = 0, req = 0;
+            DEVPROPTYPE pt = 0;
+            WCHAR wbuf[64];
+
+            /* Invalid args */
+            CHECK(!pSetDevProp(INVALID_HANDLE_VALUE, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)sval, sizeof sval, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+            CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)sval, sizeof sval, 1) && GetLastError() == ERROR_INVALID_FLAGS);
+            CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, NULL, 4, 0) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+            CHECK(!pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_UINT32, (const BYTE *)&uval, 2, 0) && GetLastError() == ERROR_INVALID_DATA);
+            CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_EMPTY, (const BYTE *)sval, sizeof sval, 0) && GetLastError() == ERROR_INVALID_DATA);
+
+            /* Set + Get + buffer-too-small + Keys + CM_Get_DevNode_PropertyW */
+            CHECK(pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)sval, sizeof sval, 0));
+            CHECK(pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_UINT32, (const BYTE *)&uval, sizeof uval, 0));
+            CHECK(!pGetDevProp(set, &di, &k_custom_str, &pt, (BYTE *)wbuf, 4, &req, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req == sizeof sval && pt == DEVPROP_TYPE_STRING);
+            CHECK(pGetDevProp(set, &di, &k_custom_str, &pt, (BYTE *)wbuf, sizeof wbuf, &req, 0) && pt == DEVPROP_TYPE_STRING && !lstrcmpW(wbuf, sval));
+            CHECK(pGetDevProp(set, &di, &k_custom_u32, &pt, (BYTE *)&got_u, sizeof got_u, &req, 0) && pt == DEVPROP_TYPE_UINT32 && got_u == uval);
+            ULONG cm_sz = sizeof got_u; got_u = 0;
+            CHECK(pCmGetDevProp(di.DevInst, &k_custom_u32, &pt, (BYTE *)&got_u, &cm_sz, 0) == CR_SUCCESS && got_u == uval);
+            DEVPROPKEY ks[64]; DWORD kcnt = 0;
+            CHECK(pDevKeys(set, &di, ks, 64, &kcnt, 0));
+            int saw_str = 0, saw_u32 = 0;
+            for (DWORD i = 0; i < kcnt; i++) {
+                if (!memcmp(&ks[i], &k_custom_str, sizeof k_custom_str)) saw_str = 1;
+                if (!memcmp(&ks[i], &k_custom_u32, sizeof k_custom_u32)) saw_u32 = 1;
+            }
+            CHECK(saw_str && saw_u32);
+
+            /* Delete (PropertyBuffer == NULL && PropertyBufferSize == 0) */
+            CHECK(pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_EMPTY, NULL, 0, 0));
+            CHECK(!pGetDevProp(set, &di, &k_custom_str, &pt, (BYTE *)wbuf, sizeof wbuf, &req, 0) && GetLastError() == ERROR_NOT_FOUND);
+            CHECK(pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_UINT32, NULL, 0, 0));
+            CHECK(!pGetDevProp(set, &di, &k_custom_u32, &pt, (BYTE *)&got_u, sizeof got_u, &req, 0) && GetLastError() == ERROR_NOT_FOUND);
+        }
+
+        /* Device interface property set/get/delete roundtrip */
+        SP_DEVICE_INTERFACE_DATA ifd = { sizeof ifd };
+        CHECK(SetupDiCreateDeviceInterfaceA(set, &di, &g_if_t, "P386", 0, &ifd));
+        if (pGetIfProp && pSetIfProp && pIfKeys && pCmGetIfProp) {
+            DWORD iv = 0x13572468u, got = 0, req = 0;
+            DEVPROPTYPE pt = 0;
+            CHECK(pSetIfProp(set, &ifd, &k_if_custom, DEVPROP_TYPE_UINT32, (const BYTE *)&iv, sizeof iv, 0));
+            CHECK(!pGetIfProp(set, &ifd, &k_if_custom, &pt, (BYTE *)&got, 2, &req, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req == 4);
+            CHECK(pGetIfProp(set, &ifd, &k_if_custom, &pt, (BYTE *)&got, sizeof got, &req, 0) && pt == DEVPROP_TYPE_UINT32 && got == iv);
+            BYTE db[512];
+            SP_DEVICE_INTERFACE_DETAIL_DATA_W *det = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)db;
+            det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            CHECK(SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof db, NULL, NULL));
+            ULONG cm_sz = sizeof got; got = 0;
+            CHECK(pCmGetIfProp(det->DevicePath, &k_if_custom, &pt, (BYTE *)&got, &cm_sz, 0) == CR_SUCCESS && got == iv);
+            DEVPROPKEY iks[32]; DWORD icnt = 0; int saw_if = 0;
+            CHECK(pIfKeys(set, &ifd, iks, 32, &icnt, 0));
+            for (DWORD i = 0; i < icnt; i++) if (!memcmp(&iks[i], &k_if_custom, sizeof k_if_custom)) saw_if = 1;
+            CHECK(saw_if);
+            CHECK(pSetIfProp(set, &ifd, &k_if_custom, DEVPROP_TYPE_EMPTY, NULL, 0, 0));
+            CHECK(!pGetIfProp(set, &ifd, &k_if_custom, &pt, (BYTE *)&got, sizeof got, &req, 0) && GetLastError() == ERROR_NOT_FOUND);
+        }
+
+        /* SetupDiGetCustomDevicePropertyA/W & CM_Get_DevNode_Custom_PropertyA/W/_ExA/_ExW + MERGE_MULTISZ */
+        {
+            HKEY dk = SetupDiCreateDevRegKeyA(set, &di, DICS_FLAG_GLOBAL, 0, DIREG_DEV, NULL, NULL);
+            CHECK(dk != INVALID_HANDLE_VALUE);
+            if (dk != INVALID_HANDLE_VALUE) {
+                const char *sz = "CustomVal386";
+                const char mdev[] = "devA\0devB\0";
+                DWORD dw = 0x55AA1234u;
+                CHECK(!RegSetValueExA(dk, "MyStr", 0, REG_SZ, (const BYTE *)sz, (DWORD)strlen(sz) + 1));
+                CHECK(!RegSetValueExA(dk, "MyDw", 0, REG_DWORD, (const BYTE *)&dw, 4));
+                CHECK(!RegSetValueExA(dk, "MyMulti", 0, REG_MULTI_SZ, (const BYTE *)mdev, sizeof mdev));
+                RegCloseKey(dk);
+            }
+            HKEY ck = NULL;
+            CHECK(!RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e97d-e325-11ce-bfc1-08002be10318}\\Device Parameters",
+                0, NULL, 0, KEY_ALL_ACCESS, NULL, &ck, NULL));
+            if (ck) {
+                const char mcls[] = "clsC\0";
+                CHECK(!RegSetValueExA(ck, "MyMulti", 0, REG_MULTI_SZ, (const BYTE *)mcls, sizeof mcls));
+                RegCloseKey(ck);
+            }
+
+            DWORD rt = 0, req = 0, got_dw = 0;
+            char ab[128]; WCHAR wb[128];
+            CHECK(!SetupDiGetCustomDevicePropertyA(set, &di, "MyStr", 0, &rt, (BYTE *)ab, 4, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && rt == REG_SZ && req == 13);
+            CHECK(SetupDiGetCustomDevicePropertyA(set, &di, "MyStr", 0, &rt, (BYTE *)ab, sizeof ab, &req) && rt == REG_SZ && !strcmp(ab, "CustomVal386"));
+            CHECK(SetupDiGetCustomDevicePropertyW(set, &di, L"MyStr", 0, &rt, (BYTE *)wb, sizeof wb, &req) && rt == REG_SZ && !lstrcmpW(wb, L"CustomVal386"));
+            CHECK(SetupDiGetCustomDevicePropertyA(set, &di, "MyDw", 0, &rt, (BYTE *)&got_dw, 4, &req) && rt == REG_DWORD && got_dw == 0x55AA1234u);
+            /* Without MERGE_MULTISZ: only device entries */
+            CHECK(SetupDiGetCustomDevicePropertyA(set, &di, "MyMulti", 0, &rt, (BYTE *)ab, sizeof ab, &req) && rt == REG_MULTI_SZ && req == 11 && !memcmp(ab, "devA\0devB\0\0", 11));
+            /* With MERGE_MULTISZ: device + class entries merged */
+            CHECK(SetupDiGetCustomDevicePropertyA(set, &di, "MyMulti", DICUSTOMDEVPROP_MERGE_MULTISZ, &rt, (BYTE *)ab, sizeof ab, &req) && rt == REG_MULTI_SZ && req == 16 && !memcmp(ab, "devA\0devB\0clsC\0\0", 16));
+            CHECK(SetupDiGetCustomDevicePropertyW(set, &di, L"MyMulti", DICUSTOMDEVPROP_MERGE_MULTISZ, &rt, (BYTE *)wb, sizeof wb, &req) && rt == REG_MULTI_SZ && req == 32 && !memcmp(wb, L"devA\0devB\0clsC\0", 32));
+            /* Error cases */
+            CHECK(!SetupDiGetCustomDevicePropertyA(set, &di, "NoSuchProp", 0, &rt, (BYTE *)ab, sizeof ab, &req) && GetLastError() == ERROR_INVALID_DATA);
+            CHECK(!SetupDiGetCustomDevicePropertyA(set, &di, "MyStr", 0x80, &rt, (BYTE *)ab, sizeof ab, &req) && GetLastError() == ERROR_INVALID_FLAGS);
+            CHECK(!SetupDiGetCustomDevicePropertyA(INVALID_HANDLE_VALUE, &di, "MyStr", 0, &rt, (BYTE *)ab, sizeof ab, &req) && GetLastError() == ERROR_INVALID_HANDLE);
+
+            /* CM_Get_DevNode_Custom_PropertyA/W/_ExA/_ExW */
+            ULONG clen = 4, crt = 0;
+            CHECK(CM_Get_DevNode_Custom_PropertyA(di.DevInst, "MyStr", &crt, ab, &clen, 0) == CR_BUFFER_SMALL && clen == 13 && crt == REG_SZ);
+            clen = sizeof ab;
+            CHECK(CM_Get_DevNode_Custom_PropertyA(di.DevInst, "MyStr", &crt, ab, &clen, 0) == CR_SUCCESS && !strcmp(ab, "CustomVal386"));
+            clen = sizeof wb;
+            CHECK(CM_Get_DevNode_Custom_PropertyW(di.DevInst, L"MyStr", &crt, wb, &clen, 0) == CR_SUCCESS && !lstrcmpW(wb, L"CustomVal386"));
+            clen = sizeof ab;
+            CHECK(CM_Get_DevNode_Custom_Property_ExA(di.DevInst, "MyMulti", &crt, ab, &clen, CM_CUSTOMDEVPROP_MERGE_MULTISZ, NULL) == CR_SUCCESS && clen == 16 && !memcmp(ab, "devA\0devB\0clsC\0\0", 16));
+            clen = sizeof wb;
+            CHECK(CM_Get_DevNode_Custom_Property_ExW(di.DevInst, L"MyMulti", &crt, wb, &clen, CM_CUSTOMDEVPROP_MERGE_MULTISZ, NULL) == CR_SUCCESS && clen == 32);
+            CHECK(CM_Get_DevNode_Custom_Property_ExA(di.DevInst, "MyStr", &crt, ab, &clen, 0, bogus) == CR_ACCESS_DENIED);
+            CHECK(CM_Get_DevNode_Custom_PropertyA(di.DevInst, "NoSuchProp", &crt, ab, &clen, 0) == CR_NO_SUCH_VALUE);
+            CHECK(CM_Get_DevNode_Custom_PropertyA(0x999999, "MyStr", &crt, ab, &clen, 0) == CR_INVALID_DEVNODE);
+            CHECK(CM_Get_DevNode_Custom_PropertyA(di.DevInst, "MyStr", &crt, ab, &clen, 0x80) == CR_INVALID_FLAG);
+
+            RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e97d-e325-11ce-bfc1-08002be10318}\\Device Parameters");
+        }
+
+        /* ---- 3. SelectedDevice, DriverInfoDetail, SelectBestCompatDrv, Install*, RemoveDevice/Interface ---- */
+        {
+            SP_DEVINFO_DATA sel = { sizeof sel };
+            CHECK(!SetupDiGetSelectedDevice(set, &sel) && GetLastError() == ERROR_NO_DEVICE_SELECTED);
+            CHECK(SetupDiSetSelectedDevice(set, &di));
+            CHECK(SetupDiGetSelectedDevice(set, &sel) && sel.DevInst == di.DevInst);
+            CHECK(SetupDiSetSelectedDevice(set, NULL));
+            CHECK(!SetupDiGetSelectedDevice(set, &sel) && GetLastError() == ERROR_NO_DEVICE_SELECTED);
+            CHECK(SetupDiSetSelectedDevice(set, &di));
+            CHECK(!SetupDiSetSelectedDevice(INVALID_HANDLE_VALUE, &di) && GetLastError() == ERROR_INVALID_HANDLE);
+            sel.cbSize = 4;
+            CHECK(!SetupDiGetSelectedDevice(set, &sel) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+
+            /* Driver selection & DriverInfoDetailA/W */
+            CHECK(!SetupDiInstallDriverFiles(set, &di) && GetLastError() == ERROR_NO_DRIVER_SELECTED);
+            CHECK(!SetupDiSelectBestCompatDrv(set, &di) && GetLastError() == ERROR_NO_DRIVER_SELECTED);
+            CHECK(SetupDiBuildDriverInfoList(set, &di, SPDIT_COMPATDRIVER));
+            CHECK(SetupDiSelectBestCompatDrv(set, &di));
+            SP_DRVINFO_DATA_V2_A drvA = { sizeof drvA };
+            SP_DRVINFO_DATA_V2_W drvW = { sizeof drvW };
+            CHECK(SetupDiGetSelectedDriverA(set, &di, &drvA));
+            CHECK(SetupDiGetSelectedDriverW(set, &di, &drvW));
+
+            DWORD dreq = 0;
+            BYTE detBuf[2048];
+            CHECK(!SetupDiGetDriverInfoDetailA(set, &di, &drvA, NULL, 0, &dreq) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dreq >= sizeof(SP_DRVINFO_DETAIL_DATA_A));
+            SP_DRVINFO_DETAIL_DATA_A *detA = (SP_DRVINFO_DETAIL_DATA_A *)detBuf;
+            memset(detBuf, 0, sizeof detBuf);
+            detA->cbSize = 4;
+            CHECK(!SetupDiGetDriverInfoDetailA(set, &di, &drvA, detA, sizeof detBuf, &dreq) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+            detA->cbSize = sizeof(SP_DRVINFO_DETAIL_DATA_A);
+            CHECK(SetupDiGetDriverInfoDetailA(set, &di, &drvA, detA, sizeof detBuf, &dreq) &&
+                  !strcmp(detA->DrvDescription, "Topic 386 Device") && detA->SectionName[0] && detA->InfFileName[0]);
+
+            SP_DRVINFO_DETAIL_DATA_W *detW = (SP_DRVINFO_DETAIL_DATA_W *)detBuf;
+            memset(detBuf, 0, sizeof detBuf);
+            detW->cbSize = sizeof(SP_DRVINFO_DETAIL_DATA_W);
+            CHECK(SetupDiGetDriverInfoDetailW(set, &di, &drvW, detW, sizeof detBuf, &dreq) &&
+                  !lstrcmpW(detW->DrvDescription, L"Topic 386 Device") && detW->SectionName[0] && detW->InfFileName[0]);
+
+            CHECK(SetupDiInstallDriverFiles(set, &di));
+            CHECK(SetupDiRegisterCoDeviceInstallers(set, &di));
+            CHECK(SetupDiInstallDeviceInterfaces(set, &di));
+            CHECK(SetupDiInstallDevice(set, &di));
+            CHECK(!SetupDiInstallDevice(INVALID_HANDLE_VALUE, &di) && GetLastError() == ERROR_INVALID_HANDLE);
+            CHECK(!SetupDiRegisterCoDeviceInstallers(INVALID_HANDLE_VALUE, &di) && GetLastError() == ERROR_INVALID_HANDLE);
+            CHECK(!SetupDiInstallDeviceInterfaces(INVALID_HANDLE_VALUE, &di) && GetLastError() == ERROR_INVALID_HANDLE);
+
+            /* RemoveDeviceInterface & RemoveDevice */
+            CHECK(SetupDiRemoveDeviceInterface(set, &ifd));
+            CHECK((ifd.Flags & SPINT_REMOVED) && !(ifd.Flags & SPINT_ACTIVE));
+            CHECK(!SetupDiRemoveDeviceInterface(set, &ifd) && GetLastError() == ERROR_NO_SUCH_DEVICE_INTERFACE);
+            SP_DEVICE_INTERFACE_DATA tmp_if = { sizeof tmp_if };
+            CHECK(!SetupDiEnumDeviceInterfaces(set, &di, &g_if_t, 0, &tmp_if) && GetLastError() == ERROR_NO_MORE_ITEMS);
+
+            CHECK(SetupDiRemoveDevice(set, &di));
+            sel.cbSize = sizeof sel;
+            CHECK(!SetupDiGetSelectedDevice(set, &sel) && GetLastError() == ERROR_NO_DEVICE_SELECTED);
+            DEVINST gone = 0;
+            CHECK(CM_Locate_DevNodeA(&gone, "ROOT\\TITANIA_T386\\0000", 0) == CR_NO_SUCH_DEVNODE);
+        }
+        SetupDiDestroyDeviceInfoList(set);
+    }
+
+    /* ---- 2. SetupDiGetINFClassA/W, SetupDiInstallClassA/W, CM_Get_Class_Name* ---- */
+    {
+        write_text(T "\\cls386.inf",
+            "; comment line\r\n"
+            "[Version]\r\n"
+            "Signature=\"$Windows NT$\"\r\n"
+            "Class = \"Titania386Class\" ; trailing comment\r\n"
+            "ClassGUID = {aabbccdd-1122-3344-5566-778899001122}\r\n"
+            "[ClassInstall32]\r\n"
+            "AddReg = ClsReg\r\n"
+            "[ClsReg]\r\n"
+            "HKR,,,0,\"Titania 386 Test Class\"\r\n");
+        static const WCHAR u16_inf[] =
+            L"\xfeff[Version]\r\nSignature=\"$Windows NT$\"\r\nClass=\"Utf16Class\"\r\nClassGUID={aabbccdd-1122-3344-5566-778899001122}\r\n";
+        write_file(T "\\cls386_u16.inf", u16_inf, sizeof u16_inf - 2);
+        write_text(T "\\cls386_nover.inf", "[OtherSection]\r\nfoo=bar\r\n");
+        write_text(T "\\cls386_badguid.inf", "[Version]\r\nSignature=\"$Windows NT$\"\r\nClassGUID=not-a-guid\r\n");
+        write_text(T "\\cls386_guidonly.inf", "[Version]\r\nSignature=\"$Windows NT$\"\r\nClassGUID={745a17a0-74d3-11d0-b6fe-00a0c90f57da}\r\n");
+
+        GUID g = { 0 };
+        char na[64]; WCHAR nw[64];
+        DWORD req = 0;
+        CHECK(!SetupDiGetINFClassA(T "\\cls386.inf", &g, na, 4, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req == strlen("Titania386Class") + 1);
+        CHECK(SetupDiGetINFClassA(T "\\cls386.inf", &g, na, sizeof na, &req) && !strcmp(na, "Titania386Class") && !memcmp(&g, &g_inf_cls, sizeof g));
+        memset(&g, 0, sizeof g);
+        CHECK(SetupDiGetINFClassW(L"" T "\\cls386_u16.inf", &g, nw, 64, &req) && !lstrcmpW(nw, L"Utf16Class") && !memcmp(&g, &g_inf_cls, sizeof g));
+        memset(&g, 0, sizeof g);
+        CHECK(SetupDiGetINFClassA(T "\\cls386_guidonly.inf", &g, na, sizeof na, &req) && !strcmp(na, "HIDClass") && !memcmp(&g, &g_hid, sizeof g));
+        CHECK(!SetupDiGetINFClassA(T "\\nosuch386.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        CHECK(!SetupDiGetINFClassA(T "\\cls386_nover.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_DATA);
+        CHECK(!SetupDiGetINFClassA(T "\\cls386_badguid.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_DATA);
+
+        /* SetupDiInstallClassA/W + CM_Get_Class_NameA/W/_ExA/_ExW */
+        CHECK(!SetupDiInstallClassA(NULL, T "\\cls386.inf", DI_NOVCP, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(SetupDiInstallClassA(NULL, T "\\cls386.inf", 0, NULL));
+        CHECK(SetupDiInstallClassW(NULL, L"" T "\\cls386.inf", 0, NULL));
+        ULONG cnl = 4;
+        CHECK(CM_Get_Class_NameA((GUID *)&g_inf_cls, na, &cnl, 0) == CR_BUFFER_SMALL && cnl == strlen("Titania386Class") + 1);
+        cnl = sizeof na;
+        CHECK(CM_Get_Class_NameA((GUID *)&g_inf_cls, na, &cnl, 0) == CR_SUCCESS && !strcmp(na, "Titania386Class"));
+        cnl = 64;
+        CHECK(CM_Get_Class_Name_ExW((GUID *)&g_inf_cls, nw, &cnl, 0, NULL) == CR_SUCCESS && !lstrcmpW(nw, L"Titania386Class"));
+        cnl = sizeof na;
+        CHECK(CM_Get_Class_Name_ExA((GUID *)&g_hid, na, &cnl, 0, NULL) == CR_SUCCESS && !strcmp(na, "HIDClass"));
+        CHECK(CM_Get_Class_Name_ExA((GUID *)&g_hid, na, &cnl, 0, bogus) == CR_ACCESS_DENIED);
+        CHECK(CM_Get_Class_NameA((GUID *)&g_bad, na, &cnl, 0) == CR_NO_SUCH_REGISTRY_KEY);
+        CHECK(CM_Get_Class_NameW((GUID *)&g_hid, nw, &cnl, 1) == CR_INVALID_FLAG);
+        CHECK(CM_Get_Class_NameW(NULL, nw, &cnl, 0) == CR_INVALID_POINTER);
+
+        RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Class\\{aabbccdd-1122-3344-5566-778899001122}");
+        DeleteFileA(T "\\cls386.inf");
+        DeleteFileA(T "\\cls386_u16.inf");
+        DeleteFileA(T "\\cls386_nover.inf");
+        DeleteFileA(T "\\cls386_badguid.inf");
+        DeleteFileA(T "\\cls386_guidonly.inf");
+    }
+
+    /* ---- Class Image List, Icons, MiniIcons ---- */
+    {
+        int (WINAPI *pILCount)(HIMAGELIST) = (void *)GetProcAddress(cc, "ImageList_GetImageCount");
+        CHECK(pILCount != NULL);
+
+        SP_CLASSIMAGELIST_DATA cil = { 0 };
+        cil.cbSize = 4;
+        CHECK(!SetupDiGetClassImageList(&cil) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+        cil.cbSize = sizeof cil;
+        CHECK(SetupDiGetClassImageList(&cil) && cil.ImageList != NULL);
+        if (pILCount && cil.ImageList) CHECK(pILCount(cil.ImageList) >= 9);
+        INT idx = -1;
+        CHECK(SetupDiGetClassImageIndex(&cil, &g_hid, &idx) && idx > 0);
+        CHECK(!SetupDiGetClassImageIndex(&cil, &g_bad, &idx) && idx == 0);
+        CHECK(SetupDiDestroyClassImageList(&cil) && cil.ImageList == NULL);
+        CHECK(!SetupDiDestroyClassImageList(&cil) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        INT bidx = -1, midx = -1;
+        CHECK(SetupDiGetClassBitmapIndex(&g_hid, &bidx) && bidx > 0);
+        CHECK(!SetupDiGetClassBitmapIndex(&g_bad, &bidx) && bidx == 0);
+        HICON hIcon = NULL;
+        CHECK(SetupDiLoadClassIcon(&g_hid, &hIcon, &midx) && hIcon != NULL && midx > 0);
+        if (hIcon) {
+            ICONINFO ii = { 0 };
+            CHECK(GetIconInfo(hIcon, &ii));
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            CHECK(DestroyIcon(hIcon));
+        }
+
+        HDC hdc = CreateCompatibleDC(NULL);
+        HBITMAP hbm = CreateCompatibleBitmap(hdc, 32, 32);
+        HGDIOBJ old = SelectObject(hdc, hbm);
+        RECT rc = { 0, 0, 24, 24 };
+        RECT rc_bad = { (-2147483647 - 1), 0, 2147483647, 16 };
+        CHECK(SetupDiDrawMiniIcon(hdc, rc, midx, 0) == 16);
+        CHECK(SetupDiDrawMiniIcon(hdc, rc, midx, DMI_USERECT | DMI_BKCOLOR) == 24);
+        CHECK(SetupDiDrawMiniIcon(hdc, rc_bad, midx, DMI_USERECT) == 0);
+        CHECK(SetupDiDrawMiniIcon(NULL, rc, midx, 0) == 0);
+        SelectObject(hdc, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+    }
+
+    /* ---- 4. CM_Get_Depth & CM_Get_Depth_Ex ---- */
+    {
+        DEVINST root = 0, child = 0, grand = 0;
+        ULONG depth = 99;
+        CHECK(CM_Locate_DevNodeA(&root, NULL, 0) == CR_SUCCESS && root);
+        CHECK(CM_Get_Depth(&depth, root, 0) == CR_SUCCESS && depth == 0);
+        CHECK(CM_Create_DevNodeA(&child, "ROOT\\TITANIA_DEPTH\\0001", root, 0) == CR_SUCCESS && child);
+        CHECK(CM_Create_DevNodeA(&grand, "ROOT\\TITANIA_DEPTH\\0002", child, 0) == CR_SUCCESS && grand);
+        CHECK(CM_Get_Depth(&depth, child, 0) == CR_SUCCESS && depth == 1);
+        CHECK(CM_Get_Depth_Ex(&depth, grand, 0, NULL) == CR_SUCCESS && depth == 2);
+        CHECK(CM_Get_Depth_Ex(&depth, grand, 0, bogus) == CR_ACCESS_DENIED);
+        CHECK(CM_Get_Depth(&depth, 0x999999, 0) == CR_INVALID_DEVNODE);
+        CHECK(CM_Get_Depth(&depth, root, 1) == CR_INVALID_FLAG);
+        CHECK(CM_Get_Depth(NULL, root, 0) == CR_INVALID_POINTER);
+    }
+
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_T386");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_DEPTH");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{22334455-6677-8899-aabb-ccddeeff0386}");
+    FreeLibrary(cc);
+    FreeLibrary(cm);
+}
+
 /* ------------------------------------------------------------------ advpack, sfc, regsvr32 */
 
 static DWORD run(const char *cmd)
@@ -1926,6 +2297,7 @@ int main(void)
     test_os_components();
     test_set_device_property();
     test_devenum_cfgmgr32();
+    test_devenum_topic386();
     test_helpers(dir);
     test_copyflags();
     test_drive_c_rule(dir);
