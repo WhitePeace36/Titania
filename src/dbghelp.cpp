@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <algorithm>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -77,13 +78,43 @@ constexpr DWORD ERROR_INVALID_ADDRESS_ = 487, ERROR_MOD_NOT_FOUND_ = 126, ERROR_
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 struct sym { DWORD64 addr; std::string name; };
+struct pdb_type {
+    ULONG id = 0;
+    DWORD tag = 0;
+    std::string name;
+    bool has_length = false; DWORD64 length = 0;
+    bool has_type = false; ULONG type_id = 0;
+    bool has_base_type = false; DWORD base_type = 0;
+    bool has_array_idx = false; ULONG array_idx_type = 0;
+    bool has_data_kind = false; DWORD data_kind = 0;
+    bool has_offset = false; DWORD offset = 0;
+    bool has_bitpos = false; DWORD bit_pos = 0;
+    bool has_udt_kind = false; DWORD udt_kind = 0;
+    bool has_count = false; DWORD count = 0;
+    bool has_call_conv = false; DWORD call_conv = 0;
+    bool has_is_ref = false; BOOL is_ref = FALSE;
+    bool has_value = false; bool val_signed = false; uint64_t value = 0;
+    bool is_fwdref = false;
+    std::vector<ULONG> children;
+};
+struct srcsrv_entry {
+    std::string file;
+    std::string token_a;
+    std::basic_string<WCHAR> token_w;
+};
 struct module_info {
     DWORD64 base; DWORD size; DWORD timestamp, checksum;
     std::string name;                  /* base name without extension */
     std::string image;                 /* full path */
     bool builtin;
     bool loaded_syms = false;
+    bool loaded_pdb = false;
+    bool has_tpi = false;
+    std::string pdb_path;
     std::vector<sym> syms;             /* sorted by address */
+    std::unordered_map<ULONG, pdb_type> types;
+    std::unordered_map<std::string, ULONG> types_by_name;
+    std::vector<srcsrv_entry> srcsrv;
 };
 struct sym_process {
     HANDLE handle;
@@ -744,6 +775,861 @@ static WINAPI BOOL tt_SymGetLineFromName(HANDLE process, const char *mod, const 
 { return line_from_name_common(process, mod, file, ln, disp, line, sizeof *line); }
 static WINAPI BOOL tt_SymGetLineNext(HANDLE process, IMAGEHLP_LINE_ *line) { return line_step_common(process, line, sizeof *line); }
 static WINAPI BOOL tt_SymGetLinePrev(HANDLE process, IMAGEHLP_LINE_ *line) { return line_step_common(process, line, sizeof *line); }
+
+/* ------------------------------------------------------------------ PDB (MSF 7.00) TPI & srcsrv reader */
+namespace {
+constexpr DWORD SymTagData_ = 7, SymTagUDT_ = 11, SymTagEnum_ = 12, SymTagFunctionType_ = 13,
+    SymTagPointerType_ = 14, SymTagArrayType_ = 15, SymTagBaseType_ = 16;
+constexpr DWORD DataIsMember_ = 7, DataIsConstant_ = 9;
+constexpr DWORD UdtStruct_ = 0, UdtClass_ = 1, UdtUnion_ = 2;
+
+bool read_u16_le(const uint8_t *b, size_t n, size_t &off, uint16_t &out)
+{
+    if (off > n || n - off < 2) return false;
+    memcpy(&out, b + off, 2);
+    off += 2;
+    return true;
+}
+bool read_u32_le(const uint8_t *b, size_t n, size_t &off, uint32_t &out)
+{
+    if (off > n || n - off < 4) return false;
+    memcpy(&out, b + off, 4);
+    off += 4;
+    return true;
+}
+bool read_cv_numeric(const uint8_t *b, size_t n, size_t &off, uint64_t &uval, bool &is_signed)
+{
+    uint16_t lf = 0;
+    if (!read_u16_le(b, n, off, lf)) return false;
+    is_signed = false;
+    if (lf < 0x8000u) { uval = lf; return true; }
+    switch (lf) {
+    case 0x8000u: { /* LF_CHAR */
+        if (off >= n) return false;
+        int8_t v = (int8_t)b[off++];
+        is_signed = true; uval = (uint64_t)(int64_t)v; return true;
+    }
+    case 0x8001u: { /* LF_SHORT */
+        if (n - off < 2) return false;
+        int16_t v = 0; memcpy(&v, b + off, 2); off += 2;
+        is_signed = true; uval = (uint64_t)(int64_t)v; return true;
+    }
+    case 0x8002u: { /* LF_USHORT */
+        uint16_t v = 0; if (!read_u16_le(b, n, off, v)) return false;
+        uval = v; return true;
+    }
+    case 0x8003u: { /* LF_LONG */
+        if (n - off < 4) return false;
+        int32_t v = 0; memcpy(&v, b + off, 4); off += 4;
+        is_signed = true; uval = (uint64_t)(int64_t)v; return true;
+    }
+    case 0x8004u: { /* LF_ULONG */
+        uint32_t v = 0; if (!read_u32_le(b, n, off, v)) return false;
+        uval = v; return true;
+    }
+    case 0x8009u: { /* LF_QUADWORD */
+        if (n - off < 8) return false;
+        int64_t v = 0; memcpy(&v, b + off, 8); off += 8;
+        is_signed = true; uval = (uint64_t)v; return true;
+    }
+    case 0x800Au: { /* LF_UQUADWORD */
+        if (n - off < 8) return false;
+        uint64_t v = 0; memcpy(&v, b + off, 8); off += 8;
+        uval = v; return true;
+    }
+    default: return false;
+    }
+}
+bool read_cv_cstr(const uint8_t *b, size_t n, size_t &off, std::string &out)
+{
+    size_t start = off;
+    while (off < n && b[off] != 0) off++;
+    if (off >= n) return false;
+    out.assign((const char *)(b + start), off - start);
+    off++;
+    return true;
+}
+void skip_cv_pad(const uint8_t *b, size_t n, size_t &off)
+{
+    if (off < n && b[off] >= 0xF0u) {
+        size_t pad = (size_t)(b[off] & 0x0Fu);
+        if (pad > 0 && pad <= n - off) off += pad;
+    }
+}
+
+bool resolve_primitive_type(ULONG tid, pdb_type &out)
+{
+    if (tid >= 0x1000u) return false;
+    ULONG mode = (tid >> 8) & 0xFu;
+    ULONG base = tid & 0xFFu;
+    out = pdb_type{};
+    out.id = tid;
+    if (mode != 0) {
+        DWORD64 psz = 0;
+        if (mode == 0x4u || mode == 0x5u) psz = 4;
+        else if (mode == 0x6u) psz = 8;
+        else return false;
+        out.tag = SymTagPointerType_;
+        out.has_length = true; out.length = psz;
+        out.has_type = true; out.type_id = base;
+        out.has_is_ref = true; out.is_ref = FALSE;
+        return true;
+    }
+    DWORD bt = 0; DWORD64 len = 0;
+    switch (base) {
+    case 0x03u: bt = 1  /* btVoid */;    len = 0; break;
+    case 0x08u: bt = 31 /* btHresult */; len = 4; break;
+    case 0x10u: case 0x70u: bt = 2 /* btChar */; len = 1; break;
+    case 0x20u: bt = 7  /* btUInt */;    len = 1; break;
+    case 0x71u: bt = 3  /* btWChar */;   len = 2; break;
+    case 0x11u: case 0x72u: bt = 6 /* btInt */;  len = 2; break;
+    case 0x21u: case 0x73u: bt = 7 /* btUInt */; len = 2; break;
+    case 0x12u: bt = 13 /* btLong */;    len = 4; break;
+    case 0x22u: bt = 14 /* btULong */;   len = 4; break;
+    case 0x74u: bt = 6  /* btInt */;     len = 4; break;
+    case 0x75u: bt = 7  /* btUInt */;    len = 4; break;
+    case 0x13u: case 0x76u: bt = 6 /* btInt */;  len = 8; break;
+    case 0x23u: case 0x77u: bt = 7 /* btUInt */; len = 8; break;
+    case 0x40u: bt = 8  /* btFloat */;   len = 4; break;
+    case 0x41u: bt = 8  /* btFloat */;   len = 8; break;
+    case 0x30u: bt = 10 /* btBool */;    len = 1; break;
+    default: return false;
+    }
+    out.tag = SymTagBaseType_;
+    out.has_base_type = true; out.base_type = bt;
+    out.has_length = true; out.length = len;
+    return true;
+}
+
+bool read_msf_stream(const uint8_t *file, size_t file_sz, uint32_t block_size, uint32_t num_blocks,
+                     uint32_t stream_size, const std::vector<uint32_t> &blocks, std::vector<uint8_t> &out, size_t max_bytes)
+{
+    if (stream_size == 0xFFFFFFFFu || stream_size == 0 || stream_size > max_bytes) return false;
+    out.resize(stream_size);
+    size_t written = 0;
+    for (uint32_t blk : blocks) {
+        if (written >= stream_size) break;
+        if (blk >= num_blocks) return false;
+        size_t boff = 0;
+        if (__builtin_mul_overflow((size_t)blk, (size_t)block_size, &boff) || boff >= file_sz) return false;
+        size_t take = std::min((size_t)block_size, (size_t)stream_size - written);
+        if (take > file_sz - boff) return false;
+        memcpy(out.data() + written, file + boff, take);
+        written += take;
+    }
+    return written == stream_size;
+}
+
+void parse_srcsrv_stream(const std::vector<uint8_t> &data, module_info &mi)
+{
+    std::string text((const char *)data.data(), data.size());
+    bool in_files = false;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        size_t end = eol;
+        if (end > pos && text[end - 1] == '\r') end--;
+        std::string line = text.substr(pos, end - pos);
+        pos = (eol < text.size()) ? eol + 1 : text.size();
+        if (line.empty()) continue;
+        if (!strncasecmp(line.c_str(), "SRCSRV:", 7)) {
+            if (line.find("source files") != std::string::npos || line.find("SOURCE FILES") != std::string::npos)
+                in_files = true;
+            else if (in_files)
+                in_files = false;
+            continue;
+        }
+        if (!in_files) continue;
+        size_t star = line.find('*');
+        if (star == std::string::npos || star == 0) continue;
+        srcsrv_entry e;
+        e.file = line.substr(0, star);
+        e.token_a = line;
+        WCHAR *w = tt_u2w(line.c_str(), (int)line.size());
+        if (w) { e.token_w.assign(w); free(w); }
+        mi.srcsrv.push_back(std::move(e));
+    }
+}
+
+void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
+{
+    if (tpi.size() < 56) return;
+    size_t off = 0;
+    uint32_t ver = 0, hdr_sz = 0, ti_begin = 0, ti_end = 0, rec_bytes = 0;
+    if (!read_u32_le(tpi.data(), tpi.size(), off, ver) ||
+        !read_u32_le(tpi.data(), tpi.size(), off, hdr_sz) ||
+        !read_u32_le(tpi.data(), tpi.size(), off, ti_begin) ||
+        !read_u32_le(tpi.data(), tpi.size(), off, ti_end) ||
+        !read_u32_le(tpi.data(), tpi.size(), off, rec_bytes)) return;
+    (void)ver;
+    if (hdr_sz < 56 || ti_end < ti_begin || ti_end - ti_begin > 1000000u) return;
+    size_t rec_end = 0;
+    if (__builtin_add_overflow((size_t)hdr_sz, (size_t)rec_bytes, &rec_end) || rec_end > tpi.size()) return;
+
+    struct raw_rec { uint16_t leaf; size_t off, len; };
+    struct bitfield_info { uint32_t utype; uint8_t bit_len, bit_pos; };
+    std::unordered_map<ULONG, raw_rec> recs;
+    std::unordered_map<ULONG, bitfield_info> bitfields;
+    std::vector<std::pair<ULONG, ULONG>> pending_fields; /* (parent_ti, fieldlist_ti) */
+
+    size_t p = hdr_sz;
+    ULONG cur_ti = ti_begin;
+    while (cur_ti < ti_end && p + 4 <= rec_end) {
+        uint16_t rlen = 0, leaf = 0;
+        memcpy(&rlen, tpi.data() + p, 2);
+        if (rlen < 2 || (size_t)rlen + 2 > rec_end - p) break;
+        memcpy(&leaf, tpi.data() + p + 2, 2);
+        size_t pay_off = p + 4, pay_len = (size_t)rlen - 2;
+        recs[cur_ti] = { leaf, pay_off, pay_len };
+        p += (size_t)rlen + 2;
+        cur_ti++;
+    }
+    if (recs.empty()) return;
+    mi.has_tpi = true;
+
+    for (auto &kv : recs) {
+        ULONG ti = kv.first;
+        const raw_rec &r = kv.second;
+        const uint8_t *d = tpi.data() + r.off;
+        size_t n = r.len, o = 0;
+        if (r.leaf == 0x1205u /* LF_BITFIELD */) {
+            uint32_t ut = 0;
+            if (read_u32_le(d, n, o, ut) && o + 2 <= n)
+                bitfields[ti] = { ut, d[o], d[o + 1] };
+        }
+    }
+
+    for (auto &kv : recs) {
+        ULONG ti = kv.first;
+        const raw_rec &r = kv.second;
+        const uint8_t *d = tpi.data() + r.off;
+        size_t n = r.len, o = 0;
+        pdb_type t;
+        t.id = ti;
+        switch (r.leaf) {
+        case 0x1001u: { /* LF_MODIFIER */
+            uint32_t mt = 0; uint16_t attr = 0;
+            if (!read_u32_le(d, n, o, mt) || !read_u16_le(d, n, o, attr)) break;
+            (void)attr;
+            t.tag = SymTagBaseType_;
+            t.has_type = true; t.type_id = mt;
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        case 0x1002u: { /* LF_POINTER */
+            uint32_t rt = 0, attr = 0;
+            if (!read_u32_le(d, n, o, rt) || !read_u32_le(d, n, o, attr)) break;
+            uint32_t ptype = attr & 0x1Fu;
+            uint32_t pmode = (attr >> 5) & 0x7u;
+            uint32_t psz = (attr >> 13) & 0x3Fu;
+            if (!psz) psz = (ptype == 0x0Cu /* PTR_64 */) ? 8u : 4u;
+            t.tag = SymTagPointerType_;
+            t.has_type = true; t.type_id = rt;
+            t.has_length = true; t.length = psz;
+            t.has_is_ref = true; t.is_ref = (pmode == 1u || pmode == 4u) ? TRUE : FALSE;
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        case 0x1008u: { /* LF_PROCEDURE */
+            uint32_t rt = 0, arglist = 0; uint16_t nparams = 0;
+            if (!read_u32_le(d, n, o, rt) || o + 2 > n) break;
+            uint8_t cc = d[o]; o += 2;
+            if (!read_u16_le(d, n, o, nparams) || !read_u32_le(d, n, o, arglist)) break;
+            (void)arglist;
+            t.tag = SymTagFunctionType_;
+            t.has_type = true; t.type_id = rt;
+            t.has_call_conv = true; t.call_conv = cc;
+            t.has_count = true; t.count = nparams;
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        case 0x1503u: { /* LF_ARRAY */
+            uint32_t et = 0, it = 0; uint64_t sz = 0; bool sgn = false; std::string nm;
+            if (!read_u32_le(d, n, o, et) || !read_u32_le(d, n, o, it) || !read_cv_numeric(d, n, o, sz, sgn)) break;
+            (void)sgn; (void)read_cv_cstr(d, n, o, nm);
+            t.tag = SymTagArrayType_;
+            t.has_type = true; t.type_id = et;
+            t.has_array_idx = true; t.array_idx_type = it;
+            t.has_length = true; t.length = sz;
+            t.name = std::move(nm);
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        case 0x1504u: /* LF_CLASS */
+        case 0x1505u: /* LF_STRUCTURE */ {
+            uint16_t cnt = 0, props = 0; uint32_t fl = 0, derived = 0, vshape = 0; uint64_t sz = 0; bool sgn = false; std::string nm;
+            if (!read_u16_le(d, n, o, cnt) || !read_u16_le(d, n, o, props) ||
+                !read_u32_le(d, n, o, fl) || !read_u32_le(d, n, o, derived) || !read_u32_le(d, n, o, vshape) ||
+                !read_cv_numeric(d, n, o, sz, sgn) || !read_cv_cstr(d, n, o, nm)) break;
+            (void)cnt; (void)derived; (void)vshape; (void)sgn;
+            t.tag = SymTagUDT_;
+            t.has_udt_kind = true; t.udt_kind = (r.leaf == 0x1504u) ? UdtClass_ : UdtStruct_;
+            t.has_length = true; t.length = sz;
+            t.is_fwdref = (props & 0x0080u) != 0;
+            t.name = std::move(nm);
+            if (fl) pending_fields.push_back({ ti, fl });
+            if (!t.name.empty()) {
+                auto it = mi.types_by_name.find(t.name);
+                if (it == mi.types_by_name.end() || (!t.is_fwdref && mi.types[it->second].is_fwdref))
+                    mi.types_by_name[t.name] = ti;
+            }
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        case 0x1506u: { /* LF_UNION */
+            uint16_t cnt = 0, props = 0; uint32_t fl = 0; uint64_t sz = 0; bool sgn = false; std::string nm;
+            if (!read_u16_le(d, n, o, cnt) || !read_u16_le(d, n, o, props) ||
+                !read_u32_le(d, n, o, fl) || !read_cv_numeric(d, n, o, sz, sgn) || !read_cv_cstr(d, n, o, nm)) break;
+            (void)cnt; (void)sgn;
+            t.tag = SymTagUDT_;
+            t.has_udt_kind = true; t.udt_kind = UdtUnion_;
+            t.has_length = true; t.length = sz;
+            t.is_fwdref = (props & 0x0080u) != 0;
+            t.name = std::move(nm);
+            if (fl) pending_fields.push_back({ ti, fl });
+            if (!t.name.empty()) {
+                auto it = mi.types_by_name.find(t.name);
+                if (it == mi.types_by_name.end() || (!t.is_fwdref && mi.types[it->second].is_fwdref))
+                    mi.types_by_name[t.name] = ti;
+            }
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        case 0x1507u: { /* LF_ENUM */
+            uint16_t cnt = 0, props = 0; uint32_t ut = 0, fl = 0; std::string nm;
+            if (!read_u16_le(d, n, o, cnt) || !read_u16_le(d, n, o, props) ||
+                !read_u32_le(d, n, o, ut) || !read_u32_le(d, n, o, fl) || !read_cv_cstr(d, n, o, nm)) break;
+            (void)cnt;
+            t.tag = SymTagEnum_;
+            t.has_type = true; t.type_id = ut;
+            pdb_type ut_prim;
+            if (resolve_primitive_type(ut, ut_prim)) {
+                t.has_base_type = ut_prim.has_base_type; t.base_type = ut_prim.base_type;
+                t.has_length = ut_prim.has_length; t.length = ut_prim.length;
+            }
+            t.is_fwdref = (props & 0x0080u) != 0;
+            t.name = std::move(nm);
+            if (fl) pending_fields.push_back({ ti, fl });
+            if (!t.name.empty()) {
+                auto it = mi.types_by_name.find(t.name);
+                if (it == mi.types_by_name.end() || (!t.is_fwdref && mi.types[it->second].is_fwdref))
+                    mi.types_by_name[t.name] = ti;
+            }
+            mi.types[ti] = std::move(t);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /* Expand LF_FIELDLIST children into synthetic member/enumerate TypeIds */
+    ULONG next_id = ti_end > 0x100000u ? ti_end : 0x100000u;
+    for (auto &pf : pending_fields) {
+        ULONG parent_ti = pf.first;
+        ULONG cur_fl = pf.second;
+        auto pit = mi.types.find(parent_ti);
+        if (pit == mi.types.end()) continue;
+        ULONG enum_utype = pit->second.has_type ? pit->second.type_id : 0;
+        for (int depth = 0; cur_fl && depth < 16; depth++) {
+            auto fit = recs.find(cur_fl);
+            if (fit == recs.end() || fit->second.leaf != 0x1203u /* LF_FIELDLIST */) break;
+            const uint8_t *d = tpi.data() + fit->second.off;
+            size_t n = fit->second.len, o = 0;
+            ULONG next_fl = 0;
+            while (o + 2 <= n && mi.types[parent_ti].children.size() < 4096) {
+                uint16_t sub = 0;
+                if (!read_u16_le(d, n, o, sub)) break;
+                if (sub == 0x150Du /* LF_MEMBER */) {
+                    uint16_t attr = 0; uint32_t ftype = 0; uint64_t moff = 0; bool sgn = false; std::string mname;
+                    if (!read_u16_le(d, n, o, attr) || !read_u32_le(d, n, o, ftype) ||
+                        !read_cv_numeric(d, n, o, moff, sgn) || !read_cv_cstr(d, n, o, mname)) break;
+                    (void)attr; (void)sgn;
+                    pdb_type child;
+                    child.id = next_id++;
+                    child.tag = SymTagData_;
+                    child.name = std::move(mname);
+                    child.has_data_kind = true; child.data_kind = DataIsMember_;
+                    child.has_offset = true; child.offset = (DWORD)moff;
+                    child.has_type = true;
+                    auto bfit = bitfields.find(ftype);
+                    if (bfit != bitfields.end()) {
+                        child.type_id = bfit->second.utype;
+                        child.has_length = true; child.length = bfit->second.bit_len;
+                        child.has_bitpos = true; child.bit_pos = bfit->second.bit_pos;
+                    } else {
+                        child.type_id = ftype;
+                    }
+                    ULONG cid = child.id;
+                    mi.types[cid] = std::move(child);
+                    mi.types[parent_ti].children.push_back(cid);
+                } else if (sub == 0x1502u /* LF_ENUMERATE */) {
+                    uint16_t attr = 0; uint64_t val = 0; bool sgn = false; std::string ename;
+                    if (!read_u16_le(d, n, o, attr) || !read_cv_numeric(d, n, o, val, sgn) || !read_cv_cstr(d, n, o, ename)) break;
+                    (void)attr;
+                    pdb_type child;
+                    child.id = next_id++;
+                    child.tag = SymTagData_;
+                    child.name = std::move(ename);
+                    child.has_data_kind = true; child.data_kind = DataIsConstant_;
+                    child.has_value = true; child.val_signed = sgn; child.value = val;
+                    if (enum_utype) { child.has_type = true; child.type_id = enum_utype; }
+                    ULONG cid = child.id;
+                    mi.types[cid] = std::move(child);
+                    mi.types[parent_ti].children.push_back(cid);
+                } else if (sub == 0x1404u /* LF_INDEX */) {
+                    uint16_t pad = 0; uint32_t idx = 0;
+                    if (!read_u16_le(d, n, o, pad) || !read_u32_le(d, n, o, idx)) break;
+                    (void)pad;
+                    next_fl = idx;
+                } else if (sub == 0x1400u /* LF_BCLASS */) {
+                    uint16_t attr = 0; uint32_t btype = 0; uint64_t boff = 0; bool sgn = false;
+                    if (!read_u16_le(d, n, o, attr) || !read_u32_le(d, n, o, btype) || !read_cv_numeric(d, n, o, boff, sgn)) break;
+                    (void)attr; (void)btype; (void)boff; (void)sgn;
+                } else if (sub == 0x150Eu /* LF_STMEMBER */) {
+                    uint16_t attr = 0; uint32_t ftype = 0; std::string sname;
+                    if (!read_u16_le(d, n, o, attr) || !read_u32_le(d, n, o, ftype) || !read_cv_cstr(d, n, o, sname)) break;
+                    (void)attr; (void)ftype;
+                } else if (sub == 0x1510u /* LF_NESTTYPE */) {
+                    uint16_t pad = 0; uint32_t ntype = 0; std::string nname;
+                    if (!read_u16_le(d, n, o, pad) || !read_u32_le(d, n, o, ntype) || !read_cv_cstr(d, n, o, nname)) break;
+                    (void)pad; (void)ntype;
+                } else {
+                    break;
+                }
+                skip_cv_pad(d, n, o);
+            }
+            cur_fl = next_fl;
+        }
+    }
+
+    /* Compute array element counts where element length is known */
+    for (auto &kv : mi.types) {
+        pdb_type &t = kv.second;
+        if (t.tag == SymTagArrayType_ && t.has_type && t.has_length && !t.has_count) {
+            DWORD64 elen = 0;
+            pdb_type prim;
+            if (resolve_primitive_type(t.type_id, prim) && prim.has_length) elen = prim.length;
+            else {
+                auto eit = mi.types.find(t.type_id);
+                if (eit != mi.types.end() && eit->second.has_length) elen = eit->second.length;
+            }
+            if (elen > 0) { t.has_count = true; t.count = (DWORD)(t.length / elen); }
+        }
+    }
+}
+
+bool parse_pdb_file(const char *unix_path, module_info &mi)
+{
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 56 || st.st_size > 256ll * 1024 * 1024) {
+        close(fd);
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) return false;
+    const uint8_t *file = (const uint8_t *)mapped;
+    static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
+    bool ok = false;
+    do {
+        if (memcmp(file, magic, 32) != 0) break;
+        size_t o = 32;
+        uint32_t block_size = 0, fpm = 0, num_blocks = 0, dir_bytes = 0, unk = 0, blk_map = 0;
+        if (!read_u32_le(file, fsz, o, block_size) || !read_u32_le(file, fsz, o, fpm) ||
+            !read_u32_le(file, fsz, o, num_blocks) || !read_u32_le(file, fsz, o, dir_bytes) ||
+            !read_u32_le(file, fsz, o, unk) || !read_u32_le(file, fsz, o, blk_map)) break;
+        (void)fpm; (void)unk;
+        if (block_size < 512 || block_size > 65536 || (block_size & (block_size - 1)) != 0) break;
+        size_t total_bytes = 0;
+        if (__builtin_mul_overflow((size_t)num_blocks, (size_t)block_size, &total_bytes) || total_bytes > fsz) break;
+        if (!dir_bytes || dir_bytes > 16u * 1024u * 1024u || blk_map >= num_blocks) break;
+        size_t dir_blks = ((size_t)dir_bytes + block_size - 1) / block_size;
+        if (dir_blks > block_size / 4) break;
+        size_t bm_off = (size_t)blk_map * block_size;
+        std::vector<uint32_t> dir_blk_ids(dir_blks);
+        for (size_t i = 0; i < dir_blks; i++) memcpy(&dir_blk_ids[i], file + bm_off + i * 4, 4);
+        std::vector<uint8_t> dir;
+        if (!read_msf_stream(file, fsz, block_size, num_blocks, dir_bytes, dir_blk_ids, dir, 16u * 1024u * 1024u)) break;
+
+        size_t doff = 0;
+        uint32_t nstreams = 0;
+        if (!read_u32_le(dir.data(), dir.size(), doff, nstreams) || nstreams > 65536u) break;
+        std::vector<uint32_t> ssizes(nstreams);
+        bool sz_ok = true;
+        for (uint32_t i = 0; i < nstreams; i++)
+            if (!read_u32_le(dir.data(), dir.size(), doff, ssizes[i])) { sz_ok = false; break; }
+        if (!sz_ok) break;
+        std::vector<std::vector<uint32_t>> sblocks(nstreams);
+        for (uint32_t i = 0; i < nstreams; i++) {
+            if (ssizes[i] == 0xFFFFFFFFu || ssizes[i] == 0) continue;
+            size_t nb = ((size_t)ssizes[i] + block_size - 1) / block_size;
+            if (nb > (dir.size() - doff) / 4) { sz_ok = false; break; }
+            sblocks[i].resize(nb);
+            for (size_t k = 0; k < nb; k++) memcpy(&sblocks[i][k], dir.data() + doff + k * 4, 4);
+            doff += nb * 4;
+        }
+        if (!sz_ok) break;
+
+        /* Stream 1: PDB info stream -> named streams (find "srcsrv") */
+        if (nstreams > 1) {
+            std::vector<uint8_t> s1;
+            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[1], sblocks[1], s1, 4u * 1024u * 1024u) && s1.size() >= 32) {
+                size_t p1 = 28;
+                uint32_t names_sz = 0;
+                if (read_u32_le(s1.data(), s1.size(), p1, names_sz) && names_sz <= s1.size() - p1) {
+                    const uint8_t *names = s1.data() + p1;
+                    p1 += names_sz;
+                    uint32_t hsz = 0, hcap = 0, pwords = 0, dwords = 0;
+                    if (read_u32_le(s1.data(), s1.size(), p1, hsz) && read_u32_le(s1.data(), s1.size(), p1, hcap) &&
+                        read_u32_le(s1.data(), s1.size(), p1, pwords) && pwords <= (s1.size() - p1) / 4) {
+                        uint32_t present_cnt = 0;
+                        for (uint32_t w = 0; w < pwords; w++) {
+                            uint32_t bits = 0; memcpy(&bits, s1.data() + p1 + (size_t)w * 4, 4);
+                            present_cnt += (uint32_t)__builtin_popcount(bits);
+                        }
+                        p1 += (size_t)pwords * 4;
+                        if (read_u32_le(s1.data(), s1.size(), p1, dwords) && dwords <= (s1.size() - p1) / 4) {
+                            p1 += (size_t)dwords * 4;
+                            uint32_t nent = std::min(present_cnt, std::min(hsz, 4096u));
+                            for (uint32_t e = 0; e < nent; e++) {
+                                uint32_t koff = 0, vsid = 0;
+                                if (!read_u32_le(s1.data(), s1.size(), p1, koff) || !read_u32_le(s1.data(), s1.size(), p1, vsid)) break;
+                                if (koff < names_sz && vsid < nstreams) {
+                                    size_t max_len = names_sz - koff;
+                                    const void *nul = memchr(names + koff, 0, max_len);
+                                    if (nul) {
+                                        const char *nm = (const char *)(names + koff);
+                                        if (!strcasecmp(nm, "srcsrv")) {
+                                            std::vector<uint8_t> ss;
+                                            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[vsid], sblocks[vsid], ss, 4u * 1024u * 1024u))
+                                                parse_srcsrv_stream(ss, mi);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Stream 2: TPI stream */
+        if (nstreams > 2) {
+            std::vector<uint8_t> s2;
+            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[2], sblocks[2], s2, 64u * 1024u * 1024u))
+                parse_tpi_stream(s2, mi);
+        }
+        ok = true;
+    } while (0);
+    munmap(mapped, fsz);
+    return ok;
+}
+
+bool ends_with_pdb(const std::string &s)
+{
+    return s.size() >= 4 && !strcasecmp(s.c_str() + s.size() - 4, ".pdb");
+}
+std::string dir_of_path(const std::string &s)
+{
+    size_t pos = s.find_last_of("\\/");
+    return pos == std::string::npos ? std::string() : s.substr(0, pos);
+}
+std::string file_of_path(const std::string &s)
+{
+    size_t pos = s.find_last_of("\\/");
+    return pos == std::string::npos ? s : s.substr(pos + 1);
+}
+
+void load_pdb(sym_process *p, module_info &mi)
+{
+    if (mi.loaded_pdb) return;
+    mi.loaded_pdb = true;
+    std::vector<std::string> cands;
+    if (ends_with_pdb(mi.image)) cands.push_back(mi.image);
+
+    /* Extract RSDS PDB path from PE debug directory when base is a readable PE image */
+    if (!mi.builtin && mi.base && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
+        const uint8_t *peb = (const uint8_t *)(uintptr_t)mi.base;
+        WORD mz = 0; LONG lfanew = 0;
+        memcpy(&mz, peb, 2); memcpy(&lfanew, peb + 0x3C, 4);
+        DWORD dsz = 0;
+        const IMAGE_DEBUG_DIRECTORY *dd = (mz == 0x5A4Du && lfanew > 0 && lfanew <= 0x10000 &&
+            tt_mem_readable(peb + lfanew, sizeof(IMAGE_NT_HEADERS)))
+            ? (const IMAGE_DEBUG_DIRECTORY *)dir_data(peb, 6 /* DEBUG */, &dsz) : nullptr;
+        if (dd && tt_mem_readable(dd, dsz)) {
+            for (DWORD k = 0; k < dsz / sizeof *dd; k++) {
+                if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData > 24 && dd[k].SizeOfData < 4096) {
+                    const uint8_t *cv = (const uint8_t *)(uintptr_t)mi.base + dd[k].AddressOfRawData;
+                    if (tt_mem_readable(cv, dd[k].SizeOfData) && memcmp(cv, "RSDS", 4) == 0) {
+                        size_t max_n = dd[k].SizeOfData - 24;
+                        const void *nul = memchr(cv + 24, 0, max_n);
+                        size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv + 24)) : max_n;
+                        std::string rsds((const char *)(cv + 24), plen);
+                        if (!rsds.empty()) {
+                            cands.push_back(rsds);
+                            std::string bname = file_of_path(rsds);
+                            std::string mdir = dir_of_path(mi.image);
+                            if (!mdir.empty() && !bname.empty()) cands.push_back(mdir + "\\" + bname);
+                            char *su = tt_w2u(p->search.c_str(), -1);
+                            if (su) {
+                                const char *sp = su;
+                                while (*sp) {
+                                    const char *semi = strchr(sp, ';');
+                                    std::string sd = semi ? std::string(sp, semi - sp) : std::string(sp);
+                                    if (!sd.empty() && !bname.empty()) cands.push_back(sd + "\\" + bname);
+                                    if (!semi) break;
+                                    sp = semi + 1;
+                                }
+                                free(su);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!mi.image.empty() && !ends_with_pdb(mi.image)) {
+        size_t dot = mi.image.rfind('.');
+        size_t sep = mi.image.find_last_of("\\/");
+        if (dot != std::string::npos && (sep == std::string::npos || dot > sep))
+            cands.push_back(mi.image.substr(0, dot) + ".pdb");
+    }
+
+    for (const std::string &win_cand : cands) {
+        char *u = tt_win_to_unix(win_cand.c_str());
+        bool parsed = u && parse_pdb_file(u, mi);
+        free(u);
+        if (parsed) { mi.pdb_path = win_cand; return; }
+    }
+}
+
+WCHAR *alloc_dbg_wstr(const std::string &s)
+{
+    int need = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+    if (need <= 0) return nullptr;
+    typedef void *(WINAPI *la_t)(UINT, SIZE_T);
+    la_t la = api<la_t>("kernel32", "LocalAlloc");
+    if (!la) return nullptr;
+    WCHAR *w = (WCHAR *)la(0 /* LMEM_FIXED */, (SIZE_T)need * sizeof(WCHAR));
+    if (!w) return nullptr;
+    tt_utf8_to_utf16(s.c_str(), -1, w, need);
+    return w;
+}
+
+bool paths_match_srcsrv(const std::string &entry, const std::string &query)
+{
+    auto norm = [](const std::string &s) {
+        std::string r; r.reserve(s.size());
+        for (char c : s) r.push_back(c == '/' ? '\\' : (char)tolower((unsigned char)c));
+        return r;
+    };
+    std::string ne = norm(entry), nq = norm(query);
+    if (ne == nq) return true;
+    if (nq.find('\\') == std::string::npos) {
+        size_t pos = ne.rfind('\\');
+        std::string base = (pos == std::string::npos) ? ne : ne.substr(pos + 1);
+        if (base == nq) return true;
+    }
+    return false;
+}
+
+struct TI_FINDCHILDREN_PARAMS_ { ULONG Count, Start, ChildId[1]; };
+struct VARIANT_MINI_ { WORD vt, r1, r2, r3; uint64_t val; };
+} // namespace
+
+static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const char *name, SYMBOL_INFO_T<char> *si)
+{
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    if (!name || !*name || !si || si->SizeOfStruct != sizeof(SYMBOL_INFO_T<char>)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    module_info *m = module_at(p, base);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    load_pdb(p, *m);
+    auto it = m->types_by_name.find(name);
+    if (it == m->types_by_name.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    const pdb_type &t = m->types[it->second];
+    ULONG max = si->MaxNameLen;
+    si->TypeIndex = t.id;
+    si->Index = t.id;
+    si->Size = t.has_length ? (ULONG)t.length : 0;
+    si->ModBase = m->base;
+    si->Flags = 0;
+    si->Value = 0;
+    si->Address = 0;
+    si->Register = 0;
+    si->Scope = 0;
+    si->Tag = t.tag;
+    si->NameLen = (ULONG)t.name.size();
+    if (max) put(si->Name, t.name, max);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG type_id, DWORD get_type, void *info)
+{
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    module_info *m = module_at(p, mod_base);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    load_pdb(p, *m);
+    if (!m->has_tpi) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+
+    pdb_type prim_storage;
+    const pdb_type *tp = nullptr;
+    auto it = m->types.find(type_id);
+    if (it != m->types.end()) tp = &it->second;
+    else if (resolve_primitive_type(type_id, prim_storage)) tp = &prim_storage;
+    if (!tp) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+
+    switch (get_type) {
+    case 0: /* TI_GET_SYMTAG */
+        *(DWORD *)info = tp->tag;
+        return TRUE;
+    case 1: /* TI_GET_SYMNAME */ {
+        if (tp->name.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        WCHAR *w = alloc_dbg_wstr(tp->name);
+        if (!w) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(WCHAR **)info = w;
+        return TRUE;
+    }
+    case 2: /* TI_GET_LENGTH */ {
+        if (tp->has_length) { *(DWORD64 *)info = tp->length; return TRUE; }
+        if (tp->has_type) {
+            pdb_type sub;
+            const pdb_type *stp = nullptr;
+            auto sit = m->types.find(tp->type_id);
+            if (sit != m->types.end()) stp = &sit->second;
+            else if (resolve_primitive_type(tp->type_id, sub)) stp = &sub;
+            if (stp && stp->has_length) { *(DWORD64 *)info = stp->length; return TRUE; }
+        }
+        tt_set_last_error(ERROR_NOT_FOUND_);
+        return FALSE;
+    }
+    case 3: /* TI_GET_TYPE */
+    case 4: /* TI_GET_TYPEID */
+        if (!tp->has_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->type_id;
+        return TRUE;
+    case 5: /* TI_GET_BASETYPE */
+        if (!tp->has_base_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->base_type;
+        return TRUE;
+    case 6: /* TI_GET_ARRAYINDEXTYPEID */
+        if (!tp->has_array_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->array_idx_type;
+        return TRUE;
+    case 7: /* TI_FINDCHILDREN */ {
+        TI_FINDCHILDREN_PARAMS_ *fp = (TI_FINDCHILDREN_PARAMS_ *)info;
+        for (ULONG i = 0; i < fp->Count; i++) {
+            if (fp->Start < tp->children.size() && i < tp->children.size() - fp->Start)
+                fp->ChildId[i] = tp->children[fp->Start + i];
+            else
+                fp->ChildId[i] = 0;
+        }
+        return TRUE;
+    }
+    case 8: /* TI_GET_DATAKIND */
+        if (!tp->has_data_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->data_kind;
+        return TRUE;
+    case 10: /* TI_GET_OFFSET */
+        if (!tp->has_offset) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->offset;
+        return TRUE;
+    case 11: /* TI_GET_VALUE */ {
+        if (!tp->has_value) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        VARIANT_MINI_ v = {};
+        v.vt = tp->val_signed ? 20 /* VT_I8 */ : 21 /* VT_UI8 */;
+        v.val = tp->value;
+        memcpy(info, &v, sizeof v);
+        return TRUE;
+    }
+    case 12: /* TI_GET_COUNT */
+        if (tp->has_count) { *(DWORD *)info = tp->count; return TRUE; }
+        if (tp->tag == SymTagUDT_ || tp->tag == SymTagEnum_) { *(DWORD *)info = (DWORD)tp->children.size(); return TRUE; }
+        tt_set_last_error(ERROR_NOT_FOUND_);
+        return FALSE;
+    case 13: /* TI_GET_CHILDRENCOUNT */
+        *(DWORD *)info = (DWORD)tp->children.size();
+        return TRUE;
+    case 14: /* TI_GET_BITPOSITION */
+        if (!tp->has_bitpos) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->bit_pos;
+        return TRUE;
+    case 20: /* TI_GET_SYMINDEX */
+        *(DWORD *)info = tp->id;
+        return TRUE;
+    case 24: /* TI_GET_UDTKIND */
+        if (!tp->has_udt_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->udt_kind;
+        return TRUE;
+    case 26: /* TI_GET_CALLING_CONVENTION */
+        if (!tp->has_call_conv) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(DWORD *)info = tp->call_conv;
+        return TRUE;
+    case 31: /* TI_GET_IS_REFERENCE */
+        if (!tp->has_is_ref) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *(BOOL *)info = tp->is_ref;
+        return TRUE;
+    default:
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const char *src, void **token, DWORD *size)
+{
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    if (!src || !*src || !token || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    *token = nullptr; *size = 0;
+    module_info *m = module_at(p, base);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    load_pdb(p, *m);
+    for (auto &e : m->srcsrv) {
+        if (paths_match_srcsrv(e.file, src)) {
+            *token = (void *)e.token_a.c_str();
+            *size = (DWORD)(e.token_a.size() + 1);
+            return TRUE;
+        }
+    }
+    tt_set_last_error(ERROR_NOT_FOUND_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_SymGetSourceFileTokenW(HANDLE process, ULONG64 base, const WCHAR *src, void **token, DWORD *size)
+{
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    if (!src || !*src || !token || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    *token = nullptr; *size = 0;
+    module_info *m = module_at(p, base);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    load_pdb(p, *m);
+    tt::U8 u(src);
+    for (auto &e : m->srcsrv) {
+        if (paths_match_srcsrv(e.file, u.c_str())) {
+            *token = (void *)e.token_w.c_str();
+            *size = (DWORD)((e.token_w.size() + 1) * sizeof(WCHAR));
+            return TRUE;
+        }
+    }
+    tt_set_last_error(ERROR_NOT_FOUND_);
+    return FALSE;
+}
 
 static WINAPI HANDLE tt_FindDebugInfoFileEx(const char *file_name, const char *sym_path, char *debug_file_path,
                                             BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
@@ -1541,6 +2427,7 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(StackWalk64), TT_X(StackWalkEx),
     TT_X(SymGetModuleInfo), TT_X(SymGetModuleInfoW), TT_X(SymGetSymFromName), TT_X(SymGetSymNext), TT_X(SymGetSymPrev),
     TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
+    TT_X(SymGetTypeInfo), TT_X(SymGetTypeFromName), TT_X(SymGetSourceFileToken), TT_X(SymGetSourceFileTokenW),
 #ifndef __x86_64__
     TT_X(StackWalk),
 #else
