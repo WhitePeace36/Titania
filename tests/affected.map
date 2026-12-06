@@ -185,7 +185,8 @@ src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|
 src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|iphlpapi|kernelext)
 src/diskdev.cpp         ^(fingerprint|files|ntdll)
 src/propsys.cpp         ^(propsys|mfplat)
-src/licensing.cpp       ^licensing
+src/licensing.cpp       ^(licensing|export_parity)\b
+src/opencl.cpp          ^(licensing|export_parity|builtin)\b
 src/fusion.cpp          ^fusion
 src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin)
 src/crypt_sip.cpp       ^(Authenticode|wintrust_cryptnet|crypt32|export_parity)

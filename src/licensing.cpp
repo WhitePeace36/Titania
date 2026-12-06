@@ -135,18 +135,159 @@ static_assert(offsetof(SL_LICENSING_STATUS, dwTotalGraceDays) == 24);
 static_assert(offsetof(SL_LICENSING_STATUS, hrReason) == 28);
 static_assert(offsetof(SL_LICENSING_STATUS, qwValidityExpiration) == 32);
 
-constexpr HRESULT SL_E_VALUE_NOT_FOUND           = (HRESULT)0xC004F012;
-constexpr HRESULT SL_E_RIGHT_NOT_GRANTED         = (HRESULT)0xC004F013;
-constexpr HRESULT SL_E_DATATYPE_MISMATCHED       = (HRESULT)0xC004F01E;
+constexpr HRESULT SL_E_RIGHT_NOT_CONSUMED         = (HRESULT)0xC004F002;
+constexpr HRESULT SL_E_LICENSE_FILE_NOT_INSTALLED = (HRESULT)0xC004F011;
+constexpr HRESULT SL_E_VALUE_NOT_FOUND            = (HRESULT)0xC004F012;
+constexpr HRESULT SL_E_RIGHT_NOT_GRANTED          = (HRESULT)0xC004F013;
+constexpr HRESULT SL_E_PKEY_NOT_INSTALLED         = (HRESULT)0xC004F014;
+constexpr HRESULT SL_E_PRODUCT_SKU_NOT_INSTALLED  = (HRESULT)0xC004F015;
+constexpr HRESULT SL_E_DATATYPE_MISMATCHED        = (HRESULT)0xC004F01E;
+constexpr HRESULT SL_E_REARM_COUNT_EXCEEDED       = (HRESULT)0xC004D307;
+constexpr HRESULT SL_HRESULT_INVALID_HANDLE       = (HRESULT)0x80070006;
+constexpr UINT    SL_MAX_BLOB_BYTES               = 16u * 1024u * 1024u;
 
-/* Standard Windows OS Application ID {55c92734-d682-4d71-983e-d6ec3f16059f}
- * and Windows 10 Professional Retail SKU ID {4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c}. */
-TT_GUID(WINDOWS_APP_ID,     0x55c92734, 0xd682, 0x4d71, 0x98, 0x3e, 0xd6, 0xec, 0x3f, 0x16, 0x05, 0x9f);
-TT_GUID(WINDOWS_PRO_SKU_ID, 0x4de7cb65, 0xcdf1, 0x4de9, 0x8a, 0xe8, 0xe3, 0xcc, 0xe2, 0x7b, 0x9f, 0x2c);
+typedef void *HSLP;
+
+enum SL_GENUINE_STATE : DWORD {
+    SL_GEN_STATE_IS_GENUINE      = 0,
+    SL_GEN_STATE_INVALID_LICENSE = 1,
+    SL_GEN_STATE_TAMPERED        = 2,
+    SL_GEN_STATE_OFFLINE         = 3,
+    SL_GEN_STATE_LAST            = 4,
+};
+static_assert(sizeof(SL_GENUINE_STATE) == 4, "SL_GENUINE_STATE ABI size");
+
+struct SL_ACTIVATION_INFO_HEADER {
+    DWORD cbSize;
+    DWORD type;
+};
+static_assert(sizeof(SL_ACTIVATION_INFO_HEADER) == 8, "SL_ACTIVATION_INFO_HEADER ABI size");
+
+constexpr DWORD SL_REARM_REBOOT_REQUIRED = 1u;
+
+/* Standard Windows OS Application ID {55c92734-d682-4d71-983e-d6ec3f16059f},
+ * Windows 10 Professional Retail SKU ID {4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c},
+ * and built-in default Windows 10 Pro Product Key ID {7f1b5208-2f3e-4c4b-9e6a-0c8b7f4d1a30}. */
+TT_GUID(WINDOWS_APP_ID,      0x55c92734, 0xd682, 0x4d71, 0x98, 0x3e, 0xd6, 0xec, 0x3f, 0x16, 0x05, 0x9f);
+TT_GUID(WINDOWS_PRO_SKU_ID,  0x4de7cb65, 0xcdf1, 0x4de9, 0x8a, 0xe8, 0xe3, 0xcc, 0xe2, 0x7b, 0x9f, 0x2c);
+TT_GUID(WINDOWS_PRO_PKEY_ID, 0x7f1b5208, 0x2f3e, 0x4c4b, 0x9e, 0x6a, 0x0c, 0x8b, 0x7f, 0x4d, 0x1a, 0x30);
+
+struct GuidHash {
+    size_t operator()(const GUID &g) const noexcept
+    {
+        uint64_t a = 0, b = 0;
+        memcpy(&a, &g, 8);
+        memcpy(&b, (const uint8_t *)&g + 8, 8);
+        uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ULL + 0x517CC1B727220A95ULL);
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+
+struct SLLicenseEntry {
+    SLID id;
+    std::vector<BYTE> blob;
+    std::u16string name;
+    std::u16string description;
+};
+
+struct SLPKeyEntry {
+    SLID id;
+    SLID app_id;
+    SLID sku_id;
+    std::u16string algorithm;
+    std::u16string key_string;
+    std::u16string partial_key;
+    std::u16string channel;
+    std::vector<BYTE> specific_data;
+};
+
+struct SLPolicyCtxEntry {
+    SLID app_id;
+    SLID sku_id;
+    DWORD flags;
+};
+
+struct SLEventRegEntry {
+    std::u16string event_id;
+    SLID app_id;
+    HANDLE hEvent;
+};
+
+struct SLGenuineValue {
+    SLDATATYPE type;
+    std::vector<BYTE> data;
+};
+
+struct SLPluginEntry {
+    std::u16string path;
+    DWORD flags;
+};
 
 pthread_mutex_t sl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<uintptr_t> sl_handles;
 uint32_t sl_next_id = 1;
+
+std::unordered_map<GUID, SLLicenseEntry, GuidHash> sl_licenses;
+std::unordered_map<GUID, SLPKeyEntry, GuidHash> sl_pkeys;
+std::unordered_map<GUID, SLID, GuidHash> sl_current_pkey;
+bool sl_default_pkey_uninstalled = false;
+
+std::unordered_map<uintptr_t, SLPolicyCtxEntry> sl_policy_handles;
+uint32_t sl_next_policy_id = 1;
+
+std::vector<SLEventRegEntry> sl_events;
+std::unordered_map<GUID, std::unordered_map<std::u16string, SLGenuineValue>, GuidHash> sl_genuine_store;
+std::unordered_map<uintptr_t, std::vector<BYTE>> sl_auth_data;
+std::unordered_map<GUID, std::u16string, GuidHash> sl_offline_iids;
+std::unordered_map<GUID, std::u16string, GuidHash> sl_offline_cids;
+std::unordered_map<GUID, std::vector<BYTE>, GuidHash> sl_rts_overrides;
+std::vector<std::vector<BYTE>> sl_store_tokens;
+std::unordered_map<std::u16string, SLPluginEntry> sl_plugins;
+DWORD sl_remaining_rearms = 1001u;
+
+std::u16string ascii_lower(const std::u16string &s)
+{
+    std::u16string r = s;
+    for (char16_t &c : r) {
+        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+    }
+    return r;
+}
+
+SLID sl_derive_guid(uint64_t domain_seed, const void *data, size_t len)
+{
+    uint64_t h1 = 0xCBF29CE484222325ULL ^ domain_seed;
+    uint64_t h2 = 0x84222325CBF29CE4ULL ^ (domain_seed * 0x100000001B3ULL);
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h1 ^= p[i];
+        h1 *= 0x100000001B3ULL;
+        h2 ^= (uint64_t)(p[i] ^ (uint8_t)(i & 0xFF));
+        h2 *= 0x9E3779B185EBCA87ULL;
+        h2 ^= (h2 >> 29);
+    }
+    uint8_t raw[16] = {};
+    memcpy(raw, &h1, 8);
+    memcpy(raw + 8, &h2, 8);
+    raw[7] = (uint8_t)((raw[7] & 0x0Fu) | 0x50u);
+    raw[8] = (uint8_t)((raw[8] & 0x3Fu) | 0x80u);
+    SLID g = {};
+    memcpy(&g, raw, 16);
+    return g;
+}
+
+bool is_valid_event_handle(HANDLE h)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    typedef NTSTATUS (WINAPI *NtQueryEvent_t)(HANDLE, int, void *, ULONG, ULONG *);
+    static const NtQueryEvent_t query_ev = (NtQueryEvent_t)tt_builtin_lookup("ntdll", "NtQueryEvent");
+    if (!query_ev) return true;
+    DWORD saved = tt_get_last_error();
+    LONG info[2] = { 0, 0 };
+    NTSTATUS st = query_ev(h, 0, info, sizeof(info), nullptr);
+    tt_set_last_error(saved);
+    return st == 0 || st == (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
+}
 
 bool sl_valid_handle(HSLC h)
 {
@@ -155,6 +296,61 @@ bool sl_valid_handle(HSLC h)
     bool ok = sl_handles.find((uintptr_t)h) != sl_handles.end();
     pthread_mutex_unlock(&sl_lock);
     return ok;
+}
+
+SLPKeyEntry sl_make_default_pkey(void)
+{
+    SLPKeyEntry e = {};
+    e.id          = WINDOWS_PRO_PKEY_ID;
+    e.app_id      = WINDOWS_APP_ID;
+    e.sku_id      = WINDOWS_PRO_SKU_ID;
+    e.algorithm   = u"msft:rm/algorithm/pkey/2009";
+    e.key_string  = u"VK7JG-NPHTM-C97JM-9MPGT-3V66T";
+    e.partial_key = u"3V66T";
+    e.channel     = u"Retail";
+    return e;
+}
+
+SLID sl_compute_pkey_id(const std::u16string &alg, const std::u16string &key, const BYTE *extra, UINT cb_extra)
+{
+    std::vector<uint8_t> buf;
+    std::u16string lalg = ascii_lower(alg);
+    std::u16string lkey = ascii_lower(key);
+    buf.reserve((lalg.size() + lkey.size() + 2) * 2 + cb_extra);
+    auto append = [&](const void *p, size_t n) {
+        if (!n) return;
+        size_t old = buf.size();
+        buf.resize(old + n);
+        memcpy(buf.data() + old, p, n);
+    };
+    append(lalg.data(), lalg.size() * 2);
+    uint16_t sep = 0;
+    append(&sep, 2);
+    append(lkey.data(), lkey.size() * 2);
+    append(&sep, 2);
+    if (cb_extra && extra) append(extra, cb_extra);
+    return sl_derive_guid(0x504B455949443031ULL, buf.data(), buf.size());
+}
+
+std::u16string sl_extract_partial_key(const std::u16string &key)
+{
+    if (key.size() <= 5) return key;
+    return key.substr(key.size() - 5);
+}
+
+std::u16string sl_format_offline_iid(const SLID &sku)
+{
+    uint64_t a = 0, b = 0;
+    memcpy(&a, &sku, 8);
+    memcpy(&b, (const uint8_t *)&sku + 8, 8);
+    std::u16string out;
+    out.reserve(63);
+    uint64_t state = a ^ (b * 0x9E3779B97F4A7C15ULL) ^ 0x534C494944303031ULL;
+    for (int i = 0; i < 63; i++) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        out.push_back((char16_t)(u'0' + ((state >> 33) % 10)));
+    }
+    return out;
 }
 
 /* Helper to allocate a LocalAlloc buffer (freed by caller via LocalFree) and copy payload.
@@ -296,6 +492,7 @@ static WINAPI HRESULT tt_SLClose(HSLC hSLC)
     if (!hSLC) return E_INVALIDARG;
     pthread_mutex_lock(&sl_lock);
     size_t erased = sl_handles.erase((uintptr_t)hSLC);
+    if (erased) sl_auth_data.erase((uintptr_t)hSLC);
     pthread_mutex_unlock(&sl_lock);
     if (!erased) return E_INVALIDARG;
     TT_TRACE("slc: SLClose(%p)\n", hSLC);
@@ -408,7 +605,12 @@ static WINAPI HRESULT tt_SLGetApplicationInformation(HSLC hSLC, const SLID *pApp
     if (ascii_ieq(name, u"Version"))                return sl_return_sz(u"10.0.19045.3803", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"RemainingRearmCount") ||
         ascii_ieq(name, u"RemainingAppReArmCount") ||
-        ascii_ieq(name, u"RemainingSkuReArmCount")) return sl_return_dword(1001u, peDataType, pcbValue, ppbValue);
+        ascii_ieq(name, u"RemainingSkuReArmCount")) {
+        pthread_mutex_lock(&sl_lock);
+        DWORD cnt = sl_remaining_rearms;
+        pthread_mutex_unlock(&sl_lock);
+        return sl_return_dword(cnt, peDataType, pcbValue, ppbValue);
+    }
     if (ascii_ieq(name, u"VLActivationType"))       return sl_return_dword(0u, peDataType, pcbValue, ppbValue);
     return SL_E_VALUE_NOT_FOUND;
 }
@@ -432,7 +634,18 @@ static WINAPI HRESULT tt_SLGetProductSkuInformation(HSLC hSLC, const SLID *pProd
     if (ascii_ieq(name, u"Description"))       return sl_return_sz(u"Windows(R) Operating System, RETAIL channel", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Author"))            return sl_return_sz(u"Microsoft Corporation", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Channel"))           return sl_return_sz(u"Retail", peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"PartialProductKey")) return sl_return_sz(u"3V66T", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"PartialProductKey")) {
+        std::u16string pk = u"3V66T";
+        pthread_mutex_lock(&sl_lock);
+        auto cur = sl_current_pkey.find(sku_id);
+        if (cur != sl_current_pkey.end()) {
+            auto kit = sl_pkeys.find(cur->second);
+            if (kit != sl_pkeys.end() && !kit->second.partial_key.empty())
+                pk = kit->second.partial_key;
+        }
+        pthread_mutex_unlock(&sl_lock);
+        return sl_return_sz(pk.c_str(), peDataType, pcbValue, ppbValue);
+    }
     if (ascii_ieq(name, u"LicenseStatus"))     return sl_return_dword(SL_LICENSING_STATUS_LICENSED, peDataType, pcbValue, ppbValue);
     return SL_E_VALUE_NOT_FOUND;
 }
@@ -459,18 +672,33 @@ static WINAPI HRESULT tt_SLGetSLIDList(HSLC hSLC, SLIDTYPE eQueryIdType, const S
         return false;
     };
 
-    const SLID *result_id = nullptr;
-    if (eReturnIdType == SL_ID_APPLICATION && query_matches())
-        result_id = &WINDOWS_APP_ID;
-    else if (eReturnIdType == SL_ID_PRODUCT_SKU && query_matches())
-        result_id = &WINDOWS_PRO_SKU_ID;
-    else
-        return SL_E_VALUE_NOT_FOUND;
+    std::vector<SLID> results;
+    if (eReturnIdType == SL_ID_APPLICATION && query_matches()) {
+        results.push_back(WINDOWS_APP_ID);
+    } else if (eReturnIdType == SL_ID_PRODUCT_SKU && query_matches()) {
+        results.push_back(WINDOWS_PRO_SKU_ID);
+    } else if ((eReturnIdType == SL_ID_LICENSE_FILE || eReturnIdType == SL_ID_LICENSE ||
+                eReturnIdType == SL_ID_ALL_LICENSE_FILES || eReturnIdType == SL_ID_ALL_LICENSES) && query_matches()) {
+        pthread_mutex_lock(&sl_lock);
+        for (const auto &kv : sl_licenses) results.push_back(kv.first);
+        pthread_mutex_unlock(&sl_lock);
+    } else if (eReturnIdType == SL_ID_PKEY && query_matches()) {
+        pthread_mutex_lock(&sl_lock);
+        if (!sl_default_pkey_uninstalled) results.push_back(WINDOWS_PRO_PKEY_ID);
+        for (const auto &kv : sl_pkeys) {
+            if (!(kv.first == WINDOWS_PRO_PKEY_ID)) results.push_back(kv.first);
+        }
+        pthread_mutex_unlock(&sl_lock);
+    }
 
-    SLID *out = (SLID *)tt_local_alloc(sizeof(SLID), false);
+    if (results.empty()) return SL_E_VALUE_NOT_FOUND;
+
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(results.size(), sizeof(SLID), &bytes)) return E_OUTOFMEMORY;
+    SLID *out = (SLID *)tt_local_alloc(bytes, false);
     if (!out) return E_OUTOFMEMORY;
-    memcpy(out, result_id, sizeof(SLID));
-    store_u32(pnReturnIds, 1);
+    memcpy(out, results.data(), bytes);
+    store_u32(pnReturnIds, (UINT)results.size());
     store_ptr(ppReturnIds, out);
     return S_OK;
 }
@@ -485,6 +713,988 @@ static WINAPI HRESULT tt_SLPersistApplicationPolicies(const SLID *pApplicationId
     return S_OK;
 }
 
+/* ---- License management (SLInstallLicense / SLUninstallLicense / SLGetLicense*) ---- */
+
+static WINAPI HRESULT tt_SLInstallLicense(HSLC hSLC, UINT cbLicenseBlob, const BYTE *pbLicenseBlob, SLID *pLicenseFileId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (cbLicenseBlob == 0 || cbLicenseBlob > SL_MAX_BLOB_BYTES || !pbLicenseBlob) return E_INVALIDARG;
+    if (!tt_mem_readable(pbLicenseBlob, cbLicenseBlob)) return E_POINTER;
+    if (pLicenseFileId && !tt_mem_writable(pLicenseFileId, sizeof(SLID))) return E_POINTER;
+
+    std::vector<BYTE> blob(cbLicenseBlob);
+    memcpy(blob.data(), pbLicenseBlob, cbLicenseBlob);
+    SLID id = sl_derive_guid(0x4C4943454E534531ULL, blob.data(), blob.size());
+
+    SLLicenseEntry entry;
+    entry.id          = id;
+    entry.blob        = std::move(blob);
+    entry.name        = u"Installed License";
+    entry.description = u"Software Licensing XML License";
+
+    pthread_mutex_lock(&sl_lock);
+    sl_licenses[id] = std::move(entry);
+    pthread_mutex_unlock(&sl_lock);
+
+    if (pLicenseFileId) memcpy(pLicenseFileId, &id, sizeof(SLID));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLUninstallLicense(HSLC hSLC, const SLID *pLicenseFileId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pLicenseFileId) return E_INVALIDARG;
+    SLID id = {};
+    if (!read_guid(pLicenseFileId, &id)) return E_POINTER;
+
+    pthread_mutex_lock(&sl_lock);
+    size_t erased = sl_licenses.erase(id);
+    pthread_mutex_unlock(&sl_lock);
+    return erased ? S_OK : SL_E_LICENSE_FILE_NOT_INSTALLED;
+}
+
+static WINAPI HRESULT tt_SLGetLicense(HSLC hSLC, const SLID *pLicenseFileId, UINT *pcbLicenseFile, BYTE **ppbLicenseFile)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pLicenseFileId || !pcbLicenseFile || !ppbLicenseFile) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbLicenseFile, sizeof(UINT)) || !tt_mem_writable(ppbLicenseFile, sizeof(BYTE *)))
+        return E_POINTER;
+    SLID id = {};
+    if (!read_guid(pLicenseFileId, &id)) return E_POINTER;
+
+    std::vector<BYTE> copy;
+    pthread_mutex_lock(&sl_lock);
+    auto it = sl_licenses.find(id);
+    bool found = (it != sl_licenses.end());
+    if (found) copy = it->second.blob;
+    pthread_mutex_unlock(&sl_lock);
+    if (!found) return SL_E_LICENSE_FILE_NOT_INSTALLED;
+
+    return sl_return_blob(SL_DATA_BINARY, copy.empty() ? nullptr : copy.data(), (UINT)copy.size(),
+                          nullptr, pcbLicenseFile, ppbLicenseFile);
+}
+
+static WINAPI HRESULT tt_SLGetLicenseFileId(HSLC hSLC, UINT cbLicenseBlob, const BYTE *pbLicenseBlob, SLID *pLicenseFileId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (cbLicenseBlob == 0 || cbLicenseBlob > SL_MAX_BLOB_BYTES || !pbLicenseBlob || !pLicenseFileId)
+        return E_INVALIDARG;
+    if (!tt_mem_readable(pbLicenseBlob, cbLicenseBlob)) return E_POINTER;
+    if (!tt_mem_writable(pLicenseFileId, sizeof(SLID))) return E_POINTER;
+
+    std::vector<BYTE> blob(cbLicenseBlob);
+    memcpy(blob.data(), pbLicenseBlob, cbLicenseBlob);
+    SLID id = sl_derive_guid(0x4C4943454E534531ULL, blob.data(), blob.size());
+
+    pthread_mutex_lock(&sl_lock);
+    bool found = sl_licenses.find(id) != sl_licenses.end();
+    pthread_mutex_unlock(&sl_lock);
+    if (!found) return SL_E_LICENSE_FILE_NOT_INSTALLED;
+
+    memcpy(pLicenseFileId, &id, sizeof(SLID));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetLicenseInformation(HSLC hSLC, const SLID *pSllId, LPCWSTR pwszValueName,
+                                                 SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pSllId || !pwszValueName || !pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+    if (peDataType && !tt_mem_writable(peDataType, sizeof(SLDATATYPE))) return E_POINTER;
+
+    SLID id = {};
+    if (!read_guid(pSllId, &id)) return E_POINTER;
+    std::u16string name;
+    if (!read_wstr(pwszValueName, name)) return E_POINTER;
+    if (name.empty()) return E_INVALIDARG;
+
+    SLLicenseEntry entry;
+    bool found = false;
+    pthread_mutex_lock(&sl_lock);
+    auto it = sl_licenses.find(id);
+    if (it != sl_licenses.end()) {
+        entry = it->second;
+        found = true;
+    }
+    pthread_mutex_unlock(&sl_lock);
+    if (!found) return SL_E_VALUE_NOT_FOUND;
+
+    if (ascii_ieq(name, u"Name"))        return sl_return_sz(entry.name.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Description")) return sl_return_sz(entry.description.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Type"))        return sl_return_sz(u"msft:sl/EUL/STORE", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Size"))        return sl_return_dword((DWORD)entry.blob.size(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"LicenseData"))
+        return sl_return_blob(SL_DATA_BINARY, entry.blob.empty() ? nullptr : entry.blob.data(),
+                              (UINT)entry.blob.size(), peDataType, pcbValue, ppbValue);
+    return SL_E_VALUE_NOT_FOUND;
+}
+
+/* ---- Proof of Purchase / Product Keys ---- */
+
+static HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+                                    LPCWSTR pwszPKeyAlgorithm, LPCWSTR pwszPKeyString,
+                                    UINT cbPKeySpecificData, const BYTE *pbPKeySpecificData, SLID *pPkeyId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszPKeyAlgorithm || !pwszPKeyString || !pPkeyId) return E_INVALIDARG;
+    if (cbPKeySpecificData > SL_MAX_BLOB_BYTES || (cbPKeySpecificData > 0 && !pbPKeySpecificData))
+        return E_INVALIDARG;
+    if (!tt_mem_writable(pPkeyId, sizeof(SLID))) return E_POINTER;
+    if (cbPKeySpecificData > 0 && !tt_mem_readable(pbPKeySpecificData, cbPKeySpecificData)) return E_POINTER;
+
+    GUID app_id = WINDOWS_APP_ID, sku_id = WINDOWS_PRO_SKU_ID;
+    if (pApplicationId) {
+        if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+        if (is_null_guid(app_id)) app_id = WINDOWS_APP_ID;
+    }
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        if (is_null_guid(sku_id)) sku_id = WINDOWS_PRO_SKU_ID;
+    }
+
+    std::u16string alg, key;
+    if (!read_wstr(pwszPKeyAlgorithm, alg) || !read_wstr(pwszPKeyString, key)) return E_POINTER;
+    if (alg.empty() || key.empty()) return E_INVALIDARG;
+
+    std::vector<BYTE> extra;
+    if (cbPKeySpecificData > 0) {
+        extra.resize(cbPKeySpecificData);
+        memcpy(extra.data(), pbPKeySpecificData, cbPKeySpecificData);
+    }
+
+    SLID pkid = sl_compute_pkey_id(alg, key, extra.empty() ? nullptr : extra.data(), (UINT)extra.size());
+    SLPKeyEntry entry;
+    entry.id            = pkid;
+    entry.app_id        = app_id;
+    entry.sku_id        = sku_id;
+    entry.algorithm     = std::move(alg);
+    entry.key_string    = key;
+    entry.partial_key   = sl_extract_partial_key(key);
+    entry.channel       = u"Retail";
+    entry.specific_data = std::move(extra);
+
+    pthread_mutex_lock(&sl_lock);
+    sl_pkeys[pkid] = std::move(entry);
+    sl_current_pkey[sku_id] = pkid;
+    if (pkid == WINDOWS_PRO_PKEY_ID) sl_default_pkey_uninstalled = false;
+    pthread_mutex_unlock(&sl_lock);
+
+    memcpy(pPkeyId, &pkid, sizeof(SLID));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLInstallProofOfPurchase(HSLC hSLC, LPCWSTR pwszPKeyAlgorithm, LPCWSTR pwszPKeyString,
+                                                  UINT cbPKeySpecificData, const BYTE *pbPKeySpecificData, SLID *pPkeyId)
+{
+    return sl_install_pkey_impl(hSLC, nullptr, nullptr, pwszPKeyAlgorithm, pwszPKeyString,
+                                cbPKeySpecificData, pbPKeySpecificData, pPkeyId);
+}
+
+static WINAPI HRESULT tt_SLInstallProofOfPurchaseEx(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+                                                    LPCWSTR pwszPKeyAlgorithm, LPCWSTR pwszPKeyString,
+                                                    UINT cbPKeySpecificData, const BYTE *pbPKeySpecificData, SLID *pPkeyId)
+{
+    if (!pApplicationId) return E_INVALIDARG;
+    return sl_install_pkey_impl(hSLC, pApplicationId, pProductSkuId, pwszPKeyAlgorithm, pwszPKeyString,
+                                cbPKeySpecificData, pbPKeySpecificData, pPkeyId);
+}
+
+static WINAPI HRESULT tt_SLUninstallProofOfPurchase(HSLC hSLC, const SLID *pPKeyId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pPKeyId) return E_INVALIDARG;
+    SLID pkid = {};
+    if (!read_guid(pPKeyId, &pkid)) return E_POINTER;
+
+    pthread_mutex_lock(&sl_lock);
+    bool removed = sl_pkeys.erase(pkid) > 0;
+    if (!removed && pkid == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled) {
+        sl_default_pkey_uninstalled = true;
+        removed = true;
+    }
+    if (removed) {
+        for (auto it = sl_current_pkey.begin(); it != sl_current_pkey.end(); ) {
+            if (it->second == pkid) it = sl_current_pkey.erase(it);
+            else ++it;
+        }
+    }
+    pthread_mutex_unlock(&sl_lock);
+    return removed ? S_OK : SL_E_PKEY_NOT_INSTALLED;
+}
+
+static WINAPI HRESULT tt_SLGetPKeyId(HSLC hSLC, LPCWSTR pwszPKeyAlgorithm, LPCWSTR pwszPKeyString,
+                                     UINT cbPKeySpecificData, const BYTE *pbPKeySpecificData, SLID *pPKeyId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszPKeyAlgorithm || !pwszPKeyString || !pPKeyId) return E_INVALIDARG;
+    if (cbPKeySpecificData > SL_MAX_BLOB_BYTES || (cbPKeySpecificData > 0 && !pbPKeySpecificData))
+        return E_INVALIDARG;
+    if (!tt_mem_writable(pPKeyId, sizeof(SLID))) return E_POINTER;
+    if (cbPKeySpecificData > 0 && !tt_mem_readable(pbPKeySpecificData, cbPKeySpecificData)) return E_POINTER;
+
+    std::u16string alg, key;
+    if (!read_wstr(pwszPKeyAlgorithm, alg) || !read_wstr(pwszPKeyString, key)) return E_POINTER;
+    if (alg.empty() || key.empty()) return E_INVALIDARG;
+
+    std::vector<BYTE> extra;
+    if (cbPKeySpecificData > 0) {
+        extra.resize(cbPKeySpecificData);
+        memcpy(extra.data(), pbPKeySpecificData, cbPKeySpecificData);
+    }
+
+    SLID pkid = sl_compute_pkey_id(alg, key, extra.empty() ? nullptr : extra.data(), (UINT)extra.size());
+    pthread_mutex_lock(&sl_lock);
+    bool found = sl_pkeys.find(pkid) != sl_pkeys.end();
+    pthread_mutex_unlock(&sl_lock);
+    if (!found) return SL_E_PKEY_NOT_INSTALLED;
+
+    memcpy(pPKeyId, &pkid, sizeof(SLID));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetPKeyInformation(HSLC hSLC, const SLID *pPKeyId, LPCWSTR pwszValueName,
+                                              SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pPKeyId || !pwszValueName || !pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+    if (peDataType && !tt_mem_writable(peDataType, sizeof(SLDATATYPE))) return E_POINTER;
+
+    SLID pkid = {};
+    if (!read_guid(pPKeyId, &pkid)) return E_POINTER;
+    std::u16string name;
+    if (!read_wstr(pwszValueName, name)) return E_POINTER;
+    if (name.empty()) return E_INVALIDARG;
+
+    SLPKeyEntry entry;
+    bool found = false;
+    pthread_mutex_lock(&sl_lock);
+    auto it = sl_pkeys.find(pkid);
+    if (it != sl_pkeys.end()) {
+        entry = it->second;
+        found = true;
+    } else if (pkid == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled) {
+        entry = sl_make_default_pkey();
+        found = true;
+    }
+    pthread_mutex_unlock(&sl_lock);
+    if (!found) return SL_E_PKEY_NOT_INSTALLED;
+
+    if (ascii_ieq(name, u"PartialProductKey")) return sl_return_sz(entry.partial_key.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Channel"))           return sl_return_sz(entry.channel.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Algorithm"))         return sl_return_sz(entry.algorithm.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Description"))       return sl_return_sz(u"Windows(R) Operating System, RETAIL channel", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"ProductKeyType"))    return sl_return_sz(u"Retail", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"DigitalProductId") || ascii_ieq(name, u"DigitalProductId4")) {
+        BYTE dpid[164] = {};
+        DWORD sz = sizeof(dpid);
+        memcpy(dpid, &sz, sizeof(sz));
+        memcpy(dpid + 8, &entry.id, sizeof(SLID));
+        return sl_return_blob(SL_DATA_BINARY, dpid, sizeof(dpid), peDataType, pcbValue, ppbValue);
+    }
+    return SL_E_VALUE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_SLGetInstalledProductKeyIds(HSLC hSLC, const SLID *pProductSkuId,
+                                                     UINT *pnProductKeyIds, SLID **ppProductKeyIds)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pProductSkuId || !pnProductKeyIds || !ppProductKeyIds) return E_INVALIDARG;
+    if (!tt_mem_writable(pnProductKeyIds, sizeof(UINT)) || !tt_mem_writable(ppProductKeyIds, sizeof(SLID *)))
+        return E_POINTER;
+
+    SLID sku_id = {};
+    if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+
+    std::vector<SLID> ids;
+    pthread_mutex_lock(&sl_lock);
+    if (sku_id == WINDOWS_PRO_SKU_ID && !sl_default_pkey_uninstalled)
+        ids.push_back(WINDOWS_PRO_PKEY_ID);
+    for (const auto &kv : sl_pkeys) {
+        if (kv.second.sku_id == sku_id && !(kv.first == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled))
+            ids.push_back(kv.first);
+    }
+    pthread_mutex_unlock(&sl_lock);
+
+    if (ids.empty()) return SL_E_VALUE_NOT_FOUND;
+
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(ids.size(), sizeof(SLID), &bytes)) return E_OUTOFMEMORY;
+    SLID *out = (SLID *)tt_local_alloc(bytes, false);
+    if (!out) return E_OUTOFMEMORY;
+    memcpy(out, ids.data(), bytes);
+    store_u32(pnProductKeyIds, (UINT)ids.size());
+    store_ptr(ppProductKeyIds, out);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLSetCurrentProductKey(HSLC hSLC, const SLID *pProductSkuId, const SLID *pProductKeyId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pProductSkuId || !pProductKeyId) return E_INVALIDARG;
+
+    SLID sku_id = {}, pkid = {};
+    if (!read_guid(pProductSkuId, &sku_id) || !read_guid(pProductKeyId, &pkid)) return E_POINTER;
+
+    pthread_mutex_lock(&sl_lock);
+    bool exists = (sl_pkeys.find(pkid) != sl_pkeys.end()) ||
+                  (pkid == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled);
+    if (exists) sl_current_pkey[sku_id] = pkid;
+    pthread_mutex_unlock(&sl_lock);
+    return exists ? S_OK : SL_E_PKEY_NOT_INSTALLED;
+}
+
+/* ---- Rights, Service Information & Application Policy Contexts ---- */
+
+static WINAPI HRESULT tt_SLConsumeRight(HSLC hSLC, const SLID *pAppId, const SLID *pProductSkuId,
+                                        LPCWSTR pwszRightName, void *pvReserved)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (pvReserved != nullptr) return E_INVALIDARG;
+
+    GUID app_id = {}, sku_id = {};
+    bool has_app = false, has_sku = false;
+    if (pAppId) {
+        if (!read_guid(pAppId, &app_id)) return E_POINTER;
+        has_app = !is_null_guid(app_id);
+    }
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        has_sku = !is_null_guid(sku_id);
+    }
+    if (pwszRightName && !probe_wstr(pwszRightName)) return E_POINTER;
+
+    if ((has_app && !(app_id == WINDOWS_APP_ID)) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
+        return SL_E_VALUE_NOT_FOUND;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLConsumeWindowsRight(DWORD dwFlags)
+{
+    if (dwFlags != 0) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetServiceInformation(HSLC hSLC, LPCWSTR pwszValueName,
+                                                 SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszValueName || !pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+    if (peDataType && !tt_mem_writable(peDataType, sizeof(SLDATATYPE))) return E_POINTER;
+
+    std::u16string name;
+    if (!read_wstr(pwszValueName, name)) return E_POINTER;
+    if (name.empty()) return E_INVALIDARG;
+
+    if (ascii_ieq(name, u"ServiceVersion"))       return sl_return_sz(u"10.0.19045.3803", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"ClientMachineID"))      return sl_return_sz(u"{55c92734-d682-4d71-983e-d6ec3f16059f}", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"TrustedStoreId"))       return sl_return_sz(u"{4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c}", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"VLActivationInterval")) return sl_return_dword(120u, peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"VLRenewalInterval"))    return sl_return_dword(10080u, peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"KeyManagementServicePort")) return sl_return_dword(1688u, peDataType, pcbValue, ppbValue);
+    return SL_E_VALUE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_SLLoadApplicationPolicies(const SLID *pApplicationId, const SLID *pProductSkuId,
+                                                   DWORD dwFlags, HSLP *phPolicyContext)
+{
+    if (!pApplicationId || !phPolicyContext) return E_INVALIDARG;
+    if (!tt_mem_writable(phPolicyContext, sizeof(HSLP))) return E_POINTER;
+
+    GUID app_id = {}, sku_id = WINDOWS_PRO_SKU_ID;
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    bool has_sku = false;
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        has_sku = !is_null_guid(sku_id);
+    }
+    if (!(app_id == WINDOWS_APP_ID) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
+        return SL_E_VALUE_NOT_FOUND;
+
+    pthread_mutex_lock(&sl_lock);
+    uintptr_t token = 0;
+    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+        uint32_t id = sl_next_policy_id++;
+        if (id == 0) id = sl_next_policy_id++;
+        uintptr_t cand = (uintptr_t)(0x53500000u ^ (id & 0xFFFFu));
+        if (id > 0xFFFFu) cand = (uintptr_t)(0x54000000u | (id & 0x00FFFFFFu));
+        if (cand && sl_policy_handles.find(cand) == sl_policy_handles.end()) {
+            sl_policy_handles.emplace(cand, SLPolicyCtxEntry{ app_id, sku_id, dwFlags });
+            token = cand;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sl_lock);
+    if (!token) return E_OUTOFMEMORY;
+    store_ptr(phPolicyContext, (HSLP)token);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetApplicationPolicy(HSLP hPolicyContext, LPCWSTR pwszValueName,
+                                                SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+{
+    if (!hPolicyContext || !pwszValueName || !pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+    if (peDataType && !tt_mem_writable(peDataType, sizeof(SLDATATYPE))) return E_POINTER;
+
+    pthread_mutex_lock(&sl_lock);
+    bool ok = sl_policy_handles.find((uintptr_t)hPolicyContext) != sl_policy_handles.end();
+    pthread_mutex_unlock(&sl_lock);
+    if (!ok) return E_INVALIDARG;
+
+    return tt_SLGetWindowsInformation(pwszValueName, peDataType, pcbValue, ppbValue);
+}
+
+static WINAPI HRESULT tt_SLUnloadApplicationPolicies(HSLP hPolicyContext, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!hPolicyContext) return E_INVALIDARG;
+    pthread_mutex_lock(&sl_lock);
+    size_t erased = sl_policy_handles.erase((uintptr_t)hPolicyContext);
+    pthread_mutex_unlock(&sl_lock);
+    return erased ? S_OK : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_SLPersistRTSPayloadOverride(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+                                                     BYTE *pbData, DWORD cbData)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pApplicationId || !pbData || cbData != 3u) return E_INVALIDARG;
+    if (!tt_mem_readable(pbData, cbData)) return E_POINTER;
+
+    GUID app_id = {}, sku_id = WINDOWS_PRO_SKU_ID;
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        if (is_null_guid(sku_id)) sku_id = WINDOWS_PRO_SKU_ID;
+    }
+
+    BYTE data[3] = {};
+    memcpy(data, pbData, 3);
+    /* Per MSDN: 20-bit value in 3 bytes; high nibble of Byte[0] must be zero. */
+    if ((data[0] & 0xF0u) != 0) return E_INVALIDARG;
+
+    pthread_mutex_lock(&sl_lock);
+    sl_rts_overrides[sku_id] = std::vector<BYTE>(data, data + 3);
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+/* ---- Offline Activation, Migration & Store Tokens ---- */
+
+static HRESULT sl_probe_activation_info(const SL_ACTIVATION_INFO_HEADER *pActivationInfo)
+{
+    if (!pActivationInfo) return S_OK;
+    if (!tt_mem_readable(pActivationInfo, sizeof(SL_ACTIVATION_INFO_HEADER))) return E_POINTER;
+    SL_ACTIVATION_INFO_HEADER hdr = {};
+    memcpy(&hdr, pActivationInfo, sizeof(hdr));
+    if (hdr.cbSize < sizeof(SL_ACTIVATION_INFO_HEADER) || hdr.cbSize > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!tt_mem_readable(pActivationInfo, hdr.cbSize)) return E_POINTER;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGenerateOfflineInstallationIdEx(HSLC hSLC, const SLID *pProductSkuId,
+                                                           const SL_ACTIVATION_INFO_HEADER *pActivationInfo,
+                                                           LPWSTR *ppwszInstallationId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!ppwszInstallationId) return E_INVALIDARG;
+    if (!tt_mem_writable(ppwszInstallationId, sizeof(LPWSTR))) return E_POINTER;
+
+    HRESULT hr = sl_probe_activation_info(pActivationInfo);
+    if (hr != S_OK) return hr;
+
+    GUID sku_id = WINDOWS_PRO_SKU_ID;
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        if (is_null_guid(sku_id)) sku_id = WINDOWS_PRO_SKU_ID;
+    }
+    if (!(sku_id == WINDOWS_PRO_SKU_ID)) return SL_E_VALUE_NOT_FOUND;
+
+    std::u16string iid = sl_format_offline_iid(sku_id);
+    size_t bytes = (iid.size() + 1) * sizeof(WCHAR);
+    WCHAR *buf = (WCHAR *)tt_local_alloc(bytes, false);
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, iid.data(), iid.size() * sizeof(WCHAR));
+    buf[iid.size()] = 0;
+
+    pthread_mutex_lock(&sl_lock);
+    sl_offline_iids[sku_id] = std::move(iid);
+    pthread_mutex_unlock(&sl_lock);
+
+    store_ptr(ppwszInstallationId, buf);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGenerateOfflineInstallationId(HSLC hSLC, const SLID *pProductSkuId,
+                                                         LPWSTR *ppwszInstallationId)
+{
+    return tt_SLGenerateOfflineInstallationIdEx(hSLC, pProductSkuId, nullptr, ppwszInstallationId);
+}
+
+static WINAPI HRESULT tt_SLDepositOfflineConfirmationIdEx(HSLC hSLC, const SLID *pProductSkuId,
+                                                          const SL_ACTIVATION_INFO_HEADER *pActivationInfo,
+                                                          LPCWSTR pwszInstallationId, LPCWSTR pwszConfirmationId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszInstallationId || !pwszConfirmationId) return E_INVALIDARG;
+
+    HRESULT hr = sl_probe_activation_info(pActivationInfo);
+    if (hr != S_OK) return hr;
+
+    GUID sku_id = WINDOWS_PRO_SKU_ID;
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        if (is_null_guid(sku_id)) sku_id = WINDOWS_PRO_SKU_ID;
+    }
+
+    std::u16string iid, cid;
+    if (!read_wstr(pwszInstallationId, iid) || !read_wstr(pwszConfirmationId, cid)) return E_POINTER;
+    if (iid.empty() || cid.empty()) return E_INVALIDARG;
+    if (!(sku_id == WINDOWS_PRO_SKU_ID)) return SL_E_VALUE_NOT_FOUND;
+
+    pthread_mutex_lock(&sl_lock);
+    sl_offline_iids[sku_id] = std::move(iid);
+    sl_offline_cids[sku_id] = std::move(cid);
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLDepositOfflineConfirmationId(HSLC hSLC, const SLID *pProductSkuId,
+                                                        LPCWSTR pwszInstallationId, LPCWSTR pwszConfirmationId)
+{
+    return tt_SLDepositOfflineConfirmationIdEx(hSLC, pProductSkuId, nullptr, pwszInstallationId, pwszConfirmationId);
+}
+
+static constexpr char SL_MIGRATION_MAGIC[8] = { 'T', 'T', 'S', 'L', 'M', 'I', 'G', '1' };
+
+static WINAPI HRESULT tt_SLGatherMigrationBlobEx(DWORD dwFlags, LPCWSTR pwszEncryptorUri, HANDLE hFile)
+{
+    (void)dwFlags;
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    if (pwszEncryptorUri && !probe_wstr(pwszEncryptorUri)) return E_POINTER;
+    if (!is_valid_file_handle(hFile)) return SL_HRESULT_INVALID_HANDLE;
+
+    typedef BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    static const WriteFile_t write_file = (WriteFile_t)tt_builtin_lookup("kernel32", "WriteFile");
+    if (!write_file) return E_FAIL;
+
+    BYTE blob[24] = {};
+    memcpy(blob, SL_MIGRATION_MAGIC, sizeof(SL_MIGRATION_MAGIC));
+    memcpy(blob + 8, &WINDOWS_PRO_SKU_ID, sizeof(SLID));
+
+    DWORD saved = tt_get_last_error();
+    DWORD written = 0;
+    BOOL ok = write_file(hFile, blob, sizeof(blob), &written, nullptr);
+    DWORD werr = ok ? 0 : tt_get_last_error();
+    tt_set_last_error(saved);
+    if (!ok || written != sizeof(blob))
+        return werr ? (HRESULT)(0x80070000u | (werr & 0xFFFFu)) : E_FAIL;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGatherMigrationBlob(BOOL bMigratableOnly, LPCWSTR pwszEncryptorUri, HANDLE hFile)
+{
+    return tt_SLGatherMigrationBlobEx(bMigratableOnly ? 1u : 0u, pwszEncryptorUri, hFile);
+}
+
+static WINAPI HRESULT tt_SLDepositMigrationBlob(HANDLE hFile)
+{
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    if (!is_valid_file_handle(hFile)) return SL_HRESULT_INVALID_HANDLE;
+
+    typedef BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    static const ReadFile_t read_file = (ReadFile_t)tt_builtin_lookup("kernel32", "ReadFile");
+    if (!read_file) return E_FAIL;
+
+    BYTE hdr[8] = {};
+    DWORD saved = tt_get_last_error();
+    DWORD rd = 0;
+    BOOL ok = read_file(hFile, hdr, sizeof(hdr), &rd, nullptr);
+    DWORD rerr = ok ? 0 : tt_get_last_error();
+    tt_set_last_error(saved);
+    if (!ok) return rerr ? (HRESULT)(0x80070000u | (rerr & 0xFFFFu)) : E_FAIL;
+    if (rd < sizeof(SL_MIGRATION_MAGIC) || memcmp(hdr, SL_MIGRATION_MAGIC, sizeof(SL_MIGRATION_MAGIC)) != 0)
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLDepositStoreToken(HSLC hSLC, UINT cbValue, const BYTE *pbValue)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (cbValue == 0 || cbValue > SL_MAX_BLOB_BYTES || !pbValue) return E_INVALIDARG;
+    if (!tt_mem_readable(pbValue, cbValue)) return E_POINTER;
+
+    std::vector<BYTE> tok(cbValue);
+    memcpy(tok.data(), pbValue, cbValue);
+    pthread_mutex_lock(&sl_lock);
+    sl_store_tokens.push_back(std::move(tok));
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+/* ---- Event Registration & Firing ---- */
+
+static HRESULT sl_register_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
+{
+    if (hSLC && !sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszEventId || !pApplicationId || !hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    if (!is_valid_event_handle(hEvent)) return SL_HRESULT_INVALID_HANDLE;
+
+    GUID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    std::u16string ev_id;
+    if (!read_wstr(pwszEventId, ev_id)) return E_POINTER;
+    if (ev_id.empty()) return E_INVALIDARG;
+
+    std::u16string key = ascii_lower(ev_id);
+    pthread_mutex_lock(&sl_lock);
+    bool exists = false;
+    for (const auto &e : sl_events) {
+        if (e.event_id == key && e.app_id == app_id && e.hEvent == hEvent) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) sl_events.push_back(SLEventRegEntry{ std::move(key), app_id, hEvent });
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static HRESULT sl_unregister_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
+{
+    if (hSLC && !sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszEventId || !pApplicationId || !hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+
+    GUID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    std::u16string ev_id;
+    if (!read_wstr(pwszEventId, ev_id)) return E_POINTER;
+    if (ev_id.empty()) return E_INVALIDARG;
+
+    std::u16string key = ascii_lower(ev_id);
+    bool removed = false;
+    pthread_mutex_lock(&sl_lock);
+    for (auto it = sl_events.begin(); it != sl_events.end(); ++it) {
+        if (it->event_id == key && it->app_id == app_id && it->hEvent == hEvent) {
+            sl_events.erase(it);
+            removed = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sl_lock);
+    return removed ? S_OK : SL_E_VALUE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_SLRegisterEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
+{
+    return sl_register_event_impl(hSLC, pwszEventId, pApplicationId, hEvent);
+}
+
+static WINAPI HRESULT tt_SLUnregisterEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
+{
+    return sl_unregister_event_impl(hSLC, pwszEventId, pApplicationId, hEvent);
+}
+
+static WINAPI HRESULT tt_SLRegisterWindowsEvent(HSLC hSLC, LPCWSTR pwszEventId, HANDLE hEvent)
+{
+    return sl_register_event_impl(hSLC, pwszEventId, &WINDOWS_APP_ID, hEvent);
+}
+
+static WINAPI HRESULT tt_SLUnregisterWindowsEvent(HSLC hSLC, LPCWSTR pwszEventId, HANDLE hEvent)
+{
+    return sl_unregister_event_impl(hSLC, pwszEventId, &WINDOWS_APP_ID, hEvent);
+}
+
+static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszEventId || !pApplicationId) return E_INVALIDARG;
+
+    GUID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    std::u16string ev_id;
+    if (!read_wstr(pwszEventId, ev_id)) return E_POINTER;
+    if (ev_id.empty()) return E_INVALIDARG;
+
+    std::u16string key = ascii_lower(ev_id);
+    std::vector<HANDLE> to_signal;
+    pthread_mutex_lock(&sl_lock);
+    for (const auto &e : sl_events) {
+        if (e.event_id == key && e.app_id == app_id)
+            to_signal.push_back(e.hEvent);
+    }
+    pthread_mutex_unlock(&sl_lock);
+
+    /* Signal registered Win32 event handles OUTSIDE sl_lock. */
+    typedef BOOL (WINAPI *SetEvent_t)(HANDLE);
+    static const SetEvent_t set_event = (SetEvent_t)tt_builtin_lookup("kernel32", "SetEvent");
+    if (set_event && !to_signal.empty()) {
+        DWORD saved = tt_get_last_error();
+        for (HANDLE h : to_signal) set_event(h);
+        tt_set_last_error(saved);
+    }
+    return S_OK;
+}
+
+/* ---- Genuine Info, Authentication, ReArm, Active License, PID, Plugins, Server ---- */
+
+static WINAPI HRESULT tt_SLGetGenuineInformation(const SLID *pAppId, LPCWSTR pwszValueName,
+                                                 SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+{
+    if (!pAppId || !pwszValueName || !pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+    if (peDataType && !tt_mem_writable(peDataType, sizeof(SLDATATYPE))) return E_POINTER;
+
+    GUID app_id = {};
+    if (!read_guid(pAppId, &app_id)) return E_POINTER;
+    std::u16string name;
+    if (!read_wstr(pwszValueName, name)) return E_POINTER;
+    if (name.empty()) return E_INVALIDARG;
+
+    std::u16string key = ascii_lower(name);
+    SLGenuineValue val = { SL_DATA_NONE, {} };
+    bool found = false;
+    pthread_mutex_lock(&sl_lock);
+    auto ait = sl_genuine_store.find(app_id);
+    if (ait != sl_genuine_store.end()) {
+        auto vit = ait->second.find(key);
+        if (vit != ait->second.end()) {
+            val = vit->second;
+            found = true;
+        }
+    }
+    pthread_mutex_unlock(&sl_lock);
+
+    if (found) {
+        return sl_return_blob(val.type, val.data.empty() ? nullptr : val.data.data(),
+                              (UINT)val.data.size(), peDataType, pcbValue, ppbValue);
+    }
+
+    if (app_id == WINDOWS_APP_ID) {
+        if (ascii_ieq(name, u"SL_GENUINE_STATE") || ascii_ieq(name, u"GenuineLocalStatus"))
+            return sl_return_dword(SL_GEN_STATE_IS_GENUINE, peDataType, pcbValue, ppbValue);
+        if (ascii_ieq(name, u"GenuineStatus"))
+            return sl_return_sz(u"Genuine", peDataType, pcbValue, ppbValue);
+    }
+    return SL_E_VALUE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_SLSetGenuineInformation(const SLID *pAppId, LPCWSTR pwszValueName,
+                                                 SLDATATYPE eDataType, UINT cbValue, const BYTE *pbValue)
+{
+    if (!pAppId || !pwszValueName) return E_INVALIDARG;
+    if (cbValue > SL_MAX_BLOB_BYTES || (cbValue > 0 && !pbValue)) return E_INVALIDARG;
+    if (cbValue > 0 && !tt_mem_readable(pbValue, cbValue)) return E_POINTER;
+
+    GUID app_id = {};
+    if (!read_guid(pAppId, &app_id)) return E_POINTER;
+    std::u16string name;
+    if (!read_wstr(pwszValueName, name)) return E_POINTER;
+    if (name.empty()) return E_INVALIDARG;
+
+    std::vector<BYTE> data(cbValue);
+    if (cbValue > 0) memcpy(data.data(), pbValue, cbValue);
+
+    std::u16string key = ascii_lower(name);
+    pthread_mutex_lock(&sl_lock);
+    sl_genuine_store[app_id][key] = SLGenuineValue{ eDataType, std::move(data) };
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLIsGenuineLocalEx(const SLID *pAppId, const SLID *pSkuId, SL_GENUINE_STATE *pGenuineState)
+{
+    if (!pAppId || !pGenuineState) return E_INVALIDARG;
+    if (!tt_mem_writable(pGenuineState, sizeof(SL_GENUINE_STATE))) return E_POINTER;
+
+    GUID app_id = {}, sku_id = {};
+    if (!read_guid(pAppId, &app_id)) return E_POINTER;
+    bool has_sku = false;
+    if (pSkuId) {
+        if (!read_guid(pSkuId, &sku_id)) return E_POINTER;
+        has_sku = !is_null_guid(sku_id);
+    }
+
+    if (!(app_id == WINDOWS_APP_ID) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID))) {
+        store_u32(pGenuineState, SL_GEN_STATE_INVALID_LICENSE);
+        return SL_E_VALUE_NOT_FOUND;
+    }
+
+    store_u32(pGenuineState, SL_GEN_STATE_IS_GENUINE);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLSetAuthenticationData(HSLC hSLC, UINT cbValue, const BYTE *pbValue)
+{
+    if (!hSLC) return E_INVALIDARG;
+    if (cbValue > SL_MAX_BLOB_BYTES || (cbValue > 0 && !pbValue)) return E_INVALIDARG;
+    if (cbValue > 0 && !tt_mem_readable(pbValue, cbValue)) return E_POINTER;
+
+    std::vector<BYTE> data(cbValue);
+    if (cbValue > 0) memcpy(data.data(), pbValue, cbValue);
+
+    pthread_mutex_lock(&sl_lock);
+    if (sl_handles.find((uintptr_t)hSLC) == sl_handles.end()) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_INVALIDARG;
+    }
+    sl_auth_data[(uintptr_t)hSLC] = std::move(data);
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetAuthenticationResult(HSLC hSLC, UINT *pcbValue, BYTE **ppbValue)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+
+    std::vector<BYTE> copy;
+    bool found = false;
+    pthread_mutex_lock(&sl_lock);
+    auto it = sl_auth_data.find((uintptr_t)hSLC);
+    if (it != sl_auth_data.end()) {
+        copy = it->second;
+        found = true;
+    }
+    pthread_mutex_unlock(&sl_lock);
+
+    if (!found) {
+        DWORD ok_val = 0;
+        return sl_return_blob(SL_DATA_BINARY, &ok_val, sizeof(ok_val), nullptr, pcbValue, ppbValue);
+    }
+    return sl_return_blob(SL_DATA_BINARY, copy.empty() ? nullptr : copy.data(), (UINT)copy.size(),
+                          nullptr, pcbValue, ppbValue);
+}
+
+static WINAPI HRESULT tt_SLReArm(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId, DWORD dwFlags)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pApplicationId) return E_INVALIDARG;
+    if (dwFlags != 0 && dwFlags != SL_REARM_REBOOT_REQUIRED) return E_INVALIDARG;
+
+    GUID app_id = {}, sku_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    bool has_sku = false;
+    if (pProductSkuId) {
+        if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+        has_sku = !is_null_guid(sku_id);
+    }
+    if (!(app_id == WINDOWS_APP_ID) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
+        return SL_E_VALUE_NOT_FOUND;
+
+    pthread_mutex_lock(&sl_lock);
+    if (sl_remaining_rearms == 0) {
+        pthread_mutex_unlock(&sl_lock);
+        return SL_E_REARM_COUNT_EXCEEDED;
+    }
+    sl_remaining_rearms--;
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLReArmWindows(void)
+{
+    pthread_mutex_lock(&sl_lock);
+    if (sl_remaining_rearms == 0) {
+        pthread_mutex_unlock(&sl_lock);
+        return SL_E_REARM_COUNT_EXCEEDED;
+    }
+    sl_remaining_rearms--;
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetActiveLicenseInfo(HSLC hSLC, const SLID *pApplicationId,
+                                                UINT *pcbLicenseInfo, BYTE **ppbLicenseInfo)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pApplicationId || !pcbLicenseInfo || !ppbLicenseInfo) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbLicenseInfo, sizeof(UINT)) || !tt_mem_writable(ppbLicenseInfo, sizeof(BYTE *)))
+        return E_POINTER;
+
+    GUID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (!(app_id == WINDOWS_APP_ID)) return SL_E_VALUE_NOT_FOUND;
+
+    static constexpr char16_t active_xml[] = u"<ActiveLicense Status=\"Licensed\" Edition=\"Professional\"/>";
+    return sl_return_sz(active_xml, nullptr, pcbLicenseInfo, ppbLicenseInfo);
+}
+
+static WINAPI HRESULT tt_SLGetEncryptedPIDEx(HSLC hSLC, const SLID *pPKeyId,
+                                             UINT *pcbEncryptedPID, BYTE **ppbEncryptedPID)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pPKeyId || !pcbEncryptedPID || !ppbEncryptedPID) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbEncryptedPID, sizeof(UINT)) || !tt_mem_writable(ppbEncryptedPID, sizeof(BYTE *)))
+        return E_POINTER;
+
+    SLID pkid = {};
+    if (!read_guid(pPKeyId, &pkid)) return E_POINTER;
+
+    pthread_mutex_lock(&sl_lock);
+    bool exists = (sl_pkeys.find(pkid) != sl_pkeys.end()) ||
+                  (pkid == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled);
+    pthread_mutex_unlock(&sl_lock);
+    if (!exists) return SL_E_PKEY_NOT_INSTALLED;
+
+    BYTE ep[32] = {};
+    SLID g1 = sl_derive_guid(0x4550494430303031ULL, &pkid, sizeof(pkid));
+    SLID g2 = sl_derive_guid(0x4550494430303032ULL, &pkid, sizeof(pkid));
+    memcpy(ep, &g1, 16);
+    memcpy(ep + 16, &g2, 16);
+    return sl_return_blob(SL_DATA_BINARY, ep, sizeof(ep), nullptr, pcbEncryptedPID, ppbEncryptedPID);
+}
+
+static WINAPI HRESULT tt_SLRegisterPlugin(HSLC hSLC, LPCWSTR pwszServiceName, LPCWSTR pwszPluginPath, DWORD dwFlags)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszServiceName || !pwszPluginPath) return E_INVALIDARG;
+
+    std::u16string svc, path;
+    if (!read_wstr(pwszServiceName, svc) || !read_wstr(pwszPluginPath, path)) return E_POINTER;
+    if (svc.empty() || path.empty()) return E_INVALIDARG;
+
+    std::u16string key = ascii_lower(svc);
+    pthread_mutex_lock(&sl_lock);
+    sl_plugins[key] = SLPluginEntry{ std::move(path), dwFlags };
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLUnregisterPlugin(HSLC hSLC, LPCWSTR pwszServiceName)
+{
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszServiceName) return E_INVALIDARG;
+
+    std::u16string svc;
+    if (!read_wstr(pwszServiceName, svc)) return E_POINTER;
+    if (svc.empty()) return E_INVALIDARG;
+
+    std::u16string key = ascii_lower(svc);
+    pthread_mutex_lock(&sl_lock);
+    size_t erased = sl_plugins.erase(key);
+    pthread_mutex_unlock(&sl_lock);
+    return erased ? S_OK : SL_E_VALUE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_SLCallServer(HSLC hSLC, DWORD dwRequestType, UINT cbRequest, const BYTE *pbRequest,
+                                      UINT *pcbResponse, BYTE **ppbResponse)
+{
+    (void)dwRequestType;
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (cbRequest > SL_MAX_BLOB_BYTES || (cbRequest > 0 && !pbRequest)) return E_INVALIDARG;
+    if (cbRequest > 0 && !tt_mem_readable(pbRequest, cbRequest)) return E_POINTER;
+    if (pcbResponse && !tt_mem_writable(pcbResponse, sizeof(UINT))) return E_POINTER;
+    if (ppbResponse && !tt_mem_writable(ppbResponse, sizeof(BYTE *))) return E_POINTER;
+    if (pcbResponse) store_u32(pcbResponse, 0);
+    if (ppbResponse) store_ptr(ppbResponse, nullptr);
+    return E_NOTIMPL;
+}
+
 TT_EXPORTS("slc", licensing_slc,
     TT_X(SLOpen),
     TT_X(SLClose),
@@ -494,7 +1704,27 @@ TT_EXPORTS("slc", licensing_slc,
     TT_X(SLGetPolicyInformationDWORD),
     TT_X(SLGetLicensingStatusInformation),
     TT_X(SLGetProductSkuInformation),
-    TT_X(SLGetSLIDList))
+    TT_X(SLGetSLIDList),
+    TT_X(SLInstallLicense),
+    TT_X(SLUninstallLicense),
+    TT_X(SLGetLicense),
+    TT_X(SLGetLicenseFileId),
+    TT_X(SLGetLicenseInformation),
+    TT_X(SLInstallProofOfPurchase),
+    TT_X(SLUninstallProofOfPurchase),
+    TT_X(SLGetPKeyId),
+    TT_X(SLGetPKeyInformation),
+    TT_X(SLConsumeRight),
+    TT_X(SLConsumeWindowsRight),
+    TT_X(SLGetServiceInformation),
+    TT_X(SLGenerateOfflineInstallationId),
+    TT_X(SLDepositOfflineConfirmationId),
+    TT_X(SLRegisterEvent),
+    TT_X(SLUnregisterEvent),
+    TT_X(SLFireEvent),
+    TT_X(SLRegisterWindowsEvent),
+    TT_X(SLUnregisterWindowsEvent),
+    TT_X(SLReArmWindows))
 
 TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLOpen),
@@ -505,7 +1735,47 @@ TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLGetApplicationInformation),
     TT_X(SLGetProductSkuInformation),
     TT_X(SLGetSLIDList),
-    TT_X(SLPersistApplicationPolicies))
+    TT_X(SLPersistApplicationPolicies),
+    TT_X(SLInstallLicense),
+    TT_X(SLUninstallLicense),
+    TT_X(SLGetLicense),
+    TT_X(SLGetLicenseFileId),
+    TT_X(SLGetLicenseInformation),
+    TT_X(SLInstallProofOfPurchase),
+    TT_X(SLInstallProofOfPurchaseEx),
+    TT_X(SLUninstallProofOfPurchase),
+    TT_X(SLGetPKeyId),
+    TT_X(SLGetPKeyInformation),
+    TT_X(SLGetInstalledProductKeyIds),
+    TT_X(SLSetCurrentProductKey),
+    TT_X(SLConsumeRight),
+    TT_X(SLGetServiceInformation),
+    TT_X(SLGetApplicationPolicy),
+    TT_X(SLLoadApplicationPolicies),
+    TT_X(SLUnloadApplicationPolicies),
+    TT_X(SLPersistRTSPayloadOverride),
+    TT_X(SLGenerateOfflineInstallationId),
+    TT_X(SLGenerateOfflineInstallationIdEx),
+    TT_X(SLDepositOfflineConfirmationId),
+    TT_X(SLDepositOfflineConfirmationIdEx),
+    TT_X(SLDepositMigrationBlob),
+    TT_X(SLGatherMigrationBlob),
+    TT_X(SLGatherMigrationBlobEx),
+    TT_X(SLDepositStoreToken),
+    TT_X(SLRegisterEvent),
+    TT_X(SLUnregisterEvent),
+    TT_X(SLFireEvent),
+    TT_X(SLGetGenuineInformation),
+    TT_X(SLSetGenuineInformation),
+    TT_X(SLIsGenuineLocalEx),
+    TT_X(SLGetAuthenticationResult),
+    TT_X(SLSetAuthenticationData),
+    TT_X(SLReArm),
+    TT_X(SLGetActiveLicenseInfo),
+    TT_X(SLGetEncryptedPIDEx),
+    TT_X(SLRegisterPlugin),
+    TT_X(SLUnregisterPlugin),
+    TT_X(SLCallServer))
 
 /* ==================================================================
  *  amsi.dll (Antimalware Scan Interface)

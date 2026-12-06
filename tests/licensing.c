@@ -68,9 +68,25 @@ _Static_assert(offsetof(SL_LICENSING_STATUS_, dwTotalGraceDays) == 24, "dwTotalG
 _Static_assert(offsetof(SL_LICENSING_STATUS_, hrReason) == 28, "hrReason offset");
 _Static_assert(offsetof(SL_LICENSING_STATUS_, qwValidityExpiration) == 32, "qwValidityExpiration offset");
 
-#define SL_E_VALUE_NOT_FOUND_      ((HRESULT)0xC004F012)
-#define SL_E_RIGHT_NOT_GRANTED_    ((HRESULT)0xC004F013)
-#define SL_E_DATATYPE_MISMATCHED_  ((HRESULT)0xC004F01E)
+#define SL_E_LICENSE_FILE_NOT_INSTALLED_ ((HRESULT)0xC004F011)
+#define SL_E_VALUE_NOT_FOUND_            ((HRESULT)0xC004F012)
+#define SL_E_RIGHT_NOT_GRANTED_          ((HRESULT)0xC004F013)
+#define SL_E_PKEY_NOT_INSTALLED_         ((HRESULT)0xC004F014)
+#define SL_E_DATATYPE_MISMATCHED_        ((HRESULT)0xC004F01E)
+
+typedef PVOID HSLP_;
+
+enum {
+    SL_GEN_STATE_IS_GENUINE_      = 0,
+    SL_GEN_STATE_INVALID_LICENSE_ = 1,
+    SL_GEN_STATE_TAMPERED_        = 2,
+};
+
+typedef struct {
+    DWORD cbSize;
+    DWORD type;
+} SL_ACTIVATION_INFO_HEADER_;
+_Static_assert(sizeof(SL_ACTIVATION_INFO_HEADER_) == 8, "SL_ACTIVATION_INFO_HEADER size");
 
 static const GUID WINDOWS_APP_ID_     = { 0x55c92734, 0xd682, 0x4d71, { 0x98, 0x3e, 0xd6, 0xec, 0x3f, 0x16, 0x05, 0x9f } };
 static const GUID WINDOWS_PRO_SKU_ID_ = { 0x4de7cb65, 0xcdf1, 0x4de9, { 0x8a, 0xe8, 0xe3, 0xcc, 0xe2, 0x7b, 0x9f, 0x2c } };
@@ -1280,7 +1296,7 @@ static void test_system32_stubs(void)
     CHECK(n > 0 && n < MAX_PATH - 32);
     if (!n || n >= MAX_PATH - 32) return;
 
-    static const WCHAR *const dlls[] = { L"slc.dll", L"sppc.dll", L"amsi.dll", L"wldp.dll", L"apphelp.dll" };
+    static const WCHAR *const dlls[] = { L"slc.dll", L"sppc.dll", L"amsi.dll", L"wldp.dll", L"apphelp.dll", L"opencl.dll" };
     for (size_t i = 0; i < sizeof(dlls) / sizeof(dlls[0]); i++) {
         WCHAR full[MAX_PATH];
         wcscpy(full, sysdir);
@@ -1299,6 +1315,617 @@ static void test_system32_stubs(void)
     }
 }
 
+/* ==================================================================
+ *  Extended slc.dll & sppc.dll tests (Topic 425)
+ * ================================================================== */
+static void test_slc_sppc_extended(void *bad)
+{
+    HMODULE hslc = LoadLibraryA("slc.dll");
+    HMODULE hsppc = LoadLibraryA("sppc.dll");
+    CHECK(hslc != NULL && hsppc != NULL);
+    if (!hslc || !hsppc) return;
+
+    HRESULT (WINAPI *pSLOpen)(HSLC *) = (void *)GetProcAddress(hsppc, "SLOpen");
+    HRESULT (WINAPI *pSLClose)(HSLC) = (void *)GetProcAddress(hsppc, "SLClose");
+    HRESULT (WINAPI *pInstallLic)(HSLC, UINT, const BYTE *, SLID *) = (void *)GetProcAddress(hslc, "SLInstallLicense");
+    HRESULT (WINAPI *pUninstallLic)(HSLC, const SLID *) = (void *)GetProcAddress(hslc, "SLUninstallLicense");
+    HRESULT (WINAPI *pGetLic)(HSLC, const SLID *, UINT *, BYTE **) = (void *)GetProcAddress(hslc, "SLGetLicense");
+    HRESULT (WINAPI *pGetLicFileId)(HSLC, UINT, const BYTE *, SLID *) = (void *)GetProcAddress(hslc, "SLGetLicenseFileId");
+    HRESULT (WINAPI *pGetLicInfo)(HSLC, const SLID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hslc, "SLGetLicenseInformation");
+    HRESULT (WINAPI *pGetSLIDList)(HSLC, DWORD, const SLID *, DWORD, UINT *, SLID **) = (void *)GetProcAddress(hsppc, "SLGetSLIDList");
+
+    HRESULT (WINAPI *pInstallPKey)(HSLC, LPCWSTR, LPCWSTR, UINT, const BYTE *, SLID *) = (void *)GetProcAddress(hslc, "SLInstallProofOfPurchase");
+    HRESULT (WINAPI *pInstallPKeyEx)(HSLC, const SLID *, const SLID *, LPCWSTR, LPCWSTR, UINT, const BYTE *, SLID *) = (void *)GetProcAddress(hsppc, "SLInstallProofOfPurchaseEx");
+    HRESULT (WINAPI *pUninstallPKey)(HSLC, const SLID *) = (void *)GetProcAddress(hslc, "SLUninstallProofOfPurchase");
+    HRESULT (WINAPI *pGetPKeyId)(HSLC, LPCWSTR, LPCWSTR, UINT, const BYTE *, SLID *) = (void *)GetProcAddress(hslc, "SLGetPKeyId");
+    HRESULT (WINAPI *pGetPKeyInfo)(HSLC, const SLID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hslc, "SLGetPKeyInformation");
+    HRESULT (WINAPI *pGetInstalledPKeys)(HSLC, const SLID *, UINT *, SLID **) = (void *)GetProcAddress(hsppc, "SLGetInstalledProductKeyIds");
+    HRESULT (WINAPI *pSetCurPKey)(HSLC, const SLID *, const SLID *) = (void *)GetProcAddress(hsppc, "SLSetCurrentProductKey");
+    HRESULT (WINAPI *pGetSkuInfo)(HSLC, const SLID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetProductSkuInformation");
+    HRESULT (WINAPI *pGetAppInfo)(HSLC, const SLID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetApplicationInformation");
+
+    HRESULT (WINAPI *pConsumeRight)(HSLC, const SLID *, const SLID *, LPCWSTR, PVOID) = (void *)GetProcAddress(hslc, "SLConsumeRight");
+    HRESULT (WINAPI *pConsumeWinRight)(DWORD) = (void *)GetProcAddress(hslc, "SLConsumeWindowsRight");
+    HRESULT (WINAPI *pGetSvcInfo)(HSLC, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hslc, "SLGetServiceInformation");
+    HRESULT (WINAPI *pLoadAppPol)(const SLID *, const SLID *, DWORD, HSLP_ *) = (void *)GetProcAddress(hsppc, "SLLoadApplicationPolicies");
+    HRESULT (WINAPI *pGetAppPol)(HSLP_, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetApplicationPolicy");
+    HRESULT (WINAPI *pUnloadAppPol)(HSLP_, DWORD) = (void *)GetProcAddress(hsppc, "SLUnloadApplicationPolicies");
+    HRESULT (WINAPI *pPersistRTS)(HSLC, const SLID *, const SLID *, BYTE *, DWORD) = (void *)GetProcAddress(hsppc, "SLPersistRTSPayloadOverride");
+
+    HRESULT (WINAPI *pGenIID)(HSLC, const SLID *, LPWSTR *) = (void *)GetProcAddress(hslc, "SLGenerateOfflineInstallationId");
+    HRESULT (WINAPI *pGenIIDEx)(HSLC, const SLID *, const SL_ACTIVATION_INFO_HEADER_ *, LPWSTR *) = (void *)GetProcAddress(hsppc, "SLGenerateOfflineInstallationIdEx");
+    HRESULT (WINAPI *pDepCID)(HSLC, const SLID *, LPCWSTR, LPCWSTR) = (void *)GetProcAddress(hslc, "SLDepositOfflineConfirmationId");
+    HRESULT (WINAPI *pDepCIDEx)(HSLC, const SLID *, const SL_ACTIVATION_INFO_HEADER_ *, LPCWSTR, LPCWSTR) = (void *)GetProcAddress(hsppc, "SLDepositOfflineConfirmationIdEx");
+    HRESULT (WINAPI *pGatherMig)(BOOL, LPCWSTR, HANDLE) = (void *)GetProcAddress(hsppc, "SLGatherMigrationBlob");
+    HRESULT (WINAPI *pGatherMigEx)(DWORD, LPCWSTR, HANDLE) = (void *)GetProcAddress(hsppc, "SLGatherMigrationBlobEx");
+    HRESULT (WINAPI *pDepMig)(HANDLE) = (void *)GetProcAddress(hsppc, "SLDepositMigrationBlob");
+    HRESULT (WINAPI *pDepToken)(HSLC, UINT, const BYTE *) = (void *)GetProcAddress(hsppc, "SLDepositStoreToken");
+
+    HRESULT (WINAPI *pRegEvent)(HSLC, LPCWSTR, const SLID *, HANDLE) = (void *)GetProcAddress(hslc, "SLRegisterEvent");
+    HRESULT (WINAPI *pUnregEvent)(HSLC, LPCWSTR, const SLID *, HANDLE) = (void *)GetProcAddress(hslc, "SLUnregisterEvent");
+    HRESULT (WINAPI *pFireEvent)(HSLC, LPCWSTR, const SLID *) = (void *)GetProcAddress(hslc, "SLFireEvent");
+    HRESULT (WINAPI *pRegWinEvent)(HSLC, LPCWSTR, HANDLE) = (void *)GetProcAddress(hslc, "SLRegisterWindowsEvent");
+    HRESULT (WINAPI *pUnregWinEvent)(HSLC, LPCWSTR, HANDLE) = (void *)GetProcAddress(hslc, "SLUnregisterWindowsEvent");
+
+    HRESULT (WINAPI *pGetGenInfo)(const SLID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetGenuineInformation");
+    HRESULT (WINAPI *pSetGenInfo)(const SLID *, LPCWSTR, DWORD, UINT, const BYTE *) = (void *)GetProcAddress(hsppc, "SLSetGenuineInformation");
+    HRESULT (WINAPI *pIsGenEx)(const SLID *, const SLID *, DWORD *) = (void *)GetProcAddress(hsppc, "SLIsGenuineLocalEx");
+    HRESULT (WINAPI *pGetAuthRes)(HSLC, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetAuthenticationResult");
+    HRESULT (WINAPI *pSetAuthData)(HSLC, UINT, const BYTE *) = (void *)GetProcAddress(hsppc, "SLSetAuthenticationData");
+    HRESULT (WINAPI *pReArm)(HSLC, const SLID *, const SLID *, DWORD) = (void *)GetProcAddress(hsppc, "SLReArm");
+    HRESULT (WINAPI *pReArmWin)(void) = (void *)GetProcAddress(hslc, "SLReArmWindows");
+    HRESULT (WINAPI *pGetActLic)(HSLC, const SLID *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetActiveLicenseInfo");
+    HRESULT (WINAPI *pGetEncPID)(HSLC, const SLID *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLGetEncryptedPIDEx");
+    HRESULT (WINAPI *pRegPlugin)(HSLC, LPCWSTR, LPCWSTR, DWORD) = (void *)GetProcAddress(hsppc, "SLRegisterPlugin");
+    HRESULT (WINAPI *pUnregPlugin)(HSLC, LPCWSTR) = (void *)GetProcAddress(hsppc, "SLUnregisterPlugin");
+    HRESULT (WINAPI *pCallServer)(HSLC, DWORD, UINT, const BYTE *, UINT *, BYTE **) = (void *)GetProcAddress(hsppc, "SLCallServer");
+
+    CHECK(pSLOpen && pSLClose && pInstallLic && pUninstallLic && pGetLic && pGetLicFileId && pGetLicInfo && pGetSLIDList);
+    CHECK(pInstallPKey && pInstallPKeyEx && pUninstallPKey && pGetPKeyId && pGetPKeyInfo && pGetInstalledPKeys && pSetCurPKey);
+    CHECK(pConsumeRight && pConsumeWinRight && pGetSvcInfo && pLoadAppPol && pGetAppPol && pUnloadAppPol && pPersistRTS);
+    CHECK(pGenIID && pGenIIDEx && pDepCID && pDepCIDEx && pGatherMig && pGatherMigEx && pDepMig && pDepToken);
+    CHECK(pRegEvent && pUnregEvent && pFireEvent && pRegWinEvent && pUnregWinEvent);
+    CHECK(pGetGenInfo && pSetGenInfo && pIsGenEx && pGetAuthRes && pSetAuthData && pReArm && pReArmWin);
+    CHECK(pGetActLic && pGetEncPID && pRegPlugin && pUnregPlugin && pCallServer);
+    if (!pSLOpen || !pSLClose || !pInstallLic || !pUninstallLic || !pGetLic || !pGetLicFileId || !pGetLicInfo ||
+        !pInstallPKey || !pInstallPKeyEx || !pUninstallPKey || !pGetPKeyId || !pGetPKeyInfo || !pGetInstalledPKeys ||
+        !pSetCurPKey || !pConsumeRight || !pConsumeWinRight || !pGetSvcInfo || !pLoadAppPol || !pGetAppPol ||
+        !pUnloadAppPol || !pPersistRTS || !pGenIID || !pGenIIDEx || !pDepCID || !pDepCIDEx || !pGatherMig ||
+        !pGatherMigEx || !pDepMig || !pDepToken || !pRegEvent || !pUnregEvent || !pFireEvent || !pRegWinEvent ||
+        !pUnregWinEvent || !pGetGenInfo || !pSetGenInfo || !pIsGenEx || !pGetAuthRes || !pSetAuthData ||
+        !pReArm || !pReArmWin || !pGetActLic || !pGetEncPID || !pRegPlugin || !pUnregPlugin || !pCallServer)
+        return;
+
+    /* Verify sppc also exports shared functions */
+    CHECK(GetProcAddress(hsppc, "SLInstallLicense") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLUninstallLicense") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGetLicense") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGetLicenseFileId") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGetLicenseInformation") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLInstallProofOfPurchase") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLUninstallProofOfPurchase") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGetPKeyId") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGetPKeyInformation") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLConsumeRight") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGetServiceInformation") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLGenerateOfflineInstallationId") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLDepositOfflineConfirmationId") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLRegisterEvent") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLUnregisterEvent") != NULL);
+    CHECK(GetProcAddress(hsppc, "SLFireEvent") != NULL);
+
+    HSLC h = NULL;
+    CHECK(pSLOpen(&h) == S_OK && h != NULL);
+
+    /* 1. License install / get / file-id / info / uninstall */
+    const char lic_xml[] = "<r:license><r:title>TitaniaTestLicense</r:title></r:license>";
+    SLID lic_id = {0}, lic_id2 = {0};
+    CHECK(pGetLicFileId(h, (UINT)sizeof(lic_xml), (const BYTE *)lic_xml, &lic_id) == SL_E_LICENSE_FILE_NOT_INSTALLED_);
+    CHECK(pInstallLic(h, (UINT)sizeof(lic_xml), (const BYTE *)lic_xml, &lic_id) == S_OK);
+    CHECK(pGetLicFileId(h, (UINT)sizeof(lic_xml), (const BYTE *)lic_xml, &lic_id2) == S_OK);
+    CHECK(memcmp(&lic_id, &lic_id2, sizeof(SLID)) == 0);
+
+    UINT cb = 0;
+    BYTE *pb = NULL;
+    CHECK(pGetLic(h, &lic_id, &cb, &pb) == S_OK && cb == sizeof(lic_xml) && pb != NULL);
+    if (pb) {
+        CHECK(memcmp(pb, lic_xml, sizeof(lic_xml)) == 0);
+        CHECK(LocalFree(pb) == NULL);
+    }
+
+    DWORD dtype = 0;
+    pb = NULL; cb = 0;
+    CHECK(pGetLicInfo(h, &lic_id, L"Name", &dtype, &cb, &pb) == S_OK && dtype == SL_DATA_SZ_ && pb != NULL);
+    if (pb) CHECK(LocalFree(pb) == NULL);
+
+    pb = NULL; cb = 0;
+    CHECK(pGetLicInfo(h, &lic_id, L"Size", &dtype, &cb, &pb) == S_OK && dtype == SL_DATA_DWORD_ && cb == 4 && pb != NULL);
+    if (pb) {
+        DWORD sz = 0;
+        memcpy(&sz, pb, 4);
+        CHECK(sz == sizeof(lic_xml));
+        CHECK(LocalFree(pb) == NULL);
+    }
+    CHECK(pGetLicInfo(h, &lic_id, L"NoSuchProp", &dtype, &cb, &pb) == SL_E_VALUE_NOT_FOUND_);
+
+    SLID *lids = NULL;
+    UINT nlids = 0;
+    CHECK(pGetSLIDList(h, SL_ID_APPLICATION_, &WINDOWS_APP_ID_, SL_ID_LICENSE_FILE_, &nlids, &lids) == S_OK);
+    CHECK(nlids == 1 && lids != NULL && memcmp(lids, &lic_id, sizeof(SLID)) == 0);
+    if (lids) CHECK(LocalFree(lids) == NULL);
+
+    CHECK(pUninstallLic(h, &lic_id) == S_OK);
+    CHECK(pUninstallLic(h, &lic_id) == SL_E_LICENSE_FILE_NOT_INSTALLED_);
+    CHECK(pGetLic(h, &lic_id, &cb, &pb) == SL_E_LICENSE_FILE_NOT_INSTALLED_);
+
+    /* Invalid/bad pointers on license APIs */
+    CHECK(pInstallLic(NULL, 4, (const BYTE *)"abcd", &lic_id) == E_INVALIDARG);
+    CHECK(pInstallLic(h, 0, (const BYTE *)"abcd", &lic_id) == E_INVALIDARG);
+    CHECK(pInstallLic(h, 16, (const BYTE *)bad, &lic_id) == E_POINTER);
+    CHECK(pInstallLic(h, 4, (const BYTE *)"abcd", (SLID *)bad) == E_POINTER);
+    CHECK(pUninstallLic(h, (const SLID *)bad) == E_POINTER);
+
+    /* 2. Product Key (Proof of Purchase) install / list / get / set-current / uninstall */
+    UINT npk = 0;
+    SLID *pks = NULL;
+    CHECK(pGetInstalledPKeys(h, &WINDOWS_PRO_SKU_ID_, &npk, &pks) == S_OK && npk >= 1 && pks != NULL);
+    SLID default_pk = {0};
+    if (pks) {
+        default_pk = pks[0];
+        CHECK(LocalFree(pks) == NULL);
+    }
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetPKeyInfo(h, &default_pk, L"PartialProductKey", &dtype, &cb, &pb) == S_OK && pb != NULL);
+    if (pb) {
+        CHECK(dtype == SL_DATA_SZ_ && wcscmp((const WCHAR *)pb, L"3V66T") == 0);
+        CHECK(LocalFree(pb) == NULL);
+    }
+
+    SLID new_pk = {0}, found_pk = {0};
+    const BYTE pkey_extra[4] = { 1, 2, 3, 4 };
+    CHECK(pInstallPKey(h, L"msft:rm/algorithm/pkey/2009", L"AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+                       sizeof(pkey_extra), pkey_extra, &new_pk) == S_OK);
+    CHECK(pGetPKeyId(h, L"msft:rm/algorithm/pkey/2009", L"AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+                     sizeof(pkey_extra), pkey_extra, &found_pk) == S_OK);
+    CHECK(memcmp(&new_pk, &found_pk, sizeof(SLID)) == 0);
+    CHECK(pGetPKeyId(h, L"msft:rm/algorithm/pkey/2009", L"XXXXX-XXXXX-XXXXX-XXXXX-XXXXX",
+                     0, NULL, &found_pk) == SL_E_PKEY_NOT_INSTALLED_);
+
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetPKeyInfo(h, &new_pk, L"PartialProductKey", &dtype, &cb, &pb) == S_OK && pb != NULL);
+    if (pb) {
+        CHECK(wcscmp((const WCHAR *)pb, L"EEEEE") == 0);
+        CHECK(LocalFree(pb) == NULL);
+    }
+
+    CHECK(pSetCurPKey(h, &WINDOWS_PRO_SKU_ID_, &new_pk) == S_OK);
+    CHECK(pSetCurPKey(h, &WINDOWS_PRO_SKU_ID_, &UNKNOWN_GUID_) == SL_E_PKEY_NOT_INSTALLED_);
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetSkuInfo(h, &WINDOWS_PRO_SKU_ID_, L"PartialProductKey", &dtype, &cb, &pb) == S_OK && pb != NULL);
+    if (pb) {
+        CHECK(wcscmp((const WCHAR *)pb, L"EEEEE") == 0);
+        CHECK(LocalFree(pb) == NULL);
+    }
+
+    pb = NULL; cb = 0;
+    CHECK(pGetEncPID(h, &new_pk, &cb, &pb) == S_OK && cb == 32 && pb != NULL);
+    if (pb) CHECK(LocalFree(pb) == NULL);
+    CHECK(pGetEncPID(h, &UNKNOWN_GUID_, &cb, &pb) == SL_E_PKEY_NOT_INSTALLED_);
+
+    SLID new_pk2 = {0};
+    CHECK(pInstallPKeyEx(h, NULL, &WINDOWS_PRO_SKU_ID_,
+                         L"msft:rm/algorithm/pkey/2009", L"11111-22222-33333-44444-55555",
+                         0, NULL, &new_pk2) == E_INVALIDARG);
+    CHECK(pInstallPKeyEx(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_,
+                         L"msft:rm/algorithm/pkey/2009", L"11111-22222-33333-44444-55555",
+                         0, NULL, &new_pk2) == S_OK);
+    pks = NULL; npk = 0;
+    CHECK(pGetInstalledPKeys(h, &WINDOWS_PRO_SKU_ID_, &npk, &pks) == S_OK && npk >= 3 && pks != NULL);
+    if (pks) CHECK(LocalFree(pks) == NULL);
+
+    CHECK(pUninstallPKey(h, &new_pk) == S_OK);
+    CHECK(pUninstallPKey(h, &new_pk) == SL_E_PKEY_NOT_INSTALLED_);
+    CHECK(pUninstallPKey(h, &new_pk2) == S_OK);
+    CHECK(pSetCurPKey(h, &WINDOWS_PRO_SKU_ID_, &default_pk) == S_OK);
+
+    /* 3. Application Policies load / query / unload & RTS payload override */
+    HSLP_ hpol = NULL;
+    CHECK(pLoadAppPol(&WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, 0, &hpol) == S_OK && hpol != NULL);
+    CHECK(pLoadAppPol(&UNKNOWN_GUID_, NULL, 0, &hpol) == SL_E_VALUE_NOT_FOUND_);
+    CHECK(pLoadAppPol(NULL, NULL, 0, &hpol) == E_INVALIDARG);
+    CHECK(pLoadAppPol(&WINDOWS_APP_ID_, NULL, 0, (HSLP_ *)bad) == E_POINTER);
+
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetAppPol(hpol, L"Kernel-ProductInfo", &dtype, &cb, &pb) == S_OK && dtype == SL_DATA_DWORD_ && cb == 4 && pb != NULL);
+    if (pb) {
+        DWORD v = 0;
+        memcpy(&v, pb, 4);
+        CHECK(v == 0x30u);
+        CHECK(LocalFree(pb) == NULL);
+    }
+    CHECK(pUnloadAppPol(hpol, 0) == S_OK);
+    CHECK(pUnloadAppPol(hpol, 0) == E_INVALIDARG);
+    CHECK(pGetAppPol(hpol, L"Kernel-ProductInfo", &dtype, &cb, &pb) == E_INVALIDARG);
+
+    BYTE rts_ok[3] = { 0x0Fu, 0xAAu, 0x55u };
+    BYTE rts_bad[3] = { 0x10u, 0x00u, 0x00u };
+    CHECK(pPersistRTS(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, rts_ok, 3) == S_OK);
+    CHECK(pPersistRTS(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, rts_bad, 3) == E_INVALIDARG);
+    CHECK(pPersistRTS(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, rts_ok, 2) == E_INVALIDARG);
+    CHECK(pPersistRTS(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, (BYTE *)bad, 3) == E_POINTER);
+
+    /* 4. Event registration / firing / unregistration */
+    HANDLE hev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(hev != NULL);
+    if (hev) {
+        CHECK(pRegEvent(h, L"msft:sl/event/test-notify", &WINDOWS_APP_ID_, hev) == S_OK);
+        CHECK(WaitForSingleObject(hev, 0) == WAIT_TIMEOUT);
+        CHECK(pFireEvent(h, L"MSFT:SL/EVENT/TEST-NOTIFY", &WINDOWS_APP_ID_) == S_OK);
+        CHECK(WaitForSingleObject(hev, 0) == WAIT_OBJECT_0);
+        ResetEvent(hev);
+        CHECK(pUnregEvent(h, L"msft:sl/event/test-notify", &WINDOWS_APP_ID_, hev) == S_OK);
+        CHECK(pUnregEvent(h, L"msft:sl/event/test-notify", &WINDOWS_APP_ID_, hev) == SL_E_VALUE_NOT_FOUND_);
+        CHECK(pFireEvent(h, L"msft:sl/event/test-notify", &WINDOWS_APP_ID_) == S_OK);
+        CHECK(WaitForSingleObject(hev, 0) == WAIT_TIMEOUT);
+
+        /* Windows event shortcuts */
+        CHECK(pRegWinEvent(h, L"msft:sl/event/win-notify", hev) == S_OK);
+        CHECK(pFireEvent(h, L"msft:sl/event/win-notify", &WINDOWS_APP_ID_) == S_OK);
+        CHECK(WaitForSingleObject(hev, 0) == WAIT_OBJECT_0);
+        ResetEvent(hev);
+        CHECK(pUnregWinEvent(h, L"msft:sl/event/win-notify", hev) == S_OK);
+
+        /* Invalid handle & bad pointer checks */
+        CHECK(pRegEvent(h, L"x", &WINDOWS_APP_ID_, NULL) == E_INVALIDARG);
+        CHECK(pRegEvent(h, L"x", &WINDOWS_APP_ID_, (HANDLE)(uintptr_t)0xbad1234) == HRESULT_INVALID_HANDLE_);
+        CHECK(pRegEvent(h, (LPCWSTR)bad, &WINDOWS_APP_ID_, hev) == E_POINTER);
+        CloseHandle(hev);
+    }
+
+    /* 5. Offline installation ID, confirmation ID, migration blobs, store token */
+    LPWSTR iid = NULL;
+    CHECK(pGenIID(h, &WINDOWS_PRO_SKU_ID_, &iid) == S_OK && iid != NULL && wcslen(iid) == 63);
+    if (iid) {
+        CHECK(pDepCID(h, &WINDOWS_PRO_SKU_ID_, iid, L"123456-123456-123456-123456-123456-123456-123456-123456") == S_OK);
+        CHECK(LocalFree(iid) == NULL);
+    }
+    SL_ACTIVATION_INFO_HEADER_ aih = { sizeof(SL_ACTIVATION_INFO_HEADER_), 0 };
+    iid = NULL;
+    CHECK(pGenIIDEx(h, &WINDOWS_PRO_SKU_ID_, &aih, &iid) == S_OK && iid != NULL && wcslen(iid) == 63);
+    if (iid) {
+        CHECK(pDepCIDEx(h, &WINDOWS_PRO_SKU_ID_, &aih, iid, L"654321-654321-654321") == S_OK);
+        CHECK(LocalFree(iid) == NULL);
+    }
+    CHECK(pGenIID(h, &UNKNOWN_GUID_, &iid) == SL_E_VALUE_NOT_FOUND_);
+    CHECK(pGenIID(h, NULL, (LPWSTR *)bad) == E_POINTER);
+
+    /* Migration blob roundtrip on real temp file */
+    WCHAR tdir[MAX_PATH], tfile[MAX_PATH];
+    if (GetTempPathW(MAX_PATH, tdir) && GetTempFileNameW(tdir, L"slm", 0, tfile)) {
+        HANDLE hf = CreateFileW(tfile, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            CHECK(pGatherMig(TRUE, NULL, hf) == S_OK);
+            CHECK(SetFilePointer(hf, 0, NULL, FILE_BEGIN) == 0);
+            CHECK(pDepMig(hf) == S_OK);
+
+            CHECK(SetFilePointer(hf, 0, NULL, FILE_BEGIN) == 0);
+            CHECK(pGatherMigEx(0, L"msft:sl/encryptor", hf) == S_OK);
+            CHECK(SetFilePointer(hf, 0, NULL, FILE_BEGIN) == 0);
+            CHECK(pDepMig(hf) == S_OK);
+            CloseHandle(hf);
+        }
+    }
+    CHECK(pGatherMig(TRUE, NULL, NULL) == E_INVALIDARG);
+    CHECK(pDepMig((HANDLE)(uintptr_t)0xbad1234) == HRESULT_INVALID_HANDLE_);
+
+    const BYTE tok[8] = { 'S', 'T', 'O', 'R', 'E', 'T', 'O', 'K' };
+    CHECK(pDepToken(h, sizeof(tok), tok) == S_OK);
+    CHECK(pDepToken(h, 0, tok) == E_INVALIDARG);
+    CHECK(pDepToken(h, 8, (const BYTE *)bad) == E_POINTER);
+
+    /* 6. Genuine info, SLIsGenuineLocalEx, auth data, rights, service info, ReArm, plugins, CallServer */
+    DWORD gstate = 99;
+    CHECK(pIsGenEx(&WINDOWS_APP_ID_, NULL, &gstate) == S_OK && gstate == SL_GEN_STATE_IS_GENUINE_);
+    CHECK(pIsGenEx(&WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, &gstate) == S_OK && gstate == SL_GEN_STATE_IS_GENUINE_);
+    CHECK(pIsGenEx(&UNKNOWN_GUID_, NULL, &gstate) == SL_E_VALUE_NOT_FOUND_ && gstate == SL_GEN_STATE_INVALID_LICENSE_);
+    CHECK(pIsGenEx(NULL, NULL, &gstate) == E_INVALIDARG);
+    CHECK(pIsGenEx(&WINDOWS_APP_ID_, NULL, (DWORD *)bad) == E_POINTER);
+
+    const DWORD gval = 0xCAFEBABEu;
+    CHECK(pSetGenInfo(&WINDOWS_APP_ID_, L"Titania-Genuine-Tag", SL_DATA_DWORD_, sizeof(gval), (const BYTE *)&gval) == S_OK);
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetGenInfo(&WINDOWS_APP_ID_, L"titania-genuine-tag", &dtype, &cb, &pb) == S_OK);
+    CHECK(dtype == SL_DATA_DWORD_ && cb == 4 && pb != NULL);
+    if (pb) {
+        DWORD got = 0;
+        memcpy(&got, pb, 4);
+        CHECK(got == gval);
+        CHECK(LocalFree(pb) == NULL);
+    }
+
+    const BYTE auth_in[6] = { 10, 20, 30, 40, 50, 60 };
+    CHECK(pSetAuthData(NULL, sizeof(auth_in), auth_in) == E_INVALIDARG);
+    CHECK(pSetAuthData(h, sizeof(auth_in), auth_in) == S_OK);
+    pb = NULL; cb = 0;
+    CHECK(pGetAuthRes(h, &cb, &pb) == S_OK && cb == sizeof(auth_in) && pb != NULL);
+    if (pb) {
+        CHECK(memcmp(pb, auth_in, sizeof(auth_in)) == 0);
+        CHECK(LocalFree(pb) == NULL);
+    }
+
+    CHECK(pConsumeRight(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, L"msft:sl/right/run", NULL) == S_OK);
+    CHECK(pConsumeRight(h, &WINDOWS_APP_ID_, NULL, NULL, (PVOID)1) == E_INVALIDARG);
+    CHECK(pConsumeRight(h, &UNKNOWN_GUID_, NULL, NULL, NULL) == SL_E_VALUE_NOT_FOUND_);
+    CHECK(pConsumeWinRight(0) == S_OK);
+    CHECK(pConsumeWinRight(1) == E_INVALIDARG);
+
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetSvcInfo(h, L"ServiceVersion", &dtype, &cb, &pb) == S_OK && dtype == SL_DATA_SZ_ && pb != NULL);
+    if (pb) CHECK(LocalFree(pb) == NULL);
+    pb = NULL; cb = 0; dtype = 0;
+    CHECK(pGetSvcInfo(h, L"VLActivationInterval", &dtype, &cb, &pb) == S_OK && dtype == SL_DATA_DWORD_ && cb == 4 && pb != NULL);
+    if (pb) CHECK(LocalFree(pb) == NULL);
+    CHECK(pGetSvcInfo(h, L"NoSuchServiceProp", &dtype, &cb, &pb) == SL_E_VALUE_NOT_FOUND_);
+
+    /* ReArm decrements RemainingRearmCount */
+    DWORD rearm_before = 0, rearm_after = 0;
+    pb = NULL; cb = 0;
+    CHECK(pGetAppInfo(h, &WINDOWS_APP_ID_, L"RemainingRearmCount", &dtype, &cb, &pb) == S_OK && cb == 4 && pb != NULL);
+    if (pb) { memcpy(&rearm_before, pb, 4); CHECK(LocalFree(pb) == NULL); }
+    CHECK(pReArm(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, 0) == S_OK);
+    CHECK(pReArmWin() == S_OK);
+    pb = NULL; cb = 0;
+    CHECK(pGetAppInfo(h, &WINDOWS_APP_ID_, L"RemainingRearmCount", &dtype, &cb, &pb) == S_OK && cb == 4 && pb != NULL);
+    if (pb) { memcpy(&rearm_after, pb, 4); CHECK(LocalFree(pb) == NULL); }
+    CHECK(rearm_before >= 2 && rearm_after == rearm_before - 2);
+    CHECK(pReArm(h, &WINDOWS_APP_ID_, NULL, 99) == E_INVALIDARG);
+
+    pb = NULL; cb = 0;
+    CHECK(pGetActLic(h, &WINDOWS_APP_ID_, &cb, &pb) == S_OK && cb > 4 && pb != NULL);
+    if (pb) CHECK(LocalFree(pb) == NULL);
+    CHECK(pGetActLic(h, &UNKNOWN_GUID_, &cb, &pb) == SL_E_VALUE_NOT_FOUND_);
+
+    CHECK(pRegPlugin(h, L"TitaniaPlugin", L"C:\\Windows\\System32\\sppc.dll", 0) == S_OK);
+    CHECK(pUnregPlugin(h, L"titaniaplugin") == S_OK);
+    CHECK(pUnregPlugin(h, L"TitaniaPlugin") == SL_E_VALUE_NOT_FOUND_);
+
+    UINT rcb = 99;
+    BYTE *rpb = (BYTE *)(uintptr_t)0x1234;
+    CHECK(pCallServer(h, 0, 0, NULL, &rcb, &rpb) == E_NOTIMPL && rcb == 0 && rpb == NULL);
+    CHECK(pCallServer(h, 0, 8, (const BYTE *)bad, &rcb, &rpb) == E_POINTER);
+
+    CHECK(pSLClose(h) == S_OK);
+    FreeLibrary(hsppc);
+    FreeLibrary(hslc);
+}
+
+/* ==================================================================
+ *  opencl.dll tests (Topic 425)
+ * ================================================================== */
+typedef int32_t  cl_int_;
+typedef uint32_t cl_uint_;
+typedef uint64_t cl_ulong_;
+typedef cl_ulong_ cl_bitfield_;
+typedef intptr_t cl_context_properties_;
+typedef void *cl_platform_id_;
+typedef void *cl_device_id_;
+typedef void *cl_context_;
+typedef void *cl_command_queue_;
+typedef void *cl_mem_;
+typedef void *cl_program_;
+typedef void *cl_kernel_;
+typedef void *cl_event_;
+typedef void *cl_sampler_;
+
+#define CL_SUCCESS_                  0
+#define CL_DEVICE_NOT_FOUND_         (-1)
+#define CL_INVALID_VALUE_            (-30)
+#define CL_INVALID_PLATFORM_         (-32)
+#define CL_INVALID_DEVICE_           (-33)
+#define CL_INVALID_CONTEXT_          (-34)
+#define CL_INVALID_COMMAND_QUEUE_    (-36)
+#define CL_INVALID_MEM_OBJECT_       (-38)
+#define CL_INVALID_SAMPLER_          (-41)
+#define CL_INVALID_PROGRAM_          (-44)
+#define CL_INVALID_KERNEL_           (-48)
+#define CL_INVALID_EVENT_            (-58)
+#define CL_INVALID_PROPERTY_         (-64)
+#define CL_PLATFORM_NOT_FOUND_KHR_   (-1001)
+#define CL_PLATFORM_NAME_            0x0902u
+#define CL_PLATFORM_VENDOR_          0x0903u
+#define CL_PLATFORM_VERSION_         0x0901u
+#define CL_DEVICE_TYPE_ALL_          0xFFFFFFFFULL
+
+static volatile int cl_ctx_cb_calls;
+static void WINAPI test_cl_ctx_notify(const char *errinfo, const void *priv, size_t cb, void *user_data)
+{
+    (void)errinfo; (void)priv; (void)cb; (void)user_data;
+    cl_ctx_cb_calls++;
+}
+
+static void test_opencl(void *bad)
+{
+    HMODULE hcl = LoadLibraryA("opencl.dll");
+    CHECK(hcl != NULL);
+    if (!hcl) return;
+
+    /* Verify all 98 Wine OpenCL 1.2 + key OpenCL 2.0-3.0 exports are present */
+    static const char *const required_exports[] = {
+        "clBuildProgram", "clCompileProgram", "clCreateBuffer", "clCreateCommandQueue",
+        "clCreateContext", "clCreateContextFromType", "clCreateFromGLBuffer",
+        "clCreateFromGLRenderbuffer", "clCreateFromGLTexture", "clCreateFromGLTexture2D",
+        "clCreateFromGLTexture3D", "clCreateImage", "clCreateImage2D", "clCreateImage3D",
+        "clCreateKernel", "clCreateKernelsInProgram", "clCreateProgramWithBinary",
+        "clCreateProgramWithBuiltInKernels", "clCreateProgramWithSource", "clCreateSampler",
+        "clCreateSubBuffer", "clCreateSubDevices", "clCreateUserEvent",
+        "clEnqueueAcquireGLObjects", "clEnqueueBarrier", "clEnqueueBarrierWithWaitList",
+        "clEnqueueCopyBuffer", "clEnqueueCopyBufferRect", "clEnqueueCopyBufferToImage",
+        "clEnqueueCopyImage", "clEnqueueCopyImageToBuffer", "clEnqueueFillBuffer",
+        "clEnqueueFillImage", "clEnqueueMapBuffer", "clEnqueueMapImage", "clEnqueueMarker",
+        "clEnqueueMarkerWithWaitList", "clEnqueueMigrateMemObjects", "clEnqueueNDRangeKernel",
+        "clEnqueueNativeKernel", "clEnqueueReadBuffer", "clEnqueueReadBufferRect",
+        "clEnqueueReadImage", "clEnqueueReleaseGLObjects", "clEnqueueTask",
+        "clEnqueueUnmapMemObject", "clEnqueueWaitForEvents", "clEnqueueWriteBuffer",
+        "clEnqueueWriteBufferRect", "clEnqueueWriteImage", "clFinish", "clFlush",
+        "clGetCommandQueueInfo", "clGetContextInfo", "clGetDeviceIDs", "clGetDeviceInfo",
+        "clGetEventInfo", "clGetEventProfilingInfo", "clGetExtensionFunctionAddress",
+        "clGetExtensionFunctionAddressForPlatform", "clGetGLObjectInfo", "clGetGLTextureInfo",
+        "clGetImageInfo", "clGetKernelArgInfo", "clGetKernelInfo", "clGetKernelWorkGroupInfo",
+        "clGetMemObjectInfo", "clGetPlatformIDs", "clGetPlatformInfo", "clGetProgramBuildInfo",
+        "clGetProgramInfo", "clGetSamplerInfo", "clGetSupportedImageFormats", "clLinkProgram",
+        "clReleaseCommandQueue", "clReleaseContext", "clReleaseDevice", "clReleaseEvent",
+        "clReleaseKernel", "clReleaseMemObject", "clReleaseProgram", "clReleaseSampler",
+        "clRetainCommandQueue", "clRetainContext", "clRetainDevice", "clRetainEvent",
+        "clRetainKernel", "clRetainMemObject", "clRetainProgram", "clRetainSampler",
+        "clSetCommandQueueProperty", "clSetEventCallback", "clSetKernelArg",
+        "clSetMemObjectDestructorCallback", "clSetUserEventStatus", "clUnloadCompiler",
+        "clUnloadPlatformCompiler", "clWaitForEvents",
+        /* OpenCL 2.0-3.0 */
+        "clCreateCommandQueueWithProperties", "clCreateBufferWithProperties",
+        "clCreateImageWithProperties", "clSetContextDestructorCallback",
+        "clSVMAlloc", "clSVMFree", "clEnqueueSVMFree", "clCreateProgramWithIL",
+    };
+    for (size_t i = 0; i < sizeof(required_exports) / sizeof(required_exports[0]); i++) {
+        void *p = (void *)GetProcAddress(hcl, required_exports[i]);
+        CHECK(p != NULL);
+    }
+
+    cl_int_ (WINAPI *pGetPlatformIDs)(cl_uint_, cl_platform_id_ *, cl_uint_ *) = (void *)GetProcAddress(hcl, "clGetPlatformIDs");
+    cl_int_ (WINAPI *pGetPlatformInfo)(cl_platform_id_, cl_uint_, size_t, void *, size_t *) = (void *)GetProcAddress(hcl, "clGetPlatformInfo");
+    cl_int_ (WINAPI *pGetDeviceIDs)(cl_platform_id_, cl_bitfield_, cl_uint_, cl_device_id_ *, cl_uint_ *) = (void *)GetProcAddress(hcl, "clGetDeviceIDs");
+    cl_int_ (WINAPI *pGetDeviceInfo)(cl_device_id_, cl_uint_, size_t, void *, size_t *) = (void *)GetProcAddress(hcl, "clGetDeviceInfo");
+    cl_context_ (WINAPI *pCreateContext)(const cl_context_properties_ *, cl_uint_, const cl_device_id_ *,
+                                         void (WINAPI *)(const char *, const void *, size_t, void *), void *, cl_int_ *) = (void *)GetProcAddress(hcl, "clCreateContext");
+    cl_context_ (WINAPI *pCreateContextFromType)(const cl_context_properties_ *, cl_bitfield_,
+                                                 void (WINAPI *)(const char *, const void *, size_t, void *), void *, cl_int_ *) = (void *)GetProcAddress(hcl, "clCreateContextFromType");
+    cl_int_ (WINAPI *pReleaseContext)(cl_context_) = (void *)GetProcAddress(hcl, "clReleaseContext");
+    cl_int_ (WINAPI *pReleaseQueue)(cl_command_queue_) = (void *)GetProcAddress(hcl, "clReleaseCommandQueue");
+    cl_int_ (WINAPI *pReleaseMem)(cl_mem_) = (void *)GetProcAddress(hcl, "clReleaseMemObject");
+    cl_int_ (WINAPI *pReleaseProgram)(cl_program_) = (void *)GetProcAddress(hcl, "clReleaseProgram");
+    cl_int_ (WINAPI *pReleaseKernel)(cl_kernel_) = (void *)GetProcAddress(hcl, "clReleaseKernel");
+    cl_int_ (WINAPI *pReleaseEvent)(cl_event_) = (void *)GetProcAddress(hcl, "clReleaseEvent");
+    cl_int_ (WINAPI *pReleaseSampler)(cl_sampler_) = (void *)GetProcAddress(hcl, "clReleaseSampler");
+    cl_mem_ (WINAPI *pCreateBuffer)(cl_context_, cl_bitfield_, size_t, void *, cl_int_ *) = (void *)GetProcAddress(hcl, "clCreateBuffer");
+    cl_int_ (WINAPI *pSetEventCb)(cl_event_, cl_int_, void *, void *) = (void *)GetProcAddress(hcl, "clSetEventCallback");
+    cl_int_ (WINAPI *pSetMemDtor)(cl_mem_, void *, void *) = (void *)GetProcAddress(hcl, "clSetMemObjectDestructorCallback");
+    cl_int_ (WINAPI *pSetCtxDtor)(cl_context_, void *, void *) = (void *)GetProcAddress(hcl, "clSetContextDestructorCallback");
+    cl_int_ (WINAPI *pWaitEvents)(cl_uint_, const cl_event_ *) = (void *)GetProcAddress(hcl, "clWaitForEvents");
+    cl_int_ (WINAPI *pUnloadCompiler)(void) = (void *)GetProcAddress(hcl, "clUnloadCompiler");
+    cl_int_ (WINAPI *pUnloadPlatCompiler)(cl_platform_id_) = (void *)GetProcAddress(hcl, "clUnloadPlatformCompiler");
+    void *(WINAPI *pGetExtFn)(const char *) = (void *)GetProcAddress(hcl, "clGetExtensionFunctionAddress");
+    void *(WINAPI *pGetExtFnPlat)(cl_platform_id_, const char *) = (void *)GetProcAddress(hcl, "clGetExtensionFunctionAddressForPlatform");
+
+    if (!pGetPlatformIDs || !pGetPlatformInfo || !pGetDeviceIDs || !pGetDeviceInfo || !pCreateContext ||
+        !pCreateContextFromType || !pReleaseContext || !pReleaseQueue || !pReleaseMem || !pReleaseProgram ||
+        !pReleaseKernel || !pReleaseEvent || !pReleaseSampler || !pCreateBuffer || !pSetEventCb ||
+        !pSetMemDtor || !pSetCtxDtor || !pWaitEvents || !pUnloadCompiler || !pUnloadPlatCompiler ||
+        !pGetExtFn || !pGetExtFnPlat) {
+        FreeLibrary(hcl);
+        return;
+    }
+
+    /* clGetPlatformIDs invalid/bad argument validation */
+    cl_uint_ nplat = 0xdeadbeef;
+    cl_platform_id_ dummy_plat = NULL;
+    CHECK(pGetPlatformIDs(0, &dummy_plat, &nplat) == CL_INVALID_VALUE_);
+    CHECK(pGetPlatformIDs(0, NULL, NULL) == CL_INVALID_VALUE_);
+    CHECK(pGetPlatformIDs(1, (cl_platform_id_ *)bad, &nplat) == CL_INVALID_VALUE_);
+    CHECK(pGetPlatformIDs(0, NULL, (cl_uint_ *)bad) == CL_INVALID_VALUE_);
+
+    /* Valid platform enumeration (works cleanly both with 0 ICDs / missing libOpenCL.so.1 and with real ICDs) */
+    nplat = 0xdeadbeef;
+    cl_int_ r = pGetPlatformIDs(0, NULL, &nplat);
+    CHECK(r == CL_SUCCESS_ || r == CL_PLATFORM_NOT_FOUND_KHR_);
+    if (r == CL_PLATFORM_NOT_FOUND_KHR_) {
+        CHECK(nplat == 0);
+    } else if (r == CL_SUCCESS_ && nplat > 0) {
+        cl_platform_id_ plats[8] = {0};
+        cl_uint_ got = 0;
+        cl_uint_ req = nplat > 8 ? 8 : nplat;
+        CHECK(pGetPlatformIDs(req, plats, &got) == CL_SUCCESS_ && got == nplat && plats[0] != NULL);
+
+        char name[256] = {0};
+        size_t sz = 0;
+        CHECK(pGetPlatformInfo(plats[0], CL_PLATFORM_NAME_, sizeof(name), name, &sz) == CL_SUCCESS_ && sz > 1);
+        CHECK(pGetPlatformInfo(plats[0], CL_PLATFORM_VENDOR_, 0, NULL, &sz) == CL_SUCCESS_ && sz > 1);
+        CHECK(pGetPlatformInfo(plats[0], CL_PLATFORM_VERSION_, 0, NULL, &sz) == CL_SUCCESS_ && sz > 1);
+
+        cl_uint_ ndev = 0;
+        cl_int_ dr = pGetDeviceIDs(plats[0], CL_DEVICE_TYPE_ALL_, 0, NULL, &ndev);
+        CHECK(dr == CL_SUCCESS_ || dr == CL_DEVICE_NOT_FOUND_);
+        if (dr == CL_SUCCESS_ && ndev > 0) {
+            cl_device_id_ dev = NULL;
+            CHECK(pGetDeviceIDs(plats[0], CL_DEVICE_TYPE_ALL_, 1, &dev, NULL) == CL_SUCCESS_ && dev != NULL);
+            cl_int_ cerr = -999;
+            int user_cookie = 42;
+            cl_context_ ctx = pCreateContext(NULL, 1, &dev, test_cl_ctx_notify, &user_cookie, &cerr);
+            if (ctx) {
+                CHECK(cerr == CL_SUCCESS_);
+                CHECK(pReleaseContext(ctx) == CL_SUCCESS_);
+            }
+        }
+    }
+
+    /* Invalid/NULL/bogus handle & bad pointer safety */
+    size_t sz_ret = 0;
+    CHECK(pGetPlatformInfo(NULL, CL_PLATFORM_NAME_, 0, NULL, &sz_ret) == CL_INVALID_PLATFORM_);
+    CHECK(pGetPlatformInfo((cl_platform_id_)bad, CL_PLATFORM_NAME_, 0, NULL, &sz_ret) == CL_INVALID_PLATFORM_);
+    CHECK(pGetPlatformInfo((cl_platform_id_)(uintptr_t)0xdeadbeef, CL_PLATFORM_NAME_, 0, NULL, &sz_ret) == CL_INVALID_PLATFORM_);
+    CHECK(pGetPlatformInfo(NULL, CL_PLATFORM_NAME_, 0, NULL, (size_t *)bad) == CL_INVALID_VALUE_);
+
+    cl_uint_ ndev = 0;
+    CHECK(pGetDeviceIDs((cl_platform_id_)bad, CL_DEVICE_TYPE_ALL_, 0, NULL, &ndev) == CL_INVALID_PLATFORM_);
+    CHECK(pGetDeviceIDs(NULL, CL_DEVICE_TYPE_ALL_, 0, NULL, NULL) == CL_INVALID_VALUE_);
+    CHECK(pGetDeviceInfo(NULL, 0x1000u, 0, NULL, &sz_ret) == CL_INVALID_DEVICE_);
+    CHECK(pGetDeviceInfo((cl_device_id_)bad, 0x1000u, 0, NULL, &sz_ret) == CL_INVALID_DEVICE_);
+
+    cl_int_ err = 0;
+    cl_device_id_ null_dev = NULL;
+    int cookie = 7;
+    CHECK(pCreateContext(NULL, 0, NULL, NULL, NULL, &err) == NULL && err == CL_INVALID_VALUE_);
+    CHECK(pCreateContext(NULL, 1, &null_dev, NULL, &cookie, &err) == NULL && err == CL_INVALID_VALUE_);
+    CHECK(pCreateContext(NULL, 1, &null_dev, NULL, NULL, &err) == NULL && err == CL_INVALID_DEVICE_);
+    CHECK(pCreateContext((const cl_context_properties_ *)bad, 1, &null_dev, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+    CHECK(pCreateContextFromType(NULL, CL_DEVICE_TYPE_ALL_, NULL, &cookie, &err) == NULL && err == CL_INVALID_VALUE_);
+    CHECK(pCreateContextFromType((const cl_context_properties_ *)bad, CL_DEVICE_TYPE_ALL_, NULL, NULL, &err) == NULL && err == CL_INVALID_PROPERTY_);
+
+    CHECK(pCreateBuffer(NULL, 1ULL, 64, NULL, &err) == NULL && err == CL_INVALID_CONTEXT_);
+    CHECK(pReleaseContext(NULL) == CL_INVALID_CONTEXT_);
+    CHECK(pReleaseQueue(NULL) == CL_INVALID_COMMAND_QUEUE_);
+    CHECK(pReleaseMem(NULL) == CL_INVALID_MEM_OBJECT_);
+    CHECK(pReleaseProgram(NULL) == CL_INVALID_PROGRAM_);
+    CHECK(pReleaseKernel(NULL) == CL_INVALID_KERNEL_);
+    CHECK(pReleaseEvent(NULL) == CL_INVALID_EVENT_);
+    CHECK(pReleaseSampler(NULL) == CL_INVALID_SAMPLER_);
+    CHECK(pSetEventCb(NULL, 0, NULL, NULL) == CL_INVALID_VALUE_);
+    CHECK(pSetMemDtor(NULL, NULL, NULL) == CL_INVALID_VALUE_);
+    CHECK(pSetCtxDtor(NULL, NULL, NULL) == CL_INVALID_VALUE_);
+    CHECK(pWaitEvents(0, NULL) == CL_INVALID_VALUE_);
+    CHECK(pUnloadCompiler() == CL_SUCCESS_);
+    CHECK(pUnloadPlatCompiler(NULL) == CL_INVALID_PLATFORM_);
+
+    /* clGetExtensionFunctionAddress safety: never returns raw SysV host pointers; known thunk uses WINAPI */
+    CHECK(pGetExtFn(NULL) == NULL);
+    CHECK(pGetExtFn((const char *)bad) == NULL);
+    CHECK(pGetExtFn("") == NULL);
+    CHECK(pGetExtFn("clNoSuchOpenCLExtensionXYZ") == NULL);
+    CHECK(pGetExtFnPlat(NULL, "clIcdGetPlatformIDsKHR") == NULL);
+    CHECK(pGetExtFnPlat((cl_platform_id_)bad, "clIcdGetPlatformIDsKHR") == NULL);
+    CHECK(pGetExtFnPlat(NULL, (const char *)bad) == NULL);
+
+    cl_int_ (WINAPI *pIcdGetPlats)(cl_uint_, cl_platform_id_ *, cl_uint_ *) = (void *)pGetExtFn("clIcdGetPlatformIDsKHR");
+    CHECK(pIcdGetPlats != NULL);
+    if (pIcdGetPlats) {
+        cl_uint_ n2 = 0xdeadbeef;
+        cl_int_ r2 = pIcdGetPlats(0, NULL, &n2);
+        CHECK(r2 == CL_SUCCESS_ || r2 == CL_PLATFORM_NOT_FOUND_KHR_);
+    }
+
+    FreeLibrary(hcl);
+}
+
 int main(void)
 {
     void *bad = bad_ptr_alloc();
@@ -1306,6 +1933,8 @@ int main(void)
     if (!bad) return 1;
 
     test_slc_sppc(bad);
+    test_slc_sppc_extended(bad);
+    test_opencl(bad);
     test_amsi(bad);
     test_wldp(bad);
     test_apphelp(bad);
