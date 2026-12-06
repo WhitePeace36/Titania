@@ -1521,6 +1521,231 @@ NTSTATUS_ sf_des2_key32(const BYTE *in, const BYTE *key4, BYTE *out, bool enc)
 }
 } // namespace
 
+/* ---- cryptbase.dll: SystemFunction001-005 (DES-ECB single-block and length-prefixed ustring helpers)
+ * and SystemFunction040/041 (RtlEncryptMemory/RtlDecryptMemory: real AES-256-CFB in-place memory encryption
+ * keyed per scope — random per-process key for SAME_PROCESS, deterministic session/uid-scoped keys for
+ * CROSS_PROCESS / SAME_LOGON / FOR_SYSTEM). */
+static WINAPI NTSTATUS_ tt_SystemFunction001(const BYTE *data, const BYTE *key, BYTE *output)
+{
+    if (!sf_rd(data, 8) || !sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
+    BYTE k[7], in[8], out[8];
+    memcpy(k, key, sizeof k);
+    memcpy(in, data, sizeof in);
+    bool ok = sf_des_block(k, in, out, true);
+    if (ok) memcpy(output, out, sizeof out);
+    explicit_bzero(k, sizeof k);
+    explicit_bzero(in, sizeof in);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+static WINAPI NTSTATUS_ tt_SystemFunction002(const BYTE *data, const BYTE *key, BYTE *output)
+{
+    if (!sf_rd(data, 8) || !sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
+    BYTE k[7], in[8], out[8];
+    memcpy(k, key, sizeof k);
+    memcpy(in, data, sizeof in);
+    bool ok = sf_des_block(k, in, out, false);
+    if (ok) memcpy(output, out, sizeof out);
+    explicit_bzero(k, sizeof k);
+    explicit_bzero(in, sizeof in);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+static WINAPI NTSTATUS_ tt_SystemFunction003(const BYTE *key, BYTE *output)
+{
+    if (!sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
+    static const BYTE magic[8] = { 'K', 'G', 'S', '!', '@', '#', '$', '%' };
+    BYTE k[7], out[8];
+    memcpy(k, key, sizeof k);
+    bool ok = sf_des_block(k, magic, out, true);
+    if (ok) memcpy(output, out, sizeof out);
+    explicit_bzero(k, sizeof k);
+    explicit_bzero(out, sizeof out);
+    return ok ? ST_OK : ST_UNSUCCESSFUL;
+}
+
+static WINAPI NTSTATUS_ tt_SystemFunction004(const sf_ustring *in, const sf_ustring *key, sf_ustring *out)
+{
+    constexpr NTSTATUS_ ST_INVALID_PARAM_2 = (NTSTATUS_)0xC00000F0;
+    if (!sf_rd(in, sizeof *in) || !sf_rd(key, sizeof *key) || !sf_wr(out, sizeof *out))
+        return ST_UNSUCCESSFUL;
+    DWORD kn = key->Length;
+    if (!kn) return ST_INVALID_PARAM_2;
+    DWORD kl = kn < 7 ? kn : 7;
+    if (!sf_rd(key->Buffer, kl)) return ST_UNSUCCESSFUL;
+    DWORD in_len = in->Length;
+    if (in_len && !sf_rd(in->Buffer, in_len)) return ST_UNSUCCESSFUL;
+    DWORD crypt_len = 0, total = 0;
+    if (in_len > 0xFFFFFFF0u) return ST_BUFFER_TOO_SMALL;
+    crypt_len = (in_len + 7u) & ~7u;
+    if (!tt::checked_add(crypt_len, 8u, &total)) return ST_BUFFER_TOO_SMALL;
+    if (out->MaximumLength < total) return ST_BUFFER_TOO_SMALL;
+    if (!sf_wr(out->Buffer, total)) return ST_UNSUCCESSFUL;
+
+    BYTE k[7] = {}, blk[8] = {}, enc[8] = {};
+    memcpy(k, key->Buffer, kl);
+    /* Header block: little-endian { in_len, version=1 } */
+    memcpy(blk, &in_len, 4);
+    DWORD ver = 1;
+    memcpy(blk + 4, &ver, 4);
+    bool ok = sf_des_block(k, blk, enc, true);
+    if (ok) memcpy(out->Buffer, enc, 8);
+    for (DWORD ofs = 0; ok && ofs < crypt_len; ofs += 8) {
+        memset(blk, 0, sizeof blk);
+        DWORD rem = in_len > ofs ? in_len - ofs : 0;
+        if (rem > 8) rem = 8;
+        if (rem) memcpy(blk, in->Buffer + ofs, rem);
+        ok = sf_des_block(k, blk, enc, true);
+        if (ok) memcpy(out->Buffer + 8 + ofs, enc, 8);
+    }
+    explicit_bzero(k, sizeof k);
+    explicit_bzero(blk, sizeof blk);
+    explicit_bzero(enc, sizeof enc);
+    if (!ok) return ST_UNSUCCESSFUL;
+    out->Length = total;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustring *key, sf_ustring *out)
+{
+    constexpr NTSTATUS_ ST_INVALID_PARAM_2 = (NTSTATUS_)0xC00000F0;
+    constexpr NTSTATUS_ ST_UNKNOWN_REVISION = (NTSTATUS_)0xC0000058;
+    if (!sf_rd(in, sizeof *in) || !sf_rd(key, sizeof *key) || !sf_wr(out, sizeof *out))
+        return ST_UNSUCCESSFUL;
+    DWORD kn = key->Length;
+    if (!kn) return ST_INVALID_PARAM_2;
+    DWORD kl = kn < 7 ? kn : 7;
+    if (!sf_rd(key->Buffer, kl)) return ST_UNSUCCESSFUL;
+    if (in->Length < 8 || !sf_rd(in->Buffer, 8)) return ST_UNSUCCESSFUL;
+
+    BYTE k[7] = {}, hdr[8] = {}, dec[8] = {};
+    memcpy(k, key->Buffer, kl);
+    if (!sf_des_block(k, in->Buffer, hdr, false)) {
+        explicit_bzero(k, sizeof k);
+        explicit_bzero(hdr, sizeof hdr);
+        return ST_UNSUCCESSFUL;
+    }
+    DWORD orig_len = 0, ver = 0;
+    memcpy(&orig_len, hdr, 4);
+    memcpy(&ver, hdr + 4, 4);
+    explicit_bzero(hdr, sizeof hdr);
+    if (ver != 1) {
+        explicit_bzero(k, sizeof k);
+        return ST_UNKNOWN_REVISION;
+    }
+    if (orig_len > out->MaximumLength) {
+        explicit_bzero(k, sizeof k);
+        return ST_BUFFER_TOO_SMALL;
+    }
+    if (orig_len > 0xFFFFFFF0u) {
+        explicit_bzero(k, sizeof k);
+        return ST_UNSUCCESSFUL;
+    }
+    DWORD crypt_len = (orig_len + 7u) & ~7u;
+    DWORD need_in = 0;
+    if (!tt::checked_add(crypt_len, 8u, &need_in) || in->Length < need_in ||
+        !sf_rd(in->Buffer, need_in) || (orig_len && !sf_wr(out->Buffer, orig_len))) {
+        explicit_bzero(k, sizeof k);
+        return ST_UNSUCCESSFUL;
+    }
+    bool ok = true;
+    for (DWORD ofs = 0; ok && ofs < orig_len; ofs += 8) {
+        ok = sf_des_block(k, in->Buffer + 8 + ofs, dec, false);
+        if (ok) {
+            DWORD take = orig_len - ofs;
+            if (take > 8) take = 8;
+            memcpy(out->Buffer + ofs, dec, take);
+        }
+    }
+    explicit_bzero(k, sizeof k);
+    explicit_bzero(dec, sizeof dec);
+    if (!ok) return ST_UNSUCCESSFUL;
+    out->Length = orig_len;
+    return ST_OK;
+}
+
+bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
+
+namespace {
+struct mem_crypt_key {
+    BYTE key[32];
+    BYTE iv[16];
+};
+
+const mem_crypt_key &mem_crypt_scope_key(ULONG flags)
+{
+    static const mem_crypt_key same_proc = [] {
+        mem_crypt_key k{};
+        if (getrandom(k.key, sizeof k.key, 0) != (ssize_t)sizeof k.key)
+            RAND_bytes(k.key, (int)sizeof k.key);
+        if (getrandom(k.iv, sizeof k.iv, 0) != (ssize_t)sizeof k.iv)
+            RAND_bytes(k.iv, (int)sizeof k.iv);
+        return k;
+    }();
+    auto derive = [](const char *tag) -> mem_crypt_key {
+        mem_crypt_key k{};
+        uid_t uid = getuid();
+        const char *pfx = tt_prefix;
+        std::string seed = std::string("titania-memcrypt-v1:") + tag + ":" + std::to_string(uid) + ":" + (pfx ? pfx : "");
+        tt_sha256(seed.data(), seed.size(), k.key);
+        std::string ivseed = seed + ":iv";
+        BYTE h[32];
+        tt_sha256(ivseed.data(), ivseed.size(), h);
+        memcpy(k.iv, h, sizeof k.iv);
+        explicit_bzero(h, sizeof h);
+        return k;
+    };
+    if (flags == 0) return same_proc;
+    static const mem_crypt_key cross_proc = derive("cross-process");
+    static const mem_crypt_key same_logon = derive("same-logon");
+    static const mem_crypt_key for_system = derive("for-system");
+    if (flags == 1) return cross_proc;
+    if (flags == 2) return same_logon;
+    return for_system;
+}
+
+NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
+{
+    constexpr NTSTATUS_ ST_ACCESS_VIOLATION_ = (NTSTATUS_)0xC0000005;
+    if (flags != 0 && flags != 1 && flags != 2 && flags != 4) return ST_INVALID_PARAMETER;
+    if ((length & 7u) != 0) return ST_INVALID_PARAMETER;
+    if (!length) return ST_OK;
+    if (!memory || !tt_mem_writable(memory, length)) return ST_ACCESS_VIOLATION_;
+
+    const mem_crypt_key &k = mem_crypt_scope_key(flags);
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return ST_NO_MEMORY;
+    bool ok = EVP_CipherInit_ex2(ctx, EVP_aes_256_cfb128(), k.key, k.iv, enc ? 1 : 0, nullptr) == 1;
+    BYTE *p = (BYTE *)memory;
+    BYTE buf[4096];
+    ULONG off = 0;
+    while (ok && off < length) {
+        ULONG chunk = length - off;
+        if (chunk > sizeof buf) chunk = (ULONG)sizeof buf;
+        int outl = 0;
+        ok = EVP_CipherUpdate(ctx, buf, &outl, p + off, (int)chunk) == 1 && (ULONG)outl == chunk;
+        if (ok) memcpy(p + off, buf, chunk);
+        off += chunk;
+    }
+    explicit_bzero(buf, sizeof buf);
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) { ERR_clear_error(); return ST_UNSUCCESSFUL; }
+    return ST_OK;
+}
+} // namespace
+
+static WINAPI NTSTATUS_ tt_SystemFunction040(void *memory, ULONG length, ULONG flags)
+{
+    return mem_crypt_run(memory, length, flags, true);
+}
+
+static WINAPI NTSTATUS_ tt_SystemFunction041(void *memory, ULONG length, ULONG flags)
+{
+    return mem_crypt_run(memory, length, flags, false);
+}
+
 /* LM one-way function: the (already upper-cased OEM) password, at most 14 characters, NUL-padded, split into
  * two DES keys that each encrypt "KGS!@#$%" */
 static WINAPI NTSTATUS_ tt_SystemFunction006(const char *password, BYTE *hash)
@@ -1671,6 +1896,10 @@ TT_EXPORTS("advapi32", capi_sysfn,
     TT_X(SystemFunction030), { "SystemFunction031", (void *)tt_SystemFunction030 },
     TT_X(SystemFunction032), { "SystemFunction033", (void *)tt_SystemFunction032 },
     { "SystemFunction035", (void *)tt_CheckSignatureInFile })
+TT_EXPORTS("cryptbase", cryptbase_fns,
+    TT_X(SystemFunction001), TT_X(SystemFunction002), TT_X(SystemFunction003),
+    TT_X(SystemFunction004), TT_X(SystemFunction005),
+    TT_X(SystemFunction040), TT_X(SystemFunction041))
 TT_EXPORTS("cryptsp", cryptsp_sig, TT_X(CheckSignatureInFile))
 TT_EXPORTS("crypt32", crypt32_capi, { "CryptAcquireContextU", (void *)tt_CryptAcquireContextW })
 TT_EXPORTS("rsaenh", rsaenh_csp,

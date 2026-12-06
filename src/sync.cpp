@@ -3711,6 +3711,41 @@ static void fls_run_callbacks(void **values)
     free(fls_block_of(values));
 }
 void tt_fls_destroy(void **values) { fls_run_callbacks(values); }
+/* RtlProcessFlsData(teb_fls_data, flags): flags bit 0 = run FLS callbacks, bit 1 = free block */
+static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
+{
+    void **values = (void **)teb_fls_data;
+    if (!values) values = fls_values;
+    if (!values) return;
+    /* Verify values is a live fls_block owned by this runtime before touching it */
+    fls_block *target = fls_block_of(values);
+    bool found = false;
+    pthread_mutex_lock(&fls_list_lock);
+    for (fls_block *b = fls_blocks; b; b = b->next) {
+        if (b == target) { found = true; break; }
+    }
+    if (found && (flags & 2)) {
+        if (target->prev) target->prev->next = target->next; else fls_blocks = target->next;
+        if (target->next) target->next->prev = target->prev;
+        target->prev = target->next = NULL;
+    }
+    pthread_mutex_unlock(&fls_list_lock);
+    if (!found) return;
+    if (flags & 1) {
+        for (int i = 1; i < FLS_MAX; i++) {
+            void *v = values[i];
+            if (!v) continue;
+            values[i] = NULL;
+            fls_cb_t cb = fls_cbs[i];
+            if (cb) cb(v);
+        }
+    }
+    if (flags & 2) {
+        if (fls_values == values) fls_values = NULL;
+        free(target);
+    }
+}
+
 void tt_fls_thread_exit(tt_thread *t)
 {
     (void)t;
@@ -3861,4 +3896,5 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlInterlockedPushListSList", (void *)tt_InterlockedPushListSList }, { "RtlInterlockedPushListSListEx", (void *)tt_InterlockedPushListSListEx },
     { "RtlTryAcquireSRWLockExclusive", (void *)tt_TryAcquireSRWLockExclusive }, { "RtlTryAcquireSRWLockShared", (void *)tt_TryAcquireSRWLockShared },
     { "RtlInitializeConditionVariable", (void *)tt_InitializeConditionVariable },
-    { "RtlSetCriticalSectionSpinCount", (void *)tt_SetCriticalSectionSpinCount }, { "RtlRunOnceInitialize", (void *)tt_InitOnceInitialize })
+    { "RtlSetCriticalSectionSpinCount", (void *)tt_SetCriticalSectionSpinCount }, { "RtlRunOnceInitialize", (void *)tt_InitOnceInitialize },
+    TT_X(RtlProcessFlsData))

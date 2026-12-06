@@ -575,6 +575,23 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
     }
 }
 
+/* User-created dynamic object directories and symbolic links (NtCreateDirectoryObject, NtCreateSymbolicLinkObject) */
+struct dyn_ns_node {
+    int parent_dir;
+    std::u16string name;
+    bool is_dir;
+    int subdir_id;
+    std::u16string target;
+    bool permanent;
+};
+static pthread_mutex_t dyn_ns_lock = PTHREAD_MUTEX_INITIALIZER;
+static int dyn_next_dir_id = 100;
+static std::vector<dyn_ns_node> &dyn_ns_nodes()
+{
+    static std::vector<dyn_ns_node> v;
+    return v;
+}
+
 static std::vector<ns_entry> dir_entries(int dir)
 {
     std::vector<ns_entry> out;
@@ -662,6 +679,16 @@ static std::vector<ns_entry> dir_entries(int dir)
         break;
     }
     default: break;
+    }
+    {
+        tt::ScopedLock l(dyn_ns_lock);
+        for (const auto &n : dyn_ns_nodes()) {
+            if (n.parent_dir != dir) continue;
+            if (n.is_dir)
+                out.push_back({ n.name, u"Directory", {}, n.subdir_id });
+            else
+                out.push_back({ n.name, u"SymbolicLink", n.target, -99 });
+        }
     }
     return out;
 }
@@ -777,6 +804,193 @@ static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy
         return ST_SUCCESS;
     }
     return walk_namespace(DIR_ROOT, raw.substr(1), ci, want_symlink, out_dir, out_target, 0);
+}
+
+static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir_out, std::u16string &leaf_out, bool &named_out)
+{
+    named_out = false;
+    leaf_out.clear();
+    *parent_dir_out = DIR_ROOT;
+    if (!oa) return ST_SUCCESS;
+    std::u16string raw;
+    bool has_name = false;
+    if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
+    if (!has_name || raw.empty()) return ST_SUCCESS;
+    bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+    int start_dir = DIR_ROOT;
+    std::u16string rel;
+    if (oa_copy.RootDirectory) {
+        if (obj_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        if (raw[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+        start_dir = dir_of(r.get());
+        rel = raw;
+    } else {
+        if (raw[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+        rel = raw.substr(1);
+    }
+    if (rel.empty()) return ST_OBJECT_NAME_INVALID;
+    size_t last_slash = rel.rfind(u'\\');
+    if (last_slash == rel.size() - 1) return ST_OBJECT_NAME_INVALID;
+    int pdir = start_dir;
+    if (last_slash != std::u16string::npos) {
+        std::u16string prefix = rel.substr(0, last_slash);
+        if (NTSTATUS st = walk_namespace(start_dir, prefix, ci, false, &pdir, nullptr, 0)) return st;
+        leaf_out = rel.substr(last_slash + 1);
+    } else {
+        leaf_out = rel;
+    }
+    *parent_dir_out = pdir;
+    named_out = true;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    OA oa_copy = {};
+    int parent_dir = DIR_ROOT;
+    std::u16string leaf;
+    bool named = false;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named)) return st;
+    bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+    bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
+    bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
+    int dir_id = -1;
+    NTSTATUS ret_st = ST_SUCCESS;
+    if (named) {
+        /* Check static entries first */
+        auto existing = dir_entries(parent_dir);
+        for (const auto &e : existing) {
+            if (u16_eq(e.name, leaf, ci)) {
+                if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                if (e.subdir == -99) return ST_OBJECT_TYPE_MISMATCH;
+                dir_id = e.subdir;
+                ret_st = ST_OBJECT_NAME_EXISTS;
+                break;
+            }
+        }
+        if (dir_id < 0) {
+            tt::ScopedLock l(dyn_ns_lock);
+            auto &v = dyn_ns_nodes();
+            for (const auto &n : v) {
+                if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
+                    if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                    if (!n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
+                    dir_id = n.subdir_id;
+                    ret_st = ST_OBJECT_NAME_EXISTS;
+                    break;
+                }
+            }
+            if (dir_id < 0) {
+                dir_id = dyn_next_dir_id++;
+                v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm });
+            }
+        }
+    } else {
+        tt::ScopedLock l(dyn_ns_lock);
+        dir_id = dyn_next_dir_id++;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return ST_NO_MEMORY;
+    o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir_id + 2); o->u.custom.destroy = dir_destroy;
+    HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return ret_st;
+}
+
+static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (!target_us || !obj_probe_read_range(target_us, sizeof(UNICODE_STRING), &pst))
+        return target_us ? pst : ST_INVALID_PARAMETER;
+    UNICODE_STRING tus;
+    memcpy(&tus, target_us, sizeof tus);
+    if ((tus.Length & 1) || tus.Length > tus.MaximumLength || !tus.Length) return ST_INVALID_PARAMETER;
+    if (!obj_probe_read_range(tus.Buffer, tus.Length, &pst)) return pst;
+    std::u16string target(tus.Length / 2, 0);
+    memcpy(target.data(), tus.Buffer, tus.Length);
+
+    OA oa_copy = {};
+    int parent_dir = DIR_ROOT;
+    std::u16string leaf;
+    bool named = false;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named)) return st;
+    bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+    bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
+    bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
+    NTSTATUS ret_st = ST_SUCCESS;
+    std::u16string final_target = target;
+    if (named) {
+        auto existing = dir_entries(parent_dir);
+        for (const auto &e : existing) {
+            if (u16_eq(e.name, leaf, ci)) {
+                if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                if (e.target.empty()) return ST_OBJECT_TYPE_MISMATCH;
+                final_target = e.target;
+                ret_st = ST_OBJECT_NAME_EXISTS;
+                break;
+            }
+        }
+        if (ret_st == ST_SUCCESS) {
+            tt::ScopedLock l(dyn_ns_lock);
+            auto &v = dyn_ns_nodes();
+            for (const auto &n : v) {
+                if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
+                    if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                    if (n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
+                    final_target = n.target;
+                    ret_st = ST_OBJECT_NAME_EXISTS;
+                    break;
+                }
+            }
+            if (ret_st == ST_SUCCESS)
+                v.push_back({ parent_dir, std::move(leaf), false, -99, target, perm });
+        }
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return ST_NO_MEMORY;
+    symlink_obj *so = new symlink_obj{ std::move(final_target) };
+    o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
+    HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return ret_st;
+}
+
+static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
+{
+    if (obj_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == DIR_KIND) {
+        int id = dir_of(r.get());
+        tt::ScopedLock l(dyn_ns_lock);
+        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.subdir_id == id) { n.permanent = true; break; }
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtMakeTemporaryObject(HANDLE h)
+{
+    if (obj_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED;
+    if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == DIR_KIND) {
+        int id = dir_of(r.get());
+        tt::ScopedLock l(dyn_ns_lock);
+        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.subdir_id == id) { n.permanent = false; break; }
+    }
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
@@ -1628,15 +1842,20 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
 }
 
 TT_EXPORTS("ntdll", ntdll_obj,
-    TT_X(NtOpenDirectoryObject), TT_X(NtQueryDirectoryObject), TT_X(NtOpenSymbolicLinkObject), TT_X(NtQuerySymbolicLinkObject),
+    TT_X(NtCreateDirectoryObject), TT_X(NtOpenDirectoryObject), TT_X(NtQueryDirectoryObject),
+    TT_X(NtCreateSymbolicLinkObject), TT_X(NtOpenSymbolicLinkObject), TT_X(NtQuerySymbolicLinkObject),
+    TT_X(NtMakePermanentObject), TT_X(NtMakeTemporaryObject),
     TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
     TT_X(NtPulseEvent), TT_X(NtSetEventBoostPriority), TT_X(NtQueryEvent), TT_X(NtCreateMutant), TT_X(NtOpenMutant), TT_X(NtReleaseMutant),
     TT_X(NtQueryMutant), TT_X(NtCreateSemaphore), TT_X(NtOpenSemaphore), TT_X(NtReleaseSemaphore), TT_X(NtQuerySemaphore),
     TT_X(NtCreateTimer), TT_X(NtOpenTimer), TT_X(NtSetTimer), TT_X(NtCancelTimer), TT_X(NtQueryTimer), TT_X(NtSignalAndWaitForSingleObject),
     TT_X(NtCreateKeyedEvent), TT_X(NtOpenKeyedEvent), TT_X(NtWaitForKeyedEvent), TT_X(NtReleaseKeyedEvent),
     TT_X(NtAlertThreadByThreadId), TT_X(NtWaitForAlertByThreadId),
+    { "ZwCreateDirectoryObject", (void *)tt_NtCreateDirectoryObject },
     { "ZwOpenDirectoryObject", (void *)tt_NtOpenDirectoryObject }, { "ZwQueryDirectoryObject", (void *)tt_NtQueryDirectoryObject },
+    { "ZwCreateSymbolicLinkObject", (void *)tt_NtCreateSymbolicLinkObject },
     { "ZwOpenSymbolicLinkObject", (void *)tt_NtOpenSymbolicLinkObject }, { "ZwQuerySymbolicLinkObject", (void *)tt_NtQuerySymbolicLinkObject },
+    { "ZwMakePermanentObject", (void *)tt_NtMakePermanentObject }, { "ZwMakeTemporaryObject", (void *)tt_NtMakeTemporaryObject },
     { "ZwCreateEvent", (void *)tt_NtCreateEvent },
     { "ZwOpenEvent", (void *)tt_NtOpenEvent }, { "ZwSetEvent", (void *)tt_NtSetEvent }, { "ZwResetEvent", (void *)tt_NtResetEvent },
     { "ZwClearEvent", (void *)tt_NtClearEvent }, { "ZwPulseEvent", (void *)tt_NtPulseEvent }, { "ZwQueryEvent", (void *)tt_NtQueryEvent },

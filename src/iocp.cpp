@@ -350,10 +350,12 @@ DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
     pthread_mutex_unlock(&bind_lock);
     return err;
 }
+static void iocp_unregister_named(tt_object *o);
 void tt_iocp_destroy(tt_object *o) { delete port_of(o); o->u.iocp.port = NULL; }
 /* sync.cpp: the last handle of the port was closed: threads waiting on it return */
 void tt_iocp_last_close(tt_object *o)
 {
+    iocp_unregister_named(o);
     port *p = port_of(o);
     if (!p) return;
     tt_thread *wake[64]; int n = 0;
@@ -1110,12 +1112,57 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     memcpy(iosb, &out, sizeof out);
     return st;
 }
+/* Named IoCompletion registry + NtAllocateReserveObject ('R') */
+static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o);
+static bool iocp_try_ref(tt_object *o)
+{
+    int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+    while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    return n > 0;
+}
+namespace {
+constexpr int RESERVE_KIND = 'R';
+struct reserve_obj { ULONG type; }; /* 0 = UserApc, 1 = IoCompletion */
+void reserve_destroy(void *p) { delete (reserve_obj *)p; }
+
+pthread_mutex_t iocp_name_lock = PTHREAD_MUTEX_INITIALIZER;
+struct named_iocp_entry { std::u16string name; tt_object *obj; };
+std::vector<named_iocp_entry> &named_iocps()
+{
+    static std::vector<named_iocp_entry> v;
+    return v;
+}
+} // namespace
+static void iocp_unregister_named(tt_object *o)
+{
+    tt_object *drop = nullptr;
+    {
+        tt::ScopedLock l(iocp_name_lock);
+        auto &v = named_iocps();
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            if (it->obj == o) { drop = it->obj; v.erase(it); break; }
+        }
+    }
+    if (drop) tt_object_release(drop);
+}
+namespace {
+std::u16string iocp_norm_name(const std::u16string &s, bool ci)
+{
+    if (!ci) return s;
+    std::u16string r = s;
+    for (auto &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+    return r;
+}
+} // namespace
+
 static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads)
 {
     (void)threads;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
     IOCP_OA_ oa_copy = {};
+    std::u16string name_u16;
+    bool has_name = false;
     if (oa) {
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
@@ -1125,8 +1172,42 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             UNICODE_STRING us;
             memcpy(&us, oa_copy.ObjectName, sizeof us);
             if ((us.Length & 1) || us.Length > us.MaximumLength) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
-            if (us.Length && !iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+            if (us.Length) {
+                if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+                name_u16.resize(us.Length / 2);
+                memcpy(name_u16.data(), us.Buffer, us.Length);
+                has_name = true;
+            }
         }
+    }
+    if (has_name) {
+        bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
+        std::u16string key = iocp_norm_name(name_u16, ci);
+        tt::ScopedLock l(iocp_name_lock);
+        auto &v = named_iocps();
+        for (const auto &e : v) {
+            if (iocp_norm_name(e.name, ci) == key) {
+                if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
+                    return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+                if (!iocp_try_ref(e.obj)) continue;
+                HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
+                if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
+                if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+                memcpy(out, &h, sizeof h);
+                return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
+            }
+        }
+        tt_object *o = tt_object_new(TT_OBJ_IOCP);
+        if (!o) return (LONG)0xC0000017;
+        o->u.iocp.port = new port();
+        ((port *)o->u.iocp.port)->obj = o;
+        HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access));
+        if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref */
+        v.push_back({ std::move(name_u16), o });
+        if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+        memcpy(out, &h, sizeof h);
+        return 0;
     }
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000017;
@@ -1136,6 +1217,91 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
     if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
+    return 0;
+}
+
+static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *oa)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
+    if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
+    IOCP_OA_ oa_copy = {};
+    memcpy(&oa_copy, oa, sizeof oa_copy);
+    if (oa_copy.Length != sizeof oa_copy || !oa_copy.ObjectName) return (LONG)0xC000000D;
+    if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
+    UNICODE_STRING us;
+    memcpy(&us, oa_copy.ObjectName, sizeof us);
+    if ((us.Length & 1) || us.Length > us.MaximumLength || !us.Length) return (LONG)0xC0000033;
+    if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+    std::u16string name_u16(us.Length / 2, 0);
+    memcpy(name_u16.data(), us.Buffer, us.Length);
+    bool ci = (oa_copy.Attributes & 0x40) != 0;
+    std::u16string key = iocp_norm_name(name_u16, ci);
+    tt::ScopedLock l(iocp_name_lock);
+    for (const auto &e : named_iocps()) {
+        if (iocp_norm_name(e.name, ci) == key) {
+            if (!iocp_try_ref(e.obj)) continue;
+            HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
+            if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
+            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+            memcpy(out, &h, sizeof h);
+            return 0;
+        }
+    }
+    return (LONG)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+}
+
+static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
+{
+    NTSTATUS pst = 0;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (LONG)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (LONG)pst;
+    if (!buf) return (LONG)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
+    if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+    ULONG need = sizeof(ULONG);
+    if (ret_len) memcpy(ret_len, &need, sizeof need);
+    if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+    ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE);
+    memcpy(buf, &depth, sizeof depth);
+    return 0;
+}
+
+static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG type)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
+    if (type > 1 /* MemoryReserveObjectTypeUserApc=0, IoCompletion=1 */) return (LONG)0xC000000D;
+    IOCP_OA_ oa_copy = {};
+    if (oa) {
+        if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
+        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (oa_copy.Length != sizeof oa_copy) return (LONG)0xC000000D;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return (LONG)0xC0000017;
+    o->u.custom.kind = RESERVE_KIND;
+    o->u.custom.data = new reserve_obj{ type };
+    o->u.custom.destroy = reserve_destroy;
+    HANDLE h = tt_handle_alloc_access(o, 0x001F0003u);
+    if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
+    if (oa && (oa_copy.Attributes & 2)) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return 0;
+}
+
+static WINAPI LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
+{
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
+    if (iocp_pseudo_handle(reserve_h, true)) return (LONG)0xC0000024;
+    tt::Ref res = tt::handle(reserve_h, 0);
+    if (!res) return (LONG)0xC0000008;
+    if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != RESERVE_KIND ||
+        ((const reserve_obj *)res->u.custom.data)->type != 1 /* IoCompletion */)
+        return (LONG)0xC0000024;
+    tt_iocp_post(o.get(), key, ctx, (DWORD)status, info);
     return 0;
 }
 static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
@@ -1217,5 +1383,9 @@ TT_EXPORTS("kernel32", iocp,
     TT_X(GetOverlappedResult), TT_X(GetOverlappedResultEx))
 TT_EXPORTS("ntdll", iocp_nt,
     TT_X(NtCancelIoFile), TT_X(NtCancelIoFileEx), TT_X(NtCancelSynchronousIoFile),
-    TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx),
-    { "ZwCancelIoFile", (void *)tt_NtCancelIoFile }, { "ZwCancelIoFileEx", (void *)tt_NtCancelIoFileEx })
+    TT_X(NtCreateIoCompletion), TT_X(NtOpenIoCompletion), TT_X(NtQueryIoCompletion),
+    TT_X(NtSetIoCompletion), TT_X(NtSetIoCompletionEx), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx),
+    TT_X(NtAllocateReserveObject),
+    { "ZwCancelIoFile", (void *)tt_NtCancelIoFile }, { "ZwCancelIoFileEx", (void *)tt_NtCancelIoFileEx },
+    { "ZwOpenIoCompletion", (void *)tt_NtOpenIoCompletion }, { "ZwQueryIoCompletion", (void *)tt_NtQueryIoCompletion },
+    { "ZwSetIoCompletionEx", (void *)tt_NtSetIoCompletionEx }, { "ZwAllocateReserveObject", (void *)tt_NtAllocateReserveObject })

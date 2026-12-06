@@ -879,7 +879,16 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
     return FALSE;
 }
 
+static WINAPI void tt_RtlFreeThreadActivationContextStack(void)
+{
+    while (act_depth > 0) {
+        act_depth--;
+        ctx_release(act_stack[act_depth].ctx);
+    }
+}
+
 TT_EXPORTS("kernel32", actctx,
     TT_X(CreateActCtxW), TT_X(CreateActCtxA), TT_X(AddRefActCtx), TT_X(ReleaseActCtx), TT_X(ZombifyActCtx), TT_X(ActivateActCtx),
     TT_X(DeactivateActCtx), TT_X(GetCurrentActCtx), TT_X(QueryActCtxW), TT_X(QueryActCtxSettingsW), TT_X(FindActCtxSectionStringW),
     TT_X(FindActCtxSectionStringA), TT_X(FindActCtxSectionGuid))
+TT_EXPORTS("ntdll", actctx_nt, TT_X(RtlFreeThreadActivationContextStack))

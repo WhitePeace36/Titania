@@ -250,3 +250,7 @@ src/xmllite.cpp         ^(p2_web_436|export_parity|builtin)\b
 src/hlink.cpp           ^(p2_web_436|urlmon|export_parity|builtin)\b
 src/p2_web_ext.cpp      ^(p2_web_436|urlmon|export_parity|builtin)\b
 tests/p2_web_436.c      ^p2_web_436\b
+src/msisip.cpp          ^(Authenticode|ntdll_ext_433|msi|export_parity|builtin)\b
+src/dbgeng.cpp          ^(dbghelp|ntdll_ext_433|export_parity|builtin)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll|ntdll_ext_433|security|iocp|syscall|export_parity|builtin)\b
+tests/ntdll_ext_433.c   ^ntdll_ext_433\b

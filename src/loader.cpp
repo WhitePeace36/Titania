@@ -411,7 +411,7 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "shfolder")) fn("shell32", shfolder_name);
     else if (!strcmp(lname, "sfc_os")) fn("sfc", nullptr);
     else if (!strcmp(lname, "combase")) { fn("ole32", nullptr); fn("kernel32", combase_winrt_name); }
-    else if (!strcmp(lname, "advapi32")) fn("kernel32", advapi32_k32_name);
+    else if (!strcmp(lname, "advapi32")) { fn("kernel32", advapi32_k32_name); fn("cryptbase", nullptr); }
     else if (!strcmp(lname, "cryptsp")) { fn("advapi32", cryptsp_name); fn("kernel32", cryptbase_name); }
     else if (!strcmp(lname, "cryptbase")) fn("kernel32", cryptbase_name);
     else if (!strcmp(lname, "secur32") || !strcmp(lname, "sspicli") || !strcmp(lname, "security") || !strcmp(lname, "schannel"))
