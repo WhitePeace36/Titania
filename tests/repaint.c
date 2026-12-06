@@ -14,6 +14,7 @@
  * a borderless window (xdg_toplevel.move/resize through the pointer hooks). */
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <windows.h>
 #include <commctrl.h>
 
@@ -861,6 +862,42 @@ static void test_partial_shm_rotation(void)
     n = frames(top, -1, 0, pix, dmg, 64);
     CHECK(n == 1 && dmg[0].left == 60 && dmg[0].top == 60 && dmg[0].right == 90 && dmg[0].bottom == 90);
     CHECK(pixel(top, 75, 75) == 0x00FFFF && pixel(top, 120, 80) == 0x202020);
+    /* 2b. Topic 379 M1: child window (origin > 0) with INT_MAX/INT_MIN "infinite" clip region must not overflow and drop damage */
+    {
+        HWND ch = CreateWindowExW(0, L"RepaintCount", NULL, WS_CHILD | WS_VISIBLE, 20, 60, 30, 30, top, NULL, NULL, NULL);
+        ValidateRect(ch, NULL); ValidateRect(top, NULL);
+        wait_ms(40);
+        frames(top, -1, 0, NULL, NULL, 0);
+        HDC dc = GetDC(ch);
+        HRGN inf1 = CreateRectRgn(0, 0, INT_MAX, INT_MAX);
+        SelectClipRgn(dc, inf1);
+        RECT cr = { 0, 0, 30, 30 };
+        HBRUSH br = CreateSolidBrush(RGB(0x33, 0xCC, 0x99));
+        FillRect(dc, &cr, br);
+        DeleteObject(br);
+        DeleteObject(inf1);
+        ReleaseDC(ch, dc);
+        wait_ms(60);
+        n = frames(top, -1, 0, pix, dmg, 64);
+        CHECK(n == 1 && dmg[0].left == 20 && dmg[0].top == 60 && dmg[0].right == 50 && dmg[0].bottom == 90);
+        CHECK(pixel(top, 35, 75) == 0x33CC99);
+        /* Also test negative-origin + near-INT_MAX clip region */
+        frames(top, -1, 0, NULL, NULL, 0);
+        dc = GetDC(ch);
+        HRGN inf2 = CreateRectRgn(-1000000, -1000000, INT_MAX - 1000000, INT_MAX - 1000000);
+        SelectClipRgn(dc, inf2);
+        br = CreateSolidBrush(RGB(0x99, 0x33, 0xCC));
+        FillRect(dc, &cr, br);
+        DeleteObject(br);
+        DeleteObject(inf2);
+        ReleaseDC(ch, dc);
+        wait_ms(60);
+        n = frames(top, -1, 0, pix, dmg, 64);
+        CHECK(n == 1 && dmg[0].left == 20 && dmg[0].top == 60 && dmg[0].right == 50 && dmg[0].bottom == 90);
+        CHECK(pixel(top, 35, 75) == 0x9933CC);
+        DestroyWindow(ch);
+        ValidateRect(top, NULL);
+    }
     /* 3. Held-buffer backpressure with two partial draws: draining preserves all prior and new rects */
     hold(top, TRUE);
     fill_rect_dc(top, 100, 10, 140, 50, RGB(0xFF, 0x00, 0xFF));
