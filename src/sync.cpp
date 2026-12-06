@@ -285,7 +285,7 @@ static DWORD mutex_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00
 static DWORD sem_rights(DWORD a)   { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
 static DWORD timer_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
 static DWORD iocp_rights(DWORD a)  { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
-static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x0002000Bu, 0x00020010u, 0x001F001Fu); }
+static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x0002000Bu, 0x00120000u, 0x001F001Fu); }
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what
  * was asked for, so a read-only duplicate of a read-write file reports (and is) read-only;
  * Chromium hands its code-cache files to renderers this way and checks NtQueryObject. */
@@ -448,13 +448,15 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
                 auto popt = TT_BUILTIN_FN("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
                 if (!popt || !popt((HANDLE)(LONG_PTR)-1, req, &tok)) terr = tt_get_last_error();
             } else {
+                DWORD saved_err = tt_get_last_error();
                 auto pott = TT_BUILTIN_FN("advapi32", OpenThreadToken, BOOL, HANDLE, DWORD, BOOL, HANDLE *);
                 if (!pott || !pott((HANDLE)(LONG_PTR)-2, req, TRUE, &tok)) {
                     terr = tt_get_last_error();
                     if (src_v == -6 && terr == 1008 /* ERROR_NO_TOKEN */) {
                         terr = 0;
                         auto popt = TT_BUILTIN_FN("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
-                        if (!popt || !popt((HANDLE)(LONG_PTR)-1, req, &tok)) terr = tt_get_last_error();
+                        if (popt && popt((HANDLE)(LONG_PTR)-1, req, &tok)) tt_set_last_error(saved_err);
+                        else terr = tt_get_last_error();
                     }
                 }
             }

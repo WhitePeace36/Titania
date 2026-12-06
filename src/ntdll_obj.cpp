@@ -1186,7 +1186,8 @@ static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
     if (n <= 0) return ST_INVALID_PARAMETER;
     API(rs, "kernel32", ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
     LONG p = 0;
-    if (!rs(h, n, prev ? &p : NULL)) return ST_SEMAPHORE_LIMIT_EXCEEDED;
+    if (!rs(h, n, prev ? &p : NULL))
+        return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_SEMAPHORE_LIMIT_EXCEEDED;
     if (prev) memcpy(prev, &p, sizeof p);
     return ST_SUCCESS;
 }
@@ -1264,7 +1265,7 @@ static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, v
     bool was = prev ? timer_signaled(r.get()) : false;
     API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
     LONGLONG local_due = (LONGLONG)due_val;
-    if (!swt(h, &local_due, period, apc, ctx, FALSE)) return ST_INVALID_PARAMETER;
+    if (!swt(h, &local_due, period, apc, ctx, FALSE)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_PARAMETER;
     if (prev) { BOOLEAN b = was ? 1 : 0; memcpy(prev, &b, sizeof b); }
     return resume ? (NTSTATUS)0x40000025 /* STATUS_TIMER_RESUME_IGNORED: no wake from suspend */ : ST_SUCCESS;
 }
@@ -1278,7 +1279,7 @@ static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     API(cwt, "kernel32", CancelWaitableTimer, BOOL (WINAPI *CancelWaitableTimer_t)(HANDLE));
-    cwt(h);
+    if (!cwt(h)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
     if (state) { BOOLEAN b = timer_signaled(r.get()) ? 1 : 0; memcpy(state, &b, sizeof b); }
     return ST_SUCCESS;
 }

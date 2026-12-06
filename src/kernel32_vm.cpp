@@ -1525,7 +1525,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
      * private mappings of one file under one AllocationBase. Only report MEM_IMAGE when the mapping starts
      * with a PE 'MZ' header (and has an executable segment); non-PE host ELFs are MEM_MAPPED, matching
      * Windows semantics now that all builtin DLLs expose in-image MEM_IMAGE PE .text thunks. */
-    unsigned long long ser_ino = 0; uintptr_t ser_lo = 0, ser_hi = 0; bool ser_exec = false, in_series = false;
+    unsigned long long ser_ino = 0; uintptr_t ser_lo = 0, ser_hi = 0; bool ser_exec = false, ser_read = false, in_series = false;
     auto hole = [&](uintptr_t end) {
         if (in_space && end > top) end = top;
         mbi->BaseAddress = (void *)prev_hi; mbi->AllocationBase = NULL; mbi->RegionSize = end - prev_hi;
@@ -1540,7 +1540,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
         bool file = ino && perms[3] == 'p' && path_at && line[path_at] == '/' && strncmp(line + path_at, "/memfd:", 7) && strncmp(line + path_at, "/dev/", 5);
         if (!(file && ino == ser_ino && lo == ser_hi)) {
             if (found) break;   /* the series of the mapping asked about has ended */
-            ser_ino = file ? ino : 0; ser_lo = lo; ser_exec = false;
+            ser_ino = file ? ino : 0; ser_lo = lo; ser_exec = false; ser_read = file && perms[0] == 'r';
         }
         ser_hi = hi; if (file && perms[2] == 'x') ser_exec = true;
         if (found) continue;
@@ -1558,7 +1558,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     fclose(f);
     if (in_series) {
         uint16_t mz = 0;
-        if (ser_exec && tt_peek_u16((const void *)ser_lo, &mz) && mz == 0x5A4D) {
+        if (ser_exec && ser_read && tt_peek_u16((const void *)ser_lo, &mz) && mz == 0x5A4D) {
             mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)ser_lo; mbi->AllocationProtect = 0x80;
         } else {
             mbi->Type = MEM_MAPPED; mbi->AllocationBase = (void *)ser_lo;
@@ -1595,12 +1595,13 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
          * Windows semantics now that all builtin DLLs expose in-image MEM_IMAGE PE .text thunks. */
         uintptr_t slo = v.lo;
         bool exec = (v.prot & PROT_EXEC) != 0;
+        bool slo_read = (v.prot & PROT_READ) != 0;
         tt_host_vma_info w;
         while (slo && tt_host_vma(slo - 1, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.hi == slo) {
-            slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0;
+            slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0; slo_read = (w.prot & PROT_READ) != 0;
         }
         uint16_t mz = 0;
-        bool is_pe = tt_peek_u16((const void *)slo, &mz) && mz == 0x5A4D;
+        bool is_pe = slo_read && tt_peek_u16((const void *)slo, &mz) && mz == 0x5A4D;
         if (is_pe && !exec) {
             uintptr_t shi = v.hi;
             while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
