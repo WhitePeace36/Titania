@@ -1081,19 +1081,22 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (sent) *sent = (DWORD)k;
     return 0;
 }
+extern void tt_ov_wait_sync(void *ovp);   /* iocp.cpp: ov_wait_buckets Dekker protocol */
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {
     /* bug: any handle value was accepted. Only the handle's kind is checked: adopting a file handle as a
        socket here would make Titania's pipes (Unix sockets) non-blocking */
     if (!tt::handle((HANDLE)h, TT_OBJ_FILE)) { set_wsa(WSAENOTSOCK); return FALSE; }
     if (!ov || !bytes || !user_readable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }   /* only read here: the reactor may be storing the result */
-    while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == S_PENDING) {
+    ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+    if (cur == S_PENDING) {
         if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }
-        syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, S_PENDING, NULL, NULL, 0);
+        tt_ov_wait_sync(ov);
+        cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     }
     *bytes = (DWORD)ov->InternalHigh;
     if (flags) *flags = 0;
-    DWORD st = (DWORD)ov->Internal;
+    DWORD st = (DWORD)cur;
     if (!st) return TRUE;
     set_wsa(status_wsa(st));
     if ((LONG)st >= 0) return TRUE;   /* other success codes succeed, with their error set (Windows 10 1809+) */

@@ -76,7 +76,7 @@ static inline __attribute__((always_inline)) bool iocp_probe_read_range(const vo
 
 /* Sharded waiter count for OVERLAPPED::Internal futex sleeps (Dekker-paired with SEQ_CST store of Internal):
  * eliminates unconditional FUTEX_WAKE(INT_MAX) on every completed overlapped I/O when nobody is sleeping in
- * GetOverlappedResultEx / NtReadFile / NtWriteFile. */
+ * GetOverlappedResultEx / WSAGetOverlappedResult / NtReadFile / NtWriteFile. */
 struct alignas(64) ov_wait_bucket { uint32_t waiters; };
 static ov_wait_bucket ov_wait_buckets[64];
 static inline uint32_t *ov_wait_slot(const void *ov)
@@ -85,16 +85,14 @@ static inline uint32_t *ov_wait_slot(const void *ov)
     h ^= h >> 6;
     return &ov_wait_buckets[h & 63].waiters;
 }
-static inline void ov_wake_if_needed(tt_object *o, OVERLAPPED_ *ov, bool sync_success)
+static inline void ov_wake_if_needed(OVERLAPPED_ *ov)
 {
-    /* Socket async completions may have a waiter in ws2_32_sock.cpp:tt_WSAGetOverlappedResult which
-     * does not yet increment ov_wait_buckets; wake unconditionally only for async socket completions. */
-    bool sock_async = !sync_success && o && (o->type == TT_OBJ_SOCKET || (o->type == TT_OBJ_FILE && o->u.file.sock));
-    if (sock_async || __atomic_load_n(ov_wait_slot(ov), __ATOMIC_SEQ_CST))
+    if (__atomic_load_n(ov_wait_slot(ov), __ATOMIC_SEQ_CST))
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
 }
 
-/* file.cpp (NtReadFile/NtWriteFile): wait on a stack OVERLAPPED participating in the ov_wait_buckets protocol */
+/* file.cpp (NtReadFile/NtWriteFile) & ws2_32_sock.cpp (WSAGetOverlappedResult):
+ * wait on an OVERLAPPED participating in the ov_wait_buckets Dekker protocol */
 void tt_ov_wait_sync(void *ovp)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
@@ -397,7 +395,7 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
     ULONG_PTR key = port ? o->port_key : 0;
     ov->InternalHigh = bytes;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
-    ov_wake_if_needed(o, ov, sync_success);
+    ov_wake_if_needed(ov);
     if (e) tt_event_set(e.get());
     if (port) tt_iocp_post(port, key, ov, status, bytes);
 }
@@ -581,8 +579,7 @@ void complete_pending(pending *p, DWORD status, DWORD bytes)
     if (p->apc && p->thread) {
         p->ov->InternalHigh = bytes;
         __atomic_store_n(&p->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(ov_wait_slot(p->ov), __ATOMIC_SEQ_CST))
-            syscall(SYS_futex, (uint32_t *)&p->ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+        ov_wake_if_needed(p->ov);
         ex_apc *a = (ex_apc *)malloc(sizeof *a);
         a->fn = p->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = p->ov;
         tt_queue_apc(p->thread, ex_apc_thunk, (ULONG_PTR)a);
