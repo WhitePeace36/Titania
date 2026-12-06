@@ -123,12 +123,7 @@ tt_restore_context_asm:
 2:
     ldmxcsr 0x34(%rcx)
     movq 0x98(%rcx), %r11
-    subq $16, %r11
-    movq 0x80(%rcx), %rax
-    movq %rax, (%r11)
-    movq 0xf8(%rcx), %rax
-    movq %rax, 8(%r11)
-    movq 0x78(%rcx), %rax
+    subq $32, %r11                     /* [r11][rax][rflags][rip] below target rsp */
     movq 0x88(%rcx), %rdx
     movq 0x90(%rcx), %rbx
     movq 0xa0(%rcx), %rbp
@@ -141,9 +136,31 @@ tt_restore_context_asm:
     movq 0xe0(%rcx), %r13
     movq 0xe8(%rcx), %r14
     movq 0xf0(%rcx), %r15
+    pushq 0xf8(%rcx)                   /* 24(%rsp): rip */
+    movl 0x44(%rcx), %eax
+    andl $0x250fd5, %eax               /* CF PF AF ZF SF TF DF OF RF AC ID */
+    orl $0x202, %eax                   /* bit 1, IF */
+    pushq %rax                         /* 16(%rsp): rflags */
+    pushq 0x78(%rcx)                   /*  8(%rsp): rax */
+    pushq 0xd0(%rcx)                   /*  0(%rsp): r11 */
+    movq 0x80(%rcx), %rcx              /* done reading ctx before writing target stack */
+    cmpq %rsp, %r11
+    ja 4f
+    movq  0(%rsp), %rax; movq %rax,  0(%r11)
+    movq  8(%rsp), %rax; movq %rax,  8(%r11)
+    movq 16(%rsp), %rax; movq %rax, 16(%r11)
+    movq 24(%rsp), %rax; movq %rax, 24(%r11)
+    jmp 5f
+4:
+    movq 24(%rsp), %rax; movq %rax, 24(%r11)
+    movq 16(%rsp), %rax; movq %rax, 16(%r11)
+    movq  8(%rsp), %rax; movq %rax,  8(%r11)
+    movq  0(%rsp), %rax; movq %rax,  0(%r11)
+5:
     movq %r11, %rsp
-    movq 0xd0(%rcx), %r11
-    popq %rcx
+    popq %r11
+    popq %rax
+    popfq
     ret
 
 /* void tt_restore_context_iret(CONTEXT *ctx) (SysV: rdi) -- never returns. As tt_restore_context_asm, with the

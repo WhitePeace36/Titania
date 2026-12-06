@@ -595,7 +595,7 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     DWORD f = c->ContextFlags;
-    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_EIP] = c->Eip; g[REG_ESP] = c->Esp; g[REG_EFL] = c->EFlags; g[REG_EBP] = c->Ebp; }
+    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_EIP] = c->Eip; g[REG_ESP] = c->Esp; g[REG_EFL] = (greg_t)((c->EFlags & 0x250fd5u) | 0x202u); g[REG_EBP] = c->Ebp; }
     if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         g[REG_EAX] = c->Eax; g[REG_ECX] = c->Ecx; g[REG_EDX] = c->Edx; g[REG_EBX] = c->Ebx; g[REG_ESI] = c->Esi; g[REG_EDI] = c->Edi;
     }

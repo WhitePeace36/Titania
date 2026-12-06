@@ -1162,7 +1162,7 @@ static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
 {
     extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
-    if (h == (HANDLE)(LONG_PTR)-2 && c && (c->ContextFlags & ~(DWORD)CONTEXT_ARCH) == 0x10) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
+    if (h == (HANDLE)(LONG_PTR)-2 && c && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
     return tt_thread_context(h, (CONTEXT *)c, true);
 }
 /* The rights asked for (bug: every handle could do everything). None at all: ERROR_ACCESS_DENIED (SeAccessCheck grants

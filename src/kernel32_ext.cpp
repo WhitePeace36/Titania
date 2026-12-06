@@ -2512,7 +2512,10 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 {
     if (!d || !s) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
-    DWORD f = flags & ~CONTEXT_ARCH;
+    if ((flags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if ((s->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    DWORD eff = flags & s->ContextFlags;
+    DWORD f = eff & ~(DWORD)CONTEXT_ARCH;
 #ifdef __x86_64__
     if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Rsp = s->Rsp; d->Rip = s->Rip; }
     if (f & 2) {
@@ -2529,7 +2532,7 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
     if (f & 0x20) memcpy(d->ExtendedRegisters, s->ExtendedRegisters, sizeof d->ExtendedRegisters);
 #endif
     if (f & 0x10) { d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7; }
-    d->ContextFlags = (d->ContextFlags & s->ContextFlags) | (flags & s->ContextFlags);
+    d->ContextFlags |= eff;
     return TRUE;
 }
 /* IsBad*Ptr: probe with process_vm_readv on ourselves, which fails with EFAULT instead of faulting */
@@ -2626,7 +2629,19 @@ static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len
     return NULL;
 }
 static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask) { (void)c; return (mask & ~3ull) ? set_error_ret(ERROR_NOT_SUPPORTED, FALSE) : TRUE; }
-static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask) { if (!c || !mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *mask = (c->ContextFlags & 8) ? 3 : 0; return TRUE; }
+static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
+{
+    if (!c || !mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+#ifdef __x86_64__
+    *mask = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT ? 3 : 0;
+#else
+    bool has_fp = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
+    bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
+    *mask = (DWORD64)((has_fp ? 1 : 0) | (has_ext ? 3 : 0));
+#endif
+    return TRUE;
+}
 
 TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),

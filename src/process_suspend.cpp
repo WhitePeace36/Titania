@@ -1920,8 +1920,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (t == tt_current()) {
         /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
-        DWORD f = c->ContextFlags & ~(DWORD)CONTEXT_ARCH;
-        if (set && f == 0x10) { tt_dr_set(t, c); return TRUE; }
+        if (set && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(t, c); return TRUE; }
         tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;   /* the rest of the current thread is handled by the caller */
     }
     DWORD err = thread_context(t, c, set);

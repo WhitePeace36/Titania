@@ -492,7 +492,7 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
     sanitize_fp_state(&safe_ctx);
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
-    if (safe_ctx.ContextFlags & 0x10) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
+    if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
     if (safe_ctx.EFlags & 0x10100u) tt_restore_context_iret(&safe_ctx);
     tt_restore_context_asm(&safe_ctx, rec);
@@ -669,7 +669,7 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
 static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_rip, DWORD64 orig_rsp)
 {
     if (!retriable || c->Rip != orig_rip || c->Rsp != orig_rsp) return false;
-    if (c->ContextFlags & 0x10) tt_dr_restore(c);
+    if ((c->ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(c);
     return true;
 }
 static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
@@ -975,8 +975,16 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp);
 }
 
+static void capture_debug_context(CONTEXT *ctx)
+{
+    if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
+    else { ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0; }
+    ctx->ContextFlags |= CONTEXT_AMD64 | 0x10u /* CONTEXT_DEBUG_REGISTERS */;
+}
+
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    capture_debug_context(ctx);
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
      * with the return address on the stack (bug: ExceptionAddress was the caller's, and the .NET Framework took a
      * managed fault that clr.dll re-raises for a fault of its own and failed fast on every NullReferenceException) */
@@ -993,6 +1001,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
  * fault_pc overrides the default kernelbase return stub (e.g. tt_ntdll_fault_pc for ntdll!MD5*). */
 extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, uintptr_t fault_pc)
 {
+    capture_debug_context(ctx);
     uintptr_t pc = fault_pc ? fault_pc : __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
     if (pc) { ctx->Rip = pc; ctx->Rsp -= 8; }
     EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
@@ -1003,6 +1012,7 @@ extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWO
 
 extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    capture_debug_context(ctx);
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
     dispatch_exception(rec, ctx);
 }
@@ -1161,7 +1171,7 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     DWORD f = c->ContextFlags;
-    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_RIP] = (greg_t)c->Rip; g[REG_RSP] = (greg_t)c->Rsp; g[REG_EFL] = (greg_t)c->EFlags; g[REG_RBP] = (greg_t)c->Rbp; }
+    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_RIP] = (greg_t)c->Rip; g[REG_RSP] = (greg_t)c->Rsp; g[REG_EFL] = (greg_t)((c->EFlags & 0x250fd5u) | 0x202u); }
     if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         g[REG_RAX] = (greg_t)c->Rax; g[REG_RCX] = (greg_t)c->Rcx; g[REG_RDX] = (greg_t)c->Rdx; g[REG_RBX] = (greg_t)c->Rbx;
         g[REG_RBP] = (greg_t)c->Rbp; g[REG_RSI] = (greg_t)c->Rsi; g[REG_RDI] = (greg_t)c->Rdi;
@@ -1179,7 +1189,8 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 {
     const greg_t *g = uc->uc_mcontext.gregs;
     memset(c, 0, sizeof *c);
-    c->ContextFlags = CONTEXT_FULL;
+    c->ContextFlags = CONTEXT_FULL | 0x10u /* CONTEXT_DEBUG_REGISTERS */;
+    if (tt_thread_has_teb()) tt_dr_get(tt_current(), c);
     c->Rax = g[REG_RAX]; c->Rcx = g[REG_RCX]; c->Rdx = g[REG_RDX]; c->Rbx = g[REG_RBX];
     c->Rsp = g[REG_RSP]; c->Rbp = g[REG_RBP]; c->Rsi = g[REG_RSI]; c->Rdi = g[REG_RDI];
     c->R8 = g[REG_R8]; c->R9 = g[REG_R9]; c->R10 = g[REG_R10]; c->R11 = g[REG_R11];
