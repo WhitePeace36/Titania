@@ -3351,6 +3351,243 @@ static void test_csp_dll(const char *dll_name, DWORD default_prov_type)
     FreeLibrary(mod);
 }
 
+typedef struct {
+    BOOL (WINAPI *pDestroyKey)(HCRYPTPROV, HCRYPTKEY);
+    BOOL (WINAPI *pGetKeyParam)(HCRYPTPROV, HCRYPTKEY, DWORD, BYTE *, DWORD *, DWORD);
+    BOOL (WINAPI *pDestroyHash)(HCRYPTPROV, HCRYPTHASH);
+    BOOL (WINAPI *pGetHashParam)(HCRYPTPROV, HCRYPTHASH, DWORD, BYTE *, DWORD *, DWORD);
+    HCRYPTPROV hProv;
+    volatile HCRYPTKEY cur_key;
+    volatile HCRYPTHASH cur_hash;
+    volatile LONG phase;
+    volatile LONG stop;
+    volatile LONG key_destroys;
+    volatile LONG hash_destroys;
+} CspRaceCtx;
+
+static DWORD WINAPI csp_race_worker(LPVOID arg)
+{
+    CspRaceCtx *rc = (CspRaceCtx *)arg;
+    LONG seen = 0;
+    while (!InterlockedCompareExchange(&rc->stop, 0, 0)) {
+        LONG p = InterlockedCompareExchange(&rc->phase, 0, 0);
+        if (p == seen) { SwitchToThread(); continue; }
+        seen = p;
+        HCRYPTKEY k = (HCRYPTKEY)rc->cur_key;
+        HCRYPTHASH h = (HCRYPTHASH)rc->cur_hash;
+        DWORD dw = 0, dl = sizeof dw;
+        if (k) {
+            rc->pGetKeyParam(rc->hProv, k, KP_ALGID, (BYTE *)&dw, &dl, 0);
+            if (rc->pDestroyKey(rc->hProv, k)) InterlockedIncrement(&rc->key_destroys);
+        }
+        if (h) {
+            dl = sizeof dw;
+            rc->pGetHashParam(rc->hProv, h, HP_HASHSIZE, (BYTE *)&dw, &dl, 0);
+            if (rc->pDestroyHash(rc->hProv, h)) InterlockedIncrement(&rc->hash_destroys);
+        }
+    }
+    return 0;
+}
+
+static void test_csp_review_regressions(void)
+{
+    typedef BOOL (WINAPI *pCPAcquireContext_t)(HCRYPTPROV *, const char *, DWORD, const VTABLE_PROV_STRUC_A_T *);
+    typedef BOOL (WINAPI *pCPAcquireContextW_t)(HCRYPTPROV *, const WCHAR *, DWORD, const VTABLE_PROV_STRUC_W_T *);
+    typedef BOOL (WINAPI *pCPReleaseContext_t)(HCRYPTPROV, DWORD);
+    typedef BOOL (WINAPI *pCPGetProvParam_t)(HCRYPTPROV, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPGenKey_t)(HCRYPTPROV, ALG_ID, DWORD, HCRYPTKEY *);
+    typedef BOOL (WINAPI *pCPDestroyKey_t)(HCRYPTPROV, HCRYPTKEY);
+    typedef BOOL (WINAPI *pCPExportKey_t)(HCRYPTPROV, HCRYPTKEY, HCRYPTKEY, DWORD, DWORD, BYTE *, DWORD *);
+    typedef BOOL (WINAPI *pCPGetKeyParam_t)(HCRYPTPROV, HCRYPTKEY, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPSetKeyParam_t)(HCRYPTPROV, HCRYPTKEY, DWORD, const BYTE *, DWORD);
+    typedef BOOL (WINAPI *pCPEncrypt_t)(HCRYPTPROV, HCRYPTKEY, HCRYPTHASH, BOOL, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPDecrypt_t)(HCRYPTPROV, HCRYPTKEY, HCRYPTHASH, BOOL, DWORD, BYTE *, DWORD *);
+    typedef BOOL (WINAPI *pCPCreateHash_t)(HCRYPTPROV, ALG_ID, HCRYPTKEY, DWORD, HCRYPTHASH *);
+    typedef BOOL (WINAPI *pCPDestroyHash_t)(HCRYPTPROV, HCRYPTHASH);
+    typedef BOOL (WINAPI *pCPHashData_t)(HCRYPTPROV, HCRYPTHASH, const BYTE *, DWORD, DWORD);
+    typedef BOOL (WINAPI *pCPGetHashParam_t)(HCRYPTPROV, HCRYPTHASH, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPSignHash_t)(HCRYPTPROV, HCRYPTHASH, DWORD, LPCWSTR, DWORD, BYTE *, DWORD *);
+
+    HMODULE rsaenh = LoadLibraryA("rsaenh.dll");
+    HMODULE rsabase = LoadLibraryA("rsabase.dll");
+    CHECK(rsaenh && rsabase, "405-rev: LoadLibrary rsaenh/rsabase");
+    if (!rsaenh || !rsabase) { if (rsaenh) FreeLibrary(rsaenh); if (rsabase) FreeLibrary(rsabase); return; }
+
+    pCPAcquireContext_t pAcquire = (pCPAcquireContext_t)GetProcAddress(rsaenh, "CPAcquireContext");
+    pCPAcquireContextW_t pAcquireW = (pCPAcquireContextW_t)GetProcAddress(rsaenh, "CPAcquireContextW");
+    pCPReleaseContext_t pRelease = (pCPReleaseContext_t)GetProcAddress(rsaenh, "CPReleaseContext");
+    pCPGetProvParam_t pGetProvParam = (pCPGetProvParam_t)GetProcAddress(rsaenh, "CPGetProvParam");
+    pCPGenKey_t pGenKey = (pCPGenKey_t)GetProcAddress(rsaenh, "CPGenKey");
+    pCPDestroyKey_t pDestroyKey = (pCPDestroyKey_t)GetProcAddress(rsaenh, "CPDestroyKey");
+    pCPExportKey_t pExportKey = (pCPExportKey_t)GetProcAddress(rsaenh, "CPExportKey");
+    pCPGetKeyParam_t pGetKeyParam = (pCPGetKeyParam_t)GetProcAddress(rsaenh, "CPGetKeyParam");
+    pCPSetKeyParam_t pSetKeyParam = (pCPSetKeyParam_t)GetProcAddress(rsaenh, "CPSetKeyParam");
+    pCPEncrypt_t pEncrypt = (pCPEncrypt_t)GetProcAddress(rsaenh, "CPEncrypt");
+    pCPDecrypt_t pDecrypt = (pCPDecrypt_t)GetProcAddress(rsaenh, "CPDecrypt");
+    pCPCreateHash_t pCreateHash = (pCPCreateHash_t)GetProcAddress(rsaenh, "CPCreateHash");
+    pCPDestroyHash_t pDestroyHash = (pCPDestroyHash_t)GetProcAddress(rsaenh, "CPDestroyHash");
+    pCPHashData_t pHashData = (pCPHashData_t)GetProcAddress(rsaenh, "CPHashData");
+    pCPGetHashParam_t pGetHashParam = (pCPGetHashParam_t)GetProcAddress(rsaenh, "CPGetHashParam");
+    pCPSignHash_t pSignHash = (pCPSignHash_t)GetProcAddress(rsaenh, "CPSignHash");
+
+    /* C1a: Single-threaded double CPReleaseContext while hash is alive + CryptContextAddRef */
+    {
+        HCRYPTPROV hp = 0; HCRYPTKEY hk = 0; HCRYPTHASH hh = 0;
+        CHECK(pAcquire(&hp, NULL, CRYPT_VERIFYCONTEXT, NULL) && hp, "C1a: acquire");
+        CHECK(pGenKey(hp, AT_SIGNATURE, 1024u << 16, &hk) && hk, "C1a: gen RSA sig key");
+        CHECK(pCreateHash(hp, CALG_SHA_256, 0, 0, &hh) && hh, "C1a: create hash");
+        CHECK(pHashData(hp, hh, (const BYTE *)"c1-test", 7, 0), "C1a: hash data");
+        CHECK(CryptContextAddRef(hp, NULL, 0), "C1a: CryptContextAddRef");
+        CHECK(pRelease(hp, 0), "C1a: 1st CPReleaseContext (handles 2->1)");
+        CHECK(pRelease(hp, 0), "C1a: 2nd CPReleaseContext (handles 1->0, erased from live set)");
+        CHECK(!pRelease(hp, 0) && GetLastError() == (DWORD)NTE_BAD_UID,
+              "C1a: 3rd CPReleaseContext rejected while hash alive (no UAF)");
+        /* Hash still holds internal provider ref and can sign + cleanly destroy */
+        BYTE sig[256]; DWORD sl = sizeof sig;
+        CHECK(CryptSignHashW(hh, AT_SIGNATURE, NULL, 0, sig, &sl) && sl == 128,
+              "C1a: CryptSignHashW still works after provider handle released");
+        CHECK(CryptDestroyKey(hk), "C1a: CryptDestroyKey");
+        CHECK(CryptDestroyHash(hh), "C1a: CryptDestroyHash frees last provider ref cleanly");
+    }
+
+    /* C1b: Multi-threaded concurrent CPDestroyKey / CPDestroyHash / CPGet*Param stress */
+    {
+        HCRYPTPROV hp = 0;
+        CHECK(pAcquire(&hp, NULL, CRYPT_VERIFYCONTEXT, NULL) && hp, "C1b: acquire");
+        CspRaceCtx rc;
+        memset(&rc, 0, sizeof rc);
+        rc.pDestroyKey = pDestroyKey;
+        rc.pGetKeyParam = pGetKeyParam;
+        rc.pDestroyHash = pDestroyHash;
+        rc.pGetHashParam = pGetHashParam;
+        rc.hProv = hp;
+        HANDLE th[2];
+        th[0] = CreateThread(NULL, 0, csp_race_worker, &rc, 0, NULL);
+        th[1] = CreateThread(NULL, 0, csp_race_worker, &rc, 0, NULL);
+        const int iters = 64;
+        for (int i = 1; i <= iters; i++) {
+            HCRYPTKEY k = 0; HCRYPTHASH h = 0;
+            pGenKey(hp, CALG_AES_128, 0, &k);
+            pCreateHash(hp, CALG_SHA_256, 0, 0, &h);
+            rc.cur_key = k;
+            rc.cur_hash = h;
+            InterlockedExchange(&rc.phase, i);
+            DWORD dw = 0, dl = sizeof dw;
+            pGetKeyParam(hp, k, KP_ALGID, (BYTE *)&dw, &dl, 0);
+            if (pDestroyKey(hp, k)) InterlockedIncrement(&rc.key_destroys);
+            dl = sizeof dw;
+            pGetHashParam(hp, h, HP_HASHSIZE, (BYTE *)&dw, &dl, 0);
+            if (pDestroyHash(hp, h)) InterlockedIncrement(&rc.hash_destroys);
+        }
+        InterlockedExchange(&rc.stop, 1);
+        WaitForMultipleObjects(2, th, TRUE, 5000);
+        CloseHandle(th[0]); CloseHandle(th[1]);
+        CHECK(rc.key_destroys == iters && rc.hash_destroys == iters,
+              "C1b: concurrent destroy exact-once (keys=%ld/%d hashes=%ld/%d)",
+              rc.key_destroys, iters, rc.hash_destroys, iters);
+        CHECK(pRelease(hp, 0), "C1b: release");
+    }
+
+    /* H1: Bad/unmapped output/in-out buffer probes on all 7 CP* functions */
+    {
+        BYTE *bad = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad != NULL, "H1: VirtualAlloc PAGE_NOACCESS");
+        HCRYPTPROV hp = 0; HCRYPTKEY hSig = 0, hAes = 0; HCRYPTHASH hh = 0;
+        CHECK(pAcquire(&hp, NULL, CRYPT_VERIFYCONTEXT, NULL) && hp, "H1: acquire");
+        CHECK(pGenKey(hp, AT_SIGNATURE, (1024u << 16) | CRYPT_EXPORTABLE, &hSig), "H1: gen RSA");
+        CHECK(pGenKey(hp, CALG_AES_128, CRYPT_EXPORTABLE, &hAes), "H1: gen AES");
+        CHECK(pCreateHash(hp, CALG_SHA_256, 0, 0, &hh) && pHashData(hp, hh, (const BYTE *)"h1", 2, 0), "H1: hash");
+        if (bad) {
+            DWORD len = 256;
+            CHECK(!pGetProvParam(hp, PP_NAME, bad, &len, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPGetProvParam bad pbData rejected");
+            len = 512;
+            CHECK(!pExportKey(hp, hSig, 0, PUBLICKEYBLOB, 0, bad, &len) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPExportKey(PUBLICKEYBLOB) bad pbData rejected");
+            len = 64;
+            CHECK(!pExportKey(hp, hAes, 0, PLAINTEXTKEYBLOB, 0, bad, &len) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPExportKey(PLAINTEXTKEYBLOB) bad pbData rejected");
+            len = 16;
+            CHECK(!pGetKeyParam(hp, hAes, KP_ALGID, bad, &len, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPGetKeyParam bad pbData rejected");
+            len = 16;
+            CHECK(!pGetHashParam(hp, hh, HP_HASHSIZE, bad, &len, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPGetHashParam(HP_HASHSIZE) bad pbData rejected");
+            len = 64;
+            CHECK(!pGetHashParam(hp, hh, HP_HASHVAL, bad, &len, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPGetHashParam(HP_HASHVAL) bad pbData rejected");
+            len = 256;
+            CHECK(!pSignHash(hp, hh, AT_SIGNATURE, NULL, 0, bad, &len) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPSignHash bad pbSignature rejected");
+            len = 16;
+            CHECK(!pEncrypt(hp, hAes, 0, TRUE, 0, bad, &len, 64) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPEncrypt bad pbData rejected");
+            len = 16;
+            CHECK(!pDecrypt(hp, hAes, 0, TRUE, 0, bad, &len) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H1: CPDecrypt bad pbData rejected");
+            /* Hash still valid after rejected HP_HASHVAL probe */
+            BYTE dig[32]; len = sizeof dig;
+            CHECK(pGetHashParam(hp, hh, HP_HASHVAL, dig, &len, 0) && len == 32,
+                  "H1: hash still intact after rejected probe");
+            VirtualFree(bad, 0, MEM_RELEASE);
+        }
+        /* L2: CPSetKeyParam rejects KP_IV and KP_MODE on RSA keys */
+        BYTE iv[16] = { 1 }; DWORD mode = CRYPT_MODE_CBC;
+        CHECK(!pSetKeyParam(hp, hSig, KP_IV, iv, 0) && GetLastError() == (DWORD)NTE_BAD_TYPE,
+              "L2: CPSetKeyParam(RSA, KP_IV) -> NTE_BAD_TYPE");
+        CHECK(!pSetKeyParam(hp, hSig, KP_MODE, (const BYTE *)&mode, 0) && GetLastError() == (DWORD)NTE_BAD_TYPE,
+              "L2: CPSetKeyParam(RSA, KP_MODE) -> NTE_BAD_TYPE");
+        pDestroyHash(hp, hh); pDestroyKey(hp, hAes); pDestroyKey(hp, hSig); pRelease(hp, 0);
+    }
+
+    /* M1: Partial CRYPT_VERIFYCONTEXT bits & CRYPT_NEWKEYSET|CRYPT_DELETEKEYSET rejected */
+    {
+        HCRYPTPROV hp = 0;
+        CHECK(!pAcquire(&hp, NULL, 0x10000000u, NULL) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+              "M1: partial CRYPT_VERIFYCONTEXT 0x10000000 -> NTE_BAD_FLAGS");
+        CHECK(!pAcquire(&hp, NULL, 0x80000000u, NULL) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+              "M1: partial CRYPT_VERIFYCONTEXT 0x80000000 -> NTE_BAD_FLAGS");
+        CHECK(!pAcquire(&hp, "tt_m1_cont", CRYPT_NEWKEYSET | CRYPT_DELETEKEYSET, NULL) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+              "M1: CRYPT_NEWKEYSET|CRYPT_DELETEKEYSET -> NTE_BAD_FLAGS");
+    }
+
+    /* L1: rsabase v3 VTableProvStruc with dwProvType=PROV_RSA_FULL, pszProvName=NULL keeps Base Provider */
+    {
+        pCPAcquireContext_t pBaseAcq = (pCPAcquireContext_t)GetProcAddress(rsabase, "CPAcquireContext");
+        pCPGetProvParam_t pBaseGet = (pCPGetProvParam_t)GetProcAddress(rsabase, "CPGetProvParam");
+        pCPReleaseContext_t pBaseRel = (pCPReleaseContext_t)GetProcAddress(rsabase, "CPReleaseContext");
+        VTABLE_PROV_STRUC_A_T vt;
+        memset(&vt, 0, sizeof vt);
+        vt.Version = 3;
+        vt.dwProvType = PROV_RSA_FULL;
+        vt.pszProvName = NULL;
+        HCRYPTPROV hp = 0;
+        CHECK(pBaseAcq(&hp, NULL, CRYPT_VERIFYCONTEXT, &vt) && hp, "L1: rsabase v3 dwProvType=1");
+        char pname[128] = { 0 }; DWORD plen = sizeof pname;
+        CHECK(pBaseGet(hp, PP_NAME, (BYTE *)pname, &plen, 0) &&
+              strcmp(pname, "Microsoft Base Cryptographic Provider v1.0") == 0,
+              "L1: rsabase v3 keeps Base Provider default (got '%s')", pname);
+        pBaseRel(hp, 0);
+    }
+
+    /* L4: ANSI vs Wide container interoperability in CPAcquireContext / CPAcquireContextW */
+    {
+        char cname_a[64]; WCHAR cname_w[64];
+        snprintf(cname_a, sizeof cname_a, "tt_csp_l4_%lu", (unsigned long)GetCurrentProcessId());
+        swprintf(cname_w, 64, L"tt_csp_l4_%lu", (unsigned long)GetCurrentProcessId());
+        pAcquireW(NULL, cname_w, CRYPT_DELETEKEYSET, NULL);
+        HCRYPTPROV hpA = 0, hpW = 0;
+        CHECK(pAcquire(&hpA, cname_a, CRYPT_NEWKEYSET, NULL) && hpA, "L4: create container via ANSI CPAcquireContext");
+        CHECK(pAcquireW(&hpW, cname_w, 0, NULL) && hpW, "L4: reopen container via Wide CPAcquireContextW");
+        if (hpA) pRelease(hpA, 0);
+        if (hpW) pRelease(hpW, 0);
+        CHECK(pAcquireW(NULL, cname_w, CRYPT_DELETEKEYSET, NULL), "L4: delete container via Wide CPAcquireContextW(NULL phProv)");
+    }
+
+    FreeLibrary(rsabase);
+    FreeLibrary(rsaenh);
+}
+
 typedef struct HSTRING__ *HSTRING_T;
 typedef void (WINAPI *GameUICompletionRoutine_T)(HRESULT returnCode, void *context);
 typedef void (WINAPI *PlayerPickerUICompletionRoutine_T)(HRESULT returnCode, void *context,
@@ -3364,7 +3601,10 @@ typedef struct {
     int profile_calls;
     HRESULT profile_hr;
     HRESULT (WINAPI *show_profile)(HSTRING_T, GameUICompletionRoutine_T, void *);
+    HRESULT (WINAPI *process_ui)(BOOL);
     int chain_remaining;
+    char order[16];
+    int order_len;
 } GamingUiTestCtx;
 
 static void WINAPI test_picker_cb(HRESULT hr, void *ctx, const HSTRING_T *xuids, size_t count)
@@ -3385,6 +3625,22 @@ static void WINAPI test_profile_cb(HRESULT hr, void *ctx)
         c->chain_remaining--;
         c->show_profile(NULL, test_profile_cb, c);
     }
+}
+
+static void WINAPI test_nested_a_cb(HRESULT hr, void *ctx)
+{
+    (void)hr;
+    GamingUiTestCtx *c = (GamingUiTestCtx *)ctx;
+    if (c->order_len < 15) c->order[c->order_len++] = 'A';
+    if (c->process_ui) c->process_ui(TRUE);
+    if (c->order_len < 15) c->order[c->order_len++] = 'a';
+}
+
+static void WINAPI test_nested_b_cb(HRESULT hr, void *ctx)
+{
+    (void)hr;
+    GamingUiTestCtx *c = (GamingUiTestCtx *)ctx;
+    if (c->order_len < 15) c->order[c->order_len++] = 'B';
 }
 
 static void test_gamingtcui(void)
@@ -3462,6 +3718,15 @@ static void test_gamingtcui(void)
     CHECK(ctx.profile_calls == 2 && ctx.profile_hr == S_OK,
           "ShowProfileCardUI + re-entrant completion ran unlocked (calls=%d)", ctx.profile_calls);
 
+    /* L5: Nested ProcessPendingGameUI(TRUE) drains queued B before A returns */
+    ctx.process_ui = pProcess;
+    ctx.order_len = 0;
+    memset(ctx.order, 0, sizeof ctx.order);
+    CHECK(pProfile(hXuid1, test_nested_a_cb, &ctx) == S_OK && pProfile(hXuid2, test_nested_b_cb, &ctx) == S_OK,
+          "L5: enqueue [A, B]");
+    CHECK(pProcess(TRUE) == S_OK && strcmp(ctx.order, "ABa") == 0,
+          "L5: nested ProcessPendingGameUI(TRUE) drained B inside A (order='%s')", ctx.order);
+
     /* CheckGamingPrivilegeSilently */
     CHECK(pCheckPriv(254, hScope, hPolicy, NULL) == E_POINTER,
           "CheckGamingPrivilegeSilently NULL hasPrivilege -> E_POINTER");
@@ -3494,6 +3759,7 @@ int main(void)
     test_cryptxml();
     test_csp_dll("rsaenh.dll", PROV_RSA_AES);
     test_csp_dll("rsabase.dll", PROV_RSA_FULL);
+    test_csp_review_regressions();
     test_gamingtcui();
 
     RemoveDirectoryW(tmp_dir);
