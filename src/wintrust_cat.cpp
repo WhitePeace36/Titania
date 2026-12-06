@@ -78,6 +78,15 @@ struct CRYPTCATMEMBER_ {
     BLOB sEncodedIndirectData;
     BLOB sEncodedMemberInfo;
 };
+struct CRYPTCATCDF_ {
+    DWORD cbStruct;
+    HANDLE hFile;
+    DWORD dwCurFilePos;
+    DWORD dwLastMemberOffset;
+    BOOL fEOF;
+    WCHAR *pwszResultDir;
+    HANDLE hCATStore;
+};
 struct CRYPT_TRUST_REG_ENTRY_ {
     DWORD cbStruct;
     WCHAR *pwszDLLName;
@@ -122,6 +131,108 @@ struct CRYPT_PROVIDER_FUNCTIONS_ {
 #pragma pack(pop)
 
 static_assert(sizeof(CATALOG_INFO_) == 4 + MAX_PATH_ * 2, "CATALOG_INFO size");
+static_assert(sizeof(CRYPTCATCDF_) == (TT_64 ? 48 : 28), "CRYPTCATCDF size");
+static_assert(offsetof(CRYPTCATCDF_, cbStruct) == 0);
+static_assert(offsetof(CRYPTCATCDF_, hFile) == (TT_64 ? 8 : 4));
+static_assert(offsetof(CRYPTCATCDF_, dwCurFilePos) == (TT_64 ? 16 : 8));
+static_assert(offsetof(CRYPTCATCDF_, dwLastMemberOffset) == (TT_64 ? 20 : 12));
+static_assert(offsetof(CRYPTCATCDF_, fEOF) == (TT_64 ? 24 : 16));
+static_assert(offsetof(CRYPTCATCDF_, pwszResultDir) == (TT_64 ? 32 : 20));
+static_assert(offsetof(CRYPTCATCDF_, hCATStore) == (TT_64 ? 40 : 24));
+
+typedef void (WINAPI *PFN_CDF_PARSE_ERROR_CALLBACK_)(DWORD dwErrorArea, DWORD dwLocalError, WCHAR *pwszLine);
+
+constexpr DWORD CRYPTCAT_E_AREA_HEADER_           = 0x00000000;
+constexpr DWORD CRYPTCAT_E_AREA_MEMBER_           = 0x00010000;
+constexpr DWORD CRYPTCAT_E_AREA_ATTRIBUTE_        = 0x00020000;
+constexpr DWORD CRYPTCAT_E_CDF_UNSUPPORTED_       = 0x00000001;
+constexpr DWORD CRYPTCAT_E_CDF_DUPLICATE_         = 0x00000002;
+constexpr DWORD CRYPTCAT_E_CDF_TAGNOTFOUND_       = 0x00000004;
+constexpr DWORD CRYPTCAT_E_CDF_MEMBER_FILE_PATH_  = 0x00010001;
+constexpr DWORD CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_ = 0x00020002;
+constexpr DWORD CRYPTCAT_E_CDF_ATTR_TYPECOMBO_    = 0x00020004;
+
+constexpr DWORD CRYPTCAT_ATTR_NAMEASCII_          = 0x00000001;
+constexpr DWORD CRYPTCAT_ATTR_NAMEOBJID_          = 0x00000002;
+constexpr DWORD CRYPTCAT_ATTR_DATAASCII_          = 0x00010000;
+constexpr DWORD CRYPTCAT_ATTR_DATAOBJID_          = 0x00020000;
+constexpr DWORD CRYPTCAT_ATTR_AUTHENTICATED_      = 0x10000000;
+constexpr DWORD CRYPTCAT_ATTR_UNAUTHENTICATED_    = 0x20000000;
+
+constexpr DWORD CATCDF_MAGIC       = 0x46444343;
+constexpr size_t MAX_CDF_FILE_BYTES = 4 * 1024 * 1024;
+constexpr size_t MAX_CDF_LINES      = 65536;
+constexpr size_t MAX_CDF_CAT_ATTRS  = 4096;
+
+struct CdfRawAttr {
+    std::string value;
+    std::string full_line;
+};
+struct CdfMemberEntry {
+    std::string tag;
+    std::string file_path;
+    DWORD offset = 0;
+};
+struct CatCdf {
+    CRYPTCATCDF_ pub{};
+    DWORD magic = CATCDF_MAGIC;
+    std::vector<WCHAR> result_dir_w;
+    std::vector<CdfRawAttr> raw_cat_attrs;
+    std::vector<CRYPTCATATTRIBUTE_ *> emitted_attrs;
+    size_t next_raw_attr = 0;
+    std::vector<CdfMemberEntry> members;
+};
+
+pthread_mutex_t catcdf_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<CatCdf *> *g_cat_cdfs;
+
+CatCdf *find_cat_cdf_locked(CRYPTCATCDF_ *p)
+{
+    if (!p || !g_cat_cdfs) return nullptr;
+    for (CatCdf *c : *g_cat_cdfs) if (&c->pub == p) return c;
+    return nullptr;
+}
+
+std::string cdf_trim(const std::string &s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
+    return s.substr(a, b - a);
+}
+
+void invoke_cdf_error(PFN_CDF_PARSE_ERROR_CALLBACK_ cb, DWORD area, DWORD code, const std::string &line)
+{
+    if (!cb || !tt_mem_readable((const void *)cb, 1)) return;
+    std::vector<WCHAR> w = u2w(line);
+    cb(area, code, w.data());
+}
+
+bool cdf_parse_u32(const std::string &s, DWORD &out)
+{
+    if (s.empty() || s[0] == '-' || s[0] == '+' || isspace((unsigned char)s[0])) return false;
+    errno = 0;
+    char *end = nullptr;
+    unsigned long v = strtoul(s.c_str(), &end, 0);
+    if (errno == ERANGE || !end || *end != '\0' || v > 0xFFFFFFFFul) return false;
+    out = (DWORD)v;
+    return true;
+}
+
+bool cdf_is_abs_path(const std::string &p)
+{
+    if (p.empty()) return false;
+    if (p[0] == '\\' || p[0] == '/') return true;
+    return p.size() >= 2 && isalpha((unsigned char)p[0]) && p[1] == ':';
+}
+
+std::string cdf_join_path(const std::string &dir, const std::string &name)
+{
+    if (dir.empty()) return name;
+    char last = dir.back();
+    if (last == '\\' || last == '/') return dir + name;
+    return dir + "\\" + name;
+}
 
 int asn1_len(const ASN1_STRING *a)
 {
@@ -1943,12 +2054,334 @@ static WINAPI BOOL tt_CryptCATPersistStore(HANDLE hCatalog)
     return TRUE;
 }
 
+/* ---- Catalog Definition File (.cdf) APIs ---- */
+static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARSE_ERROR_CALLBACK_ pfnParseError)
+{
+    if (!pwszFilePath) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t path_len = 0;
+    if (!tt_safe_wcsnlen(pwszFilePath, 32768, &path_len) || path_len == 0 || path_len >= 32768) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    std::vector<WCHAR> path_copy(path_len + 1, 0);
+    memcpy(path_copy.data(), pwszFilePath, path_len * sizeof(WCHAR));
+
+    typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
+    typedef BOOL (WINAPI *read_file_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *close_handle_t)(HANDLE);
+    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
+    auto fn_read = (read_file_t)tt_builtin_lookup("kernel32", "ReadFile");
+    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!fn_create || !fn_size || !fn_read || !fn_close) {
+        tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+        return nullptr;
+    }
+
+    HANDLE hf = fn_create(path_copy.data(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
+                          nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (!hf || hf == (HANDLE)(intptr_t)-1) return nullptr;
+
+    int64_t fsz = 0;
+    if (!fn_size(hf, &fsz) || fsz < 0 || (uint64_t)fsz > MAX_CDF_FILE_BYTES) {
+        fn_close(hf);
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+
+    std::vector<BYTE> raw((size_t)fsz);
+    size_t total_read = 0;
+    while (total_read < raw.size()) {
+        DWORD chunk = (DWORD)std::min<size_t>(raw.size() - total_read, 65536u);
+        DWORD got = 0;
+        if (!fn_read(hf, raw.data() + total_read, chunk, &got, nullptr)) {
+            fn_close(hf);
+            tt_set_last_error(ERROR_INVALID_DATA);
+            return nullptr;
+        }
+        if (got == 0) break;
+        total_read += got;
+    }
+    raw.resize(total_read);
+
+    std::string text;
+    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        size_t wcnt = (raw.size() - 2) / 2;
+        std::vector<WCHAR> wbuf(wcnt + 1, 0);
+        for (size_t i = 0; i < wcnt; i++)
+            wbuf[i] = (WCHAR)(raw[2 + i * 2] | (raw[2 + i * 2 + 1] << 8));
+        text = w2u(wbuf.data());
+    } else {
+        size_t start = (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) ? 3 : 0;
+        text.assign((const char *)raw.data() + start, raw.size() - start);
+    }
+
+    enum CdfSection { SEC_NONE, SEC_HEADER, SEC_FILES, SEC_OTHER };
+    CdfSection sec = SEC_NONE;
+    std::string cat_name, result_dir;
+    DWORD pub_ver = 0x100, enc_type = 0x10001, open_flags = 1 /* CRYPTCAT_OPEN_CREATENEW */;
+    DWORD last_member_offset = 0;
+    std::vector<CdfRawAttr> raw_cat_attrs;
+    std::vector<CdfMemberEntry> members;
+
+    size_t pos = 0, line_count = 0;
+    while (pos < text.size() && line_count < MAX_CDF_LINES) {
+        size_t line_off = pos;
+        size_t nl = text.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        std::string line = cdf_trim(text.substr(pos, end - pos));
+        pos = (nl == std::string::npos) ? text.size() : nl + 1;
+        line_count++;
+
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            std::string sname = cdf_trim(line.substr(1, line.size() - 2));
+            if (!strcasecmp(sname.c_str(), "CatalogHeader")) sec = SEC_HEADER;
+            else if (!strcasecmp(sname.c_str(), "CatalogFiles")) sec = SEC_FILES;
+            else sec = SEC_OTHER;
+            continue;
+        }
+
+        if (sec == SEC_HEADER) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) {
+                invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+                continue;
+            }
+            std::string key = cdf_trim(line.substr(0, eq));
+            std::string val = cdf_trim(line.substr(eq + 1));
+            if (key.empty()) {
+                invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+                continue;
+            }
+            if (!strcasecmp(key.c_str(), "Name")) {
+                if (!cat_name.empty())
+                    invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_DUPLICATE_, line);
+                else if (val.empty())
+                    invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_TAGNOTFOUND_, line);
+                else
+                    cat_name = val;
+            } else if (!strcasecmp(key.c_str(), "ResultDir")) {
+                result_dir = val;
+            } else if (!strcasecmp(key.c_str(), "PublicVersion")) {
+                DWORD v = 0;
+                if (cdf_parse_u32(val, v)) {
+                    if (v == 1) pub_ver = 0x100;
+                    else if (v == 2) pub_ver = 0x200;
+                    else if (v != 0) pub_ver = v;
+                } else {
+                    invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+                }
+            } else if (!strcasecmp(key.c_str(), "CatalogVersion")) {
+                DWORD v = 0;
+                if (cdf_parse_u32(val, v) && (v == 1 || v == 2))
+                    pub_ver = (v == 2) ? 0x200 : 0x100;
+                else
+                    invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+            } else if (!strcasecmp(key.c_str(), "EncodingType")) {
+                DWORD v = 0;
+                if (cdf_parse_u32(val, v) && v != 0) enc_type = v;
+                else invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+            } else if (!strcasecmp(key.c_str(), "PageHashes")) {
+                if (!strcasecmp(val.c_str(), "true") || val == "1")
+                    open_flags = (open_flags & ~0x00010000u) | 0x00020000u;
+                else if (!strcasecmp(val.c_str(), "false") || val == "0")
+                    open_flags = (open_flags & ~0x00020000u) | 0x00010000u;
+                else
+                    invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+            } else if (!strcasecmp(key.c_str(), "HashAlgorithms")) {
+                if (strcasecmp(val.c_str(), "SHA1") && strcasecmp(val.c_str(), "SHA256") &&
+                    strcasecmp(val.c_str(), "SHA384") && strcasecmp(val.c_str(), "SHA512"))
+                    invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_UNSUPPORTED_, line);
+            } else if (!strncasecmp(key.c_str(), "CATATTR", 7) && key.size() > 7) {
+                if (raw_cat_attrs.size() < MAX_CDF_CAT_ATTRS)
+                    raw_cat_attrs.push_back(CdfRawAttr{ val, line });
+            }
+        } else if (sec == SEC_FILES) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) {
+                invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_MEMBER_, CRYPTCAT_E_CDF_MEMBER_FILE_PATH_, line);
+                continue;
+            }
+            std::string tag = cdf_trim(line.substr(0, eq));
+            std::string fpath = cdf_trim(line.substr(eq + 1));
+            if (tag.empty() || fpath.empty()) {
+                invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_MEMBER_, CRYPTCAT_E_CDF_MEMBER_FILE_PATH_, line);
+                continue;
+            }
+            last_member_offset = (DWORD)line_off;
+            members.push_back(CdfMemberEntry{ std::move(tag), std::move(fpath), (DWORD)line_off });
+        }
+    }
+
+    if (cat_name.empty()) {
+        invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_HEADER_, CRYPTCAT_E_CDF_TAGNOTFOUND_, "Name");
+        fn_close(hf);
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+
+    std::string full_cat;
+    if (cdf_is_abs_path(cat_name)) {
+        full_cat = cat_name;
+    } else if (!result_dir.empty()) {
+        full_cat = cdf_join_path(result_dir, cat_name);
+    } else {
+        std::string cdf8 = w2u(path_copy.data());
+        size_t sep = cdf8.find_last_of("\\/");
+        full_cat = (sep == std::string::npos) ? cat_name : cdf_join_path(cdf8.substr(0, sep), cat_name);
+    }
+
+    std::vector<WCHAR> full_cat_w = u2w(full_cat);
+    HANDLE hcat = tt_CryptCATOpen(full_cat_w.data(), open_flags, 0, pub_ver, enc_type);
+    if (!hcat || hcat == (HANDLE)(intptr_t)-1) {
+        DWORD saved = tt_get_last_error();
+        fn_close(hf);
+        tt_set_last_error(saved ? saved : 110 /* ERROR_OPEN_FAILED */);
+        return nullptr;
+    }
+
+    CatCdf *cdf = new CatCdf();
+    if (!result_dir.empty()) cdf->result_dir_w = u2w(result_dir);
+    cdf->raw_cat_attrs = std::move(raw_cat_attrs);
+    cdf->members = std::move(members);
+    cdf->pub.cbStruct = sizeof(CRYPTCATCDF_);
+    cdf->pub.hFile = hf;
+    cdf->pub.dwCurFilePos = (DWORD)raw.size();
+    cdf->pub.dwLastMemberOffset = last_member_offset;
+    cdf->pub.fEOF = cdf->members.empty() ? TRUE : FALSE;
+    cdf->pub.pwszResultDir = cdf->result_dir_w.empty() ? nullptr : cdf->result_dir_w.data();
+    cdf->pub.hCATStore = hcat;
+
+    {
+        tt::ScopedLock l(catcdf_lock);
+        if (!g_cat_cdfs) g_cat_cdfs = new std::vector<CatCdf *>();
+        g_cat_cdfs->push_back(cdf);
+    }
+    TT_TRACE("CryptCATCDFOpen(%s) -> %p (cat=%s, attrs=%zu, members=%zu)\n",
+             w2u(path_copy.data()).c_str(), &cdf->pub, full_cat.c_str(),
+             cdf->raw_cat_attrs.size(), cdf->members.size());
+    return &cdf->pub;
+}
+
+static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
+{
+    if (!pCDF) return fail(ERROR_INVALID_PARAMETER);
+    CatCdf *cdf = nullptr;
+    {
+        tt::ScopedLock l(catcdf_lock);
+        if (g_cat_cdfs) {
+            for (auto it = g_cat_cdfs->begin(); it != g_cat_cdfs->end(); ++it) {
+                if (&(*it)->pub == pCDF) { cdf = *it; g_cat_cdfs->erase(it); break; }
+            }
+        }
+    }
+    if (!cdf) return fail(ERROR_INVALID_PARAMETER);
+
+    if (cdf->pub.hCATStore && cdf->pub.hCATStore != (HANDLE)(intptr_t)-1)
+        tt_CryptCATClose(cdf->pub.hCATStore);
+    if (cdf->pub.hFile && cdf->pub.hFile != (HANDLE)(intptr_t)-1) {
+        typedef BOOL (WINAPI *close_handle_t)(HANDLE);
+        auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        if (fn_close) fn_close(cdf->pub.hFile);
+    }
+    tt::kill_magic(cdf->magic);
+    delete cdf;
+    return TRUE;
+}
+
+static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumCatAttributes(CRYPTCATCDF_ *pCDF, CRYPTCATATTRIBUTE_ *pPrevAttr,
+                                                                  PFN_CDF_PARSE_ERROR_CALLBACK_ pfnParseError)
+{
+    if (!pCDF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+
+    for (;;) {
+        CdfRawAttr raw_entry;
+        HANDLE hcat = nullptr;
+        {
+            tt::ScopedLock l(catcdf_lock);
+            CatCdf *cdf = find_cat_cdf_locked(pCDF);
+            if (!cdf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            if (!pPrevAttr) {
+                if (!cdf->emitted_attrs.empty()) return cdf->emitted_attrs[0];
+            } else {
+                bool found = false;
+                for (size_t i = 0; i < cdf->emitted_attrs.size(); i++) {
+                    if (cdf->emitted_attrs[i] == pPrevAttr) {
+                        found = true;
+                        if (i + 1 < cdf->emitted_attrs.size()) return cdf->emitted_attrs[i + 1];
+                        break;
+                    }
+                }
+                if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            }
+            if (cdf->next_raw_attr >= cdf->raw_cat_attrs.size()) return nullptr;
+            raw_entry = cdf->raw_cat_attrs[cdf->next_raw_attr++];
+            hcat = cdf->pub.hCATStore;
+        }
+
+        const std::string &s = raw_entry.value;
+        size_t c1 = s.find(':');
+        size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(':', c1 + 1);
+        if (c1 == std::string::npos || c2 == std::string::npos) {
+            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_, raw_entry.full_line);
+            continue;
+        }
+        std::string type_str = cdf_trim(s.substr(0, c1));
+        std::string tag_str = cdf_trim(s.substr(c1 + 1, c2 - c1 - 1));
+        std::string val_str = s.substr(c2 + 1);
+        if (type_str.empty() || tag_str.empty()) {
+            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_, raw_entry.full_line);
+            continue;
+        }
+
+        DWORD attr_type = 0;
+        bool type_ok = cdf_parse_u32(type_str, attr_type) && attr_type != 0;
+        if (type_ok) {
+            bool both_auth = (attr_type & (CRYPTCAT_ATTR_AUTHENTICATED_ | CRYPTCAT_ATTR_UNAUTHENTICATED_)) ==
+                             (CRYPTCAT_ATTR_AUTHENTICATED_ | CRYPTCAT_ATTR_UNAUTHENTICATED_);
+            bool both_name = (attr_type & (CRYPTCAT_ATTR_NAMEASCII_ | CRYPTCAT_ATTR_NAMEOBJID_)) ==
+                             (CRYPTCAT_ATTR_NAMEASCII_ | CRYPTCAT_ATTR_NAMEOBJID_);
+            bool both_data = (attr_type & (CRYPTCAT_ATTR_DATAASCII_ | CRYPTCAT_ATTR_DATAOBJID_)) ==
+                             (CRYPTCAT_ATTR_DATAASCII_ | CRYPTCAT_ATTR_DATAOBJID_);
+            if (both_auth || both_name || both_data) type_ok = false;
+        }
+        if (!type_ok) {
+            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TYPECOMBO_, raw_entry.full_line);
+            continue;
+        }
+
+        std::vector<WCHAR> tag_w = u2w(tag_str);
+        std::vector<BYTE> val_bytes;
+        if (attr_type & CRYPTCAT_ATTR_DATAOBJID_) {
+            val_bytes.assign(val_str.begin(), val_str.end());
+            val_bytes.push_back(0);
+        } else {
+            std::vector<WCHAR> val_w = u2w(val_str);
+            val_bytes.resize(val_w.size() * sizeof(WCHAR));
+            memcpy(val_bytes.data(), val_w.data(), val_bytes.size());
+        }
+
+        CRYPTCATATTRIBUTE_ *attr = tt_CryptCATPutCatAttrInfo(
+            hcat, tag_w.data(), attr_type, (DWORD)val_bytes.size(), val_bytes.empty() ? nullptr : val_bytes.data());
+        if (!attr) return nullptr;
+
+        tt::ScopedLock l(catcdf_lock);
+        CatCdf *cdf = find_cat_cdf_locked(pCDF);
+        if (!cdf) return nullptr;
+        cdf->emitted_attrs.push_back(attr);
+        return attr;
+    }
+}
+
 TT_EXPORTS("wintrust", wintrust_cat,
     TT_X(CryptCATAdminAcquireContext), TT_X(CryptCATAdminAcquireContext2), TT_X(CryptCATAdminReleaseContext),
     TT_X(CryptCATAdminCalcHashFromFileHandle), TT_X(CryptCATAdminCalcHashFromFileHandle2),
     TT_X(CryptCATAdminAddCatalog), TT_X(CryptCATAdminRemoveCatalog), TT_X(CryptCATAdminResolveCatalogPath),
     TT_X(CryptCATAdminEnumCatalogFromHash), TT_X(CryptCATAdminReleaseCatalogContext), TT_X(CryptCATCatalogInfoFromContext),
     TT_X(IsCatalogFile), TT_X(CryptCATOpen), TT_X(CryptCATClose),
+    TT_X(CryptCATCDFOpen), TT_X(CryptCATCDFClose), TT_X(CryptCATCDFEnumCatAttributes),
     TT_X(CryptCATEnumerateMember), TT_X(CryptCATGetMemberInfo),
     TT_X(CryptCATEnumerateAttr), TT_X(CryptCATGetAttrInfo),
     TT_X(CryptCATEnumerateCatAttr), TT_X(CryptCATGetCatAttrInfo),
