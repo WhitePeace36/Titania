@@ -686,18 +686,286 @@ static BOOL close_custom(HANDLE h)
 
 /* ------------------------------------------------------------------ LSA policy */
 
-static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HANDLE *out)
+struct LSA_UNICODE_STRING_ {
+    WORD   Length;
+    WORD   MaximumLength;
+    WCHAR *Buffer;
+};
+static_assert(sizeof(LSA_UNICODE_STRING_) == (TT_64 ? 16 : 8), "LSA_UNICODE_STRING ABI size");
+
+static constexpr LONG ST_LSA_INVALID_HANDLE_         = (LONG)0xC0000008;
+static constexpr LONG ST_LSA_INVALID_PARAMETER_      = (LONG)0xC000000D;
+static constexpr LONG ST_LSA_OBJECT_NAME_NOT_FOUND_  = (LONG)0xC0000034;
+static constexpr LONG ST_LSA_INSUFFICIENT_RESOURCES_ = (LONG)0xC000009A;
+
+static pthread_mutex_t lsa_rights_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool lsa_handle_valid(HANDLE h)
 {
-    (void)system; (void)attrs; (void)access;
-    if (!out) return (LONG)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    *out = scm_handle('L');
+    if (!h) return false;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    return o && o->u.custom.kind == 'L';
+}
+
+static bool lsa_right_ieq(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static LONG lsa_validate_sid_subkey(const void *sid, std::u16string &subkey_out)
+{
+    if (!sid) return ST_LSA_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!probe_sid_read(sid, &pst)) return (LONG)pst;
+    if (!sid_valid(sid)) return ST_LSA_INVALID_PARAMETER_;
+    char *s = sid_string(sid);
+    if (!s) return ST_LSA_INSUFFICIENT_RESOURCES_;
+    subkey_out = u"SYSTEM\\CurrentControlSet\\Control\\Lsa\\AccountRights\\";
+    for (const char *p = s; *p; p++) subkey_out.push_back((char16_t)(unsigned char)*p);
+    free(s);
     return 0;
 }
-static WINAPI LONG tt_LsaClose(HANDLE h) { close_custom(h); return 0; }
+
+static LONG lsa_parse_rights_array(const void *rights_in, ULONG count, std::vector<std::u16string> &out)
+{
+    out.clear();
+    if (!rights_in || count == 0 || count > 4096) return ST_LSA_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(rights_in, (size_t)count * sizeof(LSA_UNICODE_STRING_), &pst))
+        return (LONG)pst;
+    const auto *arr = (const LSA_UNICODE_STRING_ *)rights_in;
+    out.reserve(count);
+    for (ULONG i = 0; i < count; i++) {
+        LSA_UNICODE_STRING_ u{};
+        memcpy(&u, arr + i, sizeof u);
+        if (u.Length == 0 || (u.Length & 1u) != 0 || u.Length > u.MaximumLength || !u.Buffer)
+            return ST_LSA_INVALID_PARAMETER_;
+        if (!tt_probe_read_range(u.Buffer, u.Length, &pst))
+            return (LONG)pst;
+        size_t chars = u.Length / 2;
+        std::u16string s(chars, u'\0');
+        memcpy(s.data(), u.Buffer, u.Length);
+        /* Reject embedded NULs so REG_MULTI_SZ serialization stays unambiguous */
+        if (s.find(u'\0') != std::u16string::npos) return ST_LSA_INVALID_PARAMETER_;
+        out.push_back(std::move(s));
+    }
+    return 0;
+}
+
+static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u16string> &out)
+{
+    out.clear();
+    tt_reg_system reg_sys_;
+    typedef LONG (WINAPI *open_t)(HANDLE, const char16_t *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *query_t)(HANDLE, const char16_t *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto reg_open  = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!reg_open || !reg_query || !reg_close) return false;
+
+    HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
+    HANDLE hk = NULL;
+    if (reg_open(hklm, subkey.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk)
+        return false;
+
+    DWORD type = 0, cb = 0;
+    LONG r = reg_query(hk, u"Rights", NULL, &type, NULL, &cb);
+    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2 || cb > 1024 * 1024) {
+        reg_close(hk);
+        return false;
+    }
+    std::vector<BYTE> raw(cb);
+    r = reg_query(hk, u"Rights", NULL, &type, raw.data(), &cb);
+    reg_close(hk);
+    if (r != 0 || type != 7 || cb < 2) return false;
+
+    size_t nw = cb / 2;
+    const char16_t *w = (const char16_t *)raw.data();
+    size_t i = 0;
+    while (i < nw) {
+        size_t j = i;
+        while (j < nw && w[j] != u'\0') j++;
+        if (j == i) break;
+        out.emplace_back(w + i, j - i);
+        i = j + 1;
+    }
+    return !out.empty();
+}
+
+static bool lsa_reg_write_rights(const std::u16string &subkey, const std::vector<std::u16string> &list)
+{
+    tt_reg_system reg_sys_;
+    typedef LONG (WINAPI *create_t)(HANDLE, const char16_t *, DWORD, char16_t *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *set_t)(HANDLE, const char16_t *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto reg_create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto reg_set    = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto reg_close  = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!reg_create || !reg_set || !reg_close) return false;
+
+    HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
+    HANDLE hk = NULL;
+    if (reg_create(hklm, subkey.c_str(), 0, NULL, 0, 0x20006 /* KEY_WRITE */, NULL, &hk, NULL) != 0 || !hk)
+        return false;
+
+    std::vector<char16_t> multi;
+    for (const auto &s : list) {
+        multi.insert(multi.end(), s.begin(), s.end());
+        multi.push_back(u'\0');
+    }
+    multi.push_back(u'\0');
+    LONG r = reg_set(hk, u"Rights", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)multi.data(), (DWORD)(multi.size() * sizeof(char16_t)));
+    reg_close(hk);
+    return r == 0;
+}
+
+static void lsa_reg_delete_rights(const std::u16string &subkey)
+{
+    tt_reg_system reg_sys_;
+    typedef LONG (WINAPI *open_t)(HANDLE, const char16_t *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *delval_t)(HANDLE, const char16_t *);
+    typedef LONG (WINAPI *delkey_t)(HANDLE, const char16_t *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto reg_open   = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto reg_delval = (delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
+    auto reg_delkey = (delkey_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto reg_close  = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+
+    HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
+    if (reg_open && reg_delval && reg_close) {
+        HANDLE hk = NULL;
+        if (reg_open(hklm, subkey.c_str(), 0, 0x20006 /* KEY_WRITE */, &hk) == 0 && hk) {
+            reg_delval(hk, u"Rights");
+            reg_close(hk);
+        }
+    }
+    if (reg_delkey) reg_delkey(hklm, subkey.c_str());
+}
+
+static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HANDLE *out)
+{
+    (void)system; (void)attrs;
+    if (!out) return ST_LSA_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (LONG)pst;
+    *out = scm_handle('L', (intptr_t)access);
+    return 0;
+}
+static WINAPI LONG tt_LsaClose(HANDLE h)
+{
+    if (!lsa_handle_valid(h)) return ST_LSA_INVALID_HANDLE_;
+    return close_custom(h) ? 0 : ST_LSA_INVALID_HANDLE_;
+}
 static WINAPI LONG tt_LsaFreeMemory(void *p) { if (p) tt_heap_free(p); return 0; }
-static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n) { (void)pol; (void)sid; (void)rights; (void)n; return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */ }
-static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all, void *rights, ULONG n) { (void)pol; (void)sid; (void)all; (void)rights; (void)n; return (LONG)0xC0000022; }
-static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **rights, ULONG *n) { (void)pol; (void)sid; if (rights) *rights = NULL; if (n) *n = 0; return (LONG)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND: no rights */ }
+static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n)
+{
+    if (!lsa_handle_valid(pol)) return ST_LSA_INVALID_HANDLE_;
+    std::u16string subkey;
+    LONG st = lsa_validate_sid_subkey(sid, subkey);
+    if (st) return st;
+    std::vector<std::u16string> to_add;
+    st = lsa_parse_rights_array(rights, n, to_add);
+    if (st) return st;
+
+    tt::ScopedLock lk(lsa_rights_lock);
+    std::vector<std::u16string> cur;
+    lsa_reg_read_rights(subkey, cur);
+    for (const auto &r : to_add) {
+        bool exists = false;
+        for (const auto &e : cur) {
+            if (lsa_right_ieq(e, r)) { exists = true; break; }
+        }
+        if (!exists) cur.push_back(r);
+    }
+    if (!lsa_reg_write_rights(subkey, cur)) return ST_LSA_INSUFFICIENT_RESOURCES_;
+    return 0;
+}
+static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all, void *rights, ULONG n)
+{
+    if (!lsa_handle_valid(pol)) return ST_LSA_INVALID_HANDLE_;
+    std::u16string subkey;
+    LONG st = lsa_validate_sid_subkey(sid, subkey);
+    if (st) return st;
+    std::vector<std::u16string> to_rm;
+    if (!all) {
+        st = lsa_parse_rights_array(rights, n, to_rm);
+        if (st) return st;
+    }
+
+    tt::ScopedLock lk(lsa_rights_lock);
+    std::vector<std::u16string> cur;
+    if (!lsa_reg_read_rights(subkey, cur)) return ST_LSA_OBJECT_NAME_NOT_FOUND_;
+    if (all) {
+        lsa_reg_delete_rights(subkey);
+        return 0;
+    }
+    std::vector<std::u16string> kept;
+    kept.reserve(cur.size());
+    for (const auto &e : cur) {
+        bool drop = false;
+        for (const auto &r : to_rm) {
+            if (lsa_right_ieq(e, r)) { drop = true; break; }
+        }
+        if (!drop) kept.push_back(e);
+    }
+    if (kept.empty()) {
+        lsa_reg_delete_rights(subkey);
+    } else if (!lsa_reg_write_rights(subkey, kept)) {
+        return ST_LSA_INSUFFICIENT_RESOURCES_;
+    }
+    return 0;
+}
+static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **rights, ULONG *n)
+{
+    if (!rights || !n) return ST_LSA_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(rights, sizeof(void *), &pst)) return (LONG)pst;
+    if (!tt_probe_write_range(n, sizeof(ULONG), &pst)) return (LONG)pst;
+    *rights = NULL;
+    *n = 0;
+
+    if (!lsa_handle_valid(pol)) return ST_LSA_INVALID_HANDLE_;
+    std::u16string subkey;
+    LONG st = lsa_validate_sid_subkey(sid, subkey);
+    if (st) return st;
+
+    tt::ScopedLock lk(lsa_rights_lock);
+    std::vector<std::u16string> cur;
+    if (!lsa_reg_read_rights(subkey, cur) || cur.empty())
+        return ST_LSA_OBJECT_NAME_NOT_FOUND_;
+
+    size_t arr_bytes = cur.size() * sizeof(LSA_UNICODE_STRING_);
+    size_t str_bytes = 0;
+    for (const auto &s : cur) {
+        if (s.size() > 32766) return ST_LSA_INSUFFICIENT_RESOURCES_;
+        str_bytes += (s.size() + 1) * sizeof(WCHAR);
+    }
+    BYTE *buf = (BYTE *)tt_heap_alloc(arr_bytes + str_bytes, true);
+    if (!buf) return ST_LSA_INSUFFICIENT_RESOURCES_;
+
+    auto *arr = (LSA_UNICODE_STRING_ *)buf;
+    WCHAR *wp = (WCHAR *)(buf + arr_bytes);
+    for (size_t i = 0; i < cur.size(); i++) {
+        size_t len = cur[i].size();
+        memcpy(wp, cur[i].data(), len * sizeof(WCHAR));
+        wp[len] = 0;
+        arr[i].Length        = (WORD)(len * sizeof(WCHAR));
+        arr[i].MaximumLength = (WORD)((len + 1) * sizeof(WCHAR));
+        arr[i].Buffer        = wp;
+        wp += len + 1;
+    }
+    *rights = arr;
+    *n = (ULONG)cur.size();
+    return 0;
+}
 static WINAPI ULONG tt_LsaNtStatusToWinError(LONG st)
 {
     typedef ULONG (WINAPI *conv_t)(LONG);
