@@ -57,7 +57,6 @@ struct Gdi {
     HANDLE (WINAPI *CreateDIBSection)(HDC, const BIH_ *, UINT, void **, HANDLE, DWORD);
     HANDLE (WINAPI *SelectObject)(HDC, HANDLE);
     BOOL (WINAPI *DeleteObject)(HANDLE);
-    BOOL (WINAPI *GdiFlush)();
     HANDLE (WINAPI *CreateFileW)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     BOOL (WINAPI *ReadFile)(HANDLE, void *, DWORD, DWORD *, void *);
     BOOL (WINAPI *WriteFile)(HANDLE, const void *, DWORD, DWORD *, void *);
@@ -74,7 +73,7 @@ Gdi load_gdi()
     L("gdi32", SetWinMetaFileBits); L("gdi32", GetWinMetaFileBits); L("gdi32", DeleteMetaFile); L("gdi32", GetMetaFileW);
     L("gdi32", CreateEnhMetaFileW); L("gdi32", CloseEnhMetaFile); L("gdi32", StretchDIBits); L("gdi32", GetDeviceCaps);
     L("gdi32", CreateCompatibleDC); L("gdi32", DeleteDC); L("gdi32", CreateDIBSection); L("gdi32", SelectObject);
-    L("gdi32", DeleteObject); L("gdi32", GdiFlush); L("kernel32", CreateFileW); L("kernel32", ReadFile); L("kernel32", WriteFile);
+    L("gdi32", DeleteObject); L("kernel32", CreateFileW); L("kernel32", ReadFile); L("kernel32", WriteFile);
     L("kernel32", GetFileSizeEx); L("kernel32", CloseHandle);
 #undef L
     return G;
@@ -150,7 +149,6 @@ bool render(HANDLE emf, UINT w, UINT h, BYTE *out, INT stride)
         memset(bits[k], k ? 0xff : 0, (size_t)w * h * 4);
         HANDLE old = g.SelectObject(dc, dib[k]);
         g.PlayEnhMetaFile(dc, emf, &rc);
-        g.GdiFlush();
         g.SelectObject(dc, old);
     }
     if (ok)

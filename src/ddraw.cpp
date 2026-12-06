@@ -216,7 +216,6 @@ struct W32 {
     BOOL (WINAPI *DeleteObject)(HGDIOBJ);
     UINT (WINAPI *SetDIBColorTable)(HDC, UINT, UINT, const DWORD *);
     BOOL (WINAPI *BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
-    BOOL (WINAPI *GdiFlush)(void);
     HANDLE (WINAPI *CreateThread)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, const WCHAR *);
     BOOL (WINAPI *SetEvent)(HANDLE);
@@ -233,7 +232,7 @@ void w32_load()
 #define K(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("kernel32", #fn)
     U(GetDC); U(ReleaseDC); U(GetClientRect); U(ClientToScreen); U(IsWindow); U(GetWindowLongW); U(SetWindowLongW); U(GetWindowRect);
     U(SetWindowPos); U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
-    G(CreateDIBSection); G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt); G(GdiFlush);
+    G(CreateDIBSection); G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);
     K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle);
 #undef U
 #undef G
@@ -1784,7 +1783,6 @@ HRESULT SurfIface::ReleaseDC(HDC dc)
     Guard g;
     if (!s->dc_out) return DDERR_NODC;
     if (dc != s->st->dc) return DDERR_INVALIDPARAMS;
-    w32.GdiFlush();
     s->dc_out = false;
     s->uniq++;
     primary_damage(s, full_rect(s));
