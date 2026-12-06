@@ -20,6 +20,7 @@
  */
 #include "mf_d3d.h"
 #include "mf_attr.h"
+#include "wasapi_com.h"
 #include <algorithm>
 #include <deque>
 #include <time.h>
@@ -1821,41 +1822,18 @@ static WINAPI HRESULT tt_MFRequireProtectedEnvironment(IMFPresentationDescriptor
 
 /* ---- device source enumeration (MFEnumDeviceSources / MFCreateDeviceSource) */
 
-struct IMMDevice_mf;
-struct IMMDeviceCollection_mf;
-struct IPropertyStore_mf : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
-    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
-    virtual HRESULT WINAPI SetValue(const PROPERTYKEY &key, const PROPVARIANT &v) = 0;
-    virtual HRESULT WINAPI Commit() = 0;
-};
-struct IMMDevice_mf : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, PROPVARIANT *params, void **out) = 0;
-    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_mf **out) = 0;
-    virtual HRESULT WINAPI GetId(LPWSTR *id) = 0;
-    virtual HRESULT WINAPI GetState(DWORD *state) = 0;
-};
-struct IMMDeviceCollection_mf : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
-    virtual HRESULT WINAPI Item(UINT i, IMMDevice_mf **out) = 0;
-};
-struct IMMDeviceEnumerator_mf : tt::IUnknown {
-    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_mf **out) = 0;
-    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_mf **out) = 0;
-    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_mf **out) = 0;
-    virtual HRESULT WINAPI RegisterEndpointNotificationCallback(tt::IUnknown *cb) = 0;
-    virtual HRESULT WINAPI UnregisterEndpointNotificationCallback(tt::IUnknown *cb) = 0;
-};
 struct IClassFactory_mf : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
 };
 
 namespace {
-TT_GUID(CLSID_MMDeviceEnumerator_mf, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator_mf, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(FMTID_Device_mf, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
+using IPropertyStore_mf = tt_wasapi::IPropertyStore;
+using IMMDevice_mf = tt_wasapi::IMMDevice;
+using IMMDeviceCollection_mf = tt_wasapi::IMMDeviceCollection;
+using IMMDeviceEnumerator_mf = tt_wasapi::IMMDeviceEnumerator;
+constexpr const GUID &CLSID_MMDeviceEnumerator_mf = tt_wasapi::CLSID_MMDeviceEnumerator;
+constexpr const GUID &IID_IMMDeviceEnumerator_mf = tt_wasapi::IID_IMMDeviceEnumerator;
 TT_GUID(MF_DEVSOURCE_ATTR_FRIENDLY_NAME, 0x60D0E559, 0x52F8, 0x4FA2, 0xBB, 0xCE, 0xAC, 0xDB, 0x34, 0xA8, 0xEC, 0x01);
 TT_GUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, 0xC60AC5FE, 0x252A, 0x478F, 0xA0, 0xEF, 0xBC, 0x8F, 0xA5, 0xF7, 0xCA, 0xD3);
 TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_GUID, 0x14DD9A1C, 0x7CFF, 0x41BE, 0xB1, 0xB9, 0xBA, 0x1A, 0xC6, 0xEC, 0xB5, 0x71);
@@ -1951,7 +1929,7 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
     if (!arr) { for (auto *d : devs) d->Release(); return E_OUTOFMEMORY; }
 
     UINT out_n = 0;
-    const PROPERTYKEY pkey_friendly = { FMTID_Device_mf, 14 };
+    const PROPERTYKEY &pkey_friendly = tt_wasapi::PKEY_Device_FriendlyName;
     for (IMMDevice_mf *d : devs) {
         DeviceSourceActivate *act = new DeviceSourceActivate();
         act->SetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, MF_DEVSOURCE_ATTR_AUDCAP_GUID);

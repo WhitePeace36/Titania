@@ -13,6 +13,7 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_attr.h"
+#include "wasapi_com.h"
 #include "gdi.h"
 #include <deque>
 
@@ -21,42 +22,17 @@ using namespace tt_mfattr;
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, E_ABORT_ = (HRESULT)0x80004004;
 enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 2 };
 
-/* WASAPI slices (SDK vtable order) */
-struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; } __attribute__((packed));
-struct WAVEFORMATEXTENSIBLE_ { WAVEFORMATEX_ Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; } __attribute__((packed));
-struct IAudioClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX_ *fmt, const GUID *session) = 0;
-    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI GetStreamLatency(int64_t *lat) = 0;
-    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX_ *fmt, WAVEFORMATEX_ **closest) = 0;
-    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX_ **fmt) = 0;
-    virtual HRESULT WINAPI GetDevicePeriod(int64_t *def, int64_t *min) = 0;
-    virtual HRESULT WINAPI Start() = 0;
-    virtual HRESULT WINAPI Stop() = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
-    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
-};
-struct IAudioRenderClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
-};
-struct IMMDevice_ : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, void *params, void **out) = 0;
-    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, tt::IUnknown **out) = 0;
-    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
-    virtual HRESULT WINAPI GetState(DWORD *state) = 0;
-};
-struct IMMDeviceEnumerator_ : tt::IUnknown {
-    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, tt::IUnknown **out) = 0;
-    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
-    virtual HRESULT WINAPI GetDevice(const WCHAR *id, IMMDevice_ **out) = 0;
-};
-TT_GUID(CLSID_MMDeviceEnumerator_mf, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator_mf, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(IID_IAudioClient_mf, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
-TT_GUID(IID_IAudioRenderClient_mf, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
+/* Canonical WASAPI / MMDevAPI COM definitions from src/wasapi_com.h */
+using WAVEFORMATEX_ = tt_wasapi::WAVEFORMATEX;
+using WAVEFORMATEXTENSIBLE_ = tt_wasapi::WAVEFORMATEXTENSIBLE;
+using IAudioClient_ = tt_wasapi::IAudioClient;
+using IAudioRenderClient_ = tt_wasapi::IAudioRenderClient;
+using IMMDevice_ = tt_wasapi::IMMDevice;
+using IMMDeviceEnumerator_ = tt_wasapi::IMMDeviceEnumerator;
+constexpr const GUID &CLSID_MMDeviceEnumerator_mf = tt_wasapi::CLSID_MMDeviceEnumerator;
+constexpr const GUID &IID_IMMDeviceEnumerator_mf = tt_wasapi::IID_IMMDeviceEnumerator;
+constexpr const GUID &IID_IAudioClient_mf = tt_wasapi::IID_IAudioClient;
+constexpr const GUID &IID_IAudioRenderClient_mf = tt_wasapi::IID_IAudioRenderClient;
 
 /* ================================================================== the sink framework */
 

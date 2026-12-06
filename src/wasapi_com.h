@@ -2,8 +2,9 @@
  * Canonical internal MMDevAPI / WASAPI COM interfaces, structs, IIDs, and constants.
  *
  * Shared by src/audio.cpp, src/mmdevapi.cpp, src/winmm_int.h, src/winmm_wave.cpp,
- * src/winmm_midi.cpp, src/dsound_internal.h, and src/xaudio2_internal.h so every audio
- * subsystem compiles against one ABI-checked definition instead of hand-rolled partial copies.
+ * src/winmm_midi.cpp, src/dsound_internal.h, src/xaudio2_internal.h, src/mfsinks.cpp,
+ * and src/mfsession.cpp so every audio and Media Foundation subsystem compiles against
+ * one ABI-checked definition instead of hand-rolled partial copies.
  *
  * All interfaces live in namespace tt_wasapi (external linkage — never an anonymous namespace,
  * because Titania invokes callback/server interfaces implemented in other translation units or
