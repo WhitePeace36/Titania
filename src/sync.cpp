@@ -2732,7 +2732,7 @@ TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)
         tt_peek_i64((const uint8_t *)a + 64, &tag) &&
         (uint64_t)tag == CS_DEBUG_TAG) {
         uint64_t *d = (uint64_t *)a;
-        d[8] = 0;
+        __atomic_store_n(&d[8], 0, __ATOMIC_RELAXED);
         free(d);
     }
     return 0;

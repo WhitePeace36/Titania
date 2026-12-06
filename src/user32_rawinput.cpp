@@ -171,7 +171,7 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
     if (__builtin_expect(!size, 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     UINT dsz = raw_data_size(ri), full = hsize + dsz, need = cmd == 0x10000005 ? hsize : full;
     if (!data) { *size = need; return 0; }
-    if (__builtin_expect(*size < need, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    if (__builtin_expect(*size < need, 0)) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     ri.dwSize = full;                                        /* the whole event's size, also in RID_HEADER */
     /* Constant-size copies inline cleanly without a SysV memcpy call (0 XMM6-15 spills). */
     if (cmd == 0x10000005) memcpy(data, &ri, hsize);

@@ -338,48 +338,10 @@ static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlD
 
 /* ================================================================== clocks */
 
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: shared leaf invariant-TSC QPC & per-thread monotonic floor */
 static WINAPI __attribute__((noinline, cold)) ULONGLONG ms_unbiased_100ns_rtl(void) { return tt_unbiased_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_realtime_100ns_rtl(void) { return realtime_100ns(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_rtl_slow(void) { return tt_boottime_100ns(); }
-static __thread uint64_t rtl_qpc_thread_floor;
-static TT_AI uint64_t rtl_qpc_fast_100ns(void)
-{
-    uint64_t v = 0;
-#ifdef __x86_64__
-    if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
-                         !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
-        for (int tries = 0; tries < 4; tries++) {
-            uint32_t s1 = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE);
-            if (__builtin_expect(s1 & 1, 0)) { __builtin_ia32_pause(); continue; }
-            uint32_t lo, hi;
-            __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-            uint64_t tsc = ((uint64_t)hi << 32) | lo;
-            uint64_t tsc0 = __atomic_load_n(&tt_qpc_tsc_state.tsc0, __ATOMIC_RELAXED);
-            uint64_t boot0_ns = __atomic_load_n(&tt_qpc_tsc_state.boot0_ns, __ATOMIC_RELAXED);
-            uint64_t mul_ns = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
-            uint64_t max_dtsc = __atomic_load_n(&tt_qpc_tsc_state.max_dtsc, __ATOMIC_RELAXED);
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
-                uint64_t dtsc = tsc - tsc0;
-                if (__builtin_expect(dtsc <= max_dtsc, 1)) {
-                    v = (boot0_ns + (uint64_t)(((__uint128_t)dtsc * mul_ns) >> 32)) / 100;
-                    goto clamp;
-                }
-                break;
-            }
-        }
-    }
-#endif
-    v = ms_qpc_100ns_rtl_slow();
-#ifdef __x86_64__
-clamp:
-#endif
-    uint64_t prev = rtl_qpc_thread_floor;
-    if (__builtin_expect(v < prev, 0)) v = prev;
-    else rtl_qpc_thread_floor = v;
-    return v;
-}
-static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) return FALSE; *c = (LONGLONG)rtl_qpc_fast_100ns(); return TRUE; }
+static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) return FALSE; *c = (LONGLONG)tt_qpc_fast_100ns(); return TRUE; }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceFrequency(LONGLONG *f) { if (f) *f = 10000000; return TRUE; }
 static WINAPI TT_NOSP LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)ms_realtime_100ns_rtl(); }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)

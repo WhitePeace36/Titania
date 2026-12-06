@@ -278,6 +278,7 @@ void foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out);
 void foreign_toplevels(std::vector<HWND> &out);
 void foreign_toplevels_ex(std::vector<xm_win> &out, bool msg_only);
 void frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child);
+extern __thread MSG get_trail;
 bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
 void handle_internal(MSG *m);
 bool hit_test_input(MSG *m, bool remove);

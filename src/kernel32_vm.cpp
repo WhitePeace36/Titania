@@ -1,5 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include <sys/uio.h>
 
 /* ------------------------------------------------------------------ virtual memory */
 
@@ -1740,37 +1741,89 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     return sizeof *mbi;
 }
 extern "C" const void *tt_builtin_thunk_target(const void *);
-static void trace_virtual_query_builtin(const void *addr, const void *caller)
+static bool vm_self_read(const void *src, void *dst, size_t n)
+{
+    struct iovec l = { dst, n }, r = { const_cast<void *>(src), n };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+/* Fault-safe, PAGE_GUARD-preserving inspection of an in-image builtin PE .text thunk:
+ * reads thunk bytes and .data slot solely via process_vm_readv (never faults on PAGE_NOACCESS
+ * and never triggers tt_vm_fault / consumes PAGE_GUARD). */
+static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_t mod_size)
+{
+#ifdef __x86_64__
+    static const uint8_t head[16] = {
+        0x48, 0x8B, 0xC9, 0x48, 0x8B, 0xD2,
+        0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x90,
+        0xFF, 0x25,
+    };
+#else
+    static const uint8_t head[16] = {
+        0x8B, 0xFF, 0x8B, 0xC0, 0x8B, 0xC9, 0x8B, 0xD2,
+        0x8B, 0xDB, 0x8B, 0xF6, 0x90, 0x90,
+        0xFF, 0x25,
+    };
+#endif
+    uint8_t b[20];
+    if (!vm_self_read(addr, b, sizeof b) || memcmp(b, head, sizeof head) != 0) return false;
+#ifdef __x86_64__
+    int32_t disp = 0;
+    memcpy(&disp, b + 16, 4);
+    uintptr_t slot = (uintptr_t)addr + 20 + (intptr_t)disp;
+#else
+    uint32_t abs_slot = 0;
+    memcpy(&abs_slot, b + 16, 4);
+    uintptr_t slot = (uintptr_t)abs_slot;
+#endif
+    if (slot < mod_base || mod_size < sizeof(void *) || slot > mod_base + mod_size - sizeof(void *))
+        return false;
+    const void *target = nullptr;
+    if (!vm_self_read((const void *)slot, &target, sizeof target) || !target) return false;
+    if (tt_code_is_titania(target)) return true;
+    /* Under TITANIA_RELAY=1 the .data slot holds a relay trampoline (outside every PE module):
+     * only call tt_builtin_thunk_target when target is outside all PE modules so it only
+     * runs metadata-only relay_lookup without dereferencing guest memory. */
+    bool target_in_mod = false;
+    {
+        tt::ModListRead rd;
+        target_in_mod = tt_find_module_by_addr(target) != nullptr;
+    }
+    if (!target_in_mod) {
+        const void *real = tt_builtin_thunk_target(target);
+        if (real != target && tt_code_is_titania(real)) return true;
+    }
+    return false;
+}
+void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *caller)
 {
     void tt_trace_builtin_probe(const char *, const void *, const void *);
     void tt_code_name(const void *, char *, size_t);
     if (tt_code_is_titania(caller)) return;
     /* Direct titania ELF / TITANIA_RELAY trampoline probes (outside every module image). */
-    tt_trace_builtin_probe("VirtualQuery", addr, caller);
+    tt_trace_builtin_probe(api, addr, caller);
     /* In-image builtin PE .text thunks (universal compact builtin EATs, e.g. gdi32.dll+0x...). */
     bool in_builtin = false;
+    uintptr_t mod_base = 0;
+    size_t mod_size = 0;
     {
         tt::ModListRead rd;
         tt_module *m = tt_find_module_by_addr(addr);
-        in_builtin = m && m->builtin;
+        if (m && m->builtin) { in_builtin = true; mod_base = (uintptr_t)m->base; mod_size = m->size; }
     }
-    if (in_builtin) {
-        const void *target = tt_builtin_thunk_target(addr);
-        if (target != addr && tt_code_is_titania(target)) {
-            static int thunk_n;
-            if (__atomic_fetch_add(&thunk_n, 1, __ATOMIC_RELAXED) < 50) {
-                char c[96], a[96];
-                tt_code_name(caller, c, sizeof c);
-                tt_code_name(addr, a, sizeof a);
-                tt_log("VirtualQuery(%s) from %s: an address of a builtin function (in-image thunk)\n", a, c);
-            }
+    if (in_builtin && is_builtin_pe_thunk_safe(addr, mod_base, mod_size)) {
+        static int thunk_n;
+        if (__atomic_fetch_add(&thunk_n, 1, __ATOMIC_RELAXED) < 50) {
+            char c[96], a[96];
+            tt_code_name(caller, c, sizeof c);
+            tt_code_name(addr, a, sizeof a);
+            tt_log("%s(%s) from %s: an address of a builtin function (in-image thunk)\n", api, a, c);
         }
     }
 }
 static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
 {
     DWORD e;
-    if (__builtin_expect(tt_debug, 0)) trace_virtual_query_builtin(addr, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
     if (!r) tt_set_last_error(e);
     return r;
@@ -1899,7 +1952,12 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
 {
     pid_t pid; DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid);
     if (e) { tt_set_last_error(e); return 0; }
-    if (!pid) return tt_VirtualQuery(a, m, l);
+    if (!pid) {
+        if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQueryEx", a, __builtin_return_address(0));
+        SIZE_T r = tt_virtual_query(a, m, l, &e);
+        if (!r) tt_set_last_error(e);
+        return r;
+    }
     if (l < sizeof *m) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return 0; }
     tt_vm_mbi v;
     if ((e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v))) { tt_set_last_error(e); return 0; }

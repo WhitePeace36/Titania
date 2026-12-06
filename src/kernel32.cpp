@@ -199,6 +199,9 @@ clamp:
     else qpc_thread_floor = v;
     return v;
 }
+/* Direct leaf WINAPI entry point shared with src/rtl_sync.cpp so RtlQueryPerformanceCounter,
+ * QueryPerformanceCounter, and NtQueryPerformanceCounter enforce one per-thread monotonic floor. */
+extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast_100ns(); }
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
  * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
  * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out. */

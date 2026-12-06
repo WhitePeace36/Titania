@@ -12,7 +12,7 @@
  * (w->proc_unicode); Titania's own control procedures take characters as UTF-16 whatever their kind,
  * text in the kind of the window (w->unicode, which their code reads). */
 static __thread uint8_t map_lead[MAP_N];      /* per path: a DBCS lead byte waiting for its trail byte */
-static __thread MSG get_trail;                /* GetMessageA/PeekMessageA: the trail byte of a double-byte WM_CHAR (message 0: none) */
+__thread MSG tt_user32::get_trail;            /* GetMessageA/PeekMessageA: the trail byte of a double-byte WM_CHAR (message 0: none) */
 bool tt_user32::value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 || m == 0x002F || m == 0x0120 || m == 0x00CC; }
 /* does procedure p of kind `unicode` take message m in UTF-16 when it runs for window w (may be NULL)?
  * An application procedure: its kind. Titania's own: the A/W default procedures take their own kind;
