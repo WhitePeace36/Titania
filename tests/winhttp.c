@@ -120,6 +120,19 @@ static void sync_tests(void)
     CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL), "getcookie");
     CHECK(read_body(r, buf, sizeof buf) && strstr(buf, "tc=42"), "cookie sent back '%s'", buf);
     WinHttpCloseHandle(r);
+    /* Review 378 H1: WINHTTP_DISABLE_COOKIES after a pooled cookie-enabled request must NOT send cookies */
+    r = get(c, L"GET", L"/getcookie");
+    opt = WINHTTP_DISABLE_COOKIES;
+    CHECK(WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &opt, sizeof opt), "disable cookies");
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL), "getcookie disabled");
+    read_body(r, buf, sizeof buf);
+    CHECK(!strstr(buf, "tc=42"), "WINHTTP_DISABLE_COOKIES leaked pooled cookie '%s'", buf);
+    WinHttpCloseHandle(r);
+    /* Session cookie jar remains intact for subsequent cookie-enabled requests */
+    r = get(c, L"GET", L"/getcookie");
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL), "getcookie again");
+    CHECK(read_body(r, buf, sizeof buf) && strstr(buf, "tc=42"), "cookie still present '%s'", buf);
+    WinHttpCloseHandle(r);
     WinHttpCloseHandle(c);
 
     /* connection refused */
@@ -140,6 +153,22 @@ static void sync_tests(void)
                 CHECK(read_body(rp, buf, sizeof buf) == 11 && !strcmp(buf, "hello world"), "pool GET body %d '%s'", i, buf);
             }
             WinHttpCloseHandle(rp);
+        }
+        /* Review 378 C1: overlapping request while another holds an XferPool thread in on_upload must not deadlock */
+        {
+            HINTERNET r1 = get(cp, L"POST", L"/echo");
+            HINTERNET r2 = get(cp, L"GET", L"/hello");
+            CHECK(WinHttpSendRequest(r1, L"Content-Type: text/plain", (DWORD)-1, "first-", 6, 12, 0), "C1 streaming POST start");
+            /* r1 is now waiting in on_upload for 6 more bytes; r2 must run concurrently on another worker */
+            CHECK(WinHttpSendRequest(r2, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r2, NULL) && status_of(r2) == 200,
+                  "C1 concurrent GET while POST blocked");
+            CHECK(read_body(r2, buf, sizeof buf) == 11 && !strcmp(buf, "hello world"), "C1 concurrent GET body '%s'", buf);
+            WinHttpCloseHandle(r2);
+            DWORD w2 = 0;
+            CHECK(WinHttpWriteData(r1, "second", 6, &w2) && w2 == 6, "C1 streaming POST finish write");
+            CHECK(WinHttpReceiveResponse(r1, NULL) && status_of(r1) == 200, "C1 streaming POST response");
+            CHECK(read_body(r1, buf, sizeof buf) == 12 && !strcmp(buf, "first-second"), "C1 streaming POST body '%s'", buf);
+            WinHttpCloseHandle(r1);
         }
         WinHttpCloseHandle(cp);
     }
