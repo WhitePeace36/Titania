@@ -1254,18 +1254,25 @@ static char mod_race_path[MAX_PATH];
 static char mod_race_name[MAX_PATH];
 static HMODULE mod_race_self;
 
+typedef struct { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; } race_modinfo_t;
 typedef PVOID (WINAPI *race_pc_hdr_t)(PVOID, PVOID *);
 typedef NTSTATUS (WINAPI *race_ldr_full_t)(HMODULE, USTR *);
 typedef NTSTATUS (WINAPI *race_ldr_entry_t)(const void *, void **);
 typedef NTSTATUS (WINAPI *race_ldr_dtc_t)(HMODULE);
 typedef NTSTATUS (WINAPI *race_ldr_gpa_t)(HMODULE, const ASTR *, ULONG, void **);
 typedef NTSTATUS (WINAPI *race_same_t)(const void *, const void *);
+typedef DWORD (WINAPI *race_k32_base_t)(HANDLE, HMODULE, WCHAR *, DWORD);
+typedef BOOL (WINAPI *race_k32_info_t)(HANDLE, HMODULE, race_modinfo_t *, DWORD);
+typedef NTSTATUS (WINAPI *race_rtl_msg_t)(HMODULE, ULONG, ULONG, ULONG, const void **);
 static race_pc_hdr_t race_pc_hdr;
 static race_ldr_full_t race_ldr_full;
 static race_ldr_entry_t race_ldr_entry;
 static race_ldr_dtc_t race_ldr_dtc;
 static race_ldr_gpa_t race_ldr_gpa;
 static race_same_t race_same;
+static race_k32_base_t race_k32_base;
+static race_k32_info_t race_k32_info;
+static race_rtl_msg_t race_rtl_msg;
 
 static DWORD WINAPI mod_race_loader(void *arg)
 {
@@ -1306,6 +1313,12 @@ static DWORD WINAPI mod_race_reader(void *arg)
                 if (r != base) return 5;
             }
             GetModuleFileNameW(h, wbuf, MAX_PATH);
+            if (race_k32_base) race_k32_base(GetCurrentProcess(), h, wbuf, MAX_PATH);
+            if (race_k32_info) {
+                race_modinfo_t mi = { 0 };
+                if (race_k32_info(GetCurrentProcess(), h, &mi, sizeof mi) && (!mi.lpBaseOfDll || !mi.SizeOfImage))
+                    return 9;
+            }
             if (race_ldr_full) {
                 USTR u = { 0, sizeof wbuf, wbuf };
                 NTSTATUS st = race_ldr_full(h, &u);
@@ -1323,11 +1336,16 @@ static DWORD WINAPI mod_race_reader(void *arg)
                 RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)probe, &img, NULL);
             }
 #endif
-            /* Pin a reference via GetModuleHandleEx(FROM_ADDRESS) before inspecting PE resources, then release. */
+            /* Pin a reference via GetModuleHandleEx(FROM_ADDRESS) before inspecting PE resources/messages, then release. */
             if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)probe, &out)) {
                 if (!out) return 7;
                 HRSRC rs = FindResourceA(out, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA);
                 if (!rs || SizeofResource(out, rs) != 4) { FreeLibrary(out); return 8; }
+                FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, out, 1, 0, wbuf, MAX_PATH, NULL);
+                if (race_rtl_msg) {
+                    const void *ent = NULL;
+                    race_rtl_msg(out, 11, 0, 1, &ent);
+                }
                 FreeLibrary(out);
             }
         }
@@ -1350,7 +1368,11 @@ static void test_module_lookup_race(void)
     race_ldr_dtc = (race_ldr_dtc_t)(void *)GetProcAddress(ntd, "LdrDisableThreadCalloutsForDll");
     race_ldr_gpa = (race_ldr_gpa_t)(void *)GetProcAddress(ntd, "LdrGetProcedureAddress");
     race_same = (race_same_t)(void *)GetProcAddress(ntd, "NtAreMappedFilesTheSame");
-    CHECK(race_pc_hdr && race_ldr_full && race_ldr_entry && race_ldr_dtc && race_ldr_gpa && race_same);
+    race_k32_base = (race_k32_base_t)(void *)GetProcAddress(k32, "K32GetModuleBaseNameW");
+    race_k32_info = (race_k32_info_t)(void *)GetProcAddress(k32, "K32GetModuleInformation");
+    race_rtl_msg = (race_rtl_msg_t)(void *)GetProcAddress(ntd, "RtlFindMessage");
+    CHECK(race_pc_hdr && race_ldr_full && race_ldr_entry && race_ldr_dtc && race_ldr_gpa && race_same &&
+          race_k32_base && race_k32_info && race_rtl_msg);
 
     mod_race_stop = 0;
     mod_race_cur = NULL;
