@@ -15,6 +15,7 @@
 #include <evntrace.h>
 #include <evntcons.h>
 #include <winternl.h>
+#include <imagehlp.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -3350,6 +3351,692 @@ static void test_parity_tokens_and_probes(void)
     CloseHandle(ev);
 }
 
+/* ---- Topic 410: imagehlp.dll PE Integrity, Certificates, Digest Stream, MapAndLoad/ImageLoad ---- */
+typedef struct {
+    BCRYPT_HASH_HANDLE hash;
+    DWORD calls;
+    DWORD bytes;
+    int fail_after;
+} ih_digest_ctx_t;
+
+static BOOL WINAPI ih_digest_cb(DIGEST_HANDLE refdata, PBYTE pData, DWORD dwLength)
+{
+    ih_digest_ctx_t *ctx = (ih_digest_ctx_t *)refdata;
+    if (!ctx || !pData || !dwLength) return FALSE;
+    ctx->calls++;
+    if (ctx->fail_after > 0 && (int)ctx->calls >= ctx->fail_after) return FALSE;
+    ctx->bytes += dwLength;
+    return BCryptHashData(ctx->hash, pData, dwLength, 0) == 0;
+}
+
+typedef struct {
+    int saw_module;
+    int saw_proc;
+    char mod_name[64];
+    char proc_name[64];
+} ih_bind_ctx_t;
+
+static ih_bind_ctx_t g_ih_bind_ctx;
+
+static BOOL WINAPI ih_bind_cb(IMAGEHLP_STATUS_REASON reason, PCSTR img, PCSTR dll, ULONG_PTR va, ULONG_PTR param)
+{
+    (void)img;
+    (void)va;
+    if (reason == BindImportModule && dll) {
+        g_ih_bind_ctx.saw_module++;
+        snprintf(g_ih_bind_ctx.mod_name, sizeof g_ih_bind_ctx.mod_name, "%s", dll);
+    } else if (reason == BindImportProcedure && param) {
+        g_ih_bind_ctx.saw_proc++;
+        snprintf(g_ih_bind_ctx.proc_name, sizeof g_ih_bind_ctx.proc_name, "%s", (const char *)param);
+    }
+    return TRUE;
+}
+
+static int ih_hash_pe(BOOL (WINAPI *fnDigest)(HANDLE, DWORD, DIGEST_FUNCTION, DIGEST_HANDLE),
+                      BCRYPT_ALG_HANDLE alg, HANDLE hf, DWORD level, BYTE out32[32], DWORD *out_bytes)
+{
+    BCRYPT_HASH_HANDLE h = NULL;
+    if (BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) != 0) return 0;
+    ih_digest_ctx_t ctx = { h, 0, 0, 0 };
+    BOOL ok = fnDigest(hf, level, ih_digest_cb, &ctx);
+    if (ok) ok = (BCryptFinishHash(h, out32, 32, 0) == 0);
+    BCryptDestroyHash(h);
+    if (out_bytes) *out_bytes = ctx.bytes;
+    return ok && ctx.calls > 0 && ctx.bytes > 0;
+}
+
+static int ih_write_file(const char *path, const void *buf, DWORD len)
+{
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD w = 0;
+    BOOL ok = WriteFile(h, buf, len, &w, NULL) && w == len;
+    CloseHandle(h);
+    return ok != FALSE;
+}
+
+/* Build a minimal valid native-arch PE with .text, .rdata (load config + import + debug), .rsrc, .reloc */
+static DWORD ih_build_synthetic_pe(BYTE *img, DWORD cap)
+{
+    const DWORD total = 0xC00;
+    if (cap < total) return 0;
+    memset(img, 0, total);
+
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)img;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(img + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.ImageBase = 0x0000000140000000ULL;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_32BIT_MACHINE;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    nt->OptionalHeader.ImageBase = 0x10000000UL;
+#endif
+    nt->FileHeader.NumberOfSections = 4;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(nt->OptionalHeader);
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.SizeOfImage = 0x5000;
+    nt->OptionalHeader.SizeOfHeaders = 0x400;
+    nt->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+
+    /* Data directories:
+     *   .text  raw 0x400 size 0x200 rva 0x1000
+     *   .rdata raw 0x600 size 0x200 rva 0x2000 (0x00: LoadConfig, 0x150: Import, 0x1B0: Debug)
+     *   .rsrc  raw 0x800 size 0x200 rva 0x3000
+     *   .reloc raw 0xA00 size 0x200 rva 0x4000
+     */
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    memcpy(sec[0].Name, ".text", 5);
+    sec[0].Misc.VirtualSize = 0x100; sec[0].VirtualAddress = 0x1000;
+    sec[0].SizeOfRawData = 0x200;    sec[0].PointerToRawData = 0x400;
+    sec[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+    memcpy(sec[1].Name, ".rdata", 6);
+    sec[1].Misc.VirtualSize = 0x200; sec[1].VirtualAddress = 0x2000;
+    sec[1].SizeOfRawData = 0x200;    sec[1].PointerToRawData = 0x600;
+    sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    memcpy(sec[2].Name, ".rsrc", 5);
+    sec[2].Misc.VirtualSize = 0x100; sec[2].VirtualAddress = 0x3000;
+    sec[2].SizeOfRawData = 0x200;    sec[2].PointerToRawData = 0x800;
+    sec[2].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    memcpy(sec[3].Name, ".reloc", 6);
+    sec[3].Misc.VirtualSize = 0x20;  sec[3].VirtualAddress = 0x4000;
+    sec[3].SizeOfRawData = 0x200;    sec[3].PointerToRawData = 0xA00;
+    sec[3].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_MEM_READ;
+
+    /* .text: place an absolute pointer at RVA 0x1010 for relocation test */
+    img[0x400] = 0xC3;
+#ifdef _WIN64
+    *(ULONGLONG *)(img + 0x410) = 0x0000000140001000ULL;
+#else
+    *(DWORD *)(img + 0x410) = 0x10001000UL;
+#endif
+
+    /* .rdata + 0x00: IMAGE_LOAD_CONFIG_DIRECTORY */
+    IMAGE_LOAD_CONFIG_DIRECTORY *lc = (IMAGE_LOAD_CONFIG_DIRECTORY *)(img + 0x600);
+    lc->Size = sizeof(*lc);
+    lc->TimeDateStamp = 0x55AA1234u;
+    lc->CriticalSectionDefaultTimeout = 4242u;
+    lc->SecurityCookie = (ULONG_PTR)(nt->OptionalHeader.ImageBase + 0x2000);
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress = 0x2000;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size = sizeof(*lc);
+
+    /* .rdata + 0x150 (RVA 0x2150): Import table (1 descriptor -> kernel32.dll!GetLastError) */
+    IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR *)(img + 0x750);
+    imp[0].OriginalFirstThunk = 0x2178;
+    imp[0].TimeDateStamp = 0x11223344u;
+    imp[0].ForwarderChain = 0x55667788u;
+    imp[0].Name = 0x21A0;
+    imp[0].FirstThunk = 0x2188;
+#ifdef _WIN64
+    *(ULONGLONG *)(img + 0x778) = 0x21B0; /* INT[0] */
+    *(ULONGLONG *)(img + 0x788) = 0x21B0; /* IAT[0] */
+#else
+    *(DWORD *)(img + 0x778) = 0x21B0;
+    *(DWORD *)(img + 0x788) = 0x21B0;
+#endif
+    strcpy((char *)(img + 0x7A0), "kernel32.dll");
+    *(WORD *)(img + 0x7B0) = 0;
+    strcpy((char *)(img + 0x7B2), "GetLastError");
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0x2150;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 0x78;
+
+    /* .rdata + 0x1D0 (RVA 0x21D0): Debug directory pointing to 16 bytes at raw 0x7F0 */
+    IMAGE_DEBUG_DIRECTORY *dbg = (IMAGE_DEBUG_DIRECTORY *)(img + 0x7D0);
+    dbg->Type = IMAGE_DEBUG_TYPE_MISC;
+    dbg->SizeOfData = 16;
+    dbg->AddressOfRawData = 0x21F0;
+    dbg->PointerToRawData = 0x7F0;
+    memcpy(img + 0x7F0, "DEBUG_INFO_BYTES", 16);
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0x21D0;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(*dbg);
+
+    /* .rsrc: non-zero bytes */
+    memset(img + 0x800, 0x5A, 0x100);
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress = 0x3000;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size = 0x100;
+
+    /* .reloc: 1 block relocating RVA 0x1010 */
+    IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(img + 0xA00);
+    rel->VirtualAddress = 0x1000;
+    rel->SizeOfBlock = 12;
+#ifdef _WIN64
+    *(WORD *)(img + 0xA08) = (WORD)((IMAGE_REL_BASED_DIR64 << 12) | 0x010);
+#else
+    *(WORD *)(img + 0xA08) = (WORD)((IMAGE_REL_BASED_HIGHLOW << 12) | 0x010);
+#endif
+    *(WORD *)(img + 0xA0A) = 0; /* IMAGE_REL_BASED_ABSOLUTE padding */
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = 0x4000;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = 12;
+
+    return total;
+}
+
+static void test_imagehlp_integrity(void)
+{
+    typedef BOOL (WINAPI *pfn_ImageEnumerateCertificates)(HANDLE, WORD, PDWORD, PDWORD, DWORD);
+    typedef BOOL (WINAPI *pfn_ImageGetCertificateHeader)(HANDLE, DWORD, LPWIN_CERTIFICATE);
+    typedef BOOL (WINAPI *pfn_ImageGetCertificateData)(HANDLE, DWORD, LPWIN_CERTIFICATE, PDWORD);
+    typedef BOOL (WINAPI *pfn_ImageGetDigestStream)(HANDLE, DWORD, DIGEST_FUNCTION, DIGEST_HANDLE);
+    typedef BOOL (WINAPI *pfn_ImageAddCertificate)(HANDLE, LPWIN_CERTIFICATE, PDWORD);
+    typedef BOOL (WINAPI *pfn_ImageRemoveCertificate)(HANDLE, DWORD);
+    typedef BOOL (WINAPI *pfn_MapAndLoad)(PCSTR, PCSTR, PLOADED_IMAGE, BOOL, BOOL);
+    typedef BOOL (WINAPI *pfn_UnMapAndLoad)(PLOADED_IMAGE);
+    typedef PLOADED_IMAGE (WINAPI *pfn_ImageLoad)(PCSTR, PCSTR);
+    typedef BOOL (WINAPI *pfn_ImageUnload)(PLOADED_IMAGE);
+    typedef BOOL (WINAPI *pfn_GetImageConfigInformation)(PLOADED_IMAGE, PIMAGE_LOAD_CONFIG_DIRECTORY);
+    typedef BOOL (WINAPI *pfn_SetImageConfigInformation)(PLOADED_IMAGE, PIMAGE_LOAD_CONFIG_DIRECTORY);
+    typedef DWORD (WINAPI *pfn_GetImageUnusedHeaderBytes)(PLOADED_IMAGE, LPDWORD);
+    typedef BOOL (WINAPI *pfn_TouchFileTimes)(HANDLE, LPSYSTEMTIME);
+    typedef BOOL (WINAPI *pfn_BindImage)(PCSTR, PCSTR, PCSTR);
+    typedef BOOL (WINAPI *pfn_BindImageEx)(DWORD, PCSTR, PCSTR, PCSTR, PIMAGEHLP_STATUS_ROUTINE);
+    typedef BOOL (WINAPI *pfn_ReBaseImage)(PCSTR, PCSTR, BOOL, BOOL, BOOL, ULONG, ULONG *, ULONG_PTR *, ULONG *, ULONG_PTR *, ULONG);
+    typedef BOOL (WINAPI *pfn_ReBaseImage64)(PCSTR, PCSTR, BOOL, BOOL, BOOL, ULONG, ULONG *, ULONG64 *, ULONG *, ULONG64 *, ULONG);
+    typedef DWORD (WINAPI *pfn_MapFileAndCheckSumA)(PCSTR, PDWORD, PDWORD);
+
+    HMODULE ih = LoadLibraryA("imagehlp.dll");
+    CHECK(ih != NULL);
+    if (!ih) return;
+
+    /* 1. Synthetic PE IMAGE_EXPORT_DIRECTORY walk on imagehlp.dll pinning all exports + GetProcAddress */
+    static const char *const ih_local_exports[] = {
+        "ImageEnumerateCertificates",
+        "ImageGetCertificateHeader",
+        "ImageGetCertificateData",
+        "ImageGetDigestStream",
+        "ImageAddCertificate",
+        "ImageRemoveCertificate",
+        "MapAndLoad",
+        "UnMapAndLoad",
+        "ImageLoad",
+        "ImageUnload",
+        "GetImageConfigInformation",
+        "SetImageConfigInformation",
+        "GetImageUnusedHeaderBytes",
+        "TouchFileTimes",
+        "BindImage",
+        "BindImageEx",
+        "ReBaseImage",
+        "ReBaseImage64",
+        "CheckSumMappedFile",
+        "MapFileAndCheckSumA",
+        "MapFileAndCheckSumW",
+    };
+    BYTE *ih_base = (BYTE *)ih;
+    IMAGE_DOS_HEADER *ih_dos = (IMAGE_DOS_HEADER *)ih_base;
+    IMAGE_NT_HEADERS *ih_nt = (IMAGE_NT_HEADERS *)(ih_base + ih_dos->e_lfanew);
+    IMAGE_DATA_DIRECTORY *ih_exp_dd = &ih_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    CHECK(ih_exp_dd->VirtualAddress != 0 && ih_exp_dd->Size >= sizeof(IMAGE_EXPORT_DIRECTORY));
+    IMAGE_EXPORT_DIRECTORY *ih_ed = (IMAGE_EXPORT_DIRECTORY *)(ih_base + ih_exp_dd->VirtualAddress);
+    DWORD *ih_names = (DWORD *)(ih_base + ih_ed->AddressOfNames);
+    WORD *ih_ords = (WORD *)(ih_base + ih_ed->AddressOfNameOrdinals);
+    DWORD *ih_funcs = (DWORD *)(ih_base + ih_ed->AddressOfFunctions);
+
+    for (size_t i = 0; i < sizeof(ih_local_exports) / sizeof(*ih_local_exports); i++) {
+        const char *want = ih_local_exports[i];
+        int found_eat = 0, is_fwd = 0;
+        for (DWORD j = 0; j < ih_ed->NumberOfNames; j++) {
+            const char *nm = (const char *)(ih_base + ih_names[j]);
+            if (!strcmp(nm, want)) {
+                DWORD rva = ih_funcs[ih_ords[j]];
+                found_eat = 1;
+                is_fwd = (rva >= ih_exp_dd->VirtualAddress &&
+                          rva < ih_exp_dd->VirtualAddress + ih_exp_dd->Size);
+                break;
+            }
+        }
+        FARPROC gp = GetProcAddress(ih, want);
+        CHECK(found_eat && !is_fwd && gp != NULL);
+    }
+    /* Verify dbghelp-forwarded exports remain forwarded to DBGHELP.* */
+    {
+        int found_sym = 0, is_fwd = 0;
+        for (DWORD j = 0; j < ih_ed->NumberOfNames; j++) {
+            const char *nm = (const char *)(ih_base + ih_names[j]);
+            if (!strcmp(nm, "SymInitialize")) {
+                DWORD rva = ih_funcs[ih_ords[j]];
+                found_sym = 1;
+                is_fwd = (rva >= ih_exp_dd->VirtualAddress &&
+                          rva < ih_exp_dd->VirtualAddress + ih_exp_dd->Size &&
+                          !strcmp((const char *)(ih_base + rva), "DBGHELP.SymInitialize"));
+                break;
+            }
+        }
+        HMODULE dh = LoadLibraryA("dbghelp.dll");
+        CHECK(found_sym && is_fwd && dh &&
+              GetProcAddress(ih, "SymInitialize") == GetProcAddress(dh, "SymInitialize"));
+        if (dh) FreeLibrary(dh);
+    }
+
+    pfn_ImageEnumerateCertificates fnEnum = (pfn_ImageEnumerateCertificates)GetProcAddress(ih, "ImageEnumerateCertificates");
+    pfn_ImageGetCertificateHeader fnGetHdr = (pfn_ImageGetCertificateHeader)GetProcAddress(ih, "ImageGetCertificateHeader");
+    pfn_ImageGetCertificateData fnGetData = (pfn_ImageGetCertificateData)GetProcAddress(ih, "ImageGetCertificateData");
+    pfn_ImageGetDigestStream fnDigest = (pfn_ImageGetDigestStream)GetProcAddress(ih, "ImageGetDigestStream");
+    pfn_ImageAddCertificate fnAdd = (pfn_ImageAddCertificate)GetProcAddress(ih, "ImageAddCertificate");
+    pfn_ImageRemoveCertificate fnRemove = (pfn_ImageRemoveCertificate)GetProcAddress(ih, "ImageRemoveCertificate");
+    pfn_MapAndLoad fnMapAndLoad = (pfn_MapAndLoad)GetProcAddress(ih, "MapAndLoad");
+    pfn_UnMapAndLoad fnUnMapAndLoad = (pfn_UnMapAndLoad)GetProcAddress(ih, "UnMapAndLoad");
+    pfn_ImageLoad fnImageLoad = (pfn_ImageLoad)GetProcAddress(ih, "ImageLoad");
+    pfn_ImageUnload fnImageUnload = (pfn_ImageUnload)GetProcAddress(ih, "ImageUnload");
+    pfn_GetImageConfigInformation fnGetCfg = (pfn_GetImageConfigInformation)GetProcAddress(ih, "GetImageConfigInformation");
+    pfn_SetImageConfigInformation fnSetCfg = (pfn_SetImageConfigInformation)GetProcAddress(ih, "SetImageConfigInformation");
+    pfn_GetImageUnusedHeaderBytes fnUnused = (pfn_GetImageUnusedHeaderBytes)GetProcAddress(ih, "GetImageUnusedHeaderBytes");
+    pfn_TouchFileTimes fnTouch = (pfn_TouchFileTimes)GetProcAddress(ih, "TouchFileTimes");
+    pfn_BindImage fnBind = (pfn_BindImage)GetProcAddress(ih, "BindImage");
+    pfn_BindImageEx fnBindEx = (pfn_BindImageEx)GetProcAddress(ih, "BindImageEx");
+    pfn_ReBaseImage fnReBase = (pfn_ReBaseImage)GetProcAddress(ih, "ReBaseImage");
+    pfn_ReBaseImage64 fnReBase64 = (pfn_ReBaseImage64)GetProcAddress(ih, "ReBaseImage64");
+    pfn_MapFileAndCheckSumA fnMapSum = (pfn_MapFileAndCheckSumA)GetProcAddress(ih, "MapFileAndCheckSumA");
+
+    if (!fnEnum || !fnGetHdr || !fnGetData || !fnDigest || !fnAdd || !fnRemove ||
+        !fnMapAndLoad || !fnUnMapAndLoad || !fnImageLoad || !fnImageUnload ||
+        !fnGetCfg || !fnSetCfg || !fnUnused || !fnTouch || !fnBind || !fnBindEx ||
+        !fnReBase || !fnReBase64 || !fnMapSum) {
+        FreeLibrary(ih);
+        return;
+    }
+
+    BCRYPT_ALG_HANDLE sha_alg = NULL;
+    CHECK(BCryptOpenAlgorithmProvider(&sha_alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0);
+
+    char self_path[MAX_PATH], tmp_dir[MAX_PATH], pe_copy[MAX_PATH];
+    CHECK(GetModuleFileNameA(NULL, self_path, MAX_PATH) > 0);
+    CHECK(GetTempPathA(MAX_PATH, tmp_dir) > 0);
+    CHECK(GetTempFileNameA(tmp_dir, "ihp", 0, pe_copy) != 0);
+    CHECK(CopyFileA(self_path, pe_copy, FALSE));
+
+    /* 2. End-to-end PE certificate roundtrip on temp copy of security.exe */
+    HANDLE hf = CreateFileA(pe_copy, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE);
+    if (hf != INVALID_HANDLE_VALUE && sha_alg) {
+        DWORD orig_size = GetFileSize(hf, NULL);
+        CHECK(orig_size > 0x200);
+
+        DWORD cnt = 99;
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 0);
+
+        /* Baseline digests (level=0 and full flags) */
+        BYTE base_h0[32], base_hall[32], cur_h0[32], cur_hall[32];
+        DWORD bytes0 = 0, bytes_all = 0;
+        const DWORD all_flags = CERT_PE_IMAGE_DIGEST_DEBUG_INFO | CERT_PE_IMAGE_DIGEST_RESOURCES |
+                                CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO | CERT_PE_IMAGE_DIGEST_NON_PE_INFO;
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, 0, base_h0, &bytes0));
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, all_flags, base_hall, &bytes_all));
+        CHECK(bytes0 > 0x200 && bytes_all >= bytes0);
+
+        /* Add cert 0 (PKCS_SIGNED_DATA, non-8-byte-aligned dwLength = 8 + 29 = 37) */
+        BYTE cert0_raw[64];
+        memset(cert0_raw, 0, sizeof cert0_raw);
+        WIN_CERTIFICATE *c0 = (WIN_CERTIFICATE *)cert0_raw;
+        c0->dwLength = 8 + 29;
+        c0->wRevision = WIN_CERT_REVISION_2_0;
+        c0->wCertificateType = WIN_CERT_TYPE_PKCS_SIGNED_DATA;
+        for (int i = 0; i < 29; i++) c0->bCertificate[i] = (BYTE)(0x30 + i);
+        DWORD idx0 = 99;
+        CHECK(fnAdd(hf, c0, &idx0) && idx0 == 0);
+
+        /* Add cert 1 (X509, dwLength = 8 + 19 = 27) */
+        BYTE cert1_raw[64];
+        memset(cert1_raw, 0, sizeof cert1_raw);
+        WIN_CERTIFICATE *c1 = (WIN_CERTIFICATE *)cert1_raw;
+        c1->dwLength = 8 + 19;
+        c1->wRevision = WIN_CERT_REVISION_2_0;
+        c1->wCertificateType = WIN_CERT_TYPE_X509;
+        for (int i = 0; i < 19; i++) c1->bCertificate[i] = (BYTE)(0xA0 + i);
+        DWORD idx1 = 99;
+        CHECK(fnAdd(hf, c1, &idx1) && idx1 == 1);
+
+        /* Verify PE checksum was updated on disk */
+        {
+            DWORD hs = 0, cs = 0;
+            CHECK(fnMapSum(pe_copy, &hs, &cs) == 0 && hs == cs && cs != 0);
+        }
+
+        /* Enumerate with CERT_SECTION_TYPE_ANY, insufficient buffer, and type filters */
+        DWORD indices[4] = { 99, 99, 99, 99 };
+        cnt = 0;
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 2);
+        SetLastError(0);
+        cnt = 0;
+        CHECK(!fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, indices, 1) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && cnt == 2);
+        cnt = 0;
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, indices, 4) &&
+              cnt == 2 && indices[0] == 0 && indices[1] == 1);
+        cnt = 0;
+        CHECK(fnEnum(hf, WIN_CERT_TYPE_PKCS_SIGNED_DATA, &cnt, indices, 4) &&
+              cnt == 1 && indices[0] == 0);
+        cnt = 0;
+        CHECK(fnEnum(hf, WIN_CERT_TYPE_X509, &cnt, indices, 4) &&
+              cnt == 1 && indices[0] == 1);
+        cnt = 99;
+        CHECK(fnEnum(hf, WIN_CERT_TYPE_TS_STACK_SIGNED, &cnt, indices, 4) && cnt == 0);
+
+        /* ImageGetCertificateHeader */
+        WIN_CERTIFICATE hdr;
+        memset(&hdr, 0xCC, sizeof hdr);
+        CHECK(fnGetHdr(hf, 0, &hdr) &&
+              hdr.dwLength == 37 && hdr.wRevision == WIN_CERT_REVISION_2_0 &&
+              hdr.wCertificateType == WIN_CERT_TYPE_PKCS_SIGNED_DATA);
+        CHECK(fnGetHdr(hf, 1, &hdr) &&
+              hdr.dwLength == 27 && hdr.wRevision == WIN_CERT_REVISION_2_0 &&
+              hdr.wCertificateType == WIN_CERT_TYPE_X509);
+        SetLastError(0);
+        CHECK(!fnGetHdr(hf, 2, &hdr) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* ImageGetCertificateData: NULL query, undersized buffer, and full read */
+        DWORD req = 0;
+        SetLastError(0);
+        CHECK(!fnGetData(hf, 0, NULL, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req == 37);
+        BYTE out_buf[128];
+        req = 16;
+        SetLastError(0);
+        CHECK(!fnGetData(hf, 0, (LPWIN_CERTIFICATE)out_buf, &req) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && req == 37);
+        req = sizeof out_buf;
+        CHECK(fnGetData(hf, 0, (LPWIN_CERTIFICATE)out_buf, &req) &&
+              req == 37 && !memcmp(out_buf, cert0_raw, 37));
+        req = sizeof out_buf;
+        CHECK(fnGetData(hf, 1, (LPWIN_CERTIFICATE)out_buf, &req) &&
+              req == 27 && !memcmp(out_buf, cert1_raw, 27));
+
+        /* Authenticode invariant: digest matches across adding 2 certs! */
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, 0, cur_h0, NULL) && !memcmp(cur_h0, base_h0, 32));
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, all_flags, cur_hall, NULL) && !memcmp(cur_hall, base_hall, 32));
+
+        /* Callback returning FALSE aborts ImageGetDigestStream */
+        {
+            BCRYPT_HASH_HANDLE bh = NULL;
+            CHECK(BCryptCreateHash(sha_alg, &bh, NULL, 0, NULL, 0, 0) == 0);
+            ih_digest_ctx_t abort_ctx = { bh, 0, 0, 2 };
+            CHECK(!fnDigest(hf, 0, ih_digest_cb, &abort_ctx) && abort_ctx.calls == 2);
+            BCryptDestroyHash(bh);
+        }
+
+        /* Remove cert 0: cert 1 shifts to index 0 intact, checksum valid, digest unchanged */
+        CHECK(fnRemove(hf, 0));
+        cnt = 99;
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 1);
+        req = sizeof out_buf;
+        CHECK(fnGetData(hf, 0, (LPWIN_CERTIFICATE)out_buf, &req) &&
+              req == 27 && !memcmp(out_buf, cert1_raw, 27));
+        {
+            DWORD hs = 0, cs = 0;
+            CHECK(fnMapSum(pe_copy, &hs, &cs) == 0 && hs == cs);
+        }
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, 0, cur_h0, NULL) && !memcmp(cur_h0, base_h0, 32));
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, all_flags, cur_hall, NULL) && !memcmp(cur_hall, base_hall, 32));
+
+        /* Remove last cert: file size restored, 0 certs, checksum valid, digest unchanged */
+        CHECK(fnRemove(hf, 0));
+        cnt = 99;
+        CHECK(fnEnum(hf, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && cnt == 0);
+        CHECK(GetFileSize(hf, NULL) == orig_size);
+        {
+            DWORD hs = 0, cs = 0;
+            CHECK(fnMapSum(pe_copy, &hs, &cs) == 0 && hs == cs);
+        }
+        CHECK(ih_hash_pe(fnDigest, sha_alg, hf, 0, cur_h0, NULL) && !memcmp(cur_h0, base_h0, 32));
+        SetLastError(0);
+        CHECK(!fnRemove(hf, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* TouchFileTimes: explicit SYSTEMTIME + NULL (current time) */
+        SYSTEMTIME st_set = { 2024, 6, 6, 15, 12, 34, 56, 0 };
+        CHECK(fnTouch(hf, &st_set));
+        FILETIME ft_wr = { 0, 0 };
+        SYSTEMTIME st_got = { 0 };
+        CHECK(GetFileTime(hf, NULL, NULL, &ft_wr) && FileTimeToSystemTime(&ft_wr, &st_got));
+        CHECK(st_got.wYear == 2024 && st_got.wMonth == 6 && st_got.wDay == 15 &&
+              st_got.wHour == 12 && st_got.wMinute == 34 && st_got.wSecond == 56);
+        CHECK(fnTouch(hf, NULL));
+        FILETIME ft_now = { 0, 0 };
+        CHECK(GetFileTime(hf, NULL, NULL, &ft_now));
+        CHECK(CompareFileTime(&ft_now, &ft_wr) > 0);
+
+        CloseHandle(hf);
+    }
+
+    /* 3. MapAndLoad / UnMapAndLoad / ImageLoad / ImageUnload on pe_copy */
+    {
+        LOADED_IMAGE li;
+        memset(&li, 0xAA, sizeof li);
+        CHECK(fnMapAndLoad(pe_copy, NULL, &li, FALSE, TRUE));
+        CHECK(li.MappedAddress != NULL && li.FileHeader != NULL && li.Sections != NULL);
+        CHECK(li.NumberOfSections > 0 && li.SizeOfImage > 0x200);
+        CHECK(li.fReadOnly == TRUE && li.fDOSImage == FALSE && li.Version == 1);
+        CHECK(li.ModuleName != NULL && strstr(li.ModuleName, "ihp") != NULL);
+        DWORD unused_sz = 0xdeadbeef;
+        DWORD unused_off = fnUnused(&li, &unused_sz);
+        CHECK(unused_off > 0 && unused_off + unused_sz <= li.FileHeader->OptionalHeader.SizeOfHeaders);
+        CHECK(fnUnMapAndLoad(&li));
+        CHECK(li.MappedAddress == NULL);
+
+        /* ImageLoad refcounting cache */
+        PLOADED_IMAGE p1 = fnImageLoad(pe_copy, NULL);
+        PLOADED_IMAGE p2 = fnImageLoad(pe_copy, NULL);
+        CHECK(p1 != NULL && p2 == p1 && p1->MappedAddress != NULL && p1->fReadOnly == TRUE);
+        CHECK(fnImageUnload(p1));
+        CHECK(p1->MappedAddress != NULL && p1->MappedAddress[0] == 'M' && p1->MappedAddress[1] == 'Z');
+        CHECK(fnImageUnload(p2));
+        SetLastError(0);
+        CHECK(!fnImageUnload(p1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    DeleteFileA(pe_copy);
+
+    /* 4. Synthetic PE: Get/SetImageConfigInformation, checksum update on UnMapAndLoad,
+     *    DigestLevel flag sensitivity, BindImageEx, ReBaseImage/ReBaseImage64 */
+    {
+        char syn_path[MAX_PATH];
+        CHECK(GetTempFileNameA(tmp_dir, "syn", 0, syn_path) != 0);
+        BYTE syn_buf[0xC00];
+        DWORD syn_len = ih_build_synthetic_pe(syn_buf, sizeof syn_buf);
+        CHECK(syn_len == sizeof syn_buf && ih_write_file(syn_path, syn_buf, syn_len));
+
+        /* DigestLevel flag sensitivity (imports, resources, debug) */
+        if (sha_alg) {
+            HANDLE hs = CreateFileA(syn_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hs != INVALID_HANDLE_VALUE);
+            if (hs != INVALID_HANDLE_VALUE) {
+                BYTE h_none[32], h_imp[32], h_rsrc[32], h_dbg[32];
+                DWORD b_none = 0, b_imp = 0, b_rsrc = 0, b_dbg = 0;
+                CHECK(ih_hash_pe(fnDigest, sha_alg, hs, 0, h_none, &b_none));
+                CHECK(ih_hash_pe(fnDigest, sha_alg, hs, CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO, h_imp, &b_imp));
+                CHECK(ih_hash_pe(fnDigest, sha_alg, hs, CERT_PE_IMAGE_DIGEST_RESOURCES, h_rsrc, &b_rsrc));
+                CHECK(ih_hash_pe(fnDigest, sha_alg, hs, CERT_PE_IMAGE_DIGEST_DEBUG_INFO, h_dbg, &b_dbg));
+                CHECK(b_imp > b_none && memcmp(h_imp, h_none, 32) != 0);
+                CHECK(b_rsrc > b_none && memcmp(h_rsrc, h_none, 32) != 0);
+                CHECK(b_dbg > b_none && memcmp(h_dbg, h_none, 32) != 0);
+                CloseHandle(hs);
+            }
+        }
+
+        /* GetImageConfigInformation + SetImageConfigInformation + UnMapAndLoad checksum recompute */
+        LOADED_IMAGE li = { 0 };
+        CHECK(fnMapAndLoad(syn_path, NULL, &li, FALSE, TRUE));
+        IMAGE_LOAD_CONFIG_DIRECTORY cfg;
+        memset(&cfg, 0, sizeof cfg);
+        CHECK(fnGetCfg(&li, &cfg));
+        CHECK(cfg.Size == sizeof(cfg) && cfg.TimeDateStamp == 0x55AA1234u &&
+              cfg.CriticalSectionDefaultTimeout == 4242u);
+        /* ReadOnly mapping must reject SetImageConfigInformation */
+        SetLastError(0);
+        CHECK(!fnSetCfg(&li, &cfg) && GetLastError() == ERROR_ACCESS_DENIED);
+        DWORD u_sz = 0;
+        DWORD u_off = fnUnused(&li, &u_sz);
+        CHECK(u_off == 0x80 + sizeof(IMAGE_NT_HEADERS) + 4 * sizeof(IMAGE_SECTION_HEADER));
+        CHECK(u_off + u_sz == 0x400);
+        CHECK(fnUnMapAndLoad(&li));
+
+        CHECK(fnMapAndLoad(syn_path, NULL, &li, FALSE, FALSE));
+        cfg.TimeDateStamp = 0xCAFEBABEu;
+        cfg.CriticalSectionDefaultTimeout = 9001u;
+        CHECK(fnSetCfg(&li, &cfg));
+        memset(&cfg, 0, sizeof cfg);
+        CHECK(fnGetCfg(&li, &cfg) && cfg.TimeDateStamp == 0xCAFEBABEu &&
+              cfg.CriticalSectionDefaultTimeout == 9001u);
+        CHECK(fnUnMapAndLoad(&li));
+        /* Verify persisted config & recomputed checksum */
+        {
+            DWORD hs = 0, cs = 0;
+            CHECK(fnMapSum(syn_path, &hs, &cs) == 0 && hs == cs && cs != 0);
+        }
+        CHECK(fnMapAndLoad(syn_path, NULL, &li, FALSE, TRUE));
+        memset(&cfg, 0, sizeof cfg);
+        CHECK(fnGetCfg(&li, &cfg) && cfg.TimeDateStamp == 0xCAFEBABEu &&
+              cfg.CriticalSectionDefaultTimeout == 9001u);
+        CHECK(fnUnMapAndLoad(&li));
+
+        /* BindImage / BindImageEx */
+        SetLastError(0);
+        CHECK(!fnBindEx(BIND_NO_BOUND_IMPORTS | BIND_NO_UPDATE, "Z:\\no\\such\\missing_imagehlp.dll", NULL, NULL, ih_bind_cb) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND);
+        memset(&g_ih_bind_ctx, 0, sizeof g_ih_bind_ctx);
+        CHECK(fnBindEx(BIND_NO_BOUND_IMPORTS | BIND_NO_UPDATE, syn_path, NULL, NULL, ih_bind_cb));
+        CHECK(g_ih_bind_ctx.saw_module == 1 && !strcmp(g_ih_bind_ctx.mod_name, "kernel32.dll"));
+        CHECK(g_ih_bind_ctx.saw_proc == 1 && !strcmp(g_ih_bind_ctx.proc_name, "GetLastError"));
+        CHECK(fnBind(syn_path, NULL, NULL));
+
+        /* ReBaseImage / ReBaseImage64 (query + actual relocation) */
+        ULONG old_sz = 0, new_sz = 0;
+        ULONG64 old_b64 = 0, new_b64 = 0;
+        CHECK(fnReBase64(syn_path, NULL, FALSE, FALSE, FALSE, 0, &old_sz, &old_b64, &new_sz, &new_b64, 0));
+        CHECK(old_sz == 0x5000 && new_sz == 0x5000 && new_b64 == old_b64);
+
+        ULONG_PTR old_bp = 0;
+#ifdef _WIN64
+        ULONG_PTR new_bp = (ULONG_PTR)0x0000000150000000ULL;
+#else
+        ULONG_PTR new_bp = (ULONG_PTR)0x20000000UL;
+#endif
+        CHECK(fnReBase(syn_path, NULL, TRUE, FALSE, FALSE, 0, &old_sz, &old_bp, &new_sz, &new_bp, 0x12345678u));
+        CHECK(old_bp != new_bp);
+        /* Verify relocation updated absolute pointer in .text + 0x10 and checksum stayed valid */
+        {
+            DWORD hs = 0, cs = 0;
+            CHECK(fnMapSum(syn_path, &hs, &cs) == 0 && hs == cs);
+            CHECK(fnMapAndLoad(syn_path, NULL, &li, FALSE, TRUE));
+#ifdef _WIN64
+            CHECK(li.FileHeader->OptionalHeader.ImageBase == 0x0000000150000000ULL);
+            CHECK(*(ULONGLONG *)(li.MappedAddress + 0x410) == 0x0000000150001000ULL);
+#else
+            CHECK(li.FileHeader->OptionalHeader.ImageBase == 0x20000000UL);
+            CHECK(*(DWORD *)(li.MappedAddress + 0x410) == 0x20001000UL);
+#endif
+            CHECK(li.FileHeader->FileHeader.TimeDateStamp == 0x12345678u);
+            CHECK(fnUnMapAndLoad(&li));
+        }
+        DeleteFileA(syn_path);
+    }
+
+    /* 5. Malformed / truncated PE & OOB dwLength / bad handle rejection */
+    {
+        char bad_path[MAX_PATH];
+        CHECK(GetTempFileNameA(tmp_dir, "bad", 0, bad_path) != 0);
+        DWORD cnt = 0, req = 0;
+        WIN_CERTIFICATE hdr = { 0 };
+
+        /* NULL / INVALID_HANDLE_VALUE */
+        SetLastError(0);
+        CHECK(!fnEnum(NULL, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!fnEnum(INVALID_HANDLE_VALUE, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!fnDigest(NULL, 0, ih_digest_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!fnTouch(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Empty file */
+        CHECK(ih_write_file(bad_path, "", 0));
+        HANDLE hb = CreateFileA(bad_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hb != INVALID_HANDLE_VALUE);
+        if (hb != INVALID_HANDLE_VALUE) {
+            CHECK(!fnEnum(hb, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0));
+            CHECK(!fnDigest(hb, 0, ih_digest_cb, NULL));
+            CloseHandle(hb);
+        }
+
+        /* Truncated garbage file */
+        BYTE junk[32] = "MZ\x90\x00not a real PE file";
+        CHECK(ih_write_file(bad_path, junk, sizeof junk));
+        hb = CreateFileA(bad_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hb != INVALID_HANDLE_VALUE) {
+            CHECK(!fnEnum(hb, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0));
+            CloseHandle(hb);
+        }
+
+        /* Corrupt WIN_CERTIFICATE entries: dwLength == 0, dwLength == 4 (< 8), dwLength OOB, sec_dir overlapping headers, 32-bit wrap */
+        BYTE bad_pe[0xC40];
+        static const struct { DWORD sec_va, sec_sz, cert_len; } cases[] = {
+            { 0xC00, 0x20, 0 },          /* dwLength == 0 (infinite-loop trap) */
+            { 0xC00, 0x20, 4 },          /* dwLength < 8 */
+            { 0xC00, 0x20, 0x10000 },    /* dwLength OOB past security dir & EOF */
+            { 0x10,  0x20, 16 },         /* security dir overlapping DOS/PE header */
+            { 0xFFFFFFF0u, 0x100, 16 },  /* 32-bit offset + size wraparound */
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+            memset(bad_pe, 0, sizeof bad_pe);
+            DWORD base_len = ih_build_synthetic_pe(bad_pe, 0xC00);
+            CHECK(base_len == 0xC00);
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(bad_pe + 0x80);
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = cases[i].sec_va;
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size = cases[i].sec_sz;
+            WIN_CERTIFICATE *wc = (WIN_CERTIFICATE *)(bad_pe + 0xC00);
+            wc->dwLength = cases[i].cert_len;
+            wc->wRevision = WIN_CERT_REVISION_2_0;
+            wc->wCertificateType = WIN_CERT_TYPE_PKCS_SIGNED_DATA;
+            CHECK(ih_write_file(bad_path, bad_pe, sizeof bad_pe));
+            hb = CreateFileA(bad_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hb != INVALID_HANDLE_VALUE);
+            if (hb != INVALID_HANDLE_VALUE) {
+                SetLastError(0);
+                CHECK(!fnEnum(hb, CERT_SECTION_TYPE_ANY, &cnt, NULL, 0) && GetLastError() == ERROR_INVALID_DATA);
+                SetLastError(0);
+                CHECK(!fnGetHdr(hb, 0, &hdr) && GetLastError() == ERROR_INVALID_DATA);
+                req = 0;
+                SetLastError(0);
+                CHECK(!fnGetData(hb, 0, NULL, &req) && GetLastError() == ERROR_INVALID_DATA);
+                CloseHandle(hb);
+            }
+        }
+        DeleteFileA(bad_path);
+    }
+
+    if (sha_alg) BCryptCloseAlgorithmProvider(sha_alg, 0);
+    FreeLibrary(ih);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--sandboxchild")) return sandbox_child();
@@ -4190,6 +4877,7 @@ int main(int argc, char **argv)
 
         FreeSid(test_sid);
     }
+    test_imagehlp_integrity();
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }
