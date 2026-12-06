@@ -2379,6 +2379,564 @@ static void test_driver_store_location(void)
     DeleteFileA(bare_path);
 }
 
+static UINT CALLBACK topic426_copy_cb(PVOID ctx, UINT notif, UINT_PTR p1, UINT_PTR p2)
+{
+    int *seen = (int *)ctx;
+    (void)p1; (void)p2;
+    if (notif == SPFILENOTIFY_STARTCOPY) { *seen |= 1; return FILEOP_DOIT; }
+    if (notif == SPFILENOTIFY_ENDCOPY) { *seen |= 2; return 0; }
+    return FILEOP_DOIT;
+}
+
+static void test_topic426_cm(void)
+{
+    HMODULE cm = LoadLibraryA("cfgmgr32.dll");
+    HMODULE sa = GetModuleHandleA("setupapi.dll");
+    CHECK(cm != NULL && sa != NULL);
+    if (!cm || !sa) return;
+
+    /* Verify new CM_* exports resolve in BOTH cfgmgr32.dll and setupapi.dll */
+    static const char *const kBoth[] = {
+        "CM_Create_Range_List", "CM_Free_Range_List", "CM_Add_Range", "CM_Delete_Range",
+        "CM_Dup_Range_List", "CM_First_Range", "CM_Next_Range", "CM_Find_Range",
+        "CM_Intersect_Range_List", "CM_Invert_Range_List", "CM_Merge_Range_List", "CM_Test_Range_Available",
+        "CM_Add_Empty_Log_Conf", "CM_Free_Log_Conf", "CM_Free_Log_Conf_Handle",
+        "CM_Get_First_Log_Conf", "CM_Get_Next_Log_Conf", "CM_Get_Log_Conf_Priority",
+        "CM_Add_Res_Des", "CM_Modify_Res_Des", "CM_Free_Res_Des", "CM_Free_Res_Des_Handle",
+        "CM_Get_Next_Res_Des", "CM_Get_Res_Des_Data", "CM_Get_Res_Des_Data_Size",
+        "CM_Detect_Resource_Conflict", "CM_Query_Resource_Conflict_List",
+        "CM_Free_Resource_Conflict_Handle", "CM_Get_Resource_Conflict_Count",
+        "CM_Get_Resource_Conflict_DetailsA", "CM_Get_Resource_Conflict_DetailsW",
+        "CM_Get_Global_State", "CM_Get_Hardware_Profile_InfoW", "CM_Get_HW_Prof_FlagsW",
+        "CM_Set_HW_Prof_FlagsW", "CM_Add_IDW", "CM_Enable_DevNode", "CM_Disable_DevNode",
+        "CM_Is_Version_Available", "CM_Is_Dock_Station_Present", "CM_Set_DevNode_Problem"
+    };
+    for (size_t i = 0; i < sizeof(kBoth) / sizeof(kBoth[0]); i++) {
+        CHECK(GetProcAddress(cm, kBoth[i]) != NULL);
+        CHECK(GetProcAddress(sa, kBoth[i]) != NULL);
+    }
+
+    /* ---- 1. Range Lists ---- */
+    {
+        RANGE_LIST rl1 = 0, rl2 = 0, rl3 = 0;
+        CHECK(CM_Create_Range_List(NULL, 0) == CR_INVALID_POINTER);
+        CHECK(CM_Create_Range_List(&rl1, 1) == CR_INVALID_FLAG);
+        CHECK(CM_Create_Range_List(&rl1, 0) == CR_SUCCESS && rl1 != 0);
+        CHECK(CM_Create_Range_List(&rl2, 0) == CR_SUCCESS && rl2 != 0);
+        CHECK(CM_Create_Range_List(&rl3, 0) == CR_SUCCESS && rl3 != 0);
+
+        /* Invalid range / flags */
+        CHECK(CM_Add_Range(20, 10, rl1, 0) == CR_INVALID_RANGE);
+        CHECK(CM_Add_Range(10, 20, rl1, 0xFF) == CR_INVALID_FLAG);
+        CHECK(CM_Add_Range(10, 20, 0, 0) == CR_INVALID_RANGE_LIST);
+
+        /* Add, merge overlapping and adjacent intervals */
+        CHECK(CM_Add_Range(0x1000, 0x1FFF, rl1, CM_ADD_RANGE_ADDIFCONFLICT) == CR_SUCCESS);
+        CHECK(CM_Add_Range(0x2000, 0x2FFF, rl1, CM_ADD_RANGE_ADDIFCONFLICT) == CR_SUCCESS); /* adjacent -> [0x1000, 0x2FFF] */
+        CHECK(CM_Add_Range(0x5000, 0x5FFF, rl1, CM_ADD_RANGE_ADDIFCONFLICT) == CR_SUCCESS);
+        CHECK(CM_Add_Range(0x2500, 0x3500, rl1, CM_ADD_RANGE_DONOTADDIFCONFLICT) == CR_FAILURE);
+        CHECK(CM_Add_Range(0x6000, 0x6FFF, rl1, CM_ADD_RANGE_DONOTADDIFCONFLICT) == CR_SUCCESS); /* adjacent non-overlapping -> [0x5000, 0x6FFF] */
+
+        /* Test availability */
+        CHECK(CM_Test_Range_Available(0x0000, 0x0FFF, rl1, 0) == CR_SUCCESS);
+        CHECK(CM_Test_Range_Available(0x3000, 0x4FFF, rl1, 0) == CR_SUCCESS);
+        CHECK(CM_Test_Range_Available(0x2FFF, 0x3000, rl1, 0) == CR_FAILURE);
+        CHECK(CM_Test_Range_Available(0x5500, 0x5600, rl1, 0) == CR_FAILURE);
+
+        /* First / Next enumeration */
+        DWORDLONG s = 0, e = 0;
+        RANGE_ELEMENT el = 0;
+        CHECK(CM_First_Range(rl1, &s, &e, &el, 0) == CR_SUCCESS && s == 0x1000 && e == 0x2FFF && el != 0);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x5000 && e == 0x6FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_FAILURE && el == 0);
+
+        /* Find range with alignment (both stride and MR_Align mask forms) */
+        DWORDLONG found = 0;
+        CHECK(CM_Find_Range(&found, 0x1000, 0x1000, 0x1000, 0xFFFF, rl1, 0) == CR_SUCCESS && found == 0x3000);
+        CHECK(CM_Find_Range(&found, 0x1001, 0x2000, ~0xFFFULL, 0xFFFF, rl1, 0) == CR_SUCCESS && found == 0x3000);
+        CHECK(CM_Find_Range(&found, 0x1000, 0x3000, 0x1000, 0xFFFF, rl1, 0) == CR_SUCCESS && found == 0x7000);
+        CHECK(CM_Find_Range(&found, 0x1000, 0x3000, 0x1000, 0x6FFF, rl1, 0) == CR_FAILURE);
+
+        /* Delete middle of interval -> splits into two */
+        CHECK(CM_Delete_Range(0x1800, 0x27FF, rl1, 0) == CR_SUCCESS);
+        CHECK(CM_First_Range(rl1, &s, &e, &el, 0) == CR_SUCCESS && s == 0x1000 && e == 0x17FF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x2800 && e == 0x2FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x5000 && e == 0x6FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_FAILURE);
+
+        /* Dup, Intersect, Merge, Invert (including UINT64_MAX boundary) */
+        CHECK(CM_Dup_Range_List(rl1, rl2, 0) == CR_SUCCESS);
+        CHECK(CM_Add_Range(0x2C00, 0x5500, rl3, 0) == CR_SUCCESS);
+        CHECK(CM_Intersect_Range_List(rl1, rl3, rl2, 0) == CR_SUCCESS);
+        CHECK(CM_First_Range(rl2, &s, &e, &el, 0) == CR_SUCCESS && s == 0x2C00 && e == 0x2FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x5000 && e == 0x5500);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_FAILURE);
+
+        /* Merge with DONOTADDIFCONFLICT fails on overlap, succeeds on disjoint */
+        CHECK(CM_Merge_Range_List(rl1, rl3, rl2, CM_ADD_RANGE_DONOTADDIFCONFLICT) == CR_FAILURE);
+        CHECK(CM_Merge_Range_List(rl1, rl3, rl2, CM_ADD_RANGE_ADDIFCONFLICT) == CR_SUCCESS);
+        CHECK(CM_First_Range(rl2, &s, &e, &el, 0) == CR_SUCCESS && s == 0x1000 && e == 0x17FF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x2800 && e == 0x6FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_FAILURE);
+
+        /* Invert up to 0x7FFF and UINT64_MAX edge */
+        CHECK(CM_Invert_Range_List(rl2, rl3, 0x7FFF, 0) == CR_SUCCESS);
+        CHECK(CM_First_Range(rl3, &s, &e, &el, 0) == CR_SUCCESS && s == 0 && e == 0x0FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x1800 && e == 0x27FF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_SUCCESS && s == 0x7000 && e == 0x7FFF);
+        CHECK(CM_Next_Range(&el, &s, &e, 0) == CR_FAILURE);
+
+        CHECK(CM_Add_Range(0xFFFFFFFFFFFFFFF0ULL, 0xFFFFFFFFFFFFFFFFULL, rl3, 0) == CR_SUCCESS);
+        CHECK(CM_Invert_Range_List(rl3, rl3, 0xFFFFFFFFFFFFFFFFULL, 0) == CR_SUCCESS);
+        CHECK(CM_Test_Range_Available(0xFFFFFFFFFFFFFFF0ULL, 0xFFFFFFFFFFFFFFFFULL, rl3, 0) == CR_SUCCESS);
+
+        CHECK(CM_Free_Range_List(rl1, 0) == CR_SUCCESS);
+        CHECK(CM_Free_Range_List(rl1, 0) == CR_INVALID_RANGE_LIST);
+        CHECK(CM_Free_Range_List(rl2, 0) == CR_SUCCESS);
+        CHECK(CM_Free_Range_List(rl3, 0) == CR_SUCCESS);
+    }
+
+    /* ---- 2. LogConf, ResDes & Resource Conflict Detection ---- */
+    {
+        DEVINST root = 0, dev1 = 0, dev2 = 0;
+        CHECK(CM_Locate_DevNodeW(&root, NULL, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS && root != 0);
+        CHECK(CM_Create_DevNodeW(&dev1, (DEVINSTID_W)L"ROOT\\TITANIA_CM426\\0001", root, CM_CREATE_DEVNODE_PHANTOM) == CR_SUCCESS);
+        CHECK(CM_Create_DevNodeW(&dev2, (DEVINSTID_W)L"ROOT\\TITANIA_CM426\\0002", root, CM_CREATE_DEVNODE_PHANTOM) == CR_SUCCESS);
+
+        LOG_CONF lc_hi = 0, lc_lo = 0, lc_first = 0, lc_next = 0;
+        CHECK(CM_Get_First_Log_Conf(&lc_first, dev1, ALLOC_LOG_CONF) == CR_NO_MORE_LOG_CONF);
+        CHECK(CM_Add_Empty_Log_Conf(&lc_lo, dev1, 0x2000, ALLOC_LOG_CONF) == CR_SUCCESS);
+        CHECK(CM_Add_Empty_Log_Conf(&lc_hi, dev1, 0x1000, ALLOC_LOG_CONF) == CR_SUCCESS);
+
+        PRIORITY pri = 0;
+        CHECK(CM_Get_First_Log_Conf(&lc_first, dev1, ALLOC_LOG_CONF) == CR_SUCCESS);
+        CHECK(CM_Get_Log_Conf_Priority(lc_first, &pri, 0) == CR_SUCCESS && pri == 0x1000);
+        CHECK(CM_Get_Next_Log_Conf(&lc_next, lc_first, 0) == CR_SUCCESS);
+        CHECK(CM_Get_Log_Conf_Priority(lc_next, &pri, 0) == CR_SUCCESS && pri == 0x2000);
+        CHECK(CM_Get_Next_Log_Conf(&lc_next, lc_next, 0) == CR_NO_MORE_LOG_CONF);
+
+        /* Add Mem + IO resource descriptors to dev1's ALLOC_LOG_CONF */
+        MEM_DES mem1;
+        memset(&mem1, 0, sizeof(mem1));
+        mem1.MD_Count = 0; mem1.MD_Type = MType_Range;
+        mem1.MD_Alloc_Base = 0xFE000000ULL; mem1.MD_Alloc_End = 0xFE00FFFFULL;
+        RES_DES rd1 = 0, rd2 = 0, rd_mod = 0, rd_cur = 0, rd_prev = 0;
+        CHECK(CM_Add_Res_Des(&rd1, lc_hi, ResType_Mem, &mem1, sizeof(mem1), 0) == CR_SUCCESS && rd1 != 0);
+
+        IO_DES io1;
+        memset(&io1, 0, sizeof(io1));
+        io1.IOD_Alloc_Base = 0x03F8; io1.IOD_Alloc_End = 0x03FF;
+        CHECK(CM_Add_Res_Des(&rd2, lc_hi, ResType_IO, &io1, sizeof(io1), 0) == CR_SUCCESS && rd2 != 0);
+
+        /* Enumerate & read data */
+        RESOURCEID rid = 0;
+        ULONG sz = 0;
+        CHECK(CM_Get_Next_Res_Des(&rd_cur, lc_hi, ResType_All, &rid, 0) == CR_SUCCESS && rid == ResType_Mem);
+        CHECK(CM_Get_Res_Des_Data_Size(&sz, rd_cur, 0) == CR_SUCCESS && sz == sizeof(mem1));
+        MEM_DES mem_out;
+        memset(&mem_out, 0, sizeof(mem_out));
+        CHECK(CM_Get_Res_Des_Data(rd_cur, &mem_out, 4, 0) == CR_BUFFER_SMALL);
+        CHECK(CM_Get_Res_Des_Data(rd_cur, &mem_out, sizeof(mem_out), 0) == CR_SUCCESS &&
+              mem_out.MD_Alloc_Base == 0xFE000000ULL && mem_out.MD_Alloc_End == 0xFE00FFFFULL);
+        CHECK(CM_Free_Res_Des_Handle(rd_cur) == CR_SUCCESS);
+
+        /* Filter by ResType_IO */
+        CHECK(CM_Get_Next_Res_Des(&rd_cur, lc_hi, ResType_IO, &rid, 0) == CR_SUCCESS && rid == ResType_IO);
+        CHECK(CM_Free_Res_Des_Handle(rd_cur) == CR_SUCCESS);
+
+        /* Modify ResDes */
+        mem1.MD_Alloc_End = 0xFE01FFFFULL;
+        CHECK(CM_Modify_Res_Des(&rd_mod, rd1, ResType_Mem, &mem1, sizeof(mem1), 0) == CR_SUCCESS);
+        CHECK(CM_Get_Res_Des_Data(rd_mod, &mem_out, sizeof(mem_out), 0) == CR_SUCCESS &&
+              mem_out.MD_Alloc_End == 0xFE01FFFFULL);
+
+        /* Conflict detection from dev2 against dev1's ALLOC_LOG_CONF */
+        MEM_DES probe_hit = mem1;
+        probe_hit.MD_Alloc_Base = 0xFE010000ULL; probe_hit.MD_Alloc_End = 0xFE020000ULL;
+        BOOL conflict = FALSE;
+        CHECK(CM_Detect_Resource_Conflict(dev2, ResType_Mem, &probe_hit, sizeof(probe_hit), &conflict, 0) == CR_SUCCESS && conflict == TRUE);
+        MEM_DES probe_miss = mem1;
+        probe_miss.MD_Alloc_Base = 0xFE050000ULL; probe_miss.MD_Alloc_End = 0xFE05FFFFULL;
+        CHECK(CM_Detect_Resource_Conflict(dev2, ResType_Mem, &probe_miss, sizeof(probe_miss), &conflict, 0) == CR_SUCCESS && conflict == FALSE);
+
+        CONFLICT_LIST cl = 0;
+        ULONG ccnt = 0;
+        CHECK(CM_Query_Resource_Conflict_List(&cl, dev2, ResType_Mem, &probe_hit, sizeof(probe_hit), 0, NULL) == CR_SUCCESS && cl != 0);
+        CHECK(CM_Get_Resource_Conflict_Count(cl, &ccnt) == CR_SUCCESS && ccnt == 1);
+        CONFLICT_DETAILS_W cdw;
+        memset(&cdw, 0, sizeof(cdw));
+        cdw.CD_ulSize = 4;
+        CHECK(CM_Get_Resource_Conflict_DetailsW(cl, 0, &cdw) == CR_INVALID_STRUCTURE_SIZE);
+        cdw.CD_ulSize = sizeof(cdw);
+        cdw.CD_ulMask = CM_CDMASK_DEVINST | CM_CDMASK_FLAGS | CM_CDMASK_DESCRIPTION;
+        CHECK(CM_Get_Resource_Conflict_DetailsW(cl, 0, &cdw) == CR_SUCCESS &&
+              cdw.CD_dnDevInst == dev1 && wcsstr(cdw.CD_szDescription, L"TITANIA_CM426") != NULL);
+        CONFLICT_DETAILS_A cda;
+        memset(&cda, 0, sizeof(cda));
+        cda.CD_ulSize = sizeof(cda);
+        cda.CD_ulMask = CM_CDMASK_DEVINST | CM_CDMASK_DESCRIPTION;
+        CHECK(CM_Get_Resource_Conflict_DetailsA(cl, 0, &cda) == CR_SUCCESS &&
+              cda.CD_dnDevInst == dev1 && strstr(cda.CD_szDescription, "TITANIA_CM426") != NULL);
+        CHECK(CM_Get_Resource_Conflict_DetailsA(cl, 1, &cda) == CR_INVALID_INDEX);
+        CHECK(CM_Free_Resource_Conflict_Handle(cl) == CR_SUCCESS);
+        CHECK(CM_Free_Resource_Conflict_Handle(cl) == CR_INVALID_CONFLICT_LIST);
+
+        /* Free ResDes and LogConf */
+        CHECK(CM_Free_Res_Des(&rd_prev, rd2, 0) == CR_SUCCESS && rd_prev != 0);
+        CHECK(CM_Free_Res_Des_Handle(rd_prev) == CR_SUCCESS);
+        CHECK(CM_Free_Res_Des_Handle(rd2) == CR_SUCCESS);
+        CHECK(CM_Free_Res_Des_Handle(rd_mod) == CR_SUCCESS);
+        CHECK(CM_Free_Res_Des_Handle(rd1) == CR_SUCCESS);
+        CHECK(CM_Free_Log_Conf(lc_hi, 0) == CR_SUCCESS);
+        CHECK(CM_Free_Log_Conf(lc_lo, 0) == CR_SUCCESS);
+        CHECK(CM_Free_Log_Conf_Handle(lc_hi) == CR_SUCCESS);
+        CHECK(CM_Free_Log_Conf_Handle(lc_lo) == CR_SUCCESS);
+        CHECK(CM_Free_Log_Conf_Handle(lc_first) == CR_SUCCESS);
+        CHECK(CM_Free_Log_Conf_Handle(lc_next) == CR_SUCCESS);
+
+        /* ---- 3. Global state, HW profiles, flags, Add_ID, devnode state ---- */
+        ULONG gstate = 0;
+        CHECK(CM_Get_Global_State(&gstate, 0) == CR_SUCCESS &&
+              (gstate & (CM_GLOBAL_STATE_CAN_DO_UI | CM_GLOBAL_STATE_SERVICES_AVAILABLE)) ==
+              (CM_GLOBAL_STATE_CAN_DO_UI | CM_GLOBAL_STATE_SERVICES_AVAILABLE));
+        CHECK(CM_Get_Global_State_Ex(&gstate, 0, (HMACHINE)(ULONG_PTR)1) == CR_ACCESS_DENIED);
+
+        HWPROFILEINFO_W hpw;
+        memset(&hpw, 0, sizeof(hpw));
+        CHECK(CM_Get_Hardware_Profile_InfoW(0, &hpw, 0) == CR_SUCCESS &&
+              hpw.HWPI_ulHWProfile == 1 && !wcscmp(hpw.HWPI_szFriendlyName, L"Profile 0001"));
+        CHECK(CM_Get_Hardware_Profile_InfoW(0xFFFFFFFFu, &hpw, 0) == CR_SUCCESS && hpw.HWPI_ulHWProfile == 1);
+        CHECK(CM_Get_Hardware_Profile_InfoW(1, &hpw, 0) == CR_NO_MORE_HW_PROFILES);
+        HWPROFILEINFO_A hpa;
+        memset(&hpa, 0, sizeof(hpa));
+        CHECK(CM_Get_Hardware_Profile_InfoA(0, &hpa, 0) == CR_SUCCESS &&
+              hpa.HWPI_ulHWProfile == 1 && !strcmp(hpa.HWPI_szFriendlyName, "Profile 0001"));
+
+        ULONG pflags = 0x99;
+        CHECK(CM_Get_HW_Prof_FlagsW((DEVINSTID_W)L"ROOT\\TITANIA_CM426\\0001", 0, &pflags, 0) == CR_SUCCESS && pflags == 0);
+        CHECK(CM_Set_HW_Prof_FlagsW((DEVINSTID_W)L"ROOT\\TITANIA_CM426\\0001", 0, 1 /* CSCONFIGFLAG_DISABLED */, 0) == CR_SUCCESS);
+        CHECK(CM_Get_HW_Prof_FlagsA((DEVINSTID_A)"ROOT\\TITANIA_CM426\\0001", 1, &pflags, 0) == CR_SUCCESS && pflags == 1);
+        CHECK(CM_Set_HW_Prof_FlagsA((DEVINSTID_A)"ROOT\\TITANIA_CM426\\0001", 0, 0, 0) == CR_SUCCESS);
+
+        CHECK(CM_Add_IDW(dev1, (WCHAR *)L"TITANIA\\HWID_426", CM_ADD_ID_HARDWARE) == CR_SUCCESS);
+        WCHAR hwbuf[128] = { 0 };
+        ULONG hwlen = sizeof(hwbuf), hwtype = 0;
+        CHECK(CM_Get_DevNode_Registry_PropertyW(dev1, CM_DRP_HARDWAREID, &hwtype, hwbuf, &hwlen, 0) == CR_SUCCESS &&
+              wcsstr(hwbuf, L"TITANIA\\HWID_426") != NULL);
+
+        CHECK(CM_Is_Version_Available(0x0400) == TRUE);
+        CHECK(CM_Is_Version_Available(0x0500) == FALSE);
+        CHECK(CM_Is_Version_Available_Ex(0x0400, (HMACHINE)(ULONG_PTR)1) == FALSE);
+        BOOL docked = TRUE;
+        CHECK(CM_Is_Dock_Station_Present(&docked) == CR_SUCCESS && docked == FALSE);
+        CHECK(CM_Disable_DevNode(dev1, 0) == CR_SUCCESS);
+        CHECK(CM_Enable_DevNode(dev1, 0) == CR_SUCCESS);
+        CHECK(CM_Setup_DevNode(dev1, CM_SETUP_DEVNODE_READY) == CR_SUCCESS);
+        CHECK(CM_Set_DevNode_Problem(dev1, 22, 0) == CR_SUCCESS);
+        CHECK(CM_Set_DevNode_Problem(dev1, 0, 0) == CR_SUCCESS);
+        CHECK(CM_Run_Detection(0) == CR_SUCCESS);
+        ULONG arb_sz = 99;
+        CHECK(CM_Query_Arbitrator_Free_Size(&arb_sz, dev1, ResType_Mem, 0) == CR_SUCCESS && arb_sz == 0);
+        CHECK(CM_Query_Arbitrator_Free_Data(NULL, 0, dev1, ResType_Mem, 0) == CR_SUCCESS);
+        CHECK(CM_Register_Device_Driver(dev1, 0) == CR_SUCCESS);
+        PNP_VETO_TYPE veto = 99;
+        WCHAR vname[32] = L"old";
+        CHECK(CM_Query_And_Remove_SubTreeW(dev1, &veto, vname, 32, 0) == CR_SUCCESS && veto == 0 && vname[0] == 0);
+        CHECK(CM_Request_Device_EjectW(dev1, &veto, vname, 32, 0) == CR_SUCCESS && veto == 0 && vname[0] == 0);
+
+        /* CM_Delete_Class_Key on an existing temp class key with subkey (review #1) */
+        {
+            GUID tmp_cls = { 0x42601234, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa } };
+            HKEY hk = NULL, hksub = NULL;
+            CHECK(RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                  "SYSTEM\\CurrentControlSet\\Control\\Class\\{42601234-1111-2222-3344-5566778899AA}",
+                  0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == 0);
+            CHECK(RegCreateKeyExA(hk, "0000", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hksub, NULL) == 0);
+            if (hksub) RegCloseKey(hksub);
+            if (hk) RegCloseKey(hk);
+            CHECK(CM_Delete_Class_Key(&tmp_cls, CM_DELETE_CLASS_SUBKEYS) == CR_SUCCESS);
+            CHECK(CM_Delete_Class_Key(&tmp_cls, CM_DELETE_CLASS_SUBKEYS) == CR_NO_SUCH_REGISTRY_KEY);
+        }
+
+        RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_CM426");
+    }
+    FreeLibrary(cm);
+}
+
+static void test_topic426_setupapi(void)
+{
+    /* ---- 1. Disk Space Lists ---- */
+    {
+        HDSKSPC dsl = SetupCreateDiskSpaceListW(NULL, 0, SPDSL_IGNORE_DISK | SPDSL_DISALLOW_NEGATIVE_ADJUST);
+        CHECK(dsl != NULL);
+        CHECK(SetupCreateDiskSpaceListW((void *)1, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        CHECK(SetupAddToDiskSpaceListW(dsl, L"C:\\setupapi_test\\f1.bin", 4096, FILEOP_COPY, NULL, 0));
+        CHECK(SetupAddToDiskSpaceListA(dsl, "C:\\setupapi_test\\f2.bin", 8192, FILEOP_COPY, NULL, 0));
+        CHECK(SetupAddToDiskSpaceListW(dsl, L"D:\\other\\f3.bin", 2048, FILEOP_COPY, NULL, 0));
+        /* Re-adding same file replaces its previous size */
+        CHECK(SetupAddToDiskSpaceListW(dsl, L"C:\\setupapi_test\\f1.bin", 1024, FILEOP_COPY, NULL, 0));
+
+        LONGLONG req_c = 0, req_d = 0, req_z = 0;
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 9216);
+        CHECK(SetupQuerySpaceRequiredOnDriveA(dsl, "d:\\", &req_d, NULL, 0) && req_d == 2048);
+        CHECK(!SetupQuerySpaceRequiredOnDriveW(dsl, L"Z:", &req_z, NULL, 0) && GetLastError() == ERROR_INVALID_DRIVE);
+
+        /* Adjust + negative adjust disallowed check */
+        CHECK(SetupAdjustDiskSpaceListW(dsl, L"C:", 500, NULL, 0));
+        CHECK(!SetupAdjustDiskSpaceListW(dsl, L"C:", -100, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 9716);
+
+        /* Query drives MULTI_SZ */
+        WCHAR drvs[64] = { 0 };
+        DWORD dreq = 0;
+        CHECK(SetupQueryDrivesInDiskSpaceListW(dsl, NULL, 0, &dreq) && dreq == 7); /* "C:\0D:\0\0" */
+        CHECK(SetupQueryDrivesInDiskSpaceListW(dsl, drvs, 64, &dreq) &&
+              !wcscmp(drvs, L"C:") && !wcscmp(drvs + 3, L"D:") && drvs[6] == 0);
+
+        /* Duplicate & independent remove */
+        HDSKSPC dup = SetupDuplicateDiskSpaceListW(dsl, NULL, 0, 0);
+        CHECK(dup != NULL);
+        CHECK(SetupRemoveFromDiskSpaceListW(dsl, L"C:\\setupapi_test\\f2.bin", FILEOP_COPY, NULL, 0));
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 1524);
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dup, L"C:", &req_c, NULL, 0) && req_c == 9716);
+
+        CHECK(SetupDestroyDiskSpaceList(dup));
+        CHECK(SetupDestroyDiskSpaceList(dsl));
+        CHECK(!SetupDestroyDiskSpaceList(dsl) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
+
+    /* ---- 2. Source Lists ---- */
+    {
+        const WCHAR *init_list[] = { L"C:\\src_a", L"C:\\src_b" };
+        CHECK(SetupSetSourceListW(SRCLIST_USER, init_list, 2));
+        CHECK(SetupAddToSourceListW(SRCLIST_USER | SRCLIST_APPEND, L"C:\\src_c"));
+        CHECK(SetupAddToSourceListW(SRCLIST_USER, L"C:\\src_front"));
+
+        PCWSTR *out_list = NULL;
+        UINT cnt = 0;
+        CHECK(SetupQuerySourceListW(SRCLIST_USER, &out_list, &cnt) && cnt == 4 && out_list != NULL);
+        if (out_list && cnt == 4) {
+            CHECK(!wcscmp(out_list[0], L"C:\\src_front"));
+            CHECK(!wcscmp(out_list[1], L"C:\\src_a"));
+            CHECK(!wcscmp(out_list[3], L"C:\\src_c"));
+        }
+        CHECK(SetupFreeSourceListW(&out_list, cnt) && out_list == NULL);
+
+        /* Temporary source list overrides default query until cancelled */
+        const WCHAR *tmp_list[] = { L"C:\\tmp_only" };
+        CHECK(SetupSetSourceListW(SRCLIST_TEMPORARY, tmp_list, 1));
+        CHECK(SetupQuerySourceListW(0, &out_list, &cnt) && cnt == 1 && !wcscmp(out_list[0], L"C:\\tmp_only"));
+        CHECK(SetupFreeSourceListW(&out_list, cnt));
+        CHECK(SetupCancelTemporarySourceList());
+        CHECK(SetupRemoveFromSourceListW(SRCLIST_USER, L"C:\\src_front"));
+        CHECK(SetupQuerySourceListW(SRCLIST_USER, &out_list, &cnt) && cnt == 3);
+        CHECK(SetupFreeSourceListW(&out_list, cnt));
+    }
+
+    /* ---- 3. SetupLog & FileLog ---- */
+    {
+        CHECK(SetupOpenLog(TRUE));
+        CHECK(SetupLogErrorW(L"Topic 426 info entry", LogSevInformation));
+        CHECK(SetupLogErrorA("Topic 426 warn entry", LogSevWarning));
+        CHECK(!SetupLogErrorA("bad sev", LogSevMaximum));
+        SetupCloseLog();
+
+        HSPFILELOG fl = SetupInitializeFileLogW(L"" T "\\t426_filelog.log", SPFILELOG_FORCENEW);
+        CHECK(fl != INVALID_HANDLE_VALUE);
+        CHECK(SetupLogFileW(fl, L"MySec", L"src.dll", L"C:\\setupapi_test\\dst.dll", 0x1234ABCDu,
+                            L"disk1.tag", L"Disk 1", L"extra-meta", 0));
+        WCHAR qbuf[128] = { 0 };
+        DWORD qreq = 0;
+        CHECK(SetupQueryFileLogW(fl, L"MySec", L"C:\\setupapi_test\\dst.dll", SetupFileLogSourceFilename, qbuf, 128, &qreq) &&
+              !wcscmp(qbuf, L"src.dll"));
+        CHECK(SetupQueryFileLogW(fl, L"MySec", L"C:\\setupapi_test\\dst.dll", SetupFileLogChecksum, qbuf, 128, &qreq) &&
+              !_wcsicmp(qbuf, L"1234abcd"));
+        CHECK(SetupQueryFileLogW(fl, L"MySec", L"C:\\setupapi_test\\dst.dll", SetupFileLogDiskTagfile, qbuf, 128, &qreq) &&
+              !wcscmp(qbuf, L"disk1.tag"));
+        CHECK(SetupQueryFileLogW(fl, L"MySec", L"C:\\setupapi_test\\dst.dll", SetupFileLogDiskDescription, qbuf, 128, &qreq) &&
+              !wcscmp(qbuf, L"Disk 1"));
+        CHECK(SetupQueryFileLogW(fl, L"MySec", L"C:\\setupapi_test\\dst.dll", SetupFileLogOtherInfo, qbuf, 128, &qreq) &&
+              !wcscmp(qbuf, L"extra-meta"));
+        CHECK(SetupTerminateFileLog(fl));
+
+        /* Reopen query-only and verify persistence on disk */
+        fl = SetupInitializeFileLogW(L"" T "\\t426_filelog.log", SPFILELOG_QUERYONLY);
+        CHECK(fl != INVALID_HANDLE_VALUE);
+        CHECK(SetupQueryFileLogW(fl, L"MySec", L"C:\\setupapi_test\\dst.dll", SetupFileLogSourceFilename, qbuf, 128, &qreq) &&
+              !wcscmp(qbuf, L"src.dll"));
+        CHECK(!SetupLogFileW(fl, L"MySec", L"a", L"b", 0, NULL, NULL, NULL, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(SetupTerminateFileLog(fl));
+        DeleteFileA(T "\\t426_filelog.log");
+    }
+
+    /* ---- 4. Compression Info (uncompressed, LZ SZDD + fallback, CAB) ---- */
+    {
+        write_text(T "\\comp_plain.txt", "hello uncompressed world");
+        WCHAR actual[MAX_PATH] = { 0 };
+        DWORD req = 0, ssz = 0, dsz = 0;
+        UINT ctype = 99;
+        CHECK(SetupGetFileCompressionInfoExW(L"" T "\\comp_plain.txt", actual, MAX_PATH, &req, &ssz, &dsz, &ctype) &&
+              ctype == FILE_COMPRESSION_NONE && ssz == 24 && dsz == 24);
+
+        /* Synthetic LZ SZDD header: 8-byte magic + 'A' + 't' + uint32 uncompressed size (1234) */
+        static const BYTE szdd[16] = { 'S','Z','D','D', 0x88,0xF0,0x27,0x33, 'A','t', 0xD2,0x04,0x00,0x00, 0xFF, 0x41 };
+        write_file(T "\\comp_lz.tx_", szdd, sizeof(szdd));
+        /* Querying comp_lz.txt should automatically find comp_lz.tx_ */
+        CHECK(SetupGetFileCompressionInfoExW(L"" T "\\comp_lz.txt", actual, MAX_PATH, &req, &ssz, &dsz, &ctype) &&
+              ctype == FILE_COMPRESSION_WINLZA && ssz == sizeof(szdd) && dsz == 1234 &&
+              wcsstr(actual, L"comp_lz.tx_") != NULL);
+
+        /* CAB file via make_cab */
+        BYTE cab_buf[512];
+        const char *cnames[] = { "inside.dat" };
+        const char *cdatas[] = { "0123456789ABCDEF0123456789ABCDEF" };
+        size_t csz = make_cab(cab_buf, cnames, cdatas, 1);
+        write_file(T "\\comp_test.cab", cab_buf, csz);
+        CHECK(SetupGetFileCompressionInfoExW(L"" T "\\comp_test.cab", actual, MAX_PATH, &req, &ssz, &dsz, &ctype) &&
+              (ctype == FILE_COMPRESSION_NTCAB || ctype == FILE_COMPRESSION_MSZIP) &&
+              ssz == (DWORD)csz && dsz == 32);
+
+        /* Non-Ex allocates via LocalAlloc; Ex accepts optional NULL size/type out params (review #3) */
+        req = 0;
+        CHECK(SetupGetFileCompressionInfoExW(L"" T "\\comp_plain.txt", NULL, 0, &req, NULL, NULL, NULL) && req > 10);
+        WCHAR *alloc_name = NULL;
+        CHECK(SetupGetFileCompressionInfoW(L"" T "\\comp_plain.txt", &alloc_name, &ssz, &dsz, &ctype) == 0 &&
+              alloc_name != NULL && ctype == FILE_COMPRESSION_NONE);
+        if (alloc_name) LocalFree(alloc_name);
+
+        DeleteFileA(T "\\comp_plain.txt");
+        DeleteFileA(T "\\comp_lz.tx_");
+        DeleteFileA(T "\\comp_test.cab");
+    }
+
+    /* ---- 5. INF queries, file install, queue flags, non-interactive mode ---- */
+    {
+        CreateDirectoryA(T "\\inf_dir426", NULL);
+        write_text(T "\\inf_dir426\\sample426.inf",
+            "[Version]\r\n"
+            "Signature=\"$Windows NT$\"\r\n"
+            "CatalogFile=sample426.cat\r\n"
+            "CatalogFile.NTx86=sample426_x86.cat\r\n"
+            "[DestinationDirs]\r\n"
+            "DefaultDestDir=10,SubDef\r\n"
+            "MyFiles=11,SubSys\r\n"
+            "[SourceDisksNames]\r\n"
+            "1=\"Test Media One\",disk1.cab,,\\media1\r\n"
+            "[SourceDisksFiles]\r\n"
+            "payload.dat=1,subdir1,4096\r\n"
+            "[MyFiles]\r\n"
+            "payload.dat\r\n"
+            "[EmptyFiles]\r\n"
+            "[DefaultInstall]\r\n"
+            "CopyFiles=MyFiles\r\n");
+
+        /* SetupGetInfFileListW */
+        WCHAR listbuf[256] = { 0 };
+        DWORD lreq = 0;
+        CHECK(SetupGetInfFileListW(L"" T "\\inf_dir426", INF_STYLE_WIN4, listbuf, 256, &lreq) &&
+              !_wcsicmp(listbuf, L"sample426.inf") && listbuf[wcslen(listbuf) + 1] == 0);
+
+        HINF hinf = SetupOpenInfFileW(L"" T "\\inf_dir426\\sample426.inf", NULL, INF_STYLE_WIN4, NULL);
+        CHECK(hinf != INVALID_HANDLE_VALUE);
+
+        /* SetupGetTargetPathW */
+        WCHAR tpath[MAX_PATH] = { 0 };
+        DWORD treq = 0;
+        CHECK(SetupGetTargetPathW(hinf, NULL, L"MyFiles", tpath, MAX_PATH, &treq) &&
+              !_wcsicmp(tpath, L"C:\\windows\\system32\\SubSys"));
+        CHECK(SetupGetTargetPathW(hinf, NULL, NULL, tpath, MAX_PATH, &treq) &&
+              !_wcsicmp(tpath, L"C:\\windows\\SubDef"));
+
+        /* SetupGetSourceFileLocationW & SetupGetSourceInfoW */
+        UINT sid = 0;
+        WCHAR sbuf[MAX_PATH] = { 0 };
+        DWORD sreq = 0;
+        CHECK(SetupGetSourceFileLocationW(hinf, NULL, L"payload.dat", &sid, sbuf, MAX_PATH, &sreq) &&
+              sid == 1 && !_wcsicmp(sbuf, L"subdir1"));
+        CHECK(SetupGetSourceInfoW(hinf, 1, SRCINFO_DESCRIPTION, sbuf, MAX_PATH, &sreq) &&
+              !wcscmp(sbuf, L"Test Media One"));
+        CHECK(SetupGetSourceInfoW(hinf, 1, SRCINFO_TAGFILE, sbuf, MAX_PATH, &sreq) &&
+              !_wcsicmp(sbuf, L"disk1.cab"));
+        CHECK(SetupGetSourceInfoW(hinf, 1, SRCINFO_PATH, sbuf, MAX_PATH, &sreq) &&
+              !_wcsicmp(sbuf, L"\\media1"));
+
+        /* SetupQueryInfOriginalFileInformationW */
+        DWORD ireq = 0;
+        CHECK(SetupGetInfInformationW(hinf, INFINFO_INF_SPEC_IS_HINF, NULL, 0, &ireq) && ireq > 0);
+        SP_INF_INFORMATION *info = (SP_INF_INFORMATION *)calloc(1, ireq);
+        CHECK(info != NULL && SetupGetInfInformationW(hinf, INFINFO_INF_SPEC_IS_HINF, info, ireq, &ireq));
+        SP_ORIGINAL_FILE_INFO_W ofi;
+        memset(&ofi, 0, sizeof(ofi));
+        ofi.cbSize = 4;
+        CHECK(!SetupQueryInfOriginalFileInformationW(info, 0, NULL, &ofi) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+        ofi.cbSize = sizeof(ofi);
+        CHECK(SetupQueryInfOriginalFileInformationW(info, 0, NULL, &ofi) &&
+              !_wcsicmp(ofi.OriginalInfName, L"sample426.inf") &&
+              !_wcsicmp(ofi.OriginalCatalogName, sizeof(void *) == 8 ? L"sample426.cat" : L"sample426_x86.cat"));
+        /* Explicit alt-platform x86 selects CatalogFile.NTx86 even on x64 (review #9) */
+        SP_ALTPLATFORM_INFO alt_x86;
+        memset(&alt_x86, 0, sizeof(alt_x86));
+        alt_x86.cbSize = sizeof(alt_x86);
+        alt_x86.Platform = VER_PLATFORM_WIN32_NT;
+        alt_x86.MajorVersion = 10;
+        alt_x86.ProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
+        CHECK(SetupQueryInfOriginalFileInformationW(info, 0, &alt_x86, &ofi) &&
+              !_wcsicmp(ofi.OriginalCatalogName, L"sample426_x86.cat"));
+        free(info);
+
+        /* SetupAddInstallSectionToDiskSpaceListW / Remove + existing empty section (review #6) */
+        HDSKSPC idsl = SetupCreateDiskSpaceListW(NULL, 0, SPDSL_IGNORE_DISK);
+        CHECK(idsl != NULL);
+        CHECK(SetupAddSectionToDiskSpaceListW(idsl, hinf, NULL, L"EmptyFiles", FILEOP_COPY, NULL, 0));
+        CHECK(SetupAddInstallSectionToDiskSpaceListW(idsl, hinf, NULL, L"DefaultInstall", NULL, 0));
+        LONGLONG ispc = 0;
+        CHECK(SetupQuerySpaceRequiredOnDriveW(idsl, L"C:", &ispc, NULL, 0) && ispc == 4096);
+        CHECK(SetupRemoveInstallSectionFromDiskSpaceListW(idsl, hinf, NULL, L"DefaultInstall", NULL, 0));
+        CHECK(!SetupQuerySpaceRequiredOnDriveW(idsl, L"C:", &ispc, NULL, 0) && GetLastError() == ERROR_INVALID_DRIVE);
+        CHECK(SetupDestroyDiskSpaceList(idsl));
+
+        /* SetupInstallFileExW with callback */
+        write_text(T "\\inf_dir426\\src426.txt", "installed-content-426");
+        int cb_seen = 0;
+        BOOL in_use = TRUE;
+        CHECK(SetupInstallFileExW(NULL, NULL, L"src426.txt", L"" T "\\inf_dir426",
+                                  L"" T "\\inf_dir426\\dst426.txt", 0, topic426_copy_cb, &cb_seen, &in_use));
+        CHECK(cb_seen == 3 && in_use == FALSE);
+        char readb[64] = { 0 };
+        CHECK(read_text(T "\\inf_dir426\\dst426.txt", readb, sizeof(readb)) && !strcmp(readb, "installed-content-426"));
+
+        /* Non-interactive mode & file queue flags */
+        BOOL prev_ni = SetupSetNonInteractiveMode(TRUE);
+        CHECK(prev_ni == FALSE && SetupGetNonInteractiveMode() == TRUE);
+        CHECK(SetupSetNonInteractiveMode(prev_ni) == TRUE && SetupGetNonInteractiveMode() == prev_ni);
+
+        HSPFILEQ q = SetupOpenFileQueue();
+        CHECK(q != INVALID_HANDLE_VALUE);
+        DWORD qf = 0xFF;
+        CHECK(SetupGetFileQueueFlags(q, &qf) && qf == 0);
+        CHECK(SetupSetFileQueueFlags(q, SPQ_FLAG_BACKUP_AWARE | SPQ_FLAG_ABORT_IF_UNSIGNED, SPQ_FLAG_BACKUP_AWARE));
+        CHECK(SetupGetFileQueueFlags(q, &qf) && qf == SPQ_FLAG_BACKUP_AWARE);
+        CHECK(!SetupSetFileQueueFlags(q, 0x80000000u, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(SetupPromptReboot(q, NULL, TRUE) == 0);
+        CHECK(SetupCloseFileQueue(q));
+
+        /* PromptForDisk / CopyError / DeleteError */
+        WCHAR pbuf[MAX_PATH] = { 0 };
+        DWORD preq = 0;
+        CHECK(SetupPromptForDiskW(NULL, L"Title", L"Disk", L"" T "\\inf_dir426", L"src426.txt", NULL, 0, pbuf, MAX_PATH, &preq) == DPROMPT_SUCCESS);
+        CHECK(SetupPromptForDiskW(NULL, L"Title", L"Disk", L"" T "\\inf_dir426", L"no_such_file.xyz", NULL, 0, pbuf, MAX_PATH, &preq) == DPROMPT_CANCEL);
+        CHECK(SetupDeleteErrorW(NULL, NULL, L"x", ERROR_FILE_NOT_FOUND, 0) == DPROMPT_SKIPFILE);
+        CHECK(SetupCopyErrorW(NULL, NULL, NULL, NULL, NULL, NULL, ERROR_ACCESS_DENIED, 0, NULL, 0, NULL) == DPROMPT_CANCEL);
+
+        SetupCloseInfFile(hinf);
+        DeleteFileA(T "\\inf_dir426\\src426.txt");
+        DeleteFileA(T "\\inf_dir426\\dst426.txt");
+        DeleteFileA(T "\\inf_dir426\\sample426.inf");
+        RemoveDirectoryA(T "\\inf_dir426");
+    }
+}
+
 int main(void)
 {
     char dir[MAX_PATH], *s;
@@ -2402,6 +2960,8 @@ int main(void)
     test_hostile();
     test_wow64();
     test_driver_store_location();
+    test_topic426_cm();
+    test_topic426_setupapi();
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest");
     if (!fails) printf("SETUPAPI OK\n");
     return fails != 0;

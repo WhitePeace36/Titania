@@ -222,3 +222,4 @@ src/msctf.cpp           ^(msctf_scard|ime|comrt|export_parity|builtin)\b
 src/winscard.cpp        ^(msctf_scard|export_parity|builtin)\b
 src/avicap32.cpp        ^(msctf_scard|export_parity|builtin)\b
 tests/msctf_scard.c     ^msctf_scard\b
+src/cfgmgr32_ext.cpp    ^(setupapi|export_parity|builtin)\b
