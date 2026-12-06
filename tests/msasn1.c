@@ -592,6 +592,32 @@ static void test_msasn1(void)
         fn_ASN1_CreateDecoder(mod, &dec, deep, sizeof deep, NULL);
         CHECK(!fn_ASN1BERDecSkip(dec), "Reject deep nesting (>64)");
         fn_ASN1_CloseDecoder(dec);
+
+        /* H1 regression: indefinite explicit tag inside definite explicit tag must not read past outer bound */
+        ASN1octet_t h1_wire[] = { 0x30, 0x05, 0x30, 0x80, 0x02, 0x01, 0x01, 0x02, 0x01, 0x7F, 0x00, 0x00 };
+        fn_ASN1_CreateDecoder(mod, &dec, h1_wire, sizeof h1_wire, NULL);
+        ASN1decoding_t h1_d1 = NULL, h1_d2 = NULL;
+        ASN1octet_t *h1_i1 = NULL, *h1_i2 = NULL;
+        ASN1int32_t h1_v = 0;
+        CHECK(fn_ASN1BERDecExplicitTag(dec, 0x10u, &h1_d1, &h1_i1) && h1_i1 == h1_wire + 7, "H1 outer explicit");
+        CHECK(fn_ASN1BERDecExplicitTag(h1_d1, 0x10u, &h1_d2, &h1_i2) && h1_i2 == NULL, "H1 inner indef explicit");
+        CHECK(fn_ASN1BERDecS32Val(h1_d2, 0x02u, &h1_v) && h1_v == 1, "H1 inner S32 == 1");
+        CHECK(!fn_ASN1BERDecS32Val(h1_d2, 0x02u, &h1_v) && dec->err == ASN1_ERR_EOD, "H1 reject read past outer bound");
+        CHECK(!fn_ASN1BERDecEndOfContents(h1_d1, h1_d2, h1_i2) && dec->err == ASN1_ERR_EOD, "H1 reject EOC past outer bound");
+        fn_ASN1_CloseDecoder(dec);
+
+        /* H2 regression: ASN1OPT_CHANGE_RULE after ASN1_CloseModule must not UAF */
+        ASN1module_t tmp_mod = fn_ASN1_CreateModule(ASN1_THIS_VERSION, ASN1_BER_RULE_DER, 0, 1, encfns, decfns, freefns, sizes, 0x32323232u);
+        ASN1encoding_t tmp_enc = NULL; ASN1decoding_t tmp_dec = NULL;
+        CHECK(tmp_mod && fn_ASN1_CreateEncoder(tmp_mod, &tmp_enc, NULL, 0, NULL) == ASN1_SUCCESS &&
+              fn_ASN1_CreateDecoder(tmp_mod, &tmp_dec, NULL, 0, NULL) == ASN1_SUCCESS, "H2 setup");
+        fn_ASN1_CloseModule(tmp_mod);
+        ASN1optionparam_t chg = { ASN1OPT_CHANGE_RULE };
+        chg.eRule = ASN1_BER_RULE_BER;
+        CHECK(fn_ASN1_SetEncoderOption(tmp_enc, &chg) == ASN1_ERR_RULE, "H2 SetEncoderOption closed module");
+        CHECK(fn_ASN1_SetDecoderOption(tmp_dec, &chg) == ASN1_ERR_RULE, "H2 SetDecoderOption closed module");
+        fn_ASN1_CloseEncoder(tmp_enc);
+        fn_ASN1_CloseDecoder(tmp_dec);
     }
 
     /* 6. ASN1intx_* arithmetic & conversions */
@@ -621,6 +647,8 @@ typedef struct { DWORD cbSize; DWORD *pdwIndex; DWORD dwSubjectChoice; union { T
 typedef struct { DWORD cbSize; PCCERT_CONTEXT pSigningCert; DWORD dwCertPolicy; HCERTSTORE hCertStore; } TT_SIGNER_CERT_STORE_INFO;
 typedef struct { DWORD cbSize; DWORD dwCertChoice; union { LPCWSTR pwszSpcFile; TT_SIGNER_CERT_STORE_INFO *pCertStoreInfo; void *pSpcChainInfo; }; HWND hwnd; } TT_SIGNER_CERT;
 typedef struct { DWORD cbSize; ALG_ID algidHash; DWORD dwAttrChoice; union { void *pAttrAuthcode; }; PCRYPT_ATTRIBUTES psAuthenticated; PCRYPT_ATTRIBUTES psUnauthenticated; } TT_SIGNER_SIGNATURE_INFO;
+typedef struct { DWORD cbSize; LPCWSTR pwszProviderName; DWORD dwProviderType; DWORD dwKeySpec; DWORD dwPvkChoice; union { LPWSTR pwszPvkFileName; LPWSTR pwszKeyContainer; }; } TT_SIGNER_PROVIDER_INFO;
+typedef struct { DWORD cbSize; GUID *pGuidSubject; DWORD cbBlob; BYTE *pbBlob; LPCWSTR pwszDisplayName; } TT_SIGNER_BLOB_INFO;
 #pragma pack(pop)
 
 static void test_mssign32(void)
@@ -823,6 +851,29 @@ static void test_mssign32(void)
 
         CHECK(fn_SignerFreeSignerContext(sctx) == S_OK, "SignerFreeSignerContext");
         CHECK(fn_SignerSignEx(0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_INVALIDARG, "SignerSignEx NULL args");
+
+        /* H3 regression: crafted CERT_CONTEXT with unmapped SubjectPublicKeyInfo.Algorithm pointers + pProviderInfo */
+        {
+            CERT_INFO bad_ci = *pCert->pCertInfo;
+            bad_ci.SubjectPublicKeyInfo.Algorithm.pszObjId = (LPSTR)(ULONG_PTR)0x1000;
+            CERT_CONTEXT bad_cert = *pCert;
+            bad_cert.pCertInfo = &bad_ci;
+
+            TT_SIGNER_BLOB_INFO bi = { sizeof bi, NULL, 0, NULL, L"zero-blob" };
+            TT_SIGNER_SUBJECT_INFO bsi = { sizeof bsi, NULL, 2 /* SIGNER_SUBJECT_BLOB */, { NULL } };
+            bsi.pSignerBlobInfo = &bi;
+            TT_SIGNER_CERT_STORE_INFO bcsi = { sizeof bcsi, &bad_cert, 0, NULL };
+            TT_SIGNER_CERT bsc = { sizeof bsc, 2 /* SIGNER_CERT_STORE */, { NULL }, NULL };
+            bsc.pCertStoreInfo = &bcsi;
+            TT_SIGNER_PROVIDER_INFO bpi = { sizeof bpi, NULL, PROV_RSA_AES, AT_SIGNATURE, 2 /* PVK_TYPE_KEYCONTAINER */, { NULL } };
+            bpi.pwszKeyContainer = cont1;
+            CHECK(fn_SignerSignEx(0, &bsi, &bsc, &sgi, &bpi, NULL, NULL, NULL, NULL) != S_OK, "H3 reject unmapped SPKI pszObjId");
+
+            bad_ci.SubjectPublicKeyInfo.Algorithm.pszObjId = pCert->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId;
+            bad_ci.SubjectPublicKeyInfo.Algorithm.Parameters.cbData = 4;
+            bad_ci.SubjectPublicKeyInfo.Algorithm.Parameters.pbData = (BYTE *)(ULONG_PTR)0x1000;
+            CHECK(fn_SignerSignEx(0, &bsi, &bsc, &sgi, &bpi, NULL, NULL, NULL, NULL) != S_OK, "H3 reject unmapped SPKI Parameters");
+        }
 
         DeleteFileW(signed_pe);
         CertCloseStore(hStore, 0);

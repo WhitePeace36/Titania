@@ -698,7 +698,8 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
             const BLOB &b = a.rgValue[j];
             if (b.cbData > MAX_BLOB || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
                 return false;
-            dst.vals.back().emplace_back(b.pbData, b.pbData + b.cbData);
+            if (b.cbData) dst.vals.back().emplace_back(b.pbData, b.pbData + b.cbData);
+            else dst.vals.back().emplace_back();
         }
     }
     return true;
@@ -736,6 +737,15 @@ bool probe_cert_context(const CERT_CONTEXT *c)
         return false;
     if (ci->SerialNumber.cbData > MAX_PVK_BYTES_ ||
         (ci->SerialNumber.cbData && (!ci->SerialNumber.pbData || !tt_mem_readable(ci->SerialNumber.pbData, ci->SerialNumber.cbData))))
+        return false;
+    const ALGID &spki_alg = ci->SubjectPublicKeyInfo.Algorithm;
+    if (spki_alg.pszObjId) {
+        size_t oid_len = 0;
+        if (!tt_safe_strnlen(spki_alg.pszObjId, 1, MAX_STR_PROBE_, &oid_len))
+            return false;
+    }
+    if (spki_alg.Parameters.cbData > MAX_PVK_BYTES_ ||
+        (spki_alg.Parameters.cbData && (!spki_alg.Parameters.pbData || !tt_mem_readable(spki_alg.Parameters.pbData, spki_alg.Parameters.cbData))))
         return false;
     return true;
 }
@@ -1564,7 +1574,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        subj_bytes.assign(bi->pbBlob, bi->pbBlob + bi->cbBlob);
+        if (bi->cbBlob) subj_bytes.assign(bi->pbBlob, bi->pbBlob + bi->cbBlob);
         is_pe = is_pe_file(subj_bytes);
     } else {
         cleanup_prov();
@@ -1698,7 +1708,7 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
         SIGNER_BLOB_INFO_ *bi = pSubjectInfo->pSignerBlobInfo;
         if (bi->cbBlob > MAX_PE_SIGN_BYTES_ || (bi->cbBlob && (!bi->pbBlob || !tt_mem_readable(bi->pbBlob, bi->cbBlob))))
             return (HRESULT)E_INVALIDARG_;
-        subj_bytes.assign(bi->pbBlob, bi->pbBlob + bi->cbBlob);
+        if (bi->cbBlob) subj_bytes.assign(bi->pbBlob, bi->pbBlob + bi->cbBlob);
     } else {
         return (HRESULT)E_INVALIDARG_;
     }

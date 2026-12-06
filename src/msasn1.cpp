@@ -574,8 +574,8 @@ const ASN1octet_t *dec_end(ASN1decoding_t dec)
 {
     auto *impl = (DecoderImpl *)dec;
     const ASN1octet_t *e = dec->buf + dec->size;
-    if (impl->limit_depth > 0) {
-        const ASN1octet_t *lim = impl->limit_stack[impl->limit_depth - 1];
+    for (ASN1uint32_t i = impl->limit_depth; i > 0; i--) {
+        const ASN1octet_t *lim = impl->limit_stack[i - 1u];
         if (lim && lim < e) e = lim;
     }
     return e;
@@ -1640,7 +1640,7 @@ static WINAPI ASN1error_e tt_ASN1_SetEncoderOption(ASN1encoding_t pEncoderInfo, 
     switch (pOptParam->eOption) {
     case ASN1OPT_CHANGE_RULE_: {
         ASN1encodingrule_e nr = pOptParam->eRule;
-        ASN1encodingrule_e mr = pEncoderInfo->module ? pEncoderInfo->module->eRule : 0;
+        ASN1encodingrule_e mr = valid_mod(pEncoderInfo->module) ? pEncoderInfo->module->eRule : 0;
         bool ok_rule = ((mr & ASN1_BER_RULE_) && (nr & ASN1_BER_RULE_) && !(nr & ~ASN1_BER_RULE_)) ||
                        ((mr & ASN1_PER_RULE_) && (nr & ASN1_PER_RULE_) && !(nr & ~ASN1_PER_RULE_));
         if (!ok_rule) return enc_set_err(pEncoderInfo, ASN1_ERR_RULE_);
@@ -1687,7 +1687,7 @@ static WINAPI ASN1error_e tt_ASN1_SetDecoderOption(ASN1decoding_t pDecoderInfo, 
     switch (pOptParam->eOption) {
     case ASN1OPT_CHANGE_RULE_: {
         ASN1encodingrule_e nr = pOptParam->eRule;
-        ASN1encodingrule_e mr = pDecoderInfo->module ? pDecoderInfo->module->eRule : 0;
+        ASN1encodingrule_e mr = valid_mod(pDecoderInfo->module) ? pDecoderInfo->module->eRule : 0;
         bool ok_rule = ((mr & ASN1_BER_RULE_) && (nr & ASN1_BER_RULE_) && !(nr & ~ASN1_BER_RULE_)) ||
                        ((mr & ASN1_PER_RULE_) && (nr & ASN1_PER_RULE_) && !(nr & ~ASN1_PER_RULE_));
         if (!ok_rule) return dec_set_err(pDecoderInfo, ASN1_ERR_RULE_);
@@ -2668,7 +2668,7 @@ static WINAPI int tt_ASN1BERDecExplicitTag(ASN1decoding_t dec, ASN1uint32_t tag,
         }
         end_ptr = dec->pos + len;
     }
-    impl->limit_stack[impl->limit_depth++] = end_ptr;
+    impl->limit_stack[impl->limit_depth++] = inf ? dec_end(dec) : end_ptr;
     if (dd) *dd = dec;
     if (di) *di = end_ptr;
     return 1;
