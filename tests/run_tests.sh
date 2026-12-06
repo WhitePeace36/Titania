@@ -1719,6 +1719,7 @@ run "storage (structured storage: compound files v3/v4, IStorage/IStream, transa
 run "propsys (PSCreateMemoryPropertyStore, InitPropVariantFrom*, VariantCompare, PropVariantCompareEx, PSGetPropertyKeyFromName, PSStringFromPropertyKey, PropVariantTo*)" "PROPSYS OK" env TITANIA_STRICT=1 ../titania propsys.exe
 run "wmi (wbemprox COM interfaces + async queries + refresher, wmiutils IWbemPath/StatusCodeText, wbemdisp SWbemLocator/IDispatch/WinMGMTS, wmi.dll ETW/WMI exports)" "WMI OK" env TITANIA_STRICT=1 ../titania wmi.exe
 run "fusion (GetCachePath, ClearDownloadCache, InitializeFusion, CreateAssemblyNameObject/IAssemblyName, CreateAssemblyCache/IAssemblyCache, CreateAssemblyEnum/IAssemblyEnum, CreateInstallReferenceEnum, CreateApplicationContext)" "FUSION OK" env TITANIA_STRICT=1 ../titania fusion.exe
+run "netapi32 (netapi32.dll + netutils/wkscli + mpr.dll: NetApiBuffer, Wksta/Server/TOD/Disks/Shares/Uses/Users/Groups/LocalGroups/Schedule/WebDAV/NetBIOS/DC, WNet/Multinet)" "NETAPI32 OK" env TITANIA_STRICT=1 ../titania netapi32.exe
 par_group msi
 #@ wixl
 if want wixl; then

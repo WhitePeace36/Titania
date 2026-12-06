@@ -1,0 +1,786 @@
+/*
+ * Comprehensive Win32 tests for netapi32.dll (+ netutils.dll, wkscli.dll) and mpr.dll.
+ * Tests both x86_64 and i386 ABI, real Linux-backed values, CRUD state tables,
+ * buffer sizing/truncation, and NULL/invalid-parameter handling.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <lm.h>
+#include <lmat.h>
+#include <dsgetdc.h>
+#include <nb30.h>
+#include <winnetwk.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { \
+    if (!(c)) { \
+        printf("FAIL %s:%d: %s (err=%lu)\n", __FILE__, __LINE__, #c, GetLastError()); \
+        fails++; \
+    } \
+} while (0)
+
+typedef struct {
+    LPWSTR pszUserEmail;
+    LPWSTR pszUserKeyId;
+    LPWSTR pszUserKeyName;
+} TEST_DSREG_USER_INFO;
+
+typedef struct {
+    DWORD  joinType;
+    void  *pJoinCertificate;
+    LPWSTR pszDeviceId;
+    LPWSTR pszIdpDomain;
+    LPWSTR pszTenantId;
+    LPWSTR pszJoinUserEmail;
+    LPWSTR pszTenantDisplayName;
+    LPWSTR pszMdmEnrollmentUrl;
+    LPWSTR pszMdmTermsOfUseUrl;
+    LPWSTR pszMdmComplianceUrl;
+    LPWSTR pszUserSettingSyncUrl;
+    TEST_DSREG_USER_INFO *pUserInfo;
+} TEST_DSREG_JOIN_INFO;
+
+static void test_netapi_buffer(void)
+{
+    LPVOID p = NULL;
+    DWORD sz = 0;
+    CHECK(NetApiBufferAllocate(64, &p) == NERR_Success && p != NULL);
+    if (p) {
+        CHECK(NetApiBufferSize(p, &sz) == NERR_Success && sz == 64);
+        memset(p, 0xAB, 64);
+        LPVOID p2 = NULL;
+        CHECK(NetApiBufferReallocate(p, 256, &p2) == NERR_Success && p2 != NULL);
+        if (p2) {
+            CHECK(((BYTE *)p2)[0] == 0xAB && ((BYTE *)p2)[63] == 0xAB);
+            CHECK(NetApiBufferSize(p2, &sz) == NERR_Success && sz == 256);
+            /* Reallocate to 0 frees and returns NULL */
+            LPVOID p3 = (LPVOID)(uintptr_t)0x1234;
+            CHECK(NetApiBufferReallocate(p2, 0, &p3) == NERR_Success && p3 == NULL);
+        }
+    }
+    CHECK(NetApiBufferFree(NULL) == NERR_Success);
+    CHECK(NetApiBufferAllocate(16, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(NetApiBufferSize(NULL, &sz) == ERROR_INVALID_PARAMETER);
+
+    /* netutils.dll NetapipBufferAllocate */
+    HMODULE nu = LoadLibraryA("netutils.dll");
+    CHECK(nu != NULL);
+    if (nu) {
+        NET_API_STATUS (WINAPI *pAlloc)(DWORD, LPVOID *) = (void *)GetProcAddress(nu, "NetapipBufferAllocate");
+        NET_API_STATUS (WINAPI *pSize)(LPVOID, LPDWORD)  = (void *)GetProcAddress(nu, "NetApiBufferSize");
+        NET_API_STATUS (WINAPI *pFree)(LPVOID)           = (void *)GetProcAddress(nu, "NetApiBufferFree");
+        CHECK(pAlloc && pSize && pFree);
+        if (pAlloc && pSize && pFree) {
+            LPVOID b = NULL;
+            DWORD bsz = 0;
+            CHECK(pAlloc(48, &b) == NERR_Success && b != NULL);
+            CHECK(pSize(b, &bsz) == NERR_Success && bsz == 48);
+            CHECK(pFree(b) == NERR_Success);
+        }
+        FreeLibrary(nu);
+    }
+
+    /* NetGetAadJoinInformation + real NetFreeAadJoinInformation */
+    HMODULE na = LoadLibraryA("netapi32.dll");
+    CHECK(na != NULL);
+    if (na) {
+        HRESULT (WINAPI *pGetAad)(LPCWSTR, void **) = (void *)GetProcAddress(na, "NetGetAadJoinInformation");
+        void (WINAPI *pFreeAad)(void *) = (void *)GetProcAddress(na, "NetFreeAadJoinInformation");
+        CHECK(pGetAad && pFreeAad);
+        if (pGetAad && pFreeAad) {
+            void *info = (void *)(uintptr_t)0xdead;
+            CHECK(pGetAad(NULL, &info) == S_OK && info == NULL);
+            CHECK(pGetAad(NULL, NULL) == E_INVALIDARG);
+            pFreeAad(NULL);
+
+            /* Allocate a populated DSREG_JOIN_INFO from process heap and free it via NetFreeAadJoinInformation */
+            TEST_DSREG_JOIN_INFO *ji = (TEST_DSREG_JOIN_INFO *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ji));
+            TEST_DSREG_USER_INFO *ui = (TEST_DSREG_USER_INFO *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ui));
+            ji->pszDeviceId = (LPWSTR)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 32);
+            ji->pszTenantId = (LPWSTR)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 32);
+            ui->pszUserEmail = (LPWSTR)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 32);
+            lstrcpyW(ji->pszDeviceId, L"dev-1");
+            lstrcpyW(ji->pszTenantId, L"ten-1");
+            lstrcpyW(ui->pszUserEmail, L"u@example.com");
+            ji->pUserInfo = ui;
+            pFreeAad(ji);
+        }
+        FreeLibrary(na);
+    }
+}
+
+static void test_wksta_server_tod(void)
+{
+    WCHAR comp[64] = {0};
+    DWORD clen = 64;
+    CHECK(GetComputerNameW(comp, &clen));
+
+    /* NetGetJoinInformation */
+    LPWSTR jname = NULL;
+    NETSETUP_JOIN_STATUS jst = NetSetupUnknownStatus;
+    CHECK(NetGetJoinInformation(NULL, &jname, &jst) == NERR_Success);
+    CHECK(jname != NULL && lstrcmpiW(jname, L"WORKGROUP") == 0 && jst == NetSetupWorkgroupName);
+    NetApiBufferFree(jname);
+
+    /* NetWkstaGetInfo levels 100, 101, 102 */
+    LPBYTE buf = NULL;
+    CHECK(NetWkstaGetInfo(NULL, 100, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        WKSTA_INFO_100 *w = (WKSTA_INFO_100 *)buf;
+        CHECK(w->wki100_platform_id == PLATFORM_ID_NT);
+        CHECK(w->wki100_computername && lstrcmpiW(w->wki100_computername, comp) == 0);
+        CHECK(w->wki100_langroup && lstrcmpiW(w->wki100_langroup, L"WORKGROUP") == 0);
+        CHECK(w->wki100_ver_major >= 10);
+        NetApiBufferFree(buf);
+    }
+    buf = NULL;
+    CHECK(NetWkstaGetInfo(NULL, 101, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        WKSTA_INFO_101 *w = (WKSTA_INFO_101 *)buf;
+        CHECK(w->wki101_lanroot != NULL);
+        NetApiBufferFree(buf);
+    }
+    buf = NULL;
+    CHECK(NetWkstaGetInfo(NULL, 102, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        WKSTA_INFO_102 *w = (WKSTA_INFO_102 *)buf;
+        CHECK(w->wki102_logged_on_users >= 1);
+        NetApiBufferFree(buf);
+    }
+    CHECK(NetWkstaGetInfo(NULL, 999, &buf) == ERROR_INVALID_LEVEL);
+
+    /* NetWkstaUserGetInfo & NetWkstaUserEnum */
+    WCHAR uname[128] = {0};
+    DWORD ulen = 128;
+    CHECK(GetUserNameW(uname, &ulen));
+
+    CHECK(NetWkstaUserGetInfo(L"bad", 0, &buf) == ERROR_INVALID_PARAMETER);
+    CHECK(NetWkstaUserGetInfo(NULL, 0, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        CHECK(lstrcmpiW(((WKSTA_USER_INFO_0 *)buf)->wkui0_username, uname) == 0);
+        NetApiBufferFree(buf);
+    }
+    CHECK(NetWkstaUserGetInfo(NULL, 1, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        WKSTA_USER_INFO_1 *wu = (WKSTA_USER_INFO_1 *)buf;
+        CHECK(lstrcmpiW(wu->wkui1_username, uname) == 0);
+        CHECK(wu->wkui1_logon_domain && wu->wkui1_logon_domain[0] != 0);
+        NetApiBufferFree(buf);
+    }
+    CHECK(NetWkstaUserGetInfo(NULL, 1101, &buf) == NERR_Success && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+
+    DWORD er = 0, tot = 0, rh = 0;
+    CHECK(NetWkstaUserEnum(NULL, 1, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
+    CHECK(er == 1 && tot == 1 && buf != NULL);
+    if (buf) {
+        CHECK(lstrcmpiW(((WKSTA_USER_INFO_1 *)buf)->wkui1_username, uname) == 0);
+        NetApiBufferFree(buf);
+    }
+
+    /* NetWkstaTransportEnum */
+    er = tot = rh = 0;
+    buf = NULL;
+    CHECK(NetWkstaTransportEnum(NULL, 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
+    CHECK(er >= 1 && tot == er && buf != NULL);
+    if (buf) {
+        WKSTA_TRANSPORT_INFO_0 *t = (WKSTA_TRANSPORT_INFO_0 *)buf;
+        CHECK(t[0].wkti0_transport_name && wcsstr(t[0].wkti0_transport_name, L"NetBT_Tcpip_") != NULL);
+        CHECK(t[0].wkti0_transport_address && lstrlenW(t[0].wkti0_transport_address) == 12);
+        NetApiBufferFree(buf);
+    }
+
+    /* NetServerGetInfo levels 100, 101, 102 */
+    CHECK(NetServerGetInfo(NULL, 100, &buf) == NERR_Success && buf != NULL);
+    if (buf) { CHECK(lstrcmpiW(((SERVER_INFO_100 *)buf)->sv100_name, comp) == 0); NetApiBufferFree(buf); }
+    CHECK(NetServerGetInfo(NULL, 101, &buf) == NERR_Success && buf != NULL);
+    if (buf) { CHECK((((SERVER_INFO_101 *)buf)->sv101_type & SV_TYPE_WORKSTATION) != 0); NetApiBufferFree(buf); }
+    CHECK(NetServerGetInfo(NULL, 102, &buf) == NERR_Success && buf != NULL);
+    if (buf) { CHECK(((SERVER_INFO_102 *)buf)->sv102_userpath != NULL); NetApiBufferFree(buf); }
+
+    /* NetServerDiskEnum: real mounted Windows drives */
+    er = tot = rh = 0;
+    buf = NULL;
+    CHECK(NetServerDiskEnum(NULL, 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
+    CHECK(er >= 1 && tot == er && buf != NULL);
+    if (buf) {
+        BOOL saw_c = FALSE;
+        const WCHAR *p = (const WCHAR *)buf;
+        for (DWORD i = 0; i < er; i++, p += 3) {
+            CHECK(p[1] == L':' && p[2] == 0);
+            if (p[0] == L'C' || p[0] == L'c') saw_c = TRUE;
+        }
+        CHECK(*p == 0);
+        CHECK(saw_c);
+        NetApiBufferFree(buf);
+    }
+
+    /* NetServerEnum & NetServerEnumEx */
+    er = tot = rh = 0;
+    buf = NULL;
+    CHECK(NetServerEnum(NULL, 101, &buf, MAX_PREFERRED_LENGTH, &er, &tot, SV_TYPE_ALL, NULL, &rh) == NERR_Success);
+    CHECK(er == 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+    er = tot = 0; buf = NULL;
+    CHECK(NetServerEnumEx(NULL, 100, &buf, MAX_PREFERRED_LENGTH, &er, &tot, SV_TYPE_WORKSTATION, L"NO_SUCH_DOM", NULL) == NERR_Success);
+    CHECK(er == 0 && buf == NULL);
+
+    /* NetRemoteTOD */
+    buf = NULL;
+    CHECK(NetRemoteTOD(NULL, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        TIME_OF_DAY_INFO *tod = (TIME_OF_DAY_INFO *)buf;
+        SYSTEMTIME st;
+        GetSystemTime(&st);
+        CHECK(tod->tod_year == st.wYear && tod->tod_month == st.wMonth);
+        CHECK(tod->tod_hours < 24 && tod->tod_mins < 60 && tod->tod_secs < 60);
+        CHECK(tod->tod_timezone >= -840 && tod->tod_timezone <= 840);
+        CHECK(tod->tod_elapsedt > 1700000000u);
+        NetApiBufferFree(buf);
+    }
+
+    /* NetStatisticsGet */
+    buf = NULL;
+    CHECK(NetStatisticsGet(NULL, L"LanmanWorkstation", 0, 0, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        STAT_WORKSTATION_0 *sw = (STAT_WORKSTATION_0 *)buf;
+        CHECK(sw->StatisticsStartTime.QuadPart > 0);
+        NetApiBufferFree(buf);
+    }
+    buf = NULL;
+    CHECK(NetStatisticsGet(NULL, L"LanmanServer", 0, 0, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        STAT_SERVER_0 *ss = (STAT_SERVER_0 *)buf;
+        CHECK(ss->sts0_start > 1000000000u);
+        NetApiBufferFree(buf);
+    }
+    CHECK(NetStatisticsGet(NULL, L"NoSuchSvc", 0, 0, &buf) != NERR_Success);
+}
+
+static void test_shares_uses_sessions_files(void)
+{
+    LPBYTE buf = NULL;
+    DWORD er = 0, tot = 0, rh = 0, parm = 0;
+
+    /* Default shares include IPC$ and C$ */
+    CHECK(NetShareEnum(NULL, 1, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
+    CHECK(er >= 3 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+
+    /* Add, duplicate, get, del share */
+    SHARE_INFO_2 si2;
+    memset(&si2, 0, sizeof(si2));
+    si2.shi2_netname = L"TestShare417";
+    si2.shi2_type = STYPE_DISKTREE;
+    si2.shi2_remark = L"Topic 417 share";
+    si2.shi2_max_uses = SHI_USES_UNLIMITED;
+    si2.shi2_path = L"C:\\Windows\\Temp";
+    CHECK(NetShareAdd(NULL, 2, (LPBYTE)&si2, &parm) == NERR_Success);
+    CHECK(NetShareAdd(NULL, 2, (LPBYTE)&si2, &parm) == NERR_DuplicateShare);
+
+    buf = NULL;
+    CHECK(NetShareGetInfo(NULL, L"testshare417", 2, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        SHARE_INFO_2 *got = (SHARE_INFO_2 *)buf;
+        CHECK(lstrcmpiW(got->shi2_netname, L"TestShare417") == 0);
+        CHECK(lstrcmpW(got->shi2_remark, L"Topic 417 share") == 0);
+        CHECK(lstrcmpW(got->shi2_path, L"C:\\Windows\\Temp") == 0);
+        NetApiBufferFree(buf);
+    }
+    CHECK(NetShareDel(NULL, L"TestShare417", 0) == NERR_Success);
+    CHECK(NetShareGetInfo(NULL, L"TestShare417", 0, &buf) == NERR_NetNameNotFound);
+
+    /* NetSessionEnum & NetFileEnum */
+    DWORD_PTR f_rh = 0;
+    CHECK(NetSessionEnum(NULL, NULL, NULL, 10, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success && er == 0);
+    CHECK(NetFileEnum(NULL, NULL, NULL, 3, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &f_rh) == NERR_Success && er == 0);
+    CHECK(NetFileEnum(NULL, NULL, NULL, 99, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &f_rh) == ERROR_INVALID_LEVEL);
+
+    /* NetUseAdd / Enum / GetInfo / Del */
+    USE_INFO_2 ui2;
+    memset(&ui2, 0, sizeof(ui2));
+    ui2.ui2_local = L"T:";
+    ui2.ui2_remote = L"\\\\filesrv\\public";
+    ui2.ui2_asg_type = USE_DISKDEV;
+    CHECK(NetUseAdd(NULL, 2, (LPBYTE)&ui2, &parm) == NERR_Success);
+    CHECK(NetUseAdd(NULL, 2, (LPBYTE)&ui2, &parm) == ERROR_ALREADY_ASSIGNED);
+
+    buf = NULL;
+    CHECK(NetUseGetInfo(NULL, L"t:", 2, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        USE_INFO_2 *u = (USE_INFO_2 *)buf;
+        CHECK(lstrcmpiW(u->ui2_local, L"T:") == 0);
+        CHECK(lstrcmpW(u->ui2_remote, L"\\\\filesrv\\public") == 0);
+        NetApiBufferFree(buf);
+    }
+    er = tot = rh = 0; buf = NULL;
+    CHECK(NetUseEnum(NULL, 1, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
+    CHECK(er == 1 && tot == 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+    CHECK(NetUseDel(NULL, L"T:", USE_FORCE) == NERR_Success);
+    CHECK(NetUseDel(NULL, L"T:", USE_FORCE) == NERR_UseNotFound);
+}
+
+static void test_users_groups_localgroups(void)
+{
+    LPBYTE buf = NULL;
+    DWORD er = 0, tot = 0, rh = 0, parm = 0;
+    WCHAR uname[128] = {0};
+    DWORD ulen = 128;
+    CHECK(GetUserNameW(uname, &ulen));
+
+    /* NetUserEnum & NetUserGetInfo */
+    CHECK(NetUserEnum(NULL, 0, FILTER_NORMAL_ACCOUNT, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
+    CHECK(er >= 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+
+    CHECK(NetUserGetInfo(NULL, uname, 4, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        USER_INFO_4 *u4 = (USER_INFO_4 *)buf;
+        CHECK(lstrcmpiW(u4->usri4_name, uname) == 0);
+        CHECK(u4->usri4_user_sid != NULL && IsValidSid(u4->usri4_user_sid));
+        NetApiBufferFree(buf);
+    }
+
+    /* NetUserAdd -> NetUserChangePassword -> NetUserGetGroups -> NetUserGetLocalGroups -> NetUserDel */
+    USER_INFO_1 newu;
+    memset(&newu, 0, sizeof(newu));
+    newu.usri1_name = L"testuser417";
+    newu.usri1_password = L"oldpass";
+    newu.usri1_priv = USER_PRIV_USER;
+    newu.usri1_flags = UF_SCRIPT | UF_NORMAL_ACCOUNT;
+    CHECK(NetUserAdd(NULL, 1, (LPBYTE)&newu, &parm) == NERR_Success);
+    CHECK(NetUserAdd(NULL, 1, (LPBYTE)&newu, &parm) == NERR_UserExists);
+    CHECK(NetUserChangePassword(NULL, L"testuser417", L"wrong", L"newpass") == ERROR_INVALID_PASSWORD);
+    CHECK(NetUserChangePassword(NULL, L"testuser417", L"oldpass", L"newpass") == NERR_Success);
+
+    er = tot = 0; buf = NULL;
+    CHECK(NetUserGetGroups(NULL, L"testuser417", 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot) == NERR_Success);
+    CHECK(er >= 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+
+    er = tot = 0; buf = NULL;
+    CHECK(NetUserGetLocalGroups(NULL, L"testuser417", 0, 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot) == NERR_Success);
+    CHECK(er >= 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+
+    /* NetUserModalsGet (levels 0..3) */
+    for (DWORD lv = 0; lv <= 3; lv++) {
+        buf = NULL;
+        CHECK(NetUserModalsGet(NULL, lv, &buf) == NERR_Success && buf != NULL);
+        if (buf) {
+            if (lv == 2) {
+                USER_MODALS_INFO_2 *m2 = (USER_MODALS_INFO_2 *)buf;
+                CHECK(m2->usrmod2_domain_name && m2->usrmod2_domain_id && IsValidSid(m2->usrmod2_domain_id));
+            }
+            NetApiBufferFree(buf);
+        }
+    }
+
+    /* NetValidatePasswordPolicy + Free */
+    NET_VALIDATE_AUTHENTICATION_INPUT_ARG vin;
+    memset(&vin, 0, sizeof(vin));
+    vin.PasswordMatched = TRUE;
+    LPVOID vout = NULL;
+    CHECK(NetValidatePasswordPolicy(NULL, NULL, NetValidateAuthentication, &vin, &vout) == NERR_Success && vout != NULL);
+    if (vout) {
+        CHECK(((NET_VALIDATE_OUTPUT_ARG *)vout)->ValidationStatus == NERR_Success);
+        CHECK(NetValidatePasswordPolicyFree(&vout) == NERR_Success && vout == NULL);
+    }
+
+    /* NetQueryDisplayInformation */
+    DWORD retcnt = 0;
+    PVOID sbuf = NULL;
+    DWORD qr = NetQueryDisplayInformation(NULL, 1, 0, 1, MAX_PREFERRED_LENGTH, &retcnt, &sbuf);
+    CHECK((qr == NERR_Success || qr == ERROR_MORE_DATA) && retcnt == 1 && sbuf != NULL);
+    if (sbuf) NetApiBufferFree(sbuf);
+
+    /* NetGroupEnum / GetInfo / AddUser */
+    DWORD_PTR grh = 0;
+    buf = NULL;
+    CHECK(NetGroupEnum(NULL, 2, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &grh) == NERR_Success && er >= 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+    buf = NULL;
+    CHECK(NetGroupGetInfo(NULL, L"None", 3, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        CHECK(IsValidSid(((GROUP_INFO_3 *)buf)->grpi3_group_sid));
+        NetApiBufferFree(buf);
+    }
+
+    /* NetLocalGroup CRUD + Members */
+    grh = 0; buf = NULL;
+    CHECK(NetLocalGroupEnum(NULL, 1, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &grh) == NERR_Success && er >= 3 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+
+    LOCALGROUP_INFO_1 lgi1 = { L"TestGroup417", L"Initial comment" };
+    CHECK(NetLocalGroupAdd(NULL, 1, (LPBYTE)&lgi1, &parm) == NERR_Success);
+    CHECK(NetLocalGroupAdd(NULL, 1, (LPBYTE)&lgi1, &parm) == ERROR_ALIAS_EXISTS);
+
+    LOCALGROUP_INFO_1002 lgc = { L"Updated comment" };
+    CHECK(NetLocalGroupSetInfo(NULL, L"TestGroup417", 1002, (LPBYTE)&lgc, &parm) == NERR_Success);
+    buf = NULL;
+    CHECK(NetLocalGroupGetInfo(NULL, L"TestGroup417", 1, &buf) == NERR_Success && buf != NULL);
+    if (buf) {
+        CHECK(lstrcmpW(((LOCALGROUP_INFO_1 *)buf)->lgrpi1_comment, L"Updated comment") == 0);
+        NetApiBufferFree(buf);
+    }
+
+    /* Add member by name (level 3) */
+    LOCALGROUP_MEMBERS_INFO_3 m3 = { L"testuser417" };
+    CHECK(NetLocalGroupAddMembers(NULL, L"TestGroup417", 3, (LPBYTE)&m3, 1) == NERR_Success);
+    CHECK(NetLocalGroupAddMembers(NULL, L"TestGroup417", 3, (LPBYTE)&m3, 1) == ERROR_MEMBER_IN_ALIAS);
+
+    grh = 0; buf = NULL; er = tot = 0;
+    CHECK(NetLocalGroupGetMembers(NULL, L"TestGroup417", 1, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &grh) == NERR_Success);
+    CHECK(er == 1 && tot == 1 && buf != NULL);
+    if (buf) {
+        LOCALGROUP_MEMBERS_INFO_1 *mi = (LOCALGROUP_MEMBERS_INFO_1 *)buf;
+        CHECK(IsValidSid(mi[0].lgrmi1_sid) && lstrcmpiW(mi[0].lgrmi1_name, L"testuser417") == 0);
+        NetApiBufferFree(buf);
+    }
+
+    CHECK(NetLocalGroupDelMembers(NULL, L"TestGroup417", 3, (LPBYTE)&m3, 1) == NERR_Success);
+    grh = 0; buf = NULL; er = tot = 0;
+    CHECK(NetLocalGroupGetMembers(NULL, L"TestGroup417", 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &grh) == NERR_Success);
+    CHECK(er == 0 && tot == 0);
+
+    /* Duplicate SID within the same AddMembers batch must be rejected atomically */
+    LOCALGROUP_MEMBERS_INFO_3 m3dup[2] = { { L"testuser417" }, { L"testuser417" } };
+    CHECK(NetLocalGroupAddMembers(NULL, L"TestGroup417", 3, (LPBYTE)m3dup, 2) == ERROR_MEMBER_IN_ALIAS);
+    /* SetMembers deduplicates repeated entries */
+    CHECK(NetLocalGroupSetMembers(NULL, L"TestGroup417", 3, (LPBYTE)m3dup, 2) == NERR_Success);
+    grh = 0; buf = NULL; er = tot = 0;
+    CHECK(NetLocalGroupGetMembers(NULL, L"TestGroup417", 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &grh) == NERR_Success);
+    CHECK(er == 1 && tot == 1 && buf != NULL);
+    if (buf) NetApiBufferFree(buf);
+    CHECK(NetLocalGroupDel(NULL, L"TestGroup417") == NERR_Success);
+    CHECK(NetLocalGroupDel(NULL, L"TestGroup417") == NERR_GroupNotFound);
+
+    CHECK(NetUserDel(NULL, L"testuser417") == NERR_Success);
+    CHECK(NetUserDel(NULL, L"testuser417") == NERR_UserNotFound);
+}
+
+static void test_dc_dav_sched_netbios_internal(void)
+{
+    /* Domain / DC APIs on standalone workgroup */
+    PDOMAIN_CONTROLLER_INFOA dca = (PDOMAIN_CONTROLLER_INFOA)(uintptr_t)0x1;
+    PDOMAIN_CONTROLLER_INFOW dcw = (PDOMAIN_CONTROLLER_INFOW)(uintptr_t)0x1;
+    CHECK(DsGetDcNameA(NULL, NULL, NULL, NULL, 0, &dca) == ERROR_NO_SUCH_DOMAIN && dca == NULL);
+    CHECK(DsGetDcNameW(NULL, NULL, NULL, NULL, 0, &dcw) == ERROR_NO_SUCH_DOMAIN && dcw == NULL);
+
+    LPSTR sa = (LPSTR)(uintptr_t)0x1;
+    LPWSTR sw = (LPWSTR)(uintptr_t)0x1;
+    CHECK(DsGetSiteNameA(NULL, &sa) == ERROR_NO_SITENAME && sa == NULL);
+    CHECK(DsGetSiteNameW(NULL, &sw) == ERROR_NO_SITENAME && sw == NULL);
+
+    PDS_DOMAIN_TRUSTSA ta = (PDS_DOMAIN_TRUSTSA)(uintptr_t)0x1;
+    PDS_DOMAIN_TRUSTSW tw = (PDS_DOMAIN_TRUSTSW)(uintptr_t)0x1;
+    ULONG tc = 99;
+    CHECK(DsEnumerateDomainTrustsA(NULL, 0, &ta, &tc) == ERROR_NO_LOGON_SERVERS && ta == NULL && tc == 0);
+    tc = 99;
+    CHECK(DsEnumerateDomainTrustsW(NULL, 0, &tw, &tc) == ERROR_NO_LOGON_SERVERS && tw == NULL && tc == 0);
+
+    LPBYTE dcbuf = (LPBYTE)(uintptr_t)0x1;
+    CHECK(NetGetDCName(NULL, NULL, &dcbuf) == NERR_DCNotFound && dcbuf == NULL);
+    dcbuf = (LPBYTE)(uintptr_t)0x1;
+    CHECK(NetGetAnyDCName(NULL, NULL, &dcbuf) == NERR_DCNotFound && dcbuf == NULL);
+
+    /* WebDAV UNC <-> HTTP conversions */
+    HMODULE na = GetModuleHandleA("netapi32.dll");
+    CHECK(na != NULL);
+    DWORD (WINAPI *pHttpFromUnc)(LPCWSTR, LPWSTR, LPDWORD) = (void *)GetProcAddress(na, "DavGetHTTPFromUNCPath");
+    DWORD (WINAPI *pUncFromHttp)(LPCWSTR, LPWSTR, LPDWORD) = (void *)GetProcAddress(na, "DavGetUNCFromHTTPPath");
+    CHECK(pHttpFromUnc && pUncFromHttp);
+    if (pHttpFromUnc && pUncFromHttp) {
+        WCHAR out[256];
+        DWORD len = 2;
+        CHECK(pHttpFromUnc(L"\\\\example.com@SSL@8443\\dir\\file.txt", out, &len) == ERROR_INSUFFICIENT_BUFFER && len > 2);
+        CHECK(pHttpFromUnc(L"\\\\example.com@SSL@8443\\dir\\file.txt", out, &len) == ERROR_SUCCESS);
+        CHECK(lstrcmpW(out, L"https://example.com:8443/dir/file.txt") == 0);
+
+        len = 256;
+        CHECK(pUncFromHttp(L"https://example.com:8443/dir/file.txt", out, &len) == ERROR_SUCCESS);
+        CHECK(lstrcmpW(out, L"\\\\example.com@SSL@8443\\DavWWWRoot\\dir\\file.txt") == 0);
+
+        len = 256;
+        CHECK(pUncFromHttp(L"http://example.com:80/a/b/", out, &len) == ERROR_SUCCESS);
+        CHECK(lstrcmpW(out, L"\\\\example.com\\DavWWWRoot\\a\\b") == 0);
+    }
+
+    /* Schedule jobs */
+    AT_INFO job;
+    memset(&job, 0, sizeof(job));
+    job.JobTime = 3600000;
+    job.Command = L"cmd.exe /c echo hi";
+    DWORD jid = 0;
+    CHECK(NetScheduleJobAdd(NULL, (LPBYTE)&job, &jid) == NERR_Success && jid >= 1);
+    LPBYTE jbuf = NULL;
+    CHECK(NetScheduleJobGetInfo(NULL, jid, &jbuf) == NERR_Success && jbuf != NULL);
+    if (jbuf) {
+        CHECK(lstrcmpW(((AT_INFO *)jbuf)->Command, L"cmd.exe /c echo hi") == 0);
+        NetApiBufferFree(jbuf);
+    }
+    DWORD er = 0, tot = 0, rh = 0;
+    jbuf = NULL;
+    CHECK(NetScheduleJobEnum(NULL, &jbuf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success && er >= 1 && jbuf != NULL);
+    if (jbuf) NetApiBufferFree(jbuf);
+    CHECK(NetScheduleJobDel(NULL, jid, jid) == NERR_Success);
+    CHECK(NetScheduleJobGetInfo(NULL, jid, &jbuf) != NERR_Success);
+
+    /* Netbios: NCBENUM -> NCBRESET -> NCBASTAT */
+    NCB ncb;
+    LANA_ENUM le;
+    memset(&ncb, 0, sizeof(ncb));
+    memset(&le, 0, sizeof(le));
+    ncb.ncb_command = NCBENUM;
+    ncb.ncb_buffer = (PUCHAR)&le;
+    ncb.ncb_length = sizeof(le);
+    CHECK(Netbios(&ncb) == NRC_GOODRET && ncb.ncb_retcode == NRC_GOODRET && le.length >= 1);
+
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBRESET;
+    ncb.ncb_lana_num = le.lana[0];
+    CHECK(Netbios(&ncb) == NRC_GOODRET);
+
+    struct { ADAPTER_STATUS st; NAME_BUFFER names[8]; } astat;
+    memset(&astat, 0, sizeof(astat));
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBASTAT;
+    ncb.ncb_lana_num = le.lana[0];
+    ncb.ncb_callname[0] = '*';
+    ncb.ncb_buffer = (PUCHAR)&astat;
+    ncb.ncb_length = sizeof(astat);
+    CHECK(Netbios(&ncb) == NRC_GOODRET);
+    BOOL nonzero_mac = FALSE;
+    for (int i = 0; i < 6; i++) if (astat.st.adapter_address[i]) nonzero_mac = TRUE;
+    CHECK(nonzero_mac && astat.st.name_count >= 1);
+
+    /* Too small buffer -> NRC_BUFLEN; bad LANA -> NRC_BRIDGE */
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBASTAT;
+    ncb.ncb_lana_num = le.lana[0];
+    ncb.ncb_callname[0] = '*';
+    ncb.ncb_buffer = (PUCHAR)&astat;
+    ncb.ncb_length = 4;
+    CHECK(Netbios(&ncb) == NRC_BUFLEN);
+
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBRESET;
+    ncb.ncb_lana_num = 250;
+    CHECK(Netbios(&ncb) == NRC_BRIDGE);
+
+    /* Internal helpers: I_NetNameValidate, I_NetNameCompare, I_Browser* */
+    DWORD (WINAPI *pVal)(LPCWSTR, LPCWSTR, DWORD, DWORD) = (void *)GetProcAddress(na, "I_NetNameValidate");
+    LONG  (WINAPI *pCmp)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, DWORD) = (void *)GetProcAddress(na, "I_NetNameCompare");
+    DWORD (WINAPI *pQry)(LPCWSTR, PVOID *, LPDWORD) = (void *)GetProcAddress(na, "I_BrowserQueryEmulatedDomains");
+    DWORD (WINAPI *pSet)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD) = (void *)GetProcAddress(na, "I_BrowserSetNetlogonState");
+    CHECK(pVal && pCmp && pQry && pSet);
+    if (pVal && pCmp && pQry && pSet) {
+        CHECK(pVal(NULL, L"ValidUser", 1, 0) == NERR_Success);
+        CHECK(pVal(NULL, L"Bad/User", 1, 0) == ERROR_INVALID_NAME);
+        CHECK(pVal(NULL, L"TooLongComputerName123", 4, 0) == ERROR_INVALID_NAME);
+        CHECK(pCmp(NULL, L"WorkGroup", L"workgroup", 13, 0) == 0);
+        CHECK(pCmp(NULL, L"Alpha", L"Beta", 13, 0) < 0);
+        PVOID ed = (PVOID)(uintptr_t)0x1;
+        DWORD ec = 5;
+        CHECK(pQry(NULL, &ed, &ec) == NERR_Success && ed == NULL && ec == 0);
+        CHECK(pSet(NULL, L"WORKGROUP", NULL, 0) == NERR_Success);
+    }
+}
+
+static void test_mpr_wnet(void)
+{
+    /* Verify mpr.dll is isolated and does not leak kernel32!CreateFileW */
+    HMODULE mpr = LoadLibraryA("mpr.dll");
+    CHECK(mpr != NULL);
+    if (mpr) {
+        CHECK(GetProcAddress(mpr, "WNetGetUserW") != NULL);
+        CHECK(GetProcAddress(mpr, "CreateFileW") == NULL);
+    }
+
+    /* WNetGetUserA / W */
+    WCHAR uexp[128] = {0};
+    DWORD uexplen = 128;
+    CHECK(GetUserNameW(uexp, &uexplen));
+
+    WCHAR ubufw[128] = {0};
+    DWORD ulenw = 1;
+    CHECK(WNetGetUserW(NULL, ubufw, &ulenw) == ERROR_MORE_DATA && ulenw == uexplen);
+    CHECK(WNetGetUserW(NULL, ubufw, &ulenw) == NO_ERROR && lstrcmpiW(ubufw, uexp) == 0);
+
+    char ubufa[128] = {0};
+    DWORD ulena = sizeof(ubufa);
+    CHECK(WNetGetUserA(NULL, ubufa, &ulena) == NO_ERROR && strlen(ubufa) > 0);
+
+    /* WNetAddConnection2W -> WNetGetConnectionA/W -> WNetGetUniversalNameA/W */
+    NETRESOURCEW nr;
+    memset(&nr, 0, sizeof(nr));
+    nr.dwType = RESOURCETYPE_DISK;
+    nr.lpLocalName = L"Q:";
+    nr.lpRemoteName = L"\\\\srv417\\share";
+    CHECK(WNetAddConnection2W(&nr, NULL, NULL, CONNECT_UPDATE_PROFILE) == NO_ERROR);
+    CHECK(WNetAddConnection2W(&nr, NULL, NULL, 0) == ERROR_ALREADY_ASSIGNED);
+
+    WCHAR rbufw[128] = {0};
+    DWORD rlenw = 4;
+    CHECK(WNetGetConnectionW(L"Q:", rbufw, &rlenw) == ERROR_MORE_DATA && rlenw > 4);
+    CHECK(WNetGetConnectionW(L"q:", rbufw, &rlenw) == NO_ERROR && lstrcmpW(rbufw, L"\\\\srv417\\share") == 0);
+
+    char rbufa[128] = {0};
+    DWORD rlena = sizeof(rbufa);
+    CHECK(WNetGetConnectionA("Q:", rbufa, &rlena) == NO_ERROR && strcmp(rbufa, "\\\\srv417\\share") == 0);
+    rlena = sizeof(rbufa);
+    CHECK(WNetGetConnectionA("C:", rbufa, &rlena) == ERROR_NOT_CONNECTED);
+
+    /* WNetGetUniversalNameW (level 1 & 2 on mapped drive and UNC path) */
+    BYTE uibuf[512];
+    DWORD uisz = 4;
+    CHECK(WNetGetUniversalNameW(L"Q:\\sub\\doc.txt", UNIVERSAL_NAME_INFO_LEVEL, uibuf, &uisz) == ERROR_MORE_DATA && uisz > 4);
+    CHECK(WNetGetUniversalNameW(L"Q:\\sub\\doc.txt", UNIVERSAL_NAME_INFO_LEVEL, uibuf, &uisz) == NO_ERROR);
+    CHECK(lstrcmpW(((UNIVERSAL_NAME_INFOW *)uibuf)->lpUniversalName, L"\\\\srv417\\share\\sub\\doc.txt") == 0);
+
+    uisz = sizeof(uibuf);
+    CHECK(WNetGetUniversalNameW(L"Q:\\sub\\doc.txt", REMOTE_NAME_INFO_LEVEL, uibuf, &uisz) == NO_ERROR);
+    {
+        REMOTE_NAME_INFOW *ri = (REMOTE_NAME_INFOW *)uibuf;
+        CHECK(lstrcmpW(ri->lpUniversalName,  L"\\\\srv417\\share\\sub\\doc.txt") == 0);
+        CHECK(lstrcmpW(ri->lpConnectionName, L"\\\\srv417\\share") == 0);
+        CHECK(lstrcmpW(ri->lpRemainingPath,  L"\\sub\\doc.txt") == 0);
+    }
+
+    uisz = sizeof(uibuf);
+    CHECK(WNetGetUniversalNameA("\\\\srv417\\share\\dir\\a.txt", REMOTE_NAME_INFO_LEVEL, uibuf, &uisz) == NO_ERROR);
+    {
+        REMOTE_NAME_INFOA *ri = (REMOTE_NAME_INFOA *)uibuf;
+        CHECK(strcmp(ri->lpUniversalName,  "\\\\srv417\\share\\dir\\a.txt") == 0);
+        CHECK(strcmp(ri->lpConnectionName, "\\\\srv417\\share") == 0);
+        CHECK(strcmp(ri->lpRemainingPath,  "\\dir\\a.txt") == 0);
+    }
+    uisz = sizeof(uibuf);
+    CHECK(WNetGetUniversalNameW(L"C:\\Windows", UNIVERSAL_NAME_INFO_LEVEL, uibuf, &uisz) == ERROR_NOT_CONNECTED);
+
+    /* WNetOpenEnumW / WNetEnumResourceW / WNetCloseEnum */
+    HANDLE he = NULL;
+    CHECK(WNetOpenEnumW(RESOURCE_CONNECTED, RESOURCETYPE_DISK, 0, NULL, &he) == NO_ERROR && he != NULL);
+    if (he) {
+        BYTE ebuf[1024];
+        DWORD cnt = 0xFFFFFFFFu, bsz = 8;
+        CHECK(WNetEnumResourceW(he, &cnt, ebuf, &bsz) == ERROR_MORE_DATA && bsz > 8);
+        cnt = 0xFFFFFFFFu;
+        bsz = sizeof(ebuf);
+        CHECK(WNetEnumResourceW(he, &cnt, ebuf, &bsz) == NO_ERROR && cnt == 1);
+        NETRESOURCEW *enr = (NETRESOURCEW *)ebuf;
+        CHECK(enr[0].lpLocalName && lstrcmpiW(enr[0].lpLocalName, L"Q:") == 0);
+        CHECK(enr[0].lpRemoteName && lstrcmpW(enr[0].lpRemoteName, L"\\\\srv417\\share") == 0);
+
+        cnt = 0xFFFFFFFFu; bsz = sizeof(ebuf);
+        CHECK(WNetEnumResourceW(he, &cnt, ebuf, &bsz) == ERROR_NO_MORE_ITEMS && cnt == 0);
+        CHECK(WNetCloseEnum(he) == NO_ERROR);
+        CHECK(WNetCloseEnum(he) == ERROR_INVALID_HANDLE);
+    }
+
+    /* MultinetGetConnectionPerformanceW on mapped connection & unmapped drive */
+    NETCONNECTINFOSTRUCT nci;
+    memset(&nci, 0, sizeof(nci));
+    nci.cbStructure = sizeof(nci);
+    CHECK(MultinetGetConnectionPerformanceW(&nr, &nci) == NO_ERROR && nci.dwSpeed > 0);
+    NETRESOURCEW unmapped;
+    memset(&unmapped, 0, sizeof(unmapped));
+    unmapped.lpLocalName = L"C:";
+    CHECK(MultinetGetConnectionPerformanceW(&unmapped, &nci) == ERROR_NOT_CONNECTED);
+
+    /* Cancel Q: */
+    CHECK(WNetCancelConnection2W(L"Q:", 0, TRUE) == NO_ERROR);
+    CHECK(WNetCancelConnection2W(L"Q:", 0, TRUE) == ERROR_NOT_CONNECTED);
+
+    /* WNetUseConnectionW with CONNECT_REDIRECT picks a drive */
+    NETRESOURCEW nr2;
+    memset(&nr2, 0, sizeof(nr2));
+    nr2.dwType = RESOURCETYPE_DISK;
+    nr2.lpRemoteName = L"\\\\srv417\\auto";
+    WCHAR acc[32] = {0};
+    DWORD acclen = 32, resflags = 0;
+    CHECK(WNetUseConnectionW(NULL, &nr2, NULL, NULL, CONNECT_REDIRECT, acc, &acclen, &resflags) == NO_ERROR);
+    CHECK(resflags == CONNECT_LOCALDRIVE && acc[1] == L':' && acc[2] == 0);
+    CHECK(WNetCancelConnection2W(acc, 0, TRUE) == NO_ERROR);
+
+    /* WNetGetProviderNameA/W & WNetGetNetworkInformationW */
+    WCHAR pbufw[128] = {0};
+    DWORD plenw = 128;
+    CHECK(WNetGetProviderNameW(WNNC_NET_LANMAN, pbufw, &plenw) == NO_ERROR);
+    CHECK(lstrcmpW(pbufw, L"Microsoft Windows Network") == 0);
+    char pbufa[128] = {0};
+    DWORD plena = 128;
+    CHECK(WNetGetProviderNameA(WNNC_NET_DAV, pbufa, &plena) == NO_ERROR);
+    CHECK(strcmp(pbufa, "Web Client Network") == 0);
+    CHECK(WNetGetProviderNameW(0x7FFF0000u, pbufw, &plenw) == ERROR_NO_NETWORK);
+
+    NETINFOSTRUCT ni;
+    memset(&ni, 0, sizeof(ni));
+    ni.cbStructure = sizeof(ni);
+    CHECK(WNetGetNetworkInformationW(L"Microsoft Windows Network", &ni) == NO_ERROR);
+    CHECK(ni.wNetType == (WORD)(WNNC_NET_LANMAN >> 16));
+
+    /* WNetGetResourceInformationW & WNetGetResourceParentW */
+    NETRESOURCEW qres;
+    memset(&qres, 0, sizeof(qres));
+    qres.lpRemoteName = L"\\\\srv417\\share\\folder\\x.bin";
+    BYTE rinfo[512];
+    DWORD risz = sizeof(rinfo);
+    LPWSTR syspart = NULL;
+    CHECK(WNetGetResourceInformationW(&qres, rinfo, &risz, &syspart) == NO_ERROR);
+    CHECK(lstrcmpW(((NETRESOURCEW *)rinfo)->lpRemoteName, L"\\\\srv417\\share") == 0);
+    CHECK(syspart && lstrcmpW(syspart, L"\\folder\\x.bin") == 0);
+
+    BYTE pinfo[512];
+    DWORD pisz = sizeof(pinfo);
+    CHECK(WNetGetResourceParentW((NETRESOURCEW *)rinfo, pinfo, &pisz) == NO_ERROR);
+    CHECK(lstrcmpW(((NETRESOURCEW *)pinfo)->lpRemoteName, L"\\\\srv417") == 0);
+
+    /* WNetUseConnectionW with too-small accessName buffer fails cleanly without leaking a connection */
+    {
+        NETRESOURCEW nr_small;
+        memset(&nr_small, 0, sizeof(nr_small));
+        nr_small.dwType = RESOURCETYPE_DISK;
+        nr_small.lpLocalName = L"R:";
+        nr_small.lpRemoteName = L"\\\\srv417\\smallbuf";
+        WCHAR small_acc[2] = {0};
+        DWORD small_len = 1, rf = 0;
+        CHECK(WNetUseConnectionW(NULL, &nr_small, NULL, NULL, 0, small_acc, &small_len, &rf) == ERROR_MORE_DATA && small_len == 3);
+        DWORD chklen = 128;
+        CHECK(WNetGetConnectionW(L"R:", rbufw, &chklen) == ERROR_NOT_CONNECTED);
+    }
+
+    /* WNetGetLastErrorA/W (including i386 multiplication overflow guard) */
+    DWORD lerr = 99;
+    WCHAR errw[64] = {0}, namew[64] = {0};
+    CHECK(WNetGetLastErrorW(&lerr, errw, 64, namew, 64) == NO_ERROR && lerr == 0);
+    CHECK(WNetGetLastErrorW(&lerr, errw, 0x80000001u, namew, 64) == ERROR_INVALID_ADDRESS);
+    char erra[64] = {0}, namea[64] = {0};
+    CHECK(WNetGetLastErrorA(&lerr, erra, 64, namea, 64) == NO_ERROR && lerr == 0);
+
+    /* Dialogs return WN_CANCEL cleanly */
+    CHECK(WNetConnectionDialog(NULL, RESOURCETYPE_DISK) == WN_CANCEL);
+    CHECK(WNetDisconnectDialog(NULL, RESOURCETYPE_DISK) == WN_CANCEL);
+    if (mpr) FreeLibrary(mpr);
+}
+
+int main(void)
+{
+    test_netapi_buffer();
+    test_wksta_server_tod();
+    test_shares_uses_sessions_files();
+    test_users_groups_localgroups();
+    test_dc_dav_sched_netbios_internal();
+    test_mpr_wnet();
+
+    if (fails) {
+        printf("NETAPI32 FAIL (%d failures)\n", fails);
+        return 1;
+    }
+    printf("NETAPI32 OK\n");
+    return 0;
+}

@@ -3003,61 +3003,8 @@ static WINAPI void tt_RoUninitialize(void)
     if (cu) cu();
 }
 
-/* netapi32: the machine is not joined to Azure AD (NULL information, S_OK) */
-static WINAPI LONG tt_NetGetAadJoinInformation(const WCHAR *tenant, void **info) { (void)tenant; if (!info) return (LONG)0x80070057; *info = NULL; return 0; }
-static WINAPI void tt_NetFreeAadJoinInformation(void *info) { (void)info; }
-
-/* netapi32: a standalone workstation in the workgroup "WORKGROUP"; buffers come from the process
- * heap and go back through NetApiBufferFree / DsRoleFreeMemory */
-static WCHAR *heap_wcs(const char *s)
-{
-    WCHAR *w = tt_u2w(s, -1); size_t n = (tt_wcslen(w) + 1) * 2;
-    WCHAR *r = (WCHAR *)tt_heap_alloc(n, false); memcpy(r, w, n); free(w);
-    return r;
-}
-static WINAPI DWORD tt_NetApiBufferFree(void *p) { if (p) tt_heap_free(p); return 0; }
-static WINAPI DWORD tt_NetGetJoinInformation(const WCHAR *server, WCHAR **name, int *status)
-{
-    (void)server;
-    if (!name || !status) return ERROR_INVALID_PARAMETER;
-    *name = heap_wcs("WORKGROUP");
-    *status = 2;   /* NetSetupWorkgroupName */
-    return 0;
-}
-/* USER_INFO_0 { name }, _1 { name, password, password_age, priv, home_dir, comment, flags, script_path },
- * _10 { name, comment, usr_comment, full_name } for the current user */
-static WINAPI DWORD tt_NetUserGetInfo(const WCHAR *server, const WCHAR *user, DWORD level, BYTE **buf)
-{
-    (void)server;
-    if (!buf) return ERROR_INVALID_PARAMETER;
-    *buf = NULL;
-    char me[256] = "user";   /* UTF-8, as GetUserName has it */
-    snprintf(me, sizeof me, "%s", tt_user_name());
-    char *u = user ? tt_w2u(user, -1) : NULL;
-    bool self = !u || !strcasecmp(u, me);
-    free(u);
-    if (!self) return 2221;   /* NERR_UserNotFound */
-    WCHAR *w = tt_u2w(me, -1); size_t nl = (tt_wcslen(w) + 1) * 2;
-    if (level == 0) {
-        BYTE *b = (BYTE *)tt_heap_alloc(8 + nl, true);
-        *(WCHAR **)b = (WCHAR *)(b + 8); memcpy(b + 8, w, nl);
-        *buf = b;
-    } else if (level == 1) {
-        BYTE *b = (BYTE *)tt_heap_alloc(64 + nl, true);
-        *(WCHAR **)b = (WCHAR *)(b + 64); memcpy(b + 64, w, nl);
-        *(DWORD *)(b + 16) = 1;          /* usri1_priv: USER_PRIV_USER */
-        *(DWORD *)(b + 40) = 0x201;      /* usri1_flags: UF_SCRIPT | UF_NORMAL_ACCOUNT */
-        *buf = b;
-    } else if (level == 10) {
-        BYTE *b = (BYTE *)tt_heap_alloc(32 + 2 * nl + 2, true);
-        WCHAR *name = (WCHAR *)(b + 32), *empty = (WCHAR *)(b + 32 + nl), *full = (WCHAR *)(b + 32 + nl + 2);
-        memcpy(name, w, nl); empty[0] = 0; memcpy(full, w, nl);
-        ((WCHAR **)b)[0] = name; ((WCHAR **)b)[1] = empty; ((WCHAR **)b)[2] = empty; ((WCHAR **)b)[3] = full;
-        *buf = b;
-    } else { free(w); return 124; }   /* ERROR_INVALID_LEVEL */
-    free(w);
-    return 0;
-}
+/* dsrole: a standalone workstation in the workgroup "WORKGROUP"; buffers come from the process
+ * heap and go back through DsRoleFreeMemory (netapi32 exports live in src/netapi32.cpp) */
 /* DsRolePrimaryDomainInfoBasic (1): { MachineRole, Flags, DomainNameFlat, DomainNameDns, DomainForestName, DomainGuid } */
 static WINAPI DWORD tt_DsRoleGetPrimaryDomainInformation(const WCHAR *server, int level, BYTE **buf)
 {
@@ -3301,8 +3248,8 @@ static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { return pow
 
 TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(AppPolicyGetProcessTerminationMethod), TT_X(AppPolicyGetThreadInitializationType), TT_X(AppPolicyGetShowDeveloperDiagnostic),
-    TT_X(AppPolicyGetWindowingModel), TT_X(AppPolicyGetClrCompat), TT_X(AppPolicyGetMediaFoundationCodecLoading), TT_X(AppPolicyGetCreateFileAccess), TT_X(AppPolicyGetLifecycleManagement), TT_X(RoInitialize), TT_X(RoUninitialize), TT_X(NetGetAadJoinInformation), TT_X(NetFreeAadJoinInformation),
-    TT_X(NetApiBufferFree), TT_X(NetGetJoinInformation), TT_X(NetUserGetInfo), TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
+    TT_X(AppPolicyGetWindowingModel), TT_X(AppPolicyGetClrCompat), TT_X(AppPolicyGetMediaFoundationCodecLoading), TT_X(AppPolicyGetCreateFileAccess), TT_X(AppPolicyGetLifecycleManagement), TT_X(RoInitialize), TT_X(RoUninitialize),
+    TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
 TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
     TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),
     TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection), TT_X(GetUserProfileDirectoryW), TT_X(DeriveAppContainerSidFromAppContainerName))

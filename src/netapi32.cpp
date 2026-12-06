@@ -1,0 +1,4161 @@
+/*
+ * netapi32.dll (plus netutils.dll / wkscli.dll exports): LAN Manager, workstation/server info,
+ * local users/groups/aliases, shares, uses, schedules, WebDAV path helpers, NetBIOS over Linux
+ * network interfaces, and standalone workgroup domain/DC responses.
+ */
+#include "titania.h"
+#include "fingerprint.h"
+#include "iphlpapi_shared.h"
+#include "security_internal.h"
+#include <algorithm>
+#include <cctype>
+#include <cwctype>
+#include <mutex>
+#include <string>
+#include <time.h>
+#include <vector>
+
+namespace {
+
+using LPDWORD = DWORD *;
+using LPBYTE  = BYTE *;
+using PULONG  = ULONG *;
+
+/* ---- LAN Manager / NetAPI status codes ---- */
+enum : DWORD {
+    NERR_Success_             = 0,
+    NERR_BASE_                = 2100,
+    NERR_UnknownDevDir_       = 2116,
+    NERR_RedirectedPath_      = 2117,
+    NERR_DuplicateShare_      = 2118,
+    NERR_BufTooSmall_         = 2123,
+    NERR_ServiceNotInstalled_ = 2184,
+    NERR_BadUsername_         = 2202,
+    NERR_GroupNotFound_       = 2220,
+    NERR_UserNotFound_        = 2221,
+    NERR_GroupExists_         = 2223,
+    NERR_UserExists_          = 2224,
+    NERR_UserInGroup_         = 2236,
+    NERR_PasswordTooShort_    = 2245,
+    NERR_UseNotFound_         = 2250,
+    NERR_NetNameNotFound_     = 2310,
+    NERR_InvalidComputer_     = 2351,
+    NERR_DCNotFound_          = 2453,
+    APE_AT_ID_NOT_FOUND_      = 3806,
+
+    ERR_BAD_NETPATH_          = 53,
+    ERR_BAD_NET_NAME_         = 67,
+    ERR_ALREADY_ASSIGNED_     = 85,
+    ERR_INVALID_PASSWORD_     = 86,
+    ERR_INVALID_LEVEL_        = 124,
+    ERR_NO_LOGON_SERVERS_     = 1311,
+    ERR_NO_SUCH_USER_         = 1317,
+    ERR_NO_SUCH_DOMAIN_       = 1355,
+    ERR_NO_SUCH_ALIAS_        = 1376,
+    ERR_MEMBER_NOT_IN_ALIAS_  = 1377,
+    ERR_MEMBER_IN_ALIAS_      = 1378,
+    ERR_ALIAS_EXISTS_         = 1379,
+    ERR_NO_SUCH_MEMBER_       = 1387,
+    ERR_INVALID_MEMBER_       = 1388,
+    ERR_RPC_S_SERVER_UNAVAIL_ = 1722,
+    ERR_NO_SITENAME_          = 1919,
+};
+
+constexpr DWORD MAX_PREFERRED_LEN_ = 0xFFFFFFFFu;
+constexpr DWORD PLATFORM_ID_NT_    = 500;
+constexpr DWORD SV_TYPE_WORKSTATION_ = 0x00000001u;
+constexpr DWORD SV_TYPE_SERVER_      = 0x00000002u;
+constexpr DWORD SV_TYPE_NT_          = 0x00001000u;
+constexpr DWORD SV_TYPE_LOCAL_BITS_  = SV_TYPE_WORKSTATION_ | SV_TYPE_SERVER_ | SV_TYPE_NT_;
+
+constexpr DWORD UF_SCRIPT_                = 0x0001u;
+constexpr DWORD UF_ACCOUNTDISABLE_        = 0x0002u;
+constexpr DWORD UF_PASSWD_NOTREQD_        = 0x0020u;
+constexpr DWORD UF_NORMAL_ACCOUNT_        = 0x0200u;
+constexpr DWORD UF_DONT_EXPIRE_PASSWD_    = 0x10000u;
+constexpr DWORD USER_PRIV_GUEST_          = 0;
+constexpr DWORD USER_PRIV_USER_           = 1;
+constexpr DWORD USER_PRIV_ADMIN_          = 2;
+constexpr DWORD FILTER_TEMP_DUP_          = 0x0001u;
+constexpr DWORD FILTER_NORMAL_            = 0x0002u;
+constexpr DWORD FILTER_INTERDOMAIN_       = 0x0008u;
+constexpr DWORD FILTER_WORKSTATION_       = 0x0010u;
+constexpr DWORD FILTER_SERVER_            = 0x0020u;
+
+constexpr DWORD STYPE_DISKTREE_           = 0;
+constexpr DWORD STYPE_IPC_                = 3;
+constexpr DWORD STYPE_SPECIAL_            = 0x80000000u;
+constexpr DWORD SHI_USES_UNLIMITED_       = 0xFFFFFFFFu;
+
+constexpr DWORD USE_OK_                   = 0;
+constexpr DWORD USE_DISKDEV_              = 0;
+constexpr DWORD USE_WILDCARD_             = 0xFFFFFFFFu;
+
+/* ---- Win32 / LM structures (exact x64 & i386 layouts) ---- */
+struct DSREG_USER_INFO_ {
+    LPWSTR pszUserEmail;
+    LPWSTR pszUserKeyId;
+    LPWSTR pszUserKeyName;
+};
+
+struct DSREG_JOIN_INFO_ {
+    DWORD  joinType;
+    void  *pJoinCertificate;
+    LPWSTR pszDeviceId;
+    LPWSTR pszIdpDomain;
+    LPWSTR pszTenantId;
+    LPWSTR pszJoinUserEmail;
+    LPWSTR pszTenantDisplayName;
+    LPWSTR pszMdmEnrollmentUrl;
+    LPWSTR pszMdmTermsOfUseUrl;
+    LPWSTR pszMdmComplianceUrl;
+    LPWSTR pszUserSettingSyncUrl;
+    DSREG_USER_INFO_ *pUserInfo;
+};
+
+struct WKSTA_INFO_100_ {
+    DWORD  wki100_platform_id;
+    LPWSTR wki100_computername;
+    LPWSTR wki100_langroup;
+    DWORD  wki100_ver_major;
+    DWORD  wki100_ver_minor;
+};
+
+struct WKSTA_INFO_101_ {
+    DWORD  wki101_platform_id;
+    LPWSTR wki101_computername;
+    LPWSTR wki101_langroup;
+    DWORD  wki101_ver_major;
+    DWORD  wki101_ver_minor;
+    LPWSTR wki101_lanroot;
+};
+
+struct WKSTA_INFO_102_ {
+    DWORD  wki102_platform_id;
+    LPWSTR wki102_computername;
+    LPWSTR wki102_langroup;
+    DWORD  wki102_ver_major;
+    DWORD  wki102_ver_minor;
+    LPWSTR wki102_lanroot;
+    DWORD  wki102_logged_on_users;
+};
+
+struct WKSTA_USER_INFO_0_ {
+    LPWSTR wkui0_username;
+};
+
+struct WKSTA_USER_INFO_1_ {
+    LPWSTR wkui1_username;
+    LPWSTR wkui1_logon_domain;
+    LPWSTR wkui1_oth_domains;
+    LPWSTR wkui1_logon_server;
+};
+
+struct WKSTA_USER_INFO_1101_ {
+    LPWSTR wkui1101_oth_domains;
+};
+
+struct WKSTA_TRANSPORT_INFO_0_ {
+    DWORD  wkti0_quality_of_service;
+    DWORD  wkti0_number_of_vcs;
+    LPWSTR wkti0_transport_name;
+    LPWSTR wkti0_transport_address;
+    BOOL   wkti0_wan_ish;
+};
+
+struct SERVER_INFO_100_ {
+    DWORD  sv100_platform_id;
+    LPWSTR sv100_name;
+};
+
+struct SERVER_INFO_101_ {
+    DWORD  sv101_platform_id;
+    LPWSTR sv101_name;
+    DWORD  sv101_version_major;
+    DWORD  sv101_version_minor;
+    DWORD  sv101_type;
+    LPWSTR sv101_comment;
+};
+
+struct SERVER_INFO_102_ {
+    DWORD  sv102_platform_id;
+    LPWSTR sv102_name;
+    DWORD  sv102_version_major;
+    DWORD  sv102_version_minor;
+    DWORD  sv102_type;
+    LPWSTR sv102_comment;
+    DWORD  sv102_users;
+    LONG   sv102_disc;
+    BOOL   sv102_hidden;
+    DWORD  sv102_announce;
+    DWORD  sv102_anndelta;
+    DWORD  sv102_licenses;
+    LPWSTR sv102_userpath;
+};
+
+struct TIME_OF_DAY_INFO_ {
+    DWORD tod_elapsedt;
+    DWORD tod_msecs;
+    DWORD tod_hours;
+    DWORD tod_mins;
+    DWORD tod_secs;
+    DWORD tod_hunds;
+    LONG  tod_timezone;
+    DWORD tod_tinterval;
+    DWORD tod_day;
+    DWORD tod_month;
+    DWORD tod_year;
+    DWORD tod_weekday;
+};
+static_assert(sizeof(TIME_OF_DAY_INFO_) == 48);
+
+struct SHARE_INFO_0_ { LPWSTR shi0_netname; };
+struct SHARE_INFO_1_ { LPWSTR shi1_netname; DWORD shi1_type; LPWSTR shi1_remark; };
+struct SHARE_INFO_2_ {
+    LPWSTR shi2_netname;
+    DWORD  shi2_type;
+    LPWSTR shi2_remark;
+    DWORD  shi2_permissions;
+    DWORD  shi2_max_uses;
+    DWORD  shi2_current_uses;
+    LPWSTR shi2_path;
+    LPWSTR shi2_passwd;
+};
+struct SHARE_INFO_501_ { LPWSTR shi501_netname; DWORD shi501_type; LPWSTR shi501_remark; DWORD shi501_flags; };
+struct SHARE_INFO_502_ {
+    LPWSTR shi502_netname;
+    DWORD  shi502_type;
+    LPWSTR shi502_remark;
+    DWORD  shi502_permissions;
+    DWORD  shi502_max_uses;
+    DWORD  shi502_current_uses;
+    LPWSTR shi502_path;
+    LPWSTR shi502_passwd;
+    DWORD  shi502_reserved;
+    void  *shi502_security_descriptor;
+};
+struct SHARE_INFO_1005_ { DWORD shi1005_flags; };
+
+struct USE_INFO_0_ { LPWSTR ui0_local; LPWSTR ui0_remote; };
+struct USE_INFO_1_ {
+    LPWSTR ui1_local;
+    LPWSTR ui1_remote;
+    LPWSTR ui1_password;
+    DWORD  ui1_status;
+    DWORD  ui1_asg_type;
+    DWORD  ui1_refcount;
+    DWORD  ui1_usecount;
+};
+struct USE_INFO_2_ {
+    LPWSTR ui2_local;
+    LPWSTR ui2_remote;
+    LPWSTR ui2_password;
+    DWORD  ui2_status;
+    DWORD  ui2_asg_type;
+    DWORD  ui2_refcount;
+    DWORD  ui2_usecount;
+    LPWSTR ui2_username;
+    LPWSTR ui2_domainname;
+};
+struct USE_INFO_3_ { USE_INFO_2_ ui3_ui2; ULONG ui3_flags; };
+
+struct STAT_WORKSTATION_0_ {
+    LONGLONG StatisticsStartTime;
+    LONGLONG BytesReceived;
+    LONGLONG SmbsReceived;
+    LONGLONG PagingReadBytesRequested;
+    LONGLONG NonPagingReadBytesRequested;
+    LONGLONG CacheReadBytesRequested;
+    LONGLONG NetworkReadBytesRequested;
+    LONGLONG BytesTransmitted;
+    LONGLONG SmbsTransmitted;
+    LONGLONG PagingWriteBytesRequested;
+    LONGLONG NonPagingWriteBytesRequested;
+    LONGLONG CacheWriteBytesRequested;
+    LONGLONG NetworkWriteBytesRequested;
+    DWORD InitiallyFailedOperations;
+    DWORD FailedCompletionOperations;
+    DWORD ReadOperations;
+    DWORD RandomReadOperations;
+    DWORD ReadSmbs;
+    DWORD LargeReadSmbs;
+    DWORD SmallReadSmbs;
+    DWORD WriteOperations;
+    DWORD RandomWriteOperations;
+    DWORD WriteSmbs;
+    DWORD LargeWriteSmbs;
+    DWORD SmallWriteSmbs;
+    DWORD RawReadsDenied;
+    DWORD RawWritesDenied;
+    DWORD NetworkErrors;
+    DWORD Sessions;
+    DWORD FailedSessions;
+    DWORD Reconnects;
+    DWORD CoreConnects;
+    DWORD Lanman20Connects;
+    DWORD Lanman21Connects;
+    DWORD LanmanNtConnects;
+    DWORD ServerDisconnects;
+    DWORD HungSessions;
+    DWORD UseCount;
+    DWORD FailedUseCount;
+    DWORD CurrentCommands;
+};
+static_assert(sizeof(STAT_WORKSTATION_0_) == 216);
+
+struct STAT_SERVER_0_ {
+    DWORD sts0_start;
+    DWORD sts0_fopens;
+    DWORD sts0_devopens;
+    DWORD sts0_jobsqueued;
+    DWORD sts0_sopens;
+    DWORD sts0_stimedout;
+    DWORD sts0_serrorout;
+    DWORD sts0_pwerrors;
+    DWORD sts0_permerrors;
+    DWORD sts0_syserrors;
+    DWORD sts0_bytessent_low;
+    DWORD sts0_bytessent_high;
+    DWORD sts0_bytesrcvd_low;
+    DWORD sts0_bytesrcvd_high;
+    DWORD sts0_avresponse;
+    DWORD sts0_reqbufneed;
+    DWORD sts0_bigbufneed;
+};
+static_assert(sizeof(STAT_SERVER_0_) == 68);
+
+struct USER_INFO_0_ { LPWSTR usri0_name; };
+struct USER_INFO_1_ {
+    LPWSTR usri1_name;
+    LPWSTR usri1_password;
+    DWORD  usri1_password_age;
+    DWORD  usri1_priv;
+    LPWSTR usri1_home_dir;
+    LPWSTR usri1_comment;
+    DWORD  usri1_flags;
+    LPWSTR usri1_script_path;
+};
+struct USER_INFO_2_ {
+    LPWSTR usri2_name;
+    LPWSTR usri2_password;
+    DWORD  usri2_password_age;
+    DWORD  usri2_priv;
+    LPWSTR usri2_home_dir;
+    LPWSTR usri2_comment;
+    DWORD  usri2_flags;
+    LPWSTR usri2_script_path;
+    DWORD  usri2_auth_flags;
+    LPWSTR usri2_full_name;
+    LPWSTR usri2_usr_comment;
+    LPWSTR usri2_parms;
+    LPWSTR usri2_workstations;
+    DWORD  usri2_last_logon;
+    DWORD  usri2_last_logoff;
+    DWORD  usri2_acct_expires;
+    DWORD  usri2_max_storage;
+    DWORD  usri2_units_per_week;
+    BYTE  *usri2_logon_hours;
+    DWORD  usri2_bad_pw_count;
+    DWORD  usri2_num_logons;
+    LPWSTR usri2_logon_server;
+    DWORD  usri2_country_code;
+    DWORD  usri2_code_page;
+};
+struct USER_INFO_3_ {
+    LPWSTR usri3_name;
+    LPWSTR usri3_password;
+    DWORD  usri3_password_age;
+    DWORD  usri3_priv;
+    LPWSTR usri3_home_dir;
+    LPWSTR usri3_comment;
+    DWORD  usri3_flags;
+    LPWSTR usri3_script_path;
+    DWORD  usri3_auth_flags;
+    LPWSTR usri3_full_name;
+    LPWSTR usri3_usr_comment;
+    LPWSTR usri3_parms;
+    LPWSTR usri3_workstations;
+    DWORD  usri3_last_logon;
+    DWORD  usri3_last_logoff;
+    DWORD  usri3_acct_expires;
+    DWORD  usri3_max_storage;
+    DWORD  usri3_units_per_week;
+    BYTE  *usri3_logon_hours;
+    DWORD  usri3_bad_pw_count;
+    DWORD  usri3_num_logons;
+    LPWSTR usri3_logon_server;
+    DWORD  usri3_country_code;
+    DWORD  usri3_code_page;
+    DWORD  usri3_user_id;
+    DWORD  usri3_primary_group_id;
+    LPWSTR usri3_profile;
+    LPWSTR usri3_home_dir_drive;
+    DWORD  usri3_password_expired;
+};
+struct USER_INFO_4_ {
+    LPWSTR usri4_name;
+    LPWSTR usri4_password;
+    DWORD  usri4_password_age;
+    DWORD  usri4_priv;
+    LPWSTR usri4_home_dir;
+    LPWSTR usri4_comment;
+    DWORD  usri4_flags;
+    LPWSTR usri4_script_path;
+    DWORD  usri4_auth_flags;
+    LPWSTR usri4_full_name;
+    LPWSTR usri4_usr_comment;
+    LPWSTR usri4_parms;
+    LPWSTR usri4_workstations;
+    DWORD  usri4_last_logon;
+    DWORD  usri4_last_logoff;
+    DWORD  usri4_acct_expires;
+    DWORD  usri4_max_storage;
+    DWORD  usri4_units_per_week;
+    BYTE  *usri4_logon_hours;
+    DWORD  usri4_bad_pw_count;
+    DWORD  usri4_num_logons;
+    LPWSTR usri4_logon_server;
+    DWORD  usri4_country_code;
+    DWORD  usri4_code_page;
+    void  *usri4_user_sid;
+    DWORD  usri4_primary_group_id;
+    LPWSTR usri4_profile;
+    LPWSTR usri4_home_dir_drive;
+    DWORD  usri4_password_expired;
+};
+struct USER_INFO_10_ { LPWSTR usri10_name; LPWSTR usri10_comment; LPWSTR usri10_usr_comment; LPWSTR usri10_full_name; };
+struct USER_INFO_11_ {
+    LPWSTR usri11_name;
+    LPWSTR usri11_comment;
+    LPWSTR usri11_usr_comment;
+    LPWSTR usri11_full_name;
+    DWORD  usri11_priv;
+    DWORD  usri11_auth_flags;
+    DWORD  usri11_password_age;
+    LPWSTR usri11_home_dir;
+    LPWSTR usri11_parms;
+    DWORD  usri11_last_logon;
+    DWORD  usri11_last_logoff;
+    DWORD  usri11_bad_pw_count;
+    DWORD  usri11_num_logons;
+    LPWSTR usri11_logon_server;
+    DWORD  usri11_country_code;
+    LPWSTR usri11_workstations;
+    DWORD  usri11_max_storage;
+    DWORD  usri11_units_per_week;
+    BYTE  *usri11_logon_hours;
+    DWORD  usri11_code_page;
+};
+struct USER_INFO_20_ { LPWSTR usri20_name; LPWSTR usri20_full_name; LPWSTR usri20_comment; DWORD usri20_flags; DWORD usri20_user_id; };
+struct USER_INFO_23_ { LPWSTR usri23_name; LPWSTR usri23_full_name; LPWSTR usri23_comment; DWORD usri23_flags; void *usri23_user_sid; };
+struct USER_INFO_24_ {
+    BOOL   usri24_internet_identity;
+    DWORD  usri24_flags;
+    LPWSTR usri24_internet_provider_name;
+    LPWSTR usri24_internet_principal_name;
+    void  *usri24_user_sid;
+};
+
+struct USER_MODALS_INFO_0_ {
+    DWORD usrmod0_min_passwd_len;
+    DWORD usrmod0_max_passwd_age;
+    DWORD usrmod0_min_passwd_age;
+    DWORD usrmod0_force_logoff;
+    DWORD usrmod0_password_hist_len;
+};
+struct USER_MODALS_INFO_1_ { DWORD usrmod1_role; LPWSTR usrmod1_primary; };
+struct USER_MODALS_INFO_2_ { LPWSTR usrmod2_domain_name; void *usrmod2_domain_id; };
+struct USER_MODALS_INFO_3_ { DWORD usrmod3_lockout_duration; DWORD usrmod3_lockout_observation_window; DWORD usrmod3_lockout_threshold; };
+
+struct GROUP_INFO_0_ { LPWSTR grpi0_name; };
+struct GROUP_INFO_1_ { LPWSTR grpi1_name; LPWSTR grpi1_comment; };
+struct GROUP_INFO_2_ { LPWSTR grpi2_name; LPWSTR grpi2_comment; DWORD grpi2_group_id; DWORD grpi2_attributes; };
+struct GROUP_INFO_3_ { LPWSTR grpi3_name; LPWSTR grpi3_comment; void *grpi3_group_sid; DWORD grpi3_attributes; };
+struct GROUP_USERS_INFO_0_ { LPWSTR grui0_name; };
+struct GROUP_USERS_INFO_1_ { LPWSTR grui1_name; DWORD grui1_attributes; };
+
+struct LOCALGROUP_INFO_0_ { LPWSTR lgrpi0_name; };
+struct LOCALGROUP_INFO_1_ { LPWSTR lgrpi1_name; LPWSTR lgrpi1_comment; };
+struct LOCALGROUP_INFO_1002_ { LPWSTR lgrpi1002_comment; };
+struct LOCALGROUP_USERS_INFO_0_ { LPWSTR lgrui0_name; };
+struct LOCALGROUP_MEMBERS_INFO_0_ { void *lgrmi0_sid; };
+struct LOCALGROUP_MEMBERS_INFO_1_ { void *lgrmi1_sid; DWORD lgrmi1_sidusage; LPWSTR lgrmi1_name; };
+struct LOCALGROUP_MEMBERS_INFO_2_ { void *lgrmi2_sid; DWORD lgrmi2_sidusage; LPWSTR lgrmi2_domainandname; };
+struct LOCALGROUP_MEMBERS_INFO_3_ { LPWSTR lgrmi3_domainandname; };
+
+struct NET_DISPLAY_USER_ {
+    LPWSTR usri1_name;
+    LPWSTR usri1_comment;
+    DWORD  usri1_flags;
+    LPWSTR usri1_full_name;
+    DWORD  usri1_user_id;
+    DWORD  usri1_next_index;
+};
+struct NET_DISPLAY_GROUP_ {
+    LPWSTR grpi3_name;
+    LPWSTR grpi3_comment;
+    DWORD  grpi3_group_id;
+    DWORD  grpi3_attributes;
+    DWORD  grpi3_next_index;
+};
+
+struct NET_VALIDATE_PASSWORD_HASH_ { ULONG Length; BYTE *Hash; };
+struct NET_VALIDATE_PERSISTED_FIELDS_ {
+    ULONG PresentFields;
+    DWORD PasswordLastSetLow, PasswordLastSetHigh;
+    DWORD BadPasswordTimeLow, BadPasswordTimeHigh;
+    DWORD LockoutTimeLow, LockoutTimeHigh;
+    ULONG BadPasswordCount;
+    ULONG PasswordHistoryLength;
+    NET_VALIDATE_PASSWORD_HASH_ *PasswordHistory;
+};
+struct NET_VALIDATE_OUTPUT_ARG_ {
+    NET_VALIDATE_PERSISTED_FIELDS_ ChangedPersistedFields;
+    DWORD ValidationStatus;
+};
+
+struct AT_INFO_ {
+    DWORD_PTR JobTime;
+    DWORD     DaysOfMonth;
+    UCHAR     DaysOfWeek;
+    UCHAR     Flags;
+    LPWSTR    Command;
+};
+struct AT_ENUM_ {
+    DWORD     JobId;
+    DWORD_PTR JobTime;
+    DWORD     DaysOfMonth;
+    UCHAR     DaysOfWeek;
+    UCHAR     Flags;
+    LPWSTR    Command;
+};
+
+/* NetBIOS (nb30.h) */
+constexpr size_t NCBNAMSZ_ = 16;
+constexpr size_t MAX_LANA_ = 254;
+struct NCB_ {
+    UCHAR  ncb_command;
+    UCHAR  ncb_retcode;
+    UCHAR  ncb_lsn;
+    UCHAR  ncb_num;
+    UCHAR *ncb_buffer;
+    WORD   ncb_length;
+    UCHAR  ncb_callname[NCBNAMSZ_];
+    UCHAR  ncb_name[NCBNAMSZ_];
+    UCHAR  ncb_rto;
+    UCHAR  ncb_sto;
+    void (WINAPI *ncb_post)(NCB_ *);
+    UCHAR  ncb_lana_num;
+    UCHAR  ncb_cmd_cplt;
+#if TT_64
+    UCHAR  ncb_reserve[18];
+#else
+    UCHAR  ncb_reserve[10];
+#endif
+    HANDLE ncb_event;
+};
+#if TT_64
+static_assert(sizeof(NCB_) == 96);
+#else
+static_assert(sizeof(NCB_) == 64);
+#endif
+
+struct ADAPTER_STATUS_ {
+    UCHAR adapter_address[6];
+    UCHAR rev_major;
+    UCHAR reserved0;
+    UCHAR adapter_type;
+    UCHAR rev_minor;
+    WORD  duration;
+    WORD  frmr_recv;
+    WORD  frmr_xmit;
+    WORD  iframe_recv_err;
+    WORD  xmit_aborts;
+    DWORD xmit_success;
+    DWORD recv_success;
+    WORD  iframe_xmit_err;
+    WORD  recv_buff_unavail;
+    WORD  t1_timeouts;
+    WORD  ti_timeouts;
+    DWORD reserved1;
+    WORD  free_ncbs;
+    WORD  max_cfg_ncbs;
+    WORD  max_ncbs;
+    WORD  xmit_buf_unavail;
+    WORD  max_dgram_size;
+    WORD  pending_sess;
+    WORD  max_cfg_sess;
+    WORD  max_sess;
+    WORD  max_sess_pkt_size;
+    WORD  name_count;
+};
+static_assert(sizeof(ADAPTER_STATUS_) == 60);
+
+struct NAME_BUFFER_ {
+    UCHAR name[NCBNAMSZ_];
+    UCHAR name_num;
+    UCHAR name_flags;
+};
+static_assert(sizeof(NAME_BUFFER_) == 18);
+
+struct SESSION_HEADER_ {
+    UCHAR sess_name;
+    UCHAR num_sess;
+    UCHAR rcv_dg_outstanding;
+    UCHAR rcv_any_outstanding;
+};
+static_assert(sizeof(SESSION_HEADER_) == 4);
+
+struct LANA_ENUM_ {
+    UCHAR length;
+    UCHAR lana[MAX_LANA_ + 1];
+};
+static_assert(sizeof(LANA_ENUM_) == 256);
+
+enum : UCHAR {
+    NCBADDNAME_   = 0x30,
+    NCBDELNAME_   = 0x31,
+    NCBRESET_     = 0x32,
+    NCBASTAT_     = 0x33,
+    NCBSSTAT_     = 0x34,
+    NCBCANCEL_    = 0x35,
+    NCBADDGRNAME_ = 0x36,
+    NCBENUM_      = 0x37,
+    NCB_ASYNCH_   = 0x80,
+
+    NRC_GOODRET_  = 0x00,
+    NRC_BUFLEN_   = 0x01,
+    NRC_ILLCMD_   = 0x03,
+    NRC_CMDTMO_   = 0x05,
+    NRC_NORES_    = 0x09,
+    NRC_NAMTFUL_  = 0x0E,
+    NRC_NOWILD_   = 0x15,
+    NRC_NAMERR_   = 0x17,
+    NRC_BRIDGE_   = 0x23,
+    NRC_CANOCCR_  = 0x24,
+    NRC_CMDCAN_   = 0x26,
+    NRC_BADDR_    = 0x36,
+    NRC_PENDING_  = 0xFF,
+};
+
+/* ---- String & guest probe helpers ---- */
+static std::u16string u8_to_u16(const std::string &s)
+{
+    if (s.empty()) return {};
+    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
+    if (!w) return {};
+    std::u16string r(reinterpret_cast<const char16_t *>(w));
+    free(w);
+    return r;
+}
+
+static std::u16string upper_u16(const std::u16string &s)
+{
+    std::u16string r = s;
+    for (char16_t &c : r) if (c >= 'a' && c <= 'z') c = (char16_t)(c - 'a' + 'A');
+    return r;
+}
+
+static bool ieq_u16(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (char16_t)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (char16_t)(cb - 'a' + 'A');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool iless_u16(const std::u16string &a, const std::u16string &b)
+{
+    size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (char16_t)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (char16_t)(cb - 'a' + 'A');
+        if (ca != cb) return ca < cb;
+    }
+    return a.size() < b.size();
+}
+
+static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!p) return true;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(p, max_chars + 1, &len) || len > max_chars) return false;
+    out.assign(reinterpret_cast<const char16_t *>(p), len);
+    return true;
+}
+
+static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!p) return true;
+    size_t len = 0;
+    if (!tt_safe_strnlen(p, 1, max_chars + 1, &len) || len > max_chars) return false;
+    out.assign(p, len);
+    return true;
+}
+
+static std::u16string local_computer_u16()
+{
+    return upper_u16(u8_to_u16(tt_fp::computer_name()));
+}
+
+static std::u16string local_user_u16()
+{
+    return u8_to_u16(tt_user_name());
+}
+
+static bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr)
+{
+    if (!server) return true;
+    std::u16string s;
+    if (!read_guest_wstr(server, s, 512)) {
+        if (err_out) *err_out = ERROR_NOACCESS;
+        return false;
+    }
+    if (s.empty()) return true;
+    if (s.size() >= 2 && s[0] == '\\' && s[1] == '\\') s.erase(0, 2);
+    if (s.empty() || s == u"." || ieq_u16(s, u"localhost") || s == u"127.0.0.1") return true;
+    if (ieq_u16(s, local_computer_u16())) return true;
+    std::u16string dns = u8_to_u16(tt_fp::dns_host_name());
+    if (!dns.empty() && ieq_u16(s, dns)) return true;
+    if (err_out) *err_out = ERR_RPC_S_SERVER_UNAVAIL_;
+    return false;
+}
+
+/* ---- Overflow-safe single-buffer flat allocator (NetApiBufferFree-compatible) ---- */
+struct FlatBuf {
+    size_t total = 0;
+    BYTE  *base  = nullptr;
+    size_t pos   = 0;
+    bool   overflow = false;
+
+    static size_t align_up(size_t v, size_t a, bool &ov)
+    {
+        size_t r = 0;
+        if (!tt::checked_add(v, a - 1, &r)) { ov = true; return 0; }
+        return r & ~(a - 1);
+    }
+
+    void reserve_bytes(size_t n, size_t align = 8)
+    {
+        if (overflow) return;
+        size_t a = align_up(total, align, overflow);
+        if (overflow || !tt::checked_add(a, n, &total)) overflow = true;
+    }
+
+    void reserve_str(const std::u16string &s)
+    {
+        if (overflow) return;
+        size_t chars = 0, bytes = 0;
+        if (!tt::checked_add(s.size(), (size_t)1, &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) { overflow = true; return; }
+        reserve_bytes(bytes, 2);
+    }
+
+    void reserve_blob(size_t n)
+    {
+        if (n) reserve_bytes(n, 8);
+    }
+
+    bool alloc()
+    {
+        if (overflow) return false;
+        size_t sz = total ? total : 1;
+        base = (BYTE *)tt_heap_alloc(sz, true);
+        pos = 0;
+        return base != nullptr;
+    }
+
+    BYTE *take_bytes(size_t n, size_t align = 8)
+    {
+        bool ov = false;
+        size_t p = align_up(pos, align, ov);
+        if (ov || p + n > total) return nullptr;
+        pos = p + n;
+        return base + p;
+    }
+
+    LPWSTR put_str(const std::u16string &s)
+    {
+        size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+        BYTE *dst = take_bytes(bytes, 2);
+        if (!dst) return nullptr;
+        if (!s.empty()) memcpy(dst, s.data(), s.size() * sizeof(WCHAR));
+        reinterpret_cast<WCHAR *>(dst)[s.size()] = 0;
+        return reinterpret_cast<LPWSTR>(dst);
+    }
+
+    BYTE *put_blob(const void *src, size_t n)
+    {
+        if (!n) return nullptr;
+        BYTE *dst = take_bytes(n, 8);
+        if (!dst) return nullptr;
+        memcpy(dst, src, n);
+        return dst;
+    }
+};
+
+/* ---- Real NIC / MAC enumeration (shared with iphlpapi / nsi) ---- */
+struct NetAdapter {
+    std::string ifname;
+    std::string guid;
+    uint8_t     mac[6];
+};
+
+static std::vector<NetAdapter> collect_adapters()
+{
+    std::vector<NetAdapter> out;
+    auto ifs = tt_net::interfaces();
+    for (const auto &i : ifs) {
+        if (i.iftype == 24 /* loopback */ || i.name == "lo") continue;
+        if (i.maclen < 6) continue;
+        bool nonzero = false;
+        for (int k = 0; k < 6; k++) if (i.mac[k]) { nonzero = true; break; }
+        if (!nonzero) continue;
+        NetAdapter a{};
+        a.ifname = i.name;
+        a.guid = tt_net::guid_str(tt_net::guid_of(i.name));
+        memcpy(a.mac, i.mac, 6);
+        out.push_back(std::move(a));
+        if (out.size() >= MAX_LANA_) break;
+    }
+    /* Isolated network namespaces (e.g. bwrap without external NIC) still expose 1 deterministic adapter */
+    if (out.empty()) {
+        NetAdapter a{};
+        a.ifname = "eth0";
+        a.guid = tt_net::guid_str(tt_net::guid_of("eth0"));
+        uint64_t h = tt_fp::machine_hash("netapi_fallback_mac");
+        a.mac[0] = (uint8_t)((h & 0xFEu) | 0x02u); /* locally administered unicast */
+        for (int k = 1; k < 6; k++) a.mac[k] = (uint8_t)((h >> (k * 8)) & 0xFFu);
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+/* ---- Local SAM-like Users, Groups, LocalGroups, Shares, Uses, Schedules, NetBIOS ---- */
+struct UserRec {
+    std::u16string name;
+    std::u16string full_name;
+    std::u16string comment;
+    std::u16string usr_comment;
+    std::u16string home_dir;
+    std::u16string script_path;
+    std::u16string password;
+    DWORD          priv = USER_PRIV_USER_;
+    DWORD          flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_;
+    DWORD          rid = 1000;
+    tt_sec::sid_buf sid{};
+    bool           builtin = false;
+};
+
+struct GlobalGroupRec {
+    std::u16string name;
+    std::u16string comment;
+    DWORD          rid = 513;
+    DWORD          attributes = 7; /* SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED */
+    tt_sec::sid_buf sid{};
+    std::vector<std::u16string> members;
+};
+
+struct LocalGroupRec {
+    std::u16string name;
+    std::u16string comment;
+    DWORD          rid = 545;
+    tt_sec::sid_buf sid{};
+    std::vector<tt_sec::sid_buf> members;
+};
+
+struct ShareRec {
+    std::u16string netname;
+    DWORD          type = STYPE_DISKTREE_;
+    std::u16string remark;
+    DWORD          permissions = 0;
+    DWORD          max_uses = SHI_USES_UNLIMITED_;
+    DWORD          current_uses = 0;
+    std::u16string path;
+    std::u16string passwd;
+    DWORD          flags = 0;
+};
+
+struct UseRec {
+    std::u16string local;
+    std::u16string remote;
+    std::u16string password;
+    std::u16string username;
+    std::u16string domainname;
+    DWORD          status = USE_OK_;
+    DWORD          asg_type = USE_DISKDEV_;
+    DWORD          refcount = 1;
+    DWORD          usecount = 1;
+};
+
+struct SchedJobRec {
+    DWORD          job_id = 0;
+    DWORD_PTR      job_time = 0;
+    DWORD          days_of_month = 0;
+    UCHAR          days_of_week = 0;
+    UCHAR          flags = 0;
+    std::u16string command;
+};
+
+struct NbNameRec {
+    UCHAR name[NCBNAMSZ_];
+    UCHAR num;
+    UCHAR flags;
+};
+
+struct NetState {
+    std::mutex mu;
+    bool initialized = false;
+    DWORD next_rid = 1001;
+    DWORD next_job_id = 1;
+    std::vector<UserRec> users;
+    std::vector<GlobalGroupRec> groups;
+    std::vector<LocalGroupRec> local_groups;
+    std::vector<ShareRec> shares;
+    std::vector<UseRec> uses;
+    std::vector<SchedJobRec> jobs;
+    std::vector<std::vector<NbNameRec>> nb_names;
+
+    static tt_sec::sid_buf domain_rid_sid(DWORD rid)
+    {
+        tt_sec::sid_buf s = tt_sec::account_domain_sid();
+        if (s.b[1] < 15) {
+            memcpy(s.b + 8 + 4 * s.b[1], &rid, 4);
+            s.b[1]++;
+        }
+        return s;
+    }
+
+    void ensure_init_locked()
+    {
+        if (initialized) return;
+        initialized = true;
+
+        std::u16string me = local_user_u16();
+        tt_sec::sid_buf me_sid = tt_sec::user_sid();
+        tt_sec::sid_buf admin_sid = domain_rid_sid(500);
+        tt_sec::sid_buf guest_sid = domain_rid_sid(501);
+
+        UserRec cur;
+        cur.name = me;
+        cur.full_name = me;
+        cur.home_dir = u"C:\\users\\" + me;
+        cur.priv = USER_PRIV_USER_;
+        cur.flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_;
+        cur.rid = 1000;
+        cur.sid = me_sid;
+        cur.builtin = true;
+        users.push_back(cur);
+
+        if (!ieq_u16(me, u"Administrator")) {
+            UserRec adm;
+            adm.name = u"Administrator";
+            adm.full_name = u"Administrator";
+            adm.comment = u"Built-in account for administering the computer/domain";
+            adm.priv = USER_PRIV_ADMIN_;
+            adm.flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_ | UF_DONT_EXPIRE_PASSWD_;
+            adm.rid = 500;
+            adm.sid = admin_sid;
+            adm.builtin = true;
+            users.push_back(adm);
+        }
+        if (!ieq_u16(me, u"Guest")) {
+            UserRec gst;
+            gst.name = u"Guest";
+            gst.full_name = u"Guest";
+            gst.comment = u"Built-in account for guest access to the computer/domain";
+            gst.priv = USER_PRIV_GUEST_;
+            gst.flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_ | UF_ACCOUNTDISABLE_ | UF_PASSWD_NOTREQD_;
+            gst.rid = 501;
+            gst.sid = guest_sid;
+            gst.builtin = true;
+            users.push_back(gst);
+        }
+
+        GlobalGroupRec none_g;
+        none_g.name = u"None";
+        none_g.comment = u"Ordinary users";
+        none_g.rid = 513;
+        none_g.sid = tt_sec::none_group_sid();
+        for (const auto &u : users) none_g.members.push_back(u.name);
+        groups.push_back(std::move(none_g));
+
+        LocalGroupRec admins;
+        admins.name = u"Administrators";
+        admins.comment = u"Administrators have complete and unrestricted access to the computer/domain";
+        admins.rid = 544;
+        admins.sid = tt_sec::make_sid(5, { 32, 544 });
+        admins.members.push_back(me_sid);
+        if (!tt_sec::sid_eq(me_sid.b, admin_sid.b)) admins.members.push_back(admin_sid);
+        local_groups.push_back(std::move(admins));
+
+        LocalGroupRec usrs;
+        usrs.name = u"Users";
+        usrs.comment = u"Users are prevented from making accidental or intentional system-wide changes";
+        usrs.rid = 545;
+        usrs.sid = tt_sec::make_sid(5, { 32, 545 });
+        usrs.members.push_back(me_sid);
+        local_groups.push_back(std::move(usrs));
+
+        LocalGroupRec gsts;
+        gsts.name = u"Guests";
+        gsts.comment = u"Guests have the same access as members of the Users group by default";
+        gsts.rid = 546;
+        gsts.sid = tt_sec::make_sid(5, { 32, 546 });
+        gsts.members.push_back(guest_sid);
+        local_groups.push_back(std::move(gsts));
+
+        shares.push_back({ u"IPC$",   STYPE_IPC_ | STYPE_SPECIAL_,      u"Remote IPC",    0, SHI_USES_UNLIMITED_, 0, u"",             u"", 0 });
+        shares.push_back({ u"ADMIN$", STYPE_DISKTREE_ | STYPE_SPECIAL_, u"Remote Admin",  0, SHI_USES_UNLIMITED_, 0, u"C:\\Windows",  u"", 0 });
+        shares.push_back({ u"C$",     STYPE_DISKTREE_ | STYPE_SPECIAL_, u"Default share", 0, SHI_USES_UNLIMITED_, 0, u"C:\\",         u"", 0 });
+    }
+
+    UserRec *find_user_locked(const std::u16string &name)
+    {
+        for (auto &u : users) if (ieq_u16(u.name, name)) return &u;
+        return nullptr;
+    }
+
+    const UserRec *find_user_by_sid_locked(const void *sid) const
+    {
+        for (const auto &u : users) if (tt_sec::sid_eq(u.sid.b, sid)) return &u;
+        return nullptr;
+    }
+
+    GlobalGroupRec *find_group_locked(const std::u16string &name)
+    {
+        for (auto &g : groups) if (ieq_u16(g.name, name)) return &g;
+        return nullptr;
+    }
+
+    LocalGroupRec *find_local_group_locked(const std::u16string &name)
+    {
+        for (auto &g : local_groups) if (ieq_u16(g.name, name)) return &g;
+        return nullptr;
+    }
+
+    ShareRec *find_share_locked(const std::u16string &name)
+    {
+        for (auto &s : shares) if (ieq_u16(s.netname, name)) return &s;
+        return nullptr;
+    }
+
+    bool resolve_name_to_sid_locked(const std::u16string &dom_and_name, tt_sec::sid_buf &out)
+    {
+        std::u16string acct = dom_and_name;
+        size_t slash = acct.find(u'\\');
+        if (slash != std::u16string::npos) acct = acct.substr(slash + 1);
+        if (const UserRec *u = find_user_locked(acct)) { out = u->sid; return true; }
+        if (const GlobalGroupRec *g = find_group_locked(acct)) { out = g->sid; return true; }
+        if (const LocalGroupRec *lg = find_local_group_locked(acct)) { out = lg->sid; return true; }
+        DWORD slen = sizeof(out.b), dlen = 128;
+        WCHAR dom[128];
+        int use = 0;
+        if (tt_sec::tt_LookupAccountNameW(nullptr, reinterpret_cast<LPCWSTR>(dom_and_name.c_str()), out.b, &slen, dom, &dlen, &use))
+            return true;
+        return false;
+    }
+
+    void describe_sid_locked(const tt_sec::sid_buf &sid, std::u16string &name_out, std::u16string &dom_name_out, DWORD &usage_out)
+    {
+        std::u16string comp = local_computer_u16();
+        if (const UserRec *u = find_user_by_sid_locked(sid.b)) {
+            name_out = u->name;
+            dom_name_out = comp + u"\\" + u->name;
+            usage_out = 1; /* SidTypeUser */
+            return;
+        }
+        for (const auto &g : groups) {
+            if (tt_sec::sid_eq(g.sid.b, sid.b)) {
+                name_out = g.name;
+                dom_name_out = comp + u"\\" + g.name;
+                usage_out = 2; /* SidTypeGroup */
+                return;
+            }
+        }
+        for (const auto &lg : local_groups) {
+            if (tt_sec::sid_eq(lg.sid.b, sid.b)) {
+                name_out = lg.name;
+                dom_name_out = u"BUILTIN\\" + lg.name;
+                usage_out = 4; /* SidTypeAlias */
+                return;
+            }
+        }
+        char *ss = tt_sec::sid_string(sid.b);
+        name_out = ss ? u8_to_u16(ss) : u"";
+        free(ss);
+        dom_name_out = name_out;
+        usage_out = 8; /* SidTypeUnknown */
+    }
+};
+
+static NetState &net_state()
+{
+    static NetState *s = new NetState();
+    return *s;
+}
+
+/* ============================================================================
+ * 1. NetApiBuffer family (+ NetapipBufferAllocate)
+ * ============================================================================ */
+
+static WINAPI DWORD tt_NetApiBufferAllocate(DWORD ByteCount, LPVOID *Buffer)
+{
+    if (!Buffer) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(Buffer, sizeof(LPVOID))) return ERROR_NOACCESS;
+    *Buffer = nullptr;
+    void *p = tt_heap_alloc(ByteCount, true);
+    if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+    *Buffer = p;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetApiBufferFree(LPVOID Buffer)
+{
+    if (!Buffer) return NERR_Success_;
+    tt_heap_free(Buffer);
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetApiBufferReallocate(LPVOID OldBuffer, DWORD NewByteCount, LPVOID *NewBuffer)
+{
+    if (!NewBuffer) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(NewBuffer, sizeof(LPVOID))) return ERROR_NOACCESS;
+    if (!OldBuffer) return tt_NetApiBufferAllocate(NewByteCount, NewBuffer);
+    if (NewByteCount == 0) {
+        tt_heap_free(OldBuffer);
+        *NewBuffer = nullptr;
+        return NERR_Success_;
+    }
+    void *p = tt_heap_realloc(OldBuffer, NewByteCount, true);
+    if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+    *NewBuffer = p;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetApiBufferSize(LPVOID Buffer, LPDWORD ByteCount)
+{
+    if (!Buffer || !ByteCount) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(ByteCount, sizeof(DWORD))) return ERROR_NOACCESS;
+    size_t sz = tt_heap_size(Buffer);
+    if (sz == (size_t)-1) return ERROR_INVALID_PARAMETER;
+    *ByteCount = sz > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)sz;
+    return NERR_Success_;
+}
+
+/* ============================================================================
+ * 2. AAD & Join Information
+ * ============================================================================ */
+
+static WINAPI LONG tt_NetGetAadJoinInformation(LPCWSTR tenant, void **info)
+{
+    if (!info) return (LONG)0x80070057u; /* E_INVALIDARG */
+    if (!tt_mem_writable(info, sizeof(void *))) return (LONG)0x80004003u; /* E_POINTER */
+    if (tenant) {
+        std::u16string tmp;
+        if (!read_guest_wstr(tenant, tmp, 4096)) return (LONG)0x80070057u;
+    }
+    *info = nullptr;
+    return 0; /* S_OK: not Azure AD joined */
+}
+
+static WINAPI void tt_NetFreeAadJoinInformation(DSREG_JOIN_INFO_ *join_info)
+{
+    if (!join_info || !tt_mem_readable(join_info, sizeof(DSREG_JOIN_INFO_))) return;
+    DSREG_JOIN_INFO_ copy = *join_info;
+    auto free_w = [](LPWSTR s) { if (s) tt_heap_free(s); };
+    if (copy.pJoinCertificate) {
+        typedef BOOL (WINAPI *free_cert_t)(const void *);
+        static void *slot_;
+        if (auto fn = (free_cert_t)tt_cached_builtin(&slot_, "crypt32", "CertFreeCertificateContext"))
+            fn(copy.pJoinCertificate);
+    }
+    free_w(copy.pszDeviceId);
+    free_w(copy.pszIdpDomain);
+    free_w(copy.pszTenantId);
+    free_w(copy.pszJoinUserEmail);
+    free_w(copy.pszTenantDisplayName);
+    free_w(copy.pszMdmEnrollmentUrl);
+    free_w(copy.pszMdmTermsOfUseUrl);
+    free_w(copy.pszMdmComplianceUrl);
+    free_w(copy.pszUserSettingSyncUrl);
+    if (copy.pUserInfo && tt_mem_readable(copy.pUserInfo, sizeof(DSREG_USER_INFO_))) {
+        DSREG_USER_INFO_ ui = *copy.pUserInfo;
+        free_w(ui.pszUserEmail);
+        free_w(ui.pszUserKeyId);
+        free_w(ui.pszUserKeyName);
+        tt_heap_free(copy.pUserInfo);
+    }
+    tt_heap_free(join_info);
+}
+
+static WINAPI DWORD tt_NetGetJoinInformation(LPCWSTR server, LPWSTR *name, int *status)
+{
+    if (!name || !status) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(name, sizeof(LPWSTR)) || !tt_mem_writable(status, sizeof(int))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    static const char16_t wg[] = u"WORKGROUP";
+    WCHAR *buf = (WCHAR *)tt_heap_alloc(sizeof(wg), false);
+    if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(buf, wg, sizeof(wg));
+    *name = buf;
+    *status = 2; /* NetSetupWorkgroupName */
+    return NERR_Success_;
+}
+
+/* ============================================================================
+ * 3. Workstation, Server, TOD, Disks, Shares, Sessions, Files, Uses, Statistics
+ * ============================================================================ */
+
+static WINAPI DWORD tt_NetWkstaGetInfo(LPCWSTR servername, DWORD level, LPBYTE *bufptr)
+{
+    if (!bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 100 && level != 101 && level != 102) return ERR_INVALID_LEVEL_;
+
+    std::u16string comp = local_computer_u16();
+    std::u16string wg = u"WORKGROUP";
+    std::u16string empty;
+    FlatBuf fb;
+    size_t hdr = (level == 100) ? sizeof(WKSTA_INFO_100_)
+               : (level == 101) ? sizeof(WKSTA_INFO_101_)
+                                : sizeof(WKSTA_INFO_102_);
+    fb.reserve_bytes(hdr, 8);
+    fb.reserve_str(comp);
+    fb.reserve_str(wg);
+    if (level >= 101) fb.reserve_str(empty);
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+
+    BYTE *p = fb.take_bytes(hdr, 8);
+    LPWSTR wcomp = fb.put_str(comp);
+    LPWSTR wwg   = fb.put_str(wg);
+    if (level == 100) {
+        auto *w = (WKSTA_INFO_100_ *)p;
+        w->wki100_platform_id  = PLATFORM_ID_NT_;
+        w->wki100_computername = wcomp;
+        w->wki100_langroup     = wwg;
+        w->wki100_ver_major    = TT_WIN_MAJOR;
+        w->wki100_ver_minor    = TT_WIN_MINOR;
+    } else if (level == 101) {
+        auto *w = (WKSTA_INFO_101_ *)p;
+        w->wki101_platform_id  = PLATFORM_ID_NT_;
+        w->wki101_computername = wcomp;
+        w->wki101_langroup     = wwg;
+        w->wki101_ver_major    = TT_WIN_MAJOR;
+        w->wki101_ver_minor    = TT_WIN_MINOR;
+        w->wki101_lanroot      = fb.put_str(empty);
+    } else {
+        auto *w = (WKSTA_INFO_102_ *)p;
+        w->wki102_platform_id     = PLATFORM_ID_NT_;
+        w->wki102_computername    = wcomp;
+        w->wki102_langroup        = wwg;
+        w->wki102_ver_major       = TT_WIN_MAJOR;
+        w->wki102_ver_minor       = TT_WIN_MINOR;
+        w->wki102_lanroot         = fb.put_str(empty);
+        w->wki102_logged_on_users = 1;
+    }
+    *bufptr = fb.base;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetWkstaUserGetInfo(LPCWSTR reserved, DWORD level, LPBYTE *bufptr)
+{
+    if (reserved != nullptr || !bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    if (level != 0 && level != 1 && level != 1101) return ERR_INVALID_LEVEL_;
+
+    std::u16string user = local_user_u16();
+    std::u16string comp = local_computer_u16();
+    std::u16string empty;
+    FlatBuf fb;
+    if (level == 0) {
+        fb.reserve_bytes(sizeof(WKSTA_USER_INFO_0_), 8);
+        fb.reserve_str(user);
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        auto *w = (WKSTA_USER_INFO_0_ *)fb.take_bytes(sizeof(WKSTA_USER_INFO_0_), 8);
+        w->wkui0_username = fb.put_str(user);
+    } else if (level == 1) {
+        fb.reserve_bytes(sizeof(WKSTA_USER_INFO_1_), 8);
+        fb.reserve_str(user);
+        fb.reserve_str(comp);
+        fb.reserve_str(empty);
+        fb.reserve_str(comp);
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        auto *w = (WKSTA_USER_INFO_1_ *)fb.take_bytes(sizeof(WKSTA_USER_INFO_1_), 8);
+        w->wkui1_username     = fb.put_str(user);
+        w->wkui1_logon_domain = fb.put_str(comp);
+        w->wkui1_oth_domains  = fb.put_str(empty);
+        w->wkui1_logon_server = fb.put_str(comp);
+    } else {
+        fb.reserve_bytes(sizeof(WKSTA_USER_INFO_1101_), 8);
+        fb.reserve_str(empty);
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        auto *w = (WKSTA_USER_INFO_1101_ *)fb.take_bytes(sizeof(WKSTA_USER_INFO_1101_), 8);
+        w->wkui1101_oth_domains = fb.put_str(empty);
+    }
+    *bufptr = fb.base;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetWkstaUserEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
+    if (resumehandle && *resumehandle >= 1) {
+        *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    std::u16string user = local_user_u16();
+    std::u16string comp = local_computer_u16();
+    std::u16string empty;
+    FlatBuf fb;
+    if (level == 0) {
+        fb.reserve_bytes(sizeof(WKSTA_USER_INFO_0_), 8);
+        fb.reserve_str(user);
+    } else {
+        fb.reserve_bytes(sizeof(WKSTA_USER_INFO_1_), 8);
+        fb.reserve_str(user);
+        fb.reserve_str(comp);
+        fb.reserve_str(empty);
+        fb.reserve_str(comp);
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = 1;
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    if (level == 0) {
+        auto *w = (WKSTA_USER_INFO_0_ *)fb.take_bytes(sizeof(WKSTA_USER_INFO_0_), 8);
+        w->wkui0_username = fb.put_str(user);
+    } else {
+        auto *w = (WKSTA_USER_INFO_1_ *)fb.take_bytes(sizeof(WKSTA_USER_INFO_1_), 8);
+        w->wkui1_username     = fb.put_str(user);
+        w->wkui1_logon_domain = fb.put_str(comp);
+        w->wkui1_oth_domains  = fb.put_str(empty);
+        w->wkui1_logon_server = fb.put_str(comp);
+    }
+    *bufptr = fb.base;
+    *entriesread = 1;
+    *totalentries = 1;
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0) return ERR_INVALID_LEVEL_;
+
+    auto adapters = collect_adapters();
+    DWORD start = resumehandle ? *resumehandle : 0;
+    if (start >= adapters.size()) {
+        if (resumehandle) *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    std::vector<std::u16string> tnames, taddrs;
+    for (size_t i = start; i < adapters.size(); i++) {
+        tnames.push_back(u8_to_u16("\\Device\\NetBT_Tcpip_" + adapters[i].guid));
+        char macbuf[16];
+        snprintf(macbuf, sizeof macbuf, "%02X%02X%02X%02X%02X%02X",
+                 adapters[i].mac[0], adapters[i].mac[1], adapters[i].mac[2],
+                 adapters[i].mac[3], adapters[i].mac[4], adapters[i].mac[5]);
+        taddrs.push_back(u8_to_u16(macbuf));
+    }
+
+    size_t count = tnames.size();
+    FlatBuf fb;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(count, sizeof(WKSTA_TRANSPORT_INFO_0_), &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < count; i++) {
+        fb.reserve_str(tnames[i]);
+        fb.reserve_str(taddrs[i]);
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = (DWORD)count;
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *arr = (WKSTA_TRANSPORT_INFO_0_ *)fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < count; i++) {
+        arr[i].wkti0_quality_of_service = 0;
+        arr[i].wkti0_number_of_vcs      = 0;
+        arr[i].wkti0_transport_name     = fb.put_str(tnames[i]);
+        arr[i].wkti0_transport_address  = fb.put_str(taddrs[i]);
+        arr[i].wkti0_wan_ish            = TRUE;
+    }
+    *bufptr = fb.base;
+    *entriesread = (DWORD)count;
+    *totalentries = (DWORD)count;
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE *bufptr)
+{
+    if (!bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 100 && level != 101 && level != 102) return ERR_INVALID_LEVEL_;
+
+    std::u16string comp = local_computer_u16();
+    std::u16string empty;
+    std::u16string upath = u"C:\\Users";
+    FlatBuf fb;
+    size_t hdr = (level == 100) ? sizeof(SERVER_INFO_100_)
+               : (level == 101) ? sizeof(SERVER_INFO_101_)
+                                : sizeof(SERVER_INFO_102_);
+    fb.reserve_bytes(hdr, 8);
+    fb.reserve_str(comp);
+    if (level >= 101) fb.reserve_str(empty);
+    if (level == 102) fb.reserve_str(upath);
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+
+    BYTE *p = fb.take_bytes(hdr, 8);
+    LPWSTR wcomp = fb.put_str(comp);
+    if (level == 100) {
+        auto *s = (SERVER_INFO_100_ *)p;
+        s->sv100_platform_id = PLATFORM_ID_NT_;
+        s->sv100_name        = wcomp;
+    } else if (level == 101) {
+        auto *s = (SERVER_INFO_101_ *)p;
+        s->sv101_platform_id   = PLATFORM_ID_NT_;
+        s->sv101_name          = wcomp;
+        s->sv101_version_major = TT_WIN_MAJOR;
+        s->sv101_version_minor = TT_WIN_MINOR;
+        s->sv101_type          = SV_TYPE_LOCAL_BITS_;
+        s->sv101_comment       = fb.put_str(empty);
+    } else {
+        auto *s = (SERVER_INFO_102_ *)p;
+        s->sv102_platform_id   = PLATFORM_ID_NT_;
+        s->sv102_name          = wcomp;
+        s->sv102_version_major = TT_WIN_MAJOR;
+        s->sv102_version_minor = TT_WIN_MINOR;
+        s->sv102_type          = SV_TYPE_LOCAL_BITS_;
+        s->sv102_comment       = fb.put_str(empty);
+        s->sv102_users         = 0xFFFFFFFFu;
+        s->sv102_disc          = 15;
+        s->sv102_hidden        = FALSE;
+        s->sv102_announce      = 240;
+        s->sv102_anndelta      = 3000;
+        s->sv102_licenses      = 0;
+        s->sv102_userpath      = fb.put_str(upath);
+    }
+    *bufptr = fb.base;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetServerDiskEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0) return ERR_INVALID_LEVEL_;
+
+    typedef DWORD (WINAPI *gld_t)(void);
+    static void *gld_slot_;
+    gld_t gld = (gld_t)tt_cached_builtin(&gld_slot_, "kernel32", "GetLogicalDrives");
+    DWORD mask = gld ? gld() : ((1u << 2) | (1u << 25)); /* fallback C: and Z: */
+
+    std::vector<WCHAR> drives;
+    for (int i = 0; i < 26; i++) {
+        if (mask & (1u << i)) drives.push_back((WCHAR)('A' + i));
+    }
+    DWORD total = (DWORD)drives.size();
+    DWORD start = resumehandle ? *resumehandle : 0;
+    if (start >= total) {
+        if (resumehandle) *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    DWORD rem = total - start;
+    /* Each entry is 3 WCHARs ("X:\0"), followed by 1 terminating NUL WCHAR */
+    DWORD take = rem;
+    if (prefmaxlen != MAX_PREFERRED_LEN_) {
+        if (prefmaxlen < 8) { /* 1 entry (6 bytes) + trailing NUL (2 bytes) */
+            *totalentries = rem;
+            return ERROR_MORE_DATA;
+        }
+        DWORD max_fit = (prefmaxlen - 2) / 6;
+        if (max_fit < take) take = max_fit;
+    }
+    size_t bytes = ((size_t)take * 3 + 1) * sizeof(WCHAR);
+    WCHAR *out = (WCHAR *)tt_heap_alloc(bytes, true);
+    if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    for (DWORD i = 0; i < take; i++) {
+        out[i * 3 + 0] = drives[start + i];
+        out[i * 3 + 1] = ':';
+        out[i * 3 + 2] = 0;
+    }
+    out[take * 3] = 0;
+    *bufptr = (BYTE *)out;
+    *entriesread = take;
+    *totalentries = rem;
+    if (take < rem) {
+        if (resumehandle) *resumehandle = start + take;
+        return ERROR_MORE_DATA;
+    }
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static DWORD server_enum_impl(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD prefmaxlen,
+    LPDWORD entriesread, LPDWORD totalentries, DWORD servertype, LPCWSTR domain,
+    LPDWORD resumehandle, LPCWSTR first_name)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 100 && level != 101) return ERR_INVALID_LEVEL_;
+
+    std::u16string dom_s, first_s;
+    if (!read_guest_wstr(domain, dom_s, 256) || !read_guest_wstr(first_name, first_s, 256))
+        return ERROR_NOACCESS;
+    if (resumehandle && *resumehandle >= 1) {
+        *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    bool match_dom = dom_s.empty() || ieq_u16(dom_s, u"WORKGROUP");
+    bool match_type = (servertype == 0xFFFFFFFFu) || ((servertype & SV_TYPE_LOCAL_BITS_) != 0);
+    std::u16string comp = local_computer_u16();
+    bool match_first = first_s.empty() || !iless_u16(comp, first_s);
+    if (!match_dom || !match_type || !match_first) {
+        if (resumehandle) *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    std::u16string empty;
+    FlatBuf fb;
+    size_t hdr = (level == 100) ? sizeof(SERVER_INFO_100_) : sizeof(SERVER_INFO_101_);
+    fb.reserve_bytes(hdr, 8);
+    fb.reserve_str(comp);
+    if (level == 101) fb.reserve_str(empty);
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = 1;
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *p = fb.take_bytes(hdr, 8);
+    if (level == 100) {
+        auto *s = (SERVER_INFO_100_ *)p;
+        s->sv100_platform_id = PLATFORM_ID_NT_;
+        s->sv100_name        = fb.put_str(comp);
+    } else {
+        auto *s = (SERVER_INFO_101_ *)p;
+        s->sv101_platform_id   = PLATFORM_ID_NT_;
+        s->sv101_name          = fb.put_str(comp);
+        s->sv101_version_major = TT_WIN_MAJOR;
+        s->sv101_version_minor = TT_WIN_MINOR;
+        s->sv101_type          = SV_TYPE_LOCAL_BITS_;
+        s->sv101_comment       = fb.put_str(empty);
+    }
+    *bufptr = fb.base;
+    *entriesread = 1;
+    *totalentries = 1;
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetServerEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, DWORD servertype,
+    LPCWSTR domain, LPDWORD resumehandle)
+{
+    return server_enum_impl(servername, level, bufptr, prefmaxlen, entriesread, totalentries,
+                            servertype, domain, resumehandle, nullptr);
+}
+
+static WINAPI DWORD tt_NetServerEnumEx(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, DWORD servertype,
+    LPCWSTR domain, LPCWSTR firstNameToReturn)
+{
+    return server_enum_impl(servername, level, bufptr, prefmaxlen, entriesread, totalentries,
+                            servertype, domain, nullptr, firstNameToReturn);
+}
+
+static WINAPI DWORD tt_NetRemoteTOD(LPCWSTR servername, LPBYTE *bufptr)
+{
+    if (!bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm utc{}, loc{};
+    gmtime_r(&ts.tv_sec, &utc);
+    localtime_r(&ts.tv_sec, &loc);
+
+    auto *tod = (TIME_OF_DAY_INFO_ *)tt_heap_alloc(sizeof(TIME_OF_DAY_INFO_), true);
+    if (!tod) return ERROR_NOT_ENOUGH_MEMORY;
+    tod->tod_elapsedt  = (DWORD)ts.tv_sec;
+    tod->tod_msecs     = (DWORD)(tt_monotonic_100ns() / 10000ull);
+    tod->tod_hours     = (DWORD)utc.tm_hour;
+    tod->tod_mins      = (DWORD)utc.tm_min;
+    tod->tod_secs      = (DWORD)utc.tm_sec;
+    tod->tod_hunds     = (DWORD)(ts.tv_nsec / 10000000L);
+    /* MSDN: minutes west of UTC (positive west, negative east) */
+    tod->tod_timezone  = -(LONG)(loc.tm_gmtoff / 60);
+    tod->tod_tinterval = 310;
+    tod->tod_day       = (DWORD)utc.tm_mday;
+    tod->tod_month     = (DWORD)(utc.tm_mon + 1);
+    tod->tod_year      = (DWORD)(utc.tm_year + 1900);
+    tod->tod_weekday   = (DWORD)utc.tm_wday;
+    *bufptr = (BYTE *)tod;
+    return NERR_Success_;
+}
+
+static DWORD pack_share_info(const std::vector<ShareRec> &list, DWORD level, DWORD prefmaxlen,
+    LPBYTE *bufptr, LPDWORD entriesread, LPDWORD totalentries)
+{
+    size_t elem_sz = 0;
+    switch (level) {
+    case 0:    elem_sz = sizeof(SHARE_INFO_0_); break;
+    case 1:    elem_sz = sizeof(SHARE_INFO_1_); break;
+    case 2:    elem_sz = sizeof(SHARE_INFO_2_); break;
+    case 501:  elem_sz = sizeof(SHARE_INFO_501_); break;
+    case 502:  elem_sz = sizeof(SHARE_INFO_502_); break;
+    case 1005: elem_sz = sizeof(SHARE_INFO_1005_); break;
+    default:   return ERR_INVALID_LEVEL_;
+    }
+    if (list.empty()) {
+        *bufptr = nullptr;
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = 0;
+        return NERR_Success_;
+    }
+    FlatBuf fb;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(list.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &s : list) {
+        if (level != 1005) fb.reserve_str(s.netname);
+        if (level == 1 || level == 2 || level == 501 || level == 502) fb.reserve_str(s.remark);
+        if (level == 2 || level == 502) {
+            fb.reserve_str(s.path);
+            fb.reserve_str(s.passwd);
+        }
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = (DWORD)list.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < list.size(); i++) {
+        const auto &s = list[i];
+        BYTE *ep = arr + i * elem_sz;
+        switch (level) {
+        case 0:
+            ((SHARE_INFO_0_ *)ep)->shi0_netname = fb.put_str(s.netname);
+            break;
+        case 1: {
+            auto *d = (SHARE_INFO_1_ *)ep;
+            d->shi1_netname = fb.put_str(s.netname);
+            d->shi1_type    = s.type;
+            d->shi1_remark  = fb.put_str(s.remark);
+            break;
+        }
+        case 2: {
+            auto *d = (SHARE_INFO_2_ *)ep;
+            d->shi2_netname      = fb.put_str(s.netname);
+            d->shi2_type         = s.type;
+            d->shi2_remark       = fb.put_str(s.remark);
+            d->shi2_permissions  = s.permissions;
+            d->shi2_max_uses     = s.max_uses;
+            d->shi2_current_uses = s.current_uses;
+            d->shi2_path         = fb.put_str(s.path);
+            d->shi2_passwd       = fb.put_str(s.passwd);
+            break;
+        }
+        case 501: {
+            auto *d = (SHARE_INFO_501_ *)ep;
+            d->shi501_netname = fb.put_str(s.netname);
+            d->shi501_type    = s.type;
+            d->shi501_remark  = fb.put_str(s.remark);
+            d->shi501_flags   = s.flags;
+            break;
+        }
+        case 502: {
+            auto *d = (SHARE_INFO_502_ *)ep;
+            d->shi502_netname             = fb.put_str(s.netname);
+            d->shi502_type                = s.type;
+            d->shi502_remark              = fb.put_str(s.remark);
+            d->shi502_permissions         = s.permissions;
+            d->shi502_max_uses            = s.max_uses;
+            d->shi502_current_uses        = s.current_uses;
+            d->shi502_path                = fb.put_str(s.path);
+            d->shi502_passwd              = fb.put_str(s.passwd);
+            d->shi502_reserved            = 0;
+            d->shi502_security_descriptor = nullptr;
+            break;
+        }
+        case 1005:
+            ((SHARE_INFO_1005_ *)ep)->shi1005_flags = s.flags;
+            break;
+        }
+    }
+    *bufptr = fb.base;
+    if (entriesread) *entriesread = (DWORD)list.size();
+    if (totalentries) *totalentries = (DWORD)list.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetShareAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LPDWORD parm_err)
+{
+    if (parm_err && !tt_mem_writable(parm_err, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (parm_err) *parm_err = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (level != 2 && level != 502) return ERR_INVALID_LEVEL_;
+    size_t sz = (level == 2) ? sizeof(SHARE_INFO_2_) : sizeof(SHARE_INFO_502_);
+    if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
+
+    auto *in = (const SHARE_INFO_2_ *)buf; /* SHARE_INFO_502_ shares identical prefix with SHARE_INFO_2_ */
+    ShareRec rec;
+    if (!read_guest_wstr(in->shi2_netname, rec.netname, 256) ||
+        !read_guest_wstr(in->shi2_remark, rec.remark, 1024) ||
+        !read_guest_wstr(in->shi2_path, rec.path, 4096) ||
+        !read_guest_wstr(in->shi2_passwd, rec.passwd, 256))
+        return ERROR_NOACCESS;
+    if (rec.netname.empty()) {
+        if (parm_err) *parm_err = 1; /* SHARE_NETNAME_PARMNUM */
+        return ERROR_INVALID_PARAMETER;
+    }
+    rec.type = in->shi2_type;
+    rec.permissions = in->shi2_permissions;
+    rec.max_uses = in->shi2_max_uses ? in->shi2_max_uses : SHI_USES_UNLIMITED_;
+    rec.current_uses = 0;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    if (st.find_share_locked(rec.netname)) return NERR_DuplicateShare_;
+    st.shares.push_back(std::move(rec));
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetShareDel(LPCWSTR servername, LPCWSTR netname, DWORD reserved)
+{
+    if (reserved != 0 || !netname) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string name;
+    if (!read_guest_wstr(netname, name, 256)) return ERROR_NOACCESS;
+    if (name.empty()) return ERROR_INVALID_PARAMETER;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    for (auto it = st.shares.begin(); it != st.shares.end(); ++it) {
+        if (ieq_u16(it->netname, name)) {
+            st.shares.erase(it);
+            return NERR_Success_;
+        }
+    }
+    return NERR_NetNameNotFound_;
+}
+
+static WINAPI DWORD tt_NetShareEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1 && level != 2 && level != 501 && level != 502) return ERR_INVALID_LEVEL_;
+
+    std::vector<ShareRec> snap;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        DWORD start = resumehandle ? *resumehandle : 0;
+        if (start < st.shares.size())
+            snap.assign(st.shares.begin() + start, st.shares.end());
+    }
+    DWORD r = pack_share_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
+    if (r == NERR_Success_ && resumehandle) *resumehandle = 0;
+    return r;
+}
+
+static WINAPI DWORD tt_NetShareGetInfo(LPCWSTR servername, LPCWSTR netname, DWORD level, LPBYTE *bufptr)
+{
+    if (!netname || !bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1 && level != 2 && level != 501 && level != 502 && level != 1005)
+        return ERR_INVALID_LEVEL_;
+    std::u16string name;
+    if (!read_guest_wstr(netname, name, 256)) return ERROR_NOACCESS;
+    if (name.empty()) return NERR_NetNameNotFound_;
+
+    ShareRec found;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        ShareRec *s = st.find_share_locked(name);
+        if (!s) return NERR_NetNameNotFound_;
+        found = *s;
+    }
+    std::vector<ShareRec> one = { std::move(found) };
+    return pack_share_info(one, level, MAX_PREFERRED_LEN_, bufptr, nullptr, nullptr);
+}
+
+static WINAPI DWORD tt_NetSessionEnum(LPCWSTR servername, LPCWSTR uncClientName, LPCWSTR username,
+    DWORD level, LPBYTE *bufptr, DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries,
+    LPDWORD resumehandle)
+{
+    (void)prefmaxlen;
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string tmp;
+    if (!read_guest_wstr(uncClientName, tmp, 256) || !read_guest_wstr(username, tmp, 256))
+        return ERROR_NOACCESS;
+    if (level != 0 && level != 1 && level != 2 && level != 10 && level != 502) return ERR_INVALID_LEVEL_;
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetFileEnum(LPCWSTR servername, LPCWSTR basepath, LPCWSTR username,
+    DWORD level, LPBYTE *bufptr, DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries,
+    DWORD_PTR *resumehandle)
+{
+    (void)prefmaxlen;
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD_PTR))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string tmp;
+    if (!read_guest_wstr(basepath, tmp, 4096) || !read_guest_wstr(username, tmp, 256))
+        return ERROR_NOACCESS;
+    if (level != 2 && level != 3) return ERR_INVALID_LEVEL_;
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static DWORD pack_use_info(const std::vector<UseRec> &list, DWORD level, DWORD prefmaxlen,
+    LPBYTE *bufptr, LPDWORD entriesread, LPDWORD totalentries)
+{
+    size_t elem_sz = 0;
+    switch (level) {
+    case 0: elem_sz = sizeof(USE_INFO_0_); break;
+    case 1: elem_sz = sizeof(USE_INFO_1_); break;
+    case 2: elem_sz = sizeof(USE_INFO_2_); break;
+    default: return ERR_INVALID_LEVEL_;
+    }
+    if (list.empty()) {
+        *bufptr = nullptr;
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = 0;
+        return NERR_Success_;
+    }
+    FlatBuf fb;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(list.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &u : list) {
+        if (!u.local.empty()) fb.reserve_str(u.local);
+        fb.reserve_str(u.remote);
+        if (level >= 1 && !u.password.empty()) fb.reserve_str(u.password);
+        if (level >= 2) {
+            fb.reserve_str(u.username);
+            fb.reserve_str(u.domainname);
+        }
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = (DWORD)list.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < list.size(); i++) {
+        const auto &u = list[i];
+        BYTE *ep = arr + i * elem_sz;
+        LPWSTR wloc = u.local.empty() ? nullptr : fb.put_str(u.local);
+        LPWSTR wrem = fb.put_str(u.remote);
+        if (level == 0) {
+            auto *d = (USE_INFO_0_ *)ep;
+            d->ui0_local  = wloc;
+            d->ui0_remote = wrem;
+        } else if (level == 1) {
+            auto *d = (USE_INFO_1_ *)ep;
+            d->ui1_local    = wloc;
+            d->ui1_remote   = wrem;
+            d->ui1_password = u.password.empty() ? nullptr : fb.put_str(u.password);
+            d->ui1_status   = u.status;
+            d->ui1_asg_type = u.asg_type;
+            d->ui1_refcount = u.refcount;
+            d->ui1_usecount = u.usecount;
+        } else {
+            auto *d = (USE_INFO_2_ *)ep;
+            d->ui2_local      = wloc;
+            d->ui2_remote     = wrem;
+            d->ui2_password   = u.password.empty() ? nullptr : fb.put_str(u.password);
+            d->ui2_status     = u.status;
+            d->ui2_asg_type   = u.asg_type;
+            d->ui2_refcount   = u.refcount;
+            d->ui2_usecount   = u.usecount;
+            d->ui2_username   = fb.put_str(u.username);
+            d->ui2_domainname = fb.put_str(u.domainname);
+        }
+    }
+    *bufptr = fb.base;
+    if (entriesread) *entriesread = (DWORD)list.size();
+    if (totalentries) *totalentries = (DWORD)list.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUseAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LPDWORD parm_err)
+{
+    if (parm_err && !tt_mem_writable(parm_err, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (parm_err) *parm_err = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (level != 1 && level != 2 && level != 3) return ERR_INVALID_LEVEL_;
+    size_t sz = (level == 1) ? sizeof(USE_INFO_1_) : (level == 2 ? sizeof(USE_INFO_2_) : sizeof(USE_INFO_3_));
+    if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
+
+    auto *u1 = (const USE_INFO_1_ *)buf;
+    UseRec rec;
+    if (!read_guest_wstr(u1->ui1_local, rec.local, 64) ||
+        !read_guest_wstr(u1->ui1_remote, rec.remote, 1024) ||
+        !read_guest_wstr(u1->ui1_password, rec.password, 256))
+        return ERROR_NOACCESS;
+    if (rec.remote.empty()) {
+        if (parm_err) *parm_err = 2; /* USE_REMOTE_PARMNUM */
+        return ERROR_INVALID_PARAMETER;
+    }
+    rec.asg_type = (u1->ui1_asg_type == USE_WILDCARD_) ? USE_DISKDEV_ : u1->ui1_asg_type;
+    rec.username = local_user_u16();
+    rec.domainname = local_computer_u16();
+    if (level >= 2) {
+        auto *u2 = (const USE_INFO_2_ *)buf;
+        std::u16string un, dn;
+        if (!read_guest_wstr(u2->ui2_username, un, 256) || !read_guest_wstr(u2->ui2_domainname, dn, 256))
+            return ERROR_NOACCESS;
+        if (!un.empty()) rec.username = un;
+        if (!dn.empty()) rec.domainname = dn;
+    }
+    if (!rec.local.empty()) rec.local = upper_u16(rec.local);
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    if (!rec.local.empty()) {
+        for (const auto &ex : st.uses) {
+            if (!ex.local.empty() && ieq_u16(ex.local, rec.local))
+                return ERR_ALREADY_ASSIGNED_;
+        }
+    }
+    st.uses.push_back(std::move(rec));
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUseDel(LPCWSTR servername, LPCWSTR usename, DWORD force_cond)
+{
+    (void)force_cond;
+    if (!usename) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string name;
+    if (!read_guest_wstr(usename, name, 1024)) return ERROR_NOACCESS;
+    if (name.empty()) return ERROR_INVALID_PARAMETER;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    for (auto it = st.uses.begin(); it != st.uses.end(); ++it) {
+        if ((!it->local.empty() && ieq_u16(it->local, name)) || ieq_u16(it->remote, name)) {
+            st.uses.erase(it);
+            return NERR_Success_;
+        }
+    }
+    return NERR_UseNotFound_;
+}
+
+static WINAPI DWORD tt_NetUseEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1 && level != 2) return ERR_INVALID_LEVEL_;
+
+    std::vector<UseRec> snap;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        DWORD start = resumehandle ? *resumehandle : 0;
+        if (start < st.uses.size())
+            snap.assign(st.uses.begin() + start, st.uses.end());
+    }
+    DWORD r = pack_use_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
+    if (r == NERR_Success_ && resumehandle) *resumehandle = 0;
+    return r;
+}
+
+static WINAPI DWORD tt_NetUseGetInfo(LPCWSTR servername, LPCWSTR usename, DWORD level, LPBYTE *bufptr)
+{
+    if (!usename || !bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1 && level != 2) return ERR_INVALID_LEVEL_;
+    std::u16string name;
+    if (!read_guest_wstr(usename, name, 1024)) return ERROR_NOACCESS;
+    if (name.empty()) return NERR_UseNotFound_;
+
+    UseRec found;
+    bool ok = false;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        for (const auto &u : st.uses) {
+            if ((!u.local.empty() && ieq_u16(u.local, name)) || ieq_u16(u.remote, name)) {
+                found = u;
+                ok = true;
+                break;
+            }
+        }
+    }
+    if (!ok) return NERR_UseNotFound_;
+    std::vector<UseRec> one = { std::move(found) };
+    return pack_use_info(one, level, MAX_PREFERRED_LEN_, bufptr, nullptr, nullptr);
+}
+
+static WINAPI DWORD tt_NetStatisticsGet(LPCWSTR server, LPCWSTR service, DWORD level,
+    DWORD options, LPBYTE *bufptr)
+{
+    if (!service || !bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    if (level != 0) return ERR_INVALID_LEVEL_;
+    if (options != 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    std::u16string svc;
+    if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
+
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t up_sec = tt_boottime_100ns() / 10000000ull;
+    uint64_t boot_unix = (uint64_t)ts.tv_sec > up_sec ? (uint64_t)ts.tv_sec - up_sec : 0;
+
+    if (ieq_u16(svc, u"LanmanWorkstation") || ieq_u16(svc, u"Workstation")) {
+        auto *st = (STAT_WORKSTATION_0_ *)tt_heap_alloc(sizeof(STAT_WORKSTATION_0_), true);
+        if (!st) return ERROR_NOT_ENOUGH_MEMORY;
+        /* Windows FILETIME = 100ns intervals since 1601-01-01 */
+        st->StatisticsStartTime = (LONGLONG)((boot_unix + 11644473600ull) * 10000000ull);
+        *bufptr = (BYTE *)st;
+        return NERR_Success_;
+    }
+    if (ieq_u16(svc, u"LanmanServer") || ieq_u16(svc, u"Server")) {
+        auto *st = (STAT_SERVER_0_ *)tt_heap_alloc(sizeof(STAT_SERVER_0_), true);
+        if (!st) return ERROR_NOT_ENOUGH_MEMORY;
+        st->sts0_start = (DWORD)boot_unix;
+        *bufptr = (BYTE *)st;
+        return NERR_Success_;
+    }
+    return NERR_ServiceNotInstalled_;
+}
+
+/* ============================================================================
+ * 4. Users, Groups, LocalGroups, Modals, Password Policy, Display Info
+ * ============================================================================ */
+
+static DWORD pack_user_info(const std::vector<UserRec> &list, DWORD level, DWORD prefmaxlen,
+    LPBYTE *bufptr, LPDWORD entriesread, LPDWORD totalentries)
+{
+    size_t elem_sz = 0;
+    switch (level) {
+    case 0:  elem_sz = sizeof(USER_INFO_0_); break;
+    case 1:  elem_sz = sizeof(USER_INFO_1_); break;
+    case 2:  elem_sz = sizeof(USER_INFO_2_); break;
+    case 3:  elem_sz = sizeof(USER_INFO_3_); break;
+    case 4:  elem_sz = sizeof(USER_INFO_4_); break;
+    case 10: elem_sz = sizeof(USER_INFO_10_); break;
+    case 11: elem_sz = sizeof(USER_INFO_11_); break;
+    case 20: elem_sz = sizeof(USER_INFO_20_); break;
+    case 23: elem_sz = sizeof(USER_INFO_23_); break;
+    case 24: elem_sz = sizeof(USER_INFO_24_); break;
+    default: return ERR_INVALID_LEVEL_;
+    }
+    if (list.empty()) {
+        *bufptr = nullptr;
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = 0;
+        return NERR_Success_;
+    }
+
+    static const BYTE all_hours[21] = {
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
+    };
+    std::u16string empty;
+    std::u16string logon_srv = u"\\\\*";
+    FlatBuf fb;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(list.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &u : list) {
+        DWORD slen = tt_sec::sid_len(u.sid.b);
+        if (level != 24) fb.reserve_str(u.name);
+        if (level == 1 || level == 2 || level == 3 || level == 4) {
+            fb.reserve_str(u.home_dir);
+            fb.reserve_str(u.comment);
+            fb.reserve_str(u.script_path);
+        }
+        if (level == 2 || level == 3 || level == 4) {
+            fb.reserve_str(u.full_name);
+            fb.reserve_str(u.usr_comment);
+            fb.reserve_str(empty); /* parms */
+            fb.reserve_str(empty); /* workstations */
+            fb.reserve_blob(sizeof(all_hours));
+            fb.reserve_str(logon_srv);
+        }
+        if (level == 3 || level == 4) {
+            fb.reserve_str(empty); /* profile */
+            fb.reserve_str(empty); /* home_dir_drive */
+        }
+        if (level == 4 || level == 23 || level == 24) {
+            fb.reserve_blob(slen);
+        }
+        if (level == 10 || level == 11) {
+            fb.reserve_str(u.comment);
+            fb.reserve_str(u.usr_comment);
+            fb.reserve_str(u.full_name);
+        }
+        if (level == 11) {
+            fb.reserve_str(u.home_dir);
+            fb.reserve_str(empty);
+            fb.reserve_str(logon_srv);
+            fb.reserve_str(empty);
+            fb.reserve_blob(sizeof(all_hours));
+        }
+        if (level == 20 || level == 23) {
+            fb.reserve_str(u.full_name);
+            fb.reserve_str(u.comment);
+        }
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = (DWORD)list.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < list.size(); i++) {
+        const auto &u = list[i];
+        DWORD slen = tt_sec::sid_len(u.sid.b);
+        BYTE *ep = arr + i * elem_sz;
+        switch (level) {
+        case 0:
+            ((USER_INFO_0_ *)ep)->usri0_name = fb.put_str(u.name);
+            break;
+        case 1: {
+            auto *d = (USER_INFO_1_ *)ep;
+            d->usri1_name         = fb.put_str(u.name);
+            d->usri1_password     = nullptr;
+            d->usri1_password_age = 0;
+            d->usri1_priv         = u.priv;
+            d->usri1_home_dir     = fb.put_str(u.home_dir);
+            d->usri1_comment      = fb.put_str(u.comment);
+            d->usri1_flags        = u.flags;
+            d->usri1_script_path  = fb.put_str(u.script_path);
+            break;
+        }
+        case 2:
+        case 3:
+        case 4: {
+            auto *d = (USER_INFO_2_ *)ep;
+            d->usri2_name           = fb.put_str(u.name);
+            d->usri2_password       = nullptr;
+            d->usri2_password_age   = 0;
+            d->usri2_priv           = u.priv;
+            d->usri2_home_dir       = fb.put_str(u.home_dir);
+            d->usri2_comment        = fb.put_str(u.comment);
+            d->usri2_flags          = u.flags;
+            d->usri2_script_path    = fb.put_str(u.script_path);
+            d->usri2_auth_flags     = 0;
+            d->usri2_full_name      = fb.put_str(u.full_name);
+            d->usri2_usr_comment    = fb.put_str(u.usr_comment);
+            d->usri2_parms          = fb.put_str(empty);
+            d->usri2_workstations   = fb.put_str(empty);
+            d->usri2_last_logon     = 0;
+            d->usri2_last_logoff    = 0;
+            d->usri2_acct_expires   = 0xFFFFFFFFu;
+            d->usri2_max_storage    = 0xFFFFFFFFu;
+            d->usri2_units_per_week = 168;
+            d->usri2_logon_hours    = fb.put_blob(all_hours, sizeof(all_hours));
+            d->usri2_bad_pw_count   = 0;
+            d->usri2_num_logons     = 1;
+            d->usri2_logon_server   = fb.put_str(logon_srv);
+            d->usri2_country_code   = 0;
+            d->usri2_code_page      = 0;
+            if (level == 3) {
+                auto *d3 = (USER_INFO_3_ *)ep;
+                d3->usri3_user_id          = u.rid;
+                d3->usri3_primary_group_id = 513;
+                d3->usri3_profile          = fb.put_str(empty);
+                d3->usri3_home_dir_drive   = fb.put_str(empty);
+                d3->usri3_password_expired = 0;
+            } else if (level == 4) {
+                auto *d4 = (USER_INFO_4_ *)ep;
+                d4->usri4_user_sid         = fb.put_blob(u.sid.b, slen);
+                d4->usri4_primary_group_id = 513;
+                d4->usri4_profile          = fb.put_str(empty);
+                d4->usri4_home_dir_drive   = fb.put_str(empty);
+                d4->usri4_password_expired = 0;
+            }
+            break;
+        }
+        case 10: {
+            auto *d = (USER_INFO_10_ *)ep;
+            d->usri10_name        = fb.put_str(u.name);
+            d->usri10_comment     = fb.put_str(u.comment);
+            d->usri10_usr_comment = fb.put_str(u.usr_comment);
+            d->usri10_full_name   = fb.put_str(u.full_name);
+            break;
+        }
+        case 11: {
+            auto *d = (USER_INFO_11_ *)ep;
+            d->usri11_name           = fb.put_str(u.name);
+            d->usri11_comment        = fb.put_str(u.comment);
+            d->usri11_usr_comment    = fb.put_str(u.usr_comment);
+            d->usri11_full_name      = fb.put_str(u.full_name);
+            d->usri11_priv           = u.priv;
+            d->usri11_auth_flags     = 0;
+            d->usri11_password_age   = 0;
+            d->usri11_home_dir       = fb.put_str(u.home_dir);
+            d->usri11_parms          = fb.put_str(empty);
+            d->usri11_last_logon     = 0;
+            d->usri11_last_logoff    = 0;
+            d->usri11_bad_pw_count   = 0;
+            d->usri11_num_logons     = 1;
+            d->usri11_logon_server   = fb.put_str(logon_srv);
+            d->usri11_country_code   = 0;
+            d->usri11_workstations   = fb.put_str(empty);
+            d->usri11_max_storage    = 0xFFFFFFFFu;
+            d->usri11_units_per_week = 168;
+            d->usri11_logon_hours    = fb.put_blob(all_hours, sizeof(all_hours));
+            d->usri11_code_page      = 0;
+            break;
+        }
+        case 20: {
+            auto *d = (USER_INFO_20_ *)ep;
+            d->usri20_name      = fb.put_str(u.name);
+            d->usri20_full_name = fb.put_str(u.full_name);
+            d->usri20_comment   = fb.put_str(u.comment);
+            d->usri20_flags     = u.flags;
+            d->usri20_user_id   = u.rid;
+            break;
+        }
+        case 23: {
+            auto *d = (USER_INFO_23_ *)ep;
+            d->usri23_name      = fb.put_str(u.name);
+            d->usri23_full_name = fb.put_str(u.full_name);
+            d->usri23_comment   = fb.put_str(u.comment);
+            d->usri23_flags     = u.flags;
+            d->usri23_user_sid  = fb.put_blob(u.sid.b, slen);
+            break;
+        }
+        case 24: {
+            auto *d = (USER_INFO_24_ *)ep;
+            d->usri24_internet_identity       = FALSE;
+            d->usri24_flags                   = 0;
+            d->usri24_internet_provider_name  = nullptr;
+            d->usri24_internet_principal_name = nullptr;
+            d->usri24_user_sid                = fb.put_blob(u.sid.b, slen);
+            break;
+        }
+        }
+    }
+    *bufptr = fb.base;
+    if (entriesread) *entriesread = (DWORD)list.size();
+    if (totalentries) *totalentries = (DWORD)list.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUserGetInfo(LPCWSTR server, LPCWSTR user, DWORD level, LPBYTE *buf)
+{
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(buf, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *buf = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    std::u16string uname;
+    if (user) {
+        if (!read_guest_wstr(user, uname, 256)) return ERROR_NOACCESS;
+    } else {
+        uname = local_user_u16();
+    }
+    UserRec found;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        UserRec *u = st.find_user_locked(uname);
+        if (!u) return NERR_UserNotFound_;
+        found = *u;
+    }
+    std::vector<UserRec> one = { std::move(found) };
+    return pack_user_info(one, level, MAX_PREFERRED_LEN_, buf, nullptr, nullptr);
+}
+
+static WINAPI DWORD tt_NetUserEnum(LPCWSTR servername, DWORD level, DWORD filter, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1 && level != 2 && level != 3 && level != 10 && level != 11 && level != 20)
+        return ERR_INVALID_LEVEL_;
+
+    std::vector<UserRec> filtered;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        for (const auto &u : st.users) {
+            if (filter != 0) {
+                bool ok = false;
+                if ((filter & FILTER_NORMAL_) && (u.flags & UF_NORMAL_ACCOUNT_)) ok = true;
+                if ((filter & FILTER_TEMP_DUP_) && (u.flags & 0x0100u)) ok = true;
+                if ((filter & FILTER_INTERDOMAIN_) && (u.flags & 0x0800u)) ok = true;
+                if ((filter & FILTER_WORKSTATION_) && (u.flags & 0x1000u)) ok = true;
+                if ((filter & FILTER_SERVER_) && (u.flags & 0x2000u)) ok = true;
+                if (!ok) continue;
+            }
+            filtered.push_back(u);
+        }
+    }
+    DWORD start = resumehandle ? *resumehandle : 0;
+    if (start >= filtered.size()) {
+        if (resumehandle) *resumehandle = 0;
+        return NERR_Success_;
+    }
+    std::vector<UserRec> slice(filtered.begin() + start, filtered.end());
+    DWORD r = pack_user_info(slice, level, prefmaxlen, bufptr, entriesread, totalentries);
+    if (r == NERR_Success_ && resumehandle) *resumehandle = 0;
+    return r;
+}
+
+static bool valid_account_name(const std::u16string &name, size_t max_len)
+{
+    if (name.empty() || name.size() > max_len) return false;
+    static const char bad[] = "\"/\\[]:|<>+=;,?*";
+    for (char16_t c : name) {
+        if (c < 0x20) return false;
+        if (c < 0x80 && strchr(bad, (char)c)) return false;
+    }
+    return true;
+}
+
+static WINAPI DWORD tt_NetUserAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LPDWORD parm_err)
+{
+    if (parm_err && !tt_mem_writable(parm_err, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (parm_err) *parm_err = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (level != 1 && level != 2 && level != 3) return ERR_INVALID_LEVEL_;
+    size_t sz = (level == 1) ? sizeof(USER_INFO_1_) : (level == 2 ? sizeof(USER_INFO_2_) : sizeof(USER_INFO_3_));
+    if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
+
+    auto *u1 = (const USER_INFO_1_ *)buf;
+    UserRec rec;
+    if (!read_guest_wstr(u1->usri1_name, rec.name, 256) ||
+        !read_guest_wstr(u1->usri1_password, rec.password, 256) ||
+        !read_guest_wstr(u1->usri1_home_dir, rec.home_dir, 1024) ||
+        !read_guest_wstr(u1->usri1_comment, rec.comment, 1024) ||
+        !read_guest_wstr(u1->usri1_script_path, rec.script_path, 1024))
+        return ERROR_NOACCESS;
+    if (!valid_account_name(rec.name, 20)) {
+        if (parm_err) *parm_err = 1;
+        return NERR_BadUsername_;
+    }
+    rec.priv = u1->usri1_priv <= USER_PRIV_ADMIN_ ? u1->usri1_priv : USER_PRIV_USER_;
+    rec.flags = u1->usri1_flags ? (u1->usri1_flags | UF_SCRIPT_) : (UF_SCRIPT_ | UF_NORMAL_ACCOUNT_);
+    rec.full_name = rec.name;
+    if (level >= 2) {
+        auto *u2 = (const USER_INFO_2_ *)buf;
+        std::u16string fn, uc;
+        if (!read_guest_wstr(u2->usri2_full_name, fn, 256) || !read_guest_wstr(u2->usri2_usr_comment, uc, 1024))
+            return ERROR_NOACCESS;
+        if (!fn.empty()) rec.full_name = fn;
+        rec.usr_comment = uc;
+    }
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    if (st.find_user_locked(rec.name)) return NERR_UserExists_;
+    rec.rid = st.next_rid++;
+    rec.sid = NetState::domain_rid_sid(rec.rid);
+    tt_sec::sid_buf new_sid = rec.sid;
+    std::u16string new_name = rec.name;
+    st.users.push_back(std::move(rec));
+    if (auto *none_g = st.find_group_locked(u"None")) none_g->members.push_back(new_name);
+    if (auto *usrs = st.find_local_group_locked(u"Users")) usrs->members.push_back(new_sid);
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUserDel(LPCWSTR servername, LPCWSTR username)
+{
+    if (!username) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string name;
+    if (!read_guest_wstr(username, name, 256)) return ERROR_NOACCESS;
+    if (name.empty()) return NERR_UserNotFound_;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    for (auto it = st.users.begin(); it != st.users.end(); ++it) {
+        if (ieq_u16(it->name, name)) {
+            if (it->builtin) return ERROR_ACCESS_DENIED;
+            tt_sec::sid_buf sid = it->sid;
+            st.users.erase(it);
+            for (auto &g : st.groups) {
+                g.members.erase(std::remove_if(g.members.begin(), g.members.end(),
+                    [&](const std::u16string &m) { return ieq_u16(m, name); }), g.members.end());
+            }
+            for (auto &lg : st.local_groups) {
+                lg.members.erase(std::remove_if(lg.members.begin(), lg.members.end(),
+                    [&](const tt_sec::sid_buf &m) { return tt_sec::sid_eq(m.b, sid.b); }), lg.members.end());
+            }
+            return NERR_Success_;
+        }
+    }
+    return NERR_UserNotFound_;
+}
+
+static WINAPI DWORD tt_NetUserChangePassword(LPCWSTR domainname, LPCWSTR username,
+    LPCWSTR oldpassword, LPCWSTR newpassword)
+{
+    if (!oldpassword || !newpassword) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (domainname) {
+        std::u16string dom;
+        if (!read_guest_wstr(domainname, dom, 256)) return ERROR_NOACCESS;
+        if (!dom.empty() && !ieq_u16(dom, u"WORKGROUP") && !is_local_server(domainname, &err))
+            return NERR_DCNotFound_;
+    }
+    std::u16string uname, oldp, newp;
+    if (username) {
+        if (!read_guest_wstr(username, uname, 256)) return ERROR_NOACCESS;
+    } else {
+        uname = local_user_u16();
+    }
+    if (!read_guest_wstr(oldpassword, oldp, 256) || !read_guest_wstr(newpassword, newp, 256))
+        return ERROR_NOACCESS;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    UserRec *u = st.find_user_locked(uname);
+    if (!u) return NERR_UserNotFound_;
+    if (u->password != oldp) return ERR_INVALID_PASSWORD_;
+    u->password = newp;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUserGetGroups(LPCWSTR servername, LPCWSTR username, DWORD level,
+    LPBYTE *bufptr, DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries)
+{
+    if (!username || !bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
+    std::u16string uname;
+    if (!read_guest_wstr(username, uname, 256)) return ERROR_NOACCESS;
+
+    std::vector<std::pair<std::u16string, DWORD>> matched;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        if (!st.find_user_locked(uname)) return NERR_UserNotFound_;
+        for (const auto &g : st.groups) {
+            for (const auto &m : g.members) {
+                if (ieq_u16(m, uname)) { matched.push_back({ g.name, g.attributes }); break; }
+            }
+        }
+    }
+    if (matched.empty()) return NERR_Success_;
+    size_t elem_sz = (level == 0) ? sizeof(GROUP_USERS_INFO_0_) : sizeof(GROUP_USERS_INFO_1_);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(matched.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &m : matched) fb.reserve_str(m.first);
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = (DWORD)matched.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < matched.size(); i++) {
+        if (level == 0) {
+            ((GROUP_USERS_INFO_0_ *)arr)[i].grui0_name = fb.put_str(matched[i].first);
+        } else {
+            ((GROUP_USERS_INFO_1_ *)arr)[i].grui1_name = fb.put_str(matched[i].first);
+            ((GROUP_USERS_INFO_1_ *)arr)[i].grui1_attributes = matched[i].second;
+        }
+    }
+    *bufptr = fb.base;
+    *entriesread = (DWORD)matched.size();
+    *totalentries = (DWORD)matched.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUserGetLocalGroups(LPCWSTR servername, LPCWSTR username, DWORD level,
+    DWORD flags, LPBYTE *bufptr, DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries)
+{
+    (void)flags;
+    if (!username || !bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0) return ERR_INVALID_LEVEL_;
+    std::u16string uname;
+    if (!read_guest_wstr(username, uname, 256)) return ERROR_NOACCESS;
+    size_t slash = uname.find(u'\\');
+    if (slash != std::u16string::npos) uname = uname.substr(slash + 1);
+
+    std::vector<std::u16string> matched;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        UserRec *u = st.find_user_locked(uname);
+        if (!u) return NERR_UserNotFound_;
+        for (const auto &lg : st.local_groups) {
+            for (const auto &msid : lg.members) {
+                if (tt_sec::sid_eq(msid.b, u->sid.b)) { matched.push_back(lg.name); break; }
+            }
+        }
+    }
+    if (matched.empty()) return NERR_Success_;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(matched.size(), sizeof(LOCALGROUP_USERS_INFO_0_), &arr_bytes))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &n : matched) fb.reserve_str(n);
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = (DWORD)matched.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *arr = (LOCALGROUP_USERS_INFO_0_ *)fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < matched.size(); i++) arr[i].lgrui0_name = fb.put_str(matched[i]);
+    *bufptr = fb.base;
+    *entriesread = (DWORD)matched.size();
+    *totalentries = (DWORD)matched.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE *bufptr)
+{
+    if (!bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+
+    if (level == 0) {
+        auto *m = (USER_MODALS_INFO_0_ *)tt_heap_alloc(sizeof(USER_MODALS_INFO_0_), true);
+        if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+        m->usrmod0_min_passwd_len    = 0;
+        m->usrmod0_max_passwd_age    = 42 * 86400;
+        m->usrmod0_min_passwd_age    = 0;
+        m->usrmod0_force_logoff      = 0xFFFFFFFFu;
+        m->usrmod0_password_hist_len = 0;
+        *bufptr = (BYTE *)m;
+        return NERR_Success_;
+    }
+    if (level == 1) {
+        std::u16string empty;
+        FlatBuf fb;
+        fb.reserve_bytes(sizeof(USER_MODALS_INFO_1_), 8);
+        fb.reserve_str(empty);
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        auto *m = (USER_MODALS_INFO_1_ *)fb.take_bytes(sizeof(USER_MODALS_INFO_1_), 8);
+        m->usrmod1_role    = 3; /* UAS_ROLE_PRIMARY */
+        m->usrmod1_primary = fb.put_str(empty);
+        *bufptr = fb.base;
+        return NERR_Success_;
+    }
+    if (level == 2) {
+        std::u16string comp = local_computer_u16();
+        tt_sec::sid_buf dsid = tt_sec::account_domain_sid();
+        DWORD slen = tt_sec::sid_len(dsid.b);
+        FlatBuf fb;
+        fb.reserve_bytes(sizeof(USER_MODALS_INFO_2_), 8);
+        fb.reserve_str(comp);
+        fb.reserve_blob(slen);
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        auto *m = (USER_MODALS_INFO_2_ *)fb.take_bytes(sizeof(USER_MODALS_INFO_2_), 8);
+        m->usrmod2_domain_name = fb.put_str(comp);
+        m->usrmod2_domain_id   = fb.put_blob(dsid.b, slen);
+        *bufptr = fb.base;
+        return NERR_Success_;
+    }
+    if (level == 3) {
+        auto *m = (USER_MODALS_INFO_3_ *)tt_heap_alloc(sizeof(USER_MODALS_INFO_3_), true);
+        if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+        m->usrmod3_lockout_duration           = 1800;
+        m->usrmod3_lockout_observation_window = 1800;
+        m->usrmod3_lockout_threshold          = 0;
+        *bufptr = (BYTE *)m;
+        return NERR_Success_;
+    }
+    return ERR_INVALID_LEVEL_;
+}
+
+static WINAPI DWORD tt_NetValidatePasswordPolicy(LPCWSTR servername, LPVOID qualifier,
+    DWORD validation_type, LPVOID input_arg, LPVOID *output_arg)
+{
+    (void)qualifier;
+    if (!output_arg || !input_arg) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(output_arg, sizeof(LPVOID))) return ERROR_NOACCESS;
+    *output_arg = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (validation_type < 1 || validation_type > 3) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(input_arg, sizeof(NET_VALIDATE_PERSISTED_FIELDS_))) return ERROR_NOACCESS;
+
+    auto *out = (NET_VALIDATE_OUTPUT_ARG_ *)tt_heap_alloc(sizeof(NET_VALIDATE_OUTPUT_ARG_), true);
+    if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    out->ValidationStatus = NERR_Success_;
+    *output_arg = out;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetValidatePasswordPolicyFree(LPVOID *output_arg)
+{
+    if (!output_arg) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(output_arg, sizeof(LPVOID))) return ERROR_NOACCESS;
+    if (*output_arg) {
+        tt_heap_free(*output_arg);
+        *output_arg = nullptr;
+    }
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetQueryDisplayInformation(LPCWSTR servername, DWORD level, DWORD index,
+    DWORD entries_requested, DWORD prefmaxlen, LPDWORD returned_count, PVOID *sorted_buffer)
+{
+    if (!returned_count || !sorted_buffer) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(returned_count, sizeof(DWORD)) ||
+        !tt_mem_writable(sorted_buffer, sizeof(PVOID))) return ERROR_NOACCESS;
+    *returned_count = 0;
+    *sorted_buffer = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 1 && level != 2 && level != 3) return ERR_INVALID_LEVEL_;
+    if (entries_requested == 0 || level == 2) return NERR_Success_;
+
+    if (level == 1) {
+        std::vector<UserRec> sorted;
+        {
+            auto &st = net_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.ensure_init_locked();
+            sorted = st.users;
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const UserRec &a, const UserRec &b) {
+            return iless_u16(a.name, b.name);
+        });
+        if (index >= sorted.size()) return NERR_Success_;
+        size_t take = std::min((size_t)entries_requested, sorted.size() - index);
+        size_t arr_bytes = 0;
+        if (!tt::checked_mul(take, sizeof(NET_DISPLAY_USER_), &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+        FlatBuf fb;
+        fb.reserve_bytes(arr_bytes, 8);
+        for (size_t i = 0; i < take; i++) {
+            const auto &u = sorted[index + i];
+            fb.reserve_str(u.name);
+            fb.reserve_str(u.comment);
+            fb.reserve_str(u.full_name);
+        }
+        if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) return ERROR_MORE_DATA;
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        auto *arr = (NET_DISPLAY_USER_ *)fb.take_bytes(arr_bytes, 8);
+        for (size_t i = 0; i < take; i++) {
+            const auto &u = sorted[index + i];
+            arr[i].usri1_name       = fb.put_str(u.name);
+            arr[i].usri1_comment    = fb.put_str(u.comment);
+            arr[i].usri1_flags      = u.flags;
+            arr[i].usri1_full_name  = fb.put_str(u.full_name);
+            arr[i].usri1_user_id    = u.rid;
+            arr[i].usri1_next_index = (DWORD)(index + i + 1);
+        }
+        *sorted_buffer = fb.base;
+        *returned_count = (DWORD)take;
+        return (index + take < sorted.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    }
+
+    /* level == 3: NET_DISPLAY_GROUP */
+    std::vector<GlobalGroupRec> sorted;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        sorted = st.groups;
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const GlobalGroupRec &a, const GlobalGroupRec &b) {
+        return iless_u16(a.name, b.name);
+    });
+    if (index >= sorted.size()) return NERR_Success_;
+    size_t take = std::min((size_t)entries_requested, sorted.size() - index);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(take, sizeof(NET_DISPLAY_GROUP_), &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < take; i++) {
+        fb.reserve_str(sorted[index + i].name);
+        fb.reserve_str(sorted[index + i].comment);
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) return ERROR_MORE_DATA;
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *arr = (NET_DISPLAY_GROUP_ *)fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < take; i++) {
+        const auto &g = sorted[index + i];
+        arr[i].grpi3_name       = fb.put_str(g.name);
+        arr[i].grpi3_comment    = fb.put_str(g.comment);
+        arr[i].grpi3_group_id   = g.rid;
+        arr[i].grpi3_attributes = g.attributes;
+        arr[i].grpi3_next_index = (DWORD)(index + i + 1);
+    }
+    *sorted_buffer = fb.base;
+    *returned_count = (DWORD)take;
+    return (index + take < sorted.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+}
+
+static DWORD pack_group_info(const std::vector<GlobalGroupRec> &list, DWORD level, DWORD prefmaxlen,
+    LPBYTE *bufptr, LPDWORD entriesread, LPDWORD totalentries)
+{
+    size_t elem_sz = 0;
+    switch (level) {
+    case 0: elem_sz = sizeof(GROUP_INFO_0_); break;
+    case 1: elem_sz = sizeof(GROUP_INFO_1_); break;
+    case 2: elem_sz = sizeof(GROUP_INFO_2_); break;
+    case 3: elem_sz = sizeof(GROUP_INFO_3_); break;
+    default: return ERR_INVALID_LEVEL_;
+    }
+    if (list.empty()) {
+        *bufptr = nullptr;
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = 0;
+        return NERR_Success_;
+    }
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(list.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &g : list) {
+        fb.reserve_str(g.name);
+        if (level >= 1) fb.reserve_str(g.comment);
+        if (level == 3) fb.reserve_blob(tt_sec::sid_len(g.sid.b));
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = (DWORD)list.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < list.size(); i++) {
+        const auto &g = list[i];
+        BYTE *ep = arr + i * elem_sz;
+        if (level == 0) {
+            ((GROUP_INFO_0_ *)ep)->grpi0_name = fb.put_str(g.name);
+        } else if (level == 1) {
+            auto *d = (GROUP_INFO_1_ *)ep;
+            d->grpi1_name    = fb.put_str(g.name);
+            d->grpi1_comment = fb.put_str(g.comment);
+        } else if (level == 2) {
+            auto *d = (GROUP_INFO_2_ *)ep;
+            d->grpi2_name       = fb.put_str(g.name);
+            d->grpi2_comment    = fb.put_str(g.comment);
+            d->grpi2_group_id   = g.rid;
+            d->grpi2_attributes = g.attributes;
+        } else {
+            auto *d = (GROUP_INFO_3_ *)ep;
+            d->grpi3_name       = fb.put_str(g.name);
+            d->grpi3_comment    = fb.put_str(g.comment);
+            d->grpi3_group_sid  = fb.put_blob(g.sid.b, tt_sec::sid_len(g.sid.b));
+            d->grpi3_attributes = g.attributes;
+        }
+    }
+    *bufptr = fb.base;
+    if (entriesread) *entriesread = (DWORD)list.size();
+    if (totalentries) *totalentries = (DWORD)list.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetGroupEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, DWORD_PTR *resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD_PTR))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level > 3) return ERR_INVALID_LEVEL_;
+
+    std::vector<GlobalGroupRec> snap;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        DWORD_PTR start = resumehandle ? *resumehandle : 0;
+        if (start < st.groups.size())
+            snap.assign(st.groups.begin() + start, st.groups.end());
+    }
+    DWORD r = pack_group_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
+    if (r == NERR_Success_ && resumehandle) *resumehandle = 0;
+    return r;
+}
+
+static WINAPI DWORD tt_NetGroupGetInfo(LPCWSTR servername, LPCWSTR groupname, DWORD level, LPBYTE *bufptr)
+{
+    if (!groupname || !bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level > 3) return ERR_INVALID_LEVEL_;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    GlobalGroupRec found;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        GlobalGroupRec *g = st.find_group_locked(gname);
+        if (!g) return NERR_GroupNotFound_;
+        found = *g;
+    }
+    std::vector<GlobalGroupRec> one = { std::move(found) };
+    return pack_group_info(one, level, MAX_PREFERRED_LEN_, bufptr, nullptr, nullptr);
+}
+
+static WINAPI DWORD tt_NetGroupAddUser(LPCWSTR servername, LPCWSTR groupname, LPCWSTR username)
+{
+    if (!groupname || !username) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname, uname;
+    if (!read_guest_wstr(groupname, gname, 256) || !read_guest_wstr(username, uname, 256))
+        return ERROR_NOACCESS;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    GlobalGroupRec *g = st.find_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    UserRec *u = st.find_user_locked(uname);
+    if (!u) return NERR_UserNotFound_;
+    for (const auto &m : g->members) if (ieq_u16(m, u->name)) return NERR_UserInGroup_;
+    g->members.push_back(u->name);
+    return NERR_Success_;
+}
+
+static DWORD pack_local_group_info(const std::vector<LocalGroupRec> &list, DWORD level, DWORD prefmaxlen,
+    LPBYTE *bufptr, LPDWORD entriesread, LPDWORD totalentries)
+{
+    if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
+    if (list.empty()) {
+        *bufptr = nullptr;
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = 0;
+        return NERR_Success_;
+    }
+    size_t elem_sz = (level == 0) ? sizeof(LOCALGROUP_INFO_0_) : sizeof(LOCALGROUP_INFO_1_);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(list.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &g : list) {
+        fb.reserve_str(g.name);
+        if (level == 1) fb.reserve_str(g.comment);
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        if (entriesread) *entriesread = 0;
+        if (totalentries) *totalentries = (DWORD)list.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < list.size(); i++) {
+        if (level == 0) {
+            ((LOCALGROUP_INFO_0_ *)arr)[i].lgrpi0_name = fb.put_str(list[i].name);
+        } else {
+            ((LOCALGROUP_INFO_1_ *)arr)[i].lgrpi1_name    = fb.put_str(list[i].name);
+            ((LOCALGROUP_INFO_1_ *)arr)[i].lgrpi1_comment = fb.put_str(list[i].comment);
+        }
+    }
+    *bufptr = fb.base;
+    if (entriesread) *entriesread = (DWORD)list.size();
+    if (totalentries) *totalentries = (DWORD)list.size();
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, DWORD_PTR *resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD_PTR))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
+
+    std::vector<LocalGroupRec> snap;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        DWORD_PTR start = resumehandle ? *resumehandle : 0;
+        if (start < st.local_groups.size())
+            snap.assign(st.local_groups.begin() + start, st.local_groups.end());
+    }
+    DWORD r = pack_local_group_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
+    if (r == NERR_Success_ && resumehandle) *resumehandle = 0;
+    return r;
+}
+
+static WINAPI DWORD tt_NetLocalGroupGetInfo(LPCWSTR servername, LPCWSTR groupname, DWORD level, LPBYTE *bufptr)
+{
+    if (!groupname || !bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    LocalGroupRec found;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        LocalGroupRec *g = st.find_local_group_locked(gname);
+        if (!g) return NERR_GroupNotFound_;
+        found = *g;
+    }
+    std::vector<LocalGroupRec> one = { std::move(found) };
+    return pack_local_group_info(one, level, MAX_PREFERRED_LEN_, bufptr, nullptr, nullptr);
+}
+
+static WINAPI DWORD tt_NetLocalGroupSetInfo(LPCWSTR servername, LPCWSTR groupname, DWORD level,
+    LPBYTE buf, LPDWORD parm_err)
+{
+    if (parm_err && !tt_mem_writable(parm_err, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (parm_err) *parm_err = 0;
+    if (!groupname || !buf) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    std::u16string new_name, new_comment;
+    bool set_name = false, set_comment = false;
+    if (level == 0) {
+        if (!tt_mem_readable(buf, sizeof(LOCALGROUP_INFO_0_))) return ERROR_NOACCESS;
+        if (!read_guest_wstr(((const LOCALGROUP_INFO_0_ *)buf)->lgrpi0_name, new_name, 256)) return ERROR_NOACCESS;
+        set_name = true;
+    } else if (level == 1) {
+        if (!tt_mem_readable(buf, sizeof(LOCALGROUP_INFO_1_))) return ERROR_NOACCESS;
+        auto *in = (const LOCALGROUP_INFO_1_ *)buf;
+        if (!read_guest_wstr(in->lgrpi1_name, new_name, 256) ||
+            !read_guest_wstr(in->lgrpi1_comment, new_comment, 1024)) return ERROR_NOACCESS;
+        set_name = !new_name.empty();
+        set_comment = true;
+    } else if (level == 1002) {
+        if (!tt_mem_readable(buf, sizeof(LOCALGROUP_INFO_1002_))) return ERROR_NOACCESS;
+        if (!read_guest_wstr(((const LOCALGROUP_INFO_1002_ *)buf)->lgrpi1002_comment, new_comment, 1024))
+            return ERROR_NOACCESS;
+        set_comment = true;
+    } else {
+        return ERR_INVALID_LEVEL_;
+    }
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    LocalGroupRec *g = st.find_local_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    if (set_name) {
+        if (!valid_account_name(new_name, 256)) { if (parm_err) *parm_err = 1; return ERROR_INVALID_NAME; }
+        if (!ieq_u16(new_name, g->name) && st.find_local_group_locked(new_name)) return ERR_ALIAS_EXISTS_;
+        g->name = new_name;
+    }
+    if (set_comment) g->comment = new_comment;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LPDWORD parm_err)
+{
+    if (parm_err && !tt_mem_writable(parm_err, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (parm_err) *parm_err = 0;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
+    size_t sz = (level == 0) ? sizeof(LOCALGROUP_INFO_0_) : sizeof(LOCALGROUP_INFO_1_);
+    if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
+
+    LocalGroupRec rec;
+    if (!read_guest_wstr(((const LOCALGROUP_INFO_0_ *)buf)->lgrpi0_name, rec.name, 256)) return ERROR_NOACCESS;
+    if (level == 1 && !read_guest_wstr(((const LOCALGROUP_INFO_1_ *)buf)->lgrpi1_comment, rec.comment, 1024))
+        return ERROR_NOACCESS;
+    if (!valid_account_name(rec.name, 256)) {
+        if (parm_err) *parm_err = 1;
+        return ERROR_INVALID_NAME;
+    }
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    if (st.find_local_group_locked(rec.name)) return ERR_ALIAS_EXISTS_;
+    rec.rid = st.next_rid++;
+    rec.sid = NetState::domain_rid_sid(rec.rid);
+    st.local_groups.push_back(std::move(rec));
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupDel(LPCWSTR servername, LPCWSTR groupname)
+{
+    if (!groupname) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    for (auto it = st.local_groups.begin(); it != st.local_groups.end(); ++it) {
+        if (ieq_u16(it->name, gname)) {
+            st.local_groups.erase(it);
+            return NERR_Success_;
+        }
+    }
+    return NERR_GroupNotFound_;
+}
+
+static bool copy_guest_sid(const void *src, tt_sec::sid_buf &out)
+{
+    if (!src || !tt_mem_readable(src, 8)) return false;
+    BYTE rev = ((const BYTE *)src)[0];
+    BYTE sub = ((const BYTE *)src)[1];
+    if (rev != 1 || sub > 15) return false;
+    size_t len = 8u + 4u * sub;
+    if (!tt_mem_readable(src, len)) return false;
+    memset(out.b, 0, sizeof(out.b));
+    memcpy(out.b, src, len);
+    return tt_sec::sid_valid(out.b);
+}
+
+static WINAPI DWORD tt_NetLocalGroupGetMembers(LPCWSTR servername, LPCWSTR localgroupname,
+    DWORD level, LPBYTE *bufptr, DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries,
+    DWORD_PTR *resumehandle)
+{
+    if (!localgroupname || !bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD_PTR))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    if (level > 3) return ERR_INVALID_LEVEL_;
+    std::u16string gname;
+    if (!read_guest_wstr(localgroupname, gname, 256)) return ERROR_NOACCESS;
+
+    struct MemberItem {
+        tt_sec::sid_buf sid;
+        DWORD usage;
+        std::u16string name;
+        std::u16string dom_name;
+    };
+    std::vector<MemberItem> items;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        LocalGroupRec *g = st.find_local_group_locked(gname);
+        if (!g) return NERR_GroupNotFound_;
+        DWORD_PTR start = resumehandle ? *resumehandle : 0;
+        for (size_t i = (size_t)start; i < g->members.size(); i++) {
+            MemberItem mi{};
+            mi.sid = g->members[i];
+            st.describe_sid_locked(mi.sid, mi.name, mi.dom_name, mi.usage);
+            items.push_back(std::move(mi));
+        }
+    }
+    if (items.empty()) {
+        if (resumehandle) *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    size_t elem_sz = (level == 0) ? sizeof(LOCALGROUP_MEMBERS_INFO_0_)
+                   : (level == 1) ? sizeof(LOCALGROUP_MEMBERS_INFO_1_)
+                   : (level == 2) ? sizeof(LOCALGROUP_MEMBERS_INFO_2_)
+                                  : sizeof(LOCALGROUP_MEMBERS_INFO_3_);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(items.size(), elem_sz, &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &mi : items) {
+        if (level <= 2) fb.reserve_blob(tt_sec::sid_len(mi.sid.b));
+        if (level == 1) fb.reserve_str(mi.name);
+        if (level == 2 || level == 3) fb.reserve_str(mi.dom_name);
+    }
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = (DWORD)items.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *arr = fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < items.size(); i++) {
+        const auto &mi = items[i];
+        BYTE *ep = arr + i * elem_sz;
+        DWORD slen = tt_sec::sid_len(mi.sid.b);
+        if (level == 0) {
+            ((LOCALGROUP_MEMBERS_INFO_0_ *)ep)->lgrmi0_sid = fb.put_blob(mi.sid.b, slen);
+        } else if (level == 1) {
+            auto *d = (LOCALGROUP_MEMBERS_INFO_1_ *)ep;
+            d->lgrmi1_sid      = fb.put_blob(mi.sid.b, slen);
+            d->lgrmi1_sidusage = mi.usage;
+            d->lgrmi1_name     = fb.put_str(mi.name);
+        } else if (level == 2) {
+            auto *d = (LOCALGROUP_MEMBERS_INFO_2_ *)ep;
+            d->lgrmi2_sid           = fb.put_blob(mi.sid.b, slen);
+            d->lgrmi2_sidusage      = mi.usage;
+            d->lgrmi2_domainandname = fb.put_str(mi.dom_name);
+        } else {
+            ((LOCALGROUP_MEMBERS_INFO_3_ *)ep)->lgrmi3_domainandname = fb.put_str(mi.dom_name);
+        }
+    }
+    *bufptr = fb.base;
+    *entriesread = (DWORD)items.size();
+    *totalentries = (DWORD)items.size();
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupAddMember(LPCWSTR servername, LPCWSTR groupname, void *membersid)
+{
+    if (!groupname || !membersid) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+    tt_sec::sid_buf sid{};
+    if (!copy_guest_sid(membersid, sid)) return ERROR_INVALID_SID;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    LocalGroupRec *g = st.find_local_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    for (const auto &m : g->members) if (tt_sec::sid_eq(m.b, sid.b)) return ERR_MEMBER_IN_ALIAS_;
+    g->members.push_back(sid);
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupDelMember(LPCWSTR servername, LPCWSTR groupname, void *membersid)
+{
+    if (!groupname || !membersid) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+    tt_sec::sid_buf sid{};
+    if (!copy_guest_sid(membersid, sid)) return ERROR_INVALID_SID;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    LocalGroupRec *g = st.find_local_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    for (auto it = g->members.begin(); it != g->members.end(); ++it) {
+        if (tt_sec::sid_eq(it->b, sid.b)) {
+            g->members.erase(it);
+            return NERR_Success_;
+        }
+    }
+    return ERR_MEMBER_NOT_IN_ALIAS_;
+}
+
+static DWORD parse_member_sids_locked(NetState &st, DWORD level, LPBYTE buf, DWORD totalentries,
+    std::vector<tt_sec::sid_buf> &out)
+{
+    out.clear();
+    if (totalentries == 0) return NERR_Success_;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (level != 0 && level != 3) return ERR_INVALID_LEVEL_;
+    size_t elem_sz = (level == 0) ? sizeof(LOCALGROUP_MEMBERS_INFO_0_) : sizeof(LOCALGROUP_MEMBERS_INFO_3_);
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)totalentries, elem_sz, &bytes)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(buf, bytes)) return ERROR_NOACCESS;
+
+    out.reserve(totalentries);
+    for (DWORD i = 0; i < totalentries; i++) {
+        tt_sec::sid_buf sid{};
+        if (level == 0) {
+            void *psid = ((const LOCALGROUP_MEMBERS_INFO_0_ *)buf)[i].lgrmi0_sid;
+            if (!copy_guest_sid(psid, sid)) return ERR_NO_SUCH_MEMBER_;
+        } else {
+            LPCWSTR nm = ((const LOCALGROUP_MEMBERS_INFO_3_ *)buf)[i].lgrmi3_domainandname;
+            std::u16string s;
+            if (!nm || !read_guest_wstr(nm, s, 512) || s.empty()) return ERR_NO_SUCH_MEMBER_;
+            if (!st.resolve_name_to_sid_locked(s, sid)) return ERR_NO_SUCH_MEMBER_;
+        }
+        out.push_back(sid);
+    }
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupAddMembers(LPCWSTR servername, LPCWSTR groupname, DWORD level,
+    LPBYTE buf, DWORD totalentries)
+{
+    if (!groupname) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    LocalGroupRec *g = st.find_local_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    std::vector<tt_sec::sid_buf> to_add;
+    DWORD pr = parse_member_sids_locked(st, level, buf, totalentries, to_add);
+    if (pr != NERR_Success_) return pr;
+    for (size_t i = 0; i < to_add.size(); i++) {
+        for (size_t j = 0; j < i; j++)
+            if (tt_sec::sid_eq(to_add[i].b, to_add[j].b)) return ERR_MEMBER_IN_ALIAS_;
+        for (const auto &m : g->members)
+            if (tt_sec::sid_eq(m.b, to_add[i].b)) return ERR_MEMBER_IN_ALIAS_;
+    }
+    for (const auto &s : to_add) g->members.push_back(s);
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupDelMembers(LPCWSTR servername, LPCWSTR groupname, DWORD level,
+    LPBYTE buf, DWORD totalentries)
+{
+    if (!groupname) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    LocalGroupRec *g = st.find_local_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    std::vector<tt_sec::sid_buf> to_del;
+    DWORD pr = parse_member_sids_locked(st, level, buf, totalentries, to_del);
+    if (pr != NERR_Success_) return pr;
+    for (const auto &s : to_del) {
+        bool found = false;
+        for (const auto &m : g->members) if (tt_sec::sid_eq(m.b, s.b)) { found = true; break; }
+        if (!found) return ERR_MEMBER_NOT_IN_ALIAS_;
+    }
+    for (const auto &s : to_del) {
+        g->members.erase(std::remove_if(g->members.begin(), g->members.end(),
+            [&](const tt_sec::sid_buf &m) { return tt_sec::sid_eq(m.b, s.b); }), g->members.end());
+    }
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetLocalGroupSetMembers(LPCWSTR servername, LPCWSTR groupname, DWORD level,
+    LPBYTE buf, DWORD totalentries)
+{
+    if (!groupname) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(servername, &err)) return err;
+    std::u16string gname;
+    if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    LocalGroupRec *g = st.find_local_group_locked(gname);
+    if (!g) return NERR_GroupNotFound_;
+    std::vector<tt_sec::sid_buf> replacement, dedup;
+    DWORD pr = parse_member_sids_locked(st, level, buf, totalentries, replacement);
+    if (pr != NERR_Success_) return pr;
+    for (const auto &s : replacement) {
+        bool dup = false;
+        for (const auto &d : dedup) if (tt_sec::sid_eq(d.b, s.b)) { dup = true; break; }
+        if (!dup) dedup.push_back(s);
+    }
+    g->members = std::move(dedup);
+    return NERR_Success_;
+}
+
+/* ============================================================================
+ * 5. Domain / DC, WebDAV, Schedule, NetBIOS, Internal Helpers
+ * ============================================================================ */
+
+static WINAPI DWORD tt_DsGetDcNameW(LPCWSTR computer, LPCWSTR domain, void *domain_guid,
+    LPCWSTR site, ULONG flags, void **dc_info)
+{
+    (void)domain_guid; (void)flags;
+    if (!dc_info) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(dc_info, sizeof(void *))) return ERROR_NOACCESS;
+    *dc_info = nullptr;
+    std::u16string tmp;
+    if (!read_guest_wstr(computer, tmp, 256) || !read_guest_wstr(domain, tmp, 256) ||
+        !read_guest_wstr(site, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsGetDcNameA(LPCSTR computer, LPCSTR domain, void *domain_guid,
+    LPCSTR site, ULONG flags, void **dc_info)
+{
+    (void)domain_guid; (void)flags;
+    if (!dc_info) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(dc_info, sizeof(void *))) return ERROR_NOACCESS;
+    *dc_info = nullptr;
+    std::string tmp;
+    if (!read_guest_astr(computer, tmp, 256) || !read_guest_astr(domain, tmp, 256) ||
+        !read_guest_astr(site, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsGetSiteNameW(LPCWSTR computer, LPWSTR *site_name)
+{
+    if (!site_name) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(site_name, sizeof(LPWSTR))) return ERROR_NOACCESS;
+    *site_name = nullptr;
+    std::u16string tmp;
+    if (!read_guest_wstr(computer, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SITENAME_;
+}
+
+static WINAPI DWORD tt_DsGetSiteNameA(LPCSTR computer, LPSTR *site_name)
+{
+    if (!site_name) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(site_name, sizeof(LPSTR))) return ERROR_NOACCESS;
+    *site_name = nullptr;
+    std::string tmp;
+    if (!read_guest_astr(computer, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SITENAME_;
+}
+
+static WINAPI DWORD tt_DsEnumerateDomainTrustsW(LPWSTR server, ULONG flags, void **domains, PULONG count)
+{
+    (void)flags;
+    if (!domains || !count) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(domains, sizeof(void *)) || !tt_mem_writable(count, sizeof(ULONG))) return ERROR_NOACCESS;
+    *domains = nullptr;
+    *count = 0;
+    std::u16string tmp;
+    if (!read_guest_wstr(server, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_LOGON_SERVERS_;
+}
+
+static WINAPI DWORD tt_DsEnumerateDomainTrustsA(LPSTR server, ULONG flags, void **domains, PULONG count)
+{
+    (void)flags;
+    if (!domains || !count) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(domains, sizeof(void *)) || !tt_mem_writable(count, sizeof(ULONG))) return ERROR_NOACCESS;
+    *domains = nullptr;
+    *count = 0;
+    std::string tmp;
+    if (!read_guest_astr(server, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_LOGON_SERVERS_;
+}
+
+static WINAPI DWORD tt_DsGetDcOpenW(LPCWSTR dns_name, ULONG option_flags, LPCWSTR site_name,
+    void *domain_guid, LPCWSTR dns_forest_name, ULONG dc_flags, HANDLE *ret_ctx)
+{
+    (void)option_flags; (void)domain_guid; (void)dc_flags;
+    if (!dns_name || !ret_ctx) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(ret_ctx, sizeof(HANDLE))) return ERROR_NOACCESS;
+    *ret_ctx = nullptr;
+    std::u16string tmp;
+    if (!read_guest_wstr(dns_name, tmp, 256) || !read_guest_wstr(site_name, tmp, 256) ||
+        !read_guest_wstr(dns_forest_name, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsGetDcOpenA(LPCSTR dns_name, ULONG option_flags, LPCSTR site_name,
+    void *domain_guid, LPCSTR dns_forest_name, ULONG dc_flags, HANDLE *ret_ctx)
+{
+    (void)option_flags; (void)domain_guid; (void)dc_flags;
+    if (!dns_name || !ret_ctx) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(ret_ctx, sizeof(HANDLE))) return ERROR_NOACCESS;
+    *ret_ctx = nullptr;
+    std::string tmp;
+    if (!read_guest_astr(dns_name, tmp, 256) || !read_guest_astr(site_name, tmp, 256) ||
+        !read_guest_astr(dns_forest_name, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_NetGetDCName(LPCWSTR servername, LPCWSTR domainname, LPBYTE *bufptr)
+{
+    if (!bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    std::u16string tmp;
+    if (!read_guest_wstr(servername, tmp, 256) || !read_guest_wstr(domainname, tmp, 256))
+        return ERROR_NOACCESS;
+    return NERR_DCNotFound_;
+}
+
+static WINAPI DWORD tt_NetGetAnyDCName(LPCWSTR servername, LPCWSTR domainname, LPBYTE *bufptr)
+{
+    return tt_NetGetDCName(servername, domainname, bufptr);
+}
+
+/* ---- WebDAV UNC <-> HTTP path conversions ---- */
+static WINAPI DWORD tt_DavGetHTTPFromUNCPath(LPCWSTR unc_path, LPWSTR buf, LPDWORD buflen)
+{
+    if (!unc_path || !buflen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(buflen, sizeof(DWORD))) return ERROR_NOACCESS;
+    std::u16string in;
+    if (!read_guest_wstr(unc_path, in, 32768)) return ERROR_NOACCESS;
+    if (in.size() < 3 || in[0] != '\\' || in[1] != '\\') return ERROR_INVALID_PARAMETER;
+
+    size_t i = 2;
+    while (i < in.size() && in[i] != '\\' && in[i] != '/' && in[i] != '@') i++;
+    std::u16string server = in.substr(2, i - 2);
+    if (server.empty()) return ERROR_INVALID_PARAMETER;
+
+    bool ssl = false;
+    unsigned long port = 0;
+    auto parse_port = [&](size_t start, size_t end) -> bool {
+        if (start >= end || end - start > 5) return false;
+        unsigned long v = 0;
+        for (size_t k = start; k < end; k++) {
+            if (in[k] < '0' || in[k] > '9') return false;
+            v = v * 10 + (unsigned long)(in[k] - '0');
+        }
+        if (v == 0 || v > 65535) return false;
+        port = v;
+        return true;
+    };
+
+    if (i < in.size() && in[i] == '@') {
+        size_t start = ++i;
+        while (i < in.size() && in[i] != '\\' && in[i] != '/' && in[i] != '@') i++;
+        std::u16string tok = in.substr(start, i - start);
+        if (ieq_u16(tok, u"SSL")) {
+            ssl = true;
+        } else if (!parse_port(start, i)) {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
+    if (i < in.size() && in[i] == '@') {
+        size_t start = ++i;
+        while (i < in.size() && in[i] != '\\' && in[i] != '/' && in[i] != '@') i++;
+        if (!parse_port(start, i)) return ERROR_INVALID_PARAMETER;
+    }
+    if (i < in.size() && (in[i] == '\\' || in[i] == '/')) i++;
+    std::u16string path = in.substr(i);
+    if (!path.empty() && (path.back() == '\\' || path.back() == '/')) path.pop_back();
+    /* Strip optional leading DavWWWRoot segment if present? Note: Windows/Wine keeps path verbatim. */
+    for (char16_t &c : path) if (c == '\\') c = '/';
+
+    std::u16string out = ssl ? u"https://" : u"http://";
+    out += server;
+    if (port && ((ssl && port != 443) || (!ssl && port != 80))) {
+        char pbuf[16];
+        snprintf(pbuf, sizeof pbuf, ":%lu", port);
+        out += u8_to_u16(pbuf);
+    }
+    if (!path.empty()) {
+        out.push_back('/');
+        out += path;
+    }
+
+    DWORD need = (DWORD)(out.size() + 1);
+    if (*buflen < need) {
+        *buflen = need;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return ERROR_NOACCESS;
+    memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
+    buf[out.size()] = 0;
+    *buflen = need;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DavGetUNCFromHTTPPath(LPCWSTR http_path, LPWSTR buf, LPDWORD buflen)
+{
+    if (!http_path || !buflen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(buflen, sizeof(DWORD))) return ERROR_NOACCESS;
+    std::u16string in;
+    if (!read_guest_wstr(http_path, in, 32768)) return ERROR_NOACCESS;
+
+    bool ssl = false;
+    size_t i = 0;
+    if (in.size() >= 7 && ieq_u16(in.substr(0, 7), u"http://")) {
+        ssl = false; i = 7;
+    } else if (in.size() >= 8 && ieq_u16(in.substr(0, 8), u"https://")) {
+        ssl = true; i = 8;
+    } else {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    size_t srv_start = i;
+    while (i < in.size() && in[i] != ':' && in[i] != '/') i++;
+    std::u16string server = in.substr(srv_start, i - srv_start);
+    if (server.empty()) return ERR_BAD_NET_NAME_;
+
+    std::u16string port;
+    if (i < in.size() && in[i] == ':') {
+        size_t pstart = ++i;
+        while (i < in.size() && in[i] >= '0' && in[i] <= '9') i++;
+        port = in.substr(pstart, i - pstart);
+        if ((!ssl && port == u"80") || (ssl && port == u"443")) port.clear();
+    }
+
+    std::u16string path;
+    if (i < in.size()) {
+        if (in[i] != '/') return ERR_BAD_NET_NAME_;
+        path = in.substr(i);
+        for (size_t k = 0; k + 1 < path.size(); k++) {
+            if (path[k] == '/' && path[k + 1] == '/') return ERR_BAD_NET_NAME_;
+        }
+        if (!path.empty() && path.back() == '/') path.pop_back();
+        for (char16_t &c : path) if (c == '/') c = '\\';
+    }
+
+    std::u16string out = u"\\\\" + server;
+    if (ssl) out += u"@SSL";
+    if (!port.empty()) { out.push_back('@'); out += port; }
+    out += u"\\DavWWWRoot";
+    out += path;
+
+    DWORD need = (DWORD)(out.size() + 1);
+    if (*buflen < need) {
+        *buflen = need;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return ERROR_NOACCESS;
+    memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
+    buf[out.size()] = 0;
+    *buflen = need;
+    return ERROR_SUCCESS;
+}
+
+/* ---- Schedule jobs (AT service) ---- */
+static WINAPI DWORD tt_NetScheduleJobAdd(LPCWSTR server, LPBYTE bufptr, LPDWORD jobid)
+{
+    if (!bufptr || !jobid) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(bufptr, sizeof(AT_INFO_)) || !tt_mem_writable(jobid, sizeof(DWORD)))
+        return ERROR_NOACCESS;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+
+    auto *in = (const AT_INFO_ *)bufptr;
+    SchedJobRec rec;
+    rec.job_time      = in->JobTime;
+    rec.days_of_month = in->DaysOfMonth;
+    rec.days_of_week  = in->DaysOfWeek;
+    rec.flags         = in->Flags;
+    if (!in->Command || !read_guest_wstr(in->Command, rec.command, 4096) || rec.command.empty())
+        return ERROR_INVALID_PARAMETER;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    rec.job_id = st.next_job_id++;
+    *jobid = rec.job_id;
+    st.jobs.push_back(std::move(rec));
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetScheduleJobDel(LPCWSTR server, DWORD minjobid, DWORD maxjobid)
+{
+    if (minjobid > maxjobid) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+
+    auto &st = net_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ensure_init_locked();
+    size_t before = st.jobs.size();
+    st.jobs.erase(std::remove_if(st.jobs.begin(), st.jobs.end(),
+        [&](const SchedJobRec &j) { return j.job_id >= minjobid && j.job_id <= maxjobid; }),
+        st.jobs.end());
+    return st.jobs.size() < before ? NERR_Success_ : APE_AT_ID_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_NetScheduleJobEnum(LPCWSTR server, LPBYTE *bufptr, DWORD prefmaxlen,
+    LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE)) ||
+        !tt_mem_writable(entriesread, sizeof(DWORD)) ||
+        !tt_mem_writable(totalentries, sizeof(DWORD))) return ERROR_NOACCESS;
+    if (resumehandle && !tt_mem_writable(resumehandle, sizeof(DWORD))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    *entriesread = 0;
+    *totalentries = 0;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+
+    std::vector<SchedJobRec> snap;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        DWORD start = resumehandle ? *resumehandle : 0;
+        if (start < st.jobs.size()) snap.assign(st.jobs.begin() + start, st.jobs.end());
+    }
+    if (snap.empty()) {
+        if (resumehandle) *resumehandle = 0;
+        return NERR_Success_;
+    }
+
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(snap.size(), sizeof(AT_ENUM_), &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    FlatBuf fb;
+    fb.reserve_bytes(arr_bytes, 8);
+    for (const auto &j : snap) fb.reserve_str(j.command);
+    if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
+        *totalentries = (DWORD)snap.size();
+        return ERROR_MORE_DATA;
+    }
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *arr = (AT_ENUM_ *)fb.take_bytes(arr_bytes, 8);
+    for (size_t i = 0; i < snap.size(); i++) {
+        arr[i].JobId       = snap[i].job_id;
+        arr[i].JobTime     = snap[i].job_time;
+        arr[i].DaysOfMonth = snap[i].days_of_month;
+        arr[i].DaysOfWeek  = snap[i].days_of_week;
+        arr[i].Flags       = snap[i].flags;
+        arr[i].Command     = fb.put_str(snap[i].command);
+    }
+    *bufptr = fb.base;
+    *entriesread = (DWORD)snap.size();
+    *totalentries = (DWORD)snap.size();
+    if (resumehandle) *resumehandle = 0;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetScheduleJobGetInfo(LPCWSTR server, DWORD jobid, LPBYTE *bufptr)
+{
+    if (!bufptr) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufptr, sizeof(LPBYTE))) return ERROR_NOACCESS;
+    *bufptr = nullptr;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+
+    SchedJobRec found;
+    bool ok = false;
+    {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure_init_locked();
+        for (const auto &j : st.jobs) {
+            if (j.job_id == jobid) { found = j; ok = true; break; }
+        }
+    }
+    if (!ok) return APE_AT_ID_NOT_FOUND_;
+
+    FlatBuf fb;
+    fb.reserve_bytes(sizeof(AT_INFO_), 8);
+    fb.reserve_str(found.command);
+    if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *info = (AT_INFO_ *)fb.take_bytes(sizeof(AT_INFO_), 8);
+    info->JobTime     = found.job_time;
+    info->DaysOfMonth = found.days_of_month;
+    info->DaysOfWeek  = found.days_of_week;
+    info->Flags       = found.flags;
+    info->Command     = fb.put_str(found.command);
+    *bufptr = fb.base;
+    return NERR_Success_;
+}
+
+/* ---- NetBIOS ---- */
+static void format_nb_name(const std::string &src, UCHAR dst[NCBNAMSZ_])
+{
+    memset(dst, ' ', NCBNAMSZ_);
+    size_t n = std::min(src.size(), (size_t)15);
+    for (size_t i = 0; i < n; i++) dst[i] = (UCHAR)toupper((unsigned char)src[i]);
+    dst[15] = 0;
+}
+
+static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
+{
+    if (!pncb || !tt_mem_writable(pncb, sizeof(NCB_))) return NRC_BADDR_;
+
+    bool async = (pncb->ncb_command & NCB_ASYNCH_) != 0;
+    UCHAR cmd = pncb->ncb_command & ~NCB_ASYNCH_;
+    UCHAR rc = NRC_ILLCMD_;
+
+    auto adapters = collect_adapters();
+    if (cmd == NCBENUM_) {
+        if (!pncb->ncb_buffer || pncb->ncb_length < (WORD)(1 + adapters.size())) {
+            rc = NRC_BUFLEN_;
+        } else if (!tt_mem_writable(pncb->ncb_buffer, pncb->ncb_length)) {
+            rc = NRC_BADDR_;
+        } else {
+            auto *le = (LANA_ENUM_ *)pncb->ncb_buffer;
+            memset(pncb->ncb_buffer, 0, pncb->ncb_length);
+            le->length = (UCHAR)adapters.size();
+            for (size_t i = 0; i < adapters.size(); i++) le->lana[i] = (UCHAR)i;
+            rc = NRC_GOODRET_;
+        }
+    } else if (pncb->ncb_lana_num >= adapters.size()) {
+        rc = NRC_BRIDGE_;
+    } else if (cmd == NCBRESET_) {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.nb_names.size() <= pncb->ncb_lana_num) st.nb_names.resize(pncb->ncb_lana_num + 1);
+        st.nb_names[pncb->ncb_lana_num].clear();
+        rc = NRC_GOODRET_;
+    } else if (cmd == NCBASTAT_) {
+        if (!pncb->ncb_buffer || pncb->ncb_length < sizeof(ADAPTER_STATUS_)) {
+            rc = NRC_BUFLEN_;
+        } else if (!tt_mem_writable(pncb->ncb_buffer, pncb->ncb_length)) {
+            rc = NRC_BADDR_;
+        } else if (pncb->ncb_callname[0] != '*') {
+            rc = NRC_CMDTMO_;
+        } else {
+            memset(pncb->ncb_buffer, 0, pncb->ncb_length);
+            auto *as = (ADAPTER_STATUS_ *)pncb->ncb_buffer;
+            memcpy(as->adapter_address, adapters[pncb->ncb_lana_num].mac, 6);
+            as->rev_major         = 3;
+            as->adapter_type      = 0xFE; /* Ethernet */
+            as->rev_minor         = 0;
+            as->free_ncbs         = 254;
+            as->max_cfg_ncbs      = 254;
+            as->max_ncbs          = 254;
+            as->max_dgram_size    = 512;
+            as->max_cfg_sess      = 254;
+            as->max_sess          = 254;
+            as->max_sess_pkt_size = 512;
+
+            std::vector<NbNameRec> names;
+            {
+                auto &st = net_state();
+                std::lock_guard<std::mutex> lk(st.mu);
+                if (pncb->ncb_lana_num < st.nb_names.size()) names = st.nb_names[pncb->ncb_lana_num];
+            }
+            if (names.empty()) {
+                NbNameRec self{};
+                format_nb_name(tt_fp::computer_name(), self.name);
+                self.num = 1;
+                self.flags = 0x04; /* REGISTERED | UNIQUE_NAME */
+                names.push_back(self);
+            }
+            size_t avail = (pncb->ncb_length - sizeof(ADAPTER_STATUS_)) / sizeof(NAME_BUFFER_);
+            size_t write_n = std::min(avail, names.size());
+            auto *nb = (NAME_BUFFER_ *)(pncb->ncb_buffer + sizeof(ADAPTER_STATUS_));
+            for (size_t i = 0; i < write_n; i++) {
+                memcpy(nb[i].name, names[i].name, NCBNAMSZ_);
+                nb[i].name_num   = names[i].num;
+                nb[i].name_flags = names[i].flags;
+            }
+            as->name_count = (WORD)write_n;
+            rc = NRC_GOODRET_;
+        }
+    } else if (cmd == NCBADDNAME_ || cmd == NCBADDGRNAME_) {
+        if (pncb->ncb_name[0] == '*') {
+            rc = NRC_NOWILD_;
+        } else {
+            auto &st = net_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.nb_names.size() <= pncb->ncb_lana_num) st.nb_names.resize(pncb->ncb_lana_num + 1);
+            auto &vec = st.nb_names[pncb->ncb_lana_num];
+            if (vec.size() >= 250) {
+                rc = NRC_NAMTFUL_;
+            } else {
+                NbNameRec nr{};
+                memcpy(nr.name, pncb->ncb_name, NCBNAMSZ_);
+                nr.num = (UCHAR)(vec.size() + 2);
+                nr.flags = (UCHAR)(0x04 | (cmd == NCBADDGRNAME_ ? 0x80 : 0x00));
+                vec.push_back(nr);
+                pncb->ncb_num = nr.num;
+                rc = NRC_GOODRET_;
+            }
+        }
+    } else if (cmd == NCBDELNAME_) {
+        auto &st = net_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        rc = NRC_NAMERR_;
+        if (pncb->ncb_lana_num < st.nb_names.size()) {
+            auto &vec = st.nb_names[pncb->ncb_lana_num];
+            for (auto it = vec.begin(); it != vec.end(); ++it) {
+                if (memcmp(it->name, pncb->ncb_name, NCBNAMSZ_) == 0) {
+                    vec.erase(it);
+                    rc = NRC_GOODRET_;
+                    break;
+                }
+            }
+        }
+    } else if (cmd == NCBSSTAT_) {
+        if (!pncb->ncb_buffer || pncb->ncb_length < sizeof(SESSION_HEADER_)) {
+            rc = NRC_BUFLEN_;
+        } else if (!tt_mem_writable(pncb->ncb_buffer, sizeof(SESSION_HEADER_))) {
+            rc = NRC_BADDR_;
+        } else {
+            memset(pncb->ncb_buffer, 0, sizeof(SESSION_HEADER_));
+            rc = NRC_GOODRET_;
+        }
+    } else if (cmd == NCBCANCEL_) {
+        rc = NRC_CANOCCR_;
+    }
+
+    pncb->ncb_retcode = rc;
+    pncb->ncb_cmd_cplt = rc;
+    if (async) {
+        if (pncb->ncb_event) {
+            typedef BOOL (WINAPI *set_ev_t)(HANDLE);
+            static void *ev_slot_;
+            if (auto fn = (set_ev_t)tt_cached_builtin(&ev_slot_, "kernel32", "SetEvent"))
+                fn(pncb->ncb_event);
+        } else if (pncb->ncb_post && tt_mem_readable((const void *)pncb->ncb_post, 1)) {
+            pncb->ncb_post(pncb);
+        }
+    }
+    return rc;
+}
+
+/* ---- Internal helpers ---- */
+static WINAPI DWORD tt_I_NetNameValidate(LPCWSTR server, LPCWSTR name, DWORD name_type, DWORD flags)
+{
+    (void)flags;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    std::u16string s;
+    if (!read_guest_wstr(name, s, 4096)) return ERROR_NOACCESS;
+    if (s.empty()) return ERROR_INVALID_NAME;
+
+    size_t max_len = 256;
+    bool strict_chars = true;
+    switch (name_type) {
+    case 1:  max_len = 20;  break; /* NAMETYPE_USER */
+    case 2:  max_len = 127; strict_chars = false; break; /* NAMETYPE_PASSWORD */
+    case 3:  max_len = 20;  break; /* NAMETYPE_GROUP */
+    case 4:  max_len = 15;  break; /* NAMETYPE_COMPUTER */
+    case 5:  max_len = 16;  break; /* NAMETYPE_EVENT */
+    case 6:  max_len = 15;  break; /* NAMETYPE_DOMAIN */
+    case 7:  max_len = 80;  break; /* NAMETYPE_SERVICE */
+    case 8:  max_len = 15;  break; /* NAMETYPE_NET */
+    case 9:  max_len = 80;  break; /* NAMETYPE_SHARE */
+    case 10: max_len = 15;  break; /* NAMETYPE_MESSAGE */
+    case 11: max_len = 15;  break; /* NAMETYPE_MESSAGEDEST */
+    case 12: max_len = 8;   strict_chars = false; break; /* NAMETYPE_SHAREPASSWORD */
+    case 13: max_len = 15;  break; /* NAMETYPE_WORKGROUP */
+    default: return ERROR_INVALID_PARAMETER;
+    }
+    if (s.size() > max_len) return ERROR_INVALID_NAME;
+    if (strict_chars && !valid_account_name(s, max_len)) return ERROR_INVALID_NAME;
+    return NERR_Success_;
+}
+
+static WINAPI LONG tt_I_NetNameCompare(LPCWSTR server, LPCWSTR name1, LPCWSTR name2,
+    DWORD name_type, DWORD flags)
+{
+    (void)server; (void)name_type; (void)flags;
+    if (!name1 || !name2) return ERROR_INVALID_PARAMETER;
+    std::u16string s1, s2;
+    if (!read_guest_wstr(name1, s1, 4096) || !read_guest_wstr(name2, s2, 4096))
+        return ERROR_NOACCESS;
+    if (ieq_u16(s1, s2)) return 0;
+    return iless_u16(s1, s2) ? -1 : 1;
+}
+
+static WINAPI DWORD tt_I_BrowserQueryEmulatedDomains(LPCWSTR server, PVOID *emulated_domains, LPDWORD entries_read)
+{
+    if (!emulated_domains || !entries_read) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(emulated_domains, sizeof(PVOID)) ||
+        !tt_mem_writable(entries_read, sizeof(DWORD))) return ERROR_NOACCESS;
+    *emulated_domains = nullptr;
+    *entries_read = 0;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_I_BrowserSetNetlogonState(LPCWSTR server, LPCWSTR domain, LPCWSTR emulated_computer, DWORD role)
+{
+    (void)role;
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    std::u16string tmp;
+    if (!read_guest_wstr(domain, tmp, 256) || !read_guest_wstr(emulated_computer, tmp, 256))
+        return ERROR_NOACCESS;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetpGetComputerName(LPWSTR *buffer)
+{
+    if (!buffer) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(buffer, sizeof(LPWSTR))) return ERROR_NOACCESS;
+    *buffer = nullptr;
+    std::u16string comp = local_computer_u16();
+    size_t bytes = (comp.size() + 1) * sizeof(WCHAR);
+    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, true);
+    if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(p, comp.data(), comp.size() * sizeof(WCHAR));
+    p[comp.size()] = 0;
+    *buffer = p;
+    return NERR_Success_;
+}
+
+static WINAPI DWORD tt_NetpNetBiosStatusToApiStatus(UCHAR nb_status)
+{
+    switch (nb_status) {
+    case NRC_GOODRET_: return NERR_Success_;
+    case NRC_BUFLEN_:  return ERROR_INSUFFICIENT_BUFFER;
+    case NRC_ILLCMD_:  return ERROR_INVALID_FUNCTION;
+    case NRC_NORES_:   return ERROR_NOT_ENOUGH_MEMORY;
+    case NRC_BADDR_:   return ERROR_NOACCESS;
+    default:           return ERROR_INVALID_PARAMETER;
+    }
+}
+
+} // anonymous namespace
+
+TT_EXPORTS("netapi32", netapi32_api,
+    /* NetApiBuffer */
+    TT_X(NetApiBufferAllocate),
+    TT_X(NetApiBufferReallocate),
+    TT_X(NetApiBufferSize),
+    TT_X(NetApiBufferFree),
+    { "NetapipBufferAllocate", (void *)tt_NetApiBufferAllocate },
+    /* AAD & Join */
+    TT_X(NetGetAadJoinInformation),
+    TT_X(NetFreeAadJoinInformation),
+    TT_X(NetGetJoinInformation),
+    /* Workstation, Server, TOD, Disks, Shares, Sessions, Files, Uses, Statistics */
+    TT_X(NetWkstaGetInfo),
+    TT_X(NetWkstaUserGetInfo),
+    TT_X(NetWkstaUserEnum),
+    TT_X(NetWkstaTransportEnum),
+    TT_X(NetServerGetInfo),
+    TT_X(NetServerDiskEnum),
+    TT_X(NetServerEnum),
+    TT_X(NetServerEnumEx),
+    TT_X(NetRemoteTOD),
+    TT_X(NetShareAdd),
+    TT_X(NetShareDel),
+    TT_X(NetShareEnum),
+    TT_X(NetShareGetInfo),
+    TT_X(NetSessionEnum),
+    TT_X(NetFileEnum),
+    TT_X(NetUseAdd),
+    TT_X(NetUseDel),
+    TT_X(NetUseEnum),
+    TT_X(NetUseGetInfo),
+    TT_X(NetStatisticsGet),
+    /* Users, Groups, LocalGroups & Modals */
+    TT_X(NetUserGetInfo),
+    TT_X(NetUserEnum),
+    TT_X(NetUserAdd),
+    TT_X(NetUserDel),
+    TT_X(NetUserChangePassword),
+    TT_X(NetUserGetGroups),
+    TT_X(NetUserGetLocalGroups),
+    TT_X(NetUserModalsGet),
+    TT_X(NetValidatePasswordPolicy),
+    TT_X(NetValidatePasswordPolicyFree),
+    TT_X(NetQueryDisplayInformation),
+    TT_X(NetGroupEnum),
+    TT_X(NetGroupGetInfo),
+    TT_X(NetGroupAddUser),
+    TT_X(NetLocalGroupEnum),
+    TT_X(NetLocalGroupGetInfo),
+    TT_X(NetLocalGroupSetInfo),
+    TT_X(NetLocalGroupAdd),
+    TT_X(NetLocalGroupDel),
+    TT_X(NetLocalGroupGetMembers),
+    TT_X(NetLocalGroupAddMember),
+    TT_X(NetLocalGroupAddMembers),
+    TT_X(NetLocalGroupDelMember),
+    TT_X(NetLocalGroupDelMembers),
+    TT_X(NetLocalGroupSetMembers),
+    /* Domain / DC, WebDAV, Schedule, NetBIOS, Internal */
+    TT_X(DsGetDcNameA),
+    TT_X(DsGetDcNameW),
+    TT_X(DsGetSiteNameA),
+    TT_X(DsGetSiteNameW),
+    TT_X(DsEnumerateDomainTrustsA),
+    TT_X(DsEnumerateDomainTrustsW),
+    TT_X(DsGetDcOpenA),
+    TT_X(DsGetDcOpenW),
+    TT_X(NetGetDCName),
+    TT_X(NetGetAnyDCName),
+    TT_X(DavGetHTTPFromUNCPath),
+    TT_X(DavGetUNCFromHTTPPath),
+    TT_X(NetScheduleJobAdd),
+    TT_X(NetScheduleJobDel),
+    TT_X(NetScheduleJobEnum),
+    TT_X(NetScheduleJobGetInfo),
+    TT_X(Netbios),
+    TT_X(I_NetNameValidate),
+    TT_X(I_NetNameCompare),
+    TT_X(I_BrowserQueryEmulatedDomains),
+    TT_X(I_BrowserSetNetlogonState),
+    TT_X(NetpGetComputerName),
+    TT_X(NetpNetBiosStatusToApiStatus)
+)
+
+/* Forwarder parity tables for netutils.dll and wkscli.dll (same pointers, zero duplicates) */
+TT_EXPORTS("netutils", netutils_api,
+    TT_X(NetApiBufferAllocate),
+    TT_X(NetApiBufferReallocate),
+    TT_X(NetApiBufferSize),
+    TT_X(NetApiBufferFree),
+    { "NetapipBufferAllocate", (void *)tt_NetApiBufferAllocate }
+)
+
+TT_EXPORTS("wkscli", wkscli_api,
+    TT_X(NetGetJoinInformation),
+    TT_X(NetUseAdd),
+    TT_X(NetUseDel),
+    TT_X(NetUseEnum),
+    TT_X(NetUseGetInfo),
+    TT_X(NetWkstaGetInfo),
+    TT_X(NetWkstaUserEnum),
+    TT_X(NetWkstaUserGetInfo),
+    TT_X(NetWkstaTransportEnum)
+)

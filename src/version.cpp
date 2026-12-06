@@ -231,7 +231,7 @@ std::string description(const std::string &lfile)
         { "msi.dll", "Windows Installer" }, { "quartz.dll", "DirectShow Runtime." },
         { "mfplat.dll", "Media Foundation Platform DLL" }, { "rtworkq.dll", "RealTime WorkQueue DLL" },
         { "dnsapi.dll", "DNS Client API DLL" },
-        { "netapi32.dll", "Net Win32 API DLL" }, { "gdiplus.dll", "Microsoft GDI+" },
+        { "netapi32.dll", "Net Win32 API DLL" }, { "mpr.dll", "Multiple Provider Router DLL" }, { "gdiplus.dll", "Microsoft GDI+" },
         { "urlmon.dll", "OLE32 Extensions for Win32" }, { "oleaut32.dll", "OLEAUT32.DLL" },
         { "mscoree.dll", "Microsoft .NET Runtime Execution Engine" },
         /* the builtin programs' stubs (builtin_programs.cpp) */

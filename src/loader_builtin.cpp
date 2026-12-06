@@ -40,7 +40,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
     { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "wmi", "kernel32" }, { "tdh", "tdh" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
     { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" },
-    { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
+    { "mpr", "mpr" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
     { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "cryptxml", "cryptxml" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
