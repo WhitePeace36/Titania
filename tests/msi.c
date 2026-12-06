@@ -3424,6 +3424,106 @@ static void test_parser_and_cab_safety(void)
         DeleteFileA(pkgp);
         DeleteFileA(cabp);
     }
+
+    /* H1 (361-review): pre-existing .tt-msi.<idx> symlink must be unlinked, never followed to overwrite target */
+    {
+        char cabp[MAX_PATH], pkgp[MAX_PATH], sent[MAX_PATH], lnkp[MAX_PATH], outp[MAX_PATH];
+        const char *code = "{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F77}";
+        path(cabp, "symtest.cab");
+        path(pkgp, "symtest.msi");
+        snprintf(sent, sizeof sent, "C:\\Windows\\Temp\\tt_msi_sym_sentinel_%lu.txt", (unsigned long)GetCurrentProcessId());
+        FILE *sf = fopen(sent, "wb");
+        CHECK(sf != NULL);
+        if (sf) { fwrite("KEEP_ME_SAFE", 1, 12, sf); fclose(sf); }
+
+        /* Valid 1-file NONE-compressed CAB containing "CABDATA" (7 bytes) for key "f_sym" */
+        BYTE cab[81];
+        memset(cab, 0, sizeof cab);
+        memcpy(cab, "MSCF", 4);
+        *(DWORD *)(cab + 8) = sizeof cab;   /* cbCabinet = 81 */
+        *(DWORD *)(cab + 16) = 36 + 8;      /* coffFiles = 44 */
+        cab[24] = 3; cab[25] = 1;
+        *(WORD *)(cab + 26) = 1;            /* cFolders */
+        *(WORD *)(cab + 28) = 1;            /* cFiles */
+        /* CFFOLDER at 36: CFFILE is 16 + 6 ("f_sym\0") = 22 -> coffCabStart = 66 */
+        *(DWORD *)(cab + 36) = 66;
+        *(WORD *)(cab + 40) = 1;
+        *(WORD *)(cab + 42) = 0;            /* NONE */
+        /* CFFILE at 44 */
+        *(DWORD *)(cab + 44) = 7;           /* cbFile */
+        *(DWORD *)(cab + 48) = 0;
+        *(WORD *)(cab + 52) = 0;
+        memcpy(cab + 60, "f_sym", 6);
+        /* CFDATA at 66: 8 header + 7 payload = 15 (total 81) */
+        *(WORD *)(cab + 70) = 7;            /* cbData */
+        *(WORD *)(cab + 72) = 7;            /* cbUncomp */
+        memcpy(cab + 74, "CABDATA", 7);
+        FILE *cf = fopen(cabp, "wb");
+        CHECK(cf != NULL);
+        if (cf) { fwrite(cab, 1, sizeof cab, cf); fclose(cf); }
+
+        /* Plant pre-existing .tt-msi.0 symlinks in both Program Files variants pointing at sentinel */
+        const char *pfs[2] = { "C:\\Program Files\\Titania MSI Sym", "C:\\Program Files (x86)\\Titania MSI Sym" };
+        for (int i = 0; i < 2; i++) {
+            CreateDirectoryA(pfs[i], NULL);
+            snprintf(lnkp, sizeof lnkp, "%s\\out.bin.tt-msi.0", pfs[i]);
+            DeleteFileA(lnkp);
+            CreateSymbolicLinkA(lnkp, sent, 0x2 /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */);
+        }
+
+        DeleteFileA(pkgp);
+        MSIHANDLE db = 0;
+        CHECKR(MsiOpenDatabaseA(pkgp, MSIDBOPEN_CREATE, &db), 0);
+        create_schema(db);
+        sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", code);
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania MSI Sym Test')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramFilesFolder', 'TARGETDIR', '.')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTALLDIR', 'ProgramFilesFolder', 'TTSYM|Titania MSI Sym')");
+        sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CS', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F76}', 'INSTALLDIR', 0, 'f_sym')");
+        sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+        sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CS')");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_sym', 'CS', 'out.bin', 7, 1)");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 1, 'symtest.cab')");
+        for (int i = 0; sequence[i][0]; i++)
+            if (!strcmp(sequence[i][0], "CostInitialize") || !strcmp(sequence[i][0], "FileCost") || !strcmp(sequence[i][0], "CostFinalize") ||
+                !strcmp(sequence[i][0], "InstallValidate") || !strcmp(sequence[i][0], "InstallInitialize") || !strcmp(sequence[i][0], "ProcessComponents") ||
+                !strcmp(sequence[i][0], "RemoveFiles") || !strcmp(sequence[i][0], "InstallFiles") || !strcmp(sequence[i][0], "RegisterProduct") ||
+                !strcmp(sequence[i][0], "PublishFeatures") || !strcmp(sequence[i][0], "PublishProduct") || !strcmp(sequence[i][0], "InstallFinalize"))
+                sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+        set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000F7}", 2);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(db);
+        MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+        CHECKR(MsiInstallProductA(pkgp, NULL), 0);
+
+        /* Verify installed file has CABDATA and sentinel was NOT touched via symlink */
+        char buf[32] = { 0 };
+        size_t rn = 0;
+        snprintf(outp, sizeof outp, "%s\\out.bin", pfs[0]);
+        FILE *of = fopen(outp, "rb");
+        if (!of) { snprintf(outp, sizeof outp, "%s\\out.bin", pfs[1]); of = fopen(outp, "rb"); }
+        if (of) { rn = fread(buf, 1, sizeof buf, of); fclose(of); }
+        CHECK(rn == 7 && !memcmp(buf, "CABDATA", 7));
+        memset(buf, 0, sizeof buf); rn = 0;
+        sf = fopen(sent, "rb");
+        if (sf) { rn = fread(buf, 1, sizeof buf, sf); fclose(sf); }
+        CHECK(rn == 12 && !memcmp(buf, "KEEP_ME_SAFE", 12));
+
+        CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+        for (int i = 0; i < 2; i++) {
+            snprintf(lnkp, sizeof lnkp, "%s\\out.bin.tt-msi.0", pfs[i]);
+            DeleteFileA(lnkp);
+            RemoveDirectoryA(pfs[i]);
+        }
+        DeleteFileA(sent);
+        DeleteFileA(pkgp);
+        DeleteFileA(cabp);
+    }
 }
 
 int main(int argc, char **argv)

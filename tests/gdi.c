@@ -1481,6 +1481,22 @@ static void test_overflow_and_ub_safety(void)
         DeleteDC(mdc);
         DeleteObject(bm24);
     }
+    /* M1 (361-review): CreateBitmap with bpp == 0 and non-NULL bits must zero-fill rather than copy uninit heap */
+    {
+        BYTE dummy[64]; memset(dummy, 0xA5, sizeof dummy);
+        HBITMAP bm0 = CreateBitmap(4, 4, 1, 0, dummy);
+        CHECK(bm0 != NULL);
+        if (bm0) {
+            HDC mdc = CreateCompatibleDC(NULL);
+            HGDIOBJ old = SelectObject(mdc, bm0);
+            for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++)
+                    CHECK(GetPixel(mdc, x, y) == RGB(0, 0, 0));
+            SelectObject(mdc, old);
+            DeleteDC(mdc);
+            DeleteObject(bm0);
+        }
+    }
     {
         BYTE b24_dib[2 * 8] = {
             0x11, 0x22, 0x33,  0x44, 0x55, 0x66,  0, 0,
