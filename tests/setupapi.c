@@ -1601,6 +1601,9 @@ static void test_devenum_topic386(void)
         if (pWaitCm && pWaitSa) {
             CHECK(pWaitCm(0) == WAIT_OBJECT_0);
             CHECK(pWaitSa(50) == WAIT_OBJECT_0);
+            /* M4: large near-INFINITE and INFINITE timeouts must not overflow time_t on i386 */
+            CHECK(pWaitCm(0xFFFFFFFEu) == WAIT_OBJECT_0);
+            CHECK(pWaitSa(INFINITE) == WAIT_OBJECT_0);
         }
     }
 
@@ -1636,12 +1639,27 @@ static void test_devenum_topic386(void)
             DEVPROPTYPE pt = 0;
             WCHAR wbuf[64];
 
-            /* Invalid args */
+            /* Invalid args & L2: DEVPROP_TYPE_NULL and unterminated STRING rejected */
             CHECK(!pSetDevProp(INVALID_HANDLE_VALUE, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)sval, sizeof sval, 0) && GetLastError() == ERROR_INVALID_HANDLE);
             CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)sval, sizeof sval, 1) && GetLastError() == ERROR_INVALID_FLAGS);
             CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, NULL, 4, 0) && GetLastError() == ERROR_INVALID_USER_BUFFER);
             CHECK(!pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_UINT32, (const BYTE *)&uval, 2, 0) && GetLastError() == ERROR_INVALID_DATA);
             CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_EMPTY, (const BYTE *)sval, sizeof sval, 0) && GetLastError() == ERROR_INVALID_DATA);
+            CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_NULL, (const BYTE *)sval, 4, 0) && GetLastError() == ERROR_INVALID_DATA);
+            CHECK(!pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)L"ab", 4, 0) && GetLastError() == ERROR_INVALID_DATA);
+
+            /* L1 + M2: writable DEVPKEY_Device_FriendlyName syncs to registry & failed SetDeviceRegistryProperty preserves value */
+            {
+                static const DEVPROPKEY k_fn = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+                const WCHAR fn[] = L"Synced Friendly";
+                DWORD rt = 0;
+                CHECK(pSetDevProp(set, &di, &k_fn, DEVPROP_TYPE_STRING, (const BYTE *)fn, sizeof fn, 0));
+                CHECK(SetupDiGetDeviceRegistryPropertyW(set, &di, SPDRP_FRIENDLYNAME, &rt, (BYTE *)wbuf, sizeof wbuf, &req) && rt == REG_SZ && !lstrcmpW(wbuf, fn));
+                CHECK(!SetupDiSetDeviceRegistryPropertyW(set, &di, SPDRP_FRIENDLYNAME, (const BYTE *)L"ab", 3) && GetLastError() == ERROR_INVALID_DATA);
+                CHECK(pGetDevProp(set, &di, &k_fn, &pt, (BYTE *)wbuf, sizeof wbuf, &req, 0) && !lstrcmpW(wbuf, fn));
+                CHECK(pSetDevProp(set, &di, &k_fn, DEVPROP_TYPE_EMPTY, NULL, 0, 0));
+                CHECK(!SetupDiGetDeviceRegistryPropertyW(set, &di, SPDRP_FRIENDLYNAME, &rt, (BYTE *)wbuf, sizeof wbuf, &req));
+            }
 
             /* Set + Get + buffer-too-small + Keys + CM_Get_DevNode_PropertyW */
             CHECK(pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_STRING, (const BYTE *)sval, sizeof sval, 0));
@@ -1796,6 +1814,17 @@ static void test_devenum_topic386(void)
             CHECK(!SetupDiRegisterCoDeviceInstallers(INVALID_HANDLE_VALUE, &di) && GetLastError() == ERROR_INVALID_HANDLE);
             CHECK(!SetupDiInstallDeviceInterfaces(INVALID_HANDLE_VALUE, &di) && GetLastError() == ERROR_INVALID_HANDLE);
 
+            /* L4: SetupDiInstallDriverFiles with DeviceInfoData == NULL uses set-level selected driver */
+            CHECK(!SetupDiInstallDriverFiles(set, NULL) && GetLastError() == ERROR_NO_DRIVER_SELECTED);
+            CHECK(SetupDiBuildDriverInfoList(set, NULL, SPDIT_CLASSDRIVER));
+            SP_DRVINFO_DATA_V2_A sdrv = { sizeof sdrv };
+            if (SetupDiEnumDriverInfoA(set, NULL, SPDIT_CLASSDRIVER, 0, &sdrv)) {
+                CHECK(SetupDiSetSelectedDriverA(set, NULL, &sdrv));
+                CHECK(SetupDiInstallDriverFiles(set, NULL));
+                CHECK(SetupDiSetSelectedDriverA(set, NULL, NULL));
+            }
+            CHECK(SetupDiDestroyDriverInfoList(set, NULL, SPDIT_CLASSDRIVER));
+
             /* RemoveDeviceInterface & RemoveDevice */
             CHECK(SetupDiRemoveDeviceInterface(set, &ifd));
             CHECK((ifd.Flags & SPINT_REMOVED) && !(ifd.Flags & SPINT_ACTIVE));
@@ -1808,6 +1837,15 @@ static void test_devenum_topic386(void)
             CHECK(!SetupDiGetSelectedDevice(set, &sel) && GetLastError() == ERROR_NO_DEVICE_SELECTED);
             DEVINST gone = 0;
             CHECK(CM_Locate_DevNodeA(&gone, "ROOT\\TITANIA_T386\\0000", 0) == CR_NO_SUCH_DEVNODE);
+
+            /* M1: recreating the same DeviceInstanceId after SetupDiRemoveDevice succeeds */
+            {
+                SP_DEVINFO_DATA di_re = { sizeof di_re };
+                CHECK(SetupDiCreateDeviceInfoA(set, "ROOT\\TITANIA_T386\\0000", &g_sys, "Recreated 386 Device", NULL, 0, &di_re));
+                CHECK(SetupDiRegisterDeviceInfo(set, &di_re, 0, NULL, NULL, NULL));
+                CHECK(CM_Locate_DevNodeA(&gone, "ROOT\\TITANIA_T386\\0000", 0) == CR_SUCCESS && gone == di_re.DevInst);
+                CHECK(SetupDiRemoveDevice(set, &di_re));
+            }
         }
         SetupDiDestroyDeviceInfoList(set);
     }
@@ -1844,10 +1882,14 @@ static void test_devenum_topic386(void)
         CHECK(!SetupDiGetINFClassA(T "\\cls386_nover.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_DATA);
         CHECK(!SetupDiGetINFClassA(T "\\cls386_badguid.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_DATA);
 
-        /* SetupDiInstallClassA/W + CM_Get_Class_NameA/W/_ExA/_ExW */
+        /* SetupDiInstallClassA/W + CM_Get_Class_NameA/W/_ExA/_ExW + L3: class-only INF lookup */
         CHECK(!SetupDiInstallClassA(NULL, T "\\cls386.inf", DI_NOVCP, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
         CHECK(SetupDiInstallClassA(NULL, T "\\cls386.inf", 0, NULL));
         CHECK(SetupDiInstallClassW(NULL, L"" T "\\cls386.inf", 0, NULL));
+        write_text(T "\\cls386_nameonly.inf", "[Version]\r\nSignature=\"$Windows NT$\"\r\nClass=Titania386Class\r\n");
+        memset(&g, 0, sizeof g);
+        CHECK(SetupDiGetINFClassA(T "\\cls386_nameonly.inf", &g, na, sizeof na, &req) && !strcmp(na, "Titania386Class") && !memcmp(&g, &g_inf_cls, sizeof g));
+        DeleteFileA(T "\\cls386_nameonly.inf");
         ULONG cnl = 4;
         CHECK(CM_Get_Class_NameA((GUID *)&g_inf_cls, na, &cnl, 0) == CR_BUFFER_SMALL && cnl == strlen("Titania386Class") + 1);
         cnl = sizeof na;
@@ -1904,8 +1946,10 @@ static void test_devenum_topic386(void)
         HGDIOBJ old = SelectObject(hdc, hbm);
         RECT rc = { 0, 0, 24, 24 };
         RECT rc_bad = { (-2147483647 - 1), 0, 2147483647, 16 };
+        RECT rc_edge = { 2147483640, 2147483640, 2147483647, 2147483647 };
         CHECK(SetupDiDrawMiniIcon(hdc, rc, midx, 0) == 16);
         CHECK(SetupDiDrawMiniIcon(hdc, rc, midx, DMI_USERECT | DMI_BKCOLOR) == 24);
+        CHECK(SetupDiDrawMiniIcon(hdc, rc_edge, midx, DMI_BKCOLOR) == 16);
         CHECK(SetupDiDrawMiniIcon(hdc, rc_bad, midx, DMI_USERECT) == 0);
         CHECK(SetupDiDrawMiniIcon(NULL, rc, midx, 0) == 0);
         SelectObject(hdc, old);
