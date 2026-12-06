@@ -104,7 +104,7 @@ px() { env STEAM_COMPAT_DATA_PATH="$C" SteamAppId=123 SteamGameId=123 FAKE_OUT=$
 
 px sh "$F/proton" waitforexitandrun "/games/My Game/game.exe" -arg "two words"; rc=$?
 ck "waitforexitandrun runs the program, exit code passed through" '[ $rc -eq 7 ]'
-ck "program and arguments reach titania unchanged after --" '[ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--|arg=/games/My Game/game.exe|arg=-arg|arg=two words|" ]'
+ck "Steam waitforexitandrun launches via --builtin steam with program and arguments unchanged after --" '[ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--builtin|arg=steam|arg=--|arg=/games/My Game/game.exe|arg=-arg|arg=two words|" ]'
 ck "prefix is compatdata/pfx, created" 'grep -qx "TITANIA_PREFIX=$C/pfx" "$T/o" && [ -d "$C/pfx/drive_c" ]'
 ck "Steam variables passed through" 'grep -qx "SteamAppId=123" "$T/o" && grep -qx "STEAM_COMPAT_DATA_PATH=$C" "$T/o"'
 ck "32-bit runtime of the tool named" '[ ! -x "$P/titania/i386/titania" ] || grep -qx "TITANIA32=$F/titania/i386/titania" "$T/o"'

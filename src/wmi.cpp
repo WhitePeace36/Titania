@@ -538,9 +538,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
-               ieq(cls, "AntiVirusProduct") || ieq(cls, "FirewallProduct") || ieq(cls, "AntiSpywareProduct") || ieq(cls, "Win32_QuickFixEngineering") ||
-               ieq(cls, "Win32_Battery") || ieq(cls, "MSAcpi_ThermalZoneTemperature") || ieq(cls, "Win32_PnPSignedDriver")) {
-        /* known classes without instances here */
+               ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver")) {
+        /* known CIMV2 classes without instances here */
     } else { object unk; out.push_back(std::move(unk)); }   /* marker: unknown class */
 }
 
@@ -1849,9 +1848,17 @@ class Services final : public tt::Com<Services, IWbemServices> {
     HRESULT run_objects(const query &q, std::vector<object> &out)
     {
         std::vector<object> all;
-        if (cimv2_) collect(q.cls, all);
-        else if (!ieq(q.cls, "AntiVirusProduct") && !ieq(q.cls, "FirewallProduct") && !ieq(q.cls, "AntiSpywareProduct") &&
-                 !ieq(q.cls, "MSAcpi_ThermalZoneTemperature")) return WBEM_E_INVALID_CLASS;
+        if (cimv2_) {
+            collect(q.cls, all);
+        } else if (ieq(ns_, "root\\SecurityCenter") || ieq(ns_, "root\\SecurityCenter2")) {
+            if (!ieq(q.cls, "AntiVirusProduct") && !ieq(q.cls, "FirewallProduct") && !ieq(q.cls, "AntiSpywareProduct"))
+                return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\wmi")) {
+            if (!ieq(q.cls, "MSAcpi_ThermalZoneTemperature"))
+                return WBEM_E_INVALID_CLASS;
+        } else {
+            return WBEM_E_INVALID_CLASS;
+        }
         if (all.size() == 1 && all[0].cls.empty()) { TT_TRACE("wmi: unknown class %s\n", q.cls.c_str()); return WBEM_E_INVALID_CLASS; }
         for (auto &o : all) {
             o.ns = ns_;
@@ -2589,6 +2596,7 @@ public:
         /* "ROOT\CIMV2", "\\.\root\cimv2", "\\HOST\root\cimv2" */
         if (!ns.compare(0, 2, "\\\\")) { size_t s = ns.find('\\', 2); ns = s == std::string::npos ? "" : ns.substr(s + 1); }
         while (!ns.empty() && ns.front() == '\\') ns.erase(ns.begin());
+        while (!ns.empty() && ns.back() == '\\') ns.pop_back();
         TT_TRACE("wmi: connect %s\n", ns.c_str());
         bool cimv2 = ieq(ns, "root\\cimv2");
         if (!cimv2 && !ieq(ns, "root\\wmi") && !ieq(ns, "root\\SecurityCenter2") && !ieq(ns, "root\\SecurityCenter") && !ieq(ns, "root"))

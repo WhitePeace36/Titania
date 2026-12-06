@@ -2496,7 +2496,7 @@ static void test_topic373_elf_mapped_and_heapsize(void)
     GetSystemInfo(&si);
     MEMORY_BASIC_INFORMATION mbi;
     int saw_elf_mapped = 0, bad_elf_image = 0, bad_nonpe_image = 0, saw_pe_image = 0;
-    void *elf_ro_base = NULL;
+    int bad_rwx_anon = 0, bad_host_elf_name = 0;
     BYTE *cur = (BYTE *)si.lpMinimumApplicationAddress;
     BYTE *lim = (BYTE *)si.lpMaximumApplicationAddress;
     while (cur < lim && VirtualQuery(cur, &mbi, sizeof mbi) == sizeof mbi) {
@@ -2513,9 +2513,19 @@ static void test_topic373_elf_mapped_and_heapsize(void)
                     if (is_elf) bad_elf_image++;
                     else if (!is_mz) bad_nonpe_image++;
                     else saw_pe_image++;
-                } else if (mbi.Type == MEM_MAPPED && is_elf) {
+                } else if (is_elf) {
                     saw_elf_mapped++;
-                    if (mbi.Protect == PAGE_READONLY) elf_ro_base = mbi.BaseAddress;
+                }
+            }
+            if (mbi.Type == MEM_PRIVATE && (mbi.Protect & 0xFF) == PAGE_EXECUTE_READWRITE)
+                bad_rwx_anon++;
+            if (mbi.Type == MEM_MAPPED || mbi.Type == MEM_IMAGE) {
+                WCHAR mfn[512] = { 0 };
+                if (GetMappedFileNameW(GetCurrentProcess(), mbi.BaseAddress, mfn, 512) > 0) {
+                    const WCHAR *bn = wcsrchr(mfn, L'\\');
+                    bn = bn ? bn + 1 : mfn;
+                    if (wcsstr(bn, L"libc.so") || wcsstr(bn, L"ld-linux") || !_wcsicmp(bn, L"titania"))
+                        bad_host_elf_name++;
                 }
             }
         }
@@ -2524,21 +2534,114 @@ static void test_topic373_elf_mapped_and_heapsize(void)
         cur = (BYTE *)next;
     }
     CHECK(saw_pe_image >= 2);
-    CHECK(saw_elf_mapped >= 1);
+    CHECK(saw_elf_mapped == 0);
     CHECK(bad_elf_image == 0);
     CHECK(bad_nonpe_image == 0);
+    CHECK(bad_rwx_anon == 0);
+    CHECK(bad_host_elf_name == 0);
 
-    /* M1 (Topic 373 review): VirtualQuery on a PAGE_GUARD host file mapping must NOT trip/consume PAGE_GUARD */
-    CHECK(elf_ro_base != NULL);
-    if (elf_ro_base) {
-        DWORD oldp = 0, oldp2 = 0;
-        if (VirtualProtect(elf_ro_base, 0x1000, PAGE_READONLY | PAGE_GUARD, &oldp)) {
-            MEMORY_BASIC_INFORMATION g1 = { 0 }, g2 = { 0 };
-            CHECK(VirtualQuery(elf_ro_base, &g1, sizeof g1) == sizeof g1);
-            CHECK(g1.State == MEM_COMMIT && g1.Type == MEM_MAPPED && g1.Protect == (PAGE_READONLY | PAGE_GUARD));
-            CHECK(VirtualQuery(elf_ro_base, &g2, sizeof g2) == sizeof g2);
-            CHECK(g2.State == MEM_COMMIT && g2.Type == MEM_MAPPED && g2.Protect == (PAGE_READONLY | PAGE_GUARD));
-            CHECK(VirtualProtect(elf_ro_base, 0x1000, oldp, &oldp2));
+    /* M1 (Topic 373 review): VirtualQuery on a PAGE_GUARD mapped file must NOT trip/consume PAGE_GUARD */
+    {
+        HANDLE hmap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, NULL);
+        CHECK(hmap != NULL);
+        if (hmap) {
+            void *mv = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0x1000);
+            CHECK(mv != NULL);
+            if (mv) {
+                DWORD oldp = 0, oldp2 = 0;
+                CHECK(VirtualProtect(mv, 0x1000, PAGE_READONLY | PAGE_GUARD, &oldp));
+                MEMORY_BASIC_INFORMATION g1 = { 0 }, g2 = { 0 };
+                CHECK(VirtualQuery(mv, &g1, sizeof g1) == sizeof g1);
+                CHECK(g1.State == MEM_COMMIT && g1.Type == MEM_MAPPED && g1.Protect == (PAGE_READONLY | PAGE_GUARD));
+                CHECK(VirtualQuery(mv, &g2, sizeof g2) == sizeof g2);
+                CHECK(g2.State == MEM_COMMIT && g2.Type == MEM_MAPPED && g2.Protect == (PAGE_READONLY | PAGE_GUARD));
+                CHECK(VirtualProtect(mv, 0x1000, oldp, &oldp2));
+                UnmapViewOfFile(mv);
+            }
+            CloseHandle(hmap);
+        }
+    }
+
+    /* Topic 438 (P1-3): NtProtectVirtualMemory exact NTSTATUS parity + upper-bound check */
+    {
+        typedef NTSTATUS (WINAPI *npvm_t)(HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+        npvm_t pNtProtectVirtualMemory = (npvm_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtProtectVirtualMemory");
+        CHECK(pNtProtectVirtualMemory != NULL);
+        if (pNtProtectVirtualMemory) {
+            HANDLE self = GetCurrentProcess();
+            /* 1. Unallocated address -> STATUS_CONFLICTING_ADDRESSES (0xC0000018), Win32 ERROR_INVALID_ADDRESS */
+            void *r1 = VirtualAlloc(NULL, 0x20000, MEM_RESERVE, PAGE_READWRITE);
+            CHECK(r1 != NULL);
+            if (r1) {
+                VirtualFree(r1, 0, MEM_RELEASE);
+                void *pb = r1; SIZE_T ps = 0x1000; ULONG oldp = 0;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), (NTSTATUS)0xC0000018);
+                SetLastError(0);
+                DWORD wold = 0;
+                CHECK(!VirtualProtect(r1, 0x1000, PAGE_READONLY, &wold) && GetLastError() == ERROR_INVALID_ADDRESS);
+            }
+            /* 2. Uncommitted MEM_RESERVE pages -> STATUS_NOT_COMMITTED (0xC000002D), Win32 ERROR_INVALID_ADDRESS */
+            void *res = VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_READWRITE);
+            CHECK(res != NULL);
+            if (res) {
+                void *pb = res; SIZE_T ps = 0x1000; ULONG oldp = 0;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), (NTSTATUS)0xC000002D);
+                SetLastError(0);
+                DWORD wold = 0;
+                CHECK(!VirtualProtect(res, 0x1000, PAGE_READONLY, &wold) && GetLastError() == ERROR_INVALID_ADDRESS);
+                /* Commit first page only: range spanning committed + reserved -> STATUS_NOT_COMMITTED */
+                CHECK(VirtualAlloc(res, 0x1000, MEM_COMMIT, PAGE_READWRITE) == res);
+                pb = res; ps = 0x2000;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), (NTSTATUS)0xC000002D);
+                /* Range extending past allocation end -> STATUS_CONFLICTING_ADDRESSES */
+                pb = res; ps = 0x20000;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), (NTSTATUS)0xC0000018);
+                VirtualFree(res, 0, MEM_RELEASE);
+            }
+            /* 3. Invalid flNewProtect -> STATUS_INVALID_PAGE_PROTECTION (0xC0000045) */
+            void *cm = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(cm != NULL);
+            if (cm) {
+                void *pb = cm; SIZE_T ps = 0x1000; ULONG oldp = 0;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_NOACCESS | PAGE_GUARD, &oldp), (NTSTATUS)0xC0000045);
+                pb = cm; ps = 0x1000;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, 0x12345678u, &oldp), (NTSTATUS)0xC0000045);
+                VirtualFree(cm, 0, MEM_RELEASE);
+            }
+            /* 4. MEM_MAPPED view exceeding view's alloc_prot -> STATUS_SECTION_PROTECTION (0xC000004E) */
+            HANDLE hm = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, NULL);
+            CHECK(hm != NULL);
+            if (hm) {
+                void *ro_v = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0x1000);
+                CHECK(ro_v != NULL);
+                if (ro_v) {
+                    void *pb = ro_v; SIZE_T ps = 0x1000; ULONG oldp = 0;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READWRITE, &oldp), (NTSTATUS)0xC000004E);
+                    pb = ro_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_READ, &oldp), (NTSTATUS)0xC000004E);
+                    SetLastError(0);
+                    DWORD wold = 0;
+                    CHECK(!VirtualProtect(ro_v, 0x1000, PAGE_READWRITE, &wold) && GetLastError() == ERROR_INVALID_PARAMETER);
+                    UnmapViewOfFile(ro_v);
+                }
+                void *rw_v = MapViewOfFile(hm, FILE_MAP_WRITE, 0, 0, 0x1000);
+                CHECK(rw_v != NULL);
+                if (rw_v) {
+                    void *pb = rw_v; SIZE_T ps = 0x1000; ULONG oldp = 0;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_READWRITE, &oldp), (NTSTATUS)0xC000004E);
+                    /* Downgrading to PAGE_READONLY is allowed */
+                    pb = rw_v; ps = 0x1000;
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READONLY, &oldp), 0);
+                    UnmapViewOfFile(rw_v);
+                }
+                CloseHandle(hm);
+            }
+            /* 5. Upper-bound check (> lpMaximumApplicationAddress) -> STATUS_INVALID_PARAMETER (0xC000000D) */
+            {
+                void *hi = (void *)((ULONG_PTR)si.lpMaximumApplicationAddress + 0x10000);
+                SIZE_T ps = 0x1000; ULONG oldp = 0;
+                CHECK_EQ(pNtProtectVirtualMemory(self, &hi, &ps, PAGE_READONLY, &oldp), (NTSTATUS)0xC000000D);
+            }
         }
     }
 

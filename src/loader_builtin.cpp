@@ -633,6 +633,7 @@ void *tt_loader::make_stub(const char *dll, const char *func)
         else {
             if (pool_fd >= 0) close(pool_fd);   /* (the full pool stays mapped: its stubs are in use) */
             pool = (uint8_t *)x; pool_fd = fd; cap = n; used = 0;
+            tt_vm_hide_range(pool, cap);
         }
     }
     uint8_t *wpage = NULL;
@@ -671,6 +672,7 @@ void *tt_loader::make_stub(const char *dll, const char *func)
 #endif
     if (!no_memfd) munmap(wpage, page);
     else if (mprotect(p, page, PROT_READ | PROT_EXEC)) { munmap(p, page); free(si); return NULL; }
+    else tt_vm_hide_range(p, page);
     return p;
 }
 

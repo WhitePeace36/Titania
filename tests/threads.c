@@ -1499,6 +1499,130 @@ static int topic373_nt_thread_parity_tests(void)
 #undef NCHECK
     return tfails;
 }
+/* Topic 438 (P2-4): _beginthreadex/_beginthread Win32StartAddress parity (in-image, never host ELF)
+ * and CreateThread -> NtCreateThreadEx call layering. */
+static unsigned __stdcall t438_crt_worker(void *arg)
+{
+    HANDLE ev = (HANDLE)arg;
+    WaitForSingleObject(ev, 5000);
+    return 0x438u;
+}
+static void __cdecl t438_bt_worker(void *arg)
+{
+    HANDLE ev = (HANDLE)arg;
+    WaitForSingleObject(ev, 5000);
+}
+static DWORD WINAPI t438_ct_worker(void *arg) { return (DWORD)(ULONG_PTR)arg + 1; }
+static volatile LONG t438_ntcte_hits;
+static BYTE t438_orig_bytes[16];
+static void *t438_ntcte_addr;
+typedef LONG (WINAPI *t438_ntcte_t)(HANDLE *, DWORD, void *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
+static LONG WINAPI t438_ntcte_hook(HANDLE *out, DWORD access, void *oa, HANDLE proc, void *start, void *arg,
+                                   ULONG flags, SIZE_T zb, SIZE_T stack, SIZE_T max_stack, void *attrs)
+{
+    InterlockedIncrement(&t438_ntcte_hits);
+    /* Temporarily restore original bytes to call through (single-threaded test section) */
+    DWORD op = 0;
+    VirtualProtect(t438_ntcte_addr, 16, PAGE_EXECUTE_READWRITE, &op);
+    memcpy(t438_ntcte_addr, t438_orig_bytes, 16);
+    FlushInstructionCache(GetCurrentProcess(), t438_ntcte_addr, 16);
+    LONG st = ((t438_ntcte_t)t438_ntcte_addr)(out, access, oa, proc, start, arg, flags, zb, stack, max_stack, attrs);
+    VirtualProtect(t438_ntcte_addr, 16, op, &op);
+    return st;
+}
+static int topic438_thread_parity_tests(void)
+{
+    int tfails = 0;
+#define T4CHECK(c) do { if (!(c)) { printf("FAIL topic438 line %d: %s\n", __LINE__, #c); tfails++; } } while (0)
+    typedef LONG (WINAPI *ntqit_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    ntqit_t pNtQIT = (ntqit_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    HMODULE crt = LoadLibraryA("ucrtbase.dll");
+    uintptr_t (__cdecl *p_btex)(void *, unsigned, unsigned (__stdcall *)(void *), void *, unsigned, unsigned *) =
+        (void *)GetProcAddress(crt, "_beginthreadex");
+    uintptr_t (__cdecl *p_bt)(void (__cdecl *)(void *), unsigned, void *) =
+        (void *)GetProcAddress(crt, "_beginthread");
+    T4CHECK(pNtQIT != NULL && p_btex != NULL && p_bt != NULL);
+    HMODULE self_mod = GetModuleHandleA(NULL);
+    HANDLE hold = CreateEventA(NULL, TRUE, FALSE, NULL);
+    T4CHECK(self_mod && hold);
+    if (pNtQIT && p_btex && p_bt && hold) {
+        /* 1. _beginthreadex: ThreadQuerySetWin32StartAddress must equal t438_crt_worker (in-image MEM_IMAGE) */
+        unsigned tid = 0;
+        HANDLE h = (HANDLE)p_btex(NULL, 0, t438_crt_worker, hold, 0, &tid);
+        T4CHECK(h != NULL && tid != 0);
+        if (h) {
+            void *sa = NULL; ULONG ret = 0;
+            T4CHECK(pNtQIT(h, 9 /* ThreadQuerySetWin32StartAddress */, &sa, sizeof sa, &ret) == 0);
+            T4CHECK(sa == (void *)t438_crt_worker);
+            MEMORY_BASIC_INFORMATION mbi = { 0 };
+            T4CHECK(VirtualQuery(sa, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.AllocationBase == (void *)self_mod);
+            SetEvent(hold);
+            T4CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0);
+            DWORD ec = 0; T4CHECK(GetExitCodeThread(h, &ec) && ec == 0x438u);
+            CloseHandle(h);
+        }
+        /* 2. _beginthread: ThreadQuerySetWin32StartAddress must equal t438_bt_worker (in-image) */
+        ResetEvent(hold);
+        uintptr_t bh = p_bt(t438_bt_worker, 0, hold);
+        T4CHECK(bh != (uintptr_t)-1 && bh != 0);
+        if (bh && bh != (uintptr_t)-1) {
+            void *sa = NULL; ULONG ret = 0;
+            T4CHECK(pNtQIT((HANDLE)bh, 9, &sa, sizeof sa, &ret) == 0);
+            T4CHECK(sa == (void *)t438_bt_worker);
+            SetEvent(hold);
+            Sleep(50);
+        }
+    }
+    if (hold) CloseHandle(hold);
+
+    /* 3. CreateThread -> CreateRemoteThreadEx -> ntdll!NtCreateThreadEx layering:
+     * patching ntdll!NtCreateThreadEx must intercept CreateThread calls */
+    t438_ntcte_addr = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateThreadEx");
+    T4CHECK(t438_ntcte_addr != NULL);
+    if (t438_ntcte_addr) {
+        memcpy(t438_orig_bytes, t438_ntcte_addr, 16);
+        DWORD op = 0;
+        T4CHECK(VirtualProtect(t438_ntcte_addr, 16, PAGE_EXECUTE_READWRITE, &op));
+        BYTE patch[16];
+        memset(patch, 0x90, sizeof patch);
+#ifdef _WIN64
+        /* mov rax, imm64 ; jmp rax */
+        patch[0] = 0x48; patch[1] = 0xB8;
+        ULONG_PTR dst = (ULONG_PTR)(void *)t438_ntcte_hook;
+        memcpy(patch + 2, &dst, 8);
+        patch[10] = 0xFF; patch[11] = 0xE0;
+#else
+        /* mov eax, imm32 ; jmp eax */
+        patch[0] = 0xB8;
+        ULONG_PTR dst = (ULONG_PTR)(void *)t438_ntcte_hook;
+        memcpy(patch + 1, &dst, 4);
+        patch[5] = 0xFF; patch[6] = 0xE0;
+#endif
+        t438_ntcte_hits = 0;
+        memcpy(t438_ntcte_addr, patch, 16);
+        FlushInstructionCache(GetCurrentProcess(), t438_ntcte_addr, 16);
+        VirtualProtect(t438_ntcte_addr, 16, op, &op);
+
+        DWORD tid = 0;
+        HANDLE ct = CreateThread(NULL, 0, t438_ct_worker, (void *)(ULONG_PTR)99, 0, &tid);
+        /* Ensure original bytes are restored even if hook wasn't hit */
+        if (t438_ntcte_hits == 0) {
+            VirtualProtect(t438_ntcte_addr, 16, PAGE_EXECUTE_READWRITE, &op);
+            memcpy(t438_ntcte_addr, t438_orig_bytes, 16);
+            FlushInstructionCache(GetCurrentProcess(), t438_ntcte_addr, 16);
+            VirtualProtect(t438_ntcte_addr, 16, op, &op);
+        }
+        T4CHECK(t438_ntcte_hits == 1);
+        T4CHECK(ct != NULL && tid != 0);
+        if (ct) {
+            T4CHECK(WaitForSingleObject(ct, 5000) == WAIT_OBJECT_0);
+            DWORD ec = 0; T4CHECK(GetExitCodeThread(ct, &ec) && ec == 100);
+            CloseHandle(ct);
+        }
+    }
+#undef T4CHECK
+    return tfails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
     if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
@@ -1532,6 +1656,7 @@ int main(int argc, char **argv) {
     if (beginthread_tests()) ok = 0;
     if (ntdll_thread_start_tests()) ok = 0;
     if (topic373_nt_thread_parity_tests()) ok = 0;
+    if (topic438_thread_parity_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

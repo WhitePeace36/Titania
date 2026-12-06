@@ -954,7 +954,8 @@ static void *thread_trampoline(void *p)
                         thread_start_at(ic);
                     }
                 }
-                code = tt_call_entry(start, arg, TT_ENTRY_THREAD);
+                code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
+                if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
             }
         } else {
             extern void tt_syscall_pc_set(uintptr_t pc);
@@ -1013,7 +1014,7 @@ static void *thread_trampoline(void *p)
 extern tt_object *tt_thread_object_new(tt_thread *t);
 
 /* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5) */
-static HANDLE create_thread(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err)
+HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err)
 {
     auto fail = [err](DWORD e) { if (err) *err = e; else tt_set_last_error(e); return (HANDLE)NULL; };
     /* The host side of a thread start (memory, object, handle; then the host thread) runs in no-suspend
@@ -1099,16 +1100,21 @@ static HANDLE create_thread(SIZE_T stack, DWORD (WINAPI *start)(void *), void *a
 }
 static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid)
 {
-    (void)sa;
-    return create_thread(stack, start, arg, flags, tid, NULL);
+    typedef HANDLE (WINAPI *crte_t)(HANDLE, void *, SIZE_T, void *, void *, DWORD, void *, DWORD *);
+    static void *crte_slot_;
+    crte_t const crte = (crte_t)tt_cached_builtin(&crte_slot_, "kernel32", "CreateRemoteThreadEx");
+    return crte((HANDLE)(LONG_PTR)-1, sa, stack, (void *)start, arg, flags, NULL, tid);
 }
 /* a thread of the program started by a thread without a TEB (the error in *err) */
-HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err) { return create_thread(0, (DWORD (WINAPI *)(void *))start, arg, 0, NULL, err); }
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err) { return tt_thread_create_internal(0, (DWORD (WINAPI *)(void *))start, arg, 0, NULL, err); }
 
 /* ------------------------------------------------------------------ entry point */
 
 static const char *exe_path;
 static int exit_status;
+static bool steam_launcher;
+static int steam_target_argc;
+static char **steam_target_argv;
 
 /* A .NET Framework executable (an IL-only image: the loader mapped it without imports or entry point)
  * starts as on Windows, in the shim mscoree.dll's _CorExeMain, which picks the runtime the program
@@ -1250,10 +1256,22 @@ static void *win_main_thread(void *p)
         extern void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len);   /* security.cpp: UAC */
         tt_token_main_image(m->win_path, man, ml);
     }
+    if (steam_launcher) {
+        extern void tt_steam_bridge_setup_launcher(const char *unix_exe);
+        tt_steam_bridge_setup_launcher(steam_target_argc > 0 ? steam_target_argv[0] : NULL);
+        free(m->win_path);
+        m->win_path = tt_u2w("C:\\Program Files (x86)\\Steam\\steam.exe", -1);
+        snprintf(m->name, sizeof m->name, "steam.exe");
+        if (char *su = tt_win_to_unix("C:\\Program Files (x86)\\Steam\\steam.exe")) {
+            struct stat sst;
+            if (!stat(su, &sst) && S_ISREG(sst.st_mode)) { free(m->unix_path); m->unix_path = su; }
+            else free(su);
+        }
+    }
     { extern void tt_proclist_register(void); tt_proclist_register(); }
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
-    { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
+    if (!steam_launcher) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
     /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread (no DllMain, no TLS callback), as on Windows,
      * where the image is mapped and the thread waits at RtlUserThreadStart with the entry point in rcx (eax) and the
      * PEB in rdx (ebx). The parent may read and change that context (launchers, injectors); a changed one is where
@@ -1275,6 +1293,10 @@ static void *win_main_thread(void *p)
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
     if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
     else tt_process_attach_all();
+    if (steam_launcher) {
+        extern int tt_steam_launcher_main(int argc, char **argv);
+        tt_exit_process((UINT)tt_steam_launcher_main(steam_target_argc, steam_target_argv));
+    }
     extern int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base, m->unix_path)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
     { extern void tt_sched_process_start(void); tt_sched_process_start(); }   /* the Task Scheduler's session start (src/taskschd_engine.cpp) */
@@ -1560,6 +1582,23 @@ int main(int argc, char **argv)
             extern bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, size_t n, bool restore);
             char buf[PATH_MAX], pfx[PATH_MAX], stub[PATH_MAX + 64];
             const char *p = prefix_path(buf, sizeof buf);
+            if (!strcasecmp(argv[ai + 1], "steam") || !strcasecmp(argv[ai + 1], "steam.exe")) {
+                int ti = ai + 2;
+                if (ti < argc && !strcmp(argv[ti], "--")) ti++;
+                if (ti >= argc) { fprintf(stderr, "usage: titania --builtin steam [--] program.exe [ARGS...]\n"); return 2; }
+                mkdirs(p);
+                if (!realpath(p, pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", p); return 2; }
+                tt_prefix_path(stub, sizeof stub, pfx, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+                if (*stub) mkdirs(stub);
+                tt_builtin_programs_install(pfx);
+                tt_builtin_program_stub(pfx, "hostopen", stub, sizeof stub, true);
+                if (!*stub) { fprintf(stderr, "titania: the prefix's path is too long: %s\n", pfx); return 2; }
+                steam_launcher = true;
+                steam_target_argc = argc - ti;
+                steam_target_argv = argv + ti;
+                exe_path = strdup(stub);
+                break;
+            }
             if (!tt_builtin_program_stub(p, argv[ai + 1], stub, sizeof stub, false)) {
                 fprintf(stderr, "titania: no builtin program is called %s\n", argv[ai + 1]);
                 return 2;
@@ -1643,7 +1682,7 @@ int main(int argc, char **argv)
     }
     if (getenv("TITANIA_DEBUG")) tt_debug = atoi(getenv("TITANIA_DEBUG"));
     (void)tt_process::tt_log_fd();   /* pre-open TITANIA_LOG at startup so signal handlers never call getenv()/open() */
-    if (ai >= argc) {
+    if (!steam_launcher && ai >= argc) {
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
                         "       titania --native-path WINPATH (the Linux path of a Windows path in TITANIA_PREFIX)\n"
@@ -1654,7 +1693,7 @@ int main(int argc, char **argv)
                         "       titania --install-vcredist [PFX] (install Microsoft's Visual C++ runtime into PFX)\n"
                         "       titania --install-redist IDS|all [PFX] (install the named redistributables into PFX)\n"
                         "       titania --list-redist [PFX]     (the redistributables Titania can install, and their state in PFX)\n"
-                        "       titania --builtin NAME [ARGS]   (run a builtin program: msiexec, regsvr32, explorer, netsh, schtasks, hostopen)\n"
+                        "       titania --builtin NAME [ARGS]   (run a builtin program: msiexec, regsvr32, explorer, netsh, schtasks, hostopen, steam)\n"
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
                         "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"
@@ -1662,6 +1701,8 @@ int main(int argc, char **argv)
                         "     libraries; TITANIA_FFMPEG=0: none), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }
+    int launcher = 0;
+    if (!steam_launcher) {
     if (char *u = wine_cli_dos_program(argv[ai])) argv[ai] = u;   /* the program stays allocated for the process */
     exe_path = argv[ai];
     /* a Windows Installer package runs in msiexec.exe (the builtin stub in the prefix's system32) */
@@ -1703,7 +1744,6 @@ int main(int argc, char **argv)
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
      * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; with BattlEye on, the
      * default, and a BattlEye runtime). The original's path goes along as a Z: path */
-    int launcher = 0;
     {
         extern int tt_anticheat_launcher(const char *unix_exe);
         extern void tt_anticheat_main_program(int kind);
@@ -1741,6 +1781,7 @@ int main(int argc, char **argv)
     }
     run_in_other_runtime(argv, exe_path);
     if (launcher == 2) eos_bootstrapper_as_preloader(argv);   /* the image stays in this runtime */
+    }
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */
@@ -1777,7 +1818,15 @@ int main(int argc, char **argv)
     peb_init();
     tt_spawn_child_init();
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
-    tt_init_environment(argc - ai, argv + ai, exe_path);
+    if (steam_launcher) {
+        char *sargv[2] = { (char *)"C:\\Program Files (x86)\\Steam\\steam.exe", NULL };
+        tt_init_environment(1, sargv, exe_path);
+        free(tt_argv[0]); tt_argv[0] = strdup("C:\\Program Files (x86)\\Steam\\steam.exe");
+        free(tt_cmdline_a); tt_cmdline_a = strdup("\"C:\\Program Files (x86)\\Steam\\steam.exe\"");
+        free(tt_cmdline_w); tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+    } else {
+        tt_init_environment(argc - ai, argv + ai, exe_path);
+    }
     /* a redistributable's installer (src/redist.cpp sets this for the installers it runs; their children inherit it):
      * the command line the program parses and its temp directories, into the install's log (its stderr) */
     if (const char *rl = getenv("TITANIA_REDIST_CMDLINE_LOG"); rl && !strcmp(rl, "1")) {

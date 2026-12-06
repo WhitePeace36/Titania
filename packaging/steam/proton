@@ -261,11 +261,19 @@ session() {   # shared: one more program of this prefix; exclusive first: wait f
     if [ "$w" = 0 ]; then flock -s 9; else flock -s -w "$w" 9 || log "cannot share the prefix lock: starting anyway"; fi
 }
 
+use_steam_parent() {
+    case $verb in waitforexitandrun|run) ;; *) return 1 ;; esac
+    [ "${PROTON_DISABLE_LSTEAMCLIENT:-0}" != 0 ] && return 1
+    [ -n "${SteamAppId:-}" ] || [ -n "${SteamGameId:-}" ] || [ -n "${STEAM_COMPAT_APP_ID:-}" ] || [ -n "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-}" ]
+}
 run() {
     [ $# -gt 0 ] || { log "$verb: no program given"; exit 1; }
     wine_name "$1" >/dev/null && wine_program "$@"   # a Wine program name (umu passes them on)
     exe=$(to_native "$1") || exit 1
     shift
+    if use_steam_parent; then
+        exec "$titania" --builtin steam -- "$exe" "$@"
+    fi
     exec "$titania" -- "$exe" "$@"
 }
 

@@ -2833,6 +2833,12 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
+        /* Never expose non-PE host Linux ELFs or Titania internal runtime pools (hidden as MEM_FREE
+         * by tt_virtual_query) or private memory through /proc/self/maps. */
+        struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
+        DWORD vq_err = 0;
+        if (!tt_virtual_query(addr, &mbi, sizeof mbi, &vq_err) || mbi.state == 0x10000 /* MEM_FREE */ || mbi.type == 0x20000 /* MEM_PRIVATE */)
+            return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
         FILE *f = fopen("/proc/self/maps", "r");
         char line[4096];
         while (f && fgets(line, sizeof line, f)) {
@@ -2893,16 +2899,72 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     }
     return TRUE;
 }
+/* Resolve ntdll!NtCreateThreadEx through the loaded in-image ntdll export table (cached once loaded,
+ * since builtin ntdll is never unloaded) so hooks placed on NtCreateThreadEx observe CreateThread /
+ * CreateRemoteThreadEx calls, matching Windows's call layering. Slow path is noinline ms_abi to avoid
+ * XMM6-15 spills on CreateThread's hot path. */
+static __attribute__((noinline)) WINAPI void *resolve_nt_create_thread_ex(void **slot)
+{
+    tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
+    if (nt) {
+        if (void *p = tt_get_proc_address(nt, "NtCreateThreadEx", 0)) {
+            __atomic_store_n(slot, p, __ATOMIC_RELEASE);
+            return p;
+        }
+    }
+    return tt_builtin_lookup("ntdll", "NtCreateThreadEx");
+}
+static __attribute__((noinline, cold)) WINAPI BOOL check_same_process(HANDLE p)
+{
+    typedef DWORD (WINAPI *gpid_t)(HANDLE);
+    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
+    return gpid(p) == (DWORD)getpid();
+}
 /* only into the current process: there is no way to start a thread inside another Titania */
 static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
 {
     (void)attrs;
-    typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
-    if (gpid(p) != (DWORD)getpid()) return (HANDLE)(ULONG_PTR)set_error_ret(ERROR_ACCESS_DENIED, 0);
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *);
-    static void *ct_slot_; ct_t const ct = (ct_t)tt_cached_builtin(&ct_slot_, "kernel32", "CreateThread");
-    return ct(sa, stack, start, param, flags, tid);
+    if (__builtin_expect(p != (HANDLE)(LONG_PTR)-1, 0) && !check_same_process(p))
+        return (HANDLE)(ULONG_PTR)set_error_ret(ERROR_ACCESS_DENIED, 0);
+    struct sec_attr_ { DWORD len; void *sd; BOOL inherit; };
+    struct oa_ { ULONG len; HANDLE root; void *name; ULONG attrs; void *sd, *sqos; };
+    struct cid_ { HANDLE proc, thr; };
+    struct ps_attr_ { ULONG_PTR attr; SIZE_T size; void *val; SIZE_T *ret; };
+    struct ps_list_ { SIZE_T total; ps_attr_ a[1]; };
+    typedef NTSTATUS (WINAPI *nt_cte_t)(HANDLE *, DWORD, const oa_ *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, ps_list_ *);
+    static void *nt_cte_slot_;
+    void *fn = __atomic_load_n(&nt_cte_slot_, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!fn, 0)) fn = resolve_nt_create_thread_ex(&nt_cte_slot_);
+    oa_ oa = {};
+    const oa_ *oap = NULL;
+    if (sa) {
+        sec_attr_ *s = (sec_attr_ *)sa;
+        if (s->inherit) { oa.len = sizeof oa; oa.attrs = 2 /* OBJ_INHERIT */; oap = &oa; }
+    }
+    cid_ cid = {};
+    ps_list_ al = {};
+    ps_list_ *alp = NULL;
+    if (tid) {
+        al.total = sizeof al;
+        al.a[0].attr = 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */;
+        al.a[0].size = sizeof cid;
+        al.a[0].val = &cid;
+        al.a[0].ret = NULL;
+        alp = &al;
+    }
+    ULONG nt_flags = (flags & 4u /* CREATE_SUSPENDED */) ? 1u : 0u;
+    SIZE_T commit = (flags & 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? 0 : stack;
+    SIZE_T reserve = (flags & 0x10000u) ? stack : 0;
+    HANDLE h = NULL;
+    NTSTATUS st = ((nt_cte_t)fn)(&h, 0x1FFFFFu /* THREAD_ALL_ACCESS */, oap, p, start, param, nt_flags, 0, commit, reserve, alp);
+    if (__builtin_expect(st < 0, 0)) {
+        typedef ULONG (WINAPI *conv_t)(NTSTATUS);
+        static void *conv_slot_; conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
+        tt_set_last_error(conv(st));
+        return NULL;
+    }
+    if (tid) *tid = (DWORD)(ULONG_PTR)cid.thr;
+    return h;
 }
 static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, DWORD *tid)
 { return tt_CreateRemoteThreadEx(p, sa, stack, start, param, flags, NULL, tid); }

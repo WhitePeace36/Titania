@@ -127,6 +127,48 @@ int main(int argc, char **argv)
         CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", 0, KEY_READ | KEY_WOW64_32KEY, &k));
         CHECK(get_sz(k, L"InstallPath", v, sizeof v) && !wcscmp(v, L"C:\\Steam2"));
         RegCloseKey(k);
+    } else if (!strcmp(argv[1], "parent")) {
+        /* Topic 438 (P0-2): launched via `titania --builtin steam -- steambridge.exe parent [exitcode]`:
+         * verify InheritedFromUniqueProcessId is a Windows steam.exe parent with ActiveProcess\pid == ppid. */
+        typedef LONG (WINAPI *ntqip_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+        typedef BOOL (WINAPI *qfpn_t)(HANDLE, DWORD, LPWSTR, DWORD *);
+        ntqip_t pNtQIP = (ntqip_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+        qfpn_t pQFPN = (qfpn_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueryFullProcessImageNameW");
+        CHECK(pNtQIP && pQFPN, "missing NtQueryInformationProcess or QueryFullProcessImageNameW");
+        struct { ULONG_PTR ExitStatus; void *Peb; ULONG_PTR Aff; LONG Prio; ULONG_PTR Pid; ULONG_PTR Ppid; } pbi = { 0 };
+        ULONG rlen = 0;
+        CHECK(pNtQIP && pNtQIP(GetCurrentProcess(), 0 /* ProcessBasicInformation */, &pbi, sizeof pbi, &rlen) == 0 && pbi.Ppid > 1, "pbi ppid=%lu", (unsigned long)pbi.Ppid);
+        DWORD ppid = (DWORD)pbi.Ppid;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
+        CHECK(hp != NULL, "OpenProcess(ppid=%lu) failed (%lu)", ppid, GetLastError());
+        if (hp) {
+            wchar_t win_img[MAX_PATH] = { 0 };
+            DWORD wlen = MAX_PATH;
+            CHECK(pQFPN(hp, 0, win_img, &wlen) && !_wcsicmp(win_img, L"C:\\Program Files (x86)\\Steam\\steam.exe"),
+                  "QueryFullProcessImageNameW=%ls", win_img);
+            BYTE ntbuf[1024] = { 0 };
+            ULONG ntlen = 0;
+            CHECK(pNtQIP(hp, 27 /* ProcessImageFileName */, ntbuf, sizeof ntbuf, &ntlen) == 0, "NtQIP(27) failed");
+            struct { USHORT Len, Max; wchar_t *Buf; } *us = (void *)ntbuf;
+            const wchar_t *suffix = L"\\Program Files (x86)\\Steam\\steam.exe";
+            size_t slen = wcslen(suffix), ulen = us->Len / 2;
+            CHECK(us->Buf && ulen >= slen && !wcsncmp(us->Buf, L"\\Device\\HarddiskVolume", 22) &&
+                  !_wcsicmp(us->Buf + ulen - slen, suffix),
+                  "ProcessImageFileName=%ls", us->Buf ? us->Buf : L"(null)");
+            CloseHandle(hp);
+        }
+        LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
+        CHECK(!r, "ActiveProcess missing (%ld)", r);
+        if (!r) {
+            DWORD pid = 0, t = 0, n = sizeof pid;
+            CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &n) && t == REG_DWORD && pid == ppid,
+                  "ActiveProcess pid=%lu, want ppid=%lu", pid, ppid);
+            RegCloseKey(k);
+        }
+        if (argc > 3) CHECK(!strcmp(argv[3], "arg with spaces"), "arg3=%s", argv[3]);
+        if (!fails) printf("STEAMBRIDGE OK\n");
+        if (fails) return 1;
+        return argc > 2 ? atoi(argv[2]) : 0;
     } else if (!strcmp(argv[1], "load-fails") && argc > 2) {
         /* re-check N3: a Windows Steam client that could not be redirected (no lsteamclient) keeps failing on an import
          * DLL Titania lacks instead of running its real code on stubs */

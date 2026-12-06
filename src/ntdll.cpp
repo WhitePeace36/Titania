@@ -2468,7 +2468,7 @@ static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *si
     /* (bug: every failure was STATUS_INVALID_PAGE_PROTECTION) */
     return tt_virtual_free(req_base, n, type);
 }
-static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
+static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, void **tr_base, SIZE_T *tr_size)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(base, sizeof *base, &pst) ||
@@ -2479,7 +2479,12 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
     SIZE_T req_size = 0;
     memcpy(&req_base, base, sizeof req_base);
     memcpy(&req_size, size, sizeof req_size);
-    if (!req_size || (uintptr_t)req_base + req_size < (uintptr_t)req_base ||
+    *tr_base = req_base;
+    *tr_size = req_size;
+    extern uintptr_t tt_max_app_address(void);
+    uintptr_t max = tt_max_app_address();
+    if (!req_size || (uintptr_t)req_base > max || req_size > max - (uintptr_t)req_base + 1 ||
+        (uintptr_t)req_base + req_size < (uintptr_t)req_base ||
         (uintptr_t)req_base + req_size > ~(uintptr_t)0 - 0xFFFul)
         return ST_INVALID_PARAMETER;
     extern bool tt_valid_protect_prot(DWORD p);   /* kernel32_vm.cpp */
@@ -2498,9 +2503,8 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
         out_old = (ULONG)o;
     } else {
         DWORD o = 0;
-        DWORD err = tt_virtual_protect((void *)aligned_base, aligned_size, prot, &o);
-        if (err == ERROR_INVALID_PARAMETER) return (NTSTATUS_)0xC0000045;   /* SEC_NO_CHANGE */
-        if (err) return tt_vm_status(err, TT_VM_PROTECT);
+        NTSTATUS st = tt_virtual_protect_nt((void *)aligned_base, aligned_size, prot, &o);
+        if (st) return (NTSTATUS_)st;
         out_old = (ULONG)o;
     }
     if (!pid) {
@@ -2525,7 +2529,7 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
     memcpy(old, &out_old, sizeof out_old);
     return ST_SUCCESS;
 }
-static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, ULONG prot, NTSTATUS_ st, const void *ra)
+static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, void *base, SIZE_T size, ULONG prot, NTSTATUS_ st, const void *ra)
 {
     static int n;
     const void *caller = tt_sud_unwrap_caller(ra);
@@ -2534,13 +2538,16 @@ static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, ULON
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
-    TT_TRACE("NtProtectVirtualMemory(p=%p, prot=%#x) -> %#x from %s\n", p, (unsigned)prot, (unsigned)st, c);
+    TT_TRACE("NtProtectVirtualMemory(h=%p, base=%p, size=%#zx, prot=%#x) -> %#x from %s\n",
+             p, base, (size_t)size, (unsigned)prot, (unsigned)st, c);
 }
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
-    NTSTATUS_ st = nt_protect_virtual_memory(p, base, size, prot, old);
+    void *tr_base = nullptr;
+    SIZE_T tr_size = 0;
+    NTSTATUS_ st = nt_protect_virtual_memory(p, base, size, prot, old, &tr_base, &tr_size);
     if (__builtin_expect(tt_debug && st < 0, 0))
-        trace_protect_vm_fail(p, prot, st, __builtin_return_address(0));
+        trace_protect_vm_fail(p, tr_base, tr_size, prot, st, __builtin_return_address(0));
     return st;
 }
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),

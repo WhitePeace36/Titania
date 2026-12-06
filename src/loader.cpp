@@ -2776,9 +2776,63 @@ uint8_t *relay_pool; size_t relay_used, relay_cap;
 static unsigned ordinal_or(WORD o) { return o; }
 /* the relay's trampoline pools (at most 64 recorded): tt_code_name says "relay" for an address in one */
 static struct { uintptr_t at; size_t n; } relay_pools[64]; static int relay_npools;
+static int relay_pool_fd = -1;
+static bool relay_no_memfd;
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
 static void relay_pool_note(uint8_t *p, size_t n)
 {
     if (relay_npools < 64) { relay_pools[relay_npools] = { (uintptr_t)p, n }; __atomic_store_n(&relay_npools, relay_npools + 1, __ATOMIC_RELEASE); }
+    tt_vm_hide_range(p, n);
+}
+/* W^X relay slot allocation (under relay_lock): pools live in an RX memfd mapping; each trampoline is written
+ * through a temporary RW alias of just its page(s) and unmapped right after, so Titania never leaves anonymous
+ * RWX pages mapped. Fallback without memfd: one page per trampoline, written RW then mprotect'd RX. */
+struct relay_slot { uint8_t *rx, *w, *wmap; size_t wlen; bool is_memfd; };
+static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (!relay_no_memfd && (!relay_pool || relay_used + slot_size > relay_cap)) {
+        size_t cap = 1 << 20;
+        int fd = memfd_create("titania-relay", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+        if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-relay", MFD_CLOEXEC);
+        void *x = MAP_FAILED;
+        if (fd >= 0 && !ftruncate(fd, (off_t)cap)) x = mmap(NULL, cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (x == MAP_FAILED) { if (fd >= 0) close(fd); relay_no_memfd = true; }
+        else {
+            if (relay_pool_fd >= 0) close(relay_pool_fd);   /* full pool stays mapped RX: its trampolines are live */
+            relay_pool = (uint8_t *)x; relay_pool_fd = fd; relay_cap = cap; relay_used = 0;
+            relay_pool_note(relay_pool, relay_cap);
+        }
+    }
+    if (!relay_no_memfd) {
+        size_t off = relay_used & ~(page - 1);
+        size_t delta = relay_used - off;
+        size_t wlen = (delta + slot_size + page - 1) & ~(page - 1);
+        void *m = mmap(NULL, wlen, PROT_READ | PROT_WRITE, MAP_SHARED, relay_pool_fd, (off_t)off);
+        if (m == MAP_FAILED) return false;
+        out->rx = relay_pool + relay_used;
+        out->w = (uint8_t *)m + delta;
+        out->wmap = (uint8_t *)m;
+        out->wlen = wlen;
+        out->is_memfd = true;
+        relay_used += slot_size;
+        return true;
+    }
+    void *m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return false;
+    out->rx = out->w = out->wmap = (uint8_t *)m;
+    out->wlen = page;
+    out->is_memfd = false;
+    return true;
+}
+static bool relay_commit_slot(const relay_slot &s)
+{
+    if (s.is_memfd) { munmap(s.wmap, s.wlen); return true; }
+    if (mprotect(s.wmap, s.wlen, PROT_READ | PROT_EXEC) != 0) { munmap(s.wmap, s.wlen); return false; }
+    relay_pool_note(s.wmap, s.wlen);
+    return true;
 }
 static bool in_relay_pool(const void *a, uintptr_t *off)
 {
@@ -2820,18 +2874,14 @@ struct relay_counter { const char *name; uint64_t n; };
 static std::vector<relay_counter *> relay_counters;
 static void *relay_count_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
-    if (!relay_pool || relay_used + 32 > relay_cap) {
-        relay_cap = 1 << 20; relay_used = 0;
-        relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (relay_pool == MAP_FAILED) { relay_pool = NULL; return target; }
-        relay_pool_note(relay_pool, relay_cap);
-    }
+    relay_slot sl;
+    if (!relay_alloc_slot(32, &sl)) return target;
     char label[160];
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
     relay_counter *rc = new relay_counter{ strdup(label), 0 };
     relay_counters.push_back(rc);
-    uint8_t *t = relay_pool + relay_used; relay_used += 32;
-    uint8_t *c = t;
+    uint8_t *t = sl.rx;
+    uint8_t *c = sl.w;
 #ifdef __x86_64__
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)&rc->n);               /* mov r11, &counter */
@@ -2843,8 +2893,9 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
     uint32_t lo = (uint32_t)(uintptr_t)&rc->n;
     *c++ = 0xF0; *c++ = 0x83; *c++ = 0x05; imm32(lo); *c++ = 1;                 /* lock add dword [counter], 1 */
     *c++ = 0xF0; *c++ = 0x83; *c++ = 0x15; imm32(lo + 4); *c++ = 0;             /* lock adc dword [counter+4], 0 */
-    *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
+    *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)t + (size_t)(c - sl.w) + 4))); /* jmp target */
 #endif
+    if (!relay_commit_slot(sl)) return target;
     relay_cache_add(relay_entry{ target, t, relay_intern(dll), 32 });
     return t;
 }
@@ -2930,17 +2981,13 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
         __atomic_store_n(&tt_relay_ring_on, r != nullptr, __ATOMIC_RELEASE);   /* syscall.cpp records into it from now */
     }
     if (!r) return target;
-    if (!relay_pool || relay_used + 80 > relay_cap) {
-        relay_cap = 1 << 20; relay_used = 0;
-        relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (relay_pool == MAP_FAILED) { relay_pool = NULL; return target; }
-        relay_pool_note(relay_pool, relay_cap);
-    }
+    relay_slot sl;
+    if (!relay_alloc_slot(80, &sl)) return target;
     char label[160];
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
     const char *n = strdup(label);
-    uint8_t *t = relay_pool + relay_used; relay_used += 80;
-    uint8_t *c = t;
+    uint8_t *t = sl.rx;
+    uint8_t *c = sl.w;
 #ifndef __x86_64__   /* x86: ring { u64 idx; names[4096] at 8; tids[4096] at 0x4008 } */
     auto imm32 = [&](uint32_t v) { memcpy(c, &v, 4); c += 4; };
     uint32_t ring = (uint32_t)(uintptr_t)r;
@@ -2953,7 +3000,8 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
     *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
-    *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
+    *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)t + (size_t)(c - sl.w) + 4))); /* jmp target */
+    if (!relay_commit_slot(sl)) return target;
     relay_cache_add(relay_entry{ target, t, relay_intern(dll), 80 });
     return t;
 #endif
@@ -2969,6 +3017,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
+    if (!relay_commit_slot(sl)) return target;
     relay_cache_add(relay_entry{ target, t, relay_intern(dll), 80 });
     return t;
 }

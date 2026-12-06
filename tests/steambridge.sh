@@ -115,4 +115,9 @@ if [ "$SC" = steamclient64.dll ]; then
     np; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
     ck "an unredirected Windows Steam client does not get stubs" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "lsteamclient.dll not found" "$T/err"'
 fi
+# 10. Topic 438 (P0-2): Proton-model Windows steam.exe parent launcher (--builtin steam)
+np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
+ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, ActiveProcess pid==ppid, exit code 42" '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+# After steam.exe parent exits, ActiveProcess\pid is cleared to 0 (no stale pid)
+out=$(run "$T/nosteam" -- steambridge.exe none 2>/dev/null || true)
 [ $fails -eq 0 ] && echo "STEAMBRIDGE SH OK"

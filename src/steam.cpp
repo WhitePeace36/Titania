@@ -30,10 +30,16 @@
 #include "titania.h"
 #include <fcntl.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
 #include <string>
+#include <vector>
+
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+extern bool tt_procinfo_of(DWORD pid, tt_procinfo &out);   /* proclist.cpp */
+bool tt_steam_game(const char *unix_exe);
 
 namespace {
 typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
@@ -140,23 +146,25 @@ bool has_windows_steam(void)
     api<close_t>("RegCloseKey")(k);
     return found;
 }
-}
-
-bool tt_steam_game(const char *unix_exe)
+bool active_steam_launcher_alive(HANDLE k)
 {
-    if (env_set("SteamAppId") || env_set("SteamGameId") || env_set("SteamOverlayGameId") || env_set("STEAM_COMPAT_APP_ID")) return true;
-    if (const char *c = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH")) if (*c == '/' && is_dir(std::string(c) + "/legacycompat")) return true;
-    if (!unix_exe) return false;
-    const char *slash = strrchr(unix_exe, '/');
-    std::string f = (slash ? std::string(unix_exe, slash + 1 - unix_exe) : std::string()) + "steam_appid.txt";
-    struct stat st;
-    return !stat(f.c_str(), &st) && S_ISREG(st.st_mode);
+    tt_reg_system reg_sys_;
+    DWORD pid = 0, t = 0, sz = sizeof pid;
+    if (api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&pid, &sz) || t != 4 /* REG_DWORD */ || sz != sizeof pid)
+        return false;
+    if (pid <= 1) return false;
+    if (pid == (DWORD)getpid()) return true;
+    tt_procinfo pi;
+    if (!tt_procinfo_of(pid, pi) || pi.image.empty()) return false;
+    const char *base = pi.image.c_str();
+    for (const char *p = base; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    return !strcasecmp(base, "steam.exe") && kill((pid_t)pid, 0) == 0;
 }
 
-void tt_steam_bridge_setup(const char *unix_exe)
+void steam_bridge_setup_impl(const char *unix_exe, bool force)
 {
     const char *off = getenv("PROTON_DISABLE_LSTEAMCLIENT");
-    if ((off && *off && strcmp(off, "0")) || !tt_steam_game(unix_exe)) return;
+    if ((off && *off && strcmp(off, "0")) || (!force && !tt_steam_game(unix_exe))) return;
     std::string root = steam_root();
     if (root.empty() || !tt_prefix) return;
     /* a migrated Proton prefix has a regular steam.exe too: it still needs the client DLLs and the pid refresh */
@@ -199,8 +207,10 @@ void tt_steam_bridge_setup(const char *unix_exe)
         api<close_t>("RegCloseKey")(k);
     }
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
-        DWORD pid = steam_pid();
-        set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
+        if (!active_steam_launcher_alive(k)) {
+            DWORD pid = steam_pid();
+            set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
+        }
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
         set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
         set_sz(k, "SteamPath", wdir);
@@ -215,4 +225,156 @@ void tt_steam_bridge_setup(const char *unix_exe)
             api<close_t>("RegCloseKey")(k);
         }
     }
+}
+
+/* Windows CommandLineToArgvW quoting for a single UTF-8 argument */
+void append_win_arg(std::string &out, const char *arg)
+{
+    if (!out.empty()) out.push_back(' ');
+    bool need = !*arg;
+    for (const char *p = arg; *p && !need; p++)
+        if (*p == ' ' || *p == '\t' || *p == '"') need = true;
+    if (!need) { out += arg; return; }
+    out.push_back('"');
+    for (const char *p = arg; *p; p++) {
+        size_t bs = 0;
+        while (*p == '\\') { bs++; p++; }
+        if (!*p) {
+            out.append(bs * 2, '\\');
+            break;
+        }
+        if (*p == '"') {
+            out.append(bs * 2 + 1, '\\');
+            out.push_back('"');
+        } else {
+            out.append(bs, '\\');
+            out.push_back(*p);
+        }
+    }
+    out.push_back('"');
+}
+
+volatile sig_atomic_t steam_child_pid;
+void steam_sig_forward(int sig)
+{
+    int saved = errno;
+    pid_t p = (pid_t)steam_child_pid;
+    if (p > 1) kill(p, sig);
+    errno = saved;
+}
+}
+
+bool tt_steam_game(const char *unix_exe)
+{
+    if (env_set("SteamAppId") || env_set("SteamGameId") || env_set("SteamOverlayGameId") || env_set("STEAM_COMPAT_APP_ID")) return true;
+    if (const char *c = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH")) if (*c == '/' && is_dir(std::string(c) + "/legacycompat")) return true;
+    if (!unix_exe) return false;
+    const char *slash = strrchr(unix_exe, '/');
+    std::string f = (slash ? std::string(unix_exe, slash + 1 - unix_exe) : std::string()) + "steam_appid.txt";
+    struct stat st;
+    return !stat(f.c_str(), &st) && S_ISREG(st.st_mode);
+}
+
+void tt_steam_bridge_setup(const char *unix_exe) { steam_bridge_setup_impl(unix_exe, false); }
+void tt_steam_bridge_setup_launcher(const char *unix_exe) { steam_bridge_setup_impl(unix_exe, true); }
+
+/* Proton-model Windows Steam parent launcher (`titania --builtin steam [--] EXE [ARGS...]`):
+ * registers as `C:\Program Files (x86)\Steam\steam.exe`, publishes its own PID in
+ * `HKCU\Software\Valve\Steam\ActiveProcess\pid`, spawns the target game via Windows CreateProcessW
+ * (inheriting args, cwd, environment, and stdio), forwards SIGTERM/SIGINT, and exits with the child's code. */
+int tt_steam_launcher_main(int argc, char **argv)
+{
+    if (argc < 1 || !argv || !argv[0] || !*argv[0]) return 2;
+    const DWORD self_pid = (DWORD)getpid();
+    if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
+        set_if(k, "pid", 4 /* REG_DWORD */, &self_pid, sizeof self_pid);
+        api<close_t>("RegCloseKey")(k);
+    }
+    auto clear_pid = [&]() {
+        if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
+            tt_reg_system reg_sys_;
+            DWORD cur = 0, t = 0, sz = sizeof cur;
+            if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&cur, &sz) &&
+                t == 4 && sz == sizeof cur && cur == self_pid) {
+                DWORD zero = 0;
+                api<set_t>("RegSetValueExW")(k, (const WCHAR *)u"pid", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
+            }
+            api<close_t>("RegCloseKey")(k);
+        }
+    };
+
+    std::string exe_win;
+    const char *raw_exe = argv[0];
+    if (((raw_exe[0] >= 'A' && raw_exe[0] <= 'Z') || (raw_exe[0] >= 'a' && raw_exe[0] <= 'z')) &&
+        raw_exe[1] == ':' && (raw_exe[2] == '\\' || raw_exe[2] == '/')) {
+        exe_win = raw_exe;
+    } else {
+        std::string unix_p = raw_exe;
+        if (unix_p[0] != '/') {
+            char cwd[PATH_MAX];
+            if (getcwd(cwd, sizeof cwd)) unix_p = std::string(cwd) + "/" + unix_p;
+        }
+        char *w = tt_unix_to_win(unix_p.c_str());
+        if (!w) { clear_pid(); return 2; }
+        exe_win = w;
+        free(w);
+    }
+
+    std::string cmd_u8;
+    append_win_arg(cmd_u8, exe_win.c_str());
+    for (int i = 1; i < argc; i++) append_win_arg(cmd_u8, argv[i] ? argv[i] : "");
+    WCHAR *app_w = tt_u2w(exe_win.c_str(), -1);
+    WCHAR *cmd_w = tt_u2w(cmd_u8.c_str(), -1);
+    if (!app_w || !cmd_w) { free(app_w); free(cmd_w); clear_pid(); return 2; }
+
+    struct steam_startup {
+        DWORD cb; WCHAR *reserved, *desktop, *title;
+        DWORD x, y, xs, ys, xcc, ycc, fill, flags;
+        WORD show, res2; BYTE *res2p;
+        HANDLE in, out, err;
+    };
+    struct steam_procinfo { HANDLE process, thread; DWORD pid, tid; };
+    typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+    typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+    typedef BOOL (WINAPI *gecp_t)(HANDLE, DWORD *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    typedef DWORD (WINAPI *gle_t)(void);
+    auto cpw = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    auto wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+    auto gecp = (gecp_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess");
+    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+
+    steam_startup si = {};
+    si.cb = sizeof si;
+    steam_procinfo pi = {};
+    if (!cpw(app_w, cmd_w, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        DWORD err = gle ? gle() : 2;
+        tt_log("steam: CreateProcessW(%s) failed: error %u\n", exe_win.c_str(), (unsigned)err);
+        free(app_w); free(cmd_w);
+        clear_pid();
+        return err ? (int)err : 1;
+    }
+    free(app_w); free(cmd_w);
+    ch(pi.thread);
+
+    steam_child_pid = (sig_atomic_t)pi.pid;
+    struct sigaction sa = {}, old_term = {}, old_int = {};
+    sa.sa_handler = steam_sig_forward;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, &old_term);
+    sigaction(SIGINT, &sa, &old_int);
+
+    wfso(pi.process, 0xFFFFFFFFu);
+
+    steam_child_pid = 0;
+    sigaction(SIGTERM, &old_term, NULL);
+    sigaction(SIGINT, &old_int, NULL);
+
+    DWORD code = 0;
+    gecp(pi.process, &code);
+    ch(pi.process);
+    clear_pid();
+    return (int)code;
 }

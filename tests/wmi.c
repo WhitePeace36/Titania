@@ -1304,6 +1304,44 @@ static void test_wmi_dll(void)
     FreeLibrary(wmi);
 }
 
+static void test_namespace_class_scoping(IWbemLocator *loc)
+{
+    BSTR wql = SysAllocString(L"WQL");
+    struct { const WCHAR *ns; const WCHAR *ok_cls; const WCHAR *bad_cls[3]; } cases[] = {
+        { L"ROOT\\SecurityCenter",  L"AntiVirusProduct",             { L"MSAcpi_ThermalZoneTemperature", L"Win32_OperatingSystem", NULL } },
+        { L"ROOT\\SecurityCenter2", L"FirewallProduct",              { L"MSAcpi_ThermalZoneTemperature", L"Win32_OperatingSystem", NULL } },
+        { L"ROOT\\SecurityCenter2", L"AntiSpywareProduct",           { L"MSAcpi_ThermalZoneTemperature", NULL, NULL } },
+        { L"ROOT\\WMI",             L"MSAcpi_ThermalZoneTemperature",{ L"AntiVirusProduct", L"FirewallProduct", L"AntiSpywareProduct" } },
+        { L"ROOT",                  NULL,                            { L"AntiVirusProduct", L"MSAcpi_ThermalZoneTemperature", L"Win32_OperatingSystem" } },
+        { L"ROOT\\CIMV2",           L"Win32_OperatingSystem",        { L"AntiVirusProduct", L"MSAcpi_ThermalZoneTemperature", NULL } },
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        IWbemServices *s = NULL;
+        BSTR bns = SysAllocString(cases[i].ns);
+        CHECK(IWbemLocator_ConnectServer(loc, bns, NULL, NULL, NULL, 0, NULL, NULL, &s) == S_OK && s);
+        SysFreeString(bns);
+        if (!s) continue;
+        if (cases[i].ok_cls) {
+            WCHAR qbuf[128]; swprintf(qbuf, 128, L"SELECT * FROM %ls", cases[i].ok_cls);
+            BSTR bq = SysAllocString(qbuf);
+            IEnumWbemClassObject *en = NULL;
+            CHECK(IWbemServices_ExecQuery(s, wql, bq, 0, NULL, &en) == S_OK && en);
+            if (en) IEnumWbemClassObject_Release(en);
+            SysFreeString(bq);
+        }
+        for (int j = 0; j < 3 && cases[i].bad_cls[j]; j++) {
+            WCHAR qbuf[128]; swprintf(qbuf, 128, L"SELECT * FROM %ls", cases[i].bad_cls[j]);
+            BSTR bq = SysAllocString(qbuf);
+            IEnumWbemClassObject *en = NULL;
+            CHECK(IWbemServices_ExecQuery(s, wql, bq, 0, NULL, &en) == WBEM_E_INVALID_CLASS && !en);
+            if (en) IEnumWbemClassObject_Release(en);
+            SysFreeString(bq);
+        }
+        IWbemServices_Release(s);
+    }
+    SysFreeString(wql);
+}
+
 int main(void)
 {
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
@@ -1322,6 +1360,7 @@ int main(void)
             test_refresher(svc);
             IWbemServices_Release(svc);
         }
+        test_namespace_class_scoping(loc);
         IWbemLocator_Release(loc);
     }
 

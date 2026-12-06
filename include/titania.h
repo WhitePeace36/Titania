@@ -375,6 +375,8 @@ typedef struct tt_thread {
     bool background;                /* THREAD_MODE_BACKGROUND_BEGIN */
     uint8_t ideal_cpu;              /* SetThreadIdealProcessor (a hint; process_thread.cpp) */
     bool counted;                   /* keeps the process alive (process.cpp live_threads): program threads, not Titania's own */
+    uint8_t crt_kind;               /* 0: CreateThread, 1: _beginthreadex, 2: _beginthread */
+    HANDLE crt_own;                 /* _beginthread: thread's own handle, closed on return or _endthread */
     uint8_t mem_priority;           /* SetThreadInformation (process_thread.cpp): ThreadMemoryPriority + 1, 0: normal */
     uint8_t throttle[2];            /* ThreadPowerThrottling ControlMask, StateMask */
     bool dyn_code_optout;           /* ThreadDynamicCodePolicy: THREAD_DYNAMIC_CODE_ALLOW set (an ACG opt-out) */
@@ -1246,8 +1248,12 @@ void tt_token_release(void *token);
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);
+NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old);
 NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);
 SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
+void tt_vm_hide_range(const void *base, size_t size);
+HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err);
+void tt_crt_close_own(tt_thread *t);
 /* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
 enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8 };   /* IL: the process's integrity RID in *out */

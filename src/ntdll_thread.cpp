@@ -95,7 +95,7 @@ void WINAPI apc3_thunk(ULONG_PTR p)
     a.fn(a.a1, a.a2, a.a3);
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
-                       bool inherit, bool track_access, DWORD access, SIZE_T stack, CLIENT_ID_ *cid_out, void **teb_out)
+                       bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack, CLIENT_ID_ *cid_out, void **teb_out)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     tt::Ref pr; bool self = false;
@@ -104,18 +104,24 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0002 /* PROCESS_CREATE_THREAD */))
         return ST_ACCESS_DENIED;
     if (!start) return ST_ACCESS_VIOLATION;
-    API(ct, "kernel32", CreateThread, HANDLE (WINAPI *CreateThread_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *));
-    KeepLastError keep;
-    DWORD tid = 0;
+    DWORD tid = 0, err = 0;
+    DWORD ct_flags = ((suspended || hide_dbg) ? 4u /* CREATE_SUSPENDED */ : 0u) |
+                     (max_stack ? 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0u);
+    SIZE_T req_stack = max_stack ? max_stack : stack;
     /* If HIDE_FROM_DEBUGGER is requested, start suspended so dbg_hidden is set before the thread runs. */
-    HANDLE h = ct(NULL, stack, start, arg, (suspended || hide_dbg) ? 4 /* CREATE_SUSPENDED */ : 0, &tid);
-    if (!h) return last_status();
+    HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, ct_flags, &tid, &err);
+    if (!h) {
+        return err == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY :
+               err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :
+               err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_NO_MEMORY;
+    }
     if (hide_dbg || teb_out) {
         tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
         if (hide_dbg && r && r->u.thread.t) r->u.thread.t->dbg_hidden = true;
         if (teb_out) *teb_out = r && r->u.thread.t ? r->u.thread.t->teb : NULL;
     }
     if (hide_dbg && !suspended) {
+        KeepLastError keep;
         API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
         rt(h);
     }
@@ -135,7 +141,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
 static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
                                            SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, PS_ATTRIBUTE_LIST *attrs)
 {
-    (void)zero_bits; (void)max_stack;
+    (void)zero_bits;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (flags & ~0x7Fu) return ST_INVALID_PARAMETER;
@@ -144,29 +150,26 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
         if (!tt_probe_read_range(oa, sizeof *oa, &pst)) return pst;
         memcpy(&oa_attrs, &oa->Attributes, sizeof oa_attrs);
     }
-    struct out_attr { void *val; SIZE_T *ret; bool is_cid; };
-    std::vector<out_attr> outs;
     bool want_cid = false, want_teb = false;
+    size_t nattrs = 0;
     if (attrs) {
         if (!tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
         SIZE_T total_len = 0;
         memcpy(&total_len, &attrs->TotalLength, sizeof total_len);
         if (total_len < sizeof(SIZE_T)) return ST_INVALID_PARAMETER;
-        size_t n = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
-        size_t probe_bytes = sizeof(SIZE_T) + n * sizeof(PS_ATTRIBUTE);
+        nattrs = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
+        size_t probe_bytes = sizeof(SIZE_T) + nattrs * sizeof(PS_ATTRIBUTE);
         if (!tt_probe_read_range(attrs, probe_bytes, &pst)) return pst;
-        for (size_t i = 0; i < n; i++) {
+        for (size_t i = 0; i < nattrs; i++) {
             PS_ATTRIBUTE a;
             memcpy(&a, (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE), sizeof a);
             if (a.Attribute == 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */ && a.Size >= sizeof(CLIENT_ID_)) {
                 if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
                 if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
-                outs.push_back({ a.ValuePtr, a.ReturnLength, true });
                 want_cid = true;
             } else if (a.Attribute == 0x10004 /* PS_ATTRIBUTE_TEB_ADDRESS */ && a.Size >= sizeof(void *)) {
                 if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
                 if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
-                outs.push_back({ a.ValuePtr, a.ReturnLength, false });
                 want_teb = true;
             }
         }
@@ -175,16 +178,20 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
     CLIENT_ID_ cid_val = {};
     void *teb_val = NULL;
     NTSTATUS st = create_thread(&h, process, start, arg, (flags & 1) != 0, (flags & 4) != 0,
-                                (oa_attrs & 2 /* OBJ_INHERIT */) != 0, true, access, stack,
+                                (oa_attrs & 2 /* OBJ_INHERIT */) != 0, true, access, stack, max_stack,
                                 want_cid ? &cid_val : NULL, want_teb ? &teb_val : NULL);
     if (st) return st;
-    for (const out_attr &oa_out : outs) {
-        if (oa_out.is_cid) {
-            memcpy(oa_out.val, &cid_val, sizeof cid_val);
-            if (oa_out.ret) { SIZE_T sz = sizeof(CLIENT_ID_); memcpy(oa_out.ret, &sz, sizeof sz); }
-        } else {
-            memcpy(oa_out.val, &teb_val, sizeof teb_val);
-            if (oa_out.ret) { SIZE_T sz = sizeof(void *); memcpy(oa_out.ret, &sz, sizeof sz); }
+    if (attrs && (want_cid || want_teb)) {
+        for (size_t i = 0; i < nattrs; i++) {
+            PS_ATTRIBUTE a;
+            memcpy(&a, (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE), sizeof a);
+            if (a.Attribute == 0x10003 && a.Size >= sizeof(CLIENT_ID_)) {
+                memcpy(a.ValuePtr, &cid_val, sizeof cid_val);
+                if (a.ReturnLength) { SIZE_T sz = sizeof(CLIENT_ID_); memcpy(a.ReturnLength, &sz, sizeof sz); }
+            } else if (a.Attribute == 0x10004 && a.Size >= sizeof(void *)) {
+                memcpy(a.ValuePtr, &teb_val, sizeof teb_val);
+                if (a.ReturnLength) { SIZE_T sz = sizeof(void *); memcpy(a.ReturnLength, &sz, sizeof sz); }
+            }
         }
     }
     memcpy(out, &h, sizeof h);
@@ -193,13 +200,13 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
 static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN suspended, ULONG zero_bits, SIZE_T max_stack, SIZE_T commit,
                                               void *start, void *arg, HANDLE *out, CLIENT_ID_ *cid)
 {
-    (void)sd; (void)zero_bits; (void)max_stack;
+    (void)sd; (void)zero_bits;
     NTSTATUS pst = 0;
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (cid && !tt_probe_write_range(cid, sizeof(CLIENT_ID_), &pst)) return pst;
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
-    NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, false, false, 0, commit,
+    NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, false, false, 0, commit, max_stack,
                                 cid ? &cid_val : NULL, NULL);
     if (st) return st;
     if (cid) memcpy(cid, &cid_val, sizeof cid_val);
