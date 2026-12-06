@@ -17,7 +17,12 @@
 #include <math.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
+#include <d3d9.h>
+#include <dxva2api.h>
+#include <evr.h>
 #include <mfapi.h>
+#include <mfd3d12.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
@@ -1472,6 +1477,473 @@ static void test_engine_d3d(void)
     IMFDXGIDeviceManager_Release(m);
 }
 
+/* ------------------------------------------------------------------ MFCreateD3D12SynchronizationObject */
+
+typedef struct MockD3D12Fence {
+    void **vtbl;
+    LONG refs;
+    UINT64 completed;
+    UINT64 wait_val;
+    HANDLE wait_ev;
+} MockD3D12Fence;
+
+typedef struct MockD3D12Queue {
+    void **vtbl;
+    LONG refs;
+    MockD3D12Fence *last_signal_fence;
+    UINT64 last_signal_val;
+    MockD3D12Fence *last_wait_fence;
+    UINT64 last_wait_val;
+    int signal_calls, wait_calls;
+} MockD3D12Queue;
+
+typedef struct MockD3D12Device {
+    void **vtbl;
+    LONG refs;
+    int fail_fence_on;
+    int fence_calls;
+} MockD3D12Device;
+
+static void *d3d12_dev_vtbl[44], *d3d12_q_vtbl[19], *d3d12_fence_vtbl[11];
+static LONG d3d12_fences_alive;
+
+static HRESULT WINAPI m12_fence_qi(MockD3D12Fence *f, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D12Fence)) { InterlockedIncrement(&f->refs); *out = f; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI m12_fence_addref(MockD3D12Fence *f) { return InterlockedIncrement(&f->refs); }
+static ULONG WINAPI m12_fence_release(MockD3D12Fence *f)
+{
+    LONG r = InterlockedDecrement(&f->refs);
+    if (!r) { InterlockedDecrement(&d3d12_fences_alive); free(f); }
+    return r;
+}
+static UINT64 WINAPI m12_fence_completed(MockD3D12Fence *f) { return f->completed; }
+static HRESULT WINAPI m12_fence_set_event(MockD3D12Fence *f, UINT64 val, HANDLE ev)
+{
+    f->wait_val = val; f->wait_ev = ev;
+    if (f->completed >= val && ev) SetEvent(ev);
+    return S_OK;
+}
+static HRESULT WINAPI m12_q_qi(MockD3D12Queue *q, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D12CommandQueue)) { InterlockedIncrement(&q->refs); *out = q; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI m12_q_addref(MockD3D12Queue *q) { return InterlockedIncrement(&q->refs); }
+static ULONG WINAPI m12_q_release(MockD3D12Queue *q) { return InterlockedDecrement(&q->refs); }
+static HRESULT WINAPI m12_q_signal(MockD3D12Queue *q, MockD3D12Fence *f, UINT64 val)
+{
+    q->signal_calls++; q->last_signal_fence = f; q->last_signal_val = val;
+    return S_OK;
+}
+static HRESULT WINAPI m12_q_wait(MockD3D12Queue *q, MockD3D12Fence *f, UINT64 val)
+{
+    q->wait_calls++; q->last_wait_fence = f; q->last_wait_val = val;
+    return S_OK;
+}
+static HRESULT WINAPI m12_dev_qi(MockD3D12Device *d, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D12Device)) { InterlockedIncrement(&d->refs); *out = d; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI m12_dev_addref(MockD3D12Device *d) { return InterlockedIncrement(&d->refs); }
+static ULONG WINAPI m12_dev_release(MockD3D12Device *d) { return InterlockedDecrement(&d->refs); }
+static HRESULT WINAPI m12_dev_create_fence(MockD3D12Device *d, UINT64 init, D3D12_FENCE_FLAGS flags, REFIID iid, void **out)
+{
+    d->fence_calls++;
+    if (d->fail_fence_on && d->fence_calls == d->fail_fence_on) { *out = NULL; return E_OUTOFMEMORY; }
+    if (!IsEqualGUID(iid, &IID_ID3D12Fence)) { *out = NULL; return E_NOINTERFACE; }
+    MockD3D12Fence *f = calloc(1, sizeof(*f));
+    f->vtbl = d3d12_fence_vtbl; f->refs = 1; f->completed = init;
+    InterlockedIncrement(&d3d12_fences_alive);
+    *out = f;
+    return S_OK;
+}
+
+static void test_d3d12_sync_object(void)
+{
+    typedef HRESULT (WINAPI *fn_t)(ID3D12Device *, REFIID, void **);
+    fn_t pCreate = (fn_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateD3D12SynchronizationObject");
+    CHECK(pCreate != NULL);
+    if (!pCreate) return;
+
+    d3d12_dev_vtbl[0] = m12_dev_qi; d3d12_dev_vtbl[1] = m12_dev_addref; d3d12_dev_vtbl[2] = m12_dev_release;
+    d3d12_dev_vtbl[36] = m12_dev_create_fence;
+    d3d12_q_vtbl[0] = m12_q_qi; d3d12_q_vtbl[1] = m12_q_addref; d3d12_q_vtbl[2] = m12_q_release;
+    d3d12_q_vtbl[14] = m12_q_signal; d3d12_q_vtbl[15] = m12_q_wait;
+    d3d12_fence_vtbl[0] = m12_fence_qi; d3d12_fence_vtbl[1] = m12_fence_addref; d3d12_fence_vtbl[2] = m12_fence_release;
+    d3d12_fence_vtbl[8] = m12_fence_completed; d3d12_fence_vtbl[9] = m12_fence_set_event;
+
+    MockD3D12Device mdev = { d3d12_dev_vtbl, 1, 0, 0 };
+    MockD3D12Queue prod_q = { d3d12_q_vtbl, 1, NULL, 0, NULL, 0, 0, 0 };
+    MockD3D12Queue cons_q = { d3d12_q_vtbl, 1, NULL, 0, NULL, 0, 0, 0 };
+    IMFD3D12SynchronizationObject *sync = (IMFD3D12SynchronizationObject *)1;
+    IMFD3D12SynchronizationObjectCommands *cmds = NULL;
+
+    CHECKHR(pCreate((ID3D12Device *)&mdev, &IID_IMFD3D12SynchronizationObject, NULL), E_POINTER);
+    CHECKHR(pCreate((ID3D12Device *)&mdev, NULL, (void **)&sync), E_POINTER);
+    CHECK(!sync);
+    CHECKHR(pCreate(NULL, &IID_IMFD3D12SynchronizationObject, (void **)&sync), E_INVALIDARG);
+    CHECKHR(pCreate((ID3D12Device *)&prod_q, &IID_IMFD3D12SynchronizationObject, (void **)&sync), E_NOINTERFACE);
+    CHECKHR(pCreate((ID3D12Device *)&mdev, &IID_ID3D12Device, (void **)&sync), E_NOINTERFACE);
+    CHECK(d3d12_fences_alive == 0 && mdev.refs == 1);
+
+    /* CreateFence failure on 2nd fence cleans up 1st fence */
+    mdev.fence_calls = 0; mdev.fail_fence_on = 2;
+    CHECKHR(pCreate((ID3D12Device *)&mdev, &IID_IMFD3D12SynchronizationObject, (void **)&sync), E_OUTOFMEMORY);
+    CHECK(d3d12_fences_alive == 0 && mdev.refs == 1);
+    mdev.fail_fence_on = 0;
+
+    /* Valid creation & COM identity */
+    CHECKHR(pCreate((ID3D12Device *)&mdev, &IID_IMFD3D12SynchronizationObject, (void **)&sync), S_OK);
+    CHECK(sync && d3d12_fences_alive == 2 && mdev.refs == 2);
+    CHECKHR(IMFD3D12SynchronizationObject_QueryInterface(sync, &IID_IMFD3D12SynchronizationObjectCommands, (void **)&cmds), S_OK);
+    IUnknown *u1 = NULL, *u2 = NULL;
+    CHECKHR(IMFD3D12SynchronizationObject_QueryInterface(sync, &IID_IUnknown, (void **)&u1), S_OK);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_QueryInterface(cmds, &IID_IUnknown, (void **)&u2), S_OK);
+    CHECK(u1 && u1 == u2);
+    IUnknown_Release(u1); IUnknown_Release(u2);
+
+    /* Producer -> Consumer -> Release -> Reset lifecycle */
+    HANDLE ev_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ev_rel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReady(cmds, NULL), E_POINTER);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReadyWait(cmds, NULL), E_POINTER);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceRelease(cmds, NULL), E_POINTER);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_SignalEventOnResourceReady(cmds, NULL), E_INVALIDARG);
+    CHECKHR(IMFD3D12SynchronizationObject_SignalEventOnFinalResourceRelease(sync, NULL), E_INVALIDARG);
+    CHECKHR(IMFD3D12SynchronizationObject_SignalEventOnFinalResourceRelease(sync, INVALID_HANDLE_VALUE), E_INVALIDARG);
+
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReady(cmds, (ID3D12CommandQueue *)&prod_q), S_OK);
+    CHECK(prod_q.signal_calls == 1 && prod_q.last_signal_val == 1 && prod_q.last_signal_fence != NULL);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReadyWait(cmds, (ID3D12CommandQueue *)&cons_q), S_OK);
+    CHECK(cons_q.wait_calls == 1 && cons_q.last_wait_val == 1 && cons_q.last_wait_fence == prod_q.last_signal_fence);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_SignalEventOnResourceReady(cmds, ev_ready), S_OK);
+    CHECK(WaitForSingleObject(ev_ready, 0) == WAIT_TIMEOUT);
+    prod_q.last_signal_fence->completed = 1;
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_SignalEventOnResourceReady(cmds, ev_ready), S_OK);
+    CHECK(WaitForSingleObject(ev_ready, 0) == WAIT_OBJECT_0);
+
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceRelease(cmds, (ID3D12CommandQueue *)&cons_q), S_OK);
+    CHECK(cons_q.last_signal_val == 1);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceRelease(cmds, (ID3D12CommandQueue *)&cons_q), S_OK);
+    CHECK(cons_q.last_signal_val == 2);
+    CHECKHR(IMFD3D12SynchronizationObject_SignalEventOnFinalResourceRelease(sync, ev_rel), S_OK);
+    CHECK(WaitForSingleObject(ev_rel, 0) == WAIT_TIMEOUT);
+    cons_q.last_signal_fence->completed = 2;
+    CHECKHR(IMFD3D12SynchronizationObject_SignalEventOnFinalResourceRelease(sync, ev_rel), S_OK);
+    CHECK(WaitForSingleObject(ev_rel, 0) == WAIT_OBJECT_0);
+
+    /* Reset advances ready target to 2 */
+    CHECKHR(IMFD3D12SynchronizationObject_Reset(sync), S_OK);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReady(cmds, (ID3D12CommandQueue *)&prod_q), S_OK);
+    CHECK(prod_q.last_signal_val == 2);
+
+    CloseHandle(ev_ready); CloseHandle(ev_rel);
+    IMFD3D12SynchronizationObjectCommands_Release(cmds);
+    IMFD3D12SynchronizationObject_Release(sync);
+    CHECK(d3d12_fences_alive == 0 && mdev.refs == 1);
+}
+
+/* ------------------------------------------------------------------ EVR mixer/presenter/sample + format helpers */
+
+typedef struct MockD3D9Surf {
+    void **vtbl;
+    LONG refs;
+    D3DSURFACE_DESC desc;
+} MockD3D9Surf;
+
+static void *m9surf_vtbl[17];
+static HRESULT WINAPI m9s_qi(MockD3D9Surf *s, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDirect3DSurface9)) { InterlockedIncrement(&s->refs); *out = s; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI m9s_addref(MockD3D9Surf *s) { return InterlockedIncrement(&s->refs); }
+static ULONG WINAPI m9s_release(MockD3D9Surf *s) { return InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI m9s_getdesc(MockD3D9Surf *s, D3DSURFACE_DESC *d) { *d = s->desc; return S_OK; }
+
+typedef struct MockLookup {
+    IMFTopologyServiceLookup iface;
+    LONG refs;
+    IMFTransform *mixer;
+} MockLookup;
+static HRESULT WINAPI ml_qi(IMFTopologyServiceLookup *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFTopologyServiceLookup)) {
+        InterlockedIncrement(&((MockLookup *)i)->refs); *out = i; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ml_addref(IMFTopologyServiceLookup *i) { return InterlockedIncrement(&((MockLookup *)i)->refs); }
+static ULONG WINAPI ml_release(IMFTopologyServiceLookup *i) { return InterlockedDecrement(&((MockLookup *)i)->refs); }
+static HRESULT WINAPI ml_lookup(IMFTopologyServiceLookup *i, MF_SERVICE_LOOKUP_TYPE t, DWORD idx, REFGUID svc, REFIID iid, LPVOID *objs, DWORD *n)
+{
+    MockLookup *m = (MockLookup *)i;
+    if (IsEqualGUID(svc, &MR_VIDEO_MIXER_SERVICE) && IsEqualGUID(iid, &IID_IMFTransform) && m->mixer && *n >= 1) {
+        IMFTransform_AddRef(m->mixer);
+        objs[0] = m->mixer; *n = 1;
+        return S_OK;
+    }
+    *n = 0;
+    return MF_E_UNSUPPORTED_SERVICE;
+}
+static IMFTopologyServiceLookupVtbl ml_vtbl = { ml_qi, ml_addref, ml_release, ml_lookup };
+
+static void test_evr_and_video_format(void)
+{
+    HMODULE mfplat = GetModuleHandleA("mfplat.dll");
+    HMODULE evr = LoadLibraryA("evr.dll");
+    CHECK(mfplat && evr);
+    if (!mfplat || !evr) return;
+
+    typedef HRESULT (WINAPI *init_vf_t)(MFVIDEOFORMAT *, MFStandardVideoFormat);
+    typedef HRESULT (WINAPI *from_dxva_t)(MFVIDEOFORMAT *, DWORD);
+    typedef HRESULT (WINAPI *to_dxva_t)(DWORD *, const MFVIDEOFORMAT *);
+    typedef HRESULT (WINAPI *sample_surf_t)(IUnknown *, IMFSample **);
+    typedef HRESULT (WINAPI *create_mix_t)(IUnknown *, REFIID, REFIID, void **);
+    typedef HRESULT (WINAPI *create_pres_t)(IUnknown *, REFIID, REFIID, void **);
+    typedef HRESULT (WINAPI *create_both_t)(IUnknown *, IUnknown *, REFIID, void **, REFIID, void **);
+
+    init_vf_t pInitVF_mf = (init_vf_t)(void *)GetProcAddress(mfplat, "MFInitVideoFormat");
+    init_vf_t pInitVF_evr = (init_vf_t)(void *)GetProcAddress(evr, "MFInitVideoFormat");
+    from_dxva_t pFromDXVA_mf = (from_dxva_t)(void *)GetProcAddress(mfplat, "MFConvertColorInfoFromDXVA");
+    from_dxva_t pFromDXVA_evr = (from_dxva_t)(void *)GetProcAddress(evr, "MFConvertColorInfoFromDXVA");
+    to_dxva_t pToDXVA = (to_dxva_t)(void *)GetProcAddress(mfplat, "MFConvertColorInfoToDXVA");
+    sample_surf_t pSampleSurf = (sample_surf_t)(void *)GetProcAddress(evr, "MFCreateVideoSampleFromSurface");
+    create_mix_t pCreateMixer = (create_mix_t)(void *)GetProcAddress(evr, "MFCreateVideoMixer");
+    create_pres_t pCreatePres = (create_pres_t)(void *)GetProcAddress(evr, "MFCreateVideoPresenter");
+    create_both_t pCreateBoth = (create_both_t)(void *)GetProcAddress(evr, "MFCreateVideoMixerAndPresenter");
+    CHECK(pInitVF_mf && pInitVF_evr && pFromDXVA_mf && pFromDXVA_evr && pToDXVA);
+    CHECK(pSampleSurf && pCreateMixer && pCreatePres && pCreateBoth);
+    if (!pInitVF_mf || !pFromDXVA_mf || !pSampleSurf || !pCreateMixer || !pCreatePres || !pCreateBoth) { FreeLibrary(evr); return; }
+
+    /* MFInitVideoFormat */
+    MFVIDEOFORMAT vf = { 0 };
+    CHECKHR(pInitVF_mf(NULL, MFStdVideoFormat_ATSC_HD720p), E_INVALIDARG);
+    CHECKHR(pInitVF_mf(&vf, MFStdVideoFormat_reserved), E_INVALIDARG);
+    CHECKHR(pInitVF_mf(&vf, (MFStandardVideoFormat)10), E_INVALIDARG);
+    CHECKHR(pInitVF_mf(&vf, MFStdVideoFormat_ATSC_HD720p), S_OK);
+    CHECK(vf.dwSize == sizeof(vf) && vf.videoInfo.dwWidth == 1280 && vf.videoInfo.dwHeight == 720);
+    CHECK(vf.videoInfo.FramesPerSecond.Numerator == 60000 && vf.videoInfo.FramesPerSecond.Denominator == 1001);
+    CHECK(vf.videoInfo.InterlaceMode == MFVideoInterlace_Progressive && vf.videoInfo.ColorPrimaries == MFVideoPrimaries_BT709);
+    CHECK(vf.videoInfo.TransferMatrix == MFVideoTransferMatrix_BT709 && vf.videoInfo.NominalRange == MFNominalRange_16_235);
+    CHECKHR(pInitVF_evr(&vf, MFStdVideoFormat_PAL), S_OK);
+    CHECK(vf.videoInfo.dwWidth == 720 && vf.videoInfo.dwHeight == 576 && vf.videoInfo.FramesPerSecond.Numerator == 25);
+    CHECK(vf.videoInfo.ColorPrimaries == MFVideoPrimaries_BT470_2_SysBG && vf.videoInfo.TransferMatrix == MFVideoTransferMatrix_BT601);
+    CHECKHR(pInitVF_mf(&vf, MFStdVideoFormat_ATSC_HD1080i), S_OK);
+    CHECK(vf.videoInfo.dwWidth == 1920 && vf.videoInfo.dwHeight == 1080);
+
+    /* MFConvertColorInfoFromDXVA / ToDXVA round-trip */
+    CHECKHR(pFromDXVA_mf(NULL, 0), E_POINTER);
+    MFVIDEOFORMAT src_vf = { 0 }, dst_vf = { 0 };
+    CHECKHR(pInitVF_mf(&src_vf, MFStdVideoFormat_ATSC_HD720p), S_OK);
+    DWORD dxva_bits = 0;
+    CHECKHR(pToDXVA(&dxva_bits, &src_vf), S_OK);
+    dst_vf.videoInfo.InterlaceMode = MFVideoInterlace_Progressive;
+    CHECKHR(pFromDXVA_evr(&dst_vf, dxva_bits), S_OK);
+    CHECK(dst_vf.videoInfo.SourceChromaSubsampling == src_vf.videoInfo.SourceChromaSubsampling);
+    CHECK(dst_vf.videoInfo.NominalRange == src_vf.videoInfo.NominalRange);
+    CHECK(dst_vf.videoInfo.TransferMatrix == src_vf.videoInfo.TransferMatrix);
+    CHECK(dst_vf.videoInfo.SourceLighting == src_vf.videoInfo.SourceLighting);
+    CHECK(dst_vf.videoInfo.ColorPrimaries == src_vf.videoInfo.ColorPrimaries);
+    CHECK(dst_vf.videoInfo.TransferFunction == src_vf.videoInfo.TransferFunction);
+    CHECK(dst_vf.videoInfo.InterlaceMode == MFVideoInterlace_Progressive);
+
+    /* MFCreateVideoSampleFromSurface */
+    IMFSample *samp = (IMFSample *)1;
+    CHECKHR(pSampleSurf(NULL, NULL), E_POINTER);
+    CHECKHR(pSampleSurf(NULL, &samp), S_OK);
+    CHECK(samp != NULL);
+    if (samp) {
+        DWORD cnt = 99;
+        CHECKHR(IMFSample_GetBufferCount(samp, &cnt), S_OK);
+        CHECK(cnt == 0);
+        IMFDesiredSample *des = NULL;
+        IMFTrackedSample *trk = NULL;
+        CHECKHR(IMFSample_QueryInterface(samp, &IID_IMFDesiredSample, (void **)&des), S_OK);
+        CHECKHR(IMFSample_QueryInterface(samp, &IID_IMFTrackedSample, (void **)&trk), S_OK);
+        if (des && trk) {
+            IUnknown *u1 = NULL, *u2 = NULL, *u3 = NULL;
+            CHECKHR(IMFSample_QueryInterface(samp, &IID_IUnknown, (void **)&u1), S_OK);
+            CHECKHR(IMFDesiredSample_QueryInterface(des, &IID_IUnknown, (void **)&u2), S_OK);
+            CHECKHR(IMFTrackedSample_QueryInterface(trk, &IID_IUnknown, (void **)&u3), S_OK);
+            CHECK(u1 == u2 && u2 == u3);
+            IUnknown_Release(u1); IUnknown_Release(u2); IUnknown_Release(u3);
+            LONGLONG t = 0, d = 0;
+            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), MF_E_NOT_INITIALIZED);
+            IMFDesiredSample_SetDesiredSampleTimeAndDuration(des, 12345, 6789);
+            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), S_OK);
+            CHECK(t == 12345 && d == 6789);
+            IMFDesiredSample_Clear(des);
+            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), MF_E_NOT_INITIALIZED);
+        }
+        if (des) IMFDesiredSample_Release(des);
+        if (trk) IMFTrackedSample_Release(trk);
+        IMFSample_Release(samp);
+    }
+
+    /* With a stand-in IDirect3DSurface9 */
+    m9surf_vtbl[0] = m9s_qi; m9surf_vtbl[1] = m9s_addref; m9surf_vtbl[2] = m9s_release; m9surf_vtbl[12] = m9s_getdesc;
+    MockD3D9Surf surf = { m9surf_vtbl, 1, { D3DFMT_X8R8G8B8, D3DRTYPE_SURFACE, 0, D3DPOOL_DEFAULT, D3DMULTISAMPLE_NONE, 0, 64, 48 } };
+    samp = NULL;
+    CHECKHR(pSampleSurf((IUnknown *)&surf, &samp), S_OK);
+    CHECK(samp != NULL && surf.refs == 2);
+    if (samp) {
+        DWORD cnt = 0;
+        IMFMediaBuffer *buf = NULL;
+        CHECKHR(IMFSample_GetBufferCount(samp, &cnt), S_OK);
+        CHECK(cnt == 1);
+        CHECKHR(IMFSample_GetBufferByIndex(samp, 0, &buf), S_OK);
+        if (buf) {
+            IMFGetService *gs = NULL;
+            IDirect3DSurface9 *got = NULL;
+            CHECKHR(IMFMediaBuffer_QueryInterface(buf, &IID_IMFGetService, (void **)&gs), S_OK);
+            if (gs) {
+                CHECKHR(IMFGetService_GetService(gs, &MR_BUFFER_SERVICE, &IID_IDirect3DSurface9, (void **)&got), S_OK);
+                CHECK(got == (IDirect3DSurface9 *)&surf);
+                if (got) IDirect3DSurface9_Release(got);
+                IMFGetService_Release(gs);
+            }
+            IMFMediaBuffer_Release(buf);
+        }
+        IMFSample_Release(samp);
+    }
+    CHECK(surf.refs == 1);
+
+    /* Non-surface IUnknown fails cleanly */
+    MockLookup non_surf = { { &ml_vtbl }, 1, NULL };
+    samp = (IMFSample *)1;
+    CHECKHR(pSampleSurf((IUnknown *)&non_surf, &samp), E_NOINTERFACE);
+    CHECK(!samp && non_surf.refs == 1);
+
+    /* MFCreateVideoMixer / Presenter / MixerAndPresenter validation & interfaces */
+    IMFTransform *mixer = NULL;
+    IMFVideoPresenter *pres = NULL;
+    CHECKHR(pCreateMixer(NULL, &IID_IDirect3DDevice9, &IID_IMFTransform, NULL), E_POINTER);
+    CHECKHR(pCreateMixer((IUnknown *)&non_surf, &IID_IDirect3DDevice9, &IID_IMFTransform, (void **)&mixer), CLASS_E_NOAGGREGATION);
+    CHECKHR(pCreateMixer(NULL, &IID_IUnknown, &IID_IMFTransform, (void **)&mixer), E_INVALIDARG);
+    CHECKHR(pCreateMixer(NULL, &IID_IDirect3DDevice9, &IID_ID3D12Device, (void **)&mixer), E_NOINTERFACE);
+    CHECKHR(pCreatePres((IUnknown *)&non_surf, &IID_IDirect3DDevice9, &IID_IMFVideoPresenter, (void **)&pres), CLASS_E_NOAGGREGATION);
+    CHECKHR(pCreatePres(NULL, &IID_IUnknown, &IID_IMFVideoPresenter, (void **)&pres), E_INVALIDARG);
+    CHECKHR(pCreateBoth((IUnknown *)&non_surf, NULL, &IID_IMFTransform, (void **)&mixer, &IID_IMFVideoPresenter, (void **)&pres), CLASS_E_NOAGGREGATION);
+    CHECKHR(pCreateBoth(NULL, NULL, &IID_IMFTransform, (void **)&mixer, &IID_ID3D12Device, (void **)&pres), E_NOINTERFACE);
+    CHECK(!mixer && !pres);
+
+    CHECKHR(pCreateBoth(NULL, NULL, &IID_IMFTransform, (void **)&mixer, &IID_IMFVideoPresenter, (void **)&pres), S_OK);
+    CHECK(mixer && pres);
+    if (mixer && pres) {
+        /* Mixer: IMFVideoDeviceID, IMFVideoMixerControl2, IMFVideoPositionMapper, IMFTransform */
+        IMFVideoDeviceID *did = NULL;
+        GUID dev_guid = { 0 };
+        CHECKHR(IMFTransform_QueryInterface(mixer, &IID_IMFVideoDeviceID, (void **)&did), S_OK);
+        CHECKHR(IMFVideoDeviceID_GetDeviceID(did, &dev_guid), S_OK);
+        CHECK(IsEqualGUID(&dev_guid, &IID_IDirect3DDevice9));
+        IMFVideoDeviceID_Release(did);
+
+        DWORD in_n = 0, out_n = 0, add_id = 1;
+        CHECKHR(IMFTransform_GetStreamCount(mixer, &in_n, &out_n), S_OK);
+        CHECK(in_n == 1 && out_n == 1);
+        CHECKHR(IMFTransform_AddInputStreams(mixer, 1, &add_id), S_OK);
+        CHECKHR(IMFTransform_GetStreamCount(mixer, &in_n, &out_n), S_OK);
+        CHECK(in_n == 2);
+
+        IMFVideoMixerControl2 *mc = NULL;
+        CHECKHR(IMFTransform_QueryInterface(mixer, &IID_IMFVideoMixerControl2, (void **)&mc), S_OK);
+        DWORD z = 99, prefs = 0;
+        MFVideoNormalizedRect rc = { 0.25f, 0.25f, 0.75f, 0.75f }, rc_out = { 0 };
+        CHECKHR(IMFVideoMixerControl2_GetStreamZOrder(mc, 0, &z), S_OK); CHECK(z == 0);
+        CHECKHR(IMFVideoMixerControl2_SetStreamZOrder(mc, 0, 1), E_INVALIDARG);
+        CHECKHR(IMFVideoMixerControl2_SetStreamOutputRect(mc, 0, &rc), S_OK);
+        CHECKHR(IMFVideoMixerControl2_GetStreamOutputRect(mc, 0, &rc_out), S_OK);
+        CHECK(rc_out.left == 0.25f && rc_out.right == 0.75f);
+        CHECKHR(IMFVideoMixerControl2_SetMixingPrefs(mc, MFVideoMixPrefs_ForceBob), S_OK);
+        CHECKHR(IMFVideoMixerControl2_GetMixingPrefs(mc, &prefs), S_OK); CHECK(prefs == MFVideoMixPrefs_ForceBob);
+        IMFVideoMixerControl2_Release(mc);
+
+        IMFVideoPositionMapper *pm = NULL;
+        float xin = 0.0f, yin = 0.0f;
+        CHECKHR(IMFTransform_QueryInterface(mixer, &IID_IMFVideoPositionMapper, (void **)&pm), S_OK);
+        CHECKHR(IMFVideoPositionMapper_MapOutputCoordinateToInputStream(pm, 0.5f, 0.5f, 0, 0, &xin, &yin), S_OK);
+        CHECK(fabsf(xin - 0.5f) < 0.001f && fabsf(yin - 0.5f) < 0.001f);
+        IMFVideoPositionMapper_Release(pm);
+
+        CHECKHR(IMFTransform_DeleteInputStream(mixer, 0), E_INVALIDARG);
+        CHECKHR(IMFTransform_DeleteInputStream(mixer, 1), S_OK);
+
+        /* Set mixer input type, connect presenter via IMFTopologyServiceLookupClient, negotiate output type */
+        IMFMediaType *mt = NULL;
+        CHECKHR(MFCreateMediaType(&mt), S_OK);
+        CHECKHR(IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video), S_OK);
+        CHECKHR(IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32), S_OK);
+        CHECKHR(IMFMediaType_SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)320 << 32) | 240), S_OK);
+        CHECKHR(IMFTransform_SetInputType(mixer, 0, mt, 0), S_OK);
+        IMFMediaType_Release(mt);
+
+        IMFTopologyServiceLookupClient *lc = NULL;
+        MockLookup lookup = { { &ml_vtbl }, 1, mixer };
+        CHECKHR(IMFVideoPresenter_QueryInterface(pres, &IID_IMFTopologyServiceLookupClient, (void **)&lc), S_OK);
+        CHECKHR(IMFTopologyServiceLookupClient_InitServicePointers(lc, &lookup.iface), S_OK);
+        CHECKHR(IMFVideoPresenter_ProcessMessage(pres, MFVP_MESSAGE_INVALIDATEMEDIATYPE, 0), S_OK);
+
+        IMFVideoMediaType *cur_vmt = NULL;
+        CHECKHR(IMFVideoPresenter_GetCurrentMediaType(pres, &cur_vmt), S_OK);
+        CHECK(cur_vmt != NULL);
+        if (cur_vmt) IMFVideoMediaType_Release(cur_vmt);
+
+        /* Presenter: IMFVideoDisplayControl via IMFGetService */
+        IMFGetService *gs = NULL;
+        IMFVideoDisplayControl *dc = NULL;
+        CHECKHR(IMFVideoPresenter_QueryInterface(pres, &IID_IMFGetService, (void **)&gs), S_OK);
+        CHECKHR(IMFGetService_GetService(gs, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, (void **)&dc), S_OK);
+        SIZE nat = { 0 }, ar = { 0 };
+        CHECKHR(IMFVideoDisplayControl_GetNativeVideoSize(dc, &nat, &ar), S_OK);
+        CHECK(nat.cx == 320 && nat.cy == 240);
+        CHECKHR(IMFVideoDisplayControl_SetBorderColor(dc, 0x00112233), S_OK);
+        COLORREF c = 0;
+        CHECKHR(IMFVideoDisplayControl_GetBorderColor(dc, &c), S_OK); CHECK(c == 0x00112233);
+        IMFVideoDisplayControl_Release(dc);
+        IMFGetService_Release(gs);
+
+        /* Mixer ProcessInput -> ProcessOutput passthrough */
+        IMFSample *in_s = NULL, *out_s = NULL;
+        IMFMediaBuffer *in_b = NULL, *out_b = NULL;
+        BYTE *ptr = NULL;
+        CHECKHR(MFCreateSample(&in_s), S_OK);
+        CHECKHR(MFCreateMemoryBuffer(16, &in_b), S_OK);
+        CHECKHR(IMFMediaBuffer_Lock(in_b, &ptr, NULL, NULL), S_OK);
+        memcpy(ptr, "EVR_MIXER_TEST!!", 16);
+        IMFMediaBuffer_Unlock(in_b);
+        IMFMediaBuffer_SetCurrentLength(in_b, 16);
+        IMFSample_AddBuffer(in_s, in_b);
+        IMFSample_SetSampleTime(in_s, 99999);
+        CHECKHR(IMFTransform_ProcessInput(mixer, 0, in_s, 0), S_OK);
+
+        CHECKHR(MFCreateSample(&out_s), S_OK);
+        CHECKHR(MFCreateMemoryBuffer(16, &out_b), S_OK);
+        IMFSample_AddBuffer(out_s, out_b);
+        MFT_OUTPUT_DATA_BUFFER odb = { 0, out_s, 0, NULL };
+        DWORD status = 0;
+        CHECKHR(IMFTransform_ProcessOutput(mixer, 0, 1, &odb, &status), S_OK);
+        LONGLONG out_ts = 0;
+        CHECKHR(IMFSample_GetSampleTime(out_s, &out_ts), S_OK);
+        CHECK(out_ts == 99999);
+        CHECKHR(IMFMediaBuffer_Lock(out_b, &ptr, NULL, NULL), S_OK);
+        CHECK(memcmp(ptr, "EVR_MIXER_TEST!!", 16) == 0);
+        IMFMediaBuffer_Unlock(out_b);
+        IMFMediaBuffer_Release(in_b); IMFMediaBuffer_Release(out_b);
+        IMFSample_Release(in_s); IMFSample_Release(out_s);
+
+        CHECKHR(IMFTopologyServiceLookupClient_ReleaseServicePointers(lc), S_OK);
+        IMFTopologyServiceLookupClient_Release(lc);
+        IMFVideoPresenter_Release(pres);
+        IMFTransform_Release(mixer);
+    }
+    FreeLibrary(evr);
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -1493,6 +1965,8 @@ int main(int argc, char **argv)
         test_time_range();
         test_error_object();
         test_engine_api();
+        test_d3d12_sync_object();
+        test_evr_and_video_format();
         if (!strcmp(mode, "media")) {
             test_audio_mode();
             test_bad_source();

@@ -8,6 +8,8 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <dxva2api.h>
+#include <dxvahd.h>
+#include <opmapi.h>
 #include <physicalmonitorenumerationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
@@ -16,17 +18,29 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define ERR_I2C 0xC0262582u
 #define ERR_PHYS 0xC026258Bu
+#define ERR_OPM_NOT_SUPPORTED ((HRESULT)0xC0262501u)
+#define MF_E_NO_MORE_TYPES_ ((HRESULT)0xC00D36B9u)
 
-/* ---- a stand-in IDirect3DDevice9: refcounted, creates refcounted surfaces, reports the primary monitor */
+/* ---- a stand-in IDirect3DDevice9(Ex): refcounted, creates refcounted surfaces, reports the primary monitor */
 typedef struct { void **vtbl; LONG refs; } obj;
-static void *dev_vtbl[119], *d3d_vtbl[17], *surf_vtbl[3], *sb_vtbl[6];
-static LONG surfaces_alive, fail_after = -1, rt_calls, plain_calls, blocks_alive, block_creates, block_applies;
+static void *dev_vtbl[119], *dev_noex_vtbl[119], *d3d_vtbl[17], *surf_vtbl[3], *sb_vtbl[6];
+static LONG surfaces_alive, fail_after = -1, rt_calls, plain_calls, stretch_calls, blocks_alive, block_creates, block_applies;
+static RECT last_stretch_src, last_stretch_dst;
+static BOOL last_stretch_has_src, last_stretch_has_dst;
 static HMONITOR primary;
 
 static ULONG WINAPI o_addref(obj *o) { return InterlockedIncrement(&o->refs); }
 static ULONG WINAPI s_release(obj *o) { LONG r = InterlockedDecrement(&o->refs); if (!r) { InterlockedDecrement(&surfaces_alive); free(o); } return r; }
 static ULONG WINAPI o_release(obj *o) { return InterlockedDecrement(&o->refs); }
 static HRESULT WINAPI dev_qi(obj *o, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDirect3DDevice9) || IsEqualGUID(iid, &IID_IDirect3DDevice9Ex)) {
+        o_addref(o); *out = o; return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT WINAPI dev_noex_qi(obj *o, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDirect3DDevice9)) { o_addref(o); *out = o; return S_OK; }
     *out = NULL;
@@ -38,7 +52,7 @@ static HRESULT WINAPI d3d_qi(obj *o, REFIID iid, void **out)
     *out = NULL;
     return E_NOINTERFACE;
 }
-static obj d3d = { d3d_vtbl, 1 }, dev = { dev_vtbl, 1 };
+static obj d3d = { d3d_vtbl, 1 }, dev = { dev_vtbl, 1 }, dev_noex = { dev_noex_vtbl, 1 };
 static HRESULT WINAPI dev_get_d3d(obj *o, obj **out) { o_addref(&d3d); *out = &d3d; return S_OK; }
 static HRESULT WINAPI dev_params(obj *o, D3DDEVICE_CREATION_PARAMETERS *p) { memset(p, 0, sizeof(*p)); return S_OK; }
 static HMONITOR WINAPI d3d_monitor(obj *o, UINT adapter) { return adapter ? NULL : primary; }
@@ -54,6 +68,15 @@ static HRESULT new_surface(obj **out)
 }
 static HRESULT WINAPI dev_rt(obj *o, UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE m, DWORD q, BOOL l, obj **s, HANDLE *sh)
 { rt_calls++; return new_surface(s); }
+static HRESULT WINAPI dev_stretch(obj *o, obj *src, const RECT *sr, obj *dst, const RECT *dr, D3DTEXTUREFILTERTYPE f)
+{
+    stretch_calls++;
+    last_stretch_has_src = sr != NULL;
+    if (sr) last_stretch_src = *sr;
+    last_stretch_has_dst = dr != NULL;
+    if (dr) last_stretch_dst = *dr;
+    return (src && dst) ? S_OK : D3DERR_INVALIDCALL;
+}
 static HRESULT WINAPI dev_plain(obj *o, UINT w, UINT h, D3DFORMAT f, D3DPOOL p, obj **s, HANDLE *sh)
 { plain_calls++; return w && h ? new_surface(s) : D3DERR_INVALIDCALL; }
 
@@ -73,7 +96,9 @@ static HRESULT WINAPI dev_state_block(obj *o, D3DSTATEBLOCKTYPE t, obj **out)
 static void setup_device(void)
 {
     dev_vtbl[0] = dev_qi; dev_vtbl[1] = o_addref; dev_vtbl[2] = o_release;
-    dev_vtbl[6] = dev_get_d3d; dev_vtbl[9] = dev_params; dev_vtbl[28] = dev_rt; dev_vtbl[36] = dev_plain; dev_vtbl[59] = dev_state_block;
+    dev_vtbl[6] = dev_get_d3d; dev_vtbl[9] = dev_params; dev_vtbl[28] = dev_rt; dev_vtbl[34] = dev_stretch; dev_vtbl[36] = dev_plain; dev_vtbl[59] = dev_state_block;
+    memcpy(dev_noex_vtbl, dev_vtbl, sizeof(dev_vtbl));
+    dev_noex_vtbl[0] = dev_noex_qi;
     sb_vtbl[0] = d3d_qi; sb_vtbl[1] = o_addref; sb_vtbl[2] = sb_release; sb_vtbl[5] = sb_apply;
     d3d_vtbl[0] = d3d_qi; d3d_vtbl[1] = o_addref; d3d_vtbl[2] = o_release; d3d_vtbl[15] = d3d_monitor;
     surf_vtbl[0] = dev_qi; surf_vtbl[1] = o_addref; surf_vtbl[2] = s_release;
@@ -305,6 +330,295 @@ static void test_monitors(void)
     CHECK(DestroyPhysicalMonitor(pm[0].hPhysicalMonitor));
 }
 
+/* ---- IDirectXVideoMemoryConfiguration on ProcessorService */
+static void test_memory_config(void)
+{
+    IDirectXVideoProcessorService *ps = NULL;
+    IDirectXVideoMemoryConfiguration *mc = NULL, *mc2 = NULL;
+    IUnknown *u1 = NULL, *u2 = NULL;
+    DXVA2_SurfaceType st = 99;
+
+    CHECK(DXVA2CreateVideoService((IDirect3DDevice9 *)&dev, &IID_IDirectXVideoMemoryConfiguration, (void **)&mc) == S_OK && mc);
+    if (mc) {
+        CHECK(IDirectXVideoMemoryConfiguration_GetAvailableSurfaceTypeByIndex(mc, 0, NULL) == E_POINTER);
+        CHECK(IDirectXVideoMemoryConfiguration_GetAvailableSurfaceTypeByIndex(mc, 0, &st) == S_OK && st == DXVA2_SurfaceType_ProcessorRenderTarget);
+        CHECK(IDirectXVideoMemoryConfiguration_GetAvailableSurfaceTypeByIndex(mc, 1, &st) == S_OK && st == DXVA2_SurfaceType_D3DRenderTargetTexture);
+        CHECK(IDirectXVideoMemoryConfiguration_GetAvailableSurfaceTypeByIndex(mc, 2, &st) == MF_E_NO_MORE_TYPES_);
+        CHECK(IDirectXVideoMemoryConfiguration_SetSurfaceType(mc, DXVA2_SurfaceType_D3DRenderTargetTexture) == S_OK);
+        CHECK(IDirectXVideoMemoryConfiguration_SetSurfaceType(mc, (DXVA2_SurfaceType)9) == E_INVALIDARG);
+        IDirectXVideoMemoryConfiguration_Release(mc);
+    }
+
+    CHECK(DXVA2CreateVideoService((IDirect3DDevice9 *)&dev, &IID_IDirectXVideoProcessorService, (void **)&ps) == S_OK && ps);
+    if (ps) {
+        CHECK(IDirectXVideoProcessorService_QueryInterface(ps, &IID_IDirectXVideoMemoryConfiguration, (void **)&mc2) == S_OK && mc2);
+        CHECK(IDirectXVideoProcessorService_QueryInterface(ps, &IID_IUnknown, (void **)&u1) == S_OK);
+        CHECK(IDirectXVideoMemoryConfiguration_QueryInterface(mc2, &IID_IUnknown, (void **)&u2) == S_OK && u1 == u2);
+        if (u1) IUnknown_Release(u1);
+        if (u2) IUnknown_Release(u2);
+        if (mc2) IDirectXVideoMemoryConfiguration_Release(mc2);
+        IDirectXVideoProcessorService_Release(ps);
+    }
+    CHECK(dev.refs == 1);
+}
+
+/* ---- DXVA-HD software plugin callback test fixture */
+static int sw_dev_created, sw_dev_destroyed, sw_vp_created, sw_vp_destroyed, sw_blt_calls;
+static const GUID TEST_SW_VP_GUID = { 0x11223344, 0x5566, 0x7788, { 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 } };
+
+static HRESULT CALLBACK sw_create_dev(IDirect3DDevice9Ex *d, HANDLE *h) { sw_dev_created++; *h = (HANDLE)0x101; return S_OK; }
+static HRESULT CALLBACK sw_destroy_dev(HANDLE h) { CHECK(h == (HANDLE)0x101); sw_dev_destroyed++; return S_OK; }
+static HRESULT CALLBACK sw_get_dev_caps(HANDLE h, const DXVAHD_CONTENT_DESC *d, DXVAHD_DEVICE_USAGE u, DXVAHD_VPDEVCAPS *c)
+{
+    memset(c, 0, sizeof *c);
+    c->DeviceType = DXVAHD_DEVICE_TYPE_OTHER;
+    c->OutputFormatCount = 1; c->InputFormatCount = 1; c->VideoProcessorCount = 1;
+    c->MaxInputStreams = 2; c->MaxStreamStates = 2;
+    return S_OK;
+}
+static HRESULT CALLBACK sw_get_out_fmts(HANDLE h, const DXVAHD_CONTENT_DESC *d, DXVAHD_DEVICE_USAGE u, UINT n, D3DFORMAT *f)
+{ if (n != 1) return E_INVALIDARG; f[0] = D3DFMT_A8R8G8B8; return S_OK; }
+static HRESULT CALLBACK sw_get_in_fmts(HANDLE h, const DXVAHD_CONTENT_DESC *d, DXVAHD_DEVICE_USAGE u, UINT n, D3DFORMAT *f)
+{ if (n != 1) return E_INVALIDARG; f[0] = D3DFMT_A8R8G8B8; return S_OK; }
+static HRESULT CALLBACK sw_get_vp_caps(HANDLE h, const DXVAHD_CONTENT_DESC *d, DXVAHD_DEVICE_USAGE u, UINT n, DXVAHD_VPCAPS *c)
+{ if (n != 1) return E_INVALIDARG; memset(c, 0, sizeof *c); c[0].VPGuid = TEST_SW_VP_GUID; return S_OK; }
+static HRESULT CALLBACK sw_get_rates(HANDLE h, const GUID *g, UINT n, DXVAHD_CUSTOM_RATE_DATA *r) { return E_INVALIDARG; }
+static HRESULT CALLBACK sw_get_filter(HANDLE h, DXVAHD_FILTER f, DXVAHD_FILTER_RANGE_DATA *r) { return E_INVALIDARG; }
+static HRESULT CALLBACK sw_create_vp(HANDLE h, const GUID *g, HANDLE *vp)
+{ if (!IsEqualGUID(g, &TEST_SW_VP_GUID)) return E_INVALIDARG; sw_vp_created++; *vp = (HANDLE)0x202; return S_OK; }
+static HRESULT CALLBACK sw_destroy_vp(HANDLE vp) { CHECK(vp == (HANDLE)0x202); sw_vp_destroyed++; return S_OK; }
+static HRESULT CALLBACK sw_set_blt(HANDLE vp, DXVAHD_BLT_STATE s, UINT sz, const void *d) { return S_OK; }
+static HRESULT CALLBACK sw_set_stream(HANDLE vp, UINT n, DXVAHD_STREAM_STATE s, UINT sz, const void *d) { return S_OK; }
+static HRESULT CALLBACK sw_blt(HANDLE vp, IDirect3DSurface9 *out, UINT frame, UINT count, const DXVAHD_STREAM_DATA *s)
+{ CHECK(vp == (HANDLE)0x202); sw_blt_calls++; return S_OK; }
+static HRESULT CALLBACK sw_plugin_ok(UINT size, void *p)
+{
+    if (size < sizeof(DXVAHDSW_CALLBACKS)) return E_INVALIDARG;
+    DXVAHDSW_CALLBACKS *c = (DXVAHDSW_CALLBACKS *)p;
+    memset(c, 0, sizeof *c);
+    c->CreateDevice = sw_create_dev;
+    c->DestroyDevice = sw_destroy_dev;
+    c->GetVideoProcessorDeviceCaps = sw_get_dev_caps;
+    c->GetVideoProcessorOutputFormats = sw_get_out_fmts;
+    c->GetVideoProcessorInputFormats = sw_get_in_fmts;
+    c->GetVideoProcessorCaps = sw_get_vp_caps;
+    c->GetVideoProcessorCustomRates = sw_get_rates;
+    c->GetVideoProcessorFilterRange = sw_get_filter;
+    c->CreateVideoProcessor = sw_create_vp;
+    c->DestroyVideoProcessor = sw_destroy_vp;
+    c->SetVideoProcessBltState = sw_set_blt;
+    c->SetVideoProcessStreamState = sw_set_stream;
+    c->VideoProcessBltHD = sw_blt;
+    return S_OK;
+}
+static HRESULT CALLBACK sw_plugin_incomplete(UINT size, void *p) { memset(p, 0, size); return S_OK; }
+
+static void test_dxvahd(void)
+{
+    typedef HRESULT (WINAPI *create_t)(IDirect3DDevice9Ex *, const DXVAHD_CONTENT_DESC *, DXVAHD_DEVICE_USAGE, PDXVAHDSW_Plugin, IDXVAHD_Device **);
+    HMODULE mod = GetModuleHandleA("dxva2.dll");
+    create_t pCreate = (create_t)(void *)GetProcAddress(mod, "DXVAHD_CreateDevice");
+    CHECK(pCreate != NULL);
+    if (!pCreate) return;
+
+    DXVAHD_CONTENT_DESC desc = {
+        DXVAHD_FRAME_FORMAT_PROGRESSIVE, { 60, 1 }, 640, 480, { 60, 1 }, 640, 480
+    };
+    IDXVAHD_Device *hd = (IDXVAHD_Device *)1;
+
+    /* validation */
+    CHECK(pCreate(NULL, &desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, NULL, &hd) == E_POINTER && !hd);
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, NULL, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, NULL, &hd) == E_POINTER && !hd);
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, NULL, NULL) == E_POINTER);
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &desc, (DXVAHD_DEVICE_USAGE)3, NULL, &hd) == E_INVALIDARG && !hd);
+    DXVAHD_CONTENT_DESC bad_desc = desc;
+    bad_desc.InputFrameFormat = (DXVAHD_FRAME_FORMAT)9;
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &bad_desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, NULL, &hd) == E_INVALIDARG && !hd);
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev_noex, &desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, NULL, &hd) == E_NOINTERFACE && !hd);
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, sw_plugin_incomplete, &hd) == E_INVALIDARG && !hd);
+    CHECK(dev.refs == 1 && dev_noex.refs == 1);
+
+    /* built-in DXVA-HD device */
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &desc, DXVAHD_DEVICE_USAGE_OPTIMAL_QUALITY, NULL, &hd) == S_OK && hd);
+    if (!hd) return;
+    CHECK(dev.refs == 2);
+    IUnknown *u = NULL;
+    CHECK(IDXVAHD_Device_QueryInterface(hd, &IID_IDXVAHD_Device, (void **)&u) == S_OK && u == (IUnknown *)hd);
+    if (u) IUnknown_Release(u);
+    CHECK(IDXVAHD_Device_QueryInterface(hd, &IID_IDirect3DDevice9, (void **)&u) == E_NOINTERFACE && !u);
+
+    DXVAHD_VPDEVCAPS caps;
+    CHECK(IDXVAHD_Device_GetVideoProcessorDeviceCaps(hd, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_GetVideoProcessorDeviceCaps(hd, &caps) == S_OK);
+    CHECK(caps.DeviceType == DXVAHD_DEVICE_TYPE_SOFTWARE);
+    CHECK(caps.OutputFormatCount == 2 && caps.InputFormatCount == 5 && caps.VideoProcessorCount == 1);
+    CHECK(caps.MaxInputStreams >= 1 && caps.MaxStreamStates >= 1);
+
+    D3DFORMAT out_fmts[2] = { 0 }, in_fmts[5] = { 0 };
+    CHECK(IDXVAHD_Device_GetVideoProcessorOutputFormats(hd, 2, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_GetVideoProcessorOutputFormats(hd, 1, out_fmts) == E_INVALIDARG);
+    CHECK(IDXVAHD_Device_GetVideoProcessorOutputFormats(hd, 2, out_fmts) == S_OK && out_fmts[0] == D3DFMT_X8R8G8B8);
+    CHECK(IDXVAHD_Device_GetVideoProcessorInputFormats(hd, 5, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_GetVideoProcessorInputFormats(hd, 3, in_fmts) == E_INVALIDARG);
+    CHECK(IDXVAHD_Device_GetVideoProcessorInputFormats(hd, 5, in_fmts) == S_OK && in_fmts[2] == (D3DFORMAT)MAKEFOURCC('N','V','1','2'));
+
+    DXVAHD_VPCAPS vpcaps;
+    CHECK(IDXVAHD_Device_GetVideoProcessorCaps(hd, 1, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_GetVideoProcessorCaps(hd, 2, &vpcaps) == E_INVALIDARG);
+    CHECK(IDXVAHD_Device_GetVideoProcessorCaps(hd, 1, &vpcaps) == S_OK);
+    CHECK(IsEqualGUID(&vpcaps.VPGuid, &DXVA2_VideoProcSoftwareDevice));
+
+    DXVAHD_CUSTOM_RATE_DATA rate;
+    CHECK(IDXVAHD_Device_GetVideoProcessorCustomRates(hd, &vpcaps.VPGuid, 1, &rate) == E_INVALIDARG);
+
+    DXVAHD_FILTER_RANGE_DATA fr;
+    CHECK(IDXVAHD_Device_GetVideoProcessorFilterRange(hd, DXVAHD_FILTER_BRIGHTNESS, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_GetVideoProcessorFilterRange(hd, DXVAHD_FILTER_BRIGHTNESS, &fr) == S_OK && fr.Minimum == -100 && fr.Maximum == 100 && fr.Default == 0);
+    CHECK(IDXVAHD_Device_GetVideoProcessorFilterRange(hd, DXVAHD_FILTER_CONTRAST, &fr) == S_OK && fr.Default == 100);
+    CHECK(IDXVAHD_Device_GetVideoProcessorFilterRange(hd, DXVAHD_FILTER_NOISE_REDUCTION, &fr) == E_INVALIDARG);
+
+    /* CreateVideoSurface */
+    IDirect3DSurface9 *in_surf[2] = { 0 }, *out_surf = NULL;
+    rt_calls = plain_calls = 0;
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, DXVAHD_SURFACE_TYPE_VIDEO_INPUT, 2, NULL, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, DXVAHD_SURFACE_TYPE_VIDEO_INPUT, 0, in_surf, NULL) == E_INVALIDARG);
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 0, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, DXVAHD_SURFACE_TYPE_VIDEO_INPUT, 1, in_surf, NULL) == E_INVALIDARG);
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, (DXVAHD_SURFACE_TYPE)9, 1, in_surf, NULL) == E_INVALIDARG);
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, DXVAHD_SURFACE_TYPE_VIDEO_INPUT, 2, in_surf, NULL) == S_OK);
+    CHECK(in_surf[0] && in_surf[1] && plain_calls == 2 && rt_calls == 0);
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, DXVAHD_SURFACE_TYPE_VIDEO_OUTPUT, 1, &out_surf, NULL) == S_OK);
+    CHECK(out_surf && rt_calls == 1);
+    fail_after = 1;
+    IDirect3DSurface9 *fail_surf[2] = { (IDirect3DSurface9 *)1, (IDirect3DSurface9 *)1 };
+    CHECK(IDXVAHD_Device_CreateVideoSurface(hd, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0, DXVAHD_SURFACE_TYPE_VIDEO_INPUT, 2, fail_surf, NULL) == E_OUTOFMEMORY);
+    fail_after = -1;
+    CHECK(!fail_surf[0] && !fail_surf[1] && surfaces_alive == 3);
+
+    /* VideoProcessor */
+    IDXVAHD_VideoProcessor *vp = (IDXVAHD_VideoProcessor *)1;
+    CHECK(IDXVAHD_Device_CreateVideoProcessor(hd, NULL, &vp) == E_POINTER && !vp);
+    CHECK(IDXVAHD_Device_CreateVideoProcessor(hd, &vpcaps.VPGuid, NULL) == E_POINTER);
+    CHECK(IDXVAHD_Device_CreateVideoProcessor(hd, &TEST_SW_VP_GUID, &vp) == E_INVALIDARG && !vp);
+    CHECK(IDXVAHD_Device_CreateVideoProcessor(hd, &vpcaps.VPGuid, &vp) == S_OK && vp);
+    if (vp) {
+        DXVAHD_BLT_STATE_TARGET_RECT_DATA tr = { TRUE, { 10, 20, 310, 220 } }, tr_out = { 0 };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, sizeof(tr) - 1, &tr) == E_INVALIDARG);
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, sizeof(tr), NULL) == E_POINTER);
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, sizeof(tr), &tr) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, sizeof(tr_out), &tr_out) == S_OK);
+        CHECK(tr_out.Enable && tr_out.TargetRect.left == 10 && tr_out.TargetRect.bottom == 220);
+
+        DXVAHD_BLT_STATE_BACKGROUND_COLOR_DATA bg = { FALSE, { { 0.25f, 0.5f, 0.75f, 1.0f } } }, bg_out = { 0 };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_BACKGROUND_COLOR, sizeof(bg), &bg) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessBltState(vp, DXVAHD_BLT_STATE_BACKGROUND_COLOR, sizeof(bg_out), &bg_out) == S_OK && bg_out.BackgroundColor.RGB.G == 0.5f);
+
+        DXVAHD_BLT_STATE_ALPHA_FILL_DATA af = { DXVAHD_ALPHA_FILL_MODE_BACKGROUND, 0 }, af_out = { 0 };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_ALPHA_FILL, sizeof(af), &af) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessBltState(vp, DXVAHD_BLT_STATE_ALPHA_FILL, sizeof(af_out), &af_out) == S_OK && af_out.Mode == DXVAHD_ALPHA_FILL_MODE_BACKGROUND);
+        af.Mode = (DXVAHD_ALPHA_FILL_MODE)9;
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_ALPHA_FILL, sizeof(af), &af) == E_INVALIDARG);
+
+        /* stream state round-trip */
+        DXVAHD_STREAM_STATE_SOURCE_RECT_DATA sr = { TRUE, { 4, 8, 60, 40 } }, sr_out = { 0 };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 99, DXVAHD_STREAM_STATE_SOURCE_RECT, sizeof(sr), &sr) == E_INVALIDARG);
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_SOURCE_RECT, sizeof(sr), &sr) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_SOURCE_RECT, sizeof(sr_out), &sr_out) == S_OK && sr_out.SourceRect.right == 60);
+
+        DXVAHD_STREAM_STATE_ALPHA_DATA al = { TRUE, 0.5f }, al_out = { 0 };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(al), &al) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(al_out), &al_out) == S_OK && al_out.Alpha == 0.5f);
+        al.Alpha = 1.5f;
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(al), &al) == E_INVALIDARG);
+
+        D3DCOLOR pal_in[2] = { 0x11223344, 0x55667788 }, pal_read[2] = { 0 };
+        DXVAHD_STREAM_STATE_PALETTE_DATA pal = { 2, pal_in }, pal_out = { 2, pal_read };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_PALETTE, sizeof(pal), &pal) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_PALETTE, sizeof(pal_out), &pal_out) == S_OK);
+        CHECK(pal_out.Count == 2 && pal_read[0] == 0x11223344 && pal_read[1] == 0x55667788);
+
+        DXVAHD_STREAM_STATE_FILTER_DATA flt = { TRUE, 25 }, flt_out = { 0 };
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_FILTER_BRIGHTNESS, sizeof(flt), &flt) == S_OK);
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_FILTER_BRIGHTNESS, sizeof(flt_out), &flt_out) == S_OK && flt_out.Level == 25);
+        flt.Level = 500;
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_FILTER_BRIGHTNESS, sizeof(flt), &flt) == E_INVALIDARG);
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_FILTER_NOISE_REDUCTION, sizeof(flt), &flt) == E_INVALIDARG);
+
+        /* VideoProcessBltHD */
+        DXVAHD_STREAM_DATA sd = { 0 };
+        sd.Enable = TRUE; sd.pInputSurface = in_surf[0];
+        CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, NULL, 0, 1, &sd) == E_POINTER);
+        CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, out_surf, 0, 1, NULL) == E_POINTER);
+        CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, out_surf, 0, 0, &sd) == E_INVALIDARG);
+        sd.pInputSurface = NULL;
+        CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, out_surf, 0, 1, &sd) == E_INVALIDARG);
+        sd.pInputSurface = in_surf[0];
+        stretch_calls = 0;
+        CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, out_surf, 0, 1, &sd) == S_OK);
+        CHECK(stretch_calls == 1 && last_stretch_has_src && last_stretch_src.left == 4 && last_stretch_has_dst && last_stretch_dst.left == 10);
+
+        IDXVAHD_VideoProcessor_Release(vp);
+    }
+
+    IDirect3DSurface9_Release(in_surf[0]);
+    IDirect3DSurface9_Release(in_surf[1]);
+    IDirect3DSurface9_Release(out_surf);
+    CHECK(surfaces_alive == 0);
+    IDXVAHD_Device_Release(hd);
+    CHECK(dev.refs == 1);
+
+    /* software plugin path */
+    sw_dev_created = sw_dev_destroyed = sw_vp_created = sw_vp_destroyed = sw_blt_calls = 0;
+    CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, sw_plugin_ok, &hd) == S_OK && hd);
+    if (hd) {
+        CHECK(sw_dev_created == 1);
+        CHECK(IDXVAHD_Device_GetVideoProcessorDeviceCaps(hd, &caps) == S_OK && caps.DeviceType == DXVAHD_DEVICE_TYPE_OTHER);
+        CHECK(IDXVAHD_Device_CreateVideoProcessor(hd, &TEST_SW_VP_GUID, &vp) == S_OK && vp && sw_vp_created == 1);
+        if (vp) {
+            DXVAHD_STREAM_DATA sd = { 0 };
+            sd.Enable = FALSE;
+            CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, (IDirect3DSurface9 *)&dev, 0, 1, &sd) == S_OK && sw_blt_calls == 1);
+            IDXVAHD_VideoProcessor_Release(vp);
+            CHECK(sw_vp_destroyed == 1);
+        }
+        IDXVAHD_Device_Release(hd);
+        CHECK(sw_dev_destroyed == 1);
+    }
+    CHECK(dev.refs == 1);
+}
+
+static void test_opm(void)
+{
+    typedef HRESULT (WINAPI *opm_mon_t)(HMONITOR, OPM_VIDEO_OUTPUT_SEMANTICS, ULONG *, IOPMVideoOutput ***);
+    typedef HRESULT (WINAPI *opm_dev_t)(IDirect3DDevice9 *, OPM_VIDEO_OUTPUT_SEMANTICS, ULONG *, IOPMVideoOutput ***);
+    HMODULE mod = GetModuleHandleA("dxva2.dll");
+    opm_mon_t pMon = (opm_mon_t)(void *)GetProcAddress(mod, "OPMGetVideoOutputsFromHMONITOR");
+    opm_dev_t pDev = (opm_dev_t)(void *)GetProcAddress(mod, "OPMGetVideoOutputsFromIDirect3DDevice9Object");
+    CHECK(pMon && pDev);
+    if (!pMon || !pDev) return;
+
+    ULONG n = 99;
+    IOPMVideoOutput **arr = (IOPMVideoOutput **)1;
+    CHECK(pMon(primary, OPM_VOS_OPM_SEMANTICS, NULL, &arr) == E_POINTER && arr == NULL);
+    arr = (IOPMVideoOutput **)1;
+    CHECK(pMon(primary, OPM_VOS_OPM_SEMANTICS, &n, NULL) == E_POINTER && n == 0);
+    n = 99; arr = (IOPMVideoOutput **)1;
+    CHECK(pMon(primary, (OPM_VIDEO_OUTPUT_SEMANTICS)9, &n, &arr) == E_INVALIDARG && n == 0 && arr == NULL);
+    CHECK(pMon(NULL, OPM_VOS_OPM_SEMANTICS, &n, &arr) == E_INVALIDARG);
+    CHECK(pMon((HMONITOR)0x7777, OPM_VOS_OPM_SEMANTICS, &n, &arr) == E_INVALIDARG);
+    n = 99; arr = (IOPMVideoOutput **)1;
+    CHECK(pMon(primary, OPM_VOS_OPM_SEMANTICS, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
+    CHECK(pMon(primary, OPM_VOS_COPP_SEMANTICS, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
+
+    n = 99; arr = (IOPMVideoOutput **)1;
+    CHECK(pDev(NULL, OPM_VOS_OPM_SEMANTICS, &n, &arr) == E_POINTER && n == 0 && arr == NULL);
+    CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_OPM_SEMANTICS, NULL, &arr) == E_POINTER);
+    CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_OPM_SEMANTICS, &n, NULL) == E_POINTER);
+    CHECK(pDev((IDirect3DDevice9 *)&dev, (OPM_VIDEO_OUTPUT_SEMANTICS)9, &n, &arr) == E_INVALIDARG);
+    n = 99; arr = (IOPMVideoOutput **)1;
+    CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_OPM_SEMANTICS, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
+    CHECK(dev.refs == 1);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -312,6 +626,9 @@ int main(void)
     test_monitors();
     test_device_manager();
     test_services();
+    test_memory_config();
+    test_dxvahd();
+    test_opm();
     if (fails) { printf("DXVA2 FAILED (%d)\n", fails); return 1; }
     printf("DXVA2 OK\n");
     return 0;
