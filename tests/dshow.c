@@ -22,6 +22,12 @@
 #include <vmr9.h>
 #include <evr.h>
 #include <mferror.h>
+#define NOAVIFILE
+#define NOAVICAP
+#define NOMSACM
+#define __CRT__NO_INLINE
+#define DRAWDIB_INCLUDE_STRETCHDIB
+#include <vfw.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -2218,6 +2224,522 @@ static void test_msdmo(void)
     FreeLibrary(mod);
 }
 
+/* ------------------------------------------------------------------ msvfw32.dll (Topic 404) */
+
+typedef BOOL (WINAPI *pfn_ICInfo_t)(DWORD, DWORD, ICINFO *);
+static pfn_ICInfo_t g_vfw_icinfo_reentrant;
+static int g_vfw_drv_loads, g_vfw_drv_opens, g_vfw_drv_closes, g_vfw_drv_decomp, g_vfw_drv_comp;
+static int g_vfw_drv_draw_begin, g_vfw_drv_draw, g_vfw_drv_reentered;
+
+static LRESULT CALLBACK test_vfw_drvproc(DWORD_PTR id, HDRVR hdrvr, UINT msg, LPARAM lp1, LPARAM lp2)
+{
+    (void)hdrvr;
+    switch (msg) {
+    case DRV_LOAD:
+        g_vfw_drv_loads++;
+        return 1;
+    case DRV_ENABLE:
+    case DRV_DISABLE:
+    case DRV_FREE:
+        return 1;
+    case DRV_OPEN: {
+        ICOPEN *ico = (ICOPEN *)lp2;
+        if (!ico || ico->dwSize < sizeof(ICOPEN)) return 0;
+        g_vfw_drv_opens++;
+        return (LRESULT)0x12345;
+    }
+    case DRV_CLOSE:
+        g_vfw_drv_closes++;
+        return 1;
+    case ICM_GETINFO: {
+        ICINFO *info = (ICINFO *)lp1;
+        if (!info || (DWORD)lp2 < sizeof(ICINFO)) return 0;
+        info->dwSize = sizeof(ICINFO);
+        info->fccType = ICTYPE_VIDEO;
+        info->fccHandler = mmioFOURCC('t','t','v','1');
+        info->dwFlags = VIDCF_QUALITY;
+        info->dwVersion = 0x00010002;
+        info->dwVersionICM = ICVERSION;
+        wcscpy(info->szName, L"TTV1");
+        wcscpy(info->szDescription, L"Titania Test Codec");
+        return (LRESULT)sizeof(ICINFO);
+    }
+    case ICM_DECOMPRESS_QUERY: {
+        BITMAPINFOHEADER *biIn = (BITMAPINFOHEADER *)lp1;
+        if (!biIn || biIn->biCompression != mmioFOURCC('t','t','v','1')) return ICERR_BADFORMAT;
+        return ICERR_OK;
+    }
+    case ICM_DECOMPRESS_BEGIN:
+    case ICM_DECOMPRESS_END:
+    case ICM_COMPRESS_QUERY:
+    case ICM_COMPRESS_BEGIN:
+    case ICM_COMPRESS_END:
+        return ICERR_OK;
+    case ICM_DECOMPRESS: {
+        ICDECOMPRESS *icd = (ICDECOMPRESS *)lp1;
+        if (!icd || !icd->lpInput || !icd->lpOutput || id != 0x12345) return ICERR_BADPARAM;
+        /* Re-enter msvfw32 from inside DRIVERPROC to verify table lock was dropped */
+        if (g_vfw_icinfo_reentrant) {
+            ICINFO re = { 0 };
+            if (g_vfw_icinfo_reentrant(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), &re))
+                g_vfw_drv_reentered++;
+        }
+        g_vfw_drv_decomp++;
+        const BYTE *in = (const BYTE *)icd->lpInput;
+        BYTE *out = (BYTE *)icd->lpOutput;
+        for (int i = 0; i < 4; i++) out[i] = (BYTE)(in[i] ^ 0x5A);
+        return ICERR_OK;
+    }
+    case ICM_COMPRESS: {
+        ICCOMPRESS *icc = (ICCOMPRESS *)lp1;
+        if (!icc || !icc->lpInput || !icc->lpOutput || !icc->lpbiOutput) return ICERR_BADPARAM;
+        g_vfw_drv_comp++;
+        const BYTE *in = (const BYTE *)icc->lpInput;
+        BYTE *out = (BYTE *)icc->lpOutput;
+        for (int i = 0; i < 4; i++) out[i] = (BYTE)(in[i] ^ 0xA5);
+        icc->lpbiOutput->biSizeImage = 4;
+        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME;
+        return ICERR_OK;
+    }
+    case ICM_DRAW_BEGIN: {
+        ICDRAWBEGIN *icdb = (ICDRAWBEGIN *)lp1;
+        if (!icdb || icdb->dxDst != 64 || icdb->dyDst != 48 || icdb->dwRate != 30 || icdb->dwScale != 1)
+            return ICERR_BADPARAM;
+        g_vfw_drv_draw_begin++;
+        return ICERR_OK;
+    }
+    case ICM_DRAW: {
+        ICDRAW *icdr = (ICDRAW *)lp1;
+        if (!icdr || icdr->cbData != 16 || icdr->lTime != 77) return ICERR_BADPARAM;
+        g_vfw_drv_draw++;
+        return ICERR_OK;
+    }
+    case ICM_USER + 200:
+        return (LRESULT)(lp1 + lp2 + (LPARAM)id);
+    default:
+        return ICERR_UNSUPPORTED;
+    }
+}
+
+static void test_msvfw32(void)
+{
+    HMODULE mod = LoadLibraryA("msvfw32.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+
+    /* 1. Synthetic PE IMAGE_EXPORT_DIRECTORY walk + GetProcAddress parity for all 46 exports */
+    static const char *const expected_exports[] = {
+        "VideoForWindowsVersion",
+        "DrawDibBegin", "DrawDibChangePalette", "DrawDibClose", "DrawDibDraw", "DrawDibEnd",
+        "DrawDibGetBuffer", "DrawDibGetPalette", "DrawDibOpen", "DrawDibProfileDisplay",
+        "DrawDibRealize", "DrawDibSetPalette", "DrawDibStart", "DrawDibStop", "DrawDibTime",
+        "GetOpenFileNamePreview", "GetOpenFileNamePreviewA", "GetOpenFileNamePreviewW",
+        "GetSaveFileNamePreviewA", "GetSaveFileNamePreviewW",
+        "ICClose", "ICCompress", "ICCompressorChoose", "ICCompressorFree", "ICDecompress",
+        "ICDraw", "ICDrawBegin", "ICGetDisplayFormat", "ICGetInfo", "ICImageCompress",
+        "ICImageDecompress", "ICInfo", "ICInstall", "ICLocate", "ICOpen", "ICOpenFunction",
+        "ICRemove", "ICSendMessage", "ICSeqCompressFrame", "ICSeqCompressFrameEnd",
+        "ICSeqCompressFrameStart",
+        "MCIWndCreate", "MCIWndCreateA", "MCIWndCreateW", "MCIWndRegisterClass",
+        "StretchDIB",
+    };
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    CHECK(nt->Signature == IMAGE_NT_SIGNATURE);
+    const IMAGE_DATA_DIRECTORY *exp_dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    CHECK(exp_dd->VirtualAddress != 0 && exp_dd->Size >= sizeof(IMAGE_EXPORT_DIRECTORY));
+    if (exp_dd->VirtualAddress != 0) {
+        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + exp_dd->VirtualAddress);
+        const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+        CHECK(ed->NumberOfNames >= sizeof(expected_exports) / sizeof(*expected_exports));
+        for (size_t i = 0; i < sizeof(expected_exports) / sizeof(*expected_exports); i++) {
+            int found_eat = 0;
+            for (DWORD j = 0; j < ed->NumberOfNames; j++) {
+                const char *ename = (const char *)(base + names[j]);
+                if (!strcmp(ename, expected_exports[i])) { found_eat = 1; break; }
+            }
+            FARPROC p = GetProcAddress(mod, expected_exports[i]);
+            if (!found_eat || !p) {
+                printf("FAIL msvfw32 export %s: eat=%d gpa=%p\n", expected_exports[i], found_eat, (void *)p);
+                fails++;
+            }
+        }
+    }
+
+    /* Ordinal #2 = VideoForWindowsVersion */
+    DWORD (WINAPI *fn_VfwVer)(void) = (void *)GetProcAddress(mod, "VideoForWindowsVersion");
+    FARPROC fn_ord2 = GetProcAddress(mod, MAKEINTRESOURCEA(2));
+    CHECK(fn_VfwVer != NULL && fn_ord2 != NULL);
+    if (fn_VfwVer) CHECK(fn_VfwVer() == 0x0001095Au);
+
+    /* Resolve DrawDib* and IC* entry points */
+    HDRAWDIB (WINAPI *fn_DrawDibOpen)(void) = (void *)GetProcAddress(mod, "DrawDibOpen");
+    BOOL (WINAPI *fn_DrawDibClose)(HDRAWDIB) = (void *)GetProcAddress(mod, "DrawDibClose");
+    BOOL (WINAPI *fn_DrawDibBegin)(HDRAWDIB, HDC, int, int, LPBITMAPINFOHEADER, int, int, UINT) = (void *)GetProcAddress(mod, "DrawDibBegin");
+    BOOL (WINAPI *fn_DrawDibEnd)(HDRAWDIB) = (void *)GetProcAddress(mod, "DrawDibEnd");
+    BOOL (WINAPI *fn_DrawDibDraw)(HDRAWDIB, HDC, int, int, int, int, LPBITMAPINFOHEADER, LPVOID, int, int, int, int, UINT) = (void *)GetProcAddress(mod, "DrawDibDraw");
+    LPVOID (WINAPI *fn_DrawDibGetBuffer)(HDRAWDIB, LPBITMAPINFOHEADER, DWORD, DWORD) = (void *)GetProcAddress(mod, "DrawDibGetBuffer");
+    HPALETTE (WINAPI *fn_DrawDibGetPalette)(HDRAWDIB) = (void *)GetProcAddress(mod, "DrawDibGetPalette");
+    BOOL (WINAPI *fn_DrawDibSetPalette)(HDRAWDIB, HPALETTE) = (void *)GetProcAddress(mod, "DrawDibSetPalette");
+    BOOL (WINAPI *fn_DrawDibChangePalette)(HDRAWDIB, int, int, LPPALETTEENTRY) = (void *)GetProcAddress(mod, "DrawDibChangePalette");
+    UINT (WINAPI *fn_DrawDibRealize)(HDRAWDIB, HDC, BOOL) = (void *)GetProcAddress(mod, "DrawDibRealize");
+    BOOL (WINAPI *fn_DrawDibStart)(HDRAWDIB, DWORD) = (void *)GetProcAddress(mod, "DrawDibStart");
+    BOOL (WINAPI *fn_DrawDibStop)(HDRAWDIB) = (void *)GetProcAddress(mod, "DrawDibStop");
+    BOOL (WINAPI *fn_DrawDibTime)(HDRAWDIB, LPDRAWDIBTIME) = (void *)GetProcAddress(mod, "DrawDibTime");
+    LRESULT (WINAPI *fn_DrawDibProfileDisplay)(LPBITMAPINFOHEADER) = (void *)GetProcAddress(mod, "DrawDibProfileDisplay");
+    void (WINAPI *fn_StretchDIB)(LPBITMAPINFOHEADER, LPVOID, int, int, int, int, LPBITMAPINFOHEADER, LPVOID, int, int, int, int) = (void *)GetProcAddress(mod, "StretchDIB");
+
+    BOOL (WINAPI *fn_ICInfo)(DWORD, DWORD, ICINFO *) = (void *)GetProcAddress(mod, "ICInfo");
+    BOOL (WINAPI *fn_ICInstall)(DWORD, DWORD, LPARAM, LPSTR, UINT) = (void *)GetProcAddress(mod, "ICInstall");
+    BOOL (WINAPI *fn_ICRemove)(DWORD, DWORD, UINT) = (void *)GetProcAddress(mod, "ICRemove");
+    HIC (WINAPI *fn_ICOpen)(DWORD, DWORD, UINT) = (void *)GetProcAddress(mod, "ICOpen");
+    HIC (WINAPI *fn_ICOpenFunction)(DWORD, DWORD, UINT, FARPROC) = (void *)GetProcAddress(mod, "ICOpenFunction");
+    LRESULT (WINAPI *fn_ICClose)(HIC) = (void *)GetProcAddress(mod, "ICClose");
+    LRESULT (WINAPI *fn_ICSendMessage)(HIC, UINT, DWORD_PTR, DWORD_PTR) = (void *)GetProcAddress(mod, "ICSendMessage");
+    LRESULT (WINAPI *fn_ICGetInfo)(HIC, ICINFO *, DWORD) = (void *)GetProcAddress(mod, "ICGetInfo");
+    HIC (WINAPI *fn_ICLocate)(DWORD, DWORD, LPBITMAPINFOHEADER, LPBITMAPINFOHEADER, WORD) = (void *)GetProcAddress(mod, "ICLocate");
+    HIC (WINAPI *fn_ICGetDisplayFormat)(HIC, LPBITMAPINFOHEADER, LPBITMAPINFOHEADER, int, int, int) = (void *)GetProcAddress(mod, "ICGetDisplayFormat");
+    DWORD (WINAPIV *fn_ICCompress)(HIC, DWORD, LPBITMAPINFOHEADER, LPVOID, LPBITMAPINFOHEADER, LPVOID, LPDWORD, LPDWORD, LONG, DWORD, DWORD, LPBITMAPINFOHEADER, LPVOID) = (void *)GetProcAddress(mod, "ICCompress");
+    DWORD (WINAPIV *fn_ICDecompress)(HIC, DWORD, LPBITMAPINFOHEADER, LPVOID, LPBITMAPINFOHEADER, LPVOID) = (void *)GetProcAddress(mod, "ICDecompress");
+    DWORD (WINAPIV *fn_ICDrawBegin)(HIC, DWORD, HPALETTE, HWND, HDC, int, int, int, int, LPBITMAPINFOHEADER, int, int, int, int, DWORD, DWORD) = (void *)GetProcAddress(mod, "ICDrawBegin");
+    DWORD (WINAPIV *fn_ICDraw)(HIC, DWORD, LPVOID, LPVOID, DWORD, LONG) = (void *)GetProcAddress(mod, "ICDraw");
+    HANDLE (WINAPI *fn_ICImageCompress)(HIC, UINT, LPBITMAPINFO, LPVOID, LPBITMAPINFO, LONG, LONG *) = (void *)GetProcAddress(mod, "ICImageCompress");
+    HANDLE (WINAPI *fn_ICImageDecompress)(HIC, UINT, LPBITMAPINFO, LPVOID, LPBITMAPINFO) = (void *)GetProcAddress(mod, "ICImageDecompress");
+    BOOL (WINAPI *fn_ICSeqStart)(PCOMPVARS, LPBITMAPINFO) = (void *)GetProcAddress(mod, "ICSeqCompressFrameStart");
+    LPVOID (WINAPI *fn_ICSeqFrame)(PCOMPVARS, UINT, LPVOID, BOOL *, LONG *) = (void *)GetProcAddress(mod, "ICSeqCompressFrame");
+    void (WINAPI *fn_ICSeqEnd)(PCOMPVARS) = (void *)GetProcAddress(mod, "ICSeqCompressFrameEnd");
+    void (WINAPI *fn_ICCompFree)(PCOMPVARS) = (void *)GetProcAddress(mod, "ICCompressorFree");
+    BOOL (WINAPI *fn_ICCompChoose)(HWND, UINT, LPVOID, LPVOID, PCOMPVARS, LPSTR) = (void *)GetProcAddress(mod, "ICCompressorChoose");
+    BOOL (WINAPIV *fn_MCIWndReg)(void) = (void *)GetProcAddress(mod, "MCIWndRegisterClass");
+
+    CHECK(fn_DrawDibOpen && fn_DrawDibClose && fn_DrawDibBegin && fn_DrawDibEnd && fn_DrawDibDraw &&
+          fn_DrawDibGetBuffer && fn_DrawDibGetPalette && fn_DrawDibSetPalette && fn_DrawDibChangePalette &&
+          fn_DrawDibRealize && fn_DrawDibStart && fn_DrawDibStop && fn_DrawDibTime && fn_DrawDibProfileDisplay &&
+          fn_StretchDIB && fn_ICInfo && fn_ICInstall && fn_ICRemove && fn_ICOpen && fn_ICOpenFunction &&
+          fn_ICClose && fn_ICSendMessage && fn_ICGetInfo && fn_ICLocate && fn_ICGetDisplayFormat &&
+          fn_ICCompress && fn_ICDecompress && fn_ICDrawBegin && fn_ICDraw && fn_ICImageCompress &&
+          fn_ICImageDecompress && fn_ICSeqStart && fn_ICSeqFrame && fn_ICSeqEnd && fn_ICCompFree &&
+          fn_ICCompChoose && fn_MCIWndReg);
+
+    /* 2. DrawDib* real GDI pixel blitting (32-bit, 24-bit odd-width, RLE8 compressed, DDF_DONTDRAW/DDF_UPDATE, palettes) */
+    {
+        CHECK((fn_DrawDibProfileDisplay(NULL) & (PD_CAN_DRAW_DIB | PD_CAN_STRETCHDIB)) == (PD_CAN_DRAW_DIB | PD_CAN_STRETCHDIB));
+
+        HDC hdc = CreateCompatibleDC(NULL);
+        CHECK(hdc != NULL);
+        BITMAPINFO dst_bmi;
+        memset(&dst_bmi, 0, sizeof(dst_bmi));
+        dst_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        dst_bmi.bmiHeader.biWidth = 16;
+        dst_bmi.bmiHeader.biHeight = -16; /* top-down destination DIB section */
+        dst_bmi.bmiHeader.biPlanes = 1;
+        dst_bmi.bmiHeader.biBitCount = 32;
+        dst_bmi.bmiHeader.biCompression = BI_RGB;
+        DWORD *dst_px = NULL;
+        HBITMAP hbmp = CreateDIBSection(hdc, &dst_bmi, DIB_RGB_COLORS, (void **)&dst_px, NULL, 0);
+        CHECK(hbmp != NULL && dst_px != NULL);
+        HGDIOBJ old_bmp = SelectObject(hdc, hbmp);
+        memset(dst_px, 0, 16 * 16 * 4);
+
+        HDRAWDIB hdd = fn_DrawDibOpen();
+        CHECK(hdd != NULL);
+
+        /* 2a. 32-bit bottom-up DIB: rows 0..3 (bottom half) = blue RGB(10,60,230), rows 4..7 (top half) = red RGB(220,40,20) */
+        BITMAPINFOHEADER bi32;
+        memset(&bi32, 0, sizeof(bi32));
+        bi32.biSize = sizeof(bi32);
+        bi32.biWidth = 8;
+        bi32.biHeight = 8;
+        bi32.biPlanes = 1;
+        bi32.biBitCount = 32;
+        bi32.biCompression = BI_RGB;
+        DWORD src32[8 * 8];
+        for (int y = 0; y < 8; y++) {
+            /* Bottom-up: y=0..3 is bottom half (blue), y=4..7 is top half (red) */
+            DWORD px = (y < 4) ? ((10u << 16) | (60u << 8) | 230u) : ((220u << 16) | (40u << 8) | 20u);
+            for (int x = 0; x < 8; x++) src32[y * 8 + x] = px;
+        }
+        CHECK(fn_DrawDibBegin(hdd, hdc, 8, 8, &bi32, 8, 8, 0));
+        CHECK(fn_DrawDibDraw(hdd, hdc, 2, 3, 8, 8, &bi32, src32, 0, 0, 8, 8, DDF_SAME_HDC | DDF_SAME_DRAW));
+        /* Verify real pixels in HDC via GetPixel AND GetDIBits! */
+        CHECK(GetPixel(hdc, 0, 0) == RGB(0, 0, 0));         /* untouched margin */
+        CHECK(GetPixel(hdc, 4, 4) == RGB(220, 40, 20));     /* top half of 8x8 at (2,3) -> y in 3..6 */
+        CHECK(GetPixel(hdc, 4, 9) == RGB(10, 60, 230));     /* bottom half -> y in 7..10 */
+
+        DWORD readback[16 * 16];
+        memset(readback, 0, sizeof(readback));
+        CHECK(GetDIBits(hdc, hbmp, 0, 16, readback, &dst_bmi, DIB_RGB_COLORS) == 16);
+        CHECK((readback[4 * 16 + 4] & 0xFFFFFFu) == ((220u << 16) | (40u << 8) | 20u));
+        CHECK((readback[9 * 16 + 4] & 0xFFFFFFu) == ((10u << 16) | (60u << 8) | 230u));
+
+        /* 2b. DDF_DONTDRAW + DDF_UPDATE + DrawDibGetBuffer */
+        memset(dst_px, 0, 16 * 16 * 4);
+        DWORD src32_green[8 * 8];
+        for (int i = 0; i < 64; i++) src32_green[i] = (30u << 16) | (210u << 8) | 50u;
+        CHECK(fn_DrawDibDraw(hdd, hdc, 0, 0, 8, 8, &bi32, src32_green, 0, 0, 8, 8, DDF_DONTDRAW));
+        CHECK(GetPixel(hdc, 2, 2) == RGB(0, 0, 0));         /* DDF_DONTDRAW must not paint */
+        BITMAPINFOHEADER got_bi;
+        memset(&got_bi, 0, sizeof(got_bi));
+        void *bufp = fn_DrawDibGetBuffer(hdd, &got_bi, sizeof(got_bi), 0);
+        CHECK(bufp != NULL && got_bi.biWidth == 8 && got_bi.biHeight == 8 && got_bi.biBitCount == 32);
+        CHECK(fn_DrawDibDraw(hdd, hdc, 1, 1, 8, 8, NULL, NULL, 0, 0, 8, 8, DDF_UPDATE));
+        CHECK(GetPixel(hdc, 3, 3) == RGB(30, 210, 50));     /* DDF_UPDATE painted cached green frame */
+
+        /* 2c. 24-bit odd-width DIB (5x4 -> stride = 16 bytes) */
+        memset(dst_px, 0, 16 * 16 * 4);
+        BITMAPINFOHEADER bi24;
+        memset(&bi24, 0, sizeof(bi24));
+        bi24.biSize = sizeof(bi24);
+        bi24.biWidth = 5;
+        bi24.biHeight = 4;
+        bi24.biPlanes = 1;
+        bi24.biBitCount = 24;
+        bi24.biCompression = BI_RGB;
+        BYTE src24[16 * 4];
+        memset(src24, 0, sizeof(src24));
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 5; x++) {
+                src24[y * 16 + x * 3 + 0] = 0x11; /* B */
+                src24[y * 16 + x * 3 + 1] = 0x88; /* G */
+                src24[y * 16 + x * 3 + 2] = 0xEE; /* R */
+            }
+        }
+        CHECK(fn_DrawDibDraw(hdd, hdc, 0, 0, -1, -1, &bi24, src24, 0, 0, 5, 4, 0));
+        CHECK(GetPixel(hdc, 4, 3) == RGB(0xEE, 0x88, 0x11));
+        CHECK(GetPixel(hdc, 5, 3) == RGB(0, 0, 0));
+
+        /* 2d. Compressed RLE8 DIB drawn via DrawDibDraw (tests ICM mrle integration!) */
+        memset(dst_px, 0, 16 * 16 * 4);
+        struct { BITMAPINFOHEADER h; RGBQUAD pal[4]; } rle_bi;
+        memset(&rle_bi, 0, sizeof(rle_bi));
+        rle_bi.h.biSize = sizeof(BITMAPINFOHEADER);
+        rle_bi.h.biWidth = 4;
+        rle_bi.h.biHeight = 4;
+        rle_bi.h.biPlanes = 1;
+        rle_bi.h.biBitCount = 8;
+        rle_bi.h.biCompression = BI_RLE8;
+        rle_bi.h.biClrUsed = 4;
+        rle_bi.pal[1].rgbRed = 255; rle_bi.pal[1].rgbGreen = 0;   rle_bi.pal[1].rgbBlue = 255; /* magenta */
+        rle_bi.pal[2].rgbRed = 0;   rle_bi.pal[2].rgbGreen = 255; rle_bi.pal[2].rgbBlue = 255; /* cyan */
+        /* 4 bottom-up rows: bottom 2 rows = index 2 (cyan), top 2 rows = index 1 (magenta) */
+        BYTE rle_bits[] = {
+            4, 2, 0, 0,
+            4, 2, 0, 0,
+            4, 1, 0, 0,
+            4, 1, 0, 1
+        };
+        rle_bi.h.biSizeImage = sizeof(rle_bits);
+        CHECK(fn_DrawDibDraw(hdd, hdc, 0, 0, 4, 4, &rle_bi.h, rle_bits, 0, 0, 4, 4, 0));
+        CHECK(GetPixel(hdc, 1, 0) == RGB(255, 0, 255)); /* top row = magenta */
+        CHECK(GetPixel(hdc, 1, 3) == RGB(0, 255, 255)); /* bottom row = cyan */
+
+        /* 2e. Palette, Start/Stop, Time */
+        struct { WORD ver; WORD num; PALETTEENTRY e[2]; } lp = { 0x0300, 2, { { 10, 20, 30, 0 }, { 40, 50, 60, 0 } } };
+        HPALETTE hpal = CreatePalette((const LOGPALETTE *)&lp);
+        CHECK(hpal != NULL);
+        CHECK(fn_DrawDibSetPalette(hdd, hpal));
+        CHECK(fn_DrawDibGetPalette(hdd) == hpal);
+        (void)fn_DrawDibRealize(hdd, hdc, FALSE);
+        PALETTEENTRY pe = { 77, 88, 99, 0 };
+        CHECK(fn_DrawDibChangePalette(hdd, 0, 1, &pe));
+        CHECK(fn_DrawDibStart(hdd, 33333));
+        CHECK(fn_DrawDibStop(hdd));
+        DRAWDIBTIME dt;
+        memset(&dt, 0xCC, sizeof(dt));
+        CHECK(fn_DrawDibTime(hdd, &dt) && dt.timeCount >= 4);
+        CHECK(fn_DrawDibTime(hdd, &dt) && dt.timeCount == 0); /* reset after query */
+
+        /* 2f. Invalid / overflow / top-down rejection */
+        BITMAPINFOHEADER bad_bi = bi32;
+        bad_bi.biHeight = -8;
+        CHECK(!fn_DrawDibBegin(hdd, hdc, 8, 8, &bad_bi, 8, 8, 0));
+        bad_bi.biHeight = 8;
+        bad_bi.biWidth = 0x40000000; /* 32-bit stride overflow */
+        CHECK(!fn_DrawDibBegin(hdd, hdc, 8, 8, &bad_bi, 8, 8, 0));
+        CHECK(!fn_DrawDibTime(hdd, NULL));
+
+        CHECK(fn_DrawDibEnd(hdd));
+        CHECK(fn_DrawDibClose(hdd));
+        CHECK(!fn_DrawDibClose(hdd)); /* stale handle rejected */
+        CHECK(!fn_DrawDibDraw(hdd, hdc, 0, 0, 8, 8, &bi32, src32, 0, 0, 8, 8, 0));
+
+        DeleteObject(hpal);
+        SelectObject(hdc, old_bmp);
+        DeleteObject(hbmp);
+        DeleteDC(hdc);
+    }
+
+    /* 3. IC* custom function driver callback + re-entrancy + cdecl ICDecompress/ICCompress/ICDrawBegin/ICDraw */
+    {
+        g_vfw_icinfo_reentrant = fn_ICInfo;
+        g_vfw_drv_loads = g_vfw_drv_opens = g_vfw_drv_closes = 0;
+        g_vfw_drv_decomp = g_vfw_drv_comp = g_vfw_drv_draw_begin = g_vfw_drv_draw = g_vfw_drv_reentered = 0;
+
+        CHECK(fn_ICInstall(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), (LPARAM)test_vfw_drvproc, "Test VFW Codec", ICINSTALL_FUNCTION));
+        ICINFO info;
+        memset(&info, 0, sizeof(info));
+        CHECK(fn_ICInfo(ICTYPE_VIDEO, mmioFOURCC('T','T','V','1'), &info));
+        CHECK(info.fccType == ICTYPE_VIDEO && info.fccHandler == mmioFOURCC('t','t','v','1'));
+
+        /* Open with uppercase FourCC to verify case-insensitivity */
+        HIC hic = fn_ICOpen(mmioFOURCC('V','I','D','C'), mmioFOURCC('T','T','V','1'), ICMODE_DECOMPRESS);
+        CHECK(hic != NULL && g_vfw_drv_loads == 1 && g_vfw_drv_opens == 1);
+        if (hic) {
+            ICINFO gi;
+            memset(&gi, 0, sizeof(gi));
+            CHECK(fn_ICGetInfo(hic, &gi, sizeof(gi)) == (LRESULT)sizeof(ICINFO));
+            CHECK(wcscmp(gi.szName, L"TTV1") == 0);
+            CHECK(fn_ICSendMessage(hic, ICM_USER + 200, 10, 20) == 10 + 20 + 0x12345);
+
+            BITMAPINFOHEADER bi_in = { sizeof(BITMAPINFOHEADER), 4, 4, 1, 24, mmioFOURCC('t','t','v','1'), 4, 0, 0, 0, 0 };
+            BITMAPINFOHEADER bi_out = { sizeof(BITMAPINFOHEADER), 4, 4, 1, 24, BI_RGB, 0, 0, 0, 0, 0 };
+            BYTE in4[4] = { 0x11, 0x22, 0x33, 0x44 }, out4[4] = { 0 };
+            CHECK(fn_ICDecompress(hic, 0, &bi_in, in4, &bi_out, out4) == ICERR_OK);
+            CHECK(g_vfw_drv_decomp == 1 && g_vfw_drv_reentered == 1);
+            CHECK(out4[0] == (0x11 ^ 0x5A) && out4[3] == (0x44 ^ 0x5A));
+
+            DWORD ckid = 0, cflags = 0;
+            BYTE comp4[4] = { 0 };
+            CHECK(fn_ICCompress(hic, ICCOMPRESS_KEYFRAME, &bi_in, comp4, &bi_out, out4, &ckid, &cflags, 0, 0, 7500, NULL, NULL) == ICERR_OK);
+            CHECK(g_vfw_drv_comp == 1 && (cflags & AVIIF_KEYFRAME) && comp4[0] == ((0x11 ^ 0x5A) ^ 0xA5));
+
+            CHECK(fn_ICDrawBegin(hic, 0, NULL, NULL, NULL, 0, 0, 64, 48, &bi_in, 0, 0, 4, 4, 30, 1) == ICERR_OK);
+            CHECK(fn_ICDraw(hic, 0, &bi_in, in4, 16, 77) == ICERR_OK);
+            CHECK(g_vfw_drv_draw_begin == 1 && g_vfw_drv_draw == 1);
+
+            CHECK(fn_ICClose(hic) == ICERR_OK && g_vfw_drv_closes == 1);
+            CHECK(fn_ICClose(hic) == ICERR_BADHANDLE); /* stale handle */
+            CHECK(fn_ICSendMessage(hic, ICM_USER + 200, 1, 2) == ICERR_BADHANDLE);
+        }
+
+        /* ICLocate finds installed handler via biCompression */
+        BITMAPINFOHEADER loc_in = { sizeof(BITMAPINFOHEADER), 4, 4, 1, 24, mmioFOURCC('t','t','v','1'), 4, 0, 0, 0, 0 };
+        HIC hloc = fn_ICLocate(ICTYPE_VIDEO, 0, &loc_in, NULL, ICMODE_DECOMPRESS);
+        CHECK(hloc != NULL);
+        if (hloc) CHECK(fn_ICClose(hloc) == ICERR_OK);
+
+        CHECK(fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), 0));
+        CHECK(!fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), 0));
+        CHECK(fn_ICOpen(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), ICMODE_DECOMPRESS) == NULL);
+
+        /* ICOpenFunction directly */
+        HIC hfn = fn_ICOpenFunction(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), ICMODE_DECOMPRESS, (FARPROC)test_vfw_drvproc);
+        CHECK(hfn != NULL);
+        if (hfn) CHECK(fn_ICClose(hfn) == ICERR_OK);
+        g_vfw_icinfo_reentrant = NULL;
+    }
+
+    /* 4. Builtin RLE8/BI_RGB round-trip via ICImageCompress, ICImageDecompress, ICSeqCompressFrame*, ICGetDisplayFormat */
+    {
+        struct { BITMAPINFOHEADER h; RGBQUAD pal[4]; } src8;
+        memset(&src8, 0, sizeof(src8));
+        src8.h.biSize = sizeof(BITMAPINFOHEADER);
+        src8.h.biWidth = 4;
+        src8.h.biHeight = 4;
+        src8.h.biPlanes = 1;
+        src8.h.biBitCount = 8;
+        src8.h.biCompression = BI_RGB;
+        src8.h.biClrUsed = 4;
+        src8.pal[1].rgbRed = 200; src8.pal[1].rgbGreen = 100; src8.pal[1].rgbBlue = 50;
+        src8.pal[2].rgbRed = 10;  src8.pal[2].rgbGreen = 220; src8.pal[2].rgbBlue = 180;
+        BYTE px8[16] = {
+            2, 2, 2, 2,
+            2, 2, 2, 2,
+            1, 1, 1, 1,
+            1, 1, 1, 1,
+        };
+
+        HIC h_rle = fn_ICOpen(ICTYPE_VIDEO, mmioFOURCC('m','r','l','e'), ICMODE_COMPRESS);
+        CHECK(h_rle != NULL);
+        if (h_rle) {
+            LONG comp_sz = 0;
+            HANDLE hcomp = fn_ICImageCompress(h_rle, 0, (LPBITMAPINFO)&src8, px8, NULL, 7500, &comp_sz);
+            CHECK(hcomp != NULL && comp_sz > 0);
+            if (hcomp) {
+                LPBITMAPINFO comp_bmi = (LPBITMAPINFO)GlobalLock(hcomp);
+                CHECK(comp_bmi != NULL && comp_bmi->bmiHeader.biCompression == BI_RLE8);
+                /* Decompress back via ICImageDecompress(NULL, ...) auto-locating mrle */
+                HANDLE hdec = fn_ICImageDecompress(NULL, 0, comp_bmi, NULL, NULL);
+                CHECK(hdec != NULL);
+                if (hdec) {
+                    LPBITMAPINFO dec_bmi = (LPBITMAPINFO)GlobalLock(hdec);
+                    CHECK(dec_bmi != NULL && dec_bmi->bmiHeader.biCompression == BI_RGB &&
+                          dec_bmi->bmiHeader.biWidth == 4 && dec_bmi->bmiHeader.biHeight == 4 &&
+                          dec_bmi->bmiHeader.biBitCount == 24);
+                    const BYTE *dec_bits = (const BYTE *)dec_bmi + dec_bmi->bmiHeader.biSize;
+                    /* Bottom row (y=0) = pal[2] = BGR(180,220,10); top row (y=3) = pal[1] = BGR(50,100,200) */
+                    CHECK(dec_bits[0] == 180 && dec_bits[1] == 220 && dec_bits[2] == 10);
+                    CHECK(dec_bits[3 * 12 + 0] == 50 && dec_bits[3 * 12 + 1] == 100 && dec_bits[3 * 12 + 2] == 200);
+                    GlobalUnlock(hdec);
+                    GlobalFree(hdec);
+                }
+                /* ICGetDisplayFormat on RLE8 header */
+                BITMAPINFOHEADER disp_out;
+                memset(&disp_out, 0, sizeof(disp_out));
+                HIC hdisp = fn_ICGetDisplayFormat(NULL, &comp_bmi->bmiHeader, &disp_out, 32, 0, 0);
+                CHECK(hdisp != NULL && disp_out.biCompression == BI_RGB && disp_out.biBitCount == 32 && disp_out.biWidth == 4);
+                if (hdisp) CHECK(fn_ICClose(hdisp) == ICERR_OK);
+
+                GlobalUnlock(hcomp);
+                GlobalFree(hcomp);
+            }
+
+            /* ICSeqCompressFrameStart / ICSeqCompressFrame / ICSeqCompressFrameEnd / ICCompressorFree */
+            COMPVARS cv;
+            memset(&cv, 0, sizeof(cv));
+            cv.cbSize = sizeof(cv);
+            cv.hic = h_rle;
+            cv.fccType = ICTYPE_VIDEO;
+            cv.fccHandler = mmioFOURCC('m','r','l','e');
+            cv.lKey = 2;
+            cv.lQ = 7500;
+            CHECK(fn_ICSeqStart(&cv, (LPBITMAPINFO)&src8));
+            BOOL is_key = FALSE;
+            LONG fsz = 0;
+            void *fbuf = fn_ICSeqFrame(&cv, 0, px8, &is_key, &fsz);
+            CHECK(fbuf != NULL && is_key && fsz > 0 && cv.lFrame == 1);
+            fn_ICSeqEnd(&cv);
+            fn_ICCompFree(&cv); /* also closes h_rle */
+            CHECK(cv.hic == NULL);
+        }
+
+        /* ICImageDecompress on BI_RGB directly + invalid/overflow rejection */
+        HANDLE hrgb = fn_ICImageDecompress(NULL, 0, (LPBITMAPINFO)&src8, px8, NULL);
+        CHECK(hrgb != NULL);
+        if (hrgb) GlobalFree(hrgb);
+
+        BITMAPINFO bad_rle;
+        memset(&bad_rle, 0, sizeof(bad_rle));
+        bad_rle.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bad_rle.bmiHeader.biWidth = 0x70000000;
+        bad_rle.bmiHeader.biHeight = 4;
+        bad_rle.bmiHeader.biPlanes = 1;
+        bad_rle.bmiHeader.biBitCount = 8;
+        bad_rle.bmiHeader.biCompression = BI_RLE8;
+        bad_rle.bmiHeader.biSizeImage = 4;
+        CHECK(fn_ICImageDecompress(NULL, 0, &bad_rle, px8, NULL) == NULL);
+
+        /* StretchDIB 2x software stretch + MCIWndRegisterClass + ICCompressorChoose headless cancel */
+        BITMAPINFOHEADER sbi = { sizeof(BITMAPINFOHEADER), 2, 2, 1, 32, BI_RGB, 16, 0, 0, 0, 0 };
+        BITMAPINFOHEADER dbi = { sizeof(BITMAPINFOHEADER), 4, 4, 1, 32, BI_RGB, 64, 0, 0, 0, 0 };
+        DWORD sbuf[4] = { 0x00112233, 0x00445566, 0x00778899, 0x00AABBCC };
+        DWORD dbuf[16];
+        memset(dbuf, 0, sizeof(dbuf));
+        fn_StretchDIB(&dbi, dbuf, 0, 0, 4, 4, &sbi, sbuf, 0, 0, 2, 2);
+        CHECK(dbuf[0] == 0x00112233 && dbuf[1] == 0x00112233 && dbuf[15] == 0x00AABBCC);
+
+        CHECK(fn_MCIWndReg());
+        COMPVARS bad_cv;
+        memset(&bad_cv, 0, sizeof(bad_cv));
+        bad_cv.cbSize = sizeof(bad_cv);
+        CHECK(!fn_ICCompChoose(NULL, 0, NULL, NULL, &bad_cv, NULL));
+    }
+
+    FreeLibrary(mod);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -2241,6 +2763,7 @@ int main(int argc, char **argv)
         test_graph();
         test_filters();
         test_msdmo();
+        test_msvfw32();
         if (!fails) printf("DSHOW OK\n");
     }
     CoUninitialize();
