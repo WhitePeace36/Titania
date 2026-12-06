@@ -1,9 +1,10 @@
 # Titania agent rules
 
 Workflow
-- Standard flow: analyze problem/requirement -> gather enough info -> implement -> review real code (as fits the
-  circumstances; skip test review unless needed) -> fix findings -> write tests -> verify affected tests pass.
-  Reorder or repeat steps as fits the task.
+- Standard flow: analyze problem/requirement -> gather enough info -> implement -> independent code review by a
+  brand-new read-only reviewer agent (never the implementing worker, started fresh with zero bias from the worker's
+  conversation history; skip test review unless needed) -> fix findings -> re-review -> write tests -> verify affected
+  tests pass. Reorder or repeat steps as fits the task.
 - Isolation: git worktrees off current `origin/main` are the default for parallel work (unless another approach fits
   better). Use CLAUDE.md and `.claude/` from your workspace; keep notes in `~/.cache/titania-agents/<topic>/PROGRESS.md`.
 - Concurrency & models: max 4 concurrent CPU-heavy coding/build/test workers (`gemini-4-neon-high` recommended, strict
