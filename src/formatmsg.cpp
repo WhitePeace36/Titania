@@ -16,6 +16,7 @@
  * ALLOCATE_BUFFER allocates with LocalAlloc (tt_local_alloc): the caller frees with LocalFree.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include <limits.h>
 #include <string>
 #include <unordered_map>
@@ -131,17 +132,17 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
     *ascii = nullptr;
     HMODULE res_mod = h;
     if (((uintptr_t)h & 3) == 0) {
-        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-        if (!m) return E_RES_TYPE;
-        if (m->builtin) {
-            bool nt = !strcmp(m->name, "ntdll.dll"), sys = !strcmp(m->name, "kernel32.dll") || !strcmp(m->name, "kernelbase.dll");
+        tt::module_loc loc = h ? tt::locate_module_by_addr(h) : tt::locate_module_locked(tt_main_module);
+        if (!loc.found) return E_RES_TYPE;
+        if (loc.builtin) {
+            bool nt = !strcmp(loc.name, "ntdll.dll"), sys = !strcmp(loc.name, "kernel32.dll") || !strcmp(loc.name, "kernelbase.dll");
             if (!nt && !sys) return E_RES_TYPE;
             if (!english_ok(lang)) return E_RES_LANG;
             *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
             *ascii_table = true;
             return *ascii ? 0 : E_MR_MID_NOT_FOUND;
         }
-        res_mod = (HMODULE)m->base;
+        res_mod = (HMODULE)loc.base;
     }
     auto find = k32<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD)>("FindResourceExW");
     auto load = k32<void *(WINAPI *)(HMODULE, HANDLE)>("LoadResource");
@@ -468,11 +469,11 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
     if (type > 0xFFFF) return ST_RES_TYPE;
 
     if (((uintptr_t)hmod & 3) == 0) {
-        tt_module *m = tt_find_module_by_addr(hmod);
-        if (m && m->builtin) {
+        tt::module_loc loc = tt::locate_module_by_addr(hmod);
+        if (loc.found && loc.builtin) {
             if (type != 11 /* RT_MESSAGETABLE */) return ST_RES_TYPE;
-            bool nt = !strcmp(m->name, "ntdll.dll");
-            bool sys = !strcmp(m->name, "kernel32.dll") || !strcmp(m->name, "kernelbase.dll");
+            bool nt = !strcmp(loc.name, "ntdll.dll");
+            bool sys = !strcmp(loc.name, "kernel32.dll") || !strcmp(loc.name, "kernelbase.dll");
             if (!nt && !sys) return ST_RES_TYPE;
             if (!english_ok(lang)) return ST_RES_LANG;
             /* Prefer the real in-image .rsrc RT_MESSAGETABLE so returned pointers lie within [hmod, hmod + SizeOfImage) */

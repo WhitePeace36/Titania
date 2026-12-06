@@ -81,61 +81,17 @@ void tt_loader::module_unlink(tt_module *m)
     }
 }
 
-/* the lookups proper; the caller is inside a read section (tt::ModListRead) */
-static inline tt_module *module_by_lname(const char *want)
-{
-    char have[64];
-    TT_FOR_EACH_MODULE(m) {
-        base_name_lower(m->name, have, sizeof have, true);
-        if (!strcmp(want, have)) return m;
-    }
-    return NULL;
-}
-static inline tt_module *module_by_addr(const void *addr)
-{
-    uintptr_t a = (uintptr_t)addr;
-    TT_FOR_EACH_MODULE(m) {
-        uintptr_t lo = (uintptr_t)m->base;
-        if (a >= lo && a - lo < m->size) return m;
-    }
-    return NULL;
-}
-tt_module *tt_find_module_by_name(const char *name)
-{
-    char want[64];
-    base_name_lower(name, want, sizeof want, true);   /* the caller's string: read outside the section */
-    tt::ModListRead rd;
-    return module_by_lname(want);
-}
-
 /* Is addr in the image of a module of the program's (not a builtin's)? For the stop handler (process.cpp): a read
  * section without a no-suspend region, async-signal-safe, never blocks. */
 bool tt_pe_code_addr(uintptr_t addr)
 {
-    unsigned e = tt_modlist_read_begin();
-    tt_module *m = module_by_addr((const void *)addr);
-    bool r = m && !m->builtin;
-    tt_modlist_read_end(e);
-    return r;
+    return tt::with_module_by_addr_signal((const void *)addr, [](tt_module *m) { return m && !m->builtin; });
 }
-tt_module *tt_find_module_by_addr(const void *addr)
-{
-    tt::ModListRead rd;
-    return module_by_addr(addr);
-}
-/* The base of the module found, read inside the lookup's own section (the module may be freed by FreeLibrary
- * once the section ends). One section, a no-suspend region like every other one. (Bug: GetModuleHandle,
- * GetModuleHandleEx by address and RtlPcToFileHeader put a bare section around tt_find_module_by_*, whose own
- * section is a region. A stop that arrived during the lookup was taken when that inner region ended, inside the
- * bare one: a thread terminated there kept the section for good, and the next FreeLibrary that unloaded a DLL
- * waited for it for ever, with the loader lock held.) */
+/* The base of the module found, read inside a single ModListRead no-suspend section (the module may be freed by
+ * FreeLibrary once the section ends). */
 void *tt_loader::module_base_by_name(const char *name)
 {
-    char want[64];
-    base_name_lower(name, want, sizeof want, true);
-    tt::ModListRead rd;
-    tt_module *m = module_by_lname(want);
-    return m ? m->base : NULL;
+    return tt::with_module_by_name(name, [](tt_module *m) -> void * { return m ? m->base : NULL; });
 }
 /* Loads by full path are matched by the file, not the name (bug: a wrapper DLL in the game's directory that
  * loads <system32>\ddraw.dll, dinput8.dll or d3d9.dll by path, as DDrawCompat, dxwrapper and mod loaders do,
@@ -259,10 +215,8 @@ static void *builtin_base_by_addr(const void *addr)
 void *tt_loader::module_base_by_addr(const void *addr)
 {
     if (!addr) return NULL;
-    {
-        tt::ModListRead rd;
-        if (tt_module *m = module_by_addr(addr)) return m->base;
-    }
+    if (void *b = tt::with_module_by_addr(addr, [](tt_module *m) -> void * { return m ? m->base : NULL; }))
+        return b;
     /* Builtin exports live in Titania's ELF or TITANIA_RELAY trampolines rather than their PE image.
      * Acquire relay_lock outside ModListRead so lock order stays strictly acyclic. */
     const char *dll = NULL;

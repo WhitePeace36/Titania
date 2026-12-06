@@ -1,9 +1,8 @@
 /* module_lookup.h: safe module-list lookup helpers (Wave C #1 / Part 1 Arch #1).
  *
- * tt_find_module_by_addr() and tt_find_module_by_name() acquire and immediately drop
- * tt::ModListRead before returning a raw tt_module *, which is a use-after-free against
- * concurrent FreeLibrary whenever the caller dereferences the returned pointer without
- * holding tt::ModListRead or tt_loader_lock.
+ * All lookups into tt_modules must stay strictly inside a read section (tt::ModListRead /
+ * tt::ModListSignalRead) or under tt_loader_lock so concurrent FreeLibrary cannot free or
+ * unmap a tt_module while a caller reads its fields.
  *
  * Use tt::with_module_by_addr / tt::with_module_by_name to inspect a module strictly inside
  * a single tt::ModListRead section, tt::locate_module_by_addr / tt::snapshot_module_by_* to
@@ -110,6 +109,7 @@ struct module_loc {
     size_t size = 0;
     char name[64] = {};
 };
+static_assert(sizeof(module_loc::name) == sizeof(tt_module::name), "module_loc::name size mismatch");
 
 static inline module_loc locate_module_locked(const tt_module *m)
 {
@@ -144,6 +144,7 @@ struct module_snapshot {
     std::string unix_path;
     std::u16string win_path;
 };
+static_assert(sizeof(module_snapshot::name) == sizeof(tt_module::name), "module_snapshot::name size mismatch");
 
 static inline module_snapshot snapshot_module_locked(const tt_module *m, bool copy_paths = false)
 {

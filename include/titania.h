@@ -780,10 +780,9 @@ namespace tt { struct ModListRead { unsigned e; ModListRead() : e((tt_nosuspend_
                                     ModListRead(const ModListRead &) = delete; ModListRead &operator=(const ModListRead &) = delete; }; }
 #endif
 tt_module *tt_load_library(const char *name, DWORD *err);  /* name: win or unix path or bare name */
-/* lookups take a read section of their own; the module stays valid only while it cannot be
- * unloaded (the caller holds a reference or the loader lock, or is inside a read section) */
-tt_module *tt_find_module_by_name(const char *name);
-tt_module *tt_find_module_by_addr(const void *addr);
+/* Module lookups must use scoped helpers in include/module_lookup.h (tt::with_module_by_addr /
+ * tt::with_module_by_name / tt::locate_module_by_addr* / tt::find_module_by_*_locked) so raw
+ * tt_module * pointers never escape a ModListRead section or tt_loader_lock. */
 tt_module *tt_load_exe(const char *unix_path);
 void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal);
 BOOL tt_free_library(HMODULE h);

@@ -5,6 +5,7 @@
  * information, versions, processor topology).
  */
 #include "kernel32_internal.h"
+#include "module_lookup.h"
 #include "timezones.h"
 /* ------------------------------------------------------------------ last error */
 
@@ -930,7 +931,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
         DWORD64 pc = ctx->Rip;
-        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) break;
         if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
         DWORD64 base = 0, frame = 0; void *data;
         RUNTIME_FUNCTION *fe = lookup ? lookup(pc, &base, nullptr) : nullptr;
@@ -943,7 +944,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     ULONG_PTR ebp = r[0], pc = r[1];
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
-        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) break;
         if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
         if (ebp < lo || ebp > hi || hi - ebp < 8 || (ebp & 3)) break;
         pc = ((ULONG_PTR *)ebp)[1];

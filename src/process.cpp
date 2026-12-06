@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "module_lookup.h"
 uint8_t *tt_peb;
 int tt_debug;
 bool tt_list_imports;
@@ -1050,10 +1051,9 @@ static HANDLE create_thread(SIZE_T stack, DWORD (WINAPI *start)(void *), void *a
     }
     /* threads of the program count, Titania's own service threads (start in host code) do not, like
      * Windows' system worker threads */
-    {
-        tt_module *sm = tt_find_module_by_addr((void *)start);
-        t->counted = sm && !sm->builtin;
-    }
+    t->counted = tt::with_module_by_addr((void *)start, [](tt_module *sm) {
+        return sm && !sm->builtin;
+    });
     if (t->counted) __atomic_add_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a; pthread_attr_init(&a);
     /* The reservation: the size given with STACK_SIZE_PARAM_IS_A_RESERVATION, else (size 0, or a commit size) the

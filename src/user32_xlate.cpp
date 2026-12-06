@@ -1,5 +1,6 @@
 /* user32_xlate.cpp: A/W message translation, window procedures, SendMessage to other threads (split from user32.cpp) */
 #include "user32_internal.h"
+#include "module_lookup.h"
 
 /* ------------------------------------------------------------------ A/W message translation */
 /* Windows translates the parameters of character and text messages whenever the API that hands a message
@@ -31,7 +32,9 @@ WNDPROC tt_user32::pe_defproc(int id, WNDPROC fallback)
 {
     WNDPROC cached = __atomic_load_n(&pe_defproc_cache[id], __ATOMIC_ACQUIRE);
     if (cached) return cached;
-    if (tt_module *u32 = tt_find_module_by_name("user32.dll")) {
+    /* Builtin user32.dll is never unloaded; resolve outside ModListRead since tt_get_proc_address may take locks. */
+    tt_module *u32 = tt::with_module_by_name("user32.dll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
+    if (u32) {
         if (void *fn = tt_get_proc_address(u32, pe_defproc_names[id], 0)) {
             __atomic_store_n(&pe_defproc_cache[id], (WNDPROC)fn, __ATOMIC_RELEASE);
             return (WNDPROC)fn;

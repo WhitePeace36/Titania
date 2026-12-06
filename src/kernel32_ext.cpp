@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "fingerprint.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -920,9 +921,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     e.Protect = m.Protect;
                     e.Type = m.Type;
                     if ((flags & PSS_CAPTURE_VA_SPACE_SEC_) && is_self && m.Type == 0x1000000 /* MEM_IMAGE */) {
-                        tt::ModListRead rd;
-                        tt_module *mod = tt_find_module_by_addr(m.BaseAddress);
-                        if (mod) {
+                        tt::with_module_by_addr(m.BaseAddress, [&](tt_module *mod) {
+                            if (!mod) return;
                             e.ImageBase = mod->base;
                             e.SizeOfImage = (DWORD)mod->size;
                             if (mod->win_path) {
@@ -930,7 +930,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                                 e.MappedFileName = (const WCHAR *)s->strings.back().c_str();
                                 e.MappedFileNameLength = (WORD)(s->strings.back().size() * 2);
                             }
-                        }
+                        });
                     }
                     s->va_regions.push_back(e);
                 }
@@ -1370,18 +1370,27 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 
 /* ------------------------------------------------------------------ psapi (K32*) */
 
-static tt_module *module_of(HMODULE h) { return h ? tt_find_module_by_addr(h) : tt_main_module; }
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     (void)p;
-    tt_module *m = module_of(h);
-    if (!m) return set_error_ret(ERROR_MOD_NOT_FOUND, 0);
-    WCHAR tmp[256];
-    const WCHAR *n = m->win_path ? base_name(m->win_path) : (wide_from_ascii(tmp, m->name, 256), tmp);
-    size_t l = tt_wcslen(n);
+    std::u16string name;
+    auto copy_base = [&](tt_module *m) -> bool {
+        if (!m) return false;
+        if (m->win_path) {
+            name.assign((const char16_t *)base_name(m->win_path));
+        } else {
+            WCHAR tmp[256];
+            wide_from_ascii(tmp, m->name, 256);
+            name.assign((const char16_t *)tmp);
+        }
+        return true;
+    };
+    bool found = h ? tt::with_module_by_addr(h, copy_base) : copy_base(tt_main_module);
+    if (!found) return set_error_ret(ERROR_MOD_NOT_FOUND, 0);
+    size_t l = name.size();
     if (!len) return 0;
     if (l >= len) l = len - 1;
-    memcpy(buf, n, l * 2); buf[l] = 0;
+    memcpy(buf, name.c_str(), l * 2); buf[l] = 0;
     return (DWORD)l;
 }
 static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWORD len)
@@ -1461,9 +1470,17 @@ struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
 static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
 {
     (void)p;
-    tt_module *m = module_of(h);
-    if (!m || !mi || cb < sizeof *mi) return set_error_ret(m ? ERROR_INSUFFICIENT_BUFFER : ERROR_MOD_NOT_FOUND, FALSE);
-    mi->lpBaseOfDll = m->base; mi->SizeOfImage = (DWORD)m->size; mi->EntryPoint = m->entry;
+    MODULEINFO_ info = {};
+    auto copy_info = [&](tt_module *m) -> bool {
+        if (!m) return false;
+        info.lpBaseOfDll = m->base;
+        info.SizeOfImage = (DWORD)m->size;
+        info.EntryPoint = m->entry;
+        return true;
+    };
+    bool found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);
+    if (!found || !mi || cb < sizeof *mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_MOD_NOT_FOUND, FALSE);
+    *mi = info;
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
@@ -2810,13 +2827,11 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
     extern bool tt_image_view_win_path(const void *addr, std::u16string *out);   /* ntdll_vm.cpp */
     std::string unix_path;
     std::u16string win_path;
-    {
-        tt::ModListRead rd;
-        if (tt_module *m = tt_find_module_by_addr(addr)) {
-            if (m->unix_path) unix_path = m->unix_path;
-            else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
-        }
-    }
+    tt::with_module_by_addr(addr, [&](tt_module *m) {
+        if (!m) return;
+        if (m->unix_path) unix_path = m->unix_path;
+        else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
+    });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
         FILE *f = fopen("/proc/self/maps", "r");
         char line[4096];

@@ -136,16 +136,27 @@ static __thread volatile sig_atomic_t in_fatal_crash;
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
 {
     *known_code = false;
+    DWORD64 mod_base = 0;
+    bool mod_known = false;
     auto probe = [&](tt_module *m) -> RUNTIME_FUNCTION * {
         if (!m || m->builtin) return NULL;
-        *known_code = true;
-        *base = (DWORD64)m->base;
-        RUNTIME_FUNCTION *f = m->pdata ? search_table(m->pdata, m->npdata, (DWORD)(pc - *base)) : NULL;
-        while (f && (f->UnwindData & 1)) f = (RUNTIME_FUNCTION *)(*base + (f->UnwindData & ~1u));
+        mod_known = true;
+        mod_base = (DWORD64)m->base;
+        RUNTIME_FUNCTION *f = m->pdata ? search_table(m->pdata, m->npdata, (DWORD)(pc - mod_base)) : NULL;
+        for (int hops = 0; f && (f->UnwindData & 1) && hops < 32; hops++) {
+            DWORD rva = f->UnwindData & ~1u;
+            if (rva > m->size || m->size - rva < sizeof(RUNTIME_FUNCTION)) { f = NULL; break; }
+            f = (RUNTIME_FUNCTION *)(mod_base + rva);
+        }
+        if (f && (f->UnwindData & 1)) f = NULL;
         return f;
     };
     RUNTIME_FUNCTION *fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
                                     : tt::with_module_by_addr_signal((void *)pc, probe);
+    if (mod_known) {
+        *known_code = true;
+        *base = mod_base;
+    }
     if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
         __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
@@ -169,8 +180,10 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
                 if (fe) { *base = cbs[i].base; break; }
             }
         }
+        for (int hops = 0; fe && (fe->UnwindData & 1) && hops < 32; hops++)
+            fe = (RUNTIME_FUNCTION *)(*base + (fe->UnwindData & ~1u));
+        if (fe && (fe->UnwindData & 1)) fe = NULL;
     }
-    while (fe && (fe->UnwindData & 1)) fe = (RUNTIME_FUNCTION *)(*base + (fe->UnwindData & ~1u));
     return fe;
 }
 
