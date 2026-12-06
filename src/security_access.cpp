@@ -1336,7 +1336,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckAndAuditAlarm(const UNICODE_STRING *sub
     if (!on_close || !tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)(on_close ? pst : STATUS_ACCESS_VIOLATION);
     /* Uses the calling thread's impersonation token (STATUS_NO_IMPERSONATION_TOKEN if none) */
     token *imp = thread_token(tt_current());
-    if (!imp) return (NTSTATUS_S)0xC00000A6; /* STATUS_NO_IMPERSONATION_TOKEN */
+    if (!imp) return (NTSTATUS_S)0xC000005C; /* STATUS_NO_IMPERSONATION_TOKEN */
     token_unref(imp);
     BYTE priv_buf[64] = {};
     DWORD priv_len = sizeof priv_buf;
@@ -1360,7 +1360,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeAndAuditAlarm(const UNICODE_STRIN
     if (obj_name && !tt_probe_read_range(obj_name, sizeof *obj_name, &pst)) return (NTSTATUS_S)pst;
     if (!on_close || !tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)(on_close ? pst : STATUS_ACCESS_VIOLATION);
     token *imp = thread_token(tt_current());
-    if (!imp) return (NTSTATUS_S)0xC00000A6; /* STATUS_NO_IMPERSONATION_TOKEN */
+    if (!imp) return (NTSTATUS_S)0xC000005C; /* STATUS_NO_IMPERSONATION_TOKEN */
     token_unref(imp);
     BYTE priv_buf[64] = {};
     DWORD priv_len = sizeof priv_buf;
@@ -1408,6 +1408,23 @@ static WINAPI NTSTATUS_S tt_NtSetInformationToken(HANDLE token_h, int cls, void 
 {
     NTSTATUS pst = 0;
     if (len && !tt_probe_read_range(info, len, &pst)) return (NTSTATUS_S)pst;
+    /* Probe inner guest SID/ACL pointers before delegating to advapi32!SetTokenInformation */
+    if ((cls == 4 || cls == 5) && len >= sizeof(void *)) {
+        if (!info) return (NTSTATUS_S)0xC0000005;
+        const void *sid_p = nullptr;
+        memcpy(&sid_p, info, sizeof sid_p);
+        if (sid_p && !probe_sid_read(sid_p, &pst)) return (NTSTATUS_S)pst;
+    } else if (cls == 6 && len >= sizeof(void *)) {
+        if (!info) return (NTSTATUS_S)0xC0000005;
+        const void *acl_p = nullptr;
+        memcpy(&acl_p, info, sizeof acl_p);
+        if (acl_p && !probe_acl_read(acl_p, &pst)) return (NTSTATUS_S)pst;
+    } else if (cls == 25 && len >= 2 * sizeof(void *)) {
+        if (!info) return (NTSTATUS_S)0xC0000005;
+        const void *sid_p = nullptr;
+        memcpy(&sid_p, info, sizeof sid_p);
+        if (sid_p && !probe_sid_read(sid_p, &pst)) return (NTSTATUS_S)pst;
+    }
     DWORD err;
     token *k = token_of(token_h, 0x80 /* TOKEN_ADJUST_DEFAULT */, &err);
     if (!k) return token_err_to_nt(token_h, err);
@@ -1483,7 +1500,8 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (NTSTATUS_S)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
     }
-    if (!pkg_sid || !tt_probe_read_range(pkg_sid, 8, &pst)) return (NTSTATUS_S)(pkg_sid ? pst : (NTSTATUS)0xC000000D);
+    if (!pkg_sid) return (NTSTATUS_S)0xC000000D;
+    if (!probe_sid_read(pkg_sid, &pst)) return (NTSTATUS_S)pst;
     if (!sid_valid(pkg_sid)) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     struct SID_ATTR_LB_ { void *Sid; DWORD Attributes; };
     if (cap_count) {
@@ -1572,12 +1590,16 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
             if (level < 0 || level > 3) return (NTSTATUS_S)0xC00000A5;
         }
     }
-    const void *user_sid_p = *(void *const *)user;
-    if (!user_sid_p || !tt_probe_read_range(user_sid_p, 8, &pst) || !sid_valid(user_sid_p))
-        return (NTSTATUS_S)0xC0000078;
-    const void *pg_sid_p = *(void *const *)primary_group;
-    if (!pg_sid_p || !tt_probe_read_range(pg_sid_p, 8, &pst) || !sid_valid(pg_sid_p))
-        return (NTSTATUS_S)0xC0000078;
+    const void *user_sid_p = nullptr;
+    memcpy(&user_sid_p, user, sizeof user_sid_p);
+    if (!user_sid_p) return (NTSTATUS_S)0xC0000078;
+    if (!probe_sid_read(user_sid_p, &pst)) return (NTSTATUS_S)pst;
+    if (!sid_valid(user_sid_p)) return (NTSTATUS_S)0xC0000078;
+    const void *pg_sid_p = nullptr;
+    memcpy(&pg_sid_p, primary_group, sizeof pg_sid_p);
+    if (!pg_sid_p) return (NTSTATUS_S)0xC0000078;
+    if (!probe_sid_read(pg_sid_p, &pst)) return (NTSTATUS_S)pst;
+    if (!sid_valid(pg_sid_p)) return (NTSTATUS_S)0xC0000078;
 
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
     if (!n) return (NTSTATUS_S)0xC000009A;
@@ -1585,8 +1607,10 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (pglen <= sizeof n->group.b) memcpy(n->group.b, pg_sid_p, pglen);
     if (default_dacl) {
         if (!tt_probe_read_range(default_dacl, sizeof(void *), &pst)) { token_unref(n); return (NTSTATUS_S)pst; }
-        const ACL_ *acl = *(const ACL_ *const *)default_dacl;
+        const ACL_ *acl = nullptr;
+        memcpy(&acl, default_dacl, sizeof acl);
         if (acl) {
+            if (!probe_acl_read(acl, &pst)) { token_unref(n); return (NTSTATUS_S)pst; }
             if (!acl_ok(acl)) { token_unref(n); return (NTSTATUS_S)0xC0000077; }
             delete n->dacl;
             n->dacl = new std::vector<BYTE>((const BYTE *)acl, (const BYTE *)acl + acl->AclSize);

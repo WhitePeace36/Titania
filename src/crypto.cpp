@@ -1586,19 +1586,33 @@ static WINAPI NTSTATUS_ tt_SystemFunction004(const sf_ustring *in, const sf_ustr
 
     BYTE k[7] = {}, blk[8] = {}, enc[8] = {};
     memcpy(k, key->Buffer, kl);
+    /* Stage output when in/out overlap so writing the 8-byte header cannot clobber plaintext block 0 */
+    uintptr_t in_a = (uintptr_t)in->Buffer, out_a = (uintptr_t)out->Buffer;
+    bool overlap = in_len && out_a < in_a + in_len && in_a < out_a + total;
+    BYTE *staged = overlap ? (BYTE *)malloc(total) : nullptr;
+    if (overlap && !staged) {
+        explicit_bzero(k, sizeof k);
+        return ST_NO_MEMORY;
+    }
+    BYTE *dst = staged ? staged : out->Buffer;
     /* Header block: little-endian { in_len, version=1 } */
     memcpy(blk, &in_len, 4);
     DWORD ver = 1;
     memcpy(blk + 4, &ver, 4);
     bool ok = sf_des_block(k, blk, enc, true);
-    if (ok) memcpy(out->Buffer, enc, 8);
+    if (ok) memcpy(dst, enc, 8);
     for (DWORD ofs = 0; ok && ofs < crypt_len; ofs += 8) {
         memset(blk, 0, sizeof blk);
         DWORD rem = in_len > ofs ? in_len - ofs : 0;
         if (rem > 8) rem = 8;
         if (rem) memcpy(blk, in->Buffer + ofs, rem);
         ok = sf_des_block(k, blk, enc, true);
-        if (ok) memcpy(out->Buffer + 8 + ofs, enc, 8);
+        if (ok) memcpy(dst + 8 + ofs, enc, 8);
+    }
+    if (staged) {
+        if (ok) memcpy(out->Buffer, staged, total);
+        explicit_bzero(staged, total);
+        free(staged);
     }
     explicit_bzero(k, sizeof k);
     explicit_bzero(blk, sizeof blk);

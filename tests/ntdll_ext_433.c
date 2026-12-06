@@ -178,6 +178,14 @@ static void test_cryptbase(void)
     CHECK(sf004(&uin, &uzerok, &uout) == (NTSTATUS)0xC00000F0, "SF004 STATUS_INVALID_PARAMETER_2");
     CHECK(sf004(&uin, &ukey, &uout) == 0 && uout.Length == 32, "SF004 19 bytes -> 32 bytes");
     CHECK(sf005(&uout, &ukey, &udec) == 0 && udec.Length == 19 && memcmp(pbuf, msg, 19) == 0, "SF004/005 round-trip");
+    /* M5: Overlapping in-place SF004 (in.Buffer == out.Buffer) must not clobber block 0 */
+    BYTE ovbuf[64] = { 0 };
+    memcpy(ovbuf, msg, 19);
+    USTRING_SF uov_in = { 19, sizeof ovbuf, ovbuf };
+    USTRING_SF uov_out = { 0, sizeof ovbuf, ovbuf };
+    CHECK(sf004(&uov_in, &ukey, &uov_out) == 0 && uov_out.Length == 32, "SF004 in-place overlap");
+    memset(pbuf, 0, sizeof pbuf);
+    CHECK(sf005(&uov_out, &ukey, &udec) == 0 && udec.Length == 19 && memcmp(pbuf, msg, 19) == 0, "SF004/005 in-place round-trip");
     BYTE wrongk[5] = { 'x','y','z','1','2' };
     USTRING_SF uwrong = { 5, 5, wrongk };
     CHECK(sf005(&uout, &uwrong, &udec) == (NTSTATUS)0xC0000058, "SF005 wrong key -> STATUS_UNKNOWN_REVISION");
@@ -358,6 +366,17 @@ static void test_dbgeng(void)
     CHECK(((rwv_t)dsv[3])(ds, (uint64_t)(uintptr_t)&target_val, &read_val, 4, &xfer) == S_OK && read_val == 0x12345678, "ReadVirtual");
     CHECK(((rwv_t)dsv[4])(ds, (uint64_t)(uintptr_t)&target_val, &new_val, 4, &xfer) == S_OK && target_val == 0xCAFEBABE, "WriteVirtual");
 
+    /* H5 & M3: dbgeng overflow & sentinel guards */
+    typedef HRESULT (WINAPI *grpsi_t)(void *, uint64_t, ULONG *, ULONG, ULONG *);
+    typedef HRESULT (WINAPI *rpv_t)(void *, ULONG, uint64_t, uint64_t *);
+    typedef HRESULT (WINAPI *gmp_t)(void *, ULONG, uint64_t *, ULONG, void *);
+    ULONG dummy_id = 0;
+    CHECK(((grpsi_t)cv[9])(client, 0, &dummy_id, 0x40000001u, NULL) == E_INVALIDARG, "H5 GetRunningProcessSystemIds count overflow");
+    uint64_t ptrs_out[2] = { 0, 0 };
+    CHECK(FAILED(((rpv_t)dsv[8])(ds, 2, 0xFFFFFFFFFFFFFFF8ull, ptrs_out)), "M3 ReadPointersVirtual wraparound rejected");
+    BYTE mp_buf[64] = { 0 };
+    CHECK(((gmp_t)symv[17])(sym, 1, NULL, 0xFFFFFFFFu, mp_buf) == S_OK && *(uint64_t *)mp_buf == 0xFFFFFFFFFFFFFFFFull, "M3 GetModuleParameters start=0xFFFFFFFF sentinel");
+
     /* IDebugSystemObjects */
     void **sov = *(void ***)so;
     ULONG spid = 0;
@@ -399,9 +418,9 @@ static DWORD WINAPI alpc_server_thread(void *p)
     sz = sizeof req;
     if (pSWR(a->port, 0, NULL, NULL, &req, &sz, NULL, NULL) != 0) { CloseHandle(comm); return 3; }
 
-    /* Echo payload with XOR 1 */
+    /* Echo payload with XOR 1, replying via listening connection port (H4 regression) */
     for (USHORT i = 0; i < req.hdr.u1.s1.DataLength; i++) req.body[i] ^= 1;
-    if (pSWR(comm, 0, &req.hdr, NULL, NULL, NULL, NULL, NULL) != 0) { CloseHandle(comm); return 4; }
+    if (pSWR(a->port, 0, &req.hdr, NULL, NULL, NULL, NULL, NULL) != 0) { CloseHandle(comm); return 4; }
     CloseHandle(comm);
     a->ok = 1;
     return 0;
@@ -580,9 +599,25 @@ static void test_ntdll_subsystems(void)
     UNICODE_STRING qus = { 0, sizeof qbuf, qbuf };
     ULONG qlen = 0;
     CHECK(pQSym(hsym2, &qus, &qlen) == 0 && wcscmp(qbuf, stgt) == 0, "NtQuerySymbolicLinkObject matches target");
+    /* M4: Make symlink permanent, verify it survives handle close, then make temporary & close */
+    CHECK(pMakePerm(hsym) == 0, "M4 NtMakePermanentObject on symlink");
     CloseHandle(hsym2);
     CloseHandle(hsym);
+    hsym2 = NULL;
+    CHECK(pOSym(&hsym2, 0x00010001 /* DELETE | SYMBOLIC_LINK_QUERY */, &soa) == 0 && hsym2 != NULL, "M4 permanent symlink survived close");
+    CHECK(pMakeTemp(hsym2) == 0, "M4 NtMakeTemporaryObject on symlink");
+    CloseHandle(hsym2);
+    hsym2 = NULL;
+    CHECK(pOSym(&hsym2, 1, &soa) == (NTSTATUS)0xC0000034, "M4 temporary symlink removed on last close");
     CloseHandle(hdir);
+    /* M4: Non-permanent directory removed on last close so recreate succeeds */
+    HANDLE hdir2 = NULL;
+    CHECK(pCDir(&hdir2, 0xF000F, &oa) == 0 && hdir2 != NULL, "M4 non-permanent dir recreated after close");
+    CloseHandle(hdir2);
+    /* M4: Invalid RootDirectory rejected even with NULL ObjectName */
+    OBJECT_ATTRIBUTES bad_oa;
+    InitializeObjectAttributes(&bad_oa, NULL, 0, (HANDLE)(LONG_PTR)-1, NULL);
+    CHECK(pCDir(&hdir2, 0xF000F, &bad_oa) == (NTSTATUS)0xC0000024, "M4 bad RootDirectory with NULL name");
 
     /* IOCP + Reserve + Open + Query + SetEx */
     typedef NTSTATUS (WINAPI *ciocp_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES *, ULONG);
@@ -609,8 +644,14 @@ static void test_ntdll_subsystems(void)
     CHECK(pSetEx(hi1, hres_apc, 0x11, 0x22, 0, 5) == (NTSTATUS)0xC0000024, "NtSetIoCompletionEx wrong reserve type");
     CHECK(pSetEx(hi1, hres_io, 0x11, 0x22, 0, 5) == 0, "NtSetIoCompletionEx");
     ULONG depth = 99, rlen = 0;
+    /* L1: size query (NULL, 0, &rlen) -> STATUS_INFO_LENGTH_MISMATCH + rlen=4 */
+    CHECK(pQIocp(hi2, 0, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 4, "L1 NtQueryIoCompletion size query");
     CHECK(pQIocp(hi2, 0, &depth, sizeof depth, &rlen) == 0 && depth == 1 && rlen == 4, "NtQueryIoCompletion depth=%lu", (unsigned long)depth);
     CloseHandle(hres_apc); CloseHandle(hres_io); CloseHandle(hi2); CloseHandle(hi1);
+    /* H6: After last close, named IOCP can be created again cleanly */
+    HANDLE hi3 = NULL;
+    CHECK(pCIocp(&hi3, 0x1F0003, &ioa, 0) == 0 && hi3 != NULL, "H6 named IOCP recreate after close");
+    CloseHandle(hi3);
 
     /* Transactions */
     typedef NTSTATUS (WINAPI *ctx_t)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, GUID *, HANDLE, ULONG, ULONG, ULONG, LARGE_INTEGER *, UNICODE_STRING *);
@@ -660,6 +701,13 @@ static void test_ntdll_subsystems(void)
         BYTE qea[64] = { 0 };
         CHECK(pQryEa(hf_ea, &iosb, qea, sizeof qea, TRUE, NULL, 0, NULL, TRUE) == 0 &&
               qea[5] == 4 && *(USHORT *)(qea + 6) == 3 && memcmp(qea + 8, "TEST\0abc", 8) == 0, "NtQueryEaFile round-trip");
+        /* H3 & L3: embedded NUL and wrapping NextEntryOffset rejected */
+        BYTE bad_ea[32] = { 0 };
+        bad_ea[5] = 4; memcpy(bad_ea + 8, "A\0BC\0x", 6); bad_ea[6] = 1;
+        CHECK(pSetEa(hf_ea, &iosb, bad_ea, 16) == (NTSTATUS)0x80000014, "L3 NtSetEaFile embedded NUL rejected");
+        memset(bad_ea, 0, sizeof bad_ea);
+        *(ULONG *)bad_ea = 0xFFFFFFF0u; bad_ea[5] = 2; memcpy(bad_ea + 8, "AB\0", 3);
+        CHECK(pSetEa(hf_ea, &iosb, bad_ea, 16) == (NTSTATUS)0x80000014, "H3 NtSetEaFile wrap next_off rejected");
         /* Delete EA (ValLen=0) */
         memset(eabuf, 0, sizeof eabuf);
         eabuf[5] = 4; memcpy(eabuf + 8, "TEST", 5);
@@ -710,8 +758,8 @@ static void test_ntdll_subsystems(void)
     SECURITY_DESCRIPTOR sd;
     InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
     SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);
-    CHECK(pACAA(NULL, NULL, NULL, NULL, &sd, 1, &gm, FALSE, &gm_out, &ac_st, &on_close) == (NTSTATUS)0xC00000A6,
-          "NtAccessCheckAndAuditAlarm without impersonation -> NO_IMPERSONATION_TOKEN");
+    CHECK(pACAA(NULL, NULL, NULL, NULL, &sd, 1, &gm, FALSE, &gm_out, &ac_st, &on_close) == (NTSTATUS)0xC000005C,
+          "H7 NtAccessCheckAndAuditAlarm without impersonation -> STATUS_NO_IMPERSONATION_TOKEN (0xC000005C)");
     CHECK(pIAT(GetCurrentThread()) == 0, "NtImpersonateAnonymousToken(self)");
     RevertToSelf();
     CHECK(pCOA(NULL, NULL, FALSE) == 0, "NtCloseObjectAuditAlarm");
@@ -722,6 +770,11 @@ static void test_ntdll_subsystems(void)
     if (dtok) {
         TOKEN_DEFAULT_DACL dacl = { NULL };
         CHECK(pSIT(dtok, TokenDefaultDacl, &dacl, sizeof dacl) == 0, "NtSetInformationToken(DefaultDacl)");
+        /* C2: bad inner ACL/SID pointer -> STATUS_ACCESS_VIOLATION */
+        TOKEN_DEFAULT_DACL bad_dacl = { (PACL)(uintptr_t)0x1000 };
+        CHECK(pSIT(dtok, TokenDefaultDacl, &bad_dacl, sizeof bad_dacl) == (NTSTATUS)0xC0000005, "C2 NtSetInformationToken bad inner ACL");
+        TOKEN_OWNER bad_own = { (PSID)(uintptr_t)0x1000 };
+        CHECK(pSIT(dtok, TokenOwner, &bad_own, sizeof bad_own) == (NTSTATUS)0xC0000005, "C2 NtSetInformationToken bad inner SID");
         ULONG grlen = 0;
         CHECK(pAGT(dtok, TRUE, NULL, 0, NULL, &grlen) == 0, "NtAdjustGroupsToken reset");
         CloseHandle(dtok);
@@ -746,6 +799,45 @@ static void test_ntdll_subsystems(void)
     CHECK(pAux(0, NULL, &t_val, NULL) == (NTSTATUS)0xC0000005, "NtConvertAux NULL -> ACCESS_VIOLATION");
     CHECK(pAux(0, &f_val, &t_val, NULL) == (NTSTATUS)0xC00000BB, "NtConvertAux -> NOT_SUPPORTED");
     CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000354, "NtSystemDebugControl -> DEBUGGER_INACTIVE");
+
+    /* H2: NtQuerySystemEnvironmentValueEx path traversal rejected */
+    typedef NTSTATUS (WINAPI *qsevx_t)(UNICODE_STRING *, GUID *, void *, ULONG *, ULONG *);
+    qsevx_t pQSEVX = (qsevx_t)GetProcAddress(nt, "NtQuerySystemEnvironmentValueEx");
+    WCHAR trav_nm[] = L"../../etc/passwd";
+    UNICODE_STRING trav_us = { (USHORT)(wcslen(trav_nm) * 2), (USHORT)(wcslen(trav_nm) * 2 + 2), trav_nm };
+    GUID zero_g = { 0 }; ULONG ev_len = 16; BYTE ev_buf[16];
+    CHECK(pQSEVX(&trav_us, &zero_g, ev_buf, &ev_len, NULL) == (NTSTATUS)0xC000000D, "H2 NtQuerySystemEnvironmentValueEx traversal rejected");
+
+    /* M2: NtSetSystemTime INT64_MIN rejected cleanly */
+    typedef NTSTATUS (WINAPI *sst_t)(const LARGE_INTEGER *, LARGE_INTEGER *);
+    sst_t pSST = (sst_t)GetProcAddress(nt, "NtSetSystemTime");
+    LARGE_INTEGER bad_t; bad_t.QuadPart = INT64_MIN;
+    CHECK(pSST(&bad_t, NULL) == (NTSTATUS)0xC000000D, "M2 NtSetSystemTime negative rejected");
+
+    /* C1: Async NtNotifyChangeDirectoryFile directly into guest IO_STATUS_BLOCK without UAF */
+    typedef NTSTATUS (WINAPI *ncdf_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, ULONG, BOOLEAN);
+    ncdf_t pNCDF = (ncdf_t)GetProcAddress(nt, "NtNotifyChangeDirectoryFile");
+    WCHAR dw_dir[MAX_PATH], dw_file[MAX_PATH];
+    swprintf(dw_dir, MAX_PATH, L"%lsdw433_%lu", tmp_dir, (unsigned long)GetCurrentProcessId());
+    CreateDirectoryW(dw_dir, NULL);
+    HANDLE hdw = CreateFileW(dw_dir, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    if (hdw != INVALID_HANDLE_VALUE) {
+        HANDLE dw_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        IO_STATUS_BLOCK dw_iosb = { { (NTSTATUS)0x103 }, 0 };
+        DWORD dw_buf[256] = { 0 };
+        NTSTATUS dst = pNCDF(hdw, dw_ev, NULL, NULL, &dw_iosb, dw_buf, sizeof dw_buf, FILE_NOTIFY_CHANGE_FILE_NAME, FALSE);
+        CHECK(dst == (NTSTATUS)0x00000103 || dst == 0, "C1 NtNotifyChangeDirectoryFile async armed st=0x%08lx", (unsigned long)dst);
+        swprintf(dw_file, MAX_PATH, L"%ls\\ping.txt", dw_dir);
+        HANDLE hf_ping = CreateFileW(dw_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf_ping != INVALID_HANDLE_VALUE) CloseHandle(hf_ping);
+        CHECK(WaitForSingleObject(dw_ev, 3000) == WAIT_OBJECT_0, "C1 NtNotifyChangeDirectoryFile event signaled");
+        CHECK(dw_iosb.Status == 0 && dw_iosb.Information > 0, "C1 NtNotifyChangeDirectoryFile iosb updated");
+        DeleteFileW(dw_file);
+        CloseHandle(dw_ev);
+        CloseHandle(hdw);
+    }
+    RemoveDirectoryW(dw_dir);
 
     /* WOW64 cross-process work list atomics */
     typedef struct { uint32_t first, counter; } CP_HDR;
@@ -775,6 +867,9 @@ static void test_ntdll_subsystems(void)
     CP_ENT *head = pPA(&wl.hdr, &flushed);
     CHECK(flushed == TRUE && head == &wl.e[0], "PopAll FIFO + flush flag");
     CHECK(head && head->next == (uint32_t)((char *)&wl.e[1] - (char *)&wl.hdr), "PopAll link order");
+    /* L2: reject entry <= list and odd-aligned offset */
+    CHECK(pPF(&wl.hdr, (CP_ENT *)&wl.hdr) == FALSE, "L2 PushFreeList rejects entry == list");
+    CHECK(pPW(&wl.hdr, (CP_ENT *)((char *)&wl.hdr + 1), &unk) == FALSE, "L2 PushWorkList rejects odd offset");
 
     /* RtlFreeThreadActivationContextStack */
     typedef void (WINAPI *fstack_t)(void);

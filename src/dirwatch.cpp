@@ -60,6 +60,11 @@ struct tt_dirwatch {
     tt_object *owner = nullptr;    /* the directory (no reference: destroy unregisters first) */
     uint64_t issuer = 0;   /* tt_issuer(): CancelIo cancels only the calling thread's request */
     uint32_t *sync_done = nullptr; DWORD *sync_bytes = nullptr; NTSTATUS *sync_status = nullptr;
+    /* NtNotifyChangeDirectoryFile direct async completion (zero temporary OVERLAPPED) */
+    void *nt_iosb = nullptr;
+    tt_object *nt_event = nullptr;
+    void *nt_apc = nullptr;
+    void *nt_apc_ctx = nullptr;
     /* FindFirstChangeNotification */
     tt_object *event = nullptr;
     bool signaled = false, again = false;
@@ -144,6 +149,10 @@ struct dw_completion {
     tt_object *thread = nullptr;
     NTSTATUS status = 0;
     DWORD bytes = 0;
+    void *nt_iosb = nullptr;
+    tt_object *nt_event = nullptr;
+    void *nt_apc = nullptr;
+    void *nt_apc_ctx = nullptr;
 };
 static bool try_ref_object(tt_object *o)
 {
@@ -196,6 +205,14 @@ static void deliver_locked(tt_dirwatch *w, dw_completion *comp, bool take_owner_
 struct apc_args { dw_cb cb; DWORD err, bytes; OVERLAPPED_ *ov; };
 static WINAPI void apc_tramp(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->cb(a->err, a->bytes, a->ov); free(a); }
 
+struct nt_io_apc_args { void (WINAPI *apc)(void *, void *, ULONG); void *ctx; void *iosb; };
+static WINAPI void nt_io_apc_tramp(ULONG_PTR p)
+{
+    nt_io_apc_args *a = (nt_io_apc_args *)p;
+    a->apc(a->ctx, a->iosb, 0);
+    free(a);
+}
+
 /* detach the outstanding request under dw_lock; async completions run outside dw_lock via complete_unlocked */
 static void finish_locked(tt_dirwatch *w, NTSTATUS status, DWORD bytes, dw_completion *comp, bool owner_pinned)
 {
@@ -211,6 +228,17 @@ static void finish_locked(tt_dirwatch *w, NTSTATUS status, DWORD bytes, dw_compl
         w->sync_done = nullptr;
         if (w->thread) { comp->has = true; comp->thread = w->thread; }
         if (owner_pinned && w->owner) { comp->has = true; comp->owner = w->owner; comp->owner_ref = true; }
+    } else if (w->nt_iosb) {
+        comp->has = true;
+        comp->owner = w->owner;
+        comp->owner_ref = owner_pinned;
+        comp->nt_iosb = w->nt_iosb;
+        comp->nt_event = w->nt_event;
+        comp->nt_apc = w->nt_apc;
+        comp->nt_apc_ctx = w->nt_apc_ctx;
+        comp->thread = w->thread;
+        comp->status = status;
+        comp->bytes = bytes;
     } else if ((w->cb && w->thread) || w->ov) {
         comp->has = true;
         comp->owner = w->owner;
@@ -225,11 +253,30 @@ static void finish_locked(tt_dirwatch *w, NTSTATUS status, DWORD bytes, dw_compl
         if (owner_pinned && w->owner) { comp->has = true; comp->owner = w->owner; comp->owner_ref = true; }
     }
     w->thread = nullptr; w->ov = nullptr; w->cb = nullptr; w->buf = nullptr;
+    w->nt_iosb = nullptr; w->nt_event = nullptr; w->nt_apc = nullptr; w->nt_apc_ctx = nullptr;
 }
 static void complete_unlocked(const dw_completion &c)
 {
     if (!c.has) return;
-    if (c.cb && c.thread) {
+    if (c.nt_iosb) {
+        struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+        if (tt_mem_writable(c.nt_iosb, sizeof(NT_IOSB_))) {
+            NT_IOSB_ *io = (NT_IOSB_ *)c.nt_iosb;
+            io->Information = c.bytes;
+            __atomic_store_n(&io->Status, c.status, __ATOMIC_RELEASE);
+        }
+        if (c.nt_event) {
+            tt_event_set(c.nt_event);
+            tt_object_release(c.nt_event);
+        }
+        if (c.nt_apc && c.thread) {
+            nt_io_apc_args *a = (nt_io_apc_args *)malloc(sizeof *a);
+            if (a) {
+                *a = { (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb };
+                tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a);
+            }
+        }
+    } else if (c.cb && c.thread) {
         c.ov->InternalHigh = c.bytes;
         __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_RELEASE);
         apc_args *a = (apc_args *)malloc(sizeof *a);
@@ -471,6 +518,108 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     return TRUE;
 }
 /* ReadDirectoryChangesExW: only ReadDirectoryNotifyInformation (class 1) */
+/* Direct NT entry point for NtNotifyChangeDirectoryFile: completes directly into guest IO_STATUS_BLOCK
+ * without temporary heap OVERLAPPED allocation. */
+NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx, void *iosb,
+                               void *buf, ULONG len, ULONG filter, BOOLEAN subtree)
+{
+    struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(iosb, sizeof(NT_IOSB_), &pst)) return pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    LONG_PTR hv = (LONG_PTR)h;
+    if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return (NTSTATUS)0xC0000024;
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return (NTSTATUS)0xC0000008;
+    if (o->type != TT_OBJ_FILE || o->u.file.fd < 0) return (NTSTATUS)0xC0000024;
+    if (!o->u.file.is_dir) return (NTSTATUS)0xC000000D;
+    if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) return (NTSTATUS)0xC000000D;
+    tt::Ref ev_ref;
+    if (event) {
+        LONG_PTR evv = (LONG_PTR)event;
+        if (evv == -1 || evv == -2 || evv == -4 || evv == -5 || evv == -6) return (NTSTATUS)0xC0000024;
+        ev_ref = tt::handle(event, 0);
+        if (!ev_ref) return (NTSTATUS)0xC0000008;
+        if (ev_ref->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
+    }
+
+    bool async = o->u.file.overlapped || event != nullptr || apc != nullptr;
+    uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
+    dw_completion comp;
+    tt_dirwatch *discard = nullptr;
+    pthread_mutex_lock(&dw_lock);
+    tt_dirwatch *w = o->u.file.watch;
+    if (!w) {
+        pthread_mutex_unlock(&dw_lock);
+        std::string root = dir_path(o.get());
+        tt_dirwatch *nw = watch_build(root.c_str(), subtree != 0, filter);
+        if (!nw) return (NTSTATUS)0xC0000017;
+        pthread_mutex_lock(&dw_lock);
+        w = o->u.file.watch;
+        if (!w) {
+            nw->owner = o.get();
+            watch_register_locked(nw);
+            o->u.file.watch = nw;
+            w = nw;
+        } else {
+            discard = nw;
+        }
+    }
+    if (w->filter != filter || w->subtree != !!subtree) {
+        DWORD old_filter = w->filter;
+        w->filter = filter;
+        if (!w->subtree && subtree) {
+            w->subtree = true;
+            if ((filter & NF_LAST_ACCESS) && !(old_filter & NF_LAST_ACCESS)) {
+                uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
+                                IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW | IN_ACCESS;
+                inotify_add_watch(w->ino, w->root.c_str(), mask);
+            }
+            std::string root = w->root;
+            pthread_mutex_unlock(&dw_lock);
+            upgrade_subtree_unlocked(w, root, filter);
+            pthread_mutex_lock(&dw_lock);
+        }
+    }
+    if (w->req) {
+        pthread_mutex_unlock(&dw_lock);
+        if (discard) { close(discard->ino); delete discard; }
+        return (NTSTATUS)0xC000000D;
+    }
+    w->req = true; w->buf = buf; w->len = len; w->ov = nullptr; w->cb = nullptr; w->thread = nullptr;
+    w->nt_iosb = nullptr; w->nt_event = nullptr; w->nt_apc = nullptr; w->nt_apc_ctx = nullptr;
+    w->issuer = tt_issuer();
+    if (!async) {
+        w->sync_done = &done; w->sync_bytes = &sbytes; w->sync_status = &sstatus;
+    } else {
+        NT_IOSB_ *io = (NT_IOSB_ *)iosb;
+        io->Status = ST_PENDING_;
+        io->Information = 0;
+        w->nt_iosb = iosb;
+        if (ev_ref) {
+            __atomic_add_fetch(&ev_ref->refs, 1, __ATOMIC_ACQ_REL);
+            w->nt_event = ev_ref.get();
+        }
+        tt_object *th = tt_current()->handle_obj;
+        if (apc && th) {
+            w->nt_apc = apc;
+            w->nt_apc_ctx = apc_ctx;
+            w->thread = th;
+            __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL);
+        }
+    }
+    deliver_locked(w, &comp, false);
+    pthread_mutex_unlock(&dw_lock);
+    if (discard) { close(discard->ino); delete discard; }
+    complete_unlocked(comp);
+    if (async) return comp.has ? comp.status : ST_PENDING_;
+    while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))
+        syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    NT_IOSB_ out_io = { { sstatus }, sbytes };
+    memcpy(iosb, &out_io, sizeof out_io);
+    return sstatus;
+}
+
 static WINAPI BOOL tt_ReadDirectoryChangesExW(HANDLE h, void *buf, DWORD len, BOOL subtree, DWORD filter, DWORD *ret,
                                               OVERLAPPED_ *ov, dw_cb cb, int cls)
 {

@@ -46,6 +46,8 @@
 #include <vector>
 
 extern void tt_wl_idle_inhibit(bool on);
+extern NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx, void *iosb,
+                                      void *buf, ULONG len, ULONG filter, BOOLEAN subtree);
 
 namespace {
 
@@ -170,7 +172,7 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t rel_ns = 0;
     if (nt_val <= 0) {
-        uint64_t ticks = (uint64_t)(-nt_val);
+        uint64_t ticks = 0ull - (uint64_t)nt_val;
         if (ticks > (uint64_t)INT64_MAX / 100ull) return false; /* effectively infinite */
         rel_ns = (int64_t)(ticks * 100ull);
     } else {
@@ -180,7 +182,7 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
         int64_t now_ft = ((int64_t)rt.tv_sec + 11644473600ll) * 10000000ll + rt.tv_nsec / 100;
         if (nt_val <= now_ft) rel_ns = 0;
         else {
-            uint64_t diff = (uint64_t)(nt_val - now_ft);
+            uint64_t diff = (uint64_t)nt_val - (uint64_t)now_ft;
             if (diff > (uint64_t)INT64_MAX / 100ull) return false;
             rel_ns = (int64_t)(diff * 100ull);
         }
@@ -247,7 +249,7 @@ struct PortMsg {
     PORT_MESSAGE_ hdr{};
     std::vector<BYTE> payload;
     ULONG_PTR port_context = 0;
-    std::shared_ptr<struct PortChannel> reply_chan; /* channel expecting reply for this message */
+    std::weak_ptr<struct PortChannel> reply_chan; /* channel expecting reply for this message */
 };
 
 struct PortChannel {
@@ -263,12 +265,12 @@ struct PortChannel {
     SIZE_T max_conn_info = 256;
     ULONG_PTR port_context = 0;
     std::u16string name;
-    std::shared_ptr<PortChannel> peer;   /* for comm ports: paired end */
-    std::shared_ptr<PortChannel> server; /* for pending connect: listening port */
+    std::weak_ptr<PortChannel> peer;   /* for comm ports: paired end (weak to avoid ref cycles) */
+    std::weak_ptr<PortChannel> server; /* for comm / pending connect: listening port (weak) */
     std::deque<PortMsg> inbox;
     std::unordered_map<ULONG, PortMsg> replies;
-    std::unordered_map<ULONG, std::shared_ptr<PortChannel>> pending_connects;
-    std::unordered_map<ULONG, std::shared_ptr<PortChannel>> pending_replies;
+    std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_connects;
+    std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_replies;
     std::vector<BYTE> connect_reply_data;
     ~PortChannel() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
 };
@@ -281,6 +283,39 @@ static pthread_mutex_t g_port_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, std::weak_ptr<PortChannel>> g_port_registry;
 static ULONG g_next_msg_id = 1;
 
+static void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
+{
+    std::shared_ptr<PortChannel> peer;
+    std::vector<std::shared_ptr<PortChannel>> pending_cli;
+    pthread_mutex_lock(&ch->mu);
+    ch->disconnected = true;
+    peer = ch->peer.lock();
+    ch->peer.reset();
+    for (auto &kv : ch->pending_connects) {
+        if (auto c = kv.second.lock()) pending_cli.push_back(std::move(c));
+    }
+    ch->pending_connects.clear();
+    ch->pending_replies.clear();
+    ch->inbox.clear();
+    pthread_cond_broadcast(&ch->cv);
+    pthread_mutex_unlock(&ch->mu);
+    if (peer) {
+        pthread_mutex_lock(&peer->mu);
+        peer->disconnected = true;
+        peer->peer.reset();
+        pthread_cond_broadcast(&peer->cv);
+        pthread_mutex_unlock(&peer->mu);
+    }
+    for (auto &c : pending_cli) {
+        pthread_mutex_lock(&c->mu);
+        c->rejected = true;
+        c->completed = true;
+        c->disconnected = true;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+    }
+}
+
 static void port_handle_destroy(void *p)
 {
     auto *d = (PortHandleData *)p;
@@ -292,17 +327,7 @@ static void port_handle_destroy(void *p)
             if (it != g_port_registry.end() && it->second.lock().get() == ch.get())
                 g_port_registry.erase(it);
         }
-        pthread_mutex_lock(&ch->mu);
-        ch->disconnected = true;
-        pthread_cond_broadcast(&ch->cv);
-        auto peer = ch->peer;
-        pthread_mutex_unlock(&ch->mu);
-        if (peer) {
-            pthread_mutex_lock(&peer->mu);
-            peer->disconnected = true;
-            pthread_cond_broadcast(&peer->cv);
-            pthread_mutex_unlock(&peer->mu);
-        }
+        port_disconnect_channel(ch);
     }
     delete d;
 }
@@ -344,12 +369,10 @@ static CLIENT_ID_ current_cid()
     return { (HANDLE)(uintptr_t)pid, (HANDLE)(uintptr_t)tid };
 }
 
-static int cond_wait_nt(pthread_cond_t *cv, pthread_mutex_t *mu, const int64_t *timeout)
+static int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline)
 {
-    if (!timeout) return pthread_cond_wait(cv, mu);
-    struct timespec ts{};
-    if (!nt_timeout_to_mono(*timeout, ts)) return pthread_cond_wait(cv, mu);
-    return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, &ts);
+    if (!deadline) return pthread_cond_wait(cv, mu);
+    return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, deadline);
 }
 
 static NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out)
@@ -541,6 +564,15 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     if (!probe_rd(conn_req, sizeof *conn_req, &st)) return st;
     PORT_MESSAGE_ hdr{};
     memcpy(&hdr, conn_req, sizeof hdr);
+    if (hdr.u1.s1.TotalLength < sizeof(PORT_MESSAGE_) ||
+        hdr.u1.s1.DataLength > hdr.u1.s1.TotalLength - sizeof(PORT_MESSAGE_))
+        return ST_INVALID_PARAMETER;
+    std::vector<BYTE> reply_data;
+    if (hdr.u1.s1.DataLength) {
+        if (!probe_rd((const BYTE *)conn_req + sizeof(PORT_MESSAGE_), hdr.u1.s1.DataLength, &st)) return st;
+        reply_data.assign((const BYTE *)conn_req + sizeof(PORT_MESSAGE_),
+                          (const BYTE *)conn_req + sizeof(PORT_MESSAGE_) + hdr.u1.s1.DataLength);
+    }
 
     /* Find the pending client by MessageId across active listening ports */
     std::shared_ptr<PortChannel> client_ch;
@@ -553,7 +585,7 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
             pthread_mutex_lock(&p->mu);
             auto it = p->pending_connects.find(hdr.MessageId);
             if (it != p->pending_connects.end()) {
-                client_ch = it->second;
+                client_ch = it->second.lock();
                 srv = p;
                 p->pending_connects.erase(it);
                 pthread_mutex_unlock(&p->mu);
@@ -564,19 +596,16 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     }
     if (!client_ch) return ST_INVALID_PARAMETER;
 
-    std::vector<BYTE> reply_data;
-    if (hdr.u1.s1.DataLength) {
-        if (!probe_rd((const BYTE *)conn_req + sizeof(PORT_MESSAGE_), hdr.u1.s1.DataLength, &st)) return st;
-        reply_data.assign((const BYTE *)conn_req + sizeof(PORT_MESSAGE_),
-                          (const BYTE *)conn_req + sizeof(PORT_MESSAGE_) + hdr.u1.s1.DataLength);
-    }
-
-    if (!accept) {
+    auto reject_client = [&] {
         pthread_mutex_lock(&client_ch->mu);
         client_ch->rejected = true;
         client_ch->completed = true;
         pthread_cond_broadcast(&client_ch->cv);
         pthread_mutex_unlock(&client_ch->mu);
+    };
+
+    if (!accept) {
+        reject_client();
         HANDLE nul = nullptr;
         memcpy(out, &nul, sizeof nul);
         return ST_OK;
@@ -588,14 +617,18 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     server_comm->peer = client_ch;
     server_comm->server = srv;
 
+    HANDLE h = alloc_port_handle(server_comm, KIND_PORT_COMM, 0);
+    if (!h) {
+        reject_client();
+        return ST_NO_MEMORY;
+    }
+
     pthread_mutex_lock(&client_ch->mu);
     client_ch->peer = server_comm;
     client_ch->accepted = true;
     client_ch->connect_reply_data = std::move(reply_data);
     pthread_mutex_unlock(&client_ch->mu);
 
-    HANDLE h = alloc_port_handle(server_comm, KIND_PORT_COMM, 0);
-    if (!h) return ST_NO_MEMORY;
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -604,7 +637,10 @@ static WINAPI NTSTATUS tt_NtCompleteConnectPort(HANDLE port_h)
 {
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_chan(port_h, false, true, ch)) return st;
-    auto peer = ch->peer;
+    std::shared_ptr<PortChannel> peer;
+    pthread_mutex_lock(&ch->mu);
+    peer = ch->peer.lock();
+    pthread_mutex_unlock(&ch->mu);
     if (!peer) return ST_PORT_DISCONNECTED;
     pthread_mutex_lock(&peer->mu);
     peer->completed = true;
@@ -627,9 +663,16 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     m.hdr.MessageId = mid;
     m.reply_chan = ch;
 
-    auto target = ch->peer ? (ch->peer->server ? ch->peer->server : ch->peer) : nullptr;
-    if (!target) return ST_PORT_DISCONNECTED;
-    if (ch->peer) m.port_context = ch->peer->port_context;
+    std::shared_ptr<PortChannel> peer, target;
+    pthread_mutex_lock(&ch->mu);
+    peer = ch->peer.lock();
+    pthread_mutex_unlock(&ch->mu);
+    if (!peer) return ST_PORT_DISCONNECTED;
+    pthread_mutex_lock(&peer->mu);
+    m.port_context = peer->port_context;
+    auto psrv = peer->server.lock();
+    pthread_mutex_unlock(&peer->mu);
+    target = psrv ? psrv : peer;
 
     pthread_mutex_lock(&target->mu);
     if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
@@ -659,16 +702,22 @@ static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
     PortMsg m;
     if (NTSTATUS st = copy_port_msg_in(reply_msg, ch->max_msg_len, m)) return st;
     m.hdr.u2.s2.Type = LPC_REPLY;
-    std::shared_ptr<PortChannel> target;
+    std::shared_ptr<PortChannel> target, srv;
     pthread_mutex_lock(&ch->mu);
     auto rit = ch->pending_replies.find(m.hdr.MessageId);
     if (rit != ch->pending_replies.end()) {
-        target = std::move(rit->second);
+        target = rit->second.lock();
         ch->pending_replies.erase(rit);
     } else {
-        target = ch->peer;
+        target = ch->peer.lock();
+        srv = ch->server.lock();
     }
     pthread_mutex_unlock(&ch->mu);
+    if (srv) {
+        pthread_mutex_lock(&srv->mu);
+        srv->pending_replies.erase(m.hdr.MessageId);
+        pthread_mutex_unlock(&srv->mu);
+    }
     if (!target) return ST_PORT_DISCONNECTED;
     pthread_mutex_lock(&target->mu);
     if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
@@ -686,17 +735,20 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
     NTSTATUS st = 0;
     if (port_ctx_out && !probe_wr(port_ctx_out, sizeof *port_ctx_out, &st)) return st;
     if (!probe_wr(recv_msg, sizeof *recv_msg, &st)) return st;
-    int64_t tv = 0;
+    struct timespec deadline{};
+    bool has_deadline = false;
     if (timeout) {
+        int64_t tv = 0;
         if (!probe_rd(timeout, sizeof tv, &st)) return st;
         memcpy(&tv, timeout, sizeof tv);
+        has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     if (reply_msg) {
         if (NTSTATUS rst = tt_NtReplyPort(port_h, reply_msg)) return rst;
     }
     pthread_mutex_lock(&ch->mu);
     while (ch->inbox.empty() && !ch->disconnected) {
-        int rc = cond_wait_nt(&ch->cv, &ch->mu, timeout ? &tv : nullptr);
+        int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
         if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return ST_TIMEOUT; }
     }
     if (ch->inbox.empty()) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
@@ -719,6 +771,7 @@ static WINAPI NTSTATUS tt_NtImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_
     if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    KeepLastError keep;
     typedef BOOL (WINAPI *imp_t)(int);
     auto fn = (imp_t)tt_builtin_lookup("advapi32", "ImpersonateSelf");
     return (fn && fn(2 /* SecurityImpersonation */)) ? ST_OK : ST_ACCESS_DENIED;
@@ -783,10 +836,13 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *p
     OA_ oa_copy{}; std::u16string unused; bool has_unused = false;
     if (!read_oa_name(oa, oa_copy, unused, has_unused, &st)) return st;
     if (port_attr && !probe_rd(port_attr, sizeof *port_attr, &st)) return st;
-    int64_t tv = 0;
+    struct timespec deadline{};
+    bool has_deadline = false;
     if (timeout) {
+        int64_t tv = 0;
         if (!probe_rd(timeout, sizeof tv, &st)) return st;
         memcpy(&tv, timeout, sizeof tv);
+        has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     std::u16string name;
     if (!read_us(port_name, name, &st)) return st;
@@ -821,8 +877,14 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *p
 
     pthread_mutex_lock(&client_ch->mu);
     while (!client_ch->completed && !client_ch->rejected && !client_ch->disconnected) {
-        int rc = cond_wait_nt(&client_ch->cv, &client_ch->mu, timeout ? &tv : nullptr);
-        if (rc == ETIMEDOUT) { pthread_mutex_unlock(&client_ch->mu); return ST_TIMEOUT; }
+        int rc = cond_wait_deadline(&client_ch->cv, &client_ch->mu, has_deadline ? &deadline : nullptr);
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&client_ch->mu);
+            pthread_mutex_lock(&srv->mu);
+            srv->pending_connects.erase(mid);
+            pthread_mutex_unlock(&srv->mu);
+            return ST_TIMEOUT;
+        }
     }
     bool ok = client_ch->accepted && !client_ch->rejected && !client_ch->disconnected;
     std::vector<BYTE> reply_data = client_ch->connect_reply_data;
@@ -861,18 +923,22 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     pthread_mutex_lock(&srv->mu);
     auto it = srv->pending_connects.find(req.hdr.MessageId);
     if (it != srv->pending_connects.end()) {
-        client_ch = it->second;
+        client_ch = it->second.lock();
         srv->pending_connects.erase(it);
     }
     pthread_mutex_unlock(&srv->mu);
     if (!client_ch) return ST_INVALID_PARAMETER;
 
-    if (!accept) {
+    auto reject_client = [&] {
         pthread_mutex_lock(&client_ch->mu);
         client_ch->rejected = true;
         client_ch->completed = true;
         pthread_cond_broadcast(&client_ch->cv);
         pthread_mutex_unlock(&client_ch->mu);
+    };
+
+    if (!accept) {
+        reject_client();
         HANDLE nul = nullptr;
         memcpy(out, &nul, sizeof nul);
         return ST_OK;
@@ -885,6 +951,12 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     server_comm->peer = client_ch;
     server_comm->server = srv;
 
+    HANDLE h = alloc_port_handle(server_comm, KIND_PORT_COMM, oa_copy.Attributes);
+    if (!h) {
+        reject_client();
+        return ST_NO_MEMORY;
+    }
+
     pthread_mutex_lock(&client_ch->mu);
     client_ch->peer = server_comm;
     client_ch->accepted = true;
@@ -893,8 +965,6 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     pthread_cond_broadcast(&client_ch->cv);
     pthread_mutex_unlock(&client_ch->mu);
 
-    HANDLE h = alloc_port_handle(server_comm, KIND_PORT_COMM, oa_copy.Attributes);
-    if (!h) return ST_NO_MEMORY;
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -904,17 +974,7 @@ static WINAPI NTSTATUS tt_NtAlpcDisconnectPort(HANDLE port_h, ULONG flags)
     (void)flags;
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
-    pthread_mutex_lock(&ch->mu);
-    ch->disconnected = true;
-    pthread_cond_broadcast(&ch->cv);
-    auto peer = ch->peer;
-    pthread_mutex_unlock(&ch->mu);
-    if (peer) {
-        pthread_mutex_lock(&peer->mu);
-        peer->disconnected = true;
-        pthread_cond_broadcast(&peer->cv);
-        pthread_mutex_unlock(&peer->mu);
-    }
+    port_disconnect_channel(ch);
     return ST_OK;
 }
 
@@ -926,30 +986,38 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
-    int64_t tv = 0;
+    struct timespec deadline{};
+    bool has_deadline = false;
     if (timeout) {
+        int64_t tv = 0;
         if (!probe_rd(timeout, sizeof tv, &st)) return st;
         memcpy(&tv, timeout, sizeof tv);
+        has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     bool sync_req = (flags & 0x20000 /* ALPC_MSGFLG_SYNC_REQUEST */) != 0;
     ULONG sent_mid = 0;
+    std::shared_ptr<PortChannel> req_target;
     if (send_msg) {
         PortMsg m;
         if ((st = copy_port_msg_in(send_msg, ch->max_msg_len, m))) return st;
         bool is_reply = (m.hdr.MessageId != 0 && !sync_req);
-        auto target = is_reply ? ch->peer : (ch->peer ? (ch->peer->server ? ch->peer->server : ch->peer) : nullptr);
-        if (!target) return ST_PORT_DISCONNECTED;
         if (is_reply) {
-            std::shared_ptr<PortChannel> rtarget;
+            std::shared_ptr<PortChannel> rtarget, srv;
             pthread_mutex_lock(&ch->mu);
             auto rit = ch->pending_replies.find(m.hdr.MessageId);
             if (rit != ch->pending_replies.end()) {
-                rtarget = std::move(rit->second);
+                rtarget = rit->second.lock();
                 ch->pending_replies.erase(rit);
             } else {
-                rtarget = ch->peer;
+                rtarget = ch->peer.lock();
+                srv = ch->server.lock();
             }
             pthread_mutex_unlock(&ch->mu);
+            if (srv) {
+                pthread_mutex_lock(&srv->mu);
+                srv->pending_replies.erase(m.hdr.MessageId);
+                pthread_mutex_unlock(&srv->mu);
+            }
             if (!rtarget) return ST_PORT_DISCONNECTED;
             m.hdr.u2.s2.Type = LPC_REPLY;
             pthread_mutex_lock(&rtarget->mu);
@@ -958,18 +1026,28 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
             pthread_cond_broadcast(&rtarget->cv);
             pthread_mutex_unlock(&rtarget->mu);
         } else {
+            std::shared_ptr<PortChannel> peer;
+            pthread_mutex_lock(&ch->mu);
+            peer = ch->peer.lock();
+            pthread_mutex_unlock(&ch->mu);
+            if (!peer) return ST_PORT_DISCONNECTED;
+            pthread_mutex_lock(&peer->mu);
+            m.port_context = peer->port_context;
+            auto psrv = peer->server.lock();
+            pthread_mutex_unlock(&peer->mu);
+            req_target = psrv ? psrv : peer;
+
             sent_mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
             m.hdr.u2.s2.Type = sync_req ? LPC_REQUEST : LPC_DATAGRAM;
             m.hdr.ClientId = current_cid();
             m.hdr.MessageId = sent_mid;
             m.reply_chan = ch;
-            if (ch->peer) m.port_context = ch->peer->port_context;
-            pthread_mutex_lock(&target->mu);
-            if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
-            if (sync_req) target->pending_replies[sent_mid] = ch;
-            target->inbox.push_back(std::move(m));
-            pthread_cond_signal(&target->cv);
-            pthread_mutex_unlock(&target->mu);
+            pthread_mutex_lock(&req_target->mu);
+            if (req_target->disconnected) { pthread_mutex_unlock(&req_target->mu); return ST_PORT_DISCONNECTED; }
+            if (sync_req) req_target->pending_replies[sent_mid] = ch;
+            req_target->inbox.push_back(std::move(m));
+            pthread_cond_signal(&req_target->cv);
+            pthread_mutex_unlock(&req_target->mu);
         }
     }
     if (!recv_msg) return ST_OK;
@@ -984,13 +1062,21 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 return copy_port_msg_out(rep, recv_msg, recv_sz);
             }
             if (ch->disconnected) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
-            int rc = cond_wait_nt(&ch->cv, &ch->mu, timeout ? &tv : nullptr);
-            if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return ST_TIMEOUT; }
+            int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
+            if (rc == ETIMEDOUT) {
+                pthread_mutex_unlock(&ch->mu);
+                if (req_target) {
+                    pthread_mutex_lock(&req_target->mu);
+                    req_target->pending_replies.erase(sent_mid);
+                    pthread_mutex_unlock(&req_target->mu);
+                }
+                return ST_TIMEOUT;
+            }
         }
     }
     pthread_mutex_lock(&ch->mu);
     while (ch->inbox.empty() && !ch->disconnected) {
-        int rc = cond_wait_nt(&ch->cv, &ch->mu, timeout ? &tv : nullptr);
+        int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
         if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return ST_TIMEOUT; }
     }
     if (ch->inbox.empty()) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
@@ -1145,7 +1231,7 @@ bool ea_load(int fd, std::vector<EaEntry> &out)
                     off += klen + 1;
                     if (klen > pfx_len && memcmp(k, EA_XATTR_PREFIX, pfx_len) == 0) {
                         ssize_t vn = fgetxattr(fd, k, nullptr, 0);
-                        if (vn >= 1) {
+                        if (vn >= 1 && (size_t)vn <= 65536u && (klen - pfx_len) <= 255u) {
                             std::vector<BYTE> raw((size_t)vn);
                             if (fgetxattr(fd, k, raw.data(), raw.size()) == vn) {
                                 EaEntry e{};
@@ -1238,56 +1324,7 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
 static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFile(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
                                                       IOSB_ *iosb, void *buf, ULONG len, ULONG filter, BOOLEAN subtree)
 {
-    (void)apc; (void)apc_ctx;
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-    if (len && !probe_wr(buf, len, &st)) return st;
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
-    if (!f) return ST_INVALID_HANDLE;
-    if (f->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
-    if (!filter || (filter & ~0x17Fu)) return ST_INVALID_PARAMETER;
-    if (event) {
-        if (is_pseudo_handle(event)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref ev = tt::handle(event, 0);
-        if (!ev) return ST_INVALID_HANDLE;
-        if (ev->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH;
-    }
-
-    typedef BOOL (WINAPI *rdc_t)(HANDLE, void *, DWORD, BOOL, DWORD, DWORD *, void *, void *);
-    auto fn = (rdc_t)tt_builtin_lookup("kernel32", "ReadDirectoryChangesW");
-    if (!fn) return ST_NOT_IMPLEMENTED;
-
-    struct OV_ { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; };
-    KeepLastError keep;
-    if (f->u.file.overlapped || event) {
-        OV_ *ov = (OV_ *)calloc(1, sizeof *ov);
-        if (!ov) return ST_NO_MEMORY;
-        ov->hEvent = event;
-        BOOL ok = fn(h, buf, len, subtree != 0, filter, nullptr, ov, nullptr);
-        if (ok) {
-            IOSB_ io = { { (NTSTATUS)ov->Internal }, ov->InternalHigh };
-            memcpy(iosb, &io, sizeof io);
-            free(ov);
-            return io.Status;
-        }
-        DWORD e = tt_get_last_error();
-        if (e == 997 /* ERROR_IO_PENDING */) {
-            IOSB_ io = { { ST_PENDING }, 0 };
-            memcpy(iosb, &io, sizeof io);
-            return ST_PENDING;
-        }
-        free(ov);
-        return e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_PARAMETER;
-    }
-    DWORD bytes = 0;
-    if (!fn(h, buf, len, subtree != 0, filter, &bytes, nullptr, nullptr)) {
-        DWORD e = tt_get_last_error();
-        return e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_PARAMETER;
-    }
-    IOSB_ io = { { ST_OK }, bytes };
-    memcpy(iosb, &io, sizeof io);
-    return ST_OK;
+    return tt_dirwatch_notify_nt(h, event, apc, apc_ctx, iosb, buf, len, filter, subtree);
 }
 
 static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, ULONG len)
@@ -1307,24 +1344,26 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
     size_t off = 0;
     std::vector<EaEntry> parsed;
     for (;;) {
-        if (off + 8 > len) return ST_EA_LIST_INCONSISTENT;
+        if (len - off < 8) return ST_EA_LIST_INCONSISTENT;
         ULONG next_off = 0;
         BYTE flags = p[off + 4], nlen = p[off + 5];
         USHORT vlen = 0;
         memcpy(&next_off, p + off, 4);
         memcpy(&vlen, p + off + 6, 2);
         size_t need = 0;
-        if (!nlen || !tt::checked_add((size_t)8 + nlen + 1, (size_t)vlen, &need) || off + need > len)
+        if (!nlen || !tt::checked_add((size_t)8 + nlen + 1, (size_t)vlen, &need) || need > len - off)
             return ST_EA_LIST_INCONSISTENT;
-        if (p[off + 8 + nlen] != 0) return ST_EA_LIST_INCONSISTENT;
+        if (p[off + 8 + nlen] != 0 || memchr(p + off + 8, 0, nlen) != nullptr) return ST_EA_LIST_INCONSISTENT;
         EaEntry e{};
         e.flags = flags;
         e.name.assign((const char *)(p + off + 8), nlen);
         if (vlen) e.value.assign(p + off + 8 + nlen + 1, p + off + 8 + nlen + 1 + vlen);
         parsed.push_back(std::move(e));
         if (!next_off) break;
-        if ((next_off & 3u) || next_off < need || off + next_off > len) return ST_EA_LIST_INCONSISTENT;
-        off += next_off;
+        size_t next_pos = 0;
+        if ((next_off & 3u) || next_off < need || !tt::checked_add(off, (size_t)next_off, &next_pos) || next_pos > len)
+            return ST_EA_LIST_INCONSISTENT;
+        off = next_pos;
     }
     for (const auto &e : parsed) {
         if (!ea_store_one(f->u.file.fd, e)) return ST_ACCESS_DENIED;
@@ -1368,11 +1407,14 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
         const BYTE *lp = (const BYTE *)ea_list;
         size_t loff = 0;
         for (;;) {
-            if (loff + 5 > ea_list_len) return ST_EA_LIST_INCONSISTENT;
+            if (ea_list_len - loff < 5) return ST_EA_LIST_INCONSISTENT;
             ULONG next_off = 0;
             memcpy(&next_off, lp + loff, 4);
             BYTE nlen = lp[loff + 4];
-            if (!nlen || loff + 5 + nlen + 1 > ea_list_len) return ST_EA_LIST_INCONSISTENT;
+            size_t min_need = (size_t)5u + nlen + 1u;
+            if (!nlen || min_need > ea_list_len - loff || lp[loff + 5 + nlen] != 0 ||
+                memchr(lp + loff + 5, 0, nlen) != nullptr)
+                return ST_EA_LIST_INCONSISTENT;
             std::string want((const char *)(lp + loff + 5), nlen);
             bool found = false;
             for (const auto &e : all) {
@@ -1385,8 +1427,11 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
             }
             if (!found) selected.push_back({ 0, want, {} });
             if (!next_off) break;
-            if ((next_off & 3u) || loff + next_off > ea_list_len) return ST_EA_LIST_INCONSISTENT;
-            loff += next_off;
+            size_t next_pos = 0;
+            if ((next_off & 3u) || next_off < min_need ||
+                !tt::checked_add(loff, (size_t)next_off, &next_pos) || next_pos > ea_list_len)
+                return ST_EA_LIST_INCONSISTENT;
+            loff = next_pos;
         }
     } else {
         if (start_idx >= all.size()) {
@@ -1405,7 +1450,8 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
         size_t raw_sz = 8 + e.name.size() + 1 + e.value.size();
         size_t aligned_sz = (raw_sz + 3u) & ~3u;
         size_t need = (single_entry || i + 1 == selected.size()) ? raw_sz : aligned_sz;
-        if (pos + need > len) {
+        size_t end_pos = 0;
+        if (!tt::checked_add(pos, need, &end_pos) || end_pos > len) {
             if (written_count == 0) {
                 IOSB_ io = { { ST_BUFFER_TOO_SMALL }, 0 };
                 memcpy(iosb, &io, sizeof io);
@@ -1458,6 +1504,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     if (offset) {
         if (!probe_rd(offset, sizeof off_val, &st)) return st;
         memcpy(&off_val, offset, sizeof off_val);
+        if (off_val < -2) return ST_INVALID_PARAMETER;
     }
     if (event) {
         if (is_pseudo_handle(event)) return ST_OBJECT_TYPE_MISMATCH;
@@ -1467,7 +1514,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     }
 
     constexpr ULONG PAGE = 4096;
-    ULONG pages = len ? (len + PAGE - 1) / PAGE : 0;
+    ULONG pages = len ? ((len - 1u) / PAGE + 1u) : 0;
     size_t seg_bytes = 0;
     if (pages && (!segs || !tt::checked_mul((size_t)pages, sizeof(FILE_SEG_ELEM_), &seg_bytes) || !probe_rd(segs, seg_bytes, &st)))
         return ST_ACCESS_VIOLATION;
@@ -1476,6 +1523,9 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     for (ULONG i = 0; i < pages; i++) {
         FILE_SEG_ELEM_ el{};
         memcpy(&el, segs + i, sizeof el);
+#ifndef __x86_64__
+        if (el.Buffer > 0xFFFFFFFFull) return ST_ACCESS_VIOLATION;
+#endif
         void *ptr = (void *)(uintptr_t)el.Buffer;
         size_t plen = (i + 1 < pages || !(len % PAGE)) ? PAGE : (len % PAGE);
         if (!ptr || ((uintptr_t)ptr & (PAGE - 1))) return ST_INVALID_PARAMETER;
@@ -1485,7 +1535,11 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     }
 
     int fd = f->u.file.fd;
-    off_t at = (off_val >= 0) ? (off_t)off_val : lseek(fd, 0, SEEK_CUR);
+    off_t at = -1;
+    if (off_val >= 0) at = (off_t)off_val;
+    else if (off_val == -1 && is_write) at = lseek(fd, 0, SEEK_END);
+    else if (off_val == -2) at = lseek(fd, 0, SEEK_CUR);
+    else return ST_INVALID_PARAMETER;
     if (at < 0) return ST_INVALID_PARAMETER;
 
     size_t done_iov = 0, skip = 0;
@@ -1496,8 +1550,11 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         for (size_t i = done_iov; i < pages && c < 64; i++, c++) part[c] = iov[i];
         part[0].iov_base = (char *)part[0].iov_base + skip;
         part[0].iov_len -= skip;
+        int64_t cur_off = 0;
+        if (__builtin_add_overflow((int64_t)at, (int64_t)total, &cur_off) || cur_off < 0)
+            return ST_INVALID_PARAMETER;
         ssize_t k;
-        do k = is_write ? pwritev(fd, part, c, at + total) : preadv(fd, part, c, at + total);
+        do k = is_write ? pwritev(fd, part, c, (off_t)cur_off) : preadv(fd, part, c, (off_t)cur_off);
         while (k < 0 && errno == EINTR);
         if (k < 0) { if (total) break; return ST_UNSUCCESSFUL; }
         if (k == 0) break;
@@ -1823,6 +1880,13 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
     if (blen && buf && !probe_wr(buf, blen, &st)) return st;
     if (attribs && !probe_wr(attribs, sizeof *attribs, &st)) return st;
     if (s.empty()) return ST_INVALID_PARAMETER;
+    /* Reject path separators, embedded NUL, and traversal segments before touching host efivarfs */
+    if (s == u"." || s == u"..") return ST_INVALID_PARAMETER;
+    for (size_t i = 0; i < s.size(); i++) {
+        char16_t c = s[i];
+        if (c == 0 || c == u'/' || c == u'\\') return ST_INVALID_PARAMETER;
+        if (c == u'.' && i + 1 < s.size() && s[i + 1] == u'.') return ST_INVALID_PARAMETER;
+    }
 
     /* Try reading Linux efivarfs (/sys/firmware/efi/efivars/<Name>-<GUID>) if present */
     char *u8 = tt_w2u((const WCHAR *)s.data(), (int)s.size());
@@ -1889,8 +1953,8 @@ static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_
     if (old_time) memcpy(old_time, &now, sizeof now);
     int64_t req = 0;
     memcpy(&req, new_time, sizeof req);
-    int64_t diff = req - now;
-    if (diff > -5000000ll && diff < 5000000ll) return ST_OK;
+    if (req < 0) return ST_INVALID_PARAMETER;
+    if (req >= now - 5000000ll && req <= now + 5000000ll) return ST_OK;
     return ST_PRIVILEGE_NOT_HELD;
 }
 
@@ -1961,8 +2025,9 @@ struct RTL_USER_PROC_INFO_ {
     HANDLE Process;
     HANDLE Thread;
     CLIENT_ID_ ClientId;
-    BYTE ImageInformation[64];
+    BYTE ImageInformation[sizeof(void *) == 8 ? 64 : 48];
 };
+static_assert(sizeof(RTL_USER_PROC_INFO_) == (sizeof(void *) == 8 ? 104 : 68), "RTL_USER_PROCESS_INFORMATION size");
 
 struct alignas(8) CROSS_PROCESS_WORK_HDR_ {
     union {
@@ -2007,7 +2072,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcess(const UNICODE_STRING *image_path,
 {
     (void)attrs; (void)proc_sd; (void)thr_sd; (void)parent; (void)debug_port; (void)token;
     NTSTATUS st = 0;
-    if (!info || !probe_wr(info, sizeof(ULONG) + 2 * sizeof(HANDLE) + sizeof(CLIENT_ID_), &st))
+    if (!info || !probe_wr(info, sizeof(RTL_USER_PROC_INFO_), &st))
         return info ? st : ST_ACCESS_VIOLATION;
     std::u16string img;
     if (!read_us(image_path, img, &st)) return st;
@@ -2022,11 +2087,13 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcess(const UNICODE_STRING *image_path,
     void *env = nullptr;
     if (params) {
         if (!probe_rd(params, sizeof *params, &st)) return st;
-        if (params->CommandLine.Length && params->CommandLine.Buffer) {
-            if (read_us(&params->CommandLine, cmdline, &st)) has_cmd = !cmdline.empty();
+        if (params->CommandLine.Length || params->CommandLine.Buffer) {
+            if (!read_us(&params->CommandLine, cmdline, &st)) return st;
+            has_cmd = !cmdline.empty();
         }
-        if (params->CurDirPath.Length && params->CurDirPath.Buffer) {
-            if (read_us(&params->CurDirPath, curdir, &st)) has_dir = !curdir.empty();
+        if (params->CurDirPath.Length || params->CurDirPath.Buffer) {
+            if (!read_us(&params->CurDirPath, curdir, &st)) return st;
+            has_dir = !curdir.empty();
         }
         env = params->Environment;
     }
@@ -2201,8 +2268,11 @@ static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopCrossProcessWorkFromFreeL
 static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry)
 {
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
+    if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
+    uintptr_t diff = (uintptr_t)entry - (uintptr_t)list;
+    if (diff > 0xFFFFFFFEu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
-    uint32_t off = (uint32_t)((char *)entry - (char *)list);
+    uint32_t off = (uint32_t)diff;
     do {
         prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
         entry->next = prev.first;
@@ -2215,9 +2285,12 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_
 static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry, void **unknown)
 {
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
+    if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
+    uintptr_t diff = (uintptr_t)entry - (uintptr_t)list;
+    if (diff > 0xFFFFFFFEu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
     if (unknown && tt_mem_writable(unknown, sizeof *unknown)) *unknown = nullptr;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
-    uint32_t off = (uint32_t)((char *)entry - (char *)list);
+    uint32_t off = (uint32_t)diff;
     do {
         prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
         entry->next = prev.first & ~CP_LIST_FLUSH;

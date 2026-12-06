@@ -350,12 +350,12 @@ DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
     pthread_mutex_unlock(&bind_lock);
     return err;
 }
-static void iocp_unregister_named(tt_object *o);
+static bool iocp_unregister_named_if_last(tt_object *o);
 void tt_iocp_destroy(tt_object *o) { delete port_of(o); o->u.iocp.port = NULL; }
 /* sync.cpp: the last handle of the port was closed: threads waiting on it return */
 void tt_iocp_last_close(tt_object *o)
 {
-    iocp_unregister_named(o);
+    if (!iocp_unregister_named_if_last(o)) return;
     port *p = port_of(o);
     if (!p) return;
     tt_thread *wake[64]; int n = 0;
@@ -1133,17 +1133,20 @@ std::vector<named_iocp_entry> &named_iocps()
     return v;
 }
 } // namespace
-static void iocp_unregister_named(tt_object *o)
+/* Returns false if a concurrent open/create re-acquired a handle before we could unregister. */
+static bool iocp_unregister_named_if_last(tt_object *o)
 {
     tt_object *drop = nullptr;
     {
         tt::ScopedLock l(iocp_name_lock);
+        if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return false;
         auto &v = named_iocps();
         for (auto it = v.begin(); it != v.end(); ++it) {
             if (it->obj == o) { drop = it->obj; v.erase(it); break; }
         }
     }
     if (drop) tt_object_release(drop);
+    return true;
 }
 namespace {
 std::u16string iocp_norm_name(const std::u16string &s, bool ci)
@@ -1187,6 +1190,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
         auto &v = named_iocps();
         for (const auto &e : v) {
             if (iocp_norm_name(e.name, ci) == key) {
+                if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
                 if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
                     return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
                 if (!iocp_try_ref(e.obj)) continue;
@@ -1240,6 +1244,7 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     tt::ScopedLock l(iocp_name_lock);
     for (const auto &e : named_iocps()) {
         if (iocp_norm_name(e.name, ci) == key) {
+            if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
             if (!iocp_try_ref(e.obj)) continue;
             HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
             if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
@@ -1256,7 +1261,6 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (LONG)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (LONG)pst;
-    if (!buf) return (LONG)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     tt::Ref o;
     if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */

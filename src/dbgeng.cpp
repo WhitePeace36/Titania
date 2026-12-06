@@ -243,11 +243,11 @@ static void parse_pe_meta(const DebugClientObj *o, ModuleInfo &mi)
 {
     BYTE hdr[0x1000];
     size_t got = 0;
-    if (!read_target_mem(o, mi.base, hdr, sizeof hdr, &got) || got < 0x40) return;
+    if (!read_target_mem(o, mi.base, hdr, sizeof hdr, &got) || got < 0x60) return;
     if (hdr[0] != 'M' || hdr[1] != 'Z') return;
     DWORD lfanew = 0;
     memcpy(&lfanew, hdr + 0x3C, 4);
-    if (lfanew > got - 0x60 || lfanew < 0x40) return;
+    if (lfanew < 0x40 || lfanew > got - 0x60) return;
     if (memcmp(hdr + lfanew, "PE\0\0", 4) != 0) return;
     memcpy(&mi.machine, hdr + lfanew + 4, 2);
     memcpy(&mi.timestamp, hdr + lfanew + 8, 4);
@@ -412,7 +412,9 @@ static WINAPI HRESULT dc_GetRunningProcessSystemIds(void *s, uint64_t server, UL
 {
     (void)s;
     if (server != 0) return E_NOTIMPL;
-    if (ids && count && !tt_mem_writable(ids, (size_t)count * sizeof(ULONG))) return E_INVALIDARG;
+    size_t id_bytes = 0;
+    if (ids && count && (!tt::checked_mul((size_t)count, sizeof(ULONG), &id_bytes) || !tt_mem_writable(ids, id_bytes)))
+        return E_INVALIDARG;
     if (actual && !tt_mem_writable(actual, sizeof *actual)) return E_INVALIDARG;
     typedef BOOL (WINAPI *enum_p_t)(DWORD *, DWORD, DWORD *);
     auto fn = (enum_p_t)tt_builtin_lookup("psapi", "EnumProcesses");
@@ -519,20 +521,21 @@ static WINAPI HRESULT dc_GetInputCallbacks(void *s, void **cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return E_POINTER;
     DebugClientObj *o = from_client(s);
-    tt::ScopedLock l(o->lock);
-    com_addref(o->input_cb);
-    *cb = o->input_cb;
+    IUnknown_Obj *cur = nullptr;
+    { tt::ScopedLock l(o->lock); cur = o->input_cb; }
+    com_addref(cur);
+    *cb = cur;
     return S_OK;
 }
 static WINAPI HRESULT dc_SetInputCallbacks(void *s, void *cb)
 {
     DebugClientObj *o = from_client(s);
+    com_addref((IUnknown_Obj *)cb);
     IUnknown_Obj *old = nullptr;
     {
         tt::ScopedLock l(o->lock);
         old = o->input_cb;
         o->input_cb = (IUnknown_Obj *)cb;
-        com_addref(o->input_cb);
     }
     com_release(old);
     return S_OK;
@@ -541,20 +544,21 @@ static WINAPI HRESULT dc_GetOutputCallbacks(void *s, void **cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return E_POINTER;
     DebugClientObj *o = from_client(s);
-    tt::ScopedLock l(o->lock);
-    com_addref(o->output_cb);
-    *cb = o->output_cb;
+    IUnknown_Obj *cur = nullptr;
+    { tt::ScopedLock l(o->lock); cur = o->output_cb; }
+    com_addref(cur);
+    *cb = cur;
     return S_OK;
 }
 static WINAPI HRESULT dc_SetOutputCallbacks(void *s, void *cb)
 {
     DebugClientObj *o = from_client(s);
+    com_addref((IUnknown_Obj *)cb);
     IUnknown_Obj *old = nullptr;
     {
         tt::ScopedLock l(o->lock);
         old = o->output_cb;
         o->output_cb = (IUnknown_Obj *)cb;
-        com_addref(o->output_cb);
     }
     com_release(old);
     return S_OK;
@@ -593,20 +597,21 @@ static WINAPI HRESULT dc_GetEventCallbacks(void *s, void **cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return E_POINTER;
     DebugClientObj *o = from_client(s);
-    tt::ScopedLock l(o->lock);
-    com_addref(o->event_cb);
-    *cb = o->event_cb;
+    IUnknown_Obj *cur = nullptr;
+    { tt::ScopedLock l(o->lock); cur = o->event_cb; }
+    com_addref(cur);
+    *cb = cur;
     return S_OK;
 }
 static WINAPI HRESULT dc_SetEventCallbacks(void *s, void *cb)
 {
     DebugClientObj *o = from_client(s);
+    com_addref((IUnknown_Obj *)cb);
     IUnknown_Obj *old = nullptr;
     {
         tt::ScopedLock l(o->lock);
         old = o->event_cb;
         o->event_cb = (IUnknown_Obj *)cb;
-        com_addref(o->event_cb);
     }
     com_release(old);
     return S_OK;
@@ -617,20 +622,21 @@ static WINAPI HRESULT dc_GetOutputCallbacksWide(void *s, void **cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return E_POINTER;
     DebugClientObj *o = from_client(s);
-    tt::ScopedLock l(o->lock);
-    com_addref(o->output_cb_w);
-    *cb = o->output_cb_w;
+    IUnknown_Obj *cur = nullptr;
+    { tt::ScopedLock l(o->lock); cur = o->output_cb_w; }
+    com_addref(cur);
+    *cb = cur;
     return S_OK;
 }
 static WINAPI HRESULT dc_SetOutputCallbacksWide(void *s, void *cb)
 {
     DebugClientObj *o = from_client(s);
+    com_addref((IUnknown_Obj *)cb);
     IUnknown_Obj *old = nullptr;
     {
         tt::ScopedLock l(o->lock);
         old = o->output_cb_w;
         o->output_cb_w = (IUnknown_Obj *)cb;
-        com_addref(o->output_cb_w);
     }
     com_release(old);
     return S_OK;
@@ -639,20 +645,21 @@ static WINAPI HRESULT dc_GetEventCallbacksWide(void *s, void **cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return E_POINTER;
     DebugClientObj *o = from_client(s);
-    tt::ScopedLock l(o->lock);
-    com_addref(o->event_cb_w);
-    *cb = o->event_cb_w;
+    IUnknown_Obj *cur = nullptr;
+    { tt::ScopedLock l(o->lock); cur = o->event_cb_w; }
+    com_addref(cur);
+    *cb = cur;
     return S_OK;
 }
 static WINAPI HRESULT dc_SetEventCallbacksWide(void *s, void *cb)
 {
     DebugClientObj *o = from_client(s);
+    com_addref((IUnknown_Obj *)cb);
     IUnknown_Obj *old = nullptr;
     {
         tt::ScopedLock l(o->lock);
         old = o->event_cb_w;
         o->event_cb_w = (IUnknown_Obj *)cb;
-        com_addref(o->event_cb_w);
     }
     com_release(old);
     return S_OK;
@@ -739,9 +746,10 @@ static WINAPI HRESULT ds_ReadPointersVirtual(void *s, ULONG count, uint64_t offs
     if (!o->attached) return E_UNEXPECTED_;
     size_t psize = o->target_64bit ? 8 : 4;
     for (ULONG i = 0; i < count; i++) {
-        uint64_t val = 0;
+        uint64_t val = 0, addr = 0;
         size_t got = 0;
-        if (!read_target_mem(o, offset + (uint64_t)i * psize, &val, psize, &got) || got != psize)
+        if (!tt::checked_add(offset, (uint64_t)i * (uint64_t)psize, &addr) ||
+            !read_target_mem(o, addr, &val, psize, &got) || got != psize)
             return hr_from_win32(ERROR_PARTIAL_COPY_);
         ptrs[i] = val;
     }
@@ -909,7 +917,13 @@ static WINAPI HRESULT sym_GetModuleParameters(void *s, ULONG count, uint64_t *ba
     tt::ScopedLock l(o->lock);
     if (!o->attached) return E_UNEXPECTED_;
     for (ULONG i = 0; i < count; i++) {
-        const ModuleInfo *m = bases ? find_module_locked(o, 0xFFFFFFFFu, bases[i]) : find_module_locked(o, start + i, 0);
+        const ModuleInfo *m = nullptr;
+        if (bases) {
+            m = find_module_locked(o, 0xFFFFFFFFu, bases[i]);
+        } else {
+            uint64_t idx64 = (uint64_t)start + (uint64_t)i;
+            if (idx64 < o->modules.size()) m = &o->modules[(size_t)idx64];
+        }
         DEBUG_MODULE_PARAMETERS_ p{};
         if (m) {
             p.Base = m->base;

@@ -478,9 +478,9 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
 
 /* ================================================================== directories & symbolic links */
 
-static void dir_destroy(void *) {}
-struct symlink_obj { std::u16string target; };
-static void symlink_destroy(void *p) { delete (symlink_obj *)p; }
+static void dir_destroy(void *p);
+struct symlink_obj { std::u16string target; int dyn_id = -1; };
+static void symlink_destroy(void *p);
 
 static ACCESS_MASK map_dir_access(ACCESS_MASK a)
 {
@@ -543,6 +543,7 @@ struct ns_entry {
     std::u16string type;     /* "Directory", "SymbolicLink", "Device", "Event", ... */
     std::u16string target;   /* non-empty for SymbolicLink */
     int subdir;              /* valid dir_id for Directory, else -99 */
+    int dyn_link_id = -1;    /* >= 100 for dynamic user-created SymbolicLink */
 };
 
 static std::string logical_drives()
@@ -580,16 +581,43 @@ struct dyn_ns_node {
     int parent_dir;
     std::u16string name;
     bool is_dir;
-    int subdir_id;
+    int id;               /* >= 100: subdir_id for dirs, dyn_link_id for symlinks */
     std::u16string target;
     bool permanent;
+    int open_handles;
 };
 static pthread_mutex_t dyn_ns_lock = PTHREAD_MUTEX_INITIALIZER;
-static int dyn_next_dir_id = 100;
+static int dyn_next_id = 100;
 static std::vector<dyn_ns_node> &dyn_ns_nodes()
 {
     static std::vector<dyn_ns_node> v;
     return v;
+}
+static void dyn_ns_release_handle(int id, bool is_dir)
+{
+    if (id < 100) return;
+    tt::ScopedLock l(dyn_ns_lock);
+    auto &v = dyn_ns_nodes();
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        if (it->is_dir == is_dir && it->id == id) {
+            if (it->open_handles > 0) it->open_handles--;
+            if (it->open_handles <= 0 && !it->permanent) v.erase(it);
+            break;
+        }
+    }
+}
+static void dir_destroy(void *p)
+{
+    int id = (int)(intptr_t)p - 2;
+    dyn_ns_release_handle(id, true);
+}
+static void symlink_destroy(void *p)
+{
+    symlink_obj *so = (symlink_obj *)p;
+    if (so) {
+        dyn_ns_release_handle(so->dyn_id, false);
+        delete so;
+    }
 }
 
 static std::vector<ns_entry> dir_entries(int dir)
@@ -685,9 +713,9 @@ static std::vector<ns_entry> dir_entries(int dir)
         for (const auto &n : dyn_ns_nodes()) {
             if (n.parent_dir != dir) continue;
             if (n.is_dir)
-                out.push_back({ n.name, u"Directory", {}, n.subdir_id });
+                out.push_back({ n.name, u"Directory", {}, n.id, -1 });
             else
-                out.push_back({ n.name, u"SymbolicLink", n.target, -99 });
+                out.push_back({ n.name, u"SymbolicLink", n.target, -99, n.id });
         }
     }
     return out;
@@ -721,7 +749,7 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
  * want_symlink == false: expects a Directory (follows symbolic links); sets *out_dir.
  * want_symlink == true:  expects a SymbolicLink (does not follow the final link); sets *out_target. */
 static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool ci, bool want_symlink,
-                               int *out_dir, std::u16string *out_target, int depth)
+                               int *out_dir, std::u16string *out_target, int depth, int *out_link_id = nullptr)
 {
     if (depth > 8) return ST_OBJECT_PATH_NOT_FOUND;
     int cur = start_dir;
@@ -759,7 +787,11 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
         }
         /* final component */
         if (want_symlink) {
-            if (!hit->target.empty()) { *out_target = hit->target; return ST_SUCCESS; }
+            if (!hit->target.empty()) {
+                *out_target = hit->target;
+                if (out_link_id) *out_link_id = hit->dyn_link_id;
+                return ST_SUCCESS;
+            }
             return ST_OBJECT_TYPE_MISMATCH;
         }
         if (hit->subdir != -99) { *out_dir = hit->subdir; return ST_SUCCESS; }
@@ -775,8 +807,9 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
     return ST_SUCCESS;
 }
 
-static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy, int *out_dir, std::u16string *out_target)
+static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy, int *out_dir, std::u16string *out_target, int *out_link_id = nullptr)
 {
+    if (out_link_id) *out_link_id = -1;
     std::u16string raw;
     bool has_name = false;
     if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
@@ -795,7 +828,7 @@ static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy
             *out_dir = start_dir;
             return ST_SUCCESS;
         }
-        return walk_namespace(start_dir, raw, ci, want_symlink, out_dir, out_target, 0);
+        return walk_namespace(start_dir, raw, ci, want_symlink, out_dir, out_target, 0, out_link_id);
     }
     if (!has_name || raw.empty() || raw[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     if (raw.size() == 1) {
@@ -803,7 +836,7 @@ static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy
         *out_dir = DIR_ROOT;
         return ST_SUCCESS;
     }
-    return walk_namespace(DIR_ROOT, raw.substr(1), ci, want_symlink, out_dir, out_target, 0);
+    return walk_namespace(DIR_ROOT, raw.substr(1), ci, want_symlink, out_dir, out_target, 0, out_link_id);
 }
 
 static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir_out, std::u16string &leaf_out, bool &named_out)
@@ -815,17 +848,20 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
     std::u16string raw;
     bool has_name = false;
     if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
-    if (!has_name || raw.empty()) return ST_SUCCESS;
-    bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     int start_dir = DIR_ROOT;
-    std::u16string rel;
     if (oa_copy.RootDirectory) {
         if (obj_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
-        if (raw[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
         start_dir = dir_of(r.get());
+        if (!has_name || raw.empty()) return ST_OBJECT_NAME_INVALID;
+    }
+    if (!has_name || raw.empty()) return ST_SUCCESS;
+    bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+    std::u16string rel;
+    if (oa_copy.RootDirectory) {
+        if (raw[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
         rel = raw;
     } else {
         if (raw[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
@@ -865,6 +901,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
         /* Check static entries first */
         auto existing = dir_entries(parent_dir);
         for (const auto &e : existing) {
+            if (e.subdir >= 100 || e.dyn_link_id >= 100) continue; /* handled under dyn_ns_lock below */
             if (u16_eq(e.name, leaf, ci)) {
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
                 if (e.subdir == -99) return ST_OBJECT_TYPE_MISMATCH;
@@ -876,26 +913,27 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
         if (dir_id < 0) {
             tt::ScopedLock l(dyn_ns_lock);
             auto &v = dyn_ns_nodes();
-            for (const auto &n : v) {
+            for (auto &n : v) {
                 if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
                     if (!open_if) return ST_OBJECT_NAME_COLLISION;
                     if (!n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
-                    dir_id = n.subdir_id;
+                    dir_id = n.id;
+                    n.open_handles++;
                     ret_st = ST_OBJECT_NAME_EXISTS;
                     break;
                 }
             }
             if (dir_id < 0) {
-                dir_id = dyn_next_dir_id++;
-                v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm });
+                dir_id = dyn_next_id++;
+                v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1 });
             }
         }
     } else {
         tt::ScopedLock l(dyn_ns_lock);
-        dir_id = dyn_next_dir_id++;
+        dir_id = dyn_next_id++;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
+    if (!o) { dyn_ns_release_handle(dir_id, true); return ST_NO_MEMORY; }
     o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir_id + 2); o->u.custom.destroy = dir_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
@@ -927,9 +965,11 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
     NTSTATUS ret_st = ST_SUCCESS;
     std::u16string final_target = target;
+    int dyn_link_id = -1;
     if (named) {
         auto existing = dir_entries(parent_dir);
         for (const auto &e : existing) {
+            if (e.subdir >= 100 || e.dyn_link_id >= 100) continue;
             if (u16_eq(e.name, leaf, ci)) {
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
                 if (e.target.empty()) return ST_OBJECT_TYPE_MISMATCH;
@@ -941,22 +981,26 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
         if (ret_st == ST_SUCCESS) {
             tt::ScopedLock l(dyn_ns_lock);
             auto &v = dyn_ns_nodes();
-            for (const auto &n : v) {
+            for (auto &n : v) {
                 if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
                     if (!open_if) return ST_OBJECT_NAME_COLLISION;
                     if (n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
                     final_target = n.target;
+                    dyn_link_id = n.id;
+                    n.open_handles++;
                     ret_st = ST_OBJECT_NAME_EXISTS;
                     break;
                 }
             }
-            if (ret_st == ST_SUCCESS)
-                v.push_back({ parent_dir, std::move(leaf), false, -99, target, perm });
+            if (ret_st == ST_SUCCESS) {
+                dyn_link_id = dyn_next_id++;
+                v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1 });
+            }
         }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
-    symlink_obj *so = new symlink_obj{ std::move(final_target) };
+    if (!o) { dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
+    symlink_obj *so = new symlink_obj{ std::move(final_target), dyn_link_id };
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
@@ -973,7 +1017,13 @@ static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
     if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == DIR_KIND) {
         int id = dir_of(r.get());
         tt::ScopedLock l(dyn_ns_lock);
-        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.subdir_id == id) { n.permanent = true; break; }
+        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == id) { n.permanent = true; break; }
+    } else if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == SYMLINK_KIND) {
+        int id = ((const symlink_obj *)r->u.custom.data)->dyn_id;
+        if (id >= 100) {
+            tt::ScopedLock l(dyn_ns_lock);
+            for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == id) { n.permanent = true; break; }
+        }
     }
     return ST_SUCCESS;
 }
@@ -988,7 +1038,13 @@ static WINAPI NTSTATUS tt_NtMakeTemporaryObject(HANDLE h)
     if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == DIR_KIND) {
         int id = dir_of(r.get());
         tt::ScopedLock l(dyn_ns_lock);
-        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.subdir_id == id) { n.permanent = false; break; }
+        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == id) { n.permanent = false; break; }
+    } else if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == SYMLINK_KIND) {
+        int id = ((const symlink_obj *)r->u.custom.data)->dyn_id;
+        if (id >= 100) {
+            tt::ScopedLock l(dyn_ns_lock);
+            for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == id) { n.permanent = false; break; }
+        }
     }
     return ST_SUCCESS;
 }
@@ -1000,8 +1056,14 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     OA oa_copy = {};
     int dir = DIR_ROOT;
     if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr)) return st;
+    if (dir >= 100) {
+        tt::ScopedLock l(dyn_ns_lock);
+        bool found = false;
+        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == dir) { n.open_handles++; found = true; break; }
+        if (!found) return ST_OBJECT_NAME_NOT_FOUND;
+    }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
+    if (!o) { dyn_ns_release_handle(dir, true); return ST_NO_MEMORY; }
     o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir + 2); o->u.custom.destroy = dir_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
@@ -1123,10 +1185,17 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     OA oa_copy = {};
     std::u16string target;
-    if (NTSTATUS st = resolve_open_target(oa, true, oa_copy, nullptr, &target)) return st;
+    int dyn_link_id = -1;
+    if (NTSTATUS st = resolve_open_target(oa, true, oa_copy, nullptr, &target, &dyn_link_id)) return st;
+    if (dyn_link_id >= 100) {
+        tt::ScopedLock l(dyn_ns_lock);
+        bool found = false;
+        for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == dyn_link_id) { n.open_handles++; found = true; break; }
+        if (!found) return ST_OBJECT_NAME_NOT_FOUND;
+    }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
-    symlink_obj *so = new symlink_obj{ std::move(target) };
+    if (!o) { dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
+    symlink_obj *so = new symlink_obj{ std::move(target), dyn_link_id };
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
