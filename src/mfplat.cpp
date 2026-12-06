@@ -8,6 +8,7 @@
  * queues serialise their items on it (see "work queues allocated by the application").
  */
 #include "mf.h"
+#include "mf_d3d.h"
 #include "rtworkq.h"
 #include "istream.h"
 #include <pthread.h>
@@ -138,6 +139,13 @@ public:
     HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = max_; return S_OK; }
 };
 
+TT_GUID(IID_IMFDesiredSample_, 0x56c294d0, 0x753e, 0x4260, 0x8d, 0x61, 0xa3, 0xd8, 0x82, 0x0b, 0x1d, 0x54);
+struct IMFDesiredSample_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) = 0;
+    virtual void WINAPI SetDesiredSampleTimeAndDuration(LONGLONG time, LONGLONG duration) = 0;
+    virtual void WINAPI Clear() = 0;
+};
+
 class Sample;
 /* IMFTrackedSample (MFCreateTrackedSample): a tear-off of the sample */
 class TrackedIface final : public IMFTrackedSample_ {
@@ -149,6 +157,18 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) override;
 };
+/* IMFDesiredSample (MFCreateVideoSampleFromSurface): a tear-off of EVR video samples */
+class DesiredIface final : public IMFDesiredSample_ {
+public:
+    Sample *s;
+    explicit DesiredIface(Sample *o) : s(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) override;
+    void WINAPI SetDesiredSampleTimeAndDuration(LONGLONG time, LONGLONG duration) override;
+    void WINAPI Clear() override;
+};
 class Sample final : public Attributes<Sample, IMFSample_> {
     DWORD flags_ = 0;
     LONGLONG time_ = 0, duration_ = 0;
@@ -158,17 +178,45 @@ public:
     /* tracked samples: once only the async result's references are left (it holds the sample, and
      * the state when that is the sample), the allocator's callback runs with it on a work queue */
     bool tracked_ = false;
+    bool desired_ = false;
+    bool has_desired_ = false;
+    LONGLONG desired_time_ = 0, desired_duration_ = 0;
     TrackedIface tracked_iface_{ this };
+    DesiredIface desired_iface_{ this };
     IMFAsyncResult_ *tracked_result_ = nullptr;
     ULONG tracked_refs_ = 0;
     ~Sample() { for (auto *b : buffers_) b->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (tracked_ && out && guid_eq(iid, IID_IMFTrackedSample)) { *out = &tracked_iface_; AddRef(); return S_OK; }
+        if (desired_ && out && guid_eq(iid, IID_IMFDesiredSample_)) { *out = &desired_iface_; AddRef(); return S_OK; }
         return qi(iid, out, { &IID_IMFAttributes, &IID_IMFSample });
     }
     ULONG WINAPI Release() override;
     HRESULT set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state);
+    HRESULT get_desired(LONGLONG *time, LONGLONG *duration)
+    {
+        if (!time || !duration) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!has_desired_) return MF_E_NOT_INITIALIZED;
+        *time = desired_time_;
+        *duration = desired_duration_;
+        return S_OK;
+    }
+    void set_desired(LONGLONG time, LONGLONG duration)
+    {
+        tt::ScopedLock l(lock_);
+        desired_time_ = time;
+        desired_duration_ = duration;
+        has_desired_ = true;
+    }
+    void clear_desired()
+    {
+        tt::ScopedLock l(lock_);
+        desired_time_ = 0;
+        desired_duration_ = 0;
+        has_desired_ = false;
+    }
     HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_POINTER; *flags = flags_; return S_OK; }
     HRESULT WINAPI SetSampleFlags(DWORD flags) override { flags_ = flags; return S_OK; }
     HRESULT WINAPI GetSampleTime(LONGLONG *t) override { if (!t) return E_POINTER; if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP; *t = time_; return S_OK; }
@@ -291,13 +339,22 @@ HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
     if (!cb) return E_INVALIDARG;
     HRESULT hr = tt_rtwq_create_async_result(static_cast<IMFSample_ *>(this), cb, state, &tracked_result_);
     if (hr < 0) return hr;
-    tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) || state == static_cast<tt::IUnknown *>(static_cast<IMFSample_ *>(this)));
+    tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) ||
+                         state == static_cast<tt::IUnknown *>(&desired_iface_) ||
+                         state == static_cast<tt::IUnknown *>(static_cast<IMFSample_ *>(this)));
     return S_OK;
 }
 HRESULT WINAPI TrackedIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
 ULONG WINAPI TrackedIface::AddRef() { return s->AddRef(); }
 ULONG WINAPI TrackedIface::Release() { return s->Release(); }
 HRESULT WINAPI TrackedIface::SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) { return s->set_allocator(cb, state); }
+
+HRESULT WINAPI DesiredIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
+ULONG WINAPI DesiredIface::AddRef() { return s->AddRef(); }
+ULONG WINAPI DesiredIface::Release() { return s->Release(); }
+HRESULT WINAPI DesiredIface::GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) { return s->get_desired(time, duration); }
+void WINAPI DesiredIface::SetDesiredSampleTimeAndDuration(LONGLONG time, LONGLONG duration) { s->set_desired(time, duration); }
+void WINAPI DesiredIface::Clear() { s->clear_desired(); }
 
 }   /* namespace */
 
@@ -329,6 +386,7 @@ static WINAPI HRESULT tt_MFCreateTrackedSample(IMFTrackedSample_ **out)
     return S_OK;
 }
 HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; *out = s; return S_OK; }
+HRESULT tt_mf_create_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; s->desired_ = true; *out = s; return S_OK; }
 static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
     if (!out) return E_POINTER;
@@ -1446,6 +1504,153 @@ static WINAPI HRESULT tt_MFGetPluginControl(IMFPluginControl_ **out)
     return S_OK;
 }
 
+/* ================================================================== D3D12 synchronization object */
+
+namespace {
+TT_GUID(IID_IMFD3D12SynchronizationObject_, 0x802302b0, 0x82de, 0x45e1, 0xb4, 0x21, 0xf1, 0x9e, 0xe5, 0xbd, 0xaf, 0x23);
+TT_GUID(IID_IMFD3D12SynchronizationObjectCommands_, 0x09d0f835, 0x92ff, 0x4e53, 0x8e, 0xfa, 0x40, 0xfa, 0xa5, 0x51, 0xf2, 0x33);
+TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
+
+struct IMFD3D12SynchronizationObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI SignalEventOnFinalResourceRelease(HANDLE hEvent) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+};
+struct IMFD3D12SynchronizationObjectCommands_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnqueueResourceReady(void *producer_queue) = 0;
+    virtual HRESULT WINAPI EnqueueResourceReadyWait(void *consumer_queue) = 0;
+    virtual HRESULT WINAPI SignalEventOnResourceReady(HANDLE hEvent) = 0;
+    virtual HRESULT WINAPI EnqueueResourceRelease(void *consumer_queue) = 0;
+};
+
+/* ID3D12Device::CreateFence = slot 36, ID3D12CommandQueue::Signal = 14, Wait = 15,
+ * ID3D12Fence::GetCompletedValue = 8, SetEventOnCompletion = 9 */
+inline HRESULT d3d12_create_fence(void *dev, UINT64 init, UINT flags, void **out)
+{ return tt_d3d::call<HRESULT>(dev, 36, init, flags, &IID_ID3D12Fence_, out); }
+inline HRESULT d3d12_queue_signal(void *q, void *fence, UINT64 val)
+{ return tt_d3d::call<HRESULT>(q, 14, fence, val); }
+inline HRESULT d3d12_queue_wait(void *q, void *fence, UINT64 val)
+{ return tt_d3d::call<HRESULT>(q, 15, fence, val); }
+inline UINT64 d3d12_fence_completed(void *fence)
+{ return tt_d3d::call<UINT64>(fence, 8); }
+inline HRESULT d3d12_fence_set_event(void *fence, UINT64 val, HANDLE ev)
+{ return tt_d3d::call<HRESULT>(fence, 9, val, ev); }
+
+class D3D12SyncObject;
+class D3D12SyncCommands final : public IMFD3D12SynchronizationObjectCommands_ {
+    D3D12SyncObject *o_;
+public:
+    explicit D3D12SyncCommands(D3D12SyncObject *o) : o_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI EnqueueResourceReady(void *producer_queue) override;
+    HRESULT WINAPI EnqueueResourceReadyWait(void *consumer_queue) override;
+    HRESULT WINAPI SignalEventOnResourceReady(HANDLE hEvent) override;
+    HRESULT WINAPI EnqueueResourceRelease(void *consumer_queue) override;
+};
+
+class D3D12SyncObject final : public tt::Com<D3D12SyncObject, IMFD3D12SynchronizationObject_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    D3D12SyncCommands cmds_{ this };
+    void *dev_ = nullptr;
+    void *ready_fence_ = nullptr;
+    void *release_fence_ = nullptr;
+    UINT64 ready_val_ = 1;
+    UINT64 release_val_ = 0;
+    bool ready_enqueued_ = false;
+
+    D3D12SyncObject(void *dev, void *ready_fence, void *release_fence)
+        : dev_(dev), ready_fence_(ready_fence), release_fence_(release_fence) {}
+    ~D3D12SyncObject()
+    {
+        if (ready_fence_) tt_d3d::unk(ready_fence_)->Release();
+        if (release_fence_) tt_d3d::unk(release_fence_)->Release();
+        if (dev_) tt_d3d::unk(dev_)->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && guid_eq(iid, IID_IMFD3D12SynchronizationObjectCommands_)) { *out = &cmds_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFD3D12SynchronizationObject_ });
+    }
+    HRESULT WINAPI SignalEventOnFinalResourceRelease(HANDLE hEvent) override
+    {
+        if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        return d3d12_fence_set_event(release_fence_, release_val_, hEvent);
+    }
+    HRESULT WINAPI Reset() override
+    {
+        tt::ScopedLock l(lock_);
+        UINT64 rcomp = d3d12_fence_completed(ready_fence_);
+        if (rcomp == ~(UINT64)0) return (HRESULT)0x887A0005;   /* DXGI_ERROR_DEVICE_REMOVED */
+        if (ready_enqueued_ || rcomp >= ready_val_) {
+            ready_val_ = (rcomp >= ready_val_ ? rcomp : ready_val_) + 1;
+            ready_enqueued_ = false;
+        }
+        UINT64 relcomp = d3d12_fence_completed(release_fence_);
+        if (relcomp != ~(UINT64)0 && relcomp > release_val_) release_val_ = relcomp;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI D3D12SyncCommands::QueryInterface(const GUID &iid, void **out) { return o_->QueryInterface(iid, out); }
+ULONG WINAPI D3D12SyncCommands::AddRef() { return o_->AddRef(); }
+ULONG WINAPI D3D12SyncCommands::Release() { return o_->Release(); }
+HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
+{
+    if (!producer_queue) return E_POINTER;
+    tt::ScopedLock l(o_->lock_);
+    HRESULT hr = d3d12_queue_signal(producer_queue, o_->ready_fence_, o_->ready_val_);
+    if (hr >= 0) o_->ready_enqueued_ = true;
+    return hr;
+}
+HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
+{
+    if (!consumer_queue) return E_POINTER;
+    tt::ScopedLock l(o_->lock_);
+    return d3d12_queue_wait(consumer_queue, o_->ready_fence_, o_->ready_val_);
+}
+HRESULT WINAPI D3D12SyncCommands::SignalEventOnResourceReady(HANDLE hEvent)
+{
+    if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    tt::ScopedLock l(o_->lock_);
+    return d3d12_fence_set_event(o_->ready_fence_, o_->ready_val_, hEvent);
+}
+HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
+{
+    if (!consumer_queue) return E_POINTER;
+    tt::ScopedLock l(o_->lock_);
+    UINT64 next = o_->release_val_ + 1;
+    HRESULT hr = d3d12_queue_signal(consumer_queue, o_->release_fence_, next);
+    if (hr >= 0) o_->release_val_ = next;
+    return hr;
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device, const GUID *riid, void **out)
+{
+    if (out) *out = nullptr;
+    if (!out || !riid) return E_POINTER;
+    if (!device) return E_INVALIDARG;
+    void *d3d12_dev = nullptr;
+    HRESULT hr = device->QueryInterface(IID_ID3D12Device, &d3d12_dev);
+    if (hr < 0 || !d3d12_dev) return hr < 0 ? hr : E_NOINTERFACE;
+    void *ready_fence = nullptr, *release_fence = nullptr;
+    hr = d3d12_create_fence(d3d12_dev, 0, 0, &ready_fence);
+    if (hr >= 0) hr = d3d12_create_fence(d3d12_dev, 0, 0, &release_fence);
+    if (hr < 0 || !ready_fence || !release_fence) {
+        if (ready_fence) tt_d3d::unk(ready_fence)->Release();
+        if (release_fence) tt_d3d::unk(release_fence)->Release();
+        tt_d3d::unk(d3d12_dev)->Release();
+        return hr < 0 ? hr : E_FAIL;
+    }
+    D3D12SyncObject *obj = new D3D12SyncObject(d3d12_dev, ready_fence, release_fence);
+    hr = obj->QueryInterface(*riid, out);
+    obj->Release();
+    return hr;
+}
+
 TT_EXPORTS("mfplat", mfplat,
     TT_X(MFStartup), TT_X(MFShutdown), TT_X(MFLockPlatform), TT_X(MFUnlockPlatform), TT_X(MFCreateAttributes), TT_X(MFCreateMediaType),
     TT_X(MFCreateSample), TT_X(MFCreateTrackedSample), TT_X(MFCreateMemoryBuffer), TT_X(MFCreateAlignedMemoryBuffer), TT_X(MFCreateAsyncResult), TT_X(MFInvokeCallback),
@@ -1461,7 +1666,7 @@ TT_EXPORTS("mfplat", mfplat,
     TT_X(MFInitMediaTypeFromWaveFormatEx), TT_X(MFCreateWaveFormatExFromMFMediaType), TT_X(MFTRegister), TT_X(MFTUnregister),
     TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCreateMediaBufferWrapper),
     TT_X(MFSerializeAttributesToStream), TT_X(MFDeserializeAttributesFromStream), TT_X(MFCreateCollection),
-    TT_X(CreatePropertyStore), TT_X(MFGetPluginControl))
+    TT_X(CreatePropertyStore), TT_X(MFGetPluginControl), TT_X(MFCreateD3D12SynchronizationObject))
 TT_EXPORTS("propsys", propsys_convert,
     TT_X(PropVariantToInt64), TT_X(PropVariantToUInt64), TT_X(PropVariantToInt32), TT_X(PropVariantToUInt32), TT_X(PropVariantToDouble),
     TT_X(PropVariantToBoolean))

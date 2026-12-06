@@ -5,7 +5,11 @@
  */
 #include "mf.h"
 #include "mf_attr.h"
+#include "mf_d3d.h"
+#include <pthread.h>
 #include <vector>
+
+extern HRESULT tt_mf_create_video_sample(IMFSample_ **out);
 
 using namespace tt_mfattr;
 
@@ -633,6 +637,60 @@ static WINAPI HRESULT tt_MFConvertColorInfoToDXVA(DWORD *dxva, const MFVIDEOFORM
     DWORD sample = i.interlace == INTERLACE_MIXED ? 3 /* DXVA2_SampleFieldInterleavedEvenFirst */ : i.interlace;
     *dxva = (sample & 0xff) | (i.chroma & 0xf) << 8 | (i.range & 7) << 12 | (i.matrix & 7) << 15 | (i.lighting & 0xf) << 18 |
             (i.primaries & 0x1f) << 22 | (i.transfer & 0x1f) << 27;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFConvertColorInfoFromDXVA(MFVIDEOFORMAT_ *f, DWORD dxva)
+{
+    if (!f) return E_POINTER;
+    MFVideoInfo_ &i = f->info;
+    i.chroma = (dxva >> 8) & 0xf;
+    i.range = (dxva >> 12) & 0x7;
+    i.matrix = (dxva >> 15) & 0x7;
+    i.lighting = (dxva >> 18) & 0xf;
+    i.primaries = (dxva >> 22) & 0x1f;
+    i.transfer = (dxva >> 27) & 0x1f;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFInitVideoFormat(MFVIDEOFORMAT_ *f, DWORD std_type)
+{
+    if (!f) return E_INVALIDARG;
+    struct StdSpec {
+        DWORD w, h, par_n, par_d, fps_n, fps_d;
+        DWORD interlace, chroma, primaries, matrix;
+    };
+    /* MFStandardVideoFormat values 1..9 (mfobjects.h) */
+    static const StdSpec specs[] = {
+        /* 1: NTSC */         {  720,  480, 10, 11, 30000, 1001, 4 /* LowerFirst */, 5 /* MPEG2 */,   5 /* SMPTE170M */,     2 /* BT601 */ },
+        /* 2: PAL */          {  720,  576, 12, 11,    25,    1, 3 /* UpperFirst */, 5 /* MPEG2 */,   4 /* BT470_2_SysBG */, 2 /* BT601 */ },
+        /* 3: DVD_NTSC */     {  720,  480, 10, 11, 30000, 1001, 7 /* Mixed */,      5 /* MPEG2 */,   5 /* SMPTE170M */,     2 /* BT601 */ },
+        /* 4: DVD_PAL */      {  720,  576, 12, 11,    25,    1, 7 /* Mixed */,      5 /* MPEG2 */,   4 /* BT470_2_SysBG */, 2 /* BT601 */ },
+        /* 5: DV_PAL */       {  720,  576, 12, 11,    25,    1, 4 /* LowerFirst */, 6 /* DV_PAL */,  4 /* BT470_2_SysBG */, 2 /* BT601 */ },
+        /* 6: DV_NTSC */      {  720,  480, 10, 11, 30000, 1001, 4 /* LowerFirst */, 7 /* Cosited */, 5 /* SMPTE170M */,     2 /* BT601 */ },
+        /* 7: ATSC_SD480i */  {  704,  480, 10, 11, 30000, 1001, 7 /* Mixed */,      5 /* MPEG2 */,   5 /* SMPTE170M */,     2 /* BT601 */ },
+        /* 8: ATSC_HD1080i */ { 1920, 1080,  1,  1, 30000, 1001, 7 /* Mixed */,      5 /* MPEG2 */,   2 /* BT709 */,         1 /* BT709 */ },
+        /* 9: ATSC_HD720p */  { 1280,  720,  1,  1, 60000, 1001, 2 /* Progressive */,5 /* MPEG2 */,   2 /* BT709 */,         1 /* BT709 */ },
+    };
+    if (std_type < 1 || std_type > 9) return E_INVALIDARG;
+    const StdSpec &s = specs[std_type - 1];
+    memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->info.width = s.w;
+    f->info.height = s.h;
+    f->info.par = { s.par_n, s.par_d };
+    f->info.chroma = s.chroma;
+    f->info.interlace = s.interlace;
+    f->info.transfer = 5 /* MFVideoTransFunc_709 */;
+    f->info.primaries = s.primaries;
+    f->info.matrix = s.matrix;
+    f->info.lighting = 3 /* MFVideoLighting_dim */;
+    f->info.fps = { s.fps_n, s.fps_d };
+    f->info.range = 2 /* MFNominalRange_16_235 */;
+    f->info.geometric.cx = (LONG)s.w;
+    f->info.geometric.cy = (LONG)s.h;
+    f->info.minimum = f->info.geometric;
+    f->info.panscan = f->info.geometric;
     return S_OK;
 }
 
@@ -1470,12 +1528,1039 @@ static WINAPI void *tt_MFHeapAlloc(size_t size, ULONG flags, char *file, int lin
 }
 static WINAPI void tt_MFHeapFree(void *p) { tt_heap_free(p); }
 
+/* ================================================================== EVR video sample, mixer and presenter */
+
+/* Interfaces Titania may call on application objects (IMFTopologyServiceLookup) live outside anonymous namespace */
+struct IMFTopologyServiceLookup_ : tt::IUnknown {
+    virtual HRESULT WINAPI LookupService(DWORD type, DWORD idx, const GUID &service, const GUID &iid, void **objs, DWORD *count) = 0;
+};
+struct IMFTopologyServiceLookupClient_ : tt::IUnknown {
+    virtual HRESULT WINAPI InitServicePointers(IMFTopologyServiceLookup_ *lookup) = 0;
+    virtual HRESULT WINAPI ReleaseServicePointers() = 0;
+};
+struct IMFVideoDeviceID_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetDeviceID(GUID *id) = 0;
+};
+struct IMFVideoMixerControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetStreamZOrder(DWORD id, DWORD z) = 0;
+    virtual HRESULT WINAPI GetStreamZOrder(DWORD id, DWORD *z) = 0;
+    virtual HRESULT WINAPI SetStreamOutputRect(DWORD id, const MFVideoNormalizedRect_ *rc) = 0;
+    virtual HRESULT WINAPI GetStreamOutputRect(DWORD id, MFVideoNormalizedRect_ *rc) = 0;
+};
+struct IMFVideoMixerControl2_ : IMFVideoMixerControl_ {
+    virtual HRESULT WINAPI SetMixingPrefs(DWORD flags) = 0;
+    virtual HRESULT WINAPI GetMixingPrefs(DWORD *flags) = 0;
+};
+struct IMFVideoPositionMapper_ : tt::IUnknown {
+    virtual HRESULT WINAPI MapOutputCoordinateToInputStream(float x_out, float y_out, DWORD out_idx, DWORD in_idx, float *x_in, float *y_in) = 0;
+};
+struct IMFVideoPresenter_ : IMFClockStateSink_ {
+    virtual HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) = 0;
+    virtual HRESULT WINAPI GetCurrentMediaType(IMFFormatMediaType_ **type) = 0;
+};
+struct IDirectXVideoMemoryConfiguration_evr : tt::IUnknown {
+    virtual HRESULT WINAPI GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type) = 0;
+    virtual HRESULT WINAPI SetSurfaceType(DWORD type) = 0;
+};
+
+namespace {
+TT_GUID(IID_IDirect3DDevice9_evr, 0xd0223b96, 0xbf7a, 0x43fd, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb);
+TT_GUID(IID_IDirect3DDevice9Ex_evr, 0xb18b10ce, 0x2649, 0x405a, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a);
+TT_GUID(IID_IMFVideoDeviceID_, 0xa38d9567, 0x5a9c, 0x4f3c, 0xb2, 0x93, 0x8e, 0xb4, 0x15, 0xb2, 0x79, 0xba);
+TT_GUID(IID_IMFVideoPresenter_, 0x29aff080, 0x182a, 0x4a5d, 0xaf, 0x3b, 0x44, 0x8f, 0x3a, 0x63, 0x46, 0xcb);
+TT_GUID(IID_IMFVideoMixerControl_, 0xa5c6c53f, 0xc202, 0x4aa5, 0x96, 0x95, 0x17, 0x5b, 0xa8, 0xc5, 0x08, 0xa5);
+TT_GUID(IID_IMFVideoMixerControl2_, 0x8459616d, 0x966e, 0x4930, 0xb6, 0x58, 0x54, 0xfa, 0x7e, 0x5a, 0x16, 0xd3);
+TT_GUID(IID_IMFVideoPositionMapper_, 0x1f6a9f17, 0xe70b, 0x4e24, 0x8a, 0xe4, 0x0b, 0x2c, 0x3b, 0xa7, 0xa4, 0xae);
+TT_GUID(IID_IMFTopologyServiceLookupClient_, 0xfa99388a, 0x4383, 0x415a, 0xa9, 0x30, 0xdd, 0x47, 0x2a, 0x8c, 0xf6, 0xf7);
+TT_GUID(IID_IDirectXVideoMemoryConfiguration_evr, 0xb7f916dd, 0xdb3b, 0x49c1, 0x84, 0xd7, 0xe4, 0x5e, 0xf9, 0x9e, 0xc7, 0x26);
+TT_GUID(MR_VIDEO_MIXER_SERVICE_, 0x073cd2fc, 0x6cf4, 0x40b7, 0x88, 0x59, 0xe8, 0x95, 0x52, 0xc8, 0x41, 0xf8);
+TT_GUID(MR_VIDEO_ACCELERATION_SERVICE_, 0xefef5175, 0x5c7d, 0x4ce2, 0xbb, 0xbd, 0x34, 0xff, 0x8b, 0xca, 0x65, 0x54);
+
+constexpr HRESULT CLASS_E_NOAGGREGATION_ = (HRESULT)0x80040110;
+constexpr DWORD EVR_MAX_INPUT_STREAMS = 16;
+
+bool valid_evr_device_id(const GUID &id)
+{
+    return guid_eq(id, IID_IDirect3DDevice9_evr) || guid_eq(id, IID_IDirect3DDevice9Ex_evr) || guid_eq(id, GUID_NULL_);
+}
+bool valid_norm_rect(const MFVideoNormalizedRect_ *r)
+{
+    return r && r->left >= 0.0f && r->top >= 0.0f && r->right <= 1.0f && r->bottom <= 1.0f &&
+           r->left <= r->right && r->top <= r->bottom;
+}
+
+/* ---- EVR Video Mixer (IMFTransform, IMFVideoDeviceID, IMFVideoMixerControl2, IMFVideoPositionMapper,
+ *      IMFTopologyServiceLookupClient, IMFGetService, IDirectXVideoMemoryConfiguration) */
+
+class EvrVideoMixer;
+
+class MixerDeviceId final : public IMFVideoDeviceID_ {
+    EvrVideoMixer *m_;
+public:
+    explicit MixerDeviceId(EvrVideoMixer *m) : m_(m) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetDeviceID(GUID *id) override
+    {
+        if (!id) return E_POINTER;
+        *id = IID_IDirect3DDevice9_evr;
+        return S_OK;
+    }
+};
+class MixerControl final : public IMFVideoMixerControl2_ {
+    EvrVideoMixer *m_;
+public:
+    explicit MixerControl(EvrVideoMixer *m) : m_(m) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetStreamZOrder(DWORD id, DWORD z) override;
+    HRESULT WINAPI GetStreamZOrder(DWORD id, DWORD *z) override;
+    HRESULT WINAPI SetStreamOutputRect(DWORD id, const MFVideoNormalizedRect_ *rc) override;
+    HRESULT WINAPI GetStreamOutputRect(DWORD id, MFVideoNormalizedRect_ *rc) override;
+    HRESULT WINAPI SetMixingPrefs(DWORD flags) override;
+    HRESULT WINAPI GetMixingPrefs(DWORD *flags) override;
+};
+class MixerPosMapper final : public IMFVideoPositionMapper_ {
+    EvrVideoMixer *m_;
+public:
+    explicit MixerPosMapper(EvrVideoMixer *m) : m_(m) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI MapOutputCoordinateToInputStream(float x_out, float y_out, DWORD out_idx, DWORD in_idx, float *x_in, float *y_in) override;
+};
+class MixerLookupClient final : public IMFTopologyServiceLookupClient_ {
+    EvrVideoMixer *m_;
+public:
+    explicit MixerLookupClient(EvrVideoMixer *m) : m_(m) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI InitServicePointers(IMFTopologyServiceLookup_ *lookup) override;
+    HRESULT WINAPI ReleaseServicePointers() override;
+};
+class MixerGetService final : public IMFGetService_ {
+    EvrVideoMixer *m_;
+public:
+    explicit MixerGetService(EvrVideoMixer *m) : m_(m) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
+};
+class MixerMemConfig final : public IDirectXVideoMemoryConfiguration_evr {
+    EvrVideoMixer *m_;
+public:
+    explicit MixerMemConfig(EvrVideoMixer *m) : m_(m) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type) override;
+    HRESULT WINAPI SetSurfaceType(DWORD type) override;
+};
+
+class EvrVideoMixer final : public tt::Com<EvrVideoMixer, IMFTransform_> {
+public:
+    struct InputStream {
+        DWORD id = 0;
+        DWORD zorder = 0;
+        MFVideoNormalizedRect_ out_rect = { 0.0f, 0.0f, 1.0f, 1.0f };
+        IMFMediaType_ *type = nullptr;
+        IMFAttributes_ *attrs = nullptr;
+        IMFSample_ *sample = nullptr;
+    };
+
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    MixerDeviceId dev_id_{ this };
+    MixerControl control_{ this };
+    MixerPosMapper pos_mapper_{ this };
+    MixerLookupClient lookup_client_{ this };
+    MixerGetService get_service_{ this };
+    MixerMemConfig mem_config_{ this };
+    IMFAttributes_ *attrs_ = nullptr;
+    IMFAttributes_ *out_attrs_ = nullptr;
+    IMFMediaType_ *out_type_ = nullptr;
+    tt::IUnknown *d3d_manager_ = nullptr;
+    DWORD mix_prefs_ = 0;
+    DWORD surface_type_ = 1 /* DXVA2_SurfaceType_ProcessorRenderTarget */;
+    std::vector<InputStream> inputs_;
+
+    EvrVideoMixer()
+    {
+        tt_mf_create_attributes(&attrs_);
+        if (attrs_) attrs_->SetUINT32(MF_SA_D3D_AWARE, 1);
+        tt_mf_create_attributes(&out_attrs_);
+        InputStream s;
+        s.id = 0; s.zorder = 0;
+        tt_mf_create_attributes(&s.attrs);
+        inputs_.push_back(s);
+    }
+    ~EvrVideoMixer()
+    {
+        for (auto &s : inputs_) {
+            if (s.type) s.type->Release();
+            if (s.attrs) s.attrs->Release();
+            if (s.sample) s.sample->Release();
+        }
+        if (out_type_) out_type_->Release();
+        if (out_attrs_) out_attrs_->Release();
+        if (attrs_) attrs_->Release();
+        if (d3d_manager_) d3d_manager_->Release();
+    }
+    InputStream *find_stream_locked(DWORD id)
+    {
+        for (auto &s : inputs_) if (s.id == id) return &s;
+        return nullptr;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFVideoMixerControl_) || guid_eq(iid, IID_IMFVideoMixerControl2_)) { *out = &control_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFVideoPositionMapper_)) { *out = &pos_mapper_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFTopologyServiceLookupClient_)) { *out = &lookup_client_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFGetService)) { *out = &get_service_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) { *out = &mem_config_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFTransform });
+    }
+    HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
+    {
+        if (!in_min || !in_max || !out_min || !out_max) return E_POINTER;
+        *in_min = 1; *in_max = EVR_MAX_INPUT_STREAMS;
+        *out_min = 1; *out_max = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
+    {
+        if (!in || !out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *in = (DWORD)inputs_.size();
+        *out = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStreamIDs(DWORD in_size, DWORD *in, DWORD out_size, DWORD *out) override
+    {
+        if (!in || !out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (in_size < inputs_.size() || out_size < 1) return MF_E_BUFFERTOOSMALL;
+        for (size_t i = 0; i < inputs_.size(); i++) in[i] = inputs_[i].id;
+        out[0] = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
+    {
+        if (!info) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!find_stream_locked(id)) return MF_E_INVALIDSTREAMNUMBER;
+        memset(info, 0, sizeof *info);
+        info->dwFlags = 0x1 | 0x2 | 0x4;   /* WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE */
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
+    {
+        if (!info) return E_POINTER;
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        memset(info, 0, sizeof *info);
+        info->dwFlags = 0x1 | 0x2 | 0x4;   /* WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE */
+        return S_OK;
+    }
+    HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = attrs_;
+        if (attrs_) attrs_->AddRef();
+        return attrs_ ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetInputStreamAttributes(DWORD id, IMFAttributes_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        InputStream *s = find_stream_locked(id);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        *out = s->attrs;
+        if (s->attrs) s->attrs->AddRef();
+        return s->attrs ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IMFAttributes_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        *out = out_attrs_;
+        if (out_attrs_) out_attrs_->AddRef();
+        return out_attrs_ ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI DeleteInputStream(DWORD id) override
+    {
+        if (id == 0) return E_INVALIDARG;   /* reference stream 0 cannot be deleted */
+        IMFMediaType_ *drop_type = nullptr;
+        IMFAttributes_ *drop_attrs = nullptr;
+        IMFSample_ *drop_sample = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < inputs_.size(); i++) {
+                if (inputs_[i].id == id) {
+                    drop_type = inputs_[i].type;
+                    drop_attrs = inputs_[i].attrs;
+                    drop_sample = inputs_[i].sample;
+                    inputs_.erase(inputs_.begin() + (ptrdiff_t)i);
+                    goto removed;
+                }
+            }
+            return MF_E_INVALIDSTREAMNUMBER;
+        }
+    removed:
+        if (drop_type) drop_type->Release();
+        if (drop_attrs) drop_attrs->Release();
+        if (drop_sample) drop_sample->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI AddInputStreams(DWORD n, DWORD *ids) override
+    {
+        if (!ids) return E_POINTER;
+        if (!n) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if (inputs_.size() + n > EVR_MAX_INPUT_STREAMS) return E_INVALIDARG;
+        for (DWORD i = 0; i < n; i++) {
+            if (find_stream_locked(ids[i])) return E_INVALIDARG;
+            for (DWORD j = 0; j < i; j++) if (ids[j] == ids[i]) return E_INVALIDARG;
+        }
+        for (DWORD i = 0; i < n; i++) {
+            InputStream s;
+            s.id = ids[i];
+            s.zorder = (DWORD)inputs_.size();
+            tt_mf_create_attributes(&s.attrs);
+            inputs_.push_back(s);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        tt::ScopedLock l(lock_);
+        if (!find_stream_locked(id)) return MF_E_INVALIDSTREAMNUMBER;
+        static const GUID *subs[] = { &MFVideoFormat_RGB32, &MFVideoFormat_ARGB32, &MFVideoFormat_NV12, &MFVideoFormat_YUY2 };
+        if (idx >= 4) return MF_E_NO_MORE_TYPES;
+        return tt_MFCreateVideoMediaTypeFromSubtype(subs[idx], type);
+    }
+    HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        static const GUID *subs[] = { &MFVideoFormat_RGB32, &MFVideoFormat_ARGB32 };
+        if (idx >= 2) return MF_E_NO_MORE_TYPES;
+        IMFMediaType_ *t = nullptr;
+        HRESULT hr = tt_MFCreateVideoMediaTypeFromSubtype(subs[idx], &t);
+        if (hr < 0) return hr;
+        tt::ScopedLock l(lock_);
+        if (inputs_[0].type) {
+            ULONGLONG fs = 0, fps = 0, par = 0;
+            if (inputs_[0].type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
+            if (inputs_[0].type->GetUINT64(MF_MT_FRAME_RATE, &fps) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, fps);
+            if (inputs_[0].type->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
+        }
+        *type = t;
+        return S_OK;
+    }
+    static bool valid_video_type(IMFMediaType_ *t)
+    {
+        GUID major = {}, sub = {};
+        if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
+        if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
+        return find_format(sub) != nullptr;
+    }
+    HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
+    {
+        if (flags & ~1u) return E_INVALIDARG;
+        if (type && !valid_video_type(type)) return MF_E_INVALIDMEDIATYPE;
+        IMFMediaType_ *clone = nullptr;
+        if (type && !(flags & 1)) {
+            HRESULT hr = tt_mf_create_media_type(&clone);
+            if (hr < 0) return hr;
+            hr = type->CopyAllItems(clone);
+            if (hr < 0) { clone->Release(); return hr; }
+        }
+        IMFMediaType_ *old = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            InputStream *s = find_stream_locked(id);
+            if (!s) { if (clone) clone->Release(); return MF_E_INVALIDSTREAMNUMBER; }
+            if (flags & 1) return S_OK;
+            old = s->type;
+            s->type = clone;
+        }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
+    {
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        if (flags & ~1u) return E_INVALIDARG;
+        if (type && !valid_video_type(type)) return MF_E_INVALIDMEDIATYPE;
+        IMFMediaType_ *clone = nullptr;
+        if (type && !(flags & 1)) {
+            HRESULT hr = tt_mf_create_media_type(&clone);
+            if (hr < 0) return hr;
+            hr = type->CopyAllItems(clone);
+            if (hr < 0) { clone->Release(); return hr; }
+        }
+        if (flags & 1) return S_OK;
+        IMFMediaType_ *old = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            old = out_type_;
+            out_type_ = clone;
+        }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        tt::ScopedLock l(lock_);
+        InputStream *s = find_stream_locked(id);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        if (!s->type) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr >= 0) { hr = s->type->CopyAllItems(*type); if (hr < 0) { (*type)->Release(); *type = nullptr; } }
+        return hr;
+    }
+    HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        tt::ScopedLock l(lock_);
+        if (!out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr >= 0) { hr = out_type_->CopyAllItems(*type); if (hr < 0) { (*type)->Release(); *type = nullptr; } }
+        return hr;
+    }
+    HRESULT WINAPI GetInputStatus(DWORD id, DWORD *flags) override
+    {
+        if (!flags) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        InputStream *s = find_stream_locked(id);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        *flags = (s->type && !s->sample) ? 1u /* MFT_INPUT_STATUS_ACCEPT_DATA */ : 0u;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputStatus(DWORD *flags) override
+    {
+        if (!flags) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *flags = (out_type_ && inputs_[0].sample) ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0u;
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI ProcessEvent(DWORD id, IMFMediaEvent_ *ev) override
+    {
+        if (!ev) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        return find_stream_locked(id) ? S_OK : MF_E_INVALIDSTREAMNUMBER;
+    }
+    HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
+    {
+        if (msg == 0 /* FLUSH */) {
+            std::vector<IMFSample_ *> drop;
+            {
+                tt::ScopedLock l(lock_);
+                for (auto &s : inputs_) if (s.sample) { drop.push_back(s.sample); s.sample = nullptr; }
+            }
+            for (auto *s : drop) s->Release();
+            return S_OK;
+        }
+        if (msg == 2 /* SET_D3D_MANAGER */) {
+            tt::IUnknown *old = nullptr;
+            tt::IUnknown *next = (tt::IUnknown *)param;
+            if (next) next->AddRef();
+            {
+                tt::ScopedLock l(lock_);
+                old = d3d_manager_;
+                d3d_manager_ = next;
+            }
+            if (old) old->Release();
+            return S_OK;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD flags) override
+    {
+        if (!sample) return E_POINTER;
+        if (flags) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        InputStream *s = find_stream_locked(id);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        if (!s->type) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        if (s->sample) return MF_E_NOTACCEPTING;
+        sample->AddRef();
+        s->sample = sample;
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
+    {
+        if (!bufs || !status) return E_POINTER;
+        *status = 0;
+        if (flags || n < 1) return E_INVALIDARG;
+        if (!bufs[0].pSample) return E_INVALIDARG;
+        IMFSample_ *in_sample = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!out_type_ || !inputs_[0].type) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            if (!inputs_[0].sample) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            in_sample = inputs_[0].sample;
+            inputs_[0].sample = nullptr;
+        }
+        LONGLONG ts = 0, dur = 0;
+        DWORD sflags = 0;
+        if (in_sample->GetSampleTime(&ts) >= 0) bufs[0].pSample->SetSampleTime(ts);
+        if (in_sample->GetSampleDuration(&dur) >= 0) bufs[0].pSample->SetSampleDuration(dur);
+        if (in_sample->GetSampleFlags(&sflags) >= 0) bufs[0].pSample->SetSampleFlags(sflags);
+        DWORD out_bufs = 0;
+        if (bufs[0].pSample->GetBufferCount(&out_bufs) >= 0 && out_bufs > 0) {
+            IMFMediaBuffer_ *dst_buf = nullptr;
+            if (bufs[0].pSample->GetBufferByIndex(0, &dst_buf) >= 0 && dst_buf) {
+                in_sample->CopyToBuffer(dst_buf);
+                dst_buf->Release();
+            }
+        }
+        in_sample->Release();
+        bufs[0].dwStatus = 0;
+        bufs[0].pEvents = nullptr;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI MixerDeviceId::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
+ULONG WINAPI MixerDeviceId::AddRef() { return m_->AddRef(); }
+ULONG WINAPI MixerDeviceId::Release() { return m_->Release(); }
+
+HRESULT WINAPI MixerControl::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
+ULONG WINAPI MixerControl::AddRef() { return m_->AddRef(); }
+ULONG WINAPI MixerControl::Release() { return m_->Release(); }
+HRESULT WINAPI MixerControl::SetStreamZOrder(DWORD id, DWORD z)
+{
+    tt::ScopedLock l(m_->lock_);
+    auto *s = m_->find_stream_locked(id);
+    if (!s) return MF_E_INVALIDSTREAMNUMBER;
+    if (z >= m_->inputs_.size()) return E_INVALIDARG;
+    if (id == 0 && z != 0) return E_INVALIDARG;
+    if (id != 0 && z == 0) return E_INVALIDARG;
+    s->zorder = z;
+    return S_OK;
+}
+HRESULT WINAPI MixerControl::GetStreamZOrder(DWORD id, DWORD *z)
+{
+    if (!z) return E_POINTER;
+    tt::ScopedLock l(m_->lock_);
+    auto *s = m_->find_stream_locked(id);
+    if (!s) return MF_E_INVALIDSTREAMNUMBER;
+    *z = s->zorder;
+    return S_OK;
+}
+HRESULT WINAPI MixerControl::SetStreamOutputRect(DWORD id, const MFVideoNormalizedRect_ *rc)
+{
+    if (!rc) return E_POINTER;
+    if (!valid_norm_rect(rc)) return E_INVALIDARG;
+    tt::ScopedLock l(m_->lock_);
+    auto *s = m_->find_stream_locked(id);
+    if (!s) return MF_E_INVALIDSTREAMNUMBER;
+    s->out_rect = *rc;
+    return S_OK;
+}
+HRESULT WINAPI MixerControl::GetStreamOutputRect(DWORD id, MFVideoNormalizedRect_ *rc)
+{
+    if (!rc) return E_POINTER;
+    tt::ScopedLock l(m_->lock_);
+    auto *s = m_->find_stream_locked(id);
+    if (!s) return MF_E_INVALIDSTREAMNUMBER;
+    *rc = s->out_rect;
+    return S_OK;
+}
+HRESULT WINAPI MixerControl::SetMixingPrefs(DWORD flags)
+{
+    if (flags & ~0x1Fu) return E_INVALIDARG;
+    tt::ScopedLock l(m_->lock_);
+    m_->mix_prefs_ = flags;
+    return S_OK;
+}
+HRESULT WINAPI MixerControl::GetMixingPrefs(DWORD *flags)
+{
+    if (!flags) return E_POINTER;
+    tt::ScopedLock l(m_->lock_);
+    *flags = m_->mix_prefs_;
+    return S_OK;
+}
+
+HRESULT WINAPI MixerPosMapper::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
+ULONG WINAPI MixerPosMapper::AddRef() { return m_->AddRef(); }
+ULONG WINAPI MixerPosMapper::Release() { return m_->Release(); }
+HRESULT WINAPI MixerPosMapper::MapOutputCoordinateToInputStream(float x_out, float y_out, DWORD out_idx, DWORD in_idx, float *x_in, float *y_in)
+{
+    if (!x_in || !y_in) return E_POINTER;
+    if (out_idx != 0) return MF_E_INVALIDSTREAMNUMBER;
+    tt::ScopedLock l(m_->lock_);
+    if (in_idx >= m_->inputs_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    const MFVideoNormalizedRect_ &rc = m_->inputs_[in_idx].out_rect;
+    float w = rc.right - rc.left, h = rc.bottom - rc.top;
+    *x_in = w > 0.0f ? (x_out - rc.left) / w : 0.0f;
+    *y_in = h > 0.0f ? (y_out - rc.top) / h : 0.0f;
+    return S_OK;
+}
+
+HRESULT WINAPI MixerLookupClient::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
+ULONG WINAPI MixerLookupClient::AddRef() { return m_->AddRef(); }
+ULONG WINAPI MixerLookupClient::Release() { return m_->Release(); }
+HRESULT WINAPI MixerLookupClient::InitServicePointers(IMFTopologyServiceLookup_ *lookup)
+{
+    return lookup ? S_OK : E_POINTER;
+}
+HRESULT WINAPI MixerLookupClient::ReleaseServicePointers() { return S_OK; }
+
+HRESULT WINAPI MixerGetService::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
+ULONG WINAPI MixerGetService::AddRef() { return m_->AddRef(); }
+ULONG WINAPI MixerGetService::Release() { return m_->Release(); }
+HRESULT WINAPI MixerGetService::GetService(const GUID &service, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (guid_eq(service, MR_VIDEO_MIXER_SERVICE_)) {
+        if (guid_eq(iid, IID_IMFVideoMixerControl_) || guid_eq(iid, IID_IMFVideoMixerControl2_) ||
+            guid_eq(iid, IID_IMFVideoPositionMapper_) || guid_eq(iid, IID_IMFTransform))
+            return m_->QueryInterface(iid, out);
+        return E_NOINTERFACE;
+    }
+    if (guid_eq(service, MR_VIDEO_ACCELERATION_SERVICE_)) {
+        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) return m_->QueryInterface(iid, out);
+        return E_NOINTERFACE;
+    }
+    return MF_E_UNSUPPORTED_SERVICE;
+}
+
+HRESULT WINAPI MixerMemConfig::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
+ULONG WINAPI MixerMemConfig::AddRef() { return m_->AddRef(); }
+ULONG WINAPI MixerMemConfig::Release() { return m_->Release(); }
+HRESULT WINAPI MixerMemConfig::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
+{
+    if (!type) return E_POINTER;
+    if (idx == 0) { *type = 1 /* DXVA2_SurfaceType_ProcessorRenderTarget */; return S_OK; }
+    if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
+    return MF_E_NO_MORE_TYPES;
+}
+HRESULT WINAPI MixerMemConfig::SetSurfaceType(DWORD type)
+{
+    if (type > 2) return E_INVALIDARG;
+    tt::ScopedLock l(m_->lock_);
+    m_->surface_type_ = type;
+    return S_OK;
+}
+
+/* ---- EVR Video Presenter (IMFVideoPresenter/IMFClockStateSink, IMFVideoDeviceID, IMFVideoDisplayControl,
+ *      IMFTopologyServiceLookupClient, IMFGetService, IDirectXVideoMemoryConfiguration) */
+
+class EvrVideoPresenter;
+
+class PresenterDeviceId final : public IMFVideoDeviceID_ {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterDeviceId(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetDeviceID(GUID *id) override
+    {
+        if (!id) return E_POINTER;
+        *id = IID_IDirect3DDevice9_evr;
+        return S_OK;
+    }
+};
+class PresenterDisplay final : public IMFVideoDisplayControl_ {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterDisplay(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetNativeVideoSize(SIZE *video, SIZE *ar) override;
+    HRESULT WINAPI GetIdealVideoSize(SIZE *min, SIZE *max) override;
+    HRESULT WINAPI SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst) override;
+    HRESULT WINAPI GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst) override;
+    HRESULT WINAPI SetAspectRatioMode(DWORD mode) override;
+    HRESULT WINAPI GetAspectRatioMode(DWORD *mode) override;
+    HRESULT WINAPI SetVideoWindow(HWND hwnd) override;
+    HRESULT WINAPI GetVideoWindow(HWND *hwnd) override;
+    HRESULT WINAPI RepaintVideo() override;
+    HRESULT WINAPI GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time) override;
+    HRESULT WINAPI SetBorderColor(DWORD color) override;
+    HRESULT WINAPI GetBorderColor(DWORD *color) override;
+    HRESULT WINAPI SetRenderingPrefs(DWORD flags) override;
+    HRESULT WINAPI GetRenderingPrefs(DWORD *flags) override;
+    HRESULT WINAPI SetFullscreen(BOOL full) override;
+    HRESULT WINAPI GetFullscreen(BOOL *full) override;
+};
+class PresenterLookupClient final : public IMFTopologyServiceLookupClient_ {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterLookupClient(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI InitServicePointers(IMFTopologyServiceLookup_ *lookup) override;
+    HRESULT WINAPI ReleaseServicePointers() override;
+};
+class PresenterGetService final : public IMFGetService_ {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterGetService(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
+};
+class PresenterMemConfig final : public IDirectXVideoMemoryConfiguration_evr {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterMemConfig(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type) override;
+    HRESULT WINAPI SetSurfaceType(DWORD type) override;
+};
+
+class EvrVideoPresenter final : public tt::Com<EvrVideoPresenter, IMFVideoPresenter_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    PresenterDeviceId dev_id_{ this };
+    PresenterDisplay display_{ this };
+    PresenterLookupClient lookup_client_{ this };
+    PresenterGetService get_service_{ this };
+    PresenterMemConfig mem_config_{ this };
+    IMFTransform_ *mixer_ = nullptr;
+    IMFPresentationClock_ *clock_ = nullptr;
+    IMFFormatMediaType_ *media_type_ = nullptr;
+    HWND hwnd_ = nullptr;
+    MFVideoNormalizedRect_ src_ = { 0.0f, 0.0f, 1.0f, 1.0f };
+    RECT dst_ = {};
+    UINT w_ = 0, h_ = 0, par_n_ = 1, par_d_ = 1;
+    DWORD ar_mode_ = 1 /* MFVideoARMode_PreservePicture */, border_ = 0, prefs_ = 0;
+    DWORD surface_type_ = 1;
+    DWORD clock_state_ = MFCLOCK_STATE_STOPPED;
+    float rate_ = 1.0f;
+
+    ~EvrVideoPresenter()
+    {
+        if (media_type_) media_type_->Release();
+        if (mixer_) mixer_->Release();
+        if (clock_) clock_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFVideoDisplayControl)) { *out = &display_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFTopologyServiceLookupClient_)) { *out = &lookup_client_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFGetService)) { *out = &get_service_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) { *out = &mem_config_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFClockStateSink, &IID_IMFVideoPresenter_ });
+    }
+    HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
+    HRESULT WINAPI OnClockStop(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_STOPPED; return S_OK; }
+    HRESULT WINAPI OnClockPause(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_PAUSED; return S_OK; }
+    HRESULT WINAPI OnClockRestart(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
+    HRESULT WINAPI OnClockSetRate(LONGLONG, float rate) override { tt::ScopedLock l(lock_); rate_ = rate; return S_OK; }
+    HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR) override
+    {
+        if (msg > 7 /* MFVP_MESSAGE_CANCELSTEP */) return E_INVALIDARG;
+        if (msg == 1 /* MFVP_MESSAGE_INVALIDATEMEDIATYPE */) {
+            IMFTransform_ *m = nullptr;
+            { tt::ScopedLock l(lock_); m = mixer_; if (m) m->AddRef(); }
+            if (m) {
+                IMFMediaType_ *t = nullptr;
+                if (m->GetOutputAvailableType(0, 0, &t) >= 0 && t) {
+                    if (m->SetOutputType(0, t, 0) >= 0) {
+                        IMFFormatMediaType_ *vt = nullptr;
+                        if (t->QueryInterface(IID_IMFVideoMediaType, (void **)&vt) >= 0 && vt) {
+                            ULONGLONG fs = 0, par = 0;
+                            t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+                            t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par);
+                            IMFFormatMediaType_ *old = nullptr;
+                            {
+                                tt::ScopedLock l(lock_);
+                                old = media_type_;
+                                media_type_ = vt;
+                                if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
+                                if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
+                            }
+                            if (old) old->Release();
+                        }
+                    }
+                    t->Release();
+                }
+                m->Release();
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentMediaType(IMFFormatMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        tt::ScopedLock l(lock_);
+        if (!media_type_) return MF_E_NOT_INITIALIZED;
+        *type = media_type_;
+        media_type_->AddRef();
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI PresenterDeviceId::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterDeviceId::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterDeviceId::Release() { return p_->Release(); }
+
+HRESULT WINAPI PresenterDisplay::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterDisplay::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterDisplay::Release() { return p_->Release(); }
+HRESULT WINAPI PresenterDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
+{
+    if (!video && !ar) return E_POINTER;
+    tt::ScopedLock l(p_->lock_);
+    if (video) { video->cx = (LONG)p_->w_; video->cy = (LONG)p_->h_; }
+    if (ar) { ar->cx = (LONG)(p_->w_ * p_->par_n_); ar->cy = (LONG)(p_->h_ * p_->par_d_); }
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::GetIdealVideoSize(SIZE *min, SIZE *max)
+{
+    if (!min && !max) return E_POINTER;
+    tt::ScopedLock l(p_->lock_);
+    if (min) { min->cx = 1; min->cy = 1; }
+    if (max) { max->cx = (LONG)p_->w_; max->cy = (LONG)p_->h_; }
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
+{
+    if (!src && !dst) return E_POINTER;
+    if (src && (!valid_norm_rect(src) || src->left >= src->right || src->top >= src->bottom)) return E_INVALIDARG;
+    if (dst && (dst->left > dst->right || dst->top > dst->bottom)) return E_INVALIDARG;
+    tt::ScopedLock l(p_->lock_);
+    if (src) p_->src_ = *src;
+    if (dst) p_->dst_ = *dst;
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
+{
+    if (!src || !dst) return E_POINTER;
+    tt::ScopedLock l(p_->lock_);
+    *src = p_->src_;
+    *dst = p_->dst_;
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::SetAspectRatioMode(DWORD mode)
+{
+    if (mode & ~0x7u) return E_INVALIDARG;
+    tt::ScopedLock l(p_->lock_);
+    p_->ar_mode_ = mode;
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::GetAspectRatioMode(DWORD *mode)
+{
+    if (!mode) return E_POINTER;
+    tt::ScopedLock l(p_->lock_);
+    *mode = p_->ar_mode_;
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::SetVideoWindow(HWND hwnd)
+{
+    static void *is_win_slot;
+    auto is_win = (BOOL (WINAPI *)(HWND))tt_cached_builtin(&is_win_slot, "user32", "IsWindow");
+    if (hwnd && is_win && !is_win(hwnd)) return E_INVALIDARG;
+    tt::ScopedLock l(p_->lock_);
+    p_->hwnd_ = hwnd;
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::GetVideoWindow(HWND *hwnd)
+{
+    if (!hwnd) return E_POINTER;
+    tt::ScopedLock l(p_->lock_);
+    *hwnd = p_->hwnd_;
+    return S_OK;
+}
+HRESULT WINAPI PresenterDisplay::RepaintVideo() { return S_OK; }
+HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *)
+{
+    if (!bih || !dib || !size) return E_POINTER;
+    if (bih->biSize != sizeof *bih) return E_INVALIDARG;
+    return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+}
+HRESULT WINAPI PresenterDisplay::SetBorderColor(DWORD color) { tt::ScopedLock l(p_->lock_); p_->border_ = color; return S_OK; }
+HRESULT WINAPI PresenterDisplay::GetBorderColor(DWORD *color) { if (!color) return E_POINTER; tt::ScopedLock l(p_->lock_); *color = p_->border_; return S_OK; }
+HRESULT WINAPI PresenterDisplay::SetRenderingPrefs(DWORD flags) { if (flags & ~0x1FFu) return E_INVALIDARG; tt::ScopedLock l(p_->lock_); p_->prefs_ = flags; return S_OK; }
+HRESULT WINAPI PresenterDisplay::GetRenderingPrefs(DWORD *flags) { if (!flags) return E_POINTER; tt::ScopedLock l(p_->lock_); *flags = p_->prefs_; return S_OK; }
+HRESULT WINAPI PresenterDisplay::SetFullscreen(BOOL) { return E_NOTIMPL; }
+HRESULT WINAPI PresenterDisplay::GetFullscreen(BOOL *full) { if (!full) return E_POINTER; *full = FALSE; return E_NOTIMPL; }
+
+HRESULT WINAPI PresenterLookupClient::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterLookupClient::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterLookupClient::Release() { return p_->Release(); }
+HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLookup_ *lookup)
+{
+    if (!lookup) return E_POINTER;
+    IMFTransform_ *mixer = nullptr;
+    IMFPresentationClock_ *clock = nullptr;
+    DWORD n = 1;
+    if (lookup->LookupService(4 /* ALL */, 0, MR_VIDEO_MIXER_SERVICE_, IID_IMFTransform, (void **)&mixer, &n) < 0 || !n) mixer = nullptr;
+    n = 1;
+    if (lookup->LookupService(4 /* ALL */, 0, MR_VIDEO_RENDER_SERVICE, IID_IMFPresentationClock, (void **)&clock, &n) < 0 || !n) clock = nullptr;
+    IMFTransform_ *old_m = nullptr;
+    IMFPresentationClock_ *old_c = nullptr;
+    {
+        tt::ScopedLock l(p_->lock_);
+        old_m = p_->mixer_; p_->mixer_ = mixer;
+        old_c = p_->clock_; p_->clock_ = clock;
+    }
+    if (old_m) old_m->Release();
+    if (old_c) old_c->Release();
+    return S_OK;
+}
+HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
+{
+    IMFTransform_ *old_m = nullptr;
+    IMFPresentationClock_ *old_c = nullptr;
+    IMFFormatMediaType_ *old_t = nullptr;
+    {
+        tt::ScopedLock l(p_->lock_);
+        old_m = p_->mixer_; p_->mixer_ = nullptr;
+        old_c = p_->clock_; p_->clock_ = nullptr;
+        old_t = p_->media_type_; p_->media_type_ = nullptr;
+    }
+    if (old_m) old_m->Release();
+    if (old_c) old_c->Release();
+    if (old_t) old_t->Release();
+    return S_OK;
+}
+
+HRESULT WINAPI PresenterGetService::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterGetService::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterGetService::Release() { return p_->Release(); }
+HRESULT WINAPI PresenterGetService::GetService(const GUID &service, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (guid_eq(service, MR_VIDEO_RENDER_SERVICE)) {
+        if (guid_eq(iid, IID_IMFVideoDisplayControl) || guid_eq(iid, IID_IMFVideoPresenter_) || guid_eq(iid, IID_IMFClockStateSink))
+            return p_->QueryInterface(iid, out);
+        return E_NOINTERFACE;
+    }
+    if (guid_eq(service, MR_VIDEO_ACCELERATION_SERVICE_)) {
+        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) return p_->QueryInterface(iid, out);
+        return E_NOINTERFACE;
+    }
+    return MF_E_UNSUPPORTED_SERVICE;
+}
+
+HRESULT WINAPI PresenterMemConfig::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterMemConfig::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterMemConfig::Release() { return p_->Release(); }
+HRESULT WINAPI PresenterMemConfig::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
+{
+    if (!type) return E_POINTER;
+    if (idx == 0) { *type = 1 /* DXVA2_SurfaceType_ProcessorRenderTarget */; return S_OK; }
+    if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
+    return MF_E_NO_MORE_TYPES;
+}
+HRESULT WINAPI PresenterMemConfig::SetSurfaceType(DWORD type)
+{
+    if (type > 2) return E_INVALIDARG;
+    tt::ScopedLock l(p_->lock_);
+    p_->surface_type_ = type;
+    return S_OK;
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateVideoSampleFromSurface(tt::IUnknown *surface, IMFSample_ **out)
+{
+    if (out) *out = nullptr;
+    if (!out) return E_POINTER;
+    IMFSample_ *sample = nullptr;
+    HRESULT hr = tt_mf_create_video_sample(&sample);
+    if (hr < 0) return hr;
+    if (surface) {
+        IMFMediaBuffer_ *buf = nullptr;
+        typedef HRESULT (WINAPI *dx9_buf_t)(const GUID *, tt::IUnknown *, BOOL, IMFMediaBuffer_ **);
+        static void *dx9_slot;
+        auto create_dx9 = (dx9_buf_t)tt_cached_builtin(&dx9_slot, "mfplat", "MFCreateDXSurfaceBuffer");
+        hr = create_dx9 ? create_dx9(&IID_IDirect3DSurface9, surface, FALSE, &buf) : E_FAIL;
+        if (hr == E_NOINTERFACE) hr = tt_mf_create_dxgi_buffer(surface, 0, false, &buf);
+        if (hr < 0 || !buf) {
+            sample->Release();
+            return hr < 0 ? hr : E_FAIL;
+        }
+        hr = sample->AddBuffer(buf);
+        buf->Release();
+        if (hr < 0) { sample->Release(); return hr; }
+    }
+    *out = sample;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFCreateVideoMixer(tt::IUnknown *owner, const GUID *riid_device, const GUID *riid, void **out)
+{
+    if (out) *out = nullptr;
+    if (!out || !riid || !riid_device) return E_POINTER;
+    if (owner) return CLASS_E_NOAGGREGATION_;
+    if (!valid_evr_device_id(*riid_device)) return E_INVALIDARG;
+    EvrVideoMixer *m = new EvrVideoMixer;
+    HRESULT hr = m->QueryInterface(*riid, out);
+    m->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_MFCreateVideoPresenter(tt::IUnknown *owner, const GUID *riid_device, const GUID *riid, void **out)
+{
+    if (out) *out = nullptr;
+    if (!out || !riid || !riid_device) return E_POINTER;
+    if (owner) return CLASS_E_NOAGGREGATION_;
+    if (!valid_evr_device_id(*riid_device)) return E_INVALIDARG;
+    EvrVideoPresenter *p = new EvrVideoPresenter;
+    HRESULT hr = p->QueryInterface(*riid, out);
+    p->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_MFCreateVideoMixerAndPresenter(tt::IUnknown *mixer_owner, tt::IUnknown *presenter_owner,
+                                                        const GUID *riid_mixer, void **out_mixer,
+                                                        const GUID *riid_presenter, void **out_presenter)
+{
+    if (out_mixer) *out_mixer = nullptr;
+    if (out_presenter) *out_presenter = nullptr;
+    if (!riid_mixer || !out_mixer || !riid_presenter || !out_presenter) return E_POINTER;
+    if (mixer_owner || presenter_owner) return CLASS_E_NOAGGREGATION_;
+    void *m = nullptr, *p = nullptr;
+    HRESULT hr = tt_MFCreateVideoMixer(nullptr, &IID_IDirect3DDevice9_evr, riid_mixer, &m);
+    if (hr < 0) return hr;
+    hr = tt_MFCreateVideoPresenter(nullptr, &IID_IDirect3DDevice9_evr, riid_presenter, &p);
+    if (hr < 0) {
+        ((tt::IUnknown *)m)->Release();
+        return hr;
+    }
+    *out_mixer = m;
+    *out_presenter = p;
+    return S_OK;
+}
+
 TT_EXPORTS("mfplat", mfplat_format,
     TT_X(MFGetAttributesAsBlobSize), TT_X(MFGetAttributesAsBlob), TT_X(MFInitAttributesFromBlob), TT_X(MFWrapMediaType),
     TT_X(MFUnwrapMediaType), TT_X(MFCompareFullToPartialMediaType), TT_X(MFGetStrideForBitmapInfoHeader), TT_X(MFCalculateImageSize),
     TT_X(MFGetPlaneSize), TT_X(MFCopyImage), TT_X(MFFrameRateToAverageTimePerFrame), TT_X(MFAverageTimePerFrameToFrameRate),
     TT_X(MFllMulDiv), TT_X(MFMapDXGIFormatToDX9Format), TT_X(MFMapDX9FormatToDXGIFormat), TT_X(MFCreateMFVideoFormatFromMFMediaType),
-    TT_X(MFInitMediaTypeFromMFVideoFormat), TT_X(MFInitVideoFormat_RGB), TT_X(MFConvertColorInfoToDXVA),
+    TT_X(MFInitMediaTypeFromMFVideoFormat), TT_X(MFInitVideoFormat), TT_X(MFInitVideoFormat_RGB),
+    TT_X(MFConvertColorInfoToDXVA), TT_X(MFConvertColorInfoFromDXVA),
     TT_X(MFCreateVideoMediaTypeFromSubtype), TT_X(MFCreateVideoMediaType), TT_X(MFCreateAudioMediaType),
     TT_X(MFInitMediaTypeFromVideoInfoHeader), TT_X(MFInitMediaTypeFromVideoInfoHeader2),
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFHeapAlloc), TT_X(MFHeapFree),
@@ -1486,8 +2571,10 @@ TT_EXPORTS("mfplat", mfplat_format,
     TT_X(MFCreateMediaTypeFromRepresentation), TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array))
 /* evr.dll exports the same helpers (Windows forwards most of them to mfplat) */
 TT_EXPORTS("evr", evr_format,
-    TT_X(MFConvertColorInfoToDXVA), TT_X(MFCopyImage), TT_X(MFCreateVideoMediaType), TT_X(MFCreateVideoMediaTypeFromSubtype),
+    TT_X(MFConvertColorInfoToDXVA), TT_X(MFConvertColorInfoFromDXVA), TT_X(MFCopyImage),
+    TT_X(MFCreateVideoMediaType), TT_X(MFCreateVideoMediaTypeFromSubtype),
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFGetPlaneSize), TT_X(MFGetStrideForBitmapInfoHeader),
-    TT_X(MFInitVideoFormat_RGB), TT_X(MFIsFormatYUV), TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeader),
+    TT_X(MFInitVideoFormat), TT_X(MFInitVideoFormat_RGB), TT_X(MFIsFormatYUV), TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeader),
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader2), TT_X(MFGetUncompressedVideoFormat),
-    TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array))
+    TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array),
+    TT_X(MFCreateVideoSampleFromSurface), TT_X(MFCreateVideoMixer), TT_X(MFCreateVideoPresenter), TT_X(MFCreateVideoMixerAndPresenter))
