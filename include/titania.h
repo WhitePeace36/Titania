@@ -24,6 +24,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <shared_mutex>
+#include <string>
 #endif
 
 #ifdef __x86_64__
@@ -637,6 +638,70 @@ static inline __attribute__((always_inline)) bool tt_probe_read_range(const void
         cur = (cur | 4095u) + 1;
     }
 }
+#ifdef __cplusplus
+template <typename T>
+static inline bool tt_probe_read_val(const T *p, T *out, NTSTATUS *status)
+{
+    if (!tt_probe_read_range(p, sizeof(T), status)) return false;
+    memcpy(out, p, sizeof(T));
+    return true;
+}
+template <typename T>
+static inline bool tt_probe_write_val(T *p, const T &v, NTSTATUS *status)
+{
+    if (!tt_probe_write_range(p, sizeof(T), status)) return false;
+    memcpy(p, &v, sizeof(T));
+    return true;
+}
+static inline bool tt_probe_unicode_string(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *status)
+{
+    out.clear();
+    UNICODE_STRING u;
+    if (!tt_probe_read_val(us, &u, status)) return false;
+    if (u.Length == 0) return true;
+    if (!tt_probe_read_range(u.Buffer, u.Length, status)) return false;
+    size_t n = u.Length / 2;
+    out.resize(n);
+    if (n) memcpy(&out[0], u.Buffer, n * 2);
+    return true;
+}
+struct tt_oa_raw {
+    ULONG Length;
+    HANDLE RootDirectory;
+    UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+};
+static_assert(sizeof(tt_oa_raw) == (TT_64 ? 48 : 24), "OBJECT_ATTRIBUTES ABI size");
+struct tt_oa {
+    ULONG Length;
+    HANDLE RootDirectory;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+    bool has_name;
+    std::u16string name;
+};
+static inline bool tt_probe_oa(const void *oa_ptr, tt_oa &out, NTSTATUS *status)
+{
+    out.Length = 0; out.RootDirectory = NULL; out.Attributes = 0;
+    out.SecurityDescriptor = NULL; out.SecurityQualityOfService = NULL;
+    out.has_name = false; out.name.clear();
+    tt_oa_raw raw;
+    if (!tt_probe_read_val((const tt_oa_raw *)oa_ptr, &raw, status)) return false;
+    out.Length = raw.Length;
+    out.RootDirectory = raw.RootDirectory;
+    out.Attributes = raw.Attributes;
+    out.SecurityDescriptor = raw.SecurityDescriptor;
+    out.SecurityQualityOfService = raw.SecurityQualityOfService;
+    if (raw.ObjectName) {
+        if (!tt_probe_unicode_string(raw.ObjectName, out.name, status)) return false;
+        out.has_name = true;
+    }
+    return true;
+}
+#endif
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
 /* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):
@@ -1062,6 +1127,8 @@ DWORD tt_handle_access(HANDLE h);
 int tt_path_device(const char *win_path, char dev[8]);
 /* process handles: the granted rights with TT_PROCESS_ACCESS_TRACKED (0: unrestricted, e.g. CreateProcess's handle) */
 #define TT_PROCESS_ACCESS_TRACKED 0x08000000u
+/* non-process/thread handles: tracked-rights sentinel (distinguishes granted==0 from legacy 0==unrestricted) */
+#define TT_ACCESS_TRACKED 0x00800000u
 DWORD tt_process_rights(DWORD access);       /* a requested mask with the generic rights mapped (spawn.cpp) */
 DWORD tt_thread_rights(DWORD access);        /* thread equivalent (kernel32_ext.cpp) */
 /* the process type's generic mapping (Windows' PsProcessType; Wine server/process.c): TERMINATE is GenericExecute only */
@@ -1749,6 +1816,29 @@ public:
     tt_object *release() { tt_object *r = p_; p_ = nullptr; return r; }
 };
 inline Ref handle(HANDLE h, int type = 0) { return Ref(tt_handle_get(h, type)); }
+}   /* namespace tt */
+static inline bool tt_is_pseudo_token(HANDLE h)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -4 || v == -5 || v == -6;
+}
+static inline bool tt_is_pseudo_handle(HANDLE h)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
+}
+static inline NTSTATUS tt_nt_ref(HANDLE h, int want_type, tt::Ref &out)
+{
+    out = tt::Ref();
+    LONG_PTR v = (LONG_PTR)h;
+    if (v == -1) return want_type == TT_OBJ_PROCESS ? 0 : (NTSTATUS)0xC0000024;
+    if (v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024;
+    out = tt::handle(h, 0);
+    if (!out) return (NTSTATUS)0xC0000008;
+    if (want_type && out->type != want_type) { out = tt::Ref(); return (NTSTATUS)0xC0000024; }
+    return 0;
+}
+namespace tt {
 /* Synchronous I/O that CancelSynchronousIo / NtCancelSynchronousIoFile end (iocp.cpp). A synchronous handle's path that
  * blocks waits through one of these instead of poll()/read()/write(): the first wait marks the thread (t->sio = 1), a
  * cancel turns that into 2 and kicks it with SIG_IOWAKE, which the thread keeps blocked except inside ppoll, so a kick
