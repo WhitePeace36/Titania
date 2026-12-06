@@ -876,7 +876,8 @@ static bool lsa_handle_valid(HANDLE h)
 {
     if (!h) return false;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    return o && (o->u.custom.kind == 'L' || o->u.custom.kind == 'T' || o->u.custom.kind == 'S');
+    return o && (o->u.custom.kind == 'L' || o->u.custom.kind == LSA_KIND_TRUSTED_DOMAIN ||
+                 o->u.custom.kind == LSA_KIND_SECRET);
 }
 
 static LONG lsa_check_policy(HANDLE h, DWORD required, DWORD *granted_out = nullptr)
@@ -1182,9 +1183,13 @@ LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out)
 {
     return lsa_check_policy(h, required, granted_out);
 }
-HANDLE lsa_alloc_custom_handle(int kind, intptr_t data)
+HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *))
 {
-    return scm_handle(kind, data);
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.kind = kind;
+    o->u.custom.destroy = destroy ? destroy : scm_destroy;
+    o->u.custom.data = (void *)data;
+    return tt_handle_alloc(o);
 }
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out)
 {

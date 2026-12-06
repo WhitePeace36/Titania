@@ -1362,15 +1362,16 @@ static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     DWORD granted = tt_handle_access(scm);
     if (granted && !(granted & 0x8 /* SC_MANAGER_LOCK */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return nullptr; }
+    WCHAR user[256] = {};
+    DWORD ulen = 256;
+    auto gun = adv<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetUserNameW");
+    std::string owner = (gun && gun(user, &ulen)) ? w8(user) : "Administrator";
     tt::ScopedLock l(scm_db_lock);
     if (active_db_lock) { tt_set_last_error(1055 /* ERROR_SERVICE_DATABASE_LOCKED */); return nullptr; }
     auto *obj = new scm_lock_obj{ 0x4B434C53 };
     active_db_lock = obj;
     active_db_lock_since = time(nullptr);
-    WCHAR user[256] = {};
-    DWORD ulen = 256;
-    auto gun = adv<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetUserNameW");
-    active_db_lock_owner = (gun && gun(user, &ulen)) ? w8(user) : "Administrator";
+    active_db_lock_owner = std::move(owner);
     return obj;
 }
 

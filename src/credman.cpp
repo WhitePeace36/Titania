@@ -841,9 +841,39 @@ static bool cred_b64_decode(const WCHAR *in, size_t len, BYTE *buf)
     return true;
 }
 
+static bool cred_b64_valid(const WCHAR *in, size_t len)
+{
+    if ((len & 3u) == 1u) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (cred_b64_val(in[i]) > 63u) return false;
+    }
+    return true;
+}
+
 static size_t cred_b64_len(size_t byte_len)
 {
     return (byte_len * 4u + 2u) / 3u;
+}
+
+static bool domain_target_match(const wstr &stored, const wstr &query)
+{
+    if (target_eq(stored, query) || filter_match(stored, query)) return true;
+    /* Support leading wildcard credentials such as "*.domain.com" or "*". */
+    if (!stored.empty() && stored[0] == '*') {
+        if (stored.size() == 1) return true;
+        if (stored[1] == '.') {
+            size_t suffix_len = stored.size() - 1; /* ".domain.com" */
+            if (query.size() > suffix_len) {
+                size_t off = query.size() - suffix_len;
+                bool ok = true;
+                for (size_t i = 0; i < suffix_len; i++) {
+                    if (upcase(stored[1 + i]) != upcase(query[off + i])) { ok = false; break; }
+                }
+                if (ok) return true;
+            }
+        }
+    }
+    return false;
 }
 } // namespace
 
@@ -938,18 +968,19 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
     unsigned t = cred_b64_val(cred[2]);
     if (t > 63) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t len = total_len - 3;
-    *type_out = t;
     if (t == CERT_CREDENTIAL_TYPE_) {
         BYTE hash[CERT_HASH_LENGTH_];
         if (len != 27 || !cred_b64_decode(cred + 3, len, hash)) {
+            explicit_bzero(hash, sizeof hash);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         auto *ci = (CERT_CREDENTIAL_INFO_ *)malloc(sizeof(CERT_CREDENTIAL_INFO_));
-        if (!ci) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        if (!ci) { explicit_bzero(hash, sizeof hash); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         ci->cbSize = sizeof(*ci);
         memcpy(ci->rgbHashOfCert, hash, CERT_HASH_LENGTH_);
         explicit_bzero(hash, sizeof hash);
+        *type_out = t;
         *out = ci;
         return TRUE;
     }
@@ -969,12 +1000,14 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
         if (!ui) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         WCHAR *buf = (WCHAR *)(ui + 1);
         if (!cred_b64_decode(cred + 9, len - 6, (BYTE *)buf)) {
+            explicit_bzero(ui, alloc_sz);
             free(ui);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         buf[sz / sizeof(WCHAR)] = 0;
         ui->UserName = buf;
+        *type_out = t;
         *out = ui;
         return TRUE;
     }
@@ -994,12 +1027,14 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
         if (!bi) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         BYTE *buf = (BYTE *)(bi + 1);
         if (!cred_b64_decode(cred + 9, len - 6, buf)) {
+            explicit_bzero(bi, alloc_sz);
             free(bi);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         bi->cbBlob = sz;
         bi->pbBlob = buf;
+        *type_out = t;
         *out = bi;
         return TRUE;
     }
@@ -1036,12 +1071,14 @@ static WINAPI BOOL tt_CredIsMarshaledCredentialW(const WCHAR *name)
         } else if (t == USERNAME_TARGET_CREDENTIAL_TYPE_) {
             DWORD sz = 0;
             if (len >= 9 && cred_b64_decode(name + 3, 6, (BYTE *)&sz) && sz > 0 && (sz & 1u) == 0 &&
-                sz <= CRED_MAX_USERNAME_LENGTH * sizeof(WCHAR) && len - 6 == cred_b64_len(sz))
+                sz <= CRED_MAX_USERNAME_LENGTH * sizeof(WCHAR) && len - 6 == cred_b64_len(sz) &&
+                cred_b64_valid(name + 9, len - 6))
                 return TRUE;
         } else if (t == BINARY_BLOB_CREDENTIAL_TYPE_) {
             DWORD sz = 0;
             if (len >= 8 && cred_b64_decode(name + 3, 6, (BYTE *)&sz) && sz > 0 &&
-                sz <= MAX_MARSHAL_BLOB_ && len - 6 == cred_b64_len(sz))
+                sz <= MAX_MARSHAL_BLOB_ && len - 6 == cred_b64_len(sz) &&
+                cred_b64_valid(name + 9, len - 6))
                 return TRUE;
         }
     }
@@ -1109,7 +1146,7 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
         if (!type_ok) continue;
         bool name_ok = false;
         for (const wstr &t : targets) {
-            if (target_eq(r.target, t) || filter_match(r.target, t)) { name_ok = true; break; }
+            if (domain_target_match(r.target, t)) { name_ok = true; break; }
         }
         if (name_ok) v.push_back(r);
     }

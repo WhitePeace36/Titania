@@ -274,8 +274,10 @@ struct TokRef {   /* scoped token_of */
 bool probe_sid_read(const void *sid, NTSTATUS *status);
 bool probe_acl_read(const void *acl, NTSTATUS *status);
 bool probe_sd_read(const SD_ *sd, NTSTATUS *status);
-/* Shared LSA policy/trusted-domain handle helpers (defined in security_access.cpp). */
+/* Shared LSA policy/trusted-domain/secret handle helpers (defined in security_access.cpp). */
+constexpr int LSA_KIND_TRUSTED_DOMAIN = 0x4C534154; /* 'LSAT' */
+constexpr int LSA_KIND_SECRET         = 0x4C534153; /* 'LSAS' */
 LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out = nullptr);
-HANDLE lsa_alloc_custom_handle(int kind, intptr_t data);
+HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *) = nullptr);
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out);
 }

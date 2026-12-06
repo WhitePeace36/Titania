@@ -193,6 +193,18 @@ static void test_credman(void)
     CHECK(CredMarshalCredentialA(UsernameTargetCredential, &uti, &ma) && ma != NULL, "CredMarshalCredentialA user");
     if (ma) {
         CHECK(CredIsMarshaledCredentialA(ma), "CredIsMarshaledCredentialA user true");
+        /* M3 regression: corrupt payload char -> CredIsMarshaledCredentialA must return FALSE */
+        size_t mlen = strlen(ma);
+        if (mlen > 10) {
+            char saved = ma[mlen - 1];
+            ma[mlen - 1] = '!';
+            CHECK(!CredIsMarshaledCredentialA(ma), "CredIsMarshaledCredentialA rejects bad b64 payload");
+            CRED_MARSHAL_TYPE mt_bad = (CRED_MARSHAL_TYPE)99;
+            PVOID out_bad = NULL;
+            CHECK(!CredUnmarshalCredentialA(ma, &mt_bad, &out_bad) && mt_bad == (CRED_MARSHAL_TYPE)99,
+                  "CredUnmarshalCredentialA preserves type_out on decode failure");
+            ma[mlen - 1] = saved;
+        }
         CRED_MARSHAL_TYPE mt = 0;
         PVOID out = NULL;
         CHECK(CredUnmarshalCredentialA(ma, &mt, &out) && mt == UsernameTargetCredential && out != NULL, "CredUnmarshalCredentialA user");
@@ -224,6 +236,20 @@ static void test_credman(void)
         if (creds) CredFree(creds);
         CredDeleteW(L"server442.test.local", CRED_TYPE_DOMAIN_VISIBLE_PASSWORD, 0);
     }
+
+    /* L1 regression: leading wildcard *.wild442.local matches app.wild442.local */
+    cw.TargetName = (LPWSTR)L"*.wild442.local";
+    if (CredWriteW(&cw, 0)) {
+        CREDENTIAL_TARGET_INFORMATIONW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.TargetName = (LPWSTR)L"app.wild442.local";
+        DWORD cnt = 0;
+        PCREDENTIALW *creds = NULL;
+        CHECK(CredReadDomainCredentialsW(&ti, 0, &cnt, &creds) && cnt >= 1 && creds != NULL,
+              "CredReadDomainCredentialsW leading wildcard match");
+        if (creds) CredFree(creds);
+        CredDeleteW(L"*.wild442.local", CRED_TYPE_DOMAIN_VISIBLE_PASSWORD, 0);
+    }
 }
 
 static void test_acl_security_safer_efs_wct(void)
@@ -245,6 +271,18 @@ static void test_acl_security_safer_efs_wct(void)
     CHECK(SetAclInformation(acl, &ari, sizeof(ari), AclRevisionInformation), "SetAclInformation");
 
     GUID g1 = { 0x11223344, 0x5566, 0x7788, {1,2,3,4,5,6,7,8} };
+    /* H6 regressions: reject rev != ACL_REVISION_DS, non-DS ACL, invalid flags */
+    {
+        BYTE acl2_mem[128];
+        PACL acl2 = (PACL)acl2_mem;
+        CHECK(InitializeAcl(acl2, sizeof(acl2_mem), ACL_REVISION), "InitializeAcl rev 2");
+        CHECK(!AddAccessAllowedObjectAce(acl2, ACL_REVISION_DS, 0, GENERIC_READ, &g1, NULL, sid_buf) &&
+              GetLastError() == ERROR_REVISION_MISMATCH, "AddAccessAllowedObjectAce rejects rev-2 ACL");
+    }
+    CHECK(!AddAccessAllowedObjectAce(acl, ACL_REVISION, 0, GENERIC_READ, &g1, NULL, sid_buf) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "AddAccessAllowedObjectAce rejects rev != 4");
+    CHECK(!AddAccessAllowedObjectAce(acl, ACL_REVISION_DS, 0x80, GENERIC_READ, &g1, NULL, sid_buf) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "AddAccessAllowedObjectAce rejects invalid flags");
     CHECK(AddAccessAllowedObjectAce(acl, ACL_REVISION_DS, 0, GENERIC_READ, &g1, NULL, sid_buf), "AddAccessAllowedObjectAce");
     CHECK(AddAccessDeniedObjectAce(acl, ACL_REVISION_DS, 0, GENERIC_WRITE, NULL, &g1, sid_buf), "AddAccessDeniedObjectAce");
 
@@ -276,6 +314,10 @@ static void test_acl_security_safer_efs_wct(void)
     pdlen = 128;
     CHECK(LookupPrivilegeDisplayNameA(NULL, "SeShutdownPrivilege", pdispa, &pdlen, &lang) &&
           strcmp(pdispa, "Shut down the system") == 0, "LookupPrivilegeDisplayNameA");
+    /* M10 regression: reject remote server name */
+    pdlen = 128;
+    CHECK(!LookupPrivilegeDisplayNameW(L"\\\\NONEXISTENT_HOST_442", L"SeDebugPrivilege", pdisp, &pdlen, &lang) &&
+          GetLastError() == RPC_S_SERVER_UNAVAILABLE, "LookupPrivilegeDisplayNameW rejects remote server");
 
     WCHAR aname[128] = {0}, adom[128] = {0};
     DWORD alen = 128, dlen = 128;
@@ -313,8 +355,9 @@ static void test_acl_security_safer_efs_wct(void)
     if (auto_sd) {
         SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
         DWORD rev = 0;
-        CHECK(GetSecurityDescriptorControl(auto_sd, &ctrl, &rev) && (ctrl & SE_DACL_AUTO_INHERITED),
-              "SE_DACL_AUTO_INHERITED set");
+        CHECK(GetSecurityDescriptorControl(auto_sd, &ctrl, &rev) &&
+              (ctrl & SE_DACL_AUTO_INHERITED) && !(ctrl & SE_SACL_AUTO_INHERITED),
+              "SE_DACL_AUTO_INHERITED set and SE_SACL_AUTO_INHERITED absent when no SACL");
         PTRUSTEE_W pown = NULL;
         CHECK(LookupSecurityDescriptorPartsW(&pown, NULL, NULL, NULL, NULL, NULL, auto_sd) == ERROR_SUCCESS && pown != NULL,
               "LookupSecurityDescriptorPartsW");
@@ -362,23 +405,58 @@ static void test_acl_security_safer_efs_wct(void)
         CHECK(sie(L"C:\\test\\app.exe", FALSE) && !sie(L"C:\\test\\readme.txt", FALSE), "SaferiIsExecutableFileType");
     }
 
-    /* WCT */
+    /* WCT & AuditFree (M9, L4) */
     typedef void *(WINAPI *pOpenWct)(DWORD, void *);
+    typedef void (WINAPI *pCloseWct)(void *);
     typedef BOOL (WINAPI *pGetWct)(void *, ULONG_PTR, DWORD, DWORD, DWORD *, void *, BOOL *);
+    typedef BOOLEAN (WINAPI *pAuditQuery)(const GUID *, ULONG, void **);
+    typedef void (WINAPI *pAuditFree)(void *);
     pOpenWct owct = (pOpenWct)GetProcAddress(adv, "OpenThreadWaitChainSession");
+    pCloseWct cwct = (pCloseWct)GetProcAddress(adv, "CloseThreadWaitChainSession");
     pGetWct gwct = (pGetWct)GetProcAddress(adv, "GetThreadWaitChain");
-    CHECK(owct && gwct, "WCT exports resolved");
-    if (owct && gwct) {
+    pAuditQuery aqsp = (pAuditQuery)GetProcAddress(adv, "AuditQuerySystemPolicy");
+    pAuditFree afree = (pAuditFree)GetProcAddress(adv, "AuditFree");
+    CHECK(owct && cwct && gwct && aqsp && afree, "WCT and Audit exports resolved");
+    if (owct && cwct && gwct) {
         void *wct = owct(0, NULL);
         CHECK(wct != NULL, "OpenThreadWaitChainSession");
         BYTE node_buf[280 * 2];
-        DWORD ncnt = 2;
+        DWORD ncnt = 0;
         BOOL cyc = TRUE;
+        CHECK(!gwct(wct, 0, 0, GetCurrentThreadId(), &ncnt, node_buf, &cyc) &&
+              GetLastError() == ERROR_MORE_DATA && ncnt == 1,
+              "GetThreadWaitChain zero count returns ERROR_MORE_DATA");
+        ncnt = 2;
         CHECK(gwct(wct, 0, 0, GetCurrentThreadId(), &ncnt, node_buf, &cyc) && ncnt == 1 && cyc == FALSE,
               "GetThreadWaitChain current thread");
+        cwct(wct);
+    }
+    if (aqsp && afree) {
+        void *polbuf = NULL;
+        CHECK(aqsp(&g1, 1, &polbuf) && polbuf != NULL, "AuditQuerySystemPolicy");
+        if (polbuf) afree(polbuf);
     }
 
-    /* EncryptedFileRaw round-trip */
+    /* H4 & M10 regressions: CommandLineFromMsiDescriptor & CreateProcessWithLogonW */
+    typedef DWORD (WINAPI *pCmdMsi)(LPWSTR, LPWSTR, LPDWORD);
+    pCmdMsi cmsi = (pCmdMsi)GetProcAddress(adv, "CommandLineFromMsiDescriptor");
+    CHECK(cmsi != NULL, "CommandLineFromMsiDescriptor resolved");
+    if (cmsi) {
+        WCHAR mcmd[64] = {0};
+        DWORD mcch = 64;
+        DWORD mr = cmsi((LPWSTR)L"short-bad", mcmd, &mcch);
+        CHECK(mr == ERROR_INVALID_PARAMETER, "CommandLineFromMsiDescriptor rejects malformed descriptor");
+    }
+    {
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        CHECK(!CreateProcessWithLogonW(L"user", NULL, L"pw", 0xFF00, NULL, (LPWSTR)L"cmd", 0, NULL, NULL, &si, &pi) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "CreateProcessWithLogonW rejects invalid logon_flags");
+    }
+
+    /* EncryptedFileRaw round-trip & M7 direction/flag checks */
     WCHAR tmpdir[MAX_PATH], epath[MAX_PATH];
     GetTempPathW(MAX_PATH, tmpdir);
     wsprintfW(epath, L"%sp3_efs_442_%lu.dat", tmpdir, (unsigned long)GetCurrentProcessId());
@@ -391,8 +469,14 @@ static void test_acl_security_safer_efs_wct(void)
         CloseHandle(ef);
         CHECK(!EncryptFileW(epath) && GetLastError() == ERROR_NOT_SUPPORTED, "EncryptFileW existing file");
         PVOID rawctx = NULL;
+        CHECK(OpenEncryptedFileRawW(epath, 0x80, &rawctx) == ERROR_INVALID_PARAMETER,
+              "OpenEncryptedFileRawW rejects unknown flags");
         CHECK(OpenEncryptedFileRawW(epath, 0, &rawctx) == ERROR_SUCCESS && rawctx != NULL, "OpenEncryptedFileRawW");
-        if (rawctx) CloseEncryptedFileRaw(rawctx);
+        if (rawctx) {
+            CHECK(WriteEncryptedFileRaw((PFE_IMPORT_FUNC)(void *)test_sha_md4, NULL, rawctx) == ERROR_INVALID_PARAMETER,
+                  "WriteEncryptedFileRaw rejects export context");
+            CloseEncryptedFileRaw(rawctx);
+        }
         DeleteFileW(epath);
     }
 }
@@ -481,6 +565,11 @@ static void test_lsa(void)
     CHECK(LsaDeleteTrustedDomain(pol, tsid) == 0, "LsaDeleteTrustedDomain");
     FreeSid(tsid);
 
+    /* H7 regression: LsaSetSecret rejects non-secret policy handle */
+    typedef LONG (WINAPI *pLsaSetSecret)(LSA_HANDLE, PLSA_UNICODE_STRING, PLSA_UNICODE_STRING);
+    pLsaSetSecret lss = (pLsaSetSecret)GetProcAddress(GetModuleHandleA("advapi32.dll"), "LsaSetSecret");
+    CHECK(lss && lss(pol, &val, NULL) == (LONG)0xC0000008, "LsaSetSecret rejects policy handle");
+
     LsaClose(pol);
 }
 
@@ -512,10 +601,16 @@ static void test_crypt32(void)
           "CryptInstallOIDFunctionAddress");
     void *fn = NULL;
     HCRYPTOIDFUNCADDR haddr = NULL;
+    /* C1 regression: NULL phFuncAddr must fail with E_INVALIDARG */
+    CHECK(!CryptGetOIDFunctionAddress(fset, X509_ASN_ENCODING, "1.2.3.442", 0, &fn, NULL) &&
+          GetLastError() == (DWORD)E_INVALIDARG, "CryptGetOIDFunctionAddress rejects NULL hfunc");
     CHECK(CryptGetOIDFunctionAddress(fset, X509_ASN_ENCODING, "1.2.3.442", 0, &fn, &haddr) &&
           fn == (void *)dummy_oid_fn && haddr != NULL && haddr != (HCRYPTOIDFUNCADDR)fset,
           "CryptGetOIDFunctionAddress returns distinct handle");
     CHECK(CryptFreeOIDFunctionAddress(haddr, 0), "CryptFreeOIDFunctionAddress");
+    /* H3 regression: double-free must fail with E_INVALIDARG */
+    CHECK(!CryptFreeOIDFunctionAddress(haddr, 0) && GetLastError() == (DWORD)E_INVALIDARG,
+          "CryptFreeOIDFunctionAddress rejects double free");
     CHECK(CryptFreeOIDFunctionAddress(NULL, 0), "CryptFreeOIDFunctionAddress NULL");
 
     /* OID function registry values */
@@ -563,12 +658,72 @@ static void test_crypt32(void)
     CHECK(ln != NULL && wcslen(ln) > 0, "CryptFindLocalizedName ROOT");
     CHECK(CryptFindLocalizedName(L"NoSuchStore442") == NULL, "CryptFindLocalizedName unknown NULL");
 
-    /* System & Physical store registration + enumeration */
+    /* System & Physical store registration + enumeration (M4) */
     CHECK(CertRegisterSystemStore(L"TestSys442", CERT_SYSTEM_STORE_CURRENT_USER, NULL, NULL), "CertRegisterSystemStore");
+    {
+        CERT_PHYSICAL_STORE_INFO psi;
+        memset(&psi, 0, sizeof(psi));
+        psi.cbSize = sizeof(psi);
+        psi.pszOpenStoreProvider = (LPSTR)"SystemRegistry";
+        psi.dwOpenEncodingType = X509_ASN_ENCODING;
+        psi.dwOpenFlags = 0;
+        psi.OpenParameters.pbData = (BYTE *)L"Param442";
+        psi.OpenParameters.cbData = 18;
+        psi.dwPriority = 1;
+        CHECK(CertRegisterPhysicalStore(L"TestSys442", CERT_SYSTEM_STORE_CURRENT_USER, L"Phys442", &psi, NULL),
+              "CertRegisterPhysicalStore");
+        CHECK(CertUnregisterPhysicalStore(L"TestSys442", CERT_SYSTEM_STORE_CURRENT_USER, L"Phys442"),
+              "CertUnregisterPhysicalStore");
+    }
     int saw_def = 0;
     CHECK(CertEnumPhysicalStore(L"TestSys442", CERT_SYSTEM_STORE_CURRENT_USER, &saw_def, enum_phys_cb_t) && saw_def,
           "CertEnumPhysicalStore");
     CHECK(CertUnregisterSystemStore(L"TestSys442", CERT_SYSTEM_STORE_CURRENT_USER), "CertUnregisterSystemStore");
+
+    /* H2 regression: CryptSetKeyIdentifierProperty with CERT_KEY_PROV_INFO_PROP_ID */
+    {
+        BYTE kid_bytes[16] = { 0x44, 0x22, 0x11, 0x33, 1,2,3,4,5,6,7,8,9,10,11,12 };
+        CRYPT_HASH_BLOB kid = { sizeof(kid_bytes), kid_bytes };
+        CRYPT_KEY_PROV_INFO kpi;
+        memset(&kpi, 0, sizeof(kpi));
+        kpi.pwszContainerName = (LPWSTR)L"Cont442";
+        kpi.pwszProvName = (LPWSTR)L"Prov442";
+        kpi.dwProvType = PROV_RSA_AES;
+        kpi.dwKeySpec = AT_KEYEXCHANGE;
+        CHECK(CryptSetKeyIdentifierProperty(&kid, CERT_KEY_PROV_INFO_PROP_ID, 0, NULL, NULL, &kpi),
+              "CryptSetKeyIdentifierProperty KEY_PROV_INFO");
+        HKEY hk = NULL;
+        const WCHAR *kpath = L"Software\\Microsoft\\SystemCertificates\\Keys\\442211330102030405060708090A0B0C";
+        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, kpath, 0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL,
+              "CryptSetKeyIdentifierProperty created registry key");
+        if (hk) {
+            BYTE rbuf[512];
+            DWORD rtype = 0, rcb = sizeof(rbuf);
+            CHECK(RegQueryValueExW(hk, L"Prop_2", NULL, &rtype, rbuf, &rcb) == ERROR_SUCCESS &&
+                  rtype == REG_BINARY && rcb > sizeof(DWORD) * 4,
+                  "CryptSetKeyIdentifierProperty persisted serialized KEY_PROV_INFO");
+            RegCloseKey(hk);
+        }
+        CHECK(CryptSetKeyIdentifierProperty(&kid, CERT_KEY_PROV_INFO_PROP_ID, 0, NULL, NULL, NULL),
+              "CryptSetKeyIdentifierProperty delete");
+        hk = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kpath, 0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL) {
+            DWORD rtype = 0, rcb = 0;
+            CHECK(RegQueryValueExW(hk, L"Prop_2", NULL, &rtype, NULL, &rcb) != ERROR_SUCCESS,
+                  "CryptSetKeyIdentifierProperty deleted value");
+            RegCloseKey(hk);
+        }
+    }
+
+    /* M2 regression: CertVerifyCTLUsage with NULL pVerifyPara does not crash */
+    {
+        CTL_USAGE usage = { 0, NULL };
+        CTL_VERIFY_USAGE_STATUS st;
+        memset(&st, 0, sizeof(st));
+        st.cbSize = sizeof(st);
+        CHECK(!CertVerifyCTLUsage(X509_ASN_ENCODING, CTL_ANY_SUBJECT_TYPE, NULL, &usage, 0, NULL, &st),
+              "CertVerifyCTLUsage with NULL para fails cleanly");
+    }
 
     /* I_Crypt TLS & LRU & DefaultCryptProv */
     HMODULE c32 = GetModuleHandleA("crypt32.dll");

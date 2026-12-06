@@ -469,7 +469,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
         tt::ScopedLock l(lock);
         for (EvHandle *x : handles) {
             if (!x->is_backup && x->log == e->log && x->notify_evt) {
-                __atomic_add_fetch(&x->notify_evt->refs, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&x->notify_evt->refs, 1, __ATOMIC_ACQ_REL);
                 to_signal.push_back(x->notify_evt);
             }
         }
@@ -718,6 +718,11 @@ static WINAPI BOOL tt_NotifyChangeEventLog(HANDLE h, HANDLE evt)
     if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::Ref eo = tt::handle(evt, TT_OBJ_EVENT);
     if (!eo) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD ev_access = tt_handle_access(evt);
+    if (ev_access && !(ev_access & 0x2u /* EVENT_MODIFY_STATE */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     tt_object *old = nullptr;
     {
         tt::ScopedLock l(lock);
