@@ -23,18 +23,27 @@
 #include <vector>
 
 TT_GUID(IID_IDirect3DDevice9_, 0xd0223b96, 0xbf7a, 0x43fd, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb);
+TT_GUID(IID_IDirect3DDevice9Ex_, 0xb18b10ce, 0x2649, 0x405a, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a);
 TT_GUID(IID_IDirect3DDeviceManager9, 0xa0cade0f, 0x06d5, 0x4cf4, 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75);
 TT_GUID(IID_IDirectXVideoAccelerationService, 0xfc51a550, 0xd5e7, 0x11d9, 0xaf, 0x55, 0x00, 0x05, 0x4e, 0x43, 0xff, 0x02);
 TT_GUID(IID_IDirectXVideoDecoderService, 0xfc51a551, 0xd5e7, 0x11d9, 0xaf, 0x55, 0x00, 0x05, 0x4e, 0x43, 0xff, 0x02);
 TT_GUID(IID_IDirectXVideoProcessorService, 0xfc51a552, 0xd5e7, 0x11d9, 0xaf, 0x55, 0x00, 0x05, 0x4e, 0x43, 0xff, 0x02);
+TT_GUID(IID_IDirectXVideoMemoryConfiguration, 0xb7f916dd, 0xdb3b, 0x49c1, 0x84, 0xd7, 0xe4, 0x5e, 0xf9, 0x9e, 0xc7, 0x26);
+TT_GUID(IID_IDXVAHD_Device, 0x95f12dfd, 0xd77e, 0x49be, 0x81, 0x5f, 0x57, 0xd5, 0x79, 0x63, 0x4d, 0x6d);
+TT_GUID(IID_IDXVAHD_VideoProcessor, 0x95f4edf4, 0x6e03, 0x4cd7, 0xbe, 0x1b, 0x30, 0x75, 0xd6, 0x65, 0xaa, 0x52);
+TT_GUID(DXVA2_VideoProcSoftwareDevice_, 0x4553d47f, 0xee7e, 0x4e3f, 0x94, 0x75, 0xdb, 0xf1, 0x37, 0x6c, 0x48, 0x10);
 
 constexpr HRESULT E_NOTIMPL_ = (HRESULT)0x80004001;
+constexpr HRESULT ERROR_GRAPHICS_OPM_NOT_SUPPORTED_ = (HRESULT)0xC0262501;
+constexpr HRESULT DXVA2_MF_E_NO_MORE_TYPES_ = (HRESULT)0xC00D36B9;
 enum : DWORD { DXVA2_VideoDecoderRenderTarget = 0, DXVA2_VideoProcessorRenderTarget = 1, DXVA2_VideoSoftwareRenderTarget = 2 };
 
 /* the IDirect3DDevice9 methods used here, by vtable slot (d3d9.h order) */
 namespace {
 HRESULT d3d9_create_render_target(void *dev, UINT w, UINT h, UINT fmt, void **s, HANDLE *sh)
 { return tt_d3d::call<HRESULT>(dev, 28, w, h, fmt, (UINT)0 /* D3DMULTISAMPLE_NONE */, (DWORD)0, (BOOL)FALSE, s, sh); }
+HRESULT d3d9_stretch_rect(void *dev, void *src, const RECT *sr, void *dst, const RECT *dr, UINT filter)
+{ return tt_d3d::call<HRESULT>(dev, 34, src, sr, dst, dr, filter); }
 HRESULT d3d9_create_offscreen(void *dev, UINT w, UINT h, UINT fmt, UINT pool, void **s, HANDLE *sh)
 { return tt_d3d::call<HRESULT>(dev, 36, w, h, fmt, pool, s, sh); }
 HRESULT d3d9_create_state_block(void *dev, void **sb) { return tt_d3d::call<HRESULT>(dev, 59, (UINT)1 /* D3DSBT_ALL */, sb); }
@@ -61,6 +70,10 @@ struct IDirectXVideoProcessorService_ : IDirectXVideoAccelerationService_ {
     virtual HRESULT WINAPI GetProcAmpRange(const GUID &g, const void *desc, UINT rt, UINT cap, void *range) = 0;
     virtual HRESULT WINAPI GetFilterPropertyRange(const GUID &g, const void *desc, UINT rt, UINT setting, void *range) = 0;
     virtual HRESULT WINAPI CreateVideoProcessor(const GUID &g, const void *desc, UINT rt, UINT substreams, void **proc) = 0;
+};
+struct IDirectXVideoMemoryConfiguration_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type) = 0;
+    virtual HRESULT WINAPI SetSurfaceType(DWORD type) = 0;
 };
 
 namespace {
@@ -115,13 +128,30 @@ public:
     { if (decoder) *decoder = nullptr; return E_INVALIDARG; }
 };
 
+class ProcessorService;
+class MemConfigIface final : public IDirectXVideoMemoryConfiguration_ {
+    ProcessorService *ps_;
+public:
+    explicit MemConfigIface(ProcessorService *p) : ps_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type) override;
+    HRESULT WINAPI SetSurfaceType(DWORD type) override;
+};
+
 class ProcessorService final : public tt::Com<ProcessorService, IDirectXVideoProcessorService_> {
     tt::IUnknown *dev_;
 public:
+    MemConfigIface mem_config_{ this };
+    DWORD surface_type_ = DXVA2_VideoProcessorRenderTarget;
     explicit ProcessorService(tt::IUnknown *d) : dev_(d) { d->AddRef(); }
     ~ProcessorService() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { return qi(iid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoProcessorService }); }
+    {
+        if (out && iid == IID_IDirectXVideoMemoryConfiguration) { *out = &mem_config_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoProcessorService });
+    }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
     { return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
     HRESULT WINAPI RegisterVideoProcessorSoftwareDevice(void *) override { return E_NOTIMPL_; }
@@ -134,6 +164,22 @@ public:
     HRESULT WINAPI CreateVideoProcessor(const GUID &, const void *, UINT, UINT, void **proc) override
     { if (proc) *proc = nullptr; return E_INVALIDARG; }
 };
+HRESULT WINAPI MemConfigIface::QueryInterface(const GUID &iid, void **out) { return ps_->QueryInterface(iid, out); }
+ULONG WINAPI MemConfigIface::AddRef() { return ps_->AddRef(); }
+ULONG WINAPI MemConfigIface::Release() { return ps_->Release(); }
+HRESULT WINAPI MemConfigIface::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
+{
+    if (!type) return E_POINTER;
+    if (idx == 0) { *type = DXVA2_VideoProcessorRenderTarget; return S_OK; }
+    if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
+    return DXVA2_MF_E_NO_MORE_TYPES_;
+}
+HRESULT WINAPI MemConfigIface::SetSurfaceType(DWORD type)
+{
+    if (type > 2) return E_INVALIDARG;
+    __atomic_store_n(&ps_->surface_type_, type, __ATOMIC_RELAXED);
+    return S_OK;
+}
 
 HRESULT create_service(tt::IUnknown *dev, const GUID &iid, void **out)
 {
@@ -143,6 +189,8 @@ HRESULT create_service(tt::IUnknown *dev, const GUID &iid, void **out)
     if (iid == IID_IDirectXVideoDecoderService) *out = static_cast<IDirectXVideoDecoderService_ *>(new DecoderService(dev));
     else if (iid == IID_IDirectXVideoProcessorService || iid == IID_IDirectXVideoAccelerationService)
         *out = static_cast<IDirectXVideoProcessorService_ *>(new ProcessorService(dev));
+    else if (iid == IID_IDirectXVideoMemoryConfiguration)
+        *out = &(new ProcessorService(dev))->mem_config_;
     else return E_NOINTERFACE;
     return S_OK;
 }
@@ -355,8 +403,591 @@ DDC_FN(SetMonitorRedGreenOrBlueGain, int, DWORD)
 DDC_FN(SetVCPFeature, BYTE, DWORD)
 #undef DDC_FN
 
+/* ================================================================== DXVA-HD (IDXVAHD_Device / IDXVAHD_VideoProcessor) */
+
+struct DXVAHD_RATIONAL_ { UINT Numerator, Denominator; };
+struct DXVAHD_CONTENT_DESC_ {
+    UINT InputFrameFormat;
+    DXVAHD_RATIONAL_ InputFrameRate;
+    UINT InputWidth, InputHeight;
+    DXVAHD_RATIONAL_ OutputFrameRate;
+    UINT OutputWidth, OutputHeight;
+};
+struct DXVAHD_VPDEVCAPS_ {
+    UINT DeviceType, DeviceCaps, FeatureCaps, FilterCaps, InputFormatCaps, InputPool;
+    UINT OutputFormatCount, InputFormatCount, VideoProcessorCount, MaxInputStreams, MaxStreamStates;
+};
+struct DXVAHD_VPCAPS_ {
+    GUID VPGuid;
+    UINT PastFrames, FutureFrames, ProcessorCaps, ITelecineCaps, CustomRateCount;
+};
+struct DXVAHD_CUSTOM_RATE_DATA_ {
+    DXVAHD_RATIONAL_ CustomRate;
+    UINT OutputFrames;
+    BOOL InputInterlaced;
+    UINT InputFramesOrFields;
+};
+struct DXVAHD_FILTER_RANGE_DATA_ { INT Minimum, Maximum, Default; float Multiplier; };
+struct DXVAHD_BLT_STATE_TARGET_RECT_DATA_ { BOOL Enable; RECT TargetRect; };
+struct DXVAHD_BLT_STATE_BACKGROUND_COLOR_DATA_ { BOOL YCbCr; float c[4]; };
+struct DXVAHD_BLT_STATE_OUTPUT_COLOR_SPACE_DATA_ { UINT Value; };
+struct DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ { UINT Mode, StreamNumber; };
+struct DXVAHD_BLT_STATE_CONSTRICTION_DATA_ { BOOL Enable; SIZE Size; };
+struct DXVAHD_BLT_STATE_PRIVATE_DATA_ { GUID Guid; UINT DataSize; void *pData; };
+struct DXVAHD_STREAM_STATE_D3DFORMAT_DATA_ { UINT Format; };
+struct DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ { UINT FrameFormat; };
+struct DXVAHD_STREAM_STATE_INPUT_COLOR_SPACE_DATA_ { UINT Value; };
+struct DXVAHD_STREAM_STATE_OUTPUT_RATE_DATA_ { BOOL RepeatFrame; UINT OutputRate; DXVAHD_RATIONAL_ CustomRate; };
+struct DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ { BOOL Enable; RECT SourceRect; };
+struct DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ { BOOL Enable; RECT DestinationRect; };
+struct DXVAHD_STREAM_STATE_ALPHA_DATA_ { BOOL Enable; float Alpha; };
+struct DXVAHD_STREAM_STATE_PALETTE_DATA_ { UINT Count; DWORD *pEntries; };
+struct DXVAHD_STREAM_STATE_LUMA_KEY_DATA_ { BOOL Enable; float Lower, Upper; };
+struct DXVAHD_STREAM_STATE_ASPECT_RATIO_DATA_ { BOOL Enable; DXVAHD_RATIONAL_ SourceAspectRatio, DestinationAspectRatio; };
+struct DXVAHD_STREAM_STATE_FILTER_DATA_ { BOOL Enable; INT Level; };
+struct DXVAHD_STREAM_STATE_PRIVATE_DATA_ { GUID Guid; UINT DataSize; void *pData; };
+struct DXVAHD_STREAM_DATA_ {
+    BOOL Enable;
+    UINT OutputIndex, InputFrameOrField, PastFrames, FutureFrames;
+    void **ppPastSurfaces;
+    void *pInputSurface;
+    void **ppFutureSurfaces;
+};
+static_assert(sizeof(DXVAHD_CONTENT_DESC_) == 36, "DXVAHD_CONTENT_DESC layout");
+static_assert(sizeof(DXVAHD_VPDEVCAPS_) == 44, "DXVAHD_VPDEVCAPS layout");
+static_assert(sizeof(DXVAHD_VPCAPS_) == 36, "DXVAHD_VPCAPS layout");
+static_assert(sizeof(DXVAHD_CUSTOM_RATE_DATA_) == 20, "DXVAHD_CUSTOM_RATE_DATA layout");
+static_assert(sizeof(DXVAHD_FILTER_RANGE_DATA_) == 16, "DXVAHD_FILTER_RANGE_DATA layout");
+static_assert(sizeof(DXVAHD_STREAM_DATA_) == (TT_64 ? 48 : 32), "DXVAHD_STREAM_DATA layout");
+
+typedef HRESULT (WINAPI *PDXVAHDSW_Plugin_)(UINT Size, void *pCallbacks);
+struct DXVAHDSW_CALLBACKS_ {
+    HRESULT (WINAPI *CreateDevice)(void *pD3DDevice, HANDLE *phDevice);
+    HRESULT (WINAPI *ProposeVideoPrivateFormat)(HANDLE hDevice, UINT *pFormat);
+    HRESULT (WINAPI *GetVideoProcessorDeviceCaps)(HANDLE hDevice, const DXVAHD_CONTENT_DESC_ *pContentDesc, UINT Usage, DXVAHD_VPDEVCAPS_ *pCaps);
+    HRESULT (WINAPI *GetVideoProcessorOutputFormats)(HANDLE hDevice, const DXVAHD_CONTENT_DESC_ *pContentDesc, UINT Usage, UINT Count, UINT *pFormats);
+    HRESULT (WINAPI *GetVideoProcessorInputFormats)(HANDLE hDevice, const DXVAHD_CONTENT_DESC_ *pContentDesc, UINT Usage, UINT Count, UINT *pFormats);
+    HRESULT (WINAPI *GetVideoProcessorCaps)(HANDLE hDevice, const DXVAHD_CONTENT_DESC_ *pContentDesc, UINT Usage, UINT Count, DXVAHD_VPCAPS_ *pCaps);
+    HRESULT (WINAPI *GetVideoProcessorCustomRates)(HANDLE hDevice, const GUID *pVPGuid, UINT Count, DXVAHD_CUSTOM_RATE_DATA_ *pRates);
+    HRESULT (WINAPI *GetVideoProcessorFilterRange)(HANDLE hDevice, UINT Filter, DXVAHD_FILTER_RANGE_DATA_ *pRange);
+    HRESULT (WINAPI *DestroyDevice)(HANDLE hDevice);
+    HRESULT (WINAPI *CreateVideoProcessor)(HANDLE hDevice, const GUID *pVPGuid, HANDLE *phVideoProcessor);
+    HRESULT (WINAPI *SetVideoProcessBltState)(HANDLE hVideoProcessor, UINT State, UINT DataSize, const void *pData);
+    HRESULT (WINAPI *GetVideoProcessBltStatePrivate)(HANDLE hVideoProcessor, DXVAHD_BLT_STATE_PRIVATE_DATA_ *pData);
+    HRESULT (WINAPI *SetVideoProcessStreamState)(HANDLE hVideoProcessor, UINT StreamNumber, UINT State, UINT DataSize, const void *pData);
+    HRESULT (WINAPI *GetVideoProcessStreamStatePrivate)(HANDLE hVideoProcessor, UINT StreamNumber, DXVAHD_STREAM_STATE_PRIVATE_DATA_ *pData);
+    HRESULT (WINAPI *VideoProcessBltHD)(HANDLE hVideoProcessor, void *pOutputSurface, UINT OutputFrame, UINT StreamCount, const DXVAHD_STREAM_DATA_ *pStreams);
+    HRESULT (WINAPI *DestroyVideoProcessor)(HANDLE hVideoProcessor);
+};
+
+struct IDXVAHD_VideoProcessor_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetVideoProcessBltState(UINT state, UINT size, const void *data) = 0;
+    virtual HRESULT WINAPI GetVideoProcessBltState(UINT state, UINT size, void *data) = 0;
+    virtual HRESULT WINAPI SetVideoProcessStreamState(UINT stream, UINT state, UINT size, const void *data) = 0;
+    virtual HRESULT WINAPI GetVideoProcessStreamState(UINT stream, UINT state, UINT size, void *data) = 0;
+    virtual HRESULT WINAPI VideoProcessBltHD(void *out_surface, UINT out_frame, UINT stream_count, const DXVAHD_STREAM_DATA_ *streams) = 0;
+};
+struct IDXVAHD_Device_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateVideoSurface(UINT w, UINT h, UINT fmt, UINT pool, DWORD usage, UINT type, UINT num_surfaces, void **surfaces, HANDLE *shared) = 0;
+    virtual HRESULT WINAPI GetVideoProcessorDeviceCaps(DXVAHD_VPDEVCAPS_ *caps) = 0;
+    virtual HRESULT WINAPI GetVideoProcessorOutputFormats(UINT count, UINT *formats) = 0;
+    virtual HRESULT WINAPI GetVideoProcessorInputFormats(UINT count, UINT *formats) = 0;
+    virtual HRESULT WINAPI GetVideoProcessorCaps(UINT count, DXVAHD_VPCAPS_ *caps) = 0;
+    virtual HRESULT WINAPI GetVideoProcessorCustomRates(const GUID *vp_guid, UINT count, DXVAHD_CUSTOM_RATE_DATA_ *rates) = 0;
+    virtual HRESULT WINAPI GetVideoProcessorFilterRange(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *range) = 0;
+    virtual HRESULT WINAPI CreateVideoProcessor(const GUID *vp_guid, IDXVAHD_VideoProcessor_ **vp) = 0;
+};
+
+namespace {
+constexpr UINT dxvahd_fcc(char a, char b, char c, char d)
+{ return (UINT)(BYTE)a | (UINT)(BYTE)b << 8 | (UINT)(BYTE)c << 16 | (UINT)(BYTE)d << 24; }
+
+static const UINT dxvahd_output_formats[] = { 22 /* D3DFMT_X8R8G8B8 */, 21 /* D3DFMT_A8R8G8B8 */ };
+static const UINT dxvahd_input_formats[] = {
+    22 /* D3DFMT_X8R8G8B8 */, 21 /* D3DFMT_A8R8G8B8 */,
+    dxvahd_fcc('N','V','1','2'), dxvahd_fcc('Y','U','Y','2'), dxvahd_fcc('Y','V','1','2')
+};
+constexpr UINT DXVAHD_MAX_STREAMS_ = 8;
+
+static bool dxvahd_builtin_filter_range(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *r)
+{
+    switch (filter) {
+    case 0 /* BRIGHTNESS */: *r = { -100, 100, 0, 1.0f }; return true;
+    case 1 /* CONTRAST */:   *r = { 0, 200, 100, 0.01f }; return true;
+    case 2 /* HUE */:        *r = { -180, 180, 0, 1.0f }; return true;
+    case 3 /* SATURATION */: *r = { 0, 200, 100, 0.01f }; return true;
+    }
+    return false;
+}
+
+class DxvahdDevice;
+
+class DxvahdVideoProcessor final : public tt::Com<DxvahdVideoProcessor, IDXVAHD_VideoProcessor_> {
+    struct StreamState {
+        DXVAHD_STREAM_STATE_D3DFORMAT_DATA_ fmt = { 0 };
+        DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ frame_fmt = { 0 };
+        DXVAHD_STREAM_STATE_INPUT_COLOR_SPACE_DATA_ color_space = { 0 };
+        DXVAHD_STREAM_STATE_OUTPUT_RATE_DATA_ output_rate = { FALSE, 0, { 0, 0 } };
+        DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ src_rect = { FALSE, {} };
+        DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst_rect = { FALSE, {} };
+        DXVAHD_STREAM_STATE_ALPHA_DATA_ alpha = { FALSE, 1.0f };
+        std::vector<DWORD> palette;
+        DXVAHD_STREAM_STATE_LUMA_KEY_DATA_ luma_key = { FALSE, 0.0f, 0.0f };
+        DXVAHD_STREAM_STATE_ASPECT_RATIO_DATA_ aspect = { FALSE, { 1, 1 }, { 1, 1 } };
+        DXVAHD_STREAM_STATE_FILTER_DATA_ filters[7] = {
+            { FALSE, 0 }, { FALSE, 100 }, { FALSE, 0 }, { FALSE, 100 },
+            { FALSE, 0 }, { FALSE, 0 }, { FALSE, 0 }
+        };
+    };
+
+    DxvahdDevice *dev_;
+    HANDLE sw_vp_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect_ = { FALSE, {} };
+    DXVAHD_BLT_STATE_BACKGROUND_COLOR_DATA_ bg_color_ = { FALSE, { 0.0f, 0.0f, 0.0f, 1.0f } };
+    DXVAHD_BLT_STATE_OUTPUT_COLOR_SPACE_DATA_ out_cs_ = { 0 };
+    DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ alpha_fill_ = { 0 /* OPAQUE */, 0 };
+    DXVAHD_BLT_STATE_CONSTRICTION_DATA_ constriction_ = { FALSE, { 1, 1 } };
+    std::vector<StreamState> streams_;
+
+public:
+    DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT max_streams);
+    ~DxvahdVideoProcessor();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDXVAHD_VideoProcessor }); }
+    HRESULT WINAPI SetVideoProcessBltState(UINT state, UINT size, const void *data) override;
+    HRESULT WINAPI GetVideoProcessBltState(UINT state, UINT size, void *data) override;
+    HRESULT WINAPI SetVideoProcessStreamState(UINT stream, UINT state, UINT size, const void *data) override;
+    HRESULT WINAPI GetVideoProcessStreamState(UINT stream, UINT state, UINT size, void *data) override;
+    HRESULT WINAPI VideoProcessBltHD(void *out_surface, UINT out_frame, UINT stream_count, const DXVAHD_STREAM_DATA_ *streams) override;
+};
+
+class DxvahdDevice final : public tt::Com<DxvahdDevice, IDXVAHD_Device_> {
+public:
+    tt::IUnknown *d3d_dev_;
+    DXVAHD_CONTENT_DESC_ desc_;
+    UINT usage_;
+    bool has_plugin_;
+    DXVAHDSW_CALLBACKS_ cbs_;
+    HANDLE sw_dev_;
+
+    DxvahdDevice(tt::IUnknown *d3d_dev, const DXVAHD_CONTENT_DESC_ &desc, UINT usage, bool has_plugin,
+                 const DXVAHDSW_CALLBACKS_ &cbs, HANDLE sw_dev)
+        : d3d_dev_(d3d_dev), desc_(desc), usage_(usage), has_plugin_(has_plugin), cbs_(cbs), sw_dev_(sw_dev) {}
+    ~DxvahdDevice()
+    {
+        if (has_plugin_ && cbs_.DestroyDevice && sw_dev_) cbs_.DestroyDevice(sw_dev_);
+        d3d_dev_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDXVAHD_Device }); }
+    HRESULT WINAPI CreateVideoSurface(UINT w, UINT h, UINT fmt, UINT pool, DWORD, UINT type, UINT num_surfaces,
+                                      void **surfaces, HANDLE *shared) override
+    {
+        if (!surfaces) return E_POINTER;
+        if (!num_surfaces || num_surfaces > 0xFFFF || type > 2 || !w || !h) return E_INVALIDARG;
+        if (shared && num_surfaces > 1) return E_INVALIDARG;
+        if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
+            HRESULT hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt);
+            if (hr < 0) return hr;
+        }
+        memset(surfaces, 0, num_surfaces * sizeof(*surfaces));
+        for (UINT i = 0; i < num_surfaces; i++) {
+            HRESULT hr = (type == 2 /* VIDEO_OUTPUT */)
+                ? d3d9_create_render_target(d3d_dev_, w, h, fmt, &surfaces[i], shared)
+                : d3d9_create_offscreen(d3d_dev_, w, h, fmt, pool, &surfaces[i], shared);
+            if (hr < 0) {
+                for (UINT j = 0; j < i; j++) { tt_d3d::unk(surfaces[j])->Release(); surfaces[j] = nullptr; }
+                surfaces[i] = nullptr;
+                return hr;
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoProcessorDeviceCaps(DXVAHD_VPDEVCAPS_ *caps) override
+    {
+        if (!caps) return E_POINTER;
+        if (has_plugin_) return cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, caps);
+        memset(caps, 0, sizeof *caps);
+        caps->DeviceType = 1 /* DXVAHD_DEVICE_TYPE_SOFTWARE */;
+        caps->DeviceCaps = 0x4 | 0x8;   /* RGB_RANGE_CONVERSION | YCbCr_MATRIX_CONVERSION */
+        caps->FeatureCaps = 0x1;        /* ALPHA_FILL */
+        caps->FilterCaps = 0x1 | 0x2 | 0x4 | 0x8;   /* BRIGHTNESS | CONTRAST | HUE | SATURATION */
+        caps->InputPool = 0;            /* D3DPOOL_DEFAULT */
+        caps->OutputFormatCount = (UINT)(sizeof(dxvahd_output_formats) / sizeof(dxvahd_output_formats[0]));
+        caps->InputFormatCount = (UINT)(sizeof(dxvahd_input_formats) / sizeof(dxvahd_input_formats[0]));
+        caps->VideoProcessorCount = 1;
+        caps->MaxInputStreams = DXVAHD_MAX_STREAMS_;
+        caps->MaxStreamStates = DXVAHD_MAX_STREAMS_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoProcessorOutputFormats(UINT count, UINT *formats) override
+    {
+        if (!formats) return E_POINTER;
+        if (!count) return E_INVALIDARG;
+        if (has_plugin_) return cbs_.GetVideoProcessorOutputFormats(sw_dev_, &desc_, usage_, count, formats);
+        constexpr UINT n = (UINT)(sizeof(dxvahd_output_formats) / sizeof(dxvahd_output_formats[0]));
+        if (count != n) return E_INVALIDARG;
+        memcpy(formats, dxvahd_output_formats, sizeof(dxvahd_output_formats));
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoProcessorInputFormats(UINT count, UINT *formats) override
+    {
+        if (!formats) return E_POINTER;
+        if (!count) return E_INVALIDARG;
+        if (has_plugin_) return cbs_.GetVideoProcessorInputFormats(sw_dev_, &desc_, usage_, count, formats);
+        constexpr UINT n = (UINT)(sizeof(dxvahd_input_formats) / sizeof(dxvahd_input_formats[0]));
+        if (count != n) return E_INVALIDARG;
+        memcpy(formats, dxvahd_input_formats, sizeof(dxvahd_input_formats));
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoProcessorCaps(UINT count, DXVAHD_VPCAPS_ *caps) override
+    {
+        if (!caps) return E_POINTER;
+        if (!count) return E_INVALIDARG;
+        if (has_plugin_) return cbs_.GetVideoProcessorCaps(sw_dev_, &desc_, usage_, count, caps);
+        if (count != 1) return E_INVALIDARG;
+        memset(caps, 0, sizeof *caps);
+        caps->VPGuid = DXVA2_VideoProcSoftwareDevice_;
+        caps->ProcessorCaps = 0x1 | 0x2;   /* DEINTERLACE_BLEND | DEINTERLACE_BOB */
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoProcessorCustomRates(const GUID *vp_guid, UINT count, DXVAHD_CUSTOM_RATE_DATA_ *rates) override
+    {
+        if (!vp_guid || !rates) return E_POINTER;
+        if (!count) return E_INVALIDARG;
+        if (has_plugin_) return cbs_.GetVideoProcessorCustomRates(sw_dev_, vp_guid, count, rates);
+        return E_INVALIDARG;   /* CustomRateCount is 0 */
+    }
+    HRESULT WINAPI GetVideoProcessorFilterRange(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *range) override
+    {
+        if (!range) return E_POINTER;
+        if (has_plugin_) return cbs_.GetVideoProcessorFilterRange(sw_dev_, filter, range);
+        return dxvahd_builtin_filter_range(filter, range) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI CreateVideoProcessor(const GUID *vp_guid, IDXVAHD_VideoProcessor_ **vp) override
+    {
+        if (vp) *vp = nullptr;
+        if (!vp_guid || !vp) return E_POINTER;
+        HANDLE sw_vp = nullptr;
+        UINT max_streams = DXVAHD_MAX_STREAMS_;
+        if (has_plugin_) {
+            DXVAHD_VPDEVCAPS_ caps = {};
+            if (cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, &caps) >= 0 && caps.MaxStreamStates) {
+                max_streams = caps.MaxStreamStates > 64 ? 64 : caps.MaxStreamStates;
+            }
+            HRESULT hr = cbs_.CreateVideoProcessor(sw_dev_, vp_guid, &sw_vp);
+            if (hr < 0) return hr;
+        } else {
+            if (!(*vp_guid == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
+        }
+        *vp = new DxvahdVideoProcessor(this, sw_vp, max_streams);
+        return S_OK;
+    }
+};
+
+DxvahdVideoProcessor::DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT max_streams)
+    : dev_(dev), sw_vp_(sw_vp), streams_(max_streams ? max_streams : 1)
+{
+    dev_->AddRef();
+}
+DxvahdVideoProcessor::~DxvahdVideoProcessor()
+{
+    if (dev_->has_plugin_ && dev_->cbs_.DestroyVideoProcessor && sw_vp_) dev_->cbs_.DestroyVideoProcessor(sw_vp_);
+    dev_->Release();
+}
+HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT size, const void *data)
+{
+    if (!data) return E_POINTER;
+    if (state == 1000 /* PRIVATE */) {
+        if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
+        return dev_->has_plugin_ ? dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, data) : E_INVALIDARG;
+    }
+    if (dev_->has_plugin_) {
+        HRESULT hr = dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, data);
+        if (hr < 0) return hr;
+    }
+    tt::ScopedLock l(lock_);
+    switch (state) {
+    case 0 /* TARGET_RECT */:
+        if (size != sizeof(target_rect_)) return E_INVALIDARG;
+        memcpy(&target_rect_, data, sizeof(target_rect_));
+        return S_OK;
+    case 1 /* BACKGROUND_COLOR */:
+        if (size != sizeof(bg_color_)) return E_INVALIDARG;
+        memcpy(&bg_color_, data, sizeof(bg_color_));
+        return S_OK;
+    case 2 /* OUTPUT_COLOR_SPACE */:
+        if (size != sizeof(out_cs_)) return E_INVALIDARG;
+        memcpy(&out_cs_, data, sizeof(out_cs_));
+        return S_OK;
+    case 3 /* ALPHA_FILL */: {
+        if (size != sizeof(alpha_fill_)) return E_INVALIDARG;
+        DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (d.Mode > 3 || (d.Mode == 3 && d.StreamNumber >= streams_.size())) return E_INVALIDARG;
+        alpha_fill_ = d;
+        return S_OK;
+    }
+    case 4 /* CONSTRICTION */: {
+        if (size != sizeof(constriction_)) return E_INVALIDARG;
+        DXVAHD_BLT_STATE_CONSTRICTION_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (d.Enable && (d.Size.cx <= 0 || d.Size.cy <= 0)) return E_INVALIDARG;
+        constriction_ = d;
+        return S_OK;
+    }
+    case 1000 /* PRIVATE */:
+        return dev_->has_plugin_ ? S_OK : E_INVALIDARG;
+    default:
+        return E_INVALIDARG;
+    }
+}
+HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT size, void *data)
+{
+    if (!data) return E_POINTER;
+    if (state == 1000 /* PRIVATE */) {
+        if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
+        if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessBltStatePrivate)
+            return dev_->cbs_.GetVideoProcessBltStatePrivate(sw_vp_, (DXVAHD_BLT_STATE_PRIVATE_DATA_ *)data);
+        return E_INVALIDARG;
+    }
+    tt::ScopedLock l(lock_);
+    switch (state) {
+    case 0: if (size != sizeof(target_rect_)) return E_INVALIDARG; memcpy(data, &target_rect_, sizeof(target_rect_)); return S_OK;
+    case 1: if (size != sizeof(bg_color_)) return E_INVALIDARG; memcpy(data, &bg_color_, sizeof(bg_color_)); return S_OK;
+    case 2: if (size != sizeof(out_cs_)) return E_INVALIDARG; memcpy(data, &out_cs_, sizeof(out_cs_)); return S_OK;
+    case 3: if (size != sizeof(alpha_fill_)) return E_INVALIDARG; memcpy(data, &alpha_fill_, sizeof(alpha_fill_)); return S_OK;
+    case 4: if (size != sizeof(constriction_)) return E_INVALIDARG; memcpy(data, &constriction_, sizeof(constriction_)); return S_OK;
+    default: return E_INVALIDARG;
+    }
+}
+HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UINT state, UINT size, const void *data)
+{
+    if (!data) return E_POINTER;
+    if (stream >= streams_.size()) return E_INVALIDARG;
+    if (state == 1000 /* PRIVATE */) {
+        if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
+        return dev_->has_plugin_ ? dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, data) : E_INVALIDARG;
+    }
+    if (dev_->has_plugin_) {
+        HRESULT hr = dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, data);
+        if (hr < 0) return hr;
+    }
+    tt::ScopedLock l(lock_);
+    StreamState &s = streams_[stream];
+    switch (state) {
+    case 0 /* D3DFORMAT */:
+        if (size != sizeof(s.fmt)) return E_INVALIDARG;
+        memcpy(&s.fmt, data, sizeof(s.fmt));
+        return S_OK;
+    case 1 /* FRAME_FORMAT */: {
+        if (size != sizeof(s.frame_fmt)) return E_INVALIDARG;
+        DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (d.FrameFormat > 2) return E_INVALIDARG;
+        s.frame_fmt = d;
+        return S_OK;
+    }
+    case 2 /* INPUT_COLOR_SPACE */:
+        if (size != sizeof(s.color_space)) return E_INVALIDARG;
+        memcpy(&s.color_space, data, sizeof(s.color_space));
+        return S_OK;
+    case 3 /* OUTPUT_RATE */: {
+        if (size != sizeof(s.output_rate)) return E_INVALIDARG;
+        DXVAHD_STREAM_STATE_OUTPUT_RATE_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (d.OutputRate > 2) return E_INVALIDARG;
+        s.output_rate = d;
+        return S_OK;
+    }
+    case 4 /* SOURCE_RECT */:
+        if (size != sizeof(s.src_rect)) return E_INVALIDARG;
+        memcpy(&s.src_rect, data, sizeof(s.src_rect));
+        return S_OK;
+    case 5 /* DESTINATION_RECT */:
+        if (size != sizeof(s.dst_rect)) return E_INVALIDARG;
+        memcpy(&s.dst_rect, data, sizeof(s.dst_rect));
+        return S_OK;
+    case 6 /* ALPHA */: {
+        if (size != sizeof(s.alpha)) return E_INVALIDARG;
+        DXVAHD_STREAM_STATE_ALPHA_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (d.Enable && (d.Alpha < 0.0f || d.Alpha > 1.0f)) return E_INVALIDARG;
+        s.alpha = d;
+        return S_OK;
+    }
+    case 7 /* PALETTE */: {
+        if (size != sizeof(DXVAHD_STREAM_STATE_PALETTE_DATA_)) return E_INVALIDARG;
+        DXVAHD_STREAM_STATE_PALETTE_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (d.Count > 256 || (d.Count && !d.pEntries)) return E_INVALIDARG;
+        s.palette.assign(d.pEntries, d.pEntries + d.Count);
+        return S_OK;
+    }
+    case 8 /* LUMA_KEY */:
+        if (size != sizeof(s.luma_key)) return E_INVALIDARG;
+        memcpy(&s.luma_key, data, sizeof(s.luma_key));
+        return S_OK;
+    case 9 /* ASPECT_RATIO */:
+        if (size != sizeof(s.aspect)) return E_INVALIDARG;
+        memcpy(&s.aspect, data, sizeof(s.aspect));
+        return S_OK;
+    case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
+        UINT idx = state - 100;
+        if (size != sizeof(DXVAHD_STREAM_STATE_FILTER_DATA_)) return E_INVALIDARG;
+        DXVAHD_STREAM_STATE_FILTER_DATA_ d;
+        memcpy(&d, data, sizeof d);
+        if (!dev_->has_plugin_) {
+            DXVAHD_FILTER_RANGE_DATA_ r;
+            if (!dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
+            if (d.Enable && (d.Level < r.Minimum || d.Level > r.Maximum)) return E_INVALIDARG;
+        }
+        s.filters[idx] = d;
+        return S_OK;
+    }
+    case 1000 /* PRIVATE */:
+        return dev_->has_plugin_ ? S_OK : E_INVALIDARG;
+    default:
+        return E_INVALIDARG;
+    }
+}
+HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UINT state, UINT size, void *data)
+{
+    if (!data) return E_POINTER;
+    if (stream >= streams_.size()) return E_INVALIDARG;
+    if (state == 1000 /* PRIVATE */) {
+        if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
+        if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessStreamStatePrivate)
+            return dev_->cbs_.GetVideoProcessStreamStatePrivate(sw_vp_, stream, (DXVAHD_STREAM_STATE_PRIVATE_DATA_ *)data);
+        return E_INVALIDARG;
+    }
+    tt::ScopedLock l(lock_);
+    const StreamState &s = streams_[stream];
+    switch (state) {
+    case 0: if (size != sizeof(s.fmt)) return E_INVALIDARG; memcpy(data, &s.fmt, sizeof(s.fmt)); return S_OK;
+    case 1: if (size != sizeof(s.frame_fmt)) return E_INVALIDARG; memcpy(data, &s.frame_fmt, sizeof(s.frame_fmt)); return S_OK;
+    case 2: if (size != sizeof(s.color_space)) return E_INVALIDARG; memcpy(data, &s.color_space, sizeof(s.color_space)); return S_OK;
+    case 3: if (size != sizeof(s.output_rate)) return E_INVALIDARG; memcpy(data, &s.output_rate, sizeof(s.output_rate)); return S_OK;
+    case 4: if (size != sizeof(s.src_rect)) return E_INVALIDARG; memcpy(data, &s.src_rect, sizeof(s.src_rect)); return S_OK;
+    case 5: if (size != sizeof(s.dst_rect)) return E_INVALIDARG; memcpy(data, &s.dst_rect, sizeof(s.dst_rect)); return S_OK;
+    case 6: if (size != sizeof(s.alpha)) return E_INVALIDARG; memcpy(data, &s.alpha, sizeof(s.alpha)); return S_OK;
+    case 7: {
+        if (size != sizeof(DXVAHD_STREAM_STATE_PALETTE_DATA_)) return E_INVALIDARG;
+        DXVAHD_STREAM_STATE_PALETTE_DATA_ *d = (DXVAHD_STREAM_STATE_PALETTE_DATA_ *)data;
+        if (d->Count && !d->pEntries) return E_POINTER;
+        UINT copy = d->Count < (UINT)s.palette.size() ? d->Count : (UINT)s.palette.size();
+        if (copy) memcpy(d->pEntries, s.palette.data(), copy * sizeof(DWORD));
+        d->Count = (UINT)s.palette.size();
+        return S_OK;
+    }
+    case 8: if (size != sizeof(s.luma_key)) return E_INVALIDARG; memcpy(data, &s.luma_key, sizeof(s.luma_key)); return S_OK;
+    case 9: if (size != sizeof(s.aspect)) return E_INVALIDARG; memcpy(data, &s.aspect, sizeof(s.aspect)); return S_OK;
+    case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
+        UINT idx = state - 100;
+        if (size != sizeof(DXVAHD_STREAM_STATE_FILTER_DATA_)) return E_INVALIDARG;
+        DXVAHD_FILTER_RANGE_DATA_ r;
+        if (!dev_->has_plugin_ && !dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
+        memcpy(data, &s.filters[idx], sizeof(s.filters[idx]));
+        return S_OK;
+    }
+    default: return E_INVALIDARG;
+    }
+}
+HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT out_frame, UINT stream_count, const DXVAHD_STREAM_DATA_ *streams)
+{
+    if (!out_surface || !streams) return E_POINTER;
+    if (!stream_count || stream_count > streams_.size()) return E_INVALIDARG;
+    for (UINT i = 0; i < stream_count; i++) {
+        if (streams[i].Enable && !streams[i].pInputSurface) return E_INVALIDARG;
+        if (streams[i].PastFrames && !streams[i].ppPastSurfaces) return E_INVALIDARG;
+        if (streams[i].FutureFrames && !streams[i].ppFutureSurfaces) return E_INVALIDARG;
+    }
+    if (dev_->has_plugin_)
+        return dev_->cbs_.VideoProcessBltHD(sw_vp_, out_surface, out_frame, stream_count, streams);
+
+    /* Snapshot source/dest rects under lock, then invoke StretchRect on D3D9 device if available. */
+    DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect;
+    std::vector<DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_> src_rects(stream_count);
+    std::vector<DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_> dst_rects(stream_count);
+    {
+        tt::ScopedLock l(lock_);
+        target_rect = target_rect_;
+        for (UINT i = 0; i < stream_count; i++) {
+            src_rects[i] = streams_[i].src_rect;
+            dst_rects[i] = streams_[i].dst_rect;
+        }
+    }
+    void **vtbl = *(void ***)dev_->d3d_dev_;
+    if (vtbl && vtbl[34]) {
+        for (UINT i = 0; i < stream_count; i++) {
+            if (!streams[i].Enable) continue;
+            const RECT *sr = src_rects[i].Enable ? &src_rects[i].SourceRect : nullptr;
+            const RECT *dr = dst_rects[i].Enable ? &dst_rects[i].DestinationRect
+                           : (target_rect.Enable ? &target_rect.TargetRect : nullptr);
+            HRESULT hr = d3d9_stretch_rect(dev_->d3d_dev_, streams[i].pInputSurface, sr, out_surface, dr, 2 /* D3DTEXF_LINEAR */);
+            if (hr < 0) return hr;
+        }
+    }
+    return S_OK;
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD_CONTENT_DESC_ *desc, UINT usage,
+                                             PDXVAHDSW_Plugin_ plugin, IDXVAHD_Device_ **out)
+{
+    if (out) *out = nullptr;
+    if (!d3d_dev || !desc || !out) return E_POINTER;
+    if (usage > 2 || desc->InputFrameFormat > 2) return E_INVALIDARG;
+    void *d = nullptr;
+    HRESULT hr = d3d_dev->QueryInterface(IID_IDirect3DDevice9Ex_, &d);
+    if (hr < 0 || !d) return hr < 0 ? hr : E_NOINTERFACE;
+
+    DXVAHDSW_CALLBACKS_ cbs = {};
+    HANDLE sw_dev = nullptr;
+    if (plugin) {
+        hr = plugin(sizeof(cbs), &cbs);
+        if (hr < 0) { tt_d3d::unk(d)->Release(); return hr; }
+        if (!cbs.CreateDevice || !cbs.GetVideoProcessorDeviceCaps || !cbs.GetVideoProcessorOutputFormats ||
+            !cbs.GetVideoProcessorInputFormats || !cbs.GetVideoProcessorCaps || !cbs.GetVideoProcessorCustomRates ||
+            !cbs.GetVideoProcessorFilterRange || !cbs.DestroyDevice || !cbs.CreateVideoProcessor ||
+            !cbs.SetVideoProcessBltState || !cbs.SetVideoProcessStreamState || !cbs.VideoProcessBltHD ||
+            !cbs.DestroyVideoProcessor) {
+            tt_d3d::unk(d)->Release();
+            return E_INVALIDARG;
+        }
+        hr = cbs.CreateDevice(d, &sw_dev);
+        if (hr < 0) { tt_d3d::unk(d)->Release(); return hr; }
+    }
+    *out = new DxvahdDevice((tt::IUnknown *)d, *desc, usage, plugin != nullptr, cbs, sw_dev);
+    return S_OK;
+}
+
+/* ================================================================== Output Protection Manager (OPM)
+ * Wayland exposes no HDCP/OPM hardware channel; validate arguments and honestly report
+ * STATUS_GRAPHICS_OPM_NOT_SUPPORTED (matching Windows on non-OPM/virtual displays, never faking HDCP). */
+
+static WINAPI HRESULT tt_OPMGetVideoOutputsFromHMONITOR(HMONITOR m, UINT vos, ULONG *num_out, void ***array_out)
+{
+    if (num_out) *num_out = 0;
+    if (array_out) *array_out = nullptr;
+    if (!num_out || !array_out) return E_POINTER;
+    if (vos > 2 || !valid_monitor(m)) return E_INVALIDARG;
+    return ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
+}
+
+static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnknown *dev, UINT vos, ULONG *num_out, void ***array_out)
+{
+    if (num_out) *num_out = 0;
+    if (array_out) *array_out = nullptr;
+    if (!dev || !num_out || !array_out) return E_POINTER;
+    if (vos > 2) return E_INVALIDARG;
+    HMONITOR m = device_monitor(dev);
+    if (!valid_monitor(m)) return E_INVALIDARG;
+    return ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
+}
+
 TT_EXPORTS("kernel32", dxva2,
     TT_X(DXVA2CreateDirect3DDeviceManager9), TT_X(DXVA2CreateVideoService),
+    TT_X(DXVAHD_CreateDevice), TT_X(OPMGetVideoOutputsFromHMONITOR), TT_X(OPMGetVideoOutputsFromIDirect3DDevice9Object),
     TT_X(GetNumberOfPhysicalMonitorsFromHMONITOR), TT_X(GetPhysicalMonitorsFromHMONITOR), TT_X(GetNumberOfPhysicalMonitorsFromIDirect3DDevice9),
     TT_X(GetPhysicalMonitorsFromIDirect3DDevice9), TT_X(DestroyPhysicalMonitor), TT_X(DestroyPhysicalMonitors),
     TT_X(DegaussMonitor), TT_X(GetCapabilitiesStringLength), TT_X(CapabilitiesRequestAndCapabilitiesReply), TT_X(GetMonitorBrightness),
