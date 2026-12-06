@@ -16,6 +16,7 @@
 #include <string.h>
 #include <windows.h>
 #include <dshow.h>
+#include <dmo.h>
 #include <qedit.h>
 #include <d3d9.h>
 #include <vmr9.h>
@@ -1721,6 +1722,451 @@ static void test_vmr9_renderless(void)
     DestroyWindow(app);
 }
 
+/* ------------------------------------------------------------------ msdmo.dll (dmort.h / dmoreg.h) */
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+} DmoTestUnk;
+
+static HRESULT WINAPI dmo_unk_qi(IUnknown *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *out = self;
+        IUnknown_AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dmo_unk_addref(IUnknown *self)
+{
+    DmoTestUnk *u = (DmoTestUnk *)self;
+    return (ULONG)InterlockedIncrement(&u->refs);
+}
+static ULONG WINAPI dmo_unk_release(IUnknown *self)
+{
+    DmoTestUnk *u = (DmoTestUnk *)self;
+    return (ULONG)InterlockedDecrement(&u->refs);
+}
+static IUnknownVtbl dmo_unk_vtbl = { dmo_unk_qi, dmo_unk_addref, dmo_unk_release };
+
+static void test_msdmo(void)
+{
+    typedef HRESULT (WINAPI *pMoInitMediaType)(DMO_MEDIA_TYPE *, DWORD);
+    typedef HRESULT (WINAPI *pMoCreateMediaType)(DMO_MEDIA_TYPE **, DWORD);
+    typedef HRESULT (WINAPI *pMoFreeMediaType)(DMO_MEDIA_TYPE *);
+    typedef HRESULT (WINAPI *pMoDeleteMediaType)(DMO_MEDIA_TYPE *);
+    typedef HRESULT (WINAPI *pMoCopyMediaType)(DMO_MEDIA_TYPE *, const DMO_MEDIA_TYPE *);
+    typedef HRESULT (WINAPI *pMoDuplicateMediaType)(DMO_MEDIA_TYPE **, const DMO_MEDIA_TYPE *);
+    typedef HRESULT (WINAPI *pDMORegister)(LPCWSTR, REFCLSID, REFGUID, DWORD, DWORD, const DMO_PARTIAL_MEDIATYPE *, DWORD, const DMO_PARTIAL_MEDIATYPE *);
+    typedef HRESULT (WINAPI *pDMOUnregister)(REFCLSID, REFGUID);
+    typedef HRESULT (WINAPI *pDMOGetName)(REFCLSID, WCHAR[80]);
+    typedef HRESULT (WINAPI *pDMOGetTypes)(REFCLSID, ULONG, ULONG *, DMO_PARTIAL_MEDIATYPE *, ULONG, ULONG *, DMO_PARTIAL_MEDIATYPE *);
+    typedef HRESULT (WINAPI *pDMOEnum)(REFGUID, DWORD, DWORD, const DMO_PARTIAL_MEDIATYPE *, DWORD, const DMO_PARTIAL_MEDIATYPE *, IEnumDMO **);
+
+    HMODULE mod = LoadLibraryA("msdmo.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+
+    pMoInitMediaType fn_init = (pMoInitMediaType)GetProcAddress(mod, "MoInitMediaType");
+    pMoCreateMediaType fn_create = (pMoCreateMediaType)GetProcAddress(mod, "MoCreateMediaType");
+    pMoFreeMediaType fn_free = (pMoFreeMediaType)GetProcAddress(mod, "MoFreeMediaType");
+    pMoDeleteMediaType fn_del = (pMoDeleteMediaType)GetProcAddress(mod, "MoDeleteMediaType");
+    pMoCopyMediaType fn_copy = (pMoCopyMediaType)GetProcAddress(mod, "MoCopyMediaType");
+    pMoDuplicateMediaType fn_dup = (pMoDuplicateMediaType)GetProcAddress(mod, "MoDuplicateMediaType");
+    pDMORegister fn_reg = (pDMORegister)GetProcAddress(mod, "DMORegister");
+    pDMOUnregister fn_unreg = (pDMOUnregister)GetProcAddress(mod, "DMOUnregister");
+    pDMOGetName fn_getname = (pDMOGetName)GetProcAddress(mod, "DMOGetName");
+    pDMOGetTypes fn_gettypes = (pDMOGetTypes)GetProcAddress(mod, "DMOGetTypes");
+    pDMOEnum fn_enum = (pDMOEnum)GetProcAddress(mod, "DMOEnum");
+    CHECK(fn_init && fn_create && fn_free && fn_del && fn_copy && fn_dup);
+    CHECK(fn_reg && fn_unreg && fn_getname && fn_gettypes && fn_enum);
+    if (!fn_init || !fn_create || !fn_free || !fn_del || !fn_copy || !fn_dup ||
+        !fn_reg || !fn_unreg || !fn_getname || !fn_gettypes || !fn_enum) {
+        FreeLibrary(mod);
+        return;
+    }
+
+    /* ---- 1. Mo*MediaType runtime ---- */
+    CHECK_HR(fn_init(NULL, 16), E_POINTER);
+    CHECK_HR(fn_create(NULL, 16), E_POINTER);
+    CHECK_HR(fn_free(NULL), E_POINTER);
+    CHECK_HR(fn_del(NULL), E_POINTER);
+    CHECK_HR(fn_copy(NULL, NULL), E_POINTER);
+    CHECK_HR(fn_dup(NULL, NULL), E_POINTER);
+
+    DMO_MEDIA_TYPE mt;
+    memset(&mt, 0xCC, sizeof(mt));
+    CHECK_HR(fn_init(&mt, 0), S_OK);
+    CHECK(mt.cbFormat == 0 && mt.pbFormat == NULL && mt.pUnk == NULL && mt.lSampleSize == 0);
+    CHECK_HR(fn_free(&mt), S_OK);
+
+    CHECK_HR(fn_init(&mt, 48), S_OK);
+    CHECK(mt.cbFormat == 48 && mt.pbFormat != NULL && mt.pUnk == NULL);
+    for (unsigned i = 0; i < 48; i++) mt.pbFormat[i] = (BYTE)(i ^ 0x5A);
+    mt.majortype = MEDIATYPE_Audio;
+    mt.subtype = MEDIASUBTYPE_PCM;
+    mt.formattype = FORMAT_WaveFormatEx;
+    mt.bFixedSizeSamples = TRUE;
+    mt.bTemporalCompression = FALSE;
+    mt.lSampleSize = 4;
+
+    DmoTestUnk unk = { { &dmo_unk_vtbl }, 1 };
+    mt.pUnk = &unk.iface;
+    IUnknown_AddRef(&unk.iface);
+    CHECK(unk.refs == 2);
+
+    /* MoCopyMediaType deep-copies format block and AddRefs pUnk */
+    DMO_MEDIA_TYPE mt_copy;
+    memset(&mt_copy, 0xAA, sizeof(mt_copy));
+    CHECK_HR(fn_copy(&mt_copy, NULL), E_POINTER);
+    CHECK_HR(fn_copy(NULL, &mt), E_POINTER);
+    CHECK_HR(fn_copy(&mt_copy, &mt), S_OK);
+    CHECK(IsEqualGUID(&mt_copy.majortype, &MEDIATYPE_Audio));
+    CHECK(IsEqualGUID(&mt_copy.subtype, &MEDIASUBTYPE_PCM));
+    CHECK(IsEqualGUID(&mt_copy.formattype, &FORMAT_WaveFormatEx));
+    CHECK(mt_copy.bFixedSizeSamples == TRUE && mt_copy.lSampleSize == 4);
+    CHECK(mt_copy.cbFormat == 48 && mt_copy.pbFormat != NULL && mt_copy.pbFormat != mt.pbFormat);
+    CHECK(memcmp(mt_copy.pbFormat, mt.pbFormat, 48) == 0);
+    CHECK(mt_copy.pUnk == &unk.iface && unk.refs == 3);
+
+    /* Mutating copy's format block does not affect original */
+    mt_copy.pbFormat[0] ^= 0xFF;
+    CHECK(mt.pbFormat[0] == (BYTE)(0 ^ 0x5A));
+    CHECK_HR(fn_free(&mt_copy), S_OK);
+    CHECK(mt_copy.pbFormat == NULL && mt_copy.cbFormat == 0 && mt_copy.pUnk == NULL);
+    CHECK(unk.refs == 2);
+    /* Double-free is safe */
+    CHECK_HR(fn_free(&mt_copy), S_OK);
+    CHECK(unk.refs == 2);
+
+    /* MoDuplicateMediaType allocates struct + deep copy + AddRef */
+    DMO_MEDIA_TYPE *mt_dup = (DMO_MEDIA_TYPE *)(ULONG_PTR)0x1;
+    CHECK_HR(fn_dup(&mt_dup, NULL), E_POINTER);
+    CHECK_HR(fn_dup(&mt_dup, &mt), S_OK);
+    CHECK(mt_dup != NULL && mt_dup->cbFormat == 48 && mt_dup->pbFormat != mt.pbFormat);
+    CHECK(memcmp(mt_dup->pbFormat, mt.pbFormat, 48) == 0);
+    CHECK(mt_dup->pUnk == &unk.iface && unk.refs == 3);
+    CHECK_HR(fn_del(mt_dup), S_OK);
+    CHECK(unk.refs == 2);
+
+    /* MoCopyMediaType with cbFormat == 0 and with cbFormat > 0 && pbFormat == NULL */
+    DMO_MEDIA_TYPE mt_zero = mt;
+    mt_zero.cbFormat = 0;
+    mt_zero.pbFormat = NULL;
+    mt_zero.pUnk = NULL;
+    CHECK_HR(fn_copy(&mt_copy, &mt_zero), S_OK);
+    CHECK(mt_copy.cbFormat == 0 && mt_copy.pbFormat == NULL && mt_copy.pUnk == NULL);
+
+    mt_zero.cbFormat = 32;
+    mt_zero.pbFormat = NULL;
+    CHECK_HR(fn_copy(&mt_copy, &mt_zero), S_OK);
+    CHECK(mt_copy.cbFormat == 0 && mt_copy.pbFormat == NULL);
+
+    CHECK_HR(fn_free(&mt), S_OK);
+    CHECK(mt.cbFormat == 0 && mt.pbFormat == NULL && mt.pUnk == NULL && unk.refs == 1);
+
+    /* MoCreateMediaType (cbFormat == 0 and > 0) + MoDeleteMediaType */
+    DMO_MEDIA_TYPE *mt_created = NULL;
+    CHECK_HR(fn_create(&mt_created, 0), S_OK);
+    CHECK(mt_created != NULL && mt_created->cbFormat == 0 && mt_created->pbFormat == NULL);
+    CHECK_HR(fn_del(mt_created), S_OK);
+
+    mt_created = NULL;
+    CHECK_HR(fn_create(&mt_created, 64), S_OK);
+    CHECK(mt_created != NULL && mt_created->cbFormat == 64 && mt_created->pbFormat != NULL);
+    mt_created->pUnk = &unk.iface;
+    IUnknown_AddRef(&unk.iface);
+    CHECK(unk.refs == 2);
+    CHECK_HR(fn_del(mt_created), S_OK);
+    CHECK(unk.refs == 1);
+
+    /* ---- 2. DMO Registry & Enumeration ---- */
+    static const GUID guid_null = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 } };
+    static const GUID cat1 = { 0x99392001, 0x441f, 0x4cd3, { 0xbc, 0xa8, 0x3e, 0x67, 0x99, 0xaf, 0x34, 0x01 } };
+    static const GUID cat2 = { 0x99392002, 0x441f, 0x4cd3, { 0xbc, 0xa8, 0x3e, 0x67, 0x99, 0xaf, 0x34, 0x02 } };
+    static const GUID cat_empty = { 0x99392003, 0x441f, 0x4cd3, { 0xbc, 0xa8, 0x3e, 0x67, 0x99, 0xaf, 0x34, 0x03 } };
+    static const GUID dmo_a = { 0x99392101, 0x441f, 0x4cd3, { 0xbc, 0xa8, 0x3e, 0x67, 0x99, 0xaf, 0x34, 0x11 } };
+    static const GUID dmo_b = { 0x99392102, 0x441f, 0x4cd3, { 0xbc, 0xa8, 0x3e, 0x67, 0x99, 0xaf, 0x34, 0x12 } };
+    static const GUID dmo_c = { 0x99392103, 0x441f, 0x4cd3, { 0xbc, 0xa8, 0x3e, 0x67, 0x99, 0xaf, 0x34, 0x13 } };
+    static const GUID type_maj1 = { 0x99392201, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x01 } };
+    static const GUID type_maj2 = { 0x99392202, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x02 } };
+    static const GUID type_sub1 = { 0x99392301, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x11 } };
+    static const GUID type_sub2 = { 0x99392302, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x12 } };
+    static const GUID type_sub3 = { 0x99392303, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x13 } };
+
+    /* Ensure clean start */
+    fn_unreg(&dmo_a, &guid_null);
+    fn_unreg(&dmo_b, &guid_null);
+    fn_unreg(&dmo_c, &guid_null);
+
+    /* Validation and absent-DMO behavior */
+    CHECK_HR(fn_reg(NULL, &dmo_a, &cat1, 0, 0, NULL, 0, NULL), E_POINTER);
+    CHECK_HR(fn_reg(L"bad", NULL, &cat1, 0, 0, NULL, 0, NULL), E_POINTER);
+    CHECK_HR(fn_reg(L"bad", &dmo_a, NULL, 0, 0, NULL, 0, NULL), E_POINTER);
+    CHECK_HR(fn_reg(L"bad", &dmo_a, &guid_null, 0, 0, NULL, 0, NULL), E_INVALIDARG);
+    CHECK_HR(fn_reg(L"bad", &guid_null, &cat1, 0, 0, NULL, 0, NULL), E_INVALIDARG);
+    CHECK_HR(fn_reg(L"bad", &dmo_a, &cat1, 0, 1, NULL, 0, NULL), E_INVALIDARG);
+    CHECK_HR(fn_reg(L"bad", &dmo_a, &cat1, 0, 0, NULL, 1, NULL), E_INVALIDARG);
+
+    CHECK_HR(fn_unreg(NULL, &cat1), E_POINTER);
+    CHECK_HR(fn_unreg(&dmo_a, NULL), E_POINTER);
+    CHECK_HR(fn_unreg(&dmo_a, &cat1), S_FALSE);
+    CHECK_HR(fn_unreg(&dmo_a, &guid_null), S_FALSE);
+
+    WCHAR namebuf[80];
+    namebuf[0] = L'Z';
+    CHECK_HR(fn_getname(&dmo_a, NULL), E_FAIL);
+    CHECK_HR(fn_getname(&dmo_a, namebuf), E_FAIL);
+    CHECK(namebuf[0] == L'Z');
+
+    ULONG in_sup = 99, out_sup = 99;
+    DMO_PARTIAL_MEDIATYPE got_in[4], got_out[4];
+    CHECK_HR(fn_gettypes(&dmo_a, 1, &in_sup, got_in, 1, &out_sup, got_out), E_FAIL);
+
+    /* Empty category enumeration & IEnumDMO parameter validation */
+    IEnumDMO *en = NULL;
+    CHECK_HR(fn_enum(NULL, 0, 0, NULL, 0, NULL, &en), E_POINTER);
+    CHECK_HR(fn_enum(&cat_empty, 0, 0, NULL, 0, NULL, NULL), E_POINTER);
+    CHECK_HR(fn_enum(&cat_empty, 0, 1, NULL, 0, NULL, &en), E_INVALIDARG);
+    CHECK_HR(fn_enum(&cat_empty, 0, 0, NULL, 0, NULL, &en), S_OK);
+    CHECK(en != NULL);
+    if (en) {
+        void *qi_p = NULL;
+        CHECK_HR(IEnumDMO_QueryInterface(en, &IID_IEnumDMO, &qi_p), S_OK);
+        CHECK(qi_p == en);
+        if (qi_p) IUnknown_Release((IUnknown *)qi_p);
+        qi_p = NULL;
+        CHECK_HR(IEnumDMO_QueryInterface(en, &IID_IUnknown, &qi_p), S_OK);
+        CHECK(qi_p == en);
+        if (qi_p) IUnknown_Release((IUnknown *)qi_p);
+        CHECK_HR(IEnumDMO_QueryInterface(en, &IID_IPin, &qi_p), E_NOINTERFACE);
+        CHECK_HR(IEnumDMO_QueryInterface(en, &IID_IUnknown, NULL), E_POINTER);
+
+        CLSID cl;
+        WCHAR *nm = NULL;
+        DWORD fetched = 7;
+        CHECK_HR(IEnumDMO_Next(en, 1, &cl, &nm, NULL), S_FALSE);
+        CHECK_HR(IEnumDMO_Next(en, 2, &cl, &nm, NULL), E_INVALIDARG);
+        CHECK_HR(IEnumDMO_Next(en, 2, NULL, &nm, &fetched), E_POINTER);
+        CHECK_HR(IEnumDMO_Next(en, 2, &cl, NULL, &fetched), S_FALSE);
+        CHECK(fetched == 0);
+        CHECK_HR(IEnumDMO_Next(en, 0, &cl, NULL, &fetched), S_OK);
+        CHECK(fetched == 0);
+        CHECK_HR(IEnumDMO_Clone(en, NULL), E_POINTER);
+        CHECK(IEnumDMO_Release(en) == 0);
+    }
+
+    /* Register 3 test DMOs: A (unkeyed, cat1+cat2), B (keyed, cat1), C (unkeyed, long name, wildcard subtype, cat1) */
+    const DMO_PARTIAL_MEDIATYPE a_in[2] = { { type_maj1, type_sub1 }, { type_maj1, type_sub2 } };
+    const DMO_PARTIAL_MEDIATYPE a_out[1] = { { type_maj2, type_sub1 } };
+    const DMO_PARTIAL_MEDIATYPE b_in[1] = { { type_maj1, type_sub3 } };
+    const DMO_PARTIAL_MEDIATYPE b_out[2] = { { type_maj2, type_sub2 }, { type_maj2, type_sub3 } };
+    const DMO_PARTIAL_MEDIATYPE c_in[1] = { { type_maj1, guid_null } };
+    const DMO_PARTIAL_MEDIATYPE c_out[1] = { { guid_null, type_sub2 } };
+
+    WCHAR long_name[96];
+    for (int i = 0; i < 90; i++) long_name[i] = (WCHAR)(L'A' + (i % 26));
+    long_name[90] = 0;
+
+    CHECK_HR(fn_reg(L"Test DMO Alpha", &dmo_a, &cat1, 0, 2, a_in, 1, a_out), S_OK);
+    CHECK_HR(fn_reg(L"Test DMO Alpha", &dmo_a, &cat2, 0, 2, a_in, 1, a_out), S_OK);
+    CHECK_HR(fn_reg(L"Test DMO Beta Keyed", &dmo_b, &cat1, DMO_REGISTERF_IS_KEYED, 1, b_in, 2, b_out), S_OK);
+    CHECK_HR(fn_reg(long_name, &dmo_c, &cat1, 0, 1, c_in, 1, c_out), S_OK);
+
+    /* Verify Windows registry layout directly */
+    {
+        HKEY hk = NULL;
+        CHECK(RegOpenKeyExW(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\99392101-441F-4CD3-BCA8-3E6799AF3411", 0, KEY_READ, &hk) == ERROR_SUCCESS);
+        if (hk) RegCloseKey(hk);
+        hk = NULL;
+        CHECK(RegOpenKeyExW(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\99392102-441F-4CD3-BCA8-3E6799AF3412\\Keyed", 0, KEY_READ, &hk) == ERROR_SUCCESS);
+        if (hk) RegCloseKey(hk);
+        hk = NULL;
+        CHECK(RegOpenKeyExW(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\Categories\\99392001-441F-4CD3-BCA8-3E6799AF3401\\99392101-441F-4CD3-BCA8-3E6799AF3411", 0, KEY_READ, &hk) == ERROR_SUCCESS);
+        if (hk) RegCloseKey(hk);
+    }
+
+    /* DMOGetName: exact & 80-char truncation */
+    memset(namebuf, 0xCC, sizeof(namebuf));
+    CHECK_HR(fn_getname(&dmo_a, namebuf), S_OK);
+    CHECK(wcscmp(namebuf, L"Test DMO Alpha") == 0);
+    CHECK_HR(fn_getname(&dmo_a, NULL), E_POINTER);
+
+    memset(namebuf, 0xCC, sizeof(namebuf));
+    CHECK_HR(fn_getname(&dmo_c, namebuf), S_OK);
+    CHECK(wcslen(namebuf) == 79 && wcsncmp(namebuf, long_name, 79) == 0 && namebuf[79] == 0);
+
+    /* DMOGetTypes: 0 requested, partial (1 of 2), full (over-requested) */
+    in_sup = 99; out_sup = 99;
+    CHECK_HR(fn_gettypes(&dmo_a, 0, &in_sup, got_in, 0, &out_sup, NULL), S_OK);
+    CHECK(in_sup == 0 && out_sup == 0);
+
+    memset(got_in, 0, sizeof(got_in));
+    CHECK_HR(fn_gettypes(&dmo_a, 1, &in_sup, got_in, 0, &out_sup, NULL), S_OK);
+    CHECK(in_sup == 1 && out_sup == 0);
+    CHECK(memcmp(&got_in[0], &a_in[0], sizeof(DMO_PARTIAL_MEDIATYPE)) == 0);
+
+    memset(got_in, 0, sizeof(got_in));
+    memset(got_out, 0, sizeof(got_out));
+    CHECK_HR(fn_gettypes(&dmo_a, 4, &in_sup, got_in, 4, &out_sup, got_out), S_OK);
+    CHECK(in_sup == 2 && out_sup == 1);
+    CHECK(memcmp(got_in, a_in, sizeof(a_in)) == 0);
+    CHECK(memcmp(got_out, a_out, sizeof(a_out)) == 0);
+
+    /* DMOEnum: category filter excluding keyed (A and C only) */
+    en = NULL;
+    CHECK_HR(fn_enum(&cat1, 0, 0, NULL, 0, NULL, &en), S_OK);
+    if (en) {
+        CLSID cls[4];
+        WCHAR *names[4] = { NULL, NULL, NULL, NULL };
+        DWORD got = 0;
+        CHECK_HR(IEnumDMO_Next(en, 4, cls, names, &got), S_FALSE);
+        CHECK(got == 2);
+        int saw_a = 0, saw_b = 0, saw_c = 0;
+        for (DWORD i = 0; i < got; i++) {
+            if (IsEqualGUID(&cls[i], &dmo_a)) { saw_a++; CHECK(names[i] && wcscmp(names[i], L"Test DMO Alpha") == 0); }
+            else if (IsEqualGUID(&cls[i], &dmo_b)) { saw_b++; }
+            else if (IsEqualGUID(&cls[i], &dmo_c)) { saw_c++; CHECK(names[i] && wcscmp(names[i], long_name) == 0); }
+            if (names[i]) CoTaskMemFree(names[i]);
+        }
+        CHECK(saw_a == 1 && saw_b == 0 && saw_c == 1);
+        CHECK(IEnumDMO_Release(en) == 0);
+    }
+
+    /* DMOEnum: category filter WITH DMO_ENUMF_INCLUDE_KEYED + Skip/Reset/Clone/Names=NULL */
+    en = NULL;
+    CHECK_HR(fn_enum(&cat1, DMO_ENUMF_INCLUDE_KEYED, 0, NULL, 0, NULL, &en), S_OK);
+    if (en) {
+        CLSID c0, c12[2], all[4];
+        WCHAR *n0 = NULL, *n12[2] = { NULL, NULL };
+        DWORD got = 0;
+        CHECK_HR(IEnumDMO_Next(en, 1, &c0, &n0, NULL), S_OK);
+        if (n0) CoTaskMemFree(n0);
+
+        /* Clone preserves current position (1 of 3) */
+        IEnumDMO *cl = NULL;
+        CHECK_HR(IEnumDMO_Clone(en, &cl), S_OK);
+        CHECK(cl != NULL);
+        if (cl) {
+            CHECK_HR(IEnumDMO_Next(cl, 2, c12, n12, &got), S_OK);
+            CHECK(got == 2);
+            if (n12[0]) CoTaskMemFree(n12[0]);
+            if (n12[1]) CoTaskMemFree(n12[1]);
+            CHECK_HR(IEnumDMO_Next(cl, 1, &c0, NULL, &got), S_FALSE);
+            CHECK(got == 0);
+            CHECK(IEnumDMO_Release(cl) == 0);
+        }
+
+        /* Skip(1) advances from 1 -> 2, Next(1) yields item 2, Skip(5) returns S_FALSE */
+        CHECK_HR(IEnumDMO_Skip(en, 1), S_OK);
+        CLSID c2;
+        WCHAR *n2 = NULL;
+        CHECK_HR(IEnumDMO_Next(en, 1, &c2, &n2, &got), S_OK);
+        CHECK(got == 1 && IsEqualGUID(&c2, &c12[1]));
+        if (n2) CoTaskMemFree(n2);
+        CHECK_HR(IEnumDMO_Skip(en, 5), S_FALSE);
+
+        /* Reset rewinds to 0; Names == NULL works */
+        CHECK_HR(IEnumDMO_Reset(en), S_OK);
+        CHECK_HR(IEnumDMO_Next(en, 3, all, NULL, &got), S_OK);
+        CHECK(got == 3);
+        int saw_a = 0, saw_b = 0, saw_c = 0;
+        for (DWORD i = 0; i < got; i++) {
+            if (IsEqualGUID(&all[i], &dmo_a)) saw_a++;
+            else if (IsEqualGUID(&all[i], &dmo_b)) saw_b++;
+            else if (IsEqualGUID(&all[i], &dmo_c)) saw_c++;
+        }
+        CHECK(saw_a == 1 && saw_b == 1 && saw_c == 1);
+        CHECK(IEnumDMO_Release(en) == 0);
+    }
+
+    /* DMOEnum: GUID_NULL category deduplicates A (registered in both cat1 and cat2) */
+    en = NULL;
+    CHECK_HR(fn_enum(&guid_null, 0, 1, &a_in[1], 1, &a_out[0], &en), S_OK);
+    if (en) {
+        CLSID cls[8];
+        DWORD got = 0;
+        IEnumDMO_Next(en, 8, cls, NULL, &got);
+        int saw_a = 0;
+        for (DWORD i = 0; i < got; i++) if (IsEqualGUID(&cls[i], &dmo_a)) saw_a++;
+        CHECK(saw_a == 1);
+        CHECK(IEnumDMO_Release(en) == 0);
+    }
+
+    /* DMOEnum: media type wildcard matching (type_maj1 + GUID_NULL matches A, B, C; sub3 matches B and C(wildcard)) */
+    {
+        const DMO_PARTIAL_MEDIATYPE f_sub3 = { type_maj1, type_sub3 };
+        en = NULL;
+        CHECK_HR(fn_enum(&cat1, DMO_ENUMF_INCLUDE_KEYED, 1, &f_sub3, 0, NULL, &en), S_OK);
+        if (en) {
+            CLSID cls[4];
+            DWORD got = 0;
+            CHECK_HR(IEnumDMO_Next(en, 4, cls, NULL, &got), S_FALSE);
+            CHECK(got == 2);
+            int saw_a = 0, saw_b = 0, saw_c = 0;
+            for (DWORD i = 0; i < got; i++) {
+                if (IsEqualGUID(&cls[i], &dmo_a)) saw_a++;
+                else if (IsEqualGUID(&cls[i], &dmo_b)) saw_b++;
+                else if (IsEqualGUID(&cls[i], &dmo_c)) saw_c++;
+            }
+            CHECK(saw_a == 0 && saw_b == 1 && saw_c == 1);
+            CHECK(IEnumDMO_Release(en) == 0);
+        }
+
+        /* Output filter with major wildcard (GUID_NULL + type_sub2 matches B and C) */
+        const DMO_PARTIAL_MEDIATYPE f_out_wild = { guid_null, type_sub2 };
+        en = NULL;
+        CHECK_HR(fn_enum(&cat1, DMO_ENUMF_INCLUDE_KEYED, 0, NULL, 1, &f_out_wild, &en), S_OK);
+        if (en) {
+            CLSID cls[4];
+            DWORD got = 0;
+            CHECK_HR(IEnumDMO_Next(en, 4, cls, NULL, &got), S_FALSE);
+            CHECK(got == 2);
+            CHECK(IEnumDMO_Release(en) == 0);
+        }
+    }
+
+    /* DMOGetTypes bounds safety on non-multiple-of-32 registry blob */
+    {
+        HKEY hk = NULL;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\99392103-441F-4CD3-BCA8-3E6799AF3413", 0, KEY_WRITE, &hk) == ERROR_SUCCESS) {
+            BYTE weird[40];
+            memcpy(weird, &c_in[0], sizeof(DMO_PARTIAL_MEDIATYPE));
+            memset(weird + 32, 0xEE, 8);
+            RegSetValueExW(hk, L"InputTypes", 0, REG_BINARY, weird, sizeof(weird));
+            RegCloseKey(hk);
+            in_sup = 99; out_sup = 99;
+            CHECK_HR(fn_gettypes(&dmo_c, 4, &in_sup, got_in, 4, &out_sup, got_out), S_OK);
+            CHECK(in_sup == 1 && memcmp(&got_in[0], &c_in[0], sizeof(DMO_PARTIAL_MEDIATYPE)) == 0);
+            CHECK(out_sup == 1 && memcmp(&got_out[0], &c_out[0], sizeof(DMO_PARTIAL_MEDIATYPE)) == 0);
+        }
+    }
+
+    /* DMOUnregister: partial category removal preserves root until unreferenced */
+    CHECK_HR(fn_unreg(&dmo_a, &cat1), S_OK);
+    CHECK_HR(fn_unreg(&dmo_a, &cat1), S_FALSE);
+    CHECK_HR(fn_getname(&dmo_a, namebuf), S_OK);   /* still in cat2! */
+    CHECK_HR(fn_unreg(&dmo_a, &cat2), S_OK);
+    CHECK_HR(fn_getname(&dmo_a, namebuf), E_FAIL); /* root cleaned up */
+
+    /* DMOUnregister(GUID_NULL) removes keyed DMO including its Keyed subkey */
+    CHECK_HR(fn_unreg(&dmo_b, &guid_null), S_OK);
+    CHECK_HR(fn_getname(&dmo_b, namebuf), E_FAIL);
+    CHECK_HR(fn_unreg(&dmo_b, &guid_null), S_FALSE);
+
+    CHECK_HR(fn_unreg(&dmo_c, &cat1), S_OK);
+    CHECK_HR(fn_getname(&dmo_c, namebuf), E_FAIL);
+
+    /* Clean up our test category keys */
+    RegDeleteKeyW(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\Categories\\99392001-441F-4CD3-BCA8-3E6799AF3401");
+    RegDeleteKeyW(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\Categories\\99392002-441F-4CD3-BCA8-3E6799AF3402");
+
+    FreeLibrary(mod);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1743,6 +2189,7 @@ int main(int argc, char **argv)
         test_allocator();
         test_graph();
         test_filters();
+        test_msdmo();
         if (!fails) printf("DSHOW OK\n");
     }
     CoUninitialize();
