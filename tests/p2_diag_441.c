@@ -228,6 +228,24 @@ static void test_wimgapi(const char *tmp_dir)
     CHECK(hw != NULL && cres == 1, "WIMCreateFile OPEN_EXISTING");
     if (hw) pClose(hw);
 
+    /* TRUNCATE_EXISTING without GENERIC_WRITE must fail with ERROR_ACCESS_DENIED */
+    CHECK(pCreate(wpath, GENERIC_READ, TRUNCATE_EXISTING, 0, 0, NULL) == NULL && GetLastError() == ERROR_ACCESS_DENIED,
+          "WIMCreateFile TRUNCATE_EXISTING read-only rejected");
+
+    /* OPEN_ALWAYS with GENERIC_READ on a non-existent file creates & initializes MSWIM header */
+    WCHAR oapath[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, tmp_dir, -1, oapath, MAX_PATH);
+    wcscat(oapath, L"\\open_always_441.wim");
+    DeleteFileW(oapath);
+    cres = 99;
+    hw = pCreate(oapath, GENERIC_READ, OPEN_ALWAYS, 0, 0, &cres);
+    CHECK(hw != NULL && cres == 0, "WIMCreateFile OPEN_ALWAYS GENERIC_READ creates new");
+    if (hw) pClose(hw);
+    cres = 99;
+    hw = pCreate(oapath, GENERIC_READ, OPEN_ALWAYS, 0, 0, &cres);
+    CHECK(hw != NULL && cres == 1, "WIMCreateFile OPEN_ALWAYS GENERIC_READ reopens existing");
+    if (hw) pClose(hw);
+
     /* Non-WIM file rejected with ERROR_BAD_FORMAT */
     WCHAR badpath[MAX_PATH];
     MultiByteToWideChar(CP_ACP, 0, tmp_dir, -1, badpath, MAX_PATH);
@@ -290,7 +308,10 @@ static void test_sxs(void)
 
     const WCHAR *id = L"Microsoft.VC90.CRT,processorArchitecture=\"x86\",publicKeyToken=\"1fc8b3b9a1e18e3b\",type=\"win32\",version=\"9.0.30729.6161\"";
     ISxsName *nm = NULL;
-    CHECK(pName(&nm, id, 2 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == S_OK && nm != NULL, "CreateAssemblyNameObject");
+    CHECK(pName(&nm, NULL, 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == E_INVALIDARG, "CreateAssemblyNameObject(PARSE, NULL) fails");
+    CHECK(pName(&nm, NULL, 2 /* CANOF_SET_DEFAULT_VALUES */, NULL) == S_OK && nm != NULL, "CreateAssemblyNameObject(SET_DEFAULT, NULL) succeeds");
+    if (nm) { nm->vtbl->Release(nm); nm = NULL; }
+    CHECK(pName(&nm, id, 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == S_OK && nm != NULL, "CreateAssemblyNameObject");
     if (nm) {
         WCHAR buf[256] = {}; DWORD cch = 256;
         CHECK(nm->vtbl->GetName(nm, &cch, buf) == S_OK && wcscmp(buf, L"Microsoft.VC90.CRT") == 0, "IAssemblyName::GetName");
@@ -309,15 +330,16 @@ static void test_sxs(void)
         nm->vtbl->Release(nm);
     }
     /* Unknown attribute fails with ERROR_SXS_INVALID_ASSEMBLY_IDENTITY_ATTRIBUTE_NAME */
-    CHECK(pName(&nm, L"Foo,bogusAttr=\"1\"", 2, NULL) == (HRESULT)0x800736C1u, "CreateAssemblyNameObject rejects bogus attr");
+    CHECK(pName(&nm, L"Foo,bogusAttr=\"1\"", 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == (HRESULT)0x800736C1u, "CreateAssemblyNameObject rejects bogus attr");
 
     /* SxspGenerateManifestPathOnAssemblyIdentity */
     WCHAR mpath[256] = {};
     DWORD msz = 4;
     CHECK(!pGen(id, mpath, &msz, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && msz > 40, "SxspGenerateManifestPath small buf");
     msz = 256;
-    CHECK(pGen(id, mpath, &msz, NULL) && wcsstr(mpath, L"x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_") != NULL,
-          "SxspGenerateManifestPath valid");
+    CHECK(pGen(id, mpath, &msz, NULL) && msz == 256 &&
+          wcsstr(mpath, L"x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_") != NULL,
+          "SxspGenerateManifestPath valid (preserves *size on success)");
 
     /* CreateAssemblyCache */
     ISxsCache *cache = NULL;
@@ -489,6 +511,15 @@ static void test_mspatcha(const char *tmp_dir)
     CHECK(strlen(sig1) == 32 && strcmp(sig1, sig2) == 0, "ignore range produces identical MD5 signature");
     CHECK(pNorm(b1, 16, 0, NULL, 0, 0, 1, &ig, 0, NULL) == 1 && b1[4] == 0 && b1[7] == 0, "NormalizeFileForPatchSignature modifies");
     CHECK(pNorm(b1, 16, 0, NULL, 0, 0, 1, &ig, 0, NULL) == 0, "NormalizeFileForPatchSignature idempotent");
+    /* Crafted PE with SizeOfOptionalHeader > fsize must not underflow/OOB-read */
+    BYTE crafted_pe[128];
+    memset(crafted_pe, 0, sizeof crafted_pe);
+    crafted_pe[0] = 'M'; crafted_pe[1] = 'Z';
+    *(DWORD *)(crafted_pe + 0x3C) = 0x40;
+    memcpy(crafted_pe + 0x40, "PE\0\0", 4);
+    *(WORD *)(crafted_pe + 0x40 + 20) = 0x8000; /* opt_sz > fsize */
+    CHECK(pNorm(crafted_pe, sizeof(crafted_pe), 0, NULL, 0, 0, 0, NULL, 0, NULL) == 0,
+          "NormalizeFileForPatchSignature crafted opt_sz > fsize safe");
 
     /* Build real PA19 patch and test buffer, file, and handle paths */
     const BYTE old_bytes[] = "Old file content v1.0!";
@@ -667,6 +698,9 @@ static void test_dbghelp_imagehlp(const char *tmp_dir)
 
         CHECK(pMs("HelloWorld", "Hello*", TRUE) && !pMs("HelloWorld", "hello*", TRUE) && pMs("HelloWorld", "hello*", FALSE),
               "SymMatchString");
+        CHECK(!pMs("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*c", TRUE),
+              "SymMatchString pathological wildcards O(N*M)");
+        CHECK(pMs("abbc", "*[b]c", TRUE) && !pMs("abbd", "*[b]c", TRUE), "SymMatchString char class with star");
         CHECK(pMsW(L"FooBar123", L"foo*12?", FALSE), "SymMatchStringW");
         LPSTR fs = NULL, ms = NULL;
         CHECK(pMf("C:\\src\\foo\\bar.c", "foo/BAR.c", &fs, &ms), "SymMatchFileName");
@@ -771,6 +805,11 @@ static void test_dbghelp_imagehlp(const char *tmp_dir)
         CHECK(pRemCv((char *)cv, &new_cv, &new_sz) && new_cv != NULL && new_sz == 8 + 4 + 16 + 12,
               "RemovePrivateCvSymbolic strips private subsection");
         if (new_cv) VirtualFree(new_cv, 0, MEM_RELEASE);
+        /* Crafted NB09 with huge/wrapping e.lfo must fail cleanly with ERROR_INVALID_DATA */
+        *(DWORD *)(cv + 44) = 0xFFFFFF00u;
+        new_cv = NULL; new_sz = 0;
+        CHECK(!pRemCv((char *)cv, &new_cv, &new_sz) && GetLastError() == ERROR_INVALID_DATA && new_cv == NULL,
+              "RemovePrivateCvSymbolic rejects wrapping lfo");
         FreeLibrary(hi);
     }
 }

@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -253,7 +254,8 @@ bool probe_wstr(const WCHAR *s, u16str &out, size_t max_len = 32768)
     if (!s) return false;
     size_t n = 0;
     if (!tt_safe_wcsnlen(s, max_len, &n)) return false;
-    out.assign((const char16_t *)s, n);
+    out.resize(n);
+    if (n) memcpy(&out[0], s, n * sizeof(WCHAR));
     return true;
 }
 
@@ -598,29 +600,70 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
         return nullptr;
     }
 
-    bool want_write = (desired_access & 0x40000000u /* GENERIC_WRITE */) != 0 ||
-                      creation_disp == 1 /* CREATE_NEW */ || creation_disp == 2 /* CREATE_ALWAYS */;
-    struct stat st;
-    bool existed = (stat(upath.c_str(), &st) == 0 && S_ISREG(st.st_mode));
-    if (creation_disp == 1 /* CREATE_NEW */ && existed) {
-        tt_set_last_error(ERROR_FILE_EXISTS);
-        return nullptr;
-    }
-    if ((creation_disp == 3 /* OPEN_EXISTING */ || creation_disp == 5 /* TRUNCATE_EXISTING */) && !existed) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    bool want_write = (desired_access & 0x40000000u /* GENERIC_WRITE */) != 0;
+    if (creation_disp == 5 /* TRUNCATE_EXISTING */ && !want_write) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
         return nullptr;
     }
 
-    int oflags = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW;
-    if (creation_disp == 1) oflags |= O_CREAT | O_EXCL;
-    else if (creation_disp == 2) oflags |= O_CREAT | O_TRUNC;
-    else if (creation_disp == 4) oflags |= O_CREAT;
-    else if (creation_disp == 5) oflags |= O_TRUNC;
+    auto map_open_err = [](int e) -> DWORD {
+        if (e == EEXIST) return ERROR_FILE_EXISTS;
+        if (e == EACCES || e == EPERM || e == EROFS || e == EISDIR) return ERROR_ACCESS_DENIED;
+        return ERROR_FILE_NOT_FOUND;
+    };
+    auto open_retry = [&](int flags) -> int {
+        int r;
+        do { r = open(upath.c_str(), flags, 0644); } while (r < 0 && errno == EINTR);
+        return r;
+    };
 
-    int fd;
-    do { fd = open(upath.c_str(), oflags, 0644); } while (fd < 0 && errno == EINTR);
+    int fd = -1;
+    bool created = false;
+    bool newly_created = false;
+    const int base_flags = O_CLOEXEC | O_NOFOLLOW;
+    if (creation_disp == 1 /* CREATE_NEW */) {
+        fd = open_retry(O_RDWR | O_CREAT | O_EXCL | base_flags);
+        created = true;
+        newly_created = (fd >= 0);
+    } else if (creation_disp == 2 /* CREATE_ALWAYS */) {
+        fd = open_retry(O_RDWR | O_CREAT | O_TRUNC | base_flags);
+        created = true;
+    } else if (creation_disp == 3 /* OPEN_EXISTING */) {
+        fd = open_retry((want_write ? O_RDWR : O_RDONLY) | base_flags);
+    } else if (creation_disp == 4 /* OPEN_ALWAYS */) {
+        if (!want_write) {
+            fd = open_retry(O_RDONLY | base_flags);
+            if (fd < 0 && errno == ENOENT) {
+                fd = open_retry(O_RDWR | O_CREAT | O_EXCL | base_flags);
+                if (fd >= 0) {
+                    created = true;
+                    newly_created = true;
+                } else if (errno == EEXIST) {
+                    fd = open_retry(O_RDONLY | base_flags);
+                }
+            }
+        } else {
+            fd = open_retry(O_RDWR | O_CREAT | O_EXCL | base_flags);
+            if (fd >= 0) {
+                created = true;
+                newly_created = true;
+            } else if (errno == EEXIST) {
+                fd = open_retry(O_RDWR | base_flags);
+            }
+        }
+    } else if (creation_disp == 5 /* TRUNCATE_EXISTING */) {
+        fd = open_retry(O_RDWR | O_TRUNC | base_flags);
+        created = true;
+    }
     if (fd < 0) {
-        tt_set_last_error(errno == EACCES ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND);
+        tt_set_last_error(map_open_err(errno));
+        return nullptr;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
         return nullptr;
     }
 
@@ -632,7 +675,6 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     obj->flags = flags_and_attrs;
     obj->compression = compression_type;
 
-    bool created = !existed || creation_disp == 2 || creation_disp == 5;
     if (created) {
         memcpy(obj->hdr.ImageTag, "MSWIM\0\0\0", 8);
         obj->hdr.cbSize = sizeof(WIM_HEADER_);
@@ -647,6 +689,8 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
         ssize_t wn;
         do { wn = pwrite(fd, &obj->hdr, sizeof(obj->hdr), 0); } while (wn < 0 && errno == EINTR);
         if (wn != (ssize_t)sizeof(obj->hdr)) {
+            obj.reset();
+            if (newly_created) unlink(upath.c_str());
             tt_set_last_error(ERROR_WRITE_FAULT_);
             return nullptr;
         }
@@ -664,7 +708,7 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     if (creation_result) *creation_result = created ? WIM_CREATED_NEW_ : WIM_OPENED_EXISTING_;
     tt::ScopedLock l(wim_lock);
     uintptr_t hval = wim_next_handle++;
-    if (!hval) hval = wim_next_handle++;
+    while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
     wim_handles[hval] = std::move(obj);
     tt_set_last_error(0);
     return (HANDLE)hval;
@@ -912,12 +956,16 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     {
         if (pv && cb > 0 && !tt_mem_readable(pv, cb)) return E_INVALIDARG;
         if (id == ASM_NAME_NAME && pv && cb >= 2) {
-            name_.assign((const char16_t *)pv, cb / 2);
+            size_t cnt = cb / 2;
+            name_.resize(cnt);
+            memcpy(&name_[0], pv, cnt * 2);
             while (!name_.empty() && name_.back() == 0) name_.pop_back();
             return S_OK;
         }
         if (id == ASM_NAME_CULTURE && pv && cb >= 2) {
-            language_.assign((const char16_t *)pv, cb / 2);
+            size_t cnt = cb / 2;
+            language_.resize(cnt);
+            memcpy(&language_[0], pv, cnt * 2);
             while (!language_.empty() && language_.back() == 0) language_.pop_back();
             return S_OK;
         }
@@ -1189,10 +1237,10 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **pp_obj, const
     (void)reserved;
     if (!pp_obj || !tt_mem_writable(pp_obj, sizeof(void *))) return E_INVALIDARG;
     *pp_obj = nullptr;
-    if (flags != 2 /* CANOF_PARSE_DISPLAY_NAME */ && flags != 1 /* CANOF_SET_DEFAULT_VALUES */)
+    if (flags != 1 /* CANOF_PARSE_DISPLAY_NAME */ && flags != 2 /* CANOF_SET_DEFAULT_VALUES */)
         return E_INVALIDARG;
     u16str aw;
-    if (flags == 2) {
+    if (flags == 1) {
         if (!probe_wstr(asm_name, aw) || aw.empty()) return E_INVALIDARG;
     } else if (asm_name) {
         if (!probe_wstr(asm_name, aw)) return E_INVALIDARG;
@@ -1316,7 +1364,6 @@ static WINAPI BOOL tt_SxspGenerateManifestPathOnAssemblyIdentity(const WCHAR *id
         return FALSE;
     }
     memcpy(buf, key.c_str(), need * sizeof(WCHAR));
-    *size = (DWORD)key.size();
     tt_set_last_error(0);
     return TRUE;
 }
@@ -1409,29 +1456,34 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
 
     /* Extract type name / runtime version from section payload with explicit bounds checks */
     u16str type_name, runtime_ver, asm_ident;
+    auto copy_u16_bytes = [](u16str &dst, const uint8_t *src, uint32_t cb) {
+        size_t cnt = cb / 2;
+        dst.resize(cnt);
+        if (cnt) memcpy(&dst[0], src, cnt * 2);
+    };
     const uint8_t *base = (const uint8_t *)kd.lpData;
-    if (is_class && kd.ulLength >= 56) {
+    if (is_class && kd.ulLength >= 100) {
         uint32_t clr_len = 0, clr_off = 0;
-        memcpy(&clr_len, base + 48, 4);
-        memcpy(&clr_off, base + 52, 4);
+        memcpy(&clr_len, base + 92, 4);
+        memcpy(&clr_off, base + 96, 4);
         if (clr_off < kd.ulLength && clr_len <= kd.ulLength - clr_off && clr_len >= 40) {
             const uint8_t *cd = base + clr_off;
             uint32_t nlen = 0, noff = 0, vlen = 0, voff = 0;
             memcpy(&nlen, cd + 20, 4); memcpy(&noff, cd + 24, 4);
             memcpy(&vlen, cd + 28, 4); memcpy(&voff, cd + 32, 4);
             if (noff <= clr_len && nlen <= clr_len - noff && nlen >= 2)
-                type_name.assign((const char16_t *)(cd + noff), nlen / 2);
+                copy_u16_bytes(type_name, cd + noff, nlen);
             if (voff <= clr_len && vlen <= clr_len - voff && vlen >= 2)
-                runtime_ver.assign((const char16_t *)(cd + voff), vlen / 2);
+                copy_u16_bytes(runtime_ver, cd + voff, vlen);
         }
     } else if (!is_class && kd.ulLength >= 40) {
         uint32_t voff = 0, vlen = 0, noff = 0, nlen = 0;
         memcpy(&voff, base + 24, 4); memcpy(&vlen, base + 28, 4);
         memcpy(&noff, base + 32, 4); memcpy(&nlen, base + 36, 4);
         if (noff <= kd.ulLength && nlen <= kd.ulLength - noff && nlen >= 2)
-            type_name.assign((const char16_t *)(base + noff), nlen / 2);
+            copy_u16_bytes(type_name, base + noff, nlen);
         if (voff <= kd.ulLength && vlen <= kd.ulLength - voff && vlen >= 2)
-            runtime_ver.assign((const char16_t *)(base + voff), vlen / 2);
+            copy_u16_bytes(runtime_ver, base + voff, vlen);
     }
     while (!type_name.empty() && type_name.back() == 0) type_name.pop_back();
     while (!runtime_ver.empty() && runtime_ver.back() == 0) runtime_ver.pop_back();
@@ -1625,7 +1677,7 @@ static WINAPI DWORD tt_NetrJobEnum(const WCHAR *server, AT_ENUM_CONTAINER_ *cont
         size_t fit = 0;
         for (size_t i = 0; i < snap.size(); i++) {
             size_t item_sz = sizeof(AT_ENUM_) + (snap[i].command.size() + 1) * sizeof(WCHAR);
-            if (fit > 0 && running + item_sz > pref_max_len) break;
+            if (fit > 0 && (item_sz > pref_max_len || running > pref_max_len - item_sz)) break;
             running += item_sz;
             fit++;
         }
@@ -1968,17 +2020,26 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
 
     HRESULT WINAPI SetTargetComputer(const WCHAR *comp) override
     {
-        if (!comp) { computer_.clear(); return S_OK; }
+        if (!comp) {
+            tt::ScopedLock l(mstask_lock);
+            computer_.clear();
+            return S_OK;
+        }
         u16str w;
         if (!probe_wstr(comp, w)) return E_INVALIDARG;
         if (!is_local_server_name(comp)) return (HRESULT)0x80070035u /* ERROR_BAD_NETPATH */;
-        computer_ = w;
+        tt::ScopedLock l(mstask_lock);
+        computer_ = std::move(w);
         return S_OK;
     }
     HRESULT WINAPI GetTargetComputer(WCHAR **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        u16str name = computer_;
+        u16str name;
+        {
+            tt::ScopedLock l(mstask_lock);
+            name = computer_;
+        }
         if (name.empty()) {
             WCHAR comp[256] = {};
             DWORD clen = 256;
@@ -2062,6 +2123,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         u16str key = canonical_task_name(w);
         tt::ScopedLock l(mstask_lock);
         if (mstask_store.count(key)) return (HRESULT)0x80070050u;
+        rec->name = w;
         mstask_store[key] = std::move(rec);
         return S_OK;
     }
@@ -2098,7 +2160,12 @@ struct MsTaskFactoryImpl final : tt::Com<MsTaskFactoryImpl, IClassFactory_> {
     }
     HRESULT WINAPI LockServer(BOOL lock) override
     {
-        if (lock) mstask_dll_refs++; else if (mstask_dll_refs > 0) mstask_dll_refs--;
+        if (lock) {
+            mstask_dll_refs++;
+        } else {
+            int cur = mstask_dll_refs.load();
+            while (cur > 0 && !mstask_dll_refs.compare_exchange_weak(cur, cur - 1)) {}
+        }
         return S_OK;
     }
 };
@@ -2183,16 +2250,15 @@ typedef BOOL (WINAPI *patch_progress_cb_t)(void *ctx, ULONG current_pos, ULONG m
 
 static uint32_t crc32_ieee(uint32_t crc, const uint8_t *data, size_t len)
 {
-    static uint32_t table[256];
-    static bool inited = false;
-    if (!inited) {
+    static const std::array<uint32_t, 256> table = []() {
+        std::array<uint32_t, 256> t{};
         for (uint32_t i = 0; i < 256; i++) {
             uint32_t c = i;
             for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
+            t[i] = c;
         }
-        inited = true;
-    }
+        return t;
+    }();
     uint32_t c = ~crc;
     for (size_t i = 0; i < len; i++) c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
     return ~c;
@@ -2288,7 +2354,10 @@ struct Pa19Lzxd {
                     if (lens[sym] != bit) continue;
                     if (pos + step > (1u << 16)) return false;
                     uint32_t leaf = pos >> (16 - tbits);
-                    if (fast[leaf] == 0xFFFFu) fast[leaf] = (uint16_t)next_sym++;
+                    if (fast[leaf] == 0xFFFFu) {
+                        if (next_sym >= left.size()) return false;
+                        fast[leaf] = (uint16_t)next_sym++;
+                    }
                     uint32_t cur = fast[leaf];
                     for (uint32_t b = tbits + 1; b < bit; b++) {
                         uint32_t dir = (pos & (tmask >> (b - 1))) ? 1 : 0;
@@ -2618,30 +2687,43 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         const uint8_t *stream_ptr = nullptr;
     };
     std::vector<InputSpec> inputs(input_count);
+    constexpr uint64_t MAX_PA19_FILE_SZ = 256ull * 1024ull * 1024ull;
     for (uint8_t i = 0; i < input_count; i++) {
         int64_t delta = rd.svli();
-        int64_t osz = (int64_t)patched_size - delta;
-        if (rd.err || osz < 0) return ERR_PATCH_CORRUPT_;
+        int64_t osz = 0;
+        if (rd.err || __builtin_sub_overflow((int64_t)patched_size, delta, &osz) ||
+            osz < 0 || (uint64_t)osz > MAX_PA19_FILE_SZ)
+            return ERR_PATCH_CORRUPT_;
         inputs[i].old_sz = (size_t)osz;
         inputs[i].old_crc = rd.u32();
         uint8_t n_ig = rd.u8();
         int64_t ig_off = 0;
         for (uint8_t k = 0; k < n_ig; k++) {
-            ig_off += rd.svli();
+            int64_t d_ig = rd.svli();
             uint64_t ig_len = rd.uvli();
-            if (rd.err || ig_off < 0 || ig_len > (uint64_t)osz) return ERR_PATCH_CORRUPT_;
+            if (rd.err || __builtin_add_overflow(ig_off, d_ig, &ig_off) ||
+                ig_off < 0 || (uint64_t)ig_off > (uint64_t)osz ||
+                ig_len > (uint64_t)osz - (uint64_t)ig_off)
+                return ERR_PATCH_CORRUPT_;
             inputs[i].ignores.push_back({ (ULONG)ig_off, (ULONG)ig_len });
         }
         uint8_t n_ret = rd.u8();
         int64_t r_old = 0;
         for (uint8_t k = 0; k < n_ret; k++) {
-            r_old += rd.svli();
+            int64_t d_old = rd.svli();
             int64_t r_new_delta = rd.svli();
             uint64_t r_len = rd.uvli();
-            int64_t r_new = r_old + r_new_delta;
-            if (rd.err || r_old < 0 || r_new < 0 || r_len > patched_size) return ERR_PATCH_CORRUPT_;
+            int64_t r_new = 0;
+            if (rd.err || __builtin_add_overflow(r_old, d_old, &r_old) ||
+                __builtin_add_overflow(r_old, r_new_delta, &r_new) ||
+                r_old < 0 || (uint64_t)r_old > (uint64_t)osz ||
+                r_len > (uint64_t)osz - (uint64_t)r_old ||
+                r_new < 0 || (uint64_t)r_new > patched_size ||
+                r_len > patched_size - (uint64_t)r_new)
+                return ERR_PATCH_CORRUPT_;
             inputs[i].retains.push_back({ (ULONG)r_old, (ULONG)r_len, (ULONG)r_new });
-            r_old += (int64_t)r_len;
+            if (r_len > (uint64_t)INT64_MAX || __builtin_add_overflow(r_old, (int64_t)r_len, &r_old))
+                return ERR_PATCH_CORRUPT_;
         }
         (void)rd.uvli(); /* unknown_count */
         if (options & PATCH_OPT_INTERLEAVE_) {
@@ -2694,7 +2776,8 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
 
     /* Copy retain ranges from old file */
     for (const auto &rr : inputs[matched].retains) {
-        if (rr.OffsetInOldFile <= old_size && rr.LengthInBytes <= old_size - rr.OffsetInOldFile &&
+        if (rr.LengthInBytes > 0 && old_buf && !out.empty() &&
+            rr.OffsetInOldFile <= old_size && rr.LengthInBytes <= old_size - rr.OffsetInOldFile &&
             rr.OffsetInNewFile <= out.size() && rr.LengthInBytes <= out.size() - rr.OffsetInNewFile) {
             memcpy(out.data() + rr.OffsetInNewFile, old_buf + rr.OffsetInOldFile, rr.LengthInBytes);
         }
@@ -2861,7 +2944,7 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
             uint16_t opt_sz = 0;
             memcpy(&opt_sz, buf + lfanew + 20, 2);
             size_t opt_off = (size_t)lfanew + 24;
-            if (opt_sz >= 68 && opt_off <= fsize - opt_sz) {
+            if (opt_sz >= 68 && opt_off <= fsize && opt_sz <= fsize - opt_off) {
                 uint16_t magic = 0;
                 memcpy(&magic, buf + opt_off, 2);
                 if (magic == 0x10B || magic == 0x20B) {
@@ -2875,10 +2958,16 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
                     }
                     /* Zero Bound Import directory entry unless PATCH_OPTION_NO_BINDFIX */
                     if (!(flags & PATCH_OPT_NO_BINDFIX_)) {
-                        size_t dd_off = opt_off + (magic == 0x20B ? 112u : 96u);
-                        if (dd_off + 12 * 8 <= opt_off + opt_sz) {
-                            uint8_t z8[8] = {};
-                            write_if_diff(dd_off + 11 * 8, z8, 8);
+                        size_t nrva_off = opt_off + (magic == 0x20B ? 108u : 92u);
+                        size_t min_opt = (magic == 0x20B ? 208u : 192u);
+                        if (opt_sz >= min_opt) {
+                            uint32_t num_rva = 0;
+                            memcpy(&num_rva, buf + nrva_off, 4);
+                            if (num_rva > 11) {
+                                size_t dd_off = opt_off + (magic == 0x20B ? 112u : 96u);
+                                uint8_t z8[8] = {};
+                                write_if_diff(dd_off + 11 * 8, z8, 8);
+                            }
                         }
                     }
                 }

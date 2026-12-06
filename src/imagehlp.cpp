@@ -2185,9 +2185,17 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     if (memcmp(base, "NB09", 4) != 0 && memcmp(base, "NB11", 4) != 0)
         return fail(ERROR_INVALID_DATA);
 
+    constexpr uint64_t MAX_CV_SPAN = 64u * 1024u * 1024u;
+    auto cv_range_readable = [&](uint64_t off, uint64_t len) -> bool {
+        if (off > MAX_CV_SPAN || len > MAX_CV_SPAN) return false;
+        uintptr_t addr = 0, end = 0;
+        if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)off, &addr)) return false;
+        if (!tt::checked_add<uintptr_t>(addr, (uintptr_t)len, &end)) return false;
+        return len == 0 || tt_mem_readable((const void *)addr, (size_t)len);
+    };
+
     uint32_t lfo_dir = rd32(base + 4);
-    if (lfo_dir < 8 || lfo_dir > 64u * 1024u * 1024u) return fail(ERROR_INVALID_DATA);
-    if (!tt_mem_readable(base + lfo_dir, 16)) return fail(ERROR_INVALID_DATA);
+    if (lfo_dir < 8 || !cv_range_readable(lfo_dir, 16)) return fail(ERROR_INVALID_DATA);
 
     uint16_t cb_dir_hdr = rd16(base + lfo_dir);
     uint16_t cb_dir_entry = rd16(base + lfo_dir + 2);
@@ -2198,9 +2206,8 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     uint64_t dir_entries_off = 0, entries_bytes = 0;
     if (!tt::checked_add((uint64_t)lfo_dir, (uint64_t)cb_dir_hdr, &dir_entries_off) ||
         !tt::checked_mul((uint64_t)c_dir, (uint64_t)cb_dir_entry, &entries_bytes) ||
-        entries_bytes > 16u * 1024u * 1024u)
-        return fail(ERROR_INVALID_DATA);
-    if (!tt_mem_readable(base + dir_entries_off, (size_t)entries_bytes))
+        entries_bytes > 16u * 1024u * 1024u ||
+        !cv_range_readable(dir_entries_off, entries_bytes))
         return fail(ERROR_INVALID_DATA);
 
     struct SubEntry { uint16_t sst, imod; uint32_t lfo, cb; };
@@ -2208,22 +2215,24 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     kept.reserve(c_dir);
     uint64_t payload_total = 0;
     for (uint32_t i = 0; i < c_dir; i++) {
-        const uint8_t *ep = base + dir_entries_off + (size_t)i * cb_dir_entry;
+        const uint8_t *ep = base + (size_t)dir_entries_off + (size_t)i * cb_dir_entry;
         SubEntry e = { rd16(ep), rd16(ep + 2), rd32(ep + 4), rd32(ep + 8) };
         if (is_private_cv_subsection(e.sst)) continue;
-        uint64_t e_end = 0;
-        if (e.cb > 64u * 1024u * 1024u || !tt::checked_add((uint64_t)e.lfo, (uint64_t)e.cb, &e_end) ||
-            !tt_mem_readable(base + e.lfo, e.cb))
+        if (!cv_range_readable(e.lfo, e.cb))
             return fail(ERROR_INVALID_DATA);
         uint64_t padded = ((uint64_t)e.cb + 3ull) & ~3ull;
-        if (!tt::checked_add(payload_total, padded, &payload_total) || payload_total > 64u * 1024u * 1024u)
+        if (!tt::checked_add(payload_total, padded, &payload_total) || payload_total > MAX_CV_SPAN)
             return fail(ERROR_INVALID_DATA);
         kept.push_back(e);
     }
 
-    uint64_t new_dir_off = 8u + payload_total;
-    uint64_t new_total = new_dir_off + 16u + (uint64_t)kept.size() * 12u;
-    if (new_total > (uint64_t)UINT32_MAX) return fail(ERROR_INVALID_DATA);
+    uint64_t new_dir_off = 0, kept_bytes = 0, dir_total = 0, new_total = 0;
+    if (!tt::checked_add<uint64_t>(8u, payload_total, &new_dir_off) ||
+        !tt::checked_mul<uint64_t>((uint64_t)kept.size(), 12u, &kept_bytes) ||
+        !tt::checked_add<uint64_t>(16u, kept_bytes, &dir_total) ||
+        !tt::checked_add<uint64_t>(new_dir_off, dir_total, &new_total) ||
+        new_total > MAX_CV_SPAN)
+        return fail(ERROR_INVALID_DATA);
 
     typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
     auto pVAlloc = (valloc_t)tt_builtin_lookup("kernel32", "VirtualAlloc");
@@ -2316,8 +2325,10 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
         return abort_unmod(ERROR_ALREADY_EXISTS);
 
     /* Collect debug directory entries from the PE */
+    constexpr uint64_t MAX_DBG_PAYLOAD_TOTAL = 64u * 1024u * 1024u;
     std::vector<IMAGE_DEBUG_DIRECTORY_> dbg_dirs;
     std::vector<std::vector<uint8_t>> dbg_payloads;
+    uint64_t total_dbg_payload = 0;
     if (pe.num_rva > DIR_DEBUG_ && pe.dirs[DIR_DEBUG_].VirtualAddress && pe.dirs[DIR_DEBUG_].Size >= sizeof(IMAGE_DEBUG_DIRECTORY_)) {
         uint64_t dbg_off = 0, dbg_end = 0;
         if (rva_to_file_offset(pe.sections, li.SizeOfImage, pe.dirs[DIR_DEBUG_].VirtualAddress, dbg_off, &dbg_end)) {
@@ -2329,7 +2340,11 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
                 memcpy(&d, li.MappedAddress + dbg_off + (size_t)i * sizeof(d), sizeof d);
                 std::vector<uint8_t> payload;
                 if (d.SizeOfData && d.PointerToRawData &&
-                    (uint64_t)d.PointerToRawData + d.SizeOfData <= li.SizeOfImage) {
+                    (uint64_t)d.PointerToRawData <= li.SizeOfImage &&
+                    (uint64_t)d.SizeOfData <= li.SizeOfImage - (uint64_t)d.PointerToRawData) {
+                    if (!tt::checked_add(total_dbg_payload, (uint64_t)d.SizeOfData, &total_dbg_payload) ||
+                        total_dbg_payload > MAX_DBG_PAYLOAD_TOTAL)
+                        return abort_unmod(ERROR_INVALID_DATA);
                     payload.assign(li.MappedAddress + d.PointerToRawData,
                                    li.MappedAddress + d.PointerToRawData + d.SizeOfData);
                 }
@@ -2367,12 +2382,24 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     hdr.DebugDirectorySize = (DWORD)(dbg_dirs.size() * sizeof(IMAGE_DEBUG_DIRECTORY_));
     hdr.SectionAlignment = rd32(li.MappedAddress + pe.opt_off + 32u);
 
-    uint32_t data_off = (uint32_t)(sizeof(hdr) + pe.sections.size() * 40u + hdr.DebugDirectorySize);
+    uint64_t sec_table_off = pe.opt_off + rd16(li.MappedAddress + pe.e_lfanew + 20u);
+    uint32_t sec_bytes = 0;
+    if (!tt::checked_mul<uint32_t>((uint32_t)pe.sections.size(), 40u, &sec_bytes) ||
+        sec_table_off > li.SizeOfImage || sec_bytes > li.SizeOfImage - sec_table_off)
+        return abort_unmod(ERROR_BAD_FORMAT_);
+
+    uint32_t data_off = 0;
+    if (!tt::checked_add<uint32_t>((uint32_t)sizeof(hdr), sec_bytes, &data_off) ||
+        !tt::checked_add<uint32_t>(data_off, hdr.DebugDirectorySize, &data_off))
+        return abort_unmod(ERROR_INVALID_DATA);
     for (size_t i = 0; i < dbg_dirs.size(); i++) {
         if (!dbg_payloads[i].empty()) {
+            uint32_t next_off = 0;
+            if (!tt::checked_add<uint32_t>(data_off, (uint32_t)dbg_payloads[i].size(), &next_off))
+                return abort_unmod(ERROR_INVALID_DATA);
             dbg_dirs[i].PointerToRawData = data_off;
             dbg_dirs[i].SizeOfData = (DWORD)dbg_payloads[i].size();
-            data_off += (DWORD)dbg_payloads[i].size();
+            data_off = next_off;
         } else {
             dbg_dirs[i].PointerToRawData = 0;
             dbg_dirs[i].SizeOfData = 0;
@@ -2386,9 +2413,8 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
         dbg_blob.insert(dbg_blob.end(), bp, bp + n);
     };
     append_raw(&hdr, sizeof hdr);
-    uint64_t sec_table_off = pe.opt_off + rd16(li.MappedAddress + pe.e_lfanew + 20u);
-    if (sec_table_off + pe.sections.size() * 40u <= li.SizeOfImage)
-        append_raw(li.MappedAddress + sec_table_off, pe.sections.size() * 40u);
+    if (sec_bytes)
+        append_raw(li.MappedAddress + sec_table_off, sec_bytes);
     for (const auto &d : dbg_dirs) append_raw(&d, sizeof d);
     for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
 

@@ -190,10 +190,12 @@ const IMAGE_NT_HEADERS *nt_of(const void *base)
 const void *dir_data(const void *base, int which, DWORD *size)
 {
     const IMAGE_NT_HEADERS *nt = nt_of(base);
-    if (!nt || (DWORD)which >= nt->OptionalHeader.NumberOfRvaAndSizes) return nullptr;
+    if (!nt || which < 0 || (DWORD)which >= 16u || (DWORD)which >= nt->OptionalHeader.NumberOfRvaAndSizes) return nullptr;
     const IMAGE_DATA_DIRECTORY &d = nt->OptionalHeader.DataDirectory[which];
     if (!d.VirtualAddress || !d.Size) return nullptr;
-    const uint8_t *ptr = (const uint8_t *)base + d.VirtualAddress;
+    uintptr_t addr = 0;
+    if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)d.VirtualAddress, &addr)) return nullptr;
+    const uint8_t *ptr = (const uint8_t *)addr;
     if (!tt_mem_readable(ptr, std::min<DWORD>(d.Size, 64u))) return nullptr;
     if (size) *size = d.Size;
     return ptr;
@@ -262,11 +264,24 @@ module_info *module_at(sym_process *p, DWORD64 addr)
 }
 bool wild_match(const char *pat, const char *s)
 {
-    if (!*pat) return !*s;
-    if (*pat == '*') { for (; ; s++) { if (wild_match(pat + 1, s)) return true; if (!*s) return false; } }
-    if (!*s) return false;
-    if (*pat != '?' && tolower((unsigned char)*pat) != tolower((unsigned char)*s)) return false;
-    return wild_match(pat + 1, s + 1);
+    const char *star_p = nullptr, *star_s = nullptr;
+    while (*s) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            star_p = pat;
+            star_s = s;
+        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*s)) {
+            pat++;
+            s++;
+        } else if (star_p) {
+            pat = star_p;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (*pat == '*') pat++;
+    return !*pat;
 }
 /* the symbol at or before addr: from the module's exports, or a builtin function's own entry point */
 bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWORD64 *modbase, ULONG *sym_idx = nullptr)
@@ -3006,25 +3021,22 @@ static WINAPI BOOL tt_SymRegisterFunctionEntryCallback(HANDLE process, void *cb,
 
 /* ------------------------------------------------------------------ Additional dbghelp symbol, type, line, scope, and symsrv APIs */
 
-static bool sym_match_impl(const char *s, const char *p, bool case_sens, int depth = 0)
+static bool sym_match_impl(const char *s, const char *p, bool case_sens)
 {
-    if (depth > 256) return false;
-    while (*p) {
+    const char *star_p = nullptr, *star_s = nullptr;
+    while (*s) {
         if (*p == '*') {
             while (*p == '*') p++;
-            if (!*p) return true;
-            for (const char *q = s; ; q++) {
-                if (sym_match_impl(q, p, case_sens, depth + 1)) return true;
-                if (!*q) return false;
-            }
-        }
-        if (*p == '?') {
-            if (!*s) return false;
-            s++; p++;
+            star_p = p;
+            star_s = s;
             continue;
         }
-        if (*p == '[') {
-            if (!*s) return false;
+        bool matched = false;
+        const char *next_p = p;
+        if (*p == '?') {
+            matched = true;
+            next_p = p + 1;
+        } else if (*p == '[') {
             const char *end = strchr(p + 1, ']');
             if (end) {
                 bool neg = (p[1] == '!' || p[1] == '^');
@@ -3043,18 +3055,32 @@ static bool sym_match_impl(const char *s, const char *p, bool case_sens, int dep
                     }
                 }
                 if (neg) hit = !hit;
-                if (!hit) return false;
-                s++; p = end + 1;
-                continue;
+                if (hit) {
+                    matched = true;
+                    next_p = end + 1;
+                }
+            } else {
+                unsigned char a = (unsigned char)(case_sens ? *s : tolower((unsigned char)*s));
+                unsigned char b = (unsigned char)(case_sens ? *p : tolower((unsigned char)*p));
+                if (a == b) { matched = true; next_p = p + 1; }
             }
+        } else if (*p) {
+            unsigned char a = (unsigned char)(case_sens ? *s : tolower((unsigned char)*s));
+            unsigned char b = (unsigned char)(case_sens ? *p : tolower((unsigned char)*p));
+            if (a == b) { matched = true; next_p = p + 1; }
         }
-        if (!*s) return false;
-        unsigned char a = (unsigned char)(case_sens ? *s : tolower((unsigned char)*s));
-        unsigned char b = (unsigned char)(case_sens ? *p : tolower((unsigned char)*p));
-        if (a != b) return false;
-        s++; p++;
+        if (matched) {
+            s++;
+            p = next_p;
+        } else if (star_p) {
+            p = star_p;
+            s = ++star_s;
+        } else {
+            return false;
+        }
     }
-    return *s == '\0';
+    while (*p == '*') p++;
+    return *p == '\0';
 }
 
 static WINAPI BOOL tt_SymMatchStringA(const char *str, const char *expr, BOOL case_sens)
@@ -3386,7 +3412,7 @@ static BOOL enum_types_t(HANDLE process, ULONG64 base, const char *mask, enum_sy
         buf.si.Size = h.size;
         buf.si.ModBase = h.modbase;
         buf.si.Tag = h.tag;
-        buf.si.NameLen = (ULONG)h.name.size();
+        buf.si.NameLen = (ULONG)std::min<size_t>(h.name.size(), 511u);
         put(buf.si.Name, h.name, 512);
         if (!cb(&buf.si, h.size, ctx)) break;
     }
@@ -3554,7 +3580,7 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
         buf.si.Value = h.addr;
         buf.si.Address = h.addr;
         buf.si.Tag = h.tag;
-        buf.si.NameLen = (ULONG)h.name.size();
+        buf.si.NameLen = (ULONG)std::min<size_t>(h.name.size(), 511u);
         put(buf.si.Name, h.name, 512);
         if (!cb(&buf.si, h.size, ctx)) break;
     }
@@ -3767,8 +3793,14 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
                 if (opt_off <= fsz && opt_sz <= fsz - opt_off && opt_sz >= 2) {
                     uint16_t magic = 0;
                     memcpy(&magic, b + opt_off, 2);
-                    size_t dd_off = (magic == 0x20B) ? (opt_off + 112) : (magic == 0x10B ? (opt_off + 96) : fsz);
-                    if (dd_off + 7 * 8 <= opt_off + opt_sz && dd_off + 7 * 8 <= fsz) {
+                    size_t min_opt = (magic == 0x20B) ? 168u : (magic == 0x10B ? 152u : (size_t)-1);
+                    uint32_t num_rva = 0;
+                    if (opt_sz >= min_opt) {
+                        size_t nrva_off = opt_off + (magic == 0x20B ? 108u : 92u);
+                        memcpy(&num_rva, b + nrva_off, 4);
+                    }
+                    if (num_rva > 6) {
+                        size_t dd_off = opt_off + (magic == 0x20B ? 112u : 96u);
                         uint32_t dbg_rva = 0, dbg_sz = 0;
                         memcpy(&dbg_rva, b + dd_off + 6 * 8, 4);
                         memcpy(&dbg_sz, b + dd_off + 6 * 8 + 4, 4);
@@ -3782,8 +3814,10 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
                                 memcpy(&raw_sz, b + sh + 16, 4);
                                 memcpy(&raw_ptr, b + sh + 20, 4);
                                 if (rva >= va && rva - va < raw_sz) {
-                                    foff = (size_t)raw_ptr + (rva - va);
-                                    return foff < fsz;
+                                    uint64_t foff64 = (uint64_t)raw_ptr + (uint64_t)(rva - va);
+                                    if (foff64 >= fsz) return false;
+                                    foff = (size_t)foff64;
+                                    return true;
                                 }
                             }
                             return false;
