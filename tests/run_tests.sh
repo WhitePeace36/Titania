@@ -1734,6 +1734,7 @@ run "p2_inst_440 (setupapi 73 remaining exports, updspapi 74 exports, advpack 81
 run "p2_diag_441 (faultrep, wimgapi, sxs, mstask, mspatcha, pdh Vb*, rstrtmgr RmReserveHeap, dbghelp, imagehlp, msi)" "P2 DIAG 441 OK" env TITANIA_STRICT=1 ../titania p2_diag_441.exe
 run "p3_shell32_444 (shell32 202 REAL-Wine closure: PIDLs, IShellFolder2, IShellItem2/Array, CIDA, env subst, paths, drives, recycle bin, SHReg/SHPropStg, IImageList, menus/views, ChangeNotify lock, settings/localized/links)" "P3_SHELL32_444 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_shell32_444.exe
 run "p3_kernel_sat_445 (esent, mscms, atl/Registrar, atlthunk W^X, powrprof, icu/icuuc/icuin, userenv, version, winsta, vssapi, tbs, virtdisk, cldapi, vdmdbg, srclient, wofutil)" "P3_KERNEL_SAT_445 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_kernel_sat_445.exe
+run "p3_ui_core_446 (msftedit/riched20 CreateTextServices + IIDs, user32 112, gdi32 46, imm32 62, uxtheme 36, dwmapi 13, comctl32 16, usp10 3, msimg32 2)" "P3_UI_CORE_446 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_ui_core_446.exe
 par_group msi
 #@ wixl
 if want wixl; then

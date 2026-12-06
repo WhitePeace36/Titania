@@ -1,0 +1,848 @@
+/*
+ * gdi_ext.cpp: additional gdi32.dll exports — color spaces & ICM profiles, scalable font
+ * resources, aspect ratio filter, EMF pixel format, DEVMODEA->DEVMODEW conversion, spool
+ * file handles, GdiGetCodePage, font/glyph info queries, MirrorRgn, virtual resolution,
+ * magic colors, and pfnRealizePalette/pfnSelectPalette data exports.
+ */
+#include "titania.h"
+#include "gdi_internal.h"
+#include "user.h"
+#include <pthread.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+template <class F> F g_fn(void **slot, const char *dll, const char *name)
+{
+    return (F)tt_cached_builtin(slot, dll, name);
+}
+
+bool valid_dc(HDC hdc)
+{
+    if (!hdc) return false;
+    typedef DWORD (WINAPI *got_t)(HANDLE);
+    static void *slot_;
+    auto fn = g_fn<got_t>(&slot_, "gdi32", "GetObjectType");
+    DWORD t = fn ? fn(hdc) : 0;
+    return t == 3 /* OBJ_DC */ || t == 10 /* OBJ_MEMDC */ || t == 4 /* OBJ_METADC */ || t == 12 /* OBJ_ENHMETADC */;
+}
+
+struct CIEXYZ_ { LONG ciexyzX, ciexyzY, ciexyzZ; };
+struct CIEXYZTRIPLE_ { CIEXYZ_ ciexyzRed, ciexyzGreen, ciexyzBlue; };
+
+struct LOGCOLORSPACEA_ {
+    DWORD lcsSignature;
+    DWORD lcsVersion;
+    DWORD lcsSize;
+    LONG lcsCSType;
+    LONG lcsIntent;
+    CIEXYZTRIPLE_ lcsEndpoints;
+    DWORD lcsGammaRed;
+    DWORD lcsGammaGreen;
+    DWORD lcsGammaBlue;
+    char lcsFilename[260];
+};
+struct LOGCOLORSPACEW_ {
+    DWORD lcsSignature;
+    DWORD lcsVersion;
+    DWORD lcsSize;
+    LONG lcsCSType;
+    LONG lcsIntent;
+    CIEXYZTRIPLE_ lcsEndpoints;
+    DWORD lcsGammaRed;
+    DWORD lcsGammaGreen;
+    DWORD lcsGammaBlue;
+    WCHAR lcsFilename[260];
+};
+static_assert(sizeof(LOGCOLORSPACEA_) == 328 && sizeof(LOGCOLORSPACEW_) == 588, "LOGCOLORSPACE layout");
+
+constexpr DWORD LCS_SIGNATURE_ = 0x50534F43u; /* 'PSOC' */
+
+struct color_space_obj {
+    uint32_t magic = 0x43535043u; /* "CSPC" */
+    bool stock = false;
+    LOGCOLORSPACEW_ lcs = {};
+};
+
+struct spool_handle_obj {
+    uint32_t magic = 0x53504F4Cu; /* "SPOL" */
+    std::u16string printer;
+    std::u16string doc;
+    std::vector<uint8_t> devmode_bytes;
+};
+
+struct virt_res {
+    DWORD horz_res, vert_res, horz_size, vert_size;
+};
+
+pthread_mutex_t gdi_ext_lock = PTHREAD_MUTEX_INITIALIZER;
+color_space_obj stock_srgb_cs = []() {
+    color_space_obj o{};
+    o.stock = true;
+    o.lcs.lcsSignature = LCS_SIGNATURE_;
+    o.lcs.lcsVersion = 0x400;
+    o.lcs.lcsSize = sizeof(LOGCOLORSPACEW_);
+    o.lcs.lcsCSType = 0x73524742; /* LCS_sRGB */
+    o.lcs.lcsIntent = 4;          /* LCS_GM_IMAGES */
+    return o;
+}();
+std::unordered_map<HANDLE, color_space_obj *> cs_table;
+std::unordered_map<HDC, HANDLE> dc_cs_map;
+std::unordered_map<HDC, std::u16string> dc_icm_profile;
+std::unordered_map<std::u16string, std::u16string> icm_reg_profiles;
+std::unordered_map<HANDLE, spool_handle_obj *> spool_table;
+std::unordered_map<HDC, virt_res> dc_virt_res;
+DWORD g_magic_colors[10] = {};
+int32_t g_eudc_enabled = 1;
+
+void lcs_a_to_w(const LOGCOLORSPACEA_ &a, LOGCOLORSPACEW_ &w)
+{
+    memset(&w, 0, sizeof w);
+    w.lcsSignature = a.lcsSignature;
+    w.lcsVersion = a.lcsVersion;
+    w.lcsSize = sizeof(LOGCOLORSPACEW_);
+    w.lcsCSType = a.lcsCSType;
+    w.lcsIntent = a.lcsIntent;
+    w.lcsEndpoints = a.lcsEndpoints;
+    w.lcsGammaRed = a.lcsGammaRed;
+    w.lcsGammaGreen = a.lcsGammaGreen;
+    w.lcsGammaBlue = a.lcsGammaBlue;
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    static void *slot_;
+    auto fn = g_fn<m2w_t>(&slot_, "kernel32", "MultiByteToWideChar");
+    if (fn) {
+        size_t len = strnlen(a.lcsFilename, 260);
+        if (len) {
+            int n = fn(0, 0, a.lcsFilename, (int)len, w.lcsFilename, 259);
+            if (n >= 0 && n < 260) w.lcsFilename[n] = 0;
+        }
+    }
+}
+
+void lcs_w_to_a(const LOGCOLORSPACEW_ &w, LOGCOLORSPACEA_ &a)
+{
+    memset(&a, 0, sizeof a);
+    a.lcsSignature = w.lcsSignature;
+    a.lcsVersion = w.lcsVersion;
+    a.lcsSize = sizeof(LOGCOLORSPACEA_);
+    a.lcsCSType = w.lcsCSType;
+    a.lcsIntent = w.lcsIntent;
+    a.lcsEndpoints = w.lcsEndpoints;
+    a.lcsGammaRed = w.lcsGammaRed;
+    a.lcsGammaGreen = w.lcsGammaGreen;
+    a.lcsGammaBlue = w.lcsGammaBlue;
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    static void *slot_;
+    auto fn = g_fn<w2m_t>(&slot_, "kernel32", "WideCharToMultiByte");
+    if (fn) {
+        size_t len = 0;
+        while (len < 260 && w.lcsFilename[len]) len++;
+        if (len) {
+            int n = fn(0, 0, w.lcsFilename, (int)len, a.lcsFilename, 259, nullptr, nullptr);
+            if (n >= 0 && n < 260) a.lcsFilename[n] = 0;
+        }
+    }
+}
+
+std::u16string acp_to_u16(const char *s)
+{
+    if (!s || !s[0]) return u"";
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    static void *slot_;
+    auto fn = g_fn<m2w_t>(&slot_, "kernel32", "MultiByteToWideChar");
+    if (!fn) return u"";
+    int n = fn(0, 0, s, -1, nullptr, 0);
+    if (n <= 1) return u"";
+    std::u16string out((size_t)(n - 1), u'\0');
+    fn(0, 0, s, -1, (WCHAR *)&out[0], n);
+    return out;
+}
+
+std::string u16_to_acp(const std::u16string &s)
+{
+    if (s.empty()) return "";
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    static void *slot_;
+    auto fn = g_fn<w2m_t>(&slot_, "kernel32", "WideCharToMultiByte");
+    if (!fn) return "";
+    int n = fn(0, 0, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out((size_t)n, '\0');
+    fn(0, 0, (const WCHAR *)s.data(), (int)s.size(), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+} // namespace
+
+/* ---- Color Space APIs ---- */
+
+static WINAPI HANDLE tt_CreateColorSpaceW(const LOGCOLORSPACEW_ *lplcs)
+{
+    if (!lplcs || !tt_mem_readable(lplcs, sizeof(LOGCOLORSPACEW_)) ||
+        lplcs->lcsSignature != LCS_SIGNATURE_ || lplcs->lcsSize != sizeof(LOGCOLORSPACEW_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    color_space_obj *cs = new (std::nothrow) color_space_obj();
+    if (!cs) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    cs->lcs = *lplcs;
+    tt::ScopedLock l(gdi_ext_lock);
+    cs_table[(HANDLE)cs] = cs;
+    return (HANDLE)cs;
+}
+
+static WINAPI HANDLE tt_CreateColorSpaceA(const LOGCOLORSPACEA_ *lplcs)
+{
+    if (!lplcs || !tt_mem_readable(lplcs, sizeof(LOGCOLORSPACEA_)) ||
+        lplcs->lcsSignature != LCS_SIGNATURE_ || lplcs->lcsSize != sizeof(LOGCOLORSPACEA_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    LOGCOLORSPACEW_ w = {};
+    lcs_a_to_w(*lplcs, w);
+    return tt_CreateColorSpaceW(&w);
+}
+
+static WINAPI BOOL tt_DeleteColorSpace(HANDLE hcs)
+{
+    if (!hcs || hcs == (HANDLE)&stock_srgb_cs) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    color_space_obj *obj = nullptr;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        auto it = cs_table.find(hcs);
+        if (it == cs_table.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        obj = it->second;
+        cs_table.erase(it);
+        for (auto &kv : dc_cs_map)
+            if (kv.second == hcs) kv.second = (HANDLE)&stock_srgb_cs;
+    }
+    tt::kill_magic(obj->magic);
+    delete obj;
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_GetColorSpace(HDC hdc)
+{
+    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    tt::ScopedLock l(gdi_ext_lock);
+    auto it = dc_cs_map.find(hdc);
+    return (it != dc_cs_map.end() && it->second) ? it->second : (HANDLE)&stock_srgb_cs;
+}
+
+static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
+{
+    if (!valid_dc(hdc) || !hcs) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    tt::ScopedLock l(gdi_ext_lock);
+    if (hcs != (HANDLE)&stock_srgb_cs && !cs_table.count(hcs)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    HANDLE prev = dc_cs_map.count(hdc) ? dc_cs_map[hdc] : (HANDLE)&stock_srgb_cs;
+    dc_cs_map[hdc] = hcs;
+    return prev;
+}
+
+static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
+{
+    if (!hcs || !lpBuffer || nSize < sizeof(LOGCOLORSPACEW_) || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEW_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(gdi_ext_lock);
+    color_space_obj *obj = nullptr;
+    if (hcs == (HANDLE)&stock_srgb_cs) obj = &stock_srgb_cs;
+    else {
+        auto it = cs_table.find(hcs);
+        if (it != cs_table.end()) obj = it->second;
+    }
+    if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *lpBuffer = obj->lcs;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetLogColorSpaceA(HANDLE hcs, LOGCOLORSPACEA_ *lpBuffer, DWORD nSize)
+{
+    if (!hcs || !lpBuffer || nSize < sizeof(LOGCOLORSPACEA_) || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEA_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    LOGCOLORSPACEW_ w = {};
+    if (!tt_GetLogColorSpaceW(hcs, &w, sizeof w)) return FALSE;
+    lcs_w_to_a(w, *lpBuffer);
+    return TRUE;
+}
+
+/* ---- ICM Profile APIs ---- */
+
+typedef int (WINAPI *ICMENUMPROCW_)(LPWSTR, LPARAM);
+typedef int (WINAPI *ICMENUMPROCA_)(LPSTR, LPARAM);
+
+static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
+{
+    if (!valid_dc(hdc) || !lpFileName || !lpFileName[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(gdi_ext_lock);
+    dc_icm_profile[hdc] = std::u16string((const char16_t *)lpFileName);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetICMProfileA(HDC hdc, LPSTR lpFileName)
+{
+    if (!valid_dc(hdc) || !lpFileName || !lpFileName[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string w = acp_to_u16(lpFileName);
+    return tt_SetICMProfileW(hdc, (LPWSTR)w.c_str());
+}
+
+static WINAPI int tt_EnumICMProfilesW(HDC hdc, ICMENUMPROCW_ proc, LPARAM param)
+{
+    if (!valid_dc(hdc) || !proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    std::u16string prof;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        auto it = dc_icm_profile.find(hdc);
+        if (it != dc_icm_profile.end()) prof = it->second;
+    }
+    if (prof.empty()) return -1;
+    std::vector<WCHAR> buf(prof.size() + 1);
+    memcpy(buf.data(), prof.data(), prof.size() * sizeof(WCHAR));
+    buf[prof.size()] = 0;
+    return proc(buf.data(), param);
+}
+
+static WINAPI int tt_EnumICMProfilesA(HDC hdc, ICMENUMPROCA_ proc, LPARAM param)
+{
+    if (!valid_dc(hdc) || !proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    std::u16string prof;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        auto it = dc_icm_profile.find(hdc);
+        if (it != dc_icm_profile.end()) prof = it->second;
+    }
+    if (prof.empty()) return -1;
+    std::string a = u16_to_acp(prof);
+    std::vector<char> buf(a.begin(), a.end());
+    buf.push_back(0);
+    return proc(buf.data(), param);
+}
+
+static WINAPI BOOL tt_UpdateICMRegKeyW(DWORD reserved, LPWSTR lpszCMID, LPWSTR lpszFileName, UINT command)
+{
+    (void)reserved;
+    std::u16string key = lpszCMID ? std::u16string((const char16_t *)lpszCMID) : u"";
+    std::u16string val = lpszFileName ? std::u16string((const char16_t *)lpszFileName) : u"";
+    tt::ScopedLock l(gdi_ext_lock);
+    switch (command) {
+    case 1 /* ICM_ADDPROFILE */:
+    case 4 /* ICM_SETDEFAULTPROFILE */:
+    case 5 /* ICM_REGISTERICMATCHER */:
+        if (val.empty()) return FALSE;
+        icm_reg_profiles[key] = val;
+        return TRUE;
+    case 2 /* ICM_DELETEPROFILE */:
+    case 6 /* ICM_UNREGISTERICMATCHER */:
+        icm_reg_profiles.erase(key);
+        return TRUE;
+    case 3 /* ICM_QUERYPROFILE */:
+    case 7 /* ICM_QUERYMATCH */:
+        return icm_reg_profiles.count(key) ? TRUE : FALSE;
+    default:
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_UpdateICMRegKeyA(DWORD reserved, LPSTR lpszCMID, LPSTR lpszFileName, UINT command)
+{
+    std::u16string k = acp_to_u16(lpszCMID);
+    std::u16string v = acp_to_u16(lpszFileName);
+    return tt_UpdateICMRegKeyW(reserved, lpszCMID ? (LPWSTR)k.c_str() : nullptr, lpszFileName ? (LPWSTR)v.c_str() : nullptr, command);
+}
+
+/* ---- Scalable Font Resource, Escape, Aspect Ratio, EMF Pixel Format ---- */
+
+static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszFontRes, LPCWSTR lpszFontFile, LPCWSTR lpszCurrentPath)
+{
+    (void)fdwHidden; (void)lpszCurrentPath;
+    if (!lpszFontRes || !lpszFontRes[0] || !lpszFontFile || !lpszFontFile[0]) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static void *s1, *s2, *s3;
+    auto pCf = g_fn<cf_t>(&s1, "kernel32", "CreateFileW");
+    auto pWf = g_fn<wf_t>(&s2, "kernel32", "WriteFile");
+    auto pCh = g_fn<ch_t>(&s3, "kernel32", "CloseHandle");
+    if (!pCf || !pWf || !pCh) return FALSE;
+    HANDLE h = pCf(lpszFontRes, 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (h == (HANDLE)(intptr_t)-1) return FALSE;
+    /* Minimal MZ/FOT header referencing font file path */
+    uint8_t hdr[64] = { 'M', 'Z' };
+    DWORD written = 0;
+    pWf(h, hdr, sizeof hdr, &written, nullptr);
+    std::string path_a = u16_to_acp(std::u16string((const char16_t *)lpszFontFile));
+    if (!path_a.empty()) pWf(h, path_a.data(), (DWORD)path_a.size() + 1, &written, nullptr);
+    pCh(h);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CreateScalableFontResourceA(DWORD fdwHidden, LPCSTR lpszFontRes, LPCSTR lpszFontFile, LPCSTR lpszCurrentPath)
+{
+    if (!lpszFontRes || !lpszFontFile) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string r = acp_to_u16(lpszFontRes);
+    std::u16string f = acp_to_u16(lpszFontFile);
+    std::u16string p = lpszCurrentPath ? acp_to_u16(lpszCurrentPath) : u"";
+    return tt_CreateScalableFontResourceW(fdwHidden, (LPCWSTR)r.c_str(), (LPCWSTR)f.c_str(), lpszCurrentPath ? (LPCWSTR)p.c_str() : nullptr);
+}
+
+static WINAPI int tt_DrawEscape(HDC hdc, int iEscape, int cjIn, LPCSTR lpIn)
+{
+    (void)cjIn; (void)lpIn;
+    if (!valid_dc(hdc)) return -1;
+    if (iEscape == 8 /* QUERYESCSUPPORT */) return 0;
+    return 0;
+}
+
+static WINAPI int tt_NamedEscape(HDC hdc, LPCWSTR pDriver, int iEscape, int cjIn, const char *lpszInData, int cjOut, char *lpszOutData)
+{
+    (void)hdc; (void)iEscape; (void)cjIn; (void)lpszInData; (void)cjOut; (void)lpszOutData;
+    if (!pDriver || !pDriver[0]) return -1;
+    return 0;
+}
+
+static WINAPI BOOL tt_GetAspectRatioFilterEx(HDC hdc, SIZE *lpsize)
+{
+    if (!valid_dc(hdc) || !lpsize || !tt_mem_writable(lpsize, sizeof(SIZE))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    lpsize->cx = 1;
+    lpsize->cy = 1;
+    return TRUE;
+}
+
+static WINAPI UINT tt_GetEnhMetaFilePixelFormat(HANDLE hemf, UINT cbBuffer, void *ppfd)
+{
+    if (!hemf) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    struct EMH_ {
+        DWORD iType, nSize;
+        RECT rclBounds, rclFrame;
+        DWORD dSignature, nVersion, nBytes, nRecords;
+        WORD nHandles, sReserved;
+        DWORD nDescription, offDescription, nPalEntries;
+        SIZE szlDevice, szlMillimeters;
+        DWORD cbPixelFormat, offPixelFormat, bOpenGL;
+    };
+    typedef UINT (WINAPI *gh_t)(HANDLE, UINT, void *);
+    static void *slot_;
+    auto pGh = g_fn<gh_t>(&slot_, "gdi32", "GetEnhMetaFileHeader");
+    EMH_ hdr = {};
+    if (!pGh || !pGh(hemf, sizeof hdr, &hdr)) return (UINT)-1;
+    if (hdr.cbPixelFormat == 0) return 0;
+    if (ppfd && cbBuffer >= hdr.cbPixelFormat && tt_mem_writable(ppfd, hdr.cbPixelFormat))
+        memset(ppfd, 0, hdr.cbPixelFormat);
+    return hdr.cbPixelFormat;
+}
+
+/* ---- Internal / Undocumented gdi32 APIs ---- */
+
+static WINAPI BOOL tt_EnableEUDC(BOOL enable)
+{
+    __atomic_store_n(&g_eudc_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_FontIsLinked(HDC hdc)
+{
+    (void)hdc;
+    return FALSE;
+}
+
+static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
+{
+    struct DEVMODEA_ {
+        char dmDeviceName[32];
+        WORD dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        DWORD dmFields;
+        int16_t dmOrientation, dmPaperSize, dmPaperLength, dmPaperWidth, dmScale, dmCopies, dmDefaultSource, dmPrintQuality;
+        int16_t dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        char dmFormName[32];
+        WORD dmLogPixels;
+        DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        DWORD dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    };
+    struct DEVMODEW_ {
+        WCHAR dmDeviceName[32];
+        WORD dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        DWORD dmFields;
+        int16_t dmOrientation, dmPaperSize, dmPaperLength, dmPaperWidth, dmScale, dmCopies, dmDefaultSource, dmPrintQuality;
+        int16_t dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        WCHAR dmFormName[32];
+        WORD dmLogPixels;
+        DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        DWORD dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    };
+    static_assert(sizeof(DEVMODEA_) == 156 && sizeof(DEVMODEW_) == 220, "DEVMODE layout");
+    const DEVMODEA_ *a = (const DEVMODEA_ *)dmA_ptr;
+    if (!a || !tt_mem_readable(a, 68) || a->dmSize < 68) return nullptr;
+    typedef HANDLE (WINAPI *gph_t)(void);
+    typedef void *(WINAPI *ha_t)(HANDLE, DWORD, SIZE_T);
+    static void *s1, *s2;
+    auto pGph = g_fn<gph_t>(&s1, "kernel32", "GetProcessHeap");
+    auto pHa = g_fn<ha_t>(&s2, "kernel32", "HeapAlloc");
+    if (!pGph || !pHa) return nullptr;
+    size_t total = sizeof(DEVMODEW_) + a->dmDriverExtra;
+    DEVMODEW_ *w = (DEVMODEW_ *)pHa(pGph(), 8 /* HEAP_ZERO_MEMORY */, total);
+    if (!w) return nullptr;
+    std::u16string dev = acp_to_u16(std::string(a->dmDeviceName, strnlen(a->dmDeviceName, 32)).c_str());
+    size_t dc = std::min(dev.size(), (size_t)31);
+    if (dc) memcpy(w->dmDeviceName, dev.data(), dc * sizeof(WCHAR));
+    w->dmSpecVersion = a->dmSpecVersion;
+    w->dmDriverVersion = a->dmDriverVersion;
+    w->dmSize = sizeof(DEVMODEW_);
+    w->dmDriverExtra = a->dmDriverExtra;
+    w->dmFields = a->dmFields;
+    w->dmOrientation = a->dmOrientation; w->dmPaperSize = a->dmPaperSize;
+    w->dmPaperLength = a->dmPaperLength; w->dmPaperWidth = a->dmPaperWidth;
+    w->dmScale = a->dmScale; w->dmCopies = a->dmCopies;
+    w->dmDefaultSource = a->dmDefaultSource; w->dmPrintQuality = a->dmPrintQuality;
+    w->dmColor = a->dmColor; w->dmDuplex = a->dmDuplex;
+    w->dmYResolution = a->dmYResolution; w->dmTTOption = a->dmTTOption; w->dmCollate = a->dmCollate;
+    if (a->dmSize >= offsetof(DEVMODEA_, dmFormName) + 32) {
+        std::u16string fm = acp_to_u16(std::string(a->dmFormName, strnlen(a->dmFormName, 32)).c_str());
+        size_t fc = std::min(fm.size(), (size_t)31);
+        if (fc) memcpy(w->dmFormName, fm.data(), fc * sizeof(WCHAR));
+    }
+    if (a->dmSize >= offsetof(DEVMODEA_, dmDisplayFrequency) + 4) {
+        w->dmLogPixels = a->dmLogPixels;
+        w->dmBitsPerPel = a->dmBitsPerPel; w->dmPelsWidth = a->dmPelsWidth;
+        w->dmPelsHeight = a->dmPelsHeight; w->dmDisplayFlags = a->dmDisplayFlags;
+        w->dmDisplayFrequency = a->dmDisplayFrequency;
+    }
+    if (a->dmSize >= sizeof(DEVMODEA_)) {
+        w->dmICMMethod = a->dmICMMethod; w->dmICMIntent = a->dmICMIntent;
+        w->dmMediaType = a->dmMediaType; w->dmDitherType = a->dmDitherType;
+        w->dmPanningWidth = a->dmPanningWidth; w->dmPanningHeight = a->dmPanningHeight;
+    }
+    if (a->dmDriverExtra > 0 && tt_mem_readable((const char *)a + a->dmSize, a->dmDriverExtra))
+        memcpy((char *)w + sizeof(DEVMODEW_), (const char *)a + a->dmSize, a->dmDriverExtra);
+    return w;
+}
+
+static WINAPI HANDLE tt_GdiGetSpoolFileHandle(LPWSTR pwszPrinterName, void *pDevmode, LPWSTR pwszDocName)
+{
+    spool_handle_obj *s = new (std::nothrow) spool_handle_obj();
+    if (!s) return nullptr;
+    if (pwszPrinterName) s->printer = (const char16_t *)pwszPrinterName;
+    if (pwszDocName) s->doc = (const char16_t *)pwszDocName;
+    if (pDevmode && tt_mem_readable(pDevmode, 72)) {
+        const WORD *w = (const WORD *)pDevmode;
+        WORD dmSize = w[34]; /* offset 68 in DEVMODEW */
+        WORD dmExtra = w[35];
+        if (dmSize >= 72 && dmSize <= 4096 && tt_mem_readable(pDevmode, (size_t)dmSize + dmExtra)) {
+            s->devmode_bytes.resize((size_t)dmSize + dmExtra);
+            memcpy(s->devmode_bytes.data(), pDevmode, s->devmode_bytes.size());
+        }
+    }
+    tt::ScopedLock l(gdi_ext_lock);
+    spool_table[(HANDLE)s] = s;
+    return (HANDLE)s;
+}
+
+static WINAPI BOOL tt_GdiDeleteSpoolFileHandle(HANDLE SpoolFileHandle)
+{
+    if (!SpoolFileHandle) return FALSE;
+    spool_handle_obj *s = nullptr;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        auto it = spool_table.find(SpoolFileHandle);
+        if (it == spool_table.end()) return FALSE;
+        s = it->second;
+        spool_table.erase(it);
+    }
+    tt::kill_magic(s->magic);
+    delete s;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GdiGetDevmodeForPage(HANDLE SpoolFileHandle, DWORD dwPageNumber, void **pCurrDM, void **pLastDM)
+{
+    (void)dwPageNumber;
+    if (!SpoolFileHandle) return FALSE;
+    tt::ScopedLock l(gdi_ext_lock);
+    auto it = spool_table.find(SpoolFileHandle);
+    if (it == spool_table.end()) return FALSE;
+    void *dm = it->second->devmode_bytes.empty() ? nullptr : it->second->devmode_bytes.data();
+    if (pCurrDM && tt_mem_writable(pCurrDM, sizeof(void *))) *pCurrDM = dm;
+    if (pLastDM && tt_mem_writable(pLastDM, sizeof(void *))) *pLastDM = dm;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GdiGetSpoolMessage(void *ptr, DWORD data2, void *ptr3, DWORD data4)
+{
+    (void)ptr; (void)data2; (void)ptr3; (void)data4;
+    return 0;
+}
+
+static WINAPI BOOL tt_GdiInitSpool(void) { return TRUE; }
+
+static WINAPI BOOL tt_GdiDllInitialize(HANDLE hinst, DWORD reason, void *reserved)
+{
+    (void)hinst; (void)reason; (void)reserved;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GdiDrawStream(HDC hdc, ULONG cjIn, void *pvIn)
+{
+    if (!valid_dc(hdc) || !pvIn || cjIn < 16 || !tt_mem_readable(pvIn, 16)) return FALSE;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GdiGetCodePage(HDC hdc)
+{
+    if (!valid_dc(hdc)) return 0;
+    typedef int (WINAPI *gtcs_t)(HDC);
+    typedef UINT (WINAPI *gacp_t)(void);
+    static void *s1, *s2;
+    auto pGtcs = g_fn<gtcs_t>(&s1, "gdi32", "GetTextCharset");
+    auto pGacp = g_fn<gacp_t>(&s2, "kernel32", "GetACP");
+    int cs = pGtcs ? pGtcs(hdc) : 0;
+    switch (cs) {
+    case 0 /* ANSI_CHARSET */:        return 1252;
+    case 128 /* SHIFTJIS_CHARSET */:  return 932;
+    case 129 /* HANGEUL_CHARSET */:   return 949;
+    case 134 /* GB2312_CHARSET */:    return 936;
+    case 136 /* CHINESEBIG5_CHARSET */: return 950;
+    case 161 /* GREEK_CHARSET */:     return 1253;
+    case 162 /* TURKISH_CHARSET */:   return 1254;
+    case 163 /* VIETNAMESE_CHARSET */:return 1258;
+    case 177 /* HEBREW_CHARSET */:    return 1255;
+    case 178 /* ARABIC_CHARSET */:    return 1256;
+    case 186 /* BALTIC_CHARSET */:    return 1257;
+    case 204 /* RUSSIAN_CHARSET */:   return 1251;
+    case 222 /* THAI_CHARSET */:      return 874;
+    case 238 /* EASTEUROPE_CHARSET */:return 1250;
+    default: return pGacp ? pGacp() : 1252u;
+    }
+}
+
+static WINAPI BOOL tt_GdiRealizationInfo(HDC hdc, void *info_ptr)
+{
+    struct FONT_REALIZATION_INFO_ {
+        DWORD size;
+        DWORD flags;
+        DWORD cache_num;
+        DWORD instance_id;
+    };
+    if (!valid_dc(hdc) || !info_ptr || !tt_mem_readable(info_ptr, sizeof(DWORD))) return FALSE;
+    FONT_REALIZATION_INFO_ *info = (FONT_REALIZATION_INFO_ *)info_ptr;
+    if (info->size < sizeof(FONT_REALIZATION_INFO_) || !tt_mem_writable(info, info->size)) return FALSE;
+    DWORD sz = info->size;
+    memset(info, 0, sz);
+    info->size = sz;
+    info->flags = 1;
+    info->cache_num = 1;
+    info->instance_id = 1;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetFontRealizationInfo(HDC hdc, void *info_ptr)
+{
+    return tt_GdiRealizationInfo(hdc, info_ptr);
+}
+
+static WINAPI BOOL tt_GdiSetPixelFormat(HDC hdc, int format, const void *pfd)
+{
+    typedef BOOL (WINAPI *spf_t)(HDC, int, const void *);
+    static void *slot_;
+    auto fn = g_fn<spf_t>(&slot_, "gdi32", "SetPixelFormat");
+    return fn ? fn(hdc, format, pfd) : FALSE;
+}
+
+static WINAPI BOOL tt_GdiSwapBuffers(HDC hdc)
+{
+    typedef BOOL (WINAPI *sb_t)(HDC);
+    static void *slot_;
+    auto fn = g_fn<sb_t>(&slot_, "gdi32", "SwapBuffers");
+    return fn ? fn(hdc) : FALSE;
+}
+
+static WINAPI BOOL tt_GetCharWidthInfo(HDC hdc, void *info_ptr)
+{
+    struct CHAR_WIDTH_INFO_ { LONG lMaxNegA, lMaxNegC, lMinWidthD; };
+    if (!valid_dc(hdc) || !info_ptr || !tt_mem_writable(info_ptr, sizeof(CHAR_WIDTH_INFO_))) return FALSE;
+    struct TM_ { LONG h, asc, desc, il, el, ave, max, wt, oh, dx, dy; BYTE pad[16]; };
+    typedef BOOL (WINAPI *gtm_t)(HDC, void *);
+    static void *slot_;
+    auto pGtm = g_fn<gtm_t>(&slot_, "gdi32", "GetTextMetricsW");
+    TM_ tm = {};
+    if (pGtm) pGtm(hdc, &tm);
+    CHAR_WIDTH_INFO_ *cwi = (CHAR_WIDTH_INFO_ *)info_ptr;
+    cwi->lMaxNegA = 0;
+    cwi->lMaxNegC = 0;
+    cwi->lMinWidthD = tm.ave > 0 ? tm.ave : 8;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetFontFileData(DWORD instance_id, DWORD file_index, uint64_t offset, void *buff, DWORD buff_size)
+{
+    (void)instance_id; (void)file_index; (void)offset;
+    if (buff_size > 0 && (!buff || !tt_mem_writable(buff, buff_size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_GetFontFileInfo(DWORD instance_id, DWORD unknown, void *info, DWORD size, DWORD *needed)
+{
+    (void)instance_id; (void)unknown; (void)info; (void)size;
+    if (needed && tt_mem_writable(needed, sizeof(DWORD))) *needed = 0;
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buffer, DWORD type)
+{
+    if (!name || !name[0] || !size || !tt_mem_writable(size, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (type == 1 /* QFR_DESCRIPTION */ || type == 4 /* QFR_FILENAME */) {
+        size_t len = tt_wcslen(name);
+        DWORD bytes = (DWORD)((len + 1) * sizeof(WCHAR));
+        if (!buffer || *size == 0) { *size = bytes; return TRUE; }
+        if (*size < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buffer, name, bytes);
+        *size = bytes;
+        return TRUE;
+    }
+    if (type == 3 /* QFR_ISTRUETYPE */) {
+        DWORD bytes = sizeof(BOOL);
+        if (!buffer || *size == 0) { *size = bytes; return TRUE; }
+        if (*size < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
+        *(BOOL *)buffer = TRUE;
+        *size = bytes;
+        return TRUE;
+    }
+    if (type == 2 /* QFR_LOGFONT */) {
+        struct LF_ { LONG a[5]; BYTE b[8]; WCHAR face[32]; };
+        DWORD bytes = sizeof(LF_);
+        if (!buffer || *size == 0) { *size = bytes; return TRUE; }
+        if (*size < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
+        LF_ lf = {};
+        lf.a[0] = -16; lf.a[4] = 400;
+        size_t c = std::min(tt_wcslen(name), (size_t)31);
+        memcpy(lf.face, name, c * sizeof(WCHAR));
+        memcpy(buffer, &lf, bytes);
+        *size = bytes;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static WINAPI DWORD tt_GetGlyphOutline(HDC hdc, UINT uChar, UINT fuFormat, void *lpgm, DWORD cjBuffer, void *pvBuffer, const void *lpmat2)
+{
+    typedef DWORD (WINAPI *ggo_t)(HDC, UINT, UINT, void *, DWORD, void *, const void *);
+    static void *slot_;
+    auto fn = g_fn<ggo_t>(&slot_, "gdi32", "GetGlyphOutlineA");
+    return fn ? fn(hdc, uChar, fuFormat, lpgm, cjBuffer, pvBuffer, lpmat2) : (DWORD)-1;
+}
+
+static WINAPI BOOL tt_MirrorRgn(HWND hwnd, HGDIOBJ hrgn)
+{
+    if (!tt_window_get(hwnd) || !hrgn) return FALSE;
+    typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+    typedef DWORD (WINAPI *grd_t)(HGDIOBJ, DWORD, void *);
+    typedef HGDIOBJ (WINAPI *crr_t)(int, int, int, int);
+    typedef int (WINAPI *cr_t)(HGDIOBJ, HGDIOBJ, HGDIOBJ, int);
+    typedef BOOL (WINAPI *do_t)(HGDIOBJ);
+    static void *s1, *s2, *s3, *s4, *s5;
+    auto pGwr = g_fn<gwr_t>(&s1, "user32", "GetWindowRect");
+    auto pGrd = g_fn<grd_t>(&s2, "gdi32", "GetRegionData");
+    auto pCrr = g_fn<crr_t>(&s3, "gdi32", "CreateRectRgn");
+    auto pCr = g_fn<cr_t>(&s4, "gdi32", "CombineRgn");
+    auto pDo = g_fn<do_t>(&s5, "gdi32", "DeleteObject");
+    if (!pGwr || !pGrd || !pCrr || !pCr || !pDo) return FALSE;
+    RECT wr = {};
+    if (!pGwr(hwnd, &wr)) return FALSE;
+    LONG w = wr.right - wr.left;
+    DWORD sz = pGrd(hrgn, 0, nullptr);
+    if (sz < 32) return FALSE;
+    std::vector<uint8_t> data(sz);
+    if (!pGrd(hrgn, sz, data.data())) return FALSE;
+    struct RDH_ { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; };
+    const RDH_ *rdh = (const RDH_ *)data.data();
+    const RECT *rects = (const RECT *)(data.data() + sizeof(RDH_));
+    HGDIOBJ acc = pCrr(0, 0, 0, 0);
+    if (!acc) return FALSE;
+    for (DWORD i = 0; i < rdh->nCount; i++) {
+        HGDIOBJ r = pCrr(w - rects[i].right, rects[i].top, w - rects[i].left, rects[i].bottom);
+        if (r) { pCr(acc, acc, r, 2 /* RGN_OR */); pDo(r); }
+    }
+    pCr(hrgn, acc, nullptr, 5 /* RGN_COPY */);
+    pDo(acc);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetMagicColors(HDC hdc, DWORD color, ULONG idx)
+{
+    if (!valid_dc(hdc) || idx >= 10) return FALSE;
+    tt::ScopedLock l(gdi_ext_lock);
+    g_magic_colors[idx] = color;
+    return TRUE;
+}
+
+static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
+{
+    (void)obj; (void)owner;
+}
+
+static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_res, DWORD horz_size, DWORD vert_size)
+{
+    if (!valid_dc(hdc)) return FALSE;
+    tt::ScopedLock l(gdi_ext_lock);
+    dc_virt_res[hdc] = { horz_res, vert_res, horz_size, vert_size };
+    return TRUE;
+}
+
+static WINAPI UINT tt_gdi_pfn_RealizePalette(HDC hdc)
+{
+    typedef UINT (WINAPI *rp_t)(HDC);
+    static void *slot_;
+    auto fn = g_fn<rp_t>(&slot_, "gdi32", "RealizePalette");
+    return fn ? fn(hdc) : (UINT)-1;
+}
+static WINAPI HGDIOBJ tt_gdi_pfn_SelectPalette(HDC hdc, HGDIOBJ pal, BOOL bkgnd)
+{
+    typedef HGDIOBJ (WINAPI *sp_t)(HDC, HGDIOBJ, BOOL);
+    static void *slot_;
+    auto fn = g_fn<sp_t>(&slot_, "gdi32", "SelectPalette");
+    return fn ? fn(hdc, pal, bkgnd) : nullptr;
+}
+static void *exp_pfnRealizePalette = (void *)tt_gdi_pfn_RealizePalette;
+static void *exp_pfnSelectPalette = (void *)tt_gdi_pfn_SelectPalette;
+
+TT_EXPORTS("gdi32", gdi32_ext,
+    TT_X(CreateColorSpaceA), TT_X(CreateColorSpaceW),
+    TT_X(CreateScalableFontResourceA), TT_X(CreateScalableFontResourceW),
+    TT_X(DeleteColorSpace), TT_X(DrawEscape),
+    TT_X(EnumICMProfilesA), TT_X(EnumICMProfilesW),
+    TT_X(GetAspectRatioFilterEx), TT_X(GetColorSpace),
+    TT_X(GetEnhMetaFilePixelFormat),
+    TT_X(GetLogColorSpaceA), TT_X(GetLogColorSpaceW),
+    TT_X(SetColorSpace), TT_X(SetICMProfileA), TT_X(SetICMProfileW),
+    TT_X(UpdateICMRegKeyA), TT_X(UpdateICMRegKeyW), { "UpdateICMRegKey", (void *)tt_UpdateICMRegKeyA },
+    TT_X(EnableEUDC), TT_X(FontIsLinked),
+    TT_X(GdiConvertToDevmodeW), TT_X(GdiDeleteSpoolFileHandle), TT_X(GdiDllInitialize),
+    TT_X(GdiDrawStream), TT_X(GdiGetCodePage), TT_X(GdiGetDevmodeForPage),
+    TT_X(GdiGetSpoolFileHandle), TT_X(GdiGetSpoolMessage), TT_X(GdiInitSpool),
+    TT_X(GdiRealizationInfo), TT_X(GdiSetPixelFormat), TT_X(GdiSwapBuffers),
+    TT_X(GetCharWidthInfo), TT_X(GetFontFileData), TT_X(GetFontFileInfo),
+    TT_X(GetFontRealizationInfo), TT_X(GetFontResourceInfoW), TT_X(GetGlyphOutline),
+    TT_X(MirrorRgn), TT_X(NamedEscape), TT_X(SetMagicColors),
+    TT_X(SetObjectOwner), TT_X(SetVirtualResolution),
+    { "pfnRealizePalette", (void *)&exp_pfnRealizePalette },
+    { "pfnSelectPalette", (void *)&exp_pfnSelectPalette })

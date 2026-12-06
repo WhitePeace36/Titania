@@ -114,11 +114,11 @@ static void test_classes(void)
     h = CreateWindowExA(0, "RichEdit", "1.0", WS_CHILD | ES_MULTILINE, 0, 0, 100, 40, parent, NULL, NULL, NULL);
     CHECK(h != NULL);
     DestroyWindow(h);
-    /* CreateTextServices: windowless rich edit is not available (an honest failure, not a fake object) */
+    /* CreateTextServices: NULL host returns E_POINTER and zeroes *unk (full windowless ITextServices tested in p3_ui_core_446) */
     HRESULT (WINAPI *cts)(IUnknown *, void *, IUnknown **) = (void *)GetProcAddress(m, "CreateTextServices");
     CHECK(cts != NULL);
     IUnknown *unk = (IUnknown *)1;
-    if (cts) { CHECK(cts(NULL, NULL, &unk) == E_NOTIMPL); CHECK(unk == NULL); }
+    if (cts) { CHECK(cts(NULL, NULL, &unk) == E_POINTER); CHECK(unk == NULL); }
     /* a function riched20 does not have */
     CHECK(GetProcAddress(m, "NoSuchRichEditFunction") == NULL);
 }

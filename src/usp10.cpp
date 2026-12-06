@@ -2251,8 +2251,33 @@ static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, con
     return S_OK;
 }
 
-/* undocumented helpers of the Windows XP era LPK */
+/* undocumented helpers of the Windows XP era LPK and Uniscribe memory allocators */
 static WINAPI BOOL tt_LpkPresent(void) { return TRUE; }
+static WINAPI HRESULT tt_UspAllocCache(int size, void **ptr)
+{
+    if (!ptr) return (HRESULT)0x80070057; /* E_INVALIDARG */
+    *ptr = nullptr;
+    if (size < 0) return (HRESULT)0x80070057;
+    void *p = calloc(1, size > 0 ? (size_t)size : 1u);
+    if (!p) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+    *ptr = p;
+    return S_OK;
+}
+static WINAPI HRESULT tt_UspAllocTemp(int size, void **ptr)
+{
+    if (!ptr) return (HRESULT)0x80070057;
+    *ptr = nullptr;
+    if (size < 0) return (HRESULT)0x80070057;
+    void *p = calloc(1, size > 0 ? (size_t)size : 1u);
+    if (!p) return (HRESULT)0x8007000E;
+    *ptr = p;
+    return S_OK;
+}
+static WINAPI HRESULT tt_UspFreeMem(void *ptr)
+{
+    free(ptr);
+    return S_OK;
+}
 
 TT_EXPORTS("usp10", usp10,
     TT_X(ScriptApplyDigitSubstitution), TT_X(ScriptApplyLogicalWidth), TT_X(ScriptBreak), TT_X(ScriptCPtoX), TT_X(ScriptCacheGetHeight),
@@ -2262,4 +2287,7 @@ TT_EXPORTS("usp10", usp10,
     TT_X(ScriptPlaceOpenType), TT_X(ScriptPositionSingleGlyph), TT_X(ScriptRecordDigitSubstitution), TT_X(ScriptShape), TT_X(ScriptShapeOpenType),
     TT_X(ScriptStringAnalyse), TT_X(ScriptStringCPtoX), TT_X(ScriptStringFree), TT_X(ScriptStringGetLogicalWidths), TT_X(ScriptStringGetOrder),
     TT_X(ScriptStringOut), TT_X(ScriptStringValidate), TT_X(ScriptStringXtoCP), TT_X(ScriptString_pLogAttr), TT_X(ScriptString_pSize),
-    TT_X(ScriptString_pcOutChars), TT_X(ScriptSubstituteSingleGlyph), TT_X(ScriptTextOut), TT_X(ScriptXtoCP), TT_X(LpkPresent))
+    TT_X(ScriptString_pcOutChars), TT_X(ScriptSubstituteSingleGlyph), TT_X(ScriptTextOut), TT_X(ScriptXtoCP), TT_X(LpkPresent),
+    TT_X(UspAllocCache), TT_X(UspAllocTemp), TT_X(UspFreeMem))
+TT_EXPORTS("gdi32", gdi32_usp,
+    TT_X(UspAllocCache), TT_X(UspAllocTemp), TT_X(UspFreeMem))

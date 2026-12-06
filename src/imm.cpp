@@ -46,27 +46,85 @@ constexpr DWORD ISC_SHOWUIALL = 0xC000000F;
 
 struct COMPOSITIONFORM_ { DWORD dwStyle; POINT ptCurrentPos; RECT rcArea; };
 struct CANDIDATEFORM_ { DWORD dwIndex, dwStyle; POINT ptCurrentPos; RECT rcArea; };
+struct LOGFONTA_ {
+    LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight;
+    BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily;
+    char lfFaceName[32];
+};
+struct LOGFONTW_ {
+    LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight;
+    BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily;
+    WCHAR lfFaceName[32];
+};
+struct INPUTCONTEXT_ {
+    HWND hWnd;
+    BOOL fOpen;
+    POINT ptStatusWndPos;
+    POINT ptSoftKbdPos;
+    DWORD fdwConversion;
+    DWORD fdwSentence;
+    union { LOGFONTA_ A; LOGFONTW_ W; } lfFont;
+    COMPOSITIONFORM_ cfCompForm;
+    CANDIDATEFORM_ cfCandForm[4];
+    HANDLE hCompStr;
+    HANDLE hCandInfo;
+    HANDLE hGuideLine;
+    HANDLE hPrivate;
+    DWORD dwNumMsgBuf;
+    HANDLE hMsgBuf;
+    DWORD fdwInit;
+    DWORD dwReserve[3];
+};
 
 struct imc {
     uint32_t magic = IMC_MAGIC;
     uint32_t refs = 1;   /* under imm_lock (live_imcs holds 1 until ImmDestroyContext) */
+    DWORD tid = 0;
+    uint32_t lock_count = 0;
     bool open = true, composing = false;
+    bool has_font = false, has_status_pos = false;
     std::u16string comp, result;
     int cursor = 0, target_begin = -1, target_end = -1, delta = 0;
     DWORD conversion = 1 /* IME_CMODE_NATIVE */, sentence = 8 /* IME_SMODE_PHRASEPREDICT */;
     COMPOSITIONFORM_ cf = {};
     CANDIDATEFORM_ cand[4] = {};
+    LOGFONTW_ font = {};
+    POINT status_pos = {};
+    UINT last_vk = 0;
+    INPUTCONTEXT_ ic = {};
+};
+struct imcc_block {
+    uint32_t magic = 0x43434D49u; /* "IMCC" */
+    uint32_t lock_count = 0;
+    DWORD size = 0;
+    void *data = nullptr;
+};
+struct reg_word {
+    DWORD hkl;
+    DWORD style;
+    std::u16string reading;
+    std::u16string word;
+};
+struct installed_ime {
+    std::u16string filename;
+    std::u16string desc;
 };
 pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 imc default_imc;
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
+std::unordered_set<imcc_block *> live_imccs;
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
+bool legacy_ime_disabled;
 std::unordered_set<DWORD> tsf_disabled_threads; /* ImmDisableTextFrameService */
 bool tsf_disabled_process;
 std::unordered_set<DWORD> registered_ime_hkls;  /* explicitly registered IME HKLs */
+std::unordered_map<DWORD, installed_ime> installed_imes;
+std::vector<reg_word> registered_words;
 std::unordered_map<DWORD, HWND> ime_windows;   /* ImmGetDefaultIMEWnd per thread */
+DWORD g_ctf_toolbar_state = 0;
+DWORD g_next_installed_hkl = 0xE0100409u;
 
 struct imc_ref {
     imc *c = nullptr;
@@ -263,6 +321,7 @@ static WINAPI BOOL tt_ImmReleaseContext(HWND h, void *himc) { (void)h; return (b
 static WINAPI void *tt_ImmCreateContext(void)
 {
     imc *c = new imc();
+    c->tid = current_tid();
     tt::ScopedLock l(imm_lock);
     live_imcs.insert(c);
     return c;
@@ -567,8 +626,34 @@ static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h)
     ime_windows[tid] = ime;
     return ime;
 }
-static WINAPI UINT tt_ImmGetIMEFileNameW(void *hkl, WCHAR *buf, UINT n) { (void)hkl; if (buf && n) buf[0] = 0; return 0; }
-static WINAPI UINT tt_ImmGetIMEFileNameA(void *hkl, char *buf, UINT n) { (void)hkl; if (buf && n) buf[0] = 0; return 0; }
+static WINAPI UINT tt_ImmGetIMEFileNameW(void *hkl, WCHAR *buf, UINT n)
+{
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    std::u16string name;
+    {
+        tt::ScopedLock l(imm_lock);
+        auto it = installed_imes.find(kl);
+        if (it != installed_imes.end()) name = it->second.filename;
+    }
+    if (name.empty()) { if (buf && n) buf[0] = 0; return 0; }
+    if (!buf || n == 0) return (UINT)name.size();
+    UINT copy = (UINT)std::min(name.size(), (size_t)(n - 1));
+    memcpy(buf, name.data(), copy * sizeof(WCHAR));
+    buf[copy] = 0;
+    return copy;
+}
+static WINAPI UINT tt_ImmGetIMEFileNameA(void *hkl, char *buf, UINT n)
+{
+    WCHAR wbuf[260];
+    UINT wlen = tt_ImmGetIMEFileNameW(hkl, wbuf, 260);
+    if (!wlen) { if (buf && n) buf[0] = 0; return 0; }
+    std::string a = to_acp(std::u16string((const char16_t *)wbuf, wlen));
+    if (!buf || n == 0) return (UINT)a.size();
+    UINT copy = (UINT)std::min(a.size(), (size_t)(n - 1));
+    memcpy(buf, a.data(), copy);
+    buf[copy] = 0;
+    return copy;
+}
 static WINAPI DWORD tt_ImmGetProperty(void *hkl, DWORD index)
 {
     (void)hkl;
@@ -578,6 +663,695 @@ static WINAPI DWORD tt_ImmGetProperty(void *hkl, DWORD index)
     default: return 0;
     }
 }
+
+/* ---- additional imm32 documented & internal exports ---- */
+
+namespace {
+std::u16string ime_description_for(void *hkl)
+{
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    {
+        tt::ScopedLock l(imm_lock);
+        auto it = installed_imes.find(kl);
+        if (it != installed_imes.end() && !it->second.desc.empty()) return it->second.desc;
+    }
+    if (!tt_ImmIsIME(hkl)) return u"";
+    WORD lang = (WORD)(kl & 0xFFFFu);
+    switch (lang & 0x3FFu) {
+    case 0x11: return u"Microsoft IME (Japanese)";
+    case 0x12: return u"Microsoft IME (Korean)";
+    case 0x04: return u"Microsoft IME (Chinese)";
+    default:   return u"Microsoft IME";
+    }
+}
+
+void logfont_w_to_a(const LOGFONTW_ &w, LOGFONTA_ &a)
+{
+    a.lfHeight = w.lfHeight; a.lfWidth = w.lfWidth;
+    a.lfEscapement = w.lfEscapement; a.lfOrientation = w.lfOrientation;
+    a.lfWeight = w.lfWeight; a.lfItalic = w.lfItalic;
+    a.lfUnderline = w.lfUnderline; a.lfStrikeOut = w.lfStrikeOut;
+    a.lfCharSet = w.lfCharSet; a.lfOutPrecision = w.lfOutPrecision;
+    a.lfClipPrecision = w.lfClipPrecision; a.lfQuality = w.lfQuality;
+    a.lfPitchAndFamily = w.lfPitchAndFamily;
+    size_t len = 0;
+    while (len < 32 && w.lfFaceName[len]) len++;
+    std::string s = to_acp(std::u16string((const char16_t *)w.lfFaceName, len));
+    memset(a.lfFaceName, 0, sizeof a.lfFaceName);
+    size_t copy = std::min(s.size(), sizeof(a.lfFaceName) - 1);
+    if (copy) memcpy(a.lfFaceName, s.data(), copy);
+}
+
+void logfont_a_to_w(const LOGFONTA_ &a, LOGFONTW_ &w)
+{
+    w.lfHeight = a.lfHeight; w.lfWidth = a.lfWidth;
+    w.lfEscapement = a.lfEscapement; w.lfOrientation = a.lfOrientation;
+    w.lfWeight = a.lfWeight; w.lfItalic = a.lfItalic;
+    w.lfUnderline = a.lfUnderline; w.lfStrikeOut = a.lfStrikeOut;
+    w.lfCharSet = a.lfCharSet; w.lfOutPrecision = a.lfOutPrecision;
+    w.lfClipPrecision = a.lfClipPrecision; w.lfQuality = a.lfQuality;
+    w.lfPitchAndFamily = a.lfPitchAndFamily;
+    size_t len = strnlen(a.lfFaceName, sizeof a.lfFaceName);
+    std::u16string s = from_acp(a.lfFaceName, (int)len);
+    memset(w.lfFaceName, 0, sizeof w.lfFaceName);
+    size_t copy = std::min(s.size(), (size_t)31);
+    if (copy) memcpy(w.lfFaceName, s.data(), copy * sizeof(WCHAR));
+}
+
+bool is_ime_ui_msg(UINT msg)
+{
+    return (msg >= 0x010D /* WM_IME_STARTCOMPOSITION */ && msg <= 0x010F /* WM_IME_KEYLAST */) ||
+           (msg >= 0x0281 /* WM_IME_SETCONTEXT */ && msg <= 0x0285 /* WM_IME_SELECT */);
+}
+} // namespace
+
+static WINAPI UINT tt_ImmGetDescriptionW(void *hkl, LPWSTR lpszDescription, UINT uBufLen)
+{
+    std::u16string desc = ime_description_for(hkl);
+    if (desc.empty()) {
+        if (lpszDescription && uBufLen && tt_mem_writable(lpszDescription, sizeof(WCHAR))) lpszDescription[0] = 0;
+        return 0;
+    }
+    if (!lpszDescription || uBufLen == 0) return (UINT)desc.size();
+    if (!tt_mem_writable(lpszDescription, (size_t)uBufLen * sizeof(WCHAR))) return 0;
+    UINT copy = (UINT)std::min(desc.size(), (size_t)(uBufLen - 1));
+    memcpy(lpszDescription, desc.data(), copy * sizeof(WCHAR));
+    lpszDescription[copy] = 0;
+    return copy;
+}
+
+static WINAPI UINT tt_ImmGetDescriptionA(void *hkl, LPSTR lpszDescription, UINT uBufLen)
+{
+    std::u16string desc = ime_description_for(hkl);
+    if (desc.empty()) {
+        if (lpszDescription && uBufLen && tt_mem_writable(lpszDescription, 1)) lpszDescription[0] = 0;
+        return 0;
+    }
+    std::string a = to_acp(desc);
+    if (!lpszDescription || uBufLen == 0) return (UINT)a.size();
+    if (!tt_mem_writable(lpszDescription, uBufLen)) return 0;
+    UINT copy = (UINT)std::min(a.size(), (size_t)(uBufLen - 1));
+    memcpy(lpszDescription, a.data(), copy);
+    lpszDescription[copy] = 0;
+    return copy;
+}
+
+static WINAPI BOOL tt_ImmConfigureIMEW(void *hkl, HWND hwnd, DWORD dwMode, void *lpData)
+{
+    (void)dwMode; (void)lpData;
+    if (!hkl || (hwnd && !tt_window_get(hwnd))) return FALSE;
+    return tt_ImmIsIME(hkl);
+}
+static WINAPI BOOL tt_ImmConfigureIMEA(void *hkl, HWND hwnd, DWORD dwMode, void *lpData)
+{
+    return tt_ImmConfigureIMEW(hkl, hwnd, dwMode, lpData);
+}
+
+static WINAPI BOOL tt_ImmDisableIme(DWORD idThread) { return tt_ImmDisableIME(idThread); }
+
+static WINAPI BOOL tt_ImmDisableLegacyIME(void)
+{
+    tt::ScopedLock l(imm_lock);
+    legacy_ime_disabled = true;
+    return TRUE;
+}
+
+typedef BOOL (WINAPI *IMCENUMPROC_)(void *, LPARAM);
+static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPARAM lParam)
+{
+    if (!lpfn) return FALSE;
+    DWORD target_tid = (idThread == 0) ? current_tid() : idThread;
+    std::vector<imc *> snap;
+    {
+        tt::ScopedLock l(imm_lock);
+        snap.push_back(&default_imc);
+        for (imc *c : live_imcs) {
+            if (target_tid == (DWORD)-1 || c->tid == 0 || c->tid == target_tid) {
+                c->refs++;
+                snap.push_back(c);
+            }
+        }
+    }
+    BOOL ret = TRUE;
+    for (size_t i = 0; i < snap.size(); i++) {
+        if (!lpfn(snap[i], lParam)) { ret = FALSE; break; }
+    }
+    for (imc *c : snap) {
+        if (c == &default_imc) continue;
+        imc_ref drop(c);
+    }
+    return ret;
+}
+
+static WINAPI BOOL tt_ImmRegisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszRegister)
+{
+    if (!lpszRegister || !lpszRegister[0]) return FALSE;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading) : u"";
+    std::u16string wd((const char16_t *)lpszRegister);
+    tt::ScopedLock l(imm_lock);
+    for (const auto &rw : registered_words)
+        if (rw.hkl == kl && rw.style == dwStyle && rw.reading == rd && rw.word == wd) return TRUE;
+    registered_words.push_back({ kl, dwStyle, std::move(rd), std::move(wd) });
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ImmRegisterWordA(void *hkl, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszRegister)
+{
+    if (!lpszRegister || !lpszRegister[0]) return FALSE;
+    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)strlen(lpszReading)) : u"";
+    std::u16string wd = from_acp(lpszRegister, (int)strlen(lpszRegister));
+    return tt_ImmRegisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
+}
+
+static WINAPI BOOL tt_ImmUnregisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszUnregister)
+{
+    if (!lpszUnregister) return FALSE;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading) : u"";
+    std::u16string wd((const char16_t *)lpszUnregister);
+    tt::ScopedLock l(imm_lock);
+    for (size_t i = 0; i < registered_words.size(); i++) {
+        const auto &rw = registered_words[i];
+        if (rw.hkl == kl && (!dwStyle || rw.style == dwStyle) && (!lpszReading || rw.reading == rd) && rw.word == wd) {
+            registered_words.erase(registered_words.begin() + (long)i);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static WINAPI BOOL tt_ImmUnregisterWordA(void *hkl, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszUnregister)
+{
+    if (!lpszUnregister) return FALSE;
+    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)strlen(lpszReading)) : u"";
+    std::u16string wd = from_acp(lpszUnregister, (int)strlen(lpszUnregister));
+    return tt_ImmUnregisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
+}
+
+typedef int (WINAPI *REGWORDENUMW_)(LPCWSTR, DWORD, LPCWSTR, void *);
+typedef int (WINAPI *REGWORDENUMA_)(LPCSTR, DWORD, LPCSTR, void *);
+
+static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszRegister, void *lpData)
+{
+    if (!lpfnEnumProc) return 0;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading) : u"";
+    std::u16string wd = lpszRegister ? std::u16string((const char16_t *)lpszRegister) : u"";
+    std::vector<reg_word> matches;
+    {
+        tt::ScopedLock l(imm_lock);
+        for (const auto &rw : registered_words) {
+            if (rw.hkl != kl) continue;
+            if (dwStyle && rw.style != dwStyle) continue;
+            if (lpszReading && rw.reading != rd) continue;
+            if (lpszRegister && rw.word != wd) continue;
+            matches.push_back(rw);
+        }
+    }
+    UINT ret = 0;
+    for (const auto &rw : matches) {
+        ret = (UINT)lpfnEnumProc((LPCWSTR)rw.reading.c_str(), rw.style, (LPCWSTR)rw.word.c_str(), lpData);
+        if (!ret) break;
+    }
+    return ret;
+}
+
+static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszRegister, void *lpData)
+{
+    if (!lpfnEnumProc) return 0;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)strlen(lpszReading)) : u"";
+    std::u16string wd = lpszRegister ? from_acp(lpszRegister, (int)strlen(lpszRegister)) : u"";
+    std::vector<reg_word> matches;
+    {
+        tt::ScopedLock l(imm_lock);
+        for (const auto &rw : registered_words) {
+            if (rw.hkl != kl) continue;
+            if (dwStyle && rw.style != dwStyle) continue;
+            if (lpszReading && rw.reading != rd) continue;
+            if (lpszRegister && rw.word != wd) continue;
+            matches.push_back(rw);
+        }
+    }
+    UINT ret = 0;
+    for (const auto &rw : matches) {
+        std::string ard = to_acp(rw.reading), awd = to_acp(rw.word);
+        ret = (UINT)lpfnEnumProc(ard.c_str(), rw.style, awd.c_str(), lpData);
+        if (!ret) break;
+    }
+    return ret;
+}
+
+struct STYLEBUFW_ { DWORD dwStyle; WCHAR szDescription[32]; };
+struct STYLEBUFA_ { DWORD dwStyle; char szDescription[32]; };
+static WINAPI UINT tt_ImmGetRegisterWordStyleW(void *hkl, UINT nItem, STYLEBUFW_ *lpStyleBuf)
+{
+    (void)hkl;
+    if (nItem == 0 || !lpStyleBuf) return 1;
+    if (!tt_mem_writable(lpStyleBuf, sizeof(STYLEBUFW_))) return 0;
+    lpStyleBuf[0].dwStyle = 1 /* IME_REGWORD_STYLE_EUDC */;
+    static const WCHAR nm[] = { 'G','e','n','e','r','a','l',0 };
+    memcpy(lpStyleBuf[0].szDescription, nm, sizeof nm);
+    return 1;
+}
+static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_ *lpStyleBuf)
+{
+    (void)hkl;
+    if (nItem == 0 || !lpStyleBuf) return 1;
+    if (!tt_mem_writable(lpStyleBuf, sizeof(STYLEBUFA_))) return 0;
+    lpStyleBuf[0].dwStyle = 1;
+    memcpy(lpStyleBuf[0].szDescription, "General", 8);
+    return 1;
+}
+
+static WINAPI LRESULT tt_ImmEscapeW(void *hkl, void *himc, UINT uEscape, void *lpData)
+{
+    (void)himc;
+    switch (uEscape) {
+    case 0x1000 /* IME_ESC_QUERY_SUPPORT */: {
+        if (!lpData || !tt_mem_readable(lpData, sizeof(UINT))) return FALSE;
+        UINT q = *(const UINT *)lpData;
+        return (q == 0x1000 || q == 0x1006 /* IME_ESC_IME_NAME */ || q == 0x1005 /* IME_ESC_MAXKEY */) ? TRUE : FALSE;
+    }
+    case 0x1005 /* IME_ESC_MAXKEY */: return 4;
+    case 0x1006 /* IME_ESC_IME_NAME */: {
+        if (!lpData) return FALSE;
+        return tt_ImmGetDescriptionW(hkl, (LPWSTR)lpData, 64) > 0 ? TRUE : FALSE;
+    }
+    default: return 0;
+    }
+}
+static WINAPI LRESULT tt_ImmEscapeA(void *hkl, void *himc, UINT uEscape, void *lpData)
+{
+    if (uEscape == 0x1006 /* IME_ESC_IME_NAME */) {
+        if (!lpData) return FALSE;
+        return tt_ImmGetDescriptionA(hkl, (LPSTR)lpData, 64) > 0 ? TRUE : FALSE;
+    }
+    return tt_ImmEscapeW(hkl, himc, uEscape, lpData);
+}
+
+static WINAPI BOOL tt_ImmGetCompositionFontW(void *himc, LOGFONTW_ *lplf)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c || !lplf || !tt_mem_writable(lplf, sizeof(LOGFONTW_))) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    if (!c->has_font) {
+        memset(lplf, 0, sizeof(LOGFONTW_));
+        lplf->lfHeight = -12;
+        lplf->lfWeight = 400;
+        lplf->lfCharSet = 1;
+        static const WCHAR face[] = { 'S','e','g','o','e',' ','U','I',0 };
+        memcpy(lplf->lfFaceName, face, sizeof face);
+        return TRUE;
+    }
+    *lplf = c->font;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmGetCompositionFontA(void *himc, LOGFONTA_ *lplf)
+{
+    if (!lplf || !tt_mem_writable(lplf, sizeof(LOGFONTA_))) return FALSE;
+    LOGFONTW_ w = {};
+    if (!tt_ImmGetCompositionFontW(himc, &w)) return FALSE;
+    logfont_w_to_a(w, *lplf);
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmSetCompositionFontW(void *himc, const LOGFONTW_ *lplf)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c || !lplf || !tt_mem_readable(lplf, sizeof(LOGFONTW_))) return FALSE;
+    {
+        tt::ScopedLock l(imm_lock);
+        c->font = *lplf;
+        c->has_font = true;
+    }
+    HWND h = owner_of(c.get());
+    if (h) send(h, WM_IME_NOTIFY, 0x000A /* IMN_SETCOMPOSITIONFONT */, 0);
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmSetCompositionFontA(void *himc, const LOGFONTA_ *lplf)
+{
+    if (!lplf || !tt_mem_readable(lplf, sizeof(LOGFONTA_))) return FALSE;
+    LOGFONTW_ w = {};
+    logfont_a_to_w(*lplf, w);
+    return tt_ImmSetCompositionFontW(himc, &w);
+}
+
+static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSrc, void *lpDst, DWORD dwBufLen, UINT uFlag)
+{
+    (void)hkl; (void)himc; (void)lpSrc; (void)lpDst; (void)dwBufLen; (void)uFlag;
+    return 0;
+}
+static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc, void *lpDst, DWORD dwBufLen, UINT uFlag)
+{
+    (void)hkl; (void)himc; (void)lpSrc; (void)lpDst; (void)dwBufLen; (void)uFlag;
+    return 0;
+}
+
+static WINAPI DWORD tt_ImmGetGuideLineW(void *himc, DWORD dwIndex, LPWSTR lpBuf, DWORD dwBufLen)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    if (dwIndex == 1 /* GGL_LEVEL */ || dwIndex == 2 /* GGL_INDEX */) return 0;
+    if (lpBuf && dwBufLen >= sizeof(WCHAR) && tt_mem_writable(lpBuf, sizeof(WCHAR))) lpBuf[0] = 0;
+    return 0;
+}
+static WINAPI DWORD tt_ImmGetGuideLineA(void *himc, DWORD dwIndex, LPSTR lpBuf, DWORD dwBufLen)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    if (dwIndex == 1 || dwIndex == 2) return 0;
+    if (lpBuf && dwBufLen >= 1 && tt_mem_writable(lpBuf, 1)) lpBuf[0] = 0;
+    return 0;
+}
+
+static WINAPI DWORD tt_ImmGetImeMenuItemsW(void *himc, DWORD dwFlags, DWORD dwType, void *lpImeParentMenu, void *lpImeMenu, DWORD dwSize)
+{
+    (void)dwFlags; (void)dwType; (void)lpImeParentMenu; (void)lpImeMenu; (void)dwSize;
+    imc_ref c = ctx_of(himc);
+    return c ? 0 : 0;
+}
+static WINAPI DWORD tt_ImmGetImeMenuItemsA(void *himc, DWORD dwFlags, DWORD dwType, void *lpImeParentMenu, void *lpImeMenu, DWORD dwSize)
+{
+    return tt_ImmGetImeMenuItemsW(himc, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize);
+}
+
+static WINAPI BOOL tt_ImmGetStatusWindowPos(void *himc, POINT *lpptPos)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c || !lpptPos || !tt_mem_writable(lpptPos, sizeof(POINT))) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    *lpptPos = c->status_pos;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmSetStatusWindowPos(void *himc, const POINT *lpptPos)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c || !lpptPos || !tt_mem_readable(lpptPos, sizeof(POINT))) return FALSE;
+    {
+        tt::ScopedLock l(imm_lock);
+        c->status_pos = *lpptPos;
+        c->has_status_pos = true;
+    }
+    HWND h = owner_of(c.get());
+    if (h) send(h, WM_IME_NOTIFY, 0x000C /* IMN_SETSTATUSWINDOWPOS */, 0);
+    return TRUE;
+}
+
+static WINAPI UINT tt_ImmGetVirtualKey(HWND hWnd)
+{
+    if (!tt_window_get(hWnd)) return 0xE5 /* VK_PROCESSKEY */;
+    imc_ref c = window_ctx(hWnd);
+    if (!c) return 0xE5;
+    tt::ScopedLock l(imm_lock);
+    return c->last_vk ? c->last_vk : (c->composing ? 0xE5u : 0u);
+}
+
+static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayoutText)
+{
+    if (!lpszIMEFileName || !lpszIMEFileName[0]) return nullptr;
+    tt::ScopedLock l(imm_lock);
+    DWORD kl = g_next_installed_hkl;
+    g_next_installed_hkl += 0x00010000u;
+    registered_ime_hkls.insert(kl);
+    installed_imes[kl] = {
+        std::u16string((const char16_t *)lpszIMEFileName),
+        lpszLayoutText ? std::u16string((const char16_t *)lpszLayoutText) : std::u16string((const char16_t *)lpszIMEFileName)
+    };
+    return (void *)(uintptr_t)kl;
+}
+static WINAPI void *tt_ImmInstallIMEA(LPCSTR lpszIMEFileName, LPCSTR lpszLayoutText)
+{
+    if (!lpszIMEFileName || !lpszIMEFileName[0]) return nullptr;
+    std::u16string fn = from_acp(lpszIMEFileName, (int)strlen(lpszIMEFileName));
+    std::u16string lt = lpszLayoutText ? from_acp(lpszLayoutText, (int)strlen(lpszLayoutText)) : fn;
+    return tt_ImmInstallIMEW((LPCWSTR)fn.c_str(), (LPCWSTR)lt.c_str());
+}
+
+static WINAPI BOOL tt_ImmIsUIMessageW(HWND hWndIME, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (!is_ime_ui_msg(msg)) return FALSE;
+    if (hWndIME && tt_window_get(hWndIME)) send(hWndIME, msg, wParam, lParam);
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmIsUIMessageA(HWND hWndIME, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (!is_ime_ui_msg(msg)) return FALSE;
+    if (hWndIME && tt_window_get(hWndIME))
+        api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA")(hWndIME, msg, wParam, lParam);
+    return TRUE;
+}
+
+static WINAPI LRESULT tt_ImmRequestMessageW(void *himc, WPARAM wParam, LPARAM lParam)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    HWND h = owner_of(c.get());
+    return h ? send(h, 0x0288 /* WM_IME_REQUEST */, wParam, lParam) : 0;
+}
+static WINAPI LRESULT tt_ImmRequestMessageA(void *himc, WPARAM wParam, LPARAM lParam)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    HWND h = owner_of(c.get());
+    return h ? api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA")(h, 0x0288, wParam, lParam) : 0;
+}
+
+static WINAPI BOOL tt_ImmSimulateHotKey(HWND hWnd, DWORD dwHotKeyID)
+{
+    if (!tt_window_get(hWnd)) return FALSE;
+    imc_ref c = window_ctx(hWnd);
+    if (!c) return FALSE;
+    switch (dwHotKeyID) {
+    case 0x10 /* IME_CHOTKEY_IME_NONIME_TOGGLE */:
+    case 0x30 /* IME_JHOTKEY_CLOSE_OPEN */:
+    case 0x70 /* IME_THOTKEY_IME_NONIME_TOGGLE */:
+        return tt_ImmSetOpenStatus(c.get(), !tt_ImmGetOpenStatus(c.get()));
+    case 0x11 /* IME_CHOTKEY_SHAPE_TOGGLE */:
+    case 0x71 /* IME_THOTKEY_SHAPE_TOGGLE */:
+    case 0x51 /* IME_KHOTKEY_SHAPE_TOGGLE */: {
+        DWORD conv = 0, sent = 0;
+        tt_ImmGetConversionStatus(c.get(), &conv, &sent);
+        return tt_ImmSetConversionStatus(c.get(), conv ^ 8u /* IME_CMODE_FULLSHAPE */, sent);
+    }
+    case 0x50 /* IME_KHOTKEY_ENGLISH */: {
+        DWORD conv = 0, sent = 0;
+        tt_ImmGetConversionStatus(c.get(), &conv, &sent);
+        return tt_ImmSetConversionStatus(c.get(), conv ^ 1u /* IME_CMODE_NATIVE */, sent);
+    }
+    default:
+        return FALSE;
+    }
+}
+
+/* ---- internal / undocumented imm32 & CtfImm exports ---- */
+
+static WINAPI DWORD tt_CtfImmHideToolbarWnd(void)
+{
+    tt::ScopedLock l(imm_lock);
+    DWORD prev = g_ctf_toolbar_state;
+    g_ctf_toolbar_state = 0;
+    return prev;
+}
+static WINAPI BOOL tt_CtfImmIsCiceroEnabled(void)
+{
+    tt::ScopedLock l(imm_lock);
+    if (tsf_disabled_process || tsf_disabled_threads.count(current_tid())) return FALSE;
+    return TRUE;
+}
+static WINAPI void tt_CtfImmRestoreToolbarWnd(DWORD dwShowFlags)
+{
+    tt::ScopedLock l(imm_lock);
+    g_ctf_toolbar_state = dwShowFlags;
+}
+
+static WINAPI BOOL tt_ImmActivateLayout(void *hkl) { (void)hkl; return TRUE; }
+static WINAPI BOOL tt_ImmFreeLayout(DWORD dwFlags) { (void)dwFlags; return TRUE; }
+static WINAPI BOOL tt_ImmLoadIME(void *hkl) { return tt_ImmIsIME(hkl); }
+
+static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
+{
+    imcc_block *b = new (std::nothrow) imcc_block();
+    if (!b) return nullptr;
+    DWORD alloc = dwSize ? dwSize : 1u;
+    b->data = calloc(1, alloc);
+    if (!b->data) { delete b; return nullptr; }
+    b->size = dwSize;
+    tt::ScopedLock l(imm_lock);
+    live_imccs.insert(b);
+    return (HANDLE)b;
+}
+
+static WINAPI HANDLE tt_ImmDestroyIMCC(HANDLE hIMCC)
+{
+    if (!hIMCC) return nullptr;
+    imcc_block *b = (imcc_block *)hIMCC;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (!live_imccs.erase(b)) return hIMCC;
+    }
+    free(b->data);
+    tt::kill_magic(b->magic);
+    delete b;
+    return nullptr; /* NULL indicates success per Windows/Wine */
+}
+
+static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC)
+{
+    if (!hIMCC) return nullptr;
+    imcc_block *b = (imcc_block *)hIMCC;
+    tt::ScopedLock l(imm_lock);
+    if (!live_imccs.count(b)) return nullptr;
+    b->lock_count++;
+    return b->data;
+}
+
+static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC)
+{
+    if (!hIMCC) return FALSE;
+    imcc_block *b = (imcc_block *)hIMCC;
+    tt::ScopedLock l(imm_lock);
+    if (!live_imccs.count(b) || b->lock_count == 0) return FALSE;
+    b->lock_count--;
+    return b->lock_count > 0 ? TRUE : FALSE;
+}
+
+static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
+{
+    if (!hIMCC) return 0;
+    imcc_block *b = (imcc_block *)hIMCC;
+    tt::ScopedLock l(imm_lock);
+    return live_imccs.count(b) ? b->lock_count : 0;
+}
+
+static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC)
+{
+    if (!hIMCC) return 0;
+    imcc_block *b = (imcc_block *)hIMCC;
+    tt::ScopedLock l(imm_lock);
+    return live_imccs.count(b) ? b->size : 0;
+}
+
+static WINAPI HANDLE tt_ImmReSizeIMCC(HANDLE hIMCC, DWORD dwSize)
+{
+    if (!hIMCC) return nullptr;
+    imcc_block *b = (imcc_block *)hIMCC;
+    tt::ScopedLock l(imm_lock);
+    if (!live_imccs.count(b)) return nullptr;
+    DWORD alloc = dwSize ? dwSize : 1u;
+    void *nd = realloc(b->data, alloc);
+    if (!nd) return nullptr;
+    if (dwSize > b->size) memset((char *)nd + b->size, 0, dwSize - b->size);
+    b->data = nd;
+    b->size = dwSize;
+    return hIMCC;
+}
+
+static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return nullptr;
+    tt::ScopedLock l(imm_lock);
+    imc *p = c.get();
+    p->lock_count++;
+    p->ic.hWnd = owner_of(p);
+    p->ic.fOpen = p->open ? TRUE : FALSE;
+    p->ic.ptStatusWndPos = p->status_pos;
+    p->ic.fdwConversion = p->conversion;
+    p->ic.fdwSentence = p->sentence;
+    p->ic.lfFont.W = p->font;
+    p->ic.cfCompForm = p->cf;
+    memcpy(p->ic.cfCandForm, p->cand, sizeof p->cand);
+    return &p->ic;
+}
+
+static WINAPI BOOL tt_ImmUnlockIMC(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    imc *p = c.get();
+    if (p->lock_count == 0) return FALSE;
+    p->open = p->ic.fOpen != FALSE;
+    p->status_pos = p->ic.ptStatusWndPos;
+    p->conversion = p->ic.fdwConversion;
+    p->sentence = p->ic.fdwSentence;
+    p->cf = p->ic.cfCompForm;
+    memcpy(p->cand, p->ic.cfCandForm, sizeof p->cand);
+    p->lock_count--;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_ImmGetIMCLockCount(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    tt::ScopedLock l(imm_lock);
+    return c->lock_count;
+}
+
+static WINAPI HWND tt_ImmCreateSoftKeyboard(UINT uType, HWND hOwner, int x, int y)
+{
+    (void)uType;
+    return api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+        0, (const WCHAR *)u"STATIC", (const WCHAR *)u"", 0x80000000 /* WS_POPUP */, x, y, 200, 80, hOwner, nullptr, nullptr, nullptr);
+}
+static WINAPI BOOL tt_ImmDestroySoftKeyboard(HWND hSoftKbdWnd)
+{
+    if (!tt_window_get(hSoftKbdWnd)) return FALSE;
+    return api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(hSoftKbdWnd);
+}
+static WINAPI BOOL tt_ImmShowSoftKeyboard(HWND hSoftKbdWnd, int nCmdShow)
+{
+    if (!tt_window_get(hSoftKbdWnd)) return FALSE;
+    return api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")(hSoftKbdWnd, nCmdShow);
+}
+
+static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    return c ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_ImmGetHotKey(DWORD dwHotKeyID, UINT *lpuModifiers, UINT *lpuVKey, void **lphKL)
+{
+    UINT mod = 0, vk = 0;
+    switch (dwHotKeyID) {
+    case 0x10 /* IME_CHOTKEY_IME_NONIME_TOGGLE */:
+    case 0x70 /* IME_THOTKEY_IME_NONIME_TOGGLE */: mod = 0x0002 /* MOD_CONTROL */; vk = 0x20 /* VK_SPACE */; break;
+    case 0x30 /* IME_JHOTKEY_CLOSE_OPEN */:        mod = 0; vk = 0x19 /* VK_KANJI */; break;
+    case 0x50 /* IME_KHOTKEY_ENGLISH */:           mod = 0; vk = 0x15 /* VK_HANGUL */; break;
+    default: return FALSE;
+    }
+    if (lpuModifiers && tt_mem_writable(lpuModifiers, sizeof(UINT))) *lpuModifiers = mod;
+    if (lpuVKey && tt_mem_writable(lpuVKey, sizeof(UINT))) *lpuVKey = vk;
+    if (lphKL && tt_mem_writable(lphKL, sizeof(void *))) *lphKL = nullptr;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ImmProcessKey(HWND hWnd, void *hKL, UINT vKey, LPARAM lKeyData, DWORD dwHotKeyID)
+{
+    (void)hKL; (void)lKeyData; (void)dwHotKeyID;
+    if (!tt_window_get(hWnd)) return FALSE;
+    imc_ref c = window_ctx(hWnd);
+    if (c) { tt::ScopedLock l(imm_lock); c->last_vk = vKey; }
+    return FALSE;
+}
+
+static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
+{
+    (void)himc;
+    if (hWnd && !tt_window_get(hWnd)) return FALSE;
+    if (hWnd) send(hWnd, WM_IME_SETCONTEXT, fFlag ? 1 : 0, (LPARAM)ISC_SHOWUIALL);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    (void)hWnd; (void)msg; (void)wParam; (void)lParam;
+    return FALSE;
+}
+
 /* the test hook: text-input events without an input method (TITANIA_TEST_HOOKS=1 only) */
 static WINAPI BOOL tt_TitaniaInjectIme(const WCHAR *preedit, int cbegin, int cend, const WCHAR *commit, unsigned del_before, unsigned del_after)
 {
@@ -589,8 +1363,32 @@ static WINAPI BOOL tt_TitaniaInjectIme(const WCHAR *preedit, int cbegin, int cen
 
 TT_EXPORTS("imm32", imm32_core,
     TT_X(ImmGetContext), TT_X(ImmReleaseContext), TT_X(ImmCreateContext), TT_X(ImmDestroyContext), TT_X(ImmAssociateContext),
-    TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmDisableTextFrameService), TT_X(ImmIsIME), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
-    TT_X(ImmGetConversionStatus), TT_X(ImmSetConversionStatus), TT_X(ImmGetCompositionStringW), TT_X(ImmGetCompositionStringA),
+    TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmDisableIme), TT_X(ImmDisableLegacyIME), TT_X(ImmDisableTextFrameService),
+    TT_X(ImmIsIME), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
+    TT_X(ImmGetConversionStatus), TT_X(ImmSetConversionStatus),
+    TT_X(ImmGetCompositionStringW), TT_X(ImmGetCompositionStringA), { "ImmGetCompositionString", (void *)tt_ImmGetCompositionStringA },
     TT_X(ImmSetCompositionStringW), TT_X(ImmSetCompositionStringA), TT_X(ImmNotifyIME), TT_X(ImmSetCompositionWindow),
-    TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetCandidateListW), TT_X(ImmGetCandidateListA), TT_X(ImmGetCandidateListCountW), TT_X(ImmGetCandidateListCountA), TT_X(ImmGetDefaultIMEWnd),
-    TT_X(ImmGetIMEFileNameW), TT_X(ImmGetIMEFileNameA), TT_X(ImmGetProperty), TT_X(TitaniaInjectIme))
+    TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetCandidateListW), TT_X(ImmGetCandidateListA),
+    TT_X(ImmGetCandidateListCountW), TT_X(ImmGetCandidateListCountA), TT_X(ImmGetDefaultIMEWnd),
+    TT_X(ImmGetIMEFileNameW), TT_X(ImmGetIMEFileNameA), TT_X(ImmGetProperty),
+    TT_X(ImmConfigureIMEA), TT_X(ImmConfigureIMEW), TT_X(ImmEnumInputContext),
+    TT_X(ImmEnumRegisterWordA), TT_X(ImmEnumRegisterWordW), TT_X(ImmEscapeA), TT_X(ImmEscapeW),
+    TT_X(ImmGetCompositionFontA), TT_X(ImmGetCompositionFontW), TT_X(ImmSetCompositionFontA), TT_X(ImmSetCompositionFontW),
+    TT_X(ImmGetConversionListA), TT_X(ImmGetConversionListW),
+    TT_X(ImmGetDescriptionA), TT_X(ImmGetDescriptionW),
+    TT_X(ImmGetGuideLineA), TT_X(ImmGetGuideLineW),
+    TT_X(ImmGetImeMenuItemsA), TT_X(ImmGetImeMenuItemsW),
+    TT_X(ImmGetRegisterWordStyleA), TT_X(ImmGetRegisterWordStyleW),
+    TT_X(ImmGetStatusWindowPos), TT_X(ImmSetStatusWindowPos),
+    TT_X(ImmGetVirtualKey), TT_X(ImmInstallIMEA), TT_X(ImmInstallIMEW),
+    TT_X(ImmIsUIMessageA), TT_X(ImmIsUIMessageW),
+    TT_X(ImmRegisterWordA), TT_X(ImmRegisterWordW), TT_X(ImmUnregisterWordA), TT_X(ImmUnregisterWordW),
+    TT_X(ImmRequestMessageA), TT_X(ImmRequestMessageW), TT_X(ImmSimulateHotKey),
+    TT_X(CtfImmHideToolbarWnd), TT_X(CtfImmIsCiceroEnabled), TT_X(CtfImmRestoreToolbarWnd),
+    TT_X(ImmActivateLayout), TT_X(ImmFreeLayout), TT_X(ImmLoadIME),
+    TT_X(ImmCreateIMCC), TT_X(ImmDestroyIMCC), TT_X(ImmLockIMCC), TT_X(ImmUnlockIMCC),
+    TT_X(ImmGetIMCCLockCount), TT_X(ImmGetIMCCSize), TT_X(ImmReSizeIMCC),
+    TT_X(ImmLockIMC), TT_X(ImmUnlockIMC), TT_X(ImmGetIMCLockCount),
+    TT_X(ImmCreateSoftKeyboard), TT_X(ImmDestroySoftKeyboard), TT_X(ImmShowSoftKeyboard),
+    TT_X(ImmGenerateMessage), TT_X(ImmGetHotKey), TT_X(ImmProcessKey), TT_X(ImmSetActiveContext), TT_X(ImmTranslateMessage),
+    TT_X(TitaniaInjectIme))

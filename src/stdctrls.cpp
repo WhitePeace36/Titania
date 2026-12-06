@@ -1107,6 +1107,11 @@ WNDPROC tt_stdctrl_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     return nullptr;
 }
 
+static WINAPI LRESULT tt_EditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    return edit_proc(h, m, wp, lp);
+}
+
 TT_EXPORTS("user32", stdctrls,
     TT_X(CreateCaret), TT_X(DestroyCaret), TT_X(SetCaretPos), TT_X(GetCaretPos), TT_X(HideCaret), TT_X(ShowCaret),
-    TT_X(GetCaretBlinkTime), TT_X(SetCaretBlinkTime))
+    TT_X(GetCaretBlinkTime), TT_X(SetCaretBlinkTime), TT_X(EditWndProc))

@@ -258,6 +258,11 @@ src/credui.cpp          ^(p2_sec_439|credman|export_parity|builtin)\b
 src/cryptui.cpp         ^(p2_sec_439|crypt32|export_parity|builtin)\b
 src/p2_security_ext.cpp ^(p2_sec_439|security|export_parity|builtin)\b
 tests/p2_sec_439.c      ^p2_sec_439\b
+src/user32_ui_ext.cpp   ^(p3_ui_core_446|user32ext|export_parity|builtin)\b
+src/gdi_ext.cpp         ^(p3_ui_core_446|gdi|export_parity|builtin)\b
+src/uxtheme_ext.cpp     ^(p3_ui_core_446|comctl32|export_parity|builtin)\b
+src/dwmapi_ext.cpp      ^(p3_ui_core_446|dwm|export_parity|builtin)\b
+tests/p3_ui_core_446.c  ^p3_ui_core_446\b
 src/advpack.cpp         ^(setupapi|p2_inst_440|export_parity|builtin)\b
 src/difxapi.cpp         ^(p2_inst_440|setupapi|export_parity|builtin)\b
 tests/p2_inst_440.c     ^p2_inst_440\b

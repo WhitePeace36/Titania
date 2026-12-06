@@ -35,6 +35,7 @@
  * display.
  */
 #include "ui.h"
+#include "com.h"
 #include "richedit.h"
 #include <algorithm>
 #include <wctype.h>
@@ -211,12 +212,14 @@ struct re {
     int goal_x = -1;               /* Up/Down keep this column */
     bool in_notify = false, in_relayout = false;
     int link_pressed = -1;
+    bool windowless = false;
+    DWORD wl_props = 0;            /* TXTBIT_* for windowless ITextServices */
 };
 
 re *get(HWND h) { return ctl_get<re>(h); }
 bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->unicode; }
-bool multiline(HWND h) { return (style_of(h) & ES_MULTILINE) != 0; }
-bool readonly(HWND h) { return (style_of(h) & ES_READONLY) != 0; }
+bool multiline(HWND h) { return !h || (style_of(h) & ES_MULTILINE) != 0; }
+bool readonly(HWND h) { return h && (style_of(h) & ES_READONLY) != 0; }
 int len(re *e) { return e->d.size(); }
 int sel_lo(re *e) { return std::min(e->anchor, e->caret); }
 int sel_hi(re *e) { return std::max(e->anchor, e->caret); }
@@ -744,14 +747,16 @@ void scroll_to(re *e, int p)
 }
 COLORREF bk_color(re *e)
 {
-    if (!enabled(e->hwnd)) return syscolor(COLOR_BTNFACE);
+    if (!e->windowless && !enabled(e->hwnd)) return syscolor(COLOR_BTNFACE);
     return e->sys_bk ? syscolor(COLOR_WINDOW) : e->bk;
 }
 void paint(re *e, HDC dc)
 {
     layout(e);
     gdi g(dc);
-    RECT c; client_rect(e->hwnd, &c);
+    RECT c;
+    if (e->windowless) c = e->user_rect;
+    else client_rect(e->hwnd, &c);
     g.fill_color(c, bk_color(e));
     RECT fr = format_rect(e);
     UI("gdi32", SaveDC, int (WINAPI *)(HDC));
@@ -764,8 +769,8 @@ void paint(re *e, HDC dc)
     if (!multiline(e->hwnd)) { clip.top = c.top; clip.bottom = c.bottom; }
     IntersectClipRect_(dc, clip.left, clip.top, clip.right, clip.bottom);
     int lo = sel_lo(e), hi = sel_hi(e);
-    bool show_sel = lo != hi && !e->hidesel && (e->focused || (style_of(e->hwnd) & ES_NOHIDESEL));
-    bool dis = !enabled(e->hwnd);
+    bool show_sel = lo != hi && !e->hidesel && (e->focused || (!e->windowless && (style_of(e->hwnd) & ES_NOHIDESEL)));
+    bool dis = !e->windowless && !enabled(e->hwnd);
     COLORREF sel_bg = e->focused ? syscolor(COLOR_HIGHLIGHT) : syscolor(COLOR_BTNFACE);
     COLORREF sel_fg = e->focused ? syscolor(COLOR_HIGHLIGHTTEXT) : syscolor(COLOR_WINDOWTEXT);
     g.mode(1 /* TRANSPARENT */);
@@ -2439,8 +2444,668 @@ WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     return nullptr;
 }
 
-/* exports: the window procedures, and windowless text services (not available yet) */
-static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out) { (void)outer; (void)host; if (out) *out = nullptr; return (LONG)0x80004001; /* E_NOTIMPL */ }
+/* exported IIDs (riched20 & msftedit ordinals 2,3,5,6,7) */
+static const GUID exp_IID_IRichEditOle = { 0x00020d00, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID exp_IID_IRichEditOleCallback = { 0x00020d03, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID exp_IID_ITextServices = { 0x8d33f740, 0xcf58, 0x11ce, { 0xa8, 0x9d, 0x00, 0xaa, 0x00, 0x6c, 0xad, 0xc5 } };
+static const GUID exp_IID_ITextHost = { 0x13e670f4, 0x1a5a, 0x11cf, { 0xab, 0xeb, 0x00, 0xaa, 0x00, 0xb6, 0x5e, 0xa1 } };
+static const GUID exp_IID_ITextHost2 = { 0x13e670f5, 0x1a5a, 0x11cf, { 0xab, 0xeb, 0x00, 0xaa, 0x00, 0xb6, 0x5e, 0xa1 } };
+static const GUID re_IID_IUnknown = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+
+namespace {
+
+#ifdef __x86_64__
+#define RE_THISCALL WINAPI
+#else
+#define RE_THISCALL __attribute__((thiscall))
+#endif
+
+struct re_IUnknown;
+struct re_IUnknownVtbl {
+    HRESULT (WINAPI *QueryInterface)(re_IUnknown *, const GUID *, void **);
+    ULONG (WINAPI *AddRef)(re_IUnknown *);
+    ULONG (WINAPI *Release)(re_IUnknown *);
+};
+struct re_IUnknown { const re_IUnknownVtbl *lpVtbl; };
+
+struct re_ITextHost;
+struct re_ITextHostVtbl {
+    HRESULT (WINAPI *QueryInterface)(re_ITextHost *, const GUID *, void **);
+    ULONG (WINAPI *AddRef)(re_ITextHost *);
+    ULONG (WINAPI *Release)(re_ITextHost *);
+    HDC (RE_THISCALL *TxGetDC)(re_ITextHost *);
+    INT (RE_THISCALL *TxReleaseDC)(re_ITextHost *, HDC);
+    BOOL (RE_THISCALL *TxShowScrollBar)(re_ITextHost *, INT, BOOL);
+    BOOL (RE_THISCALL *TxEnableScrollBar)(re_ITextHost *, INT, INT);
+    BOOL (RE_THISCALL *TxSetScrollRange)(re_ITextHost *, INT, LONG, INT, BOOL);
+    BOOL (RE_THISCALL *TxSetScrollPos)(re_ITextHost *, INT, INT, BOOL);
+    void (RE_THISCALL *TxInvalidateRect)(re_ITextHost *, const RECT *, BOOL);
+    void (RE_THISCALL *TxViewChange)(re_ITextHost *, BOOL);
+    BOOL (RE_THISCALL *TxCreateCaret)(re_ITextHost *, HANDLE, INT, INT);
+    BOOL (RE_THISCALL *TxShowCaret)(re_ITextHost *, BOOL);
+    BOOL (RE_THISCALL *TxSetCaretPos)(re_ITextHost *, INT, INT);
+    BOOL (RE_THISCALL *TxSetTimer)(re_ITextHost *, UINT, UINT);
+    void (RE_THISCALL *TxKillTimer)(re_ITextHost *, UINT);
+    void (RE_THISCALL *TxScrollWindowEx)(re_ITextHost *, INT, INT, const RECT *, const RECT *, HANDLE, RECT *, UINT);
+    void (RE_THISCALL *TxSetCapture)(re_ITextHost *, BOOL);
+    void (RE_THISCALL *TxSetFocus)(re_ITextHost *);
+    void (RE_THISCALL *TxSetCursor)(re_ITextHost *, HANDLE, BOOL);
+    BOOL (RE_THISCALL *TxScreenToClient)(re_ITextHost *, POINT *);
+    BOOL (RE_THISCALL *TxClientToScreen)(re_ITextHost *, POINT *);
+    HRESULT (RE_THISCALL *TxActivate)(re_ITextHost *, LONG *);
+    HRESULT (RE_THISCALL *TxDeactivate)(re_ITextHost *, LONG);
+    HRESULT (RE_THISCALL *TxGetClientRect)(re_ITextHost *, RECT *);
+    HRESULT (RE_THISCALL *TxGetViewInset)(re_ITextHost *, RECT *);
+    HRESULT (RE_THISCALL *TxGetCharFormat)(re_ITextHost *, const void **);
+    HRESULT (RE_THISCALL *TxGetParaFormat)(re_ITextHost *, const void **);
+    COLORREF (RE_THISCALL *TxGetSysColor)(re_ITextHost *, int);
+    HRESULT (RE_THISCALL *TxGetBackStyle)(re_ITextHost *, int *);
+    HRESULT (RE_THISCALL *TxGetMaxLength)(re_ITextHost *, DWORD *);
+    HRESULT (RE_THISCALL *TxGetScrollBars)(re_ITextHost *, DWORD *);
+    HRESULT (RE_THISCALL *TxGetPasswordChar)(re_ITextHost *, WCHAR *);
+    HRESULT (RE_THISCALL *TxGetAcceleratorPos)(re_ITextHost *, LONG *);
+    HRESULT (RE_THISCALL *TxGetExtent)(re_ITextHost *, SIZE *);
+    HRESULT (RE_THISCALL *OnTxCharFormatChange)(re_ITextHost *, const void *);
+    HRESULT (RE_THISCALL *OnTxParaFormatChange)(re_ITextHost *, const void *);
+    HRESULT (RE_THISCALL *TxGetPropertyBits)(re_ITextHost *, DWORD, DWORD *);
+    HRESULT (RE_THISCALL *TxNotify)(re_ITextHost *, DWORD, void *);
+    HANDLE (RE_THISCALL *TxImmGetContext)(re_ITextHost *);
+    void (RE_THISCALL *TxImmReleaseContext)(re_ITextHost *, HANDLE);
+    HRESULT (RE_THISCALL *TxGetSelectionBarWidth)(re_ITextHost *, LONG *);
+};
+struct re_ITextHost { const re_ITextHostVtbl *lpVtbl; };
+
+struct re_ITextServices;
+struct re_ITextServicesVtbl {
+    HRESULT (WINAPI *QueryInterface)(re_ITextServices *, const GUID *, void **);
+    ULONG (WINAPI *AddRef)(re_ITextServices *);
+    ULONG (WINAPI *Release)(re_ITextServices *);
+    HRESULT (RE_THISCALL *TxSendMessage)(re_ITextServices *, UINT, WPARAM, LPARAM, LRESULT *);
+    HRESULT (RE_THISCALL *TxDraw)(re_ITextServices *, DWORD, LONG, void *, void *, HDC, HDC, const RECT *, const RECT *, RECT *, BOOL (WINAPI *)(DWORD), DWORD, LONG);
+    HRESULT (RE_THISCALL *TxGetHScroll)(re_ITextServices *, LONG *, LONG *, LONG *, LONG *, BOOL *);
+    HRESULT (RE_THISCALL *TxGetVScroll)(re_ITextServices *, LONG *, LONG *, LONG *, LONG *, BOOL *);
+    HRESULT (RE_THISCALL *OnTxSetCursor)(re_ITextServices *, DWORD, LONG, void *, void *, HDC, HDC, const RECT *, INT, INT);
+    HRESULT (RE_THISCALL *TxQueryHitPoint)(re_ITextServices *, DWORD, LONG, void *, void *, HDC, HDC, const RECT *, INT, INT, DWORD *);
+    HRESULT (RE_THISCALL *OnTxInPlaceActivate)(re_ITextServices *, const RECT *);
+    HRESULT (RE_THISCALL *OnTxInPlaceDeactivate)(re_ITextServices *);
+    HRESULT (RE_THISCALL *OnTxUIActivate)(re_ITextServices *);
+    HRESULT (RE_THISCALL *OnTxUIDeactivate)(re_ITextServices *);
+    HRESULT (RE_THISCALL *TxGetText)(re_ITextServices *, WCHAR **);
+    HRESULT (RE_THISCALL *TxSetText)(re_ITextServices *, LPCWSTR);
+    HRESULT (RE_THISCALL *TxGetCurTargetX)(re_ITextServices *, LONG *);
+    HRESULT (RE_THISCALL *TxGetBaseLinePos)(re_ITextServices *, LONG *);
+    HRESULT (RE_THISCALL *TxGetNaturalSize)(re_ITextServices *, DWORD, HDC, HDC, void *, DWORD, const SIZE *, LONG *, LONG *);
+    HRESULT (RE_THISCALL *TxGetDropTarget)(re_ITextServices *, void **);
+    HRESULT (RE_THISCALL *OnTxPropertyBitsChange)(re_ITextServices *, DWORD, DWORD);
+    HRESULT (RE_THISCALL *TxGetCachedSize)(re_ITextServices *, DWORD *, DWORD *);
+};
+struct re_ITextServices { const re_ITextServicesVtbl *lpVtbl; };
+
+struct re_IRichEditOle;
+struct re_IRichEditOleVtbl {
+    HRESULT (WINAPI *QueryInterface)(re_IRichEditOle *, const GUID *, void **);
+    ULONG (WINAPI *AddRef)(re_IRichEditOle *);
+    ULONG (WINAPI *Release)(re_IRichEditOle *);
+    HRESULT (WINAPI *GetClientSite)(re_IRichEditOle *, void **);
+    LONG (WINAPI *GetObjectCount)(re_IRichEditOle *);
+    LONG (WINAPI *GetLinkCount)(re_IRichEditOle *);
+    HRESULT (WINAPI *GetObject)(re_IRichEditOle *, LONG, void *, DWORD);
+    HRESULT (WINAPI *InsertObject)(re_IRichEditOle *, void *);
+    HRESULT (WINAPI *ConvertObject)(re_IRichEditOle *, LONG, const GUID *, const char *);
+    HRESULT (WINAPI *ActivateAs)(re_IRichEditOle *, const GUID *, const GUID *);
+    HRESULT (WINAPI *SetHostNames)(re_IRichEditOle *, const char *, const char *);
+    HRESULT (WINAPI *SetLinkAvailable)(re_IRichEditOle *, LONG, BOOL);
+    HRESULT (WINAPI *SetDvaspect)(re_IRichEditOle *, LONG, DWORD);
+    HRESULT (WINAPI *HandsOffStorage)(re_IRichEditOle *, LONG);
+    HRESULT (WINAPI *SaveCompleted)(re_IRichEditOle *, LONG, void *);
+    HRESULT (WINAPI *InPlaceDeactivate)(re_IRichEditOle *);
+    HRESULT (WINAPI *ContextSensitiveHelp)(re_IRichEditOle *, BOOL);
+    HRESULT (WINAPI *GetClipboardData)(re_IRichEditOle *, CHARRANGE_ *, DWORD, void **);
+    HRESULT (WINAPI *ImportDataObject)(re_IRichEditOle *, void *, WORD, HANDLE);
+};
+struct re_IRichEditOle { const re_IRichEditOleVtbl *lpVtbl; };
+
+struct text_services {
+    re_IUnknown inner_unk;
+    re_ITextServices ts_iface;
+    re_IRichEditOle ole_iface;
+    re_IUnknown *outer_unk;
+    re_ITextHost *host;
+    LONG ref;
+    bool in_place_active;
+    bool ui_active;
+    DWORD cached_w, cached_h;
+    re editor;
+};
+
+text_services *ts_from_unk(re_IUnknown *u) { return (text_services *)((char *)u - offsetof(text_services, inner_unk)); }
+text_services *ts_from_ts(re_ITextServices *t) { return (text_services *)((char *)t - offsetof(text_services, ts_iface)); }
+text_services *ts_from_ole(re_IRichEditOle *o) { return (text_services *)((char *)o - offsetof(text_services, ole_iface)); }
+
+bool guid_eq(const GUID *a, const GUID *b) { return a && b && !memcmp(a, b, sizeof(GUID)); }
+
+HRESULT WINAPI ts_inner_qi(re_IUnknown *iface, const GUID *iid, void **out)
+{
+    if (!out) return (HRESULT)0x80004003; /* E_POINTER */
+    *out = nullptr;
+    if (!iid) return (HRESULT)0x80070057;
+    text_services *s = ts_from_unk(iface);
+    if (guid_eq(iid, &re_IID_IUnknown)) *out = &s->inner_unk;
+    else if (guid_eq(iid, &exp_IID_ITextServices)) *out = &s->ts_iface;
+    else if (guid_eq(iid, &exp_IID_IRichEditOle)) *out = &s->ole_iface;
+    else return (HRESULT)0x80004002; /* E_NOINTERFACE */
+    ((re_IUnknown *)*out)->lpVtbl->AddRef((re_IUnknown *)*out);
+    return 0;
+}
+ULONG WINAPI ts_inner_addref(re_IUnknown *iface)
+{
+    text_services *s = ts_from_unk(iface);
+    return (ULONG)__atomic_add_fetch(&s->ref, 1, __ATOMIC_RELAXED);
+}
+ULONG WINAPI ts_inner_release(re_IUnknown *iface)
+{
+    text_services *s = ts_from_unk(iface);
+    LONG r = __atomic_sub_fetch(&s->ref, 1, __ATOMIC_ACQ_REL);
+    if (r == 0) {
+        free_fonts(&s->editor);
+        if (s->host) s->host->lpVtbl->Release(s->host);
+        delete s;
+    }
+    return (ULONG)r;
+}
+const re_IUnknownVtbl ts_inner_vtbl = { ts_inner_qi, ts_inner_addref, ts_inner_release };
+
+HRESULT WINAPI ts_qi(re_ITextServices *iface, const GUID *iid, void **out)
+{
+    text_services *s = ts_from_ts(iface);
+    return s->outer_unk->lpVtbl->QueryInterface(s->outer_unk, iid, out);
+}
+ULONG WINAPI ts_addref(re_ITextServices *iface)
+{
+    text_services *s = ts_from_ts(iface);
+    return s->outer_unk->lpVtbl->AddRef(s->outer_unk);
+}
+ULONG WINAPI ts_release(re_ITextServices *iface)
+{
+    text_services *s = ts_from_ts(iface);
+    return s->outer_unk->lpVtbl->Release(s->outer_unk);
+}
+
+void ts_sync_host_rect(text_services *s, const RECT *prc)
+{
+    RECT rc = s->editor.user_rect;
+    if (prc) rc = *prc;
+    else if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxGetClientRect) {
+        RECT hr_rc = {};
+        if (s->host->lpVtbl->TxGetClientRect(s->host, &hr_rc) == 0) rc = hr_rc;
+    }
+    s->editor.user_rect = rc;
+    s->editor.use_user_rect = true;
+    s->editor.dirty = true;
+    s->cached_w = (DWORD)std::max<LONG>(0, rc.right - rc.left);
+    s->cached_h = (DWORD)std::max<LONG>(0, rc.bottom - rc.top);
+}
+
+HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM wp, LPARAM lp, LRESULT *plres)
+{
+    text_services *s = ts_from_ts(iface);
+    re *e = &s->editor;
+    LRESULT res = 0;
+    HRESULT hr = 0; /* S_OK */
+    switch (msg) {
+    case 0x000C: { /* WM_SETTEXT */
+        const char *a = (const char *)lp;
+        if (a && is_rtf(a, strnlen(a, 6))) load_rtf(e, a, strlen(a), false, false);
+        else {
+            std::u16string t = lp ? std::u16string((const char16_t *)lp) : u"";
+            set_document(e, text_doc(e, t), false);
+        }
+        e->modified = false;
+        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+        res = 1;
+        break;
+    }
+    case 0x000D: { /* WM_GETTEXT */
+        std::u16string t = range_text(e, 0, len(e), true, false);
+        res = copy_out(e, t, (void *)lp, (long)wp, false);
+        break;
+    }
+    case 0x000E: { /* WM_GETTEXTLENGTH */
+        res = (LRESULT)range_text(e, 0, len(e), true, false).size();
+        break;
+    }
+    case EM_GETSEL_: {
+        int lo = sel_lo(e), hi = sel_hi(e);
+        if (wp) *(DWORD *)wp = (DWORD)lo;
+        if (lp) *(DWORD *)lp = (DWORD)hi;
+        res = UI_MAKELONG(lo & 0xFFFF, hi & 0xFFFF);
+        break;
+    }
+    case EM_SETSEL_: {
+        int a = (int)(LONG)wp, b = (int)(LONG)lp;
+        if (a == -1) a = b = sel_hi(e);
+        else { if (a < 0) a = 0; if (b < 0) b = len(e) + 1; }
+        set_sel_raw(e, a, b);
+        res = 0;
+        break;
+    }
+    case EM_EXGETSEL_: {
+        CHARRANGE_ *cr = (CHARRANGE_ *)lp;
+        if (cr) { cr->cpMin = sel_lo(e); cr->cpMax = sel_hi(e); }
+        break;
+    }
+    case EM_EXSETSEL_: {
+        const CHARRANGE_ *cr = (const CHARRANGE_ *)lp;
+        if (cr) {
+            int a = cr->cpMin, b = cr->cpMax;
+            if (a == 0 && b == -1) { a = 0; b = len(e) + 1; }
+            else { if (a < 0) a = len(e) + 1; if (b < 0) b = len(e) + 1; }
+            set_sel_raw(e, a, b);
+        }
+        res = sel_hi(e);
+        break;
+    }
+    case EM_REPLACESEL_: {
+        std::u16string t = lp ? std::u16string((const char16_t *)lp) : u"";
+        if (wp) push_undo(e, false);
+        int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+        if (hi > lo) {
+            e->d.text.erase((size_t)lo, (size_t)(hi - lo));
+            e->d.cf.erase(e->d.cf.begin() + lo, e->d.cf.begin() + hi);
+            e->d.pf.erase(e->d.pf.begin() + lo, e->d.pf.begin() + hi);
+        }
+        std::u16string norm = normalize(t, !(e->wl_props & 2 /* TXTBIT_MULTILINE */));
+        uint16_t cfi = e->d.cf_index(e->ins_cf);
+        e->d.text.insert((size_t)lo, norm);
+        e->d.cf.insert(e->d.cf.begin() + lo, norm.size(), cfi);
+        e->d.pf.insert(e->d.pf.begin() + lo, norm.size(), 0);
+        set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
+        e->modified = true;
+        e->dirty = true;
+        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+        break;
+    }
+    case EM_GETTEXTLENGTHEX_: {
+        const GETTEXTLENGTHEX_ *gt = (const GETTEXTLENGTHEX_ *)wp;
+        bool crlf = gt && (gt->flags & GTL_USECRLF);
+        std::u16string t = range_text(e, 0, len(e), crlf, false);
+        if (gt && gt->codepage == 1200) res = (gt->flags & GTL_NUMBYTES) ? (LRESULT)(t.size() * 2) : (LRESULT)t.size();
+        else res = (LRESULT)cp_encode(gt ? gt->codepage : 0, t).size();
+        break;
+    }
+    case EM_GETTEXTEX_: {
+        const GETTEXTEX_ *gt = (const GETTEXTEX_ *)wp;
+        if (!gt || !lp || !gt->cb) { res = 0; break; }
+        bool sel_only = (gt->flags & GT_SELECTION) != 0;
+        std::u16string t = sel_only ? range_text(e, sel_lo(e), sel_hi(e), (gt->flags & GT_USECRLF) != 0, false, (gt->flags & GT_NOHIDDENTEXT) != 0)
+                                    : range_text(e, 0, len(e), (gt->flags & GT_USECRLF) != 0, false, (gt->flags & GT_NOHIDDENTEXT) != 0);
+        if (gt->codepage == 1200) res = copy_out(e, t, (void *)lp, (long)(gt->cb / 2), false);
+        else {
+            std::string enc = cp_encode(gt->codepage, t);
+            size_t k = std::min(enc.size(), (size_t)gt->cb - 1);
+            memcpy((void *)lp, enc.data(), k);
+            ((char *)lp)[k] = 0;
+            res = (LRESULT)k;
+        }
+        break;
+    }
+    case EM_SETTEXTEX_: {
+        const SETTEXTEX_ *st = (const SETTEXTEX_ *)wp;
+        UINT cp = st ? st->codepage : 1200;
+        bool sel_only = st && (st->flags & ST_SELECTION);
+        std::u16string t;
+        if (lp) {
+            if (cp == 1200) t = std::u16string((const char16_t *)lp);
+            else t = cp_decode(cp, (const char *)lp, strlen((const char *)lp));
+        }
+        if (sel_only) {
+            int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+            if (hi > lo) {
+                e->d.text.erase((size_t)lo, (size_t)(hi - lo));
+                e->d.cf.erase(e->d.cf.begin() + lo, e->d.cf.begin() + hi);
+                e->d.pf.erase(e->d.pf.begin() + lo, e->d.pf.begin() + hi);
+            }
+            std::u16string norm = normalize(t, !(e->wl_props & 2));
+            uint16_t cfi = e->d.cf_index(e->ins_cf);
+            e->d.text.insert((size_t)lo, norm);
+            e->d.cf.insert(e->d.cf.begin() + lo, norm.size(), cfi);
+            e->d.pf.insert(e->d.pf.begin() + lo, norm.size(), 0);
+            set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
+        } else {
+            set_document(e, text_doc(e, t), false);
+        }
+        e->modified = sel_only;
+        e->dirty = true;
+        res = 1;
+        break;
+    }
+    case EM_GETTEXTRANGE_: {
+        TEXTRANGE_ *tr = (TEXTRANGE_ *)lp;
+        if (!tr || !tr->text) { res = 0; break; }
+        int a = tr->chrg.cpMin, b = tr->chrg.cpMax;
+        if (b == -1) b = len(e);
+        std::u16string t = range_text(e, a, b, false, false);
+        memcpy(tr->text, t.data(), t.size() * 2);
+        ((WCHAR *)tr->text)[t.size()] = 0;
+        res = (LRESULT)t.size();
+        break;
+    }
+    case EM_GETSELTEXT_: {
+        std::u16string t = range_text(e, sel_lo(e), sel_hi(e), false, false);
+        if (lp) { memcpy((void *)lp, t.data(), t.size() * 2); ((WCHAR *)lp)[t.size()] = 0; }
+        res = (LRESULT)t.size();
+        break;
+    }
+    case EM_GETLINECOUNT_: layout(e); res = (LRESULT)e->lines.size(); break;
+    case EM_LINEINDEX_: res = line_index(e, (int)wp); break;
+    case EM_LINELENGTH_: res = line_length(e, (int)wp); break;
+    case EM_LINEFROMCHAR_: case EM_EXLINEFROMCHAR_: {
+        int p = (msg == EM_EXLINEFROMCHAR_) ? (int)lp : (int)wp;
+        res = line_of(e, p < 0 ? std::min(e->caret, len(e)) : p);
+        break;
+    }
+    case EM_GETMODIFY_: res = e->modified ? (LRESULT)-1 : 0; break;
+    case EM_SETMODIFY_: e->modified = wp != 0; break;
+    case EM_LIMITTEXT_: case EM_EXLIMITTEXT_: {
+        long lim = (msg == EM_EXLIMITTEXT_) ? (long)lp : (long)wp;
+        e->limit = lim > 0 ? lim : 65535;
+        break;
+    }
+    case EM_GETLIMITTEXT_: res = e->limit; break;
+    case EM_CANUNDO_: res = !e->undo.empty(); break;
+    case EM_CANREDO_: res = !e->redo.empty(); break;
+    case EM_EMPTYUNDOBUFFER_: e->undo.clear(); e->redo.clear(); e->typing = false; break;
+    case EM_SETUNDOLIMIT_: e->undo_limit = std::max(0, (int)wp); res = e->undo_limit; break;
+    case EM_GETEVENTMASK_: res = (LRESULT)e->event_mask; break;
+    case EM_SETEVENTMASK_: { DWORD old = e->event_mask; e->event_mask = (DWORD)lp; res = (LRESULT)old; break; }
+    case EM_SETBKGNDCOLOR_: { COLORREF old = bk_color(e); e->sys_bk = wp != 0; if (!wp) e->bk = (COLORREF)lp; res = (LRESULT)old; break; }
+    case EM_GETTEXTMODE_: res = e->text_mode; break;
+    case EM_GETZOOM_: if (wp) *(int *)wp = e->zoom_num; if (lp) *(int *)lp = e->zoom_den; res = TRUE; break;
+    case EM_SETZOOM_: {
+        int num = (int)wp, den = (int)lp;
+        if (num == 0 && den == 0) { e->zoom_num = e->zoom_den = 0; res = TRUE; }
+        else if (num > 0 && den > 0 && num * 64 >= den && num <= den * 64) { e->zoom_num = num; e->zoom_den = den; res = TRUE; }
+        else res = FALSE;
+        if (res) { free_fonts(e); e->dirty = true; }
+        break;
+    }
+    case EM_GETOLEINTERFACE_:
+        if (lp) {
+            *(void **)lp = &s->ole_iface;
+            s->ole_iface.lpVtbl->AddRef(&s->ole_iface);
+            res = TRUE;
+        }
+        break;
+    default:
+        hr = 1; /* S_FALSE */
+        break;
+    }
+    if (plres) *plres = res;
+    return hr;
+}
+
+HRESULT RE_THISCALL ts_TxDraw(re_ITextServices *iface, DWORD aspect, LONG lindex, void *pvAspect, void *ptd,
+                              HDC hdcDraw, HDC hicTargetDev, const RECT *lprcBounds, const RECT *lprcWBounds,
+                              RECT *lprcUpdate, BOOL (WINAPI *pfnContinue)(DWORD), DWORD dwContinue, LONG lViewId)
+{
+    (void)aspect; (void)lindex; (void)pvAspect; (void)ptd; (void)hicTargetDev; (void)lprcWBounds;
+    (void)lprcUpdate; (void)pfnContinue; (void)dwContinue; (void)lViewId;
+    if (!hdcDraw) return (HRESULT)0x80070057; /* E_INVALIDARG */
+    text_services *s = ts_from_ts(iface);
+    if (lprcBounds) ts_sync_host_rect(s, lprcBounds);
+    paint(&s->editor, hdcDraw);
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetHScroll(re_ITextServices *iface, LONG *plMin, LONG *plMax, LONG *plPos, LONG *plPage, BOOL *pfEnabled)
+{
+    text_services *s = ts_from_ts(iface);
+    layout(&s->editor);
+    RECT fr = format_rect(&s->editor);
+    LONG page = std::max<LONG>(1, fr.right - fr.left);
+    if (plMin) *plMin = 0;
+    if (plMax) *plMax = std::max<LONG>(0, s->editor.doc_w);
+    if (plPos) *plPos = s->editor.xscroll;
+    if (plPage) *plPage = page;
+    if (pfEnabled) *pfEnabled = s->editor.want_hscroll && s->editor.doc_w > page;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetVScroll(re_ITextServices *iface, LONG *plMin, LONG *plMax, LONG *plPos, LONG *plPage, BOOL *pfEnabled)
+{
+    text_services *s = ts_from_ts(iface);
+    layout(&s->editor);
+    RECT fr = format_rect(&s->editor);
+    LONG page = std::max<LONG>(1, fr.bottom - fr.top);
+    if (plMin) *plMin = 0;
+    if (plMax) *plMax = std::max<LONG>(0, s->editor.doc_h);
+    if (plPos) *plPos = s->editor.yscroll;
+    if (plPage) *plPage = page;
+    if (pfEnabled) *pfEnabled = s->editor.want_vscroll && s->editor.doc_h > page;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_OnTxSetCursor(re_ITextServices *iface, DWORD aspect, LONG lindex, void *pvAspect, void *ptd,
+                                     HDC hdcDraw, HDC hicTargetDev, const RECT *lprcClient, INT x, INT y)
+{
+    (void)aspect; (void)lindex; (void)pvAspect; (void)ptd; (void)hdcDraw; (void)hicTargetDev;
+    text_services *s = ts_from_ts(iface);
+    const RECT &rc = lprcClient ? *lprcClient : s->editor.user_rect;
+    bool inside = x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
+    if (inside && s->host && s->host->lpVtbl && s->host->lpVtbl->TxSetCursor) {
+        UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
+        s->host->lpVtbl->TxSetCursor(s->host, LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32513 /* IDC_IBEAM */), TRUE);
+    }
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxQueryHitPoint(re_ITextServices *iface, DWORD aspect, LONG lindex, void *pvAspect, void *ptd,
+                                       HDC hdcDraw, HDC hicTargetDev, const RECT *lprcClient, INT x, INT y, DWORD *pHitResult)
+{
+    (void)aspect; (void)lindex; (void)pvAspect; (void)ptd; (void)hdcDraw; (void)hicTargetDev;
+    if (!pHitResult) return (HRESULT)0x80004003;
+    text_services *s = ts_from_ts(iface);
+    const RECT &rc = lprcClient ? *lprcClient : s->editor.user_rect;
+    *pHitResult = (x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom) ? 3 /* TXTHITRESULT_HIT */ : 0 /* TXTHITRESULT_NOHIT */;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_OnTxInPlaceActivate(re_ITextServices *iface, const RECT *prcClient)
+{
+    text_services *s = ts_from_ts(iface);
+    s->in_place_active = true;
+    ts_sync_host_rect(s, prcClient);
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_OnTxInPlaceDeactivate(re_ITextServices *iface)
+{
+    text_services *s = ts_from_ts(iface);
+    s->in_place_active = false;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_OnTxUIActivate(re_ITextServices *iface)
+{
+    text_services *s = ts_from_ts(iface);
+    s->ui_active = true;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_OnTxUIDeactivate(re_ITextServices *iface)
+{
+    text_services *s = ts_from_ts(iface);
+    s->ui_active = false;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetText(re_ITextServices *iface, WCHAR **pbstrText)
+{
+    if (!pbstrText) return (HRESULT)0x80004003; /* E_POINTER */
+    *pbstrText = nullptr;
+    text_services *s = ts_from_ts(iface);
+    std::u16string t = range_text(&s->editor, 0, len(&s->editor), false, false);
+    UI("oleaut32", SysAllocStringLen, WCHAR *(WINAPI *)(const WCHAR *, UINT));
+    if (!SysAllocStringLen_) return (HRESULT)0x80004005;
+    WCHAR *b = SysAllocStringLen_((const WCHAR *)t.data(), (UINT)t.size());
+    if (!b) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+    *pbstrText = b;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
+{
+    text_services *s = ts_from_ts(iface);
+    std::u16string t = pszText ? std::u16string((const char16_t *)pszText) : u"";
+    set_document(&s->editor, text_doc(&s->editor, t), false);
+    s->editor.modified = false;
+    s->editor.dirty = true;
+    if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetCurTargetX(re_ITextServices *iface, LONG *x)
+{
+    if (!x) return (HRESULT)0x80004003;
+    text_services *s = ts_from_ts(iface);
+    POINT pt = pos_of(&s->editor, s->editor.caret);
+    *x = s->editor.goal_x >= 0 ? s->editor.goal_x : pt.x;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetBaseLinePos(re_ITextServices *iface, LONG *x)
+{
+    if (!x) return (HRESULT)0x80004003;
+    text_services *s = ts_from_ts(iface);
+    layout(&s->editor);
+    *x = s->editor.lines.empty() ? 12 : s->editor.lines[0].ascent;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetNaturalSize(re_ITextServices *iface, DWORD aspect, HDC hdcDraw, HDC hicTargetDev,
+                                        void *ptd, DWORD dwMode, const SIZE *psizelExtent, LONG *pwidth, LONG *pheight)
+{
+    (void)aspect; (void)hdcDraw; (void)hicTargetDev; (void)ptd; (void)dwMode; (void)psizelExtent;
+    if (!pwidth || !pheight) return (HRESULT)0x80070057;
+    text_services *s = ts_from_ts(iface);
+    RECT saved = s->editor.user_rect;
+    if (*pwidth > 0) {
+        s->editor.user_rect = { 0, 0, *pwidth, *pheight > 0 ? *pheight : 0x7FFF };
+        s->editor.use_user_rect = true;
+        s->editor.dirty = true;
+    }
+    layout(&s->editor);
+    *pwidth = s->editor.doc_w;
+    *pheight = s->editor.doc_h;
+    s->editor.user_rect = saved;
+    s->editor.dirty = true;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetDropTarget(re_ITextServices *iface, void **ppDropTarget)
+{
+    (void)iface;
+    if (!ppDropTarget) return (HRESULT)0x80004003;
+    *ppDropTarget = nullptr;
+    return (HRESULT)0x80004001; /* E_NOTIMPL: OLE drag-drop not attached */
+}
+
+HRESULT RE_THISCALL ts_OnTxPropertyBitsChange(re_ITextServices *iface, DWORD dwMask, DWORD dwBits)
+{
+    text_services *s = ts_from_ts(iface);
+    s->editor.wl_props = (s->editor.wl_props & ~dwMask) | (dwBits & dwMask);
+    if (dwMask & 0x100000 /* TXTBIT_CLIENTRECTCHANGE */) ts_sync_host_rect(s, nullptr);
+    s->editor.dirty = true;
+    return 0;
+}
+
+HRESULT RE_THISCALL ts_TxGetCachedSize(re_ITextServices *iface, DWORD *pdwWidth, DWORD *pdwHeight)
+{
+    if (!pdwWidth || !pdwHeight) return (HRESULT)0x80070057;
+    text_services *s = ts_from_ts(iface);
+    *pdwWidth = s->cached_w;
+    *pdwHeight = s->cached_h;
+    return 0;
+}
+
+const re_ITextServicesVtbl ts_vtbl = {
+    ts_qi, ts_addref, ts_release,
+    ts_TxSendMessage, ts_TxDraw, ts_TxGetHScroll, ts_TxGetVScroll,
+    ts_OnTxSetCursor, ts_TxQueryHitPoint, ts_OnTxInPlaceActivate, ts_OnTxInPlaceDeactivate,
+    ts_OnTxUIActivate, ts_OnTxUIDeactivate, ts_TxGetText, ts_TxSetText,
+    ts_TxGetCurTargetX, ts_TxGetBaseLinePos, ts_TxGetNaturalSize, ts_TxGetDropTarget,
+    ts_OnTxPropertyBitsChange, ts_TxGetCachedSize
+};
+
+HRESULT WINAPI ole_qi(re_IRichEditOle *iface, const GUID *iid, void **out) { return ts_from_ole(iface)->outer_unk->lpVtbl->QueryInterface(ts_from_ole(iface)->outer_unk, iid, out); }
+ULONG WINAPI ole_addref(re_IRichEditOle *iface) { return ts_from_ole(iface)->outer_unk->lpVtbl->AddRef(ts_from_ole(iface)->outer_unk); }
+ULONG WINAPI ole_release(re_IRichEditOle *iface) { return ts_from_ole(iface)->outer_unk->lpVtbl->Release(ts_from_ole(iface)->outer_unk); }
+HRESULT WINAPI ole_GetClientSite(re_IRichEditOle *, void **pp) { if (!pp) return (HRESULT)0x80004003; *pp = nullptr; return (HRESULT)0x80004005; }
+LONG WINAPI ole_GetObjectCount(re_IRichEditOle *) { return 0; }
+LONG WINAPI ole_GetLinkCount(re_IRichEditOle *) { return 0; }
+HRESULT WINAPI ole_GetObject(re_IRichEditOle *, LONG, void *, DWORD) { return (HRESULT)0x80070057; }
+HRESULT WINAPI ole_InsertObject(re_IRichEditOle *, void *) { return (HRESULT)0x80004001; }
+HRESULT WINAPI ole_ConvertObject(re_IRichEditOle *, LONG, const GUID *, const char *) { return (HRESULT)0x80004001; }
+HRESULT WINAPI ole_ActivateAs(re_IRichEditOle *, const GUID *, const GUID *) { return (HRESULT)0x80004001; }
+HRESULT WINAPI ole_SetHostNames(re_IRichEditOle *, const char *, const char *) { return 0; }
+HRESULT WINAPI ole_SetLinkAvailable(re_IRichEditOle *, LONG, BOOL) { return (HRESULT)0x80070057; }
+HRESULT WINAPI ole_SetDvaspect(re_IRichEditOle *, LONG, DWORD) { return (HRESULT)0x80070057; }
+HRESULT WINAPI ole_HandsOffStorage(re_IRichEditOle *, LONG) { return (HRESULT)0x80070057; }
+HRESULT WINAPI ole_SaveCompleted(re_IRichEditOle *, LONG, void *) { return (HRESULT)0x80070057; }
+HRESULT WINAPI ole_InPlaceDeactivate(re_IRichEditOle *) { return 0; }
+HRESULT WINAPI ole_ContextSensitiveHelp(re_IRichEditOle *, BOOL) { return 0; }
+HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *, CHARRANGE_ *, DWORD, void **pp) { if (pp) *pp = nullptr; return (HRESULT)0x80004001; }
+HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *, void *, WORD, HANDLE) { return (HRESULT)0x80004001; }
+
+const re_IRichEditOleVtbl ole_vtbl = {
+    ole_qi, ole_addref, ole_release,
+    ole_GetClientSite, ole_GetObjectCount, ole_GetLinkCount, ole_GetObject, ole_InsertObject,
+    ole_ConvertObject, ole_ActivateAs, ole_SetHostNames, ole_SetLinkAvailable, ole_SetDvaspect,
+    ole_HandsOffStorage, ole_SaveCompleted, ole_InPlaceDeactivate, ole_ContextSensitiveHelp,
+    ole_GetClipboardData, ole_ImportDataObject
+};
+
+} // namespace
+
+/* exports: windowless ITextServices, window procedures, and IIDs */
+static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
+{
+    if (!out) return (LONG)0x80004003; /* E_POINTER */
+    *out = nullptr;
+    if (!host) return (LONG)0x80004003; /* E_POINTER */
+    text_services *s = new (std::nothrow) text_services();
+    if (!s) return (LONG)0x8007000E; /* E_OUTOFMEMORY */
+    s->inner_unk.lpVtbl = &ts_inner_vtbl;
+    s->ts_iface.lpVtbl = &ts_vtbl;
+    s->ole_iface.lpVtbl = &ole_vtbl;
+    s->outer_unk = outer ? (re_IUnknown *)outer : &s->inner_unk;
+    s->host = (re_ITextHost *)host;
+    s->host->lpVtbl->AddRef(s->host);
+    s->ref = 1;
+    s->in_place_active = false;
+    s->ui_active = false;
+    s->editor.hwnd = nullptr;
+    s->editor.windowless = true;
+    s->editor.version = 2;
+    s->editor.def_cf = CF();
+    s->editor.def_cf.face = intern(u"MS Shell Dlg");
+    s->editor.def_cf.height = 200;
+    s->editor.d = doc();
+    s->editor.d.cfs[0] = s->editor.def_cf;
+    s->editor.ins_cf = s->editor.def_cf;
+    s->editor.def_pf = PF();
+    s->editor.wl_props = 0x1 | 0x2; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE */
+    s->editor.user_rect = { 0, 0, 400, 200 };
+    s->editor.use_user_rect = true;
+    if (s->host->lpVtbl && s->host->lpVtbl->TxGetPropertyBits) {
+        DWORD bits = 0;
+        if (s->host->lpVtbl->TxGetPropertyBits(s->host, 0xFFFFFFFFu, &bits) == 0)
+            s->editor.wl_props = bits;
+    }
+    ts_sync_host_rect(s, nullptr);
+    *out = &s->inner_unk;
+    return 0; /* S_OK */
+}
 static WINAPI BOOL tt_REExtendedRegisterClass(void) { tt_richedit_attach("riched20"); return TRUE; }
 static WINAPI LRESULT tt_RichEditANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re20_proc(h, m, wp, lp); }
 static WINAPI LRESULT tt_RichEdit10ANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re10_proc(h, m, wp, lp); }
@@ -2453,8 +3118,18 @@ static WINAPI LONG tt_DllGetVersion(DWORD *info)
 }
 
 TT_EXPORTS("riched20", riched20,
-    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEdit10ANSIWndProc))
+    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEdit10ANSIWndProc),
+    { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
+    { "IID_IRichEditOleCallback", (void *)&exp_IID_IRichEditOleCallback },
+    { "IID_ITextServices", (void *)&exp_IID_ITextServices },
+    { "IID_ITextHost", (void *)&exp_IID_ITextHost },
+    { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 })
 TT_EXPORTS("msftedit", msftedit,
-    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc))
+    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc),
+    { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
+    { "IID_IRichEditOleCallback", (void *)&exp_IID_IRichEditOleCallback },
+    { "IID_ITextServices", (void *)&exp_IID_ITextServices },
+    { "IID_ITextHost", (void *)&exp_IID_ITextHost },
+    { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 })
 TT_EXPORTS("riched32", riched32,
     TT_X(DllGetVersion))

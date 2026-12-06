@@ -762,7 +762,19 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
 
 TT_EXPORTS("gdi32", gdi32_core_blit, TT_X(FillRgn), TT_X(PaintRgn), TT_X(InvertRgn), TT_X(FrameRgn), TT_X(PatBlt), TT_X(StretchBlt), TT_X(BitBlt),
     TT_X(MaskBlt), TT_X(PlgBlt), TT_X(GdiAlphaBlend), TT_X(GdiTransparentBlt), TT_X(GdiGradientFill))
+static int32_t g_msimg32_ddraw_flag = 0;
+static WINAPI BOOL tt_msimg32_DllInitialize(HANDLE hinst, DWORD reason, void *reserved)
+{
+    (void)hinst; (void)reason; (void)reserved;
+    return TRUE;
+}
+static WINAPI void tt_vSetDdrawflag(void)
+{
+    __atomic_store_n(&g_msimg32_ddraw_flag, 1, __ATOMIC_RELEASE);
+}
+
 /* msimg32 forwards to gdi32 */
 TT_EXPORTS("msimg32", msimg32_blit, { "AlphaBlend", (void *)tt_GdiAlphaBlend }, { "TransparentBlt", (void *)tt_GdiTransparentBlt },
-    { "GradientFill", (void *)tt_GdiGradientFill })
+    { "GradientFill", (void *)tt_GdiGradientFill },
+    { "DllInitialize", (void *)tt_msimg32_DllInitialize }, TT_X(vSetDdrawflag))
 TT_EXPORTS("user32", user32_gdi_blit, TT_X(FillRect), TT_X(FrameRect), TT_X(InvertRect), TT_X(DrawFocusRect))

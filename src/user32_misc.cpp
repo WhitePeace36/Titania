@@ -558,6 +558,78 @@ static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
     if (!n || (uintptr_t)n < 0x10000) return tt_RemovePropW(h, (LPCWSTR)n);
     WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
 }
+struct prop_snap { uintptr_t atom; std::u16string name; HANDLE data; };
+static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    tt::ScopedLock l(prop_lock);
+    for (tt_prop *p = w->props; p; p = p->next) {
+        prop_snap s = { p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
+        out.push_back(std::move(s));
+    }
+    return true;
+}
+typedef BOOL (WINAPI *PROPENUMPROCW_)(HWND, LPCWSTR, HANDLE);
+typedef BOOL (WINAPI *PROPENUMPROCA_)(HWND, LPCSTR, HANDLE);
+typedef BOOL (WINAPI *PROPENUMPROCEXW_)(HWND, LPWSTR, HANDLE, ULONG_PTR);
+typedef BOOL (WINAPI *PROPENUMPROCEXA_)(HWND, LPSTR, HANDLE, ULONG_PTR);
+static WINAPI int tt_EnumPropsExW(HWND h, PROPENUMPROCEXW_ cb, LPARAM lp)
+{
+    if (!cb) return -1;
+    std::vector<prop_snap> snap;
+    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    int ret = -1;
+    for (const auto &s : snap) {
+        LPWSTR key = s.atom ? (LPWSTR)s.atom : (LPWSTR)s.name.c_str();
+        ret = cb(h, key, s.data, (ULONG_PTR)lp);
+        if (!ret) break;
+    }
+    return ret;
+}
+static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
+{
+    if (!cb) return -1;
+    std::vector<prop_snap> snap;
+    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    int ret = -1;
+    for (const auto &s : snap) {
+        char *a = s.atom ? nullptr : tt_w2acp((const WCHAR *)s.name.c_str(), -1);
+        LPSTR key = s.atom ? (LPSTR)s.atom : a;
+        ret = cb(h, key, s.data, (ULONG_PTR)lp);
+        free(a);
+        if (!ret) break;
+    }
+    return ret;
+}
+static WINAPI int tt_EnumPropsW(HWND h, PROPENUMPROCW_ cb)
+{
+    if (!cb) return -1;
+    std::vector<prop_snap> snap;
+    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    int ret = -1;
+    for (const auto &s : snap) {
+        LPCWSTR key = s.atom ? (LPCWSTR)s.atom : (LPCWSTR)s.name.c_str();
+        ret = cb(h, key, s.data);
+        if (!ret) break;
+    }
+    return ret;
+}
+static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
+{
+    if (!cb) return -1;
+    std::vector<prop_snap> snap;
+    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    int ret = -1;
+    for (const auto &s : snap) {
+        char *a = s.atom ? nullptr : tt_w2acp((const WCHAR *)s.name.c_str(), -1);
+        LPCSTR key = s.atom ? (LPCSTR)s.atom : a;
+        ret = cb(h, key, s.data);
+        free(a);
+        if (!ret) break;
+    }
+    return ret;
+}
 /* WINDOWINFO (60 bytes): Windows ignores cbSize (Wine's win tests: 0, half the size and UINT_MAX give the same data)
  * and fills every field, rectangles in screen coordinates. Bug: cxWindowBorders, cyWindowBorders, atomWindowType and
  * wCreatorVersion were never written (caller garbage), a child's rcWindow was parent-relative, and an invalid
@@ -1336,7 +1408,9 @@ TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW
     TT_X(AllowSetForegroundWindow),
     TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow), TT_X(GetCurrentMonitorTopologyId),
     TT_X(WaitForInputIdle), TT_X(IsImmersiveProcess), TT_X(GetGuiResources), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
-    TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo),
+    TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA),
+    TT_X(EnumPropsA), TT_X(EnumPropsW), TT_X(EnumPropsExA), TT_X(EnumPropsExW),
+    TT_X(GetWindowInfo), TT_X(GetTitleBarInfo),
     TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx), TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect),
     TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect), TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect),
     TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW), TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW),
