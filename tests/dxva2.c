@@ -18,7 +18,8 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define ERR_I2C 0xC0262582u
 #define ERR_PHYS 0xC026258Bu
-#define ERR_OPM_NOT_SUPPORTED ((HRESULT)0xC0262501u)
+#define ERR_OPM_NOT_SUPPORTED ((HRESULT)0xC0262500u)
+#define ERR_COPP_NOT_SUPPORTED ((HRESULT)0xC0262501u)
 #define MF_E_NO_MORE_TYPES_ ((HRESULT)0xC00D36B9u)
 
 /* ---- a stand-in IDirect3DDevice9(Ex): refcounted, creates refcounted surfaces, reports the primary monitor */
@@ -363,7 +364,8 @@ static void test_memory_config(void)
 }
 
 /* ---- DXVA-HD software plugin callback test fixture */
-static int sw_dev_created, sw_dev_destroyed, sw_vp_created, sw_vp_destroyed, sw_blt_calls;
+static int sw_dev_created, sw_dev_destroyed, sw_vp_created, sw_vp_destroyed, sw_blt_calls, sw_set_blt_calls, sw_set_stream_calls;
+static HRESULT sw_set_blt_hr = S_OK, sw_set_stream_hr = S_OK;
 static const GUID TEST_SW_VP_GUID = { 0x11223344, 0x5566, 0x7788, { 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 } };
 
 static HRESULT CALLBACK sw_create_dev(IDirect3DDevice9Ex *d, HANDLE *h) { sw_dev_created++; *h = (HANDLE)0x101; return S_OK; }
@@ -387,8 +389,8 @@ static HRESULT CALLBACK sw_get_filter(HANDLE h, DXVAHD_FILTER f, DXVAHD_FILTER_R
 static HRESULT CALLBACK sw_create_vp(HANDLE h, const GUID *g, HANDLE *vp)
 { if (!IsEqualGUID(g, &TEST_SW_VP_GUID)) return E_INVALIDARG; sw_vp_created++; *vp = (HANDLE)0x202; return S_OK; }
 static HRESULT CALLBACK sw_destroy_vp(HANDLE vp) { CHECK(vp == (HANDLE)0x202); sw_vp_destroyed++; return S_OK; }
-static HRESULT CALLBACK sw_set_blt(HANDLE vp, DXVAHD_BLT_STATE s, UINT sz, const void *d) { return S_OK; }
-static HRESULT CALLBACK sw_set_stream(HANDLE vp, UINT n, DXVAHD_STREAM_STATE s, UINT sz, const void *d) { return S_OK; }
+static HRESULT CALLBACK sw_set_blt(HANDLE vp, DXVAHD_BLT_STATE s, UINT sz, const void *d) { sw_set_blt_calls++; return sw_set_blt_hr; }
+static HRESULT CALLBACK sw_set_stream(HANDLE vp, UINT n, DXVAHD_STREAM_STATE s, UINT sz, const void *d) { sw_set_stream_calls++; return sw_set_stream_hr; }
 static HRESULT CALLBACK sw_blt(HANDLE vp, IDirect3DSurface9 *out, UINT frame, UINT count, const DXVAHD_STREAM_DATA *s)
 { CHECK(vp == (HANDLE)0x202); sw_blt_calls++; return S_OK; }
 static HRESULT CALLBACK sw_plugin_ok(UINT size, void *p)
@@ -529,12 +531,22 @@ static void test_dxvahd(void)
         CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(al_out), &al_out) == S_OK && al_out.Alpha == 0.5f);
         al.Alpha = 1.5f;
         CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(al), &al) == E_INVALIDARG);
+        {
+            volatile float zero = 0.0f;
+            al.Alpha = zero / zero;   /* NaN must be rejected */
+            CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(al), &al) == E_INVALIDARG);
+        }
 
         D3DCOLOR pal_in[2] = { 0x11223344, 0x55667788 }, pal_read[2] = { 0 };
         DXVAHD_STREAM_STATE_PALETTE_DATA pal = { 2, pal_in }, pal_out = { 2, pal_read };
         CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_PALETTE, sizeof(pal), &pal) == S_OK);
         CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_PALETTE, sizeof(pal_out), &pal_out) == S_OK);
         CHECK(pal_out.Count == 2 && pal_read[0] == 0x11223344 && pal_read[1] == 0x55667788);
+        /* empty palette with NULL pEntries clears cleanly without nullptr+0 UB */
+        pal.Count = 0; pal.pEntries = NULL;
+        CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_PALETTE, sizeof(pal), &pal) == S_OK);
+        pal_out.Count = 2; pal_out.pEntries = pal_read;
+        CHECK(IDXVAHD_VideoProcessor_GetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_PALETTE, sizeof(pal_out), &pal_out) == S_OK && pal_out.Count == 0);
 
         DXVAHD_STREAM_STATE_FILTER_DATA flt = { TRUE, 25 }, flt_out = { 0 };
         CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_FILTER_BRIGHTNESS, sizeof(flt), &flt) == S_OK);
@@ -566,14 +578,32 @@ static void test_dxvahd(void)
     IDXVAHD_Device_Release(hd);
     CHECK(dev.refs == 1);
 
-    /* software plugin path */
-    sw_dev_created = sw_dev_destroyed = sw_vp_created = sw_vp_destroyed = sw_blt_calls = 0;
+    /* software plugin path: validation must happen BEFORE plugin invocation and cache stays consistent on plugin error */
+    sw_dev_created = sw_dev_destroyed = sw_vp_created = sw_vp_destroyed = sw_blt_calls = sw_set_blt_calls = sw_set_stream_calls = 0;
+    sw_set_blt_hr = sw_set_stream_hr = S_OK;
     CHECK(pCreate((IDirect3DDevice9Ex *)&dev, &desc, DXVAHD_DEVICE_USAGE_PLAYBACK_NORMAL, sw_plugin_ok, &hd) == S_OK && hd);
     if (hd) {
         CHECK(sw_dev_created == 1);
         CHECK(IDXVAHD_Device_GetVideoProcessorDeviceCaps(hd, &caps) == S_OK && caps.DeviceType == DXVAHD_DEVICE_TYPE_OTHER);
         CHECK(IDXVAHD_Device_CreateVideoProcessor(hd, &TEST_SW_VP_GUID, &vp) == S_OK && vp && sw_vp_created == 1);
         if (vp) {
+            DXVAHD_BLT_STATE_ALPHA_FILL_DATA bad_af = { (DXVAHD_ALPHA_FILL_MODE)9, 0 };
+            CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_ALPHA_FILL, sizeof(bad_af), &bad_af) == E_INVALIDARG);
+            CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, 1, &bad_af) == E_INVALIDARG);
+            CHECK(sw_set_blt_calls == 0);   /* invalid inputs never reach plugin */
+
+            DXVAHD_STREAM_STATE_ALPHA_DATA bad_al = { TRUE, 2.0f };
+            CHECK(IDXVAHD_VideoProcessor_SetVideoProcessStreamState(vp, 0, DXVAHD_STREAM_STATE_ALPHA, sizeof(bad_al), &bad_al) == E_INVALIDARG);
+            CHECK(sw_set_stream_calls == 0);
+
+            /* Plugin failure must not mutate cached state */
+            sw_set_blt_hr = E_FAIL;
+            DXVAHD_BLT_STATE_TARGET_RECT_DATA tr = { TRUE, { 1, 2, 3, 4 } }, tr_out = { 0 };
+            CHECK(IDXVAHD_VideoProcessor_SetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, sizeof(tr), &tr) == E_FAIL);
+            CHECK(sw_set_blt_calls == 1);
+            CHECK(IDXVAHD_VideoProcessor_GetVideoProcessBltState(vp, DXVAHD_BLT_STATE_TARGET_RECT, sizeof(tr_out), &tr_out) == S_OK && !tr_out.Enable);
+            sw_set_blt_hr = S_OK;
+
             DXVAHD_STREAM_DATA sd = { 0 };
             sd.Enable = FALSE;
             CHECK(IDXVAHD_VideoProcessor_VideoProcessBltHD(vp, (IDirect3DSurface9 *)&dev, 0, 1, &sd) == S_OK && sw_blt_calls == 1);
@@ -586,11 +616,31 @@ static void test_dxvahd(void)
     CHECK(dev.refs == 1);
 }
 
+static BOOL pe_eat_has(HMODULE mod, const char *target)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
+    const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir->VirtualAddress || !dir->Size) return FALSE;
+    const IMAGE_EXPORT_DIRECTORY *exp = (const IMAGE_EXPORT_DIRECTORY *)(base + dir->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + exp->AddressOfNames);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++)
+        if (!strcmp((const char *)(base + names[i]), target)) return TRUE;
+    return FALSE;
+}
+
 static void test_opm(void)
 {
     typedef HRESULT (WINAPI *opm_mon_t)(HMONITOR, OPM_VIDEO_OUTPUT_SEMANTICS, ULONG *, IOPMVideoOutput ***);
     typedef HRESULT (WINAPI *opm_dev_t)(IDirect3DDevice9 *, OPM_VIDEO_OUTPUT_SEMANTICS, ULONG *, IOPMVideoOutput ***);
     HMODULE mod = GetModuleHandleA("dxva2.dll");
+    /* H1 regression: all 3 new dxva2 exports must appear in dxva2.dll's PE export directory */
+    CHECK(pe_eat_has(mod, "DXVAHD_CreateDevice"));
+    CHECK(pe_eat_has(mod, "OPMGetVideoOutputsFromHMONITOR"));
+    CHECK(pe_eat_has(mod, "OPMGetVideoOutputsFromIDirect3DDevice9Object"));
     opm_mon_t pMon = (opm_mon_t)(void *)GetProcAddress(mod, "OPMGetVideoOutputsFromHMONITOR");
     opm_dev_t pDev = (opm_dev_t)(void *)GetProcAddress(mod, "OPMGetVideoOutputsFromIDirect3DDevice9Object");
     CHECK(pMon && pDev);
@@ -607,15 +657,19 @@ static void test_opm(void)
     CHECK(pMon((HMONITOR)0x7777, OPM_VOS_OPM_SEMANTICS, &n, &arr) == E_INVALIDARG);
     n = 99; arr = (IOPMVideoOutput **)1;
     CHECK(pMon(primary, OPM_VOS_OPM_SEMANTICS, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
-    CHECK(pMon(primary, OPM_VOS_COPP_SEMANTICS, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
+    CHECK(pMon(primary, (OPM_VIDEO_OUTPUT_SEMANTICS)2, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
+    CHECK(pMon(primary, OPM_VOS_COPP_SEMANTICS, &n, &arr) == ERR_COPP_NOT_SUPPORTED && n == 0 && arr == NULL);
 
     n = 99; arr = (IOPMVideoOutput **)1;
     CHECK(pDev(NULL, OPM_VOS_OPM_SEMANTICS, &n, &arr) == E_POINTER && n == 0 && arr == NULL);
     CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_OPM_SEMANTICS, NULL, &arr) == E_POINTER);
     CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_OPM_SEMANTICS, &n, NULL) == E_POINTER);
     CHECK(pDev((IDirect3DDevice9 *)&dev, (OPM_VIDEO_OUTPUT_SEMANTICS)9, &n, &arr) == E_INVALIDARG);
+    /* M1 regression: non-D3D9 object must fail QI cleanly with E_NOINTERFACE */
+    CHECK(pDev((IDirect3DDevice9 *)&d3d, OPM_VOS_OPM_SEMANTICS, &n, &arr) == E_NOINTERFACE && d3d.refs == 1);
     n = 99; arr = (IOPMVideoOutput **)1;
     CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_OPM_SEMANTICS, &n, &arr) == ERR_OPM_NOT_SUPPORTED && n == 0 && arr == NULL);
+    CHECK(pDev((IDirect3DDevice9 *)&dev, OPM_VOS_COPP_SEMANTICS, &n, &arr) == ERR_COPP_NOT_SUPPORTED && n == 0 && arr == NULL);
     CHECK(dev.refs == 1);
 }
 

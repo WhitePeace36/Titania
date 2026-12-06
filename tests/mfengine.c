@@ -1636,10 +1636,20 @@ static void test_d3d12_sync_object(void)
     CHECKHR(IMFD3D12SynchronizationObject_SignalEventOnFinalResourceRelease(sync, ev_rel), S_OK);
     CHECK(WaitForSingleObject(ev_rel, 0) == WAIT_OBJECT_0);
 
-    /* Reset advances ready target to 2 */
+    /* Reset advances ready target to 2; M2 regression: release_fence device-removed returns DXGI_ERROR_DEVICE_REMOVED without mutating ready_val_ */
     CHECKHR(IMFD3D12SynchronizationObject_Reset(sync), S_OK);
     CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReady(cmds, (ID3D12CommandQueue *)&prod_q), S_OK);
     CHECK(prod_q.last_signal_val == 2);
+    prod_q.last_signal_fence->completed = 2;
+    cons_q.last_signal_fence->completed = ~(UINT64)0;
+    CHECKHR(IMFD3D12SynchronizationObject_Reset(sync), (HRESULT)0x887A0005);
+    cons_q.last_signal_fence->completed = 2;
+    /* ready_val_ was NOT bumped by the failed Reset, so EnqueueResourceReady still signals 2 until a succeeding Reset */
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReady(cmds, (ID3D12CommandQueue *)&prod_q), S_OK);
+    CHECK(prod_q.last_signal_val == 2);
+    CHECKHR(IMFD3D12SynchronizationObject_Reset(sync), S_OK);
+    CHECKHR(IMFD3D12SynchronizationObjectCommands_EnqueueResourceReady(cmds, (ID3D12CommandQueue *)&prod_q), S_OK);
+    CHECK(prod_q.last_signal_val == 3);
 
     CloseHandle(ev_ready); CloseHandle(ev_rel);
     IMFD3D12SynchronizationObjectCommands_Release(cmds);
@@ -1843,12 +1853,15 @@ static void test_evr_and_video_format(void)
         CHECK(IsEqualGUID(&dev_guid, &IID_IDirect3DDevice9));
         IMFVideoDeviceID_Release(did);
 
-        DWORD in_n = 0, out_n = 0, add_id = 1;
+        DWORD in_n = 0, out_n = 0, add_id = 1, add_ids2[2] = { 2, 3 };
         CHECKHR(IMFTransform_GetStreamCount(mixer, &in_n, &out_n), S_OK);
         CHECK(in_n == 1 && out_n == 1);
+        /* H4 regression: huge stream count must not wrap 32-bit unsigned on i386 */
+        CHECKHR(IMFTransform_AddInputStreams(mixer, 0xFFFFFFFFu, &add_id), E_INVALIDARG);
         CHECKHR(IMFTransform_AddInputStreams(mixer, 1, &add_id), S_OK);
+        CHECKHR(IMFTransform_AddInputStreams(mixer, 1, &add_ids2[0]), S_OK);
         CHECKHR(IMFTransform_GetStreamCount(mixer, &in_n, &out_n), S_OK);
-        CHECK(in_n == 2);
+        CHECK(in_n == 3);
 
         IMFVideoMixerControl2 *mc = NULL;
         CHECKHR(IMFTransform_QueryInterface(mixer, &IID_IMFVideoMixerControl2, (void **)&mc), S_OK);
@@ -1856,6 +1869,14 @@ static void test_evr_and_video_format(void)
         MFVideoNormalizedRect rc = { 0.25f, 0.25f, 0.75f, 0.75f }, rc_out = { 0 };
         CHECKHR(IMFVideoMixerControl2_GetStreamZOrder(mc, 0, &z), S_OK); CHECK(z == 0);
         CHECKHR(IMFVideoMixerControl2_SetStreamZOrder(mc, 0, 1), E_INVALIDARG);
+        /* L2 regression: deleting intermediate stream 1 compacts stream 2 z-order to 1 so stream 3 gets unique z=2 */
+        CHECKHR(IMFTransform_DeleteInputStream(mixer, 1), S_OK);
+        CHECKHR(IMFVideoMixerControl2_GetStreamZOrder(mc, 2, &z), S_OK); CHECK(z == 1);
+        CHECKHR(IMFTransform_AddInputStreams(mixer, 1, &add_ids2[1]), S_OK);
+        CHECKHR(IMFVideoMixerControl2_GetStreamZOrder(mc, 3, &z), S_OK); CHECK(z == 2);
+        CHECKHR(IMFTransform_DeleteInputStream(mixer, 3), S_OK);
+        CHECKHR(IMFTransform_DeleteInputStream(mixer, 2), S_OK);
+        CHECKHR(IMFTransform_AddInputStreams(mixer, 1, &add_id), S_OK);
         CHECKHR(IMFVideoMixerControl2_SetStreamOutputRect(mc, 0, &rc), S_OK);
         CHECKHR(IMFVideoMixerControl2_GetStreamOutputRect(mc, 0, &rc_out), S_OK);
         CHECK(rc_out.left == 0.25f && rc_out.right == 0.75f);
@@ -1901,6 +1922,7 @@ static void test_evr_and_video_format(void)
         SIZE nat = { 0 }, ar = { 0 };
         CHECKHR(IMFVideoDisplayControl_GetNativeVideoSize(dc, &nat, &ar), S_OK);
         CHECK(nat.cx == 320 && nat.cy == 240);
+        CHECK(ar.cx == 320 && ar.cy == 240);
         CHECKHR(IMFVideoDisplayControl_SetBorderColor(dc, 0x00112233), S_OK);
         COLORREF c = 0;
         CHECKHR(IMFVideoDisplayControl_GetBorderColor(dc, &c), S_OK); CHECK(c == 0x00112233);
