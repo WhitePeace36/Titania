@@ -457,10 +457,18 @@ static WINAPI BOOL tt_MIME_GetExtensionA(const char *type, char *ext, int len)
     return TRUE;
 }
 
-#define AW(n) TT_X(n##A), TT_X(n##W)
 TT_EXPORTS("shlwapi", shlwapi_reg,
-    AW(SHGetValue), AW(SHGetValueGoodBoot), AW(SHQueryValueEx), AW(SHSetValue), AW(SHDeleteKey), AW(SHDeleteEmptyKey),
-    AW(SHDeleteOrphanKey), AW(SHDeleteValue), AW(SHCopyKey), AW(SHEnumKeyEx), AW(SHEnumValue), AW(SHQueryInfoKey), AW(SHRegGetValue),
+    TT_X(SHGetValueA), TT_X(SHGetValueW), TT_X(SHGetValueGoodBootA), TT_X(SHGetValueGoodBootW),
+    TT_X(SHQueryValueExA), TT_X(SHQueryValueExW), TT_X(SHSetValueA), TT_X(SHSetValueW),
+    TT_X(SHDeleteKeyA), TT_X(SHDeleteKeyW), TT_X(SHDeleteEmptyKeyA), TT_X(SHDeleteEmptyKeyW),
+    TT_X(SHDeleteOrphanKeyA), TT_X(SHDeleteOrphanKeyW), TT_X(SHDeleteValueA), TT_X(SHDeleteValueW),
+    TT_X(SHCopyKeyA), TT_X(SHCopyKeyW), TT_X(SHEnumKeyExA), TT_X(SHEnumKeyExW),
+    TT_X(SHEnumValueA), TT_X(SHEnumValueW), TT_X(SHQueryInfoKeyA), TT_X(SHQueryInfoKeyW),
+    TT_X(SHRegGetValueA), TT_X(SHRegGetValueW),
     TT_X(SHGetShellKey), TT_X(SKGetValueW), TT_X(SKSetValueW), TT_X(SKDeleteValueW), TT_X(SKAllocValueW),
-    AW(GetMIMETypeSubKey), AW(RegisterMIMETypeForExtension), AW(UnregisterMIMETypeForExtension), AW(RegisterExtensionForMIMEType),
-    AW(UnregisterExtensionForMIMEType), AW(MIME_GetExtension))
+    TT_X(GetMIMETypeSubKeyA), TT_X(GetMIMETypeSubKeyW),
+    TT_X(RegisterMIMETypeForExtensionA), TT_X(RegisterMIMETypeForExtensionW),
+    TT_X(UnregisterMIMETypeForExtensionA), TT_X(UnregisterMIMETypeForExtensionW),
+    TT_X(RegisterExtensionForMIMETypeA), TT_X(RegisterExtensionForMIMETypeW),
+    TT_X(UnregisterExtensionForMIMETypeA), TT_X(UnregisterExtensionForMIMETypeW),
+    TT_X(MIME_GetExtensionA), TT_X(MIME_GetExtensionW))

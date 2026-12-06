@@ -1758,6 +1758,7 @@ par_group shfileop
 run "cmdexe (builtin cmd.exe: cmd /c, batch files, expansion, if/for/goto/call, redirection, pipes, PATHEXT, .bat through CreateProcess)" "CMD OK" ../titania cmdexe.exe
 par_group ""
 run "ntdll_ext_433 (cryptbase, msisip, dbgeng, ALPC/LPC, IOCP/Reserve, dir/symlink, transactions, EA, security, NLS, WOW64 work list)" "NTDLL_EXT_433 OK" ../titania ntdll_ext_433.exe
+run "p3_shell_443 (shlwapi MUI/CMAP/streams/property bags/templates/ordinals, shcore scale/WinRT streams/feature staging, builtin url.dll)" "P3_SHELL_443 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_shell_443.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

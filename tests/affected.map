@@ -263,3 +263,7 @@ src/difxapi.cpp         ^(p2_inst_440|setupapi|export_parity|builtin)\b
 tests/p2_inst_440.c     ^p2_inst_440\b
 src/p2_inst_ext.cpp     ^(p2_diag_441|export_parity|builtin)\b
 tests/p2_diag_441.c     ^p2_diag_441\b
+src/shlwapi_ext.cpp     ^(shlwapi|p3_shell_443|export_parity|builtin)\b
+src/shcore_ext.cpp      ^(shlwapi|dpi|p3_shell_443|export_parity|builtin)\b
+src/url_dll.cpp         ^(p3_shell_443|export_parity|builtin)\b
+tests/p3_shell_443.c    ^p3_shell_443\b

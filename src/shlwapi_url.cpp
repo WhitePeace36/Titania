@@ -998,8 +998,13 @@ static WINAPI HRESULT tt_UrlFixupW(const WCHAR *url, WCHAR *out, DWORD max)
     return hr;
 }
 
-#define AW(n) TT_X(n##A), TT_X(n##W)
 TT_EXPORTS("shlwapi", shlwapi_url,
-    AW(ParseURL), AW(PathIsURL), AW(UrlIs), AW(UrlIsOpaque), AW(UrlIsNoHistory), AW(UrlGetPart), AW(UrlApplyScheme), AW(UrlGetLocation),
-    AW(UrlCompare), AW(UrlCreateFromPath), AW(PathCreateFromUrl), TT_X(PathCreateFromUrlAlloc),
-    AW(UrlEscape), AW(UrlUnescape), AW(UrlCanonicalize), AW(UrlCombine), AW(UrlHash), TT_X(HashData), TT_X(UrlFixupW))
+    TT_X(ParseURLA), TT_X(ParseURLW), TT_X(PathIsURLA), TT_X(PathIsURLW),
+    TT_X(UrlIsA), TT_X(UrlIsW), TT_X(UrlIsOpaqueA), TT_X(UrlIsOpaqueW),
+    TT_X(UrlIsNoHistoryA), TT_X(UrlIsNoHistoryW), TT_X(UrlGetPartA), TT_X(UrlGetPartW),
+    TT_X(UrlApplySchemeA), TT_X(UrlApplySchemeW), TT_X(UrlGetLocationA), TT_X(UrlGetLocationW),
+    TT_X(UrlCompareA), TT_X(UrlCompareW), TT_X(UrlCreateFromPathA), TT_X(UrlCreateFromPathW),
+    TT_X(PathCreateFromUrlA), TT_X(PathCreateFromUrlW), TT_X(PathCreateFromUrlAlloc),
+    TT_X(UrlEscapeA), TT_X(UrlEscapeW), TT_X(UrlUnescapeA), TT_X(UrlUnescapeW),
+    TT_X(UrlCanonicalizeA), TT_X(UrlCanonicalizeW), TT_X(UrlCombineA), TT_X(UrlCombineW),
+    TT_X(UrlHashA), TT_X(UrlHashW), TT_X(HashData), TT_X(UrlFixupW))

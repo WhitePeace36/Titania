@@ -587,18 +587,32 @@ static WINAPI int tt_SHFormatDateTimeA(const FILETIME_ *ft, DWORD *flags, char *
     return (int)slen(buf) + 1;
 }
 
-#define AW(n) TT_X(n##A), TT_X(n##W)
 TT_EXPORTS("shlwapi", shlwapi_str,
-    AW(StrCmp), AW(StrCmpI), AW(StrCmpN), AW(StrCmpNI), AW(StrCmpC), AW(StrCmpIC), AW(StrCmpNC), AW(StrCmpNIC), AW(StrIsIntlEqual),
-    { "IntlStrEqWorkerA", (void *)tt_StrIsIntlEqualA }, { "IntlStrEqWorkerW", (void *)tt_StrIsIntlEqualW }, AW(ChrCmpI),
-    AW(StrChr), AW(StrChrI), TT_X(StrChrNW), AW(StrRChr), AW(StrRChrI), AW(StrStr), AW(StrStrI), TT_X(StrStrNW), TT_X(StrStrNIW),
-    AW(StrRStrI), AW(StrSpn), AW(StrCSpn), AW(StrCSpnI), AW(StrPBrk), AW(StrCpyN), { "StrNCpyW", (void *)tt_StrCpyNW },
-    AW(StrCpyNX), TT_X(StrCpyW), TT_X(StrCatW), AW(StrCatBuff), AW(StrNCat), TT_X(StrCatChainW), AW(StrDup), AW(StrTrim),
-    AW(StrToInt), AW(StrToIntEx), AW(StrToInt64Ex), AW(StrFromTimeInterval), AW(StrRetToBuf), AW(StrRetToStr), TT_X(StrRetToBSTR),
-    TT_X(SHAnsiToAnsi), TT_X(SHUnicodeToUnicode), TT_X(SHAnsiToUnicode), TT_X(SHAnsiToUnicodeCP), TT_X(SHUnicodeToAnsi),
-    TT_X(SHUnicodeToAnsiCP), AW(DoesStringRoundTrip), AW(SHStripMneumonic), AW(GUIDFromString), AW(SHStringFromGUID),
-    TT_X(IsCharBlankW), TT_X(IsCharCntrlW), TT_X(IsCharDigitW), TT_X(IsCharPunctW), AW(IsCharSpace), TT_X(IsCharXDigitW),
-    AW(SHFormatDateTime))
+    TT_X(StrCmpA), TT_X(StrCmpW), TT_X(StrCmpIA), TT_X(StrCmpIW), TT_X(StrCmpNA), TT_X(StrCmpNW),
+    TT_X(StrCmpNIA), TT_X(StrCmpNIW), TT_X(StrCmpCA), TT_X(StrCmpCW), TT_X(StrCmpICA), TT_X(StrCmpICW),
+    TT_X(StrCmpNCA), TT_X(StrCmpNCW), TT_X(StrCmpNICA), TT_X(StrCmpNICW),
+    TT_X(StrIsIntlEqualA), TT_X(StrIsIntlEqualW),
+    { "IntlStrEqWorkerA", (void *)tt_StrIsIntlEqualA }, { "IntlStrEqWorkerW", (void *)tt_StrIsIntlEqualW },
+    TT_X(ChrCmpIA), TT_X(ChrCmpIW),
+    TT_X(StrChrA), TT_X(StrChrW), TT_X(StrChrIA), TT_X(StrChrIW), TT_X(StrChrNW),
+    TT_X(StrRChrA), TT_X(StrRChrW), TT_X(StrRChrIA), TT_X(StrRChrIW),
+    TT_X(StrStrA), TT_X(StrStrW), TT_X(StrStrIA), TT_X(StrStrIW), TT_X(StrStrNW), TT_X(StrStrNIW),
+    TT_X(StrRStrIA), TT_X(StrRStrIW), TT_X(StrSpnA), TT_X(StrSpnW), TT_X(StrCSpnA), TT_X(StrCSpnW),
+    TT_X(StrCSpnIA), TT_X(StrCSpnIW), TT_X(StrPBrkA), TT_X(StrPBrkW),
+    TT_X(StrCpyNA), TT_X(StrCpyNW), { "StrNCpyW", (void *)tt_StrCpyNW },
+    TT_X(StrCpyNXA), TT_X(StrCpyNXW), TT_X(StrCpyW), TT_X(StrCatW),
+    TT_X(StrCatBuffA), TT_X(StrCatBuffW), TT_X(StrNCatA), TT_X(StrNCatW), TT_X(StrCatChainW),
+    TT_X(StrDupA), TT_X(StrDupW), TT_X(StrTrimA), TT_X(StrTrimW),
+    TT_X(StrToIntA), TT_X(StrToIntW), TT_X(StrToIntExA), TT_X(StrToIntExW),
+    TT_X(StrToInt64ExA), TT_X(StrToInt64ExW), TT_X(StrFromTimeIntervalA), TT_X(StrFromTimeIntervalW),
+    TT_X(StrRetToBufA), TT_X(StrRetToBufW), TT_X(StrRetToStrA), TT_X(StrRetToStrW), TT_X(StrRetToBSTR),
+    TT_X(SHAnsiToAnsi), TT_X(SHUnicodeToUnicode), TT_X(SHAnsiToUnicode), TT_X(SHAnsiToUnicodeCP),
+    TT_X(SHUnicodeToAnsi), TT_X(SHUnicodeToAnsiCP),
+    TT_X(DoesStringRoundTripA), TT_X(DoesStringRoundTripW), TT_X(SHStripMneumonicA), TT_X(SHStripMneumonicW),
+    TT_X(GUIDFromStringA), TT_X(GUIDFromStringW), TT_X(SHStringFromGUIDA), TT_X(SHStringFromGUIDW),
+    TT_X(IsCharBlankW), TT_X(IsCharCntrlW), TT_X(IsCharDigitW), TT_X(IsCharPunctW),
+    TT_X(IsCharSpaceA), TT_X(IsCharSpaceW), TT_X(IsCharXDigitW),
+    TT_X(SHFormatDateTimeA), TT_X(SHFormatDateTimeW))
 /* shell32 also exports a few of them (forwarding to shlwapi / kernel32 on Windows) */
 TT_EXPORTS("shell32", shell32_str, TT_X(StrRStrIW), TT_X(StrStrIW), TT_X(StrChrW),
     { "StrNCpyA", (void *)tt_StrCpyNA }, { "StrNCmpA", (void *)tt_StrCmpNA }, { "StrNCmpW", (void *)tt_StrCmpNW },

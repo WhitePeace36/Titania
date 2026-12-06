@@ -1,0 +1,1374 @@
+/*
+ * Extended shlwapi exports (Topic 443):
+ *   - MUI module loader: MLLoadLibraryA/W, MLFreeLibrary, MLBuildResURLA/W, MLGetUILanguage,
+ *     MLIsMLHInstance, MLSetMLHInstance, MLClearMLHInstance
+ *   - Broadcast & palette/color: SHSendMessageBroadcastA/W, SHCreateShellPalette, SHGetInverseCMAP
+ *   - Streams & COM/property bags: SHCreateStreamWrapper, SHSkipJunction, SHGetViewStatePropertyBag,
+ *     SHCreatePropertyBagOnRegKey, SHCreatePropertyBagOnMemory, SHLoadFromPropertyBag,
+ *     SHCoCreateInstanceAC, SHPinDllOfCLSID
+ *   - Registry/template & shell helpers: SHRegisterValidateTemplate, SHLoadRegUIStringW,
+ *     SHAboutInfoA/W, SHTruncateString, SHGetCurColorRes, SHWaitForSendMessageThread,
+ *     SHDefWindowProc, SHSetTimerQueueTimer, CreateAllAccessSecurityAttributes,
+ *     SHChangeNotifyWrap, SHFlushSFCacheWrap, SHGetWebFolderFilePathA/W, FixSlashesAndColonW,
+ *     SHGetMachineInfo, SHGetAppCompatFlags, ZoneComputePaneSize, SHSetDefaultDialogFont,
+ *     SHRemoveDefaultDialogFont, StopWatch* / GetPerfTime, DllGetVersion
+ */
+#include "shlwapi_int.h"
+#include "istream.h"
+#include "oleauto.h"
+#include "com_moniker.h"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace shl;
+using HKEY = HANDLE;
+using HGDIOBJ = HANDLE;
+#define W_(s) ((const WCHAR *)u##s)
+
+/* COM interfaces at non-anonymous scope so GCC never devirtualizes calls onto guest objects. */
+namespace shl_ext {
+
+TT_GUID(IID_IPropertyBag, 0x55272a00, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
+TT_GUID(IID_IPersistPropertyBag, 0x37d84f60, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
+TT_GUID(IID_IPropertyBag2, 0x22f55882, 0x280b, 0x11d0, 0xa8, 0xa9, 0x00, 0xa0, 0xc9, 0x0c, 0x20, 0x04);
+TT_GUID(IID_IPersist, 0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ISequentialStream, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+
+struct IPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *pszPropName, VARIANT *pVar, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *pszPropName, VARIANT *pVar) = 0;
+};
+
+struct IPersistPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_ *pPropBag, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_ *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties) = 0;
+};
+
+struct IPersist_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+};
+
+} // namespace shl_ext
+
+namespace {
+
+using shl_ext::IPropertyBag_;
+using shl_ext::IPersistPropertyBag_;
+using shl_ext::IPersist_;
+
+constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001;
+constexpr HRESULT STG_E_ACCESSDENIED_    = (HRESULT)0x80030005;
+constexpr HRESULT STG_E_INVALIDPOINTER_  = (HRESULT)0x80030009;
+constexpr HRESULT E_ACCESSDENIED_        = (HRESULT)0x80070005;
+constexpr DWORD STGM_WRITE_     = 0x00000001;
+constexpr DWORD STGM_READWRITE_ = 0x00000002;
+constexpr DWORD STGM_CREATE_    = 0x00001000;
+
+constexpr DWORD HKEY_CLASSES_ROOT_  = 0x80000000u;
+constexpr DWORD HKEY_CURRENT_USER_  = 0x80000001u;
+constexpr DWORD HKEY_LOCAL_MACHINE_ = 0x80000002u;
+constexpr DWORD KEY_READ_           = 0x00020019u;
+constexpr DWORD KEY_WRITE_          = 0x00020006u;
+constexpr DWORD KEY_ALL_ACCESS_     = 0x000F003Fu;
+constexpr DWORD REG_SZ_             = 1;
+constexpr DWORD REG_EXPAND_SZ_      = 2;
+constexpr DWORD REG_BINARY_         = 3;
+constexpr DWORD REG_DWORD_          = 4;
+constexpr DWORD REG_QWORD_          = 11;
+
+constexpr DWORD SHRVT_REGISTER_        = 0x00000001u;
+constexpr DWORD SHRVT_VALIDATE_        = 0x00000002u;
+constexpr DWORD SHRVT_PROMPTUSER_      = 0x00000004u;
+constexpr DWORD SHRVT_REGISTERIFEMPTY_ = 0x00000008u;
+constexpr DWORD SHRVT_ALLOWINTRANET_   = 0x00000010u;
+constexpr DWORD SHRVT_VALID_           = 0x0000001Fu;
+
+constexpr DWORD SHGVSPB_ALLUSERS_ = 0x00000002u;
+
+inline HRESULT hr_from_win32(DWORD e)
+{
+    return e ? (HRESULT)((e & 0xFFFFu) | 0x80070000u) : S_OK;
+}
+
+inline HRESULT hr_last_err()
+{
+    DWORD e = tt_get_last_error();
+    return e ? hr_from_win32(e) : E_FAIL;
+}
+
+#define K32(name, ret, ...) SHL_API("kernel32", name, ret __VA_OPT__(,) __VA_ARGS__)
+#define U32(name, ret, ...) SHL_API("user32", name, ret __VA_OPT__(,) __VA_ARGS__)
+#define GDI(name, ret, ...) SHL_API("gdi32", name, ret __VA_OPT__(,) __VA_ARGS__)
+#define ADV(name, ret, ...) SHL_API("advapi32", name, ret __VA_OPT__(,) __VA_ARGS__)
+#define OLE(name, ret, ...) SHL_API("ole32", name, ret __VA_OPT__(,) __VA_ARGS__)
+#define SH32(name, ret, ...) SHL_API("shell32", name, ret __VA_OPT__(,) __VA_ARGS__)
+
+/* Safe guest string copy helpers using tt_safe_*nlen */
+bool read_guest_wstr(const WCHAR *s, size_t max_chars, wstr &out)
+{
+    if (!s) return false;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(s, max_chars, &n)) return false;
+    out.assign(s, n);
+    return true;
+}
+
+bool read_guest_astr(const char *s, size_t max_chars, std::string &out)
+{
+    if (!s) return false;
+    size_t n = 0;
+    if (!tt_safe_strnlen(s, 1, max_chars, &n)) return false;
+    out.assign(s, n);
+    return true;
+}
+
+wstr wlower(const wstr &s)
+{
+    wstr r = s;
+    for (WCHAR &c : r) c = lwc(c);
+    return r;
+}
+
+/* ------------------------------------------------------------------ MUI module loader */
+struct MlState {
+    std::mutex mu;
+    std::unordered_map<uintptr_t, uint32_t> refs;
+};
+
+MlState &ml_state()
+{
+    static MlState *s = new MlState();
+    return *s;
+}
+
+void ml_record_add(HMODULE m)
+{
+    if (!m) return;
+    std::lock_guard<std::mutex> g(ml_state().mu);
+    ml_state().refs[(uintptr_t)m]++;
+}
+
+void ml_record_dec(HMODULE m)
+{
+    if (!m) return;
+    std::lock_guard<std::mutex> g(ml_state().mu);
+    auto it = ml_state().refs.find((uintptr_t)m);
+    if (it != ml_state().refs.end()) {
+        if (it->second <= 1) ml_state().refs.erase(it);
+        else it->second--;
+    }
+}
+
+wstr format_lang_hex(WORD lang)
+{
+    static const WCHAR *const hex = W_("0123456789abcdef");
+    wstr s(4, (WCHAR)'0');
+    s[0] = hex[(lang >> 12) & 0xF];
+    s[1] = hex[(lang >> 8) & 0xF];
+    s[2] = hex[(lang >> 4) & 0xF];
+    s[3] = hex[lang & 0xF];
+    return s;
+}
+
+HMODULE ml_try_load(const wstr &path)
+{
+    return K32(LoadLibraryW, HMODULE, const WCHAR *)(path.c_str());
+}
+
+/* ------------------------------------------------------------------ SHGetInverseCMAP */
+/* Real 32768-byte RGB555 -> 216-color Windows halftone palette inverse lookup table,
+ * plus 8192-byte RGB445 table for legacy IE4 callers. Computed once on first request. */
+struct InverseCmapTables {
+    uint8_t rgb555[32768];
+    uint8_t rgb445[8192];
+    InverseCmapTables()
+    {
+        /* Standard 6x6x6 halftone cube (indices 0..215, steps 0, 51, 102, 153, 204, 255)
+         * matching CreateHalftonePalette in src/gdi.cpp. */
+        uint8_t pal_r[216], pal_g[216], pal_b[216];
+        int idx = 0;
+        for (int r = 0; r < 6; r++)
+            for (int g = 0; g < 6; g++)
+                for (int b = 0; b < 6; b++) {
+                    pal_r[idx] = (uint8_t)(r * 51);
+                    pal_g[idx] = (uint8_t)(g * 51);
+                    pal_b[idx] = (uint8_t)(b * 51);
+                    idx++;
+                }
+        auto nearest = [&](int r, int g, int b) -> uint8_t {
+            int best = 0;
+            int best_d = 0x7FFFFFFF;
+            for (int i = 0; i < 216; i++) {
+                int dr = r - (int)pal_r[i];
+                int dg = g - (int)pal_g[i];
+                int db = b - (int)pal_b[i];
+                int d = dr * dr + dg * dg + db * db;
+                if (d < best_d) { best_d = d; best = i; }
+            }
+            return (uint8_t)best;
+        };
+        for (int r = 0; r < 32; r++) {
+            int r8 = (r * 255 + 15) / 31;
+            for (int g = 0; g < 32; g++) {
+                int g8 = (g * 255 + 15) / 31;
+                for (int b = 0; b < 32; b++) {
+                    int b8 = (b * 255 + 15) / 31;
+                    rgb555[(r << 10) | (g << 5) | b] = nearest(r8, g8, b8);
+                }
+            }
+        }
+        for (int r = 0; r < 16; r++) {
+            int r8 = r * 17;
+            for (int g = 0; g < 16; g++) {
+                int g8 = g * 17;
+                for (int b = 0; b < 32; b++) {
+                    int b8 = (b * 255 + 15) / 31;
+                    rgb445[(r << 9) | (g << 5) | b] = nearest(r8, g8, b8);
+                }
+            }
+        }
+    }
+};
+
+const InverseCmapTables &inverse_cmap()
+{
+    static const InverseCmapTables *t = new InverseCmapTables();
+    return *t;
+}
+
+/* ------------------------------------------------------------------ SHCreateStreamWrapper */
+struct WrapperStream final : IStream_ {
+    std::atomic<LONG> refs{1};
+    std::mutex mu;
+    std::vector<BYTE> data;
+    uint64_t pos = 0;
+
+    WrapperStream(const BYTE *init, DWORD len)
+    {
+        if (init && len) data.assign(init, init + len);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IUnknown || iid == shl_ext::IID_ISequentialStream || iid == IID_IStream_) {
+            AddRef();
+            *out = static_cast<IStream_ *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead) {
+            if (!tt_mem_writable(pcbRead, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+            *pcbRead = 0;
+        }
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        std::lock_guard<std::mutex> g(mu);
+        if (pos >= data.size()) return cb ? S_FALSE : S_OK;
+        uint64_t avail = data.size() - pos;
+        ULONG take = (ULONG)((uint64_t)cb < avail ? cb : avail);
+        if (take) memcpy(pv, data.data() + pos, take);
+        pos += take;
+        if (pcbRead) *pcbRead = take;
+        return take < cb ? S_FALSE : S_OK;
+    }
+
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten) {
+            if (!tt_mem_writable(pcbWritten, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+            *pcbWritten = 0;
+        }
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        std::lock_guard<std::mutex> g(mu);
+        uint64_t end = 0;
+        if (!tt::checked_add(pos, (uint64_t)cb, &end) || end > 0x10000000ULL /* 256 MiB cap */)
+            return E_OUTOFMEMORY;
+        if (end > data.size()) data.resize((size_t)end, 0);
+        if (cb) memcpy(data.data() + pos, pv, cb);
+        pos = end;
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+
+    HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override
+    {
+        if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
+            return STG_E_INVALIDPOINTER_;
+        std::lock_guard<std::mutex> g(mu);
+        int64_t base = 0;
+        if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
+        else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos;
+        else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (int64_t)data.size();
+        else return STG_E_INVALIDFUNCTION_;
+        int64_t target = 0;
+        if (__builtin_add_overflow(base, dlibMove, &target) || target < 0)
+            return STG_E_INVALIDFUNCTION_;
+        pos = (uint64_t)target;
+        if (plibNewPosition) *plibNewPosition = pos;
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetSize(uint64_t libNewSize) override
+    {
+        if (libNewSize > 0x10000000ULL) return E_OUTOFMEMORY;
+        std::lock_guard<std::mutex> g(mu);
+        data.resize((size_t)libNewSize, 0);
+        return S_OK;
+    }
+
+    HRESULT WINAPI CopyTo(IStream_ *pstm, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
+        if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        std::vector<BYTE> chunk;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (pos < data.size()) {
+                uint64_t avail = data.size() - pos;
+                uint64_t take = cb < avail ? cb : avail;
+                if (take > 0x10000000ULL) take = 0x10000000ULL;
+                chunk.assign(data.data() + pos, data.data() + pos + (size_t)take);
+                pos += take;
+            }
+        }
+        uint64_t written = 0;
+        HRESULT hr = S_OK;
+        size_t off = 0;
+        while (off < chunk.size()) {
+            ULONG step = (ULONG)std::min<size_t>(chunk.size() - off, 65536u);
+            ULONG w = 0;
+            hr = pstm->Write(chunk.data() + off, step, &w);
+            written += w;
+            off += step;
+            if (hr < 0 || w < step) break;
+        }
+        if (pcbRead) *pcbRead = (uint64_t)chunk.size();
+        if (pcbWritten) *pcbWritten = written;
+        return hr < 0 ? hr : S_OK;
+    }
+
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+
+    HRESULT WINAPI Stat(STATSTG_ *pstatstg, DWORD) override
+    {
+        if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
+        memset(pstatstg, 0, sizeof(STATSTG_));
+        pstatstg->type = 2 /* STGTY_STREAM */;
+        pstatstg->grfMode = STGM_READWRITE_;
+        std::lock_guard<std::mutex> g(mu);
+        pstatstg->cbSize = (uint64_t)data.size();
+        return S_OK;
+    }
+
+    HRESULT WINAPI Clone(IStream_ **ppstm) override
+    {
+        if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        *ppstm = nullptr;
+        std::lock_guard<std::mutex> g(mu);
+        auto *c = new WrapperStream(data.empty() ? nullptr : data.data(), (DWORD)data.size());
+        c->pos = pos;
+        *ppstm = c;
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ PropertyBag (Memory & Registry) */
+struct PropertyBag final : IPropertyBag_ {
+    std::atomic<LONG> refs{1};
+    std::mutex mu;
+    HKEY reg_key = nullptr;
+    DWORD mode = STGM_READWRITE_;
+    std::map<wstr, VARIANT> mem;
+
+    PropertyBag(HKEY k, DWORD m) : reg_key(k), mode(m) {}
+    ~PropertyBag()
+    {
+        for (auto &kv : mem) tt_VariantClear(&kv.second);
+        if (reg_key) ADV(RegCloseKey, LONG, HKEY)(reg_key);
+    }
+
+    bool can_read() const { return (mode & 3u) != STGM_WRITE_; }
+    bool can_write() const { return (mode & 3u) == STGM_WRITE_ || (mode & 3u) == STGM_READWRITE_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IUnknown || iid == shl_ext::IID_IPropertyBag) {
+            AddRef();
+            *out = static_cast<IPropertyBag_ *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT read_reg_locked(const wstr &name, VARTYPE want, VARIANT *out)
+    {
+        DWORD type = 0, cb = 0;
+        LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+            reg_key, name.c_str(), nullptr, &type, nullptr, &cb);
+        if (rc != 0) return E_INVALIDARG;
+        if (cb > 4u * 1024u * 1024u) return E_OUTOFMEMORY;
+        std::vector<BYTE> buf(cb ? cb : 4, 0);
+        DWORD cb2 = cb;
+        rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+            reg_key, name.c_str(), nullptr, &type, buf.data(), &cb2);
+        if (rc != 0) return E_INVALIDARG;
+
+        VARIANT tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        if (type == REG_DWORD_ && cb2 >= 4) {
+            DWORD v = 0;
+            memcpy(&v, buf.data(), 4);
+            tmp.vt = VT_UI4;
+            tmp.ulVal = v;
+        } else if (type == REG_QWORD_ && cb2 >= 8) {
+            ULONGLONG v = 0;
+            memcpy(&v, buf.data(), 8);
+            tmp.vt = VT_UI8;
+            tmp.ullVal = v;
+        } else if (type == REG_SZ_ || type == REG_EXPAND_SZ_) {
+            size_t chars = cb2 / sizeof(WCHAR);
+            const WCHAR *ws = (const WCHAR *)buf.data();
+            while (chars > 0 && ws[chars - 1] == 0) chars--;
+            tmp.vt = VT_BSTR;
+            tmp.bstrVal = tt_SysAllocStringLen(ws, (UINT)chars);
+            if (!tmp.bstrVal) return E_OUTOFMEMORY;
+        } else {
+            return E_FAIL;
+        }
+
+        if (want == VT_EMPTY || want == tmp.vt) {
+            *out = tmp;
+            return S_OK;
+        }
+        HRESULT hr = tt_VariantChangeType(out, &tmp, 0, want);
+        tt_VariantClear(&tmp);
+        return hr;
+    }
+
+    HRESULT WINAPI Read(const WCHAR *pszPropName, VARIANT *pVar, void *) override
+    {
+        if (!pVar || !tt_mem_writable(pVar, sizeof(VARIANT))) return E_POINTER;
+        wstr name;
+        if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
+        if (!can_read()) return E_ACCESSDENIED_;
+        VARTYPE want = pVar->vt;
+        std::lock_guard<std::mutex> g(mu);
+        if (reg_key) {
+            VARIANT res;
+            memset(&res, 0, sizeof(res));
+            HRESULT hr = read_reg_locked(name, want, &res);
+            if (hr >= 0) {
+                *pVar = res;
+                return S_OK;
+            }
+            return hr;
+        }
+        auto it = mem.find(wlower(name));
+        if (it == mem.end()) return E_INVALIDARG;
+        VARIANT copy;
+        memset(&copy, 0, sizeof(copy));
+        HRESULT hr = (want == VT_EMPTY || want == it->second.vt)
+            ? tt_VariantCopy(&copy, &it->second)
+            : tt_VariantChangeType(&copy, &it->second, 0, want);
+        if (hr >= 0) *pVar = copy;
+        return hr;
+    }
+
+    HRESULT WINAPI Write(const WCHAR *pszPropName, VARIANT *pVar) override
+    {
+        if (!pVar || !tt_mem_readable(pVar, sizeof(VARIANT))) return E_INVALIDARG;
+        wstr name;
+        if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
+        if (!can_write()) return E_ACCESSDENIED_;
+        std::lock_guard<std::mutex> g(mu);
+        if (reg_key) {
+            LONG rc = 0;
+            if (pVar->vt == VT_EMPTY || pVar->vt == VT_NULL) {
+                rc = ADV(RegDeleteValueW, LONG, HKEY, const WCHAR *)(reg_key, name.c_str());
+                return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? S_OK : hr_from_win32((DWORD)rc);
+            }
+            if (pVar->vt == VT_I4 || pVar->vt == VT_UI4 || pVar->vt == VT_INT || pVar->vt == VT_UINT ||
+                pVar->vt == VT_I2 || pVar->vt == VT_UI2 || pVar->vt == VT_I1 || pVar->vt == VT_UI1 ||
+                pVar->vt == VT_BOOL) {
+                VARIANT conv;
+                memset(&conv, 0, sizeof(conv));
+                HRESULT hr = tt_VariantChangeType(&conv, pVar, 0, VT_UI4);
+                if (hr < 0) return hr;
+                DWORD v = conv.ulVal;
+                tt_VariantClear(&conv);
+                rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
+                    reg_key, name.c_str(), 0, REG_DWORD_, (const BYTE *)&v, sizeof(v));
+                return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
+            }
+            if (pVar->vt == VT_I8 || pVar->vt == VT_UI8) {
+                ULONGLONG v = pVar->ullVal;
+                rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
+                    reg_key, name.c_str(), 0, REG_QWORD_, (const BYTE *)&v, sizeof(v));
+                return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
+            }
+            VARIANT strv;
+            memset(&strv, 0, sizeof(strv));
+            HRESULT hr = tt_VariantChangeType(&strv, pVar, 0, VT_BSTR);
+            if (hr < 0) return hr;
+            const WCHAR *ws = strv.bstrVal ? strv.bstrVal : W_("");
+            DWORD bytes = (DWORD)((slen(ws) + 1) * sizeof(WCHAR));
+            rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
+                reg_key, name.c_str(), 0, REG_SZ_, (const BYTE *)ws, bytes);
+            tt_VariantClear(&strv);
+            return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
+        }
+        wstr key = wlower(name);
+        VARIANT copy;
+        memset(&copy, 0, sizeof(copy));
+        HRESULT hr = tt_VariantCopy(&copy, pVar);
+        if (hr < 0) return hr;
+        auto it = mem.find(key);
+        if (it != mem.end()) {
+            tt_VariantClear(&it->second);
+            it->second = copy;
+        } else {
+            mem.emplace(std::move(key), copy);
+        }
+        return S_OK;
+    }
+};
+
+/* Deterministic FNV-1a 64-bit x2 hash (128-bit digest) for template validation */
+wstr hash_template_bytes(const BYTE *data, size_t len)
+{
+    uint64_t h1 = 0xcbf29ce484222325ULL;
+    uint64_t h2 = 0x84222325cbf29ce4ULL;
+    for (size_t i = 0; i < len; i++) {
+        h1 ^= data[i];
+        h1 *= 0x100000001b3ULL;
+        h2 ^= (uint64_t)data[i] + (i & 0xFFu);
+        h2 *= 0x100000001b3ULL;
+    }
+    static const WCHAR *const hex = W_("0123456789abcdef");
+    wstr out(32, (WCHAR)'0');
+    for (int i = 0; i < 16; i++) {
+        out[i] = hex[(h1 >> (60 - i * 4)) & 0xFu];
+        out[16 + i] = hex[(h2 >> (60 - i * 4)) & 0xFu];
+    }
+    return out;
+}
+
+/* Hash a PIDL byte sequence (terminated by 2-byte zero cb) into a stable hex subkey name */
+wstr hash_pidl_subkey(const void *pidl)
+{
+    if (!pidl) return W_("Desktop");
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const BYTE *p = (const BYTE *)pidl;
+    size_t total = 0;
+    while (total < 65536) {
+        if (!tt_mem_readable(p, 2)) break;
+        WORD cb = 0;
+        memcpy(&cb, p, 2);
+        if (cb == 0) break;
+        if (cb < 2 || total + cb > 65536 || !tt_mem_readable(p, cb)) break;
+        for (WORD i = 0; i < cb; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
+        p += cb;
+        total += cb;
+    }
+    if (!total) return W_("Desktop");
+    static const WCHAR *const hex = W_("0123456789abcdef");
+    wstr out(16, (WCHAR)'0');
+    for (int i = 0; i < 16; i++) out[i] = hex[(h >> (60 - i * 4)) & 0xFu];
+    return out;
+}
+
+struct DLLVERSIONINFO2_ {
+    DWORD cbSize;
+    DWORD dwMajorVersion;
+    DWORD dwMinorVersion;
+    DWORD dwBuildNumber;
+    DWORD dwPlatformID;
+    DWORD dwFlags;
+    alignas(8) ULONGLONG ullVersion;
+};
+static_assert(sizeof(DLLVERSIONINFO2_) == 32);
+
+struct SECURITY_ATTRIBUTES_ {
+    DWORD nLength;
+    void *lpSecurityDescriptor;
+    BOOL bInheritHandle;
+};
+
+struct SYSTEM_POWER_STATUS_ {
+    BYTE ACLineStatus;
+    BYTE BatteryFlag;
+    BYTE BatteryLifePercent;
+    BYTE SystemStatusFlag;
+    DWORD BatteryLifeTime;
+    DWORD BatteryFullLifeTime;
+};
+
+struct TEXTMETRICW_ {
+    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading;
+    LONG tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang;
+    LONG tmDigitizedAspectX, tmDigitizedAspectY;
+    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
+};
+
+struct SIZE_ { LONG cx, cy; };
+
+} // namespace
+
+/* ================================================================== MUI loader */
+static WINAPI WORD tt_MLGetUILanguage(void)
+{
+    return K32(GetUserDefaultUILanguage, WORD, void)();
+}
+
+static WINAPI HMODULE tt_MLLoadLibraryW(const WCHAR *new_mod, HMODULE inst, DWORD cross_cp)
+{
+    (void)cross_cp;
+    wstr name;
+    if (!read_guest_wstr(new_mod, 4096, name) || name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    /* Probe sibling directory of `inst` (including <langid> and mui\<langid> subdirs) first */
+    if (inst && inst != INVALID_HANDLE_VALUE) {
+        WCHAR mod_path[1024];
+        DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(inst, mod_path, 1024);
+        if (len > 0 && len < 1024) {
+            wstr base(mod_path, len);
+            size_t slash = base.find_last_of(W_("\\/"));
+            if (slash != wstr::npos) {
+                wstr dir = base.substr(0, slash + 1);
+                wstr lang = format_lang_hex(tt_MLGetUILanguage());
+                wstr candidates[3] = {
+                    dir + lang + W_("\\") + name,
+                    dir + W_("mui\\") + lang + W_("\\") + name,
+                    dir + name,
+                };
+                for (const wstr &c : candidates) {
+                    HMODULE h = ml_try_load(c);
+                    if (h) {
+                        ml_record_add(h);
+                        return h;
+                    }
+                }
+            }
+        }
+    }
+    /* Standard LoadLibraryW fallback (also handles absolute paths and system32 DLLs) */
+    HMODULE h = ml_try_load(name);
+    if (h) ml_record_add(h);
+    return h;
+}
+
+static WINAPI HMODULE tt_MLLoadLibraryA(const char *new_mod, HMODULE inst, DWORD cross_cp)
+{
+    std::string a;
+    if (!read_guest_astr(new_mod, 4096, a) || a.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    wstr w = to_w(a.c_str());
+    return tt_MLLoadLibraryW(w.c_str(), inst, cross_cp);
+}
+
+static WINAPI BOOL tt_MLFreeLibrary(HMODULE mod)
+{
+    if (!mod) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    ml_record_dec(mod);
+    return K32(FreeLibrary, BOOL, HMODULE)(mod);
+}
+
+static WINAPI BOOL tt_MLIsMLHInstance(HMODULE mod)
+{
+    if (!mod) return FALSE;
+    std::lock_guard<std::mutex> g(ml_state().mu);
+    return ml_state().refs.find((uintptr_t)mod) != ml_state().refs.end() ? TRUE : FALSE;
+}
+
+static WINAPI DWORD tt_MLSetMLHInstance(HMODULE mod, HANDLE /*heap*/)
+{
+    if (!mod) return (DWORD)E_INVALIDARG;
+    ml_record_add(mod);
+    return (DWORD)S_OK;
+}
+
+static WINAPI DWORD tt_MLClearMLHInstance(DWORD x)
+{
+    if (!x) return 0;
+    ml_record_dec((HMODULE)(uintptr_t)x);
+    return 0;
+}
+
+static WINAPI HRESULT tt_MLBuildResURLW(const WCHAR *lib_name, HMODULE mod, DWORD flags,
+                                        const WCHAR *res, WCHAR *dest, DWORD dest_len)
+{
+    if (!lib_name || !mod || mod == INVALID_HANDLE_VALUE || !res || !dest || (flags && flags != 2u))
+        return E_INVALIDARG;
+    if (!dest_len) return E_FAIL;
+    size_t dst_bytes = 0;
+    if (!tt::checked_mul((size_t)dest_len, sizeof(WCHAR), &dst_bytes) || !tt_mem_writable(dest, dst_bytes))
+        return E_INVALIDARG;
+    wstr wlib, wres;
+    if (!read_guest_wstr(lib_name, 1024, wlib) || !read_guest_wstr(res, 1024, wres))
+        return E_INVALIDARG;
+    HMODULE loaded = tt_MLLoadLibraryW(wlib.c_str(), mod, flags);
+    if (!loaded) return E_FAIL;
+    WCHAR mod_path[1024];
+    DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(loaded, mod_path, 1024);
+    tt_MLFreeLibrary(loaded);
+    if (!len || len >= 1024) return E_FAIL;
+    wstr url = wstr(W_("res://")) + wstr(mod_path, len) + W_("/") + wres;
+    if (url.size() + 1 > dest_len) return E_FAIL;
+    memcpy(dest, url.c_str(), (url.size() + 1) * sizeof(WCHAR));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MLBuildResURLA(const char *lib_name, HMODULE mod, DWORD flags,
+                                        const char *res, char *dest, DWORD dest_len)
+{
+    if (!lib_name || !res || !dest) return E_INVALIDARG;
+    if (!dest_len || !tt_mem_writable(dest, dest_len)) return E_INVALIDARG;
+    std::string alib, ares;
+    if (!read_guest_astr(lib_name, 1024, alib) || !read_guest_astr(res, 1024, ares))
+        return E_INVALIDARG;
+    wstr wlib = to_w(alib.c_str());
+    wstr wres = to_w(ares.c_str());
+    std::vector<WCHAR> wdest(dest_len, 0);
+    HRESULT hr = tt_MLBuildResURLW(wlib.c_str(), mod, flags, wres.c_str(), wdest.data(), dest_len);
+    if (hr < 0) return hr;
+    std::string out = to_a(wdest.data());
+    if (out.size() + 1 > dest_len) return E_FAIL;
+    memcpy(dest, out.c_str(), out.size() + 1);
+    return S_OK;
+}
+
+/* ================================================================== Broadcast & palette */
+static WINAPI LRESULT tt_SHSendMessageBroadcastW(UINT msg, WPARAM wp, LPARAM lp)
+{
+    return U32(SendMessageTimeoutW, LRESULT, HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *)(
+        (HWND)(intptr_t)-1 /* HWND_BROADCAST */, msg, wp, lp, 0x0002 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
+}
+
+static WINAPI LRESULT tt_SHSendMessageBroadcastA(UINT msg, WPARAM wp, LPARAM lp)
+{
+    return U32(SendMessageTimeoutA, LRESULT, HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *)(
+        (HWND)(intptr_t)-1 /* HWND_BROADCAST */, msg, wp, lp, 0x0002 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
+}
+
+static WINAPI HGDIOBJ tt_SHCreateShellPalette(HDC hdc)
+{
+    return GDI(CreateHalftonePalette, HGDIOBJ, HDC)(hdc);
+}
+
+static WINAPI HRESULT tt_SHGetInverseCMAP(BYTE *pbMap, ULONG cbMap)
+{
+    if (!pbMap) return E_POINTER;
+    if (cbMap == sizeof(BYTE *)) {
+        if (!tt_mem_writable(pbMap, sizeof(BYTE *))) return E_POINTER;
+        const BYTE *ptr = inverse_cmap().rgb555;
+        memcpy(pbMap, &ptr, sizeof(ptr));
+        return S_OK;
+    }
+    if (cbMap == 32768u) {
+        if (!tt_mem_writable(pbMap, 32768u)) return E_POINTER;
+        memcpy(pbMap, inverse_cmap().rgb555, 32768u);
+        return S_OK;
+    }
+    if (cbMap == 8192u) {
+        if (!tt_mem_writable(pbMap, 8192u)) return E_POINTER;
+        memcpy(pbMap, inverse_cmap().rgb445, 8192u);
+        return S_OK;
+    }
+    return E_INVALIDARG;
+}
+
+/* ================================================================== Streams & COM helpers */
+static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, DWORD dwReserved, IStream_ **lppStream)
+{
+    if (!lppStream || !tt_mem_writable(lppStream, sizeof(void *))) return E_INVALIDARG;
+    *lppStream = nullptr;
+    if (dwReserved != 0) return E_INVALIDARG;
+    if (dwDataLen > 0) {
+        if (!lpbData || !tt_mem_readable(lpbData, dwDataLen)) return E_INVALIDARG;
+    }
+    auto *s = new WrapperStream(lpbData, dwDataLen);
+    *lppStream = s;
+    return S_OK;
+}
+
+static WINAPI BOOL tt_SHSkipJunction(ttcom::IBindCtx *pbc, const GUID *pclsid)
+{
+    if (!pbc || !pclsid) return FALSE;
+    if (!tt_mem_readable(pbc, sizeof(void *)) || !tt_mem_readable(pclsid, sizeof(GUID))) return FALSE;
+    const WCHAR *key = W_("Skip Binding CLSID");
+    tt::IUnknown *unk = nullptr;
+    HRESULT hr = pbc->GetObjectParam(const_cast<WCHAR *>(key), &unk);
+    if (hr < 0 || !unk) return FALSE;
+    BOOL skip = FALSE;
+    void *pers = nullptr;
+    if (unk->QueryInterface(shl_ext::IID_IPersist, &pers) >= 0 && pers) {
+        GUID clsid;
+        memset(&clsid, 0, sizeof(clsid));
+        if (static_cast<IPersist_ *>(pers)->GetClassID(&clsid) >= 0 && clsid == *pclsid)
+            skip = TRUE;
+        static_cast<tt::IUnknown *>(pers)->Release();
+    }
+    unk->Release();
+    return skip;
+}
+
+static WINAPI HRESULT tt_SHCreatePropertyBagOnMemory(DWORD grfMode, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    auto *bag = new PropertyBag(nullptr, grfMode ? grfMode : STGM_READWRITE_);
+    HRESULT hr = bag->QueryInterface(*riid, ppv);
+    bag->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *subkey, DWORD grfMode,
+                                                     const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!hKey || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    wstr sub;
+    if (subkey && !read_guest_wstr(subkey, 2048, sub)) return E_INVALIDARG;
+
+    DWORD access = 0;
+    DWORD rw = grfMode & 3u;
+    if (rw == STGM_WRITE_) access = KEY_WRITE_;
+    else if (rw == STGM_READWRITE_) access = KEY_READ_ | KEY_WRITE_;
+    else access = KEY_READ_;
+
+    HKEY opened = nullptr;
+    LONG rc = 0;
+    if (grfMode & STGM_CREATE_) {
+        DWORD disp = 0;
+        rc = ADV(RegCreateKeyExW, LONG, HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)(
+            hKey, sub.c_str(), 0, nullptr, 0, access | KEY_WRITE_, nullptr, &opened, &disp);
+    } else {
+        rc = ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
+            hKey, sub.c_str(), 0, access, &opened);
+    }
+    if (rc != 0 || !opened) return hr_from_win32((DWORD)rc);
+
+    auto *bag = new PropertyBag(opened, grfMode);
+    HRESULT hr = bag->QueryInterface(*riid, ppv);
+    bag->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR *bag_name, DWORD flags,
+                                                   const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    wstr wbag;
+    if (bag_name) {
+        if (!read_guest_wstr(bag_name, 512, wbag)) return E_INVALIDARG;
+    }
+    if (wbag.empty()) wbag = W_("Shell");
+    wstr path = wstr(W_("Software\\Microsoft\\Windows\\Shell\\Bags\\")) + hash_pidl_subkey(pidl) + W_("\\") + wbag;
+    HKEY root = (HKEY)(uintptr_t)((flags & SHGVSPB_ALLUSERS_) ? HKEY_LOCAL_MACHINE_ : HKEY_CURRENT_USER_);
+    HRESULT hr = tt_SHCreatePropertyBagOnRegKey(root, path.c_str(), STGM_READWRITE_ | STGM_CREATE_, riid, ppv);
+    if (hr >= 0) return hr;
+    /* Fallback to in-memory bag if registry write access was denied (e.g. HKLM) */
+    return tt_SHCreatePropertyBagOnMemory(STGM_READWRITE_, riid, ppv);
+}
+
+static WINAPI HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_ *pbag)
+{
+    if (!punk || !pbag) return E_INVALIDARG;
+    if (!tt_mem_readable(punk, sizeof(void *)) || !tt_mem_readable(pbag, sizeof(void *))) return E_INVALIDARG;
+    void *ppb = nullptr;
+    HRESULT hr = punk->QueryInterface(shl_ext::IID_IPersistPropertyBag, &ppb);
+    if (hr < 0 || !ppb) return hr < 0 ? hr : E_NOINTERFACE;
+    hr = static_cast<IPersistPropertyBag_ *>(ppb)->Load(pbag, nullptr);
+    static_cast<tt::IUnknown *>(ppb)->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_SHCoCreateInstanceAC(const GUID *rclsid, tt::IUnknown *outer, DWORD ctx,
+                                              const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return OLE(CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)(
+        rclsid, outer, ctx, riid, ppv);
+}
+
+static WINAPI HMODULE tt_SHPinDllOfCLSID(const GUID *clsid)
+{
+    if (!clsid || !tt_mem_readable(clsid, sizeof(GUID))) return nullptr;
+    WCHAR guid_str[64] = {};
+    auto sfg = SHL_API("shlwapi", SHStringFromGUIDW, int, const GUID *, WCHAR *, int);
+    if (!sfg || sfg(clsid, guid_str, 64) <= 0) return nullptr;
+    wstr sub = wstr(W_("CLSID\\")) + guid_str + W_("\\InprocServer32");
+    WCHAR dll_path[1024] = {};
+    DWORD type = 0, cb = sizeof(dll_path);
+    HKEY hk = nullptr;
+    if (ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
+            (HKEY)(uintptr_t)HKEY_CLASSES_ROOT_, sub.c_str(), 0, KEY_READ_, &hk) != 0)
+        return nullptr;
+    LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+        hk, nullptr, nullptr, &type, (BYTE *)dll_path, &cb);
+    ADV(RegCloseKey, LONG, HKEY)(hk);
+    if (rc != 0 || (type != REG_SZ_ && type != REG_EXPAND_SZ_) || !dll_path[0]) return nullptr;
+    WCHAR expanded[1024] = {};
+    const WCHAR *target = dll_path;
+    if (type == REG_EXPAND_SZ_) {
+        DWORD n = K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(dll_path, expanded, 1024);
+        if (n > 0 && n < 1024) target = expanded;
+    }
+    return K32(LoadLibraryW, HMODULE, const WCHAR *)(target);
+}
+
+/* ================================================================== Template registration */
+static WINAPI HRESULT tt_SHRegisterValidateTemplate(const WCHAR *filename, DWORD dwFlags)
+{
+    wstr path;
+    if (!read_guest_wstr(filename, 4096, path) || path.empty()) return E_INVALIDARG;
+    if (dwFlags & ~SHRVT_VALID_) return E_INVALIDARG;
+
+    HANDLE hf = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
+        path.c_str(), 0x80000000u /* GENERIC_READ */, 0x00000001u /* FILE_SHARE_READ */,
+        nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return hr_last_err();
+
+    int64_t fsize = 0;
+    if (!K32(GetFileSizeEx, BOOL, HANDLE, int64_t *)(hf, &fsize) || fsize < 0 || fsize > 16 * 1024 * 1024) {
+        K32(CloseHandle, BOOL, HANDLE)(hf);
+        return fsize > 16 * 1024 * 1024 ? E_OUTOFMEMORY : hr_last_err();
+    }
+    std::vector<BYTE> content((size_t)fsize, 0);
+    DWORD got = 0;
+    if (fsize > 0) {
+        if (!K32(ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *)(
+                hf, content.data(), (DWORD)fsize, &got, nullptr)) {
+            HRESULT hr = hr_last_err();
+            K32(CloseHandle, BOOL, HANDLE)(hf);
+            return hr;
+        }
+    }
+    K32(CloseHandle, BOOL, HANDLE)(hf);
+
+    wstr digest = hash_template_bytes(content.empty() ? nullptr : content.data(), got);
+    const WCHAR *reg_path = W_("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TemplateRegistry");
+
+    if ((dwFlags & SHRVT_VALIDATE_) && !(dwFlags & (SHRVT_REGISTER_ | SHRVT_REGISTERIFEMPTY_))) {
+        HKEY hk = nullptr;
+        LONG rc = ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
+            (HKEY)(uintptr_t)HKEY_CURRENT_USER_, reg_path, 0, KEY_READ_, &hk);
+        if (rc != 0) return S_FALSE;
+        DWORD type = 0, val = 0, cb = sizeof(val);
+        rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+            hk, digest.c_str(), nullptr, &type, (BYTE *)&val, &cb);
+        ADV(RegCloseKey, LONG, HKEY)(hk);
+        return (rc == 0 && type == REG_DWORD_) ? S_OK : S_FALSE;
+    }
+
+    HKEY hk = nullptr;
+    DWORD disp = 0;
+    LONG rc = ADV(RegCreateKeyExW, LONG, HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)(
+        (HKEY)(uintptr_t)HKEY_CURRENT_USER_, reg_path, 0, nullptr, 0, KEY_READ_ | KEY_WRITE_, nullptr, &hk, &disp);
+    if (rc != 0) return hr_from_win32((DWORD)rc);
+
+    DWORD dummy_type = 0, existing = 0, cb = sizeof(existing);
+    bool has_entry = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+                         hk, digest.c_str(), nullptr, &dummy_type, (BYTE *)&existing, &cb) == 0;
+    if (!has_entry || !(dwFlags & SHRVT_REGISTERIFEMPTY_)) {
+        DWORD ver = 0x00002e37u;
+        rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
+            hk, digest.c_str(), 0, REG_DWORD_, (const BYTE *)&ver, sizeof(ver));
+        ADV(RegCloseKey, LONG, HKEY)(hk);
+        return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
+    }
+    ADV(RegCloseKey, LONG, HKEY)(hk);
+    return S_OK;
+}
+
+/* ================================================================== Ordinal & misc helpers */
+static WINAPI HRESULT tt_SHLoadRegUIStringW(HKEY hkey, const WCHAR *value, WCHAR *buf, DWORD size)
+{
+    if (!hkey || !buf || !size) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return E_INVALIDARG;
+    wstr val_name;
+    if (value && !read_guest_wstr(value, 2048, val_name)) return E_INVALIDARG;
+    DWORD type = 0, cb = (DWORD)bytes;
+    LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+        hkey, value ? val_name.c_str() : nullptr, nullptr, &type, (BYTE *)buf, &cb);
+    if (rc != 0) return E_FAIL;
+    if (type != REG_SZ_ && type != REG_EXPAND_SZ_) return E_FAIL;
+    buf[size - 1] = 0;
+    wstr raw(buf);
+    auto lis = SHL_API("shlwapi", SHLoadIndirectString, HRESULT, const WCHAR *, WCHAR *, UINT, void **);
+    return lis ? lis(raw.c_str(), buf, size, nullptr) : S_OK;
+}
+
+static WINAPI BOOL tt_SHAboutInfoW(WCHAR *dest, DWORD dest_len)
+{
+    if (!dest || !dest_len) return FALSE;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)dest_len, sizeof(WCHAR), &bytes) || !tt_mem_writable(dest, bytes))
+        return FALSE;
+    const WCHAR *ver = W_("11.0.19041.0~~~~");
+    put(dest, ver, slen(ver), dest_len);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SHAboutInfoA(char *dest, DWORD dest_len)
+{
+    if (!dest || !dest_len || !tt_mem_writable(dest, dest_len)) return FALSE;
+    WCHAR w[256] = {};
+    if (!tt_SHAboutInfoW(w, 256)) return FALSE;
+    put_a(dest, w, dest_len);
+    return TRUE;
+}
+
+static WINAPI DWORD tt_SHTruncateString(char *s, DWORD size)
+{
+    if (!s || !size) return 0;
+    if (!tt_mem_writable(s, size)) return 0;
+    char *p = s;
+    char *end = s + size - 1;
+    while (p < end && *p) {
+        char *next = nx(p);
+        if (next > end) break;
+        p = next;
+    }
+    *p = '\0';
+    return (DWORD)(p - s);
+}
+
+static WINAPI DWORD tt_SHGetCurColorRes(void)
+{
+    HDC dc = U32(GetDC, HDC, HWND)(nullptr);
+    if (!dc) return 32;
+    int bpp = GDI(GetDeviceCaps, int, HDC, int)(dc, 12 /* BITSPIXEL */);
+    int planes = GDI(GetDeviceCaps, int, HDC, int)(dc, 14 /* PLANES */);
+    U32(ReleaseDC, int, HWND, HDC)(nullptr, dc);
+    DWORD res = (DWORD)(bpp * planes);
+    return res ? res : 32;
+}
+
+static WINAPI DWORD tt_SHWaitForSendMessageThread(HANDLE h, DWORD timeout)
+{
+    DWORD start = K32(GetTickCount, DWORD, void)();
+    DWORD rem = timeout;
+    for (;;) {
+        DWORD r = U32(MsgWaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, DWORD, DWORD, DWORD)(
+            1, &h, rem, 0x0040 /* QS_SENDMESSAGE */, 0);
+        if (r != 1 /* WAIT_OBJECT_0 + 1 */) return r;
+        BYTE msg[64];
+        U32(PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT)(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
+        if (timeout != 0xFFFFFFFFu) {
+            DWORD elapsed = K32(GetTickCount, DWORD, void)() - start;
+            if (elapsed >= timeout) return 0x00000102u /* WAIT_TIMEOUT */;
+            rem = timeout - elapsed;
+        }
+    }
+}
+
+static WINAPI LRESULT tt_SHDefWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (U32(IsWindowUnicode, BOOL, HWND)(hwnd))
+        return U32(DefWindowProcW, LRESULT, HWND, UINT, WPARAM, LPARAM)(hwnd, msg, wp, lp);
+    return U32(DefWindowProcA, LRESULT, HWND, UINT, WPARAM, LPARAM)(hwnd, msg, wp, lp);
+}
+
+static WINAPI HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, DWORD due, DWORD period,
+                                             const char * /*lib*/, DWORD flags)
+{
+    DWORD wt = flags;
+    if (wt & 0x08u /* TPS_LONGEXECTIME */) { wt &= ~0x08u; wt |= 0x10u /* WT_EXECUTELONGFUNCTION */; }
+    if (wt & 0x20u /* TPS_EXECUTEIO */) { wt &= ~0x20u; wt |= 0x01u /* WT_EXECUTEINIOTHREAD */; }
+    HANDLE timer = nullptr;
+    if (!K32(CreateTimerQueueTimer, BOOL, HANDLE *, HANDLE, void *, void *, DWORD, DWORD, ULONG)(
+            &timer, queue, cb, ctx, due, period, wt))
+        return nullptr;
+    return timer;
+}
+
+static WINAPI SECURITY_ATTRIBUTES_ *tt_CreateAllAccessSecurityAttributes(SECURITY_ATTRIBUTES_ *sa, void *sd, DWORD)
+{
+    if (!sa || !sd) return nullptr;
+    if (!tt_mem_writable(sa, sizeof(SECURITY_ATTRIBUTES_)) || !tt_mem_writable(sd, 40)) return nullptr;
+    if (!ADV(InitializeSecurityDescriptor, BOOL, void *, DWORD)(sd, 1)) return nullptr;
+    if (!ADV(SetSecurityDescriptorDacl, BOOL, void *, BOOL, void *, BOOL)(sd, TRUE, nullptr, FALSE)) return nullptr;
+    sa->nLength = sizeof(SECURITY_ATTRIBUTES_);
+    sa->lpSecurityDescriptor = sd;
+    sa->bInheritHandle = FALSE;
+    return sa;
+}
+
+static WINAPI void tt_SHChangeNotifyWrap(LONG ev, UINT flags, const void *item1, const void *item2)
+{
+    auto fn = SH32(SHChangeNotify, void, LONG, UINT, const void *, const void *);
+    if (fn) fn(ev, flags, item1, item2);
+}
+
+static WINAPI BOOL tt_SHFlushSFCacheWrap(void) { return TRUE; }
+
+static WINAPI HRESULT tt_SHGetWebFolderFilePathW(const WCHAR *file, WCHAR *path, DWORD path_len)
+{
+    if (!file || !path || !path_len) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)path_len, sizeof(WCHAR), &bytes) || !tt_mem_writable(path, bytes))
+        return E_INVALIDARG;
+    wstr wf;
+    if (!read_guest_wstr(file, 1024, wf) || wf.empty()) return E_INVALIDARG;
+    WCHAR win_dir[512] = {};
+    UINT n = K32(GetWindowsDirectoryW, UINT, WCHAR *, UINT)(win_dir, 512);
+    if (!n || n >= 512) return E_FAIL;
+    wstr full(win_dir, n);
+    if (full.back() != (WCHAR)'\\') full.push_back((WCHAR)'\\');
+    full += W_("Web\\");
+    full += wf;
+    if (full.size() + 1 > path_len) return E_FAIL;
+    memcpy(path, full.c_str(), (full.size() + 1) * sizeof(WCHAR));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SHGetWebFolderFilePathA(const char *file, char *path, DWORD path_len)
+{
+    if (!file || !path || !path_len || !tt_mem_writable(path, path_len)) return E_INVALIDARG;
+    std::string af;
+    if (!read_guest_astr(file, 1024, af) || af.empty()) return E_INVALIDARG;
+    wstr wf = to_w(af.c_str());
+    std::vector<WCHAR> wpath(path_len, 0);
+    HRESULT hr = tt_SHGetWebFolderFilePathW(wf.c_str(), wpath.data(), path_len);
+    if (hr < 0) return hr;
+    std::string out = to_a(wpath.data());
+    if (out.size() + 1 > path_len) return E_FAIL;
+    memcpy(path, out.c_str(), out.size() + 1);
+    return S_OK;
+}
+
+static WINAPI void tt_FixSlashesAndColonW(WCHAR *s)
+{
+    if (!s) return;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(s, 32768, &n)) return;
+    if (!tt_mem_writable(s, n * sizeof(WCHAR))) return;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == (WCHAR)'/') s[i] = (WCHAR)'\\';
+    }
+}
+
+static WINAPI DWORD tt_SHGetMachineInfo(DWORD flags)
+{
+    /* GMI_MIME=0, GMI_TSCLIENT=1, GMI_TSENABLED=2, GMI_DOCKSTATE=3, GMI_LAPTOP=4 */
+    switch (flags) {
+    case 1: /* GMI_TSCLIENT */
+        return (DWORD)(U32(GetSystemMetrics, int, int)(0x1000 /* SM_REMOTESESSION */) != 0);
+    case 4: /* GMI_LAPTOP */ {
+        SYSTEM_POWER_STATUS_ sps;
+        memset(&sps, 0, sizeof(sps));
+        if (K32(GetSystemPowerStatus, BOOL, SYSTEM_POWER_STATUS_ *)(&sps))
+            return (sps.BatteryFlag != 128 && sps.BatteryFlag != 255) ? 1u : 0u;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+static WINAPI DWORD tt_SHGetAppCompatFlags(DWORD dwFlags)
+{
+    WCHAR exe[512] = {};
+    DWORD len = K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(nullptr, exe, 512);
+    if (!len || len >= 512) return 0;
+    wstr path(exe, len);
+    size_t sl = path.find_last_of(W_("\\/"));
+    wstr base = (sl != wstr::npos) ? path.substr(sl + 1) : path;
+    wstr key = wstr(W_("Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Applications\\")) + base;
+    HKEY hk = nullptr;
+    if (ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
+            (HKEY)(uintptr_t)HKEY_LOCAL_MACHINE_, key.c_str(), 0, KEY_READ_, &hk) != 0)
+        return 0;
+    DWORD type = 0, val = 0, cb = sizeof(val);
+    LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
+        hk, W_("Flags"), nullptr, &type, (BYTE *)&val, &cb);
+    ADV(RegCloseKey, LONG, HKEY)(hk);
+    if (rc != 0 || type != REG_DWORD_) return 0;
+    return dwFlags ? (val & dwFlags) : val;
+}
+
+static WINAPI UINT tt_ZoneComputePaneSize(HWND hwnd)
+{
+    UINT width = 0x95; /* Windows default 149 px */
+    if (!hwnd) return width;
+    HDC dc = U32(GetDC, HDC, HWND)(hwnd);
+    if (!dc) return width;
+    HGDIOBJ font = (HGDIOBJ)(intptr_t)U32(SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)(
+        hwnd, 0x0031 /* WM_GETFONT */, 0, 0);
+    HGDIOBJ old_font = font ? GDI(SelectObject, HGDIOBJ, HDC, HGDIOBJ)(dc, font) : nullptr;
+    static const WCHAR *const zones[] = { W_("Local intranet"), W_("Trusted sites"), W_("Internet"), W_("Restricted sites") };
+    LONG max_cx = 0;
+    for (const WCHAR *z : zones) {
+        SIZE_ sz = { 0, 0 };
+        if (GDI(GetTextExtentPoint32W, BOOL, HDC, const WCHAR *, int, SIZE_ *)(dc, z, (int)slen(z), &sz)) {
+            if (sz.cx > max_cx) max_cx = sz.cx;
+        }
+    }
+    if (old_font) GDI(SelectObject, HGDIOBJ, HDC, HGDIOBJ)(dc, old_font);
+    U32(ReleaseDC, int, HWND, HDC)(hwnd, dc);
+    if (max_cx > 0) width = (UINT)(max_cx + 32); /* icon + status bar padding */
+    return width;
+}
+
+static WINAPI HRESULT tt_SHSetDefaultDialogFont(HWND hdlg, int id)
+{
+    if (!hdlg) return E_INVALIDARG;
+    HWND ctrl = U32(GetDlgItem, HWND, HWND, int)(hdlg, id);
+    if (!ctrl) return E_FAIL;
+    HGDIOBJ font = GDI(GetStockObject, HGDIOBJ, int)(17 /* DEFAULT_GUI_FONT */);
+    if (font) {
+        U32(SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)(ctrl, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+        U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(hdlg, W_("SHLWAPI_DefaultDialogFont"), font);
+    }
+    return S_OK;
+}
+
+static WINAPI void tt_SHRemoveDefaultDialogFont(HWND hdlg)
+{
+    if (!hdlg) return;
+    U32(RemovePropW, HANDLE, HWND, const WCHAR *)(hdlg, W_("SHLWAPI_DefaultDialogFont"));
+}
+
+static WINAPI DWORD tt_GetPerfTime(void)
+{
+    int64_t qpc = 0;
+    if (K32(QueryPerformanceCounter, BOOL, int64_t *)(&qpc)) return (DWORD)qpc;
+    return K32(GetTickCount, DWORD, void)();
+}
+
+namespace {
+struct StopWatchEntry { DWORD id, type, time, extra; };
+struct StopWatchState {
+    std::mutex mu;
+    DWORD mode = 0;
+    std::vector<StopWatchEntry> entries;
+};
+StopWatchState &sw_state()
+{
+    static StopWatchState *s = new StopWatchState();
+    return *s;
+}
+} // namespace
+
+static WINAPI DWORD tt_StopWatchMode(void)
+{
+    std::lock_guard<std::mutex> g(sw_state().mu);
+    return sw_state().mode;
+}
+
+static WINAPI DWORD tt_StopWatchFlush(void)
+{
+    std::lock_guard<std::mutex> g(sw_state().mu);
+    sw_state().entries.clear();
+    return 0;
+}
+
+static WINAPI DWORD tt_StopWatchA(DWORD id, const char *desc, DWORD type, DWORD flags, DWORD /*reserved*/)
+{
+    if (desc) { size_t n = 0; (void)tt_safe_strnlen(desc, 1, 256, &n); }
+    auto &st = sw_state();
+    std::lock_guard<std::mutex> g(st.mu);
+    if (st.mode && st.entries.size() < 1024)
+        st.entries.push_back({ id, type, tt_GetPerfTime(), flags });
+    return 0;
+}
+
+static WINAPI DWORD tt_StopWatchW(DWORD id, const WCHAR *desc, DWORD type, DWORD flags, DWORD /*reserved*/)
+{
+    if (desc) { size_t n = 0; (void)tt_safe_wcsnlen(desc, 256, &n); }
+    auto &st = sw_state();
+    std::lock_guard<std::mutex> g(st.mu);
+    if (st.mode && st.entries.size() < 1024)
+        st.entries.push_back({ id, type, tt_GetPerfTime(), flags });
+    return 0;
+}
+
+static WINAPI HRESULT tt_DllGetVersion_shlwapi(DLLVERSIONINFO2_ *dvi)
+{
+    if (!dvi || !tt_mem_writable(dvi, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD sz = dvi->cbSize;
+    if (sz != 20u && sz != sizeof(DLLVERSIONINFO2_)) return E_INVALIDARG;
+    if (!tt_mem_writable(dvi, sz)) return E_POINTER;
+    dvi->dwMajorVersion = 6;
+    dvi->dwMinorVersion = 0;
+    dvi->dwBuildNumber  = 2900;
+    dvi->dwPlatformID   = 2 /* DLLVER_PLATFORM_NT */;
+    if (sz == sizeof(DLLVERSIONINFO2_)) {
+        dvi->dwFlags = 0;
+        dvi->ullVersion = ((ULONGLONG)6 << 48) | ((ULONGLONG)0 << 32) | ((ULONGLONG)2900 << 16) | 2180ULL;
+    }
+    return S_OK;
+}
+
+TT_EXPORTS("shlwapi", shlwapi_ext,
+    TT_X(MLLoadLibraryA), TT_X(MLLoadLibraryW), TT_X(MLFreeLibrary),
+    TT_X(MLBuildResURLA), TT_X(MLBuildResURLW), TT_X(MLGetUILanguage),
+    TT_X(MLIsMLHInstance), TT_X(MLSetMLHInstance), TT_X(MLClearMLHInstance),
+    TT_X(SHSendMessageBroadcastA), TT_X(SHSendMessageBroadcastW),
+    TT_X(SHCreateShellPalette), TT_X(SHGetInverseCMAP),
+    TT_X(SHCreateStreamWrapper), TT_X(SHSkipJunction),
+    TT_X(SHGetViewStatePropertyBag), TT_X(SHCreatePropertyBagOnRegKey), TT_X(SHCreatePropertyBagOnMemory),
+    TT_X(SHLoadFromPropertyBag), TT_X(SHCoCreateInstanceAC), TT_X(SHPinDllOfCLSID),
+    TT_X(SHRegisterValidateTemplate), TT_X(SHLoadRegUIStringW),
+    TT_X(SHAboutInfoA), TT_X(SHAboutInfoW), TT_X(SHTruncateString),
+    TT_X(SHGetCurColorRes), TT_X(SHWaitForSendMessageThread), TT_X(SHDefWindowProc),
+    TT_X(SHSetTimerQueueTimer), TT_X(CreateAllAccessSecurityAttributes),
+    TT_X(SHChangeNotifyWrap), TT_X(SHFlushSFCacheWrap),
+    TT_X(SHGetWebFolderFilePathA), TT_X(SHGetWebFolderFilePathW), TT_X(FixSlashesAndColonW),
+    TT_X(SHGetMachineInfo), TT_X(SHGetAppCompatFlags), TT_X(ZoneComputePaneSize),
+    TT_X(SHSetDefaultDialogFont), TT_X(SHRemoveDefaultDialogFont),
+    TT_X(GetPerfTime), TT_X(StopWatchMode), TT_X(StopWatchFlush), TT_X(StopWatchA), TT_X(StopWatchW),
+    { "DllGetVersion", (void *)tt_DllGetVersion_shlwapi })
