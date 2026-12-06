@@ -1978,7 +1978,7 @@ bool from_wrapper(void *ret)
     Guard g;
     if (known_base != m->base) {
         std::string product;
-        known_d7vk = tt_pe_version_string(m->unix_path, u"ProductName", product) && product == "DXVK";
+        known_d7vk = m->unix_path && tt_pe_version_string(m->unix_path, u"ProductName", product) && product == "DXVK";
         known_base = m->base;
     }
     return known_d7vk;

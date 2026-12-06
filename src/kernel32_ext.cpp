@@ -27,6 +27,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cp
 #include <time.h>
 #include <wctype.h>
 #include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 
 namespace {
@@ -1119,21 +1120,48 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     }
     if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process first, then the prefix's other Titania processes */
         extern std::vector<tt_procinfo> tt_proclist(void);
+        extern WCHAR *tt_process_image_path(DWORD pid);
         std::vector<tt_procinfo> others = tt_proclist();
-        s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
+        s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 2, sizeof *s->procs);
+        DWORD self_pid = (DWORD)getpid(), ppid = (DWORD)tt_parent_pid();
         PROCESSENTRY32W_ &p = s->procs[s->nprocs++];
-        p.dwSize = sizeof p; p.th32ProcessID = (DWORD)getpid(); p.th32ParentProcessID = (DWORD)tt_parent_pid(); p.pcPriClassBase = 8;
+        p.dwSize = sizeof p; p.th32ProcessID = self_pid; p.th32ParentProcessID = ppid; p.pcPriClassBase = 8;
         if (tt_main_module && tt_main_module->win_path) copy_wstr(p.szExeFile, base_name(tt_main_module->win_path), 260);
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) p.cntThreads++;
         pthread_mutex_unlock(&tt_threads_lock);
+        bool have_parent = (!ppid || ppid == self_pid);
         for (const tt_procinfo &o : others) {
-            if (o.pid == (DWORD)getpid()) continue;
+            if (o.pid == self_pid) continue;
+            if (o.pid == ppid) have_parent = true;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
             q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = 8; q.cntThreads = 1;
             WCHAR *w = tt_u2w(o.image.c_str(), -1);
             copy_wstr(q.szExeFile, base_name(w), 260);
             free(w);
+        }
+        /* Live non-Titania immediate parent (e.g., Steam/reaper): synthesize a minimal entry so process-tree
+         * walkers correlating th32ParentProcessID do not see an orphan parent PID. */
+        if (!have_parent && kill((pid_t)ppid, 0) == 0) {
+            if (WCHAR *img = tt_process_image_path(ppid)) {
+                char stpath[64], stbuf[512];
+                char state = 0; int gppid = 0; long nthr = 1;
+                snprintf(stpath, sizeof stpath, "/proc/%u/stat", (unsigned)ppid);
+                if (FILE *sf = fopen(stpath, "r")) {
+                    size_t nr = fread(stbuf, 1, sizeof stbuf - 1, sf);
+                    fclose(sf);
+                    stbuf[nr] = '\0';
+                    if (const char *rp = strrchr(stbuf, ')'))
+                        sscanf(rp + 2, "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %ld", &state, &gppid, &nthr);
+                }
+                if (state != 'Z') {
+                    PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
+                    q.dwSize = sizeof q; q.th32ProcessID = ppid; q.th32ParentProcessID = gppid > 0 ? (DWORD)gppid : 0;
+                    q.pcPriClassBase = 8; q.cntThreads = nthr > 0 ? (DWORD)nthr : 1;
+                    copy_wstr(q.szExeFile, base_name(img), 260);
+                }
+                free(img);
+            }
         }
     }
     if (flags & (0x8 | 0x10)) {   /* modules */

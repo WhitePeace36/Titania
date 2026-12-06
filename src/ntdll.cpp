@@ -36,8 +36,6 @@
 #include <unordered_set>
 #include <algorithm>
 
-extern bool tt_mem_readable(const void *p, size_t n);
-extern bool tt_mem_writable(void *p, size_t n);
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 std::vector<tt_procinfo> tt_proclist(void);          /* proclist.cpp */
@@ -89,15 +87,16 @@ bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]
 int64_t to_ft(const struct timespec &t) { return tt_unix_ft64(&t); }   /* before 1601: 0, after 30828: the maximum */
 
 /* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
-NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
+NTSTATUS_ nt_to_win32_oa(const tt_oa &oa, std::u16string &out)
 {
-    if (!oa || !oa->ObjectName) return ST_INVALID_PARAMETER;
-    std::u16string n = ustr(oa->ObjectName);
-    if (oa->RootDirectory) {
-        tt::Ref r = tt::handle(oa->RootDirectory, TT_OBJ_FILE);
+    if (!oa.has_name) return ST_INVALID_PARAMETER;
+    std::u16string n = oa.name;
+    if (oa.RootDirectory) {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(oa.RootDirectory, TT_OBJ_FILE, r)) return st;
         /* the file system gets a relative name: one starting with '\' is invalid (NTFS; bug: "C:\\windows" opened) */
-        if (r && !n.empty() && n[0] == u'\\') return ST_OBJECT_NAME_INVALID;
-        if (r && r->u.file.disk && r->u.file.disk < 0x100) {
+        if (!n.empty() && n[0] == u'\\') return ST_OBJECT_NAME_INVALID;
+        if (r->u.file.disk && r->u.file.disk < 0x100) {
             /* a volume handle (\\.\C:, \\?\Volume{G}): the name is relative to the volume's root, an empty one opens the
              * volume again (bug: ST_INVALID_HANDLE, a volume handle has no host path) */
             char16_t l = (char16_t)r->u.file.disk;
@@ -105,7 +104,7 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
             out = std::u16string(1, l) + u":\\" + n;
             return ST_SUCCESS;
         }
-        if (!r || !r->u.file.path) return ST_INVALID_HANDLE;
+        if (!r->u.file.path) return ST_INVALID_HANDLE;
         char *w = tt_unix_to_win(r->u.file.path);
         out = wide(w); free(w);
         if (!out.empty() && out.back() != u'\\' && !n.empty()) out += u'\\';
@@ -179,6 +178,14 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
     out = n;
     return ST_SUCCESS;
 }
+NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
+{
+    if (!oa) return ST_INVALID_PARAMETER;
+    tt_oa oac;
+    NTSTATUS pst = 0;
+    if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    return nt_to_win32_oa(oac, out);
+}
 
 /* ---- file information ---- */
 struct file_info { struct stat st; struct timespec birth; std::string path; bool ok; DWORD reparse; };
@@ -249,12 +256,36 @@ std::string user_sid_string(void)
     static const std::string sid = compute_user_sid();
     return sid;
 }
-/* "\Registry\Machine\Software\X" -> (HKLM, "Software\X"); "\Registry\User\<sid>\X" -> HKCU */
-NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &sub)
+bool is_predefined_hkey(HANDLE k)
 {
-    if (!oa || !oa->ObjectName) return ST_INVALID_PARAMETER;
-    std::u16string n = ustr(oa->ObjectName);
-    if (oa->RootDirectory) { *root = oa->RootDirectory; sub = n; return ST_SUCCESS; }
+    uintptr_t v = (uintptr_t)k;
+#ifdef __x86_64__
+    if ((v & 0xFFFFFFFF00000000ull) == 0xFFFFFFFF00000000ull) v &= 0xFFFFFFFFu;
+#endif
+    return v >= 0x80000000u && v <= 0x80000007u;
+}
+NTSTATUS_ key_ref(HANDLE k)
+{
+    if (is_predefined_hkey(k)) return ST_SUCCESS;
+    tt::Ref o;
+    return tt_nt_ref(k, TT_OBJ_KEY, o);
+}
+/* "\Registry\Machine\Software\X" -> (HKLM, "Software\X"); "\Registry\User\<sid>\X" -> HKCU */
+NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &sub, tt_oa *oa_out = nullptr)
+{
+    if (!oa) return ST_INVALID_PARAMETER;
+    tt_oa oac;
+    NTSTATUS pst = 0;
+    if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    if (!oac.has_name) return ST_INVALID_PARAMETER;
+    if (oa_out) *oa_out = oac;
+    std::u16string n = oac.name;
+    if (oac.RootDirectory) {
+        if (NTSTATUS_ st = key_ref(oac.RootDirectory)) return st;
+        *root = oac.RootDirectory;
+        sub = n;
+        return ST_SUCCESS;
+    }
     auto take = [&](const char *pfx) { size_t l = strlen(pfx); if (!istarts(n, pfx)) return false; sub = n.size() > l ? n.substr(l + (n[l] == u'\\' ? 1 : 0)) : u""; return true; };
     if (take("\\Registry\\Machine")) { *root = (HANDLE)(ULONG_PTR)0x80000002; return ST_SUCCESS; }
     if (istarts(n, "\\Registry\\User\\")) {
@@ -309,14 +340,14 @@ extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, 
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
 namespace {
 /* true when oa names a pipe (or the pipe directory: *name empty) */
-bool nt_pipe_name(const OBJECT_ATTRIBUTES_ *oa, std::string *name, bool *is_dir)
+bool nt_pipe_name_oa(const tt_oa &oa, std::string *name, bool *is_dir)
 {
-    if (!oa || !oa->ObjectName) return false;
-    std::u16string n = ustr(oa->ObjectName);
+    if (!oa.has_name) return false;
+    std::u16string n = oa.name;
     *is_dir = false;
-    if (oa->RootDirectory) {
+    if (oa.RootDirectory) {
         std::string rel = utf8(n);
-        return tt_pipe_nt_root(oa->RootDirectory, rel.c_str(), name, is_dir) && (*is_dir ? (*is_dir = rel.empty(), true) : true);
+        return tt_pipe_nt_root(oa.RootDirectory, rel.c_str(), name, is_dir) && (*is_dir ? (*is_dir = rel.empty(), true) : true);
     }
     size_t skip = 0;
     if (istarts(n, "\\Device\\NamedPipe")) skip = 17;
@@ -334,46 +365,119 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
                                                  ULONG type, ULONG rmode, ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, LONGLONG *timeout)
 {
     (void)share;
-    if (!out || !io) return ST_INVALID_PARAMETER;
-    *out = NULL;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!oa) return ST_INVALID_PARAMETER;
+    tt_oa oac;
+    if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    int64_t tval = 0;
+    if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
+    HANDLE null_h = NULL;
+    memcpy(out, &null_h, sizeof null_h);
     std::string name; bool dir;
-    if (!nt_pipe_name(oa, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
-    if (dir && !oa->RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
-    NTSTATUS_ st = tt_pipe_nt_create(out, access, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout, (oa->Attributes & 2) != 0);
+    if (!nt_pipe_name_oa(oac, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
+    if (dir && !oac.RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
+    HANDLE h = NULL;
+    NTSTATUS_ st = tt_pipe_nt_create(&h, access, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0);
+    if (!st) memcpy(out, &h, sizeof h);
     io->Status = st;
     io->Information = st ? 0 : 2;   /* FILE_CREATED */
     return st;
 }
-static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
+static bool nt_probe_sid(const void *sid, NTSTATUS *st)
 {
-    (void)alloc; (void)ea; (void)ealen;
-    if (!out || !io) return ST_INVALID_PARAMETER;
-    *out = NULL;
+    if (!tt_probe_read_range(sid, 8, st)) return false;
+    BYTE rev = 0, cnt = 0;
+    memcpy(&rev, sid, 1);
+    memcpy(&cnt, (const BYTE *)sid + 1, 1);
+    if (rev != 1 || cnt > 15) return true;
+    return tt_probe_read_range(sid, 8u + (size_t)cnt * 4u, st);
+}
+static bool nt_probe_acl(const void *acl, NTSTATUS *st)
+{
+    if (!tt_probe_read_range(acl, 8, st)) return false;
+    BYTE rev = 0; WORD sz = 0;
+    memcpy(&rev, acl, 1);
+    memcpy(&sz, (const BYTE *)acl + 2, 2);
+    if (rev < 2 || rev > 4 || sz < 8) return true;
+    return tt_probe_read_range(acl, sz, st);
+}
+static bool nt_probe_sd(const void *sd, NTSTATUS *st)
+{
+    if (!tt_probe_read_range(sd, 4, st)) return false;
+    BYTE rev = 0; WORD ctrl = 0;
+    memcpy(&rev, sd, 1);
+    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
+    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
+        if (!tt_probe_read_range(sd, 20, st)) return false;
+        if (rev != 1) return true;
+        DWORD off[4];
+        memcpy(off, (const BYTE *)sd + 4, 16);
+        for (int i = 0; i < 4; i++) if (off[i] && (off[i] < 20 || (off[i] & 3))) return true;
+        uintptr_t base = (uintptr_t)sd;
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (i == 2 && !(ctrl & 0x10)) continue;
+            if (i == 3 && !(ctrl & 0x4)) continue;
+            if (base + (uintptr_t)off[i] < base) { *st = STATUS_ACCESS_VIOLATION; return false; }
+            const void *part = (const BYTE *)sd + off[i];
+            if (i < 2) { if (!nt_probe_sid(part, st)) return false; }
+            else { if (!nt_probe_acl(part, st)) return false; }
+        }
+        return true;
+    }
+    struct SD_ABS { BYTE rev, sbz; WORD ctrl; void *owner, *group, *sacl, *dacl; };
+    if (!tt_probe_read_range(sd, sizeof(SD_ABS), st)) return false;
+    if (rev != 1) return true;
+    SD_ABS hdr;
+    memcpy(&hdr, sd, sizeof hdr);
+    if (hdr.owner && !nt_probe_sid(hdr.owner, st)) return false;
+    if (hdr.group && !nt_probe_sid(hdr.group, st)) return false;
+    if ((ctrl & 0x10) && hdr.sacl && !nt_probe_acl(hdr.sacl, st)) return false;
+    if ((ctrl & 0x4) && hdr.dacl && !nt_probe_acl(hdr.dacl, st)) return false;
+    return true;
+}
+static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!oa) return ST_INVALID_PARAMETER;
+    tt_oa oac;
+    if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    if (is_open) oac.SecurityDescriptor = NULL;   /* NtOpenFile ignores oa->SecurityDescriptor */
+    else if (oac.SecurityDescriptor && !nt_probe_sd(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
+    int64_t aval = 0;
+    if (alloc && !tt_probe_read_i64(alloc, &aval, &pst)) return (NTSTATUS_)pst;
+    if (ealen && !tt_probe_read_range(ea, ealen, &pst)) return (NTSTATUS_)pst;
+    HANDLE null_h = NULL;
+    memcpy(out, &null_h, sizeof null_h);
     /* FILE_OPEN_BY_FILE_ID (OpenFileById: a volume handle and 8 id bytes): not supported, said so (bug: the id bytes
      * were taken for a name below the volume) */
     if (opts & 0x2000) return io->Status = (NTSTATUS_)0xC00000BB /* STATUS_NOT_SUPPORTED */;
     {
         std::string pipe; bool pdir;
-        if (nt_pipe_name(oa, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
+        if (nt_pipe_name_oa(oac, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
             HANDLE h;
             if (pdir) h = tt_pipe_nt_dir();
             else {
                 FN(cfp, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
                 std::u16string w = u"\\\\.\\pipe\\" + wide(pipe);
-                struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oa->Attributes & 2) != 0 };
+                struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oac.Attributes & 2) != 0 };
                 h = cfp((const WCHAR *)w.c_str(), access, share, &sa, 3, (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */, NULL);
                 if (h == (HANDLE)(LONG_PTR)-1) {
                     DWORD e = tt_get_last_error();
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
                 }
             }
-            *out = h;
+            memcpy(out, &h, sizeof h);
             io->Information = 1;   /* FILE_OPENED */
             return io->Status = ST_SUCCESS;
         }
     }
     std::u16string path;
-    NTSTATUS_ st = nt_to_win32(oa, path);
+    NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) { io->Status = st; return st; }
     FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     FN(gfa, "kernel32", GetFileAttributesW, DWORD (WINAPI *GetFileAttributesW_t)(const WCHAR *));
@@ -389,7 +493,7 @@ static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIB
     if (opts & 0x8) flags |= 0x20000000;      /* FILE_NO_INTERMEDIATE_BUFFERING: FILE_FLAG_NO_BUFFERING */
     if (opts & 0x200000) flags |= 0x00200000; /* FILE_OPEN_REPARSE_POINT: FILE_FLAG_OPEN_REPARSE_POINT (a link itself) */
     /* ObjectAttributes' security descriptor: what a new file or directory keeps */
-    struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & 2 /* OBJ_INHERIT */) };
+    struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0 };
     if ((opts & 0x1) && !exists && (disp == 2 || disp == 3)) {   /* create a directory */
         FN(cd, "kernel32", CreateDirectoryW, BOOL (WINAPI *CreateDirectoryW_t)(const WCHAR *, void *));
         if (!cd((const WCHAR *)path.c_str(), sa.sd ? &sa : NULL)) return io->Status = win32_to_status(tt_get_last_error());
@@ -398,14 +502,18 @@ static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIB
     }
     HANDLE h = cf((const WCHAR *)path.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, NULL);
     if (h == (HANDLE)(LONG_PTR)-1) return io->Status = win32_to_status(tt_get_last_error());
-    *out = h;
+    memcpy(out, &h, sizeof h);
     io->Status = ST_SUCCESS;
     io->Information = !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
     return ST_SUCCESS;
 }
+static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
+{
+    return nt_create_file_impl(out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false);
+}
 static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
 {
-    return tt_NtCreateFile(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0);
+    return nt_create_file_impl(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0, true);
 }
 static WINAPI NTSTATUS_ tt_NtClose(HANDLE h)
 {
@@ -448,11 +556,13 @@ extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp *
  * STATUS_ACCESS_DENIED for a delete-pending file); devices, pipes and UNC names through NtCreateFile. */
 static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, ULONG len, int cls)
 {
-    /* STATUS_ACCESS_VIOLATION: Windows probes both (review 258 L3: a bad pointer faulted) */
-    if (!oa || !info || !tt_mem_readable(oa, sizeof *oa) || !tt_mem_writable(info, len)) return (NTSTATUS_)0xC0000005;
+    /* STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION: zero-syscall probe of oa, ObjectName, and info */
+    NTSTATUS pst = 0;
+    tt_oa oac;
+    if (!tt_probe_oa(oa, oac, &pst) || !tt_probe_write_range(info, len, &pst)) return (NTSTATUS_)pst;
     unsigned char b[56];
     std::u16string path;
-    NTSTATUS_ st = nt_to_win32(oa, path);
+    NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) return st;
     std::string w8 = utf8(path);
     char dev[8];
@@ -497,22 +607,15 @@ static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, ULON
     return need <= avail ? ST_SUCCESS : ST_BUFFER_OVERFLOW;
 }
 extern bool tt_share_delete_pending(tt_object *o);
-static inline bool is_pseudo_handle(HANDLE h, bool include_thread)
-{
-    LONG_PTR v = (LONG_PTR)h;
-    return v == -1 || v == -4 || v == -5 || v == -6 || (include_thread && v == -2);
-}
 static NTSTATUS_ file_ref(HANDLE h, tt::Ref &o)
 {
-    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
-    o = tt::handle(h, 0);
-    if (!o) return ST_INVALID_HANDLE;
-    if (o->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
-    return ST_SUCCESS;
+    return tt_nt_ref(h, TT_OBJ_FILE, o);
 }
 static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
-    if (!io) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     io->Information = 0;
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
     tt::Ref o;
@@ -576,7 +679,9 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
 }
 static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
-    if (!io) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     io->Information = 0;
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return io->Status = st;
@@ -640,8 +745,8 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
             for (char &c : rel) if (c == '\\') c = '/';
             ux = tt_win_to_unix(tt::U8((const WCHAR *)win_name(dir + "/" + rel).c_str()));
         } else {
-            OBJECT_ATTRIBUTES_ oa = { sizeof oa, root, &us, 0, NULL, NULL };
-            std::u16string dst; NTSTATUS_ s = nt_to_win32(&oa, dst);
+            tt_oa oac = { sizeof(OBJECT_ATTRIBUTES_), root, 0, NULL, NULL, true, n };
+            std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
             char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1); ux = tt_win_to_unix(u8); free(u8);
         }
@@ -657,10 +762,12 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
 }
 static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
-    if (!io) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     io->Information = 0;
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
-    if (is_pseudo_handle(h, true)) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+    if (tt_is_pseudo_handle(h)) return io->Status = ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return io->Status = ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return io->Status = ST_OBJECT_TYPE_MISMATCH;
@@ -721,8 +828,21 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
  * IdBothDirectory(37), IdFullDirectory(38); 8-byte aligned, linked by NextEntryOffset */
 static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, void *buf, ULONG len, int cls, BOOLEAN single, UNICODE_STRING *mask, BOOLEAN restart)
 {
-    (void)ev; (void)apc; (void)ctx;
-    if (!io || !buf) return ST_INVALID_PARAMETER;
+    (void)apc; (void)ctx;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (!buf) return ST_INVALID_PARAMETER;
+    std::u16string mask_str;
+    bool has_mask = false;
+    if (mask) {
+        if (!tt_probe_unicode_string(mask, mask_str, &pst)) return (NTSTATUS_)pst;
+        has_mask = true;
+    }
+    if (ev) {
+        tt::Ref ev_ref;
+        if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
+    }
     io->Information = 0;
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return io->Status = st;
@@ -735,7 +855,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     bool first = !c.started;
     if (!c.started || restart) {
         c = dir_cursor(); c.started = true;
-        if (mask && mask->Buffer) c.mask = ustr(mask);
+        if (has_mask) c.mask = mask_str;
         if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
             if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
             for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
@@ -792,21 +912,26 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
-    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
+    if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS_)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref ev_ref;
+    if (ev) {
+        if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
+    }
     if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
         bool ok;
         if (o->u.file.xusb && o->u.file.overlapped) {
-            if (!io) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION: an asynchronous request needs its IO_STATUS_BLOCK */
             if (apc && o->port) return (NTSTATUS_)0xC000000D;   /* STATUS_INVALID_PARAMETER: an APC on a port's handle, as Windows */
-            tt::Ref e;
-            if (ev && !(e = tt::handle(ev, TT_OBJ_EVENT))) return (NTSTATUS_)0xC0000008;
             bool pending;
-            ok = tt_xusb_nt_ioctl(o.get(), code, in, inl, out, outl, io, e.get(), (void (WINAPI *)(void *, void *, ULONG))apc, ctx, &n, &pending);
+            ok = tt_xusb_nt_ioctl(o.get(), code, in, inl, out, outl, io, ev_ref.get(), (void (WINAPI *)(void *, void *, ULONG))apc, ctx, &n, &pending);
             if (pending) { tt_set_last_error(saved); return (NTSTATUS_)0x103; }   /* STATUS_PENDING */
             if (ok) { tt_set_last_error(saved); return 0; }   /* io, the event, the APC or the port: done there */
         } else ok = o->u.file.hid ? tt_hid_ioctl(o.get(), code, in, inl, out, outl, &n, NULL) : tt_xusb_ioctl(o.get(), code, in, inl, out, outl, &n, NULL);
@@ -863,16 +988,26 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
 /* named pipes take the FSCTL_PIPE_* codes (pipe.cpp; synchronous) */
 static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
-    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
+    if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
-    if (o && o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
+    if (!o) return ST_INVALID_HANDLE;
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
+    if (ev) {
+        tt::Ref ev_ref;
+        if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
+    }
+    if (o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
         o = tt::Ref();
         DWORD saved = tt_get_last_error();
         ULONG_PTR info = 0;
         NTSTATUS_ st;
         { tt::SyncIoBlock sb(io); st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info); }
         tt_set_last_error(saved);
-        if (io) { io->Status = st; io->Information = info; }
+        io->Status = st; io->Information = info;
         if (ev && st >= 0) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
         (void)apc; (void)ctx;
         return st;
@@ -881,10 +1016,12 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
     if (o->u.file.fd >= 0) fsync(o->u.file.fd);
-    if (io) { io->Status = 0; io->Information = 0; }
+    io->Status = 0; io->Information = 0;
     return ST_SUCCESS;
 }
 
@@ -892,10 +1029,13 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 
 static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret);
 
-static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
+static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
-    auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
+    auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
     switch (cls) {
     case 0: {   /* SystemBasicInformation */
         struct SBI { ULONG Reserved, TimerResolution, PageSize, NumberOfPhysicalPages, LowestPhysicalPageNumber,
@@ -968,9 +1108,6 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         static_assert(offsetof(SYS_PROC_INFO_, UniqueProcessId) == (TT_64 ? 0x50 : 0x44), "UniqueProcessId offset");
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
-        if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
-        if (len && (!b || !tt_mem_writable(b, len))) return ST_ACCESS_VIOLATION;
-
         struct thr_rec { DWORD tid; void *start; };
         struct proc_rec { DWORD pid, ppid, handles; std::u16string name; std::vector<thr_rec> threads; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
@@ -982,10 +1119,11 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         void *main_start = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
 
         DWORD self_pid = (DWORD)getpid();
+        DWORD self_ppid = (DWORD)tt_parent_pid();
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
         {
-            proc_rec self_p = { self_pid, (DWORD)tt_parent_pid(), (DWORD)tt_handle_enum(NULL, 0, false), u"titania.exe", {} };
+            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), u"titania.exe", {} };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
             pthread_mutex_lock(&tt_threads_lock);
@@ -998,9 +1136,11 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
             if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, main_start });
             procs.push_back(std::move(self_p));
         }
+        bool have_parent = (!self_ppid || self_ppid == self_pid);
         std::vector<tt_procinfo> plist = tt_proclist();
         for (const tt_procinfo &pi : plist) {
             if (pi.pid == self_pid) continue;
+            if (pi.pid == self_ppid) have_parent = true;
             proc_rec pr = { pi.pid, pi.ppid, 0, base_u16(wide(pi.image.c_str())), {} };
             if (pr.name.empty()) pr.name = u"titania.exe";
             char pbuf[64];
@@ -1021,6 +1161,45 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
             }
             if (!pr.handles) pr.handles = 1;
             procs.push_back(std::move(pr));
+        }
+        /* Live non-Titania immediate parent (e.g., Steam/reaper): synthesize one minimal entry so
+         * process-tree walkers correlating InheritedFromUniqueProcessId find the parent PID. */
+        if (!have_parent && kill((pid_t)self_ppid, 0) == 0) {
+            extern WCHAR *tt_process_image_path(DWORD pid);
+            if (WCHAR *img = tt_process_image_path(self_ppid)) {
+                char pbuf[64], stbuf[512];
+                char state = 0; int gppid = 0;
+                snprintf(pbuf, sizeof pbuf, "/proc/%u/stat", (unsigned)self_ppid);
+                if (FILE *sf = fopen(pbuf, "r")) {
+                    size_t nr = fread(stbuf, 1, sizeof stbuf - 1, sf);
+                    fclose(sf);
+                    stbuf[nr] = '\0';
+                    if (const char *rp = strrchr(stbuf, ')'))
+                        sscanf(rp + 2, "%c %d", &state, &gppid);
+                }
+                if (state != 'Z') {
+                    proc_rec pr = { self_ppid, gppid > 0 ? (DWORD)gppid : 0, 0, base_u16((const char16_t *)img), {} };
+                    if (pr.name.empty()) pr.name = u"parent";
+                    snprintf(pbuf, sizeof pbuf, "/proc/%u/task", (unsigned)self_ppid);
+                    if (DIR *td = opendir(pbuf)) {
+                        while (struct dirent *e = readdir(td)) {
+                            if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+                            unsigned long tid = strtoul(e->d_name, nullptr, 10);
+                            if (tid) pr.threads.push_back({ (DWORD)tid, fallback_start });
+                        }
+                        closedir(td);
+                    }
+                    if (pr.threads.empty()) pr.threads.push_back({ self_ppid, fallback_start });
+                    snprintf(pbuf, sizeof pbuf, "/proc/%u/fd", (unsigned)self_ppid);
+                    if (DIR *fd = opendir(pbuf)) {
+                        while (struct dirent *e = readdir(fd)) if (e->d_name[0] >= '0' && e->d_name[0] <= '9') pr.handles++;
+                        closedir(fd);
+                    }
+                    if (!pr.handles) pr.handles = 1;
+                    procs.push_back(std::move(pr));
+                }
+                free(img);
+            }
         }
 
         ULONG total = 0;
@@ -1078,6 +1257,32 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
     case 103: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; ((ULONG *)b)[0] = 8; ((ULONG *)b)[1] = 1; return ST_SUCCESS; }   /* SystemCodeIntegrityInformation: enabled */
     default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
     }
+}
+static __attribute__((noinline, cold)) void trace_query_sysinfo(int cls, ULONG len, ULONG *ret, NTSTATUS_ st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
+    bool log_first = false;
+    if (cls >= 0 && cls < 256) {
+        static uint64_t seen[4];
+        uint64_t bit = 1ull << (cls & 63);
+        if ((__atomic_fetch_or(&seen[cls >> 6], bit, __ATOMIC_RELAXED) & bit) == 0) log_first = true;
+    }
+    if (!log_fail && !log_first) return;
+    static int n;
+    if (log_fail && !log_first && (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    TT_TRACE("NtQuerySystemInformation(cls=%d, len=%u) -> %#x from %s\n", cls, (unsigned)len, (unsigned)st, c);
+}
+static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
+{
+    NTSTATUS_ st = nt_query_sysinfo(cls, buf, len, ret);
+    if (__builtin_expect(tt_debug, 0))
+        trace_query_sysinfo(cls, len, ret, st, __builtin_return_address(0));
+    return st;
 }
 /* a process handle's pid, parent and exit status (spawn.cpp); not a handle: STATUS_INVALID_HANDLE, a handle of
  * another type: STATUS_OBJECT_TYPE_MISMATCH */
@@ -1176,15 +1381,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
 {
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
      * opened with SYNCHRONIZE only could query) */
-    if (h != (HANDLE)(LONG_PTR)-1) {
-        if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref r = tt::handle(h, 0);
-        if (!r) return ST_INVALID_HANDLE;
-        if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-        if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return ST_ACCESS_DENIED;
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return ST_ACCESS_DENIED;
     }
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
-    auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
+    auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
     switch (cls) {
     case 0: {   /* ProcessBasicInformation */
         struct PBI { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; };
@@ -1331,7 +1537,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         memcpy(b + 4, &f, 4);
         return ST_SUCCESS;
     }
-    default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
+    default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
     }
 }
 static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -1346,13 +1552,13 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
  * NtQueryInformationProcess and GetProcessInformation. */
 static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len)
 {
-    if (h != (HANDLE)(LONG_PTR)-1) {
-        if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref r = tt::handle(h, 0);
-        if (!r) return ST_INVALID_HANDLE;
-        if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-        if (!tt_process_access_ok(h, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
     }
+    NTSTATUS pst = 0;
+    if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     const NTSTATUS_ ST_PRIVILEGE_NOT_HELD = (NTSTATUS_)0xC0000061;
     extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
     extern bool tt_privilege_enabled(DWORD luid);
@@ -1401,7 +1607,6 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len)
                   * Windows; the callback is set in it through its handle broker (an address there). 32-bit: WOW64
                   * defines no 32-bit callback, so STATUS_NOT_SUPPORTED stays (docs/IMPORT_GAPS.md). */
         if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
-        if (!tt_mem_readable(buf, len)) return ST_ACCESS_VIOLATION;
         if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
         if (!TT_64) return ST_NOT_SUPPORTED;
         void *cb; memcpy(&cb, (uint8_t *)buf + (len >= 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
@@ -1435,11 +1640,12 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len)
         if (st[0] != 1 || (st[1] & ~5u) || (st[2] & ~st[1])) return ST_INVALID_PARAMETER;
         return set_hint(h, cls, st + 1, 8);
     }
-    case 97:   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
+    case 97: {   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
-        memcpy(&v, buf, 4);
-        if (v & ~1u || ((ULONG *)buf)[1]) return ST_INVALID_PARAMETER;
-        return set_hint(h, cls, &v, 4);
+        ULONG ls[2]; memcpy(ls, buf, 8);
+        if ((ls[0] & ~1u) || ls[1]) return ST_INVALID_PARAMETER;
+        return set_hint(h, cls, &ls[0], 4);
+    }
     /* classes Windows only answers queries for */
     case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
     case 43: case 58: case 60: case 61:
@@ -1464,24 +1670,27 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
         trace_set_info_process(h, cls, len, st, __builtin_return_address(0));
     return st;
 }
-/* ref keeps the thread while the caller uses it */
-static tt_thread *thread_of(HANDLE h, tt::Ref &ref)
-{
-    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
-    ref = tt::handle(h, TT_OBJ_THREAD);
-    return ref ? ref->u.thread.t : NULL;
-}
-static bool thread_of_ok(HANDLE h) { tt::Ref r; return thread_of(h, r) != NULL; }
 static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
-    auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
-    tt::Ref href; tt_thread *t = thread_of(h, href);
-    bool remote = !t && href && tt_thread_obj_remote(href.get());   /* a child's primary thread */
-    if (!t && !remote) {
-        if (is_pseudo_handle(h, false)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref any = tt::handle(h, 0);
-        return any ? ST_OBJECT_TYPE_MISMATCH : ST_INVALID_HANDLE;
+    auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
+    tt::Ref href;
+    tt_thread *t = NULL;
+    bool remote = false;
+    if (h == (HANDLE)(LONG_PTR)-2) {
+        t = tt_current();
+    } else {
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, href)) return st;
+        t = href->u.thread.t;
+        remote = !t && tt_thread_obj_remote(href.get());
+        if (!t && !remote) return ST_INVALID_HANDLE;
+        DWORD want = (cls == 0 || cls == 9 || cls == 20) ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */ : 0x0040u /* THREAD_QUERY_INFORMATION */;
+        if (cls == 0 || cls == 9 || cls == 12 || cls == 17 || cls == 20) {
+            if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
+        }
     }
     if (remote && cls != 0) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
@@ -1513,22 +1722,31 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */
     case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
-    case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = t->finished ? 1 : 0; return ST_SUCCESS; } /* ThreadIsTerminated */
-    case 12: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }                   /* ThreadAmILastThread */
-    default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
+    case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = t->finished ? 1 : 0; memcpy(b, &v, 4); return ST_SUCCESS; } /* ThreadIsTerminated */
+    case 12: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }                   /* ThreadAmILastThread */
+    default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
     }
 }
 static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, ULONG len)
 {
-    if (!thread_of_ok(h)) {
-        if (is_pseudo_handle(h, false)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref any = tt::handle(h, 0);
-        return any ? ST_OBJECT_TYPE_MISMATCH : ST_INVALID_HANDLE;
+    NTSTATUS pst = 0;
+    if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    tt::Ref href;
+    tt_thread *t = NULL;
+    if (h == (HANDLE)(LONG_PTR)-2) {
+        t = tt_current();
+    } else {
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, href)) return st;
+        t = href->u.thread.t;
+        if (!t) return ST_INVALID_HANDLE;
+        DWORD want = cls == 5 ? 0x0080u /* THREAD_SET_THREAD_TOKEN */
+                   : cls == 38 ? 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */
+                   : 0x0020u /* THREAD_SET_INFORMATION */;
+        if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
     }
     if (cls == 5) {   /* ThreadImpersonationToken: a token handle, NULL to stop impersonating */
         if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
-        NTSTATUS pst = 0;
-        if (!tt_probe_read_range(buf, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+        if (!buf) return ST_ACCESS_VIOLATION;
         HANDLE tok = NULL;
         memcpy(&tok, buf, sizeof tok);
         FN(stt, "advapi32", SetThreadToken, BOOL (WINAPI *SetThreadToken_t)(HANDLE *, HANDLE));
@@ -1553,14 +1771,14 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
     }
     if (cls == 17) {   /* ThreadHideFromDebugger: no length; the thread's events no longer reach a debugger (debugapi.cpp) */
         if (len) return ST_INFO_LENGTH_MISMATCH;
-        tt::Ref r; tt_thread *t = thread_of(h, r);
-        if (!t) return ST_INVALID_HANDLE;   /* (a thread of another process: not ours to hide) */
         t->dbg_hidden = true;
         return ST_SUCCESS;
     }
-    if (cls == 38 && buf && len >= sizeof(UNICODE_STRING)) {   /* ThreadNameInformation */
+    if (cls == 38) {   /* ThreadNameInformation */
+        if (len < sizeof(UNICODE_STRING)) return ST_INFO_LENGTH_MISMATCH;
+        std::u16string n;
+        if (!tt_probe_unicode_string((const UNICODE_STRING *)buf, n, &pst)) return (NTSTATUS_)pst;
         FN(std_, "kernel32", SetThreadDescription, LONG (WINAPI *SetThreadDescription_t)(HANDLE, const WCHAR *));
-        std::u16string n = ustr((UNICODE_STRING *)buf);
         std_(h, (const WCHAR *)n.c_str());
     }
     return ST_SUCCESS;   /* priorities, affinity, ThreadHideFromDebugger(17), ... are accepted */
@@ -1705,8 +1923,9 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     static_assert(sizeof(SYS_HANDLE_ENTRY_EX_) == (TT_64 ? 40 : 28), "SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX size");
     static_assert(offsetof(SYS_HANDLE_INFO_EX_, Handles) == (TT_64 ? 16 : 8), "SYSTEM_HANDLE_INFORMATION_EX.Handles offset");
 
-    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
-    if (len && (!buf || !tt_mem_writable(buf, len))) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
 
     struct hrec { HANDLE h; void *obj; ULONG access; USHORT type_idx; BYTE attrs; };
     std::vector<hrec> live;
@@ -1807,10 +2026,21 @@ static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[N
 static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     uint8_t *b = (uint8_t *)buf;
-    tt::Ref o = tt::handle(h, 0);
-    if (!o && cls != 3) return ST_INVALID_HANDLE;
-    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
-    if (len && (!b || !tt_mem_writable(b, len))) return ST_ACCESS_VIOLATION;
+    bool is_self_proc = (h == (HANDLE)(LONG_PTR)-1);
+    bool is_ptok = tt_is_pseudo_token(h);
+    tt::Ref o;
+    if (cls != 3) {
+        if (is_ptok) {
+            if (h == (HANDLE)(LONG_PTR)-5 && (!tt_thread_has_teb() || !tt_current()->imp_token))
+                return (NTSTATUS_)0xC000007C;   /* STATUS_NO_TOKEN */
+        } else if (!is_self_proc) {
+            o = tt::handle(h, 0);
+            if (!o) return ST_INVALID_HANDLE;
+        }
+    }
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
     switch (cls) {
     case 0: {   /* ObjectBasicInformation */
         ULONG sz = 56;
@@ -1818,16 +2048,18 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         if (len < 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
-        ULONG hdr[4] = { 0, handle_granted_access(h, o.get()), 1, (ULONG)o->refs };
+        ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : handle_granted_access(h, o.get());
+        ULONG refs = (is_self_proc || is_ptok) ? 1u : (ULONG)o->refs;
+        ULONG hdr[4] = { 0, granted, 1, refs };
         memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
         return ST_SUCCESS;
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
         std::u16string s;
-        const char *tname = cls == 2 ? object_type_name(o.get()) : nullptr;
+        const char *tname = cls == 2 ? (is_self_proc ? "Process" : is_ptok ? "Token" : object_type_name(o.get())) : nullptr;
         if (cls == 2) s = wide(tname);
-        else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
-        else if (o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
+        else if (o && o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's
              * directory (Wine ntdll/tests/om.c); a private namespace's "\1<key>\x" as before */
             std::u16string w = wide(o->name);
@@ -1938,9 +2170,63 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
 }
 static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, ULONG attrs, ULONG opts)
 {
+    NTSTATUS pst = 0;
+    if (dst && !tt_probe_write_range(dst, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    {
+        tt::Ref sp_ref;
+        if (NTSTATUS_ st = tt_nt_ref(sp, TT_OBJ_PROCESS, sp_ref)) return st;
+    }
+    if (tp) {
+        tt::Ref tp_ref;
+        if (NTSTATUS_ st = tt_nt_ref(tp, TT_OBJ_PROCESS, tp_ref)) return st;
+    }
     FN(dh, "kernel32", DuplicateHandle, BOOL (WINAPI *DuplicateHandle_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD));
-    if (dh(sp, src, tp, dst, access, (attrs & 2) != 0, opts)) return ST_SUCCESS;
-    return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
+    DWORD saved = tt_get_last_error();
+    if (tt_is_pseudo_token(src)) {
+        if (!self_process(sp)) return ST_INVALID_HANDLE;
+        if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
+        if (tp && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
+        bool has_imp = tt_thread_has_teb() && tt_current()->imp_token != NULL;
+        if (src == (HANDLE)(LONG_PTR)-5 && !has_imp) return (NTSTATUS_)0xC000007C;   /* STATUS_NO_TOKEN */
+        if (!tp) return ST_SUCCESS;
+        DWORD want_acc = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? 0x000F01FFu /* TOKEN_ALL_ACCESS */ : access;
+        HANDLE tok = NULL;
+        BOOL opened = FALSE;
+        if (src == (HANDLE)(LONG_PTR)-5 || (src == (HANDLE)(LONG_PTR)-6 && has_imp)) {
+            FN(ott, "advapi32", OpenThreadToken, BOOL (WINAPI *OpenThreadToken_t)(HANDLE, DWORD, BOOL, HANDLE *));
+            opened = ott((HANDLE)(LONG_PTR)-2, want_acc, TRUE, &tok);
+        } else {
+            FN(opt, "advapi32", OpenProcessToken, BOOL (WINAPI *OpenProcessToken_t)(HANDLE, DWORD, HANDLE *));
+            opened = opt((HANDLE)(LONG_PTR)-1, want_acc, &tok);
+        }
+        DWORD oe = tt_get_last_error();
+        if (!opened || !tok) {
+            tt_set_last_error(saved);
+            return oe == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : oe == 1008 ? (NTSTATUS_)0xC000007C : ST_INVALID_HANDLE;
+        }
+        if (self_process(tp)) {
+            if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(tok, 1, 1);
+            if (dst) memcpy(dst, &tok, sizeof tok);
+            else tt_handle_close(tok);
+            tt_set_last_error(saved);
+            return ST_SUCCESS;
+        }
+        HANDLE tmp = NULL;
+        BOOL ok = dh((HANDLE)(LONG_PTR)-1, tok, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts | 1 /* DUPLICATE_CLOSE_SOURCE */);
+        DWORD de = tt_get_last_error();
+        tt_set_last_error(saved);
+        if (ok) { if (dst) memcpy(dst, &tmp, sizeof tmp); return ST_SUCCESS; }
+        return de == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
+    }
+    HANDLE tmp = NULL;
+    BOOL ok = dh(sp, src, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (ok) {
+        if (dst) memcpy(dst, &tmp, sizeof tmp);
+        return ST_SUCCESS;
+    }
+    return err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)
 {
@@ -1985,25 +2271,35 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForSingleOb
  * (review 145 F4: these ignored the handle and changed the caller's memory). *pid 0: ours */
 static NTSTATUS_ vm_target(HANDLE p, DWORD need, pid_t *pid)
 {
+    tt::Ref r;
+    if (NTSTATUS_ st = tt_nt_ref(p, TT_OBJ_PROCESS, r)) return st;
     DWORD e = tt_vm_target(p, need, pid);
     return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : e ? (NTSTATUS_)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG type)
 {
-    if (!base || !size) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(base, sizeof *base, &pst) || !tt_probe_write_range(size, sizeof *size, &pst))
+        return (NTSTATUS_)pst;
+    void *req_base = NULL;
+    SIZE_T req_size = 0;
+    memcpy(&req_base, base, sizeof req_base);
+    memcpy(&req_size, size, sizeof req_size);
     pid_t pid;
     if (NTSTATUS_ st = vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return st;
-    SIZE_T n = type == 0x8000 /* MEM_RELEASE: the whole allocation */ ? 0 : *size;
-    if (pid) return tt_vm_status(tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)*base, n, type, 0, 0, NULL, NULL), TT_VM_FREE);
+    SIZE_T n = type == 0x8000 /* MEM_RELEASE: the whole allocation */ ? 0 : req_size;
+    if (pid) return tt_vm_status(tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)req_base, n, type, 0, 0, NULL, NULL), TT_VM_FREE);
     extern NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);   /* kernel32.cpp */
     /* (bug: every failure was STATUS_INVALID_PAGE_PROTECTION) */
-    return tt_virtual_free(*base, n, type);
+    return tt_virtual_free(req_base, n, type);
 }
-static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
+static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
-    if (!base || !size || !old || !tt_mem_writable(base, sizeof *base) ||
-        !tt_mem_writable(size, sizeof *size) || !tt_mem_writable(old, sizeof *old))
-        return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(base, sizeof *base, &pst) ||
+        !tt_probe_write_range(size, sizeof *size, &pst) ||
+        !tt_probe_write_range(old, sizeof *old, &pst))
+        return (NTSTATUS_)pst;
     void *req_base = nullptr;
     SIZE_T req_size = 0;
     memcpy(&req_base, base, sizeof req_base);
@@ -2054,6 +2350,24 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
     memcpy(old, &out_old, sizeof out_old);
     return ST_SUCCESS;
 }
+static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, ULONG prot, NTSTATUS_ st, const void *ra)
+{
+    static int n;
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    TT_TRACE("NtProtectVirtualMemory(p=%p, prot=%#x) -> %#x from %s\n", p, (unsigned)prot, (unsigned)st, c);
+}
+static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
+{
+    NTSTATUS_ st = nt_protect_virtual_memory(p, base, size, prot, old);
+    if (__builtin_expect(tt_debug && st < 0, 0))
+        trace_protect_vm_fail(p, prot, st, __builtin_return_address(0));
+    return st;
+}
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),
  * MemoryRegionInformation (3), MemoryWorkingSetInformation (1) and MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
@@ -2067,7 +2381,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
         if (cls != 0) return ST_NOT_SUPPORTED;
         if (len < sizeof(MBI_)) return (NTSTATUS_)0xC0000004;
-        if (!buf || !tt_mem_writable(buf, sizeof(MBI_)) || (ret && !tt_mem_writable(ret, sizeof *ret))) return (NTSTATUS_)0xC0000005;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, sizeof(MBI_), &pst) || (ret && !tt_probe_write_range(ret, sizeof *ret, &pst))) return (NTSTATUS_)pst;
         tt_vm_mbi v;
         if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
         MBI_ m;
@@ -2078,14 +2393,15 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     }
     if (cls >= 1000) { extern NTSTATUS tt_unixlib_query(int, const void *, void *, SIZE_T, SIZE_T *); return tt_unixlib_query(cls, base, buf, len, ret); }   /* Wine's unix-library classes */
     struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
-    const NTSTATUS_ LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, INVALID_ADDRESS = (NTSTATUS_)0xC0000141, ACCESS_VIOLATION = (NTSTATUS_)0xC0000005;
+    const NTSTATUS_ LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, INVALID_ADDRESS = (NTSTATUS_)0xC0000141;
     DWORD keep = tt_get_last_error();
     struct Restore { DWORD e; ~Restore() { tt_set_last_error(e); } } restore{ keep };
     auto vq = [](const void *a, MBI_ *m) { DWORD e = 0; return tt_virtual_query(a, m, sizeof *m, &e); };
     switch (cls) {
     case 0: {   /* MemoryBasicInformation */
         if (len < sizeof(MBI_)) return LENGTH_MISMATCH;
-        if (!buf || !tt_mem_writable(buf, sizeof(MBI_)) || (ret && !tt_mem_writable(ret, sizeof *ret))) return ACCESS_VIOLATION;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, sizeof(MBI_), &pst) || (ret && !tt_probe_write_range(ret, sizeof *ret, &pst))) return (NTSTATUS_)pst;
         MBI_ m;
         SIZE_T n = vq(base, &m);
         if (!n) return ST_INVALID_PARAMETER;
@@ -2094,7 +2410,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         return ST_SUCCESS;
     }
     case 2: {   /* MemoryMappedFilenameInformation: UNICODE_STRING, then the NT path of the file behind an image or a view */
-        if ((len && (!buf || !tt_mem_writable(buf, len))) || (ret && !tt_mem_writable(ret, sizeof *ret))) return ACCESS_VIOLATION;
+        NTSTATUS pst = 0;
+        if ((len && !tt_probe_write_range(buf, len, &pst)) || (ret && !tt_probe_write_range(ret, sizeof *ret, &pst))) return (NTSTATUS_)pst;
         MBI_ m;
         if (!vq(base, &m)) return ST_INVALID_PARAMETER;
         if (m.State == 0x10000 /* MEM_FREE */ || m.Type == 0x20000 /* MEM_PRIVATE */) return INVALID_ADDRESS;
@@ -2116,7 +2433,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     case 3: {   /* MemoryRegionInformation: the whole allocation */
         struct MRI { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; };
         if (len < sizeof(MRI)) return LENGTH_MISMATCH;
-        if (!buf || !tt_mem_writable(buf, sizeof(MRI)) || (ret && !tt_mem_writable(ret, sizeof *ret))) return ACCESS_VIOLATION;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, sizeof(MRI), &pst) || (ret && !tt_probe_write_range(ret, sizeof *ret, &pst))) return (NTSTATUS_)pst;
         MBI_ m;
         if (!vq(base, &m)) return ST_INVALID_PARAMETER;
         if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
@@ -2142,7 +2460,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     case 4: {   /* MemoryWorkingSetExInformation: an array of { VirtualAddress, attributes } */
         if (len < 2 * sizeof(void *) || !buf) return LENGTH_MISMATCH;
         SIZE_T n = len / (2 * sizeof(void *)) * (2 * sizeof(void *));
-        if (!tt_mem_writable(buf, n) || (ret && !tt_mem_writable(ret, sizeof *ret))) return ACCESS_VIOLATION;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, n, &pst) || (ret && !tt_probe_write_range(ret, sizeof *ret, &pst))) return (NTSTATUS_)pst;
         FN(qws, "kernel32", K32QueryWorkingSetEx, BOOL (WINAPI *K32QueryWorkingSetEx_t)(HANDLE, void *, DWORD));
         if (!qws((HANDLE)(LONG_PTR)-1, buf, (DWORD)n)) return ST_INVALID_PARAMETER;
         if (ret) memcpy(ret, &n, sizeof n);
@@ -2178,11 +2497,10 @@ static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int 
  * a process handle with PROCESS_VM_WRITE and a range that does not wrap around */
 static WINAPI NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE_T n)
 {
-    if (p != (HANDLE)(LONG_PTR)-1) {
-        tt::Ref r = tt::handle(p, 0);
-        if (!r) return ST_INVALID_HANDLE;
-        if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-        if (!tt_process_access_ok(p, 0x20 /* PROCESS_VM_WRITE */)) return ST_ACCESS_DENIED;
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(p, TT_OBJ_PROCESS, r)) return st;
+        if (p != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(p, 0x20 /* PROCESS_VM_WRITE */)) return ST_ACCESS_DENIED;
     }
     if ((uintptr_t)a + n < (uintptr_t)a) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     return ST_SUCCESS;
@@ -2206,51 +2524,84 @@ static DWORD nt_key_access(DWORD access)
 static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, ULONG *disp)
 {
     TT_REG_CALL;   /* the program's open, checked (registry.cpp) */
-    (void)title; (void)cls;
-    if (!out) return ST_INVALID_PARAMETER;
-    HANDLE root; std::u16string sub;
-    NTSTATUS_ st = reg_path(oa, &root, sub);
+    (void)title;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    if (disp && !tt_probe_write_range(disp, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (cls) {
+        std::u16string cs;
+        if (!tt_probe_unicode_string(cls, cs, &pst)) return (NTSTATUS_)pst;
+    }
+    HANDLE root; std::u16string sub; tt_oa oac;
+    NTSTATUS_ st = reg_path(oa, &root, sub, &oac);
     if (st) return st;
     FN(rck, "advapi32", RegCreateKeyExW, LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
+    HANDLE h = NULL;
     DWORD d = 0;
-    LONG e = rck(root, (const WCHAR *)sub.c_str(), 0, NULL, opts & 1 /* REG_OPTION_VOLATILE */, nt_key_access(access), NULL, out, &d);
-    if (disp) *disp = d;
+    LONG e = rck(root, (const WCHAR *)sub.c_str(), 0, NULL, opts & 1 /* REG_OPTION_VOLATILE */, nt_key_access(access), NULL, &h, &d);
+    if (e == 0) {
+        if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+        memcpy(out, &h, sizeof h);
+        if (disp) { ULONG dv = d; memcpy(disp, &dv, sizeof dv); }
+    }
     return reg_status(e);
 }
 static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
 {
     TT_REG_CALL;
     (void)opts;
-    if (!out) return ST_INVALID_PARAMETER;
-    HANDLE root; std::u16string sub;
-    NTSTATUS_ st = reg_path(oa, &root, sub);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    HANDLE root; std::u16string sub; tt_oa oac;
+    NTSTATUS_ st = reg_path(oa, &root, sub, &oac);
     if (st) return st;
     FN(rok, "advapi32", RegOpenKeyExW, LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *));
+    HANDLE h = NULL;
+    LONG e;
     if (sub.empty()) {   /* a handle of its own, also for a root key (RegOpenKeyEx gives back the predefined key) */
         FN(rck, "advapi32", RegCreateKeyExW, LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
-        return reg_status(rck(root, (const WCHAR *)sub.c_str(), 0, NULL, 0, nt_key_access(access), NULL, out, NULL));
+        e = rck(root, (const WCHAR *)sub.c_str(), 0, NULL, 0, nt_key_access(access), NULL, &h, NULL);
+    } else {
+        e = rok(root, (const WCHAR *)sub.c_str(), 0, nt_key_access(access), &h);
     }
-    return reg_status(rok(root, (const WCHAR *)sub.c_str(), 0, nt_key_access(access), out));
+    if (e == 0) {
+        if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+        memcpy(out, &h, sizeof h);
+    }
+    return reg_status(e);
 }
 static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa) { TT_REG_CALL; return tt_NtOpenKeyEx(out, access, oa, 0); }
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
 {
+    if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rdk, "advapi32", RegDeleteKeyW, LONG (WINAPI *RegDeleteKeyW_t)(HANDLE, const WCHAR *));
     static const WCHAR empty[1] = { 0 };
     return reg_status(rdk(k, empty));
 }
-static WINAPI NTSTATUS_ tt_NtFlushKey(HANDLE k) { FN(rfk, "advapi32", RegFlushKey, LONG (WINAPI *RegFlushKey_t)(HANDLE)); return reg_status(rfk(k)); }
+static WINAPI NTSTATUS_ tt_NtFlushKey(HANDLE k)
+{
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    FN(rfk, "advapi32", RegFlushKey, LONG (WINAPI *RegFlushKey_t)(HANDLE));
+    return reg_status(rfk(k));
+}
 static WINAPI NTSTATUS_ tt_NtSetValueKey(HANDLE k, UNICODE_STRING *name, ULONG title, ULONG type, const void *data, ULONG size)
 {
     (void)title;
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    NTSTATUS pst = 0;
+    std::u16string n;
+    if (name && !tt_probe_unicode_string(name, n, &pst)) return (NTSTATUS_)pst;
+    if (size && !tt_probe_read_range(data, size, &pst)) return (NTSTATUS_)pst;
     FN(rsv, "advapi32", RegSetValueExW, LONG (WINAPI *RegSetValueExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD));
-    std::u16string n = ustr(name);
     return reg_status(rsv(k, (const WCHAR *)n.c_str(), 0, type, (const BYTE *)data, size));
 }
 static WINAPI NTSTATUS_ tt_NtDeleteValueKey(HANDLE k, UNICODE_STRING *name)
 {
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    NTSTATUS pst = 0;
+    std::u16string n;
+    if (name && !tt_probe_unicode_string(name, n, &pst)) return (NTSTATUS_)pst;
     FN(rdv, "advapi32", RegDeleteValueW, LONG (WINAPI *RegDeleteValueW_t)(HANDLE, const WCHAR *));
-    std::u16string n = ustr(name);
     return reg_status(rdv(k, (const WCHAR *)n.c_str()));
 }
 /* KEY_VALUE_{BASIC,FULL,PARTIAL}_INFORMATION from a name, type and data */
@@ -2265,14 +2616,14 @@ static NTSTATUS_ value_info(int cls, const std::u16string &name, DWORD type, con
     case 3: fixed = 8; total = fixed + dl; break;                                    /* PartialAlign64: Type, DataLength, Data */
     default: return ST_INVALID_PARAMETER;
     }
-    if (ret) *ret = total;
+    if (ret) memcpy(ret, &total, sizeof total);
     if (len < fixed || !b) return ST_BUFFER_TOO_SMALL;
-    ULONG *h = (ULONG *)b;
+    ULONG h[5] = {};
     switch (cls) {
-    case 0: h[0] = 0; h[1] = type; h[2] = nl; break;
-    case 1: h[0] = 0; h[1] = type; h[2] = (fixed + nl + 7) & ~7u; h[3] = dl; h[4] = nl; break;
-    case 2: h[0] = 0; h[1] = type; h[2] = dl; break;
-    case 3: h[0] = type; h[1] = dl; break;
+    case 0: h[0] = 0; h[1] = type; h[2] = nl; memcpy(b, h, 12); break;
+    case 1: h[0] = 0; h[1] = type; h[2] = (fixed + nl + 7) & ~7u; h[3] = dl; h[4] = nl; memcpy(b, h, 20); break;
+    case 2: h[0] = 0; h[1] = type; h[2] = dl; memcpy(b, h, 12); break;
+    case 3: h[0] = type; h[1] = dl; memcpy(b, h, 8); break;
     }
     if (len < total) return ST_BUFFER_OVERFLOW;
     if (cls == 0) memcpy(b + fixed, name.data(), nl);
@@ -2282,8 +2633,13 @@ static NTSTATUS_ value_info(int cls, const std::u16string &name, DWORD type, con
 }
 static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    std::u16string n;
+    if (name && !tt_probe_unicode_string(name, n, &pst)) return (NTSTATUS_)pst;
+    if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rqv, "advapi32", RegQueryValueExW, LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
-    std::u16string n = ustr(name);
     DWORD type = 0, size = 0;
     LONG e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, NULL, &size);
     if (e) return reg_status(e);
@@ -2300,7 +2656,14 @@ static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int c
  * fit gives STATUS_BUFFER_TOO_SMALL with the size it needs. */
 static WINAPI NTSTATUS_ tt_NtQueryLicenseValue(UNICODE_STRING *name, ULONG *type, void *data, ULONG len, ULONG *ret)
 {
-    if (!name || !name->Buffer || !name->Length || !ret) return ST_INVALID_PARAMETER;
+    if (!name || !ret) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (type && !tt_probe_write_range(type, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(data, len, &pst)) return (NTSTATUS_)pst;
+    std::u16string uname;
+    if (!tt_probe_unicode_string(name, uname, &pst)) return (NTSTATUS_)pst;
+    if (uname.empty()) return ST_INVALID_PARAMETER;
     FN(rgv, "advapi32", RegGetValueW, LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     static const char16_t key[] = u"SYSTEM\\CurrentControlSet\\Control\\ProductOptions";
     DWORD size = 0;
@@ -2312,7 +2675,7 @@ static WINAPI NTSTATUS_ tt_NtQueryLicenseValue(UNICODE_STRING *name, ULONG *type
     auto rd16 = [&](size_t o) { return (ULONG)(blob[o] | blob[o + 1] << 8); };
     ULONG values = blob[4] | blob[5] << 8 | blob[6] << 16 | (ULONG)blob[7] << 24;
     size_t end = 20 + (size_t)values < blob.size() ? 20 + (size_t)values : blob.size();
-    ULONG nl = name->Length & ~1u;
+    ULONG nl = (ULONG)(uname.size() * 2);
     for (size_t o = 20; o + 16 <= end;) {
         ULONG rec = rd16(o), cbn = rd16(o + 2), vt = rd16(o + 4), cbd = rd16(o + 6);
         if (rec < 16 || o + rec > end || 16 + (size_t)cbn + cbd > rec) break;   /* damaged: no further values */
@@ -2320,12 +2683,12 @@ static WINAPI NTSTATUS_ tt_NtQueryLicenseValue(UNICODE_STRING *name, ULONG *type
             const BYTE *n = blob.data() + o + 16;
             bool eq = true;
             for (ULONG i = 0; i < nl / 2 && eq; i++) {
-                char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = (char16_t)name->Buffer[i];
+                char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = uname[i];
                 if (a < 128 && b < 128) eq = tolower(a) == tolower(b); else eq = a == b;
             }
             if (eq) {
-                *ret = cbd;
-                if (type) *type = vt;
+                memcpy(ret, &cbd, sizeof cbd);
+                if (type) memcpy(type, &vt, sizeof vt);
                 if (len < cbd || (!data && cbd)) return ST_BUFFER_TOO_SMALL;
                 if (cbd) memcpy(data, n + cbn, cbd);
                 return ST_SUCCESS;
@@ -2344,6 +2707,10 @@ static WINAPI NTSTATUS_ tt_RtlDisownModuleHeapAllocation(HANDLE heap, void *p)
 }
 static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rev, "advapi32", RegEnumValueW, LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *));
     WCHAR name[16384]; DWORD nl = 16384, type = 0, size = 0;
     LONG e = rev(k, index, name, &nl, NULL, &type, NULL, &size);
@@ -2368,7 +2735,7 @@ static NTSTATUS_ key_info(HANDLE k, int cls, const std::u16string &name, void *b
     case 4: fixed = 40; total = fixed; break;          /* Cached */
     default: return ST_INVALID_PARAMETER;
     }
-    if (ret) *ret = total;
+    if (ret) memcpy(ret, &total, sizeof total);
     if (len < fixed || !b) return ST_BUFFER_TOO_SMALL;
     memset(b, 0, fixed);
     switch (cls) {
@@ -2385,6 +2752,10 @@ static NTSTATUS_ key_info(HANDLE k, int cls, const std::u16string &name, void *b
 }
 static WINAPI NTSTATUS_ tt_NtEnumerateKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rek, "advapi32", RegEnumKeyExW, LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, int64_t *));
     WCHAR name[256]; DWORD nl = 256;
     LONG e = rek(k, index, name, &nl, NULL, NULL, NULL, NULL);
@@ -2393,6 +2764,10 @@ static WINAPI NTSTATUS_ tt_NtEnumerateKey(HANDLE k, ULONG index, int cls, void *
 }
 static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (NTSTATUS_ st = key_ref(k)) return st;
     std::u16string name;
     if (cls == 3) name = u"\\REGISTRY";   /* full path names are not tracked per handle */
     return key_info(k, cls, name, buf, len, ret);
@@ -2404,9 +2779,12 @@ static WINAPI NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT
 static WINAPI NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx) { TT_REG_CALL; (void)tx; return tt_NtOpenKeyEx(out, access, oa, opts); }
 static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
 {
+    if (NTSTATUS_ st = key_ref(k)) return st;
     if (!name) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    std::u16string n;
+    if (!tt_probe_unicode_string(name, n, &pst)) return (NTSTATUS_)pst;
     FN(rrk, "advapi32", RegRenameKey, LONG (WINAPI *RegRenameKey_t)(HANDLE, const WCHAR *, const WCHAR *));
-    std::u16string n = ustr(name);
     return reg_status(rrk(k, NULL, (const WCHAR *)n.c_str()));
 }
 /* one-shot change notification; asynchronous calls return STATUS_PENDING and signal the event */
@@ -2414,16 +2792,29 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
                                                       ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)
 {
     (void)apc; (void)ctx; (void)buf; (void)len;
+    NTSTATUS pst = 0;
+    if (io && !tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    if (event) {
+        tt::Ref ev_ref;
+        if (NTSTATUS_ est = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return est;
+    }
     FN(rn, "advapi32", RegNotifyChangeKeyValue, LONG (WINAPI *RegNotifyChangeKeyValue_t)(HANDLE, BOOL, DWORD, HANDLE, BOOL));
     if (async && !event) return ST_INVALID_PARAMETER;
+    if (count) {
+        if (!subs) return ST_INVALID_PARAMETER;
+        size_t sbytes = 0;
+        if (tt::mul_overflow((size_t)count, sizeof(OBJECT_ATTRIBUTES_), &sbytes) || !tt_probe_read_range(subs, sbytes, &pst))
+            return (NTSTATUS_)(sbytes ? pst : ST_ACCESS_VIOLATION);
+    }
     std::vector<HANDLE> others;
     for (ULONG i = 0; i < count; i++) {   /* the subordinate keys signal the same event */
         HANDLE h = NULL;
-        NTSTATUS_ st = subs ? tt_NtOpenKeyEx(&h, 0x10 /* KEY_NOTIFY */, &subs[i], 0) : ST_INVALID_PARAMETER;
+        NTSTATUS_ st = tt_NtOpenKeyEx(&h, 0x10 /* KEY_NOTIFY */, &subs[i], 0);
         if (st) { for (HANDLE o : others) tt_handle_close(o); return st; }
         others.push_back(h);
     }
-    if (!async && count) return ST_NOT_SUPPORTED;
+    if (!async && count) { for (HANDLE o : others) tt_handle_close(o); return ST_NOT_SUPPORTED; }
     for (HANDLE o : others) { LONG e = rn(o, subtree, filter, event, TRUE); tt_handle_close(o); if (e) return reg_status(e); }
     LONG e = rn(k, subtree, filter, async ? event : NULL, async);
     if (e) return reg_status(e);
@@ -2436,31 +2827,48 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeKey(HANDLE k, HANDLE event, void *apc, 
 struct KEY_VALUE_ENTRY_ { UNICODE_STRING *ValueName; ULONG DataLength, DataOffset, Type; };
 static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *list, ULONG count, void *buf, ULONG *len, ULONG *ret)
 {
-    if (!list || !len) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    if (!len) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(len, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (count) {
+        if (!list) return ST_INVALID_PARAMETER;
+        size_t lbytes = 0;
+        if (tt::mul_overflow((size_t)count, sizeof(KEY_VALUE_ENTRY_), &lbytes) || !tt_probe_write_range(list, lbytes, &pst))
+            return (NTSTATUS_)(lbytes ? pst : ST_ACCESS_VIOLATION);
+    }
+    ULONG room = 0;
+    memcpy(&room, len, sizeof room);
+    if (buf && room && !tt_probe_write_range(buf, room, &pst)) return (NTSTATUS_)pst;
     FN(rqv, "advapi32", RegQueryValueExW, LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
-    ULONG total = 0, room = *len;
+    ULONG total = 0;
     for (ULONG i = 0; i < count; i++) {
-        std::u16string n = ustr(list[i].ValueName);
+        UNICODE_STRING *vn = NULL;
+        memcpy(&vn, &list[i].ValueName, sizeof vn);
+        std::u16string n;
+        if (vn && !tt_probe_unicode_string(vn, n, &pst)) return (NTSTATUS_)pst;
         DWORD type = 0, size = 0;
         LONG e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, NULL, &size);
         if (e) return reg_status(e);
         list[i].Type = type; list[i].DataLength = size; list[i].DataOffset = total;
-        if (buf && total + size <= room && size) {
+        if (buf && total <= room && size <= room - total && size) {
             DWORD got = size;
             if ((e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, (BYTE *)buf + total, &got))) return reg_status(e);
         }
         total += size;
     }
-    if (ret) *ret = total;
-    *len = total;
+    if (ret) memcpy(ret, &total, sizeof total);
+    memcpy(len, &total, sizeof total);
     return total > room || (!buf && total) ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
 }
 /* hive files: NtLoadKey links one below \Registry\Machine or \Registry\User, NtUnloadKey removes it */
 static NTSTATUS_ hive_target(OBJECT_ATTRIBUTES_ *key, HANDLE *root, std::u16string &sub)
 {
-    NTSTATUS_ st = reg_path(key, root, sub);
+    tt_oa oac;
+    NTSTATUS_ st = reg_path(key, root, sub, &oac);
     if (st) return st;
-    if (key->RootDirectory || sub.empty()) return ST_INVALID_PARAMETER;
+    if (oac.RootDirectory || sub.empty()) return ST_INVALID_PARAMETER;
     if (*root == (HANDLE)(ULONG_PTR)0x80000001) { *root = (HANDLE)(ULONG_PTR)0x80000003; sub = wide(user_sid_string()) + u"\\" + sub; }
     return ST_SUCCESS;
 }
@@ -2476,8 +2884,11 @@ static WINAPI NTSTATUS_ tt_NtLoadKey2(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES
 static WINAPI NTSTATUS_ tt_NtLoadKey(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file) { return tt_NtLoadKey2(key, file, 0); }
 static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file, ULONG flags, HANDLE trust, HANDLE event, DWORD access, HANDLE *out, IOSB *io)
 {
-    (void)trust; (void)event; (void)io;
-    if (out) *out = NULL;
+    (void)trust; (void)event;
+    NTSTATUS pst = 0;
+    if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    if (io && !tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (out) { HANDLE null_h = NULL; memcpy(out, &null_h, sizeof null_h); }
     NTSTATUS_ st = tt_NtLoadKey2(key, file, flags);
     if (!st && out) st = tt_NtOpenKeyEx(out, access, key, 0);
     return st;
@@ -2494,6 +2905,7 @@ static WINAPI NTSTATUS_ tt_NtUnloadKey2(OBJECT_ATTRIBUTES_ *key, ULONG flags) { 
 static WINAPI NTSTATUS_ tt_NtUnloadKeyEx(OBJECT_ATTRIBUTES_ *key, HANDLE event) { (void)event; return tt_NtUnloadKey(key); }
 static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, OBJECT_ATTRIBUTES_ *oldfile)
 {
+    if (NTSTATUS_ st = key_ref(k)) return st;
     std::u16string np, op;
     NTSTATUS_ st = nt_to_win32(newfile, np);
     if (st || (st = nt_to_win32(oldfile, op))) return st;
@@ -2519,10 +2931,12 @@ static NTSTATUS_ copy_file_data(HANDLE from, HANDLE to)
 }
 static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file)
 {
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    tt::Ref fref;
+    if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
     FN(rsk, "advapi32", RegSaveKeyW, LONG (WINAPI *RegSaveKeyW_t)(HANDLE, const WCHAR *, void *));
     FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
-    if (!tt::handle(file, TT_OBJ_FILE)) return ST_INVALID_HANDLE;
     std::u16string tmp = temp_hive();
     if (tmp.empty()) return ST_UNSUCCESSFUL;
     df((const WCHAR *)tmp.c_str());
@@ -2538,11 +2952,13 @@ static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file)
 static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return tt_NtSaveKey(k, file); }
 static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
 {
+    if (NTSTATUS_ st = key_ref(k)) return st;
+    tt::Ref fref;
+    if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
     FN(rrk, "advapi32", RegRestoreKeyW, LONG (WINAPI *RegRestoreKeyW_t)(HANDLE, const WCHAR *, DWORD));
     FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
     FN(sfp, "kernel32", SetFilePointer, DWORD (WINAPI *SetFilePointer_t)(HANDLE, LONG, LONG *, DWORD));
-    if (!tt::handle(file, TT_OBJ_FILE)) return ST_INVALID_HANDLE;
     std::u16string tmp = temp_hive();
     if (tmp.empty()) return ST_UNSUCCESSFUL;
     HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, NULL, 2 /* CREATE_ALWAYS */, 0, NULL);
@@ -2652,12 +3068,13 @@ static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static void *slot; return
 /* SectionBasicInformation (0) and SectionImageInformation (1, for SEC_IMAGE sections) */
 static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
-    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref o = tt::handle(h, 0);
-    if (!o) return ST_INVALID_HANDLE;
-    if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
-    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
-    if (len && (!buf || !tt_mem_writable(buf, len))) return ST_ACCESS_VIOLATION;
+    tt::Ref o;
+    if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_MAPPING, o)) return st;
+    DWORD acc = tt_handle_access(h);
+    if (acc && !(acc & 0x0001u /* SECTION_QUERY */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     if (cls == 1) {
         if (!(o->u.mapping.prot & 0x1000000) || o->u.mapping.fd < 0)
             return (NTSTATUS_)0xC0000049;   /* STATUS_SECTION_NOT_IMAGE */
@@ -2751,6 +3168,11 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
  * SIGCONT through its pidfd); suspending our own process is not supported */
 static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
 {
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
+    }
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
     static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     pid_t pid = h == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)gpid(h);
@@ -2778,16 +3200,45 @@ static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h)
 }
 static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
+    NTSTATUS pst = 0;
+    if (done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+    }
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     static void *rpm_slot_; rpm_t const rpm = (rpm_t)tt_cached_builtin(&rpm_slot_, "kernel32", "ReadProcessMemory");
-    if (rpm(h, addr, buf, n, done)) return ST_SUCCESS;
-    return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D /* STATUS_PARTIAL_COPY */ : ST_ACCESS_DENIED;
+    DWORD saved = tt_get_last_error();
+    SIZE_T local_done = 0;
+    BOOL ok = rpm(h, addr, buf, n, &local_done);
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (ok) {
+        if (done) memcpy(done, &local_done, sizeof local_done);
+        return ST_SUCCESS;
+    }
+    if (e == ERROR_PARTIAL_COPY) {
+        if (done) memcpy(done, &local_done, sizeof local_done);
+        return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
+    }
+    return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : ST_ACCESS_DENIED;
 }
 /* no protection changes (WriteProcessMemory's are its own): a page it cannot write is STATUS_PARTIAL_COPY with what was
  * written (topic 179: it was WriteProcessMemory, which writes PAGE_EXECUTE_READ pages and ACCESS_DENIED for everything else) */
 static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
-    switch (tt_vm_write(h, addr, buf, n, done, false)) {
+    NTSTATUS pst = 0;
+    if (done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+    }
+    SIZE_T local_done = 0;
+    DWORD e = tt_vm_write(h, addr, buf, n, &local_done, false);
+    if (e == 0 || e == ERROR_PARTIAL_COPY) {
+        if (done) memcpy(done, &local_done, sizeof local_done);
+    }
+    switch (e) {
     case 0: return ST_SUCCESS;
     case ERROR_PARTIAL_COPY: return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
     case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
@@ -3545,8 +3996,9 @@ TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterG
 
 static WINAPI NTSTATUS_ tt_RtlWow64GetProcessMachines(HANDLE process, USHORT *current_ret, USHORT *native_ret)
 {
-    if (current_ret && !tt_mem_writable(current_ret, sizeof *current_ret)) return ST_ACCESS_VIOLATION;
-    if (native_ret && !tt_mem_writable(native_ret, sizeof *native_ret)) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (current_ret && !tt_probe_write_range(current_ret, sizeof *current_ret, &pst)) return (NTSTATUS_)pst;
+    if (native_ret && !tt_probe_write_range(native_ret, sizeof *native_ret, &pst)) return (NTSTATUS_)pst;
     extern int tt_process_is_32bit(HANDLE h);
     int r = tt_process_is_32bit(process);
     if (r < 0) return ST_INVALID_HANDLE;
@@ -3595,22 +4047,21 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
         return finish(ST_INVALID_PARAMETER, 0);
     ULONG_PTR local_params[5] = {};
     if (nparams) {
-        if (!params || !tt_mem_readable(params, (size_t)nparams * sizeof(ULONG_PTR)))
-            return finish(ST_ACCESS_VIOLATION, 0);
+        if (!tt_probe_read_range(params, (size_t)nparams * sizeof(ULONG_PTR), &pst))
+            return finish((NTSTATUS_)pst, 0);
         memcpy(local_params, params, (size_t)nparams * sizeof(ULONG_PTR));
     }
     for (ULONG i = 0; i < nparams; i++) {
         if (!(str_mask & (1u << i))) continue;
         const void *up = (const void *)local_params[i];
-        if (!up || !tt_mem_readable(up, sizeof(UNICODE_STRING)))
-            return finish(ST_ACCESS_VIOLATION, 0);
         UNICODE_STRING us;
-        memcpy(&us, up, sizeof us);
+        if (!tt_probe_read_val((const UNICODE_STRING *)up, &us, &pst))
+            return finish((NTSTATUS_)pst, 0);
         if ((us.Length & 1u) || us.Length > us.MaximumLength)
             return finish(ST_INVALID_PARAMETER, 0);
         if (us.Length) {
-            if (!us.Buffer || !tt_mem_readable(us.Buffer, us.Length))
-                return finish(ST_ACCESS_VIOLATION, 0);
+            if (!tt_probe_read_range(us.Buffer, us.Length, &pst))
+                return finish((NTSTATUS_)pst, 0);
             strs[i].resize(us.Length / 2);
             memcpy(&strs[i][0], us.Buffer, us.Length);
         }

@@ -35,6 +35,7 @@
 
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out);
+WCHAR *tt_process_image_path(DWORD pid);
 
 void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);
 
@@ -43,7 +44,7 @@ namespace {
 constexpr DWORD ERROR_PRIVILEGE_NOT_HELD_ = 1314;
 constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
     ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
-    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
+    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
@@ -160,23 +161,31 @@ std::u16string nt_image_name(const std::u16string &w)
 NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
 {
     struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
-    if (ret) *ret = sizeof(PII);
-    if (len != sizeof(PII)) return ST_INFO_LENGTH_MISMATCH;
-    PII *pi = (PII *)buf;
-    DWORD pid = (DWORD)(ULONG_PTR)pi->ProcessId;
+    ULONG sz = sizeof(PII);
+    if (ret) memcpy(ret, &sz, sizeof sz);
+    if (len != sizeof(PII) || !buf) return ST_INFO_LENGTH_MISMATCH;
+    PII pi;
+    memcpy(&pi, buf, sizeof pi);
+    DWORD pid = (DWORD)(ULONG_PTR)pi.ProcessId;
     std::u16string img;
-    if (pid == (DWORD)getpid()) {
-        if (tt_main_module && tt_main_module->win_path) img = (const char16_t *)tt_main_module->win_path;
-    } else {
-        tt_procinfo info;
-        if (!tt_procinfo_of(pid, info)) return ST_INVALID_CID;
-        WCHAR *w = tt_u2w(info.image.c_str(), -1); img = (const char16_t *)w; free(w);
+    if (WCHAR *w = tt_process_image_path(pid)) {
+        img = (const char16_t *)w;
+        free(w);
+    } else if (pid != (DWORD)getpid()) {
+        return ST_INVALID_CID;
     }
     img = nt_image_name(img);
     USHORT need = (USHORT)(img.size() * 2 + 2);
-    if (pi->ImageName.MaximumLength < need || !pi->ImageName.Buffer) { pi->ImageName.MaximumLength = need; return ST_INFO_LENGTH_MISMATCH; }
-    memcpy(pi->ImageName.Buffer, img.c_str(), need);
-    pi->ImageName.Length = (USHORT)(need - 2);
+    if (pi.ImageName.MaximumLength < need || !pi.ImageName.Buffer) {
+        pi.ImageName.MaximumLength = need;
+        memcpy(buf, &pi, sizeof pi);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
+    memcpy(pi.ImageName.Buffer, img.c_str(), need);
+    pi.ImageName.Length = (USHORT)(need - 2);
+    memcpy(buf, &pi, sizeof pi);
     return ST_SUCCESS;
 }
 
@@ -228,11 +237,14 @@ NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
     return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
 }
 
+NTSTATUS process_handle_nt(HANDLE h)
+{
+    tt::Ref r;
+    return tt_nt_ref(h, TT_OBJ_PROCESS, r);
+}
 bool process_handle_ok(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
-    return (bool)r;
+    return process_handle_nt(h) == ST_SUCCESS;
 }
 
 /* the logical-processor view of the CPU sets: one record per logical processor */
@@ -276,10 +288,10 @@ std::vector<cpu_rec> cpu_records(void)
 }
 NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
 {
-    if (!process_handle_ok(process)) return ST_INVALID_HANDLE;
+    if (NTSTATUS st = process_handle_nt(process)) return st;
     std::vector<cpu_rec> r = cpu_records();
     ULONG need = (ULONG)r.size() * 32;
-    if (ret) *ret = need;
+    if (ret) memcpy(ret, &need, sizeof need);
     if (len < need || !buf) return ST_BUFFER_TOO_SMALL;
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, need);
@@ -294,7 +306,7 @@ NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
  * | Native 18 | Process 19 | WoW64Container 20, ended by a zero entry */
 NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *ret)
 {
-    if (!process_handle_ok(process)) return ST_INVALID_HANDLE;
+    if (NTSTATUS st = process_handle_nt(process)) return st;
     bool self64 = TT_64;   /* other processes of the prefix: 64-bit unless we know better */
     if (process != (HANDLE)(LONG_PTR)-1) {
         typedef BOOL (WINAPI *iw_t)(HANDLE, BOOL *);
@@ -302,7 +314,8 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
         if (((iw_t)tt_builtin_lookup("kernel32", "IsWow64Process"))(process, &wow)) self64 = !wow;
     }
     ULONG e[3] = { 0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | (self64 ? 1u << 19 : 0), 0x14Cu | 1u << 17 | 1u << 20 | (self64 ? 0 : 1u << 19), 0 };
-    if (ret) *ret = sizeof e;
+    ULONG need = sizeof e;
+    if (ret) memcpy(ret, &need, sizeof need);
     if (len < sizeof e || !buf) return ST_BUFFER_TOO_SMALL;
     memcpy(buf, e, sizeof e);
     return ST_SUCCESS;
@@ -386,7 +399,8 @@ void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
  * (only the highest node number below their size), the length returned says how far. */
 static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
 {
-    if (ret && !tt_mem_writable(ret, sizeof *ret)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
     ULONG zero = 0;
     if (ret) memcpy(ret, &zero, sizeof zero);
     if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
@@ -395,7 +409,7 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
     unsigned long long avail = 0;
     const ULONG entry = memory ? (ULONG)sizeof avail : (ULONG)sizeof ga;
     ULONG n = len >= 8 + entry ? 8 + entry : (ULONG)sizeof(ULONG);
-    if (!buf || !tt_mem_writable(buf, n)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    if (!tt_probe_write_range(buf, n, &pst)) return pst;
     memcpy(buf, &zero, sizeof zero);   /* HighestNodeNumber */
     if (n > sizeof(ULONG)) {
         if (memory) { tt_mem m; tt_mem_snapshot(&m); avail = m.avail; }
@@ -410,14 +424,19 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
 /* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     switch (cls) {
     case 1: return processor_info(buf, len, ret, TT_64 ? 9 : 0);
     case 63: return processor_info(buf, len, ret, 0);
     case 2: return performance_info(buf, len, ret);
     case 28: {   /* SYSTEM_TIME_ADJUSTMENT_QUERY { ULONG TimeAdjustment, TimeIncrement; BOOLEAN Enable; } */
-        if (ret) *ret = 12;
+        ULONG sz = 12;
+        if (ret) memcpy(ret, &sz, sizeof sz);
         if (len != 12) return ST_INFO_LENGTH_MISMATCH;
-        ULONG *o = (ULONG *)buf; o[0] = 156250; o[1] = 156250; o[2] = 0; ((BOOLEAN *)buf)[8] = 1;   /* no adjustment in effect */
+        ULONG o[3] = { 156250, 156250, 1 };   /* no adjustment in effect (Enable at byte 8 = 1) */
+        memcpy(buf, o, sizeof o);
         return ST_SUCCESS;
     }
     case 55: return numa_info(false, buf, len, ret);
@@ -428,7 +447,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         KeepLastError keep;
         DWORD n = len;
         BOOL ok = glpi(len ? buf : NULL, &n);
-        if (ret) *ret = n;
+        if (ret) memcpy(ret, &n, sizeof n);
         return ok ? ST_SUCCESS : ST_INFO_LENGTH_MISMATCH;
     }
     case 76: return firmware_table(buf, len, ret);
@@ -437,40 +456,57 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 145: return secure_boot(buf, len, ret);
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);
-        if (ret) *ret = 0;
+        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_INVALID_INFO_CLASS;
     }
 }
 
 static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG qlen, void *buf, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    if (qlen && !tt_probe_read_range(query, qlen, &pst)) return pst;
     switch (cls) {
     case 107: {   /* SystemLogicalProcessorAndGroupInformation: query = LOGICAL_PROCESSOR_RELATIONSHIP */
         if (!query || qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
+        int rel = 0;
+        memcpy(&rel, query, sizeof rel);
         API(glpiex, "kernel32", GetLogicalProcessorInformationEx, BOOL (WINAPI *GetLogicalProcessorInformationEx_t)(int, void *, DWORD *));
         KeepLastError keep;
         DWORD n = len;
-        if (glpiex(*(int *)query, len ? buf : NULL, &n)) { if (ret) *ret = n; return ST_SUCCESS; }
+        if (glpiex(rel, len ? buf : NULL, &n)) { if (ret) memcpy(ret, &n, sizeof n); return ST_SUCCESS; }
         if (tt_get_last_error() == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
-        if (ret) *ret = n;
+        if (ret) memcpy(ret, &n, sizeof n);
         return ST_INFO_LENGTH_MISMATCH;
     }
-    case 175:   /* SystemCpuSetInformation: query = a process handle */
+    case 175: {   /* SystemCpuSetInformation: query = a process handle */
         if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
-        return cpu_set_info(*(HANDLE *)query, buf, len, ret);
-    case 181:   /* SystemSupportedProcessorArchitectures: query = a process handle */
+        HANDLE proc = NULL;
+        memcpy(&proc, query, sizeof proc);
+        return cpu_set_info(proc, buf, len, ret);
+    }
+    case 181: {   /* SystemSupportedProcessorArchitectures: query = a process handle */
         if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
-        return supported_architectures(*(HANDLE *)query, buf, len, ret);
+        HANDLE proc = NULL;
+        memcpy(&proc, query, sizeof proc);
+        return supported_architectures(proc, buf, len, ret);
+    }
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformationEx: unsupported class %d (qlen %u len %u)\n", cls, (unsigned)qlen, (unsigned)len);
-        if (ret) *ret = 0;
+        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_INVALID_INFO_CLASS;
     }
 }
 /* the native view of the system; a 32-bit process here runs on a 64-bit CPU */
 static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
 {
-    if (cls == 1) return processor_info(buf, len, ret, 9);
+    if (cls == 1) {
+        NTSTATUS pst = 0;
+        if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+        if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+        return processor_info(buf, len, ret, 9);
+    }
     typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *);
     return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, buf, len, ret);
 }
@@ -514,7 +550,7 @@ static WINAPI BOOL tt_GetSystemCpuSetInformation(void *info, ULONG len, ULONG *r
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ULONG need = 0;
     NTSTATUS st = cpu_set_info(process ? process : (HANDLE)(LONG_PTR)-1, info, len, &need);
-    if (st == ST_INVALID_HANDLE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (st == ST_INVALID_HANDLE || st == ST_OBJECT_TYPE_MISMATCH) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (retlen) *retlen = need;
     if (st) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;

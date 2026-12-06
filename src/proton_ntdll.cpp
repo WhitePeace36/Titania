@@ -31,7 +31,8 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_SOME_NOT_MAPPED = 0x00000107, ST_BUFFER_TO
     ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_INVALID_PARAMETER_4 = (NTSTATUS)0xC00000F2, ST_VARIABLE_NOT_FOUND = (NTSTATUS)0xC0000100,
     ST_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034, ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A,
     ST_NO_SUCH_FILE = (NTSTATUS)0xC000000F, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B,
-    ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, ST_NO_MEMORY = (NTSTATUS)0xC0000017;
+    ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
+    ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NO_TOKEN = (NTSTATUS)0xC000007C;
 
 struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
@@ -281,29 +282,52 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     switch (e) {
     case ERROR_BAD_LENGTH: return ST_INFO_LENGTH_MISMATCH;
     case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
-    case 1008 /* ERROR_NO_TOKEN */: return (NTSTATUS)0xC000007C /* STATUS_NO_TOKEN */;
+    case 1008 /* ERROR_NO_TOKEN */: return ST_NO_TOKEN;
     case ERROR_INVALID_HANDLE: {
         LONG_PTR v = (LONG_PTR)token;
-        if (v == -1 || v == -2) return (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */;
+        if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
         if (v > 0) {
             tt::Ref any = tt::handle(token, 0);
             if (any && (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K'))
-                return (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */;
+                return ST_OBJECT_TYPE_MISMATCH;
         }
         return ST_INVALID_HANDLE;
     }
     default: return ST_INVALID_PARAMETER;
     }
 }
+static __attribute__((noinline, cold)) void trace_open_process(DWORD pid, DWORD access, HANDLE h, NTSTATUS st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    TT_TRACE("NtOpenProcess(pid=%u, access=%#x, h=%p) -> %#x from %s\n",
+             (unsigned)pid, (unsigned)access, h, (unsigned)st, c);
+}
 static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)
 {
-    if (!out || !cid) return ST_INVALID_PARAMETER;
-    *out = nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_oa oa_copy;
+    if (attr && !tt_probe_oa(attr, oa_copy, &pst)) return pst;
+    if (!cid) return ST_INVALID_PARAMETER;
+    CLIENT_ID_ cid_copy;
+    if (!tt_probe_read_val(cid, &cid_copy, &pst)) return pst;
+    HANDLE null_h = nullptr;
+    memcpy(out, &null_h, sizeof null_h);
+    DWORD pid = (DWORD)(ULONG_PTR)cid_copy.UniqueProcess;
+    DWORD saved = tt_get_last_error();
     auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
-    HANDLE h = op(access, attr && (attr->Attributes & 0x2 /* OBJ_INHERIT */), (DWORD)(ULONG_PTR)cid->UniqueProcess);
-    if (!h) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_CID;
-    *out = h;
-    return ST_SUCCESS;
+    HANDLE h = op(access, attr && (oa_copy.Attributes & 0x2 /* OBJ_INHERIT */), pid);
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved);
+    NTSTATUS st = h ? ST_SUCCESS : (e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_CID);
+    if (h) memcpy(out, &h, sizeof h);
+    if (__builtin_expect(tt_debug && (pid != (DWORD)getpid() || st < 0), 0))
+        trace_open_process(pid, access, h, st, __builtin_return_address(0));
+    return st;
 }
 
 /* Wine's version functions, one version everywhere: wine_get_version "10.0 (Titania)", wine_get_build_id the form
