@@ -2232,6 +2232,99 @@ static void test_syslink(void)
     DestroyWindow(lk);
 }
 
+static UINT t402_destroy_code;
+static int t402_destroy_cmd, t402_destroy_seen, t402_after_destroy_seen;
+static LRESULT CALLBACK t402_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NOTIFY && l) {
+        NMHDR *nm = (NMHDR *)l;
+        if (t402_destroy_code && nm->code == t402_destroy_code && IsWindow(nm->hwndFrom)) {
+            t402_destroy_seen++;
+            DestroyWindow(nm->hwndFrom);
+            return 0;
+        }
+        if (t402_destroy_seen && nm->code != LVN_DELETEITEM && nm->code != LVN_DELETEALLITEMS && nm->code != TVN_DELETEITEM)
+            t402_after_destroy_seen++;
+    }
+    if (m == WM_COMMAND && t402_destroy_cmd && LOWORD(w) == (WORD)t402_destroy_cmd && (HWND)l && IsWindow((HWND)l)) {
+        t402_destroy_seen++;
+        DestroyWindow((HWND)l);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void test_topic_402_reentrant_destroy(void)
+{
+    WNDCLASSW rwc = { 0, t402_reent_parent_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"Topic402ReentParent" };
+    RegisterClassW(&rwc);
+    HWND rp = CreateWindowExW(0, L"Topic402ReentParent", L"rp", WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(rp != NULL);
+
+    /* 1. SysHeader32 destroyed inside HDN_ITEMCHANGINGW during HDM_SETITEMW */
+    HWND hd = CreateWindowExW(0, WC_HEADERW, L"", WS_CHILD | HDS_BUTTONS, 0, 0, 200, 24, rp, (HMENU)401, NULL, NULL);
+    CHECK(hd != NULL);
+    HDITEMW hi = { HDI_TEXT | HDI_WIDTH, 80, (LPWSTR)L"Col" };
+    CHECK(SendMessageW(hd, HDM_INSERTITEMW, 0, (LPARAM)&hi) == 0);
+    t402_destroy_code = HDN_ITEMCHANGINGW; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
+    hi.cxy = 120;
+    SendMessageW(hd, HDM_SETITEMW, 0, (LPARAM)&hi);
+    CHECK(t402_destroy_seen == 1 && !IsWindow(hd) && t402_after_destroy_seen == 0);
+
+    /* 2. SysListView32 destroyed inside LVN_ITEMCHANGING during LVM_SETITEMW */
+    HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT, 0, 0, 200, 100, rp, (HMENU)402, NULL, NULL);
+    CHECK(lv != NULL);
+    LVITEMW li = { LVIF_TEXT, 0, 0, 0, 0, (LPWSTR)L"row0" };
+    CHECK(SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&li) == 0);
+    t402_destroy_code = LVN_ITEMCHANGING; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
+    li.pszText = (LPWSTR)L"row0_new";
+    SendMessageW(lv, LVM_SETITEMW, 0, (LPARAM)&li);
+    CHECK(t402_destroy_seen == 1 && !IsWindow(lv) && t402_after_destroy_seen == 0);
+
+    /* 3. SysTreeView32 destroyed inside TVN_SELCHANGING and TVN_DELETEITEM (no double-free) */
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | TVS_HASBUTTONS | TVS_HASLINES, 0, 0, 200, 100, rp, (HMENU)403, NULL, NULL);
+    CHECK(tv != NULL);
+    TVINSERTSTRUCTW tis = { 0 };
+    tis.hParent = TVI_ROOT; tis.hInsertAfter = TVI_LAST;
+    tis.item.mask = TVIF_TEXT; tis.item.pszText = (LPWSTR)L"root";
+    HTREEITEM ritem = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&tis);
+    CHECK(ritem != NULL);
+    t402_destroy_code = TVN_SELCHANGING; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
+    SendMessageW(tv, TVM_SELECTITEM, TVGN_CARET, (LPARAM)ritem);
+    CHECK(t402_destroy_seen == 1 && !IsWindow(tv) && t402_after_destroy_seen == 0);
+
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD, 0, 0, 200, 100, rp, (HMENU)404, NULL, NULL);
+    CHECK(tv != NULL);
+    ritem = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&tis);
+    CHECK(ritem != NULL);
+    t402_destroy_code = TVN_DELETEITEM; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
+    SendMessageW(tv, TVM_DELETEITEM, 0, (LPARAM)ritem);
+    CHECK(t402_destroy_seen == 1 && !IsWindow(tv));
+
+    /* 4. ToolbarWindow32 destroyed inside TBN_DELETINGBUTTON and inside NM_RELEASEDCAPTURE on click */
+    TBBUTTON tbb = { 0, 501, TBSTATE_ENABLED, BTNS_BUTTON, { 0 }, 0, (INT_PTR)L"Act" };
+    HWND tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, rp, (HMENU)405, NULL, NULL);
+    CHECK(tb != NULL);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 1, (LPARAM)&tbb));
+    t402_destroy_code = TBN_DELETINGBUTTON; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
+    SendMessageW(tb, TB_DELETEBUTTON, 0, 0);
+    CHECK(t402_destroy_seen == 1 && !IsWindow(tb));
+
+    tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, rp, (HMENU)406, NULL, NULL);
+    CHECK(tb != NULL);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 1, (LPARAM)&tbb));
+    RECT br = { 0 };
+    CHECK(SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&br));
+    t402_destroy_code = NM_RELEASEDCAPTURE; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(br.left + 2, br.top + 2));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(br.left + 2, br.top + 2));
+    CHECK(t402_destroy_seen == 1 && !IsWindow(tb) && t402_after_destroy_seen == 0);
+
+    DestroyWindow(rp);
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -2602,6 +2695,8 @@ int main(void)
             }
         }
     }
+
+    test_topic_402_reentrant_destroy();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");

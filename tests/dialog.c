@@ -407,6 +407,55 @@ static LRESULT CALLBACK focus_destroy_parent_proc(HWND h, UINT m, WPARAM w, LPAR
     }
     return DefWindowProcW(h, m, w, l);
 }
+static int end_destroy_cmd_seen;
+static INT_PTR CALLBACK end_and_destroy_cmd_dlg(HWND d, UINT m, WPARAM w, LPARAM l)
+{
+    (void)l;
+    if (m == WM_INITDIALOG) {
+        PostMessageW(d, WM_COMMAND, MAKEWPARAM(IDOK, 0), 0);
+        return TRUE;
+    }
+    if (m == WM_COMMAND && LOWORD(w) == IDOK) {
+        end_destroy_cmd_seen++;
+        EndDialog(d, 42);
+        DestroyWindow(d);
+        return TRUE;
+    }
+    return FALSE;
+}
+static INT_PTR CALLBACK end_and_destroy_init_dlg(HWND d, UINT m, WPARAM w, LPARAM l)
+{
+    (void)w; (void)l;
+    if (m == WM_INITDIALOG) {
+        EndDialog(d, 77);
+        DestroyWindow(d);
+        return TRUE;
+    }
+    return FALSE;
+}
+static int lb_del_destroy_seen, ed_upd_destroy_seen, ed_chg_after_destroy;
+static LRESULT CALLBACK ctrl_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_DELETEITEM && l) {
+        DELETEITEMSTRUCT *di = (DELETEITEMSTRUCT *)l;
+        if (!lb_del_destroy_seen && di->hwndItem && IsWindow(di->hwndItem)) {
+            lb_del_destroy_seen++;
+            DestroyWindow(di->hwndItem);
+        }
+        return TRUE;
+    }
+    if (m == WM_COMMAND && HIWORD(w) == EN_UPDATE && (HWND)l != NULL) {
+        ed_upd_destroy_seen++;
+        DestroyWindow((HWND)l);
+        return 0;
+    }
+    if (m == WM_COMMAND && HIWORD(w) == EN_CHANGE) {
+        ed_chg_after_destroy++;
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
 static void test_reentrant_destroy_uaf(void)
 {
     /* Audit 1.14: modal dialog destroyed by owner inside WM_ENTERIDLE must not UAF modal loop */
@@ -417,6 +466,12 @@ static void test_reentrant_destroy_uaf(void)
     destroy_in_idle_dlg = NULL; destroy_in_idle_seen = 0;
     DialogBoxIndirectParamW(inst, build_template(0), owner, stay_open_dlg, 0);
     CHECK(destroy_in_idle_seen == 1 && destroy_in_idle_dlg != NULL && !IsWindow(destroy_in_idle_dlg));
+    CHECK(IsWindowEnabled(owner));
+    /* Topic 402: EndDialog + DestroyWindow inside modal WM_COMMAND and WM_INITDIALOG */
+    end_destroy_cmd_seen = 0;
+    CHECK(DialogBoxIndirectParamW(inst, build_template(0), owner, end_and_destroy_cmd_dlg, 0) == 42);
+    CHECK(end_destroy_cmd_seen == 1 && IsWindowEnabled(owner));
+    CHECK(DialogBoxIndirectParamW(inst, build_template(0), owner, end_and_destroy_init_dlg, 0) == 77);
     CHECK(IsWindowEnabled(owner));
     DestroyWindow(owner);
 
@@ -436,6 +491,25 @@ static void test_reentrant_destroy_uaf(void)
     SendMessageW(ed, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
     CHECK(focus_destroy_seen == 2 && !IsWindow(ed));
     DestroyWindow(p);
+
+    /* Topic 402: LISTBOX destroyed inside WM_DELETEITEM and EDIT destroyed inside EN_UPDATE */
+    WNDCLASSW rc = { 0, ctrl_reent_parent_proc, 0, 0, inst, NULL, NULL, NULL, NULL, L"CtrlReentParent" };
+    RegisterClassW(&rc);
+    HWND rp = CreateWindowExW(0, L"CtrlReentParent", L"rp", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, inst, NULL);
+    CHECK(rp != NULL);
+    HWND lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 0, 0, 100, 100, rp, (HMENU)201, inst, NULL);
+    CHECK(lb != NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"one");
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"two");
+    lb_del_destroy_seen = 0;
+    SendMessageW(lb, LB_DELETESTRING, 0, 0);
+    CHECK(lb_del_destroy_seen == 1 && !IsWindow(lb));
+    HWND ed2 = CreateWindowExW(0, L"EDIT", L"abc", WS_CHILD | ES_LEFT, 0, 0, 100, 24, rp, (HMENU)202, inst, NULL);
+    CHECK(ed2 != NULL);
+    ed_upd_destroy_seen = ed_chg_after_destroy = 0;
+    SendMessageW(ed2, WM_SETTEXT, 0, (LPARAM)L"xyz");
+    CHECK(ed_upd_destroy_seen == 1 && ed_chg_after_destroy == 0 && !IsWindow(ed2));
+    DestroyWindow(rp);
 }
 
 int main(int argc, char **argv)
