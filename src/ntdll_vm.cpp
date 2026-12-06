@@ -114,6 +114,62 @@ static inline bool probe_read_val(const T *p, T *out, NTSTATUS *status)
     memcpy(out, p, sizeof(T));
     return true;
 }
+bool probe_sd_read(const void *sd, NTSTATUS *status)
+{
+    uint8_t hdr[20];
+    if (!probe_read_range(sd, sizeof hdr, status)) return false;
+    memcpy(hdr, sd, sizeof hdr);
+    if (hdr[0] != 1) return true;   /* view_sd rejects non-1 Revision before touching parts */
+    uint16_t ctrl = 0;
+    memcpy(&ctrl, hdr + 2, 2);
+    const void *parts[4] = { NULL, NULL, NULL, NULL };
+    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
+        uintptr_t base = (uintptr_t)sd;
+        uint32_t offs[4];
+        for (int i = 0; i < 4; i++) {
+            memcpy(&offs[i], hdr + 4 + 4 * i, 4);
+            if (offs[i] && (offs[i] < 20 || (offs[i] & 3))) return true;
+        }
+        for (int i = 0; i < 4; i++) {
+            if (!offs[i]) continue;
+            if ((i == 2 && !(ctrl & 0x10 /* SE_SACL_PRESENT */)) ||
+                (i == 3 && !(ctrl & 0x04 /* SE_DACL_PRESENT */)))
+                continue;
+            if ((uintptr_t)offs[i] > tt_probe_user_max() - base) { *status = ST_ACCESS_VIOLATION; return false; }
+            parts[i] = (const void *)(base + (uintptr_t)offs[i]);
+        }
+    } else {
+        uint8_t abs_hdr[5 * sizeof(void *)];
+        if (!probe_read_range(sd, sizeof abs_hdr, status)) return false;
+        memcpy(abs_hdr, sd, sizeof abs_hdr);
+        for (int i = 0; i < 4; i++)
+            memcpy(&parts[i], abs_hdr + sizeof(void *) + i * sizeof(void *), sizeof(void *));
+        if (!(ctrl & 0x10 /* SE_SACL_PRESENT */)) parts[2] = NULL;
+        if (!(ctrl & 0x04 /* SE_DACL_PRESENT */)) parts[3] = NULL;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!parts[i]) continue;
+        uint8_t sh[8];
+        if (!probe_read_range(parts[i], sizeof sh, status)) return false;
+        memcpy(sh, parts[i], sizeof sh);
+        if (sh[0] == 1 && sh[1] <= 15) {
+            size_t sid_sz = 8u + 4u * (size_t)sh[1];
+            if (!probe_read_range(parts[i], sid_sz, status)) return false;
+        }
+    }
+    for (int i = 2; i < 4; i++) {
+        if (!parts[i]) continue;
+        uint8_t ah[8];
+        if (!probe_read_range(parts[i], sizeof ah, status)) return false;
+        memcpy(ah, parts[i], sizeof ah);
+        uint16_t acl_sz = 0;
+        memcpy(&acl_sz, ah + 2, 2);
+        if (ah[0] >= 2 && ah[0] <= 4 && acl_sz >= 8) {
+            if (!probe_read_range(parts[i], acl_sz, status)) return false;
+        }
+    }
+    return true;
+}
 struct probed_oa {
     bool present = false;
     OA oa = {};
@@ -121,7 +177,7 @@ struct probed_oa {
     std::vector<WCHAR> buf;
     OA local_oa = {};
 };
-NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out)
+NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out, bool capture_sd)
 {
     out->present = false;
     if (!oa) return ST_SUCCESS;
@@ -129,6 +185,7 @@ NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out)
     if (!probe_read_val(oa, &out->oa, &st)) return st;
     if (out->oa.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
     out->local_oa = out->oa;
+    if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
     if (out->oa.ObjectName) {
         if (!probe_read_val(out->oa.ObjectName, &out->us, &st)) return st;
         if ((out->us.Length & 1) || out->us.Length > out->us.MaximumLength)
@@ -143,17 +200,8 @@ NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out)
         }
         out->local_oa.ObjectName = &out->us;
     }
-    if (out->oa.SecurityDescriptor) {
-        if (!probe_read_range(out->oa.SecurityDescriptor, 20, &st)) return st;
-        uint16_t ctrl = 0;
-        memcpy(&ctrl, (const char *)out->oa.SecurityDescriptor + 2, 2);
-        if (!(ctrl & 0x8000 /* SE_SELF_RELATIVE */)) {
-            if (!probe_read_range(out->oa.SecurityDescriptor, 5 * sizeof(void *), &st)) return st;
-        }
-    }
-    if (out->oa.RootDirectory) {
-        LONG_PTR rv = (LONG_PTR)out->oa.RootDirectory;
-        if (rv == -1 || rv == -2 || rv == -4 || rv == -5 || rv == -6) return ST_OBJECT_TYPE_MISMATCH;
+    if (capture_sd && out->oa.SecurityDescriptor) {
+        if (!probe_sd_read(out->oa.SecurityDescriptor, &st)) return st;
     }
     out->present = true;
     return ST_SUCCESS;
@@ -615,6 +663,12 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
 
 /* ================================================================== sections */
 
+static NTSTATUS section_object_name(const OA *oa, std::u16string &out, bool need_name)
+{
+    if (oa && oa->RootDirectory && is_pseudo_handle(oa->RootDirectory, true))
+        return ST_OBJECT_TYPE_MISMATCH;
+    return tt_nt_object_name(oa, out, need_name);
+}
 static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
                                HANDLE file, const EXT_PARAM *params, ULONG count, const char *trace_fn, const void *ra)
 {
@@ -623,7 +677,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     int64_t max_val = 0;
     if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return pst;
     probed_oa poa;
-    if (NTSTATUS st = probe_oa_copy(oa, &poa)) return st;
+    if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) return st;
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
     auto finish = [&](NTSTATUS st) {
         if (__builtin_expect(tt_debug, 0)) {
@@ -645,7 +699,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         if (!f) return finish(ST_INVALID_HANDLE);
         if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return finish(ST_OBJECT_TYPE_MISMATCH);
         std::u16string in;
-        if (NTSTATUS st = tt_nt_object_name(safe_oa, in, false)) return finish(st);
+        if (NTSTATUS st = section_object_name(safe_oa, in, false)) return finish(st);
         KeepLastError keep;
         SA isa = { sizeof isa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
         /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
@@ -680,7 +734,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         if (size > (uint64_t)st.st_size && !writable) return finish(ST_SECTION_TOO_BIG);   /* only a writable section grows its file */
     } else if (!size) return finish(ST_INVALID_PARAMETER_4);
     std::u16string n;
-    if (NTSTATUS st = tt_nt_object_name(safe_oa, n, false)) return finish(st);
+    if (NTSTATUS st = section_object_name(safe_oa, n, false)) return finish(st);
     KeepLastError keep;
     SA sa = { sizeof sa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
     HANDLE h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE)),
@@ -796,7 +850,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     probed_oa poa;
-    if (NTSTATUS st = probe_oa_copy(oa, &poa)) return st;
+    if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
     auto finish = [&](NTSTATUS st) {
         if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSection", safe_oa, access, out, st, false, ra);
@@ -808,7 +862,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
         return finish(open_known_dll_section(out, access, kinherit, kdll, kwow64));
     }
     std::u16string n;
-    if (NTSTATUS st = tt_nt_object_name(safe_oa, n, true)) return finish(st);
+    if (NTSTATUS st = section_object_name(safe_oa, n, true)) return finish(st);
     KeepLastError keep;
     HANDLE h = tt_open_section_nt(access, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
     if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);   /* another type's name (review 244 L3) */
