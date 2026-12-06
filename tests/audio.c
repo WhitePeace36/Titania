@@ -1394,15 +1394,18 @@ static void test_event_volume_and_clock(IMMDeviceEnumerator *en, IMMDevice *dev)
         CHECK(dt < 500, "zero-spin enumeration: 50 iterations took %lu ms", dt);
     }
 
-    /* 5. GetSharedModeEnginePeriod with nSamplesPerSec == 0 -> E_INVALIDARG */
+    /* 5. GetSharedModeEnginePeriod with nSamplesPerSec == 0 -> E_INVALIDARG, sub-1000 Hz -> AUDCLNT_E_UNSUPPORTED_FORMAT */
     {
         IAudioClient3 *a3 = NULL;
         IMMDevice_Activate(dev, &IID_IAudioClient3, CLSCTX_ALL, NULL, (void **)&a3);
         if (a3) {
             WAVEFORMATEX zr = { WAVE_FORMAT_PCM, 2, 0, 0, 4, 16, 0 };
+            WAVEFORMATEX low = { WAVE_FORMAT_PCM, 2, 500, 500 * 4, 4, 16, 0 };
             UINT32 d = 1, f = 1, mn = 1, mx = 1;
             CHECK(IAudioClient3_GetSharedModeEnginePeriod(a3, &zr, &d, &f, &mn, &mx) == E_INVALIDARG,
                   "GetSharedModeEnginePeriod(nSamplesPerSec == 0) -> E_INVALIDARG");
+            CHECK(IAudioClient3_GetSharedModeEnginePeriod(a3, &low, &d, &f, &mn, &mx) == AUDCLNT_E_UNSUPPORTED_FORMAT,
+                  "GetSharedModeEnginePeriod(500 Hz) -> AUDCLNT_E_UNSUPPORTED_FORMAT");
             IAudioClient3_Release(a3);
         }
     }
@@ -1410,7 +1413,7 @@ static void test_event_volume_and_clock(IMMDeviceEnumerator *en, IMMDevice *dev)
 
 /* Regression: AUDCLNT_E_DEVICE_INVALIDATED across all stream methods + sticky invalidation + recovery.
  * Runs when TITANIA_TEST_HOOKS=1 exposes mmdevapi!TitaniaAudioTest (same unplug/replug hook as tests/xaudio2.c). */
-static void test_invalidation(IMMDeviceEnumerator *en)
+static void test_invalidation(IMMDeviceEnumerator *en, int null_mode)
 {
     HMODULE mm = GetModuleHandleA("mmdevapi.dll");
     if (!mm) mm = LoadLibraryA("mmdevapi.dll");
@@ -1424,21 +1427,24 @@ static void test_invalidation(IMMDeviceEnumerator *en)
     IMMDevice_Release(def);
     if (!id || IMMDeviceEnumerator_GetDevice(en, id, &dev) != S_OK || !dev) { CoTaskMemFree(id); return; }
 
-    /* Open explicit-device render and loopback capture clients */
+    /* Open explicit-device render (with RATEADJUST) and loopback capture clients */
     IAudioClient *rac = new_client(dev), *cac = new_client(dev);
     WAVEFORMATEX *mix = NULL;
     HANDLE rev = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE cev = CreateEventW(NULL, FALSE, FALSE, NULL);
     IAudioClient_GetMixFormat(rac, &mix);
-    CHECK(IAudioClient_Initialize(rac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK, "inv: render Init");
+    CHECK(IAudioClient_Initialize(rac, AUDCLNT_SHAREMODE_SHARED,
+                                  AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_RATEADJUST, 0, 0, mix, NULL) == S_OK,
+          "inv: render Init");
     CHECK(IAudioClient_SetEventHandle(rac, rev) == S_OK, "inv: render SetEventHandle");
     CHECK(IAudioClient_Initialize(cac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK, "inv: cap Init");
     CHECK(IAudioClient_SetEventHandle(cac, cev) == S_OK, "inv: cap SetEventHandle");
 
-    IAudioRenderClient *rc = NULL; IAudioClock *rclk = NULL; IAudioClock2 *rclk2 = NULL;
+    IAudioRenderClient *rc = NULL; IAudioClock *rclk = NULL; IAudioClock2 *rclk2 = NULL; IAudioClockAdjustment *radj = NULL;
     IAudioCaptureClient *cc = NULL; IAudioClock *cclk = NULL;
     IAudioClient_GetService(rac, &IID_IAudioRenderClient, (void **)&rc);
     IAudioClient_GetService(rac, &IID_IAudioClock, (void **)&rclk);
+    IAudioClient_GetService(rac, &IID_IAudioClockAdjustment, (void **)&radj);
     if (rclk) IAudioClock_QueryInterface(rclk, &IID_IAudioClock2, (void **)&rclk2);
     IAudioClient_GetService(cac, &IID_IAudioCaptureClient, (void **)&cc);
     IAudioClient_GetService(cac, &IID_IAudioClock, (void **)&cclk);
@@ -1461,6 +1467,7 @@ static void test_invalidation(IMMDeviceEnumerator *en)
     CHECK(IAudioRenderClient_ReleaseBuffer(rc, 0, 0) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render ReleaseBuffer");
     CHECK(IAudioClock_GetPosition(rclk, &pos, &qpc) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render GetPosition");
     if (rclk2) CHECK(IAudioClock2_GetDevicePosition(rclk2, &pos, &qpc) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render GetDevicePosition");
+    if (radj) CHECK(IAudioClockAdjustment_SetSampleRate(radj, (float)mix->nSamplesPerSec) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render SetSampleRate");
     CHECK(IAudioClient_Stop(rac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render Stop");
     CHECK(IAudioClient_Reset(rac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render Reset");
     CHECK(IAudioClient_Start(rac) == AUDCLNT_E_DEVICE_INVALIDATED, "inv: render Start");
@@ -1487,6 +1494,7 @@ static void test_invalidation(IMMDeviceEnumerator *en)
 
     if (cclk) IAudioClock_Release(cclk);
     if (cc) IAudioCaptureClient_Release(cc);
+    if (radj) IAudioClockAdjustment_Release(radj);
     if (rclk2) IAudioClock2_Release(rclk2);
     if (rclk) IAudioClock_Release(rclk);
     if (rc) IAudioRenderClient_Release(rc);
@@ -1494,9 +1502,71 @@ static void test_invalidation(IMMDeviceEnumerator *en)
     IAudioClient_Release(rac);
     CloseHandle(cev);
     CloseHandle(rev);
-    CoTaskMemFree(mix);
     IMMDevice_Release(dev);
     CoTaskMemFree(id);
+
+    /* PipeWire core_error(-EPIPE) -> stream invalidation -> cleanup_dead_core_locked -> lazy reconnect */
+    if (null_mode) {
+        CHECK(hook(4) == -1, "inv: core_error hook returns -1 on null endpoint");
+    } else {
+        static NotifCb pncb;
+        memset(&pncb, 0, sizeof pncb);
+        pncb.iface.lpVtbl = &ncb_vtbl; pncb.refs = 1;
+        IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &pncb.iface);
+        IMMDevice *pwdev = NULL;
+        if (IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &pwdev) == S_OK && pwdev) {
+            IAudioClient *pac = new_client(pwdev);
+            HANDLE pev = CreateEventW(NULL, FALSE, FALSE, NULL);
+            CHECK(pac && IAudioClient_Initialize(pac, AUDCLNT_SHAREMODE_SHARED,
+                                                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_RATEADJUST, 0, 0, mix, NULL) == S_OK,
+                  "pw-inv: Initialize");
+            CHECK(IAudioClient_SetEventHandle(pac, pev) == S_OK, "pw-inv: SetEventHandle");
+            IAudioRenderClient *prc = NULL; IAudioClock *pclk = NULL; IAudioClockAdjustment *padj = NULL;
+            IAudioClient_GetService(pac, &IID_IAudioRenderClient, (void **)&prc);
+            IAudioClient_GetService(pac, &IID_IAudioClock, (void **)&pclk);
+            IAudioClient_GetService(pac, &IID_IAudioClockAdjustment, (void **)&padj);
+            CHECK(IAudioClient_Start(pac) == S_OK, "pw-inv: Start");
+            CHECK(WaitForSingleObject(pev, 250) == WAIT_OBJECT_0, "pw-inv: event before core_error");
+            ResetEvent(pev);
+            CHECK(hook(4) == 0, "pw-inv: simulate core_error(-EPIPE)");
+            CHECK(WaitForSingleObject(pev, 250) == WAIT_OBJECT_0, "pw-inv: event woken on core_error");
+            CHECK(IAudioClient_GetCurrentPadding(pac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: follow_default GetCurrentPadding");
+            CHECK(IAudioRenderClient_GetBuffer(prc, 480, &p) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: GetBuffer");
+            CHECK(IAudioRenderClient_ReleaseBuffer(prc, 0, 0) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: ReleaseBuffer");
+            CHECK(IAudioClock_GetPosition(pclk, &pos, &qpc) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: GetPosition");
+            if (padj) CHECK(IAudioClockAdjustment_SetSampleRate(padj, (float)mix->nSamplesPerSec) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: SetSampleRate");
+            CHECK(IAudioClient_Stop(pac) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: Stop");
+            CHECK(IAudioClient_Reset(pac) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: Reset");
+            CHECK(IAudioClient_Start(pac) == AUDCLNT_E_DEVICE_INVALIDATED, "pw-inv: Start");
+            CHECK(wait_count(&pncb.notpresent, 1, 2000), "pw-inv: IMMNotificationClient saw NOTPRESENT");
+            /* Trigger lazy reconnect while old invalidated client is still alive (tests ~PwStream post-disconnect!) */
+            IMMDevice *pwdev2 = NULL;
+            CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &pwdev2) == S_OK && pwdev2,
+                  "pw-inv: lazy reconnect restored default endpoint");
+            CHECK(IAudioClient_GetCurrentPadding(pac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED,
+                  "pw-inv: old client stays invalidated after reconnect");
+            if (padj) IAudioClockAdjustment_Release(padj);
+            if (pclk) IAudioClock_Release(pclk);
+            if (prc) IAudioRenderClient_Release(prc);
+            IAudioClient_Release(pac);
+            CloseHandle(pev);
+            IMMDevice_Release(pwdev);
+            if (pwdev2) {
+                IAudioClient *pac2 = new_client(pwdev2);
+                HANDLE pev2 = CreateEventW(NULL, FALSE, FALSE, NULL);
+                CHECK(pac2 && IAudioClient_Initialize(pac2, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK,
+                      "pw-inv: post-reconnect Initialize");
+                CHECK(IAudioClient_SetEventHandle(pac2, pev2) == S_OK && IAudioClient_Start(pac2) == S_OK &&
+                      WaitForSingleObject(pev2, 300) == WAIT_OBJECT_0 && IAudioClient_Stop(pac2) == S_OK,
+                      "pw-inv: post-reconnect event-driven playback");
+                if (pac2) IAudioClient_Release(pac2);
+                CloseHandle(pev2);
+                IMMDevice_Release(pwdev2);
+            }
+        }
+        IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &pncb.iface);
+    }
+    CoTaskMemFree(mix);
 }
 
 int main(int argc, char **argv) {
@@ -1815,7 +1885,7 @@ int main(int argc, char **argv) {
     }
     CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &ncb.iface) == S_OK, "UnregisterEndpointNotificationCallback");
     CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &ncb.iface) == E_NOTFOUND, "UnregisterEndpointNotificationCallback twice");
-    if (!devices_mode) test_invalidation(en);
+    if (!devices_mode) test_invalidation(en, null_mode);
     if (tmic) IMMDevice_Release(tmic);
 
     IMMDevice_Release(dev); IMMDeviceEnumerator_Release(en);
