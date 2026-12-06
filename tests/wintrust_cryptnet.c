@@ -760,6 +760,16 @@ static void test_sip(const WCHAR *tmp_dir, const WCHAR *self_exe)
     memset(&si_cap, 0, sizeof si_cap); si_cap.cbSize = sizeof si_cap; si_cap.pgSubjectType = &custom_sip;
     memset(&caps, 0, sizeof caps); caps.cbSize = sizeof caps;
     CHECK(pGetCapsWt && pGetCapsWt(&si_cap, &caps) && caps.dwVersion == 2, "M4: CryptSIPGetCaps uncached + recursion guard");
+    /* Topic 368: self-referential SIP functions (resolved through builtin .text thunks) must not recurse */
+    {
+        DWORD enc = 0, cb_msg = 0, cb_ind = 0;
+        SetLastError(0);
+        CHECK(!CryptSIPGetSignedDataMsg(&si_cap, &enc, 0, &cb_msg, NULL) && GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
+              "Topic 368: CryptSIPGetSignedDataMsg thunk self-check");
+        SetLastError(0);
+        CHECK(!CryptSIPCreateIndirectData(&si_cap, &cb_ind, NULL) && GetLastError() == (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN,
+              "Topic 368: CryptSIPCreateIndirectData thunk self-check");
+    }
     memset(&disp, 0, sizeof disp); disp.cbSize = sizeof disp;
     CHECK(CryptSIPLoad(&custom_sip, 0, &disp) && disp.pfGet && disp.pfCreate, "CryptSIPLoad custom provider");
     CHECK(CryptSIPRemoveProvider(&custom_sip), "CryptSIPRemoveProvider");

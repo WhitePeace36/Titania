@@ -4723,7 +4723,7 @@ static void test_known_dlls(void)
                 const IMAGE_DATA_DIRECTORY *edd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
                 CHECK(edd->VirtualAddress && edd->VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= fsz);
                 const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(buf + edd->VirtualAddress);
-                CHECK(ed->NumberOfNames > 0 && ed->NumberOfFunctions == ed->NumberOfNames);
+                CHECK(ed->NumberOfNames > 0 && ed->NumberOfFunctions >= ed->NumberOfNames);
                 const DWORD *funcs = (const DWORD *)(buf + ed->AddressOfFunctions);
                 const WORD *ords = (const WORD *)(buf + ed->AddressOfNameOrdinals);
                 DWORD bad_rva = 0;

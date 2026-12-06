@@ -94,6 +94,34 @@ int main(void) {
     char s6[64]; struct in6_addr x; inet_pton(AF_INET6, "fe80::1", &x); inet_ntop(AF_INET6, &x, s6, sizeof s6);
     CHECK(!strcmp(s6, "fe80::1"), "inet_ntop v6");
     CHECK(inet_addr("10.1.2.3") == htonl(0x0A010203), "inet_addr");
+    /* Topic 368: WS2_32.dll manual PE EAT ordinal #151 (__WSAFDIsSet) parity */
+    {
+        HMODULE ws2 = GetModuleHandleA("ws2_32.dll");
+        CHECK(ws2 != NULL, "ws2_32 handle");
+        if (ws2) {
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)ws2;
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((BYTE *)ws2 + dos->e_lfanew);
+            IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)((BYTE *)ws2 +
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+            DWORD *funcs = (DWORD *)((BYTE *)ws2 + ed->AddressOfFunctions);
+            CHECK(ed->Base == 1 && 151 - ed->Base < ed->NumberOfFunctions && funcs[151 - ed->Base] != 0,
+                  "ws2_32 EAT #151 present (Base=%lu NumFuncs=%lu)", ed->Base, ed->NumberOfFunctions);
+            FARPROC eat151 = (151 >= ed->Base && 151 - ed->Base < ed->NumberOfFunctions && funcs[151 - ed->Base])
+                ? (FARPROC)((BYTE *)ws2 + funcs[151 - ed->Base]) : NULL;
+            FARPROC gpa151 = GetProcAddress(ws2, MAKEINTRESOURCEA(151));
+            FARPROC gpaname = GetProcAddress(ws2, "__WSAFDIsSet");
+            CHECK(eat151 && eat151 == gpa151 && eat151 == gpaname, "ws2_32 #151 EAT == GetProcAddress");
+            if (eat151) {
+                typedef int (WINAPI *fdisset_t)(SOCKET, fd_set *);
+                SOCKET ts = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                fd_set fds; FD_ZERO(&fds); FD_SET(ts, &fds);
+                CHECK(((fdisset_t)eat151)(ts, &fds) != 0, "ws2_32 #151 __WSAFDIsSet call true");
+                FD_ZERO(&fds);
+                CHECK(((fdisset_t)eat151)(ts, &fds) == 0, "ws2_32 #151 __WSAFDIsSet call false");
+                closesocket(ts);
+            }
+        }
+    }
     printf("localhost: %d IPv4, %d IPv6 results\n", n4, n6);
     WSACleanup();
     printf("%s\n", ok ? "SOCKETS OK" : "SOCKETS FAIL");

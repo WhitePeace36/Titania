@@ -3605,7 +3605,18 @@ static __attribute__((noinline)) int exit_trace(int damage)
     char v[16];
     gev("TT_EXITTRACE_PROBE", v, sizeof v);
     MEMORY_BASIC_INFORMATION mbi;
-    VirtualQuery((void *)GetProcAddress(GetModuleHandleA("gdi32.dll") ? GetModuleHandleA("gdi32.dll") : LoadLibraryA("gdi32.dll"), "GetStockObject"), &mbi, sizeof mbi);
+    BYTE *gso = (BYTE *)GetProcAddress(GetModuleHandleA("gdi32.dll") ? GetModuleHandleA("gdi32.dll") : LoadLibraryA("gdi32.dll"), "GetStockObject");
+    void *probe = gso;
+    if (gso && gso[14] == 0xFF && gso[15] == 0x25) {
+#ifdef _WIN64
+        INT32 disp = 0; memcpy(&disp, gso + 16, 4);
+        memcpy(&probe, gso + 20 + disp, sizeof probe);
+#else
+        BYTE *slot = NULL; memcpy(&slot, gso + 16, 4);
+        if (slot) memcpy(&probe, slot, sizeof probe);
+#endif
+    }
+    VirtualQuery(probe, &mbi, sizeof mbi);
     if (damage) {
         BYTE *hdr = (BYTE *)GetModuleHandleA(NULL);
         DWORD old;
@@ -4507,6 +4518,121 @@ static void test_globalroot_paths(void)
     DeleteFileW(path);
 }
 
+/* Topic 368: relative executable path with different lpCurrentDirectory (BDO Run 8 Play-button fix)
+ * across CreateProcessW, CreateProcessA, and ShellExecuteExW (including empty lpDirectory = L""). */
+static void test_relative_exe_with_cwd(void)
+{
+    WCHAR tmp[MAX_PATH], base[MAX_PATH], bin64[MAX_PATH], other[MAX_PATH], sub_exe[MAX_PATH], top_exe[MAX_PATH];
+    WCHAR saved_cwd[MAX_PATH];
+    CHECK(GetCurrentDirectoryW(MAX_PATH, saved_cwd) > 0);
+    CHECK(GetTempPathW(MAX_PATH, tmp) > 0);
+    DWORD pid = GetCurrentProcessId();
+    swprintf(base, MAX_PATH, L"%stt_relspawn_%lu", tmp, (unsigned long)pid);
+    swprintf(bin64, MAX_PATH, L"%ls\\bin64", base);
+    swprintf(other, MAX_PATH, L"%ls\\other", base);
+    swprintf(sub_exe, MAX_PATH, L"%ls\\child_app.exe", bin64);
+    swprintf(top_exe, MAX_PATH, L"%ls\\here_app.exe", base);
+    CreateDirectoryW(base, NULL);
+    CreateDirectoryW(bin64, NULL);
+    CreateDirectoryW(other, NULL);
+    CHECK(CopyFileW(self, sub_exe, FALSE));
+    CHECK(CopyFileW(self, top_exe, FALSE));
+    CHECK(SetCurrentDirectoryW(base));
+
+    /* 1. Exact BDO Run 8 repro: CreateProcessW(NULL, "bin64/child_app.exe ...", lpCurrentDirectory="bin64") */
+    {
+        WCHAR cmd[256] = L"bin64/child_app.exe child upcheck 73 - bin64";
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, L"bin64", &si, &pi));
+        if (pi.hProcess) {
+            DWORD ec = 0;
+            CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 73);
+            if (ec != 73) printf("rel CreateProcessW exit=%lu\n", (unsigned long)ec);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
+    /* 2. CreateProcessA with relative lpApplicationName and a different lpCurrentDirectory */
+    {
+        char cmd[256] = "bin64\\child_app.exe child upcheck 74 - other";
+        STARTUPINFOA si = { sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessA("bin64\\child_app.exe", cmd, NULL, NULL, FALSE, 0, NULL, "other", &si, &pi));
+        if (pi.hProcess) {
+            DWORD ec = 0;
+            CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 74);
+            if (ec != 74) printf("rel CreateProcessA exit=%lu\n", (unsigned long)ec);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
+    /* 3. Bare filename resolved from parent's CWD "." with lpCurrentDirectory="other" */
+    {
+        WCHAR cmd[256] = L"here_app.exe child upcheck 75 - other";
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, L"other", &si, &pi));
+        if (pi.hProcess) {
+            DWORD ec = 0;
+            CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 75);
+            if (ec != 75) printf("bare CreateProcessW exit=%lu\n", (unsigned long)ec);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
+    /* 4 & 5. ShellExecuteExW with relative exe + lpDirectory="other", and empty lpDirectory=L"" */
+    {
+        typedef struct {
+            DWORD cbSize; ULONG fMask; HWND hwnd; LPCWSTR lpVerb, lpFile, lpParameters, lpDirectory; int nShow;
+            HINSTANCE hInstApp; void *lpIDList; LPCWSTR lpClass; HKEY hkeyClass; DWORD dwHotKey; HANDLE hIcon; HANDLE hProcess;
+        } SEIW_;
+        HMODULE sh = LoadLibraryA("shell32.dll");
+        BOOL (WINAPI *pShellExecExW)(SEIW_ *) = sh ? (BOOL (WINAPI *)(SEIW_ *))GetProcAddress(sh, "ShellExecuteExW") : NULL;
+        CHECK(pShellExecExW != NULL);
+        if (pShellExecExW) {
+            SEIW_ sei = { 0 };
+            sei.cbSize = sizeof sei;
+            sei.fMask = 0x40 /* SEE_MASK_NOCLOSEPROCESS */;
+            sei.lpFile = L"bin64\\child_app.exe";
+            sei.lpParameters = L"child upcheck 76 - other";
+            sei.lpDirectory = L"other";
+            sei.nShow = SW_SHOWNORMAL;
+            CHECK(pShellExecExW(&sei) && sei.hProcess != NULL);
+            if (sei.hProcess) {
+                DWORD ec = 0;
+                CHECK(WaitForSingleObject(sei.hProcess, 15000) == WAIT_OBJECT_0);
+                CHECK(GetExitCodeProcess(sei.hProcess, &ec) && ec == 76);
+                if (ec != 76) printf("ShellExecuteExW rel exit=%lu\n", (unsigned long)ec);
+                CloseHandle(sei.hProcess);
+            }
+            memset(&sei, 0, sizeof sei);
+            sei.cbSize = sizeof sei;
+            sei.fMask = 0x40 /* SEE_MASK_NOCLOSEPROCESS */;
+            sei.lpFile = L"bin64\\child_app.exe";
+            sei.lpParameters = L"child upcheck 77 - -";
+            sei.lpDirectory = L"";
+            sei.nShow = SW_SHOWNORMAL;
+            CHECK(pShellExecExW(&sei) && sei.hProcess != NULL);
+            if (sei.hProcess) {
+                DWORD ec = 0;
+                CHECK(WaitForSingleObject(sei.hProcess, 15000) == WAIT_OBJECT_0);
+                CHECK(GetExitCodeProcess(sei.hProcess, &ec) && ec == 77);
+                if (ec != 77) printf("ShellExecuteExW empty-dir exit=%lu\n", (unsigned long)ec);
+                CloseHandle(sei.hProcess);
+            }
+        }
+        if (sh) FreeLibrary(sh);
+    }
+
+    SetCurrentDirectoryW(saved_cwd);
+    DeleteFileW(sub_exe);
+    DeleteFileW(top_exe);
+    RemoveDirectoryW(bin64);
+    RemoveDirectoryW(other);
+    RemoveDirectoryW(base);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 1 && !wcscmp(argv[1], L"ppid-mid")) return ppid_mid_child();
@@ -5002,6 +5128,7 @@ int wmain(int argc, wchar_t **argv)
     test_nt_create_user_process();
     test_immutable_parent_pid();
     test_globalroot_paths();
+    test_relative_exe_with_cwd();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

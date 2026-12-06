@@ -178,7 +178,20 @@ int main(int argc, char **argv) {
             CHECK(b7 && b7(4, BATTERY_DEVTYPE_GAMEPAD, &ob) == ERROR_BAD_ARGUMENTS,
                   "xinput1_3 #7 XInputGetBatteryInformation");
             CHECK(k8 && k8(4, 0, &ok_) == ERROR_BAD_ARGUMENTS, "xinput1_3 #8 XInputGetKeystroke");
-            CHECK(GetProcAddress(x13, MAKEINTRESOURCEA(100)) == (FARPROC)get_state_ex, "xinput1_3 #100 XInputGetStateEx");
+            {
+                FARPROC x13_100 = GetProcAddress(x13, MAKEINTRESOURCEA(100));
+                FARPROC x13_ex = GetProcAddress(x13, "XInputGetStateEx");
+                IMAGE_DOS_HEADER *dos13 = (IMAGE_DOS_HEADER *)x13;
+                IMAGE_NT_HEADERS *nt13 = (IMAGE_NT_HEADERS *)((BYTE *)x13 + dos13->e_lfanew);
+                IMAGE_EXPORT_DIRECTORY *ed13 = (IMAGE_EXPORT_DIRECTORY *)((BYTE *)x13 +
+                    nt13->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+                DWORD *funcs13 = (DWORD *)((BYTE *)x13 + ed13->AddressOfFunctions);
+                FARPROC eat13_100 = (100 >= ed13->Base && 100 - ed13->Base < ed13->NumberOfFunctions && funcs13[100 - ed13->Base])
+                    ? (FARPROC)((BYTE *)x13 + funcs13[100 - ed13->Base]) : NULL;
+                CHECK(x13_100 && x13_100 == x13_ex && x13_100 == eat13_100 &&
+                      ((st_fn)x13_100)(4, &os) == ERROR_BAD_ARGUMENTS,
+                      "xinput1_3 #100 XInputGetStateEx in-image EAT (%p, %p, %p)", (void *)x13_100, (void *)x13_ex, (void *)eat13_100);
+            }
             SetLastError(0xdeadbeef);
             CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(9)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_3 has no #9 (%lu)", GetLastError());
             CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(10)), "xinput1_3 has no #10");
@@ -192,6 +205,20 @@ int main(int argc, char **argv) {
         CHECK(!GetProcAddress(xi, MAKEINTRESOURCEA(6)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_4 has no #6 (%lu)", GetLastError());
         CHECK(GetProcAddress(xi, MAKEINTRESOURCEA(10)) == GetProcAddress(xi, "XInputGetAudioDeviceIds") && GetProcAddress(xi, MAKEINTRESOURCEA(10)),
               "xinput1_4 #10 XInputGetAudioDeviceIds");
+        /* Topic 368: manual PE EAT ordinal walk on xinput1_4 (including #6 hole and #103 ordinal-only) */
+        {
+            IMAGE_DOS_HEADER *dos14 = (IMAGE_DOS_HEADER *)xi;
+            IMAGE_NT_HEADERS *nt14 = (IMAGE_NT_HEADERS *)((BYTE *)xi + dos14->e_lfanew);
+            IMAGE_EXPORT_DIRECTORY *ed14 = (IMAGE_EXPORT_DIRECTORY *)((BYTE *)xi +
+                nt14->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+            DWORD *funcs14 = (DWORD *)((BYTE *)xi + ed14->AddressOfFunctions);
+            CHECK(ed14->Base == 1 && ed14->NumberOfFunctions >= 108, "xinput1_4 EAT range (%lu..+%lu)", ed14->Base, ed14->NumberOfFunctions);
+            CHECK(funcs14[6 - ed14->Base] == 0, "xinput1_4 EAT #6 is 0-RVA hole");
+            CHECK((FARPROC)((BYTE *)xi + funcs14[10 - ed14->Base]) == GetProcAddress(xi, "XInputGetAudioDeviceIds"), "xinput1_4 EAT #10");
+            CHECK((FARPROC)((BYTE *)xi + funcs14[100 - ed14->Base]) == (FARPROC)get_state_ex, "xinput1_4 EAT #100");
+            CHECK((FARPROC)((BYTE *)xi + funcs14[103 - ed14->Base]) == (FARPROC)poweroff, "xinput1_4 EAT #103 ordinal-only");
+            CHECK((FARPROC)((BYTE *)xi + funcs14[108 - ed14->Base]) == GetProcAddress(xi, MAKEINTRESOURCEA(108)), "xinput1_4 EAT #108");
+        }
         /* Topic 364 M3: xinput1_1, xinput1_2 (#2-#6), and xinput9_1_0 (#2-#5 where #5 is XInputGetDSoundAudioDeviceGuids!) */
         static const char *const dlls12[2] = { "xinput1_1.dll", "xinput1_2.dll" };
         for (int d = 0; d < 2; d++) {

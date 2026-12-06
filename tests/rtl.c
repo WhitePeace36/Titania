@@ -1688,7 +1688,7 @@ static void test_builtin_export_dir(void)
     IMAGE_DATA_DIRECTORY *dd = &h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
     CHECK(dd->VirtualAddress + dd->Size <= h->OptionalHeader.SizeOfImage && !_stricmp((const char *)b + ed->Name, "kernel32.dll"));
-    CHECK(ed->Base == 1 && ed->NumberOfNames > 500 && ed->NumberOfNames == ed->NumberOfFunctions);
+    CHECK(ed->Base == 1 && ed->NumberOfNames > 500 && ed->NumberOfFunctions >= ed->NumberOfNames);
     DWORD *names = (DWORD *)(b + ed->AddressOfNames);
     int sorted = 1;
     for (DWORD i = 1; i < ed->NumberOfNames; i++) if (strcmp((const char *)b + names[i - 1], (const char *)b + names[i]) >= 0) sorted = 0;
@@ -1861,7 +1861,7 @@ static void test_builtin_export_dir(void)
                     if (!memcmp(esec[si].Name, ".text", 6)) { t_lo = esec[si].VirtualAddress; t_hi = t_lo + esec[si].Misc.VirtualSize; }
                     if (!memcmp(esec[si].Name, ".data", 6)) { d_lo = esec[si].VirtualAddress; d_hi = d_lo + esec[si].Misc.VirtualSize; }
                 }
-                CHECK(t_lo && t_hi > t_lo && eed->NumberOfNames > 0 && eed->NumberOfFunctions == eed->NumberOfNames);
+                CHECK(t_lo && t_hi > t_lo && eed->NumberOfNames > 0 && eed->NumberOfFunctions >= eed->NumberOfNames);
                 const DWORD *ef = (const DWORD *)(mb + eed->AddressOfFunctions);
                 const DWORD *en = (const DWORD *)(mb + eed->AddressOfNames);
                 const WORD *eo = (const WORD *)(mb + eed->AddressOfNameOrdinals);
@@ -1952,7 +1952,7 @@ static void test_builtin_export_dir(void)
             IMAGE_DATA_DIRECTORY *edd = &nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
             CHECK(edd->VirtualAddress == 0x1000 && edd->Size > 0 && edd->VirtualAddress + edd->Size <= nh->OptionalHeader.SizeOfImage);
             IMAGE_EXPORT_DIRECTORY *eed = (IMAGE_EXPORT_DIRECTORY *)(mb + edd->VirtualAddress);
-            CHECK(eed->Base == 1 && eed->NumberOfNames >= nonbase[i].min_names && eed->NumberOfNames == eed->NumberOfFunctions);
+            CHECK(eed->Base == 1 && eed->NumberOfNames >= nonbase[i].min_names && eed->NumberOfFunctions >= eed->NumberOfNames);
             CHECK(!_stricmp((const char *)(mb + eed->Name), nonbase[i].dll));
             /* AddressOfNames must be strictly sorted alphabetically for binary search */
             const DWORD *en = (const DWORD *)(mb + eed->AddressOfNames);
@@ -2311,10 +2311,427 @@ static int export_dir_race(void)
     return fails != 0;
 }
 
+/* Topic 368 P0-A: native DLL A importing builtin api-ms-win-crt-heap-l1-1-0.dll (which forwards to
+ * native ucrtbase.dll B) must run DllMain(B, PROCESS_ATTACH) before DllMain(A, PROCESS_ATTACH),
+ * DllMain(A, PROCESS_DETACH) before DllMain(B, PROCESS_DETACH) at ExitProcess, and GetModuleHandleA
+ * ("ucrtbase.dll") must NOT auto-load native ucrtbase.dll from disk. Uses a tiny CRT-free PE runner
+ * so ucrtbase.dll is not preloaded by mingw CRT startup. */
+typedef struct { BYTE *buf; DWORD rva, pos; } code_emit;
+static void ce_u8(code_emit *e, BYTE v) { e->buf[e->pos++] = v; }
+static void ce_u32(code_emit *e, DWORD v) { memcpy(e->buf + e->pos, &v, 4); e->pos += 4; }
+static void ce_i32(code_emit *e, INT32 v) { memcpy(e->buf + e->pos, &v, 4); e->pos += 4; }
+#ifdef _WIN64
+static void ce_lea_rip(code_emit *e, BYTE rex, BYTE modrm, DWORD target_rva)
+{
+    ce_u8(e, rex); ce_u8(e, 0x8D); ce_u8(e, modrm);
+    INT32 disp = (INT32)(target_rva - (e->rva + e->pos + 4));
+    ce_i32(e, disp);
+}
+static void ce_call_iat(code_emit *e, DWORD iat_rva)
+{
+    ce_u8(e, 0xFF); ce_u8(e, 0x15);
+    INT32 disp = (INT32)(iat_rva - (e->rva + e->pos + 4));
+    ce_i32(e, disp);
+}
+#else
+static void ce_push_pic_addr(code_emit *e, DWORD pic_rva, DWORD target_rva)
+{
+    ce_u8(e, 0x8D); ce_u8(e, 0x83); ce_i32(e, (INT32)(target_rva - pic_rva)); /* lea eax, [ebx + disp] */
+    ce_u8(e, 0x50);                                                            /* push eax */
+}
+static void ce_call_pic_iat(code_emit *e, DWORD pic_rva, DWORD iat_rva)
+{
+    ce_u8(e, 0xFF); ce_u8(e, 0x93); ce_i32(e, (INT32)(iat_rva - pic_rva)); /* call dword ptr [ebx + disp] */
+}
+#endif
+static BOOL fwd_write_raw_pe(const char *path, BOOL is_dll,
+                             const char *exp_dll, const char *exp_sym,
+                             const char *imp1_dll, const char *const *imp1_syms, int n_imp1,
+                             const char *imp2_dll, const char *imp2_sym,
+                             const char *str0, const char *str1, const char *str2,
+                             void (*emit_fn)(code_emit *e))
+{
+    const DWORD PSZ = (DWORD)sizeof(ULONG_PTR);
+    const DWORD R_IAT1 = BI_DATA + 0x00, R_IAT2 = BI_DATA + 0x20;
+    const DWORD R_EXP_FN = BI_DATA + 0x40, R_CODE = BI_DATA + 0x80;
+    const DWORD R_STR0 = BI_DATA + 0x100, R_STR1 = BI_DATA + 0x140, R_STR2 = BI_DATA + 0x180;
+    const DWORD R_ILT1 = BI_DATA + 0x300, R_ILT2 = BI_DATA + 0x340;
+    const DWORD R_DLL1 = BI_DATA + 0x400, R_DLL2 = BI_DATA + 0x440;
+    const DWORD R_HINT0 = BI_DATA + 0x480;
+    bi_build();
+    IMAGE_NT_HEADERS *nt = bi_nt();
+    IMAGE_OPTIONAL_HEADER *oh = &nt->OptionalHeader;
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    if (!is_dll) nt->FileHeader.Characteristics &= ~IMAGE_FILE_DLL;
+    s->Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA |
+                         IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = (IMAGE_DATA_DIRECTORY){ 0, 0 };
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE] = (IMAGE_DATA_DIRECTORY){ 0, 0 };
+    oh->AddressOfEntryPoint = R_CODE;
+    memset(bi + BI_DATA, 0, 0x1000);
+    if (exp_dll && exp_sym) {
+        strcpy((char *)bi + BI_EXPNAME, exp_dll);
+        strcpy((char *)bi + BI_SYMNAME, exp_sym);
+        bi[R_EXP_FN] = 0xC3;
+    } else {
+        oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT] = (IMAGE_DATA_DIRECTORY){ 0, 0 };
+    }
+    memset(bi + BI_IMP, 0, 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR));
+    IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP);
+    int nd = 0;
+    if (imp1_dll && n_imp1 > 0) {
+        d[nd].OriginalFirstThunk = R_ILT1; d[nd].Name = R_DLL1; d[nd].FirstThunk = R_IAT1;
+        strcpy((char *)bi + R_DLL1, imp1_dll);
+        for (int i = 0; i < n_imp1; i++) {
+            DWORD hr = R_HINT0 + (DWORD)i * 0x40u;
+            strcpy((char *)bi + hr + 2, imp1_syms[i]);
+            *(ULONG_PTR *)(bi + R_ILT1 + i * PSZ) = hr;
+            *(ULONG_PTR *)(bi + R_IAT1 + i * PSZ) = hr;
+        }
+        nd++;
+    }
+    if (imp2_dll && imp2_sym) {
+        d[nd].OriginalFirstThunk = R_ILT2; d[nd].Name = R_DLL2; d[nd].FirstThunk = R_IAT2;
+        strcpy((char *)bi + R_DLL2, imp2_dll);
+        DWORD hr = R_HINT0 + 0x100u;
+        strcpy((char *)bi + hr + 2, imp2_sym);
+        *(ULONG_PTR *)(bi + R_ILT2) = hr;
+        *(ULONG_PTR *)(bi + R_IAT2) = hr;
+        nd++;
+    }
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = nd
+        ? (IMAGE_DATA_DIRECTORY){ BI_IMP, (DWORD)((nd + 1) * sizeof(IMAGE_IMPORT_DESCRIPTOR)) }
+        : (IMAGE_DATA_DIRECTORY){ 0, 0 };
+    if (str0) strcpy((char *)bi + R_STR0, str0);
+    if (str1) strcpy((char *)bi + R_STR1, str1);
+    if (str2) strcpy((char *)bi + R_STR2, str2);
+    code_emit ce = { bi + R_CODE, R_CODE, 0 };
+    emit_fn(&ce);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD w = 0;
+    BOOL ok = WriteFile(f, bi, sizeof bi, &w, NULL) && w == sizeof bi;
+    CloseHandle(f);
+    return ok;
+}
+static void emit_ucrt_dllmain(code_emit *e)
+{
+    const DWORD R_IAT_SETENV = BI_DATA + 0x00, R_STR_VAR = BI_DATA + 0x100, R_STR_ONE = BI_DATA + 0x140;
+#ifdef _WIN64
+    ce_u8(e, 0x48); ce_u8(e, 0x83); ce_u8(e, 0xEC); ce_u8(e, 0x28); /* sub rsp, 0x28 */
+    ce_u8(e, 0x83); ce_u8(e, 0xFA); ce_u8(e, 0x01);                 /* cmp edx, 1 */
+    ce_u8(e, 0x75); DWORD j1 = e->pos; ce_u8(e, 0);                 /* jne check_detach */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_VAR);                           /* lea rcx, "TT_B" */
+    ce_lea_rip(e, 0x48, 0x15, R_STR_ONE);                           /* lea rdx, "1" */
+    ce_call_iat(e, R_IAT_SETENV);
+    ce_u8(e, 0xEB); DWORD j2 = e->pos; ce_u8(e, 0);                 /* jmp ret1 */
+    e->buf[j1] = (BYTE)(e->pos - (j1 + 1));
+    ce_u8(e, 0x85); ce_u8(e, 0xD2);                                 /* test edx, edx */
+    ce_u8(e, 0x75); DWORD j3 = e->pos; ce_u8(e, 0);                 /* jne ret1 */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_VAR);                           /* lea rcx, "TT_B" */
+    ce_u8(e, 0x31); ce_u8(e, 0xD2);                                 /* xor edx, edx */
+    ce_call_iat(e, R_IAT_SETENV);
+    e->buf[j2] = (BYTE)(e->pos - (j2 + 1));
+    e->buf[j3] = (BYTE)(e->pos - (j3 + 1));
+    ce_u8(e, 0xB8); ce_u32(e, 1);                                   /* mov eax, 1 */
+    ce_u8(e, 0x48); ce_u8(e, 0x83); ce_u8(e, 0xC4); ce_u8(e, 0x28); /* add rsp, 0x28 */
+    ce_u8(e, 0xC3);                                                 /* ret */
+#else
+    ce_u8(e, 0x53);                                                 /* push ebx */
+    ce_u8(e, 0xE8); ce_u32(e, 0);                                   /* call $+5 */
+    DWORD pic = e->rva + e->pos;
+    ce_u8(e, 0x5B);                                                 /* pop ebx */
+    ce_u8(e, 0x8B); ce_u8(e, 0x44); ce_u8(e, 0x24); ce_u8(e, 0x0C); /* mov eax, [esp+12] (reason) */
+    ce_u8(e, 0x83); ce_u8(e, 0xF8); ce_u8(e, 0x01);                 /* cmp eax, 1 */
+    ce_u8(e, 0x75); DWORD j1 = e->pos; ce_u8(e, 0);
+    ce_push_pic_addr(e, pic, R_STR_ONE);
+    ce_push_pic_addr(e, pic, R_STR_VAR);
+    ce_call_pic_iat(e, pic, R_IAT_SETENV);
+    ce_u8(e, 0xEB); DWORD j2 = e->pos; ce_u8(e, 0);
+    e->buf[j1] = (BYTE)(e->pos - (j1 + 1));
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);                                 /* test eax, eax */
+    ce_u8(e, 0x75); DWORD j3 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 0x00);                                 /* push 0 */
+    ce_push_pic_addr(e, pic, R_STR_VAR);
+    ce_call_pic_iat(e, pic, R_IAT_SETENV);
+    e->buf[j2] = (BYTE)(e->pos - (j2 + 1));
+    e->buf[j3] = (BYTE)(e->pos - (j3 + 1));
+    ce_u8(e, 0xB8); ce_u32(e, 1);                                   /* mov eax, 1 */
+    ce_u8(e, 0x5B);                                                 /* pop ebx */
+    ce_u8(e, 0xC2); ce_u8(e, 0x0C); ce_u8(e, 0x00);                 /* ret 12 */
+#endif
+}
+static void emit_client_dllmain(code_emit *e)
+{
+    const DWORD PSZ = (DWORD)sizeof(ULONG_PTR);
+    const DWORD R_IAT_GETENV = BI_DATA + 0x00, R_IAT_MKDIR = BI_DATA + PSZ;
+    const DWORD R_STR_VAR = BI_DATA + 0x100, R_STR_DIR = BI_DATA + 0x180;
+#ifdef _WIN64
+    ce_u8(e, 0x48); ce_u8(e, 0x83); ce_u8(e, 0xEC); ce_u8(e, 0x28); /* sub rsp, 0x28 */
+    ce_u8(e, 0x83); ce_u8(e, 0xFA); ce_u8(e, 0x01);                 /* cmp edx, 1 */
+    ce_u8(e, 0x75); DWORD j1 = e->pos; ce_u8(e, 0);                 /* jne check_detach */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_VAR);                           /* lea rcx, "TT_B" */
+    ce_u8(e, 0x31); ce_u8(e, 0xD2);                                 /* xor edx, edx */
+    ce_u8(e, 0x45); ce_u8(e, 0x31); ce_u8(e, 0xC0);                 /* xor r8d, r8d */
+    ce_call_iat(e, R_IAT_GETENV);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);                                 /* test eax, eax */
+    ce_u8(e, 0x0F); ce_u8(e, 0x95); ce_u8(e, 0xC0);                 /* setne al */
+    ce_u8(e, 0x0F); ce_u8(e, 0xB6); ce_u8(e, 0xC0);                 /* movzx eax, al */
+    ce_u8(e, 0x48); ce_u8(e, 0x83); ce_u8(e, 0xC4); ce_u8(e, 0x28); /* add rsp, 0x28 */
+    ce_u8(e, 0xC3);                                                 /* ret */
+    e->buf[j1] = (BYTE)(e->pos - (j1 + 1));
+    ce_u8(e, 0x85); ce_u8(e, 0xD2);                                 /* test edx, edx */
+    ce_u8(e, 0x75); DWORD j2 = e->pos; ce_u8(e, 0);                 /* jne ret1 */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_VAR);
+    ce_u8(e, 0x31); ce_u8(e, 0xD2);
+    ce_u8(e, 0x45); ce_u8(e, 0x31); ce_u8(e, 0xC0);
+    ce_call_iat(e, R_IAT_GETENV);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x74); DWORD j3 = e->pos; ce_u8(e, 0);                 /* je ret1 (B already detached!) */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_DIR);                           /* lea rcx, detach_ok_dir */
+    ce_u8(e, 0x31); ce_u8(e, 0xD2);                                 /* xor edx, edx */
+    ce_call_iat(e, R_IAT_MKDIR);
+    e->buf[j2] = (BYTE)(e->pos - (j2 + 1));
+    e->buf[j3] = (BYTE)(e->pos - (j3 + 1));
+    ce_u8(e, 0xB8); ce_u32(e, 1);
+    ce_u8(e, 0x48); ce_u8(e, 0x83); ce_u8(e, 0xC4); ce_u8(e, 0x28);
+    ce_u8(e, 0xC3);
+#else
+    ce_u8(e, 0x53);
+    ce_u8(e, 0xE8); ce_u32(e, 0);
+    DWORD pic = e->rva + e->pos;
+    ce_u8(e, 0x5B);
+    ce_u8(e, 0x8B); ce_u8(e, 0x44); ce_u8(e, 0x24); ce_u8(e, 0x0C); /* mov eax, [esp+12] */
+    ce_u8(e, 0x83); ce_u8(e, 0xF8); ce_u8(e, 0x01);                 /* cmp eax, 1 */
+    ce_u8(e, 0x75); DWORD j1 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 0x00);                                 /* push 0 */
+    ce_u8(e, 0x6A); ce_u8(e, 0x00);                                 /* push 0 */
+    ce_push_pic_addr(e, pic, R_STR_VAR);
+    ce_call_pic_iat(e, pic, R_IAT_GETENV);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x0F); ce_u8(e, 0x95); ce_u8(e, 0xC0);
+    ce_u8(e, 0x0F); ce_u8(e, 0xB6); ce_u8(e, 0xC0);
+    ce_u8(e, 0x5B);
+    ce_u8(e, 0xC2); ce_u8(e, 0x0C); ce_u8(e, 0x00);
+    e->buf[j1] = (BYTE)(e->pos - (j1 + 1));
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x75); DWORD j2 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 0x00);
+    ce_u8(e, 0x6A); ce_u8(e, 0x00);
+    ce_push_pic_addr(e, pic, R_STR_VAR);
+    ce_call_pic_iat(e, pic, R_IAT_GETENV);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x74); DWORD j3 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 0x00);
+    ce_push_pic_addr(e, pic, R_STR_DIR);
+    ce_call_pic_iat(e, pic, R_IAT_MKDIR);
+    e->buf[j2] = (BYTE)(e->pos - (j2 + 1));
+    e->buf[j3] = (BYTE)(e->pos - (j3 + 1));
+    ce_u8(e, 0xB8); ce_u32(e, 1);
+    ce_u8(e, 0x5B);
+    ce_u8(e, 0xC2); ce_u8(e, 0x0C); ce_u8(e, 0x00);
+#endif
+}
+static void emit_fwd_runner(code_emit *e)
+{
+    const DWORD PSZ = (DWORD)sizeof(ULONG_PTR);
+    const DWORD R_IAT_GMH = BI_DATA + 0x00, R_IAT_LL = BI_DATA + PSZ, R_IAT_EXIT = BI_DATA + 2 * PSZ;
+    const DWORD R_STR_UCRT = BI_DATA + 0x100, R_STR_CLI = BI_DATA + 0x140;
+#ifdef _WIN64
+    ce_u8(e, 0x48); ce_u8(e, 0x83); ce_u8(e, 0xEC); ce_u8(e, 0x28);
+    /* 1. GetModuleHandleA("ucrtbase.dll") must be NULL (never auto-load native DLL from disk) */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_UCRT);
+    ce_call_iat(e, R_IAT_GMH);
+    ce_u8(e, 0x48); ce_u8(e, 0x85); ce_u8(e, 0xC0);                 /* test rax, rax */
+    ce_u8(e, 0x74); DWORD j1 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0xB9); ce_u32(e, 13);                                  /* mov ecx, 13 */
+    ce_call_iat(e, R_IAT_EXIT);
+    e->buf[j1] = (BYTE)(e->pos - (j1 + 1));
+    /* 2. LoadLibraryA("fwd_client.dll"): must run ucrtbase.dll DllMain before fwd_client.dll DllMain */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_CLI);
+    ce_call_iat(e, R_IAT_LL);
+    ce_u8(e, 0x48); ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x75); DWORD j2 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0xB9); ce_u32(e, 14);
+    ce_call_iat(e, R_IAT_EXIT);
+    e->buf[j2] = (BYTE)(e->pos - (j2 + 1));
+    /* 3. GetModuleHandleA("ucrtbase.dll") must now be non-NULL */
+    ce_lea_rip(e, 0x48, 0x0D, R_STR_UCRT);
+    ce_call_iat(e, R_IAT_GMH);
+    ce_u8(e, 0x48); ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x75); DWORD j3 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0xB9); ce_u32(e, 15);
+    ce_call_iat(e, R_IAT_EXIT);
+    e->buf[j3] = (BYTE)(e->pos - (j3 + 1));
+    /* 4. ExitProcess(0): reverse-init-order detach runs fwd_client before ucrtbase */
+    ce_u8(e, 0x31); ce_u8(e, 0xC9);                                 /* xor ecx, ecx */
+    ce_call_iat(e, R_IAT_EXIT);
+#else
+    ce_u8(e, 0xE8); ce_u32(e, 0);
+    DWORD pic = e->rva + e->pos;
+    ce_u8(e, 0x5B);
+    ce_push_pic_addr(e, pic, R_STR_UCRT);
+    ce_call_pic_iat(e, pic, R_IAT_GMH);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x74); DWORD j1 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 13);
+    ce_call_pic_iat(e, pic, R_IAT_EXIT);
+    e->buf[j1] = (BYTE)(e->pos - (j1 + 1));
+    ce_push_pic_addr(e, pic, R_STR_CLI);
+    ce_call_pic_iat(e, pic, R_IAT_LL);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x75); DWORD j2 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 14);
+    ce_call_pic_iat(e, pic, R_IAT_EXIT);
+    e->buf[j2] = (BYTE)(e->pos - (j2 + 1));
+    ce_push_pic_addr(e, pic, R_STR_UCRT);
+    ce_call_pic_iat(e, pic, R_IAT_GMH);
+    ce_u8(e, 0x85); ce_u8(e, 0xC0);
+    ce_u8(e, 0x75); DWORD j3 = e->pos; ce_u8(e, 0);
+    ce_u8(e, 0x6A); ce_u8(e, 15);
+    ce_call_pic_iat(e, pic, R_IAT_EXIT);
+    e->buf[j3] = (BYTE)(e->pos - (j3 + 1));
+    ce_u8(e, 0x6A); ce_u8(e, 0);
+    ce_call_pic_iat(e, pic, R_IAT_EXIT);
+#endif
+}
+static void test_builtin_fwd_dep_init(void)
+{
+    char tmp[MAX_PATH], dir[MAX_PATH], ucrt_p[MAX_PATH], cli_p[MAX_PATH], exe_p[MAX_PATH], det_dir[MAX_PATH];
+    DWORD pid = GetCurrentProcessId();
+    CHECK(GetTempPathA(sizeof tmp, tmp) > 0);
+    snprintf(dir, sizeof dir, "%stt_fwdinit_%lu", tmp, (unsigned long)pid);
+    snprintf(ucrt_p, sizeof ucrt_p, "%s\\ucrtbase.dll", dir);
+    snprintf(cli_p, sizeof cli_p, "%s\\fwd_client.dll", dir);
+    snprintf(exe_p, sizeof exe_p, "%s\\fwd_runner.exe", dir);
+    snprintf(det_dir, sizeof det_dir, "%s\\detach_ok", dir);
+    CreateDirectoryA(dir, NULL);
+    RemoveDirectoryA(det_dir);
+    static const char *const ucrt_imps[] = { "SetEnvironmentVariableA" };
+    static const char *const cli_imps[] = { "GetEnvironmentVariableA", "CreateDirectoryA" };
+    static const char *const exe_imps[] = { "GetModuleHandleA", "LoadLibraryA", "ExitProcess" };
+    CHECK(fwd_write_raw_pe(ucrt_p, TRUE, "ucrtbase.dll", "malloc",
+                           "kernel32.dll", ucrt_imps, 1, NULL, NULL,
+                           "TT_B", "1", NULL, emit_ucrt_dllmain));
+    CHECK(fwd_write_raw_pe(cli_p, TRUE, NULL, NULL,
+                           "kernel32.dll", cli_imps, 2, "api-ms-win-crt-heap-l1-1-0.dll", "malloc",
+                           "TT_B", NULL, det_dir, emit_client_dllmain));
+    CHECK(fwd_write_raw_pe(exe_p, FALSE, NULL, NULL,
+                           "kernel32.dll", exe_imps, 3, NULL, NULL,
+                           "ucrtbase.dll", "fwd_client.dll", NULL, emit_fwd_runner));
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    CHECK(CreateProcessA(exe_p, NULL, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi));
+    if (pi.hProcess) {
+        DWORD ec = 999;
+        CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 0);
+        if (ec != 0) printf("fwd_runner exit=%lu\n", (unsigned long)ec);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    DWORD attr = GetFileAttributesA(det_dir);
+    CHECK(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY));
+    RemoveDirectoryA(det_dir);
+    DeleteFileA(exe_p);
+    DeleteFileA(cli_p);
+    DeleteFileA(ucrt_p);
+    RemoveDirectoryA(dir);
+}
+
+/* Topic 368 P0-B: real src/ordinals.inc Windows ordinals and sparse holes in builtin PE EATs. */
+static void *eat_by_ordinal(HMODULE h, WORD ord, DWORD *is_fwd)
+{
+    if (is_fwd) *is_fwd = 0;
+    BYTE *b = (BYTE *)h;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    IMAGE_DATA_DIRECTORY dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd.VirtualAddress || !dd.Size) return NULL;
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd.VirtualAddress);
+    if (ord < ed->Base || (DWORD)(ord - ed->Base) >= ed->NumberOfFunctions) return NULL;
+    DWORD *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    DWORD rva = funcs[ord - ed->Base];
+    if (!rva) return NULL;
+    if (rva >= dd.VirtualAddress && rva < dd.VirtualAddress + dd.Size) {
+        if (is_fwd) *is_fwd = 1;
+        return b + rva;
+    }
+    return b + rva;
+}
+static void test_builtin_eat_ordinals(void)
+{
+    static const struct { const char *dll; WORD ord; const char *name; } cases[] = {
+        { "ws2_32.dll",   1,   "accept" },
+        { "ws2_32.dll",   10,  "ioctlsocket" },
+        { "ws2_32.dll",   11,  "inet_addr" },
+        { "ws2_32.dll",   12,  "inet_ntoa" },
+        { "ws2_32.dll",   18,  "select" },
+        { "ws2_32.dll",   23,  "socket" },
+        { "ws2_32.dll",   111, "WSAGetLastError" },
+        { "ws2_32.dll",   115, "WSAStartup" },
+        { "ws2_32.dll",   116, "WSACleanup" },
+        { "ws2_32.dll",   151, "__WSAFDIsSet" },
+        { "ws2_32.dll",   500, "WEP" },
+        { "wsock32.dll",  10,  "inet_addr" },
+        { "wsock32.dll",  11,  "inet_ntoa" },
+        { "wsock32.dll",  12,  "ioctlsocket" },
+        { "oleaut32.dll", 2,   "SysAllocString" },
+        { "oleaut32.dll", 4,   "SysAllocStringLen" },
+        { "oleaut32.dll", 6,   "SysFreeString" },
+        { "oleaut32.dll", 8,   "VariantInit" },
+        { "oleaut32.dll", 150, "SysAllocStringByteLen" },
+        { "comctl32.dll", 5,   "DrawStatusTextA" },
+        { "comctl32.dll", 17,  "InitCommonControls" },
+        { "comctl32.dll", 345, "TaskDialogIndirect" },
+        { "comctl32.dll", 410, "SetWindowSubclass" },
+        { "shell32.dll",  165, "SHCreateDirectory" },
+        { "shell32.dll",  680, "IsUserAnAdmin" },
+        { "winmm.dll",    2,   "PlaySoundA" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        HMODULE h = LoadLibraryA(cases[i].dll);
+        CHECK(h != NULL);
+        if (!h) continue;
+        DWORD is_fwd = 0;
+        void *eat = eat_by_ordinal(h, cases[i].ord, &is_fwd);
+        void *byo = (void *)GetProcAddress(h, MAKEINTRESOURCEA(cases[i].ord));
+        void *byn = (void *)GetProcAddress(h, cases[i].name);
+        CHECK(eat != NULL && !is_fwd && eat == byo && eat == byn);
+        if (!eat || is_fwd || eat != byo || eat != byn)
+            printf("EAT ord %s #%u (%s): eat=%p fwd=%lu byo=%p byn=%p\n",
+                   cases[i].dll, cases[i].ord, cases[i].name, eat, (unsigned long)is_fwd, byo, byn);
+    }
+    /* Verify sparse 0-RVA holes in PE EATs match Windows (never overwritten by unpinned exports) */
+    static const struct { const char *dll; WORD hole; } holes[] = {
+        { "ws2_32.dll",   24 },
+        { "ws2_32.dll",   150 },
+        { "wsock32.dll",  1099 },
+        { "oleaut32.dll", 1 },
+    };
+    for (size_t i = 0; i < sizeof holes / sizeof holes[0]; i++) {
+        HMODULE h = LoadLibraryA(holes[i].dll);
+        CHECK(h != NULL);
+        if (!h) continue;
+        DWORD is_fwd = 0;
+        void *eat = eat_by_ordinal(h, holes[i].hole, &is_fwd);
+        void *byo = (void *)GetProcAddress(h, MAKEINTRESOURCEA(holes[i].hole));
+        CHECK(eat == NULL && byo == NULL);
+        if (eat || byo) printf("EAT hole %s #%u: eat=%p byo=%p\n", holes[i].dll, holes[i].hole, eat, byo);
+    }
+    /* Same-DLL alias + ordinal identity: winmm!PlaySound == winmm!PlaySoundA == winmm!#2 */
+    HMODULE wm = LoadLibraryA("winmm.dll");
+    if (wm) {
+        CHECK(GetProcAddress(wm, "PlaySound") == GetProcAddress(wm, "PlaySoundA"));
+        CHECK(GetProcAddress(wm, "PlaySound") == eat_by_ordinal(wm, 2, NULL));
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "race")) return export_dir_race();
     test_builtin_export_dir();
+    test_builtin_eat_ordinals();
+    test_builtin_fwd_dep_init();
     test_wine_name_hooks();
     nt = GetModuleHandleA("ntdll.dll");
     LoadLibraryA("advapi32.dll");
