@@ -154,8 +154,15 @@ for g in GROUPS:
 
 TASKS = {
     'core-seen': [
+        'Direct-syscall & Nt*/Zw* user-pointer probing via zero-syscall tt_probe_* (return STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION instead of host SIGSEGV across all Nt* syscalls; ARC Raiders / anti-cheat / Chromium).',
+        'Handle access-rights enforcement (TT_ACCESS_TRACKED, SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_QUERY/SET_INFORMATION, SECTION_MAP_*) and pseudo-handle (-1/-2/-4/-5/-6) STATUS_OBJECT_TYPE_MISMATCH parity across all NT syscalls (AION 2 / ARC Raiders).',
+        'Live non-Titania parent process visibility across SystemProcessIdInformation (class 88), SystemProcessInformation (class 5), and TH32CS_SNAPPROCESS via /proc/<pid>/exe (AION 2 / Steam / reaper).',
+        'Hot-path performance & Wayland frame pacing: 0-XMM-spill WINAPI sync/wait/input/time paths, WaitOnAddress/CV LIFO + short spin, WM_MOUSEMOVE msg_waiting wake-gating, tt-wayland wp_presentation_feedback throttling + vk_surface wp_content_type_v1, PR_SET_TIMERSLACK + 100 ns wait precision, leaf Invariant-TSC QPC, and never mutating Linux thread priorities (setpriority/sched_setscheduler/rtkit) from Windows priority APIs (Deadlock / GW2).',
+        'In-image builtin WNDPROC thunk identity (tt_builtin_thunk_target across all builtin DLLs with compact lazy PE EATs) and User32 sync_backend/ShowWindow/SetWindowLong WM_SIZE state machine parity (FragPunk / codepage awmsg).',
+        'Wayland buffer attach refcounting (gdi_buf::busy + wl_buffer.release), seat keyboard/pointer loss teardown, CLOCK_MONOTONIC pthread_cond_clockwait, and i386 inline-asm [[gnu::noinline, gnu::noipa]] enforced via tools/audit_guardrails.py.',
+        'x64/i386 SEH/CONTEXT parity (EFlags restore/sanitize, Dr0-Dr7, CONTEXT_ARCH, XState) and per-DLL shared-export-table ordinal parity in src/ordinals.inc (Plutonium BO2 / xinput* / dwmapi / shcore / uxtheme).',
         'i386: realign the stack to 16 bytes at every crossing from Windows code into host code (native anti-cheat modules, lsteamclient, unix-call thunks, Vulkan); CachyOS lib32-glibc fork() faulted on a 4-byte-aligned stack (BattleBit EAC launcher, topic 207e).',
-        'Readers of program-supplied streams and buffers never read at or past the end (WIC did: Guild Wars 2 assertion, topic 215). Audit the other decoders and loaders that take an IStream or memory buffer: mfplat byte streams, DirectShow, XAudio2/XAPO file loaders, D3DX loaders, gdiplus image loading.',
+        'Untrusted binary parser & integer-overflow safety + libFuzzer regression coverage across GDI/GDI+/WIC/MSI/CAB/LZX/version/cursoricon/DNS/ASN.1/OLE/MF/DShow/XAudio2 under -fno-exceptions (GW2 / Wave C fuzzers).',
         'Unresolved static imports: fail like Windows (STATUS_ENTRYPOINT_NOT_FOUND, error box) and log every missing name instead of a silent exit (AION 2, topic 216).',
         'System DLLs exist as files in system32/SysWOW64 matching the loaded images (AION 2 opened system32\\ntdll.dll, topic 216).',
         'The prefix looks like a fresh Windows 10: directories, files and registry keys programs probe (C:\\windows\\WinSxS missing broke Plutonium; topics 214b, 218).',
@@ -163,9 +170,8 @@ TASKS = {
         'No Wine or Linux details leak to ordinary programs (wine_* exports via GetProcAddress made GW2 report "Wine 0.0-unknown"; DECISIONS 46). Also check environment variables and registry.',
         'System information is consistent across APIs: GetPerformanceInfo, GlobalMemoryStatusEx, processor identity, the host name\'s addresses (topic 215).',
         '32-bit D3DCompile needs a 32-bit vkd3d (Plutonium launcher draws nothing): ship it with Titania\'s deps.',
-        'gdiplus.dll loads only from an installed Wine or Proton: ship a pinned build first, a builtin later (GW2, AION 2 load it).',
-        'Behaviour audit of functions that look implemented but differ from Windows in edge cases (CommandLineToArgvW, WSAIoctl argument sizes, file mapping limits): compare with Wine\'s tests per DLL.'],
-    'ac-syscalls': ['Turn NtSetInformationProcess from a stub into real handling of the classes programs set (see the notes).'],
+        'Behaviour audit of functions that look implemented but differ from Windows in edge cases (CommandLineToArgvW, WSAIoctl argument sizes, optional-NULL crypt32/cert store handles, versioned cbSize structs, UTF-16 vs UTF-8 sizing): compare with Wine\'s tests per DLL.'],
+    'ac-syscalls': ['Complete remaining high-value Nt*/Zw* syscalls, probe all caller pointers via tt_probe_* (Class A), and enforce handle access rights & pseudo-handle STATUS_OBJECT_TYPE_MISMATCH parity (Classes B & C).'],
     'ac-steam': ['BattlEye on by default like Easy Anti-Cheat (src/anticheat.cpp ac_switches: be = all < 0 ? 1 : all; docs/ANTICHEAT.md, README.md, docs/arch/README.md).',
                  'One online session each in an Easy Anti-Cheat and a BattlEye title (needs the maintainer\'s account).',
                  'Steam: ship lsteamclient so Steam games run without an installed Proton (review G1, docs/STEAM.md 80).',
@@ -176,8 +182,7 @@ TASKS = {
     'gfx-compiler': ['Decide whether Microsoft\'s d3dcompiler_47.dll can be installed instead of the builtin (license; review N5).'],
     'gfx-legacy': ['A second source for the D3DX DLLs when Microsoft\'s DirectX June 2010 download is unreachable (review N2).'],
     'ui-2d': ['DCompositionCreateSurfaceHandle returns E_NOTIMPL: cross-process composition surfaces for WebView2 visual hosting.'],
-    'vid-mf': ['rtworkq, gdiplus and mlang load only from an installed Wine or Proton today (loader.cpp wine_dll_allowed): make rtworkq a builtin (gdiplus: see p2-1).'],
-    'ui-shell': ['gdiplus.dll (630 functions) loads only from an installed Wine or Proton: write a builtin on Titania\'s GDI/Direct2D, or ship a vetted build. Many launchers and installers need it.'],
+    'vid-mf': ['mlang still loads from an installed Wine or Proton if needed; rtworkq and gdiplus are now builtins. Complete remaining Media Foundation helpers (MFTEnum2, IMFMediaSourceExtension, standalone decoder DLL exports).'],
     'core-stubs': ['SetDeviceGammaRamp: apply gamma in the swapchain (as DXVK does for D3D gamma ramps); Wayland has no gamma API for ordinary clients.'],
 }
 
