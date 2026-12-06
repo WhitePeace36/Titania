@@ -75,8 +75,9 @@ std::string u16_to_acp(const std::u16string &s)
 
 bool copy_wstr_trunc(LPWSTR dst, int cch, const std::u16string &s)
 {
-    if (!dst || cch <= 0 || !tt_mem_writable(dst, (size_t)cch * sizeof(WCHAR))) return false;
+    if (!dst || cch <= 0) return false;
     size_t n = std::min(s.size(), (size_t)(cch - 1));
+    if (!tt_mem_writable(dst, (n + 1) * sizeof(WCHAR))) return false;
     if (n) memcpy(dst, s.data(), n * sizeof(WCHAR));
     dst[n] = 0;
     return true;
@@ -84,8 +85,9 @@ bool copy_wstr_trunc(LPWSTR dst, int cch, const std::u16string &s)
 
 bool copy_astr_trunc(LPSTR dst, int cch, const std::string &s)
 {
-    if (!dst || cch <= 0 || !tt_mem_writable(dst, (size_t)cch)) return false;
+    if (!dst || cch <= 0) return false;
     size_t n = std::min(s.size(), (size_t)(cch - 1));
+    if (!tt_mem_writable(dst, n + 1)) return false;
     if (n) memcpy(dst, s.data(), n);
     dst[n] = 0;
     return true;
@@ -174,7 +176,7 @@ std::vector<HWND> collect_arrange_kids(HWND parent, UINT wHow, UINT cKids, const
 {
     std::vector<HWND> res;
     if (lpKids && cKids > 0) {
-        if (!tt_mem_readable(lpKids, cKids * sizeof(HWND))) return res;
+        if ((size_t)cKids > SIZE_MAX / sizeof(HWND) || !tt_mem_readable(lpKids, (size_t)cKids * sizeof(HWND))) return res;
         for (UINT i = 0; i < cKids; i++) {
             tt_window *w = tt_window_get(lpKids[i]);
             if (!w || !w->visible) continue;
@@ -293,11 +295,11 @@ LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM l
         pbsm->hdesk = nullptr;
         pbsm->hwnd = nullptr;
     }
-    DWORD recips = lpInfo ? *lpInfo : 0x00000008u /* BSM_APPLICATIONS */;
     if (lpInfo && !tt_mem_writable(lpInfo, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
+    DWORD recips = lpInfo ? *lpInfo : 0x00000008u /* BSM_APPLICATIONS */;
     if (flags & 0x00000001u /* BSF_QUERY */) flags &= ~0x00000010u /* BSF_POSTMESSAGE */;
     typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
@@ -588,10 +590,15 @@ static WINAPI int tt_InternalGetWindowText(HWND hWnd, LPWSTR pString, int cchMax
 {
     tt_window *w = tt_window_get(hWnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (!pString || cchMaxCount <= 0 || !tt_mem_writable(pString, (size_t)cchMaxCount * sizeof(WCHAR))) return 0;
-    if (!w->title) { pString[0] = 0; return 0; }
+    if (!pString || cchMaxCount <= 0) return 0;
+    if (!w->title) {
+        if (!tt_mem_writable(pString, sizeof(WCHAR))) return 0;
+        pString[0] = 0;
+        return 0;
+    }
     size_t len = tt_wcslen(w->title);
     size_t copy = std::min(len, (size_t)(cchMaxCount - 1));
+    if (!tt_mem_writable(pString, (copy + 1) * sizeof(WCHAR))) return 0;
     if (copy) memcpy(pString, w->title, copy * sizeof(WCHAR));
     pString[copy] = 0;
     return (int)copy;
@@ -796,7 +803,8 @@ static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LP
     pati->ptStart = { 0, 0 };
     if (pszItemText && cchItemText > 0) {
         HWND target = (iItem >= 0 && (size_t)iItem < items.size()) ? items[(size_t)iItem] : hwnd;
-        if (target && tt_window_get(target)) tt_InternalGetWindowText(target, pszItemText, (int)cchItemText);
+        int cch = cchItemText > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)cchItemText;
+        if (target && tt_window_get(target)) tt_InternalGetWindowText(target, pszItemText, cch);
         else if (tt_mem_writable(pszItemText, sizeof(WCHAR))) pszItemText[0] = 0;
     }
     return TRUE;
@@ -806,8 +814,10 @@ static WINAPI BOOL tt_GetAltTabInfoA(HWND hwnd, int iItem, ALTTABINFO_ *pati, LP
 {
     WCHAR wbuf[260] = {};
     BOOL ok = tt_GetAltTabInfoW(hwnd, iItem, pati, pszItemText ? wbuf : nullptr, pszItemText ? 260u : 0u);
-    if (ok && pszItemText && cchItemText > 0)
-        copy_astr_trunc(pszItemText, (int)cchItemText, u16_to_acp(std::u16string((const char16_t *)wbuf)));
+    if (ok && pszItemText && cchItemText > 0) {
+        int cch = cchItemText > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)cchItemText;
+        copy_astr_trunc(pszItemText, cch, u16_to_acp(std::u16string((const char16_t *)wbuf)));
+    }
     return ok;
 }
 
@@ -855,7 +865,7 @@ static WINAPI WORD tt_GetWindowWord(HWND hWnd, int nIndex)
     tt_window *w = tt_window_get(hWnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (nIndex >= 0) {
-        if (!w->extra || !w->cls || nIndex + 2 > w->cls->wnd_extra) {
+        if (!w->extra || !w->cls || w->cls->wnd_extra < 2 || nIndex > w->cls->wnd_extra - 2) {
             tt_set_last_error(ERROR_INVALID_INDEX);
             return 0;
         }
@@ -876,7 +886,7 @@ static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
     tt_window *w = tt_window_get(hWnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (nIndex >= 0) {
-        if (!w->extra || !w->cls || nIndex + 2 > w->cls->wnd_extra) {
+        if (!w->extra || !w->cls || w->cls->wnd_extra < 2 || nIndex > w->cls->wnd_extra - 2) {
             tt_set_last_error(ERROR_INVALID_INDEX);
             return 0;
         }
@@ -931,7 +941,7 @@ static WINAPI UINT tt_PrivateExtractIconsW(LPCWSTR szFileName, int nIconIndex, i
         return pEie(szFileName, -1, nullptr, nullptr, 0);
     }
     UINT cnt = pEie(szFileName, nIconIndex, phicon, nullptr, nIcons);
-    if (cnt != (UINT)-1 && piconid && tt_mem_writable(piconid, cnt * sizeof(UINT))) {
+    if (cnt != (UINT)-1 && piconid && (size_t)cnt <= SIZE_MAX / sizeof(UINT) && tt_mem_writable(piconid, (size_t)cnt * sizeof(UINT))) {
         for (UINT i = 0; i < cnt; i++) piconid[i] = (UINT)(nIconIndex >= 0 ? nIconIndex + (int)i : (int)i);
     }
     return cnt;
@@ -970,6 +980,10 @@ static WINAPI BOOL tt_SetSystemCursor(HCURSOR hcur, DWORD id)
     auto pCi = u_fn<ci_t>(&s1, "user32", "CopyIcon");
     auto pDc = u_fn<dc_t>(&s2, "user32", "DestroyCursor");
     HCURSOR copy = pCi ? pCi(hcur) : hcur;
+    if (pCi && !copy) {
+        tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */);
+        return FALSE;
+    }
     HCURSOR prev = nullptr;
     {
         tt::ScopedLock l(uext_lock);
@@ -991,7 +1005,8 @@ static WINAPI BOOL tt_UserHandleGrantAccess(HANDLE hUserHandle, HANDLE hJob, BOO
 static WINAPI BOOL tt_SetAdditionalForegroundBoostProcesses(HWND top_level_window, DWORD process_handle_count, HANDLE *process_handle_array)
 {
     if (!tt_window_get(top_level_window)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (process_handle_count > 0 && (!process_handle_array || !tt_mem_readable(process_handle_array, process_handle_count * sizeof(HANDLE)))) {
+    if (process_handle_count > 0 && (!process_handle_array || (size_t)process_handle_count > SIZE_MAX / sizeof(HANDLE) ||
+        !tt_mem_readable(process_handle_array, (size_t)process_handle_count * sizeof(HANDLE)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1038,7 +1053,8 @@ static WINAPI UINT tt_WINNLSGetIMEHotkey(HWND hwnd)
 static WINAPI BOOL tt_AlignRects(RECT *rects, DWORD count, DWORD primary, DWORD flags)
 {
     (void)flags;
-    if (!rects || count == 0 || primary >= count || !tt_mem_writable(rects, count * sizeof(RECT))) return FALSE;
+    if (!rects || count == 0 || primary >= count || (size_t)count > SIZE_MAX / sizeof(RECT) ||
+        !tt_mem_writable(rects, (size_t)count * sizeof(RECT))) return FALSE;
     /* Shift all rects so primary sits at (0, 0) if needed, and resolve simple horizontal overlap */
     LONG ox = rects[primary].left, oy = rects[primary].top;
     if (ox != 0 || oy != 0) {
@@ -1381,13 +1397,15 @@ static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid)
     return hwinsta != nullptr ? TRUE : FALSE;
 }
 
-static WINAPI HANDLE tt_SetWindowsHookW(int idHook, void *lpfn)
+namespace {
+HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
 {
     typedef HANDLE (WINAPI *swh_t)(int, void *, HINSTANCE, DWORD);
     typedef DWORD (WINAPI *gtid_t)(void);
-    static void *s1, *s2;
-    auto pSwh = u_fn<swh_t>(&s1, "user32", "SetWindowsHookExW");
-    auto pGtid = u_fn<gtid_t>(&s2, "kernel32", "GetCurrentThreadId");
+    static void *s1, *s2, *s3;
+    auto pSwh = wide ? u_fn<swh_t>(&s1, "user32", "SetWindowsHookExW")
+                     : u_fn<swh_t>(&s2, "user32", "SetWindowsHookExA");
+    auto pGtid = u_fn<gtid_t>(&s3, "kernel32", "GetCurrentThreadId");
     if (!pSwh || !pGtid) return nullptr;
     HANDLE hh = pSwh(idHook, lpfn, nullptr, pGtid());
     if (hh) {
@@ -1396,9 +1414,14 @@ static WINAPI HANDLE tt_SetWindowsHookW(int idHook, void *lpfn)
     }
     return hh;
 }
+} // namespace
+static WINAPI HANDLE tt_SetWindowsHookW(int idHook, void *lpfn)
+{
+    return set_windows_hook_impl(idHook, lpfn, true);
+}
 static WINAPI HANDLE tt_SetWindowsHookA(int idHook, void *lpfn)
 {
-    return tt_SetWindowsHookW(idHook, lpfn);
+    return set_windows_hook_impl(idHook, lpfn, false);
 }
 
 static WINAPI BOOL tt_UnhookWindowsHook(int nCode, void *pfnFilterProc)

@@ -595,6 +595,7 @@ static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
     int ret = -1;
     for (const auto &s : snap) {
         char *a = s.atom ? nullptr : tt_w2acp((const WCHAR *)s.name.c_str(), -1);
+        if (!s.atom && !a) continue;
         LPSTR key = s.atom ? (LPSTR)s.atom : a;
         ret = cb(h, key, s.data, (ULONG_PTR)lp);
         free(a);
@@ -623,6 +624,7 @@ static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
     int ret = -1;
     for (const auto &s : snap) {
         char *a = s.atom ? nullptr : tt_w2acp((const WCHAR *)s.name.c_str(), -1);
+        if (!s.atom && !a) continue;
         LPCSTR key = s.atom ? (LPCSTR)s.atom : a;
         ret = cb(h, key, s.data);
         free(a);

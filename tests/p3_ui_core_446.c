@@ -204,6 +204,28 @@ static void test_richedit_dll(const char *dll_name)
             if (b) SysFreeString(b);
             LRESULT lr = 0;
             CHECK(ts->lpVtbl->TxSendMessage(ts, WM_GETTEXTLENGTH, 0, 0, &lr) == S_OK && lr == 13, "%s TxSendMessage WM_GETTEXTLENGTH=%ld", dll_name, (long)lr);
+            /* H1 regression: EM_EXSETSEL(-1, -1) sets anchor=caret=len+1; EM_REPLACESEL & EM_SETTEXTEX(ST_SELECTION) must clamp lo <= len */
+            {
+                struct { LONG cpMin, cpMax; } cr = { -1, -1 };
+                CHECK(ts->lpVtbl->TxSendMessage(ts, WM_USER + 55 /* EM_EXSETSEL */, 0, (LPARAM)&cr, &lr) == S_OK, "%s EM_EXSETSEL(-1,-1)", dll_name);
+                CHECK(ts->lpVtbl->TxSendMessage(ts, 0x00C2 /* EM_REPLACESEL */, TRUE, (LPARAM)L"!", &lr) == S_OK, "%s EM_REPLACESEL after (-1,-1)", dll_name);
+                CHECK(ts->lpVtbl->TxSendMessage(ts, WM_USER + 55 /* EM_EXSETSEL */, 0, (LPARAM)&cr, &lr) == S_OK, "%s EM_EXSETSEL(-1,-1) 2", dll_name);
+                struct { DWORD flags; UINT codepage; } st = { 2 /* ST_SELECTION */, 1200 };
+                CHECK(ts->lpVtbl->TxSendMessage(ts, WM_USER + 97 /* EM_SETTEXTEX */, (WPARAM)&st, (LPARAM)L"?", &lr) == S_OK, "%s EM_SETTEXTEX(ST_SELECTION) after (-1,-1)", dll_name);
+                BSTR b2 = NULL;
+                CHECK(ts->lpVtbl->TxGetText(ts, &b2) == S_OK && b2 && wcscmp(b2, L"Hello Titania!?") == 0, "%s H1 text mismatch", dll_name);
+                if (b2) SysFreeString(b2);
+            }
+            /* M5 regression: single-line windowless respects TXTBIT_MULTILINE == 0 */
+            CHECK(ts->lpVtbl->OnTxPropertyBitsChange(ts, 0x2u /* TXTBIT_MULTILINE */, 0) == S_OK, "%s OnTxPropertyBitsChange single-line", dll_name);
+            CHECK(ts->lpVtbl->TxSetText(ts, L"LineOne\r\nLineTwo") == S_OK, "%s TxSetText single-line", dll_name);
+            {
+                BSTR b3 = NULL;
+                CHECK(ts->lpVtbl->TxGetText(ts, &b3) == S_OK && b3 && wcscmp(b3, L"LineOne") == 0, "%s M5 single-line truncation", dll_name);
+                if (b3) SysFreeString(b3);
+            }
+            CHECK(ts->lpVtbl->OnTxPropertyBitsChange(ts, 0x2u, 0x2u) == S_OK, "%s restore multiline", dll_name);
+            CHECK(ts->lpVtbl->TxSetText(ts, L"Hello Titania") == S_OK, "%s restore text", dll_name);
             DWORD hit = 0;
             CHECK(ts->lpVtbl->TxQueryHitPoint(ts, 1, 0, NULL, NULL, NULL, NULL, &host.rc, 10, 10, &hit) == S_OK && hit == 3, "%s TxQueryHitPoint inside", dll_name);
             CHECK(ts->lpVtbl->TxQueryHitPoint(ts, 1, 0, NULL, NULL, NULL, NULL, &host.rc, 500, 500, &hit) == S_OK && hit == 0, "%s TxQueryHitPoint outside", dll_name);
@@ -224,6 +246,9 @@ static void test_richedit_dll(const char *dll_name)
         unk->lpVtbl->Release(unk);
     }
     CHECK(host.ref == 1, "%s host refcount balanced (%ld)", dll_name, (long)host.ref);
+    /* M5.1 regression: NULL / invalid pointers */
+    CHECK(pCTS(NULL, NULL, &unk) == E_POINTER, "%s CreateTextServices NULL host", dll_name);
+    CHECK(pCTS(NULL, (void *)(ULONG_PTR)0x1000, &unk) == E_INVALIDARG, "%s CreateTextServices bad host", dll_name);
 }
 
 static void test_msimg32_usp10_dwmapi(HWND hwnd1, HWND hwnd2)
@@ -324,6 +349,7 @@ static void test_uxtheme(HWND hwnd)
     typedef DWORD (WINAPI *gup_t)(BOOL, BOOL);
     typedef HRESULT (WINAPI *swta_t)(HWND, DWORD, void *, DWORD);
     typedef HRESULT (WINAPI *gtb_t)(HANDLE, int, int, int, ULONG, HBITMAP *);
+    typedef HRESULT (WINAPI *gtm_t)(HANDLE, HDC, int, int, int, RECT *, void *);
 
     otd_t pOtd = (otd_t)GetProcAddress(ux, "OpenThemeData");
     ctd_t pCtd = (ctd_t)GetProcAddress(ux, "CloseThemeData");
@@ -336,15 +362,21 @@ static void test_uxtheme(HWND hwnd)
     gup_t pGup = (gup_t)GetProcAddress(ux, "GetImmersiveUserColorSetPreference");
     swta_t pSwta = (swta_t)GetProcAddress(ux, "SetWindowThemeAttribute");
     gtb_t pGtb = (gtb_t)GetProcAddress(ux, "GetThemeBitmap");
+    gtm_t pGtm = (gtm_t)GetProcAddress(ux, "GetThemeMargins");
 
     HANDLE th = pOtd ? pOtd(hwnd, L"Button") : NULL;
     CHECK(th != NULL, "OpenThemeData Button");
     if (th) {
         RECT rc = { 10, 10, 110, 50 };
-        POINT p_in = { 50, 30 }, p_out = { 5, 5 };
+        POINT p_in = { 50, 30 }, p_out = { 5, 5 }, p_right = { 109, 30 };
         WORD code = 99;
         CHECK(pHt && pHt(th, NULL, 1, 1, 0, &rc, NULL, p_in, &code) == S_OK && code == 1, "HitTestThemeBackground inside");
         CHECK(pHt && pHt(th, NULL, 1, 1, 0, &rc, NULL, p_out, &code) == S_OK && code == 0, "HitTestThemeBackground outside");
+        /* M3 regression: HTTB_RESIZINGBORDER_RIGHT (0x0040) alone without HTTB_RESIZINGBORDER_LEFT (0x0010) */
+        CHECK(pHt && pHt(th, NULL, 1, 1, 0x0040u, &rc, NULL, p_right, &code) == S_OK && code == 11 /* HTRIGHT */, "M3 HitTestThemeBackground right border only (code=%u)", (unsigned)code);
+        /* M4 regression: GetThemeMargins with invalid prc */
+        int m_out[4] = {0};
+        CHECK(pGtm && pGtm(th, NULL, 1, 1, 3602 /* TMT_CONTENTMARGINS */, (RECT *)(ULONG_PTR)0x1000, m_out) == E_POINTER, "M4 GetThemeMargins invalid prc");
         int iv = 0;
         CHECK(pGti && pGti(th, 1, 1, 2403 /* TMT_BORDERSIZE */, &iv) == S_OK && iv == 1, "GetThemeInt");
         LOGFONTW lf; memset(&lf, 0, sizeof lf);
@@ -398,12 +430,67 @@ static void test_comctl32(HWND parent)
     pAdd(il1, b1, NULL);
     HIMAGELIST il2 = pMerge ? pMerge(il1, 0, il1, 0, 4, 4) : NULL;
     CHECK(il2 != NULL && pCount(il2) == 1, "ImageList_Merge");
+    /* M6 regression: ImageList_Merge signed overflow on INT_MAX dx/dy returns NULL cleanly */
+    CHECK(pMerge && pMerge(il1, 0, il1, 0, 0x7FFFFFFF, 0x7FFFFFFF) == NULL, "M6 ImageList_Merge INT_MAX overflow");
     CHECK(pFilter && pFilter(il1, NULL, 42), "ImageList_SetFilter");
 
+    /* H6.1 regression: ImageList_SetDragCursorImage while dragging */
+    {
+        typedef BOOL (WINAPI *ilbd_t)(HIMAGELIST, int, int, int);
+        typedef BOOL (WINAPI *ilsdc_t)(HIMAGELIST, int, int, int);
+        typedef void (WINAPI *iled_t)(void);
+        ilbd_t pBegin = (ilbd_t)GetProcAddress(cc, "ImageList_BeginDrag");
+        ilsdc_t pSetCur = (ilsdc_t)GetProcAddress(cc, "ImageList_SetDragCursorImage");
+        iled_t pEnd = (iled_t)GetProcAddress(cc, "ImageList_EndDrag");
+        if (pBegin && pSetCur && pEnd) {
+            CHECK(pBegin(il1, 0, 0, 0), "ImageList_BeginDrag");
+            CHECK(pSetCur(il1, 0, 2, 2), "H6 ImageList_SetDragCursorImage");
+            pEnd();
+        }
+    }
+
+    /* C1 & H6 regression: IImageList2 vtable slots 32..43, Clone ownership, foreign IUnknown rejection */
     static const IID iid_iml = { 0x46eb5926, 0x582e, 0x4017, { 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50 } };
-    IUnknown *iunk = NULL;
-    CHECK(pQI && pQI(il1, &iid_iml, (void **)&iunk) == S_OK && iunk != NULL, "HIMAGELIST_QueryInterface");
-    if (iunk) iunk->lpVtbl->Release(iunk);
+    static const IID iid_iml2 = { 0x192b9d83, 0x50fc, 0x457b, { 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1 } };
+    typedef struct TestIML2 TestIML2;
+    typedef struct {
+        void *slots[44];
+    } TestIML2Vtbl;
+    struct TestIML2 { const TestIML2Vtbl *lpVtbl; };
+    TestIML2 *iml2 = NULL;
+    CHECK(pQI && pQI(il1, &iid_iml, (void **)&iml2) == S_OK && iml2 != NULL, "HIMAGELIST_QueryInterface IImageList");
+    if (iml2) {
+        TestIML2 *iml2b = NULL;
+        typedef HRESULT (WINAPI *qi_t)(void *, const IID *, void **);
+        typedef ULONG (WINAPI *rel_t)(void *);
+        typedef HRESULT (WINAPI *clone_t)(void *, const IID *, void **);
+        typedef HRESULT (WINAPI *merge_t)(void *, int, IUnknown *, int, int, int, const IID *, void **);
+        typedef HRESULT (WINAPI *gos_t)(void *, int, DWORD, int *, int *);
+        typedef HRESULT (WINAPI *fip_t)(void *, int, DWORD);
+        typedef HRESULT (WINAPI *gstat_t)(void *, void *);
+        typedef HRESULT (WINAPI *resz_t)(void *, int, int);
+        CHECK(((qi_t)iml2->lpVtbl->slots[0])(iml2, &iid_iml2, (void **)&iml2b) == S_OK && iml2b != NULL, "C1 QI IID_IImageList2");
+        if (iml2b) {
+            int cx = 0, cy = 0;
+            CHECK(((gos_t)iml2b->lpVtbl->slots[33])(iml2b, 0, 0, &cx, &cy) == S_OK && cx == 16 && cy == 16, "C1 IImageList2::GetOriginalSize");
+            CHECK(((fip_t)iml2b->lpVtbl->slots[37])(iml2b, 0, 0) == S_OK, "C1 IImageList2::ForceImagePresent");
+            DWORD stats[4] = { sizeof(stats), 0, 0, 0 };
+            CHECK(((gstat_t)iml2b->lpVtbl->slots[40])(iml2b, stats) == S_OK && stats[1] == 1, "C1 IImageList2::GetStatistics");
+            /* Clone & release (tests H6 owns_himl cleanup + Resize on clone) */
+            TestIML2 *cloned = NULL;
+            CHECK(((clone_t)iml2b->lpVtbl->slots[14])(iml2b, &iid_iml2, (void **)&cloned) == S_OK && cloned != NULL, "H6 IImageList::Clone");
+            if (cloned) {
+                CHECK(((resz_t)cloned->lpVtbl->slots[32])(cloned, 24, 24) == S_OK, "C1 IImageList2::Resize");
+                ((rel_t)cloned->lpVtbl->slots[2])(cloned);
+            }
+            /* H6.3 foreign IUnknown rejected in Merge */
+            TestTextHost foreign = { &g_th_vtbl, 1, 0, {0} };
+            void *merged = NULL;
+            CHECK(((merge_t)iml2b->lpVtbl->slots[13])(iml2b, 0, (IUnknown *)&foreign, 0, 0, 0, &iid_iml, &merged) == E_INVALIDARG, "H6.3 IImageList::Merge rejects foreign IUnknown");
+            ((rel_t)iml2b->lpVtbl->slots[2])(iml2b);
+        }
+        ((rel_t)iml2->lpVtbl->slots[2])(iml2);
+    }
 
     IStream *stm = NULL;
     if (CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm) {
@@ -548,7 +635,35 @@ static void test_imm32(HWND hwnd)
     CHECK(pEic(0, imc_enum_cb, 0) && g_imc_enum_cnt >= 2, "ImmEnumInputContext");
     CHECK(pIum(hwnd, WM_IME_SETCONTEXT, 1, 0) == TRUE && pIum(hwnd, WM_PAINT, 0, 0) == FALSE, "ImmIsUIMessageW");
     CHECK(pCicero && pCicero() == TRUE, "CtfImmIsCiceroEnabled");
-    pDestroyCtx(himc);
+    /* H5 regression: ImmDestroyContext while ImmLockIMC is held must not UAF */
+    {
+        typedef void *(WINAPI *limc_t)(HANDLE);
+        typedef BOOL (WINAPI *uimc_t)(HANDLE);
+        typedef DWORD (WINAPI *glc_t)(HANDLE);
+        limc_t pLockImc = (limc_t)GetProcAddress(imm, "ImmLockIMC");
+        uimc_t pUnlockImc = (uimc_t)GetProcAddress(imm, "ImmUnlockIMC");
+        glc_t pGetLc = (glc_t)GetProcAddress(imm, "ImmGetIMCLockCount");
+        CHECK(pLockImc && pUnlockImc && pGetLc, "ImmLock/UnlockIMC exports");
+        if (pLockImc && pUnlockImc && pGetLc) {
+            void *ic = pLockImc(himc);
+            CHECK(ic != NULL && pGetLc(himc) == 1, "H5 ImmLockIMC");
+            CHECK(pDestroyCtx(himc), "H5 ImmDestroyContext while locked");
+            /* Memory at ic must remain valid until ImmUnlockIMC */
+            ((DWORD *)ic)[1] = 0; /* fOpen = FALSE */
+            CHECK(pUnlockImc(himc) == TRUE, "H5 ImmUnlockIMC after destroy");
+            CHECK(pGetLc(himc) == 0, "H5 IMC freed after final unlock");
+            himc = NULL;
+        }
+    }
+    /* H5 sibling: ImmDestroyIMCC while locked */
+    {
+        HANDLE imcc2 = pCic(32);
+        void *p2 = pLic(imcc2);
+        CHECK(imcc2 && p2 && pDic(imcc2) == NULL, "H5 sibling ImmDestroyIMCC while locked");
+        memset(p2, 0x33, 32);
+        CHECK(pUic(imcc2) == FALSE, "H5 sibling ImmUnlockIMCC frees deferred IMCC");
+    }
+    if (himc) pDestroyCtx(himc);
 }
 
 static void test_gdi32(HWND hwnd)
@@ -610,6 +725,31 @@ static void test_gdi32(HWND hwnd)
     CHECK(dmw != NULL && wcscmp(dmw->dmDeviceName, L"TestPrinter") == 0 && dmw->dmPelsWidth == 1920, "GdiConvertToDevmodeW");
     if (dmw) HeapFree(GetProcessHeap(), 0, dmw);
 
+    /* H7 regression: 68-byte DEVMODEA placed right before a PAGE_NOACCESS guard page must not fault */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            BYTE *dm68 = pages + 4096 - 68;
+            memset(dm68, 0, 68);
+            strcpy((char *)dm68, "Mini68");
+            *(WORD *)(dm68 + 36) = 68; /* dmSize = 68 */
+            DEVMODEW *dmw68 = pC2dw ? pC2dw((const DEVMODEA *)dm68) : NULL;
+            CHECK(dmw68 != NULL && wcscmp(dmw68->dmDeviceName, L"Mini68") == 0, "H7 GdiConvertToDevmodeW 68-byte guard page");
+            if (dmw68) HeapFree(GetProcessHeap(), 0, dmw68);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    /* H3 regression: GetFontFileInfo takes SIZE_T* needed (8 bytes on x64) */
+    {
+        typedef BOOL (WINAPI *gffi_t)(DWORD, DWORD, void *, SIZE_T, SIZE_T *);
+        gffi_t pGffi = (gffi_t)GetProcAddress(gdi, "GetFontFileInfo");
+        SIZE_T needed = (SIZE_T)-1;
+        CHECK(pGffi && pGffi(0, 0, NULL, 0, &needed) == FALSE && needed == 0, "H3 GetFontFileInfo zeroes full SIZE_T");
+    }
+
     HANDLE sh = pGsfh ? pGsfh((LPWSTR)L"Printer", NULL, (LPWSTR)L"Doc") : NULL;
     CHECK(sh != NULL && pDsfh(sh), "GdiGet/DeleteSpoolFileHandle");
 
@@ -661,6 +801,18 @@ static void test_user32(HWND hwnd)
     CHECK(pSww && pGww, "Set/GetWindowWord exports");
     pSww(hwnd, 0, 0xBEEF);
     CHECK(pGww(hwnd, 0) == 0xBEEF, "Set/GetWindowWord roundtrip");
+    /* M1 regression: nIndex = INT_MAX must not signed-overflow nIndex + 2 */
+    SetLastError(0);
+    CHECK(pGww(hwnd, 0x7FFFFFFF) == 0 && GetLastError() == 1413 /* ERROR_INVALID_INDEX */, "M1 GetWindowWord INT_MAX");
+    SetLastError(0);
+    CHECK(pSww(hwnd, 0x7FFFFFFF, 1) == 0 && GetLastError() == 1413, "M1 SetWindowWord INT_MAX");
+
+    /* M2 regression: SetSystemCursor rejects invalid cursor handle */
+    {
+        typedef BOOL (WINAPI *ssc_t)(HCURSOR, DWORD);
+        ssc_t pSsc = (ssc_t)GetProcAddress(u32, "SetSystemCursor");
+        CHECK(pSsc && pSsc((HCURSOR)(ULONG_PTR)0x12345, 32512) == FALSE, "M2 SetSystemCursor rejects bogus handle");
+    }
 
     /* InternalGetWindowText */
     typedef int (WINAPI *igwt_t)(HWND, LPWSTR, int);
@@ -679,6 +831,8 @@ static void test_user32(HWND hwnd)
     bsm_t pBsm = (bsm_t)GetProcAddress(u32, "BroadcastSystemMessageW");
     DWORD recips = 0x8;
     CHECK(pBsm && pBsm(0x10 /* BSF_POSTMESSAGE */, &recips, WM_NULL, 0, 0) > 0, "BroadcastSystemMessageW");
+    /* H4 regression: invalid lpInfo pointer must return -1 cleanly without crashing */
+    CHECK(pBsm && pBsm(0x10, (LPDWORD)(ULONG_PTR)0x1000, WM_NULL, 0, 0) == -1, "H4 BroadcastSystemMessageW invalid lpInfo");
 
     /* SetWindowCompositionAttribute */
     typedef struct { DWORD Attrib; void *pvData; SIZE_T cbData; } WCAD_;
@@ -720,6 +874,20 @@ static void test_user32(HWND hwnd)
     ar_t pAr = (ar_t)GetProcAddress(u32, "AlignRects");
     RECT crc = { 0, 0, 100, 24 };
     CHECK(pDc && pDc(hwnd, dc, &crc, 0x000D), "DrawCaption");
+    /* H2 regression: win32u!NtUserDrawCaptionTemp expects UNICODE_STRING* param 6 */
+    {
+        HMODULE w32u = LoadLibraryA("win32u.dll");
+        if (w32u) {
+            struct { USHORT Length, MaximumLength; PWSTR Buffer; } us;
+            WCHAR raw[4] = { 'A', 'B', 'C', 'D' }; /* intentionally not NUL-terminated */
+            us.Length = 4 * sizeof(WCHAR);
+            us.MaximumLength = 4 * sizeof(WCHAR);
+            us.Buffer = raw;
+            typedef BOOL (WINAPI *ntdct_t)(HWND, HDC, const RECT *, HFONT, HICON, const void *, UINT);
+            ntdct_t pNtdct = (ntdct_t)GetProcAddress(w32u, "NtUserDrawCaptionTemp");
+            CHECK(pNtdct && pNtdct(hwnd, dc, &crc, NULL, NULL, &us, 0x0009 /* DC_ACTIVE|DC_TEXT */), "H2 win32u!NtUserDrawCaptionTemp UNICODE_STRING");
+        }
+    }
     CHECK(pEur && pEur(dc, hwnd) != ERROR, "ExcludeUpdateRgn");
     CHECK(pPd && pPd(dc), "PaintDesktop");
     RECT rects[2] = { { 10, 10, 110, 110 }, { 110, 10, 210, 110 } };

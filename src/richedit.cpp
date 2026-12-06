@@ -219,6 +219,7 @@ struct re {
 re *get(HWND h) { return ctl_get<re>(h); }
 bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->unicode; }
 bool multiline(HWND h) { return !h || (style_of(h) & ES_MULTILINE) != 0; }
+bool is_multiline(const re *e) { return e->windowless ? (e->wl_props & 2 /* TXTBIT_MULTILINE */) != 0 : multiline(e->hwnd); }
 bool readonly(HWND h) { return h && (style_of(h) & ES_READONLY) != 0; }
 int len(re *e) { return e->d.size(); }
 int sel_lo(re *e) { return std::min(e->anchor, e->caret); }
@@ -286,7 +287,7 @@ std::u16string range_text(re *e, int from, int to, bool use_crlf, bool final_mar
         s.push_back(c);
         if (c == u'\r' && use_crlf) s.push_back(u'\n');
     }
-    if (fm && multiline(e->hwnd)) { s.push_back(u'\r'); if (use_crlf) s.push_back(u'\n'); }
+    if (fm && is_multiline(e)) { s.push_back(u'\r'); if (use_crlf) s.push_back(u'\n'); }
     return s;
 }
 
@@ -356,8 +357,9 @@ RECT format_rect(re *e)
 }
 bool wraps(re *e)
 {
-    if (!multiline(e->hwnd)) return false;
+    if (!is_multiline(e)) return false;
     if (e->target_set) return !e->no_wrap_device;
+    if (e->windowless) return (e->wl_props & 0x8 /* TXTBIT_WORDWRAP */) != 0;
     DWORD st = style_of(e->hwnd);
     return !(e->want_hscroll || (st & ES_AUTOHSCROLL));
 }
@@ -653,11 +655,13 @@ int char_under(re *e, POINT pt)
 HWND notify_target(HWND h) { tt_window *w = tt_window_get(h); return !w ? nullptr : w->parent ? w->parent : w->owner; }
 void notify_cmd(re *e, UINT code)
 {
+    if (e->windowless || !e->hwnd) return;
     HWND p = notify_target(e->hwnd);
     if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(e->hwnd), code), (LPARAM)e->hwnd);
 }
 LRESULT send_notify(re *e, NMHDR_ *nm, UINT code)
 {
+    if (e->windowless || !e->hwnd) return 0;
     nm->hwndFrom = e->hwnd; nm->idFrom = id_of(e->hwnd); nm->code = code;
     HWND p = notify_target(e->hwnd);
     return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
@@ -674,6 +678,7 @@ void update_scrollbars(re *e)
     if (wraps(e)) { maxx = 0; }
     if (e->xscroll > maxx) e->xscroll = maxx;
     if (e->xscroll < 0) e->xscroll = 0;
+    if (e->windowless || !e->hwnd) return;
     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
     bool keep = (style_of(e->hwnd) & ES_DISABLENOSCROLL) != 0;
     if (e->want_vscroll) {
@@ -688,7 +693,7 @@ void update_scrollbars(re *e)
 void relayout(re *e)
 {
     e->dirty = true;
-    if (e->in_relayout) return;
+    if (e->windowless || e->in_relayout) return;
     e->in_relayout = true;
     layout(e);
     /* a scroll bar that appeared or vanished changes the width: lay out again */
@@ -703,7 +708,7 @@ void set_yscroll(re *e, int y, bool notify)
     int old = e->yscroll;
     e->yscroll = y;
     update_scrollbars(e);
-    if (e->yscroll != old) {
+    if (e->yscroll != old && !e->windowless && e->hwnd) {
         invalidate(e->hwnd);
         if (notify && (e->event_mask & ENM_SCROLL)) notify_cmd(e, EN_VSCROLL);
     }
@@ -713,14 +718,14 @@ void set_xscroll(re *e, int x, bool notify)
     int old = e->xscroll;
     e->xscroll = x;
     update_scrollbars(e);
-    if (e->xscroll != old) {
+    if (e->xscroll != old && !e->windowless && e->hwnd) {
         invalidate(e->hwnd);
         if (notify && (e->event_mask & ENM_SCROLL)) notify_cmd(e, EN_HSCROLL);
     }
 }
 void caret_update(re *e)
 {
-    if (!e->focused) return;
+    if (e->windowless || !e->focused) return;
     POINT p = pos_of(e, e->caret);
     UI("user32", SetCaretPos, BOOL (WINAPI *)(int, int));
     SetCaretPos_(p.x, p.y);
@@ -736,7 +741,7 @@ void scroll_to(re *e, int p)
     int y = e->yscroll;
     if (L.y < y) y = L.y;
     else if (L.y + L.h > y + page) y = L.y + L.h - page;
-    if (y != e->yscroll && multiline(e->hwnd)) set_yscroll(e, y, false);
+    if (y != e->yscroll && is_multiline(e)) set_yscroll(e, y, false);
     if (!wraps(e)) {
         int x = e->xs[(size_t)p], w = fr.right - fr.left;
         int xs = e->xscroll;
@@ -766,7 +771,7 @@ void paint(re *e, HDC dc)
     int saved = SaveDC_(dc);
     RECT clip = fr;
     clip.right += 1;
-    if (!multiline(e->hwnd)) { clip.top = c.top; clip.bottom = c.bottom; }
+    if (!is_multiline(e)) { clip.top = c.top; clip.bottom = c.bottom; }
     IntersectClipRect_(dc, clip.left, clip.top, clip.right, clip.bottom);
     int lo = sel_lo(e), hi = sel_hi(e);
     bool show_sel = lo != hi && !e->hidesel && (e->focused || (!e->windowless && (style_of(e->hwnd) & ES_NOHIDESEL)));
@@ -778,8 +783,8 @@ void paint(re *e, HDC dc)
     int n = d.size();
     int ox = fr.left - e->xscroll, oy = fr.top - e->yscroll;
     for (const line &L : e->lines) {
-        if (oy + L.y + L.h <= fr.top - 1 && multiline(e->hwnd)) continue;
-        if (oy + L.y >= fr.bottom && multiline(e->hwnd)) break;
+        if (oy + L.y + L.h <= fr.top - 1 && is_multiline(e)) continue;
+        if (oy + L.y >= fr.bottom && is_multiline(e)) break;
         int base = oy + L.y + L.ascent;
         if (!L.label.empty()) {
             const font_info &fi = font_for(e, dc, L.label_cf);
@@ -900,6 +905,7 @@ void set_sel_raw(re *e, int a, int c)
 void sel_changed(re *e, bool scroll)
 {
     e->typing = false;
+    if (e->windowless) return;
     if (scroll) scroll_to(e, e->caret);
     caret_update(e);
     invalidate(e->hwnd);
@@ -925,6 +931,7 @@ void push_undo(re *e, bool typing)
 void doc_changed(re *e, bool notify = true)
 {
     if (e->fonts.size() > e->d.cfs.size()) free_fonts(e);
+    if (e->windowless) { e->dirty = true; return; }
     relayout(e);
     invalidate(e->hwnd);
     if (notify) { notify_changed(e); request_resize(e); }
@@ -964,8 +971,8 @@ uint16_t pf_at(re *e, int p)
 /* insert plain text over the selection; false when the limit leaves no room */
 bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check_limit)
 {
-    s = normalize(s, !multiline(e->hwnd));
-    int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+    s = normalize(s, !is_multiline(e));
+    int lo = std::min(sel_lo(e), len(e)), hi = std::min(sel_hi(e), len(e));
     if (check_limit && e->limit >= 0) {
         long room = e->limit - (len(e) - (hi - lo));
         if (room < 0) room = 0;
@@ -993,7 +1000,7 @@ bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check
 }
 void delete_sel(re *e, bool undoable)
 {
-    int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+    int lo = std::min(sel_lo(e), len(e)), hi = std::min(sel_hi(e), len(e));
     if (lo == hi) return;
     if (undoable) push_undo(e, false);
     replace_range(e, lo, hi, doc());
@@ -1062,7 +1069,7 @@ void set_document(re *e, doc nd, bool keep_undo)
     if (keep_undo) push_undo(e, false);
     else { e->undo.clear(); e->redo.clear(); }
     e->typing = false;
-    if (!multiline(e->hwnd)) {
+    if (!is_multiline(e)) {
         size_t cut = nd.text.find(u'\r');
         if (cut != std::u16string::npos) { nd.text.resize(cut); nd.cf.resize(cut); nd.pf.resize(cut); }
     }
@@ -1081,7 +1088,7 @@ doc text_doc(re *e, const std::u16string &s)
     doc o;
     uint16_t c = o.cf_index(e->def_cf);
     uint16_t p = o.pf_index(e->def_pf);
-    std::u16string t = normalize(s, !multiline(e->hwnd));
+    std::u16string t = normalize(s, !is_multiline(e));
     for (char16_t ch : t) o.push(ch, c, p);
     o.end_cf = c; o.end_pf = p;
     return o;
@@ -1091,7 +1098,7 @@ int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo)
 {
     doc nd;
     if (selection) {
-        int lo = sel_lo(e);
+        int lo = std::min(sel_lo(e), len(e));
         CF base = e->ins_cf;
         PF bpf = e->d.pfs[pf_at(e, lo)];
         if (!rtf_read(data, n, base, bpf, false, &nd)) return -1;
@@ -1101,7 +1108,7 @@ int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo)
         replace_range(e, lo, hi, nd);
         int np = lo + nd.size();
         (void)repl_final;   /* the stream's last \par stays a paragraph of its own */
-        if (!multiline(e->hwnd)) {
+        if (!is_multiline(e)) {
             size_t cut = e->d.text.find(u'\r');
             if (cut != std::u16string::npos) { e->d.text.resize(cut); e->d.cf.resize(cut); e->d.pf.resize(cut); }
             np = std::min(np, len(e));
@@ -1782,8 +1789,8 @@ void mouse_move(re *e, POINT pt)
 {
     if (!e->dragging) return;
     RECT fr = format_rect(e);
-    if (multiline(e->hwnd) && pt.y < fr.top) set_yscroll(e, e->yscroll - 8, true);
-    else if (multiline(e->hwnd) && pt.y >= fr.bottom) set_yscroll(e, e->yscroll + 8, true);
+    if (is_multiline(e) && pt.y < fr.top) set_yscroll(e, e->yscroll - 8, true);
+    else if (is_multiline(e) && pt.y >= fr.bottom) set_yscroll(e, e->yscroll + 8, true);
     int c = char_from(e, pt);
     if (e->drag_words) {
         if (c < e->drag_anchor) set_sel(e, e->drag_anchor_end, word_start(e, c));
@@ -2608,7 +2615,7 @@ ULONG WINAPI ts_inner_release(re_IUnknown *iface)
     LONG r = __atomic_sub_fetch(&s->ref, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
         free_fonts(&s->editor);
-        if (s->host) s->host->lpVtbl->Release(s->host);
+        if (s->host && s->host->lpVtbl && s->host->lpVtbl->Release) s->host->lpVtbl->Release(s->host);
         delete s;
     }
     return (ULONG)r;
@@ -2708,17 +2715,20 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_REPLACESEL_: {
         std::u16string t = lp ? std::u16string((const char16_t *)lp) : u"";
         if (wp) push_undo(e, false);
-        int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+        int n = len(e);
+        int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
+        if (lo > hi) lo = hi;
         if (hi > lo) {
             e->d.text.erase((size_t)lo, (size_t)(hi - lo));
             e->d.cf.erase(e->d.cf.begin() + lo, e->d.cf.begin() + hi);
             e->d.pf.erase(e->d.pf.begin() + lo, e->d.pf.begin() + hi);
         }
-        std::u16string norm = normalize(t, !(e->wl_props & 2 /* TXTBIT_MULTILINE */));
+        std::u16string norm = normalize(t, !is_multiline(e));
         uint16_t cfi = e->d.cf_index(e->ins_cf);
+        uint16_t pfi = pf_at(e, lo);
         e->d.text.insert((size_t)lo, norm);
         e->d.cf.insert(e->d.cf.begin() + lo, norm.size(), cfi);
-        e->d.pf.insert(e->d.pf.begin() + lo, norm.size(), 0);
+        e->d.pf.insert(e->d.pf.begin() + lo, norm.size(), pfi);
         set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
         e->modified = true;
         e->dirty = true;
@@ -2759,17 +2769,20 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
             else t = cp_decode(cp, (const char *)lp, strlen((const char *)lp));
         }
         if (sel_only) {
-            int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+            int n = len(e);
+            int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
+            if (lo > hi) lo = hi;
             if (hi > lo) {
                 e->d.text.erase((size_t)lo, (size_t)(hi - lo));
                 e->d.cf.erase(e->d.cf.begin() + lo, e->d.cf.begin() + hi);
                 e->d.pf.erase(e->d.pf.begin() + lo, e->d.pf.begin() + hi);
             }
-            std::u16string norm = normalize(t, !(e->wl_props & 2));
+            std::u16string norm = normalize(t, !is_multiline(e));
             uint16_t cfi = e->d.cf_index(e->ins_cf);
+            uint16_t pfi = pf_at(e, lo);
             e->d.text.insert((size_t)lo, norm);
             e->d.cf.insert(e->d.cf.begin() + lo, norm.size(), cfi);
-            e->d.pf.insert(e->d.pf.begin() + lo, norm.size(), 0);
+            e->d.pf.insert(e->d.pf.begin() + lo, norm.size(), pfi);
             set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
         } else {
             set_document(e, text_doc(e, t), false);
@@ -3070,17 +3083,25 @@ const re_IRichEditOleVtbl ole_vtbl = {
 /* exports: windowless ITextServices, window procedures, and IIDs */
 static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
 {
-    if (!out) return (LONG)0x80004003; /* E_POINTER */
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return (LONG)0x80004003; /* E_POINTER */
     *out = nullptr;
     if (!host) return (LONG)0x80004003; /* E_POINTER */
+    if (!tt_mem_readable(host, sizeof(void *))) return (LONG)0x80070057; /* E_INVALIDARG */
+    re_ITextHost *th = (re_ITextHost *)host;
+    if (!th->lpVtbl || !tt_mem_readable(th->lpVtbl, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057; /* E_INVALIDARG */
+    if (outer) {
+        if (!tt_mem_readable(outer, sizeof(void *))) return (LONG)0x80070057;
+        re_IUnknown *ou = (re_IUnknown *)outer;
+        if (!ou->lpVtbl || !tt_mem_readable(ou->lpVtbl, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057;
+    }
     text_services *s = new (std::nothrow) text_services();
     if (!s) return (LONG)0x8007000E; /* E_OUTOFMEMORY */
     s->inner_unk.lpVtbl = &ts_inner_vtbl;
     s->ts_iface.lpVtbl = &ts_vtbl;
     s->ole_iface.lpVtbl = &ole_vtbl;
     s->outer_unk = outer ? (re_IUnknown *)outer : &s->inner_unk;
-    s->host = (re_ITextHost *)host;
-    s->host->lpVtbl->AddRef(s->host);
+    s->host = th;
+    if (s->host->lpVtbl->AddRef) s->host->lpVtbl->AddRef(s->host);
     s->ref = 1;
     s->in_place_active = false;
     s->ui_active = false;
@@ -3094,10 +3115,10 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     s->editor.d.cfs[0] = s->editor.def_cf;
     s->editor.ins_cf = s->editor.def_cf;
     s->editor.def_pf = PF();
-    s->editor.wl_props = 0x1 | 0x2; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE */
+    s->editor.wl_props = 0x1 | 0x2 | 0x8; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP */
     s->editor.user_rect = { 0, 0, 400, 200 };
     s->editor.use_user_rect = true;
-    if (s->host->lpVtbl && s->host->lpVtbl->TxGetPropertyBits) {
+    if (tt_mem_readable(s->host->lpVtbl, sizeof(re_ITextHostVtbl)) && s->host->lpVtbl->TxGetPropertyBits) {
         DWORD bits = 0;
         if (s->host->lpVtbl->TxGetPropertyBits(s->host, 0xFFFFFFFFu, &bits) == 0)
             s->editor.wl_props = bits;

@@ -285,7 +285,6 @@ static WINAPI HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, 
 static WINAPI HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPCWSTR pszPropertyName, LPWSTR pszValueBuff, int cchMaxValChars)
 {
     if (!pszThemeName || !pszPropertyName || !pszValueBuff || cchMaxValChars <= 0) return UX_E_INVALIDARG;
-    if (!tt_mem_writable(pszValueBuff, (size_t)cchMaxValChars * sizeof(WCHAR))) return UX_E_POINTER;
     static const WCHAR v_disp[] = { 'W','i','n','d','o','w','s',' ','A','e','r','o',0 };
     static const WCHAR v_comp[] = { 'M','i','c','r','o','s','o','f','t',' ','C','o','r','p','o','r','a','t','i','o','n',0 };
     static const WCHAR v_ver[]  = { '1','.','0',0 };
@@ -301,6 +300,9 @@ static WINAPI HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPC
         val = v_empty;
     else
         return UX_E_PROP_NOT_FOUND;
+    size_t write_cch = tt_wcslen(val) + 1;
+    if (write_cch > (size_t)cchMaxValChars) write_cch = (size_t)cchMaxValChars;
+    if (!tt_mem_writable(pszValueBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
     return ux_copy_wstr(pszValueBuff, cchMaxValChars, val) ? UX_S_OK : (HRESULT)0x8007007A /* ERROR_INSUFFICIENT_BUFFER */;
 }
 
@@ -334,7 +336,7 @@ static WINAPI HRESULT tt_GetThemeFilename(HANDLE hTheme, int iPartId, int iState
     (void)iPartId; (void)iStateId; (void)iPropId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!pszThemeFileName || cchMaxBuffChars <= 0) return UX_E_INVALIDARG;
-    if (!tt_mem_writable(pszThemeFileName, (size_t)cchMaxBuffChars * sizeof(WCHAR))) return UX_E_POINTER;
+    if (!tt_mem_writable(pszThemeFileName, sizeof(WCHAR))) return UX_E_POINTER;
     pszThemeFileName[0] = 0;
     return UX_E_PROP_NOT_FOUND;
 }
@@ -402,6 +404,7 @@ static WINAPI HRESULT tt_GetThemeMargins(HANDLE hTheme, HDC hdc, int iPartId, in
 {
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!pMargins || !tt_mem_writable(pMargins, sizeof(MARGINS_))) return UX_E_POINTER;
+    if (prc && !tt_mem_readable(prc, sizeof(RECT))) return UX_E_POINTER;
     if (iPropId != 3601 /* TMT_SIZINGMARGINS */ && iPropId != 3602 /* TMT_CONTENTMARGINS */ && iPropId != 3603 /* TMT_CAPTIONMARGINS */)
         return UX_E_PROP_NOT_FOUND;
     typedef HRESULT (WINAPI *cr_t)(HANDLE, HDC, int, int, const RECT *, RECT *);
@@ -515,11 +518,13 @@ static WINAPI HRESULT tt_GetThemeString(HANDLE hTheme, int iPartId, int iStateId
     (void)iPartId; (void)iStateId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!pszBuff || cchMaxBuffChars <= 0) return UX_E_INVALIDARG;
-    if (!tt_mem_writable(pszBuff, (size_t)cchMaxBuffChars * sizeof(WCHAR))) return UX_E_POINTER;
     if (iPropId == 601 /* TMT_DISPLAYNAME */ || iPropId == 3201 /* TMT_TEXT */) {
         static const WCHAR aero[] = { 'A','e','r','o',0 };
+        size_t write_cch = 5 < (size_t)cchMaxBuffChars ? 5 : (size_t)cchMaxBuffChars;
+        if (!tt_mem_writable(pszBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
         return ux_copy_wstr(pszBuff, cchMaxBuffChars, aero) ? UX_S_OK : (HRESULT)0x8007007A;
     }
+    if (!tt_mem_writable(pszBuff, sizeof(WCHAR))) return UX_E_POINTER;
     pszBuff[0] = 0;
     return UX_E_PROP_NOT_FOUND;
 }
@@ -582,10 +587,13 @@ static WINAPI HRESULT tt_GetThemeSysString(HANDLE hTheme, int iStringID, LPWSTR 
 {
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!pszStringBuff || cchMaxStringChars <= 0) return UX_E_INVALIDARG;
-    if (!tt_mem_writable(pszStringBuff, (size_t)cchMaxStringChars * sizeof(WCHAR))) return UX_E_POINTER;
     static const WCHAR css[] = { 'N','o','r','m','a','l','C','o','l','o','r',0 };
-    if (iStringID == 1401 /* TMT_CSSNAME */ || iStringID == 1402 /* TMT_XMLNAME */)
+    if (iStringID == 1401 /* TMT_CSSNAME */ || iStringID == 1402 /* TMT_XMLNAME */) {
+        size_t write_cch = 12 < (size_t)cchMaxStringChars ? 12 : (size_t)cchMaxStringChars;
+        if (!tt_mem_writable(pszStringBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
         return ux_copy_wstr(pszStringBuff, cchMaxStringChars, css) ? UX_S_OK : (HRESULT)0x8007007A;
+    }
+    if (!tt_mem_writable(pszStringBuff, sizeof(WCHAR))) return UX_E_POINTER;
     pszStringBuff[0] = 0;
     return UX_E_PROP_NOT_FOUND;
 }
@@ -639,7 +647,7 @@ static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPar
         return UX_S_OK;
     }
     WORD code = 1 /* HTCLIENT */;
-    if (dwOptions & 0x0010u /* HTTB_RESIZINGBORDER */) {
+    if (dwOptions & 0x00F0u /* HTTB_RESIZINGBORDER */) {
         int b = 4;
         bool l = (dwOptions & 0x0010u) && ptTest.x < pRect->left + b;
         bool r = (dwOptions & 0x0040u) && ptTest.x >= pRect->right - b;
@@ -653,7 +661,8 @@ static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPar
         else if (r) code = 11 /* HTRIGHT */;
         else if (t) code = 12 /* HTTOP */;
         else if (bm) code = 15 /* HTBOTTOM */;
-    } else if (dwOptions & 0x0004u /* HTTB_CAPTION */) {
+    }
+    if (code == 1 && (dwOptions & 0x0004u /* HTTB_CAPTION */)) {
         code = 2 /* HTCAPTION */;
     }
     *pwHitTestCode = code;

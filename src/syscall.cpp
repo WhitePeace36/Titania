@@ -360,7 +360,6 @@ static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtUserArrangeIconicWindows", "user32", "ArrangeIconicWindows" },
     { "NtUserDisableThreadIme", "imm32", "ImmDisableIme" },
     { "NtUserDragObject", "user32", "DragObject" },
-    { "NtUserDrawCaptionTemp", "user32", "DrawCaptionTempW" },
     { "NtUserDrawMenuBarTemp", "user32", "DrawMenuBarTemp" },
     { "NtUserExcludeUpdateRgn", "user32", "ExcludeUpdateRgn" },
     { "NtUserGetInternalWindowPos", "user32", "GetInternalWindowPos" },
@@ -400,6 +399,7 @@ static BOOL (WINAPI *w32_EnumChildWindows)(HWND, w32_enum_cb_t, LPARAM);
 static BOOL (WINAPI *w32_EnumThreadWindows)(DWORD, w32_enum_cb_t, LPARAM);
 static HWND (WINAPI *w32_GetAncestor)(HWND, UINT);
 static HWND (WINAPI *w32_GetDesktopWindow)(void);
+static BOOL (WINAPI *w32_DrawCaptionTempW)(HWND, HDC, const void *, HANDLE, HANDLE, LPCWSTR, UINT);
 
 /* NtGdiCreateSolidBrush(color, hbr): 2 args on Windows (pops 8 bytes on i386), ignoring the second argument */
 static WINAPI HANDLE tt_NtGdiCreateSolidBrush(DWORD color, HANDLE hbr)
@@ -525,11 +525,33 @@ static WINAPI NTSTATUS tt_NtUserBuildHwndList(HANDLE desktop, HWND parent, BOOLE
     if (b.data != b.stack) free(b.data);
     return st;
 }
+/* NtUserDrawCaptionTemp(hwnd, hdc, rect, font, icon, str, flags): param 6 is UNICODE_STRING* in win32u */
+static WINAPI BOOL tt_NtUserDrawCaptionTemp(HWND hwnd, HDC hdc, const void *rect, HANDLE font, HANDLE icon,
+    const UNICODE_STRING *str, UINT flags)
+{
+    if (!w32_DrawCaptionTempW) return FALSE;
+    if (str && !tt_mem_readable(str, sizeof(UNICODE_STRING))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (str && str->Length && (!str->Buffer || !tt_mem_readable(str->Buffer, str->Length))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR sbuf[256];
+    const WCHAR *wstr = nullptr;
+    WCHAR *heap = nullptr;
+    if (!w32_us_to_wstr(str, false, sbuf, 256, &wstr, &heap)) return FALSE;
+    BOOL r = w32_DrawCaptionTempW(hwnd, hdc, rect, font, icon, wstr, flags);
+    free(heap);
+    return r;
+}
 extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *, int);
 static const struct { const char *nt; void *fn; } w32_adapters[] = {
     { "NtGdiCreateSolidBrush", (void *)tt_NtGdiCreateSolidBrush },
     { "NtUserSetMenu", (void *)tt_NtUserSetMenu },
     { "NtUserCallMsgFilter", (void *)tt_NtUserCallMsgFilter },
+    { "NtUserDrawCaptionTemp", (void *)tt_NtUserDrawCaptionTemp },
     { "NtUserFindWindowEx", (void *)tt_NtUserFindWindowEx },
     { "NtUserQueryWindow", (void *)tt_NtUserQueryWindow },
     { "NtUserBuildHwndList", (void *)tt_NtUserBuildHwndList },
@@ -625,6 +647,7 @@ void tt_win32u_init(void)
         w32_EnumThreadWindows = (BOOL (WINAPI *)(DWORD, w32_enum_cb_t, LPARAM))tt_builtin_lookup("user32", "EnumThreadWindows");
         w32_GetAncestor = (HWND (WINAPI *)(HWND, UINT))tt_builtin_lookup("user32", "GetAncestor");
         w32_GetDesktopWindow = (HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow");
+        w32_DrawCaptionTempW = (BOOL (WINAPI *)(HWND, HDC, const void *, HANDLE, HANDLE, LPCWSTR, UINT))tt_builtin_lookup("user32", "DrawCaptionTempW");
         for (const auto &f : w32_forward) {
             int i = w32_index(f.nt);
             void *fn = i >= 0 ? tt_builtin_lookup(f.dll, f.fn) : nullptr;

@@ -96,6 +96,7 @@ struct imc {
 struct imcc_block {
     uint32_t magic = 0x43434D49u; /* "IMCC" */
     uint32_t lock_count = 0;
+    bool destroyed = false;
     DWORD size = 0;
     void *data = nullptr;
 };
@@ -112,7 +113,9 @@ struct installed_ime {
 pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 imc default_imc;
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
+std::unordered_set<imc *> locked_imcs;   /* IMCs with active ImmLockIMC refs (may outlive ImmDestroyContext) */
 std::unordered_set<imcc_block *> live_imccs;
+std::unordered_set<imcc_block *> locked_imccs;
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
@@ -635,9 +638,10 @@ static WINAPI UINT tt_ImmGetIMEFileNameW(void *hkl, WCHAR *buf, UINT n)
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) name = it->second.filename;
     }
-    if (name.empty()) { if (buf && n) buf[0] = 0; return 0; }
+    if (name.empty()) { if (buf && n && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0; return 0; }
     if (!buf || n == 0) return (UINT)name.size();
     UINT copy = (UINT)std::min(name.size(), (size_t)(n - 1));
+    if (!tt_mem_writable(buf, ((size_t)copy + 1) * sizeof(WCHAR))) return 0;
     memcpy(buf, name.data(), copy * sizeof(WCHAR));
     buf[copy] = 0;
     return copy;
@@ -646,10 +650,11 @@ static WINAPI UINT tt_ImmGetIMEFileNameA(void *hkl, char *buf, UINT n)
 {
     WCHAR wbuf[260];
     UINT wlen = tt_ImmGetIMEFileNameW(hkl, wbuf, 260);
-    if (!wlen) { if (buf && n) buf[0] = 0; return 0; }
+    if (!wlen) { if (buf && n && tt_mem_writable(buf, 1)) buf[0] = 0; return 0; }
     std::string a = to_acp(std::u16string((const char16_t *)wbuf, wlen));
     if (!buf || n == 0) return (UINT)a.size();
     UINT copy = (UINT)std::min(a.size(), (size_t)(n - 1));
+    if (!tt_mem_writable(buf, (size_t)copy + 1)) return 0;
     memcpy(buf, a.data(), copy);
     buf[copy] = 0;
     return copy;
@@ -733,8 +738,8 @@ static WINAPI UINT tt_ImmGetDescriptionW(void *hkl, LPWSTR lpszDescription, UINT
         return 0;
     }
     if (!lpszDescription || uBufLen == 0) return (UINT)desc.size();
-    if (!tt_mem_writable(lpszDescription, (size_t)uBufLen * sizeof(WCHAR))) return 0;
     UINT copy = (UINT)std::min(desc.size(), (size_t)(uBufLen - 1));
+    if (!tt_mem_writable(lpszDescription, ((size_t)copy + 1) * sizeof(WCHAR))) return 0;
     memcpy(lpszDescription, desc.data(), copy * sizeof(WCHAR));
     lpszDescription[copy] = 0;
     return copy;
@@ -749,8 +754,8 @@ static WINAPI UINT tt_ImmGetDescriptionA(void *hkl, LPSTR lpszDescription, UINT 
     }
     std::string a = to_acp(desc);
     if (!lpszDescription || uBufLen == 0) return (UINT)a.size();
-    if (!tt_mem_writable(lpszDescription, uBufLen)) return 0;
     UINT copy = (UINT)std::min(a.size(), (size_t)(uBufLen - 1));
+    if (!tt_mem_writable(lpszDescription, (size_t)copy + 1)) return 0;
     memcpy(lpszDescription, a.data(), copy);
     lpszDescription[copy] = 0;
     return copy;
@@ -1186,13 +1191,18 @@ static WINAPI HANDLE tt_ImmDestroyIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return nullptr;
     imcc_block *b = (imcc_block *)hIMCC;
+    bool del_now = false;
     {
         tt::ScopedLock l(imm_lock);
         if (!live_imccs.erase(b)) return hIMCC;
+        b->destroyed = true;
+        if (b->lock_count == 0) del_now = true;
     }
-    free(b->data);
-    tt::kill_magic(b->magic);
-    delete b;
+    if (del_now) {
+        free(b->data);
+        tt::kill_magic(b->magic);
+        delete b;
+    }
     return nullptr; /* NULL indicates success per Windows/Wine */
 }
 
@@ -1203,6 +1213,7 @@ static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC)
     tt::ScopedLock l(imm_lock);
     if (!live_imccs.count(b)) return nullptr;
     b->lock_count++;
+    locked_imccs.insert(b);
     return b->data;
 }
 
@@ -1210,10 +1221,25 @@ static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return FALSE;
     imcc_block *b = (imcc_block *)hIMCC;
-    tt::ScopedLock l(imm_lock);
-    if (!live_imccs.count(b) || b->lock_count == 0) return FALSE;
-    b->lock_count--;
-    return b->lock_count > 0 ? TRUE : FALSE;
+    bool del_now = false;
+    BOOL still_locked = FALSE;
+    {
+        tt::ScopedLock l(imm_lock);
+        if ((!live_imccs.count(b) && !locked_imccs.count(b)) || b->lock_count == 0) return FALSE;
+        b->lock_count--;
+        if (b->lock_count == 0) {
+            locked_imccs.erase(b);
+            if (b->destroyed) del_now = true;
+        } else {
+            still_locked = TRUE;
+        }
+    }
+    if (del_now) {
+        free(b->data);
+        tt::kill_magic(b->magic);
+        delete b;
+    }
+    return still_locked;
 }
 
 static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
@@ -1221,7 +1247,7 @@ static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
     if (!hIMCC) return 0;
     imcc_block *b = (imcc_block *)hIMCC;
     tt::ScopedLock l(imm_lock);
-    return live_imccs.count(b) ? b->lock_count : 0;
+    return (live_imccs.count(b) || locked_imccs.count(b)) ? b->lock_count : 0;
 }
 
 static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC)
@@ -1229,7 +1255,7 @@ static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC)
     if (!hIMCC) return 0;
     imcc_block *b = (imcc_block *)hIMCC;
     tt::ScopedLock l(imm_lock);
-    return live_imccs.count(b) ? b->size : 0;
+    return (live_imccs.count(b) || locked_imccs.count(b)) ? b->size : 0;
 }
 
 static WINAPI HANDLE tt_ImmReSizeIMCC(HANDLE hIMCC, DWORD dwSize)
@@ -1253,6 +1279,10 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
     if (!c) return nullptr;
     tt::ScopedLock l(imm_lock);
     imc *p = c.get();
+    if (p != &default_imc) {
+        p->refs++; /* held until matching ImmUnlockIMC */
+        locked_imcs.insert(p);
+    }
     p->lock_count++;
     p->ic.hWnd = owner_of(p);
     p->ic.fOpen = p->open ? TRUE : FALSE;
@@ -1267,27 +1297,36 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
 
 static WINAPI BOOL tt_ImmUnlockIMC(void *himc)
 {
-    imc_ref c = ctx_of(himc);
-    if (!c) return FALSE;
-    tt::ScopedLock l(imm_lock);
-    imc *p = c.get();
-    if (p->lock_count == 0) return FALSE;
-    p->open = p->ic.fOpen != FALSE;
-    p->status_pos = p->ic.ptStatusWndPos;
-    p->conversion = p->ic.fdwConversion;
-    p->sentence = p->ic.fdwSentence;
-    p->cf = p->ic.cfCompForm;
-    memcpy(p->cand, p->ic.cfCandForm, sizeof p->cand);
-    p->lock_count--;
+    if (!himc) return FALSE;
+    imc *p = (imc *)himc;
+    imc *del = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (p != &default_imc && !live_imcs.count(p) && !locked_imcs.count(p)) return FALSE;
+        if (p->lock_count == 0) return FALSE;
+        p->open = p->ic.fOpen != FALSE;
+        p->status_pos = p->ic.ptStatusWndPos;
+        p->conversion = p->ic.fdwConversion;
+        p->sentence = p->ic.fdwSentence;
+        p->cf = p->ic.cfCompForm;
+        memcpy(p->cand, p->ic.cfCandForm, sizeof p->cand);
+        p->lock_count--;
+        if (p != &default_imc) {
+            if (p->lock_count == 0) locked_imcs.erase(p);
+            if (--p->refs == 0) del = p;
+        }
+    }
+    if (del) { tt::kill_magic(del->magic); delete del; }
     return TRUE;
 }
 
 static WINAPI DWORD tt_ImmGetIMCLockCount(void *himc)
 {
-    imc_ref c = ctx_of(himc);
-    if (!c) return 0;
+    if (!himc) return 0;
+    imc *p = (imc *)himc;
     tt::ScopedLock l(imm_lock);
-    return c->lock_count;
+    if (p != &default_imc && !live_imcs.count(p) && !locked_imcs.count(p)) return 0;
+    return p->lock_count;
 }
 
 static WINAPI HWND tt_ImmCreateSoftKeyboard(UINT uType, HWND hOwner, int x, int y)

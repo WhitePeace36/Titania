@@ -486,6 +486,8 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
     static_assert(sizeof(DEVMODEA_) == 156 && sizeof(DEVMODEW_) == 220, "DEVMODE layout");
     const DEVMODEA_ *a = (const DEVMODEA_ *)dmA_ptr;
     if (!a || !tt_mem_readable(a, 68) || a->dmSize < 68) return nullptr;
+    size_t avail = std::min<size_t>(a->dmSize, sizeof(DEVMODEA_));
+    if (!tt_mem_readable(a, avail)) return nullptr;
     typedef HANDLE (WINAPI *gph_t)(void);
     typedef void *(WINAPI *ha_t)(HANDLE, DWORD, SIZE_T);
     static void *s1, *s2;
@@ -508,19 +510,21 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
     w->dmScale = a->dmScale; w->dmCopies = a->dmCopies;
     w->dmDefaultSource = a->dmDefaultSource; w->dmPrintQuality = a->dmPrintQuality;
     w->dmColor = a->dmColor; w->dmDuplex = a->dmDuplex;
-    w->dmYResolution = a->dmYResolution; w->dmTTOption = a->dmTTOption; w->dmCollate = a->dmCollate;
-    if (a->dmSize >= offsetof(DEVMODEA_, dmFormName) + 32) {
+    w->dmYResolution = a->dmYResolution; w->dmTTOption = a->dmTTOption;
+    if (avail >= offsetof(DEVMODEA_, dmCollate) + sizeof(int16_t))
+        w->dmCollate = a->dmCollate;
+    if (avail >= offsetof(DEVMODEA_, dmFormName) + 32) {
         std::u16string fm = acp_to_u16(std::string(a->dmFormName, strnlen(a->dmFormName, 32)).c_str());
         size_t fc = std::min(fm.size(), (size_t)31);
         if (fc) memcpy(w->dmFormName, fm.data(), fc * sizeof(WCHAR));
     }
-    if (a->dmSize >= offsetof(DEVMODEA_, dmDisplayFrequency) + 4) {
+    if (avail >= offsetof(DEVMODEA_, dmDisplayFrequency) + 4) {
         w->dmLogPixels = a->dmLogPixels;
         w->dmBitsPerPel = a->dmBitsPerPel; w->dmPelsWidth = a->dmPelsWidth;
         w->dmPelsHeight = a->dmPelsHeight; w->dmDisplayFlags = a->dmDisplayFlags;
         w->dmDisplayFrequency = a->dmDisplayFrequency;
     }
-    if (a->dmSize >= sizeof(DEVMODEA_)) {
+    if (avail >= sizeof(DEVMODEA_)) {
         w->dmICMMethod = a->dmICMMethod; w->dmICMIntent = a->dmICMIntent;
         w->dmMediaType = a->dmMediaType; w->dmDitherType = a->dmDitherType;
         w->dmPanningWidth = a->dmPanningWidth; w->dmPanningHeight = a->dmPanningHeight;
@@ -696,10 +700,10 @@ static WINAPI BOOL tt_GetFontFileData(DWORD instance_id, DWORD file_index, uint6
     return FALSE;
 }
 
-static WINAPI BOOL tt_GetFontFileInfo(DWORD instance_id, DWORD unknown, void *info, DWORD size, DWORD *needed)
+static WINAPI BOOL tt_GetFontFileInfo(DWORD instance_id, DWORD unknown, void *info, SIZE_T size, SIZE_T *needed)
 {
     (void)instance_id; (void)unknown; (void)info; (void)size;
-    if (needed && tt_mem_writable(needed, sizeof(DWORD))) *needed = 0;
+    if (needed && tt_mem_writable(needed, sizeof(SIZE_T))) *needed = 0;
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }
@@ -775,6 +779,7 @@ static WINAPI BOOL tt_MirrorRgn(HWND hwnd, HGDIOBJ hrgn)
     if (!pGrd(hrgn, sz, data.data())) return FALSE;
     struct RDH_ { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; };
     const RDH_ *rdh = (const RDH_ *)data.data();
+    if (sz < sizeof(RDH_) || rdh->nCount > (sz - sizeof(RDH_)) / sizeof(RECT)) return FALSE;
     const RECT *rects = (const RECT *)(data.data() + sizeof(RDH_));
     HGDIOBJ acc = pCrr(0, 0, 0, 0);
     if (!acc) return FALSE;
