@@ -405,9 +405,39 @@ static void test_content_type(void)
     CHECK(hints(gl, 0) == want);
     ShowWindow(gl, SW_HIDE); pump_for(100); ShowWindow(gl, SW_SHOW); pump_for(200);
     CHECK(hints(gl, 0) == want);                        /* kept across hide/show (the surface stays) */
+    /* replace_surface hide/show: toplevel ctype moves to the fresh surface while vk_ctype stays valid on vk_surface */
+    {
+        int (WINAPI *pace)(HWND, int, LONGLONG *, int, void *, const LONGLONG *) =
+            (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPace");
+        LONGLONG dummy = 0;
+        if (pace && pace(gl, 3, &dummy, 1, NULL, NULL) == 0) {
+            ShowWindow(gl, SW_HIDE); pump_for(100); ShowWindow(gl, SW_SHOW); pump_for(200);
+            CHECK(hints(gl, 0) == want);
+            glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);
+            pump_for(100);
+        }
+    }
     wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(gl, dc);
     DestroyWindow(gl);
     CHECK(hints(gl, 0) == -1);
+    /* child GL window also propagates content type to its toplevel and child subsurface */
+    HWND pgl = CreateWindowExW(0, L"WlHints", L"glchildct", WS_POPUP | WS_VISIBLE, 50, 50, 200, 160, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND cgl = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 0, 0, 200, 160, pgl, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(200);
+    CHECK(hints(pgl, 0) == 0);
+    HDC cdc = GetDC(cgl);
+    int cpf = ChoosePixelFormat(cdc, &pfd);
+    if (cpf > 0 && SetPixelFormat(cdc, cpf, &pfd)) {
+        HGLRC crc = wglCreateContext(cdc);
+        if (crc && wglMakeCurrent(cdc, crc)) {
+            glClearColor(0, 0.5f, 1, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
+            pump_for(150);
+            CHECK(hints(pgl, 0) == want);
+            wglMakeCurrent(NULL, NULL); wglDeleteContext(crc);
+        } else if (crc) wglDeleteContext(crc);
+    }
+    ReleaseDC(cgl, cdc);
+    DestroyWindow(pgl);
     pump_for(100);
 }
 
@@ -462,6 +492,80 @@ static void test_gl_pointer(BOOL nowarp)
     wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(g, dc);
     DestroyWindow(g);
     pump_for(100);
+    /* BDO Run 8 sibling: map_pointer + app_to_surface with non-zero content_y (menu bar + GL vk_surface) */
+    if (!nowarp) {
+        HMENU mb = CreateMenu();
+        AppendMenuW(mb, MF_STRING, 1, L"File");
+        HWND mw = CreateWindowExW(0, L"WlHints", L"glmenu", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, mb, GetModuleHandleW(NULL), NULL);
+        pump_for(300);
+        SetForegroundWindow(mw);
+        HDC mdc = GetDC(mw);
+        int mpf = ChoosePixelFormat(mdc, &pfd);
+        SetPixelFormat(mdc, mpf, &pfd);
+        HGLRC mrc = wglCreateContext(mdc);
+        if (mrc && wglMakeCurrent(mdc, mrc)) {
+            glClearColor(0.1f, 0.3f, 0.6f, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(mdc);
+            pump_for(200);
+            POINT co = { 0, 0 }; ClientToScreen(mw, &co);
+            RECT wr; GetWindowRect(mw, &wr);
+            int menu_h = (int)(co.y - wr.top);
+            CHECK(menu_h > 0);
+            if (menu_h > 0) {
+                /* Over the menu bar (ww->surface, y < menu_h): must NOT subtract vk_y into negative coords */
+                CHECK(fake(0, wr.left + 80, wr.top + menu_h / 2));
+                CHECK(wait_pos(wr.left + 80, wr.top + menu_h / 2, 2000));
+                /* Over the GL client area (ww->vk_surface, y >= menu_h): must ADD vk_y so screen & client coords match */
+                reset_counts();
+                CHECK(fake(0, wr.left + 100, wr.top + menu_h + 40));
+                CHECK(wait_pos(wr.left + 100, wr.top + menu_h + 40, 2000));
+                pump_for(50);
+                CHECK(last_move_hwnd == mw && last_move.x == 100 && last_move.y == 40);
+                /* SetCursorPos warp inside the client area lands at exact pixel and relative motion continues from there */
+                CHECK(SetCursorPos(wr.left + 150, wr.top + menu_h + 60) && wait_warps_done(2000));
+                pump_for(100);
+                CHECK(fake(1, 5, 5));
+                CHECK(wait_pos(wr.left + 155, wr.top + menu_h + 65, 2000));
+            }
+            wglMakeCurrent(NULL, NULL); wglDeleteContext(mrc);
+        } else if (mrc) wglDeleteContext(mrc);
+        ReleaseDC(mw, mdc);
+        DestroyWindow(mw);
+        pump_for(100);
+
+        /* BDO Run 8 P1: child GL window with WS_BORDER has empty input region on its subsurface, so pointer
+         * events pass through to parent ww->surface and hit-test cleanly at exact child client coords (even after move). */
+        HWND cp = CreateWindowExW(0, L"WlHints", L"glchildptr", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        HWND cc = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 20, 30, 120, 80, cp, NULL, GetModuleHandleW(NULL), NULL);
+        pump_for(300);
+        SetForegroundWindow(cp);
+        HDC cdc = GetDC(cc);
+        int cpf = ChoosePixelFormat(cdc, &pfd);
+        SetPixelFormat(cdc, cpf, &pfd);
+        HGLRC crc = wglCreateContext(cdc);
+        if (crc && wglMakeCurrent(cdc, crc)) {
+            glClearColor(0.0f, 0.5f, 1.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
+            pump_for(200);
+            RECT pr; GetWindowRect(cp, &pr);
+            reset_counts();
+            CHECK(fake(0, pr.left + 21, pr.top + 31));   /* child (20,30) + 1px WS_BORDER -> client (0,0) */
+            CHECK(wait_pos(pr.left + 21, pr.top + 31, 2000));
+            pump_for(50);
+            CHECK(last_move_hwnd == cc && last_move.x == 0 && last_move.y == 0);
+            /* Move child to (50, 60) -> client origin (51, 61) */
+            CHECK(MoveWindow(cc, 50, 60, 120, 80, TRUE));
+            glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
+            pump_for(150);
+            reset_counts();
+            CHECK(fake(0, pr.left + 51, pr.top + 61));
+            CHECK(wait_pos(pr.left + 51, pr.top + 61, 2000));
+            pump_for(50);
+            CHECK(last_move_hwnd == cc && last_move.x == 0 && last_move.y == 0);
+            wglMakeCurrent(NULL, NULL); wglDeleteContext(crc);
+        } else if (crc) wglDeleteContext(crc);
+        ReleaseDC(cc, cdc);
+        DestroyWindow(cp);
+        pump_for(100);
+    }
     if (!nowarp) test_cursor_focus_and_resize();
 }
 
@@ -1070,11 +1174,45 @@ static void test_proto_reshow(void)
             expect("vpgfs mapped=1 content_src=0");
             ChangeDisplaySettingsW(NULL, 0);
         }
+        /* Rapid GL swaps: verify throttled vk_surface presentation feedback + vk_surface content-type lifecycle */
+        for (int i = 0; i < 20; i++) { glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(vdc); }
+        pump_for(150);
         wglMakeCurrent(NULL, NULL); wglDeleteContext(vrc);
     }
     ReleaseDC(vpg, vdc);
     DestroyWindow(vpg);
     pump_for(100);
+    /* BDO Run 8 P1: WS_CHILD | WS_BORDER GL subsurface protocol lifecycle under WAYLAND_DEBUG/wlproto.py */
+    {
+        HWND cp = CreateWindowExW(0, L"WlHints", L"glchildtop", WS_POPUP | WS_VISIBLE, 0, 0, 200, 160, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        HWND cc = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 0, 0, 200, 160, cp, NULL, GetModuleHandleW(NULL), NULL);
+        pump_for(300);
+        HDC cdc = GetDC(cc);
+        int cpf = ChoosePixelFormat(cdc, &vpfd);
+        SetPixelFormat(cdc, cpf, &vpfd);
+        HGLRC crc = wglCreateContext(cdc);
+        if (crc && wglMakeCurrent(cdc, crc)) {
+            glClearColor(0.0f, 0.5f, 1.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
+            /* Unbound SwapBuffers on child GL subsurface */
+            wglMakeCurrent(NULL, NULL);
+            SwapBuffers(cdc);
+            pump_for(100);
+            MoveWindow(cc, 20, 30, 120, 90, TRUE);
+            pump_for(50);
+            wglMakeCurrent(cdc, crc);
+            glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
+            ShowWindow(cc, SW_HIDE); pump_for(50);
+            SwapBuffers(cdc);
+            ShowWindow(cc, SW_SHOW); pump_for(50);
+            glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
+            pump_for(100);
+            expect("glchildtop mapped=1 content_src=0");
+            wglMakeCurrent(NULL, NULL); wglDeleteContext(crc);
+        } else if (crc) wglDeleteContext(crc);
+        ReleaseDC(cc, cdc);
+        DestroyWindow(cp);
+        pump_for(100);
+    }
 }
 
 /* owned windows: the parent the compositor uses is the owner's current toplevel, whenever both are

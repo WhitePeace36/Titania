@@ -120,6 +120,32 @@ int main(int argc, char **argv)
         printf("%d frames\nOPENGL PRESENT OK\n", frames);
         wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "childshot")) {
+        /* BDO Run 8 visual check: 200x200 white WS_POPUP parent + 200x200 WS_CHILD|WS_BORDER blue GL child */
+        wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(w, dc); DestroyWindow(w);
+        HWND p = CreateWindowExA(0, "TitaniaGL", "gl childshot", WS_POPUP | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        HWND c = CreateWindowExA(0, "TitaniaGL", "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_BORDER,
+                                 0, 0, 200, 200, p, NULL, GetModuleHandleA(NULL), NULL);
+        pump();
+        HDC pdc = GetDC(p); RECT pr = { 0, 0, 200, 200 };
+        FillRect(pdc, &pr, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        ReleaseDC(p, pdc);
+        HDC cdc = GetDC(c);
+        PIXELFORMATDESCRIPTOR cpfd = { sizeof cpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        int cfmt = ChoosePixelFormat(cdc, &cpfd);
+        SetPixelFormat(cdc, cfmt, &cpfd);
+        HGLRC crc = wglCreateContext(cdc);
+        wglMakeCurrent(cdc, crc);
+        DWORD end = GetTickCount() + 2000;
+        while (GetTickCount() < end) {
+            glViewport(0, 0, 198, 198);
+            glClearColor(0, 0.5f, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
+            SwapBuffers(cdc); pump();
+        }
+        wglMakeCurrent(NULL, NULL); wglDeleteContext(crc); ReleaseDC(c, cdc); DestroyWindow(p);
+        printf("OPENGL CHILDSHOT OK\n");
+        return 0;
+    }
     glViewport(0, 0, 256, 256);
     glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -458,6 +484,132 @@ int main(int argc, char **argv)
         if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
         CHECK(wglDeleteContext(rrc));
         ReleaseDC(rw, rdc);
+    }
+
+    /* ---- BDO Run 8 P1 regression: WS_CHILD OpenGL windows get positioned subsurfaces (WS_BORDER
+     * 1px inset, MoveWindow/resize, unbound SwapBuffers, multi-child without collision, hide/show
+     * without 100 ms stall, SetParent reparenting, concurrent SwapBuffers + DestroyWindow(child)) */
+    {
+        HWND p1 = CreateWindowExA(0, "TitaniaGL", "gl child parent1", WS_POPUP | WS_VISIBLE, 0, 0, 240, 200, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        HWND p2 = CreateWindowExA(0, "TitaniaGL", "gl child parent2", WS_POPUP | WS_VISIBLE, 260, 0, 240, 200, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(p1 && p2);
+        HWND c1 = CreateWindowExA(0, "TitaniaGL", "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_BORDER,
+                                  0, 0, 200, 160, p1, NULL, GetModuleHandleA(NULL), NULL);
+        HWND c2 = CreateWindowExA(0, "TitaniaGL", "", WS_CHILD | WS_VISIBLE,
+                                  160, 10, 60, 60, p1, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(c1 && c2);
+        pump();
+        /* Paint parent white (matching BDO CEFCLIENT) */
+        HDC p1dc = GetDC(p1); RECT p1r = { 0, 0, 240, 200 };
+        FillRect(p1dc, &p1r, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        ReleaseDC(p1, p1dc);
+
+        /* Verify WS_BORDER 1px client inset -> 198x158 at offset (1,1) relative to parent */
+        RECT cr1; GetClientRect(c1, &cr1);
+        POINT org1 = { 0, 0 }; MapWindowPoints(c1, p1, &org1, 1);
+        CHECK(cr1.right == 198 && cr1.bottom == 158 && org1.x == 1 && org1.y == 1);
+
+        HDC dc1 = GetDC(c1), dc2 = GetDC(c2);
+        PIXELFORMATDESCRIPTOR cpfd = { sizeof cpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        int cf1 = ChoosePixelFormat(dc1, &cpfd), cf2 = ChoosePixelFormat(dc2, &cpfd);
+        CHECK(cf1 > 0 && SetPixelFormat(dc1, cf1, &cpfd));
+        CHECK(cf2 > 0 && SetPixelFormat(dc2, cf2, &cpfd));
+        HGLRC rc1 = wglCreateContext(dc1), rc2 = wglCreateContext(dc2);
+        CHECK(rc1 && rc2);
+
+        /* Render solid blue on c1, solid red on c2: two sibling child GL windows do not collide */
+        CHECK(wglMakeCurrent(dc1, rc1));
+        glViewport(0, 0, 198, 158);
+        glClearColor(0.0f, 0.5f, 1.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(pixel_is(0, 0, 0, 128, 255) && pixel_is(197, 157, 0, 128, 255));
+        CHECK(SwapBuffers(dc1)); pump();
+
+        /* Unbound SwapBuffers on child GL window (CEF3 ScopedGLContext pattern) */
+        CHECK(wglMakeCurrent(NULL, NULL) && wglGetCurrentContext() == NULL);
+        CHECK(SwapBuffers(dc1));
+        CHECK(wglGetCurrentContext() == NULL);
+        pump();
+
+        /* Second sibling child GL window renders independently */
+        CHECK(wglMakeCurrent(dc2, rc2));
+        glViewport(0, 0, 60, 60);
+        glClearColor(1.0f, 0.0f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(pixel_is(30, 30, 255, 0, 0));
+        CHECK(SwapBuffers(dc2)); pump();
+
+        /* Move & resize c1 -> client rect 118x88 at offset (21, 31) */
+        CHECK(MoveWindow(c1, 20, 30, 120, 90, TRUE));
+        pump();
+        GetClientRect(c1, &cr1);
+        org1.x = 0; org1.y = 0; MapWindowPoints(c1, p1, &org1, 1);
+        CHECK(cr1.right == 118 && cr1.bottom == 88 && org1.x == 21 && org1.y == 31);
+        CHECK(wglMakeCurrent(dc1, rc1));
+        glViewport(0, 0, 118, 88);
+        glClearColor(0.0f, 1.0f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(pixel_is(117, 87, 0, 255, 0));
+        CHECK(SwapBuffers(dc1)); pump();
+
+        /* Hiding child GL window: 15 swaps at interval 1 must NOT stall on compositor frame callbacks */
+        CHECK(pSwapInterval(1));
+        ShowWindow(c1, SW_HIDE); pump();
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 15; i++) {
+            glClearColor(0.0f, 1.0f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(SwapBuffers(dc1));
+        }
+        QueryPerformanceCounter(&t1);
+        double ch_hidden_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+        printf("15 hidden child swaps at interval 1: %.1f ms\n", ch_hidden_ms);
+        CHECK(ch_hidden_ms < 500.0);
+        ShowWindow(c1, SW_SHOW); pump();
+        CHECK(pSwapInterval(0));
+        glClearColor(0.0f, 1.0f, 1.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(pixel_is(10, 10, 0, 255, 255));
+        CHECK(SwapBuffers(dc1)); pump();
+
+        /* Reparent c1 to p2: continues rendering cleanly */
+        CHECK(SetParent(c1, p2) == p1);
+        CHECK(MoveWindow(c1, 10, 15, 100, 80, TRUE));
+        pump();
+        glViewport(0, 0, 98, 78);
+        glClearColor(1.0f, 1.0f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(pixel_is(97, 77, 255, 255, 0));
+        CHECK(SwapBuffers(dc1)); pump();
+
+        CHECK(wglMakeCurrent(NULL, NULL));
+        CHECK(wglDeleteContext(rc2));
+        CHECK(wglDeleteContext(rc1));
+        ReleaseDC(c2, dc2);
+        ReleaseDC(c1, dc1);
+        CHECK(DestroyWindow(c2));
+        CHECK(DestroyWindow(c1));
+        CHECK(DestroyWindow(p2));
+        CHECK(DestroyWindow(p1));
+    }
+
+    /* Concurrent SwapBuffers + DestroyWindow on a child GL window (interval 0 & 1, no UAF/protocol error) */
+    for (int iter = 0; iter < 4; iter++) {
+        HWND rp = CreateWindowExA(0, "TitaniaGL", "gl child race", WS_POPUP | WS_VISIBLE, 0, 0, 140, 140, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        HWND rcw = CreateWindowExA(0, "TitaniaGL", "", WS_CHILD | WS_VISIBLE | WS_BORDER, 5, 5, 128, 128, rp, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(rp && rcw);
+        pump();
+        HDC rdc = GetDC(rcw);
+        PIXELFORMATDESCRIPTOR rpfd = { sizeof rpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        int rfmt = ChoosePixelFormat(rdc, &rpfd);
+        CHECK(rfmt > 0 && SetPixelFormat(rdc, rfmt, &rpfd));
+        HGLRC rrc = wglCreateContext(rdc);
+        CHECK(rrc != NULL);
+        struct gl_race_ctx ctx = { rdc, rrc, iter & 1, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, gl_swap_race_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        for (int w_i = 0; w_i < 200 && !InterlockedCompareExchange(&ctx.ready, 0, 0); w_i++) Sleep(1);
+        Sleep(4);
+        CHECK(DestroyWindow(rcw));
+        InterlockedExchange(&ctx.stop, 1);
+        if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+        CHECK(wglDeleteContext(rrc));
+        ReleaseDC(rcw, rdc);
+        CHECK(DestroyWindow(rp));
     }
 
     if (!fails) printf("OPENGL OK\n");
