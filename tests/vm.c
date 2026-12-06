@@ -1994,6 +1994,442 @@ static void test_working_set(const char *self)
     VirtualFree(ws, 0, MEM_RELEASE); VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+/* Topic 367 (Batch 2): Windows-parity regression tests for VM, Sections & WriteWatch
+ * (A4, A24, A25, B7, C3, C5, C14). */
+typedef struct { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; } P367_OA;
+typedef struct { ULONGLONG Type; union { ULONGLONG ULong64; void *Pointer; SIZE_T Size; HANDLE Handle; ULONG ULong; }; } P367_EXTP;
+typedef struct { void *Lowest, *Highest; SIZE_T Alignment; } P367_AREQ;
+typedef struct { void *VirtualAddress; SIZE_T NumberOfBytes; } P367_RANGE;
+typedef struct { ULONG_PTR Offset; ULONG_PTR Flags; } P367_CFG_INFO;
+typedef struct {
+    ULONG NumberOfEntries;
+    ULONG Reserved;
+    ULONG *NumberOfEntriesProcessed;
+    P367_CFG_INFO *CallTargetInfo;
+    void *Section;
+    ULONGLONG FileOffset;
+} P367_CFG_LIST;
+typedef struct {
+    ULONG Attributes;
+    ACCESS_MASK GrantedAccess;
+    ULONG HandleCount;
+    ULONG PointerCount;
+    ULONG PagedPoolCharge;
+    ULONG NonPagedPoolCharge;
+    ULONG Reserved[3];
+    ULONG NameInfoSize;
+    ULONG TypeInfoSize;
+    ULONG SecurityDescriptorSize;
+    LARGE_INTEGER CreationTime;
+} P367_OBJ_BASIC;
+
+static void p367_arm_guard(void *gp)
+{
+    DWORD old = 0;
+    CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &old));
+}
+static ACCESS_MASK p367_granted(HANDLE h)
+{
+    typedef NTSTATUS (WINAPI *qo_fn)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    static qo_fn pQo;
+    if (!pQo) pQo = (qo_fn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    P367_OBJ_BASIC bi;
+    memset(&bi, 0xCC, sizeof bi);
+    ULONG ret = 0;
+    CHECK(pQo && pQo(h, 0 /* ObjectBasicInformation */, &bi, sizeof bi, &ret) == 0);
+    return bi.GrantedAccess;
+}
+
+static void test_parity_vm_sections_ww(void)
+{
+    const ULONG ST_AV = 0xC0000005u, ST_GUARD = 0x80000001u, ST_INV_H = 0xC0000008u,
+                ST_DENIED = 0xC0000022u, ST_TYPE = 0xC0000024u;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE kb = LoadLibraryA("kernelbase.dll");
+    typedef NTSTATUS (WINAPI *alloc_ex_fn)(HANDLE, void **, SIZE_T *, ULONG, ULONG, const P367_EXTP *, ULONG);
+    typedef NTSTATUS (WINAPI *csec_fn)(HANDLE *, ACCESS_MASK, const P367_OA *, const LARGE_INTEGER *, ULONG, ULONG, HANDLE);
+    typedef NTSTATUS (WINAPI *csec_ex_fn)(HANDLE *, ACCESS_MASK, const P367_OA *, const LARGE_INTEGER *, ULONG, ULONG, HANDLE, const P367_EXTP *, ULONG);
+    typedef NTSTATUS (WINAPI *osec_fn)(HANDLE *, ACCESS_MASK, const P367_OA *);
+    typedef NTSTATUS (WINAPI *map_fn)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, const LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *map_ex_fn)(HANDLE, HANDLE, void **, const LARGE_INTEGER *, SIZE_T *, ULONG, ULONG, const P367_EXTP *, ULONG);
+    typedef NTSTATUS (WINAPI *unmap_fn)(HANDLE, void *);
+    typedef NTSTATUS (WINAPI *unmap_ex_fn)(HANDLE, void *, ULONG);
+    typedef NTSTATUS (WINAPI *lock_fn)(HANDLE, void **, SIZE_T *, ULONG);
+    typedef NTSTATUS (WINAPI *flush_fn)(HANDLE, void **, SIZE_T *, void *);
+    typedef NTSTATUS (WINAPI *setvm_fn)(HANDLE, ULONG, ULONG_PTR, void *, void *, ULONG);
+    typedef NTSTATUS (WINAPI *gww_fn)(HANDLE, ULONG, void *, SIZE_T, void **, ULONG_PTR *, ULONG *);
+    typedef NTSTATUS (WINAPI *rww_fn)(HANDLE, void *, SIZE_T);
+    typedef HANDLE (WINAPI *cfm2_fn)(HANDLE, void *, ULONG, ULONG, ULONG, ULONG64, LPCWSTR, P367_EXTP *, ULONG);
+
+    alloc_ex_fn pAllocEx = (alloc_ex_fn)(void *)GetProcAddress(nt, "NtAllocateVirtualMemoryEx");
+    csec_fn pCreateSec = (csec_fn)(void *)GetProcAddress(nt, "NtCreateSection");
+    csec_ex_fn pCreateSecEx = (csec_ex_fn)(void *)GetProcAddress(nt, "NtCreateSectionEx");
+    osec_fn pOpenSec = (osec_fn)(void *)GetProcAddress(nt, "NtOpenSection");
+    map_fn pMap = (map_fn)(void *)GetProcAddress(nt, "NtMapViewOfSection");
+    map_ex_fn pMapEx = (map_ex_fn)(void *)GetProcAddress(nt, "NtMapViewOfSectionEx");
+    unmap_fn pUnmap = (unmap_fn)(void *)GetProcAddress(nt, "NtUnmapViewOfSection");
+    unmap_ex_fn pUnmapEx = (unmap_ex_fn)(void *)GetProcAddress(nt, "NtUnmapViewOfSectionEx");
+    lock_fn pLock = (lock_fn)(void *)GetProcAddress(nt, "NtLockVirtualMemory");
+    lock_fn pUnlock = (lock_fn)(void *)GetProcAddress(nt, "NtUnlockVirtualMemory");
+    flush_fn pFlush = (flush_fn)(void *)GetProcAddress(nt, "NtFlushVirtualMemory");
+    setvm_fn pSetVm = (setvm_fn)(void *)GetProcAddress(nt, "NtSetInformationVirtualMemory");
+    gww_fn pGetWw = (gww_fn)(void *)GetProcAddress(nt, "NtGetWriteWatch");
+    rww_fn pResetWw = (rww_fn)(void *)GetProcAddress(nt, "NtResetWriteWatch");
+    cfm2_fn pCfm2 = kb ? (cfm2_fn)(void *)GetProcAddress(kb, "CreateFileMapping2") : NULL;
+    CHECK(pAllocEx && pCreateSec && pCreateSecEx && pOpenSec && pMap && pMapEx &&
+          pUnmap && pUnmapEx && pLock && pUnlock && pFlush && pSetVm && pGetWw && pResetWw && pCfm2);
+    if (!(pAllocEx && pCreateSec && pCreateSecEx && pOpenSec && pMap && pMapEx &&
+          pUnmap && pUnmapEx && pLock && pUnlock && pFlush && pSetVm && pGetWw && pResetWw && pCfm2))
+        return;
+
+    HANDLE self = GetCurrentProcess();
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE proc_q = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(ev && proc_q);
+
+    BYTE *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    BYTE *gp = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(ro && gp);
+    DWORD oldp = 0;
+    CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
+#ifdef _WIN64
+    void *kern_ptr = (void *)(ULONG_PTR)0x7FFFFFFF0000ULL;
+    void *vsys_ptr = (void *)(ULONG_PTR)0xFFFFFFFFFF600000ULL;
+#else
+    void *kern_ptr = (void *)(ULONG_PTR)0xFFFFF000U;
+    void *vsys_ptr = (void *)(ULONG_PTR)0xFFFFE000U;
+#endif
+    void *bad_ptr = (void *)(ULONG_PTR)0x100;
+
+    /* ---- A4: NtAllocateVirtualMemory / Ex pointer probes ---- */
+    {
+        void *b = NULL; SIZE_T sz = 0x1000;
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, (void **)bad_ptr, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, &b, 0, (SIZE_T *)bad_ptr, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, (void **)ro, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, &b, 0, (SIZE_T *)ro, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, (void **)kern_ptr, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, &b, 0, (SIZE_T *)vsys_ptr, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, (void **)gp, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, &b, 0, (SIZE_T *)gp, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_GUARD);
+
+        /* Self-overlapping MEM_COMMIT removing write access on *base/*size must not fault */
+        BYTE *selfpg = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(selfpg != NULL);
+        if (selfpg) {
+            void **pb = (void **)selfpg;
+            SIZE_T *ps = (SIZE_T *)(selfpg + 16);
+            *pb = selfpg; *ps = 4096;
+            CHECK_EQ((ULONG)pNtAllocateVirtualMemory(self, pb, 0, ps, MEM_COMMIT, PAGE_READONLY), ST_AV);
+            VirtualFree(selfpg, 0, MEM_RELEASE);
+        }
+
+        /* NtAllocateVirtualMemoryEx: bad base, size, params[], ADDR_REQ* */
+        b = NULL; sz = 0x1000;
+        CHECK_EQ((ULONG)pAllocEx(self, (void **)ro, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, NULL, 0), ST_AV);
+        CHECK_EQ((ULONG)pAllocEx(self, &b, (SIZE_T *)kern_ptr, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, NULL, 0), ST_AV);
+        CHECK_EQ((ULONG)pAllocEx(self, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, (const P367_EXTP *)bad_ptr, 1), ST_AV);
+        CHECK_EQ((ULONG)pAllocEx(self, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, (const P367_EXTP *)kern_ptr, 1), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pAllocEx(self, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, (const P367_EXTP *)gp, 1), ST_GUARD);
+        P367_EXTP ep; memset(&ep, 0, sizeof ep);
+        ep.Type = 1; ep.Pointer = bad_ptr;
+        CHECK_EQ((ULONG)pAllocEx(self, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ep, 1), ST_AV);
+        ep.Pointer = kern_ptr;
+        CHECK_EQ((ULONG)pAllocEx(self, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ep, 1), ST_AV);
+        p367_arm_guard(gp);
+        ep.Pointer = gp;
+        CHECK_EQ((ULONG)pAllocEx(self, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ep, 1), ST_GUARD);
+    }
+
+    /* ---- A4: NtCreateSection{,Ex} & NtOpenSection pointer probes ---- */
+    {
+        HANDLE h = NULL;
+        LARGE_INTEGER maxsz; maxsz.QuadPart = 0x10000;
+        CHECK_EQ((ULONG)pCreateSec((HANDLE *)bad_ptr, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        CHECK_EQ((ULONG)pCreateSec((HANDLE *)ro, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        CHECK_EQ((ULONG)pCreateSec((HANDLE *)kern_ptr, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pCreateSec((HANDLE *)gp, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_GUARD);
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, NULL, (const LARGE_INTEGER *)bad_ptr, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, NULL, (const LARGE_INTEGER *)kern_ptr, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, NULL, (const LARGE_INTEGER *)gp, PAGE_READWRITE, SEC_COMMIT, NULL), ST_GUARD);
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, (const P367_OA *)bad_ptr, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, (const P367_OA *)kern_ptr, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, (const P367_OA *)gp, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_GUARD);
+
+        P367_OA oa_bad_on = { sizeof(P367_OA), NULL, (UNICODE_STRING *)bad_ptr, 0, NULL, NULL };
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_bad_on, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        UNICODE_STRING u_bad_buf = { 16, 16, (PWSTR)bad_ptr };
+        P367_OA oa_bad_buf = { sizeof(P367_OA), NULL, &u_bad_buf, 0, NULL, NULL };
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_bad_buf, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        P367_OA oa_bad_sd = { sizeof(P367_OA), NULL, NULL, 0, bad_ptr, NULL };
+        CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_bad_sd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
+        CHECK_EQ((ULONG)pCreateSecEx(&h, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL, (const P367_EXTP *)bad_ptr, 1), ST_AV);
+
+        /* NtOpenSection: guard + kernel + non-KnownDll bad ObjectName/Buffer */
+        const WCHAR nm[] = L"\\BaseNamedObjects\\tt_p367_probe_sec";
+        UNICODE_STRING u_nm = { sizeof nm - 2, sizeof nm, (PWSTR)nm };
+        P367_OA oa_nm = { sizeof oa_nm, NULL, &u_nm, 0, NULL, NULL };
+        CHECK_EQ((ULONG)pOpenSec((HANDLE *)ro, SECTION_MAP_READ, &oa_nm), ST_AV);
+        CHECK_EQ((ULONG)pOpenSec((HANDLE *)kern_ptr, SECTION_MAP_READ, &oa_nm), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pOpenSec((HANDLE *)gp, SECTION_MAP_READ, &oa_nm), ST_GUARD);
+        CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, (const P367_OA *)kern_ptr), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, (const P367_OA *)gp), ST_GUARD);
+        CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, &oa_bad_on), ST_AV);
+        CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, &oa_bad_buf), ST_AV);
+    }
+
+    /* ---- A4: NtMapViewOfSection{,Ex} pointer probes ---- */
+    {
+        HANDLE sec = NULL; LARGE_INTEGER maxsz; maxsz.QuadPart = 0x10000;
+        CHECK_EQ(pCreateSec(&sec, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), 0);
+        void *vb = NULL; SIZE_T vsz = 0; LARGE_INTEGER off; off.QuadPart = 0;
+        CHECK_EQ((ULONG)pMap(sec, self, (void **)bad_ptr, 0, 0, &off, &vsz, 1, 0, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pMap(sec, self, (void **)ro, 0, 0, &off, &vsz, 1, 0, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pMap(sec, self, &vb, 0, 0, &off, (SIZE_T *)ro, 1, 0, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pMap(sec, self, &vb, 0, 0, (const LARGE_INTEGER *)bad_ptr, &vsz, 1, 0, PAGE_READWRITE), ST_AV);
+        CHECK_EQ((ULONG)pMap(sec, self, &vb, 0, 0, (const LARGE_INTEGER *)kern_ptr, &vsz, 1, 0, PAGE_READWRITE), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pMap(sec, self, (void **)gp, 0, 0, &off, &vsz, 1, 0, PAGE_READWRITE), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pMap(sec, self, &vb, 0, 0, &off, (SIZE_T *)gp, 1, 0, PAGE_READWRITE), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pMap(sec, self, &vb, 0, 0, (const LARGE_INTEGER *)gp, &vsz, 1, 0, PAGE_READWRITE), ST_GUARD);
+
+        CHECK_EQ((ULONG)pMapEx(sec, self, (void **)ro, &off, &vsz, 0, PAGE_READWRITE, NULL, 0), ST_AV);
+        CHECK_EQ((ULONG)pMapEx(sec, self, &vb, (const LARGE_INTEGER *)kern_ptr, &vsz, 0, PAGE_READWRITE, NULL, 0), ST_AV);
+        CHECK_EQ((ULONG)pMapEx(sec, self, &vb, &off, &vsz, 0, PAGE_READWRITE, (const P367_EXTP *)bad_ptr, 1), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pMapEx(sec, self, &vb, &off, &vsz, 0, PAGE_READWRITE, (const P367_EXTP *)gp, 1), ST_GUARD);
+        CloseHandle(sec);
+    }
+
+    /* ---- A24 & A25: NtLock/Unlock/FlushVM, NtSetInformationVirtualMemory, WorkingSet, NtGetWriteWatch ---- */
+    {
+        void *b = NULL; SIZE_T sz = 0x1000; ULONG_PTR iosb[2] = { 0, 0 };
+        CHECK_EQ((ULONG)pLock(self, (void **)kern_ptr, &sz, 1), ST_AV);
+        CHECK_EQ((ULONG)pLock(self, (void **)vsys_ptr, &sz, 1), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pLock(self, (void **)gp, &sz, 1), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pUnlock(self, &b, (SIZE_T *)gp, 1), ST_GUARD);
+        CHECK_EQ((ULONG)pUnlock(self, (void **)kern_ptr, &sz, 1), ST_AV);
+        CHECK_EQ((ULONG)pFlush(self, (void **)kern_ptr, &sz, iosb), ST_AV);
+        CHECK_EQ((ULONG)pFlush(self, &b, &sz, kern_ptr), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pFlush(self, &b, &sz, gp), ST_GUARD);
+
+        /* NtQueryVirtualMemory(MemoryWorkingSetInformation): guard + kernel */
+        SIZE_T ret = 0;
+        CHECK_EQ((ULONG)pNtQueryVirtualMemory(self, NULL, 1, kern_ptr, 64, &ret), ST_AV);
+        CHECK_EQ((ULONG)pNtQueryVirtualMemory(self, NULL, 1, vsys_ptr, 64, &ret), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pNtQueryVirtualMemory(self, NULL, 1, gp, 64, &ret), ST_GUARD);
+        BYTE wsbuf[64];
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pNtQueryVirtualMemory(self, NULL, 1, wsbuf, sizeof wsbuf, (SIZE_T *)gp), ST_GUARD);
+
+        /* NtSetInformationVirtualMemory (classes 0, 1, 2): guard + kernel */
+        ULONG zero = 0;
+        P367_RANGE rng = { ro, 4096 };
+        CHECK_EQ((ULONG)pSetVm(self, 0, 1, &rng, kern_ptr, sizeof(ULONG)), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pSetVm(self, 0, 1, &rng, gp, sizeof(ULONG)), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pSetVm(self, 1, 1, gp, &zero, sizeof(ULONG)), ST_GUARD);
+        CHECK_EQ((ULONG)pSetVm(self, 1, 1, kern_ptr, &zero, sizeof(ULONG)), ST_AV);
+        P367_CFG_INFO ci = { 0, 1 };
+        ULONG proc_cnt = 0;
+        P367_CFG_LIST cl = { 1, 0, &proc_cnt, &ci, NULL, 0 };
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pSetVm(self, 2, 1, &rng, gp, sizeof cl), ST_GUARD);
+        cl.NumberOfEntriesProcessed = (ULONG *)gp;
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pSetVm(self, 2, 1, &rng, &cl, sizeof cl), ST_GUARD);
+        cl.NumberOfEntriesProcessed = &proc_cnt;
+        cl.CallTargetInfo = (P367_CFG_INFO *)kern_ptr;
+        CHECK_EQ((ULONG)pSetVm(self, 2, 1, &rng, &cl, sizeof cl), ST_AV);
+
+        /* NtGetWriteWatch: guard + kernel + RO */
+        void *ww_addrs[4]; ULONG_PTR ww_cnt = 4; ULONG ww_gran = 0;
+        CHECK_EQ((ULONG)pGetWw(self, 0, ro, 4096, ww_addrs, (ULONG_PTR *)kern_ptr, &ww_gran), ST_AV);
+        CHECK_EQ((ULONG)pGetWw(self, 0, ro, 4096, ww_addrs, &ww_cnt, (ULONG *)vsys_ptr), ST_AV);
+        CHECK_EQ((ULONG)pGetWw(self, 0, ro, 4096, (void **)ro, &ww_cnt, &ww_gran), ST_AV);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pGetWw(self, 0, ro, 4096, ww_addrs, (ULONG_PTR *)gp, &ww_gran), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pGetWw(self, 0, ro, 4096, ww_addrs, &ww_cnt, (ULONG *)gp), ST_GUARD);
+        p367_arm_guard(gp);
+        CHECK_EQ((ULONG)pGetWw(self, 0, ro, 4096, (void **)gp, &ww_cnt, &ww_gran), ST_GUARD);
+    }
+
+    /* ---- B7: Section handle access rights tracking & enforcement (0 != unrestricted) ---- */
+    {
+        LARGE_INTEGER maxsz; maxsz.QuadPart = 0x10000;
+        const WCHAR snm[] = L"\\BaseNamedObjects\\tt_p367_sec_b7";
+        UNICODE_STRING us_nm = { sizeof snm - 2, sizeof snm, (PWSTR)snm };
+        P367_OA oa = { sizeof oa, NULL, &us_nm, 0, NULL, NULL };
+
+        /* 1. NtCreateSection with desired_access == 0 -> tracked empty (GrantedAccess == 0) */
+        HANDLE s0 = NULL;
+        CHECK_EQ(pCreateSec(&s0, 0, &oa, &maxsz, PAGE_EXECUTE_READWRITE, SEC_COMMIT, NULL), 0);
+        CHECK(s0 != NULL);
+        if (s0) {
+            CHECK_EQ(p367_granted(s0), 0);
+            void *v = NULL; SIZE_T vsz = 0;
+            CHECK_EQ((ULONG)pMap(s0, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_READONLY), ST_DENIED);
+            CHECK_EQ((ULONG)pMap(s0, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_WRITECOPY), ST_DENIED);
+            CHECK_EQ((ULONG)pMap(s0, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_READWRITE), ST_DENIED);
+            SetLastError(0); CHECK(!MapViewOfFile(s0, FILE_MAP_READ, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(!MapViewOfFile(s0, FILE_MAP_COPY, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(!MapViewOfFile(s0, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(!MapViewOfFile(s0, 0, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+
+            /* 2. NtOpenSection with 0 and SECTION_QUERY only */
+            HANDLE o0 = NULL, oq = NULL;
+            CHECK_EQ(pOpenSec(&o0, 0, &oa), 0);
+            if (o0) {
+                CHECK_EQ(p367_granted(o0), 0);
+                v = NULL; vsz = 0;
+                CHECK_EQ((ULONG)pMap(o0, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_READONLY), ST_DENIED);
+                CloseHandle(o0);
+            }
+            CHECK_EQ(pOpenSec(&oq, SECTION_QUERY, &oa), 0);
+            if (oq) {
+                CHECK_EQ(p367_granted(oq), SECTION_QUERY);
+                v = NULL; vsz = 0;
+                CHECK_EQ((ULONG)pMap(oq, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_READONLY), ST_DENIED);
+                CHECK_EQ((ULONG)pMap(oq, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_WRITECOPY), ST_DENIED);
+                SetLastError(0); CHECK(!MapViewOfFile(oq, FILE_MAP_COPY, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(oq);
+            }
+
+            /* 3. OpenFileMappingW with 0, FILE_MAP_COPY, and FILE_MAP_EXECUTE|FILE_MAP_READ */
+            HANDLE m0 = OpenFileMappingW(0, FALSE, L"Global\\tt_p367_sec_b7");
+            CHECK(m0 != NULL);
+            if (m0) {
+                CHECK_EQ(p367_granted(m0), 0);
+                SetLastError(0); CHECK(!MapViewOfFile(m0, FILE_MAP_READ, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                SetLastError(0); CHECK(!MapViewOfFile(m0, FILE_MAP_COPY, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(m0);
+            }
+            HANDLE mc = OpenFileMappingW(FILE_MAP_COPY, FALSE, L"Global\\tt_p367_sec_b7");
+            CHECK(mc != NULL);
+            if (mc) {
+                void *vc = MapViewOfFile(mc, FILE_MAP_COPY, 0, 0, 0);
+                CHECK(vc != NULL);
+                if (vc) UnmapViewOfFile(vc);
+                SetLastError(0); CHECK(!MapViewOfFile(mc, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(mc);
+            }
+            HANDLE mx = OpenFileMappingW(FILE_MAP_EXECUTE | FILE_MAP_READ, FALSE, L"Global\\tt_p367_sec_b7");
+            CHECK(mx != NULL);
+            if (mx) {
+                void *vx = MapViewOfFile(mx, FILE_MAP_EXECUTE | FILE_MAP_READ, 0, 0, 0);
+                CHECK(vx != NULL);
+                if (vx) UnmapViewOfFile(vx);
+                SetLastError(0); CHECK(!MapViewOfFile(mx, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(mx);
+            }
+            CloseHandle(s0);
+        }
+
+        /* 4. CreateFileMapping2 with 0 vs FILE_MAP_READ */
+        HANDLE c2_0 = pCfm2(INVALID_HANDLE_VALUE, NULL, 0, PAGE_READWRITE, SEC_COMMIT, 0x10000, NULL, NULL, 0);
+        CHECK(c2_0 != NULL);
+        if (c2_0) {
+            CHECK_EQ(p367_granted(c2_0), 0);
+            SetLastError(0); CHECK(!MapViewOfFile(c2_0, FILE_MAP_READ, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(c2_0);
+        }
+        HANDLE c2_r = pCfm2(INVALID_HANDLE_VALUE, NULL, FILE_MAP_READ, PAGE_READWRITE, SEC_COMMIT, 0x10000, NULL, NULL, 0);
+        CHECK(c2_r != NULL);
+        if (c2_r) {
+            void *vr = MapViewOfFile(c2_r, FILE_MAP_READ, 0, 0, 0);
+            CHECK(vr != NULL);
+            if (vr) UnmapViewOfFile(vr);
+            SetLastError(0); CHECK(!MapViewOfFile(c2_r, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(c2_r);
+        }
+    }
+
+    /* ---- C3, C5, C14: Pseudo-handles (-1/-2/-4/-5/-6) & wrong-type handles -> STATUS_OBJECT_TYPE_MISMATCH ---- */
+    {
+        const HANDLE all_pseudos[] = { (HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6, ev };
+        const HANDLE non_proc[] = { (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-4, (HANDLE)(LONG_PTR)-5, (HANDLE)(LONG_PTR)-6, ev };
+        const HANDLE bad_h = (HANDLE)(ULONG_PTR)0xdead0;
+        HANDLE sec = NULL; LARGE_INTEGER maxsz; maxsz.QuadPart = 0x10000;
+        CHECK_EQ(pCreateSec(&sec, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), 0);
+
+        /* C3: NtCreateSection file + RootDirectory, NtMapViewOfSection{,Ex} sec */
+        for (size_t i = 0; i < sizeof all_pseudos / sizeof all_pseudos[0]; i++) {
+            HANDLE h = NULL;
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, NULL, &maxsz, PAGE_READONLY, SEC_COMMIT, all_pseudos[i]), ST_TYPE);
+            CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE, all_pseudos[i]), ST_TYPE);
+            UNICODE_STRING u_rel = { 6, 8, (PWSTR)L"foo" };
+            P367_OA oa_r = { sizeof oa_r, all_pseudos[i], &u_rel, 0, NULL, NULL };
+            CHECK_EQ((ULONG)pOpenSec(&h, SECTION_MAP_READ, &oa_r), ST_TYPE);
+            void *vb = NULL; SIZE_T vsz = 0;
+            CHECK_EQ((ULONG)pMap(all_pseudos[i], self, &vb, 0, 0, NULL, &vsz, 1, 0, PAGE_READONLY), ST_TYPE);
+            CHECK_EQ((ULONG)pMapEx(all_pseudos[i], self, &vb, NULL, &vsz, 0, PAGE_READONLY, NULL, 0), ST_TYPE);
+        }
+
+        /* C5 & C14: process handle across all VM, section-map/unmap, and WriteWatch Nt* syscalls */
+        for (size_t i = 0; i < sizeof non_proc / sizeof non_proc[0]; i++) {
+            HANDLE hp = non_proc[i];
+            void *b = NULL; SIZE_T sz = 0x1000; ULONG_PTR iosb[2] = { 0, 0 };
+            CHECK_EQ((ULONG)pNtAllocateVirtualMemory(hp, &b, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_TYPE);
+            CHECK_EQ((ULONG)pAllocEx(hp, &b, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, NULL, 0), ST_TYPE);
+            CHECK_EQ((ULONG)pMap(sec, hp, &b, 0, 0, NULL, &sz, 1, 0, PAGE_READWRITE), ST_TYPE);
+            CHECK_EQ((ULONG)pMapEx(sec, hp, &b, NULL, &sz, 0, PAGE_READWRITE, NULL, 0), ST_TYPE);
+            CHECK_EQ((ULONG)pUnmap(hp, ro), ST_TYPE);
+            CHECK_EQ((ULONG)pUnmapEx(hp, ro, 0), ST_TYPE);
+            b = ro; sz = 4096;
+            CHECK_EQ((ULONG)pLock(hp, &b, &sz, 1), ST_TYPE);
+            CHECK_EQ((ULONG)pUnlock(hp, &b, &sz, 1), ST_TYPE);
+            CHECK_EQ((ULONG)pFlush(hp, &b, &sz, iosb), ST_TYPE);
+            ULONG zero = 0; P367_RANGE rng = { ro, 4096 };
+            CHECK_EQ((ULONG)pSetVm(hp, 0, 1, &rng, &zero, sizeof zero), ST_TYPE);
+            CHECK_EQ((ULONG)pSetVm(hp, 1, 1, &rng, &zero, sizeof zero), ST_TYPE);
+            P367_CFG_LIST cl = { 0, 0, NULL, NULL, NULL, 0 };
+            CHECK_EQ((ULONG)pSetVm(hp, 2, 1, &rng, &cl, sizeof cl), ST_TYPE);
+            void *ww_addrs[2]; ULONG_PTR ww_cnt = 2; ULONG ww_gran = 0;
+            CHECK_EQ((ULONG)pGetWw(hp, 0, ro, 4096, ww_addrs, &ww_cnt, &ww_gran), ST_TYPE);
+            CHECK_EQ((ULONG)pResetWw(hp, ro, 4096), ST_TYPE);
+        }
+
+        /* Invalid handle -> STATUS_INVALID_HANDLE; process lacking PROCESS_VM_OPERATION -> STATUS_ACCESS_DENIED */
+        {
+            void *b = NULL; SIZE_T sz = 0x1000; ULONG_PTR iosb[2] = { 0, 0 };
+            CHECK_EQ((ULONG)pNtAllocateVirtualMemory(bad_h, &b, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_INV_H);
+            CHECK_EQ((ULONG)pNtAllocateVirtualMemory(proc_q, &b, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), ST_DENIED);
+            CHECK_EQ((ULONG)pMap(sec, proc_q, &b, 0, 0, NULL, &sz, 1, 0, PAGE_READWRITE), ST_DENIED);
+            CHECK_EQ((ULONG)pUnmap(proc_q, ro), ST_DENIED);
+            b = ro; sz = 4096;
+            CHECK_EQ((ULONG)pLock(proc_q, &b, &sz, 1), ST_DENIED);
+            CHECK_EQ((ULONG)pFlush(proc_q, &b, &sz, iosb), ST_DENIED);
+            void *ww_addrs[2]; ULONG_PTR ww_cnt = 2; ULONG ww_gran = 0;
+            CHECK_EQ((ULONG)pGetWw(bad_h, 0, ro, 4096, ww_addrs, &ww_cnt, &ww_gran), ST_INV_H);
+            CHECK_EQ((ULONG)pGetWw(proc_q, 0, ro, 4096, ww_addrs, &ww_cnt, &ww_gran), ST_DENIED);
+            CHECK_EQ((ULONG)pResetWw(bad_h, ro, 4096), ST_INV_H);
+            CHECK_EQ((ULONG)pResetWw(proc_q, ro, 4096), ST_DENIED);
+        }
+        CloseHandle(sec);
+    }
+
+    VirtualFree(ro, 0, MEM_RELEASE);
+    VirtualFree(gp, 0, MEM_RELEASE);
+    CloseHandle(proc_q);
+    CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -2028,6 +2464,7 @@ int main(int argc, char **argv)
     test_sec_reserve_ntmap();
     test_flush_icache();
     test_working_set(argv[0]);
+    test_parity_vm_sections_ww();
 #ifdef _WIN64
     test_sec_reserve_query_cost();
 #endif
