@@ -962,6 +962,446 @@ static void dhcp_api(void)
 #endif
 }
 
+/* ------------------------------------------------------------------ Topic 427: dnsapi & iphlpapi v2 tests */
+
+static volatile LONG custom_alloc_calls, custom_realloc_calls, custom_free_calls;
+static void *WINAPI test_dns_alloc(DWORD sz) { InterlockedIncrement(&custom_alloc_calls); return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz ? sz : 1); }
+static void *WINAPI test_dns_realloc(void *p, DWORD sz) { InterlockedIncrement(&custom_realloc_calls); return HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, p, sz ? sz : 1); }
+static void WINAPI test_dns_free(void *p) { InterlockedIncrement(&custom_free_calls); HeapFree(GetProcessHeap(), 0, p); }
+
+typedef struct { DWORD ipAddress; DWORD Priority; } T427_DNS_SRV_INFO;
+typedef struct { char *pszAdapterGuidName; char *pszDomain; PIP4_ARRAY pIPAddresses; PIP4_ARRAY pIPSubnetMasks; DWORD InfoFlags; DWORD cServerCount; T427_DNS_SRV_INFO aipServers[1]; } T427_DNS_ADAPTER_INFO;
+typedef struct { char *pszPrimaryDomainName; DWORD cNameCount; char *aSearchListNames[1]; } T427_DNS_SEARCH_INFO;
+typedef struct { T427_DNS_SEARCH_INFO *pSearchInformation; DWORD cAdapterCount; T427_DNS_ADAPTER_INFO *aAdapterInfoList[1]; } T427_DNS_NET_INFO;
+typedef struct { DWORD ipAddress; DWORD subnetMask; } T427_DNS_IP_INFO;
+
+static void test_dnsapi_427(void)
+{
+    HMODULE d = LoadLibraryA("dnsapi.dll");
+    CHECK(d != NULL);
+    if (!d) return;
+
+    PDNS_RECORD (WINAPI *alloc_rec)(WORD) = (void *)GetProcAddress(d, "DnsAllocateRecord");
+    void *(WINAPI *api_alloc)(DWORD) = (void *)GetProcAddress(d, "DnsApiAlloc");
+    void *(WINAPI *api_alloc0)(DWORD) = (void *)GetProcAddress(d, "DnsApiAllocZero");
+    void *(WINAPI *api_realloc)(void *, DWORD) = (void *)GetProcAddress(d, "DnsApiRealloc");
+    void (WINAPI *api_free)(void *) = (void *)GetProcAddress(d, "DnsApiFree");
+    void (WINAPI *heap_reset)(void *, void *, void *) = (void *)GetProcAddress(d, "DnsApiHeapReset");
+    void (WINAPI *dfree)(void *, DNS_FREE_TYPE) = (void *)GetProcAddress(d, "DnsFree");
+    DWORD (WINAPI *buf_len)(const void *, DWORD, int, int) = (void *)GetProcAddress(d, "DnsGetBufferLengthForStringCopy");
+    DWORD (WINAPI *copy_str_ex)(void *, const void *, DWORD, int, int) = (void *)GetProcAddress(d, "DnsCopyStringEx");
+    char *(WINAPI *create_str)(const char *, DWORD) = (void *)GetProcAddress(d, "DnsCreateStringCopy");
+    char *(WINAPI *create_std)(const char *, DWORD, DWORD) = (void *)GetProcAddress(d, "DnsCreateStandardDnsNameCopy");
+    DWORD (WINAPI *downcase)(char *, DWORD, const char *, DWORD) = (void *)GetProcAddress(d, "DnsDowncaseDnsNameLabel");
+    char *(WINAPI *create_rev)(DWORD) = (void *)GetProcAddress(d, "DnsCreateReverseNameStringForIpAddress");
+    char *(WINAPI *write_rev)(char *, DWORD) = (void *)GetProcAddress(d, "DnsWriteReverseNameStringForIpAddress");
+    char *(WINAPI *v6_to_str)(char *, const BYTE *) = (void *)GetProcAddress(d, "DnsIpv6AddressToString");
+    BOOL (WINAPI *str_to_v6)(BYTE *, const char *, DWORD) = (void *)GetProcAddress(d, "DnsIpv6StringToAddress");
+    BOOL (WINAPI *is_mb)(WORD) = (void *)GetProcAddress(d, "DnsIsAMailboxType");
+    BYTE (WINAPI *is_rcode)(LONG) = (void *)GetProcAddress(d, "DnsIsStatusRcode");
+    BOOL (WINAPI *str_cnt_ok)(WORD, WORD) = (void *)GetProcAddress(d, "DnsIsStringCountValidForTextType");
+    LONG (WINAPI *map_rcode)(BYTE) = (void *)GetProcAddress(d, "DnsMapRcodeToStatus");
+    const char *(WINAPI *status_str)(LONG) = (void *)GetProcAddress(d, "DnsStatusString");
+    DWORD (WINAPI *cmp_ex_a)(const char *, const char *, DWORD) = (void *)GetProcAddress(d, "DnsNameCompareEx_A");
+    DWORD (WINAPI *cmp_ex_w)(const WCHAR *, const WCHAR *, DWORD) = (void *)GetProcAddress(d, "DnsNameCompareEx_W");
+    DWORD (WINAPI *cmp_ex_u)(const char *, const char *, DWORD) = (void *)GetProcAddress(d, "DnsNameCompareEx_UTF8");
+    LONG (WINAPI *val_or_ip)(const WCHAR *, int) = (void *)GetProcAddress(d, "DnsValidateNameOrIp_TempW");
+    const char *(WINAPI *str_for_type)(WORD) = (void *)GetProcAddress(d, "DnsRecordStringForType");
+    const char *(WINAPI *str_for_wtype)(WORD) = (void *)GetProcAddress(d, "DnsRecordStringForWritableType");
+    WORD (WINAPI *type_for_name)(const char *, DWORD) = (void *)GetProcAddress(d, "DnsRecordTypeForName");
+    CHECK(alloc_rec && api_alloc && api_alloc0 && api_realloc && api_free && heap_reset && dfree);
+    CHECK(buf_len && copy_str_ex && create_str && create_std && downcase && create_rev && write_rev);
+    CHECK(v6_to_str && str_to_v6 && is_mb && is_rcode && str_cnt_ok && map_rcode && status_str);
+    CHECK(cmp_ex_a && cmp_ex_w && cmp_ex_u && val_or_ip && str_for_type && str_for_wtype && type_for_name);
+    if (!alloc_rec || !heap_reset || !buf_len || !copy_str_ex || !v6_to_str || !str_to_v6 || !cmp_ex_w) return;
+
+    /* DnsAllocateRecord + DnsApiAlloc/Realloc/Free + DnsApiHeapReset */
+    PDNS_RECORD r = alloc_rec(16);
+    CHECK(r != NULL && r->wDataLength == 16 && r->pNext == NULL);
+    dfree(r, DnsFreeRecordList);
+
+    custom_alloc_calls = custom_realloc_calls = custom_free_calls = 0;
+    heap_reset(test_dns_alloc, test_dns_realloc, test_dns_free);
+    char *p = (char *)api_alloc(32);
+    CHECK(p != NULL && custom_alloc_calls == 1);
+    if (p) {
+        memcpy(p, "hello", 6);
+        /* Resetting heap after allocation must still realloc/free p via the original custom heap */
+        heap_reset(NULL, NULL, NULL);
+        p = (char *)api_realloc(p, 64);
+        CHECK(p != NULL && !strcmp(p, "hello") && custom_realloc_calls == 1);
+        api_free(p);
+        CHECK(custom_free_calls == 1);
+    } else {
+        heap_reset(NULL, NULL, NULL);
+    }
+    char *p2 = (char *)api_alloc0(16);
+    CHECK(p2 != NULL && p2[0] == 0 && custom_alloc_calls == 1);
+    api_free(p2);
+
+    /* String/name/IPv6/reverse helpers */
+    CHECK(buf_len("abc", 0, DnsCharSetUtf8, DnsCharSetUnicode) == 8);
+    CHECK(buf_len(L"abc", 0, DnsCharSetUnicode, DnsCharSetUtf8) == 4);
+    CHECK(buf_len(NULL, 0, DnsCharSetUtf8, DnsCharSetUnicode) == 0);
+    WCHAR wbuf[16];
+    CHECK(copy_str_ex(wbuf, "Test", 0, DnsCharSetUtf8, DnsCharSetUnicode) == 8 && !wcscmp(wbuf, L"Test"));
+    char abuf[64];
+    CHECK(copy_str_ex(abuf, L"Test", 2, DnsCharSetUnicode, DnsCharSetUtf8) == 2 && !strcmp(abuf, "Te"));
+    char *sc = create_str("HelloWorld", 5);
+    CHECK(sc != NULL && !strcmp(sc, "Hello"));
+    dfree(sc, DnsFreeFlat);
+    char *sn = create_std("  Example.COM  ", 0, 0);
+    CHECK(sn != NULL && !strcmp(sn, "Example.COM"));
+    dfree(sn, DnsFreeFlat);
+    CHECK(create_std("bad..name", 0, 0) == NULL);
+    CHECK(downcase(abuf, sizeof abuf, "MyLabel-01", 0) == 10 && !strcmp(abuf, "mylabel-01"));
+    CHECK(downcase(abuf, 4, "MyLabel", 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+
+    char *rev = create_rev(htonl(0x7F000001));
+    CHECK(rev != NULL && !strcmp(rev, "1.0.0.127.in-addr.arpa."));
+    dfree(rev, DnsFreeFlat);
+    char *rev_end = write_rev(abuf, htonl(0x0A141E28));
+    CHECK(rev_end == abuf + strlen("40.30.20.10.in-addr.arpa.") && !strcmp(abuf, "40.30.20.10.in-addr.arpa."));
+
+    BYTE v6[16];
+    memset(v6, 0, sizeof v6);
+    CHECK(str_to_v6(v6, "2001:db8::1", 0) && v6[0] == 0x20 && v6[1] == 0x01 && v6[15] == 1);
+    CHECK(!str_to_v6(v6, "not-an-ipv6", 0));
+    char *v6_end = v6_to_str(abuf, v6);
+    CHECK(v6_end != NULL && !strcmp(abuf, "2001:db8::1"));
+
+    /* Types / rcodes / status / name comparisons / validate-or-ip */
+    CHECK(is_mb(DNS_TYPE_MB) && is_mb(DNS_TYPE_MG) && is_mb(DNS_TYPE_MR) && is_mb(DNS_TYPE_MINFO) && !is_mb(DNS_TYPE_A));
+    CHECK(map_rcode(0) == 0 && map_rcode(3) == DNS_ERROR_RCODE_NAME_ERROR && map_rcode(5) == DNS_ERROR_RCODE_REFUSED);
+    CHECK(is_rcode(DNS_ERROR_RCODE_NAME_ERROR) == 3 && is_rcode(0) == 0 && is_rcode(ERROR_INVALID_PARAMETER) == 0);
+    CHECK(str_cnt_ok(DNS_TYPE_HINFO, 2) && !str_cnt_ok(DNS_TYPE_HINFO, 1) && str_cnt_ok(DNS_TYPE_TEXT, 3) && !str_cnt_ok(DNS_TYPE_TEXT, 0) && !str_cnt_ok(DNS_TYPE_A, 1));
+    CHECK(status_str(DNS_ERROR_RCODE_NAME_ERROR) && strstr(status_str(DNS_ERROR_RCODE_NAME_ERROR), "NAME_ERROR"));
+    CHECK(cmp_ex_w(L"example.com", L"EXAMPLE.COM.", 0) == 1);
+    CHECK(cmp_ex_w(L"example.com", L"sub.example.com", 0) == 2);
+    CHECK(cmp_ex_w(L"sub.example.com", L"example.com", 0) == 3);
+    CHECK(cmp_ex_a("a.com", "b.com", 0) == 0);
+    CHECK(cmp_ex_u(NULL, "a.com", 0) == 4);
+    CHECK(cmp_ex_w(L"a.com..", L"a.com", 0) == 4 && cmp_ex_w(L"", L"", 0) == 4);
+    DWORD (WINAPI *wins_flag)(const char *, DWORD) = (void *)GetProcAddress(d, "DnsWinsRecordFlagForString");
+    char long64[65]; memset(long64, 'A', 64); long64[64] = '\0';
+    CHECK(wins_flag && wins_flag("LOCAL", 0) == 0x00010000u && wins_flag(long64, 0) == 0);
+    PDNS_SERVICE_INSTANCE (WINAPI *svc_ctor)(PCWSTR, PCWSTR, PIP4_ADDRESS, PIP6_ADDRESS, WORD, WORD, WORD, DWORD, PCWSTR *, PCWSTR *) = (void *)GetProcAddress(d, "DnsServiceConstructInstance");
+    PDNS_SERVICE_INSTANCE (WINAPI *svc_copy)(PDNS_SERVICE_INSTANCE) = (void *)GetProcAddress(d, "DnsServiceCopyInstance");
+    void (WINAPI *svc_free)(PDNS_SERVICE_INSTANCE) = (void *)GetProcAddress(d, "DnsServiceFreeInstance");
+    if (svc_ctor && svc_copy && svc_free) {
+        PDNS_SERVICE_INSTANCE si0 = svc_ctor(L"inst._http._tcp.local", L"host.local", NULL, NULL, 8080, 1, 2, 0, NULL, NULL);
+        CHECK(si0 != NULL);
+        if (si0) {
+            si0->dwInterfaceIndex = 7;
+            PDNS_SERVICE_INSTANCE si1 = svc_copy(si0);
+            CHECK(si1 != NULL && si1->wPort == 8080 && si1->dwInterfaceIndex == 7 && !wcscmp(si1->pszInstanceName, L"inst._http._tcp.local"));
+            svc_free(si1);
+            svc_free(si0);
+        }
+    }
+    CHECK(val_or_ip(L"127.0.0.1", DnsNameDomain) == 0 && val_or_ip(L"::1", DnsNameDomain) == 0 && val_or_ip(L"example.com", DnsNameDomain) == 0 && val_or_ip(L"bad..name", DnsNameDomain) != 0);
+    CHECK(!strcmp(str_for_type(DNS_TYPE_AAAA), "AAAA") && !strcmp(str_for_type(DNS_TYPE_ANY), "ANY"));
+    CHECK(!strcmp(str_for_wtype(DNS_TYPE_SRV), "SRV") && str_for_wtype(DNS_TYPE_ANY) == NULL);
+    CHECK(type_for_name("srv", 0) == DNS_TYPE_SRV && type_for_name("AAAA", 4) == DNS_TYPE_AAAA && type_for_name("TYPE28", 0) == DNS_TYPE_AAAA && type_for_name("NO_SUCH", 0) == 0);
+
+    /* System/network/search/adapter info */
+    char *(WINAPI *get_hn_a)(void) = (void *)GetProcAddress(d, "DnsGetHostName_A");
+    WCHAR *(WINAPI *get_hn_w)(void) = (void *)GetProcAddress(d, "DnsGetHostName_W");
+    char *(WINAPI *get_hn_u)(void) = (void *)GetProcAddress(d, "DnsGetHostName_UTF8");
+    WCHAR *(WINAPI *get_dom)(void) = (void *)GetProcAddress(d, "DnsGetDomainName");
+    DWORD (WINAPI *get_srvs)(PIP4_ARRAY *) = (void *)GetProcAddress(d, "DnsGetDnsServerList");
+    DWORD (WINAPI *get_ips)(PIP4_ARRAY *) = (void *)GetProcAddress(d, "DnsGetIpAddressList");
+    DWORD (WINAPI *get_ipinfos)(T427_DNS_IP_INFO **) = (void *)GetProcAddress(d, "DnsGetIpAddressInfoList");
+    T427_DNS_SEARCH_INFO *(WINAPI *get_search)(void) = (void *)GetProcAddress(d, "DnsGetSearchInformation");
+    void (WINAPI *free_search)(T427_DNS_SEARCH_INFO *) = (void *)GetProcAddress(d, "DnsFreeSearchInformation");
+    T427_DNS_NET_INFO *(WINAPI *get_net)(void) = (void *)GetProcAddress(d, "DnsGetNetworkInformation");
+    void (WINAPI *free_net)(T427_DNS_NET_INFO *) = (void *)GetProcAddress(d, "DnsFreeNetworkInformation");
+    void (WINAPI *free_adp)(T427_DNS_ADAPTER_INFO *) = (void *)GetProcAddress(d, "DnsFreeAdapterInformation");
+    LONG (WINAPI *find_az)(const char *, DWORD, void *, T427_DNS_NET_INFO **) = (void *)GetProcAddress(d, "DnsFindAuthoritativeZone");
+    DWORD (WINAPI *last_upd_ip)(void) = (void *)GetProcAddress(d, "DnsGetLastServerUpdateIP");
+    CHECK(get_hn_a && get_hn_w && get_hn_u && get_dom && get_srvs && get_ips && get_ipinfos && get_search && free_search && get_net && free_net && free_adp && find_az && last_upd_ip);
+    if (get_hn_a && get_hn_w && get_hn_u && get_dom) {
+        char *ha = get_hn_a(), *hu = get_hn_u();
+        WCHAR *hw = get_hn_w(), *dm = get_dom();
+        CHECK(ha && ha[0] && hu && hu[0] && hw && hw[0] && dm != NULL);
+        dfree(ha, DnsFreeFlat); dfree(hu, DnsFreeFlat); dfree(hw, DnsFreeFlat); dfree(dm, DnsFreeFlat);
+    }
+    if (get_srvs && get_ips && get_ipinfos) {
+        PIP4_ARRAY srvs = NULL, ips = NULL;
+        T427_DNS_IP_INFO *ipis = NULL;
+        DWORD ns = get_srvs(&srvs), ni = get_ips(&ips), nii = get_ipinfos(&ipis);
+        CHECK(srvs != NULL && srvs->AddrCount == ns);
+        CHECK(ips != NULL && ni >= 1 && ips->AddrCount == ni);
+        CHECK(ipis != NULL && nii == ni && ipis[0].ipAddress == ips->AddrArray[0]);
+        dfree(srvs, DnsFreeFlat); dfree(ips, DnsFreeFlat); dfree(ipis, DnsFreeFlat);
+    }
+    if (get_search && free_search && get_net && free_net && free_adp && find_az && last_upd_ip) {
+        T427_DNS_SEARCH_INFO *si = get_search();
+        CHECK(si != NULL && si->pszPrimaryDomainName != NULL);
+        free_search(si);
+        T427_DNS_NET_INFO *ni = get_net();
+        CHECK(ni != NULL && ni->pSearchInformation != NULL && ni->cAdapterCount >= 1 && ni->aAdapterInfoList[0]->pszAdapterGuidName != NULL);
+        free_net(ni);
+        free_adp(NULL);
+        T427_DNS_NET_INFO *faz = NULL;
+        CHECK(find_az("localhost", DNS_QUERY_NO_WIRE_QUERY, NULL, &faz) == 0 && faz != NULL && faz->cAdapterCount == 1);
+        CHECK(last_upd_ip() != 0);
+        free_net(faz);
+        CHECK(find_az(NULL, 0, NULL, &faz) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* Dynamic registration, policy, record-set & async/DHCP helpers */
+    BOOL (WINAPI *en_dyn)(const WCHAR *) = (void *)GetProcAddress(d, "DnsEnableDynamicRegistration");
+    BOOL (WINAPI *dis_dyn)(const WCHAR *) = (void *)GetProcAddress(d, "DnsDisableDynamicRegistration");
+    BOOL (WINAPI *is_dyn)(const WCHAR *) = (void *)GetProcAddress(d, "DnsIsDynamicRegistrationEnabled");
+    BOOL (WINAPI *en_adp)(const WCHAR *) = (void *)GetProcAddress(d, "DnsEnableAdapterDomainNameRegistration");
+    BOOL (WINAPI *dis_adp)(const WCHAR *) = (void *)GetProcAddress(d, "DnsDisableAdapterDomainNameRegistration");
+    BOOL (WINAPI *is_adp)(const WCHAR *) = (void *)GetProcAddress(d, "DnsIsAdapterDomainNameRegistrationEnabled");
+    DWORD (WINAPI *get_max)(const WCHAR *) = (void *)GetProcAddress(d, "DnsGetMaxNumberOfAddressesToRegister");
+    DWORD (WINAPI *set_max)(const WCHAR *, DWORD) = (void *)GetProcAddress(d, "DnsSetMaxNumberOfAddressesToRegister");
+    DWORD (WINAPI *en_bnode)(void) = (void *)GetProcAddress(d, "DnsEnableBNodeResolverThread");
+    DWORD (WINAPI *dis_bnode)(void) = (void *)GetProcAddress(d, "DnsDisableBNodeResolverThread");
+    LONG (WINAPI *chk_col_w)(const WCHAR *, DWORD) = (void *)GetProcAddress(d, "DnsCheckNameCollision_W");
+    LONG (WINAPI *add_rs_w)(HANDLE, PDNS_RECORD, DWORD, void *, void *) = (void *)GetProcAddress(d, "DnsAddRecordSet_W");
+    LONG (WINAPI *mod_rs_w)(HANDLE, PDNS_RECORD, PDNS_RECORD, DWORD, void *, void *) = (void *)GetProcAddress(d, "DnsModifyRecordSet_W");
+    LONG (WINAPI *rep_rs_w)(PDNS_RECORD, DWORD, HANDLE, void *, void *) = (void *)GetProcAddress(d, "DnsReplaceRecordSet_W");
+    DWORD (WINAPI *areg_init)(const WCHAR *) = (void *)GetProcAddress(d, "DnsAsyncRegisterInit");
+    DWORD (WINAPI *areg_term)(void) = (void *)GetProcAddress(d, "DnsAsyncRegisterTerm");
+    DWORD (WINAPI *areg_w)(const WCHAR *, const WCHAR *, void *, DWORD, void *, DWORD, const WCHAR *, void *, void *, DWORD) = (void *)GetProcAddress(d, "DnsAsyncRegisterHostAddrs_W");
+    DWORD (WINAPI *dreg_init)(const WCHAR *, DWORD) = (void *)GetProcAddress(d, "DnsDhcpSrvRegisterInit");
+    DWORD (WINAPI *dreg_term)(void) = (void *)GetProcAddress(d, "DnsDhcpSrvRegisterTerm");
+    DWORD (WINAPI *dreg_w)(DWORD, const WCHAR *, DWORD, DWORD, void *, void *, void *, DWORD, HANDLE, DWORD, DWORD, DWORD) = (void *)GetProcAddress(d, "DnsDhcpSrvRegisterHostName_W");
+    CHECK(en_dyn && dis_dyn && is_dyn && en_adp && dis_adp && is_adp && get_max && set_max && en_bnode && dis_bnode);
+    CHECK(chk_col_w && add_rs_w && mod_rs_w && rep_rs_w && areg_init && areg_term && areg_w && dreg_init && dreg_term && dreg_w);
+    if (en_dyn && dis_dyn && is_dyn && en_adp && dis_adp && is_adp && get_max && set_max) {
+        CHECK(is_dyn(L"eth-test") && dis_dyn(L"eth-test") && !is_dyn(L"eth-test") && en_dyn(L"eth-test") && is_dyn(L"eth-test"));
+        CHECK(is_adp(L"eth-test") && dis_adp(L"eth-test") && !is_adp(L"eth-test") && en_adp(L"eth-test") && is_adp(L"eth-test"));
+        CHECK(get_max(L"eth-test") == 1 && set_max(L"eth-test", 4) == 0 && get_max(L"eth-test") == 4);
+        DWORD qv = 0, qsz = sizeof qv;
+        LONG (WINAPI *qcfg)(DWORD, DWORD, const WCHAR *, void *, void *, DWORD *) = (void *)GetProcAddress(d, "DnsQueryConfig");
+        CHECK(qcfg && qcfg(DnsConfigAddressRegistrationMaxCount, 0, L"eth-test", NULL, &qv, &qsz) == 0 && qv == 4);
+        CHECK(en_bnode() == 0 && dis_bnode() == 0);
+    }
+    if (chk_col_w && add_rs_w && mod_rs_w && rep_rs_w) {
+        CHECK(chk_col_w(L"localhost", DNS_QUERY_NO_WIRE_QUERY) == DNS_ERROR_RCODE_YXDOMAIN);
+        CHECK(chk_col_w(L"no-such-t427.invalid", DNS_QUERY_NO_WIRE_QUERY) == 0);
+        CHECK(chk_col_w(NULL, 0) == ERROR_INVALID_PARAMETER);
+        DNS_RECORDW rec = { 0 };
+        rec.pName = (PWSTR)L"host.example"; rec.wType = DNS_TYPE_A; rec.wDataLength = 4;
+        CHECK(add_rs_w(NULL, (PDNS_RECORD)&rec, 0, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        CHECK(add_rs_w(NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(mod_rs_w(NULL, (PDNS_RECORD)&rec, NULL, 0, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        CHECK(rep_rs_w((PDNS_RECORD)&rec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+    }
+    if (areg_init && areg_term && areg_w && dreg_init && dreg_term && dreg_w) {
+        DWORD ip = htonl(INADDR_LOOPBACK);
+        CHECK(areg_init(L"lo") == 0);
+        CHECK(areg_w(L"lo", L"host.example", &ip, 1, NULL, 0, L"example", NULL, NULL, 0) == 0);
+        CHECK(areg_w(L"lo", NULL, &ip, 1, NULL, 0, NULL, NULL, NULL, 0) == ERROR_INVALID_PARAMETER);
+        CHECK(areg_term() == 0);
+        CHECK(dreg_w(ip, L"host.example", 60, 0, NULL, NULL, NULL, 0, NULL, 0, 0, 0) == ERROR_NOT_READY);
+        CHECK(dreg_init(NULL, 16) == 0);
+        CHECK(dreg_w(ip, L"host.example", 60, 0, NULL, NULL, NULL, 0, NULL, 0, 0, 0) == 0);
+        CHECK(dreg_term() == 0);
+    }
+}
+
+static volatile LONG teredo_calls;
+static volatile USHORT teredo_port = 0xFFFF;
+static volatile int teredo_type = -1;
+static HANDLE teredo_ev;
+static void WINAPI on_teredo(PVOID ctx, USHORT port, MIB_NOTIFICATION_TYPE type)
+{
+    if (ctx == (PVOID)0x4270) {
+        teredo_port = port;
+        teredo_type = (int)type;
+        InterlockedIncrement(&teredo_calls);
+        if (teredo_ev) SetEvent(teredo_ev);
+    }
+}
+
+static void test_iphlpapi_427(void)
+{
+    HMODULE ip = GetModuleHandleA("iphlpapi.dll");
+    CHECK(ip != NULL);
+    if (!ip) return;
+    DWORD lo = loopback_index();
+    CHECK(lo != 0);
+    NET_LUID lo_luid = { 0 };
+    CHECK(ConvertInterfaceIndexToLuid(lo, &lo_luid) == NO_ERROR);
+
+    /* Burned-down stubs: real parameter validation + stateful compartment + Pf* checks */
+    CHECK(DeleteIPAddress(0) == ERROR_INVALID_PARAMETER && DeleteIPAddress(1) == ERROR_ACCESS_DENIED);
+    CHECK(FlushIpNetTable(0) == ERROR_INVALID_PARAMETER && FlushIpNetTable(0x7FFFFFF0) == ERROR_INVALID_PARAMETER && FlushIpNetTable(lo) == ERROR_ACCESS_DENIED);
+    CHECK(CreateProxyArpEntry(0, 0xFFFFFFFF, lo) == ERROR_INVALID_PARAMETER);
+    CHECK(CreateProxyArpEntry(htonl(0x0A000001), htonl(0x00FF00FF), lo) == ERROR_INVALID_PARAMETER);
+    CHECK(DeleteProxyArpEntry(htonl(0x0A000001), 0xFFFFFFFF, 0x7FFFFFF0) == ERROR_INVALID_PARAMETER);
+    CHECK(SetIpTTL(0) == ERROR_INVALID_PARAMETER && SetIpTTL(256) == ERROR_INVALID_PARAMETER && SetIpTTL(64) == ERROR_ACCESS_DENIED);
+    HANDLE rh = (HANDLE)1; OVERLAPPED rov = { 0 }; DWORD rcnt = 7;
+    CHECK(EnableRouter(NULL, &rov) == ERROR_INVALID_PARAMETER && EnableRouter(&rh, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(EnableRouter(&rh, &rov) == ERROR_ACCESS_DENIED && rh == NULL);
+    CHECK(UnenableRouter(NULL, &rcnt) == ERROR_INVALID_PARAMETER && UnenableRouter(&rov, &rcnt) == ERROR_ACCESS_DENIED && rcnt == 0);
+
+    DWORD (WINAPI *get_sc)(ULONG) = (void *)GetProcAddress(ip, "GetSessionCompartmentId");
+    DWORD (WINAPI *set_sc)(ULONG, DWORD) = (void *)GetProcAddress(ip, "SetSessionCompartmentId");
+    CHECK(get_sc && set_sc);
+    if (get_sc && set_sc) {
+        CHECK(get_sc(0) == 1);
+        CHECK(set_sc(0, 0) == ERROR_INVALID_PARAMETER && set_sc(0, 99) == ERROR_NOT_FOUND);
+        CHECK(set_sc(42, 1) == NO_ERROR && get_sc(42) == 1);
+    }
+
+    /* Persistent TCP & UDP port reservations */
+    ULONG (WINAPI *ctcp)(USHORT, USHORT, PULONG64) = (void *)GetProcAddress(ip, "CreatePersistentTcpPortReservation");
+    ULONG (WINAPI *ltcp)(USHORT, USHORT, PULONG64) = (void *)GetProcAddress(ip, "LookupPersistentTcpPortReservation");
+    ULONG (WINAPI *dtcp)(USHORT, USHORT) = (void *)GetProcAddress(ip, "DeletePersistentTcpPortReservation");
+    ULONG (WINAPI *cudp)(USHORT, USHORT, PULONG64) = (void *)GetProcAddress(ip, "CreatePersistentUdpPortReservation");
+    ULONG (WINAPI *ludp)(USHORT, USHORT, PULONG64) = (void *)GetProcAddress(ip, "LookupPersistentUdpPortReservation");
+    ULONG (WINAPI *dudp)(USHORT, USHORT) = (void *)GetProcAddress(ip, "DeletePersistentUdpPortReservation");
+    CHECK(ctcp && ltcp && dtcp && cudp && ludp && dudp);
+    if (ctcp && ltcp && dtcp && cudp && ludp && dudp) {
+        ULONG64 tok = 0, tok2 = 0, utok = 0;
+        CHECK(ctcp(htons(41000), 0, &tok) == ERROR_INVALID_PARAMETER);
+        CHECK(ctcp(0, 4, &tok) == ERROR_INVALID_PARAMETER);
+        CHECK(ctcp(htons(65535), 2, &tok) == ERROR_INVALID_PARAMETER);
+        CHECK(ctcp(htons(41000), 4, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(ctcp(htons(41000), 4, &tok) == NO_ERROR && tok != 0);
+        CHECK(ctcp(htons(41002), 2, &tok2) == ERROR_ALREADY_EXISTS);
+        CHECK(ltcp(htons(41000), 4, &tok2) == NO_ERROR && tok2 == tok);
+        CHECK(ltcp(htons(41000), 2, &tok2) == ERROR_NOT_FOUND && tok2 == 0);
+        /* UDP table is independent from TCP */
+        CHECK(cudp(htons(41000), 4, &utok) == NO_ERROR && utok != 0 && utok != tok);
+        CHECK(ludp(htons(41000), 4, &tok2) == NO_ERROR && tok2 == utok);
+        CHECK(dtcp(htons(41000), 4) == NO_ERROR && ltcp(htons(41000), 4, &tok2) == ERROR_NOT_FOUND);
+        CHECK(dtcp(htons(41000), 4) == ERROR_NOT_FOUND);
+        CHECK(dudp(htons(41000), 4) == NO_ERROR && dudp(htons(41000), 4) == ERROR_NOT_FOUND);
+    }
+
+    /* IP Helper v2 entry/table/stats/network/media-sense APIs */
+    DWORD (WINAPI *c_any)(const MIB_ANYCASTIPADDRESS_ROW *) = (void *)GetProcAddress(ip, "CreateAnycastIpAddressEntry");
+    DWORD (WINAPI *d_any)(const MIB_ANYCASTIPADDRESS_ROW *) = (void *)GetProcAddress(ip, "DeleteAnycastIpAddressEntry");
+    DWORD (WINAPI *c_uni)(const MIB_UNICASTIPADDRESS_ROW *) = (void *)GetProcAddress(ip, "CreateUnicastIpAddressEntry");
+    DWORD (WINAPI *d_uni)(const MIB_UNICASTIPADDRESS_ROW *) = (void *)GetProcAddress(ip, "DeleteUnicastIpAddressEntry");
+    DWORD (WINAPI *s_uni)(const MIB_UNICASTIPADDRESS_ROW *) = (void *)GetProcAddress(ip, "SetUnicastIpAddressEntry");
+    DWORD (WINAPI *c_fwd2)(const MIB_IPFORWARD_ROW2 *) = (void *)GetProcAddress(ip, "CreateIpForwardEntry2");
+    DWORD (WINAPI *d_fwd2)(const MIB_IPFORWARD_ROW2 *) = (void *)GetProcAddress(ip, "DeleteIpForwardEntry2");
+    DWORD (WINAPI *s_fwd2)(const MIB_IPFORWARD_ROW2 *) = (void *)GetProcAddress(ip, "SetIpForwardEntry2");
+    DWORD (WINAPI *c_net2)(const MIB_IPNET_ROW2 *) = (void *)GetProcAddress(ip, "CreateIpNetEntry2");
+    DWORD (WINAPI *d_net2)(const MIB_IPNET_ROW2 *) = (void *)GetProcAddress(ip, "DeleteIpNetEntry2");
+    DWORD (WINAPI *s_net2)(PMIB_IPNET_ROW2) = (void *)GetProcAddress(ip, "SetIpNetEntry2");
+    DWORD (WINAPI *fl_net2)(ADDRESS_FAMILY, NET_IFINDEX) = (void *)GetProcAddress(ip, "FlushIpNetTable2");
+    DWORD (WINAPI *fl_path)(ADDRESS_FAMILY) = (void *)GetProcAddress(ip, "FlushIpPathTable");
+    DWORD (WINAPI *res_net2)(PMIB_IPNET_ROW2, const SOCKADDR_INET *) = (void *)GetProcAddress(ip, "ResolveIpNetEntry2");
+    ULONG (WINAPI *res_nb)(SOCKADDR *, void *, PULONG) = (void *)GetProcAddress(ip, "ResolveNeighbor");
+    DWORD (WINAPI *set_if)(PMIB_IPINTERFACE_ROW) = (void *)GetProcAddress(ip, "SetIpInterfaceEntry");
+    ULONG (WINAPI *set_stex)(PMIB_IPSTATS, ULONG) = (void *)GetProcAddress(ip, "SetIpStatisticsEx");
+    DWORD (WINAPI *set_neti)(const GUID *, DWORD, const WCHAR *) = (void *)GetProcAddress(ip, "SetNetworkInformation");
+    DWORD (WINAPI *dis_ms)(HANDLE *, OVERLAPPED *) = (void *)GetProcAddress(ip, "DisableMediaSense");
+    DWORD (WINAPI *res_ms)(OVERLAPPED *, LPDWORD) = (void *)GetProcAddress(ip, "RestoreMediaSense");
+    DWORD (WINAPI *nt_teredo)(void *, void *, BOOLEAN, HANDLE *) = (void *)GetProcAddress(ip, "NotifyTeredoPortChange");
+    CHECK(c_any && d_any && c_uni && d_uni && s_uni && c_fwd2 && d_fwd2 && s_fwd2 && c_net2 && d_net2 && s_net2);
+    CHECK(fl_net2 && fl_path && res_net2 && res_nb && set_if && set_stex && set_neti && dis_ms && res_ms && nt_teredo);
+
+    if (c_any && d_any && c_uni && d_uni && s_uni) {
+        MIB_ANYCASTIPADDRESS_ROW ar = { 0 };
+        ar.Address.Ipv4.sin_family = AF_INET; ar.InterfaceIndex = lo;
+        CHECK(c_any(NULL) == ERROR_INVALID_PARAMETER && c_any(&ar) == ERROR_ACCESS_DENIED && d_any(&ar) == ERROR_ACCESS_DENIED);
+        MIB_UNICASTIPADDRESS_ROW ur = { 0 };
+        ur.Address.Ipv4.sin_family = AF_INET; ur.InterfaceIndex = lo; ur.OnLinkPrefixLength = 24;
+        CHECK(c_uni(NULL) == ERROR_INVALID_PARAMETER && c_uni(&ur) == ERROR_ACCESS_DENIED && s_uni(&ur) == ERROR_ACCESS_DENIED && d_uni(&ur) == ERROR_ACCESS_DENIED);
+        ur.OnLinkPrefixLength = 33;
+        CHECK(c_uni(&ur) == ERROR_INVALID_PARAMETER);
+    }
+    if (c_fwd2 && d_fwd2 && s_fwd2 && c_net2 && d_net2 && s_net2 && fl_net2 && fl_path) {
+        MIB_IPFORWARD_ROW2 fr = { 0 };
+        fr.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET; fr.DestinationPrefix.PrefixLength = 24; fr.InterfaceIndex = lo;
+        CHECK(c_fwd2(NULL) == ERROR_INVALID_PARAMETER && c_fwd2(&fr) == ERROR_ACCESS_DENIED && s_fwd2(&fr) == ERROR_ACCESS_DENIED && d_fwd2(&fr) == ERROR_ACCESS_DENIED);
+        MIB_IPNET_ROW2 nr = { 0 };
+        nr.Address.Ipv4.sin_family = AF_INET; nr.Address.Ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK); nr.InterfaceIndex = lo;
+        CHECK(c_net2(NULL) == ERROR_INVALID_PARAMETER && c_net2(&nr) == ERROR_ACCESS_DENIED && s_net2(&nr) == ERROR_ACCESS_DENIED && d_net2(&nr) == ERROR_ACCESS_DENIED);
+        CHECK(fl_net2(999, lo) == ERROR_INVALID_PARAMETER && fl_net2(AF_INET, 0x7FFFFFF0) == ERROR_FILE_NOT_FOUND && fl_net2(AF_INET, lo) == ERROR_ACCESS_DENIED);
+        CHECK(fl_path(999) == ERROR_INVALID_PARAMETER && fl_path(AF_UNSPEC) == ERROR_ACCESS_DENIED);
+    }
+    if (res_net2 && res_nb) {
+        MIB_IPNET_ROW2 nr = { 0 };
+        nr.Address.Ipv4.sin_family = AF_INET; nr.Address.Ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK); nr.InterfaceIndex = lo;
+        CHECK(res_net2(&nr, NULL) == NO_ERROR && nr.State == NlnsReachable && nr.InterfaceLuid.Value == lo_luid.Value);
+        CHECK(res_net2(NULL, NULL) == ERROR_INVALID_PARAMETER);
+        struct sockaddr_in sa = { 0 }; sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        BYTE mac[32]; ULONG mlen = sizeof mac;
+        CHECK(res_nb((SOCKADDR *)&sa, mac, &mlen) == NO_ERROR && mlen == 0);
+        CHECK(res_nb(NULL, mac, &mlen) == ERROR_INVALID_PARAMETER);
+    }
+    if (set_if && set_stex && set_neti && dis_ms && res_ms) {
+        MIB_IPINTERFACE_ROW ir = { 0 }; ir.Family = AF_INET; ir.InterfaceIndex = lo;
+        CHECK(set_if(NULL) == ERROR_INVALID_PARAMETER && set_if(&ir) == ERROR_ACCESS_DENIED);
+        MIB_IPSTATS st = { 0 }; st.dwDefaultTTL = 64;
+        CHECK(set_stex(&st, AF_INET) == ERROR_ACCESS_DENIED && set_stex(&st, 999) == ERROR_INVALID_PARAMETER);
+        st.dwDefaultTTL = 0; CHECK(set_stex(&st, AF_INET) == ERROR_INVALID_PARAMETER);
+        GUID zero_g = { 0 };
+        CHECK(set_neti(&zero_g, 0, L"x") == ERROR_INVALID_PARAMETER && set_neti(&zero_g, 1, L"x") == ERROR_NOT_FOUND);
+        HANDLE mh = (HANDLE)1; OVERLAPPED mov = { 0 }; DWORD mcnt = 5;
+        CHECK(dis_ms(NULL, &mov) == ERROR_INVALID_PARAMETER && dis_ms(&mh, &mov) == ERROR_ACCESS_DENIED && mh == NULL);
+        CHECK(res_ms(NULL, &mcnt) == ERROR_INVALID_PARAMETER && res_ms(&mov, &mcnt) == ERROR_ACCESS_DENIED && mcnt == 0);
+    }
+    if (nt_teredo) {
+        HANDLE th = NULL;
+        CHECK(nt_teredo(NULL, NULL, FALSE, &th) == ERROR_INVALID_PARAMETER && nt_teredo(on_teredo, NULL, FALSE, NULL) == ERROR_INVALID_PARAMETER);
+        teredo_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        teredo_calls = 0; teredo_port = 0xFFFF; teredo_type = -1;
+        CHECK(nt_teredo(on_teredo, (PVOID)0x4270, TRUE, &th) == NO_ERROR && th != NULL);
+        CHECK(WaitForSingleObject(teredo_ev, 3000) == WAIT_OBJECT_0 && teredo_calls == 1 && teredo_port == 0 && teredo_type == (int)MibInitialNotification);
+        CHECK(CancelMibChangeNotify2(th) == NO_ERROR);
+        CloseHandle(teredo_ev); teredo_ev = NULL;
+    }
+
+    /* Stack allocators & remote/physical/GUID conversions */
+    DWORD (WINAPI *nhp_if)(IP_INTERFACE_NAME_INFO **, PDWORD, BOOL, HANDLE, DWORD) = (void *)GetProcAddress(ip, "NhpAllocateAndGetInterfaceInfoFromStack");
+    DWORD (WINAPI *alloc_if)(IP_INTERFACE_NAME_INFO **, PDWORD, BOOL, HANDLE, DWORD) = (void *)GetProcAddress(ip, "AllocateAndGetInterfaceInfoFromStack");
+    DWORD (WINAPI *alloc_arp)(PMIB_IPNETTABLE *, BOOL, HANDLE, DWORD) = (void *)GetProcAddress(ip, "AllocateAndGetArpEntTableFromStack");
+    DWORD (WINAPI *phys_to_luid)(const BYTE *, DWORD, NET_LUID *) = (void *)GetProcAddress(ip, "ConvertInterfacePhysicalAddressToLuid");
+    DWORD (WINAPI *rem_a2l)(PCWSTR, PCWSTR, NET_LUID *) = (void *)GetProcAddress(ip, "ConvertRemoteInterfaceAliasToLuid");
+    DWORD (WINAPI *rem_g2l)(PCWSTR, const GUID *, NET_LUID *) = (void *)GetProcAddress(ip, "ConvertRemoteInterfaceGuidToLuid");
+    DWORD (WINAPI *rem_i2l)(PCWSTR, NET_IFINDEX, NET_LUID *) = (void *)GetProcAddress(ip, "ConvertRemoteInterfaceIndexToLuid");
+    DWORD (WINAPI *rem_l2a)(PCWSTR, const NET_LUID *, PWSTR, SIZE_T) = (void *)GetProcAddress(ip, "ConvertRemoteInterfaceLuidToAlias");
+    DWORD (WINAPI *rem_l2g)(PCWSTR, const NET_LUID *, GUID *) = (void *)GetProcAddress(ip, "ConvertRemoteInterfaceLuidToGuid");
+    DWORD (WINAPI *rem_l2i)(PCWSTR, const NET_LUID *, PNET_IFINDEX) = (void *)GetProcAddress(ip, "ConvertRemoteInterfaceLuidToIndex");
+    DWORD (WINAPI *str2guid_a)(const char *, GUID *) = (void *)GetProcAddress(ip, "ConvertStringToGuidA");
+    CHECK(nhp_if && alloc_if && alloc_arp && phys_to_luid && rem_a2l && rem_g2l && rem_i2l && rem_l2a && rem_l2g && rem_l2i && str2guid_a);
+    if (nhp_if && alloc_if && alloc_arp) {
+        IP_INTERFACE_NAME_INFO *info = NULL; DWORD cnt = 0;
+        CHECK(nhp_if(&info, &cnt, TRUE, GetProcessHeap(), 0) == NO_ERROR && info != NULL && cnt >= 1);
+        if (info) {
+            for (DWORD i = 1; i < cnt; i++) CHECK(info[i - 1].Index < info[i].Index);
+            HeapFree(GetProcessHeap(), 0, info);
+        }
+        info = NULL; cnt = 0;
+        CHECK(alloc_if(&info, &cnt, FALSE, GetProcessHeap(), 0) == NO_ERROR && info != NULL && cnt >= 1);
+        if (info) HeapFree(GetProcessHeap(), 0, info);
+        MIB_IPNETTABLE *arp = NULL;
+        CHECK(alloc_arp(&arp, FALSE, GetProcessHeap(), 0) == NO_ERROR && arp != NULL);
+        if (arp) HeapFree(GetProcessHeap(), 0, arp);
+    }
+    if (phys_to_luid && rem_a2l && rem_g2l && rem_i2l && rem_l2a && rem_l2g && rem_l2i && str2guid_a) {
+        BYTE dummy_mac[6] = { 0x02, 0xFE, 0xDC, 0xBA, 0x98, 0x76 };
+        NET_LUID l2 = { 0 };
+        CHECK(phys_to_luid(dummy_mac, 6, &l2) == ERROR_NOT_FOUND && l2.Value == 0);
+        CHECK(phys_to_luid(dummy_mac, 0, &l2) == NO_ERROR && l2.Value == lo_luid.Value);
+        CHECK(rem_a2l(NULL, L"lo", &l2) == NO_ERROR && l2.Value == lo_luid.Value);
+        CHECK(rem_i2l(L"localhost", lo, &l2) == NO_ERROR && l2.Value == lo_luid.Value);
+        WCHAR al[64]; GUID gg; NET_IFINDEX idx2 = 0;
+        CHECK(rem_l2a(NULL, &lo_luid, al, 64) == NO_ERROR && !wcscmp(al, L"lo"));
+        CHECK(rem_l2g(NULL, &lo_luid, &gg) == NO_ERROR && rem_g2l(NULL, &gg, &l2) == NO_ERROR && l2.Value == lo_luid.Value);
+        CHECK(rem_l2i(L".", &lo_luid, &idx2) == NO_ERROR && idx2 == lo);
+        CHECK(rem_a2l(L"\\\\nonexistent-remote-427", L"lo", &l2) == 1722 /* RPC_S_SERVER_UNAVAILABLE */);
+        GUID ga = { 0 };
+        CHECK(str2guid_a("{12345678-9ABC-DEF0-0102-030405060708}", &ga) == NO_ERROR && ga.Data1 == 0x12345678 && ga.Data4[7] == 8);
+        CHECK(str2guid_a("{12345678-9ABC-DEF0-0102-03040506070Z}", &ga) == ERROR_INVALID_PARAMETER);
+        CHECK(str2guid_a(NULL, &ga) == ERROR_INVALID_PARAMETER);
+    }
+}
+
+
 int main(int argc, char **argv)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -1245,6 +1685,9 @@ int main(int argc, char **argv)
         if (t1) FreeMibTable(t1);
         if (t2) FreeMibTable(t2);
     }
+
+    test_dnsapi_427();
+    test_iphlpapi_427();
 
     WSACleanup();   /* after the DNS tests: their loopback responder is a Winsock socket (it ran after WSACleanup, which Windows refuses) */
     if (!fails) printf("IPHLPAPI OK\n");

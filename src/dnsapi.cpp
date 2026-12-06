@@ -19,6 +19,7 @@
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <strings.h>
@@ -79,10 +80,82 @@ size_t align8(size_t n) { return (n + 7) & ~(size_t)7; }
 pthread_mutex_t dns_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<void *> dns_list_nodes;   /* tracked DNS_RECORD_ / DNS_CACHE_ENTRY_ list nodes */
 std::unordered_set<void *> dns_ctx_handles;  /* tracked live DnsAcquireContextHandle handles */
+std::unordered_set<void *> dns_search_infos; /* tracked DNS_SEARCH_INFORMATION_ structs */
+std::unordered_set<void *> dns_adapter_infos;/* tracked DNS_ADAPTER_INFORMATION_ structs */
+std::unordered_set<void *> dns_net_infos;    /* tracked DNS_NETWORK_INFORMATION_ structs */
+
+typedef void *(WINAPI *dns_alloc_fn)(DWORD size);
+typedef void *(WINAPI *dns_realloc_fn)(void *mem, DWORD size);
+typedef void (WINAPI *dns_free_fn)(void *mem);
+struct dns_custom_block {
+    dns_realloc_fn rfn;
+    dns_free_fn ffn;
+};
+dns_alloc_fn g_dns_alloc = nullptr;
+dns_realloc_fn g_dns_realloc = nullptr;
+dns_free_fn g_dns_free = nullptr;
+std::unordered_map<void *, dns_custom_block> dns_custom_allocs;
+std::atomic<DWORD> g_last_update_ip{ 0 };
+
+void record_server_list_ip(const void *servers)
+{
+    if (!servers || !tt_mem_readable(servers, sizeof(DWORD) * 2)) return;
+    DWORD count = 0, ip = 0;
+    memcpy(&count, servers, sizeof count);
+    if (count > 0) {
+        memcpy(&ip, (const BYTE *)servers + sizeof(DWORD), sizeof ip);
+        if (ip != 0) g_last_update_ip.store(ip, std::memory_order_relaxed);
+    }
+}
+
+void *dns_heap_alloc(size_t n)
+{
+    if (n > 0x7FFFFFFFu) return nullptr;
+    size_t sz = n ? n : 1;
+    dns_alloc_fn afn = nullptr;
+    dns_custom_block blk = {};
+    {
+        tt::ScopedLock l(dns_alloc_lock);
+        afn = g_dns_alloc;
+        blk.rfn = g_dns_realloc;
+        blk.ffn = g_dns_free;
+    }
+    if (afn) {
+        void *p = afn((DWORD)sz);
+        if (p) {
+            memset(p, 0, sz);
+            tt::ScopedLock l(dns_alloc_lock);
+            dns_custom_allocs[p] = blk;
+        }
+        return p;
+    }
+    return tt_local_alloc(sz, true);
+}
+
+void dns_heap_free(void *p)
+{
+    if (!p) return;
+    bool custom = false;
+    dns_free_fn ffn = nullptr;
+    {
+        tt::ScopedLock l(dns_alloc_lock);
+        auto it = dns_custom_allocs.find(p);
+        if (it != dns_custom_allocs.end()) {
+            custom = true;
+            ffn = it->second.ffn;
+            dns_custom_allocs.erase(it);
+        }
+    }
+    if (custom) {
+        if (ffn) ffn(p);
+    } else {
+        tt_heap_free(p);
+    }
+}
 
 void *dns_list_alloc(size_t n)
 {
-    void *p = tt_local_alloc(n ? n : 1, true);
+    void *p = dns_heap_alloc(n);
     if (p) { tt::ScopedLock l(dns_alloc_lock); dns_list_nodes.insert(p); }
     return p;
 }
@@ -122,7 +195,7 @@ void free_list(DNS_RECORD_ *r)
         { tt::ScopedLock l(dns_alloc_lock); tracked = dns_list_nodes.erase(r) != 0; }
         if (!tracked) break;
         DNS_RECORD_ *n = r->pNext;
-        tt_heap_free(r);
+        dns_heap_free(r);
         r = n;
     }
 }
@@ -397,18 +470,61 @@ static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *
     DWORD e = query(tt::AU(name), type, opts, CS_ANSI, out);
     return (LONG)e;
 }
-/* DnsFreeFlat 0, DnsFreeRecordList 1, DnsFreeParsedMessageFields 2. Record and cache lists are tracked so
- * DnsFreeFlat frees flat LocalAlloc/DnsQueryConfig buffers directly via tt_heap_free without walking pNext,
- * while still freeing tracked DNS_RECORD/DNS_CACHE_ENTRY lists cleanly. */
+/* Forward declarations for tracked info frees & registration policy queries */
+struct DNS_SERVER_INFORMATION_ {
+    DWORD ipAddress;
+    DWORD Priority;
+};
+struct DNS_ADAPTER_INFORMATION_ {
+    char *pszAdapterGuidName;
+    char *pszDomain;
+    DWORD *pIPAddresses;      /* IP4_ARRAY * */
+    DWORD *pIPSubnetMasks;    /* IP4_ARRAY * */
+    DWORD InfoFlags;
+    DWORD cServerCount;
+    DNS_SERVER_INFORMATION_ aipServers[1];
+};
+struct DNS_SEARCH_INFORMATION_ {
+    char *pszPrimaryDomainName;
+    DWORD cNameCount;
+    char *aSearchListNames[1];
+};
+struct DNS_NETWORK_INFORMATION_ {
+    DNS_SEARCH_INFORMATION_ *pSearchInformation;
+    DWORD cAdapterCount;
+    DNS_ADAPTER_INFORMATION_ *aAdapterInfoList[1];
+};
+struct DNS_IP_ADDRESS_INFO_ {
+    DWORD ipAddress;
+    DWORD subnetMask;
+};
+static WINAPI void tt_DnsFreeAdapterInformation(DNS_ADAPTER_INFORMATION_ *pAdapterInfo);
+static WINAPI void tt_DnsFreeSearchInformation(DNS_SEARCH_INFORMATION_ *pSearchInfo);
+static WINAPI void tt_DnsFreeNetworkInformation(DNS_NETWORK_INFORMATION_ *pNetInfo);
+static WINAPI BOOL tt_DnsIsDynamicRegistrationEnabled(const WCHAR *pwszAdapterName);
+static WINAPI BOOL tt_DnsIsAdapterDomainNameRegistrationEnabled(const WCHAR *pwszAdapterName);
+static WINAPI DWORD tt_DnsGetMaxNumberOfAddressesToRegister(const WCHAR *pwszAdapterName);
+
+/* DnsFreeFlat 0, DnsFreeRecordList 1, DnsFreeParsedMessageFields 2. Record, cache, and DNS_*_INFORMATION
+ * structures are tracked so DnsFree / DnsApiFree / DnsRecordListFree / DnsFree*Information always free cleanly. */
 static WINAPI void tt_DnsFree(void *p, int type)
 {
     if (!p) return;
     if (type == 1) { free_list((DNS_RECORD_ *)p); return; }
     if (type == 0) {
-        bool is_list = false;
-        { tt::ScopedLock l(dns_alloc_lock); is_list = dns_list_nodes.count(p) != 0; }
-        if (is_list) free_list((DNS_RECORD_ *)p);
-        else tt_heap_free(p);
+        int kind = 0; /* 0 flat, 1 list, 2 net, 3 search, 4 adapter */
+        {
+            tt::ScopedLock l(dns_alloc_lock);
+            if (dns_list_nodes.count(p)) kind = 1;
+            else if (dns_net_infos.count(p)) kind = 2;
+            else if (dns_search_infos.count(p)) kind = 3;
+            else if (dns_adapter_infos.count(p)) kind = 4;
+        }
+        if (kind == 1) free_list((DNS_RECORD_ *)p);
+        else if (kind == 2) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)p);
+        else if (kind == 3) tt_DnsFreeSearchInformation((DNS_SEARCH_INFORMATION_ *)p);
+        else if (kind == 4) tt_DnsFreeAdapterInformation((DNS_ADAPTER_INFORMATION_ *)p);
+        else dns_heap_free(p);
     }
 }
 static WINAPI void tt_DnsRecordListFree(DNS_RECORD_ *p, int type) { (void)type; free_list(p); }
@@ -776,6 +892,7 @@ bool record_eq(const DNS_RECORD_ *a, const DNS_RECORD_ *b)
 DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
 {
     if (!msg || !out || len < sizeof(DNS_HEADER_)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(msg, len) || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     DNS_HEADER_ h; memcpy(&h, msg, sizeof h);
     wire w{ msg, len };
@@ -811,7 +928,7 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
 /* one question (class IN) after a header: recursion desired as asked, counts in host order like extract's */
 BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, WORD xid, BOOL recurse)
 {
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<BYTE> body;
     size_t a = 0;
     std::string nm = name.size() > 1 && name.back() == '.' ? name.substr(0, name.size() - 1) : name;
@@ -828,6 +945,7 @@ BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, 
     body.insert(body.end(), tc, tc + 4);
     DWORD need = (DWORD)(sizeof(DNS_HEADER_) + body.size());
     if (!buf || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DNS_HEADER_ h = {};
     h.Xid = xid; h.Flags1 = recurse ? 1 : 0; h.QuestionCount = 1;
     memcpy(buf, &h, sizeof h);
@@ -868,13 +986,18 @@ static WINAPI LONG tt_DnsExtractRecordsFromMessage_W(void *buf, WORD len, DNS_RE
 static WINAPI LONG tt_DnsExtractRecordsFromMessage_UTF8(void *buf, WORD len, DNS_RECORD_ **out) { return (LONG)extract((const BYTE *)buf, len, CS_UTF8, out); }
 static WINAPI BOOL tt_DnsWriteQuestionToBuffer_W(void *buf, DWORD *size, const WCHAR *name, WORD type, WORD xid, BOOL recurse)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return write_question((BYTE *)buf, size, to8(name, CS_UNICODE), type, xid, recurse);
+    size_t wlen = 0;
+    if (!name || !tt_safe_wcsnlen(name, 1024, &wlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (wlen >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
+    std::u16string u16((const char16_t *)name, wlen);
+    return write_question((BYTE *)buf, size, to8(u16.c_str(), CS_UNICODE), type, xid, recurse);
 }
 static WINAPI BOOL tt_DnsWriteQuestionToBuffer_UTF8(void *buf, DWORD *size, const char *name, WORD type, WORD xid, BOOL recurse)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return write_question((BYTE *)buf, size, name, type, xid, recurse);
+    size_t slen = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 1024, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (slen >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
+    return write_question((BYTE *)buf, size, std::string(name, slen), type, xid, recurse);
 }
 static WINAPI BOOL tt_DnsRecordCompare(DNS_RECORD_ *a, DNS_RECORD_ *b)
 {
@@ -963,7 +1086,7 @@ static_assert(sizeof(DNS_SERVICE_INSTANCE_) == (TT_64 ? 72 : 40) &&
 
 void *dns_local_alloc(SIZE_T n)
 {
-    return tt_local_alloc(n ? n : 1, true);
+    return dns_heap_alloc(n ? n : 1);
 }
 
 /* Deliver a raw byte payload via DnsQueryConfig (handles NULL query, ERROR_MORE_DATA, and DNS_CONFIG_FLAG_ALLOC) */
@@ -1107,10 +1230,22 @@ static WINAPI LONG tt_DnsQueryConfig(DWORD config, DWORD flag, const WCHAR *adap
     }
     case 8: /* DnsConfigAdapterInfo: documented as "Not implemented" on Windows (use GetAdaptersAddresses) */
         return ERROR_CALL_NOT_IMPLEMENTED_;
-    case 9:  /* DnsConfigPrimaryHostNameRegistrationEnabled */
-    case 10: /* DnsConfigAdapterHostNameRegistrationEnabled */
-    case 11: /* DnsConfigAddressRegistrationMaxCount */ {
-        DWORD val = 1;
+    case 9: { /* DnsConfigPrimaryHostNameRegistrationEnabled */
+        size_t alen = 0;
+        if (adapter && (!tt_safe_wcsnlen(adapter, 512, &alen) || alen >= 512)) return ERROR_INVALID_PARAMETER;
+        DWORD val = tt_DnsIsDynamicRegistrationEnabled(adapter) ? 1u : 0u;
+        return config_deliver(flag, buf, buflen, &val, sizeof val);
+    }
+    case 10: { /* DnsConfigAdapterHostNameRegistrationEnabled */
+        size_t alen = 0;
+        if (adapter && (!tt_safe_wcsnlen(adapter, 512, &alen) || alen >= 512)) return ERROR_INVALID_PARAMETER;
+        DWORD val = tt_DnsIsAdapterDomainNameRegistrationEnabled(adapter) ? 1u : 0u;
+        return config_deliver(flag, buf, buflen, &val, sizeof val);
+    }
+    case 11: { /* DnsConfigAddressRegistrationMaxCount */
+        size_t alen = 0;
+        if (adapter && (!tt_safe_wcsnlen(adapter, 512, &alen) || alen >= 512)) return ERROR_INVALID_PARAMETER;
+        DWORD val = tt_DnsGetMaxNumberOfAddressesToRegister(adapter);
         return config_deliver(flag, buf, buflen, &val, sizeof val);
     }
     case 4144: /* DnsConfigDnsServersUnspec */
@@ -1197,14 +1332,19 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceConstructInstance(
 
 static LONG modify_records_in_set(void *add, void *del, DWORD opts, HANDLE ctx, void *servers, void *reserved)
 {
-    (void)opts; (void)servers;
+    (void)opts;
     if ((!add && !del) || reserved || !valid_dns_ctx(ctx)) return ERROR_INVALID_PARAMETER;
+    if (add && !tt_mem_readable(add, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    if (del && !tt_mem_readable(del, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    record_server_list_ip(servers);
     return DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
 }
 static LONG replace_record_set(void *set, DWORD opts, HANDLE ctx, void *servers, void *reserved)
 {
-    (void)opts; (void)servers;
+    (void)opts;
     if (!set || reserved || !valid_dns_ctx(ctx)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(set, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    record_server_list_ip(servers);
     return DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
 }
 static WINAPI LONG tt_DnsModifyRecordsInSet_A(void *a, void *d, DWORD o, HANDLE c, void *s, void *r) { return modify_records_in_set(a, d, o, c, s, r); }
@@ -3763,17 +3903,1370 @@ static WINAPI LONG tt_DnsStopMulticastQuery(MDNS_QUERY_HANDLE_ *pHandle)
     return 0;
 }
 
+/* ================================================================== Topic 427: Heap, Strings, Types, System Info, Registration & Policy */
+
+namespace {
+constexpr DWORD DNS_ERROR_RCODE_YXDOMAIN_ = 9006;
+constexpr DWORD DNS_MAX_STR_COPY_CHARS_   = 65536;
+
+std::atomic<bool>  g_bnode_enabled{ false };
+std::atomic<LONG>  g_async_reg_refs{ 0 };
+std::atomic<bool>  g_dhcp_reg_init{ false };
+
+pthread_mutex_t dns_policy_lock = PTHREAD_MUTEX_INITIALIZER;
+bool g_dyn_reg_default = true;
+bool g_adapter_dom_reg_default = true;
+DWORD g_max_addr_reg_default = 1;
+std::unordered_map<std::string, bool>  g_dyn_reg_adapters;
+std::unordered_map<std::string, bool>  g_adapter_dom_reg_adapters;
+std::unordered_map<std::string, DWORD> g_max_addr_reg_adapters;
+
+struct dns_async_reg_entry {
+    std::string adapter;
+    std::string host;
+    std::string domain;
+    std::vector<DWORD> addrs;
+    DWORD flags = 0;
+};
+std::vector<dns_async_reg_entry> g_async_regs;
+
+struct dns_dhcp_reg_entry {
+    DWORD ip4 = 0;
+    std::string host;
+    DWORD ttl = 0;
+    DWORD flags = 0;
+};
+std::vector<dns_dhcp_reg_entry> g_dhcp_regs;
+
+bool valid_charset(int cs) { return cs >= CS_UNICODE && cs <= CS_ANSI; }
+
+bool read_dns_input_str(const void *src, DWORD cch, int cs, std::u16string &out16)
+{
+    out16.clear();
+    if (!src || !valid_charset(cs)) return false;
+    if (cs == CS_UNICODE) {
+        size_t n = 0;
+        if (cch == 0) {
+            if (!tt_safe_wcsnlen((const WCHAR *)src, DNS_MAX_STR_COPY_CHARS_, &n)) return false;
+        } else {
+            if (cch > DNS_MAX_STR_COPY_CHARS_) return false;
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes)) return false;
+            if (!tt_mem_readable(src, bytes)) return false;
+            n = cch;
+        }
+        out16.assign((const char16_t *)src, n);
+        return true;
+    }
+    size_t n = 0;
+    if (cch == 0) {
+        if (!tt_safe_strnlen(src, 1, DNS_MAX_STR_COPY_CHARS_, &n)) return false;
+    } else {
+        if (cch > DNS_MAX_STR_COPY_CHARS_) return false;
+        if (!tt_mem_readable(src, cch)) return false;
+        n = cch;
+    }
+    if (n == 0) return true;
+    if (n > (size_t)INT_MAX) return false;
+    WCHAR *w = (cs == CS_UTF8) ? tt_u2w((const char *)src, (int)n) : tt_a2w((const char *)src, (int)n, tt_acp);
+    if (!w) return false;
+    out16.assign((const char16_t *)w);
+    free(w);
+    return true;
+}
+
+bool encode_dns_output_str(const std::u16string &in16, int cs, std::vector<BYTE> &out)
+{
+    out.clear();
+    if (!valid_charset(cs)) return false;
+    if (cs == CS_UNICODE) {
+        size_t bytes = 0;
+        if (!tt::checked_add(in16.size(), (size_t)1, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes)) return false;
+        out.resize(bytes, 0);
+        if (!in16.empty()) memcpy(out.data(), in16.data(), in16.size() * sizeof(WCHAR));
+        return true;
+    }
+    char *u8 = tt_w2u((const WCHAR *)in16.c_str(), -1);
+    if (!u8) return false;
+    if (cs == CS_UTF8) {
+        size_t len = strlen(u8);
+        out.resize(len + 1, 0);
+        if (len) memcpy(out.data(), u8, len);
+        free(u8);
+        return true;
+    }
+    tt::UA a(u8);
+    const char *as = a.c_str();
+    size_t len = as ? strlen(as) : 0;
+    out.resize(len + 1, 0);
+    if (len) memcpy(out.data(), as, len);
+    free(u8);
+    return true;
+}
+
+char *dns_alloc_cstr(const std::string &s)
+{
+    size_t need = 0;
+    if (!tt::checked_add(s.size(), (size_t)1, &need)) return nullptr;
+    char *p = (char *)dns_heap_alloc(need);
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size());
+    p[s.size()] = '\0';
+    return p;
+}
+
+void *dns_alloc_encoded(const std::string &utf8, int cs)
+{
+    std::u16string u16 = to16(utf8.c_str(), CS_UTF8);
+    std::vector<BYTE> enc;
+    if (!encode_dns_output_str(u16, cs, enc)) return nullptr;
+    void *p = dns_heap_alloc(enc.size());
+    if (!p) return nullptr;
+    memcpy(p, enc.data(), enc.size());
+    return p;
+}
+
+DWORD *dns_alloc_ip4_array(const std::vector<DWORD> &ips)
+{
+    size_t slots = ips.empty() ? 1 : ips.size();
+    size_t bytes = 0;
+    if (!tt::checked_add((size_t)1, slots, &bytes) || !tt::checked_mul(bytes, sizeof(DWORD), &bytes)) return nullptr;
+    DWORD *arr = (DWORD *)dns_heap_alloc(bytes);
+    if (!arr) return nullptr;
+    arr[0] = (DWORD)ips.size();
+    for (size_t i = 0; i < ips.size(); i++) arr[1 + i] = ips[i];
+    return arr;
+}
+
+bool policy_adapter_key(const WCHAR *adapter, std::string &out)
+{
+    out.clear();
+    if (!adapter) return true;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(adapter, 512, &len) || len >= 512) return false;
+    if (len == 0) return true;
+    std::u16string u16((const char16_t *)adapter, len);
+    std::string u8 = tt::U8((const WCHAR *)u16.c_str()).c_str();
+    out = canon_dns_name(u8);
+    return true;
+}
+
+/* Split a UTF-16 DNS name into lowercase labels (at most one trailing dot stripped). */
+bool split_dns_labels(const std::u16string &in, std::vector<std::u16string> &labels)
+{
+    labels.clear();
+    if (in.empty()) return false;
+    size_t len = in.size();
+    if (in[len - 1] == u'.') len--;
+    if (len == 0) return true; /* root "." */
+    size_t a = 0;
+    while (a <= len) {
+        size_t e = a;
+        while (e < len && in[e] != u'.') e++;
+        if (e == a || e - a > 63) return false;
+        std::u16string lbl;
+        lbl.reserve(e - a);
+        for (size_t i = a; i < e; i++) lbl.push_back(fold(in[i]));
+        labels.push_back(std::move(lbl));
+        if (e == len) break;
+        a = e + 1;
+    }
+    return true;
+}
+
+/* Returns DNS_NAME_COMPARE_STATUS: 0 NotEqual, 1 Equal, 2 LeftParent, 3 RightParent, 4 Invalid */
+DWORD compare_names_ex(const void *a, const void *b, int cs)
+{
+    if (!a || !b || !valid_charset(cs)) return 4;
+    std::u16string ua, ub;
+    if (!read_dns_input_str(a, 0, cs, ua) || !read_dns_input_str(b, 0, cs, ub)) return 4;
+    std::vector<std::u16string> la, lb;
+    if (!split_dns_labels(ua, la) || !split_dns_labels(ub, lb)) return 4;
+    if (la.size() == lb.size()) {
+        for (size_t i = 0; i < la.size(); i++)
+            if (la[i] != lb[i]) return 0;
+        return 1;
+    }
+    /* Check if the shorter label list is a right-aligned suffix (parent domain) of the longer. */
+    if (la.size() < lb.size()) {
+        size_t off = lb.size() - la.size();
+        for (size_t i = 0; i < la.size(); i++)
+            if (la[i] != lb[off + i]) return 0;
+        return 2; /* LeftParent: a is parent of b */
+    }
+    size_t off = la.size() - lb.size();
+    for (size_t i = 0; i < lb.size(); i++)
+        if (la[off + i] != lb[i]) return 0;
+    return 3; /* RightParent: b is parent of a */
+}
+
+struct dns_type_entry {
+    WORD type;
+    const char *name;
+    bool writable;
+};
+
+const dns_type_entry g_dns_types[] = {
+    { 1,      "A",          true  },
+    { 2,      "NS",         true  },
+    { 3,      "MD",         true  },
+    { 4,      "MF",         true  },
+    { 5,      "CNAME",      true  },
+    { 6,      "SOA",        true  },
+    { 7,      "MB",         true  },
+    { 8,      "MG",         true  },
+    { 9,      "MR",         true  },
+    { 10,     "NULL",       true  },
+    { 11,     "WKS",        true  },
+    { 12,     "PTR",        true  },
+    { 13,     "HINFO",      true  },
+    { 14,     "MINFO",      true  },
+    { 15,     "MX",         true  },
+    { 16,     "TXT",        true  },
+    { 17,     "RP",         true  },
+    { 18,     "AFSDB",      true  },
+    { 19,     "X25",        true  },
+    { 20,     "ISDN",       true  },
+    { 21,     "RT",         true  },
+    { 24,     "SIG",        true  },
+    { 25,     "KEY",        true  },
+    { 28,     "AAAA",       true  },
+    { 29,     "LOC",        true  },
+    { 30,     "NXT",        true  },
+    { 33,     "SRV",        true  },
+    { 34,     "ATMA",       true  },
+    { 35,     "NAPTR",      true  },
+    { 36,     "KX",         true  },
+    { 37,     "CERT",       true  },
+    { 39,     "DNAME",      true  },
+    { 41,     "OPT",        false },
+    { 43,     "DS",         true  },
+    { 44,     "SSHFP",      true  },
+    { 45,     "IPSECKEY",   true  },
+    { 46,     "RRSIG",      true  },
+    { 47,     "NSEC",       true  },
+    { 48,     "DNSKEY",     true  },
+    { 49,     "DHCID",      true  },
+    { 50,     "NSEC3",      true  },
+    { 51,     "NSEC3PARAM", true  },
+    { 52,     "TLSA",       true  },
+    { 249,    "TKEY",       false },
+    { 250,    "TSIG",       false },
+    { 251,    "IXFR",       false },
+    { 252,    "AXFR",       false },
+    { 253,    "MAILB",      false },
+    { 254,    "MAILA",      false },
+    { 255,    "ANY",        false },
+    { 0xFF01, "WINS",       true  },
+    { 0xFF02, "WINSR",      true  },
+};
+
+std::string primary_domain_u8()
+{
+    std::string d = tt_fp::dns_domain();
+    if (!d.empty()) return d;
+    std::vector<std::string> sl = resolv_search_list();
+    return sl.empty() ? std::string() : sl[0];
+}
+
+std::vector<DWORD> host_v4_dns_servers()
+{
+    std::vector<DWORD> out;
+    for (const sockaddr_storage &s : tt_net::dns_servers()) {
+        if (s.ss_family == AF_INET) {
+            DWORD ip = 0;
+            memcpy(&ip, &((const sockaddr_in *)&s)->sin_addr, 4);
+            out.push_back(ip);
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<DWORD, DWORD>> host_v4_addr_infos()
+{
+    std::vector<std::pair<DWORD, DWORD>> primary, loopback;
+    for (const tt_net::ifc &i : tt_net::interfaces()) {
+        bool is_lo = (i.iftype == 24) || (i.name == "lo");
+        for (const tt_net::uaddr &u : i.v4) {
+            if (u.a.ss_family != AF_INET) continue;
+            DWORD ip = 0;
+            memcpy(&ip, &((const sockaddr_in *)&u.a)->sin_addr, 4);
+            DWORD mask = (u.prefix > 0 && u.prefix <= 32) ? htonl(0xFFFFFFFFu << (32 - u.prefix)) : 0;
+            if (is_lo) loopback.emplace_back(ip, mask);
+            else primary.emplace_back(ip, mask);
+        }
+    }
+    if (!primary.empty()) return primary;
+    if (!loopback.empty()) return loopback;
+    return { { htonl(INADDR_LOOPBACK), htonl(0xFF000000u) } };
+}
+
+DNS_ADAPTER_INFORMATION_ *alloc_adapter_info(const std::string &guid_name, const std::string &domain,
+                                             const std::vector<DWORD> &ips, const std::vector<DWORD> &masks,
+                                             const std::vector<DWORD> &servers, DWORD info_flags)
+{
+    size_t extra_srv = servers.size() > 1 ? (servers.size() - 1) : 0;
+    size_t extra_bytes = 0, total = 0;
+    if (!tt::checked_mul(extra_srv, sizeof(DNS_SERVER_INFORMATION_), &extra_bytes) ||
+        !tt::checked_add(sizeof(DNS_ADAPTER_INFORMATION_), extra_bytes, &total))
+        return nullptr;
+    DNS_ADAPTER_INFORMATION_ *ai = (DNS_ADAPTER_INFORMATION_ *)dns_heap_alloc(total);
+    if (!ai) return nullptr;
+    ai->pszAdapterGuidName = dns_alloc_cstr(guid_name);
+    ai->pszDomain = dns_alloc_cstr(domain);
+    ai->pIPAddresses = dns_alloc_ip4_array(ips);
+    ai->pIPSubnetMasks = dns_alloc_ip4_array(masks);
+    if (!ai->pszAdapterGuidName || !ai->pszDomain || !ai->pIPAddresses || !ai->pIPSubnetMasks) {
+        dns_heap_free(ai->pszAdapterGuidName);
+        dns_heap_free(ai->pszDomain);
+        dns_heap_free(ai->pIPAddresses);
+        dns_heap_free(ai->pIPSubnetMasks);
+        dns_heap_free(ai);
+        return nullptr;
+    }
+    ai->InfoFlags = info_flags;
+    ai->cServerCount = (DWORD)servers.size();
+    for (size_t i = 0; i < servers.size(); i++) {
+        ai->aipServers[i].ipAddress = servers[i];
+        ai->aipServers[i].Priority = 0;
+    }
+    { tt::ScopedLock l(dns_alloc_lock); dns_adapter_infos.insert(ai); }
+    return ai;
+}
+
+bool name_in_hosts_file(const std::string &canon_name)
+{
+    FILE *f = fopen("/etc/hosts", "r");
+    if (!f) return false;
+    char line[1024];
+    bool found = false;
+    while (!found && fgets(line, sizeof line, f)) {
+        char *h = strchr(line, '#');
+        if (h) *h = 0;
+        char *save = nullptr;
+        if (!strtok_r(line, " \t\r\n", &save)) continue;
+        for (char *tok; (tok = strtok_r(nullptr, " \t\r\n", &save)); ) {
+            if (canon_dns_name(tok) == canon_name) { found = true; break; }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+LONG check_name_collision_impl(const void *name, DWORD options, int cs)
+{
+    if (!name) return ERROR_INVALID_PARAMETER;
+    std::u16string u16;
+    if (!read_dns_input_str(name, 0, cs, u16) || u16.empty()) return DNS_ERROR_INVALID_NAME_;
+    DWORD vst = validate(u16.c_str(), DnsNameDomain_);
+    if (vst && vst != DNS_ERROR_NON_RFC_NAME_) return (LONG)vst;
+    std::string u8 = tt::U8((const WCHAR *)u16.c_str()).c_str();
+    std::string cn = canon_dns_name(u8);
+    if (cn == "localhost" || cn == canon_dns_name(tt_fp::dns_host_name()) || name_in_hosts_file(cn))
+        return (LONG)DNS_ERROR_RCODE_YXDOMAIN_;
+    if (options & DNS_QUERY_NO_WIRE_QUERY_) return 0;
+    DNS_RECORD_ *recs = nullptr;
+    DWORD st = query(u8.c_str(), T_A_, options, CS_UTF8, &recs);
+    if (recs) { free_list(recs); return (LONG)DNS_ERROR_RCODE_YXDOMAIN_; }
+    if (st == DNS_ERROR_RCODE_NAME_ERROR_ || st == DNS_INFO_NO_RECORDS_) return 0;
+    return (LONG)st;
+}
+
+LONG add_record_set_impl(HANDLE hCreds, DNS_RECORD_ *pRecSet, DWORD dwOptions, void *pServerList, void *pReserved)
+{
+    (void)dwOptions;
+    if (!pRecSet || pReserved || !valid_dns_ctx(hCreds)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(pRecSet, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    record_server_list_ip(pServerList);
+    return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
+}
+
+LONG modify_record_set_impl(HANDLE hCreds, DNS_RECORD_ *pCurSet, DNS_RECORD_ *pNewSet, DWORD dwOptions, void *pServerList, void *pReserved)
+{
+    (void)dwOptions;
+    if ((!pCurSet && !pNewSet) || pReserved || !valid_dns_ctx(hCreds)) return ERROR_INVALID_PARAMETER;
+    if (pCurSet && !tt_mem_readable(pCurSet, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    if (pNewSet && !tt_mem_readable(pNewSet, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    record_server_list_ip(pServerList);
+    return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
+}
+
+DWORD async_reg_host_addrs_impl(const void *adapter, const void *host, const void *addrs, DWORD addr_count,
+                                const void *servers, DWORD server_count, const void *domain,
+                                void *cb, void *ctx, DWORD flags, int cs)
+{
+    (void)cb; (void)ctx;
+    if (!host) return ERROR_INVALID_PARAMETER;
+    if (addr_count > 4096 || server_count > 256) return ERROR_INVALID_PARAMETER;
+    if (addr_count > 0 && (!addrs || !tt_mem_readable(addrs, (size_t)addr_count * sizeof(DWORD))))
+        return ERROR_INVALID_PARAMETER;
+    if (server_count > 0 && (!servers || !tt_mem_readable(servers, (size_t)server_count * sizeof(DWORD))))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string host16, adapter16, dom16;
+    if (!read_dns_input_str(host, 0, cs, host16) || host16.empty()) return ERROR_INVALID_PARAMETER;
+    if (adapter && !read_dns_input_str(adapter, 0, cs, adapter16)) return ERROR_INVALID_PARAMETER;
+    if (domain && !read_dns_input_str(domain, 0, cs, dom16)) return ERROR_INVALID_PARAMETER;
+    if (server_count > 0) {
+        DWORD sip = 0;
+        memcpy(&sip, servers, sizeof sip);
+        if (sip != 0) g_last_update_ip.store(sip, std::memory_order_relaxed);
+    }
+    dns_async_reg_entry e;
+    e.adapter = tt::U8((const WCHAR *)adapter16.c_str()).c_str();
+    e.host = tt::U8((const WCHAR *)host16.c_str()).c_str();
+    e.domain = tt::U8((const WCHAR *)dom16.c_str()).c_str();
+    e.flags = flags;
+    if (addr_count > 0) {
+        e.addrs.resize(addr_count);
+        memcpy(e.addrs.data(), addrs, (size_t)addr_count * sizeof(DWORD));
+    }
+    {
+        tt::ScopedLock l(dns_policy_lock);
+        if (g_async_regs.size() < 256) g_async_regs.push_back(std::move(e));
+    }
+    return 0;
+}
+
+LONG update_test_impl(HANDLE hContext, const void *pszName, DWORD dwOptions, void *pServerList, int cs)
+{
+    if (!pszName || !valid_dns_ctx(hContext)) return ERROR_INVALID_PARAMETER;
+    std::u16string u16;
+    if (!read_dns_input_str(pszName, 0, cs, u16) || u16.empty()) return DNS_ERROR_INVALID_NAME_;
+    DWORD vst = validate(u16.c_str(), DnsNameDomain_);
+    if (vst && vst != DNS_ERROR_NON_RFC_NAME_) return (LONG)vst;
+    record_server_list_ip(pServerList);
+    if (dwOptions & DNS_QUERY_NO_WIRE_QUERY_) return 0;
+    return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
+}
+} // namespace
+
+static WINAPI void *tt_DnsApiAlloc(DWORD size) { return dns_heap_alloc(size); }
+static WINAPI void *tt_DnsApiAllocZero(DWORD size) { return dns_heap_alloc(size); }
+static WINAPI void tt_DnsApiFree(void *pData);
+static WINAPI void *tt_DnsApiRealloc(void *pMem, DWORD size)
+{
+    if (size > 0x7FFFFFFFu) return nullptr;
+    if (!pMem) return dns_heap_alloc(size);
+    if (!size) { tt_DnsApiFree(pMem); return nullptr; }
+    bool is_custom = false;
+    dns_custom_block blk = {};
+    {
+        tt::ScopedLock l(dns_alloc_lock);
+        auto it = dns_custom_allocs.find(pMem);
+        if (it != dns_custom_allocs.end()) {
+            is_custom = true;
+            blk = it->second;
+        }
+    }
+    void *np = nullptr;
+    if (is_custom) {
+        if (!blk.rfn) return nullptr;
+        np = blk.rfn(pMem, size);
+    } else {
+        np = tt_heap_realloc(pMem, size, false);
+    }
+    if (np) {
+        tt::ScopedLock l(dns_alloc_lock);
+        if (is_custom) {
+            dns_custom_allocs.erase(pMem);
+            dns_custom_allocs[np] = blk;
+        }
+        if (dns_list_nodes.erase(pMem)) dns_list_nodes.insert(np);
+    }
+    return np;
+}
+static WINAPI void tt_DnsApiFree(void *pData)
+{
+    if (!pData) return;
+    int kind = 0;
+    {
+        tt::ScopedLock l(dns_alloc_lock);
+        if (dns_net_infos.count(pData)) kind = 2;
+        else if (dns_search_infos.count(pData)) kind = 3;
+        else if (dns_adapter_infos.count(pData)) kind = 4;
+        else if (dns_list_nodes.erase(pData)) kind = 1;
+    }
+    if (kind == 2) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)pData);
+    else if (kind == 3) tt_DnsFreeSearchInformation((DNS_SEARCH_INFORMATION_ *)pData);
+    else if (kind == 4) tt_DnsFreeAdapterInformation((DNS_ADAPTER_INFORMATION_ *)pData);
+    else dns_heap_free(pData);
+}
+static WINAPI void tt_DnsApiHeapReset(void *pAlloc, void *pRealloc, void *pFree)
+{
+    tt::ScopedLock l(dns_alloc_lock);
+    g_dns_alloc = (dns_alloc_fn)pAlloc;
+    g_dns_realloc = (dns_realloc_fn)pRealloc;
+    g_dns_free = (dns_free_fn)pFree;
+}
+static WINAPI DNS_RECORD_ *tt_DnsAllocateRecord(WORD wBufferLength)
+{
+    size_t dsz = wBufferLength > sizeof(DNS_RECORD_::Data) ? (size_t)wBufferLength : sizeof(DNS_RECORD_::Data);
+    size_t total = 0;
+    if (!tt::checked_add(offsetof(DNS_RECORD_, Data), dsz, &total)) return nullptr;
+    DNS_RECORD_ *r = (DNS_RECORD_ *)dns_list_alloc(total);
+    if (r) r->wDataLength = wBufferLength;
+    return r;
+}
+
+static WINAPI DWORD tt_DnsGetBufferLengthForStringCopy(const void *pchString, DWORD cchString, int CharSetIn, int CharSetOut)
+{
+    std::u16string u16;
+    if (!read_dns_input_str(pchString, cchString, CharSetIn, u16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    std::vector<BYTE> enc;
+    if (!encode_dns_output_str(u16, CharSetOut, enc) || enc.size() > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return (DWORD)enc.size();
+}
+static WINAPI DWORD tt_DnsCopyStringEx(void *pBuffer, const void *pszString, DWORD cchString, int CharSetIn, int CharSetOut)
+{
+    if (!pBuffer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::u16string u16;
+    if (!read_dns_input_str(pszString, cchString, CharSetIn, u16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    std::vector<BYTE> enc;
+    if (!encode_dns_output_str(u16, CharSetOut, enc) || enc.size() > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!tt_mem_writable(pBuffer, enc.size())) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memcpy(pBuffer, enc.data(), enc.size());
+    size_t nul_sz = (CharSetOut == CS_UNICODE) ? sizeof(WCHAR) : 1;
+    tt_set_last_error(0);
+    return (DWORD)(enc.size() >= nul_sz ? enc.size() - nul_sz : 0);
+}
+static WINAPI char *tt_DnsCreateStringCopy(const char *pchString, DWORD cchString)
+{
+    if (!pchString) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t len = 0;
+    if (cchString == 0) {
+        if (!tt_safe_strnlen(pchString, 1, DNS_MAX_STR_COPY_CHARS_, &len)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+    } else {
+        if (cchString > DNS_MAX_STR_COPY_CHARS_ || !tt_mem_readable(pchString, cchString)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        len = cchString;
+    }
+    char *out = (char *)dns_heap_alloc(len + 1);
+    if (!out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (len) memcpy(out, pchString, len);
+    out[len] = '\0';
+    return out;
+}
+static WINAPI void *tt_DnsStringCopyAllocateEx(const void *pString, DWORD cchString, int CharSetIn, int CharSetOut)
+{
+    std::u16string u16;
+    if (!read_dns_input_str(pString, cchString, CharSetIn, u16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    std::vector<BYTE> enc;
+    if (!encode_dns_output_str(u16, CharSetOut, enc) || enc.size() > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    void *buf = dns_heap_alloc(enc.size());
+    if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    memcpy(buf, enc.data(), enc.size());
+    return buf;
+}
+static WINAPI char *tt_DnsCreateStandardDnsNameCopy(const char *pchName, DWORD cchName, DWORD dwFlag)
+{
+    (void)dwFlag;
+    if (!pchName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t len = 0;
+    if (cchName == 0) {
+        if (!tt_safe_strnlen(pchName, 1, 1024, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    } else {
+        if (cchName > 1024 || !tt_mem_readable(pchName, cchName)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        len = cchName;
+    }
+    std::string nm(pchName, len);
+    while (!nm.empty() && (nm.back() == ' ' || nm.back() == '\t')) nm.pop_back();
+    size_t start = 0;
+    while (start < nm.size() && (nm[start] == ' ' || nm[start] == '\t')) start++;
+    nm.erase(0, start);
+    if (nm.empty()) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return nullptr; }
+    std::u16string u16 = to16(nm.c_str(), CS_UTF8);
+    DWORD vst = validate(u16.c_str(), DnsNameDomain_);
+    if (vst && vst != DNS_ERROR_NON_RFC_NAME_) { tt_set_last_error(vst); return nullptr; }
+    return dns_alloc_cstr(nm);
+}
+static WINAPI DWORD tt_DnsNameCopy(BYTE *pBuffer, DWORD *pdwBufLength, const void *pchString, DWORD cchString, int CharSetIn, int CharSetOut)
+{
+    if (!pdwBufLength || !tt_mem_writable(pdwBufLength, sizeof *pdwBufLength)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    std::u16string u16;
+    if (!read_dns_input_str(pchString, cchString, CharSetIn, u16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    std::vector<BYTE> enc;
+    if (!encode_dns_output_str(u16, CharSetOut, enc) || enc.size() > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    DWORD need = (DWORD)enc.size();
+    if (!pBuffer || *pdwBufLength < need) {
+        *pdwBufLength = need;
+        tt_set_last_error(ERROR_MORE_DATA_);
+        return 0;
+    }
+    if (!tt_mem_writable(pBuffer, need)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memcpy(pBuffer, enc.data(), need);
+    *pdwBufLength = need;
+    return need;
+}
+static WINAPI void *tt_DnsNameCopyAllocate(const void *pchString, DWORD cchString, int CharSetIn, int CharSetOut)
+{
+    return tt_DnsStringCopyAllocateEx(pchString, cchString, CharSetIn, CharSetOut);
+}
+static WINAPI DWORD tt_DnsDowncaseDnsNameLabel(char *pchResult, DWORD cchResult, const char *pchLabel, DWORD cchLabel)
+{
+    if (!pchResult || !pchLabel) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t len = 0;
+    if (cchLabel == 0) {
+        if (!tt_safe_strnlen(pchLabel, 1, 1024, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    } else {
+        if (cchLabel > 1024 || !tt_mem_readable(pchLabel, cchLabel)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        len = cchLabel;
+    }
+    if (cchResult < len + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!tt_mem_writable(pchResult, len + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)pchLabel[i];
+        pchResult[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : (char)ch;
+    }
+    pchResult[len] = '\0';
+    tt_set_last_error(0);
+    return (DWORD)len;
+}
+static WINAPI char *tt_DnsWriteReverseNameStringForIpAddress(char *pBuffer, DWORD ip4)
+{
+    if (!pBuffer) return nullptr;
+    BYTE b[4];
+    memcpy(b, &ip4, 4);
+    char tmp[64];
+    int n = snprintf(tmp, sizeof tmp, "%u.%u.%u.%u.in-addr.arpa.", b[3], b[2], b[1], b[0]);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return nullptr;
+    if (!tt_mem_writable(pBuffer, (size_t)n + 1)) return nullptr;
+    memcpy(pBuffer, tmp, (size_t)n + 1);
+    return pBuffer + n;
+}
+static WINAPI char *tt_DnsCreateReverseNameStringForIpAddress(DWORD ip4)
+{
+    BYTE b[4];
+    memcpy(b, &ip4, 4);
+    char tmp[64];
+    int n = snprintf(tmp, sizeof tmp, "%u.%u.%u.%u.in-addr.arpa.", b[3], b[2], b[1], b[0]);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return nullptr;
+    return dns_alloc_cstr(std::string(tmp, (size_t)n));
+}
+static WINAPI char *tt_DnsIpv6AddressToString(char *pchString, const BYTE *pIp6Addr)
+{
+    if (!pchString || !pIp6Addr || !tt_mem_readable(pIp6Addr, 16)) return nullptr;
+    char tmp[INET6_ADDRSTRLEN] = {};
+    if (!inet_ntop(AF_INET6, pIp6Addr, tmp, sizeof tmp)) return nullptr;
+    size_t len = strlen(tmp);
+    if (!tt_mem_writable(pchString, len + 1)) return nullptr;
+    memcpy(pchString, tmp, len + 1);
+    return pchString + len;
+}
+static WINAPI BOOL tt_DnsIpv6StringToAddress(BYTE *pIp6Addr, const char *pchString, DWORD dwStringLength)
+{
+    if (!pIp6Addr || !pchString || !tt_mem_writable(pIp6Addr, 16)) return FALSE;
+    size_t len = 0;
+    if (dwStringLength == 0) {
+        if (!tt_safe_strnlen(pchString, 1, 128, &len)) return FALSE;
+    } else {
+        if (dwStringLength >= 128 || !tt_mem_readable(pchString, dwStringLength)) return FALSE;
+        len = dwStringLength;
+    }
+    if (len == 0 || len >= 128) return FALSE;
+    char tmp[128];
+    memcpy(tmp, pchString, len);
+    tmp[len] = '\0';
+    in6_addr a6 = {};
+    if (inet_pton(AF_INET6, tmp, &a6) != 1) return FALSE;
+    memcpy(pIp6Addr, &a6, 16);
+    return TRUE;
+}
+static WINAPI BOOL tt_DnsIsAMailboxType(WORD wType)
+{
+    return (wType == 7 /* MB */ || wType == 8 /* MG */ || wType == 9 /* MR */ ||
+            wType == 14 /* MINFO */ || wType == 17 /* RP */) ? TRUE : FALSE;
+}
+static WINAPI BYTE tt_DnsIsStatusRcode(LONG status)
+{
+    if (status >= 9001 && status <= 9018) return (BYTE)(status - 9000);
+    return 0;
+}
+static WINAPI BOOL tt_DnsIsStringCountValidForTextType(WORD wType, WORD StringCount)
+{
+    switch (wType) {
+    case T_TXT_: return StringCount >= 1 ? TRUE : FALSE;
+    case 13 /* HINFO */: return StringCount == 2 ? TRUE : FALSE;
+    case 19 /* X25 */:   return StringCount == 1 ? TRUE : FALSE;
+    case 20 /* ISDN */:  return (StringCount == 1 || StringCount == 2) ? TRUE : FALSE;
+    default: return FALSE;
+    }
+}
+static WINAPI LONG tt_DnsMapRcodeToStatus(BYTE rcode)
+{
+    if (rcode == 0) return 0;
+    if (rcode <= 18) return (LONG)rcode_error(rcode);
+    return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
+}
+static WINAPI const char *tt_DnsStatusString(LONG status)
+{
+    switch ((DWORD)status) {
+    case 0:    return "NO_ERROR";
+    case 87:   return "ERROR_INVALID_PARAMETER";
+    case 120:  return "ERROR_CALL_NOT_IMPLEMENTED";
+    case 123:  return "ERROR_INVALID_NAME";
+    case 234:  return "ERROR_MORE_DATA";
+    case 1223: return "ERROR_CANCELLED";
+    case 1460: return "ERROR_TIMEOUT";
+    case 9001: return "DNS_ERROR_RCODE_FORMAT_ERROR";
+    case 9002: return "DNS_ERROR_RCODE_SERVER_FAILURE";
+    case 9003: return "DNS_ERROR_RCODE_NAME_ERROR";
+    case 9004: return "DNS_ERROR_RCODE_NOT_IMPLEMENTED";
+    case 9005: return "DNS_ERROR_RCODE_REFUSED";
+    case 9006: return "DNS_ERROR_RCODE_YXDOMAIN";
+    case 9007: return "DNS_ERROR_RCODE_YXRRSET";
+    case 9008: return "DNS_ERROR_RCODE_NXRRSET";
+    case 9009: return "DNS_ERROR_RCODE_NOTAUTH";
+    case 9010: return "DNS_ERROR_RCODE_NOTZONE";
+    case 9016: return "DNS_ERROR_RCODE_BADSIG";
+    case 9017: return "DNS_ERROR_RCODE_BADKEY";
+    case 9018: return "DNS_ERROR_RCODE_BADTIME";
+    case 9501: return "DNS_INFO_NO_RECORDS";
+    case 9502: return "DNS_ERROR_BAD_PACKET";
+    case 9506: return "DNS_REQUEST_PENDING";
+    case 9556: return "DNS_ERROR_NON_RFC_NAME";
+    case 9560: return "DNS_ERROR_INVALID_NAME_CHAR";
+    case 9852: return "DNS_ERROR_NO_DNS_SERVERS";
+    default:   return "DNS_STATUS_UNKNOWN";
+    }
+}
+static WINAPI BOOL tt_DnsNameCompare_UTF8(const char *a, const char *b)
+{
+    if (!a || !b) return (!a && !b) ? TRUE : FALSE;
+    std::u16string ua, ub;
+    if (!read_dns_input_str(a, 0, CS_UTF8, ua) || !read_dns_input_str(b, 0, CS_UTF8, ub)) return FALSE;
+    return name_eq(ua.c_str(), ub.c_str()) ? TRUE : FALSE;
+}
+static WINAPI DWORD tt_DnsNameCompareEx_A(const char *a, const char *b, DWORD reserved) { (void)reserved; return compare_names_ex(a, b, CS_ANSI); }
+static WINAPI DWORD tt_DnsNameCompareEx_W(const WCHAR *a, const WCHAR *b, DWORD reserved) { (void)reserved; return compare_names_ex(a, b, CS_UNICODE); }
+static WINAPI DWORD tt_DnsNameCompareEx_UTF8(const char *a, const char *b, DWORD reserved) { (void)reserved; return compare_names_ex(a, b, CS_UTF8); }
+static WINAPI DWORD tt_DnsRelationalCompare_W(const WCHAR *a, const WCHAR *b) { return compare_names_ex(a, b, CS_UNICODE); }
+static WINAPI DWORD tt_DnsRelationalCompare_UTF8(const char *a, const char *b) { return compare_names_ex(a, b, CS_UTF8); }
+
+static WINAPI LONG tt_DnsValidateNameOrIp_TempW(const WCHAR *pwszName, int Format)
+{
+    std::u16string u16;
+    if (!read_dns_input_str(pwszName, 0, CS_UNICODE, u16) || u16.empty()) return (LONG)ERROR_INVALID_NAME_;
+    std::string u8 = tt::U8((const WCHAR *)u16.c_str()).c_str();
+    in_addr a4 = {};
+    in6_addr a6 = {};
+    if (inet_pton(AF_INET, u8.c_str(), &a4) == 1 || inet_pton(AF_INET6, u8.c_str(), &a6) == 1)
+        return 0;
+    return (LONG)validate(u16.c_str(), Format);
+}
+static WINAPI const char *tt_DnsRecordStringForType(WORD wType)
+{
+    for (const dns_type_entry &e : g_dns_types)
+        if (e.type == wType) return e.name;
+    return nullptr;
+}
+static WINAPI const char *tt_DnsRecordStringForWritableType(WORD wType)
+{
+    for (const dns_type_entry &e : g_dns_types)
+        if (e.type == wType) return e.writable ? e.name : nullptr;
+    return nullptr;
+}
+static WINAPI WORD tt_DnsRecordTypeForName(const char *pszName, DWORD cchName)
+{
+    if (!pszName) return 0;
+    size_t len = 0;
+    if (cchName == 0) {
+        if (!tt_safe_strnlen(pszName, 1, 64, &len)) return 0;
+    } else {
+        if (cchName >= 64 || !tt_mem_readable(pszName, cchName)) return 0;
+        len = cchName;
+    }
+    if (len == 0 || len >= 64) return 0;
+    char buf[64];
+    memcpy(buf, pszName, len);
+    buf[len] = '\0';
+    for (const dns_type_entry &e : g_dns_types)
+        if (!strcasecmp(buf, e.name)) return e.type;
+    if (!strcasecmp(buf, "ALL") || !strcmp(buf, "*")) return T_ANY_;
+    if (!strcasecmp(buf, "TEXT")) return T_TXT_;
+    if (len > 4 && !strncasecmp(buf, "TYPE", 4)) {
+        char *end = nullptr;
+        unsigned long v = strtoul(buf + 4, &end, 10);
+        if (end && *end == '\0' && v > 0 && v <= 0xFFFF) return (WORD)v;
+    }
+    return 0;
+}
+static WINAPI DWORD tt_DnsWinsRecordFlagForString(const char *pchName, DWORD cchName)
+{
+    if (!pchName) return 0;
+    size_t len = 0;
+    if (cchName == 0) {
+        if (!tt_safe_strnlen(pchName, 1, 64, &len)) return 0;
+    } else {
+        if (cchName >= 64 || !tt_mem_readable(pchName, cchName)) return 0;
+        len = cchName;
+    }
+    if (len == 0 || len >= 64) return 0;
+    char buf[64];
+    memcpy(buf, pchName, len);
+    buf[len] = '\0';
+    if (!strcasecmp(buf, "LOCAL")) return 0x00010000u;
+    if (!strcasecmp(buf, "SCOPE")) return 0x80000000u;
+    return 0;
+}
+static WINAPI char *tt_DnsWinsRecordFlagString(DWORD dwFlag, char *pchBuf)
+{
+    if (!pchBuf) return nullptr;
+    const char *s = (dwFlag & 0x00010000u) ? "LOCAL" : (dwFlag & 0x80000000u) ? "SCOPE" : "";
+    size_t len = strlen(s);
+    if (!tt_mem_writable(pchBuf, len + 1)) return nullptr;
+    memcpy(pchBuf, s, len + 1);
+    return pchBuf + len;
+}
+static WINAPI DWORD tt_GetCurrentTimeInSeconds(void)
+{
+    return (DWORD)time(nullptr);
+}
+static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceCopyInstance(DNS_SERVICE_INSTANCE_ *pOrig)
+{
+    if (!pOrig || !tt_mem_readable(pOrig, sizeof *pOrig)) return nullptr;
+    DNS_SERVICE_INSTANCE_ snap;
+    memcpy(&snap, pOrig, sizeof snap);
+    if (snap.dwPropertyCount > SD_MAX_PROPS_) return nullptr;
+    std::u16string inst_w, host_w;
+    if (snap.pszInstanceName && !safe_read_wstr(snap.pszInstanceName, 1024, inst_w)) return nullptr;
+    if (snap.pszHostName && !safe_read_wstr(snap.pszHostName, 1024, host_w)) return nullptr;
+    DWORD ip4_val = 0;
+    BYTE ip6_val[16] = {};
+    if (snap.ip4Address) {
+        if (!tt_mem_readable(snap.ip4Address, sizeof(DWORD))) return nullptr;
+        memcpy(&ip4_val, snap.ip4Address, sizeof(DWORD));
+    }
+    if (snap.ip6Address) {
+        if (!tt_mem_readable(snap.ip6Address, 16)) return nullptr;
+        memcpy(ip6_val, snap.ip6Address, 16);
+    }
+    std::vector<std::u16string> ks, vs;
+    std::vector<const WCHAR *> kp, vp;
+    if (snap.dwPropertyCount > 0) {
+        if (!snap.keys || !snap.values) return nullptr;
+        size_t arr_bytes = 0;
+        if (!tt::checked_mul((size_t)snap.dwPropertyCount, sizeof(WCHAR *), &arr_bytes)) return nullptr;
+        if (!tt_mem_readable(snap.keys, arr_bytes) || !tt_mem_readable(snap.values, arr_bytes)) return nullptr;
+        ks.resize(snap.dwPropertyCount);
+        vs.resize(snap.dwPropertyCount);
+        kp.resize(snap.dwPropertyCount, nullptr);
+        vp.resize(snap.dwPropertyCount, nullptr);
+        for (DWORD i = 0; i < snap.dwPropertyCount; i++) {
+            WCHAR *kw = nullptr, *vw = nullptr;
+            memcpy(&kw, snap.keys + i, sizeof kw);
+            memcpy(&vw, snap.values + i, sizeof vw);
+            if (kw) {
+                if (!safe_read_wstr(kw, 1024, ks[i])) return nullptr;
+                kp[i] = (const WCHAR *)ks[i].c_str();
+            }
+            if (vw) {
+                if (!safe_read_wstr(vw, 1024, vs[i])) return nullptr;
+                vp[i] = (const WCHAR *)vs[i].c_str();
+            }
+        }
+    }
+    DNS_SERVICE_INSTANCE_ *copy = tt_DnsServiceConstructInstance(
+        snap.pszInstanceName ? (const WCHAR *)inst_w.c_str() : nullptr,
+        snap.pszHostName ? (const WCHAR *)host_w.c_str() : nullptr,
+        snap.ip4Address ? &ip4_val : nullptr,
+        snap.ip6Address ? ip6_val : nullptr,
+        snap.wPort, snap.wPriority, snap.wWeight, snap.dwPropertyCount,
+        kp.empty() ? nullptr : kp.data(),
+        vp.empty() ? nullptr : vp.data());
+    if (copy) copy->dwInterfaceIndex = snap.dwInterfaceIndex;
+    return copy;
+}
+
+/* System / network / search / adapter DNS info */
+static WINAPI char *tt_DnsGetHostName_A(void) { return (char *)dns_alloc_encoded(tt_fp::dns_host_name(), CS_ANSI); }
+static WINAPI WCHAR *tt_DnsGetHostName_W(void) { return (WCHAR *)dns_alloc_encoded(tt_fp::dns_host_name(), CS_UNICODE); }
+static WINAPI char *tt_DnsGetHostName_UTF8(void) { return (char *)dns_alloc_encoded(tt_fp::dns_host_name(), CS_UTF8); }
+static WINAPI char *tt_DnsGetPrimaryDomainName_A(void) { return (char *)dns_alloc_encoded(primary_domain_u8(), CS_ANSI); }
+static WINAPI WCHAR *tt_DnsGetPrimaryDomainName_W(void) { return (WCHAR *)dns_alloc_encoded(primary_domain_u8(), CS_UNICODE); }
+static WINAPI char *tt_DnsGetPrimaryDomainName_UTF8(void) { return (char *)dns_alloc_encoded(primary_domain_u8(), CS_UTF8); }
+static WINAPI WCHAR *tt_DnsGetDomainName(void) { return tt_DnsGetPrimaryDomainName_W(); }
+
+static WINAPI DWORD tt_DnsGetDnsServerList(DWORD **ppDnsServerList)
+{
+    if (!ppDnsServerList || !tt_mem_writable(ppDnsServerList, sizeof *ppDnsServerList)) return 0;
+    *ppDnsServerList = nullptr;
+    std::vector<DWORD> srvs = host_v4_dns_servers();
+    DWORD *arr = dns_alloc_ip4_array(srvs);
+    if (!arr) return 0;
+    *ppDnsServerList = arr;
+    return (DWORD)srvs.size();
+}
+static WINAPI DWORD tt_DnsGetIpAddressList(DWORD **ppIpAddressList)
+{
+    if (!ppIpAddressList || !tt_mem_writable(ppIpAddressList, sizeof *ppIpAddressList)) return 0;
+    *ppIpAddressList = nullptr;
+    std::vector<std::pair<DWORD, DWORD>> infos = host_v4_addr_infos();
+    std::vector<DWORD> ips;
+    ips.reserve(infos.size());
+    for (const auto &p : infos) ips.push_back(p.first);
+    DWORD *arr = dns_alloc_ip4_array(ips);
+    if (!arr) return 0;
+    *ppIpAddressList = arr;
+    return (DWORD)ips.size();
+}
+static WINAPI DWORD tt_DnsGetIpAddressInfoList(DNS_IP_ADDRESS_INFO_ **ppIpAddressInfoList)
+{
+    if (!ppIpAddressInfoList || !tt_mem_writable(ppIpAddressInfoList, sizeof *ppIpAddressInfoList)) return 0;
+    *ppIpAddressInfoList = nullptr;
+    std::vector<std::pair<DWORD, DWORD>> infos = host_v4_addr_infos();
+    size_t bytes = 0;
+    if (!tt::checked_mul(infos.size(), sizeof(DNS_IP_ADDRESS_INFO_), &bytes)) return 0;
+    DNS_IP_ADDRESS_INFO_ *out = (DNS_IP_ADDRESS_INFO_ *)dns_heap_alloc(bytes ? bytes : sizeof(DNS_IP_ADDRESS_INFO_));
+    if (!out) return 0;
+    for (size_t i = 0; i < infos.size(); i++) {
+        out[i].ipAddress = infos[i].first;
+        out[i].subnetMask = infos[i].second;
+    }
+    *ppIpAddressInfoList = out;
+    return (DWORD)infos.size();
+}
+static WINAPI void tt_DnsFreeAdapterInformation(DNS_ADAPTER_INFORMATION_ *pAdapterInfo)
+{
+    if (!pAdapterInfo) return;
+    bool owned = false;
+    { tt::ScopedLock l(dns_alloc_lock); owned = dns_adapter_infos.erase(pAdapterInfo) != 0; }
+    if (!owned) return;
+    dns_heap_free(pAdapterInfo->pszAdapterGuidName);
+    dns_heap_free(pAdapterInfo->pszDomain);
+    dns_heap_free(pAdapterInfo->pIPAddresses);
+    dns_heap_free(pAdapterInfo->pIPSubnetMasks);
+    dns_heap_free(pAdapterInfo);
+}
+static WINAPI DNS_SEARCH_INFORMATION_ *tt_DnsGetSearchInformation(void)
+{
+    std::string prim = primary_domain_u8();
+    std::vector<std::string> sl = resolv_search_list();
+    size_t extra = sl.size() > 1 ? (sl.size() - 1) : 0;
+    size_t extra_bytes = 0, total = 0;
+    if (!tt::checked_mul(extra, sizeof(char *), &extra_bytes) ||
+        !tt::checked_add(sizeof(DNS_SEARCH_INFORMATION_), extra_bytes, &total))
+        return nullptr;
+    DNS_SEARCH_INFORMATION_ *si = (DNS_SEARCH_INFORMATION_ *)dns_heap_alloc(total);
+    if (!si) return nullptr;
+    si->pszPrimaryDomainName = dns_alloc_cstr(prim);
+    if (!si->pszPrimaryDomainName) { dns_heap_free(si); return nullptr; }
+    si->cNameCount = (DWORD)sl.size();
+    for (size_t i = 0; i < sl.size(); i++) {
+        si->aSearchListNames[i] = dns_alloc_cstr(sl[i]);
+        if (!si->aSearchListNames[i]) {
+            for (size_t j = 0; j < i; j++) dns_heap_free(si->aSearchListNames[j]);
+            dns_heap_free(si->pszPrimaryDomainName);
+            dns_heap_free(si);
+            return nullptr;
+        }
+    }
+    { tt::ScopedLock l(dns_alloc_lock); dns_search_infos.insert(si); }
+    return si;
+}
+static WINAPI void tt_DnsFreeSearchInformation(DNS_SEARCH_INFORMATION_ *pSearchInfo)
+{
+    if (!pSearchInfo) return;
+    bool owned = false;
+    { tt::ScopedLock l(dns_alloc_lock); owned = dns_search_infos.erase(pSearchInfo) != 0; }
+    if (!owned) return;
+    dns_heap_free(pSearchInfo->pszPrimaryDomainName);
+    for (DWORD i = 0; i < pSearchInfo->cNameCount; i++) dns_heap_free(pSearchInfo->aSearchListNames[i]);
+    dns_heap_free(pSearchInfo);
+}
+static WINAPI DNS_NETWORK_INFORMATION_ *tt_DnsGetNetworkInformation(void)
+{
+    DNS_SEARCH_INFORMATION_ *si = tt_DnsGetSearchInformation();
+    if (!si) return nullptr;
+    std::vector<DWORD> srvs = host_v4_dns_servers();
+    std::string dom = primary_domain_u8();
+    std::vector<DNS_ADAPTER_INFORMATION_ *> adapters;
+    for (const tt_net::ifc &i : tt_net::interfaces()) {
+        std::vector<DWORD> ips, masks;
+        for (const tt_net::uaddr &u : i.v4) {
+            if (u.a.ss_family != AF_INET) continue;
+            DWORD ip = 0;
+            memcpy(&ip, &((const sockaddr_in *)&u.a)->sin_addr, 4);
+            DWORD mask = (u.prefix > 0 && u.prefix <= 32) ? htonl(0xFFFFFFFFu << (32 - u.prefix)) : 0;
+            ips.push_back(ip);
+            masks.push_back(mask);
+        }
+        std::string gname = tt_net::guid_str(tt_net::guid_of(i.name));
+        DWORD flags = tt_net::up(i) ? 1u : 0u;
+        DNS_ADAPTER_INFORMATION_ *ai = alloc_adapter_info(gname, dom, ips, masks, srvs, flags);
+        if (!ai) {
+            for (DNS_ADAPTER_INFORMATION_ *x : adapters) tt_DnsFreeAdapterInformation(x);
+            tt_DnsFreeSearchInformation(si);
+            return nullptr;
+        }
+        adapters.push_back(ai);
+    }
+    size_t extra = adapters.size() > 1 ? (adapters.size() - 1) : 0;
+    size_t extra_bytes = 0, total = 0;
+    if (!tt::checked_mul(extra, sizeof(DNS_ADAPTER_INFORMATION_ *), &extra_bytes) ||
+        !tt::checked_add(sizeof(DNS_NETWORK_INFORMATION_), extra_bytes, &total)) {
+        for (DNS_ADAPTER_INFORMATION_ *x : adapters) tt_DnsFreeAdapterInformation(x);
+        tt_DnsFreeSearchInformation(si);
+        return nullptr;
+    }
+    DNS_NETWORK_INFORMATION_ *ni = (DNS_NETWORK_INFORMATION_ *)dns_heap_alloc(total);
+    if (!ni) {
+        for (DNS_ADAPTER_INFORMATION_ *x : adapters) tt_DnsFreeAdapterInformation(x);
+        tt_DnsFreeSearchInformation(si);
+        return nullptr;
+    }
+    ni->pSearchInformation = si;
+    ni->cAdapterCount = (DWORD)adapters.size();
+    for (size_t i = 0; i < adapters.size(); i++) ni->aAdapterInfoList[i] = adapters[i];
+    { tt::ScopedLock l(dns_alloc_lock); dns_net_infos.insert(ni); }
+    return ni;
+}
+static WINAPI void tt_DnsFreeNetworkInformation(DNS_NETWORK_INFORMATION_ *pNetInfo)
+{
+    if (!pNetInfo) return;
+    bool owned = false;
+    { tt::ScopedLock l(dns_alloc_lock); owned = dns_net_infos.erase(pNetInfo) != 0; }
+    if (!owned) return;
+    tt_DnsFreeSearchInformation(pNetInfo->pSearchInformation);
+    for (DWORD i = 0; i < pNetInfo->cAdapterCount; i++) tt_DnsFreeAdapterInformation(pNetInfo->aAdapterInfoList[i]);
+    dns_heap_free(pNetInfo);
+}
+static WINAPI DWORD tt_DnsGetLastServerUpdateIP(void)
+{
+    return g_last_update_ip.load(std::memory_order_relaxed);
+}
+static WINAPI LONG tt_DnsFindAuthoritativeZone(const char *pszName, DWORD dwFlags, void *aipQueryServers, DNS_NETWORK_INFORMATION_ **ppNetworkInfo)
+{
+    if (!pszName || !ppNetworkInfo || !tt_mem_writable(ppNetworkInfo, sizeof *ppNetworkInfo))
+        return ERROR_INVALID_PARAMETER;
+    *ppNetworkInfo = nullptr;
+    std::u16string u16;
+    if (!read_dns_input_str(pszName, 0, CS_UTF8, u16) || u16.empty()) return (LONG)DNS_ERROR_INVALID_NAME_;
+    DWORD vst = validate(u16.c_str(), DnsNameDomain_);
+    if (vst && vst != DNS_ERROR_NON_RFC_NAME_) return (LONG)vst;
+    std::string nm = tt::U8((const WCHAR *)u16.c_str()).c_str();
+    record_server_list_ip(aipQueryServers);
+
+    std::vector<DWORD> srvs;
+    if (aipQueryServers && tt_mem_readable(aipQueryServers, sizeof(DWORD))) {
+        DWORD cnt = 0;
+        memcpy(&cnt, aipQueryServers, sizeof cnt);
+        if (cnt > 0 && cnt <= 64 && tt_mem_readable(aipQueryServers, (size_t)(1 + cnt) * sizeof(DWORD))) {
+            srvs.resize(cnt);
+            memcpy(srvs.data(), (const BYTE *)aipQueryServers + sizeof(DWORD), (size_t)cnt * sizeof(DWORD));
+        }
+    }
+    if (srvs.empty()) srvs = host_v4_dns_servers();
+
+    std::string cn = canon_dns_name(nm);
+    bool is_local = (cn == "localhost" || cn == "." || (dwFlags & DNS_QUERY_NO_WIRE_QUERY_));
+    if (!is_local) {
+        DNS_RECORD_ *recs = nullptr;
+        DWORD st = query(nm.c_str(), T_SOA_, dwFlags, CS_UTF8, &recs);
+        if (recs) free_list(recs);
+        if (st != 0) return (LONG)st;
+    }
+    if (srvs.empty()) srvs.push_back(htonl(INADDR_LOOPBACK));
+    g_last_update_ip.store(srvs[0], std::memory_order_relaxed);
+
+    DNS_SEARCH_INFORMATION_ *si = (DNS_SEARCH_INFORMATION_ *)dns_heap_alloc(sizeof(DNS_SEARCH_INFORMATION_));
+    if (!si) return ERROR_NOT_ENOUGH_MEMORY;
+    si->pszPrimaryDomainName = dns_alloc_cstr(nm);
+    if (!si->pszPrimaryDomainName) { dns_heap_free(si); return ERROR_NOT_ENOUGH_MEMORY; }
+    si->cNameCount = 0;
+    { tt::ScopedLock l(dns_alloc_lock); dns_search_infos.insert(si); }
+
+    DNS_ADAPTER_INFORMATION_ *ai = alloc_adapter_info("FAZ", nm, {}, {}, srvs, 1);
+    if (!ai) { tt_DnsFreeSearchInformation(si); return ERROR_NOT_ENOUGH_MEMORY; }
+
+    DNS_NETWORK_INFORMATION_ *ni = (DNS_NETWORK_INFORMATION_ *)dns_heap_alloc(sizeof(DNS_NETWORK_INFORMATION_));
+    if (!ni) { tt_DnsFreeAdapterInformation(ai); tt_DnsFreeSearchInformation(si); return ERROR_NOT_ENOUGH_MEMORY; }
+    ni->pSearchInformation = si;
+    ni->cAdapterCount = 1;
+    ni->aAdapterInfoList[0] = ai;
+    { tt::ScopedLock l(dns_alloc_lock); dns_net_infos.insert(ni); }
+    *ppNetworkInfo = ni;
+    return 0;
+}
+
+/* Registration policy & dynamic update APIs */
+static WINAPI BOOL tt_DnsEnableDynamicRegistration(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (k.empty()) g_dyn_reg_default = true;
+    else g_dyn_reg_adapters[k] = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_DnsDisableDynamicRegistration(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (k.empty()) g_dyn_reg_default = false;
+    else g_dyn_reg_adapters[k] = false;
+    return TRUE;
+}
+static WINAPI BOOL tt_DnsIsDynamicRegistrationEnabled(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (!k.empty()) {
+        auto it = g_dyn_reg_adapters.find(k);
+        if (it != g_dyn_reg_adapters.end()) return it->second ? TRUE : FALSE;
+    }
+    return g_dyn_reg_default ? TRUE : FALSE;
+}
+static WINAPI BOOL tt_DnsEnableAdapterDomainNameRegistration(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (k.empty()) g_adapter_dom_reg_default = true;
+    else g_adapter_dom_reg_adapters[k] = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_DnsDisableAdapterDomainNameRegistration(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (k.empty()) g_adapter_dom_reg_default = false;
+    else g_adapter_dom_reg_adapters[k] = false;
+    return TRUE;
+}
+static WINAPI BOOL tt_DnsIsAdapterDomainNameRegistrationEnabled(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (!k.empty()) {
+        auto it = g_adapter_dom_reg_adapters.find(k);
+        if (it != g_adapter_dom_reg_adapters.end()) return it->second ? TRUE : FALSE;
+    }
+    return g_adapter_dom_reg_default ? TRUE : FALSE;
+}
+static WINAPI DWORD tt_DnsGetMaxNumberOfAddressesToRegister(const WCHAR *pwszAdapterName)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::ScopedLock l(dns_policy_lock);
+    if (!k.empty()) {
+        auto it = g_max_addr_reg_adapters.find(k);
+        if (it != g_max_addr_reg_adapters.end()) return it->second;
+    }
+    return g_max_addr_reg_default;
+}
+static WINAPI DWORD tt_DnsSetMaxNumberOfAddressesToRegister(const WCHAR *pwszAdapterName, DWORD dwMaxCount)
+{
+    std::string k;
+    if (!policy_adapter_key(pwszAdapterName, k)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(dns_policy_lock);
+    if (k.empty()) g_max_addr_reg_default = dwMaxCount;
+    else g_max_addr_reg_adapters[k] = dwMaxCount;
+    return 0;
+}
+static WINAPI DWORD tt_DnsEnableBNodeResolverThread(void)
+{
+    g_bnode_enabled.store(true, std::memory_order_relaxed);
+    return 0;
+}
+static WINAPI DWORD tt_DnsDisableBNodeResolverThread(void)
+{
+    g_bnode_enabled.store(false, std::memory_order_relaxed);
+    return 0;
+}
+
+static WINAPI LONG tt_DnsAddRecordSet_A(HANDLE h, DNS_RECORD_ *r, DWORD o, void *s, void *res) { return add_record_set_impl(h, r, o, s, res); }
+static WINAPI LONG tt_DnsAddRecordSet_W(HANDLE h, DNS_RECORD_ *r, DWORD o, void *s, void *res) { return add_record_set_impl(h, r, o, s, res); }
+static WINAPI LONG tt_DnsAddRecordSet_UTF8(HANDLE h, DNS_RECORD_ *r, DWORD o, void *s, void *res) { return add_record_set_impl(h, r, o, s, res); }
+static WINAPI LONG tt_DnsModifyRecordSet_A(HANDLE h, DNS_RECORD_ *c, DNS_RECORD_ *n, DWORD o, void *s, void *res) { return modify_record_set_impl(h, c, n, o, s, res); }
+static WINAPI LONG tt_DnsModifyRecordSet_W(HANDLE h, DNS_RECORD_ *c, DNS_RECORD_ *n, DWORD o, void *s, void *res) { return modify_record_set_impl(h, c, n, o, s, res); }
+static WINAPI LONG tt_DnsModifyRecordSet_UTF8(HANDLE h, DNS_RECORD_ *c, DNS_RECORD_ *n, DWORD o, void *s, void *res) { return modify_record_set_impl(h, c, n, o, s, res); }
+static WINAPI LONG tt_DnsReplaceRecordSet_A(void *set, DWORD o, HANDLE c, void *s, void *r) { return replace_record_set(set, o, c, s, r); }
+static WINAPI LONG tt_DnsReplaceRecordSet_W(void *set, DWORD o, HANDLE c, void *s, void *r) { return replace_record_set(set, o, c, s, r); }
+static WINAPI LONG tt_DnsReplaceRecordSet_UTF8(void *set, DWORD o, HANDLE c, void *s, void *r) { return replace_record_set(set, o, c, s, r); }
+static WINAPI LONG tt_DnsCheckNameCollision_A(const char *name, DWORD opts) { return check_name_collision_impl(name, opts, CS_ANSI); }
+static WINAPI LONG tt_DnsCheckNameCollision_W(const WCHAR *name, DWORD opts) { return check_name_collision_impl(name, opts, CS_UNICODE); }
+static WINAPI LONG tt_DnsCheckNameCollision_UTF8(const char *name, DWORD opts) { return check_name_collision_impl(name, opts, CS_UTF8); }
+
+static WINAPI DWORD tt_DnsAsyncRegisterInit(const WCHAR *pwszAdapterName)
+{
+    if (pwszAdapterName) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(pwszAdapterName, 512, &len)) return ERROR_INVALID_PARAMETER;
+    }
+    g_async_reg_refs.fetch_add(1, std::memory_order_acq_rel);
+    return 0;
+}
+static WINAPI DWORD tt_DnsAsyncRegisterTerm(void)
+{
+    LONG prev = g_async_reg_refs.load(std::memory_order_acquire);
+    while (prev > 0 && !g_async_reg_refs.compare_exchange_weak(prev, prev - 1, std::memory_order_acq_rel)) {}
+    if (prev <= 1) {
+        tt::ScopedLock l(dns_policy_lock);
+        g_async_regs.clear();
+    }
+    return 0;
+}
+static WINAPI DWORD tt_DnsAsyncRegisterHostAddrs_A(const char *a, const char *h, void *ha, DWORD hc, void *ds, DWORD sc, const char *d, void *cb, void *ctx, DWORD fl)
+{ return async_reg_host_addrs_impl(a, h, ha, hc, ds, sc, d, cb, ctx, fl, CS_ANSI); }
+static WINAPI DWORD tt_DnsAsyncRegisterHostAddrs_W(const WCHAR *a, const WCHAR *h, void *ha, DWORD hc, void *ds, DWORD sc, const WCHAR *d, void *cb, void *ctx, DWORD fl)
+{ return async_reg_host_addrs_impl(a, h, ha, hc, ds, sc, d, cb, ctx, fl, CS_UNICODE); }
+static WINAPI DWORD tt_DnsAsyncRegisterHostAddrs_UTF8(const char *a, const char *h, void *ha, DWORD hc, void *ds, DWORD sc, const char *d, void *cb, void *ctx, DWORD fl)
+{ return async_reg_host_addrs_impl(a, h, ha, hc, ds, sc, d, cb, ctx, fl, CS_UTF8); }
+
+static WINAPI DWORD tt_DnsDhcpSrvRegisterInit(const WCHAR *pwszLogFile, DWORD dwMaxQueueSize)
+{
+    (void)dwMaxQueueSize;
+    if (pwszLogFile) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(pwszLogFile, 1024, &len)) return ERROR_INVALID_PARAMETER;
+    }
+    g_dhcp_reg_init.store(true, std::memory_order_release);
+    return 0;
+}
+static WINAPI DWORD tt_DnsDhcpSrvRegisterTerm(void)
+{
+    g_dhcp_reg_init.store(false, std::memory_order_release);
+    tt::ScopedLock l(dns_policy_lock);
+    g_dhcp_regs.clear();
+    return 0;
+}
+static WINAPI DWORD tt_DnsDhcpSrvRegisterHostName_W(DWORD ip4, const WCHAR *pwszHostName, DWORD dwTtl, DWORD dwFlags,
+                                                    void *pCallback, void *pContext, void *pDnsServers, DWORD dwServerCount,
+                                                    HANDLE hCreds, DWORD r1, DWORD r2, DWORD r3)
+{
+    (void)pCallback; (void)pContext; (void)r1; (void)r2; (void)r3;
+    if (!g_dhcp_reg_init.load(std::memory_order_acquire)) return 21 /* ERROR_NOT_READY */;
+    if (!pwszHostName || !valid_dns_ctx(hCreds)) return ERROR_INVALID_PARAMETER;
+    if (dwServerCount > 256 || (dwServerCount > 0 && (!pDnsServers || !tt_mem_readable(pDnsServers, (size_t)dwServerCount * sizeof(DWORD)))))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string u16;
+    if (!read_dns_input_str(pwszHostName, 0, CS_UNICODE, u16) || u16.empty()) return DNS_ERROR_INVALID_NAME_;
+    DWORD vst = validate(u16.c_str(), DnsNameDomain_);
+    if (vst && vst != DNS_ERROR_NON_RFC_NAME_) return vst;
+    if (dwServerCount > 0) {
+        DWORD sip = 0;
+        memcpy(&sip, pDnsServers, sizeof sip);
+        if (sip != 0) g_last_update_ip.store(sip, std::memory_order_relaxed);
+    }
+    dns_dhcp_reg_entry e;
+    e.ip4 = ip4;
+    e.host = tt::U8((const WCHAR *)u16.c_str()).c_str();
+    e.ttl = dwTtl;
+    e.flags = dwFlags;
+    {
+        tt::ScopedLock l(dns_policy_lock);
+        if (g_dhcp_regs.size() < 256) g_dhcp_regs.push_back(std::move(e));
+    }
+    return 0;
+}
+static WINAPI DWORD tt_DnsRemoveRegistrations(void)
+{
+    tt::ScopedLock l(dns_policy_lock);
+    g_async_regs.clear();
+    g_dhcp_regs.clear();
+    return 0;
+}
+static WINAPI DWORD tt_DnsNotifyResolver(DWORD dwFlag, void *pReserved)
+{
+    (void)dwFlag;
+    if (pReserved) return ERROR_INVALID_PARAMETER;
+    return 0;
+}
+static WINAPI LONG tt_DnsUpdate(void *pRecordSet, DWORD dwOptions, HANDLE hContext, void *pServerList, void *pReserved)
+{
+    if (!pRecordSet || pReserved || !valid_dns_ctx(hContext)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(pRecordSet, sizeof(DNS_RECORD_))) return ERROR_INVALID_PARAMETER;
+    record_server_list_ip(pServerList);
+    (void)dwOptions;
+    return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
+}
+static WINAPI LONG tt_DnsUpdateTest_A(HANDLE h, const char *n, DWORD o, void *s) { return update_test_impl(h, n, o, s, CS_ANSI); }
+static WINAPI LONG tt_DnsUpdateTest_W(HANDLE h, const WCHAR *n, DWORD o, void *s) { return update_test_impl(h, n, o, s, CS_UNICODE); }
+static WINAPI LONG tt_DnsUpdateTest_UTF8(HANDLE h, const char *n, DWORD o, void *s) { return update_test_impl(h, n, o, s, CS_UTF8); }
+
 TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsQuery_W), TT_X(DnsQuery_A), TT_X(DnsQuery_UTF8), TT_X(DnsFree), TT_X(DnsRecordListFree),
     TT_X(DnsQueryEx), TT_X(DnsCancelQuery), TT_X(DnsValidateName_W), TT_X(DnsValidateName_A), TT_X(DnsValidateName_UTF8),
-    TT_X(DnsNameCompare_W), TT_X(DnsNameCompare_A), TT_X(DnsFlushResolverCache), TT_X(DnsFlushResolverCacheEntry_A),
+    TT_X(DnsNameCompare_W), TT_X(DnsNameCompare_A), TT_X(DnsNameCompare_UTF8),
+    TT_X(DnsFlushResolverCache), TT_X(DnsFlushResolverCacheEntry_A),
     TT_X(DnsFlushResolverCacheEntry_UTF8), TT_X(DnsFlushResolverCacheEntry_W), TT_X(DnsGetCacheDataTable),
     TT_X(DnsRecordCopyEx), TT_X(DnsRecordSetCopyEx), TT_X(DnsRecordSetDetach),
     TT_X(DnsExtractRecordsFromMessage_W), TT_X(DnsExtractRecordsFromMessage_UTF8), TT_X(DnsWriteQuestionToBuffer_W), TT_X(DnsWriteQuestionToBuffer_UTF8),
     TT_X(DnsRecordCompare), TT_X(DnsRecordSetCompare), TT_X(DnsAcquireContextHandle_W), TT_X(DnsAcquireContextHandle_A), TT_X(DnsAcquireContextHandle_UTF8),
-    TT_X(DnsReleaseContextHandle), TT_X(DnsQueryConfig), TT_X(DnsServiceConstructInstance), TT_X(DnsServiceFreeInstance),
+    TT_X(DnsReleaseContextHandle), TT_X(DnsQueryConfig), TT_X(DnsServiceConstructInstance), TT_X(DnsServiceCopyInstance), TT_X(DnsServiceFreeInstance),
     TT_X(DnsServiceBrowse), TT_X(DnsServiceBrowseCancel),
     TT_X(DnsServiceRegister), TT_X(DnsServiceRegisterCancel), TT_X(DnsServiceDeRegister),
     TT_X(DnsServiceResolve), TT_X(DnsServiceResolveCancel),
     TT_X(DnsStartMulticastQuery), TT_X(DnsStopMulticastQuery),
     TT_X(DnsModifyRecordsInSet_A), TT_X(DnsModifyRecordsInSet_W), TT_X(DnsModifyRecordsInSet_UTF8),
-    TT_X(DnsReplaceRecordSetA), TT_X(DnsReplaceRecordSetW), TT_X(DnsReplaceRecordSetUTF8))
+    TT_X(DnsReplaceRecordSetA), TT_X(DnsReplaceRecordSetW), TT_X(DnsReplaceRecordSetUTF8),
+    TT_X(DnsReplaceRecordSet_A), TT_X(DnsReplaceRecordSet_W), TT_X(DnsReplaceRecordSet_UTF8),
+    TT_X(DnsApiAlloc), TT_X(DnsApiAllocZero), TT_X(DnsApiRealloc), TT_X(DnsApiFree), TT_X(DnsApiHeapReset), TT_X(DnsAllocateRecord),
+    TT_X(DnsCopyStringEx), TT_X(DnsCreateStringCopy), TT_X(DnsStringCopyAllocateEx), TT_X(DnsCreateStandardDnsNameCopy),
+    TT_X(DnsNameCopy), TT_X(DnsNameCopyAllocate), TT_X(DnsGetBufferLengthForStringCopy), TT_X(DnsDowncaseDnsNameLabel),
+    TT_X(DnsCreateReverseNameStringForIpAddress), TT_X(DnsWriteReverseNameStringForIpAddress),
+    TT_X(DnsIpv6AddressToString), TT_X(DnsIpv6StringToAddress),
+    TT_X(DnsIsAMailboxType), TT_X(DnsIsStatusRcode), TT_X(DnsIsStringCountValidForTextType), TT_X(DnsMapRcodeToStatus), TT_X(DnsStatusString),
+    TT_X(DnsNameCompareEx_A), TT_X(DnsNameCompareEx_W), TT_X(DnsNameCompareEx_UTF8),
+    TT_X(DnsRelationalCompare_W), TT_X(DnsRelationalCompare_UTF8), TT_X(DnsValidateNameOrIp_TempW),
+    TT_X(DnsRecordStringForType), TT_X(DnsRecordStringForWritableType), TT_X(DnsRecordTypeForName),
+    TT_X(DnsWinsRecordFlagForString), TT_X(DnsWinsRecordFlagString), TT_X(GetCurrentTimeInSeconds),
+    TT_X(DnsGetHostName_A), TT_X(DnsGetHostName_W), TT_X(DnsGetHostName_UTF8),
+    TT_X(DnsGetPrimaryDomainName_A), TT_X(DnsGetPrimaryDomainName_W), TT_X(DnsGetPrimaryDomainName_UTF8), TT_X(DnsGetDomainName),
+    TT_X(DnsGetDnsServerList), TT_X(DnsGetIpAddressList), TT_X(DnsGetIpAddressInfoList),
+    TT_X(DnsGetNetworkInformation), TT_X(DnsFreeNetworkInformation),
+    TT_X(DnsGetSearchInformation), TT_X(DnsFreeSearchInformation), TT_X(DnsFreeAdapterInformation),
+    TT_X(DnsGetLastServerUpdateIP), TT_X(DnsGetMaxNumberOfAddressesToRegister), TT_X(DnsSetMaxNumberOfAddressesToRegister),
+    TT_X(DnsFindAuthoritativeZone),
+    TT_X(DnsAddRecordSet_A), TT_X(DnsAddRecordSet_W), TT_X(DnsAddRecordSet_UTF8),
+    TT_X(DnsModifyRecordSet_A), TT_X(DnsModifyRecordSet_W), TT_X(DnsModifyRecordSet_UTF8),
+    TT_X(DnsCheckNameCollision_A), TT_X(DnsCheckNameCollision_W), TT_X(DnsCheckNameCollision_UTF8),
+    TT_X(DnsAsyncRegisterInit), TT_X(DnsAsyncRegisterTerm),
+    TT_X(DnsAsyncRegisterHostAddrs_A), TT_X(DnsAsyncRegisterHostAddrs_W), TT_X(DnsAsyncRegisterHostAddrs_UTF8),
+    TT_X(DnsDhcpSrvRegisterInit), TT_X(DnsDhcpSrvRegisterTerm), TT_X(DnsDhcpSrvRegisterHostName_W),
+    TT_X(DnsEnableDynamicRegistration), TT_X(DnsDisableDynamicRegistration), TT_X(DnsIsDynamicRegistrationEnabled),
+    TT_X(DnsEnableAdapterDomainNameRegistration), TT_X(DnsDisableAdapterDomainNameRegistration), TT_X(DnsIsAdapterDomainNameRegistrationEnabled),
+    TT_X(DnsEnableBNodeResolverThread), TT_X(DnsDisableBNodeResolverThread),
+    TT_X(DnsRemoveRegistrations), TT_X(DnsNotifyResolver), TT_X(DnsUpdate),
+    TT_X(DnsUpdateTest_A), TT_X(DnsUpdateTest_W), TT_X(DnsUpdateTest_UTF8))
