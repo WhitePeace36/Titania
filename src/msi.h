@@ -101,7 +101,7 @@ struct Field {
 
 /* ------------------------------------------------------------------ handle objects */
 
-enum ObjType { O_DB = 1, O_VIEW, O_RECORD, O_SUMINFO, O_PACKAGE, O_REMOTE /* a handle of the installer, in a custom action server (src/msi_remote.cpp) */ };
+enum ObjType { O_DB = 1, O_VIEW, O_RECORD, O_SUMINFO, O_PACKAGE, O_REMOTE /* a handle of the installer, in a custom action server (src/msi_remote.cpp) */, O_PREVIEW, O_TRANSACTION };
 struct Obj {
     ObjType type;
     std::atomic<int> refs{1};
@@ -313,7 +313,7 @@ Database *package_db(Package *p);
 enum : int { IS_UNKNOWN = -1, IS_INVALIDARG = -2, IS_BADCONFIG = -6, IS_ADVERTISED = 1, IS_ABSENT = 2, IS_LOCAL = 3, IS_SOURCE = 4, IS_DEFAULT = 5 };
 
 struct Dir { ustr parent, target_name, source_name; ustr target, source; bool resolved = false, busy = false; };
-struct Feature { ustr parent, directory, title; int level = 1, attrs = 0, installed = IS_ABSENT, action = IS_UNKNOWN, request = IS_UNKNOWN; };
+struct Feature { ustr parent, directory, title, description; int level = 1, attrs = 0, installed = IS_ABSENT, action = IS_UNKNOWN, request = IS_UNKNOWN; };
 struct Comp { ustr id, dir, condition, keypath; int attrs = 0, installed = IS_ABSENT, action = IS_UNKNOWN, request = IS_UNKNOWN; std::vector<ustr> features; bool enabled = true; };
 struct File { ustr key, comp, name, version, lang; int size = 0, attrs = 0, seq = 0; ustr target; };
 

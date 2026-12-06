@@ -250,7 +250,8 @@ tlbcheck-gen:
 .PHONY: check-tlb tlbcheck-gen
 $(BUILD)/builtin_programs.o: $(STDOLE2) $(TASKSCHD_TLB)
 $(BUILD)/builtin_programs.o: CXXFLAGS += -DTT_TYPELIB_DIR='"src/typelib"'
-$(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o $(BUILD)/msi_remote.o: src/msi.h src/cab.h
+$(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o $(BUILD)/msi_remote.o $(BUILD)/msi_ext.o: src/msi.h src/cab.h
+$(BUILD)/msi_product.o: src/lnk.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
 $(BUILD)/crypto.o: src/crypto_capi_rsa.inc src/crypto_ncrypt.inc src/crypto_cng.inc src/crypto_cng_sym.inc src/crypto_cng_asym.inc src/crypto_cng_props.inc
 $(BUILD)/crypto.o $(BUILD)/crypt32.o $(BUILD)/crypt_asn1.o $(BUILD)/crypt_cert.o $(BUILD)/crypt_chain.o $(BUILD)/crypt_keys.o $(BUILD)/crypt_msg.o $(BUILD)/crypt_cmsg.o $(BUILD)/crypt_message.o $(BUILD)/wintrust_cat.o $(BUILD)/crypt_sip.o $(BUILD)/cryptnet.o $(BUILD)/cryptdlg.o: src/crypt_int.h

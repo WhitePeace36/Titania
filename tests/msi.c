@@ -4216,6 +4216,699 @@ static void test_sql_pk_and_join_fastpaths(void)
     DeleteFileA(dbp);
 }
 
+/* ------------------------------------------------------------------ Topic 420: loadperf.dll, newdev.dll, and expanded msi.dll */
+
+static void encode_base85_guid_str(const GUID *g, char out[21])
+{
+    static const char enc85[] =
+        "!$%&'()*+,-.0123456789=?@ABCDEFGHIJKLMNO"
+        "PQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwx"
+        "yz{}~";
+    unsigned int w[4];
+    memcpy(w, g, 16);
+    char *p = out;
+    for (int i = 0; i < 4; i++) {
+        unsigned int x = w[i];
+        for (int j = 0; j < 5; j++) {
+            *p++ = enc85[x % 85];
+            x /= 85;
+        }
+    }
+    *p = '\0';
+}
+
+static void write_darwin_lnk(const char *lnk_path, const char *darwin_desc)
+{
+    /* Minimal valid [MS-SHLLINK] file with optional EXP_DARWIN_LINK (0xA0000006) extra data block */
+    static const BYTE clsid_lnk[16] = { 0x01,0x14,0x02,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 };
+    BYTE hdr[0x4C];
+    memset(hdr, 0, sizeof hdr);
+    *(DWORD *)(hdr + 0) = 0x4C;
+    memcpy(hdr + 4, clsid_lnk, 16);
+    *(DWORD *)(hdr + 20) = darwin_desc ? 0x1000u : 0u; /* LNK_HAS_DARWIN */
+
+    FILE *f = fopen(lnk_path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fwrite(hdr, 1, sizeof hdr, f);
+    if (darwin_desc) {
+        BYTE blk[0x314];
+        memset(blk, 0, sizeof blk);
+        *(DWORD *)(blk + 0) = 0x314;
+        *(DWORD *)(blk + 4) = 0xA0000006u; /* EXP_DARWIN_ID_SIG */
+        size_t n = strlen(darwin_desc);
+        if (n > 259) n = 259;
+        memcpy(blk + 8, darwin_desc, n);
+        WCHAR *w = (WCHAR *)(blk + 268);
+        for (size_t i = 0; i < n; i++) w[i] = (WCHAR)(unsigned char)darwin_desc[i];
+        fwrite(blk, 1, sizeof blk, f);
+    }
+    DWORD term = 0;
+    fwrite(&term, 1, 4, f);
+    fclose(f);
+}
+
+static void test_loadperf(void)
+{
+    HMODULE h = LoadLibraryA("loadperf.dll");
+    CHECK(h != NULL);
+    if (!h) return;
+
+    typedef DWORD (WINAPI *lp_load_a_t)(LPCSTR, BOOL);
+    typedef DWORD (WINAPI *lp_load_w_t)(LPCWSTR, BOOL);
+    typedef DWORD (WINAPI *lp_inst_a_t)(LPCSTR, LPCSTR, ULONG_PTR);
+    typedef DWORD (WINAPI *lp_inst_w_t)(LPCWSTR, LPCWSTR, ULONG_PTR);
+    typedef DWORD (WINAPI *lp_bak_w_t)(LPCWSTR, LPCWSTR);
+    typedef DWORD (WINAPI *lp_res_w_t)(LPCWSTR, LPCWSTR);
+    typedef DWORD (WINAPI *lp_trust_a_t)(LPCSTR, LPCSTR);
+    typedef DWORD (WINAPI *lp_trust_w_t)(LPCWSTR, LPCWSTR);
+    typedef DWORD (WINAPI *lp_upd_a_t)(LPCSTR, LPCSTR, LPSTR, ULONG_PTR);
+    typedef DWORD (WINAPI *lp_upd_w_t)(LPCWSTR, LPCWSTR, LPWSTR, ULONG_PTR);
+    typedef DWORD (WINAPI *lp_mof_a_t)(LPCSTR, LPCSTR, ULONG_PTR);
+    typedef DWORD (WINAPI *lp_mof_w_t)(LPCWSTR, LPCWSTR, ULONG_PTR);
+
+    lp_load_a_t  pLoadA   = (lp_load_a_t)GetProcAddress(h, "LoadPerfCounterTextStringsA");
+    lp_load_w_t  pLoadW   = (lp_load_w_t)GetProcAddress(h, "LoadPerfCounterTextStringsW");
+    lp_load_a_t  pUnloadA = (lp_load_a_t)GetProcAddress(h, "UnloadPerfCounterTextStringsA");
+    lp_load_w_t  pUnloadW = (lp_load_w_t)GetProcAddress(h, "UnloadPerfCounterTextStringsW");
+    lp_inst_a_t  pInstA   = (lp_inst_a_t)GetProcAddress(h, "InstallPerfDllA");
+    lp_inst_w_t  pInstW   = (lp_inst_w_t)GetProcAddress(h, "InstallPerfDllW");
+    lp_bak_w_t   pBakW    = (lp_bak_w_t)GetProcAddress(h, "BackupPerfRegistryToFileW");
+    lp_res_w_t   pResW    = (lp_res_w_t)GetProcAddress(h, "RestorePerfRegistryFromFileW");
+    lp_trust_a_t pTrustA  = (lp_trust_a_t)GetProcAddress(h, "SetServiceAsTrustedA");
+    lp_trust_w_t pTrustW  = (lp_trust_w_t)GetProcAddress(h, "SetServiceAsTrustedW");
+    lp_upd_a_t   pUpdA    = (lp_upd_a_t)GetProcAddress(h, "UpdatePerfNameFilesA");
+    lp_upd_w_t   pUpdW    = (lp_upd_w_t)GetProcAddress(h, "UpdatePerfNameFilesW");
+    lp_mof_a_t   pMofA    = (lp_mof_a_t)GetProcAddress(h, "LoadMofFromInstalledServiceA");
+    lp_mof_w_t   pMofW    = (lp_mof_w_t)GetProcAddress(h, "LoadMofFromInstalledServiceW");
+
+    CHECK(pLoadA && pLoadW && pUnloadA && pUnloadW && pInstA && pInstW && pBakW && pResW &&
+          pTrustA && pTrustW && pUpdA && pUpdW && pMofA && pMofW);
+    if (!(pLoadA && pLoadW && pUnloadA && pUnloadW && pInstA && pInstW && pBakW && pResW &&
+          pTrustA && pTrustW && pUpdA && pUpdW && pMofA && pMofW)) {
+        FreeLibrary(h);
+        return;
+    }
+
+    /* Invalid / NULL parameters */
+    CHECKR(pLoadW(NULL, TRUE), ERROR_INVALID_PARAMETER);
+    CHECKR(pLoadA("", TRUE), ERROR_INVALID_PARAMETER);
+    CHECKR(pUnloadW(NULL, TRUE), ERROR_INVALID_PARAMETER);
+    CHECKR(pInstW(NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+    CHECKR(pBakW(NULL, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(pResW(NULL, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(pTrustW(NULL, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(pUpdW(NULL, NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+    CHECKR(pMofW(NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+
+    /* Write symbol header + INI counter file */
+    char sym_p[MAX_PATH], ini_p[MAX_PATH], bak_p[MAX_PATH], ctr_p[MAX_PATH], hlp_p[MAX_PATH], mof_p[MAX_PATH];
+    path(sym_p, "lp_syms.h");
+    path(ini_p, "lp_counters.ini");
+    path(bak_p, "lp_backup.dat");
+    path(ctr_p, "lp_perfc.dat");
+    path(hlp_p, "lp_perfh.dat");
+    path(mof_p, "lp_test.mof");
+
+    put_text(sym_p, "#define TT_OBJ 0\r\n#define TT_OPS 2\r\n");
+    put_text(ini_p,
+        "[info]\r\n"
+        "drivername=TitaniaPerfSvc420\r\n"
+        "symbolfile=lp_syms.h\r\n"
+        "[languages]\r\n"
+        "009=English\r\n"
+        "[text]\r\n"
+        "TT_OBJ_009_NAME=Titania Test Object\r\n"
+        "TT_OBJ_009_HELP=Help for Titania Test Object\r\n"
+        "TT_OPS_009_NAME=Titania Ops/sec\r\n"
+        "TT_OPS_009_HELP=Operations per second\r\n");
+    put_text(ctr_p, "2\r\nSystem\r\n4\r\nMemory\r\n");
+    put_text(hlp_p, "3\r\nSystem help\r\n5\r\nMemory help\r\n");
+    put_text(mof_p, "class TitaniaPerf420 {};\r\n");
+
+    /* Load via LoadPerfCounterTextStringsA with lodctr argv[0] prefix */
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof cmd, "lodctr \"%s\"", ini_p);
+    CHECKR(pLoadA(cmd, TRUE), ERROR_SUCCESS);
+
+    /* Reloading same service must return ERROR_ALREADY_EXISTS */
+    CHECKR(pLoadA(cmd, TRUE), ERROR_ALREADY_EXISTS);
+
+    /* Verify service Performance keys were written */
+    HKEY hk = NULL;
+    DWORD first_c = 0, last_c = 0, sz = sizeof(DWORD);
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\TitaniaPerfSvc420\\Performance",
+                         0, KEY_READ | KEY_WOW64_64KEY, &hk), ERROR_SUCCESS);
+    if (hk) {
+        sz = sizeof(DWORD);
+        CHECKR(RegQueryValueExA(hk, "First Counter", NULL, NULL, (BYTE *)&first_c, &sz), ERROR_SUCCESS);
+        sz = sizeof(DWORD);
+        CHECKR(RegQueryValueExA(hk, "Last Counter", NULL, NULL, (BYTE *)&last_c, &sz), ERROR_SUCCESS);
+        CHECK(first_c > 0 && last_c == first_c + 2);
+        RegCloseKey(hk);
+    }
+
+    /* Verify Perflib\009 Counter REG_MULTI_SZ contains our counter text */
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009",
+                         0, KEY_READ | KEY_WOW64_64KEY, &hk), ERROR_SUCCESS);
+    if (hk) {
+        DWORD msz = 0;
+        CHECKR(RegQueryValueExA(hk, "Counter", NULL, NULL, NULL, &msz), ERROR_SUCCESS);
+        CHECK(msz > 16);
+        char *mbuf = (char *)calloc(1, msz + 4);
+        CHECKR(RegQueryValueExA(hk, "Counter", NULL, NULL, (BYTE *)mbuf, &msz), ERROR_SUCCESS);
+        int found = 0;
+        for (const char *p = mbuf; *p; p += strlen(p) + 1) {
+            if (!strcmp(p, "Titania Ops/sec")) { found = 1; break; }
+        }
+        CHECK(found == 1);
+        free(mbuf);
+        RegCloseKey(hk);
+    }
+
+    /* Backup Perflib registry atomically */
+    WCHAR bak_w[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, bak_p, -1, bak_w, MAX_PATH);
+    CHECKR(pBakW(bak_w, L"Topic 420 backup"), ERROR_SUCCESS);
+    CHECK(exists(bak_p));
+
+    /* SetServiceAsTrusted + LoadMofFromInstalledService */
+    CHECKR(pTrustA(NULL, "TitaniaPerfSvc420"), ERROR_SUCCESS);
+    CHECKR(pTrustW(NULL, L"NonExistentSvc420"), ERROR_FILE_NOT_FOUND);
+    CHECKR(pMofA("TitaniaPerfSvc420", mof_p, 0), ERROR_SUCCESS);
+    CHECKR(pMofA("TitaniaPerfSvc420", "C:\\no_such_file_420.mof", 0), ERROR_FILE_NOT_FOUND);
+
+    /* Unload counters */
+    CHECKR(pUnloadA("unlodctr TitaniaPerfSvc420", TRUE), ERROR_SUCCESS);
+    CHECKR(pUnloadW(L"unlodctr TitaniaPerfSvc420", TRUE), ERROR_FILE_NOT_FOUND);
+
+    /* Restore Perflib from backup and verify counter string returns */
+    CHECKR(pResW(bak_w, L"009"), ERROR_SUCCESS);
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009",
+                         0, KEY_READ | KEY_WOW64_64KEY, &hk), ERROR_SUCCESS);
+    if (hk) {
+        DWORD msz = 0;
+        CHECKR(RegQueryValueExA(hk, "Counter", NULL, NULL, NULL, &msz), ERROR_SUCCESS);
+        char *mbuf = (char *)calloc(1, msz + 4);
+        CHECKR(RegQueryValueExA(hk, "Counter", NULL, NULL, (BYTE *)mbuf, &msz), ERROR_SUCCESS);
+        int found = 0;
+        for (const char *p = mbuf; *p; p += strlen(p) + 1) {
+            if (!strcmp(p, "Titania Test Object")) { found = 1; break; }
+        }
+        CHECK(found == 1);
+        free(mbuf);
+        RegCloseKey(hk);
+    }
+
+    /* Corrupt backup file -> ERROR_BAD_FORMAT */
+    char bad_bak[MAX_PATH];
+    path(bad_bak, "lp_bad.dat");
+    put_text(bad_bak, "NOT_A_VALID_BACKUP");
+    WCHAR bad_bak_w[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, bad_bak, -1, bad_bak_w, MAX_PATH);
+    CHECKR(pResW(bad_bak_w, NULL), ERROR_BAD_FORMAT);
+
+    /* InstallPerfDllA dry parse (LOADPERF_FLAGS_CREATE_MOF_ONLY=4) + real install + unload */
+    CHECKR(pInstA(NULL, ini_p, 4), ERROR_SUCCESS);
+    CHECKR(pInstA(NULL, ini_p, 0), ERROR_SUCCESS);
+    CHECKR(pUnloadW(L"unlodctr TitaniaPerfSvc420", TRUE), ERROR_SUCCESS);
+
+    /* UpdatePerfNameFilesA */
+    char lang_buf[16] = "009";
+    CHECKR(pUpdA(ctr_p, hlp_p, lang_buf, 0), ERROR_SUCCESS);
+    CHECKR(pUpdA("C:\\missing_ctr_420.dat", hlp_p, lang_buf, 0), ERROR_FILE_NOT_FOUND);
+
+    FreeLibrary(h);
+}
+
+static void test_newdev(void)
+{
+    HMODULE h = LoadLibraryA("newdev.dll");
+    CHECK(h != NULL);
+    if (!h) return;
+
+    typedef BOOL (WINAPI *di_inst_drv_a_t)(HWND, LPCSTR, DWORD, PBOOL);
+    typedef BOOL (WINAPI *di_inst_drv_w_t)(HWND, LPCWSTR, DWORD, PBOOL);
+    typedef BOOL (WINAPI *upd_pnp_a_t)(HWND, LPCSTR, LPCSTR, DWORD, PBOOL);
+    typedef BOOL (WINAPI *upd_pnp_w_t)(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
+    typedef BOOL (WINAPI *inst_new_t)(HWND, const GUID *, PDWORD);
+    typedef BOOL (WINAPI *inst_sel_t)(HWND, HANDLE, LPCWSTR, BOOL, PDWORD);
+    typedef BOOL (WINAPI *di_inst_dev_t)(HWND, HANDLE, void *, void *, DWORD, PBOOL);
+    typedef BOOL (WINAPI *di_rb_t)(HANDLE, void *, HWND, DWORD, PBOOL);
+    typedef BOOL (WINAPI *di_show_t)(HWND, HANDLE, void *, DWORD, PBOOL);
+    typedef BOOL (WINAPI *di_uninst_dev_t)(HWND, HANDLE, void *, DWORD, PBOOL);
+
+    di_inst_drv_a_t pDiInstA   = (di_inst_drv_a_t)GetProcAddress(h, "DiInstallDriverA");
+    di_inst_drv_w_t pDiInstW   = (di_inst_drv_w_t)GetProcAddress(h, "DiInstallDriverW");
+    di_inst_drv_a_t pDiUninstA = (di_inst_drv_a_t)GetProcAddress(h, "DiUninstallDriverA");
+    di_inst_drv_w_t pDiUninstW = (di_inst_drv_w_t)GetProcAddress(h, "DiUninstallDriverW");
+    upd_pnp_a_t     pUpdPnpA   = (upd_pnp_a_t)GetProcAddress(h, "UpdateDriverForPlugAndPlayDevicesA");
+    upd_pnp_w_t     pUpdPnpW   = (upd_pnp_w_t)GetProcAddress(h, "UpdateDriverForPlugAndPlayDevicesW");
+    inst_new_t      pInstNew   = (inst_new_t)GetProcAddress(h, "InstallNewDevice");
+    inst_sel_t      pInstSel   = (inst_sel_t)GetProcAddress(h, "InstallSelectedDriver");
+    di_inst_dev_t   pDiInstDev = (di_inst_dev_t)GetProcAddress(h, "DiInstallDevice");
+    di_rb_t         pDiRb      = (di_rb_t)GetProcAddress(h, "DiRollbackDriver");
+    di_show_t       pDiShow    = (di_show_t)GetProcAddress(h, "DiShowUpdateDevice");
+    di_uninst_dev_t pDiUnDev   = (di_uninst_dev_t)GetProcAddress(h, "DiUninstallDevice");
+
+    CHECK(pDiInstA && pDiInstW && pDiUninstA && pDiUninstW && pUpdPnpA && pUpdPnpW &&
+          pInstNew && pInstSel && pDiInstDev && pDiRb && pDiShow && pDiUnDev);
+    if (!(pDiInstA && pDiInstW && pDiUninstA && pDiUninstW && pUpdPnpA && pUpdPnpW &&
+          pInstNew && pInstSel && pDiInstDev && pDiRb && pDiShow && pDiUnDev)) {
+        FreeLibrary(h);
+        return;
+    }
+
+    char inf_p[MAX_PATH];
+    path(inf_p, "nd_test.inf");
+    put_text(inf_p,
+        "[Version]\r\n"
+        "Signature=\"$Windows NT$\"\r\n"
+        "Class=System\r\n"
+        "ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}\r\n"
+        "Provider=%Mfg%\r\n"
+        "[Strings]\r\n"
+        "Mfg=\"Titania\"\r\n");
+    WCHAR inf_w[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, inf_p, -1, inf_w, MAX_PATH);
+
+    BOOL reboot = TRUE;
+    CHECK(!pDiInstA(NULL, NULL, 0, &reboot));
+    CHECKR(GetLastError(), ERROR_INVALID_PARAMETER);
+    CHECK(reboot == FALSE);
+
+    CHECK(!pDiInstW(NULL, L"C:\\does_not_exist_420.inf", 0, &reboot));
+    CHECKR(GetLastError(), ERROR_FILE_NOT_FOUND);
+
+    CHECK(!pDiInstW(NULL, inf_w, 0x8000u, &reboot));
+    CHECKR(GetLastError(), ERROR_INVALID_FLAGS);
+
+    reboot = TRUE;
+    CHECK(!pDiInstW(NULL, inf_w, 0x02 /* DIIRFLAG_FORCE_INF */, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu /* ERROR_NO_SUCH_DEVINST */);
+    CHECK(reboot == FALSE);
+
+    CHECK(!pDiUninstA(NULL, inf_p, 0, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+
+    CHECK(!pUpdPnpA(NULL, "PCI\\VEN_1234&DEV_5678", inf_p, 0x04 /* INSTALLFLAG_NONINTERACTIVE */, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+    CHECK(!pUpdPnpW(NULL, NULL, inf_w, 0, &reboot));
+    CHECKR(GetLastError(), ERROR_INVALID_PARAMETER);
+
+    /* SP_DEVINFO_DATA (32 bytes on x64, 28 bytes on i386) */
+    struct { DWORD cbSize; GUID ClassGuid; DWORD DevInst; ULONG_PTR Reserved; } devinfo;
+    memset(&devinfo, 0, sizeof devinfo);
+    devinfo.cbSize = sizeof devinfo;
+
+    DWORD dw_reboot = 99;
+    CHECK(!pInstNew(NULL, NULL, &dw_reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+    CHECK(dw_reboot == 0);
+
+    CHECK(!pInstSel(NULL, INVALID_HANDLE_VALUE, NULL, FALSE, &dw_reboot));
+    CHECKR(GetLastError(), ERROR_INVALID_HANDLE);
+    CHECK(!pInstSel(NULL, (HANDLE)0x1234, NULL, FALSE, &dw_reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+
+    /* Bad cbSize vs valid cbSize */
+    devinfo.cbSize = 4;
+    CHECK(!pDiInstDev(NULL, (HANDLE)0x1234, &devinfo, NULL, 0, &reboot));
+    CHECKR(GetLastError(), ERROR_INVALID_USER_BUFFER);
+
+    devinfo.cbSize = sizeof devinfo;
+    CHECK(!pDiInstDev(NULL, (HANDLE)0x1234, &devinfo, NULL, 1 /* DIIDFLAG_SHOWSEARCHUI */, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+
+    CHECK(!pDiRb((HANDLE)0x1234, &devinfo, NULL, 1 /* ROLLBACK_FLAG_NO_UI */, &reboot));
+    CHECKR(GetLastError(), ERROR_NO_MORE_ITEMS);
+
+    CHECK(!pDiShow(NULL, (HANDLE)0x1234, &devinfo, 0, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+
+    CHECK(!pDiUnDev(NULL, (HANDLE)0x1234, &devinfo, 0, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+
+    FreeLibrary(h);
+}
+
+static void test_msi_p2_3_apis(const char *pkg)
+{
+    HMODULE hmsi = GetModuleHandleA("msi.dll");
+    if (!hmsi) hmsi = LoadLibraryA("msi.dll");
+    CHECK(hmsi != NULL);
+    if (!hmsi) return;
+
+    /* 1. IDT Export / Import round-trip (strings with tab/CRLF, NULLs, ints, binary stream) */
+    char db1_p[MAX_PATH], db2_p[MAX_PATH], idt_dir[MAX_PATH], bin_src[MAX_PATH];
+    path(db1_p, "idt_src.msi");
+    path(db2_p, "idt_dst.msi");
+    path(idt_dir, "idt_out");
+    path(bin_src, "idt_blob.bin");
+    CreateDirectoryA(idt_dir, NULL);
+    put_text(bin_src, "BIN\x01\x02PAYLOAD!");
+
+    MSIHANDLE db1 = 0, db2 = 0;
+    CHECKR(MsiOpenDatabaseA(db1_p, MSIDBOPEN_CREATE, &db1), 0);
+    CHECKR(sql(db1, "CREATE TABLE `Items` (`Id` CHAR(64) NOT NULL, `Note` CHAR(255), `Count` LONG PRIMARY KEY `Id`)"), 0);
+    CHECKR(sql(db1, "INSERT INTO `Items` (`Id`, `Note`, `Count`) VALUES ('a', 'plain', 42)"), 0);
+    {
+        MSIHANDLE v = 0, rec = MsiCreateRecord(3);
+        MsiRecordSetStringA(rec, 1, "b");
+        MsiRecordSetStringA(rec, 2, "tab\there\r\nline2");
+        /* field 3 stays NULL */
+        CHECKR(MsiDatabaseOpenViewA(db1, "INSERT INTO `Items` (`Id`, `Note`, `Count`) VALUES (?, ?, ?)", &v), 0);
+        CHECKR(MsiViewExecute(v, rec), 0);
+        MsiViewClose(v); MsiCloseHandle(v); MsiCloseHandle(rec);
+    }
+    CHECKR(sql(db1, "CREATE TABLE `BinTab` (`Name` CHAR(64) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)"), 0);
+    {
+        MSIHANDLE v = 0, rec = MsiCreateRecord(2);
+        MsiRecordSetStringA(rec, 1, "k1");
+        CHECKR(MsiRecordSetStreamA(rec, 2, bin_src), 0);
+        CHECKR(MsiDatabaseOpenViewA(db1, "INSERT INTO `BinTab` (`Name`, `Data`) VALUES (?, ?)", &v), 0);
+        CHECKR(MsiViewExecute(v, rec), 0);
+        MsiViewClose(v); MsiCloseHandle(v); MsiCloseHandle(rec);
+    }
+    CHECKR(MsiDatabaseCommit(db1), 0);
+
+    WCHAR idt_dir_w[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, idt_dir, -1, idt_dir_w, MAX_PATH);
+    CHECKR(MsiDatabaseExportW(db1, L"Items", idt_dir_w, L"Items.idt"), 0);
+    CHECKR(MsiDatabaseExportA(db1, "BinTab", idt_dir, "BinTab.idt"), 0);
+
+    CHECKR(MsiOpenDatabaseA(db2_p, MSIDBOPEN_CREATE, &db2), 0);
+    CHECKR(MsiDatabaseImportW(db2, idt_dir_w, L"Items.idt"), 0);
+    CHECKR(MsiDatabaseImportA(db2, idt_dir, "BinTab.idt"), 0);
+    {
+        MSIHANDLE v = 0, r = 0;
+        char sbuf[128]; DWORD sl = sizeof sbuf;
+        CHECKR(MsiDatabaseOpenViewA(db2, "SELECT `Note`, `Count` FROM `Items` WHERE `Id` = 'b'", &v), 0);
+        CHECKR(MsiViewExecute(v, 0), 0);
+        CHECKR(MsiViewFetch(v, &r), 0);
+        CHECKR(MsiRecordGetStringA(r, 1, sbuf, &sl), 0);
+        CHECK(!strcmp(sbuf, "tab\there\r\nline2"));
+        CHECK(MsiRecordIsNull(r, 2));
+        MsiCloseHandle(r); MsiViewClose(v); MsiCloseHandle(v);
+
+        /* Verify binary stream round-tripped */
+        CHECKR(MsiDatabaseOpenViewA(db2, "SELECT `Data` FROM `BinTab` WHERE `Name` = 'k1'", &v), 0);
+        CHECKR(MsiViewExecute(v, 0), 0);
+        CHECKR(MsiViewFetch(v, &r), 0);
+        char bbuf[32] = {}; DWORD bl = sizeof bbuf;
+        CHECKR(MsiRecordReadStream(r, 1, bbuf, &bl), 0);
+        CHECK(bl == 13 && !memcmp(bbuf, "BIN\x01\x02PAYLOAD!", 13));
+        MsiCloseHandle(r); MsiViewClose(v); MsiCloseHandle(v);
+    }
+
+    /* 2. MsiDatabaseMergeW (clean merge + conflict table) */
+    char db_m_p[MAX_PATH];
+    path(db_m_p, "merge_src.msi");
+    MSIHANDLE dbm = 0;
+    CHECKR(MsiOpenDatabaseA(db_m_p, MSIDBOPEN_CREATE, &dbm), 0);
+    CHECKR(sql(dbm, "CREATE TABLE `Extra` (`K` CHAR(32) NOT NULL, `V` CHAR(64) PRIMARY KEY `K`)"), 0);
+    CHECKR(sql(dbm, "INSERT INTO `Extra` (`K`, `V`) VALUES ('x', 'y')"), 0);
+    CHECKR(MsiDatabaseMergeW(db2, dbm, L"_MergeErrors"), 0);
+    {
+        char out[64];
+        CHECK(fetch_all(db2, "SELECT `V` FROM `Extra` WHERE `K` = 'x'", out, sizeof out) == 1);
+        CHECK(strstr(out, "y") != NULL);
+    }
+    /* Introduce a conflicting row in Items */
+    CHECKR(sql(dbm, "CREATE TABLE `Items` (`Id` CHAR(64) NOT NULL, `Note` CHAR(255), `Count` LONG PRIMARY KEY `Id`)"), 0);
+    CHECKR(sql(dbm, "INSERT INTO `Items` (`Id`, `Note`, `Count`) VALUES ('a', 'CONFLICT', 99)"), 0);
+    CHECKR(MsiDatabaseMergeW(db2, dbm, L"_MergeErrors"), ERROR_FUNCTION_FAILED);
+    {
+        MSIHANDLE v = 0, r = 0;
+        CHECKR(MsiDatabaseOpenViewA(db2, "SELECT `Table`, `NumRowMergeConflicts` FROM `_MergeErrors`", &v), 0);
+        CHECKR(MsiViewExecute(v, 0), 0);
+        CHECKR(MsiViewFetch(v, &r), 0);
+        char tbuf[64]; DWORD tl = sizeof tbuf;
+        CHECKR(MsiRecordGetStringA(r, 1, tbuf, &tl), 0);
+        CHECK(!strcmp(tbuf, "Items"));
+        CHECK(MsiRecordGetInteger(r, 2) == 1);
+        MsiCloseHandle(r); MsiViewClose(v); MsiCloseHandle(v);
+    }
+    MsiCloseHandle(dbm);
+
+    /* 3. MsiDatabaseGenerateTransformW + MsiCreateTransformSummaryInfoW + ApplyTransform */
+    char base_p[MAX_PATH], mod_p[MAX_PATH], mst_p[MAX_PATH];
+    path(base_p, "xf_base.msi");
+    path(mod_p, "xf_mod.msi");
+    path(mst_p, "xf_diff.mst");
+    MSIHANDLE hbase = 0, hmod = 0;
+    CHECKR(MsiOpenDatabaseA(base_p, MSIDBOPEN_CREATE, &hbase), 0);
+    CHECKR(sql(hbase, "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)"), 0);
+    CHECKR(sql(hbase, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{11111111-2222-3333-4444-555555555555}')"), 0);
+    CHECKR(sql(hbase, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')"), 0);
+    CHECKR(sql(hbase, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Keep', 'old')"), 0);
+    CHECKR(sql(hbase, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('DropMe', 'bye')"), 0);
+    CHECKR(MsiDatabaseCommit(hbase), 0);
+
+    /* Identical DB -> ERROR_NO_DATA (232) */
+    CHECKR(MsiDatabaseGenerateTransformA(hbase, hbase, NULL, 0, 0), ERROR_NO_DATA);
+
+    CHECKR(MsiOpenDatabaseA(mod_p, MSIDBOPEN_CREATE, &hmod), 0);
+    CHECKR(sql(hmod, "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)"), 0);
+    CHECKR(sql(hmod, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{11111111-2222-3333-4444-555555555555}')"), 0);
+    CHECKR(sql(hmod, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.1')"), 0);
+    CHECKR(sql(hmod, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Keep', 'new')"), 0);
+    CHECKR(sql(hmod, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Added', 'hello')"), 0);
+    CHECKR(MsiDatabaseCommit(hmod), 0);
+
+    WCHAR mst_w[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, mst_p, -1, mst_w, MAX_PATH);
+    CHECKR(MsiDatabaseGenerateTransformW(hmod, hbase, mst_w, 0, 0), 0);
+    CHECKR(MsiCreateTransformSummaryInfoW(hmod, hbase, mst_w, 0, 2 /* MSITRANSFORM_VALIDATE_PRODUCT */), 0);
+    CHECKR(MsiDatabaseApplyTransformW(hbase, mst_w, 0), 0);
+    {
+        char out[128];
+        CHECK(fetch_all(hbase, "SELECT `Value` FROM `Property` WHERE `Property` = 'Keep'", out, sizeof out) == 1);
+        CHECK(strstr(out, "new") != NULL);
+        CHECK(fetch_all(hbase, "SELECT `Value` FROM `Property` WHERE `Property` = 'Added'", out, sizeof out) == 1);
+        CHECK(strstr(out, "hello") != NULL);
+        CHECK(fetch_all(hbase, "SELECT `Value` FROM `Property` WHERE `Property` = 'DropMe'", out, sizeof out) == 0);
+    }
+    MsiCloseHandle(hbase);
+    MsiCloseHandle(hmod);
+
+    /* 4. MsiEnableUIPreview + MsiPreviewDialogW/A + MsiPreviewBillboardW/A */
+    CHECKR(sql(db1, "CREATE TABLE `Dialog` (`Dialog` CHAR(72) NOT NULL PRIMARY KEY `Dialog`)"), 0);
+    CHECKR(sql(db1, "INSERT INTO `Dialog` (`Dialog`) VALUES ('WelcomeDlg')"), 0);
+    CHECKR(sql(db1, "CREATE TABLE `Billboard` (`Billboard` CHAR(72) NOT NULL PRIMARY KEY `Billboard`)"), 0);
+    CHECKR(sql(db1, "INSERT INTO `Billboard` (`Billboard`) VALUES ('PromoBB')"), 0);
+    {
+        MSIHANDLE hp = 0;
+        CHECKR(MsiEnableUIPreview(db1, &hp), 0);
+        CHECK(hp != 0);
+        CHECKR(MsiPreviewDialogW(hp, L"MissingDlg"), ERROR_FUNCTION_FAILED);
+        CHECKR(MsiPreviewDialogW(hp, L"WelcomeDlg"), 0);
+        CHECKR(MsiPreviewBillboardW(hp, L"CtrlBB", L"PromoBB"), 0);
+        CHECKR(MsiPreviewBillboardA(hp, "CtrlBB", NULL), 0);
+        CHECKR(MsiPreviewDialogA(hp, NULL), 0);
+        CHECKR(MsiCloseHandle(hp), 0);
+    }
+    MsiCloseHandle(db1);
+    MsiCloseHandle(db2);
+
+    /* 5. MsiGetShortcutTargetW/A with real Darwin .lnk blocks */
+    {
+        GUID gp = { 0x12345678, 0x9ABC, 0x4DEF, { 0x80, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 } };
+        GUID gc = { 0xAABBCCDD, 0x1122, 0x4334, { 0x95, 0x56, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC } };
+        char b85p[21], b85c[21], desc1[128], desc2[128];
+        encode_base85_guid_str(&gp, b85p);
+        encode_base85_guid_str(&gc, b85c);
+        snprintf(desc1, sizeof desc1, "%sMainFeature>%s", b85p, b85c);
+        snprintf(desc2, sizeof desc2, "%sAltFeat<", b85p);
+
+        char lnk1[MAX_PATH], lnk2[MAX_PATH], lnk3[MAX_PATH];
+        path(lnk1, "darwin1.lnk");
+        path(lnk2, "darwin2.lnk");
+        path(lnk3, "plain.lnk");
+        write_darwin_lnk(lnk1, desc1);
+        write_darwin_lnk(lnk2, desc2);
+        write_darwin_lnk(lnk3, NULL);
+
+        WCHAR lnk1_w[MAX_PATH], p_w[39] = {}, f_w[39] = {}, c_w[39] = {};
+        MultiByteToWideChar(CP_ACP, 0, lnk1, -1, lnk1_w, MAX_PATH);
+        CHECKR(MsiGetShortcutTargetW(lnk1_w, p_w, f_w, c_w), 0);
+        CHECK(!wcscmp(p_w, L"{12345678-9ABC-4DEF-8011-223344556677}"));
+        CHECK(!wcscmp(f_w, L"MainFeature"));
+        CHECK(!wcscmp(c_w, L"{AABBCCDD-1122-4334-9556-778899AABBCC}"));
+
+        char p_a[39] = {}, f_a[39] = {}, c_a[39] = {};
+        CHECKR(MsiGetShortcutTargetA(lnk2, p_a, f_a, c_a), 0);
+        CHECK(!strcmp(p_a, "{12345678-9ABC-4DEF-8011-223344556677}"));
+        CHECK(!strcmp(f_a, "AltFeat"));
+        CHECK(c_a[0] == '\0');
+
+        CHECKR(MsiGetShortcutTargetA(lnk3, p_a, f_a, c_a), ERROR_FUNCTION_FAILED);
+    }
+
+    /* 6. MsiBeginTransactionW/A, MsiJoinTransaction, MsiEndTransaction */
+    {
+        typedef UINT (WINAPI *beg_w_t)(LPCWSTR, DWORD, MSIHANDLE *, HANDLE *);
+        typedef UINT (WINAPI *join_t)(MSIHANDLE, DWORD, HANDLE *);
+        typedef UINT (WINAPI *end_t)(DWORD);
+        beg_w_t pBegW = (beg_w_t)GetProcAddress(hmsi, "MsiBeginTransactionW");
+        join_t  pJoin = (join_t)GetProcAddress(hmsi, "MsiJoinTransaction");
+        end_t   pEnd  = (end_t)GetProcAddress(hmsi, "MsiEndTransaction");
+        CHECK(pBegW && pJoin && pEnd);
+        if (pBegW && pJoin && pEnd) {
+            MSIHANDLE htx = 0, htx2 = 0;
+            HANDLE ev1 = NULL, ev2 = NULL;
+            CHECKR(pBegW(L"Tx420", 0, &htx, &ev1), 0);
+            CHECK(htx != 0 && ev1 != NULL);
+            CHECK(WaitForSingleObject(ev1, 0) == WAIT_TIMEOUT);
+            /* Concurrent transaction fails with ERROR_INSTALL_ALREADY_RUNNING (1618) */
+            CHECKR(pBegW(L"TxDup", 0, &htx2, &ev2), ERROR_INSTALL_ALREADY_RUNNING);
+            /* Join signals old event and returns new event */
+            CHECKR(pJoin(htx, 0, &ev2), 0);
+            CHECK(ev2 != NULL);
+            CHECK(WaitForSingleObject(ev1, 0) == WAIT_OBJECT_0);
+            CHECKR(pEnd(1 /* MSITRANSACTIONSTATE_COMMIT */), 0);
+            CHECKR(pEnd(1), ERROR_INVALID_HANDLE_STATE);
+            CloseHandle(ev1);
+            CloseHandle(ev2);
+            MsiCloseHandle(htx);
+        }
+    }
+
+    /* 7. MsiGetFileSignatureInformationW/A */
+    {
+        typedef HRESULT (WINAPI *sig_w_t)(LPCWSTR, DWORD, const void **, LPBYTE, LPDWORD);
+        typedef HRESULT (WINAPI *sig_a_t)(LPCSTR, DWORD, const void **, LPBYTE, LPDWORD);
+        sig_w_t pSigW = (sig_w_t)GetProcAddress(hmsi, "MsiGetFileSignatureInformationW");
+        sig_a_t pSigA = (sig_a_t)GetProcAddress(hmsi, "MsiGetFileSignatureInformationA");
+        CHECK(pSigW && pSigA);
+        if (pSigW && pSigA) {
+            const void *cert = (const void *)1;
+            CHECK(pSigW(NULL, 0, &cert, NULL, NULL) == (HRESULT)0x80070057u);
+            CHECK(pSigW(L"C:\\no_such_signed_420.msi", 0, &cert, NULL, NULL) == (HRESULT)0x80070002u);
+            CHECK(cert == NULL);
+            HRESULT hr = pSigA(pkg, 0, &cert, NULL, NULL);
+            CHECK(hr == (HRESULT)0x800B0100u /* TRUST_E_NOSIGNATURE */);
+            CHECK(cert == NULL);
+        }
+    }
+
+    /* 8. Package & Product A/W parity, Ex enumerations, feature info/usage/valid-states, advertise */
+    {
+        MSIHANDLE hpkg = 0;
+        CHECKR(MsiOpenPackageA(pkg, &hpkg), 0);
+        char pval[128] = {}; DWORD plen = sizeof pval;
+        CHECKR(MsiGetProductPropertyA(hpkg, "ProductCode", pval, &plen), 0);
+        CHECK(!strcmp(pval, PRODUCT));
+
+        DWORD fattrs = 0, fstates = 0;
+        char ftitle[64] = {}, fhelp[64] = {};
+        DWORD ftl = sizeof ftitle, fhl = sizeof fhelp;
+        CHECKR(MsiGetFeatureInfoA(hpkg, "Main", &fattrs, ftitle, &ftl, fhelp, &fhl), 0);
+        CHECKR(MsiGetFeatureValidStatesA(hpkg, "Main", &fstates), 0);
+        CHECK((fstates & (1u << INSTALLSTATE_LOCAL)) != 0);
+
+        int fcost = -1;
+        CHECKR(MsiGetFeatureCostA(hpkg, "Main", MSICOSTTREE_SELFONLY, INSTALLSTATE_LOCAL, &fcost), 0);
+        CHECK(fcost >= 0);
+
+        char drv[16] = {}; DWORD drvl = sizeof drv; int c1 = -1, c2 = -1;
+        CHECKR(MsiEnumComponentCostsA(hpkg, NULL, 0, INSTALLSTATE_LOCAL, drv, &drvl, &c1, &c2), 0);
+        CHECK(!strcmp(drv, "C:"));
+        MsiCloseHandle(hpkg);
+
+        /* Install product so registration/enum/usage/user-info APIs see live product */
+        MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+        CHECKR(MsiInstallProductA(pkg, "REGOWNER=Alice REGCOMPANY=TitaniaCorp"), 0);
+
+        char cbuf[39] = {};
+        int found_comp = 0;
+        for (DWORD i = 0; MsiEnumComponentsA(i, cbuf) == ERROR_SUCCESS; i++) {
+            if (!strcmp(cbuf, COMP_MAIN)) { found_comp = 1; break; }
+        }
+        CHECK(found_comp == 1);
+
+        typedef UINT (WINAPI *enum_comp_ex_a_t)(LPCSTR, DWORD, DWORD, LPSTR, MSIINSTALLCONTEXT *, LPSTR, LPDWORD);
+        typedef UINT (WINAPI *enum_cli_ex_a_t)(LPCSTR, LPCSTR, DWORD, DWORD, LPSTR, MSIINSTALLCONTEXT *, LPSTR, LPDWORD);
+        typedef INSTALLSTATE (WINAPI *get_cpath_ex_a_t)(LPCSTR, LPCSTR, LPCSTR, MSIINSTALLCONTEXT, LPSTR, LPDWORD);
+        enum_comp_ex_a_t pEnumCompExA = (enum_comp_ex_a_t)GetProcAddress(hmsi, "MsiEnumComponentsExA");
+        enum_cli_ex_a_t  pEnumCliExA  = (enum_cli_ex_a_t)GetProcAddress(hmsi, "MsiEnumClientsExA");
+        get_cpath_ex_a_t pGetCPathExA = (get_cpath_ex_a_t)GetProcAddress(hmsi, "MsiGetComponentPathExA");
+        CHECK(pEnumCompExA && pEnumCliExA && pGetCPathExA);
+
+        int found_ex = 0;
+        if (pEnumCompExA) {
+            for (DWORD i = 0;; i++) {
+                MSIINSTALLCONTEXT ctx = 0;
+                char sidb[128] = {}; DWORD sidl = sizeof sidb;
+                UINT r = pEnumCompExA(NULL, MSIINSTALLCONTEXT_ALL, i, cbuf, &ctx, sidb, &sidl);
+                if (r == ERROR_NO_MORE_ITEMS) break;
+                CHECKR(r, 0);
+                if (!strcmp(cbuf, COMP_MAIN)) { found_ex = 1; break; }
+            }
+        }
+        CHECK(found_ex == 1);
+
+        char clbuf[39] = {};
+        CHECKR(MsiEnumClientsA(COMP_MAIN, 0, clbuf), 0);
+        CHECK(!strcmp(clbuf, PRODUCT));
+
+        MSIINSTALLCONTEXT cctx = 0;
+        if (pEnumCliExA) {
+            CHECKR(pEnumCliExA(COMP_MAIN, NULL, MSIINSTALLCONTEXT_ALL, 0, clbuf, &cctx, NULL, NULL), 0);
+            CHECK(!strcmp(clbuf, PRODUCT));
+        }
+
+        char featbuf[39] = {}, parbuf[39] = {};
+        CHECKR(MsiEnumFeaturesA(PRODUCT, 0, featbuf, parbuf), 0);
+        CHECK(featbuf[0] != '\0');
+
+        char cpath[MAX_PATH] = {}; DWORD cplen = sizeof cpath;
+        if (pGetCPathExA) {
+            CHECK(pGetCPathExA(PRODUCT, COMP_MAIN, NULL, MSIINSTALLCONTEXT_ALL, cpath, &cplen) == INSTALLSTATE_LOCAL);
+            CHECK(cpath[0] != '\0');
+        }
+
+        /* Feature usage tracking via MsiUseFeature + MsiGetFeatureUsage */
+        CHECK(MsiUseFeatureA(PRODUCT, "Main") == INSTALLSTATE_LOCAL);
+        DWORD ucnt = 0; WORD udate = 0;
+        CHECKR(MsiGetFeatureUsageA(PRODUCT, "Main", &ucnt, &udate), 0);
+        CHECK(ucnt >= 1 && udate != 0);
+
+        BOOL elev = FALSE;
+        CHECKR(MsiIsProductElevatedA(PRODUCT, &elev), 0);
+
+        char ubuf[64] = {}, obuf[64] = {}, sbuf2[64] = {};
+        DWORD ul = sizeof ubuf, ol = sizeof obuf, sl2 = sizeof sbuf2;
+        CHECK(MsiGetUserInfoA(PRODUCT, ubuf, &ul, obuf, &ol, sbuf2, &sl2) == USERINFOSTATE_PRESENT);
+        CHECKR(MsiCollectUserInfoA(PRODUCT), 0);
+
+        /* Provisioning / qualifiers / patch file list negative/positive checks */
+        DWORD qlen = 64; char qbuf[64] = {};
+        CHECKR(MsiEnumComponentQualifiersA(COMP_MAIN, 0, qbuf, &qlen, NULL, NULL), ERROR_UNKNOWN_COMPONENT);
+        CHECKR(MsiInstallMissingComponentA(PRODUCT, COMP_MAIN, INSTALLSTATE_LOCAL), 0);
+        char apath[MAX_PATH] = {}; DWORD aplen = sizeof apath;
+        CHECKR(MsiProvideAssemblyA("NoSuchAsm,Version=1.0.0.0", NULL, 0, 0, apath, &aplen), ERROR_INDEX_ABSENT);
+        typedef UINT (WINAPI *get_pfl_a_t)(LPCSTR, LPCSTR, LPDWORD, MSIHANDLE **);
+        get_pfl_a_t pGetPflA = (get_pfl_a_t)GetProcAddress(hmsi, "MsiGetPatchFileListA");
+        CHECK(pGetPflA != NULL);
+        DWORD nfiles = 0; MSIHANDLE *frecs = NULL;
+        if (pGetPflA) CHECKR(pGetPflA(PRODUCT, "C:\\no_such_patch_420.msp", &nfiles, &frecs), ERROR_PATCH_PACKAGE_OPEN_FAILED);
+
+        /* Uninstall product, then test MsiAdvertiseProductEx / MsiAdvertiseScript */
+        CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+        CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+
+        char adv_scr[MAX_PATH];
+        path(adv_scr, "adv420.aas");
+        CHECKR(MsiAdvertiseProductExA(pkg, adv_scr, NULL, 1033, 0, 0), 0);
+        CHECK(exists(adv_scr));
+        CHECKR(MsiAdvertiseScriptA(adv_scr, 0, NULL, FALSE), 0);
+        CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_ADVERTISED);
+        CHECKR(MsiAdvertiseScriptA(adv_scr, 0, NULL, TRUE), 0);
+        CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    }
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -4338,6 +5031,9 @@ int main(int argc, char **argv)
     test_update_duplicate_key();
     test_parser_and_cab_safety();
     test_sql_pk_and_join_fastpaths();
+    test_loadperf();
+    test_newdev();
+    test_msi_p2_3_apis(pkg);
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;

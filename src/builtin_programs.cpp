@@ -78,7 +78,7 @@ const char *const stub_dlls[] = { "mscoree", "taskschd" };
  * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
  * winevulkan or the "winspool" alias. */
 const char *const image_dlls[] = {
-    "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "cfgmgr32", "netapi32",
+    "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "loadperf", "cfgmgr32", "netapi32",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml",
     "dhcpcsvc", "dxva2", "esent", "wevtapi", "wmi", "tdh", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase",

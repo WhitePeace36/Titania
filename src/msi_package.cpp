@@ -669,10 +669,14 @@ static void load_tables(Package *p)
         }
     }
     if (has_table(p, "Feature")) {
-        query(p, "SELECT `Feature`, `Feature_Parent`, `Title`, `Level`, `Directory_`, `Attributes` FROM `Feature`", rows);
+        Table *ft = p->db->table(u"Feature");
+        bool has_desc = ft && ft->col(u"Description") >= 0;
+        query(p, has_desc ? "SELECT `Feature`, `Feature_Parent`, `Title`, `Level`, `Directory_`, `Attributes`, `Description` FROM `Feature`"
+                          : "SELECT `Feature`, `Feature_Parent`, `Title`, `Level`, `Directory_`, `Attributes` FROM `Feature`", rows);
         for (auto &r : rows) {
             Feature f;
             f.parent = r->str(2); f.title = r->str(3); f.level = r->integer(4); f.directory = r->str(5); f.attrs = r->integer(6);
+            if (has_desc) f.description = r->str(7);
             if (f.level == NULLINT) f.level = 0;
             if (f.attrs == NULLINT) f.attrs = 0;
             p->features[r->str(1)] = f;
@@ -3548,6 +3552,12 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
     *cost = 0;
     return ERROR_SUCCESS;
 }
+static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int state, int *cost)
+{
+    if (!f || !tt_mem_readable(f, 1)) return ERROR_INVALID_PARAMETER;
+    ustr w = ansi_to_u16(f);
+    return tt_MsiGetFeatureCostW(h, wc(w), tree, state, cost);
+}
 static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx, int state, WCHAR *drive, DWORD *len, int *cost, int *temp)
 {
     Ptr<Package> p = pkg(h);
@@ -3557,6 +3567,109 @@ static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx,
     if (temp) *temp = 0;
     return copy_out_w(u"C:", drive, len);
 }
+static WINAPI UINT tt_MsiEnumComponentCostsA(DWORD h, const char *c, DWORD idx, int state, char *drive, DWORD *len, int *cost, int *temp)
+{
+    Ptr<Package> p = pkg(h);
+    if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
+    if (idx) return ERROR_NO_MORE_ITEMS;
+    if (cost) *cost = 0;
+    if (temp) *temp = 0;
+    return copy_out_a(u"C:", drive, len);
+}
+static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, WCHAR *title, DWORD *tlen, WCHAR *help, DWORD *hlen)
+{
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
+    if (!f || !tt_mem_readable(f, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    if (attrs && !tt_mem_writable(attrs, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if ((title && !tlen) || (help && !hlen)) return ERROR_INVALID_PARAMETER;
+    if (tlen && !tt_mem_writable(tlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (hlen && !tt_mem_writable(hlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(p->lock);
+    auto it = p->features.find(wz(f));
+    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+    if (attrs) *attrs = (DWORD)it->second.attrs;
+    UINT rt = tlen ? copy_out_w(it->second.title, title, tlen) : ERROR_SUCCESS;
+    UINT rh = hlen ? copy_out_w(it->second.description, help, hlen) : ERROR_SUCCESS;
+    return rt ? rt : rh;
+}
+static WINAPI UINT tt_MsiGetFeatureInfoA(DWORD h, const char *f, DWORD *attrs, char *title, DWORD *tlen, char *help, DWORD *hlen)
+{
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
+    if (!f || !tt_mem_readable(f, 1)) return ERROR_INVALID_PARAMETER;
+    if (attrs && !tt_mem_writable(attrs, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if ((title && !tlen) || (help && !hlen)) return ERROR_INVALID_PARAMETER;
+    if (tlen && !tt_mem_writable(tlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (hlen && !tt_mem_writable(hlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(p->lock);
+    auto it = p->features.find(ansi_to_u16(f));
+    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+    if (attrs) *attrs = (DWORD)it->second.attrs;
+    UINT rt = tlen ? copy_out_a(it->second.title, title, tlen) : ERROR_SUCCESS;
+    UINT rh = hlen ? copy_out_a(it->second.description, help, hlen) : ERROR_SUCCESS;
+    return rt ? rt : rh;
+}
+static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *states)
+{
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
+    if (!f || !tt_mem_readable(f, sizeof(WCHAR)) || !states || !tt_mem_writable(states, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(p->lock);
+    auto it = p->features.find(wz(f));
+    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+    int a = it->second.attrs;
+    DWORD mask = (1u << IS_LOCAL) | (1u << IS_SOURCE);
+    if (!(a & 16)) mask |= (1u << IS_ABSENT);          /* msidbFeatureAttributesUIDisallowAbsent = 16 */
+    if (!(a & 8))  mask |= (1u << IS_ADVERTISED);      /* msidbFeatureAttributesDisallowAdvertise = 8 */
+    *states = mask;
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiGetFeatureValidStatesA(DWORD h, const char *f, DWORD *states)
+{
+    if (!f || !tt_mem_readable(f, 1)) return ERROR_INVALID_PARAMETER;
+    ustr w = ansi_to_u16(f);
+    return tt_MsiGetFeatureValidStatesW(h, wc(w), states);
+}
+static WINAPI UINT tt_MsiGetProductPropertyW(DWORD h, const WCHAR *prop, WCHAR *buf, DWORD *len)
+{
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
+    if (!prop || !tt_mem_readable(prop, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    if (buf && (!len || !tt_mem_writable(len, sizeof(DWORD)))) return ERROR_INVALID_PARAMETER;
+    if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    ustr name = wz(prop);
+    if (name.empty()) return ERROR_INVALID_PARAMETER;
+    ustr val = p->prop(name);
+    if (val.empty() && p->db && p->db->has_table(u"Property")) {
+        Ptr<Record> prm(new Record(1));
+        prm->f[1] = Field::of(name);
+        std::vector<Ptr<Record>> rows;
+        if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
+            val = rows[0]->str(1);
+    }
+    return copy_out_w(val, buf, len);
+}
+static WINAPI UINT tt_MsiGetProductPropertyA(DWORD h, const char *prop, char *buf, DWORD *len)
+{
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
+    if (!prop || !tt_mem_readable(prop, 1)) return ERROR_INVALID_PARAMETER;
+    if (buf && (!len || !tt_mem_writable(len, sizeof(DWORD)))) return ERROR_INVALID_PARAMETER;
+    if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    ustr name = ansi_to_u16(prop);
+    if (name.empty()) return ERROR_INVALID_PARAMETER;
+    ustr val = p->prop(name);
+    if (val.empty() && p->db && p->db->has_table(u"Property")) {
+        Ptr<Record> prm(new Record(1));
+        prm->f[1] = Field::of(name);
+        std::vector<Ptr<Record>> rows;
+        if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
+            val = rows[0]->str(1);
+    }
+    return copy_out_a(val, buf, len);
+}
 
 TT_EXPORTS("msi", msi_package,
     TT_X(MsiOpenPackageW), TT_X(MsiOpenPackageA), TT_X(MsiOpenPackageExW), TT_X(MsiOpenPackageExA), TT_X(MsiGetActiveDatabase),
@@ -3565,4 +3678,7 @@ TT_EXPORTS("msi", msi_package,
     TT_X(MsiGetTargetPathW), TT_X(MsiGetTargetPathA), TT_X(MsiGetSourcePathW), TT_X(MsiGetSourcePathA), TT_X(MsiSetTargetPathW), TT_X(MsiSetTargetPathA),
     TT_X(MsiGetComponentStateW), TT_X(MsiGetComponentStateA), TT_X(MsiGetFeatureStateW), TT_X(MsiGetFeatureStateA),
     TT_X(MsiSetComponentStateW), TT_X(MsiSetComponentStateA), TT_X(MsiSetFeatureStateW), TT_X(MsiSetFeatureStateA), TT_X(MsiSetInstallLevel),
-    TT_X(MsiGetMode), TT_X(MsiSetMode), TT_X(MsiGetLanguage), TT_X(MsiProcessMessage), TT_X(MsiGetFeatureCostW), TT_X(MsiEnumComponentCostsW))
+    TT_X(MsiGetMode), TT_X(MsiSetMode), TT_X(MsiGetLanguage), TT_X(MsiProcessMessage),
+    TT_X(MsiGetFeatureCostW), TT_X(MsiGetFeatureCostA), TT_X(MsiEnumComponentCostsW), TT_X(MsiEnumComponentCostsA),
+    TT_X(MsiGetFeatureInfoW), TT_X(MsiGetFeatureInfoA), TT_X(MsiGetFeatureValidStatesW), TT_X(MsiGetFeatureValidStatesA),
+    TT_X(MsiGetProductPropertyW), TT_X(MsiGetProductPropertyA))

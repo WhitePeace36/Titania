@@ -213,3 +213,6 @@ src/netapi32.cpp        ^(netapi32|export_parity|rtl|builtinprog)\b
 src/mpr.cpp             ^(netapi32|export_parity|rtl|builtinprog)\b
 src/jsproxy.cpp         ^(WinINet|export_parity|builtin)\b
 src/hhctrl.cpp          ^(WinINet|export_parity|builtin)\b
+src/loadperf.cpp        ^(msi|perflib|export_parity|builtin)\b
+src/newdev.cpp          ^(msi|setupapi|export_parity|builtin)\b
+src/msi_ext.cpp         ^(msi|Authenticode|export_parity|builtin)\b
