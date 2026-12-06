@@ -112,6 +112,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* directory services (src/activeds.cpp) */
     { "activeds", "activeds" },
     { "lz32", "kernel32" }, { "icu", "icu" }, { "icuuc", "icuuc" }, { "icuin", "icuin" }, { "normaliz", "kernel32" },
+    /* database: SQLite & ODBC (src/winsqlite3.cpp, src/odbc32.cpp) */
+    { "winsqlite3", "winsqlite3" }, { "odbc32", "odbc32" }, { "odbccp32", "odbccp32" }, { "odbccu32", "odbccu32" },
     /* graphics bridge */
     { "dxcore", "dxcore" }, { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" }, { "opencl", "opencl" },
 };

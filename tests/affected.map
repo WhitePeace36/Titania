@@ -319,3 +319,6 @@ src/usrmarshal.cpp      ^(sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
 tests/sibling_com_ipa_457.c ^sibling_com_ipa_457\b
 src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi|user32ext|builtin)\b
 tests/p4_win32u_458.c   ^p4_win32u_458\b
+src/winsqlite3.cpp      ^(p4_db_459|export_parity|builtin)\b
+src/odbc32.cpp          ^(p4_db_459|export_parity|builtin)\b
+tests/p4_db_459.c       ^p4_db_459\b
