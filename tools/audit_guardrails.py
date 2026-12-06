@@ -105,11 +105,20 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_ReleaseMutex",
         "tt_ReleaseSemaphore",
         "tt_Sleep",
+        "tt_WaitForSingleObject",
+        "tt_WaitForSingleObjectEx",
+        "wait_core",
         "tt_WaitForMultipleObjects",
         "tt_WaitForMultipleObjectsEx",
+        "tt_SleepConditionVariableSRW",
+        "tt_SleepConditionVariableCS",
+        "tt_RtlSleepConditionVariableSRW",
+        "tt_RtlSleepConditionVariableCS",
     ),
     "rtl_sync.o": (
         "tt_RtlInitBarrier",
+        "tt_RtlBarrier",
+        "tt_EnterSynchronizationBarrier",
         "tt_InitializeSynchronizationBarrier",
         "tt_DeleteSynchronizationBarrier",
         "tt_RtlQueryPerformanceCounter",
@@ -131,39 +140,31 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     "user32_input.o": (
         "tt_GetKeyState",
         "tt_GetAsyncKeyState",
+        "tt_GetCursorPos",
     ),
     "user32_msg.o": (
         "tt_MsgWaitForMultipleObjects",
         "tt_MsgWaitForMultipleObjectsEx",
+        "tt_user32::tt_PeekMessageW",
     ),
-    "user32_rawinput.o": (),
+    "user32_rawinput.o": (
+        "tt_GetRawInputBuffer",
+    ),
 }
 
-# Known pending hot-path symbols (Topic 360 targets) that currently spill
-# XMM6-15 or emit a stack canary on main. Reported under --strict; move each
-# symbol into XMM_ENFORCED as soon as its optimization lands.
+# Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
+# canary on main. Reported under --strict; move each symbol into XMM_ENFORCED
+# as soon as its optimization lands.
 XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {
-    ("sync.o", "tt_WaitForSingleObject"): "Topic 360 pending: hot wait fast path",
-    ("sync.o", "tt_WaitForSingleObjectEx"): "Topic 360 pending: hot wait fast path",
-    ("sync.o", "wait_core"): "Topic 360 pending: hot wait fast path",
-    ("sync.o", "tt_SleepConditionVariableSRW"): "Topic 360 pending: hot CV sleep fast path",
-    ("sync.o", "tt_SleepConditionVariableCS"): "Topic 360 pending: hot CV sleep fast path",
-    ("sync.o", "tt_SleepEx"): "Topic 360 pending: sleep fast path + stack canary",
-    ("sync.o", "tt_DeleteCriticalSection"): "Topic 360 pending: tt_mem_readable -> tt_probe",
-    ("rtl_sync.o", "tt_EnterSynchronizationBarrier"): "Topic 360 pending: barrier fast path",
-    ("rtl_sync.o", "tt_RtlBarrier"): "Topic 360 pending: barrier fast path",
-    ("rtl_sync.o", "tt_RtlQueryUnbiasedInterruptTime"): "Topic 360 pending: SysV fallback causes XMM6-15 spill",
-    ("rtl_sync.o", "tt_RtlSleepConditionVariableSRW"): "Topic 360 pending: remove K32() lookup + canary",
-    ("rtl_sync.o", "tt_RtlSleepConditionVariableCS"): "Topic 360 pending: remove K32() lookup + canary",
-    ("rtl_sync.o", "tt_RtlAcquireResourceShared"): "Topic 360 pending: RWLOCK fast path",
-    ("rtl_sync.o", "tt_RtlAcquireResourceExclusive"): "Topic 360 pending: RWLOCK fast path",
-    ("rtl_sync.o", "tt_RtlGetSystemTimePrecise"): "Topic 360 pending: clock_gettime SysV call + canary",
-    ("rtl_sync.o", "tt_RtlRunOnceBeginInitialize"): "Topic 360 pending: RunOnce fast path + canary",
-    ("user32_rawinput.o", "tt_GetRawInputBuffer"): "Topic 360 pending: rawinput hot path",
-    ("user32_rawinput.o", "tt_GetRawInputData"): "Topic 360 pending: rawinput hot path + stack canary",
-    ("user32_input.o", "tt_GetCursorPos"): "Topic 360 pending: cursor fast path",
-    ("user32_msg.o", "tt_user32::tt_PeekMessageW"): "Topic 360 pending: message poll fast path + stack canary",
-    ("user32_msg.o", "tt_PeekMessageA"): "Topic 360 pending: message poll fast path",
+    ("sync.o", "tt_SleepEx"): "pending: sleep fast path + stack canary",
+    ("sync.o", "tt_DeleteCriticalSection"): "pending: tt_mem_readable -> tt_probe",
+    ("rtl_sync.o", "tt_RtlQueryUnbiasedInterruptTime"): "pending: SysV fallback causes XMM6-15 spill",
+    ("rtl_sync.o", "tt_RtlAcquireResourceShared"): "pending: RWLOCK fast path",
+    ("rtl_sync.o", "tt_RtlAcquireResourceExclusive"): "pending: RWLOCK fast path",
+    ("rtl_sync.o", "tt_RtlGetSystemTimePrecise"): "pending: clock_gettime SysV call + canary",
+    ("rtl_sync.o", "tt_RtlRunOnceBeginInitialize"): "pending: RunOnce fast path + canary",
+    ("user32_rawinput.o", "tt_GetRawInputData"): "pending: rawinput hot path + stack canary",
+    ("user32_msg.o", "tt_PeekMessageA"): "pending: message poll fast path",
 }
 
 
@@ -173,23 +174,21 @@ XMM_PENDING_BASELINE: Dict[Tuple[str, str], str] = {
 # ---------------------------------------------------------------------------
 
 SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
-    # Check 2: REAL BUGS discovered during Topic 362 audit (tt_cond_wait ignores condattr clock!)
-    ("cond-monotonic-timedwait", "src/opengl.cpp", "tt_gl_window_destroyed"):
-        "BUG (pending fix): CLOCK_MONOTONIC passed to pthread_cond_timedwait (tt_cond_wait uses CLOCK_REALTIME)",
+    # Check 2: REAL BUG discovered during Topic 362 audit (tt_cond_wait ignores condattr clock!)
     ("cond-monotonic-timedwait", "src/wayland_foreign.cpp", "tt_wl_dmabuf_window_formats"):
         "BUG (pending fix): CLOCK_MONOTONIC passed to pthread_cond_timedwait (tt_cond_wait uses CLOCK_REALTIME)",
 
-    # Check 3: Known pending Topic 360 hot-path tt_mem_readable/tt_mem_writable sites
+    # Check 3: Known pending hot-path tt_mem_readable sites
     ("hot-process-vm-probe", "src/sync.cpp", "tt_DeleteCriticalSection:tt_mem_readable"):
-        "Topic 360 pending: replace tt_mem_readable with zero-syscall tt_probe_read",
+        "pending: replace tt_mem_readable with zero-syscall tt_probe_read",
     ("hot-process-vm-probe", "src/user32_rawinput.cpp", "tt_RegisterRawInputDevices:tt_mem_readable"):
-        "Topic 360 pending: replace tt_mem_readable with zero-syscall probe",
-    ("hot-process-vm-probe", "src/user32_rawinput.cpp", "tt_GetRawInputBuffer:tt_mem_writable"):
-        "Topic 360 pending: replace tt_mem_writable with zero-syscall tt_probe_write",
+        "pending: replace tt_mem_readable with zero-syscall probe",
 
     # Check 4: Inline asm with `call`
     ("inline-asm-call-clobbers", "include/titania.h", "TT_COLD_CALL"):
         "Verified-safe macro: TT_COLD_FN callee has noinline/cold/used and full caller-saved + memory clobbers",
+    ("inline-asm-call-clobbers", "src/vcruntime.cpp", "peek_word"):
+        "Verified-safe helper: calls pure-asm tt_peek_word (not guest/C++ code) with explicit memory clobber; intentionally inline to avoid XMM6-15 spills",
     ("inline-asm-call-clobbers", "src/hid.cpp", "insert_codes"):
         "BUG (pending fix, sibling of w-351 rtworkq.cpp): i386 inline-asm callback wrapper missing [[gnu::noinline, gnu::noipa]]",
 
@@ -199,9 +198,11 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
     ("raw-wndproc-compare", "src/user32.cpp", "class_proc_for:tt_defdlgproc_w"):
         "BUG (pending fix, User32 sibling): raw WNDPROC == tt_defdlgproc_w without thunk unwrap",
 
-    # Check 7: Known pending hot-path builtin lookup in rtl_sync.cpp
+    # Check 7: Known pending hot-path builtin lookups in rtl_sync.cpp
+    ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "api:tt_builtin_lookup"):
+        "pending: unused rtl_sync api() template calls uncached SysV tt_builtin_lookup",
     ("hot-path-alloc-or-lookup", "src/rtl_sync.cpp", "K32:tt_cached_builtin"):
-        "Topic 360 pending: rtl_sync K32() macro uses tt_cached_builtin",
+        "pending: rtl_sync K32() macro uses tt_cached_builtin",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)
@@ -236,14 +237,27 @@ def strip_comments_preserve_lines(text: str) -> str:
     return _COMMENT_OR_STR_RE.sub(_repl, text)
 
 
+def strip_string_literals_preserve_lines(code: str) -> str:
+    """Replace contents inside C/C++ string & char literals with spaces (preserving quotes and newlines)."""
+    def _repl(m: re.Match) -> str:
+        s = m.group(0)
+        if s.startswith("//") or s.startswith("/*"):
+            return s
+        # Keep surrounding quotes, replace interior characters except newlines with spaces
+        q = s[0]
+        inner = re.sub(r"[^\n]", " ", s[1:-1])
+        return q + inner + q
+    return _COMMENT_OR_STR_RE.sub(_repl, code)
+
+
 def _line_no(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
 _FUNC_HEADER_RE = re.compile(
     r'^\s*(?:(?:static|inline|extern(?:\s+"C")?|virtual|constexpr|WINAPI|TT_NOSP|'
-    r'__attribute__\s*\(\([^)]*\)\)|\[\[[^\]]*\]\])\s+)*'
-    r'(?:[\w:*&<>]+\s+)+([A-Za-z_~][\w:~]*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:override\s*)?(?:final\s*)?(?:noexcept\s*)?\{',
+    r'__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)|\[\[[^\]]*\]\])\s+)*'
+    r'(?:[\w:*&<>]+\s+)+[*&]*([A-Za-z_~][\w:~]*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:override\s*)?(?:final\s*)?(?:noexcept\s*)?\{',
     re.MULTILINE,
 )
 
@@ -377,12 +391,15 @@ def _is_elf64_x86_64(path: str) -> bool:
 
 
 def _canonical_sym_name(demangled: str) -> str:
-    # Strip template/parameter list while preserving qualified names like tt_user32::tt_PeekMessageW
-    p = demangled.find("(")
-    return demangled[:p].strip() if p >= 0 else demangled.strip()
+    # Strip leading `(anonymous namespace)::` so `find("(")` finds the parameter list, not the namespace
+    s = demangled.strip()
+    if s.startswith("(anonymous namespace)::"):
+        s = s[len("(anonymous namespace)::"):]
+    p = s.find("(")
+    return s[:p].strip() if p >= 0 else s
 
 
-def check_xmm_and_canary(obj_dir: str, explicit_obj: bool) -> Tuple[List[Finding], List[str]]:
+def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool = False) -> Tuple[List[Finding], List[str]]:
     findings: List[Finding] = []
     notes: List[str] = []
 
@@ -497,7 +514,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool) -> Tuple[List[Finding
         for sym in XMM_ENFORCED.get(obj_name, ()):
             st = _lookup(sym)
             if st is None:
-                continue  # symbol may not exist in synthetic/subset object
+                if not allow_missing:
+                    findings.append(Finding(
+                        check="xmm-spills-and-canary",
+                        path=rel_obj,
+                        line=0,
+                        key=f"{obj_name}:{sym}:missing",
+                        message=f"enforced hot symbol `{sym}` not found in `{rel_obj}` (renamed, moved, or cloned?)",
+                    ))
+                continue
             n_spills, chk = st
             if n_spills > 0 or chk:
                 parts = []
@@ -513,12 +538,14 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool) -> Tuple[List[Finding
                     message=f"hot WINAPI symbol `{sym}` regressed: {', '.join(parts)} (must be 0)",
                 ))
 
-        # 2. Pending Topic 360 baseline symbols
+        # 2. Pending baseline symbols
         for (b_obj, sym), note in XMM_PENDING_BASELINE.items():
             if b_obj != obj_name:
                 continue
             st = _lookup(sym)
             if st is None:
+                if not allow_missing:
+                    notes.append(f"xmm-spills-and-canary: pending baseline symbol `{obj_name}:{sym}` not found in `{rel_obj}` (moved or renamed?)")
                 continue
             n_spills, chk = st
             if n_spills > 0 or chk:
@@ -546,17 +573,54 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool) -> Tuple[List[Finding
 # Check 2: pthread_cond_timedwait vs CLOCK_MONOTONIC mismatch
 # ---------------------------------------------------------------------------
 
-_COND_TIMEDWAIT_RE = re.compile(r"\bpthread_cond_timedwait\s*\(([^;]+)\)")
+_COND_TIMEDWAIT_RE = re.compile(r"\bpthread_cond_timedwait\s*\(")
 _SETCLOCK_MONO_RE = re.compile(r"\bpthread_condattr_setclock\s*\([^)]*CLOCK_MONOTONIC")
 
 
+def _split_top_level_args(arg_text: str) -> List[str]:
+    """Split a C argument list on top-level commas only."""
+    args: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    in_str = ""
+    esc = False
+    for ch in arg_text:
+        if in_str:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = ""
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+                cur.append(ch)
+            elif ch in "([{":
+                depth += 1
+                cur.append(ch)
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                args.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+    if cur:
+        args.append("".join(cur).strip())
+    return args
+
+
 class CodeCache:
-    """Lazy raw + comment-stripped file cache so untouched files skip regex stripping."""
+    """Lazy raw, comment-stripped, and string-stripped file cache."""
 
     def __init__(self, files: Sequence[Tuple[str, str]]):
         self._absp = dict(files)
         self._raw: Dict[str, str] = {}
         self._stripped: Dict[str, str] = {}
+        self._no_strings: Dict[str, str] = {}
 
     def raw(self, rel: str) -> str:
         s = self._raw.get(rel)
@@ -571,6 +635,13 @@ class CodeCache:
         if s is None:
             s = strip_comments_preserve_lines(self.raw(rel))
             self._stripped[rel] = s
+        return s
+
+    def stripped_no_strings(self, rel: str) -> str:
+        s = self._no_strings.get(rel)
+        if s is None:
+            s = strip_string_literals_preserve_lines(self.stripped(rel))
+            self._no_strings[rel] = s
         return s
 
 
@@ -592,14 +663,16 @@ def check_cond_monotonic(files: Sequence[Tuple[str, str]], cache: CodeCache) -> 
             if re.match(r"^\s*#\s*define\b", code[lstart:m.start()]):
                 continue
             func_name, func_start = find_enclosing_function(code, m.start())
-            # Inspect the enclosing function up to the timedwait call (capped to 40 lines back)
+            # Inspect the enclosing function up to the timedwait call (capped to ~2000 chars back)
             win_start = max(func_start, m.start() - 2000)
             window = code[win_start:m.start()]
-            # Extract 3rd argument variable name if simple (&ts / ts)
-            args = [a.strip() for a in m.group(1).split(",")]
+            # Extract exact call argument list using balanced parenthesis matching
+            call_end = _extract_balanced_parens(code, m.end() - 1)
+            inner_args = code[m.end():max(m.end(), call_end - 1)]
+            args = _split_top_level_args(inner_args)
             ts_var = ""
             if len(args) >= 3:
-                vm = re.search(r"([A-Za-z_]\w*)\s*$", args[2].rstrip(")"))
+                vm = re.search(r"([A-Za-z_]\w*)\s*$", args[2])
                 if vm:
                     ts_var = vm.group(1)
 
@@ -670,8 +743,9 @@ def check_hot_process_vm_probe(files: Sequence[Tuple[str, str]], cache: CodeCach
 # Check 4: Inline __asm__ blocks with `call` missing "memory" or noinline/noipa
 # ---------------------------------------------------------------------------
 
-_ASM_START_RE = re.compile(r"\b(?:__asm__|__asm|asm)\s*(?:volatile\s*)?\(")
+_ASM_START_RE = re.compile(r"\b(?:__asm__|__asm|asm)\s*(?:(?:__volatile__|__volatile|volatile|inline)\s*)*\(")
 _ASM_CALL_RE = re.compile(r"\bcall[lq]?\b")
+_ASM_ESC_WS_RE = re.compile(r"\\[ntr]")
 _ASM_TOPLEVEL_DIRECTIVE_RE = re.compile(r'"\s*\.(?:text|pushsection|globl|macro|section)\b')
 
 
@@ -738,13 +812,18 @@ def check_inline_asm_call(files: Sequence[Tuple[str, str]], cache: CodeCache) ->
                         break
             template_part = block[:tmpl_end]
             clobber_part = block[tmpl_end:]
-            if not _ASM_CALL_RE.search(template_part):
+            # Normalize C escape sequences (\n, \t, \r) so "\n\tcall" has a word boundary before `call`
+            norm_template = _ASM_ESC_WS_RE.sub(" ", template_part)
+            if not _ASM_CALL_RE.search(norm_template):
                 continue
 
             line = _line_no(code, m.start())
             enclosing, func_start = find_enclosing_function(code, m.start())
-            # Inspect function header (and up to 4 lines preceding it for attributes)
-            hdr_start = max(0, func_start - 300)
+            # Inspect function header & any preceding attribute lines without crossing a prior `}` or `;`
+            prev_brace = code.rfind("}", 0, func_start)
+            prev_semi = code.rfind(";", 0, func_start)
+            hdr_floor = max(prev_brace, prev_semi) + 1
+            hdr_start = max(hdr_floor, func_start - 400)
             hdr_text = code[hdr_start:m.start()]
             has_mem = bool(re.search(r'"\s*memory\s*"', clobber_part))
             has_noinline = "noinline" in hdr_text
@@ -816,9 +895,9 @@ def check_raw_wndproc_compare(files: Sequence[Tuple[str, str]], cache: "CodeCach
 # ---------------------------------------------------------------------------
 
 _SIZEOF_EQ_SIZEOF_RE = re.compile(
-    r"\bsizeof\s*\(\s*([^)]+?)\s*\)\s*(?:==|!=)\s*sizeof\s*\(\s*([^)]+?)\s*\)"
+    r"\bsizeof\s*\(\s*([^)]+?)\s*\)\s*(==|!=)\s*sizeof\s*\(\s*([^)]+?)\s*\)"
 )
-_IF_PREFIX_RE = re.compile(r"\bif\s+(?:constexpr\s*)?\([^;{}]*$")
+_IF_PREFIX_RE = re.compile(r"\bif(?:\s+constexpr)?\s*\([^;{}]*$")
 
 
 def check_sizeof_type_discrim(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
@@ -835,16 +914,16 @@ def check_sizeof_type_discrim(files: Sequence[Tuple[str, str]], cache: "CodeCach
             prefix = code[max(0, m.start() - 160):m.start()]
             if not _IF_PREFIX_RE.search(prefix):
                 continue
-            lhs, rhs = m.group(1).strip(), m.group(2).strip()
+            lhs, op, rhs = m.group(1).strip(), m.group(2), m.group(3).strip()
             line = _line_no(code, m.start())
             enclosing, _ = find_enclosing_function(code, m.start())
             findings.append(Finding(
                 check="sizeof-type-discrim",
                 path=rel,
                 line=line,
-                key=f"{enclosing}:{lhs}=={rhs}",
+                key=f"{enclosing}:{lhs}{op}{rhs}",
                 message=(
-                    f"in `{enclosing}`: `sizeof({lhs}) == sizeof({rhs})` in `if`/`if constexpr` "
+                    f"in `{enclosing}`: `sizeof({lhs}) {op} sizeof({rhs})` in `if`/`if constexpr` "
                     "(distinct structs can share identical sizes — use `std::is_same_v<A, B>`)"
                 ),
             ))
@@ -852,7 +931,7 @@ def check_sizeof_type_discrim(files: Sequence[Tuple[str, str]], cache: "CodeCach
 
 
 # ---------------------------------------------------------------------------
-# Check 7: Hot-path lookups (tt_cached_builtin / LoadLibrary) & allocations
+# Check 7: Hot-path lookups (tt_builtin_lookup / tt_cached_builtin / LoadLibrary) & allocations
 # ---------------------------------------------------------------------------
 
 HOT_LOOKUP_FILES = {
@@ -860,7 +939,7 @@ HOT_LOOKUP_FILES = {
     "src/rtl_sync.cpp",
     "src/vulkan.cpp",
 }
-_HOT_LOOKUP_RE = re.compile(r"\b(tt_cached_builtin|LoadLibrary[AW]?|LoadLibraryEx[AW]?|tt_load_library)\s*\(")
+_HOT_LOOKUP_RE = re.compile(r"\b(tt_builtin_lookup|tt_cached_builtin|LoadLibrary[AW]?|LoadLibraryEx[AW]?|tt_load_library)\s*\(")
 
 # Functions whose bodies must NOT heap-allocate via `new`, local `std::vector<...>`, or `std::function<...>`
 NO_ALLOC_FUNCTIONS: Dict[str, Set[str]] = {
@@ -919,7 +998,8 @@ def check_hot_path_alloc_or_lookup(files: Sequence[Tuple[str, str]], cache: "Cod
 
         # (7b) Heap allocations in sync.cpp fast paths & XAudio2 DSP audio-thread functions
         if targets:
-            for fname, start_line, body in extract_function_bodies(code, targets):
+            code_nostr = cache.stripped_no_strings(rel)
+            for fname, start_line, body in extract_function_bodies(code_nostr, targets):
                 for pat, label in (
                     (_HEAP_NEW_RE, "operator new"),
                     (_STD_FUNCTION_RE, "std::function"),
@@ -972,7 +1052,7 @@ def check_exports_and_loader(files: Sequence[Tuple[str, str]], cache: "CodeCache
 
         if "TT_EXPORTS" not in raw:
             continue
-        if "nullptr" not in raw and "NULL" not in raw and ", 0" not in raw and ",0" not in raw:
+        if "nullptr" not in raw and "NULL" not in raw and "0" not in raw:
             continue
         code = cache.stripped(rel)
         macros = dict(re.findall(r'#\s*define\s+(\w+)\s+"([^"]+)"', code))
@@ -1098,9 +1178,10 @@ def run_self_test() -> int:
                '    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);\n'
                '    pthread_cond_clockwait(c, m, CLOCK_MONOTONIC, &ts);\n'
                '}\n'
-               'void good_rt(pthread_cond_t *c, pthread_mutex_t *m) {\n'
-               '    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);\n'
-               '    pthread_cond_timedwait(c, m, &ts);\n'
+               'void good_rt_with_mono_elapsed(pthread_cond_t *c, pthread_mutex_t *m) {\n'
+               '    struct timespec t0, dl; clock_gettime(CLOCK_MONOTONIC, &t0);\n'
+               '    clock_gettime(CLOCK_REALTIME, &dl);\n'
+               '    if (pthread_cond_timedwait(c, m, &dl) == ETIMEDOUT) return;\n'
                '}\n')
         _write(clean_root, "src/sync.cpp",
                'static WINAPI BOOL tt_WaitOnAddress(volatile void *a, void *c, SIZE_T s, DWORD ms) {\n'
@@ -1109,7 +1190,7 @@ def run_self_test() -> int:
                '}\n')
         _write(clean_root, "src/good_asm.cpp",
                '[[gnu::noinline, gnu::noipa]] void good_cb(void *p) {\n'
-               '    __asm__ volatile("call *(%0)" :: "D"(p) : "eax", "ecx", "edx", "memory", "cc");\n'
+               '    __asm__ volatile("pushl 4(%0)\\n\\tcall *(%0)" :: "D"(p) : "eax", "ecx", "edx", "memory", "cc");\n'
                '}\n')
         _write(clean_root, "src/user32_xlate.cpp",
                'bool tt_user32::runtime_takes_unicode(const void *p) {\n'
@@ -1122,81 +1203,116 @@ def run_self_test() -> int:
                '}\n')
         _write(clean_root, "src/xaudio2.cpp",
                'void Engine::process_pass(float *out, UINT32 frames) {\n'
-               '    std::vector<float> *mbuf = v ? &v->a : &v->b; (void)out; (void)frames; (void)mbuf;\n'
+               '    std::vector<float> *mbuf = v ? &v->a : &v->b;\n'
+               '    tt_log("xaudio2: new voice ready\\n");\n'
+               '    (void)out; (void)frames; (void)mbuf;\n'
+               '}\n'
+               'std::vector<float> *Engine::process_mix(Voice *v) {\n'
+               '    std::vector<float> *buf = &v->in; return buf;\n'
                '}\n')
         _write(clean_root, "src/good_exports.cpp",
                'TT_EXPORTS("kernel32", good_tab, TT_X(Foo), { "Bar", (void *)tt_Bar })\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
-        expect(len(v) == 0, f"clean synthetic tree has 0 findings (got {len(v)}: {[f.check for f in v]})")
+        expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
 
-        # 2. Violation per static check (checks 2..8)
+        # 2. Violation per static check (checks 2..8 + H1/H2/H3/M2/M3/L3/L4 regressions)
         bad_root = os.path.join(tmp, "bad")
         _write(bad_root, "src/loader_builtin.cpp",
                'int tt_check_exports(void) { return 0; }\n'
                'void *lookup(const char *func) { if (!strncmp(func, "Zw", 2)) return nullptr; return nullptr; }\n')
-        # Check 2 violation
+        # Check 2 violation (H3: greedy capture on `if (pthread_cond_timedwait(...) == ETIMEDOUT)` + both clocks in function)
         _write(bad_root, "src/bad_cond.cpp",
                'void bad_wait(pthread_cond_t *c, pthread_mutex_t *m) {\n'
-               '    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);\n'
-               '    pthread_cond_timedwait(c, m, &ts);\n'
+               '    struct timespec wall, ts; clock_gettime(CLOCK_REALTIME, &wall);\n'
+               '    clock_gettime(CLOCK_MONOTONIC, &ts);\n'
+               '    if (pthread_cond_timedwait(c, m, &ts) == ETIMEDOUT) return;\n'
                '}\n')
         # Check 3 violation
         _write(bad_root, "src/user32_msg.cpp",
                'void bad_msg(void *p) { if (!tt_mem_writable(p, 16)) return; }\n')
-        # Check 4 violation (missing noipa & missing memory)
+        # Check 4 violation (H1: \n\tcall inside single string literal; M3: __volatile__ + preceding noinline/noipa function must not leak)
         _write(bad_root, "src/bad_asm.cpp",
+               '[[gnu::noinline, gnu::noipa]] void prev_ok() {}\n'
                'void bad_cb(void *p) {\n'
-               '    __asm__ volatile("call *(%0)" :: "D"(p) : "eax", "ecx", "edx", "cc");\n'
+               '    __asm__ __volatile__("pushl 4(%0)\\n\\tcall *(%0)\\n\\t" :: "D"(p) : "eax", "ecx", "edx", "cc");\n'
                '}\n')
         # Check 5 violation
         _write(bad_root, "src/bad_wndproc.cpp",
                'bool bad_cmp(const void *p) { return p == tt_defdlgproc_w; }\n')
-        # Check 6 violation
+        # Check 6 violations (both if constexpr == and L3 no-space if(... != ...))
         _write(bad_root, "src/bad_sizeof.cpp",
                'template <class E> void bad_tmpl() {\n'
                '    if constexpr (sizeof(E) == sizeof(grpcursorentry)) {}\n'
+               '    if(sizeof(E) != sizeof(grpiconentry)) {}\n'
                '}\n')
-        # Check 7a + 7b violations
+        # Check 7a + 7b violations (L4 tt_builtin_lookup + H2 pointer-returning Engine::process_mix)
         _write(bad_root, "src/sync.cpp",
                'static WINAPI BOOL tt_WaitOnAddress(volatile void *a, void *c, SIZE_T s, DWORD ms) {\n'
                '    static void *slot; auto fn = tt_cached_builtin(&slot, "kernel32", "Foo");\n'
+               '    auto fn2 = tt_builtin_lookup("kernel32", "Bar");\n'
                '    std::vector<int> tmp(4);\n'
-               '    return fn != nullptr && !tmp.empty();\n'
+               '    return fn != nullptr && fn2 != nullptr && !tmp.empty();\n'
                '}\n')
         _write(bad_root, "src/xaudio2.cpp",
                'void Engine::process_pass(float *out, UINT32 frames) {\n'
                '    int *p = new int[4]; (void)p; (void)out; (void)frames;\n'
+               '}\n'
+               'std::vector<float> *Engine::process_mix(Voice *v) {\n'
+               '    std::vector<float> scratch(64); (void)v; return nullptr;\n'
                '}\n')
-        # Check 8 violation
+        # Check 8 violations (both nullptr and M2 `(void *)0`)
         _write(bad_root, "src/bad_exports.cpp",
                'TT_EXPORTS("kernel32", bad_tab, { "OopsNull", nullptr })\n')
+        _write(bad_root, "src/bad_exports_zero.cpp",
+               'TT_EXPORTS("kernel32", bad_tab2, { "OopsZero", (void *)0 })\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
         for f in bv:
             by_check.setdefault(f.check, []).append(f)
 
-        expect(len(by_check.get("cond-monotonic-timedwait", [])) == 1, "check 2 catches CLOCK_MONOTONIC + pthread_cond_timedwait")
+        expect(len(by_check.get("cond-monotonic-timedwait", [])) == 1, "check 2 (H3) catches CLOCK_MONOTONIC + if (pthread_cond_timedwait(...) == ETIMEDOUT) even with CLOCK_REALTIME in same func")
         expect(len(by_check.get("hot-process-vm-probe", [])) == 1, "check 3 catches tt_mem_writable in hot user32_msg.cpp")
+        c4 = by_check.get("inline-asm-call-clobbers", [])
         expect(
-            len(by_check.get("inline-asm-call-clobbers", [])) == 1
-            and '"memory" clobber' in by_check["inline-asm-call-clobbers"][0].message
-            and "noipa" in by_check["inline-asm-call-clobbers"][0].message,
-            "check 4 catches inline asm call missing memory + noinline + noipa",
+            len(c4) == 1
+            and '"memory" clobber' in c4[0].message
+            and "noinline" in c4[0].message
+            and "noipa" in c4[0].message,
+            f"check 4 (H1+M3) catches \\n\\tcall + __volatile__ without inheriting prior func's noinline/noipa (got: {[f.message for f in c4]})",
         )
         expect(len(by_check.get("raw-wndproc-compare", [])) == 1, "check 5 catches raw WNDPROC == tt_defdlgproc_w")
-        expect(len(by_check.get("sizeof-type-discrim", [])) == 1, "check 6 catches if constexpr (sizeof(E) == sizeof(...))")
+        c6 = by_check.get("sizeof-type-discrim", [])
+        expect(
+            len(c6) == 2
+            and any("==" in f.message for f in c6)
+            and any("!=" in f.message for f in c6),
+            f"check 6 (L3) catches both `if constexpr (sizeof == sizeof)` and `if(sizeof != sizeof)` with accurate op (got {len(c6)})",
+        )
         c7 = by_check.get("hot-path-alloc-or-lookup", [])
         expect(
             any("tt_cached_builtin" in f.message for f in c7)
-            and any("local std::vector" in f.message for f in c7)
-            and any("operator new" in f.message for f in c7),
-            f"check 7 catches tt_cached_builtin, local std::vector in sync.cpp, and new in XAudio2 DSP (got {len(c7)})",
+            and any("tt_builtin_lookup" in f.message for f in c7)
+            and any("local std::vector" in f.message and "tt_WaitOnAddress" in f.message for f in c7)
+            and any("operator new" in f.message and "Engine::process_pass" in f.message for f in c7)
+            and any("local std::vector" in f.message and "Engine::process_mix" in f.message for f in c7),
+            f"check 7 (H2+L4) catches tt_cached_builtin, tt_builtin_lookup, sync.cpp vector, process_pass new, and pointer-returning Engine::process_mix vector (got {[f.message for f in c7]})",
         )
-        expect(len(by_check.get("export-table-null-and-loader", [])) == 1, "check 8 catches accidental nullptr in TT_EXPORTS")
+        c8 = by_check.get("export-table-null-and-loader", [])
+        expect(
+            len(c8) == 2
+            and any("OopsNull" in f.message for f in c8)
+            and any("OopsZero" in f.message for f in c8),
+            f"check 8 (M2) catches both nullptr and `(void *)0` in TT_EXPORTS (got {len(c8)})",
+        )
 
-        # 3. Check 1 (ELF/objdump XMM6-15 spill + stack canary) using gcc if available
+        # Unit check for L1 canonical symbol normalization & H2 nested __attribute__
+        expect(_canonical_sym_name("(anonymous namespace)::wait_core(int)") == "wait_core", "L1 _canonical_sym_name strips (anonymous namespace)::")
+        nested_code = '__attribute__((regparm(2), noinline)) void *helper_fn(int x) {\n    return 0;\n}\n'
+        expect(find_enclosing_function(nested_code, nested_code.index("return"))[0] == "helper_fn", "H2 _FUNC_HEADER_RE matches pointer return + nested __attribute__((regparm(2)))")
+
+        # 3. Check 1 (ELF/objdump XMM6-15 spill + stack canary + L1 missing enforced symbol detection) using gcc if available
         gcc = shutil.which("g++") or shutil.which("gcc")
         if gcc and shutil.which("objdump"):
             obj_dir = os.path.join(tmp, "obj")
@@ -1222,13 +1338,18 @@ def run_self_test() -> int:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
             )
             if p.returncode == 0:
-                xmm_f, _ = check_xmm_and_canary(obj_dir, explicit_obj=True)
+                xmm_f, _ = check_xmm_and_canary(obj_dir, explicit_obj=True, allow_missing=True)
                 expect(
                     len(xmm_f) == 1
                     and xmm_f[0].key == "sync.o:tt_WaitOnAddress"
                     and "XMM6-15 spill" in xmm_f[0].message
                     and "__stack_chk_fail" in xmm_f[0].message,
                     f"check 1 catches XMM6-15 spills + __stack_chk_fail in tt_WaitOnAddress while passing clean tt_WakeByAddressSingle (got: {[x.message for x in xmm_f]})",
+                )
+                xmm_strict, _ = check_xmm_and_canary(obj_dir, explicit_obj=True, allow_missing=False)
+                expect(
+                    any(x.key.endswith(":missing") for x in xmm_strict),
+                    "check 1 (L1) reports missing XMM_ENFORCED symbols when allow_missing=False",
                 )
             else:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
