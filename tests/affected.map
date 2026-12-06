@@ -194,3 +194,4 @@ src/wlanapi.cpp         ^(netprofm|export_parity)\b
 src/winrt_net.cpp       ^(netprofm|export_parity|comrt)\b
 src/hnetcfg.cpp         ^(qwave|comrt|export_parity)\b
 src/fwpuclnt.cpp        ^(qwave|export_parity)\b
+src/websocket.cpp       ^(WinHTTP|export_parity|builtin)\b
