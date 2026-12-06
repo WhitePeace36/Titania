@@ -1020,6 +1020,227 @@ static void test_apphelp(void *bad)
     CHECK(pCheckMsi(NULL, L"C:\\pkg.msi") == TRUE);
     CHECK(pCheckMsi(NULL, (LPCWSTR)bad) == FALSE && GetLastError() == ERROR_NOACCESS);
 
+    /* Topic 391: SdbOpenDatabase, SdbCreateDatabase, SdbCloseDatabase, SdbGetFirstChild,
+     * SdbGetPermLayerKeys, SdbSetPermLayerKeys, SetPermLayerState, ShimFlushCache */
+    {
+        typedef void *PDB_;
+        typedef DWORD TAGID_;
+        typedef PDB_ (WINAPI *SdbOpenDatabase_t)(LPCWSTR, DWORD);
+        typedef PDB_ (WINAPI *SdbCreateDatabase_t)(LPCWSTR, DWORD);
+        typedef void (WINAPI *SdbCloseDatabase_t)(PDB_);
+        typedef TAGID_ (WINAPI *SdbGetFirstChild_t)(PDB_, TAGID_);
+        typedef BOOL (WINAPI *SdbGetPermLayerKeys_t)(LPCWSTR, LPWSTR, DWORD *, DWORD);
+        typedef BOOL (WINAPI *SdbSetPermLayerKeys_t)(LPCWSTR, LPCWSTR, BOOL);
+        typedef BOOL (WINAPI *SetPermLayerState_t)(LPCWSTR, LPCWSTR, DWORD, BOOL, BOOL);
+        typedef BOOL (WINAPI *ShimFlushCache_t)(HWND, HINSTANCE, LPCSTR, int);
+
+        SdbOpenDatabase_t pOpenDb = (SdbOpenDatabase_t)GetProcAddress(happ, "SdbOpenDatabase");
+        SdbCreateDatabase_t pCreateDb = (SdbCreateDatabase_t)GetProcAddress(happ, "SdbCreateDatabase");
+        SdbCloseDatabase_t pCloseDb = (SdbCloseDatabase_t)GetProcAddress(happ, "SdbCloseDatabase");
+        SdbGetFirstChild_t pFirstChild = (SdbGetFirstChild_t)GetProcAddress(happ, "SdbGetFirstChild");
+        SdbGetPermLayerKeys_t pGetLayers = (SdbGetPermLayerKeys_t)GetProcAddress(happ, "SdbGetPermLayerKeys");
+        SdbSetPermLayerKeys_t pSetLayers = (SdbSetPermLayerKeys_t)GetProcAddress(happ, "SdbSetPermLayerKeys");
+        SetPermLayerState_t pSetState = (SetPermLayerState_t)GetProcAddress(happ, "SetPermLayerState");
+        ShimFlushCache_t pFlush = (ShimFlushCache_t)GetProcAddress(happ, "ShimFlushCache");
+        CHECK(pOpenDb && pCreateDb && pCloseDb && pFirstChild && pGetLayers && pSetLayers && pSetState && pFlush);
+
+        if (pOpenDb && pCreateDb && pCloseDb && pFirstChild && pGetLayers && pSetLayers && pSetState && pFlush) {
+            WCHAR tmp_dir[MAX_PATH], sdb_path[MAX_PATH], nt_path[MAX_PATH + 8], bad_sdb[MAX_PATH];
+            DWORD dn = GetTempPathW(MAX_PATH, tmp_dir);
+            CHECK(dn > 0 && dn < MAX_PATH - 40);
+            swprintf(sdb_path, MAX_PATH, L"%lstt_test_391_%lu.sdb", tmp_dir, (unsigned long)GetCurrentProcessId());
+            swprintf(nt_path, MAX_PATH + 8, L"\\??\\%ls", sdb_path);
+            swprintf(bad_sdb, MAX_PATH, L"%lstt_bad_391_%lu.sdb", tmp_dir, (unsigned long)GetCurrentProcessId());
+            DeleteFileW(sdb_path);
+            DeleteFileW(bad_sdb);
+
+            /* Nonexistent SDB fails with ERROR_FILE_NOT_FOUND */
+            SetLastError(0);
+            CHECK(pOpenDb(sdb_path, 0 /* DOS_PATH */) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+            SetLastError(0);
+            CHECK(pOpenDb(NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(pOpenDb(sdb_path, 2 /* invalid PATH_TYPE */) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(pOpenDb((LPCWSTR)bad, 0) == NULL && GetLastError() == ERROR_NOACCESS);
+
+            /* Create clean SDB on disk and verify header + empty SdbGetFirstChild */
+            PDB_ pdb = pCreateDb(sdb_path, 0 /* DOS_PATH */);
+            CHECK(pdb != NULL);
+            CHECK(pFirstChild(pdb, 0) == 0);
+            pCloseDb(pdb);
+            pCloseDb(pdb); /* double close safe */
+            pCloseDb(NULL);
+            CHECK(pFirstChild(pdb, 0) == 0); /* closed handle */
+            CHECK(pFirstChild(NULL, 0) == 0);
+
+            /* Re-open via DOS_PATH and NT_PATH */
+            PDB_ pdb2 = pOpenDb(sdb_path, 0);
+            PDB_ pdb3 = pOpenDb(nt_path, 1 /* NT_PATH */);
+            CHECK(pdb2 != NULL && pdb3 != NULL && pdb2 != pdb3);
+            CHECK(pFirstChild(pdb2, 0) == 0 && pFirstChild(pdb3, 0) == 0);
+            pCloseDb(pdb2);
+            pCloseDb(pdb3);
+
+            /* Write real SDB binary with header + TAG_TYPE_LIST (0x7001, size 10) -> DWORD (0x4001) + WORD (0x3002) */
+            BYTE sdb_bytes[28];
+            DWORD hdr[3] = { 2u, 1u, 0x66626473u }; /* 'sdbf' */
+            memcpy(sdb_bytes, hdr, 12);
+            WORD list_tag = 0x7001u;
+            DWORD list_sz = 10u; /* 6-byte DWORD tag + 4-byte WORD tag */
+            WORD dw_tag = 0x4001u;
+            DWORD dw_val = 0x12345678u;
+            WORD w_tag = 0x3002u;
+            WORD w_val = 0xABCDu;
+            memcpy(sdb_bytes + 12, &list_tag, 2);
+            memcpy(sdb_bytes + 14, &list_sz, 4);
+            memcpy(sdb_bytes + 18, &dw_tag, 2);
+            memcpy(sdb_bytes + 20, &dw_val, 4);
+            memcpy(sdb_bytes + 24, &w_tag, 2);
+            memcpy(sdb_bytes + 26, &w_val, 2);
+            HANDLE hf = CreateFileW(sdb_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, sdb_bytes, sizeof(sdb_bytes), &wr, NULL);
+                CloseHandle(hf);
+            }
+            PDB_ pdb_tags = pOpenDb(sdb_path, 0);
+            CHECK(pdb_tags != NULL);
+            if (pdb_tags) {
+                CHECK(pFirstChild(pdb_tags, 0) == 12);  /* root -> LIST tag at offset 12 */
+                CHECK(pFirstChild(pdb_tags, 12) == 18); /* LIST -> DWORD child at offset 18 */
+                CHECK(pFirstChild(pdb_tags, 18) == 0);  /* DWORD has no children */
+                CHECK(pFirstChild(pdb_tags, 999) == 0); /* OOB parent */
+                pCloseDb(pdb_tags);
+            }
+
+            /* Corrupted SDB with overflowing list length must fail safely */
+            DWORD bad_sz = 0xFFFFFFFFu;
+            memcpy(sdb_bytes + 14, &bad_sz, 4);
+            hf = CreateFileW(sdb_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, sdb_bytes, sizeof(sdb_bytes), &wr, NULL);
+                CloseHandle(hf);
+            }
+            PDB_ pdb_corrupt = pOpenDb(sdb_path, 0);
+            CHECK(pdb_corrupt != NULL);
+            if (pdb_corrupt) {
+                CHECK(pFirstChild(pdb_corrupt, 0) == 0);
+                CHECK(pFirstChild(pdb_corrupt, 12) == 0);
+                pCloseDb(pdb_corrupt);
+            }
+
+            /* Bad magic SDB rejected */
+            hf = CreateFileW(bad_sdb, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                const char *junk = "not-a-valid-sdb-file";
+                DWORD wr = 0;
+                WriteFile(hf, junk, (DWORD)strlen(junk), &wr, NULL);
+                CloseHandle(hf);
+            }
+            SetLastError(0);
+            CHECK(pOpenDb(bad_sdb, 0) == NULL && GetLastError() == ERROR_INVALID_DATA);
+
+            DeleteFileW(sdb_path);
+            DeleteFileW(bad_sdb);
+
+            /* SdbSetPermLayerKeys / SdbGetPermLayerKeys / SetPermLayerState roundtrip */
+            WCHAR test_exe[128];
+            swprintf(test_exe, 128, L"C:\\TitaniaTest391_%lu\\game.exe", (unsigned long)GetCurrentProcessId());
+            pSetLayers(test_exe, NULL, FALSE);
+            pSetLayers(test_exe, NULL, TRUE);
+
+            WCHAR lbuf[256];
+            DWORD lsz = sizeof(lbuf);
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, lbuf, &lsz, 1 /* GPLK_USER */) &&
+                  GetLastError() == ERROR_FILE_NOT_FOUND && lsz == 0);
+
+            CHECK(pSetLayers(test_exe, L"WINXPSP3 256COLOR", FALSE) == TRUE);
+
+            /* Verify real registry backing under HKCU */
+            {
+                HKEY hk = NULL;
+                CHECK(RegOpenKeyExW(HKEY_CURRENT_USER,
+                                    L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
+                                    0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL);
+                if (hk) {
+                    WCHAR rbuf[256] = { 0 };
+                    DWORD rtype = 0, rcb = sizeof(rbuf);
+                    CHECK(RegQueryValueExW(hk, test_exe, NULL, &rtype, (BYTE *)rbuf, &rcb) == ERROR_SUCCESS &&
+                          rtype == REG_SZ && wcscmp(rbuf, L"WINXPSP3 256COLOR") == 0);
+                    RegCloseKey(hk);
+                }
+            }
+
+            /* Size query & ERROR_INSUFFICIENT_BUFFER */
+            DWORD need = 0;
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, NULL, &need, 1) &&
+                  GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == sizeof(L"WINXPSP3 256COLOR"));
+            DWORD small = need - 2;
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, lbuf, &small, 1) &&
+                  GetLastError() == ERROR_INSUFFICIENT_BUFFER && small == need);
+            lsz = need;
+            memset(lbuf, 0, sizeof(lbuf));
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 1) == TRUE &&
+                  lsz == need && wcscmp(lbuf, L"WINXPSP3 256COLOR") == 0);
+
+            /* SetPermLayerState add, case-insensitive dedup, remove */
+            CHECK(pSetState(test_exe, L"RUNASADMIN", 0, FALSE, TRUE) == TRUE);
+            CHECK(pSetState(test_exe, L"winxpsp3", 0, FALSE, TRUE) == TRUE); /* dedup */
+            lsz = sizeof(lbuf);
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 1) == TRUE &&
+                  wcscmp(lbuf, L"WINXPSP3 256COLOR RUNASADMIN") == 0);
+
+            CHECK(pSetState(test_exe, L"256color", 0, FALSE, FALSE) == TRUE);
+            lsz = sizeof(lbuf);
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 1) == TRUE &&
+                  wcscmp(lbuf, L"WINXPSP3 RUNASADMIN") == 0);
+
+            /* Machine hive + combined GPLK_USER | GPLK_MACHINE */
+            CHECK(pSetState(test_exe, L"HIGHDPIAWARE", 0, TRUE, TRUE) == TRUE);
+            lsz = sizeof(lbuf);
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 2 /* GPLK_MACHINE */) == TRUE &&
+                  wcscmp(lbuf, L"HIGHDPIAWARE") == 0);
+            lsz = sizeof(lbuf);
+            CHECK(pGetLayers(test_exe, lbuf, &lsz, 3 /* GPLK_USER | GPLK_MACHINE */) == TRUE &&
+                  wcscmp(lbuf, L"HIGHDPIAWARE WINXPSP3 RUNASADMIN") == 0);
+
+            /* Remove all layers -> registry values deleted */
+            CHECK(pSetState(test_exe, L"WINXPSP3", 0, FALSE, FALSE) == TRUE);
+            CHECK(pSetState(test_exe, L"RUNASADMIN", 0, FALSE, FALSE) == TRUE);
+            CHECK(pSetLayers(test_exe, L"", TRUE) == TRUE);
+            lsz = sizeof(lbuf);
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, lbuf, &lsz, 3) && GetLastError() == ERROR_FILE_NOT_FOUND && lsz == 0);
+
+            /* Error validation */
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, lbuf, &lsz, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, lbuf, &lsz, 0x10) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!pGetLayers((LPCWSTR)bad, lbuf, &lsz, 1) && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0);
+            CHECK(!pGetLayers(test_exe, lbuf, (DWORD *)bad, 1) && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0);
+            CHECK(!pSetLayers(NULL, L"WINXPSP3", FALSE) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!pSetState(test_exe, L"BAD LAYER", 0, FALSE, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!pSetState(test_exe, (LPCWSTR)bad, 0, FALSE, TRUE) && GetLastError() == ERROR_NOACCESS);
+
+            /* ShimFlushCache & SdbReleaseMatchingExe */
+            CHECK(pFlush(NULL, NULL, NULL, 0) == TRUE);
+            pSdbRelMatch(NULL, 0);
+            pSdbRelMatch(db1, 0x1234u);
+        }
+    }
+
     FreeLibrary(happ);
 }
 

@@ -1439,6 +1439,398 @@ static void test_cryptdlg_and_stubs(void)
     }
 }
 
+/* ---- Test 7: cryptsp / advapi32 CryptoAPI (Topic 391) ---- */
+static void test_cryptsp_capi(void)
+{
+    HMODULE hsp = LoadLibraryA("cryptsp.dll");
+    HMODULE hadv = LoadLibraryA("advapi32.dll");
+    CHECK(hsp != NULL && hadv != NULL, "LoadLibrary cryptsp & advapi32");
+    if (!hsp || !hadv) { if (hsp) FreeLibrary(hsp); if (hadv) FreeLibrary(hadv); return; }
+
+    typedef BOOL (WINAPI *enum_types_a_t)(DWORD, DWORD *, DWORD, DWORD *, LPSTR, DWORD *);
+    typedef BOOL (WINAPI *enum_types_w_t)(DWORD, DWORD *, DWORD, DWORD *, LPWSTR, DWORD *);
+    typedef BOOL (WINAPI *hash_skey_t)(HCRYPTHASH, HCRYPTKEY, DWORD);
+    typedef BOOL (WINAPI *set_prov_a_t)(LPCSTR, DWORD);
+    typedef BOOL (WINAPI *set_prov_w_t)(LPCWSTR, DWORD);
+    typedef BOOL (WINAPI *set_prov_ex_a_t)(LPCSTR, DWORD, DWORD *, DWORD);
+    typedef BOOL (WINAPI *set_prov_ex_w_t)(LPCWSTR, DWORD, DWORD *, DWORD);
+
+    static const char *const exp_names[] = {
+        "CryptEnumProviderTypesA", "CryptEnumProviderTypesW", "CryptHashSessionKey",
+        "CryptSetProviderA", "CryptSetProviderW", "CryptSetProviderExA", "CryptSetProviderExW"
+    };
+    for (unsigned i = 0; i < sizeof(exp_names) / sizeof(exp_names[0]); i++) {
+        CHECK(GetProcAddress(hsp, exp_names[i]) != NULL, "cryptsp exports %s", exp_names[i]);
+        CHECK(GetProcAddress(hadv, exp_names[i]) != NULL, "advapi32 exports %s", exp_names[i]);
+    }
+
+    enum_types_a_t pEnumA = (enum_types_a_t)GetProcAddress(hsp, "CryptEnumProviderTypesA");
+    enum_types_w_t pEnumW = (enum_types_w_t)GetProcAddress(hsp, "CryptEnumProviderTypesW");
+    hash_skey_t    pHashKey = (hash_skey_t)GetProcAddress(hsp, "CryptHashSessionKey");
+    set_prov_a_t   pSetA = (set_prov_a_t)GetProcAddress(hsp, "CryptSetProviderA");
+    set_prov_w_t   pSetW = (set_prov_w_t)GetProcAddress(hsp, "CryptSetProviderW");
+    set_prov_ex_a_t pSetExA = (set_prov_ex_a_t)GetProcAddress(hsp, "CryptSetProviderExA");
+    set_prov_ex_w_t pSetExW = (set_prov_ex_w_t)GetProcAddress(hsp, "CryptSetProviderExW");
+    if (!pEnumA || !pEnumW || !pHashKey || !pSetA || !pSetW || !pSetExA || !pSetExW) {
+        FreeLibrary(hsp); FreeLibrary(hadv);
+        return;
+    }
+
+    /* 1. CryptEnumProviderTypesA & W */
+    DWORD seen_mask = 0;
+    for (DWORD idx = 0; idx < 32; idx++) {
+        DWORD ptype = 0, needA = 0, needW = 0;
+        SetLastError(0);
+        if (!pEnumA(idx, NULL, 0, &ptype, NULL, &needA)) {
+            CHECK(GetLastError() == ERROR_NO_MORE_ITEMS, "EnumProviderTypesA end err=%#lx", GetLastError());
+            CHECK(idx == 7, "EnumProviderTypesA count=%lu (expected 7)", (unsigned long)idx);
+            break;
+        }
+        CHECK(needA > 1, "EnumProviderTypesA needA=%lu", (unsigned long)needA);
+        char abuf[256] = { 0 };
+        DWORD tiny = needA - 1;
+        SetLastError(0);
+        CHECK(!pEnumA(idx, NULL, 0, &ptype, abuf, &tiny) && GetLastError() == ERROR_MORE_DATA && tiny == needA,
+              "EnumProviderTypesA ERROR_MORE_DATA");
+        DWORD cap = needA;
+        CHECK(pEnumA(idx, NULL, 0, &ptype, abuf, &cap) && cap == needA && strlen(abuf) + 1 == needA,
+              "EnumProviderTypesA fill idx=%lu type=%lu '%s'", (unsigned long)idx, (unsigned long)ptype, abuf);
+
+        DWORD ptypeW = 0;
+        CHECK(pEnumW(idx, NULL, 0, &ptypeW, NULL, &needW) && ptypeW == ptype && needW == needA * 2,
+              "EnumProviderTypesW size idx=%lu", (unsigned long)idx);
+        WCHAR wbuf[256] = { 0 };
+        tiny = needW - 1;
+        SetLastError(0);
+        CHECK(!pEnumW(idx, NULL, 0, &ptypeW, wbuf, &tiny) && GetLastError() == ERROR_MORE_DATA && tiny == needW,
+              "EnumProviderTypesW ERROR_MORE_DATA");
+        cap = needW;
+        CHECK(pEnumW(idx, NULL, 0, &ptypeW, wbuf, &cap) && cap == needW && (wcslen(wbuf) + 1) * 2 == needW,
+              "EnumProviderTypesW fill idx=%lu", (unsigned long)idx);
+        if (ptype < 32) seen_mask |= (1u << ptype);
+    }
+    DWORD want_mask = (1u << PROV_RSA_FULL) | (1u << PROV_RSA_SIG) | (1u << PROV_DSS) |
+                      (1u << PROV_RSA_SCHANNEL) | (1u << PROV_DSS_DH) | (1u << PROV_DH_SCHANNEL) | (1u << PROV_RSA_AES);
+    CHECK((seen_mask & want_mask) == want_mask, "all 7 CAPI provider types enumerated (mask=%#lx)", (unsigned long)seen_mask);
+
+    /* EnumProviderTypes error cases */
+    {
+        DWORD ptype = 0, len = 64, dummy = 0;
+        SetLastError(0);
+        CHECK(!pEnumW(0, &dummy, 0, &ptype, NULL, &len) && GetLastError() == ERROR_INVALID_PARAMETER, "EnumProviderTypesW reserved");
+        SetLastError(0);
+        CHECK(!pEnumW(0, NULL, 1, &ptype, NULL, &len) && GetLastError() == (DWORD)NTE_BAD_FLAGS, "EnumProviderTypesW flags");
+        SetLastError(0);
+        CHECK(!pEnumW(0, NULL, 0, NULL, NULL, &len) && GetLastError() == ERROR_INVALID_PARAMETER, "EnumProviderTypesW NULL type");
+        SetLastError(0);
+        CHECK(!pEnumA(0, NULL, 0, &ptype, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "EnumProviderTypesA NULL len");
+    }
+
+    /* 2. CryptHashSessionKey (little-endian vs big-endian default, handle & flag validation) */
+    HCRYPTPROV prov = 0;
+    CHECK(CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT), "acquire PROV_RSA_AES");
+    if (prov) {
+        struct { BLOBHEADER hdr; DWORD key_len; BYTE key[16]; } blob;
+        blob.hdr.bType = PLAINTEXTKEYBLOB;
+        blob.hdr.bVersion = CUR_BLOB_VERSION;
+        blob.hdr.reserved = 0;
+        blob.hdr.aiKeyAlg = CALG_AES_128;
+        blob.key_len = 16;
+        for (int i = 0; i < 16; i++) blob.key[i] = (BYTE)(0x10 + i);
+        BYTE rev_key[16];
+        for (int i = 0; i < 16; i++) rev_key[i] = blob.key[15 - i];
+
+        HCRYPTKEY skey = 0;
+        CHECK(CryptImportKey(prov, (const BYTE *)&blob, sizeof blob, 0, 0, &skey) && skey != 0, "import AES-128 key");
+
+        HCRYPTHASH h_le = 0, h_be = 0, h_ref_le = 0, h_ref_be = 0;
+        BYTE d_le[32] = { 0 }, d_be[32] = { 0 }, r_le[32] = { 0 }, r_be[32] = { 0 };
+        DWORD dl = 32;
+        CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h_le) && pHashKey(h_le, skey, CRYPT_LITTLE_ENDIAN),
+              "CryptHashSessionKey CRYPT_LITTLE_ENDIAN");
+        dl = 32; CHECK(CryptGetHashParam(h_le, HP_HASHVAL, d_le, &dl, 0) && dl == 32, "hashval LE");
+
+        CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h_ref_le) && CryptHashData(h_ref_le, blob.key, 16, 0), "ref LE");
+        dl = 32; CHECK(CryptGetHashParam(h_ref_le, HP_HASHVAL, r_le, &dl, 0) && dl == 32, "ref hashval LE");
+        CHECK(memcmp(d_le, r_le, 32) == 0, "CryptHashSessionKey LE matches direct key bytes");
+
+        CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h_be) && pHashKey(h_be, skey, 0),
+              "CryptHashSessionKey big-endian default");
+        dl = 32; CHECK(CryptGetHashParam(h_be, HP_HASHVAL, d_be, &dl, 0) && dl == 32, "hashval BE");
+
+        CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h_ref_be) && CryptHashData(h_ref_be, rev_key, 16, 0), "ref BE");
+        dl = 32; CHECK(CryptGetHashParam(h_ref_be, HP_HASHVAL, r_be, &dl, 0) && dl == 32, "ref hashval BE");
+        CHECK(memcmp(d_be, r_be, 32) == 0 && memcmp(d_be, d_le, 32) != 0,
+              "CryptHashSessionKey BE matches reversed key bytes and differs from LE");
+
+        /* Error cases: finalized hash, bad flags, NULL/bogus handles, asymmetric RSA key */
+        SetLastError(0);
+        CHECK(!pHashKey(h_le, skey, 0) && GetLastError() == (DWORD)NTE_BAD_HASH_STATE, "finalized hash rejected");
+
+        HCRYPTHASH h_err = 0;
+        CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h_err), "create hash for error checks");
+        SetLastError(0);
+        CHECK(!pHashKey(0, skey, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "NULL hHash");
+        SetLastError(0);
+        CHECK(!pHashKey(h_err, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "NULL hKey");
+        SetLastError(0);
+        CHECK(!pHashKey((HCRYPTHASH)(ULONG_PTR)0x1234, skey, 0) && GetLastError() == (DWORD)NTE_BAD_HASH, "bogus hHash");
+        SetLastError(0);
+        CHECK(!pHashKey(h_err, (HCRYPTKEY)(ULONG_PTR)0x1234, 0) && GetLastError() == (DWORD)NTE_BAD_KEY, "bogus hKey");
+        SetLastError(0);
+        CHECK(!pHashKey(h_err, skey, 2) && GetLastError() == (DWORD)NTE_BAD_FLAGS, "bad flags");
+
+        HCRYPTKEY rsa_k = 0;
+        if (CryptGenKey(prov, AT_SIGNATURE, 1024 << 16, &rsa_k) && rsa_k) {
+            SetLastError(0);
+            CHECK(!pHashKey(h_err, rsa_k, 0) && GetLastError() == (DWORD)NTE_BAD_KEY, "asymmetric RSA key rejected");
+            CryptDestroyKey(rsa_k);
+        }
+
+        CryptDestroyHash(h_err);
+        CryptDestroyHash(h_le); CryptDestroyHash(h_be);
+        CryptDestroyHash(h_ref_le); CryptDestroyHash(h_ref_be);
+        CryptDestroyKey(skey);
+        CryptReleaseContext(prov, 0);
+    }
+
+    /* 3. CryptSetProvider{A,W,ExA,ExW} & CryptGetDefaultProvider roundtrip */
+    {
+        char na[256] = { 0 };
+        WCHAR nw[256] = { 0 };
+        DWORD len = 0, dummy = 0;
+
+        /* Clean any prior user/machine override */
+        CHECK(pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT), "clean user default");
+        CHECK(pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT), "clean machine default");
+
+        CHECK(pSetA("Microsoft Base Cryptographic Provider v1.0", PROV_RSA_FULL), "CryptSetProviderA user default");
+        len = sizeof na;
+        CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, na, &len) &&
+              !strcmp(na, "Microsoft Base Cryptographic Provider v1.0"),
+              "GetDefaultProviderA sees CryptSetProviderA value '%s'", na);
+
+        /* Verify registry persistence under HKCU */
+        HKEY hk = NULL;
+        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER,
+                            L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001",
+                            0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL, "HKCU Type 001 key exists");
+        if (hk) {
+            DWORD rtype = 0, cb = sizeof nw;
+            CHECK(RegQueryValueExW(hk, L"Name", NULL, &rtype, (BYTE *)nw, &cb) == ERROR_SUCCESS &&
+                  rtype == REG_SZ && !wcscmp(nw, L"Microsoft Base Cryptographic Provider v1.0"),
+                  "HKCU Type 001 Name matches");
+            RegCloseKey(hk);
+        }
+
+        CHECK(pSetW(L"Microsoft Enhanced Cryptographic Provider v1.0", PROV_RSA_FULL), "CryptSetProviderW user default");
+        len = sizeof nw;
+        CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, nw, &len) &&
+              !wcscmp(nw, L"Microsoft Enhanced Cryptographic Provider v1.0"),
+              "GetDefaultProviderW sees CryptSetProviderW value");
+
+        CHECK(pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT), "delete user default");
+        len = sizeof nw;
+        CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, nw, &len) &&
+              !wcscmp(nw, L"Microsoft Strong Cryptographic Provider"),
+              "after delete reverts to default Strong provider");
+
+        /* Machine default roundtrip */
+        CHECK(pSetExA("Microsoft Base Cryptographic Provider v1.0", PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT),
+              "CryptSetProviderExA machine default");
+        len = sizeof na;
+        CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, na, &len) &&
+              !strcmp(na, "Microsoft Base Cryptographic Provider v1.0"),
+              "GetDefaultProviderA machine sees override '%s'", na);
+        CHECK(pSetExA(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT),
+              "delete machine default");
+        len = sizeof na;
+        CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, na, &len) &&
+              !strcmp(na, "Microsoft Strong Cryptographic Provider"),
+              "after machine delete reverts to Strong provider");
+
+        /* Validation errors */
+        SetLastError(0);
+        CHECK(!pSetExW(L"No Such CSP", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+              GetLastError() == (DWORD)NTE_BAD_PROVIDER, "unknown provider -> NTE_BAD_PROVIDER");
+        SetLastError(0);
+        CHECK(!pSetExW(MS_ENH_RSA_AES_PROV_W, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+              GetLastError() == (DWORD)NTE_PROV_TYPE_NO_MATCH, "type mismatch -> NTE_PROV_TYPE_NO_MATCH");
+        SetLastError(0);
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", 0, NULL, CRYPT_USER_DEFAULT) &&
+              GetLastError() == (DWORD)NTE_BAD_PROV_TYPE, "type 0 -> NTE_BAD_PROV_TYPE");
+        SetLastError(0);
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, &dummy, CRYPT_USER_DEFAULT) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "non-NULL reserved");
+        SetLastError(0);
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, NULL, 0) &&
+              GetLastError() == (DWORD)NTE_BAD_FLAGS, "flags 0 -> NTE_BAD_FLAGS");
+        SetLastError(0);
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, NULL,
+                       CRYPT_USER_DEFAULT | CRYPT_MACHINE_DEFAULT) &&
+              GetLastError() == (DWORD)NTE_BAD_FLAGS, "both user & machine -> NTE_BAD_FLAGS");
+        SetLastError(0);
+        CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_DELETE_DEFAULT) &&
+              GetLastError() == (DWORD)NTE_BAD_FLAGS, "DELETE_DEFAULT without scope -> NTE_BAD_FLAGS");
+        SetLastError(0);
+        CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "NULL name without DELETE_DEFAULT");
+    }
+
+    FreeLibrary(hsp);
+    FreeLibrary(hadv);
+}
+
+/* ---- Test 8: wintrust CryptCATCDF* APIs (Topic 391) ---- */
+static int g_cdf_err_count;
+static DWORD g_cdf_err_areas[16];
+static DWORD g_cdf_err_codes[16];
+static void WINAPI test_cdf_error_cb(DWORD area, DWORD code, WCHAR *line)
+{
+    (void)line;
+    if (g_cdf_err_count < 16) {
+        g_cdf_err_areas[g_cdf_err_count] = area;
+        g_cdf_err_codes[g_cdf_err_count] = code;
+    }
+    g_cdf_err_count++;
+}
+
+static void test_cdf(const WCHAR *tmp_dir)
+{
+    HMODULE wt = LoadLibraryA("wintrust.dll");
+    CHECK(wt != NULL, "LoadLibrary(wintrust.dll) for CDF");
+    if (!wt) return;
+
+    typedef CRYPTCATCDF *(WINAPI *cdf_open_t)(LPWSTR, PFN_CDF_PARSE_ERROR_CALLBACK);
+    typedef BOOL (WINAPI *cdf_close_t)(CRYPTCATCDF *);
+    typedef CRYPTCATATTRIBUTE *(WINAPI *cdf_enum_attr_t)(CRYPTCATCDF *, CRYPTCATATTRIBUTE *, PFN_CDF_PARSE_ERROR_CALLBACK);
+
+    cdf_open_t pOpen = (cdf_open_t)GetProcAddress(wt, "CryptCATCDFOpen");
+    cdf_close_t pClose = (cdf_close_t)GetProcAddress(wt, "CryptCATCDFClose");
+    cdf_enum_attr_t pEnumAttr = (cdf_enum_attr_t)GetProcAddress(wt, "CryptCATCDFEnumCatAttributes");
+    CHECK(pOpen && pClose && pEnumAttr, "CryptCATCDF* exports present");
+    if (!pOpen || !pClose || !pEnumAttr) { FreeLibrary(wt); return; }
+
+    /* ABI struct size check (x64: 48, i386: 28) */
+    CHECK(sizeof(CRYPTCATCDF) == (sizeof(void *) == 8 ? 48 : 28),
+          "CRYPTCATCDF ABI size=%zu", sizeof(CRYPTCATCDF));
+
+    WCHAR cdf_path[MAX_PATH], cat_out[MAX_PATH], bad_cdf[MAX_PATH];
+    swprintf(cdf_path, MAX_PATH, L"%ls\\test391.cdf", tmp_dir);
+    swprintf(cat_out, MAX_PATH, L"%ls\\cdf_out.cat", tmp_dir);
+    swprintf(bad_cdf, MAX_PATH, L"%ls\\bad391.cdf", tmp_dir);
+
+    char tmp_dir_a[MAX_PATH];
+    WideCharToMultiByte(CP_UTF8, 0, tmp_dir, -1, tmp_dir_a, MAX_PATH, NULL, NULL);
+
+    char cdf_txt[2048];
+    snprintf(cdf_txt, sizeof cdf_txt,
+             "; comment line\r\n"
+             "[CatalogHeader]\r\n"
+             "Name=cdf_out.cat\r\n"
+             "ResultDir=%s\r\n"
+             "CatalogVersion=2\r\n"
+             "HashAlgorithms=SHA256\r\n"
+             "CATATTR1=0x10010001:OSAttr:2:6.0\r\n"
+             "CATATTR2=MALFORMED_NO_COLONS\r\n"
+             "CATATTR3=0x30010001:BadCombo:val\r\n"
+             "CATATTR4=0x10020001:OidAttr:1.2.3.4\r\n"
+             "[CatalogFiles]\r\n"
+             "<hash>File1=sample.bin\r\n"
+             "MalformedFileEntryWithoutEquals\r\n",
+             tmp_dir_a);
+    HANDLE hf = CreateFileW(cdf_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create temp .cdf");
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(hf, cdf_txt, (DWORD)strlen(cdf_txt), &wr, NULL);
+        CloseHandle(hf);
+    }
+
+    g_cdf_err_count = 0;
+    CRYPTCATCDF *cdf = pOpen(cdf_path, test_cdf_error_cb);
+    CHECK(cdf != NULL, "CryptCATCDFOpen valid .cdf");
+    if (cdf) {
+        CHECK(cdf->cbStruct == sizeof(CRYPTCATCDF), "cdf->cbStruct=%lu", (unsigned long)cdf->cbStruct);
+        CHECK(cdf->hFile != NULL && cdf->hFile != INVALID_HANDLE_VALUE, "cdf->hFile valid");
+        CHECK(cdf->hCATStore != NULL && cdf->hCATStore != INVALID_HANDLE_VALUE, "cdf->hCATStore valid");
+        CHECK(cdf->pwszResultDir != NULL && !wcscmp(cdf->pwszResultDir, tmp_dir), "cdf->pwszResultDir matches");
+        CHECK(g_cdf_err_count == 1 && g_cdf_err_areas[0] == CRYPTCAT_E_AREA_MEMBER &&
+              g_cdf_err_codes[0] == CRYPTCAT_E_CDF_MEMBER_FILE_PATH,
+              "malformed [CatalogFiles] invoked error callback (count=%d)", g_cdf_err_count);
+
+        g_cdf_err_count = 0;
+        CRYPTCATATTRIBUTE *a1 = pEnumAttr(cdf, NULL, test_cdf_error_cb);
+        CHECK(a1 != NULL && a1->pwszReferenceTag && !wcscmp(a1->pwszReferenceTag, L"OSAttr") &&
+              a1->dwAttrTypeAndAction == 0x10010001u &&
+              a1->cbValue == sizeof(L"2:6.0") && a1->pbValue && !wcscmp((const WCHAR *)a1->pbValue, L"2:6.0"),
+              "EnumCatAttributes #1 OSAttr");
+
+        CRYPTCATATTRIBUTE *a2 = pEnumAttr(cdf, a1, test_cdf_error_cb);
+        CHECK(a2 != NULL && a2->pwszReferenceTag && !wcscmp(a2->pwszReferenceTag, L"OidAttr") &&
+              a2->dwAttrTypeAndAction == 0x10020001u &&
+              a2->cbValue == sizeof("1.2.3.4") && a2->pbValue && !strcmp((const char *)a2->pbValue, "1.2.3.4"),
+              "EnumCatAttributes #2 OidAttr (skipped malformed attrs)");
+        CHECK(g_cdf_err_count == 2 &&
+              g_cdf_err_areas[0] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[0] == CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES &&
+              g_cdf_err_areas[1] == CRYPTCAT_E_AREA_ATTRIBUTE && g_cdf_err_codes[1] == CRYPTCAT_E_CDF_ATTR_TYPECOMBO,
+              "malformed CATATTR entries invoked error callback (count=%d)", g_cdf_err_count);
+
+        CHECK(pEnumAttr(cdf, a2, test_cdf_error_cb) == NULL, "EnumCatAttributes end returns NULL");
+
+        /* Restarting enumeration returns existing attributes without duplication */
+        CRYPTCATATTRIBUTE *a1_again = pEnumAttr(cdf, NULL, NULL);
+        CHECK(a1_again == a1, "EnumCatAttributes restart idempotent");
+
+        /* Persist catalog store and verify attributes survived */
+        CHECK(CryptCATPersistStore(cdf->hCATStore), "CryptCATPersistStore on CDF store");
+        CHECK(pClose(cdf) == TRUE, "CryptCATCDFClose");
+        SetLastError(0);
+        CHECK(pClose(cdf) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "double CryptCATCDFClose rejected");
+
+        HANDLE hcat = CryptCATOpen(cat_out, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
+        CHECK(hcat != INVALID_HANDLE_VALUE, "reopen persisted CDF .cat");
+        if (hcat != INVALID_HANDLE_VALUE) {
+            CRYPTCATATTRIBUTE *persisted = CryptCATGetCatAttrInfo(hcat, (LPWSTR)L"OSAttr");
+            CHECK(persisted != NULL && persisted->cbValue == sizeof(L"2:6.0") &&
+                  !wcscmp((const WCHAR *)persisted->pbValue, L"2:6.0"),
+                  "persisted .cat contains OSAttr from CDF");
+            CryptCATClose(hcat);
+        }
+    }
+
+    /* Missing Name= in [CatalogHeader] */
+    hf = CreateFileW(bad_cdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        const char *no_name = "[CatalogHeader]\r\nCatalogVersion=2\r\n";
+        DWORD wr = 0;
+        WriteFile(hf, no_name, (DWORD)strlen(no_name), &wr, NULL);
+        CloseHandle(hf);
+    }
+    g_cdf_err_count = 0;
+    CHECK(pOpen(bad_cdf, test_cdf_error_cb) == NULL &&
+          g_cdf_err_count == 1 && g_cdf_err_areas[0] == CRYPTCAT_E_AREA_HEADER &&
+          g_cdf_err_codes[0] == CRYPTCAT_E_CDF_TAGNOTFOUND,
+          "CDF missing Name= fails & fires TAGNOTFOUND callback");
+
+    /* Invalid args */
+    WCHAR missing_cdf[MAX_PATH];
+    swprintf(missing_cdf, MAX_PATH, L"%ls\\does_not_exist_391.cdf", tmp_dir);
+    SetLastError(0);
+    CHECK(pOpen(missing_cdf, NULL) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND, "CDF nonexistent -> FILE_NOT_FOUND");
+    SetLastError(0);
+    CHECK(pOpen(NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CryptCATCDFOpen NULL");
+    SetLastError(0);
+    CHECK(!pClose(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptCATCDFClose NULL");
+    SetLastError(0);
+    CHECK(pEnumAttr(NULL, NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CryptCATCDFEnumCatAttributes NULL");
+
+    DeleteFileW(cdf_path);
+    DeleteFileW(cat_out);
+    DeleteFileW(bad_cdf);
+    FreeLibrary(wt);
+}
+
 int main(void)
 {
     WCHAR tmp_base[MAX_PATH], tmp_dir[MAX_PATH], self_exe[MAX_PATH];
@@ -1452,6 +1844,8 @@ int main(void)
     test_wintrust_policy_and_softpub();
     test_cryptnet(tmp_dir);
     test_cryptdlg_and_stubs();
+    test_cryptsp_capi();
+    test_cdf(tmp_dir);
 
     RemoveDirectoryW(tmp_dir);
     printf(fails ? "WINTRUST_CRYPTNET FAILED (%d/%d)\n" : "WINTRUST_CRYPTNET OK (%d checks)\n", fails ? fails : checks, checks);
