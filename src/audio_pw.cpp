@@ -143,7 +143,50 @@ std::vector<Node *> nodes;   /* loop thread only */
 pw_proxy *metadata, *settings;
 uint32_t metadata_id = SPA_ID_INVALID, settings_id = SPA_ID_INVALID;
 spa_hook metadata_listener, settings_listener;
-unsigned clock_rate;         /* the graph's clock.rate ("settings" metadata), 0: not known */
+unsigned clock_rate;          /* the graph's clock.rate ("settings" metadata), 0: not known */
+uint32_t clock_quantum;       /* the graph's clock.quantum ("settings" metadata), 0: not known */
+uint32_t clock_min_quantum;   /* the graph's clock.min-quantum ("settings" metadata), 0: not known */
+uint32_t clock_max_quantum;   /* the graph's clock.max-quantum ("settings" metadata), 0: not known */
+uint32_t clock_force_quantum; /* the graph's clock.force-quantum ("settings" metadata), 0: unset */
+
+uint32_t parse_u32(const char *value)
+{
+    if (!value) return 0;
+    while (*value == ' ' || *value == '\t') value++;
+    if (*value < '0' || *value > '9') return 0;
+    char *end = nullptr;
+    unsigned long v = strtoul(value, &end, 10);
+    if (end == value || v > 1048576UL) return 0;
+    return (uint32_t)v;
+}
+void reset_clock_settings()
+{
+    __atomic_store_n(&clock_rate, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&clock_quantum, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&clock_min_quantum, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&clock_max_quantum, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&clock_force_quantum, 0u, __ATOMIC_RELEASE);
+}
+/* Seed PwStream::quantum_ from PipeWire's "settings" metadata before the first process() callback
+ * so buffered_frames() and GetStreamLatency() already account for clock.min-quantum / force-quantum. */
+uint32_t seed_quantum(uint32_t period, unsigned stream_rate)
+{
+    uint32_t gr = __atomic_load_n(&clock_rate, __ATOMIC_ACQUIRE);
+    if (!gr) gr = 48000;
+    auto scale = [&](uint32_t gq) -> uint32_t {
+        if (!gq || !stream_rate) return 0;
+        return (uint32_t)(((uint64_t)gq * stream_rate + gr - 1) / gr);
+    };
+    uint32_t fq = __atomic_load_n(&clock_force_quantum, __ATOMIC_ACQUIRE);
+    if (fq) return scale(fq);
+    uint32_t minq = scale(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE));
+    uint32_t maxq = scale(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE));
+    uint32_t defq = scale(__atomic_load_n(&clock_quantum, __ATOMIC_ACQUIRE));
+    uint32_t req = period ? period : defq;
+    if (minq && req < minq) req = minq;
+    if (maxq && req > maxq) req = maxq;
+    return req;
+}
 
 void report(Node *n) { be_device_update(n->flow, n->name.c_str(), n->desc.c_str(), n->id, n->rate, n->channels, n->mask, n->have_vol ? &n->vol : nullptr, n->mute); }
 /* The mix rate: the negotiated Format while the device runs; a suspended device has none, so then
@@ -215,14 +258,24 @@ int metadata_property(void *, uint32_t subject, const char *key, const char *, c
     return 0;
 }
 const pw_metadata_events metadata_events = { PW_VERSION_METADATA_EVENTS, metadata_property };
-/* settings: clock.rate = "48000" */
+/* settings: clock.rate, clock.quantum, clock.min-quantum, clock.max-quantum, clock.force-quantum */
 int settings_property(void *, uint32_t subject, const char *key, const char *, const char *value)
 {
-    if (subject != PW_ID_CORE || !key || strcmp(key, "clock.rate")) return 0;
-    unsigned r = value ? (unsigned)atoi(value) : 0;
-    if (r == clock_rate) return 0;
-    clock_rate = r;
-    for (Node *n : nodes) if (update_rate(n)) report(n);
+    if (subject != PW_ID_CORE || !key) return 0;
+    if (!strcmp(key, "clock.rate")) {
+        unsigned r = parse_u32(value);
+        if (r == clock_rate) return 0;
+        __atomic_store_n(&clock_rate, r, __ATOMIC_RELEASE);
+        for (Node *n : nodes) if (update_rate(n)) report(n);
+    } else if (!strcmp(key, "clock.quantum")) {
+        __atomic_store_n(&clock_quantum, parse_u32(value), __ATOMIC_RELEASE);
+    } else if (!strcmp(key, "clock.min-quantum")) {
+        __atomic_store_n(&clock_min_quantum, parse_u32(value), __ATOMIC_RELEASE);
+    } else if (!strcmp(key, "clock.max-quantum")) {
+        __atomic_store_n(&clock_max_quantum, parse_u32(value), __ATOMIC_RELEASE);
+    } else if (!strcmp(key, "clock.force-quantum")) {
+        __atomic_store_n(&clock_force_quantum, parse_u32(value), __ATOMIC_RELEASE);
+    }
     return 0;
 }
 const pw_metadata_events settings_events = { PW_VERSION_METADATA_EVENTS, settings_property };
@@ -333,7 +386,7 @@ void core_error(void *, uint32_t id, int, int res, const char *msg)
             be_device_removed(n->flow, n->id);
             delete n;
         }
-        clock_rate = 0;
+        reset_clock_settings();
     }
     pw.p_pw_thread_loop_signal(loop, false);
 }
@@ -370,7 +423,7 @@ void cleanup_dead_core_locked()
         be_device_removed(n->flow, n->id);
         delete n;
     }
-    clock_rate = 0;
+    reset_clock_settings();
     if (core) {
         std::vector<PwStream *> dead_streams;
         dead_streams.swap(active_streams);
@@ -426,7 +479,7 @@ void teardown()
         pw.p_pw_core_disconnect(core);   /* destroys the registry and the bound proxies */
     }
     core = nullptr; registry = nullptr;
-    clock_rate = 0;
+    reset_clock_settings();
     __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
     if (context) pw.p_pw_context_destroy(context);
     context = nullptr;
@@ -484,10 +537,11 @@ public:
     BYTE silence_;
 
     PwStream(bool capture, const StreamFormat &f, uint32_t period)
-        : capture_(capture), block_(f.block), rate_(f.rate), period_(period), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
+        : capture_(capture), block_(f.block), rate_(f.rate), period_(period),
+          quantum_(seed_quantum(period, f.rate)), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
     {
         cap_ = 16384;
-        while (cap_ < 8 * period) cap_ *= 2;
+        while (cap_ < 8 * period || cap_ < 4 * quantum_) cap_ *= 2;
         ring_.assign((size_t)cap_ * block_, silence_);
     }
     ~PwStream()
@@ -572,7 +626,11 @@ public:
             quantum_n = n;
             __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
             uint32_t fs = __atomic_load_n(&flush_seq_, __ATOMIC_ACQUIRE);
-            if (fs != flush_done_) { st(&r_, ld(&drop_to_)); flush_done_ = fs; }
+            if (fs != flush_done_) {
+                uint64_t dt = ld(&drop_to_);
+                if (dt > r_) st(&r_, dt);
+                flush_done_ = fs;
+            }
             uint64_t r = r_, avail = ld(&w_) - r;
             uint32_t k = avail < n ? (uint32_t)avail : n;
             BYTE *dst = (BYTE *)d->data;
@@ -644,8 +702,14 @@ public:
     uint32_t writable() override
     {
         uint64_t target = buffered_frames(period_);
-        uint64_t fill = ld(&w_) - ld(&r_);
-        return fill >= target ? 0 : (uint32_t)(target - fill);
+        if (target > cap_) target = cap_;
+        uint64_t w = ld(&w_), r = ld(&r_), dt = ld(&drop_to_);
+        uint64_t eff_r = dt > r ? dt : r;
+        uint64_t fill = w > eff_r ? w - eff_r : 0;
+        uint64_t want = fill >= target ? 0 : target - fill;
+        uint64_t phys_free = cap_ > (w - r) ? cap_ - (w - r) : 0;
+        if (want > phys_free) want = phys_free;
+        return (uint32_t)want;
     }
     void write(const void *data, uint32_t frames) override
     {

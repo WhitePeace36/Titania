@@ -38,7 +38,11 @@
 #include "audio_be.h"
 #include "mmcss.h"
 #include <initializer_list>
+#include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #include <math.h>
 #include <string>
 #include <vector>
@@ -416,6 +420,257 @@ void be_defaults(const char *sink, const char *source)
 
 namespace {
 
+/* Deterministic mock quantum backend for TITANIA_TEST_HOOKS=1 + TITANIA_TEST_AUDIO_MOCK=<q>
+ * (tests/audio.c "quantum"): emulates PwStream's lock-free ring, RT quantum consumer, and futex
+ * wait_event()/wake() so AudioClient::run() and release_buffer() can be tested across arbitrary
+ * PipeWire quanta (256/512/768/1024/2048) without depending on host PipeWire settings. */
+struct MockAudioStats {
+    uint32_t quantum = 1024;
+    uint32_t early_first_ms = 0;
+    uint64_t total_underrun = 0;
+    uint64_t first_underrun = 0;
+    uint64_t steady_underrun = 0;
+    uint64_t rt_quanta = 0;
+    uint64_t total_written = 0;
+    uint32_t last_writable = 0;
+} mock_audio;
+
+class MockAudioStream final : public tt_audio_be::Stream {
+public:
+    bool capture_;
+    unsigned block_, rate_;
+    uint32_t period_, quantum_;
+    std::vector<BYTE> ring_;
+    uint32_t cap_;
+    uint64_t w_ = 0, r_ = 0, drop_to_ = 0, consumed_ = 0, rt_frames_ = 0;
+    uint32_t flush_seq_ = 0, flush_done_ = 0;
+    uint32_t wake_seq_ = 0, rt_seq_ = 0, waiters_ = 0;
+    BYTE silence_;
+    pthread_mutex_t mu_;
+    pthread_cond_t cv_;
+    pthread_t th_;
+    bool th_ok_ = false, quit_ = false, active_ = false;
+    uint64_t start_gen_ = 0;
+
+    MockAudioStream(bool capture, const tt_audio_be::StreamFormat &f, uint32_t period, uint32_t q)
+        : capture_(capture), block_(f.block), rate_(f.rate), period_(period), quantum_(q ? q : 1024),
+          silence_(f.fmt == tt_audio_be::FMT_U8 ? 0x80 : 0)
+    {
+        cap_ = 16384;
+        while (cap_ < 8 * period_ || cap_ < 4 * quantum_) cap_ *= 2;
+        ring_.assign((size_t)cap_ * block_, silence_);
+        __atomic_store_n(&mock_audio.total_underrun, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.first_underrun, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.steady_underrun, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.rt_quanta, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.total_written, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.last_writable, buffered_frames(period_), __ATOMIC_RELEASE);
+        pthread_mutex_init(&mu_, nullptr);
+        pthread_cond_init(&cv_, nullptr);
+        th_ok_ = !pthread_create(&th_, nullptr, [](void *p) -> void * { ((MockAudioStream *)p)->rt_loop(); return nullptr; }, this);
+    }
+    ~MockAudioStream()
+    {
+        if (th_ok_) {
+            pthread_mutex_lock(&mu_);
+            quit_ = true;
+            pthread_cond_signal(&cv_);
+            pthread_mutex_unlock(&mu_);
+            pthread_join(th_, nullptr);
+        }
+        pthread_cond_destroy(&cv_);
+        pthread_mutex_destroy(&mu_);
+    }
+    static uint64_t ld(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+    static void st(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+    static struct timespec add_ns(struct timespec b, int64_t d)
+    {
+        int64_t ns = (int64_t)b.tv_nsec + d;
+        b.tv_sec += (time_t)(ns / 1000000000LL);
+        b.tv_nsec = (long)(ns % 1000000000LL);
+        if (b.tv_nsec < 0) { b.tv_nsec += 1000000000L; b.tv_sec--; }
+        return b;
+    }
+    void notify_waiter(bool from_rt)
+    {
+        if (from_rt) __atomic_add_fetch(&rt_seq_, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0)
+            tt_futex_wake(&wake_seq_, INT_MAX);
+    }
+    void rt_loop()
+    {
+        uint64_t rate_hz = rate_ ? rate_ : 48000;
+        uint64_t q_num = (uint64_t)quantum_ * 1000000000ULL;
+        int64_t q_ns = (int64_t)(q_num / rate_hz);
+        uint64_t q_rem = q_num % rate_hz;
+        uint64_t rem_acc = 0, seen_gen = 0, run_quanta = 0;
+        struct timespec next = {};
+        pthread_mutex_lock(&mu_);
+        while (!quit_) {
+            if (!active_) {
+                pthread_cond_wait(&cv_, &mu_);
+                continue;
+            }
+            if (seen_gen != start_gen_) {
+                seen_gen = start_gen_;
+                run_quanta = 0;
+                rem_acc = 0;
+                clock_gettime(CLOCK_MONOTONIC, &next);
+                uint32_t early = __atomic_load_n(&mock_audio.early_first_ms, __ATOMIC_ACQUIRE);
+                next = add_ns(next, early ? (int64_t)early * 1000000LL : q_ns);
+            }
+            int r = pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &next);
+            if (quit_ || !active_ || seen_gen != start_gen_) continue;
+            if (r != ETIMEDOUT) continue;
+            int64_t step = q_ns;
+            rem_acc += q_rem;
+            if (rem_acc >= rate_hz) { rem_acc -= rate_hz; step++; }
+            next = add_ns(next, step);
+            pthread_mutex_unlock(&mu_);
+            process_quantum(run_quanta++);
+            pthread_mutex_lock(&mu_);
+        }
+        pthread_mutex_unlock(&mu_);
+    }
+    void process_quantum(uint64_t idx)
+    {
+        uint32_t n = quantum_;
+        if (!capture_) {
+            uint32_t fs = __atomic_load_n(&flush_seq_, __ATOMIC_ACQUIRE);
+            if (fs != flush_done_) {
+                uint64_t dt = ld(&drop_to_);
+                if (dt > r_) st(&r_, dt);
+                flush_done_ = fs;
+            }
+            uint64_t r = r_, avail = ld(&w_) - r;
+            uint32_t k = avail < n ? (uint32_t)avail : n;
+            uint32_t und = n - k;
+            st(&r_, r + k);
+            if (k) __atomic_add_fetch(&consumed_, k, __ATOMIC_RELEASE);
+            if (und) {
+                __atomic_add_fetch(&mock_audio.total_underrun, und, __ATOMIC_RELEASE);
+                if (idx == 0) __atomic_add_fetch(&mock_audio.first_underrun, und, __ATOMIC_RELEASE);
+                else __atomic_add_fetch(&mock_audio.steady_underrun, und, __ATOMIC_RELEASE);
+            }
+        } else {
+            uint64_t w = w_, freef = cap_ - (w - ld(&r_));
+            uint32_t k = n < freef ? n : (uint32_t)freef;
+            st(&w_, w + k);
+        }
+        __atomic_add_fetch(&rt_frames_, n, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&mock_audio.rt_quanta, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.last_writable, writable(), __ATOMIC_RELEASE);
+        notify_waiter(true);
+    }
+    void set_active(bool on) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (on && !active_) start_gen_++;
+        active_ = on;
+        pthread_cond_signal(&cv_);
+        pthread_mutex_unlock(&mu_);
+    }
+    void flush() override
+    {
+        if (capture_) { st(&r_, ld(&w_)); return; }
+        st(&drop_to_, ld(&w_));
+        __atomic_add_fetch(&flush_seq_, 1, __ATOMIC_ACQ_REL);
+    }
+    uint32_t buffered_frames(uint32_t period) override
+    {
+        uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+        return period + (q > period ? q : period);
+    }
+    uint32_t writable() override
+    {
+        uint64_t target = buffered_frames(period_);
+        if (target > cap_) target = cap_;
+        uint64_t w = ld(&w_), r = ld(&r_), dt = ld(&drop_to_);
+        uint64_t eff_r = dt > r ? dt : r;
+        uint64_t fill = w > eff_r ? w - eff_r : 0;
+        uint64_t want = fill >= target ? 0 : target - fill;
+        uint64_t phys_free = cap_ > (w - r) ? cap_ - (w - r) : 0;
+        if (want > phys_free) want = phys_free;
+        return (uint32_t)want;
+    }
+    void write(const void *data, uint32_t frames) override
+    {
+        uint64_t w = w_, freef = cap_ - (w - ld(&r_));
+        if (frames > freef) frames = (uint32_t)freef;
+        uint32_t mask = cap_ - 1;
+        for (uint32_t done = 0; done < frames;) {
+            uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < frames - done ? cap_ - at : frames - done;
+            memcpy(ring_.data() + (size_t)at * block_, (const BYTE *)data + (size_t)done * block_, (size_t)run * block_);
+            done += run;
+        }
+        st(&w_, w + frames);
+        __atomic_add_fetch(&mock_audio.total_written, frames, __ATOMIC_RELEASE);
+        __atomic_store_n(&mock_audio.last_writable, writable(), __ATOMIC_RELEASE);
+    }
+    uint32_t read(void *data, uint32_t max) override
+    {
+        uint64_t r = r_, avail = ld(&w_) - r;
+        uint32_t k = avail < max ? (uint32_t)avail : max;
+        if (k) memset(data, silence_, (size_t)k * block_);
+        st(&r_, r + k);
+        return k;
+    }
+    uint64_t played_frames() override { return ld(&consumed_); }
+    uint64_t latency_frames() override { return quantum_; }
+    uint32_t quantum_frames() override { return __atomic_load_n(&quantum_, __ATOMIC_RELAXED); }
+    uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
+    void wake() override { notify_waiter(false); }
+    uint64_t rt_frames() const override { return __atomic_load_n(&rt_frames_, __ATOMIC_ACQUIRE); }
+    int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
+    {
+        uint32_t rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);
+        if (rt != last_rt_seq) { last_rt_seq = rt; return 1; }
+        if (__atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE) != expected_wseq) return -1;
+        __atomic_add_fetch(&waiters_, 1, __ATOMIC_SEQ_CST);
+        rt = __atomic_load_n(&rt_seq_, __ATOMIC_SEQ_CST);
+        if (rt != last_rt_seq) { __atomic_sub_fetch(&waiters_, 1, __ATOMIC_RELEASE); last_rt_seq = rt; return 1; }
+        if (__atomic_load_n(&wake_seq_, __ATOMIC_SEQ_CST) != expected_wseq) { __atomic_sub_fetch(&waiters_, 1, __ATOMIC_RELEASE); return -1; }
+#ifdef SYS_futex_time64
+        long nr = sizeof(abs_mono->tv_sec) > sizeof(long) ? SYS_futex_time64 : SYS_futex;
+#else
+        long nr = SYS_futex;
+#endif
+        long r = syscall(nr, &wake_seq_, FUTEX_WAIT_BITSET_PRIVATE, expected_wseq, abs_mono, nullptr, FUTEX_BITSET_MATCH_ANY);
+        int err = r < 0 ? errno : 0;
+        __atomic_sub_fetch(&waiters_, 1, __ATOMIC_RELEASE);
+        rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);
+        if (rt != last_rt_seq) { last_rt_seq = rt; return 1; }
+        if (r < 0 && (err == ETIMEDOUT || err == EINVAL)) return 0;
+        return -1;
+    }
+};
+
+class MockAudioBackend final : public tt_audio_be::Backend {
+public:
+    explicit MockAudioBackend(uint32_t q)
+    {
+        name = "mock-quantum";
+        if (q >= 64 && q <= 16384) __atomic_store_n(&mock_audio.quantum, q, __ATOMIC_RELEASE);
+    }
+    bool init() override
+    {
+        tt_audio_be::Volume v = {};
+        v.channels = 2; v.v[0] = v.v[1] = tt_audio_be::VOL_NORM;
+        be_device_update(0, "mock_sink", "Titania Mock Quantum Sink", 1, 48000, 2, 0x3, &v, false);
+        be_defaults("mock_sink", nullptr);
+        return true;
+    }
+    tt_audio_be::Stream *open(const std::string &, int flow, bool, bool loopback, const tt_audio_be::StreamFormat &f,
+                              uint32_t period_frames, const char *) override
+    {
+        uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
+        return new MockAudioStream(loopback || flow == 1, f, period_frames, q);
+    }
+    void set_volume(const std::string &, int, const tt_audio_be::Volume &) override {}
+    void set_mute(const std::string &, int, bool) override {}
+};
+
 /* PipeWire, else the null endpoint: without a reachable server (or with TITANIA_AUDIO=null) the
  * program still runs, on one silent real-time render endpoint and no capture endpoints. */
 void backend_init()
@@ -423,11 +678,16 @@ void backend_init()
     pthread_mutex_lock(&be.init_lock);
     if (be.inited) { pthread_mutex_unlock(&be.init_lock); return; }
     be.inited = true;
+    const char *hooks = getenv("TITANIA_TEST_HOOKS");
+    const char *mock_env = (hooks && !strcmp(hooks, "1")) ? getenv("TITANIA_TEST_AUDIO_MOCK") : nullptr;
     const char *mode = getenv("TITANIA_AUDIO");
     bool want_pw = !mode || strcmp(mode, "null");
     if (mode && *mode && want_pw) tt_log("audio: unknown TITANIA_AUDIO=%s (only \"null\"); using PipeWire\n", mode);
     tt_audio_be::Backend *b = nullptr;
-    if (want_pw && !(b = tt_audio_be::make_pipewire_backend())->init()) {
+    if (mock_env && *mock_env) {
+        b = new MockAudioBackend((uint32_t)atoi(mock_env));
+        b->init();
+    } else if (want_pw && !(b = tt_audio_be::make_pipewire_backend())->init()) {
         tt_log("audio: %s; using the null endpoint\n", b->fail ? b->fail : "no PipeWire server reachable");
         delete b; b = nullptr;
         /* devices a server reported before it stopped answering are not reachable (nothing has
@@ -459,12 +719,29 @@ void backend_init()
 /* test hook (TITANIA_TEST_HOOKS=1, tests/xaudio2.c, tests/audio.c, mmdevapi!TitaniaAudioTest):
  * 1 removes the default render endpoint as if the server reported it gone (an unplug),
  * 2 brings that endpoint back,
- * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery;
+ * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
+ * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
  * 0 done, -1 nothing to do, -3 without test hooks */
 WINAPI int64_t tt_TitaniaAudioTest(int what)
 {
     const char *h = getenv("TITANIA_TEST_HOOKS");
     if (!h || strcmp(h, "1")) return -3;
+    if (what == 10) return (int64_t)__atomic_load_n(&mock_audio.total_underrun, __ATOMIC_ACQUIRE);
+    if (what == 11) return (int64_t)__atomic_load_n(&mock_audio.first_underrun, __ATOMIC_ACQUIRE);
+    if (what == 12) return (int64_t)__atomic_load_n(&mock_audio.steady_underrun, __ATOMIC_ACQUIRE);
+    if (what == 13) return (int64_t)__atomic_load_n(&mock_audio.rt_quanta, __ATOMIC_ACQUIRE);
+    if (what == 14) return (int64_t)__atomic_load_n(&mock_audio.total_written, __ATOMIC_ACQUIRE);
+    if (what == 15) return (int64_t)__atomic_load_n(&mock_audio.last_writable, __ATOMIC_ACQUIRE);
+    if (what >= 0x10000 && what < 0x20000) {
+        uint32_t q = (uint32_t)(what & 0xFFFF);
+        if (q < 64 || q > 16384) return -1;
+        __atomic_store_n(&mock_audio.quantum, q, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (what >= 0x20000 && what < 0x30000) {
+        __atomic_store_n(&mock_audio.early_first_ms, (uint32_t)(what & 0xFFFF), __ATOMIC_RELEASE);
+        return 0;
+    }
     if (what == 4) {
         backend_init();
         return (be.impl && be.impl->simulate_disconnect()) ? 0 : -1;
@@ -679,6 +956,9 @@ public:
             started_ = true;
             if (capture_ && !was_started_) discont_ = true;   /* Windows flags the first packet a stream ever records */
             was_started_ = true;
+            /* Pump pre-filled render frames into the server ring before uncorking so the first
+             * PipeWire RT process() callback never underruns even if it fires immediately. */
+            if (!capture_ && stream_ && held_ > 0 && stream_->writable() > 0) tick(false);
             cork(false);
             pthread_cond_signal(&cond_);
             if (stream_) stream_->wake();
@@ -816,6 +1096,7 @@ public:
         }
         wpos_ = (wpos_ + n) % bufsize_;
         held_ += n;
+        if (started_ && !capture_ && stream_ && stream_->writable() > 0) stream_->wake();
         return S_OK;
     }
 
@@ -1406,14 +1687,23 @@ private:
     void run()
     {
         tt_mmcss_scope mmcss("Pro Audio");   /* the engine's period thread, like audiodg's on Windows */
-        int64_t period_ns = (int64_t)period_ * 100;
+        uint64_t rate_hz = fmt_.rate ? fmt_.rate : 48000;
+        uint64_t p_num = (uint64_t)period_frames_ * 1000000000ULL;
+        int64_t period_ns = (int64_t)(p_num / rate_hz);
+        if (period_ns < 100000) period_ns = (int64_t)period_ * 100;
+        uint64_t period_rem = p_num % rate_hz;
+        uint64_t rem_acc = 0;
+        auto advance_next = [&](struct timespec &ts) {
+            int64_t step = period_ns;
+            rem_acc += period_rem;
+            if (rem_acc >= rate_hz) { rem_acc -= rate_hz; step++; }
+            ts = ts_add_ns(ts, step);
+        };
+
         struct timespec next;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
         uint32_t rt_seq = 0;
-        uint64_t last_rt_frames = stream_ ? stream_->rt_frames() : 0;
-        uint64_t ev_accum = 0;
-        unsigned sub_left = 0;
-        int64_t sub_step_ns = period_ns;
+        bool ev_pending = false;
         pthread_mutex_lock(&lock_);
         while (!quit_) {
             if (gone()) {
@@ -1421,48 +1711,76 @@ private:
                 break;
             }
             if (!started_) {
+                ev_pending = false;
                 /* an event-driven stream that ran once keeps signalling its event every period while
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
                 if (!(was_started_ && event_mode_ && event_)) {
                     pthread_cond_wait(&cond_, &lock_);
                     clock_gettime(CLOCK_MONOTONIC, &next);
-                    last_rt_frames = stream_ ? stream_->rt_frames() : 0;
-                    ev_accum = 0;
-                    sub_left = 0;
+                    rem_acc = 0;
                     continue;
                 }
                 signal_event();
-                next = ts_add_ns(next, period_ns);
+                advance_next(next);
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
-                if (ts_diff_ns(now, next) > 4 * period_ns) next = now;
+                if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
                 pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
                 if (started_) {
                     clock_gettime(CLOCK_MONOTONIC, &next);
-                    last_rt_frames = stream_ ? stream_->rt_frames() : 0;
-                    ev_accum = 0;
-                    sub_left = 0;
+                    rem_acc = 0;
                 }
                 continue;
             }
             if (!stream_) {
                 /* Null endpoint (headless/bwrap/TITANIA_AUDIO=null): monotonic period cadence */
                 tick(true);
-                next = ts_add_ns(next, period_ns);
+                advance_next(next);
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
-                if (ts_diff_ns(now, next) > 4 * period_ns) next = now;   /* fell far behind */
+                if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }   /* fell far behind */
                 pthread_mutex_unlock(&lock_);
                 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
                 pthread_mutex_lock(&lock_);
                 continue;
             }
 
-            /* PipeWire-backed stream: wake directly from PwStream::process() RT callback via futex,
-             * with a bounded monotonic fallback deadline for startup/stalled streams and sub-period
-             * pacing when PipeWire's graph quantum is larger than the WASAPI period. */
+            /* PipeWire-backed stream: decouple RT ring pumping from WASAPI period event pacing.
+             * Render drains AudioClient::ring_ -> PwStream::ring_ immediately on Start, RT process()
+             * wake (w == 1), ReleaseBuffer() wake (w == -1), or period tick, while WASAPI events fire
+             * strictly once per exact period_ns (zero fractional-period loss at any PipeWire quantum). */
+            if (!capture_ && held_ > 0 && stream_->writable() > 0)
+                tick(false);
+
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            bool overdue = false;
+            if (ts_diff_ns(now, next) >= 0) {
+                if (capture_) {
+                    tick(true);
+                } else {
+                    tick(false);
+                    if (event_mode_ && event_) {
+                        if (!shared_ && bufsize_ - held_ < period_frames_ && !ev_pending) {
+                            /* Exclusive mode (bufsize == period): defer briefly until RT drain frees a full period */
+                            ev_pending = true;
+                        } else {
+                            ev_pending = false;
+                            signal_event();
+                        }
+                    }
+                }
+                advance_next(next);
+                if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
+                if (ts_diff_ns(now, next) >= 0) overdue = true;
+            }
+            if (!capture_ && ev_pending && bufsize_ - held_ >= period_frames_) {
+                ev_pending = false;
+                if (event_mode_ && event_) signal_event();
+            }
+
             uint32_t wseq = stream_->wake_seq();
-            struct timespec wait_dl = next;
+            struct timespec wait_dl = overdue ? ts_add_ns(now, period_ns / 4) : next;
             pthread_mutex_unlock(&lock_);
             int w = stream_->wait_event(rt_seq, wseq, &wait_dl);
             pthread_mutex_lock(&lock_);
@@ -1473,66 +1791,19 @@ private:
             }
             if (!started_) {
                 clock_gettime(CLOCK_MONOTONIC, &next);
-                ev_accum = 0;
-                sub_left = 0;
+                rem_acc = 0;
+                ev_pending = false;
                 continue;
             }
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
             if (w == 1) {
-                /* Woken directly by PipeWire RT process() callback */
-                uint64_t rf = stream_->rt_frames();
-                uint64_t df = rf - last_rt_frames;
-                last_rt_frames = rf;
-                uint32_t q = stream_->quantum_frames();
-                bool do_sig = true;
-                if (!capture_ && q && q < period_frames_) {
-                    /* PipeWire quantum is smaller than WASAPI period: pump immediately, pace event to period */
-                    ev_accum += df ? df : q;
-                    if (ev_accum >= period_frames_) {
-                        ev_accum %= period_frames_;
-                        do_sig = true;
-                    } else {
-                        do_sig = false;
-                    }
-                    sub_left = 0;
-                    next = ts_add_ns(now, 2 * period_ns);
-                } else {
-                    ev_accum = 0;
-                    uint32_t eff_q = q ? q : period_frames_;
-                    int64_t q_ns = (int64_t)eff_q * 1000000000LL / (int64_t)fmt_.rate;
-                    unsigned k = period_frames_ ? (eff_q + period_frames_ / 2) / period_frames_ : 1;
-                    if (k < 1) k = 1;
-                    if (k > 1) {
-                        sub_left = k - 1;
-                        sub_step_ns = q_ns / (int64_t)k;
-                        next = ts_add_ns(now, sub_step_ns);
-                    } else {
-                        sub_left = 0;
-                        int64_t fb = 2 * (q_ns > period_ns ? q_ns : period_ns);
-                        next = ts_add_ns(now, fb);
-                    }
-                }
-                tick(do_sig);
-            } else if (w == 0) {
-                /* Monotonic deadline expired: intermediate sub-period tick or startup/stall fallback */
-                tick(true);
-                if (sub_left > 0) {
-                    sub_left--;
-                    if (sub_left > 0) {
-                        next = ts_add_ns(next, sub_step_ns);
-                        if (ts_diff_ns(now, next) > 4 * period_ns) next = ts_add_ns(now, sub_step_ns);
-                    } else {
-                        uint32_t q = stream_->quantum_frames();
-                        int64_t q_ns = q ? (int64_t)q * 1000000000LL / (int64_t)fmt_.rate : period_ns;
-                        int64_t fb = 2 * (q_ns > period_ns ? q_ns : period_ns);
-                        next = ts_add_ns(now, fb);
-                    }
-                } else {
-                    next = ts_add_ns(now, period_ns);
-                }
+                /* PipeWire RT process() callback: pump/drain immediately without altering `next`. */
+                if (capture_) tick(true);
+                else tick(false);
+            } else if (w == -1) {
+                /* Control / ReleaseBuffer() wake: drain freshly rendered frames immediately. */
+                if (!capture_ && held_ > 0 && stream_->writable() > 0)
+                    tick(false);
             }
-            /* w == -1: control wake (e.g. Start/Stop/Reset); loop immediately re-checks state */
         }
         pthread_mutex_unlock(&lock_);
     }
