@@ -13,7 +13,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <strings.h>
+#include <time.h>
 #include <wctype.h>
+#include <new>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -580,13 +582,350 @@ static WINAPI void tt_DragAcceptFiles(HWND h, BOOL accept)
     swl(h, -20, accept ? (ex | 0x10) : (ex & ~(LONG_PTR)0x10));
 }
 static WINAPI void tt_DragFinish(HANDLE drop) { if (drop) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(drop); }
-static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data) { (void)msg; (void)data; return 0; }   /* no taskbar */
-static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const void *b) { (void)ev; (void)flags; (void)a; (void)b; }
+/* SHAppBarMessage: primary monitor taskbar geometry and appbar registration */
+struct APPBARDATA_ {
+    DWORD cbSize;
+    HWND hWnd;
+    UINT uCallbackMessage;
+    UINT uEdge;
+    RECT rc;
+    LPARAM lParam;
+};
+static_assert(sizeof(APPBARDATA_) == (TT_64 ? 48 : 36), "APPBARDATA layout");
+static pthread_mutex_t appbar_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<HWND> appbar_list;
+static void appbar_screen_size(int *w_out, int *h_out)
+{
+    typedef int (WINAPI *gsm_t)(int);
+    static void *gsm_slot_;
+    auto pGetSystemMetrics = (gsm_t)tt_cached_builtin(&gsm_slot_, "user32", "GetSystemMetrics");
+    int w = pGetSystemMetrics ? pGetSystemMetrics(0 /* SM_CXSCREEN */) : 0;
+    int h = pGetSystemMetrics ? pGetSystemMetrics(1 /* SM_CYSCREEN */) : 0;
+    if (w <= 0) w = 1920;
+    if (h <= 0) h = 1080;
+    *w_out = w;
+    *h_out = h;
+}
+static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
+{
+    APPBARDATA_ *d = (APPBARDATA_ *)data;
+    switch (msg) {
+    case 4 /* ABM_GETSTATE */:
+        return 0;   /* neither ABS_AUTOHIDE nor ABS_ALWAYSONTOP */
+    case 7 /* ABM_GETAUTOHIDEBAR */:
+    case 11 /* ABM_GETAUTOHIDEBAREX */:
+        return 0;   /* NULL: no autohide bar on any edge */
+    case 5 /* ABM_GETTASKBARPOS */: {
+        if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        int w, h;
+        appbar_screen_size(&w, &h);
+        int tb_h = std::min(40, std::max(1, h / 4));
+        d->uEdge = 3 /* ABE_BOTTOM */;
+        d->rc.left = 0;
+        d->rc.top = h - tb_h;
+        d->rc.right = w;
+        d->rc.bottom = h;
+        return 1;
+    }
+    case 0 /* ABM_NEW */: {
+        if (!d || d->cbSize < sizeof(APPBARDATA_) || !d->hWnd || !tt_window_get(d->hWnd)) return 0;
+        tt::ScopedLock l(appbar_lock);
+        if (std::find(appbar_list.begin(), appbar_list.end(), d->hWnd) != appbar_list.end()) return 0;
+        appbar_list.push_back(d->hWnd);
+        return 1;
+    }
+    case 1 /* ABM_REMOVE */: {
+        if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        tt::ScopedLock l(appbar_lock);
+        auto it = std::find(appbar_list.begin(), appbar_list.end(), d->hWnd);
+        if (it != appbar_list.end()) appbar_list.erase(it);
+        return 1;
+    }
+    case 2 /* ABM_QUERYPOS */:
+    case 3 /* ABM_SETPOS */: {
+        if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        int w, h;
+        appbar_screen_size(&w, &h);
+        if (d->rc.left < 0) d->rc.left = 0;
+        if (d->rc.top < 0) d->rc.top = 0;
+        if (d->rc.right > w) d->rc.right = w;
+        if (d->rc.bottom > h) d->rc.bottom = h;
+        return 1;
+    }
+    case 6 /* ABM_ACTIVATE */:
+    case 9 /* ABM_WINDOWPOSCHANGED */:
+    case 10 /* ABM_SETSTATE */:
+        return d && d->cbSize >= sizeof(APPBARDATA_) ? 1 : 0;
+    default:
+        return 0;
+    }
+}
+
+/* SHChangeNotifyRegister / SHChangeNotifyDeregister / SHChangeNotify */
+struct SHChangeNotifyEntry_ {
+    const void *pidl;
+    BOOL fRecursive;
+};
+static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 16 : 8), "SHChangeNotifyEntry layout");
+struct shcn_watch {
+    std::vector<uint8_t> pidl;
+    bool recursive;
+};
+struct shcn_reg {
+    ULONG id;
+    HWND hwnd;
+    int sources;
+    LONG events;
+    UINT msg;
+    std::vector<shcn_watch> entries;
+};
+struct shcn_async_slot {
+    const void *items[2];
+    std::vector<uint8_t> buf1, buf2;
+};
+static pthread_mutex_t shcn_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<shcn_reg> shcn_regs;
+static ULONG shcn_next_id = 1;
+static constexpr size_t SHCN_RING_SIZE = 256;
+static shcn_async_slot shcn_ring[SHCN_RING_SIZE];
+static size_t shcn_ring_head = 0;
+
+static size_t shcn_pidl_size(const void *pidl)
+{
+    if (!pidl) return 0;
+    const uint8_t *p = (const uint8_t *)pidl;
+    size_t off = 0;
+    while (off + 2 <= 65536) {
+        uint16_t cb = 0;
+        memcpy(&cb, p + off, 2);
+        if (cb == 0) return off + 2;
+        if (cb < 2 || off + cb > 65536 - 2) return 0;
+        off += cb;
+    }
+    return 0;
+}
+static std::vector<uint8_t> shcn_pidl_clone(const void *pidl)
+{
+    size_t sz = shcn_pidl_size(pidl);
+    if (!sz) return {};
+    std::vector<uint8_t> out(sz);
+    memcpy(out.data(), pidl, sz);
+    return out;
+}
+static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item)
+{
+    if (!item) return {};
+    if (type == 0 /* SHCNF_IDLIST */) return shcn_pidl_clone(item);
+    void *pidl = nullptr;
+    if (type == 5 /* SHCNF_PATHW */ || type == 6 /* SHCNF_PRINTERW */) {
+        typedef void *(WINAPI *ilcw_t)(const WCHAR *);
+        static void *ilcw_slot_;
+        if (auto fn = (ilcw_t)tt_cached_builtin(&ilcw_slot_, "shell32", "ILCreateFromPathW"))
+            pidl = fn((const WCHAR *)item);
+    } else if (type == 1 /* SHCNF_PATHA */ || type == 2 /* SHCNF_PRINTERA */) {
+        typedef void *(WINAPI *ilca_t)(const char *);
+        static void *ilca_slot_;
+        if (auto fn = (ilca_t)tt_cached_builtin(&ilca_slot_, "shell32", "ILCreateFromPathA"))
+            pidl = fn((const char *)item);
+    }
+    if (!pidl) return {};
+    std::vector<uint8_t> out = shcn_pidl_clone(pidl);
+    typedef void (WINAPI *free_t)(void *);
+    static void *free_slot_;
+    if (auto fr = (free_t)tt_cached_builtin(&free_slot_, "ole32", "CoTaskMemFree")) fr(pidl);
+    return out;
+}
+static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &item)
+{
+    if (w.pidl.empty() || item.empty()) return true;
+    if (w.pidl.size() == item.size() && memcmp(w.pidl.data(), item.data(), w.pidl.size()) == 0) return true;
+    if (w.pidl.size() >= 2 && item.size() > w.pidl.size() &&
+        memcmp(w.pidl.data(), item.data(), w.pidl.size() - 2) == 0) {
+        if (w.recursive) return true;
+        /* non-recursive: match direct child only (exactly one SHITEMID past the watched prefix) */
+        size_t off = w.pidl.size() - 2;
+        if (off + 2 <= item.size()) {
+            uint16_t cb = 0;
+            memcpy(&cb, item.data() + off, 2);
+            if (cb >= 2 && off + cb + 2 == item.size()) {
+                uint16_t term = 0;
+                memcpy(&term, item.data() + off + cb, 2);
+                if (term == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries)
+{
+    if (!h || !tt_window_get(h) || !msg || n < 0 || n > 4096 || (n > 0 && !entries)) return 0;
+    shcn_reg reg;
+    reg.hwnd = h;
+    reg.sources = src;
+    reg.events = ev;
+    reg.msg = msg;
+    const SHChangeNotifyEntry_ *arr = (const SHChangeNotifyEntry_ *)entries;
+    for (int i = 0; i < n; i++) {
+        shcn_watch w;
+        w.pidl = arr[i].pidl ? shcn_pidl_clone(arr[i].pidl) : std::vector<uint8_t>{};
+        w.recursive = arr[i].fRecursive != 0;
+        reg.entries.push_back(std::move(w));
+    }
+    tt::ScopedLock l(shcn_lock);
+    if (!shcn_next_id) shcn_next_id = 1;
+    reg.id = shcn_next_id++;
+    ULONG id = reg.id;
+    shcn_regs.push_back(std::move(reg));
+    return id;
+}
+static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id)
+{
+    if (!id) return FALSE;
+    tt::ScopedLock l(shcn_lock);
+    for (size_t i = 0; i < shcn_regs.size(); i++) {
+        if (shcn_regs[i].id == id) {
+            shcn_regs.erase(shcn_regs.begin() + (long)i);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const void *b)
+{
+    if (!ev) return;
+    UINT type = flags & 0x00FFu;
+    bool sync = (flags & 0x1000u /* SHCNF_FLUSH */) && !(flags & 0x2000u /* SHCNF_FLUSHNOWAIT */);
+    bool is_dword = (type == 3 /* SHCNF_DWORD */);
+    std::vector<uint8_t> pidl1 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, a);
+    std::vector<uint8_t> pidl2 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, b);
+
+    struct target_t { HWND hwnd; UINT msg; };
+    std::vector<target_t> targets;
+    {
+        tt::ScopedLock l(shcn_lock);
+        for (size_t i = 0; i < shcn_regs.size();) {
+            if (!tt_window_get(shcn_regs[i].hwnd)) {
+                shcn_regs.erase(shcn_regs.begin() + (long)i);
+                continue;
+            }
+            const shcn_reg &r = shcn_regs[i];
+            if ((r.events & ev) != 0) {
+                bool match = r.entries.empty();
+                for (const shcn_watch &w : r.entries) {
+                    if (shcn_watch_matches(w, pidl1) || (!pidl2.empty() && shcn_watch_matches(w, pidl2))) {
+                        match = true;
+                        break;
+                    }
+                }
+                if (match) targets.push_back({ r.hwnd, r.msg });
+            }
+            i++;
+        }
+    }
+    if (targets.empty()) return;
+
+    typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *send_slot_, *post_slot_;
+    auto pSend = (send_t)tt_cached_builtin(&send_slot_, "user32", "SendMessageW");
+    auto pPost = (post_t)tt_cached_builtin(&post_slot_, "user32", "PostMessageW");
+
+    if (sync) {
+        const void *items[2] = {
+            is_dword ? a : (pidl1.empty() ? nullptr : pidl1.data()),
+            is_dword ? b : (pidl2.empty() ? nullptr : pidl2.data())
+        };
+        for (const target_t &t : targets) {
+            if (pSend && tt_window_get(t.hwnd)) pSend(t.hwnd, t.msg, (WPARAM)items, (LPARAM)ev);
+        }
+    } else {
+        WPARAM wp = 0;
+        {
+            tt::ScopedLock l(shcn_lock);
+            shcn_async_slot &slot = shcn_ring[shcn_ring_head++ % SHCN_RING_SIZE];
+            slot.buf1 = std::move(pidl1);
+            slot.buf2 = std::move(pidl2);
+            slot.items[0] = is_dword ? a : (slot.buf1.empty() ? nullptr : slot.buf1.data());
+            slot.items[1] = is_dword ? b : (slot.buf2.empty() ? nullptr : slot.buf2.data());
+            wp = (WPARAM)slot.items;
+        }
+        for (const target_t &t : targets) {
+            if (pPost && tt_window_get(t.hwnd)) pPost(t.hwnd, t.msg, wp, (LPARAM)ev);
+        }
+    }
+}
+
+/* SHGetPropertyStoreForWindow: real per-HWND IPropertyStore backed by propsys!PSCreateMemoryPropertyStore */
+TT_GUID(IID_IPropertyStore_sh, 0x886d8eeb, 0x8cf2, 0x4446, 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99);
+struct win_prop_entry {
+    HWND hwnd;
+    tt_window *win;
+    tt::IUnknown *store;
+};
+static pthread_mutex_t win_prop_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<win_prop_entry> win_prop_stores;
+static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, void **out)
+{
+    if (!out) return (HRESULT)0x80004003; /* E_POINTER */
+    *out = nullptr;
+    if (!iid || !h) return E_INVALIDARG_;
+    tt_window *w = tt_window_get(h);
+    if (!w) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+
+    tt::IUnknown *store = nullptr;
+    std::vector<tt::IUnknown *> dead;
+    {
+        tt::ScopedLock l(win_prop_lock);
+        for (size_t i = 0; i < win_prop_stores.size();) {
+            if (tt_window_get(win_prop_stores[i].hwnd) != win_prop_stores[i].win) {
+                dead.push_back(win_prop_stores[i].store);
+                win_prop_stores.erase(win_prop_stores.begin() + (long)i);
+                continue;
+            }
+            if (win_prop_stores[i].hwnd == h && win_prop_stores[i].win == w) {
+                store = win_prop_stores[i].store;
+                store->AddRef();
+            }
+            i++;
+        }
+    }
+    for (tt::IUnknown *d : dead) d->Release();
+
+    if (!store) {
+        typedef HRESULT (WINAPI *pscreate_t)(const GUID *, void **);
+        static void *ps_slot_;
+        auto pCreate = (pscreate_t)tt_cached_builtin(&ps_slot_, "propsys", "PSCreateMemoryPropertyStore");
+        if (!pCreate) return E_NOTIMPL_;
+        tt::IUnknown *created = nullptr;
+        HRESULT hr = pCreate(&IID_IPropertyStore_sh, (void **)&created);
+        if (hr != 0 || !created) return hr ? hr : (HRESULT)0x80004005;
+        {
+            tt::ScopedLock l(win_prop_lock);
+            for (const win_prop_entry &e : win_prop_stores) {
+                if (e.hwnd == h && e.win == w) {
+                    store = e.store;
+                    store->AddRef();
+                    break;
+                }
+            }
+            if (!store) {
+                win_prop_stores.push_back({ h, w, created });
+                store = created;
+                store->AddRef();
+                created = nullptr;
+            }
+        }
+        if (created) created->Release();
+    }
+
+    HRESULT hr = store->QueryInterface(*iid, out);
+    store->Release();
+    return hr;
+}
+
 static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
 /* item ID lists for file system paths: comdlg.cpp */
 static WINAPI void tt_ILFree(void *pidl) { if (pidl) ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(pidl); }
-static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries) { (void)h; (void)src; (void)ev; (void)msg; (void)n; (void)entries; return 0; }
-static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id) { (void)id; return FALSE; }
 #define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
 SHELL_NOTIMPL(SHGetDesktopFolder, void **out)
 SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
@@ -766,17 +1105,899 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID &iid, tt::I
 
 /* ------------------------------------------------------------------ uxtheme, dwmapi, imm32 */
 
-/* no visual styles: applications draw the classic look */
+/* visual styles (Windows 10 flat Aero look) */
 #define UXAPI(dll, name, ...) static void *name##_slot_; auto p##name = (__VA_ARGS__)tt_cached_builtin(&name##_slot_, dll, #name)
 static bool ux_is_window(HWND w) { UXAPI("user32", IsWindow, BOOL (WINAPI *)(HWND)); return w && pIsWindow(w); }
-static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { (void)h; (void)classes; tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */); return nullptr; }
-static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { (void)dpi; return tt_OpenThemeData(h, classes); }
-static WINAPI HRESULT tt_CloseThemeData(HANDLE t) { (void)t; return E_HANDLE_; }   /* OpenThemeData never gives one */
-static WINAPI BOOL tt_IsThemeActive(void) { return FALSE; }
-static WINAPI BOOL tt_IsAppThemed(void) { return FALSE; }
-/* SetWindowTheme: with visual styles off there is no theme to pick, but the window and then all its descendants
- * (EnumChildWindows' order: depth first, a window destroyed on the way is skipped) are told (WM_THEMECHANGED), as
- * Windows does (bug: only the window was); an invalid window fails */
+static constexpr DWORD ux_rgb(BYTE r, BYTE g, BYTE b) { return (DWORD)r | ((DWORD)g << 8) | ((DWORD)b << 16); }
+
+namespace {
+enum UxClass : int {
+    UX_NONE = 0,
+    UX_BUTTON,
+    UX_EDIT,
+    UX_SCROLLBAR,
+    UX_PROGRESS,
+    UX_TAB,
+    UX_HEADER,
+    UX_LISTVIEW,
+    UX_TREEVIEW,
+    UX_TRACKBAR,
+    UX_TOOLBAR,
+    UX_STATUS,
+    UX_TOOLTIP,
+    UX_WINDOW,
+    UX_MENU,
+    UX_REBAR,
+    UX_COMBOBOX,
+    UX_GENERIC,
+};
+
+struct ux_theme {
+    LONG refs;
+    UxClass cls;
+    HWND hwnd;
+    UINT dpi;
+    DWORD flags;
+};
+
+struct ux_win_theme {
+    HWND hwnd;
+    tt_window *win;
+    ux_theme *theme;
+};
+
+struct ux_disabled_win {
+    HWND hwnd;
+    tt_window *win;
+};
+
+pthread_mutex_t ux_theme_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ux_theme *> ux_live_themes;
+std::vector<ux_win_theme> ux_win_themes;
+std::vector<ux_disabled_win> ux_disabled_wins;
+
+void ux_theme_unref(ux_theme *t)
+{
+    if (t && __atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) delete t;
+}
+
+ux_theme *ux_theme_ref(HANDLE h)
+{
+    if (!h) return nullptr;
+    tt::ScopedLock l(ux_theme_lock);
+    auto it = std::find(ux_live_themes.begin(), ux_live_themes.end(), (ux_theme *)h);
+    if (it == ux_live_themes.end()) return nullptr;
+    __atomic_add_fetch(&(*it)->refs, 1, __ATOMIC_ACQ_REL);
+    return *it;
+}
+
+bool ux_ieq_w(const WCHAR *a, size_t n, const char *b)
+{
+    size_t bl = strlen(b);
+    if (n != bl) return false;
+    for (size_t i = 0; i < n; i++) {
+        WCHAR c = a[i];
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+        char bc = b[i];
+        if (bc >= 'A' && bc <= 'Z') bc = (char)(bc + 32);
+        if (c != (WCHAR)(unsigned char)bc) return false;
+    }
+    return true;
+}
+
+UxClass ux_match_token(const WCHAR *s, size_t n)
+{
+    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (!n) return UX_NONE;
+    /* strip optional "AppName::" prefix (e.g. "Explorer::TreeView") */
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (s[i] == ':' && s[i + 1] == ':') {
+            s += i + 2;
+            n -= i + 2;
+            i = (size_t)-1;
+        }
+    }
+    if (!n) return UX_NONE;
+    static const struct { const char *name; UxClass cls; } map[] = {
+        { "BUTTON", UX_BUTTON },
+        { "EDIT", UX_EDIT },
+        { "SCROLLBAR", UX_SCROLLBAR },
+        { "PROGRESS", UX_PROGRESS },
+        { "TAB", UX_TAB },
+        { "HEADER", UX_HEADER },
+        { "LISTVIEW", UX_LISTVIEW },
+        { "TREEVIEW", UX_TREEVIEW },
+        { "TRACKBAR", UX_TRACKBAR },
+        { "TOOLBAR", UX_TOOLBAR },
+        { "STATUS", UX_STATUS },
+        { "TOOLTIP", UX_TOOLTIP },
+        { "WINDOW", UX_WINDOW },
+        { "MENU", UX_MENU },
+        { "REBAR", UX_REBAR },
+        { "COMBOBOX", UX_COMBOBOX },
+        /* standard Windows visual-style classes mapped cleanly */
+        { "SPIN", UX_SCROLLBAR },
+        { "LISTBOX", UX_EDIT },
+        { "STATIC", UX_GENERIC },
+        { "LINK", UX_GENERIC },
+        { "TEXTSTYLE", UX_GENERIC },
+        { "TASKDIALOG", UX_WINDOW },
+        { "EXPLORERBAR", UX_REBAR },
+        { "COMMANDMODULE", UX_TOOLBAR },
+        { "CONTROLPANEL", UX_WINDOW },
+        { "ITEMSVIEW", UX_LISTVIEW },
+        { "SEARCHBOX", UX_EDIT },
+        { "DATEPICKER", UX_COMBOBOX },
+        { "MONTHCAL", UX_GENERIC },
+        { "AEROWIZARD", UX_WINDOW },
+        { "FLYOUT", UX_TOOLTIP },
+        { "NAVIGATION", UX_BUTTON },
+        { "TASKBAND", UX_TOOLBAR },
+        { "TRAYNOTIFY", UX_STATUS },
+        { "GLOBALS", UX_GENERIC },
+        { "PAGE", UX_GENERIC },
+        { "DRAGDROP", UX_GENERIC },
+        { "CLOCK", UX_STATUS },
+        { "STARTPANEL", UX_WINDOW },
+    };
+    for (const auto &m : map)
+        if (ux_ieq_w(s, n, m.name)) return m.cls;
+    return UX_NONE;
+}
+
+UxClass ux_parse_classes(LPCWSTR classes)
+{
+    if (!classes || !*classes) return UX_NONE;
+    const WCHAR *p = classes;
+    while (*p) {
+        const WCHAR *semi = p;
+        while (*semi && *semi != ';') semi++;
+        UxClass c = ux_match_token(p, (size_t)(semi - p));
+        if (c != UX_NONE) return c;
+        if (!*semi) break;
+        p = semi + 1;
+    }
+    return UX_NONE;
+}
+
+bool ux_window_theme_disabled(HWND h, tt_window *w)
+{
+    if (!h || !w) return false;
+    for (size_t i = 0; i < ux_disabled_wins.size();) {
+        if (tt_window_get(ux_disabled_wins[i].hwnd) != ux_disabled_wins[i].win) {
+            ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i);
+            continue;
+        }
+        if (ux_disabled_wins[i].hwnd == h && ux_disabled_wins[i].win == w) return true;
+        i++;
+    }
+    return false;
+}
+
+HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
+{
+    tt_window *w = h ? tt_window_get(h) : nullptr;
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        if (w && ux_window_theme_disabled(h, w)) {
+            tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */);
+            return nullptr;
+        }
+    }
+    UxClass cls = ux_parse_classes(classes);
+    if (cls == UX_NONE) {
+        tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */);
+        return nullptr;
+    }
+    UINT eff_dpi = dpi ? std::clamp(dpi, 1u, 9600u) : 96u;
+    ux_theme *t = new (std::nothrow) ux_theme{ 1, cls, w ? h : nullptr, eff_dpi, flags };
+    if (!t) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    tt::ScopedLock l(ux_theme_lock);
+    ux_live_themes.push_back(t);
+    if (w) {
+        bool updated = false;
+        for (size_t i = 0; i < ux_win_themes.size();) {
+            if (tt_window_get(ux_win_themes[i].hwnd) != ux_win_themes[i].win) {
+                ux_win_themes.erase(ux_win_themes.begin() + (long)i);
+                continue;
+            }
+            if (ux_win_themes[i].hwnd == h && ux_win_themes[i].win == w) {
+                ux_win_themes[i].theme = t;
+                updated = true;
+            }
+            i++;
+        }
+        if (!updated) ux_win_themes.push_back({ h, w, t });
+    }
+    return (HANDLE)t;
+}
+
+/* GDI drawing helpers for uxtheme controls */
+typedef void *UXGDI;
+
+void ux_fill_rect(HDC dc, const RECT &r, DWORD color)
+{
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    UXAPI("gdi32", CreateSolidBrush, UXGDI (WINAPI *)(DWORD));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
+    UXAPI("user32", FillRect, int (WINAPI *)(HDC, const RECT *, UXGDI));
+    UXGDI br = pCreateSolidBrush(color);
+    if (!br) return;
+    pFillRect(dc, &r, br);
+    pDeleteObject(br);
+}
+
+void ux_frame_rect(HDC dc, const RECT &r, DWORD color)
+{
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    UXAPI("gdi32", CreateSolidBrush, UXGDI (WINAPI *)(DWORD));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
+    UXAPI("user32", FrameRect, int (WINAPI *)(HDC, const RECT *, UXGDI));
+    UXGDI br = pCreateSolidBrush(color);
+    if (!br) return;
+    pFrameRect(dc, &r, br);
+    pDeleteObject(br);
+}
+
+void ux_line(HDC dc, int x1, int y1, int x2, int y2, DWORD color, int width = 1)
+{
+    UXAPI("gdi32", CreatePen, UXGDI (WINAPI *)(int, int, DWORD));
+    UXAPI("gdi32", SelectObject, UXGDI (WINAPI *)(HDC, UXGDI));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
+    UXAPI("gdi32", MoveToEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UXAPI("gdi32", LineTo, BOOL (WINAPI *)(HDC, int, int));
+    UXGDI pen = pCreatePen(0 /* PS_SOLID */, width, color);
+    if (!pen) return;
+    UXGDI old = pSelectObject(dc, pen);
+    pMoveToEx(dc, x1, y1, nullptr);
+    pLineTo(dc, x2, y2);
+    pSelectObject(dc, old);
+    pDeleteObject(pen);
+}
+
+void ux_ellipse(HDC dc, const RECT &r, DWORD fill, DWORD border, bool omit_border, bool omit_content)
+{
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    UXAPI("gdi32", CreatePen, UXGDI (WINAPI *)(int, int, DWORD));
+    UXAPI("gdi32", CreateSolidBrush, UXGDI (WINAPI *)(DWORD));
+    UXAPI("gdi32", GetStockObject, UXGDI (WINAPI *)(int));
+    UXAPI("gdi32", SelectObject, UXGDI (WINAPI *)(HDC, UXGDI));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
+    UXAPI("gdi32", Ellipse, BOOL (WINAPI *)(HDC, int, int, int, int));
+    UXGDI pen = omit_border ? pGetStockObject(8 /* NULL_PEN */) : pCreatePen(0, 1, border);
+    UXGDI br = omit_content ? pGetStockObject(5 /* NULL_BRUSH */) : pCreateSolidBrush(fill);
+    UXGDI oldp = pSelectObject(dc, pen);
+    UXGDI oldb = pSelectObject(dc, br);
+    pEllipse(dc, r.left, r.top, r.right, r.bottom);
+    pSelectObject(dc, oldp);
+    pSelectObject(dc, oldb);
+    if (!omit_border && pen) pDeleteObject(pen);
+    if (!omit_content && br) pDeleteObject(br);
+}
+
+void ux_polygon(HDC dc, const POINT *pts, int n, DWORD fill, DWORD border)
+{
+    UXAPI("gdi32", CreatePen, UXGDI (WINAPI *)(int, int, DWORD));
+    UXAPI("gdi32", CreateSolidBrush, UXGDI (WINAPI *)(DWORD));
+    UXAPI("gdi32", SelectObject, UXGDI (WINAPI *)(HDC, UXGDI));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
+    UXAPI("gdi32", Polygon, BOOL (WINAPI *)(HDC, const POINT *, int));
+    UXGDI pen = pCreatePen(0, 1, border);
+    UXGDI br = pCreateSolidBrush(fill);
+    UXGDI oldp = pSelectObject(dc, pen);
+    UXGDI oldb = pSelectObject(dc, br);
+    pPolygon(dc, pts, n);
+    pSelectObject(dc, oldp);
+    pSelectObject(dc, oldb);
+    if (pen) pDeleteObject(pen);
+    if (br) pDeleteObject(br);
+}
+
+void ux_draw_arrow(HDC dc, const RECT &r, int dir /* 0:up 1:down 2:left 3:right */, DWORD col)
+{
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    int sz = std::max(2, std::min(r.right - r.left, r.bottom - r.top) / 4);
+    POINT pts[3];
+    switch (dir) {
+    case 0: pts[0] = { cx, cy - sz }; pts[1] = { cx - sz, cy + sz / 2 + 1 }; pts[2] = { cx + sz, cy + sz / 2 + 1 }; break;
+    case 1: pts[0] = { cx, cy + sz }; pts[1] = { cx - sz, cy - sz / 2 }; pts[2] = { cx + sz, cy - sz / 2 }; break;
+    case 2: pts[0] = { cx - sz, cy }; pts[1] = { cx + sz / 2 + 1, cy - sz }; pts[2] = { cx + sz / 2 + 1, cy + sz }; break;
+    default: pts[0] = { cx + sz, cy }; pts[1] = { cx - sz / 2, cy - sz }; pts[2] = { cx - sz / 2, cy + sz }; break;
+    }
+    ux_polygon(dc, pts, 3, col, col);
+}
+
+void ux_draw_box(HDC dc, const RECT &r, DWORD fill, DWORD border, bool omit_border, bool omit_content, int bw = 1)
+{
+    if (!omit_content) {
+        RECT inner = r;
+        if (!omit_border && r.right - r.left > 2 * bw && r.bottom - r.top > 2 * bw) {
+            inner.left += bw; inner.top += bw; inner.right -= bw; inner.bottom -= bw;
+        }
+        ux_fill_rect(dc, inner, fill);
+    }
+    if (!omit_border) {
+        for (int i = 0; i < bw; i++) {
+            RECT f = { r.left + i, r.top + i, r.right - i, r.bottom - i };
+            if (f.right <= f.left || f.bottom <= f.top) break;
+            ux_frame_rect(dc, f, border);
+        }
+    }
+}
+
+void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bool omit_border, bool omit_content)
+{
+    const DWORD c_win_bg = ux_rgb(240, 240, 240);
+    const DWORD c_white = ux_rgb(255, 255, 255);
+    const DWORD c_accent = ux_rgb(0, 120, 215);
+    const DWORD c_accent_dark = ux_rgb(0, 84, 153);
+    const DWORD c_hot_bg = ux_rgb(229, 241, 251);
+    const DWORD c_press_bg = ux_rgb(204, 228, 247);
+    const DWORD c_glyph = ux_rgb(60, 60, 60);
+    const DWORD c_dis_glyph = ux_rgb(160, 160, 160);
+
+    switch (cls) {
+    case UX_BUTTON:
+        if (part == 2 /* BP_RADIOBUTTON */) {
+            int d = std::min(r.right - r.left, r.bottom - r.top);
+            if (d < 4) d = 4;
+            RECT cr = { r.left + ((r.right - r.left) - d) / 2, r.top + ((r.bottom - r.top) - d) / 2, 0, 0 };
+            cr.right = cr.left + d; cr.bottom = cr.top + d;
+            int sub = state > 0 ? (state - 1) % 4 : 0; /* 0 normal, 1 hot, 2 pressed, 3 disabled */
+            bool checked = state >= 5 && state <= 8;
+            DWORD fill = sub == 2 ? c_press_bg : (sub == 3 ? ux_rgb(230, 230, 230) : c_white);
+            DWORD bdr = sub == 1 ? c_accent : (sub == 2 ? c_accent_dark : (sub == 3 ? ux_rgb(188, 188, 188) : ux_rgb(51, 51, 51)));
+            ux_ellipse(dc, cr, fill, bdr, omit_border, omit_content);
+            if (checked && !omit_content && d >= 7) {
+                int pad = std::max(3, d / 4);
+                RECT dot = { cr.left + pad, cr.top + pad, cr.right - pad, cr.bottom - pad };
+                DWORD dc_col = sub == 3 ? ux_rgb(140, 140, 140) : (sub == 1 || sub == 2 ? c_accent : ux_rgb(51, 51, 51));
+                ux_ellipse(dc, dot, dc_col, dc_col, false, false);
+            }
+        } else if (part == 3 /* BP_CHECKBOX */) {
+            int d = std::min(r.right - r.left, r.bottom - r.top);
+            if (d < 4) d = 4;
+            RECT br = { r.left + ((r.right - r.left) - d) / 2, r.top + ((r.bottom - r.top) - d) / 2, 0, 0 };
+            br.right = br.left + d; br.bottom = br.top + d;
+            int sub = state > 0 ? (state - 1) % 4 : 0;
+            bool checked = state >= 5 && state <= 8;
+            bool mixed = state >= 9 && state <= 12;
+            DWORD fill = sub == 2 ? c_press_bg : (sub == 3 ? ux_rgb(230, 230, 230) : c_white);
+            DWORD bdr = sub == 1 ? c_accent : (sub == 2 ? c_accent_dark : (sub == 3 ? ux_rgb(188, 188, 188) : ux_rgb(51, 51, 51)));
+            ux_draw_box(dc, br, fill, bdr, omit_border, omit_content);
+            if (!omit_content && d >= 7) {
+                DWORD gc = sub == 3 ? ux_rgb(140, 140, 140) : (sub == 1 || sub == 2 ? c_accent : ux_rgb(51, 51, 51));
+                if (checked) {
+                    int x1 = br.left + d / 4, y1 = br.top + d / 2;
+                    int x2 = br.left + (d * 2) / 5, y2 = br.bottom - d / 4 - 1;
+                    int x3 = br.right - d / 4, y3 = br.top + d / 4;
+                    ux_line(dc, x1, y1, x2, y2, gc, 1);
+                    ux_line(dc, x2, y2, x3, y3, gc, 1);
+                } else if (mixed) {
+                    int pad = std::max(3, d / 4);
+                    RECT sq = { br.left + pad, br.top + pad, br.right - pad, br.bottom - pad };
+                    ux_fill_rect(dc, sq, gc);
+                }
+            }
+        } else if (part == 4 /* BP_GROUPBOX */) {
+            if (!omit_border) ux_frame_rect(dc, r, ux_rgb(220, 220, 220));
+        } else { /* BP_PUSHBUTTON (1) & others */
+            DWORD fill = ux_rgb(225, 225, 225), bdr = ux_rgb(173, 173, 173);
+            int bw = 1;
+            if (state == 2 /* PBS_HOT */) { fill = c_hot_bg; bdr = c_accent; }
+            else if (state == 3 /* PBS_PRESSED */) { fill = c_press_bg; bdr = c_accent_dark; }
+            else if (state == 4 /* PBS_DISABLED */) { fill = ux_rgb(204, 204, 204); bdr = ux_rgb(191, 191, 191); }
+            else if (state == 5 /* PBS_DEFAULTED */ || state == 6) { fill = ux_rgb(225, 225, 225); bdr = c_accent; bw = 2; }
+            ux_draw_box(dc, r, fill, bdr, omit_border, omit_content, bw);
+        }
+        break;
+
+    case UX_EDIT: {
+        DWORD fill = (state == 4 /* ETS_DISABLED */ || state == 6 /* ETS_READONLY */) ? c_win_bg : c_white;
+        DWORD bdr = ux_rgb(122, 122, 122);
+        if (state == 2 /* HOT */) bdr = ux_rgb(23, 23, 23);
+        else if (state == 3 /* SELECTED */ || state == 5 /* FOCUSED */) bdr = c_accent;
+        else if (state == 4 /* DISABLED */) bdr = ux_rgb(204, 204, 204);
+        ux_draw_box(dc, r, fill, bdr, omit_border, omit_content);
+        break;
+    }
+
+    case UX_SCROLLBAR:
+        if (part == 1 /* SBP_ARROWBTN */) {
+            int dir = (state >= 1 && state <= 16) ? (state - 1) / 4 : 0;
+            int sub = (state >= 1 && state <= 16) ? (state - 1) % 4 : 0;
+            DWORD bg = sub == 1 ? ux_rgb(218, 218, 218) : (sub == 2 ? ux_rgb(96, 96, 96) : c_win_bg);
+            DWORD fg = sub == 2 ? c_white : (sub == 3 ? c_dis_glyph : c_glyph);
+            if (!omit_content) {
+                ux_fill_rect(dc, r, bg);
+                ux_draw_arrow(dc, r, dir, fg);
+            }
+        } else if (part == 2 || part == 3 /* THUMBBTN */) {
+            DWORD fill = ux_rgb(205, 205, 205);
+            if (state == 2 /* HOT */) fill = ux_rgb(166, 166, 166);
+            else if (state == 3 /* PRESSED */) fill = ux_rgb(96, 96, 96);
+            else if (state == 4 /* DISABLED */) fill = ux_rgb(225, 225, 225);
+            if (!omit_content) ux_fill_rect(dc, r, fill);
+        } else if (part == 10 /* SBP_SIZEBOX */) {
+            if (!omit_content) {
+                ux_fill_rect(dc, r, c_win_bg);
+                for (int i = 3; i <= 11; i += 4)
+                    ux_line(dc, r.right - i, r.bottom - 1, r.right - 1, r.bottom - i, ux_rgb(160, 160, 160));
+            }
+        } else { /* tracks & grippers */
+            if (!omit_content) ux_fill_rect(dc, r, c_win_bg);
+        }
+        break;
+
+    case UX_PROGRESS:
+        if (part == 3 || part == 4 || part == 5 || part == 6 || part == 7 || part == 8) {
+            DWORD fill = ux_rgb(6, 176, 37);
+            if (state == 2 /* ERROR */) fill = ux_rgb(218, 38, 38);
+            else if (state == 3 /* PAUSED */) fill = ux_rgb(218, 203, 38);
+            if (!omit_content) ux_fill_rect(dc, r, fill);
+        } else {
+            ux_draw_box(dc, r, ux_rgb(230, 230, 230), ux_rgb(188, 188, 188), omit_border, omit_content);
+        }
+        break;
+
+    case UX_TAB:
+        if (part == 9 /* TABP_PANE */ || part == 10 /* TABP_BODY */) {
+            ux_draw_box(dc, r, c_white, ux_rgb(217, 217, 217), omit_border, omit_content);
+        } else {
+            DWORD fill = c_win_bg, bdr = ux_rgb(217, 217, 217);
+            if (state == 2 /* HOT */) { fill = ux_rgb(216, 234, 249); bdr = c_accent; }
+            else if (state == 3 /* SELECTED */) { fill = c_white; bdr = ux_rgb(217, 217, 217); }
+            ux_draw_box(dc, r, fill, bdr, omit_border, omit_content);
+        }
+        break;
+
+    case UX_HEADER:
+        if (part == 4 /* HP_HEADERSORTARROW */) {
+            if (!omit_content) ux_draw_arrow(dc, r, state == 2 ? 1 : 0, c_glyph);
+        } else {
+            DWORD fill = c_white;
+            if (state == 2 /* HOT */) fill = ux_rgb(217, 235, 249);
+            else if (state == 3 /* PRESSED */) fill = ux_rgb(188, 220, 244);
+            if (!omit_content) ux_fill_rect(dc, r, fill);
+            if (!omit_border) {
+                ux_line(dc, r.left, r.bottom - 1, r.right, r.bottom - 1, ux_rgb(229, 229, 229));
+                ux_line(dc, r.right - 1, r.top, r.right - 1, r.bottom, ux_rgb(229, 229, 229));
+            }
+        }
+        break;
+
+    case UX_LISTVIEW:
+        if (part == 6 /* LVP_GROUPHEADER */) {
+            if (!omit_border) ux_line(dc, r.left, r.bottom - 1, r.right, r.bottom - 1, ux_rgb(217, 217, 217));
+        } else {
+            DWORD fill = c_white, bdr = c_white;
+            if (state == 2 /* HOT */) { fill = ux_rgb(229, 243, 255); bdr = ux_rgb(229, 243, 255); }
+            else if (state == 3 /* SELECTED */ || state == 6 /* HOTSELECTED */) { fill = ux_rgb(205, 232, 255); bdr = ux_rgb(153, 209, 255); }
+            else if (state == 5 /* SELECTEDNOTFOCUS */) { fill = ux_rgb(217, 217, 217); bdr = ux_rgb(217, 217, 217); }
+            ux_draw_box(dc, r, fill, bdr, omit_border, omit_content);
+        }
+        break;
+
+    case UX_TREEVIEW:
+        if (part == 2 /* TVP_GLYPH */ || part == 4 /* TVP_HOTGLYPH */) {
+            if (!omit_content) {
+                DWORD gc = part == 4 ? c_accent : c_glyph;
+                ux_draw_arrow(dc, r, state == 2 /* OPENED */ ? 1 : 3, gc);
+            }
+        } else {
+            DWORD fill = c_white, bdr = c_white;
+            if (state == 2 /* HOT */) { fill = ux_rgb(229, 243, 255); bdr = fill; }
+            else if (state == 3 /* SELECTED */ || state == 6) { fill = ux_rgb(205, 232, 255); bdr = ux_rgb(153, 209, 255); }
+            else if (state == 5) { fill = ux_rgb(217, 217, 217); bdr = fill; }
+            ux_draw_box(dc, r, fill, bdr, omit_border, omit_content);
+        }
+        break;
+
+    case UX_TRACKBAR:
+        if (part == 1 /* TKP_TRACK */ || part == 2 /* TKP_TRACKVERT */) {
+            ux_draw_box(dc, r, ux_rgb(231, 234, 234), ux_rgb(214, 214, 214), omit_border, omit_content);
+        } else if (part == 9 /* TKP_TICS */ || part == 10 /* TKP_TICSVERT */) {
+            if (!omit_content) ux_fill_rect(dc, r, ux_rgb(196, 196, 196));
+        } else { /* thumbs */
+            DWORD fill = c_accent;
+            if (state == 2 /* HOT */) fill = ux_rgb(23, 23, 23);
+            else if (state == 3 /* PRESSED */ || state == 5 /* DISABLED */) fill = ux_rgb(204, 204, 204);
+            ux_draw_box(dc, r, fill, fill, omit_border, omit_content);
+        }
+        break;
+
+    case UX_TOOLBAR:
+        if (part == 5 /* TP_SEPARATOR */) {
+            int cx = (r.left + r.right) / 2;
+            if (!omit_content) ux_line(dc, cx, r.top + 2, cx, r.bottom - 2, ux_rgb(215, 215, 215));
+        } else if (part == 6 /* TP_SEPARATORVERT */) {
+            int cy = (r.top + r.bottom) / 2;
+            if (!omit_content) ux_line(dc, r.left + 2, cy, r.right - 2, cy, ux_rgb(215, 215, 215));
+        } else {
+            if (state == 2 /* HOT */ || state == 5 /* CHECKED */ || state == 6 /* HOTCHECKED */)
+                ux_draw_box(dc, r, c_hot_bg, c_accent, omit_border, omit_content);
+            else if (state == 3 /* PRESSED */)
+                ux_draw_box(dc, r, c_press_bg, c_accent_dark, omit_border, omit_content);
+            if (!omit_content && (part == 2 || part == 4)) ux_draw_arrow(dc, r, 1, state == 4 ? c_dis_glyph : c_glyph);
+        }
+        break;
+
+    case UX_STATUS:
+        if (part == 3 /* SP_GRIPPER */) {
+            if (!omit_content) {
+                ux_fill_rect(dc, r, c_win_bg);
+                for (int i = 3; i <= 11; i += 4)
+                    ux_line(dc, r.right - i, r.bottom - 1, r.right - 1, r.bottom - i, ux_rgb(160, 160, 160));
+            }
+        } else {
+            if (!omit_content) ux_fill_rect(dc, r, c_win_bg);
+            if (!omit_border) ux_line(dc, r.right - 1, r.top + 2, r.right - 1, r.bottom - 2, ux_rgb(215, 215, 215));
+        }
+        break;
+
+    case UX_TOOLTIP:
+        if (part == 5 /* TTP_CLOSE */) {
+            if (!omit_content) {
+                if (state == 2) ux_fill_rect(dc, r, c_hot_bg);
+                else if (state == 3) ux_fill_rect(dc, r, c_press_bg);
+                int pad = std::max(3, std::min(r.right - r.left, r.bottom - r.top) / 4);
+                ux_line(dc, r.left + pad, r.top + pad, r.right - pad - 1, r.bottom - pad - 1, c_glyph);
+                ux_line(dc, r.right - pad - 1, r.top + pad, r.left + pad, r.bottom - pad - 1, c_glyph);
+            }
+        } else {
+            ux_draw_box(dc, r, c_white, ux_rgb(118, 118, 118), omit_border, omit_content);
+        }
+        break;
+
+    case UX_WINDOW:
+        if (part == 15 || part == 17 || part == 18 || part == 21 || part == 23) { /* caption buttons */
+            bool close_btn = (part == 18);
+            DWORD bg = c_white, fg = ux_rgb(0, 0, 0);
+            if (state == 2 /* HOT */) { bg = close_btn ? ux_rgb(232, 17, 35) : ux_rgb(229, 229, 229); fg = close_btn ? c_white : fg; }
+            else if (state == 3 /* PUSHED */) { bg = close_btn ? ux_rgb(241, 112, 122) : ux_rgb(204, 204, 204); fg = close_btn ? c_white : fg; }
+            else if (state == 4 /* DISABLED */) { fg = c_dis_glyph; }
+            if (!omit_content) {
+                ux_fill_rect(dc, r, bg);
+                int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+                int s = std::max(3, std::min(r.right - r.left, r.bottom - r.top) / 4);
+                if (close_btn) {
+                    ux_line(dc, cx - s, cy - s, cx + s, cy + s, fg);
+                    ux_line(dc, cx + s, cy - s, cx - s, cy + s, fg);
+                } else if (part == 15 /* MIN */) {
+                    ux_line(dc, cx - s, cy + s / 2, cx + s, cy + s / 2, fg);
+                } else {
+                    RECT sq = { cx - s, cy - s, cx + s + 1, cy + s + 1 };
+                    ux_frame_rect(dc, sq, fg);
+                }
+            }
+        } else if (part == 1 || part == 2 || part == 5 /* CAPTIONS */) {
+            DWORD bg = (state == 2 /* INACTIVE */) ? c_win_bg : c_white;
+            if (!omit_content) ux_fill_rect(dc, r, bg);
+        } else {
+            ux_draw_box(dc, r, c_win_bg, ux_rgb(170, 170, 170), omit_border, omit_content);
+        }
+        break;
+
+    case UX_MENU:
+        if (part == 10 /* MENU_POPUPBORDERS */) {
+            if (!omit_border) ux_frame_rect(dc, r, ux_rgb(204, 204, 204));
+        } else if (part == 15 /* MENU_POPUPSEPARATOR */) {
+            int cy = (r.top + r.bottom) / 2;
+            if (!omit_content) ux_line(dc, r.left + 2, cy, r.right - 2, cy, ux_rgb(215, 215, 215));
+        } else if (part == 16 /* MENU_POPUPSUBMENU */) {
+            if (!omit_content) ux_draw_arrow(dc, r, 3, state == 2 ? c_dis_glyph : c_glyph);
+        } else if (part == 11 /* MENU_POPUPCHECK */) {
+            if (!omit_content) {
+                int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+                DWORD gc = (state == 2 || state == 4) ? c_dis_glyph : c_glyph;
+                ux_line(dc, cx - 3, cy, cx - 1, cy + 2, gc);
+                ux_line(dc, cx - 1, cy + 2, cx + 4, cy - 3, gc);
+            }
+        } else if (part == 8 /* BARITEM */ || part == 14 /* POPUPITEM */) {
+            DWORD fill = ux_rgb(242, 242, 242);
+            if (state == 2 /* HOT */ || state == 3 /* PUSHED */) fill = ux_rgb(145, 201, 247);
+            if (!omit_content) ux_fill_rect(dc, r, fill);
+        } else {
+            if (!omit_content) ux_fill_rect(dc, r, ux_rgb(242, 242, 242));
+        }
+        break;
+
+    case UX_REBAR:
+        if (part == 1 /* RP_GRIPPER */ || part == 2 /* RP_GRIPPERVERT */) {
+            if (!omit_content) {
+                if (part == 1) {
+                    int cx = (r.left + r.right) / 2;
+                    ux_line(dc, cx - 1, r.top + 3, cx - 1, r.bottom - 3, ux_rgb(190, 190, 190));
+                    ux_line(dc, cx + 1, r.top + 3, cx + 1, r.bottom - 3, ux_rgb(190, 190, 190));
+                } else {
+                    int cy = (r.top + r.bottom) / 2;
+                    ux_line(dc, r.left + 3, cy - 1, r.right - 3, cy - 1, ux_rgb(190, 190, 190));
+                    ux_line(dc, r.left + 3, cy + 1, r.right - 3, cy + 1, ux_rgb(190, 190, 190));
+                }
+            }
+        } else if (part == 4 || part == 5 /* CHEVRON */) {
+            if (!omit_content) ux_draw_arrow(dc, r, part == 4 ? 3 : 1, c_glyph);
+        } else {
+            if (!omit_content) ux_fill_rect(dc, r, c_win_bg);
+        }
+        break;
+
+    case UX_COMBOBOX:
+        if (part == 1 || part == 6 || part == 7 /* DROPDOWNBUTTON */) {
+            DWORD fill = c_win_bg, bdr = ux_rgb(173, 173, 173);
+            if (state == 2 /* HOT */) { fill = c_hot_bg; bdr = c_accent; }
+            else if (state == 3 /* PRESSED */) { fill = c_press_bg; bdr = c_accent_dark; }
+            ux_draw_box(dc, r, fill, bdr, omit_border, omit_content);
+            if (!omit_content) ux_draw_arrow(dc, r, 1, state == 4 ? c_dis_glyph : c_glyph);
+        } else {
+            DWORD fill = (part == 5 /* READONLY */) ? ux_rgb(225, 225, 225) : c_white;
+            DWORD bdr = state == 2 ? c_accent : (state == 3 ? c_accent_dark : ux_rgb(173, 173, 173));
+            if (state == 4 /* DISABLED */) { fill = c_win_bg; bdr = ux_rgb(204, 204, 204); }
+            ux_draw_box(dc, r, fill, bdr, omit_border, omit_content);
+        }
+        break;
+
+    default:
+        ux_draw_box(dc, r, c_win_bg, ux_rgb(173, 173, 173), omit_border, omit_content);
+        break;
+    }
+}
+
+void ux_part_base_size(UxClass cls, int part, int kind, int *cx, int *cy)
+{
+    int w = 16, h = 16;
+    switch (cls) {
+    case UX_BUTTON:
+        if (part == 2 || part == 3) { w = 13; h = 13; }
+        else if (part == 1) { w = (kind == 0 /* TS_MIN */) ? 10 : 75; h = (kind == 0) ? 10 : 23; }
+        else { w = 16; h = 16; }
+        break;
+    case UX_SCROLLBAR:
+        if (part == 1 || part == 10) { w = 17; h = 17; }
+        else if (part == 2) { w = (kind == 0) ? 8 : 17; h = 17; }
+        else if (part == 3) { w = 17; h = (kind == 0) ? 8 : 17; }
+        else { w = 17; h = 17; }
+        break;
+    case UX_COMBOBOX:
+        if (part == 1 || part == 6 || part == 7) { w = 17; h = 20; }
+        else { w = 20; h = 22; }
+        break;
+    case UX_TREEVIEW:
+        if (part == 2 || part == 4) { w = (kind == 0) ? 9 : 16; h = (kind == 0) ? 9 : 16; }
+        else { w = 16; h = 18; }
+        break;
+    case UX_HEADER:
+        if (part == 4) { w = 9; h = 5; }
+        else { w = 20; h = 24; }
+        break;
+    case UX_TRACKBAR:
+        if (part >= 3 && part <= 5) { w = 11; h = 21; }
+        else if (part >= 6 && part <= 8) { w = 21; h = 11; }
+        else { w = 4; h = 4; }
+        break;
+    case UX_MENU:
+        if (part == 11) { w = 16; h = 16; }
+        else if (part == 16) { w = 9; h = 9; }
+        else if (part == 15) { w = 1; h = 6; }
+        else { w = 16; h = 22; }
+        break;
+    case UX_STATUS:
+        w = (part == 3) ? 15 : 16;
+        h = (part == 3) ? 15 : 22;
+        break;
+    case UX_PROGRESS:
+        w = (part == 3 || part == 5) ? 8 : 10;
+        h = 15;
+        break;
+    case UX_TOOLBAR:
+        if (part == 5) { w = 6; h = 22; }
+        else if (part == 6) { w = 22; h = 6; }
+        else if (part == 2 || part == 4) { w = 14; h = 22; }
+        else { w = 22; h = 22; }
+        break;
+    case UX_TAB:
+        w = 24; h = 20;
+        break;
+    case UX_WINDOW:
+        if (part == 1 || part == 5) { w = 30; h = 30; }
+        else if (part == 15 || part == 17 || part == 18 || part == 21 || part == 23) { w = 21; h = 21; }
+        else { w = 16; h = 16; }
+        break;
+    case UX_TOOLTIP:
+        w = 16; h = 16;
+        break;
+    case UX_REBAR:
+        w = (part == 1) ? 6 : 16;
+        h = (part == 2) ? 6 : 20;
+        break;
+    case UX_EDIT:
+        w = (kind == 0) ? 4 : 20;
+        h = (kind == 0) ? 4 : 22;
+        break;
+    default:
+        w = (kind == 0) ? 1 : 16;
+        h = (kind == 0) ? 1 : 16;
+        break;
+    }
+    *cx = w;
+    *cy = h;
+}
+
+void ux_content_margins(UxClass cls, int part, int *ml, int *mt, int *mr, int *mb)
+{
+    int l = 1, t = 1, r = 1, b = 1;
+    switch (cls) {
+    case UX_BUTTON:
+        if (part == 1) { l = 3; t = 3; r = 3; b = 3; }
+        else if (part == 4) { l = 4; t = 4; r = 4; b = 4; }
+        else { l = 1; t = 1; r = 1; b = 1; }
+        break;
+    case UX_EDIT:
+    case UX_PROGRESS:
+    case UX_COMBOBOX:
+        l = 1; t = 1; r = 1; b = 1;
+        break;
+    case UX_TAB:
+        if (part == 9 || part == 10) { l = 2; t = 2; r = 2; b = 2; }
+        else { l = 3; t = 2; r = 3; b = 2; }
+        break;
+    case UX_TOOLTIP:
+        l = 6; t = 4; r = 6; b = 4;
+        break;
+    case UX_HEADER:
+        l = 3; t = 2; r = 3; b = 2;
+        break;
+    case UX_STATUS:
+    case UX_TOOLBAR:
+    case UX_LISTVIEW:
+    case UX_TREEVIEW:
+        l = 2; t = 2; r = 2; b = 2;
+        break;
+    case UX_MENU:
+        if (part == 10) { l = 3; t = 3; r = 3; b = 3; }
+        else { l = 2; t = 2; r = 2; b = 2; }
+        break;
+    case UX_WINDOW:
+        l = 4; t = 4; r = 4; b = 4;
+        break;
+    default:
+        l = 1; t = 1; r = 1; b = 1;
+        break;
+    }
+    *ml = l; *mt = t; *mr = r; *mb = b;
+}
+
+bool ux_get_color(UxClass cls, int part, int state, int prop, DWORD *out)
+{
+    const DWORD c_win_bg = ux_rgb(240, 240, 240);
+    const DWORD c_white = ux_rgb(255, 255, 255);
+    const DWORD c_black = ux_rgb(0, 0, 0);
+    const DWORD c_disabled = ux_rgb(131, 131, 131);
+    const DWORD c_accent = ux_rgb(0, 120, 215);
+    const DWORD c_border = ux_rgb(173, 173, 173);
+
+    switch (prop) {
+    case 3801 /* TMT_BORDERCOLOR */:
+    case 3822 /* TMT_BORDERCOLORHINT */:
+        if (cls == UX_BUTTON) {
+            if (state == 2 || state == 5) { *out = c_accent; return true; }
+            if (state == 3) { *out = ux_rgb(0, 84, 153); return true; }
+            if (state == 4) { *out = ux_rgb(191, 191, 191); return true; }
+        } else if (cls == UX_EDIT) {
+            if (state == 3 || state == 5) { *out = c_accent; return true; }
+            if (state == 2) { *out = ux_rgb(23, 23, 23); return true; }
+            *out = ux_rgb(122, 122, 122); return true;
+        } else if (cls == UX_TOOLTIP) {
+            *out = ux_rgb(118, 118, 118); return true;
+        } else if (cls == UX_TAB) {
+            *out = ux_rgb(217, 217, 217); return true;
+        }
+        *out = c_border;
+        return true;
+
+    case 3802 /* TMT_FILLCOLOR */:
+    case 3821 /* TMT_FILLCOLORHINT */:
+        if (cls == UX_BUTTON) {
+            if (state == 2) { *out = ux_rgb(229, 241, 251); return true; }
+            if (state == 3) { *out = ux_rgb(204, 228, 247); return true; }
+            if (state == 4) { *out = ux_rgb(204, 204, 204); return true; }
+            *out = ux_rgb(225, 225, 225); return true;
+        } else if (cls == UX_EDIT || cls == UX_TOOLTIP || cls == UX_LISTVIEW || cls == UX_TREEVIEW) {
+            *out = (state == 4) ? c_win_bg : c_white; return true;
+        } else if (cls == UX_PROGRESS) {
+            if (part == 3 || part == 4 || part == 5 || part == 6) {
+                *out = (state == 2) ? ux_rgb(218, 38, 38) : (state == 3 ? ux_rgb(218, 203, 38) : ux_rgb(6, 176, 37));
+                return true;
+            }
+            *out = ux_rgb(230, 230, 230); return true;
+        } else if (cls == UX_TAB && (part == 9 || part == 10 || state == 3)) {
+            *out = c_white; return true;
+        } else if (cls == UX_MENU) {
+            *out = (state == 2 || state == 3) ? ux_rgb(145, 201, 247) : ux_rgb(242, 242, 242); return true;
+        } else if (cls == UX_WINDOW && (part == 1 || part == 2 || part == 5)) {
+            *out = (state == 2) ? c_win_bg : c_white; return true;
+        }
+        *out = c_win_bg;
+        return true;
+
+    case 3803 /* TMT_TEXTCOLOR */:
+    case 3824 /* TMT_TEXTCOLORHINT */:
+    case 3827 /* TMT_BODYTEXTCOLOR */:
+        if ((cls == UX_BUTTON && ((part == 1 && state == 4) || ((part == 2 || part == 3) && (state % 4 == 0) && state > 0) || (part == 4 && state == 2))) ||
+            (cls == UX_EDIT && state == 4) ||
+            (cls == UX_COMBOBOX && state == 4) ||
+            (cls == UX_TOOLBAR && state == 4) ||
+            (cls == UX_MENU && (state == 3 || state == 4)) ||
+            (cls == UX_TAB && state == 4)) {
+            *out = c_disabled;
+            return true;
+        }
+        if (cls == UX_TOOLTIP) { *out = ux_rgb(87, 87, 87); return true; }
+        if (cls == UX_WINDOW && (part == 1 || part == 2) && state == 2) { *out = ux_rgb(153, 153, 153); return true; }
+        *out = c_black;
+        return true;
+
+    case 3804 /* TMT_EDGELIGHTCOLOR */:      *out = ux_rgb(227, 227, 227); return true;
+    case 3805 /* TMT_EDGEHIGHLIGHTCOLOR */:  *out = c_white; return true;
+    case 3806 /* TMT_EDGESHADOWCOLOR */:     *out = ux_rgb(160, 160, 160); return true;
+    case 3807 /* TMT_EDGEDKSHADOWCOLOR */:   *out = ux_rgb(105, 105, 105); return true;
+    case 3808 /* TMT_EDGEFILLCOLOR */:       *out = c_win_bg; return true;
+    case 3809 /* TMT_TRANSPARENTCOLOR */:    *out = ux_rgb(255, 0, 255); return true;
+    case 3810 /* TMT_GRADIENTCOLOR1 */:
+    case 3811 /* TMT_GRADIENTCOLOR2 */:
+    case 3812 /* TMT_GRADIENTCOLOR3 */:
+    case 3813 /* TMT_GRADIENTCOLOR4 */:
+    case 3814 /* TMT_GRADIENTCOLOR5 */:      *out = c_win_bg; return true;
+    case 3815 /* TMT_SHADOWCOLOR */:         *out = ux_rgb(160, 160, 160); return true;
+    case 3816 /* TMT_GLOWCOLOR */:           *out = c_white; return true;
+    case 3817 /* TMT_TEXTBORDERCOLOR */:     *out = c_black; return true;
+    case 3818 /* TMT_TEXTSHADOWCOLOR */:     *out = ux_rgb(160, 160, 160); return true;
+    case 3819 /* TMT_GLYPHTEXTCOLOR */:      *out = ux_rgb(60, 60, 60); return true;
+    case 3820 /* TMT_GLYPHTRANSPARENTCOLOR */: *out = ux_rgb(255, 0, 255); return true;
+    case 3823 /* TMT_ACCENTCOLORHINT */:     *out = c_accent; return true;
+    case 3825 /* TMT_HEADING1TEXTCOLOR */:   *out = ux_rgb(0, 51, 153); return true;
+    case 3826 /* TMT_HEADING2TEXTCOLOR */:   *out = ux_rgb(0, 51, 153); return true;
+    default:
+        return false;
+    }
+}
+
+uint64_t ux_now_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+} // namespace
+
+static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { return ux_open_theme(h, classes, 0, 96); }
+static WINAPI HANDLE tt_OpenThemeDataEx(HWND h, LPCWSTR classes, DWORD flags) { return ux_open_theme(h, classes, flags, 96); }
+static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { return ux_open_theme(h, classes, 0, dpi ? dpi : 96u); }
+static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
+{
+    if (!h) return E_HANDLE_;
+    ux_theme *t = nullptr;
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        auto it = std::find(ux_live_themes.begin(), ux_live_themes.end(), (ux_theme *)h);
+        if (it == ux_live_themes.end()) return E_HANDLE_;
+        t = *it;
+        ux_live_themes.erase(it);
+        for (size_t i = 0; i < ux_win_themes.size();) {
+            if (ux_win_themes[i].theme == t) ux_win_themes.erase(ux_win_themes.begin() + (long)i);
+            else i++;
+        }
+    }
+    ux_theme_unref(t);
+    return 0;
+}
+static WINAPI BOOL tt_IsThemeActive(void) { return TRUE; }
+static WINAPI BOOL tt_IsAppThemed(void) { return TRUE; }
+/* SetWindowTheme: empty app+id disables visual styles on this window (Windows behavior); notifies window and descendants */
 static WINAPI BOOL ux_theme_changed(HWND w, LPARAM l)
 {
     (void)l;
@@ -786,17 +2007,125 @@ static WINAPI BOOL ux_theme_changed(HWND w, LPARAM l)
 }
 static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
 {
-    (void)app; (void)id;
     UXAPI("user32", EnumChildWindows, BOOL (WINAPI *)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM));
     if (!ux_is_window(h)) return (HRESULT)0x80070578;              /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+    if (tt_window *w = tt_window_get(h)) {
+        bool disable = app && !app[0] && id && !id[0];
+        tt::ScopedLock l(ux_theme_lock);
+        bool found = false;
+        for (size_t i = 0; i < ux_disabled_wins.size();) {
+            if (tt_window_get(ux_disabled_wins[i].hwnd) != ux_disabled_wins[i].win) {
+                ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i);
+                continue;
+            }
+            if (ux_disabled_wins[i].hwnd == h && ux_disabled_wins[i].win == w) {
+                if (!disable) { ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i); continue; }
+                found = true;
+            }
+            i++;
+        }
+        if (disable && !found) ux_disabled_wins.push_back({ h, w });
+    }
     ux_theme_changed(h, 0);
     if (ux_is_window(h)) pEnumChildWindows(h, ux_theme_changed, 0);
     return 0;
 }
-static WINAPI HRESULT tt_DrawThemeBackground(HANDLE t, HDC dc, int part, int state, const RECT *r, const RECT *clip) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)clip; return E_HANDLE_; }
-static WINAPI HRESULT tt_GetThemePartSize(HANDLE t, HDC dc, int part, int state, const RECT *r, int kind, SIZE *sz) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)kind; (void)sz; return E_HANDLE_; }
-static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE t, HDC dc, int part, int state, const RECT *b, RECT *c) { (void)t; (void)dc; (void)part; (void)state; (void)b; (void)c; return E_HANDLE_; }
-static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE t, HDC dc, int part, int state, const RECT *r, const void *opts) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)opts; return E_HANDLE_; }
+struct DTBGOPTS_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    RECT rcClip;
+};
+static_assert(sizeof(DTBGOPTS_) == 24, "DTBGOPTS layout");
+static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int state, const RECT *r, const void *opts_ptr)
+{
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXGDI));
+    UXAPI("gdi32", CreateRectRgn, UXGDI (WINAPI *)(int, int, int, int));
+    UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXGDI));
+    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXGDI));
+    UXAPI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    if (!r) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    const DTBGOPTS_ *opts = (const DTBGOPTS_ *)opts_ptr;
+    if (opts && opts->dwSize != sizeof(DTBGOPTS_)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    int64_t rw = (int64_t)r->right - (int64_t)r->left;
+    int64_t rh = (int64_t)r->bottom - (int64_t)r->top;
+    if (rw > 0 && rh > 0 && rw <= 65536 && rh <= 65536) {
+        DWORD fl = opts ? opts->dwFlags : 0;
+        bool use_clip = (fl & 0x01u /* DTBG_CLIPRECT */) != 0;
+        bool omit_border = (fl & 0x04u /* DTBG_OMITBORDER */) != 0;
+        bool omit_content = (fl & 0x08u /* DTBG_OMITCONTENT */) != 0;
+        UXGDI saved_clip = nullptr;
+        if (use_clip) {
+            saved_clip = pCreateRectRgn(0, 0, 1, 1);
+            if (saved_clip && pGetClipRgn(dc, saved_clip) != 1) { pDeleteObject(saved_clip); saved_clip = nullptr; }
+            pIntersectClipRect(dc, opts->rcClip.left, opts->rcClip.top, opts->rcClip.right, opts->rcClip.bottom);
+        }
+        ux_draw_control(t->cls, dc, part, state, *r, omit_border, omit_content);
+        if (use_clip) {
+            pSelectClipRgn(dc, saved_clip);
+            if (saved_clip) pDeleteObject(saved_clip);
+        }
+    }
+    ux_theme_unref(t);
+    return 0;
+}
+static WINAPI HRESULT tt_DrawThemeBackground(HANDLE h, HDC dc, int part, int state, const RECT *r, const RECT *clip)
+{
+    if (clip) {
+        DTBGOPTS_ o = { sizeof(DTBGOPTS_), 0x01u /* DTBG_CLIPRECT */, *clip };
+        return tt_DrawThemeBackgroundEx(h, dc, part, state, r, &o);
+    }
+    return tt_DrawThemeBackgroundEx(h, dc, part, state, r, nullptr);
+}
+static WINAPI HRESULT tt_GetThemePartSize(HANDLE h, HDC dc, int part, int state, const RECT *r, int kind, SIZE *sz)
+{
+    (void)dc; (void)state;
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    if (!sz) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    if (kind < 0 || kind > 2) { ux_theme_unref(t); return E_INVALIDARG_; }
+    int cx = 0, cy = 0;
+    ux_part_base_size(t->cls, part, kind, &cx, &cy);
+    UINT dpi = t->dpi ? t->dpi : 96u;
+    if (dpi != 96u) {
+        cx = std::max(1, (int)((int64_t)cx * dpi / 96));
+        cy = std::max(1, (int)((int64_t)cy * dpi / 96));
+    }
+    if (kind == 2 /* TS_DRAW */ && r && r->right > r->left && r->bottom > r->top) {
+        bool fixed = (t->cls == UX_BUTTON && (part == 2 || part == 3)) ||
+                     (t->cls == UX_SCROLLBAR && (part == 1 || part == 10)) ||
+                     (t->cls == UX_TREEVIEW && (part == 2 || part == 4)) ||
+                     (t->cls == UX_HEADER && part == 4) ||
+                     (t->cls == UX_MENU && (part == 11 || part == 16));
+        if (!fixed) {
+            cx = r->right - r->left;
+            cy = r->bottom - r->top;
+        }
+    }
+    sz->cx = cx;
+    sz->cy = cy;
+    ux_theme_unref(t);
+    return 0;
+}
+static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE h, HDC dc, int part, int state, const RECT *b, RECT *c)
+{
+    (void)dc; (void)state;
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    if (!b || !c) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    int ml, mt, mr, mb;
+    ux_content_margins(t->cls, part, &ml, &mt, &mr, &mb);
+    int64_t ol = (int64_t)b->left + ml, ot = (int64_t)b->top + mt;
+    int64_t or_ = (int64_t)b->right - mr, ob = (int64_t)b->bottom - mb;
+    if (ol > or_) { int64_t mid = ((int64_t)b->left + (int64_t)b->right) / 2; ol = or_ = mid; }
+    if (ot > ob) { int64_t mid = ((int64_t)b->top + (int64_t)b->bottom) / 2; ot = ob = mid; }
+    c->left = (LONG)ol; c->top = (LONG)ot; c->right = (LONG)or_; c->bottom = (LONG)ob;
+    ux_theme_unref(t);
+    return 0;
+}
 /* buffered paint (Vista+): a 32-bit DIB section of the target rectangle (bottom-up for BPBF_DIB, top-down for the
  * other formats; BPBF_TOPDOWNMONODIB is 32-bit too) in a memory DC whose window origin is the rectangle's corner,
  * so the caller draws in target coordinates, with the target's font selected (as Windows and Wine do);
@@ -930,27 +2259,320 @@ static WINAPI HRESULT tt_BufferedPaintSetAlpha(HANDLE h, const RECT *r, BYTE a)
             for (int x = o.left; x < o.right; x++) { uint32_t &p = paint_row(b, y)[x]; p = (p & 0x00FFFFFFu) | (uint32_t)a << 24; }
     return 0;
 }
-/* buffered animations are not run (BeginBufferedAnimation hands out none, so callers paint the end state):
- * there is never one to render or to stop; an invalid window is E_HANDLE */
-static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc) { (void)dc; (void)w; return FALSE; }
-static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w) { return ux_is_window(w) ? 0 : E_HANDLE_; }
-static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *rc, int fmt, const void *pp, const void *ap, HDC *from, HDC *to)
+/* buffered animations (Vista+): track active from/to DIB buffers per HWND and blend on RenderAnimation */
+struct BP_ANIMATIONPARAMS_ {
+    DWORD cbSize;
+    DWORD dwFlags;
+    int style;
+    DWORD dwDuration;
+};
+static_assert(sizeof(BP_ANIMATIONPARAMS_) == 16, "BP_ANIMATIONPARAMS layout");
+struct paint_anim {
+    LONG refs;
+    HWND hwnd;
+    tt_window *win;
+    HDC target;
+    RECT rc;
+    int w, h;
+    HANDLE from_buf, to_buf;
+    HDC from_dc, to_dc;
+    DWORD duration_ms;
+    uint64_t start_ms;
+    bool ended;
+};
+static pthread_mutex_t anim_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<paint_anim *> anim_live;
+static void paint_anim_unref(paint_anim *a)
 {
-    (void)w; (void)target; (void)rc; (void)fmt; (void)pp; (void)ap;   /* NULL: the caller paints without animation */
+    if (!a) return;
+    if (__atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (a->from_buf) tt_EndBufferedPaint(a->from_buf, FALSE);
+        if (a->to_buf) tt_EndBufferedPaint(a->to_buf, FALSE);
+        delete a;
+    }
+}
+static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *rc, int fmt, const void *pp, const void *ap_ptr, HDC *from, HDC *to)
+{
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
     if (from) *from = nullptr;
     if (to) *to = nullptr;
-    return nullptr;
+    const BP_ANIMATIONPARAMS_ *ap = (const BP_ANIMATIONPARAMS_ *)ap_ptr;
+    const BP_PAINTPARAMS_ *bpp = (const BP_PAINTPARAMS_ *)pp;
+    if (!ux_is_window(w) || !target || !rc || !ap || ap->cbSize != sizeof(BP_ANIMATIONPARAMS_) ||
+        (bpp && bpp->cbSize != sizeof(BP_PAINTPARAMS_)) ||
+        fmt < 0 || fmt > 3 || (!from && !to) || !pGetObjectType(target)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    int bw = rc->right - rc->left, bh = rc->bottom - rc->top;
+    if (bw <= 0 || bh <= 0 || bw > 32767 || bh > 32767) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    HDC fdc = nullptr, tdc = nullptr;
+    HANDLE fbuf = tt_BeginBufferedPaint(target, rc, fmt, pp, &fdc);
+    if (!fbuf) return nullptr;
+    HANDLE tbuf = tt_BeginBufferedPaint(target, rc, fmt, pp, &tdc);
+    if (!tbuf) {
+        tt_EndBufferedPaint(fbuf, FALSE);
+        return nullptr;
+    }
+    paint_anim *a = new (std::nothrow) paint_anim{};
+    if (!a) {
+        tt_EndBufferedPaint(fbuf, FALSE);
+        tt_EndBufferedPaint(tbuf, FALSE);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    a->refs = 1;
+    a->hwnd = w;
+    a->win = tt_window_get(w);
+    a->target = target;
+    a->rc = *rc;
+    a->w = bw;
+    a->h = bh;
+    a->from_buf = fbuf;
+    a->to_buf = tbuf;
+    a->from_dc = fdc;
+    a->to_dc = tdc;
+    a->duration_ms = ap->dwDuration;
+    a->ended = false;
+    {
+        tt::ScopedLock l(anim_lock);
+        anim_live.push_back(a);
+    }
+    if (from) *from = fdc;
+    if (to) *to = tdc;
+    return (HANDLE)a;
 }
-static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update) { (void)h; (void)update; return E_INVALIDARG_; }
-/* no theme handles exist (OpenThemeData fails), so the per-part functions report E_HANDLE */
-static WINAPI HRESULT tt_DrawThemeText(HANDLE t, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, DWORD f2, const RECT *r)
-{ (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)f2; (void)r; return E_HANDLE_; }
-static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE t, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, RECT *r, const void *o)
-{ (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)r; (void)o; return E_HANDLE_; }
-static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE t, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, const RECT *b, RECT *e)
-{ (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)b; (void)e; return E_HANDLE_; }
-static WINAPI HRESULT tt_GetThemeColor(HANDLE t, int part, int state, int prop, DWORD *c) { (void)t; (void)part; (void)state; (void)prop; (void)c; return E_HANDLE_; }
-static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE t, int part, int state) { (void)t; (void)part; (void)state; return FALSE; }
+static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
+{
+    UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
+    if (!h) return E_INVALIDARG_;
+    paint_anim *a = nullptr;
+    std::vector<paint_anim *> dead;
+    bool keep_running = false;
+    {
+        tt::ScopedLock l(anim_lock);
+        auto it = std::find(anim_live.begin(), anim_live.end(), (paint_anim *)h);
+        if (it == anim_live.end() || (*it)->ended) return E_INVALIDARG_;
+        a = *it;
+        if (!update || a->duration_ms == 0) {
+            anim_live.erase(it);
+        } else {
+            keep_running = true;
+            a->start_ms = ux_now_ms();
+            a->ended = true;
+            __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);   /* local ref for initial blit */
+            for (size_t i = 0; i < anim_live.size();) {
+                paint_anim *o = anim_live[i];
+                if (o != a && o->ended && o->hwnd == a->hwnd) {
+                    dead.push_back(o);
+                    anim_live.erase(anim_live.begin() + (long)i);
+                } else {
+                    i++;
+                }
+            }
+        }
+    }
+    for (paint_anim *d : dead) paint_anim_unref(d);
+    if (!keep_running) {
+        if (update) {
+            tt_EndBufferedPaint(a->from_buf, FALSE);
+            a->from_buf = nullptr;
+            tt_EndBufferedPaint(a->to_buf, TRUE);
+            a->to_buf = nullptr;
+        }
+        paint_anim_unref(a);
+        return 0;
+    }
+    /* paint initial frame onto target DC */
+    pBitBlt(a->target, a->rc.left, a->rc.top, a->w, a->h, a->from_dc, a->rc.left, a->rc.top, 0x00CC0020 /* SRCCOPY */);
+    paint_anim_unref(a);
+    return 0;
+}
+static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
+{
+    UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
+    UXAPI("gdi32", GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, UXBLEND));
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    if (!ux_is_window(w) || !dc || !pGetObjectType(dc)) return FALSE;
+    tt_window *win = tt_window_get(w);
+    paint_anim *a = nullptr;
+    {
+        tt::ScopedLock l(anim_lock);
+        for (paint_anim *cand : anim_live) {
+            if (cand->ended && cand->hwnd == w && cand->win == win) {
+                a = cand;
+                __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
+                break;
+            }
+        }
+    }
+    if (!a) return FALSE;
+    uint64_t elapsed = ux_now_ms() - a->start_ms;
+    bool finished = (a->duration_ms == 0 || elapsed >= a->duration_ms);
+    BYTE alpha = finished ? 255 : (BYTE)((elapsed * 255u) / a->duration_ms);
+    if (alpha == 255) {
+        pBitBlt(dc, a->rc.left, a->rc.top, a->w, a->h, a->to_dc, a->rc.left, a->rc.top, 0x00CC0020 /* SRCCOPY */);
+    } else {
+        pBitBlt(dc, a->rc.left, a->rc.top, a->w, a->h, a->from_dc, a->rc.left, a->rc.top, 0x00CC0020 /* SRCCOPY */);
+        if (alpha > 0) {
+            UXBLEND bf = { 0 /* AC_SRC_OVER */, 0, alpha, 0 };
+            pGdiAlphaBlend(dc, a->rc.left, a->rc.top, a->w, a->h, a->to_dc, a->rc.left, a->rc.top, a->w, a->h, bf);
+        }
+    }
+    if (finished) {
+        bool removed = false;
+        {
+            tt::ScopedLock l(anim_lock);
+            auto it = std::find(anim_live.begin(), anim_live.end(), a);
+            if (it != anim_live.end()) { anim_live.erase(it); removed = true; }
+        }
+        if (removed) paint_anim_unref(a);
+    }
+    paint_anim_unref(a);
+    return TRUE;
+}
+static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w)
+{
+    if (!ux_is_window(w)) return E_HANDLE_;
+    std::vector<paint_anim *> dead;
+    {
+        tt::ScopedLock l(anim_lock);
+        for (size_t i = 0; i < anim_live.size();) {
+            paint_anim *a = anim_live[i];
+            if ((a->ended && a->hwnd == w) || tt_window_get(a->hwnd) != a->win) {
+                dead.push_back(a);
+                anim_live.erase(anim_live.begin() + (long)i);
+            } else {
+                i++;
+            }
+        }
+    }
+    for (paint_anim *d : dead) paint_anim_unref(d);
+    return 0;
+}
+
+struct DTTOPTS_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD crText;
+    DWORD crBorder;
+    DWORD crShadow;
+    int iTextShadowType;
+    POINT ptShadowOffset;
+    int iBorderSize;
+    int iFontPropId;
+    int iColorPropId;
+    int iStateId;
+    BOOL fApplyOverlay;
+    int iGlowSize;
+    void *pfnDrawTextCallback;
+    LPARAM lParam;
+};
+static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE h, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, RECT *r, const void *opts_ptr)
+{
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    UXAPI("gdi32", SetTextColor, DWORD (WINAPI *)(HDC, DWORD));
+    UXAPI("gdi32", SetBkMode, int (WINAPI *)(HDC, int));
+    UXAPI("user32", DrawTextW, int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT));
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    if (!r) { ux_theme_unref(t); return (HRESULT)0x80004003; }
+    if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    const DTTOPTS_ *opts = (const DTTOPTS_ *)opts_ptr;
+    if (opts && opts->dwSize != sizeof(DTTOPTS_)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    DWORD col = ux_rgb(0, 0, 0);
+    if (opts && (opts->dwFlags & 0x0001u /* DTT_TEXTCOLOR */)) col = opts->crText;
+    else ux_get_color(t->cls, part, state, 3803 /* TMT_TEXTCOLOR */, &col);
+    UINT dtf = f;
+    if (opts && (opts->dwFlags & 0x0200u /* DTT_CALCRECT */)) dtf |= 0x0400u /* DT_CALCRECT */;
+    DWORD old_col = pSetTextColor(dc, col);
+    int old_bk = pSetBkMode(dc, 1 /* TRANSPARENT */);
+    if (s) pDrawTextW(dc, s, n, r, dtf);
+    pSetBkMode(dc, old_bk);
+    pSetTextColor(dc, old_col);
+    ux_theme_unref(t);
+    return 0;
+}
+static WINAPI HRESULT tt_DrawThemeText(HANDLE h, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, DWORD f2, const RECT *r)
+{
+    (void)f2;
+    if (!r) {
+        ux_theme *t = ux_theme_ref(h);
+        if (!t) return E_HANDLE_;
+        ux_theme_unref(t);
+        return (HRESULT)0x80004003;
+    }
+    RECT copy = *r;
+    return tt_DrawThemeTextEx(h, dc, part, state, s, n, f, &copy, nullptr);
+}
+static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE h, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, const RECT *b, RECT *e)
+{
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    UXAPI("user32", DrawTextW, int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT));
+    (void)part; (void)state;
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    if (!e) { ux_theme_unref(t); return (HRESULT)0x80004003; }
+    if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    RECT rc = b ? *b : RECT{ 0, 0, 0, 0 };
+    if (s) pDrawTextW(dc, s, n, &rc, f | 0x0400u /* DT_CALCRECT */);
+    *e = rc;
+    ux_theme_unref(t);
+    return 0;
+}
+static WINAPI HRESULT tt_GetThemeColor(HANDLE h, int part, int state, int prop, DWORD *c)
+{
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    if (!c) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    DWORD val = 0;
+    bool ok = ux_get_color(t->cls, part, state, prop, &val);
+    ux_theme_unref(t);
+    if (!ok) return (HRESULT)0x80070490; /* E_PROP_ID_UNSUPPORTED */
+    *c = val;
+    return 0;
+}
+static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE h, int part, int state)
+{
+    (void)state;
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return FALSE;
+    bool transp = false;
+    switch (t->cls) {
+    case UX_BUTTON:
+        transp = (part == 1 || part == 2 || part == 3 || part == 4);
+        break;
+    case UX_TAB:
+        transp = (part >= 1 && part <= 8);
+        break;
+    case UX_TOOLTIP:
+        transp = (part == 1 || part == 3 || part == 5);
+        break;
+    case UX_TRACKBAR:
+        transp = (part >= 3 && part <= 8);
+        break;
+    case UX_TREEVIEW:
+        transp = (part == 2 || part == 4);
+        break;
+    case UX_TOOLBAR:
+        transp = (part >= 1 && part <= 4);
+        break;
+    case UX_MENU:
+        transp = (part == 11 || part == 16);
+        break;
+    case UX_HEADER:
+        transp = (part == 4);
+        break;
+    default:
+        transp = false;
+        break;
+    }
+    ux_theme_unref(t);
+    return transp ? TRUE : FALSE;
+}
 /* DrawThemeParentBackground needs no theme: the parent (GetAncestor(GA_PARENT), never an owner) paints its
  * background into the DC through WM_ERASEBKGND and WM_PRINTCLIENT, offset to the child's position and clipped to
  * the rectangle. A top-level window has no parent to ask: nothing is drawn (S_OK). Controls call this from their own
@@ -1000,14 +2622,39 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
 /* EnableThemeDialogTexture: the texture is part of a visual style, and none is active, so there is nothing to
  * draw (as on Windows with visual styles off); an invalid window fails */
 static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)f; return ux_is_window(w) ? 0 : (HRESULT)0x80070578; }
-static WINAPI HANDLE tt_GetWindowTheme(HWND w) { (void)w; return nullptr; }
+static WINAPI HANDLE tt_GetWindowTheme(HWND w)
+{
+    if (!w) return nullptr;
+    tt_window *win = tt_window_get(w);
+    if (!win) return nullptr;
+    tt::ScopedLock l(ux_theme_lock);
+    for (size_t i = 0; i < ux_win_themes.size();) {
+        if (tt_window_get(ux_win_themes[i].hwnd) != ux_win_themes[i].win) {
+            ux_win_themes.erase(ux_win_themes.begin() + (long)i);
+            continue;
+        }
+        if (ux_win_themes[i].hwnd == w && ux_win_themes[i].win == win) return (HANDLE)ux_win_themes[i].theme;
+        i++;
+    }
+    return nullptr;
+}
 static WINAPI BOOL tt_IsCompositionActive(void) { return FALSE; }
 static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, int nc, LPWSTR size, int ns)
 {
-    if (name && nn > 0) name[0] = 0;
-    if (color && nc > 0) color[0] = 0;
-    if (size && ns > 0) size[0] = 0;
-    return (HRESULT)0x80070490;   /* no theme active */
+    auto copy_w = [](LPWSTR dst, int cap, const WCHAR *src) -> bool {
+        if (!dst) return true;
+        if (cap <= 0) return false;
+        size_t len = tt_wcslen(src);
+        if (len + 1 > (size_t)cap) { dst[0] = 0; return false; }
+        memcpy(dst, src, (len + 1) * sizeof(WCHAR));
+        return true;
+    };
+    static const WCHAR *const k_name = (const WCHAR *)u"C:\\Windows\\resources\\Themes\\Aero\\Aero.msstyles";
+    static const WCHAR *const k_color = (const WCHAR *)u"NormalColor";
+    static const WCHAR *const k_size = (const WCHAR *)u"NormalSize";
+    if (!copy_w(name, nn, k_name) || !copy_w(color, nc, k_color) || !copy_w(size, ns, k_size))
+        return (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    return 0;
 }
 /* hit-testing of caption buttons DWM draws in an extended frame: there are none, so nothing is handled */
 static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; if (r) *r = 0; return FALSE; }
@@ -1155,7 +2802,7 @@ static WINAPI HRESULT tt_GetCurrentProcessExplicitAppUserModelID(WCHAR **out)
 TT_EXPORTS("shell32", shell_ext,
     TT_X(ShellExecuteExW), TT_X(ShellExecuteExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragQueryFileA), { "DragQueryFile", (void *)tt_DragQueryFileA }, TT_X(DragQueryPoint), TT_X(DragAcceptFiles), TT_X(DragFinish),
     TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState),
-    TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder),
+    TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetPropertyStoreForWindow), TT_X(SHGetDesktopFolder),
     TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc),
     TT_X(SetCurrentProcessExplicitAppUserModelID), TT_X(GetCurrentProcessExplicitAppUserModelID))
 TT_EXPORTS("ole32", ole32_ext,
@@ -1163,7 +2810,7 @@ TT_EXPORTS("ole32", ole32_ext,
     TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),
     TT_X(RoGetAgileReference))
 TT_EXPORTS("uxtheme", uxtheme,
-    TT_X(OpenThemeData), TT_X(OpenThemeDataForDpi), TT_X(CloseThemeData), TT_X(IsThemeActive), TT_X(IsAppThemed), TT_X(SetWindowTheme),
+    TT_X(OpenThemeData), TT_X(OpenThemeDataEx), TT_X(OpenThemeDataForDpi), TT_X(CloseThemeData), TT_X(IsThemeActive), TT_X(IsAppThemed), TT_X(SetWindowTheme),
     TT_X(DrawThemeBackground), TT_X(DrawThemeBackgroundEx), TT_X(GetThemePartSize), TT_X(GetThemeBackgroundContentRect),
     TT_X(BufferedPaintInit), TT_X(BufferedPaintUnInit), TT_X(BeginBufferedPaint), TT_X(EndBufferedPaint), TT_X(GetBufferedPaintDC),
     TT_X(GetBufferedPaintTargetDC), TT_X(GetBufferedPaintTargetRect), TT_X(GetBufferedPaintBits), TT_X(BufferedPaintClear),
