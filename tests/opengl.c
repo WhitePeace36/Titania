@@ -421,13 +421,20 @@ int main(int argc, char **argv)
         CHECK(pixel_is(16, 16, 0, 255, 0));   /* A's context & draw buffer stayed intact */
         CHECK(SwapBuffers(dca));
 
+        /* 3. Review 359 M3: DestroyWindow(wa) leaves rca bound surfaceless on this thread; swapping wb
+         * via egl_swap_surface must restore surfaceless rca in EGL (glGetString must stay non-NULL). */
+        CHECK(DestroyWindow(wa));
+        CHECK(wglGetCurrentContext() == rca);
+        CHECK(SwapBuffers(dcb));
+        CHECK(wglGetCurrentContext() == rca);
+        CHECK(glGetString(GL_VENDOR) != NULL);
+
         CHECK(wglMakeCurrent(NULL, NULL));
         CHECK(wglDeleteContext(rcb));
         CHECK(wglDeleteContext(rca));
         ReleaseDC(wb, dcb);
         ReleaseDC(wa, dca);
         CHECK(DestroyWindow(wb));
-        CHECK(DestroyWindow(wa));
     }
 
     /* ---- Review A-H1 + M4: concurrent SwapBuffers (interval 0 & 1) + DestroyWindow (CLOCK_MONOTONIC wait, no UAF) */
