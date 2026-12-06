@@ -59,21 +59,25 @@ void enqueue_ui(const pending_ui &item)
 
 static WINAPI HRESULT tt_ProcessPendingGameUI(BOOL waitForCompletion)
 {
-    for (int round = 0; round < 64; round++) {
-        std::deque<pending_ui> batch;
+    size_t budget = 0;
+    {
+        tt::ScopedLock l(g_ui_lock);
+        if (!g_pending || g_pending->empty()) return S_OK;
+        budget = waitForCompletion ? 4096 : g_pending->size();
+    }
+    for (size_t done = 0; done < budget; done++) {
+        pending_ui item{};
         {
             tt::ScopedLock l(g_ui_lock);
             if (!g_pending || g_pending->empty()) break;
-            batch.swap(*g_pending);
+            item = g_pending->front();
+            g_pending->pop_front();
         }
-        for (const pending_ui &item : batch) {
-            if (item.is_picker) {
-                if (item.picker_cb) item.picker_cb(S_OK, item.context, nullptr, 0);
-            } else {
-                if (item.game_cb) item.game_cb(S_OK, item.context);
-            }
+        if (item.is_picker) {
+            if (item.picker_cb) item.picker_cb(S_OK, item.context, nullptr, 0);
+        } else {
+            if (item.game_cb) item.game_cb(S_OK, item.context);
         }
-        if (!waitForCompletion) break;
     }
     return S_OK;
 }

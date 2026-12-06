@@ -145,42 +145,81 @@ struct hasher {
 /* ================================================================== CryptoAPI (advapi32) */
 
 namespace {
+constexpr DWORD CAPI_PROV_MAGIC = 0x50524f56, CAPI_KEY_MAGIC = 0x4b455943, CAPI_HASH_MAGIC = 0x48534843;
+struct capi_obj {
+    DWORD magic;
+    std::atomic<LONG> refs { 1 };   /* handle ownership + in-flight calls + hash->prov refs */
+};
 /* a CSP handle; base: MS_DEF_PROV (40-bit RC2/RC4 by default); a key container unless CRYPT_VERIFYCONTEXT */
 uint64_t capi_prov_seq = 0;
-struct capi_prov {
-    DWORD magic = 0x50524f56; LONG refs = 1; bool base = false;
+struct capi_prov : capi_obj {
+    LONG handles = 1;               /* external handle refcount (Acquire/AddRef/Release), guarded by capi_live_lock */
+    bool base = false;
     bool verify = true, machine = false; DWORD type = 24; std::string container, name;
     EVP_PKEY *keys[3] = {}; bool exportable[3] = {};   /* AT_KEYEXCHANGE (1), AT_SIGNATURE (2) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint64_t id = __atomic_add_fetch(&capi_prov_seq, 1, __ATOMIC_RELAXED);
+    capi_prov() { magic = CAPI_PROV_MAGIC; }
+    ~capi_prov() {
+        for (EVP_PKEY *k : keys) if (k) EVP_PKEY_free(k);
+        pthread_mutex_destroy(&lock);
+    }
 };
 /* a session key: HMAC keys (PLAINTEXTKEYBLOB) and the symmetric ciphers RC4, DES, 3DES, AES */
-struct capi_key {
-    DWORD magic = 0x4b455943;
+struct capi_key : capi_obj {
     std::vector<unsigned char> key, salt;      /* RC4 runs on key || salt */
     DWORD algid = 0, mode = 1 /* CRYPT_MODE_CBC */, flags = 0;
     unsigned char iv[16] = {}, iv_cur[16] = {};   /* the configured IV and the chaining state between non-final calls */
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
     EVP_PKEY *pk = nullptr;                     /* RSA keys (CALG_RSA_KEYX / CALG_RSA_SIGN) */
-    capi_prov *prov = nullptr;
     uint64_t prov_id = 0;
+    capi_key() { magic = CAPI_KEY_MAGIC; }
+    ~capi_key() {
+        if (!key.empty()) OPENSSL_cleanse(key.data(), key.size());
+        if (!salt.empty()) OPENSSL_cleanse(salt.data(), salt.size());
+        OPENSSL_cleanse(S, sizeof S);
+        if (pk) EVP_PKEY_free(pk);
+    }
+    capi_key *clone() const {
+        capi_key *n = new capi_key();
+        n->key = key; n->salt = salt;
+        n->algid = algid; n->mode = mode; n->flags = flags;
+        memcpy(n->iv, iv, sizeof iv); memcpy(n->iv_cur, iv_cur, sizeof iv_cur);
+        memcpy(n->S, S, sizeof S); n->si = si; n->sj = sj; n->rc4_ready = rc4_ready;
+        if (pk) { EVP_PKEY_up_ref(pk); n->pk = pk; }
+        n->prov_id = prov_id;
+        return n;
+    }
 };
-struct capi_hash {
-    DWORD magic = 0x48534843;
+struct capi_hash : capi_obj {
     DWORD algid = 0;
     std::vector<unsigned char> hmac_key;
     bool has_hmac_key = false;
     hasher h;
     bool started = false;
     DWORD hmac_algid = 0;
-    capi_prov *prov = nullptr;
+    capi_prov *prov = nullptr;      /* holds an internal refs++ on prov (never handles++) */
     uint64_t prov_id = 0;
-    ~capi_hash() { if (!hmac_key.empty()) OPENSSL_cleanse(hmac_key.data(), hmac_key.size()); }
+    capi_hash() { magic = CAPI_HASH_MAGIC; }
+    ~capi_hash();
 };
-/* the live CryptoAPI objects: a handle is checked against this set before anything behind it is read
- * (bug: any value was dereferenced, so NCryptTranslateHandle with a bogus HCRYPTPROV 0x1234 crashed,
- * and a destroyed handle was read after free). Every object is registered when it is made and
- * unregistered before it is freed. */
+void capi_put(capi_obj *o)
+{
+    if (!o || o->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    DWORD m = o->magic;
+    tt::kill_magic(o->magic);
+    if (m == CAPI_PROV_MAGIC) delete (capi_prov *)o;
+    else if (m == CAPI_KEY_MAGIC) delete (capi_key *)o;
+    else if (m == CAPI_HASH_MAGIC) delete (capi_hash *)o;
+}
+capi_hash::~capi_hash()
+{
+    if (!hmac_key.empty()) OPENSSL_cleanse(hmac_key.data(), hmac_key.size());
+    capi_put(prov);
+}
+/* the live CryptoAPI objects: a handle is validated and retained under capi_live_lock before anything
+ * behind it is read, so concurrent Destroy/Release never frees an object under a running call, and
+ * external handle counts (handles) are separated from lifetime references (refs). */
 pthread_mutex_t capi_live_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<const void *> *capi_live;
 template <class T> T *capi_reg(T *o)
@@ -190,16 +229,70 @@ template <class T> T *capi_reg(T *o)
     capi_live->insert(o);
     return o;
 }
-void capi_unreg(const void *o) { tt::ScopedLock l(capi_live_lock); if (capi_live) capi_live->erase(o); }
-bool capi_alive(ULONG_PTR h, DWORD magic)   /* every object starts with its magic */
+template <class T> struct capi_ref {
+    T *p;
+    explicit capi_ref(T *o = nullptr) : p(o) {}
+    capi_ref(const capi_ref &) = delete;
+    capi_ref &operator=(const capi_ref &) = delete;
+    capi_ref(capi_ref &&o) noexcept : p(o.p) { o.p = nullptr; }
+    capi_ref &operator=(capi_ref &&o) noexcept { if (this != &o) { capi_put(p); p = o.p; o.p = nullptr; } return *this; }
+    ~capi_ref() { capi_put(p); }
+    T *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    T *get() const { return p; }
+};
+template <class T> capi_ref<T> capi_get(ULONG_PTR h, DWORD magic)
 {
     tt::ScopedLock l(capi_live_lock);
-    return h && capi_live && capi_live->count((const void *)h) && *(const DWORD *)h == magic;
+    if (!h || !capi_live || !capi_live->count((const void *)h)) return capi_ref<T>();
+    T *t = (T *)h;
+    if (t->magic != magic) return capi_ref<T>();
+    t->refs.fetch_add(1, std::memory_order_relaxed);
+    return capi_ref<T>(t);
 }
-capi_prov *as_prov(ULONG_PTR h) { return capi_alive(h, 0x50524f56) ? (capi_prov *)h : nullptr; }
-capi_hash *as_chash(ULONG_PTR h) { return capi_alive(h, 0x48534843) ? (capi_hash *)h : nullptr; }
-capi_key *as_ckey(ULONG_PTR h) { return capi_alive(h, 0x4b455943) ? (capi_key *)h : nullptr; }
+capi_ref<capi_prov> as_prov(ULONG_PTR h) { return capi_get<capi_prov>(h, CAPI_PROV_MAGIC); }
+capi_ref<capi_hash> as_chash(ULONG_PTR h) { return capi_get<capi_hash>(h, CAPI_HASH_MAGIC); }
+capi_ref<capi_key> as_ckey(ULONG_PTR h) { return capi_get<capi_key>(h, CAPI_KEY_MAGIC); }
 BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
+BOOL capi_release_prov(ULONG_PTR hp, DWORD bad_err)
+{
+    capi_prov *p = nullptr;
+    {
+        tt::ScopedLock l(capi_live_lock);
+        if (!hp || !capi_live || !capi_live->count((const void *)hp)) return fail(bad_err);
+        p = (capi_prov *)hp;
+        if (p->magic != CAPI_PROV_MAGIC) return fail(bad_err);
+        if (--p->handles <= 0) capi_live->erase(p);
+    }
+    capi_put(p);
+    return TRUE;
+}
+BOOL capi_destroy_key(ULONG_PTR hk, const uint64_t *req_prov_id)
+{
+    capi_key *k = nullptr;
+    {
+        tt::ScopedLock l(capi_live_lock);
+        if (!hk || !capi_live || !capi_live->count((const void *)hk)) return fail(NTE_BAD_KEY);
+        k = (capi_key *)hk;
+        if (k->magic != CAPI_KEY_MAGIC || (req_prov_id && k->prov_id != *req_prov_id)) return fail(NTE_BAD_KEY);
+        capi_live->erase(k);
+    }
+    capi_put(k);
+    return TRUE;
+}
+BOOL capi_destroy_hash(ULONG_PTR hh, const uint64_t *req_prov_id)
+{
+    capi_hash *h = nullptr;
+    {
+        tt::ScopedLock l(capi_live_lock);
+        if (!hh || !capi_live || !capi_live->count((const void *)hh)) return fail(NTE_BAD_HASH);
+        h = (capi_hash *)hh;
+        if (h->magic != CAPI_HASH_MAGIC || (req_prov_id && h->prov_id != *req_prov_id)) return fail(NTE_BAD_HASH);
+        capi_live->erase(h);
+    }
+    capi_put(h);
+    return TRUE;
+}
 bool capi_start(capi_hash *h)
 {
     if (h->started) return true;
@@ -212,7 +305,17 @@ bool capi_start(capi_hash *h)
 }
 }
 
-static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags) { (void)res; (void)flags; capi_prov *p = as_prov(h); if (!p) return fail(ERROR_INVALID_HANDLE); __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); return TRUE; }
+static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags)
+{
+    (void)res; (void)flags;
+    tt::ScopedLock l(capi_live_lock);
+    if (!h || !capi_live || !capi_live->count((const void *)h)) return fail(ERROR_INVALID_HANDLE);
+    capi_prov *p = (capi_prov *)h;
+    if (p->magic != CAPI_PROV_MAGIC) return fail(ERROR_INVALID_HANDLE);
+    p->handles++;
+    p->refs.fetch_add(1, std::memory_order_relaxed);
+    return TRUE;
+}
 static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
 {
     (void)h;
@@ -519,12 +622,12 @@ static WINAPI BOOL tt_CryptEnumProviderTypesA(DWORD i, DWORD *r, DWORD f, DWORD 
 static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
     (void)flags;
-    if (!as_prov(h) || !len) return fail(ERROR_INVALID_PARAMETER);
+    auto p = as_prov(h);
+    if (!p || !len) return fail(ERROR_INVALID_PARAMETER);
     const char *s = NULL; DWORD v = 0; bool dw = false;
     switch (param) {
     case 4: s = "Microsoft Enhanced RSA and AES Cryptographic Provider"; break;   /* PP_NAME */
     case 6: case 36: {                                                          /* PP_CONTAINER / PP_UNIQUE_CONTAINER: the handle's */
-        capi_prov *p = as_prov(h);
         if (p->verify) return fail(0x80090016 /* NTE_BAD_KEYSET */);
         s = p->container.c_str();
         break;
@@ -537,61 +640,59 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
     DWORD need = dw ? 4 : (DWORD)strlen(s) + 1;
     if (!out) { *len = need; return TRUE; }
     if (*len < need) { *len = need; return fail(ERROR_MORE_DATA); }
+    if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
     if (dw) memcpy(out, &v, 4); else memcpy(out, s, need);
     *len = need;
     return TRUE;
 }
-static void prov_release(capi_prov *p);
 static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
     (void)flags;
-    if (!as_prov(prov) || !out) return fail(ERROR_INVALID_PARAMETER);
+    auto pv = as_prov(prov);
+    if (!pv || !out) return fail(ERROR_INVALID_PARAMETER);
     if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
-    capi_key *k = algid == 0x8009 ? as_ckey(key) : nullptr;
+    auto k = algid == 0x8009 ? as_ckey(key) : capi_ref<capi_key>();
     if (algid == 0x8009 && !k) return fail(NTE_BAD_KEY);
-    capi_hash *h = capi_reg(new capi_hash());
+    capi_hash *h = new capi_hash();
     h->algid = algid;
     if (k) { h->hmac_key = k->key; h->has_hmac_key = true; }
-    h->prov = as_prov(prov);
-    h->prov_id = h->prov ? h->prov->id : 0;
-    if (h->prov) __atomic_add_fetch(&h->prov->refs, 1, __ATOMIC_ACQ_REL);
+    h->prov = pv.get();
+    h->prov_id = pv->id;
+    h->prov->refs.fetch_add(1, std::memory_order_relaxed);
     if (algid != 0x8009 && !capi_start(h)) {
-        capi_prov *p = h->prov;
-        capi_unreg(h);
-        tt::kill_magic(h->magic);
         delete h;
-        prov_release(p);
         return fail(NTE_BAD_ALGID);
     }
+    capi_reg(h);
     *out = (ULONG_PTR)h;
     return TRUE;
 }
 static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *data, DWORD flags)
 {
     (void)flags;
-    capi_hash *h = as_chash(hh);
+    auto h = as_chash(hh);
     if (!h) return fail(NTE_BAD_HASH);
     if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, ... } */ && data) { h->hmac_algid = *(const DWORD *)data; return TRUE; }
-    if (param == 2 /* HP_HASHVAL */ && data) { if (!capi_start(h)) return fail(NTE_BAD_HASH); memcpy(h->h.value, data, h->h.size()); h->h.vlen = h->h.size(); h->h.done = true; return TRUE; }
+    if (param == 2 /* HP_HASHVAL */ && data) { if (!capi_start(h.get())) return fail(NTE_BAD_HASH); memcpy(h->h.value, data, h->h.size()); h->h.vlen = h->h.size(); h->h.done = true; return TRUE; }
     return fail(NTE_BAD_TYPE);
 }
 static WINAPI BOOL tt_CryptHashData(ULONG_PTR hh, const BYTE *data, DWORD n, DWORD flags)
 {
     (void)flags;
-    capi_hash *h = as_chash(hh);
-    if (!h || !capi_start(h)) return fail(NTE_BAD_HASH);
+    auto h = as_chash(hh);
+    if (!h || !capi_start(h.get())) return fail(NTE_BAD_HASH);
     return h->h.update(data, n) ? TRUE : fail(NTE_BAD_HASH);
 }
 static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flags)
 {
     if (!hh || !hk) return fail(ERROR_INVALID_PARAMETER);
-    capi_hash *h = as_chash(hh);
+    auto h = as_chash(hh);
     if (!h) return fail(NTE_BAD_HASH);
-    capi_key *k = as_ckey(hk);
+    auto k = as_ckey(hk);
     if (!k || k->pk || k->key.empty() || (k->algid & 0xE000u) != 0x6000u /* ALG_CLASS_DATA_ENCRYPT */)
         return fail(NTE_BAD_KEY);
     if (flags & ~1u /* CRYPT_LITTLE_ENDIAN */) return fail(NTE_BAD_FLAGS);
-    if (!capi_start(h)) return fail(NTE_BAD_HASH);
+    if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
     if (flags & 1u /* CRYPT_LITTLE_ENDIAN */)
         return h->h.update(k->key.data(), k->key.size()) ? TRUE : fail(NTE_BAD_HASH);
@@ -604,9 +705,9 @@ static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flag
 static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
     (void)flags;
-    capi_hash *h = as_chash(hh);
+    auto h = as_chash(hh);
     if (!h || !len) return fail(NTE_BAD_HASH);
-    if (!capi_start(h)) return fail(NTE_BAD_HASH);
+    if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     DWORD v;
     switch (param) {
     case 1: v = h->algid; break;          /* HP_ALGID */
@@ -615,6 +716,7 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
         DWORD sz = h->h.size();
         if (!out) { *len = sz; return TRUE; }
         if (*len < sz) { *len = sz; return fail(ERROR_MORE_DATA); }
+        if (sz && !tt_mem_writable(out, sz)) return fail(ERROR_INVALID_PARAMETER);
         if (!h->h.finish()) return fail(NTE_BAD_HASH);
         memcpy(out, h->h.value, sz); *len = sz;
         return TRUE;
@@ -623,19 +725,21 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     }
     if (!out) { *len = 4; return TRUE; }
     if (*len < 4) { *len = 4; return fail(ERROR_MORE_DATA); }
+    if (!tt_mem_writable(out, 4)) return fail(ERROR_INVALID_PARAMETER);
     memcpy(out, &v, 4); *len = 4;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; capi_unreg(h); tt::kill_magic(h->magic); delete h; prov_release(p); return TRUE; }
+static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { return capi_destroy_hash(hh, nullptr); }
 static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
     (void)res; (void)flags;
-    capi_hash *h = as_chash(hh);
+    auto h = as_chash(hh);
     if (!h || !out) return fail(NTE_BAD_HASH);
-    capi_hash *n = capi_reg(new capi_hash()); n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) __atomic_add_fetch(&n->prov->refs, 1, __ATOMIC_ACQ_REL); n->hmac_algid = h->hmac_algid; n->started = h->started;
+    capi_hash *n = new capi_hash(); n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
+    capi_reg(n);
     *out = (ULONG_PTR)n;
     return TRUE;
 }
@@ -645,7 +749,12 @@ constexpr DWORD CALG_RC4_ = 0x6801, CALG_DES_ = 0x6601, CALG_3DES_ = 0x6603, CAL
 constexpr DWORD NTE_BAD_DATA_ = 0x80090005, NTE_BAD_LEN_ = 0x80090004, NTE_BAD_KEY_STATE_ = 0x8009000B, NTE_FAIL_ = 0x80090020;
 constexpr DWORD CRYPT_EXPORTABLE_ = 1, CRYPT_CREATE_SALT_ = 4, CRYPT_NO_SALT_ = 0x10;
 static bool sym_alg(DWORD a) { return a == CALG_RC4_ || a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ || a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_; }
-static unsigned sym_block(DWORD a) { return a == CALG_RC4_ ? 0 : a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ ? 8 : 16; }
+static unsigned sym_block(DWORD a)
+{
+    if (a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_) return 8;
+    if (a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_) return 16;
+    return 0;
+}
 /* key length in bytes from the flags' upper word (bits; 0 = the provider's default), 0 when invalid */
 static unsigned sym_keylen(DWORD a, DWORD flags, bool base)
 {
@@ -671,15 +780,15 @@ static void des_parity(capi_key *k)
  * without CRYPT_NO_SALT (zeros); none otherwise, so 128-bit keys never have salt */
 static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags, const unsigned char *salt_src = nullptr, capi_prov *p = nullptr)
 {
-    capi_key *k = capi_reg(new capi_key());
+    capi_key *k = new capi_key();
     k->algid = algid; k->flags = flags; k->key.assign(key, key + len);
-    k->prov = p; k->prov_id = p ? p->id : 0;
+    k->prov_id = p ? p->id : 0;
     des_parity(k);
     if (algid == CALG_RC4_ && len < 16 && ((flags & CRYPT_CREATE_SALT_) || (len == 5 && !(flags & CRYPT_NO_SALT_)))) {
         k->salt.assign(16 - len, 0);
         if (flags & CRYPT_CREATE_SALT_) { if (salt_src) memcpy(k->salt.data(), salt_src, k->salt.size()); else RAND_bytes(k->salt.data(), (int)k->salt.size()); }
     }
-    return k;
+    return capi_reg(k);
 }
 static void rc4_reset(capi_key *k)
 {
@@ -735,7 +844,7 @@ static void sym_reset(capi_key *k) { memcpy(k->iv_cur, k->iv, sizeof k->iv); k->
 static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
 {
     (void)pub;
-    capi_prov *pv = as_prov(prov);
+    auto pv = as_prov(prov);
     if (!pv || !data || len < 12 || !out) return fail(ERROR_INVALID_PARAMETER);
     if (data[0] != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
     DWORD algid, kl; memcpy(&algid, data + 4, 4); memcpy(&kl, data + 8, 4);
@@ -744,18 +853,19 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     if (sym_alg(algid)) {   /* a cipher key: its length must suit the algorithm */
         unsigned want = sym_keylen(algid, 0, false);
         if (algid == CALG_RC4_ ? kl < 5 || kl > 16 : kl != want) return fail(NTE_BAD_DATA_);
-        *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv);
+        *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
         return TRUE;
     }
-    capi_key *k = capi_reg(new capi_key()); k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
-    k->prov = pv; k->prov_id = pv->id;
+    capi_key *k = new capi_key(); k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
+    k->prov_id = pv->id;
+    capi_reg(k);
     *out = (ULONG_PTR)k;
     return TRUE;
 }
-static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); if (x->pk) EVP_PKEY_free(x->pk); capi_unreg(x); tt::kill_magic(x->magic); delete x; return TRUE; }
+static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { return capi_destroy_key(k, nullptr); }
 static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
-    capi_prov *pv = as_prov(p);
+    auto pv = as_prov(p);
     if (!pv) return fail(ERROR_INVALID_HANDLE);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     *k = 0;
@@ -765,7 +875,7 @@ static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
     if (!n) return fail(NTE_BAD_FLAGS);
     unsigned char key[32];
     RAND_bytes(key, (int)n);
-    *k = (ULONG_PTR)sym_new(a, key, n, f, nullptr, pv);
+    *k = (ULONG_PTR)sym_new(a, key, n, f, nullptr, pv.get());
     OPENSSL_cleanse(key, sizeof key);
     return TRUE;
 }
@@ -773,15 +883,15 @@ static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
  * the documented extension: H(0x36-pad ^ hash) || H(0x5C-pad ^ hash) */
 static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f, ULONG_PTR *k)
 {
-    capi_prov *pv = as_prov(p);
-    capi_hash *h = as_chash(hh);
+    auto pv = as_prov(p);
+    auto h = as_chash(hh);
     BOOL r;
     if (!pv) r = fail(ERROR_INVALID_HANDLE);
     else if (!h) r = fail(NTE_BAD_HASH);
     else if (!k) r = fail(ERROR_INVALID_PARAMETER);
     else if (!sym_alg(a)) r = fail(NTE_BAD_ALGID);
     else if (!sym_keylen(a, f, pv->base)) r = fail(NTE_BAD_FLAGS);
-    else if (!capi_start(h) || !h->h.finish()) r = fail(NTE_BAD_HASH);
+    else if (!capi_start(h.get()) || !h->h.finish()) r = fail(NTE_BAD_HASH);
     else {
         unsigned n = sym_keylen(a, f, pv->base), hl = h->h.vlen;
         unsigned char buf[2 * EVP_MAX_MD_SIZE];
@@ -795,7 +905,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
             EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL);
             EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL);
         }
-        *k = (ULONG_PTR)sym_new(a, buf, n, f, !pad && hl >= 16 ? buf + n : nullptr, pv);   /* CRYPT_CREATE_SALT: the rest of the hash */
+        *k = (ULONG_PTR)sym_new(a, buf, n, f, !pad && hl >= 16 ? buf + n : nullptr, pv.get());   /* CRYPT_CREATE_SALT: the rest of the hash */
         OPENSSL_cleanse(buf, sizeof buf);
         r = TRUE;
     }
@@ -805,10 +915,10 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
 static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
 {
     (void)f;
-    capi_key *k = as_ckey(kk);
+    auto k = as_ckey(kk);
     if (!k || !sym_alg(k->algid)) return fail(NTE_BAD_KEY);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
-    capi_hash *h = hh ? as_chash(hh) : nullptr;
+    auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(NTE_BAD_HASH);
     unsigned b = sym_block(k->algid);
     DWORD n = *l;
@@ -817,52 +927,54 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     if (b && !fin && n % b) return fail(NTE_BAD_DATA_);
     if (!d) { *l = need; return TRUE; }
     if (need > bl) { *l = need; return fail(ERROR_MORE_DATA); }
-    if (h && (!capi_start(h) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
-    if (!b) rc4_run(k, d, n);
+    if (need && !tt_mem_writable(d, need)) return fail(ERROR_INVALID_PARAMETER);
+    if (h && (!capi_start(h.get()) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
+    if (!b) rc4_run(k.get(), d, n);
     else {
         if (fin) memset(d + n, (int)(need - n), need - n);   /* PKCS#5 */
-        if (!sym_blocks(k, true, d, need)) return fail(NTE_BAD_ALGID);
+        if (!sym_blocks(k.get(), true, d, need)) return fail(NTE_BAD_ALGID);
     }
     *l = need;
-    if (fin) sym_reset(k);
+    if (fin) sym_reset(k.get());
     return TRUE;
 }
 static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
 {
     (void)f;
-    capi_key *k = as_ckey(kk);
+    auto k = as_ckey(kk);
     if (!k || !sym_alg(k->algid)) return fail(NTE_BAD_KEY);
     if (!l || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
-    capi_hash *h = hh ? as_chash(hh) : nullptr;
+    auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(NTE_BAD_HASH);
     unsigned b = sym_block(k->algid);
     DWORD n = *l;
     if (b && n % b) return fail(NTE_BAD_DATA_);
-    if (!b) rc4_run(k, d, n);
+    if (n && !tt_mem_writable(d, n)) return fail(ERROR_INVALID_PARAMETER);
+    if (!b) rc4_run(k.get(), d, n);
     else {
-        if (!sym_blocks(k, false, d, n)) return fail(NTE_BAD_ALGID);
+        if (!sym_blocks(k.get(), false, d, n)) return fail(NTE_BAD_ALGID);
         if (fin) {   /* strip and check the PKCS#5 padding in constant time */
-            if (n < b) { sym_reset(k); return fail(NTE_BAD_DATA_); }
+            if (n < b) { sym_reset(k.get()); return fail(NTE_BAD_DATA_); }
             unsigned pad = d[n - 1];
             unsigned diff = ((pad - 1u) >> 31) | ((b - pad) >> 31);
             for (unsigned i = 0; i < b; i++) {
                 unsigned mask = 0u - ((i - pad) >> 31);
                 diff |= (d[n - 1 - i] ^ pad) & mask;
             }
-            if (diff) { sym_reset(k); return fail(NTE_BAD_DATA_); }
+            if (diff) { sym_reset(k.get()); return fail(NTE_BAD_DATA_); }
             n -= pad;
         }
     }
-    if (h && (!capi_start(h) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
+    if (h && (!capi_start(h.get()) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
     *l = n;
-    if (fin) sym_reset(k);
+    if (fin) sym_reset(k.get());
     return TRUE;
 }
 /* PLAINTEXTKEYBLOB of an exportable session key */
 static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD f, BYTE *d, DWORD *l)
 {
     (void)f;
-    capi_key *k = as_ckey(kk);
+    auto k = as_ckey(kk);
     if (!k) return fail(NTE_BAD_KEY);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     if (e) return fail(NTE_BAD_KEY);   /* SIMPLEBLOB needs an exchange key: none exist */
@@ -871,6 +983,7 @@ static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD 
     DWORD need = 12 + (DWORD)k->key.size();
     if (!d) { *l = need; return TRUE; }
     if (*l < need) { *l = need; return fail(ERROR_MORE_DATA); }
+    if (!tt_mem_writable(d, need)) return fail(ERROR_INVALID_PARAMETER);
     d[0] = 8; d[1] = 2 /* CUR_BLOB_VERSION */; d[2] = d[3] = 0;
     DWORD kl = (DWORD)k->key.size();
     memcpy(d + 4, &k->algid, 4); memcpy(d + 8, &kl, 4); memcpy(d + 12, k->key.data(), kl);
@@ -881,13 +994,15 @@ static BOOL put_param(const void *v, DWORD n, BYTE *d, DWORD *l)
 {
     if (!d) { *l = n; return TRUE; }
     if (*l < n) { *l = n; return fail(ERROR_MORE_DATA); }
-    memcpy(d, v, n); *l = n;
+    if (n && !tt_mem_writable(d, n)) return fail(ERROR_INVALID_PARAMETER);
+    if (n) memcpy(d, v, n);
+    *l = n;
     return TRUE;
 }
 static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
 {
     (void)f;
-    capi_key *k = as_ckey(kk);
+    auto k = as_ckey(kk);
     if (!k) return fail(NTE_BAD_KEY);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     DWORD v;
@@ -907,20 +1022,21 @@ static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWOR
 static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d, DWORD f)
 {
     (void)f;
-    capi_key *k = as_ckey(kk);
+    auto k = as_ckey(kk);
     if (!k) return fail(NTE_BAD_KEY);
     if (!d) return fail(ERROR_INVALID_PARAMETER);
+    if (k->pk) return fail(NTE_BAD_TYPE);
     unsigned b = sym_block(k->algid);
     switch (param) {
-    case 1: if (!b) return fail(NTE_BAD_TYPE); memcpy(k->iv, d, b); sym_reset(k); return TRUE;   /* KP_IV */
+    case 1: if (!b) return fail(NTE_BAD_TYPE); memcpy(k->iv, d, b); sym_reset(k.get()); return TRUE;   /* KP_IV */
     case 4: {                                                                                       /* KP_MODE */
         DWORD m; memcpy(&m, d, 4);
         if (!b) return fail(NTE_BAD_TYPE);
         if (m != 1 && m != 2) return fail(NTE_BAD_DATA_);   /* CBC, ECB (OFB/CFB not supported) */
-        k->mode = m; sym_reset(k); return TRUE;
+        k->mode = m; sym_reset(k.get()); return TRUE;
     }
     case 3: { DWORD m; memcpy(&m, d, 4); return m == 1 ? TRUE : fail(NTE_BAD_DATA_); }   /* KP_PADDING: PKCS5 only */
-    case 2: if (k->salt.empty()) return fail(NTE_BAD_TYPE); memcpy(k->salt.data(), d, k->salt.size()); sym_reset(k); return TRUE;   /* KP_SALT */
+    case 2: if (k->salt.empty()) return fail(NTE_BAD_TYPE); memcpy(k->salt.data(), d, k->salt.size()); sym_reset(k.get()); return TRUE;   /* KP_SALT */
     default: return fail(NTE_BAD_TYPE);
     }
 }
@@ -954,22 +1070,22 @@ static_assert(offsetof(cp_vtable_w, dwProvType) == (TT_64 ? 24 : 12) &&
               offsetof(cp_vtable_w, pszProvName) == (TT_64 ? 48 : 24) &&
               sizeof(cp_vtable_w) == (TT_64 ? 56 : 28), "VTableProvStrucW ABI mismatch");
 
-capi_prov *cp_prov(ULONG_PTR h)
+capi_ref<capi_prov> cp_prov(ULONG_PTR h)
 {
-    capi_prov *p = as_prov(h);
+    auto p = as_prov(h);
     if (!p) tt_set_last_error(NTE_BAD_UID);
     return p;
 }
-capi_key *cp_key(capi_prov *p, ULONG_PTR hk)
+capi_ref<capi_key> cp_key(const capi_prov *p, ULONG_PTR hk)
 {
-    capi_key *k = as_ckey(hk);
-    if (!k || k->prov_id != p->id) { tt_set_last_error(NTE_BAD_KEY); return nullptr; }
+    auto k = as_ckey(hk);
+    if (!k || k->prov_id != p->id) { tt_set_last_error(NTE_BAD_KEY); return capi_ref<capi_key>(); }
     return k;
 }
-capi_hash *cp_hash(capi_prov *p, ULONG_PTR hh)
+capi_ref<capi_hash> cp_hash(const capi_prov *p, ULONG_PTR hh)
 {
-    capi_hash *h = as_chash(hh);
-    if (!h || h->prov_id != p->id) { tt_set_last_error(NTE_BAD_HASH); return nullptr; }
+    auto h = as_chash(hh);
+    if (!h || h->prov_id != p->id) { tt_set_last_error(NTE_BAD_HASH); return capi_ref<capi_hash>(); }
     return h;
 }
 
@@ -1002,7 +1118,10 @@ BOOL cp_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwFlags, co
         } else {
             if (!tt_safe_strnlen(pszContainer, 1, 1024, &clen) || clen >= 1024)
                 return fail(ERROR_INVALID_PARAMETER);
-            cont.assign(pszContainer, clen);
+            if (clen) {
+                std::vector<WCHAR> w = acp_to_w(pszContainer, clen);
+                cont = cr::w2u(w.data());
+            }
         }
         has_cont = true;
     }
@@ -1041,7 +1160,10 @@ BOOL cp_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwFlags, co
                 } else {
                     if (!tt_safe_strnlen(vt.pszProvName, 1, 512, &plen) || plen >= 512)
                         return fail(ERROR_INVALID_PARAMETER);
-                    raw_name.assign(vt.pszProvName, plen);
+                    if (plen) {
+                        std::vector<WCHAR> w = acp_to_w(vt.pszProvName, plen);
+                        raw_name = cr::w2u(w.data());
+                    }
                 }
                 if (!raw_name.empty()) {
                     for (const auto &pn : prov_names) {
@@ -1060,7 +1182,7 @@ BOOL cp_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwFlags, co
         }
     }
 
-    if (is_base && !vtable_set_type && !has_prov_name) {
+    if (is_base && prov_type == 1 && !has_prov_name) {
         prov_name = "Microsoft Base Cryptographic Provider v1.0";
         has_prov_name = true;
     }
@@ -1091,89 +1213,109 @@ static WINAPI BOOL tt_rsabase_CPAcquireContextW(ULONG_PTR *phProv, const WCHAR *
 }
 static WINAPI BOOL tt_CPReleaseContext(ULONG_PTR hProv, DWORD dwFlags)
 {
-    if (!cp_prov(hProv)) return FALSE;
-    return tt_CryptReleaseContext(hProv, dwFlags);
+    if (dwFlags) {
+        if (!cp_prov(hProv)) return FALSE;
+        return fail(NTE_BAD_FLAGS);
+    }
+    return capi_release_prov(hProv, NTE_BAD_UID);
 }
 static WINAPI BOOL tt_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)
 {
-    if (!cp_prov(hProv)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptGetProvParam(hProv, dwParam, pbData, pdwDataLen, dwFlags);
 }
 static WINAPI BOOL tt_CPSetProvParam(ULONG_PTR hProv, DWORD dwParam, const BYTE *pbData, DWORD dwFlags)
 {
-    if (dwParam != 1 /* PP_CLIENT_HWND */ && !cp_prov(hProv)) return FALSE;
+    auto p = (dwParam != 1 /* PP_CLIENT_HWND */) ? cp_prov(hProv) : capi_ref<capi_prov>();
+    if (dwParam != 1 && !p) return FALSE;
     return tt_CryptSetProvParam(hProv, dwParam, pbData, dwFlags);
 }
 static WINAPI BOOL tt_CPGenRandom(ULONG_PTR hProv, DWORD dwLen, BYTE *pbBuffer)
 {
-    if (!cp_prov(hProv)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
     if (dwLen > 0 && (!pbBuffer || !tt_mem_writable(pbBuffer, dwLen))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptGenRandom(hProv, dwLen, pbBuffer);
 }
 static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULONG_PTR *phKey)
 {
-    if (!cp_prov(hProv)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptGenKey(hProv, Algid, dwFlags, phKey);
 }
 static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseData, DWORD dwFlags, ULONG_PTR *phKey)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hBaseData)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hBaseData);
+    if (!h) return FALSE;
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptDeriveKey(hProv, Algid, hBaseData, dwFlags, phKey);
 }
 static WINAPI BOOL tt_CPDestroyKey(ULONG_PTR hProv, ULONG_PTR hKey)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_key(p, hKey)) return FALSE;
-    return tt_CryptDestroyKey(hKey);
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    uint64_t pid = p->id;
+    return capi_destroy_key(hKey, &pid);
 }
 static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdwReserved, DWORD dwFlags, ULONG_PTR *phKey)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_key(p, hKey)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto k = cp_key(p.get(), hKey);
+    if (!k) return FALSE;
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptDuplicateKey(hKey, pdwReserved, dwFlags, phKey);
 }
 static WINAPI BOOL tt_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hPubKey, DWORD dwBlobType, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_key(p, hKey)) return FALSE;
-    if (hPubKey && !cp_key(p, hPubKey)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto k = cp_key(p.get(), hKey);
+    if (!k) return FALSE;
+    auto pub = hPubKey ? cp_key(p.get(), hPubKey) : capi_ref<capi_key>();
+    if (hPubKey && !pub) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptExportKey(hKey, hPubKey, dwBlobType, dwFlags, pbData, pdwDataLen);
 }
 static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwDataLen, ULONG_PTR hPubKey, DWORD dwFlags, ULONG_PTR *phKey)
 {
-    capi_prov *p = cp_prov(hProv);
+    auto p = cp_prov(hProv);
     if (!p) return FALSE;
-    if (hPubKey && !cp_key(p, hPubKey)) return FALSE;
+    auto pub = hPubKey ? cp_key(p.get(), hPubKey) : capi_ref<capi_key>();
+    if (hPubKey && !pub) return FALSE;
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     if (!pbData || (dwDataLen > 0 && !tt_mem_readable(pbData, dwDataLen))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptImportKey(hProv, pbData, dwDataLen, hPubKey, dwFlags, phKey);
 }
 static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *phUserKey)
 {
-    if (!cp_prov(hProv)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
     if (!phUserKey || !tt_mem_writable(phUserKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptGetUserKey(hProv, dwKeySpec, phUserKey);
 }
 static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_key(p, hKey)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto k = cp_key(p.get(), hKey);
+    if (!k) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptGetKeyParam(hKey, dwParam, pbData, pdwDataLen, dwFlags);
 }
 static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwParam, const BYTE *pbData, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
+    auto p = cp_prov(hProv);
     if (!p) return FALSE;
-    capi_key *k = cp_key(p, hKey);
+    auto k = cp_key(p.get(), hKey);
     if (!k) return FALSE;
     if (!pbData) return fail(ERROR_INVALID_PARAMETER);
+    if (k->pk) return fail(NTE_BAD_TYPE);
     unsigned b = sym_block(k->algid);
     switch (dwParam) {
     case 1: if (b && !tt_mem_readable(pbData, b)) return fail(ERROR_INVALID_PARAMETER); break;
@@ -1185,88 +1327,112 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
 }
 static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen, DWORD dwBufLen)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_key(p, hKey)) return FALSE;
-    if (hHash && !cp_hash(p, hHash)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto k = cp_key(p.get(), hKey);
+    if (!k) return FALSE;
+    auto h = hHash ? cp_hash(p.get(), hHash) : capi_ref<capi_hash>();
+    if (hHash && !h) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptEncrypt(hKey, hHash, Final, dwFlags, pbData, pdwDataLen, dwBufLen);
 }
 static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_key(p, hKey)) return FALSE;
-    if (hHash && !cp_hash(p, hHash)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto k = cp_key(p.get(), hKey);
+    if (!k) return FALSE;
+    auto h = hHash ? cp_hash(p.get(), hHash) : capi_ref<capi_hash>();
+    if (hHash && !h) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptDecrypt(hKey, hHash, Final, dwFlags, pbData, pdwDataLen);
 }
 static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey, DWORD dwFlags, ULONG_PTR *phHash)
 {
-    capi_prov *p = cp_prov(hProv);
+    auto p = cp_prov(hProv);
     if (!p) return FALSE;
-    if (hKey && !cp_key(p, hKey)) return FALSE;
+    auto k = hKey ? cp_key(p.get(), hKey) : capi_ref<capi_key>();
+    if (hKey && !k) return FALSE;
     if (!phHash || !tt_mem_writable(phHash, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptCreateHash(hProv, Algid, hKey, dwFlags, phHash);
 }
 static WINAPI BOOL tt_CPDestroyHash(ULONG_PTR hProv, ULONG_PTR hHash)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash)) return FALSE;
-    return tt_CryptDestroyHash(hHash);
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    uint64_t pid = p->id;
+    return capi_destroy_hash(hHash, &pid);
 }
 static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *pdwReserved, DWORD dwFlags, ULONG_PTR *phHash)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hHash);
+    if (!h) return FALSE;
     if (pdwReserved || dwFlags) return fail(ERROR_INVALID_PARAMETER);
     if (!phHash || !tt_mem_writable(phHash, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptDuplicateHash(hHash, pdwReserved, dwFlags, phHash);
 }
 static WINAPI BOOL tt_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *pbData, DWORD dwDataLen, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hHash);
+    if (!h) return FALSE;
     if (dwDataLen > 0 && (!pbData || !tt_mem_readable(pbData, dwDataLen))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptHashData(hHash, pbData, dwDataLen, dwFlags);
 }
 static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR hKey, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash) || !cp_key(p, hKey)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hHash);
+    if (!h) return FALSE;
+    auto k = cp_key(p.get(), hKey);
+    if (!k) return FALSE;
     return tt_CryptHashSessionKey(hHash, hKey, dwFlags);
 }
 static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hHash);
+    if (!h) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptGetHashParam(hHash, dwParam, pbData, pdwDataLen, dwFlags);
 }
 static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwParam, const BYTE *pbData, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
+    auto p = cp_prov(hProv);
     if (!p) return FALSE;
-    capi_hash *h = cp_hash(p, hHash);
+    auto h = cp_hash(p.get(), hHash);
     if (!h) return FALSE;
     if (!pbData) return fail(ERROR_INVALID_PARAMETER);
     if (dwParam == 5 /* HP_HMAC_INFO */ && !tt_mem_readable(pbData, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
     if (dwParam == 2 /* HP_HASHVAL */) {
-        if (!capi_start(h)) return fail(NTE_BAD_HASH);
+        if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
         if (!tt_mem_readable(pbData, h->h.size())) return fail(ERROR_INVALID_PARAMETER);
     }
     return tt_CryptSetHashParam(hHash, dwParam, pbData, dwFlags);
 }
 static WINAPI BOOL tt_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKeySpec, const WCHAR *sDescription, DWORD dwFlags, BYTE *pbSignature, DWORD *pdwSigLen)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hHash);
+    if (!h) return FALSE;
     if (!pdwSigLen || !tt_mem_writable(pdwSigLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptSignHashW(hHash, dwKeySpec, sDescription, dwFlags, pbSignature, pdwSigLen);
 }
 static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *pbSignature, DWORD dwSigLen, ULONG_PTR hPubKey, const WCHAR *sDescription, DWORD dwFlags)
 {
-    capi_prov *p = cp_prov(hProv);
-    if (!p || !cp_hash(p, hHash) || !cp_key(p, hPubKey)) return FALSE;
+    auto p = cp_prov(hProv);
+    if (!p) return FALSE;
+    auto h = cp_hash(p.get(), hHash);
+    if (!h) return FALSE;
+    auto k = cp_key(p.get(), hPubKey);
+    if (!k) return FALSE;
     if (dwSigLen > 0 && (!pbSignature || !tt_mem_readable(pbSignature, dwSigLen))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptVerifySignatureW(hHash, pbSignature, dwSigLen, hPubKey, sDescription, dwFlags);
 }
