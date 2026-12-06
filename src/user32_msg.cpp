@@ -649,18 +649,39 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
 }
 /* the A forms: characters in the ANSI code page, a double-byte one as two WM_CHARs (bug: aliases of the
  * W functions; the queue held whatever post_chars had guessed for the window) */
-static WINAPI BOOL tt_PeekMessageA(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+static __thread bool peek_a_trail_maybe;
+static WINAPI __attribute__((noinline, cold)) BOOL ms_get_trail_take(MSG *m, HWND h, UINT a, UINT b, bool remove)
 {
-    if (get_trail_take(m, h, a, b, flags & PM_REMOVE)) return TRUE;
+    if (get_trail_take(m, h, a, b, remove)) {
+        if (remove) peek_a_trail_maybe = false;
+        return TRUE;
+    }
+    if (m && !h && !a && !b) peek_a_trail_maybe = false;
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) void ms_msg_wtoa(MSG *m, bool remove)
+{
+    if (m->message == WM_CHAR && remove) peek_a_trail_maybe = true;
+    msg_wtoa(m, remove);
+}
+static inline bool msg_is_value_char(UINT m)
+{
+    return is_char_msg(m) || m == 0x0286 || m == 0x002F || m == 0x0120 || m == 0x00CC;
+}
+static WINAPI TT_NOSP BOOL tt_PeekMessageA(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+{
+    if (__builtin_expect(peek_a_trail_maybe, 0) && ms_get_trail_take(m, h, a, b, (flags & PM_REMOVE) != 0)) return TRUE;
     if (!tt_PeekMessageW(m, h, a, b, flags)) return FALSE;
-    msg_wtoa(m, flags & PM_REMOVE);
+    if (__builtin_expect(m && msg_is_value_char(m->message), 0))
+        ms_msg_wtoa(m, (flags & PM_REMOVE) != 0);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
 {
-    if (get_trail_take(m, h, a, b, true)) return TRUE;
+    if (__builtin_expect(peek_a_trail_maybe, 0) && ms_get_trail_take(m, h, a, b, true)) return TRUE;
     BOOL r = tt_GetMessageW(m, h, a, b);
-    msg_wtoa(m, true);
+    if (__builtin_expect(m && msg_is_value_char(m->message), 0))
+        ms_msg_wtoa(m, true);
     return r;
 }
 /* MsgWaitForMultipleObjectsEx: what wakes it. New messages of the mask's classes (since GetQueueStatus /

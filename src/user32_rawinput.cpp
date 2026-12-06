@@ -106,7 +106,8 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
 {
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && !d) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (n > 0x10000 || (n && !tt_mem_readable(d, (size_t)n * sizeof *d))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    NTSTATUS probe_st = 0;
+    if (n > 0x10000 || (n && !tt_probe_read_range(d, (size_t)n * sizeof *d, &probe_st))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     std::vector<RAWINPUTDEVICE> in(d, d + n);
     for (const RAWINPUTDEVICE &e : in)
         if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
@@ -147,23 +148,35 @@ static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, U
     if (cap < count) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     return count;
 }
+#define TT_NOSP __attribute__((no_stack_protector))
 static UINT raw_data_size(const RAWINPUT &ri) { return ri.dwType == 0 ? 24u : 16u; }   /* RAWMOUSE / RAWKEYBOARD */
-static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
+static WINAPI __attribute__((noinline)) bool ms_raw_get(HANDLE h, RAWINPUT *out) { return raw_get(h, out); }
+static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
 {
     /* sizes of this architecture's RAWINPUTHEADER (16/24 bytes) and RAWMOUSE/RAWKEYBOARD; a wrong
      * cbSizeHeader is ERROR_INVALID_PARAMETER (bug: the 64-bit sizes were hard-coded, so every
      * 32-bit program got ERROR_INVALID_HANDLE and no raw input). The handle is checked first, an
      * unknown command after the header size (Wine's order; bug: any command was RID_INPUT) */
     const UINT hsize = (UINT)offsetof(RAWINPUT, d);
+    uintptr_t hv = (uintptr_t)h;
     RAWINPUT ri;
-    if (!raw_get(h, &ri)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
-    if (hdr != hsize || (cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
-    if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-    UINT full = hsize + raw_data_size(ri), need = cmd == 0x10000005 ? hsize : full;
+    if (__builtin_expect((hv & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(hv & 0xFFFFFF) || !ms_raw_get(h, &ri), 0)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return (UINT)-1;
+    }
+    if (__builtin_expect(hdr != hsize || (cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */), 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return (UINT)-1;
+    }
+    if (__builtin_expect(!size, 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT dsz = raw_data_size(ri), full = hsize + dsz, need = cmd == 0x10000005 ? hsize : full;
     if (!data) { *size = need; return 0; }
-    if (*size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    if (__builtin_expect(*size < need, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     ri.dwSize = full;                                        /* the whole event's size, also in RID_HEADER */
-    memcpy(data, &ri, need);
+    /* Constant-size copies inline cleanly without a SysV memcpy call (0 XMM6-15 spills). */
+    if (cmd == 0x10000005) memcpy(data, &ri, hsize);
+    else if (dsz == 24u) memcpy(data, &ri, hsize + 24u);
+    else memcpy(data, &ri, hsize + 16u);
     return need;
 }
 /* GetRawInputBuffer: the WM_INPUT messages of the calling thread's queue, oldest first, taken out of
@@ -178,7 +191,6 @@ static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size
  * ring locks and copied to the caller's buffer after both are released: a bad buffer faults in the
  * caller's code without leaving them held (bug: copied under both locks, a fault the program's SEH
  * swallowed stopped all input for good). */
-#define TT_NOSP __attribute__((no_stack_protector))
 static __thread uint8_t *rib_buf;
 static __thread UINT rib_cap;
 static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *data, UINT *size)
