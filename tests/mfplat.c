@@ -3548,6 +3548,214 @@ static void test_reader_unread_stream(void)
     IMFSourceReader_Release(r);
 }
 
+/* Mock ID3D11Device / ID3D11DeviceContext / ID3D11Texture2D to test MFCreateDXGISurfaceBuffer
+ * direct staging map (0 secondary staging texture / 0 CopySubresourceRegion) and dirty-row upload skip. */
+typedef struct { UINT Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags; } M_TEX2D_DESC;
+typedef struct { void *pData; UINT RowPitch, DepthPitch; } M_MAPPED;
+typedef struct MockD3D11Tex MockD3D11Tex;
+typedef struct MockD3D11Ctx MockD3D11Ctx;
+typedef struct MockD3D11Dev MockD3D11Dev;
+
+struct MockD3D11Tex {
+    void **vtbl;
+    LONG refs;
+    MockD3D11Dev *dev;
+    M_TEX2D_DESC desc;
+    UINT pitch;
+    int mapped;
+    int owned_heap;
+    BYTE pixels[256];
+};
+struct MockD3D11Ctx {
+    void **vtbl;
+    LONG refs;
+    int map_calls;
+    int unmap_calls;
+    int copy_calls;
+    int copy_to_tex_calls;
+    MockD3D11Tex *primary;
+};
+struct MockD3D11Dev {
+    void **vtbl;
+    LONG refs;
+    MockD3D11Ctx *ctx;
+    int create_tex_calls;
+};
+
+static const GUID M_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
+static const GUID M_IID_IUnknown        = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static void *m_tex_vtbl[16];
+static void *m_dev_vtbl[48];
+static void *m_ctx_vtbl[56];
+
+static HRESULT WINAPI m_tex_qi(void *self, REFIID iid, void **out)
+{
+    MockD3D11Tex *t = (MockD3D11Tex *)self;
+    if (IsEqualGUID(iid, &M_IID_ID3D11Texture2D) || IsEqualGUID(iid, &M_IID_IUnknown)) { t->refs++; *out = t; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI m_tex_addref(void *self) { return (ULONG)++((MockD3D11Tex *)self)->refs; }
+static ULONG WINAPI m_tex_release(void *self)
+{
+    MockD3D11Tex *t = (MockD3D11Tex *)self;
+    ULONG r = (ULONG)--t->refs;
+    if (!r && t->owned_heap) free(t);
+    return r;
+}
+static void WINAPI m_tex_getdev(void *self, void **out)
+{
+    MockD3D11Tex *t = (MockD3D11Tex *)self;
+    t->dev->refs++; *out = t->dev;
+}
+static void WINAPI m_tex_getdesc(void *self, M_TEX2D_DESC *d) { *d = ((MockD3D11Tex *)self)->desc; }
+
+static HRESULT WINAPI m_dev_qi(void *self, REFIID iid, void **out) { (void)self; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI m_dev_addref(void *self) { return (ULONG)++((MockD3D11Dev *)self)->refs; }
+static ULONG WINAPI m_dev_release(void *self) { return (ULONG)--((MockD3D11Dev *)self)->refs; }
+static HRESULT WINAPI m_dev_createtex(void *self, const M_TEX2D_DESC *d, const void *init, void **out)
+{
+    (void)init;
+    MockD3D11Dev *dev = (MockD3D11Dev *)self;
+    dev->create_tex_calls++;
+    MockD3D11Tex *nt = (MockD3D11Tex *)calloc(1, sizeof *nt);
+    nt->vtbl = m_tex_vtbl;
+    nt->refs = 1;
+    nt->dev = dev;
+    nt->desc = *d;
+    nt->pitch = dev->ctx->primary->pitch;
+    nt->owned_heap = 1;
+    *out = nt;
+    return S_OK;
+}
+static void WINAPI m_dev_getctx(void *self, void **out)
+{
+    MockD3D11Dev *dev = (MockD3D11Dev *)self;
+    dev->ctx->refs++; *out = dev->ctx;
+}
+
+static HRESULT WINAPI m_ctx_qi(void *self, REFIID iid, void **out) { (void)self; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI m_ctx_addref(void *self) { return (ULONG)++((MockD3D11Ctx *)self)->refs; }
+static ULONG WINAPI m_ctx_release(void *self) { return (ULONG)--((MockD3D11Ctx *)self)->refs; }
+static HRESULT WINAPI m_ctx_map(void *self, void *res, UINT sub, UINT mode, UINT flags, M_MAPPED *m)
+{
+    (void)sub; (void)mode; (void)flags;
+    MockD3D11Ctx *c = (MockD3D11Ctx *)self;
+    MockD3D11Tex *t = (MockD3D11Tex *)res;
+    c->map_calls++;
+    t->mapped++;
+    m->pData = t->pixels;
+    m->RowPitch = t->pitch;
+    m->DepthPitch = t->pitch * t->desc.Height;
+    return S_OK;
+}
+static void WINAPI m_ctx_unmap(void *self, void *res, UINT sub)
+{
+    (void)sub;
+    MockD3D11Ctx *c = (MockD3D11Ctx *)self;
+    MockD3D11Tex *t = (MockD3D11Tex *)res;
+    c->unmap_calls++;
+    t->mapped--;
+}
+static void WINAPI m_ctx_copy_region(void *self, void *dst, UINT dsub, UINT dx, UINT dy, UINT dz, void *src, UINT ssub, const void *box)
+{
+    (void)dsub; (void)dx; (void)dy; (void)dz; (void)ssub; (void)box;
+    MockD3D11Ctx *c = (MockD3D11Ctx *)self;
+    MockD3D11Tex *dt = (MockD3D11Tex *)dst, *st = (MockD3D11Tex *)src;
+    c->copy_calls++;
+    if (dt == c->primary) c->copy_to_tex_calls++;
+    memcpy(dt->pixels, st->pixels, sizeof dt->pixels);
+}
+
+static void test_dxgi_buffer_staging_fastpath(void)
+{
+    HMODULE mfp = GetModuleHandleA("mfplat.dll");
+    typedef HRESULT (WINAPI *fn_t)(REFIID, IUnknown *, UINT, BOOL, IMFMediaBuffer **);
+    fn_t create_dxgi_buf = mfp ? (fn_t)GetProcAddress(mfp, "MFCreateDXGISurfaceBuffer") : NULL;
+    CHECK(create_dxgi_buf != NULL);
+    if (!create_dxgi_buf) return;
+
+    memset(m_tex_vtbl, 0, sizeof m_tex_vtbl);
+    m_tex_vtbl[0] = (void *)m_tex_qi; m_tex_vtbl[1] = (void *)m_tex_addref; m_tex_vtbl[2] = (void *)m_tex_release;
+    m_tex_vtbl[3] = (void *)m_tex_getdev; m_tex_vtbl[10] = (void *)m_tex_getdesc;
+
+    memset(m_dev_vtbl, 0, sizeof m_dev_vtbl);
+    m_dev_vtbl[0] = (void *)m_dev_qi; m_dev_vtbl[1] = (void *)m_dev_addref; m_dev_vtbl[2] = (void *)m_dev_release;
+    m_dev_vtbl[5] = (void *)m_dev_createtex; m_dev_vtbl[40] = (void *)m_dev_getctx;
+
+    memset(m_ctx_vtbl, 0, sizeof m_ctx_vtbl);
+    m_ctx_vtbl[0] = (void *)m_ctx_qi; m_ctx_vtbl[1] = (void *)m_ctx_addref; m_ctx_vtbl[2] = (void *)m_ctx_release;
+    m_ctx_vtbl[14] = (void *)m_ctx_map; m_ctx_vtbl[15] = (void *)m_ctx_unmap; m_ctx_vtbl[46] = (void *)m_ctx_copy_region;
+
+    MockD3D11Ctx ctx = { m_ctx_vtbl, 1, 0, 0, 0, 0, NULL };
+    MockD3D11Dev dev = { m_dev_vtbl, 1, &ctx, 0 };
+    MockD3D11Tex tex;
+    memset(&tex, 0, sizeof tex);
+    tex.vtbl = m_tex_vtbl; tex.refs = 1; tex.dev = &dev;
+    tex.desc.Width = 4; tex.desc.Height = 3; tex.desc.MipLevels = 1; tex.desc.ArraySize = 1;
+    tex.desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; tex.desc.SampleCount = 1;
+    tex.desc.Usage = 3 /* D3D11_USAGE_STAGING */;
+    tex.desc.CPUAccessFlags = 0x30000 /* READ | WRITE */;
+    tex.pitch = 16;   /* tightly packed: 4 * 4 */
+    for (int i = 0; i < 48; i++) tex.pixels[i] = (BYTE)(0x10 + i);
+    ctx.primary = &tex;
+
+    /* 1. Staging RW texture: Lock/Unlock maps tex directly (0 CreateTexture2D, 0 CopySubresourceRegion) */
+    IMFMediaBuffer *buf = NULL;
+    CHECK(create_dxgi_buf(&M_IID_ID3D11Texture2D, (IUnknown *)&tex, 0, FALSE, &buf) == S_OK && buf);
+    if (buf) {
+        BYTE *p = NULL; DWORD mx = 0, cu = 0;
+        CHECK(IMFMediaBuffer_Lock(buf, &p, &mx, &cu) == S_OK && p == tex.pixels && mx == 48 && cu == 48);
+        CHECK(dev.create_tex_calls == 0 && ctx.copy_calls == 0 && tex.mapped == 1);
+        p[5] = 0xEE;
+        CHECK(IMFMediaBuffer_Unlock(buf) == S_OK && tex.mapped == 0);
+        CHECK(dev.create_tex_calls == 0 && ctx.copy_calls == 0 && tex.pixels[5] == 0xEE);
+        IMFMediaBuffer_Release(buf);
+    }
+
+    /* 2. Read-only staging texture: Lock2DSize(READ) maps directly; Lock2DSize(WRITE) falls back to staging */
+    tex.desc.CPUAccessFlags = 0x20000 /* READ only */;
+    dev.create_tex_calls = ctx.copy_calls = ctx.copy_to_tex_calls = 0;
+    CHECK(create_dxgi_buf(&M_IID_ID3D11Texture2D, (IUnknown *)&tex, 0, FALSE, &buf) == S_OK && buf);
+    if (buf) {
+        IMF2DBuffer2 *b2 = NULL;
+        CHECK(IMFMediaBuffer_QueryInterface(buf, &IID_IMF2DBuffer2, (void **)&b2) == S_OK && b2);
+        if (b2) {
+            BYTE *s0 = NULL, *st = NULL; LONG pitch = 0; DWORD len = 0;
+            CHECK(IMF2DBuffer2_Lock2DSize(b2, MF2DBuffer_LockFlags_Read, &s0, &pitch, &st, &len) == S_OK && s0 == tex.pixels && pitch == 16);
+            CHECK(dev.create_tex_calls == 0 && ctx.copy_calls == 0);
+            CHECK(IMF2DBuffer2_Unlock2D(b2) == S_OK && ctx.copy_calls == 0);
+
+            CHECK(IMF2DBuffer2_Lock2DSize(b2, MF2DBuffer_LockFlags_Write, &s0, &pitch, &st, &len) == S_OK && s0 != tex.pixels);
+            CHECK(dev.create_tex_calls == 1 && ctx.copy_calls == 0);
+            s0[0] = 0xAB;
+            CHECK(IMF2DBuffer2_Unlock2D(b2) == S_OK && ctx.copy_to_tex_calls == 1 && tex.pixels[0] == 0xAB);
+            IMF2DBuffer2_Release(b2);
+        }
+        IMFMediaBuffer_Release(buf);
+    }
+
+    /* 3. DEFAULT texture with padded pitch: read-only Lock/Unlock skips upload; dirty Lock/Unlock uploads */
+    tex.desc.Usage = 0 /* D3D11_USAGE_DEFAULT */;
+    tex.desc.CPUAccessFlags = 0;
+    tex.pitch = 32;   /* padded: > 16 row_bytes */
+    memset(tex.pixels, 0x33, sizeof tex.pixels);
+    dev.create_tex_calls = ctx.copy_calls = ctx.copy_to_tex_calls = 0;
+    CHECK(create_dxgi_buf(&M_IID_ID3D11Texture2D, (IUnknown *)&tex, 0, FALSE, &buf) == S_OK && buf);
+    if (buf) {
+        BYTE *p = NULL; DWORD mx = 0, cu = 0;
+        CHECK(IMFMediaBuffer_Lock(buf, &p, &mx, &cu) == S_OK && p && p != tex.pixels && p[0] == 0x33);
+        CHECK(IMFMediaBuffer_Unlock(buf) == S_OK);
+        CHECK(ctx.copy_calls == 1 && ctx.copy_to_tex_calls == 0);   /* readback only, no upload! */
+
+        CHECK(IMFMediaBuffer_Lock(buf, &p, &mx, &cu) == S_OK && p);
+        p[16] = 0x79;   /* row 1, byte 0 */
+        CHECK(IMFMediaBuffer_Unlock(buf) == S_OK);
+        CHECK(ctx.copy_to_tex_calls == 1 && tex.pixels[32] == 0x79);
+        IMFMediaBuffer_Release(buf);
+    }
+    CHECK(tex.refs == 1 && dev.refs == 1 && ctx.refs == 1);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -3569,6 +3777,7 @@ int main(int argc, char **argv)
     test_rtwq_mmcss_and_helpers();
     test_mfplat_parity();
     test_sample_copy_to_buffer_safety();
+    test_dxgi_buffer_staging_fastpath();
     if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); test_reader_unread_stream(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");

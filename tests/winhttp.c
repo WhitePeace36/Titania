@@ -123,6 +123,27 @@ static void sync_tests(void)
     WinHttpCloseHandle(c);
 
     /* connection refused */
+    /* Pooled transfer/easy-handle burst: 20 sequential GET/POST requests on one session */
+    {
+        HINTERNET cp = WinHttpConnect(s, L"127.0.0.1", port, 0);
+        CHECK(cp != NULL, "pool burst connect");
+        for (int i = 0; i < 20; i++) {
+            HINTERNET rp = get(cp, (i & 1) ? L"POST" : L"GET", (i & 1) ? L"/echo" : L"/hello");
+            if (i & 1) {
+                char msg[32]; int n = sprintf(msg, "pool-%d", i);
+                CHECK(WinHttpSendRequest(rp, L"Content-Type: text/plain", (DWORD)-1, msg, (DWORD)n, (DWORD)n, 0) &&
+                      WinHttpReceiveResponse(rp, NULL) && status_of(rp) == 200, "pool POST %d", i);
+                CHECK(read_body(rp, buf, sizeof buf) == (DWORD)n && !strcmp(buf, msg), "pool POST body %d '%s'", i, buf);
+            } else {
+                CHECK(WinHttpSendRequest(rp, NULL, 0, NULL, 0, 0, 0) &&
+                      WinHttpReceiveResponse(rp, NULL) && status_of(rp) == 200, "pool GET %d", i);
+                CHECK(read_body(rp, buf, sizeof buf) == 11 && !strcmp(buf, "hello world"), "pool GET body %d '%s'", i, buf);
+            }
+            WinHttpCloseHandle(rp);
+        }
+        WinHttpCloseHandle(cp);
+    }
+
     c = WinHttpConnect(s, L"127.0.0.1", 1, 0);
     r = get(c, L"GET", L"/");
     BOOL ok = WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL);
@@ -169,6 +190,40 @@ static void CALLBACK cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, D
         break;
     }
 }
+struct BurstCtx { HANDLE done; HANDLE closed; DWORD status; DWORD bytes; DWORD err; char buf[256]; };
+static void CALLBACK burst_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    struct BurstCtx *b = (struct BurstCtx *)ctx;
+    if (!b) return;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        if (!WinHttpReceiveResponse(h, NULL)) { b->err = GetLastError(); SetEvent(b->done); }
+        break;
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        b->status = status_of(h);
+        WinHttpQueryDataAvailable(h, NULL);
+        break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE: {
+        DWORD n = *(DWORD *)info;
+        if (!n) { SetEvent(b->done); break; }
+        DWORD cap = sizeof b->buf - b->bytes;
+        WinHttpReadData(h, b->buf + b->bytes, n < cap ? n : cap, NULL);
+        break;
+    }
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        b->bytes += len;
+        if (!len) SetEvent(b->done); else WinHttpQueryDataAvailable(h, NULL);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        b->err = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
+        SetEvent(b->done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        SetEvent(b->closed);
+        break;
+    }
+}
+
 static void async_tests(void)
 {
     done_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -194,6 +249,33 @@ static void async_tests(void)
     WinHttpCloseHandle(c2);
     WinHttpCloseHandle(c);
     WinHttpCloseHandle(s);
+
+    /* Concurrent async burst: 8 parallel requests exercising XferPool + CbPool strand multiplexing */
+    {
+        static struct BurstCtx bc[8];
+        HINTERNET sb = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+        HINTERNET cb_conn = WinHttpConnect(sb, L"127.0.0.1", port, 0);
+        HINTERNET reqs[8];
+        HANDLE devs[8], cevs[8];
+        for (int i = 0; i < 8; i++) {
+            memset(&bc[i], 0, sizeof bc[i]);
+            devs[i] = bc[i].done = CreateEventA(NULL, FALSE, FALSE, NULL);
+            cevs[i] = bc[i].closed = CreateEventA(NULL, FALSE, FALSE, NULL);
+            reqs[i] = get(cb_conn, L"GET", L"/hello");
+            WinHttpSetStatusCallback(reqs[i], burst_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+            CHECK(WinHttpSendRequest(reqs[i], NULL, 0, NULL, 0, 0, (DWORD_PTR)&bc[i]), "burst send %d", i);
+        }
+        CHECK(WaitForMultipleObjects(8, devs, TRUE, 15000) == WAIT_OBJECT_0, "burst async requests timed out");
+        for (int i = 0; i < 8; i++) {
+            CHECK(!bc[i].err && bc[i].status == 200 && bc[i].bytes == 11 && !memcmp(bc[i].buf, "hello world", 11),
+                  "burst %d: err %lu status %lu bytes %lu", i, bc[i].err, bc[i].status, bc[i].bytes);
+            WinHttpCloseHandle(reqs[i]);
+        }
+        CHECK(WaitForMultipleObjects(8, cevs, TRUE, 10000) == WAIT_OBJECT_0, "burst HANDLE_CLOSING timed out");
+        for (int i = 0; i < 8; i++) { CloseHandle(devs[i]); CloseHandle(cevs[i]); }
+        WinHttpCloseHandle(cb_conn);
+        WinHttpCloseHandle(sb);
+    }
 
     /* Audit High #9: closing a session handle while an async request is in flight must not UAF tt_http_share */
     {

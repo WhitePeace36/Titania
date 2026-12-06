@@ -2485,6 +2485,135 @@ static void test_lifetime(HMODULE xa_dll)
     test_device_loss_release(create);
 }
 
+/* Regression for unity-pitch direct decode, dynamic pitch transitions, stereo/mono send matrices,
+ * and hoisted SVF / one-pole filter loops. */
+static void test_unity_pitch_and_mix(create_t create)
+{
+    IXAudio2 *xa = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    XAUDIO2_EFFECT_DESCRIPTOR tapd = { (IUnknown *)&tap, TRUE, 2 };
+    XAUDIO2_EFFECT_CHAIN tapc = { 1, &tapd };
+    IXAudio2MasteringVoice *master = NULL;
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &master, 2, 48000, 0, NULL, &tapc, AudioCategory_GameEffects) == S_OK && master);
+    if (!master) { IXAudio2_Release(xa); return; }
+
+    /* 1. Stereo unity-pitch bit-exact passthrough (identity 2x2 send matrix) */
+    WAVEFORMATEX st_fmt = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+    IXAudio2SourceVoice *sv = NULL;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &sv, &st_fmt, XAUDIO2_VOICE_USEFILTER, 2.0f, &vcb, NULL, NULL) == S_OK && sv);
+    if (!sv) { IXAudio2_Release(xa); return; }
+    for (int i = 0; i < 4800; i++) {
+        src_f[i * 2]     = 0.25f + 0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 48000.0));
+        src_f[i * 2 + 1] = -0.25f + 0.25f * cosf((float)(2.0 * M_PI * 880.0 * i / 48000.0));
+    }
+    XAUDIO2_BUFFER b = { XAUDIO2_END_OF_STREAM, 4800 * 8, (const BYTE *)src_f, 0, 0, 0, 0, 0, (void *)0x2222 };
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL) == S_OK);
+    CHECK(IXAudio2SourceVoice_Start(sv, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 2000));
+    Sleep(30);
+    tap_stop();
+    int at = first_nonzero(tap_buf, tap_frames, 2);
+    CHECK(at >= 0);
+    int same = at >= 0;
+    for (int i = 0; same && i < 4800 && at + i < tap_frames; i++) {
+        if (tap_buf[(at + i) * 2] != src_f[i * 2] || tap_buf[(at + i) * 2 + 1] != src_f[i * 2 + 1]) same = 0;
+    }
+    CHECK(same);
+
+    /* 2. Stereo diagonal and cross-channel 2x2 matrices */
+    for (int i = 0; i < 4800; i++) { src_f[i * 2] = 0.4f; src_f[i * 2 + 1] = 0.8f; }
+    float m_cross[4] = { 0.0f, 0.5f, 0.25f, 0.0f };   /* dstL = 0.5*R = 0.4, dstR = 0.25*L = 0.1 */
+    CHECK(IXAudio2SourceVoice_SetOutputMatrix(sv, (IXAudio2Voice *)master, 2, 2, m_cross, XAUDIO2_COMMIT_NOW) == S_OK);
+    cb_reset(); tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 2000));
+    Sleep(30); tap_stop();
+    at = first_nonzero(tap_buf, tap_frames, 2);
+    CHECK(at >= 0 && at + 1000 < tap_frames);
+    if (at >= 0 && at + 1000 < tap_frames) {
+        CHECK(fabsf(tap_buf[(at + 500) * 2] - 0.4f) < 1e-5f);
+        CHECK(fabsf(tap_buf[(at + 500) * 2 + 1] - 0.1f) < 1e-5f);
+    }
+
+    float m_diag[4] = { 0.5f, 0.0f, 0.0f, 0.25f };   /* dstL = 0.2, dstR = 0.2 */
+    CHECK(IXAudio2SourceVoice_SetOutputMatrix(sv, (IXAudio2Voice *)master, 2, 2, m_diag, XAUDIO2_COMMIT_NOW) == S_OK);
+    cb_reset(); tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 2000));
+    Sleep(30); tap_stop();
+    at = first_nonzero(tap_buf, tap_frames, 2);
+    CHECK(at >= 0 && at + 1000 < tap_frames);
+    if (at >= 0 && at + 1000 < tap_frames) {
+        CHECK(fabsf(tap_buf[(at + 500) * 2] - 0.2f) < 1e-5f);
+        CHECK(fabsf(tap_buf[(at + 500) * 2 + 1] - 0.2f) < 1e-5f);
+    }
+
+    /* 3. Dynamic unity -> non-unity -> unity pitch transitions: all samples counted cleanly */
+    float m_id[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    CHECK(IXAudio2SourceVoice_SetOutputMatrix(sv, (IXAudio2Voice *)master, 2, 2, m_id, XAUDIO2_COMMIT_NOW) == S_OK);
+    XAUDIO2_BUFFER bp = { 0, 4800 * 8, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
+    XAUDIO2_VOICE_STATE st;
+    IXAudio2SourceVoice_GetState(sv, &st, 0);
+    UINT64 base = st.SamplesPlayed;
+    cb_reset();
+    for (int k = 0; k < 4; k++) CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &bp, NULL) == S_OK);
+    Sleep(50);
+    CHECK(IXAudio2SourceVoice_SetFrequencyRatio(sv, 1.5f, XAUDIO2_COMMIT_NOW) == S_OK);
+    Sleep(60);
+    CHECK(IXAudio2SourceVoice_SetFrequencyRatio(sv, 1.0f, XAUDIO2_COMMIT_NOW) == S_OK);
+    CHECK(wait_for(&n_end, 4, 3000));
+    Sleep(40);
+    IXAudio2SourceVoice_GetState(sv, &st, 0);
+    CHECK(st.SamplesPlayed - base == 4 * 4800);
+
+    /* 4. Hoisted filter types (SVF + one-pole): finite output and expected DC response */
+    int ftypes[6] = { LowPassFilter, BandPassFilter, HighPassFilter, NotchFilter, 4 /* LowPassOnePoleFilter */, 5 /* HighPassOnePoleFilter */ };
+    for (int ti = 0; ti < 6; ti++) {
+        XAUDIO2_FILTER_PARAMETERS fp = { (XAUDIO2_FILTER_TYPE)ftypes[ti], 0.25f, 1.0f };
+        CHECK(IXAudio2SourceVoice_SetFilterParameters(sv, &fp, XAUDIO2_COMMIT_NOW) == S_OK);
+        cb_reset(); tap_start();
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL) == S_OK);
+        CHECK(wait_for(&n_stream, 1, 2000));
+        Sleep(25); tap_stop();
+        int bad_nan = 0;
+        for (int i = 0; i < tap_frames * 2; i++) if (!isfinite(tap_buf[i])) { bad_nan = 1; break; }
+        CHECK(!bad_nan && tap_frames >= 4800);
+        if (tap_frames >= 4800) {
+            float end_l = tap_buf[(tap_frames - 600) * 2];
+            if (ftypes[ti] == HighPassFilter || ftypes[ti] == 5 || ftypes[ti] == BandPassFilter)
+                CHECK(fabsf(end_l) < 0.05f);   /* DC attenuated */
+        }
+    }
+    IXAudio2SourceVoice_DestroyVoice(sv);
+
+    /* 5. Mono -> stereo send matrix fast path */
+    WAVEFORMATEX mo_fmt = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 48000 * 4, 4, 32, 0 };
+    IXAudio2SourceVoice *mv = NULL;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &mv, &mo_fmt, 0, 2.0f, &vcb, NULL, NULL) == S_OK && mv);
+    if (mv) {
+        for (int i = 0; i < 4800; i++) src_f[i] = 0.5f;
+        float m12[2] = { 0.8f, 0.2f };
+        CHECK(IXAudio2SourceVoice_SetOutputMatrix(mv, (IXAudio2Voice *)master, 1, 2, m12, XAUDIO2_COMMIT_NOW) == S_OK);
+        XAUDIO2_BUFFER bm = { XAUDIO2_END_OF_STREAM, 4800 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
+        cb_reset(); tap_start();
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(mv, &bm, NULL) == S_OK);
+        CHECK(IXAudio2SourceVoice_Start(mv, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+        CHECK(wait_for(&n_stream, 1, 2000));
+        Sleep(30); tap_stop();
+        at = first_nonzero(tap_buf, tap_frames, 2);
+        CHECK(at >= 0 && at + 1000 < tap_frames);
+        if (at >= 0 && at + 1000 < tap_frames) {
+            CHECK(fabsf(tap_buf[(at + 500) * 2] - 0.4f) < 1e-5f);
+            CHECK(fabsf(tap_buf[(at + 500) * 2 + 1] - 0.1f) < 1e-5f);
+        }
+        IXAudio2SourceVoice_DestroyVoice(mv);
+    }
+    IXAudio2_Release(xa);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -2516,6 +2645,7 @@ int main(int argc, char **argv)
     if (cfx) test_xapofx(cfx);
     if (xa) test_xaudio29(xa);
     if (xa) test_starve29((create_t)GetProcAddress(xa, "XAudio2Create"));
+    if (xa) test_unity_pitch_and_mix((create_t)GetProcAddress(xa, "XAudio2Create"));
     if (xa) test_x3daudio(xa);   /* X3DAudio is part of xaudio2_8/2_9 */
     HMODULE hrtf = LoadLibraryA("hrtfapo.dll");
     CHECK(hrtf != NULL);

@@ -195,6 +195,16 @@ int main(int argc, char **argv)
         }
         const char *hello = "hello schannel";
         CHECK(roundtrip(s, &ctx, hello, (int)strlen(hello)), "short roundtrip");
+        /* Boundary record sizes through direct BIO_read EncryptMessage path (1 B .. 16384 B max record) */
+        {
+            static const int sizes[] = { 1, 17, 4096, 16384 };
+            static char rmsg[16384];
+            for (int k = 0; k < 4; k++) {
+                int n = sizes[k];
+                for (int i = 0; i < n; i++) rmsg[i] = (char)('a' + (i + k) % 26);
+                CHECK(roundtrip(s, &ctx, rmsg, n), "record size %d roundtrip", n);
+            }
+        }
         static char big[50000];
         for (int i = 0; i < (int)sizeof big; i++) big[i] = "abcdefghijklmnopqrstuvwxyz0123456789"[i % 36];
         CHECK(roundtrip(s, &ctx, big, (int)sizeof big), "50000-byte roundtrip (several records)");
