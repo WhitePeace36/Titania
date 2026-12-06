@@ -427,9 +427,18 @@ static uint32_t dib_color_count(const BITMAPINFOHEADER_ *bi)
     return 0;
 }
 
+static bool dib_bitfields_ok(const BITMAPINFOHEADER_ *bi)
+{
+    if (!bi || bi->biCompression != BI_BITFIELDS_) return true;
+    if (bi->biBitCount != 16 && bi->biBitCount != 32) return false;
+    return bi->biSize == sizeof(BITMAPINFOHEADER_) ||
+           bi->biSize >= sizeof(BITMAPINFOHEADER_) + 3u * sizeof(DWORD);
+}
+
 static size_t dib_header_bytes(const BITMAPINFOHEADER_ *bi)
 {
     if (!bi || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return 0;
+    if (!dib_bitfields_ok(bi)) return 0;
     size_t extra = 0;
     if (bi->biBitCount <= 8) {
         extra = (size_t)dib_color_count(bi) * sizeof(RGBQUAD_);
@@ -463,7 +472,7 @@ static bool convert_uncompressed_dib(const BITMAPINFOHEADER_ *biSrc, const void 
 {
     if (!biSrc || !lpSrc || !biDst || !lpDst) return false;
     if (biSrc->biCompression != BI_RGB_ && biSrc->biCompression != BI_BITFIELDS_) return false;
-    if (biSrc->biCompression == BI_BITFIELDS_ && biSrc->biBitCount != 16 && biSrc->biBitCount != 32) return false;
+    if (!dib_bitfields_ok(biSrc)) return false;
     if (biDst->biCompression != BI_RGB_) return false;
 
     uint32_t sw = 0, sh = 0, dw = 0, dh = 0;
@@ -970,15 +979,18 @@ static WINAPI LRESULT dib_driver_proc(DWORD_PTR, HANDLE, UINT msg, LPARAM lp1, L
         uint32_t iw = 0, ih = 0;
         if (!dib_image_bytes(biIn, &in_bytes, nullptr, &iw, &ih)) return ICERR_BADFORMAT_;
         if (biIn->biCompression != BI_RGB_ && biIn->biCompression != BI_BITFIELDS_) return ICERR_BADFORMAT_;
-        if (biIn->biCompression == BI_BITFIELDS_ && biIn->biBitCount != 16 && biIn->biBitCount != 32) return ICERR_BADFORMAT_;
+        if (!dib_bitfields_ok(biIn)) return ICERR_BADFORMAT_;
         if (!biOut) return ICERR_OK_;
         size_t out_bytes = 0;
         uint32_t ow = 0, oh = 0;
         if (!dib_image_bytes(biOut, &out_bytes, nullptr, &ow, &oh)) return ICERR_BADFORMAT_;
         if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_) return ICERR_BADFORMAT_;
-        if (biOut->biBitCount != 16 && biOut->biBitCount != 24 && biOut->biBitCount != 32 &&
-            !(biOut->biBitCount == biIn->biBitCount && biIn->biCompression == BI_RGB_))
-            return ICERR_BADFORMAT_;
+        if (biOut->biBitCount != 16 && biOut->biBitCount != 24 && biOut->biBitCount != 32) {
+            if (biOut->biBitCount != biIn->biBitCount || biIn->biCompression != BI_RGB_)
+                return ICERR_BADFORMAT_;
+            if (biOut->biBitCount < 8 && (biIn->biHeight < 0) != (biOut->biHeight < 0))
+                return ICERR_BADFORMAT_;
+        }
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_GET_FORMAT_:
@@ -989,6 +1001,7 @@ static WINAPI LRESULT dib_driver_proc(DWORD_PTR, HANDLE, UINT msg, LPARAM lp1, L
         uint32_t iw = 0, ih = 0;
         if (!dib_image_bytes(biIn, &in_bytes, nullptr, &iw, &ih)) return ICERR_BADFORMAT_;
         if (biIn->biCompression != BI_RGB_ && biIn->biCompression != BI_BITFIELDS_) return ICERR_BADFORMAT_;
+        if (!dib_bitfields_ok(biIn)) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         WORD out_bpp = (biIn->biBitCount == 32) ? 32 : 24;
         size_t stride = 0;
@@ -1129,6 +1142,9 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         auto *biOut = (BITMAPINFOHEADER_ *)lp2;
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih) || !is_yuv_fourcc(biIn->biCompression)) return ICERR_BADFORMAT_;
+        if (st && st->fcc && fourcc_lower(biIn->biCompression) != st->fcc) return ICERR_BADFORMAT_;
+        if ((iw & 1u) != 0) return ICERR_BADFORMAT_;
+        if (fourcc_lower(biIn->biCompression) != FCC_YUY2 && (ih & 1u) != 0) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         size_t stride = 0;
         if (!dib_stride((int32_t)iw, 24, &stride)) return ICERR_BADFORMAT_;
@@ -1263,23 +1279,70 @@ static const FfmpegCodecDesc *find_ffmpeg_desc(DWORD fcc)
 }
 
 struct FfmpegState {
+    std::mutex             mtx;
     const FfmpegCodecDesc *desc = nullptr;
     AVCodecContext        *ctx = nullptr;
     AVPacket              *pkt = nullptr;
     AVFrame               *frame = nullptr;
     SwsContext            *sws = nullptr;
-    int                    sws_w = 0, sws_h = 0, sws_src_fmt = -1, sws_dst_fmt = -1;
+    int                    sws_w = 0, sws_h = 0, sws_dst_w = 0, sws_dst_h = 0;
+    int                    sws_src_fmt = -1, sws_dst_fmt = -1;
 
     void reset_decoder()
     {
         if (sws) { av.sws_freeContext(sws); sws = nullptr; }
-        sws_w = sws_h = 0; sws_src_fmt = sws_dst_fmt = -1;
+        sws_w = sws_h = sws_dst_w = sws_dst_h = 0;
+        sws_src_fmt = sws_dst_fmt = -1;
         if (frame) { av.av_frame_free(&frame); frame = nullptr; }
         if (pkt) { av.av_packet_free(&pkt); pkt = nullptr; }
         if (ctx) { av.avcodec_free_context(&ctx); ctx = nullptr; }
     }
     ~FfmpegState() { reset_decoder(); }
 };
+
+static LRESULT ffmpeg_query_ok(const FfmpegState *st, const BITMAPINFOHEADER_ *biIn, const BITMAPINFOHEADER_ *biOut)
+{
+    if (!st || !st->desc) return ICERR_BADHANDLE_;
+    uint32_t iw = 0, ih = 0;
+    if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
+    if (fourcc_lower(biIn->biCompression) != st->desc->fcc) return ICERR_BADFORMAT_;
+    if (!biOut) return ICERR_OK_;
+    uint32_t ow = 0, oh = 0;
+    if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
+    if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_) return ICERR_BADFORMAT_;
+    if (biOut->biBitCount != 16 && biOut->biBitCount != 24 && biOut->biBitCount != 32) return ICERR_BADFORMAT_;
+    return ICERR_OK_;
+}
+
+static LRESULT ffmpeg_begin_locked(FfmpegState *st, const BITMAPINFOHEADER_ *biIn, const BITMAPINFOHEADER_ *biOut)
+{
+    LRESULT qr = ffmpeg_query_ok(st, biIn, biOut);
+    if (qr != ICERR_OK_) return qr;
+    uint32_t iw = 0, ih = 0;
+    if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
+    st->reset_decoder();
+    const AVCodec *codec = av.avcodec_find_decoder(st->desc->codec_id);
+    if (!codec) return ICERR_UNSUPPORTED_;
+    st->ctx = av.avcodec_alloc_context3(codec);
+    st->pkt = av.av_packet_alloc();
+    st->frame = av.av_frame_alloc();
+    if (!st->ctx || !st->pkt || !st->frame) { st->reset_decoder(); return ICERR_MEMORY_; }
+    st->ctx->width = (int)iw;
+    st->ctx->height = (int)ih;
+    st->ctx->bits_per_coded_sample = biIn->biBitCount;
+    if (biIn->biSize > sizeof(BITMAPINFOHEADER_) && biIn->biSize <= 65536u) {
+        size_t extra = biIn->biSize - sizeof(BITMAPINFOHEADER_);
+        st->ctx->extradata = (uint8_t *)av.av_mallocz(extra + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!st->ctx->extradata) { st->reset_decoder(); return ICERR_MEMORY_; }
+        memcpy(st->ctx->extradata, (const uint8_t *)biIn + sizeof(BITMAPINFOHEADER_), extra);
+        st->ctx->extradata_size = (int)extra;
+    }
+    if (av.avcodec_open2(st->ctx, codec, nullptr) < 0) {
+        st->reset_decoder();
+        return ICERR_ERROR_;
+    }
+    return ICERR_OK_;
+}
 
 static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1, LPARAM lp2)
 {
@@ -1320,20 +1383,8 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         copy_wstr_n(info->szDriver, 128, "msvfw32.dll");
         return (LRESULT)sizeof(ICINFO_);
     }
-    case ICM_DECOMPRESS_QUERY_: {
-        if (!st || !st->desc) return ICERR_BADHANDLE_;
-        auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
-        auto *biOut = (const BITMAPINFOHEADER_ *)lp2;
-        uint32_t iw = 0, ih = 0;
-        if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
-        if (fourcc_lower(biIn->biCompression) != st->desc->fcc) return ICERR_BADFORMAT_;
-        if (!biOut) return ICERR_OK_;
-        uint32_t ow = 0, oh = 0;
-        if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
-        if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_) return ICERR_BADFORMAT_;
-        if (biOut->biBitCount != 16 && biOut->biBitCount != 24 && biOut->biBitCount != 32) return ICERR_BADFORMAT_;
-        return ICERR_OK_;
-    }
+    case ICM_DECOMPRESS_QUERY_:
+        return ffmpeg_query_ok(st, (const BITMAPINFOHEADER_ *)lp1, (const BITMAPINFOHEADER_ *)lp2);
     case ICM_DECOMPRESS_GET_FORMAT_: {
         if (!st || !st->desc) return ICERR_BADHANDLE_;
         auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
@@ -1358,44 +1409,26 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
     }
     case ICM_DECOMPRESS_BEGIN_: {
         if (!st || !st->desc) return ICERR_BADHANDLE_;
-        if (ffmpeg_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, lp1, lp2) != ICERR_OK_)
-            return ICERR_BADFORMAT_;
-        auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
-        uint32_t iw = 0, ih = 0;
-        if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
-        st->reset_decoder();
-        const AVCodec *codec = av.avcodec_find_decoder(st->desc->codec_id);
-        if (!codec) return ICERR_UNSUPPORTED_;
-        st->ctx = av.avcodec_alloc_context3(codec);
-        st->pkt = av.av_packet_alloc();
-        st->frame = av.av_frame_alloc();
-        if (!st->ctx || !st->pkt || !st->frame) { st->reset_decoder(); return ICERR_MEMORY_; }
-        st->ctx->width = (int)iw;
-        st->ctx->height = (int)ih;
-        st->ctx->bits_per_coded_sample = biIn->biBitCount;
-        if (biIn->biSize > sizeof(BITMAPINFOHEADER_) && biIn->biSize <= 65536u) {
-            size_t extra = biIn->biSize - sizeof(BITMAPINFOHEADER_);
-            st->ctx->extradata = (uint8_t *)av.av_mallocz(extra + AV_INPUT_BUFFER_PADDING_SIZE);
-            if (!st->ctx->extradata) { st->reset_decoder(); return ICERR_MEMORY_; }
-            memcpy(st->ctx->extradata, (const uint8_t *)biIn + sizeof(BITMAPINFOHEADER_), extra);
-            st->ctx->extradata_size = (int)extra;
-        }
-        if (av.avcodec_open2(st->ctx, codec, nullptr) < 0) {
-            st->reset_decoder();
-            return ICERR_ERROR_;
-        }
-        return ICERR_OK_;
+        std::lock_guard<std::mutex> l(st->mtx);
+        return ffmpeg_begin_locked(st, (const BITMAPINFOHEADER_ *)lp1, (const BITMAPINFOHEADER_ *)lp2);
     }
     case ICM_DECOMPRESS_END_:
-        if (st) st->reset_decoder();
+        if (st) {
+            std::lock_guard<std::mutex> l(st->mtx);
+            st->reset_decoder();
+        }
         return ICERR_OK_;
     case ICM_DECOMPRESS_: {
         if (!st || !st->desc) return ICERR_BADHANDLE_;
         auto *icd = (const ICDECOMPRESS_ *)lp1;
         if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
             return ICERR_BADPARAM_;
+        std::lock_guard<std::mutex> l(st->mtx);
+        /* Always validate input and output formats (even when ctx already exists) */
+        LRESULT qr = ffmpeg_query_ok(st, icd->lpbiInput, icd->lpbiOutput);
+        if (qr != ICERR_OK_) return qr;
         if (!st->ctx) {
-            LRESULT br = ffmpeg_driver_proc(id, nullptr, ICM_DECOMPRESS_BEGIN_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput);
+            LRESULT br = ffmpeg_begin_locked(st, icd->lpbiInput, icd->lpbiOutput);
             if (br != ICERR_OK_) return br;
         }
         DWORD src_len = icd->lpbiInput->biSizeImage;
@@ -1420,12 +1453,14 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         if (r < 0 || st->frame->width <= 0 || st->frame->height <= 0) return ICERR_DONTDRAW_;
 
         if (!st->sws || st->sws_w != st->frame->width || st->sws_h != st->frame->height ||
+            st->sws_dst_w != (int)dw || st->sws_dst_h != (int)dh ||
             st->sws_src_fmt != st->frame->format || st->sws_dst_fmt != (int)dst_fmt) {
             if (st->sws) av.sws_freeContext(st->sws);
             st->sws = av.sws_getContext(st->frame->width, st->frame->height, (AVPixelFormat)st->frame->format,
                                         (int)dw, (int)dh, dst_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
             if (!st->sws) return ICERR_ERROR_;
             st->sws_w = st->frame->width; st->sws_h = st->frame->height;
+            st->sws_dst_w = (int)dw; st->sws_dst_h = (int)dh;
             st->sws_src_fmt = st->frame->format; st->sws_dst_fmt = (int)dst_fmt;
         }
 
@@ -1573,15 +1608,17 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     e->proc = proc;
     e->mod = mod;
     e->driver_name = drv_name;
+    HANDLE h = nullptr;
     {
         std::lock_guard<std::mutex> l(g_ic_lock);
-        g_next_hic += 4;
-        e->h = (HANDLE)g_next_hic;
+        if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
+        h = (HANDLE)g_next_hic;
+        e->h = h;
         g_hics.push_back(e);
     }
 
     /* Call driver lifecycle callbacks with g_ic_lock DROPPED */
-    LRESULT loaded = proc(0, e->h, DRV_LOAD_, 0, 0);
+    LRESULT loaded = proc(0, h, DRV_LOAD_, 0, 0);
     if (!loaded) {
         std::lock_guard<std::mutex> l(g_ic_lock);
         auto it = std::find(g_hics.begin(), g_hics.end(), e);
@@ -1589,7 +1626,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
         delete e;
         return nullptr;
     }
-    proc(0, e->h, DRV_ENABLE_, 0, 0);
+    proc(0, h, DRV_ENABLE_, 0, 0);
 
     ICOPEN_ ico{};
     ico.dwSize = sizeof(ico);
@@ -1597,10 +1634,10 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     ico.fccHandler = fccHandler;
     ico.dwVersion = ICVERSION_;
     ico.dwFlags = wMode;
-    DWORD_PTR drv_id = (DWORD_PTR)proc(0, e->h, DRV_OPEN_, 0, (LPARAM)&ico);
+    DWORD_PTR drv_id = (DWORD_PTR)proc(0, h, DRV_OPEN_, 0, (LPARAM)&ico);
     if (!drv_id) {
-        proc(0, e->h, DRV_DISABLE_, 0, 0);
-        proc(0, e->h, DRV_FREE_, 0, 0);
+        proc(0, h, DRV_DISABLE_, 0, 0);
+        proc(0, h, DRV_FREE_, 0, 0);
         {
             std::lock_guard<std::mutex> l(g_ic_lock);
             auto it = std::find(g_hics.begin(), g_hics.end(), e);
@@ -1615,7 +1652,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
         e->drv_id = drv_id;
         e->ready = true;
     }
-    return e->h;
+    return h;
 }
 
 static HANDLE open_dll_driver(DWORD fccType, DWORD fccHandler, UINT wMode, const std::u16string &path)
@@ -1686,7 +1723,10 @@ static CDECL DWORD tt_ICCompress(HANDLE hic, DWORD dwFlags, BITMAPINFOHEADER_ *l
 /* ================================================================== DrawDib state & table */
 
 struct DrawDibState {
+    std::recursive_mutex op_mtx;
     HANDLE               h = nullptr;
+    bool                 closing = false;
+    int                  inflight = 0;
     bool                 begun = false;
     bool                 started = false;
     DWORD                rate = 0;
@@ -1713,7 +1753,7 @@ static DrawDibState *find_dd_locked(HANDLE h)
 {
     if (!h) return nullptr;
     for (auto *d : g_dds) {
-        if (d->h == h) return d;
+        if (d->h == h && !d->closing) return d;
     }
     return nullptr;
 }
@@ -1724,6 +1764,49 @@ static void close_dd_hic(HANDLE hic, bool begun)
     if (begun) tt_ICSendMessage(hic, ICM_DECOMPRESS_END_, 0, 0);
     tt_ICClose(hic);
 }
+
+static void teardown_dd(DrawDibState *dd)
+{
+    if (!dd) return;
+    close_dd_hic(dd->hic, dd->hic_begun);
+    if (dd->own_pal && dd->hpal) {
+        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del_obj) del_obj(dd->hpal);
+    }
+    delete dd;
+}
+
+static DrawDibState *dd_acquire(HANDLE h)
+{
+    std::lock_guard<std::mutex> l(g_dd_lock);
+    DrawDibState *d = find_dd_locked(h);
+    if (!d) return nullptr;
+    d->inflight++;
+    return d;
+}
+
+static void dd_release(DrawDibState *d)
+{
+    if (!d) return;
+    bool destroy = false;
+    {
+        std::lock_guard<std::mutex> l(g_dd_lock);
+        if (--d->inflight == 0 && d->closing) {
+            auto it = std::find(g_dds.begin(), g_dds.end(), d);
+            if (it != g_dds.end()) g_dds.erase(it);
+            destroy = true;
+        }
+    }
+    if (destroy) teardown_dd(d);
+}
+
+struct DdRef {
+    DrawDibState *ptr = nullptr;
+    explicit DdRef(HANDLE h) : ptr(dd_acquire(h)) {}
+    ~DdRef() { dd_release(ptr); }
+    DdRef(const DdRef &) = delete;
+    DdRef &operator=(const DdRef &) = delete;
+};
 
 static HANDLE create_palette_from_dib(const BITMAPINFOHEADER_ *bi)
 {
@@ -1767,9 +1850,9 @@ constexpr UINT MCIWNDM_SETSPEED_      = WM_USER__ + 112;
 constexpr UINT MCIWNDM_GETSPEED_      = WM_USER__ + 113;
 constexpr UINT MCIWNDM_SETREPEAT_     = WM_USER__ + 114;
 constexpr UINT MCIWNDM_GETREPEAT_     = WM_USER__ + 115;
-constexpr UINT MCIWNDM_GETSTYLES_     = WM_USER__ + 125;
-constexpr UINT MCIWNDM_CHANGESTYLES_  = WM_USER__ + 126;
-constexpr UINT MCIWNDM_SETOWNER_      = WM_USER__ + 128;
+constexpr UINT MCIWNDM_CHANGESTYLES_  = WM_USER__ + 135;
+constexpr UINT MCIWNDM_GETSTYLES_     = WM_USER__ + 136;
+constexpr UINT MCIWNDM_SETOWNER_      = WM_USER__ + 152;
 constexpr UINT MCIWNDM_OPENA_         = WM_USER__ + 153;
 constexpr UINT MCIWNDM_SENDSTRINGW_   = WM_USER__ + 201;
 constexpr UINT MCIWNDM_GETPOSITIONW_  = WM_USER__ + 202;
@@ -1833,7 +1916,8 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (msg == WM_PAINT_) {
-        struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; } ps{};
+        struct RECT_ { LONG left, top, right, bottom; };
+        struct { HDC hdc; BOOL fErase; RECT_ rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; } ps{};
         auto begin_paint = lookup_api<HDC (WINAPI *)(HWND, void *)>("user32", "BeginPaint");
         auto end_paint = lookup_api<BOOL (WINAPI *)(HWND, const void *)>("user32", "EndPaint");
         if (begin_paint && end_paint) {
@@ -2087,10 +2171,11 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
             e->owns_hdrv = false;
             e->ready = true;
             std::lock_guard<std::mutex> l(g_ic_lock);
-            g_next_hic += 4;
-            e->h = (HANDLE)g_next_hic;
+            if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
+            HANDLE h = (HANDLE)g_next_hic;
+            e->h = h;
             g_hics.push_back(e);
-            return e->h;
+            return h;
         }
     }
 
@@ -2181,8 +2266,8 @@ static WINAPI LRESULT tt_ICGetInfo(HANDLE hic, ICINFO_ *picinfo, DWORD cb)
     memset(picinfo, 0, zero_n);
     picinfo->dwSize = (DWORD)zero_n;
     LRESULT r = tt_ICSendMessage(hic, ICM_GETINFO_, (DWORD_PTR)picinfo, (DWORD_PTR)cb);
-    if (r == ICERR_BADHANDLE_) return 0;
-    if (r > 0 && cb >= sizeof(ICINFO_)) {
+    if (r <= 0) return 0;
+    if (cb >= sizeof(ICINFO_)) {
         if (!picinfo->dwSize) picinfo->dwSize = sizeof(ICINFO_);
         if (!picinfo->fccType) picinfo->fccType = ft;
         if (!picinfo->fccHandler) picinfo->fccHandler = fh;
@@ -2322,6 +2407,7 @@ static WINAPI HANDLE tt_ICGetDisplayFormat(HANDLE hic, BITMAPINFOHEADER_ *lpbiIn
         std::vector<uint8_t> tmp((size_t)fmt_sz, 0);
         if (tt_ICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT_, (DWORD_PTR)lpbiIn, (DWORD_PTR)tmp.data()) == ICERR_OK_) {
             memcpy(lpbiOut, tmp.data(), sizeof(BITMAPINFOHEADER_));
+            lpbiOut->biSize = sizeof(BITMAPINFOHEADER_);
             return hic;
         }
     }
@@ -2554,11 +2640,17 @@ static WINAPI BOOL tt_ICCompressorChoose(HWND hwnd, UINT uiFlags, void *pvIn, vo
     return FALSE;
 }
 
+static WINAPI void tt_ICSeqCompressFrameEnd(COMPVARS_ *pc);
+
 static WINAPI BOOL tt_ICSeqCompressFrameStart(COMPVARS_ *pc, BITMAPINFO_ *lpbiIn)
 {
     if (!pc || pc->cbSize < (LONG)sizeof(COMPVARS_) || !pc->hic || !lpbiIn) return FALSE;
     size_t in_hdr_sz = dib_header_bytes(&lpbiIn->bmiHeader);
     if (!in_hdr_sz) return FALSE;
+
+    if (pc->lpbiIn || pc->lpBitsOut || pc->lpBitsPrev) {
+        tt_ICSeqCompressFrameEnd(pc);
+    }
 
     auto g_alloc = lookup_api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
     auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
@@ -2640,7 +2732,7 @@ static WINAPI void *tt_ICSeqCompressFrame(COMPVARS_ *pc, UINT uiFlags, void *lpB
 static WINAPI void tt_ICSeqCompressFrameEnd(COMPVARS_ *pc)
 {
     if (!pc) return;
-    if (pc->hic) tt_ICSendMessage(pc->hic, ICM_COMPRESS_END_, 0, 0);
+    if (pc->hic && (pc->lpbiIn || pc->lpBitsOut)) tt_ICSendMessage(pc->hic, ICM_COMPRESS_END_, 0, 0);
     auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
     if (g_free) {
         if (pc->lpbiIn) { g_free(pc->lpbiIn); pc->lpbiIn = nullptr; }
@@ -2669,40 +2761,44 @@ static WINAPI HANDLE tt_DrawDibOpen(void)
     auto *dd = new (std::nothrow) DrawDibState();
     if (!dd) return nullptr;
     std::lock_guard<std::mutex> l(g_dd_lock);
-    g_next_dd += 4;
-    dd->h = (HANDLE)g_next_dd;
+    if ((g_next_dd += 4) == 0) g_next_dd = 0x40420000u;
+    HANDLE h = (HANDLE)g_next_dd;
+    dd->h = h;
     g_dds.push_back(dd);
-    return dd->h;
+    return h;
 }
 
 static WINAPI BOOL tt_DrawDibClose(HANDLE hdd)
 {
     DrawDibState *dd = nullptr;
+    bool now = false;
     {
         std::lock_guard<std::mutex> l(g_dd_lock);
         for (auto it = g_dds.begin(); it != g_dds.end(); ++it) {
-            if ((*it)->h == hdd) { dd = *it; g_dds.erase(it); break; }
+            if ((*it)->h == hdd && !(*it)->closing) {
+                dd = *it;
+                dd->closing = true;
+                now = (dd->inflight == 0);
+                if (now) g_dds.erase(it);
+                break;
+            }
         }
     }
     if (!dd) return FALSE;
-    close_dd_hic(dd->hic, dd->hic_begun);
-    if (dd->own_pal && dd->hpal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-        if (del_obj) del_obj(dd->hpal);
-    }
-    delete dd;
+    if (now) teardown_dd(dd);
     return TRUE;
 }
 
 static WINAPI BOOL tt_DrawDibEnd(HANDLE hdd)
 {
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
     HANDLE old_hic = nullptr;
     bool old_hic_begun = false;
     HANDLE old_pal = nullptr;
     {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (!dd) return FALSE;
+        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        DrawDibState *dd = ref.ptr;
         old_hic = dd->hic; old_hic_begun = dd->hic_begun;
         dd->hic = nullptr; dd->hic_begun = false;
         if (dd->own_pal && dd->hpal) { old_pal = dd->hpal; dd->hpal = nullptr; dd->own_pal = false; }
@@ -2720,10 +2816,11 @@ static WINAPI BOOL tt_DrawDibEnd(HANDLE hdd)
     return TRUE;
 }
 
-static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BITMAPINFOHEADER_ *lpbi,
-                                   int dxSrc, int dySrc, UINT wFlags)
+static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst, BITMAPINFOHEADER_ *lpbi,
+                                 int dxSrc, int dySrc, UINT wFlags,
+                                 HANDLE *out_old_hic, bool *out_old_hic_begun, HANDLE *out_old_pal)
 {
-    if (!hdd || !lpbi) return FALSE;
+    if (!dd || !lpbi) return FALSE;
     uint32_t iw = 0, ih = 0;
     bool in_td = false;
     /* Windows DrawDib rejects negative or zero biWidth / biHeight (top-down DIBs fail) */
@@ -2751,10 +2848,10 @@ static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BI
         new_bi_out = new_bi_in;
         if (lpbi->biBitCount <= 8) new_pal = create_palette_from_dib(lpbi);
     } else {
-        /* Compressed input: locate and begin ICM decompressor outside g_dd_lock */
         BITMAPINFOHEADER_ out_bi{};
         new_hic = tt_ICGetDisplayFormat(nullptr, lpbi, &out_bi, 32, 0, 0);
         if (!new_hic) return FALSE;
+        out_bi.biSize = sizeof(BITMAPINFOHEADER_);
         if (tt_ICSendMessage(new_hic, ICM_DECOMPRESS_BEGIN_, (DWORD_PTR)lpbi, (DWORD_PTR)&out_bi) != ICERR_OK_) {
             tt_ICClose(new_hic);
             return FALSE;
@@ -2764,45 +2861,53 @@ static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BI
         memcpy(new_bi_out.data(), &out_bi, sizeof(BITMAPINFOHEADER_));
     }
 
+    *out_old_hic = dd->hic;
+    *out_old_hic_begun = dd->hic_begun;
+    dd->hic = new_hic;
+    dd->hic_begun = new_hic_begun;
+    if (new_pal) {
+        if (dd->own_pal && dd->hpal) *out_old_pal = dd->hpal;
+        if (!dd->hpal || dd->own_pal) {
+            dd->hpal = new_pal;
+            dd->own_pal = true;
+            new_pal = nullptr;
+        }
+    }
+    if (new_pal) {
+        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del_obj) del_obj(new_pal);
+    }
+    dd->hdc = hdc;
+    dd->dxDst = dxDst; dd->dyDst = dyDst;
+    dd->dxSrc = dxSrc; dd->dySrc = dySrc;
+    dd->begin_flags = wFlags;
+    dd->bi_in_buf = std::move(new_bi_in);
+    dd->bi_out_buf = std::move(new_bi_out);
+    dd->has_frame = false;
+    dd->begun = true;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BITMAPINFOHEADER_ *lpbi,
+                                   int dxSrc, int dySrc, UINT wFlags)
+{
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
     HANDLE old_hic = nullptr;
     bool old_hic_begun = false;
     HANDLE old_pal = nullptr;
-    bool found = false;
+    BOOL ok = FALSE;
     {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (dd) {
-            found = true;
-            old_hic = dd->hic; old_hic_begun = dd->hic_begun;
-            dd->hic = new_hic; dd->hic_begun = new_hic_begun;
-            new_hic = nullptr; new_hic_begun = false;
-            if (new_pal) {
-                if (dd->own_pal && dd->hpal) old_pal = dd->hpal;
-                if (!dd->hpal || dd->own_pal) {
-                    dd->hpal = new_pal;
-                    dd->own_pal = true;
-                    new_pal = nullptr;
-                }
-            }
-            dd->hdc = hdc;
-            dd->dxDst = dxDst; dd->dyDst = dyDst;
-            dd->dxSrc = dxSrc; dd->dySrc = dySrc;
-            dd->begin_flags = wFlags;
-            dd->bi_in_buf = std::move(new_bi_in);
-            dd->bi_out_buf = std::move(new_bi_out);
-            dd->has_frame = false;
-            dd->begun = true;
-        }
+        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        ok = drawdib_begin_locked(ref.ptr, hdc, dxDst, dyDst, lpbi, dxSrc, dySrc, wFlags,
+                                  &old_hic, &old_hic_begun, &old_pal);
     }
-
     close_dd_hic(old_hic, old_hic_begun);
-    close_dd_hic(new_hic, new_hic_begun);
-    auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-    if (del_obj) {
-        if (old_pal) del_obj(old_pal);
-        if (new_pal) del_obj(new_pal);
+    if (old_pal) {
+        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del_obj) del_obj(old_pal);
     }
-    return found ? TRUE : FALSE;
+    return ok;
 }
 
 static bool dib_headers_differ(const std::vector<uint8_t> &saved, const BITMAPINFOHEADER_ *cur)
@@ -2818,201 +2923,187 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                                   BITMAPINFOHEADER_ *lpbi, void *lpBits, int xSrc, int ySrc,
                                   int dxSrc, int dySrc, UINT wFlags)
 {
-    if (!hdd) return FALSE;
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
     int64_t t_start = monotonic_ms();
 
-    /* DDF_UPDATE: redraw the cached frame onto hdc */
-    if (wFlags & DDF_UPDATE_) {
-        std::vector<uint8_t> bi_copy;
-        std::vector<uint8_t> bits_copy;
-        HANDLE hpal = nullptr;
-        int eff_dxDst = dxDst, eff_dyDst = dyDst, eff_dxSrc = dxSrc, eff_dySrc = dySrc;
-        {
-            std::lock_guard<std::mutex> l(g_dd_lock);
-            DrawDibState *dd = find_dd_locked(hdd);
-            if (!dd || !dd->has_frame || dd->frame_buf.empty() || dd->bi_out_buf.size() < sizeof(BITMAPINFOHEADER_))
-                return FALSE;
-            if (!hdc) hdc = dd->hdc;
-            if (!hdc) return FALSE;
-            if (eff_dxDst <= 0) eff_dxDst = dd->dxDst;
-            if (eff_dyDst <= 0) eff_dyDst = dd->dyDst;
-            if (eff_dxSrc <= 0) eff_dxSrc = dd->dxSrc;
-            if (eff_dySrc <= 0) eff_dySrc = dd->dySrc;
-            hpal = dd->hpal;
-            bi_copy = dd->bi_out_buf;
-            bits_copy = dd->frame_buf;
-        }
-        auto *out_bi = (const BITMAPINFOHEADER_ *)bi_copy.data();
-        if (eff_dxSrc <= 0) eff_dxSrc = out_bi->biWidth;
-        if (eff_dySrc <= 0) eff_dySrc = out_bi->biHeight;
-        if (eff_dxDst <= 0) eff_dxDst = eff_dxSrc;
-        if (eff_dyDst <= 0) eff_dyDst = eff_dySrc;
-        if (hpal) {
-            auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
-            auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
-            if (sel_pal) sel_pal(hdc, hpal, (wFlags & DDF_BACKGROUNDPAL_) != 0);
-            if (real_pal) real_pal(hdc);
-        }
-        auto stretch_dib = lookup_api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD)>("gdi32", "StretchDIBits");
-        if (!stretch_dib) return FALSE;
-        int64_t gdi_y64 = (int64_t)out_bi->biHeight - (int64_t)ySrc - (int64_t)eff_dySrc;
-        if (gdi_y64 < INT_MIN || gdi_y64 > INT_MAX) return FALSE;
-        int lines = stretch_dib(hdc, xDst, yDst, eff_dxDst, eff_dyDst, xSrc, (int)gdi_y64, eff_dxSrc, eff_dySrc,
-                                bits_copy.data(), out_bi, DIB_RGB_COLORS_, SRCCOPY_);
-        return lines > 0 ? TRUE : FALSE;
-    }
+    HANDLE old_hic = nullptr;
+    bool old_hic_begun = false;
+    HANDLE old_pal = nullptr;
+    BOOL result = FALSE;
 
-    /* Check if we need DrawDibBegin */
-    bool need_begin = false;
-    std::vector<uint8_t> saved_bi_in;
     {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (!dd) return FALSE;
-        if (!hdc && (wFlags & DDF_SAME_HDC_)) hdc = dd->hdc;
-        if (!lpbi && dd->begun) saved_bi_in = dd->bi_in_buf;
-        else if (lpbi && (!dd->begun || !(wFlags & DDF_SAME_DRAW_) || dib_headers_differ(dd->bi_in_buf, lpbi)))
-            need_begin = true;
-    }
+        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        DrawDibState *dd = ref.ptr;
 
-    BITMAPINFOHEADER_ *eff_bi = lpbi ? lpbi : (saved_bi_in.size() >= sizeof(BITMAPINFOHEADER_) ? (BITMAPINFOHEADER_ *)saved_bi_in.data() : nullptr);
-    if (!eff_bi) return FALSE;
-
-    uint32_t iw = 0, ih = 0;
-    bool in_td = false;
-    if (!dib_dims(eff_bi, &iw, &ih, &in_td) || in_td) return FALSE;
-
-    if (dxSrc == -1 || dxSrc == 0) dxSrc = (int)iw;
-    if (dySrc == -1 || dySrc == 0) dySrc = (int)ih;
-    if (dxDst == -1) dxDst = dxSrc;
-    if (dyDst == -1) dyDst = dySrc;
-    if (dxSrc < 0 || dySrc < 0 || dxDst < 0 || dyDst < 0) return FALSE;
-
-    if (need_begin) {
-        if (!tt_DrawDibBegin(hdd, hdc, dxDst, dyDst, eff_bi, dxSrc, dySrc, wFlags)) return FALSE;
-    }
-
-    if (!lpBits) {
-        size_t hsz = dib_header_bytes(eff_bi);
-        if (!hsz) return FALSE;
-        lpBits = (uint8_t *)eff_bi + hsz;
-    }
-
-    /* Snapshot state needed for decompression / blitting */
-    HANDLE hic = nullptr;
-    HANDLE hpal = nullptr;
-    std::vector<uint8_t> out_bi_buf;
-    {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (!dd || dd->bi_out_buf.size() < sizeof(BITMAPINFOHEADER_)) return FALSE;
-        if (!hdc) hdc = dd->hdc;
-        hic = dd->hic;
-        hpal = dd->hpal;
-        out_bi_buf = dd->bi_out_buf;
-        /* Keep latest color table if uncompressed 8bpp palette changed in-place */
-        if (!hic && lpbi) {
-            size_t hsz = dib_header_bytes(lpbi);
-            if (hsz) {
-                out_bi_buf.resize(hsz);
-                memcpy(out_bi_buf.data(), lpbi, hsz);
-                dd->bi_out_buf = out_bi_buf;
-            }
-        }
-        dd->dxDst = dxDst; dd->dyDst = dyDst;
-        dd->dxSrc = dxSrc; dd->dySrc = dySrc;
-        if (hdc) dd->hdc = hdc;
-    }
-
-    auto *out_bi = (BITMAPINFOHEADER_ *)out_bi_buf.data();
-    size_t out_img_bytes = 0;
-    if (!dib_image_bytes(out_bi, &out_img_bytes)) return FALSE;
-
-    std::vector<uint8_t> frame(out_img_bytes);
-    int64_t t_decomp = 0;
-    if (hic) {
-        int64_t td0 = monotonic_ms();
-        DWORD ic_flags = 0;
-        if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
-        if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
-        DWORD dr = tt_ICDecompress(hic, ic_flags, eff_bi, lpBits, out_bi, frame.data());
-        t_decomp = monotonic_ms() - td0;
-        if (dr != ICERR_OK_) return FALSE;
-    } else {
-        memcpy(frame.data(), lpBits, out_img_bytes);
-    }
-
-    /* Save buffered frame for DDF_UPDATE and DrawDibGetBuffer */
-    {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (dd) {
-            dd->frame_buf = frame;
-            dd->has_frame = true;
-        }
-    }
-
-    if (wFlags & DDF_DONTDRAW_) {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (dd) {
-            dd->timing.timeCount++;
-            dd->timing.timeDecompress += (LONG)t_decomp;
-            dd->timing.timeDraw += (LONG)(monotonic_ms() - t_start);
-        }
-        return TRUE;
-    }
-
-    if (!hdc) return FALSE;
-    if (dxDst == 0 || dyDst == 0) return TRUE;
-
-    if (hpal) {
         auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
         auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
-        if (sel_pal) sel_pal(hdc, hpal, (wFlags & DDF_BACKGROUNDPAL_) != 0);
-        if (real_pal) real_pal(hdc);
-    }
+        auto stretch_dib = lookup_api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD)>("gdi32", "StretchDIBits");
+        auto set_stretch = lookup_api<int (WINAPI *)(HDC, int)>("gdi32", "SetStretchBltMode");
 
-    int old_stretch = 0;
-    auto set_stretch = lookup_api<int (WINAPI *)(HDC, int)>("gdi32", "SetStretchBltMode");
-    if ((wFlags & DDF_HALFTONE_) && set_stretch) old_stretch = set_stretch(hdc, HALFTONE_);
+        /* DDF_UPDATE: redraw the cached frame onto hdc */
+        if (wFlags & DDF_UPDATE_) {
+            if (!dd->has_frame || dd->frame_buf.empty() || dd->bi_out_buf.size() < sizeof(BITMAPINFOHEADER_))
+                return FALSE;
+            if (!hdc) hdc = dd->hdc;
+            if (!hdc || !stretch_dib) return FALSE;
+            int eff_dxDst = dxDst > 0 ? dxDst : dd->dxDst;
+            int eff_dyDst = dyDst > 0 ? dyDst : dd->dyDst;
+            int eff_dxSrc = dxSrc > 0 ? dxSrc : dd->dxSrc;
+            int eff_dySrc = dySrc > 0 ? dySrc : dd->dySrc;
+            auto *out_bi = (const BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
+            if (eff_dxSrc <= 0) eff_dxSrc = out_bi->biWidth;
+            if (eff_dySrc <= 0) eff_dySrc = out_bi->biHeight;
+            if (eff_dxDst <= 0) eff_dxDst = eff_dxSrc;
+            if (eff_dyDst <= 0) eff_dyDst = eff_dySrc;
+            int64_t gdi_y64 = (int64_t)out_bi->biHeight - (int64_t)ySrc - (int64_t)eff_dySrc;
+            if (gdi_y64 < INT_MIN || gdi_y64 > INT_MAX) return FALSE;
 
-    int64_t tb0 = monotonic_ms();
-    auto stretch_dib = lookup_api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD)>("gdi32", "StretchDIBits");
-    if (!stretch_dib) return FALSE;
-    /* DrawDib ySrc is top-down; StretchDIBits ySrc for bottom-up DIB is measured from the bottom */
-    int64_t gdi_y64 = (int64_t)out_bi->biHeight - (int64_t)ySrc - (int64_t)dySrc;
-    if (gdi_y64 < INT_MIN || gdi_y64 > INT_MAX) {
-        if ((wFlags & DDF_HALFTONE_) && set_stretch && old_stretch) set_stretch(hdc, old_stretch);
-        return FALSE;
-    }
-    int lines = stretch_dib(hdc, xDst, yDst, dxDst, dyDst, xSrc, (int)gdi_y64, dxSrc, dySrc,
-                            frame.data(), out_bi, DIB_RGB_COLORS_, SRCCOPY_);
-    int64_t t_blt = monotonic_ms() - tb0;
-
-    if ((wFlags & DDF_HALFTONE_) && set_stretch && old_stretch) set_stretch(hdc, old_stretch);
-
-    if (lines <= 0) return FALSE;
-
-    {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (dd) {
-            dd->timing.timeCount++;
-            dd->timing.timeDecompress += (LONG)t_decomp;
-            dd->timing.timeBlt += (LONG)t_blt;
-            dd->timing.timeDraw += (LONG)(monotonic_ms() - t_start);
+            HANDLE prev_dc_pal = nullptr;
+            if (dd->hpal && sel_pal) {
+                prev_dc_pal = sel_pal(hdc, dd->hpal, (wFlags & DDF_BACKGROUNDPAL_) != 0);
+                if (real_pal) real_pal(hdc);
+            }
+            int lines = stretch_dib(hdc, xDst, yDst, eff_dxDst, eff_dyDst, xSrc, (int)gdi_y64, eff_dxSrc, eff_dySrc,
+                                    dd->frame_buf.data(), out_bi, DIB_RGB_COLORS_, SRCCOPY_);
+            if (prev_dc_pal && sel_pal) sel_pal(hdc, prev_dc_pal, TRUE);
+            return lines > 0 ? TRUE : FALSE;
         }
+
+        if (!hdc && (wFlags & DDF_SAME_HDC_)) hdc = dd->hdc;
+
+        bool need_begin = false;
+        BITMAPINFOHEADER_ *eff_bi = lpbi;
+        if (!eff_bi) {
+            if (!dd->begun || dd->bi_in_buf.size() < sizeof(BITMAPINFOHEADER_)) return FALSE;
+            eff_bi = (BITMAPINFOHEADER_ *)dd->bi_in_buf.data();
+        } else if (!dd->begun || !(wFlags & DDF_SAME_DRAW_) || dib_headers_differ(dd->bi_in_buf, lpbi)) {
+            need_begin = true;
+        }
+
+        uint32_t iw = 0, ih = 0;
+        bool in_td = false;
+        if (!dib_dims(eff_bi, &iw, &ih, &in_td) || in_td) return FALSE;
+
+        if (dxSrc == -1 || dxSrc == 0) dxSrc = (int)iw;
+        if (dySrc == -1 || dySrc == 0) dySrc = (int)ih;
+        if (dxDst == -1) dxDst = dxSrc;
+        if (dyDst == -1) dyDst = dySrc;
+        if (dxSrc < 0 || dySrc < 0 || dxDst < 0 || dyDst < 0) return FALSE;
+
+        if (!lpBits) {
+            /* Packed DIB convention applies ONLY when caller passed lpbi; never read past header-only dd->bi_in_buf! */
+            if (!lpbi) return FALSE;
+            size_t hsz = dib_header_bytes(lpbi);
+            if (!hsz) return FALSE;
+            lpBits = (uint8_t *)lpbi + hsz;
+        }
+
+        if (need_begin) {
+            if (!drawdib_begin_locked(dd, hdc, dxDst, dyDst, lpbi, dxSrc, dySrc, wFlags,
+                                      &old_hic, &old_hic_begun, &old_pal))
+                return FALSE;
+        }
+
+        do {
+            if (dd->bi_out_buf.size() < sizeof(BITMAPINFOHEADER_)) break;
+            if (!hdc) hdc = dd->hdc;
+            if (!dd->hic && lpbi) {
+                size_t hsz = dib_header_bytes(lpbi);
+                if (hsz) {
+                    dd->bi_out_buf.resize(hsz);
+                    memcpy(dd->bi_out_buf.data(), lpbi, hsz);
+                }
+            }
+            dd->dxDst = dxDst; dd->dyDst = dyDst;
+            dd->dxSrc = dxSrc; dd->dySrc = dySrc;
+            if (hdc) dd->hdc = hdc;
+
+            auto *out_bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
+            size_t out_img_bytes = 0;
+            if (!dib_image_bytes(out_bi, &out_img_bytes)) break;
+
+            std::vector<uint8_t> frame(out_img_bytes);
+            int64_t t_decomp = 0;
+            if (dd->hic) {
+                int64_t td0 = monotonic_ms();
+                DWORD ic_flags = 0;
+                if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
+                if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
+                DWORD dr = tt_ICDecompress(dd->hic, ic_flags, eff_bi, lpBits, out_bi, frame.data());
+                t_decomp = monotonic_ms() - td0;
+                if (dr == (DWORD)ICERR_DONTDRAW_) {
+                    dd->timing.timeCount++;
+                    dd->timing.timeDecompress += (LONG)t_decomp;
+                    dd->timing.timeDraw += (LONG)(monotonic_ms() - t_start);
+                    result = TRUE;
+                    break;
+                }
+                if (dr != ICERR_OK_) break;
+            } else {
+                memcpy(frame.data(), lpBits, out_img_bytes);
+            }
+
+            dd->frame_buf = std::move(frame);
+            dd->has_frame = true;
+
+            if (wFlags & DDF_DONTDRAW_) {
+                dd->timing.timeCount++;
+                dd->timing.timeDecompress += (LONG)t_decomp;
+                dd->timing.timeDraw += (LONG)(monotonic_ms() - t_start);
+                result = TRUE;
+                break;
+            }
+
+            if (!hdc) break;
+            if (dxDst == 0 || dyDst == 0) { result = TRUE; break; }
+            if (!stretch_dib) break;
+
+            int64_t gdi_y64 = (int64_t)out_bi->biHeight - (int64_t)ySrc - (int64_t)dySrc;
+            if (gdi_y64 < INT_MIN || gdi_y64 > INT_MAX) break;
+
+            HANDLE prev_dc_pal = nullptr;
+            if (dd->hpal && sel_pal) {
+                prev_dc_pal = sel_pal(hdc, dd->hpal, (wFlags & DDF_BACKGROUNDPAL_) != 0);
+                if (real_pal) real_pal(hdc);
+            }
+            int old_stretch = 0;
+            if ((wFlags & DDF_HALFTONE_) && set_stretch) old_stretch = set_stretch(hdc, HALFTONE_);
+
+            int64_t tb0 = monotonic_ms();
+            int lines = stretch_dib(hdc, xDst, yDst, dxDst, dyDst, xSrc, (int)gdi_y64, dxSrc, dySrc,
+                                    dd->frame_buf.data(), out_bi, DIB_RGB_COLORS_, SRCCOPY_);
+            int64_t t_blt = monotonic_ms() - tb0;
+
+            if ((wFlags & DDF_HALFTONE_) && set_stretch && old_stretch) set_stretch(hdc, old_stretch);
+            if (prev_dc_pal && sel_pal) sel_pal(hdc, prev_dc_pal, TRUE);
+
+            if (lines > 0) {
+                dd->timing.timeCount++;
+                dd->timing.timeDecompress += (LONG)t_decomp;
+                dd->timing.timeBlt += (LONG)t_blt;
+                dd->timing.timeDraw += (LONG)(monotonic_ms() - t_start);
+                result = TRUE;
+            }
+        } while (0);
     }
-    return TRUE;
+
+    close_dd_hic(old_hic, old_hic_begun);
+    if (old_pal) {
+        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del_obj) del_obj(old_pal);
+    }
+    return result;
 }
 
 static WINAPI void *tt_DrawDibGetBuffer(HANDLE hdd, BITMAPINFOHEADER_ *lpbi, DWORD dwSize, DWORD dwFlags)
 {
     (void)dwFlags;
-    std::lock_guard<std::mutex> l(g_dd_lock);
-    DrawDibState *dd = find_dd_locked(hdd);
-    if (!dd || !dd->has_frame || dd->frame_buf.empty()) return nullptr;
+    DdRef ref(hdd);
+    if (!ref.ptr) return nullptr;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    DrawDibState *dd = ref.ptr;
+    if (!dd->has_frame || dd->frame_buf.empty()) return nullptr;
     if (lpbi && dwSize >= sizeof(BITMAPINFOHEADER_) && !dd->bi_out_buf.empty()) {
         size_t n = std::min<size_t>(dwSize, dd->bi_out_buf.size());
         memcpy(lpbi, dd->bi_out_buf.data(), n);
@@ -3022,18 +3113,20 @@ static WINAPI void *tt_DrawDibGetBuffer(HANDLE hdd, BITMAPINFOHEADER_ *lpbi, DWO
 
 static WINAPI HANDLE tt_DrawDibGetPalette(HANDLE hdd)
 {
-    std::lock_guard<std::mutex> l(g_dd_lock);
-    DrawDibState *dd = find_dd_locked(hdd);
-    return dd ? dd->hpal : nullptr;
+    DdRef ref(hdd);
+    if (!ref.ptr) return nullptr;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    return ref.ptr->hpal;
 }
 
 static WINAPI BOOL tt_DrawDibSetPalette(HANDLE hdd, HANDLE hpal)
 {
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
     HANDLE old_pal = nullptr;
     {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (!dd) return FALSE;
+        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        DrawDibState *dd = ref.ptr;
         if (dd->own_pal && dd->hpal && dd->hpal != hpal) old_pal = dd->hpal;
         dd->hpal = hpal;
         dd->own_pal = false;
@@ -3048,29 +3141,26 @@ static WINAPI BOOL tt_DrawDibSetPalette(HANDLE hdd, HANDLE hpal)
 static WINAPI BOOL tt_DrawDibChangePalette(HANDLE hdd, int iStart, int iLen, PALETTEENTRY_ *lppe)
 {
     if (!hdd || !lppe || iStart < 0 || iLen < 0 || iStart > 256 || iLen > 256 - iStart) return FALSE;
-    HANDLE hpal = nullptr;
-    {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (!dd) return FALSE;
-        hpal = dd->hpal;
-        if (dd->bi_out_buf.size() >= sizeof(BITMAPINFOHEADER_)) {
-            auto *bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
-            if (bi->biBitCount <= 8) {
-                size_t avail = (dd->bi_out_buf.size() - bi->biSize) / sizeof(RGBQUAD_);
-                auto *q = (RGBQUAD_ *)(dd->bi_out_buf.data() + bi->biSize);
-                for (int i = 0; i < iLen && (size_t)(iStart + i) < avail; i++) {
-                    q[iStart + i].rgbRed = lppe[i].peRed;
-                    q[iStart + i].rgbGreen = lppe[i].peGreen;
-                    q[iStart + i].rgbBlue = lppe[i].peBlue;
-                    q[iStart + i].rgbReserved = 0;
-                }
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    DrawDibState *dd = ref.ptr;
+    if (dd->bi_out_buf.size() >= sizeof(BITMAPINFOHEADER_)) {
+        auto *bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
+        if (bi->biBitCount <= 8 && bi->biSize >= sizeof(BITMAPINFOHEADER_) && bi->biSize <= dd->bi_out_buf.size()) {
+            size_t avail = (dd->bi_out_buf.size() - bi->biSize) / sizeof(RGBQUAD_);
+            auto *q = (RGBQUAD_ *)(dd->bi_out_buf.data() + bi->biSize);
+            for (int i = 0; i < iLen && (size_t)(iStart + i) < avail; i++) {
+                q[iStart + i].rgbRed = lppe[i].peRed;
+                q[iStart + i].rgbGreen = lppe[i].peGreen;
+                q[iStart + i].rgbBlue = lppe[i].peBlue;
+                q[iStart + i].rgbReserved = 0;
             }
         }
     }
-    if (hpal && iLen > 0) {
+    if (dd->hpal && iLen > 0) {
         auto set_pal = lookup_api<UINT (WINAPI *)(HANDLE, UINT, UINT, const void *)>("gdi32", "SetPaletteEntries");
-        if (set_pal) set_pal(hpal, (UINT)iStart, (UINT)iLen, lppe);
+        if (set_pal) set_pal(dd->hpal, (UINT)iStart, (UINT)iLen, lppe);
     }
     return TRUE;
 }
@@ -3078,47 +3168,43 @@ static WINAPI BOOL tt_DrawDibChangePalette(HANDLE hdd, int iStart, int iLen, PAL
 static WINAPI UINT tt_DrawDibRealize(HANDLE hdd, HDC hdc, BOOL fBackground)
 {
     if (!hdd || !hdc) return 0;
-    HANDLE hpal = nullptr;
-    {
-        std::lock_guard<std::mutex> l(g_dd_lock);
-        DrawDibState *dd = find_dd_locked(hdd);
-        if (!dd) return 0;
-        hpal = dd->hpal;
-    }
-    if (!hpal) return 0;
+    DdRef ref(hdd);
+    if (!ref.ptr) return 0;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    if (!ref.ptr->hpal) return 0;
     auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
     auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
-    if (sel_pal) sel_pal(hdc, hpal, fBackground);
+    if (sel_pal) sel_pal(hdc, ref.ptr->hpal, fBackground);
     return real_pal ? real_pal(hdc) : 0;
 }
 
 static WINAPI BOOL tt_DrawDibStart(HANDLE hdd, DWORD rate)
 {
-    std::lock_guard<std::mutex> l(g_dd_lock);
-    DrawDibState *dd = find_dd_locked(hdd);
-    if (!dd) return FALSE;
-    dd->started = true;
-    dd->rate = rate;
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    ref.ptr->started = true;
+    ref.ptr->rate = rate;
     return TRUE;
 }
 
 static WINAPI BOOL tt_DrawDibStop(HANDLE hdd)
 {
-    std::lock_guard<std::mutex> l(g_dd_lock);
-    DrawDibState *dd = find_dd_locked(hdd);
-    if (!dd) return FALSE;
-    dd->started = false;
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    ref.ptr->started = false;
     return TRUE;
 }
 
 static WINAPI BOOL tt_DrawDibTime(HANDLE hdd, DRAWDIBTIME_ *lpddtime)
 {
     if (!lpddtime) return FALSE;
-    std::lock_guard<std::mutex> l(g_dd_lock);
-    DrawDibState *dd = find_dd_locked(hdd);
-    if (!dd) return FALSE;
-    *lpddtime = dd->timing;
-    dd->timing = {};
+    DdRef ref(hdd);
+    if (!ref.ptr) return FALSE;
+    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    *lpddtime = ref.ptr->timing;
+    ref.ptr->timing = {};
     return TRUE;
 }
 
@@ -3137,7 +3223,7 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
     if (!biDst || !lpDst || !biSrc || !lpSrc) return;
     if (biDst->biCompression != BI_RGB_ || biSrc->biCompression != BI_RGB_) return;
     if (biDst->biBitCount != biSrc->biBitCount) return;
-    if (biDst->biBitCount != 8 && biDst->biBitCount != 24 && biDst->biBitCount != 32) return;
+    if (biDst->biBitCount != 8 && biDst->biBitCount != 16 && biDst->biBitCount != 24 && biDst->biBitCount != 32) return;
     if (DstXE <= 0 || DstYE <= 0 || SrcXE <= 0 || SrcYE <= 0) return;
 
     size_t src_bytes = 0, dst_bytes = 0, src_stride = 0, dst_stride = 0;
@@ -3151,20 +3237,25 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
     const uint8_t *sbase = (const uint8_t *)lpSrc;
     uint8_t *dbase = (uint8_t *)lpDst;
 
-    for (int dy = 0; dy < DstYE; dy++) {
-        int64_t out_y = (int64_t)DstY + dy;
-        if (out_y < 0 || (uint64_t)out_y >= dh) continue;
-        int64_t sy = (int64_t)SrcY + ((int64_t)dy * SrcYE) / DstYE;
+    /* Clamp destination loops to visible [0, dw) x [0, dh) so huge extents cannot hang */
+    int64_t dy_start = std::max<int64_t>(0, -(int64_t)DstY);
+    int64_t dy_end   = std::min<int64_t>(DstYE, (int64_t)dh - (int64_t)DstY);
+    int64_t dx_start = std::max<int64_t>(0, -(int64_t)DstX);
+    int64_t dx_end   = std::min<int64_t>(DstXE, (int64_t)dw - (int64_t)DstX);
+    if (dy_start >= dy_end || dx_start >= dx_end) return;
+
+    for (int64_t dy = dy_start; dy < dy_end; dy++) {
+        uint32_t out_y = (uint32_t)((int64_t)DstY + dy);
+        int64_t sy = (int64_t)SrcY + (dy * (int64_t)SrcYE) / (int64_t)DstYE;
         if (sy < 0 || (uint64_t)sy >= sh) continue;
         uint32_t src_row_idx = src_td ? (uint32_t)sy : (sh - 1u - (uint32_t)sy);
-        uint32_t dst_row_idx = dst_td ? (uint32_t)out_y : (dh - 1u - (uint32_t)out_y);
+        uint32_t dst_row_idx = dst_td ? out_y : (dh - 1u - out_y);
         const uint8_t *srow = sbase + (size_t)src_row_idx * src_stride;
         uint8_t *drow = dbase + (size_t)dst_row_idx * dst_stride;
 
-        for (int dx = 0; dx < DstXE; dx++) {
-            int64_t out_x = (int64_t)DstX + dx;
-            if (out_x < 0 || (uint64_t)out_x >= dw) continue;
-            int64_t sx = (int64_t)SrcX + ((int64_t)dx * SrcXE) / DstXE;
+        for (int64_t dx = dx_start; dx < dx_end; dx++) {
+            uint32_t out_x = (uint32_t)((int64_t)DstX + dx);
+            int64_t sx = (int64_t)SrcX + (dx * (int64_t)SrcXE) / (int64_t)DstXE;
             if (sx < 0 || (uint64_t)sx >= sw) continue;
             memcpy(drow + (size_t)out_x * bpp, srow + (size_t)sx * bpp, bpp);
         }
