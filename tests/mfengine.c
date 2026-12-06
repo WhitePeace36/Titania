@@ -2044,9 +2044,12 @@ static void WINAPI mfp_on_event(IMFPMediaPlayerCallback *i, MFP_EVENT_HEADER *hd
     LeaveCriticalSection(&cb->cs);
 
     if (do_shut && hdr->pMediaPlayer) {
+        /* C1 regression: AddRef/Release on hdr->pMediaPlayer inside callback must be safe */
+        IMFPMediaPlayer_AddRef(hdr->pMediaPlayer);
         IMFPMediaPlayer_GetState(hdr->pMediaPlayer, &cb->reentrant_state_before);
         cb->reentrant_shutdown_hr = IMFPMediaPlayer_Shutdown(hdr->pMediaPlayer);
         IMFPMediaPlayer_GetState(hdr->pMediaPlayer, &cb->reentrant_state_after);
+        IMFPMediaPlayer_Release(hdr->pMediaPlayer);
     }
     SetEvent(cb->signal);
 }
@@ -2364,6 +2367,13 @@ static void test_mfplay(void)
             CHECK(cur == item);
             if (cur) IMFPMediaItem_Release(cur);
 
+            /* H1 + H2 regressions: GetNativeVideoSize & GetIdealVideoSize on audio-only item (no double-release / unlock-after-free) */
+            {
+                SIZE sz1 = { 0 }, sz2 = { 0 };
+                CHECKHR(IMFPMediaPlayer_GetNativeVideoSize(p, &sz1, &sz2), MF_E_NOT_FOUND);
+                CHECKHR(IMFPMediaPlayer_GetIdealVideoSize(p, &sz1, &sz2), MF_E_NOT_FOUND);
+            }
+
             /* Duration, Volume, Mute, Balance, Rate, Video/Effect properties */
             CHECKHR(IMFPMediaPlayer_GetDuration(p, &MFP_POSITIONTYPE_100NS, &pv), S_OK);
             CHECK(pv.vt == VT_I8 && pv.hVal.QuadPart >= 5500000LL);
@@ -2414,9 +2424,14 @@ static void test_mfplay(void)
             CHECKHR(IMFPMediaPlayer_InsertEffect(p, (IUnknown *)item, FALSE), S_OK);
             CHECKHR(IMFPMediaPlayer_RemoveAllEffects(p), S_OK);
 
-            /* SetPosition / GetPosition */
+            /* SetPosition / GetPosition + H4 extreme INT64_MAX seek clamping */
             PROPVARIANT seek_pv, got_pos;
             PropVariantInit(&seek_pv); PropVariantInit(&got_pos);
+            seek_pv.vt = VT_I8; seek_pv.hVal.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+            ev_from = cb1.n;
+            CHECKHR(IMFPMediaPlayer_SetPosition(p, &MFP_POSITIONTYPE_100NS, &seek_pv), S_OK);
+            CHECK(mfp_cb_wait(&cb1, MFP_EVENT_TYPE_POSITION_SET, ev_from, 5000) >= 0);
+
             seek_pv.vt = VT_I8; seek_pv.hVal.QuadPart = 1500000;
             ev_from = cb1.n;
             CHECKHR(IMFPMediaPlayer_SetPosition(p, &MFP_POSITIONTYPE_100NS, &seek_pv), S_OK);
@@ -2460,6 +2475,21 @@ static void test_mfplay(void)
             CHECK(mfp_cb_wait(&cb1, MFP_EVENT_TYPE_MEDIAITEM_CLEARED, ev_from, 5000) >= 0);
             CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK); CHECK(st == MFP_MEDIAPLAYER_STATE_EMPTY);
 
+            /* L2 regression: SetMediaItem with all streams deselected rolls back state to EMPTY and clears current_item */
+            {
+                CHECKHR(IMFPMediaItem_SetStreamSelection(item, 0, FALSE), S_OK);
+                ev_from = cb1.n;
+                CHECKHR(IMFPMediaPlayer_SetMediaItem(p, item), S_OK);
+                int bad_si = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_MEDIAITEM_SET, ev_from, 5000);
+                CHECK(bad_si >= 0 && FAILED(cb1.hrs[bad_si]));
+                CHECKHR(IMFPMediaPlayer_GetState(p, &st), S_OK);
+                CHECK(st == MFP_MEDIAPLAYER_STATE_EMPTY);
+                IMFPMediaItem *none_cur = (IMFPMediaItem *)1;
+                CHECKHR(IMFPMediaPlayer_GetMediaItem(p, &none_cur), MF_E_NOT_FOUND);
+                CHECK(none_cur == NULL);
+                CHECKHR(IMFPMediaItem_SetStreamSelection(item, 0, TRUE), S_OK);
+            }
+
             /* Shutdown -> MF_E_SHUTDOWN on player & item; GetState == SHUTDOWN; 2nd Shutdown == S_OK */
             CHECKHR(IMFPMediaPlayer_Shutdown(p), S_OK);
             CHECKHR(IMFPMediaPlayer_Shutdown(p), S_OK);
@@ -2499,7 +2529,86 @@ static void test_mfplay(void)
             CHECKHR(IMFPMediaPlayer_GetState(p2, &st2), S_OK);
             CHECK(st2 == MFP_MEDIAPLAYER_STATE_SHUTDOWN);
             CHECKHR(IMFPMediaPlayer_Play(p2), MF_E_SHUTDOWN);
+            /* M1 regression: Wait for worker teardown via second Shutdown() (non-worker thread) and confirm callback_ was released BEFORE player Release() */
+            CHECKHR(IMFPMediaPlayer_Shutdown(p2), S_OK);
+            CHECK(cb2.ref == 1);
             IMFPMediaPlayer_Release(p2);
+        }
+    }
+
+    /* C1 regression: MediaItem::GetMediaPlayer() after final player Release() must return MF_E_SHUTDOWN (no 0->1 resurrection) */
+    {
+        IMFPMediaPlayer *p3 = NULL;
+        IMFPMediaItem *it3 = NULL;
+        CHECKHR(pCreate(NULL, FALSE, MFP_OPTION_NONE, NULL, NULL, &p3), S_OK);
+        if (p3) {
+            CHECKHR(IMFPMediaPlayer_CreateMediaItemFromURL(p3, wav_short, TRUE, 0, &it3), S_OK);
+            /* Drop final app ref WITHOUT calling Shutdown() first */
+            IMFPMediaPlayer_Release(p3);
+            if (it3) {
+                IMFPMediaPlayer *resurrected = (IMFPMediaPlayer *)1;
+                CHECKHR(IMFPMediaItem_GetMediaPlayer(it3, &resurrected), MF_E_SHUTDOWN);
+                CHECK(resurrected == NULL);
+                IMFPMediaItem_Release(it3);
+            }
+        }
+    }
+
+    /* H4 regression: malformed RIFF/WAVE headers (bad bits, 0 channels, avg_bps overflow, huge chunk size) */
+    {
+        typedef HRESULT (WINAPI *onstream_t)(IStream *, IMFByteStream **);
+        onstream_t onstream = (onstream_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateMFByteStreamOnStream");
+        IMFPMediaPlayer *p4 = NULL;
+        CHECKHR(pCreate(NULL, FALSE, MFP_OPTION_NONE, NULL, NULL, &p4), S_OK);
+        if (p4 && onstream) {
+            /* Probe whether FFmpeg is active (FFmpeg's wav demuxer accepts some malformed fmt fields until decode,
+             * whereas MFPlay's pure RIFF/WAVE fallback rejects them upfront in try_open_wave_source). */
+            BOOL have_ffmpeg = FALSE;
+            IMFSourceReader *probe_r = NULL;
+            if (SUCCEEDED(MFCreateSourceReaderFromURL(wav_short, NULL, &probe_r)) && probe_r) {
+                have_ffmpeg = TRUE;
+                IMFSourceReader_Release(probe_r);
+            }
+            static const struct { WORD tag; WORD ch; DWORD rate; DWORD avg; WORD ba; WORD bits; DWORD csz; } bad_wavs[] = {
+                { 1, 2, 48000, 192000, 4, 13, 16 },              /* invalid 13-bit PCM */
+                { 1, 0, 48000, 192000, 4, 16, 16 },              /* 0 channels */
+                { 1, 64, 0x7FFFFFFFu, 0, 256, 32, 16 },          /* avg_bps overflow */
+                { 1, 2, 48000, 192000, 4, 16, 0xFFFFFFFFu },     /* huge fmt chunk size */
+                { 0x9999, 2, 48000, 192000, 4, 16, 16 },         /* unsupported format tag */
+            };
+            for (size_t k = 0; k < sizeof(bad_wavs) / sizeof(bad_wavs[0]); k++) {
+                BYTE raw[48];
+                memset(raw, 0, sizeof raw);
+                memcpy(raw + 0, "RIFF", 4);
+                raw[4] = 40;
+                memcpy(raw + 8, "WAVE", 4);
+                memcpy(raw + 12, "fmt ", 4);
+                memcpy(raw + 16, &bad_wavs[k].csz, 4);
+                memcpy(raw + 20, &bad_wavs[k].tag, 2);
+                memcpy(raw + 22, &bad_wavs[k].ch, 2);
+                memcpy(raw + 24, &bad_wavs[k].rate, 4);
+                memcpy(raw + 28, &bad_wavs[k].avg, 4);
+                memcpy(raw + 32, &bad_wavs[k].ba, 2);
+                memcpy(raw + 34, &bad_wavs[k].bits, 2);
+                memcpy(raw + 36, "data", 4);
+                raw[40] = 4;
+
+                IStream *stm = NULL; IMFByteStream *bs = NULL; IMFPMediaItem *bad_it = NULL;
+                CreateStreamOnHGlobal(NULL, TRUE, &stm);
+                ULONG wr = 0;
+                IStream_Write(stm, raw, sizeof raw, &wr);
+                LARGE_INTEGER zero = { { 0, 0 } };
+                IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+                if (SUCCEEDED(onstream(stm, &bs)) && bs) {
+                    HRESULT hr = IMFPMediaPlayer_CreateMediaItemFromObject(p4, (IUnknown *)bs, TRUE, 0, &bad_it);
+                    if (!have_ffmpeg || k == 3) CHECK(FAILED(hr) && bad_it == NULL);
+                    if (bad_it) IMFPMediaItem_Release(bad_it);
+                    IMFByteStream_Release(bs);
+                }
+                IStream_Release(stm);
+            }
+            IMFPMediaPlayer_Shutdown(p4);
+            IMFPMediaPlayer_Release(p4);
         }
     }
 

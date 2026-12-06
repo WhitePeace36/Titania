@@ -1319,6 +1319,55 @@ static void *find_in_pe_eat(HMODULE mod, const char *name)
     return NULL;
 }
 
+typedef struct {
+    IMFByteStream iface;
+    LONG ref;
+    BOOL overreport_write;
+    BOOL fail_seek;
+    QWORD pos;
+    QWORD len;
+} FaultBs;
+static HRESULT WINAPI fbs_qi(IMFByteStream *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFByteStream)) { *out = i; IMFByteStream_AddRef(i); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI fbs_addref(IMFByteStream *i) { return InterlockedIncrement(&((FaultBs *)i)->ref); }
+static ULONG WINAPI fbs_release(IMFByteStream *i) { return InterlockedDecrement(&((FaultBs *)i)->ref); }
+static HRESULT WINAPI fbs_caps(IMFByteStream *i, DWORD *c) { (void)i; *c = MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE; return S_OK; }
+static HRESULT WINAPI fbs_getlen(IMFByteStream *i, QWORD *l) { *l = ((FaultBs *)i)->len; return S_OK; }
+static HRESULT WINAPI fbs_setlen(IMFByteStream *i, QWORD l) { ((FaultBs *)i)->len = l; return S_OK; }
+static HRESULT WINAPI fbs_getpos(IMFByteStream *i, QWORD *p) { *p = ((FaultBs *)i)->pos; return S_OK; }
+static HRESULT WINAPI fbs_setpos(IMFByteStream *i, QWORD p)
+{
+    FaultBs *f = (FaultBs *)i;
+    if (f->fail_seek) return E_FAIL;
+    f->pos = p;
+    return S_OK;
+}
+static HRESULT WINAPI fbs_eos(IMFByteStream *i, BOOL *e) { *e = ((FaultBs *)i)->pos >= ((FaultBs *)i)->len; return S_OK; }
+static HRESULT WINAPI fbs_read(IMFByteStream *i, BYTE *b, ULONG n, ULONG *g) { (void)i; (void)b; (void)n; *g = 0; return S_OK; }
+static HRESULT WINAPI fbs_bread(IMFByteStream *i, BYTE *b, ULONG n, IMFAsyncCallback *cb, IUnknown *st) { (void)i; (void)b; (void)n; (void)cb; (void)st; return E_NOTIMPL; }
+static HRESULT WINAPI fbs_eread(IMFByteStream *i, IMFAsyncResult *r, ULONG *g) { (void)i; (void)r; *g = 0; return E_NOTIMPL; }
+static HRESULT WINAPI fbs_write(IMFByteStream *i, const BYTE *b, ULONG n, ULONG *w)
+{
+    FaultBs *f = (FaultBs *)i; (void)b;
+    if (f->overreport_write) { *w = n + 100; return S_OK; }
+    *w = n;
+    f->pos += n;
+    if (f->pos > f->len) f->len = f->pos;
+    return S_OK;
+}
+static HRESULT WINAPI fbs_bwrite(IMFByteStream *i, const BYTE *b, ULONG n, IMFAsyncCallback *cb, IUnknown *st) { (void)i; (void)b; (void)n; (void)cb; (void)st; return E_NOTIMPL; }
+static HRESULT WINAPI fbs_ewrite(IMFByteStream *i, IMFAsyncResult *r, ULONG *w) { (void)i; (void)r; *w = 0; return E_NOTIMPL; }
+static HRESULT WINAPI fbs_seek(IMFByteStream *i, MFBYTESTREAM_SEEK_ORIGIN o, LONGLONG off, DWORD fl, QWORD *p) { (void)i; (void)o; (void)off; (void)fl; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI fbs_flush(IMFByteStream *i) { (void)i; return S_OK; }
+static HRESULT WINAPI fbs_close(IMFByteStream *i) { (void)i; return S_OK; }
+static IMFByteStreamVtbl fbs_vtbl = {
+    fbs_qi, fbs_addref, fbs_release, fbs_caps, fbs_getlen, fbs_setlen, fbs_getpos, fbs_setpos,
+    fbs_eos, fbs_read, fbs_bread, fbs_eread, fbs_write, fbs_bwrite, fbs_ewrite, fbs_seek, fbs_flush, fbs_close
+};
+
 static void test_wave_media_sink(void)
 {
     typedef HRESULT (WINAPI *wave_sink_t)(IMFByteStream *, IMFMediaType *, IMFMediaSink **);
@@ -1617,6 +1666,59 @@ static void test_wave_media_sink(void)
         IMFMediaType_Release(pcm8);
         IMFByteStream_Release(bs);
         IStream_Release(stm);
+    }
+
+    /* 4. Topic 400 review regressions: M3 (Write over-report) and L4 (seek failure on explicitly seekable stream) */
+    {
+        /* M3: Write() returning S_OK with written > len must fail cleanly instead of reading OOB */
+        FaultBs fbs = { { &fbs_vtbl }, 1, TRUE, FALSE, 0, 0 };
+        IMFMediaSink *sink = NULL;
+        CHECK(pWave(&fbs.iface, pcm, &sink) == S_OK && sink);
+        if (sink) {
+            IMFStreamSink *ss = NULL; IMFPresentationClock *clk = NULL; IMFPresentationTimeSource *ts = NULL;
+            IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss);
+            MFCreatePresentationClock(&clk); MFCreateSystemTimeSource(&ts);
+            IMFPresentationClock_SetTimeSource(clk, ts);
+            IMFMediaSink_SetPresentationClock(sink, clk);
+            IMFPresentationClock_Start(clk, 0);
+            IMFMediaBuffer *b = NULL; IMFSample *s = NULL;
+            MFCreateMemoryBuffer(16, &b); IMFMediaBuffer_SetCurrentLength(b, 16);
+            MFCreateSample(&s); IMFSample_AddBuffer(s, b);
+            CHECK(IMFStreamSink_ProcessSample(ss, s) == E_FAIL);
+            IMFSample_Release(s); IMFMediaBuffer_Release(b);
+            IMFPresentationClock_Stop(clk);
+            IMFMediaSink_Shutdown(sink);
+            IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);
+            IMFStreamSink_Release(ss); IMFMediaSink_Release(sink);
+        }
+        /* L4: explicitly seekable stream failing SetCurrentPosition on finalize must propagate E_FAIL */
+        FaultBs fbs2 = { { &fbs_vtbl }, 1, FALSE, TRUE, 0, 0 };
+        sink = NULL;
+        CHECK(pWave(&fbs2.iface, pcm, &sink) == S_OK && sink);
+        if (sink) {
+            IMFStreamSink *ss = NULL; IMFFinalizableMediaSink *fin = NULL;
+            IMFPresentationClock *clk = NULL; IMFPresentationTimeSource *ts = NULL;
+            IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss);
+            IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin);
+            MFCreatePresentationClock(&clk); MFCreateSystemTimeSource(&ts);
+            IMFPresentationClock_SetTimeSource(clk, ts);
+            IMFMediaSink_SetPresentationClock(sink, clk);
+            IMFPresentationClock_Start(clk, 0);
+            IMFMediaBuffer *b = NULL; IMFSample *s = NULL;
+            MFCreateMemoryBuffer(16, &b); IMFMediaBuffer_SetCurrentLength(b, 16);
+            MFCreateSample(&s); IMFSample_AddBuffer(s, b);
+            CHECK(IMFStreamSink_ProcessSample(ss, s) == S_OK);
+            IMFSample_Release(s); IMFMediaBuffer_Release(b);
+            FinCb cb = { { &fin_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+            CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
+            CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
+            if (cb.res) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == E_FAIL); IMFAsyncResult_Release(cb.res); }
+            CloseHandle(cb.done);
+            IMFPresentationClock_Stop(clk);
+            IMFMediaSink_Shutdown(sink);
+            IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);
+            IMFFinalizableMediaSink_Release(fin); IMFStreamSink_Release(ss); IMFMediaSink_Release(sink);
+        }
     }
 
     IMFMediaType_Release(pcm);
