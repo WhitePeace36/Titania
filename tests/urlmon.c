@@ -991,6 +991,215 @@ static void test_misc_urlmon(void)
     }
 }
 
+typedef struct {
+    const IBindStatusCallbackVtbl *lpVtbl;
+    LONG refs;
+    int stopped;
+    HRESULT stop_hr;
+    int data_avail;
+} AbortBSC;
+static HRESULT WINAPI absc_qi(IBindStatusCallback *u, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IBindStatusCallback)) {
+        *o = u; u->lpVtbl->AddRef(u); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI absc_addref(IBindStatusCallback *u) { return (ULONG)InterlockedIncrement(&((AbortBSC *)u)->refs); }
+static ULONG WINAPI absc_release(IBindStatusCallback *u) { return (ULONG)InterlockedDecrement(&((AbortBSC *)u)->refs); }
+static HRESULT WINAPI absc_start(IBindStatusCallback *u, DWORD r, IBinding *pib)
+{
+    (void)u; (void)r;
+    if (pib) IBinding_Abort(pib);
+    return S_OK;
+}
+static HRESULT WINAPI absc_prio(IBindStatusCallback *u, LONG *p) { (void)u; if (p) *p = 0; return S_OK; }
+static HRESULT WINAPI absc_low(IBindStatusCallback *u, DWORD r) { (void)u; (void)r; return S_OK; }
+static HRESULT WINAPI absc_prog(IBindStatusCallback *u, ULONG p, ULONG m, ULONG sc, LPCWSTR t) { (void)u; (void)p; (void)m; (void)sc; (void)t; return S_OK; }
+static HRESULT WINAPI absc_stop(IBindStatusCallback *u, HRESULT hr, LPCWSTR e)
+{
+    (void)e;
+    ((AbortBSC *)u)->stopped++;
+    ((AbortBSC *)u)->stop_hr = hr;
+    return S_OK;
+}
+static HRESULT WINAPI absc_gbi(IBindStatusCallback *u, DWORD *f, BINDINFO *bi) { (void)u; (void)f; (void)bi; return S_OK; }
+static HRESULT WINAPI absc_data(IBindStatusCallback *u, DWORD f, DWORD sz, FORMATETC *fe, STGMEDIUM *sm)
+{
+    (void)f; (void)sz; (void)fe; (void)sm;
+    ((AbortBSC *)u)->data_avail++;
+    return S_OK;
+}
+static HRESULT WINAPI absc_obj(IBindStatusCallback *u, REFIID r, IUnknown *p) { (void)u; (void)r; (void)p; return S_OK; }
+static const IBindStatusCallbackVtbl abort_bsc_vtbl = {
+    absc_qi, absc_addref, absc_release, absc_start, absc_prio, absc_low, absc_prog, absc_stop, absc_gbi, absc_data, absc_obj
+};
+
+static DWORD WINAPI enum_stress_worker(void *arg)
+{
+    IEnumString *en = (IEnumString *)arg;
+    for (int i = 0; i < 64; i++) {
+        LPOLESTR s = NULL;
+        ULONG got = 0;
+        HRESULT hr = IEnumString_Next(en, 1, &s, &got);
+        if (hr == S_OK && got == 1 && s) CoTaskMemFree(s);
+        if ((i & 3) == 0) IEnumString_Reset(en);
+        if ((i & 7) == 0) IEnumString_Skip(en, 1);
+        if ((i & 15) == 0) {
+            IEnumString *cl = NULL;
+            if (IEnumString_Clone(en, &cl) == S_OK && cl) IEnumString_Release(cl);
+        }
+    }
+    return 0;
+}
+
+static void test_review_regressions(void)
+{
+    /* H1: GetClassFileOrMime & RegisterMediaTypes reject unreadable guest string pointers without faulting */
+    CLSID clsid = { 0 };
+    CHECK(GetClassFileOrMime(NULL, (LPCWSTR)(ULONG_PTR)0x1234, NULL, 0, NULL, 0, &clsid) == E_INVALIDARG);
+    CHECK(GetClassFileOrMime(NULL, NULL, NULL, 0, (LPCWSTR)(ULONG_PTR)0x1234, 0, &clsid) == E_INVALIDARG);
+    LPCSTR bad_types[1] = { (LPCSTR)(ULONG_PTR)0x1234 };
+    CLIPFORMAT bad_cfs[1] = { 0 };
+    CHECK(RegisterMediaTypes(1, bad_types, bad_cfs) == E_POINTER);
+
+    /* M1 & L5: file://localhost/C:/..., file://C:\..., and Uri_CREATE_FILE_USE_DOS_PATH across all 4 sibling sites */
+    WCHAR buf[256];
+    DWORD len = 0;
+    CHECK(CoInternetParseUrl(L"file://localhost/C:/dir/file.txt", PARSE_PATH_FROM_URL, 0, buf, 256, &len, 0) == S_OK &&
+          !wcscmp(buf, L"C:\\dir\\file.txt"));
+
+    IUri *uri = NULL, *sec = NULL, *rebuilt = NULL;
+    CHECK(CreateUri(L"file://C:\\dir\\file.txt", 0, 0, &uri) == S_OK && uri != NULL);
+    if (uri) {
+        DWORD dw = 99; BOOL has_host = TRUE; BSTR b = NULL;
+        CHECK(IUri_GetScheme(uri, &dw) == S_OK && dw == URL_SCHEME_FILE);
+        CHECK(IUri_GetZone(uri, &dw) == S_OK && dw == URLZONE_LOCAL_MACHINE);
+        CHECK(IUri_HasProperty(uri, Uri_PROPERTY_HOST, &has_host) == S_OK && !has_host);
+        check_bstr(L"file2slash.abs", IUri_GetAbsoluteUri(uri, &b), b, L"file:///C:/dir/file.txt");
+        IUri_Release(uri);
+    }
+
+    CHECK(CreateUri(L"\\\\srv\\share\\a.txt", Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
+    if (uri) {
+        CHECK(CoInternetParseIUri(uri, PARSE_PATH_FROM_URL, 0, buf, 256, &len, 0) == S_OK &&
+              !wcscmp(buf, L"\\\\srv\\share\\a.txt"));
+        CHECK(CoInternetGetSecurityUrlEx(uri, &sec, PSU_DEFAULT, 0) == S_OK && sec != NULL);
+        if (sec) {
+            BSTR b = NULL;
+            check_bstr(L"unc.securl", IUri_GetAbsoluteUri(sec, &b), b, L"file://srv/share/a.txt");
+            IUri_Release(sec);
+        }
+        IUriBuilder *ub = NULL;
+        CHECK(CreateIUriBuilder(uri, 0, 0, &ub) == S_OK && ub != NULL);
+        if (ub) {
+            CHECK(IUriBuilder_CreateUri(ub, Uri_CREATE_CANONICALIZE, 0, 0, &rebuilt) == S_OK && rebuilt != NULL);
+            if (rebuilt) {
+                BSTR b = NULL;
+                check_bstr(L"unc.builder", IUri_GetAbsoluteUri(rebuilt, &b), b, L"file://srv/share/a.txt");
+                IUri_Release(rebuilt);
+            }
+            IUriBuilder_Release(ub);
+        }
+        IUri_Release(uri);
+    }
+
+    CHECK(CreateUri(L"C:\\dir\\a.txt", Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
+    if (uri) {
+        CHECK(CoInternetGetSecurityUrlEx(uri, &sec, PSU_DEFAULT, 0) == S_OK && sec != NULL);
+        if (sec) {
+            BSTR b = NULL; DWORD z = 99;
+            check_bstr(L"dos.securl", IUri_GetAbsoluteUri(sec, &b), b, L"file:///C:/dir/a.txt");
+            CHECK(IUri_GetZone(sec, &z) == S_OK && z == URLZONE_LOCAL_MACHINE);
+            IUri_Release(sec);
+        }
+        IUri_Release(uri);
+    }
+
+    /* M2: StringEnum concurrent thread-safety */
+    IInternetSecurityManager *sm = NULL;
+    CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK && sm != NULL);
+    if (sm) {
+        CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_TRUSTED, L"https://*.scheme.test", SZM_CREATE) == S_OK);
+        CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_TRUSTED, L"*.apex.test", SZM_CREATE) == S_OK);
+
+        /* M4: scheme-prefixed wildcards + apex match */
+        DWORD z = 99;
+        CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://sub.scheme.test/a", &z, 0) == S_OK && z == URLZONE_TRUSTED);
+        CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://scheme.test/a", &z, 0) == S_OK && z == URLZONE_TRUSTED);
+        CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"http://sub.scheme.test/a", &z, 0) == S_OK && z == URLZONE_INTERNET);
+        CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://sub.apex.test/x", &z, 0) == S_OK && z == URLZONE_TRUSTED);
+        CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://apex.test/x", &z, 0) == S_OK && z == URLZONE_TRUSTED);
+
+        IEnumString *en = NULL;
+        CHECK(IInternetSecurityManager_GetZoneMappings(sm, URLZONE_TRUSTED, &en, 0) == S_OK && en != NULL);
+        if (en) {
+            HANDLE th[2];
+            th[0] = CreateThread(NULL, 0, enum_stress_worker, en, 0, NULL);
+            th[1] = CreateThread(NULL, 0, enum_stress_worker, en, 0, NULL);
+            CHECK(th[0] != NULL && th[1] != NULL);
+            if (th[0] && th[1]) WaitForMultipleObjects(2, th, TRUE, 10000);
+            if (th[0]) CloseHandle(th[0]);
+            if (th[1]) CloseHandle(th[1]);
+            IEnumString_Release(en);
+        }
+
+        /* L7: GET_FEATURE_FROM_PROCESS ignores per-thread zone override */
+        CHECK(CoInternetSetFeatureEnabled(FEATURE_MIME_SNIFFING, SET_FEATURE_ON_PROCESS, TRUE) == S_OK);
+        CHECK(CoInternetSetFeatureEnabled(FEATURE_MIME_SNIFFING, SET_FEATURE_ON_THREAD_INTERNET, FALSE) == S_OK);
+        CHECK(CoInternetIsFeatureEnabledForUrl(FEATURE_MIME_SNIFFING, GET_FEATURE_FROM_THREAD, L"https://example.com/", sm) == S_FALSE);
+        CHECK(CoInternetIsFeatureEnabledForUrl(FEATURE_MIME_SNIFFING, GET_FEATURE_FROM_PROCESS, L"https://example.com/", sm) == S_OK);
+
+        IInternetSecurityManager_Release(sm);
+    }
+
+    /* M3: UrlMonikerUriContainer reflects updated URI after IPersistStream::Load */
+    IMoniker *mk1 = NULL, *mk2 = NULL;
+    CHECK(CreateURLMoniker(NULL, L"https://before.example.com/1", &mk1) == S_OK && mk1 != NULL);
+    CHECK(CreateURLMoniker(NULL, L"https://after.example.com/2", &mk2) == S_OK && mk2 != NULL);
+    if (mk1 && mk2) {
+        IUriContainer *uc = NULL;
+        CHECK(IMoniker_QueryInterface(mk1, &IID_IUriContainer, (void **)&uc) == S_OK && uc != NULL);
+        if (uc) {
+            IStream *stm = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm != NULL);
+            if (stm) {
+                CHECK(IMoniker_Save(mk2, stm, TRUE) == S_OK);
+                LARGE_INTEGER zero = { { 0 } };
+                IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+                CHECK(IMoniker_Load(mk1, stm) == S_OK);
+                IUri *live_uri = NULL;
+                CHECK(IUriContainer_GetIUri(uc, &live_uri) == S_OK && live_uri != NULL);
+                if (live_uri) {
+                    BSTR b = NULL;
+                    check_bstr(L"uc.postload", IUri_GetAbsoluteUri(live_uri, &b), b, L"https://after.example.com/2");
+                    IUri_Release(live_uri);
+                }
+                IStream_Release(stm);
+            }
+            IUriContainer_Release(uc);
+        }
+    }
+    if (mk1) IMoniker_Release(mk1);
+    if (mk2) IMoniker_Release(mk2);
+
+    /* L1: BindToStorage honors IBinding::Abort() during OnStartBinding */
+    WCHAR tmp_dir[MAX_PATH], tmp_file[MAX_PATH];
+    if (GetTempPathW(MAX_PATH, tmp_dir) && GetTempFileNameW(tmp_dir, L"uma", 0, tmp_file)) {
+        HANDLE hf = CreateFileW(tmp_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, "ABORT", 5, &wr, NULL); CloseHandle(hf); }
+        IMoniker *fmk = NULL;
+        if (CreateURLMonikerEx(NULL, tmp_file, &fmk, URL_MK_UNIFORM) == S_OK && fmk) {
+            AbortBSC absc = { &abort_bsc_vtbl, 1, 0, S_OK, 0 };
+            IStream *stm = (IStream *)1;
+            CHECK(BindAsyncMoniker(fmk, 0, (IBindStatusCallback *)&absc, &IID_IStream, (void **)&stm) == E_ABORT && stm == NULL);
+            CHECK(absc.stopped == 1 && absc.stop_hr == E_ABORT && absc.data_avail == 0);
+            IMoniker_Release(fmk);
+        }
+        DeleteFileW(tmp_file);
+    }
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1007,6 +1216,7 @@ int main(void)
     test_format_enum_and_bindinfo();
     test_cointernet_url_zone_features();
     test_misc_urlmon();
+    test_review_regressions();
     CoUninitialize();
     if (!fails) printf("URLMON OK\n");
     return fails;
