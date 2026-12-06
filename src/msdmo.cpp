@@ -464,6 +464,10 @@ static WINAPI HRESULT tt_MoDeleteMediaType(DMO_MEDIA_TYPE_ *pmt)
 static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MEDIA_TYPE_ *pmtSrc)
 {
     if (!pmtDest || !pmtSrc) return E_POINTER;
+    if (pmtDest == pmtSrc) {
+        if (pmtDest->cbFormat > 0 && !pmtDest->pbFormat) pmtDest->cbFormat = 0;
+        return S_OK;
+    }
 
     BYTE *fmt = nullptr;
     ULONG fmt_size = 0;
@@ -485,8 +489,8 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
 
 static WINAPI HRESULT tt_MoDuplicateMediaType(DMO_MEDIA_TYPE_ **ppmtDest, const DMO_MEDIA_TYPE_ *pmtSrc)
 {
+    if (ppmtDest) *ppmtDest = nullptr;
     if (!ppmtDest || !pmtSrc) return E_POINTER;
-    *ppmtDest = nullptr;
     DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_heap_alloc(sizeof(DMO_MEDIA_TYPE_), true);
     if (!mt) return E_OUTOFMEMORY;
     HRESULT hr = tt_MoCopyMediaType(mt, pmtSrc);
@@ -717,8 +721,8 @@ static WINAPI HRESULT tt_DMOEnum(
     const DMO_PARTIAL_MEDIATYPE_ *pOutTypes,
     IEnumDMO_ **ppEnum)
 {
+    if (ppEnum) *ppEnum = nullptr;
     if (!guidCategory || !ppEnum) return E_POINTER;
-    *ppEnum = nullptr;
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
     if (!ensure_reg_api()) return E_FAIL;
 

@@ -1789,6 +1789,42 @@ static void test_msdmo(void)
         return;
     }
 
+    /* Direct PE IMAGE_EXPORT_DIRECTORY walk pinning all 11 synthetic PE EAT entries */
+    {
+        static const char *const want_exports[11] = {
+            "DMOEnum", "DMOGetName", "DMOGetTypes", "DMORegister", "DMOUnregister",
+            "MoCopyMediaType", "MoCreateMediaType", "MoDeleteMediaType",
+            "MoDuplicateMediaType", "MoFreeMediaType", "MoInitMediaType",
+        };
+        const BYTE *base = (const BYTE *)mod;
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE);
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+        CHECK(nt->Signature == IMAGE_NT_SIGNATURE);
+        const IMAGE_DATA_DIRECTORY *exp_dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        CHECK(exp_dd->VirtualAddress != 0 && exp_dd->Size >= sizeof(IMAGE_EXPORT_DIRECTORY));
+        if (exp_dd->VirtualAddress != 0) {
+            const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + exp_dd->VirtualAddress);
+            const DWORD *names_rva = (const DWORD *)(base + ed->AddressOfNames);
+            const WORD *ords = (const WORD *)(base + ed->AddressOfNameOrdinals);
+            const DWORD *funcs = (const DWORD *)(base + ed->AddressOfFunctions);
+            for (unsigned i = 0; i < 11; i++) {
+                int found = 0;
+                for (DWORD j = 0; j < ed->NumberOfNames; j++) {
+                    const char *ename = (const char *)(base + names_rva[j]);
+                    if (!strcmp(ename, want_exports[i])) {
+                        const void *eat_fn = (const void *)(base + funcs[ords[j]]);
+                        const void *gpa_fn = (const void *)GetProcAddress(mod, want_exports[i]);
+                        CHECK(eat_fn == gpa_fn && eat_fn != NULL);
+                        found = 1;
+                        break;
+                    }
+                }
+                CHECK(found == 1);
+            }
+        }
+    }
+
     /* ---- 1. Mo*MediaType runtime ---- */
     CHECK_HR(fn_init(NULL, 16), E_POINTER);
     CHECK_HR(fn_create(NULL, 16), E_POINTER);
@@ -1842,9 +1878,18 @@ static void test_msdmo(void)
     CHECK_HR(fn_free(&mt_copy), S_OK);
     CHECK(unk.refs == 2);
 
-    /* MoDuplicateMediaType allocates struct + deep copy + AddRef */
+    /* MoCopyMediaType self-copy must not leak pbFormat or extra pUnk ref */
+    {
+        BYTE *orig_pb = mt.pbFormat;
+        CHECK_HR(fn_copy(&mt, &mt), S_OK);
+        CHECK(mt.pbFormat == orig_pb && mt.cbFormat == 48);
+        CHECK(mt.pbFormat[0] == (BYTE)(0 ^ 0x5A) && mt.pUnk == &unk.iface && unk.refs == 2);
+    }
+
+    /* MoDuplicateMediaType allocates struct + deep copy + AddRef (and zeroes out-ptr on E_POINTER) */
     DMO_MEDIA_TYPE *mt_dup = (DMO_MEDIA_TYPE *)(ULONG_PTR)0x1;
     CHECK_HR(fn_dup(&mt_dup, NULL), E_POINTER);
+    CHECK(mt_dup == NULL);
     CHECK_HR(fn_dup(&mt_dup, &mt), S_OK);
     CHECK(mt_dup != NULL && mt_dup->cbFormat == 48 && mt_dup->pbFormat != mt.pbFormat);
     CHECK(memcmp(mt_dup->pbFormat, mt.pbFormat, 48) == 0);
@@ -1864,6 +1909,11 @@ static void test_msdmo(void)
     mt_zero.pbFormat = NULL;
     CHECK_HR(fn_copy(&mt_copy, &mt_zero), S_OK);
     CHECK(mt_copy.cbFormat == 0 && mt_copy.pbFormat == NULL);
+    /* Self-copy normalizes cbFormat = 0 when pbFormat == NULL */
+    mt_zero.cbFormat = 32;
+    mt_zero.pbFormat = NULL;
+    CHECK_HR(fn_copy(&mt_zero, &mt_zero), S_OK);
+    CHECK(mt_zero.cbFormat == 0 && mt_zero.pbFormat == NULL);
 
     CHECK_HR(fn_free(&mt), S_OK);
     CHECK(mt.cbFormat == 0 && mt.pbFormat == NULL && mt.pUnk == NULL && unk.refs == 1);
@@ -1926,9 +1976,10 @@ static void test_msdmo(void)
     DMO_PARTIAL_MEDIATYPE got_in[4], got_out[4];
     CHECK_HR(fn_gettypes(&dmo_a, 1, &in_sup, got_in, 1, &out_sup, got_out), E_FAIL);
 
-    /* Empty category enumeration & IEnumDMO parameter validation */
-    IEnumDMO *en = NULL;
+    /* Empty category enumeration & IEnumDMO parameter validation (zeroing out-ptr on E_POINTER) */
+    IEnumDMO *en = (IEnumDMO *)(ULONG_PTR)0x1;
     CHECK_HR(fn_enum(NULL, 0, 0, NULL, 0, NULL, &en), E_POINTER);
+    CHECK(en == NULL);
     CHECK_HR(fn_enum(&cat_empty, 0, 0, NULL, 0, NULL, NULL), E_POINTER);
     CHECK_HR(fn_enum(&cat_empty, 0, 1, NULL, 0, NULL, &en), E_INVALIDARG);
     CHECK_HR(fn_enum(&cat_empty, 0, 0, NULL, 0, NULL, &en), S_OK);
