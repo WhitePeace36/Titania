@@ -815,8 +815,17 @@ static void url_cache_ext_tests(void)
 
     /* Groups lifecycle */
     GROUPID g1 = CreateUrlCacheGroup(0, NULL);
-    GROUPID g2 = CreateUrlCacheGroup(0, NULL);
+    GROUPID g2 = CreateUrlCacheGroup(CACHEGROUP_FLAG_GIDONLY, NULL);
     CHECK(g1 != 0 && g2 != 0 && g1 != g2, "CreateUrlCacheGroup g1=%lld g2=%lld", (long long)g1, (long long)g2);
+    {
+        /* M6: CACHEGROUP_FLAG_GIDONLY == 0x4 */
+        INTERNET_CACHE_GROUP_INFOW gi2;
+        DWORD gcb2 = sizeof gi2;
+        memset(&gi2, 0, sizeof gi2);
+        CHECK(GetUrlCacheGroupAttributeW(g2, 0, CACHEGROUP_ATTRIBUTE_GET_ALL, &gi2, &gcb2, NULL) &&
+              gi2.dwGroupFlags == CACHEGROUP_FLAG_GIDONLY && CACHEGROUP_FLAG_GIDONLY == 0x00000004u,
+              "M6 CACHEGROUP_FLAG_GIDONLY flags=%#lx", gi2.dwGroupFlags);
+    }
 
     INTERNET_CACHE_GROUP_INFOW giw;
     memset(&giw, 0, sizeof giw);
@@ -903,6 +912,29 @@ static void url_cache_ext_tests(void)
         CHECK(hc != NULL, "FindFirstUrlCacheContainerW");
         if (hc) CHECK(FindCloseUrlCache(hc), "FindClose container");
         CHECK(pDelContW(L"TtTestCont", 0), "DeleteUrlCacheContainerW");
+    }
+
+    /* H3: GetUrlCacheConfigInfoA/W NULL & small-buffer sizing (must not overflow) */
+    {
+        DWORD szW = 0;
+        SetLastError(0);
+        CHECK(!GetUrlCacheConfigInfoW(NULL, &szW, CACHE_CONFIG_CONTENT_PATHS_FC) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && szW == sizeof(INTERNET_CACHE_CONFIG_INFOW),
+              "H3 GetUrlCacheConfigInfoW NULL sizing sz=%lu err=%lu", szW, GetLastError());
+        BYTE guardW[sizeof(INTERNET_CACHE_CONFIG_INFOW)];
+        memset(guardW, 0xCC, sizeof guardW);
+        DWORD smallW = 16;
+        SetLastError(0);
+        CHECK(!GetUrlCacheConfigInfoW((LPINTERNET_CACHE_CONFIG_INFOW)guardW, &smallW, CACHE_CONFIG_CONTENT_PATHS_FC) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && smallW == sizeof(INTERNET_CACHE_CONFIG_INFOW) &&
+              guardW[16] == 0xCC && guardW[sizeof(guardW) - 1] == 0xCC,
+              "H3 GetUrlCacheConfigInfoW small buf no overflow sz=%lu", smallW);
+
+        DWORD szA = 0;
+        SetLastError(0);
+        CHECK(!GetUrlCacheConfigInfoA(NULL, &szA, CACHE_CONFIG_CONTENT_PATHS_FC) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && szA == sizeof(INTERNET_CACHE_CONFIG_INFOA),
+              "H3 GetUrlCacheConfigInfoA NULL sizing sz=%lu err=%lu", szA, GetLastError());
     }
 
     INTERNET_CACHE_CONFIG_INFOW cfg;
@@ -996,6 +1028,14 @@ static void auth_cookie_dial_tests(HINTERNET s)
     CHECK(InternetGoOnlineA((LPSTR)"https://example.com/", NULL, 0) == on, "InternetGoOnlineA");
     CHECK(IsHostInProxyBypassList(INTERNET_SCHEME_HTTP, "localhost", 9), "IsHostInProxyBypassList localhost");
     CHECK(!IsHostInProxyBypassList(INTERNET_SCHEME_HTTP, "public.example.invalid", 0), "IsHostInProxyBypassList external");
+
+    /* M6: default unset zone returns PRIVACY_TEMPLATE_MEDIUM == 3 */
+    {
+        DWORD def_tmpl = 0;
+        CHECK(PrivacyGetZonePreferenceW(99, 0, &def_tmpl, NULL, NULL) == ERROR_SUCCESS &&
+              def_tmpl == PRIVACY_TEMPLATE_MEDIUM && PRIVACY_TEMPLATE_MEDIUM == 3u,
+              "M6 PrivacyGetZonePreferenceW default=%lu", def_tmpl);
+    }
 
     CHECK(PrivacySetZonePreferenceW(3, 0, 1, L"custom-pref") == ERROR_SUCCESS, "PrivacySetZonePreferenceW");
     DWORD ptmpl = 0, pbuf_len = 64; WCHAR pbuf[64] = { 0 };
@@ -1140,16 +1180,32 @@ static DWORD WINAPI fake_ftp_thread(LPVOID param)
             }
             ftp_send_str(cs, "226 Stored\r\n");
         } else if (!strncmp(line, "RETR ", 5)) {
-            ftp_send_str(cs, "150 Opening data connection\r\n");
-            if (pasv_ls != INVALID_SOCKET) {
-                SOCKET ds = accept(pasv_ls, NULL, NULL);
-                if (ds != INVALID_SOCKET) {
-                    if (st->stored_len > 0) send(ds, st->stored_data, st->stored_len, 0);
-                    closesocket(ds);
+            if (!strcmp(line + 5, "missing_550.bin")) {
+                if (pasv_ls != INVALID_SOCKET) { closesocket(pasv_ls); pasv_ls = INVALID_SOCKET; }
+                ftp_send_str(cs, "550 File not found\r\n");
+            } else if (!strcmp(line + 5, "abort_426.bin")) {
+                ftp_send_str(cs, "150 Opening data connection\r\n");
+                if (pasv_ls != INVALID_SOCKET) {
+                    SOCKET ds = accept(pasv_ls, NULL, NULL);
+                    if (ds != INVALID_SOCKET) {
+                        send(ds, "PARTIAL", 7, 0);
+                        closesocket(ds);
+                    }
+                    closesocket(pasv_ls); pasv_ls = INVALID_SOCKET;
                 }
-                closesocket(pasv_ls); pasv_ls = INVALID_SOCKET;
+                ftp_send_str(cs, "426 Connection closed; transfer aborted\r\n");
+            } else {
+                ftp_send_str(cs, "150 Opening data connection\r\n");
+                if (pasv_ls != INVALID_SOCKET) {
+                    SOCKET ds = accept(pasv_ls, NULL, NULL);
+                    if (ds != INVALID_SOCKET) {
+                        if (st->stored_len > 0) send(ds, st->stored_data, st->stored_len, 0);
+                        closesocket(ds);
+                    }
+                    closesocket(pasv_ls); pasv_ls = INVALID_SOCKET;
+                }
+                ftp_send_str(cs, "226 Transfer complete\r\n");
             }
-            ftp_send_str(cs, "226 Transfer complete\r\n");
         } else if (!strcmp(line, "QUIT")) {
             ftp_send_str(cs, "221 Bye\r\n");
             break;
@@ -1194,12 +1250,42 @@ static void ftp_tests(HINTERNET s)
         CHECK(FtpSetCurrentDirectoryW(fc, L"/newdir"), "FtpSetCurrentDirectoryW");
         WCHAR wcwd[128] = { 0 }; cwdl = 128;
         CHECK(FtpGetCurrentDirectoryW(fc, wcwd, &cwdl) && !wcscmp(wcwd, L"/newdir"), "FtpGetCurrentDirectoryW '%ls'", wcwd);
+        /* M3.3: FtpGetCurrentDirectoryW insufficient buffer reports required size in bytes */
+        {
+            DWORD tinyW = 2;
+            SetLastError(0);
+            CHECK(!FtpGetCurrentDirectoryW(fc, wcwd, &tinyW) &&
+                  GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+                  tinyW == (DWORD)((wcslen(L"/newdir") + 1) * sizeof(WCHAR)),
+                  "M3 FtpGetCurrentDirectoryW small buf bytes=%lu err=%lu", tinyW, GetLastError());
+        }
         CHECK(FtpRemoveDirectoryW(fc, L"olddir") && fst.rmd_seen, "FtpRemoveDirectoryW");
 
-        /* FtpOpenFile write + read + FtpGetFileSize */
+        /* H5: FTP CRLF injection rejection (must fail with ERROR_INVALID_PARAMETER, never mutate cwd) */
+        SetLastError(0);
+        CHECK(!FtpDeleteFileA(fc, "foo\r\nDELE bar") && GetLastError() == ERROR_INVALID_PARAMETER, "H5 FtpDeleteFile CRLF");
+        SetLastError(0);
+        CHECK(!FtpSetCurrentDirectoryA(fc, "/bad\r\nNOOP") && GetLastError() == ERROR_INVALID_PARAMETER, "H5 FtpSetCwd CRLF");
+        SetLastError(0);
+        CHECK(!FtpCommandA(fc, FALSE, FTP_TRANSFER_TYPE_ASCII, "NOOP\r\nQUIT", 0, NULL) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "H5 FtpCommand CRLF");
+        cwdl = sizeof cwd;
+        CHECK(FtpGetCurrentDirectoryA(fc, cwd, &cwdl) && !strcmp(cwd, "/newdir"), "H5 cwd unchanged '%s'", cwd);
+
+        /* FtpOpenFile write + read + FtpGetFileSize + M3.2 write-handle query + L3 concurrent-transfer guard */
         HINTERNET fw = FtpOpenFileA(fc, "upload.txt", GENERIC_WRITE, FTP_TRANSFER_TYPE_BINARY, 0);
         CHECK(fw != NULL, "FtpOpenFileA write");
         if (fw) {
+            DWORD avail = 0;
+            SetLastError(0);
+            CHECK(!InternetQueryDataAvailable(fw, &avail, 0, 0) &&
+                  GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_STATE,
+                  "M3 QueryDataAvailable on write handle err=%lu", GetLastError());
+            DWORD cl = sizeof cwd;
+            SetLastError(0);
+            CHECK(!FtpGetCurrentDirectoryA(fc, cwd, &cl) &&
+                  GetLastError() == ERROR_FTP_TRANSFER_IN_PROGRESS,
+                  "L3 concurrent FTP command blocked err=%lu", GetLastError());
             DWORD wr = 0;
             CHECK(InternetWriteFile(fw, "FTP_PAYLOAD_419", 15, &wr) && wr == 15, "FTP InternetWriteFile");
             CHECK(InternetCloseHandle(fw), "Close FTP write handle");
@@ -1249,6 +1335,24 @@ static void ftp_tests(HINTERNET s)
             CHECK(ReadFile(hf, d, sizeof d, &rd, NULL) && rd == 14 && !memcmp(d, "PUT_AND_GET_OK", 14), "FTP get content '%s'", d);
             CloseHandle(hf);
         }
+        /* H4: FtpGetFile with fail_if_exists=FALSE preserves existing local file on remote 550 error */
+        write_file_bytes_w(loc_dst, "KEEP_ME_INTACT", 14);
+        CHECK(!FtpGetFileW(fc, L"missing_550.bin", loc_dst, FALSE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0),
+              "H4 FtpGetFileW 550 fails");
+        hf = CreateFileW(loc_dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, "H4 existing local file preserved after 550");
+        if (hf != INVALID_HANDLE_VALUE) {
+            char d[32] = { 0 }; DWORD rd = 0;
+            CHECK(ReadFile(hf, d, sizeof d, &rd, NULL) && rd == 14 && !memcmp(d, "KEEP_ME_INTACT", 14),
+                  "H4 local content intact '%s'", d);
+            CloseHandle(hf);
+        }
+        /* H4: FtpGetFile fails when server replies 426 abort on transfer close */
+        DeleteFileW(loc_dst);
+        CHECK(!FtpGetFileW(fc, L"abort_426.bin", loc_dst, FALSE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0),
+              "H4 FtpGetFileW 426 abort fails");
+        CHECK(GetFileAttributesW(loc_dst) == INVALID_FILE_ATTRIBUTES, "H4 truncated 426 file removed");
+
         DeleteFileW(loc_src);
         DeleteFileW(loc_dst);
 
@@ -1318,6 +1422,19 @@ static void gopher_tests(HINTERNET s)
           "GopherGetLocatorTypeW %#lx", gtype);
     CHECK(!GopherGetLocatorTypeA("invalid_no_tabs", &gtype) && GetLastError() == ERROR_GOPHER_INVALID_LOCATOR,
           "GopherGetLocatorTypeA invalid");
+    /* H5: Gopher CRLF/TAB injection rejection */
+    lenA = sizeof locA;
+    SetLastError(0);
+    CHECK(!GopherCreateLocatorA("gopher.example", 70, "Bad\tDisp", "/ok", GOPHER_TYPE_TEXT_FILE, locA, &lenA) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "H5 GopherCreateLocator TAB in disp");
+    lenA = sizeof locA;
+    SetLastError(0);
+    CHECK(!GopherCreateLocatorA("gopher.example", 70, "Disp", "/bad\r\nINJECT", GOPHER_TYPE_TEXT_FILE, locA, &lenA) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "H5 GopherCreateLocator CRLF in sel");
+    lenA = sizeof locA;
+    SetLastError(0);
+    CHECK(!GopherCreateLocatorA("bad\r\nhost", 70, "Disp", "/ok", GOPHER_TYPE_TEXT_FILE, locA, &lenA) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "H5 GopherCreateLocator CRLF in host");
 
     /* Live loopback Gopher server */
     struct FakeGopherState gst;
@@ -1359,6 +1476,13 @@ static void gopher_tests(HINTERNET s)
         DWORD retc = 0;
         CHECK(!GopherGetAttributeA(gc, file_loc, NULL, NULL, 0, &retc, NULL, 0) && GetLastError() == ERROR_GOPHER_NOT_GOPHER_PLUS,
               "GopherGetAttributeA non-plus");
+        /* H5: GopherFindFirstFile / GopherOpenFile CRLF/TAB rejection before touching wire */
+        SetLastError(0);
+        CHECK(GopherFindFirstFileA(gc, NULL, "q\r\nINJECT", &gd, 0, 0) == NULL &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "H5 GopherFindFirstFile CRLF search");
+        SetLastError(0);
+        CHECK(GopherOpenFileA(gc, file_loc, "view\r\nINJECT", 0, 0) == NULL &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "H5 GopherOpenFile CRLF view");
         InternetCloseHandle(gc);
     }
     if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
@@ -1429,6 +1553,86 @@ static void jsproxy_tests(void)
     }
 
     CHECK(pDeinit(NULL, 0), "InternetDeInitializeAutoProxyDll");
+
+    /* H1, H2, M5: PAC ReDoS, deep recursion, huge string growth, and % / parseInt / to_string edge cases */
+    {
+        /* H1: catastrophic backtracking regex must complete immediately */
+        const char *redos_pac =
+            "function FindProxyForURL(u, h) {\n"
+            "  if (/a*a*a*a*a*a*a*a*a*a*b/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaac\")) return \"PROXY bad:1\";\n"
+            "  if (/a+a+a+a+a+a+a+a+b/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaac\")) return \"PROXY bad:2\";\n"
+            "  return \"DIRECT\";\n"
+            "}\n";
+        sb.dwStructSize = sizeof sb;
+        sb.lpszScriptBuffer = (LPSTR)redos_pac;
+        sb.dwScriptBufferSize = (DWORD)strlen(redos_pac) + 1;
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H1 init ReDoS PAC");
+        proxy = NULL; plen = 0;
+        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+              "H1 ReDoS PAC bounded '%s'", proxy ? proxy : "(null)");
+        if (proxy) GlobalFree(proxy);
+
+        /* H2a: deep nested parens & skipped if-chain must not overflow stack */
+        char deep_pac[4096];
+        int dp = snprintf(deep_pac, sizeof deep_pac, "function FindProxyForURL(u,h){ var x = ");
+        for (int k = 0; k < 200; k++) deep_pac[dp++] = '(';
+        deep_pac[dp++] = '1';
+        for (int k = 0; k < 200; k++) deep_pac[dp++] = ')';
+        snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, "; return \"DIRECT\"; }");
+        sb.lpszScriptBuffer = deep_pac;
+        sb.dwScriptBufferSize = (DWORD)strlen(deep_pac) + 1;
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2a init deep parens PAC");
+        proxy = NULL; plen = 0;
+        CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+              "H2a deep parens aborted cleanly");
+
+        dp = snprintf(deep_pac, sizeof deep_pac, "function FindProxyForURL(u,h){ ");
+        for (int k = 0; k < 200; k++) dp += snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, "if(0)");
+        snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, " return \"BAD\"; return \"DIRECT\"; }");
+        sb.lpszScriptBuffer = deep_pac;
+        sb.dwScriptBufferSize = (DWORD)strlen(deep_pac) + 1;
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2b init deep skip_stmt PAC");
+        proxy = NULL; plen = 0;
+        CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+              "H2b deep skip_stmt aborted cleanly");
+
+        /* H2c: unbounded string doubling must abort cleanly without OOM */
+        const char *grow_pac =
+            "function FindProxyForURL(u, h) {\n"
+            "  var s = \"aaaaaaaaaaaaaaaa\";\n"
+            "  while (true) s += s;\n"
+            "  return s;\n"
+            "}\n";
+        sb.lpszScriptBuffer = (LPSTR)grow_pac;
+        sb.dwScriptBufferSize = (DWORD)strlen(grow_pac) + 1;
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2c init string growth PAC");
+        proxy = NULL; plen = 0;
+        CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+              "H2c string growth aborted cleanly");
+
+        /* M5: % with fractional divisor, zero, huge float to_string, invalid parseInt radix */
+        const char *math_pac =
+            "function FindProxyForURL(u, h) {\n"
+            "  var a = 5 % 0.5;\n"
+            "  var b = 5 % 0;\n"
+            "  var c = (-9223372036854775808) % (-1);\n"
+            "  var d = (1e30) + \"\";\n"
+            "  var e = parseInt(\"ff\", 16);\n"
+            "  var f = parseInt(\"10\", 99);\n"
+            "  var g = parseInt(\"10\", -5);\n"
+            "  if (a == 0 && b == 0 && c == 0 && d.length > 0 && e == 255 && f == 0 && g == 0) return \"DIRECT\";\n"
+            "  return \"PROXY fail:1\";\n"
+            "}\n";
+        sb.lpszScriptBuffer = (LPSTR)math_pac;
+        sb.dwScriptBufferSize = (DWORD)strlen(math_pac) + 1;
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "M5 init math edge PAC");
+        proxy = NULL; plen = 0;
+        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+              "M5 math/parseInt edge cases '%s'", proxy ? proxy : "(null)");
+        if (proxy) GlobalFree(proxy);
+
+        CHECK(pDeinit(NULL, 0), "Deinit after security tests");
+    }
 
     /* Ex fallback honoring http_proxy env when no script loaded */
     SetEnvironmentVariableA("http_proxy", "http://envproxy.local:8888");
@@ -1549,6 +1753,25 @@ static void hhctrl_tests(void)
     CHECK(r_wtA != (HWND)(INT_PTR)-1 && got_wtA != NULL && got_wtA->pszCaption &&
           !strcmp(got_wtA->pszCaption, "Titania Help Viewer"), "HH_GET_WIN_TYPE A");
 
+    /* M4: repeated HH_GET_WIN_TYPE / HH_DISPLAY_TOPIC must not reallocate or clear previous pointers */
+    LPCSTR cap_ptr_before = got_wtA ? got_wtA->pszCaption : NULL;
+    HH_WINTYPE *got_wtA2 = NULL;
+    CHECK(pHelpA(NULL, "app.chm>MainHelp", HH_GET_WIN_TYPE, (DWORD_PTR)&got_wtA2) != (HWND)(INT_PTR)-1 &&
+          got_wtA2 == got_wtA && got_wtA2->pszCaption == cap_ptr_before &&
+          !strcmp(cap_ptr_before, "Titania Help Viewer"), "M4 HH_GET_WIN_TYPE stable pointer");
+
+    /* L7: HH_SET_WIN_TYPE rejects bad cbStruct */
+    {
+        TT_HH_WINTYPEW bad_wt;
+        memset(&bad_wt, 0, sizeof bad_wt);
+        bad_wt.cbStruct = 4;
+        bad_wt.pszType = L"BadWin";
+        pHelpW(NULL, L"app.chm>BadWin", HH_SET_WIN_TYPE, (DWORD_PTR)&bad_wt);
+        TT_HH_WINTYPEW *bad_out = NULL;
+        CHECK(pHelpW(NULL, L"app.chm>BadWin", HH_GET_WIN_TYPE, (DWORD_PTR)&bad_out) == (HWND)(INT_PTR)-1,
+              "L7 HH_SET_WIN_TYPE bad cbStruct rejected");
+    }
+
     TT_HH_WINTYPEW *missing_wt = NULL;
     CHECK(pHelpW(NULL, L"app.chm>NoSuchWin", HH_GET_WIN_TYPE, (DWORD_PTR)&missing_wt) == (HWND)(INT_PTR)-1 &&
           missing_wt == NULL, "HH_GET_WIN_TYPE missing");
@@ -1564,9 +1787,12 @@ static void hhctrl_tests(void)
     /* HH_DISPLAY_TOPIC, HH_HELP_CONTEXT, HH_GET_WIN_HANDLE, HH_CLOSE_ALL */
     HWND hw = pHelpW(NULL, L"app.chm::/intro.htm>MainHelp", HH_DISPLAY_TOPIC, 0);
     CHECK(hw != NULL && IsWindow(hw), "HH_DISPLAY_TOPIC hwnd=%p", hw);
+    CHECK(got_wtA && got_wtA->pszCaption == cap_ptr_before && got_wtA->hwndHelp == hw,
+          "M4 HH_DISPLAY_TOPIC updates hwnd in place without reallocating pszCaption");
     HWND hw2 = pHelpA(NULL, "app.chm>MainHelp", HH_HELP_CONTEXT, 1001);
     CHECK(hw2 == hw, "HH_HELP_CONTEXT reuses window");
     CHECK(pHelpW(NULL, L"app.chm>MainHelp", HH_GET_WIN_HANDLE, 0) == hw, "HH_GET_WIN_HANDLE");
+    CHECK(pHelpA(NULL, NULL, HH_GET_WIN_HANDLE, (DWORD_PTR)"MainHelp") == hw, "H6 HH_GET_WIN_HANDLE A data");
 
     memset(&le, 0, sizeof le);
     le.cbStruct = sizeof le;

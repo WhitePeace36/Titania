@@ -124,6 +124,14 @@ struct HelpWinState {
     HhWinType<WCHAR> wt_w = {};
     HhWinType<char> wt_a = {};
 
+    void sync_hwnds()
+    {
+        wt_w.hwndHelp = hwnd;
+        wt_w.hwndCaller = caller;
+        wt_a.hwndHelp = hwnd;
+        wt_a.hwndCaller = caller;
+    }
+
     void sync_views()
     {
         auto wptr = [](const std::u16string &s) -> const WCHAR * {
@@ -249,6 +257,16 @@ std::u16string safe_copy_w(const WCHAR *w, size_t max_chars = 4096)
     return std::u16string((const char16_t *)w, n);
 }
 
+std::string safe_a_to_u8(const char *a, size_t max_chars = 4096)
+{
+    if (!a) return {};
+    size_t n = 0;
+    if (!tt_safe_strnlen(a, 1, max_chars, &n) || n == 0) return {};
+    std::string tmp(a, n);
+    tt::AU u(tmp.c_str());
+    return u.c_str() ? std::string(u.c_str()) : std::string();
+}
+
 std::u16string safe_a_to_u16(const char *a, size_t max_chars = 4096)
 {
     if (!a) return {};
@@ -322,12 +340,12 @@ void close_all_windows_unlocked(std::vector<HANDLE> &to_destroy)
         if (kv.second->hwnd) {
             to_destroy.push_back(kv.second->hwnd);
             kv.second->hwnd = nullptr;
-            kv.second->sync_views();
+            kv.second->sync_hwnds();
         }
     }
 }
 
-void apply_wintype_w(HelpWinState *st, const HhWinType<WCHAR> &in)
+void apply_wintype_w(HelpWinState *st, const HhWinType<WCHAR> &in, bool do_sync = true)
 {
     DWORD m = in.fsValidMembers;
     st->wt_w.fsValidMembers |= m;
@@ -355,7 +373,7 @@ void apply_wintype_w(HelpWinState *st, const HhWinType<WCHAR> &in)
     if (in.pszUrlJump1) st->s_url1 = safe_copy_w(in.pszUrlJump1);
     if (in.pszUrlJump2) st->s_url2 = safe_copy_w(in.pszUrlJump2);
     if (in.pszCustomTabs) st->s_custom = safe_copy_w(in.pszCustomTabs);
-    st->sync_views();
+    if (do_sync) st->sync_views();
 }
 
 HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWORD_PTR data, bool ansi_caller)
@@ -409,9 +427,9 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         parse_hh_spec(raw_file, file, topic, win);
         if (ansi_caller) {
             const auto *inA = (const HhWinType<char> *)data;
-            if (!tt_mem_readable(inA, sizeof *inA)) {
+            if (!tt_mem_readable(inA, sizeof *inA) || inA->cbStruct != (int)sizeof *inA) {
                 pthread_mutex_lock(&g_hh_mu);
-                set_hh_error_locked((HRESULT)0x80070057u, u"Unreadable HH_WINTYPEA");
+                set_hh_error_locked((HRESULT)0x80070057u, u"Invalid HH_WINTYPEA");
                 pthread_mutex_unlock(&g_hh_mu);
                 return nullptr;
             }
@@ -445,7 +463,7 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             tmpW.idNotify = inA->idNotify;
             memcpy(tmpW.tabOrder, inA->tabOrder, sizeof tmpW.tabOrder);
             tmpW.cHistory = inA->cHistory;
-            apply_wintype_w(st, tmpW);
+            apply_wintype_w(st, tmpW, false);
             if (!wtype.empty()) st->s_type = wtype;
             else { tt::U16 u16(win.c_str()); if (u16.c_str()) st->s_type = (const char16_t *)u16.c_str(); }
             if (inA->pszCaption) st->s_caption = safe_a_to_u16(inA->pszCaption);
@@ -464,9 +482,9 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             return nullptr;
         } else {
             const auto *inW = (const HhWinType<WCHAR> *)data;
-            if (!tt_mem_readable(inW, sizeof *inW)) {
+            if (!tt_mem_readable(inW, sizeof *inW) || inW->cbStruct != (int)sizeof *inW) {
                 pthread_mutex_lock(&g_hh_mu);
-                set_hh_error_locked((HRESULT)0x80070057u, u"Unreadable HH_WINTYPEW");
+                set_hh_error_locked((HRESULT)0x80070057u, u"Invalid HH_WINTYPEW");
                 pthread_mutex_unlock(&g_hh_mu);
                 return nullptr;
             }
@@ -479,8 +497,9 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             if (!st) { st = new HelpWinState; st->key = key; }
             if (!file.empty()) st->file = file;
             st->caller = caller;
-            apply_wintype_w(st, *inW);
-            if (st->s_type.empty()) { tt::U16 u16(win.c_str()); if (u16.c_str()) st->s_type = (const char16_t *)u16.c_str(); st->sync_views(); }
+            apply_wintype_w(st, *inW, false);
+            if (st->s_type.empty()) { tt::U16 u16(win.c_str()); if (u16.c_str()) st->s_type = (const char16_t *)u16.c_str(); }
+            st->sync_views();
             set_hh_error_locked(0, nullptr);
             pthread_mutex_unlock(&g_hh_mu);
             return nullptr;
@@ -512,7 +531,6 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             return (HANDLE)(intptr_t)-1;
         }
         HelpWinState *st = it->second;
-        st->sync_views();
         *(void **)data = ansi_caller ? (void *)&st->wt_a : (void *)&st->wt_w;
         HANDLE hwnd = st->hwnd;
         set_hh_error_locked(0, nullptr);
@@ -523,7 +541,7 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         std::string file, topic, win;
         parse_hh_spec(raw_file, file, topic, win);
         if (win.empty() && data) {
-            win = ansi_caller ? std::string((const char *)data) : w_to_u8((const WCHAR *)data);
+            win = ansi_caller ? safe_a_to_u8((const char *)data) : w_to_u8((const WCHAR *)data);
         }
         if (win.empty()) win = "Main";
         std::string key = to_lower_ascii(win);
@@ -563,12 +581,7 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         }
 
         if ((cmd == HH_DISPLAY_TOPIC || cmd == HH_DISPLAY_TOC || cmd == HH_SAFE_DISPLAY_TOPIC) && data) {
-            if (ansi_caller) {
-                size_t dn = 0;
-                if (tt_safe_strnlen((const char *)data, 1, 4096, &dn) && dn) topic.assign((const char *)data, dn);
-            } else {
-                topic = w_to_u8((const WCHAR *)data, 4096);
-            }
+            topic = ansi_caller ? safe_a_to_u8((const char *)data, 4096) : w_to_u8((const WCHAR *)data, 4096);
         }
 
         HANDLE existing_hwnd = nullptr;
@@ -583,11 +596,13 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             st->key = key;
             tt::U16 wt(win.c_str());
             if (wt.c_str()) st->s_type = (const char16_t *)wt.c_str();
+            st->sync_views();
         }
         if (!file.empty()) st->file = file;
         if (!topic.empty()) st->topic = topic;
         if (cmd == HH_HELP_CONTEXT) st->last_context = data;
         st->caller = caller;
+        st->sync_hwnds();
         existing_hwnd = st->hwnd;
         caption = st->s_caption;
         if (st->wt_w.fsValidMembers & HHWIN_PARAM_RECT) { rc = st->wt_w.rcWindowPos; have_rect = true; }
@@ -601,7 +616,7 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         if (g_hh_wins && g_hh_wins->count(key)) {
             HelpWinState *s2 = (*g_hh_wins)[key];
             s2->hwnd = hwnd;
-            s2->sync_views();
+            s2->sync_hwnds();
         }
         set_hh_error_locked(hwnd ? 0 : (HRESULT)0x80004005u, hwnd ? nullptr : u"Failed to create help window");
         pthread_mutex_unlock(&g_hh_mu);

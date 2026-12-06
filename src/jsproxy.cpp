@@ -13,6 +13,7 @@
 #include "titania.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cmath>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -35,8 +36,19 @@ namespace {
 
 constexpr DWORD ERR_CAN_NOT_COMPLETE = 1003;
 constexpr size_t MAX_PAC_SIZE = 1024 * 1024;
-constexpr int MAX_EVAL_DEPTH = 48;
-constexpr int MAX_EVAL_STEPS = 20000;
+constexpr size_t MAX_JS_STR_LEN = 65536;
+constexpr size_t MAX_REGEX_PAT_LEN = 2048;
+constexpr int MAX_REGEX_STEPS = 50000;
+constexpr int MAX_EVAL_DEPTH = 128;
+constexpr int MAX_EVAL_STEPS = 50000;
+
+long long to_safe_ll(double d, long long lo, long long hi)
+{
+    if (!std::isfinite(d)) return 0;
+    if (d <= (double)lo) return lo;
+    if (d >= (double)hi) return hi;
+    return (long long)d;
+}
 
 struct AutoProxyScriptBuffer {
     DWORD dwStructSize;
@@ -207,7 +219,7 @@ struct JsVal {
         case ValKind::Undef:
         case ValKind::Null: return false;
         case ValKind::Bool: return b;
-        case ValKind::Num:  return num != 0.0;
+        case ValKind::Num:  return num != 0.0 && !std::isnan(num);
         case ValKind::Str:  return !str.empty();
         }
         return false;
@@ -219,9 +231,14 @@ struct JsVal {
         case ValKind::Null:  return "null";
         case ValKind::Bool:  return b ? "true" : "false";
         case ValKind::Num: {
+            if (std::isnan(num)) return "NaN";
+            if (std::isinf(num)) return num < 0 ? "-Infinity" : "Infinity";
             char buf[64];
-            if ((double)(long long)num == num) snprintf(buf, sizeof buf, "%lld", (long long)num);
-            else snprintf(buf, sizeof buf, "%g", num);
+            if (num >= -9007199254740992.0 && num <= 9007199254740992.0 &&
+                (double)(long long)num == num)
+                snprintf(buf, sizeof buf, "%lld", (long long)num);
+            else
+                snprintf(buf, sizeof buf, "%g", num);
             return buf;
         }
         case ValKind::Str:   return str;
@@ -328,6 +345,14 @@ std::vector<Tok> tokenize_pac(const std::string &src)
                 while (i < n && isxdigit((unsigned char)src[i])) i++;
             } else {
                 while (i < n && (isdigit((unsigned char)src[i]) || src[i] == '.')) i++;
+                if (i < n && (src[i] == 'e' || src[i] == 'E')) {
+                    size_t j = i + 1;
+                    if (j < n && (src[j] == '+' || src[j] == '-')) j++;
+                    if (j < n && isdigit((unsigned char)src[j])) {
+                        i = j;
+                        while (i < n && isdigit((unsigned char)src[i])) i++;
+                    }
+                }
             }
             out.push_back({ TokKind::Num, src.substr(s, i - s), "" });
             continue;
@@ -377,15 +402,20 @@ std::vector<Tok> tokenize_pac(const std::string &src)
     return out;
 }
 
-/* Simple exception-free regex matcher for common PAC patterns (^, $, ., .*, \., literal, |) */
-bool simple_regex_match_here(const std::string &pat, size_t pi, const std::string &text, size_t ti, bool icase, int depth)
+/* Simple exception-free regex matcher for common PAC patterns (^, $, ., .*, \., literal, |)
+ * with a strict backtracking step budget to prevent exponential ReDoS. */
+bool simple_regex_match_here(const std::string &pat, size_t pi, const std::string &text, size_t ti,
+                             bool icase, int depth, int &budget)
 {
-    if (depth > 64) return false;
+    if (depth > 64 || budget <= 0) return false;
+    budget--;
     auto ceq = [&](char a, char b) {
         if (!icase) return a == b;
         return tolower((unsigned char)a) == tolower((unsigned char)b);
     };
     while (pi < pat.size()) {
+        if (budget <= 0) return false;
+        budget--;
         if (pat[pi] == '$' && pi + 1 == pat.size()) return ti == text.size();
         bool escaped = false;
         char pc = pat[pi];
@@ -407,20 +437,38 @@ bool simple_regex_match_here(const std::string &pat, size_t pi, const std::strin
         };
         if (star || plus) {
             size_t after = next_pi + 1;
+            /* Collapse consecutive identical '*' quantifiers (e.g., a*a*a* -> a*) */
+            if (star) {
+                while (after < pat.size()) {
+                    bool e2 = false;
+                    char p2 = pat[after];
+                    size_t n2 = after + 1;
+                    if (p2 == '\\' && after + 1 < pat.size()) {
+                        e2 = true;
+                        p2 = pat[after + 1];
+                        n2 = after + 2;
+                    }
+                    if (e2 == escaped && p2 == pc && n2 < pat.size() && pat[n2] == '*')
+                        after = n2 + 1;
+                    else
+                        break;
+                }
+            }
             size_t min_rep = plus ? 1 : 0;
             size_t k = 0;
             while (ti + k < text.size() && char_match(text[ti + k])) k++;
             for (size_t r = k + 1; r-- > min_rep;) {
-                if (simple_regex_match_here(pat, after, text, ti + r, icase, depth + 1)) return true;
+                if (budget <= 0) return false;
+                if (simple_regex_match_here(pat, after, text, ti + r, icase, depth + 1, budget)) return true;
             }
             return false;
         }
         if (qmark) {
             size_t after = next_pi + 1;
             if (ti < text.size() && char_match(text[ti]) &&
-                simple_regex_match_here(pat, after, text, ti + 1, icase, depth + 1))
+                simple_regex_match_here(pat, after, text, ti + 1, icase, depth + 1, budget))
                 return true;
-            return simple_regex_match_here(pat, after, text, ti, icase, depth + 1);
+            return simple_regex_match_here(pat, after, text, ti, icase, depth + 1, budget);
         }
         if (ti >= text.size() || !char_match(text[ti])) return false;
         pi = next_pi;
@@ -431,10 +479,12 @@ bool simple_regex_match_here(const std::string &pat, size_t pi, const std::strin
 
 bool simple_regex_test(const std::string &pat, const std::string &flags, const std::string &text)
 {
+    if (pat.size() > MAX_REGEX_PAT_LEN) return false;
     bool icase = flags.find('i') != std::string::npos;
+    int budget = MAX_REGEX_STEPS;
     /* Split top-level '|' alternatives */
     size_t pos = 0;
-    while (pos <= pat.size()) {
+    while (pos <= pat.size() && budget > 0) {
         size_t bar = std::string::npos;
         for (size_t i = pos; i < pat.size(); i++) {
             if (pat[i] == '\\' && i + 1 < pat.size()) { i++; continue; }
@@ -442,10 +492,10 @@ bool simple_regex_test(const std::string &pat, const std::string &flags, const s
         }
         std::string sub = (bar == std::string::npos) ? pat.substr(pos) : pat.substr(pos, bar - pos);
         if (!sub.empty() && sub[0] == '^') {
-            if (simple_regex_match_here(sub, 1, text, 0, icase, 0)) return true;
+            if (simple_regex_match_here(sub, 1, text, 0, icase, 0, budget)) return true;
         } else {
-            for (size_t ti = 0; ti <= text.size(); ti++) {
-                if (simple_regex_match_here(sub, 0, text, ti, icase, 0)) return true;
+            for (size_t ti = 0; ti <= text.size() && budget > 0; ti++) {
+                if (simple_regex_match_here(sub, 0, text, ti, icase, 0, budget)) return true;
             }
         }
         if (bar == std::string::npos) break;
@@ -469,13 +519,34 @@ struct PacEval {
 
     explicit PacEval(const std::vector<Tok> &t) : toks(t) {}
 
+    struct DepthGuard {
+        PacEval &ev;
+        bool ok;
+        explicit DepthGuard(PacEval &e)
+            : ev(e), ok(!e.aborted && e.depth < MAX_EVAL_DEPTH && ++e.steps <= MAX_EVAL_STEPS)
+        {
+            if (ok) ev.depth++;
+            else ev.aborted = true;
+        }
+        ~DepthGuard() { if (ok) ev.depth--; }
+    };
+
+    JsVal concat_strings(const std::string &a, const std::string &b)
+    {
+        if (a.size() > MAX_JS_STR_LEN || b.size() > MAX_JS_STR_LEN - a.size()) {
+            aborted = true;
+            return JsVal::undef();
+        }
+        return JsVal::string(a + b);
+    }
+
     const Tok &at(size_t i) const { return i < toks.size() ? toks[i] : toks.back(); }
 
     void skip_balanced(size_t &i, TokKind open_k, TokKind close_k) const
     {
         if (at(i).kind != open_k) return;
         int lvl = 0;
-        while (i < toks.size() && at(i).kind != TokKind::Eof) {
+        while (i < toks.size() && at(i).kind != TokKind::Eof && !aborted) {
             if (at(i).kind == open_k) lvl++;
             else if (at(i).kind == close_k) { lvl--; if (lvl == 0) { i++; return; } }
             i++;
@@ -486,7 +557,7 @@ struct PacEval {
     {
         size_t i = 0;
         std::map<std::string, JsVal> dummy_locals;
-        while (i < toks.size() && at(i).kind != TokKind::Eof) {
+        while (i < toks.size() && at(i).kind != TokKind::Eof && !aborted) {
             if (at(i).kind == TokKind::Ident && at(i).text == "function") {
                 i++;
                 if (at(i).kind != TokKind::Ident) continue;
@@ -553,22 +624,32 @@ struct PacEval {
             time_t now = time(nullptr);
             struct tm tmv = {};
             if (gmt) gmtime_r(&now, &tmv); else localtime_r(&now, &tmv);
-            if (cnt == 1) return JsVal::boolean(tmv.tm_hour == (int)args[0].to_number());
+            if (cnt == 1) return JsVal::boolean(tmv.tm_hour == (int)to_safe_ll(args[0].to_number(), -24, 48));
             if (cnt == 2) {
-                int h1 = (int)args[0].to_number(), h2 = (int)args[1].to_number();
+                int h1 = (int)to_safe_ll(args[0].to_number(), -24, 48);
+                int h2 = (int)to_safe_ll(args[1].to_number(), -24, 48);
                 return JsVal::boolean(h1 <= h2 ? (tmv.tm_hour >= h1 && tmv.tm_hour <= h2) : (tmv.tm_hour >= h1 || tmv.tm_hour <= h2));
             }
             if (cnt == 4) {
                 int cur = tmv.tm_hour * 60 + tmv.tm_min;
-                int a = (int)args[0].to_number() * 60 + (int)args[1].to_number();
-                int b = (int)args[2].to_number() * 60 + (int)args[3].to_number();
+                int a = (int)to_safe_ll(args[0].to_number(), 0, 24) * 60 + (int)to_safe_ll(args[1].to_number(), 0, 60);
+                int b = (int)to_safe_ll(args[2].to_number(), 0, 24) * 60 + (int)to_safe_ll(args[3].to_number(), 0, 60);
                 return JsVal::boolean(a <= b ? (cur >= a && cur <= b) : (cur >= a || cur <= b));
             }
             return JsVal::boolean(false);
         }
         if (name == "dateRange") return JsVal::boolean(true);
         if (name == "alert") return JsVal::undef();
-        if (name == "parseInt") return JsVal::number((double)strtoll(sarg(0).c_str(), nullptr, args.size() > 1 ? (int)args[1].to_number() : 10));
+        if (name == "parseInt") {
+            int radix = 10;
+            if (args.size() > 1) {
+                double r = args[1].to_number();
+                if (!std::isfinite(r) || r < 0.0 || r > 36.0) return JsVal::number(0.0);
+                radix = (int)r;
+                if (radix != 0 && (radix < 2 || radix > 36)) return JsVal::number(0.0);
+            }
+            return JsVal::number((double)strtoll(sarg(0).c_str(), nullptr, radix));
+        }
         auto fit = funcs.find(name);
         if (fit != funcs.end()) return call_func(fit->second, args);
         return JsVal::undef();
@@ -576,8 +657,8 @@ struct PacEval {
 
     JsVal call_func(const PacFuncDef &fn, const std::vector<JsVal> &args)
     {
-        if (depth >= MAX_EVAL_DEPTH || ++steps > MAX_EVAL_STEPS) { aborted = true; return JsVal::undef(); }
-        depth++;
+        DepthGuard dg(*this);
+        if (!dg.ok) return JsVal::undef();
         std::map<std::string, JsVal> locals;
         for (size_t k = 0; k < fn.params.size(); k++)
             locals[fn.params[k]] = (k < args.size()) ? args[k] : JsVal::undef();
@@ -585,7 +666,6 @@ struct PacEval {
         bool returned = false;
         JsVal ret = JsVal::undef();
         exec_block(i, locals, returned, ret);
-        depth--;
         return returned ? ret : JsVal::undef();
     }
 
@@ -609,25 +689,29 @@ struct PacEval {
 
     JsVal eval_expr(size_t &i, std::map<std::string, JsVal> &locals)
     {
-        if (aborted || depth >= MAX_EVAL_DEPTH || ++steps > MAX_EVAL_STEPS) { aborted = true; return JsVal::undef(); }
+        DepthGuard dg(*this);
+        if (!dg.ok) return JsVal::undef();
         return eval_assign(i, locals);
     }
 
     JsVal eval_assign(size_t &i, std::map<std::string, JsVal> &locals)
     {
+        DepthGuard dg(*this);
+        if (!dg.ok) return JsVal::undef();
         if (at(i).kind == TokKind::Ident && (at(i + 1).kind == TokKind::Eq || at(i + 1).kind == TokKind::PlusEq)) {
             std::string name = at(i).text;
             TokKind op = at(i + 1).kind;
             i += 2;
             JsVal rhs = eval_assign(i, locals);
+            if (aborted) return JsVal::undef();
             if (op == TokKind::PlusEq) {
                 JsVal lhs = lookup_var(name, locals);
                 if (lhs.kind == ValKind::Str || rhs.kind == ValKind::Str)
-                    rhs = JsVal::string(lhs.to_string() + rhs.to_string());
+                    rhs = concat_strings(lhs.to_string(), rhs.to_string());
                 else
                     rhs = JsVal::number(lhs.to_number() + rhs.to_number());
             }
-            assign_var(name, rhs, locals);
+            if (!aborted) assign_var(name, rhs, locals);
             return rhs;
         }
         return eval_ternary(i, locals);
@@ -635,12 +719,14 @@ struct PacEval {
 
     JsVal eval_ternary(size_t &i, std::map<std::string, JsVal> &locals)
     {
+        DepthGuard dg(*this);
+        if (!dg.ok) return JsVal::undef();
         JsVal cond = eval_or(i, locals);
-        if (at(i).kind == TokKind::Question) {
+        if (!aborted && at(i).kind == TokKind::Question) {
             i++;
             if (cond.truthy()) {
                 JsVal t = eval_assign(i, locals);
-                if (at(i).kind == TokKind::Colon) { i++; skip_expr_to_delim(i, false); }
+                if (!aborted && at(i).kind == TokKind::Colon) { i++; skip_expr_to_delim(i, false); }
                 return t;
             } else {
                 skip_expr_to_delim(i, true);
@@ -774,11 +860,12 @@ struct PacEval {
     JsVal eval_add(size_t &i, std::map<std::string, JsVal> &locals)
     {
         JsVal v = eval_mul(i, locals);
-        while (at(i).kind == TokKind::Plus || at(i).kind == TokKind::Minus) {
+        while (!aborted && (at(i).kind == TokKind::Plus || at(i).kind == TokKind::Minus)) {
             TokKind op = at(i++).kind;
             JsVal r = eval_mul(i, locals);
+            if (aborted) return JsVal::undef();
             if (op == TokKind::Plus && (v.kind == ValKind::Str || r.kind == ValKind::Str))
-                v = JsVal::string(v.to_string() + r.to_string());
+                v = concat_strings(v.to_string(), r.to_string());
             else if (op == TokKind::Plus)
                 v = JsVal::number(v.to_number() + r.to_number());
             else
@@ -790,19 +877,22 @@ struct PacEval {
     JsVal eval_mul(size_t &i, std::map<std::string, JsVal> &locals)
     {
         JsVal v = eval_unary(i, locals);
-        while (at(i).kind == TokKind::Star || at(i).kind == TokKind::Slash || at(i).kind == TokKind::Percent) {
+        while (!aborted && (at(i).kind == TokKind::Star || at(i).kind == TokKind::Slash || at(i).kind == TokKind::Percent)) {
             TokKind op = at(i++).kind;
             JsVal r = eval_unary(i, locals);
+            if (aborted) return JsVal::undef();
             double a = v.to_number(), b = r.to_number();
             if (op == TokKind::Star) v = JsVal::number(a * b);
             else if (op == TokKind::Slash) v = JsVal::number(b != 0.0 ? a / b : 0.0);
-            else v = JsVal::number(b != 0.0 ? (double)((long long)a % (long long)b) : 0.0);
+            else v = JsVal::number((std::isfinite(a) && std::isfinite(b) && b != 0.0) ? std::fmod(a, b) : 0.0);
         }
         return v;
     }
 
     JsVal eval_unary(size_t &i, std::map<std::string, JsVal> &locals)
     {
+        DepthGuard dg(*this);
+        if (!dg.ok) return JsVal::undef();
         if (at(i).kind == TokKind::Bang) { i++; return JsVal::boolean(!eval_unary(i, locals).truthy()); }
         if (at(i).kind == TokKind::Minus) { i++; return JsVal::number(-eval_unary(i, locals).to_number()); }
         if (at(i).kind == TokKind::Plus) { i++; return JsVal::number(eval_unary(i, locals).to_number()); }
@@ -836,6 +926,8 @@ struct PacEval {
 
     JsVal eval_postfix(size_t &i, std::map<std::string, JsVal> &locals)
     {
+        DepthGuard dg(*this);
+        if (!dg.ok) return JsVal::undef();
         JsVal v;
         std::string rx_pat, rx_flags;
         bool is_regex = false;
@@ -896,7 +988,8 @@ struct PacEval {
                     else if (prop == "toUpperCase") v = JsVal::string(to_upper_ascii(s));
                     else if (prop == "indexOf") {
                         std::string needle = args.size() > 0 ? args[0].to_string() : "";
-                        size_t from = (args.size() > 1 && args[1].to_number() > 0) ? (size_t)args[1].to_number() : 0;
+                        long long f = args.size() > 1 ? to_safe_ll(args[1].to_number(), 0, (long long)s.size() + 1) : 0;
+                        size_t from = f > 0 ? (size_t)f : 0;
                         size_t p = (from <= s.size()) ? s.find(needle, from) : std::string::npos;
                         v = JsVal::number(p == std::string::npos ? -1.0 : (double)p);
                     } else if (prop == "lastIndexOf") {
@@ -904,24 +997,26 @@ struct PacEval {
                         size_t p = s.rfind(needle);
                         v = JsVal::number(p == std::string::npos ? -1.0 : (double)p);
                     } else if (prop == "substring" || prop == "slice") {
-                        long long a = args.size() > 0 ? (long long)args[0].to_number() : 0;
-                        long long b = args.size() > 1 ? (long long)args[1].to_number() : (long long)s.size();
+                        long long sz = (long long)s.size();
+                        long long a = args.size() > 0 ? to_safe_ll(args[0].to_number(), -sz, sz) : 0;
+                        long long b = args.size() > 1 ? to_safe_ll(args[1].to_number(), -sz, sz) : sz;
                         if (prop == "slice") {
-                            if (a < 0) a = std::max<long long>(0, (long long)s.size() + a);
-                            if (b < 0) b = std::max<long long>(0, (long long)s.size() + b);
+                            if (a < 0) a = std::max<long long>(0, sz + a);
+                            if (b < 0) b = std::max<long long>(0, sz + b);
                         } else {
                             if (a < 0) a = 0;
                             if (b < 0) b = 0;
                             if (a > b) std::swap(a, b);
                         }
-                        if (a > (long long)s.size()) a = (long long)s.size();
-                        if (b > (long long)s.size()) b = (long long)s.size();
+                        if (a > sz) a = sz;
+                        if (b > sz) b = sz;
                         v = JsVal::string(b > a ? s.substr((size_t)a, (size_t)(b - a)) : "");
                     } else if (prop == "substr") {
-                        long long a = args.size() > 0 ? (long long)args[0].to_number() : 0;
-                        if (a < 0) a = std::max<long long>(0, (long long)s.size() + a);
-                        long long len = args.size() > 1 ? (long long)args[1].to_number() : (long long)s.size();
-                        if (a >= (long long)s.size() || len <= 0) v = JsVal::string("");
+                        long long sz = (long long)s.size();
+                        long long a = args.size() > 0 ? to_safe_ll(args[0].to_number(), -sz, sz) : 0;
+                        if (a < 0) a = std::max<long long>(0, sz + a);
+                        long long len = args.size() > 1 ? to_safe_ll(args[1].to_number(), 0, sz) : sz;
+                        if (a >= sz || len <= 0) v = JsVal::string("");
                         else v = JsVal::string(s.substr((size_t)a, (size_t)len));
                     } else if (prop == "startsWith") {
                         std::string pre = args.size() > 0 ? args[0].to_string() : "";
@@ -930,7 +1025,7 @@ struct PacEval {
                         std::string suf = args.size() > 0 ? args[0].to_string() : "";
                         v = JsVal::boolean(s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0);
                     } else if (prop == "charAt") {
-                        long long idx = args.size() > 0 ? (long long)args[0].to_number() : 0;
+                        long long idx = args.size() > 0 ? to_safe_ll(args[0].to_number(), -1, (long long)s.size()) : 0;
                         v = JsVal::string((idx >= 0 && (size_t)idx < s.size()) ? std::string(1, s[(size_t)idx]) : "");
                     } else if (prop == "trim") {
                         size_t a = 0, b = s.size();
@@ -951,8 +1046,10 @@ struct PacEval {
         return v;
     }
 
-    void skip_stmt(size_t &i) const
+    void skip_stmt(size_t &i)
     {
+        DepthGuard dg(*this);
+        if (!dg.ok) return;
         if (at(i).kind == TokKind::LBrace) {
             skip_balanced(i, TokKind::LBrace, TokKind::RBrace);
             return;
@@ -961,7 +1058,7 @@ struct PacEval {
             i++;
             skip_balanced(i, TokKind::LParen, TokKind::RParen);
             skip_stmt(i);
-            if (at(i).kind == TokKind::Ident && at(i).text == "else") { i++; skip_stmt(i); }
+            if (!aborted && at(i).kind == TokKind::Ident && at(i).text == "else") { i++; skip_stmt(i); }
             return;
         }
         if (at(i).kind == TokKind::Ident && (at(i).text == "while" || at(i).text == "for")) {
@@ -971,7 +1068,8 @@ struct PacEval {
             return;
         }
         int par = 0;
-        while (at(i).kind != TokKind::Eof) {
+        while (at(i).kind != TokKind::Eof && !aborted) {
+            if (++steps > MAX_EVAL_STEPS) { aborted = true; return; }
             TokKind k = at(i).kind;
             if (k == TokKind::LParen) par++;
             else if (k == TokKind::RParen && par > 0) par--;
@@ -983,6 +1081,8 @@ struct PacEval {
 
     void exec_block(size_t &i, std::map<std::string, JsVal> &locals, bool &returned, JsVal &ret)
     {
+        DepthGuard dg(*this);
+        if (!dg.ok) return;
         if (at(i).kind != TokKind::LBrace) return;
         i++;
         while (at(i).kind != TokKind::RBrace && at(i).kind != TokKind::Eof && !returned && !aborted) {
@@ -993,7 +1093,8 @@ struct PacEval {
 
     void exec_stmt(size_t &i, std::map<std::string, JsVal> &locals, bool &returned, JsVal &ret)
     {
-        if (aborted || ++steps > MAX_EVAL_STEPS) { aborted = true; return; }
+        DepthGuard dg(*this);
+        if (!dg.ok) return;
         if (at(i).kind == TokKind::Semi) { i++; return; }
         if (at(i).kind == TokKind::LBrace) { exec_block(i, locals, returned, ret); return; }
         if (at(i).kind == TokKind::Ident && at(i).text == "return") {
@@ -1150,6 +1251,7 @@ bool evaluate_pac_script(const std::string &script, const std::string &url, cons
     std::vector<Tok> toks = tokenize_pac(script);
     PacEval ev(toks);
     ev.index_top_level();
+    if (ev.aborted) return false;
     auto it = ev.funcs.find("FindProxyForURL");
     if (it == ev.funcs.end()) return false;
     std::string h = host.empty() ? extract_host_from_url(url) : host;
