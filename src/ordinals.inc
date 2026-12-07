@@ -3422,3 +3422,5 @@
 { "xinput9_1_0", 3, "XInputSetState" },
 { "xinput9_1_0", 4, "XInputGetCapabilities" },
 { "xinput9_1_0", 5, "XInputGetDSoundAudioDeviceGuids" },
+{ "srclient", 1, "SysprepCleanup" },
+{ "srclient", 2, "SysprepGeneralize" },

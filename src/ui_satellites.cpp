@@ -597,14 +597,15 @@ static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int 
     std::lock_guard<std::mutex> g(mag_mu);
     auto &ws = mag_windows[hwnd];
     ws.filter_mode = dwFilterMode;
-    ws.filter_hwnds.assign(pHWND, pHWND + count);
+    if (count > 0) ws.filter_hwnds.assign(pHWND, pHWND + count);
+    else ws.filter_hwnds.clear();
     return TRUE;
 }
 
 static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int count, HWND *pHWND)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    if (count < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (count < 0 || (count > 0 && !pHWND)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     NTSTATUS st = 0;
     if (pdwFilterMode && !tt_probe_write_range(pdwFilterMode, sizeof(DWORD), &st)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -616,7 +617,7 @@ static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int
     const auto *list = (it != mag_windows.end()) ? &it->second.filter_hwnds : nullptr;
     int total = list ? (int)list->size() : 0;
     if (pdwFilterMode) *pdwFilterMode = mode;
-    if (count == 0 || !pHWND) return total;
+    if (count == 0) return total;
     int n = count < total ? count : total;
     if (n > 0) {
         if (!tt_probe_write_range(pHWND, (size_t)n * sizeof(HWND), &st)) {

@@ -172,14 +172,14 @@ struct IShellItem2_s32 : IShellItem_s32 {
     virtual HRESULT WINAPI GetPropertyStoreForKeys(const PROPERTYKEY *rgKeys, UINT cKeys, DWORD flags, const GUID &riid, void **ppv) = 0;
     virtual HRESULT WINAPI GetPropertyDescriptionList(const PROPERTYKEY &keyType, const GUID &riid, void **ppv) = 0;
     virtual HRESULT WINAPI Update(void *pbc) = 0;
-    virtual HRESULT WINAPI GetProperty(const PROPERTYKEY &key, PROPVARIANT *ppropvar) = 0;
-    virtual HRESULT WINAPI GetCLSID(const PROPERTYKEY &key, GUID *pclsid) = 0;
-    virtual HRESULT WINAPI GetFileTime(const PROPERTYKEY &key, FILETIME_s32 *pft) = 0;
-    virtual HRESULT WINAPI GetInt32(const PROPERTYKEY &key, int *pi) = 0;
-    virtual HRESULT WINAPI GetString(const PROPERTYKEY &key, WCHAR **ppsz) = 0;
-    virtual HRESULT WINAPI GetUInt32(const PROPERTYKEY &key, ULONG *pui) = 0;
-    virtual HRESULT WINAPI GetUInt64(const PROPERTYKEY &key, ULONGLONG *pull) = 0;
-    virtual HRESULT WINAPI GetBool(const PROPERTYKEY &key, BOOL *pf) = 0;
+    virtual HRESULT WINAPI GetProperty(const PROPERTYKEY *key, PROPVARIANT *ppropvar) = 0;
+    virtual HRESULT WINAPI GetCLSID(const PROPERTYKEY *key, GUID *pclsid) = 0;
+    virtual HRESULT WINAPI GetFileTime(const PROPERTYKEY *key, FILETIME_s32 *pft) = 0;
+    virtual HRESULT WINAPI GetInt32(const PROPERTYKEY *key, int *pi) = 0;
+    virtual HRESULT WINAPI GetString(const PROPERTYKEY *key, WCHAR **ppsz) = 0;
+    virtual HRESULT WINAPI GetUInt32(const PROPERTYKEY *key, ULONG *pui) = 0;
+    virtual HRESULT WINAPI GetUInt64(const PROPERTYKEY *key, ULONGLONG *pull) = 0;
+    virtual HRESULT WINAPI GetBool(const PROPERTYKEY *key, BOOL *pf) = 0;
 };
 
 struct IEnumShellItems_s32 : tt::IUnknown {
@@ -1167,21 +1167,24 @@ public:
         return E_NOTIMPL;
     }
     HRESULT WINAPI Update(void *) override { return S_OK; }
-    HRESULT WINAPI GetProperty(const PROPERTYKEY &key, PROPVARIANT *ppropvar) override
+    HRESULT WINAPI GetProperty(const PROPERTYKEY *key, PROPVARIANT *ppropvar) override
     {
         if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(*ppropvar))) return E_POINTER;
         memset(ppropvar, 0, sizeof(*ppropvar));
+        if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG;
+        PROPERTYKEY k = {};
+        memcpy(&k, key, sizeof(k));
         IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path_, false);
         if (ps) {
-            HRESULT hr = ps->GetValue(&key, ppropvar);
+            HRESULT hr = ps->GetValue(&k, ppropvar);
             ps->Release();
             if (hr == S_OK && ppropvar->vt != VT_EMPTY) return S_OK;
             clear_propvar(ppropvar);
         }
-        synth_fs_property(eff_path(), key, ppropvar);
+        synth_fs_property(eff_path(), k, ppropvar);
         return S_OK;
     }
-    HRESULT WINAPI GetCLSID(const PROPERTYKEY &key, GUID *pclsid) override
+    HRESULT WINAPI GetCLSID(const PROPERTYKEY *key, GUID *pclsid) override
     {
         if (!pclsid || !tt_mem_writable(pclsid, sizeof(*pclsid))) return E_POINTER;
         PROPVARIANT pv = {};
@@ -1192,7 +1195,7 @@ public:
         clear_propvar(&pv);
         return ret;
     }
-    HRESULT WINAPI GetFileTime(const PROPERTYKEY &key, FILETIME_s32 *pft) override
+    HRESULT WINAPI GetFileTime(const PROPERTYKEY *key, FILETIME_s32 *pft) override
     {
         if (!pft || !tt_mem_writable(pft, sizeof(*pft))) return E_POINTER;
         PROPVARIANT pv = {};
@@ -1207,7 +1210,7 @@ public:
         clear_propvar(&pv);
         return ret;
     }
-    HRESULT WINAPI GetInt32(const PROPERTYKEY &key, int *pi) override
+    HRESULT WINAPI GetInt32(const PROPERTYKEY *key, int *pi) override
     {
         if (!pi || !tt_mem_writable(pi, sizeof(*pi))) return E_POINTER;
         PROPVARIANT pv = {};
@@ -1218,7 +1221,7 @@ public:
         clear_propvar(&pv);
         return ret;
     }
-    HRESULT WINAPI GetString(const PROPERTYKEY &key, WCHAR **ppsz) override
+    HRESULT WINAPI GetString(const PROPERTYKEY *key, WCHAR **ppsz) override
     {
         if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
         *ppsz = nullptr;
@@ -1229,7 +1232,7 @@ public:
         clear_propvar(&pv);
         return E_FAIL;
     }
-    HRESULT WINAPI GetUInt32(const PROPERTYKEY &key, ULONG *pui) override
+    HRESULT WINAPI GetUInt32(const PROPERTYKEY *key, ULONG *pui) override
     {
         if (!pui || !tt_mem_writable(pui, sizeof(*pui))) return E_POINTER;
         PROPVARIANT pv = {};
@@ -1240,7 +1243,7 @@ public:
         clear_propvar(&pv);
         return ret;
     }
-    HRESULT WINAPI GetUInt64(const PROPERTYKEY &key, ULONGLONG *pull) override
+    HRESULT WINAPI GetUInt64(const PROPERTYKEY *key, ULONGLONG *pull) override
     {
         if (!pull || !tt_mem_writable(pull, sizeof(*pull))) return E_POINTER;
         PROPVARIANT pv = {};
@@ -1251,7 +1254,7 @@ public:
         clear_propvar(&pv);
         return ret;
     }
-    HRESULT WINAPI GetBool(const PROPERTYKEY &key, BOOL *pf) override
+    HRESULT WINAPI GetBool(const PROPERTYKEY *key, BOOL *pf) override
     {
         if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER;
         PROPVARIANT pv = {};

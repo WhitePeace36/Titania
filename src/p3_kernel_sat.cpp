@@ -87,9 +87,14 @@ struct TS_ALL_PROCESSES_INFO_ {
 struct alignas(8) TS_COUNTER_ {
     DWORD dwCounterID;
     BOOLEAN bResult;
-    alignas(8) LONGLONG Value;
+    BYTE _pad1[3];
+    DWORD dwValue;
+    DWORD _pad2;
+    alignas(8) LONGLONG StartTime;
 };
-static_assert(sizeof(TS_COUNTER_) == 16);
+static_assert(offsetof(TS_COUNTER_, dwValue) == 8);
+static_assert(offsetof(TS_COUNTER_, StartTime) == 16);
+static_assert(sizeof(TS_COUNTER_) == 24);
 
 constexpr DWORD ERROR_CTX_WINSTATION_NOT_FOUND_ = 7022u;
 constexpr NTSTATUS STATUS_NOT_SUPPORTED_WS_ = (NTSTATUS)0xC00000BBu;
@@ -147,7 +152,7 @@ void build_default_user_sid(BYTE sid[28])
 
 static WINAPI BOOLEAN tt_WinStationEnumerateW(HANDLE hServer, SESSIONIDW_ **ppSessionIds, DWORD *pCount)
 {
-    (void)hServer;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!ppSessionIds || !pCount || !tt_mem_writable(ppSessionIds, sizeof(*ppSessionIds)) || !tt_mem_writable(pCount, sizeof(*pCount))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -176,7 +181,7 @@ static WINAPI BOOLEAN tt_WinStationFreeMemory(void *pBuffer)
 
 static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, ULONG *pNumberOfProcesses, void **ppProcessList)
 {
-    (void)hServer;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (Level != 0 || !pNumberOfProcesses || !ppProcessList ||
         !tt_mem_writable(pNumberOfProcesses, sizeof(*pNumberOfProcesses)) ||
         !tt_mem_writable(ppProcessList, sizeof(*ppProcessList))) {
@@ -214,7 +219,8 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
 
 static WINAPI BOOLEAN tt_WinStationGetProcessSid(HANDLE hServer, DWORD ProcessId, ULONGLONG ProcessStartTime, void *pProcessUserSid, DWORD *dwSidSize)
 {
-    (void)hServer; (void)ProcessId; (void)ProcessStartTime;
+    (void)ProcessId; (void)ProcessStartTime;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!dwSidSize || !tt_mem_writable(dwSidSize, sizeof(*dwSidSize))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -237,7 +243,7 @@ static WINAPI BOOLEAN tt_WinStationGetProcessSid(HANDLE hServer, DWORD ProcessId
 static WINAPI BOOLEAN tt_WinStationQueryInformationW(HANDLE hServer, ULONG SessionId, int InfoClass,
                                                      void *pBuffer, ULONG BufferLength, ULONG *pReturnLength)
 {
-    (void)hServer;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!pReturnLength || !tt_mem_writable(pReturnLength, sizeof(*pReturnLength))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -277,7 +283,7 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationW(HANDLE hServer, ULONG Sessi
 static WINAPI BOOLEAN tt_WinStationQueryInformationA(HANDLE hServer, ULONG SessionId, int InfoClass,
                                                      void *pBuffer, ULONG BufferLength, ULONG *pReturnLength)
 {
-    (void)hServer;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!pReturnLength || !tt_mem_writable(pReturnLength, sizeof(*pReturnLength))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -319,7 +325,8 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationA(HANDLE hServer, ULONG Sessi
 
 static WINAPI BOOLEAN tt_WinStationRegisterConsoleNotification(HANDLE hServer, HWND hWnd, DWORD dwFlags)
 {
-    (void)hServer; (void)dwFlags;
+    (void)dwFlags;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!hWnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_winsta_lock);
     g_console_notify_hwnds.insert(hWnd);
@@ -328,7 +335,7 @@ static WINAPI BOOLEAN tt_WinStationRegisterConsoleNotification(HANDLE hServer, H
 
 static WINAPI BOOLEAN tt_WinStationUnRegisterConsoleNotification(HANDLE hServer, HWND hWnd)
 {
-    (void)hServer;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!hWnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_winsta_lock);
     g_console_notify_hwnds.erase(hWnd);
@@ -385,12 +392,15 @@ static WINAPI HANDLE tt_WinStationOpenServerW(const WCHAR *pServerName)
 static WINAPI HANDLE tt_WinStationOpenServerA(const char *pServerName)
 {
     if (!pServerName) return tt_WinStationOpenServerW(nullptr);
-    if (!tt_mem_readable(pServerName, 1)) {
+    size_t len = 0;
+    if (!tt_safe_strnlen(pServerName, 1, 255, &len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    char abuf[256] = {};
+    if (len) memcpy(abuf, pServerName, len);
     WCHAR wbuf[256] = {};
-    tt_acp_to_utf16(pServerName, -1, wbuf, 256);
+    tt_acp_to_utf16(abuf, -1, wbuf, 256);
     wbuf[255] = 0;
     return tt_WinStationOpenServerW(wbuf);
 }
@@ -449,10 +459,14 @@ static WINAPI BOOLEAN tt_WinStationEnumerate_IndexedW(HANDLE hServer, DWORD *pEn
         tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
         return FALSE;
     }
-    if (!pSessionId || *pByteCount < sizeof(SESSIONIDW_) || !tt_mem_writable(pSessionId, sizeof(SESSIONIDW_))) {
+    if (!pSessionId || *pByteCount < sizeof(SESSIONIDW_)) {
         *pEntries = 0;
         *pByteCount = sizeof(SESSIONIDW_);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(pSessionId, sizeof(SESSIONIDW_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     memset(pSessionId, 0, sizeof(SESSIONIDW_));
@@ -480,10 +494,14 @@ static WINAPI BOOLEAN tt_WinStationEnumerate_IndexedA(HANDLE hServer, DWORD *pEn
         tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
         return FALSE;
     }
-    if (!pSessionId || *pByteCount < sizeof(SESSIONIDA_) || !tt_mem_writable(pSessionId, sizeof(SESSIONIDA_))) {
+    if (!pSessionId || *pByteCount < sizeof(SESSIONIDA_)) {
         *pEntries = 0;
         *pByteCount = sizeof(SESSIONIDA_);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(pSessionId, sizeof(SESSIONIDA_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     memset(pSessionId, 0, sizeof(SESSIONIDA_));
@@ -633,7 +651,8 @@ static WINAPI BOOLEAN tt_WinStationGetTermSrvCountersValue(HANDLE hServer, ULONG
         }
         for (ULONG i = 0; i < dwEntries; i++) {
             pCounter[i].bResult = FALSE;
-            pCounter[i].Value = 0;
+            pCounter[i].dwValue = 0;
+            pCounter[i].StartTime = 0;
         }
     }
     return TRUE;
@@ -650,20 +669,20 @@ static WINAPI BOOLEAN tt_WinStationGetMachinePolicy(HANDLE hServer, void *pPolic
     return FALSE;
 }
 
-static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameW(HANDLE hServer, ULONG Lana, ULONG Length, WCHAR **ppLanAdapterName)
+static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameW(HANDLE hServer, ULONG Lana, ULONG Length,
+                                                     WCHAR *pLanAdapterName, ULONG *pBufLen, ULONG Reserved)
 {
-    (void)Lana; (void)Length;
+    (void)Lana; (void)Length; (void)pLanAdapterName; (void)pBufLen; (void)Reserved;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (ppLanAdapterName && tt_mem_writable(ppLanAdapterName, sizeof(*ppLanAdapterName))) *ppLanAdapterName = nullptr;
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
 
-static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameA(HANDLE hServer, ULONG Lana, ULONG Length, char **ppLanAdapterName)
+static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameA(HANDLE hServer, ULONG Lana, ULONG Length,
+                                                     char *pLanAdapterName, ULONG *pBufLen, ULONG Reserved)
 {
-    (void)Lana; (void)Length;
+    (void)Lana; (void)Length; (void)pLanAdapterName; (void)pBufLen; (void)Reserved;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (ppLanAdapterName && tt_mem_writable(ppLanAdapterName, sizeof(*ppLanAdapterName))) *ppLanAdapterName = nullptr;
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -1124,11 +1143,13 @@ static WINAPI HRESULT vss_writer_initialize(void *self, GUID idWriter, const WCH
                                             DWORD aws, DWORD bIOThrottlingOnly, const WCHAR *wszWriterInstanceName)
 {
     (void)dwTimeoutFreeze; (void)aws; (void)bIOThrottlingOnly; (void)wszWriterInstanceName;
-    if (!self || !wszWriterName) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!self || !wszWriterName || !tt_safe_wcsnlen(wszWriterName, 4096, &nlen)) return E_INVALIDARG;
+    std::u16string name((const char16_t *)wszWriterName, nlen);
     tt::ScopedLock lk(g_vss_lock);
     auto &w = g_vss_writers[self];
     w.id = idWriter;
-    w.name = (const char16_t *)wszWriterName;
+    w.name = std::move(name);
     w.usage = ut;
     w.source = st;
     w.level = nLevel;
@@ -1142,11 +1163,13 @@ static WINAPI HRESULT vss_jet_writer_initialize(void *self, GUID idWriter, const
                                                 DWORD dwFlags)
 {
     (void)bSystemService; (void)bBootableSystemState; (void)wszFilesToInclude; (void)wszFilesToExclude; (void)dwFlags;
-    if (!self || !wszWriterName) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!self || !wszWriterName || !tt_safe_wcsnlen(wszWriterName, 4096, &nlen)) return E_INVALIDARG;
+    std::u16string name((const char16_t *)wszWriterName, nlen);
     tt::ScopedLock lk(g_vss_lock);
     auto &w = g_vss_writers[self];
     w.id = idWriter;
-    w.name = (const char16_t *)wszWriterName;
+    w.name = std::move(name);
     w.initialized = true;
     return S_OK;
 }
@@ -1782,10 +1805,14 @@ struct alignas(8) VIRTUAL_DISK_PROGRESS_ {
 };
 static_assert(sizeof(VIRTUAL_DISK_PROGRESS_) == 24);
 
-struct GET_VIRTUAL_DISK_INFO_HDR_ {
+struct alignas(8) GET_VIRTUAL_DISK_INFO_HDR_ {
     DWORD Version;
+    DWORD Reserved;
     VIRTUAL_STORAGE_TYPE_ VirtualStorageType;
+    DWORD PadTail;
 };
+static_assert(offsetof(GET_VIRTUAL_DISK_INFO_HDR_, VirtualStorageType) == 8);
+static_assert(sizeof(GET_VIRTUAL_DISK_INFO_HDR_) == 32);
 
 struct GuidLess_ {
     bool operator()(const GUID &a, const GUID &b) const {
@@ -2236,8 +2263,9 @@ static WINAPI HRESULT tt_CfConnectSyncRoot(const WCHAR *sync_root_path, const vo
                                            DWORD flags, LONGLONG *conn_key)
 {
     (void)cb_table; (void)cb_ctx; (void)flags;
-    if (conn_key && tt_mem_writable(conn_key, sizeof(LONGLONG))) *conn_key = 0;
-    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0] || !conn_key)
+    if (!conn_key || !tt_mem_writable(conn_key, sizeof(LONGLONG))) return E_INVALIDARG;
+    *conn_key = 0;
+    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0])
         return E_INVALIDARG;
     return CF_HR_NOT_SUPPORTED_;
 }
@@ -2419,14 +2447,14 @@ static WINAPI HRESULT tt_CfUpdateSyncProviderStatus(LONGLONG conn_key, DWORD pro
 static WINAPI HRESULT tt_CfGetCorrelationVector(HANDLE h, void *cv)
 {
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
-    if (!cv || !tt_mem_writable(cv, 129)) return E_INVALIDARG;
+    if (!cv || !tt_mem_writable(cv, 130)) return E_INVALIDARG;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
 static WINAPI HRESULT tt_CfSetCorrelationVector(HANDLE h, const void *cv)
 {
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
-    if (!cv || !tt_mem_readable(cv, 129)) return E_INVALIDARG;
+    if (!cv || !tt_mem_readable(cv, 130)) return E_INVALIDARG;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
@@ -2731,8 +2759,9 @@ static WINAPI HRESULT tt_WofFileEnumFiles(const WCHAR *volume, ULONG algorithm, 
 static WINAPI HRESULT tt_WofGetDriverVersion(HANDLE file_or_volume, ULONG provider, ULONG *wof_version)
 {
     if (!wof_version || !tt_mem_writable(wof_version, sizeof(ULONG))) return E_POINTER;
-    if (!file_or_volume || file_or_volume == INVALID_HANDLE_VALUE || (provider != 1 && provider != 2))
-        return E_INVALIDARG;
+    if (!file_or_volume || file_or_volume == INVALID_HANDLE_VALUE || !tt::handle(file_or_volume))
+        return (HRESULT)0x80070006u;
+    if (provider != 1 && provider != 2) return E_INVALIDARG;
     *wof_version = 1;
     return S_OK;
 }

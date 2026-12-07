@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <math.h>
 
 static int g_failures = 0;
 
@@ -138,8 +141,83 @@ static void test_winsta(void)
     CHECK(!((pLoop)GetProcAddress(m, "WinStationCheckLoopBack"))(srv, 1, 1, NULL), "WinStationCheckLoopBack");
     ULONG uflags = 99;
     CHECK(((pUpd)GetProcAddress(m, "WinStationQueryUpdateRequired"))(srv, &uflags) && uflags == 0, "WinStationQueryUpdateRequired");
+
+    /* H3: TS_COUNTER exact 24-byte layout (dwCounterID preserved across multi-element array) */
+    {
+        typedef struct {
+            DWORD dwCounterID;
+            BOOLEAN bResult;
+            BYTE _pad1[3];
+            DWORD dwValue;
+            DWORD _pad2;
+            LONGLONG StartTime;
+        } TS_COUNTER_TEST;
+        typedef BOOLEAN (WINAPI *pGetCnt)(HANDLE, ULONG, TS_COUNTER_TEST *);
+        CHECK(sizeof(TS_COUNTER_TEST) == 24 && offsetof(TS_COUNTER_TEST, dwValue) == 8 && offsetof(TS_COUNTER_TEST, StartTime) == 16,
+              "H3 TS_COUNTER_TEST 24-byte layout");
+        TS_COUNTER_TEST ctrs[2];
+        memset(ctrs, 0xCC, sizeof(ctrs));
+        ctrs[0].dwCounterID = 101;
+        ctrs[1].dwCounterID = 202;
+        CHECK(((pGetCnt)GetProcAddress(m, "WinStationGetTermSrvCountersValue"))(srv, 2, ctrs), "H3 WinStationGetTermSrvCountersValue(2)");
+        CHECK(ctrs[0].dwCounterID == 101 && ctrs[0].bResult == FALSE && ctrs[0].dwValue == 0 && ctrs[0].StartTime == 0,
+              "H3 TS_COUNTER[0] preserved dwCounterID and zeroed fields");
+        CHECK(ctrs[1].dwCounterID == 202 && ctrs[1].bResult == FALSE && ctrs[1].dwValue == 0 && ctrs[1].StartTime == 0,
+              "H3 TS_COUNTER[1] preserved dwCounterID and zeroed fields");
+    }
+
+    /* H5: WinStationOpenServerA rejects unmapped pointer safely */
+    {
+        typedef HANDLE (WINAPI *pOpenA)(const char *);
+        SetLastError(0);
+        HANDLE bad_s = ((pOpenA)GetProcAddress(m, "WinStationOpenServerA"))((const char *)(uintptr_t)0x1000);
+        CHECK(bad_s == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "H5 WinStationOpenServerA(unmapped) -> ERROR_INVALID_PARAMETER");
+    }
+
+    /* M4: WinStationGetLanAdapterNameW exact 6-arg (@24) signature without clobbering arg 4 */
+    {
+        typedef BOOLEAN (WINAPI *pLanW)(HANDLE, ULONG, ULONG, WCHAR *, ULONG *, ULONG);
+        WCHAR lanbuf[8] = { L'A', L'B', L'C', 0 };
+        ULONG buflen = sizeof(lanbuf);
+        SetLastError(0);
+        BOOLEAN lr = ((pLanW)GetProcAddress(m, "WinStationGetLanAdapterNameW"))(srv, 0, sizeof(lanbuf), lanbuf, &buflen, 0);
+        CHECK(!lr && GetLastError() == ERROR_NOT_SUPPORTED && lanbuf[0] == L'A' && buflen == sizeof(lanbuf),
+              "M4 WinStationGetLanAdapterNameW 6-arg ABI & preserves args");
+    }
+
+    /* L2: WinStationEnumerate_IndexedW splits size check (ERROR_INSUFFICIENT_BUFFER) vs unwritable (ERROR_INVALID_PARAMETER) */
+    {
+        typedef BOOLEAN (WINAPI *pEnumIdxW)(HANDLE, DWORD *, void *, DWORD *, DWORD *);
+        pEnumIdxW fIdx = (pEnumIdxW)GetProcAddress(m, "WinStationEnumerate_IndexedW");
+        DWORD ents = 1, bcnt = 4, idx = 0;
+        SetLastError(0);
+        CHECK(!fIdx(srv, &ents, NULL, &bcnt, &idx) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && bcnt > 4,
+              "L2 WinStationEnumerate_IndexedW small/NULL buf -> ERROR_INSUFFICIENT_BUFFER");
+        ents = 1; idx = 0;
+        SetLastError(0);
+        CHECK(!fIdx(srv, &ents, (void *)(uintptr_t)0x1000, &bcnt, &idx) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "L2 WinStationEnumerate_IndexedW unwritable buf -> ERROR_INVALID_PARAMETER");
+    }
+
     CHECK(((pClose)GetProcAddress(m, "WinStationCloseServer"))(srv), "WinStationCloseServer");
     CHECK(!((pClose)GetProcAddress(m, "WinStationCloseServer"))(srv), "WinStationCloseServer double-close rejected");
+
+    /* M3: Pre-existing winsta APIs validate hServer handle and reject closed handle with ERROR_INVALID_HANDLE */
+    {
+        typedef BOOLEAN (WINAPI *pEnumW)(HANDLE, void **, DWORD *);
+        typedef BOOLEAN (WINAPI *pQryW)(HANDLE, ULONG, int, void *, ULONG, ULONG *);
+        typedef BOOLEAN (WINAPI *pGetProcs)(HANDLE, ULONG, ULONG *, void **);
+        void *outp = NULL; DWORD outc = 0; ULONG retlen = 0, nproc = 0;
+        SetLastError(0);
+        CHECK(!((pEnumW)GetProcAddress(m, "WinStationEnumerateW"))(srv, &outp, &outc) && GetLastError() == ERROR_INVALID_HANDLE,
+              "M3 WinStationEnumerateW rejects closed handle");
+        SetLastError(0);
+        CHECK(!((pQryW)GetProcAddress(m, "WinStationQueryInformationW"))(srv, 1, 8, NULL, 0, &retlen) && GetLastError() == ERROR_INVALID_HANDLE,
+              "M3 WinStationQueryInformationW rejects closed handle");
+        SetLastError(0);
+        CHECK(!((pGetProcs)GetProcAddress(m, "WinStationGetAllProcesses"))(srv, 0, &nproc, &outp) && GetLastError() == ERROR_INVALID_HANDLE,
+              "M3 WinStationGetAllProcesses rejects closed handle");
+    }
 }
 
 /* ================================================================ 2. virtdisk.dll (21/21) */
@@ -184,12 +262,17 @@ static void test_virtdisk(void)
     HANDLE hvd = INVALID_HANDLE_VALUE;
     CHECK(((pOpen)GetProcAddress(m, "OpenVirtualDisk"))(&vst, vdpath, 0, 0, NULL, &hvd) == 0 && hvd != INVALID_HANDLE_VALUE, "OpenVirtualDisk");
 
-    struct { DWORD Version; VST Type; } vinfo;
+    /* H2: GET_VIRTUAL_DISK_INFO exact 32-byte layout (Version @ 0, 4-byte union pad, VirtualStorageType @ 8) */
+    struct { DWORD Version; DWORD Reserved; VST Type; DWORD Pad; } vinfo;
+    CHECK(sizeof(vinfo) == 32 && offsetof(typeof(vinfo), Type) == 8, "H2 GET_VIRTUAL_DISK_INFO 32-byte layout");
     memset(&vinfo, 0, sizeof(vinfo));
     vinfo.Version = 6;
-    ULONG isz = sizeof(vinfo), used = 0;
-    CHECK(((pGetInfo)GetProcAddress(m, "GetVirtualDiskInformation"))(hvd, &isz, &vinfo, &used) == 0 && vinfo.Type.DeviceId == 3,
-          "GetVirtualDiskInformation type");
+    ULONG isz = 24, used = 0;
+    CHECK(((pGetInfo)GetProcAddress(m, "GetVirtualDiskInformation"))(hvd, &isz, &vinfo, &used) == ERROR_INSUFFICIENT_BUFFER && used == 32,
+          "H2 GetVirtualDiskInformation(<32B) returns ERROR_INSUFFICIENT_BUFFER used=%lu", used);
+    isz = sizeof(vinfo); used = 0;
+    CHECK(((pGetInfo)GetProcAddress(m, "GetVirtualDiskInformation"))(hvd, &isz, &vinfo, &used) == 0 && vinfo.Type.DeviceId == 3 && used == 32,
+          "H2 GetVirtualDiskInformation(32B) DeviceId=%lu used=%lu", vinfo.Type.DeviceId, used);
 
     GUID mk = { 0x46900001, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } };
     const char payload[] = "meta469";
@@ -252,6 +335,33 @@ static void test_cldapi(void)
     CHECK(((pStateFind)GetProcAddress(m, "CfGetPlaceholderStateFromFindData"))(&fd) == 1, "CfGetPlaceholderStateFromFindData");
     CHECK(((pDisconn)GetProcAddress(m, "CfDisconnectSyncRoot"))(0) == E_INVALIDARG, "CfDisconnectSyncRoot i386 64-bit arg");
     CHECK(((pProg)GetProcAddress(m, "CfReportProviderProgress"))(1, 2, 100, 50) == E_INVALIDARG, "CfReportProviderProgress i386 4x64-bit args");
+
+    /* L1 & L7: CfGetCorrelationVector/CfSetCorrelationVector 130-byte probe & CfConnectSyncRoot unwritable conn_key */
+    {
+        typedef HRESULT (WINAPI *pConn)(const WCHAR *, const void *, const void *, DWORD, LONGLONG *);
+        typedef HRESULT (WINAPI *pGetCV)(HANDLE, void *);
+        CHECK(((pConn)GetProcAddress(m, "CfConnectSyncRoot"))(L"C:\\", NULL, NULL, 0, (LONGLONG *)(uintptr_t)0x1000) == E_INVALIDARG,
+              "L7 CfConnectSyncRoot(unwritable conn_key) -> E_INVALIDARG");
+        WCHAR ctmp[MAX_PATH], cpath[MAX_PATH];
+        GetTempPathW(MAX_PATH, ctmp);
+        wsprintfW(cpath, L"%scld469.tmp", ctmp);
+        HANDLE hcf = CreateFileW(cpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hcf != INVALID_HANDLE_VALUE, "L1 create temp file for CfGetCorrelationVector");
+        if (hcf != INVALID_HANDLE_VALUE) {
+            BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+            if (pg && VirtualAlloc(pg, 4096, MEM_COMMIT, PAGE_READWRITE)) {
+                /* 129 writable bytes followed by unmapped page -> must fail 130-byte probe! */
+                CHECK(((pGetCV)GetProcAddress(m, "CfGetCorrelationVector"))(hcf, pg + 4096 - 129) == E_INVALIDARG,
+                      "L1 CfGetCorrelationVector(129B before guard page) -> E_INVALIDARG");
+                /* Full 130 writable bytes -> passes probe and returns ERROR_CLOUD_FILE_NOT_A_CLOUD_FILE (0x80070178) */
+                CHECK(((pGetCV)GetProcAddress(m, "CfGetCorrelationVector"))(hcf, pg + 4096 - 130) == (HRESULT)0x80070178u,
+                      "L1 CfGetCorrelationVector(130B writable) -> 0x80070178");
+            }
+            if (pg) VirtualFree(pg, 0, MEM_RELEASE);
+            CloseHandle(hcf);
+            DeleteFileW(cpath);
+        }
+    }
 }
 
 /* ================================================================ 4. wofutil.dll (11/11) */
@@ -273,8 +383,21 @@ static void test_wofutil(void)
     typedef HRESULT (WINAPI *pWimEnum)(const WCHAR *, ULONGLONG, void *, void *);
     typedef HRESULT (WINAPI *pWimRem)(const WCHAR *, ULONGLONG);
 
+    /* M5: WofGetDriverVersion validates real handle vs invalid handle (HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)) */
     ULONG ver = 0;
-    CHECK(((pVer)GetProcAddress(m, "WofGetDriverVersion"))((HANDLE)(uintptr_t)1, 1, &ver) == S_OK && ver == 1, "WofGetDriverVersion");
+    WCHAR wtmp[MAX_PATH], wpath[MAX_PATH];
+    GetTempPathW(MAX_PATH, wtmp);
+    wsprintfW(wpath, L"%swof469.tmp", wtmp);
+    HANDLE hwf = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hwf != INVALID_HANDLE_VALUE, "M5 create temp file for WofGetDriverVersion");
+    if (hwf != INVALID_HANDLE_VALUE) {
+        CHECK(((pVer)GetProcAddress(m, "WofGetDriverVersion"))(hwf, 1, &ver) == S_OK && ver == 1, "M5 WofGetDriverVersion(valid handle)");
+        CloseHandle(hwf);
+        DeleteFileW(wpath);
+    }
+    ver = 99;
+    CHECK(((pVer)GetProcAddress(m, "WofGetDriverVersion"))((HANDLE)(uintptr_t)0x1234, 1, &ver) == (HRESULT)0x80070006u,
+          "M5 WofGetDriverVersion(invalid handle) -> 0x80070006");
     CHECK(((pEnum)GetProcAddress(m, "WofEnumEntries"))(L"C:\\", 1, (void *)(uintptr_t)1, NULL) == S_OK, "WofEnumEntries");
     CHECK(((pWimEnum)GetProcAddress(m, "WofWimEnumFiles"))(L"C:\\", 0, (void *)(uintptr_t)1, NULL) == S_OK, "WofWimEnumFiles ULONGLONG ABI");
     CHECK(((pWimRem)GetProcAddress(m, "WofWimRemoveEntry"))(L"C:\\", 1) == (HRESULT)0x80070032u, "WofWimRemoveEntry ULONGLONG ABI");
@@ -445,6 +568,26 @@ static void test_vssapi(void)
 #endif
     GUID *ret_g = fSnapId(wbuf, &out_g);
     CHECK(ret_g == &out_g && out_g.Data1 == 0, "CVssWriter::GetCurrentSnapshotSetId sret ABI");
+
+    /* H4: CVssWriter::Initialize & CVssJetWriter::Initialize probe wszWriterName before taking lock */
+    {
+        typedef HRESULT (WINAPI *pWInit)(void *, GUID, const WCHAR *, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, const WCHAR *);
+        typedef HRESULT (WINAPI *pJetInit)(void *, GUID, const WCHAR *, bool, bool, const WCHAR *, const WCHAR *, DWORD);
+        GUID wid = { 0x12345678, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+#ifdef _WIN64
+        pWInit fWInit = (pWInit)GetProcAddress(m, "?Initialize@CVssWriter@@QEAAJU_GUID@@PEBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z");
+        pJetInit fJInit = (pJetInit)GetProcAddress(m, "?Initialize@CVssJetWriter@@QEAAJU_GUID@@PEBG_N211K@Z");
+#else
+        pWInit fWInit = (pWInit)GetProcAddress(m, "?Initialize@CVssWriter@@QAGJU_GUID@@PBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z");
+        pJetInit fJInit = (pJetInit)GetProcAddress(m, "?Initialize@CVssJetWriter@@QAGJU_GUID@@PBG_N211K@Z");
+#endif
+        CHECK(fWInit && fWInit(wbuf, wid, (const WCHAR *)(uintptr_t)0x1000, 0, 0, 0, 0, 0, 0, NULL) == E_INVALIDARG,
+              "H4 CVssWriter::Initialize(unmapped name) -> E_INVALIDARG");
+        CHECK(fJInit && fJInit(wbuf, wid, (const WCHAR *)(uintptr_t)0x1000, false, false, NULL, NULL, 0) == E_INVALIDARG,
+              "H4 CVssJetWriter::Initialize(unmapped name) -> E_INVALIDARG");
+        CHECK(fWInit && fWInit(wbuf, wid, L"TestWriter469", 1, 2, 3, 60000, 0, 0, NULL) == S_OK,
+              "H4 CVssWriter::Initialize(valid name) succeeds after rejected call (lock intact)");
+    }
 }
 
 /* ================================================================ 6. srclient.dll (13/13) */
@@ -476,6 +619,14 @@ static void test_srclient(void)
     CHECK(((pRem)GetProcAddress(m, "SRRemoveRestorePoint"))((DWORD)st.llSequenceNumber) == ERROR_SUCCESS, "SRRemoveRestorePoint created");
     CHECK(((pRem)GetProcAddress(m, "SRRemoveRestorePoint"))((DWORD)st.llSequenceNumber) == ERROR_INVALID_DATA, "SRRemoveRestorePoint removed");
     CHECK(((pEn)GetProcAddress(m, "EnableSR"))(L"C:\\") == ERROR_SUCCESS, "EnableSR");
+
+    /* L3: srclient ordinals 1 (SysprepCleanup) & 2 (SysprepGeneralize) */
+    {
+        FARPROC o1 = GetProcAddress(m, MAKEINTRESOURCEA(1));
+        FARPROC o2 = GetProcAddress(m, MAKEINTRESOURCEA(2));
+        CHECK(o1 != NULL && o1 == GetProcAddress(m, "SysprepCleanup"), "L3 srclient ordinal 1 == SysprepCleanup");
+        CHECK(o2 != NULL && o2 == GetProcAddress(m, "SysprepGeneralize"), "L3 srclient ordinal 2 == SysprepGeneralize");
+    }
 }
 
 /* ================================================================ 7. vdmdbg.dll (19/19) */
@@ -502,6 +653,71 @@ static void test_vdmdbg(void)
     CHECK(((pEnumEx)GetProcAddress(m, "VDMEnumTaskWOWEx"))(GetCurrentProcessId(), NULL, 0) == 0, "VDMEnumTaskWOWEx");
     CHECK(!((pGetCtx)GetProcAddress(m, "VDMGetThreadContext"))(GetCurrentThread(), NULL), "VDMGetThreadContext");
 }
+
+/* Minimal COM objects for M1 (UiaPatternObj COM IUnknown vtable + VariantClear) */
+typedef struct {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+} DummyPatUnk;
+
+static HRESULT WINAPI dummy_pat_qi(IUnknown *self, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown)) { *ppv = self; IUnknown_AddRef(self); return S_OK; }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dummy_pat_addref(IUnknown *self) { return InterlockedIncrement(&((DummyPatUnk *)self)->refs); }
+static ULONG WINAPI dummy_pat_release(IUnknown *self) { return InterlockedDecrement(&((DummyPatUnk *)self)->refs); }
+static const IUnknownVtbl g_dummy_pat_vtbl = { dummy_pat_qi, dummy_pat_addref, dummy_pat_release };
+
+typedef struct DummyRawProvVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *self, REFIID riid, void **ppv);
+    ULONG   (WINAPI *AddRef)(void *self);
+    ULONG   (WINAPI *Release)(void *self);
+    HRESULT (WINAPI *get_ProviderOptions)(void *self, int *pRetVal);
+    HRESULT (WINAPI *GetPatternProvider)(void *self, int patternId, IUnknown **pRetVal);
+    HRESULT (WINAPI *GetPropertyValue)(void *self, int propertyId, VARIANT *pRetVal);
+    HRESULT (WINAPI *get_HostRawElementProvider)(void *self, void **pRetVal);
+} DummyRawProvVtbl;
+
+typedef struct {
+    const DummyRawProvVtbl *lpVtbl;
+    LONG refs;
+    DummyPatUnk *pat;
+} DummyRawProv;
+
+static HRESULT WINAPI dummy_prov_qi(void *self, REFIID riid, void **ppv)
+{
+    (void)riid;
+    if (!ppv) return E_POINTER;
+    *ppv = self;
+    InterlockedIncrement(&((DummyRawProv *)self)->refs);
+    return S_OK;
+}
+static ULONG WINAPI dummy_prov_addref(void *self) { return InterlockedIncrement(&((DummyRawProv *)self)->refs); }
+static ULONG WINAPI dummy_prov_release(void *self) { return InterlockedDecrement(&((DummyRawProv *)self)->refs); }
+static HRESULT WINAPI dummy_prov_opts(void *self, int *pRetVal) { (void)self; if (pRetVal) *pRetVal = 2; return S_OK; }
+static HRESULT WINAPI dummy_prov_getpat(void *self, int patternId, IUnknown **pRetVal)
+{
+    (void)patternId;
+    DummyRawProv *p = (DummyRawProv *)self;
+    if (!pRetVal) return E_POINTER;
+    *pRetVal = (IUnknown *)p->pat;
+    IUnknown_AddRef(*pRetVal);
+    return S_OK;
+}
+static HRESULT WINAPI dummy_prov_getprop(void *self, int propertyId, VARIANT *pRetVal)
+{
+    (void)self; (void)propertyId;
+    if (pRetVal) VariantInit(pRetVal);
+    return S_OK;
+}
+static HRESULT WINAPI dummy_prov_host(void *self, void **pRetVal) { (void)self; if (pRetVal) *pRetVal = NULL; return S_OK; }
+static const DummyRawProvVtbl g_dummy_prov_vtbl = {
+    dummy_prov_qi, dummy_prov_addref, dummy_prov_release,
+    dummy_prov_opts, dummy_prov_getpat, dummy_prov_getprop, dummy_prov_host
+};
 
 /* ================================================================ 8. uiautomationcore.dll */
 static void test_uiautomationcore(void)
@@ -567,6 +783,68 @@ static void test_uiautomationcore(void)
     VARIANT v; VariantInit(&v); void *out_tr = (void *)(uintptr_t)1;
     CHECK(((pFindAttr)GetProcAddress(m, "TextRange_FindAttribute"))(NULL, 40000, v, FALSE, &out_tr) == E_INVALIDARG && out_tr == NULL,
           "TextRange_FindAttribute VARIANT ABI");
+
+    /* H1: TextPattern_RangeFromPoint passes 16-byte UiaPoint struct by value (R8 on x64 ms_abi, @24 on i386) */
+    {
+        typedef struct { double x; double y; } TEST_UIA_POINT;
+        typedef HRESULT (WINAPI *pRangeFromPt)(void *, TEST_UIA_POINT, void **);
+        TEST_UIA_POINT pt = { 12.5, 34.5 };
+        void *out_r = (void *)(uintptr_t)0x1234;
+        HRESULT hr = ((pRangeFromPt)GetProcAddress(m, "TextPattern_RangeFromPoint"))(NULL, pt, &out_r);
+        CHECK(hr == E_INVALIDARG && out_r == NULL, "H1 TextPattern_RangeFromPoint 16-byte struct ABI (hr=0x%lx, out=%p)", (unsigned long)hr, out_r);
+    }
+
+    /* M1: UiaPatternObj is a real COM IUnknown object safe to store in VT_UNKNOWN VARIANT & VariantClear */
+    {
+        typedef HRESULT (WINAPI *pNodeFromProv)(void *, void **);
+        typedef HRESULT (WINAPI *pGetPat)(void *, int, void **);
+        typedef HRESULT (WINAPI *pPatFromVar)(VARIANT *, void **);
+        typedef BOOL    (WINAPI *pPatRel)(void *);
+        typedef BOOL    (WINAPI *pNodeRel)(void *);
+
+        DummyPatUnk dpat = { &g_dummy_pat_vtbl, 1 };
+        DummyRawProv dprov = { &g_dummy_prov_vtbl, 1, &dpat };
+        void *hnode = NULL, *hpat = NULL, *hpat2 = NULL;
+        CHECK(((pNodeFromProv)GetProcAddress(m, "UiaNodeFromProvider"))(&dprov, &hnode) == S_OK && hnode != NULL, "M1 UiaNodeFromProvider");
+        if (hnode) {
+            CHECK(((pGetPat)GetProcAddress(m, "UiaGetPatternProvider"))(hnode, 10000, &hpat) == S_OK && hpat != NULL, "M1 UiaGetPatternProvider");
+            if (hpat) {
+                VARIANT vp;
+                VariantInit(&vp);
+                vp.vt = VT_UNKNOWN;
+                vp.punkVal = (IUnknown *)hpat;
+                CHECK(((pPatFromVar)GetProcAddress(m, "UiaHPatternObjectFromVariant"))(&vp, &hpat2) == S_OK && hpat2 == hpat,
+                      "M1 UiaHPatternObjectFromVariant(VT_UNKNOWN)");
+                /* VariantClear invokes IUnknown::Release() through UiaPatternObj's COM vtable! */
+                CHECK(VariantClear(&vp) == S_OK, "M1 VariantClear(VT_UNKNOWN UiaPatternObj) succeeds cleanly");
+                CHECK(((pPatRel)GetProcAddress(m, "UiaPatternRelease"))(hpat2), "M1 UiaPatternRelease drops final ref");
+                CHECK(dpat.refs == 1, "M1 underlying pattern provider refcount restored (%ld)", dpat.refs);
+            }
+            CHECK(((pNodeRel)GetProcAddress(m, "UiaNodeRelease"))(hnode), "M1 UiaNodeRelease");
+        }
+    }
+
+    /* M2: Out-pointer writability probed before zeroing in Pattern/TextRange APIs */
+    {
+        typedef HRESULT (WINAPI *pGridItem)(void *, int, int, void **);
+        typedef HRESULT (WINAPI *pDocRange)(void *, void **);
+        typedef HRESULT (WINAPI *pClone)(void *, void **);
+        void **bad_out = (void **)(uintptr_t)0x1000;
+        CHECK(((pGridItem)GetProcAddress(m, "GridPattern_GetItem"))(NULL, 0, 0, bad_out) == E_INVALIDARG, "M2 GridPattern_GetItem unwritable out");
+        CHECK(((pDocRange)GetProcAddress(m, "TextPattern_get_DocumentRange"))(NULL, bad_out) == E_INVALIDARG, "M2 TextPattern_get_DocumentRange unwritable out");
+        CHECK(((pClone)GetProcAddress(m, "TextRange_Clone"))(NULL, bad_out) == E_INVALIDARG, "M2 TextRange_Clone unwritable out");
+    }
+
+    /* L4: UiaNodeFromPoint rejects NaN/Inf cleanly */
+    {
+        typedef HRESULT (WINAPI *pNodePt)(double, double, void *, void **, SAFEARRAY **, BSTR *);
+        void *hn = (void *)(uintptr_t)1;
+        CHECK(((pNodePt)GetProcAddress(m, "UiaNodeFromPoint"))(NAN, 0.0, NULL, &hn, NULL, NULL) == E_INVALIDARG && hn == NULL,
+              "L4 UiaNodeFromPoint(NaN) -> E_INVALIDARG");
+        hn = (void *)(uintptr_t)1;
+        CHECK(((pNodePt)GetProcAddress(m, "UiaNodeFromPoint"))(INFINITY, 0.0, NULL, &hn, NULL, NULL) == E_INVALIDARG && hn == NULL,
+              "L4 UiaNodeFromPoint(Inf) -> E_INVALIDARG");
+    }
 }
 
 /* ================================================================ 9. gamingtcui.dll (26/26) */
@@ -756,6 +1034,16 @@ static void test_magnification(HWND hwnd)
     BOOL en = FALSE;
     CHECK(((pSetIn)GetProcAddress(m, "MagSetInputTransform"))(TRUE, &isrc, &idst), "MagSetInputTransform");
     CHECK(((pGetIn)GetProcAddress(m, "MagGetInputTransform"))(&en, &osrc, &odst) && en && odst.right == 200, "MagGetInputTransform round-trip");
+
+    /* L6: MagSetWindowFilterList(count=0, NULL) & MagGetWindowFilterList(count>0, NULL) */
+    {
+        typedef BOOL (WINAPI *pSetFlt)(HWND, DWORD, int, HWND *);
+        typedef int  (WINAPI *pGetFlt)(HWND, DWORD *, int, HWND *);
+        CHECK(((pSetFlt)GetProcAddress(m, "MagSetWindowFilterList"))(hwnd, 0, 0, NULL), "L6 MagSetWindowFilterList(count=0, NULL)");
+        SetLastError(0);
+        CHECK(((pGetFlt)GetProcAddress(m, "MagGetWindowFilterList"))(hwnd, NULL, 1, NULL) == -1 && GetLastError() == ERROR_INVALID_PARAMETER,
+              "L6 MagGetWindowFilterList(count>0, NULL) -> -1");
+    }
     CHECK(((pInit)GetProcAddress(m, "MagUninitialize"))(), "MagUninitialize");
 }
 
@@ -838,6 +1126,14 @@ static void test_part_b_com(void)
             WCHAR *ftype = NULL;
             CHECK(IShellItem2_GetString(si2, &PKEY_ItemType, &ftype) == S_OK && ftype && wcscmp(ftype, L".txt") == 0, "PS-2 GetString(PKEY_ItemType)");
             if (ftype) CoTaskMemFree(ftype);
+
+            /* L5: IShellItem2::GetProperty rejects NULL/unreadable REFPROPERTYKEY safely */
+            {
+                PROPVARIANT pv_bad; PropVariantInit(&pv_bad);
+                CHECK(IShellItem2_GetProperty(si2, NULL, &pv_bad) == E_INVALIDARG, "L5 IShellItem2::GetProperty(NULL) -> E_INVALIDARG");
+                CHECK(IShellItem2_GetProperty(si2, (const PROPERTYKEY *)(uintptr_t)0x1000, &pv_bad) == E_INVALIDARG,
+                      "L5 IShellItem2::GetProperty(unmapped) -> E_INVALIDARG");
+            }
 
             IPropertyStore *ps = NULL;
             CHECK(IShellItem2_GetPropertyStore(si2, GPS_DEFAULT, &IID_IPropertyStore, (void **)&ps) == S_OK && ps != NULL, "PS-2 GetPropertyStore");
