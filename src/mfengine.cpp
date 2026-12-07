@@ -24,6 +24,7 @@
  */
 #include "mf_d3d.h"
 #include "mf_attr.h"
+#include "mf_dxva_ifaces.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -355,6 +356,9 @@ public:
     LONGLONG frame_pts_ = NO_PTS;
     unsigned frame_serial_ = 0, ticked_serial_ = 0;
     ULONG frames_ = 0;           /* atomic */
+    tt_mf_ifaces::TimedTextState *tt_state_ = nullptr;
+    tt_mf_ifaces::EngineExtState *ext_state_ = nullptr;
+    pthread_mutex_t ext_lock_ = PTHREAD_MUTEX_INITIALIZER;
     /* TransferVideoFrame scratch. The composed picture leaves xfer_lock_ before it is written to the
      * surface: the write takes the D3D11 context lock (or the WIC bitmap's lock), and another application
      * thread may hold that lock (ID3D10Multithread::Enter) while it waits for xfer_lock_ in its own transfer. */
@@ -382,6 +386,8 @@ public:
         if (notify_) notify_->Release();
         if (dxgi_) dxgi_->Release();
         if (bytes_) bytes_->Release();
+        tt_mf_ifaces::delete_timed_text_state(tt_state_);
+        tt_mf_ifaces::delete_engine_ext_state(ext_state_);
     }
 
     /* ---- worker ---- */
@@ -991,8 +997,21 @@ public:
     /* ---- IUnknown ---- */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (iid == IID_IUnknown || iid == IID_IMFMediaEngine || iid == IID_IMFMediaEngineEx) { AddRef(); *out = this; return S_OK; }
+        if (iid == tt_mf_ifaces::IID_IMFTimedText) {
+            tt::ScopedLock l(ext_lock_);
+            if (!tt_state_) tt_state_ = tt_mf_ifaces::new_timed_text_state(this);
+            return tt_mf_ifaces::qi_timed_text(tt_state_, iid, out);
+        }
+        if (iid == tt_mf_ifaces::IID_IMFMediaEngineExtension ||
+            iid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements ||
+            iid == tt_mf_ifaces::IID_IMFMediaEngineAudioEndpointId) {
+            tt::ScopedLock l(ext_lock_);
+            if (!ext_state_) ext_state_ = tt_mf_ifaces::new_engine_ext_state(this);
+            return tt_mf_ifaces::qi_engine_ext(ext_state_, iid, out);
+        }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -1923,10 +1942,38 @@ HRESULT WINAPI FrameSink::OnProcessSample(const GUID &, DWORD, LONGLONG t, LONGL
 
 /* ================================================================== the class factory */
 
-class ClassFactory final : public tt::Com<ClassFactory, IMFMediaEngineClassFactoryEx_> {
+class ClassFactory;
+class ClassFactory2Iface final : public tt_mf_ifaces::IMFMediaEngineClassFactory2_ {
+    ClassFactory *cf_;
 public:
+    explicit ClassFactory2Iface(ClassFactory *cf) : cf_(cf) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI CreateMediaKeys2(BSTR key_system, BSTR default_cdm_store_path,
+                                    BSTR inprivate_cdm_store_path, tt_mf_ifaces::IMFMediaKeys_ **keys) override
+    {
+        return tt_mf_ifaces::create_media_keys(key_system, default_cdm_store_path, inprivate_cdm_store_path,
+                                               tt_mf_ifaces::IID_IMFMediaKeys, (void **)keys);
+    }
+};
+
+class ClassFactory final : public tt::Com<ClassFactory, IMFMediaEngineClassFactoryEx_> {
+    ClassFactory2Iface cf2_{ this };
+    pthread_mutex_t ext_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    tt_mf_ifaces::EngineExtState *ext_state_ = nullptr;
+public:
+    ~ClassFactory() { tt_mf_ifaces::delete_engine_ext_state(ext_state_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2) { AddRef(); *out = &cf2_; return S_OK; }
+        if (iid == tt_mf_ifaces::IID_IMFMediaEngineExtension || iid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements) {
+            tt::ScopedLock l(ext_lock_);
+            if (!ext_state_) ext_state_ = tt_mf_ifaces::new_engine_ext_state(this);
+            return tt_mf_ifaces::qi_engine_ext(ext_state_, iid, out);
+        }
         return qi(iid, out, { &IID_IMFMediaEngineClassFactory, &IID_IMFMediaEngineClassFactoryEx });
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
@@ -1961,24 +2008,38 @@ public:
     }
     HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override { if (!out) return E_POINTER; *out = new TimeRange; return S_OK; }
     HRESULT WINAPI CreateError(IMFMediaError_ **out) override { if (!out) return E_POINTER; *out = new MediaError; return S_OK; }
-    HRESULT WINAPI CreateMediaSourceExtension(DWORD, IMFAttributes_ *, tt::IUnknown **out) override
+    HRESULT WINAPI CreateMediaSourceExtension(DWORD flags, IMFAttributes_ *attrs, tt::IUnknown **out) override
     {
-        if (out) *out = nullptr;
-        TT_FIXME("IMFMediaEngineClassFactoryEx::CreateMediaSourceExtension\n");
-        return E_NOTIMPL;
+        return tt_mf_ifaces::create_media_source_extension(flags, attrs, tt_mf_ifaces::IID_IMFMediaSourceExtension, (void **)out);
     }
-    HRESULT WINAPI CreateMediaKeys(BSTR, BSTR, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* no DRM */
+    HRESULT WINAPI CreateMediaKeys(BSTR system, BSTR store, tt::IUnknown **out) override
+    {
+        return tt_mf_ifaces::create_media_keys(system, store, nullptr, tt_mf_ifaces::IID_IMFMediaKeys, (void **)out);
+    }
     HRESULT WINAPI IsTypeSupported(BSTR type, BSTR system, BOOL *supported) override
     {
-        if (!supported) return E_POINTER;
+        if (!supported || !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
         *supported = FALSE;
-        if (system && *system) return S_OK;   /* no key systems */
+        if (system) {
+            size_t slen = 0;
+            if (!tt_safe_cwcsnlen(system, 32768, &slen)) return E_POINTER;
+            if (slen > 0) {
+                tt::U8 ks(system);
+                if (strcasecmp(ks, "org.w3.clearkey") != 0) return S_OK;
+            }
+        }
         if (!type) return E_INVALIDARG;
+        size_t tlen = 0;
+        if (!tt_safe_cwcsnlen(type, 32768, &tlen)) return E_POINTER;
         tt::U8 m(type);
         *supported = Engine::can_play(m) != 0;
         return S_OK;
     }
 };
+
+HRESULT WINAPI ClassFactory2Iface::QueryInterface(const GUID &iid, void **out) { return cf_->QueryInterface(iid, out); }
+ULONG WINAPI ClassFactory2Iface::AddRef() { return cf_->AddRef(); }
+ULONG WINAPI ClassFactory2Iface::Release() { return cf_->Release(); }
 
 HRESULT create_factory(const GUID &iid, void **out)
 {

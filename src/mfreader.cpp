@@ -14,6 +14,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "mf_dxva_ifaces.h"
 #include <pthread.h>
 #include <deque>
 #include <string>
@@ -43,17 +44,19 @@ struct Stream {
     size_t packet_bytes = 0;
     bool queue_capped = false;
     bool demux_eof = false, flushed = false, eos = false, type_changed = false;
+    std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> transforms;
 };
 
 struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
 
-class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
+class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     IMFByteStream_ *bytes_ = nullptr;
     std::vector<Stream> streams_;
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
+    tt_mf_ifaces::IMFSourceReaderCallback2_ *callback2_ = nullptr;
     std::deque<ReadRequest> requests_;
     bool worker_ = false;
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
@@ -271,17 +274,29 @@ public:
             delete s.out;
             if (s.native) s.native->Release();
             if (s.current) s.current->Release();
+            for (auto *t : s.transforms) t->drop();
         }
         tt_av_close(&fmt_, &io_);
         if (frame_) av.av_frame_free(&frame_);
         if (bytes_) bytes_->Release();
+        if (callback2_) callback2_->Release();
         if (callback_) callback_->Release();
         tt_mf_texture_pool_release(pool_);
         if (dxgi_) { if (dxgi_handle_) dxgi_->CloseDeviceHandle(dxgi_handle_); dxgi_->Release(); }
     }
     HRESULT open(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {
-        if (attrs) attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+        if (attrs) {
+            attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+            if (callback_ && tt_mf_ifaces::probe_vtable(callback_, 6)) {
+                if (callback_->QueryInterface(tt_mf_ifaces::IID_IMFSourceReaderCallback2, (void **)&callback2_) < 0)
+                    callback2_ = nullptr;
+                else if (callback2_ && !tt_mf_ifaces::probe_vtable(callback2_, 8)) {
+                    if (tt_mf_ifaces::probe_vtable(callback2_, 3)) callback2_->Release();
+                    callback2_ = nullptr;
+                }
+            }
+        }
         /* an IDirect3DDeviceManager9 (D3D9 surfaces) is not taken: those readers get memory samples */
         if (attrs) attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi_);
         if (attrs) attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind_extra_);   /* the textures' bind flags (default: shader resource, + render target for RGB) */
@@ -305,7 +320,12 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSourceReader }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        return qi(iid, out, { &IID_IMFSourceReader, &tt_mf_ifaces::IID_IMFSourceReaderEx });
+    }
     HRESULT WINAPI GetStreamSelection(DWORD index, BOOL *selected) override
     {
         if (!selected) return E_POINTER;
@@ -473,6 +493,135 @@ public:
         }
         if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
         return MF_E_ATTRIBUTENOTFOUND;
+    }
+
+    /* ---- IMFSourceReaderEx ---- */
+    HRESULT WINAPI SetNativeMediaType(DWORD stream_index, IMFMediaType_ *media_type, DWORD *stream_flags) override
+    {
+        if (stream_flags) {
+            if (!tt_mem_writable(stream_flags, sizeof(*stream_flags))) return E_POINTER;
+            *stream_flags = 0;
+        }
+        if (!media_type) return E_POINTER;
+        if (!tt_mf_ifaces::probe_vtable(media_type, 33)) return E_INVALIDARG;
+        GUID major = {};
+        if (media_type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0) return MF_E_INVALIDMEDIATYPE;
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0) return hr;
+        media_type->CopyAllItems(copy);
+        IMFMediaType_ *old_native = nullptr;
+        IMFMediaType_ *old_current = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(stream_index);
+            if (!s) {
+                l.unlock();
+                copy->Release();
+                return MF_E_INVALIDSTREAMNUMBER;
+            }
+            GUID nmajor = {};
+            s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
+            if (!guid_eq(major, nmajor)) {
+                l.unlock();
+                copy->Release();
+                return MF_E_INVALIDMEDIATYPE;
+            }
+            old_native = s->native;
+            s->native = copy;
+            if (!s->decode) {
+                old_current = s->current;
+                s->current = copy;
+                copy->AddRef();
+            }
+        }
+        if (old_native) old_native->Release();
+        if (old_current) old_current->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI AddTransformForStream(DWORD stream_index, tt::IUnknown *transform) override
+    {
+        if (!transform) return E_POINTER;
+        if (!tt_mf_ifaces::probe_vtable(transform, 3)) return E_INVALIDARG;
+        IMFTransform_ *mft = nullptr;
+        HRESULT hr = transform->QueryInterface(IID_IMFTransform, (void **)&mft);
+        if (hr < 0 || !mft) {
+            IMFActivate_ *act = nullptr;
+            if (transform->QueryInterface(IID_IMFActivate, (void **)&act) >= 0 && act) {
+                if (tt_mf_ifaces::probe_vtable(act, 36)) {
+                    hr = act->ActivateObject(IID_IMFTransform, (void **)&mft);
+                    act->Release();
+                } else {
+                    if (tt_mf_ifaces::probe_vtable(act, 3)) act->Release();
+                    return E_INVALIDARG;
+                }
+            }
+        }
+        if (hr < 0 || !mft) return hr < 0 ? hr : E_NOINTERFACE;
+        if (!tt_mf_ifaces::probe_vtable(mft, 26)) {
+            if (tt_mf_ifaces::probe_vtable(mft, 3)) mft->Release();
+            return E_INVALIDARG;
+        }
+        auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
+        tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(stream_index);
+            if (!s) {
+                l.unlock();
+                ref->drop();
+                return MF_E_INVALIDSTREAMNUMBER;
+            }
+            if (s->transforms.size() >= 64) {
+                l.unlock();
+                ref->drop();
+                return E_OUTOFMEMORY;
+            }
+            s->transforms.push_back(ref);
+            cb2 = callback2_;
+        }
+        if (cb2) cb2->OnTransformChange();
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAllTransformsForStream(DWORD stream_index) override
+    {
+        std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> old;
+        tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(stream_index);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            old.swap(s->transforms);
+            cb2 = callback2_;
+        }
+        for (auto *t : old) t->drop();
+        if (cb2) cb2->OnTransformChange();
+        return S_OK;
+    }
+    HRESULT WINAPI GetTransformForStream(DWORD stream_index, DWORD transform_index, GUID *category, IMFTransform_ **transform) override
+    {
+        if (!transform || !tt_mem_writable(transform, sizeof(*transform))) return E_POINTER;
+        *transform = nullptr;
+        if (category) {
+            if (!tt_mem_writable(category, sizeof(*category))) return E_POINTER;
+            memset(category, 0, sizeof(*category));
+        }
+        tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
+        bool is_video = false;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(stream_index);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            if (transform_index >= s->transforms.size()) return MF_E_INVALIDINDEX;
+            ref = s->transforms[transform_index];
+            ref->grab();
+            is_video = s->video;
+        }
+        if (category) *category = is_video ? MFT_CATEGORY_VIDEO_EFFECT : MFT_CATEGORY_AUDIO_EFFECT;
+        ref->ptr->AddRef();
+        *transform = ref->ptr;
+        ref->drop();
+        return S_OK;
     }
 };
 }   /* namespace */

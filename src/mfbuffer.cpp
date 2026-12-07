@@ -8,6 +8,7 @@
  */
 #include "mf_d3d.h"
 #include "mf_attr.h"
+#include "mf_dxva_ifaces.h"
 #include <vector>
 
 using namespace tt_mfattr;
@@ -374,7 +375,7 @@ public:
     Tracking tracking_{ this };
     bool ex_;                                   /* mfplat's (IMFVideoSampleAllocatorEx) or evr's */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;
-    IMFVideoSampleAllocatorNotify_ *notify_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *notify_ = nullptr;
     IMFMediaType_ *type_ = nullptr;
     UINT width_ = 0, height_ = 0;
     DWORD code_ = 0;
@@ -383,7 +384,7 @@ public:
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
     explicit Allocator(bool ex) : ex_(ex) {}
-    ~Allocator() { release_samples(); if (type_) type_->Release(); if (dxgi_) dxgi_->Release(); if (notify_) notify_->Release(); }
+    ~Allocator() { release_samples(); if (type_) type_->Release(); if (dxgi_) dxgi_->Release(); if (notify_) notify_->drop(); }
     void release_samples()
     {
         for (auto *s : free_) s->Release();
@@ -525,9 +526,34 @@ public:
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
     {
-        tt::ScopedLock l(lock_);
-        release_samples();
-        if (type_) { type_->Release(); type_ = nullptr; }
+        std::vector<IMFSample_ *> pruned;
+        IMFMediaType_ *old_type = nullptr;
+        tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            pruned.swap(free_);
+            used_.clear();
+            cold_ = 0;
+            old_type = type_;
+            type_ = nullptr;
+            if ((nr = notify_)) nr->grab();
+        }
+        if (old_type) old_type->Release();
+        tt_mf_ifaces::IMFVideoSampleAllocatorNotifyEx_ *nex = nullptr;
+        if (nr && nr->ptr && tt_mf_ifaces::probe_vtable(nr->ptr, 4)) {
+            if (nr->ptr->QueryInterface(tt_mf_ifaces::IID_IMFVideoSampleAllocatorNotifyEx, (void **)&nex) < 0)
+                nex = nullptr;
+            else if (nex && !tt_mf_ifaces::probe_vtable(nex, 5)) {
+                if (tt_mf_ifaces::probe_vtable(nex, 3)) nex->Release();
+                nex = nullptr;
+            }
+        }
+        for (auto *s : pruned) {
+            if (nex) nex->NotifyPrune(s);
+            s->Release();
+        }
+        if (nex) nex->Release();
+        if (nr) nr->drop();
         return S_OK;
     }
     HRESULT WINAPI InitializeSampleAllocator(DWORD count, IMFMediaType_ *type) override
@@ -580,10 +606,15 @@ ULONG WINAPI AllocCallback::AddRef() { return a->AddRef(); }
 ULONG WINAPI AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
 {
-    tt::ScopedLock l(a->lock_);
-    if (notify) notify->AddRef();
-    if (a->notify_) a->notify_->Release();
-    a->notify_ = notify;
+    if (notify && !tt_mf_ifaces::probe_vtable(notify, 4)) return E_INVALIDARG;
+    auto *nr = notify ? new tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_>(notify) : nullptr;
+    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *old = nullptr;
+    {
+        tt::ScopedLock l(a->lock_);
+        old = a->notify_;
+        a->notify_ = nr;
+    }
+    if (old) old->drop();
     return S_OK;
 }
 HRESULT WINAPI AllocCallback::GetFreeSampleCount(LONG *n)
@@ -610,7 +641,7 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     HRESULT hr = obj->QueryInterface(IID_IMFSample, (void **)&s);
     obj->Release();
     if (hr < 0) return E_UNEXPECTED_;
-    IMFVideoSampleAllocatorNotify_ *notify = nullptr;
+    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
     {
         tt::ScopedLock l(a->lock_);
         for (size_t i = 0; i < a->used_.size(); i++)
@@ -618,12 +649,12 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
                 a->used_.erase(a->used_.begin() + (ptrdiff_t)i);
                 a->free_.push_back(s);
                 s->AddRef();
-                if ((notify = a->notify_)) notify->AddRef();
+                if ((nr = a->notify_)) nr->grab();
                 break;
             }
     }
     s->Release();
-    if (notify) { notify->NotifyRelease(); notify->Release(); }   /* not for orphans of an old initialization */
+    if (nr) { nr->ptr->NotifyRelease(); nr->drop(); }   /* not for orphans of an old initialization */
     return S_OK;
 }
 

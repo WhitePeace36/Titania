@@ -20,6 +20,7 @@
  */
 #include "mf_d3d.h"
 #include "mf_attr.h"
+#include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
 #include <algorithm>
 #include <deque>
@@ -253,8 +254,9 @@ class Topology final : public Attributes<Topology, ITopology> {
 public:
     ULONGLONG id_ = next_id();
     std::vector<Node *> nodes_;
+    tt_mf_ifaces::TopoExtState *ext_ = nullptr;
     Topology() { self = this; }
-    ~Topology() { for (auto *n : nodes_) n->Release(); }
+    ~Topology() { tt_mf_ifaces::delete_topo_ext_state(ext_); for (auto *n : nodes_) n->Release(); }
     static Topology *from(IMFTopology_ *t)
     {
         ITopology *i = nullptr;
@@ -264,7 +266,17 @@ public:
         return r;
     }
     Node *by_id(ULONGLONG id) { for (auto *n : nodes_) if (n->id_ == id) return n; return nullptr; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == tt_mf_ifaces::IID_IMFTopologyNodeAttributeEditor) {
+            tt::ScopedLock l(lock_);
+            if (!ext_) ext_ = tt_mf_ifaces::new_topo_ext_state(this, this);
+            return tt_mf_ifaces::qi_topo_ext(ext_, iid, out);
+        }
+        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology });
+    }
     HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
     HRESULT WINAPI AddNode(IMFTopologyNode_ *node) override
     {
@@ -1028,6 +1040,7 @@ public:
 
     Session(IMFAttributes_ *attrs)
     {
+        ext_ = tt_mf_ifaces::new_session_ext_state(nullptr);
         anchor_ = new SessionAnchor(this);
         clock_ = new PresentationClock;
         IMFPresentationTimeSource_ *ts = new SystemTimeSource;
@@ -1051,7 +1064,9 @@ public:
         attrs_->Release();
         if (custom_loader_) custom_loader_->Release();
         for (auto &c : commands_) if (c.topo) c.topo->Release();
+        tt_mf_ifaces::delete_session_ext_state(ext_);
     }
+    tt_mf_ifaces::SessionExtState *ext_ = nullptr;
 
     /* ---- helpers ---- */
     void session_event(MediaEventType type, HRESULT hr, const PROPVARIANT *v = nullptr) { event(type, hr, v); }
@@ -1583,10 +1598,13 @@ public:
             pd->Release();
             if (!selected) return MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED;
         }
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        Command c = {}; c.op = C_SETTOPO; c.topo = topo; c.flags = flags; topo->AddRef();
-        submit(c);
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            Command c = {}; c.op = C_SETTOPO; c.topo = topo; c.flags = flags; topo->AddRef();
+            submit(c);
+        }
+        tt_mf_ifaces::session_ext_set_topology(ext_, topo);
         return S_OK;
     }
     HRESULT WINAPI ClearTopologies() override
@@ -1792,6 +1810,9 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
         IMFGetService_ *gs = nullptr;
         if (hr < 0 && k->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0) { hr = gs->GetService(service, iid, out); gs->Release(); if (hr < 0) hr = MF_E_UNSUPPORTED_SERVICE; }
         k->Release();
+    }
+    if (hr < 0) {
+        hr = tt_mf_ifaces::session_ext_get_service(s->ext_, this, service, iid, out);
     }
     return hr;
 }

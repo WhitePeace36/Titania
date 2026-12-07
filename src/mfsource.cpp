@@ -13,6 +13,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_attr.h"
+#include "mf_dxva_ifaces.h"
 #include <deque>
 #include "istream.h"
 #include <fcntl.h>
@@ -196,6 +197,7 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     DWORD access_;
     QWORD pos_ = 0;
     StreamAttrs attrs_{ this };
+    tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
         ByteCount *c = new ByteCount(n);
@@ -209,10 +211,20 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     }
 public:
     FileStream(int fd, DWORD access) : fd_(fd), access_(access) {}
-    ~FileStream() { if (fd_ >= 0) close(fd_); }
+    ~FileStream() { if (fd_ >= 0) close(fd_); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        if (iid == tt_mf_ifaces::IID_IMFByteStreamBuffering ||
+            iid == tt_mf_ifaces::IID_IMFByteStreamTimeSeek ||
+            iid == tt_mf_ifaces::IID_IMFByteStreamCacheControl ||
+            iid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
+            tt::ScopedLock l(lock_);
+            if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
+            return tt_mf_ifaces::qi_bytestream_ext(ext_, iid, out);
+        }
         return qi(iid, out, { &IID_IMFByteStream });
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
@@ -353,6 +365,7 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     IStream_ *s_;
     QWORD pos_ = 0;
     StreamAttrs attrs_{ this };
+    tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
         ByteCount *c = new ByteCount(n);
@@ -367,10 +380,20 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     HRESULT seek_locked() { return s_->Seek((int64_t)pos_, 0 /* STREAM_SEEK_SET */, nullptr); }
 public:
     explicit StreamByteStream(IStream_ *s) : s_(s) { s->AddRef(); s->Seek(0, 0, nullptr); }
-    ~StreamByteStream() { s_->Release(); }
+    ~StreamByteStream() { s_->Release(); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        if (iid == tt_mf_ifaces::IID_IMFByteStreamBuffering ||
+            iid == tt_mf_ifaces::IID_IMFByteStreamTimeSeek ||
+            iid == tt_mf_ifaces::IID_IMFByteStreamCacheControl ||
+            iid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
+            tt::ScopedLock l(lock_);
+            if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
+            return tt_mf_ifaces::qi_bytestream_ext(ext_, iid, out);
+        }
         return qi(iid, out, { &IID_IMFByteStream });
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
@@ -804,7 +827,7 @@ static WINAPI HRESULT tt_MFCancelCreateFile(tt::IUnknown *cookie)
 #ifdef TT_HAVE_FFMPEG
 namespace {
 class MediaSource;
-struct IOrigin : IMFMediaSource_ { MediaSource *self; };
+struct IOrigin : tt_mf_ifaces::IMFMediaSourceEx_ { MediaSource *self; };
 
 constexpr size_t MAX_STREAM_QUEUE_BYTES = 32u * 1024u * 1024u;
 constexpr size_t MAX_STREAM_QUEUE_PACKETS = 8192u;
@@ -893,6 +916,9 @@ public:
     AVIOContext *io_ = nullptr;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
+    IMFAttributes_ *src_attrs_ = nullptr;
+    tt::IUnknown *d3d_mgr_ = nullptr;
+    tt_mf_ifaces::SourceExtState *ext_ = nullptr;
     bool demux_eof_ = false, rewind_ = false, worker_ = false, ended_ = false;
 
     MediaSource() { self = this; }
@@ -900,6 +926,9 @@ public:
     {
         for (auto *s : streams_) { s->clear(); s->Release(); }
         if (pd_) pd_->Release();
+        if (src_attrs_) src_attrs_->Release();
+        if (d3d_mgr_) d3d_mgr_->Release();
+        tt_mf_ifaces::delete_source_ext_state(ext_);
         tt_av_close(&fmt_, &io_);
         if (bytes_) bytes_->Release();
     }
@@ -966,7 +995,59 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &IID_TtMediaSource });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
+            iid == tt_mf_ifaces::IID_IMFMetadataProvider) {
+            tt::ScopedLock l(lock_);
+            if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
+            return tt_mf_ifaces::qi_source_ext(ext_, iid, out);
+        }
+        return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &tt_mf_ifaces::IID_IMFMediaSourceEx, &IID_TtMediaSource });
+    }
+    HRESULT WINAPI GetSourceAttributes(IMFAttributes_ **attributes) override
+    {
+        if (!attributes || !tt_mem_writable(attributes, sizeof(*attributes))) return E_POINTER;
+        *attributes = nullptr;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        if (!src_attrs_) {
+            HRESULT hr = tt_mf_create_attributes(&src_attrs_);
+            if (hr < 0) return hr;
+        }
+        src_attrs_->AddRef();
+        *attributes = src_attrs_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStreamAttributes(DWORD streamid, IMFAttributes_ **attributes) override
+    {
+        if (!attributes || !tt_mem_writable(attributes, sizeof(*attributes))) return E_POINTER;
+        *attributes = nullptr;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        SourceStream *s = by_id(streamid);
+        if (!s || !s->sd) return MF_E_INVALIDSTREAMNUMBER;
+        s->sd->AddRef();
+        *attributes = s->sd;
+        return S_OK;
+    }
+    HRESULT WINAPI SetD3DManager(tt::IUnknown *manager) override
+    {
+        if (manager && !tt_mf_ifaces::probe_vtable(manager, 3)) return E_INVALIDARG;
+        if (manager) manager->AddRef();
+        tt::IUnknown *old = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) {
+                l.unlock();
+                if (manager) manager->Release();
+                return MF_E_SHUTDOWN;
+            }
+            old = d3d_mgr_;
+            d3d_mgr_ = manager;
+        }
+        if (old) old->Release();
+        return S_OK;
     }
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_->GetEvent(flags, ev); }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override

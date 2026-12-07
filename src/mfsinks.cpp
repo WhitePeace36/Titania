@@ -14,6 +14,7 @@
  */
 #include "mf_attr.h"
 #include "mf_ffmpeg.h"
+#include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
 #include "gdi.h"
 #include <climits>
@@ -146,6 +147,7 @@ public:
     bool shutdown_ = false, thread_running_ = false, rendering_ = false, has_presenter_tid_ = false;
     pthread_t presenter_tid_ = 0;
     int outstanding_ = 0;   /* sample requests not yet answered */
+    tt_mf_ifaces::SinkExtState *ext_ = nullptr;
 
     explicit Sink(Renderer *r) : r_(r)
     {
@@ -160,6 +162,7 @@ public:
         if (current_) current_->Release();
         if (clock_) clock_->Release();
         if (time_source_) time_source_->Release();
+        tt_mf_ifaces::delete_sink_ext_state(ext_);
         delete r_;
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
@@ -249,15 +252,30 @@ public:
     /* ---- IMFMediaSink ---- */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IMFClockStateSink) { *out = &clock_sink_; AddRef(); return S_OK; }
-        if (out && iid == IID_IMFGetService) { *out = &services_; AddRef(); return S_OK; }
-        if (out && iid == IID_IMFPresentationTimeSource && r_->time_source()) {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == IID_IMFClockStateSink) { *out = &clock_sink_; AddRef(); return S_OK; }
+        if (iid == IID_IMFGetService) { *out = &services_; AddRef(); return S_OK; }
+        if (iid == IID_IMFPresentationTimeSource && r_->time_source()) {
             /* as the streaming audio renderer on Windows: a media session takes it as its clock's time source */
             tt::ScopedLock l(lock_);
             if (!time_source_) time_source_ = tt_mf_audio_time_source();
             time_source_->AddRef();
             *out = time_source_;
             return S_OK;
+        }
+        if (iid == tt_mf_ifaces::IID_IMFMediaSinkPreroll ||
+            iid == tt_mf_ifaces::IID_IMFStreamingSinkConfig ||
+            iid == tt_mf_ifaces::IID_IMFRealTimeClient ||
+            iid == tt_mf_ifaces::IID_IMFRealTimeClientEx ||
+            iid == tt_mf_ifaces::IID_IMFQualityAdvise ||
+            iid == tt_mf_ifaces::IID_IMFQualityAdvise2 ||
+            iid == tt_mf_ifaces::IID_IMFQualityAdviseLimits ||
+            iid == tt_mf_ifaces::IID_IMFAudioPolicy ||
+            iid == tt_mf_ifaces::IID_IMFClockConsumer) {
+            tt::ScopedLock l(lock_);
+            if (!ext_) ext_ = tt_mf_ifaces::new_sink_ext_state(this);
+            return tt_mf_ifaces::qi_sink_ext(ext_, iid, out);
         }
         return qi(iid, out, { &IID_IMFMediaSink });
     }
@@ -971,6 +989,9 @@ public:
 HRESULT AudioRenderer::service(const GUID &service, const GUID &iid, void **out)
 {
     *out = nullptr;
+    if (service == MR_AUDIO_POLICY_SERVICE) {
+        return sink->QueryInterface(iid, out);
+    }
     if (service == MR_POLICY_VOLUME_SERVICE) {
         if (iid != IID_IMFSimpleAudioVolume) return E_NOINTERFACE;
         *out = static_cast<IMFSimpleAudioVolume_ *>(new AudioVolume(sink, this));

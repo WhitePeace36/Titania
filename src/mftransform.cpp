@@ -15,6 +15,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_attr.h"
+#include "mf_dxva_ifaces.h"
 #include <deque>
 
 using namespace tt_mfattr;
@@ -317,8 +318,28 @@ public:
         if (out_) out_->Release();
         if (geometry_) geometry_->Release();
         attrs_->Release();
+        tt_mf_ifaces::delete_videoproc_ext_state(vp_ext_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTransform }); }
+    tt_mf_ifaces::VideoProcExtState *vp_ext_ = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (iid == tt_mf_ifaces::IID_IMFVideoProcessorControl ||
+            iid == tt_mf_ifaces::IID_IMFVideoProcessorControl2 ||
+            iid == tt_mf_ifaces::IID_IMFVideoProcessorControl3 ||
+            iid == tt_mf_ifaces::IID_IMFQualityAdvise ||
+            iid == tt_mf_ifaces::IID_IMFQualityAdvise2 ||
+            iid == tt_mf_ifaces::IID_IMFQualityAdviseLimits ||
+            iid == tt_mf_ifaces::IID_IMFRealTimeClient ||
+            iid == tt_mf_ifaces::IID_IMFRealTimeClientEx ||
+            iid == tt_mf_ifaces::IID_IMFClockConsumer) {
+            tt::ScopedLock l(lock_);
+            if (!vp_ext_) vp_ext_ = tt_mf_ifaces::new_videoproc_ext_state(this);
+            return tt_mf_ifaces::qi_videoproc_ext(vp_ext_, iid, out);
+        }
+        return qi(iid, out, { &IID_IMFTransform });
+    }
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
     {
         if (!in_min || !in_max || !out_min || !out_max) return E_POINTER;
