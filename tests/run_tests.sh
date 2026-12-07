@@ -1821,6 +1821,7 @@ run "vk_external_win32_502 (VK_KHR_external_{memory,semaphore,fence}_win32 + D3D
 run "vk32_tagged_unions_505 (32-bit Vulkan discriminated tagged-union struct conversion + un-hidden extensions)" "VK32_TAGGED_UNIONS_505 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk32_tagged_unions_505.exe
 run "vk_keyed_mutex_xproc_503 (VK_{KHR,NV}_win32_keyed_mutex + VkD3D12FenceSubmitInfoKHR + VK_NV_external_memory_win32 + cross-process KMT_NT_KIND)" "VK_KEYED_MUTEX_XPROC_503 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk_keyed_mutex_xproc_503.exe
 run "realgame_run15_507 (AION 2 CS=0x23 Heaven's Gate SEH/iretq, Battle.net xembed WS_DISABLED/WS_EX_TRANSPARENT click-through, custom-chrome WM_NCCALCSIZE + Wayland CSD/SSD)" "REALGAME_RUN15_507 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania realgame_run15_507.exe
+run "kmt_keyed_mutex_shm_506 (cross-process memfd-backed kmt_mutex_obj: D3DKMT + Vulkan keyed mutex sync, timeout & crash abandonment)" "KMT_KEYED_MUTEX_SHM_506 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kmt_keyed_mutex_shm_506.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

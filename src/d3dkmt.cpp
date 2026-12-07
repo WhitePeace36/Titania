@@ -11,10 +11,14 @@
 #include "gdi.h"
 #include "display.h"
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
@@ -50,6 +54,9 @@ KMT_UNSUPPORTED(D3DKMTCreateDCFromMemory)
 KMT_UNSUPPORTED(D3DKMTDestroyDCFromMemory)
 
 extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
+extern uint64_t tt_proc_start(pid_t pid);
+extern bool tt_proc_alive(pid_t pid, uint64_t start);
+extern bool tt_pid_alive(pid_t pid);
 
 /* ---- WDDM / D3DKMT ABI structures (pinned for x64 and i386) ---- */
 
@@ -842,24 +849,362 @@ struct kmt_async_waiter {
     tt_object *event = nullptr; /* owned reference */
 };
 
+static constexpr uint32_t KMT_KM_SHM_MAGIC    = 0x4D4B544Bu; /* "KTKM" */
+static constexpr uint32_t KMT_KM_SHM_VERSION  = 1u;
+static constexpr size_t   KMT_KM_SHM_SIZE     = 4096u;
+static constexpr uint32_t KMT_KM_INLINE_MAX   = 3968u;
+static constexpr uint32_t KMT_KM_LOCK_WAITERS = 0x80000000u;
+static constexpr uint32_t KMT_KM_LOCK_TIDMASK = 0x3FFFFFFFu;
+
+/* Architecture-independent (identical layout on x64 and i386) shared state page for kmt_mutex_obj,
+ * backed by a sealed memfd so IDXGIKeyedMutex / D3DKMT / VK_KHR_win32_keyed_mutex synchronize live
+ * across processes (including x64 <-> i386) and detect remote owner crashes as STATUS_ABANDONED_WAIT_0. */
+struct kmt_mutex_shm {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t lock_futex;
+    uint32_t wait_seq;
+
+    uint32_t lock_pid;
+    uint32_t pad0;
+    uint64_t lock_start;
+
+    uint64_t key;
+    uint64_t fence_value;
+
+    uint32_t held;
+    uint32_t abandoned;
+    uint32_t owner_pid;
+    uint32_t owner_tid;
+    uint64_t owner_start;
+    uint32_t owner_local;
+    uint32_t waiters;
+
+    uint32_t priv_inline_valid;
+    uint32_t priv_size;
+    uint64_t reserved[5];
+
+    uint8_t  priv_inline[KMT_KM_INLINE_MAX];
+};
+static_assert(sizeof(kmt_mutex_shm) == KMT_KM_SHM_SIZE);
+static_assert(offsetof(kmt_mutex_shm, lock_futex) == 0x08);
+static_assert(offsetof(kmt_mutex_shm, wait_seq) == 0x0C);
+static_assert(offsetof(kmt_mutex_shm, lock_start) == 0x18);
+static_assert(offsetof(kmt_mutex_shm, key) == 0x20);
+static_assert(offsetof(kmt_mutex_shm, fence_value) == 0x28);
+static_assert(offsetof(kmt_mutex_shm, held) == 0x30);
+static_assert(offsetof(kmt_mutex_shm, owner_start) == 0x40);
+static_assert(offsetof(kmt_mutex_shm, priv_inline) == 0x80);
+
+static __thread uint32_t g_kmt_tid = 0;
+static void kmt_tid_forget(void) { g_kmt_tid = 0; }
+__attribute__((constructor)) static void kmt_tid_init(void) { pthread_atfork(nullptr, nullptr, kmt_tid_forget); }
+
+static inline uint32_t kmt_my_tid(void)
+{
+    uint32_t t = g_kmt_tid;
+    if (__builtin_expect(!t, 0)) g_kmt_tid = t = (uint32_t)syscall(SYS_gettid);
+    return t;
+}
+
+static inline uint32_t kmt_my_pid(void)
+{
+    return (uint32_t)getpid();
+}
+
+static inline uint64_t kmt_my_start(void)
+{
+    return tt_proc_start(getpid());
+}
+
+static inline bool kmt_owner_is_dead(uint32_t pid, uint64_t start)
+{
+    if (!pid) return true;
+    if (start) return !tt_proc_alive((pid_t)pid, start);
+    return !tt_pid_alive((pid_t)pid);
+}
+
+static inline long kmt_futex_wait_rel(uint32_t *word, uint32_t val, const struct timespec *rel)
+{
+#ifdef SYS_futex_time64
+    long nr = (rel && sizeof(rel->tv_sec) > sizeof(long)) ? SYS_futex_time64 : SYS_futex;
+#else
+    long nr = SYS_futex;
+#endif
+    return syscall(nr, word, FUTEX_WAIT, val, rel, nullptr, 0);
+}
+
+static inline long kmt_futex_wait_abs_mono(uint32_t *word, uint32_t val, const struct timespec *abs_mono)
+{
+#ifdef SYS_futex_time64
+    long nr = (abs_mono && sizeof(abs_mono->tv_sec) > sizeof(long)) ? SYS_futex_time64 : SYS_futex;
+#else
+    long nr = SYS_futex;
+#endif
+    return syscall(nr, word, FUTEX_WAIT_BITSET, val, abs_mono, nullptr, FUTEX_BITSET_MATCH_ANY);
+}
+
+static inline void kmt_futex_wake(uint32_t *word, int count)
+{
+    syscall(SYS_futex, word, FUTEX_WAKE, count, nullptr, nullptr, 0);
+}
+
+static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint32_t tid, uint32_t pid, uint64_t start)
+{
+    uint32_t *w = &shm->lock_futex;
+    for (int i = 0; i < 64; i++) {
+        __builtin_ia32_pause();
+        uint32_t v = 0;
+        if (!__atomic_load_n(w, __ATOMIC_RELAXED) &&
+            __atomic_compare_exchange_n(w, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
+            __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    uint32_t suspect = 0;
+    unsigned waits = 0;
+    for (;;) {
+        uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!v) {
+            if (__atomic_compare_exchange_n(w, &v, tid | KMT_KM_LOCK_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
+                __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+                return;
+            }
+            continue;
+        }
+        if (!(v & KMT_KM_LOCK_WAITERS)) {
+            if (!__atomic_compare_exchange_n(w, &v, v | KMT_KM_LOCK_WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                continue;
+            v |= KMT_KM_LOCK_WAITERS;
+        }
+        struct timespec ts = { 0, 50000000L }; /* 50 ms */
+        if (kmt_futex_wait_rel(w, v, &ts) == 0 || errno != ETIMEDOUT) continue;
+        if (__atomic_load_n(w, __ATOMIC_RELAXED) != v) continue;
+        waits = (suspect == v) ? waits + 1 : 1;
+        suspect = v;
+        if (waits < 2) continue;
+        uint32_t lp = __atomic_load_n(&shm->lock_pid, __ATOMIC_RELAXED);
+        uint64_t ls = __atomic_load_n(&shm->lock_start, __ATOMIC_RELAXED);
+        uint32_t ltid = v & KMT_KM_LOCK_TIDMASK;
+        bool dead = false;
+        if (lp == pid) {
+            if (ltid && syscall(SYS_tgkill, (pid_t)pid, (pid_t)ltid, 0) < 0 && errno == ESRCH)
+                dead = true;
+        } else if (lp != 0) {
+            dead = kmt_owner_is_dead(lp, ls);
+        } else if (waits >= 3 && ltid) {
+            dead = !tt_pid_alive((pid_t)ltid);
+        }
+        if (!dead) continue;
+        if (__atomic_compare_exchange_n(w, &v, tid | KMT_KM_LOCK_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
+            __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
+static inline void kmt_shm_lock(kmt_mutex_shm *shm)
+{
+    uint32_t tid = kmt_my_tid() & KMT_KM_LOCK_TIDMASK;
+    uint32_t pid = kmt_my_pid();
+    uint64_t start = kmt_my_start();
+    uint32_t v = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n(&shm->lock_futex, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
+        __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
+        __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+        return;
+    }
+    kmt_shm_lock_slow(shm, tid, pid, start);
+}
+
+static inline void kmt_shm_unlock(kmt_mutex_shm *shm)
+{
+    uint32_t tid = kmt_my_tid() & KMT_KM_LOCK_TIDMASK;
+    __atomic_store_n(&shm->lock_pid, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm->lock_start, 0ull, __ATOMIC_RELAXED);
+    uint32_t v = tid;
+    if (__builtin_expect(__atomic_compare_exchange_n(&shm->lock_futex, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 1))
+        return;
+    if ((v & KMT_KM_LOCK_TIDMASK) == tid) {
+        __atomic_store_n(&shm->lock_futex, 0u, __ATOMIC_RELEASE);
+        kmt_futex_wake(&shm->lock_futex, 1);
+    }
+}
+
+static inline void kmt_shm_bump_seq_locked(kmt_mutex_shm *shm)
+{
+    __atomic_add_fetch(&shm->wait_seq, 1u, __ATOMIC_RELEASE);
+}
+
+static inline void kmt_shm_wake_all(kmt_mutex_shm *shm)
+{
+    kmt_futex_wake(&shm->wait_seq, INT_MAX);
+}
+
+struct KmtShmGuard {
+    kmt_mutex_shm *shm;
+    bool locked;
+    explicit KmtShmGuard(kmt_mutex_shm *s) : shm(s), locked(true) { kmt_shm_lock(shm); }
+    ~KmtShmGuard() { if (locked) kmt_shm_unlock(shm); }
+    void unlock() { if (locked) { kmt_shm_unlock(shm); locked = false; } }
+    void relock() { if (!locked) { kmt_shm_lock(shm); locked = true; } }
+};
+
 struct kmt_mutex_obj {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    UINT64 current_key = 0;
-    UINT64 fence_value = 0;
-    bool owned = false;
-    bool abandoned = false;
-    UINT owner_local = 0;
-    UINT waiters = 0;
+    int shm_fd = -1;
+    kmt_mutex_shm *shm = nullptr;
     bool nt_shared = false;
     UINT global_handle = 0;
-    std::vector<BYTE> private_data;
+    std::vector<BYTE> private_data; /* overflow backing when > KMT_KM_INLINE_MAX */
+
+    size_t priv_size_locked() const {
+        if (shm && shm->priv_inline_valid)
+            return (size_t)std::min(shm->priv_size, KMT_KM_INLINE_MAX);
+        return private_data.size();
+    }
+
+    void read_priv_locked(std::vector<BYTE> &out) const {
+        if (shm && shm->priv_inline_valid) {
+            size_t sz = (size_t)std::min(shm->priv_size, KMT_KM_INLINE_MAX);
+            out.assign(shm->priv_inline, shm->priv_inline + sz);
+        } else {
+            out = private_data;
+        }
+    }
+
+    bool write_priv_locked(const void *buf, size_t sz) {
+        if (shm && shm->priv_inline_valid) {
+            size_t cur = (size_t)std::min(shm->priv_size, KMT_KM_INLINE_MAX);
+            if (sz != cur) return false;
+            if (sz) memcpy(shm->priv_inline, buf, sz);
+            return true;
+        }
+        if (sz != private_data.size()) return false;
+        if (sz) memcpy(private_data.data(), buf, sz);
+        return true;
+    }
 
     ~kmt_mutex_obj() {
-        pthread_cond_destroy(&cv);
-        pthread_mutex_destroy(&mu);
+        if (shm) {
+            uint32_t pid = kmt_my_pid();
+            uint64_t start = kmt_my_start();
+            bool wake = false;
+            {
+                KmtShmGuard g(shm);
+                if (shm->held && shm->owner_local == 0 && shm->owner_pid == pid && shm->owner_start == start) {
+                    shm->held = 0;
+                    shm->owner_pid = 0;
+                    shm->owner_tid = 0;
+                    shm->owner_start = 0;
+                    shm->abandoned = 1;
+                    kmt_shm_bump_seq_locked(shm);
+                    wake = shm->waiters > 0;
+                }
+            }
+            if (wake) kmt_shm_wake_all(shm);
+            munmap(shm, KMT_KM_SHM_SIZE);
+            shm = nullptr;
+        }
+        if (shm_fd >= 0) {
+            close(shm_fd);
+            shm_fd = -1;
+        }
     }
 };
+
+static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key, bool nt_shared,
+                                                           const BYTE *priv_data, size_t priv_size)
+{
+    int fd = memfd_create("kmt_km", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return nullptr;
+    if (ftruncate(fd, (off_t)KMT_KM_SHM_SIZE) != 0) {
+        close(fd);
+        return nullptr;
+    }
+    void *map = mmap(nullptr, KMT_KM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return nullptr;
+    }
+    auto *shm = (kmt_mutex_shm *)map;
+    memset(shm, 0, KMT_KM_SHM_SIZE);
+    shm->key = initial_key;
+    if (priv_size <= KMT_KM_INLINE_MAX) {
+        shm->priv_inline_valid = 1u;
+        shm->priv_size = (uint32_t)priv_size;
+        if (priv_size && priv_data) memcpy(shm->priv_inline, priv_data, priv_size);
+    } else {
+        shm->priv_inline_valid = 0u;
+        shm->priv_size = 0u;
+    }
+    __atomic_store_n(&shm->version, KMT_KM_SHM_VERSION, __ATOMIC_RELEASE);
+    __atomic_store_n(&shm->magic, KMT_KM_SHM_MAGIC, __ATOMIC_RELEASE);
+
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        munmap(map, KMT_KM_SHM_SIZE);
+        close(fd);
+        return nullptr;
+    }
+
+    auto obj = std::make_shared<kmt_mutex_obj>();
+    obj->shm_fd = fd;
+    obj->shm = shm;
+    obj->nt_shared = nt_shared;
+    if (priv_size > KMT_KM_INLINE_MAX && priv_data)
+        obj->private_data.assign(priv_data, priv_data + priv_size);
+    return obj;
+}
+
+static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<BYTE> overflow_priv)
+{
+    if (fd < 0) return nullptr;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)KMT_KM_SHM_SIZE) {
+        close(fd);
+        return nullptr;
+    }
+    int seals = fcntl(fd, F_GET_SEALS);
+    int bad_write_seals = F_SEAL_WRITE
+#ifdef F_SEAL_FUTURE_WRITE
+                        | F_SEAL_FUTURE_WRITE
+#endif
+                        ;
+    if (seals < 0 ||
+        (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW) ||
+        (seals & bad_write_seals) != 0) {
+        close(fd);
+        return nullptr;
+    }
+    void *map = mmap(nullptr, KMT_KM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return nullptr;
+    }
+    auto *shm = (kmt_mutex_shm *)map;
+    if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != KMT_KM_SHM_MAGIC ||
+        __atomic_load_n(&shm->version, __ATOMIC_ACQUIRE) != KMT_KM_SHM_VERSION) {
+        munmap(map, KMT_KM_SHM_SIZE);
+        close(fd);
+        return nullptr;
+    }
+    uint32_t piv = __atomic_load_n(&shm->priv_inline_valid, __ATOMIC_ACQUIRE);
+    uint32_t psz = __atomic_load_n(&shm->priv_size, __ATOMIC_ACQUIRE);
+    if (piv > 1u || (piv == 1u && (psz > KMT_KM_INLINE_MAX || !overflow_priv.empty())) ||
+        (piv == 0u && psz != 0u)) {
+        munmap(map, KMT_KM_SHM_SIZE);
+        close(fd);
+        return nullptr;
+    }
+    auto obj = std::make_shared<kmt_mutex_obj>();
+    obj->shm_fd = fd;
+    obj->shm = shm;
+    obj->nt_shared = true;
+    if (piv == 0u) obj->private_data = std::move(overflow_priv);
+    return obj;
+}
 
 struct kmt_mutex_local {
     UINT handle = 0;
@@ -2668,10 +3013,9 @@ static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
     }
 
     bool nt_shared = (d.Flags & 1u) != 0;
-    auto obj = std::make_shared<kmt_mutex_obj>();
-    obj->current_key = d.InitialValue;
-    obj->nt_shared = nt_shared;
-    obj->private_data = std::move(priv);
+    auto obj = kmt_mutex_create_shm(d.InitialValue, nt_shared,
+                                    priv.empty() ? nullptr : priv.data(), priv.size());
+    if (!obj) return KMT_STATUS_NO_MEMORY;
 
     kmt_state *st = kmt();
     UINT h_local = 0, h_global = 0;
@@ -2745,15 +3089,26 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
         gh = obj ? obj->global_handle : 0;
         st->mutexes.erase(it);
     }
-    if (obj) {
-        tt::ScopedLock ml(obj->mu);
-        if (alive) *alive = false;
-        if (obj->owned && obj->owner_local == d.hKeyedMutex) {
-            obj->owned = false;
-            obj->owner_local = 0;
-            obj->abandoned = true;
+    if (obj && obj->shm) {
+        uint32_t my_pid = kmt_my_pid();
+        uint64_t my_start = kmt_my_start();
+        bool wake = false;
+        {
+            KmtShmGuard g(obj->shm);
+            if (alive) *alive = false;
+            if (obj->shm->held && obj->shm->owner_pid == my_pid &&
+                obj->shm->owner_start == my_start && obj->shm->owner_local == d.hKeyedMutex) {
+                obj->shm->held = 0;
+                obj->shm->owner_pid = 0;
+                obj->shm->owner_tid = 0;
+                obj->shm->owner_start = 0;
+                obj->shm->owner_local = 0;
+                obj->shm->abandoned = 1;
+            }
+            kmt_shm_bump_seq_locked(obj->shm);
+            wake = obj->shm->waiters > 0;
         }
-        if (obj->waiters > 0) pthread_cond_broadcast(&obj->cv);
+        if (wake) kmt_shm_wake_all(obj->shm);
     }
     obj.reset();
     if (gh) {
@@ -2768,10 +3123,11 @@ static NTSTATUS kmt_open_mutex_common(const std::shared_ptr<kmt_mutex_obj> &obj,
                                       void *priv_buf, UINT *priv_size, bool write_size_out, UINT *out_local)
 {
     if (*priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
+    if (!obj || !obj->shm) return KMT_STATUS_INVALID_HANDLE;
     std::vector<BYTE> data_copy;
     {
-        tt::ScopedLock ml(obj->mu);
-        data_copy = obj->private_data;
+        KmtShmGuard g(obj->shm);
+        obj->read_priv_locked(data_copy);
     }
     UINT actual = (UINT)data_copy.size();
     if (priv_buf) {
@@ -2851,11 +3207,121 @@ static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutexFromNtHandle(void *p)
     tt::Ref ref;
     kmt_nt_bundle *bundle = nullptr;
     if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
-    if (!bundle->mutex) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    std::shared_ptr<kmt_mutex_obj> km = bundle->mutex;
+    if (!km && bundle->resource) {
+        kmt_state *st = kmt();
+        tt::ScopedLock l(st->lock);
+        km = bundle->resource->keyed_mutex;
+    }
+    if (!km) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
 
-    NTSTATUS err = kmt_open_mutex_common(bundle->mutex, d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true, &d.hKeyedMutex);
+    NTSTATUS err = kmt_open_mutex_common(km, d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true, &d.hKeyedMutex);
     if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) memcpy(p, &d, sizeof d);
     return err;
+}
+
+static inline bool kmt_ts_ge(const struct timespec &a, const struct timespec &b)
+{
+    return (a.tv_sec > b.tv_sec) || (a.tv_sec == b.tv_sec && a.tv_nsec >= b.tv_nsec);
+}
+
+static inline struct timespec kmt_ts_add_ms(const struct timespec &t, uint32_t ms)
+{
+    struct timespec r = t;
+    uint64_t nsec = (uint64_t)r.tv_nsec + (uint64_t)ms * 1000000ull;
+    r.tv_sec += (time_t)(nsec / 1000000000ull);
+    r.tv_nsec = (long)(nsec % 1000000000ull);
+    return r;
+}
+
+static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
+                                      const std::shared_ptr<bool> &local_alive,
+                                      UINT owner_local, UINT64 key,
+                                      bool timed, bool immediate, const struct timespec &deadline,
+                                      UINT64 *out_fence, std::vector<BYTE> *out_priv)
+{
+    if (!obj || !obj->shm) return KMT_STATUS_INVALID_HANDLE;
+    kmt_mutex_shm *shm = obj->shm;
+    uint32_t my_pid = kmt_my_pid();
+    uint32_t my_tid = kmt_my_tid();
+    uint64_t my_start = kmt_my_start();
+
+    KmtShmGuard g(shm);
+    for (;;) {
+        if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;
+        if (shm->abandoned) {
+            if (out_priv) obj->read_priv_locked(*out_priv);
+            return KMT_STATUS_ABANDONED_WAIT_0;
+        }
+        if (!shm->held && shm->key == key) {
+            shm->held = 1;
+            shm->owner_pid = my_pid;
+            shm->owner_tid = my_tid;
+            shm->owner_start = my_start;
+            shm->owner_local = owner_local;
+            if (out_fence) *out_fence = shm->fence_value;
+            if (out_priv) obj->read_priv_locked(*out_priv);
+            return KMT_STATUS_SUCCESS;
+        }
+
+        if (shm->held && shm->owner_pid != 0 && shm->owner_pid != my_pid) {
+            uint32_t opid = shm->owner_pid;
+            uint64_t ostart = shm->owner_start;
+            g.unlock();
+            bool dead = kmt_owner_is_dead(opid, ostart);
+            g.relock();
+            if (dead) {
+                if (shm->held && shm->owner_pid == opid && shm->owner_start == ostart) {
+                    shm->held = 0;
+                    shm->owner_pid = 0;
+                    shm->owner_tid = 0;
+                    shm->owner_start = 0;
+                    shm->owner_local = 0;
+                    shm->abandoned = 1;
+                    kmt_shm_bump_seq_locked(shm);
+                    if (shm->waiters > 0) {
+                        g.unlock();
+                        kmt_shm_wake_all(shm);
+                        g.relock();
+                    }
+                }
+                continue;
+            }
+            if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;
+            if (shm->abandoned) {
+                if (out_priv) obj->read_priv_locked(*out_priv);
+                return KMT_STATUS_ABANDONED_WAIT_0;
+            }
+            if (!shm->held && shm->key == key) continue;
+        }
+
+        if (immediate) return KMT_STATUS_TIMEOUT;
+
+        struct timespec now = {};
+        if (timed) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (kmt_ts_ge(now, deadline)) return KMT_STATUS_TIMEOUT;
+        }
+
+        bool use_abs = timed;
+        struct timespec wait_until = deadline;
+        if (shm->held && shm->owner_pid != 0 && shm->owner_pid != my_pid) {
+            if (!timed) clock_gettime(CLOCK_MONOTONIC, &now);
+            struct timespec probe_until = kmt_ts_add_ms(now, 50);
+            if (!use_abs || kmt_ts_ge(wait_until, probe_until)) {
+                wait_until = probe_until;
+                use_abs = true;
+            }
+        }
+
+        uint32_t seq = __atomic_load_n(&shm->wait_seq, __ATOMIC_RELAXED);
+        shm->waiters++;
+        g.unlock();
+        if (use_abs) kmt_futex_wait_abs_mono(&shm->wait_seq, seq, &wait_until);
+        else         kmt_futex_wait_rel(&shm->wait_seq, seq, nullptr);
+        g.relock();
+        if (shm->waiters > 0) shm->waiters--;
+    }
 }
 
 static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGLONG *pTimeout,
@@ -2870,7 +3336,7 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
     {
         tt::ScopedLock l(st->lock);
         auto it = st->mutexes.find(hKeyedMutex);
-        if (it == st->mutexes.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
+        if (it == st->mutexes.end() || !it->second.obj || !it->second.obj->shm) return KMT_STATUS_INVALID_PARAMETER;
         obj = it->second.obj;
         local_alive = it->second.alive;
     }
@@ -2879,8 +3345,8 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
         if (*priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
         UINT expected_sz = 0;
         {
-            tt::ScopedLock ml(obj->mu);
-            expected_sz = (UINT)obj->private_data.size();
+            KmtShmGuard g(obj->shm);
+            expected_sz = (UINT)obj->priv_size_locked();
         }
         if (priv_buf) {
             if (*priv_size < expected_sz) {
@@ -2906,58 +3372,11 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
     bool timed = false, immediate = false;
     if (has_timeout) timed = kmt_compute_deadline(timeout_val, &deadline, &immediate);
 
-    NTSTATUS result = KMT_STATUS_SUCCESS;
     UINT64 fence_out = 0;
     std::vector<BYTE> data_copy;
-    {
-        tt::ScopedLock ml(obj->mu);
-        for (;;) {
-            if (local_alive && !*local_alive) {
-                if (obj->waiters > 0) pthread_cond_broadcast(&obj->cv);
-                result = KMT_STATUS_INVALID_HANDLE;
-                break;
-            }
-            if (obj->abandoned) {
-                result = KMT_STATUS_ABANDONED_WAIT_0;
-                if (has_priv) data_copy = obj->private_data;
-                break;
-            }
-            if (!obj->owned && obj->current_key == key) {
-                obj->owned = true;
-                obj->owner_local = hKeyedMutex;
-                fence_out = obj->fence_value;
-                if (has_priv) data_copy = obj->private_data;
-                result = KMT_STATUS_SUCCESS;
-                break;
-            }
-            if (immediate) {
-                result = KMT_STATUS_TIMEOUT;
-                break;
-            }
-            obj->waiters++;
-            int rc = timed ? pthread_cond_clockwait(&obj->cv, &obj->mu, CLOCK_MONOTONIC, &deadline)
-                           : pthread_cond_wait(&obj->cv, &obj->mu);
-            obj->waiters--;
-            if (rc == ETIMEDOUT) {
-                if (local_alive && !*local_alive) {
-                    if (obj->waiters > 0) pthread_cond_broadcast(&obj->cv);
-                    result = KMT_STATUS_INVALID_HANDLE;
-                } else if (obj->abandoned) {
-                    result = KMT_STATUS_ABANDONED_WAIT_0;
-                    if (has_priv) data_copy = obj->private_data;
-                } else if (!obj->owned && obj->current_key == key) {
-                    obj->owned = true;
-                    obj->owner_local = hKeyedMutex;
-                    fence_out = obj->fence_value;
-                    if (has_priv) data_copy = obj->private_data;
-                    result = KMT_STATUS_SUCCESS;
-                } else {
-                    result = KMT_STATUS_TIMEOUT;
-                }
-                break;
-            }
-        }
-    }
+    NTSTATUS result = kmt_acquire_mutex_shm(obj, local_alive, hKeyedMutex, key,
+                                            timed, immediate, deadline,
+                                            &fence_out, has_priv ? &data_copy : nullptr);
 
     if (result == KMT_STATUS_SUCCESS) *out_fence = fence_out;
     if (has_priv && (result == KMT_STATUS_SUCCESS || result == KMT_STATUS_ABANDONED_WAIT_0)) {
@@ -3015,20 +3434,32 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
     {
         tt::ScopedLock l(st->lock);
         auto it = st->mutexes.find(hKeyedMutex);
-        if (it == st->mutexes.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
+        if (it == st->mutexes.end() || !it->second.obj || !it->second.obj->shm) return KMT_STATUS_INVALID_PARAMETER;
         obj = it->second.obj;
     }
 
-    tt::ScopedLock ml(obj->mu);
-    if (obj->abandoned) return KMT_STATUS_ABANDONED_WAIT_0;
-    if (!obj->owned || obj->owner_local != hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
-    if (priv_buf && priv_size != obj->private_data.size()) return KMT_STATUS_INVALID_PARAMETER;
-    if (priv_buf && priv_size) obj->private_data = std::move(new_priv);
-    obj->current_key = key;
-    obj->fence_value = fence;
-    obj->owned = false;
-    obj->owner_local = 0;
-    if (obj->waiters > 0) pthread_cond_broadcast(&obj->cv);
+    uint32_t my_pid = kmt_my_pid();
+    uint64_t my_start = kmt_my_start();
+    bool wake = false;
+    {
+        KmtShmGuard g(obj->shm);
+        if (obj->shm->abandoned) return KMT_STATUS_ABANDONED_WAIT_0;
+        if (!obj->shm->held || obj->shm->owner_pid != my_pid ||
+            obj->shm->owner_start != my_start || obj->shm->owner_local != hKeyedMutex)
+            return KMT_STATUS_INVALID_PARAMETER;
+        if (priv_buf && !obj->write_priv_locked(new_priv.data(), priv_size))
+            return KMT_STATUS_INVALID_PARAMETER;
+        obj->shm->key = key;
+        obj->shm->fence_value = fence;
+        obj->shm->held = 0;
+        obj->shm->owner_pid = 0;
+        obj->shm->owner_tid = 0;
+        obj->shm->owner_start = 0;
+        obj->shm->owner_local = 0;
+        kmt_shm_bump_seq_locked(obj->shm);
+        wake = obj->shm->waiters > 0;
+    }
+    if (wake) kmt_shm_wake_all(obj->shm);
     return KMT_STATUS_SUCCESS;
 }
 
@@ -3440,10 +3871,11 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
 
     std::vector<BYTE> km_copy;
     if (opt_mutex) {
+        if (!opt_mutex->shm) return KMT_STATUS_INVALID_HANDLE;
         if (km_rt_sz && *km_rt_sz && !pKmRt) return KMT_STATUS_INVALID_PARAMETER;
         {
-            tt::ScopedLock ml(opt_mutex->mu);
-            km_copy = opt_mutex->private_data;
+            KmtShmGuard g(opt_mutex->shm);
+            opt_mutex->read_priv_locked(km_copy);
         }
         if (pKmRt && km_rt_sz && *km_rt_sz < km_copy.size()) {
             *km_rt_sz = (UINT)km_copy.size();
@@ -3806,60 +4238,42 @@ static int kmt_dup_cloexec(int fd)
 
 std::shared_ptr<kmt_mutex_obj> tt_kmt_create_vk_keyed_mutex(uint64_t initial_key)
 {
-    auto obj = std::make_shared<kmt_mutex_obj>();
-    obj->current_key = initial_key;
-    obj->nt_shared = true;
-    return obj;
+    return kmt_mutex_create_shm(initial_key, true, nullptr, 0);
 }
 
 int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key, uint32_t timeout_ms)
 {
-    if (!km) return -1;
+    if (!km || !km->shm) return -1;
     bool immediate = (timeout_ms == 0);
     bool timed = (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu);
     struct timespec deadline = {};
     if (timed) {
         clock_gettime(CLOCK_MONOTONIC, &deadline);
-        uint64_t add_ns = (uint64_t)timeout_ms * 1000000ull;
-        uint64_t nsec = (uint64_t)deadline.tv_nsec + add_ns;
-        deadline.tv_sec += (time_t)(nsec / 1000000000ull);
-        deadline.tv_nsec = (long)(nsec % 1000000000ull);
+        deadline = kmt_ts_add_ms(deadline, timeout_ms);
     }
-
-    tt::ScopedLock ml(km->mu);
-    for (;;) {
-        if (km->abandoned) return -1;
-        if (!km->owned && km->current_key == key) {
-            km->owned = true;
-            km->owner_local = 0;
-            return 0;
-        }
-        if (immediate) return 1;
-        km->waiters++;
-        int rc = timed ? pthread_cond_clockwait(&km->cv, &km->mu, CLOCK_MONOTONIC, &deadline)
-                       : pthread_cond_wait(&km->cv, &km->mu);
-        km->waiters--;
-        if (rc == ETIMEDOUT) {
-            if (km->abandoned) return -1;
-            if (!km->owned && km->current_key == key) {
-                km->owned = true;
-                km->owner_local = 0;
-                return 0;
-            }
-            return 1;
-        }
-    }
+    NTSTATUS st = kmt_acquire_mutex_shm(km, nullptr, 0, key, timed, immediate, deadline, nullptr, nullptr);
+    if (st == KMT_STATUS_SUCCESS) return 0;
+    if (st == KMT_STATUS_TIMEOUT) return 1;
+    return -1;
 }
 
 void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key)
 {
-    if (!km) return;
-    tt::ScopedLock ml(km->mu);
-    if (km->abandoned) return;
-    km->current_key = key;
-    km->owned = false;
-    km->owner_local = 0;
-    if (km->waiters > 0) pthread_cond_broadcast(&km->cv);
+    if (!km || !km->shm) return;
+    bool wake = false;
+    {
+        KmtShmGuard g(km->shm);
+        if (km->shm->abandoned) return;
+        km->shm->key = key;
+        km->shm->held = 0;
+        km->shm->owner_pid = 0;
+        km->shm->owner_tid = 0;
+        km->shm->owner_start = 0;
+        km->shm->owner_local = 0;
+        kmt_shm_bump_seq_locked(km->shm);
+        wake = km->shm->waiters > 0;
+    }
+    if (wake) kmt_shm_wake_all(km->shm);
 }
 
 static std::shared_ptr<kmt_mutex_obj> kmt_resource_get_or_create_km(const std::shared_ptr<kmt_resource_obj> &res,
@@ -3886,6 +4300,7 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
     res->nt_shared = nt_handle;
     res->opaque_fd = fd; /* owned by res; closed automatically by ~kmt_resource_obj on any error */
     res->keyed_mutex = km ? km : tt_kmt_create_vk_keyed_mutex(0);
+    if (!res->keyed_mutex) return false;
     res->alloc_driver_data.resize(1); /* 1 default allocation slot for D3DKMTOpenResourceFromNtHandle */
 
     if (nt_handle) {
@@ -3961,18 +4376,21 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
 static constexpr uint32_t KMT_BUNDLE_MAGIC = 0x4B4D5442u; /* "KMTB" */
 static constexpr uint32_t KMT_MAX_BUNDLE_BLOB = 128u * 1024u * 1024u;
 enum : uint32_t {
-    KMT_BF_HAS_RES     = 1u << 0,
-    KMT_BF_HAS_MUTEX   = 1u << 1,
-    KMT_BF_HAS_SYNC    = 1u << 2,
-    KMT_BF_HAS_FENCE   = 1u << 3,
-    KMT_BF_FD_OPAQUE   = 1u << 4,
-    KMT_BF_FD_SEM      = 1u << 5,
-    KMT_BF_FD_FENCE    = 1u << 6,
-    KMT_BF_FD_BLOB     = 1u << 7,
-    KMT_BF_RES_SHARED  = 1u << 8,
-    KMT_BF_SYNC_SHARED = 1u << 9,
-    KMT_BF_MUTEX_ABAND = 1u << 10,
-    KMT_BF_RES_HAS_KM  = 1u << 11,
+    KMT_BF_HAS_RES       = 1u << 0,
+    KMT_BF_HAS_MUTEX     = 1u << 1,
+    KMT_BF_HAS_SYNC      = 1u << 2,
+    KMT_BF_HAS_FENCE     = 1u << 3,
+    KMT_BF_FD_OPAQUE     = 1u << 4,
+    KMT_BF_FD_SEM        = 1u << 5,
+    KMT_BF_FD_FENCE      = 1u << 6,
+    KMT_BF_FD_BLOB       = 1u << 7,
+    KMT_BF_RES_SHARED    = 1u << 8,
+    KMT_BF_SYNC_SHARED   = 1u << 9,
+    KMT_BF_MUTEX_ABAND   = 1u << 10, /* legacy unused; live state is in kmt_mutex_shm */
+    KMT_BF_RES_HAS_KM    = 1u << 11,
+    KMT_BF_FD_MUTEX_SHM  = 1u << 12,
+    KMT_BF_FD_RES_KM_SHM = 1u << 13,
+    KMT_BF_RES_KM_SAME   = 1u << 14,
 };
 
 struct kmt_wire_hdr {
@@ -4007,7 +4425,8 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
     kmt_wire_hdr hdr = {};
     hdr.magic = KMT_BUNDLE_MAGIC;
 
-    int opaque_fd = -1, sem_fd = -1, fence_fd = -1;
+    int opaque_fd = -1, sem_fd = -1, fence_fd = -1, mutex_shm_fd = -1, res_km_shm_fd = -1;
+    std::shared_ptr<kmt_mutex_obj> res_km;
     std::vector<BYTE> res_priv_rt, res_drv, mutex_priv;
     std::vector<std::vector<BYTE>> res_allocs;
 
@@ -4016,7 +4435,6 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
         if (b->resource->shared) hdr.flags |= KMT_BF_RES_SHARED;
         opaque_fd = b->resource->opaque_fd;
         if (opaque_fd >= 0) hdr.flags |= KMT_BF_FD_OPAQUE;
-        std::shared_ptr<kmt_mutex_obj> res_km;
         {
             kmt_state *st = kmt();
             tt::ScopedLock l(st->lock);
@@ -4026,9 +4444,14 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
             res_km = b->resource->keyed_mutex;
         }
         if (res_km) {
+            if (!res_km->shm || res_km->shm_fd < 0) return false;
             hdr.flags |= KMT_BF_RES_HAS_KM;
-            tt::ScopedLock ml(res_km->mu);
-            hdr.res_km_key = res_km->current_key;
+            if (b->mutex && res_km.get() == b->mutex.get()) {
+                hdr.flags |= KMT_BF_RES_KM_SAME;
+            } else {
+                res_km_shm_fd = res_km->shm_fd;
+                hdr.flags |= KMT_BF_FD_RES_KM_SHM;
+            }
         }
         if (res_priv_rt.size() > KMT_MAX_PRIVATE_DATA || res_drv.size() > KMT_MAX_PRIVATE_DATA ||
             res_allocs.size() > KMT_MAX_ALLOCATIONS)
@@ -4039,12 +4462,11 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
     }
 
     if (b->mutex) {
-        hdr.flags |= KMT_BF_HAS_MUTEX;
-        {
-            tt::ScopedLock ml(b->mutex->mu);
-            hdr.mutex_current_key = b->mutex->current_key;
-            hdr.mutex_fence_value = b->mutex->fence_value;
-            if (b->mutex->abandoned) hdr.flags |= KMT_BF_MUTEX_ABAND;
+        if (!b->mutex->shm || b->mutex->shm_fd < 0) return false;
+        hdr.flags |= KMT_BF_HAS_MUTEX | KMT_BF_FD_MUTEX_SHM;
+        mutex_shm_fd = b->mutex->shm_fd;
+        if (!__atomic_load_n(&b->mutex->shm->priv_inline_valid, __ATOMIC_ACQUIRE)) {
+            KmtShmGuard g(b->mutex->shm);
             mutex_priv = b->mutex->private_data;
         }
         if (mutex_priv.size() > KMT_MAX_PRIVATE_DATA) return false;
@@ -4132,12 +4554,14 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
         return false;
     }
 
-    int fds[4];
+    int fds[6];
     int nfds = 0;
-    if (opaque_fd >= 0) fds[nfds++] = opaque_fd;
-    if (sem_fd >= 0) fds[nfds++] = sem_fd;
-    if (fence_fd >= 0) fds[nfds++] = fence_fd;
-    if (blob_fd >= 0) fds[nfds++] = blob_fd;
+    if (opaque_fd >= 0)     fds[nfds++] = opaque_fd;
+    if (sem_fd >= 0)        fds[nfds++] = sem_fd;
+    if (fence_fd >= 0)      fds[nfds++] = fence_fd;
+    if (blob_fd >= 0)       fds[nfds++] = blob_fd;
+    if (mutex_shm_fd >= 0)  fds[nfds++] = mutex_shm_fd;
+    if (res_km_shm_fd >= 0) fds[nfds++] = res_km_shm_fd;
 
     char cbuf[CMSG_SPACE(sizeof fds)] = {};
     struct iovec iov = { &hdr, sizeof hdr };
@@ -4177,7 +4601,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     if (bundle_fd < 0) return nullptr;
 
     kmt_wire_hdr hdr = {};
-    char cbuf[CMSG_SPACE(4 * sizeof(int))] = {};
+    char cbuf[CMSG_SPACE(6 * sizeof(int))] = {};
     struct iovec iov = { &hdr, sizeof hdr };
     struct msghdr m = {};
     m.msg_iov = &iov;
@@ -4191,7 +4615,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     } while (r < 0 && errno == EINTR);
     close(bundle_fd);
 
-    int rx_fds[4] = { -1, -1, -1, -1 };
+    int rx_fds[6] = { -1, -1, -1, -1, -1, -1 };
     int rx_n = 0;
     bool fd_overflow = false;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
@@ -4200,7 +4624,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
             for (size_t i = 0; i < n; i++) {
                 int f = -1;
                 memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
-                if (rx_n < 4) rx_fds[rx_n++] = f;
+                if (rx_n < 6) rx_fds[rx_n++] = f;
                 else { if (f >= 0) close(f); fd_overflow = true; }
             }
         }
@@ -4222,11 +4646,13 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     }
 
     int expect_n = 0;
-    int idx_opaque = -1, idx_sem = -1, idx_fence = -1, idx_blob = -1;
-    if (hdr.flags & KMT_BF_FD_OPAQUE) idx_opaque = expect_n++;
-    if (hdr.flags & KMT_BF_FD_SEM)    idx_sem    = expect_n++;
-    if (hdr.flags & KMT_BF_FD_FENCE)  idx_fence  = expect_n++;
-    if (hdr.flags & KMT_BF_FD_BLOB)   idx_blob   = expect_n++;
+    int idx_opaque = -1, idx_sem = -1, idx_fence = -1, idx_blob = -1, idx_mutex_shm = -1, idx_res_km_shm = -1;
+    if (hdr.flags & KMT_BF_FD_OPAQUE)     idx_opaque     = expect_n++;
+    if (hdr.flags & KMT_BF_FD_SEM)        idx_sem        = expect_n++;
+    if (hdr.flags & KMT_BF_FD_FENCE)      idx_fence      = expect_n++;
+    if (hdr.flags & KMT_BF_FD_BLOB)       idx_blob       = expect_n++;
+    if (hdr.flags & KMT_BF_FD_MUTEX_SHM)  idx_mutex_shm  = expect_n++;
+    if (hdr.flags & KMT_BF_FD_RES_KM_SHM) idx_res_km_shm = expect_n++;
     if (rx_n != expect_n) {
         close_rx();
         return nullptr;
@@ -4242,25 +4668,37 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     static constexpr uint32_t KMT_BF_ALL_MASK =
         KMT_BF_HAS_RES | KMT_BF_HAS_MUTEX | KMT_BF_HAS_SYNC | KMT_BF_HAS_FENCE |
         KMT_BF_FD_OPAQUE | KMT_BF_FD_SEM | KMT_BF_FD_FENCE | KMT_BF_FD_BLOB |
-        KMT_BF_RES_SHARED | KMT_BF_SYNC_SHARED | KMT_BF_MUTEX_ABAND | KMT_BF_RES_HAS_KM;
+        KMT_BF_RES_SHARED | KMT_BF_SYNC_SHARED | KMT_BF_RES_HAS_KM |
+        KMT_BF_FD_MUTEX_SHM | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME;
+    bool has_res      = (hdr.flags & KMT_BF_HAS_RES) != 0;
+    bool has_mutex    = (hdr.flags & KMT_BF_HAS_MUTEX) != 0;
+    bool has_sync     = (hdr.flags & KMT_BF_HAS_SYNC) != 0;
+    bool has_fence    = (hdr.flags & KMT_BF_HAS_FENCE) != 0;
+    bool res_has_km   = (hdr.flags & KMT_BF_RES_HAS_KM) != 0;
+    bool fd_mutex_shm = (hdr.flags & KMT_BF_FD_MUTEX_SHM) != 0;
+    bool fd_res_km    = (hdr.flags & KMT_BF_FD_RES_KM_SHM) != 0;
+    bool res_km_same  = (hdr.flags & KMT_BF_RES_KM_SAME) != 0;
+
     if ((hdr.flags & ~KMT_BF_ALL_MASK) != 0 ||
-        (!(hdr.flags & KMT_BF_HAS_RES) &&
-         (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.res_alloc_count || hdr.res_km_key ||
-          (hdr.flags & (KMT_BF_FD_OPAQUE | KMT_BF_RES_HAS_KM | KMT_BF_RES_SHARED)))) ||
-        (!(hdr.flags & KMT_BF_HAS_MUTEX) &&
-         (hdr.mutex_priv_size || hdr.mutex_current_key || hdr.mutex_fence_value ||
-          (hdr.flags & KMT_BF_MUTEX_ABAND))) ||
-        (!(hdr.flags & KMT_BF_HAS_SYNC) &&
+        hdr.mutex_current_key != 0 || hdr.mutex_fence_value != 0 || hdr.res_km_key != 0 || hdr.reserved != 0 ||
+        (has_mutex != fd_mutex_shm) ||
+        (!has_res &&
+         (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.res_alloc_count ||
+          (hdr.flags & (KMT_BF_FD_OPAQUE | KMT_BF_RES_HAS_KM | KMT_BF_RES_SHARED | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME)))) ||
+        (!has_mutex && (hdr.mutex_priv_size || res_km_same)) ||
+        (res_has_km && (fd_res_km == res_km_same)) ||
+        (!res_has_km && (fd_res_km || res_km_same)) ||
+        (!has_sync &&
          (hdr.sync_type || hdr.sync_mutex_initial || hdr.sync_sem_max || hdr.sync_sem_initial ||
           hdr.sync_fence_value || (hdr.flags & (KMT_BF_FD_SEM | KMT_BF_SYNC_SHARED)))) ||
-        (!(hdr.flags & KMT_BF_HAS_FENCE) && (hdr.flags & KMT_BF_FD_FENCE))) {
+        (!has_fence && (hdr.flags & KMT_BF_FD_FENCE))) {
         close_rx();
         return nullptr;
     }
 
     std::vector<BYTE> res_priv_rt, res_drv, mutex_priv;
     std::vector<std::vector<BYTE>> res_allocs;
-    if (hdr.flags & KMT_BF_HAS_RES) res_allocs.resize(hdr.res_alloc_count);
+    if (has_res) res_allocs.resize(hdr.res_alloc_count);
 
     if (idx_blob >= 0) {
         int bfd = rx_fds[idx_blob];
@@ -4297,7 +4735,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         }
         size_t rem_after_hdrs = blob.size() - pos;
         if (rem_after_hdrs > hdr.mutex_priv_size) {
-            if (!(hdr.flags & KMT_BF_HAS_RES) || hdr.res_alloc_count != res_allocs.size()) {
+            if (!has_res || hdr.res_alloc_count != res_allocs.size()) {
                 close_rx();
                 return nullptr;
             }
@@ -4327,7 +4765,16 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     std::shared_ptr<kmt_sync_obj> sync;
     std::shared_ptr<kmt_fence_obj> fence;
 
-    if (hdr.flags & KMT_BF_HAS_RES) {
+    if (has_mutex) {
+        int mfd = rx_fds[idx_mutex_shm];
+        rx_fds[idx_mutex_shm] = -1;
+        km = kmt_mutex_attach_shm(mfd, std::move(mutex_priv));
+        if (!km) {
+            close_rx();
+            return nullptr;
+        }
+    }
+    if (has_res) {
         res = std::make_shared<kmt_resource_obj>();
         res->shared = (hdr.flags & KMT_BF_RES_SHARED) != 0;
         res->nt_shared = true;
@@ -4335,17 +4782,21 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         res->private_runtime_data = std::move(res_priv_rt);
         res->resource_driver_data = std::move(res_drv);
         res->alloc_driver_data = std::move(res_allocs);
-        if (hdr.flags & KMT_BF_RES_HAS_KM) res->keyed_mutex = tt_kmt_create_vk_keyed_mutex(hdr.res_km_key);
+        if (res_has_km) {
+            if (res_km_same) {
+                res->keyed_mutex = km;
+            } else {
+                int rfd = rx_fds[idx_res_km_shm];
+                rx_fds[idx_res_km_shm] = -1;
+                res->keyed_mutex = kmt_mutex_attach_shm(rfd, {});
+                if (!res->keyed_mutex) {
+                    close_rx();
+                    return nullptr;
+                }
+            }
+        }
     }
-    if (hdr.flags & KMT_BF_HAS_MUTEX) {
-        km = std::make_shared<kmt_mutex_obj>();
-        km->current_key = hdr.mutex_current_key;
-        km->fence_value = hdr.mutex_fence_value;
-        km->abandoned = (hdr.flags & KMT_BF_MUTEX_ABAND) != 0;
-        km->nt_shared = true;
-        km->private_data = std::move(mutex_priv);
-    }
-    if (hdr.flags & KMT_BF_HAS_SYNC) {
+    if (has_sync) {
         sync = std::make_shared<kmt_sync_obj>();
         sync->type = hdr.sync_type;
         sync->shared = (hdr.flags & KMT_BF_SYNC_SHARED) != 0;
@@ -4356,7 +4807,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         sync->fence_value = hdr.sync_fence_value;
         if (idx_sem >= 0) { sync->sem_fd = rx_fds[idx_sem]; rx_fds[idx_sem] = -1; }
     }
-    if (hdr.flags & KMT_BF_HAS_FENCE) {
+    if (has_fence) {
         fence = std::make_shared<kmt_fence_obj>();
         fence->nt_shared = true;
         if (idx_fence >= 0) { fence->fence_fd = rx_fds[idx_fence]; rx_fds[idx_fence] = -1; }
