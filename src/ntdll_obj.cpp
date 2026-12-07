@@ -1688,11 +1688,16 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
 /* meet a thread of the other kind waiting on key, or wait for one */
 NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)
 {
-    /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent (ex/keyedevent.c):
+    /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent precedence:
      * 1. Odd key -> STATUS_INVALID_PARAMETER_1
-     * 2. Non-NULL KeyedEventHandle -> ObReferenceObjectByHandle (INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED)
-     * 3. Optional Timeout -> ProbeForRead (STATUS_ACCESS_VIOLATION) */
+     * 2. Optional Timeout != NULL -> ProbeForRead (STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION)
+     * 3. Non-NULL KeyedEventHandle -> ObReferenceObjectByHandle (INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED) */
     if ((ULONG_PTR)key & 1) return ST_INVALID_PARAMETER_1;
+    int64_t tv = 0;
+    if (timeout) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
+    }
     tt::Ref ref;
     keyed_event *k = &global_keyed;
     if (h) {
@@ -1702,11 +1707,6 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
         DWORD rights = tt_handle_access(h);
         if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
         k = (keyed_event *)ref->u.custom.data;
-    }
-    int64_t tv = 0;
-    if (timeout) {
-        NTSTATUS st = 0;
-        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
     }
     keyed_bucket *b = keyed_shard(k, key);
     tt_thread *me_t = tt_thread_has_teb() ? tt_current() : nullptr;

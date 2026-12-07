@@ -319,13 +319,14 @@ static void *module_base_by_path(const char *name)
     free(rp);
     return b;
 }
-static __attribute__((noinline, cold)) void trace_gmh_null(const char *api, const char *name, const void *ra)
+static __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
     if (tt_code_is_titania(ra)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);
-    TT_TRACE("%s(%s) -> NULL from %s\n", api, name ? name : "(null)", c);
+    if (h) tt_log("%s(%s) -> %p from %s\n", api, name ? name : "(null)", (void *)h, c);
+    else tt_log("%s(%s) -> NULL from %s\n", api, name ? name : "(null)", c);
 }
 static bool is_known_core_dll(const char *lname)
 {
@@ -334,7 +335,12 @@ static bool is_known_core_dll(const char *lname)
 }
 static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL, const char *api = NULL)
 {
-    if (!name) return tt_main_module->base;
+    if (!name) {
+        HMODULE h = (HMODULE)tt_main_module->base;
+        if (__builtin_expect(tt_trace_syscalls && caller, 0))
+            trace_gmh(api ? api : "GetModuleHandle", NULL, h, caller);
+        return h;
+    }
     const char *orig_name = name;
     /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* / api-ms-onecore-* / ext-ms-onecore-*
      * to the real host DLL so callers and manual PE EAT walkers receive the host module's HMODULE. */
@@ -344,8 +350,8 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
     if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) {
-            if (__builtin_expect(tt_debug >= 2 && caller, 0))
-                trace_gmh_null(api ? api : "GetModuleHandle", orig_name, caller);
+            if (__builtin_expect((tt_trace_syscalls || tt_debug >= 2) && caller, 0))
+                trace_gmh(api ? api : "GetModuleHandle", orig_name, NULL, caller);
             tt_set_last_error(ERROR_MOD_NOT_FOUND);
             return NULL;
         }
@@ -365,13 +371,27 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
         if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
     }
     if (!h) {
-        if (__builtin_expect(tt_debug >= 2 && caller, 0))
-            trace_gmh_null(api ? api : "GetModuleHandle", orig_name, caller);
+        if (__builtin_expect((tt_trace_syscalls || tt_debug >= 2) && caller, 0))
+            trace_gmh(api ? api : "GetModuleHandle", orig_name, NULL, caller);
         tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    } else if (__builtin_expect(tt_trace_syscalls && caller, 0)) {
+        trace_gmh(api ? api : "GetModuleHandle", orig_name, h, caller);
     }
     return h;
 }
-static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s, __builtin_return_address(0), "GetModuleHandleW"); free(s); return h; }
+static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name)
+{
+    if (!name) {
+        HMODULE h = (HMODULE)tt_main_module->base;
+        if (__builtin_expect(tt_trace_syscalls, 0))
+            trace_gmh("GetModuleHandleW", NULL, h, __builtin_return_address(0));
+        return h;
+    }
+    char *s = tt_w2u(name, -1);
+    HMODULE h = u8_GetModuleHandle(s, __builtin_return_address(0), "GetModuleHandleW");
+    free(s);
+    return h;
+}
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
@@ -661,6 +681,32 @@ extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_entry64(H
 #else
 extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_entry32(HMODULE h, LPCSTR name);
 #endif
+/* TITANIA_TRACE_SYSCALLS=1: trace guest GetProcAddress failures and all guest GetProcAddress calls from
+ * non-module/private-memory callers (unpacked/obfuscated code). Cold WINAPI helper keeps 0 XMM spills on hot path. */
+static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LPCSTR name, FARPROC ret, const void *caller)
+{
+    if (tt_code_is_titania(caller)) return;
+    bool in_mod = tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; });
+    if (ret && in_mod) return;
+    char mod_name[64] = "";
+    if (!h) {
+        snprintf(mod_name, sizeof mod_name, "%s", tt_main_module ? tt_main_module->name : "(main)");
+    } else {
+        bool found = tt::with_module_by_addr(h, [&](tt_module *m) {
+            if (!m) return false;
+            snprintf(mod_name, sizeof mod_name, "%s", m->name);
+            return true;
+        });
+        if (!found) snprintf(mod_name, sizeof mod_name, "%p", (void *)h);
+    }
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    if ((uintptr_t)name >> 16)
+        tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, name, (void *)ret, c);
+    else
+        tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
+}
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
     tt_module *m = gpa_last;
@@ -678,11 +724,23 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
                     if (e->h == hh && gpa_streq(e->name, name)) { p = e->fn; break; }
                 }
             }
-            if (p == GPA_NOTFOUND) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return NULL; }
-            if (p) return (FARPROC)p;
+            if (p == GPA_NOTFOUND) {
+                tt_set_last_error(ERROR_PROC_NOT_FOUND);
+                if (__builtin_expect(tt_trace_syscalls, 0))
+                    trace_gpa_guest(h, name, NULL, __builtin_return_address(0));
+                return NULL;
+            }
+            if (p) {
+                if (__builtin_expect(tt_trace_syscalls, 0))
+                    trace_gpa_guest(h, name, (FARPROC)p, __builtin_return_address(0));
+                return (FARPROC)p;
+            }
         }
     }
-    return gpa_slow(h, name);
+    FARPROC r = gpa_slow(h, name);
+    if (__builtin_expect(tt_trace_syscalls, 0))
+        trace_gpa_guest(h, name, r, __builtin_return_address(0));
+    return r;
 }
 
 /* delay-load helpers (kernel32/kernelbase): what the linker's __delayLoadHelper2 does, for DLLs built

@@ -129,6 +129,7 @@ __attribute__((visibility("hidden"))) void *tt_nt_syscall_fn[NSYS];
 __attribute__((visibility("hidden"))) uint8_t tt_nt_syscall_nargs[NSYS];
 __attribute__((visibility("hidden"))) extern const uint32_t tt_nt_syscall_count;
 const uint32_t tt_nt_syscall_count = NSYS;
+__attribute__((visibility("hidden"))) uint8_t tt_trace_syscalls;
 }
 /* the same for win32u's numbers (index = number - W32_BASE; the SUD entry indexes from W32_BASE, so its count is the end) */
 extern "C" {
@@ -137,6 +138,52 @@ __attribute__((visibility("hidden"))) uint8_t tt_w32_syscall_nargs[NW32];
 __attribute__((visibility("hidden"))) extern const uint32_t tt_w32_syscall_end;
 const uint32_t tt_w32_syscall_end = W32_BASE + NW32;
 }
+static const char *syscall_name_by_num(uint32_t num)
+{
+    if (num < NSYS) return sc_list[num].name;
+    if (num >= W32_BASE && num - W32_BASE < NW32) return w32_list[num - W32_BASE].name;
+    return "unknown";
+}
+static void syscall_trace_emit(uint32_t num, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
+                               unsigned ret, const void *caller)
+{
+    static uint32_t count;
+    constexpr uint32_t TRACE_LIMIT = 50000;
+    uint32_t n = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
+    if (n >= TRACE_LIMIT) {
+        if (n == TRACE_LIMIT) tt_log("syscall: trace limit (%u) reached, suppressing further syscall lines\n", TRACE_LIMIT);
+        return;
+    }
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    tt_log("syscall: #%#x (%s) args=(%#lx,%#lx,%#lx,%#lx) -> %#x from %s\n",
+           num, syscall_name_by_num(num), a0, a1, a2, a3, ret, c);
+}
+#ifdef __x86_64__
+struct sud_trace_rec { uint64_t num, a0, a1, a2, a3, ret; };
+extern "C" __attribute__((visibility("hidden"), noinline)) WINAPI void tt_syscall_trace_log(const sud_trace_rec *r, const void *caller)
+{
+    syscall_trace_emit((uint32_t)r->num, (unsigned long)r->a0, (unsigned long)r->a1,
+                       (unsigned long)r->a2, (unsigned long)r->a3, (unsigned)r->ret, caller);
+}
+#else
+extern "C" __attribute__((visibility("hidden"), noinline)) void tt_syscall_trace_log32(uint32_t num, const uintptr_t *ebp_frame, uint32_t ret)
+{
+    /* ebp_frame: [0]=saved_ebp, [1]=stub_ret, [2]=stub_caller, [3..6]=args 0..3 */
+    const void *caller = (const void *)ebp_frame[2];
+    if (!caller) caller = (const void *)ebp_frame[1];
+    unsigned long args[4] = {};
+    uint32_t nargs = num < NSYS ? tt_nt_syscall_nargs[num]
+                   : (num >= W32_BASE && num - W32_BASE < NW32 ? tt_w32_syscall_nargs[num - W32_BASE] : 0u);
+    if (nargs > 4) nargs = 4;
+    for (uint32_t i = 0; i < nargs; i++) {
+        void *v = NULL;
+        if (tt_peek_ptr(&ebp_frame[3 + i], &v)) args[i] = (unsigned long)(uintptr_t)v;
+    }
+    syscall_trace_emit(num, args[0], args[1], args[2], args[3], (unsigned)ret, caller);
+}
+#endif
 static uint16_t by_name[NSYS];   /* sc_list indices sorted by name (tt_syscall_stub_index: no locks, no allocation) */
 static bool table_ready;
 
@@ -575,18 +622,25 @@ __asm__(".pushsection .text\n"
         "    .cfi_rel_offset %rbp, 0\n"
         "    movq %rsp, %rbp\n"                  /* rbp = frame - 8 (8 mod 16) */
         "    .cfi_def_cfa_register %rbp\n"
-        "    subq $0x68, %rsp\n"                 /* rsp = frame - 0x70 (16-byte aligned): XMM0-XMM5 + 8-byte rsi slot */
-        "    movaps %xmm0, 0x00(%rsp)\n"         /* -0x68(%rbp) */
-        "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x58(%rbp) */
-        "    movaps %xmm2, 0x20(%rsp)\n"         /* -0x48(%rbp) */
-        "    movaps %xmm3, 0x30(%rsp)\n"         /* -0x38(%rbp) */
-        "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x28(%rbp) */
-        "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x18(%rbp) */
+        "    subq $0x98, %rsp\n"                 /* rsp = frame - 0xA0 (16-byte aligned): XMM0-XMM5 + trace rec + rsi slot */
+        "    movaps %xmm0, 0x00(%rsp)\n"         /* -0x98(%rbp) */
+        "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x88(%rbp) */
+        "    movaps %xmm2, 0x20(%rsp)\n"         /* -0x78(%rbp) */
+        "    movaps %xmm3, 0x30(%rsp)\n"         /* -0x68(%rbp) */
+        "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x58(%rbp) */
+        "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x48(%rbp) */
         "    cld\n"                              /* System V / Win64 ABI requires DF=0 before C calls */
         "    movq %r11, %fs:tt_sud_last_caller@tpoff\n"
         "    movl %eax, %r10d\n"
         "    andl $0x1FFF, %r10d\n"              /* bit 12: the second table (win32k, win32u's numbers) */
-        "    cmpl $0x1000, %r10d\n"
+        "    cmpb $0, tt_trace_syscalls(%rip)\n"
+        "    jz 11f\n"
+        "    movq %r10, -0x38(%rbp)\n"           /* sud_trace_rec.num */
+        "    movq %rcx, -0x30(%rbp)\n"           /* sud_trace_rec.a0 */
+        "    movq %rdx, -0x28(%rbp)\n"           /* sud_trace_rec.a1 */
+        "    movq %r8,  -0x20(%rbp)\n"           /* sud_trace_rec.a2 */
+        "    movq %r9,  -0x18(%rbp)\n"           /* sud_trace_rec.a3 */
+        "11: cmpl $0x1000, %r10d\n"
         "    jae 8f\n"
         "    cmpl tt_nt_syscall_count(%rip), %r10d\n"
         "    jae 3f\n"
@@ -624,14 +678,23 @@ __asm__(".pushsection .text\n"
         "    subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
         "    call tt_syscall_unimplemented\n"
-        "6:  movq 32(%rbp), %r10\n"             /* prev_sud_last_caller */
+        "6:  cmpb $0, tt_trace_syscalls(%rip)\n"
+        "    jz 12f\n"
+        "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
+        "    leaq -0x38(%rbp), %rcx\n"
+        "    movq 16(%rbp), %rdx\n"              /* resume_rip (caller) */
+        "    leaq -0x98(%rbp), %rsp\n"           /* 16-byte aligned */
+        "    subq $0x20, %rsp\n"                 /* 32-byte Win64 shadow space */
+        "    call tt_syscall_trace_log\n"
+        "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
+        "12: movq 32(%rbp), %r10\n"              /* prev_sud_last_caller */
         "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
-        "    movaps -0x68(%rbp), %xmm0\n"
-        "    movaps -0x58(%rbp), %xmm1\n"
-        "    movaps -0x48(%rbp), %xmm2\n"
-        "    movaps -0x38(%rbp), %xmm3\n"
-        "    movaps -0x28(%rbp), %xmm4\n"
-        "    movaps -0x18(%rbp), %xmm5\n"
+        "    movaps -0x98(%rbp), %xmm0\n"
+        "    movaps -0x88(%rbp), %xmm1\n"
+        "    movaps -0x78(%rbp), %xmm2\n"
+        "    movaps -0x68(%rbp), %xmm3\n"
+        "    movaps -0x58(%rbp), %xmm4\n"
+        "    movaps -0x48(%rbp), %xmm5\n"
         "    movq 24(%rbp), %r11\n"             /* guest RFLAGS */
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
@@ -1480,10 +1543,12 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa_register %ebp\n"
         "    pushl %ebx\n"
         "    .cfi_offset %ebx, -12\n"
+        "    subl $8, %esp\n"                    /* -8(%ebp): num, -12(%ebp): ret */
         "    call 6f\n"
         "6:  popl %ebx\n"
         "    addl $_GLOBAL_OFFSET_TABLE_+(.-6b), %ebx\n"
         "    andl $0x1FFF, %eax\n"               /* bit 12: the second table (win32k, win32u's numbers) */
+        "    movl %eax, -8(%ebp)\n"
         "    cmpl $0x1000, %eax\n"
         "    jae 8f\n"
         "    cmpl tt_nt_syscall_count@GOTOFF(%ebx), %eax\n"
@@ -1516,7 +1581,18 @@ __asm__(".pushsection .text\n"
         "    jmp 7f\n"
         "4:  pushl %eax\n"
         "    call tt_syscall_unimplemented\n"
-        "7:  movl -4(%ebp), %ebx\n"
+        "7:  cmpb $0, tt_trace_syscalls@GOTOFF(%ebx)\n"
+        "    jz 12f\n"
+        "    movl %eax, -12(%ebp)\n"
+        "    leal -12(%ebp), %esp\n"
+        "    andl $-16, %esp\n"
+        "    subl $4, %esp\n"
+        "    pushl %eax\n"
+        "    pushl %ebp\n"
+        "    pushl -8(%ebp)\n"
+        "    call tt_syscall_trace_log32\n"
+        "    movl -12(%ebp), %eax\n"
+        "12: movl -4(%ebp), %ebx\n"
         "    movl %ebp, %esp\n"
         "    popl %ebp\n"
         "    .cfi_def_cfa %esp, 4\n"
@@ -1551,6 +1627,8 @@ extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglong
 /* process start (main, before the first Windows thread binds), after KUSER_SHARED_DATA */
 void tt_syscall_init(const char *exe)
 {
+    const char *tr = getenv("TITANIA_TRACE_SYSCALLS");
+    tt_trace_syscalls = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
     table_init();
 #ifdef __x86_64__
     stubs_init();

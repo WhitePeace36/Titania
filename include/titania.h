@@ -965,6 +965,7 @@ extern uint8_t *tt_peb;
 void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader lock (RTL_CRITICAL_SECTION) */
 void tt_apiset_map_init(void);       /* PEB.ApiSetMap -> read-only Windows 10 Schema v6 API-set namespace */
 extern int tt_debug;
+extern "C" __attribute__((visibility("hidden"))) uint8_t tt_trace_syscalls;   /* TITANIA_TRACE_SYSCALLS=1 */
 /* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0, XAudio2 2.0-2.7), see tt_redist_class there */
 enum { REDIST_CLASS_QUERY = 0, REDIST_CLASS_MISSING = 1 };
 int tt_redist_class(const char *lname, int op);

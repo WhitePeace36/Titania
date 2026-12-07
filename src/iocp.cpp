@@ -1354,10 +1354,12 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
 }
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
+    /* Windows 10/11 ntoskrnl!NtRemoveIoCompletion: KeyContext, ApcContext, and IoStatusBlock
+     * are required _Out_ pointers probed unconditionally before optional Timeout and handle lookup. */
     NTSTATUS st = 0;
-    if ((key && !tt_probe_write_range(key, sizeof *key, &st)) ||
-        (ctx && !tt_probe_write_range(ctx, sizeof *ctx, &st)) ||
-        (io && !tt_probe_write_range(io, sizeof *io, &st)))
+    if (!tt_probe_write_range(key, sizeof *key, &st) ||
+        !tt_probe_write_range(ctx, sizeof *ctx, &st) ||
+        !tt_probe_write_range(io, sizeof *io, &st))
         return (LONG)st;
     DWORD ms = INFINITE;
     if (timeout) {
@@ -1370,9 +1372,10 @@ static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx,
     packet pk; size_t n;
     int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
-    if (key) memcpy(key, &pk.key, sizeof *key);
-    if (ctx) memcpy(ctx, &pk.ov, sizeof *ctx);
-    if (io) { IOSB_ out = { (LONG)pk.status, pk.bytes }; memcpy(io, &out, sizeof out); }
+    memcpy(key, &pk.key, sizeof *key);
+    memcpy(ctx, &pk.ov, sizeof *ctx);
+    IOSB_ out = { (LONG)pk.status, pk.bytes };
+    memcpy(io, &out, sizeof out);
     return 0;
 }
 /* FILE_IO_COMPLETION_INFORMATION */

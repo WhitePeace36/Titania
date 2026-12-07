@@ -421,3 +421,4 @@ tests/vk32_tagged_unions_505.c ^vk32_tagged_unions_505\b
 tests/vk_keyed_mutex_xproc_503.c ^vk_keyed_mutex_xproc_503\b
 tests/realgame_run15_507.c ^realgame_run15_507\b
 tests/kmt_keyed_mutex_shm_506.c ^kmt_keyed_mutex_shm_506\b
+tests/keyed_event_probe_508.c ^keyed_event_probe_508\b

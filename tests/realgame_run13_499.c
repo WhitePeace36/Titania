@@ -1,6 +1,6 @@
 /* Topic 499 regression tests (Run 13 pure-Windows-parity fixes):
- *  1. ARC Raiders: NtWaitForKeyedEvent & NtReleaseKeyedEvent real Windows 10/11 precedence
- *     (odd key -> handle/type/access -> timeout probe) while NtWaitForSingleObject stays probe-before-handle.
+ *  1. ARC Raiders / The Finals: NtWaitForKeyedEvent & NtReleaseKeyedEvent real Windows 10/11 precedence
+ *     (odd key -> timeout probe -> handle/type/access), matching NtWaitForSingleObject probe-before-handle.
  *  2. AION 2: PF_INSTR (execute fault) at NULL / unmapped address with [RSP] == 0 on both a custom
  *     VirtualAlloc stack and the normal thread stack dispatches STATUS_ACCESS_VIOLATION ({8, addr}) to VEH.
  *  3. FragPunk: C:\windows\system32\ntoskrnl.exe & hal.dll materialized as valid PE32+ native images with
@@ -64,11 +64,16 @@ static void test_keyed_event_precedence(void)
     HANDLE selfp = (HANDLE)(INT_PTR)-1;
     HANDLE bad_h = (HANDLE)(uintptr_t)0xdead0;
 
-    /* Real Windows 10/11 ex/keyedevent.c order: odd key -> ObReferenceObjectByHandle -> ProbeForRead(Timeout) */
-    CHECK_EQ(pWKE(selfp, (void *)0, FALSE, bad_to), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pRKE(selfp, (void *)0, FALSE, bad_to), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pWKE(bad_h, (void *)0, FALSE, bad_to), ST_INVALID_HANDLE);
-    CHECK_EQ(pRKE(bad_h, (void *)0, FALSE, bad_to), ST_INVALID_HANDLE);
+    /* Real Windows 10/11 precedence (Topic 508): odd key -> ProbeForRead(Timeout) -> ObReferenceObjectByHandle */
+    LARGE_INTEGER zero; zero.QuadPart = 0;
+    CHECK_EQ(pWKE(selfp, (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRKE(selfp, (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pWKE(selfp, (void *)0, FALSE, &zero),  ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pRKE(selfp, (void *)0, FALSE, &zero),  ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pWKE(bad_h, (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRKE(bad_h, (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pWKE(bad_h, (void *)0, FALSE, NULL),   ST_INVALID_HANDLE);
+    CHECK_EQ(pRKE(bad_h, (void *)0, FALSE, NULL),   ST_INVALID_HANDLE);
     CHECK_EQ(pWKE(NULL,  (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
     CHECK_EQ(pRKE(NULL,  (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWKE(selfp, (void *)1, FALSE, bad_to), ST_INVALID_PARAM_1);
@@ -84,7 +89,8 @@ static void test_keyed_event_precedence(void)
         CHECK(DuplicateHandle(GetCurrentProcess(), ke, GetCurrentProcess(), &ke_wake_only,
                               2 /* KEYEDEVENT_WAKE */, FALSE, 0), "DuplicateHandle wake-only failed");
         if (ke_wake_only) {
-            CHECK_EQ(pWKE(ke_wake_only, (void *)0, FALSE, bad_to), ST_ACCESS_DENIED);
+            CHECK_EQ(pWKE(ke_wake_only, (void *)0, FALSE, bad_to), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pWKE(ke_wake_only, (void *)0, FALSE, &zero),  ST_ACCESS_DENIED);
             CloseHandle(ke_wake_only);
         }
         CloseHandle(ke);
