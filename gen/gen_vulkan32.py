@@ -329,23 +329,28 @@ def main():
             midx, (abase, aptr, aname, adims, aconst, abits) = umembers[arm_name]
             awo, aho = uw[2][midx], uh[2][midx]
             at = resolve(abase)
-            if aptr == 1 and at in ok and needs[at]:
-                if adims: raise RuntimeError(f"gen_vulkan32: unsupported array pointer arm {uname}.{arm_name}")
-                kind = "VK32_PTR" if aconst else "VK32_OUTPTR"
-                union_arms_code.append(f"    {{ (int32_t){enum_name}, {kind}, 4, {ok[at].sidx} }},   /* {parent}.{umem}.{arm_name} ({at}*) */")
-            elif not aptr and at in ok and needs[at]:
-                if adims: raise RuntimeError(f"gen_vulkan32: unsupported inline array arm {uname}.{arm_name}")
-                union_arms_code.append(f"    {{ (int32_t){enum_name}, VK32_INLINE, 1, {ok[at].sidx} }},   /* {parent}.{umem}.{arm_name} ({at}) */")
+            if at in ok and needs[at]:
+                if ok[at].union:
+                    raise RuntimeError(f"gen_vulkan32: unsupported nested converting union {at} in {uname}.{arm_name}")
+                if aptr >= 2:
+                    raise RuntimeError(f"gen_vulkan32: unsupported multi-pointer converting arm {uname}.{arm_name} ({at}{'*' * aptr})")
+                if adims:
+                    raise RuntimeError(f"gen_vulkan32: unsupported array arm {uname}.{arm_name}")
+                if ok[at].sidx < 0:
+                    raise RuntimeError(f"gen_vulkan32: missing struct index for {at} in {uname}.{arm_name}")
+                if aptr == 1:
+                    kind = "VK32_PTR" if aconst else "VK32_OUTPTR"
+                    union_arms_code.append(f"    {{ (int32_t){enum_name}, {kind}, 4, {ok[at].sidx} }},   /* {parent}.{umem}.{arm_name} ({at}*) */")
+                else:
+                    union_arms_code.append(f"    {{ (int32_t){enum_name}, VK32_INLINE, 1, {ok[at].sidx} }},   /* {parent}.{umem}.{arm_name} ({at}) */")
             else:
                 if awo[1] != aho[1]:
                     raise RuntimeError(f"gen_vulkan32: size mismatch on raw union arm {uname}.{arm_name}: win={awo[1]} host={aho[1]}")
                 union_arms_code.append(f"    {{ (int32_t){enum_name}, VK32_COPY, {awo[1]}, 0 }},   /* {parent}.{umem}.{arm_name} */")
             arm_pos += 1
         for midx, (abase, aptr, aname, adims, aconst, abits) in enumerate(ust.members):
-            at = resolve(abase)
-            awo, aho = uw[2][midx], uh[2][midx]
-            if ((at in ok and needs[at]) or awo[1] != aho[1]) and aname not in mapped_arms:
-                raise RuntimeError(f"gen_vulkan32: unmapped converting union arm {uname}.{aname} in {parent}.{umem}")
+            if aname not in mapped_arms:
+                raise RuntimeError(f"gen_vulkan32: unmapped union arm {uname}.{aname} in {parent}.{umem}")
         uidx = len(unions_code)
         unions_code.append(f"    {{ {first_arm}, {arm_pos - first_arm} }},   /* {parent}.{umem} ({uname}) */")
         union_idx[(parent, umem)] = (uidx, dinfo[3][0], dinfo[4][0])
