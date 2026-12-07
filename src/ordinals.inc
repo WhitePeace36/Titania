@@ -3438,3 +3438,7 @@
 { "windows.storage", 644, "SHChangeNotification_Lock" },
 { "windows.storage", 645, "SHChangeNotification_Unlock" },
 { "windows.storage", 680, "IsUserAnAdmin" },
+{ "windows.storage", 245, "SHTestTokenMembership" },
+{ "windows.storage", 846, "ILLoadFromStreamEx" },
+{ "windows.storage", 943, "CreateExtrinsicPropertyStore" },
+{ "windows.storage", 946, "SHChangeNotifySuspendResume" },

@@ -11,6 +11,7 @@
  * associated interfaces, overlapped results), and implements full USB descriptor parsing.
  */
 #include "titania.h"
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -76,10 +77,10 @@ USB_COMMON_DESCRIPTOR *parse(void *buf, ULONG total, void *start, LONG type)
     if (!tt_mem_readable(buf, total)) return nullptr;
     uint8_t *b = (uint8_t *)buf, *p = (uint8_t *)start, *end = b + total;
     if (p < b || p >= end) return nullptr;
-    while (p + sizeof(USB_COMMON_DESCRIPTOR) <= end) {
+    while ((size_t)(end - p) >= sizeof(USB_COMMON_DESCRIPTOR)) {
         USB_COMMON_DESCRIPTOR *d = (USB_COMMON_DESCRIPTOR *)p;
         if (d->bDescriptorType == type) return d;
-        if (!d->bLength) break;
+        if (!d->bLength || (size_t)(end - p) < d->bLength) break;
         p += d->bLength;
     }
     return nullptr;
@@ -115,6 +116,11 @@ static WINAPI BOOL tt_WinUsb_Free(void *iface)
     if (it == g_winusb_ifaces.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
+    }
+    for (auto &kv : g_winusb_ifaces) {
+        if (kv.first == iface || !kv.second) continue;
+        auto &v = kv.second->associated;
+        v.erase(std::remove(v.begin(), v.end(), iface), v.end());
     }
     g_winusb_ifaces.erase(it);
     return TRUE;
@@ -185,18 +191,18 @@ static WINAPI BOOL tt_WinUsb_QueryDeviceInformation(void *iface, ULONG info_type
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!buf || *buf_len < sizeof(UCHAR)) {
-        *buf_len = sizeof(UCHAR);
-        tt_set_last_error(ERR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    if (!tt_mem_writable(buf, sizeof(UCHAR))) {
+    if (buf && *buf_len && !tt_mem_writable(buf, *buf_len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     tt::ScopedLock lk(g_winusb_lock);
     WinUsbInterface *obj = find_iface_locked(iface);
     if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!buf || *buf_len < sizeof(UCHAR)) {
+        *buf_len = sizeof(UCHAR);
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     *(UCHAR *)buf = obj->device_speed;
     *buf_len = sizeof(UCHAR);
     return TRUE;
@@ -273,7 +279,7 @@ static WINAPI BOOL tt_WinUsb_GetPipePolicy(void *iface, UCHAR pipe_id, ULONG pol
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (*val_len && (!val || !tt_mem_writable(val, *val_len))) {
+    if (val && *val_len && !tt_mem_writable(val, *val_len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -431,7 +437,7 @@ static WINAPI BOOL tt_WinUsb_GetPowerPolicy(void *iface, ULONG policy_type, ULON
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (*val_len && (!val || !tt_mem_writable(val, *val_len))) {
+    if (val && *val_len && !tt_mem_writable(val, *val_len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

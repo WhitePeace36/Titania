@@ -46,7 +46,26 @@ TT_GUID(IID_IOutputStream, 0x905a0fe6, 0xbc53, 0x11df, 0x8c, 0x49, 0x00, 0x1e, 0
 /* IAsyncOperation<IRandomAccessStreamWithContentType *> */
 TT_GUID(IID_IAsyncOp_RasWithCT, 0xc4a57c5e, 0x32b0, 0x55b3, 0xad, 0x13, 0xce, 0x1c, 0x23, 0x04, 0x1e, 0xd6);
 /* AsyncOperationCompletedHandler<IRandomAccessStreamWithContentType *> */
-TT_GUID(IID_IAsyncOpHandler_RasWithCT, 0x3dddecf4, 0x1d39, 0x58e8, 0x83, 0xb1, 0xd9, 0x3b, 0x6b, 0x7a, 0x6c, 0x29);
+TT_GUID(IID_IAsyncOpHandler_RasWithCT, 0x3dddecf4, 0x1d39, 0x58e8, 0x83, 0xb1, 0xdb, 0xed, 0x54, 0x1c, 0x7f, 0x35);
+
+static HRESULT ws_get_iids(ULONG *c, GUID **iids, std::initializer_list<const GUID *> list)
+{
+    if (!c || !tt_mem_writable(c, sizeof(*c)) || !iids || !tt_mem_writable(iids, sizeof(*iids))) return E_POINTER;
+    return tt_winrt_iids(c, iids, list);
+}
+
+struct IClosable_ : tt::IInspectable {
+    virtual HRESULT WINAPI Close(void) = 0;
+};
+
+struct IInputStream_ : tt::IInspectable {
+    virtual HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) = 0;
+};
+
+struct IOutputStream_ : tt::IInspectable {
+    virtual HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI FlushAsync(tt::IInspectable **op) = 0;
+};
 
 struct IAsyncInfo_ : tt::IInspectable {
     virtual HRESULT WINAPI get_Id(uint32_t *id) = 0;
@@ -98,7 +117,7 @@ struct IRandomAccessStreamReferenceStatics_ : tt::IInspectable {
 
 static std::atomic<uint32_t> g_async_id{1};
 
-/* Wrapper exposing IRandomAccessStreamWithContentType + IContentTypeProvider over an IRandomAccessStream */
+/* Delegating wrapper exposing IRandomAccessStreamWithContentType + IContentTypeProvider + IRandomAccessStream + IInputStream + IOutputStream + IClosable with unified COM identity */
 struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct ContentTypeTearOff final : IContentTypeProvider_ {
         RasWithContentTypeObj *p;
@@ -115,23 +134,108 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
             return tt_hstring_create(p->content_type.c_str(), value);
         }
     };
+    struct RasTearOff final : IRandomAccessStream_ {
+        RasWithContentTypeObj *p;
+        explicit RasTearOff(RasWithContentTypeObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI get_Size(uint64_t *v) override { return p->inner ? p->inner->get_Size(v) : E_FAIL; }
+        HRESULT WINAPI put_Size(uint64_t v) override { return p->inner ? p->inner->put_Size(v) : E_FAIL; }
+        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { return p->inner ? p->inner->GetInputStreamAt(pos, s) : E_FAIL; }
+        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { return p->inner ? p->inner->GetOutputStreamAt(pos, s) : E_FAIL; }
+        HRESULT WINAPI get_Position(uint64_t *v) override { return p->inner ? p->inner->get_Position(v) : E_FAIL; }
+        HRESULT WINAPI Seek(uint64_t pos) override { return p->inner ? p->inner->Seek(pos) : E_FAIL; }
+        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { return p->inner ? p->inner->CloneStream(s) : E_FAIL; }
+        HRESULT WINAPI get_CanRead(uint8_t *v) override { return p->inner ? p->inner->get_CanRead(v) : E_FAIL; }
+        HRESULT WINAPI get_CanWrite(uint8_t *v) override { return p->inner ? p->inner->get_CanWrite(v) : E_FAIL; }
+    };
+    struct InputTearOff final : IInputStream_ {
+        RasWithContentTypeObj *p;
+        explicit InputTearOff(RasWithContentTypeObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) override
+        {
+            return p->inner_in ? p->inner_in->ReadAsync(buf, count, opts, op) : E_NOINTERFACE;
+        }
+    };
+    struct OutputTearOff final : IOutputStream_ {
+        RasWithContentTypeObj *p;
+        explicit OutputTearOff(RasWithContentTypeObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
+        {
+            return p->inner_out ? p->inner_out->WriteAsync(buf, op) : E_NOINTERFACE;
+        }
+        HRESULT WINAPI FlushAsync(tt::IInspectable **op) override
+        {
+            return p->inner_out ? p->inner_out->FlushAsync(op) : E_NOINTERFACE;
+        }
+    };
+    struct ClosableTearOff final : IClosable_ {
+        RasWithContentTypeObj *p;
+        explicit ClosableTearOff(RasWithContentTypeObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override { return p->inner_close ? p->inner_close->Close() : S_OK; }
+    };
 
     std::atomic<ULONG> ref{1};
-    IRandomAccessStream_ *inner;
+    IRandomAccessStream_ *inner = nullptr;
+    IInputStream_ *inner_in = nullptr;
+    IOutputStream_ *inner_out = nullptr;
+    IClosable_ *inner_close = nullptr;
     std::u16string content_type;
     ContentTypeTearOff ct_iface;
+    RasTearOff ras_iface;
+    InputTearOff in_iface;
+    OutputTearOff out_iface;
+    ClosableTearOff close_iface;
 
     RasWithContentTypeObj(IRandomAccessStream_ *ras, std::u16string ct)
-        : inner(ras), content_type(std::move(ct)), ct_iface(this)
+        : inner(ras), content_type(std::move(ct)),
+          ct_iface(this), ras_iface(this), in_iface(this), out_iface(this), close_iface(this)
     {
-        if (inner) inner->AddRef();
+        if (inner) {
+            inner->AddRef();
+            void *p = nullptr;
+            if (SUCCEEDED(inner->QueryInterface(IID_IInputStream, &p))) inner_in = static_cast<IInputStream_ *>(p);
+            p = nullptr;
+            if (SUCCEEDED(inner->QueryInterface(IID_IOutputStream, &p))) inner_out = static_cast<IOutputStream_ *>(p);
+            p = nullptr;
+            if (SUCCEEDED(inner->QueryInterface(IID_IClosable, &p))) inner_close = static_cast<IClosable_ *>(p);
+        }
     }
-    ~RasWithContentTypeObj() { if (inner) inner->Release(); }
+    ~RasWithContentTypeObj()
+    {
+        if (inner_in) inner_in->Release();
+        if (inner_out) inner_out->Release();
+        if (inner_close) inner_close->Release();
+        if (inner) inner->Release();
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
         if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
             iid == IID_IRandomAccessStreamWithContentType) {
             AddRef();
@@ -143,9 +247,25 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
             *out = static_cast<IContentTypeProvider_ *>(&ct_iface);
             return S_OK;
         }
-        if (inner && (iid == IID_IRandomAccessStream || iid == IID_IInputStream ||
-                      iid == IID_IOutputStream || iid == IID_IClosable)) {
-            return inner->QueryInterface(iid, out);
+        if (inner && iid == IID_IRandomAccessStream) {
+            AddRef();
+            *out = static_cast<IRandomAccessStream_ *>(&ras_iface);
+            return S_OK;
+        }
+        if (inner_in && iid == IID_IInputStream) {
+            AddRef();
+            *out = static_cast<IInputStream_ *>(&in_iface);
+            return S_OK;
+        }
+        if (inner_out && iid == IID_IOutputStream) {
+            AddRef();
+            *out = static_cast<IOutputStream_ *>(&out_iface);
+            return S_OK;
+        }
+        if (inner_close && iid == IID_IClosable) {
+            AddRef();
+            *out = static_cast<IClosable_ *>(&close_iface);
+            return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -158,8 +278,8 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
-        return tt_winrt_iids(c, iids, { &IID_IRandomAccessStreamWithContentType, &IID_IRandomAccessStream,
-                                        &IID_IContentTypeProvider, &IID_IClosable });
+        return ws_get_iids(c, iids, { &IID_IRandomAccessStreamWithContentType, &IID_IRandomAccessStream,
+                                      &IID_IContentTypeProvider, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable });
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
@@ -171,6 +291,125 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         *l = 0;
         return S_OK;
     }
+};
+
+/* Wrapper for Windows.Storage.Streams.InMemoryRandomAccessStream reporting exact runtime class name with unified COM identity */
+struct InMemoryRasObj final : IRandomAccessStream_ {
+    struct InputTearOff final : IInputStream_ {
+        InMemoryRasObj *p;
+        explicit InputTearOff(InMemoryRasObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) override
+        {
+            return p->inner_in ? p->inner_in->ReadAsync(buf, count, opts, op) : E_NOINTERFACE;
+        }
+    };
+    struct OutputTearOff final : IOutputStream_ {
+        InMemoryRasObj *p;
+        explicit OutputTearOff(InMemoryRasObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
+        {
+            return p->inner_out ? p->inner_out->WriteAsync(buf, op) : E_NOINTERFACE;
+        }
+        HRESULT WINAPI FlushAsync(tt::IInspectable **op) override
+        {
+            return p->inner_out ? p->inner_out->FlushAsync(op) : E_NOINTERFACE;
+        }
+    };
+    struct ClosableTearOff final : IClosable_ {
+        InMemoryRasObj *p;
+        explicit ClosableTearOff(InMemoryRasObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override { return p->inner_close ? p->inner_close->Close() : S_OK; }
+    };
+
+    std::atomic<ULONG> ref{1};
+    IRandomAccessStream_ *inner = nullptr;
+    IInputStream_ *inner_in = nullptr;
+    IOutputStream_ *inner_out = nullptr;
+    IClosable_ *inner_close = nullptr;
+    InputTearOff in_iface;
+    OutputTearOff out_iface;
+    ClosableTearOff close_iface;
+
+    explicit InMemoryRasObj(IRandomAccessStream_ *ras)
+        : inner(ras), in_iface(this), out_iface(this), close_iface(this)
+    {
+        if (inner) {
+            inner->AddRef();
+            void *p = nullptr;
+            if (SUCCEEDED(inner->QueryInterface(IID_IInputStream, &p))) inner_in = static_cast<IInputStream_ *>(p);
+            p = nullptr;
+            if (SUCCEEDED(inner->QueryInterface(IID_IOutputStream, &p))) inner_out = static_cast<IOutputStream_ *>(p);
+            p = nullptr;
+            if (SUCCEEDED(inner->QueryInterface(IID_IClosable, &p))) inner_close = static_cast<IClosable_ *>(p);
+        }
+    }
+    ~InMemoryRasObj()
+    {
+        if (inner_in) inner_in->Release();
+        if (inner_out) inner_out->Release();
+        if (inner_close) inner_close->Release();
+        if (inner) inner->Release();
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
+            iid == IID_IRandomAccessStream) {
+            AddRef();
+            *out = static_cast<IRandomAccessStream_ *>(this);
+            return S_OK;
+        }
+        if (inner_in && iid == IID_IInputStream) { AddRef(); *out = static_cast<IInputStream_ *>(&in_iface); return S_OK; }
+        if (inner_out && iid == IID_IOutputStream) { AddRef(); *out = static_cast<IOutputStream_ *>(&out_iface); return S_OK; }
+        if (inner_close && iid == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&close_iface); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
+    {
+        return ws_get_iids(c, iids, { &IID_IRandomAccessStream, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    {
+        return tt_hstring_create(u"Windows.Storage.Streams.InMemoryRandomAccessStream", n);
+    }
+    HRESULT WINAPI GetTrustLevel(int *l) override
+    {
+        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
+        *l = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Size(uint64_t *v) override { return inner ? inner->get_Size(v) : E_FAIL; }
+    HRESULT WINAPI put_Size(uint64_t v) override { return inner ? inner->put_Size(v) : E_FAIL; }
+    HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { return inner ? inner->GetInputStreamAt(pos, s) : E_FAIL; }
+    HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { return inner ? inner->GetOutputStreamAt(pos, s) : E_FAIL; }
+    HRESULT WINAPI get_Position(uint64_t *v) override { return inner ? inner->get_Position(v) : E_FAIL; }
+    HRESULT WINAPI Seek(uint64_t pos) override { return inner ? inner->Seek(pos) : E_FAIL; }
+    HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { return inner ? inner->CloneStream(s) : E_FAIL; }
+    HRESULT WINAPI get_CanRead(uint8_t *v) override { return inner ? inner->get_CanRead(v) : E_FAIL; }
+    HRESULT WINAPI get_CanWrite(uint8_t *v) override { return inner ? inner->get_CanWrite(v) : E_FAIL; }
 };
 
 /* Completed IAsyncOperation<IRandomAccessStreamWithContentType *> */
@@ -228,6 +467,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
         if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
             iid == IID_IAsyncOp_RasWithCT) {
             AddRef();
@@ -250,7 +490,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
-        return tt_winrt_iids(c, iids, { &IID_IAsyncOp_RasWithCT, &IID_IAsyncInfo });
+        return ws_get_iids(c, iids, { &IID_IAsyncOp_RasWithCT, &IID_IAsyncInfo });
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
@@ -264,13 +504,20 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     }
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
+        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
         {
             std::lock_guard<std::mutex> lk(lock);
             if (handler) return (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
             handler = h;
             if (handler) handler->AddRef();
         }
-        if (h) h->Invoke(this, 1 /* Completed */);
+        if (h) {
+            AddRef();
+            h->AddRef();
+            h->Invoke(this, 1 /* Completed */);
+            h->Release();
+            Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncOpCompletedHandler_ **h) override
@@ -306,6 +553,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
         if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
             iid == IID_IRandomAccessStreamReference) {
             AddRef();
@@ -323,7 +571,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
-        return tt_winrt_iids(c, iids, { &IID_IRandomAccessStreamReference });
+        return ws_get_iids(c, iids, { &IID_IRandomAccessStreamReference });
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
@@ -360,6 +608,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
         if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
             iid == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
@@ -369,7 +618,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IActivationFactory }); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
         return tt_hstring_create(u"Windows.Storage.Streams.InMemoryRandomAccessStream", n);
@@ -390,9 +639,13 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
         tt::IUnknown *stm = nullptr;
         HRESULT hr = create_hglob(nullptr, TRUE, &stm);
         if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        hr = create_ras(stm, 0 /* BSOS_DEFAULT */, &IID_IRandomAccessStream, (void **)out);
+        IRandomAccessStream_ *inner_ras = nullptr;
+        hr = create_ras(stm, 0 /* BSOS_DEFAULT */, &IID_IRandomAccessStream, (void **)&inner_ras);
         stm->Release();
-        return hr;
+        if (FAILED(hr) || !inner_ras) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        *out = new InMemoryRasObj(inner_ras);
+        inner_ras->Release();
+        return S_OK;
     }
 };
 
@@ -425,7 +678,7 @@ struct RasRefFactory final : tt::IActivationFactory {
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
-            if (!stream) return E_INVALIDARG;
+            if (!stream || !tt_mem_readable(stream, sizeof(void *))) return E_INVALIDARG;
             *out = new RandomAccessStreamRefObj(stream, u"application/octet-stream");
             return S_OK;
         }
@@ -437,6 +690,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
         if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
             iid == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
@@ -452,7 +706,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
-        return tt_winrt_iids(c, iids, { &IID_IActivationFactory, &IID_IRandomAccessStreamReferenceStatics });
+        return ws_get_iids(c, iids, { &IID_IActivationFactory, &IID_IRandomAccessStreamReferenceStatics });
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
@@ -1021,12 +1275,13 @@ static WINAPI BOOL tt_ws_SHTestTokenMembership(HANDLE hToken, ULONG ulRID)
 static WINAPI HRESULT tt_ws_GetFindDataForPath(const WCHAR *pszPath, void *pfd)
 {
     size_t len = 0;
-    if (!pszPath || !tt_safe_wcsnlen(pszPath, 32768, &len) || len == 0) return E_INVALIDARG;
+    if (!pszPath || !tt_safe_wcsnlen(pszPath, 32768, &len) || len == 0 || len == 32768) return E_INVALIDARG;
     if (!pfd || !tt_mem_writable(pfd, 592 /* sizeof(WIN32_FIND_DATAW) */)) return E_POINTER;
     auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
     auto fc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
     if (!ff || !fc) return E_FAIL;
-    HANDLE h = ff(pszPath, pfd);
+    std::u16string path_copy((const char16_t *)pszPath, len);
+    HANDLE h = ff((const WCHAR *)path_copy.c_str(), pfd);
     if (h == (HANDLE)(intptr_t)-1) {
         DWORD err = tt_get_last_error();
         return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;

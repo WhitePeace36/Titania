@@ -357,10 +357,12 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
     if (count == 0) return 0;
     size_t icon_bytes = 0;
     if (!tt::checked_mul<size_t>(count, sizeof(HANDLE), &icon_bytes) || !tt_mem_writable(icons, icon_bytes)) return 0;
+    size_t id_bytes = 0;
     if (ids) {
-        size_t id_bytes = 0;
         if (!tt::checked_mul<size_t>(count, sizeof(UINT), &id_bytes) || !tt_mem_writable(ids, id_bytes)) return 0;
     }
+    memset(icons, 0, icon_bytes);
+    if (ids) memset(ids, 0, id_bytes);
     uint32_t cx_lo = (uint32_t)cx & 0xFFFFu, cy_lo = (uint32_t)cy & 0xFFFFu;
     uint32_t cx_hi = ((uint32_t)cx >> 16) & 0xFFFFu, cy_hi = ((uint32_t)cy >> 16) & 0xFFFFu;
     int sz_lo = (int)(cx_lo ? cx_lo : (cy_lo ? cy_lo : 32u));
@@ -368,7 +370,11 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
     UINT got = 0;
     if (sz_hi > 0 && count >= 2) {
         for (UINT i = 0; i + 1 < count; i += 2) {
-            int k = index < 0 ? index : index + (int)(i / 2);
+            int k = index;
+            if (index >= 0) {
+                uint32_t step = i / 2;
+                if (step > (uint32_t)INT32_MAX || !tt::checked_add<int>(index, (int)step, &k)) break;
+            }
             HANDLE h1 = load_icon_mod(f, k, sz_lo, &mod);
             if (!h1) break;
             HANDLE h2 = load_icon_mod(f, k, sz_hi, &mod);
@@ -383,7 +389,10 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
         }
     } else {
         for (UINT i = 0; i < count; i++) {
-            int k = index < 0 ? index : index + (int)i;
+            int k = index;
+            if (index >= 0) {
+                if (i > (uint32_t)INT32_MAX || !tt::checked_add<int>(index, (int)i, &k)) break;
+            }
             HANDLE h = load_icon_mod(f, k, sz_lo, &mod);
             if (!h) break;
             icons[i] = h;

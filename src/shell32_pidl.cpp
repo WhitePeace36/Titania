@@ -1768,6 +1768,48 @@ static WINAPI HRESULT tt_ILSaveToStream(IStream_s32 *pstm, const void *pidl)
     return hr >= 0 ? S_OK : hr;
 }
 
+static WINAPI HRESULT tt_ILLoadFromStreamEx(IStream_s32 *pstm, void **ppidl)
+{
+    if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
+    *ppidl = nullptr;
+    if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return E_INVALIDARG;
+    pstm->AddRef();
+    USHORT wlen = 0;
+    ULONG got = 0;
+    HRESULT hr = pstm->Read(&wlen, sizeof(wlen), &got);
+    if (hr < 0 || got != sizeof(wlen)) {
+        pstm->Release();
+        return hr < 0 ? hr : E_FAIL;
+    }
+    if (wlen == 0) {
+        pstm->Release();
+        return S_OK;
+    }
+    if (wlen < 2) {
+        pstm->Release();
+        return E_FAIL;
+    }
+    void *buf = sh_alloc_mem(wlen);
+    if (!buf) {
+        pstm->Release();
+        return E_OUTOFMEMORY;
+    }
+    got = 0;
+    hr = pstm->Read(buf, wlen, &got);
+    pstm->Release();
+    if (hr < 0 || got != wlen || safe_pidl_size_bounded(buf, wlen) != wlen) {
+        sh_free_mem(buf);
+        return hr < 0 ? hr : E_FAIL;
+    }
+    *ppidl = buf;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ILLoadFromStream(IStream_s32 *pstm, void **ppidl)
+{
+    return tt_ILLoadFromStreamEx(pstm, ppidl);
+}
+
 /* On Windows NT, undecorated ILCreateFromPath / SHILCreateFromPath / SHSimpleIDListFromPath are Unicode (*AW). */
 static WINAPI void *tt_ILCreateFromPath(const WCHAR *pszPath)
 {
@@ -2474,7 +2516,7 @@ static WINAPI BOOL tt_ShellExecuteEx(void *pExecInfo)
 TT_EXPORTS("shell32", shell32_pidl,
     TT_X(SHAlloc), TT_X(SHFree),
     TT_X(ILAppendID), TT_X(ILCloneFirst), TT_X(ILCombine), TT_X(ILCreateFromPath),
-    TT_X(ILFindChild), TT_X(ILGetNext), TT_X(ILIsParent), TT_X(ILRemoveLastID), TT_X(ILSaveToStream),
+    TT_X(ILFindChild), TT_X(ILGetNext), TT_X(ILIsParent), TT_X(ILRemoveLastID), TT_X(ILSaveToStream), TT_X(ILLoadFromStream), TT_X(ILLoadFromStreamEx),
     TT_X(SHILCreateFromPath), TT_X(SHSimpleIDListFromPath), TT_X(SHCloneSpecialIDList),
     TT_X(SHGetFolderLocation), TT_X(SHGetFolderPathEx), TT_X(SHGetKnownFolderIDList), TT_X(SHGetKnownFolderItem),
     TT_X(SHGetNameFromIDList), TT_X(SHGetRealIDL),

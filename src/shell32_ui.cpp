@@ -1142,29 +1142,34 @@ static WINAPI HRESULT tt_SHLoadNonloadedIconOverlayIdentifiers() { return S_OK; 
 
 static pthread_mutex_t g_sh_img_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, int> g_sh_img_cache;
+static constexpr size_t MAX_SH_IMG_CACHE = 4096;
 
 static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
     size_t len = 0;
-    if (!pszHashItem || !tt_safe_wcsnlen(pszHashItem, 4096, &len) || len == 0) return;
+    if (!pszHashItem || !tt_safe_wcsnlen(pszHashItem, 4096, &len) || len == 0 || len == 4096) return;
     std::u16string key((const char16_t *)pszHashItem, len);
     char suffix[48];
     snprintf(suffix, sizeof(suffix), "|%d|%u", iIndex, uFlags);
     for (const char *p = suffix; *p; p++) key.push_back((char16_t)(unsigned char)*p);
     {
         tt::ScopedLock lk(g_sh_img_lock);
+        if (g_sh_img_cache.size() >= MAX_SH_IMG_CACHE && g_sh_img_cache.find(key) == g_sh_img_cache.end())
+            g_sh_img_cache.clear();
         g_sh_img_cache[key] = iImageIndex;
     }
     auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))tt_builtin_lookup("shell32", "SHChangeNotify");
     if (notify) {
-        DWORD idx = (DWORD)iImageIndex;
-        notify(0x00008000L /* SHCNE_UPDATEIMAGE */, 0x0003u /* SHCNF_DWORD */, &idx, nullptr);
+#pragma pack(push, 1)
+        struct { WORD cb; DWORD dwItem1; DWORD dwItem2; WORD cbZero; } idlist = { 10, (DWORD)iImageIndex, 0, 0 };
+#pragma pack(pop)
+        notify(0x00008000L /* SHCNE_UPDATEIMAGE */, 0x0000u /* SHCNF_IDLIST */, &idlist, nullptr);
     }
 }
 static WINAPI void tt_SHUpdateImageA(const char *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
     size_t len = 0;
-    if (!pszHashItem || !tt_safe_strnlen(pszHashItem, 1, 4096, &len) || len == 0) return;
+    if (!pszHashItem || !tt_safe_strnlen(pszHashItem, 1, 4096, &len) || len == 0 || len == 4096) return;
     std::string s(pszHashItem, len);
     WCHAR *w = tt_acp2w(s.c_str(), -1);
     if (!w) return;

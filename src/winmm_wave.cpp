@@ -1419,8 +1419,11 @@ bool parse_wave(player *p)
     const BYTE *d = p->data.data();
     size_t n = p->data.size();
     if (n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) return false;
-    size_t riff = 8 + (size_t)(d[4] | d[5] << 8 | d[6] << 16 | (size_t)d[7] << 24);
-    if (riff < n) n = riff;
+    uint32_t csz = (uint32_t)d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+    if (csz <= SIZE_MAX - 8) {
+        size_t riff = 8 + (size_t)csz;
+        if (riff < n) n = riff;
+    }
     for (size_t off = 12; off + 8 <= n;) {
         DWORD sz = d[off + 4] | d[off + 5] << 8 | d[off + 6] << 16 | (DWORD)d[off + 7] << 24;
         if (sz > n - off - 8) sz = (DWORD)(n - off - 8);   /* a truncated last chunk plays what is there */
@@ -1492,7 +1495,9 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, std::vector<BYTE> &
     if (flags & SND_MEMORY) {
         const BYTE *d = (const BYTE *)name;
         if (!tt_mem_readable(d, 12) || memcmp(d, "RIFF", 4)) return false;
-        size_t n = 8 + (size_t)(d[4] | d[5] << 8 | d[6] << 16 | (size_t)d[7] << 24);
+        uint32_t csz = (uint32_t)d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+        if (csz < 4 || csz > SIZE_MAX - 8) return false;
+        size_t n = 8 + (size_t)csz;
         if (!tt_mem_readable(d, n)) return false;
         out.assign(d, d + n);
         return true;

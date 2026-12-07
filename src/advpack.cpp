@@ -1462,8 +1462,9 @@ WINAPI LONG tt_advpack_user_inst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *par
     if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 &&
         (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR) && sz <= 65536) {
         std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
-        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 && buf[0]) {
-            buf[sz / sizeof(WCHAR)] = 0;
+        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 &&
+            (type == 1 || type == 2) && sz >= sizeof(WCHAR) && buf[0]) {
+            buf[std::min<size_t>(sz / sizeof(WCHAR), buf.size() - 1)] = 0;
             ustr cmd = wz(buf.data());
             if (type == 2 /* REG_EXPAND_SZ */) {
                 auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
@@ -1510,8 +1511,9 @@ WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *p
     if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 &&
         (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR) && sz <= 65536) {
         std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
-        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 && buf[0]) {
-            buf[sz / sizeof(WCHAR)] = 0;
+        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 &&
+            (type == 1 || type == 2) && sz >= sizeof(WCHAR) && buf[0]) {
+            buf[std::min<size_t>(sz / sizeof(WCHAR), buf.size() - 1)] = 0;
             ustr cmd = wz(buf.data());
             if (type == 2 /* REG_EXPAND_SZ */) {
                 auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");

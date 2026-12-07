@@ -127,7 +127,9 @@ typedef struct IContentTypeProvider_vtbl {
     HRESULT (WINAPI *get_ContentType)(void *, HSTRING_t *);
 } IContentTypeProvider_vtbl;
 
+static const GUID kIID_IUnknown_t = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID kIID_IRas = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda } };
+static const GUID kIID_IRasWithCT = { 0xcc254827, 0x4b3d, 0x438f, { 0x92, 0x32, 0x10, 0xc7, 0x6b, 0xc7, 0xe0, 0x38 } };
 static const GUID kIID_IRasRefStatics = { 0x857309dc, 0x3fbf, 0x4e7d, { 0x98, 0x6f, 0xef, 0x3b, 0x1a, 0x07, 0xa9, 0x64 } };
 static const GUID kIID_IContentType = { 0x97d098a5, 0x3b99, 0x4de9, { 0x88, 0xa5, 0xe1, 0x1d, 0x2f, 0x50, 0xc7, 0x95 } };
 static const GUID kFOLDERID_Docs = { 0xFDD39AD0, 0x238F, 0x46AF, { 0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7 } };
@@ -172,9 +174,43 @@ static void test_windows_storage(void)
         CHECK(eat_has_name(ws, k82[i]), k82[i]);
         CHECK(GetProcAddress(ws, k82[i]) != NULL, k82[i]);
     }
-    /* Ordinals #75 and #680 */
+    /* Ordinals #75, #245, #680, #846, #943, #946 (M1) */
     CHECK(GetProcAddress(ws, MAKEINTRESOURCEA(680)) != NULL, "ws ordinal 680 IsUserAnAdmin");
     CHECK(GetProcAddress(ws, MAKEINTRESOURCEA(75)) != NULL, "ws ordinal 75 PathYetAnotherMakeUniqueName");
+    CHECK(GetProcAddress(ws, MAKEINTRESOURCEA(245)) != NULL, "ws ordinal 245 SHTestTokenMembership");
+    CHECK(GetProcAddress(ws, MAKEINTRESOURCEA(846)) != NULL, "ws ordinal 846 ILLoadFromStreamEx");
+    CHECK(GetProcAddress(ws, MAKEINTRESOURCEA(943)) != NULL, "ws ordinal 943 CreateExtrinsicPropertyStore");
+    CHECK(GetProcAddress(ws, MAKEINTRESOURCEA(946)) != NULL, "ws ordinal 946 SHChangeNotifySuspendResume");
+
+    /* ILSaveToStream + ILLoadFromStreamEx round-trip (H5) */
+    {
+        typedef HRESULT (WINAPI *pILSave)(IStream *, const void *);
+        typedef HRESULT (WINAPI *pILLoad)(IStream *, void **);
+        typedef BOOL (WINAPI *pILEq)(const void *, const void *);
+        typedef void (WINAPI *pILFree)(void *);
+        typedef HRESULT (WINAPI *pSHGetKFIDL)(const GUID *, DWORD, HANDLE, void **);
+        pILSave fnSave = (pILSave)GetProcAddress(ws, "ILSaveToStream");
+        pILLoad fnLoad = (pILLoad)GetProcAddress(ws, "ILLoadFromStreamEx");
+        pILEq fnEq = (pILEq)GetProcAddress(ws, "ILIsEqual");
+        pILFree fnFree = (pILFree)GetProcAddress(ws, "ILFree");
+        pSHGetKFIDL fnKFIDL = (pSHGetKFIDL)GetProcAddress(ws, "SHGetKnownFolderIDList");
+        void *origPidl = NULL, *loadedPidl = NULL;
+        IStream *stm = NULL;
+        if (fnSave && fnLoad && fnEq && fnFree && fnKFIDL &&
+            fnKFIDL(&kFOLDERID_Docs, 0, NULL, &origPidl) == S_OK && origPidl &&
+            CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm) {
+            CHECK(fnSave(stm, origPidl) == S_OK, "ILSaveToStream");
+            LARGE_INTEGER zero = {{0, 0}};
+            stm->lpVtbl->Seek(stm, zero, STREAM_SEEK_SET, NULL);
+            CHECK(fnLoad(stm, &loadedPidl) == S_OK && loadedPidl != NULL, "ILLoadFromStreamEx roundtrip");
+            if (loadedPidl) {
+                CHECK(fnEq(origPidl, loadedPidl) == TRUE, "ILLoadFromStreamEx ILIsEqual");
+                fnFree(loadedPidl);
+            }
+            stm->lpVtbl->Release(stm);
+            fnFree(origPidl);
+        }
+    }
 
     /* Functional calls through windows.storage.dll */
     typedef HRESULT (WINAPI *pSHGetKnownFolderPath)(const GUID *, DWORD, HANDLE, PWSTR *);
@@ -231,6 +267,15 @@ static void test_windows_storage(void)
             if (inst) {
                 void *ras = NULL;
                 IInspectable_vtbl *iv = *(IInspectable_vtbl **)inst;
+                HSTRING_t clsName = NULL;
+                CHECK(iv->GetRuntimeClassName(inst, &clsName) == S_OK && clsName, "InMemRAS GetRuntimeClassName");
+                if (clsName) {
+                    UINT32 clen = 0;
+                    LPCWSTR cs = fnWGRB(clsName, &clen);
+                    CHECK(cs && wcscmp(cs, L"Windows.Storage.Streams.InMemoryRandomAccessStream") == 0, "InMemRAS exact class name (L2)");
+                    fnWDS(clsName);
+                }
+                CHECK(iv->QueryInterface(inst, (const GUID *)(uintptr_t)0x10, &ras) == E_INVALIDARG, "InMemRAS QI bad iid (H4)");
                 CHECK(iv->QueryInterface(inst, &kIID_IRas, &ras) == S_OK && ras != NULL, "QI IRandomAccessStream");
                 if (ras) {
                     IRandomAccessStream_vtbl *rv = *(IRandomAccessStream_vtbl **)ras;
@@ -254,6 +299,7 @@ static void test_windows_storage(void)
                         if (statics) {
                             IRandomAccessStreamReferenceStatics_vtbl *sv = *(IRandomAccessStreamReferenceStatics_vtbl **)statics;
                             void *refObj = NULL;
+                            CHECK(sv->CreateFromStream(statics, (void *)(uintptr_t)0x10, &refObj) == E_INVALIDARG, "CreateFromStream bad stream ptr (H4)");
                             CHECK(sv->CreateFromStream(statics, ras, &refObj) == S_OK && refObj, "CreateFromStream");
                             if (refObj) {
                                 IRandomAccessStreamReference_vtbl *refv = *(IRandomAccessStreamReference_vtbl **)refObj;
@@ -261,11 +307,29 @@ static void test_windows_storage(void)
                                 CHECK(refv->OpenReadAsync(refObj, &op) == S_OK && op, "OpenReadAsync");
                                 if (op) {
                                     IAsyncOp_vtbl *opv = *(IAsyncOp_vtbl **)op;
+                                    CHECK(opv->put_Completed(op, (void *)(uintptr_t)0x10) == E_INVALIDARG, "put_Completed bad handler (H4)");
                                     void *res = NULL;
                                     CHECK(opv->GetResults(op, &res) == S_OK && res, "OpenReadAsync GetResults");
                                     if (res) {
-                                        void *ctp = NULL;
+                                        void *ctp = NULL, *ras2 = NULL, *unk1 = NULL, *unk2 = NULL, *ctp2 = NULL, *ctBack = NULL;
                                         IInspectable_vtbl *resv = *(IInspectable_vtbl **)res;
+                                        /* H3: COM Identity, Symmetry, Transitivity on RasWithContentTypeObj */
+                                        CHECK(resv->QueryInterface(res, &kIID_IUnknown_t, &unk1) == S_OK && unk1, "RasWithCT QI IUnknown");
+                                        CHECK(resv->QueryInterface(res, &kIID_IRas, &ras2) == S_OK && ras2, "RasWithCT QI IRas");
+                                        if (ras2) {
+                                            IInspectable_vtbl *r2v = *(IInspectable_vtbl **)ras2;
+                                            CHECK(r2v->QueryInterface(ras2, &kIID_IUnknown_t, &unk2) == S_OK && unk2 == unk1, "RasWithCT COM identity (H3)");
+                                            CHECK(r2v->QueryInterface(ras2, &kIID_IContentType, &ctp2) == S_OK && ctp2, "RasWithCT COM transitivity (H3)");
+                                            if (ctp2) {
+                                                IInspectable_vtbl *c2v = *(IInspectable_vtbl **)ctp2;
+                                                CHECK(c2v->QueryInterface(ctp2, &kIID_IRasWithCT, &ctBack) == S_OK && ctBack == unk1, "RasWithCT COM symmetry (H3)");
+                                                if (ctBack) (*(IInspectable_vtbl **)ctBack)->Release(ctBack);
+                                                c2v->Release(ctp2);
+                                            }
+                                            if (unk2) (*(IInspectable_vtbl **)unk2)->Release(unk2);
+                                            r2v->Release(ras2);
+                                        }
+                                        if (unk1) (*(IInspectable_vtbl **)unk1)->Release(unk1);
                                         CHECK(resv->QueryInterface(res, &kIID_IContentType, &ctp) == S_OK && ctp, "QI IContentTypeProvider");
                                         if (ctp) {
                                             IContentTypeProvider_vtbl *ctv = *(IContentTypeProvider_vtbl **)ctp;
@@ -393,6 +457,30 @@ static void test_icu_18(void)
     char tbuf[128] = {0};
     int32_t tn = fnTrace(tbuf, sizeof(tbuf), 0, "tag=%s num=%d", "icu", 475);
     CHECK(tn > 0 && strstr(tbuf, "tag=icu") != NULL, "utrace_format");
+
+    /* M5: choice nested placeholder on x64 & i386 */
+    st = 0;
+    out[0] = 0;
+    n = fnFmt("en_US", L"{0,choice,0#none {1}|1#some {1}}", -1, out, 128, &st, (double)1.0, L"OK");
+    CHECK(st <= 0 && n > 0 && wcscmp(out, L"some OK") == 0, "u_formatMessage choice nested placeholder (M5)");
+
+    /* H1: guard-page tail probe for pattern and utrace_format fmt */
+    {
+        BYTE *gp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (gp) {
+            DWORD oldp = 0;
+            VirtualProtect(gp + 4096, 4096, PAGE_NOACCESS, &oldp);
+            WCHAR *badPat = (WCHAR *)(gp + 4096 - sizeof(WCHAR));
+            badPat[0] = L'A';
+            st = 0;
+            fnFmt("en_US", badPat, 4, out, 128, &st);
+            CHECK(st > 0, "u_formatMessage bad pattern length crosses guard page (H1)");
+            char *badFmt = (char *)(gp + 4096 - 4);
+            memset(badFmt, 'x', 4);
+            CHECK(fnTrace(tbuf, sizeof(tbuf), 0, badFmt) == 0, "utrace_format unterminated fmt at guard page (H1)");
+            VirtualFree(gp, 0, MEM_RELEASE);
+        }
+    }
 
     /* UCNV callbacks + ucnv_safeClone */
     typedef void *(__cdecl *pUcnvOpen)(const char *, UErrorCode_t *);
@@ -600,6 +688,49 @@ static void test_wsock32(void)
     CHECK(fnGSW(12, &gSvc, (void *)L"TitaniaTestSvc475", 0, NULL, &len, NULL) == SOCKET_ERROR &&
           WSAGetLastError() == ERROR_SERVICE_NOT_FOUND, "GetServiceW after deregister");
 
+    /* C1 + C3 + H2: guard-page boundary tests for WS_SERVICE_ADDRESSES_, unterminated strings, and bad protos */
+    {
+        BYTE *gp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (gp) {
+            DWORD oldp = 0;
+            VirtualProtect(gp + 4096, 4096, PAGE_NOACCESS, &oldp);
+            /* C1: WS_SERVICE_ADDRESSES_ straddling guard page by 2 bytes */
+            struct { DWORD cnt; DWORD a, b, c, d; BYTE *p1, *p2; } *badAddrs;
+            size_t full_sz = sizeof(*badAddrs);
+            badAddrs = (void *)(gp + 4096 - full_sz + 2);
+            badAddrs->cnt = 1;
+            WS_SERVICE_INFO_T siBad = {0};
+            siBad.lpServiceType = &gSvc;
+            siBad.lpServiceName = (void *)L"GuardSvc";
+            siBad.lpServiceAddress = badAddrs;
+            CHECK(fnSSW(12, 1, 0, &siBad, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT,
+                  "SetServiceW WS_SERVICE_ADDRESSES_ guard-page probe (C1)");
+
+            /* C3: unterminated strings right up to guard page (no SIGSEGV) */
+            char *u64 = (char *)(gp + 4096 - 64);
+            memset(u64, '1', 64);
+            CHECK(fnInetNet(u64) == 0xFFFFFFFFu, "inet_network unterminated guard page (C3)");
+            char *u256 = (char *)(gp + 4096 - 256);
+            memset(u256, 'a', 256);
+            GUID gTmp = {0};
+            CHECK(fnGTBNA(u256, &gTmp) == SOCKET_ERROR, "GetTypeByNameA unterminated guard page (C3)");
+            WCHAR *uw256 = (WCHAR *)(gp + 4096 - 256 * sizeof(WCHAR));
+            for (int k = 0; k < 256; k++) uw256[k] = L'a';
+            CHECK(fnGTBNW(uw256, &gTmp) == SOCKET_ERROR, "GetTypeByNameW unterminated guard page (C3)");
+            char *u1024 = (char *)(gp + 4096 - 1024);
+            memset(u1024, 'z', 1024);
+            fnSPerror(u1024); /* C3: must not crash */
+
+            /* H2: bad protos pointer in EnumProtocolsA & GetAddressByNameA */
+            DWORD dlen = 64;
+            CHECK(fnEPA((int *)(gp + 4096), NULL, &dlen) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT,
+                  "EnumProtocolsA bad protos (H2)");
+            CHECK(fnGABNA(0, &gHttp, NULL, (int *)(gp + 4096), 4, NULL, NULL, &dlen, NULL, NULL) == SOCKET_ERROR &&
+                  WSAGetLastError() == WSAEFAULT, "GetAddressByNameA bad protos (H2)");
+            VirtualFree(gp, 0, MEM_RELEASE);
+        }
+    }
+
     /* GetAcceptExSockaddrs bad-pointer safety + WSARecvEx bad socket */
     typedef void (WINAPI *pGAES)(void *, DWORD, DWORD, DWORD, void **, int *, void **, int *);
     typedef int (WINAPI *pWSARecvEx)(SOCKET, char *, int, int *);
@@ -653,17 +784,38 @@ static void test_shell32(void)
     RemoveDirectoryW(wpath);
 
     CHECK(fnSubW(NULL, CSIDL_APPDATA, NULL, 99, NULL, wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW bad flags");
+    /* H6: '..' traversal, invalid chars, and regular-file rejection */
+    CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, 0, L"..\\escape475", wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW .. traversal (H6)");
+    CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, 0, L"bad:dir", wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW colon char (H6)");
+    {
+        WCHAR fpath[MAX_PATH] = {0};
+        if (fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, 0, L"FileNotDir_475.tmp", fpath) == S_OK) {
+            HANDLE hf = CreateFileW(fpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                CloseHandle(hf);
+                CHECK(fnSubW(NULL, CSIDL_APPDATA, NULL, 0, L"FileNotDir_475.tmp", wpath) == HRESULT_FROM_WIN32(ERROR_DIRECTORY),
+                      "SHGetFolderPathAndSubDirW regular file rejected (H6)");
+                DeleteFileW(fpath);
+            }
+        }
+    }
 
     char apath[MAX_PATH] = {0};
     CHECK(fnSubA(NULL, CSIDL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, 0, "SubA475", apath) == S_OK &&
           strstr(apath, "SubA475") != NULL, "SHGetFolderPathAndSubDirA");
 
-    /* SHExtractIconsW */
+    /* SHExtractIconsW + H7 overflow check */
     CHECK(fnExtW(NULL, 0, 32, 32, NULL, NULL, 0, 0) == 0, "SHExtractIconsW NULL");
     CHECK(fnExtW(L"C:\\nonexistent_475.exe", 0, 32, 32, NULL, NULL, 0, 0) == 0xFFFFFFFFu, "SHExtractIconsW nonexistent");
     WCHAR selfPath[MAX_PATH] = {0};
     GetModuleFileNameW(NULL, selfPath, MAX_PATH);
     CHECK(fnExtW(selfPath, 0, 32, 32, NULL, NULL, 0, 0) != 0xFFFFFFFFu, "SHExtractIconsW self count");
+    {
+        HICON ic[2] = { (HICON)(uintptr_t)0xdead, (HICON)(uintptr_t)0xbeef };
+        UINT id[2] = { 99, 99 };
+        CHECK(fnExtW(selfPath, INT_MAX, 32, 32, ic, id, 2, 0) == 0 && ic[0] == NULL && ic[1] == NULL && id[0] == 0,
+              "SHExtractIconsW INT_MAX overflow & zero-init (H7)");
+    }
 
     /* SHUpdateImageW / SHHandleUpdateImage / SHFindFiles */
     fnUIW(L"C:\\windows\\system32\\shell32.dll", 0, 0, 42);
@@ -737,7 +889,8 @@ static void test_stub_burn(void)
         CHECK(!fnQIS((void *)1, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WinUsb_QueryInterfaceSettings NULL");
         CHECK(!fnQIS((void *)1, 0, ibuf) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_QueryInterfaceSettings bad h");
         ULONG blen = 0;
-        CHECK(!fnQDI((void *)1, 1, &blen, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && blen == 1, "WinUsb_QueryDeviceInformation size query");
+        /* M4: handle validation precedes buffer size check in QueryDeviceInformation & NULL size-query in GetPipePolicy/GetPowerPolicy */
+        CHECK(!fnQDI((void *)1, 1, &blen, NULL) && GetLastError() == ERROR_INVALID_HANDLE && blen == 0, "WinUsb_QueryDeviceInformation handle before size (M4)");
         CHECK(!fnSetAlt((void *)1, 0) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_SetCurrentAlternateSetting bad h");
         BYTE alt = 0;
         CHECK(!fnGetAlt((void *)1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WinUsb_GetCurrentAlternateSetting NULL");
@@ -748,6 +901,8 @@ static void test_stub_burn(void)
         CHECK(!fnSetPP((void *)1, 0x81, 1, sizeof(pval), &pval) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_SetPipePolicy bad h");
         blen = sizeof(pval);
         CHECK(!fnGetPP((void *)1, 0x81, 1, &blen, &pval) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_GetPipePolicy bad h");
+        blen = 16;
+        CHECK(!fnGetPP((void *)1, 0x81, 1, &blen, NULL) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_GetPipePolicy NULL buf size-query reaches handle check (M4)");
         CHECK(!fnRPipe((void *)1, 0x81, ibuf, 4, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WinUsb_ReadPipe NULL len&ov");
         CHECK(!fnRPipe((void *)1, 0x81, ibuf, 4, &xfer, NULL) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_ReadPipe bad h");
         CHECK(!fnWPipe((void *)1, 0x01, ibuf, 4, &xfer, NULL) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_WritePipe bad h");
@@ -759,6 +914,8 @@ static void test_stub_burn(void)
         CHECK(!fnSetPwr((void *)1, 0x81, 1, ibuf) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_SetPowerPolicy bad h");
         blen = 1;
         CHECK(!fnGetPwr((void *)1, 0x81, &blen, ibuf) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_GetPowerPolicy bad h");
+        blen = 16;
+        CHECK(!fnGetPwr((void *)1, 0x81, &blen, NULL) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_GetPowerPolicy NULL buf size-query reaches handle check (M4)");
         OVERLAPPED ov = {0};
         DWORD xfer32 = 0;
         CHECK(!fnGOR((void *)1, NULL, &xfer32, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER, "WinUsb_GetOverlappedResult NULL");
@@ -799,6 +956,11 @@ static void test_stub_burn(void)
     pMciElemA fnElemA = wm ? (pMciElemA)GetProcAddress(wm, "mciGetDeviceIDFromElementIDA") : NULL;
     CHECK(fnElemW && fnElemW(1, L"waveaudio") == 0 && fnElemW(1, NULL) == 0, "mciGetDeviceIDFromElementIDW");
     CHECK(fnElemA && fnElemA(1, "waveaudio") == 0 && fnElemA(1, NULL) == 0, "mciGetDeviceIDFromElementIDA");
+    /* winmm_wave H7: SND_MEMORY RIFF size wraparound guard on i386 */
+    {
+        BYTE badRiff[16] = { 'R', 'I', 'F', 'F', 0xFC, 0xFF, 0xFF, 0xFF, 'W', 'A', 'V', 'E', 0, 0, 0, 0 };
+        CHECK(PlaySoundW((LPCWSTR)badRiff, NULL, SND_MEMORY | SND_NODEFAULT) == FALSE, "PlaySoundW RIFF overflow rejected");
+    }
 
     /* ---- advpack (6 burned) ---- */
     HMODULE adv = LoadLibraryA("advpack.dll");

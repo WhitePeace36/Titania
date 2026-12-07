@@ -846,6 +846,10 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
     return MMSYSERR_NOERROR;
 }
 
+/* Active midiConnect handle pairs (lock order: MidiOutUse ref held before g_midi_conn_lock; never take g.lock under g_midi_conn_lock) */
+static std::mutex g_midi_conn_lock;
+static std::vector<std::pair<HANDLE, HANDLE>> g_midi_conns;
+
 MMRESULT close_handle(HANDLE h, bool is_stream = false)
 {
     /* Fast path for midiOutClose on a busy stream: avoid transiently setting closing=true
@@ -866,6 +870,12 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         if (!o || (is_stream && !o->strm)) return MMSYSERR_INVALHANDLE;
         o->closing = true;
         handles_idle.wait(l, [o] { return o->users == 0; });
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_midi_conn_lock);
+        g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
+                                          [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
+                           g_midi_conns.end());
     }
     if (o->strm) {   /* lock order: a stream's lock before g.lock (the player sends events holding it) */
         if (is_stream) {
@@ -1072,17 +1082,13 @@ static WINAPI MMRESULT tt_midiOutMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_
 /* the synth keeps every patch loaded: no MIDICAPS_CACHE, so caching is not supported (Windows) */
 static WINAPI MMRESULT tt_midiOutCachePatches(HANDLE h, UINT bank, WORD *patches, UINT flags) { return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *keys, UINT flags) { return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-/* MIDI through connections: validate reserved parameter and both MIDI handles, tracking active links */
-static std::mutex g_midi_conn_lock;
-static std::vector<std::pair<HANDLE, HANDLE>> g_midi_conns;
-
+/* MIDI through connections: hold MidiOutUse refs across g_midi_conn_lock to prevent close race */
 static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
 {
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     if (!in || !out) return MMSYSERR_INVALHANDLE;
-    if (!MidiOutUse(out).get()) return MMSYSERR_INVALHANDLE;
-    /* Only valid MIDI input/thru handles can connect as source; validate against open MIDI handles */
-    if (!MidiOutUse(in).get()) return MMSYSERR_INVALHANDLE;
+    MidiOutUse u_out(out), u_in(in);
+    if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> lk(g_midi_conn_lock);
     for (const auto &p : g_midi_conns) {
         if (p.first == in && p.second == out) return MMSYSERR_NOERROR;
@@ -1094,8 +1100,8 @@ static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
 {
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     if (!in || !out) return MMSYSERR_INVALHANDLE;
-    if (!MidiOutUse(out).get()) return MMSYSERR_INVALHANDLE;
-    if (!MidiOutUse(in).get()) return MMSYSERR_INVALHANDLE;
+    MidiOutUse u_out(out), u_in(in);
+    if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> lk(g_midi_conn_lock);
     auto it = std::find(g_midi_conns.begin(), g_midi_conns.end(), std::make_pair(in, out));
     if (it == g_midi_conns.end()) return MMSYSERR_INVALHANDLE;

@@ -1736,8 +1736,9 @@ static WINAPI UINT tt_mciGetDeviceIDA(const char *name) { return device_id(from_
 static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type)
 {
     size_t len = 0;
-    if (!type || !tt_safe_wcsnlen(type, 256, &len) || len == 0) return 0;
-    str tname = from_w(type);
+    if (!type || !tt_safe_wcsnlen(type, 256, &len) || len == 0 || len == 256) return 0;
+    std::u16string wtype((const char16_t *)type, len);
+    str tname = from_w((const WCHAR *)wtype.c_str());
     std::unique_lock<std::mutex> l(cmd_lock);
     reap();
     for (Device *d : devices) {
@@ -1749,7 +1750,7 @@ static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type
 static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type)
 {
     size_t len = 0;
-    if (!type || !tt_safe_strnlen(type, 1, 256, &len) || len == 0) return 0;
+    if (!type || !tt_safe_strnlen(type, 1, 256, &len) || len == 0 || len == 256) return 0;
     std::string s(type, len);
     WCHAR *w = tt_acp2w(s.c_str(), -1);
     if (!w) return 0;

@@ -171,7 +171,8 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
 
     WCHAR base_w[MAX_PATH + 4];
     int bn = tt_utf8_to_utf16(base, -1, base_w, MAX_PATH + 1);
-    size_t blen = (bn > 0) ? (size_t)(bn - 1) : 0;
+    if (bn <= 0) return (LONG)0x800700CEu; /* HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE) */
+    size_t blen = (size_t)(bn - 1);
     while (blen > 3 && (base_w[blen - 1] == '\\' || base_w[blen - 1] == '/')) blen--;
     base_w[blen] = 0;
 
@@ -179,9 +180,24 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
     if (subdir) {
         size_t slen = 0;
         if (!tt_safe_wcsnlen(subdir, MAX_PATH + 4, &slen)) return E_INVALIDARG;
+        if (slen == MAX_PATH + 4) return (LONG)0x800700CEu;
         if (slen > 0) {
             std::u16string sub((const char16_t *)subdir, slen);
-            for (auto &ch : sub) if (ch == u'/') ch = u'\\';
+            for (auto &ch : sub) {
+                if (ch == u'/') ch = u'\\';
+                if (ch == u':' || ch == u'*' || ch == u'?' || ch == u'"' || ch == u'<' || ch == u'>' || ch == u'|')
+                    return E_INVALIDARG;
+            }
+            /* Reject any '..' traversal segment so subdir cannot escape the CSIDL base */
+            size_t pos = 0;
+            while (pos < sub.size()) {
+                while (pos < sub.size() && sub[pos] == u'\\') pos++;
+                size_t seg_start = pos;
+                while (pos < sub.size() && sub[pos] != u'\\') pos++;
+                size_t seg_len = pos - seg_start;
+                if (seg_len == 2 && sub[seg_start] == u'.' && sub[seg_start + 1] == u'.')
+                    return E_INVALIDARG;
+            }
             size_t start = 0;
             while (start < sub.size() && sub[start] == u'\\') start++;
             if (start < sub.size()) {
@@ -200,19 +216,19 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
     tt::U8 full_u8((const WCHAR *)combined.c_str());
     char *unix_p = tt_win_to_unix(full_u8.c_str());
     struct stat st = {};
-    bool exists = unix_p && stat(unix_p, &st) == 0;
-    if (!exists) {
-        if (!(csidl & 0x8000 /* CSIDL_FLAG_CREATE */)) {
-            free(unix_p);
-            return (LONG)0x80070003u; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
-        }
-        ensure_dir(full_u8.c_str());
-        exists = unix_p && stat(unix_p, &st) == 0 && S_ISDIR(st.st_mode);
+    if (unix_p && stat(unix_p, &st) == 0) {
         free(unix_p);
-        return exists ? S_OK : E_FAIL;
+        if (!S_ISDIR(st.st_mode)) return (LONG)0x8007010Bu; /* HRESULT_FROM_WIN32(ERROR_DIRECTORY) */
+        return S_OK;
     }
+    if (!(csidl & 0x8000 /* CSIDL_FLAG_CREATE */)) {
+        free(unix_p);
+        return (LONG)0x80070003u; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
+    }
+    ensure_dir(full_u8.c_str());
+    bool exists = unix_p && stat(unix_p, &st) == 0 && S_ISDIR(st.st_mode);
     free(unix_p);
-    return S_OK;
+    return exists ? S_OK : E_FAIL;
 }
 static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, DWORD f, LPCSTR subdir, LPSTR path)
 {
@@ -225,6 +241,7 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, D
     if (subdir) {
         size_t slen = 0;
         if (!tt_safe_strnlen(subdir, 1, MAX_PATH + 4, &slen)) return E_INVALIDARG;
+        if (slen == MAX_PATH + 4) return (LONG)0x800700CEu;
         if (slen > 0) {
             std::string tmp(subdir, slen);
             WCHAR *w = tt_acp2w(tmp.c_str(), -1);

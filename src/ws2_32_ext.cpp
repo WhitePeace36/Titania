@@ -692,15 +692,25 @@ int tt_ws2::fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len)
 {
     static const int list[4][3] = { { AF_INET, SOCK_STREAM, IPPROTO_TCP }, { AF_INET, SOCK_DGRAM, IPPROTO_UDP },
                                     { AF_INET6, SOCK_STREAM, IPPROTO_TCP }, { AF_INET6, SOCK_DGRAM, IPPROTO_UDP } };
+    if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    std::vector<int> protos;
+    if (want) {
+        for (size_t i = 0; i < 64; i++) {
+            if (!user_readable(want + i, sizeof(int))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+            int v = want[i];
+            if (!v) break;
+            protos.push_back(v);
+        }
+    }
     int n = 0; WSAPROTOCOL_INFOW_ tmp[4];
     for (auto &l : list) {
         bool ok = !want;
-        for (const int *p = want; p && *p; p++) if (*p == l[2]) ok = true;
+        for (int p : protos) if (p == l[2]) { ok = true; break; }
         if (ok) protocol_info(&tmp[n++], l[0], l[1], l[2]);
     }
     DWORD need = (DWORD)(n * sizeof(WSAPROTOCOL_INFOW_));
-    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    if (need && !user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     memcpy(buf, tmp, need);
     return n;
 }
@@ -723,7 +733,7 @@ static WINAPI int tt_WSCGetProviderPath(WS_GUID *id, WCHAR *path, int *len, int 
 WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_ *info)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (!info) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!info || !user_writable(info, sizeof *info)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     /* a new handle of the same socket in the target process (the handle broker for another one);
      * WSASocket(FROM_PROTOCOL_INFO) there takes it over. The socket lives until its last handle closes. */
     uint32_t v = 0;
@@ -735,7 +745,12 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
     } else {
         DWORD err = 0;
         v = tt_hbroker_put((pid_t)pid, (HANDLE)h, 0, false, &err);
-        if (!v) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no such (Titania) process */
+        if (!v) {
+            if (err == 4 /* ERROR_TOO_MANY_OPEN_FILES */) set_wsa(WSAEMFILE);
+            else if (err == 8 /* ERROR_NOT_ENOUGH_MEMORY */) set_wsa(WSAENOBUFS);
+            else set_wsa(WSAEINVAL);   /* no such / terminating (Titania) process */
+            return SOCKET_ERROR;
+        }
     }
     protocol_info(info, r.s->family, r.s->type, r.s->proto);
     info->dwProviderReserved = v;
