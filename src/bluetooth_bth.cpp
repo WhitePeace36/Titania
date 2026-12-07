@@ -1,0 +1,1197 @@
+/*
+ * Bluetooth & IrDA Control Panel Builtins (Topic 474):
+ *   - bluetoothapis.dll : 100% Wine .spec coverage (SDP parser, radio/device enum, auth reg, GATT, Bthp* helpers)
+ *   - bthprops.cpl      : 100% Wine .spec coverage (+ CPlApplet, shared Bluetooth* + SelectDevices/DisplayDeviceProperties)
+ *   - irprops.cpl       : 100% Wine .spec coverage (+ CPlApplet, legacy Bluetooth* exports)
+ */
+#include "titania.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+using HRESULT = LONG;
+
+constexpr DWORD ERR_FILE_NOT_FOUND_      = 2u;
+constexpr DWORD ERR_INSUFFICIENT_BUFFER_ = 122u;
+constexpr DWORD ERR_NO_MORE_ITEMS_       = 259u;
+constexpr DWORD ERR_NOT_FOUND_           = 1168u;
+constexpr DWORD ERR_CANCELLED_           = 1223u;
+constexpr DWORD ERR_NOT_SUPPORTED_       = 50u;
+constexpr HRESULT HR_E_INVALIDARG_       = (HRESULT)0x80070057u;
+constexpr HRESULT HR_E_HANDLE_           = (HRESULT)0x80070006u;
+constexpr HRESULT HR_E_POINTER_          = (HRESULT)0x80004003u;
+constexpr HRESULT HR_CLASS_NOT_AVAIL_    = (HRESULT)0x80040111u;
+
+/* ---- Windows-ABI Bluetooth Structures (verified against i686/x86_64 mingw headers) ---- */
+
+struct BLUETOOTH_FIND_RADIO_PARAMS_ {
+    DWORD dwSize;
+};
+static_assert(sizeof(BLUETOOTH_FIND_RADIO_PARAMS_) == 4);
+
+struct alignas(8) BLUETOOTH_ADDRESS_ {
+    union {
+        uint64_t ullLong;
+        BYTE     rgBytes[6];
+    };
+};
+static_assert(sizeof(BLUETOOTH_ADDRESS_) == 8);
+
+struct alignas(8) BLUETOOTH_RADIO_INFO_ {
+    DWORD              dwSize;
+    DWORD              pad0;
+    BLUETOOTH_ADDRESS_ address;
+    WCHAR              szName[248];
+    ULONG              ulClassofDevice;
+    USHORT             lmpSubversion;
+    USHORT             manufacturer;
+};
+static_assert(sizeof(BLUETOOTH_RADIO_INFO_) == 520);
+static_assert(offsetof(BLUETOOTH_RADIO_INFO_, address) == 8);
+
+struct BLUETOOTH_DEVICE_SEARCH_PARAMS_ {
+    DWORD  dwSize;
+    BOOL   fReturnAuthenticated;
+    BOOL   fReturnRemembered;
+    BOOL   fReturnUnknown;
+    BOOL   fReturnConnected;
+    BOOL   fIssueInquiry;
+    BYTE   cTimeoutMultiplier;
+    HANDLE hRadio;
+};
+
+struct SYSTEMTIME_BT_ {
+    WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+};
+
+struct alignas(8) BLUETOOTH_DEVICE_INFO_ {
+    DWORD              dwSize;
+    DWORD              pad0;
+    BLUETOOTH_ADDRESS_ Address;
+    ULONG              ulClassofDevice;
+    BOOL               fConnected;
+    BOOL               fRemembered;
+    BOOL               fAuthenticated;
+    SYSTEMTIME_BT_     stLastSeen;
+    SYSTEMTIME_BT_     stLastUsed;
+    WCHAR              szName[248];
+};
+static_assert(sizeof(BLUETOOTH_DEVICE_INFO_) == 560);
+static_assert(offsetof(BLUETOOTH_DEVICE_INFO_, Address) == 8);
+
+struct GUID_BT_ {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t  Data4[8];
+};
+static_assert(sizeof(GUID_BT_) == 16);
+
+enum : DWORD {
+    SDP_TYPE_NIL_         = 0x00,
+    SDP_TYPE_UINT_        = 0x01,
+    SDP_TYPE_INT_         = 0x02,
+    SDP_TYPE_UUID_        = 0x03,
+    SDP_TYPE_STRING_      = 0x04,
+    SDP_TYPE_BOOLEAN_     = 0x05,
+    SDP_TYPE_SEQUENCE_    = 0x06,
+    SDP_TYPE_ALTERNATIVE_ = 0x07,
+    SDP_TYPE_URL_         = 0x08,
+};
+
+enum : DWORD {
+    SDP_ST_NONE_    = 0x0000,
+    SDP_ST_UINT8_   = 0x0010,
+    SDP_ST_UINT16_  = 0x0110,
+    SDP_ST_UINT32_  = 0x0210,
+    SDP_ST_UINT64_  = 0x0310,
+    SDP_ST_UINT128_ = 0x0410,
+    SDP_ST_INT8_    = 0x0020,
+    SDP_ST_INT16_   = 0x0120,
+    SDP_ST_INT32_   = 0x0220,
+    SDP_ST_INT64_   = 0x0320,
+    SDP_ST_INT128_  = 0x0420,
+    SDP_ST_UUID16_  = 0x0130,
+    SDP_ST_UUID32_  = 0x0220,
+    SDP_ST_UUID128_ = 0x0430,
+};
+
+struct alignas(8) SDP_ELEMENT_DATA_ {
+    DWORD type;
+    DWORD specificType;
+    union {
+        struct { uint64_t LowPart; int64_t  HighPart; } int128;
+        int64_t  int64;
+        int32_t  int32;
+        int16_t  int16;
+        int8_t   int8;
+        struct { uint64_t LowPart; uint64_t HighPart; } uint128;
+        uint64_t uint64;
+        uint32_t uint32;
+        uint16_t uint16;
+        uint8_t  uint8;
+        uint8_t  booleanVal;
+        GUID_BT_ uuid128;
+        uint32_t uuid32;
+        uint16_t uuid16;
+        struct { BYTE *value; ULONG length; } seq;
+    } data;
+};
+static_assert(sizeof(SDP_ELEMENT_DATA_) == 24);
+static_assert(offsetof(SDP_ELEMENT_DATA_, data) == 8);
+
+struct SDP_STRING_TYPE_DATA_ {
+    USHORT encoding;
+    USHORT mibeNum;
+    USHORT attributeID;
+};
+
+struct AuthRegEntry {
+    void *callback = nullptr;
+    void *param = nullptr;
+    bool  ex = false;
+};
+
+struct BthState {
+    std::mutex mu;
+    uintptr_t next_auth = 0xB7A0001u;
+    std::unordered_map<HANDLE, AuthRegEntry> auth_regs;
+};
+BthState &bth_state() { static BthState s; return s; }
+
+static uint16_t read_be16(const BYTE *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+static uint32_t read_be32(const BYTE *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint64_t read_be64(const BYTE *p)
+{
+    return ((uint64_t)read_be32(p) << 32) | read_be32(p + 4);
+}
+
+/* Parse a single SDP data element; optionally returns total consumed bytes (header + payload). */
+static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT_DATA_ *out, ULONG *consumed_out)
+{
+    if (!stream || stream_len == 0 || !out) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(stream, 1)) return ERROR_INVALID_PARAMETER;
+
+    BYTE hdr = stream[0];
+    DWORD type = (DWORD)(hdr >> 3);
+    DWORD sdesc = (DWORD)(hdr & 0x07u);
+    ULONG hdr_len = 1;
+    ULONG payload_len = 0;
+
+    if (type == SDP_TYPE_NIL_) {
+        if (sdesc != 0) return ERROR_INVALID_PARAMETER;
+        payload_len = 0;
+    } else if (type == SDP_TYPE_UINT_ || type == SDP_TYPE_INT_) {
+        if (sdesc > 4) return ERROR_INVALID_PARAMETER;
+        payload_len = 1u << sdesc;
+    } else if (type == SDP_TYPE_UUID_) {
+        if (sdesc == 1) payload_len = 2;
+        else if (sdesc == 2) payload_len = 4;
+        else if (sdesc == 4) payload_len = 16;
+        else return ERROR_INVALID_PARAMETER;
+    } else if (type == SDP_TYPE_BOOLEAN_) {
+        if (sdesc != 0) return ERROR_INVALID_PARAMETER;
+        payload_len = 1;
+    } else if (type == SDP_TYPE_STRING_ || type == SDP_TYPE_SEQUENCE_ ||
+               type == SDP_TYPE_ALTERNATIVE_ || type == SDP_TYPE_URL_) {
+        if (sdesc == 5) {
+            if (stream_len < 2 || !tt_mem_readable(stream, 2)) return ERROR_INVALID_PARAMETER;
+            hdr_len = 2;
+            payload_len = stream[1];
+        } else if (sdesc == 6) {
+            if (stream_len < 3 || !tt_mem_readable(stream, 3)) return ERROR_INVALID_PARAMETER;
+            hdr_len = 3;
+            payload_len = read_be16(stream + 1);
+        } else if (sdesc == 7) {
+            if (stream_len < 5 || !tt_mem_readable(stream, 5)) return ERROR_INVALID_PARAMETER;
+            hdr_len = 5;
+            payload_len = read_be32(stream + 1);
+        } else {
+            return ERROR_INVALID_PARAMETER;
+        }
+    } else {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    if (payload_len > stream_len - hdr_len) return ERROR_INVALID_PARAMETER;
+    ULONG total = hdr_len + payload_len;
+    if (!tt_mem_readable(stream, total)) return ERROR_INVALID_PARAMETER;
+
+    const BYTE *val = stream + hdr_len;
+    SDP_ELEMENT_DATA_ d{};
+    d.type = type;
+    d.specificType = SDP_ST_NONE_;
+
+    switch (type) {
+    case SDP_TYPE_NIL_:
+        break;
+    case SDP_TYPE_UINT_:
+        if (payload_len == 1)      { d.specificType = SDP_ST_UINT8_;   d.data.uint8 = val[0]; }
+        else if (payload_len == 2) { d.specificType = SDP_ST_UINT16_;  d.data.uint16 = read_be16(val); }
+        else if (payload_len == 4) { d.specificType = SDP_ST_UINT32_;  d.data.uint32 = read_be32(val); }
+        else if (payload_len == 8) { d.specificType = SDP_ST_UINT64_;  d.data.uint64 = read_be64(val); }
+        else if (payload_len == 16) {
+            d.specificType = SDP_ST_UINT128_;
+            d.data.uint128.HighPart = read_be64(val);
+            d.data.uint128.LowPart  = read_be64(val + 8);
+        }
+        break;
+    case SDP_TYPE_INT_:
+        if (payload_len == 1)      { d.specificType = SDP_ST_INT8_;    d.data.int8 = (int8_t)val[0]; }
+        else if (payload_len == 2) { d.specificType = SDP_ST_INT16_;   d.data.int16 = (int16_t)read_be16(val); }
+        else if (payload_len == 4) { d.specificType = SDP_ST_INT32_;   d.data.int32 = (int32_t)read_be32(val); }
+        else if (payload_len == 8) { d.specificType = SDP_ST_INT64_;   d.data.int64 = (int64_t)read_be64(val); }
+        else if (payload_len == 16) {
+            d.specificType = SDP_ST_INT128_;
+            d.data.int128.HighPart = (int64_t)read_be64(val);
+            d.data.int128.LowPart  = read_be64(val + 8);
+        }
+        break;
+    case SDP_TYPE_UUID_:
+        if (payload_len == 2)      { d.specificType = SDP_ST_UUID16_;  d.data.uuid16 = read_be16(val); }
+        else if (payload_len == 4) { d.specificType = SDP_ST_UUID32_;  d.data.uuid32 = read_be32(val); }
+        else if (payload_len == 16) {
+            d.specificType = SDP_ST_UUID128_;
+            d.data.uuid128.Data1 = read_be32(val);
+            d.data.uuid128.Data2 = read_be16(val + 4);
+            d.data.uuid128.Data3 = read_be16(val + 6);
+            memcpy(d.data.uuid128.Data4, val + 8, 8);
+        }
+        break;
+    case SDP_TYPE_BOOLEAN_:
+        d.data.booleanVal = val[0] ? 1u : 0u;
+        break;
+    case SDP_TYPE_STRING_:
+    case SDP_TYPE_SEQUENCE_:
+    case SDP_TYPE_ALTERNATIVE_:
+    case SDP_TYPE_URL_:
+        d.data.seq.value = (BYTE *)val;
+        d.data.seq.length = payload_len;
+        break;
+    default:
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    *out = d;
+    if (consumed_out) *consumed_out = total;
+    return ERROR_SUCCESS;
+}
+
+/* ---- 1. Real SDP APIs ---- */
+
+static WINAPI DWORD tt_BluetoothSdpGetElementData(const BYTE *pSdpStream, ULONG cbSdpStreamLength, SDP_ELEMENT_DATA_ *pData)
+{
+    if (!pSdpStream || cbSdpStreamLength == 0 || !pData || !tt_mem_writable(pData, sizeof(*pData)))
+        return ERROR_INVALID_PARAMETER;
+    return parse_sdp_element(pSdpStream, cbSdpStreamLength, pData, nullptr);
+}
+
+static WINAPI DWORD tt_BluetoothSdpGetContainerElementData(const BYTE *pContainerStream, ULONG cbContainerLength,
+                                                           uintptr_t *pElement, SDP_ELEMENT_DATA_ *pData)
+{
+    if (!pContainerStream || cbContainerLength == 0 || !pElement || !pData ||
+        !tt_mem_writable(pElement, sizeof(*pElement)) || !tt_mem_writable(pData, sizeof(*pData)))
+        return ERROR_INVALID_PARAMETER;
+
+    const BYTE *base = pContainerStream;
+    const BYTE *end  = pContainerStream + cbContainerLength;
+    const BYTE *cur  = (*pElement == 0) ? base : (const BYTE *)(*pElement);
+    if (cur < base || cur > end) return ERROR_INVALID_PARAMETER;
+    if (cur == end) return ERR_NO_MORE_ITEMS_;
+
+    ULONG consumed = 0;
+    DWORD rc = parse_sdp_element(cur, (ULONG)(end - cur), pData, &consumed);
+    if (rc != ERROR_SUCCESS) return rc;
+    *pElement = (uintptr_t)(cur + consumed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_BluetoothSdpGetAttributeValue(const BYTE *pRecordStream, ULONG cbRecordLength,
+                                                     USHORT usAttributeId, SDP_ELEMENT_DATA_ *pAttributeData)
+{
+    if (!pRecordStream || cbRecordLength == 0 || !pAttributeData ||
+        !tt_mem_writable(pAttributeData, sizeof(*pAttributeData)))
+        return ERROR_INVALID_PARAMETER;
+
+    SDP_ELEMENT_DATA_ outer{};
+    ULONG outer_consumed = 0;
+    DWORD rc = parse_sdp_element(pRecordStream, cbRecordLength, &outer, &outer_consumed);
+    if (rc != ERROR_SUCCESS || outer.type != SDP_TYPE_SEQUENCE_) return ERROR_INVALID_PARAMETER;
+
+    const BYTE *cur = outer.data.seq.value;
+    ULONG rem = outer.data.seq.length;
+    while (rem > 0) {
+        SDP_ELEMENT_DATA_ id_el{}, val_el{};
+        ULONG c1 = 0, c2 = 0;
+        if (parse_sdp_element(cur, rem, &id_el, &c1) != ERROR_SUCCESS) return ERROR_INVALID_PARAMETER;
+        if (id_el.type != SDP_TYPE_UINT_ || id_el.specificType != SDP_ST_UINT16_) return ERROR_INVALID_PARAMETER;
+        cur += c1; rem -= c1;
+        if (rem == 0 || parse_sdp_element(cur, rem, &val_el, &c2) != ERROR_SUCCESS) return ERROR_INVALID_PARAMETER;
+        if (id_el.data.uint16 == usAttributeId) {
+            *pAttributeData = val_el;
+            return ERROR_SUCCESS;
+        }
+        cur += c2; rem -= c2;
+    }
+    return ERR_FILE_NOT_FOUND_;
+}
+
+using sdp_enum_cb_t = BOOL (WINAPI *)(ULONG uAttribId, BYTE *pValueStream, ULONG cbStreamSize, void *pvParam);
+
+static WINAPI BOOL tt_BluetoothSdpEnumAttributes(const BYTE *pSDPStream, ULONG cbStreamSize,
+                                                 sdp_enum_cb_t pfnCallback, void *pvParam)
+{
+    if (!pSDPStream || cbStreamSize == 0 || !pfnCallback) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    SDP_ELEMENT_DATA_ outer{};
+    ULONG outer_consumed = 0;
+    if (parse_sdp_element(pSDPStream, cbStreamSize, &outer, &outer_consumed) != ERROR_SUCCESS ||
+        outer.type != SDP_TYPE_SEQUENCE_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    const BYTE *cur = outer.data.seq.value;
+    ULONG rem = outer.data.seq.length;
+    while (rem > 0) {
+        SDP_ELEMENT_DATA_ id_el{}, val_el{};
+        ULONG c1 = 0, c2 = 0;
+        if (parse_sdp_element(cur, rem, &id_el, &c1) != ERROR_SUCCESS ||
+            id_el.type != SDP_TYPE_UINT_ || id_el.specificType != SDP_ST_UINT16_) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        cur += c1; rem -= c1;
+        if (rem == 0 || parse_sdp_element(cur, rem, &val_el, &c2) != ERROR_SUCCESS) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!pfnCallback(id_el.data.uint16, (BYTE *)cur, c2, pvParam)) break;
+        cur += c2; rem -= c2;
+    }
+    return TRUE;
+}
+
+static WINAPI DWORD tt_BluetoothSdpGetString(const BYTE *pRecordStream, ULONG cbRecordLength,
+                                             const SDP_STRING_TYPE_DATA_ *pStringData, USHORT usStringOffset,
+                                             WCHAR *pszString, ULONG *pcchStringLength)
+{
+    if (!pRecordStream || cbRecordLength == 0 || !pcchStringLength ||
+        !tt_mem_writable(pcchStringLength, sizeof(*pcchStringLength)))
+        return ERROR_INVALID_PARAMETER;
+    USHORT base_id = 0x0100u;
+    if (pStringData) {
+        if (!tt_mem_readable(pStringData, sizeof(*pStringData))) return ERROR_INVALID_PARAMETER;
+        base_id = pStringData->attributeID;
+    }
+    SDP_ELEMENT_DATA_ el{};
+    DWORD rc = tt_BluetoothSdpGetAttributeValue(pRecordStream, cbRecordLength, (USHORT)(base_id + usStringOffset), &el);
+    if (rc != ERROR_SUCCESS) return rc;
+    if (el.type != SDP_TYPE_STRING_) return ERROR_INVALID_PARAMETER;
+
+    int wneed = el.data.seq.length
+        ? tt_utf8_to_utf16((const char *)el.data.seq.value, (int)el.data.seq.length, nullptr, 0)
+        : 0;
+    if (wneed < 0) return ERROR_INVALID_PARAMETER;
+    ULONG need = (ULONG)wneed + 1u;
+    if (!pszString || *pcchStringLength < need) {
+        *pcchStringLength = need;
+        return ERR_INSUFFICIENT_BUFFER_;
+    }
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(pszString, wbytes))
+        return ERROR_INVALID_PARAMETER;
+    if (wneed > 0)
+        tt_utf8_to_utf16((const char *)el.data.seq.value, (int)el.data.seq.length, pszString, wneed);
+    pszString[wneed] = 0;
+    *pcchStringLength = need;
+    return ERROR_SUCCESS;
+}
+
+/* ---- 2. Radio & Device Enumeration (clean no-radio state) ---- */
+
+static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAMS_ *pbtfrp, HANDLE *phRadio)
+{
+    if (!pbtfrp || !phRadio || !tt_mem_readable(pbtfrp, sizeof(*pbtfrp)) ||
+        !tt_mem_writable(phRadio, sizeof(*phRadio)) || pbtfrp->dwSize != sizeof(*pbtfrp)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    *phRadio = nullptr;
+    tt_set_last_error(ERR_NO_MORE_ITEMS_);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_BluetoothFindNextRadio(HANDLE hFind, HANDLE *phRadio)
+{
+    if (phRadio && tt_mem_writable(phRadio, sizeof(*phRadio))) *phRadio = nullptr;
+    (void)hFind;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_BluetoothFindRadioClose(HANDLE hFind)
+{
+    (void)hFind;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_PARAMS_ *pbtsp,
+                                                 BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{
+    if (!pbtsp || !pbtdi || !tt_mem_readable(pbtsp, sizeof(*pbtsp)) ||
+        !tt_mem_writable(pbtdi, sizeof(*pbtdi)) ||
+        pbtsp->dwSize != sizeof(*pbtsp) || pbtdi->dwSize != sizeof(*pbtdi)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    tt_set_last_error(ERR_NO_MORE_ITEMS_);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_BluetoothFindNextDevice(HANDLE hFind, BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{
+    if (!pbtdi || !tt_mem_writable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    (void)hFind;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_BluetoothFindDeviceClose(HANDLE hFind)
+{
+    (void)hFind;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+static WINAPI DWORD tt_BluetoothGetRadioInfo(HANDLE hRadio, BLUETOOTH_RADIO_INFO_ *pRadioInfo)
+{
+    if (!pRadioInfo || !tt_mem_writable(pRadioInfo, sizeof(*pRadioInfo)) ||
+        pRadioInfo->dwSize != sizeof(*pRadioInfo))
+        return ERROR_INVALID_PARAMETER;
+    if (!hRadio) return ERROR_INVALID_HANDLE;
+    return ERROR_INVALID_HANDLE;
+}
+
+static WINAPI DWORD tt_BluetoothGetDeviceInfo(HANDLE hRadio, BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{
+    (void)hRadio;
+    if (!pbtdi || !tt_mem_writable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI BOOL tt_BluetoothIsConnectable(HANDLE hRadio) { (void)hRadio; return FALSE; }
+static WINAPI BOOL tt_BluetoothIsDiscoverable(HANDLE hRadio) { (void)hRadio; return FALSE; }
+static WINAPI BOOL tt_BluetoothEnableDiscovery(HANDLE hRadio, BOOL fEnabled) { (void)hRadio; (void)fEnabled; return FALSE; }
+static WINAPI BOOL tt_BluetoothEnableIncomingConnections(HANDLE hRadio, BOOL fEnabled) { (void)hRadio; (void)fEnabled; return FALSE; }
+
+static WINAPI DWORD tt_BluetoothRemoveDevice(const BLUETOOTH_ADDRESS_ *pAddress)
+{
+    if (!pAddress || !tt_mem_readable(pAddress, sizeof(*pAddress))) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothUpdateDeviceRecord(const BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{
+    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothDisconnectDevice(HANDLE hRadio, const BLUETOOTH_ADDRESS_ *pAddress)
+{
+    (void)hRadio;
+    if (!pAddress || !tt_mem_readable(pAddress, sizeof(*pAddress))) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI BOOL tt_BluetoothIsVersionAvailable(BYTE major_ver, BYTE minor_ver)
+{
+    return (major_ver < 2u || (major_ver == 2u && minor_ver <= 1u)) ? TRUE : FALSE;
+}
+
+static WINAPI DWORD tt_BluetoothAddressToString(const BLUETOOTH_ADDRESS_ *addr, WCHAR *buf, DWORD cch)
+{
+    if (!addr || !tt_mem_readable(addr, sizeof(*addr))) return ERROR_INVALID_PARAMETER;
+    if (!buf || cch < 18u) return ERR_INSUFFICIENT_BUFFER_;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return ERROR_INVALID_PARAMETER;
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr->rgBytes[5], addr->rgBytes[4], addr->rgBytes[3],
+             addr->rgBytes[2], addr->rgBytes[1], addr->rgBytes[0]);
+    for (int i = 0; i <= 17; i++) buf[i] = (WCHAR)(unsigned char)tmp[i];
+    return ERROR_SUCCESS;
+}
+
+/* ---- 3. Authentication Registration & Responses ---- */
+
+static WINAPI DWORD tt_BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE_INFO_ *pbtdi, HANDLE *phRegHandle,
+                                                          void *pfnCallback, void *pvParam)
+{
+    if (!phRegHandle || !tt_mem_writable(phRegHandle, sizeof(*phRegHandle)) || !pfnCallback)
+        return ERROR_INVALID_PARAMETER;
+    if (pbtdi && (!tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)))
+        return ERROR_INVALID_PARAMETER;
+    auto &st = bth_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    HANDLE h = (HANDLE)(st.next_auth++);
+    st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, false };
+    *phRegHandle = h;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVICE_INFO_ *pbtdi, HANDLE *phRegHandle,
+                                                            void *pfnCallback, void *pvParam)
+{
+    if (!phRegHandle || !tt_mem_writable(phRegHandle, sizeof(*phRegHandle)) || !pfnCallback)
+        return ERROR_INVALID_PARAMETER;
+    if (pbtdi && (!tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)))
+        return ERROR_INVALID_PARAMETER;
+    auto &st = bth_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    HANDLE h = (HANDLE)(st.next_auth++);
+    st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
+    *phRegHandle = h;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_BluetoothUnregisterAuthentication(HANDLE hRegHandle)
+{
+    auto &st = bth_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.auth_regs.erase(hRegHandle)) return TRUE;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+static WINAPI DWORD tt_BluetoothAuthenticateDevice(HANDLE hwndParent, HANDLE hRadio,
+                                                   BLUETOOTH_DEVICE_INFO_ *pbtdi, WCHAR *pszPasskey, ULONG ulPasskeyLength)
+{
+    (void)hwndParent; (void)hRadio; (void)pszPasskey; (void)ulPasskeyLength;
+    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_CANCELLED_;
+}
+
+static WINAPI DWORD tt_BluetoothAuthenticateDeviceEx(HANDLE hwndParent, HANDLE hRadio,
+                                                     BLUETOOTH_DEVICE_INFO_ *pbtdi, void *pbtOobData, DWORD authReq)
+{
+    (void)hwndParent; (void)hRadio; (void)pbtOobData; (void)authReq;
+    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_CANCELLED_;
+}
+
+static WINAPI DWORD tt_BluetoothAuthenticateMultipleDevices(HANDLE hwndParent, HANDLE hRadio,
+                                                            DWORD cDevices, BLUETOOTH_DEVICE_INFO_ *rgbtdi)
+{
+    (void)hwndParent; (void)hRadio;
+    if (cDevices == 0 || !rgbtdi) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cDevices, sizeof(BLUETOOTH_DEVICE_INFO_), &bytes) || !tt_mem_readable(rgbtdi, bytes))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_CANCELLED_;
+}
+
+static WINAPI DWORD tt_BluetoothAuthenticationAgent(void *a1, void *a2, void *a3, void *a4)
+{ (void)a1; (void)a2; (void)a3; (void)a4; return ERR_NOT_SUPPORTED_; }
+
+static WINAPI DWORD tt_BluetoothSendAuthenticationResponse(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi, WCHAR *pszPasskey)
+{
+    (void)hRadio; (void)pszPasskey;
+    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothSendAuthenticationResponseEx(HANDLE hRadio, void *pauthResponse)
+{
+    (void)hRadio;
+    if (!pauthResponse || !tt_mem_readable(pauthResponse, 16)) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+/* ---- 4. Services, UI, Browse/Class/Profile/Protocol Enumerations ---- */
+
+static WINAPI DWORD tt_BluetoothEnumerateInstalledServices(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi,
+                                                           DWORD *pcServices, GUID_BT_ *pGuidServices)
+{
+    (void)hRadio; (void)pGuidServices;
+    if (!pbtdi || !pcServices || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) ||
+        pbtdi->dwSize != sizeof(*pbtdi) || !tt_mem_writable(pcServices, sizeof(*pcServices)))
+        return ERROR_INVALID_PARAMETER;
+    *pcServices = 0;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothEnumerateInstalledServicesEx(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi,
+                                                             DWORD *pcServices, GUID_BT_ *pGuidServices)
+{ return tt_BluetoothEnumerateInstalledServices(hRadio, pbtdi, pcServices, pGuidServices); }
+
+static WINAPI DWORD tt_BluetoothEnumerateLocalServices(HANDLE hRadio, DWORD *pcServices, void *pServices)
+{
+    (void)hRadio; (void)pServices;
+    if (!pcServices || !tt_mem_writable(pcServices, sizeof(*pcServices))) return ERROR_INVALID_PARAMETER;
+    *pcServices = 0;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothGetLocalServiceInfo(HANDLE hRadio, const GUID_BT_ *pClassGuid, ULONG instance, void *pServiceInfo)
+{
+    (void)hRadio; (void)instance;
+    if (!pClassGuid || !tt_mem_readable(pClassGuid, sizeof(*pClassGuid)) ||
+        !pServiceInfo || !tt_mem_writable(pServiceInfo, 16))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothSetLocalServiceInfo(HANDLE hRadio, const GUID_BT_ *pClassGuid, ULONG instance, const void *pServiceInfo)
+{
+    (void)hRadio; (void)instance;
+    if (!pClassGuid || !tt_mem_readable(pClassGuid, sizeof(*pClassGuid)) ||
+        !pServiceInfo || !tt_mem_readable(pServiceInfo, 16))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_SUPPORTED_;
+}
+
+static WINAPI DWORD tt_BluetoothSetServiceState(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi,
+                                                const GUID_BT_ *pGuidService, DWORD dwServiceFlags)
+{
+    (void)hRadio; (void)dwServiceFlags;
+    if (!pbtdi || !pGuidService || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) ||
+        pbtdi->dwSize != sizeof(*pbtdi) || !tt_mem_readable(pGuidService, sizeof(*pGuidService)))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_BluetoothSetServiceStateEx(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi,
+                                                  const GUID_BT_ *pGuidService, DWORD dwServiceFlags, DWORD dwExtra)
+{
+    (void)dwExtra;
+    return tt_BluetoothSetServiceState(hRadio, pbtdi, pGuidService, dwServiceFlags);
+}
+
+static WINAPI DWORD tt_BluetoothGetServicePnpInstance(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return ERR_NOT_FOUND_; }
+
+static WINAPI HANDLE tt_BluetoothFindFirstBrowseGroup(void *a1, void *a2)
+{ (void)a1; (void)a2; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI BOOL   tt_BluetoothFindNextBrowseGroup(HANDLE h, void *a2)
+{ (void)h; (void)a2; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL   tt_BluetoothFindBrowseGroupClose(HANDLE h)
+{ (void)h; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static WINAPI HANDLE tt_BluetoothFindFirstClassId(void *a1, void *a2)
+{ (void)a1; (void)a2; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI BOOL   tt_BluetoothFindNextClassId(HANDLE h, void *a2)
+{ (void)h; (void)a2; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL   tt_BluetoothFindClassIdClose(HANDLE h)
+{ (void)h; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static WINAPI HANDLE tt_BluetoothFindFirstProfileDescriptor(void *a1, void *a2)
+{ (void)a1; (void)a2; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI BOOL   tt_BluetoothFindNextProfileDescriptor(HANDLE h, void *a2)
+{ (void)h; (void)a2; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL   tt_BluetoothFindProfileDescriptorClose(HANDLE h)
+{ (void)h; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static WINAPI HANDLE tt_BluetoothFindFirstProtocolDescriptorStack(void *a1, void *a2)
+{ (void)a1; (void)a2; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI BOOL   tt_BluetoothFindNextProtocolDescriptorStack(HANDLE h, void *a2)
+{ (void)h; (void)a2; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL   tt_BluetoothFindProtocolDescriptorStackClose(HANDLE h)
+{ (void)h; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static WINAPI HANDLE tt_BluetoothFindFirstProtocolEntry(void *a1, void *a2)
+{ (void)a1; (void)a2; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI BOOL   tt_BluetoothFindNextProtocolEntry(HANDLE h, void *a2)
+{ (void)h; (void)a2; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL   tt_BluetoothFindProtocolEntryClose(HANDLE h)
+{ (void)h; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static WINAPI HANDLE tt_BluetoothFindFirstService(void *a1, void *a2)
+{ (void)a1; (void)a2; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI HANDLE tt_BluetoothFindFirstServiceEx(void *a1, void *a2, void *a3)
+{ (void)a1; (void)a2; (void)a3; tt_set_last_error(ERR_NO_MORE_ITEMS_); return nullptr; }
+static WINAPI BOOL   tt_BluetoothFindNextService(HANDLE h, void *a2)
+{ (void)h; (void)a2; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL   tt_BluetoothFindServiceClose(HANDLE h)
+{ (void)h; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static WINAPI BOOL tt_BluetoothDisplayDeviceProperties(HANDLE hwndParent, BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{
+    (void)hwndParent;
+    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_BluetoothSelectDevices(void *pbtsdp)
+{
+    if (!pbtsdp || !tt_mem_writable(pbtsdp, 4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_BluetoothSelectDevicesFree(void *pbtsdp)
+{
+    if (!pbtsdp || !tt_mem_writable(pbtsdp, 4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI DWORD tt_BluetoothMapClassOfDeviceToImageIndex(ULONG cod) { (void)cod; return 0u; }
+static WINAPI DWORD tt_BluetoothMapClassOfDeviceToString(ULONG cod) { (void)cod; return 0u; }
+
+/* ---- 5. Bluetooth LE GATT APIs ---- */
+
+static WINAPI HRESULT tt_BluetoothGATTGetServices(HANDLE hDevice, USHORT ServicesBufferCount, void *ServicesBuffer,
+                                                  USHORT *ServicesBufferActual, ULONG Flags)
+{
+    (void)ServicesBufferCount; (void)ServicesBuffer; (void)Flags;
+    if (!ServicesBufferActual || !tt_mem_writable(ServicesBufferActual, sizeof(*ServicesBufferActual)))
+        return HR_E_INVALIDARG_;
+    *ServicesBufferActual = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTGetCharacteristics(HANDLE hDevice, void *Service, USHORT Count, void *Buffer,
+                                                         USHORT *Actual, ULONG Flags)
+{
+    (void)Service; (void)Count; (void)Buffer; (void)Flags;
+    if (!Actual || !tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
+    *Actual = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTGetCharacteristicValue(HANDLE hDevice, void *Characteristic, ULONG DataSize,
+                                                              void *ValueBuffer, USHORT *ValueSizeRequired, ULONG Flags)
+{
+    (void)Characteristic; (void)DataSize; (void)ValueBuffer; (void)Flags;
+    if (!ValueSizeRequired || !tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
+    *ValueSizeRequired = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTGetDescriptors(HANDLE hDevice, void *Characteristic, USHORT Count, void *Buffer,
+                                                     USHORT *Actual, ULONG Flags)
+{
+    (void)Characteristic; (void)Count; (void)Buffer; (void)Flags;
+    if (!Actual || !tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
+    *Actual = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTGetDescriptorValue(HANDLE hDevice, void *Descriptor, ULONG DataSize,
+                                                         void *ValueBuffer, USHORT *ValueSizeRequired, ULONG Flags)
+{
+    (void)Descriptor; (void)DataSize; (void)ValueBuffer; (void)Flags;
+    if (!ValueSizeRequired || !tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
+    *ValueSizeRequired = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTGetIncludedServices(HANDLE hDevice, void *ParentService, USHORT Count, void *Buffer,
+                                                          USHORT *Actual, ULONG Flags)
+{
+    (void)ParentService; (void)Count; (void)Buffer; (void)Flags;
+    if (!Actual || !tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
+    *Actual = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTSetCharacteristicValue(HANDLE hDevice, void *Characteristic, void *Value,
+                                                             uint64_t ReliableWriteContext, ULONG Flags)
+{
+    (void)Characteristic; (void)Value; (void)ReliableWriteContext; (void)Flags;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTSetDescriptorValue(HANDLE hDevice, void *Descriptor, void *Value, ULONG Flags)
+{
+    (void)Descriptor; (void)Value; (void)Flags;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTBeginReliableWrite(HANDLE hDevice, uint64_t *ReliableWriteContext, ULONG Flags)
+{
+    (void)Flags;
+    if (!ReliableWriteContext || !tt_mem_writable(ReliableWriteContext, sizeof(*ReliableWriteContext)))
+        return HR_E_INVALIDARG_;
+    *ReliableWriteContext = 0;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTEndReliableWrite(HANDLE hDevice, uint64_t ReliableWriteContext, ULONG Flags)
+{
+    (void)ReliableWriteContext; (void)Flags;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTAbortReliableWrite(HANDLE hDevice, uint64_t ReliableWriteContext, ULONG Flags)
+{
+    (void)ReliableWriteContext; (void)Flags;
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTRegisterEvent(HANDLE hService, DWORD EventType, void *EventParamIn,
+                                                    void *Callback, void *CallbackContext, HANDLE *pEventHandle, ULONG Flags)
+{
+    (void)EventType; (void)EventParamIn; (void)Callback; (void)CallbackContext; (void)Flags;
+    if (!pEventHandle || !tt_mem_writable(pEventHandle, sizeof(*pEventHandle))) return HR_E_INVALIDARG_;
+    *pEventHandle = nullptr;
+    if (!hService || hService == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_BluetoothGATTUnregisterEvent(HANDLE EventHandle, ULONG Flags)
+{
+    (void)Flags;
+    if (!EventHandle || EventHandle == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    return HR_E_HANDLE_;
+}
+
+/* ---- 6. Internal Bthp* & Utility Helpers ---- */
+
+static WINAPI DWORD tt_BthpCheckForUnsupportedGuid(const GUID_BT_ *g)
+{ return (g && tt_mem_readable(g, sizeof(*g))) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER; }
+static WINAPI DWORD tt_BthpCleanupBRDeviceNode(void *a1, void *a2) { (void)a1; (void)a2; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_BthpCleanupDeviceLocalServices(void *a1) { (void)a1; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_BthpCleanupDeviceRemoteServices(void *a1) { (void)a1; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_BthpCleanupLEDeviceNodes(void *a1, void *a2, void *a3, void *a4)
+{ (void)a1; (void)a2; (void)a3; (void)a4; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_BthpEnableAllServices(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{ (void)hRadio; (void)pbtdi; return ERR_NOT_FOUND_; }
+static WINAPI DWORD tt_BthpEnableConnectableAndDiscoverable(HANDLE hRadio, BOOL conn, BOOL disc)
+{ (void)hRadio; (void)conn; (void)disc; return ERR_NOT_SUPPORTED_; }
+static WINAPI DWORD tt_BthpEnableRadioSoftware(BOOL enable) { (void)enable; return ERR_NOT_SUPPORTED_; }
+static WINAPI DWORD tt_BthpFindPnpInfo(void *a1, void *a2, void *a3, void *a4)
+{ (void)a1; (void)a2; (void)a3; (void)a4; return ERR_NOT_FOUND_; }
+static WINAPI DWORD tt_BthpGATTCloseSession(HANDLE h, ULONG flags) { (void)h; (void)flags; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_BthpInnerRecord(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERR_NOT_FOUND_; }
+static WINAPI BOOL  tt_BthpIsBluetoothServiceRunning(void) { return FALSE; }
+static WINAPI BOOL  tt_BthpIsConnectableByDefault(void) { return FALSE; }
+static WINAPI BOOL  tt_BthpIsDiscoverable(HANDLE hRadio) { (void)hRadio; return FALSE; }
+static WINAPI BOOL  tt_BthpIsDiscoverableByDefault(void) { return FALSE; }
+static WINAPI DWORD tt_BthpIsRadioSoftwareEnabled(BOOL *enabled)
+{
+    if (!enabled || !tt_mem_writable(enabled, sizeof(*enabled))) return ERROR_INVALID_PARAMETER;
+    *enabled = FALSE;
+    return ERROR_SUCCESS;
+}
+static WINAPI BOOL tt_BthpIsTopOfServiceGroup(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return FALSE; }
+static WINAPI DWORD tt_BthpMapStatusToErr(NTSTATUS st)
+{
+    if (st == 0) return ERROR_SUCCESS;
+    if ((uint32_t)st == 0xC000000Du) return ERROR_INVALID_PARAMETER;
+    if ((uint32_t)st == 0xC0000008u) return ERROR_INVALID_HANDLE;
+    if ((uint32_t)st == 0xC00000BBu) return ERR_NOT_SUPPORTED_;
+    return ERR_NOT_FOUND_;
+}
+static WINAPI DWORD tt_BthpNextRecord(void *a1, void *a2) { (void)a1; (void)a2; return ERR_NO_MORE_ITEMS_; }
+static WINAPI DWORD tt_BthpRegisterForAuthentication(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return ERR_NOT_SUPPORTED_; }
+static WINAPI DWORD tt_BthpSetServiceState(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return ERR_NOT_FOUND_; }
+static WINAPI DWORD tt_BthpSetServiceStateEx(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9, void *a10)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; return ERR_NOT_FOUND_; }
+
+static WINAPI USHORT tt_BthpTranspose16Bits(USHORT v)
+{ return (USHORT)((v >> 8) | (v << 8)); }
+static WINAPI ULONG tt_BthpTranspose32Bits(ULONG v)
+{ return ((v >> 24) & 0xFFu) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | ((v << 24) & 0xFF000000u); }
+static WINAPI DWORD tt_BthpTransposeAndExtendBytes(const BYTE *src, BYTE *dst, DWORD len)
+{
+    if (!src || !dst || len == 0 || len > 64 || !tt_mem_readable(src, len) || !tt_mem_writable(dst, len))
+        return ERROR_INVALID_PARAMETER;
+    for (DWORD i = 0; i < len; i++) dst[i] = src[len - 1 - i];
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_FindNextOpenVCOMPort(DWORD *pPort)
+{
+    if (!pPort || !tt_mem_writable(pPort, sizeof(*pPort))) return ERROR_INVALID_PARAMETER;
+    *pPort = 0;
+    return ERR_NO_MORE_ITEMS_;
+}
+static WINAPI DWORD tt_InstallIncomingComPort(void *a1, void *a2) { (void)a1; (void)a2; return ERR_NOT_SUPPORTED_; }
+static WINAPI BOOL  tt_ShouldForceAuthentication(const BLUETOOTH_DEVICE_INFO_ *pbtdi) { (void)pbtdi; return FALSE; }
+
+static WINAPI HRESULT tt_bth_DllCanUnloadNow(void) { return 0 /* S_OK */; }
+static WINAPI HRESULT tt_bth_DllGetClassObject(const void *rclsid, const void *riid, void **ppv)
+{
+    (void)rclsid; (void)riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
+    *ppv = nullptr;
+    return HR_CLASS_NOT_AVAIL_;
+}
+
+static WINAPI LONG tt_bth_CPlApplet(HANDLE hwndCPl, UINT uMsg, LPARAM lParam1, LPARAM lParam2)
+{
+    (void)hwndCPl; (void)lParam1; (void)lParam2;
+    if (uMsg == 1u /* CPL_INIT */) return 1;
+    if (uMsg == 2u /* CPL_GETCOUNT */) return 0;
+    return 0;
+}
+
+} // anonymous namespace
+
+TT_EXPORTS("bluetoothapis", bluetoothapis_api,
+    TT_X(BluetoothAddressToString),
+    TT_X(BluetoothAuthenticateDeviceEx),
+    TT_X(BluetoothDisconnectDevice),
+    TT_X(BluetoothEnableDiscovery),
+    TT_X(BluetoothEnableIncomingConnections),
+    TT_X(BluetoothEnumerateInstalledServices),
+    TT_X(BluetoothEnumerateInstalledServicesEx),
+    TT_X(BluetoothEnumerateLocalServices),
+    TT_X(BluetoothFindBrowseGroupClose),
+    TT_X(BluetoothFindClassIdClose),
+    TT_X(BluetoothFindDeviceClose),
+    TT_X(BluetoothFindFirstBrowseGroup),
+    TT_X(BluetoothFindFirstClassId),
+    TT_X(BluetoothFindFirstDevice),
+    TT_X(BluetoothFindFirstProfileDescriptor),
+    TT_X(BluetoothFindFirstProtocolDescriptorStack),
+    TT_X(BluetoothFindFirstProtocolEntry),
+    TT_X(BluetoothFindFirstRadio),
+    TT_X(BluetoothFindFirstService),
+    TT_X(BluetoothFindFirstServiceEx),
+    TT_X(BluetoothFindNextBrowseGroup),
+    TT_X(BluetoothFindNextClassId),
+    TT_X(BluetoothFindNextDevice),
+    TT_X(BluetoothFindNextProfileDescriptor),
+    TT_X(BluetoothFindNextProtocolDescriptorStack),
+    TT_X(BluetoothFindNextProtocolEntry),
+    TT_X(BluetoothFindNextRadio),
+    TT_X(BluetoothFindNextService),
+    TT_X(BluetoothFindProfileDescriptorClose),
+    TT_X(BluetoothFindProtocolDescriptorStackClose),
+    TT_X(BluetoothFindProtocolEntryClose),
+    TT_X(BluetoothFindRadioClose),
+    TT_X(BluetoothFindServiceClose),
+    TT_X(BluetoothGATTAbortReliableWrite),
+    TT_X(BluetoothGATTBeginReliableWrite),
+    TT_X(BluetoothGATTEndReliableWrite),
+    TT_X(BluetoothGATTGetCharacteristicValue),
+    TT_X(BluetoothGATTGetCharacteristics),
+    TT_X(BluetoothGATTGetDescriptorValue),
+    TT_X(BluetoothGATTGetDescriptors),
+    TT_X(BluetoothGATTGetIncludedServices),
+    TT_X(BluetoothGATTGetServices),
+    TT_X(BluetoothGATTRegisterEvent),
+    TT_X(BluetoothGATTSetCharacteristicValue),
+    TT_X(BluetoothGATTSetDescriptorValue),
+    TT_X(BluetoothGATTUnregisterEvent),
+    TT_X(BluetoothGetDeviceInfo),
+    TT_X(BluetoothGetLocalServiceInfo),
+    TT_X(BluetoothGetRadioInfo),
+    TT_X(BluetoothGetServicePnpInstance),
+    TT_X(BluetoothIsConnectable),
+    TT_X(BluetoothIsDiscoverable),
+    TT_X(BluetoothIsVersionAvailable),
+    TT_X(BluetoothRegisterForAuthentication),
+    TT_X(BluetoothRegisterForAuthenticationEx),
+    TT_X(BluetoothRemoveDevice),
+    TT_X(BluetoothSdpEnumAttributes),
+    TT_X(BluetoothSdpGetAttributeValue),
+    TT_X(BluetoothSdpGetContainerElementData),
+    TT_X(BluetoothSdpGetElementData),
+    TT_X(BluetoothSdpGetString),
+    TT_X(BluetoothSendAuthenticationResponse),
+    TT_X(BluetoothSendAuthenticationResponseEx),
+    TT_X(BluetoothSetLocalServiceInfo),
+    TT_X(BluetoothSetServiceState),
+    TT_X(BluetoothSetServiceStateEx),
+    TT_X(BluetoothUnregisterAuthentication),
+    TT_X(BluetoothUpdateDeviceRecord),
+    TT_X(BthpCheckForUnsupportedGuid),
+    TT_X(BthpCleanupBRDeviceNode),
+    TT_X(BthpCleanupDeviceLocalServices),
+    TT_X(BthpCleanupDeviceRemoteServices),
+    TT_X(BthpCleanupLEDeviceNodes),
+    TT_X(BthpEnableAllServices),
+    TT_X(BthpEnableConnectableAndDiscoverable),
+    TT_X(BthpEnableRadioSoftware),
+    TT_X(BthpFindPnpInfo),
+    TT_X(BthpGATTCloseSession),
+    TT_X(BthpInnerRecord),
+    TT_X(BthpIsBluetoothServiceRunning),
+    TT_X(BthpIsConnectableByDefault),
+    TT_X(BthpIsDiscoverable),
+    TT_X(BthpIsDiscoverableByDefault),
+    TT_X(BthpIsRadioSoftwareEnabled),
+    TT_X(BthpIsTopOfServiceGroup),
+    TT_X(BthpMapStatusToErr),
+    TT_X(BthpNextRecord),
+    TT_X(BthpRegisterForAuthentication),
+    TT_X(BthpSetServiceState),
+    TT_X(BthpSetServiceStateEx),
+    TT_X(BthpTranspose16Bits),
+    TT_X(BthpTranspose32Bits),
+    TT_X(BthpTransposeAndExtendBytes),
+    { "DllCanUnloadNow", (void *)tt_bth_DllCanUnloadNow },
+    TT_X(FindNextOpenVCOMPort),
+    TT_X(InstallIncomingComPort),
+    TT_X(ShouldForceAuthentication)
+)
+
+TT_EXPORTS("bthprops.cpl", bthprops_cpl_api,
+    TT_X(BluetoothAddressToString),
+    TT_X(BluetoothAuthenticateDevice),
+    TT_X(BluetoothAuthenticateDeviceEx),
+    TT_X(BluetoothAuthenticateMultipleDevices),
+    TT_X(BluetoothAuthenticationAgent),
+    TT_X(BluetoothDisconnectDevice),
+    TT_X(BluetoothDisplayDeviceProperties),
+    TT_X(BluetoothEnableDiscovery),
+    TT_X(BluetoothEnableIncomingConnections),
+    TT_X(BluetoothEnumerateInstalledServices),
+    TT_X(BluetoothEnumerateInstalledServicesEx),
+    TT_X(BluetoothFindBrowseGroupClose),
+    TT_X(BluetoothFindClassIdClose),
+    TT_X(BluetoothFindDeviceClose),
+    TT_X(BluetoothFindFirstBrowseGroup),
+    TT_X(BluetoothFindFirstClassId),
+    TT_X(BluetoothFindFirstDevice),
+    TT_X(BluetoothFindFirstProfileDescriptor),
+    TT_X(BluetoothFindFirstProtocolDescriptorStack),
+    TT_X(BluetoothFindFirstProtocolEntry),
+    TT_X(BluetoothFindFirstRadio),
+    TT_X(BluetoothFindFirstService),
+    TT_X(BluetoothFindFirstServiceEx),
+    TT_X(BluetoothFindNextBrowseGroup),
+    TT_X(BluetoothFindNextClassId),
+    TT_X(BluetoothFindNextDevice),
+    TT_X(BluetoothFindNextProfileDescriptor),
+    TT_X(BluetoothFindNextProtocolDescriptorStack),
+    TT_X(BluetoothFindNextProtocolEntry),
+    TT_X(BluetoothFindNextRadio),
+    TT_X(BluetoothFindNextService),
+    TT_X(BluetoothFindProfileDescriptorClose),
+    TT_X(BluetoothFindProtocolDescriptorStackClose),
+    TT_X(BluetoothFindProtocolEntryClose),
+    TT_X(BluetoothFindRadioClose),
+    TT_X(BluetoothFindServiceClose),
+    TT_X(BluetoothGetDeviceInfo),
+    TT_X(BluetoothGetRadioInfo),
+    TT_X(BluetoothIsConnectable),
+    TT_X(BluetoothIsDiscoverable),
+    TT_X(BluetoothIsVersionAvailable),
+    TT_X(BluetoothMapClassOfDeviceToImageIndex),
+    TT_X(BluetoothMapClassOfDeviceToString),
+    TT_X(BluetoothRegisterForAuthentication),
+    TT_X(BluetoothRegisterForAuthenticationEx),
+    TT_X(BluetoothRemoveDevice),
+    TT_X(BluetoothSdpEnumAttributes),
+    TT_X(BluetoothSdpGetAttributeValue),
+    TT_X(BluetoothSdpGetContainerElementData),
+    TT_X(BluetoothSdpGetElementData),
+    TT_X(BluetoothSdpGetString),
+    TT_X(BluetoothSelectDevices),
+    TT_X(BluetoothSelectDevicesFree),
+    TT_X(BluetoothSendAuthenticationResponse),
+    TT_X(BluetoothSendAuthenticationResponseEx),
+    TT_X(BluetoothSetLocalServiceInfo),
+    TT_X(BluetoothSetServiceState),
+    TT_X(BluetoothUnregisterAuthentication),
+    TT_X(BluetoothUpdateDeviceRecord),
+    TT_X(BthpEnableAllServices),
+    TT_X(BthpFindPnpInfo),
+    TT_X(BthpMapStatusToErr),
+    { "CPlApplet",        (void *)tt_bth_CPlApplet },
+    { "DllCanUnloadNow",  (void *)tt_bth_DllCanUnloadNow },
+    { "DllGetClassObject",(void *)tt_bth_DllGetClassObject }
+)
+
+TT_EXPORTS("irprops.cpl", irprops_cpl_api,
+    TT_X(BluetoothAuthenticateDevice),
+    TT_X(BluetoothAuthenticateMultipleDevices),
+    TT_X(BluetoothAuthenticationAgent),
+    TT_X(BluetoothDisconnectDevice),
+    TT_X(BluetoothDisplayDeviceProperties),
+    TT_X(BluetoothEnableDiscovery),
+    TT_X(BluetoothEnableIncomingConnections),
+    TT_X(BluetoothEnumerateInstalledServices),
+    TT_X(BluetoothFindBrowseGroupClose),
+    TT_X(BluetoothFindClassIdClose),
+    TT_X(BluetoothFindDeviceClose),
+    TT_X(BluetoothFindFirstBrowseGroup),
+    TT_X(BluetoothFindFirstClassId),
+    TT_X(BluetoothFindFirstDevice),
+    TT_X(BluetoothFindFirstProfileDescriptor),
+    TT_X(BluetoothFindFirstProtocolDescriptorStack),
+    TT_X(BluetoothFindFirstProtocolEntry),
+    TT_X(BluetoothFindFirstRadio),
+    TT_X(BluetoothFindFirstService),
+    TT_X(BluetoothFindNextBrowseGroup),
+    TT_X(BluetoothFindNextClassId),
+    TT_X(BluetoothFindNextDevice),
+    TT_X(BluetoothFindNextProfileDescriptor),
+    TT_X(BluetoothFindNextProtocolDescriptorStack),
+    TT_X(BluetoothFindNextProtocolEntry),
+    TT_X(BluetoothFindNextRadio),
+    TT_X(BluetoothFindNextService),
+    TT_X(BluetoothFindProfileDescriptorClose),
+    TT_X(BluetoothFindProtocolDescriptorStackClose),
+    TT_X(BluetoothFindProtocolEntryClose),
+    TT_X(BluetoothFindRadioClose),
+    TT_X(BluetoothFindServiceClose),
+    TT_X(BluetoothGetDeviceInfo),
+    TT_X(BluetoothGetRadioInfo),
+    TT_X(BluetoothIsConnectable),
+    TT_X(BluetoothIsDiscoverable),
+    TT_X(BluetoothMapClassOfDeviceToImageIndex),
+    TT_X(BluetoothMapClassOfDeviceToString),
+    TT_X(BluetoothRegisterForAuthentication),
+    TT_X(BluetoothRemoveDevice),
+    TT_X(BluetoothSdpEnumAttributes),
+    TT_X(BluetoothSdpGetAttributeValue),
+    TT_X(BluetoothSdpGetContainerElementData),
+    TT_X(BluetoothSdpGetElementData),
+    TT_X(BluetoothSdpGetString),
+    TT_X(BluetoothSelectDevices),
+    TT_X(BluetoothSelectDevicesFree),
+    TT_X(BluetoothSendAuthenticationResponse),
+    TT_X(BluetoothSetServiceState),
+    TT_X(BluetoothUnregisterAuthentication),
+    TT_X(BluetoothUpdateDeviceRecord),
+    { "CPlApplet", (void *)tt_bth_CPlApplet }
+)

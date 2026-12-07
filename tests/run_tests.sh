@@ -1738,6 +1738,7 @@ run "p3_ui_core_446 (msftedit/riched20 CreateTextServices + IIDs, user32 112, gd
 run "p3_com_oleaut_451 (oleaut32 270 REAL-Wine closure: VARIANT matrix/arith/dec/cy/format/udate/font/picture/CreateDispTypeInfo/CreateTypeLib2 + 10 COM satellite DLLs)" "P3_COM_OLEAUT_451 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_com_oleaut_451.exe
 run "p3_kernel_453 (kernelbase + kernel32 + sechost REAL-Wine closure: AWE physical pages, VM/Heap/FromApp, aux counters, TZ Ex, DeriveCapabilitySidsFromName, Resource EnumEx/UpdateResource, NLS/MUI, volumes/DOS devices/transacted/backup/mailslots, console aliases/ConPTY, UMS, tape, thunks, sechost I_Sc*)" "P3_KERNEL_453 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_kernel_453.exe
 run "eat_sparse_p0_467 (12 P0 Security/Device/COM satellites 100% Wine .spec EAT closure: cfgmgr32 Dev*/SwDevice*/CM_*, coml2 Stg*, oleacc IID/Proxy/Acc*, mpr pwcache/WNet*, dbgeng, amsi Uac*, slc/sppc SAM/SLp*, wintrust WVTAsn1/WTHelper/CI, tdh, wevtapi, authz)" "EAT_SPARSE_P0_467 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p0_467.exe
+run "wine_impl_sec_bt_snmp_474 (19 DLLs 100% Wine .spec closure: ntdsapi/davclnt/kerberos/msv1_0/scardsvr + bluetoothapis/bthprops.cpl/irprops.cpl + snmpapi/wsnmp32/inetmib1/mgmtapi/wsdapi/clusapi/ndfapi/query/mprapi/msports/traffic)" "WINE_IMPL_SEC_BT_SNMP_474 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wine_impl_sec_bt_snmp_474.exe
 par_group msi
 #@ wixl
 if want wixl; then

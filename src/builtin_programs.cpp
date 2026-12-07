@@ -102,6 +102,9 @@ const char *const image_dlls[] = {
     "cryptdll", "winnls32", "rtutils", "mscat32", "pidgen", "atmlib", "winbrand", "wiaservc",
     "twaindsm", "twain_32", "srvsvc", "pstorec", "joy.cpl", "desk.cpl", "connect", "appwiz.cpl",
     "aclui", "acledit",
+    "bluetoothapis", "bthprops.cpl", "irprops.cpl",
+    "snmpapi", "wsnmp32", "inetmib1", "mgmtapi", "wsdapi",
+    "clusapi", "ndfapi", "query", "mprapi", "msports", "traffic",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };

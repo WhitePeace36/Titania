@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include <arpa/inet.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <vector>
 
 namespace {
+using HRESULT = LONG;
 
 /* ---- Shared string & memory helpers ---- */
 static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t max_chars = 4096)
@@ -1456,8 +1458,31 @@ struct DsAllocState {
     std::mutex mu;
     std::unordered_set<void *> spn_allocs;
     std::unordered_set<void *> res_allocs;
+    std::unordered_set<void *> cred_allocs;
 };
 DsAllocState &ds_alloc_state() { static DsAllocState s; return s; }
+
+struct SEC_WINNT_AUTH_IDENTITY_W_DS_ {
+    WCHAR *User;
+    ULONG  UserLength;
+    WCHAR *Domain;
+    ULONG  DomainLength;
+    WCHAR *Password;
+    ULONG  PasswordLength;
+    ULONG  Flags;
+};
+
+struct GUID_DS_ {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t  Data4[8];
+};
+static_assert(sizeof(GUID_DS_) == 16);
+
+constexpr DWORD DS_MANGLE_UNKNOWN_                = 0u;
+constexpr DWORD DS_MANGLE_OBJECT_RDN_FOR_DELETION_      = 1u;
+constexpr DWORD DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT_ = 2u;
 
 static bool is_ip_literal_u16(const std::u16string &s)
 {
@@ -1928,6 +1953,1138 @@ static void ds_free_name_result_ptr(void *p)
 static WINAPI void tt_DsFreeNameResultW(DS_NAME_RESULTW_ *pResult) { ds_free_name_result_ptr(pResult); }
 static WINAPI void tt_DsFreeNameResultA(DS_NAME_RESULTA_ *pResult) { ds_free_name_result_ptr(pResult); }
 
+/* ---- Additional ntdsapi.dll exports (96/96 Wine .spec closure) ---- */
+
+static WINAPI DWORD tt_DsBindWithCredW(const WCHAR *controller, const WCHAR *domain, void *auth_ident, HANDLE *phDS)
+{
+    (void)auth_ident;
+    return tt_DsBindW(controller, domain, phDS);
+}
+
+static WINAPI DWORD tt_DsBindWithCredA(const char *controller, const char *domain, void *auth_ident, HANDLE *phDS)
+{
+    (void)auth_ident;
+    return tt_DsBindA(controller, domain, phDS);
+}
+
+static WINAPI DWORD tt_DsBindWithSpnW(const WCHAR *controller, const WCHAR *domain, void *auth_ident,
+                                       const WCHAR *spn, HANDLE *phDS)
+{
+    std::u16string spn_s;
+    if (!read_wstr_u16(spn, spn_s, 1024)) return ERROR_INVALID_PARAMETER;
+    (void)auth_ident;
+    return tt_DsBindW(controller, domain, phDS);
+}
+
+static WINAPI DWORD tt_DsBindWithSpnA(const char *controller, const char *domain, void *auth_ident,
+                                       const char *spn, HANDLE *phDS)
+{
+    std::string spn_s;
+    if (!read_astr_std(spn, spn_s, 1024)) return ERROR_INVALID_PARAMETER;
+    (void)auth_ident;
+    return tt_DsBindA(controller, domain, phDS);
+}
+
+static WINAPI DWORD tt_DsClientMakeSpnForTargetServerA(const char *svc_class, const char *svc_name,
+                                                       DWORD *buflen, char *buf)
+{
+    if (!svc_class || !svc_name || !buflen || !tt_mem_writable(buflen, sizeof(*buflen)))
+        return ERROR_INVALID_PARAMETER;
+    std::string cls, name;
+    if (!read_astr_std(svc_class, cls, 1024) || !read_astr_std(svc_name, name, 1024))
+        return ERROR_INVALID_PARAMETER;
+    if (cls.empty() || cls.find('/') != std::string::npos || name.empty())
+        return ERROR_INVALID_PARAMETER;
+
+    std::string out = cls + "/" + name;
+    DWORD need = (DWORD)(out.size() + 1);
+    if (!buf || *buflen < need) {
+        *buflen = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    if (!tt_mem_writable(buf, need)) return ERROR_INVALID_PARAMETER;
+    memcpy(buf, out.c_str(), need);
+    *buflen = need;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsGetSpnW(DWORD svc_type, const WCHAR *svc_class, const WCHAR *svc_name, USHORT inst_port,
+                                 USHORT n_inst, const WCHAR **inst_names, const USHORT *inst_ports,
+                                 DWORD *pcSpn, WCHAR ***ppszSpn)
+{
+    if (!svc_class || !pcSpn || !ppszSpn || !tt_mem_writable(pcSpn, sizeof(*pcSpn)) ||
+        !tt_mem_writable(ppszSpn, sizeof(*ppszSpn)))
+        return ERROR_INVALID_PARAMETER;
+    *pcSpn = 0;
+    *ppszSpn = nullptr;
+    if (svc_type > 5) return ERROR_INVALID_PARAMETER;
+    std::u16string cls, sname;
+    if (!read_wstr_u16(svc_class, cls, 512) || has_slash_or_empty(cls)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(svc_name, sname, 512)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string host = sname;
+    if (host.empty()) {
+        WCHAR hbuf[256] = {};
+        DWORD hlen = 256;
+        using gcnw_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
+        auto pGCN = (gcnw_t)tt_builtin_lookup("kernel32", "GetComputerNameW");
+        if (pGCN && pGCN(hbuf, &hlen) && hlen > 0) host.assign((const char16_t *)hbuf, hlen);
+        else host = u"LOCALHOST";
+    }
+
+    std::vector<WCHAR> cls_z(cls.begin(), cls.end()); cls_z.push_back(0);
+    std::vector<WCHAR> host_z(host.begin(), host.end()); host_z.push_back(0);
+
+    std::vector<std::u16string> spns;
+    auto make_one = [&](const WCHAR *inst_ptr, USHORT port) {
+        DWORD len = 0;
+        tt_DsMakeSpnW(cls_z.data(), host_z.data(), inst_ptr, port, nullptr, &len, nullptr);
+        if (len > 0) {
+            std::vector<WCHAR> w(len);
+            if (tt_DsMakeSpnW(cls_z.data(), host_z.data(), inst_ptr, port, nullptr, &len, w.data()) == ERROR_SUCCESS && len > 0)
+                spns.emplace_back((const char16_t *)w.data(), len - 1);
+        }
+    };
+
+    if (n_inst > 0) {
+        if (n_inst > 256) return ERROR_INVALID_PARAMETER;
+        if (inst_names && !tt_mem_readable(inst_names, n_inst * sizeof(WCHAR *))) return ERROR_INVALID_PARAMETER;
+        if (inst_ports && !tt_mem_readable(inst_ports, n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
+        for (USHORT i = 0; i < n_inst; i++) {
+            std::u16string inst;
+            if (inst_names && inst_names[i] && !read_wstr_u16(inst_names[i], inst, 512))
+                return ERROR_INVALID_PARAMETER;
+            std::vector<WCHAR> inst_z(inst.begin(), inst.end()); inst_z.push_back(0);
+            USHORT port = inst_ports ? inst_ports[i] : inst_port;
+            make_one(inst.empty() ? nullptr : inst_z.data(), port);
+        }
+    } else {
+        make_one(nullptr, inst_port);
+    }
+
+    if (spns.empty()) return ERROR_INVALID_PARAMETER;
+    size_t ptrs_sz = 0, total = 0;
+    if (!tt::checked_mul(spns.size(), sizeof(WCHAR *), &ptrs_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+    total = ptrs_sz;
+    for (const auto &s : spns) {
+        size_t b = 0;
+        if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &b) || !tt::checked_add(total, b, &total))
+            return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    BYTE *blk = (BYTE *)calloc(1, total);
+    if (!blk) return ERROR_NOT_ENOUGH_MEMORY;
+    WCHAR **arr = (WCHAR **)blk;
+    WCHAR *p = (WCHAR *)(blk + ptrs_sz);
+    for (size_t i = 0; i < spns.size(); i++) {
+        arr[i] = p;
+        memcpy(p, spns[i].data(), spns[i].size() * sizeof(WCHAR));
+        p[spns[i].size()] = 0;
+        p += spns[i].size() + 1;
+    }
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        ds.spn_allocs.insert(arr);
+    }
+    *pcSpn = (DWORD)spns.size();
+    *ppszSpn = arr;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI void tt_DsFreeSpnArrayW(DWORD cSpn, WCHAR **rpszSpn)
+{
+    tt_DsFreeSpnArrayA(cSpn, (char **)rpszSpn);
+}
+
+static bool write_u16_part(const std::u16string &val, DWORD *pcLen, WCHAR *buf, bool &overflow)
+{
+    if (!pcLen) return true;
+    if (!tt_mem_writable(pcLen, sizeof(*pcLen))) return false;
+    DWORD need = (DWORD)(val.size() + 1);
+    if (!buf || *pcLen < need) {
+        *pcLen = need;
+        overflow = true;
+        return true;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return false;
+    if (!val.empty()) memcpy(buf, val.data(), val.size() * sizeof(WCHAR));
+    buf[val.size()] = 0;
+    *pcLen = need;
+    return true;
+}
+
+static bool write_a_part(const std::string &val, DWORD *pcLen, char *buf, bool &overflow)
+{
+    if (!pcLen) return true;
+    if (!tt_mem_writable(pcLen, sizeof(*pcLen))) return false;
+    DWORD need = (DWORD)(val.size() + 1);
+    if (!buf || *pcLen < need) {
+        *pcLen = need;
+        overflow = true;
+        return true;
+    }
+    if (!tt_mem_writable(buf, need)) return false;
+    memcpy(buf, val.c_str(), need);
+    *pcLen = need;
+    return true;
+}
+
+static bool parse_spn_u16(const std::u16string &spn, std::u16string &cls, std::u16string &inst,
+                          USHORT &port, std::u16string &svc)
+{
+    size_t s1 = spn.find(u'/');
+    if (s1 == std::u16string::npos || s1 == 0 || s1 + 1 >= spn.size()) return false;
+    cls = spn.substr(0, s1);
+    size_t s2 = spn.find(u'/', s1 + 1);
+    std::u16string hostport = (s2 == std::u16string::npos) ? spn.substr(s1 + 1) : spn.substr(s1 + 1, s2 - (s1 + 1));
+    if (hostport.empty()) return false;
+    port = 0;
+    size_t colon = hostport.rfind(u':');
+    if (colon != std::u16string::npos && hostport.find(u']') == std::u16string::npos) {
+        std::u16string pstr = hostport.substr(colon + 1);
+        uint32_t pv = 0;
+        bool ok_p = !pstr.empty();
+        for (char16_t ch : pstr) {
+            if (ch < u'0' || ch > u'9') { ok_p = false; break; }
+            pv = pv * 10u + (uint32_t)(ch - u'0');
+            if (pv > 65535u) { ok_p = false; break; }
+        }
+        if (ok_p) {
+            port = (USHORT)pv;
+            hostport = hostport.substr(0, colon);
+        }
+    }
+    if (hostport.empty()) return false;
+    if (s2 == std::u16string::npos) {
+        inst = hostport;
+        svc = hostport;
+    } else {
+        inst = hostport;
+        svc = spn.substr(s2 + 1);
+        if (svc.empty()) return false;
+    }
+    return true;
+}
+
+static WINAPI DWORD tt_DsCrackSpn2W(const WCHAR *pszSpn, DWORD cSpn,
+                                    DWORD *pcServiceClass, WCHAR *ServiceClass,
+                                    DWORD *pcServiceName, WCHAR *ServiceName,
+                                    DWORD *pcInstanceName, WCHAR *InstanceName,
+                                    USHORT *pInstancePort)
+{
+    if (!pszSpn || cSpn == 0 || cSpn > 4096) return ERROR_INVALID_PARAMETER;
+    size_t rbytes = 0;
+    if (!tt::checked_mul((size_t)cSpn, sizeof(WCHAR), &rbytes) || !tt_mem_readable(pszSpn, rbytes))
+        return ERROR_INVALID_PARAMETER;
+    if (pInstancePort && !tt_mem_writable(pInstancePort, sizeof(*pInstancePort)))
+        return ERROR_INVALID_PARAMETER;
+    size_t actual = 0;
+    while (actual < cSpn && pszSpn[actual] != 0) actual++;
+    std::u16string spn((const char16_t *)pszSpn, actual);
+    std::u16string cls, inst, svc;
+    USHORT port = 0;
+    if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
+
+    bool overflow = false;
+    if (!write_u16_part(cls, pcServiceClass, ServiceClass, overflow) ||
+        !write_u16_part(svc, pcServiceName, ServiceName, overflow) ||
+        !write_u16_part(inst, pcInstanceName, InstanceName, overflow))
+        return ERROR_INVALID_PARAMETER;
+    if (pInstancePort) *pInstancePort = port;
+    return overflow ? ERR_BUFFER_OVERFLOW_ : ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsCrackSpnW(const WCHAR *pszSpn,
+                                   DWORD *pcServiceClass, WCHAR *ServiceClass,
+                                   DWORD *pcServiceName, WCHAR *ServiceName,
+                                   DWORD *pcInstanceName, WCHAR *InstanceName,
+                                   USHORT *pInstancePort)
+{
+    if (!pszSpn) return ERROR_INVALID_PARAMETER;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pszSpn, 4096, &n) || n == 0 || n >= 4096) return ERROR_INVALID_PARAMETER;
+    return tt_DsCrackSpn2W(pszSpn, (DWORD)n, pcServiceClass, ServiceClass,
+                           pcServiceName, ServiceName, pcInstanceName, InstanceName, pInstancePort);
+}
+
+static WINAPI DWORD tt_DsCrackSpn2A(const char *pszSpn, DWORD cSpn,
+                                    DWORD *pcServiceClass, char *ServiceClass,
+                                    DWORD *pcServiceName, char *ServiceName,
+                                    DWORD *pcInstanceName, char *InstanceName,
+                                    USHORT *pInstancePort)
+{
+    if (!pszSpn || cSpn == 0 || cSpn > 4096 || !tt_mem_readable(pszSpn, cSpn))
+        return ERROR_INVALID_PARAMETER;
+    if (pInstancePort && !tt_mem_writable(pInstancePort, sizeof(*pInstancePort)))
+        return ERROR_INVALID_PARAMETER;
+    size_t actual = 0;
+    while (actual < cSpn && pszSpn[actual] != 0) actual++;
+    std::u16string spn = acp_to_u16(std::string(pszSpn, actual));
+    std::u16string cls, inst, svc;
+    USHORT port = 0;
+    if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
+
+    bool overflow = false;
+    if (!write_a_part(u16_to_acp(cls), pcServiceClass, ServiceClass, overflow) ||
+        !write_a_part(u16_to_acp(svc), pcServiceName, ServiceName, overflow) ||
+        !write_a_part(u16_to_acp(inst), pcInstanceName, InstanceName, overflow))
+        return ERROR_INVALID_PARAMETER;
+    if (pInstancePort) *pInstancePort = port;
+    return overflow ? ERR_BUFFER_OVERFLOW_ : ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsCrackSpnA(const char *pszSpn,
+                                   DWORD *pcServiceClass, char *ServiceClass,
+                                   DWORD *pcServiceName, char *ServiceName,
+                                   DWORD *pcInstanceName, char *InstanceName,
+                                   USHORT *pInstancePort)
+{
+    if (!pszSpn) return ERROR_INVALID_PARAMETER;
+    size_t n = 0;
+    if (!tt_safe_strnlen(pszSpn, 1, 4096, &n) || n == 0 || n >= 4096) return ERROR_INVALID_PARAMETER;
+    return tt_DsCrackSpn2A(pszSpn, (DWORD)n, pcServiceClass, ServiceClass,
+                           pcServiceName, ServiceName, pcInstanceName, InstanceName, pInstancePort);
+}
+
+static WINAPI DWORD tt_DsCrackSpn3W(const WCHAR *pszHostSpn, DWORD cHostSpn,
+                                    DWORD *pcHostName, WCHAR *HostName,
+                                    DWORD *pcInstanceName, WCHAR *InstanceName,
+                                    USHORT *pPortNumber,
+                                    DWORD *pcDomainName, WCHAR *DomainName,
+                                    DWORD *pcRealmName, WCHAR *RealmName)
+{
+    if (!pszHostSpn || cHostSpn == 0 || cHostSpn > 4096) return ERROR_INVALID_PARAMETER;
+    size_t rbytes = 0;
+    if (!tt::checked_mul((size_t)cHostSpn, sizeof(WCHAR), &rbytes) || !tt_mem_readable(pszHostSpn, rbytes))
+        return ERROR_INVALID_PARAMETER;
+    if (pPortNumber && !tt_mem_writable(pPortNumber, sizeof(*pPortNumber)))
+        return ERROR_INVALID_PARAMETER;
+    size_t actual = 0;
+    while (actual < cHostSpn && pszHostSpn[actual] != 0) actual++;
+    std::u16string spn((const char16_t *)pszHostSpn, actual);
+    std::u16string cls, inst, svc, domain, realm;
+    USHORT port = 0;
+    if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
+    size_t slash = svc.find(u'/');
+    if (slash != std::u16string::npos) {
+        domain = svc.substr(0, slash);
+        realm = svc.substr(slash + 1);
+    } else {
+        size_t dot = inst.find(u'.');
+        if (dot != std::u16string::npos && dot + 1 < inst.size()) domain = inst.substr(dot + 1);
+    }
+    bool overflow = false;
+    if (!write_u16_part(cls, pcHostName, HostName, overflow) ||
+        !write_u16_part(inst, pcInstanceName, InstanceName, overflow) ||
+        !write_u16_part(domain, pcDomainName, DomainName, overflow) ||
+        !write_u16_part(realm, pcRealmName, RealmName, overflow))
+        return ERROR_INVALID_PARAMETER;
+    if (pPortNumber) *pPortNumber = port;
+    return overflow ? ERR_BUFFER_OVERFLOW_ : ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR *Domain,
+                                                  const WCHAR *Password, void **pAuthIdentity)
+{
+    if (!pAuthIdentity || !tt_mem_writable(pAuthIdentity, sizeof(*pAuthIdentity)))
+        return ERROR_INVALID_PARAMETER;
+    *pAuthIdentity = nullptr;
+    std::u16string u, d, p;
+    if (!read_wstr_u16(User, u, 1024) || !read_wstr_u16(Domain, d, 1024) || !read_wstr_u16(Password, p, 1024))
+        return ERROR_INVALID_PARAMETER;
+    size_t u_bytes = (u.size() + 1) * sizeof(WCHAR);
+    size_t d_bytes = (d.size() + 1) * sizeof(WCHAR);
+    size_t p_bytes = (p.size() + 1) * sizeof(WCHAR);
+    size_t total = sizeof(SEC_WINNT_AUTH_IDENTITY_W_DS_) + u_bytes + d_bytes + p_bytes;
+    BYTE *blk = (BYTE *)calloc(1, total);
+    if (!blk) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *id = (SEC_WINNT_AUTH_IDENTITY_W_DS_ *)blk;
+    WCHAR *cur = (WCHAR *)(blk + sizeof(SEC_WINNT_AUTH_IDENTITY_W_DS_));
+    if (User) {
+        id->User = cur;
+        id->UserLength = (ULONG)u.size();
+        memcpy(cur, u.data(), u.size() * sizeof(WCHAR));
+        cur[u.size()] = 0;
+        cur += u.size() + 1;
+    }
+    if (Domain) {
+        id->Domain = cur;
+        id->DomainLength = (ULONG)d.size();
+        memcpy(cur, d.data(), d.size() * sizeof(WCHAR));
+        cur[d.size()] = 0;
+        cur += d.size() + 1;
+    }
+    if (Password) {
+        id->Password = cur;
+        id->PasswordLength = (ULONG)p.size();
+        memcpy(cur, p.data(), p.size() * sizeof(WCHAR));
+        cur[p.size()] = 0;
+    }
+    id->Flags = 2u; /* SEC_WINNT_AUTH_IDENTITY_UNICODE */
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        ds.cred_allocs.insert(id);
+    }
+    *pAuthIdentity = id;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsMakePasswordCredentialsA(const char *User, const char *Domain,
+                                                  const char *Password, void **pAuthIdentity)
+{
+    if (!pAuthIdentity || !tt_mem_writable(pAuthIdentity, sizeof(*pAuthIdentity)))
+        return ERROR_INVALID_PARAMETER;
+    std::string ua, da, pa;
+    if (!read_astr_std(User, ua, 1024) || !read_astr_std(Domain, da, 1024) || !read_astr_std(Password, pa, 1024))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string uw = acp_to_u16(ua), dw = acp_to_u16(da), pw = acp_to_u16(pa);
+    std::vector<WCHAR> uz(uw.begin(), uw.end()); uz.push_back(0);
+    std::vector<WCHAR> dz(dw.begin(), dw.end()); dz.push_back(0);
+    std::vector<WCHAR> pz(pw.begin(), pw.end()); pz.push_back(0);
+    return tt_DsMakePasswordCredentialsW(User ? uz.data() : nullptr,
+                                         Domain ? dz.data() : nullptr,
+                                         Password ? pz.data() : nullptr,
+                                         pAuthIdentity);
+}
+
+static WINAPI void tt_DsFreePasswordCredentials(void *AuthIdentity)
+{
+    if (!AuthIdentity) return;
+    bool owned = false;
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        owned = ds.cred_allocs.erase(AuthIdentity) > 0;
+    }
+    if (owned) {
+        auto *id = (SEC_WINNT_AUTH_IDENTITY_W_DS_ *)AuthIdentity;
+        if (id->Password && id->PasswordLength)
+            memset(id->Password, 0, id->PasswordLength * sizeof(WCHAR));
+        free(AuthIdentity);
+    }
+}
+
+static bool rdn_needs_escape(char16_t ch)
+{
+    return ch == u',' || ch == u'+' || ch == u'"' || ch == u'\\' ||
+           ch == u'<' || ch == u'>' || ch == u';' || ch == u'=' || ch == u'\n' || ch == u'\r';
+}
+
+static WINAPI DWORD tt_DsQuoteRdnValueW(DWORD cUnquoted, const WCHAR *psUnquoted,
+                                        DWORD *pcQuoted, WCHAR *psQuoted)
+{
+    if (!pcQuoted || !tt_mem_writable(pcQuoted, sizeof(*pcQuoted))) return ERROR_INVALID_PARAMETER;
+    if (cUnquoted > 0) {
+        size_t rbytes = 0;
+        if (!psUnquoted || !tt::checked_mul((size_t)cUnquoted, sizeof(WCHAR), &rbytes) ||
+            !tt_mem_readable(psUnquoted, rbytes))
+            return ERROR_INVALID_PARAMETER;
+    }
+    std::u16string out;
+    out.reserve((size_t)cUnquoted + 8);
+    bool needs_quote = false;
+    if (cUnquoted > 0 && (psUnquoted[0] == u' ' || psUnquoted[0] == u'#' || psUnquoted[cUnquoted - 1] == u' '))
+        needs_quote = true;
+    for (DWORD i = 0; i < cUnquoted && !needs_quote; i++) {
+        if (rdn_needs_escape(psUnquoted[i])) needs_quote = true;
+    }
+    if (!needs_quote) {
+        out.assign((const char16_t *)psUnquoted, cUnquoted);
+    } else {
+        out.push_back(u'"');
+        for (DWORD i = 0; i < cUnquoted; i++) {
+            char16_t ch = psUnquoted[i];
+            if (ch == u'"' || ch == u'\\') out.push_back(u'\\');
+            out.push_back(ch);
+        }
+        out.push_back(u'"');
+    }
+    DWORD need = (DWORD)out.size();
+    if (!psQuoted || *pcQuoted < need) {
+        *pcQuoted = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    size_t wbytes = 0;
+    if (need > 0 && (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(psQuoted, wbytes)))
+        return ERROR_INVALID_PARAMETER;
+    if (need > 0) memcpy(psQuoted, out.data(), wbytes);
+    *pcQuoted = need;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsQuoteRdnValueA(DWORD cUnquoted, const char *psUnquoted,
+                                        DWORD *pcQuoted, char *psQuoted)
+{
+    if (!pcQuoted || !tt_mem_writable(pcQuoted, sizeof(*pcQuoted))) return ERROR_INVALID_PARAMETER;
+    if (cUnquoted > 0 && (!psUnquoted || !tt_mem_readable(psUnquoted, cUnquoted)))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string u = cUnquoted ? acp_to_u16(std::string(psUnquoted, cUnquoted)) : std::u16string{};
+    DWORD qlen = 0;
+    DWORD rc = tt_DsQuoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &qlen, nullptr);
+    if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
+    std::vector<WCHAR> wout(qlen ? qlen : 1);
+    rc = tt_DsQuoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &qlen, wout.data());
+    if (rc != ERROR_SUCCESS) return rc;
+    std::string aout = u16_to_acp(std::u16string((const char16_t *)wout.data(), qlen));
+    DWORD need = (DWORD)aout.size();
+    if (!psQuoted || *pcQuoted < need) {
+        *pcQuoted = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    if (need > 0 && !tt_mem_writable(psQuoted, need)) return ERROR_INVALID_PARAMETER;
+    if (need > 0) memcpy(psQuoted, aout.data(), need);
+    *pcQuoted = need;
+    return ERROR_SUCCESS;
+}
+
+static int hex_val_u16(char16_t ch)
+{
+    if (ch >= u'0' && ch <= u'9') return (int)(ch - u'0');
+    if (ch >= u'a' && ch <= u'f') return 10 + (int)(ch - u'a');
+    if (ch >= u'A' && ch <= u'F') return 10 + (int)(ch - u'A');
+    return -1;
+}
+
+static WINAPI DWORD tt_DsUnquoteRdnValueW(DWORD cQuoted, const WCHAR *psQuoted,
+                                          DWORD *pcUnquoted, WCHAR *psUnquoted)
+{
+    if (!pcUnquoted || !tt_mem_writable(pcUnquoted, sizeof(*pcUnquoted))) return ERROR_INVALID_PARAMETER;
+    if (cQuoted > 0) {
+        size_t rbytes = 0;
+        if (!psQuoted || !tt::checked_mul((size_t)cQuoted, sizeof(WCHAR), &rbytes) ||
+            !tt_mem_readable(psQuoted, rbytes))
+            return ERROR_INVALID_PARAMETER;
+    }
+    std::u16string out;
+    out.reserve(cQuoted);
+    DWORD i = 0, end = cQuoted;
+    if (cQuoted >= 2 && psQuoted[0] == u'"' && psQuoted[cQuoted - 1] == u'"') {
+        i = 1;
+        end = cQuoted - 1;
+    }
+    while (i < end) {
+        char16_t ch = psQuoted[i++];
+        if (ch == u'\\' && i < end) {
+            int h1 = hex_val_u16(psQuoted[i]);
+            int h2 = (i + 1 < end) ? hex_val_u16(psQuoted[i + 1]) : -1;
+            if (h1 >= 0 && h2 >= 0) {
+                out.push_back((char16_t)((h1 << 4) | h2));
+                i += 2;
+            } else {
+                out.push_back(psQuoted[i++]);
+            }
+        } else {
+            out.push_back(ch);
+        }
+    }
+    DWORD need = (DWORD)out.size();
+    if (!psUnquoted || *pcUnquoted < need) {
+        *pcUnquoted = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    size_t wbytes = 0;
+    if (need > 0 && (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(psUnquoted, wbytes)))
+        return ERROR_INVALID_PARAMETER;
+    if (need > 0) memcpy(psUnquoted, out.data(), wbytes);
+    *pcUnquoted = need;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsUnquoteRdnValueA(DWORD cQuoted, const char *psQuoted,
+                                          DWORD *pcUnquoted, char *psUnquoted)
+{
+    if (!pcUnquoted || !tt_mem_writable(pcUnquoted, sizeof(*pcUnquoted))) return ERROR_INVALID_PARAMETER;
+    if (cQuoted > 0 && (!psQuoted || !tt_mem_readable(psQuoted, cQuoted)))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string u = cQuoted ? acp_to_u16(std::string(psQuoted, cQuoted)) : std::u16string{};
+    DWORD ulen = 0;
+    DWORD rc = tt_DsUnquoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &ulen, nullptr);
+    if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
+    std::vector<WCHAR> wout(ulen ? ulen : 1);
+    rc = tt_DsUnquoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &ulen, wout.data());
+    if (rc != ERROR_SUCCESS) return rc;
+    std::string aout = u16_to_acp(std::u16string((const char16_t *)wout.data(), ulen));
+    DWORD need = (DWORD)aout.size();
+    if (!psUnquoted || *pcUnquoted < need) {
+        *pcUnquoted = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    if (need > 0 && !tt_mem_writable(psUnquoted, need)) return ERROR_INVALID_PARAMETER;
+    if (need > 0) memcpy(psUnquoted, aout.data(), need);
+    *pcUnquoted = need;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DsGetRdnW(const WCHAR **ppDN, DWORD *pcDN,
+                                 const WCHAR **ppKey, DWORD *pcKey,
+                                 const WCHAR **ppVal, DWORD *pcVal)
+{
+    if (!ppDN || !pcDN || !ppKey || !pcKey || !ppVal || !pcVal ||
+        !tt_mem_writable(ppDN, sizeof(*ppDN)) || !tt_mem_writable(pcDN, sizeof(*pcDN)) ||
+        !tt_mem_writable(ppKey, sizeof(*ppKey)) || !tt_mem_writable(pcKey, sizeof(*pcKey)) ||
+        !tt_mem_writable(ppVal, sizeof(*ppVal)) || !tt_mem_writable(pcVal, sizeof(*pcVal)))
+        return ERROR_INVALID_PARAMETER;
+    *ppKey = nullptr; *pcKey = 0; *ppVal = nullptr; *pcVal = 0;
+    const WCHAR *p = *ppDN;
+    DWORD rem = *pcDN;
+    if (!p || rem == 0) return ERROR_SUCCESS;
+    size_t rbytes = 0;
+    if (!tt::checked_mul((size_t)rem, sizeof(WCHAR), &rbytes) || !tt_mem_readable(p, rbytes))
+        return ERROR_INVALID_PARAMETER;
+
+    while (rem > 0 && (*p == u' ' || *p == u',' || *p == u';')) { p++; rem--; }
+    if (rem == 0) { *ppDN = p; *pcDN = 0; return ERROR_SUCCESS; }
+
+    const WCHAR *kstart = p;
+    while (rem > 0 && *p != u'=' && *p != u',' && *p != u';') { p++; rem--; }
+    if (rem == 0 || *p != u'=') return ERROR_INVALID_PARAMETER;
+    DWORD klen = (DWORD)(p - kstart);
+    while (klen > 0 && kstart[klen - 1] == u' ') klen--;
+    p++; rem--; /* skip '=' */
+    while (rem > 0 && *p == u' ') { p++; rem--; }
+
+    const WCHAR *vstart = p;
+    bool in_quote = false;
+    while (rem > 0) {
+        if (*p == u'\\' && rem > 1) { p += 2; rem -= 2; continue; }
+        if (*p == u'"') { in_quote = !in_quote; p++; rem--; continue; }
+        if (!in_quote && (*p == u',' || *p == u';')) break;
+        p++; rem--;
+    }
+    DWORD vlen = (DWORD)(p - vstart);
+    while (vlen > 0 && vstart[vlen - 1] == u' ') vlen--;
+    if (rem > 0 && (*p == u',' || *p == u';')) { p++; rem--; }
+
+    *ppKey = kstart; *pcKey = klen;
+    *ppVal = vstart; *pcVal = vlen;
+    *ppDN = p; *pcDN = rem;
+    return ERROR_SUCCESS;
+}
+
+static bool parse_guid_str_u16(const std::u16string &s, GUID_DS_ *out)
+{
+    /* xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (36 chars) */
+    if (s.size() != 36) return false;
+    if (s[8] != u'-' || s[13] != u'-' || s[18] != u'-' || s[23] != u'-') return false;
+    auto parse_hex = [&](size_t off, size_t n, uint32_t &v) -> bool {
+        v = 0;
+        for (size_t i = 0; i < n; i++) {
+            int d = hex_val_u16(s[off + i]);
+            if (d < 0) return false;
+            v = (v << 4) | (uint32_t)d;
+        }
+        return true;
+    };
+    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
+    if (!parse_hex(0, 8, d1) || !parse_hex(9, 4, d2) || !parse_hex(14, 4, d3)) return false;
+    GUID_DS_ g{};
+    g.Data1 = d1; g.Data2 = (uint16_t)d2; g.Data3 = (uint16_t)d3;
+    const size_t offs[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
+    for (int i = 0; i < 8; i++) {
+        if (!parse_hex(offs[i], 2, b)) return false;
+        g.Data4[i] = (uint8_t)b;
+    }
+    if (out) *out = g;
+    return true;
+}
+
+static bool crack_mangled_rdn_u16(const std::u16string &rdn, GUID_DS_ *pGuid, DWORD *peMangle)
+{
+    size_t pos = rdn.rfind(u"\nDEL:");
+    DWORD kind = DS_MANGLE_OBJECT_RDN_FOR_DELETION_;
+    size_t gstart = 0;
+    if (pos != std::u16string::npos) {
+        gstart = pos + 5;
+    } else {
+        pos = rdn.rfind(u"\nCNF:");
+        if (pos != std::u16string::npos) {
+            kind = DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT_;
+            gstart = pos + 5;
+        } else {
+            return false;
+        }
+    }
+    if (gstart + 36 != rdn.size()) return false;
+    GUID_DS_ g{};
+    if (!parse_guid_str_u16(rdn.substr(gstart, 36), &g)) return false;
+    if (pGuid) *pGuid = g;
+    if (peMangle) *peMangle = kind;
+    return true;
+}
+
+static WINAPI BOOL tt_DsCrackUnquotedMangledRdnW(const WCHAR *pszRDN, DWORD cchRDN,
+                                                 GUID_DS_ *pGuid, DWORD *peDsMangleFor)
+{
+    if (!pszRDN || cchRDN == 0 || cchRDN > 4096) return FALSE;
+    size_t rbytes = 0;
+    if (!tt::checked_mul((size_t)cchRDN, sizeof(WCHAR), &rbytes) || !tt_mem_readable(pszRDN, rbytes))
+        return FALSE;
+    if (pGuid && !tt_mem_writable(pGuid, sizeof(*pGuid))) return FALSE;
+    if (peDsMangleFor && !tt_mem_writable(peDsMangleFor, sizeof(*peDsMangleFor))) return FALSE;
+    std::u16string rdn((const char16_t *)pszRDN, cchRDN);
+    return crack_mangled_rdn_u16(rdn, pGuid, peDsMangleFor) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_DsCrackUnquotedMangledRdnA(const char *pszRDN, DWORD cchRDN,
+                                                 GUID_DS_ *pGuid, DWORD *peDsMangleFor)
+{
+    if (!pszRDN || cchRDN == 0 || cchRDN > 4096 || !tt_mem_readable(pszRDN, cchRDN)) return FALSE;
+    if (pGuid && !tt_mem_writable(pGuid, sizeof(*pGuid))) return FALSE;
+    if (peDsMangleFor && !tt_mem_writable(peDsMangleFor, sizeof(*peDsMangleFor))) return FALSE;
+    std::u16string rdn = acp_to_u16(std::string(pszRDN, cchRDN));
+    return crack_mangled_rdn_u16(rdn, pGuid, peDsMangleFor) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_DsIsMangledRdnValueW(const WCHAR *pszRdn, DWORD cRdn, DWORD eDesired)
+{
+    DWORD kind = DS_MANGLE_UNKNOWN_;
+    if (!tt_DsCrackUnquotedMangledRdnW(pszRdn, cRdn, nullptr, &kind)) return FALSE;
+    return (eDesired == DS_MANGLE_UNKNOWN_ || eDesired == kind) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_DsIsMangledRdnValueA(const char *pszRdn, DWORD cRdn, DWORD eDesired)
+{
+    DWORD kind = DS_MANGLE_UNKNOWN_;
+    if (!tt_DsCrackUnquotedMangledRdnA(pszRdn, cRdn, nullptr, &kind)) return FALSE;
+    return (eDesired == DS_MANGLE_UNKNOWN_ || eDesired == kind) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_DsIsMangledDnW(const WCHAR *pszDn, DWORD eDesired)
+{
+    std::u16string dn;
+    if (!pszDn || !read_wstr_u16(pszDn, dn, 4096) || dn.empty()) return FALSE;
+    const WCHAR *p = pszDn;
+    DWORD rem = (DWORD)dn.size();
+    while (rem > 0) {
+        const WCHAR *k = nullptr, *v = nullptr;
+        DWORD kl = 0, vl = 0;
+        if (tt_DsGetRdnW(&p, &rem, &k, &kl, &v, &vl) != ERROR_SUCCESS || !v) break;
+        DWORD ulen = 0;
+        tt_DsUnquoteRdnValueW(vl, v, &ulen, nullptr);
+        if (ulen > 0) {
+            std::vector<WCHAR> unq(ulen);
+            if (tt_DsUnquoteRdnValueW(vl, v, &ulen, unq.data()) == ERROR_SUCCESS &&
+                tt_DsIsMangledRdnValueW(unq.data(), ulen, eDesired))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static WINAPI BOOL tt_DsIsMangledDnA(const char *pszDn, DWORD eDesired)
+{
+    std::string dn_a;
+    if (!pszDn || !read_astr_std(pszDn, dn_a, 4096) || dn_a.empty()) return FALSE;
+    std::u16string dn_w = acp_to_u16(dn_a);
+    std::vector<WCHAR> z(dn_w.begin(), dn_w.end()); z.push_back(0);
+    return tt_DsIsMangledDnW(z.data(), eDesired);
+}
+
+static WINAPI DWORD tt_DsGetDomainControllerInfoW(HANDLE hDs, const WCHAR *dom, DWORD level, DWORD *pcOut, void **ppInfo)
+{
+    if (!pcOut || !ppInfo || !tt_mem_writable(pcOut, sizeof(*pcOut)) || !tt_mem_writable(ppInfo, sizeof(*ppInfo)))
+        return ERROR_INVALID_PARAMETER;
+    *pcOut = 0; *ppInfo = nullptr;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string d;
+    if (!dom || !read_wstr_u16(dom, d, 1024) || level < 1 || level > 3) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsGetDomainControllerInfoA(HANDLE hDs, const char *dom, DWORD level, DWORD *pcOut, void **ppInfo)
+{
+    if (!pcOut || !ppInfo || !tt_mem_writable(pcOut, sizeof(*pcOut)) || !tt_mem_writable(ppInfo, sizeof(*ppInfo)))
+        return ERROR_INVALID_PARAMETER;
+    *pcOut = 0; *ppInfo = nullptr;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string d;
+    if (!dom || !read_astr_std(dom, d, 1024) || level < 1 || level > 3) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI void tt_DsFreeDomainControllerInfoW(DWORD level, DWORD cInfo, void *pInfo)
+{ (void)level; (void)cInfo; (void)pInfo; }
+static WINAPI void tt_DsFreeDomainControllerInfoA(DWORD level, DWORD cInfo, void *pInfo)
+{ (void)level; (void)cInfo; (void)pInfo; }
+
+static WINAPI DWORD tt_DsMapSchemaGuidsW(HANDLE hDs, DWORD cGuids, void *rGuids, void **ppGuidMap)
+{
+    if (!ppGuidMap || !tt_mem_writable(ppGuidMap, sizeof(*ppGuidMap))) return ERROR_INVALID_PARAMETER;
+    *ppGuidMap = nullptr;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    if (cGuids > 0 && (!rGuids || !tt_mem_readable(rGuids, (size_t)cGuids * 16))) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsMapSchemaGuidsA(HANDLE hDs, DWORD cGuids, void *rGuids, void **ppGuidMap)
+{ return tt_DsMapSchemaGuidsW(hDs, cGuids, rGuids, ppGuidMap); }
+static WINAPI void tt_DsFreeSchemaGuidMapW(void *p) { (void)p; }
+static WINAPI void tt_DsFreeSchemaGuidMapA(void *p) { (void)p; }
+
+static WINAPI DWORD tt_DsListSitesW(HANDLE hDs, DS_NAME_RESULTW_ **ppSites)
+{
+    if (!ppSites || !tt_mem_writable(ppSites, sizeof(*ppSites))) return ERROR_INVALID_PARAMETER;
+    *ppSites = nullptr;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsListSitesA(HANDLE hDs, DS_NAME_RESULTA_ **ppSites)
+{ return tt_DsListSitesW(hDs, (DS_NAME_RESULTW_ **)ppSites); }
+static WINAPI DWORD tt_DsListRolesW(HANDLE hDs, DS_NAME_RESULTW_ **ppRoles)
+{ return tt_DsListSitesW(hDs, ppRoles); }
+static WINAPI DWORD tt_DsListRolesA(HANDLE hDs, DS_NAME_RESULTA_ **ppRoles)
+{ return tt_DsListSitesW(hDs, (DS_NAME_RESULTW_ **)ppRoles); }
+
+static WINAPI DWORD tt_DsListDomainsInSiteW(HANDLE hDs, const WCHAR *site, DS_NAME_RESULTW_ **ppOut)
+{
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return ERROR_INVALID_PARAMETER;
+    *ppOut = nullptr;
+    std::u16string s;
+    if (!read_wstr_u16(site, s, 1024)) return ERROR_INVALID_PARAMETER;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsListDomainsInSiteA(HANDLE hDs, const char *site, DS_NAME_RESULTA_ **ppOut)
+{
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return ERROR_INVALID_PARAMETER;
+    *ppOut = nullptr;
+    std::string s;
+    if (!read_astr_std(site, s, 1024)) return ERROR_INVALID_PARAMETER;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsListInfoForServerW(HANDLE hDs, const WCHAR *srv, DS_NAME_RESULTW_ **ppOut)
+{ return tt_DsListDomainsInSiteW(hDs, srv, ppOut); }
+static WINAPI DWORD tt_DsListInfoForServerA(HANDLE hDs, const char *srv, DS_NAME_RESULTA_ **ppOut)
+{ return tt_DsListDomainsInSiteA(hDs, srv, ppOut); }
+static WINAPI DWORD tt_DsListServersInSiteW(HANDLE hDs, const WCHAR *site, DS_NAME_RESULTW_ **ppOut)
+{ return tt_DsListDomainsInSiteW(hDs, site, ppOut); }
+static WINAPI DWORD tt_DsListServersInSiteA(HANDLE hDs, const char *site, DS_NAME_RESULTA_ **ppOut)
+{ return tt_DsListDomainsInSiteA(hDs, site, ppOut); }
+
+static WINAPI DWORD tt_DsListServersForDomainInSiteW(HANDLE hDs, const WCHAR *dom, const WCHAR *site, DS_NAME_RESULTW_ **ppOut)
+{
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return ERROR_INVALID_PARAMETER;
+    *ppOut = nullptr;
+    std::u16string d, s;
+    if (!read_wstr_u16(dom, d, 1024) || !read_wstr_u16(site, s, 1024)) return ERROR_INVALID_PARAMETER;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsListServersForDomainInSiteA(HANDLE hDs, const char *dom, const char *site, DS_NAME_RESULTA_ **ppOut)
+{
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return ERROR_INVALID_PARAMETER;
+    *ppOut = nullptr;
+    std::string d, s;
+    if (!read_astr_std(dom, d, 1024) || !read_astr_std(site, s, 1024)) return ERROR_INVALID_PARAMETER;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+
+static WINAPI DWORD tt_DsWriteAccountSpnW(HANDLE hDs, DWORD op, const WCHAR *acct, DWORD cSpn, const WCHAR **rpszSpn)
+{
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    if (op > 2) return ERROR_INVALID_PARAMETER;
+    std::u16string a;
+    if (!acct || !read_wstr_u16(acct, a, 1024) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (cSpn > 0 && (!rpszSpn || !tt_mem_readable(rpszSpn, (size_t)cSpn * sizeof(WCHAR *)))) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsWriteAccountSpnA(HANDLE hDs, DWORD op, const char *acct, DWORD cSpn, const char **rpszSpn)
+{
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    if (op > 2) return ERROR_INVALID_PARAMETER;
+    std::string a;
+    if (!acct || !read_astr_std(acct, a, 1024) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (cSpn > 0 && (!rpszSpn || !tt_mem_readable(rpszSpn, (size_t)cSpn * sizeof(char *)))) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsAddSidHistoryW(HANDLE hDs, DWORD flags, const WCHAR *sdom, const WCHAR *sprinc,
+                                        const WCHAR *sdc, void *creds, const WCHAR *ddom, const WCHAR *dprinc)
+{
+    (void)flags; (void)creds;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b, c, d, e;
+    if (!sdom || !sprinc || !ddom || !dprinc ||
+        !read_wstr_u16(sdom, a, 512) || !read_wstr_u16(sprinc, b, 512) ||
+        !read_wstr_u16(sdc, c, 512) || !read_wstr_u16(ddom, d, 512) || !read_wstr_u16(dprinc, e, 512))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsAddSidHistoryA(HANDLE hDs, DWORD flags, const char *sdom, const char *sprinc,
+                                        const char *sdc, void *creds, const char *ddom, const char *dprinc)
+{
+    (void)flags; (void)creds;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b, c, d, e;
+    if (!sdom || !sprinc || !ddom || !dprinc ||
+        !read_astr_std(sdom, a, 512) || !read_astr_std(sprinc, b, 512) ||
+        !read_astr_std(sdc, c, 512) || !read_astr_std(ddom, d, 512) || !read_astr_std(dprinc, e, 512))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsInheritSecurityIdentityW(HANDLE hDs, DWORD flags, const WCHAR *src, const WCHAR *dst)
+{
+    (void)flags;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b;
+    if (!src || !dst || !read_wstr_u16(src, a, 512) || !read_wstr_u16(dst, b, 512)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsInheritSecurityIdentityA(HANDLE hDs, DWORD flags, const char *src, const char *dst)
+{
+    (void)flags;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b;
+    if (!src || !dst || !read_astr_std(src, a, 512) || !read_astr_std(dst, b, 512)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsRemoveDsDomainW(HANDLE hDs, WCHAR *domDn)
+{
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string s;
+    if (!domDn || !read_wstr_u16(domDn, s, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsRemoveDsDomainA(HANDLE hDs, char *domDn)
+{
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string s;
+    if (!domDn || !read_astr_std(domDn, s, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsRemoveDsServerW(HANDLE hDs, WCHAR *srvDn, WCHAR *domDn, BOOL *fLastDc, BOOL fCommit)
+{
+    (void)fCommit;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b;
+    if (!srvDn || !read_wstr_u16(srvDn, a, 1024) || !read_wstr_u16(domDn, b, 1024)) return ERROR_INVALID_PARAMETER;
+    if (fLastDc) {
+        if (!tt_mem_writable(fLastDc, sizeof(*fLastDc))) return ERROR_INVALID_PARAMETER;
+        *fLastDc = FALSE;
+    }
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsRemoveDsServerA(HANDLE hDs, char *srvDn, char *domDn, BOOL *fLastDc, BOOL fCommit)
+{
+    (void)fCommit;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b;
+    if (!srvDn || !read_astr_std(srvDn, a, 1024) || !read_astr_std(domDn, b, 1024)) return ERROR_INVALID_PARAMETER;
+    if (fLastDc) {
+        if (!tt_mem_writable(fLastDc, sizeof(*fLastDc))) return ERROR_INVALID_PARAMETER;
+        *fLastDc = FALSE;
+    }
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaAddW(HANDLE hDs, const WCHAR *nc, const WCHAR *srcDn, const WCHAR *transDn,
+                                     const WCHAR *srcAddr, const void *sched, DWORD opts)
+{
+    (void)sched; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b, c, d;
+    if (!nc || !read_wstr_u16(nc, a, 1024) || !read_wstr_u16(srcDn, b, 1024) ||
+        !read_wstr_u16(transDn, c, 1024) || !read_wstr_u16(srcAddr, d, 1024))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaAddA(HANDLE hDs, const char *nc, const char *srcDn, const char *transDn,
+                                     const char *srcAddr, const void *sched, DWORD opts)
+{
+    (void)sched; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b, c, d;
+    if (!nc || !read_astr_std(nc, a, 1024) || !read_astr_std(srcDn, b, 1024) ||
+        !read_astr_std(transDn, c, 1024) || !read_astr_std(srcAddr, d, 1024))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaConsistencyCheck(HANDLE hDs, DWORD taskId, DWORD flags)
+{ (void)taskId; (void)flags; return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE; }
+
+static WINAPI DWORD tt_DsReplicaDelW(HANDLE hDs, const WCHAR *nc, const WCHAR *dsaSrc, ULONG opts)
+{
+    (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b;
+    if (!nc || !read_wstr_u16(nc, a, 1024) || !read_wstr_u16(dsaSrc, b, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaDelA(HANDLE hDs, const char *nc, const char *dsaSrc, ULONG opts)
+{
+    (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b;
+    if (!nc || !read_astr_std(nc, a, 1024) || !read_astr_std(dsaSrc, b, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI void tt_DsReplicaFreeInfo(DWORD infoType, void *pInfo) { (void)infoType; (void)pInfo; }
+
+static WINAPI DWORD tt_DsReplicaGetInfoW(HANDLE hDs, DWORD infoType, const WCHAR *obj, void *uuid, void **ppInfo)
+{
+    (void)infoType; (void)uuid;
+    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return ERROR_INVALID_PARAMETER;
+    *ppInfo = nullptr;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string o;
+    if (!read_wstr_u16(obj, o, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaGetInfo2W(HANDLE hDs, DWORD infoType, const WCHAR *obj, void *uuid,
+                                          const WCHAR *attr, const WCHAR *val, DWORD flags, DWORD enumCtx, void **ppInfo)
+{
+    (void)infoType; (void)uuid; (void)flags; (void)enumCtx;
+    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return ERROR_INVALID_PARAMETER;
+    *ppInfo = nullptr;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string o, a, v;
+    if (!read_wstr_u16(obj, o, 1024) || !read_wstr_u16(attr, a, 512) || !read_wstr_u16(val, v, 512))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaModifyW(HANDLE hDs, const WCHAR *nc, const void *uuid, const WCHAR *transDn,
+                                        const WCHAR *srcAddr, const void *sched, DWORD repFlags, DWORD modFields, DWORD opts)
+{
+    (void)uuid; (void)sched; (void)repFlags; (void)modFields; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b, c;
+    if (!nc || !read_wstr_u16(nc, a, 1024) || !read_wstr_u16(transDn, b, 1024) || !read_wstr_u16(srcAddr, c, 1024))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaModifyA(HANDLE hDs, const char *nc, const void *uuid, const char *transDn,
+                                        const char *srcAddr, const void *sched, DWORD repFlags, DWORD modFields, DWORD opts)
+{
+    (void)uuid; (void)sched; (void)repFlags; (void)modFields; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b, c;
+    if (!nc || !read_astr_std(nc, a, 1024) || !read_astr_std(transDn, b, 1024) || !read_astr_std(srcAddr, c, 1024))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaSyncW(HANDLE hDs, const WCHAR *nc, const void *uuid, ULONG opts)
+{
+    (void)uuid; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a;
+    if (!nc || !read_wstr_u16(nc, a, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaSyncA(HANDLE hDs, const char *nc, const void *uuid, ULONG opts)
+{
+    (void)uuid; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a;
+    if (!nc || !read_astr_std(nc, a, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaSyncAllW(HANDLE hDs, const WCHAR *nc, ULONG flags, void *cb, void *cbData, void **pErrors)
+{
+    (void)flags; (void)cb; (void)cbData;
+    if (pErrors) {
+        if (!tt_mem_writable(pErrors, sizeof(*pErrors))) return ERROR_INVALID_PARAMETER;
+        *pErrors = nullptr;
+    }
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a;
+    if (!nc || !read_wstr_u16(nc, a, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaSyncAllA(HANDLE hDs, const char *nc, ULONG flags, void *cb, void *cbData, void **pErrors)
+{
+    (void)flags; (void)cb; (void)cbData;
+    if (pErrors) {
+        if (!tt_mem_writable(pErrors, sizeof(*pErrors))) return ERROR_INVALID_PARAMETER;
+        *pErrors = nullptr;
+    }
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a;
+    if (!nc || !read_astr_std(nc, a, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaUpdateRefsW(HANDLE hDs, const WCHAR *nc, const WCHAR *dsaDest, const void *uuid, ULONG opts)
+{
+    (void)uuid; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a, b;
+    if (!nc || !read_wstr_u16(nc, a, 1024) || !read_wstr_u16(dsaDest, b, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaUpdateRefsA(HANDLE hDs, const char *nc, const char *dsaDest, const void *uuid, ULONG opts)
+{
+    (void)uuid; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a, b;
+    if (!nc || !read_astr_std(nc, a, 1024) || !read_astr_std(dsaDest, b, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+static WINAPI DWORD tt_DsReplicaVerifyObjectsW(HANDLE hDs, const WCHAR *nc, const void *uuid, ULONG opts)
+{
+    (void)uuid; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::u16string a;
+    if (!nc || !read_wstr_u16(nc, a, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsReplicaVerifyObjectsA(HANDLE hDs, const char *nc, const void *uuid, ULONG opts)
+{
+    (void)uuid; (void)opts;
+    if (!hDs) return ERROR_INVALID_HANDLE;
+    std::string a;
+    if (!nc || !read_astr_std(nc, a, 1024)) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+
+/* DsLogEntry is CDECL varargs on Windows (libntdsapi.a: _DsLogEntry@0) */
+static CDECL BOOL tt_DsLogEntry(DWORD flags, const WCHAR *fmt, ...)
+{
+    (void)flags;
+    if (!fmt) return FALSE;
+    std::u16string s;
+    return read_wstr_u16(fmt, s, 4096) ? TRUE : FALSE;
+}
+
+static WINAPI DWORD tt_DsaopBind(const WCHAR *srv, const WCHAR *dom, ULONG flags, ULONG port, HANDLE *phDs)
+{
+    (void)flags; (void)port;
+    return tt_DsBindW(srv, dom, phDs);
+}
+static WINAPI DWORD tt_DsaopBindWithCred(const WCHAR *srv, const WCHAR *dom, void *creds, ULONG flags, ULONG port, HANDLE *phDs)
+{
+    (void)creds; (void)flags; (void)port;
+    return tt_DsBindW(srv, dom, phDs);
+}
+static WINAPI DWORD tt_DsaopBindWithSpn(const WCHAR *srv, const WCHAR *dom, void *creds, const WCHAR *spn,
+                                        ULONG flags, ULONG port, HANDLE *phDs)
+{
+    (void)flags; (void)port;
+    return tt_DsBindWithSpnW(srv, dom, creds, spn, phDs);
+}
+static WINAPI DWORD tt_DsaopPrepareScript(HANDLE hDs, DWORD *pdwOutVersion, void *pMsgOut, DWORD *pdwError)
+{
+    if (pdwOutVersion && tt_mem_writable(pdwOutVersion, sizeof(*pdwOutVersion))) *pdwOutVersion = 0;
+    if (pdwError && tt_mem_writable(pdwError, sizeof(*pdwError))) *pdwError = ERR_NO_SUCH_DOMAIN_;
+    (void)pMsgOut;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsaopExecuteScript(HANDLE hDs, void *ctx, DWORD cbPwd, BYTE *pbPwd, DWORD *pdwOutVersion, void *pMsgOut)
+{
+    (void)ctx; (void)cbPwd; (void)pbPwd; (void)pMsgOut;
+    if (pdwOutVersion && tt_mem_writable(pdwOutVersion, sizeof(*pdwOutVersion))) *pdwOutVersion = 0;
+    return hDs ? ERR_NO_SUCH_DOMAIN_ : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsaopUnBind(HANDLE *phDs) { return tt_DsUnBindW(phDs); }
+
 /* ============================================================================
  * 3. davclnt.dll
  * ============================================================================ */
@@ -1936,6 +3093,8 @@ struct DavState {
     std::mutex mu;
     DWORD next_handle = 1u;
     std::unordered_map<DWORD, void *> callbacks;
+    uintptr_t next_enum = 0xDA70001u;
+    std::unordered_set<HANDLE> enums;
 };
 DavState &dav_state() { static DavState s; return s; }
 
@@ -1959,6 +3118,216 @@ static WINAPI void tt_DavUnregisterAuthCallback(DWORD handle)
     auto &st = dav_state();
     std::lock_guard<std::mutex> lk(st.mu);
     st.callbacks.erase(handle);
+}
+
+constexpr DWORD WN_SUCCESS_          = 0u;
+constexpr DWORD WN_BAD_HANDLE_       = 6u;
+constexpr DWORD WN_BAD_NETNAME_      = 67u;
+constexpr DWORD WN_MORE_DATA_        = 234u;
+constexpr DWORD WN_NO_MORE_ENTRIES_  = 259u;
+constexpr DWORD WN_NO_NETWORK_       = 1222u;
+constexpr DWORD WN_NOT_CONNECTED_    = 2250u;
+constexpr DWORD ERR_NOT_LOCKED_      = 158u;
+constexpr DWORD ERR_NOT_SUPPORTED_   = 50u;
+
+static WINAPI DWORD tt_DavCancelConnectionsToServer(WCHAR *lpName, BOOL fForce)
+{
+    (void)fForce;
+    std::u16string s;
+    if (!lpName || !read_wstr_u16(lpName, s, 1024) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DavFreeUsedDiskSpace(DWORD percent)
+{
+    if (percent > 100u) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DavGetDiskSpaceUsage(HANDLE hFile, uint64_t *pFree, uint64_t *pTotal, uint64_t *pTotalFree)
+{
+    if (pFree) {
+        if (!tt_mem_writable(pFree, sizeof(*pFree))) return ERROR_INVALID_PARAMETER;
+        *pFree = 0;
+    }
+    if (pTotal) {
+        if (!tt_mem_writable(pTotal, sizeof(*pTotal))) return ERROR_INVALID_PARAMETER;
+        *pTotal = 0;
+    }
+    if (pTotalFree) {
+        if (!tt_mem_writable(pTotalFree, sizeof(*pTotalFree))) return ERROR_INVALID_PARAMETER;
+        *pTotalFree = 0;
+    }
+    if (!hFile) return ERROR_INVALID_HANDLE;
+    return ERR_NOT_SUPPORTED_;
+}
+
+static WINAPI DWORD tt_DavGetTheLockOwnerOfTheFile(const WCHAR *fileName, WCHAR *ownerBuf, ULONG *ownerLenBytes)
+{
+    std::u16string fn;
+    if (!fileName || !read_wstr_u16(fileName, fn, 2048) || fn.empty()) return ERROR_INVALID_PARAMETER;
+    if (!ownerLenBytes || !tt_mem_writable(ownerLenBytes, sizeof(*ownerLenBytes))) return ERROR_INVALID_PARAMETER;
+    (void)ownerBuf;
+    *ownerLenBytes = 0;
+    return ERR_NOT_LOCKED_;
+}
+
+static WINAPI DWORD tt_DavInvalidateCache(WCHAR *urlName)
+{
+    std::u16string url;
+    if (!urlName || !read_wstr_u16(urlName, url, 2048) || url.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI HRESULT tt_dav_DllCanUnloadNow(void) { return 0 /* S_OK */; }
+static WINAPI HRESULT tt_dav_DllGetClassObject(const void *rclsid, const void *riid, void **ppv)
+{
+    (void)rclsid; (void)riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return (HRESULT)0x80004003u; /* E_POINTER */
+    *ppv = nullptr;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI DWORD tt_NPAddConnection(void *lpNetResource, WCHAR *lpPassword, WCHAR *lpUserName)
+{
+    if (!lpNetResource || !tt_mem_readable(lpNetResource, 32)) return ERROR_INVALID_PARAMETER;
+    std::u16string p, u;
+    if (!read_wstr_u16(lpPassword, p, 512) || !read_wstr_u16(lpUserName, u, 512)) return ERROR_INVALID_PARAMETER;
+    return WN_NO_NETWORK_;
+}
+
+static WINAPI DWORD tt_NPAddConnection3(HANDLE hwndOwner, void *lpNetResource, WCHAR *lpPassword, WCHAR *lpUserName, DWORD dwFlags)
+{
+    (void)hwndOwner; (void)dwFlags;
+    return tt_NPAddConnection(lpNetResource, lpPassword, lpUserName);
+}
+
+static WINAPI DWORD tt_NPCancelConnection(WCHAR *lpName, BOOL fForce)
+{
+    (void)fForce;
+    std::u16string s;
+    if (!lpName || !read_wstr_u16(lpName, s, 1024) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return WN_NOT_CONNECTED_;
+}
+
+static WINAPI DWORD tt_NPOpenEnum(DWORD scope, DWORD type, DWORD usage, void *lpNetResource, HANDLE *lphEnum)
+{
+    (void)scope; (void)type; (void)usage;
+    if (!lphEnum || !tt_mem_writable(lphEnum, sizeof(*lphEnum))) return ERROR_INVALID_PARAMETER;
+    if (lpNetResource && !tt_mem_readable(lpNetResource, 32)) return ERROR_INVALID_PARAMETER;
+    auto &st = dav_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    HANDLE h = (HANDLE)(uintptr_t)(st.next_enum++);
+    st.enums.insert(h);
+    *lphEnum = h;
+    return WN_SUCCESS_;
+}
+
+static WINAPI DWORD tt_NPEnumResource(HANDLE hEnum, DWORD *lpcCount, void *lpBuffer, DWORD *lpBufferSize)
+{
+    if (!lpcCount || !lpBufferSize ||
+        !tt_mem_writable(lpcCount, sizeof(*lpcCount)) || !tt_mem_writable(lpBufferSize, sizeof(*lpBufferSize)))
+        return ERROR_INVALID_PARAMETER;
+    (void)lpBuffer;
+    bool valid = false;
+    {
+        auto &st = dav_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        valid = st.enums.count(hEnum) > 0;
+    }
+    if (!valid) return WN_BAD_HANDLE_;
+    *lpcCount = 0;
+    return WN_NO_MORE_ENTRIES_;
+}
+
+static WINAPI DWORD tt_NPCloseEnum(HANDLE hEnum)
+{
+    auto &st = dav_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.enums.erase(hEnum) ? WN_SUCCESS_ : WN_BAD_HANDLE_;
+}
+
+static WINAPI DWORD tt_NPFormatNetworkName(WCHAR *lpRemoteName, WCHAR *lpFormattedName, DWORD *lpnLength,
+                                           DWORD dwFlags, DWORD dwAveCharPerLine)
+{
+    (void)dwFlags; (void)dwAveCharPerLine;
+    std::u16string rem;
+    if (!lpRemoteName || !read_wstr_u16(lpRemoteName, rem, 2048) ||
+        !lpnLength || !tt_mem_writable(lpnLength, sizeof(*lpnLength)))
+        return ERROR_INVALID_PARAMETER;
+    DWORD need = (DWORD)(rem.size() + 1);
+    if (!lpFormattedName || *lpnLength < need) {
+        *lpnLength = need;
+        return WN_MORE_DATA_;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpFormattedName, bytes))
+        return ERROR_INVALID_PARAMETER;
+    memcpy(lpFormattedName, rem.data(), rem.size() * sizeof(WCHAR));
+    lpFormattedName[rem.size()] = 0;
+    *lpnLength = need;
+    return WN_SUCCESS_;
+}
+
+static WINAPI DWORD tt_NPGetCaps(DWORD nIndex)
+{
+    switch (nIndex) {
+    case 1u /* WNNC_SPEC_VERSION */:   return 0x00050001u;
+    case 2u /* WNNC_NET_TYPE */:       return 0x002E0000u; /* WNNC_NET_DAV */
+    case 3u /* WNNC_DRIVER_VERSION */: return 0x00010000u;
+    case 6u /* WNNC_CONNECTION */:     return 0x00000027u;
+    case 11u /* WNNC_ENUMERATION */:   return 0x00000007u;
+    case 12u /* WNNC_START */:         return 1u;
+    default:                           return 0u;
+    }
+}
+
+static WINAPI DWORD tt_NPGetConnection(WCHAR *lpLocalName, WCHAR *lpRemoteName, DWORD *lpnBufferLen)
+{
+    std::u16string loc;
+    if (!lpLocalName || !read_wstr_u16(lpLocalName, loc, 512) ||
+        !lpnBufferLen || !tt_mem_writable(lpnBufferLen, sizeof(*lpnBufferLen)))
+        return ERROR_INVALID_PARAMETER;
+    (void)lpRemoteName;
+    return WN_NOT_CONNECTED_;
+}
+
+static WINAPI DWORD tt_NPGetResourceInformation(void *lpNetResource, void *lpBuffer, DWORD *lpBufferSize, WCHAR **lplpSystem)
+{
+    if (!lpNetResource || !tt_mem_readable(lpNetResource, 32) ||
+        !lpBufferSize || !tt_mem_writable(lpBufferSize, sizeof(*lpBufferSize)))
+        return ERROR_INVALID_PARAMETER;
+    if (lplpSystem && tt_mem_writable(lplpSystem, sizeof(*lplpSystem))) *lplpSystem = nullptr;
+    (void)lpBuffer;
+    return WN_BAD_NETNAME_;
+}
+
+static WINAPI DWORD tt_NPGetResourceParent(void *lpNetResource, void *lpBuffer, DWORD *lpBufferSize)
+{
+    if (!lpNetResource || !tt_mem_readable(lpNetResource, 32) ||
+        !lpBufferSize || !tt_mem_writable(lpBufferSize, sizeof(*lpBufferSize)))
+        return ERROR_INVALID_PARAMETER;
+    (void)lpBuffer;
+    return WN_BAD_NETNAME_;
+}
+
+static WINAPI DWORD tt_NPGetUniversalName(WCHAR *lpLocalPath, DWORD dwInfoLevel, void *lpBuffer, DWORD *lpBufferSize)
+{
+    std::u16string lp;
+    if (!lpLocalPath || !read_wstr_u16(lpLocalPath, lp, 2048) ||
+        !lpBufferSize || !tt_mem_writable(lpBufferSize, sizeof(*lpBufferSize)))
+        return ERROR_INVALID_PARAMETER;
+    (void)dwInfoLevel; (void)lpBuffer;
+    return WN_NOT_CONNECTED_;
+}
+
+static WINAPI DWORD tt_NPGetUser(WCHAR *lpName, WCHAR *lpUserName, DWORD *lpnBufferLen)
+{
+    std::u16string nm;
+    if (!read_wstr_u16(lpName, nm, 1024) || !lpnBufferLen || !tt_mem_writable(lpnBufferLen, sizeof(*lpnBufferLen)))
+        return ERROR_INVALID_PARAMETER;
+    (void)lpUserName;
+    return WN_NOT_CONNECTED_;
 }
 
 /* ============================================================================
@@ -2079,6 +3448,20 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     pClose(ev);
 }
 
+static void *g_scardsvr_svchost_globals = nullptr;
+
+static WINAPI DWORD tt_InitSmartCardService(void)
+{
+    return ERROR_SUCCESS;
+}
+
+static WINAPI void tt_SvchostPushServiceGlobals(void *globals)
+{
+    auto &st = scardsvr_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    g_scardsvr_svchost_globals = globals;
+}
+
 /* ============================================================================
  * 5. kerberos.dll & 6. msv1_0.dll (LSA & User-Mode SSP Dispatch Tables)
  * ============================================================================ */
@@ -2108,12 +3491,23 @@ struct SECPKG_USER_FUNCTION_TABLE_ {
 static WCHAR g_krb_name_w[]    = { 'K','e','r','b','e','r','o','s',0 };
 static WCHAR g_krb_comment_w[] = { 'M','i','c','r','o','s','o','f','t',' ','K','e','r','b','e','r','o','s',' ','V','1','.','0',0 };
 
+constexpr NTSTATUS STATUS_NOT_SUPPORTED_     = (NTSTATUS)0xC00000BBu;
+constexpr NTSTATUS STATUS_NO_LOGON_SERVERS_  = (NTSTATUS)0xC000005Eu;
+constexpr NTSTATUS STATUS_LOGON_FAILURE_     = (NTSTATUS)0xC000006Du;
+
+static std::atomic<int> g_krb_initialized{0};
+
 static WINAPI NTSTATUS krb_SpInitialize(ULONG_PTR pkg_id, void *params, void *lsa_fns)
 {
     (void)pkg_id; (void)params; (void)lsa_fns;
+    g_krb_initialized.store(1, std::memory_order_release);
     return STATUS_SUCCESS_;
 }
-static WINAPI NTSTATUS krb_SpShutdown(void) { return STATUS_SUCCESS_; }
+static WINAPI NTSTATUS krb_SpShutdown(void)
+{
+    g_krb_initialized.store(0, std::memory_order_release);
+    return STATUS_SUCCESS_;
+}
 static WINAPI NTSTATUS krb_SpGetInfo(SECPKG_INFO_W_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof(*info))) return STATUS_INVALID_PARAM_;
@@ -2162,6 +3556,7 @@ static WINAPI NTSTATUS tt_krb_SpLsaModeInitialize(ULONG lsa_version, ULONG *pack
     *package_version = SECPKG_INTERFACE_VERSION_;
     *table = &g_krb_lsa_table;
     *table_count = 1;
+    g_krb_initialized.store(1, std::memory_order_release);
     return STATUS_SUCCESS_;
 }
 
@@ -2177,6 +3572,56 @@ static WINAPI NTSTATUS tt_krb_SpUserModeInitialize(ULONG lsa_version, ULONG *pac
     *package_version = SECPKG_INTERFACE_VERSION_;
     *table = &g_krb_user_table;
     *table_count = 1;
+    return STATUS_SUCCESS_;
+}
+
+static WINAPI NTSTATUS tt_KerbDomainChangeCallback(DWORD info_class)
+{
+    (void)info_class;
+    return STATUS_SUCCESS_;
+}
+
+static WINAPI NTSTATUS tt_KerbCreateTokenFromTicket(HANDLE lsa_handle, void *ticket_buf, ULONG ticket_len,
+                                                    ULONG flags, void *out_token, void *out_luid, void *out_status)
+{
+    (void)lsa_handle; (void)flags;
+    if (ticket_len > 0 && (!ticket_buf || !tt_mem_readable(ticket_buf, ticket_len)))
+        return STATUS_INVALID_PARAM_;
+    if (out_token && tt_mem_writable(out_token, sizeof(HANDLE))) *(HANDLE *)out_token = nullptr;
+    if (out_luid && tt_mem_writable(out_luid, 8)) memset(out_luid, 0, 8);
+    if (out_status && tt_mem_writable(out_status, sizeof(NTSTATUS))) *(NTSTATUS *)out_status = STATUS_NO_LOGON_SERVERS_;
+    return STATUS_NO_LOGON_SERVERS_;
+}
+
+static WINAPI BOOL tt_KerbIsInitialized(void)
+{
+    return g_krb_initialized.load(std::memory_order_acquire) ? TRUE : FALSE;
+}
+
+static WINAPI NTSTATUS tt_KerbKdcCallBack(void *ctx)
+{
+    (void)ctx;
+    return STATUS_SUCCESS_;
+}
+
+static WINAPI NTSTATUS tt_KerbMakeKdcCall(void *realm, void *account, ULONG flags,
+                                          void *req_buf, ULONG req_len, void **resp_buf, ULONG *resp_len)
+{
+    (void)realm; (void)account; (void)flags;
+    if (req_len > 0 && (!req_buf || !tt_mem_readable(req_buf, req_len))) return STATUS_INVALID_PARAM_;
+    if (resp_buf) {
+        if (!tt_mem_writable(resp_buf, sizeof(*resp_buf))) return STATUS_INVALID_PARAM_;
+        *resp_buf = nullptr;
+    }
+    if (resp_len) {
+        if (!tt_mem_writable(resp_len, sizeof(*resp_len))) return STATUS_INVALID_PARAM_;
+        *resp_len = 0;
+    }
+    return STATUS_NO_LOGON_SERVERS_;
+}
+
+static WINAPI NTSTATUS tt_Kerberos(void)
+{
     return STATUS_SUCCESS_;
 }
 
@@ -2256,6 +3701,136 @@ static WINAPI NTSTATUS tt_ntlm_SpUserModeInitialize(ULONG lsa_version, ULONG *pa
     return STATUS_SUCCESS_;
 }
 
+static WINAPI NTSTATUS tt_LsaApInitializePackage(ULONG auth_pkg_id, void *lsa_dispatch, void *database,
+                                                 void *confidentiality, void **auth_pkg_name)
+{
+    (void)auth_pkg_id; (void)lsa_dispatch; (void)database; (void)confidentiality;
+    if (auth_pkg_name && !tt_mem_writable(auth_pkg_name, sizeof(*auth_pkg_name)))
+        return STATUS_INVALID_PARAM_;
+    return STATUS_SUCCESS_;
+}
+
+static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, void *client_buf_base,
+                                           ULONG submit_len, void **ret_buf, ULONG *ret_len, NTSTATUS *proto_status)
+{
+    (void)client_req; (void)client_buf_base;
+    if (submit_len > 0 && (!submit_buf || !tt_mem_readable(submit_buf, submit_len)))
+        return STATUS_INVALID_PARAM_;
+    if (ret_buf) {
+        if (!tt_mem_writable(ret_buf, sizeof(*ret_buf))) return STATUS_INVALID_PARAM_;
+        *ret_buf = nullptr;
+    }
+    if (ret_len) {
+        if (!tt_mem_writable(ret_len, sizeof(*ret_len))) return STATUS_INVALID_PARAM_;
+        *ret_len = 0;
+    }
+    if (proto_status) {
+        if (!tt_mem_writable(proto_status, sizeof(*proto_status))) return STATUS_INVALID_PARAM_;
+        *proto_status = STATUS_NOT_SUPPORTED_;
+    }
+    return STATUS_NOT_SUPPORTED_;
+}
+
+static WINAPI NTSTATUS tt_LsaApCallPackagePassthrough(void *client_req, void *submit_buf, void *client_buf_base,
+                                                      ULONG submit_len, void **ret_buf, ULONG *ret_len, NTSTATUS *proto_status)
+{
+    return tt_LsaApCallPackage(client_req, submit_buf, client_buf_base, submit_len, ret_buf, ret_len, proto_status);
+}
+
+static WINAPI NTSTATUS tt_LsaApCallPackageUntrusted(void *client_req, void *submit_buf, void *client_buf_base,
+                                                    ULONG submit_len, void **ret_buf, ULONG *ret_len, NTSTATUS *proto_status)
+{
+    return tt_LsaApCallPackage(client_req, submit_buf, client_buf_base, submit_len, ret_buf, ret_len, proto_status);
+}
+
+static WINAPI void tt_LsaApLogonTerminated(void *logon_id) { (void)logon_id; }
+
+static WINAPI NTSTATUS tt_LsaApLogonUserEx2(void *client_req, ULONG logon_type, void *auth_info, void *client_base,
+                                            ULONG auth_len, void **prof_buf, ULONG *prof_len, void *logon_id,
+                                            NTSTATUS *sub_status, ULONG *tok_info_type, void **tok_info,
+                                            void **acct_name, void **auth_authority, void **machine_name,
+                                            void *primary_creds, void **cached_creds)
+{
+    (void)client_req; (void)logon_type; (void)client_base; (void)logon_id; (void)primary_creds;
+    if (auth_len > 0 && (!auth_info || !tt_mem_readable(auth_info, auth_len))) return STATUS_INVALID_PARAM_;
+    if (prof_buf && tt_mem_writable(prof_buf, sizeof(*prof_buf))) *prof_buf = nullptr;
+    if (prof_len && tt_mem_writable(prof_len, sizeof(*prof_len))) *prof_len = 0;
+    if (sub_status && tt_mem_writable(sub_status, sizeof(*sub_status))) *sub_status = STATUS_LOGON_FAILURE_;
+    if (tok_info_type && tt_mem_writable(tok_info_type, sizeof(*tok_info_type))) *tok_info_type = 0;
+    if (tok_info && tt_mem_writable(tok_info, sizeof(*tok_info))) *tok_info = nullptr;
+    if (acct_name && tt_mem_writable(acct_name, sizeof(*acct_name))) *acct_name = nullptr;
+    if (auth_authority && tt_mem_writable(auth_authority, sizeof(*auth_authority))) *auth_authority = nullptr;
+    if (machine_name && tt_mem_writable(machine_name, sizeof(*machine_name))) *machine_name = nullptr;
+    if (cached_creds && tt_mem_writable(cached_creds, sizeof(*cached_creds))) *cached_creds = nullptr;
+    return STATUS_LOGON_FAILURE_;
+}
+
+static WINAPI NTSTATUS tt_Msv1_0ExportSubAuthenticationRoutine(ULONG logon_level, void *logon_info, ULONG flags,
+                                                              void *user_all, ULONG *which_fields, ULONG *user_flags,
+                                                              BOOL *authoritative, void *logoff_time, void *kickoff_time)
+{
+    (void)logon_level; (void)logon_info; (void)flags; (void)user_all;
+    (void)which_fields; (void)user_flags; (void)authoritative; (void)logoff_time; (void)kickoff_time;
+    return STATUS_NOT_SUPPORTED_;
+}
+
+static WINAPI BOOL tt_Msv1_0SubAuthenticationPresent(ULONG sub_auth_pkg)
+{
+    (void)sub_auth_pkg;
+    return FALSE;
+}
+
+static WINAPI ULONG tt_MsvGetLogonAttemptCount(void) { return 0; }
+
+static WINAPI BOOL tt_MsvIsIpAddressLocal(const WCHAR *addr)
+{
+    std::u16string s;
+    if (!addr || !read_wstr_u16(addr, s, 128) || s.empty()) return FALSE;
+    std::string a = u16_to_utf8(s);
+    struct in_addr v4{};
+    if (inet_pton(AF_INET, a.c_str(), &v4) == 1)
+        return ((ntohl(v4.s_addr) >> 24) == 127u) ? TRUE : FALSE;
+    struct in6_addr v6{};
+    if (inet_pton(AF_INET6, a.c_str(), &v6) == 1)
+        return IN6_IS_ADDR_LOOPBACK(&v6) ? TRUE : FALSE;
+    return FALSE;
+}
+
+static WINAPI BOOL tt_MsvIsLocalhostAliases(const WCHAR *name)
+{
+    std::u16string s;
+    if (!name || !read_wstr_u16(name, s, 256) || s.empty()) return FALSE;
+    std::string a = u16_to_utf8(s);
+    for (char &c : a) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (a == "localhost" || a == "localhost.localdomain" || a == "127.0.0.1" || a == "::1")
+        return TRUE;
+    return FALSE;
+}
+
+static WINAPI NTSTATUS tt_MsvSamLogoff(void *sam_handle, void *logon_info, void *user_sid)
+{
+    (void)sam_handle; (void)logon_info; (void)user_sid;
+    return STATUS_SUCCESS_;
+}
+
+static WINAPI NTSTATUS tt_MsvSamValidate(void *sam_handle, ULONG uas_compat, void *logon_info, void *logon_domain,
+                                        void *user_name, void *workstation, void *chal, void *nt_resp, void *lm_resp,
+                                        void **user_session_key, void **lm_session_key)
+{
+    (void)sam_handle; (void)uas_compat; (void)logon_info; (void)logon_domain;
+    (void)user_name; (void)workstation; (void)chal; (void)nt_resp; (void)lm_resp;
+    if (user_session_key && tt_mem_writable(user_session_key, sizeof(*user_session_key))) *user_session_key = nullptr;
+    if (lm_session_key && tt_mem_writable(lm_session_key, sizeof(*lm_session_key))) *lm_session_key = nullptr;
+    return STATUS_LOGON_FAILURE_;
+}
+
+static WINAPI NTSTATUS tt_MsvValidateTarget(void *target_info, ULONG target_len, ULONG flags)
+{
+    (void)flags;
+    if (target_len > 0 && (!target_info || !tt_mem_readable(target_info, target_len))) return STATUS_INVALID_PARAM_;
+    return STATUS_SUCCESS_;
+}
+
 } // anonymous namespace
 
 TT_EXPORTS("authz", authz_api,
@@ -2304,38 +3879,165 @@ TT_EXPORTS("authz", authz_api,
 )
 
 TT_EXPORTS("ntdsapi", ntdsapi_api,
+    TT_X(DsAddSidHistoryA),
+    TT_X(DsAddSidHistoryW),
     TT_X(DsBindA),
     TT_X(DsBindW),
-    TT_X(DsUnBindA),
-    TT_X(DsUnBindW),
-    TT_X(DsMakeSpnA),
-    TT_X(DsMakeSpnW),
+    TT_X(DsBindWithCredA),
+    TT_X(DsBindWithCredW),
+    TT_X(DsBindWithSpnA),
+    TT_X(DsBindWithSpnW),
+    TT_X(DsClientMakeSpnForTargetServerA),
     TT_X(DsClientMakeSpnForTargetServerW),
-    TT_X(DsGetSpnA),
-    TT_X(DsFreeSpnArrayA),
-    TT_X(DsServerRegisterSpnA),
-    TT_X(DsServerRegisterSpnW),
     TT_X(DsCrackNamesA),
     TT_X(DsCrackNamesW),
+    TT_X(DsCrackSpn2A),
+    TT_X(DsCrackSpn2W),
+    TT_X(DsCrackSpn3W),
+    TT_X(DsCrackSpnA),
+    TT_X(DsCrackSpnW),
+    TT_X(DsCrackUnquotedMangledRdnA),
+    TT_X(DsCrackUnquotedMangledRdnW),
+    TT_X(DsFreeDomainControllerInfoA),
+    TT_X(DsFreeDomainControllerInfoW),
     TT_X(DsFreeNameResultA),
-    TT_X(DsFreeNameResultW)
+    TT_X(DsFreeNameResultW),
+    TT_X(DsFreePasswordCredentials),
+    TT_X(DsFreeSchemaGuidMapA),
+    TT_X(DsFreeSchemaGuidMapW),
+    TT_X(DsFreeSpnArrayA),
+    TT_X(DsFreeSpnArrayW),
+    TT_X(DsGetDomainControllerInfoA),
+    TT_X(DsGetDomainControllerInfoW),
+    TT_X(DsGetRdnW),
+    TT_X(DsGetSpnA),
+    TT_X(DsGetSpnW),
+    TT_X(DsInheritSecurityIdentityA),
+    TT_X(DsInheritSecurityIdentityW),
+    TT_X(DsIsMangledDnA),
+    TT_X(DsIsMangledDnW),
+    TT_X(DsIsMangledRdnValueA),
+    TT_X(DsIsMangledRdnValueW),
+    TT_X(DsListDomainsInSiteA),
+    TT_X(DsListDomainsInSiteW),
+    TT_X(DsListInfoForServerA),
+    TT_X(DsListInfoForServerW),
+    TT_X(DsListRolesA),
+    TT_X(DsListRolesW),
+    TT_X(DsListServersForDomainInSiteA),
+    TT_X(DsListServersForDomainInSiteW),
+    TT_X(DsListServersInSiteA),
+    TT_X(DsListServersInSiteW),
+    TT_X(DsListSitesA),
+    TT_X(DsListSitesW),
+    TT_X(DsLogEntry),
+    TT_X(DsMakePasswordCredentialsA),
+    TT_X(DsMakePasswordCredentialsW),
+    TT_X(DsMakeSpnA),
+    TT_X(DsMakeSpnW),
+    TT_X(DsMapSchemaGuidsA),
+    TT_X(DsMapSchemaGuidsW),
+    TT_X(DsQuoteRdnValueA),
+    TT_X(DsQuoteRdnValueW),
+    TT_X(DsRemoveDsDomainA),
+    TT_X(DsRemoveDsDomainW),
+    TT_X(DsRemoveDsServerA),
+    TT_X(DsRemoveDsServerW),
+    TT_X(DsReplicaAddA),
+    TT_X(DsReplicaAddW),
+    TT_X(DsReplicaConsistencyCheck),
+    TT_X(DsReplicaDelA),
+    TT_X(DsReplicaDelW),
+    TT_X(DsReplicaFreeInfo),
+    TT_X(DsReplicaGetInfo2W),
+    TT_X(DsReplicaGetInfoW),
+    TT_X(DsReplicaModifyA),
+    TT_X(DsReplicaModifyW),
+    TT_X(DsReplicaSyncA),
+    TT_X(DsReplicaSyncAllA),
+    TT_X(DsReplicaSyncAllW),
+    TT_X(DsReplicaSyncW),
+    TT_X(DsReplicaUpdateRefsA),
+    TT_X(DsReplicaUpdateRefsW),
+    TT_X(DsReplicaVerifyObjectsA),
+    TT_X(DsReplicaVerifyObjectsW),
+    TT_X(DsServerRegisterSpnA),
+    TT_X(DsServerRegisterSpnW),
+    TT_X(DsUnBindA),
+    TT_X(DsUnBindW),
+    TT_X(DsUnquoteRdnValueA),
+    TT_X(DsUnquoteRdnValueW),
+    TT_X(DsWriteAccountSpnA),
+    TT_X(DsWriteAccountSpnW),
+    TT_X(DsaopBind),
+    TT_X(DsaopBindWithCred),
+    TT_X(DsaopBindWithSpn),
+    TT_X(DsaopExecuteScript),
+    TT_X(DsaopPrepareScript),
+    TT_X(DsaopUnBind)
 )
 
 TT_EXPORTS("davclnt", davclnt_api,
+    TT_X(DavCancelConnectionsToServer),
+    TT_X(DavFreeUsedDiskSpace),
+    TT_X(DavGetDiskSpaceUsage),
+    TT_X(DavGetTheLockOwnerOfTheFile),
+    TT_X(DavInvalidateCache),
     TT_X(DavRegisterAuthCallback),
-    TT_X(DavUnregisterAuthCallback)
+    TT_X(DavUnregisterAuthCallback),
+    { "DllCanUnloadNow", (void *)tt_dav_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_dav_DllGetClassObject },
+    TT_X(NPAddConnection),
+    TT_X(NPAddConnection3),
+    TT_X(NPCancelConnection),
+    TT_X(NPCloseEnum),
+    TT_X(NPEnumResource),
+    TT_X(NPFormatNetworkName),
+    TT_X(NPGetCaps),
+    TT_X(NPGetConnection),
+    TT_X(NPGetResourceInformation),
+    TT_X(NPGetResourceParent),
+    TT_X(NPGetUniversalName),
+    TT_X(NPGetUser),
+    TT_X(NPOpenEnum)
 )
 
 TT_EXPORTS("scardsvr", scardsvr_api,
-    TT_X(CalaisMain)
+    TT_X(CalaisMain),
+    TT_X(InitSmartCardService),
+    TT_X(SvchostPushServiceGlobals)
 )
 
 TT_EXPORTS("kerberos", kerberos_api,
+    TT_X(KerbCreateTokenFromTicket),
+    TT_X(KerbDomainChangeCallback),
+    TT_X(KerbIsInitialized),
+    TT_X(KerbKdcCallBack),
+    TT_X(KerbMakeKdcCall),
+    TT_X(Kerberos),
+    { "SpInitialize",         (void *)krb_SpInitialize },
+    { "SpInstanceInit",       (void *)krb_SpInstanceInit },
     { "SpLsaModeInitialize",  (void *)tt_krb_SpLsaModeInitialize },
     { "SpUserModeInitialize", (void *)tt_krb_SpUserModeInitialize }
 )
 
 TT_EXPORTS("msv1_0", msv1_0_api,
+    TT_X(LsaApCallPackage),
+    TT_X(LsaApCallPackagePassthrough),
+    TT_X(LsaApCallPackageUntrusted),
+    TT_X(LsaApInitializePackage),
+    TT_X(LsaApLogonTerminated),
+    TT_X(LsaApLogonUserEx2),
+    TT_X(Msv1_0ExportSubAuthenticationRoutine),
+    TT_X(Msv1_0SubAuthenticationPresent),
+    TT_X(MsvGetLogonAttemptCount),
+    TT_X(MsvIsIpAddressLocal),
+    TT_X(MsvIsLocalhostAliases),
+    TT_X(MsvSamLogoff),
+    TT_X(MsvSamValidate),
+    TT_X(MsvValidateTarget),
+    { "SpInitialize",         (void *)ntlm_SpInitialize },
+    { "SpInstanceInit",       (void *)ntlm_SpInstanceInit },
     { "SpLsaModeInitialize",  (void *)tt_ntlm_SpLsaModeInitialize },
     { "SpUserModeInitialize", (void *)tt_ntlm_SpUserModeInitialize }
 )

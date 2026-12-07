@@ -126,6 +126,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "twaindsm", "twaindsm" }, { "twain_32", "twain_32" }, { "srvsvc", "srvsvc" }, { "pstorec", "pstorec" },
     { "joy.cpl", "joy.cpl" }, { "desk.cpl", "desk.cpl" }, { "connect", "connect" }, { "appwiz.cpl", "appwiz.cpl" },
     { "aclui", "aclui" }, { "acledit", "acledit" },
+    /* Topic 474: Bluetooth/IrDA, SNMP, WSD, Cluster, NDF, Query, MPR, MSPorts, Traffic (all isolated) */
+    { "bluetoothapis", "bluetoothapis" }, { "bthprops.cpl", "bthprops.cpl" }, { "irprops.cpl", "irprops.cpl" },
+    { "snmpapi", "snmpapi" }, { "wsnmp32", "wsnmp32" }, { "inetmib1", "inetmib1" }, { "mgmtapi", "mgmtapi" },
+    { "wsdapi", "wsdapi" }, { "clusapi", "clusapi" }, { "ndfapi", "ndfapi" }, { "query", "query" },
+    { "mprapi", "mprapi" }, { "msports", "msports" }, { "traffic", "traffic" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

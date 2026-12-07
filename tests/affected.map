@@ -257,7 +257,7 @@ src/ntdll_syscalls_ext.cpp ^(ntdll|ntdll_ext_433|security|iocp|syscall|export_pa
 tests/ntdll_ext_433.c   ^ntdll_ext_433\b
 src/credui.cpp          ^(p2_sec_439|credman|export_parity|builtin)\b
 src/cryptui.cpp         ^(p2_sec_439|crypt32|export_parity|builtin)\b
-src/p2_security_ext.cpp ^(p2_sec_439|security|export_parity|builtin)\b
+src/p2_security_ext.cpp ^(p2_sec_439|wine_impl_sec_bt_snmp_474|security|export_parity|builtin)\b
 tests/p2_sec_439.c      ^p2_sec_439\b
 src/user32_ui_ext.cpp   ^(p3_ui_core_446|user32ext|export_parity|builtin)\b
 src/gdi_ext.cpp         ^(p3_ui_core_446|gdi|export_parity|builtin)\b
@@ -362,3 +362,6 @@ src/crypto_ssl.inc      ^(wine_impl_cng_dbg_tapi_473|ncrypt|bcrypt|export_parity
 src/dbghelp.cpp         ^(wine_impl_cng_dbg_tapi_473|dbghelp|export_parity|builtin)\b
 src/tapi32.cpp          ^(wine_impl_cng_dbg_tapi_473|export_parity|builtin)\b
 tests/wine_impl_cng_dbg_tapi_473.c ^wine_impl_cng_dbg_tapi_473\b
+tests/wine_impl_sec_bt_snmp_474.c ^wine_impl_sec_bt_snmp_474\b
+src/bluetooth_bth.cpp   ^(wine_impl_sec_bt_snmp_474|export_parity|builtin)\b
+src/snmp_net_ext.cpp    ^(wine_impl_sec_bt_snmp_474|export_parity|builtin)\b
