@@ -21,13 +21,56 @@
 #ifndef STATUS_TOO_MANY_OPENED_FILES
 #define STATUS_TOO_MANY_OPENED_FILES ((NTSTATUS)0xC000011Fu)
 #endif
+#ifndef STATUS_NO_MORE_ENTRIES
+#define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001Au)
+#endif
+#ifndef STATUS_NOT_SUPPORTED
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBu)
+#endif
 #ifndef CRYPT_DEFAULT_CONTAINER_OPTIONAL
 #define CRYPT_DEFAULT_CONTAINER_OPTIONAL 0x00000080u
+#endif
+#ifndef BCRYPT_HASH_REUSABLE_FLAG
+#define BCRYPT_HASH_REUSABLE_FLAG 0x00000020u
 #endif
 
 typedef LONG NTSTATUS;
 typedef NTSTATUS (WINAPI *pNtDuplicateObject_t)(HANDLE, HANDLE, HANDLE, HANDLE *, ACCESS_MASK, ULONG, ULONG);
 typedef ULONG (WINAPI *pRtlNtStatusToDosError_t)(NTSTATUS);
+typedef NTSTATUS (WINAPI *pNtGetNextThread_t)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+typedef NTSTATUS (WINAPI *pNtAllocateVirtualMemory_t)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *pNtQueryInformationProcess_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef DWORD (WINAPI *pPssCaptureSnapshot_t)(HANDLE, DWORD, DWORD, HANDLE *);
+typedef DWORD (WINAPI *pPssFreeSnapshot_t)(HANDLE, HANDLE);
+
+typedef struct {
+    NTSTATUS ExitStatus;
+    void *PebBaseAddress;
+    ULONG_PTR AffinityMask;
+    LONG BasePriority;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR InheritedFromUniqueProcessId;
+} PBI_466;
+
+typedef struct {
+    DWORD Version;
+    void *FuncVerifyImage;
+    void *FuncReturnhWnd;
+    DWORD dwProvType;
+    BYTE *pbContextInfo;
+    DWORD cbContextInfo;
+    const char *pszProvName;
+} VTABLE_A_466;
+
+typedef struct {
+    DWORD Version;
+    void *FuncVerifyImage;
+    void *FuncReturnhWnd;
+    DWORD dwProvType;
+    BYTE *pbContextInfo;
+    DWORD cbContextInfo;
+    const WCHAR *pszProvName;
+} VTABLE_W_466;
 
 static int g_failures = 0;
 
@@ -86,7 +129,9 @@ static int run_child_mode(const char *mode)
     return 1;
 }
 
-static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtStatusToDosError_t pRtlErr)
+static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtStatusToDosError_t pRtlErr,
+                                            pNtGetNextThread_t pNtGetNextThr, pNtAllocateVirtualMemory_t pNtAllocVM,
+                                            pNtQueryInformationProcess_t pNtQIP)
 {
     /* 0. RtlNtStatusToDosError mappings */
     CHECK(pRtlErr(STATUS_PROCESS_IS_TERMINATING) == ERROR_ACCESS_DENIED,
@@ -95,6 +140,14 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
     CHECK(pRtlErr(STATUS_TOO_MANY_OPENED_FILES) == ERROR_TOO_MANY_OPEN_FILES,
           "RtlNtStatusToDosError(STATUS_TOO_MANY_OPENED_FILES)=%lu",
           (unsigned long)pRtlErr(STATUS_TOO_MANY_OPENED_FILES));
+
+    /* DP-3: GetExitCodeProcess output pointer probing */
+    SetLastError(0);
+    CHECK(!GetExitCodeProcess(GetCurrentProcess(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "GetExitCodeProcess(NULL) err=%lu", (unsigned long)GetLastError());
+    SetLastError(0);
+    CHECK(!GetExitCodeProcess(GetCurrentProcess(), (DWORD *)(uintptr_t)0x10) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "GetExitCodeProcess(bad ptr) err=%lu", (unsigned long)GetLastError());
 
     /* 1a. Already-exited child (waited) */
     PROCESS_INFORMATION pi;
@@ -184,6 +237,44 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
         SetLastError(0);
         CHECK(!DebugBreakProcess(pi.hProcess) && GetLastError() == ERROR_ACCESS_DENIED,
               "DebugBreakProcess(dead) err=%lu (want 5)", (unsigned long)GetLastError());
+
+        /* DP-1: NtGetNextThread on dead child -> STATUS_NO_MORE_ENTRIES */
+        if (pNtGetNextThr) {
+            HANDLE th = NULL;
+            NTSTATUS tst = pNtGetNextThr(pi.hProcess, NULL, THREAD_QUERY_INFORMATION, 0, 0, &th);
+            CHECK(tst == STATUS_NO_MORE_ENTRIES && th == NULL,
+                  "DP-1: NtGetNextThread(dead)=0x%08lx (want STATUS_NO_MORE_ENTRIES)", (unsigned long)tst);
+        }
+
+        /* DP-2: VirtualAllocEx & NtAllocateVirtualMemory on dead child */
+        SetLastError(0);
+        void *vm_p = VirtualAllocEx(pi.hProcess, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(!vm_p && GetLastError() == ERROR_ACCESS_DENIED,
+              "DP-2: VirtualAllocEx(dead) p=%p err=%lu (want 5)", vm_p, (unsigned long)GetLastError());
+        if (pNtAllocVM) {
+            void *base = NULL;
+            SIZE_T rsz = 4096;
+            NTSTATUS vst = pNtAllocVM(pi.hProcess, &base, 0, &rsz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(vst == STATUS_PROCESS_IS_TERMINATING,
+                  "DP-2: NtAllocateVirtualMemory(dead)=0x%08lx (want 0xC000010A)", (unsigned long)vst);
+        }
+
+        /* DP-4: QueryFullProcessImageNameW & PssCaptureSnapshot(VA_CLONE) on dead child */
+        WCHAR imgbuf[MAX_PATH];
+        DWORD imglen = MAX_PATH;
+        SetLastError(0);
+        CHECK(!QueryFullProcessImageNameW(pi.hProcess, 0, imgbuf, &imglen) && GetLastError() == ERROR_ACCESS_DENIED,
+              "DP-4: QueryFullProcessImageNameW(dead) err=%lu (want 5)", (unsigned long)GetLastError());
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        pPssCaptureSnapshot_t pPssCap = k32 ? (pPssCaptureSnapshot_t)GetProcAddress(k32, "PssCaptureSnapshot") : NULL;
+        pPssFreeSnapshot_t pPssFree = k32 ? (pPssFreeSnapshot_t)GetProcAddress(k32, "PssFreeSnapshot") : NULL;
+        if (pPssCap) {
+            HANDLE snap = NULL;
+            DWORD perr = pPssCap(pi.hProcess, 0x00000001u /* PSS_CAPTURE_VA_CLONE */, 0, &snap);
+            CHECK(perr == ERROR_ACCESS_DENIED && snap == NULL,
+                  "DP-4: PssCaptureSnapshot(dead, VA_CLONE)=%lu (want 5)", (unsigned long)perr);
+            if (snap && pPssFree) pPssFree(GetCurrentProcess(), snap);
+        }
 
         /* Keep pi.hProcess open for S5 cross-process exited-process duplication below, then close */
         /* 1d & S5: Live child tests */
@@ -280,6 +371,44 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
                 }
             }
 
+            /* DP-1: NtGetNextThread on LIVE remote process MUST enumerate >= 1 thread */
+            if (pNtGetNextThr) {
+                HANDLE cur = NULL, nxt = NULL;
+                int count = 0;
+                while (pNtGetNextThr(livePi.hProcess, cur, THREAD_QUERY_INFORMATION, 0, 0, &nxt) == 0 && nxt) {
+                    if (cur) CloseHandle(cur);
+                    cur = nxt;
+                    nxt = NULL;
+                    CHECK(GetThreadId(cur) != 0, "DP-1: enumerated remote thread has tid=0");
+                    count++;
+                    if (count > 32) break;
+                }
+                if (cur) CloseHandle(cur);
+                CHECK(count >= 1, "DP-1: NtGetNextThread(live child) enumerated %d threads (want >= 1)", count);
+            }
+
+            /* H1: OpenProcess non-child live handle duplicated across processes stays live (not exited) */
+            HANDLE hOpenLive = OpenProcess(PROCESS_ALL_ACCESS, FALSE, livePi.dwProcessId);
+            CHECK(hOpenLive != NULL, "OpenProcess(live) failed err=%lu", (unsigned long)GetLastError());
+            if (hOpenLive) {
+                HANDLE hRemLive = NULL, hBackLive = NULL;
+                CHECK(DuplicateHandle(GetCurrentProcess(), hOpenLive, livePi.hProcess, &hRemLive, 0, FALSE, DUPLICATE_SAME_ACCESS) && hRemLive,
+                      "H1: DuplicateHandle(live proc -> live) failed err=%lu", (unsigned long)GetLastError());
+                if (hRemLive) {
+                    CHECK(DuplicateHandle(livePi.hProcess, hRemLive, GetCurrentProcess(), &hBackLive, 0, FALSE,
+                                          DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE) && hBackLive,
+                          "H1: DuplicateHandle(live proc <- live) failed err=%lu", (unsigned long)GetLastError());
+                    if (hBackLive) {
+                        DWORD ecLive = 0;
+                        CHECK(WaitForSingleObject(hBackLive, 0) == WAIT_TIMEOUT, "H1: live proc falsely signaled");
+                        CHECK(GetExitCodeProcess(hBackLive, &ecLive) && ecLive == STILL_ACTIVE,
+                              "H1: live proc exit code=%lu (want STILL_ACTIVE)", (unsigned long)ecLive);
+                        CloseHandle(hBackLive);
+                    }
+                }
+                CloseHandle(hOpenLive);
+            }
+
             /* Shut down live child cleanly */
             CloseHandle(wrIn);
             wrIn = NULL;
@@ -330,6 +459,13 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
                       iter, (unsigned long)w);
                 CHECK(got_ec && ec == 77,
                       "race iter=%d: GetExitCodeProcess=%d ec=%lu (want 77)", iter, (int)got_ec, (unsigned long)ec);
+                if (pNtQIP) {
+                    PBI_466 pbi;
+                    memset(&pbi, 0, sizeof pbi);
+                    NTSTATUS qst = pNtQIP(rpi.hProcess, 0 /* ProcessBasicInformation */, &pbi, sizeof pbi, NULL);
+                    CHECK(qst == 0 && pbi.ExitStatus == 77,
+                          "DP-3 race iter=%d: NtQIP ExitStatus=%ld (want 77)", iter, (long)pbi.ExitStatus);
+                }
                 CHECK(!CloseHandle(hEv) && GetLastError() == ERROR_INVALID_HANDLE,
                       "race iter=%d: DUPLICATE_CLOSE_SOURCE did not close source", iter);
                 saw_fail = TRUE;
@@ -477,6 +613,199 @@ static void test_crypt_acquire_context(void)
 
     CHECK(CryptAcquireContextW(NULL, long_w, NULL, PROV_RSA_AES, CRYPT_DELETEKEYSET),
           "200-char container delete failed err=0x%08lx", (unsigned long)GetLastError());
+
+    /* M2 + CR-6: duplicate CRYPT_NEWKEYSET -> NTE_EXISTS; CRYPT_VERIFYCONTEXT + non-empty cont -> NTE_BAD_FLAGS */
+    HCRYPTPROV pdup = 0;
+    CHECK(CryptAcquireContextW(&p, long_w, NULL, PROV_RSA_AES, CRYPT_NEWKEYSET) && p != 0,
+          "M2: create 200-char container failed");
+    SetLastError(0);
+    CHECK(!CryptAcquireContextW(&pdup, long_w, NULL, PROV_RSA_AES, CRYPT_NEWKEYSET) && GetLastError() == (DWORD)NTE_EXISTS,
+          "M2: duplicate 200-char NEWKEYSET err=0x%08lx (want NTE_EXISTS)", (unsigned long)GetLastError());
+    if (p) CryptReleaseContext(p, 0);
+    CryptAcquireContextW(NULL, long_w, NULL, PROV_RSA_AES, CRYPT_DELETEKEYSET);
+
+    SetLastError(0);
+    CHECK(!CryptAcquireContextW(&p, L"nonempty-vc", NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+          "CR-6: VERIFYCONTEXT + non-empty container err=0x%08lx (want NTE_BAD_FLAGS)", (unsigned long)GetLastError());
+
+    /* CR-1, CR-3, CR-4, CR-5, CR-6: CryptoAPI provider/hash/random/enum parity */
+    p = 0;
+    CHECK(CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && p != 0, "acquire AES verify");
+    if (p) {
+        /* CR-3: PP_IMPTYPE -> CRYPT_IMPL_SOFTWARE (2) */
+        DWORD imp = 0, impl = sizeof imp;
+        CHECK(CryptGetProvParam(p, PP_IMPTYPE, (BYTE *)&imp, &impl, 0) && imp == CRYPT_IMPL_SOFTWARE,
+              "CR-3: PP_IMPTYPE=%lu (want CRYPT_IMPL_SOFTWARE=2)", (unsigned long)imp);
+
+        /* CR-4: CryptGenRandom handle & buffer validation */
+        BYTE rb[16];
+        SetLastError(0);
+        CHECK(!CryptGenRandom(0, sizeof rb, rb) && GetLastError() == ERROR_INVALID_HANDLE,
+              "CR-4: CryptGenRandom(0) err=%lu (want ERROR_INVALID_HANDLE)", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!CryptGenRandom(p, sizeof rb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "CR-4: CryptGenRandom(NULL buf) err=%lu (want ERROR_INVALID_PARAMETER)", (unsigned long)GetLastError());
+
+        /* CR-1: CryptCreateHash flags/handle/key/out checks */
+        HCRYPTHASH hh = 0;
+        SetLastError(0);
+        CHECK(!CryptCreateHash(0, CALG_SHA_256, 0, 0, &hh) && GetLastError() == ERROR_INVALID_HANDLE,
+              "CR-1: CryptCreateHash(bad prov) err=%lu", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!CryptCreateHash(p, CALG_SHA_256, 0, 1, &hh) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+              "CR-1: CryptCreateHash(bad flags) err=0x%08lx", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!CryptCreateHash(p, CALG_SHA_256, (HCRYPTKEY)(uintptr_t)0x1234, 0, &hh) && GetLastError() == (DWORD)NTE_BAD_KEY,
+              "CR-1: CryptCreateHash(key on SHA256) err=0x%08lx", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!CryptCreateHash(p, CALG_SHA_256, 0, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "CR-1: CryptCreateHash(NULL out) err=%lu", (unsigned long)GetLastError());
+
+        /* CR-6: CryptGenKey unknown lower flags, CryptGetHashParam NULL len, CryptSetHashParam flags */
+        HCRYPTKEY gk = 0;
+        SetLastError(0);
+        CHECK(!CryptGenKey(p, AT_SIGNATURE, (1024u << 16) | 0x0200u, &gk) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+              "CR-6: CryptGenKey(bad lower flag) err=0x%08lx", (unsigned long)GetLastError());
+
+        CHECK(CryptCreateHash(p, CALG_SHA_256, 0, 0, &hh) && hh != 0, "create SHA256 hash");
+        if (hh) {
+            SetLastError(0);
+            CHECK(!CryptGetHashParam(hh, HP_HASHSIZE, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "CR-6: CryptGetHashParam(NULL len) err=%lu", (unsigned long)GetLastError());
+            BYTE z32[32] = { 0 };
+            SetLastError(0);
+            CHECK(!CryptSetHashParam(hh, HP_HASHVAL, z32, 1) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+                  "CR-6: CryptSetHashParam(flags=1) err=0x%08lx", (unsigned long)GetLastError());
+            CryptDestroyHash(hh);
+        }
+        CryptReleaseContext(p, 0);
+    }
+
+    /* CR-5: CryptEnumProvidersW lists all 11 CSPs and validates reserved/flags */
+    {
+        DWORD pt = 0, nl = 0, dummy = 1;
+        SetLastError(0);
+        CHECK(!CryptEnumProvidersW(0, &dummy, 0, &pt, NULL, &nl) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "CR-5: CryptEnumProvidersW(reserved!=NULL) err=%lu", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!CryptEnumProvidersW(0, NULL, 1, &pt, NULL, &nl) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+              "CR-5: CryptEnumProvidersW(flags!=0) err=0x%08lx", (unsigned long)GetLastError());
+        int nprov = 0, saw_dss = 0, saw_rsasig = 0;
+        for (DWORD idx = 0; ; idx++) {
+            WCHAR pnm[256] = { 0 };
+            DWORD l = sizeof pnm;
+            if (!CryptEnumProvidersW(idx, NULL, 0, &pt, pnm, &l)) break;
+            nprov++;
+            if (pt == 3) saw_dss = 1;
+            if (pt == 2) saw_rsasig = 1;
+        }
+        CHECK(nprov >= 11 && saw_dss && saw_rsasig && GetLastError() == ERROR_NO_MORE_ITEMS,
+              "CR-5: CryptEnumProvidersW count=%d dss=%d rsasig=%d err=%lu",
+              nprov, saw_dss, saw_rsasig, (unsigned long)GetLastError());
+    }
+
+    /* CR-2: dssenh.dll CPAcquireContext / CPAcquireContextW / PP_CONTAINER parity */
+    HMODULE hdss = LoadLibraryA("dssenh.dll");
+    CHECK(hdss != NULL, "LoadLibraryA(dssenh.dll) failed");
+    if (hdss) {
+        typedef BOOL (WINAPI *cp_acq_a_t)(HCRYPTPROV *, const char *, DWORD, const VTABLE_A_466 *);
+        typedef BOOL (WINAPI *cp_acq_w_t)(HCRYPTPROV *, const WCHAR *, DWORD, const VTABLE_W_466 *);
+        typedef BOOL (WINAPI *cp_rel_t)(HCRYPTPROV, DWORD);
+        typedef BOOL (WINAPI *cp_get_t)(HCRYPTPROV, DWORD, BYTE *, DWORD *, DWORD);
+        cp_acq_a_t pAcqA = (cp_acq_a_t)GetProcAddress(hdss, "CPAcquireContext");
+        cp_acq_w_t pAcqW = (cp_acq_w_t)GetProcAddress(hdss, "CPAcquireContextW");
+        cp_rel_t pRel = (cp_rel_t)GetProcAddress(hdss, "CPReleaseContext");
+        cp_get_t pGet = (cp_get_t)GetProcAddress(hdss, "CPGetProvParam");
+        CHECK(pAcqA && pAcqW && pRel && pGet, "CR-2: missing dssenh exports (CPAcquireContextW=%p)", (void *)pAcqW);
+        if (pAcqA && pAcqW && pRel && pGet) {
+            VTABLE_A_466 vta; memset(&vta, 0, sizeof vta); vta.Version = 3; vta.dwProvType = 13;
+            VTABLE_W_466 vtw; memset(&vtw, 0, sizeof vtw); vtw.Version = 3; vtw.dwProvType = 13;
+            HCRYPTPROV dp = 0;
+            /* Unknown flags & conflicting flags -> NTE_BAD_FLAGS */
+            SetLastError(0);
+            CHECK(!pAcqA(&dp, NULL, 0x1000u, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+                  "CR-2: dssenh unknown flag err=0x%08lx", (unsigned long)GetLastError());
+            SetLastError(0);
+            CHECK(!pAcqA(&dp, NULL, CRYPT_NEWKEYSET | CRYPT_DELETEKEYSET, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+                  "CR-2: dssenh NEW|DELETE err=0x%08lx", (unsigned long)GetLastError());
+            SetLastError(0);
+            CHECK(!pAcqA(&dp, "nonempty", CRYPT_VERIFYCONTEXT, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+                  "CR-2: dssenh VERIFY+cont err=0x%08lx", (unsigned long)GetLastError());
+            /* Clean default container without optional -> NTE_BAD_KEYSET; with optional -> succeeds + PP_CONTAINER NTE_BAD_KEYSET */
+            pAcqA(NULL, NULL, CRYPT_DELETEKEYSET, &vta);
+            SetLastError(0);
+            CHECK(!pAcqA(&dp, NULL, 0, &vta) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
+                  "CR-2: dssenh missing default err=0x%08lx", (unsigned long)GetLastError());
+            CHECK(pAcqA(&dp, NULL, CRYPT_DEFAULT_CONTAINER_OPTIONAL, &vta) && dp != 0,
+                  "CR-2: dssenh DEFAULT_CONTAINER_OPTIONAL err=0x%08lx", (unsigned long)GetLastError());
+            if (dp) {
+                char cb[64]; DWORD cl = sizeof cb;
+                SetLastError(0);
+                CHECK(!pGet(dp, PP_CONTAINER, (BYTE *)cb, &cl, 0) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
+                      "CR-2: dssenh PP_CONTAINER on optional-no-cont err=0x%08lx", (unsigned long)GetLastError());
+                pRel(dp, 0);
+            }
+            /* CPAcquireContextW roundtrip */
+            dp = 0;
+            CHECK(pAcqW(&dp, L"dss-wide-466", CRYPT_NEWKEYSET, &vtw) && dp != 0,
+                  "CR-2: dssenh CPAcquireContextW NEWKEYSET err=0x%08lx", (unsigned long)GetLastError());
+            if (dp) {
+                char cb[64] = { 0 }; DWORD cl = sizeof cb;
+                CHECK(pGet(dp, PP_CONTAINER, (BYTE *)cb, &cl, 0) && !strcmp(cb, "dss-wide-466"),
+                      "CR-2: dssenh wide PP_CONTAINER=%s", cb);
+                pRel(dp, 0);
+            }
+            CHECK(pAcqW(NULL, L"dss-wide-466", CRYPT_DELETEKEYSET, &vtw), "CR-2: dssenh wide DELETEKEYSET");
+        }
+        FreeLibrary(hdss);
+    }
+
+    /* CR-7: BCrypt* zero *out on error & reject REUSABLE on non-hash; NCrypt* empty provider & 512-char cap */
+    HMODULE hbc = LoadLibraryA("bcrypt.dll");
+    if (hbc) {
+        typedef NTSTATUS (WINAPI *bopen_t)(void **, const WCHAR *, const WCHAR *, ULONG);
+        typedef NTSTATUS (WINAPI *bchash_t)(void *, void **, BYTE *, ULONG, BYTE *, ULONG, ULONG);
+        bopen_t pBOpen = (bopen_t)GetProcAddress(hbc, "BCryptOpenAlgorithmProvider");
+        bchash_t pBHash = (bchash_t)GetProcAddress(hbc, "BCryptCreateHash");
+        if (pBOpen && pBHash) {
+            void *alg = (void *)(uintptr_t)0xDEADBEEF;
+            NTSTATUS st = pBOpen(&alg, L"NO_SUCH_ALG_466", NULL, 0);
+            CHECK(st != 0 && alg == NULL, "CR-7: BCryptOpenAlgorithmProvider error did not zero *out (%p)", alg);
+            alg = (void *)(uintptr_t)0xDEADBEEF;
+            st = pBOpen(&alg, L"AES", NULL, BCRYPT_HASH_REUSABLE_FLAG);
+            CHECK(st == STATUS_NOT_SUPPORTED && alg == NULL,
+                  "CR-7: BCryptOpenAlgorithmProvider(AES, REUSABLE)=0x%08lx out=%p", (unsigned long)st, alg);
+            void *hh = (void *)(uintptr_t)0xDEADBEEF;
+            st = pBHash((void *)(uintptr_t)0x123456, &hh, NULL, 0, NULL, 0, 0);
+            CHECK(st == STATUS_INVALID_HANDLE && hh == NULL,
+                  "CR-7: BCryptCreateHash(bad alg)=0x%08lx out=%p", (unsigned long)st, hh);
+        }
+        FreeLibrary(hbc);
+    }
+    HMODULE hnc = LoadLibraryA("ncrypt.dll");
+    if (hnc) {
+        typedef LONG (WINAPI *nopen_t)(ULONG_PTR *, const WCHAR *, DWORD);
+        typedef LONG (WINAPI *ncreate_t)(ULONG_PTR, ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD);
+        typedef LONG (WINAPI *nfree_t)(ULONG_PTR);
+        nopen_t pNOpen = (nopen_t)GetProcAddress(hnc, "NCryptOpenStorageProvider");
+        ncreate_t pNCreate = (ncreate_t)GetProcAddress(hnc, "NCryptCreatePersistedKey");
+        nfree_t pNFree = (nfree_t)GetProcAddress(hnc, "NCryptFreeObject");
+        if (pNOpen && pNCreate && pNFree) {
+            ULONG_PTR ncp = 0;
+            CHECK(pNOpen(&ncp, L"", 0) == 0 && ncp != 0, "CR-7: NCryptOpenStorageProvider(L\"\") failed");
+            if (ncp) {
+                WCHAR too_long[514];
+                for (int i = 0; i < 513; i++) too_long[i] = L'k';
+                too_long[513] = 0;
+                ULONG_PTR nk = (ULONG_PTR)0xDEADBEEF;
+                LONG nst = pNCreate(ncp, &nk, L"RSA", too_long, 0, 0);
+                CHECK(nst == (LONG)NTE_INVALID_PARAMETER && nk == 0,
+                      "CR-7: NCryptCreatePersistedKey(513 chars)=0x%08lx nk=%p", (unsigned long)nst, (void *)nk);
+                pNFree(ncp);
+            }
+        }
+        FreeLibrary(hnc);
+    }
 }
 
 int main(int argc, char **argv)
@@ -486,9 +815,12 @@ int main(int argc, char **argv)
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     pNtDuplicateObject_t pNtDup = (pNtDuplicateObject_t)GetProcAddress(ntdll, "NtDuplicateObject");
     pRtlNtStatusToDosError_t pRtlErr = (pRtlNtStatusToDosError_t)GetProcAddress(ntdll, "RtlNtStatusToDosError");
-    CHECK(pNtDup && pRtlErr, "missing ntdll exports");
+    pNtGetNextThread_t pNtGetNextThr = (pNtGetNextThread_t)GetProcAddress(ntdll, "NtGetNextThread");
+    pNtAllocateVirtualMemory_t pNtAllocVM = (pNtAllocateVirtualMemory_t)GetProcAddress(ntdll, "NtAllocateVirtualMemory");
+    pNtQueryInformationProcess_t pNtQIP = (pNtQueryInformationProcess_t)GetProcAddress(ntdll, "NtQueryInformationProcess");
+    CHECK(pNtDup && pRtlErr && pNtGetNextThr && pNtAllocVM && pNtQIP, "missing ntdll exports");
 
-    if (pNtDup && pRtlErr) test_duplicate_handle_dead_peer(pNtDup, pRtlErr);
+    if (pNtDup && pRtlErr) test_duplicate_handle_dead_peer(pNtDup, pRtlErr, pNtGetNextThr, pNtAllocVM, pNtQIP);
     test_crypt_acquire_context();
 
     if (g_failures) {

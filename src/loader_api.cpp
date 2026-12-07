@@ -753,6 +753,11 @@ static WCHAR *image_of(HANDLE process, DWORD *err = NULL)
             if (err) *err = ERROR_ACCESS_DENIED;
             return NULL;
         }
+        extern bool tt_spawn_ended(HANDLE h);
+        if (o->u.process.pid != getpid() && tt_spawn_ended(process)) {
+            if (err) *err = ERROR_ACCESS_DENIED;
+            return NULL;
+        }
         pid = (DWORD)o->u.process.pid;
     }
     WCHAR *img = tt_process_image_path(pid);

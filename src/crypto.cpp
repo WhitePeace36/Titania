@@ -319,14 +319,29 @@ static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags)
 }
 static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
 {
-    (void)h;
-    for (DWORD o = 0; o < n;) { ssize_t r = getrandom(buf + o, n - o, 0); if (r <= 0) return fail(NTE_BAD_UID); o += (DWORD)r; }
+    auto p = as_prov(h);
+    if (!p) return fail(ERROR_INVALID_HANDLE);
+    if (n && (!buf || !tt_mem_writable(buf, n))) return fail(ERROR_INVALID_PARAMETER);
+    for (DWORD o = 0; o < n;) {
+        ssize_t r = getrandom(buf + o, n - o, 0);
+        if (r < 0) { if (errno == EINTR) continue; return fail(0x80090020u /* NTE_FAIL */); }
+        o += (DWORD)r;
+    }
     return TRUE;
 }
-/* CryptEnumProviders: the providers every Windows has (CryptAcquireContext accepts them all) */
+/* CryptEnumProviders: the standard Microsoft CSPs (CryptAcquireContext accepts them all) */
 static const struct { const char *name; DWORD type; } providers[] = {
-    { "Microsoft Base Cryptographic Provider v1.0", 1 }, { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
-    { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 }, { "Microsoft Strong Cryptographic Provider", 1 },
+    { "Microsoft Base Cryptographic Provider v1.0", 1 },
+    { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
+    { "Microsoft Strong Cryptographic Provider", 1 },
+    { "Microsoft RSA Signature Cryptographic Provider", 2 },
+    { "Microsoft Base DSS Cryptographic Provider", 3 },
+    { "Microsoft RSA SChannel Cryptographic Provider", 12 },
+    { "Microsoft Base DSS and Diffie-Hellman Cryptographic Provider", 13 },
+    { "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider", 13 },
+    { "Microsoft DH SChannel Cryptographic Provider", 18 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 },
 };
 /* CryptEnumProviderTypes: the standard Windows CryptoAPI provider types and default CSPs */
 static const struct { DWORD type; const char *name; const char *def_prov; } prov_types[] = {
@@ -351,16 +366,31 @@ static const struct { const char *name; DWORD type; } known_set_providers[] = {
     { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 },
     { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 },
 };
-template <class C> static BOOL enum_providers(DWORD i, DWORD *type, C *name, DWORD *len)
+template <class C> static BOOL enum_providers(DWORD i, DWORD *reserved, DWORD flags, DWORD *type, C *name, DWORD *len)
 {
-    if (i >= sizeof providers / sizeof providers[0]) { tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */); return FALSE; }
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (reserved || !type || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (flags) return fail(NTE_BAD_FLAGS);
+    if (!tt_mem_writable(type, sizeof(DWORD)) || !tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if (i >= sizeof providers / sizeof providers[0]) return fail(259 /* ERROR_NO_MORE_ITEMS */);
     size_t l = strlen(providers[i].name), need = (l + 1) * sizeof(C);
-    if (type) *type = providers[i].type;
-    if (!name) { *len = (DWORD)need; return TRUE; }
-    if (*len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    for (size_t k = 0; k <= l; k++) name[k] = (C)providers[i].name[k];
-    *len = (DWORD)need;
+    DWORD t = providers[i].type;
+    DWORD n32 = (DWORD)need;
+    if (!name) {
+        memcpy(type, &t, sizeof(DWORD));
+        memcpy(len, &n32, sizeof(DWORD));
+        return TRUE;
+    }
+    DWORD cap = 0;
+    memcpy(&cap, len, sizeof(DWORD));
+    if (cap < n32) {
+        memcpy(type, &t, sizeof(DWORD));
+        memcpy(len, &n32, sizeof(DWORD));
+        return fail(ERROR_MORE_DATA);
+    }
+    if (!tt_mem_writable(name, need)) return fail(ERROR_INVALID_PARAMETER);
+    memcpy(type, &t, sizeof(DWORD));
+    for (size_t k = 0; k <= l; k++) { C ch = (C)providers[i].name[k]; memcpy(name + k, &ch, sizeof(C)); }
+    memcpy(len, &n32, sizeof(DWORD));
     return TRUE;
 }
 template <class C> static BOOL enum_provider_types(DWORD i, DWORD *reserved, DWORD flags, DWORD *type, C *name, DWORD *len)
@@ -616,8 +646,8 @@ static WINAPI BOOL tt_CryptSetProviderA(const char *prov_name, DWORD type)
 }
 static WINAPI BOOL tt_CryptGetDefaultProviderW(DWORD type, DWORD *r, DWORD f, WCHAR *name, DWORD *len) { return default_provider(type, r, f, name, len); }
 static WINAPI BOOL tt_CryptGetDefaultProviderA(DWORD type, DWORD *r, DWORD f, char *name, DWORD *len) { return default_provider(type, r, f, name, len); }
-static WINAPI BOOL tt_CryptEnumProvidersW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
-static WINAPI BOOL tt_CryptEnumProvidersA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
+static WINAPI BOOL tt_CryptEnumProvidersW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { return enum_providers(i, r, f, type, name, len); }
+static WINAPI BOOL tt_CryptEnumProvidersA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { return enum_providers(i, r, f, type, name, len); }
 static WINAPI BOOL tt_CryptEnumProviderTypesW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { return enum_provider_types(i, r, f, type, name, len); }
 static WINAPI BOOL tt_CryptEnumProviderTypesA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { return enum_provider_types(i, r, f, type, name, len); }
 static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
@@ -633,7 +663,7 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
         s = p->container.c_str();
         break;
     }
-    case 3: v = 1; dw = true; break;                                            /* PP_IMPTYPE: software */
+    case 3: v = 2; dw = true; break;                                            /* PP_IMPTYPE: CRYPT_IMPL_SOFTWARE */
     case 5: v = 0x200; dw = true; break;                                        /* PP_VERSION 2.0 */
     case 16: v = 24; dw = true; break;                                          /* PP_PROVTYPE: PROV_RSA_AES */
     default: return fail(NTE_BAD_TYPE);
@@ -648,33 +678,48 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
 }
 static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
-    (void)flags;
     auto pv = as_prov(prov);
-    if (!pv || !out) return fail(ERROR_INVALID_PARAMETER);
+    if (!pv) return fail(ERROR_INVALID_HANDLE);
+    if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
+    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    if (flags) return fail(NTE_BAD_FLAGS);
     if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
+    if (algid != 0x8009 && key) return fail(NTE_BAD_KEY);
     auto k = algid == 0x8009 ? as_ckey(key) : capi_ref<capi_key>();
     if (algid == 0x8009 && !k) return fail(NTE_BAD_KEY);
     capi_hash *h = new capi_hash();
     h->algid = algid;
     if (k) { h->hmac_key = k->key; h->has_hmac_key = true; }
-    h->prov = pv.get();
-    h->prov_id = pv->id;
-    h->prov->refs.fetch_add(1, std::memory_order_relaxed);
     if (algid != 0x8009 && !capi_start(h)) {
         delete h;
         return fail(NTE_BAD_ALGID);
     }
+    h->prov = pv.get();
+    h->prov_id = pv->id;
+    h->prov->refs.fetch_add(1, std::memory_order_relaxed);
     capi_reg(h);
-    *out = (ULONG_PTR)h;
+    ULONG_PTR hv = (ULONG_PTR)h;
+    memcpy(out, &hv, sizeof hv);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *data, DWORD flags)
 {
-    (void)flags;
     auto h = as_chash(hh);
     if (!h) return fail(NTE_BAD_HASH);
-    if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, ... } */ && data) { h->hmac_algid = *(const DWORD *)data; return TRUE; }
-    if (param == 2 /* HP_HASHVAL */ && data) { if (!capi_start(h.get())) return fail(NTE_BAD_HASH); memcpy(h->h.value, data, h->h.size()); h->h.vlen = h->h.size(); h->h.done = true; return TRUE; }
+    if (flags) return fail(NTE_BAD_FLAGS);
+    if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, ... } */) {
+        if (!data || !tt_mem_readable(data, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+        DWORD ha = 0; memcpy(&ha, data, sizeof(DWORD));
+        h->hmac_algid = ha;
+        return TRUE;
+    }
+    if (param == 2 /* HP_HASHVAL */) {
+        if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
+        DWORD sz = h->h.size();
+        if (!data || (sz && !tt_mem_readable(data, sz))) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(h->h.value, data, sz); h->h.vlen = sz; h->h.done = true;
+        return TRUE;
+    }
     return fail(NTE_BAD_TYPE);
 }
 static WINAPI BOOL tt_CryptHashData(ULONG_PTR hh, const BYTE *data, DWORD n, DWORD flags)
@@ -707,7 +752,8 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
 {
     (void)flags;
     auto h = as_chash(hh);
-    if (!h || !len) return fail(NTE_BAD_HASH);
+    if (!h) return fail(NTE_BAD_HASH);
+    if (!len || !tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     DWORD v;
     switch (param) {

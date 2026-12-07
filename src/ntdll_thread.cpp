@@ -304,6 +304,10 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0400 /* PROCESS_QUERY_INFORMATION */))
         return ST_ACCESS_DENIED;
     pid_t pid = self ? getpid() : pr->u.process.pid;
+    if (!self) {
+        extern bool tt_spawn_ended(HANDLE h);
+        if (tt_spawn_ended(process)) return ST_NO_MORE_ENTRIES;
+    }
 
     bool have_prev = false;
     DWORD prev_tid = 0;
@@ -329,12 +333,12 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     } else {
         uint32_t skip = 0;
         for (;;) {
-            tt_rthread_ent page[64];
-            uint32_t n = 0;
+            tt_rthread_ent page[63];
+            uint32_t n = 63;
             if (tt_hbroker_tthread(pid, 0, TT_MT_LIST, skip, nullptr, 0, 0, nullptr, nullptr, page, &n) || !n) break;
             for (uint32_t i = 0; i < n; i++) tids.push_back(page[i].tid);
             skip += n;
-            if (n < 64) break;
+            if (n < 63) break;
         }
     }
     std::sort(tids.begin(), tids.end());

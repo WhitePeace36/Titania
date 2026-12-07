@@ -445,14 +445,25 @@ bool ncrypt_store_pkey(const WCHAR *provider, const WCHAR *name, EVP_PKEY *pk, b
 static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *name, DWORD flags)
 {
     if (!out) return RPC_NULL_REF;
-    *out = 0;
+    if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    std::string n = name ? cr::w2u(name) : KSP;
+    std::string n = KSP;
+    if (name) {
+        size_t nlen = 0;
+        if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen >= 512) return NTE_INVALID_PARAMETER__;
+        if (nlen > 0) {
+            std::vector<WCHAR> tmp(nlen + 1, 0);
+            memcpy(tmp.data(), name, nlen * sizeof(WCHAR));
+            n = cr::w2u(tmp.data());
+        }
+    }
     if (strcasecmp(n.c_str(), KSP)) {
         if (tt_debug) TT_TRACE("NCryptOpenStorageProvider(%s): no such device\n", n.c_str());
         return NTE_DEVICE_NOT_FOUND__;   /* Microsoft Platform Crypto Provider (TPM), smart cards */
     }
-    *out = (ULONG_PTR)nc_prov_new();
+    ULONG_PTR pv = (ULONG_PTR)nc_prov_new();
+    memcpy(out, &pv, sizeof pv);
     return 0;
 }
 static WINAPI LONG tt_NCryptFreeObject(ULONG_PTR h)
@@ -474,12 +485,25 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !alg) return RPC_NULL_REF;
-    *out = 0;
+    if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE)) return NTE_BAD_FLAGS__;
-    const nc_alg *a = nc_alg_find(alg);
+    size_t alen = 0;
+    if (!tt_safe_wcsnlen(alg, 256, &alen) || alen >= 256) return NTE_INVALID_PARAMETER__;
+    std::vector<WCHAR> aw(alen + 1, 0);
+    if (alen) memcpy(aw.data(), alg, alen * sizeof(WCHAR));
+    const nc_alg *a = nc_alg_find(aw.data());
     if (!a) return NTE_NOT_SUPPORTED__;   /* symmetric keys (AES, 3DES) are not stored by this KSP */
-    std::string n = name ? cr::w2u(name) : "";
-    if (n.size() > 1024) return NTE_INVALID_PARAMETER__;
+    std::string n;
+    if (name) {
+        size_t nlen = 0;
+        if (!tt_safe_wcsnlen(name, 513, &nlen) || nlen > 512) return NTE_INVALID_PARAMETER__;
+        if (nlen) {
+            std::vector<WCHAR> nw(nlen + 1, 0);
+            memcpy(nw.data(), name, nlen * sizeof(WCHAR));
+            n = cr::w2u(nw.data());
+        }
+    }
     bool machine = flags & NCRYPT_MACHINE_KEY;
     if (!n.empty() && !(flags & NCRYPT_OVERWRITE) && nc_exists(n, machine)) return NTE_EXISTS___;
     nc_key *k = new nc_key();
@@ -487,7 +511,8 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     k->alg = alg_find(a->name)->name; k->name = n; k->machine = machine; k->keyspec = keyspec;
     k->k = akey_unfinalized(k->alg);
     nc_register(k);
-    *out = (ULONG_PTR)k;
+    ULONG_PTR kh = (ULONG_PTR)k;
+    memcpy(out, &kh, sizeof kh);
     return 0;
 }
 static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)

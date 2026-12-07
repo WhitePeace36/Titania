@@ -32,6 +32,7 @@ typedef uint32_t ULONG32;
 struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
 
 const char *tt_builtin_symbol(const void *addr, const char **dll);   /* loader.cpp */
+bool tt_spawn_ended(HANDLE h);   /* spawn.cpp */
 
 /* PE headers of this runtime's architecture (as in loader.cpp) */
 #pragma pack(push, 1)
@@ -4366,6 +4367,7 @@ void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
 }
 void remote_threads(HANDLE p, DWORD pid, const MINIDUMP_EXCEPTION_INFORMATION_ *exc, const CONTEXT *exc_ctx, std::vector<thread_dump> &out)
 {
+    if (p && p != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(p)) return;
     typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
     typedef DWORD (WINAPI *sr_t)(HANDLE);
     typedef BOOL (WINAPI *gtc_t)(HANDLE, CONTEXT *);

@@ -767,9 +767,9 @@ int tt_token_export_fd(void *tok_ptr, uint32_t *size_out)
     size_t off = 0;
     while (off < n) {
         ssize_t w = write(fd, buf.data() + off, n - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            int e = w < 0 ? errno : EIO;
             close(fd);
             return (e == ENOMEM || e == ENOSPC) ? -2 : -1;
         }

@@ -678,6 +678,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     int titania_peer = -1;   /* fast + ENOENT: a newly started Titania sibling may not have bound its socket yet; host processes fail at once */
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
+        if (e == EINTR) continue;
         if (fast && e == ENOENT && titania_peer < 0) {
             pthread_once(&runtimes_once, runtimes_init);
             titania_peer = exe_matches_runtime(pid) == 1 ? 1 : 0;
@@ -697,8 +698,9 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } set_timeouts(s, (int)l); }
     if (fast) set_timeouts(s, (m.flags & 8) ? 1000 : 5000);
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
+    int io_err = ok ? 0 : errno;
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
-    if (!ok) { if (transport_err) *transport_err = true; return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
+    if (!ok) { if (transport_err) *transport_err = true; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
     return reply->status;
 }
 }

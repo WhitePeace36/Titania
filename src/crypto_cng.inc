@@ -473,7 +473,9 @@ cng_hash *hash_get(void *h)
 
 static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
-    if (!out || !id) return ST_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
+    void *z = nullptr; memcpy(out, &z, sizeof z);
+    if (!id) return ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
     if (impl && *impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
     /* other flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG, ...) are accepted and have no effect here */
@@ -484,10 +486,11 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     if (!d) { std::string u = n; for (auto &c : u) c = (char)toupper((unsigned char)c); d = alg_find(u); }
     if (!d) return ST_NOT_FOUND;
     if ((flags & 0x8) && d->cls != CLS_HASH) return ST_NOT_SUPPORTED;   /* HMAC flag on a non-hash */
+    if ((flags & 0x20) && d->cls != CLS_HASH) return ST_NOT_SUPPORTED;  /* BCRYPT_HASH_REUSABLE_FLAG on a non-hash */
     if ((flags & 0x8) && (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC)) return ST_NOT_SUPPORTED;
     cng_alg *a = alg_new(d, flags);
     publish(a, MAGIC_ALG);
-    *out = a;
+    memcpy(out, &a, sizeof a);
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
@@ -526,7 +529,8 @@ static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on) re
 static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
     if (a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
-    if (!out) return ST_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
+    void *z = nullptr; memcpy(out, &z, sizeof z);
     if (flags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */) return ST_INVALID_PARAMETER;
     if (cbsecret && !secret) return ST_INVALID_PARAMETER;
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;   /* the caller's object buffer must hold the object */
@@ -539,11 +543,12 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     else if (mac) h->k0.assign(secret, secret + cbsecret);
     if (!ok || !h->start()) { obj_put(h); return ST_NOT_SUPPORTED; }   /* never delete directly: a stale handle may hold a reference */
     publish(h, MAGIC_HASH);
-    *out = h;
+    memcpy(out, &h, sizeof h);
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
+    if (out && tt_mem_writable(out, sizeof(void *))) { void *z = nullptr; memcpy(out, &z, sizeof z); }
     cng_alg *a = alg_get(alg);
     if (!a) return ST_INVALID_HANDLE;
     NTSTATUS_ st = create_hash(a, out, cbobj, obj, secret, cbsecret, flags);

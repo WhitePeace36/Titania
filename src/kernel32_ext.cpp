@@ -670,18 +670,21 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     /* VA clone handle */
     if (flags & PSS_CAPTURE_VA_CLONE_) {
         uint64_t vt0 = tt_monotonic_100ns(), vc0 = pss_tsc();
-        if (hp != (HANDLE)(LONG_PTR)-1 &&
-            (!tt_process_access_ok(hp, 0x0010 /* PROCESS_VM_READ */) ||
-             !tt_process_access_ok(hp, 0x0040 /* PROCESS_DUP_HANDLE */))) {
-            pss_snapshot_destroy(s);
-            return ERROR_ACCESS_DENIED;
+        if (hp != (HANDLE)(LONG_PTR)-1) {
+            extern bool tt_spawn_ended(HANDLE h);
+            if (!tt_process_access_ok(hp, 0x0010 /* PROCESS_VM_READ */) ||
+                !tt_process_access_ok(hp, 0x0040 /* PROCESS_DUP_HANDLE */) ||
+                (!is_self && tt_spawn_ended(hp))) {
+                pss_snapshot_destroy(s);
+                return ERROR_ACCESS_DENIED;
+            }
         }
         DWORD req_access = hp == (HANDLE)(LONG_PTR)-1 ? 0x1F0FFFu /* PROCESS_ALL_ACCESS */ : (tt_handle_access(hp) & 0x1F0FFFu);
         if (!req_access) req_access = 0x0410u; /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */
-        typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
-        K32(op, op_t, "OpenProcess");
-        s->va_clone = op ? op(req_access, FALSE, pid) : NULL;
-        if (!s->va_clone) {
+        typedef BOOL (WINAPI *dh_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+        K32(dh, dh_t, "DuplicateHandle");
+        HANDLE me_h = (HANDLE)(LONG_PTR)-1;
+        if (!dh || !dh(me_h, hp, me_h, &s->va_clone, req_access, FALSE, 0) || !s->va_clone) {
             DWORD err = tt_get_last_error();
             pss_snapshot_destroy(s);
             return err ? err : ERROR_ACCESS_DENIED;

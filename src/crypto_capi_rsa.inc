@@ -285,6 +285,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     bool machine = flags & CRYPT_MACHINE_KEYSET_;
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
         if (flags & (CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_)) return fail(NTE_BAD_FLAGS);
+        if (cont && !cont->empty()) return fail(NTE_BAD_FLAGS);
         capi_prov *p = new capi_prov();
         p->base = name == "Microsoft Base Cryptographic Provider v1.0"; p->name = name; p->type = type; p->machine = machine;
         ULONG_PTR h = (ULONG_PTR)capi_reg(p);
@@ -301,18 +302,24 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     }
     bool opt_no_container = false;
     if (flags & CRYPT_NEWKEYSET_) {
-        if (dir_exists(dir)) return fail(NTE_EXISTS__);
-        if (mkdir(dir.c_str(), 0700)) return fail(NTE_PERM__);
+        if (mkdir(dir.c_str(), 0700)) return fail(errno == EEXIST ? NTE_EXISTS__ : NTE_PERM__);
         if (is_long_container(container)) {
-            int nfd = open((dir + "/name").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            std::string tmp = dir + "/name.tmp";
+            int nfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
             if (nfd >= 0) {
                 size_t off = 0;
+                bool wok = true;
                 while (off < container.size()) {
                     ssize_t w = write(nfd, container.data() + off, container.size() - off);
-                    if (w <= 0) break;
+                    if (w <= 0) {
+                        if (w < 0 && errno == EINTR) continue;
+                        wok = false;
+                        break;
+                    }
                     off += (size_t)w;
                 }
                 close(nfd);
+                if (!wok || rename(tmp.c_str(), (dir + "/name").c_str()) != 0) unlink(tmp.c_str());
             }
         }
     } else if (!dir_exists(dir)) {
@@ -433,8 +440,13 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
                 if (!strncmp(e->d_name, "h_", 2)) {
                     int nfd = open((base + "/" + e->d_name + "/name").c_str(), O_RDONLY | O_CLOEXEC);
                     if (nfd >= 0) {
-                        std::string nm; char buf[512]; ssize_t r;
-                        while ((r = read(nfd, buf, sizeof buf)) > 0) nm.append(buf, (size_t)r);
+                        std::string nm; char buf[512];
+                        for (;;) {
+                            ssize_t r = read(nfd, buf, sizeof buf);
+                            if (r < 0) { if (errno == EINTR) continue; break; }
+                            if (r == 0) break;
+                            nm.append(buf, (size_t)r);
+                        }
                         close(nfd);
                         if (!nm.empty()) names.push_back(std::move(nm));
                     }
@@ -487,9 +499,10 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
 {
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_HANDLE);
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
+    if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     if (a != AT_KEYEXCHANGE_ && a != AT_SIGNATURE_ && a != CALG_RSA_KEYX_ && a != CALG_RSA_SIGN_) return sym_CryptGenKey(h, a, f, out);
-    *out = 0;
+    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    if ((f & 0xFFFFu) & ~0xC05Fu) return fail(NTE_BAD_FLAGS);
     unsigned bits = f >> 16;
     if (!bits) bits = p->base ? 512 : 1024;
     if (bits < 384 || bits > 16384 || bits % 8) return fail(NTE_BAD_FLAGS);
@@ -497,7 +510,8 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
     if (!k) return fail(NTE_FAIL_);
     DWORD spec = spec_of_alg(a), err = 0;
     if (!store_pair(p.get(), spec, k, f & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
-    *out = (ULONG_PTR)rsa_key(k, spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_, f & 0xFFFF, p.get());
+    ULONG_PTR kh = (ULONG_PTR)rsa_key(k, spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_, f & 0xFFFF, p.get());
+    memcpy(out, &kh, sizeof kh);
     EVP_PKEY_free(k);
     return TRUE;
 }

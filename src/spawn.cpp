@@ -80,6 +80,36 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 
 static void monitor_add(tt_object *o);
 static void process_finish(tt_object *o, bool from_monitor);
+/* poll() on a pidfd with EINTR retry and monotonic deadline recomputation: returns true ONLY when
+ * poll() reported revents > 0 (never treats -1 / EINTR as readable). */
+static bool pidfd_readable(int pfd, int timeout_ms)
+{
+    if (pfd < 0) return false;
+    struct pollfd pf = { pfd, POLLIN, 0 };
+    if (timeout_ms <= 0) {
+        int pr;
+        do { pf.revents = 0; pr = poll(&pf, 1, 0); } while (pr < 0 && errno == EINTR);
+        return pr > 0;
+    }
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += timeout_ms / 1000;
+    end.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
+    int rem = timeout_ms;
+    for (;;) {
+        pf.revents = 0;
+        int pr = poll(&pf, 1, rem);
+        if (pr > 0) return true;
+        if (pr == 0) return false;
+        if (errno != EINTR) return false;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (long)((end.tv_sec - now.tv_sec) * 1000 + (end.tv_nsec - now.tv_nsec) / 1000000L);
+        if (ms <= 0) return false;
+        rem = (int)ms;
+    }
+}
 static uint8_t probe_pid_wow64(pid_t pid)
 {
     if (pid <= 0) return 0;
@@ -176,10 +206,8 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         break;
     }
     case TT_OBJ_PROCESS: {
-        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0) {
-            struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
-            if (poll(&pf, 1, 0) != 0) process_finish(o.get(), false);
-        }
+        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
+            process_finish(o.get(), false);
         tt_obj_lock(o.get());
         bool exited = o->u.process.exited;
         DWORD status = o->u.process.status;
@@ -307,12 +335,9 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o = tt_object_new(TT_OBJ_PROCESS);
         o->u.process.pid = pid; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
         o->u.process.ppid = ppid ? ppid : parent_of(pid);
-        if (!wow64) {
-            struct pollfd pf = { pfd, POLLIN, 0 };
-            if (poll(&pf, 1, 0) == 0) {
-                uint8_t w = probe_pid_wow64(pid);
-                if (w && poll(&pf, 1, 0) == 0) wow64 = w;
-            }
+        if (!wow64 && !pidfd_readable(pfd, 0)) {
+            uint8_t w = probe_pid_wow64(pid);
+            if (w && !pidfd_readable(pfd, 0)) wow64 = w;
         }
         o->u.process.wow64 = wow64;
         monitor_add(o);
@@ -599,14 +624,33 @@ static void process_finish(tt_object *o, bool from_monitor)
         if (from_monitor) tt_object_release(o);   /* the monitor's reference */
         return;
     }
+    if (o->u.process.reaping) {
+        /* monitor_main is currently inside blocking waitid(WEXITED) for this child: never race it
+         * with a WNOHANG waitid that could get ECHILD and publish status=0. */
+        if (!from_monitor) {
+            for (int tries = 0; tries < 2000 && !o->u.process.exited && o->u.process.reaping; tries++) {
+                tt_obj_unlock(o);
+                sched_yield();
+                tt_obj_lock(o);
+            }
+            tt_obj_unlock(o);
+            return;
+        }
+        tt_obj_unlock(o);
+        tt_object_release(o);
+        return;
+    }
     siginfo_t si = {};
-    int wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG);
+    int wr;
+    do { wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG); } while (wr < 0 && errno == EINTR);
     if (wr == 0 && si.si_pid == 0) {
         /* pidfd reported readable before reapable state settled */
         if (!from_monitor) { tt_obj_unlock(o); return; }
+        o->u.process.reaping = true;
         tt_obj_unlock(o);
-        wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED);
+        do { wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED); } while (wr < 0 && errno == EINTR);
         tt_obj_lock(o);
+        o->u.process.reaping = false;
         if (o->u.process.exited) {
             tt_obj_unlock(o);
             tt_object_release(o);
@@ -690,8 +734,7 @@ static DWORD main_tid_wait(tt_object *p)
     for (;;) {
         uint32_t tid = __atomic_load_n(&sh->main_tid, __ATOMIC_ACQUIRE);
         if (tid) return tid;
-        struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 };
-        if (p->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return 0;   /* it has ended */
+        if (p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) return 0;   /* it has ended */
         /* (a child of another runtime version never publishes it: GetThreadId reads it later if it comes) */
         if (tt_monotonic_100ns() - start > 50000000ull) { tt_log("CreateProcess: child %d did not start its main thread in 5 s\n", (int)p->u.process.pid); return 0; }
         struct timespec ts = { 0, 100000000 };
@@ -1132,12 +1175,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         else { DWORD c = o->u.process.status; tt_obj_unlock(o); rthread_signal(t, c); }
     }
     t->u.thread.tid = main_tid_wait(o);
-    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0) {
-        struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
-        if (poll(&pf, 1, 0) == 0) {
-            uint8_t w = probe_pid_wow64(pid);
-            if (w && poll(&pf, 1, 0) == 0) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
-        }
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && !pidfd_readable(o->u.process.pidfd, 0)) {
+        uint8_t w = probe_pid_wow64(pid);
+        if (w && !pidfd_readable(o->u.process.pidfd, 0)) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
     }
     if (!__atomic_load_n(&o->u.process.wow64, __ATOMIC_ACQUIRE)) {
         uint8_t w = probe_pe_wow64(opt.exe);
@@ -1275,8 +1315,7 @@ static uint32_t proc_state_wait(tt_object *p)
     for (int i = 0; i < 300; i++) {
         uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
         if (st != TT_MAIN_STARTING || __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) return st;
-        struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 };
-        if (p->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return st;
+        if (p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) return st;
         struct timespec ts = { 0, 100000000 };
         futex(&sh->main_state, FUTEX_WAIT, TT_MAIN_STARTING, &ts);
     }
@@ -1303,6 +1342,7 @@ DWORD tt_rthread_tid(tt_object *t)
 void *tt_rthread_teb(tt_object *t)
 {
     if (t->u.thread.byid) {
+        if (rthread_gone(t)) return NULL;
         tt_rthread_info info = {}; DWORD out;
         if (tt_hbroker_tthread(t->u.thread.proc->u.process.pid, t->u.thread.tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL)) return NULL;
         return (void *)(uintptr_t)info.teb;
@@ -1405,7 +1445,7 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         /* its broker is gone while the process ends: wait briefly for the end to show (bug: a ResumeThread right after
          * the resume that let the child run to ExitProcess failed instead of returning 0; tests/process.c ct_alt_entry) */
         bool gone = rthread_gone(t);
-        if (!gone && p->u.process.pidfd >= 0) { struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 }; gone = poll(&pf, 1, 250) == 1; }
+        if (!gone && p->u.process.pidfd >= 0) gone = pidfd_readable(p->u.process.pidfd, 250);
         if (gone) { if (resume) return 0; err = ERROR_ACCESS_DENIED; }
         tt_set_last_error(err); return (DWORD)-1;
     }
@@ -1511,14 +1551,17 @@ DWORD tt_process_rights(DWORD a)
 }
 static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
 {
-    if (!code) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h == (HANDLE)(LONG_PTR)-1) { *code = STILL_ACTIVE_; return TRUE; }
+    if (!code || !tt_mem_writable(code, sizeof *code)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (h == (HANDLE)(LONG_PTR)-1) { DWORD st = STILL_ACTIVE_; memcpy(code, &st, sizeof st); return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
+        process_finish(o.get(), false);
     tt_obj_lock(o.get());
-    *code = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
+    DWORD st = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
     tt_obj_unlock(o.get());
+    memcpy(code, &st, sizeof st);
     return TRUE;
 }
 /* the exit code is published before the kill, so the monitor reports it */
@@ -1541,6 +1584,8 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     if (!any) return 1;
     if (any->type != TT_OBJ_PROCESS) return 2;
     tt_object *o = any.get();
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
+        process_finish(o, false);
     tt_obj_lock(o);
     *pid = (DWORD)o->u.process.pid;
     *ppid = o->u.process.pid == getpid() ? (DWORD)tt_parent_pid() : (DWORD)o->u.process.ppid;
@@ -1556,8 +1601,7 @@ bool tt_spawn_ended(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return true;
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return true;
-    struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
-    return o->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0;
+    return o->u.process.pidfd < 0 || pidfd_readable(o->u.process.pidfd, 0);
 }
 /* Synchronize o->u.process.exited when the kernel has already marked pidfd readable (or, with wait_if_dying,
  * wait briefly up to 50 ms after a dead-broker failure for _exit() to complete), so an immediate
@@ -1570,10 +1614,7 @@ void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying)
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
     int pfd = o->u.process.pidfd;
     if (pfd < 0) return;
-    struct pollfd pf = { pfd, POLLIN, 0 };
-    int pr = poll(&pf, 1, 0);
-    if (pr == 0 && wait_if_dying) pr = poll(&pf, 1, 50);
-    if (pr <= 0) return;
+    if (!pidfd_readable(pfd, wait_if_dying ? 50 : 0)) return;
     process_finish(o.get(), false);
 }
 DWORD tt_spawn_pid(HANDLE h)
@@ -1600,8 +1641,7 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
         if (uint64_t peb = __atomic_load_n(&sh->main_peb, __ATOMIC_ACQUIRE)) return peb;
         if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
         if (__atomic_load_n(&o->u.process.peb_gave_up, __ATOMIC_ACQUIRE)) return 0;
-        struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
-        if (o->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return 0;   /* it has ended without one */
+        if (o->u.process.pidfd < 0 || pidfd_readable(o->u.process.pidfd, 0)) return 0;   /* it has ended without one */
         if (tt_monotonic_100ns() - start > 50000000ull) { __atomic_store_n(&o->u.process.peb_gave_up, true, __ATOMIC_RELEASE); return 0; }
         struct timespec ts = { 0, 100000000 };   /* (the end of the child does not wake us: poll again) */
         futex(&sh->main_seq, FUTEX_WAIT, seq, &ts);
@@ -1620,12 +1660,14 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
     }
     {
         tt::ScopedLock l(children_lock);
-        for (tt_object *c : children) if ((DWORD)c->u.process.pid == pid && !c->u.process.exited) {
-            __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-            HANDLE h = tt_handle_alloc_access(c, access);
-            if (!h) { tt_object_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
-            return h;
-        }
+        for (tt_object *c : children)
+            if ((DWORD)c->u.process.pid == pid && !__atomic_load_n(&c->u.process.exited, __ATOMIC_ACQUIRE) &&
+                c->u.process.pidfd >= 0 && !pidfd_readable(c->u.process.pidfd, 0)) {
+                __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+                HANDLE h = tt_handle_alloc_access(c, access);
+                if (!h) { tt_object_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+                return h;
+            }
     }
     int fd = pidfd_open((pid_t)pid);
     if (fd < 0) {
@@ -1634,12 +1676,9 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
     }
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = (pid_t)pid; o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)pid);
-    {
-        struct pollfd pf = { fd, POLLIN, 0 };
-        if (poll(&pf, 1, 0) == 0) {
-            uint8_t w = probe_pid_wow64((pid_t)pid);
-            if (w && poll(&pf, 1, 0) == 0) o->u.process.wow64 = w;
-        }
+    if (!pidfd_readable(fd, 0)) {
+        uint8_t w = probe_pid_wow64((pid_t)pid);
+        if (w && !pidfd_readable(fd, 0)) o->u.process.wow64 = w;
     }
     monitor_add(o);
     HANDLE h = tt_handle_alloc_access(o, access);
