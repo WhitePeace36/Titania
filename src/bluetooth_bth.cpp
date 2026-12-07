@@ -301,16 +301,17 @@ static WINAPI DWORD tt_BluetoothSdpGetContainerElementData(const BYTE *pContaine
         !tt_mem_writable(pElement, sizeof(*pElement)) || !tt_mem_writable(pData, sizeof(*pData)))
         return ERROR_INVALID_PARAMETER;
 
-    const BYTE *base = pContainerStream;
-    const BYTE *end  = pContainerStream + cbContainerLength;
-    const BYTE *cur  = (*pElement == 0) ? base : (const BYTE *)(*pElement);
-    if (cur < base || cur > end) return ERROR_INVALID_PARAMETER;
-    if (cur == end) return ERR_NO_MORE_ITEMS_;
+    uintptr_t base_u = (uintptr_t)pContainerStream;
+    if ((uintptr_t)cbContainerLength > UINTPTR_MAX - base_u) return ERROR_INVALID_PARAMETER;
+    uintptr_t cur_u = (*pElement == 0) ? base_u : *pElement;
+    if (cur_u < base_u || cur_u - base_u > (uintptr_t)cbContainerLength) return ERROR_INVALID_PARAMETER;
+    ULONG off = (ULONG)(cur_u - base_u);
+    if (off == cbContainerLength) return ERR_NO_MORE_ITEMS_;
 
     ULONG consumed = 0;
-    DWORD rc = parse_sdp_element(cur, (ULONG)(end - cur), pData, &consumed);
+    DWORD rc = parse_sdp_element(pContainerStream + off, cbContainerLength - off, pData, &consumed);
     if (rc != ERROR_SUCCESS) return rc;
-    *pElement = (uintptr_t)(cur + consumed);
+    *pElement = base_u + (uintptr_t)(off + consumed);
     return ERROR_SUCCESS;
 }
 
@@ -398,11 +399,12 @@ static WINAPI DWORD tt_BluetoothSdpGetString(const BYTE *pRecordStream, ULONG cb
     DWORD rc = tt_BluetoothSdpGetAttributeValue(pRecordStream, cbRecordLength, (USHORT)(base_id + usStringOffset), &el);
     if (rc != ERROR_SUCCESS) return rc;
     if (el.type != SDP_TYPE_STRING_) return ERROR_INVALID_PARAMETER;
+    if (el.data.seq.length > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
 
     int wneed = el.data.seq.length
         ? tt_utf8_to_utf16((const char *)el.data.seq.value, (int)el.data.seq.length, nullptr, 0)
         : 0;
-    if (wneed < 0) return ERROR_INVALID_PARAMETER;
+    if (wneed < 0 || wneed >= 0x7FFFFFFF) return ERROR_INVALID_PARAMETER;
     ULONG need = (ULONG)wneed + 1u;
     if (!pszString || *pcchStringLength < need) {
         *pcchStringLength = need;

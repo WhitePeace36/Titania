@@ -227,15 +227,58 @@ static bool read_wstr_wsd(const WCHAR *p, std::u16string &out, size_t maxc = 204
     return true;
 }
 
+static bool com_ptr_readable(const void *p)
+{
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    const void *vtbl = *(const void *const *)p;
+    return vtbl && tt_mem_readable(vtbl, 3 * sizeof(void *));
+}
+
 class WsdXmlContextImpl final : public IWSDXMLContextObj {
+    struct NsRec {
+        std::u16string uri;
+        std::u16string prefix;
+        WORD encoding = 0;
+    };
     std::atomic<ULONG> refs_{1};
     std::mutex mu_;
-    std::vector<WSDXML_NAMESPACE_T *> ns_list_;
+    std::vector<NsRec> ns_list_;
     WORD next_enc_ = 1;
-public:
-    ~WsdXmlContextImpl() {
-        for (auto *ns : ns_list_) wsd_linked_free(ns);
+
+    static WSDXML_NAMESPACE_T *alloc_linked_ns(void *parent, const NsRec &rec) {
+        auto *ns = (WSDXML_NAMESPACE_T *)wsd_linked_alloc(parent, sizeof(WSDXML_NAMESPACE_T));
+        if (!ns) return nullptr;
+        void *str_parent = parent ? parent : (void *)ns;
+        auto *u_copy = (WCHAR *)wsd_linked_alloc(str_parent, (rec.uri.size() + 1) * sizeof(WCHAR));
+        if (!u_copy) {
+            if (!parent) wsd_linked_free(ns);
+            return nullptr;
+        }
+        if (!rec.uri.empty()) memcpy(u_copy, rec.uri.data(), rec.uri.size() * sizeof(WCHAR));
+        u_copy[rec.uri.size()] = 0;
+        ns->Uri = u_copy;
+        if (!rec.prefix.empty()) {
+            auto *p_copy = (WCHAR *)wsd_linked_alloc(str_parent, (rec.prefix.size() + 1) * sizeof(WCHAR));
+            if (p_copy) {
+                memcpy(p_copy, rec.prefix.data(), rec.prefix.size() * sizeof(WCHAR));
+                p_copy[rec.prefix.size()] = 0;
+                ns->PreferredPrefix = p_copy;
+            }
+        }
+        ns->Encoding = rec.encoding;
+        return ns;
     }
+
+    NsRec find_or_insert_ns_locked(const std::u16string &u, const std::u16string &pref) {
+        for (const auto &r : ns_list_) {
+            if (r.uri == u) return r;
+        }
+        NsRec rec{ u, pref, next_enc_++ };
+        ns_list_.push_back(rec);
+        return rec;
+    }
+public:
+    ~WsdXmlContextImpl() = default;
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
         *ppv = nullptr;
@@ -257,31 +300,16 @@ public:
         if (!uri || !read_wstr_wsd(uri, u) || u.empty()) return HR_E_INVALIDARG_;
         if (!read_wstr_wsd(prefix, pref)) return HR_E_INVALIDARG_;
         if (ppNs && !tt_mem_writable(ppNs, sizeof(*ppNs))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto *ns : ns_list_) {
-            std::u16string eu;
-            read_wstr_wsd(ns->Uri, eu);
-            if (eu == u) {
-                if (ppNs) *ppNs = ns;
-                return HR_OK_;
-            }
+        NsRec rec;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            rec = find_or_insert_ns_locked(u, pref);
         }
-        auto *ns = (WSDXML_NAMESPACE_T *)wsd_linked_alloc(nullptr, sizeof(WSDXML_NAMESPACE_T));
-        if (!ns) return HR_E_OUTOFMEM_;
-        auto *u_copy = (WCHAR *)wsd_linked_alloc(ns, (u.size() + 1) * sizeof(WCHAR));
-        if (!u_copy) { wsd_linked_free(ns); return HR_E_OUTOFMEM_; }
-        memcpy(u_copy, u.data(), u.size() * sizeof(WCHAR)); u_copy[u.size()] = 0;
-        ns->Uri = u_copy;
-        if (!pref.empty()) {
-            auto *p_copy = (WCHAR *)wsd_linked_alloc(ns, (pref.size() + 1) * sizeof(WCHAR));
-            if (p_copy) {
-                memcpy(p_copy, pref.data(), pref.size() * sizeof(WCHAR)); p_copy[pref.size()] = 0;
-                ns->PreferredPrefix = p_copy;
-            }
+        if (ppNs) {
+            WSDXML_NAMESPACE_T *ns = alloc_linked_ns(nullptr, rec);
+            if (!ns) return HR_E_OUTOFMEM_;
+            *ppNs = ns;
         }
-        ns->Encoding = next_enc_++;
-        ns_list_.push_back(ns);
-        if (ppNs) *ppNs = ns;
         return HR_OK_;
     }
     HRESULT WINAPI AddNameToNamespace(const WCHAR *uri, const WCHAR *name, WSDXML_NAME_T **ppName) override {
@@ -289,18 +317,21 @@ public:
         if (!uri || !name || !read_wstr_wsd(uri, u) || !read_wstr_wsd(name, nm) || u.empty() || nm.empty())
             return HR_E_INVALIDARG_;
         if (ppName && !tt_mem_writable(ppName, sizeof(*ppName))) return HR_E_POINTER_;
-        WSDXML_NAMESPACE_T *ns = nullptr;
-        HRESULT hr = AddNamespace(uri, nullptr, &ns);
-        if (hr != HR_OK_) return hr;
+        NsRec rec;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            rec = find_or_insert_ns_locked(u, {});
+        }
+        if (!ppName) return HR_OK_;
         auto *out = (WSDXML_NAME_T *)wsd_linked_alloc(nullptr, sizeof(WSDXML_NAME_T));
         if (!out) return HR_E_OUTOFMEM_;
+        WSDXML_NAMESPACE_T *ns = alloc_linked_ns(out, rec);
         auto *nc = (WCHAR *)wsd_linked_alloc(out, (nm.size() + 1) * sizeof(WCHAR));
-        if (!nc) { wsd_linked_free(out); return HR_E_OUTOFMEM_; }
+        if (!ns || !nc) { wsd_linked_free(out); return HR_E_OUTOFMEM_; }
         memcpy(nc, nm.data(), nm.size() * sizeof(WCHAR)); nc[nm.size()] = 0;
         out->Space = ns;
         out->LocalName = nc;
-        if (ppName) *ppName = out;
-        else wsd_linked_free(out);
+        *ppName = out;
         return HR_OK_;
     }
     HRESULT WINAPI SetNamespaces(const WSDXML_NAMESPACE_T *const *pNs, WORD count, BYTE layer) override {
@@ -319,7 +350,7 @@ class WsdUdpAddressImpl final : public IWSDUdpAddressObj {
     std::u16string addr_;
     WORD port_ = 0;
     BOOL exclusive_ = FALSE;
-    DWORD msg_type_ = 1; /* ONE_WAY */
+    DWORD msg_type_ = 0; /* ONE_WAY */
     DWORD ttl_ = 1;
     GUID_WSD alias_{};
     BYTE sockaddr_[128]{};
@@ -450,7 +481,7 @@ public:
 
 class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
     std::atomic<ULONG> refs_{1};
-    std::mutex mu_;
+    std::recursive_mutex mu_;
     IWSDUdpAddressObj *local_ = nullptr;
     IWSDUdpAddressObj *remote_ = nullptr;
     WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 500 };
@@ -478,30 +509,44 @@ public:
     }
     HRESULT WINAPI GetLocalAddress(IWSDUdpAddressObj **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         *ppAddr = local_;
         if (local_) local_->AddRef();
         return local_ ? HR_OK_ : HR_FALSE_;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (pAddr) pAddr->AddRef();
-        if (local_) local_->Release();
-        local_ = pAddr;
+        if (pAddr) {
+            if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
+            pAddr->AddRef();
+        }
+        IWSDUdpAddressObj *old = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            old = local_;
+            local_ = pAddr;
+        }
+        if (old) old->Release();
         return HR_OK_;
     }
     HRESULT WINAPI GetRemoteAddress(IWSDUdpAddressObj **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         *ppAddr = remote_;
         if (remote_) remote_->AddRef();
         return remote_ ? HR_OK_ : HR_FALSE_;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (pAddr) pAddr->AddRef();
-        if (remote_) remote_->Release();
-        remote_ = pAddr;
+        if (pAddr) {
+            if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
+            pAddr->AddRef();
+        }
+        IWSDUdpAddressObj *old = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            old = remote_;
+            remote_ = pAddr;
+        }
+        if (old) old->Release();
         return HR_OK_;
     }
     HRESULT WINAPI GetLowerParameters(IWSDUdpMessageParametersObj **ppLower) override {
@@ -511,13 +556,13 @@ public:
     }
     HRESULT WINAPI SetRetransmitParams(const WSDUdpRetransmitParams_T *pParams) override {
         if (!pParams || !tt_mem_readable(pParams, sizeof(*pParams))) return HR_E_INVALIDARG_;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         retransmit_ = *pParams;
         return HR_OK_;
     }
     HRESULT WINAPI GetRetransmitParams(WSDUdpRetransmitParams_T *pParams) override {
         if (!pParams || !tt_mem_writable(pParams, sizeof(*pParams))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         *pParams = retransmit_;
         return HR_OK_;
     }
@@ -875,8 +920,8 @@ constexpr BYTE ASN_UINTEGER32_       = 0x47;
 
 struct SnmpApiState {
     std::mutex mu;
-    uint64_t start_ms = monotonic_ms();
-    std::unordered_set<void *> allocs;
+    std::atomic<uint64_t> start_ms{ monotonic_ms() };
+    std::unordered_map<void *, size_t> allocs;
     DWORD log_level = 0;
     DWORD log_type = 0;
 };
@@ -887,14 +932,15 @@ static AsnObjectIdentifier_ g_ms_enterprise_oid = { 12, g_ms_enterprise_ids };
 
 static WINAPI void *tt_SnmpUtilMemAlloc(UINT nBytes)
 {
-    void *p = calloc(1, nBytes ? (size_t)nBytes : 1u);
+    size_t sz = nBytes ? (size_t)nBytes : 1u;
+    void *p = calloc(1, sz);
     if (!p) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     auto &st = snmp_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    st.allocs.insert(p);
+    st.allocs[p] = sz;
     return p;
 }
 
@@ -916,18 +962,24 @@ static WINAPI void *tt_SnmpUtilMemReAlloc(void *pMem, UINT nBytes)
     if (nBytes == 0) { tt_SnmpUtilMemFree(pMem); return nullptr; }
     auto &st = snmp_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.allocs.count(pMem)) {
+    auto it = st.allocs.find(pMem);
+    if (it == st.allocs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    size_t old_sz = it->second;
     void *np = realloc(pMem, (size_t)nBytes);
     if (!np) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
+    if ((size_t)nBytes > old_sz)
+        memset((BYTE *)np + old_sz, 0, (size_t)nBytes - old_sz);
     if (np != pMem) {
-        st.allocs.erase(pMem);
-        st.allocs.insert(np);
+        st.allocs.erase(it);
+        st.allocs[np] = (size_t)nBytes;
+    } else {
+        it->second = (size_t)nBytes;
     }
     return np;
 }
@@ -970,20 +1022,24 @@ static WINAPI INT tt_SnmpUtilOidCpy(AsnObjectIdentifier_ *pOidDst, const AsnObje
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    pOidDst->idLength = 0;
-    pOidDst->ids = nullptr;
-    if (pOidSrc->idLength == 0) return 1;
+    AsnObjectIdentifier_ src = *pOidSrc;
+    AsnObjectIdentifier_ tmp{};
+    if (src.idLength == 0) {
+        *pOidDst = tmp;
+        return 1;
+    }
     size_t bytes = 0;
-    if (!pOidSrc->ids || !tt::checked_mul((size_t)pOidSrc->idLength, sizeof(UINT), &bytes) ||
-        bytes > (1u << 20) || !tt_mem_readable(pOidSrc->ids, bytes)) {
+    if (!src.ids || !tt::checked_mul((size_t)src.idLength, sizeof(UINT), &bytes) ||
+        bytes > (1u << 20) || !tt_mem_readable(src.ids, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     UINT *buf = (UINT *)tt_SnmpUtilMemAlloc((UINT)bytes);
     if (!buf) return 0;
-    memcpy(buf, pOidSrc->ids, bytes);
-    pOidDst->ids = buf;
-    pOidDst->idLength = pOidSrc->idLength;
+    memcpy(buf, src.ids, bytes);
+    tmp.ids = buf;
+    tmp.idLength = src.idLength;
+    *pOidDst = tmp;
     return 1;
 }
 
@@ -1086,20 +1142,23 @@ static WINAPI INT tt_SnmpUtilOctetsCpy(AsnOctetString_ *pDst, const AsnOctetStri
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    pDst->stream = nullptr;
-    pDst->length = 0;
-    pDst->dynamic = FALSE;
-    if (pSrc->length == 0) return 1;
-    if (!pSrc->stream || pSrc->length > (1u << 22) || !tt_mem_readable(pSrc->stream, pSrc->length)) {
+    AsnOctetString_ src = *pSrc;
+    AsnOctetString_ tmp{};
+    if (src.length == 0) {
+        *pDst = tmp;
+        return 1;
+    }
+    if (!src.stream || src.length > (1u << 22) || !tt_mem_readable(src.stream, src.length)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    BYTE *buf = (BYTE *)tt_SnmpUtilMemAlloc(pSrc->length);
+    BYTE *buf = (BYTE *)tt_SnmpUtilMemAlloc(src.length);
     if (!buf) return 0;
-    memcpy(buf, pSrc->stream, pSrc->length);
-    pDst->stream = buf;
-    pDst->length = pSrc->length;
-    pDst->dynamic = TRUE;
+    memcpy(buf, src.stream, src.length);
+    tmp.stream = buf;
+    tmp.length = src.length;
+    tmp.dynamic = TRUE;
+    *pDst = tmp;
     return 1;
 }
 
@@ -1118,30 +1177,35 @@ static WINAPI INT tt_SnmpUtilAsnAnyCpy(AsnAny_ *pDst, const AsnAny_ *pSrc)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    memset(pDst, 0, sizeof(*pDst));
-    pDst->asnType = pSrc->asnType;
-    switch (pSrc->asnType) {
+    AsnAny_ src = *pSrc;
+    AsnAny_ tmp{};
+    tmp.asnType = src.asnType;
+    switch (src.asnType) {
     case ASN_INTEGER_:
     case ASN_COUNTER32_:
     case ASN_GAUGE32_:
     case ASN_TIMETICKS_:
     case ASN_UINTEGER32_:
-        pDst->asnValue.unsigned32 = pSrc->asnValue.unsigned32;
-        return 1;
+        tmp.asnValue.unsigned32 = src.asnValue.unsigned32;
+        break;
     case ASN_COUNTER64_:
-        pDst->asnValue.counter64 = pSrc->asnValue.counter64;
-        return 1;
+        tmp.asnValue.counter64 = src.asnValue.counter64;
+        break;
     case ASN_OCTETSTRING_:
     case ASN_BITS_:
     case ASN_IPADDRESS_:
     case ASN_OPAQUE_:
-        return tt_SnmpUtilOctetsCpy(&pDst->asnValue.string, &pSrc->asnValue.string);
+        if (!tt_SnmpUtilOctetsCpy(&tmp.asnValue.string, &src.asnValue.string)) return 0;
+        break;
     case ASN_OBJECTIDENTIFIER_:
-        return tt_SnmpUtilOidCpy(&pDst->asnValue.object, &pSrc->asnValue.object);
+        if (!tt_SnmpUtilOidCpy(&tmp.asnValue.object, &src.asnValue.object)) return 0;
+        break;
     case ASN_NULL_:
     default:
-        return 1;
+        break;
     }
+    *pDst = tmp;
+    return 1;
 }
 
 static WINAPI void tt_SnmpUtilAsnAnyFree(AsnAny_ *pAny)
@@ -1169,12 +1233,14 @@ static WINAPI INT tt_SnmpUtilVarBindCpy(SnmpVarBind_ *pDst, const SnmpVarBind_ *
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    memset(pDst, 0, sizeof(*pDst));
-    if (!tt_SnmpUtilOidCpy(&pDst->name, &pSrc->name)) return 0;
-    if (!tt_SnmpUtilAsnAnyCpy(&pDst->value, &pSrc->value)) {
-        tt_SnmpUtilOidFree(&pDst->name);
+    SnmpVarBind_ src = *pSrc;
+    SnmpVarBind_ tmp{};
+    if (!tt_SnmpUtilOidCpy(&tmp.name, &src.name)) return 0;
+    if (!tt_SnmpUtilAsnAnyCpy(&tmp.value, &src.value)) {
+        tt_SnmpUtilOidFree(&tmp.name);
         return 0;
     }
+    *pDst = tmp;
     return 1;
 }
 
@@ -1191,26 +1257,30 @@ static WINAPI INT tt_SnmpUtilVarBindListCpy(SnmpVarBindList_ *pDst, const SnmpVa
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    pDst->list = nullptr;
-    pDst->len = 0;
-    if (pSrc->len == 0) return 1;
+    SnmpVarBindList_ src = *pSrc;
+    SnmpVarBindList_ tmp{};
+    if (src.len == 0) {
+        *pDst = tmp;
+        return 1;
+    }
     size_t bytes = 0;
-    if (!pSrc->list || !tt::checked_mul((size_t)pSrc->len, sizeof(SnmpVarBind_), &bytes) ||
-        bytes > (1u << 22) || !tt_mem_readable(pSrc->list, bytes)) {
+    if (!src.list || !tt::checked_mul((size_t)src.len, sizeof(SnmpVarBind_), &bytes) ||
+        bytes > (1u << 22) || !tt_mem_readable(src.list, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     auto *arr = (SnmpVarBind_ *)tt_SnmpUtilMemAlloc((UINT)bytes);
     if (!arr) return 0;
-    for (UINT i = 0; i < pSrc->len; i++) {
-        if (!tt_SnmpUtilVarBindCpy(&arr[i], &pSrc->list[i])) {
+    for (UINT i = 0; i < src.len; i++) {
+        if (!tt_SnmpUtilVarBindCpy(&arr[i], &src.list[i])) {
             for (UINT j = 0; j < i; j++) tt_SnmpUtilVarBindFree(&arr[j]);
             tt_SnmpUtilMemFree(arr);
             return 0;
         }
     }
-    pDst->list = arr;
-    pDst->len = pSrc->len;
+    tmp.list = arr;
+    tmp.len = src.len;
+    *pDst = tmp;
     return 1;
 }
 
@@ -1238,14 +1308,13 @@ static WINAPI DWORD tt_SnmpSvcGetUptime(void)
 {
     auto &st = snmp_state();
     uint64_t now = monotonic_ms();
-    uint64_t start = st.start_ms;
+    uint64_t start = st.start_ms.load(std::memory_order_relaxed);
     return (DWORD)((now >= start ? (now - start) : 0u) / 10u); /* centiseconds */
 }
 static WINAPI void tt_SnmpSvcInitUptime(void)
 {
     auto &st = snmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    st.start_ms = monotonic_ms();
+    st.start_ms.store(monotonic_ms(), std::memory_order_relaxed);
 }
 static WINAPI AsnObjectIdentifier_ *tt_SnmpSvcGetEnterpriseOID(void) { return &g_ms_enterprise_oid; }
 static WINAPI void tt_SnmpSvcSetLogLevel(INT level)
@@ -1339,8 +1408,8 @@ constexpr DWORD SNMPAPI_ALLOC_ERROR_ = 2u;
 constexpr DWORD SNMPAPI_OTHER_ERROR_ = 99u;
 constexpr DWORD SNMPAPI_NOOP_        = 8u;
 constexpr DWORD SNMPAPI_MODE_INVALID_= 16u;
-constexpr DWORD SNMPAPI_OID_INVALID_ = 18u;
-constexpr DWORD SNMPAPI_SESSION_INVALID_ = 11u;
+constexpr DWORD SNMPAPI_OID_INVALID_ = 9u;
+constexpr DWORD SNMPAPI_SESSION_INVALID_ = 13u;
 constexpr DWORD SNMPAPI_SIZE_INVALID_ = 17u;
 
 struct smiOID_ {
@@ -1358,7 +1427,7 @@ struct smiVENDORINFO_ {
 
 struct WsnmpState {
     std::mutex mu;
-    DWORD translate_mode = 1;  /* SNMPAPI_TRANSLATED */
+    DWORD translate_mode = 0;  /* SNMPAPI_TRANSLATED */
     DWORD retransmit_mode = 1; /* SNMPAPI_ON */
     DWORD last_error = 0;
     uintptr_t next_sess = 0x5A00001u;
@@ -1389,13 +1458,19 @@ static bool parse_oid_str(const char *s, std::vector<uint32_t> &out)
 
 static WINAPI DWORD tt_SnmpStartup(DWORD *nMajor, DWORD *nMinor, DWORD *nLevel, DWORD *nTranslate, DWORD *nRetransmit)
 {
+    if ((nMajor && !tt_mem_writable(nMajor, 4)) ||
+        (nMinor && !tt_mem_writable(nMinor, 4)) ||
+        (nLevel && !tt_mem_writable(nLevel, 4)) ||
+        (nTranslate && !tt_mem_writable(nTranslate, 4)) ||
+        (nRetransmit && !tt_mem_writable(nRetransmit, 4)))
+        return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (nMajor) { if (!tt_mem_writable(nMajor, 4)) return SNMPAPI_FAILURE_; *nMajor = 2; }
-    if (nMinor) { if (!tt_mem_writable(nMinor, 4)) return SNMPAPI_FAILURE_; *nMinor = 0; }
-    if (nLevel) { if (!tt_mem_writable(nLevel, 4)) return SNMPAPI_FAILURE_; *nLevel = 2; }
-    if (nTranslate) { if (!tt_mem_writable(nTranslate, 4)) return SNMPAPI_FAILURE_; *nTranslate = st.translate_mode; }
-    if (nRetransmit) { if (!tt_mem_writable(nRetransmit, 4)) return SNMPAPI_FAILURE_; *nRetransmit = st.retransmit_mode; }
+    if (nMajor) *nMajor = 2;
+    if (nMinor) *nMinor = 0;
+    if (nLevel) *nLevel = 2;
+    if (nTranslate) *nTranslate = st.translate_mode;
+    if (nRetransmit) *nRetransmit = st.retransmit_mode;
     return SNMPAPI_SUCCESS_;
 }
 
@@ -1541,11 +1616,21 @@ static WINAPI DWORD tt_SnmpOidCopy(const smiOID_ *src, smiOID_ *dst)
 static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD maxlen, int32_t *result)
 {
     if (!x || !y || !result || !tt_mem_readable(x, sizeof(*x)) || !tt_mem_readable(y, sizeof(*y)) ||
-        !tt_mem_writable(result, sizeof(*result)))
+        !tt_mem_writable(result, sizeof(*result))) {
+        auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
         return SNMPAPI_FAILURE_;
+    }
     uint32_t lim = maxlen ? std::min(maxlen, std::min(x->len, y->len)) : std::min(x->len, y->len);
-    for (uint32_t i = 0; i < lim; i++) {
-        if (x->ptr[i] != y->ptr[i]) { *result = (x->ptr[i] < y->ptr[i]) ? -1 : 1; return SNMPAPI_SUCCESS_; }
+    if (lim > 0) {
+        size_t bytes = 0;
+        if (!x->ptr || !y->ptr || !tt::checked_mul((size_t)lim, sizeof(uint32_t), &bytes) ||
+            !tt_mem_readable(x->ptr, bytes) || !tt_mem_readable(y->ptr, bytes)) {
+            auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+            return SNMPAPI_FAILURE_;
+        }
+        for (uint32_t i = 0; i < lim; i++) {
+            if (x->ptr[i] != y->ptr[i]) { *result = (x->ptr[i] < y->ptr[i]) ? -1 : 1; return SNMPAPI_SUCCESS_; }
+        }
     }
     if (maxlen && lim == maxlen) { *result = 0; return SNMPAPI_SUCCESS_; }
     *result = (x->len < y->len) ? -1 : ((x->len > y->len) ? 1 : 0);
@@ -1734,7 +1819,13 @@ static WINAPI BOOL tt_SnmpMgrOidToStr(const AsnObjectIdentifier_ *oid, char **pp
         return FALSE;
     }
     *ppStr = nullptr;
-    if (oid->idLength == 0 || !oid->ids) return FALSE;
+    size_t rbytes = 0;
+    if (oid->idLength == 0 || !oid->ids ||
+        !tt::checked_mul((size_t)oid->idLength, sizeof(UINT), &rbytes) ||
+        rbytes > (1u << 20) || !tt_mem_readable(oid->ids, rbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const char *s = tt_SnmpUtilOidToA(oid);
     size_t len = strlen(s) + 1;
     char *out = (char *)tt_SnmpUtilMemAlloc((UINT)len);
@@ -1802,6 +1893,8 @@ static WINAPI HRESULT tt_WSDCreateUdpMessageParameters(void **ppTxParams)
 static WINAPI HRESULT tt_WSDCreateDiscoveryProvider(void *pContext, void **ppProvider)
 {
     if (!ppProvider || !tt_mem_writable(ppProvider, sizeof(*ppProvider))) return HR_E_POINTER_;
+    *ppProvider = nullptr;
+    if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
     *ppProvider = static_cast<tt_wsd::IWSDiscoveryProviderObj *>(
         new tt_wsd::WsdDiscoveryProviderImpl((tt_wsd::IWSDXMLContextObj *)pContext));
     return 0;
@@ -1813,6 +1906,8 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryProvider2(void *pContext, void *cfg, 
 static WINAPI HRESULT tt_WSDCreateDiscoveryPublisher(void *pContext, void **ppPublisher)
 {
     if (!ppPublisher || !tt_mem_writable(ppPublisher, sizeof(*ppPublisher))) return HR_E_POINTER_;
+    *ppPublisher = nullptr;
+    if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
     *ppPublisher = static_cast<tt_wsd::IWSDiscoveryPublisherObj *>(
         new tt_wsd::WsdDiscoveryPublisherImpl((tt_wsd::IWSDXMLContextObj *)pContext));
     return 0;
@@ -1823,15 +1918,27 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryPublisher2(void *pContext, void *cfg,
 
 static WINAPI HRESULT tt_WSDXMLAddChild(tt_wsd::WSDXML_ELEMENT_T *pParent, tt_wsd::WSDXML_ELEMENT_T *pChild)
 {
-    if (!pParent || !pChild || !tt_mem_writable(pParent, sizeof(*pParent)) || !tt_mem_writable(pChild, sizeof(*pChild)))
+    if (!pParent || !pChild || pParent == pChild ||
+        !tt_mem_writable(pParent, sizeof(*pParent)) || !tt_mem_writable(pChild, sizeof(*pChild)))
         return HR_E_INVALIDARG_;
     if (pChild->Node.Parent) return HR_E_INVALIDARG_;
-    pChild->Node.Parent = pParent;
     if (!pParent->FirstChild) {
+        pChild->Node.Parent = pParent;
         pParent->FirstChild = &pChild->Node;
     } else {
         tt_wsd::WSDXML_NODE_T *cur = pParent->FirstChild;
-        while (cur->Next) cur = cur->Next;
+        tt_wsd::WSDXML_NODE_T *slow = cur;
+        size_t steps = 0;
+        while (true) {
+            if (++steps > 65536u || !tt_mem_readable(cur, sizeof(*cur))) return HR_E_INVALIDARG_;
+            if (cur == &pChild->Node) return HR_E_INVALIDARG_;
+            if (!cur->Next) break;
+            cur = cur->Next;
+            if ((steps & 1u) == 0u) slow = slow->Next;
+            if (cur == slow) return HR_E_INVALIDARG_;
+        }
+        if (!tt_mem_writable(cur, sizeof(*cur))) return HR_E_INVALIDARG_;
+        pChild->Node.Parent = pParent;
         cur->Next = &pChild->Node;
     }
     return 0;
@@ -1892,23 +1999,37 @@ static WINAPI HRESULT tt_WSDXMLGetValueFromAny(const WCHAR *pszNs, const WCHAR *
     *ppszValue = nullptr;
     std::u16string ns, nm;
     if (!read_wstr_u16(pszNs, ns) || !read_wstr_u16(pszName, nm)) return HR_E_INVALIDARG_;
-    for (tt_wsd::WSDXML_NODE_T *cur = &pAny->Node; cur; cur = cur->Next) {
-        if (!tt_mem_readable(cur, sizeof(*cur))) break;
-        if (cur->Type != 0) continue;
-        auto *el = (tt_wsd::WSDXML_ELEMENT_T *)cur;
-        if (!el->Name || !tt_mem_readable(el->Name, sizeof(*el->Name))) continue;
-        std::u16string ens, enm;
-        if (el->Name->Space && tt_mem_readable(el->Name->Space, sizeof(*el->Name->Space)))
-            read_wstr_u16(el->Name->Space->Uri, ens);
-        read_wstr_u16(el->Name->LocalName, enm);
-        if (ens == ns && enm == nm) {
-            if (el->FirstChild && tt_mem_readable(el->FirstChild, sizeof(tt_wsd::WSDXML_TEXT_T)) &&
-                el->FirstChild->Type == 1) {
-                *ppszValue = ((tt_wsd::WSDXML_TEXT_T *)el->FirstChild)->Text;
-                return 0;
+    tt_wsd::WSDXML_NODE_T *cur = &pAny->Node;
+    tt_wsd::WSDXML_NODE_T *slow = cur;
+    size_t steps = 0;
+    while (cur) {
+        if (++steps > 65536u || !tt_mem_readable(cur, sizeof(*cur))) break;
+        tt_wsd::WSDXML_NODE_T *next = cur->Next;
+        if (cur->Type == 0) {
+            auto *el = (tt_wsd::WSDXML_ELEMENT_T *)cur;
+            if (!tt_mem_readable(el, sizeof(*el))) break;
+            if (el->Name && tt_mem_readable(el->Name, sizeof(*el->Name))) {
+                std::u16string ens, enm;
+                bool ok = true;
+                if (el->Name->Space) {
+                    if (!tt_mem_readable(el->Name->Space, sizeof(*el->Name->Space)) ||
+                        !read_wstr_u16(el->Name->Space->Uri, ens))
+                        ok = false;
+                }
+                if (ok && !read_wstr_u16(el->Name->LocalName, enm)) ok = false;
+                if (ok && ens == ns && enm == nm) {
+                    if (el->FirstChild && tt_mem_readable(el->FirstChild, sizeof(tt_wsd::WSDXML_TEXT_T)) &&
+                        el->FirstChild->Type == 1) {
+                        *ppszValue = ((tt_wsd::WSDXML_TEXT_T *)el->FirstChild)->Text;
+                        return 0;
+                    }
+                    return HR_E_FAIL_;
+                }
             }
-            return HR_E_FAIL_;
         }
+        cur = next;
+        if ((steps & 1u) == 0u && slow) slow = slow->Next;
+        if (cur && cur == slow) break;
     }
     return HR_E_FAIL_;
 }
@@ -1918,9 +2039,16 @@ static WINAPI HRESULT tt_WSDXMLCompareNames(const tt_wsd::WSDXML_NAME_T *n1, con
     if (!n1 || !n2 || !tt_mem_readable(n1, sizeof(*n1)) || !tt_mem_readable(n2, sizeof(*n2)))
         return HR_E_INVALIDARG_;
     std::u16string l1, l2, u1, u2;
-    read_wstr_u16(n1->LocalName, l1); read_wstr_u16(n2->LocalName, l2);
-    if (n1->Space && tt_mem_readable(n1->Space, sizeof(*n1->Space))) read_wstr_u16(n1->Space->Uri, u1);
-    if (n2->Space && tt_mem_readable(n2->Space, sizeof(*n2->Space))) read_wstr_u16(n2->Space->Uri, u2);
+    if (!read_wstr_u16(n1->LocalName, l1) || !read_wstr_u16(n2->LocalName, l2))
+        return HR_E_INVALIDARG_;
+    if (n1->Space) {
+        if (!tt_mem_readable(n1->Space, sizeof(*n1->Space)) || !read_wstr_u16(n1->Space->Uri, u1))
+            return HR_E_INVALIDARG_;
+    }
+    if (n2->Space) {
+        if (!tt_mem_readable(n2->Space, sizeof(*n2->Space)) || !read_wstr_u16(n2->Space->Uri, u2))
+            return HR_E_INVALIDARG_;
+    }
     return (l1 == l2 && u1 == u2) ? 0 : 1 /* S_FALSE */;
 }
 
@@ -1949,7 +2077,8 @@ static WINAPI HRESULT tt_WSDSetConfigurationOption(DWORD opt, void *buf, DWORD c
 static WINAPI DWORD tt_WSDGenerateRandomDelay(DWORD minDelay, DWORD maxDelay)
 {
     if (minDelay >= maxDelay) return minDelay;
-    return minDelay + ((DWORD)monotonic_ms() % (maxDelay - minDelay + 1u));
+    uint64_t span = (uint64_t)maxDelay - (uint64_t)minDelay + 1ull;
+    return (DWORD)((uint64_t)minDelay + (monotonic_ms() % span));
 }
 
 static WINAPI HRESULT tt_WSDAddFirewallCheck(void *a1) { (void)a1; return 0; }
@@ -2280,13 +2409,22 @@ static WINAPI DWORD tt_MprAdminBufferFree(void *p)
     return ERROR_SUCCESS;
 }
 
+struct RTR_INFO_BLOCK_HEADER_ {
+    DWORD Version;
+    DWORD Size;
+    DWORD TocEntriesCount;
+    DWORD TocEntry[4]; /* RTR_TOC_ENTRY (16 bytes) */
+};
+static_assert(sizeof(RTR_INFO_BLOCK_HEADER_) == 28);
+
 static WINAPI DWORD tt_MprInfoCreate(DWORD version, void **ppHeader)
 {
     if (!ppHeader || !tt_mem_writable(ppHeader, sizeof(*ppHeader))) return ERROR_INVALID_PARAMETER;
-    struct Hdr { DWORD ver; DWORD size; DWORD cnt; };
-    auto *h = (Hdr *)calloc(1, sizeof(Hdr));
+    auto *h = (RTR_INFO_BLOCK_HEADER_ *)calloc(1, sizeof(RTR_INFO_BLOCK_HEADER_));
     if (!h) return ERROR_NOT_ENOUGH_MEMORY;
-    h->ver = version; h->size = sizeof(Hdr); h->cnt = 0;
+    h->Version = version;
+    h->Size = sizeof(RTR_INFO_BLOCK_HEADER_);
+    h->TocEntriesCount = 0;
     { auto &st = mprapi_state(); std::lock_guard<std::mutex> lk(st.mu); st.bufs.insert(h); }
     *ppHeader = h;
     return ERROR_SUCCESS;
@@ -2302,10 +2440,10 @@ static WINAPI DWORD tt_MprInfoBlockQuerySize(void *pHeader)
 
 static WINAPI DWORD tt_MprInfoDuplicate(void *pSrc, void **ppDst)
 {
-    if (!pSrc || !ppDst || !tt_mem_readable(pSrc, 12) || !tt_mem_writable(ppDst, sizeof(*ppDst)))
+    if (!pSrc || !ppDst || !tt_mem_readable(pSrc, sizeof(RTR_INFO_BLOCK_HEADER_)) || !tt_mem_writable(ppDst, sizeof(*ppDst)))
         return ERROR_INVALID_PARAMETER;
     DWORD sz = ((const DWORD *)pSrc)[1];
-    if (sz < 12 || sz > (1u << 20) || !tt_mem_readable(pSrc, sz)) return ERROR_INVALID_PARAMETER;
+    if (sz < sizeof(RTR_INFO_BLOCK_HEADER_) || sz > (1u << 20) || !tt_mem_readable(pSrc, sz)) return ERROR_INVALID_PARAMETER;
     void *cp = malloc(sz);
     if (!cp) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(cp, pSrc, sz);
@@ -2371,7 +2509,6 @@ static WINAPI LONG tt_ComDBClose(HANDLE hComDB)
 static WINAPI LONG tt_ComDBGetCurrentPortUsage(HANDLE hComDB, BYTE *Buffer, DWORD BufferSize,
                                                ULONG ReportType, DWORD *MaxPortsReported)
 {
-    if (ReportType != CDB_REPORT_BITS_ && ReportType != CDB_REPORT_BYTES_) return (LONG)ERROR_INVALID_PARAMETER;
     if (MaxPortsReported && !tt_mem_writable(MaxPortsReported, sizeof(*MaxPortsReported)))
         return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = comdb_state();
@@ -2382,6 +2519,7 @@ static WINAPI LONG tt_ComDBGetCurrentPortUsage(HANDLE hComDB, BYTE *Buffer, DWOR
         if (MaxPortsReported) *MaxPortsReported = st.db_size;
         return ERROR_SUCCESS;
     }
+    if (ReportType != CDB_REPORT_BITS_ && ReportType != CDB_REPORT_BYTES_) return (LONG)ERROR_INVALID_PARAMETER;
     if (BufferSize == 0 || !tt_mem_writable(Buffer, BufferSize)) return (LONG)ERROR_INVALID_PARAMETER;
 
     if (ReportType == CDB_REPORT_BITS_) {
@@ -2879,7 +3017,7 @@ TT_EXPORTS("query", query_api,
     TT_X(BindIFilterFromStorage),
     TT_X(BindIFilterFromStream),
     { "CIBuildQueryNode",               (void *)qry_hr7 },
-    { "CIBuildQueryTree",               (void *)qry_hr4 },
+    { "CIBuildQueryTree",               (void *)qry_hr5 },
     { "CICreateCommand",                (void *)qry_hr5 },
     { "CIGetGlobalPropertyList",        (void *)qry_hr1 },
     { "CIMakeICommand",                 (void *)qry_hr6 },

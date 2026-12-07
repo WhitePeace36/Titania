@@ -597,11 +597,321 @@ static void test_snmp_net_dlls(void)
     }
 }
 
+/* ---- 4. Round 1 Review Regressions (C1-C3, H1-H6, M3-M5, L1-L5) ---- */
+typedef struct {
+    int32_t Type;
+    void   *Parent;
+    void   *Next;
+} TEST_WSDXML_NODE;
+
+typedef struct {
+    TEST_WSDXML_NODE Node;
+    void            *Name;
+    void            *FirstAttribute;
+    void            *FirstChild;
+    void            *PrefixMappings;
+} TEST_WSDXML_ELEMENT;
+
+typedef struct {
+    void  *Space;
+    WCHAR *LocalName;
+} TEST_WSDXML_NAME;
+
+typedef struct {
+    WCHAR *User;
+    ULONG  UserLength;
+    WCHAR *Domain;
+    ULONG  DomainLength;
+    WCHAR *Password;
+    ULONG  PasswordLength;
+    ULONG  Flags;
+} TEST_SEC_WINNT_AUTH_IDENTITY_W;
+
+typedef struct {
+    uint32_t  len;
+    uint32_t *ptr;
+} TEST_SMI_OID;
+
+static void test_review_regressions(void)
+{
+    /* C1: query.dll!CIBuildQueryTree 5-arg stdcall ABI (i386 ESP safety) */
+    HMODULE hQry = LoadLibraryA("query.dll");
+    if (hQry) {
+        typedef HRESULT (WINAPI *pfn_CIBuildQueryTree)(const void *, DWORD, ULONG, const void *const *, void **);
+        pfn_CIBuildQueryTree pTree = (pfn_CIBuildQueryTree)GetProcAddress(hQry, "CIBuildQueryTree");
+        void *outTree = NULL;
+        CHECK(pTree && pTree(NULL, 0, 0, NULL, &outTree) == E_NOTIMPL, "C1: CIBuildQueryTree 5-arg ABI");
+    }
+
+    /* C2 + H5 + L5b: wsnmp32 SnmpOidCompare invalid/overflow ptrs, corrected constants, SnmpStartup atomic probe */
+    HMODULE hWs = LoadLibraryA("wsnmp32.dll");
+    if (hWs) {
+        typedef DWORD (WINAPI *pfn_Start)(DWORD *, DWORD *, DWORD *, DWORD *, DWORD *);
+        typedef DWORD (WINAPI *pfn_Close)(HANDLE);
+        typedef DWORD (WINAPI *pfn_GetLastErr)(HANDLE);
+        typedef DWORD (WINAPI *pfn_StrToOid)(LPCSTR, TEST_SMI_OID *);
+        typedef DWORD (WINAPI *pfn_OidCmp)(const TEST_SMI_OID *, const TEST_SMI_OID *, DWORD, int32_t *);
+
+        pfn_Start pStart = (pfn_Start)GetProcAddress(hWs, "SnmpStartup");
+        pfn_Close pClose = (pfn_Close)GetProcAddress(hWs, "SnmpClose");
+        pfn_GetLastErr pErr = (pfn_GetLastErr)GetProcAddress(hWs, "SnmpGetLastError");
+        pfn_StrToOid pS2O = (pfn_StrToOid)GetProcAddress(hWs, "SnmpStrToOid");
+        pfn_OidCmp pCmp = (pfn_OidCmp)GetProcAddress(hWs, "SnmpOidCompare");
+
+        DWORD maj = 0xDEAD, minv = 0, lvl = 0, tm = 99, rm = 99;
+        /* L5b: partial bad pointer must not mutate maj */
+        CHECK(pStart(&maj, (DWORD *)(uintptr_t)0x1, &lvl, &tm, &rm) == 0 && maj == 0xDEAD, "L5: SnmpStartup no partial write");
+        /* H5: default translate_mode == 0 (SNMPAPI_TRANSLATED) */
+        CHECK(pStart(&maj, &minv, &lvl, &tm, &rm) == 1 && tm == 0, "H5: SnmpStartup default translate_mode=0 (got %lu)", (unsigned long)tm);
+        /* H5: SNMPAPI_SESSION_INVALID == 13 */
+        CHECK(pClose((HANDLE)(uintptr_t)0xDEADBEEF) == 0 && pErr(NULL) == 13, "H5: SNMPAPI_SESSION_INVALID=13 (got %lu)", (unsigned long)pErr(NULL));
+        /* H5: SNMPAPI_OID_INVALID == 9 */
+        TEST_SMI_OID bad_oid = { 0, NULL };
+        CHECK(pS2O("not-an-oid", &bad_oid) == 0 && pErr(NULL) == 9, "H5: SNMPAPI_OID_INVALID=9 (got %lu)", (unsigned long)pErr(NULL));
+        /* C2: SnmpOidCompare with NULL, unmapped, and overflow len */
+        uint32_t ok_ids[2] = { 1, 3 };
+        TEST_SMI_OID o_ok = { 2, ok_ids };
+        TEST_SMI_OID o_null = { 2, NULL };
+        TEST_SMI_OID o_bad = { 2, (uint32_t *)(uintptr_t)0x1 };
+        TEST_SMI_OID o_ovf = { 0x50000000u, ok_ids };
+        int32_t cmp_res = 77;
+        CHECK(pCmp(&o_null, &o_ok, 0, &cmp_res) == 0 && pErr(NULL) == 9, "C2: SnmpOidCompare NULL ptr");
+        CHECK(pCmp(&o_bad, &o_ok, 0, &cmp_res) == 0 && pErr(NULL) == 9, "C2: SnmpOidCompare unmapped ptr");
+        CHECK(pCmp(&o_ovf, &o_ovf, 0, &cmp_res) == 0 && pErr(NULL) == 9, "C2: SnmpOidCompare overflow len");
+        CHECK(pCmp(&o_ok, &o_ok, 0, &cmp_res) == 1 && cmp_res == 0, "C2: SnmpOidCompare valid equal");
+    }
+
+    /* C3 + H4 + H5 + H6 + L2: wsdapi regressions */
+    HMODULE hWsd = LoadLibraryA("wsdapi.dll");
+    if (hWsd) {
+        typedef HRESULT (WINAPI *pfn_AddChild)(TEST_WSDXML_ELEMENT *, TEST_WSDXML_ELEMENT *);
+        typedef HRESULT (WINAPI *pfn_GetVal)(LPCWSTR, LPCWSTR, TEST_WSDXML_ELEMENT *, LPCWSTR *);
+        typedef HRESULT (WINAPI *pfn_CmpNames)(const TEST_WSDXML_NAME *, const TEST_WSDXML_NAME *);
+        typedef DWORD   (WINAPI *pfn_RandDelay)(DWORD, DWORD);
+        typedef HRESULT (WINAPI *pfn_CreateCtx)(void **);
+        typedef HRESULT (WINAPI *pfn_CreateProv)(void *, void **);
+        typedef HRESULT (WINAPI *pfn_BuildAny)(void *, LPCWSTR, void **);
+        typedef HRESULT (WINAPI *pfn_CleanEl)(void *);
+        typedef void    (WINAPI *pfn_Free)(void *);
+
+        pfn_AddChild pAddCh = (pfn_AddChild)GetProcAddress(hWsd, "WSDXMLAddChild");
+        pfn_GetVal pGetVal = (pfn_GetVal)GetProcAddress(hWsd, "WSDXMLGetValueFromAny");
+        pfn_CmpNames pCmpN = (pfn_CmpNames)GetProcAddress(hWsd, "WSDXMLCompareNames");
+        pfn_RandDelay pRand = (pfn_RandDelay)GetProcAddress(hWsd, "WSDGenerateRandomDelay");
+
+        /* C3: self-parenting, unreadable FirstChild, cyclic sibling list */
+        TEST_WSDXML_ELEMENT e1 = {{0}}, e2 = {{0}}, e3 = {{0}};
+        CHECK(pAddCh(&e1, &e1) == E_INVALIDARG, "C3: WSDXMLAddChild self-parent rejected");
+        e1.FirstChild = (void *)(uintptr_t)0x1;
+        CHECK(pAddCh(&e1, &e2) == E_INVALIDARG, "C3: WSDXMLAddChild unreadable FirstChild rejected");
+        e1.FirstChild = &e2.Node;
+        e2.Node.Parent = &e1;
+        e2.Node.Next = &e2.Node; /* cycle */
+        CHECK(pAddCh(&e1, &e3) == E_INVALIDARG, "C3: WSDXMLAddChild cycle rejected");
+
+        /* C3: WSDXMLGetValueFromAny cycle + page-boundary truncated element */
+        LPCWSTR vout = NULL;
+        CHECK(pGetVal(L"urn:a", L"b", &e2, &vout) == E_FAIL, "C3: WSDXMLGetValueFromAny cycle terminates");
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            /* Place only sizeof(TEST_WSDXML_NODE) bytes before PAGE_NOACCESS guard page */
+            TEST_WSDXML_ELEMENT *trunc_el = (TEST_WSDXML_ELEMENT *)(pages + 4096 - sizeof(TEST_WSDXML_NODE));
+            trunc_el->Node.Type = 0;
+            trunc_el->Node.Parent = NULL;
+            trunc_el->Node.Next = NULL;
+            CHECK(pGetVal(L"urn:a", L"b", trunc_el, &vout) == E_FAIL, "C3: WSDXMLGetValueFromAny page-boundary element probe");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+
+        /* H4: WSDGenerateRandomDelay(0, 0xFFFFFFFF) no SIGFPE */
+        DWORD rdelay = pRand(0, 0xFFFFFFFFu);
+        (void)rdelay;
+        CHECK(pRand(10, 10) == 10, "H4: WSDGenerateRandomDelay full range + equal");
+
+        /* H5: IWSDUdpAddress::GetMessageType default == 0 (ONE_WAY) */
+        IUnknown *udp = NULL;
+        CHECK(((pfn_CreateCtx)GetProcAddress(hWsd, "WSDCreateUdpAddress"))((void **)&udp) == S_OK && udp != NULL, "H5: WSDCreateUdpAddress");
+        if (udp) {
+            typedef HRESULT (WINAPI *pfn_GetMsgType)(void *, DWORD *);
+            void **vtbl = *(void ***)udp;
+            /* QI=0, AddRef=1, Rel=2, Ser=3, Deser=4, GetPort=5, SetPort=6, GetTA=7, GetTAEx=8, SetTA=9,
+               SetSA=10, GetSA=11, SetExcl=12, GetExcl=13, SetMsgType=14, GetMsgType=15 */
+            DWORD mtype = 99;
+            CHECK(((pfn_GetMsgType)vtbl[15])(udp, &mtype) == S_OK && mtype == 0, "H5: IWSDUdpAddress default ONE_WAY=0 (got %lu)", (unsigned long)mtype);
+            udp->lpVtbl->Release(udp);
+        }
+
+        /* H6: IWSDXMLContext::AddNameToNamespace survives Release(), unprobed pContext & SetLocalAddress rejected */
+        IUnknown *ctx = NULL;
+        CHECK(((pfn_CreateCtx)GetProcAddress(hWsd, "WSDXMLCreateContext"))((void **)&ctx) == S_OK && ctx != NULL, "H6: WSDXMLCreateContext");
+        if (ctx) {
+            typedef HRESULT (WINAPI *pfn_AddName)(void *, LPCWSTR, LPCWSTR, void **);
+            void **vtbl = *(void ***)ctx;
+            void *xname = NULL;
+            CHECK(((pfn_AddName)vtbl[4])(ctx, L"urn:persist", L"Item", &xname) == S_OK && xname != NULL, "H6: AddNameToNamespace");
+            ctx->lpVtbl->Release(ctx); /* Release context BEFORE using xname! */
+            void *any = NULL;
+            CHECK(((pfn_BuildAny)GetProcAddress(hWsd, "WSDXMLBuildAnyForSingleElement"))(xname, L"Alive", &any) == S_OK && any != NULL,
+                  "H6: BuildAny after ctx->Release()");
+            LPCWSTR val = NULL;
+            CHECK(pGetVal(L"urn:persist", L"Item", (TEST_WSDXML_ELEMENT *)any, &val) == S_OK && val && wcscmp(val, L"Alive") == 0,
+                  "H6: xname->Space valid after ctx->Release()");
+            ((pfn_CleanEl)GetProcAddress(hWsd, "WSDXMLCleanupElement"))(any);
+            ((pfn_Free)GetProcAddress(hWsd, "WSDFreeLinkedMemory"))(xname);
+        }
+        void *prov = NULL;
+        CHECK(((pfn_CreateProv)GetProcAddress(hWsd, "WSDCreateDiscoveryProvider"))((void *)(uintptr_t)0x1, &prov) == E_INVALIDARG && prov == NULL,
+              "H6: WSDCreateDiscoveryProvider bad pContext");
+        IUnknown *mp = NULL;
+        if (((pfn_CreateCtx)GetProcAddress(hWsd, "WSDCreateUdpMessageParameters"))((void **)&mp) == S_OK && mp) {
+            typedef HRESULT (WINAPI *pfn_SetAddr)(void *, void *);
+            void **vtbl = *(void ***)mp;
+            /* QI=0, AddRef=1, Rel=2, GetLocal=3, SetLocal=4 */
+            CHECK(((pfn_SetAddr)vtbl[4])(mp, (void *)(uintptr_t)0x1) == E_INVALIDARG, "H6: SetLocalAddress bad COM ptr");
+            mp->lpVtbl->Release(mp);
+        }
+
+        /* L2: WSDXMLCompareNames rejects unreadable pointers */
+        TEST_WSDXML_NAME bn1 = { NULL, (WCHAR *)(uintptr_t)0x1 };
+        TEST_WSDXML_NAME bn2 = { NULL, (WCHAR *)(uintptr_t)0x2 };
+        CHECK(pCmpN(&bn1, &bn2) == E_INVALIDARG, "L2: WSDXMLCompareNames unreadable ptrs");
+    }
+
+    /* H1 + H2 + L1: ntdsapi regressions */
+    HMODULE hNtds = LoadLibraryA("ntdsapi.dll");
+    if (hNtds) {
+        typedef DWORD (WINAPI *pfn_MapGuidsW)(HANDLE, DWORD, void *, void **);
+        typedef DWORD (WINAPI *pfn_WriteSpnW)(HANDLE, DWORD, LPCWSTR, DWORD, const LPCWSTR *);
+        typedef DWORD (WINAPI *pfn_WriteSpnA)(HANDLE, DWORD, LPCSTR, DWORD, const LPCSTR *);
+        typedef DWORD (WINAPI *pfn_MkPwdW)(LPCWSTR, LPCWSTR, LPCWSTR, void **);
+        typedef void  (WINAPI *pfn_FrPwd)(void *);
+        typedef DWORD (WINAPI *pfn_QuoteW)(DWORD, LPCWSTR, DWORD *, LPWSTR);
+
+        void *gmap = NULL;
+        CHECK(((pfn_MapGuidsW)GetProcAddress(hNtds, "DsMapSchemaGuidsW"))((HANDLE)0x1, 0x10000000u, &gmap, &gmap) == ERROR_INVALID_PARAMETER,
+              "H1: DsMapSchemaGuidsW overflow");
+        CHECK(((pfn_WriteSpnW)GetProcAddress(hNtds, "DsWriteAccountSpnW"))((HANDLE)0x1, 0, L"CN=u", 0x40000000u, (const LPCWSTR *)&gmap) == ERROR_INVALID_PARAMETER,
+              "H1: DsWriteAccountSpnW overflow");
+        CHECK(((pfn_WriteSpnA)GetProcAddress(hNtds, "DsWriteAccountSpnA"))((HANDLE)0x1, 0, "CN=u", 0x40000000u, (const LPCSTR *)&gmap) == ERROR_INVALID_PARAMETER,
+              "H1: DsWriteAccountSpnA overflow");
+
+        /* H2: Mutated guest Password / PasswordLength in DsFreePasswordCredentials */
+        void *cred = NULL;
+        CHECK(((pfn_MkPwdW)GetProcAddress(hNtds, "DsMakePasswordCredentialsW"))(L"u", L"d", L"pw", &cred) == ERROR_SUCCESS && cred != NULL,
+              "H2: DsMakePasswordCredentialsW");
+        if (cred) {
+            TEST_SEC_WINNT_AUTH_IDENTITY_W *id = (TEST_SEC_WINNT_AUTH_IDENTITY_W *)cred;
+            id->Password = (WCHAR *)(uintptr_t)0x1;
+            id->PasswordLength = 0x7FFFFFFFu;
+            ((pfn_FrPwd)GetProcAddress(hNtds, "DsFreePasswordCredentials"))(cred);
+            CHECK(1, "H2: DsFreePasswordCredentials mutated struct survived");
+        }
+
+        /* L1: DsQuoteRdnValueW(0, NULL, ...) */
+        DWORD qlen = 0; WCHAR qbuf[4];
+        CHECK(((pfn_QuoteW)GetProcAddress(hNtds, "DsQuoteRdnValueW"))(0, NULL, &qlen, qbuf) == ERROR_SUCCESS && qlen == 0,
+              "L1: DsQuoteRdnValueW(0, NULL)");
+    }
+
+    /* H3: BluetoothSdpGetContainerElementData pointer wraparound (both x64 and i386) */
+    HMODULE hBt = LoadLibraryA("bluetoothapis.dll");
+    if (hBt) {
+        typedef DWORD (WINAPI *pfn_SdpGetCont)(LPBYTE, ULONG, HBLUETOOTH_CONTAINER_ELEMENT *, PSDP_ELEMENT_DATA);
+        pfn_SdpGetCont pCont = (pfn_SdpGetCont)GetProcAddress(hBt, "BluetoothSdpGetContainerElementData");
+        HBLUETOOTH_CONTAINER_ELEMENT it = 0;
+        SDP_ELEMENT_DATA el = {0};
+        CHECK(pCont((LPBYTE)(uintptr_t)(UINTPTR_MAX - 8), 0x100u, &it, &el) == ERROR_INVALID_PARAMETER,
+              "H3: BluetoothSdpGetContainerElementData address-space wraparound");
+        BYTE b[2] = { 0x08, 0x42 };
+        it = (HBLUETOOTH_CONTAINER_ELEMENT)(uintptr_t)((uintptr_t)b - 1);
+        CHECK(pCont(b, sizeof(b), &it, &el) == ERROR_INVALID_PARAMETER,
+              "H3: BluetoothSdpGetContainerElementData cursor before base");
+    }
+
+    /* M3 + M4 + M5: snmpapi & mgmtapi regressions */
+    HMODULE hSnmp = LoadLibraryA("snmpapi.dll");
+    HMODULE hMg = LoadLibraryA("mgmtapi.dll");
+    if (hSnmp) {
+        typedef LPVOID (WINAPI *pfn_Alloc)(UINT);
+        typedef LPVOID (WINAPI *pfn_ReAlloc)(LPVOID, UINT);
+        typedef VOID   (WINAPI *pfn_Free)(LPVOID);
+        typedef INT    (WINAPI *pfn_OidCpy)(AsnObjectIdentifier *, AsnObjectIdentifier *);
+        typedef VOID   (WINAPI *pfn_OidFree)(AsnObjectIdentifier *);
+
+        /* M5: SnmpUtilMemReAlloc zero-fills grown tail */
+        pfn_Alloc pA = (pfn_Alloc)GetProcAddress(hSnmp, "SnmpUtilMemAlloc");
+        pfn_ReAlloc pR = (pfn_ReAlloc)GetProcAddress(hSnmp, "SnmpUtilMemReAlloc");
+        pfn_Free pF = (pfn_Free)GetProcAddress(hSnmp, "SnmpUtilMemFree");
+        BYTE *m = (BYTE *)pA(16);
+        if (m) {
+            memset(m, 0xAA, 16);
+            m = (BYTE *)pR(m, 128);
+            int tail_zero = 1;
+            for (int i = 16; m && i < 128; i++) if (m[i] != 0) tail_zero = 0;
+            CHECK(m != NULL && m[0] == 0xAA && tail_zero, "M5: SnmpUtilMemReAlloc zero-init grown bytes");
+            pF(m);
+        }
+
+        /* M4: Self-copy aliasing in SnmpUtilOidCpy */
+        UINT ids[3] = { 1, 3, 6 };
+        AsnObjectIdentifier self_oid = { 3, ids };
+        CHECK(((pfn_OidCpy)GetProcAddress(hSnmp, "SnmpUtilOidCpy"))(&self_oid, &self_oid) == 1 &&
+              self_oid.idLength == 3 && self_oid.ids && self_oid.ids[0] == 1 && self_oid.ids[2] == 6,
+              "M4: SnmpUtilOidCpy self-copy");
+        ((pfn_OidFree)GetProcAddress(hSnmp, "SnmpUtilOidFree"))(&self_oid);
+    }
+    if (hMg) {
+        typedef BOOL (WINAPI *pfn_O2S)(AsnObjectIdentifier *, LPSTR *);
+        AsnObjectIdentifier bad_oid = { 3, (UINT *)(uintptr_t)0x1 };
+        char *out_s = (char *)0x1;
+        SetLastError(0);
+        CHECK(((pfn_O2S)GetProcAddress(hMg, "SnmpMgrOidToStr"))(&bad_oid, &out_s) == FALSE &&
+              GetLastError() == ERROR_INVALID_PARAMETER && out_s == NULL, "M3: SnmpMgrOidToStr bad ids");
+    }
+
+    /* L3: MprInfoCreate allocates full 28-byte RTR_INFO_BLOCK_HEADER */
+    HMODULE hMpr = LoadLibraryA("mprapi.dll");
+    if (hMpr) {
+        typedef DWORD (WINAPI *pfn_InfoCreate)(DWORD, void **);
+        typedef DWORD (WINAPI *pfn_InfoSize)(void *);
+        typedef DWORD (WINAPI *pfn_InfoDel)(void *);
+        void *hdr = NULL;
+        CHECK(((pfn_InfoCreate)GetProcAddress(hMpr, "MprInfoCreate"))(1, &hdr) == ERROR_SUCCESS &&
+              ((pfn_InfoSize)GetProcAddress(hMpr, "MprInfoBlockQuerySize"))(hdr) == 28, "L3: MprInfoCreate 28B header");
+        ((pfn_InfoDel)GetProcAddress(hMpr, "MprInfoDelete"))(hdr);
+    }
+
+    /* L4: ComDBGetCurrentPortUsage ignores ReportType when Buffer == NULL */
+    HMODULE hMsp = LoadLibraryA("msports.dll");
+    if (hMsp) {
+        typedef LONG (WINAPI *pfn_Open)(HANDLE *);
+        typedef LONG (WINAPI *pfn_Close)(HANDLE);
+        typedef LONG (WINAPI *pfn_Usage)(HANDLE, BYTE *, DWORD, ULONG, DWORD *);
+        HANDLE hDb = NULL; DWORD maxp = 0;
+        CHECK(((pfn_Open)GetProcAddress(hMsp, "ComDBOpen"))(&hDb) == ERROR_SUCCESS, "L4: ComDBOpen");
+        CHECK(((pfn_Usage)GetProcAddress(hMsp, "ComDBGetCurrentPortUsage"))(hDb, NULL, 0, 999, &maxp) == ERROR_SUCCESS && maxp >= 256,
+              "L4: ComDBGetCurrentPortUsage ignores ReportType when Buffer==NULL");
+        ((pfn_Close)GetProcAddress(hMsp, "ComDBClose"))(hDb);
+    }
+
+    /* L5a: DavGetDiskSpaceUsage rejects INVALID_HANDLE_VALUE */
+    HMODULE hDav = LoadLibraryA("davclnt.dll");
+    if (hDav) {
+        typedef DWORD (WINAPI *pfn_Disk)(HANDLE, ULARGE_INTEGER *, ULARGE_INTEGER *, ULARGE_INTEGER *);
+        ULARGE_INTEGER a, b, c;
+        CHECK(((pfn_Disk)GetProcAddress(hDav, "DavGetDiskSpaceUsage"))(INVALID_HANDLE_VALUE, &a, &b, &c) == ERROR_INVALID_HANDLE,
+              "L5: DavGetDiskSpaceUsage INVALID_HANDLE_VALUE");
+    }
+}
+
 int main(void)
 {
     test_security_satellites();
     test_bluetooth_dlls();
     test_snmp_net_dlls();
+    test_review_regressions();
     if (g_fail) {
         fprintf(stderr, "WINE_IMPL_SEC_BT_SNMP_474 FAILED (%d failures)\n", g_fail);
         return 1;

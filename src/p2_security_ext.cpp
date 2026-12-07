@@ -1458,7 +1458,7 @@ struct DsAllocState {
     std::mutex mu;
     std::unordered_set<void *> spn_allocs;
     std::unordered_set<void *> res_allocs;
-    std::unordered_set<void *> cred_allocs;
+    std::unordered_map<void *, size_t> cred_allocs;
 };
 DsAllocState &ds_alloc_state() { static DsAllocState s; return s; }
 
@@ -2297,7 +2297,11 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR
     size_t u_bytes = (u.size() + 1) * sizeof(WCHAR);
     size_t d_bytes = (d.size() + 1) * sizeof(WCHAR);
     size_t p_bytes = (p.size() + 1) * sizeof(WCHAR);
-    size_t total = sizeof(SEC_WINNT_AUTH_IDENTITY_W_DS_) + u_bytes + d_bytes + p_bytes;
+    size_t total = sizeof(SEC_WINNT_AUTH_IDENTITY_W_DS_);
+    if (!tt::checked_add(total, u_bytes, &total) ||
+        !tt::checked_add(total, d_bytes, &total) ||
+        !tt::checked_add(total, p_bytes, &total))
+        return ERROR_NOT_ENOUGH_MEMORY;
     BYTE *blk = (BYTE *)calloc(1, total);
     if (!blk) return ERROR_NOT_ENOUGH_MEMORY;
     auto *id = (SEC_WINNT_AUTH_IDENTITY_W_DS_ *)blk;
@@ -2326,7 +2330,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR
     {
         auto &ds = ds_alloc_state();
         std::lock_guard<std::mutex> lk(ds.mu);
-        ds.cred_allocs.insert(id);
+        ds.cred_allocs[id] = total;
     }
     *pAuthIdentity = id;
     return ERROR_SUCCESS;
@@ -2353,16 +2357,23 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsA(const char *User, const char *
 static WINAPI void tt_DsFreePasswordCredentials(void *AuthIdentity)
 {
     if (!AuthIdentity) return;
+    size_t total_bytes = 0;
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
         std::lock_guard<std::mutex> lk(ds.mu);
-        owned = ds.cred_allocs.erase(AuthIdentity) > 0;
+        auto it = ds.cred_allocs.find(AuthIdentity);
+        if (it != ds.cred_allocs.end()) {
+            total_bytes = it->second;
+            ds.cred_allocs.erase(it);
+            owned = true;
+        }
     }
     if (owned) {
-        auto *id = (SEC_WINNT_AUTH_IDENTITY_W_DS_ *)AuthIdentity;
-        if (id->Password && id->PasswordLength)
-            memset(id->Password, 0, id->PasswordLength * sizeof(WCHAR));
+        if (total_bytes > 0) {
+            volatile BYTE *vp = (volatile BYTE *)AuthIdentity;
+            for (size_t i = 0; i < total_bytes; i++) vp[i] = 0;
+        }
         free(AuthIdentity);
     }
 }
@@ -2392,7 +2403,7 @@ static WINAPI DWORD tt_DsQuoteRdnValueW(DWORD cUnquoted, const WCHAR *psUnquoted
         if (rdn_needs_escape(psUnquoted[i])) needs_quote = true;
     }
     if (!needs_quote) {
-        out.assign((const char16_t *)psUnquoted, cUnquoted);
+        if (cUnquoted > 0) out.assign((const char16_t *)psUnquoted, cUnquoted);
     } else {
         out.push_back(u'"');
         for (DWORD i = 0; i < cUnquoted; i++) {
@@ -2715,7 +2726,11 @@ static WINAPI DWORD tt_DsMapSchemaGuidsW(HANDLE hDs, DWORD cGuids, void *rGuids,
     if (!ppGuidMap || !tt_mem_writable(ppGuidMap, sizeof(*ppGuidMap))) return ERROR_INVALID_PARAMETER;
     *ppGuidMap = nullptr;
     if (!hDs) return ERROR_INVALID_HANDLE;
-    if (cGuids > 0 && (!rGuids || !tt_mem_readable(rGuids, (size_t)cGuids * 16))) return ERROR_INVALID_PARAMETER;
+    if (cGuids > 0) {
+        size_t bytes = 0;
+        if (!rGuids || !tt::checked_mul((size_t)cGuids, 16u, &bytes) || !tt_mem_readable(rGuids, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
     return ERR_NO_SUCH_DOMAIN_;
 }
 static WINAPI DWORD tt_DsMapSchemaGuidsA(HANDLE hDs, DWORD cGuids, void *rGuids, void **ppGuidMap)
@@ -2784,7 +2799,11 @@ static WINAPI DWORD tt_DsWriteAccountSpnW(HANDLE hDs, DWORD op, const WCHAR *acc
     if (op > 2) return ERROR_INVALID_PARAMETER;
     std::u16string a;
     if (!acct || !read_wstr_u16(acct, a, 1024) || a.empty()) return ERROR_INVALID_PARAMETER;
-    if (cSpn > 0 && (!rpszSpn || !tt_mem_readable(rpszSpn, (size_t)cSpn * sizeof(WCHAR *)))) return ERROR_INVALID_PARAMETER;
+    if (cSpn > 0) {
+        size_t bytes = 0;
+        if (!rpszSpn || !tt::checked_mul((size_t)cSpn, sizeof(WCHAR *), &bytes) || !tt_mem_readable(rpszSpn, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
     return ERR_NO_SUCH_DOMAIN_;
 }
 static WINAPI DWORD tt_DsWriteAccountSpnA(HANDLE hDs, DWORD op, const char *acct, DWORD cSpn, const char **rpszSpn)
@@ -2793,7 +2812,11 @@ static WINAPI DWORD tt_DsWriteAccountSpnA(HANDLE hDs, DWORD op, const char *acct
     if (op > 2) return ERROR_INVALID_PARAMETER;
     std::string a;
     if (!acct || !read_astr_std(acct, a, 1024) || a.empty()) return ERROR_INVALID_PARAMETER;
-    if (cSpn > 0 && (!rpszSpn || !tt_mem_readable(rpszSpn, (size_t)cSpn * sizeof(char *)))) return ERROR_INVALID_PARAMETER;
+    if (cSpn > 0) {
+        size_t bytes = 0;
+        if (!rpszSpn || !tt::checked_mul((size_t)cSpn, sizeof(char *), &bytes) || !tt_mem_readable(rpszSpn, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -3158,7 +3181,7 @@ static WINAPI DWORD tt_DavGetDiskSpaceUsage(HANDLE hFile, uint64_t *pFree, uint6
         if (!tt_mem_writable(pTotalFree, sizeof(*pTotalFree))) return ERROR_INVALID_PARAMETER;
         *pTotalFree = 0;
     }
-    if (!hFile) return ERROR_INVALID_HANDLE;
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     return ERR_NOT_SUPPORTED_;
 }
 
@@ -3349,6 +3372,7 @@ struct SCardSvrState {
     HANDLE svc_handle = nullptr;
     HANDLE stop_event = nullptr;
     bool active = false;
+    bool stopping = false;
 };
 SCardSvrState &scardsvr_state() { static SCardSvrState s; return s; }
 
@@ -3360,22 +3384,30 @@ static WINAPI DWORD scardsvr_ctrl_handler(DWORD ctrl, DWORD event_type, void *ev
     auto pSetStatus = (set_status_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
     auto pSetEvent  = (set_event_t)tt_builtin_lookup("kernel32", "SetEvent");
 
-    auto &st = scardsvr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.active) return ERROR_SUCCESS;
+    HANDLE hsvc = nullptr;
+    HANDLE hev = nullptr;
+    bool is_stop = (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */);
+    {
+        auto &st = scardsvr_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.active) return ERROR_SUCCESS;
+        if (is_stop) st.stopping = true;
+        hsvc = st.svc_handle;
+        hev = st.stop_event;
+    }
 
     SERVICE_STATUS_SC_ ss{};
     ss.dwServiceType = 0x20 /* SERVICE_WIN32_SHARE_PROCESS */;
-    if (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
+    if (is_stop) {
         ss.dwCurrentState = 3 /* SERVICE_STOP_PENDING */;
         ss.dwControlsAccepted = 0;
-        if (pSetStatus && st.svc_handle) pSetStatus(st.svc_handle, &ss);
-        if (pSetEvent && st.stop_event) pSetEvent(st.stop_event);
+        if (pSetStatus && hsvc) pSetStatus(hsvc, &ss);
+        if (pSetEvent && hev) pSetEvent(hev);
         return ERROR_SUCCESS;
     }
     ss.dwCurrentState = 4 /* SERVICE_RUNNING */;
     ss.dwControlsAccepted = 1 | 4 /* STOP | SHUTDOWN */;
-    if (pSetStatus && st.svc_handle) pSetStatus(st.svc_handle, &ss);
+    if (pSetStatus && hsvc) pSetStatus(hsvc, &ss);
     return ERROR_SUCCESS;
 }
 
@@ -3399,12 +3431,21 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     if (!ev) return;
 
     auto &st = scardsvr_state();
+    bool already_active = false;
     {
         std::lock_guard<std::mutex> lk(st.mu);
-        if (st.active) { pClose(ev); return; }
-        st.stop_event = ev;
-        st.svc_handle = nullptr;
-        st.active = true;
+        if (st.active) {
+            already_active = true;
+        } else {
+            st.stop_event = ev;
+            st.svc_handle = nullptr;
+            st.active = true;
+            st.stopping = false;
+        }
+    }
+    if (already_active) {
+        pClose(ev);
+        return;
     }
 
     static const WCHAR svc_name[] = { 'S','C','a','r','d','S','v','r',0 };
@@ -3413,6 +3454,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
         {
             std::lock_guard<std::mutex> lk(st.mu);
             st.active = false;
+            st.stopping = false;
             st.stop_event = nullptr;
             st.svc_handle = nullptr;
         }
@@ -3420,23 +3462,27 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
         return;
     }
 
+    bool already_stopping = false;
     {
         std::lock_guard<std::mutex> lk(st.mu);
         st.svc_handle = svc;
+        already_stopping = st.stopping;
     }
 
     SERVICE_STATUS_SC_ ss{};
     ss.dwServiceType = 0x20;
-    ss.dwCurrentState = 4 /* SERVICE_RUNNING */;
-    ss.dwControlsAccepted = 1 | 4;
-    ss.dwWaitHint = 10000;
-    pSetSt(svc, &ss);
-
-    pWait(ev, 0xFFFFFFFFu);
+    if (!already_stopping) {
+        ss.dwCurrentState = 4 /* SERVICE_RUNNING */;
+        ss.dwControlsAccepted = 1 | 4;
+        ss.dwWaitHint = 10000;
+        pSetSt(svc, &ss);
+        pWait(ev, 0xFFFFFFFFu);
+    }
 
     {
         std::lock_guard<std::mutex> lk(st.mu);
         st.active = false;
+        st.stopping = false;
         st.stop_event = nullptr;
         st.svc_handle = nullptr;
     }
