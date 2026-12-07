@@ -174,11 +174,13 @@ def iter_tt_exports(s):
 
 for f, s in text.items():
     for dll, body in iter_tt_exports(s):
-        for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*(\w+)', expand(body)):
+        for x in re.finditer(r'(?:TT|WS)_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*(\w+)', expand(body)):
             if x.group(1):
-                tables[dll].setdefault(x.group(1), 'tt_' + x.group(1))
+                tables[dll].setdefault(x.group(1), x.group(1) if x.group(0).startswith('WS_') else 'tt_' + x.group(1))   # WS_X: webservices, plain names
             else:
                 tables[dll].setdefault(x.group(2), x.group(3))
+        for tp, k32 in re.findall(r'\bTP_ALIAS\((\w+),\s*(\w+)\)', body):   # threadpool.cpp: ntdll!Tp* = the kernel32 function
+            tables[dll].setdefault(tp, 'tt_' + k32)
 
 for n in re.findall(r'^ICU_FN\((\w+)\)', text[os.path.join(SRC, 'icu_exports.inc')], re.M):
     for d in ('icu', 'icuuc', 'icuin'):
@@ -265,8 +267,15 @@ def lookup(d, name):
             if (dll == g or group_of(dll) == g) and name in t:
                 return t[name]
     if d == 'kernelbase':
-        r = lookup('shlwapi', name)
-        if r: return r
+        for dll in ('shlwapi', 'psapi', 'version', 'wmi'):
+            r = lookup(dll, name)
+            if r: return r
+    if d == 'comctl32_v6':   # Wine's side-by-side build; Titania's comctl32 is the v6 one (actctx.cpp)
+        return lookup('comctl32', name)
+    if d == 'gdi32' and (name.startswith('Script') or name == 'LpkPresent'):
+        return lookup('usp10', name)
+    if d == 'ncrypt' and name.startswith('BCrypt'):
+        return lookup('bcrypt', name)
     if d == 'ntdll' and (name[0] == '_' or name[0].islower()):
         r = lookup('msvcrt', name)
         if r: return r

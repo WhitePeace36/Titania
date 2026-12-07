@@ -34,6 +34,33 @@ static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *
     return TRUE;
 }
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 2); }
+/* EndTask: WM_CLOSE, and with `force` a window that is still there afterwards goes anyway: the caller's own is destroyed,
+ * another process is terminated. A window of another thread of this process cannot be forced (ERROR_ACCESS_DENIED). */
+static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
+{
+    (void)shutdown;
+    pid_t pid = tt_window_get(h) ? 0 : tt_xwin_owner(h, NULL);   /* 0: a window of this process */
+    if (!pid && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    smto(h, 0x0010 /* WM_CLOSE */, 0, 0, 0x2 /* SMTO_ABORTIFHUNG */, 5000, NULL, 2);
+    tt_window *w = tt_window_get(h);
+    if (!w && (!pid || tt_xwin_owner(h, NULL) != pid)) return TRUE;   /* closed */
+    if (!force) return FALSE;
+    if (w) {
+        if (w->thread == tt_ensure_thread()) return tt_DestroyWindow(h);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    auto open = (HANDLE (WINAPI *)(DWORD, BOOL, DWORD))tt_builtin_lookup("kernel32", "OpenProcess");
+    auto terminate = (BOOL (WINAPI *)(HANDLE, UINT))tt_builtin_lookup("kernel32", "TerminateProcess");
+    auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    HANDLE p = open(1 /* PROCESS_TERMINATE */, FALSE, (DWORD)pid);
+    if (!p) return FALSE;
+    /* asked again with the process open: the id may have been reused since the window's owner was read */
+    BOOL ok = tt_xwin_owner(h, NULL) != pid || terminate(p, 1);
+    close(p);
+    return ok;
+}
 static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, m, w, l); }
 /* Windows' set of messages below WM_USER whose parameters point at memory (Wine: message_pointer_flags).
@@ -991,7 +1018,9 @@ static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
 TT_EXPORTS("user32", user32_testhooks_msg, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
     TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace),
     TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaWlTestFocus), TT_X(TitaniaDmabufTest))
-TT_EXPORTS("user32", user32_msg, TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(SetMessageExtraInfo), TT_X(SendMessageW), TT_X(SendMessageA),
+TT_EXPORTS("user32", user32_msg, TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(EndTask),
+    { "GetUnpredictedMessagePos", (void *)tt_GetMessagePos },   /* no touch prediction here: the position is the real one */
+    TT_X(GetMessageExtraInfo), TT_X(SetMessageExtraInfo), TT_X(SendMessageW), TT_X(SendMessageA),
     TT_X(SendMessageTimeoutW), TT_X(SendMessageTimeoutA), TT_X(SendNotifyMessageW), TT_X(SendNotifyMessageA), TT_X(SendMessageCallbackW),
     TT_X(SendMessageCallbackA), TT_X(PostMessageW), TT_X(PostMessageA), TT_X(PostThreadMessageW), TT_X(PostThreadMessageA), TT_X(PostQuitMessage),
     TT_X(PeekMessageW), TT_X(PeekMessageA), TT_X(GetMessageW), TT_X(GetMessageA), TT_X(WaitMessage), TT_X(MsgWaitForMultipleObjects),

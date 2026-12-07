@@ -1664,6 +1664,53 @@ static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE hTouchInput)
     return no_touch_handle();
 }
 
+/* ---- Contact feedback and input redirection ---- */
+constexpr UINT32 FEEDBACK_LAST_ = 11;   /* FEEDBACK_GESTURE_PRESSANDTAP; the first type is 1 */
+
+/* a per-window BOOL for each FEEDBACK_TYPE; nothing here draws contact feedback, so it is only kept */
+static WINAPI BOOL tt_SetWindowFeedbackSetting(HWND h, UINT32 type, DWORD flags, UINT32 size, const void *config)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (type < 1 || type > FEEDBACK_LAST_ || flags || size != (config ? sizeof(BOOL) : 0)) return no_pointer();
+    BOOL on = FALSE;
+    if (config) memcpy(&on, config, sizeof on);
+    const uint32_t set = 1u << type, val = set << 16;
+    uint32_t old = __atomic_load_n(&w->feedback, __ATOMIC_ACQUIRE), now;
+    do now = (old & ~(set | val)) | (config ? set : 0) | (on ? val : 0);
+    while (!__atomic_compare_exchange_n(&w->feedback, &old, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetWindowFeedbackSetting(HWND h, UINT32 type, DWORD flags, UINT32 *size, void *config)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (type < 1 || type > FEEDBACK_LAST_ || (flags & ~1u /* GWFS_INCLUDE_ANCESTORS */) || !size || *size != sizeof(BOOL)) return no_pointer();
+    for (int depth = 0; w && depth < 100; depth++) {   /* bounded: a racing SetParent could show a cycle */
+        uint32_t f = __atomic_load_n(&w->feedback, __ATOMIC_ACQUIRE);
+        if (f & (1u << type)) {
+            BOOL on = (f >> (16 + type)) & 1;
+            if (config) memcpy(config, &on, sizeof on);
+            return TRUE;
+        }
+        w = (flags & 1) && tt_is_child(w) ? tt_window_get(w->parent) : nullptr;
+    }
+    return FALSE;   /* not configured */
+}
+
+/* Redirecting all touch, pen or touchpad input of the desktop to one window is for UI Access processes (assistive
+ * technology); no token here has it (TokenUIAccess), so after the argument checks both directions are denied. */
+static WINAPI BOOL tt_RegisterPointerInputTarget(HWND h, DWORD type)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (type != PT_TOUCH_ && type != PT_PEN_ && type != PT_TOUCHPAD_) return no_pointer();
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+static WINAPI BOOL tt_UnregisterPointerInputTarget(HWND h, DWORD type) { return tt_RegisterPointerInputTarget(h, type); }
+static WINAPI BOOL tt_RegisterPointerInputTargetEx(HWND h, DWORD type, BOOL observe) { (void)observe; return tt_RegisterPointerInputTarget(h, type); }
+
 /* ---- Gestures ---- */
 static WINAPI BOOL tt_GetGestureInfo(HANDLE hGestureInfo, void *pGestureInfo)
 {
@@ -1815,6 +1862,8 @@ static WINAPI HWND tt_WindowFromPhysicalPoint(POINT pt)
 }
 
 TT_EXPORTS("user32", user32_pointer,
+    TT_X(SetWindowFeedbackSetting), TT_X(GetWindowFeedbackSetting), TT_X(RegisterPointerInputTarget), TT_X(RegisterPointerInputTargetEx),
+    TT_X(UnregisterPointerInputTarget), { "UnregisterPointerInputTargetEx", (void *)tt_UnregisterPointerInputTarget },
     TT_X(EnableMouseInPointer), TT_X(IsMouseInPointerEnabled),
     TT_X(InitializeTouchInjection), TT_X(InjectTouchInput),
     TT_X(CreateSyntheticPointerDevice), TT_X(CreateSyntheticPointerDevice2),

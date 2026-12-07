@@ -825,6 +825,7 @@ static WINAPI HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD t
     return (HANDLE)h;
 }
 static WINAPI HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return tt_SetWindowsHookExW(id, fn, m, tid); }
+static WINAPI HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { (void)flags; return tt_SetWindowsHookExW(id, fn, m, tid); }
 /* unhooked entries stay in the list (marked dead): a chain may be running on another thread */
 static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 {
@@ -877,5 +878,5 @@ static WINAPI BOOL tt_CallMsgFilter(MSG *msg, int code) { return call_msg_filter
 TT_EXPORTS("user32", user32, TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW),
     TT_X(UnregisterClassA), TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA),
     TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW), TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord),
-    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA), TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx),
+    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA), TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExAW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx),
     TT_X(CallMsgFilterW), TT_X(CallMsgFilterA), TT_X(CallMsgFilter))

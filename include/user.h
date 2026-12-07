@@ -95,6 +95,7 @@ typedef struct tt_window {
     pixman_region32_t *wrgn;
     uint8_t touch;             /* RegisterTouchWindow: 0x80 | its TWF_* flags, 0 when not registered (user32_ext.cpp) */
     uint8_t touch_hit_testing; /* RegisterTouchHitTestingWindow: TOUCH_HIT_TESTING_DEFAULT(0)/CLIENT(1)/NONE(2) */
+    uint32_t feedback;         /* SetWindowFeedbackSetting: bit t = type t is configured, bit 16 + t = its BOOL (user32_pointer.cpp) */
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup

@@ -211,6 +211,19 @@ static WINAPI HANDLE tt_CreateDesktopA(const char *name, const char *dev, void *
     free(wn); free(wd);
     return h;
 }
+/* CreateDesktopEx: the desktop heap size (KB) has no meaning here, the last argument is reserved */
+static WINAPI HANDLE tt_CreateDesktopExW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access, void *sa, ULONG heap_kb, void *reserved)
+{
+    (void)heap_kb;
+    if (reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    return tt_CreateDesktopW(name, dev, mode, flags, access, sa);
+}
+static WINAPI HANDLE tt_CreateDesktopExA(const char *name, const char *dev, void *mode, DWORD flags, DWORD access, void *sa, ULONG heap_kb, void *reserved)
+{
+    (void)heap_kb;
+    if (reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    return tt_CreateDesktopA(name, dev, mode, flags, access, sa);
+}
 static WINAPI HANDLE tt_OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access)
 {
     if (flags & ~1u /* DF_ALLOWOTHERACCOUNTHOOK */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
@@ -394,7 +407,7 @@ static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd)
 }
 TT_EXPORTS("user32", user32_winsta,
     TT_X(SetProcessWindowStation), TT_X(SetThreadDesktop), TT_X(CreateWindowStationW), TT_X(CreateWindowStationA),
-    TT_X(OpenWindowStationW), TT_X(OpenWindowStationA), TT_X(CreateDesktopW), TT_X(CreateDesktopA),
+    TT_X(OpenWindowStationW), TT_X(OpenWindowStationA), TT_X(CreateDesktopW), TT_X(CreateDesktopA), TT_X(CreateDesktopExW), TT_X(CreateDesktopExA),
     TT_X(OpenDesktopW), TT_X(OpenInputDesktop), TT_X(SwitchDesktop), TT_X(CloseWindowStation), TT_X(CloseDesktop),
     TT_X(EnumWindowStationsW), TT_X(EnumWindowStationsA), TT_X(EnumDesktopsW), TT_X(EnumDesktopsA),
     TT_X(GetUserObjectInformationA), TT_X(SetUserObjectInformationW), TT_X(SetUserObjectInformationA),
@@ -1325,6 +1338,23 @@ static WINAPI BOOL tt_RegisterTouchHitTestingWindow(HWND hwnd, ULONG value)
     return TRUE;
 }
 
+/* 1 (next to the touch point) .. FARTHEST - 1: the distance relative to the contact box's half diagonal */
+static uint16_t proximity_score(double dist, const RECT &tb)
+{
+    double rx = (double)((int64_t)tb.right - (int64_t)tb.left) * 0.5;
+    double ry = (double)((int64_t)tb.bottom - (int64_t)tb.top) * 0.5;
+    double radius = sqrt(rx * rx + ry * ry);
+    int score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
+    if (radius > 0.0) {
+        double frac = dist / radius;
+        if (frac > 1.0) frac = 1.0;
+        score = (int)(frac * (double)(TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1) + 0.5);
+        if (score < 1) score = 1;
+        if (score >= TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_) score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
+    }
+    return (uint16_t)score;
+}
+
 static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
                                               const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
                                               TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)
@@ -1371,22 +1401,107 @@ static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
     };
     double dx = (double)((int64_t)adj.x - (int64_t)pt.x);
     double dy = (double)((int64_t)adj.y - (int64_t)pt.y);
-    double dist = sqrt(dx * dx + dy * dy);
-    double rx = (double)((int64_t)tb.right - (int64_t)tb.left) * 0.5;
-    double ry = (double)((int64_t)tb.bottom - (int64_t)tb.top) * 0.5;
-    double radius = sqrt(rx * rx + ry * ry);
-    int score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
-    if (radius > 0.0) {
-        double frac = dist / radius;
-        if (frac > 1.0) frac = 1.0;
-        score = (int)(frac * (double)(TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1) + 0.5);
-        if (score < 1) score = 1;
-        if (score >= TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_) score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_ - 1;
-    }
-    pProximityEvaluation->score = (uint16_t)score;
+    pProximityEvaluation->score = proximity_score(sqrt(dx * dx + dy * dy), tb);
     pProximityEvaluation->adjustedPoint = adj;
     return TRUE;
 }
+
+static bool point_in_polygon(double x, double y, const POINT *v, UINT32 n)   /* even-odd rule */
+{
+    bool in = false;
+    for (UINT32 i = 0, j = n - 1; i < n; j = i++) {
+        double xi = v[i].x, yi = v[i].y, xj = v[j].x, yj = v[j].y;
+        if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) in = !in;
+    }
+    return in;
+}
+/* the part of the segment a + t * d, t in [t0, t1], with lo <= coordinate <= hi (one axis of a Liang-Barsky clip) */
+static bool clip_axis(double a, double d, double lo, double hi, double *t0, double *t1)
+{
+    if (d == 0.0) return a >= lo && a <= hi;
+    double u = (lo - a) / d, w = (hi - a) / d;
+    if (u > w) { double s = u; u = w; w = s; }
+    if (u > *t0) *t0 = u;
+    if (w < *t1) *t1 = w;
+    return *t0 <= *t1;
+}
+/* As EvaluateProximityToRect for a polygon: a touch point inside it stays (closest), else the polygon's nearest point
+ * inside the contact box, else farthest. */
+static WINAPI BOOL tt_EvaluateProximityToPolygon(UINT32 n, const POINT *poly, const TOUCH_HIT_TESTING_INPUT_ *in,
+                                                 TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *out)
+{
+    if (n < 3 || !poly || !in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const POINT pt = in->point;
+    RECT tb = in->nonOccludedBoundingBox;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) tb = in->boundingBox;
+    out->adjustedPoint = pt;
+    if (point_in_polygon(pt.x, pt.y, poly, n)) { out->score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_; return TRUE; }
+    out->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) return TRUE;
+    const double l = tb.left, t = tb.top, r = (double)tb.right - 1, b = (double)tb.bottom - 1;
+    /* start from the contact box's point next to the touch point: the box may lie wholly inside the polygon */
+    const double qx = pt.x < l ? l : pt.x > r ? r : pt.x, qy = pt.y < t ? t : pt.y > b ? b : pt.y;
+    double bx = qx, by = qy, best = point_in_polygon(qx, qy, poly, n) ? 0.0 : -1.0;
+    for (UINT32 i = 0, j = n - 1; best != 0.0 && i < n; j = i++) {
+        double ax = poly[j].x, ay = poly[j].y, dx = poly[i].x - ax, dy = poly[i].y - ay, t0 = 0.0, t1 = 1.0;
+        if (!clip_axis(ax, dx, l, r, &t0, &t1) || !clip_axis(ay, dy, t, b, &t0, &t1)) continue;
+        double len2 = dx * dx + dy * dy, u = len2 > 0.0 ? ((qx - ax) * dx + (qy - ay) * dy) / len2 : 0.0;
+        u = u < t0 ? t0 : u > t1 ? t1 : u;
+        double px = ax + u * dx, py = ay + u * dy, d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+        if (best < 0.0 || d2 < best) { best = d2; bx = px; by = py; }
+    }
+    if (best < 0.0) return TRUE;   /* the contact does not touch the polygon */
+    out->adjustedPoint.x = (LONG)floor(bx + 0.5);
+    out->adjustedPoint.y = (LONG)floor(by + 0.5);
+    out->score = proximity_score(sqrt((bx - pt.x) * (bx - pt.x) + (by - pt.y) * (by - pt.y)), tb);
+    return TRUE;
+}
+
+/* CalculatePopupWindowPosition: TrackPopupMenuEx's placement for any popup. Aligned to the anchor, flipped to its other
+ * side or moved to stay on the anchor's monitor, then beside `exclude` (TPM_VERTICAL: above or below it first). The work
+ * area is the whole monitor here (GetMonitorInfo), so TPM_WORKAREA changes nothing. */
+static int64_t popup_axis(int64_t at, int64_t size, bool far_align, bool center, int64_t lo, int64_t hi)
+{
+    int64_t p = far_align ? at - size : center ? at - size / 2 : at;
+    if ((far_align || !center) && (p < lo || p + size > hi)) {
+        int64_t flipped = far_align ? at : at - size;
+        if (flipped >= lo && flipped + size <= hi) return flipped;
+    }
+    if (p + size > hi) p = hi - size;
+    return p < lo ? lo : p;
+}
+static bool popup_beside(int64_t *p, int64_t size, bool before_first, int64_t ex_lo, int64_t ex_hi, int64_t lo, int64_t hi)
+{
+    for (int k = 0; k < 2; k++) {
+        int64_t c = before_first == (k == 0) ? ex_lo - size : ex_hi;
+        if (c >= lo && c + size <= hi) { *p = c; return true; }
+    }
+    return false;
+}
+static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SIZE *size, UINT flags, const RECT *exclude, RECT *out)
+{
+    if (!anchor || !size || !out || size->cx < 0 || size->cy < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const bool right = flags & 0x8 /* TPM_RIGHTALIGN */, bottom = flags & 0x20 /* TPM_BOTTOMALIGN */;
+    const int64_t w = size->cx, h = size->cy;
+    const RECT at = { anchor->x, anchor->y, (LONG)((uint32_t)anchor->x + 1u), (LONG)((uint32_t)anchor->y + 1u) };
+    const RECT m = monitor_rect(monitor_from_rect(&at));
+    int64_t x = popup_axis(anchor->x, w, right, flags & 0x4 /* TPM_CENTERALIGN */, m.left, m.right);
+    int64_t y = popup_axis(anchor->y, h, bottom, flags & 0x10 /* TPM_VCENTERALIGN */, m.top, m.bottom);
+    if (exclude && exclude->left < exclude->right && exclude->top < exclude->bottom &&
+        x < exclude->right && x + w > exclude->left && y < exclude->bottom && y + h > exclude->top) {
+        const bool vert = flags & 0x40 /* TPM_VERTICAL */;
+        for (int k = 0; k < 2; k++) {
+            if (vert == (k == 0) ? popup_beside(&y, h, bottom, exclude->top, exclude->bottom, m.top, m.bottom)
+                                 : popup_beside(&x, w, right, exclude->left, exclude->right, m.left, m.right)) break;
+        }
+    }
+    *out = { (LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h) };
+    return TRUE;
+}
+/* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY says it is on. It is always off here: nothing to show */
+static WINAPI BOOL tt_SoundSentry(void) { return TRUE; }
+/* needs a developer license on the system, which there is none of here */
+static WINAPI BOOL tt_SetProcessRestrictionExemption(BOOL enable) { (void)enable; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
 
 static WINAPI LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
                                                                 const TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)
@@ -1407,7 +1522,8 @@ static WINAPI LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_
     return (LRESULT)(ULONG_PTR)packed;
 }
 
-TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
+TT_EXPORTS("user32", user32_misc, TT_X(EvaluateProximityToPolygon), TT_X(CalculatePopupWindowPosition), TT_X(SoundSentry),
+    TT_X(SetProcessRestrictionExemption), TT_X(MessageBeep), TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
     TT_X(AllowSetForegroundWindow),
     TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow), TT_X(GetCurrentMonitorTopologyId),
     TT_X(WaitForInputIdle), TT_X(IsImmersiveProcess), TT_X(GetGuiResources), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
