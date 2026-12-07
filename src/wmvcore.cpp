@@ -2200,9 +2200,49 @@ static WINAPI HRESULT tt_WMIsAvailableOffline(const WCHAR *url, const WCHAR *, B
     return S_OK;
 }
 
+static WINAPI HRESULT tt_WMValidateData(BYTE *pbData, DWORD *pdwDataSize)
+{
+    if (!pdwDataSize || !tt_mem_writable(pdwDataSize, sizeof(*pdwDataSize))) return E_INVALIDARG;
+    static const BYTE asf_hdr_guid[16] = {
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+        0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C
+    };
+    constexpr DWORD MIN_VALIDATE_BYTES = 104;
+    if (!pbData) {
+        *pdwDataSize = MIN_VALIDATE_BYTES;
+        return S_OK;
+    }
+    DWORD sz = *pdwDataSize;
+    if (sz == 0) {
+        *pdwDataSize = MIN_VALIDATE_BYTES;
+        return ASF_E_BUFFERTOOSMALL;
+    }
+    if (!tt_mem_readable(pbData, sz)) return E_INVALIDARG;
+    /* ASF Header Object: 16-byte GUID + 8-byte little-endian size (>= 30) + 4-byte count + 2-byte reserved */
+    if (sz >= 30 && memcmp(pbData, asf_hdr_guid, 16) == 0) {
+        uint64_t obj_sz = 0;
+        memcpy(&obj_sz, pbData + 16, 8);
+        if (obj_sz >= 30) return S_OK;
+        return NS_E_UNRECOGNIZED_STREAM_TYPE;
+    }
+    if (sz < 30 && memcmp(pbData, asf_hdr_guid, sz < 16 ? sz : 16) == 0) {
+        *pdwDataSize = MIN_VALIDATE_BYTES;
+        return ASF_E_BUFFERTOOSMALL;
+    }
+    /* MP3 ID3v2 header or MPEG audio frame sync */
+    if (sz >= 10 && pbData[0] == 'I' && pbData[1] == 'D' && pbData[2] == '3' && pbData[3] <= 4)
+        return S_OK;
+    if (sz >= 4 && pbData[0] == 0xFF && (pbData[1] & 0xE0) == 0xE0)
+        return S_OK;
+    return NS_E_UNRECOGNIZED_STREAM_TYPE;
+}
+
+static WINAPI HRESULT tt_wmvcore_DllRegisterServer(void) { return S_OK; }
+
 TT_EXPORTS("wmvcore", wmvcore,
     TT_X(WMCreateSyncReader), TT_X(WMCreateSyncReaderPriv), TT_X(WMCreateReader), TT_X(WMCreateReaderPriv),
     TT_X(WMCreateProfileManager), TT_X(WMCreateEditor), TT_X(WMCreateWriter), TT_X(WMCreateWriterPriv),
     TT_X(WMCreateIndexer), TT_X(WMCreateWriterFileSink), TT_X(WMCreateWriterNetworkSink), TT_X(WMCreateWriterPushSink),
     TT_X(WMCreateBackupRestorer), TT_X(WMCreateBackupRestorerPrivate), TT_X(WMIsContentProtected), TT_X(WMCheckURLExtension), TT_X(WMCheckURLScheme),
-    TT_X(WMIsAvailableOffline))
+    TT_X(WMIsAvailableOffline), TT_X(WMValidateData),
+    { "DllRegisterServer", (void *)tt_wmvcore_DllRegisterServer })
