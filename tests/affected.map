@@ -431,3 +431,4 @@ tests/wine_exports_514.c ^wine_exports_514\b
 tests/x64_thunk_prologue_516.c ^x64_thunk_prologue_516\b
 tests/ntdll_hook_space_518.c ^ntdll_hook_space_518\b
 tests/user32_docgaps.c ^user32_docgaps\b
+tests/user32_hooks.c ^user32_hooks\b
