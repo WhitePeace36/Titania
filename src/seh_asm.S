@@ -195,15 +195,24 @@ tt_restore_context_iret:
     andq $-16, %rsp
     movq 0xf8(%rcx), %rax
     movq %rax, (%rsp)                  /* rip */
+    movq 0x98(%rcx), %rdx
+    movq %rdx, 24(%rsp)                /* rsp */
+    orq %rdx, %rax                     /* 32-bit compat (CS=0x23) requires Rip and Rsp < 4 GiB */
+    shrq $32, %rax
+    jnz 4f
+    cmpw $0x23, 0x38(%rcx)             /* CONTEXT::SegCs */
+    jne 4f
+    movl $0x23, %eax
+    jmp 5f
+4:
     xorl %eax, %eax
     movw %cs, %ax
+5:
     movq %rax, 8(%rsp)                 /* cs */
     movl 0x44(%rcx), %eax
     andl $0x250fd5, %eax               /* CF PF AF ZF SF TF DF OF RF AC ID: what a program may set */
     orl $0x202, %eax                   /* (bit 1, IF) */
     movq %rax, 16(%rsp)                /* rflags */
-    movq 0x98(%rcx), %rax
-    movq %rax, 24(%rsp)                /* rsp */
     xorl %eax, %eax
     movw %ss, %ax
     movq %rax, 32(%rsp)                /* ss */

@@ -7,6 +7,9 @@
  * count drops to zero. Suspension is synchronous: SuspendThread returns once the thread stopped. */
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
+#ifdef __x86_64__
+extern "C" void tt_ucontext_force_cs64(void *ucv);
+#endif
 /* ---- where a thread may be stopped ----
  * Titania's own locks are no-suspend regions (titania.h). libc's are not counted anywhere: instead a thread is
  * not stopped while it executes inside libc, the dynamic linker, libstdc++ or libgcc_s (their arena, stdio,
@@ -1281,6 +1284,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         *(uintptr_t *)sp = 0;
         uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)term_deferred_entry;
+        tt_ucontext_force_cs64(ucv);
 #else
         uintptr_t sp = (UC_SP(ucv) - 16) & ~(uintptr_t)15;
         sp -= 4;

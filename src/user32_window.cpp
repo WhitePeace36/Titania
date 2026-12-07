@@ -228,7 +228,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_thread_pin(me);   /* (windows may outlive their thread) */
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
-    w->unicode = w->proc_unicode = cls->dual ? kind : cls->unicode; w->enabled = true;
+    w->unicode = w->proc_unicode = cls->dual ? kind : cls->unicode; w->enabled = !(w->style & WS_DISABLED);
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     /* A child has a parent; anything else, WS_CHILD | WS_POPUP included, is a top-level window owned by the
@@ -697,13 +697,15 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (!w->minimized && w->maximized != was_max) {
         if (w->maximized) {
             if (unmapped) {
+                RECT old_r = w->rect, old_c = w->client;
                 if (!tt_is_child(w) && !w->message_only) w->rect = monitor_rect(window_monitor(w));
-                update_client(w, true);
+                update_client(w, true, true, &old_r, &old_c, nullptr);
                 size_needed = true;
             }
         } else if (unmapped || !was || !w->cfg_maximized) {
+            RECT old_r = w->rect, old_c = w->client;
             if (w->has_normal_rect) w->rect = w->normal_rect;
-            update_client(w, true);
+            update_client(w, true, true, &old_r, &old_c, nullptr);
             size_needed = true;
         }
     }
@@ -760,7 +762,14 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     if (was && !now) tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
     if (!(w = tt_window_get(h))) return !was;
     w->enabled = now;
-    if (was != now) { tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0); tt_wlhints_enabled_changed(tt_window_get(h)); tt_xembed_relayout(); }   /* input over embedded children */
+    if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
+    if (was != now) {
+        tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
+        tt_window *w2 = tt_window_get(h);
+        tt_wlhints_enabled_changed(w2);
+        embed_sync(w2);
+        tt_xembed_relayout();
+    }   /* input over embedded children */
     return !was;
 }
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }

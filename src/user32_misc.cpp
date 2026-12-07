@@ -770,7 +770,8 @@ void tt_user32::embed_sync(tt_window *w)
     if (!w) return;
     bool foreign_parent = tt_is_child(w) && w->parent && w->parent != HWND_MESSAGE && !w->destroyed && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
     if (!foreign_parent && !tt_xembed_host(w->hwnd)) return;
-    tt_xembed_update(w->hwnd, foreign_parent ? w->parent : NULL, w->rect, w->visible && !w->no_redraw);
+    bool accepts_input = w->enabled && !(w->style & WS_DISABLED) && !(w->exstyle & 0x20 /* WS_EX_TRANSPARENT */);
+    tt_xembed_update(w->hwnd, foreign_parent ? w->parent : NULL, w->rect, w->visible && !w->no_redraw, accepts_input);
 }
 HWND tt_user_embed_root(HWND h)
 {

@@ -1198,6 +1198,7 @@ static bool host_code(uintptr_t pc)
  * tt_sys_stack_cur across callbacks/fiber switches) and continue in tt_sud_nt_entry.
  * is_int2e=true (from seh.cpp int 0x2e): keeps arg 1 in RCX (no RCX=R10 clobber) and exits via iretq
  * preserving original RCX & R11 when no instrumentation callback is set. */
+extern "C" void tt_ucontext_force_cs64(void *ucv);
 void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
@@ -1230,6 +1231,7 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
     g[REG_RSP] = (greg_t)(uintptr_t)frame;
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
+    tt_ucontext_force_cs64(ucv);
 }
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
  * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or
@@ -1326,13 +1328,18 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         tt_sud_resume32 = pc;
         tt_sud_rsp32 = (uintptr_t)g[REG_RSP];
         g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry32;
+        tt_ucontext_force_cs64(ucv);
         return;
     }
     if (!host_code(pc - 2)) { tt_syscall_redirect(ucv, pc, false); return; }
     /* a host signal handler's own return (its restorer outside libc): libc's, which is inside the range and
      * leaves the stack as it is (repeated in tt_sud_host_entry the call would never come back to reset the
      * selector) */
-    if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) { g[REG_RIP] = (greg_t)sud_restorer; return; }
+    if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) {
+        g[REG_RIP] = (greg_t)sud_restorer;
+        tt_ucontext_force_cs64(ucv);
+        return;
+    }
     uintptr_t *sp = tt_sud_sp;
     if (!sp) sp = tt_sud_resume;
     if (sp >= tt_sud_resume + SUD_NEST) {
@@ -1346,6 +1353,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     tt_sud_rsp[sp - tt_sud_resume] = (uintptr_t)g[REG_RSP];
     tt_sud_sp = sp + 1;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry;
+    tt_ucontext_force_cs64(ucv);
 }
 /* the executable segment of the object that holds addr */
 struct seg_find { uintptr_t addr, lo, hi; };

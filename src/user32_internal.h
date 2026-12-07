@@ -81,6 +81,7 @@
 
 #define WS_CHILD 0x40000000
 #define WS_VISIBLE 0x10000000
+#define WS_DISABLED 0x08000000
 #define WS_MINIMIZE 0x20000000
 #define WS_MAXIMIZE 0x01000000
 #define WS_CAPTION 0x00C00000
@@ -432,7 +433,9 @@ WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UI
 WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
 WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
 WINAPI BOOL tt_TranslateMessage(const MSG *m);
-void update_client(tt_window *w, bool ask = false);
+void update_client(tt_window *w, bool ask = false, bool use_params = false,
+                   const RECT *old_rect = nullptr, const RECT *old_client = nullptr,
+                   const WINDOWPOS *wp = nullptr);
 void upd_changed(tt_window *w);
 extern pthread_mutex_t upd_lock;
 bool value_char_msg(UINT m);

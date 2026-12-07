@@ -625,7 +625,7 @@ void tt_nc_layout(tt_window *w, tt_nc_parts *p)
     memset(p, 0, sizeof *p);
     int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
     RECT ins; frame_insets(w, &ins);
-    if (w->fullscreen) memset(&ins, 0, sizeof ins);
+    if (w->fullscreen || w->custom_frame) memset(&ins, 0, sizeof ins);
     RECT r = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
     if (r.right < r.left) r.right = r.left;
     if (r.bottom < r.top) r.bottom = r.top;
@@ -656,7 +656,7 @@ void tt_nc_layout(tt_window *w, tt_nc_parts *p)
 RECT tt_user32::surface_of(tt_window *w)
 {
     RECT ins; frame_insets(w, &ins);
-    if (w->fullscreen || (tt_is_child(w))) memset(&ins, 0, sizeof ins);
+    if (w->fullscreen || w->custom_frame || (tt_is_child(w))) memset(&ins, 0, sizeof ins);
     int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
     RECT s = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
     if (s.right < s.left) s.right = s.left;
@@ -664,19 +664,45 @@ RECT tt_user32::surface_of(tt_window *w)
     return s;
 }
 
-/* the client rectangle from WM_NCCALCSIZE (`ask`: the window can take messages) or the default
- * computation; it never leaves the drawn part of the window */
-void tt_user32::update_client(tt_window *w, bool ask)
+/* the client rectangle from WM_NCCALCSIZE (`ask`: the window can take messages; `use_params`:
+ * pass wParam=TRUE with NCCALCSIZE_PARAMS as SetWindowPos/frame-change/resize does on Windows)
+ * or the default computation; it never leaves the drawn part of the window */
+void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
+                              const RECT *old_rect, const RECT *old_client,
+                              const WINDOWPOS *wp)
 {
     RECT r = w->rect;
     if (ask && !w->destroyed) {
-        if (tt_is_child(w)) {   /* the NCCALCSIZE_PARAMS_ form, as SetWindowPos sends it */
-            struct { RECT rgrc[3]; void *lppos; } p = { { r, r, r }, nullptr };
-            p.rgrc[2] = { w->rect.left + w->client.left, w->rect.top + w->client.top, w->rect.left + w->client.right, w->rect.top + w->client.bottom };
+        if (use_params) {
+            RECT prev_r = old_rect ? *old_rect : w->rect;
+            RECT prev_c = old_client ? *old_client : w->client;
+            WINDOWPOS local_wp;
+            if (wp) local_wp = *wp;
+            else local_wp = { w->hwnd, NULL, w->rect.left, w->rect.top,
+                              w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                              SWP_NOZORDER | SWP_NOACTIVATE };
+            NCCALCSIZE_PARAMS_ p = {
+                { r, prev_r, { prev_r.left + prev_c.left, prev_r.top + prev_c.top,
+                               prev_r.left + prev_c.right, prev_r.top + prev_c.bottom } },
+                &local_wp
+            };
             send_message(w->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
             r = p.rgrc[0];
-        } else send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&r);
+        } else {
+            send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&r);
+        }
     } else nc_calc(w, w->style, w->exstyle, &r);
+    bool custom = false;
+    if (ask && !w->destroyed && !tt_is_child(w) && !w->fullscreen) {
+        RECT ins; frame_insets(w, &ins);
+        LONG ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
+        if ((ins.top > 0 && r.top - w->rect.top < ins.top) ||
+            (ins.left > 0 && r.left - w->rect.left < ins.left) ||
+            (ins.right > 0 && ww >= ins.left + ins.right && w->rect.right - r.right < ins.right) ||
+            (ins.bottom > 0 && hh >= ins.top + ins.bottom && w->rect.bottom - r.bottom < ins.bottom))
+            custom = true;
+    }
+    w->custom_frame = custom;
     RECT s = surface_of(w);
     w->client.left = r.left - w->rect.left; w->client.top = r.top - w->rect.top;
     w->client.right = r.right - w->rect.left; w->client.bottom = r.bottom - w->rect.top;
@@ -710,15 +736,15 @@ bool tt_user32::sync_backend(tt_window *w)
     if (fs != w->fullscreen || (fs && mon != w->fs_monitor)) {
         RECT old_client = w->client;
         w->fullscreen = fs; w->fs_monitor = mon;
-        update_client(w, true);
+        update_client(w, true, true, &w->rect, &old_client, nullptr);
         if (memcmp(&old_client, &w->client, sizeof old_client) != 0) {
             w->frame_dirty = true;
             client_changed = true;
         }
-        tt_wl_set_decorated(w->wl, !fs && (w->style & WS_CAPTION) == WS_CAPTION);
         w->fs_pending = true;
         w->fs_req = tt_wl_set_fullscreen(w->wl, fs, mon);
     }
+    tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
     RECT sr = surface_of(w);
     tt_wl_set_app_size(w->wl, sr.right - sr.left, sr.bottom - sr.top, (w->style & WS_THICKFRAME) || fs);
     tt_wl_set_content_offset(w->wl, w->client.left - sr.left, w->client.top - sr.top);

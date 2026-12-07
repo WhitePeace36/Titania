@@ -192,8 +192,12 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
     RECT old_client = w->client;
-    update_client(w, true);
-    bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty;
+    bool old_custom = w->custom_frame;
+    WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, w->rect.left, w->rect.top,
+                         w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
+    update_client(w, true, true, &old, &old_client, &ncp_wp);
+    bool custom_changed = w->custom_frame != old_custom;
+    bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty || custom_changed;
     w->frame_dirty = false;
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) != 0;
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
@@ -203,6 +207,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     if (show_size || w->frame_dirty || memcmp(&old_client, &w->client, sizeof old_client) != 0) changed = true;
     if (changed) {
         if (w->visible) sync_backend(w);
+        else if (w->wl && custom_changed) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
         if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         send_size_move(w);
     }
@@ -569,36 +574,45 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
         DWORD changed = (DWORD)old ^ (DWORD)v; RECT old_client = w->client;
-        w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true);
-        if (memcmp(&old_client, &w->client, sizeof old_client) != 0) w->frame_dirty = true;
+        bool old_custom = w->custom_frame;
+        w->style = (DWORD)v; w->enabled = !(w->style & WS_DISABLED); w->exstyle = fix_exstyle(w->style, w->exstyle);
+        WINDOWPOS ncp_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
+        update_client(w, true, true, &w->rect, &old_client, &ncp_wp);
+        if (memcmp(&old_client, &w->client, sizeof old_client) != 0 || w->custom_frame != old_custom) w->frame_dirty = true;
         /* the backend follows now, as for SetWindowPos: SDL's borderless fullscreen strips WS_CAPTION from a visible
          * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel).
          * Only for the bits it uses: other style tweaks (some programs make them every frame) send nothing */
-        bool backend = (changed & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD)) || memcmp(&old_client, &w->client, sizeof old_client);
-        if (w->visible && w->wl && backend) {
-            bool fs = w->fullscreen;
-            sync_backend(w);   /* sets the decoration itself when fullscreen flips */
-            if (fs == w->fullscreen && (changed & WS_CAPTION)) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION);
+        bool backend = (changed & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD)) || memcmp(&old_client, &w->client, sizeof old_client) || w->custom_frame != old_custom;
+        if (w->wl && backend) {
+            if (w->visible) sync_backend(w);
+            else tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
         }
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
+        if (changed & WS_DISABLED) tt_xembed_relayout();
         break;
     }
     case GWL_EXSTYLE: {
         DWORD o = w->exstyle;
         RECT old_client = w->client;
+        bool old_custom = w->custom_frame;
         w->exstyle = fix_exstyle(w->style, (DWORD)v);
         DWORD diff = o ^ w->exstyle;
         bool frame_bits = (diff & (0x0001u /* WS_EX_DLGMODALFRAME */ | 0x0080u /* WS_EX_TOOLWINDOW */ | 0x0100u /* WS_EX_WINDOWEDGE */ | 0x0200u /* WS_EX_CLIENTEDGE */ | 0x4000u /* WS_EX_LEFTSCROLLBAR */ | 0x20000u /* WS_EX_STATICEDGE */)) != 0;
         if (frame_bits) {
-            update_client(w, true);
-            if (memcmp(&old_client, &w->client, sizeof old_client) != 0) {
+            WINDOWPOS ncp_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
+            update_client(w, true, true, &w->rect, &old_client, &ncp_wp);
+            if (memcmp(&old_client, &w->client, sizeof old_client) != 0 || w->custom_frame != old_custom) {
                 w->frame_dirty = true;
                 if (w->visible && w->wl) sync_backend(w);
+                else if (w->wl && w->custom_frame != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
             } else {
                 w->needs_ncpaint = true;
             }
         }
         tt_layered_exstyle(w, o);
+        if (diff & (0x20u /* WS_EX_TRANSPARENT */ | 0x80000u /* WS_EX_LAYERED */)) embed_sync(w);
         break;
     }
     case GWLP_USERDATA: w->userdata = v; break;

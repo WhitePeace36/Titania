@@ -869,7 +869,8 @@ struct embed {
     bool viewable = false;       /* placed on a shown toplevel with something not clipped away */
     bool shows = false;          /* the same without a compositor (headless: geometry and input only) */
     bool focusable() const { return shows && input; }
-    bool input = false;          /* P and its ancestors are enabled: input over it goes to the child */
+    bool input = false;          /* P and its ancestors are enabled AND child_input: input over it goes to the child */
+    bool child_input = true;     /* the child itself accepts pointer input (not WS_DISABLED / WS_EX_TRANSPARENT) */
     HWND focus_win = NULL;       /* the window under the child that has the keyboard focus (another process's) */
     bool focus_pending = false;  /* XE_FOCUS accepted, P's process's focus window not set yet: keys go to it */
     HWND refocus = NULL;         /* had the focus when its toplevel was deactivated: gets it back on activation */
@@ -966,6 +967,7 @@ bool nested_geometry(embed *e, HWND *top, RECT *pos, RECT *vis, POINT *origin, b
 }
 /* the child's place and clip from the parent's window tree (user32: the window lock, so not under ours),
  * then the nested children under it (topic 107: theirs follow from it) */
+void reapply_cursor(void);
 void relayout_one(embed *e, int level = 0)
 {
     tt_wl_lock();
@@ -978,6 +980,7 @@ void relayout_one(embed *e, int level = 0)
     else ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input);
     tt_window *tw = ok ? tt_window_get(top) : NULL;
     std::vector<embed *> inner;
+    bool need_reapply = false;
     tt_wl_lock();
     if (!e->dead) {
         if (nested) rel = e->rel;
@@ -994,14 +997,21 @@ void relayout_one(embed *e, int level = 0)
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
         e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown toplevel that is no popup (review 104b R4) */
         e->shows = shows;
-        e->input = input;
+        bool can_input = input && e->child_input;
+        e->input = can_input;
         e->hit = {};
         if (shows) {
             LONG wx = origin.x + rel.left, wy = origin.y + rel.top;
             e->hit = { wx + vis.left, wy + vis.top, wx + vis.right, wy + vis.bottom };
-        } else {   /* hidden or clipped away: no capture or button grab stays with it (review 104b M1) */
+        }
+        if (!shows || !can_input) {   /* hidden, clipped away, disabled, or click-through: no capture, grab, or hover stays with it (review 104b M1) */
             e->captured = false;
             if (grab == e) grab = NULL;
+            if (hover == e) {
+                embed_post(hover, XE_LEAVE, 0, 0, 0);
+                hover = NULL;
+                if (cursor_by == e) { cursor_by = NULL; cursor_reapply = true; need_reapply = true; }
+            }
         }
         if (ok && (!e->origin_sent || origin.x != e->origin.x || origin.y != e->origin.y)) {
             e->origin = origin; e->origin_sent = true;
@@ -1011,6 +1021,7 @@ void relayout_one(embed *e, int level = 0)
         if (level < XEMBED_DEPTH) for (embed *x : embeds) if (x->outer == e && !x->dead) inner.push_back(x);
     }
     tt_wl_unlock();
+    if (need_reapply) reapply_cursor();
     for (embed *x : inner) relayout_one(x, level + 1);
 }
 /* the pointer left the child whose cursor shape was shown: ours again (not under tt_wl_lock) */
@@ -1121,6 +1132,7 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         e->rel = { x, y, x + (int32_t)std::min(m.w, 0x7FFFu), y + (int32_t)std::min(m.h, 0x7FFFu) };
     }
         e->visible = m.id != 0;
+        e->child_input = !(m.flags & XE_GEOM_NO_INPUT);
         tt_wl_unlock();
         relayout_one(e);
         return true;
@@ -1190,7 +1202,7 @@ bool embed_message(channel *c, const tt_xp_msg &m)
     case XE_CAPTURE:   /* only while the pointer is over it or a button went down there (review 104b M1) */
         tt_wl_lock();
         if (!m.id) { e->captured = false; if (grab == e) grab = NULL; }
-        else if (hover == e || grab == e) e->captured = true;
+        else if (e->input && (hover == e || grab == e)) e->captured = true;
         tt_wl_unlock();
         return true;
     }
@@ -1576,7 +1588,7 @@ bool tt_xembed_serve_info(uint32_t child, void *out, size_t n)
     tt_wl_lock();
     LONG x = e->origin.x + e->rel.left, y = e->origin.y + e->rel.top;
     i.window = i.client = { x, y, x + (e->rel.right - e->rel.left), y + (e->rel.bottom - e->rel.top) };
-    i.visible = e->visible; i.enabled = 1; i.style = 0x40000000u; i.parent = (uint32_t)(uintptr_t)e->parent;
+    i.visible = e->visible; i.enabled = e->child_input ? 1 : 0; i.style = 0x40000000u; i.parent = (uint32_t)(uintptr_t)e->parent;
     tt_wl_unlock();
     memcpy(out, &i, n < sizeof i ? n : sizeof i);
     return true;

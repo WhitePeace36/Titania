@@ -1442,6 +1442,14 @@ static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == 0x4f0, "
 /* (a breakpoint from the signal handler is an int3: the debugger sees the instruction pointer after it) */
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == (DWORD)STATUS_BREAKPOINT && rec->NumberParameters == 1); }
 
+static uint16_t host_cs64 = 0x33;
+static inline void ucontext_set_cs(ucontext_t *uc, uint16_t cs)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    g[REG_CSGSFS] = (g[REG_CSGSFS] & ~(greg_t)0xffffu) | (greg_t)cs;
+}
+extern "C" void tt_ucontext_force_cs64(void *ucv) { ucontext_set_cs((ucontext_t *)ucv, host_cs64); }
+
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c);
 void tt_ucontext_to_context(const void *uc, CONTEXT *c) { ucontext_to_context((const ucontext_t *)uc, c); }
 /* SetThreadContext on a suspended thread: the parts named by ContextFlags go back into the signal frame */
@@ -1450,7 +1458,13 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     DWORD f = c->ContextFlags;
-    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_RIP] = (greg_t)c->Rip; g[REG_RSP] = (greg_t)c->Rsp; g[REG_EFL] = (greg_t)((c->EFlags & 0x250fd5u) | 0x202u); }
+    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+        g[REG_RIP] = (greg_t)c->Rip;
+        g[REG_RSP] = (greg_t)c->Rsp;
+        g[REG_EFL] = (greg_t)((c->EFlags & 0x250fd5u) | 0x202u);
+        uint16_t cs = (c->SegCs == 0x23u && (c->Rip >> 32) == 0 && (c->Rsp >> 32) == 0) ? (uint16_t)0x23u : host_cs64;
+        ucontext_set_cs(uc, cs);
+    }
     if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         g[REG_RAX] = (greg_t)c->Rax; g[REG_RCX] = (greg_t)c->Rcx; g[REG_RDX] = (greg_t)c->Rdx; g[REG_RBX] = (greg_t)c->Rbx;
         g[REG_RBP] = (greg_t)c->Rbp; g[REG_RSI] = (greg_t)c->Rsi; g[REG_RDI] = (greg_t)c->Rdi;
@@ -1475,7 +1489,9 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
     c->R8 = g[REG_R8]; c->R9 = g[REG_R9]; c->R10 = g[REG_R10]; c->R11 = g[REG_R11];
     c->R12 = g[REG_R12]; c->R13 = g[REG_R13]; c->R14 = g[REG_R14]; c->R15 = g[REG_R15];
     c->Rip = g[REG_RIP]; c->EFlags = (DWORD)g[REG_EFL];
-    c->SegCs = 0x33; c->SegSs = 0x2b;
+    uint16_t cs = (uint16_t)(g[REG_CSGSFS] & 0xffffu);
+    c->SegCs = cs ? cs : host_cs64;
+    c->SegSs = 0x2b;
     if (uc->uc_mcontext.fpregs) { memcpy(&c->FltSave, uc->uc_mcontext.fpregs, 512); c->MxCsr = uc->uc_mcontext.fpregs->mxcsr; }
 }
 
@@ -1770,6 +1786,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                 && (program_return(ret)
                     || (!host_exec_code(ret) && (tt_vm_program_prot((const void *)rsp) >= 0 || stack_ok(rsp))));
         }
+        /* 32-bit compatibility mode (CS = 0x23, Heaven's Gate): host x86_64 code never runs with CS=0x23 */
+        if (!known && (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) == 0x23u)
+            known = true;
         /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
         if (!known && sig == SIGTRAP && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT && si->si_code != 6
             && tt_is_dbg_bp_addr((uintptr_t)pc - 1))
@@ -1969,6 +1988,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         uc->uc_mcontext.gregs[REG_RCX] = (greg_t)cb;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;
     }
+    /* KiUserExceptionDispatcher and any instrumentation callback are 64-bit code (> 4 GiB):
+     * if the guest faulted in 32-bit compatibility mode (CS = 0x23, Heaven's Gate), rt_sigreturn
+     * MUST restore 64-bit __USER_CS or returning to kued/cb immediately #GP-faults. */
+    ucontext_set_cs(uc, host_cs64);
 }
 /* syscall.cpp: "int N" that Windows refuses with a #GP (error code: the gate, N << 3 | 2) but Linux runs (int 0x80, a
  * Linux system call) in the program's code: the access violation the program would get */
@@ -2211,6 +2234,9 @@ void tt_seh_init(void)
     if (done) return;
     done = true;
     {
+        uint16_t cs = 0;
+        __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+        if (cs) host_cs64 = cs;
         alignas(16) uint8_t fx[512] = {};
         __asm__ volatile("fxsave %0" : "=m"(fx));
         uint32_t m = 0; memcpy(&m, fx + 28, 4);

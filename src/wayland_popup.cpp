@@ -597,6 +597,7 @@ void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 {
     if (!ww) return;
     tt_wl_lock();
+    if (ww->decorated == deco) { tt_wl_unlock(); return; }
     ww->decorated = deco;
     bool sent = ww->deco != NULL;
     if (sent) {

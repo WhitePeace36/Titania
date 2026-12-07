@@ -86,6 +86,7 @@ typedef struct tt_window {
     uint8_t lw_state, lw_alpha, lw_flags, ulw_alpha, ulw_flags;
     bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
     bool frame_dirty;                    /* SetWindowLong changed client rect before next SetWindowPos delivered WM_SIZE */
+    bool custom_frame;                   /* WM_NCCALCSIZE stripped/reduced the standard non-client frame (custom chrome -> Wayland CSD) */
     bool cfg_maximized;                  /* last maximized state confirmed by a compositor configure */
     bool tiled;                          /* compositor tiled/snapped state (IsWindowArranged) */
     bool has_normal_rect;                /* normal_rect holds the saved floating rect */
@@ -103,6 +104,10 @@ typedef struct tt_window {
 static inline bool tt_is_child(const tt_window *w)
 {
     return tt_is_child_style(w->style) || ((w->style & 0x40000000u /* WS_CHILD */) && w->parent);
+}
+static inline bool tt_window_wants_ssd(const tt_window *w)
+{
+    return w && !w->fullscreen && !w->custom_frame && !tt_is_child(w) && (w->style & 0x00C00000u /* WS_CAPTION */) == 0x00C00000u;
 }
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
@@ -259,6 +264,7 @@ void  tt_wl_test_rel_delay(unsigned ms);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
 int   tt_wl_test_shown(struct tt_wl_window *ww);
+int   tt_wl_test_decorated(struct tt_wl_window *ww);
 LRESULT tt_call_proc_raw(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);   /* CallWindowProc without translation */
 /* CreateWindowExW with the window kind of the A or W API (dialog.cpp: DialogBox*A makes ANSI controls) */
 HWND  tt_create_window_kind(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int cx, int cy, HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode);

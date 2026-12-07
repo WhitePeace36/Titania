@@ -254,7 +254,7 @@ client *open_client(HWND e, HWND parent)
 }
 }
 
-void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible)
+void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible, bool accepts_input)
 {
     client *c = find(e);
     if (c && c->parent != parent) { close_client(c); c = NULL; }
@@ -262,6 +262,7 @@ void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible)
     if (!c && !(c = open_client(e, parent))) return;
     tt_xp_msg m = {}; m.op = XE_GEOM; m.id = visible; m.offset = (uint32_t)rel.left; m.stride = (uint32_t)rel.top;
     m.w = (uint32_t)std::max(0L, (long)(rel.right - rel.left)); m.h = (uint32_t)std::max(0L, (long)(rel.bottom - rel.top));
+    m.flags = accepts_input ? 0u : (uint32_t)XE_GEOM_NO_INPUT;
     tt::ScopedLock l(c->lock);
     if (c->geom_sent && !memcmp(&c->geom, &m, sizeof m)) return;
     if (send_locked(c, m, true)) { c->geom = m; c->geom_sent = true; }

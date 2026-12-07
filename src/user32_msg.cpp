@@ -523,6 +523,7 @@ static WINAPI int tt_TitaniaWlTestFrames(HWND h, int x, int y, DWORD *px, RECT *
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     if (max == -1) return w && w->wl ? tt_wl_test_shown(w->wl) : -1;   /* whether its own surface is mapped (asked) */
+    if (max == -2) return w ? (w->wl ? tt_wl_test_decorated(w->wl) : (tt_window_wants_ssd(w) ? 1 : 0)) : -1;   /* Wayland SSD vs CSD decoration mode */
     return w && w->wl ? tt_wl_test_frames(w->wl, x, y, (uint32_t *)px, damage, max) : -1;
 }
 /* test hook: commit pacing (wayland.cpp tt_wl_test_pace). h NULL: the pacing logic alone on the

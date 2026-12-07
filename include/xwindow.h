@@ -207,13 +207,14 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  * relative to E's window origin). W is shown above E, clipped to E's visible part and the clip: E's process
  * gains nothing over W it does not already have over E. Depth (W's own children, ...) up to XEMBED_DEPTH. */
 enum { XPB_SHM = 1u << 31 };   /* XP_BUFFER.flags */
+enum { XE_GEOM_NO_INPUT = 1u };   /* XE_GEOM.flags: child is disabled or click-through (WS_DISABLED / WS_EX_TRANSPARENT) */
 enum { XE_GEOM = 16, XE_CURSOR = 17, XE_FOCUS = 18, XE_CAPTURE = 19, XE_ORIGIN = 20, XE_MOUSE = 21, XE_LEAVE = 22, XE_KEY = 23, XE_KILLFOCUS = 24, XE_EXPOSE = 25,
        XE_SHMBUF = 26, XE_FOCUSIN = 27, XE_SUBCLIENT = 28 };
 enum { XEMBED_DEPTH = 8, XEMBED_MAX_SUBS = 64 };   /* nesting levels below a root embed; XE_SUBCLIENT windows per embed */
 /* E's process (user32.cpp, gdi.cpp): E's parent, place or visibility changed (parent: a window of another
  * process, else the channel closes); E's GDI frame (false: E is not embedded); the screen origin of a
  * foreign parent's client area (false: unknown); the pointer/keyboard state to pass on */
-void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible);
+void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible, bool accepts_input = true);
 bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, const RECT *damage);
 bool tt_xembed_origin(HWND parent, POINT *origin);
 pid_t tt_xembed_host(HWND e);              /* the process of an embedded E's parent, 0: E is not embedded */

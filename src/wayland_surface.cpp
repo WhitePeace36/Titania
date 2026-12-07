@@ -534,6 +534,7 @@ uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y)
 }
 /* the frames committed since the last call (their probe pixels and damage); x >= 0 moves the probe */
 int tt_wl_test_shown(struct tt_wl_window *ww) { tt_wl_lock(); int r = ww->shown ? 1 : 0; tt_wl_unlock(); return r; }
+int tt_wl_test_decorated(struct tt_wl_window *ww) { tt_wl_lock(); int r = ww->decorated ? 1 : 0; tt_wl_unlock(); return r; }
 int tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max)
 {
     if (!ww) return -1;
@@ -1674,7 +1675,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->app_h = ww->surf_h = sr.bottom - sr.top;
     if (ww->app_w <= 0) ww->app_w = ww->surf_w = 1;
     if (ww->app_h <= 0) ww->app_h = ww->surf_h = 1;
-    ww->decorated = (w->style & 0x00C00000) == 0x00C00000;   /* WS_CAPTION */
+    ww->decorated = tt_window_wants_ssd(w);
     ww->resizable = (w->style & 0x00040000) != 0;            /* WS_THICKFRAME */
     return ww;
 }

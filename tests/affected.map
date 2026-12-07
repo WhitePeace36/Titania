@@ -419,3 +419,4 @@ tests/vk_rswap_timing_504.c ^vk_rswap_timing_504\b
 tests/vk_external_win32_502.c ^vk_external_win32_502\b
 tests/vk32_tagged_unions_505.c ^vk32_tagged_unions_505\b
 tests/vk_keyed_mutex_xproc_503.c ^vk_keyed_mutex_xproc_503\b
+tests/realgame_run15_507.c ^realgame_run15_507\b
