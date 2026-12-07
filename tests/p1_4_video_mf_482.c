@@ -190,6 +190,20 @@ static TestAsyncCb *make_async_cb(void)
     return c;
 }
 
+/* ---- Faulty guest IUnknown whose QueryInterface returns S_OK with *ppv = NULL (H1 regression) ---- */
+typedef struct NullQiUnk {
+    const IUnknownVtbl *lpVtbl;
+} NullQiUnk;
+static HRESULT WINAPI nullqi_qi(IUnknown *self, REFIID riid, void **ppv)
+{
+    (void)self; (void)riid;
+    if (ppv) *ppv = NULL;
+    return S_OK;
+}
+static ULONG WINAPI nullqi_addref(IUnknown *self) { (void)self; return 2; }
+static ULONG WINAPI nullqi_release(IUnknown *self) { (void)self; return 1; }
+static const IUnknownVtbl g_nullqi_vtbl = { nullqi_qi, nullqi_addref, nullqi_release };
+
 /* ---- Verify COM class via both CoCreateInstance and DllGetClassObject ---- */
 static void test_com_class_both(const char *dll_name, const char *cls_name,
                                 const GUID *clsid, const GUID *iid)
@@ -285,7 +299,7 @@ static void test_evr_classes_and_exports(void)
     CHECK(hevr != NULL, "LoadLibrary(evr.dll)");
     if (hevr) {
         typedef HRESULT (WINAPI *pres2_t)(IUnknown *, REFIID, REFIID, void **);
-        typedef HRESULT (WINAPI *ota_t)(IUnknown *, REFIID, void **);
+        typedef HRESULT (WINAPI *ota_t)(REFIID, void **);
         pres2_t p2 = (pres2_t)GetProcAddress(hevr, "MFCreateVideoPresenter2");
         ota_t ota = (ota_t)GetProcAddress(hevr, "MFCreateVideoOTA");
         DllReg_t dreg = (DllReg_t)GetProcAddress(hevr, "DllRegisterServer");
@@ -300,10 +314,11 @@ static void test_evr_classes_and_exports(void)
             CHECK(p2(NULL, &T_IID_IDirect3DDevice9, &T_IID_IMFVideoPresenter, NULL) == E_POINTER, "MFCreateVideoPresenter2 NULL out");
         }
         if (ota) {
+            /* C1 regression: evr!MFCreateVideoOTA@8 */
             void *tmp = (void *)0x55;
-            hr = ota(NULL, &T_IID_IUnknown, &tmp);
-            CHECK(hr == E_NOTIMPL && tmp == NULL, "MFCreateVideoOTA hr=0x%08lx", (unsigned long)hr);
-            CHECK(ota(NULL, &T_IID_IUnknown, NULL) == E_POINTER, "MFCreateVideoOTA NULL out");
+            hr = ota(&T_IID_IUnknown, &tmp);
+            CHECK(hr == E_NOTIMPL && tmp == NULL, "MFCreateVideoOTA@8 hr=0x%08lx", (unsigned long)hr);
+            CHECK(ota(&T_IID_IUnknown, NULL) == E_POINTER, "MFCreateVideoOTA@8 NULL out");
         }
         if (dreg) CHECK(dreg() == S_OK, "evr!DllRegisterServer");
         if (dunreg) CHECK(dunreg() == S_OK, "evr!DllUnregisterServer");
@@ -322,6 +337,17 @@ static void test_scheme_and_bsh_handlers(void)
         /* Wrong scheme -> MF_E_UNSUPPORTED_SCHEME */
         hr = fsh->lpVtbl->BeginCreateObject(fsh, L"http://example.com/a.mp4", MF_RESOLUTION_BYTESTREAM, NULL, NULL, (IMFAsyncCallback *)cb, NULL);
         CHECK(hr == MF_E_UNSUPPORTED_SCHEME, "FileSchemePlugin rejected http:// expected MF_E_UNSUPPORTED_SCHEME got 0x%08lx", (unsigned long)hr);
+        /* L2 regression: colon after path separator must not be rejected as unsupported URL scheme */
+        hr = fsh->lpVtbl->BeginCreateObject(fsh, L"\\\\server\\share\\file:stream", MF_RESOLUTION_BYTESTREAM, NULL, NULL, (IMFAsyncCallback *)cb, NULL);
+        CHECK(hr != MF_E_UNSUPPORTED_SCHEME, "FileSchemePlugin UNC path with colon misclassified as scheme");
+        if (SUCCEEDED(hr)) {
+            WaitForSingleObject(cb->ev, 5000);
+            if (cb->result) {
+                IMFAsyncResult_Release(cb->result);
+                cb->result = NULL;
+            }
+            ResetEvent(cb->ev);
+        }
         /* NULL pointers */
         CHECK(fsh->lpVtbl->BeginCreateObject(fsh, NULL, MF_RESOLUTION_BYTESTREAM, NULL, NULL, (IMFAsyncCallback *)cb, NULL) == E_POINTER, "FileSchemePlugin NULL url");
         CHECK(fsh->lpVtbl->BeginCreateObject(fsh, L"C:\\test.bin", MF_RESOLUTION_BYTESTREAM, NULL, NULL, NULL, NULL) == E_POINTER, "FileSchemePlugin NULL cb");
@@ -439,6 +465,40 @@ static void test_h264_encoder_mft(void)
             CHECK(SUCCEEDED(IMFSample_GetSampleTime(odb.pSample, &ts)) && ts == 123456, "H264Enc output timestamp");
             IMFSample_Release(odb.pSample);
         }
+
+        /* M2 regression: ProcessOutput with caller-provided sample & pre-allocated buffer 0 */
+        CHECK(SUCCEEDED(IMFTransform_ProcessInput(enc, 0, in_s, 0)), "H264Enc ProcessInput #2");
+        IMFSample *tiny_s = NULL;
+        IMFMediaBuffer *tiny_b = NULL;
+        if (SUCCEEDED(MFCreateSample(&tiny_s)) && SUCCEEDED(MFCreateMemoryBuffer(2, &tiny_b))) {
+            IMFSample_AddBuffer(tiny_s, tiny_b);
+            memset(&odb, 0, sizeof(odb));
+            odb.pSample = tiny_s;
+            hr = IMFTransform_ProcessOutput(enc, 0, 1, &odb, &status);
+            CHECK(hr == MF_E_BUFFERTOOSMALL, "H264Enc ProcessOutput tiny buffer expected MF_E_BUFFERTOOSMALL got 0x%08lx", (unsigned long)hr);
+            IMFMediaBuffer_Release(tiny_b);
+            IMFSample_Release(tiny_s);
+        }
+        IMFSample *caller_s = NULL;
+        IMFMediaBuffer *caller_b = NULL;
+        if (SUCCEEDED(MFCreateSample(&caller_s)) && SUCCEEDED(MFCreateMemoryBuffer(64, &caller_b))) {
+            IMFSample_AddBuffer(caller_s, caller_b);
+            memset(&odb, 0, sizeof(odb));
+            odb.pSample = caller_s;
+            hr = IMFTransform_ProcessOutput(enc, 0, 1, &odb, &status);
+            CHECK(SUCCEEDED(hr), "H264Enc ProcessOutput caller buffer hr=0x%08lx", (unsigned long)hr);
+            DWORD bc = 0, cur_len = 0;
+            CHECK(SUCCEEDED(IMFSample_GetBufferCount(caller_s, &bc)) && bc == 1, "H264Enc caller buffer count=%lu (expected 1)", (unsigned long)bc);
+            CHECK(SUCCEEDED(IMFMediaBuffer_GetCurrentLength(caller_b, &cur_len)) && cur_len == 6, "H264Enc caller buffer0 len=%lu (expected 6)", (unsigned long)cur_len);
+            BYTE *data = NULL;
+            if (SUCCEEDED(IMFMediaBuffer_Lock(caller_b, &data, NULL, &cur_len)) && data) {
+                static const BYTE expect_aud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0x10 };
+                CHECK(cur_len == 6 && memcmp(data, expect_aud, 6) == 0, "H264Enc caller buffer0 AUD NAL bytes");
+                IMFMediaBuffer_Unlock(caller_b);
+            }
+            IMFMediaBuffer_Release(caller_b);
+            IMFSample_Release(caller_s);
+        }
         IMFSample_Release(in_s);
     }
     CHECK(SUCCEEDED(IMFTransform_ProcessMessage(enc, MFT_MESSAGE_COMMAND_FLUSH, 0)), "H264Enc FLUSH");
@@ -528,6 +588,15 @@ static void test_sink_factories_and_rw_factory(void)
             CHECK(hr == CLASS_E_CLASSNOTAVAILABLE && out == NULL, "RWFactory bogus CLSID Obj hr=0x%08lx", (unsigned long)hr);
             hr = IMFReadWriteClassFactory_CreateInstanceFromObject(rwf, &T_CLSID_MFSinkWriter, NULL, NULL, &T_IID_IUnknown, &out);
             CHECK(hr == E_POINTER && out == NULL, "RWFactory NULL unk hr=0x%08lx", (unsigned long)hr);
+
+            /* H1 regression: faulty guest IUnknown returning S_OK with NULL out-pointer from QI */
+            NullQiUnk bad_unk = { &g_nullqi_vtbl };
+            out = (void *)0x1234;
+            hr = IMFReadWriteClassFactory_CreateInstanceFromObject(rwf, &T_CLSID_MFSourceReader, (IUnknown *)&bad_unk, NULL, &T_IID_IUnknown, &out);
+            CHECK(hr == E_NOINTERFACE && out == NULL, "RWFactory SourceReader faulty QI hr=0x%08lx", (unsigned long)hr);
+            out = (void *)0x1234;
+            hr = IMFReadWriteClassFactory_CreateInstanceFromObject(rwf, &T_CLSID_MFSinkWriter, (IUnknown *)&bad_unk, NULL, &T_IID_IUnknown, &out);
+            CHECK(hr == E_NOINTERFACE && out == NULL, "RWFactory SinkWriter faulty QI hr=0x%08lx", (unsigned long)hr);
             IMFReadWriteClassFactory_Release(rwf);
         }
 
@@ -618,9 +687,28 @@ static void test_mf_and_mfplat_and_mfplay_exports(void)
             }
         }
 
-        CHECK(GetProcAddress(hmf, "MFCreateByteCacheFile") != NULL, "mf!MFCreateByteCacheFile");
+        /* C1 regression: mf!MFCreateByteCacheFile@8 and mf!MFCreateFileBlockMap@32 */
+        typedef HRESULT (WINAPI *bcf_t)(LPCWSTR, IMFByteStream **);
+        typedef HRESULT (WINAPI *fbm_t)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+        bcf_t bcf = (bcf_t)GetProcAddress(hmf, "MFCreateByteCacheFile");
+        fbm_t fbm = (fbm_t)GetProcAddress(hmf, "MFCreateFileBlockMap");
+        CHECK(bcf != NULL, "mf!MFCreateByteCacheFile");
+        CHECK(fbm != NULL, "mf!MFCreateFileBlockMap");
+        if (bcf) {
+            CHECK(bcf(L"C:\\nope.bin", NULL) == E_POINTER, "MFCreateByteCacheFile@8 NULL out");
+            WCHAR td[MAX_PATH], tp[MAX_PATH];
+            GetTempPathW(MAX_PATH, td);
+            GetTempFileNameW(td, L"bcf", 0, tp);
+            IMFByteStream *cbs = NULL;
+            HRESULT bhr = bcf(tp, &cbs);
+            CHECK(SUCCEEDED(bhr) && cbs != NULL, "MFCreateByteCacheFile@8 open temp hr=0x%08lx", (unsigned long)bhr);
+            if (cbs) { IMFByteStream_Close(cbs); IMFByteStream_Release(cbs); }
+            DeleteFileW(tp);
+        }
+        if (fbm) {
+            CHECK(fbm(0, 0, 0, 0, 0, 0, 0, 0) == E_NOTIMPL, "MFCreateFileBlockMap@32");
+        }
         CHECK(GetProcAddress(hmf, "MFCreateCacheManager") != NULL, "mf!MFCreateCacheManager");
-        CHECK(GetProcAddress(hmf, "MFCreateFileBlockMap") != NULL, "mf!MFCreateFileBlockMap");
         CHECK(GetProcAddress(hmf, "MFCreateSequencerSourceRemoteStream") != NULL, "mf!MFCreateSequencerSourceRemoteStream");
         CHECK(GetProcAddress(hmf, "MFCreateSourceResolver") != NULL, "mf!MFCreateSourceResolver");
 
@@ -798,22 +886,36 @@ static void test_wmvcore_and_wmasf(void)
                 typedef HRESULT  (WINAPI *find_hdr_t)(const BYTE *, DWORD, const GUID *, const BYTE **, DWORD *);
                 typedef HRESULT  (WINAPI *find_sp_t)(const BYTE *, DWORD, WORD, const BYTE **, DWORD *);
                 typedef HRESULT  (WINAPI *clib_t)(void **);
+                typedef HRESULT  (WINAPI *css_t)(void *, void **);
+                typedef DWORD    (WINAPI *s2p_t)(DWORD, uint64_t);
+                typedef HRESULT  (WINAPI *wr_hdr_t)(LPCWSTR, const BYTE *, DWORD);
+                typedef HRESULT  (WINAPI *rd_hdr_t)(LPCWSTR, BYTE **, DWORD *);
+                typedef HRESULT  (WINAPI *rd_hnd_t)(HANDLE, BYTE **, DWORD *);
 
                 tb_t tb = (tb_t)GetProcAddress(hasf, "ASFGetTimeBase");
                 t2p_t t2p = (t2p_t)GetProcAddress(hasf, "ASFTimeToPresTime");
                 p2t_t p2t = (p2t_t)GetProcAddress(hasf, "ASFPresTimeToTime");
                 p2s_t p2s = (p2s_t)GetProcAddress(hasf, "ASFPresTimeToSendTime");
+                s2p_t s2p = (s2p_t)GetProcAddress(hasf, "ASFSendTimeToPresTime");
                 calc_t cd = (calc_t)GetProcAddress(hasf, "ASFCalculatePresDelta");
                 gfrom_t gf = (gfrom_t)GetProcAddress(hasf, "ASFGUIDFromCodecID");
                 gto_t gt = (gto_t)GetProcAddress(hasf, "ASFGUIDToCodecID");
                 find_hdr_t fh = (find_hdr_t)GetProcAddress(hasf, "ASFGetHeaderObject");
                 find_sp_t fsp = (find_sp_t)GetProcAddress(hasf, "ASFGetStreamPropertiesObject");
                 clib_t clib = (clib_t)GetProcAddress(hasf, "ASFCreateLibrary");
+                css_t css = (css_t)GetProcAddress(hasf, "ASFCreateStreamSelector");
+                wr_hdr_t wrh = (wr_hdr_t)GetProcAddress(hasf, "ASFWriteHeaderToFile");
+                rd_hdr_t rdh = (rd_hdr_t)GetProcAddress(hasf, "ASFReadHeaderFromFile");
+                rd_hnd_t rdhnd = (rd_hnd_t)GetProcAddress(hasf, "ASFReadHeaderFromFileHandle");
 
                 CHECK(tb() == 10000000ULL, "ASFGetTimeBase");
                 CHECK(t2p(5000000ULL) == 500, "ASFTimeToPresTime");
                 CHECK(p2t(500) == 5000000ULL, "ASFPresTimeToTime");
                 CHECK(p2s(3000, 1000) == 2000, "ASFPresTimeToSendTime");
+                /* M1 regression: ASFSendTimeToPresTime 64-bit saturation */
+                CHECK(s2p(100, UINT64_MAX) == UINT32_MAX, "ASFSendTimeToPresTime UINT64_MAX saturation");
+                CHECK(s2p(UINT32_MAX, 1) == UINT32_MAX, "ASFSendTimeToPresTime UINT32_MAX+1 saturation");
+                CHECK(s2p(2000, 1000) == 3000, "ASFSendTimeToPresTime normal");
                 CHECK(cd(1500, 1000) == 500, "ASFCalculatePresDelta");
 
                 GUID cg;
@@ -827,10 +929,49 @@ static void test_wmvcore_and_wmasf(void)
                 DWORD found_sz = 0;
                 CHECK(fh(asf, sizeof(asf), &sp_g, &found, &found_sz) == S_OK && found == asf + 30 && found_sz == 78,
                       "ASFGetHeaderObject found=%p sz=%lu", found, (unsigned long)found_sz);
+                /* H2 regression: exact ASF_E_INVALIDHEADER (0xC00D07E2) */
+                CHECK(fh(bad, sizeof(bad), &sp_g, &found, &found_sz) == (HRESULT)0xC00D07E2,
+                      "ASFGetHeaderObject invalid header exact ASF_E_INVALIDHEADER=0xC00D07E2");
                 found = NULL; found_sz = 0;
                 CHECK(fsp(asf, sizeof(asf), 3, &found, &found_sz) == S_OK && found == asf + 30 && found_sz == 78,
                       "ASFGetStreamPropertiesObject(3)");
-                CHECK(FAILED(fsp(asf, sizeof(asf), 9, &found, &found_sz)), "ASFGetStreamPropertiesObject(9) not found");
+                CHECK(fsp(asf, sizeof(asf), 9, &found, &found_sz) == (HRESULT)0xC00D07F0,
+                      "ASFGetStreamPropertiesObject(9) exact ASF_E_NOTFOUND");
+
+                /* M4 + L3 regression: ASFWriteHeaderToFile + ASFReadHeaderFromFileHandle (with non-zero cursor) + missing file error */
+                WCHAR td[MAX_PATH], tp[MAX_PATH];
+                GetTempPathW(MAX_PATH, td);
+                GetTempFileNameW(td, L"asf", 0, tp);
+                CHECK(wrh(tp, asf, sizeof(asf)) == S_OK, "ASFWriteHeaderToFile");
+                BYTE *rd_buf = NULL;
+                DWORD rd_sz = 0;
+                CHECK(rdh(tp, &rd_buf, &rd_sz) == S_OK && rd_buf && rd_sz == sizeof(asf) && memcmp(rd_buf, asf, sizeof(asf)) == 0,
+                      "ASFReadHeaderFromFile round-trip");
+                if (rd_buf) CoTaskMemFree(rd_buf);
+                HANDLE h_asf = CreateFileW(tp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h_asf != INVALID_HANDLE_VALUE) {
+                    SetFilePointer(h_asf, 20, NULL, FILE_BEGIN);
+                    rd_buf = NULL; rd_sz = 0;
+                    CHECK(rdhnd(h_asf, &rd_buf, &rd_sz) == S_OK && rd_buf && rd_sz == sizeof(asf),
+                          "ASFReadHeaderFromFileHandle seeks to 0");
+                    if (rd_buf) CoTaskMemFree(rd_buf);
+                    CloseHandle(h_asf);
+                }
+                DeleteFileW(tp);
+                rd_buf = NULL; rd_sz = 0;
+                CHECK(rdh(L"C:\\nonexistent_asf_482_test_dir\\missing.asf", &rd_buf, &rd_sz) == (HRESULT)0x80070003,
+                      "ASFReadHeaderFromFile propagates ERROR_PATH_NOT_FOUND");
+
+                /* C2 regression: ASFCreateStreamSelector invalid pointer & non-IMFASFProfile COM object */
+                void *sel = (void *)0x1;
+                CHECK(css((void *)0x1234, &sel) == E_INVALIDARG && sel == NULL, "ASFCreateStreamSelector invalid ptr");
+                IMFAttributes *non_prof = NULL;
+                if (SUCCEEDED(MFCreateAttributes(&non_prof, 1)) && non_prof) {
+                    sel = NULL;
+                    CHECK(css(non_prof, &sel) == S_OK && sel != NULL, "ASFCreateStreamSelector non-IMFASFProfile COM obj");
+                    if (sel) IUnknown_Release((IUnknown *)sel);
+                    IMFAttributes_Release(non_prof);
+                }
 
                 void *lib = NULL;
                 CHECK(clib(&lib) == S_OK && lib != NULL, "ASFCreateLibrary");
