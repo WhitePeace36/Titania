@@ -505,7 +505,7 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
     if (px == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
     g->b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
-    if (pool) wl_shm_pool_destroy(pool);
+    if (pool) { wl_shm_pool_destroy(pool); wl_mark_flush(); }
     close(fd);
     if (!g->b) { munmap(px, size); return false; }
     g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = 0; g->alpha = alpha; g->writing = false; g->retired = false;

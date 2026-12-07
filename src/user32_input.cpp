@@ -19,7 +19,8 @@ struct pointer_mode_cache {
     RECT confine_rect;
 };
 static pointer_mode_cache pm_cache;
-void tt_user32::pointer_mode_cache_invalidate_locked(void) { pm_cache.valid = false; }
+static uint64_t pm_gen;
+void tt_user32::pointer_mode_cache_invalidate_locked(void) { pm_cache.valid = false; pm_gen++; }
 static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 {
     LONG ox, oy; surface_origin(cw, &ox, &oy);
@@ -75,6 +76,7 @@ void tt_user32::update_pointer_mode(void)
     /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
      * compositor may engage (and warp the pointer into) before the lock replaces it */
     if (lock && !prev_lock) { pointer_locked = true; locked_moved = false; }
+    uint64_t gen = ++pm_gen;
     pm_cache.valid = false;
     pthread_mutex_unlock(&input_state_lock);
     if (lock && !prev_lock) tt_wl_pointer_lock(true);
@@ -137,7 +139,8 @@ void tt_user32::update_pointer_mode(void)
     }
     if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
         pthread_mutex_lock(&input_state_lock);
-        if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act &&
+        if (pm_gen == gen &&
+            __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act &&
             cursor_hidden() == hidden &&
             clip_active == ca &&
             (!ca || memcmp(&clip_rect, &cr, sizeof cr) == 0) &&
@@ -165,6 +168,7 @@ void tt_user_dinput_exclusive_mouse(bool on)
 {
     pthread_mutex_lock(&input_state_lock);
     dinput_exclusive_mouse = on;
+    pointer_mode_cache_invalidate_locked();
     pthread_mutex_unlock(&input_state_lock);
     update_pointer_mode();
 }
@@ -474,7 +478,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
         lock_from_warp = true;
         pointer_locked = true;
         locked_moved = false;
-        pm_cache.valid = false;
+        pointer_mode_cache_invalidate_locked();
         do_lock = true;
         ca = clip_active;
         di = dinput_exclusive_mouse;
@@ -509,6 +513,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         pthread_mutex_lock(&input_state_lock);
         changed = !clip_active || memcmp(&clip_rect, &c, sizeof c) != 0;
         clip_rect = c; clip_active = true;
+        if (changed) pointer_mode_cache_invalidate_locked();
         if (!changed && pm_cache.valid &&
             pm_cache.hidden == hidden &&
             pm_cache.clip_active &&
@@ -541,6 +546,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         changed = clip_active || lock_from_warp;
         clip_active = false;
         lock_from_warp = false;
+        if (changed) pointer_mode_cache_invalidate_locked();
         if (!changed && pm_cache.valid &&
             pm_cache.hidden == hidden &&
             !pm_cache.clip_active &&

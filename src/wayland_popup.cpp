@@ -931,6 +931,7 @@ bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq)
     if (ok) {
         struct wl_callback *cb = wl_surface_frame(ww->vk_surface);
         wl_callback_add_listener(cb, &content_frame_listener, seq);
+        wl_mark_flush();
     }
     tt_wl_unlock();
     return ok;
@@ -1178,6 +1179,7 @@ bool tt_wl_child_frame(struct tt_wl_child *c, uint32_t *seq)
     if (ok) {
         struct wl_callback *cb = wl_surface_frame(c->s);
         wl_callback_add_listener(cb, &content_frame_listener, seq);
+        wl_mark_flush();
     }
     tt_wl_unlock();
     return ok;

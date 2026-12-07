@@ -420,9 +420,8 @@ static inline void wl_mark_flush(void)
 static inline void flush(void)
 {
     if (!wl.display) return;
-    __atomic_store_n(&wl.flush_needed, false, __ATOMIC_RELAXED);
     if (wl_display_flush(wl.display) < 0 && errno == EAGAIN)
-        __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
+        wl_mark_flush();
 }
 static inline int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static inline struct tt_wl_window *surface_window(struct wl_surface *s) { return s ? (struct tt_wl_window *)wl_surface_get_user_data(s) : NULL; }

@@ -492,6 +492,7 @@ static void ensure_data_device(void)
     drag_marker = clip_marker;
     wl.data_device = wl_data_device_manager_get_data_device(wl.data_device_mgr, wl.seat);
     wl_data_device_add_listener(wl.data_device, &data_device_listener, NULL);
+    wl_mark_flush();
 }
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 {

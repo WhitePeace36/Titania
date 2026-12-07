@@ -140,7 +140,7 @@ static void dnd_forget(pending_ole &po)
     if (!dnd.offer) return;
     if (dnd.ole) { po.send_leave = true; po.leave_id = dnd.id; po.leave_hwnd = dnd.ole; po.leave_pt = {}; dnd.ole = NULL; }
     clip_offer *c = find_offer(dnd.offer);
-    if (c) offer_free(c); else wl_data_offer_destroy(dnd.offer);
+    if (c) offer_free(c); else { wl_data_offer_destroy(dnd.offer); wl_mark_flush(); }
     dnd.offer = NULL; dnd.target = nullptr;
 }
 static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
@@ -498,6 +498,7 @@ void tt_wl::clip_confirm_locked(uint32_t gen)
         if (clip_srcs[i].gen >= gen) { i++; continue; }
         if (clip_srcs[i].s == clip_over) clip_over = keep;
         wl_data_source_destroy(clip_srcs[i].s);
+        wl_mark_flush();
         clip_srcs.erase(clip_srcs.begin() + (long)i);
     }
 }

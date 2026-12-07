@@ -363,6 +363,7 @@ struct tt_wl_embed *tt_wl_embed_create(void)
     if (wl.viewporter) e->vp = wp_viewporter_get_viewport(wl.viewporter, e->surface);
     wl_embeds.push_back(e);
     tt_wl_unlock();
+    flush();
     return e;
 }
 void tt_wl_embed_destroy(struct tt_wl_embed *e)
@@ -513,10 +514,11 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     bool on = embed_view(e);
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
     if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
-        if (was || e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        bool detached = was || e->kept;
+        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
         e->mapped = false; e->buf = NULL; e->kept = false;
         tt_wl_unlock();
-        if (was) flush();
+        if (detached) flush();
         return false;
     }
     if (sync) {
@@ -547,13 +549,15 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
 void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b)
 {
     if (!e) return;
+    bool detached = false;
     tt_wl_lock();
     if (e->buf == b) {
         /* a kept frame's buffer goes: the role-less surface must not show it when it gets a role again */
-        if (e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        if (e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); detached = true; }
         e->buf = NULL; e->kept = false;
     }
     tt_wl_unlock();
+    if (detached) flush();
 }
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data)
 {

@@ -416,7 +416,7 @@ static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
  * of ww's surface, in the application's coordinates. true: a warp or a lock hint was sent. */
 bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
 {
-    if (!ww || !wl.ok || (!pw.mgr && !wl.locked)) return false;
+    if (!ww || !wl.ok || (!pw.mgr && !__atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE))) return false;
     tt_wl_lock();
     bool sent = false, need_flush = false;
     if (wl.locked) {
@@ -1058,6 +1058,7 @@ void tt_wl::ensure_text_input(void)
     if (wl.text_input || !wl.ti_mgr || !wl.seat) return;
     wl.text_input = zwp_text_input_manager_v3_get_text_input(wl.ti_mgr, wl.seat);
     zwp_text_input_v3_add_listener(wl.text_input, &ti_listener, NULL);
+    wl_mark_flush();
 }
 void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on)
 {
