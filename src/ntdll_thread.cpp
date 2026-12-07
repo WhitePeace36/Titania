@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include <algorithm>
+#include <sched.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -540,8 +541,20 @@ static WINAPI BOOLEAN tt_RtlIsCurrentThread(HANDLE h)
 }
 static WINAPI void *tt_RtlGetCurrentPeb(void) { return tt_peb; }
 static WINAPI ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
+struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number; BYTE Reserved; };
+static_assert(sizeof(PROCESSOR_NUMBER_) == 4, "PROCESSOR_NUMBER size");
+static WINAPI NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *proc)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(proc, sizeof *proc, &pst)) return pst;
+    int c = sched_getcpu();
+    PROCESSOR_NUMBER_ pn = { 0, (BYTE)(c < 0 ? 0 : c), 0 };
+    memcpy(proc, &pn, sizeof pn);
+    return ST_SUCCESS;
+}
 static WINAPI ULONG tt_NtGetTickCount(void) { API(g, "kernel32", GetTickCount, DWORD (WINAPI *GetTickCount_t)(void)); return g(); }
 static WINAPI NTSTATUS tt_NtFlushProcessWriteBuffers(void) { API(f, "kernel32", FlushProcessWriteBuffers, void (WINAPI *FlushProcessWriteBuffers_t)(void)); f(); return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_NtFlushWriteBuffer(void) { __sync_synchronize(); return ST_SUCCESS; }
 
 /* ================================================================== tokens */
 
@@ -595,7 +608,8 @@ TT_EXPORTS("ntdll", ntdll_thread,
     TT_X(NtGetNextThread), TT_X(NtGetNextProcess), TT_X(NtTerminateThread),
     TT_X(NtGetContextThread), TT_X(NtSetContextThread), TT_X(NtQueueApcThread), TT_X(NtQueueApcThreadEx), TT_X(NtQueueApcThreadEx2), TT_X(NtTestAlert),
     TT_X(NtTerminateProcess), TT_X(RtlExitUserProcess), TT_X(RtlIsCurrentProcess), TT_X(RtlIsCurrentThread), TT_X(RtlGetCurrentPeb),
-    TT_X(NtGetCurrentProcessorNumber), TT_X(NtGetTickCount), TT_X(NtFlushProcessWriteBuffers),
+    TT_X(NtGetCurrentProcessorNumber), TT_X(NtGetCurrentProcessorNumberEx), TT_X(NtGetTickCount),
+    TT_X(NtFlushProcessWriteBuffers), TT_X(NtFlushWriteBuffer),
     TT_X(NtOpenProcessToken), TT_X(NtOpenProcessTokenEx), TT_X(NtOpenThreadToken), TT_X(NtOpenThreadTokenEx),
     { "ZwCreateThreadEx", (void *)tt_NtCreateThreadEx }, { "ZwOpenThread", (void *)tt_NtOpenThread }, { "ZwSuspendThread", (void *)tt_NtSuspendThread },
     { "ZwResumeThread", (void *)tt_NtResumeThread }, { "ZwAlertResumeThread", (void *)tt_NtAlertResumeThread },
@@ -604,5 +618,7 @@ TT_EXPORTS("ntdll", ntdll_thread,
     { "ZwGetContextThread", (void *)tt_NtGetContextThread }, { "ZwSetContextThread", (void *)tt_NtSetContextThread },
     { "ZwQueueApcThread", (void *)tt_NtQueueApcThread }, { "ZwTerminateProcess", (void *)tt_NtTerminateProcess },
     { "ZwOpenProcessToken", (void *)tt_NtOpenProcessToken }, { "ZwOpenProcessTokenEx", (void *)tt_NtOpenProcessTokenEx },
-    { "ZwOpenThreadToken", (void *)tt_NtOpenThreadToken }, { "ZwOpenThreadTokenEx", (void *)tt_NtOpenThreadTokenEx })
+    { "ZwOpenThreadToken", (void *)tt_NtOpenThreadToken }, { "ZwOpenThreadTokenEx", (void *)tt_NtOpenThreadTokenEx },
+    { "ZwGetCurrentProcessorNumberEx", (void *)tt_NtGetCurrentProcessorNumberEx },
+    { "ZwFlushWriteBuffer", (void *)tt_NtFlushWriteBuffer })
 TT_EXPORTS("kernel32", ntdll_thread_k32, TT_X(QueueUserAPC2))

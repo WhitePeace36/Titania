@@ -1829,6 +1829,7 @@ run "seh_noaccess_unwind_509: TITANIA_DEBUG=1 (pe_frames unwind on PAGE_NOACCESS
 run "unmap_pe_image_510 (BOCW Arxan/Blizzard self-remap: NtUnmapViewOfSection/UnmapViewOfFile(Ex)/2 on loaded native PE MEM_IMAGE + SEC_NO_CHANGE + FreeLibrary safety)" "UNMAP_PE_IMAGE_510 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania unmap_pe_image_510.exe
 run "xproc_vm_mapped_name_511 (cross-process NtQueryVirtualMemory cls=2/3 + K32/psapi GetMappedFileNameW/A + sibling process-handle validation)" "XPROC_VM_MAPPED_NAME_511 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania xproc_vm_mapped_name_511.exe
 run "ntdll_pe_cls30_512 (ntdll LdrGetProcedureAddressEx/ForCaller, RtlImageNtHeaderEx, CsrGetProcessId, builtin_headers PE parity, cls=30 ReturnLength=0 + siblings)" "NTDLL_PE_CLS30_512 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_pe_cls30_512.exe
+run "ntdll_wcp_timer2_513 (WaitCompletionPacket, Timer2/IRTimer, NtFlushWriteBuffer, NtGetCurrentProcessorNumberEx, NtExtendSection)" "NTDLL_WCP_TIMER2_513 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wcp_timer2_513.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

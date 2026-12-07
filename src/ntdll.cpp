@@ -2013,7 +2013,7 @@ static const char *object_type_name(const tt_object *o)
     switch (o->type) {
     case TT_OBJ_FILE: return "File"; case TT_OBJ_EVENT: return "Event"; case TT_OBJ_MUTEX: return "Mutant";
     case TT_OBJ_SEMAPHORE: return "Semaphore"; case TT_OBJ_THREAD: return "Thread"; case TT_OBJ_MAPPING: return "Section";
-    case TT_OBJ_PROCESS: return "Process"; case TT_OBJ_TIMER: return "Timer"; case TT_OBJ_IOCP: return "IoCompletion";
+    case TT_OBJ_PROCESS: return "Process"; case TT_OBJ_TIMER: return o->u.timer.is_ir_timer ? "IRTimer" : "Timer"; case TT_OBJ_IOCP: return "IoCompletion";
     case TT_OBJ_KEY: return "Key"; case TT_OBJ_SOCKET: return "File";
     case TT_OBJ_CUSTOM:
         if (o->u.custom.kind == 'J') return "Job";
@@ -2022,6 +2022,7 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 0x4E544449) return "Directory";
         if (o->u.custom.kind == 0x4E54534C) return "SymbolicLink";
         if (o->u.custom.kind == 0x4E544442 || o->u.custom.kind == 'D') return "DebugObject";
+        if (o->u.custom.kind == TT_WCP_KIND) return "WaitCompletionPacket";
         return "Unknown";
     default: return "Unknown";
     }
@@ -2074,8 +2075,10 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "Mutant",        0x00020001, 0x00020000, 0x00120000, 0x001F0001, 0x001F0001 },
     { "Semaphore",     0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
     { "Timer",         0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "IRTimer",       0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
     { "KeyedEvent",    0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x001F0003 },
     { "IoCompletion",  0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "WaitCompletionPacket", 0x00020001, 0x00020001, 0x00020000, 0x000F0001, 0x001F0001 },
     { "File",          0x00120089, 0x00120116, 0x001200A0, 0x001F01FF, 0x001F01FF },
     { "Section",       0x00020005, 0x00020002, 0x00020008, 0x000F001F, 0x001F001F },
     { "Key",           0x00020019, 0x00020006, 0x00020019, 0x000F003F, 0x001F003F },
@@ -3563,7 +3566,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     SBI sbi = {};
     sbi.BaseAddress = NULL;
     sbi.AllocationAttributes = (o->u.mapping.prot & 0x1000000) ? 0x1000000 /* SEC_IMAGE */ : 0x8000000 /* SEC_COMMIT */;
-    sbi.MaximumSize = (LONGLONG)o->u.mapping.size;
+    sbi.MaximumSize = (LONGLONG)__atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     memcpy(buf, &sbi, sizeof sbi);
     return ST_SUCCESS;
 }

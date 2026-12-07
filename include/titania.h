@@ -1021,7 +1021,8 @@ typedef struct tt_object {
         struct tt_mutex_state mutex;
         struct tt_sem_state sem;
         struct { struct tt_timer_state st;   /* waitable timers (sync.cpp); st: in the page for shared ones (tt_tms) */
-                 int64_t ldue; bool listed;      /* this process's timer list: its key, and whether it is on it */
+                 int64_t ldue; bool listed; bool is_ir_timer; /* is_ir_timer: IRTimer / Timer2 object (distinct NT type) */
+                 int64_t period_ns;              /* Timer2 exact 100ns period in ns (0: use st.period in ms) */
                  uint32_t apc_gen, fires_seen;   /* the completion routine belongs to that set (gen), last expiry it ran for */
                  void *apc, *apc_arg; tt_thread *apc_thread; struct tt_object *next; } timer;
         /* t: a thread of this process. NULL with proc set: the primary thread of a child CreateProcess started,
@@ -1300,6 +1301,18 @@ bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still re
 void tt_io_last_close(tt_object *o);
 /* the last handle of a completion port was closed: waiting threads return ERROR_ABANDONED_WAIT_0 */
 void tt_iocp_last_close(tt_object *port);
+/* WaitCompletionPacket (sync.cpp + iocp.cpp) & Timer2/IRTimer (sync.cpp + ntdll_obj.cpp) */
+#define TT_WCP_KIND 0x57435031 /* 'WCP1' */
+bool tt_iocp_post_wcp(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag);
+int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove);
+tt_object *tt_wcp_object_new(void);
+void tt_wcp_set_last_close_cb(tt_object *o, bool (*cb)(tt_object *));
+DWORD tt_wcp_rights(DWORD access);
+NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj, ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled);
+NTSTATUS tt_wcp_cancel(tt_object *wcp_obj, bool remove_signaled);
+HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access);
+void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns);
+void tt_timer2_cancel(tt_object *o);
 HANDLE tt_std_handle(int fd);
 DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
@@ -1786,6 +1799,7 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
 /* SEC_RESERVE sections (kernel32_vm.cpp): the commit state a section object holds (NULL: no memory), dropped with
  * the object; a view of one; the section handed to another process (all committed from then on) */
 void *tt_memory_section_new(uint64_t size);
+bool tt_memory_section_extend(void *sec, uint64_t new_size);
 void tt_memory_section_put(void *sec);
 void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off);
 void tt_memory_section_shared(void *sec);

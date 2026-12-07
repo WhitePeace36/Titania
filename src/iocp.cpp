@@ -122,7 +122,7 @@ static inline bool fd_is_socket(tt_object *o, int fd)
 }
 
 namespace {
-struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; };
+struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t wcp_tag; };
 /* A thread blocked on a port: an entry on the port's waiter stack (on its own stack). A post hands
  * the packet to the most recent waiter (Windows releases port waiters LIFO) and bumps that thread's
  * wake word, the one alertable waits sleep on, so an APC queued to it (tt_queue_apc bumps the same
@@ -285,12 +285,12 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
 void run_apcs_now(void) { tt_run_apcs(); }
 }
 
-void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
+bool tt_iocp_post_wcp(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag)
 {
     port *p = port_of(o);
-    if (!p) return;
-    if (p->sink) { p->sink(key, ov, status, bytes); return; }
-    packet pk = { key, ov, status, bytes };
+    if (!p) return false;
+    if (p->sink) { p->sink(key, ov, status, bytes); return false; }
+    packet pk = { key, ov, status, bytes, wcp_tag };
     port_lock(p);
     waiter *w = p->waiters;
     if (!w) {
@@ -299,7 +299,7 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
         bool first = p->count == 1;
         port_unlock(p);
         if (first) { tt_obj_lock(o); tt_obj_wake_locked(o); tt_obj_unlock(o); }   /* threads waiting on the port object */
-        return;
+        return true;
     }
     p->waiters = w->next;
     tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
@@ -309,6 +309,39 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
     port_unlock(p);
     wake_thread(t);
     tt_thread_unref(t);
+    return false;
+}
+void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
+{
+    tt_iocp_post_wcp(o, key, ov, status, bytes, 0);
+}
+/* WaitCompletionPacket queue inspection/removal: returns 0 (not in ring / already dequeued),
+ * 1 (removed from ring when remove==true), 2 (still in ring when remove==false). */
+int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
+{
+    if (!o || !wcp_tag) return 0;
+    port *p = port_of(o);
+    if (!p) return 0;
+    port_lock(p);
+    for (uint32_t i = 0; i < p->count; i++) {
+        uint32_t pos = (p->head + i) & (p->cap - 1);
+        if (p->ring[pos].wcp_tag == wcp_tag) {
+            if (!remove) { port_unlock(p); return 2; }
+            if (i == 0) {
+                p->head = (p->head + 1) & (p->cap - 1);
+            } else {
+                for (uint32_t j = i; j + 1 < p->count; j++) {
+                    p->ring[(p->head + j) & (p->cap - 1)] = p->ring[(p->head + j + 1) & (p->cap - 1)];
+                }
+            }
+            p->count--;
+            publish_count(p);
+            port_unlock(p);
+            return 1;
+        }
+    }
+    port_unlock(p);
+    return 0;
 }
 /* threadpool.cpp: the port of thread-pool I/O (CreateThreadpoolIo, BindIoCompletionCallback). It has no handle,
  * so only completions of the files bound to it reach it, and each goes straight to sink (on the completing thread:
@@ -1409,6 +1442,168 @@ static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count
     return 0;
 }
 
+/* ---- WaitCompletionPacket syscalls (Windows 10 ntdll) ---- */
+namespace {
+pthread_mutex_t wcp_name_lock = PTHREAD_MUTEX_INITIALIZER;
+struct named_wcp_entry { std::u16string name; tt_object *obj; };
+std::vector<named_wcp_entry> &named_wcps()
+{
+    static std::vector<named_wcp_entry> v;
+    return v;
+}
+bool wcp_unregister_named_if_last(tt_object *o)
+{
+    tt_object *drop = nullptr;
+    {
+        tt::ScopedLock l(wcp_name_lock);
+        if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return false;
+        auto &v = named_wcps();
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            if (it->obj == o) { drop = it->obj; v.erase(it); break; }
+        }
+    }
+    if (drop) tt_object_release(drop);
+    return true;
+}
+LONG wcp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
+{
+    if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    o = tt::handle(h, 0);
+    if (!o) return (LONG)0xC0000008;                            /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_WCP_KIND)
+        return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (need_right) {
+        DWORD rights = tt_handle_access(h);
+        if (rights && !(rights & need_right)) return (LONG)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    }
+    return 0;
+}
+bool wcp_target_waitable(const tt_object *o)
+{
+    switch (o->type) {
+    case TT_OBJ_EVENT:
+    case TT_OBJ_SEMAPHORE:
+    case TT_OBJ_TIMER:
+    case TT_OBJ_THREAD:
+    case TT_OBJ_PROCESS:
+    case TT_OBJ_IOCP:
+        return true;
+    default:
+        return false;
+    }
+}
+} // namespace
+
+static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, const void *oa)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
+    IOCP_OA_ oa_copy = {};
+    std::u16string name_u16;
+    bool has_name = false;
+    if (oa) {
+        if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
+        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (oa_copy.Length != sizeof oa_copy) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
+        if (oa_copy.RootDirectory) {
+            if (iocp_pseudo_handle(oa_copy.RootDirectory, true)) return (LONG)0xC0000024;
+            tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
+            if (!r) return (LONG)0xC0000008;
+            if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != 0x4E544449 /* DIR_KIND */) return (LONG)0xC0000024;
+        }
+        if (oa_copy.ObjectName) {
+            if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
+            UNICODE_STRING us;
+            memcpy(&us, oa_copy.ObjectName, sizeof us);
+            if ((us.Length & 1) || us.Length > us.MaximumLength) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+            if (us.Length) {
+                if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+                name_u16.resize(us.Length / 2);
+                memcpy(name_u16.data(), us.Buffer, us.Length);
+                has_name = true;
+            }
+        }
+    }
+    DWORD tracked = tt_wcp_rights(access);
+    if (has_name) {
+        bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
+        std::u16string key = iocp_norm_name(name_u16, ci);
+        tt::ScopedLock l(wcp_name_lock);
+        auto &v = named_wcps();
+        for (const auto &e : v) {
+            if (iocp_norm_name(e.name, ci) == key) {
+                if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
+                if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
+                    return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+                if (!iocp_try_ref(e.obj)) continue;
+                HANDLE h = tt_handle_alloc_access(e.obj, tracked);
+                if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
+                if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+                memcpy(out, &h, sizeof h);
+                return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
+            }
+        }
+        tt_object *o = tt_wcp_object_new();
+        if (!o) return (LONG)0xC0000017;
+        tt_wcp_set_last_close_cb(o, wcp_unregister_named_if_last);
+        HANDLE h = tt_handle_alloc_access(o, tracked);
+        if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        v.push_back({ std::move(name_u16), o });
+        if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+        memcpy(out, &h, sizeof h);
+        return 0;
+    }
+    tt_object *o = tt_wcp_object_new();
+    if (!o) return (LONG)0xC0000017;
+    HANDLE h = tt_handle_alloc_access(o, tracked);
+    if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
+    if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return 0;
+}
+
+static WINAPI LONG tt_NtAssociateWaitCompletionPacket(HANDLE wcp_h, HANDLE iocp_h, HANDLE target_h,
+                                                     void *key_ctx, void *apc_ctx, LONG io_status,
+                                                     ULONG_PTR io_info, BOOLEAN *already_signaled)
+{
+    NTSTATUS pst = 0;
+    if (already_signaled && !tt_probe_write_range(already_signaled, sizeof(BOOLEAN), &pst))
+        return (LONG)pst;
+    tt::Ref wcp_obj;
+    if (LONG err = wcp_ref(wcp_h, 0x1 /* WAIT_COMPLETION_PACKET_MODIFY_STATE */, wcp_obj)) return err;
+    tt::Ref iocp_obj;
+    if (LONG err = iocp_ref(iocp_h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, iocp_obj)) return err;
+    LONG_PTR tv = (LONG_PTR)target_h;
+    if (tv == -4 || tv == -5 || tv == -6) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    tt::Ref target_obj;
+    if (tv != -1) {
+        target_obj = tt::handle(target_h, 0);
+        if (!target_obj) return (LONG)0xC0000008;                     /* STATUS_INVALID_HANDLE */
+        if (!wcp_target_waitable(target_obj.get())) return (LONG)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+        if (tv != -2) {
+            DWORD tr = tt_handle_access(target_h);
+            if (tr && !(tr & 0x00100000u /* SYNCHRONIZE */)) return (LONG)0xC0000022;
+        }
+    }
+    bool signaled = false;
+    NTSTATUS st = tt_wcp_associate(wcp_obj.get(), iocp_obj.get(), target_obj.get(),
+                                   (ULONG_PTR)key_ctx, apc_ctx, (NTSTATUS)io_status, io_info, &signaled);
+    if (st) return (LONG)st;
+    if (already_signaled) {
+        BOOLEAN b = signaled ? 1 : 0;
+        memcpy(already_signaled, &b, sizeof b);
+    }
+    return 0;
+}
+
+static WINAPI LONG tt_NtCancelWaitCompletionPacket(HANDLE wcp_h, BOOLEAN remove_signaled)
+{
+    tt::Ref wcp_obj;
+    if (LONG err = wcp_ref(wcp_h, 0x1 /* WAIT_COMPLETION_PACKET_MODIFY_STATE */, wcp_obj)) return err;
+    return (LONG)tt_wcp_cancel(wcp_obj.get(), remove_signaled != 0);
+}
+
 TT_EXPORTS("kernel32", iocp,
     TT_X(CreateIoCompletionPort), TT_X(GetQueuedCompletionStatus), TT_X(GetQueuedCompletionStatusEx), TT_X(PostQueuedCompletionStatus),
     TT_X(SetFileCompletionNotificationModes), TT_X(CancelIoEx), TT_X(CancelIo), TT_X(CancelSynchronousIo),
@@ -1418,6 +1613,10 @@ TT_EXPORTS("ntdll", iocp_nt,
     TT_X(NtCreateIoCompletion), TT_X(NtOpenIoCompletion), TT_X(NtQueryIoCompletion),
     TT_X(NtSetIoCompletion), TT_X(NtSetIoCompletionEx), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx),
     TT_X(NtAllocateReserveObject),
+    TT_X(NtCreateWaitCompletionPacket), TT_X(NtAssociateWaitCompletionPacket), TT_X(NtCancelWaitCompletionPacket),
     { "ZwCancelIoFile", (void *)tt_NtCancelIoFile }, { "ZwCancelIoFileEx", (void *)tt_NtCancelIoFileEx },
     { "ZwOpenIoCompletion", (void *)tt_NtOpenIoCompletion }, { "ZwQueryIoCompletion", (void *)tt_NtQueryIoCompletion },
-    { "ZwSetIoCompletionEx", (void *)tt_NtSetIoCompletionEx }, { "ZwAllocateReserveObject", (void *)tt_NtAllocateReserveObject })
+    { "ZwSetIoCompletionEx", (void *)tt_NtSetIoCompletionEx }, { "ZwAllocateReserveObject", (void *)tt_NtAllocateReserveObject },
+    { "ZwCreateWaitCompletionPacket", (void *)tt_NtCreateWaitCompletionPacket },
+    { "ZwAssociateWaitCompletionPacket", (void *)tt_NtAssociateWaitCompletionPacket },
+    { "ZwCancelWaitCompletionPacket", (void *)tt_NtCancelWaitCompletionPacket })

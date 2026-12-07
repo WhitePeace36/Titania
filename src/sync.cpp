@@ -335,6 +335,10 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
                 *want = (opts & 2) ? granted : tt_dbg_rights(access);
                 return true;
             }
+            if (o->u.custom.kind == TT_WCP_KIND) {
+                *want = (opts & 2) ? granted : tt_wcp_rights(access);
+                return true;
+            }
             /* other custom kinds (SCM, etc.): do not apply keyed-event mapping */
             if (opts & 2) *want = granted;
         }
@@ -651,7 +655,9 @@ void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
     for (const auto &kv : named_index) {
         tt_object *o = kv.second;
         if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0)
-            out.emplace_back(kv.first, o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0);
+            out.emplace_back(kv.first, o->type,
+                             o->type == TT_OBJ_CUSTOM ? o->u.custom.kind
+                                                      : (o->type == TT_OBJ_TIMER && o->u.timer.is_ir_timer ? 1 : 0));
     }
     pthread_mutex_unlock(&named_lock);
 }
@@ -792,12 +798,17 @@ static TT_AI void unlk(uint32_t *l) { if (__atomic_exchange_n(l, 0, __ATOMIC_REL
  * The waiter may have seen its result, ended and been recycled by then (wake_deferred runs after the store, too):
  * tt_thread memory is type-stable (process.cpp tt_thread_unref), so the late wake_seq++ and futex wake land on a
  * live word, a spurious wake for whichever thread uses the memory now; its wait loops on its sequence word. */
+struct tt_wcp;
 static __thread tt_thread *pend_wake[16];
 static __thread int npend_wake;
+static __thread int olock_depth;
+static __thread tt_wcp *pend_wcp_head, *pend_wcp_tail;
+static WINAPI __attribute__((noinline, cold)) void flush_wcp_list(void);
 static WINAPI __attribute__((noinline)) void flush_wakes(void)
 {
     int n = npend_wake; npend_wake = 0;
     for (int i = 0; i < n; i++) ms_futex_wake(&pend_wake[i]->wake_seq, 1);
+    if (olock_depth == 0 && pend_wcp_head) flush_wcp_list();
 }
 /* the thread sleeps in wait_core (wake_sleeping protocol: skip the syscall when it is awake) */
 static TT_AI void wake_deferred(tt_thread *t)
@@ -809,11 +820,12 @@ static TT_AI void wake_deferred(tt_thread *t)
 }
 
 /* the object lock is a no-suspend region: SuspendThread never stops a thread holding one */
-static TT_AI void olock(tt_object *o) { tt_nosuspend_enter(); lk(&o->lock); }
+static TT_AI void olock(tt_object *o) { tt_nosuspend_enter(); olock_depth++; lk(&o->lock); }
 static TT_AI void ounlock(tt_object *o)
 {
     unlk(&o->lock);
-    if (npend_wake) flush_wakes();
+    bool outermost = (--olock_depth == 0);
+    if (__builtin_expect(npend_wake != 0 || (outermost && pend_wcp_head != NULL), 0)) flush_wakes();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
 }
@@ -1010,11 +1022,20 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
     if (result != Q_PENDING || !ok) wake_deferred(th);   /* !ok: contended, it retries under its own ordered locking */
 }
 
+/* WaitCompletionPacket (WCP) entry hooked directly onto a waitable object's wait list
+ * (e->q low bit 1 distinguishes WCP entries from thread tt_wait_q entries). */
+static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e);
+
 /* o (and its page) locked: hand it to its waiters, oldest first */
 static WINAPI void wake_locked(tt_object *o)
 {
     for (tt_wait_entry *e = o->wait_head, *next; e; e = next) {
         next = e->next;   /* e may be unlinked below (only entries of e's own wait block are) */
+        if (__builtin_expect(((uintptr_t)e->q & 1u) != 0, 0)) {
+            wcp_wake_entry_locked(o, e);
+            if (!obj_has_more(o)) break;
+            continue;
+        }
         tt_wait_q *q = e->q;
         if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
         if (q->all) wake_all_try(q, o);
@@ -2010,13 +2031,17 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
     if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_error(e); return NULL; }
     if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return handle_alloc_flags_access(o, flags, tracked_access); }
+    bool is_ir = (type == TT_OBJ_TIMER) && o->u.timer.is_ir_timer;
     tt_object *ex = named_find(name, 0);
-    if (ex && ex->type != type) { tt_object_release(ex); tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (ex && (ex->type != type || (type == TT_OBJ_TIMER && ex->u.timer.is_ir_timer != is_ir))) {
+        tt_object_release(ex); tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL;
+    }
     if (ex) { tt_object_release(o); HANDLE h = handle_alloc_flags_access(ex, flags, tracked_access); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
     bool existed = false; DWORD err = 0;
     tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err);
     tt_object_release(o);
     if (!sh) { tt_set_last_error(err); return NULL; }
+    if (type == TT_OBJ_TIMER && !existed) sh->u.timer.is_ir_timer = is_ir;
     if (!existed) tt_object_created(sh, sa);   /* an existing object keeps its descriptor (this process's view) */
     HANDLE h = handle_alloc_flags_access(sh, flags, tracked_access);
     tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
@@ -2026,7 +2051,9 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
 {
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = named_find(name, 0);
-    if (o && o->type != type) { tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (o && (o->type != type || (type == TT_OBJ_TIMER && o->u.timer.is_ir_timer))) {
+        tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL;
+    }
     if (!o) {
         bool existed; DWORD err = ERROR_FILE_NOT_FOUND;
         o = tt_shobj_named(type, name, NULL, false, &existed, &err);
@@ -2627,8 +2654,9 @@ static void *timer_main(void *)
             else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
                 s->signaled = true;
                 s->fires++;
-                if (s->period > 0) {   /* drift-free: from the previous due time */
-                    s->due += (int64_t)s->period * 1000000;
+                int64_t pns = o->u.timer.period_ns > 0 ? o->u.timer.period_ns : (s->period > 0 ? (int64_t)s->period * 1000000 : 0);
+                if (pns > 0) {   /* drift-free: from the previous due time */
+                    s->due = s->due > INT64_MAX - pns ? INT64_MAX : s->due + pns;
                     /* relative from now on: Windows re-inserts a periodic timer with a relative interval, only its
                      * first expiry follows a clock set (bug: due_ft advanced by the period, so a clock set back by
                      * an hour stalled a running 16 ms timer for that hour) */
@@ -2636,7 +2664,7 @@ static void *timer_main(void *)
                     /* late by a period or more (load, a stopped process): one period after this expiry, as
                      * Windows re-queues it. Bug: due = now, which every holder (this one too) saw due at
                      * once again: a burst of back-to-back expiries */
-                    if (s->due <= now) s->due = now + (int64_t)s->period * 1000000;
+                    if (s->due <= now) s->due = now > INT64_MAX - pns ? INT64_MAX : now + pns;
                 } else s->armed = false;
                 tt_obj_wake_locked(o);
                 fired = true;
@@ -2725,7 +2753,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || o->u.timer.is_ir_timer) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!due || period < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* saturating (bug, audit2 9.10: `now + (-*due) * 100` negated INT64_MIN and wrapped for due times past ~29 years
@@ -2746,6 +2774,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     s->due = when;
     s->due_ft = due_ft;
     s->period = period;
+    o->u.timer.period_ns = 0;
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
@@ -2767,7 +2796,7 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
 static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || o->u.timer.is_ir_timer) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     tt_obj_lock(o.get()); tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
@@ -2778,6 +2807,332 @@ static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
     tt_shobj_notify(o.get());
     tt_obj_unlock(o.get());
     return TRUE;
+}
+
+/* ---- Timer2 / IRTimer helpers (ntdll_obj.cpp) ---- */
+HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access)
+{
+    tt_object *o = tt_object_new(TT_OBJ_TIMER);
+    o->u.timer.st.manual = manual;
+    o->u.timer.is_ir_timer = true;
+    char *n = tt_w2u(name, -1);
+    HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa, timer_rights(access));
+    free(n);
+    return h;
+}
+void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
+{
+    uint32_t seq = tt_clock_set_seq();
+    int64_t now = mono_ns();
+    uint64_t ft = due > 0 ? tt_timer_ft_now() : 0;
+    int64_t when = tt_due_mono_ns(tt_due_100ns(due, ft), now);
+    int64_t due_ft = due > (int64_t)ft ? due : 0;
+    if (due_ft) timer_clock_watch();
+    int64_t period_ns = 0;
+    int32_t period_ms = 0;
+    if (period_100ns > 0) {
+        period_ns = period_100ns >= (INT64_MAX / 2) / 100 ? (INT64_MAX / 2) : period_100ns * 100;
+        int64_t ms = period_100ns / 10000;
+        if (!ms) ms = 1;
+        period_ms = ms > INT32_MAX ? INT32_MAX : (int32_t)ms;
+    }
+    tt_obj_lock(o); tt_shobj_lock(o);
+    tt_timer_state *s = tt_tms(o);
+    s->signaled = false;
+    s->armed = true;
+    s->gen++;
+    s->due = when;
+    s->due_ft = due_ft;
+    s->period = period_ms;
+    o->u.timer.period_ns = period_ns;
+    o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; o->u.timer.apc_thread = NULL;
+    o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
+    timer_sched_locked(o);
+    if (due_ft && tt_clock_set_seq() != seq) {
+        s->due = tt_due_mono_ns(tt_due_100ns(due_ft, tt_timer_ft_now()), mono_ns());
+        timer_sched_locked(o);
+    }
+    tt_shobj_unlock(o);
+    tt_shobj_notify(o);
+    tt_obj_unlock(o);
+}
+void tt_timer2_cancel(tt_object *o)
+{
+    tt_obj_lock(o); tt_shobj_lock(o);
+    tt_timer_state *s = tt_tms(o);
+    s->armed = false;
+    s->gen++;
+    o->u.timer.period_ns = 0;
+    timer_sched_locked(o);
+    tt_shobj_unlock(o);
+    tt_shobj_notify(o);
+    tt_obj_unlock(o);
+}
+
+/* ---- WaitCompletionPacket (WCP) core (iocp.cpp Nt*WaitCompletionPacket) ---- */
+enum { WCP_IDLE = 0, WCP_WAITING = 1, WCP_FIRING = 2, WCP_QUEUED = 3, WCP_CANCELLING = 4 };
+struct tt_wcp {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int refs = 1;
+    uint32_t state = WCP_IDLE;
+    tt_object *owner_obj = nullptr;
+    bool (*last_close_cb)(tt_object *) = nullptr;
+    tt_object *target = nullptr;
+    tt_object *iocp = nullptr;
+    ULONG_PTR key = 0;
+    void *apc = nullptr;
+    NTSTATUS status = 0;
+    ULONG_PTR info = 0;
+    uint64_t queued_tag = 0;
+    tt_wait_entry wait_ent{};
+    tt_wcp *pend_next = nullptr;
+    ~tt_wcp() { pthread_mutex_destroy(&lock); }
+};
+static uint64_t g_wcp_tag_seq;
+
+static void wcp_release(tt_wcp *w)
+{
+    if (w && __atomic_sub_fetch(&w->refs, 1, __ATOMIC_ACQ_REL) == 0) delete w;
+}
+static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e)
+{
+    tt_wcp *w = (tt_wcp *)((uintptr_t)e->q & ~(uintptr_t)1u);
+    if (!obj_signaled(o, 0)) return;
+    uint32_t exp = WCP_WAITING;
+    if (!__atomic_compare_exchange_n(&w->state, &exp, (uint32_t)WCP_FIRING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    satisfy(o, 0, NULL);
+    entry_unlink(o, e);
+    w->pend_next = NULL;
+    if (pend_wcp_tail) pend_wcp_tail->pend_next = w;
+    else pend_wcp_head = w;
+    pend_wcp_tail = w;
+}
+static WINAPI __attribute__((noinline, cold)) void flush_wcp_list(void)
+{
+    tt_wcp *list = pend_wcp_head;
+    pend_wcp_head = pend_wcp_tail = NULL;
+    while (list) {
+        tt_wcp *w = list;
+        list = w->pend_next;
+        w->pend_next = NULL;
+        tt_object *iocp = w->iocp;
+        tt_object *target = w->target;
+        ULONG_PTR key = w->key;
+        void *apc = w->apc;
+        NTSTATUS st = w->status;
+        ULONG_PTR info = w->info;
+        uint64_t tag = __atomic_add_fetch(&g_wcp_tag_seq, 1, __ATOMIC_RELAXED);
+        bool in_ring = iocp ? tt_iocp_post_wcp(iocp, key, apc, (DWORD)st, info, tag) : false;
+        pthread_mutex_lock(&w->lock);
+        w->target = nullptr;
+        if (in_ring) {
+            w->queued_tag = tag;
+            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_RELEASE);
+            iocp = nullptr;   /* ownership stays in w->iocp */
+        } else {
+            w->iocp = nullptr;
+            w->queued_tag = 0;
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&w->lock);
+        tt_futex_wake(&w->state, INT32_MAX);
+        if (target) tt_object_release(target);
+        if (iocp) tt_object_release(iocp);
+        wcp_release(w);   /* drop wait-list / deferred-delivery ref */
+    }
+}
+static NTSTATUS wcp_cancel_impl(tt_wcp *w, bool remove_signaled, bool closing)
+{
+    for (;;) {
+        pthread_mutex_lock(&w->lock);
+        uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+        if (st == WCP_FIRING) {
+            pthread_mutex_unlock(&w->lock);
+            tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
+            continue;
+        }
+        if (st == WCP_IDLE) {
+            pthread_mutex_unlock(&w->lock);
+            return (NTSTATUS)0xC0000120;   /* STATUS_CANCELLED */
+        }
+        if (st == WCP_WAITING) {
+            uint32_t exp = WCP_WAITING;
+            if (!__atomic_compare_exchange_n(&w->state, &exp, (uint32_t)WCP_CANCELLING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&w->lock);
+                continue;
+            }
+            tt_object *target = w->target;
+            tt_object *iocp = w->iocp;
+            bool drop_wait_ref = false;
+            if (target) {
+                olock(target);
+                if (w->wait_ent.linked) {
+                    entry_unlink(target, &w->wait_ent);
+                    drop_wait_ref = true;
+                }
+                ounlock(target);
+            }
+            w->target = nullptr;
+            w->iocp = nullptr;
+            w->queued_tag = 0;
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&w->lock);
+            if (target) tt_object_release(target);
+            if (iocp) tt_object_release(iocp);
+            if (drop_wait_ref) wcp_release(w);
+            return 0;   /* STATUS_SUCCESS */
+        }
+        if (st == WCP_QUEUED) {
+            tt_object *iocp = w->iocp;
+            uint64_t tag = w->queued_tag;
+            if (closing) {
+                w->iocp = nullptr;
+                w->queued_tag = 0;
+                __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&w->lock);
+                if (iocp) tt_object_release(iocp);
+                return 0;
+            }
+            int qr = iocp ? tt_iocp_wcp_queue_op(iocp, tag, remove_signaled) : 0;
+            if (qr == 1) {
+                w->iocp = nullptr;
+                w->queued_tag = 0;
+                __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&w->lock);
+                if (iocp) tt_object_release(iocp);
+                return 0;   /* STATUS_SUCCESS: removed signaled packet */
+            }
+            if (qr == 2) {
+                pthread_mutex_unlock(&w->lock);
+                return (NTSTATUS)0x00000103;   /* STATUS_PENDING: queued and not removed */
+            }
+            /* qr == 0: already dequeued by NtRemoveIoCompletion */
+            w->iocp = nullptr;
+            w->queued_tag = 0;
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&w->lock);
+            if (iocp) tt_object_release(iocp);
+            return (NTSTATUS)0xC0000120;   /* STATUS_CANCELLED: no longer associated */
+        }
+        pthread_mutex_unlock(&w->lock);
+        return (NTSTATUS)0xC0000120;
+    }
+}
+static void wcp_last_close(void *p)
+{
+    tt_wcp *w = (tt_wcp *)p;
+    if (!w) return;
+    if (w->last_close_cb && !w->last_close_cb(w->owner_obj)) return;
+    wcp_cancel_impl(w, false, true);
+}
+static void wcp_destroy(void *p) { wcp_release((tt_wcp *)p); }
+
+DWORD tt_wcp_rights(DWORD access)
+{
+    return map_sync_access(access, 0x00020001u, 0x00020001u, 0x00020000u, 0x000F0001u);
+}
+tt_object *tt_wcp_object_new(void)
+{
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return nullptr;
+    tt_wcp *w = new tt_wcp();
+    w->owner_obj = o;
+    o->u.custom.kind = TT_WCP_KIND;
+    o->u.custom.data = w;
+    o->u.custom.destroy = wcp_destroy;
+    o->u.custom.last_close = wcp_last_close;
+    return o;
+}
+void tt_wcp_set_last_close_cb(tt_object *o, bool (*cb)(tt_object *))
+{
+    if (o && o->type == TT_OBJ_CUSTOM && o->u.custom.kind == TT_WCP_KIND && o->u.custom.data)
+        ((tt_wcp *)o->u.custom.data)->last_close_cb = cb;
+}
+NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj,
+                          ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled)
+{
+    tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
+    if (!w) return (NTSTATUS)0xC0000008;
+    if (target_obj && __builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0))
+        tt_sock_ev_flush(target_obj);
+    tt_object *stale_iocp = nullptr;
+    for (;;) {
+        pthread_mutex_lock(&w->lock);
+        uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+        if (st == WCP_FIRING) {
+            pthread_mutex_unlock(&w->lock);
+            tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
+            continue;
+        }
+        if (st == WCP_WAITING || st == WCP_CANCELLING) {
+            pthread_mutex_unlock(&w->lock);
+            return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER: already associated */
+        }
+        if (st == WCP_QUEUED) {
+            int qr = w->iocp ? tt_iocp_wcp_queue_op(w->iocp, w->queued_tag, false) : 0;
+            if (qr == 2) {
+                pthread_mutex_unlock(&w->lock);
+                return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER: packet still queued in IOCP */
+            }
+            stale_iocp = w->iocp;
+            w->iocp = nullptr;
+            w->queued_tag = 0;
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+        }
+        break;
+    }
+    if (!target_obj) {
+        /* Current-process pseudo handle (-1): never signals while process runs, cancellable */
+        __atomic_add_fetch(&iocp_obj->refs, 1, __ATOMIC_ACQ_REL);
+        w->target = nullptr;
+        w->iocp = iocp_obj;
+        w->key = key; w->apc = apc; w->status = status; w->info = info;
+        w->queued_tag = 0;
+        __atomic_store_n(&w->state, (uint32_t)WCP_WAITING, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&w->lock);
+        if (stale_iocp) tt_object_release(stale_iocp);
+        *already_signaled = false;
+        return 0;
+    }
+    bool signaled_now = false;
+    olock(target_obj); plock(target_obj);
+    if (obj_signaled(target_obj, 0)) {
+        satisfy(target_obj, 0, NULL);
+        signaled_now = true;
+    } else {
+        __atomic_add_fetch(&target_obj->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&iocp_obj->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&w->refs, 1, __ATOMIC_ACQ_REL);
+        w->target = target_obj;
+        w->iocp = iocp_obj;
+        w->key = key; w->apc = apc; w->status = status; w->info = info;
+        w->queued_tag = 0;
+        w->wait_ent = {};
+        w->wait_ent.q = (tt_wait_q *)((uintptr_t)w | 1u);
+        __atomic_store_n(&w->state, (uint32_t)WCP_WAITING, __ATOMIC_RELEASE);
+        entry_link(target_obj, &w->wait_ent);
+    }
+    punlock(target_obj);
+    if (signaled_now && target_obj->sh) ms_page_notify(target_obj);
+    ounlock(target_obj);
+    pthread_mutex_unlock(&w->lock);
+    if (stale_iocp) tt_object_release(stale_iocp);
+    if (signaled_now) {
+        tt_iocp_post(iocp_obj, key, apc, (DWORD)status, info);
+        *already_signaled = true;
+        return 0;
+    }
+    if (__builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0))
+        tt_sock_ev_flush(target_obj);
+    *already_signaled = false;
+    return 0;
+}
+NTSTATUS tt_wcp_cancel(tt_object *wcp_obj, bool remove_signaled)
+{
+    tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
+    if (!w) return (NTSTATUS)0xC0000008;
+    return wcp_cancel_impl(w, remove_signaled, false);
 }
 
 /* ------------------------------------------------------------------ CRITICAL_SECTION */

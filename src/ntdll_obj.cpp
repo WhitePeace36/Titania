@@ -562,7 +562,7 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
     case TT_OBJ_EVENT: return u"Event";
     case TT_OBJ_MUTEX: return u"Mutant";
     case TT_OBJ_SEMAPHORE: return u"Semaphore";
-    case TT_OBJ_TIMER: return u"Timer";
+    case TT_OBJ_TIMER: return custom_kind == 1 ? u"IRTimer" : u"Timer";
     case TT_OBJ_MAPPING: return u"Section";
     case TT_OBJ_IOCP: return u"IoCompletion";
     case TT_OBJ_CUSTOM:
@@ -571,6 +571,7 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == DIR_KIND) return u"Directory";
         if (custom_kind == SYMLINK_KIND) return u"SymbolicLink";
         if (custom_kind == 0x4E544442) return u"DebugObject";
+        if (custom_kind == TT_WCP_KIND) return u"WaitCompletionPacket";
         return u"Object";
     default: return u"Object";
     }
@@ -1543,6 +1544,7 @@ static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, v
     KeepLastError keep;
     tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
+    if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     if (period < 0) return ST_INVALID_PARAMETER;
@@ -1560,6 +1562,7 @@ static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
+    if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     API(cwt, "kernel32", CancelWaitableTimer, BOOL (WINAPI *CancelWaitableTimer_t)(HANDLE));
@@ -1577,6 +1580,7 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
+    if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
@@ -1588,6 +1592,86 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     struct { LONGLONG RemainingTime; BOOLEAN TimerState; BYTE pad[7]; } ti = { left > 0 ? left : 0, (BOOLEAN)sig, {} };
     memcpy(buf, &ti, sizeof ti);
     if (ret) { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); }
+    return ST_SUCCESS;
+}
+
+/* ---- Timer2 / IRTimer syscalls (Windows 10 ntdll) ---- */
+struct T2_SET_PARAMETERS_ { ULONG Version; ULONG Reserved; LONGLONG NoWakeTolerance; };
+struct T2_CANCEL_PARAMETERS_ { ULONG Version; ULONG Reserved; };
+static_assert(sizeof(T2_SET_PARAMETERS_) == 16, "T2_SET_PARAMETERS size");
+static_assert(sizeof(T2_CANCEL_PARAMETERS_) == 8, "T2_CANCEL_PARAMETERS size");
+
+static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa, ULONG attrs, ACCESS_MASK access)
+{
+    KeepLastError keep;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (reserved1 != NULL) return ST_INVALID_PARAMETER;
+    /* Valid Attributes: Notification(0) / Synchronization(0x1), TIMER_NO_WAKE(0x4), TIMER_HIGH_RESOLUTION(0x8);
+     * TIMER_NO_WAKE and TIMER_HIGH_RESOLUTION are mutually exclusive on Windows 10. */
+    if ((attrs & ~0xDu) || ((attrs & 0xCu) == 0xCu)) return ST_INVALID_PARAMETER;
+    std::u16string n; OA oa_copy = {};
+    if (oa) {
+        if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (oa_copy.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+        NTSTATUS st = object_name(oa, n, false, &oa_copy);
+        if (st) return st;
+        if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    }
+    SA sa = sa_of(oa ? &oa_copy : nullptr);
+    bool manual = (attrs & 0x1u) == 0;   /* 0 = Notification (manual-reset), 1 = Synchronization (auto-reset) */
+    HANDLE h = tt_timer2_create(&sa, manual, wname(n), access);
+    return created(h, oa ? &oa_copy : nullptr, out);
+}
+static WINAPI NTSTATUS tt_NtCreateTimer2(HANDLE *out, void *reserved1, const OA *oa, ULONG attrs, ACCESS_MASK access)
+{
+    NTSTATUS st = nt_create_timer2_impl(out, reserved1, oa, attrs, access);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer2", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
+static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, ACCESS_MASK access, ULONG attrs)
+{
+    return nt_create_timer2_impl(out, NULL, NULL, attrs, access);
+}
+static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGLONG *period, const T2_SET_PARAMETERS_ *params)
+{
+    int64_t due_val = 0, period_val = 0;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
+    if (period && !tt_probe_read_i64(period, &period_val, &st)) return st;
+    if (params) {
+        if (!obj_probe_read_range(params, sizeof *params, &st)) return st;
+        T2_SET_PARAMETERS_ p;
+        memcpy(&p, params, sizeof p);
+        if (p.Version != 0 || p.Reserved != 0) return ST_INVALID_PARAMETER;
+    }
+    if (period_val < 0) return ST_INVALID_PARAMETER;
+    tt::Ref r;
+    st = typed(h, TT_OBJ_TIMER, r);
+    if (st) return st;
+    if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    tt_timer2_set(r.get(), due_val, period_val);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *params)
+{
+    NTSTATUS st = 0;
+    if (params) {
+        if (!obj_probe_read_range(params, sizeof *params, &st)) return st;
+        T2_CANCEL_PARAMETERS_ p;
+        memcpy(&p, params, sizeof p);
+        if (p.Version != 0 || p.Reserved != 0) return ST_INVALID_PARAMETER;
+    }
+    tt::Ref r;
+    st = typed(h, TT_OBJ_TIMER, r);
+    if (st) return st;
+    if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    tt_timer2_cancel(r.get());
     return ST_SUCCESS;
 }
 
@@ -1942,7 +2026,8 @@ TT_EXPORTS("ntdll", ntdll_obj,
     TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
     TT_X(NtPulseEvent), TT_X(NtSetEventBoostPriority), TT_X(NtQueryEvent), TT_X(NtCreateMutant), TT_X(NtOpenMutant), TT_X(NtReleaseMutant),
     TT_X(NtQueryMutant), TT_X(NtCreateSemaphore), TT_X(NtOpenSemaphore), TT_X(NtReleaseSemaphore), TT_X(NtQuerySemaphore),
-    TT_X(NtCreateTimer), TT_X(NtOpenTimer), TT_X(NtSetTimer), TT_X(NtCancelTimer), TT_X(NtQueryTimer), TT_X(NtSignalAndWaitForSingleObject),
+    TT_X(NtCreateTimer), TT_X(NtOpenTimer), TT_X(NtSetTimer), TT_X(NtCancelTimer), TT_X(NtQueryTimer),
+    TT_X(NtCreateTimer2), TT_X(NtCreateIRTimer), TT_X(NtSetTimer2), TT_X(NtCancelTimer2), TT_X(NtSignalAndWaitForSingleObject),
     TT_X(NtCreateKeyedEvent), TT_X(NtOpenKeyedEvent), TT_X(NtWaitForKeyedEvent), TT_X(NtReleaseKeyedEvent),
     TT_X(NtAlertThreadByThreadId), TT_X(NtWaitForAlertByThreadId),
     { "ZwCreateDirectoryObject", (void *)tt_NtCreateDirectoryObject },
@@ -1958,6 +2043,8 @@ TT_EXPORTS("ntdll", ntdll_obj,
     { "ZwOpenSemaphore", (void *)tt_NtOpenSemaphore }, { "ZwReleaseSemaphore", (void *)tt_NtReleaseSemaphore },
     { "ZwQuerySemaphore", (void *)tt_NtQuerySemaphore }, { "ZwCreateTimer", (void *)tt_NtCreateTimer }, { "ZwOpenTimer", (void *)tt_NtOpenTimer },
     { "ZwSetTimer", (void *)tt_NtSetTimer }, { "ZwCancelTimer", (void *)tt_NtCancelTimer }, { "ZwQueryTimer", (void *)tt_NtQueryTimer },
+    { "ZwCreateTimer2", (void *)tt_NtCreateTimer2 }, { "ZwCreateIRTimer", (void *)tt_NtCreateIRTimer },
+    { "ZwSetTimer2", (void *)tt_NtSetTimer2 }, { "ZwCancelTimer2", (void *)tt_NtCancelTimer2 },
     { "ZwSignalAndWaitForSingleObject", (void *)tt_NtSignalAndWaitForSingleObject }, { "ZwCreateKeyedEvent", (void *)tt_NtCreateKeyedEvent },
     { "ZwOpenKeyedEvent", (void *)tt_NtOpenKeyedEvent }, { "ZwWaitForKeyedEvent", (void *)tt_NtWaitForKeyedEvent },
     { "ZwReleaseKeyedEvent", (void *)tt_NtReleaseKeyedEvent })

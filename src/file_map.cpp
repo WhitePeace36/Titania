@@ -365,15 +365,16 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
      * map_view). Bug: an offset on a page but off the granularity was mapped, an offset past the end made a size of
      * 2^64 - x with a view size of 0, and a view past the end of the section was mapped: touching it beyond the
      * file's last page took the program down (SIGBUS). (Pagefile-backed sections round up to pages.) */
+    uint64_t sec_size = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     if (!(o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */)) {
         if (off & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
-        uint64_t total = o->u.mapping.size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
+        uint64_t total = sec_size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
         if ((uint64_t)off >= total || (n && ((uint64_t)n > limit - (uint64_t)off))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     }
     if (!n) {
         /* the rest of the section: more than the address space holds (a 32-bit program, a section past 4 GiB) is
          * ERROR_NOT_ENOUGH_MEMORY (bug: the size was cut to its low 32 bits, a smaller view than asked) */
-        uint64_t rest = o->u.mapping.size - (uint64_t)off;
+        uint64_t rest = sec_size - (uint64_t)off;
         if (rest > (uint64_t)(SIZE_MAX - 0xFFFF)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         n = (SIZE_T)rest;
     }

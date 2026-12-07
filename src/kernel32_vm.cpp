@@ -912,6 +912,27 @@ void *tt_memory_section_new(uint64_t size)
     *s = (rsec){ pages, bits, 1, 1, false };
     return s;
 }
+bool tt_memory_section_extend(void *sec, uint64_t new_size)
+{
+    if (!sec) return true;
+    mem_lock_enter();
+    rsec *s = (rsec *)sec;
+    uint64_t pages = (new_size + 0xFFF) >> 12;
+    if (pages > s->pages) {
+        uint64_t old_words = (s->pages + 63) >> 6;
+        uint64_t new_words = (pages + 63) >> 6;
+        if (new_words > SIZE_MAX / 8 - 1) { mem_lock_leave(); return false; }
+        if (new_words > old_words) {
+            uint64_t *nb = (uint64_t *)realloc(s->bits, (size_t)(new_words + 1) * 8);
+            if (!nb) { mem_lock_leave(); return false; }
+            memset(nb + old_words, 0, (size_t)(new_words - old_words + 1) * 8);
+            s->bits = nb;
+        }
+        s->pages = pages;
+    }
+    mem_lock_leave();
+    return true;
+}
 static void rsec_put_locked(rsec *s) { if (s && !--s->refs) { free(s->bits); free(s); } }
 void tt_memory_section_put(void *sec)
 {
