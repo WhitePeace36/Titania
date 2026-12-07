@@ -6605,9 +6605,9 @@ WINAPI DWORD tt_pSetupMakeSurePathExists(const WCHAR *full_spec)
     ustr p;
     if (!full_spec || !probe_wstr_in(full_spec, p) || p.empty()) return ERR_INVALID_PARAMETER;
     p = full_path(p);
+    if (!in_drive_c(p)) return ERR_ACCESS_DENIED;
     ustr d = dir_of(p);
-    if (d.empty()) return 0;
-    if (!in_drive_c(d)) return ERR_ACCESS_DENIED;
+    if (d.empty() || (d.size() == 2 && d[1] == u':')) return 0;
     if (!make_dirs(d)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
     return 0;
 }
@@ -6627,8 +6627,11 @@ WINAPI DWORD tt_DelimStringToMultiSz(WCHAR *str, DWORD str_size, WCHAR delim)
         DWORD tok_start = r;
         while (r < in_len && str[r] != delim) r++;
         DWORD tok_len = r - tok_start;
-        /* Need room for token + token NUL + final list NUL (tok_len + 2) */
-        if (tok_len > str_size - 2 - w) return 0;
+        /* Need room for token + token NUL + final list NUL (w + tok_len + 2 <= str_size) */
+        if (w > str_size - 2 || tok_len > str_size - 2 - w) {
+            if (w < str_size) str[w] = 0;
+            return 0;
+        }
         if (w != tok_start) memmove(str + w, str + tok_start, (size_t)tok_len * sizeof(WCHAR));
         w += tok_len;
         str[w++] = 0;

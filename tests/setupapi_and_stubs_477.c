@@ -698,14 +698,29 @@ static void test_cm_and_setup_inf_apis(HMODULE sa)
         WCHAR tiny[2] = { L'a', 0 };
         CHECK(pDsm(tiny, 1, L';') == 0, "DelimStringToMultiSz rejects size < 2");
         CHECK(pDsm(tiny, 2, L';') == 0, "DelimStringToMultiSz rejects buffer too small for double-NUL");
+
+        /* R2-H1: unsigned-underflow canary test (token 1 leaves w == str_size - 1, token 2 must NOT OOB write) */
+        struct {
+            WCHAR buf[5];
+            WCHAR canary[4];
+        } uflow = { { L'a', L'b', L'c', L';', L'd' }, { 0xCAFE, 0xCAFE, 0xCAFE, 0xCAFE } };
+        CHECK(pDsm(uflow.buf, 5, L';') == 0 &&
+              uflow.canary[0] == 0xCAFE && uflow.canary[1] == 0xCAFE &&
+              uflow.canary[2] == 0xCAFE && uflow.canary[3] == 0xCAFE &&
+              uflow.buf[4] == 0,
+              "DelimStringToMultiSz prevents unsigned underflow OOB write");
     }
 
-    /* M1: pSetupMakeSurePathExists normalizes forward slashes and denies Z:\ host writes */
+    /* M1 + R2-L1: pSetupMakeSurePathExists normalizes forward slashes, allows C:\foo.txt, denies Z:\ host writes */
     typedef DWORD (WINAPI *mspe_t)(const WCHAR *);
     mspe_t pMspe = (mspe_t)GetProcAddress(sa, "pSetupMakeSurePathExists");
     if (pMspe) {
         CHECK(pMspe(L"Z:\\tmp\\must_not_create_477\\f.txt") == ERROR_ACCESS_DENIED,
               "pSetupMakeSurePathExists denies Z:\\ write");
+        CHECK(pMspe(L"Z:\\foo.txt") == ERROR_ACCESS_DENIED,
+              "pSetupMakeSurePathExists denies Z:\\foo.txt");
+        CHECK(pMspe(L"C:\\foo.txt") == 0,
+              "pSetupMakeSurePathExists allows root-level C:\\foo.txt");
         CHECK(pMspe(L"C:/windows/temp/mspe_477_fwd/sub/file.txt") == 0,
               "pSetupMakeSurePathExists handles forward slashes on C:");
         DWORD attr = GetFileAttributesW(L"C:\\windows\\temp\\mspe_477_fwd\\sub");
