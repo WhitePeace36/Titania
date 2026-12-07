@@ -2029,7 +2029,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
     pthread_cond_broadcast(&r->cv);
     return !r->lost;
 }
-bool drain(rswap *r, int timeout_ms)
+bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
 {
     bool got = false;
     if (!drain_nonblock(r, &got)) return false;
@@ -2038,6 +2038,9 @@ bool drain(rswap *r, int timeout_ms)
     {
         tt::ScopedLock l(r->mu);
         if (r->lost) return false;
+        if (stop_if_free) {
+            for (const rimage &i : r->images) if (i.free_) return true;
+        }
         if (r->polling || r->reading) {
             if (timeout_ms < 0) pthread_cond_wait(&r->cv, &r->mu);
             else {
@@ -2102,7 +2105,7 @@ bool sync_wait(rswap *r, int timeout_ms)
         }
         evfd = r->evfd;
     }
-    if (!n) return drain(r, timeout_ms);   /* every image is with the application or the owner's queue */
+    if (!n) return drain(r, timeout_ms, true);   /* every image is with the application or the owner's queue */
     if (evfd >= 0) {
         pollfd p[2] = { { r->sock, POLLIN, 0 }, { evfd, POLLIN, 0 } };
         int k; do k = poll(p, 2, timeout_ms); while (k < 0 && errno == EINTR);
@@ -2277,7 +2280,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             asked = spent;
         }
         if (tt_debug > 1) TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
-        if (!(r->sync ? sync_wait(r, ms) : drain(r, ms))) return VK_ERROR_SURFACE_LOST_KHR;
+        if (!(r->sync ? sync_wait(r, ms) : drain(r, ms, true))) return VK_ERROR_SURFACE_LOST_KHR;
         if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
             tt::ScopedLock l(r->mu);
             r->lost = true; pthread_cond_broadcast(&r->cv);
@@ -3049,7 +3052,11 @@ int tt_xp_test(HWND hwnd, int what)
             tt_xp_send(sv[1], &mp41, sizeof mp41, -1);
             pthread_join(tw1, NULL);
             pthread_join(tw2, NULL);
-            if (w1.res == VK_SUCCESS && w2.res == VK_SUCCESS && s->images[0].free_) r |= 0x400;
+            /* stop_if_free must return immediately when an image is already free_ and socket is empty */
+            uint64_t df0 = clock_ns(CLOCK_MONOTONIC);
+            bool df_ok = drain(s, 200, true);
+            uint64_t df_dt = clock_ns(CLOCK_MONOTONIC) - df0;
+            if (w1.res == VK_SUCCESS && w2.res == VK_SUCCESS && s->images[0].free_ && df_ok && df_dt < 50000000ull) r |= 0x400;
         }
 
         /* bit 9 (0x200): channel loss wakes blocked vkWaitForPresentKHR -> VK_ERROR_SURFACE_LOST_KHR,

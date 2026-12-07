@@ -1320,14 +1320,19 @@ void *channel_thread(void *arg)
             post(c, sm);
             c->told = true;
         }
+        bool broken = c->broken;
         tt_wl_unlock();
+        if (broken) break;
         tt_xp_msg m; int fd;
         ssize_t n = tt_xp_recv(c->sock, &m, sizeof m, &fd, 50);
         if (n == 0) {
-            if (!chan_alive(c) || (c->ctl && c->broken)) break;   /* an embed channel replaced by a newer one goes too */
+            if (!chan_alive(c)) break;
+            tt_wl_lock(); broken = c->broken; tt_wl_unlock();
+            if (broken) break;   /* broken swapchain or replaced embed channel: close socket promptly */
             continue;
         }
-        if (n != (ssize_t)sizeof m || c->broken) { if (fd >= 0) close(fd); break; }
+        tt_wl_lock(); broken = c->broken; tt_wl_unlock();
+        if (n != (ssize_t)sizeof m || broken) { if (fd >= 0) close(fd); break; }
         if (!chan_alive(c)) { if (fd >= 0) close(fd); break; }   /* the window is gone: the presenter sees the channel close */
         if (c->ctl && embed_message(c, m)) { if (fd >= 0) close(fd); continue; }
         /* the control channel takes no file from the child's process (review 104b H1: a memfd that the
