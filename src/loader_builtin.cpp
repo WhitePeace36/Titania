@@ -148,6 +148,12 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* Topic 489: P1/P2/P3 COM class satellites (all isolated) */
     { "ddrawex", "ddrawex" }, { "msxml", "msxml" }, { "adsldp", "adsldp" },
     { "comsvcs", "comsvcs" }, { "packager", "packager" },
+    /* Topic 490: P4 COM class closure (17 isolated DLLs) */
+    { "dxdiagn", "dxdiagn" }, { "gameux", "gameux" }, { "wuapi", "wuapi" }, { "msado15", "msado15" },
+    { "oledb32", "oledb32" }, { "msdasql", "msdasql" }, { "dhtmled.ocx", "dhtmled.ocx" },
+    { "msvdsp", "msvdsp" }, { "mfwmaaec", "mfwmaaec" }, { "msttsengine", "msttsengine" },
+    { "objsel", "objsel" }, { "rtscom", "rtscom" }, { "msident", "msident" },
+    { "dsuiext", "dsuiext" }, { "mmcndmgr", "mmcndmgr" }, { "sapi", "sapi" }, { "dx8vb", "dx8vb" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

@@ -1804,6 +1804,7 @@ run "p2_2_web_mshtml_487 (all 45 unique mshtml/urlmon/iertutil/ieframe COM class
 run "p2_2_web_xml_script_486 (59 P2-2 web/XML/scripting COM classes across 11 DLLs: scrrun, wshom, vbscript, jscript, msscript, msxml3/6, itss, hhctrl, scrobj, infosoft)" "P2_2_WEB_XML_SCRIPT_486 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_2_web_xml_script_486.exe
 run "p1_game_core_stub_burn_491 (P1-2/3/4 100% functions + P1-8 game-core stub burn + P2-1 launcher-UI missing functions)" "P1_GAME_CORE_STUB_BURN_491 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_AUDIO=null TITANIA_STRICT=1 ../titania p1_game_core_stub_burn_491.exe
 run "p123_com_classes_489 (all 29 remaining non-WinRT P1/P2/P3 COM classes across 11 DLLs: ddrawex, winhttp, dpnet, msxml, msi, activeds, adsldp, ole32, oleaut32, comsvcs, packager)" "P123_COM_CLASSES_489 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p123_com_classes_489.exe
+run "p4_com_classes_490 (all 46 P4 non-WinRT COM classes across 17 isolated DLLs: dxdiagn, gameux, wuapi, msado15, oledb32, msdasql, dhtmled.ocx, msvdsp, mfwmaaec, msttsengine, objsel, rtscom, msident, dsuiext, mmcndmgr, sapi, dx8vb)" "P4_COM_CLASSES_490 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p4_com_classes_490.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

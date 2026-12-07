@@ -111,6 +111,9 @@ const char *const image_dlls[] = {
     "uianimation", "directmanipulation", "msimtf", "browseui", "explorerframe", "thumbcache",
     "msctfp", "tiptsf",
     "ddrawex", "msxml", "adsldp", "comsvcs", "packager",
+    "dxdiagn", "gameux", "wuapi", "msado15", "oledb32", "msdasql", "dhtmled.ocx",
+    "msvdsp", "mfwmaaec", "msttsengine", "objsel", "rtscom", "msident", "dsuiext",
+    "mmcndmgr", "sapi", "dx8vb",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };

@@ -1,0 +1,8470 @@
+/*
+ * p4_com_classes: All 46 remaining non-WinRT P4 COM classes across 17 isolated DLLs:
+ *   - dxdiagn (1):      DxDiagProvider (IDxDiagProvider + real IDxDiagContainer system tree)
+ *   - gameux (2):       GameExplorer (IGameExplorer/IGameExplorer2), GameStatistics (IGameStatisticsMgr/IGameStatistics)
+ *   - wuapi (5):        AutomaticUpdates, SystemInformation, UpdateInstaller, UpdateSession, WindowsUpdateAgentInfo
+ *   - msado15 (6):      Connection, Command, Parameter, Record, Recordset, Stream (real in-memory binary/text stream)
+ *   - oledb32 (5):      DataLinks, MSDAINITIALIZE, OLEDB_CONVERSIONLIBRARY, OLEDB_EXTENDEDERRORINFO, OLEDB_ROWPOSITIONLIBRARY
+ *   - msdasql (2):      MSDASQL, MSDASQLEnumerator
+ *   - dhtmled.ocx (2):  DHTMLEdit, DHTMLSafe
+ *   - msvdsp (2):       CColorControlDmo, CFrameRateConvertDmo (IMediaObject + IMFTransform)
+ *   - mfwmaaec (1):     CWMAudioAEC (IMediaObject + IMFTransform)
+ *   - msttsengine (1):  TTSEngineCom (ISpTTSEngine + ISpObjectWithToken)
+ *   - objsel (1):       DsObjectPicker (IDsObjectPicker)
+ *   - rtscom (1):       RealTimeStylus (IRealTimeStylus)
+ *   - msident (1):      UserIdentityManager (IUserIdentityManager + IEnumUserIdentity + IUserIdentity)
+ *   - dsuiext (1):      DisplaySpecifier (IDsDisplaySpecifier)
+ *   - mmcndmgr (1):     MMCVersionInfo (IMMCVersionInfo)
+ *   - sapi (12):        SpDataKey, SpFileStream, SpMMAudioEnum, SpMMAudioIn, SpMMAudioOut, SpObjectToken,
+ *                       SpObjectTokenCategory, SpObjectTokenEnum, SpResourceManager, SpSharedRecognizer, SpStream, SpVoice
+ *   - dx8vb (2):        D3DX8 (ID3DX8), DirectX8 (IDirectX8)
+ *
+ * All COM interfaces and concrete classes live inside `namespace tt_p4_com` (never anonymous
+ * namespace), have no virtual destructors, use atomic reference counting, use embedded tear-offs
+ * preserving canonical IUnknown identity, never hold mutexes across guest COM calls, and probe
+ * all guest pointers with tt_mem_readable/tt_mem_writable/tt_safe_cstrnlen/tt_safe_cwcsnlen.
+ */
+#include "titania.h"
+#include "com.h"
+#include "oleauto.h"
+#include <pthread.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+
+namespace tt_p4_com {
+
+using tt::IUnknown;
+
+/* ================================================================== Constants & HRESULTs */
+
+static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_  = (HRESULT)0x80040111;
+static constexpr HRESULT CO_E_NOTINITIALIZED_        = (HRESULT)0x800401F0;
+static constexpr HRESULT E_UNEXPECTED_               = (HRESULT)0x8000FFFF;
+static constexpr HRESULT E_ACCESSDENIED_             = (HRESULT)0x80070005;
+static constexpr HRESULT E_BOUNDS_                   = (HRESULT)0x8000000B;
+static constexpr HRESULT DXDIAG_E_INSUFFICIENT_BUF_  = (HRESULT)0x8007007A;
+static constexpr HRESULT STG_E_INVALIDFUNCTION_      = (HRESULT)0x80030001;
+static constexpr HRESULT STG_E_FILENOTFOUND_         = (HRESULT)0x80030002;
+static constexpr HRESULT STG_E_SEEKERROR_            = (HRESULT)0x80030019;
+static constexpr HRESULT STG_E_INVALIDPOINTER_       = (HRESULT)0x80030009;
+static constexpr HRESULT DMO_E_INVALIDSTREAMINDEX_   = (HRESULT)0x80040201;
+static constexpr HRESULT DMO_E_INVALIDTYPE_          = (HRESULT)0x80040202;
+static constexpr HRESULT DMO_E_TYPE_NOT_SET_         = (HRESULT)0x80040203;
+static constexpr HRESULT DMO_E_NOTACCEPTING_         = (HRESULT)0x80040204;
+static constexpr HRESULT DMO_E_NO_MORE_ITEMS_        = (HRESULT)0x80040206;
+static constexpr HRESULT MF_E_NO_MORE_TYPES_         = (HRESULT)0xC00D36B9;
+static constexpr HRESULT MF_E_TRANSFORM_TYPE_NOT_SET_= (HRESULT)0xC00D6D60;
+static constexpr HRESULT MF_E_TRANSFORM_NEED_MORE_INPUT_ = (HRESULT)0xC00D6D72;
+static constexpr HRESULT SPERR_NOT_FOUND_            = (HRESULT)0x8004503A;
+static constexpr HRESULT SPERR_NO_MORE_ITEMS_        = (HRESULT)0x80045039;
+static constexpr HRESULT SPERR_UNINITIALIZED_        = (HRESULT)0x80045001;
+static constexpr HRESULT DB_E_BADRECORDNUM_          = (HRESULT)0x80040E74;
+static constexpr HRESULT DB_E_NOTFOUND_              = (HRESULT)0x80040E19;
+static constexpr HRESULT E_IDENTITY_NOT_FOUND_       = (HRESULT)0x80007114;
+static constexpr HRESULT AD_ERR_OBJECTCLOSED_        = (HRESULT)0x800A0E78;
+static constexpr HRESULT AD_ERR_OBJECTOPEN_          = (HRESULT)0x800A0E79;
+static constexpr HRESULT AD_ERR_ILLEGALOPERATION_    = (HRESULT)0x800A0C93;
+static constexpr HRESULT AD_ERR_WRITEFILE_           = (HRESULT)0x800A0BBC;
+static constexpr HRESULT AD_ERR_READFILE_            = (HRESULT)0x800A0BBA;
+static constexpr HRESULT DISP_E_BADPARAMCOUNT_       = (HRESULT)0x8002000E;
+
+static constexpr DWORD DXDIAG_DX9_SDK_VERSION_ = 111;
+
+static constexpr WORD DISPATCH_METHOD_         = 0x1;
+static constexpr WORD DISPATCH_PROPERTYGET_    = 0x2;
+static constexpr WORD DISPATCH_PROPERTYPUT_    = 0x4;
+static constexpr WORD DISPATCH_PROPERTYPUTREF_ = 0x8;
+
+static constexpr size_t kMaxGuestStr   = 1u << 20;  /* 1M WCHARs */
+static constexpr size_t kMaxStreamBytes = 64u << 20; /* 64 MiB cap */
+
+/* ================================================================== Standard & Interface IIDs */
+
+TT_GUID(IID_IDispatch_,                0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IErrorInfo_,               0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+TT_GUID(IID_IObjectSafety_,            0xCB5BDC81, 0x93C1, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+TT_GUID(IID_ISequentialStream_,        0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IStream_,                  0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IServiceProvider_,         0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
+
+/* dxdiagn */
+TT_GUID(IID_IDxDiagProvider_,          0x9C6B4CB0, 0x23F8, 0x49CC, 0xA3, 0xED, 0x45, 0xA5, 0x50, 0x00, 0xA6, 0xD2);
+TT_GUID(IID_IDxDiagContainer_,         0x7D0F462F, 0x4064, 0x4862, 0xBC, 0x7F, 0x93, 0x3E, 0x50, 0x58, 0xC1, 0x0F);
+
+/* gameux */
+TT_GUID(IID_IGameExplorer_,            0xE7B2FB72, 0xD728, 0x49B3, 0xA5, 0xF2, 0x18, 0xEB, 0xF5, 0xF1, 0x34, 0x9E);
+TT_GUID(IID_IGameExplorer2_,           0x86874AA7, 0xA1ED, 0x450D, 0xA7, 0xEB, 0xB8, 0x9E, 0x20, 0xB2, 0xFF, 0xF3);
+TT_GUID(IID_IGameStatistics_,          0x3887C9CA, 0x04A0, 0x42AE, 0xBC, 0x4C, 0x5F, 0xA6, 0xC7, 0x72, 0x11, 0x45);
+TT_GUID(IID_IGameStatisticsMgr_,       0xAFF3EA11, 0xE70E, 0x407D, 0x95, 0xDD, 0x35, 0xE6, 0x12, 0xC4, 0x1C, 0xE2);
+
+/* wuapi */
+TT_GUID(IID_IAutomaticUpdatesSettings_,0x2EE48F22, 0xAF3C, 0x405F, 0x89, 0x70, 0xF7, 0x1B, 0xE1, 0x2E, 0xE9, 0xA2);
+TT_GUID(IID_IAutomaticUpdates_,        0x673425BF, 0xC082, 0x4C7C, 0xBD, 0xFD, 0x56, 0x94, 0x64, 0xB8, 0xE0, 0xCE);
+TT_GUID(IID_ISystemInformation_,       0xADE87BF7, 0x7B56, 0x4275, 0x8F, 0xAB, 0xB9, 0xB0, 0xE5, 0x91, 0x84, 0x4B);
+TT_GUID(IID_IInstallationResult_,      0xA43C56D6, 0x7451, 0x48D4, 0xAF, 0x96, 0xB6, 0xCD, 0x2D, 0x0D, 0x9B, 0x7A);
+TT_GUID(IID_IUpdateInstaller_,         0x7B929C68, 0xCCDC, 0x4226, 0x96, 0xB1, 0x87, 0x24, 0x60, 0x0B, 0x54, 0xC2);
+TT_GUID(IID_ISearchResult_,            0xD40CFF62, 0xE08C, 0x4498, 0x94, 0x1A, 0x01, 0xE2, 0x5F, 0x0F, 0xD3, 0x3C);
+TT_GUID(IID_IUpdateSearcher_,          0x8F45ABF1, 0xF9AE, 0x4B95, 0xA9, 0x33, 0xF0, 0xF6, 0x6E, 0x50, 0x56, 0xEA);
+TT_GUID(IID_IDownloadResult_,          0xDAA4FDD0, 0x4727, 0x4DBE, 0xA1, 0xE7, 0x74, 0x5D, 0xCA, 0x31, 0x71, 0x44);
+TT_GUID(IID_IUpdateDownloader_,        0x68F1C6F9, 0x7ECC, 0x4666, 0xA4, 0x64, 0x24, 0x7F, 0xE1, 0x24, 0x96, 0xC3);
+TT_GUID(IID_IUpdateSession_,           0x816858A4, 0x260D, 0x4260, 0x93, 0x3A, 0x25, 0x85, 0xF1, 0xAB, 0xC7, 0x6B);
+TT_GUID(IID_IWindowsUpdateAgentInfo_,  0x85713FA1, 0x7796, 0x4FA2, 0xBE, 0x3B, 0xE2, 0xD6, 0x12, 0x4D, 0xD3, 0x73);
+
+/* msado15 */
+TT_GUID(IID__ADO_,                     0x00000534, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_Connection15_,             0x00000515, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID__Connection_,              0x00000550, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_Command15_,                0x00000508, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_Command25_,                0x0000054E, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID__Command_,                 0xB08400BD, 0xF9D1, 0x4D02, 0xB8, 0x56, 0x71, 0xD5, 0xDB, 0xA1, 0x23, 0xE9);
+TT_GUID(IID__Parameter_,               0x0000050C, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID__Record_,                  0x00000562, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_Recordset15_,              0x0000050E, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_Recordset20_,              0x0000054F, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_Recordset21_,              0x00000555, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID__Recordset_,               0x00000556, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID__Stream_,                  0x00000565, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+
+/* oledb32 / msdasql */
+TT_GUID(IID_IDataSourceLocator_,       0x2206CCB2, 0x19C1, 0x11D1, 0x89, 0xE0, 0x00, 0xC0, 0x4F, 0xD7, 0xA8, 0x29);
+TT_GUID(IID_IDBPromptInitialize_,      0x2206CCB0, 0x19C1, 0x11D1, 0x89, 0xE0, 0x00, 0xC0, 0x4F, 0xD7, 0xA8, 0x29);
+TT_GUID(IID_IDataInitialize_,          0x2206CCB1, 0x19C1, 0x11D1, 0x89, 0xE0, 0x00, 0xC0, 0x4F, 0xD7, 0xA8, 0x29);
+TT_GUID(IID_IDataConvert_,             0x0C733A8D, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IDCInfo_,                  0x0C733A9C, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IErrorRecords_,            0x0C733A67, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IRowPosition_,             0x0C733A94, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IDBInitialize_,            0x0C733A8B, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IDBProperties_,            0x0C733A8A, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_ISourcesRowset_,           0x0C733A1E, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+
+/* dhtmled.ocx */
+TT_GUID(IID_IDHTMLSafe_,               0xCE04B590, 0x2B1F, 0x11D2, 0x8D, 0x1E, 0x00, 0xA0, 0xC9, 0x59, 0xBC, 0x0A);
+TT_GUID(IID_IDHTMLEdit_,               0xCE04B591, 0x2B1F, 0x11D2, 0x8D, 0x1E, 0x00, 0xA0, 0xC9, 0x59, 0xBC, 0x0A);
+
+/* DMO / MFT (msvdsp, mfwmaaec) */
+TT_GUID(IID_IMediaObject_,             0xD8AD0F58, 0x5494, 0x4102, 0x97, 0xC5, 0xEC, 0x79, 0x8E, 0x59, 0xBC, 0xF4);
+TT_GUID(IID_IMFTransform_,             0xBF94C121, 0x5B05, 0x4E6F, 0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D);
+
+/* msttsengine / sapi */
+TT_GUID(IID_ISpTTSEngine_,             0xA74D7C8E, 0x4CC5, 0x4F2F, 0xA6, 0xEB, 0x80, 0x4D, 0xEE, 0x18, 0x50, 0x0E);
+TT_GUID(IID_ISpDataKey_,               0x14056581, 0xE16C, 0x11D2, 0xBB, 0x90, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0xC0);
+TT_GUID(IID_ISpRegDataKey_,            0x92A66E2B, 0xC830, 0x4149, 0x83, 0xDF, 0x6F, 0xC2, 0xBA, 0x1E, 0x7A, 0x5B);
+TT_GUID(IID_ISpObjectTokenCategory_,   0x2D3D3845, 0x39AF, 0x4850, 0xBB, 0xF9, 0x40, 0xB4, 0x97, 0x80, 0x01, 0x1D);
+TT_GUID(IID_ISpObjectToken_,           0x14056589, 0xE16C, 0x11D2, 0xBB, 0x90, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0xC0);
+TT_GUID(IID_IEnumSpObjectTokens_,      0x06B64F9E, 0x7FDA, 0x11D2, 0xB4, 0xF2, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+TT_GUID(IID_ISpObjectTokenEnumBuilder_,0x06B64F9F, 0x7FDA, 0x11D2, 0xB4, 0xF2, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+TT_GUID(IID_ISpObjectWithToken_,       0x5B559F40, 0xE952, 0x11D2, 0xBB, 0x91, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0xC0);
+TT_GUID(IID_ISpResourceManager_,       0x93384E18, 0x5014, 0x43D5, 0xAD, 0xBB, 0xA7, 0x8E, 0x05, 0x59, 0x26, 0xBD);
+TT_GUID(IID_ISpStreamFormat_,          0xBED530BE, 0x2606, 0x4F4D, 0xA1, 0xC0, 0x54, 0xC5, 0xCD, 0xA5, 0x56, 0x6F);
+TT_GUID(IID_ISpStream_,                0x12E3CCA9, 0x7518, 0x44C5, 0xA5, 0xE7, 0xBA, 0x5A, 0x79, 0xCB, 0x92, 0x9E);
+TT_GUID(IID_ISpAudio_,                 0xC05C768F, 0xFAE8, 0x4EC2, 0x8E, 0x07, 0x33, 0x83, 0x21, 0xC1, 0x24, 0x52);
+TT_GUID(IID_ISpMMSysAudio_,            0x15806F6E, 0x1D70, 0x4B48, 0x98, 0xE6, 0x3B, 0x1A, 0x00, 0x75, 0x09, 0xAB);
+TT_GUID(IID_ISpNotifySource_,          0x5EFF4AEF, 0x8487, 0x11D2, 0x96, 0x1C, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
+TT_GUID(IID_ISpEventSource_,           0xBE7A9CCE, 0x5F9E, 0x11D2, 0x96, 0x0F, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
+TT_GUID(IID_ISpEventSink_,             0xBE7A9CC9, 0x5F9E, 0x11D2, 0x96, 0x0F, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
+TT_GUID(IID_ISpVoice_,                 0x6C44DF74, 0x72B9, 0x4992, 0xA1, 0xEC, 0xEF, 0x99, 0x6E, 0x04, 0x22, 0xD4);
+TT_GUID(IID_ISpProperties_,            0x5B4FB971, 0xB115, 0x4DE1, 0xAD, 0x97, 0xE4, 0x82, 0xE3, 0xBF, 0x6E, 0xE4);
+TT_GUID(IID_ISpRecognizer_,            0xC2B5F241, 0xDAA0, 0x4507, 0x9E, 0x16, 0x5A, 0x1E, 0xAA, 0x2B, 0x7A, 0x5C);
+TT_GUID(IID_ISpeechBaseStream_,        0x6450336F, 0x7D49, 0x4CED, 0x80, 0x97, 0x49, 0xD6, 0xDE, 0xE3, 0x72, 0x94);
+TT_GUID(IID_ISpeechFileStream_,        0xAF67F125, 0xAB39, 0x4E93, 0xB4, 0xA2, 0xCC, 0x2E, 0x66, 0xE1, 0x82, 0xA7);
+TT_GUID(IID_ISpeechVoice_,             0x269316D8, 0x57BD, 0x11D2, 0x9E, 0xEE, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+TT_GUID(SPDFID_WaveFormatEx_,          0xC31ADBAE, 0x527F, 0x4FF5, 0xA2, 0x30, 0xF6, 0x2B, 0xB6, 0x1F, 0xF7, 0x0C);
+
+/* objsel, rtscom, msident, dsuiext, mmcndmgr, dx8vb */
+TT_GUID(IID_IDsObjectPicker_,          0x0C87E64E, 0x3B7A, 0x11D2, 0xB9, 0xE0, 0x00, 0xC0, 0x4F, 0xD8, 0xDB, 0xF7);
+TT_GUID(IID_IRealTimeStylus_,          0xA8BB5D22, 0x3144, 0x4A7B, 0x93, 0xCD, 0xF3, 0x4A, 0x16, 0xBE, 0x51, 0x3A);
+TT_GUID(IID_IUserIdentity_,            0xA9AE6C8E, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
+TT_GUID(IID_IEnumUserIdentity_,        0xA9AE6C8F, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
+TT_GUID(IID_IUserIdentityManager_,     0xA9AE6C90, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
+TT_GUID(IID_IDsDisplaySpecifier_,      0x1AB4A8C0, 0x6A0B, 0x11D2, 0xAD, 0x49, 0x00, 0xC0, 0x4F, 0xA3, 0x1A, 0x86);
+TT_GUID(IID_IMMCVersionInfo_,          0xA8D2C5FE, 0xCDCB, 0x4B9D, 0xBD, 0xE5, 0xA2, 0x73, 0x43, 0xFF, 0x54, 0xBC);
+TT_GUID(IID_ID3DX8_,                   0x3AC50043, 0xCF82, 0x4C44, 0x86, 0x2E, 0xB2, 0x06, 0xB4, 0xF0, 0x33, 0x01);
+TT_GUID(IID_IDirectX8_,                0xE7FF1301, 0x96A5, 0x11D3, 0xAC, 0x85, 0x00, 0xC0, 0x4F, 0xC2, 0xC6, 0x02);
+
+/* ================================================================== All 46 CLSIDs */
+
+/* dxdiagn (1) */
+TT_GUID(CLSID_DxDiagProvider_,         0xA65B8071, 0x3BFE, 0x4213, 0x9A, 0x5B, 0x49, 0x1D, 0xA4, 0x46, 0x1C, 0xA7);
+
+/* gameux (2) */
+TT_GUID(CLSID_GameExplorer_,           0x9A5EA990, 0x3034, 0x4D6F, 0x91, 0x28, 0x01, 0xF3, 0xC6, 0x10, 0x22, 0xBC);
+TT_GUID(CLSID_GameStatistics_,         0xDBC85A2C, 0xC0DC, 0x4961, 0xB6, 0xE2, 0xD2, 0x8B, 0x62, 0xC1, 0x1A, 0xD4);
+
+/* wuapi (5) */
+TT_GUID(CLSID_AutomaticUpdates_,       0xBFE18E9C, 0x6D87, 0x4450, 0xB3, 0x7C, 0xE0, 0x2F, 0x0B, 0x37, 0x38, 0x03);
+TT_GUID(CLSID_SystemInformation_,      0xC01B9BA0, 0xBEA7, 0x41BA, 0xB6, 0x04, 0xD0, 0xA3, 0x6F, 0x46, 0x91, 0x33);
+TT_GUID(CLSID_UpdateInstaller_,        0xD2E0FE7F, 0xD23E, 0x48E1, 0x93, 0xC0, 0x6F, 0xA8, 0xCC, 0x34, 0x64, 0x74);
+TT_GUID(CLSID_UpdateSession_,          0x4CB43D7F, 0x7EEE, 0x4906, 0x86, 0x98, 0x60, 0xDA, 0x1C, 0x38, 0xF2, 0xFE);
+TT_GUID(CLSID_WindowsUpdateAgentInfo_, 0xC2E88C2F, 0x6F5B, 0x4AAA, 0x89, 0x4B, 0x55, 0xC8, 0x47, 0xAD, 0x3A, 0x2D);
+
+/* msado15 (6) */
+TT_GUID(CLSID_ADOCommand_,             0x00000507, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(CLSID_ADOConnection_,          0x00000514, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(CLSID_ADOParameter_,           0x0000050B, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(CLSID_ADORecord_,              0x00000560, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(CLSID_ADORecordset_,           0x00000535, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(CLSID_ADOStream_,              0x00000566, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+
+/* oledb32 (5) */
+TT_GUID(CLSID_DataLinks_,              0x2206CDB2, 0x19C1, 0x11D1, 0x89, 0xE0, 0x00, 0xC0, 0x4F, 0xD7, 0xA8, 0x29);
+TT_GUID(CLSID_MSDAINITIALIZE_,         0x2206CDB0, 0x19C1, 0x11D1, 0x89, 0xE0, 0x00, 0xC0, 0x4F, 0xD7, 0xA8, 0x29);
+TT_GUID(CLSID_OLEDB_CONVERSIONLIB_,    0xC8B522D1, 0x5CF3, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(CLSID_OLEDB_EXTENDEDERRINFO_,  0xC8B522CF, 0x5CF3, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(CLSID_OLEDB_ROWPOSITIONLIB_,   0x2048EEE6, 0x7FA2, 0x11D0, 0x9E, 0x6A, 0x00, 0xA0, 0xC9, 0x13, 0x8C, 0x29);
+
+/* msdasql (2) */
+TT_GUID(CLSID_MSDASQL_,                0xC8B522CB, 0x5CF3, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(CLSID_MSDASQLEnumerator_,      0xC8B522CD, 0x5CF3, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+
+/* dhtmled.ocx (2) */
+TT_GUID(CLSID_DHTMLEdit_,              0x2D360200, 0xFFF5, 0x11D1, 0x8D, 0x03, 0x00, 0xA0, 0xC9, 0x59, 0xBC, 0x0A);
+TT_GUID(CLSID_DHTMLSafe_,              0x2D360201, 0xFFF5, 0x11D1, 0x8D, 0x03, 0x00, 0xA0, 0xC9, 0x59, 0xBC, 0x0A);
+
+/* msvdsp (2) */
+TT_GUID(CLSID_CColorControlDmo_,       0x798059F0, 0x89CA, 0x4160, 0xB3, 0x25, 0xAE, 0xB4, 0x8E, 0xFE, 0x4F, 0x9A);
+TT_GUID(CLSID_CFrameRateConvertDmo_,   0x01F36CE2, 0x0907, 0x4D8B, 0x97, 0x9D, 0xF1, 0x51, 0xBE, 0x91, 0xC8, 0x83);
+
+/* mfwmaaec (1) */
+TT_GUID(CLSID_CWMAudioAEC_,            0x745057C7, 0xF353, 0x4F2D, 0xA7, 0xEE, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0E);
+
+/* msttsengine (1) */
+TT_GUID(CLSID_TTSEngineCom_,           0xC64501F6, 0xE6E6, 0x451F, 0xA1, 0x50, 0x25, 0xD0, 0x83, 0x9B, 0xC5, 0x10);
+
+/* objsel (1) */
+TT_GUID(CLSID_DsObjectPicker_,         0x17D6CCD8, 0x3B7B, 0x11D2, 0xB9, 0xE0, 0x00, 0xC0, 0x4F, 0xD8, 0xDB, 0xF7);
+
+/* rtscom (1) */
+TT_GUID(CLSID_RealTimeStylus_,         0xE26B366D, 0xF998, 0x43CE, 0x83, 0x6F, 0xCB, 0x6D, 0x90, 0x44, 0x32, 0xB0);
+
+/* msident (1) */
+TT_GUID(CLSID_UserIdentityManager_,    0xA9AE6C91, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
+
+/* dsuiext (1) */
+TT_GUID(CLSID_DisplaySpecifier_,       0x1AB4A8C0, 0x6A0B, 0x11D2, 0xAD, 0x49, 0x00, 0xC0, 0x4F, 0xA3, 0x1A, 0x86);
+
+/* mmcndmgr (1) */
+TT_GUID(CLSID_MMCVersionInfo_,         0xD6FEDB1D, 0xCF21, 0x4BD9, 0xAF, 0x3B, 0xC5, 0x46, 0x8E, 0x9C, 0x66, 0x84);
+
+/* sapi (12) */
+TT_GUID(CLSID_SpDataKey_,              0xD9F6EE60, 0x58C9, 0x458B, 0x88, 0xE1, 0x2F, 0x90, 0x8F, 0xD7, 0xF8, 0x7C);
+TT_GUID(CLSID_SpFileStream_,           0x947812B3, 0x2AE1, 0x4644, 0xBA, 0x86, 0x9E, 0x90, 0xDE, 0xD7, 0xEC, 0x91);
+TT_GUID(CLSID_SpMMAudioEnum_,          0xAB1890A0, 0xE91F, 0x11D2, 0xBB, 0x91, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0xC0);
+TT_GUID(CLSID_SpMMAudioIn_,            0xCF3D2E50, 0x53F2, 0x11D2, 0x96, 0x0C, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
+TT_GUID(CLSID_SpMMAudioOut_,           0xA8C680EB, 0x3D32, 0x11D2, 0x9E, 0xE7, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+TT_GUID(CLSID_SpObjectToken_,          0xEF411752, 0x3736, 0x4CB4, 0x9C, 0x8C, 0x8E, 0xF4, 0xCC, 0xB5, 0x8E, 0xFE);
+TT_GUID(CLSID_SpObjectTokenCategory_,  0xA910187F, 0x0C7A, 0x45AC, 0x92, 0xCC, 0x59, 0xED, 0xAF, 0xB7, 0x7B, 0x53);
+TT_GUID(CLSID_SpObjectTokenEnum_,      0x3918D75F, 0x0ACB, 0x41F2, 0xB7, 0x33, 0x92, 0xAA, 0x15, 0xBC, 0xEC, 0xF6);
+TT_GUID(CLSID_SpResourceManager_,      0x96749373, 0x3391, 0x11D2, 0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+TT_GUID(CLSID_SpSharedRecognizer_,     0x3BEE4890, 0x4FE9, 0x4A37, 0x8C, 0x1E, 0x5E, 0x7E, 0x12, 0x79, 0x1C, 0x1F);
+TT_GUID(CLSID_SpStream_,               0x715D9C59, 0x4442, 0x11D2, 0x96, 0x05, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
+TT_GUID(CLSID_SpVoice_,                0x96749377, 0x3391, 0x11D2, 0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+
+/* dx8vb (2) */
+TT_GUID(CLSID_D3DX8_,                  0x58356C5D, 0x0BFD, 0x48ED, 0x93, 0xC5, 0xF4, 0x52, 0x0B, 0x62, 0x33, 0xDE);
+TT_GUID(CLSID_DirectX8_,               0xE7FF1300, 0x96A5, 0x11D3, 0xAC, 0x85, 0x00, 0xC0, 0x4F, 0xC2, 0xC6, 0x02);
+
+/* ================================================================== Helpers */
+
+template <typename Fn>
+static inline Fn lookup_fn(const char *dll, const char *name)
+{
+    return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
+}
+
+template <typename T>
+struct ComHolder {
+    T *ptr;
+    explicit ComHolder(T *p) : ptr(p) {}
+    ~ComHolder() { if (ptr) ptr->Release(); }
+};
+template <typename T>
+using ComBox = std::shared_ptr<ComHolder<T>>;
+
+template <typename T>
+static ComBox<T> adopt_com(T *p)
+{
+    return p ? std::make_shared<ComHolder<T>>(p) : ComBox<T>();
+}
+
+struct VarHolder {
+    VARIANT v;
+    explicit VarHolder(VARIANT adopted) : v(adopted) {}
+    ~VarHolder() { tt_VariantClear(&v); }
+};
+using VarBox = std::shared_ptr<VarHolder>;
+
+static VarBox adopt_var(VARIANT v)
+{
+    return std::make_shared<VarHolder>(v);
+}
+
+static inline bool probe_com_ptr(const void *p, size_t min_slots = 3)
+{
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, p, sizeof(void *));
+    size_t vbytes = 0;
+    if (!vtbl || !tt::checked_mul(min_slots, sizeof(void *), &vbytes)) return false;
+    return tt_mem_readable(vtbl, vbytes);
+}
+
+static inline bool probe_qi_args(const GUID &iid, void **out, HRESULT *fail_hr)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) {
+        *fail_hr = E_POINTER;
+        return false;
+    }
+    *out = nullptr;
+    if (!tt_mem_readable(&iid, sizeof(GUID))) {
+        *fail_hr = E_INVALIDARG;
+        return false;
+    }
+    return true;
+}
+
+static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true)
+{
+    out->clear();
+    if (!s) return allow_null;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(s, kMaxGuestStr, &len)) return false;
+    out->assign(reinterpret_cast<const char16_t *>(s), len);
+    return true;
+}
+
+static std::string u16_to_utf8(const std::u16string &w)
+{
+    if (w.empty()) return std::string();
+    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(w.data()), (int)w.size());
+    if (!u) return std::string();
+    std::string r(u);
+    free(u);
+    return r;
+}
+
+static std::u16string utf8_to_u16(const std::string &s)
+{
+    if (s.empty()) return std::u16string();
+    WCHAR *w = tt_u2w(s.data(), (int)s.size());
+    if (!w) return std::u16string();
+    std::u16string r(reinterpret_cast<const char16_t *>(w), tt_wcslen(w));
+    free(w);
+    return r;
+}
+
+static std::u16string ascii_to_u16(const char *s)
+{
+    std::u16string r;
+    if (!s) return r;
+    while (*s) r.push_back((char16_t)(unsigned char)*s++);
+    return r;
+}
+
+static bool ascii_ieq(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool ascii_ieq_cstr(const std::u16string &a, const char *b)
+{
+    size_t i = 0;
+    for (; b[i] && i < a.size(); i++) {
+        char16_t ca = a[i];
+        char16_t cb = (char16_t)(unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return b[i] == 0 && i == a.size();
+}
+
+static BSTR alloc_bstr(const std::u16string &w)
+{
+    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(w.data()), (UINT)w.size());
+}
+
+static WCHAR *alloc_cotask_wstr(const std::u16string &w)
+{
+    size_t n = 0;
+    if (!tt::checked_add(w.size(), (size_t)1, &n)) return nullptr;
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (!p) return nullptr;
+    if (!w.empty()) memcpy(p, w.data(), w.size() * sizeof(WCHAR));
+    p[w.size()] = 0;
+    return p;
+}
+
+static HRESULT write_wstr_buf(const std::u16string &src, WCHAR *dst, DWORD cch, HRESULT overflow_hr)
+{
+    if (!dst || cch == 0) return overflow_hr;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
+    if (!tt_mem_writable(dst, bytes)) return E_POINTER;
+    if (src.size() + 1 > (size_t)cch) {
+        if (cch > 1) memcpy(dst, src.data(), ((size_t)cch - 1) * sizeof(WCHAR));
+        dst[cch - 1] = 0;
+        return overflow_hr;
+    }
+    if (!src.empty()) memcpy(dst, src.data(), src.size() * sizeof(WCHAR));
+    dst[src.size()] = 0;
+    return S_OK;
+}
+
+static HRESULT copy_bstr_out(const std::u16string &s, BSTR *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
+    BSTR b = alloc_bstr(s);
+    if (!b) return E_OUTOFMEMORY;
+    *out = b;
+    return S_OK;
+}
+
+/* Deep-copies a guest VARIANT into an owned, non-VT_BYREF VARIANT after probing all pointers.
+ * Rejects cyclic/nested VT_BYREF|VT_VARIANT chains, unwritable/unreadable pointees, and invalid
+ * BSTR/COM/SAFEARRAY payloads so tt_VariantCopy/tt_VariantChangeType never dereference bad memory
+ * and VarBox never stores dangling stack VT_BYREF pointers. */
+static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
+{
+    if (!dst) return E_POINTER;
+    tt_VariantInit(dst);
+    if (!src || !tt_mem_readable(src, sizeof(VARIANT))) return E_INVALIDARG;
+
+    VARIANT cur = *src;
+    if (cur.vt == (VT_BYREF | VT_VARIANT)) {
+        if (!cur.pvarVal || !tt_mem_readable(cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        cur = *cur.pvarVal;
+        if (cur.vt == (VT_BYREF | VT_VARIANT)) return E_INVALIDARG; /* reject cycles/nested chains */
+    }
+
+    if (cur.vt & VT_VECTOR) return DISP_E_BADVARTYPE;
+
+    VARIANT val;
+    tt_VariantInit(&val);
+    if (cur.vt & VT_BYREF) {
+        if (!cur.byref) return E_INVALIDARG;
+        VARTYPE base = (VARTYPE)(cur.vt & ~VT_BYREF);
+        if (base & VT_ARRAY) {
+            if (!tt_mem_readable(cur.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+            val.vt = base;
+            memcpy(&val.parray, cur.byref, sizeof(SAFEARRAY *));
+        } else {
+            val.vt = base;
+            switch (base) {
+            case VT_I1: case VT_UI1:
+                if (!tt_mem_readable(cur.byref, 1)) return E_INVALIDARG;
+                memcpy(&val.bVal, cur.byref, 1);
+                break;
+            case VT_I2: case VT_UI2: case VT_BOOL:
+                if (!tt_mem_readable(cur.byref, 2)) return E_INVALIDARG;
+                memcpy(&val.iVal, cur.byref, 2);
+                break;
+            case VT_I4: case VT_UI4: case VT_R4: case VT_INT: case VT_UINT: case VT_ERROR:
+                if (!tt_mem_readable(cur.byref, 4)) return E_INVALIDARG;
+                memcpy(&val.lVal, cur.byref, 4);
+                break;
+            case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+                if (!tt_mem_readable(cur.byref, 8)) return E_INVALIDARG;
+                memcpy(&val.llVal, cur.byref, 8);
+                break;
+            case VT_DECIMAL:
+                if (!tt_mem_readable(cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
+                memcpy(&val.decVal, cur.byref, sizeof(DECIMAL_));
+                val.vt = VT_DECIMAL;
+                break;
+            case VT_BSTR:
+                if (!tt_mem_readable(cur.byref, sizeof(BSTR))) return E_INVALIDARG;
+                memcpy(&val.bstrVal, cur.byref, sizeof(BSTR));
+                break;
+            case VT_UNKNOWN:
+                if (!tt_mem_readable(cur.byref, sizeof(IUnknown *))) return E_INVALIDARG;
+                memcpy(&val.punkVal, cur.byref, sizeof(IUnknown *));
+                break;
+            case VT_DISPATCH:
+                if (!tt_mem_readable(cur.byref, sizeof(IDispatch *))) return E_INVALIDARG;
+                memcpy(&val.pdispVal, cur.byref, sizeof(IDispatch *));
+                break;
+            default:
+                return DISP_E_BADVARTYPE;
+            }
+        }
+    } else {
+        val = cur;
+    }
+
+    if (val.vt & VT_ARRAY) {
+        VARTYPE elem = (VARTYPE)(val.vt & VT_TYPEMASK);
+        bool scalar_elem = (elem == VT_I1 || elem == VT_UI1 || elem == VT_I2 || elem == VT_UI2 ||
+                            elem == VT_I4 || elem == VT_UI4 || elem == VT_I8 || elem == VT_UI8 ||
+                            elem == VT_R4 || elem == VT_R8 || elem == VT_BOOL || elem == VT_CY ||
+                            elem == VT_DATE || elem == VT_ERROR || elem == VT_INT || elem == VT_UINT);
+        if (!scalar_elem) return DISP_E_BADVARTYPE;
+        if (!val.parray) { dst->vt = val.vt; dst->parray = nullptr; return S_OK; }
+        if (!tt_mem_readable(val.parray, sizeof(SAFEARRAY))) return E_INVALIDARG;
+        if (val.parray->cDims != 1 || val.parray->cbElements == 0) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)val.parray->rgsabound[0].cElements, (size_t)val.parray->cbElements, &bytes) ||
+            bytes > kMaxStreamBytes) return E_INVALIDARG;
+        if (bytes > 0 && (!val.parray->pvData || !tt_mem_readable(val.parray->pvData, bytes))) return E_INVALIDARG;
+        return tt_VariantCopy(dst, &val);
+    }
+
+    switch (val.vt) {
+    case VT_EMPTY: case VT_NULL:
+    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL:
+    case VT_I4: case VT_UI4: case VT_R4: case VT_INT: case VT_UINT: case VT_ERROR:
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+    case VT_DECIMAL:
+        *dst = val;
+        return S_OK;
+    case VT_BSTR: {
+        std::u16string s;
+        if (!safe_read_wstr(val.bstrVal, &s, true)) return E_INVALIDARG;
+        if (val.bstrVal == nullptr) { dst->vt = VT_BSTR; dst->bstrVal = nullptr; return S_OK; }
+        BSTR b = alloc_bstr(s);
+        if (!b) return E_OUTOFMEMORY;
+        dst->vt = VT_BSTR;
+        dst->bstrVal = b;
+        return S_OK;
+    }
+    case VT_UNKNOWN:
+        if (val.punkVal) {
+            if (!probe_com_ptr(val.punkVal, 3)) return E_INVALIDARG;
+            val.punkVal->AddRef();
+        }
+        dst->vt = VT_UNKNOWN;
+        dst->punkVal = val.punkVal;
+        return S_OK;
+    case VT_DISPATCH:
+        if (val.pdispVal) {
+            if (!probe_com_ptr(val.pdispVal, 7)) return E_INVALIDARG;
+            val.pdispVal->AddRef();
+        }
+        dst->vt = VT_DISPATCH;
+        dst->pdispVal = val.pdispVal;
+        return S_OK;
+    default:
+        return DISP_E_BADVARTYPE;
+    }
+}
+
+static HRESULT variant_to_u16(const VARIANT *v, std::u16string *out)
+{
+    out->clear();
+    VARIANT owned;
+    HRESULT hr = safe_copy_variant_ind(v, &owned);
+    if (hr < 0) return hr;
+    if (owned.vt == VT_EMPTY || owned.vt == VT_NULL) return S_OK;
+    if (owned.vt == VT_BSTR) {
+        bool ok = safe_read_wstr(owned.bstrVal, out, true);
+        tt_VariantClear(&owned);
+        return ok ? S_OK : E_INVALIDARG;
+    }
+    if ((owned.vt & VT_ARRAY) || owned.vt == VT_UNKNOWN || owned.vt == VT_DISPATCH) {
+        tt_VariantClear(&owned);
+        return DISP_E_TYPEMISMATCH;
+    }
+    VARIANT tmp;
+    tt_VariantInit(&tmp);
+    hr = tt_VariantChangeType(&tmp, &owned, 0, VT_BSTR);
+    tt_VariantClear(&owned);
+    if (hr < 0) return hr;
+    bool ok = safe_read_wstr(tmp.bstrVal, out, true);
+    tt_VariantClear(&tmp);
+    return ok ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT default_get_type_info_count(UINT *n)
+{
+    if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER;
+    *n = 0;
+    return S_OK;
+}
+
+static HRESULT default_get_type_info(UINT, LCID, ITypeInfo **ti)
+{
+    if (ti) {
+        if (!tt_mem_writable(ti, sizeof(ITypeInfo *))) return E_POINTER;
+        *ti = nullptr;
+    }
+    return E_NOTIMPL;
+}
+
+struct DispEntry { const char *name; DISPID id; };
+
+static HRESULT dispatch_get_ids(const DispEntry *tbl, size_t count, const GUID &iid,
+                                WCHAR **names, UINT n, DISPID *ids)
+{
+    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (n == 0) return S_OK;
+    size_t name_bytes = 0, id_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR *), &name_bytes) ||
+        !tt::checked_mul((size_t)n, sizeof(DISPID), &id_bytes)) return E_INVALIDARG;
+    if (!names || !tt_mem_readable(names, name_bytes)) return E_POINTER;
+    if (!ids || !tt_mem_writable(ids, id_bytes)) return E_POINTER;
+    HRESULT hr = S_OK;
+    for (UINT i = 0; i < n; i++) {
+        ids[i] = -1;
+        std::u16string nm;
+        if (!safe_read_wstr(names[i], &nm, false)) { hr = E_INVALIDARG; continue; }
+        bool found = false;
+        for (size_t k = 0; k < count; k++) {
+            if (ascii_ieq_cstr(nm, tbl[k].name)) { ids[i] = tbl[k].id; found = true; break; }
+        }
+        if (!found && hr == S_OK) hr = DISP_E_UNKNOWNNAME;
+    }
+    return hr;
+}
+
+static HRESULT default_get_ids_of_names(const GUID &iid, WCHAR **names, UINT n, DISPID *ids)
+{
+    return dispatch_get_ids(nullptr, 0, iid, names, n, ids);
+}
+
+static GUID make_unique_guid()
+{
+    static uint64_t seq = 1;
+    uint64_t s = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+    uint64_t z1 = s * 0x9E3779B97F4A7C15ULL ^ (uint64_t)(uintptr_t)&seq;
+    z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBULL;
+    z1 ^= (z1 >> 31);
+    uint64_t z2 = (s + 0xA5A5A5A5A5A5A5A5ULL) * 0x9E3779B97F4A7C15ULL;
+    z2 = (z2 ^ (z2 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z2 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBULL;
+    z2 ^= (z2 >> 31);
+    GUID g;
+    g.d1 = (DWORD)(z1 & 0xFFFFFFFFu);
+    g.d2 = (WORD)((z1 >> 32) & 0xFFFFu);
+    g.d3 = (WORD)(0x4000u | ((z1 >> 48) & 0x0FFFu));
+    g.d4[0] = (BYTE)(0x80u | ((z2) & 0x3Fu));
+    for (int i = 1; i < 8; i++) g.d4[i] = (BYTE)((z2 >> (i * 8)) & 0xFFu);
+    return g;
+}
+
+/* ================================================================== Common Base COM Interfaces */
+
+struct IObjectSafety_ : IUnknown {
+    virtual HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *pdwSupportedOptions,
+                                                     DWORD *pdwEnabledOptions) = 0;
+    virtual HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD dwOptionSetMask,
+                                                     DWORD dwEnabledOptions) = 0;
+};
+
+struct IServiceProvider_ : IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
+};
+
+struct IErrorInfo_ : IUnknown {
+    virtual HRESULT WINAPI GetGUID(GUID *pGUID) = 0;
+    virtual HRESULT WINAPI GetSource(BSTR *pBstrSource) = 0;
+    virtual HRESULT WINAPI GetDescription(BSTR *pBstrDescription) = 0;
+    virtual HRESULT WINAPI GetHelpFile(BSTR *pBstrHelpFile) = 0;
+    virtual HRESULT WINAPI GetHelpContext(DWORD *pdwHelpContext) = 0;
+};
+
+struct FILETIME_ {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+};
+
+struct RECT_ {
+    LONG left;
+    LONG top;
+    LONG right;
+    LONG bottom;
+};
+
+struct STATSTG_ {
+    WCHAR *pwcsName;
+    DWORD type;
+    ULONGLONG cbSize;
+    FILETIME_ mtime;
+    FILETIME_ ctime;
+    FILETIME_ atime;
+    DWORD grfMode;
+    DWORD grfLocksSupported;
+    GUID clsid;
+    DWORD grfStateBits;
+    DWORD reserved;
+};
+
+struct ISequentialStream_ : IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+};
+
+struct IStream_ : ISequentialStream_ {
+    virtual HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) = 0;
+    virtual HRESULT WINAPI SetSize(ULONGLONG libNewSize) = 0;
+    virtual HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Commit(DWORD grfCommitFlags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI UnlockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI Stat(STATSTG_ *pstatstg, DWORD grfStatFlag) = 0;
+    virtual HRESULT WINAPI Clone(IStream_ **ppstm) = 0;
+};
+
+#pragma pack(push, 1)
+struct WAVEFORMATEX_ {
+    WORD wFormatTag;
+    WORD nChannels;
+    DWORD nSamplesPerSec;
+    DWORD nAvgBytesPerSec;
+    WORD nBlockAlign;
+    WORD wBitsPerSample;
+    WORD cbSize;
+};
+#pragma pack(pop)
+static_assert(sizeof(WAVEFORMATEX_) == 18);
+
+template <typename Owner>
+class ObjectSafetyTearOff final : public IObjectSafety_ {
+    Owner *owner_;
+    DWORD enabled_ = 0;
+public:
+    explicit ObjectSafetyTearOff(Owner *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *sup, DWORD *en) override
+    {
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!sup || !tt_mem_writable(sup, sizeof(DWORD)) || !en || !tt_mem_writable(en, sizeof(DWORD)))
+            return E_POINTER;
+        *sup = 0x3; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA */
+        *en = __atomic_load_n(&enabled_, __ATOMIC_ACQUIRE);
+        return S_OK;
+    }
+    HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD en) override
+    {
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (mask & ~0x3u) return E_FAIL;
+        DWORD cur = __atomic_load_n(&enabled_, __ATOMIC_ACQUIRE);
+        while (!__atomic_compare_exchange_n(&enabled_, &cur, (cur & ~mask) | (en & mask),
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return S_OK;
+    }
+};
+
+/* ================================================================== 1. dxdiagn (DxDiagProvider) */
+
+struct DXDIAG_INIT_PARAMS_ {
+    DWORD dwSize;
+    DWORD dwDxDiagHeaderVersion;
+    BOOL  bAllowWHQLChecks;
+    void *pReserved;
+};
+
+struct IDxDiagContainer_ : IUnknown {
+    virtual HRESULT WINAPI GetNumberOfChildContainers(DWORD *pdwCount) = 0;
+    virtual HRESULT WINAPI EnumChildContainerNames(DWORD dwIndex, WCHAR *pwszContainer, DWORD cchContainer) = 0;
+    virtual HRESULT WINAPI GetChildContainer(const WCHAR *pwszContainer, IDxDiagContainer_ **ppInstance) = 0;
+    virtual HRESULT WINAPI GetNumberOfProps(DWORD *pdwCount) = 0;
+    virtual HRESULT WINAPI EnumPropNames(DWORD dwIndex, WCHAR *pwszPropName, DWORD cchPropName) = 0;
+    virtual HRESULT WINAPI GetProp(const WCHAR *pwszPropName, VARIANT *pvarProp) = 0;
+};
+
+struct IDxDiagProvider_ : IUnknown {
+    virtual HRESULT WINAPI Initialize(DXDIAG_INIT_PARAMS_ *pParams) = 0;
+    virtual HRESULT WINAPI GetRootContainer(IDxDiagContainer_ **ppInstance) = 0;
+};
+
+struct DxDiagProp {
+    std::u16string name;
+    VARTYPE vt = VT_EMPTY;
+    std::u16string str_val;
+    DWORD ui4_val = 0;
+    LONG i4_val = 0;
+    bool bool_val = false;
+};
+
+struct DxDiagNode {
+    std::u16string name;
+    std::vector<DxDiagProp> props;
+    std::vector<std::shared_ptr<DxDiagNode>> children;
+
+    void add_str(const char *k, const std::string &v)
+    {
+        DxDiagProp p; p.name = ascii_to_u16(k); p.vt = VT_BSTR; p.str_val = utf8_to_u16(v);
+        props.push_back(std::move(p));
+    }
+    void add_ui4(const char *k, DWORD v)
+    {
+        DxDiagProp p; p.name = ascii_to_u16(k); p.vt = VT_UI4; p.ui4_val = v;
+        props.push_back(std::move(p));
+    }
+    void add_i4(const char *k, LONG v)
+    {
+        DxDiagProp p; p.name = ascii_to_u16(k); p.vt = VT_I4; p.i4_val = v;
+        props.push_back(std::move(p));
+    }
+    void add_bool(const char *k, bool v)
+    {
+        DxDiagProp p; p.name = ascii_to_u16(k); p.vt = VT_BOOL; p.bool_val = v;
+        props.push_back(std::move(p));
+    }
+    std::shared_ptr<DxDiagNode> add_child(const char *nm)
+    {
+        auto c = std::make_shared<DxDiagNode>();
+        c->name = ascii_to_u16(nm);
+        children.push_back(c);
+        return c;
+    }
+};
+
+static std::string detect_cpu_brand()
+{
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "model name", 10) == 0) {
+                char *colon = strchr(line, ':');
+                if (colon) {
+                    colon++;
+                    while (*colon == ' ' || *colon == '\t') colon++;
+                    size_t len = strlen(colon);
+                    while (len > 0 && (colon[len - 1] == '\n' || colon[len - 1] == '\r')) len--;
+                    fclose(f);
+                    return std::string(colon, len);
+                }
+            }
+        }
+        fclose(f);
+    }
+    return "x86_64 Processor";
+}
+
+static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
+{
+    auto root = std::make_shared<DxDiagNode>();
+
+    /* DxDiag_SystemInfo */
+    auto sys = root->add_child("DxDiag_SystemInfo");
+    std::string host = "DESKTOP-PC";
+    {
+        typedef BOOL (WINAPI *fn_get_comp_name)(WCHAR *, DWORD *);
+        auto fn = lookup_fn<fn_get_comp_name>("kernel32", "GetComputerNameW");
+        if (fn) {
+            WCHAR wbuf[256];
+            DWORD sz = 256;
+            if (fn(wbuf, &sz) && sz > 0 && sz < 256) {
+                std::u16string u(reinterpret_cast<const char16_t *>(wbuf), sz);
+                std::string s = u16_to_utf8(u);
+                if (!s.empty()) host = std::move(s);
+            }
+        }
+    }
+    struct sysinfo si;
+    memset(&si, 0, sizeof(si));
+    uint64_t total_ram = 8ULL * 1024 * 1024 * 1024;
+    uint64_t avail_ram = 4ULL * 1024 * 1024 * 1024;
+    if (sysinfo(&si) == 0 && si.mem_unit > 0) {
+        total_ram = (uint64_t)si.totalram * (uint64_t)si.mem_unit;
+        avail_ram = (uint64_t)si.freeram * (uint64_t)si.mem_unit;
+    }
+    char buf[128];
+    uint64_t ram_mb = total_ram / (1024ULL * 1024ULL);
+    snprintf(buf, sizeof(buf), "%lluMB RAM", (unsigned long long)ram_mb);
+    std::string ram_str = buf;
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)total_ram);
+    std::string ull_ram_str = buf;
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)avail_ram);
+    std::string ull_avail_str = buf;
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(total_ram > avail_ram ? total_ram - avail_ram : 0));
+    std::string ull_used_str = buf;
+
+    sys->add_ui4("dwDirectXVersionMajor", 12);
+    sys->add_ui4("dwDirectXVersionMinor", 0);
+    sys->add_str("szDirectXVersionLetter", "");
+    sys->add_str("szDirectXVersionEnglish", "DirectX 12");
+    sys->add_str("szDirectXVersionLongEnglish", "DirectX 12");
+    sys->add_ui4("dwOSMajorVersion", 10);
+    sys->add_ui4("dwOSMinorVersion", 0);
+    sys->add_ui4("dwOSBuildNumber", 19045);
+    sys->add_ui4("dwOSPlatformID", 2);
+    sys->add_str("szOSEnglish", "Windows 10 Pro 64-bit (10.0, Build 19045)");
+    sys->add_str("szOSLocalized", "Windows 10 Pro 64-bit (10.0, Build 19045)");
+    sys->add_str("szOSExEnglish", "Windows 10 Pro 64-bit");
+    sys->add_str("szOSExLocalized", "Windows 10 Pro 64-bit");
+    sys->add_str("szOSExLongEnglish", "Windows 10 Pro 64-bit (10.0, Build 19045)");
+    sys->add_str("szOSExLongLocalized", "Windows 10 Pro 64-bit (10.0, Build 19045)");
+    sys->add_str("szMachineNameEnglish", host);
+    sys->add_str("szMachineNameLocalized", host);
+    sys->add_str("szProcessorEnglish", detect_cpu_brand());
+    sys->add_str("szPhysicalMemoryEnglish", ram_str);
+    sys->add_str("ullPhysicalMemory", ull_ram_str);
+    sys->add_str("ullAvailPageFile", ull_avail_str);
+    sys->add_str("ullUsedPageFile", ull_used_str);
+    sys->add_str("szPageFileEnglish", "2048MB used, 4096MB available");
+    sys->add_str("szPageFileLocalized", "2048MB used, 4096MB available");
+    sys->add_str("szWindowsDir", "C:\\Windows");
+    sys->add_str("szDxDiagVersion", "10.00.19041.0001");
+    sys->add_str("szSystemManufacturerEnglish", "System manufacturer");
+    sys->add_str("szSystemModelEnglish", "System Product Name");
+    sys->add_str("szBIOSEnglish", "Default System BIOS");
+    sys->add_str("szLanguageEnglish", "English");
+    sys->add_str("szLanguagesEnglish", "English (Regional Setting: English)");
+    sys->add_str("szLanguagesLocalized", "English (Regional Setting: English)");
+    sys->add_str("szCSDVersion", "");
+    sys->add_bool("bDebug", false);
+    sys->add_bool("bBeta", false);
+    sys->add_bool("bIsD3DDebugRuntime", false);
+    sys->add_bool("bNECPC98", false);
+    sys->add_bool("bNetMeetingRunning", false);
+
+    /* DxDiag_DisplayDevices */
+    auto disp = root->add_child("DxDiag_DisplayDevices");
+    auto gpu0 = disp->add_child("0");
+    gpu0->add_str("szDescription", "Microsoft Basic Display Adapter");
+    gpu0->add_str("szManufacturer", "(Standard display types)");
+    gpu0->add_str("szChipType", "Generic Display");
+    gpu0->add_str("szDACType", "Integrated RAMDAC");
+    gpu0->add_str("szDeviceName", "\\\\.\\DISPLAY1");
+    gpu0->add_str("szDisplayMemoryEnglish", "4096 MB");
+    gpu0->add_str("szDisplayMemoryLocalized", "4096 MB");
+    gpu0->add_ui4("dwWidth", 1920);
+    gpu0->add_ui4("dwHeight", 1080);
+    gpu0->add_ui4("dwBpp", 32);
+    gpu0->add_ui4("dwRefreshRate", 60);
+    gpu0->add_str("szDisplayModeEnglish", "1920 x 1080 (32 bit) (60Hz)");
+    gpu0->add_str("szDisplayModeLocalized", "1920 x 1080 (32 bit) (60Hz)");
+    gpu0->add_ui4("dwDDIVersion", 12);
+    gpu0->add_str("szDDIVersionEnglish", "12");
+    gpu0->add_str("szDDIVersionLocalized", "12");
+    gpu0->add_str("szVendorId", "0x1414");
+    gpu0->add_str("szDeviceId", "0x008C");
+    gpu0->add_str("szSubSysId", "0x00000000");
+    gpu0->add_str("szRevisionId", "0x0000");
+    gpu0->add_str("szKeyDeviceID", "Enum\\PCI\\VEN_1414&DEV_008C&SUBSYS_00000000&REV_00");
+    gpu0->add_str("szKeyDeviceKey", "System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000000}\\0000");
+    gpu0->add_str("szDeviceIdentifier", "{D7B71E3E-58C0-11CF-0000-000000000000}");
+    gpu0->add_str("szDriverName", "BasicDisplay.sys");
+    gpu0->add_str("szDriverVersion", "10.00.19041.0001");
+    gpu0->add_str("szDriverAttributes", "Final Retail");
+    gpu0->add_str("szDriverLanguageEnglish", "English");
+    gpu0->add_str("szDriverLanguageLocalized", "English");
+    gpu0->add_str("szDriverDateEnglish", "1/1/2026 00:00:00");
+    gpu0->add_str("szDriverDateLocalized", "1/1/2026 00:00:00");
+    gpu0->add_str("szMonitorName", "Generic PnP Monitor");
+    gpu0->add_str("szMonitorMaxRes", "1920,1080");
+    gpu0->add_i4("iAdapter", 0);
+    gpu0->add_bool("bDDAccelerationEnabled", true);
+    gpu0->add_bool("bNoHardware", false);
+    gpu0->add_bool("bCanRenderWindow", true);
+    gpu0->add_bool("bDriverSigned", true);
+    gpu0->add_bool("bDriverSignedValid", true);
+    gpu0->add_bool("bDriverDebug", false);
+    gpu0->add_bool("bDriverBeta", false);
+    gpu0->add_bool("bAGPEnabled", true);
+    gpu0->add_bool("bAGPExists", true);
+    gpu0->add_bool("bAGPExistenceValid", true);
+
+    /* DxDiag_DirectSound */
+    auto dsound = root->add_child("DxDiag_DirectSound");
+    auto snd_devs = dsound->add_child("DxDiag_SoundDevices");
+    auto snd0 = snd_devs->add_child("0");
+    snd0->add_str("szDescription", "Primary Sound Driver");
+    snd0->add_str("szDriverName", "hdaudio.sys");
+    snd0->add_str("szDriverVersion", "10.00.19041.0001");
+    snd0->add_str("szGuidDeviceID", "{00000000-0000-0000-0000-000000000000}");
+    snd0->add_str("szHardwareID", "HDAUDIO\\FUNC_01");
+    auto cap_devs = dsound->add_child("DxDiag_SoundCaptureDevices");
+    auto cap0 = cap_devs->add_child("0");
+    cap0->add_str("szDescription", "Primary Sound Capture Driver");
+    cap0->add_str("szDriverName", "hdaudio.sys");
+    cap0->add_str("szGuidDeviceID", "{00000000-0000-0000-0000-000000000000}");
+
+    /* DxDiag_DirectInput */
+    auto dinput = root->add_child("DxDiag_DirectInput");
+    auto di_devs = dinput->add_child("DxDiag_DirectInputDevices");
+    auto di0 = di_devs->add_child("0");
+    di0->add_str("szInstanceName", "Mouse");
+    auto di1 = di_devs->add_child("1");
+    di1->add_str("szInstanceName", "Keyboard");
+
+    /* Standard auxiliary containers */
+    root->add_child("DxDiag_DirectMusic");
+    root->add_child("DxDiag_DirectPlay");
+    root->add_child("DxDiag_DirectShowFilters");
+    root->add_child("DxDiag_DirectXFiles");
+    root->add_child("DxDiag_SystemDevices");
+    auto disks = root->add_child("DxDiag_LogicalDisks");
+    auto disk0 = disks->add_child("0");
+    disk0->add_str("szDriveLetter", "C:");
+    disk0->add_str("szFileSystem", "NTFS");
+
+    return root;
+}
+
+class DxDiagContainerObj final : public tt::Com<DxDiagContainerObj, IDxDiagContainer_> {
+    std::shared_ptr<DxDiagNode> node_;
+public:
+    explicit DxDiagContainerObj(std::shared_ptr<DxDiagNode> n) : node_(std::move(n)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDxDiagContainer_) {
+            AddRef();
+            *out = static_cast<IDxDiagContainer_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI GetNumberOfChildContainers(DWORD *pdwCount) override
+    {
+        if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_INVALIDARG;
+        *pdwCount = (DWORD)node_->children.size();
+        return S_OK;
+    }
+
+    HRESULT WINAPI EnumChildContainerNames(DWORD dwIndex, WCHAR *pwszContainer, DWORD cchContainer) override
+    {
+        if (!pwszContainer || cchContainer == 0) return E_INVALIDARG;
+        if (dwIndex >= node_->children.size()) return E_INVALIDARG;
+        return write_wstr_buf(node_->children[dwIndex]->name, pwszContainer, cchContainer, DXDIAG_E_INSUFFICIENT_BUF_);
+    }
+
+    HRESULT WINAPI GetChildContainer(const WCHAR *pwszContainer, IDxDiagContainer_ **ppInstance) override
+    {
+        if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
+        *ppInstance = nullptr;
+        std::u16string path;
+        if (!safe_read_wstr(pwszContainer, &path, false) || path.empty()) return E_INVALIDARG;
+
+        std::shared_ptr<DxDiagNode> cur = node_;
+        size_t pos = 0;
+        while (pos < path.size()) {
+            size_t dot = path.find(u'.', pos);
+            std::u16string seg = (dot == std::u16string::npos) ? path.substr(pos) : path.substr(pos, dot - pos);
+            std::shared_ptr<DxDiagNode> next;
+            for (const auto &ch : cur->children) {
+                if (ascii_ieq(ch->name, seg)) { next = ch; break; }
+            }
+            if (!next) return E_INVALIDARG;
+            cur = std::move(next);
+            if (dot == std::u16string::npos) break;
+            pos = dot + 1;
+        }
+
+        auto *obj = new (std::nothrow) DxDiagContainerObj(cur);
+        if (!obj) return E_OUTOFMEMORY;
+        *ppInstance = obj;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetNumberOfProps(DWORD *pdwCount) override
+    {
+        if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_INVALIDARG;
+        *pdwCount = (DWORD)node_->props.size();
+        return S_OK;
+    }
+
+    HRESULT WINAPI EnumPropNames(DWORD dwIndex, WCHAR *pwszPropName, DWORD cchPropName) override
+    {
+        if (!pwszPropName || cchPropName == 0) return E_INVALIDARG;
+        if (dwIndex >= node_->props.size()) return E_INVALIDARG;
+        return write_wstr_buf(node_->props[dwIndex].name, pwszPropName, cchPropName, DXDIAG_E_INSUFFICIENT_BUF_);
+    }
+
+    HRESULT WINAPI GetProp(const WCHAR *pwszPropName, VARIANT *pvarProp) override
+    {
+        if (!pvarProp || !tt_mem_writable(pvarProp, sizeof(VARIANT))) return E_INVALIDARG;
+        std::u16string key;
+        if (!safe_read_wstr(pwszPropName, &key, false) || key.empty()) return E_INVALIDARG;
+        for (const auto &p : node_->props) {
+            if (ascii_ieq(p.name, key)) {
+                tt_VariantInit(pvarProp);
+                if (p.vt == VT_BSTR) {
+                    BSTR b = alloc_bstr(p.str_val);
+                    if (!b) return E_OUTOFMEMORY;
+                    pvarProp->vt = VT_BSTR;
+                    pvarProp->bstrVal = b;
+                } else if (p.vt == VT_UI4) {
+                    pvarProp->vt = VT_UI4;
+                    pvarProp->ulVal = p.ui4_val;
+                } else if (p.vt == VT_I4) {
+                    pvarProp->vt = VT_I4;
+                    pvarProp->lVal = p.i4_val;
+                } else if (p.vt == VT_BOOL) {
+                    pvarProp->vt = VT_BOOL;
+                    pvarProp->boolVal = p.bool_val ? VARIANT_TRUE : VARIANT_FALSE;
+                }
+                return S_OK;
+            }
+        }
+        return E_INVALIDARG;
+    }
+};
+
+class DxDiagProviderObj final : public tt::Com<DxDiagProviderObj, IDxDiagProvider_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    bool initialized_ = false;
+    std::shared_ptr<DxDiagNode> root_;
+public:
+    ~DxDiagProviderObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDxDiagProvider_) {
+            AddRef();
+            *out = static_cast<IDxDiagProvider_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI Initialize(DXDIAG_INIT_PARAMS_ *pParams) override
+    {
+        if (!pParams || !tt_mem_readable(pParams, sizeof(DXDIAG_INIT_PARAMS_))) return E_POINTER;
+        if (pParams->dwSize != sizeof(DXDIAG_INIT_PARAMS_) ||
+            pParams->dwDxDiagHeaderVersion != DXDIAG_DX9_SDK_VERSION_ ||
+            pParams->pReserved != nullptr) {
+            return E_INVALIDARG;
+        }
+        auto tree = build_dxdiag_tree();
+        pthread_mutex_lock(&mu_);
+        root_ = std::move(tree);
+        initialized_ = true;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetRootContainer(IDxDiagContainer_ **ppInstance) override
+    {
+        if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
+        *ppInstance = nullptr;
+        pthread_mutex_lock(&mu_);
+        bool init = initialized_;
+        std::shared_ptr<DxDiagNode> r = root_;
+        pthread_mutex_unlock(&mu_);
+        if (!init || !r) return CO_E_NOTINITIALIZED_;
+        auto *obj = new (std::nothrow) DxDiagContainerObj(std::move(r));
+        if (!obj) return E_OUTOFMEMORY;
+        *ppInstance = obj;
+        return S_OK;
+    }
+};
+
+/* ================================================================== 2. gameux (GameExplorer, GameStatistics) */
+
+enum GAME_INSTALL_SCOPE_ : DWORD {
+    GIS_NOT_INSTALLED_ = 1,
+    GIS_CURRENT_USER_  = 2,
+    GIS_ALL_USERS_     = 3,
+};
+
+enum GAMESTATS_OPEN_TYPE_ : DWORD {
+    GAMESTATS_OPEN_OPENORCREATE_ = 0,
+    GAMESTATS_OPEN_OPENONLY_     = 1,
+};
+
+enum GAMESTATS_OPEN_RESULT_ : DWORD {
+    GAMESTATS_OPEN_CREATED_ = 0,
+    GAMESTATS_OPEN_OPENED_  = 1,
+};
+
+struct IGameExplorer_ : IUnknown {
+    virtual HRESULT WINAPI AddGame(BSTR sGDFBinaryPath, BSTR sInstallDirectory,
+                                   DWORD installScope, GUID *pguidInstanceID) = 0;
+    virtual HRESULT WINAPI RemoveGame(GUID instanceID) = 0;
+    virtual HRESULT WINAPI UpdateGame(GUID instanceID) = 0;
+    virtual HRESULT WINAPI VerifyAccess(BSTR sGDFBinaryPath, BOOL *pHasAccess) = 0;
+};
+
+struct IGameExplorer2_ : IUnknown {
+    virtual HRESULT WINAPI InstallGame(const WCHAR *binaryGDFPath, const WCHAR *installDirectory,
+                                       DWORD installScope) = 0;
+    virtual HRESULT WINAPI UninstallGame(const WCHAR *binaryGDFPath) = 0;
+    virtual HRESULT WINAPI CheckAccess(const WCHAR *binaryGDFPath, BOOL *pHasAccess) = 0;
+};
+
+struct IGameStatistics_ : IUnknown {
+    virtual HRESULT WINAPI GetMaxCategoryLength(UINT *cch) = 0;
+    virtual HRESULT WINAPI GetMaxNameLength(UINT *cch) = 0;
+    virtual HRESULT WINAPI GetMaxValueLength(UINT *cch) = 0;
+    virtual HRESULT WINAPI GetMaxCategories(WORD *pMax) = 0;
+    virtual HRESULT WINAPI GetMaxStatsPerCategory(WORD *pMax) = 0;
+    virtual HRESULT WINAPI SetCategoryTitle(WORD categoryIndex, const WCHAR *title) = 0;
+    virtual HRESULT WINAPI GetCategoryTitle(WORD categoryIndex, WCHAR **pTitle) = 0;
+    virtual HRESULT WINAPI GetStatistic(WORD categoryIndex, WORD statIndex, WCHAR **pName, WCHAR **pValue) = 0;
+    virtual HRESULT WINAPI SetStatistic(WORD categoryIndex, WORD statIndex, const WCHAR *name, const WCHAR *value) = 0;
+    virtual HRESULT WINAPI Save(BOOL trackChanges) = 0;
+    virtual HRESULT WINAPI SetLastPlayedCategory(UINT categoryIndex) = 0;
+    virtual HRESULT WINAPI GetLastPlayedCategory(UINT *pCategoryIndex) = 0;
+};
+
+struct IGameStatisticsMgr_ : IUnknown {
+    virtual HRESULT WINAPI GetGameStatistics(const WCHAR *GDFBinaryPath, DWORD openType,
+                                             DWORD *pOpenResult, IGameStatistics_ **ppiStats) = 0;
+    virtual HRESULT WINAPI RemoveGameStatistics(const WCHAR *GDFBinaryPath) = 0;
+};
+
+struct InstalledGameRec {
+    GUID instance_id;
+    std::u16string gdf_path;
+    std::u16string install_dir;
+    DWORD scope;
+};
+
+static pthread_mutex_t g_gameux_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<InstalledGameRec> g_installed_games;
+
+struct GameStatEntry {
+    std::u16string name;
+    std::u16string value;
+};
+struct GameStatCategory {
+    std::u16string title;
+    GameStatEntry stats[10];
+};
+struct GameStatsData {
+    std::u16string gdf_path;
+    GameStatCategory categories[10];
+    UINT last_played = 0;
+};
+static std::vector<std::shared_ptr<GameStatsData>> g_game_stats_store;
+
+class GameExplorerObj final : public tt::Com<GameExplorerObj, IGameExplorer_> {
+    class Explorer2TearOff final : public IGameExplorer2_ {
+        GameExplorerObj *p_;
+    public:
+        explicit Explorer2TearOff(GameExplorerObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI InstallGame(const WCHAR *binaryGDFPath, const WCHAR *installDirectory, DWORD installScope) override
+        {
+            std::u16string gdf, dir;
+            if (!safe_read_wstr(binaryGDFPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
+            if (!safe_read_wstr(installDirectory, &dir, true)) return E_INVALIDARG;
+            if (installScope != GIS_CURRENT_USER_ && installScope != GIS_ALL_USERS_) return E_INVALIDARG;
+            pthread_mutex_lock(&g_gameux_mu);
+            bool found = false;
+            for (auto &rec : g_installed_games) {
+                if (ascii_ieq(rec.gdf_path, gdf)) {
+                    rec.install_dir = dir;
+                    rec.scope = installScope;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                g_installed_games.push_back(InstalledGameRec{ make_unique_guid(), gdf, dir, installScope });
+            }
+            pthread_mutex_unlock(&g_gameux_mu);
+            return S_OK;
+        }
+        HRESULT WINAPI UninstallGame(const WCHAR *binaryGDFPath) override
+        {
+            std::u16string gdf;
+            if (!safe_read_wstr(binaryGDFPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
+            pthread_mutex_lock(&g_gameux_mu);
+            for (auto it = g_installed_games.begin(); it != g_installed_games.end(); ++it) {
+                if (ascii_ieq(it->gdf_path, gdf)) { g_installed_games.erase(it); break; }
+            }
+            pthread_mutex_unlock(&g_gameux_mu);
+            return S_OK;
+        }
+        HRESULT WINAPI CheckAccess(const WCHAR *binaryGDFPath, BOOL *pHasAccess) override
+        {
+            if (!pHasAccess || !tt_mem_writable(pHasAccess, sizeof(BOOL))) return E_INVALIDARG;
+            std::u16string gdf;
+            if (!safe_read_wstr(binaryGDFPath, &gdf, false) || gdf.empty()) {
+                *pHasAccess = FALSE;
+                return E_INVALIDARG;
+            }
+            *pHasAccess = TRUE;
+            return S_OK;
+        }
+    };
+
+    Explorer2TearOff v2_{ this };
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IGameExplorer_) {
+            AddRef(); *out = static_cast<IGameExplorer_ *>(this); return S_OK;
+        }
+        if (iid == IID_IGameExplorer2_) {
+            AddRef(); *out = static_cast<IGameExplorer2_ *>(&v2_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI AddGame(BSTR sGDFBinaryPath, BSTR sInstallDirectory,
+                           DWORD installScope, GUID *pguidInstanceID) override
+    {
+        if (!pguidInstanceID || !tt_mem_writable(pguidInstanceID, sizeof(GUID))) return E_INVALIDARG;
+        std::u16string gdf, dir;
+        if (!safe_read_wstr(sGDFBinaryPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
+        if (!safe_read_wstr(sInstallDirectory, &dir, true)) return E_INVALIDARG;
+        if (installScope != GIS_CURRENT_USER_ && installScope != GIS_ALL_USERS_) return E_INVALIDARG;
+
+        GUID zero{};
+        GUID id = *pguidInstanceID;
+        if (id == zero) id = make_unique_guid();
+        *pguidInstanceID = id;
+
+        pthread_mutex_lock(&g_gameux_mu);
+        bool updated = false;
+        for (auto &rec : g_installed_games) {
+            if (rec.instance_id == id) {
+                rec.gdf_path = gdf;
+                rec.install_dir = dir;
+                rec.scope = installScope;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) g_installed_games.push_back(InstalledGameRec{ id, gdf, dir, installScope });
+        pthread_mutex_unlock(&g_gameux_mu);
+        return S_OK;
+    }
+
+    HRESULT WINAPI RemoveGame(GUID instanceID) override
+    {
+        pthread_mutex_lock(&g_gameux_mu);
+        bool removed = false;
+        for (auto it = g_installed_games.begin(); it != g_installed_games.end(); ++it) {
+            if (it->instance_id == instanceID) { g_installed_games.erase(it); removed = true; break; }
+        }
+        pthread_mutex_unlock(&g_gameux_mu);
+        return removed ? S_OK : E_FAIL;
+    }
+
+    HRESULT WINAPI UpdateGame(GUID instanceID) override
+    {
+        pthread_mutex_lock(&g_gameux_mu);
+        bool found = false;
+        for (const auto &rec : g_installed_games) {
+            if (rec.instance_id == instanceID) { found = true; break; }
+        }
+        pthread_mutex_unlock(&g_gameux_mu);
+        return found ? S_OK : E_FAIL;
+    }
+
+    HRESULT WINAPI VerifyAccess(BSTR sGDFBinaryPath, BOOL *pHasAccess) override
+    {
+        if (!pHasAccess || !tt_mem_writable(pHasAccess, sizeof(BOOL))) return E_INVALIDARG;
+        std::u16string gdf;
+        if (!safe_read_wstr(sGDFBinaryPath, &gdf, false) || gdf.empty()) {
+            *pHasAccess = FALSE;
+            return E_INVALIDARG;
+        }
+        *pHasAccess = TRUE;
+        return S_OK;
+    }
+};
+
+class GameStatisticsObj final : public tt::Com<GameStatisticsObj, IGameStatistics_> {
+    std::shared_ptr<GameStatsData> data_;
+    static constexpr UINT kMaxLen = 60;
+    static constexpr WORD kMaxCats = 10;
+    static constexpr WORD kMaxStats = 10;
+public:
+    explicit GameStatisticsObj(std::shared_ptr<GameStatsData> d) : data_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IGameStatistics_) {
+            AddRef(); *out = static_cast<IGameStatistics_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI GetMaxCategoryLength(UINT *cch) override
+    {
+        if (!cch || !tt_mem_writable(cch, sizeof(UINT))) return E_INVALIDARG;
+        *cch = kMaxLen;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxNameLength(UINT *cch) override
+    {
+        if (!cch || !tt_mem_writable(cch, sizeof(UINT))) return E_INVALIDARG;
+        *cch = kMaxLen;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxValueLength(UINT *cch) override
+    {
+        if (!cch || !tt_mem_writable(cch, sizeof(UINT))) return E_INVALIDARG;
+        *cch = kMaxLen;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxCategories(WORD *pMax) override
+    {
+        if (!pMax || !tt_mem_writable(pMax, sizeof(WORD))) return E_INVALIDARG;
+        *pMax = kMaxCats;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxStatsPerCategory(WORD *pMax) override
+    {
+        if (!pMax || !tt_mem_writable(pMax, sizeof(WORD))) return E_INVALIDARG;
+        *pMax = kMaxStats;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCategoryTitle(WORD categoryIndex, const WCHAR *title) override
+    {
+        if (categoryIndex >= kMaxCats) return E_INVALIDARG;
+        std::u16string t;
+        if (!safe_read_wstr(title, &t, true)) return E_INVALIDARG;
+        if (t.size() > kMaxLen) t.resize(kMaxLen);
+        pthread_mutex_lock(&g_gameux_mu);
+        data_->categories[categoryIndex].title = t;
+        pthread_mutex_unlock(&g_gameux_mu);
+        return S_OK;
+    }
+    HRESULT WINAPI GetCategoryTitle(WORD categoryIndex, WCHAR **pTitle) override
+    {
+        if (!pTitle || !tt_mem_writable(pTitle, sizeof(WCHAR *))) return E_INVALIDARG;
+        *pTitle = nullptr;
+        if (categoryIndex >= kMaxCats) return E_INVALIDARG;
+        pthread_mutex_lock(&g_gameux_mu);
+        std::u16string t = data_->categories[categoryIndex].title;
+        pthread_mutex_unlock(&g_gameux_mu);
+        if (t.empty()) return S_OK;
+        WCHAR *p = alloc_cotask_wstr(t);
+        if (!p) return E_OUTOFMEMORY;
+        *pTitle = p;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStatistic(WORD categoryIndex, WORD statIndex, WCHAR **pName, WCHAR **pValue) override
+    {
+        if (categoryIndex >= kMaxCats || statIndex >= kMaxStats) return E_INVALIDARG;
+        if (pName && !tt_mem_writable(pName, sizeof(WCHAR *))) return E_POINTER;
+        if (pValue && !tt_mem_writable(pValue, sizeof(WCHAR *))) return E_POINTER;
+        if (pName) *pName = nullptr;
+        if (pValue) *pValue = nullptr;
+        pthread_mutex_lock(&g_gameux_mu);
+        std::u16string nm = data_->categories[categoryIndex].stats[statIndex].name;
+        std::u16string vl = data_->categories[categoryIndex].stats[statIndex].value;
+        pthread_mutex_unlock(&g_gameux_mu);
+        WCHAR *pn = nullptr, *pv = nullptr;
+        if (pName && !nm.empty()) {
+            pn = alloc_cotask_wstr(nm);
+            if (!pn) return E_OUTOFMEMORY;
+        }
+        if (pValue && !vl.empty()) {
+            pv = alloc_cotask_wstr(vl);
+            if (!pv) { if (pn) tt_heap_free(pn); return E_OUTOFMEMORY; }
+        }
+        if (pName) *pName = pn;
+        if (pValue) *pValue = pv;
+        return S_OK;
+    }
+    HRESULT WINAPI SetStatistic(WORD categoryIndex, WORD statIndex, const WCHAR *name, const WCHAR *value) override
+    {
+        if (categoryIndex >= kMaxCats || statIndex >= kMaxStats) return E_INVALIDARG;
+        std::u16string nm, vl;
+        if (!safe_read_wstr(name, &nm, true) || !safe_read_wstr(value, &vl, true)) return E_INVALIDARG;
+        if (nm.size() > kMaxLen) nm.resize(kMaxLen);
+        if (vl.size() > kMaxLen) vl.resize(kMaxLen);
+        pthread_mutex_lock(&g_gameux_mu);
+        data_->categories[categoryIndex].stats[statIndex].name = nm;
+        data_->categories[categoryIndex].stats[statIndex].value = vl;
+        pthread_mutex_unlock(&g_gameux_mu);
+        return S_OK;
+    }
+    HRESULT WINAPI Save(BOOL) override { return S_OK; }
+    HRESULT WINAPI SetLastPlayedCategory(UINT categoryIndex) override
+    {
+        if (categoryIndex >= kMaxCats) return E_INVALIDARG;
+        pthread_mutex_lock(&g_gameux_mu);
+        data_->last_played = categoryIndex;
+        pthread_mutex_unlock(&g_gameux_mu);
+        return S_OK;
+    }
+    HRESULT WINAPI GetLastPlayedCategory(UINT *pCategoryIndex) override
+    {
+        if (!pCategoryIndex || !tt_mem_writable(pCategoryIndex, sizeof(UINT))) return E_INVALIDARG;
+        pthread_mutex_lock(&g_gameux_mu);
+        *pCategoryIndex = data_->last_played;
+        pthread_mutex_unlock(&g_gameux_mu);
+        return S_OK;
+    }
+};
+
+class GameStatisticsMgrObj final : public tt::Com<GameStatisticsMgrObj, IGameStatisticsMgr_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IGameStatisticsMgr_) {
+            AddRef(); *out = static_cast<IGameStatisticsMgr_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI GetGameStatistics(const WCHAR *GDFBinaryPath, DWORD openType,
+                                     DWORD *pOpenResult, IGameStatistics_ **ppiStats) override
+    {
+        if (!ppiStats || !tt_mem_writable(ppiStats, sizeof(IGameStatistics_ *))) return E_INVALIDARG;
+        *ppiStats = nullptr;
+        if (pOpenResult && !tt_mem_writable(pOpenResult, sizeof(DWORD))) return E_POINTER;
+        std::u16string gdf;
+        if (!safe_read_wstr(GDFBinaryPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
+        if (openType != GAMESTATS_OPEN_OPENORCREATE_ && openType != GAMESTATS_OPEN_OPENONLY_) return E_INVALIDARG;
+
+        std::shared_ptr<GameStatsData> found;
+        DWORD result = GAMESTATS_OPEN_OPENED_;
+        pthread_mutex_lock(&g_gameux_mu);
+        for (const auto &s : g_game_stats_store) {
+            if (ascii_ieq(s->gdf_path, gdf)) { found = s; break; }
+        }
+        if (!found) {
+            if (openType == GAMESTATS_OPEN_OPENONLY_) {
+                pthread_mutex_unlock(&g_gameux_mu);
+                return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+            }
+            found = std::make_shared<GameStatsData>();
+            found->gdf_path = gdf;
+            g_game_stats_store.push_back(found);
+            result = GAMESTATS_OPEN_CREATED_;
+        }
+        pthread_mutex_unlock(&g_gameux_mu);
+
+        auto *obj = new (std::nothrow) GameStatisticsObj(std::move(found));
+        if (!obj) return E_OUTOFMEMORY;
+        if (pOpenResult) *pOpenResult = result;
+        *ppiStats = obj;
+        return S_OK;
+    }
+
+    HRESULT WINAPI RemoveGameStatistics(const WCHAR *GDFBinaryPath) override
+    {
+        std::u16string gdf;
+        if (!safe_read_wstr(GDFBinaryPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&g_gameux_mu);
+        for (auto it = g_game_stats_store.begin(); it != g_game_stats_store.end(); ++it) {
+            if (ascii_ieq((*it)->gdf_path, gdf)) { g_game_stats_store.erase(it); break; }
+        }
+        pthread_mutex_unlock(&g_gameux_mu);
+        return S_OK;
+    }
+};
+
+/* ================================================================== 3. wuapi (5 classes) */
+
+struct IAutomaticUpdatesSettings_ : IDispatch {
+    virtual HRESULT WINAPI get_NotificationLevel(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_NotificationLevel(LONG value) = 0;
+    virtual HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI get_Required(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI get_ScheduledInstallationDay(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_ScheduledInstallationDay(LONG value) = 0;
+    virtual HRESULT WINAPI get_ScheduledInstallationTime(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_ScheduledInstallationTime(LONG value) = 0;
+    virtual HRESULT WINAPI Refresh() = 0;
+    virtual HRESULT WINAPI Save() = 0;
+};
+
+struct IAutomaticUpdates_ : IDispatch {
+    virtual HRESULT WINAPI DetectNow() = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+    virtual HRESULT WINAPI ShowSettingsDialog() = 0;
+    virtual HRESULT WINAPI get_Settings(IAutomaticUpdatesSettings_ **retval) = 0;
+    virtual HRESULT WINAPI get_ServiceEnabled(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI EnableService() = 0;
+};
+
+struct ISystemInformation_ : IDispatch {
+    virtual HRESULT WINAPI get_OemHardwareSupportLink(BSTR *retval) = 0;
+    virtual HRESULT WINAPI get_RebootRequired(VARIANT_BOOL *retval) = 0;
+};
+
+struct IWindowsUpdateAgentInfo_ : IDispatch {
+    virtual HRESULT WINAPI GetInfo(VARIANT varInfoIdentifier, VARIANT *retval) = 0;
+};
+
+struct IInstallationResult_ : IDispatch {
+    virtual HRESULT WINAPI get_HResult(LONG *retval) = 0;
+    virtual HRESULT WINAPI get_RebootRequired(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI get_ResultCode(LONG *retval) = 0;
+    virtual HRESULT WINAPI GetUpdateResult(LONG updateIndex, IUnknown **retval) = 0;
+};
+
+struct IUpdateInstaller_ : IDispatch {
+    virtual HRESULT WINAPI get_ClientApplicationID(BSTR *retval) = 0;
+    virtual HRESULT WINAPI put_ClientApplicationID(BSTR value) = 0;
+    virtual HRESULT WINAPI get_IsForced(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI put_IsForced(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ParentHwnd(HANDLE *retval) = 0;
+    virtual HRESULT WINAPI put_ParentHwnd(HANDLE value) = 0;
+    virtual HRESULT WINAPI put_ParentWindow(IUnknown *value) = 0;
+    virtual HRESULT WINAPI get_ParentWindow(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI get_Updates(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI put_Updates(IUnknown *value) = 0;
+    virtual HRESULT WINAPI BeginInstall(IUnknown *onProgressChanged, IUnknown *onCompleted,
+                                        VARIANT state, IUnknown **retval) = 0;
+    virtual HRESULT WINAPI BeginUninstall(IUnknown *onProgressChanged, IUnknown *onCompleted,
+                                          VARIANT state, IUnknown **retval) = 0;
+    virtual HRESULT WINAPI EndInstall(IUnknown *value, IInstallationResult_ **retval) = 0;
+    virtual HRESULT WINAPI EndUninstall(IUnknown *value, IInstallationResult_ **retval) = 0;
+    virtual HRESULT WINAPI Install(IInstallationResult_ **retval) = 0;
+    virtual HRESULT WINAPI RunWizard(BSTR dialogTitle, IInstallationResult_ **retval) = 0;
+    virtual HRESULT WINAPI get_IsBusy(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI Uninstall(IInstallationResult_ **retval) = 0;
+    virtual HRESULT WINAPI get_AllowSourcePrompts(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI put_AllowSourcePrompts(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_RebootRequiredBeforeInstallation(VARIANT_BOOL *retval) = 0;
+};
+
+struct ISearchResult_ : IDispatch {
+    virtual HRESULT WINAPI get_ResultCode(LONG *retval) = 0;
+    virtual HRESULT WINAPI get_RootCategories(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI get_Updates(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI get_Warnings(IUnknown **retval) = 0;
+};
+
+struct IUpdateSearcher_ : IDispatch {
+    virtual HRESULT WINAPI get_CanAutomaticallyUpgradeService(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI put_CanAutomaticallyUpgradeService(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ClientApplicationID(BSTR *retval) = 0;
+    virtual HRESULT WINAPI put_ClientApplicationID(BSTR value) = 0;
+    virtual HRESULT WINAPI get_IncludePotentiallySupersededUpdates(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI put_IncludePotentiallySupersededUpdates(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ServerSelection(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_ServerSelection(LONG value) = 0;
+    virtual HRESULT WINAPI BeginSearch(BSTR criteria, IUnknown *onCompleted, VARIANT state, IUnknown **retval) = 0;
+    virtual HRESULT WINAPI EndSearch(IUnknown *searchJob, ISearchResult_ **retval) = 0;
+    virtual HRESULT WINAPI EscapeString(BSTR unescaped, BSTR *retval) = 0;
+    virtual HRESULT WINAPI QueryHistory(LONG startIndex, LONG count, IUnknown **retval) = 0;
+    virtual HRESULT WINAPI Search(BSTR criteria, ISearchResult_ **retval) = 0;
+    virtual HRESULT WINAPI get_Online(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI put_Online(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI GetTotalHistoryCount(LONG *retval) = 0;
+    virtual HRESULT WINAPI get_ServiceID(BSTR *retval) = 0;
+    virtual HRESULT WINAPI put_ServiceID(BSTR value) = 0;
+};
+
+struct IDownloadResult_ : IDispatch {
+    virtual HRESULT WINAPI get_HResult(LONG *retval) = 0;
+    virtual HRESULT WINAPI get_ResultCode(LONG *retval) = 0;
+    virtual HRESULT WINAPI GetUpdateResult(LONG updateIndex, IUnknown **retval) = 0;
+};
+
+struct IUpdateDownloader_ : IDispatch {
+    virtual HRESULT WINAPI get_ClientApplicationID(BSTR *retval) = 0;
+    virtual HRESULT WINAPI put_ClientApplicationID(BSTR value) = 0;
+    virtual HRESULT WINAPI get_IsForced(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI put_IsForced(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_Priority(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_Priority(LONG value) = 0;
+    virtual HRESULT WINAPI get_Updates(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI put_Updates(IUnknown *value) = 0;
+    virtual HRESULT WINAPI BeginDownload(IUnknown *onProgressChanged, IUnknown *onCompleted,
+                                         VARIANT state, IUnknown **retval) = 0;
+    virtual HRESULT WINAPI Download(IDownloadResult_ **retval) = 0;
+    virtual HRESULT WINAPI EndDownload(IUnknown *value, IDownloadResult_ **retval) = 0;
+};
+
+struct IUpdateSession_ : IDispatch {
+    virtual HRESULT WINAPI get_ClientApplicationID(BSTR *retval) = 0;
+    virtual HRESULT WINAPI put_ClientApplicationID(BSTR value) = 0;
+    virtual HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI get_WebProxy(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI put_WebProxy(IUnknown *value) = 0;
+    virtual HRESULT WINAPI CreateUpdateSearcher(IUpdateSearcher_ **retval) = 0;
+    virtual HRESULT WINAPI CreateUpdateDownloader(IUpdateDownloader_ **retval) = 0;
+    virtual HRESULT WINAPI CreateUpdateInstaller(IUpdateInstaller_ **retval) = 0;
+};
+
+class AutomaticUpdatesSettingsObj final : public tt::Com<AutomaticUpdatesSettingsObj, IAutomaticUpdatesSettings_> {
+    LONG notif_level_ = 4; /* aunlScheduledInstallation */
+    LONG sched_day_ = 0;
+    LONG sched_time_ = 3;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IAutomaticUpdatesSettings_) {
+            AddRef(); *out = static_cast<IAutomaticUpdatesSettings_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_NotificationLevel(LONG *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER;
+        *r = __atomic_load_n(&notif_level_, __ATOMIC_ACQUIRE); return S_OK;
+    }
+    HRESULT WINAPI put_NotificationLevel(LONG v) override
+    {
+        if (v < 0 || v > 4) return E_INVALIDARG;
+        __atomic_store_n(&notif_level_, v, __ATOMIC_RELEASE); return S_OK;
+    }
+    HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *r = VARIANT_FALSE; return S_OK;
+    }
+    HRESULT WINAPI get_Required(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *r = VARIANT_FALSE; return S_OK;
+    }
+    HRESULT WINAPI get_ScheduledInstallationDay(LONG *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER;
+        *r = __atomic_load_n(&sched_day_, __ATOMIC_ACQUIRE); return S_OK;
+    }
+    HRESULT WINAPI put_ScheduledInstallationDay(LONG v) override
+    {
+        if (v < 0 || v > 7) return E_INVALIDARG;
+        __atomic_store_n(&sched_day_, v, __ATOMIC_RELEASE); return S_OK;
+    }
+    HRESULT WINAPI get_ScheduledInstallationTime(LONG *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER;
+        *r = __atomic_load_n(&sched_time_, __ATOMIC_ACQUIRE); return S_OK;
+    }
+    HRESULT WINAPI put_ScheduledInstallationTime(LONG v) override
+    {
+        if (v < 0 || v > 23) return E_INVALIDARG;
+        __atomic_store_n(&sched_time_, v, __ATOMIC_RELEASE); return S_OK;
+    }
+    HRESULT WINAPI Refresh() override { return S_OK; }
+    HRESULT WINAPI Save() override { return S_OK; }
+};
+
+class AutomaticUpdatesObj final : public tt::Com<AutomaticUpdatesObj, IAutomaticUpdates_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IAutomaticUpdates_) {
+            AddRef(); *out = static_cast<IAutomaticUpdates_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = { { "ServiceEnabled", 1 }, { "Settings", 2 } };
+        return dispatch_get_ids(kTbl, 2, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
+        if (id == 1) {
+            if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = VARIANT_TRUE; }
+            return S_OK;
+        }
+        if (id == 2) {
+            IAutomaticUpdatesSettings_ *s = nullptr;
+            HRESULT hr = get_Settings(&s);
+            if (hr < 0) return hr;
+            if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = s; }
+            else s->Release();
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI DetectNow() override { return S_OK; }
+    HRESULT WINAPI Pause() override { return S_OK; }
+    HRESULT WINAPI Resume() override { return S_OK; }
+    HRESULT WINAPI ShowSettingsDialog() override { return S_OK; }
+    HRESULT WINAPI get_Settings(IAutomaticUpdatesSettings_ **retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(IAutomaticUpdatesSettings_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) AutomaticUpdatesSettingsObj();
+        if (!o) { *retval = nullptr; return E_OUTOFMEMORY; }
+        *retval = o;
+        return S_OK;
+    }
+    HRESULT WINAPI get_ServiceEnabled(VARIANT_BOOL *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *retval = VARIANT_TRUE;
+        return S_OK;
+    }
+    HRESULT WINAPI EnableService() override { return S_OK; }
+};
+
+class SystemInformationObj final : public tt::Com<SystemInformationObj, ISystemInformation_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_ISystemInformation_) {
+            AddRef(); *out = static_cast<ISystemInformation_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = { { "OemHardwareSupportLink", 1 }, { "RebootRequired", 2 } };
+        return dispatch_get_ids(kTbl, 2, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
+        if (id == 1) {
+            if (res) {
+                BSTR b = alloc_bstr(u"");
+                if (!b) return E_OUTOFMEMORY;
+                tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b;
+            }
+            return S_OK;
+        }
+        if (id == 2) {
+            if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = VARIANT_FALSE; }
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI get_OemHardwareSupportLink(BSTR *retval) override { return copy_bstr_out(u"", retval); }
+    HRESULT WINAPI get_RebootRequired(VARIANT_BOOL *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *retval = VARIANT_FALSE;
+        return S_OK;
+    }
+};
+
+class WindowsUpdateAgentInfoObj final : public tt::Com<WindowsUpdateAgentInfoObj, IWindowsUpdateAgentInfo_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IWindowsUpdateAgentInfo_) {
+            AddRef(); *out = static_cast<IWindowsUpdateAgentInfo_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = { { "GetInfo", 0x60020001 } };
+        return dispatch_get_ids(kTbl, 1, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (id == 0x60020001 && (flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_))) {
+            if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1 ||
+                !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+            VARIANT out; tt_VariantInit(&out);
+            HRESULT hr = GetInfo(p->rgvarg[0], &out);
+            if (hr < 0) return hr;
+            if (res) *res = out; else tt_VariantClear(&out);
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
+    HRESULT WINAPI GetInfo(VARIANT varInfoIdentifier, VARIANT *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(retval);
+        std::u16string key;
+        if (variant_to_u16(&varInfoIdentifier, &key) < 0) return E_INVALIDARG;
+        if (ascii_ieq_cstr(key, "ApiMajorVersion")) {
+            retval->vt = VT_I4; retval->lVal = 2; return S_OK;
+        }
+        if (ascii_ieq_cstr(key, "ApiMinorVersion")) {
+            retval->vt = VT_I4; retval->lVal = 0; return S_OK;
+        }
+        if (ascii_ieq_cstr(key, "ProductVersionString")) {
+            BSTR b = alloc_bstr(u"10.0.19041.1");
+            if (!b) return E_OUTOFMEMORY;
+            retval->vt = VT_BSTR; retval->bstrVal = b; return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+};
+
+class InstallationResultObj final : public tt::Com<InstallationResultObj, IInstallationResult_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IInstallationResult_) {
+            AddRef(); *out = static_cast<IInstallationResult_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_HResult(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 0; return S_OK; }
+    HRESULT WINAPI get_RebootRequired(VARIANT_BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER; *r = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; /* orcSucceeded */ return S_OK; }
+    HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_INVALIDARG; }
+};
+
+class UpdateInstallerObj final : public tt::Com<UpdateInstallerObj, IUpdateInstaller_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string client_id_;
+    VARIANT_BOOL forced_ = VARIANT_FALSE;
+    VARIANT_BOOL allow_prompts_ = VARIANT_TRUE;
+    HANDLE parent_hwnd_ = nullptr;
+    ComBox<IUnknown> parent_win_;
+    ComBox<IUnknown> updates_;
+public:
+    ~UpdateInstallerObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IUpdateInstaller_) {
+            AddRef(); *out = static_cast<IUpdateInstaller_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_ClientApplicationID(BSTR *retval) override
+    {
+        pthread_mutex_lock(&mu_); std::u16string s = client_id_; pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(s, retval);
+    }
+    HRESULT WINAPI put_ClientApplicationID(BSTR value) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(value, &s, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); client_id_ = std::move(s); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_IsForced(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = forced_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_IsForced(VARIANT_BOOL v) override
+    {
+        pthread_mutex_lock(&mu_); forced_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_ParentHwnd(HANDLE *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(HANDLE))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = parent_hwnd_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_ParentHwnd(HANDLE v) override
+    {
+        pthread_mutex_lock(&mu_); parent_hwnd_ = v; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_ParentWindow(IUnknown *v) override
+    {
+        if (v && !probe_com_ptr(v)) return E_INVALIDARG;
+        if (v) v->AddRef();
+        ComBox<IUnknown> nb = adopt_com(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(parent_win_); parent_win_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_ParentWindow(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = parent_win_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *r = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Updates(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = updates_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *r = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Updates(IUnknown *v) override
+    {
+        if (v && !probe_com_ptr(v)) return E_INVALIDARG;
+        if (v) v->AddRef();
+        ComBox<IUnknown> nb = adopt_com(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(updates_); updates_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI BeginInstall(IUnknown *, IUnknown *, VARIANT, IUnknown **r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI BeginUninstall(IUnknown *, IUnknown *, VARIANT, IUnknown **r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI EndInstall(IUnknown *, IInstallationResult_ **r) override { return Install(r); }
+    HRESULT WINAPI EndUninstall(IUnknown *, IInstallationResult_ **r) override { return Uninstall(r); }
+    HRESULT WINAPI Install(IInstallationResult_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IInstallationResult_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) InstallationResultObj();
+        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = o;
+        return S_OK;
+    }
+    HRESULT WINAPI RunWizard(BSTR, IInstallationResult_ **r) override { return Install(r); }
+    HRESULT WINAPI get_IsBusy(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *r = VARIANT_FALSE; return S_OK;
+    }
+    HRESULT WINAPI Uninstall(IInstallationResult_ **r) override { return Install(r); }
+    HRESULT WINAPI get_AllowSourcePrompts(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = allow_prompts_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_AllowSourcePrompts(VARIANT_BOOL v) override
+    {
+        pthread_mutex_lock(&mu_); allow_prompts_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_RebootRequiredBeforeInstallation(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *r = VARIANT_FALSE; return S_OK;
+    }
+};
+
+class SearchResultObj final : public tt::Com<SearchResultObj, ISearchResult_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_ISearchResult_) {
+            AddRef(); *out = static_cast<ISearchResult_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; return S_OK; }
+    HRESULT WINAPI get_RootCategories(IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return S_OK; }
+    HRESULT WINAPI get_Updates(IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return S_OK; }
+    HRESULT WINAPI get_Warnings(IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return S_OK; }
+};
+
+class UpdateSearcherObj final : public tt::Com<UpdateSearcherObj, IUpdateSearcher_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string client_id_;
+    std::u16string service_id_;
+    VARIANT_BOOL auto_upgrade_ = VARIANT_FALSE;
+    VARIANT_BOOL include_superseded_ = VARIANT_FALSE;
+    VARIANT_BOOL online_ = VARIANT_TRUE;
+    LONG server_sel_ = 0;
+public:
+    ~UpdateSearcherObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IUpdateSearcher_) {
+            AddRef(); *out = static_cast<IUpdateSearcher_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_CanAutomaticallyUpgradeService(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = auto_upgrade_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_CanAutomaticallyUpgradeService(VARIANT_BOOL v) override
+    {
+        pthread_mutex_lock(&mu_); auto_upgrade_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_ClientApplicationID(BSTR *r) override
+    {
+        pthread_mutex_lock(&mu_); std::u16string s = client_id_; pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(s, r);
+    }
+    HRESULT WINAPI put_ClientApplicationID(BSTR v) override
+    {
+        std::u16string s; if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); client_id_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_IncludePotentiallySupersededUpdates(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = include_superseded_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_IncludePotentiallySupersededUpdates(VARIANT_BOOL v) override
+    {
+        pthread_mutex_lock(&mu_); include_superseded_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_ServerSelection(LONG *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = server_sel_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_ServerSelection(LONG v) override
+    {
+        pthread_mutex_lock(&mu_); server_sel_ = v; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI BeginSearch(BSTR, IUnknown *, VARIANT, IUnknown **r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI EndSearch(IUnknown *, ISearchResult_ **r) override { return Search(nullptr, r); }
+    HRESULT WINAPI EscapeString(BSTR unescaped, BSTR *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
+        std::u16string src;
+        if (!safe_read_wstr(unescaped, &src, false)) return E_INVALIDARG;
+        std::u16string out;
+        out.reserve(src.size());
+        for (char16_t c : src) {
+            if (c == u'\'') out.push_back(u'\'');
+            out.push_back(c);
+        }
+        return copy_bstr_out(out, retval);
+    }
+    HRESULT WINAPI QueryHistory(LONG, LONG, IUnknown **r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Search(BSTR, ISearchResult_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(ISearchResult_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) SearchResultObj();
+        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = o;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Online(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = online_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_Online(VARIANT_BOOL v) override
+    {
+        pthread_mutex_lock(&mu_); online_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI GetTotalHistoryCount(LONG *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER;
+        *r = 0; return S_OK;
+    }
+    HRESULT WINAPI get_ServiceID(BSTR *r) override
+    {
+        pthread_mutex_lock(&mu_); std::u16string s = service_id_; pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(s, r);
+    }
+    HRESULT WINAPI put_ServiceID(BSTR v) override
+    {
+        std::u16string s; if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); service_id_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK;
+    }
+};
+
+class DownloadResultObj final : public tt::Com<DownloadResultObj, IDownloadResult_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDownloadResult_) {
+            AddRef(); *out = static_cast<IDownloadResult_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_HResult(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 0; return S_OK; }
+    HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; return S_OK; }
+    HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_INVALIDARG; }
+};
+
+class UpdateDownloaderObj final : public tt::Com<UpdateDownloaderObj, IUpdateDownloader_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string client_id_;
+    VARIANT_BOOL forced_ = VARIANT_FALSE;
+    LONG priority_ = 2;
+    ComBox<IUnknown> updates_;
+public:
+    ~UpdateDownloaderObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IUpdateDownloader_) {
+            AddRef(); *out = static_cast<IUpdateDownloader_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_ClientApplicationID(BSTR *r) override
+    {
+        pthread_mutex_lock(&mu_); std::u16string s = client_id_; pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(s, r);
+    }
+    HRESULT WINAPI put_ClientApplicationID(BSTR v) override
+    {
+        std::u16string s; if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); client_id_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_IsForced(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = forced_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_IsForced(VARIANT_BOOL v) override
+    {
+        pthread_mutex_lock(&mu_); forced_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_Priority(LONG *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = priority_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_Priority(LONG v) override
+    {
+        pthread_mutex_lock(&mu_); priority_ = v; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_Updates(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = updates_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *r = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Updates(IUnknown *v) override
+    {
+        if (v && !probe_com_ptr(v)) return E_INVALIDARG;
+        if (v) v->AddRef();
+        ComBox<IUnknown> nb = adopt_com(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(updates_); updates_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI BeginDownload(IUnknown *, IUnknown *, VARIANT, IUnknown **r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Download(IDownloadResult_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IDownloadResult_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) DownloadResultObj();
+        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = o;
+        return S_OK;
+    }
+    HRESULT WINAPI EndDownload(IUnknown *, IDownloadResult_ **r) override { return Download(r); }
+};
+
+class UpdateSessionObj final : public tt::Com<UpdateSessionObj, IUpdateSession_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string client_id_;
+    ComBox<IUnknown> proxy_;
+public:
+    ~UpdateSessionObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IUpdateSession_) {
+            AddRef(); *out = static_cast<IUpdateSession_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = {
+            { "ClientApplicationID", 1 }, { "ReadOnly", 2 },
+            { "CreateUpdateSearcher", 3 }, { "CreateUpdateDownloader", 4 }, { "CreateUpdateInstaller", 5 },
+        };
+        return dispatch_get_ids(kTbl, 5, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (id == 1 && (flags & DISPATCH_PROPERTYGET_)) {
+            BSTR b = nullptr; HRESULT hr = get_ClientApplicationID(&b);
+            if (hr < 0) return hr;
+            if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            return S_OK;
+        }
+        if (id == 2 && (flags & DISPATCH_PROPERTYGET_)) {
+            if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = VARIANT_FALSE; }
+            return S_OK;
+        }
+        if (id == 3 && (flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_))) {
+            IUpdateSearcher_ *o = nullptr; HRESULT hr = CreateUpdateSearcher(&o);
+            if (hr < 0) return hr;
+            if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = o; } else o->Release();
+            return S_OK;
+        }
+        if (id == 4 && (flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_))) {
+            IUpdateDownloader_ *o = nullptr; HRESULT hr = CreateUpdateDownloader(&o);
+            if (hr < 0) return hr;
+            if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = o; } else o->Release();
+            return S_OK;
+        }
+        if (id == 5 && (flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_))) {
+            IUpdateInstaller_ *o = nullptr; HRESULT hr = CreateUpdateInstaller(&o);
+            if (hr < 0) return hr;
+            if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = o; } else o->Release();
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
+    HRESULT WINAPI get_ClientApplicationID(BSTR *r) override
+    {
+        pthread_mutex_lock(&mu_); std::u16string s = client_id_; pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(s, r);
+    }
+    HRESULT WINAPI put_ClientApplicationID(BSTR v) override
+    {
+        std::u16string s; if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); client_id_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *r = VARIANT_FALSE; return S_OK;
+    }
+    HRESULT WINAPI get_WebProxy(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = proxy_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *r = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI put_WebProxy(IUnknown *v) override
+    {
+        if (v && !probe_com_ptr(v)) return E_INVALIDARG;
+        if (v) v->AddRef();
+        ComBox<IUnknown> nb = adopt_com(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(proxy_); proxy_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateUpdateSearcher(IUpdateSearcher_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUpdateSearcher_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) UpdateSearcherObj();
+        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = o;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateUpdateDownloader(IUpdateDownloader_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUpdateDownloader_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) UpdateDownloaderObj();
+        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = o;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateUpdateInstaller(IUpdateInstaller_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(IUpdateInstaller_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) UpdateInstallerObj();
+        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = o;
+        return S_OK;
+    }
+};
+
+/* ================================================================== 4. msado15 (6 classes) */
+
+typedef LONG_PTR ADO_LONGPTR_;
+
+struct _ADO_ : IDispatch {
+    virtual HRESULT WINAPI get_Properties(IUnknown **object) = 0;
+};
+
+struct _Recordset_;
+struct _Connection_;
+struct _Parameter_;
+
+struct Connection15_ : _ADO_ {
+    virtual HRESULT WINAPI get_ConnectionString(BSTR *str) = 0;
+    virtual HRESULT WINAPI put_ConnectionString(BSTR str) = 0;
+    virtual HRESULT WINAPI get_CommandTimeout(LONG *timeout) = 0;
+    virtual HRESULT WINAPI put_CommandTimeout(LONG timeout) = 0;
+    virtual HRESULT WINAPI get_ConnectionTimeout(LONG *timeout) = 0;
+    virtual HRESULT WINAPI put_ConnectionTimeout(LONG timeout) = 0;
+    virtual HRESULT WINAPI get_Version(BSTR *str) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI Execute(BSTR command, VARIANT *records_affected, LONG options, _Recordset_ **record_set) = 0;
+    virtual HRESULT WINAPI BeginTrans(LONG *transaction_level) = 0;
+    virtual HRESULT WINAPI CommitTrans() = 0;
+    virtual HRESULT WINAPI RollbackTrans() = 0;
+    virtual HRESULT WINAPI Open(BSTR connection_str, BSTR user_id, BSTR password, LONG options) = 0;
+    virtual HRESULT WINAPI get_Errors(IUnknown **object) = 0;
+    virtual HRESULT WINAPI get_DefaultDatabase(BSTR *str) = 0;
+    virtual HRESULT WINAPI put_DefaultDatabase(BSTR str) = 0;
+    virtual HRESULT WINAPI get_IsolationLevel(LONG *level) = 0;
+    virtual HRESULT WINAPI put_IsolationLevel(LONG level) = 0;
+    virtual HRESULT WINAPI get_Attributes(LONG *attr) = 0;
+    virtual HRESULT WINAPI put_Attributes(LONG attr) = 0;
+    virtual HRESULT WINAPI get_CursorLocation(LONG *cursor_loc) = 0;
+    virtual HRESULT WINAPI put_CursorLocation(LONG cursor_loc) = 0;
+    virtual HRESULT WINAPI get_Mode(LONG *mode) = 0;
+    virtual HRESULT WINAPI put_Mode(LONG mode) = 0;
+    virtual HRESULT WINAPI get_Provider(BSTR *str) = 0;
+    virtual HRESULT WINAPI put_Provider(BSTR str) = 0;
+    virtual HRESULT WINAPI get_State(LONG *state) = 0;
+    virtual HRESULT WINAPI OpenSchema(LONG schema, VARIANT restrictions, VARIANT schema_id, _Recordset_ **record_set) = 0;
+};
+
+struct _Connection_ : Connection15_ {
+    virtual HRESULT WINAPI Cancel() = 0;
+};
+
+struct _Parameter_ : _ADO_ {
+    virtual HRESULT WINAPI get_Name(BSTR *str) = 0;
+    virtual HRESULT WINAPI put_Name(BSTR str) = 0;
+    virtual HRESULT WINAPI get_Value(VARIANT *val) = 0;
+    virtual HRESULT WINAPI put_Value(VARIANT val) = 0;
+    virtual HRESULT WINAPI get_Type(LONG *data_type) = 0;
+    virtual HRESULT WINAPI put_Type(LONG data_type) = 0;
+    virtual HRESULT WINAPI put_Direction(LONG direction) = 0;
+    virtual HRESULT WINAPI get_Direction(LONG *direction) = 0;
+    virtual HRESULT WINAPI put_Precision(BYTE precision) = 0;
+    virtual HRESULT WINAPI get_Precision(BYTE *precision) = 0;
+    virtual HRESULT WINAPI put_NumericScale(BYTE scale) = 0;
+    virtual HRESULT WINAPI get_NumericScale(BYTE *scale) = 0;
+    virtual HRESULT WINAPI put_Size(ADO_LONGPTR_ size) = 0;
+    virtual HRESULT WINAPI get_Size(ADO_LONGPTR_ *size) = 0;
+    virtual HRESULT WINAPI AppendChunk(VARIANT val) = 0;
+    virtual HRESULT WINAPI get_Attributes(LONG *attrs) = 0;
+    virtual HRESULT WINAPI put_Attributes(LONG attrs) = 0;
+};
+
+struct Command15_ : _ADO_ {
+    virtual HRESULT WINAPI get_ActiveConnection(_Connection_ **object) = 0;
+    virtual HRESULT WINAPI putref_ActiveConnection(_Connection_ *object) = 0;
+    virtual HRESULT WINAPI put_ActiveConnection(VARIANT object) = 0;
+    virtual HRESULT WINAPI get_CommandText(BSTR *str) = 0;
+    virtual HRESULT WINAPI put_CommandText(BSTR str) = 0;
+    virtual HRESULT WINAPI get_CommandTimeout(LONG *timeout) = 0;
+    virtual HRESULT WINAPI put_CommandTimeout(LONG timeout) = 0;
+    virtual HRESULT WINAPI get_Prepared(VARIANT_BOOL *prepared) = 0;
+    virtual HRESULT WINAPI put_Prepared(VARIANT_BOOL prepared) = 0;
+    virtual HRESULT WINAPI Execute(VARIANT *records_affected, VARIANT *parameters, LONG options, _Recordset_ **record_set) = 0;
+    virtual HRESULT WINAPI CreateParameter(BSTR name, LONG type, LONG direction, ADO_LONGPTR_ size,
+                                           VARIANT value, _Parameter_ **parameter) = 0;
+    virtual HRESULT WINAPI get_Parameters(IUnknown **object) = 0;
+    virtual HRESULT WINAPI put_CommandType(LONG cmd_type) = 0;
+    virtual HRESULT WINAPI get_CommandType(LONG *cmd_type) = 0;
+    virtual HRESULT WINAPI get_Name(BSTR *name) = 0;
+    virtual HRESULT WINAPI put_Name(BSTR name) = 0;
+};
+
+struct Command25_ : Command15_ {
+    virtual HRESULT WINAPI get_State(LONG *state) = 0;
+    virtual HRESULT WINAPI Cancel() = 0;
+};
+
+struct _Command_ : Command25_ {
+    virtual HRESULT WINAPI putref_CommandStream(IUnknown *stream) = 0;
+    virtual HRESULT WINAPI get_CommandStream(VARIANT *stream) = 0;
+    virtual HRESULT WINAPI put_Dialect(BSTR dialect) = 0;
+    virtual HRESULT WINAPI get_Dialect(BSTR *dialect) = 0;
+    virtual HRESULT WINAPI put_NamedParameters(VARIANT_BOOL named_parameters) = 0;
+    virtual HRESULT WINAPI get_NamedParameters(VARIANT_BOOL *named_parameters) = 0;
+};
+
+struct _Record_ : _ADO_ {
+    virtual HRESULT WINAPI get_ActiveConnection(VARIANT *connection) = 0;
+    virtual HRESULT WINAPI put_ActiveConnection(BSTR connection) = 0;
+    virtual HRESULT WINAPI putref_ActiveConnection(_Connection_ *connection) = 0;
+    virtual HRESULT WINAPI get_State(LONG *state) = 0;
+    virtual HRESULT WINAPI get_Source(VARIANT *source) = 0;
+    virtual HRESULT WINAPI put_Source(BSTR source) = 0;
+    virtual HRESULT WINAPI putref_Source(IDispatch *source) = 0;
+    virtual HRESULT WINAPI get_Mode(LONG *mode) = 0;
+    virtual HRESULT WINAPI put_Mode(LONG mode) = 0;
+    virtual HRESULT WINAPI get_ParentURL(BSTR *parent_URL) = 0;
+    virtual HRESULT WINAPI MoveRecord(BSTR source, BSTR dest, BSTR user, BSTR pass, LONG options,
+                                      VARIANT_BOOL async, BSTR *new_URL) = 0;
+    virtual HRESULT WINAPI CopyRecord(BSTR source, BSTR dest, BSTR user, BSTR pass, LONG options,
+                                      VARIANT_BOOL async, BSTR *new_URL) = 0;
+    virtual HRESULT WINAPI DeleteRecord(BSTR source, VARIANT_BOOL async) = 0;
+    virtual HRESULT WINAPI Open(VARIANT source, VARIANT active_conn, LONG mode, LONG create_opts,
+                                LONG open_opts, BSTR user, BSTR pass) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI get_Fields(IUnknown **fields) = 0;
+    virtual HRESULT WINAPI get_RecordType(LONG *type) = 0;
+    virtual HRESULT WINAPI GetChildren(_Recordset_ **record_set) = 0;
+    virtual HRESULT WINAPI Cancel() = 0;
+};
+
+struct Recordset15_ : _ADO_ {
+    virtual HRESULT WINAPI get_AbsolutePosition(ADO_LONGPTR_ *position) = 0;
+    virtual HRESULT WINAPI put_AbsolutePosition(ADO_LONGPTR_ position) = 0;
+    virtual HRESULT WINAPI putref_ActiveConnection(IDispatch *connection) = 0;
+    virtual HRESULT WINAPI put_ActiveConnection(VARIANT connection) = 0;
+    virtual HRESULT WINAPI get_ActiveConnection(VARIANT *connection) = 0;
+    virtual HRESULT WINAPI get_BOF(VARIANT_BOOL *bof) = 0;
+    virtual HRESULT WINAPI get_Bookmark(VARIANT *bookmark) = 0;
+    virtual HRESULT WINAPI put_Bookmark(VARIANT bookmark) = 0;
+    virtual HRESULT WINAPI get_CacheSize(LONG *size) = 0;
+    virtual HRESULT WINAPI put_CacheSize(LONG size) = 0;
+    virtual HRESULT WINAPI get_CursorType(LONG *cursor_type) = 0;
+    virtual HRESULT WINAPI put_CursorType(LONG cursor_type) = 0;
+    virtual HRESULT WINAPI get_EOF(VARIANT_BOOL *eof) = 0;
+    virtual HRESULT WINAPI get_Fields(IUnknown **object) = 0;
+    virtual HRESULT WINAPI get_LockType(LONG *lock_type) = 0;
+    virtual HRESULT WINAPI put_LockType(LONG lock_type) = 0;
+    virtual HRESULT WINAPI get_MaxRecords(ADO_LONGPTR_ *max_records) = 0;
+    virtual HRESULT WINAPI put_MaxRecords(ADO_LONGPTR_ max_records) = 0;
+    virtual HRESULT WINAPI get_RecordCount(ADO_LONGPTR_ *count) = 0;
+    virtual HRESULT WINAPI putref_Source(IDispatch *source) = 0;
+    virtual HRESULT WINAPI put_Source(BSTR source) = 0;
+    virtual HRESULT WINAPI get_Source(VARIANT *source) = 0;
+    virtual HRESULT WINAPI AddNew(VARIANT field_list, VARIANT values) = 0;
+    virtual HRESULT WINAPI CancelUpdate() = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI Delete(LONG affect_records) = 0;
+    virtual HRESULT WINAPI GetRows(LONG rows, VARIANT start, VARIANT fields, VARIANT *var) = 0;
+    virtual HRESULT WINAPI Move(ADO_LONGPTR_ num_records, VARIANT start) = 0;
+    virtual HRESULT WINAPI MoveNext() = 0;
+    virtual HRESULT WINAPI MovePrevious() = 0;
+    virtual HRESULT WINAPI MoveFirst() = 0;
+    virtual HRESULT WINAPI MoveLast() = 0;
+    virtual HRESULT WINAPI Open(VARIANT source, VARIANT active_connection, LONG cursor_type,
+                                LONG lock_type, LONG options) = 0;
+    virtual HRESULT WINAPI Requery(LONG options) = 0;
+    virtual HRESULT WINAPI _xResync(LONG affect_records) = 0;
+    virtual HRESULT WINAPI Update(VARIANT fields, VARIANT values) = 0;
+    virtual HRESULT WINAPI get_AbsolutePage(ADO_LONGPTR_ *position) = 0;
+    virtual HRESULT WINAPI put_AbsolutePage(ADO_LONGPTR_ position) = 0;
+    virtual HRESULT WINAPI get_EditMode(LONG *mode) = 0;
+    virtual HRESULT WINAPI get_Filter(VARIANT *criteria) = 0;
+    virtual HRESULT WINAPI put_Filter(VARIANT criteria) = 0;
+    virtual HRESULT WINAPI get_PageCount(ADO_LONGPTR_ *count) = 0;
+    virtual HRESULT WINAPI get_PageSize(LONG *size) = 0;
+    virtual HRESULT WINAPI put_PageSize(LONG size) = 0;
+    virtual HRESULT WINAPI get_Sort(BSTR *criteria) = 0;
+    virtual HRESULT WINAPI put_Sort(BSTR criteria) = 0;
+    virtual HRESULT WINAPI get_Status(LONG *status) = 0;
+    virtual HRESULT WINAPI get_State(LONG *state) = 0;
+    virtual HRESULT WINAPI _xClone(_Recordset_ **object) = 0;
+    virtual HRESULT WINAPI UpdateBatch(LONG affect_records) = 0;
+    virtual HRESULT WINAPI CancelBatch(LONG affect_records) = 0;
+    virtual HRESULT WINAPI get_CursorLocation(LONG *cursor_loc) = 0;
+    virtual HRESULT WINAPI put_CursorLocation(LONG cursor_loc) = 0;
+    virtual HRESULT WINAPI NextRecordset(VARIANT *records_affected, _Recordset_ **record_set) = 0;
+    virtual HRESULT WINAPI Supports(LONG cursor_options, VARIANT_BOOL *ret) = 0;
+    virtual HRESULT WINAPI get_Collect(VARIANT index, VARIANT *var) = 0;
+    virtual HRESULT WINAPI put_Collect(VARIANT index, VARIANT var) = 0;
+    virtual HRESULT WINAPI get_MarshalOptions(LONG *options) = 0;
+    virtual HRESULT WINAPI put_MarshalOptions(LONG options) = 0;
+    virtual HRESULT WINAPI Find(BSTR criteria, LONG skip_records, LONG search_direction, VARIANT start) = 0;
+};
+
+struct Recordset20_ : Recordset15_ {
+    virtual HRESULT WINAPI Cancel() = 0;
+    virtual HRESULT WINAPI get_DataSource(IUnknown **data_source) = 0;
+    virtual HRESULT WINAPI putref_DataSource(IUnknown *data_source) = 0;
+    virtual HRESULT WINAPI _xSave(BSTR filename, LONG persist_format) = 0;
+    virtual HRESULT WINAPI get_ActiveCommand(IDispatch **cmd) = 0;
+    virtual HRESULT WINAPI put_StayInSync(VARIANT_BOOL stay_in_sync) = 0;
+    virtual HRESULT WINAPI get_StayInSync(VARIANT_BOOL *stay_in_sync) = 0;
+    virtual HRESULT WINAPI GetString(LONG string_format, LONG num_rows, BSTR col_delim,
+                                     BSTR row_delim, BSTR null_expr, BSTR *ret_string) = 0;
+    virtual HRESULT WINAPI get_DataMember(BSTR *data_member) = 0;
+    virtual HRESULT WINAPI put_DataMember(BSTR data_member) = 0;
+    virtual HRESULT WINAPI CompareBookmarks(VARIANT bookmark1, VARIANT bookmark2, LONG *compare) = 0;
+    virtual HRESULT WINAPI Clone(LONG lock_type, _Recordset_ **object) = 0;
+    virtual HRESULT WINAPI Resync(LONG affect_records, LONG resync_values) = 0;
+};
+
+struct Recordset21_ : Recordset20_ {
+    virtual HRESULT WINAPI Seek(VARIANT key_values, LONG seek_option) = 0;
+    virtual HRESULT WINAPI put_Index(BSTR index) = 0;
+    virtual HRESULT WINAPI get_Index(BSTR *index) = 0;
+};
+
+struct _Recordset_ : Recordset21_ {
+    virtual HRESULT WINAPI Save(VARIANT destination, LONG persist_format) = 0;
+};
+
+struct _Stream_ : IDispatch {
+    virtual HRESULT WINAPI get_Size(ADO_LONGPTR_ *size) = 0;
+    virtual HRESULT WINAPI get_EOS(VARIANT_BOOL *eos) = 0;
+    virtual HRESULT WINAPI get_Position(ADO_LONGPTR_ *position) = 0;
+    virtual HRESULT WINAPI put_Position(ADO_LONGPTR_ position) = 0;
+    virtual HRESULT WINAPI get_Type(LONG *type) = 0;
+    virtual HRESULT WINAPI put_Type(LONG type) = 0;
+    virtual HRESULT WINAPI get_LineSeparator(LONG *separator) = 0;
+    virtual HRESULT WINAPI put_LineSeparator(LONG separator) = 0;
+    virtual HRESULT WINAPI get_State(LONG *state) = 0;
+    virtual HRESULT WINAPI get_Mode(LONG *mode) = 0;
+    virtual HRESULT WINAPI put_Mode(LONG mode) = 0;
+    virtual HRESULT WINAPI get_Charset(BSTR *charset) = 0;
+    virtual HRESULT WINAPI put_Charset(BSTR charset) = 0;
+    virtual HRESULT WINAPI Read(LONG num_bytes, VARIANT *val) = 0;
+    virtual HRESULT WINAPI Open(VARIANT source, LONG mode, LONG options, BSTR username, BSTR password) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI SkipLine() = 0;
+    virtual HRESULT WINAPI Write(VARIANT buffer) = 0;
+    virtual HRESULT WINAPI SetEOS() = 0;
+    virtual HRESULT WINAPI CopyTo(_Stream_ *dest, ADO_LONGPTR_ size) = 0;
+    virtual HRESULT WINAPI Flush() = 0;
+    virtual HRESULT WINAPI SaveToFile(BSTR FileName, LONG options) = 0;
+    virtual HRESULT WINAPI LoadFromFile(BSTR filename) = 0;
+    virtual HRESULT WINAPI ReadText(LONG size, BSTR *str) = 0;
+    virtual HRESULT WINAPI WriteText(BSTR data, LONG options) = 0;
+    virtual HRESULT WINAPI Cancel() = 0;
+};
+
+class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    LONG state_ = 0; /* adStateClosed */
+    LONG cache_size_ = 1;
+    LONG cursor_type_ = 0;
+    LONG lock_type_ = 1;
+    LONG cursor_loc_ = 2; /* adUseServer */
+    LONG page_size_ = 10;
+    LONG marshal_opts_ = 0;
+    ADO_LONGPTR_ max_records_ = 0;
+    VARIANT_BOOL stay_in_sync_ = VARIANT_TRUE;
+    std::u16string sort_;
+    std::u16string data_member_;
+    std::u16string index_;
+    VarBox source_;
+    VarBox filter_;
+    VarBox active_conn_;
+    ComBox<IUnknown> data_src_;
+public:
+    ~ADORecordsetObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__ADO_ ||
+            iid == IID_Recordset15_ || iid == IID_Recordset20_ ||
+            iid == IID_Recordset21_ || iid == IID__Recordset_) {
+            AddRef(); *out = static_cast<_Recordset_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = { { "State", 0x41E }, { "BOF", 0x3EA }, { "EOF", 0x3EE }, { "RecordCount", 0x3F2 }, { "Close", 0x3F6 } };
+        return dispatch_get_ids(kTbl, 5, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (id == 0x3F6 && (flags & DISPATCH_METHOD_)) return Close();
+        if (flags & DISPATCH_PROPERTYGET_) {
+            if (id == 0x41E) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
+            if (id == 0x3EA || id == 0x3EE) { if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = VARIANT_TRUE; } return S_OK; }
+            if (id == 0x3F2) { if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = 0; } return S_OK; }
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI get_Properties(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_AbsolutePosition(ADO_LONGPTR_ *p) override { if (!p || !tt_mem_writable(p, sizeof(ADO_LONGPTR_))) return E_POINTER; *p = -1; return S_OK; }
+    HRESULT WINAPI put_AbsolutePosition(ADO_LONGPTR_) override { return S_OK; }
+    HRESULT WINAPI putref_ActiveConnection(IDispatch *c) override
+    {
+        if (c && !probe_com_ptr(c, 7)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v);
+        if (c) { c->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = c; }
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI put_ActiveConnection(VARIANT c) override
+    {
+        VARIANT cp;
+        HRESULT hr = safe_copy_variant_ind(&c, &cp);
+        if (hr < 0) return hr;
+        VarBox nb = adopt_var(cp), old;
+        pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_ActiveConnection(VARIANT *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(c);
+        pthread_mutex_lock(&mu_); VarBox b = active_conn_; pthread_mutex_unlock(&mu_);
+        return b ? tt_VariantCopy(c, &b->v) : S_OK;
+    }
+    HRESULT WINAPI get_BOF(VARIANT_BOOL *bof) override { if (!bof || !tt_mem_writable(bof, sizeof(VARIANT_BOOL))) return E_POINTER; *bof = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_Bookmark(VARIANT *bm) override { if (!bm || !tt_mem_writable(bm, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(bm); return S_OK; }
+    HRESULT WINAPI put_Bookmark(VARIANT) override { return S_OK; }
+    HRESULT WINAPI get_CacheSize(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = cache_size_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CacheSize(LONG s) override { if (s <= 0) return E_INVALIDARG; pthread_mutex_lock(&mu_); cache_size_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CursorType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = cursor_type_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CursorType(LONG t) override { pthread_mutex_lock(&mu_); cursor_type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_EOF(VARIANT_BOOL *eof) override { if (!eof || !tt_mem_writable(eof, sizeof(VARIANT_BOOL))) return E_POINTER; *eof = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_Fields(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_LockType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = lock_type_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_LockType(LONG t) override { pthread_mutex_lock(&mu_); lock_type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_MaxRecords(ADO_LONGPTR_ *m) override { if (!m || !tt_mem_writable(m, sizeof(ADO_LONGPTR_))) return E_POINTER; pthread_mutex_lock(&mu_); *m = max_records_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_MaxRecords(ADO_LONGPTR_ m) override { pthread_mutex_lock(&mu_); max_records_ = m; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_RecordCount(ADO_LONGPTR_ *c) override { if (!c || !tt_mem_writable(c, sizeof(ADO_LONGPTR_))) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI putref_Source(IDispatch *s) override
+    {
+        if (s && !probe_com_ptr(s, 7)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v);
+        if (s) { s->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = s; }
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(source_); source_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI put_Source(BSTR s) override
+    {
+        std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v);
+        v.vt = VT_BSTR; v.bstrVal = alloc_bstr(u);
+        if (!v.bstrVal) return E_OUTOFMEMORY;
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(source_); source_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Source(VARIANT *s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(s);
+        pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
+        return b ? tt_VariantCopy(s, &b->v) : S_OK;
+    }
+    HRESULT WINAPI AddNew(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI CancelUpdate() override { return S_OK; }
+    HRESULT WINAPI Close() override { pthread_mutex_lock(&mu_); state_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Delete(LONG) override { return S_OK; }
+    HRESULT WINAPI GetRows(LONG, VARIANT, VARIANT, VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(v); return S_OK; }
+    HRESULT WINAPI Move(ADO_LONGPTR_, VARIANT) override { return S_OK; }
+    HRESULT WINAPI MoveNext() override { return S_OK; }
+    HRESULT WINAPI MovePrevious() override { return S_OK; }
+    HRESULT WINAPI MoveFirst() override { return S_OK; }
+    HRESULT WINAPI MoveLast() override { return S_OK; }
+    HRESULT WINAPI Open(VARIANT, VARIANT, LONG ct, LONG lt, LONG) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
+        if (ct >= 0) cursor_type_ = ct;
+        if (lt >= 0) lock_type_ = lt;
+        state_ = 1; /* adStateOpen */
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Requery(LONG) override { return S_OK; }
+    HRESULT WINAPI _xResync(LONG) override { return S_OK; }
+    HRESULT WINAPI Update(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI get_AbsolutePage(ADO_LONGPTR_ *p) override { if (!p || !tt_mem_writable(p, sizeof(ADO_LONGPTR_))) return E_POINTER; *p = -1; return S_OK; }
+    HRESULT WINAPI put_AbsolutePage(ADO_LONGPTR_) override { return S_OK; }
+    HRESULT WINAPI get_EditMode(LONG *m) override { if (!m || !tt_mem_writable(m, sizeof(LONG))) return E_POINTER; *m = 0; return S_OK; }
+    HRESULT WINAPI get_Filter(VARIANT *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(c);
+        pthread_mutex_lock(&mu_); VarBox b = filter_; pthread_mutex_unlock(&mu_);
+        return b ? tt_VariantCopy(c, &b->v) : S_OK;
+    }
+    HRESULT WINAPI put_Filter(VARIANT c) override
+    {
+        VARIANT cp;
+        HRESULT hr = safe_copy_variant_ind(&c, &cp);
+        if (hr < 0) return hr;
+        VarBox nb = adopt_var(cp), old;
+        pthread_mutex_lock(&mu_); old = std::move(filter_); filter_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_PageCount(ADO_LONGPTR_ *c) override { if (!c || !tt_mem_writable(c, sizeof(ADO_LONGPTR_))) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI get_PageSize(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = page_size_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_PageSize(LONG s) override { if (s <= 0) return E_INVALIDARG; pthread_mutex_lock(&mu_); page_size_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Sort(BSTR *c) override { pthread_mutex_lock(&mu_); std::u16string s = sort_; pthread_mutex_unlock(&mu_); return copy_bstr_out(s, c); }
+    HRESULT WINAPI put_Sort(BSTR c) override { std::u16string s; if (!safe_read_wstr(c, &s, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); sort_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Status(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; *s = 0; return S_OK; }
+    HRESULT WINAPI get_State(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = state_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI _xClone(_Recordset_ **o) override { return Clone(0, o); }
+    HRESULT WINAPI UpdateBatch(LONG) override { return S_OK; }
+    HRESULT WINAPI CancelBatch(LONG) override { return S_OK; }
+    HRESULT WINAPI get_CursorLocation(LONG *l) override { if (!l || !tt_mem_writable(l, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *l = cursor_loc_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CursorLocation(LONG l) override { pthread_mutex_lock(&mu_); cursor_loc_ = l; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI NextRecordset(VARIANT *ra, _Recordset_ **rs) override
+    {
+        if (ra && !tt_mem_writable(ra, sizeof(VARIANT))) return E_POINTER;
+        if (!rs || !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        if (ra) { tt_VariantInit(ra); ra->vt = VT_I4; ra->lVal = 0; }
+        *rs = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI Supports(LONG, VARIANT_BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER; *r = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_Collect(VARIANT, VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(v); return E_NOTIMPL; }
+    HRESULT WINAPI put_Collect(VARIANT, VARIANT) override { return E_NOTIMPL; }
+    HRESULT WINAPI get_MarshalOptions(LONG *o) override { if (!o || !tt_mem_writable(o, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *o = marshal_opts_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_MarshalOptions(LONG o) override { pthread_mutex_lock(&mu_); marshal_opts_ = o; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Find(BSTR, LONG, LONG, VARIANT) override { return S_OK; }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+    HRESULT WINAPI get_DataSource(IUnknown **ds) override
+    {
+        if (!ds || !tt_mem_writable(ds, sizeof(IUnknown *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = data_src_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *ds = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_DataSource(IUnknown *ds) override
+    {
+        if (ds && !probe_com_ptr(ds)) return E_INVALIDARG;
+        if (ds) ds->AddRef();
+        ComBox<IUnknown> nb = adopt_com(ds), old;
+        pthread_mutex_lock(&mu_); old = std::move(data_src_); data_src_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI _xSave(BSTR, LONG) override { return S_OK; }
+    HRESULT WINAPI get_ActiveCommand(IDispatch **cmd) override { if (!cmd || !tt_mem_writable(cmd, sizeof(void *))) return E_POINTER; *cmd = nullptr; return S_OK; }
+    HRESULT WINAPI put_StayInSync(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); stay_in_sync_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_StayInSync(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = stay_in_sync_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetString(LONG, LONG, BSTR, BSTR, BSTR, BSTR *s) override { return copy_bstr_out(u"", s); }
+    HRESULT WINAPI get_DataMember(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string d = data_member_; pthread_mutex_unlock(&mu_); return copy_bstr_out(d, s); }
+    HRESULT WINAPI put_DataMember(BSTR s) override { std::u16string d; if (!safe_read_wstr(s, &d, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); data_member_ = std::move(d); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI CompareBookmarks(VARIANT, VARIANT, LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 3; return S_OK; }
+    HRESULT WINAPI Clone(LONG, _Recordset_ **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(_Recordset_ *))) return E_POINTER;
+        auto *r = new (std::nothrow) ADORecordsetObj();
+        if (!r) { *o = nullptr; return E_OUTOFMEMORY; }
+        *o = r;
+        return S_OK;
+    }
+    HRESULT WINAPI Resync(LONG, LONG) override { return S_OK; }
+    HRESULT WINAPI Seek(VARIANT, LONG) override { return S_OK; }
+    HRESULT WINAPI put_Index(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); index_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Index(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = index_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI Save(VARIANT, LONG) override { return S_OK; }
+};
+
+class ADOParameterObj final : public tt::Com<ADOParameterObj, _Parameter_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string name_;
+    VarBox value_;
+    LONG type_ = 0;
+    LONG dir_ = 1; /* adParamInput */
+    BYTE precision_ = 0;
+    BYTE scale_ = 0;
+    ADO_LONGPTR_ size_ = 0;
+    LONG attrs_ = 0;
+public:
+    ~ADOParameterObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__ADO_ || iid == IID__Parameter_) {
+            AddRef(); *out = static_cast<_Parameter_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_Properties(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Name(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = name_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_Name(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); name_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Value(VARIANT *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(v);
+        pthread_mutex_lock(&mu_); VarBox b = value_; pthread_mutex_unlock(&mu_);
+        return b ? tt_VariantCopy(v, &b->v) : S_OK;
+    }
+    HRESULT WINAPI put_Value(VARIANT v) override
+    {
+        VARIANT cp;
+        HRESULT hr = safe_copy_variant_ind(&v, &cp);
+        if (hr < 0) return hr;
+        VarBox nb = adopt_var(cp), old;
+        pthread_mutex_lock(&mu_); old = std::move(value_); value_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Type(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = type_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Type(LONG t) override { pthread_mutex_lock(&mu_); type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Direction(LONG d) override { pthread_mutex_lock(&mu_); dir_ = d; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Direction(LONG *d) override { if (!d || !tt_mem_writable(d, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *d = dir_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Precision(BYTE p) override { pthread_mutex_lock(&mu_); precision_ = p; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Precision(BYTE *p) override { if (!p || !tt_mem_writable(p, sizeof(BYTE))) return E_POINTER; pthread_mutex_lock(&mu_); *p = precision_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_NumericScale(BYTE s) override { pthread_mutex_lock(&mu_); scale_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_NumericScale(BYTE *s) override { if (!s || !tt_mem_writable(s, sizeof(BYTE))) return E_POINTER; pthread_mutex_lock(&mu_); *s = scale_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Size(ADO_LONGPTR_ s) override { pthread_mutex_lock(&mu_); size_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Size(ADO_LONGPTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof(ADO_LONGPTR_))) return E_POINTER; pthread_mutex_lock(&mu_); *s = size_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI AppendChunk(VARIANT v) override { return put_Value(v); }
+    HRESULT WINAPI get_Attributes(LONG *a) override { if (!a || !tt_mem_writable(a, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *a = attrs_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Attributes(LONG a) override { pthread_mutex_lock(&mu_); attrs_ = a; pthread_mutex_unlock(&mu_); return S_OK; }
+};
+
+class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string conn_str_;
+    std::u16string default_db_;
+    std::u16string provider_ = u"MSDASQL";
+    LONG cmd_timeout_ = 30;
+    LONG conn_timeout_ = 15;
+    LONG iso_level_ = 4096; /* adXactReadCommitted */
+    LONG attrs_ = 0;
+    LONG cursor_loc_ = 2;
+    LONG mode_ = 0;
+    LONG state_ = 0; /* adStateClosed */
+    LONG tx_level_ = 0;
+public:
+    ~ADOConnectionObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__ADO_ ||
+            iid == IID_Connection15_ || iid == IID__Connection_) {
+            AddRef(); *out = static_cast<_Connection_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = {
+            { "ConnectionString", 0 }, { "Version", 4 }, { "Close", 5 }, { "Provider", 17 }, { "State", 18 }
+        };
+        return dispatch_get_ids(kTbl, 5, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (id == 5 && (flags & DISPATCH_METHOD_)) return Close();
+        if (flags & DISPATCH_PROPERTYGET_) {
+            if (id == 0) { BSTR b = nullptr; HRESULT hr = get_ConnectionString(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
+            if (id == 4) { BSTR b = nullptr; HRESULT hr = get_Version(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
+            if (id == 17) { BSTR b = nullptr; HRESULT hr = get_Provider(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
+            if (id == 18) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
+    HRESULT WINAPI get_Properties(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_ConnectionString(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = conn_str_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_ConnectionString(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); conn_str_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CommandTimeout(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = cmd_timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CommandTimeout(LONG t) override { pthread_mutex_lock(&mu_); cmd_timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ConnectionTimeout(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = conn_timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ConnectionTimeout(LONG t) override { pthread_mutex_lock(&mu_); conn_timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Version(BSTR *s) override { return copy_bstr_out(u"6.1", s); }
+    HRESULT WINAPI Close() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        state_ = 0;
+        tx_level_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Execute(BSTR, VARIANT *ra, LONG, _Recordset_ **rs) override
+    {
+        if (ra && !tt_mem_writable(ra, sizeof(VARIANT))) return E_POINTER;
+        if (rs && !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        if (rs) {
+            auto *o = new (std::nothrow) ADORecordsetObj();
+            if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
+            *rs = o;
+        }
+        if (ra) { tt_VariantInit(ra); ra->vt = VT_I4; ra->lVal = 0; }
+        return S_OK;
+    }
+    HRESULT WINAPI BeginTrans(LONG *lvl) override
+    {
+        if (lvl && !tt_mem_writable(lvl, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        LONG cur = ++tx_level_;
+        pthread_mutex_unlock(&mu_);
+        if (lvl) *lvl = cur;
+        return S_OK;
+    }
+    HRESULT WINAPI CommitTrans() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (tx_level_ > 0) tx_level_--;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI RollbackTrans() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (tx_level_ > 0) tx_level_--;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Open(BSTR conn, BSTR, BSTR, LONG) override
+    {
+        std::u16string u;
+        if (!safe_read_wstr(conn, &u, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
+        if (!u.empty()) conn_str_ = std::move(u);
+        state_ = 1; /* adStateOpen */
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Errors(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_DefaultDatabase(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = default_db_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_DefaultDatabase(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); default_db_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_IsolationLevel(LONG *l) override { if (!l || !tt_mem_writable(l, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *l = iso_level_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_IsolationLevel(LONG l) override { pthread_mutex_lock(&mu_); iso_level_ = l; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Attributes(LONG *a) override { if (!a || !tt_mem_writable(a, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *a = attrs_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Attributes(LONG a) override { pthread_mutex_lock(&mu_); attrs_ = a; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CursorLocation(LONG *l) override { if (!l || !tt_mem_writable(l, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *l = cursor_loc_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CursorLocation(LONG l) override { pthread_mutex_lock(&mu_); cursor_loc_ = l; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Mode(LONG *m) override { if (!m || !tt_mem_writable(m, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *m = mode_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Mode(LONG m) override { pthread_mutex_lock(&mu_); mode_ = m; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Provider(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = provider_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_Provider(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); provider_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_State(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = state_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI OpenSchema(LONG, VARIANT, VARIANT, _Recordset_ **rs) override
+    {
+        if (!rs || !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) ADORecordsetObj();
+        if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
+        *rs = o;
+        return S_OK;
+    }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+};
+
+class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ComBox<_Connection_> active_conn_;
+    ComBox<IUnknown> cmd_stream_;
+    std::u16string text_;
+    std::u16string name_;
+    std::u16string dialect_;
+    LONG timeout_ = 30;
+    LONG cmd_type_ = 8; /* adCmdUnknown */
+    VARIANT_BOOL prepared_ = VARIANT_FALSE;
+    VARIANT_BOOL named_params_ = VARIANT_FALSE;
+public:
+    ~ADOCommandObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__ADO_ ||
+            iid == IID_Command15_ || iid == IID_Command25_ || iid == IID__Command_) {
+            AddRef(); *out = static_cast<_Command_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_Properties(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_ActiveConnection(_Connection_ **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(_Connection_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<_Connection_> b = active_conn_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *o = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_ActiveConnection(_Connection_ *o) override
+    {
+        if (o && !probe_com_ptr(o)) return E_INVALIDARG;
+        if (o) o->AddRef();
+        ComBox<_Connection_> nb = adopt_com(o), old;
+        pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI put_ActiveConnection(VARIANT v) override
+    {
+        VARIANT owned;
+        HRESULT hr = safe_copy_variant_ind(&v, &owned);
+        if (hr < 0) return hr;
+        if (owned.vt == VT_EMPTY || owned.vt == VT_NULL) {
+            ComBox<_Connection_> old;
+            pthread_mutex_lock(&mu_); old = std::move(active_conn_); pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (owned.vt == VT_DISPATCH || owned.vt == VT_UNKNOWN) {
+            IUnknown *u = (owned.vt == VT_DISPATCH) ? static_cast<IUnknown *>(owned.pdispVal) : owned.punkVal;
+            if (!u) {
+                ComBox<_Connection_> old;
+                pthread_mutex_lock(&mu_); old = std::move(active_conn_); pthread_mutex_unlock(&mu_);
+                tt_VariantClear(&owned);
+                return S_OK;
+            }
+            _Connection_ *c = nullptr;
+            hr = u->QueryInterface(IID__Connection_, (void **)&c);
+            tt_VariantClear(&owned);
+            if (hr < 0 || !c) return hr < 0 ? hr : E_NOINTERFACE;
+            ComBox<_Connection_> nb = adopt_com(c), old;
+            pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (owned.vt == VT_BSTR) {
+            auto *conn = new (std::nothrow) ADOConnectionObj();
+            if (!conn) { tt_VariantClear(&owned); return E_OUTOFMEMORY; }
+            hr = conn->put_ConnectionString(owned.bstrVal);
+            tt_VariantClear(&owned);
+            if (hr < 0) { conn->Release(); return hr; }
+            ComBox<_Connection_> nb = adopt_com(static_cast<_Connection_ *>(conn)), old;
+            pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        tt_VariantClear(&owned);
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI get_CommandText(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = text_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_CommandText(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); text_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CommandTimeout(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CommandTimeout(LONG t) override { pthread_mutex_lock(&mu_); timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Prepared(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *p = prepared_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Prepared(VARIANT_BOOL p) override { pthread_mutex_lock(&mu_); prepared_ = p ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Execute(VARIANT *ra, VARIANT *, LONG, _Recordset_ **rs) override
+    {
+        if (ra && !tt_mem_writable(ra, sizeof(VARIANT))) return E_POINTER;
+        if (rs && !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        if (rs) {
+            auto *o = new (std::nothrow) ADORecordsetObj();
+            if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
+            *rs = o;
+        }
+        if (ra) { tt_VariantInit(ra); ra->vt = VT_I4; ra->lVal = 0; }
+        return S_OK;
+    }
+    HRESULT WINAPI CreateParameter(BSTR name, LONG type, LONG dir, ADO_LONGPTR_ size,
+                                   VARIANT value, _Parameter_ **param) override
+    {
+        if (!param || !tt_mem_writable(param, sizeof(_Parameter_ *))) return E_POINTER;
+        *param = nullptr;
+        auto *p = new (std::nothrow) ADOParameterObj();
+        if (!p) return E_OUTOFMEMORY;
+        HRESULT hr = S_OK;
+        if (name) {
+            hr = p->put_Name(name);
+            if (hr < 0) { p->Release(); return hr; }
+        }
+        p->put_Type(type);
+        p->put_Direction(dir);
+        p->put_Size(size);
+        if (value.vt != VT_EMPTY && value.vt != VT_ERROR) {
+            hr = p->put_Value(value);
+            if (hr < 0) { p->Release(); return hr; }
+        }
+        *param = p;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Parameters(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI put_CommandType(LONG t) override { pthread_mutex_lock(&mu_); cmd_type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CommandType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = cmd_type_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Name(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = name_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_Name(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); name_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_State(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; *s = 0; return S_OK; }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+    HRESULT WINAPI putref_CommandStream(IUnknown *s) override
+    {
+        if (s && !probe_com_ptr(s)) return E_INVALIDARG;
+        if (s) s->AddRef();
+        ComBox<IUnknown> nb = adopt_com(s), old;
+        pthread_mutex_lock(&mu_); old = std::move(cmd_stream_); cmd_stream_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_CommandStream(VARIANT *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(v);
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = cmd_stream_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) { b->ptr->AddRef(); v->vt = VT_UNKNOWN; v->punkVal = b->ptr; }
+        return S_OK;
+    }
+    HRESULT WINAPI put_Dialect(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); dialect_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Dialect(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = dialect_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI put_NamedParameters(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); named_params_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_NamedParameters(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = named_params_; pthread_mutex_unlock(&mu_); return S_OK; }
+};
+
+class ADORecordObj final : public tt::Com<ADORecordObj, _Record_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    LONG state_ = 0;
+    LONG mode_ = 0;
+    VarBox active_conn_;
+    VarBox source_;
+public:
+    ~ADORecordObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__ADO_ || iid == IID__Record_) {
+            AddRef(); *out = static_cast<_Record_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI get_Properties(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_ActiveConnection(VARIANT *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(c);
+        pthread_mutex_lock(&mu_); VarBox b = active_conn_; pthread_mutex_unlock(&mu_);
+        return b ? tt_VariantCopy(c, &b->v) : S_OK;
+    }
+    HRESULT WINAPI put_ActiveConnection(BSTR s) override
+    {
+        std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = alloc_bstr(u);
+        if (!v.bstrVal) return E_OUTOFMEMORY;
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI putref_ActiveConnection(_Connection_ *c) override
+    {
+        if (c && !probe_com_ptr(c, 7)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v);
+        if (c) { c->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = c; }
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_State(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = state_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Source(VARIANT *s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(s);
+        pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
+        return b ? tt_VariantCopy(s, &b->v) : S_OK;
+    }
+    HRESULT WINAPI put_Source(BSTR s) override
+    {
+        std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = alloc_bstr(u);
+        if (!v.bstrVal) return E_OUTOFMEMORY;
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(source_); source_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI putref_Source(IDispatch *s) override
+    {
+        if (s && !probe_com_ptr(s, 7)) return E_INVALIDARG;
+        VARIANT v; tt_VariantInit(&v);
+        if (s) { s->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = s; }
+        VarBox nb = adopt_var(v), old;
+        pthread_mutex_lock(&mu_); old = std::move(source_); source_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Mode(LONG *m) override { if (!m || !tt_mem_writable(m, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *m = mode_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Mode(LONG m) override { pthread_mutex_lock(&mu_); mode_ = m; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ParentURL(BSTR *s) override { return copy_bstr_out(u"", s); }
+    HRESULT WINAPI MoveRecord(BSTR, BSTR, BSTR, BSTR, LONG, VARIANT_BOOL, BSTR *out) override { return out ? copy_bstr_out(u"", out) : S_OK; }
+    HRESULT WINAPI CopyRecord(BSTR, BSTR, BSTR, BSTR, LONG, VARIANT_BOOL, BSTR *out) override { return out ? copy_bstr_out(u"", out) : S_OK; }
+    HRESULT WINAPI DeleteRecord(BSTR, VARIANT_BOOL) override { return S_OK; }
+    HRESULT WINAPI Open(VARIANT, VARIANT, LONG mode, LONG, LONG, BSTR, BSTR) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
+        mode_ = mode;
+        state_ = 1;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Close() override { pthread_mutex_lock(&mu_); state_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Fields(IUnknown **f) override { if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER; *f = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_RecordType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; *t = 0; return S_OK; }
+    HRESULT WINAPI GetChildren(_Recordset_ **rs) override
+    {
+        if (!rs || !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) ADORecordsetObj();
+        if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
+        *rs = o;
+        return S_OK;
+    }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+};
+
+class ADOStreamObj final : public tt::Com<ADOStreamObj, _Stream_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0;
+    LONG state_ = 0;      /* adStateClosed=0, adStateOpen=1 */
+    LONG type_ = 2;       /* adTypeBinary=1, adTypeText=2 */
+    LONG line_sep_ = -1;  /* adCRLF=-1, adLF=10, adCR=13 */
+    LONG mode_ = 0;       /* adModeUnknown */
+    std::u16string charset_ = u"Unicode";
+
+    bool is_utf8() const { return ascii_ieq_cstr(charset_, "utf-8") || ascii_ieq_cstr(charset_, "utf8"); }
+    bool is_ascii() const { return ascii_ieq_cstr(charset_, "ascii") || ascii_ieq_cstr(charset_, "iso-8859-1") || ascii_ieq_cstr(charset_, "us-ascii"); }
+
+    static HRESULT make_byte_safearray(const uint8_t *data, size_t len, VARIANT *out)
+    {
+        typedef SAFEARRAY *(WINAPI *fn_create_vec)(VARTYPE, LONG, ULONG);
+        typedef HRESULT (WINAPI *fn_access)(SAFEARRAY *, void **);
+        typedef HRESULT (WINAPI *fn_unaccess)(SAFEARRAY *);
+        typedef HRESULT (WINAPI *fn_destroy)(SAFEARRAY *);
+        auto create_vec = lookup_fn<fn_create_vec>("oleaut32", "SafeArrayCreateVector");
+        auto access = lookup_fn<fn_access>("oleaut32", "SafeArrayAccessData");
+        auto unaccess = lookup_fn<fn_unaccess>("oleaut32", "SafeArrayUnaccessData");
+        auto destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+        if (!create_vec || !access || !unaccess || !destroy) return E_UNEXPECTED_;
+        if (len > 0x7FFFFFFFu) return E_OUTOFMEMORY;
+        SAFEARRAY *psa = create_vec(VT_UI1, 0, (ULONG)len);
+        if (!psa) return E_OUTOFMEMORY;
+        if (len > 0) {
+            void *pv = nullptr;
+            HRESULT hr = access(psa, &pv);
+            if (hr < 0) { destroy(psa); return hr; }
+            memcpy(pv, data, len);
+            unaccess(psa);
+        }
+        out->vt = (VARTYPE)(VT_ARRAY | VT_UI1);
+        out->parray = psa;
+        return S_OK;
+    }
+
+public:
+    ~ADOStreamObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__Stream_) {
+            AddRef(); *out = static_cast<_Stream_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = {
+            { "Size", 1 }, { "EOS", 2 }, { "Position", 3 }, { "Type", 4 }, { "State", 6 }, { "Charset", 8 },
+            { "Close", 11 }, { "SetEOS", 14 },
+        };
+        return dispatch_get_ids(kTbl, 8, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (id == 11 && (flags & DISPATCH_METHOD_)) return Close();
+        if (id == 14 && (flags & DISPATCH_METHOD_)) return SetEOS();
+        if (flags & DISPATCH_PROPERTYGET_) {
+            if (id == 1) { ADO_LONGPTR_ sz = 0; HRESULT hr = get_Size(&sz); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = (LONG)sz; } return S_OK; }
+            if (id == 2) { VARIANT_BOOL e = VARIANT_FALSE; HRESULT hr = get_EOS(&e); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = e; } return S_OK; }
+            if (id == 3) { ADO_LONGPTR_ p = 0; HRESULT hr = get_Position(&p); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = (LONG)p; } return S_OK; }
+            if (id == 4) { LONG t = 0; get_Type(&t); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = t; } return S_OK; }
+            if (id == 6) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
+            if (id == 8) { BSTR b = nullptr; HRESULT hr = get_Charset(&b); if (hr < 0) return hr; if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return S_OK; }
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
+    HRESULT WINAPI get_Size(ADO_LONGPTR_ *size) override
+    {
+        if (!size || !tt_mem_writable(size, sizeof(ADO_LONGPTR_))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        *size = (ADO_LONGPTR_)buf_.size();
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_EOS(VARIANT_BOOL *eos) override
+    {
+        if (!eos || !tt_mem_writable(eos, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        *eos = (pos_ >= buf_.size()) ? VARIANT_TRUE : VARIANT_FALSE;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Position(ADO_LONGPTR_ *position) override
+    {
+        if (!position || !tt_mem_writable(position, sizeof(ADO_LONGPTR_))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        *position = (ADO_LONGPTR_)pos_;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI put_Position(ADO_LONGPTR_ position) override
+    {
+        if (position < 0 || (size_t)position > kMaxStreamBytes) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        pos_ = (size_t)position;
+        if (pos_ > buf_.size()) buf_.resize(pos_, 0);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Type(LONG *type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *type = type_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_Type(LONG type) override
+    {
+        if (type != 1 && type != 2) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0 && pos_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        type_ = type;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_LineSeparator(LONG *sep) override
+    {
+        if (!sep || !tt_mem_writable(sep, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *sep = line_sep_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_LineSeparator(LONG sep) override
+    {
+        if (sep != -1 && sep != 10 && sep != 13) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); line_sep_ = sep; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_State(LONG *state) override
+    {
+        if (!state || !tt_mem_writable(state, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *state = state_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI get_Mode(LONG *mode) override
+    {
+        if (!mode || !tt_mem_writable(mode, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *mode = mode_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_Mode(LONG mode) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
+        mode_ = mode;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Charset(BSTR *charset) override
+    {
+        pthread_mutex_lock(&mu_); std::u16string s = charset_; pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(s, charset);
+    }
+    HRESULT WINAPI put_Charset(BSTR charset) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(charset, &s, false) || s.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0 && pos_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        charset_ = std::move(s);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Read(LONG num_bytes, VARIANT *val) override
+    {
+        if (!val || !tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(val);
+        if (num_bytes < -1) return E_INVALIDARG;
+        std::vector<uint8_t> chunk;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (type_ != 1) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        if (pos_ >= buf_.size() || num_bytes == 0) {
+            pthread_mutex_unlock(&mu_);
+            val->vt = VT_NULL;
+            return S_OK;
+        }
+        size_t avail = buf_.size() - pos_;
+        size_t want = (num_bytes == -1) ? avail : std::min(avail, (size_t)num_bytes);
+        chunk.assign(buf_.begin() + (ptrdiff_t)pos_, buf_.begin() + (ptrdiff_t)(pos_ + want));
+        pos_ += want;
+        pthread_mutex_unlock(&mu_);
+        return make_byte_safearray(chunk.data(), chunk.size(), val);
+    }
+    HRESULT WINAPI Open(VARIANT, LONG mode, LONG, BSTR, BSTR) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
+        if (mode != 0) mode_ = mode;
+        state_ = 1;
+        pos_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Close() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        state_ = 0;
+        pos_ = 0;
+        buf_.clear();
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SkipLine() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (type_ != 2) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        bool utf16 = !is_utf8() && !is_ascii();
+        if (utf16) {
+            while (pos_ + 1 < buf_.size()) {
+                uint16_t ch = (uint16_t)(buf_[pos_] | (buf_[pos_ + 1] << 8));
+                pos_ += 2;
+                if (ch == '\n') break;
+                if (ch == '\r') {
+                    if (pos_ + 1 < buf_.size() && buf_[pos_] == '\n' && buf_[pos_ + 1] == 0) pos_ += 2;
+                    break;
+                }
+            }
+        } else {
+            while (pos_ < buf_.size()) {
+                uint8_t ch = buf_[pos_++];
+                if (ch == '\n') break;
+                if (ch == '\r') {
+                    if (pos_ < buf_.size() && buf_[pos_] == '\n') pos_++;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Write(VARIANT buffer) override
+    {
+        VARIANT src = buffer;
+        if (src.vt == (VT_BYREF | VT_VARIANT)) {
+            if (!src.pvarVal || !tt_mem_readable(src.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+            src = *src.pvarVal;
+        }
+        SAFEARRAY *psa = nullptr;
+        if (src.vt == (VT_ARRAY | VT_UI1)) {
+            psa = src.parray;
+        } else if (src.vt == (VT_ARRAY | VT_UI1 | VT_BYREF)) {
+            if (!src.byref || !tt_mem_readable(src.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+            memcpy(&psa, src.byref, sizeof(SAFEARRAY *));
+        } else {
+            return E_INVALIDARG;
+        }
+        if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
+        if (psa->cDims != 1 || psa->cbElements != 1) return E_INVALIDARG;
+        size_t len = psa->rgsabound[0].cElements;
+        if (len > kMaxStreamBytes) return E_OUTOFMEMORY;
+        if (len > 0 && (!psa->pvData || !tt_mem_readable(psa->pvData, len))) return E_INVALIDARG;
+
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (type_ != 1) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        size_t end_pos = 0;
+        if (!tt::checked_add(pos_, len, &end_pos) || end_pos > kMaxStreamBytes) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
+        if (len > 0) memcpy(buf_.data() + pos_, psa->pvData, len);
+        pos_ = end_pos;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetEOS() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (pos_ < buf_.size()) buf_.resize(pos_);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI CopyTo(_Stream_ *dest, ADO_LONGPTR_ size) override
+    {
+        if (!dest || !probe_com_ptr(dest, 27)) return E_INVALIDARG;
+        if (size < -1) return E_INVALIDARG;
+        std::vector<uint8_t> chunk;
+        std::u16string txt;
+        LONG src_type = 1;
+        size_t start_pos = 0, advance_bytes = 0;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        src_type = type_;
+        start_pos = pos_;
+        if (pos_ < buf_.size() && size != 0) {
+            if (src_type == 1) {
+                size_t avail = buf_.size() - pos_;
+                size_t want = (size == -1) ? avail : std::min(avail, (size_t)size);
+                chunk.assign(buf_.begin() + (ptrdiff_t)pos_, buf_.begin() + (ptrdiff_t)(pos_ + want));
+                advance_bytes = want;
+            } else if (is_utf8()) {
+                size_t s = pos_;
+                if (s == 0 && buf_.size() >= 3 && buf_[0] == 0xEF && buf_[1] == 0xBB && buf_[2] == 0xBF) s = 3;
+                std::u16string all = utf8_to_u16(std::string(reinterpret_cast<const char *>(buf_.data() + s), buf_.size() - s));
+                if (size == -1 || (size_t)size >= all.size()) {
+                    txt = std::move(all);
+                    advance_bytes = buf_.size() - start_pos;
+                } else {
+                    txt = all.substr(0, (size_t)size);
+                    std::string enc = u16_to_utf8(txt);
+                    advance_bytes = std::min(buf_.size() - start_pos, (s - start_pos) + enc.size());
+                }
+            } else if (is_ascii()) {
+                size_t avail = buf_.size() - pos_;
+                size_t want = (size == -1) ? avail : std::min(avail, (size_t)size);
+                txt.reserve(want);
+                for (size_t i = 0; i < want; i++) txt.push_back((char16_t)buf_[pos_ + i]);
+                advance_bytes = want;
+            } else {
+                size_t s = pos_;
+                if (s == 0 && buf_.size() >= 2 && buf_[0] == 0xFF && buf_[1] == 0xFE) s = 2;
+                size_t avail_chars = (buf_.size() - s) / 2;
+                size_t want_chars = (size == -1) ? avail_chars : std::min(avail_chars, (size_t)size);
+                txt.resize(want_chars);
+                if (want_chars > 0) memcpy(&txt[0], buf_.data() + s, want_chars * 2);
+                advance_bytes = (s - start_pos) + want_chars * 2;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        if (advance_bytes == 0) return S_OK;
+        HRESULT hr = S_OK;
+        if (src_type == 1) {
+            VARIANT v; tt_VariantInit(&v);
+            hr = make_byte_safearray(chunk.data(), chunk.size(), &v);
+            if (hr < 0) return hr;
+            hr = dest->Write(v);
+            tt_VariantClear(&v);
+        } else {
+            BSTR b = alloc_bstr(txt);
+            if (!b) return E_OUTOFMEMORY;
+            hr = dest->WriteText(b, 0);
+            tt_SysFreeString(b);
+        }
+        if (hr >= 0) {
+            pthread_mutex_lock(&mu_);
+            if (state_ != 0 && pos_ == start_pos) {
+                pos_ = std::min(buf_.size(), start_pos + advance_bytes);
+            }
+            pthread_mutex_unlock(&mu_);
+        }
+        return hr;
+    }
+    HRESULT WINAPI Flush() override
+    {
+        pthread_mutex_lock(&mu_);
+        bool closed = (state_ == 0);
+        pthread_mutex_unlock(&mu_);
+        return closed ? AD_ERR_OBJECTCLOSED_ : S_OK;
+    }
+    HRESULT WINAPI SaveToFile(BSTR FileName, LONG options) override
+    {
+        std::u16string path;
+        if (!safe_read_wstr(FileName, &path, false) || path.empty()) return E_INVALIDARG;
+        if (options != 1 && options != 2) return E_INVALIDARG; /* adSaveCreateNotExist=1, adSaveCreateOverWrite=2 */
+        std::vector<uint8_t> snap;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        snap = buf_;
+        pthread_mutex_unlock(&mu_);
+
+        typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *fn_write)(HANDLE, const void *, DWORD, DWORD *, void *);
+        typedef BOOL (WINAPI *fn_close)(HANDLE);
+        auto create_f = lookup_fn<fn_create>("kernel32", "CreateFileW");
+        auto write_f = lookup_fn<fn_write>("kernel32", "WriteFile");
+        auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
+        if (!create_f || !write_f || !close_f) return AD_ERR_WRITEFILE_;
+        DWORD disp = (options == 2) ? 2u /* CREATE_ALWAYS */ : 1u /* CREATE_NEW */;
+        HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x40000000u /* GENERIC_WRITE */,
+                            0, nullptr, disp, 0x80u, nullptr);
+        if (h == (HANDLE)(intptr_t)-1) return AD_ERR_WRITEFILE_;
+        size_t off = 0;
+        BOOL ok = TRUE;
+        while (off < snap.size()) {
+            DWORD chunk = (DWORD)std::min(snap.size() - off, (size_t)0x100000u);
+            DWORD wr = 0;
+            if (!write_f(h, snap.data() + off, chunk, &wr, nullptr) || wr != chunk) { ok = FALSE; break; }
+            off += wr;
+        }
+        close_f(h);
+        return ok ? S_OK : AD_ERR_WRITEFILE_;
+    }
+    HRESULT WINAPI LoadFromFile(BSTR filename) override
+    {
+        std::u16string path;
+        if (!safe_read_wstr(filename, &path, false) || path.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        bool closed = (state_ == 0);
+        pthread_mutex_unlock(&mu_);
+        if (closed) return AD_ERR_OBJECTCLOSED_;
+
+        typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *fn_read)(HANDLE, void *, DWORD, DWORD *, void *);
+        typedef BOOL (WINAPI *fn_close)(HANDLE);
+        auto create_f = lookup_fn<fn_create>("kernel32", "CreateFileW");
+        auto read_f = lookup_fn<fn_read>("kernel32", "ReadFile");
+        auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
+        if (!create_f || !read_f || !close_f) return AD_ERR_READFILE_;
+        HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */,
+                            1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
+        if (h == (HANDLE)(intptr_t)-1) return AD_ERR_READFILE_;
+        std::vector<uint8_t> data;
+        uint8_t tmp[4096];
+        for (;;) {
+            DWORD rd = 0;
+            if (!read_f(h, tmp, sizeof(tmp), &rd, nullptr) || rd > sizeof(tmp)) { close_f(h); return AD_ERR_READFILE_; }
+            if (rd == 0) break;
+            if (data.size() + rd > kMaxStreamBytes) { close_f(h); return E_OUTOFMEMORY; }
+            data.insert(data.end(), tmp, tmp + rd);
+        }
+        close_f(h);
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        buf_ = std::move(data);
+        pos_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI ReadText(LONG size, BSTR *str) override
+    {
+        if (!str || !tt_mem_writable(str, sizeof(BSTR))) return E_POINTER;
+        *str = nullptr;
+        if (size < -2) return E_INVALIDARG;
+        std::u16string result;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (type_ != 2) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        if (pos_ < buf_.size() && size != 0) {
+            if (is_utf8()) {
+                size_t start = pos_;
+                if (start == 0 && buf_.size() >= 3 && buf_[0] == 0xEF && buf_[1] == 0xBB && buf_[2] == 0xBF) {
+                    start = 3; pos_ = 3;
+                }
+                size_t end = buf_.size();
+                if (size == -2) { /* adReadLine */
+                    for (size_t i = start; i < buf_.size(); i++) {
+                        if (buf_[i] == '\n') { end = i; pos_ = i + 1; goto utf8_done; }
+                        if (buf_[i] == '\r') {
+                            end = i;
+                            pos_ = (i + 1 < buf_.size() && buf_[i + 1] == '\n') ? i + 2 : i + 1;
+                            goto utf8_done;
+                        }
+                    }
+                    pos_ = buf_.size();
+                utf8_done:;
+                } else {
+                    std::u16string all = utf8_to_u16(std::string(reinterpret_cast<const char *>(buf_.data() + start), buf_.size() - start));
+                    if (size == -1 || (size_t)size >= all.size()) {
+                        result = std::move(all);
+                        pos_ = buf_.size();
+                    } else {
+                        result = all.substr(0, (size_t)size);
+                        std::string enc = u16_to_utf8(result);
+                        pos_ = std::min(buf_.size(), start + enc.size());
+                    }
+                    goto done_text;
+                }
+                result = utf8_to_u16(std::string(reinterpret_cast<const char *>(buf_.data() + start), end - start));
+            } else if (is_ascii()) {
+                size_t start = pos_;
+                size_t end = buf_.size();
+                if (size == -2) {
+                    for (size_t i = start; i < buf_.size(); i++) {
+                        if (buf_[i] == '\n') { end = i; pos_ = i + 1; goto asc_done; }
+                        if (buf_[i] == '\r') {
+                            end = i;
+                            pos_ = (i + 1 < buf_.size() && buf_[i + 1] == '\n') ? i + 2 : i + 1;
+                            goto asc_done;
+                        }
+                    }
+                    pos_ = buf_.size();
+                asc_done:;
+                } else if (size >= 0) {
+                    size_t avail = buf_.size() - start;
+                    end = start + std::min(avail, (size_t)size);
+                    pos_ = end;
+                } else {
+                    pos_ = buf_.size();
+                }
+                for (size_t i = start; i < end; i++) result.push_back((char16_t)buf_[i]);
+            } else {
+                /* UTF-16LE */
+                if (pos_ == 0 && buf_.size() >= 2 && buf_[0] == 0xFF && buf_[1] == 0xFE) pos_ = 2;
+                size_t avail_chars = (buf_.size() - pos_) / 2;
+                if (size == -2) {
+                    while (pos_ + 1 < buf_.size()) {
+                        char16_t ch = (char16_t)(buf_[pos_] | (buf_[pos_ + 1] << 8));
+                        pos_ += 2;
+                        if (ch == u'\n') break;
+                        if (ch == u'\r') {
+                            if (pos_ + 1 < buf_.size() && buf_[pos_] == '\n' && buf_[pos_ + 1] == 0) pos_ += 2;
+                            break;
+                        }
+                        result.push_back(ch);
+                    }
+                } else {
+                    size_t want = (size == -1) ? avail_chars : std::min(avail_chars, (size_t)size);
+                    result.resize(want);
+                    if (want > 0) memcpy(&result[0], buf_.data() + pos_, want * 2);
+                    pos_ += want * 2;
+                }
+            }
+        }
+    done_text:
+        pthread_mutex_unlock(&mu_);
+        return copy_bstr_out(result, str);
+    }
+    HRESULT WINAPI WriteText(BSTR data, LONG options) override
+    {
+        std::u16string text;
+        if (!safe_read_wstr(data, &text, true)) return E_INVALIDARG;
+        if (options != 0 && options != 1) return E_INVALIDARG; /* adWriteChar=0, adWriteLine=1 */
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (type_ != 2) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        if (options == 1) {
+            if (line_sep_ == -1) { text.push_back(u'\r'); text.push_back(u'\n'); }
+            else if (line_sep_ == 10) text.push_back(u'\n');
+            else text.push_back(u'\r');
+        }
+        std::vector<uint8_t> bytes;
+        if (is_utf8()) {
+            std::string u = u16_to_utf8(text);
+            bytes.assign(u.begin(), u.end());
+        } else if (is_ascii()) {
+            bytes.reserve(text.size());
+            for (char16_t c : text) bytes.push_back((uint8_t)(c & 0xFFu));
+        } else {
+            bytes.resize(text.size() * 2);
+            if (!text.empty()) memcpy(bytes.data(), text.data(), bytes.size());
+        }
+        size_t end_pos = 0;
+        if (!tt::checked_add(pos_, bytes.size(), &end_pos) || end_pos > kMaxStreamBytes) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
+        if (!bytes.empty()) memcpy(buf_.data() + pos_, bytes.data(), bytes.size());
+        pos_ = end_pos;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+};
+
+/* ================================================================== 5. oledb32 (5 classes) & 6. msdasql (2 classes) */
+
+typedef WORD      DBTYPE_;
+typedef DWORD     DBSTATUS_;
+typedef ULONG_PTR DBLENGTH_;
+typedef ULONG_PTR HROW_;
+typedef ULONG_PTR HCHAPTER_;
+typedef LONG_PTR  COMPATIBLE_LONG_;
+
+struct DCINFO_ {
+    DWORD eInfoType;
+    VARIANT vData;
+};
+
+struct OLEDB_ERRORINFO_ {
+    HRESULT hrError;
+    DWORD dwMinor;
+    GUID clsid;
+    GUID iid;
+    DISPID dispid;
+};
+
+struct IDataSourceLocator_ : IDispatch {
+    virtual HRESULT WINAPI get_hWnd(COMPATIBLE_LONG_ *phwndParent) = 0;
+    virtual HRESULT WINAPI put_hWnd(COMPATIBLE_LONG_ hwndParent) = 0;
+    virtual HRESULT WINAPI PromptNew(IDispatch **ppADOConnection) = 0;
+    virtual HRESULT WINAPI PromptEdit(IDispatch **ppADOConnection, VARIANT_BOOL *pbSuccess) = 0;
+};
+
+struct IDBPromptInitialize_ : IUnknown {
+    virtual HRESULT WINAPI PromptDataSource(IUnknown *pUnkOuter, HANDLE hWndParent, DWORD dwPromptOptions,
+                                            ULONG cSourceTypeFilter, DWORD *rgSourceTypeFilter,
+                                            WCHAR *pwszszzProviderFilter, const GUID &riid,
+                                            IUnknown **ppDataSource) = 0;
+    virtual HRESULT WINAPI PromptFileName(HANDLE hWndParent, ULONG dwPromptOptions, WCHAR *pwszInitialDirectory,
+                                          WCHAR *pwszInitialFile, WCHAR **ppwszSelectedFile) = 0;
+};
+
+struct IDataInitialize_ : IUnknown {
+    virtual HRESULT WINAPI GetDataSource(IUnknown *pUnkOuter, DWORD dwClsCtx, const WCHAR *pwszInitString,
+                                         const GUID &riid, IUnknown **ppDataSource) = 0;
+    virtual HRESULT WINAPI GetInitializationString(IUnknown *pDataSource, BYTE fIncludePassword,
+                                                   WCHAR **ppwszInitString) = 0;
+    virtual HRESULT WINAPI CreateDBInstance(const GUID &clsidProvider, IUnknown *pUnkOuter, DWORD dwClsCtx,
+                                            WCHAR *pwszReserved, const GUID &riid, IUnknown **ppDataSource) = 0;
+    virtual HRESULT WINAPI CreateDBInstanceEx(const GUID &clsidProvider, IUnknown *pUnkOuter, DWORD dwClsCtx,
+                                              WCHAR *pwszReserved, void *pServerInfo, DWORD cmq, void *results) = 0;
+    virtual HRESULT WINAPI LoadStringFromStorage(const WCHAR *pwszFileName, WCHAR **ppwszInitString) = 0;
+    virtual HRESULT WINAPI WriteStringToStorage(const WCHAR *pwszFileName, const WCHAR *pwszInitString,
+                                                DWORD dwCreationDisposition) = 0;
+};
+
+struct IDataConvert_ : IUnknown {
+    virtual HRESULT WINAPI DataConvert(DBTYPE_ wSrcType, DBTYPE_ wDstType, DBLENGTH_ cbSrcLength,
+                                       DBLENGTH_ *pcbDstLength, void *pSrc, void *pDst,
+                                       DBLENGTH_ cbDstMaxLength, DBSTATUS_ dbsSrcStatus,
+                                       DBSTATUS_ *pdbsDstStatus, BYTE bPrecision, BYTE bScale,
+                                       DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI CanConvert(DBTYPE_ wSrcType, DBTYPE_ wDstType) = 0;
+    virtual HRESULT WINAPI GetConversionSize(DBTYPE_ wSrcType, DBTYPE_ wDstType, DBLENGTH_ *pcbSrcLength,
+                                             DBLENGTH_ *pcbDstLength, void *pSrc) = 0;
+};
+
+struct IDCInfo_ : IUnknown {
+    virtual HRESULT WINAPI GetInfo(ULONG cInfo, DWORD rgeInfoType[], DCINFO_ **prgInfo) = 0;
+    virtual HRESULT WINAPI SetInfo(ULONG cInfo, DCINFO_ prgInfo[]) = 0;
+};
+
+struct IErrorRecords_ : IUnknown {
+    virtual HRESULT WINAPI AddErrorRecord(OLEDB_ERRORINFO_ *pErrorInfo, DWORD dwLookupID, DISPPARAMS *pdispparams,
+                                          IUnknown *punkCustomError, DWORD dwDynamicErrorID) = 0;
+    virtual HRESULT WINAPI GetBasicErrorInfo(ULONG ulRecordNum, OLEDB_ERRORINFO_ *pErrorInfo) = 0;
+    virtual HRESULT WINAPI GetCustomErrorObject(ULONG ulRecordNum, const GUID &riid, IUnknown **ppObject) = 0;
+    virtual HRESULT WINAPI GetErrorInfo(ULONG ulRecordNum, LCID lcid, IErrorInfo_ **ppErrorInfo) = 0;
+    virtual HRESULT WINAPI GetErrorParameters(ULONG ulRecordNum, DISPPARAMS *pdispparams) = 0;
+    virtual HRESULT WINAPI GetRecordCount(ULONG *records) = 0;
+};
+
+struct IRowPosition_ : IUnknown {
+    virtual HRESULT WINAPI ClearRowPosition() = 0;
+    virtual HRESULT WINAPI GetRowPosition(HCHAPTER_ *chapter, HROW_ *row, DWORD *position_flags) = 0;
+    virtual HRESULT WINAPI GetRowset(const GUID &riid, IUnknown **rowset) = 0;
+    virtual HRESULT WINAPI Initialize(IUnknown *rowset) = 0;
+    virtual HRESULT WINAPI SetRowPosition(HCHAPTER_ chapter, HROW_ row, DWORD flags) = 0;
+};
+
+struct IDBInitialize_ : IUnknown {
+    virtual HRESULT WINAPI Initialize() = 0;
+    virtual HRESULT WINAPI Uninitialize() = 0;
+};
+
+struct IDBProperties_ : IUnknown {
+    virtual HRESULT WINAPI GetProperties(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                         ULONG *pcPropertySets, void **prgPropertySets) = 0;
+    virtual HRESULT WINAPI GetPropertyInfo(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                           ULONG *pcPropertyInfoSets, void **prgPropertyInfoSets,
+                                           WCHAR **ppDescBuffer) = 0;
+    virtual HRESULT WINAPI SetProperties(ULONG cPropertySets, void *rgPropertySets) = 0;
+};
+
+struct ISourcesRowset_ : IUnknown {
+    virtual HRESULT WINAPI GetSourcesRowset(IUnknown *pUnkOuter, const GUID &riid, ULONG cPropertySets,
+                                            void *rgProperties, IUnknown **ppSourcesRowset) = 0;
+};
+
+static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initStr,
+                                        const GUID &riid, IUnknown **ppDataSource)
+{
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!ppDataSource || !tt_mem_writable(ppDataSource, sizeof(IUnknown *))) return E_INVALIDARG;
+    if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+    std::u16string s;
+    if (!safe_read_wstr(initStr, &s, true)) return E_INVALIDARG;
+    *ppDataSource = nullptr;
+    return tt_com_create(CLSID_MSDASQL_, riid, reinterpret_cast<void **>(ppDataSource));
+}
+
+static HRESULT datainit_get_init_string(IUnknown *pDataSource, WCHAR **ppwszInitString)
+{
+    if (!pDataSource || !probe_com_ptr(pDataSource)) return E_INVALIDARG;
+    if (!ppwszInitString || !tt_mem_writable(ppwszInitString, sizeof(WCHAR *))) return E_INVALIDARG;
+    WCHAR *s = alloc_cotask_wstr(u"Provider=MSDASQL.1");
+    if (!s) return E_OUTOFMEMORY;
+    *ppwszInitString = s;
+    return S_OK;
+}
+
+static HRESULT datainit_create_db_instance(const GUID &clsidProvider, IUnknown *pUnkOuter,
+                                           const GUID &riid, IUnknown **ppDataSource)
+{
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!tt_mem_readable(&clsidProvider, sizeof(GUID)) || !tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!ppDataSource || !tt_mem_writable(ppDataSource, sizeof(IUnknown *))) return E_INVALIDARG;
+    *ppDataSource = nullptr;
+    return tt_com_create(clsidProvider, riid, reinterpret_cast<void **>(ppDataSource));
+}
+
+static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknown *pUnkOuter)
+{
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!tt_mem_readable(&clsidProvider, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+static HRESULT datainit_load_string_from_storage(const WCHAR *pwszFileName, WCHAR **ppwszInitString)
+{
+    std::u16string p;
+    if (!safe_read_wstr(pwszFileName, &p, false) || p.empty()) return E_INVALIDARG;
+    if (!ppwszInitString || !tt_mem_writable(ppwszInitString, sizeof(WCHAR *))) return E_INVALIDARG;
+    *ppwszInitString = nullptr;
+    return STG_E_FILENOTFOUND_;
+}
+
+static HRESULT datainit_write_string_to_storage(const WCHAR *pwszFileName, const WCHAR *pwszInitString)
+{
+    std::u16string p, s;
+    if (!safe_read_wstr(pwszFileName, &p, false) || !safe_read_wstr(pwszInitString, &s, true)) return E_INVALIDARG;
+    return S_OK;
+}
+
+class DataInitializeObj final : public tt::Com<DataInitializeObj, IDataInitialize_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDataInitialize_) {
+            AddRef(); *out = static_cast<IDataInitialize_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetDataSource(IUnknown *pUnkOuter, DWORD, const WCHAR *initStr,
+                                 const GUID &riid, IUnknown **ppDataSource) override
+    {
+        return datainit_get_data_source(pUnkOuter, initStr, riid, ppDataSource);
+    }
+    HRESULT WINAPI GetInitializationString(IUnknown *pDataSource, BYTE, WCHAR **ppwszInitString) override
+    {
+        return datainit_get_init_string(pDataSource, ppwszInitString);
+    }
+    HRESULT WINAPI CreateDBInstance(const GUID &clsidProvider, IUnknown *pUnkOuter, DWORD,
+                                    WCHAR *, const GUID &riid, IUnknown **ppDataSource) override
+    {
+        return datainit_create_db_instance(clsidProvider, pUnkOuter, riid, ppDataSource);
+    }
+    HRESULT WINAPI CreateDBInstanceEx(const GUID &clsidProvider, IUnknown *pUnkOuter, DWORD,
+                                      WCHAR *, void *, DWORD, void *) override
+    {
+        return datainit_create_db_instance_ex(clsidProvider, pUnkOuter);
+    }
+    HRESULT WINAPI LoadStringFromStorage(const WCHAR *pwszFileName, WCHAR **ppwszInitString) override
+    {
+        return datainit_load_string_from_storage(pwszFileName, ppwszInitString);
+    }
+    HRESULT WINAPI WriteStringToStorage(const WCHAR *pwszFileName, const WCHAR *pwszInitString, DWORD) override
+    {
+        return datainit_write_string_to_storage(pwszFileName, pwszInitString);
+    }
+};
+
+class DataLinksObj final : public tt::Com<DataLinksObj, IDataSourceLocator_> {
+    COMPATIBLE_LONG_ hwnd_ = 0;
+
+    class PromptTearOff final : public IDBPromptInitialize_ {
+        DataLinksObj *p_;
+    public:
+        explicit PromptTearOff(DataLinksObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI PromptDataSource(IUnknown *, HANDLE, DWORD, ULONG, DWORD *, WCHAR *, const GUID &, IUnknown **pp) override
+        {
+            if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            if (pp) *pp = nullptr;
+            return (HRESULT)0x80040E4E; /* DB_E_CANCELED */
+        }
+        HRESULT WINAPI PromptFileName(HANDLE, ULONG, WCHAR *, WCHAR *, WCHAR **pp) override
+        {
+            if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            if (pp) *pp = nullptr;
+            return (HRESULT)0x80040E4E;
+        }
+    };
+
+    class InitTearOff final : public IDataInitialize_ {
+        DataLinksObj *p_;
+    public:
+        explicit InitTearOff(DataLinksObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetDataSource(IUnknown *o, DWORD, const WCHAR *s, const GUID &r, IUnknown **pp) override
+        {
+            return datainit_get_data_source(o, s, r, pp);
+        }
+        HRESULT WINAPI GetInitializationString(IUnknown *d, BYTE, WCHAR **s) override
+        {
+            return datainit_get_init_string(d, s);
+        }
+        HRESULT WINAPI CreateDBInstance(const GUID &clsid, IUnknown *o, DWORD, WCHAR *, const GUID &r, IUnknown **pp) override
+        {
+            return datainit_create_db_instance(clsid, o, r, pp);
+        }
+        HRESULT WINAPI CreateDBInstanceEx(const GUID &clsid, IUnknown *o, DWORD, WCHAR *, void *, DWORD, void *) override
+        {
+            return datainit_create_db_instance_ex(clsid, o);
+        }
+        HRESULT WINAPI LoadStringFromStorage(const WCHAR *f, WCHAR **s) override
+        {
+            return datainit_load_string_from_storage(f, s);
+        }
+        HRESULT WINAPI WriteStringToStorage(const WCHAR *f, const WCHAR *s, DWORD) override
+        {
+            return datainit_write_string_to_storage(f, s);
+        }
+    };
+
+    PromptTearOff prompt_{ this };
+    InitTearOff init_{ this };
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDataSourceLocator_) {
+            AddRef(); *out = static_cast<IDataSourceLocator_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDBPromptInitialize_) {
+            AddRef(); *out = static_cast<IDBPromptInitialize_ *>(&prompt_); return S_OK;
+        }
+        if (iid == IID_IDataInitialize_) {
+            AddRef(); *out = static_cast<IDataInitialize_ *>(&init_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_hWnd(COMPATIBLE_LONG_ *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(COMPATIBLE_LONG_))) return E_POINTER;
+        *p = __atomic_load_n(&hwnd_, __ATOMIC_ACQUIRE); return S_OK;
+    }
+    HRESULT WINAPI put_hWnd(COMPATIBLE_LONG_ h) override { __atomic_store_n(&hwnd_, h, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI PromptNew(IDispatch **pp) override
+    {
+        if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (pp) *pp = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI PromptEdit(IDispatch **, VARIANT_BOOL *pb) override
+    {
+        if (!pb || !tt_mem_writable(pb, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *pb = VARIANT_FALSE; return S_OK;
+    }
+};
+
+class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
+    DWORD dc_version_ = 0x0200;
+
+    class DCInfoTearOff final : public IDCInfo_ {
+        DataConvertObj *p_;
+    public:
+        explicit DCInfoTearOff(DataConvertObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetInfo(ULONG cInfo, DWORD rgeInfoType[], DCINFO_ **prgInfo) override
+        {
+            if (!prgInfo || !tt_mem_writable(prgInfo, sizeof(DCINFO_ *))) return E_INVALIDARG;
+            *prgInfo = nullptr;
+            if (cInfo == 0) return S_OK;
+            size_t in_bytes = 0, out_bytes = 0;
+            if (!tt::checked_mul((size_t)cInfo, sizeof(DWORD), &in_bytes) ||
+                !tt::checked_mul((size_t)cInfo, sizeof(DCINFO_), &out_bytes)) return E_INVALIDARG;
+            if (!rgeInfoType || !tt_mem_readable(rgeInfoType, in_bytes)) return E_INVALIDARG;
+            DCINFO_ *arr = (DCINFO_ *)tt_heap_alloc(out_bytes, true);
+            if (!arr) return E_OUTOFMEMORY;
+            for (ULONG i = 0; i < cInfo; i++) {
+                arr[i].eInfoType = rgeInfoType[i];
+                tt_VariantInit(&arr[i].vData);
+                if (rgeInfoType[i] == 1) { /* DCINFOTYPE_VERSION */
+                    arr[i].vData.vt = VT_UI4;
+                    arr[i].vData.ulVal = __atomic_load_n(&p_->dc_version_, __ATOMIC_ACQUIRE);
+                }
+            }
+            *prgInfo = arr;
+            return S_OK;
+        }
+        HRESULT WINAPI SetInfo(ULONG cInfo, DCINFO_ prgInfo[]) override
+        {
+            if (cInfo == 0) return S_OK;
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cInfo, sizeof(DCINFO_), &bytes)) return E_INVALIDARG;
+            if (!prgInfo || !tt_mem_readable(prgInfo, bytes)) return E_INVALIDARG;
+            for (ULONG i = 0; i < cInfo; i++) {
+                if (prgInfo[i].eInfoType == 1 && (prgInfo[i].vData.vt == VT_UI4 || prgInfo[i].vData.vt == VT_I4)) {
+                    __atomic_store_n(&p_->dc_version_, prgInfo[i].vData.ulVal, __ATOMIC_RELEASE);
+                }
+            }
+            return S_OK;
+        }
+    };
+
+    DCInfoTearOff dcinfo_{ this };
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDataConvert_) {
+            AddRef(); *out = static_cast<IDataConvert_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDCInfo_) {
+            AddRef(); *out = static_cast<IDCInfo_ *>(&dcinfo_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI DataConvert(DBTYPE_ wSrcType, DBTYPE_ wDstType, DBLENGTH_ cbSrcLength,
+                               DBLENGTH_ *pcbDstLength, void *pSrc, void *pDst,
+                               DBLENGTH_ cbDstMaxLength, DBSTATUS_ dbsSrcStatus,
+                               DBSTATUS_ *pdbsDstStatus, BYTE, BYTE, DWORD) override
+    {
+        if (pcbDstLength && !tt_mem_writable(pcbDstLength, sizeof(DBLENGTH_))) return E_INVALIDARG;
+        if (pdbsDstStatus && !tt_mem_writable(pdbsDstStatus, sizeof(DBSTATUS_))) return E_INVALIDARG;
+        if (dbsSrcStatus == 3 /* DBSTATUS_S_ISNULL */) {
+            if (pcbDstLength) *pcbDstLength = 0;
+            if (pdbsDstStatus) *pdbsDstStatus = 3;
+            return S_OK;
+        }
+        if (wSrcType == wDstType) {
+            if (cbSrcLength > cbDstMaxLength) {
+                if (cbDstMaxLength > 0) {
+                    if (!pSrc || !tt_mem_readable(pSrc, cbDstMaxLength) || !pDst || !tt_mem_writable(pDst, cbDstMaxLength))
+                        return E_INVALIDARG;
+                    memmove(pDst, pSrc, cbDstMaxLength);
+                }
+                if (pcbDstLength) *pcbDstLength = cbDstMaxLength;
+                if (pdbsDstStatus) *pdbsDstStatus = 4; /* DBSTATUS_S_TRUNCATED */
+                return (HRESULT)0x00040EDA; /* DB_S_ERRORSOCCURRED */
+            }
+            if (cbSrcLength > 0) {
+                if (!pSrc || !tt_mem_readable(pSrc, cbSrcLength) || !pDst || !tt_mem_writable(pDst, cbSrcLength))
+                    return E_INVALIDARG;
+                memmove(pDst, pSrc, cbSrcLength);
+            }
+            if (pcbDstLength) *pcbDstLength = cbSrcLength;
+            if (pdbsDstStatus) *pdbsDstStatus = 0;
+            return S_OK;
+        }
+        return (HRESULT)0x80040E1D; /* DB_E_UNSUPPORTEDCONVERSION */
+    }
+    HRESULT WINAPI CanConvert(DBTYPE_ wSrcType, DBTYPE_ wDstType) override
+    {
+        return (wSrcType == wDstType) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI GetConversionSize(DBTYPE_ wSrcType, DBTYPE_ wDstType, DBLENGTH_ *pcbSrcLength,
+                                     DBLENGTH_ *pcbDstLength, void *) override
+    {
+        if (!pcbDstLength || !tt_mem_writable(pcbDstLength, sizeof(DBLENGTH_))) return E_INVALIDARG;
+        if (wSrcType == wDstType && pcbSrcLength && tt_mem_readable(pcbSrcLength, sizeof(DBLENGTH_))) {
+            *pcbDstLength = *pcbSrcLength;
+            return S_OK;
+        }
+        if (wDstType == 3 || wDstType == 19 || wDstType == 4) { *pcbDstLength = 4; return S_OK; }
+        if (wDstType == 5 || wDstType == 20 || wDstType == 21) { *pcbDstLength = 8; return S_OK; }
+        if (wDstType == 2 || wDstType == 18 || wDstType == 11) { *pcbDstLength = 2; return S_OK; }
+        if (wDstType == 16 || wDstType == 17) { *pcbDstLength = 1; return S_OK; }
+        return (HRESULT)0x80040E1D;
+    }
+};
+
+class SimpleErrorInfoObj final : public tt::Com<SimpleErrorInfoObj, IErrorInfo_> {
+    GUID guid_;
+    std::u16string src_;
+    std::u16string desc_;
+public:
+    SimpleErrorInfoObj(const GUID &g, std::u16string src, std::u16string desc)
+        : guid_(g), src_(std::move(src)), desc_(std::move(desc)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IErrorInfo_) {
+            AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetGUID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(GUID))) return E_POINTER; *g = guid_; return S_OK; }
+    HRESULT WINAPI GetSource(BSTR *s) override { return copy_bstr_out(src_, s); }
+    HRESULT WINAPI GetDescription(BSTR *s) override { return copy_bstr_out(desc_, s); }
+    HRESULT WINAPI GetHelpFile(BSTR *s) override { return copy_bstr_out(u"", s); }
+    HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER; *c = 0; return S_OK; }
+};
+
+class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRecords_> {
+    struct Rec {
+        OLEDB_ERRORINFO_ info;
+        DWORD lookup_id;
+        DWORD dyn_id;
+        ComBox<IUnknown> custom;
+    };
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<Rec> recs_;
+
+    class ErrInfoTearOff final : public IErrorInfo_ {
+        ExtendedErrorInfoObj *p_;
+    public:
+        explicit ErrInfoTearOff(ExtendedErrorInfoObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetGUID(GUID *g) override
+        {
+            if (!g || !tt_mem_writable(g, sizeof(GUID))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_);
+            if (!p_->recs_.empty()) *g = p_->recs_.back().info.iid;
+            else memset(g, 0, sizeof(GUID));
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetSource(BSTR *s) override { return copy_bstr_out(u"OLE DB", s); }
+        HRESULT WINAPI GetDescription(BSTR *s) override { return copy_bstr_out(u"OLE DB Error", s); }
+        HRESULT WINAPI GetHelpFile(BSTR *s) override { return copy_bstr_out(u"", s); }
+        HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER; *c = 0; return S_OK; }
+    };
+
+    ErrInfoTearOff errinfo_{ this };
+public:
+    ~ExtendedErrorInfoObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IErrorRecords_) {
+            AddRef(); *out = static_cast<IErrorRecords_ *>(this); return S_OK;
+        }
+        if (iid == IID_IErrorInfo_) {
+            AddRef(); *out = static_cast<IErrorInfo_ *>(&errinfo_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI AddErrorRecord(OLEDB_ERRORINFO_ *pErrorInfo, DWORD dwLookupID, DISPPARAMS *,
+                                  IUnknown *punkCustomError, DWORD dwDynamicErrorID) override
+    {
+        if (!pErrorInfo || !tt_mem_readable(pErrorInfo, sizeof(OLEDB_ERRORINFO_))) return E_INVALIDARG;
+        if (punkCustomError && !probe_com_ptr(punkCustomError)) return E_INVALIDARG;
+        if (punkCustomError) punkCustomError->AddRef();
+        Rec r;
+        r.info = *pErrorInfo;
+        r.lookup_id = dwLookupID;
+        r.dyn_id = dwDynamicErrorID;
+        r.custom = adopt_com(punkCustomError);
+        pthread_mutex_lock(&mu_);
+        recs_.push_back(std::move(r));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetBasicErrorInfo(ULONG ulRecordNum, OLEDB_ERRORINFO_ *pErrorInfo) override
+    {
+        if (!pErrorInfo || !tt_mem_writable(pErrorInfo, sizeof(OLEDB_ERRORINFO_))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (ulRecordNum >= recs_.size()) { pthread_mutex_unlock(&mu_); return DB_E_BADRECORDNUM_; }
+        *pErrorInfo = recs_[recs_.size() - 1 - ulRecordNum].info;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetCustomErrorObject(ULONG ulRecordNum, const GUID &riid, IUnknown **ppObject) override
+    {
+        if (!ppObject || !tt_mem_writable(ppObject, sizeof(IUnknown *))) return E_INVALIDARG;
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        *ppObject = nullptr;
+        ComBox<IUnknown> custom;
+        pthread_mutex_lock(&mu_);
+        if (ulRecordNum >= recs_.size()) { pthread_mutex_unlock(&mu_); return DB_E_BADRECORDNUM_; }
+        custom = recs_[recs_.size() - 1 - ulRecordNum].custom;
+        pthread_mutex_unlock(&mu_);
+        if (!custom || !custom->ptr) return S_OK;
+        return custom->ptr->QueryInterface(riid, reinterpret_cast<void **>(ppObject));
+    }
+    HRESULT WINAPI GetErrorInfo(ULONG ulRecordNum, LCID, IErrorInfo_ **ppErrorInfo) override
+    {
+        if (!ppErrorInfo || !tt_mem_writable(ppErrorInfo, sizeof(IErrorInfo_ *))) return E_INVALIDARG;
+        *ppErrorInfo = nullptr;
+        GUID g{};
+        pthread_mutex_lock(&mu_);
+        if (ulRecordNum >= recs_.size()) { pthread_mutex_unlock(&mu_); return DB_E_BADRECORDNUM_; }
+        g = recs_[recs_.size() - 1 - ulRecordNum].info.iid;
+        pthread_mutex_unlock(&mu_);
+        auto *ei = new (std::nothrow) SimpleErrorInfoObj(g, u"OLE DB", u"OLE DB Error");
+        if (!ei) return E_OUTOFMEMORY;
+        *ppErrorInfo = ei;
+        return S_OK;
+    }
+    HRESULT WINAPI GetErrorParameters(ULONG ulRecordNum, DISPPARAMS *pdispparams) override
+    {
+        if (!pdispparams || !tt_mem_writable(pdispparams, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        bool bad = (ulRecordNum >= recs_.size());
+        pthread_mutex_unlock(&mu_);
+        if (bad) return DB_E_BADRECORDNUM_;
+        memset(pdispparams, 0, sizeof(DISPPARAMS));
+        return S_OK;
+    }
+    HRESULT WINAPI GetRecordCount(ULONG *records) override
+    {
+        if (!records || !tt_mem_writable(records, sizeof(ULONG))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        *records = (ULONG)recs_.size();
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+class RowPositionObj final : public tt::Com<RowPositionObj, IRowPosition_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ComBox<IUnknown> rowset_;
+    HCHAPTER_ chapter_ = 0;
+    HROW_ row_ = 0;
+    DWORD flags_ = 1; /* DBPOSITION_NOROW */
+public:
+    ~RowPositionObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IRowPosition_) {
+            AddRef(); *out = static_cast<IRowPosition_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI ClearRowPosition() override
+    {
+        pthread_mutex_lock(&mu_);
+        chapter_ = 0; row_ = 0; flags_ = 1;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetRowPosition(HCHAPTER_ *ch, HROW_ *row, DWORD *fl) override
+    {
+        if (!ch || !tt_mem_writable(ch, sizeof(HCHAPTER_)) ||
+            !row || !tt_mem_writable(row, sizeof(HROW_)) ||
+            !fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        *ch = chapter_; *row = row_; *fl = flags_;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetRowset(const GUID &riid, IUnknown **rowset) override
+    {
+        if (!rowset || !tt_mem_writable(rowset, sizeof(IUnknown *))) return E_INVALIDARG;
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        *rowset = nullptr;
+        pthread_mutex_lock(&mu_); ComBox<IUnknown> b = rowset_; pthread_mutex_unlock(&mu_);
+        if (!b || !b->ptr) return E_UNEXPECTED_;
+        return b->ptr->QueryInterface(riid, reinterpret_cast<void **>(rowset));
+    }
+    HRESULT WINAPI Initialize(IUnknown *rowset) override
+    {
+        if (!rowset || !probe_com_ptr(rowset)) return E_INVALIDARG;
+        rowset->AddRef();
+        ComBox<IUnknown> nb = adopt_com(rowset), old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(rowset_);
+        rowset_ = std::move(nb);
+        chapter_ = 0; row_ = 0; flags_ = 1;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetRowPosition(HCHAPTER_ ch, HROW_ row, DWORD fl) override
+    {
+        pthread_mutex_lock(&mu_);
+        chapter_ = ch; row_ = row; flags_ = fl;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
+    bool initialized_ = false;
+
+    class PropsTearOff final : public IDBProperties_ {
+        MsdasqlObj *p_;
+    public:
+        explicit PropsTearOff(MsdasqlObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetProperties(ULONG, const void *, ULONG *pc, void **prg) override
+        {
+            if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_POINTER;
+            if (prg && !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
+            if (pc) *pc = 0;
+            if (prg) *prg = nullptr;
+            return S_OK;
+        }
+        HRESULT WINAPI GetPropertyInfo(ULONG, const void *, ULONG *pc, void **prg, WCHAR **desc) override
+        {
+            if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_POINTER;
+            if (prg && !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
+            if (desc && !tt_mem_writable(desc, sizeof(WCHAR *))) return E_POINTER;
+            if (pc) *pc = 0;
+            if (prg) *prg = nullptr;
+            if (desc) *desc = nullptr;
+            return S_OK;
+        }
+        HRESULT WINAPI SetProperties(ULONG, void *) override { return S_OK; }
+    };
+
+    PropsTearOff props_{ this };
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDBInitialize_) {
+            AddRef(); *out = static_cast<IDBInitialize_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDBProperties_) {
+            AddRef(); *out = static_cast<IDBProperties_ *>(&props_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Initialize() override { __atomic_store_n(&initialized_, true, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI Uninitialize() override { __atomic_store_n(&initialized_, false, __ATOMIC_RELEASE); return S_OK; }
+};
+
+class MsdasqlEnumeratorObj final : public tt::Com<MsdasqlEnumeratorObj, ISourcesRowset_> {
+    class InitTearOff final : public IDBInitialize_ {
+        MsdasqlEnumeratorObj *p_;
+    public:
+        explicit InitTearOff(MsdasqlEnumeratorObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI Initialize() override { return S_OK; }
+        HRESULT WINAPI Uninitialize() override { return S_OK; }
+    };
+    InitTearOff init_{ this };
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISourcesRowset_) {
+            AddRef(); *out = static_cast<ISourcesRowset_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDBInitialize_) {
+            AddRef(); *out = static_cast<IDBInitialize_ *>(&init_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetSourcesRowset(IUnknown *pUnkOuter, const GUID &riid, ULONG, void *, IUnknown **pp) override
+    {
+        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_INVALIDARG;
+        *pp = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
+/* ================================================================== 7. dhtmled.ocx (DHTMLEdit, DHTMLSafe) */
+
+struct IDHTMLSafe_ : IDispatch {
+    virtual HRESULT WINAPI ExecCommand(DWORD cmd_id, DWORD options, VARIANT *code_in, VARIANT *code_out) = 0;
+    virtual HRESULT WINAPI QueryStatus(DWORD cmd_id, DWORD *status) = 0;
+    virtual HRESULT WINAPI SetContextMenu(VARIANT *strings, VARIANT *states) = 0;
+    virtual HRESULT WINAPI NewDocument() = 0;
+    virtual HRESULT WINAPI LoadURL(BSTR url) = 0;
+    virtual HRESULT WINAPI FilterSourceCode(BSTR in, BSTR *out) = 0;
+    virtual HRESULT WINAPI Refresh() = 0;
+    virtual HRESULT WINAPI get_DOM(IUnknown **value) = 0;
+    virtual HRESULT WINAPI get_DocumentHTML(BSTR *value) = 0;
+    virtual HRESULT WINAPI put_DocumentHTML(BSTR html) = 0;
+    virtual HRESULT WINAPI get_ActivateApplets(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_ActivateApplets(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ActivateActiveXControls(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_ActivateActiveXControls(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ActivateDTCs(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_ActivateDTCs(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ShowDetails(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_ShowDetails(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ShowBorders(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_ShowBorders(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_Appearance(DWORD *value) = 0;
+    virtual HRESULT WINAPI put_Appearance(DWORD value) = 0;
+    virtual HRESULT WINAPI get_Scrollbars(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_Scrollbars(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_ScrollbarAppearance(DWORD *value) = 0;
+    virtual HRESULT WINAPI put_ScrollbarAppearance(DWORD value) = 0;
+    virtual HRESULT WINAPI get_SourceCodePreservation(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_SourceCodePreservation(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_AbsoluteDropMode(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_AbsoluteDropMode(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_SnapToGridX(LONG *value) = 0;
+    virtual HRESULT WINAPI put_SnapToGridX(LONG value) = 0;
+    virtual HRESULT WINAPI get_SnapToGridY(LONG *value) = 0;
+    virtual HRESULT WINAPI put_SnapToGridY(LONG value) = 0;
+    virtual HRESULT WINAPI get_SnapToGrid(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_SnapToGrid(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_IsDirty(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI get_CurrentDocumentPath(BSTR *value) = 0;
+    virtual HRESULT WINAPI get_BaseURL(BSTR *value) = 0;
+    virtual HRESULT WINAPI put_BaseURL(BSTR value) = 0;
+    virtual HRESULT WINAPI get_DocumentTitle(BSTR *value) = 0;
+    virtual HRESULT WINAPI get_UseDivOnCarriageReturn(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_UseDivOnCarriageReturn(VARIANT_BOOL value) = 0;
+    virtual HRESULT WINAPI get_Busy(VARIANT_BOOL *value) = 0;
+};
+
+struct IDHTMLEdit_ : IDHTMLSafe_ {
+    virtual HRESULT WINAPI LoadDocument(VARIANT *path, VARIANT *prompt) = 0;
+    virtual HRESULT WINAPI SaveDocument(VARIANT *path, VARIANT *prompt) = 0;
+    virtual HRESULT WINAPI PrintDocument(VARIANT *prompt) = 0;
+    virtual HRESULT WINAPI get_BrowseMode(VARIANT_BOOL *value) = 0;
+    virtual HRESULT WINAPI put_BrowseMode(VARIANT_BOOL value) = 0;
+};
+
+class DHTMLEditObj final : public tt::Com<DHTMLEditObj, IDHTMLEdit_> {
+    bool is_edit_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string html_ = u"<HTML><BODY></BODY></HTML>";
+    std::u16string base_url_;
+    std::u16string doc_path_;
+    std::u16string doc_title_;
+    VARIANT_BOOL applets_ = VARIANT_FALSE;
+    VARIANT_BOOL activex_ = VARIANT_FALSE;
+    VARIANT_BOOL dtcs_ = VARIANT_FALSE;
+    VARIANT_BOOL details_ = VARIANT_FALSE;
+    VARIANT_BOOL borders_ = VARIANT_FALSE;
+    VARIANT_BOOL scrollbars_ = VARIANT_TRUE;
+    VARIANT_BOOL preserve_ = VARIANT_TRUE;
+    VARIANT_BOOL abs_drop_ = VARIANT_FALSE;
+    VARIANT_BOOL snap_grid_ = VARIANT_FALSE;
+    VARIANT_BOOL dirty_ = VARIANT_FALSE;
+    VARIANT_BOOL use_div_ = VARIANT_FALSE;
+    VARIANT_BOOL browse_mode_ = VARIANT_FALSE;
+    DWORD appearance_ = 1;
+    DWORD sb_appearance_ = 1;
+    LONG snap_x_ = 50;
+    LONG snap_y_ = 50;
+    ObjectSafetyTearOff<DHTMLEditObj> safety_{ this };
+public:
+    explicit DHTMLEditObj(bool is_edit) : is_edit_(is_edit) {}
+    ~DHTMLEditObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDHTMLSafe_) {
+            AddRef(); *out = static_cast<IDHTMLSafe_ *>(this); return S_OK;
+        }
+        if (is_edit_ && iid == IID_IDHTMLEdit_) {
+            AddRef(); *out = static_cast<IDHTMLEdit_ *>(this); return S_OK;
+        }
+        if (iid == IID_IObjectSafety_) {
+            AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+    HRESULT WINAPI ExecCommand(DWORD, DWORD, VARIANT *, VARIANT *code_out) override
+    {
+        if (code_out && !tt_mem_writable(code_out, sizeof(VARIANT))) return E_POINTER;
+        if (code_out) tt_VariantInit(code_out);
+        return S_OK;
+    }
+    HRESULT WINAPI QueryStatus(DWORD, DWORD *status) override
+    {
+        if (!status || !tt_mem_writable(status, sizeof(DWORD))) return E_POINTER;
+        *status = 0x1; /* DECMDF_SUPPORTED */
+        return S_OK;
+    }
+    HRESULT WINAPI SetContextMenu(VARIANT *, VARIANT *) override { return S_OK; }
+    HRESULT WINAPI NewDocument() override
+    {
+        pthread_mutex_lock(&mu_); html_ = u"<HTML><BODY></BODY></HTML>"; doc_path_.clear(); dirty_ = VARIANT_FALSE; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI LoadURL(BSTR url) override
+    {
+        std::u16string u; if (!safe_read_wstr(url, &u, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); base_url_ = std::move(u); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI FilterSourceCode(BSTR in, BSTR *out) override
+    {
+        std::u16string u; if (!safe_read_wstr(in, &u, true)) return E_INVALIDARG;
+        return copy_bstr_out(u, out);
+    }
+    HRESULT WINAPI Refresh() override { return S_OK; }
+    HRESULT WINAPI get_DOM(IUnknown **v) override { if (!v || !tt_mem_writable(v, sizeof(void *))) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_DocumentHTML(BSTR *v) override { pthread_mutex_lock(&mu_); std::u16string s = html_; pthread_mutex_unlock(&mu_); return copy_bstr_out(s, v); }
+    HRESULT WINAPI put_DocumentHTML(BSTR html) override { std::u16string s; if (!safe_read_wstr(html, &s, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); html_ = std::move(s); dirty_ = VARIANT_TRUE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ActivateApplets(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = applets_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ActivateApplets(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); applets_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ActivateActiveXControls(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = activex_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ActivateActiveXControls(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); activex_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ActivateDTCs(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = dtcs_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ActivateDTCs(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); dtcs_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ShowDetails(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = details_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ShowDetails(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); details_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ShowBorders(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = borders_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ShowBorders(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); borders_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Appearance(DWORD *v) override { if (!v || !tt_mem_writable(v, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *v = appearance_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Appearance(DWORD v) override { pthread_mutex_lock(&mu_); appearance_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Scrollbars(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = scrollbars_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Scrollbars(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); scrollbars_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ScrollbarAppearance(DWORD *v) override { if (!v || !tt_mem_writable(v, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *v = sb_appearance_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_ScrollbarAppearance(DWORD v) override { pthread_mutex_lock(&mu_); sb_appearance_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_SourceCodePreservation(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = preserve_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_SourceCodePreservation(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); preserve_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_AbsoluteDropMode(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = abs_drop_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_AbsoluteDropMode(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); abs_drop_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_SnapToGridX(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *v = snap_x_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_SnapToGridX(LONG v) override { pthread_mutex_lock(&mu_); snap_x_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_SnapToGridY(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *v = snap_y_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_SnapToGridY(LONG v) override { pthread_mutex_lock(&mu_); snap_y_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_SnapToGrid(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = snap_grid_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_SnapToGrid(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); snap_grid_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_IsDirty(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = dirty_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CurrentDocumentPath(BSTR *v) override { pthread_mutex_lock(&mu_); std::u16string s = doc_path_; pthread_mutex_unlock(&mu_); return copy_bstr_out(s, v); }
+    HRESULT WINAPI get_BaseURL(BSTR *v) override { pthread_mutex_lock(&mu_); std::u16string s = base_url_; pthread_mutex_unlock(&mu_); return copy_bstr_out(s, v); }
+    HRESULT WINAPI put_BaseURL(BSTR v) override { std::u16string s; if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); base_url_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_DocumentTitle(BSTR *v) override { pthread_mutex_lock(&mu_); std::u16string s = doc_title_; pthread_mutex_unlock(&mu_); return copy_bstr_out(s, v); }
+    HRESULT WINAPI get_UseDivOnCarriageReturn(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = use_div_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_UseDivOnCarriageReturn(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); use_div_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Busy(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; *v = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI LoadDocument(VARIANT *path, VARIANT *) override
+    {
+        if (path) {
+            std::u16string u;
+            if (variant_to_u16(path, &u) < 0) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_); doc_path_ = std::move(u); dirty_ = VARIANT_FALSE; pthread_mutex_unlock(&mu_);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SaveDocument(VARIANT *, VARIANT *) override { pthread_mutex_lock(&mu_); dirty_ = VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI PrintDocument(VARIANT *) override { return S_OK; }
+    HRESULT WINAPI get_BrowseMode(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = browse_mode_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_BrowseMode(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); browse_mode_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+};
+
+/* ================================================================== 8. msvdsp (2) & mfwmaaec (1) DMO/MFT filters */
+
+struct DMO_MEDIA_TYPE_ {
+    GUID majortype;
+    GUID subtype;
+    BOOL bFixedSizeSamples;
+    BOOL bTemporalCompression;
+    ULONG lSampleSize;
+    GUID formattype;
+    IUnknown *pUnk;
+    ULONG cbFormat;
+    BYTE *pbFormat;
+};
+
+struct IMediaBuffer_ : IUnknown {
+    virtual HRESULT WINAPI SetLength(DWORD cbLength) = 0;
+    virtual HRESULT WINAPI GetMaxLength(DWORD *pcbMaxLength) = 0;
+    virtual HRESULT WINAPI GetBufferAndLength(BYTE **ppBuffer, DWORD *pcbLength) = 0;
+};
+
+struct DMO_OUTPUT_DATA_BUFFER_ {
+    IMediaBuffer_ *pBuffer;
+    DWORD dwStatus;
+    REFERENCE_TIME rtTimestamp;
+    REFERENCE_TIME rtTimelength;
+};
+
+struct IMediaObject_ : IUnknown {
+    virtual HRESULT WINAPI GetStreamCount(DWORD *pcInputStreams, DWORD *pcOutputStreams) = 0;
+    virtual HRESULT WINAPI GetInputStreamInfo(DWORD dwInputStreamIndex, DWORD *pdwFlags) = 0;
+    virtual HRESULT WINAPI GetOutputStreamInfo(DWORD dwOutputStreamIndex, DWORD *pdwFlags) = 0;
+    virtual HRESULT WINAPI GetInputType(DWORD dwInputStreamIndex, DWORD dwTypeIndex, DMO_MEDIA_TYPE_ *pmt) = 0;
+    virtual HRESULT WINAPI GetOutputType(DWORD dwOutputStreamIndex, DWORD dwTypeIndex, DMO_MEDIA_TYPE_ *pmt) = 0;
+    virtual HRESULT WINAPI SetInputType(DWORD dwInputStreamIndex, const DMO_MEDIA_TYPE_ *pmt, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI SetOutputType(DWORD dwOutputStreamIndex, const DMO_MEDIA_TYPE_ *pmt, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetInputCurrentType(DWORD dwInputStreamIndex, DMO_MEDIA_TYPE_ *pmt) = 0;
+    virtual HRESULT WINAPI GetOutputCurrentType(DWORD dwOutputStreamIndex, DMO_MEDIA_TYPE_ *pmt) = 0;
+    virtual HRESULT WINAPI GetInputSizeInfo(DWORD dwInputStreamIndex, DWORD *pcbSize, DWORD *pcbMaxLookahead, DWORD *pcbAlignment) = 0;
+    virtual HRESULT WINAPI GetOutputSizeInfo(DWORD dwOutputStreamIndex, DWORD *pcbSize, DWORD *pcbAlignment) = 0;
+    virtual HRESULT WINAPI GetInputMaxLatency(DWORD dwInputStreamIndex, REFERENCE_TIME *prtMaxLatency) = 0;
+    virtual HRESULT WINAPI SetInputMaxLatency(DWORD dwInputStreamIndex, REFERENCE_TIME rtMaxLatency) = 0;
+    virtual HRESULT WINAPI Flush() = 0;
+    virtual HRESULT WINAPI Discontinuity(DWORD dwInputStreamIndex) = 0;
+    virtual HRESULT WINAPI AllocateStreamingResources() = 0;
+    virtual HRESULT WINAPI FreeStreamingResources() = 0;
+    virtual HRESULT WINAPI GetInputStatus(DWORD dwInputStreamIndex, DWORD *dwFlags) = 0;
+    virtual HRESULT WINAPI ProcessInput(DWORD dwInputStreamIndex, IMediaBuffer_ *pBuffer, DWORD dwFlags,
+                                        REFERENCE_TIME rtTimestamp, REFERENCE_TIME rtTimelength) = 0;
+    virtual HRESULT WINAPI ProcessOutput(DWORD dwFlags, DWORD cOutputBufferCount,
+                                         DMO_OUTPUT_DATA_BUFFER_ *pOutputBuffers, DWORD *pdwStatus) = 0;
+    virtual HRESULT WINAPI Lock(LONG bLock) = 0;
+};
+
+struct MFT_INPUT_STREAM_INFO_ {
+    LONGLONG hnsMaxLatency;
+    DWORD dwFlags;
+    DWORD cbSize;
+    DWORD cbMaxLookahead;
+    DWORD cbAlignment;
+};
+
+struct MFT_OUTPUT_STREAM_INFO_ {
+    DWORD dwFlags;
+    DWORD cbSize;
+    DWORD cbAlignment;
+};
+
+struct MFT_OUTPUT_DATA_BUFFER_ {
+    DWORD dwStreamID;
+    IUnknown *pSample;
+    DWORD dwStatus;
+    IUnknown *pEvents;
+};
+
+struct IMFTransform_ : IUnknown {
+    virtual HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) = 0;
+    virtual HRESULT WINAPI GetStreamCount(DWORD *inputs, DWORD *outputs) = 0;
+    virtual HRESULT WINAPI GetStreamIDs(DWORD in_size, DWORD *inputs, DWORD out_size, DWORD *outputs) = 0;
+    virtual HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) = 0;
+    virtual HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) = 0;
+    virtual HRESULT WINAPI GetAttributes(IUnknown **attributes) = 0;
+    virtual HRESULT WINAPI GetInputStreamAttributes(DWORD id, IUnknown **attributes) = 0;
+    virtual HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IUnknown **attributes) = 0;
+    virtual HRESULT WINAPI DeleteInputStream(DWORD id) = 0;
+    virtual HRESULT WINAPI AddInputStreams(DWORD streams, DWORD *ids) = 0;
+    virtual HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD index, IUnknown **type) = 0;
+    virtual HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD index, IUnknown **type) = 0;
+    virtual HRESULT WINAPI SetInputType(DWORD id, IUnknown *type, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetOutputType(DWORD id, IUnknown *type, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetInputCurrentType(DWORD id, IUnknown **type) = 0;
+    virtual HRESULT WINAPI GetOutputCurrentType(DWORD id, IUnknown **type) = 0;
+    virtual HRESULT WINAPI GetInputStatus(DWORD id, DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetOutputStatus(DWORD *flags) = 0;
+    virtual HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) = 0;
+    virtual HRESULT WINAPI ProcessEvent(DWORD id, IUnknown *event) = 0;
+    virtual HRESULT WINAPI ProcessMessage(DWORD message, ULONG_PTR param) = 0;
+    virtual HRESULT WINAPI ProcessInput(DWORD id, IUnknown *sample, DWORD flags) = 0;
+    virtual HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, MFT_OUTPUT_DATA_BUFFER_ *samples, DWORD *status) = 0;
+};
+
+class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
+    DWORD num_in_;
+    DWORD num_out_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    struct StoredType {
+        bool set = false;
+        DMO_MEDIA_TYPE_ mt{};
+        std::vector<uint8_t> fmt;
+    };
+    std::vector<StoredType> in_types_;
+    std::vector<StoredType> out_types_;
+    std::vector<int64_t> latencies_;
+    std::vector<ComBox<IUnknown>> mft_in_types_;
+    std::vector<ComBox<IUnknown>> mft_out_types_;
+    std::vector<uint8_t> queued_;
+    REFERENCE_TIME queued_ts_ = 0;
+    REFERENCE_TIME queued_len_ = 0;
+    DWORD queued_flags_ = 0;
+    bool has_queued_ = false;
+
+    static HRESULT copy_mt_out(const StoredType &st, DMO_MEDIA_TYPE_ *pmt)
+    {
+        if (!pmt || !tt_mem_writable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
+        *pmt = st.mt;
+        pmt->pUnk = nullptr;
+        if (!st.fmt.empty()) {
+            BYTE *buf = (BYTE *)tt_heap_alloc(st.fmt.size(), false);
+            if (!buf) { pmt->cbFormat = 0; pmt->pbFormat = nullptr; return E_OUTOFMEMORY; }
+            memcpy(buf, st.fmt.data(), st.fmt.size());
+            pmt->cbFormat = (ULONG)st.fmt.size();
+            pmt->pbFormat = buf;
+        } else {
+            pmt->cbFormat = 0;
+            pmt->pbFormat = nullptr;
+        }
+        return S_OK;
+    }
+
+    class MftTearOff final : public IMFTransform_ {
+        GenericDmoMftObj *p_;
+    public:
+        explicit MftTearOff(GenericDmoMftObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetStreamLimits(DWORD *imin, DWORD *imax, DWORD *omin, DWORD *omax) override
+        {
+            if (!imin || !tt_mem_writable(imin, sizeof(DWORD)) || !imax || !tt_mem_writable(imax, sizeof(DWORD)) ||
+                !omin || !tt_mem_writable(omin, sizeof(DWORD)) || !omax || !tt_mem_writable(omax, sizeof(DWORD)))
+                return E_POINTER;
+            *imin = p_->num_in_; *imax = p_->num_in_;
+            *omin = p_->num_out_; *omax = p_->num_out_;
+            return S_OK;
+        }
+        HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override { return p_->GetStreamCount(in, out); }
+        HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
+        {
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3; /* MF_E_INVALIDSTREAMNUMBER */
+            if (!info || !tt_mem_writable(info, sizeof(MFT_INPUT_STREAM_INFO_))) return E_POINTER;
+            memset(info, 0, sizeof(*info));
+            info->cbAlignment = 1;
+            return S_OK;
+        }
+        HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
+        {
+            if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
+            if (!info || !tt_mem_writable(info, sizeof(MFT_OUTPUT_STREAM_INFO_))) return E_POINTER;
+            memset(info, 0, sizeof(*info));
+            info->cbAlignment = 1;
+            return S_OK;
+        }
+        HRESULT WINAPI GetAttributes(IUnknown **a) override
+        {
+            if (a && !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
+            if (a) *a = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetInputStreamAttributes(DWORD, IUnknown **a) override
+        {
+            if (a && !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
+            if (a) *a = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetOutputStreamAttributes(DWORD, IUnknown **a) override
+        {
+            if (a && !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
+            if (a) *a = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI DeleteInputStream(DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD, IUnknown **t) override
+        {
+            if (t && !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
+            if (t) *t = nullptr;
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
+            return MF_E_NO_MORE_TYPES_;
+        }
+        HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD, IUnknown **t) override
+        {
+            if (t && !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
+            if (t) *t = nullptr;
+            if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
+            return MF_E_NO_MORE_TYPES_;
+        }
+        HRESULT WINAPI SetInputType(DWORD id, IUnknown *type, DWORD flags) override
+        {
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
+            if (type && !probe_com_ptr(type)) return E_INVALIDARG;
+            if (flags & 0x1u /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
+            if (type) type->AddRef();
+            ComBox<IUnknown> nb = adopt_com(type), old;
+            pthread_mutex_lock(&p_->mu_);
+            old = std::move(p_->mft_in_types_[id]);
+            p_->mft_in_types_[id] = std::move(nb);
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI SetOutputType(DWORD id, IUnknown *type, DWORD flags) override
+        {
+            if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
+            if (type && !probe_com_ptr(type)) return E_INVALIDARG;
+            if (flags & 0x1u) return S_OK;
+            if (type) type->AddRef();
+            ComBox<IUnknown> nb = adopt_com(type), old;
+            pthread_mutex_lock(&p_->mu_);
+            old = std::move(p_->mft_out_types_[id]);
+            p_->mft_out_types_[id] = std::move(nb);
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetInputCurrentType(DWORD id, IUnknown **t) override
+        {
+            if (!t || !tt_mem_writable(t, sizeof(IUnknown *))) return E_POINTER;
+            *t = nullptr;
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
+            pthread_mutex_lock(&p_->mu_); ComBox<IUnknown> b = p_->mft_in_types_[id]; pthread_mutex_unlock(&p_->mu_);
+            if (!b || !b->ptr) return MF_E_TRANSFORM_TYPE_NOT_SET_;
+            b->ptr->AddRef(); *t = b->ptr; return S_OK;
+        }
+        HRESULT WINAPI GetOutputCurrentType(DWORD id, IUnknown **t) override
+        {
+            if (!t || !tt_mem_writable(t, sizeof(IUnknown *))) return E_POINTER;
+            *t = nullptr;
+            if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
+            pthread_mutex_lock(&p_->mu_); ComBox<IUnknown> b = p_->mft_out_types_[id]; pthread_mutex_unlock(&p_->mu_);
+            if (!b || !b->ptr) return MF_E_TRANSFORM_TYPE_NOT_SET_;
+            b->ptr->AddRef(); *t = b->ptr; return S_OK;
+        }
+        HRESULT WINAPI GetInputStatus(DWORD id, DWORD *fl) override
+        {
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
+            if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
+            *fl = 0x1; /* MFT_INPUT_STATUS_ACCEPT_DATA */
+            return S_OK;
+        }
+        HRESULT WINAPI GetOutputStatus(DWORD *fl) override
+        {
+            if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
+            *fl = 0; return S_OK;
+        }
+        HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+        HRESULT WINAPI ProcessEvent(DWORD, IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI ProcessMessage(DWORD, ULONG_PTR) override { return S_OK; }
+        HRESULT WINAPI ProcessInput(DWORD id, IUnknown *sample, DWORD) override
+        {
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
+            if (!sample || !probe_com_ptr(sample)) return E_POINTER;
+            return S_OK;
+        }
+        HRESULT WINAPI ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER_ *, DWORD *status) override
+        {
+            if (status && !tt_mem_writable(status, sizeof(DWORD))) return E_POINTER;
+            if (status) *status = 0;
+            return MF_E_TRANSFORM_NEED_MORE_INPUT_;
+        }
+    };
+
+    MftTearOff mft_{ this };
+public:
+    GenericDmoMftObj(DWORD nin, DWORD nout)
+        : num_in_(nin), num_out_(nout), in_types_(nin), out_types_(nout), latencies_(nin, 0),
+          mft_in_types_(nin), mft_out_types_(nout) {}
+    ~GenericDmoMftObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IMediaObject_) {
+            AddRef(); *out = static_cast<IMediaObject_ *>(this); return S_OK;
+        }
+        if (iid == IID_IMFTransform_) {
+            AddRef(); *out = static_cast<IMFTransform_ *>(&mft_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
+    {
+        if (!in || !tt_mem_writable(in, sizeof(DWORD)) || !out || !tt_mem_writable(out, sizeof(DWORD)))
+            return E_POINTER;
+        *in = num_in_; *out = num_out_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputStreamInfo(DWORD idx, DWORD *fl) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
+        *fl = 0; return S_OK;
+    }
+    HRESULT WINAPI GetOutputStreamInfo(DWORD idx, DWORD *fl) override
+    {
+        if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
+        *fl = 0; return S_OK;
+    }
+    HRESULT WINAPI GetInputType(DWORD idx, DWORD, DMO_MEDIA_TYPE_ *) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        return DMO_E_NO_MORE_ITEMS_;
+    }
+    HRESULT WINAPI GetOutputType(DWORD idx, DWORD, DMO_MEDIA_TYPE_ *) override
+    {
+        if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
+        return DMO_E_NO_MORE_ITEMS_;
+    }
+    HRESULT WINAPI SetInputType(DWORD idx, const DMO_MEDIA_TYPE_ *pmt, DWORD flags) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (flags & 0x2u /* DMO_SET_TYPEF_CLEAR */) {
+            pthread_mutex_lock(&mu_); in_types_[idx] = StoredType{}; pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
+        StoredType st;
+        st.set = true;
+        st.mt = *pmt;
+        if (pmt->cbFormat > 0) {
+            if (pmt->cbFormat > kMaxStreamBytes || !pmt->pbFormat || !tt_mem_readable(pmt->pbFormat, pmt->cbFormat))
+                return E_INVALIDARG;
+            st.fmt.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
+        }
+        if (!(flags & 0x1u /* DMO_SET_TYPEF_TEST_ONLY */)) {
+            pthread_mutex_lock(&mu_); in_types_[idx] = std::move(st); pthread_mutex_unlock(&mu_);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputType(DWORD idx, const DMO_MEDIA_TYPE_ *pmt, DWORD flags) override
+    {
+        if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (flags & 0x2u) {
+            pthread_mutex_lock(&mu_); out_types_[idx] = StoredType{}; pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
+        StoredType st;
+        st.set = true;
+        st.mt = *pmt;
+        if (pmt->cbFormat > 0) {
+            if (pmt->cbFormat > kMaxStreamBytes || !pmt->pbFormat || !tt_mem_readable(pmt->pbFormat, pmt->cbFormat))
+                return E_INVALIDARG;
+            st.fmt.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
+        }
+        if (!(flags & 0x1u)) {
+            pthread_mutex_lock(&mu_); out_types_[idx] = std::move(st); pthread_mutex_unlock(&mu_);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputCurrentType(DWORD idx, DMO_MEDIA_TYPE_ *pmt) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        pthread_mutex_lock(&mu_);
+        if (!in_types_[idx].set) { pthread_mutex_unlock(&mu_); return DMO_E_TYPE_NOT_SET_; }
+        StoredType snap = in_types_[idx];
+        pthread_mutex_unlock(&mu_);
+        return copy_mt_out(snap, pmt);
+    }
+    HRESULT WINAPI GetOutputCurrentType(DWORD idx, DMO_MEDIA_TYPE_ *pmt) override
+    {
+        if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
+        pthread_mutex_lock(&mu_);
+        if (!out_types_[idx].set) { pthread_mutex_unlock(&mu_); return DMO_E_TYPE_NOT_SET_; }
+        StoredType snap = out_types_[idx];
+        pthread_mutex_unlock(&mu_);
+        return copy_mt_out(snap, pmt);
+    }
+    HRESULT WINAPI GetInputSizeInfo(DWORD idx, DWORD *sz, DWORD *look, DWORD *align) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!sz || !tt_mem_writable(sz, sizeof(DWORD)) ||
+            !look || !tt_mem_writable(look, sizeof(DWORD)) ||
+            !align || !tt_mem_writable(align, sizeof(DWORD))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool ready = in_types_[idx].set;
+        DWORD sample_sz = in_types_[idx].mt.lSampleSize;
+        pthread_mutex_unlock(&mu_);
+        if (!ready) return DMO_E_TYPE_NOT_SET_;
+        *sz = sample_sz ? sample_sz : 1;
+        *look = 0;
+        *align = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputSizeInfo(DWORD idx, DWORD *sz, DWORD *align) override
+    {
+        if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!sz || !tt_mem_writable(sz, sizeof(DWORD)) || !align || !tt_mem_writable(align, sizeof(DWORD)))
+            return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool ready = out_types_[idx].set;
+        DWORD sample_sz = out_types_[idx].mt.lSampleSize;
+        pthread_mutex_unlock(&mu_);
+        if (!ready) return DMO_E_TYPE_NOT_SET_;
+        *sz = sample_sz ? sample_sz : 1;
+        *align = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputMaxLatency(DWORD idx, REFERENCE_TIME *lat) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!lat || !tt_mem_writable(lat, sizeof(REFERENCE_TIME))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *lat = latencies_[idx]; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetInputMaxLatency(DWORD idx, REFERENCE_TIME lat) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        pthread_mutex_lock(&mu_); latencies_[idx] = lat; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Flush() override
+    {
+        pthread_mutex_lock(&mu_); queued_.clear(); has_queued_ = false; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Discontinuity(DWORD idx) override { return idx < num_in_ ? S_OK : DMO_E_INVALIDSTREAMINDEX_; }
+    HRESULT WINAPI AllocateStreamingResources() override { return S_OK; }
+    HRESULT WINAPI FreeStreamingResources() override { return S_OK; }
+    HRESULT WINAPI GetInputStatus(DWORD idx, DWORD *fl) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        *fl = has_queued_ ? 0u : 1u /* DMO_INPUT_STATUSF_ACCEPT_DATA */;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessInput(DWORD idx, IMediaBuffer_ *buf, DWORD flags, REFERENCE_TIME ts, REFERENCE_TIME len) override
+    {
+        if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (!buf || !probe_com_ptr(buf, 6)) return E_POINTER;
+        BYTE *ptr = nullptr;
+        DWORD cb = 0;
+        HRESULT hr = buf->GetBufferAndLength(&ptr, &cb);
+        if (hr < 0) return hr;
+        if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
+        if (cb > 0 && (!ptr || !tt_mem_readable(ptr, cb))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (has_queued_) { pthread_mutex_unlock(&mu_); return DMO_E_NOTACCEPTING_; }
+        if (cb > 0) queued_.assign(ptr, ptr + cb);
+        else queued_.clear();
+        queued_ts_ = ts; queued_len_ = len; queued_flags_ = flags; has_queued_ = true;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER_ *out, DWORD *status) override
+    {
+        if (status && !tt_mem_writable(status, sizeof(DWORD))) return E_POINTER;
+        if (status) *status = 0;
+        if (count < num_out_) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(DMO_OUTPUT_DATA_BUFFER_), &bytes)) return E_INVALIDARG;
+        if (count > 0 && (!out || !tt_mem_writable(out, bytes))) return E_POINTER;
+
+        IMediaBuffer_ *dst_buf = (count > 0) ? out[0].pBuffer : nullptr;
+        if (dst_buf && !probe_com_ptr(dst_buf, 6)) return E_POINTER;
+        if (count > 0 && !dst_buf && !(flags & 0x1u)) return S_FALSE;
+
+        BYTE *dst = nullptr;
+        DWORD cur = 0, max_len = 0;
+        if (dst_buf) {
+            HRESULT hr = dst_buf->GetMaxLength(&max_len);
+            if (hr < 0) return hr;
+            hr = dst_buf->GetBufferAndLength(&dst, &cur);
+            if (hr < 0) return hr;
+        }
+
+        std::vector<uint8_t> data;
+        REFERENCE_TIME ts = 0, len = 0;
+        DWORD fl = 0;
+        pthread_mutex_lock(&mu_);
+        if (!has_queued_) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+        if (dst_buf) {
+            if (max_len < queued_.size()) {
+                pthread_mutex_unlock(&mu_);
+                return (HRESULT)0x8007007A; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+            }
+            if (!queued_.empty() && (!dst || !tt_mem_writable(dst, queued_.size()))) {
+                pthread_mutex_unlock(&mu_);
+                return E_POINTER;
+            }
+        }
+        data = std::move(queued_);
+        ts = queued_ts_; len = queued_len_; fl = queued_flags_;
+        has_queued_ = false;
+        pthread_mutex_unlock(&mu_);
+
+        if (count > 0) {
+            out[0].dwStatus = fl & 0x7u;
+            out[0].rtTimestamp = ts;
+            out[0].rtTimelength = len;
+            if (dst_buf) {
+                if (!data.empty()) memcpy(dst, data.data(), data.size());
+                HRESULT hr = dst_buf->SetLength((DWORD)data.size());
+                if (hr < 0) return hr;
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Lock(LONG) override { return S_OK; }
+};
+
+/* ================================================================== 9. objsel (DsObjectPicker) */
+
+struct DSOP_INIT_INFO_ {
+    ULONG cbSize;
+    const WCHAR *pwzTargetComputer;
+    ULONG cDsScopeInfos;
+    void *aDsScopeInfos;
+    ULONG flOptions;
+    ULONG cAttributesToFetch;
+    const WCHAR **apwzAttributeNames;
+};
+
+struct IDsObjectPicker_ : IUnknown {
+    virtual HRESULT WINAPI Initialize(DSOP_INIT_INFO_ *pInitInfo) = 0;
+    virtual HRESULT WINAPI InvokeDialog(HANDLE hwndParent, IUnknown **ppdoSelections) = 0;
+};
+
+class DsObjectPickerObj final : public tt::Com<DsObjectPickerObj, IDsObjectPicker_> {
+    bool initialized_ = false;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDsObjectPicker_) {
+            AddRef(); *out = static_cast<IDsObjectPicker_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Initialize(DSOP_INIT_INFO_ *pInitInfo) override
+    {
+        if (!pInitInfo || !tt_mem_readable(pInitInfo, sizeof(DSOP_INIT_INFO_))) return E_INVALIDARG;
+        if (pInitInfo->cbSize < sizeof(DSOP_INIT_INFO_)) return E_INVALIDARG;
+        if (pInitInfo->cDsScopeInfos == 0 || !pInitInfo->aDsScopeInfos) return E_INVALIDARG;
+        __atomic_store_n(&initialized_, true, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    HRESULT WINAPI InvokeDialog(HANDLE, IUnknown **ppdoSelections) override
+    {
+        if (!ppdoSelections || !tt_mem_writable(ppdoSelections, sizeof(IUnknown *))) return E_POINTER;
+        *ppdoSelections = nullptr;
+        if (!__atomic_load_n(&initialized_, __ATOMIC_ACQUIRE)) return E_UNEXPECTED_;
+        return S_FALSE; /* user canceled */
+    }
+};
+
+/* ================================================================== 10. rtscom (RealTimeStylus) */
+
+struct IRealTimeStylus_ : IUnknown {
+    virtual HRESULT WINAPI get_Enabled(BOOL *pfEnable) = 0;
+    virtual HRESULT WINAPI put_Enabled(BOOL fEnable) = 0;
+    virtual HRESULT WINAPI get_HWND(ULONG_PTR *phwnd) = 0;
+    virtual HRESULT WINAPI put_HWND(ULONG_PTR hwnd) = 0;
+    virtual HRESULT WINAPI get_WindowInputRectangle(RECT_ *prcWndInputRect) = 0;
+    virtual HRESULT WINAPI put_WindowInputRectangle(const RECT_ *prcWndInputRect) = 0;
+    virtual HRESULT WINAPI AddStylusSyncPlugin(ULONG iIndex, IUnknown *piPlugin) = 0;
+    virtual HRESULT WINAPI RemoveStylusSyncPlugin(ULONG iIndex, IUnknown **ppiPlugin) = 0;
+    virtual HRESULT WINAPI RemoveAllStylusSyncPlugins() = 0;
+    virtual HRESULT WINAPI GetStylusSyncPlugin(ULONG iIndex, IUnknown **ppiPlugin) = 0;
+    virtual HRESULT WINAPI GetStylusSyncPluginCount(ULONG *pcPlugins) = 0;
+    virtual HRESULT WINAPI AddStylusAsyncPlugin(ULONG iIndex, IUnknown *piPlugin) = 0;
+    virtual HRESULT WINAPI RemoveStylusAsyncPlugin(ULONG iIndex, IUnknown **ppiPlugin) = 0;
+    virtual HRESULT WINAPI RemoveAllStylusAsyncPlugins() = 0;
+    virtual HRESULT WINAPI GetStylusAsyncPlugin(ULONG iIndex, IUnknown **ppiPlugin) = 0;
+    virtual HRESULT WINAPI GetStylusAsyncPluginCount(ULONG *pcPlugins) = 0;
+    virtual HRESULT WINAPI get_ChildRealTimeStylusPlugin(IRealTimeStylus_ **ppiRTS) = 0;
+    virtual HRESULT WINAPI putref_ChildRealTimeStylusPlugin(IRealTimeStylus_ *piRTS) = 0;
+    virtual HRESULT WINAPI AddCustomStylusDataToQueue(DWORD sq, const GUID *pGuidId, ULONG cbData, BYTE *pbData) = 0;
+    virtual HRESULT WINAPI ClearStylusQueues() = 0;
+    virtual HRESULT WINAPI SetAllTabletsMode(BOOL fUseMouseForInput) = 0;
+    virtual HRESULT WINAPI SetSingleTabletMode(IUnknown *piTablet) = 0;
+    virtual HRESULT WINAPI GetTablet(IUnknown **ppiSingleTablet) = 0;
+    virtual HRESULT WINAPI GetTabletContextIdFromTablet(IUnknown *piTablet, ULONG *ptcid) = 0;
+    virtual HRESULT WINAPI GetTabletFromTabletContextId(ULONG tcid, IUnknown **ppiTablet) = 0;
+    virtual HRESULT WINAPI GetAllTabletContextIds(ULONG *pcTcidCount, ULONG **ppTcids) = 0;
+    virtual HRESULT WINAPI GetStyluses(IUnknown **ppiInkCursors) = 0;
+    virtual HRESULT WINAPI GetStylusForId(DWORD sid, IUnknown **ppiInkCursor) = 0;
+    virtual HRESULT WINAPI SetDesiredPacketDescription(ULONG cProperties, const GUID *pPropertyGuids) = 0;
+    virtual HRESULT WINAPI GetDesiredPacketDescription(ULONG *pcProperties, GUID **ppPropertyGuids) = 0;
+    virtual HRESULT WINAPI GetPacketDescriptionData(ULONG tcid, float *pfScaleX, float *pfScaleY,
+                                                    ULONG *pcPacketProperties, void **ppPacketProperties) = 0;
+};
+
+class RealTimeStylusObj final : public tt::Com<RealTimeStylusObj, IRealTimeStylus_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    BOOL enabled_ = FALSE;
+    ULONG_PTR hwnd_ = 0;
+    RECT_ rect_ = { 0, 0, 0, 0 };
+    std::vector<ComBox<IUnknown>> sync_plugins_;
+    std::vector<ComBox<IUnknown>> async_plugins_;
+    ComBox<IRealTimeStylus_> child_rts_;
+    std::vector<GUID> packet_props_;
+public:
+    ~RealTimeStylusObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IRealTimeStylus_) {
+            AddRef(); *out = static_cast<IRealTimeStylus_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI get_Enabled(BOOL *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *p = enabled_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_Enabled(BOOL v) override { pthread_mutex_lock(&mu_); enabled_ = v ? TRUE : FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_HWND(ULONG_PTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(ULONG_PTR))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *p = hwnd_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_HWND(ULONG_PTR h) override { pthread_mutex_lock(&mu_); hwnd_ = h; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_WindowInputRectangle(RECT_ *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(RECT_))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *r = rect_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI put_WindowInputRectangle(const RECT_ *r) override
+    {
+        if (!r || !tt_mem_readable(r, sizeof(RECT_))) return E_POINTER;
+        pthread_mutex_lock(&mu_); rect_ = *r; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI AddStylusSyncPlugin(ULONG idx, IUnknown *p) override
+    {
+        if (!p || !probe_com_ptr(p)) return E_INVALIDARG;
+        p->AddRef();
+        ComBox<IUnknown> box = adopt_com(p);
+        pthread_mutex_lock(&mu_);
+        if (idx > sync_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        sync_plugins_.insert(sync_plugins_.begin() + (ptrdiff_t)idx, std::move(box));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveStylusSyncPlugin(ULONG idx, IUnknown **pp) override
+    {
+        if (pp && !tt_mem_writable(pp, sizeof(IUnknown *))) return E_POINTER;
+        ComBox<IUnknown> removed;
+        pthread_mutex_lock(&mu_);
+        if (idx >= sync_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        removed = std::move(sync_plugins_[idx]);
+        sync_plugins_.erase(sync_plugins_.begin() + (ptrdiff_t)idx);
+        pthread_mutex_unlock(&mu_);
+        if (pp) {
+            if (removed && removed->ptr) removed->ptr->AddRef();
+            *pp = removed ? removed->ptr : nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAllStylusSyncPlugins() override
+    {
+        std::vector<ComBox<IUnknown>> old;
+        pthread_mutex_lock(&mu_); old.swap(sync_plugins_); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetStylusSyncPlugin(ULONG idx, IUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_POINTER;
+        *pp = nullptr;
+        ComBox<IUnknown> b;
+        pthread_mutex_lock(&mu_);
+        if (idx >= sync_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        b = sync_plugins_[idx];
+        pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *pp = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStylusSyncPluginCount(ULONG *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(ULONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *c = (ULONG)sync_plugins_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI AddStylusAsyncPlugin(ULONG idx, IUnknown *p) override
+    {
+        if (!p || !probe_com_ptr(p)) return E_INVALIDARG;
+        p->AddRef();
+        ComBox<IUnknown> box = adopt_com(p);
+        pthread_mutex_lock(&mu_);
+        if (idx > async_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        async_plugins_.insert(async_plugins_.begin() + (ptrdiff_t)idx, std::move(box));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveStylusAsyncPlugin(ULONG idx, IUnknown **pp) override
+    {
+        if (pp && !tt_mem_writable(pp, sizeof(IUnknown *))) return E_POINTER;
+        ComBox<IUnknown> removed;
+        pthread_mutex_lock(&mu_);
+        if (idx >= async_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        removed = std::move(async_plugins_[idx]);
+        async_plugins_.erase(async_plugins_.begin() + (ptrdiff_t)idx);
+        pthread_mutex_unlock(&mu_);
+        if (pp) {
+            if (removed && removed->ptr) removed->ptr->AddRef();
+            *pp = removed ? removed->ptr : nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAllStylusAsyncPlugins() override
+    {
+        std::vector<ComBox<IUnknown>> old;
+        pthread_mutex_lock(&mu_); old.swap(async_plugins_); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetStylusAsyncPlugin(ULONG idx, IUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_POINTER;
+        *pp = nullptr;
+        ComBox<IUnknown> b;
+        pthread_mutex_lock(&mu_);
+        if (idx >= async_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        b = async_plugins_[idx];
+        pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *pp = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStylusAsyncPluginCount(ULONG *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(ULONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *c = (ULONG)async_plugins_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_ChildRealTimeStylusPlugin(IRealTimeStylus_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IRealTimeStylus_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IRealTimeStylus_> b = child_rts_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *pp = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_ChildRealTimeStylusPlugin(IRealTimeStylus_ *p) override
+    {
+        if (p && !probe_com_ptr(p)) return E_INVALIDARG;
+        if (p) p->AddRef();
+        ComBox<IRealTimeStylus_> nb = adopt_com(p), old;
+        pthread_mutex_lock(&mu_); old = std::move(child_rts_); child_rts_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI AddCustomStylusDataToQueue(DWORD, const GUID *g, ULONG cb, BYTE *pb) override
+    {
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        if (cb > 0x7FFFu) return E_INVALIDARG;
+        if (cb > 0 && (!pb || !tt_mem_readable(pb, cb))) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI ClearStylusQueues() override { return S_OK; }
+    HRESULT WINAPI SetAllTabletsMode(BOOL) override { return S_OK; }
+    HRESULT WINAPI SetSingleTabletMode(IUnknown *) override { return S_OK; }
+    HRESULT WINAPI GetTablet(IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetTabletContextIdFromTablet(IUnknown *, ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER; *p = 0; return E_FAIL; }
+    HRESULT WINAPI GetTabletFromTabletContextId(ULONG, IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetAllTabletContextIds(ULONG *pc, ULONG **pp) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !pp || !tt_mem_writable(pp, sizeof(ULONG *))) return E_POINTER;
+        *pc = 0; *pp = nullptr; return S_OK;
+    }
+    HRESULT WINAPI GetStyluses(IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetStylusForId(DWORD, IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SetDesiredPacketDescription(ULONG c, const GUID *g) override
+    {
+        if (c > 32) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)c, sizeof(GUID), &bytes)) return E_INVALIDARG;
+        if (c > 0 && (!g || !tt_mem_readable(g, bytes))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (c > 0) packet_props_.assign(g, g + c);
+        else packet_props_.clear();
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetDesiredPacketDescription(ULONG *pc, GUID **pp) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !pp || !tt_mem_writable(pp, sizeof(GUID *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); std::vector<GUID> snap = packet_props_; pthread_mutex_unlock(&mu_);
+        *pc = (ULONG)snap.size();
+        if (snap.empty()) { *pp = nullptr; return S_OK; }
+        GUID *out = (GUID *)tt_heap_alloc(snap.size() * sizeof(GUID), false);
+        if (!out) return E_OUTOFMEMORY;
+        memcpy(out, snap.data(), snap.size() * sizeof(GUID));
+        *pp = out;
+        return S_OK;
+    }
+    HRESULT WINAPI GetPacketDescriptionData(ULONG, float *sx, float *sy, ULONG *pc, void **pp) override
+    {
+        if (sx && !tt_mem_writable(sx, sizeof(float))) return E_POINTER;
+        if (sy && !tt_mem_writable(sy, sizeof(float))) return E_POINTER;
+        if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_POINTER;
+        if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (sx) *sx = 1.0f;
+        if (sy) *sy = 1.0f;
+        if (pc) *pc = 0;
+        if (pp) *pp = nullptr;
+        return S_OK;
+    }
+};
+
+/* ================================================================== 11. msident (UserIdentityManager) */
+
+struct IUserIdentity_ : IUnknown {
+    virtual HRESULT WINAPI GetCookie(GUID *puidCookie) = 0;
+    virtual HRESULT WINAPI GetName(WCHAR *pszName, ULONG ulBuffSize) = 0;
+    virtual HRESULT WINAPI OpenIdentityRegKey(DWORD dwDesiredAccess, HANDLE *phKey) = 0;
+    virtual HRESULT WINAPI GetIdentityFolder(DWORD dwFlags, WCHAR *pszPath, ULONG ulBuffSize) = 0;
+};
+
+struct IEnumUserIdentity_ : IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, IUnknown **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumUserIdentity_ **ppenum) = 0;
+    virtual HRESULT WINAPI GetCount(ULONG *pnCount) = 0;
+};
+
+struct IUserIdentityManager_ : IUnknown {
+    virtual HRESULT WINAPI EnumIdentities(IEnumUserIdentity_ **ppEnumUser) = 0;
+    virtual HRESULT WINAPI ManageIdentities(HANDLE hwndParent, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI Logon(HANDLE hwndParent, DWORD dwFlags, IUserIdentity_ **ppIdentity) = 0;
+    virtual HRESULT WINAPI Logoff(HANDLE hwndParent) = 0;
+    virtual HRESULT WINAPI GetIdentityByCookie(GUID *uidCookie, IUserIdentity_ **ppIdentity) = 0;
+};
+
+TT_GUID(kDefaultIdentityCookie_, 0x00000001, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
+
+class UserIdentityObj final : public tt::Com<UserIdentityObj, IUserIdentity_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IUserIdentity_) {
+            AddRef(); *out = static_cast<IUserIdentity_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetCookie(GUID *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
+        *p = kDefaultIdentityCookie_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetName(WCHAR *pszName, ULONG ulBuffSize) override
+    {
+        return write_wstr_buf(u"Main Identity", pszName, ulBuffSize, E_INVALIDARG);
+    }
+    HRESULT WINAPI OpenIdentityRegKey(DWORD, HANDLE *phKey) override
+    {
+        if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return E_INVALIDARG;
+        *phKey = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetIdentityFolder(DWORD, WCHAR *pszPath, ULONG ulBuffSize) override
+    {
+        return write_wstr_buf(u"C:\\Users\\Default\\AppData\\Local\\Identities", pszPath, ulBuffSize, E_INVALIDARG);
+    }
+};
+
+class EnumUserIdentityObj final : public tt::Com<EnumUserIdentityObj, IEnumUserIdentity_> {
+    ULONG pos_ = 0;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IEnumUserIdentity_) {
+            AddRef(); *out = static_cast<IEnumUserIdentity_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Next(ULONG celt, IUnknown **rgelt, ULONG *pceltFetched) override
+    {
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
+        if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_OK; }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)celt, sizeof(IUnknown *), &bytes)) return E_INVALIDARG;
+        if (!rgelt || !tt_mem_writable(rgelt, bytes)) return E_POINTER;
+        if (__atomic_exchange_n(&pos_, 1u, __ATOMIC_ACQ_REL) >= 1) {
+            if (pceltFetched) *pceltFetched = 0;
+            return S_FALSE;
+        }
+        auto *id = new (std::nothrow) UserIdentityObj();
+        if (!id) {
+            __atomic_store_n(&pos_, 0u, __ATOMIC_RELEASE);
+            return E_OUTOFMEMORY;
+        }
+        rgelt[0] = id;
+        if (pceltFetched) *pceltFetched = 1;
+        return (celt == 1) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        ULONG cur = __atomic_load_n(&pos_, __ATOMIC_ACQUIRE);
+        ULONG avail = (cur < 1u) ? (1u - cur) : 0u;
+        if (celt > avail) { __atomic_store_n(&pos_, 1u, __ATOMIC_RELEASE); return S_FALSE; }
+        __atomic_store_n(&pos_, cur + celt, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override { __atomic_store_n(&pos_, 0u, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI Clone(IEnumUserIdentity_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IEnumUserIdentity_ *))) return E_POINTER;
+        auto *c = new (std::nothrow) EnumUserIdentityObj();
+        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
+        c->pos_ = __atomic_load_n(&pos_, __ATOMIC_ACQUIRE);
+        *pp = c;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCount(ULONG *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER;
+        *p = 1; return S_OK;
+    }
+};
+
+class UserIdentityManagerObj final : public tt::Com<UserIdentityManagerObj, IUserIdentityManager_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IUserIdentityManager_) {
+            AddRef(); *out = static_cast<IUserIdentityManager_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI EnumIdentities(IEnumUserIdentity_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IEnumUserIdentity_ *))) return E_INVALIDARG;
+        auto *e = new (std::nothrow) EnumUserIdentityObj();
+        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = e;
+        return S_OK;
+    }
+    HRESULT WINAPI ManageIdentities(HANDLE, DWORD) override { return S_OK; }
+    HRESULT WINAPI Logon(HANDLE, DWORD, IUserIdentity_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IUserIdentity_ *))) return E_INVALIDARG;
+        auto *id = new (std::nothrow) UserIdentityObj();
+        if (!id) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = id;
+        return S_OK;
+    }
+    HRESULT WINAPI Logoff(HANDLE) override { return S_OK; }
+    HRESULT WINAPI GetIdentityByCookie(GUID *uidCookie, IUserIdentity_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IUserIdentity_ *))) return E_INVALIDARG;
+        *pp = nullptr;
+        if (!uidCookie || !tt_mem_readable(uidCookie, sizeof(GUID))) return E_INVALIDARG;
+        if (!(*uidCookie == kDefaultIdentityCookie_)) return E_IDENTITY_NOT_FOUND_;
+        auto *id = new (std::nothrow) UserIdentityObj();
+        if (!id) return E_OUTOFMEMORY;
+        *pp = id;
+        return S_OK;
+    }
+};
+
+/* ================================================================== 12. dsuiext (DisplaySpecifier) */
+
+struct IDsDisplaySpecifier_ : IUnknown {
+    virtual HRESULT WINAPI SetServer(const WCHAR *server, const WCHAR *user, const WCHAR *password, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetLanguageID(WORD lang) = 0;
+    virtual HRESULT WINAPI GetDisplaySpecifier(const WCHAR *object, const GUID &iid, void **obj) = 0;
+    virtual HRESULT WINAPI GetIconLocation(const WCHAR *object, DWORD flags, WCHAR *buffer, INT size, INT *id) = 0;
+    virtual HANDLE  WINAPI GetIcon(const WCHAR *object, DWORD flags, INT cx, INT cy) = 0;
+    virtual HRESULT WINAPI GetFriendlyClassName(const WCHAR *object, WCHAR *buffer, INT size) = 0;
+    virtual HRESULT WINAPI GetFriendlyAttributeName(const WCHAR *object, const WCHAR *name, WCHAR *buffer, UINT size) = 0;
+    virtual BOOL    WINAPI IsClassContainer(const WCHAR *object, const WCHAR *path, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetClassCreationInfo(const WCHAR *object, void **info) = 0;
+    virtual HRESULT WINAPI EnumClassAttributes(const WCHAR *object, void *cb, LPARAM param) = 0;
+    virtual DWORD   WINAPI GetAttributeADsType(const WCHAR *name) = 0;
+};
+
+class DisplaySpecifierObj final : public tt::Com<DisplaySpecifierObj, IDsDisplaySpecifier_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string server_;
+    WORD lang_ = 0x0409;
+public:
+    ~DisplaySpecifierObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDsDisplaySpecifier_) {
+            AddRef(); *out = static_cast<IDsDisplaySpecifier_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetServer(const WCHAR *server, const WCHAR *user, const WCHAR *pass, DWORD) override
+    {
+        std::u16string s, u, p;
+        if (!safe_read_wstr(server, &s, true) || !safe_read_wstr(user, &u, true) || !safe_read_wstr(pass, &p, true))
+            return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); server_ = std::move(s); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetLanguageID(WORD lang) override { pthread_mutex_lock(&mu_); lang_ = lang; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetDisplaySpecifier(const WCHAR *obj, const GUID &iid, void **out) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
+        if (!tt_mem_readable(&iid, sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        return E_FAIL;
+    }
+    HRESULT WINAPI GetIconLocation(const WCHAR *obj, DWORD, WCHAR *buf, INT size, INT *id) override
+    {
+        std::u16string s; if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
+        if (size <= 0 || !buf) return E_INVALIDARG;
+        if (id && !tt_mem_writable(id, sizeof(INT))) return E_POINTER;
+        if (id) *id = 0;
+        return write_wstr_buf(u"dsuiext.dll", buf, (DWORD)size, E_INVALIDARG);
+    }
+    HANDLE WINAPI GetIcon(const WCHAR *, DWORD, INT, INT) override { return nullptr; }
+    HRESULT WINAPI GetFriendlyClassName(const WCHAR *obj, WCHAR *buf, INT size) override
+    {
+        std::u16string s; if (!safe_read_wstr(obj, &s, false) || size <= 0) return E_INVALIDARG;
+        return write_wstr_buf(s, buf, (DWORD)size, E_INVALIDARG);
+    }
+    HRESULT WINAPI GetFriendlyAttributeName(const WCHAR *obj, const WCHAR *name, WCHAR *buf, UINT size) override
+    {
+        std::u16string o, n;
+        if (!safe_read_wstr(obj, &o, false) || !safe_read_wstr(name, &n, false) || size == 0) return E_INVALIDARG;
+        return write_wstr_buf(n, buf, size, E_INVALIDARG);
+    }
+    BOOL WINAPI IsClassContainer(const WCHAR *obj, const WCHAR *, DWORD) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(obj, &s, false)) return FALSE;
+        return (ascii_ieq_cstr(s, "container") || ascii_ieq_cstr(s, "organizationalUnit") || ascii_ieq_cstr(s, "domainDNS")) ? TRUE : FALSE;
+    }
+    HRESULT WINAPI GetClassCreationInfo(const WCHAR *obj, void **info) override
+    {
+        std::u16string s; if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
+        if (!info || !tt_mem_writable(info, sizeof(void *))) return E_POINTER;
+        *info = nullptr;
+        return E_FAIL;
+    }
+    HRESULT WINAPI EnumClassAttributes(const WCHAR *obj, void *, LPARAM) override
+    {
+        std::u16string s; if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
+        return S_OK;
+    }
+    DWORD WINAPI GetAttributeADsType(const WCHAR *) override { return 0; /* ADSTYPE_INVALID */ }
+};
+
+/* ================================================================== 13. mmcndmgr (MMCVersionInfo) */
+
+struct IMMCVersionInfo_ : IUnknown {
+    virtual HRESULT WINAPI GetMMCVersion(LONG *pVersionMajor, LONG *pVersionMinor) = 0;
+};
+
+class MMCVersionInfoObj final : public tt::Com<MMCVersionInfoObj, IMMCVersionInfo_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IMMCVersionInfo_) {
+            AddRef(); *out = static_cast<IMMCVersionInfo_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetMMCVersion(LONG *maj, LONG *min) override
+    {
+        if (!maj || !tt_mem_writable(maj, sizeof(LONG)) || !min || !tt_mem_writable(min, sizeof(LONG)))
+            return E_POINTER;
+        *maj = 3;
+        *min = 0;
+        return S_OK;
+    }
+};
+
+/* ================================================================== 14. sapi (12) & msttsengine (1) */
+
+struct SPAUDIOSTATUS_ {
+    LONG cbFreeBuffSpace;
+    ULONG cbNonBlockingIO;
+    DWORD State;
+    ULONGLONG CurSeekPos;
+    ULONGLONG CurDevicePos;
+    DWORD dwAudioLevel;
+    DWORD dwReserved2;
+};
+
+struct SPAUDIOBUFFERINFO_ {
+    ULONG ulMsMinNotification;
+    ULONG ulMsBufferSize;
+    ULONG ulMsEventBias;
+};
+
+struct SPEVENTSOURCEINFO_ {
+    ULONGLONG ullEventInterest;
+    ULONGLONG ullQueuedInterest;
+    ULONG ulCount;
+};
+
+struct SPVOICESTATUS_ {
+    ULONG ulCurrentStream;
+    ULONG ulLastStreamQueued;
+    HRESULT hrLastResult;
+    DWORD dwRunningState;
+    ULONG ulInputWordPos;
+    ULONG ulInputWordLen;
+    ULONG ulInputSentPos;
+    ULONG ulInputSentLen;
+    LONG lBookmarkId;
+    USHORT PhonemeId;
+    DWORD VisemeId;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+};
+
+struct SPRECOGNIZERSTATUS_ {
+    SPAUDIOSTATUS_ AudioStatus;
+    ULONGLONG ullRecognitionStreamPos;
+    ULONG ulStreamNumber;
+    ULONG ulNumActive;
+    GUID clsidEngine;
+    ULONG cLangIDs;
+    WORD aLangID[20];
+    ULONGLONG ullRecognitionStreamTime;
+};
+
+struct ISpDataKey_ : IUnknown {
+    virtual HRESULT WINAPI SetData(const WCHAR *pszValueName, ULONG cbData, const BYTE *pData) = 0;
+    virtual HRESULT WINAPI GetData(const WCHAR *pszValueName, ULONG *pcbData, BYTE *pData) = 0;
+    virtual HRESULT WINAPI SetStringValue(const WCHAR *pszValueName, const WCHAR *pszValue) = 0;
+    virtual HRESULT WINAPI GetStringValue(const WCHAR *pszValueName, WCHAR **ppszValue) = 0;
+    virtual HRESULT WINAPI SetDWORD(const WCHAR *pszValueName, DWORD dwValue) = 0;
+    virtual HRESULT WINAPI GetDWORD(const WCHAR *pszValueName, DWORD *pdwValue) = 0;
+    virtual HRESULT WINAPI OpenKey(const WCHAR *pszSubKeyName, ISpDataKey_ **ppSubKey) = 0;
+    virtual HRESULT WINAPI CreateKey(const WCHAR *pszSubKey, ISpDataKey_ **ppSubKey) = 0;
+    virtual HRESULT WINAPI DeleteKey(const WCHAR *pszSubKey) = 0;
+    virtual HRESULT WINAPI DeleteValue(const WCHAR *pszValueName) = 0;
+    virtual HRESULT WINAPI EnumKeys(ULONG Index, WCHAR **ppszSubKeyName) = 0;
+    virtual HRESULT WINAPI EnumValues(ULONG Index, WCHAR **ppszValueName) = 0;
+};
+
+struct ISpRegDataKey_ : ISpDataKey_ {
+    virtual HRESULT WINAPI SetKey(HANDLE hkey, BOOL fReadOnly) = 0;
+};
+
+struct IEnumSpObjectTokens_;
+struct ISpObjectTokenCategory_;
+
+struct ISpObjectToken_ : ISpDataKey_ {
+    virtual HRESULT WINAPI SetId(const WCHAR *pszCategoryId, const WCHAR *pszTokenId, BOOL fCreateIfNotExist) = 0;
+    virtual HRESULT WINAPI GetId(WCHAR **ppszCoMemTokenId) = 0;
+    virtual HRESULT WINAPI GetCategory(ISpObjectTokenCategory_ **ppTokenCategory) = 0;
+    virtual HRESULT WINAPI CreateInstance(IUnknown *pUnkOuter, DWORD dwClsContext, const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI GetStorageFileName(const GUID &clsidCaller, const WCHAR *pszValueName,
+                                              const WCHAR *pszFileNameSpecifier, ULONG nFolder, WCHAR **ppszFilePath) = 0;
+    virtual HRESULT WINAPI RemoveStorageFileName(const GUID &clsidCaller, const WCHAR *pszKeyName, BOOL fDeleteFile) = 0;
+    virtual HRESULT WINAPI Remove(const GUID *pclsidCaller) = 0;
+    virtual HRESULT WINAPI IsUISupported(const WCHAR *pszTypeOfUI, void *pvExtraData, ULONG cbExtraData,
+                                         IUnknown *punkObject, BOOL *pfSupported) = 0;
+    virtual HRESULT WINAPI DisplayUI(HANDLE hwndParent, const WCHAR *pszTitle, const WCHAR *pszTypeOfUI,
+                                     void *pvExtraData, ULONG cbExtraData, IUnknown *punkObject) = 0;
+    virtual HRESULT WINAPI MatchesAttributes(const WCHAR *pszAttributes, BOOL *pfMatches) = 0;
+};
+
+struct ISpObjectTokenCategory_ : ISpDataKey_ {
+    virtual HRESULT WINAPI SetId(const WCHAR *pszCategoryId, BOOL fCreateIfNotExist) = 0;
+    virtual HRESULT WINAPI GetId(WCHAR **ppszCoMemCategoryId) = 0;
+    virtual HRESULT WINAPI GetDataKey(DWORD spdkl, ISpDataKey_ **ppDataKey) = 0;
+    virtual HRESULT WINAPI EnumTokens(const WCHAR *pszReqAttribs, const WCHAR *pszOptAttribs,
+                                      IEnumSpObjectTokens_ **ppEnum) = 0;
+    virtual HRESULT WINAPI SetDefaultTokenId(const WCHAR *pszTokenId) = 0;
+    virtual HRESULT WINAPI GetDefaultTokenId(WCHAR **ppszCoMemTokenId) = 0;
+};
+
+struct IEnumSpObjectTokens_ : IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, ISpObjectToken_ **pelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSpObjectTokens_ **ppEnum) = 0;
+    virtual HRESULT WINAPI Item(ULONG Index, ISpObjectToken_ **ppToken) = 0;
+    virtual HRESULT WINAPI GetCount(ULONG *pCount) = 0;
+};
+
+struct ISpObjectTokenEnumBuilder_ : IEnumSpObjectTokens_ {
+    virtual HRESULT WINAPI SetAttribs(const WCHAR *pszReqAttribs, const WCHAR *pszOptAttribs) = 0;
+    virtual HRESULT WINAPI AddTokens(ULONG cTokens, ISpObjectToken_ **pToken) = 0;
+    virtual HRESULT WINAPI AddTokensFromDataKey(ISpDataKey_ *pDataKey, const WCHAR *pszSubKey, const WCHAR *pszCategoryId) = 0;
+    virtual HRESULT WINAPI AddTokensFromTokenEnum(IEnumSpObjectTokens_ *pTokenEnum) = 0;
+    virtual HRESULT WINAPI Sort(const WCHAR *pszTokenIdToListFirst) = 0;
+};
+
+struct ISpObjectWithToken_ : IUnknown {
+    virtual HRESULT WINAPI SetObjectToken(ISpObjectToken_ *token) = 0;
+    virtual HRESULT WINAPI GetObjectToken(ISpObjectToken_ **token) = 0;
+};
+
+struct ISpResourceManager_ : IServiceProvider_ {
+    virtual HRESULT WINAPI SetObject(const GUID &guidServiceId, IUnknown *pUnkObject) = 0;
+    virtual HRESULT WINAPI GetObject(const GUID &guidServiceId, const GUID &ObjectCLSID, const GUID &ObjectIID,
+                                     BOOL fReleaseWhenLastExternalRefReleased, void **ppObject) = 0;
+};
+
+struct ISpStreamFormat_ : IStream_ {
+    virtual HRESULT WINAPI GetFormat(GUID *format, WAVEFORMATEX_ **wave) = 0;
+};
+
+struct ISpStream_ : ISpStreamFormat_ {
+    virtual HRESULT WINAPI SetBaseStream(IStream_ *stream, const GUID &format, const WAVEFORMATEX_ *wave) = 0;
+    virtual HRESULT WINAPI GetBaseStream(IStream_ **stream) = 0;
+    virtual HRESULT WINAPI BindToFile(const WCHAR *filename, DWORD mode, const GUID *format,
+                                      const WAVEFORMATEX_ *wave, ULONGLONG interest) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+};
+
+struct ISpAudio_ : ISpStreamFormat_ {
+    virtual HRESULT WINAPI SetState(DWORD state, ULONGLONG reserved) = 0;
+    virtual HRESULT WINAPI SetFormat(const GUID &guid, const WAVEFORMATEX_ *wave) = 0;
+    virtual HRESULT WINAPI GetStatus(SPAUDIOSTATUS_ *status) = 0;
+    virtual HRESULT WINAPI SetBufferInfo(const SPAUDIOBUFFERINFO_ *buffer) = 0;
+    virtual HRESULT WINAPI GetBufferInfo(SPAUDIOBUFFERINFO_ *buffer) = 0;
+    virtual HRESULT WINAPI GetDefaultFormat(GUID *guid, WAVEFORMATEX_ **wave) = 0;
+    virtual HANDLE  WINAPI EventHandle() = 0;
+    virtual HRESULT WINAPI GetVolumeLevel(ULONG *level) = 0;
+    virtual HRESULT WINAPI SetVolumeLevel(ULONG level) = 0;
+    virtual HRESULT WINAPI GetBufferNotifySize(ULONG *size) = 0;
+    virtual HRESULT WINAPI SetBufferNotifySize(ULONG size) = 0;
+};
+
+struct ISpMMSysAudio_ : ISpAudio_ {
+    virtual HRESULT WINAPI GetDeviceId(UINT *id) = 0;
+    virtual HRESULT WINAPI SetDeviceId(UINT id) = 0;
+    virtual HRESULT WINAPI GetMMHandle(void **handle) = 0;
+    virtual HRESULT WINAPI GetLineId(UINT *id) = 0;
+    virtual HRESULT WINAPI SetLineId(UINT id) = 0;
+};
+
+struct ISpNotifySource_ : IUnknown {
+    virtual HRESULT WINAPI SetNotifySink(IUnknown *sink) = 0;
+    virtual HRESULT WINAPI SetNotifyWindowMessage(HANDLE hwnd, UINT msg, WPARAM wparam, LPARAM lparam) = 0;
+    virtual HRESULT WINAPI SetNotifyCallbackFunction(void *callback, WPARAM wparam, LPARAM lparam) = 0;
+    virtual HRESULT WINAPI SetNotifyCallbackInterface(IUnknown *callback, WPARAM wparam, LPARAM lparam) = 0;
+    virtual HRESULT WINAPI SetNotifyWin32Event() = 0;
+    virtual HRESULT WINAPI WaitForNotifyEvent(DWORD milliseconds) = 0;
+    virtual HANDLE  WINAPI GetNotifyEventHandle() = 0;
+};
+
+struct ISpEventSource_ : ISpNotifySource_ {
+    virtual HRESULT WINAPI SetInterest(ULONGLONG event, ULONGLONG queued) = 0;
+    virtual HRESULT WINAPI GetEvents(ULONG count, void *array, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI GetInfo(SPEVENTSOURCEINFO_ *info) = 0;
+};
+
+struct ISpEventSink_ : IUnknown {
+    virtual HRESULT WINAPI AddEvents(const void *events, ULONG count) = 0;
+    virtual HRESULT WINAPI GetEventInterest(ULONGLONG *interest) = 0;
+};
+
+struct ISpVoice_ : ISpEventSource_ {
+    virtual HRESULT WINAPI SetOutput(IUnknown *unk, BOOL changes) = 0;
+    virtual HRESULT WINAPI GetOutputObjectToken(ISpObjectToken_ **token) = 0;
+    virtual HRESULT WINAPI GetOutputStream(ISpStreamFormat_ **stream) = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+    virtual HRESULT WINAPI SetVoice(ISpObjectToken_ *token) = 0;
+    virtual HRESULT WINAPI GetVoice(ISpObjectToken_ **token) = 0;
+    virtual HRESULT WINAPI Speak(const WCHAR *pwcs, DWORD flags, ULONG *number) = 0;
+    virtual HRESULT WINAPI SpeakStream(IStream_ *stream, DWORD flags, ULONG *number) = 0;
+    virtual HRESULT WINAPI GetStatus(SPVOICESTATUS_ *status, WCHAR **bookmark) = 0;
+    virtual HRESULT WINAPI Skip(const WCHAR *type, LONG items, ULONG *skipped) = 0;
+    virtual HRESULT WINAPI SetPriority(DWORD priority) = 0;
+    virtual HRESULT WINAPI GetPriority(DWORD *priority) = 0;
+    virtual HRESULT WINAPI SetAlertBoundary(DWORD boundary) = 0;
+    virtual HRESULT WINAPI GetAlertBoundary(DWORD *boundary) = 0;
+    virtual HRESULT WINAPI SetRate(LONG adjust) = 0;
+    virtual HRESULT WINAPI GetRate(LONG *adjust) = 0;
+    virtual HRESULT WINAPI SetVolume(USHORT volume) = 0;
+    virtual HRESULT WINAPI GetVolume(USHORT *volume) = 0;
+    virtual HRESULT WINAPI WaitUntilDone(ULONG timeout) = 0;
+    virtual HRESULT WINAPI SetSyncSpeakTimeout(ULONG timeout) = 0;
+    virtual HRESULT WINAPI GetSyncSpeakTimeout(ULONG *timeout) = 0;
+    virtual HANDLE  WINAPI SpeakCompleteEvent() = 0;
+    virtual HRESULT WINAPI IsUISupported(const WCHAR *type, void *extra, ULONG count, BOOL *supported) = 0;
+    virtual HRESULT WINAPI DisplayUI(HANDLE parent, const WCHAR *title, const WCHAR *type, void *extra, ULONG count) = 0;
+};
+
+struct ISpeechBaseStream_ : IDispatch {
+    virtual HRESULT WINAPI get_Format(IUnknown **format) = 0;
+    virtual HRESULT WINAPI putref_Format(IUnknown *format) = 0;
+    virtual HRESULT WINAPI Read(VARIANT *buffer, LONG num, LONG *read) = 0;
+    virtual HRESULT WINAPI Write(VARIANT buffer, LONG *written) = 0;
+    virtual HRESULT WINAPI Seek(VARIANT position, DWORD origin, VARIANT *pos) = 0;
+};
+
+struct ISpeechFileStream_ : ISpeechBaseStream_ {
+    virtual HRESULT WINAPI Open(BSTR filename, DWORD mode, VARIANT_BOOL events) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+};
+
+struct ISpeechVoice_ : IDispatch {
+    virtual HRESULT WINAPI get_Status(IUnknown **Status) = 0;
+    virtual HRESULT WINAPI get_Voice(IUnknown **voice) = 0;
+    virtual HRESULT WINAPI putref_Voice(IUnknown *voice) = 0;
+    virtual HRESULT WINAPI get_AudioOutput(IUnknown **output) = 0;
+    virtual HRESULT WINAPI putref_AudioOutput(IUnknown *output) = 0;
+    virtual HRESULT WINAPI get_AudioOutputStream(ISpeechBaseStream_ **output) = 0;
+    virtual HRESULT WINAPI putref_AudioOutputStream(ISpeechBaseStream_ *output) = 0;
+    virtual HRESULT WINAPI get_Rate(LONG *rate) = 0;
+    virtual HRESULT WINAPI put_Rate(LONG rate) = 0;
+    virtual HRESULT WINAPI get_Volume(LONG *volume) = 0;
+    virtual HRESULT WINAPI put_Volume(LONG volume) = 0;
+    virtual HRESULT WINAPI put_AllowAudioOutputFormatChangesOnNextSet(VARIANT_BOOL allow) = 0;
+    virtual HRESULT WINAPI get_AllowAudioOutputFormatChangesOnNextSet(VARIANT_BOOL *allow) = 0;
+    virtual HRESULT WINAPI get_EventInterests(DWORD *flags) = 0;
+    virtual HRESULT WINAPI put_EventInterests(DWORD flags) = 0;
+    virtual HRESULT WINAPI put_Priority(DWORD vpriority) = 0;
+    virtual HRESULT WINAPI get_Priority(DWORD *vpriority) = 0;
+    virtual HRESULT WINAPI put_AlertBoundary(DWORD boundary) = 0;
+    virtual HRESULT WINAPI get_AlertBoundary(DWORD *boundary) = 0;
+    virtual HRESULT WINAPI put_SynchronousSpeakTimeout(LONG timeout) = 0;
+    virtual HRESULT WINAPI get_SynchronousSpeakTimeout(LONG *timeout) = 0;
+    virtual HRESULT WINAPI Speak(BSTR text, DWORD flags, LONG *number) = 0;
+    virtual HRESULT WINAPI SpeakStream(ISpeechBaseStream_ *stream, DWORD flags, LONG *number) = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+    virtual HRESULT WINAPI Skip(const BSTR type, LONG items, LONG *skipped) = 0;
+    virtual HRESULT WINAPI GetVoices(BSTR required, BSTR optional, IUnknown **tokens) = 0;
+    virtual HRESULT WINAPI GetAudioOutputs(BSTR required, BSTR optional, IUnknown **tokens) = 0;
+    virtual HRESULT WINAPI WaitUntilDone(LONG msTimeout, VARIANT_BOOL *done) = 0;
+    virtual HRESULT WINAPI SpeakCompleteEvent(LONG *handle) = 0;
+    virtual HRESULT WINAPI IsUISupported(const BSTR typeui, const VARIANT *data, VARIANT_BOOL *supported) = 0;
+    virtual HRESULT WINAPI DisplayUI(LONG hwnd, BSTR title, const BSTR typeui, const VARIANT *data) = 0;
+};
+
+struct ISpProperties_ : IUnknown {
+    virtual HRESULT WINAPI SetPropertyNum(const WCHAR *name, LONG value) = 0;
+    virtual HRESULT WINAPI GetPropertyNum(const WCHAR *name, LONG *value) = 0;
+    virtual HRESULT WINAPI SetPropertyString(const WCHAR *name, const WCHAR *value) = 0;
+    virtual HRESULT WINAPI GetPropertyString(const WCHAR *name, WCHAR **value) = 0;
+};
+
+struct ISpRecognizer_ : ISpProperties_ {
+    virtual HRESULT WINAPI SetRecognizer(ISpObjectToken_ *recognizer) = 0;
+    virtual HRESULT WINAPI GetRecognizer(ISpObjectToken_ **recognizer) = 0;
+    virtual HRESULT WINAPI SetInput(IUnknown *input, BOOL changes) = 0;
+    virtual HRESULT WINAPI GetInputObjectToken(ISpObjectToken_ **token) = 0;
+    virtual HRESULT WINAPI GetInputStream(ISpStreamFormat_ **stream) = 0;
+    virtual HRESULT WINAPI CreateRecoContext(IUnknown **cxt) = 0;
+    virtual HRESULT WINAPI GetRecoProfile(ISpObjectToken_ **token) = 0;
+    virtual HRESULT WINAPI SetRecoProfile(ISpObjectToken_ *token) = 0;
+    virtual HRESULT WINAPI IsSharedInstance() = 0;
+    virtual HRESULT WINAPI GetRecoState(DWORD *state) = 0;
+    virtual HRESULT WINAPI SetRecoState(DWORD state) = 0;
+    virtual HRESULT WINAPI GetStatus(SPRECOGNIZERSTATUS_ *status) = 0;
+    virtual HRESULT WINAPI GetFormat(DWORD type, GUID *format, WAVEFORMATEX_ **wave) = 0;
+    virtual HRESULT WINAPI IsUISupported(const WCHAR *type, void *extra, ULONG count, BOOL *supported) = 0;
+    virtual HRESULT WINAPI DisplayUI(HANDLE hwnd, const WCHAR *title, const WCHAR *type, void *extra, ULONG cnt) = 0;
+    virtual HRESULT WINAPI EmulateRecognition(IUnknown *phrase) = 0;
+};
+
+struct ISpTTSEngine_ : IUnknown {
+    virtual HRESULT WINAPI Speak(DWORD dwSpeakFlags, const GUID &rguidFormatId, const WAVEFORMATEX_ *pWaveFormatEx,
+                                 const void *pTextFragList, IUnknown *pOutputSite) = 0;
+    virtual HRESULT WINAPI GetOutputFormat(const GUID *pTargetFmtId, const WAVEFORMATEX_ *pTargetWaveFormatEx,
+                                           GUID *pOutputFormatId, WAVEFORMATEX_ **ppCoMemOutputWaveFormatEx) = 0;
+};
+
+/* Shared in-memory SpDataKey node */
+struct SpDataKeyNode {
+    struct Val {
+        std::u16string name;
+        DWORD kind = 0; /* 0=bin, 1=str, 2=dword */
+        std::vector<uint8_t> bin;
+        std::u16string str;
+        DWORD dw = 0;
+    };
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<Val> vals;
+    std::vector<std::pair<std::u16string, std::shared_ptr<SpDataKeyNode>>> subs;
+    ~SpDataKeyNode() { pthread_mutex_destroy(&mu); }
+};
+
+class SpDataKeyObj final : public tt::Com<SpDataKeyObj, ISpRegDataKey_> {
+    std::shared_ptr<SpDataKeyNode> node_;
+public:
+    explicit SpDataKeyObj(std::shared_ptr<SpDataKeyNode> n = std::make_shared<SpDataKeyNode>())
+        : node_(std::move(n)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISpDataKey_ || iid == IID_ISpRegDataKey_) {
+            AddRef(); *out = static_cast<ISpRegDataKey_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetData(const WCHAR *nm, ULONG cb, const BYTE *p) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
+        if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
+        if (cb > 0 && (!p || !tt_mem_readable(p, cb))) return E_INVALIDARG;
+        std::vector<uint8_t> data;
+        if (cb > 0) data.assign(p, p + cb);
+        pthread_mutex_lock(&node_->mu);
+        for (auto &v : node_->vals) {
+            if (ascii_ieq(v.name, k)) { v.kind = 0; v.bin = std::move(data); pthread_mutex_unlock(&node_->mu); return S_OK; }
+        }
+        SpDataKeyNode::Val nv; nv.name = std::move(k); nv.kind = 0; nv.bin = std::move(data);
+        node_->vals.push_back(std::move(nv));
+        pthread_mutex_unlock(&node_->mu);
+        return S_OK;
+    }
+    HRESULT WINAPI GetData(const WCHAR *nm, ULONG *pcb, BYTE *p) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
+        if (!pcb || !tt_mem_writable(pcb, sizeof(ULONG))) return E_POINTER;
+        std::vector<uint8_t> snap;
+        bool found = false;
+        pthread_mutex_lock(&node_->mu);
+        for (const auto &v : node_->vals) {
+            if (ascii_ieq(v.name, k) && v.kind == 0) { snap = v.bin; found = true; break; }
+        }
+        pthread_mutex_unlock(&node_->mu);
+        if (!found) return SPERR_NOT_FOUND_;
+        ULONG need = (ULONG)snap.size();
+        if (!p) { *pcb = need; return S_OK; }
+        if (*pcb < need) { *pcb = need; return E_INVALIDARG; }
+        if (need > 0 && !tt_mem_writable(p, need)) return E_POINTER;
+        if (need > 0) memcpy(p, snap.data(), need);
+        *pcb = need;
+        return S_OK;
+    }
+    HRESULT WINAPI SetStringValue(const WCHAR *nm, const WCHAR *val) override
+    {
+        std::u16string k, s;
+        if (!safe_read_wstr(nm, &k, true) || !safe_read_wstr(val, &s, false)) return E_INVALIDARG;
+        pthread_mutex_lock(&node_->mu);
+        for (auto &v : node_->vals) {
+            if (ascii_ieq(v.name, k)) { v.kind = 1; v.str = std::move(s); pthread_mutex_unlock(&node_->mu); return S_OK; }
+        }
+        SpDataKeyNode::Val nv; nv.name = std::move(k); nv.kind = 1; nv.str = std::move(s);
+        node_->vals.push_back(std::move(nv));
+        pthread_mutex_unlock(&node_->mu);
+        return S_OK;
+    }
+    HRESULT WINAPI GetStringValue(const WCHAR *nm, WCHAR **out) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
+        std::u16string s; bool found = false;
+        pthread_mutex_lock(&node_->mu);
+        for (const auto &v : node_->vals) {
+            if (ascii_ieq(v.name, k) && v.kind == 1) { s = v.str; found = true; break; }
+        }
+        pthread_mutex_unlock(&node_->mu);
+        if (!found) return SPERR_NOT_FOUND_;
+        WCHAR *p = alloc_cotask_wstr(s);
+        if (!p) return E_OUTOFMEMORY;
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI SetDWORD(const WCHAR *nm, DWORD dw) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&node_->mu);
+        for (auto &v : node_->vals) {
+            if (ascii_ieq(v.name, k)) { v.kind = 2; v.dw = dw; pthread_mutex_unlock(&node_->mu); return S_OK; }
+        }
+        SpDataKeyNode::Val nv; nv.name = std::move(k); nv.kind = 2; nv.dw = dw;
+        node_->vals.push_back(std::move(nv));
+        pthread_mutex_unlock(&node_->mu);
+        return S_OK;
+    }
+    HRESULT WINAPI GetDWORD(const WCHAR *nm, DWORD *pdw) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
+        if (!pdw || !tt_mem_writable(pdw, sizeof(DWORD))) return E_POINTER;
+        pthread_mutex_lock(&node_->mu);
+        for (const auto &v : node_->vals) {
+            if (ascii_ieq(v.name, k) && v.kind == 2) { *pdw = v.dw; pthread_mutex_unlock(&node_->mu); return S_OK; }
+        }
+        pthread_mutex_unlock(&node_->mu);
+        return SPERR_NOT_FOUND_;
+    }
+    HRESULT WINAPI OpenKey(const WCHAR *sub, ISpDataKey_ **pp) override
+    {
+        std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        *pp = nullptr;
+        std::shared_ptr<SpDataKeyNode> child;
+        pthread_mutex_lock(&node_->mu);
+        for (const auto &s : node_->subs) {
+            if (ascii_ieq(s.first, k)) { child = s.second; break; }
+        }
+        pthread_mutex_unlock(&node_->mu);
+        if (!child) return SPERR_NOT_FOUND_;
+        auto *obj = new (std::nothrow) SpDataKeyObj(std::move(child));
+        if (!obj) return E_OUTOFMEMORY;
+        *pp = obj;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateKey(const WCHAR *sub, ISpDataKey_ **pp) override
+    {
+        std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        *pp = nullptr;
+        std::shared_ptr<SpDataKeyNode> child;
+        pthread_mutex_lock(&node_->mu);
+        for (const auto &s : node_->subs) {
+            if (ascii_ieq(s.first, k)) { child = s.second; break; }
+        }
+        if (!child) {
+            child = std::make_shared<SpDataKeyNode>();
+            node_->subs.emplace_back(std::move(k), child);
+        }
+        pthread_mutex_unlock(&node_->mu);
+        auto *obj = new (std::nothrow) SpDataKeyObj(std::move(child));
+        if (!obj) return E_OUTOFMEMORY;
+        *pp = obj;
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteKey(const WCHAR *sub) override
+    {
+        std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&node_->mu);
+        for (auto it = node_->subs.begin(); it != node_->subs.end(); ++it) {
+            if (ascii_ieq(it->first, k)) { node_->subs.erase(it); pthread_mutex_unlock(&node_->mu); return S_OK; }
+        }
+        pthread_mutex_unlock(&node_->mu);
+        return SPERR_NOT_FOUND_;
+    }
+    HRESULT WINAPI DeleteValue(const WCHAR *nm) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&node_->mu);
+        for (auto it = node_->vals.begin(); it != node_->vals.end(); ++it) {
+            if (ascii_ieq(it->name, k)) { node_->vals.erase(it); pthread_mutex_unlock(&node_->mu); return S_OK; }
+        }
+        pthread_mutex_unlock(&node_->mu);
+        return SPERR_NOT_FOUND_;
+    }
+    HRESULT WINAPI EnumKeys(ULONG idx, WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
+        pthread_mutex_lock(&node_->mu);
+        if (idx >= node_->subs.size()) { pthread_mutex_unlock(&node_->mu); return SPERR_NO_MORE_ITEMS_; }
+        std::u16string nm = node_->subs[idx].first;
+        pthread_mutex_unlock(&node_->mu);
+        WCHAR *p = alloc_cotask_wstr(nm);
+        if (!p) return E_OUTOFMEMORY;
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumValues(ULONG idx, WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
+        pthread_mutex_lock(&node_->mu);
+        if (idx >= node_->vals.size()) { pthread_mutex_unlock(&node_->mu); return SPERR_NO_MORE_ITEMS_; }
+        std::u16string nm = node_->vals[idx].name;
+        pthread_mutex_unlock(&node_->mu);
+        WCHAR *p = alloc_cotask_wstr(nm);
+        if (!p) return E_OUTOFMEMORY;
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI SetKey(HANDLE, BOOL) override { return S_OK; }
+};
+
+class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjectTokenEnumBuilder_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<ComBox<ISpObjectToken_>> tokens_;
+    ULONG pos_ = 0;
+public:
+    ~SpObjectTokenEnumObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IEnumSpObjectTokens_ || iid == IID_ISpObjectTokenEnumBuilder_) {
+            AddRef(); *out = static_cast<ISpObjectTokenEnumBuilder_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Next(ULONG celt, ISpObjectToken_ **pelt, ULONG *pceltFetched) override
+    {
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
+        if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_OK; }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)celt, sizeof(ISpObjectToken_ *), &bytes)) return E_INVALIDARG;
+        if (!pelt || !tt_mem_writable(pelt, bytes)) return E_POINTER;
+        std::vector<ComBox<ISpObjectToken_>> out_items;
+        pthread_mutex_lock(&mu_);
+        while (out_items.size() < celt && pos_ < tokens_.size()) {
+            out_items.push_back(tokens_[pos_++]);
+        }
+        pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < out_items.size(); i++) {
+            if (out_items[i] && out_items[i]->ptr) out_items[i]->ptr->AddRef();
+            pelt[i] = out_items[i] ? out_items[i]->ptr : nullptr;
+        }
+        if (pceltFetched) *pceltFetched = (ULONG)out_items.size();
+        return (out_items.size() == celt) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        pthread_mutex_lock(&mu_);
+        size_t avail = (pos_ < tokens_.size()) ? (tokens_.size() - pos_) : 0u;
+        bool short_skip = (size_t)celt > avail;
+        pos_ = short_skip ? (ULONG)tokens_.size() : (ULONG)(pos_ + celt);
+        pthread_mutex_unlock(&mu_);
+        return short_skip ? S_FALSE : S_OK;
+    }
+    HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Clone(IEnumSpObjectTokens_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IEnumSpObjectTokens_ *))) return E_POINTER;
+        auto *c = new (std::nothrow) SpObjectTokenEnumObj();
+        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&mu_);
+        c->tokens_ = tokens_;
+        c->pos_ = pos_;
+        pthread_mutex_unlock(&mu_);
+        *pp = c;
+        return S_OK;
+    }
+    HRESULT WINAPI Item(ULONG idx, ISpObjectToken_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        *pp = nullptr;
+        ComBox<ISpObjectToken_> b;
+        pthread_mutex_lock(&mu_);
+        if (idx >= tokens_.size()) { pthread_mutex_unlock(&mu_); return SPERR_NO_MORE_ITEMS_; }
+        b = tokens_[idx];
+        pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *pp = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCount(ULONG *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *p = (ULONG)tokens_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetAttribs(const WCHAR *, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI AddTokens(ULONG cTokens, ISpObjectToken_ **pToken) override
+    {
+        if (cTokens == 0) return S_OK;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cTokens, sizeof(ISpObjectToken_ *), &bytes)) return E_INVALIDARG;
+        if (!pToken || !tt_mem_readable(pToken, bytes)) return E_INVALIDARG;
+        std::vector<ComBox<ISpObjectToken_>> add;
+        add.reserve(cTokens);
+        for (ULONG i = 0; i < cTokens; i++) {
+            if (!pToken[i] || !probe_com_ptr(pToken[i])) return E_INVALIDARG;
+            pToken[i]->AddRef();
+            add.push_back(adopt_com(pToken[i]));
+        }
+        pthread_mutex_lock(&mu_);
+        for (auto &b : add) tokens_.push_back(std::move(b));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI AddTokensFromDataKey(ISpDataKey_ *, const WCHAR *, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI AddTokensFromTokenEnum(IEnumSpObjectTokens_ *e) override
+    {
+        if (!e || !probe_com_ptr(e, 9)) return E_INVALIDARG;
+        ULONG count = 0;
+        if (e->GetCount(&count) < 0) return S_OK;
+        for (ULONG i = 0; i < count && i < 1024; i++) {
+            ISpObjectToken_ *tok = nullptr;
+            if (e->Item(i, &tok) >= 0 && tok) {
+                if (!probe_com_ptr(tok, 3)) return E_POINTER;
+                ComBox<ISpObjectToken_> b = adopt_com(tok);
+                pthread_mutex_lock(&mu_); tokens_.push_back(std::move(b)); pthread_mutex_unlock(&mu_);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Sort(const WCHAR *) override { return S_OK; }
+};
+
+class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, ISpObjectTokenCategory_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string cat_id_;
+    std::u16string def_tok_id_;
+    std::shared_ptr<SpDataKeyNode> node_ = std::make_shared<SpDataKeyNode>();
+    SpDataKeyObj key_{ node_ };
+public:
+    ~SpObjectTokenCategoryObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISpDataKey_ || iid == IID_ISpObjectTokenCategory_) {
+            AddRef(); *out = static_cast<ISpObjectTokenCategory_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetData(const WCHAR *a, ULONG b, const BYTE *c) override { return key_.SetData(a, b, c); }
+    HRESULT WINAPI GetData(const WCHAR *a, ULONG *b, BYTE *c) override { return key_.GetData(a, b, c); }
+    HRESULT WINAPI SetStringValue(const WCHAR *a, const WCHAR *b) override { return key_.SetStringValue(a, b); }
+    HRESULT WINAPI GetStringValue(const WCHAR *a, WCHAR **b) override { return key_.GetStringValue(a, b); }
+    HRESULT WINAPI SetDWORD(const WCHAR *a, DWORD b) override { return key_.SetDWORD(a, b); }
+    HRESULT WINAPI GetDWORD(const WCHAR *a, DWORD *b) override { return key_.GetDWORD(a, b); }
+    HRESULT WINAPI OpenKey(const WCHAR *a, ISpDataKey_ **b) override { return key_.OpenKey(a, b); }
+    HRESULT WINAPI CreateKey(const WCHAR *a, ISpDataKey_ **b) override { return key_.CreateKey(a, b); }
+    HRESULT WINAPI DeleteKey(const WCHAR *a) override { return key_.DeleteKey(a); }
+    HRESULT WINAPI DeleteValue(const WCHAR *a) override { return key_.DeleteValue(a); }
+    HRESULT WINAPI EnumKeys(ULONG a, WCHAR **b) override { return key_.EnumKeys(a, b); }
+    HRESULT WINAPI EnumValues(ULONG a, WCHAR **b) override { return key_.EnumValues(a, b); }
+
+    HRESULT WINAPI SetId(const WCHAR *id, BOOL) override
+    {
+        std::u16string u; if (!safe_read_wstr(id, &u, false) || u.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); cat_id_ = std::move(u); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetId(WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); std::u16string u = cat_id_; pthread_mutex_unlock(&mu_);
+        if (u.empty()) { *out = nullptr; return SPERR_UNINITIALIZED_; }
+        WCHAR *p = alloc_cotask_wstr(u);
+        if (!p) return E_OUTOFMEMORY;
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDataKey(DWORD, ISpDataKey_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        auto *o = new (std::nothrow) SpDataKeyObj(node_);
+        if (!o) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = o;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumTokens(const WCHAR *, const WCHAR *, IEnumSpObjectTokens_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IEnumSpObjectTokens_ *))) return E_POINTER;
+        auto *e = new (std::nothrow) SpObjectTokenEnumObj();
+        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = e;
+        return S_OK;
+    }
+    HRESULT WINAPI SetDefaultTokenId(const WCHAR *id) override
+    {
+        std::u16string u; if (!safe_read_wstr(id, &u, false)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); def_tok_id_ = std::move(u); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetDefaultTokenId(WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); std::u16string u = def_tok_id_; pthread_mutex_unlock(&mu_);
+        if (u.empty()) { *out = nullptr; return SPERR_NOT_FOUND_; }
+        WCHAR *p = alloc_cotask_wstr(u);
+        if (!p) return E_OUTOFMEMORY;
+        *out = p;
+        return S_OK;
+    }
+};
+
+class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string cat_id_;
+    std::u16string tok_id_;
+    SpDataKeyObj key_{};
+public:
+    ~SpObjectTokenObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISpDataKey_ || iid == IID_ISpObjectToken_) {
+            AddRef(); *out = static_cast<ISpObjectToken_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetData(const WCHAR *a, ULONG b, const BYTE *c) override { return key_.SetData(a, b, c); }
+    HRESULT WINAPI GetData(const WCHAR *a, ULONG *b, BYTE *c) override { return key_.GetData(a, b, c); }
+    HRESULT WINAPI SetStringValue(const WCHAR *a, const WCHAR *b) override { return key_.SetStringValue(a, b); }
+    HRESULT WINAPI GetStringValue(const WCHAR *a, WCHAR **b) override { return key_.GetStringValue(a, b); }
+    HRESULT WINAPI SetDWORD(const WCHAR *a, DWORD b) override { return key_.SetDWORD(a, b); }
+    HRESULT WINAPI GetDWORD(const WCHAR *a, DWORD *b) override { return key_.GetDWORD(a, b); }
+    HRESULT WINAPI OpenKey(const WCHAR *a, ISpDataKey_ **b) override { return key_.OpenKey(a, b); }
+    HRESULT WINAPI CreateKey(const WCHAR *a, ISpDataKey_ **b) override { return key_.CreateKey(a, b); }
+    HRESULT WINAPI DeleteKey(const WCHAR *a) override { return key_.DeleteKey(a); }
+    HRESULT WINAPI DeleteValue(const WCHAR *a) override { return key_.DeleteValue(a); }
+    HRESULT WINAPI EnumKeys(ULONG a, WCHAR **b) override { return key_.EnumKeys(a, b); }
+    HRESULT WINAPI EnumValues(ULONG a, WCHAR **b) override { return key_.EnumValues(a, b); }
+
+    HRESULT WINAPI SetId(const WCHAR *cat, const WCHAR *tok, BOOL) override
+    {
+        std::u16string c, t;
+        if (!safe_read_wstr(cat, &c, true) || !safe_read_wstr(tok, &t, false) || t.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); cat_id_ = std::move(c); tok_id_ = std::move(t); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetId(WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); std::u16string t = tok_id_; pthread_mutex_unlock(&mu_);
+        if (t.empty()) { *out = nullptr; return SPERR_UNINITIALIZED_; }
+        WCHAR *p = alloc_cotask_wstr(t);
+        if (!p) return E_OUTOFMEMORY;
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCategory(ISpObjectTokenCategory_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpObjectTokenCategory_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); std::u16string c = cat_id_; pthread_mutex_unlock(&mu_);
+        auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
+        if (!cat) { *pp = nullptr; return E_OUTOFMEMORY; }
+        if (!c.empty()) cat->SetId(reinterpret_cast<const WCHAR *>(c.c_str()), FALSE);
+        *pp = cat;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateInstance(IUnknown *outer, DWORD, const GUID &riid, void **out) override
+    {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!tt_mem_readable(&riid, sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        return tt_com_create(CLSID_TTSEngineCom_, riid, out);
+    }
+    HRESULT WINAPI GetStorageFileName(const GUID &, const WCHAR *, const WCHAR *, ULONG, WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr; return E_NOTIMPL;
+    }
+    HRESULT WINAPI RemoveStorageFileName(const GUID &, const WCHAR *, BOOL) override { return S_OK; }
+    HRESULT WINAPI Remove(const GUID *) override { return S_OK; }
+    HRESULT WINAPI IsUISupported(const WCHAR *, void *, ULONG, IUnknown *, BOOL *sup) override
+    {
+        if (!sup || !tt_mem_writable(sup, sizeof(BOOL))) return E_POINTER;
+        *sup = FALSE; return S_OK;
+    }
+    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG, IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI MatchesAttributes(const WCHAR *, BOOL *m) override
+    {
+        if (!m || !tt_mem_writable(m, sizeof(BOOL))) return E_POINTER;
+        *m = TRUE; return S_OK;
+    }
+};
+
+class SpResourceManagerObj final : public tt::Com<SpResourceManagerObj, ISpResourceManager_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::pair<GUID, ComBox<IUnknown>>> objs_;
+public:
+    ~SpResourceManagerObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IServiceProvider_ || iid == IID_ISpResourceManager_) {
+            AddRef(); *out = static_cast<ISpResourceManager_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **out) override
+    {
+        if (!tt_mem_readable(&svc, sizeof(GUID)) || !tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        ComBox<IUnknown> found;
+        pthread_mutex_lock(&mu_);
+        for (const auto &p : objs_) { if (p.first == svc) { found = p.second; break; } }
+        pthread_mutex_unlock(&mu_);
+        if (!found || !found->ptr) return (HRESULT)0x80040155; /* E_NOINTERFACE / service not found */
+        return found->ptr->QueryInterface(riid, out);
+    }
+    HRESULT WINAPI SetObject(const GUID &svc, IUnknown *unk) override
+    {
+        if (!tt_mem_readable(&svc, sizeof(GUID))) return E_INVALIDARG;
+        if (unk && !probe_com_ptr(unk)) return E_INVALIDARG;
+        if (unk) unk->AddRef();
+        ComBox<IUnknown> nb = adopt_com(unk), old;
+        pthread_mutex_lock(&mu_);
+        for (auto it = objs_.begin(); it != objs_.end(); ++it) {
+            if (it->first == svc) {
+                old = std::move(it->second);
+                if (nb) it->second = std::move(nb);
+                else objs_.erase(it);
+                pthread_mutex_unlock(&mu_);
+                return S_OK;
+            }
+        }
+        if (nb) objs_.emplace_back(svc, std::move(nb));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetObject(const GUID &svc, const GUID &clsid, const GUID &iid, BOOL, void **out) override
+    {
+        if (!tt_mem_readable(&svc, sizeof(GUID)) || !tt_mem_readable(&clsid, sizeof(GUID)) || !tt_mem_readable(&iid, sizeof(GUID)))
+            return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        ComBox<IUnknown> found;
+        pthread_mutex_lock(&mu_);
+        for (const auto &p : objs_) { if (p.first == svc) { found = p.second; break; } }
+        pthread_mutex_unlock(&mu_);
+        if (found && found->ptr) return found->ptr->QueryInterface(iid, out);
+        GUID zero{};
+        if (clsid == zero) return SPERR_NOT_FOUND_;
+        IUnknown *created = nullptr;
+        HRESULT hr = tt_com_create(clsid, IID_IUnknown, reinterpret_cast<void **>(&created));
+        if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL;
+        hr = created->QueryInterface(iid, out);
+        if (hr >= 0) {
+            ComBox<IUnknown> nb = adopt_com(created), old;
+            pthread_mutex_lock(&mu_);
+            bool replaced = false;
+            for (auto &p : objs_) {
+                if (p.first == svc) { old = std::move(p.second); p.second = std::move(nb); replaced = true; break; }
+            }
+            if (!replaced) objs_.emplace_back(svc, std::move(nb));
+            pthread_mutex_unlock(&mu_);
+        } else {
+            created->Release();
+        }
+        return hr;
+    }
+};
+
+static constexpr size_t kMaxWfxCbSize = 65536;
+
+static WAVEFORMATEX_ default_pcm_wfx()
+{
+    WAVEFORMATEX_ w{};
+    w.wFormatTag = 1; /* WAVE_FORMAT_PCM */
+    w.nChannels = 1;
+    w.nSamplesPerSec = 22050;
+    w.wBitsPerSample = 16;
+    w.nBlockAlign = 2;
+    w.nAvgBytesPerSec = 44100;
+    w.cbSize = 0;
+    return w;
+}
+
+static std::vector<uint8_t> default_pcm_wfx_blob()
+{
+    WAVEFORMATEX_ w = default_pcm_wfx();
+    std::vector<uint8_t> blob(sizeof(WAVEFORMATEX_));
+    memcpy(blob.data(), &w, sizeof(WAVEFORMATEX_));
+    return blob;
+}
+
+static bool read_wfx_blob(const WAVEFORMATEX_ *w, std::vector<uint8_t> *out)
+{
+    if (!w || !tt_mem_readable(w, sizeof(WAVEFORMATEX_))) return false;
+    if (w->cbSize > kMaxWfxCbSize) return false;
+    size_t total = 0;
+    if (!tt::checked_add(sizeof(WAVEFORMATEX_), (size_t)w->cbSize, &total)) return false;
+    if (!tt_mem_readable(w, total)) return false;
+    out->resize(total);
+    memcpy(out->data(), w, total);
+    return true;
+}
+
+static WAVEFORMATEX_ *alloc_wfx_blob(const std::vector<uint8_t> &blob)
+{
+    size_t sz = std::max(blob.size(), sizeof(WAVEFORMATEX_));
+    WAVEFORMATEX_ *copy = (WAVEFORMATEX_ *)tt_heap_alloc(sz, true);
+    if (!copy) return nullptr;
+    if (!blob.empty()) memcpy(copy, blob.data(), blob.size());
+    return copy;
+}
+
+class SpStreamObj final : public tt::Com<SpStreamObj, ISpStream_> {
+    bool is_file_stream_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> data_;
+    size_t pos_ = 0;
+    GUID fmt_id_ = SPDFID_WaveFormatEx_;
+    std::vector<uint8_t> wfx_blob_ = default_pcm_wfx_blob();
+    ComBox<IStream_> base_stream_;
+
+    class SpeechFileTearOff final : public ISpeechFileStream_ {
+        SpStreamObj *p_;
+    public:
+        explicit SpeechFileTearOff(SpStreamObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI get_Format(IUnknown **f) override { if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER; *f = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI putref_Format(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI Read(VARIANT *buf, LONG, LONG *rd) override
+        {
+            if (buf && !tt_mem_writable(buf, sizeof(VARIANT))) return E_POINTER;
+            if (rd && !tt_mem_writable(rd, sizeof(LONG))) return E_POINTER;
+            if (buf) tt_VariantInit(buf);
+            if (rd) *rd = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI Write(VARIANT, LONG *wr) override
+        {
+            if (wr && !tt_mem_writable(wr, sizeof(LONG))) return E_POINTER;
+            if (wr) *wr = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI Seek(VARIANT, DWORD, VARIANT *pos) override
+        {
+            if (pos && !tt_mem_writable(pos, sizeof(VARIANT))) return E_POINTER;
+            if (pos) { tt_VariantInit(pos); pos->vt = VT_I4; pos->lVal = 0; }
+            return S_OK;
+        }
+        HRESULT WINAPI Open(BSTR filename, DWORD mode, VARIANT_BOOL) override
+        {
+            return p_->BindToFile(filename, mode, nullptr, nullptr, 0);
+        }
+        HRESULT WINAPI Close() override { return p_->Close(); }
+    };
+
+    SpeechFileTearOff file_disp_{ this };
+public:
+    explicit SpStreamObj(bool is_file) : is_file_stream_(is_file) {}
+    ~SpStreamObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISequentialStream_ || iid == IID_IStream_ ||
+            iid == IID_ISpStreamFormat_ || iid == IID_ISpStream_) {
+            AddRef(); *out = static_cast<ISpStream_ *>(this); return S_OK;
+        }
+        if (is_file_stream_ && (iid == IID_IDispatch_ || iid == IID_ISpeechBaseStream_ || iid == IID_ISpeechFileStream_)) {
+            AddRef(); *out = static_cast<ISpeechFileStream_ *>(&file_disp_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+        if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        ULONG got = 0;
+        pthread_mutex_lock(&mu_);
+        if (pos_ < data_.size()) {
+            size_t avail = data_.size() - pos_;
+            got = (ULONG)std::min(avail, (size_t)cb);
+            if (got > 0) memcpy(pv, data_.data() + pos_, got);
+            pos_ += got;
+        }
+        pthread_mutex_unlock(&mu_);
+        if (pcbRead) *pcbRead = got;
+        return (got == cb) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+        if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        pthread_mutex_lock(&mu_);
+        size_t end_pos = 0;
+        if (!tt::checked_add(pos_, (size_t)cb, &end_pos) || end_pos > kMaxStreamBytes) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        if (end_pos > data_.size()) data_.resize(end_pos, 0);
+        if (cb > 0) memcpy(data_.data() + pos_, pv, cb);
+        pos_ = end_pos;
+        pthread_mutex_unlock(&mu_);
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+    HRESULT WINAPI Seek(LONGLONG move, DWORD origin, ULONGLONG *new_pos) override
+    {
+        if (new_pos && !tt_mem_writable(new_pos, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        pthread_mutex_lock(&mu_);
+        int64_t base = 0;
+        if (origin == 0) base = 0;
+        else if (origin == 1) base = (int64_t)pos_;
+        else if (origin == 2) base = (int64_t)data_.size();
+        else { pthread_mutex_unlock(&mu_); return STG_E_INVALIDFUNCTION_; }
+        int64_t target = 0;
+        if (__builtin_add_overflow(base, (int64_t)move, &target) || target < 0 || (uint64_t)target > kMaxStreamBytes) {
+            pthread_mutex_unlock(&mu_);
+            return STG_E_SEEKERROR_;
+        }
+        pos_ = (size_t)target;
+        pthread_mutex_unlock(&mu_);
+        if (new_pos) *new_pos = (ULONGLONG)target;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(ULONGLONG sz) override
+    {
+        if (sz > kMaxStreamBytes) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&mu_); data_.resize((size_t)sz, 0); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI CopyTo(IStream_ *, ULONGLONG, ULONGLONG *r, ULONGLONG *w) override
+    {
+        if (r && !tt_mem_writable(r, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        if (w && !tt_mem_writable(w, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        if (r) *r = 0;
+        if (w) *w = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
+        memset(st, 0, sizeof(*st));
+        st->type = 2; /* STGTY_STREAM */
+        pthread_mutex_lock(&mu_); st->cbSize = data_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IStream_ **pp) override
+    {
+        if (pp && !tt_mem_writable(pp, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        if (pp) *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetFormat(GUID *fmt, WAVEFORMATEX_ **wave) override
+    {
+        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !wave || !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *)))
+            return E_POINTER;
+        std::vector<uint8_t> blob;
+        pthread_mutex_lock(&mu_);
+        *fmt = fmt_id_;
+        blob = wfx_blob_;
+        pthread_mutex_unlock(&mu_);
+        WAVEFORMATEX_ *copy = alloc_wfx_blob(blob);
+        if (!copy) { *wave = nullptr; return E_OUTOFMEMORY; }
+        *wave = copy;
+        return S_OK;
+    }
+    HRESULT WINAPI SetBaseStream(IStream_ *s, const GUID &fmt, const WAVEFORMATEX_ *w) override
+    {
+        if (s && !probe_com_ptr(s)) return E_INVALIDARG;
+        if (!tt_mem_readable(&fmt, sizeof(GUID))) return E_INVALIDARG;
+        std::vector<uint8_t> blob;
+        if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
+        if (s) s->AddRef();
+        ComBox<IStream_> nb = adopt_com(s), old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(base_stream_);
+        base_stream_ = std::move(nb);
+        fmt_id_ = fmt;
+        if (w) wfx_blob_ = std::move(blob);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetBaseStream(IStream_ **s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(IStream_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<IStream_> b = base_stream_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *s = b ? b->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI BindToFile(const WCHAR *filename, DWORD, const GUID *fmt, const WAVEFORMATEX_ *w, ULONGLONG) override
+    {
+        std::u16string p; if (!safe_read_wstr(filename, &p, false) || p.empty()) return E_INVALIDARG;
+        if (fmt && !tt_mem_readable(fmt, sizeof(GUID))) return E_INVALIDARG;
+        std::vector<uint8_t> blob;
+        if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (fmt) fmt_id_ = *fmt;
+        if (w) wfx_blob_ = std::move(blob);
+        data_.clear(); pos_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Close() override
+    {
+        ComBox<IStream_> old;
+        pthread_mutex_lock(&mu_); old = std::move(base_stream_); pos_ = 0; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GUID fmt_id_ = SPDFID_WaveFormatEx_;
+    std::vector<uint8_t> wfx_blob_ = default_pcm_wfx_blob();
+    SPAUDIOBUFFERINFO_ buf_info_ = { 50, 500, 0 };
+    DWORD state_ = 0;
+    ULONG vol_ = 10000;
+    ULONG notify_sz_ = 4096;
+    UINT dev_id_ = (UINT)-1;
+    UINT line_id_ = 0;
+    ULONGLONG interest_ = 0;
+    ULONGLONG queued_interest_ = 0;
+    ComBox<ISpObjectToken_> token_;
+
+    class EvSrcTearOff final : public ISpEventSource_ {
+        SpMMAudioObj *p_;
+    public:
+        explicit EvSrcTearOff(SpMMAudioObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI SetNotifySink(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI SetNotifyWindowMessage(HANDLE, UINT, WPARAM, LPARAM) override { return S_OK; }
+        HRESULT WINAPI SetNotifyCallbackFunction(void *, WPARAM, LPARAM) override { return S_OK; }
+        HRESULT WINAPI SetNotifyCallbackInterface(IUnknown *, WPARAM, LPARAM) override { return S_OK; }
+        HRESULT WINAPI SetNotifyWin32Event() override { return S_OK; }
+        HRESULT WINAPI WaitForNotifyEvent(DWORD) override { return S_OK; }
+        HANDLE  WINAPI GetNotifyEventHandle() override { return nullptr; }
+        HRESULT WINAPI SetInterest(ULONGLONG ev, ULONGLONG q) override
+        {
+            pthread_mutex_lock(&p_->mu_); p_->interest_ = ev; p_->queued_interest_ = q; pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetEvents(ULONG, void *, ULONG *fetched) override
+        {
+            if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
+            if (fetched) *fetched = 0;
+            return S_FALSE;
+        }
+        HRESULT WINAPI GetInfo(SPEVENTSOURCEINFO_ *info) override
+        {
+            if (!info || !tt_mem_writable(info, sizeof(SPEVENTSOURCEINFO_))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_);
+            info->ullEventInterest = p_->interest_;
+            info->ullQueuedInterest = p_->queued_interest_;
+            info->ulCount = 0;
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+    };
+
+    class EvSinkTearOff final : public ISpEventSink_ {
+        SpMMAudioObj *p_;
+    public:
+        explicit EvSinkTearOff(SpMMAudioObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI AddEvents(const void *, ULONG) override { return S_OK; }
+        HRESULT WINAPI GetEventInterest(ULONGLONG *i) override
+        {
+            if (!i || !tt_mem_writable(i, sizeof(ULONGLONG))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_); *i = p_->interest_; pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+    };
+
+    class WithTokTearOff final : public ISpObjectWithToken_ {
+        SpMMAudioObj *p_;
+    public:
+        explicit WithTokTearOff(SpMMAudioObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI SetObjectToken(ISpObjectToken_ *tok) override
+        {
+            if (tok && !probe_com_ptr(tok)) return E_INVALIDARG;
+            if (tok) tok->AddRef();
+            ComBox<ISpObjectToken_> nb = adopt_com(tok), old;
+            pthread_mutex_lock(&p_->mu_); old = std::move(p_->token_); p_->token_ = std::move(nb); pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetObjectToken(ISpObjectToken_ **tok) override
+        {
+            if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_); ComBox<ISpObjectToken_> b = p_->token_; pthread_mutex_unlock(&p_->mu_);
+            if (b && b->ptr) b->ptr->AddRef();
+            *tok = b ? b->ptr : nullptr;
+            return b ? S_OK : S_FALSE;
+        }
+    };
+
+    EvSrcTearOff ev_src_{ this };
+    EvSinkTearOff ev_sink_{ this };
+    WithTokTearOff with_tok_{ this };
+public:
+    ~SpMMAudioObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISequentialStream_ || iid == IID_IStream_ ||
+            iid == IID_ISpStreamFormat_ || iid == IID_ISpAudio_ || iid == IID_ISpMMSysAudio_) {
+            AddRef(); *out = static_cast<ISpMMSysAudio_ *>(this); return S_OK;
+        }
+        if (iid == IID_ISpNotifySource_ || iid == IID_ISpEventSource_) {
+            AddRef(); *out = static_cast<ISpEventSource_ *>(&ev_src_); return S_OK;
+        }
+        if (iid == IID_ISpEventSink_) {
+            AddRef(); *out = static_cast<ISpEventSink_ *>(&ev_sink_); return S_OK;
+        }
+        if (iid == IID_ISpObjectWithToken_) {
+            AddRef(); *out = static_cast<ISpObjectWithToken_ *>(&with_tok_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Read(void *, ULONG, ULONG *r) override
+    {
+        if (r && !tt_mem_writable(r, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+        if (r) *r = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Write(const void *, ULONG cb, ULONG *w) override
+    {
+        if (w && !tt_mem_writable(w, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+        if (w) *w = cb;
+        return S_OK;
+    }
+    HRESULT WINAPI Seek(LONGLONG, DWORD, ULONGLONG *p) override
+    {
+        if (p && !tt_mem_writable(p, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        if (p) *p = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(ULONGLONG) override { return S_OK; }
+    HRESULT WINAPI CopyTo(IStream_ *, ULONGLONG, ULONGLONG *r, ULONGLONG *w) override
+    {
+        if (r && !tt_mem_writable(r, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        if (w && !tt_mem_writable(w, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        if (r) *r = 0;
+        if (w) *w = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override { if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_; memset(st, 0, sizeof(*st)); st->type = 2; return S_OK; }
+    HRESULT WINAPI Clone(IStream_ **pp) override
+    {
+        if (pp && !tt_mem_writable(pp, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        if (pp) *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetFormat(GUID *fmt, WAVEFORMATEX_ **wave) override
+    {
+        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !wave || !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
+        std::vector<uint8_t> blob;
+        pthread_mutex_lock(&mu_); *fmt = fmt_id_; blob = wfx_blob_; pthread_mutex_unlock(&mu_);
+        WAVEFORMATEX_ *c = alloc_wfx_blob(blob);
+        if (!c) { *wave = nullptr; return E_OUTOFMEMORY; }
+        *wave = c; return S_OK;
+    }
+    HRESULT WINAPI SetState(DWORD s, ULONGLONG) override { pthread_mutex_lock(&mu_); state_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetFormat(const GUID &g, const WAVEFORMATEX_ *w) override
+    {
+        if (!tt_mem_readable(&g, sizeof(GUID))) return E_INVALIDARG;
+        std::vector<uint8_t> blob;
+        if (!read_wfx_blob(w, &blob)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); fmt_id_ = g; wfx_blob_ = std::move(blob); pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI GetStatus(SPAUDIOSTATUS_ *st) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof(SPAUDIOSTATUS_))) return E_POINTER;
+        memset(st, 0, sizeof(*st));
+        pthread_mutex_lock(&mu_); st->State = state_; st->cbFreeBuffSpace = 65536; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetBufferInfo(const SPAUDIOBUFFERINFO_ *b) override
+    {
+        if (!b || !tt_mem_readable(b, sizeof(SPAUDIOBUFFERINFO_))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); buf_info_ = *b; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI GetBufferInfo(SPAUDIOBUFFERINFO_ *b) override
+    {
+        if (!b || !tt_mem_writable(b, sizeof(SPAUDIOBUFFERINFO_))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *b = buf_info_; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI GetDefaultFormat(GUID *g, WAVEFORMATEX_ **w) override { return GetFormat(g, w); }
+    HANDLE  WINAPI EventHandle() override { return nullptr; }
+    HRESULT WINAPI GetVolumeLevel(ULONG *l) override { if (!l || !tt_mem_writable(l, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); *l = vol_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetVolumeLevel(ULONG l) override { if (l > 10000) return E_INVALIDARG; pthread_mutex_lock(&mu_); vol_ = l; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetBufferNotifySize(ULONG *s) override { if (!s || !tt_mem_writable(s, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = notify_sz_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetBufferNotifySize(ULONG s) override { pthread_mutex_lock(&mu_); notify_sz_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetDeviceId(UINT *id) override { if (!id || !tt_mem_writable(id, sizeof(UINT))) return E_POINTER; pthread_mutex_lock(&mu_); *id = dev_id_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetDeviceId(UINT id) override { pthread_mutex_lock(&mu_); dev_id_ = id; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetMMHandle(void **h) override { if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER; *h = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetLineId(UINT *id) override { if (!id || !tt_mem_writable(id, sizeof(UINT))) return E_POINTER; pthread_mutex_lock(&mu_); *id = line_id_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetLineId(UINT id) override { pthread_mutex_lock(&mu_); line_id_ = id; pthread_mutex_unlock(&mu_); return S_OK; }
+};
+
+class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    LONG rate_ = 0;
+    USHORT volume_ = 100;
+    DWORD priority_ = 0;
+    DWORD alert_boundary_ = 0;
+    ULONG sync_timeout_ = 10000;
+    ULONG stream_num_ = 0;
+    ULONGLONG interest_ = 0;
+    ULONGLONG queued_interest_ = 0;
+    VARIANT_BOOL allow_fmt_chg_ = VARIANT_TRUE;
+    ComBox<ISpObjectToken_> voice_tok_;
+    ComBox<ISpObjectToken_> out_tok_;
+    ComBox<ISpStreamFormat_> out_stream_;
+
+    class SpeechVoiceTearOff final : public ISpeechVoice_ {
+        SpVoiceObj *p_;
+    public:
+        explicit SpeechVoiceTearOff(SpVoiceObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+        {
+            static const DispEntry kTbl[] = { { "Rate", 5 }, { "Volume", 6 }, { "Pause", 14 }, { "Resume", 15 } };
+            return dispatch_get_ids(kTbl, 4, g, nm, n, ids);
+        }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
+        {
+            if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            if (res) tt_VariantInit(res);
+            if (id == 5) {
+                if (flags & 0x4u /* DISPATCH_PROPERTYPUT */) {
+                    if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg ||
+                        !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                    VARIANT v;
+                    HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[0], &v);
+                    if (hr < 0) return hr;
+                    LONG r = (v.vt == VT_I4) ? v.lVal : (v.vt == VT_I2 ? v.iVal : 0);
+                    bool ok = (v.vt == VT_I4 || v.vt == VT_I2);
+                    tt_VariantClear(&v);
+                    if (!ok) return DISP_E_TYPEMISMATCH;
+                    return put_Rate(r);
+                }
+                if (flags & 0x2u) {
+                    LONG r = 0; HRESULT hr = get_Rate(&r);
+                    if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = r; }
+                    return hr;
+                }
+            }
+            if (id == 6) {
+                if (flags & 0x4u) {
+                    if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg ||
+                        !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                    VARIANT v;
+                    HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[0], &v);
+                    if (hr < 0) return hr;
+                    LONG vol = (v.vt == VT_I4) ? v.lVal : (v.vt == VT_I2 ? v.iVal : -1);
+                    bool ok = (v.vt == VT_I4 || v.vt == VT_I2);
+                    tt_VariantClear(&v);
+                    if (!ok) return DISP_E_TYPEMISMATCH;
+                    return put_Volume(vol);
+                }
+                if (flags & 0x2u) {
+                    LONG vol = 0; HRESULT hr = get_Volume(&vol);
+                    if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = vol; }
+                    return hr;
+                }
+            }
+            if (id == 14 && (flags & 0x1u)) return Pause();
+            if (id == 15 && (flags & 0x1u)) return Resume();
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        HRESULT WINAPI get_Status(IUnknown **s) override { if (!s || !tt_mem_writable(s, sizeof(void *))) return E_POINTER; *s = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_Voice(IUnknown **v) override { if (!v || !tt_mem_writable(v, sizeof(void *))) return E_POINTER; *v = nullptr; return S_OK; }
+        HRESULT WINAPI putref_Voice(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI get_AudioOutput(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return S_OK; }
+        HRESULT WINAPI putref_AudioOutput(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI get_AudioOutputStream(ISpeechBaseStream_ **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return S_OK; }
+        HRESULT WINAPI putref_AudioOutputStream(ISpeechBaseStream_ *) override { return S_OK; }
+        HRESULT WINAPI get_Rate(LONG *r) override { return p_->GetRate(r); }
+        HRESULT WINAPI put_Rate(LONG r) override { return p_->SetRate(r); }
+        HRESULT WINAPI get_Volume(LONG *v) override
+        {
+            if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
+            USHORT us = 0; HRESULT hr = p_->GetVolume(&us); if (hr >= 0) *v = us; return hr;
+        }
+        HRESULT WINAPI put_Volume(LONG v) override
+        {
+            if (v < 0 || v > 100) return E_INVALIDARG;
+            return p_->SetVolume((USHORT)v);
+        }
+        HRESULT WINAPI put_AllowAudioOutputFormatChangesOnNextSet(VARIANT_BOOL a) override
+        {
+            pthread_mutex_lock(&p_->mu_); p_->allow_fmt_chg_ = a ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI get_AllowAudioOutputFormatChangesOnNextSet(VARIANT_BOOL *a) override
+        {
+            if (!a || !tt_mem_writable(a, sizeof(VARIANT_BOOL))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_); *a = p_->allow_fmt_chg_; pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI get_EventInterests(DWORD *fl) override
+        {
+            if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_); *fl = (DWORD)p_->interest_; pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI put_EventInterests(DWORD fl) override { return p_->SetInterest(fl, fl); }
+        HRESULT WINAPI put_Priority(DWORD pr) override { return p_->SetPriority(pr); }
+        HRESULT WINAPI get_Priority(DWORD *pr) override { return p_->GetPriority(pr); }
+        HRESULT WINAPI put_AlertBoundary(DWORD b) override { return p_->SetAlertBoundary(b); }
+        HRESULT WINAPI get_AlertBoundary(DWORD *b) override { return p_->GetAlertBoundary(b); }
+        HRESULT WINAPI put_SynchronousSpeakTimeout(LONG t) override { return p_->SetSyncSpeakTimeout((ULONG)t); }
+        HRESULT WINAPI get_SynchronousSpeakTimeout(LONG *t) override
+        {
+            if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER;
+            ULONG u = 0; HRESULT hr = p_->GetSyncSpeakTimeout(&u); if (hr >= 0) *t = (LONG)u; return hr;
+        }
+        HRESULT WINAPI Speak(BSTR text, DWORD flags, LONG *num) override
+        {
+            if (num && !tt_mem_writable(num, sizeof(LONG))) return E_POINTER;
+            ULONG u = 0; HRESULT hr = p_->Speak(text, flags, &u); if (hr >= 0 && num) *num = (LONG)u; return hr;
+        }
+        HRESULT WINAPI SpeakStream(ISpeechBaseStream_ *, DWORD, LONG *num) override
+        {
+            if (num && !tt_mem_writable(num, sizeof(LONG))) return E_POINTER;
+            if (num) *num = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI Pause() override { return p_->Pause(); }
+        HRESULT WINAPI Resume() override { return p_->Resume(); }
+        HRESULT WINAPI Skip(const BSTR type, LONG items, LONG *skipped) override
+        {
+            if (skipped && !tt_mem_writable(skipped, sizeof(LONG))) return E_POINTER;
+            ULONG u = 0; HRESULT hr = p_->Skip(type, items, &u); if (hr >= 0 && skipped) *skipped = (LONG)u; return hr;
+        }
+        HRESULT WINAPI GetVoices(BSTR, BSTR, IUnknown **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetAudioOutputs(BSTR, BSTR, IUnknown **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI WaitUntilDone(LONG ms, VARIANT_BOOL *done) override
+        {
+            if (!done || !tt_mem_writable(done, sizeof(VARIANT_BOOL))) return E_POINTER;
+            p_->WaitUntilDone((ULONG)ms); *done = VARIANT_TRUE; return S_OK;
+        }
+        HRESULT WINAPI SpeakCompleteEvent(LONG *h) override { if (!h || !tt_mem_writable(h, sizeof(LONG))) return E_POINTER; *h = 0; return S_OK; }
+        HRESULT WINAPI IsUISupported(const BSTR, const VARIANT *, VARIANT_BOOL *s) override
+        {
+            if (!s || !tt_mem_writable(s, sizeof(VARIANT_BOOL))) return E_POINTER;
+            *s = VARIANT_FALSE; return S_OK;
+        }
+        HRESULT WINAPI DisplayUI(LONG, BSTR, const BSTR, const VARIANT *) override { return E_NOTIMPL; }
+    };
+
+    SpeechVoiceTearOff disp_{ this };
+public:
+    ~SpVoiceObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISpNotifySource_ || iid == IID_ISpEventSource_ || iid == IID_ISpVoice_) {
+            AddRef(); *out = static_cast<ISpVoice_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDispatch_ || iid == IID_ISpeechVoice_) {
+            AddRef(); *out = static_cast<ISpeechVoice_ *>(&disp_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetNotifySink(IUnknown *) override { return S_OK; }
+    HRESULT WINAPI SetNotifyWindowMessage(HANDLE, UINT, WPARAM, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetNotifyCallbackFunction(void *, WPARAM, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetNotifyCallbackInterface(IUnknown *, WPARAM, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetNotifyWin32Event() override { return S_OK; }
+    HRESULT WINAPI WaitForNotifyEvent(DWORD) override { return S_OK; }
+    HANDLE  WINAPI GetNotifyEventHandle() override { return nullptr; }
+    HRESULT WINAPI SetInterest(ULONGLONG ev, ULONGLONG q) override
+    {
+        pthread_mutex_lock(&mu_); interest_ = ev; queued_interest_ = q; pthread_mutex_unlock(&mu_); return S_OK;
+    }
+    HRESULT WINAPI GetEvents(ULONG, void *, ULONG *fetched) override
+    {
+        if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
+        if (fetched) *fetched = 0;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetInfo(SPEVENTSOURCEINFO_ *info) override
+    {
+        if (!info || !tt_mem_writable(info, sizeof(SPEVENTSOURCEINFO_))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        info->ullEventInterest = interest_; info->ullQueuedInterest = queued_interest_; info->ulCount = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutput(IUnknown *unk, BOOL) override
+    {
+        if (unk && !probe_com_ptr(unk)) return E_INVALIDARG;
+        ComBox<ISpObjectToken_> ntok, otok;
+        ComBox<ISpStreamFormat_> nstm, ostm;
+        if (unk) {
+            ISpObjectToken_ *t = nullptr;
+            ISpStreamFormat_ *s = nullptr;
+            if (unk->QueryInterface(IID_ISpObjectToken_, (void **)&t) >= 0 && t) ntok = adopt_com(t);
+            else if (unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s) >= 0 && s) nstm = adopt_com(s);
+        }
+        pthread_mutex_lock(&mu_);
+        otok = std::move(out_tok_); ostm = std::move(out_stream_);
+        out_tok_ = std::move(ntok); out_stream_ = std::move(nstm);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputObjectToken(ISpObjectToken_ **tok) override
+    {
+        if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = out_tok_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *tok = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI GetOutputStream(ISpStreamFormat_ **s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(ISpStreamFormat_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpStreamFormat_> b = out_stream_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *s = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Pause() override { return S_OK; }
+    HRESULT WINAPI Resume() override { return S_OK; }
+    HRESULT WINAPI SetVoice(ISpObjectToken_ *tok) override
+    {
+        if (tok && !probe_com_ptr(tok)) return E_INVALIDARG;
+        if (tok) tok->AddRef();
+        ComBox<ISpObjectToken_> nb = adopt_com(tok), old;
+        pthread_mutex_lock(&mu_); old = std::move(voice_tok_); voice_tok_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetVoice(ISpObjectToken_ **tok) override
+    {
+        if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = voice_tok_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *tok = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Speak(const WCHAR *pwcs, DWORD, ULONG *num) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(pwcs, &s, true)) return E_INVALIDARG;
+        if (num && !tt_mem_writable(num, sizeof(ULONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ULONG n = ++stream_num_; pthread_mutex_unlock(&mu_);
+        if (num) *num = n;
+        return S_OK;
+    }
+    HRESULT WINAPI SpeakStream(IStream_ *s, DWORD, ULONG *num) override
+    {
+        if (s && !probe_com_ptr(s)) return E_INVALIDARG;
+        if (num && !tt_mem_writable(num, sizeof(ULONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ULONG n = ++stream_num_; pthread_mutex_unlock(&mu_);
+        if (num) *num = n;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStatus(SPVOICESTATUS_ *st, WCHAR **bm) override
+    {
+        if (st && !tt_mem_writable(st, sizeof(SPVOICESTATUS_))) return E_POINTER;
+        if (bm && !tt_mem_writable(bm, sizeof(WCHAR *))) return E_POINTER;
+        if (bm) *bm = nullptr;
+        if (st) {
+            memset(st, 0, sizeof(*st));
+            pthread_mutex_lock(&mu_);
+            st->ulCurrentStream = stream_num_;
+            st->ulLastStreamQueued = stream_num_;
+            st->dwRunningState = 1; /* SPRS_DONE */
+            pthread_mutex_unlock(&mu_);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Skip(const WCHAR *t, LONG, ULONG *sk) override
+    {
+        std::u16string s; if (!safe_read_wstr(t, &s, true)) return E_INVALIDARG;
+        if (sk && !tt_mem_writable(sk, sizeof(ULONG))) return E_POINTER;
+        if (sk) *sk = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetPriority(DWORD p) override { pthread_mutex_lock(&mu_); priority_ = p; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetPriority(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *p = priority_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetAlertBoundary(DWORD b) override { pthread_mutex_lock(&mu_); alert_boundary_ = b; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetAlertBoundary(DWORD *b) override { if (!b || !tt_mem_writable(b, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *b = alert_boundary_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetRate(LONG r) override { pthread_mutex_lock(&mu_); rate_ = std::max<LONG>(-10, std::min<LONG>(10, r)); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetRate(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *r = rate_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetVolume(USHORT v) override { if (v > 100) return E_INVALIDARG; pthread_mutex_lock(&mu_); volume_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetVolume(USHORT *v) override { if (!v || !tt_mem_writable(v, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&mu_); *v = volume_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI WaitUntilDone(ULONG) override { return S_OK; }
+    HRESULT WINAPI SetSyncSpeakTimeout(ULONG t) override { pthread_mutex_lock(&mu_); sync_timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetSyncSpeakTimeout(ULONG *t) override { if (!t || !tt_mem_writable(t, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = sync_timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HANDLE  WINAPI SpeakCompleteEvent() override { return nullptr; }
+    HRESULT WINAPI IsUISupported(const WCHAR *, void *, ULONG, BOOL *s) override { if (!s || !tt_mem_writable(s, sizeof(BOOL))) return E_POINTER; *s = FALSE; return S_OK; }
+    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return E_NOTIMPL; }
+};
+
+class SpSharedRecognizerObj final : public tt::Com<SpSharedRecognizerObj, ISpRecognizer_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    DWORD reco_state_ = 1; /* SPRST_ACTIVE */
+    ComBox<ISpObjectToken_> reco_tok_;
+    ComBox<ISpObjectToken_> profile_tok_;
+    ComBox<ISpObjectToken_> in_tok_;
+    ComBox<ISpStreamFormat_> in_stream_;
+    std::vector<std::pair<std::u16string, LONG>> num_props_;
+    std::vector<std::pair<std::u16string, std::u16string>> str_props_;
+public:
+    ~SpSharedRecognizerObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISpProperties_ || iid == IID_ISpRecognizer_) {
+            AddRef(); *out = static_cast<ISpRecognizer_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetPropertyNum(const WCHAR *nm, LONG v) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, false)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        for (auto &p : num_props_) { if (ascii_ieq(p.first, k)) { p.second = v; pthread_mutex_unlock(&mu_); return S_OK; } }
+        num_props_.emplace_back(std::move(k), v);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetPropertyNum(const WCHAR *nm, LONG *v) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, false)) return E_INVALIDARG;
+        if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        for (const auto &p : num_props_) { if (ascii_ieq(p.first, k)) { *v = p.second; pthread_mutex_unlock(&mu_); return S_OK; } }
+        pthread_mutex_unlock(&mu_);
+        *v = 0; return S_FALSE;
+    }
+    HRESULT WINAPI SetPropertyString(const WCHAR *nm, const WCHAR *val) override
+    {
+        std::u16string k, s;
+        if (!safe_read_wstr(nm, &k, false) || !safe_read_wstr(val, &s, false)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        for (auto &p : str_props_) { if (ascii_ieq(p.first, k)) { p.second = std::move(s); pthread_mutex_unlock(&mu_); return S_OK; } }
+        str_props_.emplace_back(std::move(k), std::move(s));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetPropertyString(const WCHAR *nm, WCHAR **val) override
+    {
+        std::u16string k; if (!safe_read_wstr(nm, &k, false)) return E_INVALIDARG;
+        if (!val || !tt_mem_writable(val, sizeof(WCHAR *))) return E_POINTER;
+        *val = nullptr;
+        std::u16string s; bool found = false;
+        pthread_mutex_lock(&mu_);
+        for (const auto &p : str_props_) { if (ascii_ieq(p.first, k)) { s = p.second; found = true; break; } }
+        pthread_mutex_unlock(&mu_);
+        if (!found) return S_FALSE;
+        WCHAR *p = alloc_cotask_wstr(s);
+        if (!p) return E_OUTOFMEMORY;
+        *val = p; return S_OK;
+    }
+    HRESULT WINAPI SetRecognizer(ISpObjectToken_ *t) override
+    {
+        if (t && !probe_com_ptr(t)) return E_INVALIDARG;
+        if (t) t->AddRef();
+        ComBox<ISpObjectToken_> nb = adopt_com(t), old;
+        pthread_mutex_lock(&mu_); old = std::move(reco_tok_); reco_tok_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetRecognizer(ISpObjectToken_ **t) override
+    {
+        if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = reco_tok_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *t = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI SetInput(IUnknown *unk, BOOL) override
+    {
+        if (unk && !probe_com_ptr(unk)) return E_INVALIDARG;
+        ComBox<ISpObjectToken_> ntok, otok;
+        ComBox<ISpStreamFormat_> nstm, ostm;
+        if (unk) {
+            ISpObjectToken_ *t = nullptr; ISpStreamFormat_ *s = nullptr;
+            if (unk->QueryInterface(IID_ISpObjectToken_, (void **)&t) >= 0 && t) ntok = adopt_com(t);
+            else if (unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s) >= 0 && s) nstm = adopt_com(s);
+        }
+        pthread_mutex_lock(&mu_);
+        otok = std::move(in_tok_); ostm = std::move(in_stream_);
+        in_tok_ = std::move(ntok); in_stream_ = std::move(nstm);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputObjectToken(ISpObjectToken_ **t) override
+    {
+        if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = in_tok_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *t = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI GetInputStream(ISpStreamFormat_ **s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(ISpStreamFormat_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpStreamFormat_> b = in_stream_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *s = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI CreateRecoContext(IUnknown **c) override { if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER; *c = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetRecoProfile(ISpObjectToken_ **t) override
+    {
+        if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = profile_tok_; pthread_mutex_unlock(&mu_);
+        if (b && b->ptr) b->ptr->AddRef();
+        *t = b ? b->ptr : nullptr;
+        return b ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI SetRecoProfile(ISpObjectToken_ *t) override
+    {
+        if (t && !probe_com_ptr(t)) return E_INVALIDARG;
+        if (t) t->AddRef();
+        ComBox<ISpObjectToken_> nb = adopt_com(t), old;
+        pthread_mutex_lock(&mu_); old = std::move(profile_tok_); profile_tok_ = std::move(nb); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI IsSharedInstance() override { return S_OK; }
+    HRESULT WINAPI GetRecoState(DWORD *s) override { if (!s || !tt_mem_writable(s, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *s = reco_state_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetRecoState(DWORD s) override { pthread_mutex_lock(&mu_); reco_state_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetStatus(SPRECOGNIZERSTATUS_ *st) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof(SPRECOGNIZERSTATUS_))) return E_POINTER;
+        memset(st, 0, sizeof(*st));
+        st->cLangIDs = 1;
+        st->aLangID[0] = 0x0409;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFormat(DWORD, GUID *fmt, WAVEFORMATEX_ **w) override
+    {
+        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !w || !tt_mem_writable(w, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
+        *fmt = SPDFID_WaveFormatEx_;
+        WAVEFORMATEX_ *c = (WAVEFORMATEX_ *)tt_heap_alloc(sizeof(WAVEFORMATEX_), false);
+        if (!c) { *w = nullptr; return E_OUTOFMEMORY; }
+        *c = default_pcm_wfx();
+        *w = c;
+        return S_OK;
+    }
+    HRESULT WINAPI IsUISupported(const WCHAR *, void *, ULONG, BOOL *s) override { if (!s || !tt_mem_writable(s, sizeof(BOOL))) return E_POINTER; *s = FALSE; return S_OK; }
+    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI EmulateRecognition(IUnknown *) override { return S_OK; }
+};
+
+class TTSEngineComObj final : public tt::Com<TTSEngineComObj, ISpTTSEngine_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ComBox<ISpObjectToken_> token_;
+
+    class WithTokTearOff final : public ISpObjectWithToken_ {
+        TTSEngineComObj *p_;
+    public:
+        explicit WithTokTearOff(TTSEngineComObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI SetObjectToken(ISpObjectToken_ *tok) override
+        {
+            if (tok && !probe_com_ptr(tok)) return E_INVALIDARG;
+            if (tok) tok->AddRef();
+            ComBox<ISpObjectToken_> nb = adopt_com(tok), old;
+            pthread_mutex_lock(&p_->mu_); old = std::move(p_->token_); p_->token_ = std::move(nb); pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetObjectToken(ISpObjectToken_ **tok) override
+        {
+            if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_); ComBox<ISpObjectToken_> b = p_->token_; pthread_mutex_unlock(&p_->mu_);
+            if (b && b->ptr) b->ptr->AddRef();
+            *tok = b ? b->ptr : nullptr;
+            return b ? S_OK : S_FALSE;
+        }
+    };
+
+    WithTokTearOff with_tok_{ this };
+public:
+    ~TTSEngineComObj() { pthread_mutex_destroy(&mu_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ISpTTSEngine_) {
+            AddRef(); *out = static_cast<ISpTTSEngine_ *>(this); return S_OK;
+        }
+        if (iid == IID_ISpObjectWithToken_) {
+            AddRef(); *out = static_cast<ISpObjectWithToken_ *>(&with_tok_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Speak(DWORD, const GUID &fmt, const WAVEFORMATEX_ *, const void *, IUnknown *site) override
+    {
+        if (!tt_mem_readable(&fmt, sizeof(GUID))) return E_INVALIDARG;
+        if (!site || !probe_com_ptr(site)) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputFormat(const GUID *, const WAVEFORMATEX_ *, GUID *outFmt, WAVEFORMATEX_ **outWfx) override
+    {
+        if (!outFmt || !tt_mem_writable(outFmt, sizeof(GUID)) || !outWfx || !tt_mem_writable(outWfx, sizeof(WAVEFORMATEX_ *)))
+            return E_POINTER;
+        *outFmt = SPDFID_WaveFormatEx_;
+        WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)tt_heap_alloc(sizeof(WAVEFORMATEX_), false);
+        if (!w) { *outWfx = nullptr; return E_OUTOFMEMORY; }
+        *w = default_pcm_wfx();
+        *outWfx = w;
+        return S_OK;
+    }
+};
+
+/* ================================================================== 15. dx8vb (D3DX8, DirectX8) */
+
+struct ID3DX8_ : IUnknown {
+    virtual HRESULT WINAPI CreateFont(IUnknown *, LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI DrawText(IUnknown *, LONG, BSTR, RECT_ *, LONG) = 0;
+    virtual HRESULT WINAPI GetFVFVertexSize(LONG fvf, LONG *size) = 0;
+    virtual HRESULT WINAPI AssembleShaderFromFile(BSTR, LONG, BSTR *, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI AssembleShader(BSTR, LONG, IUnknown **, BSTR *, IUnknown **) = 0;
+    virtual HRESULT WINAPI GetErrorString(LONG hr, BSTR *retStr) = 0;
+    virtual HRESULT WINAPI LoadSurfaceFromFile(IUnknown *, void *, void *, BSTR, void *, LONG, LONG, void *) = 0;
+    virtual HRESULT WINAPI LoadSurfaceFromFileInMemory(IUnknown *, void *, void *, void *, LONG, void *, LONG, LONG, void *) = 0;
+    virtual HRESULT WINAPI LoadSurfaceFromSurface(IUnknown *, void *, void *, IUnknown *, void *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI LoadSurfaceFromMemory(IUnknown *, void *, void *, void *, DWORD, LONG, void *, RECT_ *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI CheckTextureRequirements(IUnknown *, LONG *, LONG *, LONG *, LONG, DWORD *, DWORD) = 0;
+    virtual HRESULT WINAPI CreateTexture(IUnknown *, LONG, LONG, LONG, LONG, DWORD, DWORD, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromResource(IUnknown *, LONG, BSTR, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromFile(IUnknown *, BSTR, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromFileEx(IUnknown *, BSTR, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromFileInMemory(IUnknown *, void *, LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromFileInMemoryEx(IUnknown *, void *, LONG, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **) = 0;
+    virtual HRESULT WINAPI FilterTexture(IUnknown *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI CheckCubeTextureRequirements(IUnknown *, LONG *, LONG *, LONG, DWORD *, DWORD) = 0;
+    virtual HRESULT WINAPI CreateCubeTexture(IUnknown *, LONG, LONG, LONG, DWORD, DWORD, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateCubeTextureFromFile(IUnknown *, BSTR, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateCubeTextureFromFileEx(IUnknown *, BSTR, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateCubeTextureFromFileInMemory(IUnknown *, void *, LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateCubeTextureFromFileInMemoryEx(IUnknown *, void *, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **) = 0;
+    virtual HRESULT WINAPI FilterCubeTexture(IUnknown *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI CheckVolumeTextureRequirements(IUnknown *, LONG *, LONG *, LONG *, LONG *, LONG, DWORD *, DWORD) = 0;
+    virtual HRESULT WINAPI CreateTextureFromResourceEx(IUnknown *, LONG, BSTR, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateVolumeTexture(IUnknown *, LONG, LONG, LONG, LONG, LONG, DWORD, DWORD, IUnknown **) = 0;
+    virtual HRESULT WINAPI FilterVolumeTexture(IUnknown *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI LoadSurfaceFromResource(IUnknown *, void *, void *, LONG, BSTR, void *, LONG, LONG, void *) = 0;
+    virtual HRESULT WINAPI LoadVolumeFromVolume(IUnknown *, void *, void *, IUnknown *, void *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI LoadVolumeFromMemory(IUnknown *, void *, void *, void *, LONG, LONG, LONG, void *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI CreateMesh(LONG, LONG, LONG, void *, IUnknown *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateMeshFVF(LONG, LONG, LONG, LONG, IUnknown *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateSPMesh(IUnknown *, void *, void *, void *, IUnknown **) = 0;
+    virtual HRESULT WINAPI GeneratePMesh(IUnknown *, void *, void *, void *, LONG, LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI SimplifyMesh(IUnknown *, void *, void *, void *, LONG, LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI ComputeBoundingSphere(void *, LONG, LONG, void *, float *) = 0;
+    virtual HRESULT WINAPI ComputeBoundingBox(void *, LONG, LONG, void *, void *) = 0;
+    virtual HRESULT WINAPI ComputeNormals(IUnknown *) = 0;
+    virtual HRESULT WINAPI DeclaratorFromFVF(LONG, void *) = 0;
+    virtual HRESULT WINAPI FVFFromDeclarator(void *, LONG *) = 0;
+    virtual HRESULT WINAPI CreateBuffer(LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI LoadMeshFromX(BSTR, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **) = 0;
+    virtual HRESULT WINAPI SaveMeshToX(BSTR, IUnknown *, void *, void *, LONG, LONG) = 0;
+    virtual HRESULT WINAPI LoadMeshFromXof(IUnknown *, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **) = 0;
+    virtual HRESULT WINAPI TessellateNPatches(IUnknown *, void *, float, VARIANT_BOOL, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI BufferGetMaterial(IUnknown *, LONG, void *) = 0;
+    virtual HRESULT WINAPI BufferGetTextureName(IUnknown *, LONG, BSTR *) = 0;
+    virtual HRESULT WINAPI BufferGetData(IUnknown *, LONG, LONG, LONG, void *) = 0;
+    virtual HRESULT WINAPI BufferSetData(IUnknown *, LONG, LONG, LONG, void *) = 0;
+    virtual HRESULT WINAPI Intersect(IUnknown *, void *, void *, LONG *, LONG *, float *, float *, float *, LONG *, IUnknown **) = 0;
+    virtual HRESULT WINAPI SphereBoundProbe(void *, float, void *, void *, VARIANT_BOOL *) = 0;
+    virtual HRESULT WINAPI ComputeBoundingSphereFromMesh(IUnknown *, void *, float *) = 0;
+    virtual HRESULT WINAPI ComputeBoundingBoxFromMesh(IUnknown *, void *, void *) = 0;
+    virtual HRESULT WINAPI CreateSkinMesh(LONG, LONG, LONG, LONG, void *, IUnknown *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateSkinMeshFVF(LONG, LONG, LONG, LONG, LONG, IUnknown *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateSkinMeshFromMesh(IUnknown *, LONG, IUnknown **) = 0;
+    virtual HRESULT WINAPI LoadSkinMeshFromXof(IUnknown *, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreatePolygon(IUnknown *, float, LONG, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateBox(IUnknown *, float, float, float, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateCylinder(IUnknown *, float, float, float, LONG, LONG, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateSphere(IUnknown *, float, LONG, LONG, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTorus(IUnknown *, float, float, LONG, LONG, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateTeapot(IUnknown *, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateText(IUnknown *, LONG, BSTR, float, float, IUnknown **, IUnknown **, void *) = 0;
+    virtual HRESULT WINAPI BufferGetBoneName(IUnknown *, LONG, BSTR *) = 0;
+    virtual HRESULT WINAPI CreateSprite(IUnknown *, IUnknown **) = 0;
+    virtual HRESULT WINAPI CreateRenderToSurface(IUnknown *, LONG, LONG, DWORD, LONG, DWORD, IUnknown **) = 0;
+    virtual HRESULT WINAPI CleanMesh(IUnknown *, void *, BSTR *, IUnknown **, IUnknown **) = 0;
+    virtual HRESULT WINAPI ValidMesh(IUnknown *, void *, BSTR *, VARIANT_BOOL *) = 0;
+    virtual HRESULT WINAPI BoxBoundProbe(void *, void *, void *, void *, VARIANT_BOOL *) = 0;
+    virtual HRESULT WINAPI SavePMeshToFile(BSTR, IUnknown *, void *, LONG) = 0;
+    virtual HRESULT WINAPI LoadPMeshFromFile(BSTR, LONG, IUnknown *, IUnknown **, LONG *, IUnknown **) = 0;
+    virtual HRESULT WINAPI BufferGetBoneCombo(IUnknown *, LONG, void *) = 0;
+    virtual HRESULT WINAPI BufferGetBoneComboBoneIds(IUnknown *, LONG, LONG, void *) = 0;
+    virtual HRESULT WINAPI SaveSurfaceToFile(BSTR, DWORD, IUnknown *, void *, RECT_ *) = 0;
+    virtual HRESULT WINAPI SaveVolumeToFile(BSTR, DWORD, IUnknown *, void *, void *) = 0;
+    virtual HRESULT WINAPI SaveTextureToFile(BSTR, DWORD, IUnknown *, void *) = 0;
+};
+
+struct IDirectX8_ : IUnknown {
+    virtual HRESULT WINAPI DirectSoundCreate(BSTR guid, IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectSoundCaptureCreate(BSTR guid, IUnknown **ret) = 0;
+    virtual HRESULT WINAPI GetDSEnum(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI GetDSCaptureEnum(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectInputCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectMusicLoaderCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectMusicComposerCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectMusicPerformanceCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI CreateEvent(IUnknown *event, LONG *h) = 0;
+    virtual HRESULT WINAPI SetEvent(LONG eventid) = 0;
+    virtual HRESULT WINAPI DestroyEvent(LONG eventid) = 0;
+    virtual HRESULT WINAPI CreateNewGuid(BSTR *retGuid) = 0;
+    virtual HRESULT WINAPI DirectPlayVoiceClientCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayVoiceServerCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayVoiceTestCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectXFileCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayPeerCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayServerCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayClientCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayAddressCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI Direct3DCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayLobbyClientCreate(IUnknown **ret) = 0;
+    virtual HRESULT WINAPI DirectPlayLobbiedApplicationCreate(IUnknown **ret) = 0;
+};
+
+class D3DX8Obj final : public tt::Com<D3DX8Obj, ID3DX8_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_ID3DX8_) {
+            AddRef(); *out = static_cast<ID3DX8_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI CreateFont(IUnknown *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DrawText(IUnknown *, LONG, BSTR, RECT_ *, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetFVFVertexSize(LONG fvf, LONG *size) override
+    {
+        if (!size || !tt_mem_writable(size, sizeof(LONG))) return E_POINTER;
+        DWORD u = (DWORD)fvf;
+        DWORD sz = 0;
+        DWORD pos = u & 0x0Eu;
+        if (pos == 0x02u) sz += 12;
+        else if (pos == 0x04u) sz += 16;
+        else if (pos == 0x06u) sz += 16;
+        else if (pos == 0x08u) sz += 20;
+        else if (pos == 0x0Au) sz += 24;
+        else if (pos == 0x0Cu) sz += 28;
+        else if (pos == 0x0Eu) sz += 32;
+        if (u & 0x010u) sz += 12; /* NORMAL */
+        if (u & 0x020u) sz += 4;  /* PSIZE */
+        if (u & 0x040u) sz += 4;  /* DIFFUSE */
+        if (u & 0x080u) sz += 4;  /* SPECULAR */
+        DWORD tex_count = (u & 0x0F00u) >> 8;
+        for (DWORD i = 0; i < tex_count && i < 8; i++) {
+            DWORD fmt = (u >> (16 + i * 2)) & 0x3u;
+            if (fmt == 0) sz += 8;      /* 2 floats */
+            else if (fmt == 1) sz += 12; /* 3 floats */
+            else if (fmt == 2) sz += 16; /* 4 floats */
+            else sz += 4;                /* 1 float */
+        }
+        *size = (LONG)sz;
+        return S_OK;
+    }
+    HRESULT WINAPI AssembleShaderFromFile(BSTR, LONG, BSTR *, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AssembleShader(BSTR, LONG, IUnknown **, BSTR *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetErrorString(LONG hr, BSTR *retStr) override
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "0x%08X", (unsigned int)hr);
+        return copy_bstr_out(ascii_to_u16(buf), retStr);
+    }
+    HRESULT WINAPI LoadSurfaceFromFile(IUnknown *, void *, void *, BSTR, void *, LONG, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadSurfaceFromFileInMemory(IUnknown *, void *, void *, void *, LONG, void *, LONG, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadSurfaceFromSurface(IUnknown *, void *, void *, IUnknown *, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadSurfaceFromMemory(IUnknown *, void *, void *, void *, DWORD, LONG, void *, RECT_ *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI CheckTextureRequirements(IUnknown *, LONG *, LONG *, LONG *, LONG, DWORD *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateTexture(IUnknown *, LONG, LONG, LONG, LONG, DWORD, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextureFromResource(IUnknown *, LONG, BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextureFromFile(IUnknown *, BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextureFromFileEx(IUnknown *, BSTR, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextureFromFileInMemory(IUnknown *, void *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextureFromFileInMemoryEx(IUnknown *, void *, LONG, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI FilterTexture(IUnknown *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI CheckCubeTextureRequirements(IUnknown *, LONG *, LONG *, LONG, DWORD *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateCubeTexture(IUnknown *, LONG, LONG, LONG, DWORD, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateCubeTextureFromFile(IUnknown *, BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateCubeTextureFromFileEx(IUnknown *, BSTR, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateCubeTextureFromFileInMemory(IUnknown *, void *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateCubeTextureFromFileInMemoryEx(IUnknown *, void *, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI FilterCubeTexture(IUnknown *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI CheckVolumeTextureRequirements(IUnknown *, LONG *, LONG *, LONG *, LONG *, LONG, DWORD *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextureFromResourceEx(IUnknown *, LONG, BSTR, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateVolumeTexture(IUnknown *, LONG, LONG, LONG, LONG, LONG, DWORD, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI FilterVolumeTexture(IUnknown *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadSurfaceFromResource(IUnknown *, void *, void *, LONG, BSTR, void *, LONG, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadVolumeFromVolume(IUnknown *, void *, void *, IUnknown *, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadVolumeFromMemory(IUnknown *, void *, void *, void *, LONG, LONG, LONG, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateMesh(LONG, LONG, LONG, void *, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateMeshFVF(LONG, LONG, LONG, LONG, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateSPMesh(IUnknown *, void *, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GeneratePMesh(IUnknown *, void *, void *, void *, LONG, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SimplifyMesh(IUnknown *, void *, void *, void *, LONG, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ComputeBoundingSphere(void *, LONG, LONG, void *, float *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ComputeBoundingBox(void *, LONG, LONG, void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ComputeNormals(IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeclaratorFromFVF(LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI FVFFromDeclarator(void *, LONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateBuffer(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI LoadMeshFromX(BSTR, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SaveMeshToX(BSTR, IUnknown *, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadMeshFromXof(IUnknown *, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI TessellateNPatches(IUnknown *, void *, float, VARIANT_BOOL, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BufferGetMaterial(IUnknown *, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BufferGetTextureName(IUnknown *, LONG, BSTR *r) override { if (r && tt_mem_writable(r, sizeof(BSTR))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BufferGetData(IUnknown *, LONG, LONG, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BufferSetData(IUnknown *, LONG, LONG, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Intersect(IUnknown *, void *, void *, LONG *, LONG *, float *, float *, float *, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SphereBoundProbe(void *, float, void *, void *, VARIANT_BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ComputeBoundingSphereFromMesh(IUnknown *, void *, float *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ComputeBoundingBoxFromMesh(IUnknown *, void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateSkinMesh(LONG, LONG, LONG, LONG, void *, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateSkinMeshFVF(LONG, LONG, LONG, LONG, LONG, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateSkinMeshFromMesh(IUnknown *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI LoadSkinMeshFromXof(IUnknown *, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreatePolygon(IUnknown *, float, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateBox(IUnknown *, float, float, float, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateCylinder(IUnknown *, float, float, float, LONG, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateSphere(IUnknown *, float, LONG, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTorus(IUnknown *, float, float, LONG, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTeapot(IUnknown *, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateText(IUnknown *, LONG, BSTR, float, float, IUnknown **r, IUnknown **, void *) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BufferGetBoneName(IUnknown *, LONG, BSTR *r) override { if (r && tt_mem_writable(r, sizeof(BSTR))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateSprite(IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateRenderToSurface(IUnknown *, LONG, LONG, DWORD, LONG, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CleanMesh(IUnknown *, void *, BSTR *, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ValidMesh(IUnknown *, void *, BSTR *, VARIANT_BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BoxBoundProbe(void *, void *, void *, void *, VARIANT_BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SavePMeshToFile(BSTR, IUnknown *, void *, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadPMeshFromFile(BSTR, LONG, IUnknown *, IUnknown **, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BufferGetBoneCombo(IUnknown *, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BufferGetBoneComboBoneIds(IUnknown *, LONG, LONG, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SaveSurfaceToFile(BSTR, DWORD, IUnknown *, void *, RECT_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SaveVolumeToFile(BSTR, DWORD, IUnknown *, void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SaveTextureToFile(BSTR, DWORD, IUnknown *, void *) override { return E_NOTIMPL; }
+};
+
+class DirectX8Obj final : public tt::Com<DirectX8Obj, IDirectX8_> {
+    LONG next_ev_ = 1;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown || iid == IID_IDirectX8_) {
+            AddRef(); *out = static_cast<IDirectX8_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI DirectSoundCreate(BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectSoundCaptureCreate(BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDSEnum(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDSCaptureEnum(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectInputCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectMusicLoaderCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectMusicComposerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectMusicPerformanceCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateEvent(IUnknown *, LONG *h) override
+    {
+        if (!h || !tt_mem_writable(h, sizeof(LONG))) return E_POINTER;
+        *h = __atomic_fetch_add(&next_ev_, 1, __ATOMIC_RELAXED);
+        return S_OK;
+    }
+    HRESULT WINAPI SetEvent(LONG) override { return S_OK; }
+    HRESULT WINAPI DestroyEvent(LONG) override { return S_OK; }
+    HRESULT WINAPI CreateNewGuid(BSTR *retGuid) override
+    {
+        GUID g = make_unique_guid();
+        char buf[64];
+        snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                 (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+                 (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
+                 (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
+        return copy_bstr_out(ascii_to_u16(buf), retGuid);
+    }
+    HRESULT WINAPI DirectPlayVoiceClientCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayVoiceServerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayVoiceTestCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectXFileCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayPeerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayServerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayClientCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayAddressCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Direct3DCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayLobbyClientCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayLobbiedApplicationCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+};
+
+/* ================================================================== 16. Factories & 46 TT_COM_CLASS registrations */
+
+template <typename Obj, typename... Args>
+static HRESULT create_com_obj(const GUID &iid, void **out, Args &&...args)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi_args(iid, out, &hr)) return hr;
+    auto *o = new (std::nothrow) Obj(std::forward<Args>(args)...);
+    if (!o) return E_OUTOFMEMORY;
+    hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+
+/* dxdiagn (1) */
+static HRESULT create_dxdiag_provider(const GUID &i, void **o) { return create_com_obj<DxDiagProviderObj>(i, o); }
+
+/* gameux (2) */
+static HRESULT create_game_explorer(const GUID &i, void **o) { return create_com_obj<GameExplorerObj>(i, o); }
+static HRESULT create_game_statistics(const GUID &i, void **o) { return create_com_obj<GameStatisticsMgrObj>(i, o); }
+
+/* wuapi (5) */
+static HRESULT create_auto_updates(const GUID &i, void **o) { return create_com_obj<AutomaticUpdatesObj>(i, o); }
+static HRESULT create_sys_info(const GUID &i, void **o) { return create_com_obj<SystemInformationObj>(i, o); }
+static HRESULT create_upd_installer(const GUID &i, void **o) { return create_com_obj<UpdateInstallerObj>(i, o); }
+static HRESULT create_upd_session(const GUID &i, void **o) { return create_com_obj<UpdateSessionObj>(i, o); }
+static HRESULT create_wua_info(const GUID &i, void **o) { return create_com_obj<WindowsUpdateAgentInfoObj>(i, o); }
+
+/* msado15 (6) */
+static HRESULT create_ado_command(const GUID &i, void **o) { return create_com_obj<ADOCommandObj>(i, o); }
+static HRESULT create_ado_connection(const GUID &i, void **o) { return create_com_obj<ADOConnectionObj>(i, o); }
+static HRESULT create_ado_parameter(const GUID &i, void **o) { return create_com_obj<ADOParameterObj>(i, o); }
+static HRESULT create_ado_record(const GUID &i, void **o) { return create_com_obj<ADORecordObj>(i, o); }
+static HRESULT create_ado_recordset(const GUID &i, void **o) { return create_com_obj<ADORecordsetObj>(i, o); }
+static HRESULT create_ado_stream(const GUID &i, void **o) { return create_com_obj<ADOStreamObj>(i, o); }
+
+/* oledb32 (5) */
+static HRESULT create_datalinks(const GUID &i, void **o) { return create_com_obj<DataLinksObj>(i, o); }
+static HRESULT create_msdainit(const GUID &i, void **o) { return create_com_obj<DataInitializeObj>(i, o); }
+static HRESULT create_oledb_conv(const GUID &i, void **o) { return create_com_obj<DataConvertObj>(i, o); }
+static HRESULT create_oledb_errinfo(const GUID &i, void **o) { return create_com_obj<ExtendedErrorInfoObj>(i, o); }
+static HRESULT create_oledb_rowpos(const GUID &i, void **o) { return create_com_obj<RowPositionObj>(i, o); }
+
+/* msdasql (2) */
+static HRESULT create_msdasql(const GUID &i, void **o) { return create_com_obj<MsdasqlObj>(i, o); }
+static HRESULT create_msdasql_enum(const GUID &i, void **o) { return create_com_obj<MsdasqlEnumeratorObj>(i, o); }
+
+/* dhtmled.ocx (2) */
+static HRESULT create_dhtmledit(const GUID &i, void **o) { return create_com_obj<DHTMLEditObj>(i, o, true); }
+static HRESULT create_dhtmlsafe(const GUID &i, void **o) { return create_com_obj<DHTMLEditObj>(i, o, false); }
+
+/* msvdsp (2) & mfwmaaec (1) */
+static HRESULT create_color_ctrl_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 1u, 1u); }
+static HRESULT create_fps_conv_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 1u, 1u); }
+static HRESULT create_wma_aec_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 2u, 1u); }
+
+/* msttsengine (1), objsel (1), rtscom (1), msident (1), dsuiext (1), mmcndmgr (1) */
+static HRESULT create_tts_engine(const GUID &i, void **o) { return create_com_obj<TTSEngineComObj>(i, o); }
+static HRESULT create_ds_picker(const GUID &i, void **o) { return create_com_obj<DsObjectPickerObj>(i, o); }
+static HRESULT create_rts(const GUID &i, void **o) { return create_com_obj<RealTimeStylusObj>(i, o); }
+static HRESULT create_uid_mgr(const GUID &i, void **o) { return create_com_obj<UserIdentityManagerObj>(i, o); }
+static HRESULT create_disp_spec(const GUID &i, void **o) { return create_com_obj<DisplaySpecifierObj>(i, o); }
+static HRESULT create_mmc_ver(const GUID &i, void **o) { return create_com_obj<MMCVersionInfoObj>(i, o); }
+
+/* sapi (12) */
+static HRESULT create_sp_datakey(const GUID &i, void **o) { return create_com_obj<SpDataKeyObj>(i, o); }
+static HRESULT create_sp_filestream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, true); }
+static HRESULT create_sp_mmaudio_enum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
+static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o); }
+static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o); }
+static HRESULT create_sp_obj_token(const GUID &i, void **o) { return create_com_obj<SpObjectTokenObj>(i, o); }
+static HRESULT create_sp_obj_tokcat(const GUID &i, void **o) { return create_com_obj<SpObjectTokenCategoryObj>(i, o); }
+static HRESULT create_sp_obj_tokenum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
+static HRESULT create_sp_res_mgr(const GUID &i, void **o) { return create_com_obj<SpResourceManagerObj>(i, o); }
+static HRESULT create_sp_shared_reco(const GUID &i, void **o) { return create_com_obj<SpSharedRecognizerObj>(i, o); }
+static HRESULT create_sp_stream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, false); }
+static HRESULT create_sp_voice(const GUID &i, void **o) { return create_com_obj<SpVoiceObj>(i, o); }
+
+/* dx8vb (2) */
+static HRESULT create_d3dx8(const GUID &i, void **o) { return create_com_obj<D3DX8Obj>(i, o); }
+static HRESULT create_directx8(const GUID &i, void **o) { return create_com_obj<DirectX8Obj>(i, o); }
+
+TT_COM_CLASS(p4_DxDiagProvider,           CLSID_DxDiagProvider_,          create_dxdiag_provider)
+TT_COM_CLASS(p4_GameExplorer,             CLSID_GameExplorer_,            create_game_explorer)
+TT_COM_CLASS(p4_GameStatistics,           CLSID_GameStatistics_,          create_game_statistics)
+TT_COM_CLASS(p4_AutomaticUpdates,         CLSID_AutomaticUpdates_,        create_auto_updates)
+TT_COM_CLASS(p4_SystemInformation,        CLSID_SystemInformation_,       create_sys_info)
+TT_COM_CLASS(p4_UpdateInstaller,          CLSID_UpdateInstaller_,         create_upd_installer)
+TT_COM_CLASS(p4_UpdateSession,            CLSID_UpdateSession_,           create_upd_session)
+TT_COM_CLASS(p4_WindowsUpdateAgentInfo,   CLSID_WindowsUpdateAgentInfo_,  create_wua_info)
+TT_COM_CLASS(p4_ADOCommand,               CLSID_ADOCommand_,              create_ado_command)
+TT_COM_CLASS(p4_ADOConnection,            CLSID_ADOConnection_,           create_ado_connection)
+TT_COM_CLASS(p4_ADOParameter,             CLSID_ADOParameter_,            create_ado_parameter)
+TT_COM_CLASS(p4_ADORecord,                CLSID_ADORecord_,               create_ado_record)
+TT_COM_CLASS(p4_ADORecordset,             CLSID_ADORecordset_,            create_ado_recordset)
+TT_COM_CLASS(p4_ADOStream,                CLSID_ADOStream_,               create_ado_stream)
+TT_COM_CLASS(p4_DataLinks,                CLSID_DataLinks_,               create_datalinks)
+TT_COM_CLASS(p4_MSDAINITIALIZE,           CLSID_MSDAINITIALIZE_,          create_msdainit)
+TT_COM_CLASS(p4_OLEDB_CONVERSIONLIBRARY,  CLSID_OLEDB_CONVERSIONLIB_,     create_oledb_conv)
+TT_COM_CLASS(p4_OLEDB_EXTENDEDERRORINFO,  CLSID_OLEDB_EXTENDEDERRINFO_,   create_oledb_errinfo)
+TT_COM_CLASS(p4_OLEDB_ROWPOSITIONLIBRARY, CLSID_OLEDB_ROWPOSITIONLIB_,    create_oledb_rowpos)
+TT_COM_CLASS(p4_MSDASQL,                  CLSID_MSDASQL_,                 create_msdasql)
+TT_COM_CLASS(p4_MSDASQLEnumerator,        CLSID_MSDASQLEnumerator_,       create_msdasql_enum)
+TT_COM_CLASS(p4_DHTMLEdit,                CLSID_DHTMLEdit_,               create_dhtmledit)
+TT_COM_CLASS(p4_DHTMLSafe,                CLSID_DHTMLSafe_,               create_dhtmlsafe)
+TT_COM_CLASS(p4_CColorControlDmo,         CLSID_CColorControlDmo_,        create_color_ctrl_dmo)
+TT_COM_CLASS(p4_CFrameRateConvertDmo,     CLSID_CFrameRateConvertDmo_,    create_fps_conv_dmo)
+TT_COM_CLASS(p4_CWMAudioAEC,              CLSID_CWMAudioAEC_,             create_wma_aec_dmo)
+TT_COM_CLASS(p4_TTSEngineCom,             CLSID_TTSEngineCom_,            create_tts_engine)
+TT_COM_CLASS(p4_DsObjectPicker,           CLSID_DsObjectPicker_,          create_ds_picker)
+TT_COM_CLASS(p4_RealTimeStylus,           CLSID_RealTimeStylus_,          create_rts)
+TT_COM_CLASS(p4_UserIdentityManager,      CLSID_UserIdentityManager_,     create_uid_mgr)
+TT_COM_CLASS(p4_DisplaySpecifier,         CLSID_DisplaySpecifier_,        create_disp_spec)
+TT_COM_CLASS(p4_MMCVersionInfo,           CLSID_MMCVersionInfo_,          create_mmc_ver)
+TT_COM_CLASS(p4_SpDataKey,                CLSID_SpDataKey_,               create_sp_datakey)
+TT_COM_CLASS(p4_SpFileStream,             CLSID_SpFileStream_,            create_sp_filestream)
+TT_COM_CLASS(p4_SpMMAudioEnum,            CLSID_SpMMAudioEnum_,           create_sp_mmaudio_enum)
+TT_COM_CLASS(p4_SpMMAudioIn,              CLSID_SpMMAudioIn_,             create_sp_mmaudio_in)
+TT_COM_CLASS(p4_SpMMAudioOut,             CLSID_SpMMAudioOut_,            create_sp_mmaudio_out)
+TT_COM_CLASS(p4_SpObjectToken,            CLSID_SpObjectToken_,           create_sp_obj_token)
+TT_COM_CLASS(p4_SpObjectTokenCategory,    CLSID_SpObjectTokenCategory_,   create_sp_obj_tokcat)
+TT_COM_CLASS(p4_SpObjectTokenEnum,        CLSID_SpObjectTokenEnum_,       create_sp_obj_tokenum)
+TT_COM_CLASS(p4_SpResourceManager,        CLSID_SpResourceManager_,       create_sp_res_mgr)
+TT_COM_CLASS(p4_SpSharedRecognizer,       CLSID_SpSharedRecognizer_,      create_sp_shared_reco)
+TT_COM_CLASS(p4_SpStream,                 CLSID_SpStream_,                create_sp_stream)
+TT_COM_CLASS(p4_SpVoice,                  CLSID_SpVoice_,                 create_sp_voice)
+TT_COM_CLASS(p4_D3DX8,                    CLSID_D3DX8_,                   create_d3dx8)
+TT_COM_CLASS(p4_DirectX8,                 CLSID_DirectX8_,                create_directx8)
+
+__attribute__((constructor))
+static void register_p4_com_progids()
+{
+    tt_com_register_progid("DxDiag.DxDiagProvider",           &CLSID_DxDiagProvider_);
+    tt_com_register_progid("DxDiag.DxDiagProvider.1",         &CLSID_DxDiagProvider_);
+    tt_com_register_progid("gameux.GameExplorer",             &CLSID_GameExplorer_);
+    tt_com_register_progid("gameux.GameExplorer.1",           &CLSID_GameExplorer_);
+    tt_com_register_progid("gameux.GameStatistics",           &CLSID_GameStatistics_);
+    tt_com_register_progid("gameux.GameStatistics.1",         &CLSID_GameStatistics_);
+    tt_com_register_progid("Microsoft.Update.AutoUpdate",     &CLSID_AutomaticUpdates_);
+    tt_com_register_progid("Microsoft.Update.AutoUpdate.1",   &CLSID_AutomaticUpdates_);
+    tt_com_register_progid("Microsoft.Update.SystemInfo",     &CLSID_SystemInformation_);
+    tt_com_register_progid("Microsoft.Update.SystemInfo.1",   &CLSID_SystemInformation_);
+    tt_com_register_progid("Microsoft.Update.Installer",      &CLSID_UpdateInstaller_);
+    tt_com_register_progid("Microsoft.Update.Installer.1",    &CLSID_UpdateInstaller_);
+    tt_com_register_progid("Microsoft.Update.Session",        &CLSID_UpdateSession_);
+    tt_com_register_progid("Microsoft.Update.Session.1",      &CLSID_UpdateSession_);
+    tt_com_register_progid("Microsoft.Update.AgentInfo",      &CLSID_WindowsUpdateAgentInfo_);
+    tt_com_register_progid("Microsoft.Update.AgentInfo.1",    &CLSID_WindowsUpdateAgentInfo_);
+    tt_com_register_progid("ADODB.Command",                   &CLSID_ADOCommand_);
+    tt_com_register_progid("ADODB.Command.6.0",               &CLSID_ADOCommand_);
+    tt_com_register_progid("ADODB.Connection",                &CLSID_ADOConnection_);
+    tt_com_register_progid("ADODB.Connection.6.0",            &CLSID_ADOConnection_);
+    tt_com_register_progid("ADODB.Parameter",                 &CLSID_ADOParameter_);
+    tt_com_register_progid("ADODB.Record",                    &CLSID_ADORecord_);
+    tt_com_register_progid("ADODB.Recordset",                 &CLSID_ADORecordset_);
+    tt_com_register_progid("ADODB.Recordset.6.0",             &CLSID_ADORecordset_);
+    tt_com_register_progid("ADODB.Stream",                    &CLSID_ADOStream_);
+    tt_com_register_progid("ADODB.Stream.6.0",                &CLSID_ADOStream_);
+    tt_com_register_progid("DataLinks",                       &CLSID_DataLinks_);
+    tt_com_register_progid("MSDASC.MSDAINITIALIZE",           &CLSID_MSDAINITIALIZE_);
+    tt_com_register_progid("MSDASC.MSDAINITIALIZE.1",         &CLSID_MSDAINITIALIZE_);
+    tt_com_register_progid("MSDADC",                          &CLSID_OLEDB_CONVERSIONLIB_);
+    tt_com_register_progid("MSDADC.1",                        &CLSID_OLEDB_CONVERSIONLIB_);
+    tt_com_register_progid("MSDAER",                          &CLSID_OLEDB_EXTENDEDERRINFO_);
+    tt_com_register_progid("MSDAER.1",                        &CLSID_OLEDB_EXTENDEDERRINFO_);
+    tt_com_register_progid("RowPosition.RowPosition",         &CLSID_OLEDB_ROWPOSITIONLIB_);
+    tt_com_register_progid("RowPosition.RowPosition.1",       &CLSID_OLEDB_ROWPOSITIONLIB_);
+    tt_com_register_progid("MSDASQL",                         &CLSID_MSDASQL_);
+    tt_com_register_progid("MSDASQL.1",                       &CLSID_MSDASQL_);
+    tt_com_register_progid("MSDASQLEnumerator",               &CLSID_MSDASQLEnumerator_);
+    tt_com_register_progid("MSDASQLEnumerator.1",             &CLSID_MSDASQLEnumerator_);
+    tt_com_register_progid("DHTMLEdit.DHTMLEdit",             &CLSID_DHTMLEdit_);
+    tt_com_register_progid("DHTMLEdit.DHTMLEdit.1",           &CLSID_DHTMLEdit_);
+    tt_com_register_progid("DHTMLSafe.DHTMLSafe",             &CLSID_DHTMLSafe_);
+    tt_com_register_progid("DHTMLSafe.DHTMLSafe.1",           &CLSID_DHTMLSafe_);
+    tt_com_register_progid("NODEMGR.MMCVersionInfo",          &CLSID_MMCVersionInfo_);
+    tt_com_register_progid("NODEMGR.MMCVersionInfo.1",        &CLSID_MMCVersionInfo_);
+    tt_com_register_progid("SAPI.SpDataKey",                  &CLSID_SpDataKey_);
+    tt_com_register_progid("SAPI.SpDataKey.1",                &CLSID_SpDataKey_);
+    tt_com_register_progid("SAPI.SpFileStream",               &CLSID_SpFileStream_);
+    tt_com_register_progid("SAPI.SpFileStream.1",             &CLSID_SpFileStream_);
+    tt_com_register_progid("SAPI.SpMMAudioOut",               &CLSID_SpMMAudioOut_);
+    tt_com_register_progid("SAPI.SpMMAudioOut.1",             &CLSID_SpMMAudioOut_);
+    tt_com_register_progid("SAPI.SpObjectToken",              &CLSID_SpObjectToken_);
+    tt_com_register_progid("SAPI.SpObjectToken.1",            &CLSID_SpObjectToken_);
+    tt_com_register_progid("SAPI.SpObjectTokenCategory",      &CLSID_SpObjectTokenCategory_);
+    tt_com_register_progid("SAPI.SpObjectTokenCategory.1",    &CLSID_SpObjectTokenCategory_);
+    tt_com_register_progid("SAPI.SpObjectTokenEnum",          &CLSID_SpObjectTokenEnum_);
+    tt_com_register_progid("SAPI.SpObjectTokenEnum.1",        &CLSID_SpObjectTokenEnum_);
+    tt_com_register_progid("SAPI.SpResourceManager",          &CLSID_SpResourceManager_);
+    tt_com_register_progid("SAPI.SpResourceManager.1",        &CLSID_SpResourceManager_);
+    tt_com_register_progid("SAPI.SpStream",                   &CLSID_SpStream_);
+    tt_com_register_progid("SAPI.SpStream.1",                 &CLSID_SpStream_);
+    tt_com_register_progid("SAPI.SpVoice",                    &CLSID_SpVoice_);
+    tt_com_register_progid("SAPI.SpVoice.1",                  &CLSID_SpVoice_);
+    tt_com_register_progid("DIRECT.D3DX8.0",                  &CLSID_D3DX8_);
+    tt_com_register_progid("DIRECT.DirectX8.0",               &CLSID_DirectX8_);
+}
+
+/* ================================================================== 17. Per-DLL Filtered Exports */
+
+static HRESULT dll_get_class_object_checked(const GUID *const *allowed, size_t n,
+                                            const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !iid || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    for (size_t i = 0; i < n; i++) {
+        if (*clsid == *allowed[i]) return tt_com_builtin_class_object(*clsid, *iid, out);
+    }
+    return CLASS_E_CLASSNOTAVAILABLE_;
+}
+
+static WINAPI HRESULT tt_p4com_DllCanUnloadNow(void)     { return S_FALSE; }
+static WINAPI HRESULT tt_p4com_DllRegisterServer(void)   { return S_OK; }
+static WINAPI HRESULT tt_p4com_DllUnregisterServer(void) { return S_OK; }
+
+static WINAPI HRESULT tt_dxdiagn_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_DxDiagProvider_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_gameux_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_GameExplorer_, &CLSID_GameStatistics_ };
+    return dll_get_class_object_checked(kList, 2, c, i, o);
+}
+
+static WINAPI HRESULT tt_wuapi_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = {
+        &CLSID_AutomaticUpdates_, &CLSID_SystemInformation_, &CLSID_UpdateInstaller_,
+        &CLSID_UpdateSession_, &CLSID_WindowsUpdateAgentInfo_,
+    };
+    return dll_get_class_object_checked(kList, 5, c, i, o);
+}
+
+static WINAPI HRESULT tt_msado15_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = {
+        &CLSID_ADOCommand_, &CLSID_ADOConnection_, &CLSID_ADOParameter_,
+        &CLSID_ADORecord_, &CLSID_ADORecordset_, &CLSID_ADOStream_,
+    };
+    return dll_get_class_object_checked(kList, 6, c, i, o);
+}
+
+static WINAPI HRESULT tt_oledb32_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = {
+        &CLSID_DataLinks_, &CLSID_MSDAINITIALIZE_, &CLSID_OLEDB_CONVERSIONLIB_,
+        &CLSID_OLEDB_EXTENDEDERRINFO_, &CLSID_OLEDB_ROWPOSITIONLIB_,
+    };
+    return dll_get_class_object_checked(kList, 5, c, i, o);
+}
+
+static WINAPI HRESULT tt_msdasql_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_MSDASQL_, &CLSID_MSDASQLEnumerator_ };
+    return dll_get_class_object_checked(kList, 2, c, i, o);
+}
+
+static WINAPI HRESULT tt_dhtmled_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_DHTMLEdit_, &CLSID_DHTMLSafe_ };
+    return dll_get_class_object_checked(kList, 2, c, i, o);
+}
+
+static WINAPI HRESULT tt_msvdsp_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_CColorControlDmo_, &CLSID_CFrameRateConvertDmo_ };
+    return dll_get_class_object_checked(kList, 2, c, i, o);
+}
+
+static WINAPI HRESULT tt_mfwmaaec_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_CWMAudioAEC_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_msttsengine_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_TTSEngineCom_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_objsel_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_DsObjectPicker_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_rtscom_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_RealTimeStylus_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_msident_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_UserIdentityManager_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_dsuiext_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_DisplaySpecifier_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_mmcndmgr_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_MMCVersionInfo_ };
+    return dll_get_class_object_checked(kList, 1, c, i, o);
+}
+
+static WINAPI HRESULT tt_sapi_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = {
+        &CLSID_SpDataKey_, &CLSID_SpFileStream_, &CLSID_SpMMAudioEnum_, &CLSID_SpMMAudioIn_,
+        &CLSID_SpMMAudioOut_, &CLSID_SpObjectToken_, &CLSID_SpObjectTokenCategory_, &CLSID_SpObjectTokenEnum_,
+        &CLSID_SpResourceManager_, &CLSID_SpSharedRecognizer_, &CLSID_SpStream_, &CLSID_SpVoice_,
+    };
+    return dll_get_class_object_checked(kList, 12, c, i, o);
+}
+
+static WINAPI HRESULT tt_dx8vb_DllGetClassObject(const GUID *c, const GUID *i, void **o)
+{
+    static const GUID *const kList[] = { &CLSID_D3DX8_, &CLSID_DirectX8_ };
+    return dll_get_class_object_checked(kList, 2, c, i, o);
+}
+
+} // namespace tt_p4_com
+
+TT_EXPORTS("dxdiagn", dxdiagn_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_dxdiagn_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("gameux", gameux_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_gameux_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("wuapi", wuapi_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_wuapi_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("msado15", msado15_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_msado15_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("oledb32", oledb32_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_oledb32_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("msdasql", msdasql_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_msdasql_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("dhtmled.ocx", dhtmled_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_dhtmled_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("msvdsp", msvdsp_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_msvdsp_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("mfwmaaec", mfwmaaec_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_mfwmaaec_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("msttsengine", msttsengine_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_msttsengine_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("objsel", objsel_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_objsel_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("rtscom", rtscom_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_rtscom_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("msident", msident_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_msident_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("dsuiext", dsuiext_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_dsuiext_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("mmcndmgr", mmcndmgr_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_mmcndmgr_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("sapi", sapi_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_sapi_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+
+TT_EXPORTS("dx8vb", dx8vb_com490,
+    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_p4_com::tt_dx8vb_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })

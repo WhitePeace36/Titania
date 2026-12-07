@@ -395,3 +395,5 @@ tests/p2_2_web_mshtml_487.c ^p2_2_web_mshtml_487\b
 tests/p1_game_core_stub_burn_491.c ^p1_game_core_stub_burn_491\b
 src/p123_com_classes.cpp ^(p123_com_classes_489|comrt|winhttp|ddraw|msxml|msi|activeds|export_parity|builtin)\b
 tests/p123_com_classes_489.c ^p123_com_classes_489\b
+src/p4_com_classes.cpp  ^(p4_com_classes_490|comrt|export_parity|builtin)\b
+tests/p4_com_classes_490.c ^p4_com_classes_490\b
