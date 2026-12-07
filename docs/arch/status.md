@@ -68,7 +68,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
     (`hbroker.cpp`, SCM_RIGHTS);
   - access rights of sections and of files (a read-only duplicate cannot write).
 - GDI rendering into window surfaces; OpenGL/WGL on EGL; 2D DirectDraw on GDI ([graphics.md](graphics.md)).
-- DirectWrite (`dwrite*.cpp`, no Microsoft redistributable exists): fonts on fontconfig/FreeType, the text
+- DirectWrite (`dwrite*.cpp`, no Microsoft redistributable exists): fonts on fontconfig/FreeType up to the
+  DirectWrite 2 interfaces (font fallback, COLR v0 color glyph runs; layouts are still version 0), the text
   analyzer (ICU scripts, bidi, line breaks; HarfBuzz shaping and placements, a cmap fallback without it),
   number substitution, typography, text formats and layouts (wrapping, bidi reordering, alignment,
   trimming, font fallback, hit testing, drawing through IDWriteTextRenderer; horizontal text only).

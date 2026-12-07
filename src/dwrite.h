@@ -1,8 +1,9 @@
 /*
  * DirectWrite: the SDK interfaces and structures (vtable order and layouts as in dwrite.h) and what
- * the parts of the builtin share: src/dwrite.cpp (fonts, faces, rasterization), src/dwrite_text.cpp
- * (text analyzer, shaping, number substitution, typography) and src/dwrite_layout.cpp (text
- * formats and layouts).
+ * the parts of the builtin share: src/dwrite.cpp (fonts, faces, rasterization), src/dwrite_tables.cpp
+ * (what the DirectWrite 1 and 2 font interfaces read from a face, color glyph runs),
+ * src/dwrite_fallback.cpp (font fallback), src/dwrite_text.cpp (text analyzer, shaping, number
+ * substitution, typography) and src/dwrite_layout.cpp (text formats and layouts).
  */
 #pragma once
 #pragma GCC diagnostic ignored "-Woverloaded-virtual"   /* IDWriteTextLayout's getters overload IDWriteTextFormat's */
@@ -14,6 +15,7 @@
 #include <vector>
 #include <atomic>
 #include <string>
+#include <unordered_map>
 #include <stdlib.h>
 
 typedef float FLOAT;
@@ -29,6 +31,7 @@ typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 #define DWRITE_E_NOFONT ((HRESULT)0x88985002)
 #define DWRITE_E_FILENOTFOUND ((HRESULT)0x88985003)
 #define DWRITE_E_ALREADYREGISTERED ((HRESULT)0x88985006)
+#define DWRITE_E_NOCOLOR ((HRESULT)0x8898500C)
 #define E_NOT_SUFFICIENT_BUFFER_ ((HRESULT)0x8007007A)
 #define E_NOT_VALID_STATE_ ((HRESULT)0x8007139F)   /* HRESULT_FROM_WIN32(ERROR_INVALID_STATE) */
 
@@ -46,6 +49,17 @@ TT_GUID(IID_IDWriteLocalizedStrings, 0x08256209, 0x099a, 0x4b34, 0xb8, 0x6d, 0xc
 TT_GUID(IID_IDWriteRenderingParams, 0x2f0da53a, 0x2add, 0x47cd, 0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75);
 TT_GUID(IID_IDWriteGlyphRunAnalysis, 0x7d97dbf7, 0xe085, 0x42d4, 0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18);
 TT_GUID(IID_IDWriteGdiInterop, 0x1edd9491, 0x9853, 0x4299, 0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a);
+TT_GUID(IID_IDWriteFactory1, 0x30572f99, 0xdac6, 0x41db, 0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a);
+TT_GUID(IID_IDWriteFactory2, 0x0439fc60, 0xca44, 0x4994, 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec);
+TT_GUID(IID_IDWriteFont1, 0xacd16696, 0x8c14, 0x4f5d, 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x38);
+TT_GUID(IID_IDWriteFont2, 0x29748ed6, 0x8c9c, 0x4a6a, 0xbe, 0x0b, 0xd9, 0x12, 0xe8, 0x53, 0x89, 0x44);   /* also IDWriteFont3's */
+TT_GUID(IID_IDWriteFontFace1, 0xa71efdb4, 0x9fdb, 0x4838, 0xad, 0x90, 0xcf, 0xc3, 0xbe, 0x8c, 0x3d, 0xaf);
+TT_GUID(IID_IDWriteFontFace2, 0xd8b768ff, 0x64bc, 0x4e66, 0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7);
+TT_GUID(IID_IDWriteRenderingParams1, 0x94413cf4, 0xa6fc, 0x4248, 0x8b, 0x50, 0x66, 0x74, 0x34, 0x8f, 0xca, 0xd3);
+TT_GUID(IID_IDWriteRenderingParams2, 0xf9d711c3, 0x9777, 0x40ae, 0x87, 0xe8, 0x3e, 0x5a, 0xf9, 0xbf, 0x09, 0x48);
+TT_GUID(IID_IDWriteFontFallback, 0xefa008f9, 0xf7a1, 0x48bf, 0xb0, 0x5c, 0xf2, 0x24, 0x71, 0x3c, 0xc0, 0xff);
+TT_GUID(IID_IDWriteFontFallbackBuilder, 0xfd882d06, 0x8aba, 0x4fb8, 0xb8, 0x49, 0x8b, 0xe8, 0xb7, 0x3e, 0x14, 0xde);
+TT_GUID(IID_IDWriteColorGlyphRunEnumerator, 0xd31fbe17, 0xf157, 0x41a2, 0x8d, 0x24, 0xcb, 0x77, 0x9e, 0x05, 0x60, 0xe8);
 
 /* ================================================================== interfaces (SDK vtable order) */
 
@@ -64,6 +78,27 @@ struct BEZIER { POINT2F p1, p2, p3; };
 struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
 struct RECT_ { LONG left, top, right, bottom; };
 TT_ASSERT64(sizeof(DWRITE_GLYPH_RUN_) == 48 && sizeof(LOGFONTW_) == 92, "DirectWrite layouts");
+struct DWRITE_FONT_METRICS1_ {
+    DWRITE_FONT_METRICS_ base;
+    INT16 glyphBoxLeft, glyphBoxTop, glyphBoxRight, glyphBoxBottom;
+    INT16 subscriptPositionX, subscriptPositionY, subscriptSizeX, subscriptSizeY;
+    INT16 superscriptPositionX, superscriptPositionY, superscriptSizeX, superscriptSizeY;
+    BOOL hasTypographicMetrics;
+};
+struct DWRITE_CARET_METRICS_ { INT16 slopeRise, slopeRun, offset; };
+struct DWRITE_UNICODE_RANGE_ { UINT32 first, last; };
+struct DWRITE_PANOSE_ { UINT8 values[10]; };
+struct DWRITE_COLOR_F_ { FLOAT r, g, b, a; };
+struct DWRITE_GLYPH_RUN_DESCRIPTION_;
+struct DWRITE_COLOR_GLYPH_RUN_ {
+    DWRITE_GLYPH_RUN_ glyphRun;
+    DWRITE_GLYPH_RUN_DESCRIPTION_ *glyphRunDescription;
+    FLOAT baselineOriginX, baselineOriginY;
+    DWRITE_COLOR_F_ runColor;
+    UINT16 paletteIndex;   /* 0xFFFF: the text color, runColor is not used */
+};
+static_assert(sizeof(DWRITE_FONT_METRICS1_) == 48 && offsetof(DWRITE_FONT_METRICS1_, glyphBoxLeft) == 20 && sizeof(DWRITE_CARET_METRICS_) == 6 &&
+              sizeof(DWRITE_COLOR_GLYPH_RUN_) == (sizeof(void *) == 8 ? 88 : 64), "DirectWrite 1 and 2 layouts");
 
 struct IDWriteGeometrySink : tt::IUnknown {   /* ID2D1SimplifiedGeometrySink, implemented by the caller */
     virtual void WINAPI SetFillMode(int mode) = 0;
@@ -197,6 +232,80 @@ struct IDWriteFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) = 0;
 };
 
+/* ---- DirectWrite 1 and 2 (dwrite_1.h, dwrite_2.h). Overloads of inherited methods are slots of their own. */
+struct IDWriteTextAnalysisSource;
+struct IDWriteRenderingParams1 : IDWriteRenderingParams {
+    virtual FLOAT WINAPI GetGrayscaleEnhancedContrast() = 0;
+};
+struct IDWriteRenderingParams2 : IDWriteRenderingParams1 {
+    virtual int WINAPI GetGridFitMode() = 0;
+};
+struct IDWriteFontFace1 : IDWriteFontFace {
+    virtual void WINAPI GetMetrics(DWRITE_FONT_METRICS1_ *m) = 0;
+    virtual HRESULT WINAPI GetGdiCompatibleMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, DWRITE_FONT_METRICS1_ *m) = 0;
+    virtual void WINAPI GetCaretMetrics(DWRITE_CARET_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI GetUnicodeRanges(UINT32 max, DWRITE_UNICODE_RANGE_ *ranges, UINT32 *count) = 0;
+    virtual BOOL WINAPI IsMonospacedFont() = 0;
+    virtual HRESULT WINAPI GetDesignGlyphAdvances(UINT32 n, const UINT16 *glyphs, INT32 *advances, BOOL sideways) = 0;
+    virtual HRESULT WINAPI GetGdiCompatibleGlyphAdvances(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, BOOL sideways, UINT32 n, const UINT16 *glyphs, INT32 *advances) = 0;
+    virtual HRESULT WINAPI GetKerningPairAdjustments(UINT32 n, const UINT16 *glyphs, INT32 *adjustments) = 0;
+    virtual BOOL WINAPI HasKerningPairs() = 0;
+    virtual HRESULT WINAPI GetRecommendedRenderingMode(FLOAT em, FLOAT dpi_x, FLOAT dpi_y, const DWRITE_MATRIX_ *t, BOOL sideways, int threshold, int measuring, int *mode) = 0;
+    virtual HRESULT WINAPI GetVerticalGlyphVariants(UINT32 n, const UINT16 *nominal, UINT16 *vertical) = 0;
+    virtual BOOL WINAPI HasVerticalGlyphVariants() = 0;
+};
+struct IDWriteFontFace2 : IDWriteFontFace1 {
+    virtual BOOL WINAPI IsColorFont() = 0;
+    virtual UINT32 WINAPI GetColorPaletteCount() = 0;
+    virtual UINT32 WINAPI GetPaletteEntryCount() = 0;
+    virtual HRESULT WINAPI GetPaletteEntries(UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries) = 0;
+    virtual HRESULT WINAPI GetRecommendedRenderingMode(FLOAT em, FLOAT dpi_x, FLOAT dpi_y, const DWRITE_MATRIX_ *t, BOOL sideways, int threshold, int measuring,
+        IDWriteRenderingParams *params, int *mode, int *grid_fit) = 0;
+};
+struct IDWriteFont1 : IDWriteFont {
+    virtual void WINAPI GetMetrics(DWRITE_FONT_METRICS1_ *m) = 0;
+    virtual void WINAPI GetPanose(DWRITE_PANOSE_ *p) = 0;
+    virtual HRESULT WINAPI GetUnicodeRanges(UINT32 max, DWRITE_UNICODE_RANGE_ *ranges, UINT32 *count) = 0;
+    virtual BOOL WINAPI IsMonospacedFont() = 0;
+};
+struct IDWriteFont2 : IDWriteFont1 {
+    virtual BOOL WINAPI IsColorFont() = 0;
+};
+/* The SDK gives IDWriteFont3 the IID of IDWriteFont2, so whoever asks for either gets this vtable. */
+struct IDWriteFont3 : IDWriteFont2 {
+    virtual HRESULT WINAPI CreateFontFace(void **face3) = 0;
+    virtual BOOL WINAPI Equals(IDWriteFont *font) = 0;
+    virtual HRESULT WINAPI GetFontFaceReference(void **reference) = 0;
+    virtual BOOL WINAPI HasCharacter(UINT32 cp) = 0;
+    virtual int WINAPI GetLocality() = 0;
+};
+struct IDWriteColorGlyphRunEnumerator : tt::IUnknown {
+    virtual HRESULT WINAPI MoveNext(BOOL *has_run) = 0;
+    virtual HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) = 0;
+};
+struct IDWriteFontFallback : tt::IUnknown {
+    virtual HRESULT WINAPI MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
+        int weight, int style, int stretch, UINT32 *mapped_len, IDWriteFont **mapped_font, FLOAT *scale) = 0;
+};
+struct IDWriteFontFallbackBuilder : tt::IUnknown {
+    virtual HRESULT WINAPI AddMapping(const DWRITE_UNICODE_RANGE_ *ranges, UINT32 range_count, const WCHAR **families, UINT32 family_count,
+        IDWriteFontCollection *coll, const WCHAR *locale, const WCHAR *base_family, FLOAT scale) = 0;
+    virtual HRESULT WINAPI AddMappings(IDWriteFontFallback *fallback) = 0;
+    virtual HRESULT WINAPI CreateFontFallback(IDWriteFontFallback **fallback) = 0;
+};
+struct IDWriteFactory1 : IDWriteFactory_ {
+    virtual HRESULT WINAPI GetEudcFontCollection(IDWriteFontCollection **c, BOOL check) = 0;
+    virtual HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT gray_contrast, FLOAT cleartype, int geometry, int mode, IDWriteRenderingParams1 **p) = 0;
+};
+struct IDWriteFactory2 : IDWriteFactory1 {
+    virtual HRESULT WINAPI GetSystemFontFallback(IDWriteFontFallback **f) = 0;
+    virtual HRESULT WINAPI CreateFontFallbackBuilder(IDWriteFontFallbackBuilder **b) = 0;
+    virtual HRESULT WINAPI TranslateColorGlyphRun(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, const DWRITE_GLYPH_RUN_DESCRIPTION_ *desc, int measuring,
+        const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **layers) = 0;
+    virtual HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT gray_contrast, FLOAT cleartype, int geometry, int mode, int grid_fit, IDWriteRenderingParams2 **p) = 0;
+    virtual HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, int antialias, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) = 0;
+};
+
 /* an opened face: a file (mapped) or memory, with its own lock (FT_Face is not thread-safe) */
 struct FaceData {
     FT_Library lib = NULL;
@@ -207,6 +316,10 @@ struct FaceData {
      * takes `lock`, so it is never created or used with `lock` held */
     std::atomic<void *> shaper{ nullptr };
     void (*shaper_free)(void *) = nullptr;
+    /* read once, under `lock` (src/dwrite_tables.cpp) */
+    bool have_ranges = false, have_vertical = false;
+    std::vector<DWRITE_UNICODE_RANGE_> ranges;
+    std::unordered_map<UINT16, UINT16> vertical;
     ~FaceData();
 };
 
@@ -271,6 +384,33 @@ struct IDWriteTextAnalyzer : tt::IUnknown {
 /* the face behind one of our IDWriteFontFace objects (null for faces the program implements) */
 std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims);
 HRESULT dwrite_create_text_analyzer(void **out);
+/* [pos, pos + len) of the source's text; shorter when the source has less */
+std::u16string dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len);
+
+/* src/dwrite_tables.cpp. The slant of simulated oblique faces, 16.16 (about 12 degrees). */
+constexpr FT_Fixed DWRITE_OBLIQUE_SLANT = 0x366A;
+void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m);   /* the members after `base` */
+void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m);
+void dwrite_panose(FaceData *d, DWRITE_PANOSE_ *p);
+HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ranges, UINT32 *count);
+BOOL dwrite_is_monospaced(FaceData *d);
+BOOL dwrite_has_kerning(FaceData *d);
+void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustments);   /* n > 0 */
+BOOL dwrite_has_vertical_glyphs(FaceData *d);
+void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16 *vertical);
+/* DWRITE_RENDERING_MODE and DWRITE_GRID_FIT_MODE for a size in pixels; what is already set (not 0) stays */
+void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, int measuring, int *mode, int *grid_fit);
+BOOL dwrite_is_color_font(FaceData *d);
+void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries);
+HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries);
+constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 24;   /* in one run; more is E_OUTOFMEMORY (a failed vector allocation is abort()) */
+/* a glyph run's advances: the caller's, else the font's for the measuring mode */
+HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv);
+HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out);
+
+/* src/dwrite_fallback.cpp */
+HRESULT dwrite_system_fallback(IDWriteFontFallback **out);
+HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out);
 /* a copy of the program's text, false (E_OUTOFMEMORY) when it cannot be allocated (review 139 L1: with
  * -fno-exceptions a failed std::u16string allocation is abort()) */
 inline bool dwrite_copy_text(std::u16string &t, const WCHAR *p, size_t n)
@@ -393,6 +533,9 @@ struct IDWriteTextLayout : IDWriteTextFormat {
     virtual HRESULT WINAPI HitTestTextRange(UINT32 pos, UINT32 len, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count) = 0;
 };
 
+/* the system font (index for dwrite_system_font, -1: none) for a character the family does not show */
+int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style);
+IDWriteFont *dwrite_system_font(int index, int weight, int style);
 HRESULT dwrite_fallback_font(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style, int stretch, IDWriteFont **out);
 IDWriteFontCollection *dwrite_system_collection(void);
 /* ICU's grapheme (UBRK_CHARACTER) iterator over s, the calling thread's; not closed by the caller */

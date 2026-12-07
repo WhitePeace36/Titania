@@ -95,8 +95,8 @@ hb_font_t *hb_font_of(FaceData *d)
 
 /* ================================================================== text from the source */
 
-/* [pos, pos + len) of the source's text; shorter when the source has less */
-ws fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len)
+} // namespace
+std::u16string dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len)
 {
     ws t;
     while (t.size() < len) {
@@ -106,6 +106,7 @@ ws fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len)
     }
     return t;
 }
+namespace {
 std::string locale_at(IDWriteTextAnalysisSource *src, UINT32 pos)
 {
     const WCHAR *l = NULL; UINT32 n = 0;
@@ -521,7 +522,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
     {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
-        ws t = fetch_text(src, pos, len);
+        ws t = dwrite_fetch_text(src, pos, len);
         for (const ScriptRun &r : script_runs(t.data(), (UINT32)t.size())) {
             DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)r.script, r.novisual ? 1 : 0 };
             HRESULT hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa);
@@ -534,7 +535,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
     {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
-        ws t = fetch_text(src, pos, len);
+        ws t = dwrite_fetch_text(src, pos, len);
         UINT32 n = (UINT32)t.size();
         if (!n) return S_OK;
         UBiDiLevel para = src->GetParagraphReadingDirection() == 1 /* RIGHT_TO_LEFT */ ? 1 : 0;
@@ -577,7 +578,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
     {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
-        ws t = fetch_text(src, pos, len);
+        ws t = dwrite_fetch_text(src, pos, len);
         UINT32 n = (UINT32)t.size();
         if (!n) return S_OK;
         std::vector<DWRITE_LINE_BREAKPOINT_> bp(n);

@@ -1,0 +1,376 @@
+/*
+ * DirectWrite 1 and 2: what IDWriteFontFace1/2 and IDWriteFont1/2 read from a face (extended and caret
+ * metrics, PANOSE, Unicode ranges, 'kern' pairs, vertical glyph variants, 'gasp' rendering modes, color
+ * palettes), and color glyph runs (IDWriteColorGlyphRunEnumerator).
+ *
+ * Fonts are untrusted: FreeType validates the tables it parses (cmap, kern, gasp, COLR, CPAL); the
+ * vertical variants are read from GSUB here, every read bounds checked and the work bounded.
+ * Every function takes the face's lock itself.
+ * Color glyphs are COLR version 0 layers with a CPAL palette. Not yet: bitmap (CBDT, sbix), SVG and
+ * COLR version 1 glyphs, which Windows reports through IDWriteFactory4 and later.
+ */
+#include "dwrite.h"
+#include FT_TRUETYPE_TABLES_H
+#include FT_GASP_H
+#include FT_COLOR_H
+#include <math.h>
+#include <algorithm>
+
+/* ================================================================== metrics */
+
+namespace {
+TT_OS2 *os2_of(FT_Face f)
+{
+    TT_OS2 *o = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    return o && o->version != 0xFFFF ? o : nullptr;
+}
+} // namespace
+
+void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m)
+{
+    tt::ScopedLock l(d->lock);
+    FT_Face f = d->face;
+    m->glyphBoxLeft = (INT16)f->bbox.xMin; m->glyphBoxTop = (INT16)f->bbox.yMax;
+    m->glyphBoxRight = (INT16)f->bbox.xMax; m->glyphBoxBottom = (INT16)f->bbox.yMin;
+    const TT_OS2 *o = os2_of(f);
+    static const TT_OS2 none = {};
+    if (!o) o = &none;
+    /* OS/2 stores the subscript's offset as a distance below the baseline, DirectWrite's axis points up */
+    m->subscriptPositionX = o->ySubscriptXOffset; m->subscriptPositionY = (INT16)-o->ySubscriptYOffset;
+    m->subscriptSizeX = o->ySubscriptXSize; m->subscriptSizeY = o->ySubscriptYSize;
+    m->superscriptPositionX = o->ySuperscriptXOffset; m->superscriptPositionY = o->ySuperscriptYOffset;
+    m->superscriptSizeX = o->ySuperscriptXSize; m->superscriptSizeY = o->ySuperscriptYSize;
+    m->hasTypographicMetrics = (o->fsSelection & 0x80) != 0;   /* USE_TYPO_METRICS */
+}
+
+void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m)
+{
+    tt::ScopedLock l(d->lock);
+    *m = { 1, 0, 0 };
+    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HHEA);
+    if (hh && (hh->caret_Slope_Rise || hh->caret_Slope_Run)) *m = { hh->caret_Slope_Rise, hh->caret_Slope_Run, hh->caret_Offset };
+    if ((sims & 2) && !m->slopeRun) {   /* a simulated oblique face leans by our slant */
+        int rise = d->face->units_per_EM ? d->face->units_per_EM : 2048;
+        m->slopeRise = (INT16)std::min(rise, 0x7FFF);
+        m->slopeRun = (INT16)((int64_t)m->slopeRise * DWRITE_OBLIQUE_SLANT / 65536);
+    }
+}
+
+void dwrite_panose(FaceData *d, DWRITE_PANOSE_ *p)
+{
+    tt::ScopedLock l(d->lock);
+    memset(p, 0, sizeof *p);
+    if (const TT_OS2 *o = os2_of(d->face)) memcpy(p->values, o->panose, sizeof p->values);
+}
+
+BOOL dwrite_is_monospaced(FaceData *d)
+{
+    tt::ScopedLock l(d->lock);
+    if (FT_IS_FIXED_WIDTH(d->face)) return TRUE;   /* post.isFixedPitch */
+    const TT_OS2 *o = os2_of(d->face);
+    return o && o->panose[3] == 9;                 /* DWRITE_PANOSE_PROPORTION_MONOSPACED */
+}
+
+HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ranges, UINT32 *count)
+{
+    if (!count) return E_INVALIDARG;
+    *count = 0;
+    if (max && !ranges) return E_INVALIDARG;
+    tt::ScopedLock l(d->lock);
+    if (!d->have_ranges) {
+        FT_Face f = d->face;
+        if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) { if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL); }
+        FT_UInt g = 0;
+        for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
+            if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
+            else d->ranges.push_back({ (UINT32)c, (UINT32)c });
+        }
+        d->have_ranges = true;
+    }
+    *count = (UINT32)d->ranges.size();
+    if (size_t n = std::min<size_t>(max, d->ranges.size())) memcpy(ranges, d->ranges.data(), n * sizeof *ranges);
+    return max < *count ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
+}
+
+/* ================================================================== kerning: the 'kern' table (GPOS is the text analyzer's) */
+
+BOOL dwrite_has_kerning(FaceData *d) { tt::ScopedLock l(d->lock); return FT_HAS_KERNING(d->face) != 0; }
+
+void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustments)
+{
+    tt::ScopedLock l(d->lock);
+    bool kern = FT_HAS_KERNING(d->face);
+    for (UINT32 i = 0; i + 1 < n; i++) {
+        FT_Vector v = { 0, 0 };
+        adjustments[i] = kern && !FT_Get_Kerning(d->face, glyphs[i], glyphs[i + 1], FT_KERNING_UNSCALED, &v) ? (INT32)v.x : 0;
+    }
+    adjustments[n - 1] = 0;   /* no pair after the last glyph */
+}
+
+/* ================================================================== vertical glyph variants: GSUB feature 'vert' */
+
+namespace {
+struct Gsub {
+    std::vector<uint8_t> t;
+    std::unordered_map<UINT16, UINT16> &out;
+    size_t budget = 1 << 20;   /* substitutions looked at: overlapping subtables cannot multiply the work */
+
+    uint32_t u16(size_t o) const { return o + 2 <= t.size() && o + 2 > o ? (uint32_t)t[o] << 8 | t[o + 1] : 0; }
+    uint32_t u32(size_t o) const { return u16(o) << 16 | u16(o + 2); }
+
+    void put(size_t sub, int format, uint32_t glyph, uint32_t index)
+    {
+        if (format == 1) out.emplace((UINT16)glyph, (UINT16)(glyph + u16(sub + 4)));
+        else if (index < u16(sub + 4)) { if (uint32_t v = u16(sub + 6 + 2 * (size_t)index)) out.emplace((UINT16)glyph, (UINT16)v); }
+    }
+    void single(size_t sub)
+    {
+        int format = (int)u16(sub);
+        if (format != 1 && format != 2) return;
+        size_t cov = sub + u16(sub + 2);
+        uint32_t n = u16(cov + 2);
+        if (u16(cov) == 1) {
+            for (uint32_t i = 0; i < n && budget; i++, budget--) {
+                if (cov + 4 + 2 * (size_t)i + 2 > t.size()) return;
+                put(sub, format, u16(cov + 4 + 2 * (size_t)i), i);
+            }
+        } else if (u16(cov) == 2) {
+            for (uint32_t i = 0; i < n; i++) {
+                size_t r = cov + 4 + 6 * (size_t)i;
+                if (r + 6 > t.size()) return;
+                uint32_t first = u16(r), last = u16(r + 2), index = u16(r + 4);
+                for (uint32_t g = first; g <= last && budget; g++, budget--) put(sub, format, g, index + (g - first));
+            }
+        }
+    }
+    void lookup(size_t lk)
+    {
+        uint32_t type = u16(lk), n = u16(lk + 4);
+        for (uint32_t i = 0; i < n && budget; i++, budget--) {
+            size_t sub = lk + u16(lk + 6 + 2 * (size_t)i);
+            if (type == 1) single(sub);
+            else if (type == 7 && u16(sub) == 1 && u16(sub + 2) == 1) {   /* extension */
+                uint32_t off = u32(sub + 4);
+                if (off < t.size()) single(sub + off);
+            }
+        }
+    }
+    void read()
+    {
+        if (t.size() < 10 || u16(0) != 1) return;
+        size_t features = u16(6), lookups = u16(8);
+        uint32_t nf = u16(features), nl = u16(lookups);
+        std::vector<bool> seen(nl);   /* the same feature is listed once per script */
+        for (uint32_t i = 0; i < nf && budget; i++) {
+            size_t rec = features + 2 + 6 * (size_t)i;
+            if (u32(rec) != 0x76657274 /* 'vert' */) continue;
+            size_t ft = features + u16(rec + 4);
+            uint32_t n = u16(ft + 2);
+            for (uint32_t k = 0; k < n && budget; k++, budget--) {
+                uint32_t index = u16(ft + 4 + 2 * (size_t)k);
+                if (index >= nl || seen[index]) continue;
+                seen[index] = true;
+                lookup(lookups + u16(lookups + 2 + 2 * (size_t)index));
+            }
+        }
+    }
+};
+const std::unordered_map<UINT16, UINT16> &vertical_locked(FaceData *d)
+{
+    if (d->have_vertical) return d->vertical;
+    d->have_vertical = true;
+    FT_ULong len = 0;
+    if (FT_Load_Sfnt_Table(d->face, 0x47535542 /* GSUB */, 0, nullptr, &len) || !len || len > 64u << 20) return d->vertical;
+    Gsub g{ std::vector<uint8_t>(len), d->vertical };
+    if (!FT_Load_Sfnt_Table(d->face, 0x47535542, 0, g.t.data(), &len)) g.read();
+    return d->vertical;
+}
+} // namespace
+
+BOOL dwrite_has_vertical_glyphs(FaceData *d) { tt::ScopedLock l(d->lock); return !vertical_locked(d).empty(); }
+void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16 *vertical)
+{
+    tt::ScopedLock l(d->lock);
+    const auto &map = vertical_locked(d);
+    for (UINT32 i = 0; i < n; i++) { auto it = map.find(nominal[i]); vertical[i] = it == map.end() ? nominal[i] : it->second; }
+}
+
+/* ================================================================== recommended rendering mode */
+
+void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, int measuring, int *mode, int *grid_fit)
+{
+    bool outline = ppem >= (aliased_threshold ? 350.0 : 100.0);
+    int gasp = 0;
+    if (!outline && measuring == 0) {
+        tt::ScopedLock l(d->lock);
+        gasp = FT_Get_Gasp(d->face, (FT_UInt)ceil(std::max(0.0, ppem)) /* NaN: 0 */);
+        if (gasp == FT_GASP_NO_TABLE) gasp = 0;
+    }
+    if (!*mode) {
+        if (outline) *mode = 6;                                    /* OUTLINE */
+        else if (measuring) *mode = measuring == 1 ? 2 : 3;        /* GDI_CLASSIC, GDI_NATURAL */
+        else *mode = !(gasp & FT_GASP_SYMMETRIC_SMOOTHING) && ppem <= 20 ? 4 : 5;   /* NATURAL, NATURAL_SYMMETRIC */
+    }
+    if (!*grid_fit) {
+        if (outline) *grid_fit = 1;                                /* DISABLED */
+        else *grid_fit = measuring || (gasp & (FT_GASP_DO_GRIDFIT | FT_GASP_SYMMETRIC_GRIDFIT)) ? 2 : 1;
+    }
+}
+
+/* ================================================================== color */
+
+namespace {
+/* 0 palettes: not a color font */
+FT_Palette_Data palettes_locked(FaceData *d)
+{
+    FT_Palette_Data p = {};
+    if (FT_Palette_Data_Get(d->face, &p) || !p.num_palette_entries) p = {};
+    return p;
+}
+} // namespace
+
+BOOL dwrite_is_color_font(FaceData *d)
+{
+    tt::ScopedLock l(d->lock);
+    FT_ULong len = 0;
+    return palettes_locked(d).num_palettes && !FT_Load_Sfnt_Table(d->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) && len;
+}
+void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries)
+{
+    tt::ScopedLock l(d->lock);
+    FT_Palette_Data p = palettes_locked(d);
+    *palettes = p.num_palettes; *entries = p.num_palette_entries;
+}
+HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries)
+{
+    tt::ScopedLock l(d->lock);
+    FT_Palette_Data p = palettes_locked(d);
+    if (palette >= p.num_palettes) return DWRITE_E_NOCOLOR;
+    if (first > p.num_palette_entries || n > p.num_palette_entries - first || (n && !entries)) return E_INVALIDARG;
+    FT_Color *c = nullptr;
+    if (FT_Palette_Select(d->face, (FT_UShort)palette, &c) || !c) return DWRITE_E_NOCOLOR;
+    for (UINT32 i = 0; i < n; i++)
+        entries[i] = { c[first + i].red / 255.0f, c[first + i].green / 255.0f, c[first + i].blue / 255.0f, c[first + i].alpha / 255.0f };
+    return S_OK;
+}
+
+HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv)
+{
+    if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    if (run->glyphAdvances) { adv.assign(run->glyphAdvances, run->glyphAdvances + run->glyphCount); return S_OK; }
+    void *p = nullptr;
+    HRESULT hr = run->fontFace->QueryInterface(IID_IDWriteFontFace1, &p);
+    if (hr) return hr;
+    tt::ComPtr<IDWriteFontFace1> face(static_cast<IDWriteFontFace1 *>(p));
+    std::vector<INT32> units(run->glyphCount);
+    hr = measuring ? face->GetGdiCompatibleGlyphAdvances(run->fontEmSize, ppd, t, measuring == 2, run->isSideways, run->glyphCount, run->glyphIndices, units.data())
+                   : face->GetDesignGlyphAdvances(run->glyphCount, run->glyphIndices, units.data(), run->isSideways);
+    if (hr) return hr;
+    DWRITE_FONT_METRICS1_ m; face->GetMetrics(&m);
+    adv.resize(run->glyphCount);
+    for (UINT32 i = 0; i < run->glyphCount; i++) adv[i] = units[i] * run->fontEmSize / m.base.designUnitsPerEm;
+    return S_OK;
+}
+
+namespace {
+struct Layer { UINT16 glyph, color; };   /* color: palette entry, 0xFFFF the text color */
+
+/* The runs go layer by layer, bottom up; each is a stretch of neighbouring glyphs with one color, so it keeps the
+ * original advances and offsets whatever the direction. A glyph without layers is its own one layer in the text color. */
+struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator> {
+    tt::ComPtr<IDWriteFontFace> face;
+    std::vector<UINT16> glyphs;
+    std::vector<FLOAT> adv, pen;              /* pen: each glyph's origin relative to the run's */
+    std::vector<DWRITE_GLYPH_OFFSET_> off;    /* empty: none */
+    std::vector<DWRITE_COLOR_F_> palette;
+    std::unordered_map<UINT16, std::vector<Layer>> layers;
+    std::vector<const std::vector<Layer> *> of;   /* per glyph */
+    size_t depth = 0, layer = 0; UINT32 next = 0;
+    bool valid = false;
+    FLOAT x = 0, y = 0;
+    std::vector<UINT16> cur_glyphs;
+    DWRITE_COLOR_GLYPH_RUN_ cur = {};
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteColorGlyphRunEnumerator }); }
+    HRESULT WINAPI MoveNext(BOOL *has_run) override
+    {
+        if (!has_run) return E_INVALIDARG;
+        *has_run = FALSE; valid = false;
+        UINT32 n = (UINT32)glyphs.size();
+        for (; layer < depth; layer++, next = 0) {
+            while (next < n && of[next]->size() <= layer) next++;
+            if (next == n) continue;
+            UINT32 first = next;
+            UINT16 color = (*of[first])[layer].color;
+            cur_glyphs.clear();
+            for (; next < n && of[next]->size() > layer && (*of[next])[layer].color == color; next++) cur_glyphs.push_back((*of[next])[layer].glyph);
+            cur.glyphRun.glyphCount = next - first;
+            cur.glyphRun.glyphIndices = cur_glyphs.data();
+            cur.glyphRun.glyphAdvances = adv.data() + first;
+            cur.glyphRun.glyphOffsets = off.empty() ? nullptr : off.data() + first;
+            cur.baselineOriginX = x + pen[first]; cur.baselineOriginY = y;
+            cur.paletteIndex = color;
+            cur.runColor = color < palette.size() ? palette[color] : DWRITE_COLOR_F_{ 0, 0, 0, 0 };
+            *has_run = TRUE; valid = true;
+            return S_OK;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) override
+    {
+        if (!run) return E_INVALIDARG;
+        *run = valid ? &cur : nullptr;
+        return valid ? S_OK : E_NOT_VALID_STATE_;
+    }
+};
+} // namespace
+
+HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!run || !run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
+    if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    std::shared_ptr<FaceData> d = dwrite_face_data(run->fontFace, nullptr);
+    if (!d) return E_INVALIDARG;
+    UINT32 palettes, entries;
+    dwrite_palette_size(d.get(), &palettes, &entries);
+    if (palette >= palettes || !dwrite_is_color_font(d.get())) return DWRITE_E_NOCOLOR;
+
+    tt::ComPtr<ColorRuns> r(new ColorRuns());
+    r->cur.glyphRun = *run;
+    r->glyphs.assign(run->glyphIndices, run->glyphIndices + run->glyphCount);
+    bool color = false;
+    size_t total = 0;
+    {
+        tt::ScopedLock l(d->lock);
+        for (UINT16 g : r->glyphs) {
+            auto ins = r->layers.try_emplace(g);
+            std::vector<Layer> &v = ins.first->second;
+            if (ins.second) {
+                FT_LayerIterator it = {};
+                FT_UInt lg = 0, ci = 0;
+                while (FT_Get_Color_Glyph_Layer(d->face, g, &lg, &ci, &it)) {
+                    v.push_back({ (UINT16)lg, (UINT16)ci });
+                    if (++total > 1u << 20) return E_OUTOFMEMORY;   /* a hostile font: layer lists that overlap */
+                }
+                if (v.empty()) v.push_back({ g, 0xFFFF });
+                else color = true;
+                r->depth = std::max(r->depth, v.size());
+            }
+            r->of.push_back(&v);   /* map nodes do not move */
+        }
+    }
+    if (!color) return DWRITE_E_NOCOLOR;   /* the caller draws the run as it is */
+    HRESULT hr = dwrite_run_advances(run, measuring, 1.0f, t, r->adv);
+    if (hr) return hr;
+    r->palette.resize(entries);
+    if ((hr = dwrite_palette_entries(d.get(), palette, 0, entries, r->palette.data()))) return hr;
+    if (run->glyphOffsets) r->off.assign(run->glyphOffsets, run->glyphOffsets + run->glyphCount);
+    FLOAT pen = 0;
+    for (FLOAT a : r->adv) { r->pen.push_back(pen); pen += run->bidiLevel & 1 ? -a : a; }
+    r->x = x; r->y = y;
+    run->fontFace->AddRef(); r->face = tt::ComPtr<IDWriteFontFace>(run->fontFace);
+    r->AddRef(); *out = r.get();
+    return S_OK;
+}

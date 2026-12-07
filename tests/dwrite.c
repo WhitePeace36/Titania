@@ -14,7 +14,7 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 static const IID IID_IDWriteFactory_ = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
-static const IID IID_IDWriteFactory2_ = { 0x0439fc60, 0xca44, 0x4994, { 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec } };
+static const IID IID_IDWriteFactory3_ = { 0x9a1b41c3, 0xd3bb, 0x466a, { 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65 } };
 static const IID IID_IDWriteLocalFontFileLoader_ = { 0xb2d9f3ec, 0xc9fe, 0x4a11, { 0xa2, 0xec, 0xd8, 0x62, 0x08, 0xf7, 0xc0, 0xa2 } };
 static const IID IID_IDWriteFontFileLoader_ = { 0x727cad4e, 0xd6af, 0x4c9e, { 0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49 } };
 static const IID IID_IDWriteFontFileStream_ = { 0x6d4865fe, 0x0ab8, 0x4d91, { 0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0 } };
@@ -1350,7 +1350,7 @@ int main(void)
     CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory_, (IUnknown **)&f) == S_OK && f);
     if (!f) { printf("DWRITE FAIL\n"); return 1; }
     IUnknown *f2 = NULL;
-    CHECK(IDWriteFactory_QueryInterface(f, &IID_IDWriteFactory2_, (void **)&f2) == E_NOINTERFACE && !f2);
+    CHECK(IDWriteFactory_QueryInterface(f, &IID_IDWriteFactory3_, (void **)&f2) == E_NOINTERFACE && !f2);   /* newer than what there is: tests/dwrite2.c has the 1 and 2 versions */
 
     /* the system collection */
     IDWriteFontCollection *coll = NULL;
