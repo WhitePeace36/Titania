@@ -352,17 +352,23 @@ static void test_negative_and_safety(void)
             FreeLibrary(h);
         }
 
-        /* 3d: SEC_IMAGE view interior unmap via UnmapViewOfFile */
+        /* 3d: SEC_IMAGE view interior unmap + SEC_IMAGE|SEC_NO_CHANGE VirtualAlloc(MEM_COMMIT) block */
         HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(f != INVALID_HANDLE_VALUE, "t3d open dll for SEC_IMAGE");
         if (f != INVALID_HANDLE_VALUE) {
-            HANDLE fm = CreateFileMappingW(f, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
+            HANDLE fm = NULL;
+            NTSTATUS st = pNtCreateSection(&fm, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE | SEC_NO_CHANGE, f);
             CloseHandle(f);
-            CHECK(fm != NULL, "t3d CreateFileMappingW(SEC_IMAGE) gle=%lu", GetLastError());
+            CHECK(st == 0 && fm != NULL, "t3d NtCreateSection(SEC_IMAGE|SEC_NO_CHANGE) st=%#lx", (unsigned long)st);
             if (fm) {
                 BYTE *iv = (BYTE *)MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0);
-                CHECK(iv != NULL, "t3d MapViewOfFile(SEC_IMAGE)");
+                CHECK(iv != NULL, "t3d MapViewOfFile(SEC_IMAGE|SEC_NO_CHANGE)");
                 if (iv) {
+                    DWORD oldp = 0;
+                    CHECK(!VirtualProtect(iv, 0x1000, PAGE_READWRITE, &oldp), "t3d VirtualProtect blocked on SEC_IMAGE|SEC_NO_CHANGE");
+                    SetLastError(0xdeadbeef);
+                    CHECK(VirtualAlloc(iv, 0x1000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+                          "t3d VirtualAlloc(MEM_COMMIT) blocked on SEC_IMAGE|SEC_NO_CHANGE gle=%lu", GetLastError());
                     CHECK(UnmapViewOfFile(iv + 0x1000), "t3d UnmapViewOfFile(SEC_IMAGE interior) gle=%lu", GetLastError());
                     MEMORY_BASIC_INFORMATION mbi;
                     memset(&mbi, 0, sizeof mbi);
@@ -373,6 +379,63 @@ static void test_negative_and_safety(void)
         }
     }
     DeleteFileW(path);
+
+    /* 3e: FreeLibrary fault-safety when import-table pages are marked PAGE_NOACCESS */
+    {
+        WCHAR path_e[MAX_PATH], fname_e[64];
+        _snwprintf(fname_e, 64, L"unmap510_t3e_%lu.dll", (unsigned long)GetCurrentProcessId());
+        CHECK(copy_test_dll(fname_e, path_e, MAX_PATH), "copy t3e dll");
+        HMODULE he = LoadLibraryW(path_e);
+        CHECK(he != NULL, "LoadLibraryW t3e");
+        if (he) {
+            BYTE *b = (BYTE *)he;
+            SIZE_T img_size = pe_image_span(he);
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+            DWORD ep_rva = nt->OptionalHeader.AddressOfEntryPoint;
+            DWORD imp_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            HANDLE sec = NULL;
+            LARGE_INTEGER max_sz;
+            max_sz.QuadPart = (LONGLONG)img_size;
+            NTSTATUS st = pNtCreateSection(&sec, SECTION_ALL_ACCESS, NULL, &max_sz, PAGE_EXECUTE_READWRITE, SEC_COMMIT, NULL);
+            CHECK(st == 0 && sec != NULL, "t3e NtCreateSection st=%#lx", (unsigned long)st);
+            if (sec) {
+                CHECK(copy_image_to_section(sec, b, img_size), "t3e copy image");
+                CHECK(pNtUnmapViewOfSection(self, b) == 0, "t3e unmap");
+                void *mb = b; SIZE_T vsz = img_size;
+                st = pNtMapViewOfSection(sec, self, &mb, 0, 0, NULL, &vsz, 2, 0, PAGE_EXECUTE_READWRITE);
+                CHECK(st == 0 && mb == b, "t3e remap st=%#lx", (unsigned long)st);
+                if (st == 0 && mb == b) {
+                    /* Patch remapped DllMain & TLS callback list to return without touching IAT,
+                     * then mark the import-table page PAGE_NOACCESS so unload_module exercises fault-safe import walk. */
+                    DWORD tls_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+                    if (tls_rva && tls_rva + sizeof(IMAGE_TLS_DIRECTORY) <= img_size) {
+                        IMAGE_TLS_DIRECTORY *td = (IMAGE_TLS_DIRECTORY *)(b + tls_rva);
+                        if (td->AddressOfCallBacks >= (ULONG_PTR)b &&
+                            td->AddressOfCallBacks + sizeof(ULONG_PTR) <= (ULONG_PTR)(b + img_size))
+                            *(ULONG_PTR *)td->AddressOfCallBacks = 0;
+                    }
+                    if (ep_rva && ep_rva + 8 <= img_size) {
+#ifdef _WIN64
+                        static const BYTE stub[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+#else
+                        static const BYTE stub[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 };
+#endif
+                        memcpy(b + ep_rva, stub, sizeof stub);
+                    }
+                    DWORD oldp = 0;
+                    if (imp_rva && (imp_rva & ~0xFFFu) != (ep_rva & ~0xFFFu)) {
+                        CHECK(VirtualProtect(b + (imp_rva & ~0xFFFu), 0x1000, PAGE_NOACCESS, &oldp),
+                              "t3e mark import page PAGE_NOACCESS gle=%lu", GetLastError());
+                    }
+                }
+                CloseHandle(sec);
+            }
+            CHECK(FreeLibrary(he), "t3e FreeLibrary with PAGE_NOACCESS import table must not crash");
+            CHECK(GetModuleHandleW(fname_e) == NULL, "t3e module unlinked");
+        }
+        DeleteFileW(path_e);
+    }
 }
 
 int main(void)

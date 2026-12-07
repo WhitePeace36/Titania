@@ -2069,10 +2069,13 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     builtin_headers(m->base, L, (uintptr_t)m->base);
     /* image memory of the module, as every DLL on Windows: VirtualQuery says MEM_IMAGE with the module as
-     * AllocationBase (review 88 M2: the directory and the thunks were private allocations of their own) */
-    tt_memory_register(m->base, m->size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, m->base);
+     * AllocationBase (review 88 M2: the directory and the thunks were private allocations of their own).
+     * Tag builtin regions with flags=4 atomically on registration so UnmapViewOfFile/NtUnmapViewOfSection
+     * can never unmap host-backed builtin synthetic DLLs. */
+    extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);
+    tt_memory_register_flags(m->base, m->size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, m->base, 4);
     if (dir) {   /* the directory's size is the reservation: its end is zeros */
-        tt_memory_register(m->base + L.dir_end, L.thunk_end - L.dir_end, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+        tt_memory_register_flags(m->base + L.dir_end, L.thunk_end - L.dir_end, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
 #ifdef __x86_64__
         if (L.stubs) {
             /* ntdll's (win32u's) system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw
@@ -2083,7 +2086,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             mprotect(at, span, PROT_READ | PROT_WRITE);
             tt_syscall_write_stubs(set, at);
             mprotect(at, span, PROT_READ | PROT_EXEC);
-            tt_memory_register(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            tt_memory_register_flags(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
             if (set == TT_STUBS_WIN32U) __atomic_store_n(&tt_instr_w32_stub_base, at, __ATOMIC_RELEASE);
             __atomic_store_n(set == TT_STUBS_NTDLL ? &ntdll_stubs : &win32u_stubs, at, __ATOMIC_RELEASE);
             /* the APC and thread start dispatchers' NtContinue: through its stub from now on (instrcb.cpp) */
@@ -2104,7 +2107,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
             raise_page_code(at);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
-            tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            tt_memory_register_flags(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
 #ifdef __x86_64__
             __atomic_store_n(&tt_raise_return_pc, (uintptr_t)at, __ATOMIC_RELEASE);
 #else
@@ -2156,7 +2159,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_ntdll_dbgbp_pc, (uintptr_t)(at + NT_BODY_DBGBP_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_kued, (void *)(at + NT_BODY_KUED_OFF), __ATOMIC_RELEASE);
 #endif
-            tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            tt_memory_register_flags(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
             __atomic_store_n(&nt_body_ptrs, m->base + L.data_rva, __ATOMIC_RELAXED);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
@@ -2183,7 +2186,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs, &fn, sizeof fn);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             mprotect(ptrs, 0x1000, PROT_READ);
-            tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            tt_memory_register_flags(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
             k32_body_base = m->base;
             __atomic_store_n(&k32_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&k32_body, at, __ATOMIC_RELEASE);
@@ -2221,8 +2224,6 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 #endif
         __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
     }
-    extern void tt_memory_mark_builtin(void *alloc_base);
-    tt_memory_mark_builtin(m->base);
     mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
     /* the directory of the file it stands for: a 32-bit process's builtins are SysWOW64's, as Windows names them in a WOW64

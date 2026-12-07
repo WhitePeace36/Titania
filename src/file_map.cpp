@@ -14,6 +14,7 @@ uintptr_t tt_max_app_address(void);
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
+void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 namespace {
 struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; bool pe64; };
 /* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
@@ -94,15 +95,17 @@ void *map_image_view(int fd, void *want, DWORD *err)
     {   /* a view of a builtin's system32 file: its thunks' table from its directory (loader.cpp, review 216 M2) */
         if (tt_builtin_image_view_fill(base, size) < 0) { tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL; }
     }
-    /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows */
+    /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows.
+     * Tag SEC_IMAGE view regions with flags=8 atomically on registration so tt_memory_claim_view never claims them
+     * (only image_view_take owns SEC_IMAGE unmapping). */
     if (l.align < 0x1000) {
         mprotect(base, size, PROT_READ | PROT_WRITE | PROT_EXEC);
-        tt_memory_register(base, size, 0x80, 0x1000000 /* MEM_IMAGE */, base);
+        tt_memory_register_flags(base, size, 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
     } else {
         size_t hsize = ((size_t)l.headers + 0xFFF) & ~(size_t)0xFFF;
         if (!hsize) hsize = 0x1000;
         mprotect(base, hsize, PROT_READ);
-        tt_memory_register(base, hsize, 0x02, 0x1000000, base);
+        tt_memory_register_flags(base, hsize, 0x02, 0x1000000, base, 8);
         sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, ch;
@@ -112,7 +115,7 @@ void *map_image_view(int fd, void *want, DWORD *err)
             if (len > size - va) len = size - va;
             int p = section_prot_of(ch);
             mprotect(base + va, len, p ? p : PROT_NONE);
-            tt_memory_register(base + va, len, win_prot_of(p), 0x1000000, base);
+            tt_memory_register_flags(base + va, len, win_prot_of(p), 0x1000000, base, 8);
         }
     }
     tt::ScopedLock lk(image_views_lock);

@@ -186,31 +186,55 @@ static const ULONG UNLOAD_EVENTS = 64;
 static unload_event_ unload_events[UNLOAD_EVENTS];
 static unload_event_ *unload_events_ptr;   /* NULL until the first unload, as on Windows */
 static ULONG unload_seq;
-static bool module_pe_readable(const uint8_t *base, size_t view_size)
+struct pe_unload_info {
+    bool ok;
+    DWORD size_of_image;
+    DWORD time_date_stamp;
+    DWORD check_sum;
+    DWORD imp_va;
+    DWORD imp_size;
+};
+static pe_unload_info read_pe_unload_info(const uint8_t *base, size_t view_size)
 {
-    if (!base || view_size < sizeof(IMAGE_DOS_HEADER)) return false;
+    pe_unload_info info = {};
+    if (!base || view_size < sizeof(IMAGE_DOS_HEADER)) return info;
     uint16_t mz = 0;
-    if (!tt_peek_u16(base, &mz) || mz != 0x5A4D) return false;
+    if (!tt_peek_u16(base, &mz) || mz != 0x5A4D) return info;
     uint32_t lfanew = 0;
-    if (!tt_peek_u32(base + 0x3C, &lfanew)) return false;
-    if ((uint64_t)lfanew + sizeof(IMAGE_NT_HEADERS_N) > view_size) return false;
-    uint32_t sig = 0;
-    if (!tt_peek_u32(base + lfanew, &sig) || sig != 0x00004550u) return false;
+    if (!tt_peek_u32(base + 0x3C, &lfanew)) return info;
+    if ((uint64_t)lfanew + sizeof(IMAGE_NT_HEADERS_N) > view_size) return info;
+    const uint8_t *nt = base + lfanew;
+    uint32_t sig = 0, tds = 0, soi = 0, csum = 0, nrva = 0;
     uint16_t magic = 0;
-    if (!tt_peek_u16(base + lfanew + 24, &magic) || magic != PE_MAGIC) return false;
-    return true;
+    if (!tt_peek_u32(nt, &sig) || sig != 0x00004550u) return info;
+    if (!tt_peek_u16(nt + offsetof(IMAGE_NT_HEADERS_N, OptionalHeader.Magic), &magic) || magic != PE_MAGIC) return info;
+    if (!tt_peek_u32(nt + offsetof(IMAGE_NT_HEADERS_N, FileHeader.TimeDateStamp), &tds)) return info;
+    if (!tt_peek_u32(nt + offsetof(IMAGE_NT_HEADERS_N, OptionalHeader.SizeOfImage), &soi)) return info;
+    if (!tt_peek_u32(nt + offsetof(IMAGE_NT_HEADERS_N, OptionalHeader.CheckSum), &csum)) return info;
+    if (!tt_peek_u32(nt + offsetof(IMAGE_NT_HEADERS_N, OptionalHeader.NumberOfRvaAndSizes), &nrva)) return info;
+    uint32_t imp_va = 0, imp_sz = 0;
+    if (nrva > DIR_IMPORT) {
+        if (!tt_peek_u32(nt + offsetof(IMAGE_NT_HEADERS_N, OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress), &imp_va)) return info;
+        if (!tt_peek_u32(nt + offsetof(IMAGE_NT_HEADERS_N, OptionalHeader.DataDirectory[DIR_IMPORT].Size), &imp_sz)) return info;
+    }
+    info.ok = true;
+    info.size_of_image = soi;
+    info.time_date_stamp = tds;
+    info.check_sum = csum;
+    info.imp_va = imp_va;
+    info.imp_size = imp_sz;
+    return info;
 }
-static void record_unload(const tt_module *m, bool pe_ok)   /* loader lock held */
+static void record_unload(const tt_module *m, const pe_unload_info &pe)   /* loader lock held */
 {
     unload_event_ *e = &unload_events[unload_seq % UNLOAD_EVENTS];
     memset(e, 0, sizeof *e);
     e->BaseAddress = m->base;
     e->Sequence = unload_seq++;
-    if (pe_ok) {
-        IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
-        e->SizeOfImage = nt->OptionalHeader.SizeOfImage;
-        e->TimeDateStamp = nt->FileHeader.TimeDateStamp;
-        e->CheckSum = nt->OptionalHeader.CheckSum;
+    if (pe.ok) {
+        e->SizeOfImage = pe.size_of_image;
+        e->TimeDateStamp = pe.time_date_stamp;
+        e->CheckSum = pe.check_sum;
     } else {
         e->SizeOfImage = m->size;
     }
@@ -237,7 +261,8 @@ static void unload_module(tt_module *m)
     DWORD vtype = 0;
     size_t vsize = 0;
     bool has_view = tt_memory_view_info(m->base, &vtype, &vsize);
-    if (m->initialized && has_view && (vtype == 0x1000000 /* MEM_IMAGE */ || (vsize >= m->size && module_pe_readable(m->base, vsize)))) {
+    if (m->initialized && has_view && vsize >= m->size &&
+        (vtype == 0x1000000 /* MEM_IMAGE */ || read_pe_unload_info(m->base, vsize).ok)) {
         loader_mirror_enter();
         call_tls_callbacks(m, DLL_PROCESS_DETACH);
         if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
@@ -246,8 +271,8 @@ static void unload_module(tt_module *m)
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
     module_unlink(m);
     has_view = tt_memory_view_info(m->base, &vtype, &vsize);
-    bool pe_ok = has_view && module_pe_readable(m->base, vsize);
-    record_unload(m, pe_ok);
+    pe_unload_info pe = has_view ? read_pe_unload_info(m->base, vsize) : pe_unload_info{};
+    record_unload(m, pe);
     modlist_synchronize();   /* no lookup can still see m */
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
      * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
@@ -270,25 +295,37 @@ static void unload_module(tt_module *m)
     if (poison < 0) poison = getenv("TITANIA_LOADER_POISON") ? 1 : 0;
     if (poison) memset((void *)m, 0xA5, sizeof *m);
     else free(m);
-    if (pe_ok && c.imports_bound) {   /* only what resolve_imports took a reference on */
-        const IMAGE_DATA_DIRECTORY *id = pe_dir(c.base, DIR_IMPORT);
-        if (id->Size && rva_in(vsize, id->VirtualAddress, id->Size)) {
-            const uint8_t *end = c.base + vsize;
-            for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress));
-                 (const uint8_t *)(d + 1) <= end && d->Name && d->FirstThunk; d++) {
-                if (!rva_str(c.base, vsize, d->Name)) break;
-                tt_module *dep = tt::find_module_by_name_locked(import_dll_name(&c, (const char *)rva(&c, d->Name)));
-                if (dep && dep != m) release_module(dep);
+    if (pe.ok && c.imports_bound && pe.imp_va && pe.imp_size && pe.imp_va < vsize) {   /* only what resolve_imports took a reference on */
+        size_t imp_limit = vsize;
+        if ((uint64_t)pe.imp_va + pe.imp_size < imp_limit) imp_limit = (size_t)pe.imp_va + pe.imp_size;
+        for (size_t off = pe.imp_va; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imp_limit; off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+            uint32_t name_rva = 0, first_thunk = 0;
+            if (!tt_peek_u32(c.base + off + offsetof(IMAGE_IMPORT_DESCRIPTOR, Name), &name_rva) ||
+                !tt_peek_u32(c.base + off + offsetof(IMAGE_IMPORT_DESCRIPTOR, FirstThunk), &first_thunk))
+                break;
+            if (!name_rva || !first_thunk || name_rva >= vsize) break;
+            char dllbuf[260];
+            size_t maxlen = vsize - name_rva;
+            if (maxlen > sizeof dllbuf) maxlen = sizeof dllbuf;
+            size_t len = 0;
+            bool nul = false;
+            while (len < maxlen) {
+                uint8_t ch = 0;
+                if (!tt_peek_u8(c.base + name_rva + len, &ch)) break;
+                dllbuf[len++] = (char)ch;
+                if (!ch) { nul = true; break; }
             }
+            if (!nul) break;
+            tt_module *dep = tt::find_module_by_name_locked(import_dll_name(&c, dllbuf));
+            if (dep && dep != m) release_module(dep);
         }
     }
     for (int i = 0; i < c.nfwd_deps; i++) release_module(c.fwd_deps[i]);
     free(c.fwd_deps);
-    extern void tt_share_image_remove(const void *key);
-    tt_share_image_remove(c.base);
     /* Match Windows LdrUnloadDll -> NtUnmapViewOfSection(NtCurrentProcess(), DllBase): unmap whatever
-     * MEM_IMAGE or remapped MEM_MAPPED view starts at c.base (using its actual size), and never
-     * double-unmap an already-unmapped image or touch unrelated MEM_PRIVATE allocations. */
+     * MEM_IMAGE or remapped MEM_MAPPED view starts at c.base (using its actual size, dropping the image
+     * share hold for MEM_IMAGE), and never double-unmap an already-unmapped image or touch unrelated
+     * MEM_PRIVATE allocations. */
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
     tt_unmap_view_local(c.base, true);
     free(c.ldr);
