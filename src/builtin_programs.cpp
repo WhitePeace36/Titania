@@ -74,6 +74,17 @@ const uint8_t DOS_STUB[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x2
                              '\r', '\r', '\n', '$' };
 const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
 const char *const stub_dlls[] = { "mscoree", "taskschd" };
+/* Native kernel OS images present in system32 on x64 Windows (never in SysWOW64; never executed as user programs) */
+struct KernelStub { const char *name; bool dll; };
+const KernelStub kernel_stubs[] = { { "ntoskrnl", false }, { "hal", true } };
+bool is_kernel_stub_file(const char *file)
+{
+    for (const KernelStub &ks : kernel_stubs) {
+        size_t n = strlen(ks.name);
+        if (!strncasecmp(file, ks.name, n) && !strcasecmp(file + n, ks.dll ? ".dll" : ".exe")) return true;
+    }
+    return false;
+}
 /* the builtins (src/loader_builtin.cpp's builtins[], always served by Titania) Windows 10 has in system32, other than
  * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
  * winevulkan or the "winspool" alias. */
@@ -225,7 +236,8 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint16_t *)(oh + 48) = 6;                                    /* subsystem version */
     *(uint32_t *)(oh + 56) = rsrc_rva + ((raw + 0xFFF) & ~0xFFFu); /* SizeOfImage */
     *(uint32_t *)(oh + 60) = HDR;                                  /* SizeOfHeaders */
-    *(uint16_t *)(oh + 68) = dll ? 3 : 2;                          /* Subsystem: console (no UI) / GUI, as msiexec.exe */
+    bool native_sys = is_kernel_stub_file(file);
+    *(uint16_t *)(oh + 68) = native_sys ? 1 : (dll ? 3 : 2);       /* Subsystem: native (kernel) / console / GUI */
     *(uint16_t *)(oh + 70) = 0x8140;                               /* DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE */
     *(uint32_t *)(oh + (pe64 ? 108 : 92)) = 16;                    /* NumberOfRvaAndSizes */
     uint8_t *dd = oh + (pe64 ? 112 : 96);
@@ -239,6 +251,17 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint32_t *)(sh + 20) = HDR;                                  /* PointerToRawData */
     *(uint32_t *)(sh + 36) = 0x40000040;                           /* INITIALIZED_DATA | MEM_READ */
     memcpy(b + HDR, rs.data(), rs.size());
+    if (native_sys) {
+        /* Standard Windows PE CheckSum (CheckSumMappedFile: 16-bit one's complement sum + file length; CheckSum field is 0 here) */
+        uint32_t sum = 0;
+        for (size_t i = 0; i < v.size(); i += 2) {
+            uint16_t w = (uint16_t)b[i] | ((i + 1 < v.size()) ? ((uint16_t)b[i + 1] << 8) : 0);
+            sum += w;
+            sum = (sum & 0xFFFFu) + (sum >> 16);
+        }
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+        *(uint32_t *)(oh + 64) = (sum & 0xFFFFu) + (uint32_t)v.size();
+    }
     return v;
 }
 /* the stub file name of a builtin: "msiexec.exe", "mscoree.dll" */
@@ -262,6 +285,7 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree);
     const size_t oh = 0x98, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
     std::vector<size_t> vary = { oh + 56, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes that follow the resources' */
+    if (is_kernel_stub_file(file)) vary.push_back(oh + 64);                     /* CheckSum depends on resource version bytes */
     for (size_t i = 0; i < entries.size(); i++) {
         if (i) vary.push_back(HDR + entries[i]);              /* OffsetToData: after data of another size */
         vary.push_back(HDR + entries[i] + 4);                 /* Size */
@@ -460,6 +484,10 @@ void tt_builtin_programs_install(const char *prefix)
         snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
         all &= write_stub(p, false, d, true);
     }
+    for (const KernelStub &ks : kernel_stubs) {
+        snprintf(p, sizeof p, "%s/%s.%s", sys64, ks.name, ks.dll ? "dll" : "exe");
+        all &= write_stub(p, true, ks.name, ks.dll);
+    }
     snprintf(p, sizeof p, "%s/stdole2.tlb", sys64);
     all &= write_missing(p, tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));
     snprintf(p, sizeof p, "%s/stdole2.tlb", sys32);
@@ -570,6 +598,11 @@ bool tt_builtin_stub_file(const char *unix_path)
         if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = d;
     }
     if (named) return file_is_stub(unix_path, stub_file(named, true).c_str(), true);
+    for (const KernelStub &ks : kernel_stubs) {
+        size_t n = strlen(ks.name);
+        if (!strncasecmp(base, ks.name, n) && !strcasecmp(base + n, ks.dll ? ".dll" : ".exe"))
+            return file_is_stub(unix_path, stub_file(ks.name, ks.dll).c_str(), ks.dll);
+    }
     return tt_builtin_image_at(unix_path);
 }
 /* an image file of a builtin (tt_builtin_image_file wrote it): only a file of one of their names is read */

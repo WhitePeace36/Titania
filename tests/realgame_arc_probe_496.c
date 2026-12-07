@@ -54,21 +54,26 @@ static void test_arc_raiders_7_steps(HMODULE nt)
     HANDLE selfp = (HANDLE)(INT_PTR)-1;
     HANDLE bad_h = (HANDLE)(INT_PTR)-10000;
 
-    /* Exact ARC Raiders L4011-L4017 probe sequence */
+    /* Exact ARC Raiders L4011-L4017 probe sequence (Topic 499: keyed events follow real Windows 10/11
+     * ex/keyedevent.c precedence: odd key -> ObReferenceObjectByHandle -> ProbeForRead(Timeout)) */
     CHECK_EQ(pWFSO(selfp, FALSE, &zero), ST_TIMEOUT);             /* L4011 */
     CHECK_EQ(pWFSO(bad_h, FALSE, NULL),  ST_INVALID_HANDLE);      /* L4012 */
     CHECK_EQ(pWFSO(selfp, FALSE, bad_to), ST_ACCESS_VIOLATION);   /* L4013 */
     CHECK_EQ(pWKE(bad_h, NULL, FALSE, NULL), ST_INVALID_HANDLE);  /* L4014 */
     CHECK_EQ(pWKE(selfp, NULL, FALSE, &zero), ST_OBJECT_TYPE_MISMATCH); /* L4015 */
     CHECK_EQ(pWKE(selfp, (void *)1, FALSE, &zero), ST_INVALID_PARAM_1); /* L4016 */
-    CHECK_EQ(pWKE(selfp, NULL, FALSE, bad_to), ST_ACCESS_VIOLATION);    /* L4017 */
+    CHECK_EQ(pWKE(selfp, NULL, FALSE, bad_to), ST_OBJECT_TYPE_MISMATCH); /* L4017 */
 
-    /* Odd key checked BEFORE bad timeout */
+    /* Odd key checked BEFORE handle; handle checked BEFORE bad timeout; NULL/valid handle probes timeout */
     CHECK_EQ(pWKE(selfp, (void *)1, FALSE, bad_to), ST_INVALID_PARAM_1);
     CHECK_EQ(pRKE(selfp, (void *)1, FALSE, bad_to), ST_INVALID_PARAM_1);
-    CHECK_EQ(pRKE(selfp, NULL, FALSE, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRKE(selfp, NULL, FALSE, bad_to), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRKE(selfp, NULL, FALSE, &zero), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRKE(bad_h, NULL, FALSE, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pWKE(bad_h, NULL, FALSE, bad_to), ST_INVALID_HANDLE);
+    CHECK_EQ(pRKE(bad_h, NULL, FALSE, bad_to), ST_INVALID_HANDLE);
+    CHECK_EQ(pWKE(NULL, NULL, FALSE, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRKE(NULL, NULL, FALSE, bad_to), ST_ACCESS_VIOLATION);
 }
 
 static void test_group_a1_a2(HMODULE nt)

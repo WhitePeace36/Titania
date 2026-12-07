@@ -1813,6 +1813,7 @@ run "p1_4_video_ifaces_494 (ALL 55 remaining P1-4 video COM interfaces: 2 DXVA2 
 run "realgame_arc_probe_496 (ARC Raiders 7-step probe + 67 Group A probe-before-handle + A2 zero-out + Group B preservation)" "REALGAME_ARC_PROBE_496 OK" env TITANIA_STRICT=1 ../titania realgame_arc_probe_496.exe
 run "realgame_aion2_bdo_fp_497 (AION 2 JIT leaf SEH, BDO shell32->windows.storage & module_base_by_path, FragPunk SystemModuleInformation cls=11/77 & ProcessDebugObjectHandle align)" "REALGAME_AION2_BDO_FP_497 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_aion2_bdo_fp_497.exe
 run "deadlock_mouse_498 (1x1 ClipCursor zero-WM_MOUSEMOVE rawinput parity, no-op ClipCursor fast path, lock-free MsgWait QS_RAWINPUT/MWMO_INPUTAVAILABLE, batched dispatch wakes)" "DEADLOCK_MOUSE_498 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania deadlock_mouse_498.exe
+run "realgame_run13_499 (ARC Raiders keyed-event precedence, AION 2 PF_INSTR custom/normal stack VEH, FragPunk system32 ntoskrnl.exe & hal.dll stubs)" "REALGAME_RUN13_499 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_run13_499.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

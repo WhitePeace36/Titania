@@ -5629,10 +5629,10 @@ static void test_topic357_parity(void)
                 CHECK(pNtQuerySymbolicLinkObject(ph, &ls, &rl) == ST_MISMATCH);
             }
         }
-        /* Precedence checks for NtWaitForKeyedEvent & NtReleaseKeyedEvent (Windows 10/11 / Topic 496):
+        /* Precedence checks for NtWaitForKeyedEvent & NtReleaseKeyedEvent (Windows 10/11 ex/keyedevent.c / Topic 499):
          * 1. Odd key -> STATUS_INVALID_PARAMETER_1
-         * 2. Optional Timeout probe -> STATUS_ACCESS_VIOLATION
-         * 3. KeyedEventHandle validation -> INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED */
+         * 2. Non-NULL KeyedEventHandle validation -> INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED
+         * 3. Optional Timeout probe -> STATUS_ACCESS_VIOLATION */
         {
             const LARGE_INTEGER *bad_to = (const LARGE_INTEGER *)(INT_PTR)-10000;
             typedef NTSTATUS (WINAPI *NKE_Create_t)(HANDLE *, ACCESS_MASK, void *, ULONG);
@@ -5642,16 +5642,16 @@ static void test_topic357_parity(void)
             CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, &zero) == ST_BAD_P1);
             CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, bad_to) == ST_BAD_P1);
             CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, &zero) == ST_MISMATCH);
-            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_AV);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_MISMATCH);
             CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, NULL) == (NTSTATUS)0xC0000008);
-            CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == ST_AV);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
             CHECK(pNtWaitForKeyedEvent(NULL, (void *)0, FALSE, bad_to) == ST_AV);
             if (pNtReleaseKeyedEvent) {
                 CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, bad_to) == ST_BAD_P1);
                 CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, &zero) == ST_MISMATCH);
-                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_AV);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_MISMATCH);
                 CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, NULL) == (NTSTATUS)0xC0000008);
-                CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == ST_AV);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
                 CHECK(pNtReleaseKeyedEvent(NULL, (void *)0, FALSE, bad_to) == ST_AV);
             }
             if (pNtCreateKeyedEvent) {
@@ -5662,7 +5662,7 @@ static void test_topic357_parity(void)
                     if (pNtReleaseKeyedEvent) CHECK(pNtReleaseKeyedEvent(ke, (void *)0, FALSE, bad_to) == ST_AV);
                     HANDLE ke_wake_only = NULL;
                     if (DuplicateHandle(GetCurrentProcess(), ke, GetCurrentProcess(), &ke_wake_only, 2 /* KEYEDEVENT_WAKE */, FALSE, 0)) {
-                        CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, bad_to) == ST_AV);
+                        CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000022);
                         CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, &zero) == (NTSTATUS)0xC0000022);
                         CloseHandle(ke_wake_only);
                     }

@@ -411,3 +411,4 @@ tests/p1_4_video_ifaces_494.c ^p1_4_video_ifaces_494\b
 tests/realgame_arc_probe_496.c ^realgame_arc_probe_496\b
 tests/realgame_aion2_bdo_fp_497.c ^realgame_aion2_bdo_fp_497\b
 tests/deadlock_mouse_498.c ^deadlock_mouse_498\b
+tests/realgame_run13_499.c ^realgame_run13_499\b

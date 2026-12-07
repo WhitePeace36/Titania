@@ -1729,16 +1729,22 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
      * tables), or when its own jmp/call landed in its memory that cannot run (NX, decommitted, PAGE_GUARD: the
      * program gets the access violation or the guard page violation, as on Windows). An instruction fetch fault
-     * outside the program's memory (NULL, unmapped) is decided by who jumped there, the return address at [rsp]:
-     * a NULL function pointer that Titania called, or an unreadable stack, stays a crash in host code. Titania's
-     * thunk pools and host JITs are not the program's memory: their crashes stay host's.
+     * outside the program's memory (NULL, unmapped) is decided by who jumped there via [rsp] and rsp: a program
+     * return address, or a non-host [rsp] (e.g. push 0; ret or jmp 0 on a custom guest stack) on a guest stack
+     * goes to the program's VEH/SEH; a NULL function pointer that host code called (host_exec_code([rsp]) == true)
+     * or an unreadable stack stays a crash in host code. Titania's thunk pools and host JITs are not the program's
+     * memory: their crashes stay host's.
      * Bug: a fetch fault was decided only by [rsp], so the program's jmp into its own PAGE_NOACCESS or
      * PAGE_GUARD memory was a host crash (and the guard was used up, the access silently retried). */
     if (pe_thread && !known) {
         size_t ret;
         known = tt_vm_program_prot((const void *)pc) >= 0;
-        if (!known && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10))   /* PF_INSTR */
-            known = tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret) && program_return(ret);
+        if (!known && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10)) {   /* PF_INSTR */
+            DWORD64 rsp = (DWORD64)uc->uc_mcontext.gregs[REG_RSP];
+            known = tt_peek_word((const size_t *)rsp, &ret)
+                && (program_return(ret)
+                    || (!host_exec_code(ret) && (tt_vm_program_prot((const void *)rsp) >= 0 || stack_ok(rsp))));
+        }
         /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
         if (!known && sig == SIGTRAP && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT && si->si_code != 6
             && tt_is_dbg_bp_addr((uintptr_t)pc - 1))

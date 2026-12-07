@@ -238,6 +238,8 @@ std::string description(const std::string &lfile)
         { "msiexec.exe", "Windows\u00AE installer" }, { "regsvr32.exe", "Microsoft(C) Register Server" },
         { "netsh.exe", "Network Command Shell" }, { "explorer.exe", "Windows Explorer" },
         { "svchost.exe", "Host Process for Windows Services" }, { "schtasks.exe", "Task Scheduler Configuration Tool" },
+        /* native kernel OS images (builtin_programs.cpp) */
+        { "ntoskrnl.exe", "NT Kernel & System" }, { "hal.dll", "Hardware Abstraction Layer DLL" },
     };
     for (auto &k : known) if (lfile == k[0]) return k[1];
     std::string u;
