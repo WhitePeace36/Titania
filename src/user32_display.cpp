@@ -39,10 +39,8 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
         return monitor_by_flags(i, on_screen, f);
     }
     tt_xwin_info xi;
-    if (foreign(h, &xi)) {
-        monitor_from_rect(&xi.window, &on_screen);
-        return monitor_by_flags(xi.monitor, on_screen, f);
-    }
+    if (foreign(h, &xi)) return monitor_by_flags(xi.monitor, !xi.off_screen, f);
+    if (h == tt_GetDesktopWindow()) return HMONITOR_OF(0);   /* covers the primary */
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     return (f & 3) ? HMONITOR_OF(0) : NULL;
 }

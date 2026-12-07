@@ -107,6 +107,7 @@ static void test_popup(void)
     DestroyWindow(w);
     FAILS_WITH(MonitorFromWindow(w, MONITOR_DEFAULTTONULL), ERROR_INVALID_WINDOW_HANDLE);
     CHECK(MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY) == prim && MonitorFromWindow(NULL, MONITOR_DEFAULTTONEAREST) == prim);
+    CHECK(MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTONULL) == prim);
     CHECK(!MonitorFromRect(NULL, MONITOR_DEFAULTTOPRIMARY));
     SIZE neg = { -1, 5 };
     FAILS_WITH(pCalculatePopupWindowPosition(&c, &neg, 0, NULL, &r), ERROR_INVALID_PARAMETER);
@@ -214,6 +215,8 @@ static void end_child(const char *self, const char *mode, DWORD want_code)
     sscanf(line, "%x", &v);
     HWND h = (HWND)(ULONG_PTR)v;
     CHECK(IsWindow(h));
+    CHECK(!MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == (want_code == 7));
+    CHECK(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) != NULL && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != NULL);
     if (want_code == 1) {
         CHECK(!pEndTask(h, FALSE, FALSE));
         CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
@@ -251,7 +254,9 @@ int main(int argc, char **argv)
     if (argc > 1) {
         slow_close = !strcmp(argv[1], "slow");
         refuse_close = !slow_close;
-        printf("%x\n", (unsigned)(ULONG_PTR)mkwnd(NULL));
+        HWND cw = mkwnd(NULL);
+        if (slow_close) SetWindowPos(cw, NULL, 30000, 30000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        printf("%x\n", (unsigned)(ULONG_PTR)cw);
         fflush(stdout);
         SetTimer(NULL, 0, 60000, NULL);   /* never outlives a failed test */
         while (GetMessageW(&msg, NULL, 0, 0) > 0 && (msg.hwnd || msg.message != WM_TIMER)) DispatchMessageW(&msg);

@@ -132,7 +132,9 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     LONG x, y; client_origin(w, &x, &y);
     i->client = (RECT){ x, y, x + (w->client.right - w->client.left), y + (w->client.bottom - w->client.top) };
     i->parent = (uint32_t)(uintptr_t)w->parent; i->owner = (uint32_t)(uintptr_t)w->owner;
-    i->monitor = window_monitor(w);
+    bool on_screen;
+    i->monitor = window_monitor(w, &on_screen);
+    i->off_screen = !on_screen;
     i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
     return true;
 }

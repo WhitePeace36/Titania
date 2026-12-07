@@ -36,7 +36,8 @@ struct tt_xwin_info {
     uint32_t tid, style, exstyle, visible, enabled, iconic, zoomed, unicode;
     RECT window, client;
     uint32_t parent, owner;
-    int32_t monitor, pad;   /* the same layout for 32- and 64-bit processes */
+    int32_t monitor;        /* index; the nearest one when off_screen */
+    uint32_t off_screen;    /* on no monitor, as its owner sees them (DPI awareness). The same layout for 32- and 64-bit processes */
     uint64_t id, userdata, instance;   /* GWLP_ID, GWLP_USERDATA, GWLP_HINSTANCE: readable from other processes */
 };
 static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "one layout for 32- and 64-bit processes");
