@@ -1173,19 +1173,29 @@ static WINAPI __attribute__((noinline)) bool ms_call_extra(bool (*f)(void)) { re
  * ping-pong and LIFO spinning-waiter handoff without double-spinning on top of app spin loops.
  * TITANIA_WAIT_SPIN_US sets the budget (0 turns it off). */
 static int wait_spin = -1;   /* pause iterations */
-static __thread unsigned spin_misses, spin_skips;
+/* Separate per-thread adaptive spin trackers for kernel-object waits (WaitForSingleObject/Multi)
+ * vs user-mode WaitOnAddress/CONDITION_VARIABLE so long frame/network/audio waits never disable
+ * spinning on short job-queue handoffs. */
+static __thread unsigned obj_spin_misses, obj_spin_skips;
+static __thread unsigned addr_spin_misses, addr_spin_skips;
 static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
 {
     const char *e = getenv("TITANIA_WAIT_SPIN_US");
     int us = e ? atoi(e) : 4, v = 0;
     if (us > 0 && tt_ncpus() > 1) {
-        struct timespec a, b;
-        clock_gettime(CLOCK_MONOTONIC, &a);
-        for (int i = 0; i < 1000; i++) __builtin_ia32_pause();
-        clock_gettime(CLOCK_MONOTONIC, &b);
-        long ns = (b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec);   /* per 1000 pauses */
-        if (ns < 1000) ns = 1000;
-        long it = (long)us * 1000000L / ns;
+        /* Take the minimum of 5 un-preempted samples so startup scheduling jitter cannot
+         * collapse wait_spin to 1 for the entire process lifetime. */
+        int64_t best_ns = INT64_MAX;
+        for (int s = 0; s < 5; s++) {
+            struct timespec a, b;
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            for (int i = 0; i < 500; i++) __builtin_ia32_pause();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000LL + (int64_t)(b.tv_nsec - a.tv_nsec);
+            if (ns > 0 && ns < best_ns) best_ns = ns;
+        }
+        if (best_ns == INT64_MAX || best_ns < 500) best_ns = 500;
+        int64_t it = (int64_t)us * 500000LL / best_ns;
         v = it < 1 ? 1 : it > 1000000 ? 1000000 : (int)it;
     }
     __atomic_store_n(&wait_spin, v, __ATOMIC_RELAXED);
@@ -1370,16 +1380,17 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 spun = true;
                 int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
                 if (n < 0) n = ms_wait_spin_init();
-                if (spin_misses >= 2 && ++spin_skips < 32) n = 0;
+                if (obj_spin_misses >= 3 && ++obj_spin_skips < 16) n = 0;
+                else if (obj_spin_misses >= 2) n = (n + 1) >> 1;
                 if (n) {
-                    spin_skips = 0;
+                    obj_spin_skips = 0;
                     int i = 0;
                     for (; i < n; i++) {
                         if (__atomic_load_n(&q.signaled, __ATOMIC_RELAXED) != Q_PENDING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) break;
                         __builtin_ia32_pause();
                     }
-                    if (i < n) { spin_misses = 0; continue; }
-                    if (spin_misses < 4) spin_misses++;
+                    if (i < n) { obj_spin_misses = 0; continue; }
+                    if (obj_spin_misses < 4) obj_spin_misses++;
                 }
             }
             struct timespec slice_abs, *pabs = NULL;
@@ -1462,6 +1473,7 @@ static TT_AI HANDLE std_translate(HANDLE h)
 }
 static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
 
+static WINAPI __attribute__((noinline, cold)) void ms_sock_ev_flush(tt_object *o) { tt_sock_ev_flush(o); }
 /* the MS ABI core of WaitForMultipleObjects(Ex), NtWaitForMultipleObjects, MsgWaitForMultipleObjects */
 static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, const HANDLE *hs, bool all, DWORD timeout, bool alertable, bool (*extra)(void), bool kernel32)
 {
@@ -1477,6 +1489,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    for (DWORD i = 0; i < count; i++)
+        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
     DWORD err = 0;
     struct timespec ts;
     DWORD r = wait_core(objs, count, all, ms_to_rel(timeout, &ts), alertable, extra, NULL, &err);
@@ -1502,6 +1516,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         }
     }
     if (!wait_access_ok(h)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
@@ -1552,6 +1567,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
         DWORD err = 0;
         return (NTSTATUS)wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
     }
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
@@ -1595,6 +1611,8 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
+    for (DWORD i = 0; i < count; i++)
+        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
     struct timespec ts;
     const struct timespec *prel = NULL;
     if (timeout) {
@@ -1685,6 +1703,7 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     }
     if (!o && wv != -1) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (o && !wait_access_ok(w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
     DWORD err = 0;
     struct timespec ts;
     DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err);
@@ -2823,9 +2842,16 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
     uint32_t *f = CS_FUTEX(cs), c = 0;
-    /* bounded spin before sleeping (cheap on hybrid CPUs: pause, not yield) */
+    /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
+     * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~4 us)
+     * instead of burning 60-160 us in raw uncalibrated pause loops on modern Skylake+/Zen4+ cores. */
     ULONG_PTR spin = cs->SpinCount & 0xFFFFFF;
-    if (spin > 4000) spin = 4000;
+    if (spin > 0) {
+        int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+        if (budget < 0) budget = ms_wait_spin_init();
+        if (budget <= 0) spin = 0;
+        else if (spin > (ULONG_PTR)budget) spin = (ULONG_PTR)budget;
+    }
     for (ULONG_PTR i = 0; i < spin; i++) {
         c = 0;
         if (__atomic_load_n(f, __ATOMIC_RELAXED) == 0 &&
@@ -3048,19 +3074,26 @@ static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return 
 
 /* ------------------------------------------------------------------ Shared per-key FIFO waiter queues (CONDITION_VARIABLE & WaitOnAddress) */
 
-/* Spin before sleeping (the adaptive budget of the kernel-object waits): watch a private per-waiter
- * word for a change; true if it changed. */
+/* Spin before sleeping for WaitOnAddress/CV: decaying adaptive budget independent of kernel-object
+ * waits so occasional long waits only halve the spin window and recover quickly on the next short wait. */
 static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
 {
     int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
     if (n < 0) n = ms_wait_spin_init();
-    if (!n || (spin_misses >= 2 && ++spin_skips < 32)) return false;
-    spin_skips = 0;
+    if (!n) return false;
+    unsigned misses = addr_spin_misses;
+    if (misses >= 4) {
+        if (++addr_spin_skips < 8) return false;
+        n = (n + 3) >> 2;
+    } else if (misses >= 2) {
+        n = (n + 1) >> 1;
+    }
+    addr_spin_skips = 0;
     for (int i = 0; i < n; i++) {
-        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != v) { spin_misses = 0; return true; }
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != v) { addr_spin_misses = 0; return true; }
         __builtin_ia32_pause();
     }
-    if (spin_misses < 4) spin_misses++;
+    if (addr_spin_misses < 4) addr_spin_misses++;
     return false;
 }
 
@@ -3082,9 +3115,9 @@ struct addr_waiter {
 };
 static_assert(alignof(addr_waiter) >= 2, "addr_waiter must be at least 2-byte aligned for wait_q tagging");
 struct alignas(64) addr_bucket {
-    uint32_t lock;              /* 3-state Drepper futex mutex (lk/unlk inside tt_nosuspend) */
-    uint32_t count;             /* queued waiters in this bucket (modified only under lock) */
-    addr_waiter *head, *tail;   /* FIFO queue */
+    uint32_t count;                  /* queued waiters in this bucket (isolated cache line for lockless WakeByAddress* reads) */
+    alignas(64) uint32_t lock;       /* 3-state Drepper futex mutex (lk/unlk inside tt_nosuspend) */
+    addr_waiter *head, *tail;        /* FIFO queue */
 };
 static addr_bucket addr_buckets[1024];
 static addr_bucket cv_buckets[1024];

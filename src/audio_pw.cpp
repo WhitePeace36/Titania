@@ -542,6 +542,16 @@ public:
     bool connected_ = false;      /* loop thread: stream reached PAUSED or STREAMING */
     bool registered_ = false;     /* loop thread: added to active_streams */
     bool destroying_ = false;     /* loop thread: ~PwStream() is tearing down s_ */
+    bool active_ = false;         /* atomic: true while stream is actively streaming (for sub-quantum interpolation) */
+    uint32_t snap_gen_ = 0;       /* atomic: bumped on flush() so stale pre-flush snapshots are ignored */
+    uint32_t snap_valid_ = 0;     /* atomic: 1 once RT process() published a timing snapshot */
+    struct {
+        uint32_t seq;             /* seqlock: odd while RT process() writes, even when stable */
+        uint32_t gen;             /* snap_gen_ at snapshot time */
+        uint64_t played;          /* audible played frames at snapshot time */
+        uint64_t latency;         /* delay_frames(t) at snapshot time */
+        uint64_t snap_mono_ns;    /* CLOCK_MONOTONIC ns at snapshot time */
+    } snap_ = {};
     pw_stream_state state_ = PW_STREAM_STATE_CONNECTING;
     BYTE silence_;
 
@@ -678,13 +688,35 @@ public:
         pw.p_pw_stream_queue_buffer(s_, b);
         /* Advance consumed_ by real app frames only (never silence fill), and only after queuing b
          * so played_frames() never sees consumed_ ahead of PipeWire's queued count. */
-        if (!capture_ && pulled) __atomic_add_fetch(&consumed_, pulled, __ATOMIC_RELEASE);
+        uint64_t cur_c = (!capture_ && pulled)
+            ? __atomic_add_fetch(&consumed_, pulled, __ATOMIC_RELEASE)
+            : ld(&consumed_);
+        if (!capture_) {
+            pw_time t = {};
+            if (pw.p_pw_stream_get_time_n(s_, &t, sizeof t) >= 0) {
+                uint64_t lat = delay_frames(t);
+                uint64_t dl = lat + t.queued / block_ + t.buffered;
+                uint64_t pl = cur_c > dl ? cur_c - dl : 0;
+                uint64_t now_ns = mono_ns();
+                uint32_t gen = __atomic_load_n(&snap_gen_, __ATOMIC_ACQUIRE);
+                uint32_t sq = __atomic_load_n(&snap_.seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&snap_.seq, sq + 1, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                __atomic_store_n(&snap_.gen, gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&snap_.played, pl, __ATOMIC_RELAXED);
+                __atomic_store_n(&snap_.latency, lat, __ATOMIC_RELAXED);
+                __atomic_store_n(&snap_.snap_mono_ns, now_ns, __ATOMIC_RELAXED);
+                __atomic_store_n(&snap_.seq, sq + 2, __ATOMIC_RELEASE);
+                __atomic_store_n(&snap_valid_, 1, __ATOMIC_RELEASE);
+            }
+        }
         if (quantum_n) __atomic_add_fetch(&rt_frames_, quantum_n, __ATOMIC_RELEASE);
         notify_waiter(true);
     }
 
     void set_active(bool on) override
     {
+        __atomic_store_n(&active_, on, __ATOMIC_RELEASE);
         if (is_invalidated()) return;
         LoopLock l;
         if (!s_ || is_invalidated() || __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTED) return;
@@ -692,6 +724,7 @@ public:
     }
     void flush() override
     {
+        __atomic_add_fetch(&snap_gen_, 1, __ATOMIC_RELEASE);
         if (is_invalidated()) return;
         if (capture_) {
             st(&r_, ld(&w_));
@@ -755,10 +788,49 @@ public:
         if (t.delay <= 0 || !t.rate.denom) return 0;
         return (uint64_t)t.delay * t.rate.num * rate_ / t.rate.denom;
     }
+    bool read_snap(uint64_t *played_out, uint64_t *lat_out, uint64_t *mono_out, uint32_t *gen_out) const
+    {
+        if (!__atomic_load_n(&snap_valid_, __ATOMIC_ACQUIRE)) return false;
+        for (int tries = 0; tries < 8; tries++) {
+            uint32_t s1 = __atomic_load_n(&snap_.seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1) { __builtin_ia32_pause(); continue; }
+            uint32_t gen = __atomic_load_n(&snap_.gen, __ATOMIC_RELAXED);
+            uint64_t pl = __atomic_load_n(&snap_.played, __ATOMIC_RELAXED);
+            uint64_t lat = __atomic_load_n(&snap_.latency, __ATOMIC_RELAXED);
+            uint64_t tm = __atomic_load_n(&snap_.snap_mono_ns, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&snap_.seq, __ATOMIC_RELAXED) == s1) {
+                if (played_out) *played_out = pl;
+                if (lat_out) *lat_out = lat;
+                if (mono_out) *mono_out = tm;
+                if (gen_out) *gen_out = gen;
+                return true;
+            }
+        }
+        return false;
+    }
     uint64_t played_frames() override
     {
         uint64_t c = ld(&consumed_);
         if (is_invalidated()) return c;
+        /* Lock-free fast path: read RT-published PipeWire timing snapshot without acquiring
+         * PipeWire's global pw_thread_loop_lock under AudioClient::lock_. */
+        uint64_t pl = 0, tm = 0;
+        uint32_t gen = 0;
+        if (read_snap(&pl, nullptr, &tm, &gen) && gen == __atomic_load_n(&snap_gen_, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&active_, __ATOMIC_ACQUIRE) && tm) {
+                uint64_t now = mono_ns();
+                if (now > tm) {
+                    uint64_t dt = now - tm;
+                    uint64_t adv = (dt / 1000000000ull) * rate_ + ((dt % 1000000000ull) * rate_) / 1000000000ull;
+                    uint64_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+                    uint64_t cap_adv = q ? q : period_;
+                    if (adv > cap_adv) adv = cap_adv;
+                    pl += adv;
+                }
+            }
+            return pl > c ? c : pl;
+        }
         LoopLock l;
         if (!s_ || is_invalidated()) return c;
         pw_time t = {};
@@ -769,6 +841,8 @@ public:
     uint64_t latency_frames() override
     {
         if (is_invalidated()) return 0;
+        uint64_t lat = 0;
+        if (read_snap(nullptr, &lat, nullptr, nullptr)) return lat;
         LoopLock l;
         if (!s_ || is_invalidated()) return 0;
         pw_time t = {};

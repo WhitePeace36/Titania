@@ -983,7 +983,8 @@ static WINAPI UINT tt_timeEndPeriod(UINT p)
 }
 /* TIMECAPS {wPeriodMin, wPeriodMax}; NULL or a short size is TIMERR_NOCANDO (Windows, Wine's timer.c; bug: NULL crashed) */
 static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (!c || n < 8) return 97 /* TIMERR_NOCANDO */; c[0] = 1; c[1] = 1000000; return 0; }
-static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)tt_tick_ms(); }   /* as kernel32's timeGetTime and GetTickCount */
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: shared monotonic invariant-TSC QPC */
+static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }   /* exact same clock base as QPC / kernel32 timeGetTime / GetTickCount */
 
 static WINAPI LONG tt_DwmIsCompositionEnabled(BOOL *e) { if (!e) return E_INVALIDARG; *e = TRUE; return S_OK; }
 /* the monitor whose vblanks are "the composition" for this process: the one its focus window is

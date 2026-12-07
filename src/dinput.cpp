@@ -261,6 +261,7 @@ struct Device;
  * di_lock held: read the controller first, then lock and store (Acquire froze the game and every pad, audit 10.9) */
 pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Device *> acquired;               /* devices receiving input; di_lock */
+uint32_t g_di_mouse_count = 0;                /* atomic count of acquired MOUSE devices (lock-free fast exit) */
 BYTE g_keys[256];                             /* current DIK states */
 BYTE g_buttons[8];                            /* current mouse buttons */
 double g_frac_x, g_frac_y;
@@ -582,7 +583,11 @@ void Device::unacquire_locked()
 {
     if (!is_acquired) return;
     is_acquired = false;
-    for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) { acquired.erase(acquired.begin() + (long)i); break; }
+    for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
+        acquired.erase(acquired.begin() + (long)i);
+        if (d.kind == MOUSE) __atomic_sub_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
+        break;
+    }
 }
 HRESULT Device::check_input_lost()
 {
@@ -656,6 +661,7 @@ void tt_dinput_keyboard(unsigned dik, bool down)
 }
 void tt_dinput_mouse_move(double dx, double dy)
 {
+    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&di_lock);
     g_frac_x += dx; g_frac_y += dy;
     LONG ix = (LONG)g_frac_x, iy = (LONG)g_frac_y;
@@ -678,6 +684,7 @@ void tt_dinput_mouse_button(int b, bool down)
 }
 void tt_dinput_mouse_wheel(int delta)
 {
+    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&di_lock);
     for (Device *dv : acquired) if (dv->d.kind == MOUSE && dv->foreground_ok()) dv->put(2, (DWORD)delta, true);
     pthread_mutex_unlock(&di_lock);
@@ -1003,6 +1010,7 @@ public:
                 dv->queue.clear(); dv->overflow = false; dv->lost = false;
                 dv->is_acquired = true;
                 acquired.push_back(dv);
+                if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
             }
         }
         bool joy = !hr && dv->d.kind == JOY;

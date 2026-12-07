@@ -63,7 +63,7 @@ static volatile uint32_t period_us = 15625;     /* timer resolution */
  * the page's TickCount and InterruptTime together; QueryPerformanceCounter is not shifted. */
 uint64_t tt_tick_offset_100ns;
 volatile uint32_t tt_kuser_unbiased[3];         /* the unbiased interrupt time at the last tick, a KSYSTEM_TIME */
-static uint64_t bias_100ns, unbiased_last;      /* under update_lock */
+static uint64_t bias_100ns, unbiased_last, it_last; /* under update_lock */
 static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
 tt_qpc_tsc tt_qpc_tsc_state;                    /* seqlock for leaf ms_abi invariant-TSC QPC */
@@ -71,11 +71,11 @@ tt_qpc_tsc tt_qpc_tsc_state;                    /* seqlock for leaf ms_abi invar
 #ifdef __x86_64__
 static bool tsc_enabled;                        /* invariant TSC + Linux clocksource "tsc" + no test overrides */
 static bool tsc_cal_anchored;                   /* bracketed startup baseline acquired */
-static uint64_t tsc_cal0, raw_ns_cal0;          /* startup calibration baseline (CLOCK_MONOTONIC_RAW) */
+static uint64_t tsc_cal0, boot_ns_cal0;         /* rolling calibration baseline (CLOCK_BOOTTIME) */
 static uint64_t tsc_base_mul_ns, tsc_max_dtsc;  /* calibrated (1e9 << 32) / tsc_hz and validity window */
 static uint64_t tsc_max_bracket = 50000;        /* max (t1 - t0) cycles for an un-preempted clock bracket (~10 us) */
-static uint64_t tsc_prev_tsc0, tsc_prev_boot0_ns, tsc_prev_mul_ns;
-static int tsc_refine_stage;                    /* 0: uncalibrated, 1..4: refined at 5 ms / 50 ms / 250 ms / 1 s */
+static uint64_t tsc_prev_tsc0, tsc_prev_boot0_ns, tsc_prev_mul_ns, tsc_prev_frac;
+static int tsc_refine_stage;                    /* 0: uncalibrated, 1..4: 5ms/50ms/250ms/1s, 4+: rolling 4s NTP tracking */
 
 static bool has_invariant_tsc(void)
 {
@@ -124,60 +124,82 @@ static bool sample_clock_bracketed(clockid_t clk, uint64_t *tsc_out, uint64_t *n
     *ns_out = best_ns;
     return true;
 }
-static void qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
+static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
 {
-    if (!tsc_enabled || __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) return;
+    if (!tsc_enabled || __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) return boot_ns;
     if (!tsc_cal_anchored) {
-        if (sample_clock_bracketed(CLOCK_MONOTONIC_RAW, &tsc_cal0, &raw_ns_cal0, tsc_max_bracket))
-            tsc_cal_anchored = true;
-        return;
+        tsc_cal0 = tsc_now;
+        boot_ns_cal0 = boot_ns;
+        tsc_cal_anchored = true;
+        return boot_ns;
     }
+    /* Calibrate directly against CLOCK_BOOTTIME (the same domain QPC anchors to) so NTP-slewed
+     * CLOCK_BOOTTIME never fights a frozen CLOCK_MONOTONIC_RAW rate. Stages 0..3 converge quickly
+     * over the first 1 s; thereafter a rolling 4 s window tracks slow NTP frequency changes. */
     static const uint64_t stage_ns[4] = { 5000000ull, 50000000ull, 250000000ull, 1000000000ull };
-    if (tsc_refine_stage < 4) {
-        uint64_t rtsc = 0, rnow = 0;
-        if (sample_clock_bracketed(CLOCK_MONOTONIC_RAW, &rtsc, &rnow, tsc_max_bracket)) {
-            uint64_t dns = rnow - raw_ns_cal0;
-            if (dns >= stage_ns[tsc_refine_stage]) {
-                uint64_t dtsc = rtsc - tsc_cal0;
-                if (dtsc > 0) {
-                    uint64_t hz = (uint64_t)(((__uint128_t)dtsc * 1000000000ull) / dns);
-                    if (hz >= 100000000ull && hz <= 20000000000ull) {
-                        tsc_base_mul_ns = (uint64_t)(((__uint128_t)1000000000ull << 32) / hz);
-                        uint64_t win_ms = (uint64_t)default_us / 1000 * 4;
-                        if (win_ms < 100) win_ms = 100;
-                        if (win_ms > 2000) win_ms = 2000;
-                        tsc_max_dtsc = (hz / 1000) * win_ms;
-                        uint64_t br = hz / 100000;   /* ~10 us bracket budget */
-                        tsc_max_bracket = br < 4000 ? 4000 : br;
-                    }
+    uint64_t target_dns = tsc_refine_stage < 4 ? stage_ns[tsc_refine_stage] : 4000000000ull;
+    if (boot_ns > boot_ns_cal0 && tsc_now > tsc_cal0) {
+        uint64_t dns = boot_ns - boot_ns_cal0;
+        if (dns >= target_dns) {
+            uint64_t dtsc = tsc_now - tsc_cal0;
+            uint64_t hz = (uint64_t)(((__uint128_t)dtsc * 1000000000ull) / dns);
+            if (hz >= 100000000ull && hz <= 20000000000ull) {
+                uint64_t new_mul = (uint64_t)(((__uint128_t)1000000000ull << 32) / hz);
+                /* After stage 1, ignore windows spanning a host suspend (rate jump > 0.2%). */
+                bool sane = !tsc_base_mul_ns ||
+                    (new_mul <= tsc_base_mul_ns + tsc_base_mul_ns / 500 &&
+                     tsc_base_mul_ns <= new_mul + tsc_base_mul_ns / 500);
+                if (sane) {
+                    tsc_base_mul_ns = new_mul;
+                    uint64_t win_ms = (uint64_t)default_us / 1000 * 4;
+                    if (win_ms < 100) win_ms = 100;
+                    if (win_ms > 2000) win_ms = 2000;
+                    tsc_max_dtsc = (hz / 1000) * win_ms;
+                    uint64_t br = hz / 100000;   /* ~10 us bracket budget */
+                    tsc_max_bracket = br < 4000 ? 4000 : br;
                 }
-                tsc_refine_stage++;
             }
+            if (tsc_refine_stage < 4) tsc_refine_stage++;
+            else { tsc_cal0 = tsc_now; boot_ns_cal0 = boot_ns; }
         }
     }
-    if (!tsc_base_mul_ns) return;
+    if (!tsc_base_mul_ns) return boot_ns;
     uint64_t new_boot0_ns = boot_ns;
+    uint64_t new_frac = 0;
     uint64_t cur_mul_ns = tsc_base_mul_ns;
-    if (tsc_prev_mul_ns) {
+    if (tsc_prev_mul_ns && tsc_now >= tsc_prev_tsc0) {
         uint64_t dtsc = tsc_now - tsc_prev_tsc0;
         if (dtsc <= tsc_max_dtsc) {
-            /* Ceiling preserves sub-nanosecond fractional phase: floor(a + b) <= ceil(a) + floor(b),
-             * preventing any 100 ns floor-truncation backward step across seqlock updates. */
-            uint64_t pred_ns = tsc_prev_boot0_ns +
-                (uint64_t)((((__uint128_t)dtsc * tsc_prev_mul_ns) + ((1ull << 32) - 1)) >> 32);
-            if (new_boot0_ns < pred_ns) {
-                /* Never step backwards (no snap-back cliff): hold at pred_ns and proportionally
-                 * slew cur_mul_ns down (up to -5%) to converge smoothly back to CLOCK_BOOTTIME. */
-                uint64_t ahead_ns = pred_ns - new_boot0_ns;
-                uint64_t slow_num = ahead_ns > 1000000ull ? 1000000ull : ahead_ns;   /* max 5% over 20 ms */
+            /* Exact sub-nanosecond accumulator: zero systematic rounding bias across 1 ms ticks. */
+            __uint128_t adv = ((__uint128_t)dtsc * tsc_prev_mul_ns) + tsc_prev_frac;
+            uint64_t pred_ns = tsc_prev_boot0_ns + (uint64_t)(adv >> 32);
+            uint64_t pred_frac = (uint64_t)adv & 0xFFFFFFFFull;
+            int64_t err_ns = (boot_ns >= pred_ns)
+                ? (boot_ns - pred_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)(boot_ns - pred_ns))
+                : -(pred_ns - boot_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)(pred_ns - boot_ns));
+            if (err_ns >= 10000000LL) {
+                /* Large forward jump (>= 10 ms: host suspend/resume): follow CLOCK_BOOTTIME immediately
+                 * and re-anchor frequency calibration cleanly. */
+                new_boot0_ns = boot_ns;
+                new_frac = 0;
+                tsc_cal0 = tsc_now;
+                boot_ns_cal0 = boot_ns;
+            } else {
+                /* Continuous phase: never step backwards and never snap forward under load/bracket
+                 * jitter; apply gentle NTP-bounded proportional frequency discipline (max +-500 ppm). */
                 new_boot0_ns = pred_ns;
-                cur_mul_ns = tsc_base_mul_ns - (uint64_t)(((__uint128_t)tsc_base_mul_ns * slow_num) / 20000000ull);
+                new_frac = pred_frac;
+                int64_t ppm = err_ns / 200;   /* ~200 ms convergence time constant */
+                if (ppm > 500) ppm = 500;
+                if (ppm < -500) ppm = -500;
+                cur_mul_ns = (uint64_t)((__int128)tsc_base_mul_ns + ((__int128)tsc_base_mul_ns * ppm) / 1000000);
             }
         }
     }
     tsc_prev_tsc0 = tsc_now;
     tsc_prev_boot0_ns = new_boot0_ns;
     tsc_prev_mul_ns = cur_mul_ns;
+    tsc_prev_frac = new_frac;
     uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -187,6 +209,7 @@ static void qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
     __atomic_store_n(&tt_qpc_tsc_state.max_dtsc, tsc_max_dtsc, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 2, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_qpc_tsc_state.ready, 1, __ATOMIC_RELEASE);
+    return new_boot0_ns;
 }
 #endif
 
@@ -226,8 +249,8 @@ static void update_clocks(void)
     if (tsc_enabled && !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) {
         uint64_t tsc_sample = 0, boot_ns = 0;
         if (sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_sample, &boot_ns, tsc_max_bracket)) {
-            qpc_tsc_update_locked(tsc_sample, boot_ns);
-            it = boot_ns / 100 + tt_tick_offset_100ns;
+            uint64_t pub_ns = qpc_tsc_update_locked(tsc_sample, boot_ns);
+            it = pub_ns / 100 + tt_tick_offset_100ns;
         } else {
             it = tt_tick_100ns();
         }
@@ -247,6 +270,8 @@ static void update_clocks(void)
             __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
         }
     }
+    if (it < it_last) it = it_last;
+    it_last = it;
     bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
     /* the unbiased time is read, not computed from the bias: it is right even in a tick whose bias was not */
@@ -425,7 +450,7 @@ void tt_kuser_init(void)
 #ifdef __x86_64__
         if (has_invariant_tsc() && clocksource_is_tsc() &&
             !getenv("TITANIA_TEST_SUSPEND_OFFSET_MS") && !getenv("TITANIA_TEST_SLOW_CLOCK_US")) {
-            tsc_cal_anchored = sample_clock_bracketed(CLOCK_MONOTONIC_RAW, &tsc_cal0, &raw_ns_cal0, tsc_max_bracket);
+            tsc_cal_anchored = sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_cal0, &boot_ns_cal0, tsc_max_bracket);
             tsc_enabled = true;
         }
 #endif

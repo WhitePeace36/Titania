@@ -1779,6 +1779,7 @@ run "p4_other_460 (mapi32/mapistub, wpcap, wintab32, nddeapi, ctl3d32, wminet_ut
 run "realgame_parity_463 (AION 2 live PEB->Ldr truth & init/detach order, ARC Raiders red-zone-free syscall stack & SEC_IMAGE no double-reloc, FragPunk tbs.dll 21/21 EAT & TLS ExitProcess guard)" "REALGAME_PARITY_463 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_parity_463.exe
 run "p3_msvcirt_462 (msvcirt classic iostreams hierarchy, cin/cout/cerr/clog, strstream/fstream/filebuf/stdiobuf, msvcrt40 x87 FDIV/amblksiz, msvcrt20 _tcs*/__getmainargs/_matherr)" "P3_MSVCIRT_462 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_msvcirt_462.exe
 run "realgame_bdo_heap_464 (isolated LFH ProcessHeap slabs <=16 KiB, PEB->ProcessParameters->Environment, universal PROTON_HEAP_ZERO_MEMORY)" "REALGAME_BDO_HEAP_464 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_bdo_heap_464.exe
+run "deadlock_smoothness_465 (UDP burst WSAEventSelect deferred re-arm, SystemTimeOfDayInformation len=32, QPC/timeGetTime parity, WaitOnAddress/CS spin, O(1) WM_MOUSEMOVE+1000 WM_INPUT, lock-free IAudioClock::GetPosition, EfficiencyClass)" "DEADLOCK_SMOOTHNESS_465 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania deadlock_smoothness_465.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

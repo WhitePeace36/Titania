@@ -1215,6 +1215,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
     struct tt_msgq *q = queue_of(tt_ensure_thread());
     pthread_mutex_lock(&q->lock);
     int w = q->head;
+    int new_mm_idx = -1;
     bool any_ptr = false;
     for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
         bool keep = true;
@@ -1224,6 +1225,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
         }
         if (keep) {
             if (q->qs[r] & QS_POINTER_) any_ptr = true;
+            if (r == q->coalesce_mm_idx) new_mm_idx = w;
             if (w != r) {
                 q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
                 q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
@@ -1233,6 +1235,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
             w = (w + 1) % QMAX;
         }
     }
+    q->coalesce_mm_idx = new_mm_idx;
     __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (!any_ptr) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_POINTER_, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(&q->lock);

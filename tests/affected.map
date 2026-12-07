@@ -337,3 +337,4 @@ tests/p3_msvcirt_462.c  ^p3_msvcirt_462\b
 src/kernel32_heap.cpp   ^(realgame_bdo_heap_464|heapexec|kernelext|ntdll|rtl|vm|process|crt|crtext)\b
 src/process_env.cpp     ^(realgame_bdo_heap_464|process|rtl|ntdll|kernelext)\b
 tests/realgame_bdo_heap_464.c ^realgame_bdo_heap_464\b
+tests/deadlock_smoothness_465.c ^deadlock_smoothness_465\b

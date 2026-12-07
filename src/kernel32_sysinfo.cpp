@@ -1,5 +1,6 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include <limits.h>
 
 /* ------------------------------------------------------------------ system information */
 
@@ -374,7 +375,44 @@ static topo *topo_detail(const std::vector<int> &ids)
             if (!dup) nt->caches.push_back(tc);
         }
     }
-    /* EfficiencyClass: the rank of the core's capacity among the distinct capacities (0: slowest) */
+    /* EfficiencyClass: the rank of the core's capacity among the distinct capacities (0: slowest).
+     * ARM/RISC-V exposes cpu_capacity; x86 Intel hybrid exposes /sys/devices/cpu_core/cpus (P-cores)
+     * and /sys/devices/cpu_atom/cpus (E-cores); fallback to cpufreq/cpuinfo_max_freq when a >=20%
+     * hybrid spread exists (avoiding false splits on homogeneous favored-core boost bins). */
+    bool has_cap = false;
+    for (long c : cap) if (c >= 0) { has_cap = true; break; }
+    if (!has_cap) {
+        char core_buf[1024], atom_buf[1024];
+        bool has_core = read_str_file("/sys/devices/cpu_core/cpus", core_buf, sizeof core_buf);
+        bool has_atom = read_str_file("/sys/devices/cpu_atom/cpus", atom_buf, sizeof atom_buf);
+        if (has_core && has_atom) {
+            uint64_t cm = mask_of_list(core_buf), am = mask_of_list(atom_buf);
+            for (int i = 0; i < nt->n; i++) {
+                if (cm & bit(i)) cap[i] = 2;
+                else if (am & bit(i)) cap[i] = 1;
+            }
+            has_cap = true;
+        }
+    }
+    if (!has_cap) {
+        std::vector<long> freq(nt->n, -1);
+        long fmin = LONG_MAX, fmax = 0;
+        for (int i = 0; i < nt->n; i++) {
+            char p[160];
+            snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", ids[i]);
+            long f = read_int_file(p, -1);
+            freq[i] = f;
+            if (f > 0) {
+                if (f < fmin) fmin = f;
+                if (f > fmax) fmax = f;
+            }
+        }
+        if (fmax > 0 && fmin < LONG_MAX && fmax >= fmin + fmin / 5) {
+            long mid = fmin + (fmax - fmin) / 2;
+            for (int i = 0; i < nt->n; i++)
+                if (freq[i] > 0) cap[i] = (freq[i] >= mid) ? 2 : 1;
+        }
+    }
     std::vector<long> caps;
     for (long c : cap) if (c >= 0) { bool dup = false; for (long x : caps) dup |= x == c; if (!dup) caps.push_back(c); }
     for (auto &k : core_keys) {

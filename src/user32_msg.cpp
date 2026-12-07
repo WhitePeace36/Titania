@@ -270,7 +270,12 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
 static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
 static void remove_entry(struct tt_msgq *q, int i)
 {
-    /* remove entry i, keeping order */
+    /* remove entry i, keeping order and tracking coalesce_mm_idx */
+    if (q->coalesce_mm_idx >= 0) {
+        if (q->coalesce_mm_idx == i) q->coalesce_mm_idx = -1;
+        else if (((q->coalesce_mm_idx - q->head + QMAX) % QMAX) < ((i - q->head + QMAX) % QMAX))
+            q->coalesce_mm_idx = (q->coalesce_mm_idx + 1) % QMAX;
+    }
     for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; q->input_src[j] = q->input_src[p]; j = p; }
     q->head = (q->head + 1) % QMAX;
 }

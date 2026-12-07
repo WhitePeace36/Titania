@@ -49,6 +49,8 @@
 #include <time.h>
 #include <unistd.h>
 
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+
 using namespace tt_wasapi;
 
 namespace {
@@ -1167,7 +1169,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
-        UINT64 now = tt_qpc_100ns(), p;   /* the position's QPC time (bug: CLOCK_MONOTONIC, behind QPC after a host suspend) */
+        UINT64 now = tt_qpc_fast_100ns(), p;   /* shared monotonic QPC domain (zero vDSO call on invariant TSC) */
         if (capture_) p = captured_;
         else {
             p = consumed_;

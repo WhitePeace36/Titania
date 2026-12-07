@@ -113,7 +113,16 @@ struct sock_op {
     tt_object *owner = nullptr;                /* the socket whose event/port gets the completion (a reference) */
     ws_cb cb = nullptr; tt_object *thread = nullptr;   /* completion routine: an APC to the issuing thread */
     uint64_t issuer = 0;                      /* tt_issuer(): CancelIo cancels only the calling thread's operations */
+    iovec iov_inline[4] = {}; size_t iov_n = 0;
     std::vector<iovec> iov; size_t total = 0, done = 0;
+    iovec *iov_data() { return iov.empty() ? iov_inline : iov.data(); }
+    size_t iov_size() const { return iov.empty() ? iov_n : iov.size(); }
+    void iov_push(iovec v)
+    {
+        if (iov.empty() && iov_n < 4) { iov_inline[iov_n++] = v; return; }
+        if (iov.empty()) iov.assign(iov_inline, iov_inline + iov_n);
+        iov.push_back(v);
+    }
     int flags = 0;
     void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
     sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
@@ -125,42 +134,50 @@ struct sock_op {
 struct done_op { sock_op *op; DWORD status; };
 }
 using namespace tt_ws2;
-struct tt_sock {
-    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_t wm = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for waiters list (order: m -> wm) */
+struct alignas(64) tt_sock {
+    /* Cache line 0: read-mostly identity and socket options */
     tt_object *o = nullptr;
-    int family = 0, type = 0, proto = 0, state = ST_FRESH;
+    int family = 0, type = 0, proto = 0;
     bool nonblock = false;
     bool sync_io = false;                      /* WSASocket without WSA_FLAG_OVERLAPPED: a synchronous file object, whose blocking
                                                 * calls CancelSynchronousIo ends (WSA_OPERATION_ABORTED); socket() makes overlapped ones */
+    bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
+    bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
+    DWORD rcv_ms = 0, snd_ms = 0;
+    uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
+
+    /* Isolated cache line for atomic sref fd pinning (contended across concurrent TX/RX threads) */
+    alignas(64) int inflight = 0;              /* srefs using the fd now (atomic) */
+
+    /* Reactor / event-select / overlapped queue lock and state */
+    alignas(64) pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    int state = ST_FRESH;
     bool rd_eof = false;                       /* the peer's FIN was seen */
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
-    bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
-    struct sock_waiter *waiters = nullptr;    /* threads blocked in wait_fd/poll_sockets on this socket (wm) */
-    int inflight = 0;                          /* srefs using the fd now (atomic) */
-    int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
-    bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
+    bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
-    std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
     uint32_t armed = 0;                        /* active epoll mask (0 when disarmed by EPOLLONESHOT/MOD) */
-    bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
-    DWORD rcv_ms = 0, snd_ms = 0;
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
      * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
      * it. WSAEventSelect keeps both; WSAAsyncSelect starts over. */
-    tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0; int errs[10] = {};
+    tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0, deferred_reenable = 0; int errs[10] = {};
     HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
+    int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
+    std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
     std::deque<sock_op *> rq, wq;
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
-    uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
+
+    /* Isolated cache line for blocking-waiter list leaf lock (order: m -> wm) */
+    alignas(64) pthread_mutex_t wm = PTHREAD_MUTEX_INITIALIZER;
+    struct sock_waiter *waiters = nullptr;    /* threads blocked in wait_fd/poll_sockets on this socket (wm) */
 };
 #define WSAEDISCON 10101
 #define WSAEHOSTDOWN 10064
@@ -248,6 +265,9 @@ void pins_trim(pin_table *pt);
 LONG post_events(tt_sock *s, LONG fire);
 void protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto);
 void reenable(tt_sock *s, LONG bits, bool consumed = true);
+tt_object *ev_bind_set_locked(tt_sock *s, tt_object *new_ev);
+void ev_bind_attach(tt_object *ev, tt_sock *s);
+void flush_deferred_locked(tt_sock *s);
 void retire_fd_locked(tt_sock *s, int fd);
 bool reuse_locked(tt_sock *s);
 bool selected(const tt_sock *s);

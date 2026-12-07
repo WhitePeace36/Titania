@@ -213,6 +213,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     pthread_mutex_lock(&q->lock);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
     int w = q->head;
+    int new_mm_idx = -1;
     for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
         bool keep = true;
         if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
@@ -239,10 +240,12 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
             }
         }
         if (keep) {
+            if (r == q->coalesce_mm_idx) new_mm_idx = w;
             if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r]; }
             w = (w + 1) % QMAX;
         }
     }
+    q->coalesce_mm_idx = new_mm_idx;
     pthread_mutex_unlock(&raw_lock);
     __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */

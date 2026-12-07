@@ -242,6 +242,21 @@ static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR 
  * that was only delayed by an interrupt past the threshold reports TRUE, the harmless direction. */
 bool tt_yield(void)
 {
+#ifdef __x86_64__
+    if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) != 0, 1)) {
+        uint32_t lo0, hi0, lo1, hi1;
+        __asm__ volatile("rdtsc" : "=a"(lo0), "=d"(hi0));
+        sched_yield();
+        __asm__ volatile("rdtsc" : "=a"(lo1), "=d"(hi1));
+        uint64_t t0 = ((uint64_t)hi0 << 32) | lo0;
+        uint64_t t1 = ((uint64_t)hi1 << 32) | lo1;
+        uint64_t mul = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
+        if (__builtin_expect(t1 >= t0 && mul != 0, 1)) {
+            uint64_t ns = (uint64_t)(((__uint128_t)(t1 - t0) * mul) >> 32);
+            return ns >= 1500;
+        }
+    }
+#endif
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
     sched_yield();

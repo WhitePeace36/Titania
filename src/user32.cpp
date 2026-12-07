@@ -17,6 +17,7 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
         if (!q) return &dead_queue;
         pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
+        q->coalesce_mm_idx = -1;
         q->earliest_due = ~0ull;
         q->last_pump_100ns = tt_qpc_fast_100ns();
         /* (no pin: the queue goes with its thread, tt_user_thread_exit, unless a window of it is left, and every window
@@ -99,65 +100,65 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
      * entry (bug: set first, a PeekMessage in between cleared it, missed the entry, and a following
      * MsgWaitForMultipleObjects slept through the message) */
     pthread_mutex_lock(&q->lock);
-    /* Coalesce hardware WM_MOUSEMOVE (and WM_MOUSEWHEEL/WM_MOUSEHWHEEL on the same hwnd and button/modifier
-     * state with additive delta) like Windows / Wine server/queue.c: scan backward past QS_RAWINPUT_,
-     * QS_POSTED_, and non-key QS_INTERNAL_ (stopping at button/key/touch/pointer/capture/window barriers),
-     * and move the merged slot to tail - 1 so chronological order stays fresh and repeated bursts stay O(1).
+    /* Coalesce hardware WM_MOUSEMOVE in O(1) via cached q->coalesce_mm_idx (updating in place
+     * without scanning or shifting queued QS_RAWINPUT_ entries), and coalesce WM_MOUSEWHEEL /
+     * WM_MOUSEHWHEEL in place across skippable entries (QS_RAWINPUT_, QS_INTERNAL_, non-input
+     * QS_POSTED_) while stopping at button/key/touch/pointer/move barriers.
      * A program's posted WM_MOUSEMOVE/wheel messages (QS_POSTED_) stay apart (topic 83). */
-    if (q->tail != q->head &&
-        ((m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) ||
-         ((m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && qs == QS_MOUSEBUTTON_))) {
+    if (q->tail != q->head && m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) {
+        int idx = q->coalesce_mm_idx;
+        if (idx >= 0) {
+            if (q->ring[idx].hwnd == h && q->hw[idx] == hw) {
+                q->ring[idx] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
+                q->hw[idx] = hw;
+                q->qs[idx] = qs;
+                q->xc[idx] = xc;
+                q->pointer_frame_id[idx] = pointer_frame_id;
+                q->extra[idx] = in_send_input ? (LPARAM)injected_extra : 0;
+                q->input_src[idx] = input_src;
+                uint32_t bit = qs_report(qs);
+                uint32_t prev_changed = __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&q->lock);
+                if (!(prev_changed & bit))
+                    tt_thread_wake_msg(t);
+                return true;
+            }
+            q->coalesce_mm_idx = -1;
+        }
+    } else if (q->tail != q->head && (m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && qs == QS_MOUSEBUTTON_) {
         int last = (q->tail + QMAX - 1) % QMAX;
         int match = -1;
         WPARAM merged_w = w;
         for (int i = last; ; i = (i + QMAX - 1) % QMAX) {
             const MSG &em = q->ring[i];
             uint16_t c = q->qs[i];
-            if (m == WM_MOUSEMOVE) {
-                if (em.message == WM_MOUSEMOVE && c == QS_MOUSEMOVE_) {
-                    if (em.hwnd == h && q->hw[i] == hw) match = i;
-                    break;
-                }
-            } else {
-                if (em.message == m && c == QS_MOUSEBUTTON_) {
-                    if (em.hwnd == h && q->hw[i] == hw && (em.wParam & 0xFFFF) == (w & 0xFFFF)) {
-                        int sum = (int)(int16_t)HIWORD_(em.wParam) + (int)(int16_t)HIWORD_(w);
-                        if (sum != 0 && sum >= INT16_MIN && sum <= INT16_MAX) {
-                            merged_w = (w & 0xFFFF) | ((WPARAM)(uint16_t)(int16_t)sum << 16);
-                            match = i;
-                        }
+            if (em.message == m && c == QS_MOUSEBUTTON_) {
+                if (em.hwnd == h && q->hw[i] == hw && (em.wParam & 0xFFFF) == (w & 0xFFFF)) {
+                    int sum = (int)(int16_t)HIWORD_(em.wParam) + (int)(int16_t)HIWORD_(w);
+                    if (sum != 0 && sum >= INT16_MIN && sum <= INT16_MAX) {
+                        merged_w = (w & 0xFFFF) | ((WPARAM)(uint16_t)(int16_t)sum << 16);
+                        match = i;
                     }
-                    break;
                 }
+                break;
             }
             bool can_skip = (c == QS_RAWINPUT_) || (c == QS_INTERNAL_) ||
                             ((c & QS_POSTED_) != 0 && !(c & (QS_KEY_ | QS_MOUSEBUTTON_ | QS_MOUSEMOVE_ | QS_TOUCH_ | QS_POINTER_)));
             if (!can_skip || i == q->head) break;
         }
         if (match >= 0) {
-            for (int j = match; j != last; ) {
-                int nxt = (j + 1) % QMAX;
-                q->ring[j] = q->ring[nxt];
-                q->hw[j] = q->hw[nxt];
-                q->qs[j] = q->qs[nxt];
-                q->xc[j] = q->xc[nxt];
-                q->pointer_frame_id[j] = q->pointer_frame_id[nxt];
-                q->extra[j] = q->extra[nxt];
-                q->input_src[j] = q->input_src[nxt];
-                j = nxt;
-            }
-            q->ring[last] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
-            q->hw[last] = hw;
-            q->qs[last] = qs;
-            q->xc[last] = xc;
-            q->pointer_frame_id[last] = pointer_frame_id;
-            q->extra[last] = in_send_input ? (LPARAM)injected_extra : 0;
-            q->input_src[last] = input_src;
+            q->ring[match] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
+            q->hw[match] = hw;
+            q->qs[match] = qs;
+            q->xc[match] = xc;
+            q->pointer_frame_id[match] = pointer_frame_id;
+            q->extra[match] = in_send_input ? (LPARAM)injected_extra : 0;
+            q->input_src[match] = input_src;
+            q->coalesce_mm_idx = -1;
             uint32_t bit = qs_report(qs);
-            uint32_t prev_changed = __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
+            __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
-            if (!(m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_ && (prev_changed & bit)))
-                tt_thread_wake_msg(t);
+            tt_thread_wake_msg(t);
             return true;
         }
     }
@@ -185,6 +186,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             j = p;
         }
         int new_head = (q->head + 1) % QMAX;
+        q->coalesce_mm_idx = -1;
         __atomic_store_n(&q->head, new_head, __ATOMIC_RELEASE);
         if (qs != QS_MOUSEMOVE_) {
             bool has_mm = false;
@@ -193,13 +195,21 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
         }
     }
-    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
-    q->hw[q->tail] = hw;
-    q->qs[q->tail] = qs;
-    q->xc[q->tail] = xc;
-    q->pointer_frame_id[q->tail] = pointer_frame_id;
-    q->extra[q->tail] = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;
-    q->input_src[q->tail] = input_src;
+    int slot = q->tail;
+    q->ring[slot] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
+    q->hw[slot] = hw;
+    q->qs[slot] = qs;
+    q->xc[slot] = xc;
+    q->pointer_frame_id[slot] = pointer_frame_id;
+    q->extra[slot] = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;
+    q->input_src[slot] = input_src;
+    if (m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) {
+        q->coalesce_mm_idx = slot;
+    } else {
+        bool can_skip = (qs == QS_RAWINPUT_) || (qs == QS_INTERNAL_) ||
+                        ((qs & QS_POSTED_) != 0 && !(qs & (QS_KEY_ | QS_MOUSEBUTTON_ | QS_MOUSEMOVE_ | QS_TOUCH_ | QS_POINTER_)));
+        if (!can_skip) q->coalesce_mm_idx = -1;
+    }
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);

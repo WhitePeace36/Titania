@@ -13,6 +13,7 @@
  * routines and completion ports, WSAEventSelect, AcceptEx/ConnectEx/DisconnectEx.
  */
 #include "ws2_32_internal.h"
+#include <unordered_map>
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
 
@@ -533,6 +534,10 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
     retire_fd_locked(s, old);
     s->state = ST_FRESH; s->rd_eof = s->dead = false; s->connected_at = 0;
+    if (s->deferred_reenable) {
+        __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
+        if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
     __atomic_store_n(&s->enabled, (LONG)0x3FF, __ATOMIC_RELAXED);
     __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED);
@@ -717,7 +722,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             return 1;
         }
         msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
-        m.msg_iov = op->iov.data(); m.msg_iovlen = op->iov.size();
+        m.msg_iov = op->iov_data(); m.msg_iovlen = op->iov_size();
         if (op->from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (op->msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
@@ -757,7 +762,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
     case OP_SEND:
         for (;;) {
             iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
-            slice_iov(op->iov.data(), op->iov.size(), op->done, v, 64, vheap, &vp, &vn);
+            slice_iov(op->iov_data(), op->iov_size(), op->done, v, 64, vheap, &vp, &vn);
             msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn;
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
             if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
@@ -957,6 +962,13 @@ sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb)
 }
 void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
 {
+    if (n <= 4) {
+        op->iov.clear();
+        op->iov_n = n;
+        for (DWORD i = 0; i < n; i++) { op->iov_inline[i].iov_base = b[i].buf; op->iov_inline[i].iov_len = b[i].len; op->total += b[i].len; }
+        return;
+    }
+    op->iov_n = 0;
     op->iov.resize(n);
     for (DWORD i = 0; i < n; i++) { op->iov[i].iov_base = b[i].buf; op->iov[i].iov_len = b[i].len; op->total += b[i].len; }
 }
@@ -1349,7 +1361,10 @@ void tt_sock_destroy(tt_object *o)
 {
     tt_sock *s = o->u.file.sock;
     o->u.file.sock = nullptr;
-    if (s->ev) tt_object_release(s->ev);
+    if (s->ev) {
+        tt_object *old = ev_bind_set_locked(s, nullptr);
+        if (old) tt_object_release(old);
+    }
     pthread_mutex_destroy(&s->wm);
     pthread_mutex_destroy(&s->m);
     delete s;
@@ -1502,26 +1517,182 @@ static void close_all_sockets()
     }
     free(hs);
 }
+/* Leaf lock mapping a WSAEventSelect event object -> bound tt_sock* list so waits/queries on the
+ * event can flush deferred FD_READ/FD_OOB re-arms synchronously without per-packet epoll_ctl(MOD).
+ * Lock order: s->m -> ev_bind_lock (tt_sock_ev_flush never takes s->m under ev_bind_lock). */
+static pthread_mutex_t ev_bind_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<tt_object *, std::vector<tt_sock *>> ev_binds;
+
+void tt_ws2::ev_bind_attach(tt_object *ev, tt_sock *s)
+{
+    if (!ev) return;
+    tt::ScopedLock l(ev_bind_lock);
+    auto &v = ev_binds[ev];
+    if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+}
+tt_object *tt_ws2::ev_bind_set_locked(tt_sock *s, tt_object *new_ev)
+{
+    tt_object *old = s->ev;
+    if (s->deferred_reenable) {
+        LONG def = s->deferred_reenable;
+        __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
+        if (old) __atomic_sub_fetch(&old->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->enabled, s->enabled | def, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
+    }
+    s->ev = new_ev;
+    if (old != new_ev) {
+        tt::ScopedLock l(ev_bind_lock);
+        if (old) {
+            auto it = ev_binds.find(old);
+            if (it != ev_binds.end()) {
+                auto &v = it->second;
+                v.erase(std::remove(v.begin(), v.end(), s), v.end());
+                if (v.empty()) ev_binds.erase(it);
+            }
+        }
+        if (new_ev) {
+            auto &v = ev_binds[new_ev];
+            if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+        }
+    }
+    return old;
+}
+/* s->m held: materialize deferred FD_READ/FD_OOB re-arm. Runs a single non-blocking poll(0) so
+ * partial-read-then-wait/enum preserves exact Win32 semantics synchronously, then re-arms epoll. */
+void tt_ws2::flush_deferred_locked(tt_sock *s)
+{
+    LONG def = s->deferred_reenable;
+    if (!def) return;
+    __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
+    if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->enabled, s->enabled | def, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
+    if (s->closed || !selected(s)) return;
+    int fd = s->o->u.file.fd;
+    if (fd < 0) return;
+    LONG act = s->mask & s->enabled;
+    if ((s->type != SOCK_STREAM || s->state == ST_CONNECTED) && !s->dead && (act & (WS_FD_READ | WS_FD_OOB))) {
+        short pev = 0;
+        if (act & WS_FD_READ) pev |= POLLIN;
+        if (!s->rd_eof && (act & WS_FD_OOB)) pev |= POLLPRI;
+        LONG fire = 0;
+        if (is_udp(s) && (act & WS_FD_READ) && udp_readable_pending(s)) fire |= WS_FD_READ;
+        if (pev) {
+            pollfd p = { fd, pev, 0 };
+            int pr = poll(&p, 1, 0);
+            if (pr > 0) {
+                short re = p.revents;
+                if ((re & POLLERR) && is_udp(s)) {
+                    re &= ~(short)POLLERR;
+                    if (udp_poll_err(s, fd)) re |= POLLIN;
+                }
+                if (s->type != SOCK_STREAM) {
+                    if ((re & (POLLIN | POLLERR)) && (act & WS_FD_READ)) fire |= WS_FD_READ;
+                    if ((re & POLLPRI) && (act & WS_FD_OOB)) fire |= WS_FD_OOB;
+                } else {
+                    if ((re & POLLPRI) && !s->rd_eof && (act & WS_FD_OOB)) fire |= WS_FD_OOB;
+                    if (re & (POLLIN | POLLERR | POLLHUP)) {
+                        char c;
+                        ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                        if (r > 0 && (act & WS_FD_READ)) fire |= WS_FD_READ;
+                    }
+                }
+            }
+        }
+        if (fire & WS_FD_READ) s->errs[0] = 0;
+        if (fire) post_events(s, fire);
+    }
+    update_interest(s);
+}
+void tt_sock_ev_flush(tt_object *ev)
+{
+    if (!ev || !__atomic_load_n(&ev->sock_ev_dirty, __ATOMIC_ACQUIRE)) return;
+    tt_object *stk[16];
+    size_t n = 0;
+    std::vector<tt_object *> heap;
+    pthread_mutex_lock(&ev_bind_lock);
+    auto it = ev_binds.find(ev);
+    if (it != ev_binds.end()) {
+        for (tt_sock *s : it->second) {
+            if (!__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE)) continue;
+            tt_object *o = s->o;
+            int refs = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            if (refs <= 0) continue;
+            if (n < 16) stk[n++] = o;
+            else heap.push_back(o);
+        }
+    }
+    pthread_mutex_unlock(&ev_bind_lock);
+    for (size_t i = 0; i < n; i++) {
+        tt_sock *s = stk[i]->u.file.sock;
+        if (s) {
+            pthread_mutex_lock(&s->m);
+            flush_deferred_locked(s);
+            pthread_mutex_unlock(&s->m);
+        }
+        tt_object_release(stk[i]);
+    }
+    for (tt_object *o : heap) {
+        tt_sock *s = o->u.file.sock;
+        if (s) {
+            pthread_mutex_lock(&s->m);
+            flush_deferred_locked(s);
+            pthread_mutex_unlock(&s->m);
+        }
+        tt_object_release(o);
+    }
+}
 /* WSAEventSelect: these calls re-enable the network events they consume.
  * consumed == true: data/event was actually consumed (clear s->recorded and re-enable bits).
+ *   For WSAEventSelect sockets (s->ev && !s->hwnd), FD_READ/FD_OOB re-arm is deferred until EAGAIN
+ *   (consumed == false) or a wait/enum on s->ev (flush_deferred_locked), turning an N-packet UDP
+ *   burst from N epoll_ctl(MOD) + N reactor wakeups into 1.
  * consumed == false (e.g. EAGAIN): NEVER wipe s->recorded for an event the reactor just recorded
- * after our syscall returned EAGAIN, and only re-enable bits not already recorded. */
+ *   after our syscall returned EAGAIN, and flush any deferred re-arm into epoll now. */
 void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
 {
-    if (!consumed && (__atomic_load_n(&s->enabled, __ATOMIC_RELAXED) & bits) == bits &&
-        !__atomic_load_n(&s->quiet, __ATOMIC_RELAXED))
-        return;
-    if ((__atomic_load_n(&s->enabled, __ATOMIC_RELAXED) & bits) == bits &&
-        !__atomic_load_n(&s->mask, __ATOMIC_RELAXED) &&
-        !(__atomic_load_n(&s->recorded, __ATOMIC_RELAXED) & bits))
-        return;
+    if (!consumed) {
+        if (!__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE) &&
+            (__atomic_load_n(&s->enabled, __ATOMIC_RELAXED) & bits) == bits &&
+            !__atomic_load_n(&s->quiet, __ATOMIC_RELAXED))
+            return;
+    } else {
+        if ((bits & ~(WS_FD_READ | WS_FD_OOB)) == 0 &&
+            (__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE) & bits) == bits &&
+            !(__atomic_load_n(&s->recorded, __ATOMIC_RELAXED) & bits) &&
+            !__atomic_load_n(&s->hwnd, __ATOMIC_RELAXED))
+            return;
+        if ((__atomic_load_n(&s->enabled, __ATOMIC_RELAXED) & bits) == bits &&
+            !__atomic_load_n(&s->mask, __ATOMIC_RELAXED) &&
+            !(__atomic_load_n(&s->recorded, __ATOMIC_RELAXED) & bits))
+            return;
+    }
     pthread_mutex_lock(&s->m);
     if (consumed) {
-        __atomic_store_n(&s->enabled, s->enabled | bits, __ATOMIC_RELAXED);
         __atomic_store_n(&s->recorded, s->recorded & ~bits, __ATOMIC_RELAXED);   /* a recorded but unread event of these kinds is gone, too */
+        if (s->ev && !s->hwnd && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0) {
+            if ((s->enabled & bits) != bits || s->quiet) {
+                LONG prev = s->deferred_reenable;
+                LONG next = prev | bits;
+                if (next != prev) {
+                    if (!prev) __atomic_add_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&s->deferred_reenable, next, __ATOMIC_RELEASE);
+                }
+            }
+            pthread_mutex_unlock(&s->m);
+            return;
+        }
+        __atomic_store_n(&s->enabled, s->enabled | bits, __ATOMIC_RELAXED);
     } else {
-        LONG en = bits & ~s->recorded;
-        if ((s->enabled & en) == en && !s->quiet) { pthread_mutex_unlock(&s->m); return; }
+        LONG def = s->deferred_reenable;
+        if (def) {
+            __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
+            if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+        }
+        LONG en = (bits | def) & ~s->recorded;
+        if (!def && (s->enabled & en) == en && !s->quiet) { pthread_mutex_unlock(&s->m); return; }
         __atomic_store_n(&s->enabled, s->enabled | en, __ATOMIC_RELAXED);
     }
     if (selected(s)) { __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED); update_interest(s); }

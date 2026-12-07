@@ -407,24 +407,34 @@ bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
 {
     if (!ww || !wl.ok || (!pw.mgr && !wl.locked)) return false;
     tt_wl_lock();
-    bool sent = false;
+    bool sent = false, need_flush = false;
     if (wl.locked) {
         double sx, sy;
         if (ww == pw.lock_ww && ww->surface) {
             pw.hint_ww = ww; pw.hint_x = ax; pw.hint_y = ay;
             if (app_to_surface(ww, ax, ay, pw.lock_vk, &sx, &sy)) {
-                zwp_locked_pointer_v1_set_cursor_position_hint(wl.locked, wl_fixed_from_double(sx), wl_fixed_from_double(sy));
-                /* double-buffered: the content surface's next frame applies it (Mesa's WSI owns its
-                 * commits); our own surface is committed here */
-                if (!pw.lock_vk && ww->configured && ww->shown) wl_surface_commit(ww->surface);
-                else if (pw.lock_vk) pw.hint_vk_pending = true;
-                pw.hints++;
-                sent = true;
+                wl_fixed_t fx = wl_fixed_from_double(sx), fy = wl_fixed_from_double(sy);
+                if (pw.hint_sent && pw.hint_fx == fx && pw.hint_fy == fy) {
+                    sent = true;
+                } else {
+                    zwp_locked_pointer_v1_set_cursor_position_hint(wl.locked, fx, fy);
+                    /* double-buffered: the content surface's next frame applies it (Mesa's WSI owns its
+                     * commits); our own surface is committed here */
+                    if (!pw.lock_vk && ww->configured && ww->shown) wl_surface_commit(ww->surface);
+                    else if (pw.lock_vk) pw.hint_vk_pending = true;
+                    pw.hint_fx = fx; pw.hint_fy = fy; pw.hint_sent = true;
+                    pw.hints++;
+                    sent = true;
+                    need_flush = true;
+                }
             }
         }
-    } else sent = warp_send(ww, ax, ay);
+    } else {
+        sent = warp_send(ww, ax, ay);
+        need_flush = sent;
+    }
     tt_wl_unlock();
-    if (sent) flush();
+    if (need_flush) flush();
     return sent;
 }
 /* pointer motion (and enter) on ww while a warp is in flight: true drops it */
@@ -452,8 +462,8 @@ void tt_wl::warp_dispatch(void)
 void tt_wl::warp_forget(struct tt_wl_window *ww)
 {
     for (decltype(pw.fifo)::value_type &r : pw.fifo) if (r.ww == ww) r.ww = NULL;
-    if (pw.lock_ww == ww) pw.lock_ww = NULL;
-    if (pw.hint_ww == ww) pw.hint_ww = NULL;
+    if (pw.lock_ww == ww) { pw.lock_ww = NULL; pw.hint_sent = false; }
+    if (pw.hint_ww == ww) { pw.hint_ww = NULL; pw.hint_sent = false; }
 }
 /* test hooks: warps and lock hints sent so far, warps still in flight */
 int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; if (pending) *pending = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE); return pw.warps; }
@@ -471,6 +481,7 @@ void tt_wl::drop_lock(bool unlock)
     /* the hint may never have been committed (no frame since): the warp puts the pointer there */
     if (unlock && pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
     pw.lock_ww = pw.hint_ww = NULL;
+    pw.hint_sent = false;
     /* SetCursor may have arrived while the pointer lock was held (SDL3 exits relative mouse mode by
      * calling SetCursor before ClipCursor(NULL)); re-apply after destroying the lock so the compositor restores it */
     if (unlock) apply_cursor();
@@ -539,7 +550,7 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
         wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
     }
     if (ls && !wl.locked) {
-        pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_vk_pending = false;
+        pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_sent = false; pw.hint_vk_pending = false;
         wl.locked_surface = ls;
         wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);

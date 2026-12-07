@@ -1022,6 +1022,7 @@ typedef struct tt_object {
     struct tt_object *port;
     ULONG_PTR port_key;
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2) */
+    uint32_t sock_ev_dirty;                   /* atomic count of WSAEventSelect sockets with deferred FD_READ/FD_OOB re-arm on this event */
     struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
     void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */
 } tt_object;
@@ -1207,6 +1208,7 @@ static inline int tt_dlclose_ns(void *h) { tt_nosuspend_enter(); int r = dlclose
 #define dlclose(h) tt_dlclose_ns(h)
 /* sockets (ws2_32.cpp): SOCKET values are handles of TT_OBJ_FILE objects with u.file.sock set */
 void tt_sock_destroy(tt_object *o);
+void tt_sock_ev_flush(tt_object *ev);         /* ws2_32.cpp: flush deferred WSAEventSelect re-arm before waiting/querying ev */
 void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop its Winsock pins and waits */
 void tt_sock_unwound(tt_thread *t, uintptr_t sp);   /* an unwind/longjmp to the frame at sp: Winsock calls below it are gone */
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */

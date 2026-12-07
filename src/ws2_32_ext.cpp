@@ -56,7 +56,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;
-    if (sendbuf && sendlen) { op->iov.push_back({ sendbuf, sendlen }); op->total = sendlen; }
+    if (sendbuf && sendlen) { op->iov_push({ sendbuf, sendlen }); op->total = sendlen; }
     return submit(r.s, op, false, sent) == 0;
 }
 /* queue an operation that completes later even when it could finish now (TransmitFile, TransmitPackets
@@ -582,10 +582,10 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     }
     tt_sock *s = r.s;
     pthread_mutex_lock(&s->m);
-    tt_object *old = s->ev;
     /* Reported events stay reported and recorded ones stay recorded (also across WSAEventSelect(s, 0, 0)):
      * the event is set again for those the new mask has, the rest come when the app re-enables them */
-    s->ev = e; __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
+    tt_object *old = ev_bind_set_locked(s, e);
+    __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
     s->hwnd = nullptr; s->wmsg = 0;   /* cancels WSAAsyncSelect */
     if (tt_debug > 1) TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
@@ -606,8 +606,7 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
     if (mask && !((BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow"))(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     tt_sock *s = r.s;
     pthread_mutex_lock(&s->m);
-    tt_object *old = s->ev;
-    s->ev = nullptr;   /* cancels WSAEventSelect */
+    tt_object *old = ev_bind_set_locked(s, nullptr);   /* cancels WSAEventSelect */
     s->hwnd = mask ? hwnd : nullptr; s->wmsg = msg; s->wparam = h;
     __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->enabled, (LONG)WS_FD_ALL_EVENTS, __ATOMIC_RELAXED);
     __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
@@ -629,22 +628,44 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!ne) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    static BOOL (WINAPI *pResetEvent)(HANDLE);
+    if (!pResetEvent) pResetEvent = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent");
     pthread_mutex_lock(&r.s->m);
+    if (r.s->deferred_reenable) flush_deferred_locked(r.s);
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
     ne->lNetworkEvents = got;
     if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
     for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (got >> i) & 1 ? r.s->errs[i] : 0;
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
-    if (ev) k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(ev);   /* under the lock: a new event cannot slip between */
+    if (ev && pResetEvent) pResetEvent(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);
     return 0;
 }
-WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void) { return k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA")(nullptr, TRUE, FALSE, nullptr); }
+WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void)
+{
+    static HANDLE (WINAPI *pCreateEventA)(void *, BOOL, BOOL, LPCSTR);
+    if (!pCreateEventA) pCreateEventA = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA");
+    return pCreateEventA(nullptr, TRUE, FALSE, nullptr);
+}
 static WINAPI BOOL tt_WSACloseEvent(HANDLE h) { return tt_handle_close(h); }
-WINAPI BOOL tt_ws2::tt_WSASetEvent(HANDLE h) { return k32<BOOL (WINAPI *)(HANDLE)>("SetEvent")(h); }
-static WINAPI BOOL tt_WSAResetEvent(HANDLE h) { return k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(h); }
+WINAPI BOOL tt_ws2::tt_WSASetEvent(HANDLE h)
+{
+    static BOOL (WINAPI *pSetEvent)(HANDLE);
+    if (!pSetEvent) pSetEvent = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent");
+    return pSetEvent(h);
+}
+static WINAPI BOOL tt_WSAResetEvent(HANDLE h)
+{
+    static BOOL (WINAPI *pResetEvent)(HANDLE);
+    if (!pResetEvent) pResetEvent = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent");
+    return pResetEvent(h);
+}
 static WINAPI DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
-{ return k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx")(n, evs, all, ms, alertable); }
+{
+    static DWORD (WINAPI *pWFMOEx)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+    if (!pWFMOEx) pWFMOEx = k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx");
+    return pWFMOEx(n, evs, all, ms, alertable);
+}
 
 /* ------------------------------------------------------------------ catalog */
 

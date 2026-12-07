@@ -177,6 +177,7 @@ struct tt_msgq {
     LPARAM extra[QMAX];        /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
     uint16_t input_src[QMAX];  /* packed (device | (origin << 8)) per slot (GetCurrentInputMessageSource) */
     int head, tail;
+    int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */

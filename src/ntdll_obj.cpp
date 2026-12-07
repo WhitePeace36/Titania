@@ -1325,6 +1325,7 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(buf, 8, &pst)) return pst;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) tt_sock_ev_flush(r.get());
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_evs(r)->manual ? 0 : 1, (LONG)tt_evs(r)->signaled };
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());

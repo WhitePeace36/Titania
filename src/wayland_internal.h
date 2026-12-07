@@ -325,6 +325,8 @@ struct tt_wl_pw_t {
     bool lock_vk;
     struct tt_wl_window *hint_ww;     /* the cursor position while locked: where the pointer goes on unlock */
     double hint_x, hint_y;
+    wl_fixed_t hint_fx, hint_fy;
+    bool hint_sent;                   /* identical locked-pointer hint already sent */
     bool hint_vk_pending;             /* a hint on the content surface not committed by us */
     int warps, hints;                 /* test hooks: requests sent */
 };

@@ -1154,12 +1154,22 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret)
         o->NumberOfProcessors = (char)n;
         return ST_SUCCESS;
     }
-    case 3: {   /* SystemTimeOfDayInformation */
-        if (!need(48)) return ST_INFO_LENGTH_MISMATCH;
-        memset(b, 0, 48);
+    case 3: {   /* SystemTimeOfDayInformation: Windows accepts any len <= 48 (tier0.dll passes len = 32) */
+        if (len > 48) {
+            if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        int64_t tod[6] = {};
         struct timespec now, up; clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &up);
         int64_t cur = to_ft(now), boot = cur - (up.tv_sec * 10000000LL + up.tv_nsec / 100);
-        ((int64_t *)b)[0] = boot; ((int64_t *)b)[1] = cur;
+        time_t sec = now.tv_sec; struct tm lt; localtime_r(&sec, &lt);
+        int64_t sbias = tt_suspend_bias_ns();
+        tod[0] = boot;
+        tod[1] = cur;
+        tod[2] = -(int64_t)lt.tm_gmtoff * 10000000LL;   /* TimeZoneBias */
+        tod[5] = sbias > 0 ? sbias / 100 : 0;            /* SleepTimeBias */
+        if (len) memcpy(b, tod, len);
+        if (ret) memcpy(ret, &len, sizeof len);
         return ST_SUCCESS;
     }
     case 8: {   /* SystemProcessorPerformanceInformation: one entry per CPU from /proc/stat */
