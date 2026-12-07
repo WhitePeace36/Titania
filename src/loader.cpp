@@ -601,12 +601,8 @@ static bool sechost_advapi_name(const char *n)
         /* LSA Policy */
         "LsaOpenPolicy", "LsaClose", "LsaFreeMemory", "LsaAddAccountRights", "LsaRemoveAccountRights",
         "LsaEnumerateAccountRights", "LsaNtStatusToWinError",
-        "AuditQuerySystemPolicy", "CredIsMarshaledCredentialW", "CredMarshalCredentialA", "CredMarshalCredentialW",
-        "CredReadDomainCredentialsA", "CredReadDomainCredentialsW", "CredUnmarshalCredentialA", "CredUnmarshalCredentialW",
-        "EnumDependentServicesW",
         "LsaEnumerateAccountsWithUserRight", "LsaLookupNames2", "LsaLookupSids", "LsaQueryInformationPolicy",
         "LsaRetrievePrivateData", "LsaSetInformationPolicy", "LsaSetSecret", "LsaStorePrivateData",
-        "NotifyServiceStatusChangeW",
     };
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;

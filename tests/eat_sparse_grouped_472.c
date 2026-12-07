@@ -189,9 +189,16 @@ static void test_sechost(void)
 
     AUDIT_POL_ sp = { subs[0], 3, cats[0] };
     CHECK(pSetSys(&sp, 1));
+    /* M1 + L1: AuditQuerySystemPolicy sees policy set by AuditSetSystemPolicy + populated CategoryGuid */
+    BOOLEAN (WINAPI *pQrySys)(const GUID *, ULONG, AUDIT_POL_ **) = (void *)GetProcAddress(h, "AuditQuerySystemPolicy");
+    AUDIT_POL_ *qsys = NULL;
+    CHECK(pQrySys(&subs[0], 1, &qsys) && qsys != NULL && qsys[0].AuditingInformation == 3 &&
+          memcmp(&qsys[0].CategoryGuid, &cats[0], sizeof(GUID)) == 0);
+    pAuditFree(qsys);
     static const BYTE kSid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }; /* S-1-5-18 */
     AUDIT_POL_ *eff = NULL;
-    CHECK(pEff(kSid, &subs[0], 1, &eff) && eff != NULL && eff[0].AuditingInformation == 3);
+    CHECK(pEff(kSid, &subs[0], 1, &eff) && eff != NULL && eff[0].AuditingInformation == 3 &&
+          memcmp(&eff[0].CategoryGuid, &cats[0], sizeof(GUID)) == 0);
     pAuditFree(eff);
     pAuditFree(subs);
     pAuditFree(cats);
@@ -224,13 +231,27 @@ static void test_sechost(void)
     CHECK(pProtA(FALSE, secret_a, (DWORD)strlen(secret_a) + 1, prot_a, &pa_cap, &ptype));
     char dec_a[128] = {0}; DWORD da_cap = 128;
     CHECK(pUnprotA(FALSE, prot_a, pa_cap, dec_a, &da_cap) && strcmp(dec_a, secret_a) == 0);
+    /* L3: reject mid-stream '=' padding in base64 */
+    char bad_b64[] = "TTCP1:AA==AAAA";
+    da_cap = 128;
+    CHECK(!pUnprotA(FALSE, bad_b64, (DWORD)strlen(bad_b64), dec_a, &da_cap));
 
-    /* CredParseUserNameWithType */
+    /* H4: CredEncryptAndMarshalBinaryBlob freed via CredFree (no ProcessHeap/glibc mismatch!) */
+    BOOL (WINAPI *pEncBlob)(const BYTE *, DWORD, WCHAR **) = (void *)GetProcAddress(h, "CredEncryptAndMarshalBinaryBlob");
+    void (WINAPI *pCredFree)(void *) = (void *)GetProcAddress(h, "CredFree");
+    BYTE raw_blob[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    WCHAR *marshaled_blob = NULL;
+    CHECK(pEncBlob(raw_blob, 4, &marshaled_blob) && marshaled_blob != NULL);
+    pCredFree(marshaled_blob);
+
+    /* CredParseUserNameWithType (M4: optional NULL out-params) */
     LONG (WINAPI *pParseU)(US_ *, US_ *, US_ *, ULONG *) = (void *)GetProcAddress(h, "CredParseUserNameWithType");
     WCHAR domuser[] = L"CORP\\alice";
     US_ full_us = { (USHORT)(wcslen(domuser) * 2), (USHORT)((wcslen(domuser) + 1) * 2), domuser };
     US_ u_out = {0}, d_out = {0}; ULONG utype = 0;
     CHECK(pParseU(&full_us, &u_out, &d_out, &utype) == 0 && utype == 2 && d_out.Length == 8 && u_out.Length == 10);
+    utype = 99;
+    CHECK(pParseU(&full_us, NULL, NULL, &utype) == 0 && utype == 2);
 
     /* CapabilityCheck */
     BOOL (WINAPI *pCap)(HANDLE, LPCWSTR, BOOL *) = (void *)GetProcAddress(h, "CapabilityCheck");
@@ -238,24 +259,44 @@ static void test_sechost(void)
     CHECK(!pCap(NULL, NULL, &has_cap));
     CHECK(pCap(NULL, L"internetClient", &has_cap) && has_cap == TRUE);
 
-    /* LSA secrets */
+    /* H1: Unified LSA secrets (LsaCreateSecret -> LsaSetSecret -> LsaOpenSecret -> LsaQuerySecret -> LsaDelete -> LsaClose) */
     LONG (WINAPI *pOpenPol)(void *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "LsaLookupOpenLocalPolicy");
     LONG (WINAPI *pClosePol)(HANDLE) = (void *)GetProcAddress(h, "LsaLookupClose");
+    LONG (WINAPI *pLsaFreeMem)(void *) = (void *)GetProcAddress(h, "LsaFreeMemory");
     LONG (WINAPI *pCreateSec)(HANDLE, US_ *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "LsaCreateSecret");
     LONG (WINAPI *pOpenSec)(HANDLE, US_ *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "LsaOpenSecret");
+    LONG (WINAPI *pSetSec)(HANDLE, US_ *, US_ *) = (void *)GetProcAddress(h, "LsaSetSecret");
     LONG (WINAPI *pQuerySec)(HANDLE, void **, int64_t *, void **, int64_t *) = (void *)GetProcAddress(h, "LsaQuerySecret");
     LONG (WINAPI *pDelSec)(HANDLE) = (void *)GetProcAddress(h, "LsaDelete");
     struct { ULONG Len; HANDLE Root; void *Name; ULONG Attr; void *Sd; void *Qos; } oa = { sizeof(oa), NULL, NULL, 0, NULL, NULL };
-    HANDLE pol = NULL, sh = NULL, sh2 = NULL;
-    CHECK(pOpenPol(&oa, 0x00000800 /* POLICY_LOOKUP_NAMES */, &pol) == 0 && pol != NULL);
+    HANDLE pol = NULL, sh = NULL, sh2 = NULL, sh_dup = NULL;
+    CHECK(pOpenPol(&oa, 0x00000820 /* POLICY_LOOKUP_NAMES | POLICY_CREATE_SECRET */, &pol) == 0 && pol != NULL);
     WCHAR sname_w[] = L"L$TestSecret472";
     US_ sname_us = { (USHORT)(wcslen(sname_w) * 2), (USHORT)((wcslen(sname_w) + 1) * 2), sname_w };
+    /* Bad policy handle rejected */
+    CHECK(pCreateSec((HANDLE)(uintptr_t)0x1234, &sname_us, 0xF0000, &sh) == (LONG)0xC0000008);
     CHECK(pCreateSec(pol, &sname_us, 0xF0000, &sh) == 0 && sh != NULL);
-    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh2) == 0 && sh2 == sh);
-    void *cv = (void *)1;
-    CHECK(pQuerySec(sh, &cv, NULL, NULL, NULL) == 0 && cv == NULL);
+    /* Duplicate create returns STATUS_OBJECT_NAME_COLLISION */
+    CHECK(pCreateSec(pol, &sname_us, 0xF0000, &sh_dup) == (LONG)0xC0000035 && sh_dup == NULL);
+    /* Set secret via real LsaSetSecret */
+    WCHAR sval_c[] = L"CurSecretVal";
+    WCHAR sval_o[] = L"OldSecretVal";
+    US_ us_c = { (USHORT)(wcslen(sval_c) * 2), (USHORT)((wcslen(sval_c) + 1) * 2), sval_c };
+    US_ us_o = { (USHORT)(wcslen(sval_o) * 2), (USHORT)((wcslen(sval_o) + 1) * 2), sval_o };
+    CHECK(pSetSec(sh, &us_c, &us_o) == 0);
+    /* Open returns independent handle (sh2 != sh) */
+    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh2) == 0 && sh2 != NULL && sh2 != sh);
+    US_ *qcur = NULL, *qold = NULL; int64_t ct = 0, ot = 0;
+    CHECK(pQuerySec(sh2, (void **)&qcur, &ct, (void **)&qold, &ot) == 0 && qcur != NULL && qold != NULL && ct > 0 && ot > 0);
+    if (qcur) { CHECK(qcur->Length == us_c.Length && memcmp(qcur->Buffer, sval_c, us_c.Length) == 0); pLsaFreeMem(qcur); }
+    if (qold) { CHECK(qold->Length == us_o.Length && memcmp(qold->Buffer, sval_o, us_o.Length) == 0); pLsaFreeMem(qold); }
+    /* LsaDelete unlinks & closes sh; sh2 still safely queries & closes via LsaClose */
     CHECK(pDelSec(sh) == 0);
-    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh2) == (LONG)0xC0000034);
+    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh_dup) == (LONG)0xC0000034);
+    qcur = NULL;
+    CHECK(pQuerySec(sh2, (void **)&qcur, NULL, NULL, NULL) == 0 && qcur != NULL);
+    if (qcur) pLsaFreeMem(qcur);
+    CHECK(pClosePol(sh2) == 0);
     CHECK(pClosePol(pol) == 0);
 
     /* GetServiceDirectory (size query + full), GetServiceRegistryStateKey, QueryServiceDynamicInformation */
@@ -397,8 +438,77 @@ static void test_sspicli_secur32(void)
     CHECK(pCmpId(id1, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
     CHECK(pIsEnc(id1) == FALSE);
     CHECK(pEncryptEx(1, id1) == 0 && pIsEnc(id1) == TRUE);
+    /* H5: SspiCopyAuthIdentity preserves SSPI_FL_ENC_ and SspiCompareAuthIdentities compares encrypted vs plaintext */
+    void *id_enc_copy = NULL;
+    CHECK(pCopyId(id1, &id_enc_copy) == 0 && id_enc_copy != NULL && pIsEnc(id_enc_copy) == TRUE);
+    su = FALSE; si = FALSE;
+    CHECK(pCmpId(id1, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
+    CHECK(pDecryptEx(1, id_enc_copy) == 0 && pIsEnc(id_enc_copy) == FALSE);
+    su = FALSE; si = FALSE;
+    CHECK(pCmpId(id_enc_copy, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
+    pFreeId(id_enc_copy);
     CHECK(pDecryptEx(1, id1) == 0 && pIsEnc(id1) == FALSE);
     CHECK(pCmpId(id1, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
+
+    /* C1: i386 wraparound guard in SspiEncryptAuthIdentityEx */
+    {
+        struct {
+            ULONG Version; USHORT cbHeaderLength; ULONG cbStructureLength;
+            ULONG UserOffset; USHORT UserLength; ULONG DomainOffset; USHORT DomainLength;
+            ULONG PackedCredentialsOffset; USHORT PackedCredentialsLength;
+            ULONG Flags; ULONG PackageListOffset; USHORT PackageListLength;
+        } crafted;
+        struct { uint8_t guard_before[32]; uint8_t body[64]; } wrap_buf;
+        memset(&wrap_buf, 0xAA, sizeof(wrap_buf));
+        memset(&crafted, 0, sizeof(crafted));
+        crafted.Version = 0x201;
+        crafted.cbHeaderLength = sizeof(crafted);
+        crafted.cbStructureLength = 64;
+        crafted.PackedCredentialsOffset = 0xFFFFFFF0u;
+        crafted.PackedCredentialsLength = 0x0020u;
+        crafted.Flags = 2;
+        memcpy(wrap_buf.body, &crafted, sizeof(crafted));
+        CHECK(pEncryptEx(1, wrap_buf.body) == (LONG)0x8009035D);
+        int untouched = 1;
+        for (int i = 0; i < 32; i++) if (wrap_buf.guard_before[i] != 0xAA) untouched = 0;
+        CHECK(untouched);
+    }
+
+    /* H3: QueryContextAttributesExW / QueryCredentialsAttributesExW buffer size checks */
+    {
+        LONG (WINAPI *pQCtxExW)(void *, ULONG, void *, ULONG) = (void *)GetProcAddress(hs, "QueryContextAttributesExW");
+        LONG (WINAPI *pQCredExW)(void *, ULONG, void *, ULONG) = (void *)GetProcAddress(hs, "QueryCredentialsAttributesExW");
+        LONG (WINAPI *pAcqCredW)(const WCHAR *, const WCHAR *, ULONG, void *, void *, void *, void *, void *, void *) =
+            (void *)GetProcAddress(h32, "AcquireCredentialsHandleW");
+        LONG (WINAPI *pFreeCred)(void *) = (void *)GetProcAddress(h32, "FreeCredentialsHandle");
+        BYTE small_buf[24];
+        memset(small_buf, 0x5A, sizeof(small_buf));
+        CHECK(pQCtxExW(fake_ctx, 0, small_buf, 0) == (LONG)0x8009035D);
+        CHECK(pQCtxExW(fake_ctx, 0, small_buf, 4) == (LONG)0x80090321); /* SECPKG_ATTR_SIZES needs 16B */
+        CHECK(small_buf[4] == 0x5A);
+        uintptr_t cred[2] = { 0, 0 };
+        int64_t exp = 0;
+        if (pAcqCredW && pAcqCredW(NULL, L"Schannel", 2 /* SECPKG_CRED_OUTBOUND */, NULL, NULL, NULL, NULL, cred, &exp) == 0) {
+            DWORD protos = 0;
+            CHECK(pQCredExW(cred, 0x58, &protos, 2) == (LONG)0x80090321);
+            CHECK(pQCredExW(cred, 0x58, &protos, sizeof(protos)) == 0 && protos != 0);
+            pFreeCred(cred);
+        }
+    }
+
+    /* H6: SecpTranslateNameEx takes const ULONG *desired_fmts */
+    {
+        BOOLEAN (WINAPI *pTrEx)(const WCHAR *, const WCHAR *, ULONG, const ULONG *, ULONG, WCHAR ***) =
+            (void *)GetProcAddress(h32, "SecpTranslateNameEx");
+        LONG (WINAPI *pSecpFree)(void *) = (void *)GetProcAddress(h32, "SecpFreeMemory");
+        ULONG fmts[2] = { 2 /* NameSamCompatible */, 3 /* NameDisplay */ };
+        WCHAR **out_names = NULL;
+        CHECK(!pTrEx(NULL, L"CORP\\alice", 2, NULL, 2, &out_names));
+        if (pTrEx(NULL, L"CORP\\alice", 2, fmts, 2, &out_names)) {
+            CHECK(out_names != NULL && out_names[0] != NULL && out_names[1] != NULL);
+            CHECK(pSecpFree(out_names) == 0);
+        }
+    }
 
     WCHAR *host = NULL;
     CHECK(pGetHost(L"HTTP/api.example.com:443/v1", &host) == 0 && host != NULL && wcscmp(host, L"api.example.com") == 0);
@@ -410,9 +520,11 @@ static void test_sspicli_secur32(void)
     pFreeId(id1);
     pFreeId(id2);
 
-    /* CredMarshalTargetInfo / CredUnmarshalTargetInfo round-trip */
+    /* CredMarshalTargetInfo / CredUnmarshalTargetInfo round-trip + H4 CredFree + M3 NUL check */
     LONG (WINAPI *pMarshalTI)(void *, USHORT **, ULONG *) = (void *)GetProcAddress(hs, "CredMarshalTargetInfo");
     LONG (WINAPI *pUnmarshalTI)(USHORT *, ULONG, void **, ULONG *) = (void *)GetProcAddress(hs, "CredUnmarshalTargetInfo");
+    HMODULE hsech = LoadLibraryA("sechost.dll");
+    void (WINAPI *pCredFree2)(void *) = hsech ? (void *)GetProcAddress(hsech, "CredFree") : NULL;
     DWORD ctypes[2] = { 1, 2 };
     CTI_W_ in_ti = { L"tgt.local", L"SRV", L"srv.local", L"DOM", L"dom.local", NULL, L"Negotiate", 7, 2, ctypes };
     USHORT *m_buf = NULL; ULONG m_sz = 0;
@@ -421,8 +533,14 @@ static void test_sspicli_secur32(void)
     CHECK(pUnmarshalTI(m_buf, m_sz, (void **)&out_ti, &actual) == 0 && out_ti != NULL && actual == m_sz);
     CHECK(wcscmp(out_ti->TargetName, L"tgt.local") == 0 && wcscmp(out_ti->PackageName, L"Negotiate") == 0);
     CHECK(out_ti->DnsTreeName == NULL && out_ti->Flags == 7 && out_ti->CredTypeCount == 2 && out_ti->CredTypes[1] == 2);
-    LocalFree(m_buf);
-    LocalFree(out_ti);
+    /* M3: corrupt final NUL WCHAR -> must reject with STATUS_INVALID_PARAMETER */
+    ((WCHAR *)m_buf)[(m_sz / sizeof(WCHAR)) - 1] = L'X';
+    CTI_W_ *bad_ti = NULL;
+    CHECK(pUnmarshalTI(m_buf, m_sz, (void **)&bad_ti, NULL) == (LONG)0xC000000D && bad_ti == NULL);
+    /* H4: free both via CredFree (must not crash!) */
+    CHECK(pCredFree2 != NULL);
+    if (pCredFree2) { pCredFree2(m_buf); pCredFree2(out_ti); }
+    if (hsech) FreeLibrary(hsech);
 
     /* secur32 encryption rules + SeciIsProtectedUser */
     LONG (WINAPI *pRules)(ULONG *) = (void *)GetProcAddress(h32, "SecGetLocaleSpecificEncryptionRules");
@@ -595,6 +713,13 @@ static void test_small_isolated(void)
             CHECK(pMerge2(prov, pt, pt_cb, NULL, 0, 2, &res, &res_cb, &err) == (HRESULT)0x00040001 && res != NULL && res_cb > 0);
             if (res) pRel(res);
             if (err) SysFreeString(err);
+            /* M2: !delta && delta_size != 0 -> E_INVALIDARG; invalid delta XML -> E_DELTA_PRINTTICKET_FORMAT */
+            CHECK(pMerge2(prov, pt, pt_cb, NULL, 5, 2, &res, &res_cb, &err) == E_INVALIDARG);
+            BYTE bad_xml[] = "not-xml";
+            CHECK(pMerge2(prov, pt, pt_cb, bad_xml, (INT)sizeof(bad_xml) - 1, 2, &res, &res_cb, &err) == (HRESULT)0x80040005);
+            if (err) SysFreeString(err);
+            HRESULT (WINAPI *pMerge1)(void *, BYTE *, INT, BYTE *, INT, DWORD, void *) = (void *)GetProcAddress(h, "MergeAndValidatePrintTicketThunk");
+            CHECK(pMerge1(prov, pt, pt_cb, NULL, 0, 2, (void *)(uintptr_t)0x1000) == E_INVALIDARG);
             if (pt) pRel(pt);
             CHECK(pClose(prov) == S_OK);
         }
@@ -637,13 +762,22 @@ static void test_small_isolated(void)
         CHECK(!pIcmA(&cms));
         char mon[128] = {0};
         cms.dwSize = sizeof(cms);
-        cms.dwFlags = 2;
+        cms.dwVersion = 0x0200;
+        /* H2 negative: CMS_ENABLEPROOFING (0x2) must NOT invoke bogus lpfnApplyCallback */
+        cms.dwFlags = 0x0002;
+        cms.lpfnApplyCallback = (void *)(uintptr_t)0xDEAD;
         cms.pMonitorProfile = mon;
         cms.ccMonitorProfile = sizeof(mon);
+        CHECK(pIcmA(&cms) && strcmp(mon, "sRGB Color Space Profile.icm") == 0);
+        /* H2 positive: CMS_USEAPPLYCALLBACK (0x100) invokes callback */
+        cms.dwFlags = 0x0100;
         cms.lpfnApplyCallback = (void *)test_icm_cb;
         cms.lParamApplyCallback = 77;
         g_icm_cb_hit = 0;
-        CHECK(pIcmA(&cms) && strcmp(mon, "sRGB Color Space Profile.icm") == 0 && g_icm_cb_hit == 77);
+        CHECK(pIcmA(&cms) && g_icm_cb_hit == 77);
+        /* H2 version check: bad dwVersion rejected */
+        cms.dwVersion = 0x0100;
+        CHECK(!pIcmA(&cms));
         FreeLibrary(h);
     }
 
@@ -681,6 +815,10 @@ static void test_small_isolated(void)
         void *ppv = NULL; GUID iid = {0};
         CHECK(FAILED(pC(NULL, NULL, &iid, 0, 0, NULL, &ppv)));
         CHECK(FAILED(pEx(NULL, NULL, &iid, 0, NULL, &ppv)));
+        /* M5: unmapped riid/ppv probed cleanly without SIGSEGV */
+        CHECK(pC(NULL, NULL, (const GUID *)(uintptr_t)0x1000, 0, 0, NULL, &ppv) == E_INVALIDARG);
+        CHECK(pEx(NULL, NULL, (const GUID *)(uintptr_t)0x1000, 0, NULL, &ppv) == E_INVALIDARG);
+        CHECK(pC(NULL, NULL, &iid, 0, 0, NULL, (void **)(uintptr_t)0x1000) == E_POINTER);
         FreeLibrary(h);
     }
 

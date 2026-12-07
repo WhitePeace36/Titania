@@ -40,9 +40,15 @@
 #include <unistd.h>
 #include <vector>
 
-/* Cross-TU tracked allocators so FreeContextBuffer / LsaFreeReturnBuffer free cleanly */
+/* Cross-TU tracked allocators & shared security tables */
 extern void *tt_schannel_ctx_buf_alloc(size_t n);
 extern void *tt_lsa_ret_alloc(size_t n);
+extern void tt_audit_sys_policy_set(const void *sub_guid16, ULONG info);
+extern ULONG tt_audit_sys_policy_get(const void *sub_guid16);
+extern LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out);
+extern LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out);
+extern LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_time, void **old_val, int64_t *old_time);
+extern LONG tt_lsa_delete_impl(HANDLE obj_h);
 
 namespace {
 
@@ -257,6 +263,7 @@ bool b64_decode(const std::string &in, std::vector<uint8_t> &out)
         if (a < 0 || b < 0) return false;
         bool p2 = (in[i + 2] == '=');
         bool p3 = (in[i + 3] == '=');
+        if ((p2 || p3) && i + 4 != in.size()) return false;
         int c = p2 ? 0 : b64_val((unsigned char)in[i + 2]);
         int d = p3 ? 0 : b64_val((unsigned char)in[i + 3]);
         if (c < 0 || d < 0) return false;
@@ -323,23 +330,6 @@ static const audit_sub_def kAuditSubs[] = {
     { { 0x0CCE923B, 0x69AE, 0x11D9, { 0xBE, 0xD3, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30 } }, 7, u"Directory Service Access" },
     { { 0x0CCE923F, 0x69AE, 0x11D9, { 0xBE, 0xD3, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30 } }, 8, u"Credential Validation" },
 };
-
-struct guid_less {
-    bool operator()(const sat_guid &a, const sat_guid &b) const { return memcmp(&a, &b, sizeof(sat_guid)) < 0; }
-};
-
-std::mutex g_audit_mu;
-std::map<sat_guid, ULONG, guid_less> g_audit_sys_policy;
-
-/* In-memory LSA secrets table */
-struct lsa_secret_obj {
-    std::u16string name;
-    std::vector<uint8_t> curr_val;
-    std::vector<uint8_t> old_val;
-};
-std::mutex g_lsa_secret_mu;
-std::set<lsa_secret_obj *> g_lsa_secrets;
-std::map<std::u16string, lsa_secret_obj *> g_lsa_secret_by_name;
 
 /* Service change subscriptions */
 struct svc_change_sub {
@@ -676,20 +666,58 @@ static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD fl
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
+    /* Extract Version, SerialNumber, ValidFrom, ValidUntil from CERT_CONTEXT->pCertInfo */
+    struct crypt_blob_ { DWORD cbData; BYTE *pbData; };
+    struct crypt_alg_id_ { char *pszObjId; crypt_blob_ Parameters; };
+    struct cert_info_hdr_ {
+        DWORD dwVersion;
+        crypt_blob_ SerialNumber;
+        crypt_alg_id_ SignatureAlgorithm;
+        crypt_blob_ Issuer;
+        ssl_filetime NotBefore;
+        ssl_filetime NotAfter;
+    };
+    struct cert_ctx_hdr_ {
+        DWORD dwCertEncodingType;
+        BYTE *pbCertEncoded;
+        DWORD cbCertEncoded;
+        const cert_info_hdr_ *pCertInfo;
+    };
+    const auto *ch = (const cert_ctx_hdr_ *)cctx;
     out->Version = 3;
+    if (ch->pCertInfo) {
+        out->Version = ch->pCertInfo->dwVersion + 1;
+        out->ValidFrom = ch->pCertInfo->NotBefore;
+        out->ValidUntil = ch->pCertInfo->NotAfter;
+        if (ch->pCertInfo->SerialNumber.pbData && ch->pCertInfo->SerialNumber.cbData > 0) {
+            size_t n = ch->pCertInfo->SerialNumber.cbData;
+            if (n > sizeof(out->SerialNumber)) n = sizeof(out->SerialNumber);
+            memcpy(out->SerialNumber, ch->pCertInfo->SerialNumber.pbData, n);
+        }
+    }
+    bool oom = false;
     auto get_name = SAT_API("crypt32", CertGetNameStringA, DWORD, const void *, DWORD, DWORD, void *, char *, DWORD);
     if (get_name) {
         char subj[256] = {}, iss[256] = {};
         if (get_name(cctx, 4 /* CERT_NAME_SIMPLE_DISPLAY_TYPE */, 0, nullptr, subj, sizeof(subj)) > 1) {
             out->pszSubject = (char *)tt_heap_alloc(strlen(subj) + 1, false);
-            if (out->pszSubject) strcpy(out->pszSubject, subj);
+            if (!out->pszSubject) oom = true;
+            else strcpy(out->pszSubject, subj);
         }
-        if (get_name(cctx, 4, 1 /* CERT_NAME_ISSUER_FLAG */, nullptr, iss, sizeof(iss)) > 1) {
+        if (!oom && get_name(cctx, 4, 1 /* CERT_NAME_ISSUER_FLAG */, nullptr, iss, sizeof(iss)) > 1) {
             out->pszIssuer = (char *)tt_heap_alloc(strlen(iss) + 1, false);
-            if (out->pszIssuer) strcpy(out->pszIssuer, iss);
+            if (!out->pszIssuer) oom = true;
+            else strcpy(out->pszIssuer, iss);
         }
     }
     free_ctx(cctx);
+    if (oom) {
+        if (out->pszSubject) tt_heap_free(out->pszSubject);
+        if (out->pszIssuer) tt_heap_free(out->pszIssuer);
+        tt_heap_free(out);
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
     {
         std::lock_guard<std::mutex> g(g_ssl_cert_mu);
         g_ssl_certs.insert(out);
@@ -1088,12 +1116,13 @@ static WINAPI BOOLEAN tt_SecpTranslateName(const WCHAR *dns_domain, const WCHAR 
 }
 
 static WINAPI BOOLEAN tt_SecpTranslateNameEx(const WCHAR *dns_domain, const WCHAR *name,
-                                             ULONG supplied_fmt, ULONG desired_fmt,
+                                             ULONG supplied_fmt, const ULONG *desired_fmts,
                                              ULONG desired_count, WCHAR ***translated_out)
 {
     std::u16string tmp;
     if (dns_domain && !read_wstr(dns_domain, 1024, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!read_wstr(name, 2048, tmp) || desired_count == 0 || desired_count > 64 ||
+        !desired_fmts || !tt_mem_readable(desired_fmts, (size_t)desired_count * sizeof(ULONG)) ||
         !translated_out || !tt_mem_writable(translated_out, sizeof(*translated_out))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -1101,18 +1130,31 @@ static WINAPI BOOLEAN tt_SecpTranslateNameEx(const WCHAR *dns_domain, const WCHA
     *translated_out = nullptr;
     auto tn = SAT_API("secur32", TranslateNameW, BOOLEAN, const WCHAR *, ULONG, ULONG, WCHAR *, ULONG *);
     if (!tn) return FALSE;
-    WCHAR buf[512] = {};
-    ULONG cch = 512;
-    if (!tn(name, supplied_fmt, desired_fmt, buf, &cch)) return FALSE;
-    size_t slen = tt_wcslen(buf);
+    std::vector<std::u16string> results(desired_count);
+    size_t str_bytes = 0;
+    for (ULONG i = 0; i < desired_count; i++) {
+        ULONG dfmt = 0;
+        memcpy(&dfmt, &desired_fmts[i], sizeof(dfmt));
+        WCHAR buf[512] = {};
+        ULONG cch = 512;
+        if (!tn(name, supplied_fmt, dfmt, buf, &cch)) return FALSE;
+        size_t slen = tt_wcslen(buf);
+        results[i].assign((const char16_t *)buf, slen);
+        str_bytes += (slen + 1) * sizeof(WCHAR);
+    }
     size_t arr_sz = (size_t)desired_count * sizeof(WCHAR *);
-    size_t total = arr_sz + (slen + 1) * sizeof(WCHAR);
+    size_t total = arr_sz + str_bytes;
     uint8_t *blk = (uint8_t *)tt_heap_alloc(total, true);
     if (!blk) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
-    WCHAR *str = (WCHAR *)(blk + arr_sz);
-    memcpy(str, buf, (slen + 1) * sizeof(WCHAR));
     WCHAR **arr = (WCHAR **)blk;
-    for (ULONG i = 0; i < desired_count; i++) arr[i] = str;
+    uint8_t *dst = blk + arr_sz;
+    for (ULONG i = 0; i < desired_count; i++) {
+        arr[i] = (WCHAR *)dst;
+        size_t cb = (results[i].size() + 1) * sizeof(WCHAR);
+        if (!results[i].empty()) memcpy(dst, results[i].data(), results[i].size() * sizeof(WCHAR));
+        memset(dst + results[i].size() * sizeof(WCHAR), 0, sizeof(WCHAR));
+        dst += cb;
+    }
     *translated_out = arr;
     return TRUE;
 }
@@ -1138,32 +1180,80 @@ TT_EXPORTS("secur32", secur32_eat472,
 
 /* sspicli-only (31 functions) */
 
+static ULONG ctx_attr_required_size(ULONG attr)
+{
+    switch (attr) {
+    case 0:    return 16u;               /* SECPKG_ATTR_SIZES (4 * ULONG) */
+    case 4:    return 20u;               /* SECPKG_ATTR_STREAM_SIZES (5 * ULONG) */
+    case 0x23: return 264u;              /* SECPKG_ATTR_APPLICATION_PROTOCOL (8 + 256) */
+    case 0x53: return (ULONG)sizeof(void *); /* SECPKG_ATTR_REMOTE_CERT_CONTEXT */
+    case 0x54: return (ULONG)sizeof(void *); /* SECPKG_ATTR_LOCAL_CERT_CONTEXT */
+    case 0x5a: return 28u;               /* SECPKG_ATTR_CONNECTION_INFO (7 * DWORD) */
+    default:   return 0u;
+    }
+}
+
+static LONG query_ctx_attr_ex_common(void *ctx, ULONG attr, void *buf, ULONG cb, bool wide)
+{
+    if (!buf || cb == 0 || !tt_mem_writable(buf, cb)) return SEC_INVALID_PARAM_;
+    ULONG req = ctx_attr_required_size(attr);
+    uint8_t scratch[512] = {};
+    if (req == 0) {
+        auto qca = wide ? SAT_API("secur32", QueryContextAttributesW, LONG, void *, ULONG, void *)
+                        : SAT_API("secur32", QueryContextAttributesA, LONG, void *, ULONG, void *);
+        return qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
+    }
+    if (cb < req) return SEC_BUFFER_TOO_SMALL_;
+    if (req > sizeof(scratch)) return SEC_UNSUPPORTED_;
+    LONG st = SEC_UNSUPPORTED_;
+    if (wide) {
+        auto qca = SAT_API("secur32", QueryContextAttributesW, LONG, void *, ULONG, void *);
+        st = qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
+    } else {
+        auto qca = SAT_API("secur32", QueryContextAttributesA, LONG, void *, ULONG, void *);
+        st = qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
+    }
+    if (st == SEC_OK_) memcpy(buf, scratch, req);
+    return st;
+}
+
+static LONG query_cred_attr_ex_common(void *cred, ULONG attr, void *buf, ULONG cb, bool wide)
+{
+    if (!buf || cb == 0 || !tt_mem_writable(buf, cb)) return SEC_INVALID_PARAM_;
+    if (attr != 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */) {
+        /* Validate handle before reporting unsupported */
+        DWORD dummy = 0;
+        auto qca = wide ? SAT_API("secur32", QueryCredentialsAttributesW, LONG, void *, ULONG, void *)
+                        : SAT_API("secur32", QueryCredentialsAttributesA, LONG, void *, ULONG, void *);
+        return qca ? qca(cred, attr, &dummy) : SEC_UNSUPPORTED_;
+    }
+    if (cb < sizeof(DWORD)) return SEC_BUFFER_TOO_SMALL_;
+    DWORD val = 0;
+    auto qca = wide ? SAT_API("secur32", QueryCredentialsAttributesW, LONG, void *, ULONG, void *)
+                    : SAT_API("secur32", QueryCredentialsAttributesA, LONG, void *, ULONG, void *);
+    LONG st = qca ? qca(cred, attr, &val) : SEC_UNSUPPORTED_;
+    if (st == SEC_OK_) memcpy(buf, &val, sizeof(val));
+    return st;
+}
+
 static WINAPI LONG tt_QueryContextAttributesExA(void *ctx, ULONG attr, void *buf, ULONG cb)
 {
-    if (cb > 0 && (!buf || !tt_mem_writable(buf, cb))) return SEC_INVALID_PARAM_;
-    auto qca = SAT_API("secur32", QueryContextAttributesA, LONG, void *, ULONG, void *);
-    return qca ? qca(ctx, attr, buf) : SEC_UNSUPPORTED_;
+    return query_ctx_attr_ex_common(ctx, attr, buf, cb, false);
 }
 
 static WINAPI LONG tt_QueryContextAttributesExW(void *ctx, ULONG attr, void *buf, ULONG cb)
 {
-    if (cb > 0 && (!buf || !tt_mem_writable(buf, cb))) return SEC_INVALID_PARAM_;
-    auto qca = SAT_API("secur32", QueryContextAttributesW, LONG, void *, ULONG, void *);
-    return qca ? qca(ctx, attr, buf) : SEC_UNSUPPORTED_;
+    return query_ctx_attr_ex_common(ctx, attr, buf, cb, true);
 }
 
 static WINAPI LONG tt_QueryCredentialsAttributesExA(void *cred, ULONG attr, void *buf, ULONG cb)
 {
-    if (cb > 0 && (!buf || !tt_mem_writable(buf, cb))) return SEC_INVALID_PARAM_;
-    auto qca = SAT_API("secur32", QueryCredentialsAttributesA, LONG, void *, ULONG, void *);
-    return qca ? qca(cred, attr, buf) : SEC_UNSUPPORTED_;
+    return query_cred_attr_ex_common(cred, attr, buf, cb, false);
 }
 
 static WINAPI LONG tt_QueryCredentialsAttributesExW(void *cred, ULONG attr, void *buf, ULONG cb)
 {
-    if (cb > 0 && (!buf || !tt_mem_writable(buf, cb))) return SEC_INVALID_PARAM_;
-    auto qca = SAT_API("secur32", QueryCredentialsAttributesW, LONG, void *, ULONG, void *);
-    return qca ? qca(cred, attr, buf) : SEC_UNSUPPORTED_;
+    return query_cred_attr_ex_common(cred, attr, buf, cb, true);
 }
 
 static WINAPI LONG tt_SetCredentialsAttributesA(void *cred, ULONG attr, void *buf, ULONG cb)
@@ -1289,6 +1379,10 @@ static WINAPI NTSTATUS tt_CredUnmarshalTargetInfo(USHORT *buf, ULONG buf_size, v
         if (hdr.str_lens[i] > 4096) return ST_INVALID_PARAM_;
         size_t cb = ((size_t)hdr.str_lens[i] + 1) * sizeof(WCHAR);
         if (pos + cb > buf_size) return ST_INVALID_PARAM_;
+        /* Wire string must be NUL-terminated */
+        WCHAR term = 0;
+        memcpy(&term, p + pos + (size_t)hdr.str_lens[i] * sizeof(WCHAR), sizeof(WCHAR));
+        if (term != 0) return ST_INVALID_PARAM_;
         str_offs_in[i] = pos;
         pos += cb;
         out_extra += cb;
@@ -1317,6 +1411,7 @@ static WINAPI NTSTATUS tt_CredUnmarshalTargetInfo(USHORT *buf, ULONG buf_size, v
         size_t cb = ((size_t)hdr.str_lens[i] + 1) * sizeof(WCHAR);
         *fields[i] = (WCHAR *)(blk + dst);
         memcpy(blk + dst, p + str_offs_in[i], cb);
+        ((WCHAR *)(blk + dst))[hdr.str_lens[i]] = 0;
         dst += cb;
     }
     *ret_info = ti;
@@ -1336,7 +1431,8 @@ static WINAPI BOOL tt_LogonUserExExW(const WCHAR *user, const WCHAR *domain, con
     if (pp_logon_sid && !tt_mem_writable(pp_logon_sid, sizeof(*pp_logon_sid))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (pp_profile && !tt_mem_writable(pp_profile, sizeof(*pp_profile))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (pdw_profile_len && !tt_mem_writable(pdw_profile_len, sizeof(*pdw_profile_len))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    if (p_quota && !tt_mem_writable(p_quota, 6 * sizeof(SIZE_T))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    struct sat_quota_limits { SIZE_T a, b, c, d, e; alignas(8) int64_t f; };
+    if (p_quota && !tt_mem_writable(p_quota, sizeof(sat_quota_limits))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (pp_logon_sid) *pp_logon_sid = nullptr;
     if (pp_profile) *pp_profile = nullptr;
     if (pdw_profile_len) *pdw_profile_len = 0;
@@ -1414,11 +1510,50 @@ static WINAPI LONG tt_SspiValidateAuthIdentity(void *auth_data)
     return st;
 }
 
+static bool validate_ex2_slice_checked(const sspi_auth_id_ex2 &h, ULONG off, USHORT len)
+{
+    if (off == 0) return len == 0;
+    if (off < h.cbHeaderLength) return false;
+    size_t end = 0;
+    if (!tt::checked_add((size_t)off, (size_t)len, &end)) return false;
+    return end <= h.cbStructureLength;
+}
+
+static bool validate_ex2_header(const void *auth_data, sspi_auth_id_ex2 &h)
+{
+    if (!auth_data || !tt_mem_readable(auth_data, sizeof(sspi_auth_id_ex2))) return false;
+    memcpy(&h, auth_data, sizeof(h));
+    if (h.Version != SSPI_VER_2_ || h.cbHeaderLength < sizeof(sspi_auth_id_ex2) ||
+        h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
+        return false;
+    if (!tt_mem_readable(auth_data, h.cbStructureLength)) return false;
+    return validate_ex2_slice_checked(h, h.UserOffset, h.UserLength) &&
+           validate_ex2_slice_checked(h, h.DomainOffset, h.DomainLength) &&
+           validate_ex2_slice_checked(h, h.PackedCredentialsOffset, h.PackedCredentialsLength) &&
+           validate_ex2_slice_checked(h, h.PackageListOffset, h.PackageListLength);
+}
+
+static LONG sspi_crypt_auth_identity(ULONG options, void *auth_data, bool encrypt);
+
 static WINAPI LONG tt_SspiCopyAuthIdentity(void *auth_data, void **auth_copy)
 {
     if (!auth_copy || !tt_mem_writable(auth_copy, sizeof(*auth_copy))) return SEC_INVALID_PARAM_;
     *auth_copy = nullptr;
     if (!auth_data) return SEC_INVALID_PARAM_;
+    /* Preserve EX2 structures verbatim (including SSPI_FL_ENC_ encrypted state) */
+    if (tt_mem_readable(auth_data, sizeof(ULONG))) {
+        ULONG ver = 0;
+        memcpy(&ver, auth_data, sizeof(ver));
+        if (ver == SSPI_VER_2_) {
+            sspi_auth_id_ex2 h = {};
+            if (!validate_ex2_header(auth_data, h)) return SEC_INVALID_PARAM_;
+            uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
+            if (!copy) return SEC_INSUFFICIENT_MEM_;
+            memcpy(copy, auth_data, h.cbStructureLength);
+            *auth_copy = copy;
+            return SEC_OK_;
+        }
+    }
     auto marshal = SAT_API("secur32", SspiMarshalAuthIdentity, LONG, void *, ULONG *, char **);
     auto unmarshal = SAT_API("secur32", SspiUnmarshalAuthIdentity, LONG, ULONG, char *, void **);
     auto lfree = SAT_API("secur32", SspiLocalFree, void, void *);
@@ -1444,12 +1579,29 @@ static WINAPI LONG tt_SspiCompareAuthIdentities(void *id1, void *id2, BOOLEAN *s
     if (!id1 || !id2) return SEC_INVALID_PARAM_;
     auto enc_str = SAT_API("secur32", SspiEncodeAuthIdentityAsStrings, LONG, void *, const WCHAR **, const WCHAR **, const WCHAR **);
     auto lfree = SAT_API("secur32", SspiLocalFree, void, void *);
+    auto free_id = SAT_API("secur32", SspiFreeAuthIdentity, void, void *);
     if (!enc_str) return SEC_UNSUPPORTED_;
+
+    auto decode_norm = [&](void *id, const WCHAR **u, const WCHAR **d, const WCHAR **p) -> LONG {
+        sspi_auth_id_ex2 h = {};
+        if (validate_ex2_header(id, h) && (h.Flags & SSPI_FL_ENC_)) {
+            void *tmp = nullptr;
+            LONG cst = tt_SspiCopyAuthIdentity(id, &tmp);
+            if (cst != SEC_OK_) return cst;
+            cst = sspi_crypt_auth_identity(1, tmp, false);
+            if (cst == SEC_OK_) cst = enc_str(tmp, u, d, p);
+            if (free_id) free_id(tmp);
+            else tt_heap_free(tmp);
+            return cst;
+        }
+        return enc_str(id, u, d, p);
+    };
+
     const WCHAR *u1 = nullptr, *d1 = nullptr, *p1 = nullptr;
     const WCHAR *u2 = nullptr, *d2 = nullptr, *p2 = nullptr;
-    LONG st1 = enc_str(id1, &u1, &d1, &p1);
+    LONG st1 = decode_norm(id1, &u1, &d1, &p1);
     if (st1 != SEC_OK_) return st1;
-    LONG st2 = enc_str(id2, &u2, &d2, &p2);
+    LONG st2 = decode_norm(id2, &u2, &d2, &p2);
     if (st2 != SEC_OK_) {
         if (lfree) { if (u1) lfree((void *)u1); if (d1) lfree((void *)d1); if (p1) lfree((void *)p1); }
         return st2;
@@ -1468,28 +1620,29 @@ static WINAPI LONG tt_SspiCompareAuthIdentities(void *id1, void *id2, BOOLEAN *s
 
 static WINAPI BOOLEAN tt_SspiIsAuthIdentityEncrypted(void *auth_data)
 {
-    if (!auth_data || !tt_mem_readable(auth_data, sizeof(sspi_auth_id_ex2))) return FALSE;
     sspi_auth_id_ex2 h = {};
-    memcpy(&h, auth_data, sizeof(h));
-    if (h.Version != SSPI_VER_2_ || h.cbHeaderLength < sizeof(sspi_auth_id_ex2)) return FALSE;
+    if (!validate_ex2_header(auth_data, h)) return FALSE;
     return (h.Flags & SSPI_FL_ENC_) ? TRUE : FALSE;
 }
 
 static LONG sspi_crypt_auth_identity(ULONG options, void *auth_data, bool encrypt)
 {
     (void)options;
-    if (!auth_data || !tt_mem_readable(auth_data, sizeof(sspi_auth_id_ex2))) return SEC_INVALID_PARAM_;
     sspi_auth_id_ex2 h = {};
-    memcpy(&h, auth_data, sizeof(h));
-    if (h.Version != SSPI_VER_2_ || h.cbHeaderLength < sizeof(sspi_auth_id_ex2) ||
-        h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
-        return SEC_INVALID_PARAM_;
+    if (!validate_ex2_header(auth_data, h)) return SEC_INVALID_PARAM_;
     if (!tt_mem_writable(auth_data, h.cbStructureLength)) return SEC_INVALID_PARAM_;
     bool is_enc = (h.Flags & SSPI_FL_ENC_) != 0;
     if (encrypt == is_enc) return SEC_OK_;
-    if (h.PackedCredentialsOffset >= h.cbHeaderLength && h.PackedCredentialsLength > 0 &&
-        (size_t)h.PackedCredentialsOffset + (size_t)h.PackedCredentialsLength <= h.cbStructureLength) {
-        xor_stream((uint8_t *)auth_data + h.PackedCredentialsOffset, h.PackedCredentialsLength, 0x53535049u);
+    if (h.PackedCredentialsOffset != 0) {
+        size_t end = 0;
+        if (h.PackedCredentialsOffset < h.cbHeaderLength ||
+            !tt::checked_add((size_t)h.PackedCredentialsOffset, (size_t)h.PackedCredentialsLength, &end) ||
+            end > h.cbStructureLength)
+            return SEC_INVALID_PARAM_;
+        if (h.PackedCredentialsLength > 0)
+            xor_stream((uint8_t *)auth_data + h.PackedCredentialsOffset, h.PackedCredentialsLength, 0x53535049u);
+    } else if (h.PackedCredentialsLength != 0) {
+        return SEC_INVALID_PARAM_;
     }
     auto *mut = (sspi_auth_id_ex2 *)auth_data;
     if (encrypt) mut->Flags |= SSPI_FL_ENC_;
@@ -1729,6 +1882,19 @@ static WINAPI BOOLEAN tt_AuditLookupSubCategoryNameW(const sat_guid *sub_guid, W
     return FALSE;
 }
 
+bool tt_audit_lookup_category_for_sub(const void *sub_guid16, void *cat_guid16_out)
+{
+    sat_guid sg = {};
+    memcpy(&sg, sub_guid16, sizeof(sg));
+    for (const auto &s : kAuditSubs) {
+        if (guid_eq(s.guid, sg)) {
+            memcpy(cat_guid16_out, &kAuditCats[s.cat_idx].guid, sizeof(sat_guid));
+            return true;
+        }
+    }
+    return false;
+}
+
 static WINAPI BOOLEAN tt_AuditSetSystemPolicy(const audit_policy_info *policy, ULONG count)
 {
     if (!policy || count == 0 || count > 1024 ||
@@ -1736,11 +1902,10 @@ static WINAPI BOOLEAN tt_AuditSetSystemPolicy(const audit_policy_info *policy, U
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(g_audit_mu);
     for (ULONG i = 0; i < count; i++) {
         audit_policy_info pi = {};
         memcpy(&pi, &policy[i], sizeof(pi));
-        g_audit_sys_policy[pi.SubCategoryGuid] = pi.AuditingInformation;
+        tt_audit_sys_policy_set(&pi.SubCategoryGuid, pi.AuditingInformation);
     }
     return TRUE;
 }
@@ -1773,6 +1938,7 @@ static WINAPI BOOLEAN tt_AuditQueryPerUserPolicy(const void *sid, const sat_guid
     for (ULONG i = 0; i < count; i++) {
         memcpy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid));
         out[i].AuditingInformation = 0;
+        tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
     *pp_policy = out;
     return TRUE;
@@ -1800,11 +1966,10 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const
     *pp_policy = nullptr;
     auto *out = (audit_policy_info *)tt_heap_alloc((size_t)count * sizeof(audit_policy_info), true);
     if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
-    std::lock_guard<std::mutex> g(g_audit_mu);
     for (ULONG i = 0; i < count; i++) {
         memcpy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid));
-        auto it = g_audit_sys_policy.find(out[i].SubCategoryGuid);
-        out[i].AuditingInformation = (it != g_audit_sys_policy.end()) ? it->second : 0;
+        out[i].AuditingInformation = tt_audit_sys_policy_get(&out[i].SubCategoryGuid);
+        tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
     *pp_policy = out;
     return TRUE;
@@ -2095,11 +2260,10 @@ static WINAPI BOOL tt_CredWriteDomainCredentialsW(void *target_info, void *cred,
 static WINAPI NTSTATUS tt_CredParseUserNameWithType(void *full_name, void *user_out, void *domain_out, ULONG *type_out)
 {
     std::u16string full;
-    if (!read_us(full_name, full) || !user_out || !domain_out || !type_out ||
-        !tt_mem_writable(user_out, sizeof(sat_unicode_string)) ||
-        !tt_mem_writable(domain_out, sizeof(sat_unicode_string)) ||
-        !tt_mem_writable(type_out, sizeof(*type_out)))
+    if (!read_us(full_name, full) || !type_out || !tt_mem_writable(type_out, sizeof(*type_out)))
         return ST_INVALID_PARAM_;
+    if (user_out && !tt_mem_writable(user_out, sizeof(sat_unicode_string))) return ST_INVALID_PARAM_;
+    if (domain_out && !tt_mem_writable(domain_out, sizeof(sat_unicode_string))) return ST_INVALID_PARAM_;
     sat_unicode_string us = {};
     memcpy(&us, full_name, sizeof(us));
     sat_unicode_string uu = {}, ud = {};
@@ -2113,8 +2277,8 @@ static WINAPI NTSTATUS tt_CredParseUserNameWithType(void *full_name, void *user_
         uu = us;
         *type_out = (full.find(u'@') != std::u16string::npos) ? 1u /* CredUpnUserName */ : 0u;
     }
-    memcpy(user_out, &uu, sizeof(uu));
-    memcpy(domain_out, &ud, sizeof(ud));
+    if (user_out) memcpy(user_out, &uu, sizeof(uu));
+    if (domain_out) memcpy(domain_out, &ud, sizeof(ud));
     return ST_OK_;
 }
 
@@ -2363,67 +2527,23 @@ static WINAPI NTSTATUS tt_LsaLookupSids2(HANDLE pol, ULONG opts, ULONG count, vo
 
 static WINAPI NTSTATUS tt_LsaCreateSecret(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
 {
-    (void)access;
-    if (!pol || !secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAM_;
-    *secret_out = nullptr;
-    std::u16string name;
-    if (!read_us(secret_name, name) || name.empty()) return ST_INVALID_PARAM_;
-    std::lock_guard<std::mutex> g(g_lsa_secret_mu);
-    auto it = g_lsa_secret_by_name.find(name);
-    if (it != g_lsa_secret_by_name.end()) {
-        *secret_out = (HANDLE)it->second;
-        return ST_OK_;
-    }
-    auto *obj = new (std::nothrow) lsa_secret_obj();
-    if (!obj) return ST_NO_MEMORY_;
-    obj->name = name;
-    g_lsa_secrets.insert(obj);
-    g_lsa_secret_by_name[name] = obj;
-    *secret_out = (HANDLE)obj;
-    return ST_OK_;
+    return tt_lsa_create_secret_impl(pol, secret_name, access, secret_out);
 }
 
 static WINAPI NTSTATUS tt_LsaOpenSecret(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
 {
-    (void)access;
-    if (!pol || !secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAM_;
-    *secret_out = nullptr;
-    std::u16string name;
-    if (!read_us(secret_name, name) || name.empty()) return ST_INVALID_PARAM_;
-    std::lock_guard<std::mutex> g(g_lsa_secret_mu);
-    auto it = g_lsa_secret_by_name.find(name);
-    if (it == g_lsa_secret_by_name.end()) return ST_OBJ_NOT_FOUND_;
-    *secret_out = (HANDLE)it->second;
-    return ST_OK_;
+    return tt_lsa_open_secret_impl(pol, secret_name, access, secret_out);
 }
 
 static WINAPI NTSTATUS tt_LsaQuerySecret(HANDLE secret_h, void **curr_val, int64_t *curr_time,
                                          void **old_val, int64_t *old_time)
 {
-    if (curr_val && !tt_mem_writable(curr_val, sizeof(*curr_val))) return ST_INVALID_PARAM_;
-    if (old_val && !tt_mem_writable(old_val, sizeof(*old_val))) return ST_INVALID_PARAM_;
-    if (curr_time && !tt_mem_writable(curr_time, sizeof(*curr_time))) return ST_INVALID_PARAM_;
-    if (old_time && !tt_mem_writable(old_time, sizeof(*old_time))) return ST_INVALID_PARAM_;
-    if (curr_val) *curr_val = nullptr;
-    if (old_val) *old_val = nullptr;
-    if (curr_time) *curr_time = 0;
-    if (old_time) *old_time = 0;
-    std::lock_guard<std::mutex> g(g_lsa_secret_mu);
-    if (!secret_h || !g_lsa_secrets.count((lsa_secret_obj *)secret_h)) return ST_INVALID_HANDLE_;
-    return ST_OK_;
+    return tt_lsa_query_secret_impl(secret_h, curr_val, curr_time, old_val, old_time);
 }
 
 static WINAPI NTSTATUS tt_LsaDelete(HANDLE obj_h)
 {
-    if (!obj_h) return ST_INVALID_HANDLE_;
-    std::lock_guard<std::mutex> g(g_lsa_secret_mu);
-    auto it = g_lsa_secrets.find((lsa_secret_obj *)obj_h);
-    if (it == g_lsa_secrets.end()) return ST_INVALID_HANDLE_;
-    lsa_secret_obj *obj = *it;
-    g_lsa_secret_by_name.erase(obj->name);
-    g_lsa_secrets.erase(it);
-    delete obj;
-    return ST_OK_;
+    return tt_lsa_delete_impl(obj_h);
 }
 
 static WINAPI NTSTATUS tt_LsaLookupOpenLocalPolicy(void *obj_attrs, DWORD access, HANDLE *pol_out)
@@ -2483,10 +2603,11 @@ static WINAPI NTSTATUS tt_LsaICLookupNames(HANDLE pol, ULONG flags, ULONG count,
 {
     (void)flags; (void)level; (void)opts1; (void)opts2;
     if (!pol || !names || !domains || !sids ||
-        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(sids, sizeof(*sids)))
+        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(sids, sizeof(*sids)) ||
+        (mapped && !tt_mem_writable(mapped, sizeof(*mapped))))
         return ST_INVALID_PARAM_;
     *domains = nullptr; *sids = nullptr;
-    if (mapped && tt_mem_writable(mapped, sizeof(*mapped))) *mapped = 0;
+    if (mapped) *mapped = 0;
     if (count == 0) return ST_OK_;
     return ST_NONE_MAPPED_;
 }
@@ -2497,10 +2618,11 @@ static WINAPI NTSTATUS tt_LsaICLookupNamesWithCreds(void *server, ULONG auth_lvl
 {
     (void)server; (void)auth_lvl; (void)sec_lvl; (void)creds; (void)flags; (void)level; (void)opts;
     if (!names || !domains || !sids ||
-        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(sids, sizeof(*sids)))
+        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(sids, sizeof(*sids)) ||
+        (mapped && !tt_mem_writable(mapped, sizeof(*mapped))))
         return ST_INVALID_PARAM_;
     *domains = nullptr; *sids = nullptr;
-    if (mapped && tt_mem_writable(mapped, sizeof(*mapped))) *mapped = 0;
+    if (mapped) *mapped = 0;
     return count == 0 ? ST_OK_ : ST_NONE_MAPPED_;
 }
 
@@ -2509,10 +2631,11 @@ static WINAPI NTSTATUS tt_LsaICLookupSids(HANDLE pol, ULONG count, void **sids, 
 {
     (void)level; (void)opts1; (void)opts2;
     if (!pol || !sids || !domains || !names ||
-        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(names, sizeof(*names)))
+        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(names, sizeof(*names)) ||
+        (mapped && !tt_mem_writable(mapped, sizeof(*mapped))))
         return ST_INVALID_PARAM_;
     *domains = nullptr; *names = nullptr;
-    if (mapped && tt_mem_writable(mapped, sizeof(*mapped))) *mapped = 0;
+    if (mapped) *mapped = 0;
     return count == 0 ? ST_OK_ : ST_NONE_MAPPED_;
 }
 
@@ -2522,10 +2645,11 @@ static WINAPI NTSTATUS tt_LsaICLookupSidsWithCreds(void *server, ULONG auth_lvl,
 {
     (void)server; (void)auth_lvl; (void)sec_lvl; (void)creds; (void)level; (void)opts1; (void)opts2;
     if (!sids || !domains || !names ||
-        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(names, sizeof(*names)))
+        !tt_mem_writable(domains, sizeof(*domains)) || !tt_mem_writable(names, sizeof(*names)) ||
+        (mapped && !tt_mem_writable(mapped, sizeof(*mapped))))
         return ST_INVALID_PARAM_;
     *domains = nullptr; *names = nullptr;
-    if (mapped && tt_mem_writable(mapped, sizeof(*mapped))) *mapped = 0;
+    if (mapped) *mapped = 0;
     return count == 0 ? ST_OK_ : ST_NONE_MAPPED_;
 }
 
@@ -2713,7 +2837,10 @@ static WINAPI DWORD tt_I_RegisterSvchostNotificationCallback(HANDLE h_status, DW
 static WINAPI DWORD tt_I_ScBroadcastServiceControlMessage(DWORD ctrl, DWORD ev_type, void *ev_data, DWORD *denied)
 {
     (void)ctrl; (void)ev_type; (void)ev_data;
-    if (denied && tt_mem_writable(denied, sizeof(*denied))) *denied = 0;
+    if (denied) {
+        if (!tt_mem_writable(denied, sizeof(*denied))) return ERR_INVALID_PARAM_;
+        *denied = 0;
+    }
     return ERR_OK_;
 }
 
@@ -2767,7 +2894,10 @@ static WINAPI DWORD tt_I_ScRpcBindW(const WCHAR *machine, void **binding)
 static WINAPI DWORD tt_I_ScSendPnPMessage(HANDLE h_status, DWORD ctrl, DWORD ev_type, void *ev_data, DWORD data_sz, DWORD *res)
 {
     (void)ctrl; (void)ev_type; (void)ev_data; (void)data_sz;
-    if (res && tt_mem_writable(res, sizeof(*res))) *res = ERR_OK_;
+    if (res) {
+        if (!tt_mem_writable(res, sizeof(*res))) return ERR_INVALID_PARAM_;
+        *res = ERR_OK_;
+    }
     return h_status ? ERR_OK_ : ERR_INVALID_HANDLE_;
 }
 
@@ -2817,7 +2947,10 @@ static WINAPI DWORD tt_SetLocalRpcServerProtseqSecurity(const WCHAR *protseq, co
 static WINAPI DWORD tt_EtwQueryRealtimeConsumer(HANDLE h_trace, void *info, ULONG info_len, ULONG *ret_len)
 {
     (void)info; (void)info_len;
-    if (ret_len && tt_mem_writable(ret_len, sizeof(*ret_len))) *ret_len = 0;
+    if (ret_len) {
+        if (!tt_mem_writable(ret_len, sizeof(*ret_len))) return ERR_INVALID_PARAM_;
+        *ret_len = 0;
+    }
     return h_trace ? ERR_NOT_SUPPORTED_ : ERR_INVALID_HANDLE_;
 }
 
@@ -3319,7 +3452,9 @@ struct colormatchsetup_a {
 static WINAPI BOOL tt_SetupColorMatchingA(colormatchsetup_a *cms)
 {
     if (!cms || !tt_mem_readable(cms, sizeof(colormatchsetup_a)) ||
-        cms->dwSize < sizeof(colormatchsetup_a)) {
+        !tt_mem_writable(cms, sizeof(colormatchsetup_a)) ||
+        cms->dwSize != sizeof(colormatchsetup_a) ||
+        cms->dwVersion != 0x0200u /* COLOR_MATCH_VERSION */) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -3336,7 +3471,7 @@ static WINAPI BOOL tt_SetupColorMatchingA(colormatchsetup_a *cms)
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    if ((cms->dwFlags & 0x00000002u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback) {
+    if ((cms->dwFlags & 0x00000100u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback) {
         typedef BOOL (WINAPI *apply_cb_t)(colormatchsetup_a *, LPARAM);
         ((apply_cb_t)cms->lpfnApplyCallback)(cms, cms->lParamApplyCallback);
     }
@@ -3418,6 +3553,12 @@ static CDECL HMODULE tt_GetDtcLocaleResourceHandle(void)
 static CDECL HRESULT tt_DtcGetTransactionManagerC(const char *host, const char *tm, const sat_guid *riid,
                                                   DWORD r1, WORD r2, void *pv2, void **ppv)
 {
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(sat_guid))) return E_INVALIDARG;
+    std::string tmp;
+    if (host && !read_astr(host, 512, tmp)) return E_INVALIDARG;
+    if (tm && !read_astr(tm, 512, tmp)) return E_INVALIDARG;
     typedef HRESULT (CDECL *dtc_t)(const char *, const char *, const sat_guid *, DWORD, WORD, void *, void **);
     auto fn_c = (dtc_t)tt_builtin_lookup("xolehlp", "DtcGetTransactionManager");
     return fn_c ? fn_c(host, tm, riid, r1, r2, pv2, ppv) : E_FAIL;
@@ -3426,6 +3567,12 @@ static CDECL HRESULT tt_DtcGetTransactionManagerC(const char *host, const char *
 static CDECL HRESULT tt_DtcGetTransactionManagerEx(const char *host, const char *tm, const sat_guid *riid,
                                                    DWORD opts, void *cfg, void **ppv)
 {
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(sat_guid))) return E_INVALIDARG;
+    std::string tmp;
+    if (host && !read_astr(host, 512, tmp)) return E_INVALIDARG;
+    if (tm && !read_astr(tm, 512, tmp)) return E_INVALIDARG;
     typedef HRESULT (CDECL *dtcex_t)(const char *, const char *, const sat_guid *, DWORD, void *, void **);
     auto fn_c = (dtcex_t)tt_builtin_lookup("xolehlp", "DtcGetTransactionManagerExA");
     return fn_c ? fn_c(host, tm, riid, opts, cfg, ppv) : E_FAIL;

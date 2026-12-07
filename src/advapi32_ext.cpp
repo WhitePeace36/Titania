@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <map>
 #include <memory>
 #include <pthread.h>
 #include <string.h>
@@ -405,15 +406,37 @@ struct lsa_trusted_domain {
 };
 std::vector<std::unique_ptr<lsa_trusted_domain>> g_trusted_domains;
 
-struct lsa_secret_obj {
+struct lsa_secret_record {
+    std::u16string name_lower;
+    bool has_cur = false;
+    bool has_old = false;
     std::vector<BYTE> cur_val;
     std::vector<BYTE> old_val;
-    ~lsa_secret_obj() {
+    int64_t cur_time = 0;
+    int64_t old_time = 0;
+    ~lsa_secret_record() {
         if (!cur_val.empty()) explicit_bzero(cur_val.data(), cur_val.size());
         if (!old_val.empty()) explicit_bzero(old_val.data(), old_val.size());
     }
 };
+struct lsa_secret_obj {
+    std::shared_ptr<lsa_secret_record> rec;
+};
+std::vector<std::shared_ptr<lsa_secret_record>> g_lsa_secret_records;
 static void lsa_secret_destroy(void *p) { delete (lsa_secret_obj *)p; }
+
+struct guid_ext_less {
+    bool operator()(const GUID_EXT_ &a, const GUID_EXT_ &b) const { return memcmp(&a, &b, sizeof(GUID_EXT_)) < 0; }
+};
+pthread_mutex_t g_audit_sys_lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<GUID_EXT_, ULONG, guid_ext_less> g_audit_sys_map;
+
+int64_t lsa_now_filetime()
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ((int64_t)ts.tv_sec + 11644473600LL) * 10000000LL + (int64_t)(ts.tv_nsec / 100);
+}
 
 struct LSA_TRUST_INFO_ { LSA_US_ Name; void *Sid; };
 struct LSA_REF_DOMAINS_ { ULONG Entries; LSA_TRUST_INFO_ *Domains; };
@@ -1781,6 +1804,8 @@ static WINAPI BOOL tt_PrivilegedServiceAuditAlarmA(const char *subsys, const cha
 
 /* ================================================================== 5. LSA & Audit Policy */
 
+extern bool tt_audit_lookup_category_for_sub(const void *sub_guid16, void *cat_guid16_out);
+
 static WINAPI BOOLEAN tt_AuditQuerySystemPolicy(const GUID_EXT_ *guids, ULONG count, AUDIT_POLICY_INFORMATION_ **policy)
 {
     if (!guids || count == 0 || count > 1024 || !policy ||
@@ -1793,12 +1818,32 @@ static WINAPI BOOLEAN tt_AuditQuerySystemPolicy(const GUID_EXT_ *guids, ULONG co
     size_t sz = (size_t)count * sizeof(AUDIT_POLICY_INFORMATION_);
     auto *out = (AUDIT_POLICY_INFORMATION_ *)tt_heap_alloc(sz, true);
     if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    tt::ScopedLock lk(g_audit_sys_lock);
     for (ULONG i = 0; i < count; i++) {
         memcpy(&out[i].AuditSubCategoryGuid, &guids[i], sizeof(GUID_EXT_));
-        out[i].AuditingInformation = 0; /* POLICY_AUDIT_EVENT_NONE */
+        auto it = g_audit_sys_map.find(out[i].AuditSubCategoryGuid);
+        out[i].AuditingInformation = (it != g_audit_sys_map.end()) ? it->second : 0u;
+        tt_audit_lookup_category_for_sub(&out[i].AuditSubCategoryGuid, &out[i].AuditCategoryGuid);
     }
     *policy = out;
     return TRUE;
+}
+
+void tt_audit_sys_policy_set(const void *sub_guid16, ULONG info)
+{
+    GUID_EXT_ g = {};
+    memcpy(&g, sub_guid16, sizeof(g));
+    tt::ScopedLock lk(g_audit_sys_lock);
+    g_audit_sys_map[g] = info;
+}
+
+ULONG tt_audit_sys_policy_get(const void *sub_guid16)
+{
+    GUID_EXT_ g = {};
+    memcpy(&g, sub_guid16, sizeof(g));
+    tt::ScopedLock lk(g_audit_sys_lock);
+    auto it = g_audit_sys_map.find(g);
+    return (it != g_audit_sys_map.end()) ? it->second : 0u;
 }
 
 static WINAPI void tt_AuditFree(void *buf)
@@ -2430,14 +2475,160 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
     }
     tt::ScopedLock lk(lsa_ext_lock);
     auto *so = (lsa_secret_obj *)o->u.custom.data;
+    if (!so->rec) return ST_INVALID_HANDLE_;
+    int64_t now = lsa_now_filetime();
     if (has_c) {
-        if (!so->cur_val.empty()) explicit_bzero(so->cur_val.data(), so->cur_val.size());
-        so->cur_val = std::move(cv);
+        if (!so->rec->cur_val.empty()) explicit_bzero(so->rec->cur_val.data(), so->rec->cur_val.size());
+        so->rec->cur_val = std::move(cv);
+        so->rec->has_cur = true;
+        so->rec->cur_time = now;
     }
     if (has_o) {
-        if (!so->old_val.empty()) explicit_bzero(so->old_val.data(), so->old_val.size());
-        so->old_val = std::move(ov);
+        if (!so->rec->old_val.empty()) explicit_bzero(so->rec->old_val.data(), so->rec->old_val.size());
+        so->rec->old_val = std::move(ov);
+        so->rec->has_old = true;
+        so->rec->old_time = now;
     }
+    return ST_SUCCESS_;
+}
+
+LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
+{
+    (void)access;
+    if (!secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAMETER_;
+    *secret_out = nullptr;
+    LONG st = lsa_check_policy_ext(pol, LSA_POL_CREATE_SECRET_);
+    if (st) return st;
+    std::u16string name;
+    if (!read_lsa_us((const LSA_US_ *)secret_name, name, false, &st)) return st;
+    std::u16string nl = to_lower_u16(name);
+
+    std::shared_ptr<lsa_secret_record> rec;
+    {
+        tt::ScopedLock lk(lsa_ext_lock);
+        for (const auto &r : g_lsa_secret_records) {
+            if (r->name_lower == nl) return (LONG)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
+        }
+        rec = std::make_shared<lsa_secret_record>();
+        rec->name_lower = std::move(nl);
+        g_lsa_secret_records.push_back(rec);
+    }
+    auto *hobj = new (std::nothrow) lsa_secret_obj{ rec };
+    if (!hobj) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
+            if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
+        return ST_NO_MEMORY_;
+    }
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy);
+    if (!h) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
+            if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
+        delete hobj;
+        return ST_NO_MEMORY_;
+    }
+    *secret_out = h;
+    return ST_SUCCESS_;
+}
+
+LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
+{
+    (void)access;
+    if (!secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAMETER_;
+    *secret_out = nullptr;
+    LONG st = lsa_check_policy_ext(pol, 0);
+    if (st) return st;
+    std::u16string name;
+    if (!read_lsa_us((const LSA_US_ *)secret_name, name, false, &st)) return st;
+    std::u16string nl = to_lower_u16(name);
+
+    std::shared_ptr<lsa_secret_record> rec;
+    {
+        tt::ScopedLock lk(lsa_ext_lock);
+        for (const auto &r : g_lsa_secret_records) {
+            if (r->name_lower == nl) { rec = r; break; }
+        }
+    }
+    if (!rec) return ST_OBJECT_NAME_NOT_FOUND_;
+    auto *hobj = new (std::nothrow) lsa_secret_obj{ std::move(rec) };
+    if (!hobj) return ST_NO_MEMORY_;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy);
+    if (!h) { delete hobj; return ST_NO_MEMORY_; }
+    *secret_out = h;
+    return ST_SUCCESS_;
+}
+
+LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_time, void **old_val, int64_t *old_time)
+{
+    if (curr_val && !tt_mem_writable(curr_val, sizeof(*curr_val))) return ST_INVALID_PARAMETER_;
+    if (old_val && !tt_mem_writable(old_val, sizeof(*old_val))) return ST_INVALID_PARAMETER_;
+    if (curr_time && !tt_mem_writable(curr_time, sizeof(*curr_time))) return ST_INVALID_PARAMETER_;
+    if (old_time && !tt_mem_writable(old_time, sizeof(*old_time))) return ST_INVALID_PARAMETER_;
+    if (curr_val) *curr_val = nullptr;
+    if (old_val) *old_val = nullptr;
+    if (curr_time) *curr_time = 0;
+    if (old_time) *old_time = 0;
+    if (!secret_h) return ST_INVALID_HANDLE_;
+    tt::Ref o = tt::handle(secret_h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != LSA_KIND_SECRET || !o->u.custom.data) return ST_INVALID_HANDLE_;
+
+    auto alloc_us = [](const std::vector<BYTE> &v) -> LSA_US_ * {
+        size_t n = v.size();
+        if (n > 0xFFFDu) return nullptr;
+        auto *us = (LSA_US_ *)tt_heap_alloc(sizeof(LSA_US_) + n + 2, true);
+        if (!us) return nullptr;
+        BYTE *bp = (BYTE *)(us + 1);
+        if (n > 0) memcpy(bp, v.data(), n);
+        us->Buffer = (WCHAR *)bp;
+        us->Length = (WORD)n;
+        us->MaximumLength = (WORD)(n + 2);
+        return us;
+    };
+
+    tt::ScopedLock lk(lsa_ext_lock);
+    auto *so = (lsa_secret_obj *)o->u.custom.data;
+    if (!so->rec) return ST_INVALID_HANDLE_;
+    LSA_US_ *c_out = nullptr, *o_out = nullptr;
+    if (curr_val && so->rec->has_cur) {
+        c_out = alloc_us(so->rec->cur_val);
+        if (!c_out) return ST_NO_MEMORY_;
+    }
+    if (old_val && so->rec->has_old) {
+        o_out = alloc_us(so->rec->old_val);
+        if (!o_out) {
+            if (c_out) tt_heap_free(c_out);
+            return ST_NO_MEMORY_;
+        }
+    }
+    if (curr_val) *curr_val = c_out;
+    if (old_val) *old_val = o_out;
+    if (curr_time) *curr_time = so->rec->cur_time;
+    if (old_time) *old_time = so->rec->old_time;
+    return ST_SUCCESS_;
+}
+
+LONG tt_lsa_delete_impl(HANDLE obj_h)
+{
+    if (!obj_h) return ST_INVALID_HANDLE_;
+    {
+        tt::Ref o = tt::handle(obj_h, TT_OBJ_CUSTOM);
+        if (!o || (o->u.custom.kind != LSA_KIND_SECRET && o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN) || !o->u.custom.data)
+            return ST_INVALID_HANDLE_;
+        if (o->u.custom.kind == LSA_KIND_SECRET) {
+            tt::ScopedLock lk(lsa_ext_lock);
+            auto *so = (lsa_secret_obj *)o->u.custom.data;
+            if (so->rec) {
+                for (size_t i = 0; i < g_lsa_secret_records.size(); i++) {
+                    if (g_lsa_secret_records[i] == so->rec) {
+                        g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    tt_handle_close(obj_h);
     return ST_SUCCESS_;
 }
 

@@ -748,7 +748,12 @@ static WINAPI BOOL tt_CredDeleteW(const WCHAR *t, DWORD type, DWORD flags) { ret
 static WINAPI BOOL tt_CredDeleteA(const char *t, DWORD type, DWORD flags) { return cred_delete<char>(t, type, flags); }
 static WINAPI BOOL tt_CredEnumerateW(const WCHAR *f, DWORD flags, DWORD *n, CREDENTIALW_ ***out) { return cred_enumerate<WCHAR>(f, flags, n, out); }
 static WINAPI BOOL tt_CredEnumerateA(const char *f, DWORD flags, DWORD *n, CREDENTIALA_ ***out) { return cred_enumerate<char>(f, flags, n, out); }
-static WINAPI void tt_CredFree(void *p) { free(p); }
+static WINAPI void tt_CredFree(void *p)
+{
+    if (!p) return;
+    if (tt_heap_size(p) != (size_t)-1) tt_heap_free(p);
+    else free(p);
+}
 /* the most persistent Persist each type allows: a standalone (non-domain) Windows 10/11 machine */
 static WINAPI BOOL tt_CredGetSessionTypes(DWORD n, DWORD *persist)
 {
