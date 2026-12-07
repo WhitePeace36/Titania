@@ -25,11 +25,12 @@ static void STDMETHODCALLTYPE st_release(IDWriteFontFileStream *s, void *c) { (v
 static HRESULT STDMETHODCALLTYPE st_size(IDWriteFontFileStream *s, UINT64 *n) { *n = ((Mem *)s)->n; return S_OK; }
 static HRESULT STDMETHODCALLTYPE st_time(IDWriteFontFileStream *s, UINT64 *t) { (void)s; *t = 0; return S_OK; }
 static IDWriteFontFileStreamVtbl st_vtbl = { st_qi, st_ref, st_ref, st_read, st_release, st_size, st_time };
+static int streams;   /* how often a file was opened */
 static HRESULT STDMETHODCALLTYPE ld_qi(IDWriteFontFileLoader *l, REFIID r, void **o)
 { if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDWriteFontFileLoader)) { *o = l; return S_OK; } *o = NULL; return E_NOINTERFACE; }
 static ULONG STDMETHODCALLTYPE ld_ref(IDWriteFontFileLoader *l) { (void)l; return 1; }
 static HRESULT STDMETHODCALLTYPE ld_create(IDWriteFontFileLoader *l, const void *k, UINT32 n, IDWriteFontFileStream **s)
-{ (void)l; if (n != sizeof(Mem *)) return E_INVALIDARG; *s = &(*(Mem *const *)k)->s; return S_OK; }
+{ (void)l; if (n != sizeof(Mem *)) return E_INVALIDARG; streams++; *s = &(*(Mem *const *)k)->s; return S_OK; }
 static IDWriteFontFileLoaderVtbl ld_vtbl = { ld_qi, ld_ref, ld_ref, ld_create };
 static IDWriteFontFileLoader loader = { &ld_vtbl };
 
@@ -47,6 +48,22 @@ static IDWriteFontFace2 *memory_face(IDWriteFactory2 *f, BYTE *p, UINT64 n, DWRI
     IDWriteFontFile_Release(file);
     return face2;
 }
+
+/* ---- a collection of one such file: the key is the block's address */
+static IDWriteFactory *en_factory; static Mem *en_mem; static BOOL en_has;
+static HRESULT STDMETHODCALLTYPE en_qi(IDWriteFontFileEnumerator *e, REFIID r, void **o) { (void)r; *o = e; return S_OK; }
+static ULONG STDMETHODCALLTYPE en_ref(IDWriteFontFileEnumerator *e) { (void)e; return 1; }
+static HRESULT STDMETHODCALLTYPE en_next(IDWriteFontFileEnumerator *e, BOOL *has) { (void)e; *has = en_has; en_has = FALSE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE en_file(IDWriteFontFileEnumerator *e, IDWriteFontFile **file)
+{ (void)e; return IDWriteFactory_CreateCustomFontFileReference(en_factory, &en_mem, sizeof en_mem, &loader, file); }
+static IDWriteFontFileEnumeratorVtbl en_vtbl = { en_qi, en_ref, en_ref, en_next, en_file };
+static IDWriteFontFileEnumerator enumerator = { &en_vtbl };
+static HRESULT STDMETHODCALLTYPE cl_qi(IDWriteFontCollectionLoader *l, REFIID r, void **o) { (void)r; *o = l; return S_OK; }
+static ULONG STDMETHODCALLTYPE cl_ref(IDWriteFontCollectionLoader *l) { (void)l; return 1; }
+static HRESULT STDMETHODCALLTYPE cl_create(IDWriteFontCollectionLoader *l, IDWriteFactory *f, const void *k, UINT32 n, IDWriteFontFileEnumerator **e)
+{ (void)l; if (n != sizeof en_mem) return E_INVALIDARG; en_factory = f; en_mem = *(Mem *const *)k; en_has = TRUE; *e = &enumerator; return S_OK; }
+static IDWriteFontCollectionLoaderVtbl cl_vtbl = { cl_qi, cl_ref, cl_ref, cl_create };
+static IDWriteFontCollectionLoader coll_loader = { &cl_vtbl };
 
 /* ---- building a font */
 static void w16(BYTE *p, UINT v) { p[0] = (BYTE)(v >> 8); p[1] = (BYTE)v; }
@@ -153,12 +170,19 @@ static void test_fallback(IDWriteFactory2 *f, IDWriteFontCollection *coll)
     CHECK(map(sys, L"\xFDD0", 0, NULL, NULL) == S_OK && m_len == 1 && !m_font);
     CHECK(map(sys, L"\xD800", 0, NULL, L"Arial") == S_OK && m_len == 1);
 
-    /* a long text comes in pieces that end between clusters */
+    /* ignorable characters at the start: the base font when it has them */
+    static const WCHAR ign[] = { 0x200E, 0x200B, 0x00AD, 0xFEFF };
+    for (int i = 0; i < 4; i++) {
+        WCHAR t[3] = { ign[i], 'A', 0 }; BOOL has;
+        CHECK(map(sys, L"A", 0, NULL, L"Arial") == S_OK);
+        has = font_has(ign[i]);
+        CHECK(map(sys, t, 0, NULL, L"Arial") == S_OK && (has ? m_len == 2 && !wcscmp(m_name, L"Arial") : m_len == 1 && !m_font));
+    }
+
+    /* a long run in one call */
     static WCHAR big[10001];
     for (int i = 0; i < 10000; i += 2) { big[i] = 'e'; big[i + 1] = 0x301; }
-    UINT32 at = 0, calls = 0;
-    while (at < 10000 && calls < 100) { CHECK(map(sys, big, at, NULL, L"Arial") == S_OK && m_len && !(m_len & 1)); if (!m_len) break; at += m_len; calls++; }
-    CHECK(at == 10000 && calls < 10);
+    CHECK(map(sys, big, 0, NULL, L"Arial") == S_OK && m_len == 10000);
 
     /* ---- the builder */
     IDWriteFontFallbackBuilder *b = NULL; IDWriteFontFallback *fb = NULL, *fb2 = NULL;
@@ -180,6 +204,23 @@ static void test_fallback(IDWriteFactory2 *f, IDWriteFontCollection *coll)
     CHECK(IDWriteFontFallbackBuilder_CreateFontFallback(b, &fb2) == S_OK && fb2 && fb2 != fb);
     IDWriteFontFallback_Release(fb2);
     CHECK(map(fb, L"A", 0, NULL, NULL) == S_OK && m_len == 1 && !m_font && m_scale == 1);   /* no mappings */
+
+    /* The text is read in pieces: a cluster across their ends is not split. One font for everything, so the mark (U+1D165,
+     * a surrogate pair it does not have) is a run of its own as soon as it is separated from its base character. */
+    IDWriteFontFallbackBuilder *b1 = NULL; DWRITE_UNICODE_RANGE all = { 0, 0x10FFFF };
+    CHECK(IDWriteFactory2_CreateFontFallbackBuilder(f, &b1) == S_OK && IDWriteFontFallbackBuilder_AddMapping(b1, &all, 1, &mono, 1, NULL, NULL, NULL, 1) == S_OK);
+    CHECK(IDWriteFontFallbackBuilder_CreateFontFallback(b1, &fb2) == S_OK);
+    IDWriteFontFallbackBuilder_Release(b1);
+    CHECK(map(fb2, L"\xD834\xDD65", 0, NULL, NULL) == S_OK && !m_font);
+    for (int at = 1; at < 600; at++) {
+        for (int i = 0; i < 700; i++) big[i] = 'A';
+        big[at] = 0xD834; big[at + 1] = 0xDD65; big[699] = 0xFDD0; big[700] = 0;   /* a noncharacter ends the run */
+        if (map(fb2, big, 0, NULL, NULL) != S_OK || m_len != 699 || wcscmp(m_name, mono)) { printf("at %d: %u\n", at, m_len); CHECK(!"a split cluster"); break; }
+    }
+    for (int i = 1; i < 2000; i++) big[i] = 0x301;   /* one cluster longer than the first pieces */
+    big[0] = 'e'; big[2000] = 0;
+    CHECK(map(fb2, big, 0, NULL, NULL) == S_OK && m_len == 2000);
+    IDWriteFontFallback_Release(fb2);
 
     /* the first mapping that has the character wins: a missing family and a reversed range are passed over */
     CHECK(IDWriteFontFallbackBuilder_AddMapping(b, &r, 1, &missing, 1, NULL, NULL, NULL, 3) == S_OK);
@@ -364,12 +405,24 @@ static void test_face(IDWriteFactory2 *f, IDWriteFontFace2 *face, IDWriteFontFac
     for (FLOAT em = 5; em < 60; em += 2.5f) {
         CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphAdvances(fc1, em, 1.0f, NULL, TRUE, FALSE, 1, g, v) == S_OK);
         FLOAT px = v[0] * em / m.designUnitsPerEm;
+        for (int side = 0; side < 2; side++) {   /* the glyph metrics agree, the black box stays */
+            DWRITE_GLYPH_METRICS gg[4], gd[4]; INT32 w[4];
+            CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphMetrics(fc1, em, 1.0f, NULL, side, g, 4, gg, side) == S_OK);
+            CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphAdvances(fc1, em, 1.0f, NULL, side, side, 4, g, w) == S_OK);
+            CHECK(IDWriteFontFace1_GetDesignGlyphMetrics(fc1, g, 4, gd, side) == S_OK);
+            for (int i = 0; i < 4; i++)
+                CHECK((INT32)(side ? gg[i].advanceHeight : gg[i].advanceWidth) == w[i] && gg[i].leftSideBearing == gd[i].leftSideBearing &&
+                      (INT32)gg[i].advanceWidth - gg[i].rightSideBearing == (INT32)gd[i].advanceWidth - gd[i].rightSideBearing &&
+                      (INT32)gg[i].advanceHeight - gg[i].bottomSideBearing == (INT32)gd[i].advanceHeight - gd[i].bottomSideBearing);
+        }
         CHECK(fabsf(px - floorf(px + 0.5f)) < 0.03f && fabsf(px - gm[0].advanceWidth * em / m.designUnitsPerEm) <= 0.53f);
     }
     v[0] = 1; CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphAdvances(fc1, 0, 1.0f, NULL, FALSE, FALSE, 1, g, v) == S_OK && !v[0]);
     v[0] = 1; CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphAdvances(fc1, -1, 1.0f, NULL, FALSE, FALSE, 1, g, v) == E_INVALIDARG && !v[0]);
     v[0] = 1; CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphAdvances(fc1, 1, 0, NULL, FALSE, FALSE, 1, g, v) == E_INVALIDARG && !v[0]);
     v[0] = 1; CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphAdvances(fc1, NAN, 1, NULL, FALSE, FALSE, 1, g, v) == E_INVALIDARG && !v[0]);
+    CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphMetrics(fc1, -1, 1.0f, NULL, FALSE, g, 1, gm, FALSE) == E_INVALIDARG);
+    CHECK(IDWriteFontFace1_GetGdiCompatibleGlyphMetrics(fc1, 12, 1.0f, NULL, FALSE, NULL, 1, gm, FALSE) == E_INVALIDARG);
     DWRITE_FONT_METRICS1 gdi; DWRITE_FONT_METRICS gdi0;
     CHECK(IDWriteFontFace1_GetGdiCompatibleMetrics(fc1, 13, 1.0f, NULL, &gdi) == S_OK && gdi.designUnitsPerEm == m.designUnitsPerEm);
     FLOAT asc = gdi.ascent * 13.0f / m.designUnitsPerEm;
@@ -407,6 +460,48 @@ static void test_face(IDWriteFactory2 *f, IDWriteFontFace2 *face, IDWriteFontFac
     CHECK(ca.slopeRise >= 1 && ca.slopeRun == 0 && ca.offset == 0);
     IDWriteFontFace2_GetCaretMetrics(plain, &ca);
     CHECK(ca.slopeRise == m.designUnitsPerEm && ca.slopeRun > 0 && ca.slopeRun < ca.slopeRise);
+}
+
+/* a program's font file is read once, not for every question or character */
+static void test_custom_collection(IDWriteFactory2 *f, BYTE *p, UINT64 n)
+{
+    static Mem m; Mem *key = &m; IDWriteFontCollection *c = NULL; IDWriteFontFamily *fam = NULL; IDWriteFont *font = NULL; IDWriteFont2 *f2 = NULL;
+    m.s.lpVtbl = &st_vtbl; m.p = p; m.n = n;
+    CHECK(IDWriteFactory2_RegisterFontCollectionLoader(f, &coll_loader) == S_OK);
+    CHECK(IDWriteFactory2_CreateCustomFontCollection(f, &coll_loader, &key, sizeof key, &c) == S_OK && c);
+    if (!c) return;
+    CHECK(IDWriteFontCollection_GetFontFamilyCount(c) == 1 && IDWriteFontCollection_GetFontFamily(c, 0, &fam) == S_OK && IDWriteFontFamily_GetFont(fam, 0, &font) == S_OK);
+    CHECK(IDWriteFont_QueryInterface(font, &IID_IDWriteFont2, (void **)&f2) == S_OK);
+    DWRITE_FONT_METRICS1 m1; DWRITE_FONT_METRICS m0; DWRITE_PANOSE pan; UINT32 count = 0; BOOL has = FALSE; IDWriteFontFace *face = NULL;
+    streams = 0;
+    IDWriteFont1_GetMetrics((IDWriteFont1 *)f2, &m1); IDWriteFont_GetMetrics(font, &m0); IDWriteFont2_GetPanose(f2, &pan);
+    CHECK(m1.designUnitsPerEm && !memcmp(&m0, &m1, sizeof m0) && IDWriteFont2_IsColorFont(f2) == TRUE && !IDWriteFont2_IsMonospacedFont(f2));
+    CHECK(IDWriteFont2_GetUnicodeRanges(f2, 0, NULL, &count) == E_NOT_SUFFICIENT_BUFFER && count);
+    CHECK(IDWriteFont_HasCharacter(font, 'A', &has) == S_OK && has && IDWriteFont_CreateFontFace(font, &face) == S_OK);
+    CHECK(streams == 1);
+    IDWriteFont2_Release(f2); IDWriteFont_Release(font);
+    /* the face keeps the data, a new font of the same entry uses it */
+    CHECK(IDWriteFontFamily_GetFont(fam, 0, &font) == S_OK && IDWriteFont_HasCharacter(font, 'B', &has) == S_OK && has && streams == 1);
+    IDWriteFont_Release(font); IDWriteFontFace_Release(face);
+
+    /* fallback with it as the base family, and as a mapping's */
+    WCHAR name[128], text[501]; const WCHAR *names = name; IDWriteLocalizedStrings *s = NULL; IDWriteFontFallback *fb = NULL; IDWriteFontFallbackBuilder *b = NULL;
+    DWRITE_UNICODE_RANGE all = { 0, 0x10FFFF };
+    CHECK(IDWriteFontFamily_GetFamilyNames(fam, &s) == S_OK && IDWriteLocalizedStrings_GetString(s, 0, name, 128) == S_OK);
+    IDWriteLocalizedStrings_Release(s);
+    for (int i = 0; i < 500; i++) text[i] = (WCHAR)('A' + i % 26);
+    text[500] = 0;
+    CHECK(IDWriteFactory2_CreateFontFallbackBuilder(f, &b) == S_OK && IDWriteFontFallbackBuilder_AddMapping(b, &all, 1, &names, 1, c, NULL, NULL, 2) == S_OK);
+    CHECK(IDWriteFontFallbackBuilder_CreateFontFallback(b, &fb) == S_OK);
+    streams = 0;
+    CHECK(map(fb, text, 0, c, name) == S_OK && m_len == 500 && m_scale == 1 && !wcscmp(m_name, name) && streams == 1);
+    if (m_font) IDWriteFont_Release(m_font);
+    m_font = NULL; streams = 0;
+    CHECK(map(fb, text, 0, NULL, NULL) == S_OK && m_len == 500 && m_scale == 2 && !wcscmp(m_name, name) && streams == 1);
+    if (m_font) IDWriteFont_Release(m_font);
+    m_font = NULL;
+    IDWriteFontFallback_Release(fb); IDWriteFontFallbackBuilder_Release(b); IDWriteFontFamily_Release(fam); IDWriteFontCollection_Release(c);
+    CHECK(IDWriteFactory2_UnregisterFontCollectionLoader(f, &coll_loader) == S_OK);
 }
 
 typedef struct { UINT32 n; UINT16 g[8], pal; FLOAT x, y, adv[8]; DWRITE_COLOR_F c; } Run;
@@ -584,8 +679,49 @@ int main(void)
             test_face(f, face, plain);
             test_color(f, face, plain);
             test_analysis(f, face);
+            test_custom_collection(f, made, n);
             IDWriteFontFace2_Release(face);
         }
+        /* only COLR version 1 data (A: a solid B): a color font, but there are no version 0 layers to hand out */
+        BYTE colr1[34 + 10 + 6 + 5]; memset(colr1, 0, sizeof colr1);
+        w16(colr1, 1); w32(colr1 + 14, 34);                                               /* the base glyph list at 34 */
+        w32(colr1 + 34, 1); w16(colr1 + 38, gA); w32(colr1 + 40, 10);                     /* one, its paint at 44 */
+        colr1[44] = 10; colr1[47] = 6; w16(colr1 + 48, gB);                               /* PaintGlyph of the paint at 50 */
+        colr1[50] = 2; w16(colr1 + 53, 0x4000);                                           /* PaintSolid, entry 0 */
+        Table v1[2] = { { "COLR", colr1, sizeof colr1, 0 }, { "CPAL", cpal, sizeof cpal, 0 } };
+        UINT vn; BYTE *vb = build_font(src, size, v1, 2, &vn); IDWriteFontFace2 *vf = memory_face(f, vb, vn, DWRITE_FONT_SIMULATIONS_NONE);
+        CHECK(vf && IDWriteFontFace2_IsColorFont(vf) == TRUE);
+        if (vf) {
+            DWRITE_GLYPH_RUN run = { (IDWriteFontFace *)vf, 20, 1, &gA, NULL, NULL, FALSE, 0 }; IDWriteColorGlyphRunEnumerator *e = BAD;
+            CHECK(IDWriteFactory2_TranslateColorGlyphRun(f, 0, 0, &run, NULL, 0, NULL, 0, &e) == DWRITE_E_NOCOLOR && !e);
+            IDWriteFontFace2_Release(vf);
+        }
+        free(vb);
+
+        /* 'vert' with as many subtables as fit, all the same one, whose coverage is a long list of ranges: reversed ones, then
+         * full ones. Reading it stops after a bounded amount of work. */
+        for (int full = 0; full < 2; full++) {
+            enum { SUBS = 32000, RANGES = 65000, SUB = 34 + 6 + 2 * SUBS };
+            UINT hn = SUB + 6 + 4 + 6 * RANGES; BYTE *h = calloc(1, hn);
+            memcpy(h, gsub, 28); w16(h + 22, 1);                                          /* one lookup for the feature */
+            w16(h + 28, 1); w16(h + 30, 6);
+            w16(h + 34, 1); w16(h + 38, SUBS);
+            for (UINT i = 0; i < SUBS; i++) w16(h + 40 + 2 * i, SUB - 34);
+            w16(h + SUB, 1); w16(h + SUB + 2, 6); w16(h + SUB + 4, 1);
+            w16(h + SUB + 6, 2); w16(h + SUB + 8, RANGES);
+            for (UINT i = 0; i < RANGES; i++) { w16(h + SUB + 10 + 6 * i, full ? 0 : 2); w16(h + SUB + 12 + 6 * i, full ? 0xFFFF : 1); }
+            Table t = { "GSUB", h, hn, 0 }; UINT bn; BYTE *b = build_font(src, size, &t, 1, &bn);
+            IDWriteFontFace2 *bf = memory_face(f, b, bn, DWRITE_FONT_SIMULATIONS_NONE);
+            CHECK(bf);
+            if (bf) {
+                ULONGLONG t0 = GetTickCount64();
+                CHECK(IDWriteFontFace2_HasVerticalGlyphVariants(bf) == (full ? TRUE : FALSE));
+                CHECK(GetTickCount64() - t0 < 1500);   /* milliseconds; unbounded it is billions of steps */
+                IDWriteFontFace2_Release(bf);
+            }
+            free(b); free(h);
+        }
+
         /* damaged tables: any answer, no crash and no endless loop */
         UINT seed = 516; int opened = 0;
         for (int i = 0; i < 400; i++) {

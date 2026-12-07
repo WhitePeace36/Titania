@@ -81,7 +81,9 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
         FT_Face f = d->face;
         if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) { if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL); }
         FT_UInt g = 0;
-        for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
+        /* FreeType searches a format 8 cmap from its start for every character; Windows does not support the format */
+        bool slow = FT_Get_CMap_Format(f->charmap) == 8;
+        for (FT_ULong c = slow ? 0 : FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
             if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
             else d->ranges.push_back({ (UINT32)c, (UINT32)c });
         }
@@ -113,7 +115,9 @@ namespace {
 struct Gsub {
     std::vector<uint8_t> t;
     std::unordered_map<UINT16, UINT16> &out;
-    size_t budget = 1 << 20;   /* substitutions looked at: overlapping subtables cannot multiply the work */
+    size_t budget = 1 << 20;
+    /* one step of any loop: tables that share or overlap others cannot multiply the work */
+    bool spend() { return budget && budget--; }
 
     uint32_t u16(size_t o) const { return o + 2 <= t.size() && o + 2 > o ? (uint32_t)t[o] << 8 | t[o + 1] : 0; }
     uint32_t u32(size_t o) const { return u16(o) << 16 | u16(o + 2); }
@@ -130,23 +134,23 @@ struct Gsub {
         size_t cov = sub + u16(sub + 2);
         uint32_t n = u16(cov + 2);
         if (u16(cov) == 1) {
-            for (uint32_t i = 0; i < n && budget; i++, budget--) {
+            for (uint32_t i = 0; i < n && spend(); i++) {
                 if (cov + 4 + 2 * (size_t)i + 2 > t.size()) return;
                 put(sub, format, u16(cov + 4 + 2 * (size_t)i), i);
             }
         } else if (u16(cov) == 2) {
-            for (uint32_t i = 0; i < n; i++) {
+            for (uint32_t i = 0; i < n && spend(); i++) {
                 size_t r = cov + 4 + 6 * (size_t)i;
                 if (r + 6 > t.size()) return;
                 uint32_t first = u16(r), last = u16(r + 2), index = u16(r + 4);
-                for (uint32_t g = first; g <= last && budget; g++, budget--) put(sub, format, g, index + (g - first));
+                for (uint32_t g = first; g <= last && spend(); g++) put(sub, format, g, index + (g - first));
             }
         }
     }
     void lookup(size_t lk)
     {
         uint32_t type = u16(lk), n = u16(lk + 4);
-        for (uint32_t i = 0; i < n && budget; i++, budget--) {
+        for (uint32_t i = 0; i < n && spend(); i++) {
             size_t sub = lk + u16(lk + 6 + 2 * (size_t)i);
             if (type == 1) single(sub);
             else if (type == 7 && u16(sub) == 1 && u16(sub + 2) == 1) {   /* extension */
@@ -161,12 +165,12 @@ struct Gsub {
         size_t features = u16(6), lookups = u16(8);
         uint32_t nf = u16(features), nl = u16(lookups);
         std::vector<bool> seen(nl);   /* the same feature is listed once per script */
-        for (uint32_t i = 0; i < nf && budget; i++) {
+        for (uint32_t i = 0; i < nf && spend(); i++) {
             size_t rec = features + 2 + 6 * (size_t)i;
             if (u32(rec) != 0x76657274 /* 'vert' */) continue;
             size_t ft = features + u16(rec + 4);
             uint32_t n = u16(ft + 2);
-            for (uint32_t k = 0; k < n && budget; k++, budget--) {
+            for (uint32_t k = 0; k < n && spend(); k++) {
                 uint32_t index = u16(ft + 4 + 2 * (size_t)k);
                 if (index >= nl || seen[index]) continue;
                 seen[index] = true;
@@ -257,7 +261,6 @@ HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv)
 {
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
-    if (run->glyphAdvances) { adv.assign(run->glyphAdvances, run->glyphAdvances + run->glyphCount); return S_OK; }
     void *p = nullptr;
     HRESULT hr = run->fontFace->QueryInterface(IID_IDWriteFontFace1, &p);
     if (hr) return hr;
@@ -362,8 +365,9 @@ HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *ru
         }
     }
     if (!color) return DWRITE_E_NOCOLOR;   /* the caller draws the run as it is */
-    HRESULT hr = dwrite_run_advances(run, measuring, 1.0f, t, r->adv);
-    if (hr) return hr;
+    HRESULT hr;
+    if (run->glyphAdvances) r->adv.assign(run->glyphAdvances, run->glyphAdvances + run->glyphCount);
+    else if ((hr = dwrite_run_advances(run, measuring, 1.0f, t, r->adv))) return hr;
     r->palette.resize(entries);
     if ((hr = dwrite_palette_entries(d.get(), palette, 0, entries, r->palette.data()))) return hr;
     if (run->glyphOffsets) r->off.assign(run->glyphOffsets, run->glyphOffsets + run->glyphCount);

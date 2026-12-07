@@ -6,8 +6,9 @@
  * goes to the base family when that shows it, else to the first mapping (in the order they were added)
  * whose range, locale and base family fit and one of whose families shows it; the system fallback is a
  * mapping of everything to fontconfig's list for the base family and locale (dwrite_fallback_index).
- * Controls and default-ignorable characters on their own stay with the text before them. Text nobody
- * shows is mapped to no font, as on Windows.
+ * Controls and default-ignorable characters on their own stay with the text before them; at the start
+ * they go to the base font (ignorable ones only if it has them, variation selectors never: Windows maps
+ * those to no font). Text nobody shows is mapped to no font, as on Windows.
  */
 #include "dwrite.h"
 #include <algorithm>
@@ -63,6 +64,7 @@ tt::ComPtr<IDWriteFont> family_font(IDWriteFontCollection *c, const WCHAR *famil
 struct ClusterText {
     std::vector<UINT32> cps;   /* without the default-ignorable ones and controls; empty: nothing to show */
     bool control = false;
+    UINT32 ignorable = 0;      /* the first default-ignorable character that is no variation selector */
     ClusterText(const char16_t *t, int32_t n)
     {
         for (int32_t i = 0; i < n;) {
@@ -70,16 +72,28 @@ struct ClusterText {
             int type = u_charType(c);
             if (type == U_CONTROL_CHAR || type == U_LINE_SEPARATOR || type == U_PARAGRAPH_SEPARATOR) control = true;
             else if (!u_hasBinaryProperty(c, UCHAR_DEFAULT_IGNORABLE_CODE_POINT)) cps.push_back((UINT32)c);
+            else if (!ignorable && !u_hasBinaryProperty(c, UCHAR_VARIATION_SELECTOR)) ignorable = (UINT32)c;
         }
     }
 };
-bool shows(IDWriteFont *font, const ClusterText &c, bool whole)
-{
-    for (size_t i = 0; i < (whole ? c.cps.size() : 1); i++) {
-        BOOL has = FALSE;
-        if (font->HasCharacter(c.cps[i], &has) || !has) return false;
+/* a font and its face, made once per MapCharacters call; both null: the family is not there or does not open */
+struct OpenFont {
+    tt::ComPtr<IDWriteFont> font;
+    tt::ComPtr<IDWriteFontFace> face;
+    OpenFont() = default;
+    explicit OpenFont(tt::ComPtr<IDWriteFont> f)
+    {
+        IDWriteFontFace *p = nullptr;
+        if (!f || f->CreateFontFace(&p) || !p) return;
+        face = tt::ComPtr<IDWriteFontFace>(p);
+        font = std::move(f);
     }
-    return true;
+};
+bool shows(const OpenFont &f, const ClusterText &c, bool whole)
+{
+    if (!f.face) return false;
+    std::vector<UINT16> glyphs(whole ? c.cps.size() : 1);
+    return !f.face->GetGlyphIndices(c.cps.data(), (UINT32)glyphs.size(), glyphs.data()) && std::find(glyphs.begin(), glyphs.end(), 0) == glyphs.end();
 }
 
 /* which font a cluster goes to: the base font, family b of mapping a, or the system font a */
@@ -105,20 +119,20 @@ struct Mapper {
     const Mappings &maps;
     ws base_family, locale;
     int weight, style, stretch;
-    tt::ComPtr<IDWriteFont> base;
-    std::vector<std::pair<Choice, tt::ComPtr<IDWriteFont>>> opened;   /* mapped families, null: not in the collection */
+    OpenFont base;
+    std::vector<std::pair<Choice, OpenFont>> opened;   /* mapped and system fonts */
 
-    IDWriteFont *mapped(int m, int f)
+    const OpenFont &open(const Choice &c)   /* MAPPED or SYSTEM; valid until the next call */
     {
-        Choice key{ Choice::MAPPED, m, f };
-        for (auto &o : opened) if (o.first == key) return o.second.get();
-        opened.emplace_back(key, family_font(maps[m]->coll.get(), (const WCHAR *)maps[m]->families[f].c_str(), weight, style, stretch));
-        return opened.back().second.get();
+        for (auto &o : opened) if (o.first == c) return o.second;
+        opened.emplace_back(c, OpenFont(c.kind == Choice::SYSTEM ? tt::ComPtr<IDWriteFont>(dwrite_system_font(c.a, weight, style))
+            : family_font(maps[c.a]->coll.get(), (const WCHAR *)maps[c.a]->families[c.b].c_str(), weight, style, stretch)));
+        return opened.back().second;
     }
     /* whole: fonts with every character of the cluster, else the ones with its first */
     Choice choose(const ClusterText &c, bool whole)
     {
-        if (base && shows(base.get(), c, whole)) return { Choice::BASE };
+        if (shows(base, c, whole)) return { Choice::BASE };
         UINT32 cp = c.cps[0];
         for (size_t m = 0; m < maps.size(); m++) {
             const Mapping &map = *maps[m];
@@ -126,16 +140,15 @@ struct Mapper {
                 int i = dwrite_fallback_index((const WCHAR *)base_family.c_str(), (const WCHAR *)locale.c_str(), cp, weight, style);
                 if (i < 0) continue;
                 if (!whole || c.cps.size() == 1) return { Choice::SYSTEM, i };
-                tt::ComPtr<IDWriteFont> f(dwrite_system_font(i, weight, style));
-                if (shows(f.get(), c, true)) return { Choice::SYSTEM, i };
+                if (shows(open({ Choice::SYSTEM, i }), c, true)) return { Choice::SYSTEM, i };
                 continue;
             }
             if (!map.covers(cp) || (!map.locale.empty() && !locale_fits(map.locale, locale)) ||
                 (!map.base_family.empty() && (map.base_family.size() != base_family.size() || !ieq(map.base_family.data(), base_family.data(), base_family.size()))))
                 continue;
             for (size_t f = 0; f < map.families.size(); f++) {
-                IDWriteFont *font = mapped((int)m, (int)f);
-                if (font && shows(font, c, whole)) return { Choice::MAPPED, (int)m, (int)f };
+                Choice now{ Choice::MAPPED, (int)m, (int)f };
+                if (shows(open(now), c, whole)) return now;
             }
         }
         return whole && c.cps.size() > 1 ? choose(c, false) : Choice{};
@@ -151,45 +164,53 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (!src || !mapped_len || !mapped_font || !scale) return E_INVALIDARG;
     if (!len) return S_OK;
 
-    /* the caller asks again for the rest, so a long text is mapped in pieces instead of copied every time */
-    constexpr UINT32 PIECE = 4096;
-    ws text = dwrite_fetch_text(src, pos, std::min(len, PIECE));
-    if (text.empty()) return E_INVALIDARG;   /* the source has no such position */
-    bool cut = text.size() == PIECE && len > PIECE;
-
     Mapper m{ maps, W(base_family), {}, weight, style, stretch, {}, {} };
     const WCHAR *l = nullptr; UINT32 ln = 0;
     if (!src->GetLocaleName(pos, &ln, &l)) m.locale = W(l);
-    if (!m.base_family.empty()) m.base = family_font(base_coll, base_family, weight, style, stretch);
+    if (!m.base_family.empty()) m.base = OpenFont(family_font(base_coll, base_family, weight, style, stretch));
 
-    UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)text.data(), (UINT32)text.size());
-    std::vector<int32_t> ends;   /* kept: the program's collections may use the thread's iterator too */
-    if (bi) for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) ends.push_back(b);
-    if (ends.empty()) ends.push_back((int32_t)text.size());
-    if (cut && ends.size() > 1) ends.pop_back();   /* the last cluster may go on after the piece */
-
+    /* Read in growing pieces: most runs are short. A piece ends with a whole cluster and the next one starts after
+     * it, so the result is the same as for the text in one piece. */
     Choice run;
-    int32_t start = 0;
-    bool first = true;
-    for (int32_t end : ends) {
-        ClusterText c(text.data() + start, end - start);
-        if (!c.cps.empty()) {
-            Choice now = m.choose(c, true);
-            if (first) run = now;
-            else if (!(now == run)) break;
-        } else if (first && c.control && m.base) {
-            run = { Choice::BASE };
+    UINT32 start = 0;
+    bool first = true, done = false;
+    for (UINT32 piece = 64; !done; piece = std::min(piece, 1u << 30) * 2) {
+        UINT32 want = std::min(len - start, piece);
+        ws text = dwrite_fetch_text(src, pos + start, want);
+        bool cut = text.size() == want && want < len - start;
+        if (cut && U16_IS_LEAD(text.back())) text.pop_back();   /* half a character would end the cluster before it */
+        if (text.empty()) break;
+        UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)text.data(), (UINT32)text.size());
+        std::vector<int32_t> ends;   /* kept: the program's collections may use the thread's iterator too */
+        if (bi) for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) ends.push_back(b);
+        if (ends.empty()) ends.push_back((int32_t)text.size());
+        if (cut) ends.pop_back();   /* the last cluster may go on after the piece */
+        int32_t at = 0;
+        for (int32_t end : ends) {
+            ClusterText c(text.data() + at, end - at);
+            if (!c.cps.empty()) {
+                Choice now = m.choose(c, true);
+                if (first) run = now;
+                else if (!(now == run)) { done = true; break; }
+            } else if (first && m.base.face) {
+                UINT16 g = 0;
+                if (c.control || (c.ignorable && !m.base.face->GetGlyphIndices(&c.ignorable, 1, &g) && g)) run = { Choice::BASE };
+            }
+            first = false;
+            at = end;
         }
-        first = false;
-        start = end;
+        start += (UINT32)at;
+        if (!cut) done = true;
     }
-    *mapped_len = (UINT32)start;
+    if (!start) return E_INVALIDARG;   /* the source has no such position */
+    *mapped_len = start;
     switch (run.kind) {
     case Choice::NONE: break;
-    case Choice::BASE: *mapped_font = m.base.get(); (*mapped_font)->AddRef(); break;
-    case Choice::MAPPED: *mapped_font = m.mapped(run.a, run.b); (*mapped_font)->AddRef(); *scale = maps[run.a]->scale; break;
-    case Choice::SYSTEM: *mapped_font = dwrite_system_font(run.a, weight, style); break;
+    case Choice::BASE: *mapped_font = m.base.font.get(); break;
+    case Choice::MAPPED: *scale = maps[run.a]->scale; [[fallthrough]];
+    case Choice::SYSTEM: *mapped_font = m.open(run).font.get(); break;
     }
+    if (*mapped_font) (*mapped_font)->AddRef();
     return S_OK;
 }
 

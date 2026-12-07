@@ -231,7 +231,9 @@ struct FontEntry {
     int weight = 400, stretch = 5, style = 0;
     ws family, face_name, full_name, postscript;
     int family_idx = 0;
+    mutable std::weak_ptr<FaceData> live;   /* custom-loaded files: the opened face while a font or face uses it (custom_face_lock) */
 };
+pthread_mutex_t custom_face_lock = PTHREAD_MUTEX_INITIALIZER;
 struct FamilyEntry { ws name; std::vector<int> fonts; };
 struct CollectionData {
     std::vector<FontEntry> fonts;
@@ -575,6 +577,23 @@ void face_metrics(FaceData *d, DWRITE_FONT_METRICS1_ *m)
 }
 /* device pixels per DIP along the axis a transform turns into (dx, dy) */
 double axis_scale(FLOAT ppd, FLOAT dx, FLOAT dy) { double m = hypot(dx, dy); return m > 0 ? ppd * m : ppd; }
+/* advances as GetGdiCompatibleGlyphPlacements gives them (whole pixels), in design units; 0 at size 0 */
+struct GdiWidth {
+    double exact, ppem, upem;
+    bool init(IDWriteFontFace *face, FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural)
+    {
+        exact = em * (t ? axis_scale(ppd, t->m11, t->m12) : ppd);
+        if (!(em >= 0) || !(ppd > 0) || !isfinite(exact)) return false;
+        ppem = natural ? exact : std::max(1.0, floor(exact + 0.5));
+        DWRITE_FONT_METRICS_ m; face->GetMetrics(&m);
+        upem = m.designUnitsPerEm;
+        return true;
+    }
+    INT32 fit(INT32 v) const
+    {
+        return exact > 0 ? (INT32)std::clamp(floor(floor(v * ppem / upem + 0.5) * upem / exact + 0.5), (double)INT32_MIN, (double)INT32_MAX) : 0;
+    }
+};
 
 /* ---- font faces ---- */
 /* private: answers with the FontFace itself, so the text parts tell our faces from the program's */
@@ -716,7 +735,20 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace2> {
         return S_OK;
     }
     HRESULT WINAPI GetGdiCompatibleGlyphMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) override
-    { (void)em; (void)ppd; (void)t; (void)natural; return GetDesignGlyphMetrics(glyphs, n, m, sideways); }
+    {
+        GdiWidth gdi;
+        if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
+        HRESULT hr = GetDesignGlyphMetrics(glyphs, n, m, sideways);
+        if (hr) return hr;
+        for (UINT32 i = 0; i < n; i++) {   /* GetGdiCompatibleGlyphAdvances' advance; the black box keeps its size and place */
+            UINT32 &advance = sideways ? m[i].advanceHeight : m[i].advanceWidth;
+            INT32 &after = sideways ? m[i].bottomSideBearing : m[i].rightSideBearing;
+            UINT32 fitted = (UINT32)gdi.fit((INT32)advance);
+            after = (INT32)((UINT32)after + fitted - advance);
+            advance = fitted;
+        }
+        return S_OK;
+    }
 
     /* ---- IDWriteFontFace1 */
     void WINAPI GetMetrics(DWRITE_FONT_METRICS1_ *m) override { face_metrics(data.get(), m); }
@@ -737,21 +769,16 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace2> {
         }
         return S_OK;
     }
-    /* the widths GetGdiCompatibleGlyphPlacements gives the same glyphs, in design units */
     HRESULT WINAPI GetGdiCompatibleGlyphAdvances(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, BOOL sideways, UINT32 n, const UINT16 *glyphs, INT32 *advances) override
     {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
         for (UINT32 i = 0; i < n; i++) advances[i] = 0;
-        double exact = em * (t ? axis_scale(ppd, t->m11, t->m12) : ppd);
-        if (!(em >= 0) || !(ppd > 0) || !isfinite(exact)) return E_INVALIDARG;
-        if (!(exact > 0)) return S_OK;
+        GdiWidth gdi;
+        if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
         HRESULT hr = GetDesignGlyphAdvances(n, glyphs, advances, sideways);
         if (hr) return hr;
-        DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
-        double ppem = natural ? exact : std::max(1.0, floor(exact + 0.5)), upem = fm.designUnitsPerEm;
-        for (UINT32 i = 0; i < n; i++)
-            advances[i] = (INT32)std::clamp(floor(floor(advances[i] * ppem / upem + 0.5) * upem / exact + 0.5), (double)INT32_MIN, (double)INT32_MAX);
+        for (UINT32 i = 0; i < n; i++) advances[i] = gdi.fit(advances[i]);
         return S_OK;
     }
     HRESULT WINAPI GetKerningPairAdjustments(UINT32 n, const UINT16 *glyphs, INT32 *adjustments) override
@@ -877,13 +904,12 @@ std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims)
 }
 namespace {
 
-HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFace **out)
+/* d: the opened face, null: open it */
+HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFace **out, std::shared_ptr<FaceData> d = nullptr)
 {
     *out = NULL;
     if (index > (UINT32)INT32_MAX) return E_INVALIDARG;
-    std::shared_ptr<FaceData> d;
-    if (!unix_path.empty()) d = open_face_file(unix_path, (int)index);
-    else if (file) d = open_font_file_face(file, (int)index);
+    if (!d) d = unix_path.empty() ? open_font_file_face(file, (int)index) : open_face_file(unix_path, (int)index);
     if (!d) return DWRITE_E_FILEFORMAT;
     auto *f = new FontFace();
     f->data = d; f->index = index; f->sims = sims; f->unix_path = unix_path;
@@ -904,6 +930,7 @@ std::atomic<const void *> font_vtable{ nullptr };
 struct Collection;
 struct Font final : tt::Com<Font, IDWriteFont3> {
     tt::ComPtr<IDWriteFontCollection> coll; const CollectionData *data; int fi; int sims;
+    std::shared_ptr<FaceData> held;   /* a custom-loaded file's face, from its first use (custom_face_lock) */
     Font() { font_vtable.store(*(void *const *)static_cast<IDWriteFont *>(this), std::memory_order_relaxed); }
     const FontEntry &e() const { return data->fonts[fi]; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFont, &IID_IDWriteFont1, &IID_IDWriteFont2, &IID_TitaniaFont }); }
@@ -913,11 +940,8 @@ struct Font final : tt::Com<Font, IDWriteFont3> {
     int WINAPI GetStyle() override { return (sims & 2) ? 1 : e().style; }
     BOOL WINAPI IsSymbolFont() override
     {
-        if (!e().path.empty()) {
-            auto d = open_face_file(e().path, e().index);
-            return d ? face_is_symbol(d.get()) : FALSE;
-        }
-        IDWriteFontFace *f = NULL; if (CreateFontFace(&f)) return FALSE; BOOL r = f->IsSymbolFont(); f->Release(); return r;
+        auto d = face_data();
+        return d ? face_is_symbol(d.get()) : FALSE;
     }
     HRESULT WINAPI GetFaceNames(IDWriteLocalizedStrings **names) override { if (!names) return E_INVALIDARG; *names = strings_of(e().face_name); return S_OK; }
     HRESULT WINAPI GetInformationalStrings(int id, IDWriteLocalizedStrings **s, BOOL *exists) override
@@ -940,36 +964,39 @@ struct Font final : tt::Com<Font, IDWriteFont3> {
     void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override
     {
         if (!m) return;
-        if (!e().path.empty()) {
-            auto d = open_face_file(e().path, e().index);
-            if (!d) { memset(m, 0, sizeof *m); return; }
-            face_metrics(d.get(), m);
-            return;
-        }
-        IDWriteFontFace *f = NULL; if (CreateFontFace(&f)) { memset(m, 0, sizeof *m); return; } f->GetMetrics(m); f->Release();
+        if (auto d = face_data()) face_metrics(d.get(), m);
+        else memset(m, 0, sizeof *m);
     }
     HRESULT WINAPI HasCharacter(UINT32 cp, BOOL *exists) override
     {
         if (!exists) return E_INVALIDARG;
-        if (!e().path.empty()) {
-            auto d = open_face_file(e().path, e().index);
-            if (!d) { *exists = FALSE; return DWRITE_E_FILEFORMAT; }
-            *exists = face_glyph_index(d.get(), cp) != 0;
-            return S_OK;
-        }
-        IDWriteFontFace *f = NULL; HRESULT hr = CreateFontFace(&f);
-        if (hr) { *exists = FALSE; return hr; }
-        UINT16 g = 0; f->GetGlyphIndices(&cp, 1, &g); f->Release();
-        *exists = g != 0;
-        return S_OK;
+        auto d = face_data();
+        *exists = d && face_glyph_index(d.get(), cp) != 0;
+        return d ? S_OK : DWRITE_E_FILEFORMAT;
     }
     HRESULT WINAPI CreateFontFace(IDWriteFontFace **face) override
     {
         if (!face) return E_INVALIDARG;
-        return make_face(e().file.get(), e().path, (UINT32)e().index, sims, face);
+        *face = NULL;
+        auto d = face_data();
+        return d ? make_face(e().file.get(), e().path, (UINT32)e().index, sims, face, d) : DWRITE_E_FILEFORMAT;
     }
     /* null when the file does not open */
-    std::shared_ptr<FaceData> face_data() { return e().path.empty() ? open_font_file_face(e().file.get(), e().index) : open_face_file(e().path, e().index); }
+    std::shared_ptr<FaceData> face_data()
+    {
+        if (!e().path.empty()) return open_face_file(e().path, e().index);
+        {
+            tt::ScopedLock l(custom_face_lock);
+            if (!held) held = e().live.lock();
+            if (held) return held;
+        }
+        auto opened = open_font_file_face(e().file.get(), e().index);   /* the program's loader: no lock held */
+        if (!opened) return nullptr;
+        tt::ScopedLock l(custom_face_lock);
+        held = e().live.lock();   /* another thread may have been faster */
+        if (!held) e().live = held = opened;
+        return held;
+    }
 
     /* ---- IDWriteFont1 and 2 */
     void WINAPI GetMetrics(DWRITE_FONT_METRICS1_ *m) override
@@ -1169,8 +1196,12 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
     auto ff = as_font_face(run->fontFace);
     if (!ff) return E_INVALIDARG;
     DWRITE_MATRIX_ m = t ? *t : DWRITE_MATRIX_{ 1, 0, 0, 1, 0, 0 };
-    std::vector<FLOAT> advances;
-    if (HRESULT hr = dwrite_run_advances(run, measuring, ppd, t, advances)) return hr;
+    const FLOAT *advances = run->glyphAdvances;
+    std::vector<FLOAT> nominal;
+    if (!advances) {
+        if (HRESULT hr = dwrite_run_advances(run, measuring, ppd, t, nominal)) return hr;
+        advances = nominal.data();
+    }
     auto *a = new GlyphRunAnalysis();
     bool aliased = mode == 1;
     a->texture = aliased || grayscale ? 0 : 1;

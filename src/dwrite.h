@@ -404,7 +404,7 @@ BOOL dwrite_is_color_font(FaceData *d);
 void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries);
 HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries);
 constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 24;   /* in one run; more is E_OUTOFMEMORY (a failed vector allocation is abort()) */
-/* a glyph run's advances: the caller's, else the font's for the measuring mode */
+/* the font's advances for a run that has none, in the measuring mode */
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv);
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out);
 
