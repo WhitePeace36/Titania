@@ -127,6 +127,7 @@ struct module_info {
     std::unordered_map<ULONG, pdb_type> types;
     std::unordered_map<std::string, ULONG> types_by_name;
     std::vector<srcsrv_entry> srcsrv;
+    std::unordered_map<std::string, std::string> srcsrv_vars;
     std::vector<line_entry> lines;     /* sorted by (addr, line_num) */
 };
 struct IMAGEHLP_STACK_FRAME_ {
@@ -773,7 +774,9 @@ static_assert(sizeof(IMAGEHLP_LINE64_) == (TT_64 ? 40 : 24), "IMAGEHLP_LINE64");
 static_assert(sizeof(IMAGEHLP_LINEW64_) == (TT_64 ? 40 : 24), "IMAGEHLP_LINEW64");
 #ifndef __x86_64__
 struct IMAGEHLP_LINE_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; char *FileName; DWORD Address; };
+struct IMAGEHLP_LINEW_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; WCHAR *FileName; DWORD Address; };
 static_assert(sizeof(IMAGEHLP_LINE_) == 20, "IMAGEHLP_LINE");
+static_assert(sizeof(IMAGEHLP_LINEW_) == 20, "IMAGEHLP_LINEW");
 #endif
 
 template <class C> struct SRCCODEINFO_T {
@@ -808,6 +811,13 @@ void fill_line_entry(IMAGEHLP_LINE_ *dst, const line_entry &e, size_t idx)
     dst->Key = (void *)(uintptr_t)(idx + 1);
     dst->LineNumber = e.line_num;
     dst->FileName = (char *)e.file.c_str();
+    dst->Address = (DWORD)e.addr;
+}
+void fill_line_entry(IMAGEHLP_LINEW_ *dst, const line_entry &e, size_t idx)
+{
+    dst->Key = (void *)(uintptr_t)(idx + 1);
+    dst->LineNumber = e.line_num;
+    dst->FileName = (WCHAR *)e.file_w.c_str();
     dst->Address = (DWORD)e.addr;
 }
 #endif
@@ -1193,7 +1203,7 @@ bool read_msf_stream(const uint8_t *file, size_t file_sz, uint32_t block_size, u
 void parse_srcsrv_stream(const std::vector<uint8_t> &data, module_info &mi)
 {
     std::string text((const char *)data.data(), data.size());
-    bool in_files = false;
+    bool in_files = false, in_vars = false;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t eol = text.find('\n', pos);
@@ -1204,10 +1214,17 @@ void parse_srcsrv_stream(const std::vector<uint8_t> &data, module_info &mi)
         pos = (eol < text.size()) ? eol + 1 : text.size();
         if (line.empty()) continue;
         if (!strncasecmp(line.c_str(), "SRCSRV:", 7)) {
-            if (line.find("source files") != std::string::npos || line.find("SOURCE FILES") != std::string::npos)
-                in_files = true;
-            else if (in_files)
-                in_files = false;
+            in_files = (line.find("source files") != std::string::npos || line.find("SOURCE FILES") != std::string::npos);
+            in_vars  = (line.find("variables") != std::string::npos || line.find("VARIABLES") != std::string::npos);
+            continue;
+        }
+        if (in_vars) {
+            size_t eq = line.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                std::string k = line.substr(0, eq);
+                for (char &c : k) c = (char)toupper((unsigned char)c);
+                mi.srcsrv_vars[k] = line.substr(eq + 1);
+            }
             continue;
         }
         if (!in_files) continue;
@@ -4754,6 +4771,1094 @@ static WINAPI DWORD tt_MapFileAndCheckSumW(const WCHAR *file, DWORD *header_sum,
     free(a);
     return r;
 }
+/* ---- Remaining dbghelp.dll exports (100% Windows/Wine .spec coverage) ---- */
+
+static WINAPI BOOL tt_DbgHelpCreateUserDumpW(const WCHAR *file_name, void *cb, void *user_data)
+{
+    (void)cb; (void)user_data;
+    std::string fname = "user.dmp";
+    if (file_name) {
+        if (!read_guest_wstr(file_name, 1024, fname) || fname.empty()) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
+    tt::U16 wpath(fname.c_str());
+    auto create_file = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto close_handle = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!create_file || !close_handle) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    HANDLE hf = create_file(wpath.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (!hf || hf == (HANDLE)(LONG_PTR)-1) return FALSE;
+    BOOL ok = tt_MiniDumpWriteDump((HANDLE)(LONG_PTR)-1, (DWORD)getpid(), hf, 0 /* MiniDumpNormal */, nullptr, nullptr, nullptr);
+    close_handle(hf);
+    return ok;
+}
+
+static WINAPI BOOL tt_DbgHelpCreateUserDump(const char *file_name, void *cb, void *user_data)
+{
+    if (!file_name) return tt_DbgHelpCreateUserDumpW(nullptr, cb, user_data);
+    std::string fa;
+    if (!read_guest_cstr(file_name, 1024, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    tt::U16 w(fa.c_str());
+    return tt_DbgHelpCreateUserDumpW(w.c_str(), cb, user_data);
+}
+
+static WINAPI BOOL tt_FindFileInPath(HANDLE process, const char *search_path, const char *file_name,
+                                     void *id, DWORD two, DWORD three, DWORD flags, char *file_path)
+{
+    return tt_SymFindFileInPath(process, search_path, file_name, id, two, three, flags, file_path, nullptr, nullptr);
+}
+
+static WINAPI BOOL tt_FindFileInSearchPath(HANDLE process, const char *search_path, const char *file_name,
+                                           DWORD one, DWORD two, DWORD three, char *file_path)
+{
+    return tt_SymFindFileInPath(process, search_path, file_name, (void *)(uintptr_t)one, two, three, SSRVOPT_DWORD_, file_path, nullptr, nullptr);
+}
+
+namespace {
+struct IMAGE_DEBUG_INFORMATION_ {
+    void *ListFlink;
+    void *ListBlink;
+    DWORD ReservedSize;
+    void *ReservedMappedBase;
+    WORD  ReservedMachine;
+    WORD  ReservedCharacteristics;
+    DWORD ReservedCheckSum;
+    DWORD ImageBase;
+    DWORD SizeOfImage;
+    DWORD ReservedNumberOfSections;
+    void *ReservedSections;
+    DWORD ReservedExportedNamesSize;
+    char *ReservedExportedNames;
+    DWORD ReservedNumberOfFunctionTableEntries;
+    void *ReservedFunctionTableEntries;
+    DWORD ReservedLowestFunctionStartingAddress;
+    DWORD ReservedHighestFunctionEndingAddress;
+    DWORD ReservedNumberOfFpoTableEntries;
+    void *ReservedFpoTableEntries;
+    DWORD SizeOfCoffSymbols;
+    void *CoffSymbols;
+    DWORD ReservedSizeOfCodeViewSymbols;
+    void *ReservedCodeViewSymbols;
+    char *ImageFilePath;
+    char *ImageFileName;
+    char *ReservedDebugFilePath;
+    DWORD ReservedTimeDateStamp;
+    BOOL  ReservedRomImage;
+    void *ReservedDebugDirectory;
+    DWORD ReservedNumberOfDebugDirectories;
+    DWORD ReservedOriginalFunctionTableBaseAddress;
+    DWORD Reserved[2];
+};
+std::unordered_set<void *> mapped_dbg_infos;
+} // namespace
+
+static WINAPI void *tt_MapDebugInformation(HANDLE file_handle, char *file_name, char *sym_path, DWORD image_base)
+{
+    (void)file_handle;
+    std::string fa, sa;
+    if (file_name && !read_guest_cstr(file_name, 1024, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (sym_path && !read_guest_cstr(sym_path, 4096, sa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (fa.empty() && !file_handle) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    char resolved[MAX_PATH] = {};
+    if (!fa.empty()) {
+        HANDLE h = tt_FindExecutableImageEx(fa.c_str(), sa.empty() ? nullptr : sa.c_str(), resolved, nullptr, nullptr);
+        if (h) {
+            auto close_handle = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (close_handle) close_handle(h);
+        } else {
+            strncpy(resolved, fa.c_str(), MAX_PATH - 1);
+        }
+    }
+    size_t plen = strlen(resolved);
+    size_t total = sizeof(IMAGE_DEBUG_INFORMATION_) + plen + 1;
+    auto *info = (IMAGE_DEBUG_INFORMATION_ *)calloc(1, total);
+    if (!info) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    info->ReservedSize = (DWORD)total;
+    info->ImageBase = image_base;
+    char *pstr = (char *)(info + 1);
+    memcpy(pstr, resolved, plen + 1);
+    info->ImageFilePath = pstr;
+    const char *bn = strrchr(pstr, '\\');
+    const char *bn2 = strrchr(pstr, '/');
+    if (bn2 && (!bn || bn2 > bn)) bn = bn2;
+    info->ImageFileName = bn ? (char *)(bn + 1) : pstr;
+    if (resolved[0]) {
+        char *up = tt_win_to_unix(resolved);
+        if (up) {
+            DWORD ts = 0, imgsz = 0;
+            if (read_pe_sig_info(up, &ts, &imgsz, nullptr, nullptr, nullptr, nullptr)) {
+                info->ReservedTimeDateStamp = ts;
+                info->SizeOfImage = imgsz;
+            }
+            free(up);
+        }
+    }
+    tt::ScopedLock l(sym_lock);
+    mapped_dbg_infos.insert(info);
+    return info;
+}
+
+static WINAPI BOOL tt_UnmapDebugInformation(void *debug_info)
+{
+    if (!debug_info) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    {
+        tt::ScopedLock l(sym_lock);
+        if (!mapped_dbg_infos.erase(debug_info)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
+    free(debug_info);
+    return TRUE;
+}
+
+static BOOL add_source_stream_impl(HANDLE process, ULONG64 base, const std::string *stream_file, const BYTE *buf, size_t size)
+{
+    std::vector<uint8_t> data;
+    if (buf && size > 0) {
+        if (size > 64u * 1024u * 1024u || !tt_mem_readable(buf, size)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+        data.assign(buf, buf + size);
+    } else if (stream_file && !stream_file->empty()) {
+        char *up = tt_win_to_unix(stream_file->c_str());
+        if (!up) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        int fd = open(up, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        free(up);
+        if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 16ll * 1024 * 1024) {
+            close(fd);
+            tt_set_last_error(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+        data.resize((size_t)st.st_size);
+        size_t got = 0;
+        while (got < data.size()) {
+            ssize_t r = read(fd, data.data() + got, data.size() - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+        data.resize(got);
+    } else {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    module_info *m = module_at(p, base);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    parse_srcsrv_stream(data, *m);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymAddSourceStream(HANDLE process, ULONG64 base, const char *stream_file, BYTE *buf, size_t size)
+{
+    std::string sf;
+    if (stream_file && !read_guest_cstr(stream_file, 1024, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    return add_source_stream_impl(process, base, stream_file ? &sf : nullptr, buf, size);
+}
+
+static WINAPI BOOL tt_SymAddSourceStreamA(HANDLE process, ULONG64 base, const char *stream_file, BYTE *buf, size_t size)
+{ return tt_SymAddSourceStream(process, base, stream_file, buf, size); }
+
+static WINAPI BOOL tt_SymAddSourceStreamW(HANDLE process, ULONG64 base, const WCHAR *stream_file, BYTE *buf, size_t size)
+{
+    std::string sf;
+    if (stream_file && !read_guest_wstr(stream_file, 1024, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    return add_source_stream_impl(process, base, stream_file ? &sf : nullptr, buf, size);
+}
+
+static WINAPI DWORD tt_SymCompareInlineTrace(HANDLE process, DWORD64 start_addr, DWORD start_ctx,
+                                             DWORD64 start_ret_addr, DWORD64 next_addr, DWORD64 next_ret_addr)
+{
+    (void)start_ctx; (void)start_ret_addr; (void)next_ret_addr;
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return 0; /* SYMCIT_NOT_INLINE */
+    std::string n1, n2; DWORD64 s1 = 0, b1 = 0, s2 = 0, b2 = 0;
+    if (!lookup(p, start_addr, &n1, &s1, &b1) || !lookup(p, next_addr, &n2, &s2, &b2)) return 0;
+    return (s1 == s2 && b1 == b2) ? 1u /* SYMCIT_SAME_CONTEXT */ : 2u /* SYMCIT_DIFFERENT_CONTEXT */;
+}
+
+static BOOL delete_symbol_impl(HANDLE process, ULONG64 base, const std::string *name, DWORD64 addr, DWORD flags)
+{
+    (void)flags;
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    bool removed = false;
+    for (auto &m : p->mods) {
+        if (base && m.base != base) continue;
+        load_symbols(m);
+        for (auto it = m.syms.begin(); it != m.syms.end();) {
+            bool match_addr = (addr != 0 && it->addr == addr);
+            bool match_name = (name && !name->empty() && strcasecmp(it->name.c_str(), name->c_str()) == 0);
+            if ((addr && name && !name->empty()) ? (match_addr && match_name) : (match_addr || match_name)) {
+                it = m.syms.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!removed) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymDeleteSymbol(HANDLE process, ULONG64 base, const char *name, DWORD64 addr, DWORD flags)
+{
+    std::string na;
+    if (name && !read_guest_cstr(name, 2048, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (na.empty() && addr == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    return delete_symbol_impl(process, base, name ? &na : nullptr, addr, flags);
+}
+
+static WINAPI BOOL tt_SymDeleteSymbolW(HANDLE process, ULONG64 base, const WCHAR *name, DWORD64 addr, DWORD flags)
+{
+    std::string na;
+    if (name && !read_guest_wstr(name, 2048, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (na.empty() && addr == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    return delete_symbol_impl(process, base, name ? &na : nullptr, addr, flags);
+}
+
+static WINAPI BOOL tt_SymEnumProcesses(BOOL (WINAPI *cb)(HANDLE, void *), void *ctx)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::vector<HANDLE> handles;
+    {
+        tt::ScopedLock l(sym_lock);
+        handles.reserve(procs.size());
+        for (sym_process *p : procs) handles.push_back(p->handle);
+    }
+    for (HANDLE h : handles) if (!cb(h, ctx)) break;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymEnumSourceFileTokens(HANDLE process, ULONG64 base, BOOL (WINAPI *cb)(void *, size_t))
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::vector<std::string> toks;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_pdb(p, *m);
+        for (const auto &e : m->srcsrv) toks.push_back(e.token_a);
+    }
+    for (const auto &t : toks) if (!cb((void *)t.c_str(), t.size() + 1)) break;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymEnumSym(HANDLE process, ULONG64 base, enum_sym_cb<char> cb, void *ctx)
+{
+    return tt_SymEnumSymbols(process, base, nullptr, cb, ctx);
+}
+
+template <class C>
+static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C> cb, void *ctx)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    struct hit { uint64_t modbase; uint64_t saddr; ULONG idx; ULONG size; DWORD flags; std::string name; };
+    std::vector<hit> hits;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, addr);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_symbols(*m);
+        for (size_t i = 0; i < m->syms.size(); i++) {
+            const sym &s = m->syms[i];
+            if (s.addr == addr || (s.addr <= addr && s.size > 0 && addr < s.addr + s.size))
+                hits.push_back({ m->base, s.addr, (ULONG)(i + 1), s.size, s.flags, s.name });
+        }
+        if (hits.empty()) {
+            std::string n; DWORD64 sa = 0, mb = 0; ULONG idx = 0;
+            if (lookup(p, addr, &n, &sa, &mb, &idx))
+                hits.push_back({ mb, sa, idx, 0, 0, n });
+        }
+    }
+    struct { SYMBOL_INFO_T<C> si; C extra[512]; } buf;
+    for (const auto &h : hits) {
+        memset(&buf, 0, sizeof(buf.si));
+        buf.si.SizeOfStruct = sizeof(SYMBOL_INFO_T<C>);
+        buf.si.MaxNameLen = 512;
+        buf.si.Index = h.idx;
+        buf.si.Size = h.size;
+        buf.si.ModBase = h.modbase;
+        buf.si.Flags = h.flags;
+        buf.si.Value = h.saddr;
+        buf.si.Address = h.saddr;
+        buf.si.Tag = 5; /* SymTagFunction */
+        buf.si.NameLen = (ULONG)std::min<size_t>(h.name.size(), 511u);
+        put(buf.si.Name, h.name, 512);
+        if (!cb(&buf.si, h.size, ctx)) break;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymEnumSymbolsForAddr(HANDLE process, DWORD64 addr, enum_sym_cb<char> cb, void *ctx)
+{ return enum_symbols_for_addr_t<char>(process, addr, cb, ctx); }
+static WINAPI BOOL tt_SymEnumSymbolsForAddrW(HANDLE process, DWORD64 addr, enum_sym_cb<WCHAR> cb, void *ctx)
+{ return enum_symbols_for_addr_t<WCHAR>(process, addr, cb, ctx); }
+
+static WINAPI BOOL tt_SymEnumerateSymbolsW64(HANDLE process, DWORD64 base,
+                                             BOOL (WINAPI *cb)(const WCHAR *, DWORD64, ULONG, void *), void *ctx)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::vector<sym> hits;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_symbols(*m);
+        hits = m->syms;
+    }
+    for (const auto &s : hits) {
+        tt::U16 w(s.name.c_str());
+        if (!cb(w.c_str(), s.addr, s.size, ctx)) break;
+    }
+    return TRUE;
+}
+
+#ifndef __x86_64__
+static WINAPI BOOL tt_SymEnumerateSymbolsW(HANDLE process, ULONG base,
+                                           BOOL (WINAPI *cb)(const WCHAR *, ULONG, ULONG, void *), void *ctx)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::vector<sym> hits;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, (DWORD64)base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_symbols(*m);
+        hits = m->syms;
+    }
+    for (const auto &s : hits) {
+        tt::U16 w(s.name.c_str());
+        if (!cb(w.c_str(), (ULONG)s.addr, s.size, ctx)) break;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetLineFromAddrW(HANDLE process, DWORD addr, DWORD *disp, IMAGEHLP_LINEW_ *line)
+{ return line_from_addr_t(process, (DWORD64)addr, disp, line); }
+#endif
+
+static WINAPI HANDLE tt_SymFindDebugInfoFile(HANDLE process, const char *file_name, char *debug_file_path,
+                                             BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
+{
+    std::string sp;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return nullptr;
+        if (!p->search.empty()) {
+            char *u = tt_w2u(p->search.c_str(), -1);
+            if (u) { sp.assign(u); free(u); }
+        }
+    }
+    return tt_FindDebugInfoFileEx(file_name, sp.empty() ? nullptr : sp.c_str(), debug_file_path, cb, caller_data);
+}
+
+static WINAPI HANDLE tt_SymFindDebugInfoFileW(HANDLE process, const WCHAR *file_name, WCHAR *debug_file_path,
+                                              BOOL (WINAPI *cb)(HANDLE, const WCHAR *, void *), void *caller_data)
+{
+    std::basic_string<WCHAR> sp;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return nullptr;
+        sp = p->search;
+    }
+    return tt_FindDebugInfoFileExW(file_name, sp.empty() ? nullptr : sp.c_str(), debug_file_path, cb, caller_data);
+}
+
+static WINAPI HANDLE tt_SymFindExecutableImage(HANDLE process, const char *file_name, char *image_file_path,
+                                               BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
+{
+    std::string sp;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return nullptr;
+        if (!p->search.empty()) {
+            char *u = tt_w2u(p->search.c_str(), -1);
+            if (u) { sp.assign(u); free(u); }
+        }
+    }
+    return tt_FindExecutableImageEx(file_name, sp.empty() ? nullptr : sp.c_str(), image_file_path, cb, caller_data);
+}
+
+static WINAPI HANDLE tt_SymFindExecutableImageW(HANDLE process, const WCHAR *file_name, WCHAR *image_file_path,
+                                                BOOL (WINAPI *cb)(HANDLE, const WCHAR *, void *), void *caller_data)
+{
+    std::basic_string<WCHAR> sp;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return nullptr;
+        sp = p->search;
+    }
+    return tt_FindExecutableImageExW(file_name, sp.empty() ? nullptr : sp.c_str(), image_file_path, cb, caller_data);
+}
+
+static WINAPI BOOL tt_SymFromToken(HANDLE process, DWORD64 base, DWORD token, SYMBOL_INFO_T<char> *si)
+{ return sym_from_index(process, base, token, si); }
+static WINAPI BOOL tt_SymFromTokenW(HANDLE process, DWORD64 base, DWORD token, SYMBOL_INFO_T<WCHAR> *si)
+{ return sym_from_index(process, base, token, si); }
+
+static WINAPI ULONG tt_SymGetFileLineOffsets64(HANDLE process, const char *mod_name, const char *file_name,
+                                               DWORD64 *buf, ULONG buf_lines)
+{
+    constexpr ULONG LINE_ERROR = 0xFFFFFFFFu;
+    std::string ma, fa;
+    if (mod_name && !read_guest_cstr(mod_name, 1024, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
+    if (!read_guest_cstr(file_name, 1024, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
+    if (buf_lines > 0) {
+        size_t nbytes = 0;
+        if (!buf || !tt::checked_mul((size_t)buf_lines, sizeof(DWORD64), &nbytes) || !tt_mem_writable(buf, nbytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return LINE_ERROR;
+        }
+        memset(buf, 0, nbytes);
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return LINE_ERROR;
+    ULONG max_line = 0;
+    for (auto &m : p->mods) {
+        if (!ma.empty() && strcasecmp(m.name.c_str(), ma.c_str()) != 0) continue;
+        load_pdb(p, m);
+        for (const auto &le : m.lines) {
+            if (!paths_match_srcsrv(le.file, fa)) continue;
+            if (le.line_num > 0 && le.line_num <= buf_lines && buf) buf[le.line_num - 1] = le.addr;
+            if (le.line_num > max_line) max_line = le.line_num;
+        }
+    }
+    return max_line;
+}
+
+static WINAPI char *tt_SymGetHomeDirectory(DWORD type, char *dir, size_t size)
+{
+    if (type > 2u || !dir || size == 0 || !tt_mem_writable(dir, size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt::ScopedLock l(sym_lock);
+    ensure_home_dir(global_home_dir_a, global_home_dir_w, nullptr);
+    std::string out(global_home_dir_a);
+    if (type == 1u /* hdSym */) { if (!out.empty() && out.back() != '\\') out += '\\'; out += "sym"; }
+    else if (type == 2u /* hdSrc */) { if (!out.empty() && out.back() != '\\') out += '\\'; out += "src"; }
+    if (out.size() + 1 > size) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return nullptr;
+    }
+    memcpy(dir, out.c_str(), out.size() + 1);
+    return dir;
+}
+
+static WINAPI WCHAR *tt_SymGetHomeDirectoryW(DWORD type, WCHAR *dir, size_t size)
+{
+    size_t nbytes = 0;
+    if (type > 2u || !dir || size == 0 || !tt::checked_mul(size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(dir, nbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    char tmp[1088];
+    if (!tt_SymGetHomeDirectory(type, tmp, sizeof(tmp))) return nullptr;
+    tt::U16 w(tmp);
+    size_t wlen = tt_wcslen(w.c_str());
+    if (wlen + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return nullptr; }
+    memcpy(dir, w.c_str(), (wlen + 1) * sizeof(WCHAR));
+    return dir;
+}
+
+static WINAPI BOOL tt_SymGetOmapBlockBase(HANDLE process, DWORD64 base, DWORD64 *omap_base)
+{
+    if (!omap_base || !tt_mem_writable(omap_base, sizeof(*omap_base))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    *omap_base = 0;
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    if (!module_at(p, base)) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    tt_set_last_error(ERROR_NOT_FOUND_);
+    return FALSE;
+}
+
+template <class C>
+static BOOL sym_get_scope_t(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<C> *si)
+{
+    ULONG eff_idx = index;
+    if (eff_idx == 0) {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        eff_idx = p->local_scope_idx;
+    }
+    if (!eff_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    return sym_from_index(process, base, eff_idx, si);
+}
+
+static WINAPI BOOL tt_SymGetScope(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<char> *si)
+{ return sym_get_scope_t(process, base, index, si); }
+static WINAPI BOOL tt_SymGetScopeW(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<WCHAR> *si)
+{ return sym_get_scope_t(process, base, index, si); }
+
+static bool resolve_srcsrv_token_var(sym_process *p, const std::string &tok, const std::string &var_name, std::string &val_out)
+{
+    std::string vu = var_name;
+    for (char &c : vu) c = (char)toupper((unsigned char)c);
+    if (vu.compare(0, 3, "VAR") == 0 && vu.size() > 3) {
+        char *endp = nullptr;
+        unsigned long idx = strtoul(vu.c_str() + 3, &endp, 10);
+        if (endp && *endp == '\0' && idx >= 1 && idx <= 64) {
+            size_t cur = 1, pos = 0;
+            while (pos <= tok.size()) {
+                size_t star = tok.find('*', pos);
+                if (cur == idx) {
+                    val_out = (star == std::string::npos) ? tok.substr(pos) : tok.substr(pos, star - pos);
+                    return true;
+                }
+                if (star == std::string::npos) break;
+                pos = star + 1;
+                cur++;
+            }
+            return false;
+        }
+    }
+    for (const auto &m : p->mods) {
+        auto it = m.srcsrv_vars.find(vu);
+        if (it != m.srcsrv_vars.end()) { val_out = it->second; return true; }
+    }
+    return false;
+}
+
+static WINAPI BOOL tt_SymGetSourceVarFromToken(HANDLE process, void *token, const char *params, const char *var_name,
+                                               char *value, DWORD size)
+{
+    (void)params;
+    std::string tok, vn;
+    if (!token || !read_guest_cstr((const char *)token, 4096, tok) ||
+        !read_guest_cstr(var_name, 256, vn) || !value || size == 0 || !tt_mem_writable(value, size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    std::string val;
+    if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    if (val.size() + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(value, val.c_str(), val.size() + 1);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetSourceVarFromTokenW(HANDLE process, void *token, const WCHAR *params, const WCHAR *var_name,
+                                                WCHAR *value, DWORD size)
+{
+    (void)params;
+    std::string tok, vn;
+    size_t nbytes = 0;
+    if (!token || !read_guest_wstr((const WCHAR *)token, 4096, tok) ||
+        !read_guest_wstr(var_name, 256, vn) || !value || size == 0 ||
+        !tt::checked_mul((size_t)size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(value, nbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    std::string val;
+    if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    tt::U16 w(val.c_str());
+    size_t wl = tt_wcslen(w.c_str());
+    if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(value, w.c_str(), (wl + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetSourceFileFromToken(HANDLE process, void *token, const char *params, char *file_path, DWORD size)
+{
+    (void)params;
+    std::string tok;
+    if (!token || !read_guest_cstr((const char *)token, 4096, tok) || !file_path || size == 0 || !tt_mem_writable(file_path, size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    if (!find_proc(process)) return FALSE;
+    size_t star = tok.find('*');
+    std::string f = (star == std::string::npos) ? tok : tok.substr(0, star);
+    if (f.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    if (f.size() + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(file_path, f.c_str(), f.size() + 1);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetSourceFileFromTokenW(HANDLE process, void *token, const WCHAR *params, WCHAR *file_path, DWORD size)
+{
+    (void)params;
+    std::string tok;
+    size_t nbytes = 0;
+    if (!token || !read_guest_wstr((const WCHAR *)token, 4096, tok) || !file_path || size == 0 ||
+        !tt::checked_mul((size_t)size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(file_path, nbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    if (!find_proc(process)) return FALSE;
+    size_t star = tok.find('*');
+    std::string f = (star == std::string::npos) ? tok : tok.substr(0, star);
+    if (f.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    tt::U16 w(f.c_str());
+    size_t wl = tt_wcslen(w.c_str());
+    if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(file_path, w.c_str(), (wl + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetSourceFile(HANDLE process, ULONG64 base, const char *params, const char *file_spec,
+                                       char *file_path, DWORD size)
+{
+    (void)params;
+    std::string fs;
+    if (!read_guest_cstr(file_spec, 1024, fs) || fs.empty() || !file_path || size == 0 || !tt_mem_writable(file_path, size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    void *tok = nullptr; DWORD tsz = 0;
+    if (tt_SymGetSourceFileToken(process, base, fs.c_str(), &tok, &tsz) && tok)
+        return tt_SymGetSourceFileFromToken(process, tok, params, file_path, size);
+    char *up = tt_win_to_unix(fs.c_str());
+    bool exists = up && access(up, R_OK) == 0;
+    free(up);
+    if (exists) {
+        if (fs.size() + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+        memcpy(file_path, fs.c_str(), fs.size() + 1);
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_SymGetSourceFileW(HANDLE process, ULONG64 base, const WCHAR *params, const WCHAR *file_spec,
+                                        WCHAR *file_path, DWORD size)
+{
+    std::string fs, pa;
+    size_t nbytes = 0;
+    if (!read_guest_wstr(file_spec, 1024, fs) || fs.empty() || !file_path || size == 0 ||
+        !tt::checked_mul((size_t)size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(file_path, nbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (params && !read_guest_wstr(params, 1024, pa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    char tmp[1024] = {};
+    if (!tt_SymGetSourceFile(process, base, params ? pa.c_str() : nullptr, fs.c_str(), tmp, sizeof(tmp))) return FALSE;
+    tt::U16 w(tmp);
+    size_t wl = tt_wcslen(w.c_str());
+    if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(file_path, w.c_str(), (wl + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WCHAR *name, SYMBOL_INFO_T<WCHAR> *si)
+{
+    std::string na;
+    if (!read_guest_wstr(name, 1024, na) || na.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
+        si->SizeOfStruct != sizeof(SYMBOL_INFO_T<WCHAR>)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    module_info *m = module_at(p, base);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    load_pdb(p, *m);
+    auto it = m->types_by_name.find(na);
+    if (it == m->types_by_name.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    auto tit = m->types.find(it->second);
+    if (tit == m->types.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    const pdb_type &t = tit->second;
+    ULONG max_n = si->MaxNameLen;
+    memset(si, 0, sizeof(*si));
+    si->SizeOfStruct = sizeof(*si);
+    si->MaxNameLen = max_n;
+    si->TypeIndex = t.id;
+    si->Index = t.id;
+    si->Size = t.has_length ? (ULONG)t.length : 0u;
+    si->ModBase = m->base;
+    si->Tag = t.tag;
+    si->NameLen = (ULONG)t.name.size();
+    if (max_n > 0) put(si->Name, t.name, max_n);
+    return TRUE;
+}
+
+struct IMAGEHLP_GET_TYPE_INFO_PARAMS_ {
+    ULONG SizeOfStruct;
+    ULONG Flags;
+    ULONG NumIds;
+    ULONG *TypeIds;
+    alignas(8) ULONG64 TagFilter;
+    ULONG NumReqs;
+    DWORD *ReqKinds;
+    ULONG_PTR *ReqOffsets;
+    ULONG *ReqSizes;
+    ULONG_PTR ReqStride;
+    ULONG_PTR BufferSize;
+    void *Buffer;
+    ULONG EntriesMatched;
+    ULONG EntriesFilled;
+    alignas(8) ULONG64 TagsFound;
+    alignas(8) ULONG64 AllReqsValid;
+    ULONG NumReqsValid;
+    ULONG64 *ReqsValid;
+};
+
+static WINAPI BOOL tt_SymGetTypeInfoEx(HANDLE process, DWORD64 mod_base, IMAGEHLP_GET_TYPE_INFO_PARAMS_ *params)
+{
+    if (!params || !tt_mem_writable(params, sizeof(*params)) || params->SizeOfStruct != sizeof(*params)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (params->NumIds == 0 || !params->TypeIds || params->NumReqs == 0 || !params->ReqKinds || !params->ReqOffsets || !params->ReqSizes) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    size_t id_bytes = 0, req_bytes = 0, off_bytes = 0;
+    if (!tt::checked_mul((size_t)params->NumIds, sizeof(ULONG), &id_bytes) || !tt_mem_readable(params->TypeIds, id_bytes) ||
+        !tt::checked_mul((size_t)params->NumReqs, sizeof(DWORD), &req_bytes) || !tt_mem_readable(params->ReqKinds, req_bytes) ||
+        !tt::checked_mul((size_t)params->NumReqs, sizeof(ULONG_PTR), &off_bytes) || !tt_mem_readable(params->ReqOffsets, off_bytes) ||
+        !tt_mem_readable(params->ReqSizes, req_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (params->Buffer && params->BufferSize > 0 && !tt_mem_writable(params->Buffer, params->BufferSize)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    ULONG reqs_valid_cap = params->NumReqsValid;
+    if (params->ReqsValid && reqs_valid_cap > 0) {
+        size_t rv_bytes = 0;
+        if (!tt::checked_mul((size_t)reqs_valid_cap, sizeof(ULONG64), &rv_bytes) ||
+            !tt_mem_writable(params->ReqsValid, rv_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
+    params->EntriesMatched = 0;
+    params->EntriesFilled = 0;
+    params->TagsFound = 0;
+    params->AllReqsValid = 0;
+    params->NumReqsValid = 0;
+    ULONG filled = 0;
+    for (ULONG i = 0; i < params->NumIds; i++) {
+        ULONG tid = params->TypeIds[i];
+        DWORD tag = 0;
+        if (!tt_SymGetTypeInfo(process, mod_base, tid, 0 /* TI_GET_SYMTAG */, &tag)) continue;
+        if (params->TagFilter && tag < 64 && !(params->TagFilter & (1ull << tag))) continue;
+        params->EntriesMatched++;
+        if (tag < 64) params->TagsFound |= (1ull << tag);
+        size_t row_end = 0;
+        if (!params->Buffer || !params->ReqStride ||
+            !tt::checked_mul((size_t)(filled + 1), (size_t)params->ReqStride, &row_end) ||
+            row_end > (size_t)params->BufferSize)
+            continue;
+        BYTE *row = (BYTE *)params->Buffer + (size_t)filled * (size_t)params->ReqStride;
+        ULONG64 mask = 0;
+        for (ULONG r = 0; r < params->NumReqs && r < 64; r++) {
+            size_t roff = (size_t)params->ReqOffsets[r];
+            size_t rsz = (size_t)params->ReqSizes[r];
+            size_t rend = 0;
+            if (!tt::checked_add(roff, rsz, &rend) || rend > (size_t)params->ReqStride) continue;
+            if (tt_SymGetTypeInfo(process, mod_base, tid, params->ReqKinds[r], row + roff))
+                mask |= (1ull << r);
+        }
+        if (params->ReqsValid && filled < reqs_valid_cap) {
+            params->ReqsValid[filled] = mask;
+            params->NumReqsValid = filled + 1;
+        }
+        params->AllReqsValid = (filled == 0) ? mask : (params->AllReqsValid & mask);
+        filled++;
+    }
+    params->EntriesFilled = filled;
+    return filled > 0 ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, ULONG *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(*size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    module_info *m = module_at(p, addr);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+#ifdef __x86_64__
+    struct rf_t { DWORD Begin, End, UnwindData; };
+    const rf_t *rf = (const rf_t *)tt_SymFunctionTableAccess64(process, addr);
+    if (rf && rf->UnwindData) {
+        const BYTE *uw = (const BYTE *)(uintptr_t)(m->base + (rf->UnwindData & ~1u));
+        if (tt_mem_readable(uw, 4)) {
+            BYTE codes = uw[2];
+            ULONG uw_sz = 4u + ((ULONG)((codes + 1u) & ~1u) * 2u);
+            if (!buf) { *size = uw_sz; return TRUE; }
+            if (*size < uw_sz) { *size = uw_sz; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+            if (!tt_mem_writable(buf, uw_sz) || !tt_mem_readable(uw, uw_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+            memcpy(buf, uw, uw_sz);
+            *size = uw_sz;
+            return TRUE;
+        }
+    }
+#endif
+    *size = 0;
+    tt_set_last_error(ERROR_NOT_FOUND_);
+    return FALSE;
+}
+
+template <class C>
+static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
+{
+    if (!si || !tt_mem_writable(si, sizeof(*si)) || si->SizeOfStruct != sizeof(*si)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    module_info *m = module_at(p, si->ModBase ? si->ModBase : si->Address);
+    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    load_symbols(*m);
+    if (m->syms.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    size_t idx = m->syms.size();
+    if (si->Index >= 1 && si->Index <= m->syms.size()) {
+        idx = (size_t)(si->Index - 1);
+    } else {
+        auto it = std::lower_bound(m->syms.begin(), m->syms.end(), si->Address,
+                                   [](const sym &s, DWORD64 a) { return s.addr < a; });
+        if (it != m->syms.end()) idx = (size_t)(it - m->syms.begin());
+        else if (!next) idx = m->syms.size();
+    }
+    if (next) {
+        if (idx + 1 >= m->syms.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+        idx++;
+    } else {
+        if (idx == 0 || idx > m->syms.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+        idx--;
+    }
+    const sym &s = m->syms[idx];
+    ULONG max_n = si->MaxNameLen;
+    memset(si, 0, sizeof(*si));
+    si->SizeOfStruct = sizeof(*si);
+    si->MaxNameLen = max_n;
+    si->Index = (ULONG)(idx + 1);
+    si->Size = s.size;
+    si->ModBase = m->base;
+    si->Flags = s.flags;
+    si->Value = s.addr;
+    si->Address = s.addr;
+    si->Tag = 5;
+    si->NameLen = (ULONG)s.name.size();
+    if (max_n > 0) put(si->Name, s.name, max_n);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymNext(HANDLE process, SYMBOL_INFO_T<char> *si) { return sym_step_info_t(process, si, true); }
+static WINAPI BOOL tt_SymNextW(HANDLE process, SYMBOL_INFO_T<WCHAR> *si) { return sym_step_info_t(process, si, true); }
+static WINAPI BOOL tt_SymPrev(HANDLE process, SYMBOL_INFO_T<char> *si) { return sym_step_info_t(process, si, false); }
+static WINAPI BOOL tt_SymPrevW(HANDLE process, SYMBOL_INFO_T<WCHAR> *si) { return sym_step_info_t(process, si, false); }
+
+static WINAPI BOOL tt_SymSetSymWithAddr64(HANDLE process, DWORD64 addr, DWORD64 *disp, IMAGEHLP_SYMBOL64_ *s)
+{ return tt_SymGetSymFromAddr64(process, addr, disp, s); }
+
+static WINAPI BOOL tt_SymSrvIsStore(HANDLE process, const char *path)
+{
+    (void)process;
+    std::string pa;
+    if (!read_guest_cstr(path, 1024, pa) || pa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!strncasecmp(pa.c_str(), "srv*", 4) || !strncasecmp(pa.c_str(), "symsrv*", 7) ||
+        !strncasecmp(pa.c_str(), "http://", 7) || !strncasecmp(pa.c_str(), "https://", 8))
+        return TRUE;
+    char *up = tt_win_to_unix(pa.c_str());
+    if (!up) return FALSE;
+    std::string u(up); free(up);
+    struct stat st;
+    if (stat((u + "/pingme.txt").c_str(), &st) == 0 || stat((u + "/000Admin").c_str(), &st) == 0)
+        return TRUE;
+    return FALSE;
+}
+
+static WINAPI BOOL tt_SymSrvIsStoreW(HANDLE process, const WCHAR *path)
+{
+    std::string pa;
+    if (!read_guest_wstr(path, 1024, pa) || pa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    return tt_SymSrvIsStore(process, pa.c_str());
+}
+
+static WINAPI BOOL tt_SymSrvGetFileIndexString(HANDLE process, const char *srv_path, const char *file,
+                                               char *index_out, size_t size, DWORD flags)
+{
+    (void)process; (void)srv_path; (void)flags;
+    std::string fa;
+    if (!read_guest_cstr(file, 1024, fa) || fa.empty() || !index_out || size == 0 || !tt_mem_writable(index_out, size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    SYMSRV_INDEX_INFO_T<char> info = {};
+    info.sizeofstruct = sizeof(info);
+    if (!tt_SymSrvGetFileIndexInfo(fa.c_str(), &info, 0)) return FALSE;
+    char buf[96];
+    if (info.guid.Data1 || info.guid.Data2 || info.guid.Data3 || info.guid.Data4[0]) {
+        snprintf(buf, sizeof(buf), "%08X%04X%04X%02X%02X%02X%02X%02X%02X%02X%02X%X",
+                 (unsigned)info.guid.Data1, (unsigned)info.guid.Data2, (unsigned)info.guid.Data3,
+                 info.guid.Data4[0], info.guid.Data4[1], info.guid.Data4[2], info.guid.Data4[3],
+                 info.guid.Data4[4], info.guid.Data4[5], info.guid.Data4[6], info.guid.Data4[7],
+                 (unsigned)info.age);
+    } else if (info.sig) {
+        snprintf(buf, sizeof(buf), "%08X%X", (unsigned)info.sig, (unsigned)info.age);
+    } else {
+        snprintf(buf, sizeof(buf), "%08X%x", (unsigned)info.timestamp, (unsigned)info.size);
+    }
+    size_t blen = strlen(buf);
+    if (blen + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(index_out, buf, blen + 1);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SymSrvGetFileIndexStringW(HANDLE process, const WCHAR *srv_path, const WCHAR *file,
+                                                WCHAR *index_out, size_t size, DWORD flags)
+{
+    std::string sa, fa;
+    size_t nbytes = 0;
+    if (srv_path && !read_guest_wstr(srv_path, 1024, sa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(file, 1024, fa) || fa.empty() || !index_out || size == 0 ||
+        !tt::checked_mul(size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(index_out, nbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    char tmp[96] = {};
+    if (!tt_SymSrvGetFileIndexString(process, srv_path ? sa.c_str() : nullptr, fa.c_str(), tmp, sizeof(tmp), flags))
+        return FALSE;
+    tt::U16 w(tmp);
+    size_t wl = tt_wcslen(w.c_str());
+    if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(index_out, w.c_str(), (wl + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static WINAPI const char *tt_SymSrvDeltaName(HANDLE process, const char *sym_path, const char *type, const char *file1, const char *file2)
+{
+    (void)process;
+    std::string sp, tp, f1, f2;
+    if ((sym_path && !read_guest_cstr(sym_path, 1024, sp)) || !read_guest_cstr(type, 64, tp) ||
+        !read_guest_cstr(file1, 1024, f1) || !read_guest_cstr(file2, 1024, f2)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return nullptr;
+}
+static WINAPI const WCHAR *tt_SymSrvDeltaNameW(HANDLE process, const WCHAR *sym_path, const WCHAR *type, const WCHAR *file1, const WCHAR *file2)
+{
+    (void)process;
+    std::string sp, tp, f1, f2;
+    if ((sym_path && !read_guest_wstr(sym_path, 1024, sp)) || !read_guest_wstr(type, 64, tp) ||
+        !read_guest_wstr(file1, 1024, f1) || !read_guest_wstr(file2, 1024, f2)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return nullptr;
+}
+static WINAPI const char *tt_SymSrvGetSupplement(HANDLE process, const char *sym_path, const char *node, const char *file)
+{
+    (void)process;
+    std::string sp, nd, fl;
+    if (!read_guest_cstr(sym_path, 1024, sp) || !read_guest_cstr(node, 256, nd) || !read_guest_cstr(file, 256, fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND_);
+    return nullptr;
+}
+static WINAPI const WCHAR *tt_SymSrvGetSupplementW(HANDLE process, const WCHAR *sym_path, const WCHAR *node, const WCHAR *file)
+{
+    (void)process;
+    std::string sp, nd, fl;
+    if (!read_guest_wstr(sym_path, 1024, sp) || !read_guest_wstr(node, 256, nd) || !read_guest_wstr(file, 256, fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND_);
+    return nullptr;
+}
+static WINAPI const char *tt_SymSrvStoreFile(HANDLE process, const char *srv_path, const char *file, DWORD flags)
+{
+    (void)process; (void)flags;
+    std::string sp, fl;
+    if (!read_guest_cstr(srv_path, 1024, sp) || !read_guest_cstr(file, 1024, fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return nullptr;
+}
+static WINAPI const WCHAR *tt_SymSrvStoreFileW(HANDLE process, const WCHAR *srv_path, const WCHAR *file, DWORD flags)
+{
+    (void)process; (void)flags;
+    std::string sp, fl;
+    if (!read_guest_wstr(srv_path, 1024, sp) || !read_guest_wstr(file, 1024, fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return nullptr;
+}
+static WINAPI const char *tt_SymSrvStoreSupplement(HANDLE process, const char *sym_path, const char *node, const char *file, DWORD flags)
+{
+    (void)process; (void)flags;
+    std::string sp, nd, fl;
+    if (!read_guest_cstr(sym_path, 1024, sp) || !read_guest_cstr(node, 256, nd) || !read_guest_cstr(file, 256, fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return nullptr;
+}
+static WINAPI const WCHAR *tt_SymSrvStoreSupplementW(HANDLE process, const WCHAR *sym_path, const WCHAR *node, const WCHAR *file, DWORD flags)
+{
+    (void)process; (void)flags;
+    std::string sp, nd, fl;
+    if (!read_guest_wstr(sym_path, 1024, sp) || !read_guest_wstr(node, 256, nd) || !read_guest_wstr(file, 256, fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return nullptr;
+}
+
+/* WinDbg debugger extension command entry points exported by dbghelp.dll */
+static WINAPI HRESULT tt_wdbg_dbghelp(void *client, const char *args) { (void)client; (void)args; return 0; }
+static WINAPI void tt_wdbg_ext_cmd(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{ (void)proc; (void)thread; (void)pc; (void)cpu; (void)args; }
+
 TT_EXPORTS("imagehlp", imagehlp, TT_X(CheckSumMappedFile), TT_X(MapFileAndCheckSumA), TT_X(MapFileAndCheckSumW))
 
 TT_EXPORTS("dbghelp", dbghelp,
@@ -4782,7 +5887,7 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymEnumSourceLines), TT_X(SymEnumSourceLinesW),
     TT_X(SymEnumTypes), TT_X(SymEnumTypesW), TT_X(SymEnumTypesByName), TT_X(SymEnumTypesByNameW),
     TT_X(SymEnumerateModules64), TT_X(SymEnumerateModulesW64),
-    TT_X(SymEnumerateSymbols64),
+    TT_X(SymEnumerateSymbols64), TT_X(SymEnumerateSymbolsW64),
     TT_X(SymMatchFileName), TT_X(SymMatchFileNameW),
     { "SymMatchString", (void *)tt_SymMatchStringA }, TT_X(SymMatchStringA), TT_X(SymMatchStringW),
     TT_X(SymSearch), TT_X(SymSearchW),
@@ -4794,18 +5899,53 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(StackWalk64), TT_X(StackWalkEx),
     TT_X(SymGetModuleInfo), TT_X(SymGetModuleInfoW), TT_X(SymGetSymFromName), TT_X(SymGetSymNext), TT_X(SymGetSymPrev),
     TT_X(SymGetTypeInfo), TT_X(SymGetTypeFromName), TT_X(SymGetSourceFileToken), TT_X(SymGetSourceFileTokenW),
+    TT_X(DbgHelpCreateUserDump), TT_X(DbgHelpCreateUserDumpW),
+    TT_X(FindFileInPath), TT_X(FindFileInSearchPath),
+    TT_X(MapDebugInformation), TT_X(UnmapDebugInformation),
+    TT_X(SymAddSourceStream), TT_X(SymAddSourceStreamA), TT_X(SymAddSourceStreamW),
+    TT_X(SymCompareInlineTrace), TT_X(SymDeleteSymbol), TT_X(SymDeleteSymbolW),
+    TT_X(SymEnumProcesses), TT_X(SymEnumSourceFileTokens), TT_X(SymEnumSym),
+    TT_X(SymEnumSymbolsForAddr), TT_X(SymEnumSymbolsForAddrW),
+    TT_X(SymFindDebugInfoFile), TT_X(SymFindDebugInfoFileW),
+    TT_X(SymFindExecutableImage), TT_X(SymFindExecutableImageW),
+    TT_X(SymFromToken), TT_X(SymFromTokenW),
+    TT_X(SymGetFileLineOffsets64), TT_X(SymGetHomeDirectory), TT_X(SymGetHomeDirectoryW),
+    TT_X(SymGetOmapBlockBase), TT_X(SymGetScope), TT_X(SymGetScopeW),
+    TT_X(SymGetSourceFile), TT_X(SymGetSourceFileW),
+    TT_X(SymGetSourceFileFromToken), TT_X(SymGetSourceFileFromTokenW),
+    TT_X(SymGetSourceVarFromToken), TT_X(SymGetSourceVarFromTokenW),
+    TT_X(SymGetTypeFromNameW), TT_X(SymGetTypeInfoEx), TT_X(SymGetUnwindInfo),
+    TT_X(SymNext), TT_X(SymNextW), TT_X(SymPrev), TT_X(SymPrevW),
+    TT_X(SymSetSymWithAddr64),
+    TT_X(SymSrvDeltaName), TT_X(SymSrvDeltaNameW),
+    TT_X(SymSrvGetFileIndexString), TT_X(SymSrvGetFileIndexStringW),
+    TT_X(SymSrvGetSupplement), TT_X(SymSrvGetSupplementW),
+    TT_X(SymSrvIsStore), TT_X(SymSrvIsStoreW),
+    TT_X(SymSrvStoreFile), TT_X(SymSrvStoreFileW),
+    TT_X(SymSrvStoreSupplement), TT_X(SymSrvStoreSupplementW),
+    { "dbghelp", (void *)tt_wdbg_dbghelp },
+    { "block", (void *)tt_wdbg_ext_cmd }, { "chksym", (void *)tt_wdbg_ext_cmd },
+    { "dh", (void *)tt_wdbg_ext_cmd }, { "fptr", (void *)tt_wdbg_ext_cmd },
+    { "homedir", (void *)tt_wdbg_ext_cmd }, { "itoldyouso", (void *)tt_wdbg_ext_cmd },
+    { "lmi", (void *)tt_wdbg_ext_cmd }, { "lminfo", (void *)tt_wdbg_ext_cmd },
+    { "omap", (void *)tt_wdbg_ext_cmd }, { "srcfiles", (void *)tt_wdbg_ext_cmd },
+    { "stack_force_ebp", (void *)tt_wdbg_ext_cmd }, { "stackdbg", (void *)tt_wdbg_ext_cmd },
+    { "sym", (void *)tt_wdbg_ext_cmd }, { "symsrv", (void *)tt_wdbg_ext_cmd },
+    { "vc7fpo", (void *)tt_wdbg_ext_cmd },
 #ifndef __x86_64__
-    TT_X(SymGetLineFromAddr), TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
-    TT_X(SymEnumerateModules), TT_X(SymEnumerateSymbols),
+    TT_X(SymGetLineFromAddr), TT_X(SymGetLineFromAddrW), TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
+    TT_X(SymEnumerateModules), TT_X(SymEnumerateSymbols), TT_X(SymEnumerateSymbolsW),
     TT_X(SymRegisterCallback), TT_X(SymRegisterFunctionEntryCallback), TT_X(SymUnDName),
     TT_X(StackWalk),
 #else
     { "SymGetLineFromAddr", (void *)tt_SymGetLineFromAddr64 },
+    { "SymGetLineFromAddrW", (void *)tt_SymGetLineFromAddrW64 },
     { "SymGetLineFromName", (void *)tt_SymGetLineFromName64 },
     { "SymGetLineNext", (void *)tt_SymGetLineNext64 },
     { "SymGetLinePrev", (void *)tt_SymGetLinePrev64 },
     { "SymEnumerateModules", (void *)tt_SymEnumerateModules64 },
     { "SymEnumerateSymbols", (void *)tt_SymEnumerateSymbols64 },
+    { "SymEnumerateSymbolsW", (void *)tt_SymEnumerateSymbolsW64 },
     { "SymRegisterCallback", (void *)tt_SymRegisterCallback64 },
     { "SymRegisterFunctionEntryCallback", (void *)tt_SymRegisterFunctionEntryCallback64 },
     { "SymUnDName", (void *)tt_SymUnDName64 },

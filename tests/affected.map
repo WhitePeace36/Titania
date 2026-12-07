@@ -209,7 +209,7 @@ src/winrt_net.cpp       ^(netprofm|eat_sparse_p3_470|export_parity|comrt)\b
 src/hnetcfg.cpp         ^(qwave|comrt|export_parity)\b
 src/fwpuclnt.cpp        ^(qwave|export_parity)\b
 src/websocket.cpp       ^(WinHTTP|export_parity|builtin)\b
-src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
+src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466|wine_impl_cng_dbg_tapi_473)\b
 src/crypto_capi_rsa.inc ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
 src/gamingtcui.cpp      ^(wintrust_cryptnet|export_parity|builtin)\b
 src/cabinet.cpp         ^(dbghelp|msi|export_parity|builtin)\b
@@ -357,3 +357,8 @@ src/eat_grouped_sat.cpp ^(eat_sparse_grouped_472|security|schannel|p3_sec_442|p3
 tests/eat_sparse_grouped_472.c ^eat_sparse_grouped_472\b
 src/rasapi32.cpp        ^(rasapi32|p4_win32u_458|eat_sparse_p3_470|export_parity)\b
 tests/eat_sparse_p3_470.c ^eat_sparse_p3_470\b
+src/crypto_ncrypt.inc   ^(wine_impl_cng_dbg_tapi_473|ncrypt|bcrypt|export_parity|builtin)\b
+src/crypto_ssl.inc      ^(wine_impl_cng_dbg_tapi_473|ncrypt|bcrypt|export_parity|builtin)\b
+src/dbghelp.cpp         ^(wine_impl_cng_dbg_tapi_473|dbghelp|export_parity|builtin)\b
+src/tapi32.cpp          ^(wine_impl_cng_dbg_tapi_473|export_parity|builtin)\b
+tests/wine_impl_cng_dbg_tapi_473.c ^wine_impl_cng_dbg_tapi_473\b

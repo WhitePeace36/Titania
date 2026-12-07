@@ -93,7 +93,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "xinput1_2", "xinput" }, { "xinput1_3", "xinput" }, { "xinput1_4", "xinput" }, { "xinput9_1_0", "xinput" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
-    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "winhttp", "winhttp" },
+    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
     { "wininet", "wininet" }, { "urlmon", "urlmon" }, { "url", "url" }, { "rpcrt4", "rpcrt4" },
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },
