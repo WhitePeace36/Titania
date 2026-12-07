@@ -64,7 +64,9 @@ std::string tt_devenum_iface_path(const std::string &instance_id);
 int tt_devenum_driver_index(const std::string &instance_id);
 void tt_devenum_kick(void);
 
-/* d3dkmt.cpp <-> vulkan.cpp: shared NT / KMT handle bridge for VK_KHR_external_*_win32 */
+/* d3dkmt.cpp <-> vulkan.cpp: shared NT / KMT handle bridge for VK_KHR_external_*_win32.
+ * tt_kmt_export_vk_* unconditionally takes ownership of fd (closing it on failure) and expects
+ * an already-validated host UTF-16 name (or NULL). tt_kmt_dup_vk_*_fd probes guest name pointers. */
 bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt);
 int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle);
 void tt_kmt_release_vk_memory_kmt(UINT global_kmt);

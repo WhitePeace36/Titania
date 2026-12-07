@@ -672,6 +672,18 @@ int main(void)
         CHECK(pGetMemProps(dev2, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT, h_kmt, &hprops) == VK_SUCCESS);
         CHECK(hprops.memoryTypeBits != 0);
 
+        /* Multi-bit handleType masks must be rejected */
+        VkMemoryGetWin32HandleInfoKHR ghi_bad = ghi;
+        ghi_bad.handleType = (VkExternalMemoryHandleTypeFlagBits)(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT);
+        HANDLE h_bad = NULL;
+        CHECK(pGetMemH(dev1, &ghi_bad, &h_bad) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        CHECK(pGetMemProps(dev2, ghi_bad.handleType, h_kmt, &hprops) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+#ifdef _WIN64
+        /* Non-zero upper 32 bits on a KMT handle must not truncate to a valid KMT handle */
+        HANDLE h_hi = (HANDLE)((uintptr_t)h_kmt | ((uintptr_t)0x1234u << 32));
+        CHECK(pGetMemProps(dev2, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT, h_hi, &hprops) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+#endif
+
         VkImportMemoryWin32HandleInfoKHR imp = {
             VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, NULL,
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT, h_kmt, NULL

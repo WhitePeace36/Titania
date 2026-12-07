@@ -1403,6 +1403,10 @@ static constexpr VkExternalFenceHandleTypeFlags LINUX_FENCE_HIDE_BITS =
     VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT |
     VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
 
+static inline bool ext_single_bit_in(uint32_t v, uint32_t mask)
+{
+    return v != 0 && (v & (v - 1u)) == 0 && (v & mask) == v;
+}
 static inline VkExternalMemoryHandleTypeFlags mem_types_to_host(VkExternalMemoryHandleTypeFlags f)
 {
     if (f & WIN32_MEM_ALL_BITS) f = (f & ~WIN32_MEM_ALL_BITS) | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -1942,8 +1946,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             /* stripped from host pNext chain */
         } else if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR) {
             const auto *iw = (const VkImportMemoryWin32HandleInfoKHR_ *)s;
-            bool is_nt = (iw->handleType & WIN32_MEM_NT_BITS) != 0;
-            bool is_kmt = (iw->handleType & WIN32_MEM_KMT_BITS) != 0;
+            uint32_t ht = (uint32_t)iw->handleType;
+            bool is_nt = ext_single_bit_in(ht, WIN32_MEM_NT_BITS);
+            bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
             if ((!is_nt && !is_kmt) || import_fd >= 0) {
                 if (import_fd >= 0) close(import_fd);
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -1976,21 +1981,19 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
 static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *a)
 {
     (void)a;
-    __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
+    UINT kmt_h = 0;
     if (mem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_mem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
-        UINT kmt_h = 0;
-        {
-            tt::ScopedLock l(vk_lock);
-            auto *m = ext_mem_exports();
-            auto it = m->find({ dev, (uint64_t)mem });
-            if (it != m->end()) {
-                kmt_h = it->second.kmt_handle;
-                m->erase(it);
-                __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
-            }
+        tt::ScopedLock l(vk_lock);
+        auto *m = ext_mem_exports();
+        auto it = m->find({ dev, (uint64_t)mem });
+        if (it != m->end()) {
+            kmt_h = it->second.kmt_handle;
+            m->erase(it);
+            __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
-        if (kmt_h) tt_kmt_release_vk_memory_kmt(kmt_h);
     }
+    __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
+    if (kmt_h) tt_kmt_release_vk_memory_kmt(kmt_h);
 }
 
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *out)
@@ -2051,21 +2054,19 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
 static VKT_WINAPI void tt_vk_special_vkDestroySemaphore(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks *a)
 {
     (void)a;
-    __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)(dev, sem, NULL);
+    UINT kmt_h = 0;
     if (sem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_sem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
-        UINT kmt_h = 0;
-        {
-            tt::ScopedLock l(vk_lock);
-            auto *m = ext_sem_exports();
-            auto it = m->find({ dev, (uint64_t)sem });
-            if (it != m->end()) {
-                kmt_h = it->second.kmt_handle;
-                m->erase(it);
-                __atomic_store_n(&ext_sem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
-            }
+        tt::ScopedLock l(vk_lock);
+        auto *m = ext_sem_exports();
+        auto it = m->find({ dev, (uint64_t)sem });
+        if (it != m->end()) {
+            kmt_h = it->second.kmt_handle;
+            m->erase(it);
+            __atomic_store_n(&ext_sem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
-        if (kmt_h) tt_kmt_release_vk_semaphore_kmt(kmt_h);
     }
+    __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)(dev, sem, NULL);
+    if (kmt_h) tt_kmt_release_vk_semaphore_kmt(kmt_h);
 }
 
 static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out)
@@ -2126,28 +2127,27 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
 static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence, const VkAllocationCallbacks *a)
 {
     (void)a;
-    __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, fence, NULL);
+    UINT kmt_h = 0;
     if (fence != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_fence_count, __ATOMIC_ACQUIRE) != 0, 0)) {
-        UINT kmt_h = 0;
-        {
-            tt::ScopedLock l(vk_lock);
-            auto *m = ext_fence_exports();
-            auto it = m->find({ dev, (uint64_t)fence });
-            if (it != m->end()) {
-                kmt_h = it->second.kmt_handle;
-                m->erase(it);
-                __atomic_store_n(&ext_fence_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
-            }
+        tt::ScopedLock l(vk_lock);
+        auto *m = ext_fence_exports();
+        auto it = m->find({ dev, (uint64_t)fence });
+        if (it != m->end()) {
+            kmt_h = it->second.kmt_handle;
+            m->erase(it);
+            __atomic_store_n(&ext_fence_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
-        if (kmt_h) tt_kmt_release_vk_fence_kmt(kmt_h);
     }
+    __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, fence, NULL);
+    if (kmt_h) tt_kmt_release_vk_fence_kmt(kmt_h);
 }
 
 static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMemoryGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
 {
     if (!dev || !info || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    bool is_nt = (info->handleType & WIN32_MEM_NT_BITS) != 0;
-    bool is_kmt = (info->handleType & WIN32_MEM_KMT_BITS) != 0;
+    uint32_t ht = (uint32_t)info->handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_MEM_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
     if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
     ext_win32_dev d = {};
@@ -2178,10 +2178,8 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMe
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_memory(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h)) {
-        close(fd);
+    if (!tt_kmt_export_vk_memory(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
@@ -2206,8 +2204,9 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, 
                                                                   HANDLE handle, VkMemoryWin32HandlePropertiesKHR_ *props)
 {
     if (!dev || !props) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    bool is_nt = (handleType & WIN32_MEM_NT_BITS) != 0;
-    bool is_kmt = (handleType & WIN32_MEM_KMT_BITS) != 0;
+    uint32_t ht = (uint32_t)handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_MEM_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
     if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
     ext_win32_dev d = {};
@@ -2216,13 +2215,13 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, 
     int fd = tt_kmt_dup_vk_memory_fd(handle, NULL, is_nt);
     if (fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
+    /* Per VUID-vkGetMemoryFdPropertiesKHR-handleType-00674, OPAQUE_FD_BIT is not allowed here;
+     * probe DMA_BUF_BIT_EXT (supported by Mesa RADV/ANV for exported opaque fds) and fall back to
+     * physical device memory types for ICDs whose opaque fds are not dma-bufs. */
     VkMemoryFdPropertiesKHR fp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, NULL, 0 };
     VkResult r = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    if (d.get_memory_fd_props) {
-        r = d.get_memory_fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, fd, &fp);
-        if (r != VK_SUCCESS)
-            r = d.get_memory_fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
-    }
+    if (d.get_memory_fd_props)
+        r = d.get_memory_fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
     close(fd);
     if (r == VK_SUCCESS && fp.memoryTypeBits) {
         props->memoryTypeBits = fp.memoryTypeBits;
@@ -2241,8 +2240,9 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, 
 static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const VkSemaphoreGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
 {
     if (!dev || !info || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    bool is_nt = (info->handleType & WIN32_SEM_NT_BITS) != 0;
-    bool is_kmt = (info->handleType & WIN32_SEM_KMT_BITS) != 0;
+    uint32_t ht = (uint32_t)info->handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_SEM_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_SEM_KMT_BITS);
     if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
     ext_win32_dev d = {};
@@ -2273,10 +2273,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_semaphore(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h)) {
-        close(fd);
+    if (!tt_kmt_export_vk_semaphore(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
@@ -2300,8 +2298,9 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
 static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, const VkImportSemaphoreWin32HandleInfoKHR_ *info)
 {
     if (!dev || !info) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    bool is_nt = (info->handleType & WIN32_SEM_NT_BITS) != 0;
-    bool is_kmt = (info->handleType & WIN32_SEM_KMT_BITS) != 0;
+    uint32_t ht = (uint32_t)info->handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_SEM_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_SEM_KMT_BITS);
     if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
     ext_win32_dev d = {};
@@ -2320,8 +2319,9 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
 static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFenceGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
 {
     if (!dev || !info || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    bool is_nt = (info->handleType & WIN32_FENCE_NT_BITS) != 0;
-    bool is_kmt = (info->handleType & WIN32_FENCE_KMT_BITS) != 0;
+    uint32_t ht = (uint32_t)info->handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_FENCE_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_FENCE_KMT_BITS);
     if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
     ext_win32_dev d = {};
@@ -2352,10 +2352,8 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_fence(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h)) {
-        close(fd);
+    if (!tt_kmt_export_vk_fence(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
@@ -2379,8 +2377,9 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
 static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const VkImportFenceWin32HandleInfoKHR_ *info)
 {
     if (!dev || !info) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    bool is_nt = (info->handleType & WIN32_FENCE_NT_BITS) != 0;
-    bool is_kmt = (info->handleType & WIN32_FENCE_KMT_BITS) != 0;
+    uint32_t ht = (uint32_t)info->handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_FENCE_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_FENCE_KMT_BITS);
     if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
     ext_win32_dev d = {};

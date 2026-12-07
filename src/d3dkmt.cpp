@@ -3689,40 +3689,51 @@ static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
 
 /* ---- Vulkan external-Win32 handle <-> D3DKMT bridge ---- */
 
-static bool kmt_canon_win32_name(const WCHAR *name, std::string *canon_out)
+static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string *canon_out)
 {
     canon_out->clear();
-    if (!name) return false;
-    WCHAR wbuf[1025];
-    size_t wlen = 0;
-    if (kmt_read_wstr(name, wbuf, 1024, &wlen) != KMT_STATUS_SUCCESS || wlen == 0) return false;
-    wbuf[wlen] = 0;
+    if (!wbuf || !wlen) return false;
 
-    std::u16string u16;
-    if (wbuf[0] == (WCHAR)'\\') {
-        UNICODE_STRING us = {};
-        us.Length = (USHORT)(wlen * sizeof(WCHAR));
-        us.MaximumLength = (USHORT)((wlen + 1) * sizeof(WCHAR));
-        us.Buffer = wbuf;
-        KMT_OBJECT_ATTRIBUTES oa = { sizeof(KMT_OBJECT_ATTRIBUTES), nullptr, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, nullptr, nullptr };
-        if (tt_nt_object_name(&oa, u16, true) != KMT_STATUS_SUCCESS || u16.empty()) return false;
-    } else {
-        const WCHAR *s = wbuf;
-        size_t n = wlen;
-        bool is_global = false;
-        size_t plen = 0;
-        if (kmt_prefix_ci(s, n, "Global\\", &plen)) { is_global = true; s += plen; n -= plen; }
-        else if (kmt_prefix_ci(s, n, "Local\\", &plen)) { s += plen; n -= plen; }
-        if (!n) return false;
-        for (size_t i = 0; i < n; i++) if (s[i] == (WCHAR)'\\') return false;
-        u16 = is_global ? u"Global\\" : u"Session\\1\\";
-        size_t from = u16.size();
-        u16.append((const char16_t *)s, n);
-        for (size_t i = from; i < u16.size(); i++) {
-            if (!u16[i]) { u16[i] = 0xFFFF; u16.insert(++i, 1, (char16_t)1); }
-            else if (u16[i] == 0xFFFF) u16.insert(++i, 1, (char16_t)0xFFFF);
+    const WCHAR *s = wbuf;
+    size_t n = wlen;
+    bool is_global = false;
+    std::u16string prefix = u"Session\\1\\";
+    size_t plen = 0;
+
+    if (s[0] == (WCHAR)'\\') {
+        if (kmt_prefix_ci(s, n, "\\BaseNamedObjects\\", &plen)) {
+            is_global = true;
+            s += plen; n -= plen;
+        } else if (kmt_prefix_ci(s, n, "\\Sessions\\", &plen)) {
+            s += plen; n -= plen;
+            size_t d = 0;
+            while (d < n && s[d] >= (WCHAR)'0' && s[d] <= (WCHAR)'9') d++;
+            if (!d || d >= n || s[d] != (WCHAR)'\\') return false;
+            std::u16string sess((const char16_t *)s, d);
+            s += d; n -= d;
+            if (!kmt_prefix_ci(s, n, "\\BaseNamedObjects\\", &plen)) return false;
+            s += plen; n -= plen;
+            prefix = u"Session\\" + sess + u"\\";
+        } else {
+            return false;
         }
+    } else if (kmt_prefix_ci(s, n, "Global\\", &plen)) {
+        is_global = true; s += plen; n -= plen;
+    } else if (kmt_prefix_ci(s, n, "Local\\", &plen)) {
+        s += plen; n -= plen;
     }
+
+    if (!n) return false;
+    for (size_t i = 0; i < n; i++) if (s[i] == (WCHAR)'\\') return false;
+
+    std::u16string u16 = is_global ? u"Global\\" : prefix;
+    size_t from = u16.size();
+    u16.append((const char16_t *)s, n);
+    for (size_t i = from; i < u16.size(); i++) {
+        if (!u16[i]) { u16[i] = 0xFFFF; u16.insert(++i, 1, (char16_t)1); }
+        else if (u16[i] == 0xFFFF) u16.insert(++i, 1, (char16_t)0xFFFF);
+    }
+
     char *utf8 = tt_w2u((const WCHAR *)u16.data(), (int)u16.size());
     if (!utf8) return false;
     DWORD err = 0;
@@ -3734,19 +3745,34 @@ static bool kmt_canon_win32_name(const WCHAR *name, std::string *canon_out)
     return !canon_out->empty();
 }
 
-static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle)
+static bool kmt_canon_win32_name_guest(const WCHAR *name, std::string *canon_out)
+{
+    canon_out->clear();
+    if (!name) return false;
+    WCHAR wbuf[1025];
+    size_t wlen = 0;
+    if (kmt_read_wstr(name, wbuf, 1024, &wlen) != KMT_STATUS_SUCCESS || wlen == 0) return false;
+    wbuf[wlen] = 0;
+    return kmt_canon_win32_name_buf(wbuf, wlen, canon_out);
+}
+
+static bool kmt_canon_win32_name_host(const WCHAR *name, std::string *canon_out)
+{
+    canon_out->clear();
+    if (!name) return false;
+    size_t wlen = 0;
+    while (wlen < 1024 && name[wlen]) wlen++;
+    if (!wlen || name[wlen] != 0) return false;
+    return kmt_canon_win32_name_buf(name, wlen, canon_out);
+}
+
+static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle)
 {
     std::string canon;
     bool has_name = false;
-    if (name) {
-        WCHAR first = 0;
-        NTSTATUS pst = 0;
-        if (!tt_probe_read_range(name, sizeof(WCHAR), &pst)) { delete bundle; return false; }
-        memcpy(&first, name, sizeof first);
-        if (first) {
-            if (!kmt_canon_win32_name(name, &canon)) { delete bundle; return false; }
-            has_name = true;
-        }
+    if (host_name && host_name[0]) {
+        if (!kmt_canon_win32_name_host(host_name, &canon)) { delete bundle; return false; }
+        has_name = true;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete bundle; return false; }
@@ -3778,21 +3804,20 @@ static int kmt_dup_cloexec(int fd)
 bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
 {
     if (out_global_kmt) *out_global_kmt = 0;
-    if (fd < 0 || !out_handle) return false;
+    if (fd < 0 || !out_handle) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
     auto res = std::make_shared<kmt_resource_obj>();
     res->shared = true;
     res->nt_shared = nt_handle;
+    res->opaque_fd = fd; /* owned by res; closed automatically by ~kmt_resource_obj on any error */
     res->alloc_driver_data.resize(1); /* 1 default allocation slot for D3DKMTOpenResourceFromNtHandle */
 
     if (nt_handle) {
-        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ res, nullptr, nullptr, nullptr };
+        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), nullptr, nullptr, nullptr };
         if (!bundle) return false;
-        res->opaque_fd = fd; /* bundle takes ownership if handle creation succeeds */
-        if (!kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle)) {
-            res->opaque_fd = -1; /* caller closes fd on failure */
-            return false;
-        }
-        return true;
+        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
     }
 
     kmt_state *st = kmt();
@@ -3802,9 +3827,8 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
         h_global = alloc_global_handle_locked(st);
         if (!h_global) return false;
         res->global_handle = h_global;
-        res->opaque_fd = fd;
         st->global_resources[h_global] = res;
-        st->vk_kmt_resources[h_global] = res;
+        st->vk_kmt_resources[h_global] = std::move(res);
     }
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
@@ -3816,8 +3840,9 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
     if ((handle != nullptr) == (name != nullptr)) return -1;
     if (!nt_handle) {
         if (!handle) return -1;
-        UINT h_global = (UINT)(uintptr_t)handle;
-        if (!is_kmt_global(h_global)) return -1;
+        uintptr_t raw = (uintptr_t)handle;
+        UINT h_global = (UINT)raw;
+        if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
         std::shared_ptr<kmt_resource_obj> res;
         {
@@ -3836,7 +3861,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
         return kmt_dup_cloexec(bundle->resource->opaque_fd);
     }
     std::string canon;
-    if (!kmt_canon_win32_name(name, &canon)) return -1;
+    if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
     tt_object *o = tt_named_lookup(canon.c_str());
     if (!o) return -1;
     int fd = -1;
@@ -3870,21 +3895,20 @@ void tt_kmt_release_vk_memory_kmt(UINT global_kmt)
 bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
 {
     if (out_global_kmt) *out_global_kmt = 0;
-    if (fd < 0 || !out_handle) return false;
+    if (fd < 0 || !out_handle) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
     auto sync = std::make_shared<kmt_sync_obj>();
     sync->type = KMT_SYNC_MONITORED_FENCE;
     sync->shared = true;
     sync->nt_shared = nt_handle;
+    sync->sem_fd = fd; /* owned by sync; closed automatically by ~kmt_sync_obj on any error */
 
     if (nt_handle) {
-        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, sync, nullptr };
+        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
         if (!bundle) return false;
-        sync->sem_fd = fd;
-        if (!kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle)) {
-            sync->sem_fd = -1;
-            return false;
-        }
-        return true;
+        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
     }
 
     kmt_state *st = kmt();
@@ -3894,9 +3918,8 @@ bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD
         h_global = alloc_global_handle_locked(st);
         if (!h_global) return false;
         sync->global_handle = h_global;
-        sync->sem_fd = fd;
         st->global_syncs[h_global] = sync;
-        st->vk_kmt_syncs[h_global] = sync;
+        st->vk_kmt_syncs[h_global] = std::move(sync);
     }
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
@@ -3908,8 +3931,9 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
     if ((handle != nullptr) == (name != nullptr)) return -1;
     if (!nt_handle) {
         if (!handle) return -1;
-        UINT h_global = (UINT)(uintptr_t)handle;
-        if (!is_kmt_global(h_global)) return -1;
+        uintptr_t raw = (uintptr_t)handle;
+        UINT h_global = (UINT)raw;
+        if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
         std::shared_ptr<kmt_sync_obj> sync;
         {
@@ -3928,7 +3952,7 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
         return kmt_dup_cloexec(bundle->sync->sem_fd);
     }
     std::string canon;
-    if (!kmt_canon_win32_name(name, &canon)) return -1;
+    if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
     tt_object *o = tt_named_lookup(canon.c_str());
     if (!o) return -1;
     int fd = -1;
@@ -3962,19 +3986,18 @@ void tt_kmt_release_vk_semaphore_kmt(UINT global_kmt)
 bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
 {
     if (out_global_kmt) *out_global_kmt = 0;
-    if (fd < 0 || !out_handle) return false;
+    if (fd < 0 || !out_handle) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
     auto fence = std::make_shared<kmt_fence_obj>();
     fence->nt_shared = nt_handle;
+    fence->fence_fd = fd; /* owned by fence; closed automatically by ~kmt_fence_obj on any error */
 
     if (nt_handle) {
-        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, nullptr, fence };
+        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, nullptr, std::move(fence) };
         if (!bundle) return false;
-        fence->fence_fd = fd;
-        if (!kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle)) {
-            fence->fence_fd = -1;
-            return false;
-        }
-        return true;
+        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
     }
 
     kmt_state *st = kmt();
@@ -3984,9 +4007,8 @@ bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD acc
         h_global = alloc_global_handle_locked(st);
         if (!h_global) return false;
         fence->global_handle = h_global;
-        fence->fence_fd = fd;
         st->global_fences[h_global] = fence;
-        st->vk_kmt_fences[h_global] = fence;
+        st->vk_kmt_fences[h_global] = std::move(fence);
     }
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
@@ -3998,8 +4020,9 @@ int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
     if ((handle != nullptr) == (name != nullptr)) return -1;
     if (!nt_handle) {
         if (!handle) return -1;
-        UINT h_global = (UINT)(uintptr_t)handle;
-        if (!is_kmt_global(h_global)) return -1;
+        uintptr_t raw = (uintptr_t)handle;
+        UINT h_global = (UINT)raw;
+        if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
         std::shared_ptr<kmt_fence_obj> fence;
         {
@@ -4018,7 +4041,7 @@ int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
         return kmt_dup_cloexec(bundle->fence->fence_fd);
     }
     std::string canon;
-    if (!kmt_canon_win32_name(name, &canon)) return -1;
+    if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
     tt_object *o = tt_named_lookup(canon.c_str());
     if (!o) return -1;
     int fd = -1;
