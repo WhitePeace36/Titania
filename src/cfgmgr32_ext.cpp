@@ -2013,7 +2013,8 @@ struct RegisteredDevIface {
 static std::mutex g_dq_lock;
 static std::map<std::pair<DWORD, std::u16string>, std::vector<StoredDevProp>> g_custom_obj_props;
 static std::map<std::u16string, RegisteredDevIface> g_reg_interfaces;
-static uint32_t g_reg_iface_seq = 1;
+static std::unordered_map<const DEV_OBJECT_ *, ULONG> g_dq_alloc_objs;
+static std::unordered_map<const DEVPROPERTY_ *, ULONG> g_dq_alloc_props;
 
 static std::u16string u16_lower_ascii(const std::u16string &s)
 {
@@ -2514,6 +2515,10 @@ static bool copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESSION
             } else {
                 return false;
             }
+            OwnedFilter of;
+            of.op = fe.Operator;
+            out.push_back(std::move(of));
+            continue;
         }
         OwnedFilter of;
         of.op = fe.Operator;
@@ -2587,6 +2592,17 @@ static int compare_u16_prop(const std::vector<BYTE> &a, const std::vector<BYTE> 
     return na == nb ? 0 : (na < nb ? -1 : 1);
 }
 
+template <class T>
+static int compare_typed_scalar(const std::vector<BYTE> &a, const std::vector<BYTE> &b)
+{
+    T va{}, vb{};
+    memcpy(&va, a.data(), sizeof(T));
+    memcpy(&vb, b.data(), sizeof(T));
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+    return 0;
+}
+
 static bool eval_single_filter(const std::vector<OwnedDevProp> &props, const OwnedFilter &f)
 {
     DWORD eval = f.op & DP_OP_MASK_EVAL;
@@ -2604,14 +2620,67 @@ static bool eval_single_filter(const std::vector<OwnedDevProp> &props, const Own
     case DP_OP_GTE:
         if (p && p->type == f.prop.type) {
             int cmp = 0;
+            bool ordered_ok = true;
             if (p->type == DEVPROP_TYPE_STRING_) {
                 cmp = compare_u16_prop(p->data, f.prop.data, icase);
             } else if (p->data.size() == f.prop.data.size()) {
-                if (p->type == DEVPROP_TYPE_GUID_ && eval != DP_OP_EQUALS) break;
-                cmp = p->data.empty() ? 0 : memcmp(p->data.data(), f.prop.data.data(), p->data.size());
+                switch (p->type) {
+                case 2: /* DEVPROP_TYPE_SBYTE */
+                    if (p->data.size() != 1) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<int8_t>(p->data, f.prop.data);
+                    break;
+                case 3:  /* DEVPROP_TYPE_BYTE */
+                case 17: /* DEVPROP_TYPE_BOOLEAN */
+                    if (p->data.size() != 1) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<uint8_t>(p->data, f.prop.data);
+                    break;
+                case 4: /* DEVPROP_TYPE_INT16 */
+                    if (p->data.size() != 2) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<int16_t>(p->data, f.prop.data);
+                    break;
+                case 5: /* DEVPROP_TYPE_UINT16 */
+                    if (p->data.size() != 2) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<uint16_t>(p->data, f.prop.data);
+                    break;
+                case 6:  /* DEVPROP_TYPE_INT32 */
+                case 24: /* DEVPROP_TYPE_NTSTATUS */
+                    if (p->data.size() != 4) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<int32_t>(p->data, f.prop.data);
+                    break;
+                case 7:  /* DEVPROP_TYPE_UINT32 */
+                case 23: /* DEVPROP_TYPE_ERROR */
+                    if (p->data.size() != 4) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<uint32_t>(p->data, f.prop.data);
+                    break;
+                case 8: /* DEVPROP_TYPE_INT64 */
+                    if (p->data.size() != 8) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<int64_t>(p->data, f.prop.data);
+                    break;
+                case 9:  /* DEVPROP_TYPE_UINT64 */
+                case 16: /* DEVPROP_TYPE_FILETIME */
+                    if (p->data.size() != 8) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<uint64_t>(p->data, f.prop.data);
+                    break;
+                case 10: /* DEVPROP_TYPE_FLOAT */
+                    if (p->data.size() != 4) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<float>(p->data, f.prop.data);
+                    break;
+                case 11: /* DEVPROP_TYPE_DOUBLE */
+                    if (p->data.size() != 8) { ordered_ok = false; break; }
+                    cmp = compare_typed_scalar<double>(p->data, f.prop.data);
+                    break;
+                case DEVPROP_TYPE_GUID_:
+                    if (eval != DP_OP_EQUALS) { ordered_ok = false; break; }
+                    cmp = p->data.empty() ? 0 : memcmp(p->data.data(), f.prop.data.data(), p->data.size());
+                    break;
+                default:
+                    cmp = p->data.empty() ? 0 : memcmp(p->data.data(), f.prop.data.data(), p->data.size());
+                    break;
+                }
             } else {
-                break;
+                ordered_ok = false;
             }
+            if (!ordered_ok) break;
             if (eval == DP_OP_EQUALS) ret = (cmp == 0);
             else if (eval == DP_OP_LT) ret = (cmp < 0);
             else if (eval == DP_OP_GT) ret = (cmp > 0);
@@ -2694,10 +2763,19 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
         if (it != g_custom_obj_props.end()) custom = it->second;
     }
 
-    auto read_cm_prop = [&](const DEVPROPKEY_ &key, DWORD &out_type, std::vector<BYTE> &out_data) -> bool {
+    auto read_cm_prop = [&](const DEVPROPKEY_ &key, DWORD store, bool has_locale, const std::u16string &locale,
+                            DWORD &out_type, std::vector<BYTE> &out_data) -> bool {
+        std::u16string want_loc = u16_lower_ascii(locale);
         for (const auto &cp : custom) {
-            if (devpropkey_eq(cp.key, key)) { out_type = cp.type; out_data = cp.data; return true; }
+            if (!devpropkey_eq(cp.key, key) || cp.store != store) continue;
+            bool cp_has_loc = !cp.locale.empty();
+            if (cp_has_loc != has_locale) continue;
+            if (has_locale && u16_lower_ascii(cp.locale) != want_loc) continue;
+            out_type = cp.type;
+            out_data = cp.data;
+            return true;
         }
+        if (store != 0 || has_locale) return false;
         if (obj_type == 3 /* DevObjectTypeDevice */) {
             typedef CONFIGRET (WINAPI *loc_t)(DEVINST *, WCHAR *, ULONG);
             typedef CONFIGRET (WINAPI *gp_t)(DEVINST, const DEVPROPKEY_ *, DWORD *, BYTE *, ULONG *, ULONG);
@@ -2759,23 +2837,39 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
                 }
             }
         }
-        for (const auto &cp : custom) {
-            bool dup = false;
-            for (const auto &k : keys) if (devpropkey_eq(k, cp.key)) { dup = true; break; }
-            if (!dup) keys.push_back(cp.key);
-        }
         for (const auto &k : keys) {
             OwnedDevProp p;
             p.key = k;
             p.store = 0;
-            if (read_cm_prop(k, p.type, p.data)) out.push_back(std::move(p));
+            if (read_cm_prop(k, 0, false, {}, p.type, p.data)) out.push_back(std::move(p));
+        }
+        for (const auto &cp : custom) {
+            bool dup = false;
+            std::u16string cploc = u16_lower_ascii(cp.locale);
+            for (const auto &ex : out) {
+                if (devpropkey_eq(ex.key, cp.key) && ex.store == cp.store &&
+                    ex.has_locale == !cp.locale.empty() && u16_lower_ascii(ex.locale) == cploc) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                OwnedDevProp p;
+                p.key = cp.key;
+                p.store = cp.store;
+                p.locale = cp.locale;
+                p.has_locale = !cp.locale.empty();
+                p.type = cp.type;
+                p.data = cp.data;
+                out.push_back(std::move(p));
+            }
         }
     } else {
         for (const auto &rk : req_keys) {
             OwnedDevProp p = rk;
             p.type = 0;
             p.data.clear();
-            read_cm_prop(rk.key, p.type, p.data);
+            read_cm_prop(rk.key, rk.store, rk.has_locale, rk.locale, p.type, p.data);
             out.push_back(std::move(p));
         }
     }
@@ -2982,6 +3076,10 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
             return E_OUTOFMEMORY;
         }
     }
+    {
+        std::lock_guard<std::mutex> l(g_dq_lock);
+        g_dq_alloc_objs[arr] = (ULONG)found.size();
+    }
     *objs_len = (ULONG)found.size();
     *objs = arr;
     return S_OK;
@@ -2996,9 +3094,18 @@ static WINAPI HRESULT tt_DevGetObjects(DWORD type, ULONG flags, ULONG props_len,
 
 static WINAPI void tt_DevFreeObjects(ULONG len, const DEV_OBJECT_ *objs)
 {
+    (void)len;
     if (!objs) return;
+    ULONG real_len = 0;
+    {
+        std::lock_guard<std::mutex> l(g_dq_lock);
+        auto it = g_dq_alloc_objs.find(objs);
+        if (it == g_dq_alloc_objs.end()) return;
+        real_len = it->second;
+        g_dq_alloc_objs.erase(it);
+    }
     auto *arr = (DEV_OBJECT_ *)objs;
-    for (ULONG i = 0; i < len; i++) {
+    for (ULONG i = 0; i < real_len; i++) {
         free((void *)arr[i].pszObjectId);
         free_materialized_props(arr[i].cPropertyCount, arr[i].pProperties);
     }
@@ -3038,6 +3145,10 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
     std::vector<OwnedDevProp> out_props;
     fetch_object_props(type, id_str, (flags & DQ_FLAG_ALL_PROPERTIES) != 0, req_keys, out_props);
     if (!materialize_props(out_props, buf, buf_len)) return E_OUTOFMEMORY;
+    if (*buf) {
+        std::lock_guard<std::mutex> l(g_dq_lock);
+        g_dq_alloc_props[*buf] = *buf_len;
+    }
     return S_OK;
 }
 
@@ -3049,14 +3160,26 @@ static WINAPI HRESULT tt_DevGetObjectProperties(DWORD type, const WCHAR *id, ULO
 
 static WINAPI void tt_DevFreeObjectProperties(ULONG len, const DEVPROPERTY_ *props)
 {
-    free_materialized_props(len, props);
+    (void)len;
+    if (!props) return;
+    ULONG real_len = 0;
+    {
+        std::lock_guard<std::mutex> l(g_dq_lock);
+        auto it = g_dq_alloc_props.find(props);
+        if (it == g_dq_alloc_props.end()) return;
+        real_len = it->second;
+        g_dq_alloc_props.erase(it);
+    }
+    free_materialized_props(real_len, props);
 }
 
 static WINAPI const DEVPROPERTY_ *tt_DevFindProperty(const DEVPROPKEY_ *key, DWORD store, const WCHAR *locale,
                                                      ULONG props_len, const DEVPROPERTY_ *props)
 {
+    size_t bytes = 0;
     if (!key || !tt_mem_readable(key, sizeof(*key)) || !props_len || !props ||
-        !tt_mem_readable(props, props_len * sizeof(DEVPROPERTY_)))
+        !tt::checked_mul((size_t)props_len, sizeof(DEVPROPERTY_), &bytes) ||
+        !tt_mem_readable(props, bytes))
         return nullptr;
     DEVPROPKEY_ k{};
     memcpy(&k, key, sizeof k);
@@ -3068,22 +3191,22 @@ static WINAPI const DEVPROPERTY_ *tt_DevFindProperty(const DEVPROPKEY_ *key, DWO
     return nullptr;
 }
 
-static WINAPI HRESULT tt_DevSetObjectProperties(DWORD type, const WCHAR *id, ULONG props_len, const DEVPROPERTY_ *props)
+static bool stage_dev_props_from_guest(ULONG props_len, const DEVPROPERTY_ *props, std::vector<StoredDevProp> &staged)
 {
-    if (type == 0 || type > 12) return E_INVALIDARG;
-    std::u16string id_str;
-    if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, id_str) || id_str.empty()) return E_INVALIDARG;
-    if (props_len > 256 || (props_len && (!props || !tt_mem_readable(props, props_len * sizeof(DEVPROPERTY_)))))
-        return E_INVALIDARG;
-    std::u16string id_low = u16_lower_ascii(id_str);
-    std::vector<StoredDevProp> staged;
+    staged.clear();
+    if (props_len == 0) return true;
+    size_t bytes = 0;
+    if (props_len > 256 || !props || !tt::checked_mul((size_t)props_len, sizeof(DEVPROPERTY_), &bytes) ||
+        !tt_mem_readable(props, bytes))
+        return false;
+    staged.reserve(props_len);
     for (ULONG i = 0; i < props_len; i++) {
         DEVPROPERTY_ p{};
         memcpy(&p, &props[i], sizeof p);
         std::u16string loc;
-        if (p.CompKey.LocaleName && !probe_read_wstr(p.CompKey.LocaleName, 128, loc)) return E_INVALIDARG;
+        if (p.CompKey.LocaleName && !probe_read_wstr(p.CompKey.LocaleName, 128, loc)) return false;
         if (p.BufferSize > 65536u || (p.BufferSize > 0 && (!p.Buffer || !tt_mem_readable(p.Buffer, p.BufferSize))))
-            return E_INVALIDARG;
+            return false;
         StoredDevProp sp;
         sp.key = p.CompKey.Key;
         sp.store = p.CompKey.Store;
@@ -3092,6 +3215,17 @@ static WINAPI HRESULT tt_DevSetObjectProperties(DWORD type, const WCHAR *id, ULO
         if (p.BufferSize) sp.data.assign((const BYTE *)p.Buffer, (const BYTE *)p.Buffer + p.BufferSize);
         staged.push_back(std::move(sp));
     }
+    return true;
+}
+
+static WINAPI HRESULT tt_DevSetObjectProperties(DWORD type, const WCHAR *id, ULONG props_len, const DEVPROPERTY_ *props)
+{
+    if (type == 0 || type > 12) return E_INVALIDARG;
+    std::u16string id_str;
+    if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, id_str) || id_str.empty()) return E_INVALIDARG;
+    std::vector<StoredDevProp> staged;
+    if (!stage_dev_props_from_guest(props_len, props, staged)) return E_INVALIDARG;
+    std::u16string id_low = u16_lower_ascii(id_str);
     std::lock_guard<std::mutex> l(g_dq_lock);
     for (const auto &sp : staged) {
         set_custom_prop_locked(type, id_low, sp.key, sp.store, sp.locale, sp.type,
@@ -3110,6 +3244,7 @@ struct DevQueryCtx {
     ULONG                        flags = 0;
     DWORD                        state = DQ_STATE_INITIALIZED;
     bool                         worker_done = false;
+    bool                         close_notified = false;
     bool                         has_restrict_ids = false;
     std::vector<std::u16string>  restrict_ids;
     std::vector<OwnedDevProp>    req_keys;
@@ -3163,15 +3298,26 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         act.Action = DQ_ACTION_STATE_CHANGE;
         act.Data.State = DQ_STATE_ENUM_COMPLETE;
         ctx->callback((HANDLE)ctx, ctx->user_data, &act);
-    } else if (ctx->flags & DQ_FLAG_ASYNC_CLOSE) {
+    }
+    /* Re-check under ctx->mu whether DevCloseObjectQuery raced with (or ran inside) ENUM_COMPLETE.
+     * Delivering DQ_STATE_CLOSED sequentially before setting worker_done guarantees exactly-once
+     * notification without concurrent callbacks or lost close events. */
+    for (;;) {
+        bool send_closed = false;
+        {
+            std::lock_guard<std::mutex> l(ctx->mu);
+            if ((ctx->flags & DQ_FLAG_ASYNC_CLOSE) && ctx->state == DQ_STATE_CLOSED && !ctx->close_notified) {
+                ctx->close_notified = true;
+                send_closed = true;
+            } else {
+                ctx->worker_done = true;
+            }
+        }
+        if (!send_closed) break;
         DEV_QUERY_RESULT_ACTION_DATA_ act{};
         act.Action = DQ_ACTION_STATE_CHANGE;
         act.Data.State = DQ_STATE_CLOSED;
         ctx->callback((HANDLE)ctx, ctx->user_data, &act);
-    }
-    {
-        std::lock_guard<std::mutex> l(ctx->mu);
-        ctx->worker_done = true;
     }
     ctx->cv.notify_all();
     dq_release(ctx);
@@ -3256,6 +3402,8 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdEx(DWORD type, const WCHAR *i
                                                       const DEV_QUERY_PARAMETER_ *params,
                                                       PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
+    if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
+    *devquery = nullptr;
     std::u16string s;
     if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, s) || s.empty()) return E_INVALIDARG;
     std::vector<std::u16string> ids = { std::move(s) };
@@ -3278,6 +3426,8 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdsEx(DWORD type, const WCHAR *
                                                        const DEV_QUERY_PARAMETER_ *params,
                                                        PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
+    if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
+    *devquery = nullptr;
     if (!id_sz) return E_INVALIDARG;
     std::vector<std::u16string> ids;
     const WCHAR *p = id_sz;
@@ -3316,11 +3466,11 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
     bool need_close_cb = false;
     {
         std::unique_lock<std::mutex> l(ctx->mu);
-        DWORD prev = ctx->state;
         ctx->state = DQ_STATE_CLOSED;
         if (!async_close) {
             ctx->cv.wait(l, [&] { return ctx->worker_done; });
-        } else if (prev == DQ_STATE_ENUM_COMPLETE && ctx->worker_done) {
+        } else if (ctx->worker_done && !ctx->close_notified) {
+            ctx->close_notified = true;
             need_close_cb = true;
         }
     }
@@ -3346,6 +3496,7 @@ struct SwDeviceEntry {
 
 static std::mutex g_sw_lock;
 static uintptr_t g_sw_next = 0x53570001u;
+static uint32_t g_sw_seq = 1;
 static std::unordered_map<HANDLE, SwDeviceEntry> g_sw_devices;
 static std::unordered_set<void *> g_sw_allocs;
 
@@ -3359,8 +3510,8 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
     if (!enumerator || !probe_read_wstr(enumerator, 256, en) || en.empty()) return E_INVALIDARG;
     if (!parent_id || !probe_read_wstr(parent_id, 512, par) || par.empty()) return E_INVALIDARG;
     if (!create_info || !tt_mem_readable(create_info, sizeof(ULONG))) return E_INVALIDARG;
-    if (prop_count > 256 || (prop_count && (!props || !tt_mem_readable(props, prop_count * sizeof(DEVPROPERTY_)))))
-        return E_INVALIDARG;
+    std::vector<StoredDevProp> staged;
+    if (!stage_dev_props_from_guest(prop_count, props, staged)) return E_INVALIDARG;
 
     SwDeviceEntry e;
     e.enumerator = en;
@@ -3369,10 +3520,18 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
         std::lock_guard<std::mutex> l(g_sw_lock);
         h = (HANDLE)(g_sw_next++);
         char suffix[32];
-        snprintf(suffix, sizeof suffix, "%u", (unsigned)(g_reg_iface_seq++));
+        snprintf(suffix, sizeof suffix, "%u", (unsigned)(g_sw_seq++));
         e.instance_id = u"SWD\\" + en + u"\\TT_";
         for (const char *p = suffix; *p; p++) e.instance_id.push_back((char16_t)(unsigned char)*p);
         g_sw_devices[h] = e;
+    }
+    if (!staged.empty()) {
+        std::u16string id_low = u16_lower_ascii(e.instance_id);
+        std::lock_guard<std::mutex> l(g_dq_lock);
+        for (const auto &sp : staged) {
+            set_custom_prop_locked(3 /* DevObjectTypeDevice */, id_low, sp.key, sp.store, sp.locale, sp.type,
+                                   sp.data.empty() ? nullptr : sp.data.data(), (ULONG)sp.data.size());
+        }
     }
     *out_handle = h;
     if (callback) {
@@ -3434,8 +3593,8 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
     if (!iface_guid || !tt_mem_readable(iface_guid, sizeof(*iface_guid))) return E_INVALIDARG;
     std::u16string ref;
     if (ref_str && !probe_read_wstr(ref_str, 512, ref)) return E_INVALIDARG;
-    if (prop_count > 256 || (prop_count && (!props || !tt_mem_readable(props, prop_count * sizeof(DEVPROPERTY_)))))
-        return E_INVALIDARG;
+    std::vector<StoredDevProp> staged;
+    if (!stage_dev_props_from_guest(prop_count, props, staged)) return E_INVALIDARG;
 
     std::u16string inst;
     {
@@ -3449,17 +3608,23 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
     for (auto &c : inst) if (c == u'\\') c = u'#';
     std::u16string path = u"\\\\?\\" + inst + u"#" + format_guid_u16(g);
     if (!ref.empty()) { path.push_back(u'\\'); path += ref; }
-    {
-        std::lock_guard<std::mutex> l(g_dq_lock);
-        g_reg_interfaces[u16_lower_ascii(path)] = RegisteredDevIface{ 0, g, path, enabled != FALSE };
-    }
-    if (prop_count > 0)
-        tt_DevSetObjectProperties(1 /* DevObjectTypeDeviceInterface */, (const WCHAR *)path.c_str(), prop_count, props);
+    WCHAR *mem = nullptr;
     if (out_iface_id) {
-        WCHAR *mem = (WCHAR *)malloc((path.size() + 1) * sizeof(WCHAR));
+        mem = (WCHAR *)malloc((path.size() + 1) * sizeof(WCHAR));
         if (!mem) return E_OUTOFMEMORY;
         memcpy(mem, path.data(), path.size() * sizeof(WCHAR));
         mem[path.size()] = 0;
+    }
+    {
+        std::u16string path_low = u16_lower_ascii(path);
+        std::lock_guard<std::mutex> l(g_dq_lock);
+        g_reg_interfaces[path_low] = RegisteredDevIface{ 0, g, path, enabled != FALSE };
+        for (const auto &sp : staged) {
+            set_custom_prop_locked(1 /* DevObjectTypeDeviceInterface */, path_low, sp.key, sp.store, sp.locale, sp.type,
+                                   sp.data.empty() ? nullptr : sp.data.data(), (ULONG)sp.data.size());
+        }
+    }
+    if (out_iface_id) {
         std::lock_guard<std::mutex> l(g_sw_lock);
         g_sw_allocs.insert(mem);
         *out_iface_id = mem;

@@ -259,7 +259,7 @@ struct TdhDecodingCtx {
 constexpr DWORD DECODING_CTX_MAGIC = 0x54444844u; /* "DHDT" */
 std::vector<TdhDecodingCtx *> active_decoding;
 
-struct tdh_context_param {
+struct alignas(8) tdh_context_param {
     ULONGLONG ParameterValue;
     DWORD ParameterType;
     DWORD ParameterSize;

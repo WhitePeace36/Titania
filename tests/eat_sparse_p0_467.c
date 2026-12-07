@@ -89,6 +89,38 @@ static void WINAPI test_dq_callback(HANDLE hq, void *ctx, const DQ_ACTION_DATA *
     }
 }
 
+struct dq_async_close_state {
+    HANDLE closed_ev;
+    void (WINAPI *pCloseQ)(HANDLE);
+    LONG enum_completed;
+    LONG closed_count;
+};
+
+static void WINAPI test_dq_async_close_cb(HANDLE hq, void *ctx, const DQ_ACTION_DATA *data)
+{
+    struct dq_async_close_state *st = (struct dq_async_close_state *)ctx;
+    if (!data) return;
+    if (data->Action == 0 && data->Data.State == 1 /* EnumCompleted */) {
+        InterlockedIncrement(&st->enum_completed);
+        /* H1: Close with DevQueryFlagAsyncClose directly from inside EnumCompleted callback */
+        st->pCloseQ(hq);
+    } else if (data->Action == 0 && data->Data.State == 3 /* Closed */) {
+        InterlockedIncrement(&st->closed_count);
+        SetEvent(st->closed_ev);
+    }
+}
+
+struct sw_cb_cap {
+    WCHAR inst_id[256];
+};
+
+static void WINAPI test_sw_create_cb(HANDLE h, HRESULT hr, void *ctx, const WCHAR *id)
+{
+    struct sw_cb_cap *c = (struct sw_cb_cap *)ctx;
+    (void)h; (void)hr;
+    if (c && id) wcsncpy(c->inst_id, id, 255);
+}
+
 static void test_cfgmgr32(void)
 {
     static const char *const syms[] = {
@@ -189,6 +221,43 @@ static void test_cfgmgr32(void)
     /* Bad pointer / invalid arg check */
     CHECK(pGetO(3, 2, 1, NULL, 0, NULL, &olen, &objs) == E_INVALIDARG, "DevGetObjects mismatched props");
 
+    /* H6: DevFindProperty i386 multiplication overflow guard */
+    CHECK(pFindP(&test_key, 0, NULL, 0x06666667u, &prop) == NULL, "H6: DevFindProperty overflow count");
+
+    /* M1: Typed little-endian numeric filter comparisons (UINT32 256 > 1, INT32 -5 < 1) */
+    DQ_PROPKEY u32_key = { { 0x46701111, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } }, 10 };
+    DQ_PROPKEY i32_key = { { 0x46701111, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } }, 11 };
+    DWORD u32_256 = 256u, u32_1 = 1u;
+    INT32 i32_neg5 = -5, i32_pos1 = 1;
+    DQ_PROPERTY num_props[2] = {};
+    num_props[0].CompKey.Key = u32_key; num_props[0].Type = 7 /* UINT32 */; num_props[0].BufferSize = 4; num_props[0].Buffer = &u32_256;
+    num_props[1].CompKey.Key = i32_key; num_props[1].Type = 6 /* INT32 */;  num_props[1].BufferSize = 4; num_props[1].Buffer = &i32_neg5;
+    CHECK(pSetP(3, obj_id, 2, num_props) == S_OK, "M1: DevSetObjectProperties numeric");
+
+    /* M2: Logical AND_OPEN/AND_CLOSE with uninitialized/poison Property pointers */
+    DQ_FILTER num_flts[4] = {};
+    num_flts[0].Operator = 0x00100000u; /* AND_OPEN */
+    num_flts[0].Property.CompKey.LocaleName = (const WCHAR *)(uintptr_t)0xDEAD;
+    num_flts[0].Property.BufferSize = 99999;
+    num_flts[0].Property.Buffer = (void *)(uintptr_t)0xBEEF;
+    num_flts[1].Operator = 0x00000003u; /* GREATER_THAN */
+    num_flts[1].Property.CompKey.Key = u32_key; num_flts[1].Property.Type = 7; num_flts[1].Property.BufferSize = 4; num_flts[1].Property.Buffer = &u32_1;
+    num_flts[2].Operator = 0x00000004u; /* LESS_THAN */
+    num_flts[2].Property.CompKey.Key = i32_key; num_flts[2].Property.Type = 6; num_flts[2].Property.BufferSize = 4; num_flts[2].Property.Buffer = &i32_pos1;
+    num_flts[3].Operator = 0x00200000u; /* AND_CLOSE */
+    num_flts[3].Property.Buffer = (void *)(uintptr_t)0xCAFE;
+    num_flts[3].Property.BufferSize = 12345;
+    olen = 0; objs = NULL;
+    CHECK(pGetO(3, 2, 0, NULL, 4, num_flts, &olen, &objs) == S_OK && olen >= 1 && objs != NULL,
+          "M1+M2: numeric compare + logical poison-field filter olen=%lu", olen);
+    if (objs) {
+        pFreeO(olen, objs);
+        /* M3: double-free & forged pointer safety */
+        pFreeO(olen, objs);
+        pFreeO(999, (const DQ_OBJECT *)(uintptr_t)0x1234);
+        pFreeP(999, (const DQ_PROPERTY *)(uintptr_t)0x1234);
+    }
+
     /* Async DevCreateObjectQueryFromId + DevCloseObjectQuery */
     struct dq_cb_state st = {};
     st.done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -204,7 +273,26 @@ static void test_cfgmgr32(void)
     CloseHandle(st.done_ev);
     CHECK(pCreateQ(3, 0, 0, NULL, 0, NULL, NULL, NULL, &hq) == E_INVALIDARG, "DevCreateObjectQuery null cb");
 
-    /* SwDevice* lifecycle */
+    /* H1: DevQueryFlagAsyncClose (0x8) called directly from inside EnumCompleted must deliver Closed exactly once */
+    struct dq_async_close_state ac = {};
+    ac.closed_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    ac.pCloseQ = pCloseQ;
+    hq = NULL;
+    hr = pCreateQId(3, obj_id, 2 | 8 /* AllProperties | AsyncClose */, 0, NULL, 0, NULL, test_dq_async_close_cb, &ac, &hq);
+    CHECK(hr == S_OK && hq != NULL, "H1: DevCreateObjectQueryFromId AsyncClose hr=0x%08lx", (unsigned long)hr);
+    if (hq) {
+        DWORD wr = WaitForSingleObject(ac.closed_ev, 5000);
+        CHECK(wr == WAIT_OBJECT_0 && ac.enum_completed == 1 && ac.closed_count == 1,
+              "H1: AsyncClose from EnumCompleted wr=%lu enum=%ld closed=%ld", wr, ac.enum_completed, ac.closed_count);
+    }
+    CloseHandle(ac.closed_ev);
+
+    /* L2: DevCreateObjectQueryFromId early invalid-id zeroes *devquery */
+    hq = (HANDLE)(uintptr_t)0x1;
+    CHECK(pCreateQId(3, NULL, 0, 0, NULL, 0, NULL, test_dq_callback, &st, &hq) == E_INVALIDARG && hq == NULL,
+          "L2: DevCreateObjectQueryFromId null id zeroes out");
+
+    /* SwDevice* lifecycle + M5 initial props & bad interface prop rollback */
     typedef HRESULT (WINAPI *sw_create_t)(const WCHAR *, const WCHAR *, const void *, ULONG, const DQ_PROPERTY *, void *, void *, HANDLE *);
     typedef void (WINAPI *sw_close_t)(HANDLE);
     typedef HRESULT (WINAPI *sw_getl_t)(HANDLE, DWORD *);
@@ -220,11 +308,23 @@ static void test_cfgmgr32(void)
 
     DWORD fake_ci = 64;
     HANDLE hsw = NULL;
-    CHECK(pSwCreate(L"TTENUM", L"HTREE\\ROOT\\0", &fake_ci, 0, NULL, NULL, NULL, &hsw) == S_OK && hsw != NULL, "SwDeviceCreate");
+    struct sw_cb_cap swcap = {};
+    CHECK(pSwCreate(L"TTENUM", L"HTREE\\ROOT\\0", &fake_ci, 1, &prop, (void *)test_sw_create_cb, &swcap, &hsw) == S_OK && hsw != NULL, "SwDeviceCreate with initial prop");
     if (hsw) {
+        ULONG swplen = 0; const DQ_PROPERTY *swpout = NULL;
+        CHECK(swcap.inst_id[0] != 0 && pGetP(3, swcap.inst_id, 2, 0, NULL, &swplen, &swpout) == S_OK &&
+              pFindP(&test_key, 0, NULL, swplen, swpout) != NULL, "M5: SwDeviceCreate stored initial prop");
+        if (swpout) pFreeP(swplen, swpout);
         DWORD lt = 99;
         CHECK(pSwGetL(hsw, &lt) == S_OK && lt == 0, "SwDeviceGetLifetime default");
         CHECK(pSwSetL(hsw, 1) == S_OK && pSwGetL(hsw, &lt) == S_OK && lt == 1, "SwDeviceSetLifetime roundtrip");
+        /* M5: Bad property pointer on SwDeviceInterfaceRegister must fail cleanly */
+        DQ_PROPERTY bad_prop = prop;
+        bad_prop.Buffer = (void *)(uintptr_t)0x1234;
+        bad_prop.BufferSize = 16;
+        WCHAR *bad_ifid = (WCHAR *)(uintptr_t)0x1;
+        CHECK(pSwReg(hsw, &test_key.fmtid, L"badref", 1, &bad_prop, TRUE, &bad_ifid) == E_INVALIDARG && bad_ifid == NULL,
+              "M5: SwDeviceInterfaceRegister rejects bad prop");
         WCHAR *ifid = NULL;
         CHECK(pSwReg(hsw, &test_key.fmtid, L"ref1", 0, NULL, TRUE, &ifid) == S_OK && ifid != NULL, "SwDeviceInterfaceRegister");
         if (ifid) pSwFree(ifid);
@@ -476,6 +576,14 @@ static void test_slc_sppc(void)
     static const GUID win_app = { 0x55c92734u, 0xd682u, 0x4d71u, { 0x98, 0x3e, 0xd6, 0xec, 0x3f, 0x16, 0x05, 0x9f } };
     DWORD gs = 99;
     CHECK(pGenLoc(&win_app, &gs, NULL) == S_OK && gs == 0 /* IS_GENUINE */, "SLpGetGenuineLocal");
+
+    /* H2: SLpGetGenuineBlob with non-NULL unmapped pbChallenge and cbChallenge == 0 must not dereference pbChallenge */
+    typedef HRESULT (WINAPI *gen_blob_t)(const GUID *, DWORD, const BYTE *, UINT, UINT *, BYTE **);
+    gen_blob_t pGenBlob = (gen_blob_t)GetProcAddress(hslc, "SLpGetGenuineBlob");
+    UINT bcb = 0; BYTE *bptr = NULL;
+    CHECK(pGenBlob(&win_app, 0, (const BYTE *)(uintptr_t)0x1234, 0, &bcb, &bptr) == S_OK && bcb == 32 && bptr != NULL,
+          "H2: SLpGetGenuineBlob cbChallenge==0 safe with bad pointer");
+    if (bptr) LocalFree(bptr);
 }
 
 /* ---- 8. wintrust.dll ---- */
@@ -533,6 +641,68 @@ static void test_wintrust(void)
     CHECK(pEnc2(1 /* X509_ASN_ENCODING */, NULL, &cm2_in, der, &dlen) && dlen > 0, "WVTAsn1CatMemberInfo2Encode");
     DWORD olen = sizeof(cm2_out);
     CHECK(pDec2(1, NULL, der, dlen, 0, &cm2_out, &olen) && cm2_out.v1 == 1 && cm2_out.v2 == 2, "WVTAsn1CatMemberInfo2Decode");
+
+    /* M4: trailing element inside SEQUENCE must fail CatMemberInfo2Decode */
+    BYTE bad_cm2[] = { 0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03 };
+    olen = sizeof(cm2_out);
+    CHECK(!pDec2(1, NULL, bad_cm2, sizeof(bad_cm2), 0, &cm2_out, &olen), "M4: CatMemberInfo2Decode rejects extra element");
+
+    /* H5: WVTAsn1SpcStatementTypeEncode/Decode real DER OIDs */
+    enc_t pEncSt = (enc_t)GetProcAddress(h, "WVTAsn1SpcStatementTypeEncode");
+    dec_t pDecSt = (dec_t)GetProcAddress(h, "WVTAsn1SpcStatementTypeDecode");
+    char *st_oids[1] = { "1.3.6.1.4.1.311.2.1.21" };
+    struct { DWORD cKeyPurposeId; char **rgpszQuotedPurposeId; } st_in = { 1, st_oids };
+    BYTE st_der[64] = {}; DWORD st_dlen = sizeof(st_der);
+    CHECK(pEncSt(1, NULL, &st_in, st_der, &st_dlen) && st_dlen > 4 && st_der[0] == 0x30 && st_der[2] == 0x06 && st_der[4] == 0x2B,
+          "H5: SpcStatementTypeEncode real DER OID (tag=0x%02x first=0x%02x)", st_der[2], st_der[4]);
+    BYTE st_out_buf[128] = {}; DWORD st_olen = sizeof(st_out_buf);
+    CHECK(pDecSt(1, NULL, st_der, st_dlen, 0, st_out_buf, &st_olen), "H5: SpcStatementTypeDecode");
+    {
+        struct { DWORD cKeyPurposeId; char **rgpszQuotedPurposeId; } *st_out = (void *)st_out_buf;
+        CHECK(st_out->cKeyPurposeId == 1 && st_out->rgpszQuotedPurposeId &&
+              strcmp(st_out->rgpszQuotedPurposeId[0], "1.3.6.1.4.1.311.2.1.21") == 0,
+              "H5: SpcStatementTypeDecode OID roundtrip");
+    }
+
+    /* M4: SEALING_SIGNATURE_ATTRIBUTE & SEALING_TIMESTAMP_ATTRIBUTE roundtrip */
+    enc_t pEncSealSig = (enc_t)GetProcAddress(h, "WVTAsn1SealingSignatureAttributeEncode");
+    dec_t pDecSealSig = (dec_t)GetProcAddress(h, "WVTAsn1SealingSignatureAttributeDecode");
+    enc_t pEncSealTs = (enc_t)GetProcAddress(h, "WVTAsn1SealingTimestampAttributeEncode");
+    dec_t pDecSealTs = (dec_t)GetProcAddress(h, "WVTAsn1SealingTimestampAttributeDecode");
+    typedef struct { DWORD cbData; BYTE *pbData; } TT_BLOB;
+    typedef struct { ULONG version; ULONG signerIndex; struct { char *pszObjId; TT_BLOB Parameters; } signatureAlgorithm; TT_BLOB encryptedDigest; } TT_SEAL_SIG;
+    typedef struct { ULONG version; ULONG signerIndex; TT_BLOB sealTimeStampToken; } TT_SEAL_TS;
+    BYTE seal_dig[4] = { 0xAA, 0xBB, 0xCC, 0xDD };
+    TT_SEAL_SIG ssig_in = { 1, 2, { "1.2.840.113549.1.1.11", { 0, NULL } }, { 4, seal_dig } };
+    BYTE ssig_der[128] = {}; DWORD ssig_dlen = sizeof(ssig_der);
+    CHECK(pEncSealSig(1, NULL, &ssig_in, ssig_der, &ssig_dlen) && ssig_dlen > 8, "M4: SealingSignatureEncode");
+    BYTE ssig_out_buf[256] = {}; DWORD ssig_olen = sizeof(ssig_out_buf);
+    CHECK(pDecSealSig(1, NULL, ssig_der, ssig_dlen, 0, ssig_out_buf, &ssig_olen), "M4: SealingSignatureDecode");
+    {
+        TT_SEAL_SIG *so = (TT_SEAL_SIG *)ssig_out_buf;
+        CHECK(so->version == 1 && so->signerIndex == 2 && so->signatureAlgorithm.pszObjId &&
+              strcmp(so->signatureAlgorithm.pszObjId, "1.2.840.113549.1.1.11") == 0 &&
+              so->encryptedDigest.cbData == 4 && memcmp(so->encryptedDigest.pbData, seal_dig, 4) == 0,
+              "M4: SealingSignature roundtrip");
+    }
+    BYTE seal_tok[3] = { 0x11, 0x22, 0x33 };
+    TT_SEAL_TS sts_in = { 1, 3, { 3, seal_tok } };
+    BYTE sts_der[64] = {}; DWORD sts_dlen = sizeof(sts_der);
+    CHECK(pEncSealTs(1, NULL, &sts_in, sts_der, &sts_dlen) && sts_dlen > 4, "M4: SealingTimestampEncode");
+    BYTE sts_out_buf[128] = {}; DWORD sts_olen = sizeof(sts_out_buf);
+    CHECK(pDecSealTs(1, NULL, sts_der, sts_dlen, 0, sts_out_buf, &sts_olen), "M4: SealingTimestampDecode");
+    {
+        TT_SEAL_TS *to = (TT_SEAL_TS *)sts_out_buf;
+        CHECK(to->version == 1 && to->signerIndex == 3 && to->sealTimeStampToken.cbData == 3 &&
+              memcmp(to->sealTimeStampToken.pbData, seal_tok, 3) == 0, "M4: SealingTimestamp roundtrip");
+    }
+
+    /* H6: TrustOpenStores i386 multiplication overflow check */
+    typedef BOOL (WINAPI *open_st_t)(void *, DWORD *, void **, DWORD);
+    open_st_t pOpenSt = (open_st_t)GetProcAddress(h, "TrustOpenStores");
+    void *dummy_store_slot = NULL;
+    DWORD huge_stores = 0x40000001u;
+    CHECK(!pOpenSt(NULL, &huge_stores, &dummy_store_slot, 0), "H6: TrustOpenStores rejects wrapped store count");
 
     DWORD wf = 99;
     CHECK(pSipW(&wf) && wf == 0, "CryptSIPGetRegWorkingFlags");
@@ -696,11 +866,27 @@ static void test_authz(void)
         HANDLE ctx = NULL, ctx2 = NULL, ctx3 = NULL;
         CHECK(pInitSid(0, user_sid, rm, NULL, id1, NULL, &ctx) && ctx != NULL, "AuthzInitializeContextFromSid");
         if (ctx) {
+            BYTE restr_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0 }; /* S-1-5-12 */
             SID_AND_ATTRIBUTES sa = { extra_sid, 4 /* SE_GROUP_ENABLED */ };
-            CHECK(pAddSids(ctx, &sa, 1, NULL, 0, &ctx2) && ctx2 != NULL, "AuthzAddSidsToContext");
+            SID_AND_ATTRIBUTES rsa = { restr_sid, 4 /* SE_GROUP_ENABLED */ };
+            CHECK(pAddSids(ctx, &sa, 1, &rsa, 1, &ctx2) && ctx2 != NULL, "AuthzAddSidsToContext");
             if (ctx2) {
                 BOOL member = FALSE;
                 CHECK(pChkMem(ctx2, extra_sid, 0, &member) && member == TRUE, "AuthziCheckContextMembership");
+                /* M6: RestrictedSids (class 3) tracked separately from GroupsSids (class 2) */
+                DWORD rsz = 0; BYTE rbuf[128] = {};
+                CHECK(pGetInfo(ctx2, 3 /* RestrictedSids */, sizeof(rbuf), &rsz, rbuf) && *(DWORD *)rbuf == 1,
+                      "M6: AuthzContextInfoRestrictedSids count=%lu", *(DWORD *)rbuf);
+                DWORD gsz = 0; BYTE gbuf[256] = {};
+                CHECK(pGetInfo(ctx2, 2 /* GroupsSids */, sizeof(gbuf), &gsz, gbuf), "M6: AuthzContextInfoGroupsSids");
+                {
+                    TOKEN_GROUPS *tg = (TOKEN_GROUPS *)gbuf;
+                    int has_restr_in_groups = 0;
+                    for (DWORD gi = 0; gi < tg->GroupCount; gi++) {
+                        if (EqualSid(tg->Groups[gi].Sid, restr_sid)) has_restr_in_groups = 1;
+                    }
+                    CHECK(has_restr_in_groups == 0, "M6: restricted SID not mixed into GroupsSids");
+                }
                 DWORD req_sz = 0;
                 CHECK(!pGetInfo(ctx2, 1 /* UserSid */, 0, &req_sz, NULL) &&
                       GetLastError() == ERROR_INSUFFICIENT_BUFFER && req_sz >= sizeof(SID_AND_ATTRIBUTES) + 12,
@@ -736,6 +922,46 @@ static void test_authz(void)
     void *ap = NULL;
     CHECK(pAllocAp(&ap, 2) && ap != NULL, "AuthziAllocateAuditParams");
     if (ap) CHECK(pFreeAp(ap), "AuthziFreeAuditParams");
+
+    /* H3 + H4: AUTHZ_SOURCE_SCHEMA_REGISTRATION stride (80B x64 / 40B i386) + case-insensitive Uninstall */
+    typedef struct { WCHAR *szObjectTypeName; DWORD dwOffset; } TT_OBJ_TYPE_OFF;
+    typedef struct {
+        DWORD dwFlags;
+        WCHAR *szEventSourceName;
+        WCHAR *szEventMessageFile;
+        WCHAR *szEventSourceXmlSchemaFile;
+        WCHAR *szEventAccessStringsFile;
+        WCHAR *szExecutableImagePath;
+        void  *pProviderGuid;
+        DWORD  dwObjectTypeNameCount;
+        TT_OBJ_TYPE_OFF ObjectTypeNames[1];
+    } TT_AUTHZ_SRC_REG;
+    typedef BOOL (WINAPI *inst_src_t)(DWORD, TT_AUTHZ_SRC_REG *);
+    typedef BOOL (WINAPI *uninst_src_t)(DWORD, LPCWSTR);
+    typedef BOOL (WINAPI *enum_src_t)(DWORD, TT_AUTHZ_SRC_REG *, DWORD *, DWORD *);
+    inst_src_t pInstSrc = (inst_src_t)GetProcAddress(h, "AuthzInstallSecurityEventSource");
+    uninst_src_t pUninstSrc = (uninst_src_t)GetProcAddress(h, "AuthzUninstallSecurityEventSource");
+    enum_src_t pEnumSrc = (enum_src_t)GetProcAddress(h, "AuthzEnumerateSecurityEventSources");
+    TT_AUTHZ_SRC_REG reg1 = {}, reg2 = {};
+    reg1.szEventSourceName = L"MyAppAuditOne";
+    reg2.szEventSourceName = L"MyAppAuditTwo";
+    CHECK(pInstSrc(0, &reg1) && pInstSrc(0, &reg2), "H3+H4: Install mixed-case event sources");
+    DWORD scnt = 0, slen = 0;
+    CHECK(!pEnumSrc(0, NULL, &scnt, &slen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && scnt >= 2 && slen >= 2 * sizeof(TT_AUTHZ_SRC_REG),
+          "H3: EnumerateSecurityEventSources size query cnt=%lu len=%lu", scnt, slen);
+    BYTE *ebuf = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, slen);
+    if (ebuf) {
+        CHECK(pEnumSrc(0, (TT_AUTHZ_SRC_REG *)ebuf, &scnt, &slen) && scnt >= 2, "H3: EnumerateSecurityEventSources fill");
+        TT_AUTHZ_SRC_REG *arr = (TT_AUTHZ_SRC_REG *)ebuf;
+        int saw1 = 0, saw2 = 0;
+        for (DWORD i = 0; i < scnt; i++) {
+            if (arr[i].szEventSourceName && wcscmp(arr[i].szEventSourceName, L"MyAppAuditOne") == 0) saw1 = 1;
+            if (arr[i].szEventSourceName && wcscmp(arr[i].szEventSourceName, L"MyAppAuditTwo") == 0) saw2 = 1;
+        }
+        CHECK(saw1 && saw2, "H3: EnumerateSecurityEventSources stride & strings intact (saw1=%d saw2=%d)", saw1, saw2);
+        HeapFree(GetProcessHeap(), 0, ebuf);
+    }
+    CHECK(pUninstSrc(0, L"myappauditone") && pUninstSrc(0, L"MyAppAuditTwo"), "H4: case-insensitive UninstallSecurityEventSource");
 }
 
 int main(void)

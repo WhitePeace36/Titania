@@ -19,7 +19,6 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#include <unordered_map>
 
 extern char **environ;
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -3856,16 +3855,33 @@ static WINAPI HRESULT tt_CreateStdAccessibleProxyW(HWND hwnd, const WCHAR *pClas
     return tt_CreateStdAccessibleObject(hwnd, idObject, riid, ppvObject);
 }
 
+struct acc_util_entry {
+    HWND hwnd;
+    tt_window *win;
+    DWORD state;
+};
 static pthread_mutex_t acc_util_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uintptr_t, DWORD> acc_util_state;
+static std::vector<acc_util_entry> acc_util_state;
 
 static WINAPI HRESULT tt_AccSetRunningUtilityState(HWND hwndApp, DWORD dwUtilityStateMask, DWORD dwUtilityState)
 {
-    if (!hwndApp || !tt_window_get(hwndApp)) return E_INVALIDARG_;
+    tt_window *w = hwndApp ? tt_window_get(hwndApp) : nullptr;
+    if (!w) return E_INVALIDARG_;
     if (dwUtilityStateMask & ~0x3u) return E_INVALIDARG_; /* ANRUS_ON_SCREEN_KEYBOARD_ACTIVE | ANRUS_TOUCH_MODIFICATION_ACTIVE */
     pthread_mutex_lock(&acc_util_lock);
-    DWORD &st = acc_util_state[(uintptr_t)hwndApp];
-    st = (st & ~dwUtilityStateMask) | (dwUtilityState & dwUtilityStateMask);
+    bool found = false;
+    for (size_t i = 0; i < acc_util_state.size();) {
+        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) {
+            acc_util_state.erase(acc_util_state.begin() + (long)i);
+            continue;
+        }
+        if (acc_util_state[i].hwnd == hwndApp && acc_util_state[i].win == w) {
+            acc_util_state[i].state = (acc_util_state[i].state & ~dwUtilityStateMask) | (dwUtilityState & dwUtilityStateMask);
+            found = true;
+        }
+        i++;
+    }
+    if (!found) acc_util_state.push_back(acc_util_entry{ hwndApp, w, dwUtilityState & dwUtilityStateMask });
     pthread_mutex_unlock(&acc_util_lock);
     return S_OK;
 }
@@ -3874,10 +3890,18 @@ static WINAPI HRESULT tt_AccGetRunningUtilityState(HWND hwndApp, DWORD dwUtility
 {
     if (!pdwUtilityState || !tt_mem_writable(pdwUtilityState, sizeof *pdwUtilityState)) return E_INVALIDARG_;
     *pdwUtilityState = 0;
-    if (!hwndApp || !tt_window_get(hwndApp)) return E_INVALIDARG_;
+    tt_window *w = hwndApp ? tt_window_get(hwndApp) : nullptr;
+    if (!w) return E_INVALIDARG_;
     pthread_mutex_lock(&acc_util_lock);
-    auto it = acc_util_state.find((uintptr_t)hwndApp);
-    DWORD st = (it != acc_util_state.end()) ? it->second : 0;
+    DWORD st = 0;
+    for (size_t i = 0; i < acc_util_state.size();) {
+        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) {
+            acc_util_state.erase(acc_util_state.begin() + (long)i);
+            continue;
+        }
+        if (acc_util_state[i].hwnd == hwndApp && acc_util_state[i].win == w) st = acc_util_state[i].state;
+        i++;
+    }
     pthread_mutex_unlock(&acc_util_lock);
     *pdwUtilityState = st & dwUtilityStateMask;
     return S_OK;

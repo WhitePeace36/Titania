@@ -1776,6 +1776,8 @@ static WINAPI HRESULT tt_SLGetInstalledSAMLicenseApplications(UINT *pnReturnedAp
     if (!pnReturnedAppIds || !ppReturnedAppIds) return E_INVALIDARG;
     if (!tt_mem_writable(pnReturnedAppIds, sizeof(UINT)) || !tt_mem_writable(ppReturnedAppIds, sizeof(SLID *)))
         return E_POINTER;
+    store_u32(pnReturnedAppIds, 0);
+    store_ptr(ppReturnedAppIds, nullptr);
 
     std::vector<SLID> ids;
     pthread_mutex_lock(&sl_lock);
@@ -1783,11 +1785,8 @@ static WINAPI HRESULT tt_SLGetInstalledSAMLicenseApplications(UINT *pnReturnedAp
     for (const auto &kv : sl_sam_licenses) ids.push_back(kv.first);
     pthread_mutex_unlock(&sl_lock);
 
-    if (ids.empty()) {
-        store_u32(pnReturnedAppIds, 0);
-        store_ptr(ppReturnedAppIds, nullptr);
-        return S_OK;
-    }
+    if (ids.empty()) return S_OK;
+    if (ids.size() > (size_t)(SL_MAX_BLOB_BYTES / sizeof(SLID))) return E_OUTOFMEMORY;
     UINT bytes = (UINT)(ids.size() * sizeof(SLID));
     BYTE *buf = nullptr;
     UINT out_bytes = 0;
@@ -1886,8 +1885,9 @@ static WINAPI HRESULT tt_SLpGetGenuineBlob(const SLID *pAppId, DWORD dwFlags, co
     }
     BYTE blob[32] = {};
     SLID g1 = sl_derive_guid(0x47454E424C4F4231ULL, &app_id, sizeof(app_id));
-    SLID g2 = sl_derive_guid(0x47454E424C4F4232ULL, pbChallenge ? (const void *)pbChallenge : (const void *)&app_id,
-                             pbChallenge && cbChallenge ? (cbChallenge < 64u ? cbChallenge : 64u) : sizeof(app_id));
+    SLID g2 = sl_derive_guid(0x47454E424C4F4232ULL,
+                             (pbChallenge && cbChallenge) ? (const void *)pbChallenge : (const void *)&app_id,
+                             (pbChallenge && cbChallenge) ? (cbChallenge < 64u ? cbChallenge : 64u) : sizeof(app_id));
     memcpy(blob, &g1, 16);
     memcpy(blob + 16, &g2, 16);
     return sl_return_blob(SL_DATA_BINARY, blob, sizeof(blob), nullptr, pcbBlob, ppbBlob);

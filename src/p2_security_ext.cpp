@@ -150,6 +150,11 @@ struct AUTHZ_ACCESS_REPLY_ {
     DWORD *Error;
 };
 
+struct AUTHZ_REGISTRATION_OBJECT_TYPE_NAME_OFFSET_ {
+    WCHAR *szObjectTypeName;
+    DWORD  dwOffset;
+};
+
 struct AUTHZ_SOURCE_SCHEMA_REGISTRATION_ {
     DWORD  dwFlags;
     WCHAR *szEventSourceName;
@@ -159,7 +164,13 @@ struct AUTHZ_SOURCE_SCHEMA_REGISTRATION_ {
     WCHAR *szExecutableImagePath;
     void  *pProviderGuid;
     DWORD  dwObjectTypeNameCount;
+    AUTHZ_REGISTRATION_OBJECT_TYPE_NAME_OFFSET_ ObjectTypeNames[1];
 };
+#ifdef __x86_64__
+static_assert(sizeof(AUTHZ_SOURCE_SCHEMA_REGISTRATION_) == 80, "AUTHZ_SOURCE_SCHEMA_REGISTRATION x64 size");
+#else
+static_assert(sizeof(AUTHZ_SOURCE_SCHEMA_REGISTRATION_) == 40, "AUTHZ_SOURCE_SCHEMA_REGISTRATION i386 size");
+#endif
 
 struct AuthzRM {
     DWORD flags = 0;
@@ -180,6 +191,7 @@ struct AuthzClientCtx {
     PFN_AUTHZ_FREE_DYNAMIC_GROUPS_  free_groups_cb = nullptr;
     std::vector<BYTE> user_sid;
     std::vector<AuthzSidEntry> groups;
+    std::vector<AuthzSidEntry> restricted_sids;
     SID_AND_ATTRIBUTES_A_ *dyn_groups_ptr = nullptr;
     SID_AND_ATTRIBUTES_A_ *dyn_restricted_ptr = nullptr;
     LUID_AUTHZ_ id{};
@@ -344,6 +356,7 @@ static WINAPI BOOL tt_AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_
         return FALSE;
     }
     std::string key = u16_to_utf8(name);
+    for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
     std::lock_guard<std::mutex> lk(st.mu);
     st.event_sources[key] = std::move(name);
@@ -715,20 +728,21 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
         return FALSE;
     }
 
-    std::vector<AuthzSidEntry> added;
+    std::vector<AuthzSidEntry> added_groups;
     for (DWORD i = 0; i < sid_count; i++) {
         SID_AND_ATTRIBUTES_A_ sa{};
         memcpy(&sa, &sids[i], sizeof(sa));
         std::vector<BYTE> b;
         if (!copy_sid_bytes(sa.Sid, b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        added.push_back({ std::move(b), sa.Attributes ? sa.Attributes : SE_GROUP_ENABLED_ });
+        added_groups.push_back({ std::move(b), sa.Attributes ? sa.Attributes : SE_GROUP_ENABLED_ });
     }
+    std::vector<AuthzSidEntry> added_restricted;
     for (DWORD i = 0; i < restricted_count; i++) {
         SID_AND_ATTRIBUTES_A_ sa{};
         memcpy(&sa, &restricted_sids[i], sizeof(sa));
         std::vector<BYTE> b;
         if (!copy_sid_bytes(sa.Sid, b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        added.push_back({ std::move(b), sa.Attributes | SE_GROUP_USE_FOR_DENY_ONLY_ });
+        added_restricted.push_back({ std::move(b), sa.Attributes ? sa.Attributes : SE_GROUP_ENABLED_ });
     }
 
     auto &st = authz_state();
@@ -739,7 +753,8 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
     AuthzClientCtx nc = it->second;
     nc.dyn_groups_ptr = nullptr;
     nc.dyn_restricted_ptr = nullptr;
-    for (auto &e : added) nc.groups.push_back(std::move(e));
+    for (auto &e : added_groups) nc.groups.push_back(std::move(e));
+    for (auto &e : added_restricted) nc.restricted_sids.push_back(std::move(e));
     HANDLE h = (HANDLE)(st.next_id++);
     st.ctxs[h] = std::move(nc);
     *new_context = h;
@@ -864,32 +879,33 @@ static WINAPI BOOL tt_AuthzGetInformationFromContext(HANDLE client_context, DWOR
         if (!ctx.user_sid.empty()) memcpy(dst + sizeof(SID_AND_ATTRIBUTES_A_), ctx.user_sid.data(), ctx.user_sid.size());
         return TRUE;
     }
-    case 2: { /* AuthzContextInfoGroupsSids -> TOKEN_GROUPS { DWORD GroupCount; SID_AND_ATTRIBUTES Groups[]; } + SIDs */
+    case 2:   /* AuthzContextInfoGroupsSids -> TOKEN_GROUPS */
+    case 3: { /* AuthzContextInfoRestrictedSids -> TOKEN_GROUPS */
+        const auto &vec = (info_class == 2) ? ctx.groups : ctx.restricted_sids;
         size_t hdr = sizeof(DWORD) + (sizeof(void *) == 8 ? 4 : 0); /* natural alignment of SID_AND_ATTRIBUTES_A_ */
-        size_t arr = ctx.groups.size() * sizeof(SID_AND_ATTRIBUTES_A_);
+        size_t arr = vec.size() * sizeof(SID_AND_ATTRIBUTES_A_);
         size_t sids_sz = 0;
-        for (const auto &g : ctx.groups) sids_sz += g.sid.size();
+        for (const auto &g : vec) sids_sz += g.sid.size();
         DWORD need = (DWORD)(hdr + arr + sids_sz);
         *size_required = need;
         if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         BYTE *dst = (BYTE *)buffer;
         memset(dst, 0, need);
-        DWORD cnt = (DWORD)ctx.groups.size();
+        DWORD cnt = (DWORD)vec.size();
         memcpy(dst, &cnt, sizeof(cnt));
         BYTE *sid_cur = dst + hdr + arr;
-        for (size_t i = 0; i < ctx.groups.size(); i++) {
+        for (size_t i = 0; i < vec.size(); i++) {
             SID_AND_ATTRIBUTES_A_ sa{};
             sa.Sid = sid_cur;
-            sa.Attributes = ctx.groups[i].attrs;
+            sa.Attributes = vec[i].attrs;
             memcpy(dst + hdr + i * sizeof(SID_AND_ATTRIBUTES_A_), &sa, sizeof(sa));
-            if (!ctx.groups[i].sid.empty()) {
-                memcpy(sid_cur, ctx.groups[i].sid.data(), ctx.groups[i].sid.size());
-                sid_cur += ctx.groups[i].sid.size();
+            if (!vec[i].sid.empty()) {
+                memcpy(sid_cur, vec[i].sid.data(), vec[i].sid.size());
+                sid_cur += vec[i].sid.size();
             }
         }
         return TRUE;
     }
-    case 3:   /* AuthzContextInfoRestrictedSids */
     case 4: { /* AuthzContextInfoPrivileges */
         DWORD need = sizeof(DWORD);
         *size_required = need;
@@ -1061,7 +1077,9 @@ static WINAPI BOOL tt_AuthzEnumerateSecurityEventSources(DWORD flags, AUTHZ_SOUR
         WCHAR *dst = (WCHAR *)str_cur;
         memcpy(dst, names[i].data(), names[i].size() * sizeof(WCHAR));
         dst[names[i].size()] = 0;
-        buffer[i].szEventSourceName = dst;
+        AUTHZ_SOURCE_SCHEMA_REGISTRATION_ reg{};
+        reg.szEventSourceName = dst;
+        memcpy((BYTE *)buffer + i * sizeof(AUTHZ_SOURCE_SCHEMA_REGISTRATION_), &reg, sizeof(reg));
         str_cur += (names[i].size() + 1) * sizeof(WCHAR);
     }
     return TRUE;

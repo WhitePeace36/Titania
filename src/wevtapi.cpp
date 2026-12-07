@@ -1783,6 +1783,10 @@ struct EvtObj {
     /* Event */
     EvtEventData ev_data;
 
+    /* ObjectArray stored properties: key = ((uint64_t)array_index << 32) | prop_id */
+    std::unordered_map<uint64_t, evt_variant> obj_array_props;
+    std::unordered_map<uint64_t, std::u16string> obj_array_strs;
+
     explicit EvtObj(EvtKind k) : kind(k) {}
     ~EvtObj() { pthread_mutex_destroy(&lock); }
 };
@@ -3578,15 +3582,41 @@ static WINAPI BOOL tt_EvtGetObjectArrayProperty(HANDLE object_array, DWORD prop_
     }
     pthread_mutex_lock(&obj->lock);
     size_t n = obj->items.size();
+    uint64_t k = ((uint64_t)array_index << 32) | prop_id;
+    bool has_prop = false;
+    bool has_str = false;
+    evt_variant stored{};
+    std::u16string stored_str;
+    if (array_index < n) {
+        auto sit = obj->obj_array_strs.find(k);
+        if (sit != obj->obj_array_strs.end()) {
+            stored_str = sit->second;
+            has_str = true;
+        } else {
+            auto pit = obj->obj_array_props.find(k);
+            if (pit != obj->obj_array_props.end()) {
+                stored = pit->second;
+                has_prop = true;
+            }
+        }
+    }
     pthread_mutex_unlock(&obj->lock);
     if (array_index >= n) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    evt_variant v = {};
-    v.Type = EVT_VAR_TYPE_NULL;
     DWORD err = 0;
-    if (!write_variant_scalar(v, buf_size, buf, buf_used, &err)) {
+    bool ok = false;
+    if (has_str) {
+        ok = write_variant_string(stored_str, false, buf_size, buf, buf_used, &err);
+    } else if (has_prop) {
+        ok = write_variant_scalar(stored, buf_size, buf, buf_used, &err);
+    } else {
+        evt_variant v = {};
+        v.Type = EVT_VAR_TYPE_NULL;
+        ok = write_variant_scalar(v, buf_size, buf, buf_used, &err);
+    }
+    if (!ok) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -3753,7 +3783,6 @@ static WINAPI BOOL tt_EvtGetEventMetadataProperty(HANDLE event_meta, DWORD prop_
 static WINAPI BOOL tt_EvtSetObjectArrayProperty(HANDLE object_array, DWORD prop_id, DWORD array_index,
                                                 DWORD flags, evt_variant *prop_val)
 {
-    (void)prop_id;
     if (flags != 0 || !prop_val) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3762,6 +3791,17 @@ static WINAPI BOOL tt_EvtSetObjectArrayProperty(HANDLE object_array, DWORD prop_
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    evt_variant v{};
+    memcpy(&v, prop_val, sizeof(v));
+    bool is_str = (v.Type == EVT_VAR_TYPE_STRING);
+    std::u16string s;
+    if (is_str && v.StringVal) {
+        DWORD err = 0;
+        if (!read_guest_wstr(v.StringVal, 4096, s, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
+        }
+    }
     auto obj = get_handle(object_array);
     if (!obj || obj->kind != EvtKind::ObjectArray) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -3769,6 +3809,16 @@ static WINAPI BOOL tt_EvtSetObjectArrayProperty(HANDLE object_array, DWORD prop_
     }
     pthread_mutex_lock(&obj->lock);
     size_t n = obj->items.size();
+    if (array_index < n) {
+        uint64_t k = ((uint64_t)array_index << 32) | prop_id;
+        if (is_str) {
+            obj->obj_array_props.erase(k);
+            obj->obj_array_strs[k] = std::move(s);
+        } else {
+            obj->obj_array_strs.erase(k);
+            obj->obj_array_props[k] = v;
+        }
+    }
     pthread_mutex_unlock(&obj->lock);
     if (array_index >= n) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3847,7 +3897,7 @@ static WINAPI BOOL tt_EvtIntGetClassicLogDisplayName(HANDLE session, const WCHAR
     return TRUE;
 }
 
-static CDECL BOOL tt_EvtIntRenderResourceEventTemplate(void)
+static WINAPI BOOL tt_EvtIntRenderResourceEventTemplate(void)
 {
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
