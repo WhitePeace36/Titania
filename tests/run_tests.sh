@@ -1793,6 +1793,7 @@ run "hardening_ovf_lp64_478 (i386/x64 mul/add/signed overflow & LP64 ABI hardeni
 run "wine_impl_storage_icu_wsock_475 (windows.storage 82/82 + WinRT streams, icu/icuuc/icuin +18, wsock32 +17 + RNR, shell32 +3, winusb/winmm/advpack stub burn)" "WINE_IMPL_475 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wine_impl_storage_icu_wsock_475.exe
 run "stub_burn_476 (74 burned stubs across 18 DLLs + olecli32 56/56, olesvr32 12/12, wintypes 8/8, urlmon 88/88 EAT & functional parity)" "STUB_BURN_476 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania stub_burn_476.exe
 run "setupapi_and_stubs_477 (setupapi.dll 617/617 Wine .spec EAT closure, SetupDi*/DriverStore*/CM_*/pSetup*, non-stub CheckSignatureInFile/SystemFunction035/Win31/NotifyBootConfigStatus/_CorImageUnloading, msacm32!acmMessage32)" "SETUPAPI_AND_STUBS_477 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania setupapi_and_stubs_477.exe
+run "netapi_final_sparse_eat_479 (netapi32 300/300, wkscli 23/23, netutils 22/22 isolated PE EATs + mscms!SpoolerCopyFileEvent)" "NETAPI_FINAL_SPARSE_EAT_479 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania netapi_final_sparse_eat_479.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

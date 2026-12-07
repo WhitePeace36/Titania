@@ -455,7 +455,6 @@ static bool sspi_name(const char *n)
 }
 static bool wts_name(const char *n) { return !strncmp(n, "WTS", 3); }
 static bool dsrole_name(const char *n) { return !strncmp(n, "DsRole", 6); }
-static bool netapi_name(const char *n) { return !strncmp(n, "Net", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 static bool icmp_name(const char *n) { return !strncmp(n, "Icmp", 4); }
 static bool normaliz_name(const char *n)
 {
@@ -644,8 +643,6 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
         fn("kernel32", sspi_name);
     else if (!strcmp(lname, "wtsapi32")) fn("kernel32", wts_name);
     else if (!strcmp(lname, "dsrole")) fn("kernel32", dsrole_name);
-    else if (!strcmp(lname, "netapi32")) { fn("kernel32", netapi_name); fn("kernel32", dsrole_name); }
-    else if (!strcmp(lname, "netutils") || !strcmp(lname, "wkscli")) { fn("netapi32", netapi_name); fn("kernel32", netapi_name); }
     else if (!strcmp(lname, "icmp")) fn("iphlpapi", icmp_name);
     else if (!strcmp(lname, "imagehlp")) fn("dbghelp", nullptr);
     else if (!strcmp(lname, "normaliz")) fn("kernel32", normaliz_name);

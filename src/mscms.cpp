@@ -2684,10 +2684,61 @@ static WINAPI DWORD tt_GenerateCopyFilePaths(LPCWSTR printer, LPCWSTR color_dir,
     return ERROR_SUCCESS;
 }
 
+constexpr DWORD COPYFILE_EVENT_SET_PRINTER_DATAEX_        = 1u;
+constexpr DWORD COPYFILE_EVENT_DELETE_PRINTER_            = 2u;
+constexpr DWORD COPYFILE_EVENT_ADD_PRINTER_CONNECTION_    = 3u;
+constexpr DWORD COPYFILE_EVENT_DELETE_PRINTER_CONNECTION_ = 4u;
+constexpr DWORD COPYFILE_EVENT_FILES_CHANGED_             = 5u;
+
 static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD event)
 {
-    (void)printer; (void)key; (void)event;
-    return TRUE;
+    size_t plen = 0;
+    if (!printer || !tt_safe_wcsnlen(printer, 32768, &plen) || plen == 0 || plen >= 32768) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (key) {
+        size_t klen = 0;
+        if (!tt_safe_wcsnlen(key, 32768, &klen) || klen >= 32768) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+
+    tt::U8 up(printer);
+    std::string dkey = lower_ascii(up.c_str());
+
+    switch (event) {
+    case COPYFILE_EVENT_SET_PRINTER_DATAEX_: {
+        tt::ScopedLock lk(g_cms_lock);
+        (void)g_device_profiles[dkey];
+        return TRUE;
+    }
+    case COPYFILE_EVENT_DELETE_PRINTER_:
+    case COPYFILE_EVENT_DELETE_PRINTER_CONNECTION_: {
+        tt::ScopedLock lk(g_cms_lock);
+        g_device_profiles.erase(dkey);
+        return TRUE;
+    }
+    case COPYFILE_EVENT_ADD_PRINTER_CONNECTION_: {
+        tt::ScopedLock lk(g_cms_lock);
+        (void)g_device_profiles[dkey];
+        return TRUE;
+    }
+    case COPYFILE_EVENT_FILES_CHANGED_: {
+        tt::ScopedLock lk(g_cms_lock);
+        auto it = g_device_profiles.find(dkey);
+        if (it != g_device_profiles.end()) {
+            /* Keep installed/valid associations; drop empty entries. */
+            auto &v = it->second;
+            v.erase(std::remove_if(v.begin(), v.end(), [](const std::string &s) { return s.empty(); }), v.end());
+        }
+        return TRUE;
+    }
+    default:
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 }
 
 /* ------------------------------------------------------------------ Internal / Display / ColorCpl / Dccw APIs */

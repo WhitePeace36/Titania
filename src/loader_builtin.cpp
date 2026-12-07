@@ -50,10 +50,10 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" },
-    { "userenv", "userenv" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "kernel32" },
+    { "userenv", "userenv" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
-    { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" }, { "srvcli", "srvcli" },
+    { "dsrole", "kernel32" }, { "netutils", "netutils" }, { "wkscli", "wkscli" }, { "srvcli", "srvcli" },
     { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" },

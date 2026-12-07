@@ -3570,6 +3570,8 @@ TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(AppPolicyGetProcessTerminationMethod), TT_X(AppPolicyGetThreadInitializationType), TT_X(AppPolicyGetShowDeveloperDiagnostic),
     TT_X(AppPolicyGetWindowingModel), TT_X(AppPolicyGetClrCompat), TT_X(AppPolicyGetMediaFoundationCodecLoading), TT_X(AppPolicyGetCreateFileAccess), TT_X(AppPolicyGetLifecycleManagement), TT_X(RoInitialize), TT_X(RoUninitialize),
     TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
+TT_EXPORTS("netapi32", netapi32_dsrole,
+    TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
 TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
     TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),
     TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection),
