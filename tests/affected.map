@@ -386,3 +386,5 @@ tests/p1_4_video_mf_482.c ^p1_4_video_mf_482\b
 tests/hardening_safe_cstrnlen_part2_485.c ^hardening_safe_cstrnlen_part2_485\b
 src/dshow_classes.cpp   ^(p1_4_video_dshow_483|dshow|export_parity|builtin)\b
 tests/p1_4_video_dshow_483.c ^p1_4_video_dshow_483\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|p2_ui_435|comrt|export_parity|builtin)\b
+tests/p2_1_launcher_ui_classes_484.c ^p2_1_launcher_ui_classes_484\b

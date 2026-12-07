@@ -138,6 +138,9 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "snmpapi", "snmpapi" }, { "wsnmp32", "wsnmp32" }, { "inetmib1", "inetmib1" }, { "mgmtapi", "mgmtapi" },
     { "wsdapi", "wsdapi" }, { "clusapi", "clusapi" }, { "ndfapi", "ndfapi" }, { "query", "query" },
     { "mprapi", "mprapi" }, { "msports", "msports" }, { "traffic", "traffic" },
+    /* Topic 484: P2-1 launcher UI COM satellites (all isolated) */
+    { "uianimation", "uianimation" }, { "directmanipulation", "directmanipulation" }, { "msimtf", "msimtf" },
+    { "browseui", "browseui" }, { "explorerframe", "explorerframe" }, { "thumbcache", "thumbcache" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

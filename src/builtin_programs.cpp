@@ -107,6 +107,7 @@ const char *const image_dlls[] = {
     "bluetoothapis", "bthprops.cpl", "irprops.cpl",
     "snmpapi", "wsnmp32", "inetmib1", "mgmtapi", "wsdapi",
     "clusapi", "ndfapi", "query", "mprapi", "msports", "traffic",
+    "uianimation", "directmanipulation", "msimtf", "browseui", "explorerframe", "thumbcache",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
