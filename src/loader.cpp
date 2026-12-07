@@ -2221,6 +2221,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 #endif
         __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
     }
+    extern void tt_memory_mark_builtin(void *alloc_base);
+    tt_memory_mark_builtin(m->base);
     mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
     /* the directory of the file it stands for: a 32-bit process's builtins are SysWOW64's, as Windows names them in a WOW64

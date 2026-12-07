@@ -31,6 +31,7 @@ extern bool tt_fd_path(int fd, std::string *out);
 extern NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
 extern HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name, DWORD access, bool file_map_mask);   /* file_map.cpp */
 extern HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name);   /* file_map.cpp */
+extern bool tt_unmap_view_local(const void *p, bool exact_base);              /* file_map.cpp */
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
@@ -599,11 +600,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
 NTSTATUS unmap_view(HANDLE process, void *addr)
 {
     if (NTSTATUS st = process_status(process)) return st;
-    MBI m;
-    if (!addr || !query(addr, &m) || (m.Type != MEM_MAPPED_ && m.Type != MEM_IMAGE_)) return ST_NOT_MAPPED_VIEW;   /* SEC_IMAGE views too */
-    API(uv, "kernel32", UnmapViewOfFile, BOOL (WINAPI *UnmapViewOfFile_t)(const void *));
-    KeepLastError keep;
-    return uv(m.AllocationBase) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
+    return tt_unmap_view_local(addr, false) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
 }
 /* the file a mapped address shows in /proc/self/maps, as stat() identifies it (false: not file-backed, or
  * the path no longer names that inode). stat() on both sides: btrfs reports the superblock's device in

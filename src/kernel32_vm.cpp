@@ -792,20 +792,30 @@ extern "C" int tt_vm_program_prot(const void *addr)
     return prot;
 }
 
-/* the size of the mapped view that starts at p (all its pieces, VirtualProtect may have split it);
- * false when p is not the start of a view */
-bool tt_memory_view_size(const void *p, size_t *size)
+/* Inspect the mapped view or image whose AllocationBase is exactly base (MEM_MAPPED or MEM_IMAGE).
+ * Returns true and fills *type_out / *size_out when found; false otherwise. */
+bool tt_memory_view_info(const void *base, DWORD *type_out, size_t *size_out)
 {
+    if (!base) return false;
     mem_lock_enter();
-    size_t total = 0; bool found = false;
-    for (region_node *n = region_lower_bound((const uint8_t *)p); n && n->r.alloc_base == (const uint8_t *)p; n = region_next(n))
-        if (n->r.type == 0x40000 /* MEM_MAPPED */) {
-            found = true;
-            size_t e = (size_t)(n->r.base + n->r.size - (const uint8_t *)p);
-            if (e > total) total = e;
+    const uint8_t *ab = (const uint8_t *)base;
+    size_t total = 0;
+    DWORD type = 0;
+    bool found = false;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n)) {
+        if (n->r.type != 0x40000 /* MEM_MAPPED */ && n->r.type != MEM_IMAGE) {
+            found = false;
+            break;
         }
+        if (!found) { type = n->r.type; found = true; }
+        size_t e = (size_t)(n->r.base + n->r.size - ab);
+        if (e > total) total = e;
+    }
     mem_lock_leave();
-    if (found) *size = total;
+    if (found) {
+        if (type_out) *type_out = type;
+        if (size_out) *size_out = total;
+    }
     return found;
 }
 
@@ -845,12 +855,20 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
     region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT, 0 });
     mem_lock_leave();
 }
-/* SEC_NO_CHANGE (ntdll_vm.cpp): lock page protections on every region of a mapped view */
+/* SEC_NO_CHANGE (ntdll_vm.cpp / file_map.cpp): lock page protections on every region of a mapped view */
 void tt_memory_mark_no_change(void *alloc_base)
 {
     mem_lock_enter();
     for (region_node *n = region_lower_bound((const uint8_t *)alloc_base); n && n->r.alloc_base == (uint8_t *)alloc_base; n = region_next(n))
         n->r.flags |= 1;
+    mem_lock_leave();
+}
+/* Builtin synthetic DLL image (loader.cpp): never unmapped via UnmapViewOfFile / NtUnmapViewOfSection */
+void tt_memory_mark_builtin(void *alloc_base)
+{
+    mem_lock_enter();
+    for (region_node *n = region_lower_bound((const uint8_t *)alloc_base); n && n->r.alloc_base == (uint8_t *)alloc_base; n = region_next(n))
+        n->r.flags |= 4;
     mem_lock_leave();
 }
 /* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
@@ -1254,6 +1272,73 @@ void tt_vm_unmap(void *addr, size_t size)
     vm_unmap_locked(addr, (size + 0xFFF) & ~(size_t)0xFFF);
     mem_lock_leave();
 }
+/* Atomically unregister all regions belonging to base and unmap [base, base + size). */
+void tt_memory_unregister_unmap(void *base, size_t size)
+{
+    vm_change changed_;   /* (when it returns) */
+    mem_lock_enter();
+    uint8_t *ab = (uint8_t *)base;
+    for (int k = 0; k < nrviews; )
+        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
+        else k++;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
+        region_node *nxt = region_next(n);
+        region_erase(n);
+        n = nxt;
+    }
+    vm_unmap_locked(ab, (size + 0xFFF) & ~(size_t)0xFFF);
+    mem_lock_leave();
+}
+/* Atomically locate, validate, and unregister a MEM_MAPPED or unmappable (non-builtin) MEM_IMAGE view
+ * containing p (or starting at p when exact_base is true). For MEM_MAPPED views, the VA is unmapped
+ * under the same mem_lock; for MEM_IMAGE views, the VA remains reserved until the caller drops its
+ * image share hold (tt_share_image_remove) and calls tt_vm_unmap(*base_out, *size_out). */
+bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *is_image_out)
+{
+    if (!p) return false;
+    mem_lock_enter();
+    region_node *hit = region_find(p);
+    if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE) || (hit->r.flags & 4)) {
+        mem_lock_leave();
+        return false;
+    }
+    uint8_t *ab = hit->r.alloc_base;
+    if (exact_base && (const uint8_t *)p != ab) {
+        mem_lock_leave();
+        return false;
+    }
+    size_t total = 0;
+    bool ok = false;
+    bool is_image = (hit->r.type == MEM_IMAGE);
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n)) {
+        if ((n->r.type != 0x40000 /* MEM_MAPPED */ && n->r.type != MEM_IMAGE) || (n->r.flags & 4)) {
+            ok = false;
+            break;
+        }
+        ok = true;
+        size_t e = (size_t)(n->r.base + n->r.size - ab);
+        if (e > total) total = e;
+    }
+    if (!ok || !total) {
+        mem_lock_leave();
+        return false;
+    }
+    for (int k = 0; k < nrviews; )
+        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
+        else k++;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
+        region_node *nxt = region_next(n);
+        region_erase(n);
+        n = nxt;
+    }
+    if (!is_image) vm_unmap_locked(ab, (total + 0xFFF) & ~(size_t)0xFFF);
+    mem_lock_leave();
+    vm_changed();
+    if (base_out) *base_out = ab;
+    if (size_out) *size_out = total;
+    if (is_image_out) *is_image_out = is_image;
+    return true;
+}
 
 /* a free address for size bytes inside [lo, hi] (not taken: the caller maps there and retries when another
  * thread was faster). 0: none; (uintptr_t)-1: no pools. */
@@ -1364,8 +1449,10 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
          * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
          * read-only view writable. */
-        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
-            mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
+        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET)) {
+            if (mapped_prot_exceeds(n->r.alloc_prot, prot) || ((n->r.flags & 1) && prot != n->r.alloc_prot)) {
+                mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
+            }
         }
         int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }

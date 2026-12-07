@@ -119,12 +119,22 @@ void *map_image_view(int fd, void *want, DWORD *err)
     image_views.push_back({ base, size });
     return base;
 }
-/* the extent of a SEC_IMAGE view at p, removed from the list */
-bool image_view_take(const void *p, size_t *size)
+/* the base and extent of a SEC_IMAGE view containing p (or starting at p when exact_base is true),
+ * removed atomically from the list */
+bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *size_out)
 {
     tt::ScopedLock lk(image_views_lock);
-    for (size_t i = 0; i < image_views.size(); i++)
-        if (image_views[i].base == p) { *size = image_views[i].size; image_views.erase(image_views.begin() + i); return true; }
+    uintptr_t a = (uintptr_t)p;
+    for (size_t i = 0; i < image_views.size(); i++) {
+        uintptr_t lo = (uintptr_t)image_views[i].base;
+        size_t sz = image_views[i].size;
+        if (exact_base ? (a == lo) : (a >= lo && a - lo < sz)) {
+            *base_out = image_views[i].base;
+            *size_out = sz;
+            image_views.erase(image_views.begin() + i);
+            return true;
+        }
+    }
     return false;
 }
 } // namespace
@@ -403,6 +413,10 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
         if (!v) { tt_set_last_error(err); return NULL; }
         extern void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size);
         tt_image_view_meta_record(o.get(), v, (size_t)((o->u.mapping.size + 0xFFF) & ~(uint64_t)0xFFF));
+        if (o->u.mapping.prot & 0x400000 /* SEC_NO_CHANGE */) {
+            extern void tt_memory_mark_no_change(void *alloc_base);
+            tt_memory_mark_no_change(v);
+        }
         return v;
     }
     /* address space from the runtime's allocator (kernel32.cpp: bottom-up from low addresses, as Windows places
@@ -427,29 +441,57 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     if (prot & PROT_EXEC) wp = wp == 0x08 ? 0x80 : wp == 0x04 ? 0x40 : 0x20;
     if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, o->u.mapping.rsec, (uint64_t)off);
     else tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p);
+    if (o->u.mapping.prot & 0x400000 /* SEC_NO_CHANGE */) {
+        extern void tt_memory_mark_no_change(void *alloc_base);
+        tt_memory_mark_no_change(p);
+    }
     if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
     return p;
 }
 static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n) { return tt_MapViewOfFileEx(h, access, hi, lo, n, NULL); }
+/* Unmap any mapped view (SEC_IMAGE, MEM_MAPPED, or loaded native PE MEM_IMAGE — never builtin synthetic
+ * DLLs or MEM_PRIVATE) containing p (or starting at p when exact_base is true). */
+bool tt_unmap_view_local(const void *p, bool exact_base)
+{
+    if (!p) return false;
+    void *base = NULL;
+    size_t n = 0;
+    if (image_view_take(p, exact_base, &base, &n)) {   /* a SEC_IMAGE view */
+        extern void tt_image_view_meta_forget(const void *base);
+        extern void tt_memory_unregister_unmap(void *base, size_t size);
+        tt_image_view_meta_forget(base);   /* before unmap so VA reuse on another thread never races */
+        tt_memory_unregister_unmap(base, n);
+        return true;
+    }
+    extern bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *is_image_out);
+    bool is_image = false;
+    if (!tt_memory_claim_view(p, exact_base, &base, &n, &is_image))
+        return false;
+    if (is_image) {
+        extern void tt_share_image_remove(const void *key);
+        tt_share_image_remove(base);   /* before tt_vm_unmap so VA reuse on another thread never races */
+        tt_vm_unmap(base, n);
+    }
+    return true;
+}
 static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
 {
-    /* only a view we mapped, and only its own extent: a stale or wrong address must not take
+    /* only a view/image we mapped, and only its own extent: a stale or wrong address must not take
      * whatever is mapped there now (a thread's TEB, for one) */
-    extern bool tt_memory_view_size(const void *p, size_t *size);
-    size_t n = 0;
-    if (image_view_take(p, &n)) {   /* a SEC_IMAGE view */
-        extern void tt_image_view_meta_forget(const void *base);
-        tt_image_view_meta_forget(p);   /* before tt_vm_unmap so VA reuse on another thread never races */
-        tt_memory_unregister((void *)p);
-        tt_vm_unmap((void *)p, n);
-        return TRUE;
+    if (!tt_unmap_view_local(p, false)) {
+        TT_TRACE("UnmapViewOfFile(%p): not a view\n", p);
+        { static int n; extern void tt_relay_dump(int); if (getenv("TITANIA_RELAY") && n++ < 2) tt_relay_dump(60); }
+        tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */);
+        return FALSE;
     }
-    if (!tt_memory_view_size(p, &n)) { TT_TRACE("UnmapViewOfFile(%p): not a view\n", p); { static int n; extern void tt_relay_dump(int); if (getenv("TITANIA_RELAY") && n++ < 2) tt_relay_dump(60); } tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
-    tt_memory_unregister((void *)p);
-    { extern void tt_vm_unmap(void *addr, size_t size); tt_vm_unmap((void *)p, n); }
     return TRUE;
 }
-static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f) { (void)f; return tt_UnmapViewOfFile(p); }
+static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f)
+{
+    if (f & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (f & 2u /* MEM_PRESERVE_PLACEHOLDER */) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
+    return tt_UnmapViewOfFile(p);
+}
 /* NtFlushVirtualMemory (ntdll_vm.cpp: size 0 = to the end of the view, a free address fails); private memory
  * (STATUS_NOT_MAPPED_DATA) is not an error here, as in kernelbase */
 static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
