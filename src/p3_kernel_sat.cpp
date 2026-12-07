@@ -692,12 +692,11 @@ static WINAPI HRESULT tt_GetDeviceID(BYTE *pbWindowsAIK, UINT32 cbWindowsAIK,
 {
     if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(*pcbResult)))
         return E_INVALIDARG;
-    if (pfProtectedByTPM) {
-        if (!tt_mem_writable(pfProtectedByTPM, sizeof(*pfProtectedByTPM))) return E_INVALIDARG;
-        *pfProtectedByTPM = FALSE;
-    }
+    if (pfProtectedByTPM && !tt_mem_writable(pfProtectedByTPM, sizeof(*pfProtectedByTPM)))
+        return E_INVALIDARG;
     if (pbWindowsAIK && cbWindowsAIK > 0 && !tt_mem_writable(pbWindowsAIK, cbWindowsAIK))
         return E_INVALIDARG;
+    if (pfProtectedByTPM) *pfProtectedByTPM = FALSE;
     *pcbResult = 0;
     return (HRESULT)TBS_E_TPM_NOT_FOUND_;
 }

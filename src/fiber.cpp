@@ -212,7 +212,30 @@ static WINAPI void tt_SwitchToFiber(void *target)
     from->guards = tt_seh_guard_swap(to->guards);
     to->guards = NULL;
 #endif
+#ifdef __x86_64__
+    /* H-1: if switching away while running on SYSSTACK (e.g. from an APC/WndProc inside a direct
+     * syscall or instrumented stub), keep tt_sys_stack_cur below this fiber's live SYSSTACK frame
+     * so the target fiber's syscalls cannot clobber it. */
+    uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
+    bool parked_sys = tt_syscall_on_stack(cur_sp);
+    uintptr_t prev_sys_cur = 0, lowered_sys_cur = 0;
+    if (parked_sys) {
+        prev_sys_cur = tt_sys_stack_cur;
+        lowered_sys_cur = (cur_sp - 512u) & ~(uintptr_t)15u;
+        if (lowered_sys_cur >= tt_sys_stack_lo && lowered_sys_cur < prev_sys_cur)
+            tt_sys_stack_cur = lowered_sys_cur;
+        else
+            lowered_sys_cur = prev_sys_cur;
+        tt_syscall_fiber_park(1);
+    }
+#endif
     tt_fiber_switch(&from->rsp, to->rsp);
+#ifdef __x86_64__
+    if (parked_sys) {
+        tt_syscall_fiber_park(-1);
+        if (tt_sys_stack_cur == lowered_sys_cur) tt_sys_stack_cur = prev_sys_cur;
+    }
+#endif
 }
 /* for the stop handler's walk to the program's last frame (process.cpp): code that moves the thread to another
  * stack, where the walk ends (the frame it finds may be on the stack the thread leaves) */

@@ -115,8 +115,10 @@ static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
     int lo = 0, hi = (int)n - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
-        if (rva < t[mid].BeginAddress) hi = mid - 1;
-        else if (rva >= t[mid].EndAddress) lo = mid + 1;
+        uint32_t beg = 0, end = 0;
+        if (!tt_peek_u32(&t[mid].BeginAddress, &beg) || !tt_peek_u32(&t[mid].EndAddress, &end)) return NULL;
+        if (rva < beg) hi = mid - 1;
+        else if (rva >= end) lo = mid + 1;
         else return &t[mid];
     }
     return NULL;
@@ -651,8 +653,10 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
     if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
-    if (safe_ctx.EFlags & 0x10100u) tt_restore_context_iret(&safe_ctx);
-    tt_restore_context_asm(&safe_ctx, rec);
+    /* M-1: always restore via iretq on the current stack so 0 bytes below safe_ctx.Rsp are ever written
+     * (and TF/RF single-step/HW-breakpoint semantics work uniformly for every NtContinue/RtlRestoreContext). */
+    (void)rec;
+    tt_restore_context_iret(&safe_ctx);
 }
 
 static bool stack_ok(DWORD64 frame)
@@ -720,8 +724,22 @@ static __thread uintptr_t top_filter_frame;   /* the running filter call's frame
  * call deeper on the stack, which includes most real crashes) */
 static bool on_this_stack(uintptr_t a)
 {
+    if (tt_syscall_on_stack(a)) return true;
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
+}
+static bool frame_left(uintptr_t a, uintptr_t sp)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t slo = 0, shi = 0;
+    bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && sp >= slo && sp <= shi)
+        return a >= slo && a <= shi && a < sp;
+    if (lo && hi && !(sp >= lo && sp <= hi))
+        return false;   /* cross-stack target (another fiber) */
+    if (has_sys && a >= slo && a <= shi)
+        return true;    /* unwinding from SYSSTACK back to guest stack */
+    return (!lo || !hi || (a >= lo && a < hi)) && a < sp;
 }
 /* tt_seh_guard's catch frames (innermost first): where a phase-1 walk reaches host code inside a guarded call, the
  * guard is the handler (Windows: the __except of the builtin, e.g. rpcrt4's around a server routine) */
@@ -739,9 +757,10 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp *
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     uintptr_t f = top_filter_frame;
-    if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
+    if (f && frame_left(f, sp)) top_filter_frame = 0;
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
-    while (guard_top && guard_top->sp < sp && on_this_stack(guard_top->sp)) guard_top = guard_top->prev;
+    while (guard_top && frame_left(guard_top->sp, sp)) guard_top = guard_top->prev;
+    tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
@@ -1671,8 +1690,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * Windows' stubs take it when KUSER_SHARED_DATA.SystemCall is set, as Titania's is) */
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_ERR] == 0x172
         && tt_peek_u16((const void *)pc, &insn) && insn == 0x2ECD) {
-        extern void tt_syscall_redirect(void *uc, uintptr_t resume);
-        tt_syscall_redirect(uc, (uintptr_t)pc + 2);
+        extern void tt_syscall_redirect(void *uc, uintptr_t resume, bool is_int2e);
+        tt_syscall_redirect(uc, (uintptr_t)pc + 2, true);
         return;
     }
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_ERR] == 0x14a
@@ -1707,6 +1726,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
     fault_frame *ff = (fault_frame *)(((rsp - 256 - sizeof(fault_frame)) & ~63ul));
+    if (tt_syscall_on_stack((uintptr_t)rsp)) {
+        uintptr_t nxt = ((uintptr_t)ff - 256u) & ~(uintptr_t)15u;
+        if (nxt >= tt_sys_stack_lo && nxt < tt_sys_stack_cur) tt_sys_stack_cur = nxt;
+    }
     memset(&ff->rec, 0, sizeof ff->rec);
     ucontext_to_context(uc, &ff->ctx);
     EXCEPTION_RECORD *rec = &ff->rec;

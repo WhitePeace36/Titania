@@ -183,11 +183,22 @@ static void test_ldr_live_truth(void)
         CHECK(le != NULL, "LDR entry found for rg463_ep");
         if (le) {
             CHECK(le->EntryPoint == alt_ep, "ldr->EntryPoint reflects guest update");
+            CHECK(le->LoadCount == 1, "M-2: dynamic DLL LoadCount == 1 (got %u)", (unsigned)le->LoadCount);
             CHECK((le->Flags & (LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED)) ==
                   (LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED),
                   "ldr->Flags has IMAGE_DLL|ENTRY_PROCESSED|PROCESS_ATTACH_CALLED (got %#lx)",
                   (unsigned long)le->Flags);
+            /* M-2: verify LoadCount increments on 2nd LoadLibraryA and decrements on FreeLibrary */
+            HMODULE h_ep2 = LoadLibraryA(p_ep);
+            CHECK(h_ep2 == h_ep && le->LoadCount == 2, "M-2: LoadCount incremented to 2 (got %u)", (unsigned)le->LoadCount);
+            if (h_ep2) FreeLibrary(h_ep2);
+            CHECK(le->LoadCount == 1, "M-2: LoadCount decremented back to 1 (got %u)", (unsigned)le->LoadCount);
         }
+        /* M-2: main EXE and ntdll.dll have pinned LoadCount == 0xFFFF */
+        LDR_ENTRY_ *le_exe = find_ldr_entry(self);
+        LDR_ENTRY_ *le_nt = find_ldr_entry(GetModuleHandleA("ntdll.dll"));
+        CHECK(le_exe && le_exe->LoadCount == 0xFFFFu, "M-2: main EXE LoadCount == 0xFFFF (got %u)", le_exe ? (unsigned)le_exe->LoadCount : 0u);
+        CHECK(le_nt && le_nt->LoadCount == 0xFFFFu, "M-2: ntdll LoadCount == 0xFFFF (got %u)", le_nt ? (unsigned)le_nt->LoadCount : 0u);
         MODULEINFO mi = { 0 };
         CHECK(GetModuleInformation(GetCurrentProcess(), h_ep, &mi, sizeof mi), "GetModuleInformation succeeded");
         CHECK(mi.EntryPoint == alt_ep, "GetModuleInformation reports live ldr->EntryPoint");
@@ -459,7 +470,9 @@ static __attribute__((noinline)) void probe_syscall_hygiene(DWORD ssn, ULONG_PTR
             "movaps 0x30(%%rax), %%xmm3\n\t"
             "movaps 0x40(%%rax), %%xmm4\n\t"
             "movaps 0x50(%%rax), %%xmm5\n\t"
-            "movq 8(%%rbx), %%r10\n\t"
+            "movq 8(%%rbx), %%rcx\n\t"        /* H-3: int 0x2e takes arg 1 in RCX */
+            "movq $0xDEADBEEFCAFE0001, %%r10\n\t" /* distinct garbage in R10: must NOT overwrite arg 1 */
+            "movq $0xCAFEBABE11223344, %%r11\n\t" /* sentinel in R11: iretq must preserve it */
             "movq 16(%%rbx), %%rdx\n\t"
             "movq 24(%%rbx), %%r8\n\t"
             "xorl %%r9d, %%r9d\n\t"
@@ -508,6 +521,33 @@ static __attribute__((noinline)) void probe_syscall_hygiene(DWORD ssn, ULONG_PTR
     for (int i = 0; i < 12; i++) if (xmm_out[i] != xmm_in[i]) out->xmm_corrupted++;
 }
 
+static volatile int g_apc_ran;
+static volatile ULONG g_apc_nested_st;
+static DWORD g_apc_ssn_qpc;
+static LARGE_INTEGER g_apc_cnt, g_apc_freq;
+static BYTE *g_apc_priv_stack;
+
+static void WINAPI apc_pivot_fn(ULONG_PTR param)
+{
+    (void)param;
+    ULONG_PTR piv_sp = (ULONG_PTR)(g_apc_priv_stack + 0x3000);
+    ULONG_PTR nst = 0;
+    __asm__ volatile(
+        "movq %%rsp, %%rbx\n\t"
+        "movq %[piv], %%rsp\n\t"
+        "movq %[a1], %%r10\n\t"
+        "movq %[a2], %%rdx\n\t"
+        "movl %[ssn], %%eax\n\t"
+        "syscall\n\t"
+        "movq %%rbx, %%rsp\n\t"
+        "movq %%rax, %[st]\n\t"
+        : [st] "=&r"(nst)
+        : [piv] "r"(piv_sp), [a1] "r"(&g_apc_cnt), [a2] "r"(&g_apc_freq), [ssn] "r"(g_apc_ssn_qpc)
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    g_apc_nested_st = (ULONG)nst;
+    g_apc_ran = 1;
+}
+
 static void test_syscall_redzone_and_xmm(void)
 {
     DWORD ssn_cbr = find_ssn("NtCallbackReturn");
@@ -539,7 +579,7 @@ static void test_syscall_redzone_and_xmm(void)
     CHECK(r.xmm_corrupted == 0, "NtQueryPerformanceCounter corrupted %u XMM0-XMM5 qwords!", r.xmm_corrupted);
     CHECK(r.r10 == 0, "NtQueryPerformanceCounter scrubbed R10 (%#llx)", (unsigned long long)r.r10);
 
-    /* 2c. NtClose via direct syscall AND via int 0x2e */
+    /* 2c. NtClose via direct syscall AND via int 0x2e (H-3: int 0x2e takes arg 1 in RCX and preserves RCX/R11) */
     for (int i2e = 0; i2e <= 1; i2e++) {
         probe_syscall_hygiene(ssn_cls, 0x7FFFFFF0u, 0, 0, i2e, &r);
         CHECK((ULONG)r.status == 0xC0000008u /* STATUS_INVALID_HANDLE */,
@@ -547,7 +587,20 @@ static void test_syscall_redzone_and_xmm(void)
         CHECK(r.redzone_corrupted == 0, "NtClose (int2e=%d) modified %u bytes below RSP!", i2e, r.redzone_corrupted);
         CHECK(r.xmm_corrupted == 0, "NtClose (int2e=%d) corrupted %u XMM0-XMM5 qwords!", i2e, r.xmm_corrupted);
         CHECK(r.r10 == 0, "NtClose (int2e=%d) scrubbed R10 (%#llx)", i2e, (unsigned long long)r.r10);
+        if (i2e) {
+            CHECK(r.rcx == 0x7FFFFFF0u, "H-3: int 0x2e preserved RCX (%#llx)", (unsigned long long)r.rcx);
+            CHECK(r.r11 == 0xCAFEBABE11223344ull, "H-3: int 0x2e preserved R11 (%#llx)", (unsigned long long)r.r11);
+        } else {
+            CHECK(r.rcx == r.want_rip, "syscall RCX == resume RIP");
+        }
     }
+    /* H-3: NtQueryPerformanceCounter via int 0x2e proves arg 1 came from RCX (not garbage R10) */
+    LARGE_INTEGER cnt2e = { { 0 } }, freq2e = { { 0 } };
+    probe_syscall_hygiene(ssn_qpc, (ULONG_PTR)&cnt2e, (ULONG_PTR)&freq2e, 0, 1, &r);
+    CHECK((ULONG)r.status == 0 && cnt2e.QuadPart > 0 && freq2e.QuadPart > 0,
+          "H-3: int 0x2e NtQueryPerformanceCounter used RCX arg1 (st=%#lx)", (unsigned long)(ULONG)r.status);
+    CHECK(r.rcx == (ULONG_PTR)&cnt2e && r.r11 == 0xCAFEBABE11223344ull,
+          "H-3: int 0x2e preserved RCX & R11 across success syscall");
 
     /* 2d. Hard-fault proof: RSP pointing at exact base of a PAGE_READONLY page with PAGE_NOACCESS below it! */
     BYTE *guard_pair = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -622,10 +675,119 @@ static void test_syscall_redzone_and_xmm(void)
                 int bad_xmm = 0;
                 for (int i = 0; i < 12; i++) if (xo[i] != xi[i]) bad_xmm++;
                 CHECK(bad_xmm == 0, "tt_instr_nt_entry preserved XMM0-XMM5 (bad=%d)", bad_xmm);
+
+                /* C-2: verify tt_instr_nt_entry captures exact guest RFLAGS BEFORE any flag-modifying
+                 * instruction by entering stub+0x15 (jmp [table + rax*8]) with known CF/PF/ZF/OF flags. */
+                const unsigned char *stub_jmp = (const unsigned char *)nt_close + 0x15;
+                if (stub_jmp[0] == 0xFF && stub_jmp[1] == 0x24 && stub_jmp[2] == 0xC5) {
+                    const ULONG_PTR fmask = 0x08D5u;
+                    const ULONG_PTR fwant = 0x0845u; /* CF=1, PF=1, ZF=1, OF=1, SF=0, AF=0 */
+                    ULONG_PTR got_r11 = 0, got_efl = 0, got_st = 0;
+                    __asm__ volatile(
+                        "pushfq\n\t"
+                        "popq %%rsi\n\t"
+                        "movq %%rsi, %%rdi\n\t"
+                        "andq $~0x08D5, %%rdi\n\t"
+                        "orq %[fw], %%rdi\n\t"
+                        "movq $0x7FFFFFF0, %%rcx\n\t"
+                        "movq %%rcx, %%r10\n\t"
+                        "movl %[ssn], %%eax\n\t"
+                        "subq $0x20, %%rsp\n\t"
+                        "pushq %%rdi\n\t"
+                        "popfq\n\t"
+                        "call *%[target]\n\t"
+                        "pushfq\n\t"
+                        "popq %[efl]\n\t"
+                        "movq %%r11, %[r11]\n\t"
+                        "movq %%rax, %[st]\n\t"
+                        "addq $0x20, %%rsp\n\t"
+                        "pushq %%rsi\n\t"
+                        "popfq\n\t"
+                        : [st] "=&r"(got_st), [r11] "=&r"(got_r11), [efl] "=&r"(got_efl)
+                        : [fw] "r"(fwant), [ssn] "r"(ssn_cls), [target] "r"(stub_jmp)
+                        : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "cc", "memory");
+                    CHECK((ULONG)got_st == 0xC0000008u, "C-2: direct tt_instr_nt_entry status=%#lx", (unsigned long)(ULONG)got_st);
+                    CHECK((got_r11 & fmask) == fwant, "C-2: tt_instr_nt_entry R11 preserved RFLAGS (got %#lx want %#lx)",
+                          (unsigned long)(got_r11 & fmask), (unsigned long)fwant);
+                    CHECK((got_efl & fmask) == fwant, "C-2: tt_instr_nt_entry restored RFLAGS (got %#lx want %#lx)",
+                          (unsigned long)(got_efl & fmask), (unsigned long)fwant);
+                }
+
                 icb.Callback = NULL;
                 nt_sip(GetCurrentProcess(), 40, &icb, sizeof icb);
             }
             VirtualFree(cb_code, 0, MEM_RELEASE);
+        }
+    }
+
+    /* 2f. H-1: Nested direct syscall after guest stack pivot OFF SYSSTACK inside a user APC
+     * delivered during an outer direct syscall (NtDelayExecution alertable). */
+    {
+        g_apc_ran = 0; g_apc_nested_st = 0xDEADu;
+        g_apc_ssn_qpc = ssn_qpc;
+        g_apc_cnt.QuadPart = 0; g_apc_freq.QuadPart = 0;
+        g_apc_priv_stack = (BYTE *)VirtualAlloc(NULL, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(g_apc_priv_stack != NULL, "H-1: VirtualAlloc private pivot stack");
+        if (g_apc_priv_stack) {
+            DWORD ssn_delay = find_ssn("NtDelayExecution");
+            CHECK(ssn_delay != 0xFFFFFFFFu, "H-1: resolved NtDelayExecution SSN");
+            DWORD qok = QueueUserAPC(apc_pivot_fn, GetCurrentThread(), 0);
+            CHECK(qok != 0, "H-1: QueueUserAPC succeeded");
+            LARGE_INTEGER delay;
+            delay.QuadPart = -100000LL; /* 10ms relative */
+            probe_syscall_hygiene(ssn_delay, 1 /* Alertable=TRUE */, (ULONG_PTR)&delay, 0, 0, &r);
+            CHECK((ULONG)r.status == 0x000000C0u /* STATUS_USER_APC */,
+                  "H-1: outer direct syscall NtDelayExecution returned STATUS_USER_APC (got %#lx)",
+                  (unsigned long)(ULONG)r.status);
+            CHECK(g_apc_ran == 1 && g_apc_nested_st == 0 && g_apc_cnt.QuadPart > 0 && g_apc_freq.QuadPart > 0,
+                  "H-1: nested syscall on pivoted private stack succeeded without clobbering outer SYSSTACK frame");
+            CHECK(r.redzone_corrupted == 0 && r.xmm_corrupted == 0,
+                  "H-1: outer red-zone (%u) & XMM0-XMM5 (%u) intact after nested pivoted syscall",
+                  r.redzone_corrupted, r.xmm_corrupted);
+            VirtualFree(g_apc_priv_stack, 0, MEM_RELEASE);
+            g_apc_priv_stack = NULL;
+        }
+    }
+
+    /* 2g. M-1: RtlRestoreContext / NtContinue writes 0 bytes below target CONTEXT.Rsp */
+    {
+        typedef LONG (WINAPI *pNtContinue)(PCONTEXT, BOOLEAN);
+        pNtContinue fCont = (pNtContinue)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtContinue");
+        BYTE *ro_pair = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(fCont && ro_pair, "M-1: NtContinue + guard pair ready");
+        if (fCont && ro_pair) {
+            DWORD oldp = 0;
+            VirtualProtect(ro_pair, 0x1000, PAGE_NOACCESS, &oldp);
+            VirtualProtect(ro_pair + 0x1000, 0x1000, PAGE_READONLY, &oldp);
+            static CONTEXT m1_ctx;
+            static ULONG_PTR m1_saved_rsp;
+            static volatile int m1_landed;
+            m1_landed = 0;
+            RtlCaptureContext(&m1_ctx);
+            if (!m1_landed) {
+                /* Jump to a tiny asm trampoline with Rsp = ro_pair + 0x1000 (PAGE_NOACCESS directly below!)
+                 * which restores m1_saved_rsp and sets m1_landed = 1! */
+                ULONG_PTR landed_flag = 0;
+                __asm__ volatile(
+                    "movq %%rsp, %[srsp]\n\t"
+                    "leaq 1f(%%rip), %%rax\n\t"
+                    "movq %%rax, %c[o_rip](%[c])\n\t"
+                    "movq %[rosp], %c[o_rsp](%[c])\n\t"
+                    "movq %[c], %%rcx\n\t"
+                    "xorl %%edx, %%edx\n\t"
+                    "subq $0x20, %%rsp\n\t"
+                    "call *%[fn]\n\t"
+                    "1:\n\t"
+                    "movq %[srsp], %%rsp\n\t"
+                    "movq $1, %[lf]\n\t"
+                    : [srsp] "=m"(m1_saved_rsp), [lf] "=r"(landed_flag)
+                    : [c] "r"(&m1_ctx), [rosp] "r"((ULONG_PTR)(ro_pair + 0x1000)),
+                      [fn] "r"(fCont), [o_rip] "i"(offsetof(CONTEXT, Rip)), [o_rsp] "i"(offsetof(CONTEXT, Rsp))
+                    : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+                m1_landed = (int)landed_flag;
+            }
+            CHECK(m1_landed == 1, "M-1: NtContinue to PAGE_READONLY Rsp with PAGE_NOACCESS below wrote 0 bytes below Rsp");
+            VirtualFree(ro_pair, 0, MEM_RELEASE);
         }
     }
 }
@@ -717,6 +879,35 @@ static void test_sec_image_no_double_reloc(void)
         CloseHandle(sec);
     }
     CloseHandle(f);
+
+    /* C-1 (dual-arch): SEC_IMAGE view of a System32/SysWOW64 builtin DLL (ntdll.dll) mapped away
+     * from its preferred ImageBase must succeed (tt_builtin_image_view_fill uses OptionalHeader.ImageBase
+     * on i386, not the relocated view base). */
+    {
+        char sys_ntdll[MAX_PATH];
+        GetModuleFileNameA(nt, sys_ntdll, MAX_PATH);
+        HANDLE nf = CreateFileA(sys_ntdll, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(nf != INVALID_HANDLE_VALUE, "C-1: opened %s", sys_ntdll);
+        if (nf != INVALID_HANDLE_VALUE) {
+            HANDLE nsec = NULL;
+            LONG nst = pCS(&nsec, SECTION_MAP_READ | SECTION_QUERY, NULL, NULL, PAGE_READONLY, SEC_IMAGE, nf);
+            CHECK(nst == 0 && nsec != NULL, "C-1: NtCreateSection(SEC_IMAGE, ntdll) st=%#lx", (unsigned long)nst);
+            if (nst == 0 && nsec) {
+                PVOID nview = NULL;
+                SIZE_T nvsz = 0;
+                nst = pMV(nsec, GetCurrentProcess(), &nview, 0, 0, NULL, &nvsz, 1, 0, PAGE_READONLY);
+                CHECK((nst == 0 || (ULONG)nst == 0x40000003u) && nview != NULL && nview != (PVOID)nt,
+                      "C-1: relocated SEC_IMAGE view of builtin ntdll succeeded (st=%#lx view=%p)", (unsigned long)nst, nview);
+                if (nview) {
+                    const IMAGE_DOS_HEADER *ndos = (const IMAGE_DOS_HEADER *)nview;
+                    CHECK(ndos->e_magic == IMAGE_DOS_SIGNATURE, "C-1: builtin ntdll SEC_IMAGE view has valid MZ");
+                    CHECK(pUV(GetCurrentProcess(), nview) == 0, "C-1: unmapped builtin ntdll SEC_IMAGE view");
+                }
+                CloseHandle(nsec);
+            }
+            CloseHandle(nf);
+        }
+    }
 }
 
 /* ---- Test 4: FragPunk tbs.dll 21/21 Wine/Windows EAT closure + v2 probe + API validation ---- */

@@ -80,11 +80,11 @@ static void module_link(tt_module *m)
     if (m->relocated) flags |= LDRP_IMAGE_NOT_AT_BASE;
     if (m->builtin) flags |= LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED;
     e->Flags = flags;
-    e->LoadCount = 1;
     e->TimeDateStamp = stamp;
     list_append(&ldr_data->InLoadOrderModuleList, &e->InLoadOrderLinks);
     list_append(&ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
     m->ldr = e;
+    tt_module_sync_loadcount(m);
 }
 
 /* waits until every module list read section that began before the call has ended: a module
@@ -1988,9 +1988,9 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         int64_t slot = (int64_t)j + 6 + disp;
 #else
         uint32_t abs_slot; memcpy(&abs_slot, base + j + 2, 4);
-        uint32_t view_base = (uint32_t)(uintptr_t)base;
-        if (abs_slot < view_base) { ret = -1; break; }
-        int64_t slot = (int64_t)(abs_slot - view_base);
+        uint32_t ref_base = (uint32_t)nt->OptionalHeader.ImageBase;
+        if (abs_slot < ref_base) { ret = -1; break; }
+        int64_t slot = (int64_t)(abs_slot - ref_base);
 #endif
         if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { ret = -1; break; }
         size_t lo = 0, hi = fed->NumberOfNames;   /* the name in this process's directory */
@@ -2019,9 +2019,9 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         int64_t slot = (int64_t)j + 6 + disp;
 #else
         uint32_t abs_slot; memcpy(&abs_slot, base + j + 2, 4);
-        uint32_t view_base = (uint32_t)(uintptr_t)base;
-        if (abs_slot < view_base) { ret = -1; break; }
-        int64_t slot = (int64_t)(abs_slot - view_base);
+        uint32_t ref_base = (uint32_t)nt->OptionalHeader.ImageBase;
+        if (abs_slot < ref_base) { ret = -1; break; }
+        int64_t slot = (int64_t)(abs_slot - ref_base);
 #endif
         if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { ret = -1; break; }
         void *existing = nullptr;
@@ -2740,7 +2740,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
     tt_module *m = by_path ? NULL : tt::find_module_by_name_locked(name);
-    if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (m) { m->refcount++; tt_module_sync_loadcount(m); pthread_mutex_unlock(&tt_loader_lock); return m; }
 
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
     bool only_builtin = false;
@@ -2773,7 +2773,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 if (char *rp = realpath(path, NULL)) {
                     tt_module *o = module_by_file(rp);
                     free(rp);
-                    if (o) { o->refcount++; pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o) { o->refcount++; tt_module_sync_loadcount(o); pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -2812,7 +2812,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
                 if (!by_path) m = tt::find_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (m) { m->refcount++; tt_module_sync_loadcount(m); pthread_mutex_unlock(&tt_loader_lock); return m; }
                 if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
             }
         }
@@ -2848,7 +2848,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         if (char *rp = realpath(path, NULL)) {   /* this file is loaded already (under any name) */
             tt_module *o = module_by_file(rp);
             free(rp);
-            if (o) { o->refcount++; free(stands_for); pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -2914,7 +2914,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if ((builtin_group(lname) && ovr != 'n') || (only_builtin && !apiset_newer_than_reported(lname))) {
-        if ((m = builtin_by_lname(lname))) m->refcount++;   /* by path: loaded already */
+        if ((m = builtin_by_lname(lname))) { m->refcount++; tt_module_sync_loadcount(m); }   /* by path: loaded already */
         else {
             m = builtin_module(lname, ags_file);
             new_builtin = true;
@@ -3013,6 +3013,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
             t->refcount++;
+            tt_module_sync_loadcount(t);
             fwd_sink->push_back(t);
         }
     }

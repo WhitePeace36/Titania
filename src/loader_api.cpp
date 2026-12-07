@@ -41,7 +41,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = tt::find_module_by_name_locked(name);
-        if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+        if (loaded && !loaded->builtin) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = tt_win_to_unix(name);
     if (bare && (!path || access(path, R_OK) != 0)) {
@@ -65,7 +65,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         tt::ScopedLock l(tt_loader_lock);
         tt_module *loaded = module_by_file(rp);
         free(rp);
-        if (loaded) { loaded->refcount++; free(path); return loaded->base; }   /* this file, mapped as an image */
+        if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     free(path);
@@ -264,8 +264,9 @@ static void unload_module(tt_module *m)
 }
 void tt_loader::release_module(tt_module *m)
 {
-    if (m->builtin || m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; return; }
-    if (--m->refcount > 0) return;
+    if (m->builtin || m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
+    if (--m->refcount > 0) { tt_module_sync_loadcount(m); return; }
+    tt_module_sync_loadcount(m);
     unload_module(m);
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
@@ -381,6 +382,7 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     if (m && m->base == (uint8_t *)h) {
         if (flags & 1 /* PIN */) m->pinned = true;
         else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++;
+        tt_module_sync_loadcount(m);
     } else {
         h = NULL;
     }

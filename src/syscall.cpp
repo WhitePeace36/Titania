@@ -499,13 +499,20 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_rsp32 __attribut
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_caller __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_scratch __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attribute__((tls_model("local-exec")));
+static __thread int tt_sys_fiber_parked;
 extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
 }
 void tt_syscall_stack_init(void *lo, void *top)
 {
+    uintptr_t t = (uintptr_t)top & ~(uintptr_t)15u;
     tt_sys_stack_lo = (uintptr_t)lo;
-    tt_sys_stack_top = (uintptr_t)top & ~(uintptr_t)15u;
+    tt_sys_stack_scratch = t;          /* top 16 bytes [t - 16, t): pushfq/pop scratch for tt_instr_nt_entry */
+    tt_sys_stack_top = t - 16u;        /* usable 16-byte-aligned top of SYSSTACK */
+    tt_sys_stack_cur = t - 16u;        /* active high-water mark (lowered across callbacks/fiber switches) */
+    tt_sys_fiber_parked = 0;
 }
 bool tt_syscall_on_stack(uintptr_t sp)
 {
@@ -519,6 +526,22 @@ bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top)
     if (lo) *lo = l;
     if (top) *top = t;
     return true;
+}
+void tt_syscall_fiber_park(int delta)
+{
+    tt_sys_fiber_parked += delta;
+    if (tt_sys_fiber_parked < 0) tt_sys_fiber_parked = 0;
+}
+void tt_syscall_stack_unwind(uintptr_t sp)
+{
+    uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+    if (!lo || top <= lo) return;
+    if (sp >= lo && sp <= top) {
+        uintptr_t aligned = sp & ~(uintptr_t)15u;
+        if (tt_sys_stack_cur < aligned) tt_sys_stack_cur = aligned;
+    } else if (!tt_sys_fiber_parked) {
+        tt_sys_stack_cur = top;
+    }
 }
 const void *tt_sud_unwrap_caller(const void *ra)
 {
@@ -614,12 +637,16 @@ __asm__(".pushsection .text\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 16\n"
         /* ProcessInstrumentationCallback (instrcb.cpp): with a callback set, the program goes on in it with
-         * r10 = return RIP, rcx = the callback, r11 = guest RFLAGS; without one, hardware sysretq returns to
-         * return RIP with rcx = return RIP, r11 = guest RFLAGS, scratch regs scrubbed, and RFLAGS restored on
-         * the host syscall stack BEFORE switching %rsp back to guest_rsp (ZERO writes below guest_rsp). */
+         * r10 = return RIP, rcx = the callback, r11 = guest RFLAGS; without one:
+         * - syscall (is_int2e == 0): sysretq parity (rcx = return RIP, r11 = guest RFLAGS, scratch regs scrubbed,
+         *   RFLAGS restored on host stack before switching %rsp back to guest_rsp).
+         * - int 0x2e (is_int2e != 0): iretq parity (original RCX & R11 preserved, scratch regs scrubbed, atomic
+         *   iretq frame built on host stack so 0 bytes below guest_rsp are written). */
         "    movq tt_instr_callback(%rip), %rcx\n"
         "    testq %rcx, %rcx\n"
         "    jnz 7f\n"
+        "    cmpq $0, 48(%rsp)\n"                /* is_int2e? */
+        "    jnz 10f\n"
         "    .cfi_remember_state\n"
         "    movq 8(%rsp), %rcx\n"               /* resume_rip */
         "    xorl %edx, %edx\n"
@@ -634,6 +661,28 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa %rsp, 0\n"
         "    .cfi_register %rip, %rcx\n"
         "    jmp *%rcx\n"
+        "10: .cfi_restore_state\n"
+        "    .cfi_remember_state\n"
+        "    movq 32(%rsp), %rcx\n"              /* original guest RCX */
+        "    movq 40(%rsp), %r11\n"              /* original guest R11 */
+        "    movq 0(%rsp), %rdx\n"               /* guest_rsp */
+        "    movq 8(%rsp), %r8\n"                /* resume_rip */
+        "    movq 16(%rsp), %r9\n"               /* guest_rflags */
+        "    subq $40, %rsp\n"                   /* 40-byte iretq frame on host syscall stack */
+        "    movq %r8, 0(%rsp)\n"                /* rip */
+        "    xorl %r10d, %r10d\n"
+        "    movw %cs, %r10w\n"
+        "    movq %r10, 8(%rsp)\n"               /* cs */
+        "    movq %r9, 16(%rsp)\n"               /* rflags */
+        "    movq %rdx, 24(%rsp)\n"              /* rsp */
+        "    xorl %r10d, %r10d\n"
+        "    movw %ss, %r10w\n"
+        "    movq %r10, 32(%rsp)\n"              /* ss */
+        "    xorl %edx, %edx\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    xorl %r10d, %r10d\n"
+        "    iretq\n"
         "7:  .cfi_restore_state\n"
         "    movq 8(%rsp), %r10\n"               /* resume_rip */
         "    xorl %edx, %edx\n"
@@ -796,10 +845,18 @@ static void sud_leave(uintptr_t to, bool sp_known, uintptr_t pc)
         /* a window whose frames the jump drops: on the same known stack below the target, or on the signal stack when
          * the target is on a thread or fiber stack. A target anywhere else gives up none (review 185 M1: a coroutine
          * stack above the thread's took a window's slot that was still in use) */
-        auto gone = [&](uintptr_t w) { int ww = which(w); return ww && (ww == wt ? w <= to : ww == 1 && wt > 1); };
+        auto gone = [&](uintptr_t w) {
+            int ww = which(w);
+            if (!ww || !wt) return false;
+            if (ww == wt) return w <= to;
+            if (ww == 1) return wt > 1;             /* altstack -> any normal/fiber/SYSSTACK */
+            if (ww == 4) return wt == 2 || wt == 3; /* SYSSTACK -> thread or fiber stack (H-2) */
+            return false;
+        };
         /* innermost first */
         while (tt_sud_sp && tt_sud_sp > tt_sud_resume && gone(tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1])) tt_sud_sp--;
         if (tt_sud_rsp32 && gone(tt_sud_rsp32)) tt_sud_rsp32 = 0;
+        tt_syscall_stack_unwind(to);
     }
     __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
 }
@@ -1137,25 +1194,39 @@ static bool host_code(uintptr_t pc)
     return _dl_find_object((void *)pc, &o) == 0;
 }
 /* Windows' system call from the program's code at pc (the address after the instruction): switch RSP to
- * the per-thread host syscall stack (ZERO bytes written below guest RSP) and continue in tt_sud_nt_entry.
- * Also the fault handler's way for "int 0x2e". */
-void tt_syscall_redirect(void *ucv, uintptr_t resume)
+ * the per-thread host syscall stack (ZERO bytes written below guest RSP, respecting active high-water mark
+ * tt_sys_stack_cur across callbacks/fiber switches) and continue in tt_sud_nt_entry.
+ * is_int2e=true (from seh.cpp int 0x2e): keeps arg 1 in RCX (no RCX=R10 clobber) and exits via iretq
+ * preserving original RCX & R11 when no instrumentation callback is set. */
+void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     /* TITANIA_RELAY=1: the program's own system calls in the ring; off, a flag load and nothing else (review 258 M1) */
     extern void tt_relay_note(const char *name);
     extern int tt_relay_ring_on;
-    if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_RELAXED), 0) && (uint64_t)g[REG_RAX] < NSYS) tt_relay_note(sc_list[g[REG_RAX]].name);
+    if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_RELAXED), 0)) {
+        uint64_t nr = (uint64_t)g[REG_RAX] & 0x1FFFull;
+        if (nr < NSYS) tt_relay_note(sc_list[nr].name);
+        else if (nr >= W32_BASE && nr - W32_BASE < NW32) tt_relay_note(w32_list[nr - W32_BASE].name);
+    }
     uintptr_t guest_rsp = (uintptr_t)g[REG_RSP];
-    uintptr_t sys_sp = tt_sys_stack_top;
-    if (!sys_sp || (guest_rsp >= tt_sys_stack_lo && guest_rsp <= sys_sp))
+    uintptr_t sys_sp = tt_sys_stack_cur;
+    if (!sys_sp) {
         sys_sp = (guest_rsp - 256u) & ~(uintptr_t)15u;
-    uintptr_t *frame = (uintptr_t *)(sys_sp - 32u);
+    } else if (guest_rsp >= tt_sys_stack_lo && guest_rsp <= tt_sys_stack_top) {
+        uintptr_t cand = (guest_rsp - 256u) & ~(uintptr_t)15u;
+        if (cand < sys_sp) sys_sp = cand;
+    }
+    uintptr_t *frame = (uintptr_t *)(sys_sp - 64u);
     frame[0] = guest_rsp;
     frame[1] = resume;
     frame[2] = (uintptr_t)g[REG_EFL];
     frame[3] = tt_sud_last_caller;
-    g[REG_RCX] = g[REG_R10];   /* argument 1: the stub's "mov r10, rcx" */
+    frame[4] = (uintptr_t)g[REG_RCX];
+    frame[5] = (uintptr_t)g[REG_R11];
+    frame[6] = is_int2e ? 1u : 0u;
+    frame[7] = 0;
+    if (!is_int2e) g[REG_RCX] = g[REG_R10];   /* syscall stub's "mov r10, rcx"; int 0x2e already takes arg 1 in RCX */
     g[REG_RSP] = (greg_t)(uintptr_t)frame;
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
@@ -1257,7 +1328,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry32;
         return;
     }
-    if (!host_code(pc - 2)) { tt_syscall_redirect(ucv, pc); return; }
+    if (!host_code(pc - 2)) { tt_syscall_redirect(ucv, pc, false); return; }
     /* a host signal handler's own return (its restorer outside libc): libc's, which is inside the range and
      * leaves the stack as it is (repeated in tt_sud_host_entry the call would never come back to reset the
      * selector) */
@@ -1453,6 +1524,8 @@ void tt_syscall_thread_init(void) {}
 void tt_syscall_stack_init(void *, void *) {}
 bool tt_syscall_on_stack(uintptr_t) { return false; }
 bool tt_syscall_stack_bounds(uintptr_t *, uintptr_t *) { return false; }
+void tt_syscall_stack_unwind(uintptr_t) {}
+void tt_syscall_fiber_park(int) {}
 void tt_syscall_pc_set(uintptr_t) {}
 void tt_syscall_context_moved(uintptr_t, uintptr_t) {}
 long tt_syscall_resume_depth(void) { return 0; }

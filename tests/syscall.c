@@ -1440,7 +1440,8 @@ static void run_sysret_probe(DWORD ssn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR se
             "andq $~0x0CD5, %%rdi\n\t"
             "orq %[flags], %%rdi\n\t"
             "leaq 1f(%%rip), %[want]\n\t"
-            "movq %[a1], %%r10\n\t"
+            "movq %[a1], %%rcx\n\t"
+            "movq $0x123456789ABCDEF0, %%r11\n\t"
             "movq %[a2], %%rdx\n\t"
             "movl %[ssn], %%eax\n\t"
             "pushq %%rdi\n\t"
@@ -1453,7 +1454,7 @@ static void run_sysret_probe(DWORD ssn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR se
             "movq %%rcx, %[rcx]\n\t"
             "movq %%r11, %[r11]\n\t"
             "movl %%eax, %[st]\n\t"
-            "movl (%%rcx), %[probed]\n\t"
+            "movl (%[want]), %[probed]\n\t"
             "pushq %%rsi\n\t"
             "popfq\n\t"
             : [st] "=&r"(st), [rcx] "=&r"(got_rcx), [r11] "=&r"(got_r11),
@@ -1521,11 +1522,11 @@ static void test_sysret_regs(void)
     CHECKX(p.r11 & mask, fdf);
     CHECKX(p.efl & mask, fdf);
 
-    /* 6. int 0x2e also preserves RFLAGS and returns valid RCX/R11 */
+    /* 6. int 0x2e preserves RFLAGS and returns via iretq preserving RCX/R11 */
     run_sysret_probe(N_CLOSE, 0x7FFFFFF0, 0, f1, 1, &p);
     CHECKX(p.status, ST_INVALID_HANDLE);
-    CHECKX(p.rcx, p.want_rip);
-    CHECKX(p.r11 & mask, f1);
+    CHECKX(p.rcx, 0x7FFFFFF0u);
+    CHECKX(p.r11, 0x123456789ABCDEF0ull);
     CHECKX(p.efl & mask, f1);
 }
 #endif

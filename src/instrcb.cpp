@@ -130,34 +130,37 @@ WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr
 }
 /* tt_instr_nt_entry: the table page's entry for every system call stub while a callback is set. Entered by the stub's
  * jump with the stub caller's registers (eax the number, rcx = r10 rdx r8 r9 the first arguments, the rest at
- * [rsp + 0x28], [rsp] the return address): switches to the per-thread host syscall stack (ZERO bytes written below
- * guest RSP), saves XMM0-XMM5, copies stack args 5..N, calls the builtin, restores XMM0-XMM5, scrubs volatile scratch
- * regs, restores RFLAGS on the host stack, switches back to guest RSP, and transfers to the callback (or returns via
- * ret if the callback was cleared mid-syscall). */
+ * [rsp + 0x28], [rsp] the return address): captures exact guest RFLAGS via the 16-byte per-thread scratch slot at
+ * the top of SYSSTACK BEFORE any flag-modifying instruction (ZERO writes below guest RSP), switches to the active
+ * SYSSTACK watermark (tt_sys_stack_cur, protecting live outer frames across fiber switches / stack pivots), saves
+ * XMM0-XMM5, copies stack args 5..N, calls the builtin, restores XMM0-XMM5, scrubs volatile scratch regs, restores
+ * RFLAGS on the host stack, switches back to guest RSP, and transfers to the callback (or returns via ret if cleared). */
 __asm__(".pushsection .text\n"
         ".globl tt_instr_nt_entry\n.hidden tt_instr_nt_entry\n.type tt_instr_nt_entry,@function\n"
         "tt_instr_nt_entry:\n"
         "    .cfi_startproc\n"
-        "    movq %rsp, %r10\n"                  /* guest_rsp */
-        "    movq %fs:tt_sys_stack_top@tpoff, %r11\n"
-        "    testq %r11, %r11\n"
-        "    jz 11f\n"
-        "    cmpq %r11, %rsp\n"
+        "    movq %rsp, %r10\n"                  /* guest_rsp (does not alter flags) */
+        "    movq %fs:tt_sys_stack_scratch@tpoff, %rsp\n" /* 16B scratch at top of SYSSTACK (does not alter flags) */
+        "    pushfq\n"                           /* exact guest RFLAGS, 0 writes below guest_rsp */
+        "    popq %r11\n"                        /* r11 = exact guest RFLAGS */
+        "    movq %fs:tt_sys_stack_cur@tpoff, %rsp\n"
+        "    cmpq %fs:tt_sys_stack_top@tpoff, %r10\n"
         "    ja 12f\n"
-        "    cmpq %fs:tt_sys_stack_lo@tpoff, %rsp\n"
+        "    cmpq %fs:tt_sys_stack_lo@tpoff, %r10\n"
         "    jb 12f\n"
-        "11: leaq -256(%rsp), %r11\n"
-        "    andq $-16, %r11\n"
-        "12: movq %r11, %rsp\n"                  /* on 16-byte-aligned host syscall stack */
-        "    pushq %r10\n"                       /* [rbp + 8]: guest_rsp */
-        "    pushq %rbp\n"
-        "    .cfi_def_cfa_offset 16\n"
-        "    .cfi_rel_offset %rbp, 0\n"
+        "    leaq -256(%r10), %rsp\n"
+        "    andq $-16, %rsp\n"
+        "    cmpq %fs:tt_sys_stack_cur@tpoff, %rsp\n"
+        "    jbe 12f\n"
+        "    movq %fs:tt_sys_stack_cur@tpoff, %rsp\n"
+        "12: pushq %r10\n"                       /* [rbp + 8]: guest_rsp */
+        "    pushq %rbp\n"                       /* [rbp + 0]: saved rbp */
         "    movq %rsp, %rbp\n"                  /* rbp = 0 mod 16 */
-        "    .cfi_def_cfa_register %rbp\n"
+        "    .cfi_escape 0x0f,0x05,0x76,0x08,0x06,0x23,0x08\n" /* CFA = *(rbp + 8) + 8 = guest_rsp + 8 */
+        "    .cfi_escape 0x10,0x06,0x02,0x76,0x00\n"           /* rbp saved at rbp + 0 */
         "    movl %eax, %eax\n"
         "    pushq %rax\n"                       /* -8(%rbp): the number */
-        "    pushfq\n"                           /* -16(%rbp): guest RFLAGS (on host stack) */
+        "    pushq %r11\n"                       /* -16(%rbp): exact guest RFLAGS */
         "    subq $0x70, %rsp\n"                 /* rsp = rbp - 0x80 (16-byte aligned): XMM0-XMM5 + rsi scratch */
         "    movaps %xmm0, 0x00(%rsp)\n"         /* -0x80(%rbp) */
         "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x70(%rbp) */
@@ -206,7 +209,8 @@ __asm__(".pushsection .text\n"
         "    movq -16(%rbp), %r11\n"             /* guest RFLAGS */
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"                        /* 0(%rsp) = guest_rsp on host stack */
-        "    .cfi_def_cfa %rsp, 8\n"
+        "    .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n" /* CFA = *(rsp + 0) + 8 */
+        "    .cfi_same_value %rbp\n"
         "    cmpq $0x1000, %r10\n"
         "    jae 9f\n"
         "    shlq $5, %r10\n"
@@ -219,25 +223,28 @@ __asm__(".pushsection .text\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
         "    pushq %r11\n"                       /* on host syscall stack */
-        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_escape 0x0f,0x05,0x77,0x08,0x06,0x23,0x08\n"
         "    popfq\n"
-        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
         "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 8\n"
         "    jmp *%rcx\n"
         "9:  subq $0x1000, %r10\n"
         "    shlq $5, %r10\n"
         "    addq tt_instr_w32_stub_base(%rip), %r10\n"
         "    jmp 10b\n"
         "6:  movq %r10, %rcx\n"                  /* sysretq parity: RCX = stub's post-syscall ret, R11 = RFLAGS */
+        "    .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
         "    xorl %edx, %edx\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
         "    xorl %r10d, %r10d\n"
         "    pushq %r11\n"                       /* on host syscall stack */
-        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_escape 0x0f,0x05,0x77,0x08,0x06,0x23,0x08\n"
         "    popfq\n"
-        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
         "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 8\n"
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"
@@ -383,10 +390,21 @@ LONG tt_instr_set(void *cb)
     pthread_mutex_unlock(&instr_lock);
     return st;
 }
-/* sync.cpp run_apcs: a user APC through KiUserApcDispatcher */
+/* sync.cpp run_apcs: a user APC through KiUserApcDispatcher. When invoked while running on
+ * SYSSTACK (e.g. an alertable direct syscall or instrumented ntdll stub), lower tt_sys_stack_cur
+ * below tt_instr_kiuser_call's CONTEXT + frame so a guest APC that pivots RSP off SYSSTACK or
+ * switches fibers cannot clobber the live outer syscall frame (H-1). */
 void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t prev_cur = 0;
+    if (tt_syscall_on_stack(sp)) {
+        prev_cur = tt_sys_stack_cur;
+        uintptr_t nxt = (sp - 0x1000u) & ~(uintptr_t)15u;
+        if (nxt >= tt_sys_stack_lo && nxt < prev_cur) tt_sys_stack_cur = nxt;
+    }
     tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), (void *)fn, arg, 0, 0, NULL);
+    if (prev_cur) tt_sys_stack_cur = prev_cur;
 }
 /* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls; regs: its initial Rcx, Rdx,
  * Rip and Rsp in, the ones LdrInitializeThunk continued with out */

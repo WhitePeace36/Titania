@@ -1835,15 +1835,27 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     if (!teb) return;
 #ifdef __x86_64__
     uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t slo = 0, shi = 0;
+    bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    bool on_sys = has_sys && sp >= slo && sp <= shi;
+    bool on_guest = (!lo || !hi || (sp >= lo && sp <= hi));
+    if (!on_sys && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #else
     uintptr_t lo = *(uintptr_t *)(teb + TEB_StackLimit), hi = *(uintptr_t *)(teb + TEB_StackBase);
-#endif
     if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
+#endif
     void *p = __atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);
     while (p) {
         uintptr_t qa = (uintptr_t)p & ~(uintptr_t)1;
+#ifdef __x86_64__
+        bool drop = on_sys
+            ? (qa >= slo && qa <= shi && qa < sp)
+            : ((has_sys && qa >= slo && qa <= shi) || ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
+        if (!drop) break;
+#else
         if (lo && hi && !(qa >= lo && qa < hi)) break;   /* another fiber's stack */
         if (qa >= sp) break;
+#endif
         void *outer;
         if ((uintptr_t)p & 1) {
             addr_waiter_cancel((void *)qa, &outer);

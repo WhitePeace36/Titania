@@ -797,6 +797,15 @@ static inline ULONG tt_module_ldr_flags(const tt_module *m)
     uint32_t fl = 0;
     return tt_peek_u32(&m->ldr->Flags, &fl) ? fl : 0;
 }
+static inline void tt_module_sync_loadcount(tt_module *m)
+{
+    if (!m || !m->ldr) return;
+    extern tt_module *tt_main_module;
+    USHORT lc = (m->builtin || m == tt_main_module || m->pinned)
+                ? (USHORT)0xFFFFu
+                : (USHORT)(m->refcount <= 0 ? 0 : (m->refcount >= 0xFFFF ? 0xFFFF : m->refcount));
+    __atomic_store_n(&m->ldr->LoadCount, lc, __ATOMIC_RELEASE);
+}
 
 extern tt_module *tt_modules;
 extern tt_module *tt_main_module;
@@ -884,6 +893,20 @@ void tt_syscall_write_stubs(int set, uint8_t *at);
 void tt_syscall_stack_init(void *lo, void *top);
 bool tt_syscall_on_stack(uintptr_t sp);
 bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top);
+void tt_syscall_stack_unwind(uintptr_t sp);
+void tt_syscall_fiber_park(int delta);
+#ifdef __x86_64__
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_scratch __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attribute__((tls_model("local-exec")));
+#ifdef __cplusplus
+}
+#endif
+#endif
 void tt_win32u_init(void);   /* lazy win32u setup on first load / system32 image read */
 /* a builtin export looked up once into *slot (constant-initialised, no guard). The slow path is an ms_abi
  * function: an export whose body only calls through the pointer spills no xmm6-15 (a guarded static's
@@ -1755,9 +1778,29 @@ template<class T> static inline void kill_magic(T &m) { *(volatile T *)&m = 0; }
  * for its duration the thread can be stopped like any thread running the program's code */
 class AppCall {
     int saved_;
+#ifdef __x86_64__
+    uintptr_t sys_prev_ = 0;
+#endif
 public:
-    AppCall() : saved_(tt_nosuspend) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST); if (saved_ && tt_suspend_pending) tt_nosuspend_leave_slow(); }
-    ~AppCall() { tt_nosuspend = saved_; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+    AppCall() : saved_(tt_nosuspend) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (saved_ && tt_suspend_pending) tt_nosuspend_leave_slow();
+#ifdef __x86_64__
+        uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+        uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+        if (__builtin_expect(lo && sp >= lo && sp <= top, 0)) {
+            sys_prev_ = tt_sys_stack_cur;
+            uintptr_t nxt = (sp - 512u) & ~(uintptr_t)15u;
+            if (nxt >= lo && nxt < sys_prev_) tt_sys_stack_cur = nxt;
+        }
+#endif
+    }
+    ~AppCall() {
+#ifdef __x86_64__
+        if (__builtin_expect(sys_prev_ != 0, 0)) tt_sys_stack_cur = sys_prev_;
+#endif
+        tt_nosuspend = saved_; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
     AppCall(const AppCall &) = delete;
     AppCall &operator=(const AppCall &) = delete;
 };

@@ -153,8 +153,8 @@ static inline module_snapshot snapshot_module_locked(const tt_module *m, bool co
     s.found = true;
     s.builtin = m->builtin;
     s.base = m->base;
-    s.size = m->size;
-    s.entry = m->entry;
+    s.size = tt_module_size(m);
+    s.entry = tt_module_entry(m);
     memcpy(s.name, m->name, sizeof s.name);
     if (copy_paths) {
         if (m->unix_path) s.unix_path = m->unix_path;
