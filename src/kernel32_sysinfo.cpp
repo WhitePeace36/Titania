@@ -407,7 +407,7 @@ static topo *topo_detail(const std::vector<int> &ids)
                 if (f > fmax) fmax = f;
             }
         }
-        if (fmax > 0 && fmin < LONG_MAX && fmax >= fmin + fmin / 5) {
+        if (fmax > 0 && fmin < LONG_MAX && (int64_t)fmax * 5 >= (int64_t)fmin * 6) {
             long mid = fmin + (fmax - fmin) / 2;
             for (int i = 0; i < nt->n; i++)
                 if (freq[i] > 0) cap[i] = (freq[i] >= mid) ? 2 : 1;

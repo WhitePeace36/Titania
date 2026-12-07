@@ -136,6 +136,7 @@ struct Node {
     pw_proxy *proxy = nullptr;
     spa_hook listener;
     bool have_vol = false;
+    bool have_mute = false;
     Volume vol = {};
     bool mute = false;
 };
@@ -196,7 +197,7 @@ uint32_t seed_quantum(uint32_t period, unsigned stream_rate)
     return req;
 }
 
-void report(Node *n) { be_device_update(n->flow, n->name.c_str(), n->desc.c_str(), n->id, n->rate, n->channels, n->mask, n->have_vol ? &n->vol : nullptr, n->mute); }
+void report(Node *n) { be_device_update(n->flow, n->name.c_str(), n->desc.c_str(), n->id, n->rate, n->channels, n->mask, n->have_vol ? &n->vol : nullptr, n->have_mute ? (int)n->mute : -1); }
 /* The mix rate: the negotiated Format while the device runs; a suspended device has none, so then
  * audio.rate, else the graph's clock.rate, else 48 kHz (bug: an idle sink on a 44.1/96 kHz graph
  * showed 48000 until it first ran). True when it changed. */
@@ -222,7 +223,7 @@ void node_param(void *data, int, uint32_t id, uint32_t, uint32_t, const spa_pod 
     if (id != SPA_PARAM_Props) return;
     const spa_pod_prop *prop;
     const spa_pod_object *obj = (const spa_pod_object *)param;
-    bool got = false;
+    bool got_vol = false, got_mute = false, got_map = false;
     SPA_POD_OBJECT_FOREACH(obj, prop) {
         if (prop->key == SPA_PROP_channelVolumes) {
             float v[32];
@@ -230,17 +231,18 @@ void node_param(void *data, int, uint32_t id, uint32_t, uint32_t, const spa_pod 
             if (!cnt) continue;
             n->vol.channels = cnt;
             for (uint32_t c = 0; c < cnt; c++) n->vol.v[c] = (uint32_t)lrint(cbrt(v[c] > 0 ? v[c] : 0) * VOL_NORM);   /* linear -> cubic scale */
-            got = true;
+            n->have_vol = true;
+            got_vol = true;
         } else if (prop->key == SPA_PROP_mute) {
             bool m;
-            if (spa_pod_get_bool(&prop->value, &m) == 0) { n->mute = m; got = true; }
+            if (spa_pod_get_bool(&prop->value, &m) == 0) { n->mute = m; n->have_mute = true; got_mute = true; }
         } else if (prop->key == SPA_PROP_channelMap) {
             uint32_t pos[32];
             uint32_t cnt = spa_pod_copy_array(&prop->value, SPA_TYPE_Id, pos, 32);
-            if (cnt) { n->channels = cnt > 8 ? 8 : cnt; n->mask = mask_of(pos, n->channels); }
+            if (cnt) { n->channels = cnt > 8 ? 8 : cnt; n->mask = mask_of(pos, n->channels); got_map = true; }
         }
     }
-    if (got && n->vol.channels) { n->have_vol = true; report(n); }
+    if (got_vol || got_mute || got_map) report(n);
 }
 const pw_node_events node_events = { PW_VERSION_NODE_EVENTS, nullptr, node_param };
 
@@ -545,7 +547,7 @@ public:
     bool active_ = false;         /* atomic: true while stream is actively streaming (for sub-quantum interpolation) */
     uint32_t snap_gen_ = 0;       /* atomic: bumped on flush() so stale pre-flush snapshots are ignored */
     uint32_t snap_valid_ = 0;     /* atomic: 1 once RT process() published a timing snapshot */
-    struct {
+    struct alignas(8) {
         uint32_t seq;             /* seqlock: odd while RT process() writes, even when stable */
         uint32_t gen;             /* snap_gen_ at snapshot time */
         uint64_t played;          /* audible played frames at snapshot time */
@@ -716,21 +718,28 @@ public:
 
     void set_active(bool on) override
     {
-        __atomic_store_n(&active_, on, __ATOMIC_RELEASE);
+        if (!on) __atomic_store_n(&active_, false, __ATOMIC_RELEASE);
         if (is_invalidated()) return;
-        LoopLock l;
-        if (!s_ || is_invalidated() || __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTED) return;
-        pw.p_pw_stream_set_active(s_, on);
+        {
+            LoopLock l;
+            if (!s_ || is_invalidated() || __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTED) return;
+            pw.p_pw_stream_set_active(s_, on);
+            /* Invalidate pre-pause/pre-resume snap_mono_ns so Stop()->sleep->Start()->GetPosition()
+             * never leaps forward by a full quantum before the first post-resume RT process() runs (H2). */
+            __atomic_add_fetch(&snap_gen_, 1, __ATOMIC_ACQ_REL);
+        }
+        if (on) __atomic_store_n(&active_, true, __ATOMIC_RELEASE);
     }
     void flush() override
     {
-        __atomic_add_fetch(&snap_gen_, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&snap_gen_, 1, __ATOMIC_ACQ_REL);
         if (is_invalidated()) return;
         if (capture_) {
             st(&r_, ld(&w_));
             LoopLock l;
             if (s_ && !is_invalidated() && __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTED)
                 pw.p_pw_stream_flush(s_, false);
+            __atomic_add_fetch(&snap_gen_, 1, __ATOMIC_ACQ_REL);
             return;
         }
         st(&drop_to_, ld(&w_));
@@ -738,6 +747,9 @@ public:
         LoopLock l;
         if (s_ && !is_invalidated() && __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTED)
             pw.p_pw_stream_flush(s_, false);
+        /* Second bump AFTER pw_stream_flush() ensures any RT process() that ran mid-flush
+         * cannot stamp a pre-flush timing snapshot with the final generation (H2). */
+        __atomic_add_fetch(&snap_gen_, 1, __ATOMIC_ACQ_REL);
     }
     uint32_t buffered_frames(uint32_t period) override
     {
@@ -1021,18 +1033,22 @@ public:
         spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
         spa_pod_frame fr;
         spa_pod_builder_push_object(&b, &fr, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-        if (v) {
+        bool any = false;
+        if (v && v->channels > 0) {
             float lin[32];
-            for (unsigned c = 0; c < v->channels; c++) { double x = (double)v->v[c] / VOL_NORM; lin[c] = (float)(x * x * x); }
+            unsigned ch = v->channels > 32 ? 32 : v->channels;
+            for (unsigned c = 0; c < ch; c++) { double x = (double)v->v[c] / VOL_NORM; lin[c] = (float)(x * x * x); }
             spa_pod_builder_prop(&b, SPA_PROP_channelVolumes, 0);
-            spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, v->channels, lin);
+            spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, ch, lin);
+            any = true;
         }
         if (mute >= 0) {
             spa_pod_builder_prop(&b, SPA_PROP_mute, 0);
             spa_pod_builder_bool(&b, mute);
+            any = true;
         }
         const spa_pod *pod = (const spa_pod *)spa_pod_builder_pop(&b, &fr);
-        pw_node_set_param((pw_node *)n->proxy, SPA_PARAM_Props, 0, pod);
+        if (any) pw_node_set_param((pw_node *)n->proxy, SPA_PARAM_Props, 0, pod);
     }
     void set_volume(const std::string &device, int flow, const Volume &v) override { set_props(device, flow, &v, -1); }
     void set_mute(const std::string &device, int flow, bool mute) override { set_props(device, flow, nullptr, mute); }

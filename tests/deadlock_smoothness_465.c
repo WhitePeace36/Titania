@@ -30,6 +30,15 @@ typedef LONG NTSTATUS_;
 #define ST_INFO_LENGTH_MISMATCH ((NTSTATUS_)0xC0000004L)
 
 /* ---- 1. UDP burst WSAEventSelect + recvfrom + partial-read + re-arm ---- */
+struct c2_wait_ctx { WSAEVENT ev; volatile LONG ready; DWORD wr; };
+static DWORD WINAPI c2_waiter_thread(void *p)
+{
+    struct c2_wait_ctx *c = (struct c2_wait_ctx *)p;
+    InterlockedExchange(&c->ready, 1);
+    c->wr = WaitForSingleObject(c->ev, 2000);
+    return 0;
+}
+
 static void test_udp_burst(void)
 {
     WSADATA wd;
@@ -129,6 +138,90 @@ static void test_udp_burst(void)
     closesocket(rx);
     closesocket(tx);
     WSACloseEvent(ev);
+
+    /* C1 + C2 regression: waiter thread ALREADY asleep in WaitForSingleObject(ev) while another
+     * thread performs a partial recvfrom() on a multi-packet UDP burst must wake immediately. */
+    {
+        struct wait_arg { WSAEVENT ev; volatile LONG started; DWORD res; };
+        SOCKET rx2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET tx2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in a2 = { 0 };
+        a2.sin_family = AF_INET;
+        a2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(rx2, (struct sockaddr *)&a2, sizeof a2) == 0);
+        int al2 = sizeof a2;
+        CHECK(getsockname(rx2, (struct sockaddr *)&a2, &al2) == 0);
+        WSAEVENT ev2 = WSACreateEvent();
+        CHECK(WSAEventSelect(rx2, ev2, FD_READ) == 0);
+
+        for (int i = 0; i < 20; i++) {
+            uint32_t v = (uint32_t)i;
+            CHECK(sendto(tx2, (const char *)&v, sizeof v, 0, (struct sockaddr *)&a2, sizeof a2) == (int)sizeof v);
+        }
+        CHECK(WaitForSingleObject(ev2, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAEnumNetworkEvents(rx2, ev2, &ne) == 0 && (ne.lNetworkEvents & FD_READ));
+
+        /* Spawn waiter thread that blocks in WaitForSingleObject(ev2, 2000) BEFORE main thread calls recvfrom */
+        struct c2_wait_ctx wctx = { ev2, 0, WAIT_FAILED };
+        HANDLE wt = CreateThread(NULL, 0, c2_waiter_thread, &wctx, 0, NULL);
+        CHECK(wt != NULL);
+        while (!InterlockedCompareExchange(&wctx.ready, 0, 0)) SwitchToThread();
+        Sleep(20); /* waiter is now asleep on ev2->wait_head */
+        uint32_t first = 0xFFFFFFFFu;
+        CHECK(recvfrom(rx2, (char *)&first, sizeof first, 0, NULL, NULL) == (int)sizeof first && first == 0);
+        CHECK(WaitForSingleObject(wt, 2000) == WAIT_OBJECT_0);
+        CloseHandle(wt);
+        CHECK(wctx.wr == WAIT_OBJECT_0);
+        CHECK(WSAEnumNetworkEvents(rx2, ev2, &ne) == 0 && (ne.lNetworkEvents & FD_READ));
+        closesocket(rx2);
+        closesocket(tx2);
+        WSACloseEvent(ev2);
+    }
+
+    /* H1 regression: TCP WSAEventSelect(FD_READ | FD_CLOSE) partial read + peer shutdown/close ->
+     * immediate WaitForSingleObject(ce, 0) + WSAEnumNetworkEvents must see FD_CLOSE synchronously. */
+    {
+        SOCKET lst = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in la = { 0 };
+        la.sin_family = AF_INET;
+        la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(lst, (struct sockaddr *)&la, sizeof la) == 0);
+        int lal = sizeof la;
+        CHECK(getsockname(lst, (struct sockaddr *)&la, &lal) == 0);
+        CHECK(listen(lst, 4) == 0);
+
+        SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(connect(c, (struct sockaddr *)&la, sizeof la) == 0);
+        SOCKET s = accept(lst, NULL, NULL);
+        CHECK(s != INVALID_SOCKET);
+
+        WSAEVENT ce = WSACreateEvent();
+        CHECK(WSAEventSelect(c, ce, FD_READ | FD_CLOSE) == 0);
+        CHECK(send(s, "hello world", 11, 0) == 11);
+        CHECK(WaitForSingleObject(ce, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && (ne.lNetworkEvents & FD_READ));
+
+        /* Partial read (leaves 6 bytes -> deferred re-arm active), then peer sends FIN */
+        char buf[32];
+        CHECK(recv(c, buf, 5, 0) == 5 && !memcmp(buf, "hello", 5));
+        CHECK(shutdown(s, SD_SEND) == 0);
+        closesocket(s);
+        Sleep(20);
+
+        /* Zero-timeout wait + enum must observe FD_READ and FD_CLOSE synchronously */
+        CHECK(WaitForSingleObject(ce, 0) == WAIT_OBJECT_0);
+        CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 &&
+              (ne.lNetworkEvents & FD_READ) &&
+              (ne.lNetworkEvents & FD_CLOSE) &&
+              ne.iErrorCode[FD_CLOSE_BIT] == 0);
+        CHECK(recv(c, buf, sizeof buf, 0) == 6 && !memcmp(buf, " world", 6));
+        CHECK(recv(c, buf, sizeof buf, 0) == 0);
+
+        closesocket(c);
+        closesocket(lst);
+        WSACloseEvent(ce);
+    }
+
     WSACleanup();
 }
 
@@ -391,7 +484,41 @@ static void test_audio_clock_monotonic(void)
             PropVariantClear(&pv);
             CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AudioEndpoint_Association, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal != NULL);
             PropVariantClear(&pv);
+            /* PS-1: NULL REFPROPERTYKEY / NULL out guards */
+            CHECK(IPropertyStore_GetCount(ps, NULL) == E_POINTER);
+            CHECK(IPropertyStore_GetAt(ps, 0, NULL) == E_POINTER);
+            CHECK(IPropertyStore_GetValue(ps, NULL, &pv) == E_POINTER);
+            CHECK(IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, NULL) == E_POINTER);
+            CHECK(IPropertyStore_SetValue(ps, NULL, &pv) == E_POINTER);
             IPropertyStore_Release(ps);
+        }
+
+        /* PS-1: capture endpoints must not advertise render-only PhysicalSpeakers/FullRangeSpeakers */
+        IMMDeviceCollection *cap_col = NULL;
+        if (SUCCEEDED(IMMDeviceEnumerator_EnumAudioEndpoints(en, eCapture, DEVICE_STATE_ACTIVE, &cap_col)) && cap_col) {
+            UINT cap_n = 0;
+            if (SUCCEEDED(IMMDeviceCollection_GetCount(cap_col, &cap_n)) && cap_n > 0) {
+                IMMDevice *cdev = NULL;
+                if (SUCCEEDED(IMMDeviceCollection_Item(cap_col, 0, &cdev)) && cdev) {
+                    IPropertyStore *cps = NULL;
+                    if (SUCCEEDED(IMMDevice_OpenPropertyStore(cdev, STGM_READ, &cps)) && cps) {
+                        DWORD ccnt = 0;
+                        CHECK(SUCCEEDED(IPropertyStore_GetCount(cps, &ccnt)) && ccnt >= 13);
+                        int saw_render_only = 0;
+                        for (DWORD i = 0; i < ccnt; i++) {
+                            PROPERTYKEY pk;
+                            CHECK(SUCCEEDED(IPropertyStore_GetAt(cps, i, &pk)));
+                            if (IsEqualPropertyKey(pk, PKEY_AudioEndpoint_PhysicalSpeakers) ||
+                                IsEqualPropertyKey(pk, PKEY_AudioEndpoint_FullRangeSpeakers))
+                                saw_render_only = 1;
+                        }
+                        CHECK(!saw_render_only);
+                        IPropertyStore_Release(cps);
+                    }
+                    IMMDevice_Release(cdev);
+                }
+            }
+            IMMDeviceCollection_Release(cap_col);
         }
 
         IMMEndpoint *ep = NULL;
@@ -406,8 +533,13 @@ static void test_audio_clock_monotonic(void)
         if (ev) {
             UINT ch = 0;
             float sc = -1.0f;
+            BOOL orig_mute = FALSE, cur_mute = FALSE;
             CHECK(SUCCEEDED(IAudioEndpointVolume_GetChannelCount(ev, &ch)) && ch >= 1);
             CHECK(SUCCEEDED(IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, 0, &sc)) && sc >= 0.0f && sc <= 1.0f);
+            CHECK(SUCCEEDED(IAudioEndpointVolume_GetMute(ev, &orig_mute)));
+            CHECK(SUCCEEDED(IAudioEndpointVolume_SetMute(ev, !orig_mute, NULL)));
+            CHECK(SUCCEEDED(IAudioEndpointVolume_GetMute(ev, &cur_mute)) && cur_mute == !orig_mute);
+            CHECK(SUCCEEDED(IAudioEndpointVolume_SetMute(ev, orig_mute, NULL)));
             IAudioEndpointVolume_Release(ev);
         }
     }
@@ -457,6 +589,31 @@ static void test_audio_clock_monotonic(void)
                     }
                     CHECK(back == 0);
                     CHECK(last_pos > first_pos);
+
+                    /* H2 regression: Stop() -> Sleep(50) -> Start() -> immediate GetPosition() must stay
+                     * monotonic and NOT leap forward by an entire stale-snapshot quantum immediately on Start(). */
+                    CHECK(SUCCEEDED(IAudioClient_Stop(ac)));
+                    UINT64 pos_stopped = 0, qpc_stopped = 0;
+                    CHECK(SUCCEEDED(IAudioClock_GetPosition(clk, &pos_stopped, &qpc_stopped)));
+                    Sleep(50);
+                    CHECK(SUCCEEDED(IAudioClient_Start(ac)));
+                    UINT64 pos_resumed = 0, qpc_resumed = 0;
+                    CHECK(SUCCEEDED(IAudioClock_GetPosition(clk, &pos_resumed, &qpc_resumed)));
+                    CHECK(pos_resumed >= pos_stopped);
+                    /* Immediate read right after Start() should not jump by >= 50ms of stale pause time */
+                    CHECK(pos_resumed - pos_stopped < freq / 25);
+
+                    /* H2 regression: Stop() -> Reset() (flush()) -> Start() stays monotonic/sane */
+                    CHECK(SUCCEEDED(IAudioClient_Stop(ac)));
+                    CHECK(SUCCEEDED(IAudioClient_Reset(ac)));
+                    if (SUCCEEDED(IAudioRenderClient_GetBuffer(rc, buf_frames, &data)))
+                        IAudioRenderClient_ReleaseBuffer(rc, buf_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+                    CHECK(SUCCEEDED(IAudioClient_Start(ac)));
+                    UINT64 pos_r0 = 0, pos_r1 = 0, qpc_r = 0;
+                    CHECK(SUCCEEDED(IAudioClock_GetPosition(clk, &pos_r0, &qpc_r)));
+                    Sleep(25);
+                    CHECK(SUCCEEDED(IAudioClock_GetPosition(clk, &pos_r1, &qpc_r)));
+                    CHECK(pos_r1 >= pos_r0);
                     IAudioClient_Stop(ac);
                 }
                 if (clk) IAudioClock_Release(clk);

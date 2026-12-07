@@ -661,7 +661,7 @@ void tt_dinput_keyboard(unsigned dik, bool down)
 }
 void tt_dinput_mouse_move(double dx, double dy)
 {
-    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&di_lock);
     g_frac_x += dx; g_frac_y += dy;
     LONG ix = (LONG)g_frac_x, iy = (LONG)g_frac_y;
@@ -684,7 +684,7 @@ void tt_dinput_mouse_button(int b, bool down)
 }
 void tt_dinput_mouse_wheel(int delta)
 {
-    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&di_lock);
     for (Device *dv : acquired) if (dv->d.kind == MOUSE && dv->foreground_ok()) dv->put(2, (DWORD)delta, true);
     pthread_mutex_unlock(&di_lock);

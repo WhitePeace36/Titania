@@ -1572,10 +1572,13 @@ void tt_ws2::flush_deferred_locked(tt_sock *s)
     int fd = s->o->u.file.fd;
     if (fd < 0) return;
     LONG act = s->mask & s->enabled;
-    if ((s->type != SOCK_STREAM || s->state == ST_CONNECTED) && !s->dead && (act & (WS_FD_READ | WS_FD_OOB))) {
+    bool check_close = (s->type == SOCK_STREAM && !s->rd_eof && (act & WS_FD_CLOSE));
+    if ((s->type != SOCK_STREAM || s->state == ST_CONNECTED) && !s->dead &&
+        ((act & (WS_FD_READ | WS_FD_OOB)) || check_close)) {
         short pev = 0;
         if (act & WS_FD_READ) pev |= POLLIN;
         if (!s->rd_eof && (act & WS_FD_OOB)) pev |= POLLPRI;
+        if (check_close) pev |= POLLRDHUP;
         LONG fire = 0;
         if (is_udp(s) && (act & WS_FD_READ) && udp_readable_pending(s)) fire |= WS_FD_READ;
         if (pev) {
@@ -1592,10 +1595,22 @@ void tt_ws2::flush_deferred_locked(tt_sock *s)
                     if ((re & POLLPRI) && (act & WS_FD_OOB)) fire |= WS_FD_OOB;
                 } else {
                     if ((re & POLLPRI) && !s->rd_eof && (act & WS_FD_OOB)) fire |= WS_FD_OOB;
-                    if (re & (POLLIN | POLLERR | POLLHUP)) {
+                    if (re & (POLLIN | POLLRDHUP | POLLERR | POLLHUP)) {
                         char c;
                         ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                        int err = r < 0 ? errno : 0;
                         if (r > 0 && (act & WS_FD_READ)) fire |= WS_FD_READ;
+                        if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (re & POLLERR))) {
+                            if (!s->dead) {
+                                s->dead = true;
+                                fire |= WS_FD_CLOSE;
+                                s->errs[5] = (!err || err == ECONNRESET || err == EPIPE) ? WSAECONNABORTED : errno_to_wsa(err);
+                            }
+                        } else if (!s->rd_eof && (r == 0 || (re & (POLLRDHUP | POLLHUP)))) {
+                            s->rd_eof = true;
+                            fire |= WS_FD_CLOSE;
+                            s->errs[5] = 0;
+                        }
                     }
                 }
             }
@@ -1672,14 +1687,21 @@ void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
     pthread_mutex_lock(&s->m);
     if (consumed) {
         __atomic_store_n(&s->recorded, s->recorded & ~bits, __ATOMIC_RELAXED);   /* a recorded but unread event of these kinds is gone, too */
-        if (s->ev && !s->hwnd && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0) {
+        if (s->ev && !s->ev->sh && !s->hwnd && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0) {
             if ((s->enabled & bits) != bits || s->quiet) {
                 LONG prev = s->deferred_reenable;
                 LONG next = prev | bits;
                 if (next != prev) {
-                    if (!prev) __atomic_add_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+                    /* Publish deferred_reenable BEFORE sock_ev_dirty (C1), then Dekker-check
+                     * wait_head with SEQ_CST so an already-sleeping waiter is never stranded (C2). */
                     __atomic_store_n(&s->deferred_reenable, next, __ATOMIC_RELEASE);
+                    if (!prev) __atomic_add_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_SEQ_CST);
+                    else __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                } else {
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 }
+                if (__atomic_load_n(&s->ev->wait_head, __ATOMIC_SEQ_CST) != nullptr)
+                    flush_deferred_locked(s);
             }
             pthread_mutex_unlock(&s->m);
             return;

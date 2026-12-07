@@ -70,9 +70,9 @@ Backend *make_pipewire_backend();
 
 } // namespace tt_audio_be
 
-/* hooks into audio.cpp (any thread; never TEB-touching) */
+/* hooks into audio.cpp (any thread; never TEB-touching); mute: -1 unknown/unchanged, 0 unmuted, 1 muted */
 void be_device_update(int flow, const char *name, const char *desc, uint32_t index, unsigned rate, unsigned channels, DWORD mask,
-                      const tt_audio_be::Volume *vol, bool mute);
+                      const tt_audio_be::Volume *vol, int mute);
 void be_device_removed(int flow, uint32_t index);
 void be_defaults(const char *sink, const char *source);   /* nullptr: unchanged */
 DWORD be_default_mask(unsigned channels);

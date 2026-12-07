@@ -1964,7 +1964,7 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
         IPropertyStore_mf *ps = nullptr;
         if (d->OpenPropertyStore(0 /* STGM_READ */, &ps) >= 0 && ps) {
             PROPVARIANT pv = {};
-            if (ps->GetValue(pkey_friendly, &pv) >= 0) {
+            if (ps->GetValue(&pkey_friendly, &pv) >= 0) {
                 if (pv.vt == VT_LPWSTR && pv.pwszVal) act->SetString(MF_DEVSOURCE_ATTR_FRIENDLY_NAME, pv.pwszVal);
                 prop_clear(&pv);
             }

@@ -126,7 +126,7 @@ void dev_name(int flow, UINT id, WCHAR out[32])
     IPropertyStore_ *ps = nullptr;
     if (d && d->OpenPropertyStore(0, &ps) == S_OK) {
         PROPVARIANT v = {};
-        if (ps->GetValue(PKEY_Device_FriendlyName_, &v) == S_OK && v.vt == VT_LPWSTR && v.pwszVal) {
+        if (ps->GetValue(&PKEY_Device_FriendlyName_, &v) == S_OK && v.vt == VT_LPWSTR && v.pwszVal) {
             size_t i = 0;
             for (; v.pwszVal[i] && i < 31; i++) out[i] = v.pwszVal[i];
             out[i] = 0;

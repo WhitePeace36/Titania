@@ -100,11 +100,11 @@ bool endpoint_guid(IMMDevice_ *dev, GUID *g, WCHAR **name)
     IPropertyStore_ *ps = nullptr;
     if (dev->OpenPropertyStore(0 /* STGM_READ */, &ps) != S_OK) return false;
     PROPVARIANT v = {};
-    bool ok = ps->GetValue(PKEY_AudioEndpoint_GUID_, &v) == S_OK && v.vt == VT_LPWSTR && parse_guid(v.pwszVal, g);
+    bool ok = ps->GetValue(&PKEY_AudioEndpoint_GUID_, &v) == S_OK && v.vt == VT_LPWSTR && parse_guid(v.pwszVal, g);
     k32().PropVariantClear(&v);
     if (ok && name) {
         PROPVARIANT n = {};
-        *name = ps->GetValue(PKEY_Device_FriendlyName_, &n) == S_OK && n.vt == VT_LPWSTR ? tt_co_wcsdup(n.pwszVal) : nullptr;
+        *name = ps->GetValue(&PKEY_Device_FriendlyName_, &n) == S_OK && n.vt == VT_LPWSTR ? tt_co_wcsdup(n.pwszVal) : nullptr;
         k32().PropVariantClear(&n);
     }
     ps->Release();

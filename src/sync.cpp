@@ -1162,7 +1162,8 @@ void tt_thread_wake_msg(tt_thread *t)
 }
 
 /* ---- waiting ---- */
-static WINAPI __attribute__((noinline)) bool ms_call_extra(bool (*f)(void)) { return f(); }
+static WINAPI __attribute__((noinline, cold)) void ms_sock_ev_flush(tt_object *o) { tt_sock_ev_flush(o); }
+static WINAPI __attribute__((noinline, cold)) bool ms_call_extra(bool (*f)(void)) { return f(); }
 /* Spinning before sleeping. A thread about to sleep in a wait first watches its wait block for
  * a few microseconds: when the object comes within that time (thread ping-pong, job queues, a
  * short critical section), neither side pays a context switch, and the signaller skips the futex
@@ -1361,6 +1362,16 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 punlock(o); ounlock(o);
             }
         }
+        /* Dekker handshake with ws2_32 reenable() (C2): after wait_head is published and all object
+         * locks are released, check sock_ev_dirty with SEQ_CST so a deferred FD_READ/FD_OOB cannot
+         * race past our pre-wait check and strand this waiter. */
+        if (count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            for (DWORD i = 0; i < count; i++) {
+                if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0))
+                    ms_sock_ev_flush(objs[i]);
+            }
+        }
         bool spun = false, have_deadline = false, timed_out = false;
         struct timespec deadline;
         for (;;) {
@@ -1473,7 +1484,6 @@ static TT_AI HANDLE std_translate(HANDLE h)
 }
 static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
 
-static WINAPI __attribute__((noinline, cold)) void ms_sock_ev_flush(tt_object *o) { tt_sock_ev_flush(o); }
 /* the MS ABI core of WaitForMultipleObjects(Ex), NtWaitForMultipleObjects, MsgWaitForMultipleObjects */
 static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, const HANDLE *hs, bool all, DWORD timeout, bool alertable, bool (*extra)(void), bool kernel32)
 {

@@ -202,8 +202,8 @@ struct IMMNotificationClient : tt::IUnknown {
 struct IPropertyStore : tt::IUnknown {
     virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
     virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
-    virtual HRESULT WINAPI SetValue(const PROPERTYKEY &key, const PROPVARIANT &v) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *v) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *v) = 0;
     virtual HRESULT WINAPI Commit() = 0;
 };
 

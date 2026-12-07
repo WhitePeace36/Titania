@@ -331,8 +331,15 @@ void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy
     tt_wl_set_cursor_image_keyed(0, 0, premul, w, h, hx, hy);
 }
 
-static void locked_locked(void *d, struct zwp_locked_pointer_v1 *l) {}
-static void locked_unlocked(void *d, struct zwp_locked_pointer_v1 *l) {}
+static void locked_locked(void *d, struct zwp_locked_pointer_v1 *l) { (void)d; (void)l; }
+static void locked_unlocked(void *d, struct zwp_locked_pointer_v1 *l)
+{
+    (void)d; (void)l;
+    /* Persistent lock deactivation resets the compositor's cursor position hint (M1). */
+    tt_wl_lock();
+    pw.hint_sent = false;
+    tt_wl_unlock();
+}
 static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_locked, locked_unlocked };
 
 /* ------------------------------------------------------------------ SetCursorPos: wp_pointer_warp_v1

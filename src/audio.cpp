@@ -57,11 +57,18 @@ namespace {
 
 const GUID GUID_NULL_ = {};
 
-const PROPERTYKEY *const prop_keys[] = {
+const PROPERTYKEY *const prop_keys_render[] = {
     &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_Device_EnumeratorName,
     &PKEY_Device_ContainerId, &PKEY_Device_InstanceId, &PKEY_DeviceInterface_FriendlyName,
     &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_Association, &PKEY_AudioEndpoint_PhysicalSpeakers,
     &PKEY_AudioEndpoint_GUID, &PKEY_AudioEndpoint_FullRangeSpeakers, &PKEY_AudioEndpoint_Supports_EventDriven_Mode,
+    &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
+};
+const PROPERTYKEY *const prop_keys_capture[] = {
+    &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_Device_EnumeratorName,
+    &PKEY_Device_ContainerId, &PKEY_Device_InstanceId, &PKEY_DeviceInterface_FriendlyName,
+    &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_Association,
+    &PKEY_AudioEndpoint_GUID, &PKEY_AudioEndpoint_Supports_EventDriven_Mode,
     &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
 };
 
@@ -344,7 +351,7 @@ const char *app_name()
 DWORD be_default_mask(unsigned ch) { return default_mask(ch); }
 
 void be_device_update(int flow, const char *name, const char *desc, uint32_t index, unsigned rate, unsigned channels, DWORD mask,
-                      const Volume *volp, bool mute)
+                      const Volume *volp, int mute_state)
 {
     unsigned ch = channels > 8 ? 8 : channels ? channels : 2;
     Device *d = nullptr;
@@ -389,10 +396,16 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     std::string id = d->id;
     pthread_mutex_unlock(&be.lock);
     bool changed = false;
-    if (volp && volp->channels > 0) {
-        Volume vol = *volp;
+    bool have_vol = volp && volp->channels > 0;
+    if (have_vol || mute_state >= 0) {
         pthread_mutex_lock(&be.vlock);
-        d->vol_reported = true;
+        if (!have_vol && !d->vol_reported && d->vol.channels != ch) {
+            d->vol.channels = ch;
+            for (unsigned i = 0; i < ch; i++) d->vol.v[i] = tt_audio_be::VOL_NORM;
+        }
+        Volume vol = have_vol ? *volp : d->vol;
+        bool mute = mute_state >= 0 ? (mute_state != 0) : d->mute;
+        if (have_vol) d->vol_reported = true;
         bool stale = false;
         if (d->want_until) {
             if (tt_audio_be::vol_equal(d->want_vol, vol, 1) && d->want_mute == mute) { d->want_until = 0; d->srv_pending = false; pthread_cond_broadcast(&be.vcond); }   /* our request arrived */
@@ -693,7 +706,7 @@ public:
     {
         tt_audio_be::Volume v = {};
         v.channels = 2; v.v[0] = v.v[1] = tt_audio_be::VOL_NORM;
-        be_device_update(0, "mock_sink", "Titania Mock Quantum Sink", 1, 48000, 2, 0x3, &v, false);
+        be_device_update(0, "mock_sink", "Titania Mock Quantum Sink", 1, 48000, 2, 0x3, &v, 0);
         be_defaults("mock_sink", nullptr);
         return true;
     }
@@ -798,7 +811,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
     if (!d) return -1;
     if (what == 1) be_device_removed(eRender, index);
     else {
-        be_device_update(eRender, name.c_str(), desc.c_str(), index, rate, ch, mask, nullptr, false);
+        be_device_update(eRender, name.c_str(), desc.c_str(), index, rate, ch, mask, nullptr, -1);
         pthread_mutex_lock(&be.lock);
         pick_defaults_locked();
         pthread_mutex_unlock(&be.lock);
@@ -2681,20 +2694,31 @@ public:
 
 class PropertyStore final : public tt::Com<PropertyStore, IPropertyStore> {
     Device *d_;
+    bool is_render() const { tt::ScopedLock l(be.lock); return d_->flow == eRender; }
 public:
     explicit PropertyStore(Device *d) : d_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStore }); }
-    HRESULT WINAPI GetCount(DWORD *n) override { if (!n) return E_POINTER; *n = sizeof prop_keys / sizeof *prop_keys; return S_OK; }
-    HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *k) override
+    HRESULT WINAPI GetCount(DWORD *n) override
     {
-        if (!k) return E_POINTER;
-        if (i >= sizeof prop_keys / sizeof *prop_keys) return E_INVALIDARG;
-        *k = *prop_keys[i];
+        if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
+        *n = is_render() ? (DWORD)(sizeof prop_keys_render / sizeof *prop_keys_render)
+                         : (DWORD)(sizeof prop_keys_capture / sizeof *prop_keys_capture);
         return S_OK;
     }
-    HRESULT WINAPI GetValue(const PROPERTYKEY &k, PROPVARIANT *v) override
+    HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *k) override
     {
-        if (!v) return E_POINTER;
+        if (!k || !tt_mem_writable(k, sizeof *k)) return E_POINTER;
+        bool ren = is_render();
+        DWORD cnt = ren ? (DWORD)(sizeof prop_keys_render / sizeof *prop_keys_render)
+                        : (DWORD)(sizeof prop_keys_capture / sizeof *prop_keys_capture);
+        if (i >= cnt) return E_INVALIDARG;
+        *k = ren ? *prop_keys_render[i] : *prop_keys_capture[i];
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(const PROPERTYKEY *pk, PROPVARIANT *v) override
+    {
+        if (!pk || !v || !tt_mem_readable(pk, sizeof *pk) || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+        const PROPERTYKEY k = *pk;
         memset(v, 0, sizeof *v);
         Device d;
         { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
@@ -2747,7 +2771,11 @@ public:
         }
         return S_OK;   /* unknown keys: VT_EMPTY, like Windows */
     }
-    HRESULT WINAPI SetValue(const PROPERTYKEY &, const PROPVARIANT &) override { return STG_E_ACCESSDENIED; }
+    HRESULT WINAPI SetValue(const PROPERTYKEY *pk, const PROPVARIANT *pv) override
+    {
+        if (!pk || !pv || !tt_mem_readable(pk, sizeof *pk) || !tt_mem_readable(pv, sizeof *pv)) return E_POINTER;
+        return STG_E_ACCESSDENIED;
+    }
     HRESULT WINAPI Commit() override { return S_OK; }
 };
 

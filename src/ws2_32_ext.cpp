@@ -629,7 +629,8 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!ne) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     static BOOL (WINAPI *pResetEvent)(HANDLE);
-    if (!pResetEvent) pResetEvent = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent");
+    auto reset_ev = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
+    if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, reset_ev, __ATOMIC_RELEASE); }
     pthread_mutex_lock(&r.s->m);
     if (r.s->deferred_reenable) flush_deferred_locked(r.s);
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
@@ -637,34 +638,38 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
     for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (got >> i) & 1 ? r.s->errs[i] : 0;
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
-    if (ev && pResetEvent) pResetEvent(ev);   /* under the lock: a new event cannot slip between */
+    if (ev && reset_ev) reset_ev(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);
     return 0;
 }
 WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void)
 {
     static HANDLE (WINAPI *pCreateEventA)(void *, BOOL, BOOL, LPCSTR);
-    if (!pCreateEventA) pCreateEventA = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA");
-    return pCreateEventA(nullptr, TRUE, FALSE, nullptr);
+    auto fn = __atomic_load_n(&pCreateEventA, __ATOMIC_ACQUIRE);
+    if (!fn) { fn = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA"); __atomic_store_n(&pCreateEventA, fn, __ATOMIC_RELEASE); }
+    return fn(nullptr, TRUE, FALSE, nullptr);
 }
 static WINAPI BOOL tt_WSACloseEvent(HANDLE h) { return tt_handle_close(h); }
 WINAPI BOOL tt_ws2::tt_WSASetEvent(HANDLE h)
 {
     static BOOL (WINAPI *pSetEvent)(HANDLE);
-    if (!pSetEvent) pSetEvent = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent");
-    return pSetEvent(h);
+    auto fn = __atomic_load_n(&pSetEvent, __ATOMIC_ACQUIRE);
+    if (!fn) { fn = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"); __atomic_store_n(&pSetEvent, fn, __ATOMIC_RELEASE); }
+    return fn(h);
 }
 static WINAPI BOOL tt_WSAResetEvent(HANDLE h)
 {
     static BOOL (WINAPI *pResetEvent)(HANDLE);
-    if (!pResetEvent) pResetEvent = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent");
-    return pResetEvent(h);
+    auto fn = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
+    if (!fn) { fn = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, fn, __ATOMIC_RELEASE); }
+    return fn(h);
 }
 static WINAPI DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
 {
     static DWORD (WINAPI *pWFMOEx)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
-    if (!pWFMOEx) pWFMOEx = k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx");
-    return pWFMOEx(n, evs, all, ms, alertable);
+    auto fn = __atomic_load_n(&pWFMOEx, __ATOMIC_ACQUIRE);
+    if (!fn) { fn = k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx"); __atomic_store_n(&pWFMOEx, fn, __ATOMIC_RELEASE); }
+    return fn(n, evs, all, ms, alertable);
 }
 
 /* ------------------------------------------------------------------ catalog */
