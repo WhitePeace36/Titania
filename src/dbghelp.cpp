@@ -4938,7 +4938,8 @@ static BOOL add_source_stream_impl(HANDLE process, ULONG64 base, const std::stri
         size_t got = 0;
         while (got < data.size()) {
             ssize_t r = read(fd, data.data() + got, data.size() - got);
-            if (r <= 0) break;
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
             got += (size_t)r;
         }
         close(fd);
@@ -5441,9 +5442,30 @@ static WINAPI BOOL tt_SymGetSourceFile(HANDLE process, ULONG64 base, const char 
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    void *tok = nullptr; DWORD tsz = 0;
-    if (tt_SymGetSourceFileToken(process, base, fs.c_str(), &tok, &tsz) && tok)
-        return tt_SymGetSourceFileFromToken(process, tok, params, file_path, size);
+    std::string resolved;
+    bool found_tok = false;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (m) {
+            load_pdb(p, *m);
+            for (const auto &e : m->srcsrv) {
+                if (paths_match_srcsrv(e.file, fs)) {
+                    size_t star = e.token_a.find('*');
+                    resolved = (star == std::string::npos) ? e.token_a : e.token_a.substr(0, star);
+                    found_tok = !resolved.empty();
+                    break;
+                }
+            }
+        }
+    }
+    if (found_tok) {
+        if (resolved.size() + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+        memcpy(file_path, resolved.c_str(), resolved.size() + 1);
+        return TRUE;
+    }
     char *up = tt_win_to_unix(fs.c_str());
     bool exists = up && access(up, R_OK) == 0;
     free(up);
@@ -5496,6 +5518,17 @@ static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WC
     if (tit == m->types.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     const pdb_type &t = tit->second;
     ULONG max_n = si->MaxNameLen;
+    if (max_n > 0) {
+        tt::U16 wname(t.name.c_str());
+        size_t wlen = tt_wcslen(wname.c_str());
+        size_t write_chars = std::min<size_t>(wlen, (size_t)(max_n - 1)) + 1;
+        size_t write_bytes = 0;
+        if (!tt::checked_mul(write_chars, sizeof(WCHAR), &write_bytes) ||
+            !tt_mem_writable(si->Name, write_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
     memset(si, 0, sizeof(*si));
     si->SizeOfStruct = sizeof(*si);
     si->MaxNameLen = max_n;
@@ -5581,13 +5614,30 @@ static WINAPI BOOL tt_SymGetTypeInfoEx(HANDLE process, DWORD64 mod_base, IMAGEHL
             continue;
         BYTE *row = (BYTE *)params->Buffer + (size_t)filled * (size_t)params->ReqStride;
         ULONG64 mask = 0;
+        auto ti_output_size = [](DWORD kind) -> size_t {
+            switch (kind) {
+            case 0: case 3: case 4: case 5: case 6: case 8: case 10:
+            case 12: case 13: case 14: case 20: case 24: case 26: case 31:
+                return sizeof(DWORD);
+            case 1:  return sizeof(WCHAR *);
+            case 2:  return sizeof(DWORD64);
+            case 11: return TT_64 ? 24u : 16u;
+            default: return 0u;
+            }
+        };
         for (ULONG r = 0; r < params->NumReqs && r < 64; r++) {
+            size_t needed_sz = ti_output_size(params->ReqKinds[r]);
             size_t roff = (size_t)params->ReqOffsets[r];
             size_t rsz = (size_t)params->ReqSizes[r];
             size_t rend = 0;
-            if (!tt::checked_add(roff, rsz, &rend) || rend > (size_t)params->ReqStride) continue;
-            if (tt_SymGetTypeInfo(process, mod_base, tid, params->ReqKinds[r], row + roff))
+            if (needed_sz == 0 || rsz < needed_sz ||
+                !tt::checked_add(roff, needed_sz, &rend) || rend > (size_t)params->ReqStride)
+                continue;
+            alignas(8) BYTE scratch[32] = {};
+            if (tt_SymGetTypeInfo(process, mod_base, tid, params->ReqKinds[r], scratch)) {
+                memcpy(row + roff, scratch, needed_sz);
                 mask |= (1ull << r);
+            }
         }
         if (params->ReqsValid && filled < reqs_valid_cap) {
             params->ReqsValid[filled] = mask;
@@ -5615,16 +5665,27 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
     struct rf_t { DWORD Begin, End, UnwindData; };
     const rf_t *rf = (const rf_t *)tt_SymFunctionTableAccess64(process, addr);
     if (rf && rf->UnwindData) {
-        const BYTE *uw = (const BYTE *)(uintptr_t)(m->base + (rf->UnwindData & ~1u));
-        if (tt_mem_readable(uw, 4)) {
-            BYTE codes = uw[2];
-            ULONG uw_sz = 4u + ((ULONG)((codes + 1u) & ~1u) * 2u);
-            if (!buf) { *size = uw_sz; return TRUE; }
-            if (*size < uw_sz) { *size = uw_sz; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-            if (!tt_mem_writable(buf, uw_sz) || !tt_mem_readable(uw, uw_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-            memcpy(buf, uw, uw_sz);
-            *size = uw_sz;
-            return TRUE;
+        DWORD ud = rf->UnwindData;
+        for (int hop = 0; hop < 8 && (ud & 1u); hop++) {
+            const rf_t *primary = (const rf_t *)(uintptr_t)(m->base + (ud & ~1u));
+            if (!tt_mem_readable(primary, sizeof(rf_t))) { ud = 0; break; }
+            ud = primary->UnwindData;
+        }
+        if (ud && !(ud & 1u)) {
+            const BYTE *uw = (const BYTE *)(uintptr_t)(m->base + ud);
+            if (tt_mem_readable(uw, 4)) {
+                BYTE flags = (BYTE)(uw[0] >> 3);
+                BYTE codes = uw[2];
+                ULONG uw_sz = 4u + ((ULONG)((codes + 1u) & ~1u) * 2u);
+                if (flags & 0x4u /* UNW_FLAG_CHAININFO */) uw_sz += 12u; /* RUNTIME_FUNCTION */
+                else if (flags & 0x3u /* UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER */) uw_sz += 4u; /* ExceptionHandler RVA */
+                if (!buf) { *size = uw_sz; return TRUE; }
+                if (*size < uw_sz) { *size = uw_sz; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+                if (!tt_mem_writable(buf, uw_sz) || !tt_mem_readable(uw, uw_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+                memcpy(buf, uw, uw_sz);
+                *size = uw_sz;
+                return TRUE;
+            }
         }
     }
 #endif
@@ -5665,6 +5726,22 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
     }
     const sym &s = m->syms[idx];
     ULONG max_n = si->MaxNameLen;
+    if (max_n > 0) {
+        size_t slen = 0;
+        if constexpr (sizeof(C) == 1) {
+            slen = s.name.size();
+        } else {
+            tt::U16 wname(s.name.c_str());
+            slen = tt_wcslen(wname.c_str());
+        }
+        size_t write_chars = std::min<size_t>(slen, (size_t)(max_n - 1)) + 1;
+        size_t write_bytes = 0;
+        if (!tt::checked_mul(write_chars, sizeof(C), &write_bytes) ||
+            !tt_mem_writable(si->Name, write_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
     memset(si, 0, sizeof(*si));
     si->SizeOfStruct = sizeof(*si);
     si->MaxNameLen = max_n;

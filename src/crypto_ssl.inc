@@ -129,7 +129,7 @@ struct ssl_obj {
     std::atomic<LONG> refs { 1 };
 };
 struct ssl_prov : ssl_obj {
-    std::atomic<LONG> ext_refs { 1 };
+    LONG handles = 1; /* guarded by ssl_state().lock */
     ssl_prov() { magic = SSL_PROV_MAGIC; }
 };
 enum SslKeyKind { SSLK_PREMASTER = 1, SSLK_MASTER = 2, SSLK_SESSION = 3, SSLK_ASYM = 4 };
@@ -169,11 +169,11 @@ struct SslState {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::set<void *> handles;
 };
-SslState &ssl_st() { static SslState s; return s; }
+SslState &ssl_state() { static SslState s; return s; }
 
 void ssl_register(ssl_obj *o)
 {
-    auto &st = ssl_st();
+    auto &st = ssl_state();
     tt::ScopedLock lk(st.lock);
     st.handles.insert(o);
 }
@@ -188,7 +188,7 @@ void ssl_put(ssl_obj *o)
 }
 template <class T> T *ssl_get(ULONG_PTR h, DWORD magic)
 {
-    auto &st = ssl_st();
+    auto &st = ssl_state();
     tt::ScopedLock lk(st.lock);
     if (!h || !st.handles.count((void *)h)) return nullptr;
     T *t = (T *)h;
@@ -200,11 +200,15 @@ bool ssl_close(ULONG_PTR h)
 {
     ssl_obj *o = nullptr;
     {
-        auto &st = ssl_st();
+        auto &st = ssl_state();
         tt::ScopedLock lk(st.lock);
         if (!h || !st.handles.count((void *)h)) return false;
         o = (ssl_obj *)h;
-        st.handles.erase((void *)h);
+        if (o->magic == SSL_PROV_MAGIC && --((ssl_prov *)o)->handles > 0) {
+            /* still held by additional provider handle reference(s) */
+        } else {
+            st.handles.erase((void *)h);
+        }
     }
     ssl_put(o);
     return true;
@@ -215,33 +219,41 @@ bool tls_prf(const EVP_MD *md, const BYTE *secret, size_t nsecret,
              const char *label, const BYTE *seed, size_t nseed,
              BYTE *out, size_t nout)
 {
-    if (!md || !out) return false;
+    if (!md || !out || nsecret > (size_t)INT_MAX) return false;
     if (nout == 0) return true;
     size_t llab = label ? strlen(label) : 0;
-    std::vector<BYTE> full_seed(llab + nseed);
+    size_t seed_sz = 0;
+    if (!tt::checked_add(llab, nseed, &seed_sz) || seed_sz > 1024u * 1024u) return false;
+    std::vector<BYTE> full_seed(seed_sz);
     if (llab) memcpy(full_seed.data(), label, llab);
     if (nseed) memcpy(full_seed.data() + llab, seed, nseed);
     unsigned char a[EVP_MAX_MD_SIZE];
+    unsigned char block[EVP_MAX_MD_SIZE];
     unsigned int alen = 0;
-    if (!HMAC(md, secret, (int)nsecret, full_seed.data(), full_seed.size(), a, &alen)) return false;
-    size_t pos = 0;
+    bool ok = HMAC(md, secret, (int)nsecret, full_seed.data(), full_seed.size(), a, &alen) != nullptr;
     std::vector<BYTE> buf;
-    buf.reserve(alen + full_seed.size());
-    while (pos < nout) {
-        buf.assign(a, a + alen);
-        buf.insert(buf.end(), full_seed.begin(), full_seed.end());
-        unsigned char block[EVP_MAX_MD_SIZE];
-        unsigned int blen = 0;
-        if (!HMAC(md, secret, (int)nsecret, buf.data(), buf.size(), block, &blen)) return false;
-        size_t take = std::min<size_t>(blen, nout - pos);
-        memcpy(out + pos, block, take);
-        pos += take;
-        if (pos < nout) {
-            if (!HMAC(md, secret, (int)nsecret, a, alen, a, &alen)) return false;
+    if (ok) {
+        size_t pos = 0;
+        buf.reserve(alen + full_seed.size());
+        while (pos < nout) {
+            buf.assign(a, a + alen);
+            buf.insert(buf.end(), full_seed.begin(), full_seed.end());
+            unsigned int blen = 0;
+            if (!HMAC(md, secret, (int)nsecret, buf.data(), buf.size(), block, &blen)) { ok = false; break; }
+            size_t take = std::min<size_t>(blen, nout - pos);
+            memcpy(out + pos, block, take);
+            pos += take;
+            if (pos < nout) {
+                if (!HMAC(md, secret, (int)nsecret, a, alen, a, &alen)) { ok = false; break; }
+            }
         }
     }
     OPENSSL_cleanse(a, sizeof(a));
-    return true;
+    OPENSSL_cleanse(block, sizeof(block));
+    if (!buf.empty()) OPENSSL_cleanse(buf.data(), buf.size());
+    if (!full_seed.empty()) OPENSSL_cleanse(full_seed.data(), full_seed.size());
+    if (!ok) ERR_clear_error();
+    return ok;
 }
 
 bool ssl_digest_dup(ssl_hash *h, BYTE *out, unsigned int *out_len)
@@ -326,20 +338,28 @@ static WINAPI LONG tt_SslFreeBuffer(void *pv)
 
 static WINAPI LONG tt_SslIncrementProviderReferenceCount(ULONG_PTR h_prov)
 {
-    ssl_prov *p = ssl_get<ssl_prov>(h_prov, SSL_PROV_MAGIC);
-    if (!p) return NTE_INVALID_HANDLE__;
-    p->ext_refs.fetch_add(1, std::memory_order_relaxed);
-    ssl_put(p);
+    auto &st = ssl_state();
+    tt::ScopedLock lk(st.lock);
+    if (!h_prov || !st.handles.count((void *)h_prov)) return NTE_INVALID_HANDLE__;
+    ssl_obj *o = (ssl_obj *)h_prov;
+    if (o->magic != SSL_PROV_MAGIC) return NTE_INVALID_HANDLE__;
+    ((ssl_prov *)o)->handles++;
+    o->refs.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 
 static WINAPI LONG tt_SslDecrementProviderReferenceCount(ULONG_PTR h_prov)
 {
-    ssl_prov *p = ssl_get<ssl_prov>(h_prov, SSL_PROV_MAGIC);
-    if (!p) return NTE_INVALID_HANDLE__;
-    LONG prev = p->ext_refs.load(std::memory_order_relaxed);
-    if (prev > 1) p->ext_refs.fetch_sub(1, std::memory_order_relaxed);
-    ssl_put(p);
+    ssl_obj *o = nullptr;
+    {
+        auto &st = ssl_state();
+        tt::ScopedLock lk(st.lock);
+        if (!h_prov || !st.handles.count((void *)h_prov)) return NTE_INVALID_HANDLE__;
+        o = (ssl_obj *)h_prov;
+        if (o->magic != SSL_PROV_MAGIC) return NTE_INVALID_HANDLE__;
+        if (--((ssl_prov *)o)->handles == 0) st.handles.erase((void *)h_prov);
+    }
+    ssl_put(o);
     return 0;
 }
 
@@ -379,7 +399,7 @@ static WINAPI LONG tt_SslEnumCipherSuites(ULONG_PTR h_prov, ULONG_PTR h_priv_key
     *pp_suite = nullptr;
     size_t pos = 0;
     if (*pp_enum_state) {
-        if (!tt_mem_readable(*pp_enum_state, sizeof(size_t))) return NTE_INVALID_PARAMETER__;
+        if (!tt_mem_writable(*pp_enum_state, sizeof(size_t))) return NTE_INVALID_PARAMETER__;
         pos = *(size_t *)*pp_enum_state;
     }
     constexpr size_t nsuites = sizeof(kSslSuites) / sizeof(kSslSuites[0]);
@@ -578,7 +598,7 @@ static WINAPI LONG tt_SslCreateEphemeralKey(ULONG_PTR h_prov, ULONG_PTR *ph_key,
             EVP_PKEY_keygen(pctx, &pk);
         if (pctx) EVP_PKEY_CTX_free(pctx);
     }
-    if (!pk) return NTE_FAIL__;
+    if (!pk) { ERR_clear_error(); return NTE_FAIL__; }
     auto *k = new ssl_key();
     k->kind = SSLK_ASYM;
     k->protocol = protocol ? protocol : 0x0303;
@@ -724,20 +744,20 @@ static WINAPI LONG tt_SslGeneratePreMasterKey(ULONG_PTR h_prov, ULONG_PTR *ph_pm
     *ph_pmk = 0;
     std::vector<BYTE> pms(48);
     if (pb_secret && cb_secret > 0) {
-        if (!tt_mem_readable(pb_secret, cb_secret)) return NTE_INVALID_PARAMETER__;
+        if (cb_secret > 65536u || !tt_mem_readable(pb_secret, cb_secret)) return NTE_INVALID_PARAMETER__;
         pms.assign(pb_secret, pb_secret + cb_secret);
     } else {
-        if (RAND_bytes(pms.data(), 48) != 1) return NTE_FAIL__;
+        if (RAND_bytes(pms.data(), 48) != 1) { ERR_clear_error(); return NTE_FAIL__; }
         pms[0] = (BYTE)((protocol >> 8) & 0xFF);
         pms[1] = (BYTE)(protocol & 0xFF);
     }
     if (pcb_res) {
-        if (!tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
+        if (!tt_mem_writable(pcb_res, sizeof(*pcb_res))) { OPENSSL_cleanse(pms.data(), pms.size()); return NTE_INVALID_PARAMETER__; }
         *pcb_res = (DWORD)pms.size();
     }
     if (pb_out) {
-        if (cb_out < pms.size()) return NTE_BUFFER_TOO_SMALL__;
-        if (!tt_mem_writable(pb_out, pms.size())) return NTE_INVALID_PARAMETER__;
+        if (cb_out < pms.size()) { OPENSSL_cleanse(pms.data(), pms.size()); return NTE_BUFFER_TOO_SMALL__; }
+        if (!tt_mem_writable(pb_out, pms.size())) { OPENSSL_cleanse(pms.data(), pms.size()); return NTE_INVALID_PARAMETER__; }
         memcpy(pb_out, pms.data(), pms.size());
     }
     const SslSuiteDesc *s = ssl_find_suite(protocol, suite);
@@ -766,29 +786,41 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     std::vector<BYTE> pms;
     if (h_priv) {
         ssl_key *k1 = ssl_get<ssl_key>(h_priv, SSL_KEY_MAGIC);
-        if (k1) {
-            if (k1->kind == SSLK_PREMASTER || k1->kind == SSLK_MASTER) pms = k1->secret;
-            else if (k1->pkey && h_pub) {
-                ssl_key *k2 = ssl_get<ssl_key>(h_pub, SSL_KEY_MAGIC);
-                if (k2 && k2->pkey) {
-                    EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(k1->pkey, nullptr);
-                    size_t slen = 0;
-                    if (dctx && EVP_PKEY_derive_init(dctx) == 1 && EVP_PKEY_derive_set_peer(dctx, k2->pkey) == 1 &&
-                        EVP_PKEY_derive(dctx, nullptr, &slen) == 1 && slen > 0) {
-                        pms.resize(slen);
-                        if (EVP_PKEY_derive(dctx, pms.data(), &slen) == 1) pms.resize(slen);
-                        else pms.clear();
-                    }
-                    if (dctx) EVP_PKEY_CTX_free(dctx);
-                }
+        if (!k1) return NTE_INVALID_HANDLE__;
+        if (k1->kind == SSLK_PREMASTER || k1->kind == SSLK_MASTER) {
+            pms = k1->secret;
+        } else if (k1->pkey && h_pub) {
+            ssl_key *k2 = ssl_get<ssl_key>(h_pub, SSL_KEY_MAGIC);
+            if (!k2 || !k2->pkey) {
                 if (k2) ssl_put(k2);
+                ssl_put(k1);
+                return NTE_INVALID_HANDLE__;
             }
+            EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(k1->pkey, nullptr);
+            size_t slen = 0;
+            bool ok = dctx && EVP_PKEY_derive_init(dctx) == 1 && EVP_PKEY_derive_set_peer(dctx, k2->pkey) == 1 &&
+                      EVP_PKEY_derive(dctx, nullptr, &slen) == 1 && slen > 0;
+            if (ok) {
+                pms.resize(slen);
+                if (EVP_PKEY_derive(dctx, pms.data(), &slen) == 1) pms.resize(slen);
+                else { OPENSSL_cleanse(pms.data(), pms.size()); pms.clear(); ok = false; }
+            }
+            if (dctx) EVP_PKEY_CTX_free(dctx);
+            ssl_put(k2);
+            if (!ok) {
+                ERR_clear_error();
+                ssl_put(k1);
+                return NTE_FAIL__;
+            }
+        } else {
             ssl_put(k1);
+            return NTE_INVALID_HANDLE__;
         }
+        ssl_put(k1);
     }
     if (pms.empty()) {
         pms.resize(48);
-        if (RAND_bytes(pms.data(), 48) != 1) return NTE_FAIL__;
+        if (RAND_bytes(pms.data(), 48) != 1) { ERR_clear_error(); return NTE_FAIL__; }
         pms[0] = (BYTE)((protocol >> 8) & 0xFF);
         pms[1] = (BYTE)(protocol & 0xFF);
     }
@@ -800,8 +832,9 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     const SslSuiteDesc *s = ssl_find_suite(protocol, suite);
     const EVP_MD *md = (s && s->sha384_prf) ? EVP_sha384() : EVP_sha256();
     std::vector<BYTE> master(48);
-    if (!tls_prf(md, pms.data(), pms.size(), "master secret", seed.data(), seed.size(), master.data(), 48))
-        return NTE_FAIL__;
+    bool prf_ok = tls_prf(md, pms.data(), pms.size(), "master secret", seed.data(), seed.size(), master.data(), 48);
+    OPENSSL_cleanse(pms.data(), pms.size());
+    if (!prf_ok) { OPENSSL_cleanse(master.data(), master.size()); return NTE_FAIL__; }
     if (pcb_res && tt_mem_writable(pcb_res, sizeof(*pcb_res))) *pcb_res = 0;
     (void)pb_out; (void)cb_out;
     auto *mk = new ssl_key();
@@ -824,7 +857,7 @@ static WINAPI LONG tt_SslImportMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, ULO
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!ph_master || !tt_mem_writable(ph_master, sizeof(*ph_master))) return NTE_INVALID_PARAMETER__;
-    if (!pb_enc || cb_enc == 0 || !tt_mem_readable(pb_enc, cb_enc)) return NTE_INVALID_PARAMETER__;
+    if (!pb_enc || cb_enc == 0 || cb_enc > 65536u || !tt_mem_readable(pb_enc, cb_enc)) return NTE_INVALID_PARAMETER__;
     *ph_master = 0;
     std::vector<BYTE> crnd, srnd;
     ssl_extract_randoms(params, crnd, srnd);
@@ -932,11 +965,14 @@ static WINAPI LONG tt_SslExportKey(ULONG_PTR h_prov, ULONG_PTR h_key, const WCHA
     ssl_put(k);
     if (data.empty()) return NTE_FAIL__;
     *pcb_res = (DWORD)data.size();
-    if (!pb_out) return 0;
-    if (cb_out < data.size()) return NTE_BUFFER_TOO_SMALL__;
-    if (!tt_mem_writable(pb_out, data.size())) return NTE_INVALID_PARAMETER__;
-    memcpy(pb_out, data.data(), data.size());
-    return 0;
+    LONG rc = 0;
+    if (pb_out) {
+        if (cb_out < data.size()) rc = NTE_BUFFER_TOO_SMALL__;
+        else if (!tt_mem_writable(pb_out, data.size())) rc = NTE_INVALID_PARAMETER__;
+        else memcpy(pb_out, data.data(), data.size());
+    }
+    OPENSSL_cleanse(data.data(), data.size());
+    return rc;
 }
 
 static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WCHAR *blob_type,
@@ -949,7 +985,7 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
     if (!ph_key || !tt_mem_writable(ph_key, sizeof(*ph_key))) return NTE_INVALID_PARAMETER__;
     *ph_key = 0;
     std::string bt;
-    if (!cng_read_wstr(blob_type, bt) || !pb_blob || cb_blob == 0 || !tt_mem_readable(pb_blob, cb_blob))
+    if (!cng_read_wstr(blob_type, bt) || !pb_blob || cb_blob == 0 || cb_blob > 65536u || !tt_mem_readable(pb_blob, cb_blob))
         return NTE_INVALID_PARAMETER__;
     const unsigned char *q = pb_blob;
     EVP_PKEY *pk = d2i_PUBKEY(nullptr, &q, (long)cb_blob);
@@ -961,11 +997,16 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
         *ph_key = (ULONG_PTR)k;
         return 0;
     }
+    ERR_clear_error();
     if (cb_blob >= 16) {
         uint32_t hdr[4];
         memcpy(hdr, pb_blob, 16);
         size_t slen = hdr[2], ilen = hdr[3];
-        if (16u + slen + ilen <= cb_blob && (slen == 16 || slen == 32 || slen == 48)) {
+        size_t off_iv = 0, moff = 0;
+        if ((slen == 16 || slen == 32 || slen == 48) && ilen <= 64u &&
+            tt::checked_add((size_t)16u, slen, &off_iv) &&
+            tt::checked_add(off_iv, ilen, &moff) &&
+            moff <= (size_t)cb_blob && ((size_t)cb_blob - moff) <= 64u) {
             const SslSuiteDesc *s = ssl_find_suite(hdr[0], hdr[1]);
             auto *k = new ssl_key();
             k->kind = (slen == 48 && ilen == 0) ? SSLK_MASTER : SSLK_SESSION;
@@ -973,9 +1014,8 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
             k->suite = hdr[1];
             k->is_gcm = s ? s->is_gcm : true;
             k->sha384_prf = s ? s->sha384_prf : false;
-            k->secret.assign(pb_blob + 16, pb_blob + 16 + slen);
-            k->iv.assign(pb_blob + 16 + slen, pb_blob + 16 + slen + ilen);
-            size_t moff = 16u + slen + ilen;
+            k->secret.assign(pb_blob + 16, pb_blob + off_iv);
+            k->iv.assign(pb_blob + off_iv, pb_blob + moff);
             if (moff < cb_blob) k->mac_key.assign(pb_blob + moff, pb_blob + cb_blob);
             ssl_register(k);
             *ph_key = (ULONG_PTR)k;
@@ -1019,22 +1059,25 @@ static WINAPI LONG tt_SslEncryptPacket(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *
         aad[10] = (BYTE)(k->protocol & 0xFF);
         aad[11] = (BYTE)((cb_in >> 8) & 0xFF);
         aad[12] = (BYTE)(cb_in & 0xFF);
+        std::vector<BYTE> tmp(need);
+        memcpy(tmp.data(), nonce + 4, 8);
         const EVP_CIPHER *c = (k->secret.size() == 32) ? EVP_aes_256_gcm() : EVP_aes_128_gcm();
         EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-        int l1 = 0, l2 = 0;
+        int aad_len = 0, l1 = 0, l2 = 0;
         bool ok = ctx &&
             EVP_EncryptInit_ex(ctx, c, nullptr, nullptr, nullptr) == 1 &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
             EVP_EncryptInit_ex(ctx, nullptr, nullptr, k->secret.data(), nonce) == 1 &&
-            EVP_EncryptUpdate(ctx, nullptr, &l1, aad, 13) == 1 &&
-            (cb_in == 0 || EVP_EncryptUpdate(ctx, pb_out + 8, &l1, pb_in, (int)cb_in) == 1) &&
-            EVP_EncryptFinal_ex(ctx, pb_out + 8 + l1, &l2) == 1 &&
-            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, pb_out + 8 + cb_in) == 1;
+            EVP_EncryptUpdate(ctx, nullptr, &aad_len, aad, 13) == 1 &&
+            (cb_in == 0 || EVP_EncryptUpdate(ctx, tmp.data() + 8, &l1, pb_in, (int)cb_in) == 1) &&
+            EVP_EncryptFinal_ex(ctx, tmp.data() + 8 + l1, &l2) == 1 &&
+            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tmp.data() + 8 + l1 + l2) == 1;
         if (ctx) EVP_CIPHER_CTX_free(ctx);
         ssl_put(k);
-        if (!ok) return NTE_FAIL__;
-        memcpy(pb_out, nonce + 4, 8);
-        return 0;
+        if (ok) memcpy(pb_out, tmp.data(), need);
+        else ERR_clear_error();
+        OPENSSL_cleanse(tmp.data(), tmp.size());
+        return ok ? 0 : NTE_FAIL__;
     }
     /* AES-CBC fallback: 16-byte IV || PKCS#7-padded ciphertext */
     size_t padded = ((size_t)cb_in + 16) & ~(size_t)15;
@@ -1044,20 +1087,27 @@ static WINAPI LONG tt_SslEncryptPacket(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *
     if (cb_out < need) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
     if (!tt_mem_writable(pb_out, need)) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
     BYTE iv[16];
-    if (RAND_bytes(iv, 16) != 1) { ssl_put(k); return NTE_FAIL__; }
+    if (RAND_bytes(iv, 16) != 1) { ERR_clear_error(); ssl_put(k); return NTE_FAIL__; }
+    std::vector<BYTE> tmp(need);
+    memcpy(tmp.data(), iv, 16);
     const EVP_CIPHER *c = (k->secret.size() == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc();
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int l1 = 0, l2 = 0;
     bool ok = ctx &&
         EVP_EncryptInit_ex(ctx, c, nullptr, k->secret.data(), iv) == 1 &&
-        (cb_in == 0 || EVP_EncryptUpdate(ctx, pb_out + 16, &l1, pb_in, (int)cb_in) == 1) &&
-        EVP_EncryptFinal_ex(ctx, pb_out + 16 + l1, &l2) == 1;
+        (cb_in == 0 || EVP_EncryptUpdate(ctx, tmp.data() + 16, &l1, pb_in, (int)cb_in) == 1) &&
+        EVP_EncryptFinal_ex(ctx, tmp.data() + 16 + l1, &l2) == 1;
     if (ctx) EVP_CIPHER_CTX_free(ctx);
     ssl_put(k);
-    if (!ok) return NTE_FAIL__;
-    memcpy(pb_out, iv, 16);
-    *pcb_res = (DWORD)(16 + l1 + l2);
-    return 0;
+    if (ok) {
+        DWORD out_len = (DWORD)(16 + l1 + l2);
+        memcpy(pb_out, tmp.data(), out_len);
+        *pcb_res = out_len;
+    } else {
+        ERR_clear_error();
+    }
+    OPENSSL_cleanse(tmp.data(), tmp.size());
+    return ok ? 0 : NTE_FAIL__;
 }
 
 static WINAPI LONG tt_SslDecryptPacket(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *pb_in, DWORD cb_in,
@@ -1094,21 +1144,25 @@ static WINAPI LONG tt_SslDecryptPacket(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *
         aad[10] = (BYTE)(k->protocol & 0xFF);
         aad[11] = (BYTE)((plain_len >> 8) & 0xFF);
         aad[12] = (BYTE)(plain_len & 0xFF);
+        std::vector<BYTE> tmp(plain_len ? plain_len : 1);
         const EVP_CIPHER *c = (k->secret.size() == 32) ? EVP_aes_256_gcm() : EVP_aes_128_gcm();
         EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-        int l1 = 0, l2 = 0;
+        int aad_len = 0, l1 = 0, l2 = 0;
         BYTE tag[16];
         memcpy(tag, pb_in + 8 + plain_len, 16);
         bool ok = ctx &&
             EVP_DecryptInit_ex(ctx, c, nullptr, nullptr, nullptr) == 1 &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
             EVP_DecryptInit_ex(ctx, nullptr, nullptr, k->secret.data(), nonce) == 1 &&
-            EVP_DecryptUpdate(ctx, nullptr, &l1, aad, 13) == 1 &&
-            (plain_len == 0 || EVP_DecryptUpdate(ctx, pb_out, &l1, pb_in + 8, (int)plain_len) == 1) &&
+            EVP_DecryptUpdate(ctx, nullptr, &aad_len, aad, 13) == 1 &&
+            (plain_len == 0 || EVP_DecryptUpdate(ctx, tmp.data(), &l1, pb_in + 8, (int)plain_len) == 1) &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) == 1 &&
-            EVP_DecryptFinal_ex(ctx, pb_out + l1, &l2) == 1;
+            EVP_DecryptFinal_ex(ctx, tmp.data() + l1, &l2) == 1;
         if (ctx) EVP_CIPHER_CTX_free(ctx);
         ssl_put(k);
+        if (ok && plain_len > 0) memcpy(pb_out, tmp.data(), plain_len);
+        else if (!ok) ERR_clear_error();
+        OPENSSL_cleanse(tmp.data(), tmp.size());
         return ok ? 0 : NTE_BAD_DATA___;
     }
     if (cb_in < 32 || (cb_in - 16) % 16 != 0) { ssl_put(k); return NTE_BAD_DATA___; }
@@ -1122,14 +1176,21 @@ static WINAPI LONG tt_SslDecryptPacket(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *
         EVP_DecryptFinal_ex(ctx, tmp.data() + l1, &l2) == 1;
     if (ctx) EVP_CIPHER_CTX_free(ctx);
     ssl_put(k);
-    if (!ok) return NTE_BAD_DATA___;
+    if (!ok) {
+        ERR_clear_error();
+        OPENSSL_cleanse(tmp.data(), tmp.size());
+        return NTE_BAD_DATA___;
+    }
     DWORD plain_len = (DWORD)(l1 + l2);
     *pcb_res = plain_len;
-    if (!pb_out) return 0;
-    if (cb_out < plain_len) return NTE_BUFFER_TOO_SMALL__;
-    if (plain_len > 0 && !tt_mem_writable(pb_out, plain_len)) return NTE_INVALID_PARAMETER__;
-    if (plain_len > 0) memcpy(pb_out, tmp.data(), plain_len);
-    return 0;
+    LONG rc = 0;
+    if (pb_out) {
+        if (cb_out < plain_len) rc = NTE_BUFFER_TOO_SMALL__;
+        else if (plain_len > 0 && !tt_mem_writable(pb_out, plain_len)) rc = NTE_INVALID_PARAMETER__;
+        else if (plain_len > 0) memcpy(pb_out, tmp.data(), plain_len);
+    }
+    OPENSSL_cleanse(tmp.data(), tmp.size());
+    return rc;
 }
 
 static WINAPI LONG tt_SslSignHash(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *pb_hash, DWORD cb_hash,
@@ -1140,12 +1201,16 @@ static WINAPI LONG tt_SslSignHash(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *pb_ha
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (!pb_hash || cb_hash == 0 || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
+    if (!pb_hash || cb_hash == 0 || cb_hash > 1024u || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
     EVP_PKEY *pk = nullptr;
+    EVP_PKEY *owned_pk = nullptr;
     ssl_key *sk = ssl_get<ssl_key>(h_key, SSL_KEY_MAGIC);
-    if (sk) pk = sk->pkey;
-    nc_ref<nc_key> nk(!sk ? as_nckey(h_key) : nullptr);
-    if (nk && nk->k) pk = nk->k->pk;
+    if (sk) {
+        pk = sk->pkey;
+    } else {
+        owned_pk = cr::ncrypt_key_pkey(h_key);
+        pk = owned_pk;
+    }
     if (!pk) { if (sk) ssl_put(sk); return NTE_INVALID_HANDLE__; }
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pk, nullptr);
     size_t slen = 0;
@@ -1154,7 +1219,9 @@ static WINAPI LONG tt_SslSignHash(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *pb_ha
         ok = EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) == 1;
     if (ok) ok = EVP_PKEY_sign(ctx, nullptr, &slen, pb_hash, cb_hash) == 1;
     if (!ok) {
+        ERR_clear_error();
         if (ctx) EVP_PKEY_CTX_free(ctx);
+        if (owned_pk) EVP_PKEY_free(owned_pk);
         if (sk) ssl_put(sk);
         return NTE_FAIL__;
     }
@@ -1165,11 +1232,12 @@ static WINAPI LONG tt_SslSignHash(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *pb_ha
         else if (!tt_mem_writable(pb_sig, slen)) rc = NTE_INVALID_PARAMETER__;
         else {
             size_t outl = cb_sig;
-            if (EVP_PKEY_sign(ctx, pb_sig, &outl, pb_hash, cb_hash) != 1) rc = NTE_FAIL__;
+            if (EVP_PKEY_sign(ctx, pb_sig, &outl, pb_hash, cb_hash) != 1) { ERR_clear_error(); rc = NTE_FAIL__; }
             else *pcb_res = (DWORD)outl;
         }
     }
     EVP_PKEY_CTX_free(ctx);
+    if (owned_pk) EVP_PKEY_free(owned_pk);
     if (sk) ssl_put(sk);
     return rc;
 }
@@ -1181,20 +1249,26 @@ static WINAPI LONG tt_SslVerifySignature(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE
     ssl_prov *p = ssl_get<ssl_prov>(h_prov, SSL_PROV_MAGIC);
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
-    if (!pb_hash || cb_hash == 0 || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
-    if (!pb_sig || cb_sig == 0 || !tt_mem_readable(pb_sig, cb_sig)) return NTE_INVALID_PARAMETER__;
+    if (!pb_hash || cb_hash == 0 || cb_hash > 1024u || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
+    if (!pb_sig || cb_sig == 0 || cb_sig > 8192u || !tt_mem_readable(pb_sig, cb_sig)) return NTE_INVALID_PARAMETER__;
     EVP_PKEY *pk = nullptr;
+    EVP_PKEY *owned_pk = nullptr;
     ssl_key *sk = ssl_get<ssl_key>(h_key, SSL_KEY_MAGIC);
-    if (sk) pk = sk->pkey;
-    nc_ref<nc_key> nk(!sk ? as_nckey(h_key) : nullptr);
-    if (nk && nk->k) pk = nk->k->pk;
+    if (sk) {
+        pk = sk->pkey;
+    } else {
+        owned_pk = cr::ncrypt_key_pkey(h_key);
+        pk = owned_pk;
+    }
     if (!pk) { if (sk) ssl_put(sk); return NTE_INVALID_HANDLE__; }
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pk, nullptr);
     bool ok = ctx && EVP_PKEY_verify_init(ctx) == 1;
     if (ok && EVP_PKEY_get_base_id(pk) == EVP_PKEY_RSA)
         ok = EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) == 1;
     int vr = ok ? EVP_PKEY_verify(ctx, pb_sig, cb_sig, pb_hash, cb_hash) : 0;
+    if (vr != 1) ERR_clear_error();
     if (ctx) EVP_PKEY_CTX_free(ctx);
+    if (owned_pk) EVP_PKEY_free(owned_pk);
     if (sk) ssl_put(sk);
     return vr == 1 ? 0 : NTE_BAD_SIGNATURE___;
 }
@@ -1208,10 +1282,12 @@ static WINAPI LONG tt_SslExportKeyingMaterial(ULONG_PTR h_prov, ULONG_PTR h_mast
     ssl_prov *p = ssl_get<ssl_prov>(h_prov, SSL_PROV_MAGIC);
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
-    if (!label || !pb_out || cb_out == 0 || !tt_mem_writable(pb_out, cb_out)) return NTE_INVALID_PARAMETER__;
+    if (!label || !pb_out || cb_out == 0 || cb_out > 16u * 1024u * 1024u || !tt_mem_writable(pb_out, cb_out))
+        return NTE_INVALID_PARAMETER__;
     size_t llen = 0;
     if (!tt_safe_strnlen(label, 1, 512, &llen) || llen >= 512) return NTE_INVALID_PARAMETER__;
-    if (cb_randoms > 0 && (!pb_randoms || !tt_mem_readable(pb_randoms, cb_randoms))) return NTE_INVALID_PARAMETER__;
+    if (cb_randoms > 65536u || (cb_randoms > 0 && (!pb_randoms || !tt_mem_readable(pb_randoms, cb_randoms))))
+        return NTE_INVALID_PARAMETER__;
     if (cb_ctx > 0 && (!pb_ctx || !tt_mem_readable(pb_ctx, cb_ctx))) return NTE_INVALID_PARAMETER__;
     ssl_key *mk = ssl_get<ssl_key>(h_master, SSL_KEY_MAGIC);
     if (!mk) return NTE_INVALID_HANDLE__;
@@ -1237,7 +1313,8 @@ static WINAPI LONG tt_SslComputeEapKeyBlock(ULONG_PTR h_prov, ULONG_PTR h_master
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (cb_randoms > 0 && (!pb_randoms || !tt_mem_readable(pb_randoms, cb_randoms))) return NTE_INVALID_PARAMETER__;
+    if (cb_randoms > 65536u || (cb_randoms > 0 && (!pb_randoms || !tt_mem_readable(pb_randoms, cb_randoms))))
+        return NTE_INVALID_PARAMETER__;
     ssl_key *mk = ssl_get<ssl_key>(h_master, SSL_KEY_MAGIC);
     if (!mk) return NTE_INVALID_HANDLE__;
     constexpr DWORD EAP_KB_LEN = 128; /* 64-byte MSK + 64-byte EMSK (RFC 5216) */

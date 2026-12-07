@@ -584,16 +584,19 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
         if (*p_api_ver < 0x00010003u) return LINEERR_INCOMPATIBLEAPIVERSION_;
         api_ver = std::min<DWORD>(*p_api_ver, 0x00020002u);
     }
+    constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
+    constexpr DWORD kCallHubTracking = 0x80000000u;
     if (params) {
-        if (!tt_mem_writable(params, sizeof(*params))) return LINEERR_INVALPOINTER_;
-        if (params->dwTotalSize < sizeof(*params)) return LINEERR_STRUCTURETOOSMALL_;
-        opts = params->dwOptions & 0xFFu;
+        if (!tt_mem_writable(params, kInitExMinSize)) return LINEERR_INVALPOINTER_;
+        if (params->dwTotalSize < kInitExMinSize) return LINEERR_STRUCTURETOOSMALL_;
+        if (params->dwOptions & ~(kCallHubTracking | 0x3u)) return LINEERR_INVALPARAM_;
+        opts = params->dwOptions & 0x3u;
         if (opts != LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_ &&
             opts != LINEINITIALIZEEXOPTION_USEEVENT_ &&
             opts != LINEINITIALIZEEXOPTION_USECOMPLETIONPORT_)
             return LINEERR_INVALPARAM_;
-        params->dwNeededSize = sizeof(*params);
-        params->dwUsedSize = sizeof(*params);
+        params->dwNeededSize = kInitExMinSize;
+        params->dwUsedSize = kInitExMinSize;
         if (opts == LINEINITIALIZEEXOPTION_USEEVENT_) {
             ev = tapi_create_event();
             if (!ev) return LINEERR_NOMEM_;
@@ -629,16 +632,18 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
         if (*p_api_ver < 0x00010003u) return PHONEERR_INCOMPATIBLEAPIVERSION_;
         api_ver = std::min<DWORD>(*p_api_ver, 0x00020002u);
     }
+    constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
     if (params) {
-        if (!tt_mem_writable(params, sizeof(*params))) return PHONEERR_INVALPOINTER_;
-        if (params->dwTotalSize < sizeof(*params)) return PHONEERR_STRUCTURETOOSMALL_;
-        opts = params->dwOptions & 0xFFu;
+        if (!tt_mem_writable(params, kInitExMinSize)) return PHONEERR_INVALPOINTER_;
+        if (params->dwTotalSize < kInitExMinSize) return PHONEERR_STRUCTURETOOSMALL_;
+        if (params->dwOptions & ~0x3u) return PHONEERR_INVALPARAM_;
+        opts = params->dwOptions & 0x3u;
         if (opts != LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_ &&
             opts != LINEINITIALIZEEXOPTION_USEEVENT_ &&
             opts != LINEINITIALIZEEXOPTION_USECOMPLETIONPORT_)
             return PHONEERR_INVALPARAM_;
-        params->dwNeededSize = sizeof(*params);
-        params->dwUsedSize = sizeof(*params);
+        params->dwNeededSize = kInitExMinSize;
+        params->dwUsedSize = kInitExMinSize;
         if (opts == LINEINITIALIZEEXOPTION_USEEVENT_) {
             ev = tapi_create_event();
             if (!ev) return PHONEERR_OPERATIONFAILED_;
@@ -1003,14 +1008,10 @@ static WINAPI LONG tt_tapiGetLocationInfoA(char *country_code, char *city_code)
         cc = std::to_string(st.country_code);
         city = st.city_code;
     }
-    if (country_code) {
-        if (!tt_mem_writable(country_code, cc.size() + 1)) return LINEERR_INVALPOINTER_;
-        memcpy(country_code, cc.c_str(), cc.size() + 1);
-    }
-    if (city_code) {
-        if (!tt_mem_writable(city_code, city.size() + 1)) return LINEERR_INVALPOINTER_;
-        memcpy(city_code, city.c_str(), city.size() + 1);
-    }
+    if (country_code && !tt_mem_writable(country_code, cc.size() + 1)) return LINEERR_INVALPOINTER_;
+    if (city_code && !tt_mem_writable(city_code, city.size() + 1)) return LINEERR_INVALPOINTER_;
+    if (country_code) memcpy(country_code, cc.c_str(), cc.size() + 1);
+    if (city_code) memcpy(city_code, city.c_str(), city.size() + 1);
     return 0;
 }
 
@@ -1023,18 +1024,13 @@ static WINAPI LONG tt_tapiGetLocationInfoW(WCHAR *country_code, WCHAR *city_code
         cc = std::to_string(st.country_code);
         city = st.city_code;
     }
-    if (country_code) {
-        tt::U16 w(cc.c_str());
-        size_t nb = (tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR);
-        if (!tt_mem_writable(country_code, nb)) return LINEERR_INVALPOINTER_;
-        memcpy(country_code, w.c_str(), nb);
-    }
-    if (city_code) {
-        tt::U16 w(city.c_str());
-        size_t nb = (tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR);
-        if (!tt_mem_writable(city_code, nb)) return LINEERR_INVALPOINTER_;
-        memcpy(city_code, w.c_str(), nb);
-    }
+    tt::U16 wcc(cc.c_str()), wcity(city.c_str());
+    size_t nb_cc = (tt_wcslen(wcc.c_str()) + 1) * sizeof(WCHAR);
+    size_t nb_city = (tt_wcslen(wcity.c_str()) + 1) * sizeof(WCHAR);
+    if (country_code && !tt_mem_writable(country_code, nb_cc)) return LINEERR_INVALPOINTER_;
+    if (city_code && !tt_mem_writable(city_code, nb_city)) return LINEERR_INVALPOINTER_;
+    if (country_code) memcpy(country_code, wcc.c_str(), nb_cc);
+    if (city_code) memcpy(city_code, wcity.c_str(), nb_city);
     return 0;
 }
 

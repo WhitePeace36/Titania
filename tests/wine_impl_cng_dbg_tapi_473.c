@@ -325,7 +325,14 @@ static void test_ncrypt(void)
     LocalFree(plain);
     CHECK(pCloseDesc(hDescOut) == 0);
 
-    /* Tamper detection */
+    /* Tamper detection + NCRYPT_UNPROTECT_NO_DECRYPT (M7) */
+    void *hDescNoDec = NULL;
+    CHECK(pUnprotSec(&hDescNoDec, 0x41 /* SILENT | NO_DECRYPT */, blob, cb_blob, NULL, NULL, NULL, NULL) == 0 && hDescNoDec != NULL);
+    LPWSTR info_nd = NULL;
+    CHECK(pGetDescInfo(hDescNoDec, NULL, 1, (void **)&info_nd) == 0 && info_nd && wcscmp(info_nd, L"LOCAL=user") == 0);
+    LocalFree(info_nd);
+    CHECK(pCloseDesc(hDescNoDec) == 0);
+
     blob[cb_blob - 1] ^= 0xFF;
     CHECK(pUnprotSec(NULL, 0x40, blob, cb_blob, NULL, NULL, &plain, &cb_plain) == (LONG)0x80090005u);
     LocalFree(blob);
@@ -420,8 +427,36 @@ static void test_ncrypt(void)
     CHECK(pSslEnumProv(&pcnt, &plist, 0) == 0 && pcnt == 1 && plist != NULL);
     pSslFreeBuf(plist);
 
+    typedef LONG (WINAPI *fn_SslIncRef)(ULONG_PTR);
+    typedef LONG (WINAPI *fn_SslDecRef)(ULONG_PTR);
+    typedef LONG (WINAPI *fn_SslImportKey)(ULONG_PTR, ULONG_PTR *, LPCWSTR, BYTE *, DWORD, DWORD);
+    fn_SslIncRef pSslIncRef = (fn_SslIncRef)GetProcAddress(m, "SslIncrementProviderReferenceCount");
+    fn_SslDecRef pSslDecRef = (fn_SslDecRef)GetProcAddress(m, "SslDecrementProviderReferenceCount");
+    fn_SslImportKey pSslImportKey = (fn_SslImportKey)GetProcAddress(m, "SslImportKey");
+
     ULONG_PTR hProv = 0;
     CHECK(pSslOpen(&hProv, L"Microsoft SSL Protocol Provider", 0) == 0 && hProv != 0);
+
+    /* H2: SslIncrementProviderReferenceCount keeps handle alive across SslFreeObject until refcount reaches 0 */
+    CHECK(pSslIncRef(hProv) == 0);
+    CHECK(pSslFreeObj(hProv, 0) == 0); /* refcount 2 -> 1, must stay valid */
+    CHECK(pSslIncRef(hProv) == 0);     /* refcount 1 -> 2 */
+    CHECK(pSslDecRef(hProv) == 0);     /* refcount 2 -> 1 */
+
+    /* C1: SslImportKey i386 32-bit wraparound blob (hdr[2]=16, hdr[3]=0xFFFFFFE0) must fail cleanly */
+    {
+        uint32_t bad_hdr[8] = { 0x0303u, 0xC02Fu, 16u, 0xFFFFFFE0u, 0, 0, 0, 0 };
+        ULONG_PTR bad_k = 0;
+        CHECK(pSslImportKey(hProv, &bad_k, L"OPAQUEKEYBLOB", (BYTE *)bad_hdr, sizeof(bad_hdr), 0) == (LONG)0x80090005u);
+        CHECK(bad_k == 0);
+    }
+
+    /* M4: SslGenerateMasterKey rejects invalid non-zero h_priv */
+    {
+        ULONG_PTR bad_m = 0;
+        CHECK(pSslGenMaster(hProv, (ULONG_PTR)0xDEAD1234u, 0, &bad_m, 0x0303, 0xC02F, NULL, NULL, 0, NULL, 1) == (LONG)0x80090026u);
+        CHECK(bad_m == 0);
+    }
 
     T_SSL_SUITE *suite = NULL; void *estate = NULL; int scount = 0;
     while (pSslEnumSuites(hProv, 0, &suite, &estate, 0) == 0) { scount++; pSslFreeBuf(suite); }
@@ -485,8 +520,27 @@ static void test_ncrypt(void)
     DWORD pt_len = 0;
     CHECK(pSslDec(hProv, hSRead, ct, ct_len, pt, sizeof(pt), &pt_len, 7ULL, 23) == 0);
     CHECK(pt_len == sizeof(msg) && memcmp(pt, msg, sizeof(msg)) == 0);
+
+    /* H1: In-place encrypt & decrypt (pb_out == pb_in) must not corrupt payload */
+    BYTE inplace[128] = {0};
+    memcpy(inplace, msg, sizeof(msg));
+    DWORD ip_ct_len = 0, ip_pt_len = 0;
+    CHECK(pSslEnc(hProv, hCWrite, inplace, sizeof(msg), inplace, sizeof(inplace), &ip_ct_len, 8ULL, 23, 0) == 0);
+    CHECK(ip_ct_len == sizeof(msg) + 24);
+    CHECK(pSslDec(hProv, hSRead, inplace, ip_ct_len, inplace, sizeof(inplace), &ip_pt_len, 8ULL, 23) == 0);
+    CHECK(ip_pt_len == sizeof(msg) && memcmp(inplace, msg, sizeof(msg)) == 0);
+
+    /* H1: Empty payload (cb_in == 0) must not pollute l1 with AAD length */
+    BYTE empty_ct[24] = {0}, empty_pt[1] = { 0xCC };
+    DWORD e_ct_len = 0, e_pt_len = 99;
+    CHECK(pSslEnc(hProv, hCWrite, empty_pt, 0, empty_ct, sizeof(empty_ct), &e_ct_len, 9ULL, 23, 0) == 0 && e_ct_len == 24);
+    CHECK(pSslDec(hProv, hSRead, empty_ct, e_ct_len, empty_pt, 0, &e_pt_len, 9ULL, 23) == 0 && e_pt_len == 0 && empty_pt[0] == 0xCC);
+
+    /* H1: Tampered GCM tag must NOT leak unauthenticated plaintext into pb_out */
+    memset(pt, 0xA5, sizeof(pt));
     ct[ct_len - 1] ^= 0x55; /* tamper tag */
     CHECK(pSslDec(hProv, hSRead, ct, ct_len, pt, sizeof(pt), &pt_len, 7ULL, 23) == (LONG)0x80090005u);
+    CHECK(pt[0] == 0xA5 && pt[sizeof(msg) - 1] == 0xA5);
 
     /* SslSignHash / SslVerifySignature on ECDSA P-256 key */
     DWORD sig_len = 0; BYTE sig[128] = {0};
@@ -643,6 +697,59 @@ static void test_dbghelp(void)
     CHECK(pSymNext(hp, &sb.si) && sb.si.Address >= base + 0x1000 && sb.si.NameLen > 0);
     DWORD64 next_addr = sb.si.Address;
     CHECK(pSymPrev(hp, &sb.si) && sb.si.Address <= next_addr && sb.si.NameLen > 0);
+
+    /* H5: SymNext near a PAGE_NOACCESS guard page with overstated MaxNameLen must fail cleanly, not SIGSEGV */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL);
+        if (pages) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp));
+            T_SYM_INFO *guard_si = (T_SYM_INFO *)(pages + 4096 - sizeof(T_SYM_INFO));
+            memset(guard_si, 0, sizeof(T_SYM_INFO));
+            guard_si->SizeOfStruct = sizeof(T_SYM_INFO);
+            guard_si->MaxNameLen = 256;
+            guard_si->ModBase = base;
+            guard_si->Address = base + 0x1000;
+            CHECK(!pSymNext(hp, guard_si) && GetLastError() == ERROR_INVALID_PARAMETER);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    /* C2: SymGetTypeInfoEx rejects unwritable Buffer and small ReqSizes safely */
+    {
+        typedef struct {
+            ULONG SizeOfStruct, Flags, NumIds;
+            ULONG *TypeIds;
+            ULONG64 TagFilter;
+            ULONG NumReqs;
+            DWORD *ReqKinds;
+            ULONG_PTR *ReqOffsets;
+            ULONG *ReqSizes;
+            ULONG_PTR ReqStride, BufferSize;
+            void *Buffer;
+            ULONG EntriesMatched, EntriesFilled;
+            ULONG64 TagsFound, AllReqsValid;
+            ULONG NumReqsValid;
+            ULONG64 *ReqsValid;
+        } T_GTIE_PARAMS;
+        typedef BOOL (WINAPI *fn_GetTypeInfoEx)(HANDLE, DWORD64, T_GTIE_PARAMS *);
+        fn_GetTypeInfoEx pGTIE = (fn_GetTypeInfoEx)GetProcAddress(m, "SymGetTypeInfoEx");
+        ULONG tids[1] = { 1 };
+        DWORD rkinds[1] = { 2 /* TI_GET_LENGTH (8 bytes) */ };
+        ULONG_PTR roffs[1] = { 7 };
+        ULONG rsizes[1] = { 1 }; /* too small for 8B TI_GET_LENGTH */
+        T_GTIE_PARAMS gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.SizeOfStruct = sizeof(gp);
+        gp.NumIds = 1; gp.TypeIds = tids;
+        gp.NumReqs = 1; gp.ReqKinds = rkinds; gp.ReqOffsets = roffs; gp.ReqSizes = rsizes;
+        gp.ReqStride = 8; gp.BufferSize = 8; gp.Buffer = (void *)0x1234;
+        CHECK(!pGTIE(hp, base, &gp) && GetLastError() == ERROR_INVALID_PARAMETER);
+        BYTE tiny_row[8] = {0};
+        gp.Buffer = tiny_row;
+        CHECK(!pGTIE(hp, base, &gp));
+    }
 
     CHECK(pDelSym(hp, base, "CustomSym473", base + 0x1000, 0));
     CHECK(!pDelSym(hp, base, "CustomSym473", base + 0x1000, 0));
@@ -816,8 +923,40 @@ static void test_tapi32(void)
 
     WCHAR cc[16] = {0}, city[16] = {0};
     CHECK(pTLoc(cc, city) == 0 && wcscmp(cc, L"1") == 0 && wcscmp(city, L"206") == 0);
+    /* L5: tapiGetLocationInfoW probes both pointers before writing either */
+    wcscpy(cc, L"KEEP");
+    CHECK(pTLoc(cc, (LPWSTR)0x1234) == (LONG)0x80000035u && wcscmp(cc, L"KEEP") == 0);
     CHECK(pTCall("+1 (425) 555-0199", "App", "Bob", "Hi") == -2);
     CHECK(pTCall("", "App", "Bob", "Hi") == -4);
+
+    /* H6 + L5: exact #pragma pack(1) 28-byte x64 / 24-byte i386 LINEINITIALIZEEXPARAMS right before guard page */
+    {
+#pragma pack(push, 1)
+        typedef struct {
+            DWORD dwTotalSize, dwNeededSize, dwUsedSize, dwOptions;
+            HANDLE hEvent;
+            DWORD dwCompletionKey;
+        } T_PACKED_INIT_EX;
+#pragma pack(pop)
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL);
+        if (pages) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp));
+            T_PACKED_INIT_EX *pex_guard = (T_PACKED_INIT_EX *)(pages + 4096 - sizeof(T_PACKED_INIT_EX));
+            memset(pex_guard, 0, sizeof(*pex_guard));
+            pex_guard->dwTotalSize = sizeof(*pex_guard);
+            pex_guard->dwOptions = 0x101u; /* invalid upper bit -> LINEERR_INVALPARAM */
+            DWORD hBad = 0, nBad = 0, vBad = 0x00020002u;
+            CHECK(pLInit(&hBad, NULL, NULL, L"BadOpt", &nBad, &vBad, (T_LINE_INIT_EX *)pex_guard) == (LONG)0x80000032u);
+            pex_guard->dwOptions = 1u; /* valid USEHIDDENWINDOW */
+            DWORD hPacked = 0, nPacked = 99, vPacked = 0x00020002u;
+            CHECK(pLInit(&hPacked, NULL, NULL, L"Packed28", &nPacked, &vPacked, (T_LINE_INIT_EX *)pex_guard) == 0);
+            CHECK(hPacked != 0 && pex_guard->dwUsedSize == sizeof(*pex_guard));
+            CHECK(pLShut(hPacked) == 0);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
 
     CHECK(pLShut(hLineApp) == 0);
     CHECK(pLShut(hLineApp) == (LONG)0x80000014u); /* INVALAPPHANDLE */

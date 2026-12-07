@@ -1789,28 +1789,44 @@ static WINAPI NTSTATUS_ tt_BCryptQueryProviderRegistration(const WCHAR *provider
         for (const auto &fn : pr.second) wf.push_back(cr::u2w(fn));
         w_ifaces.push_back({ pr.first, std::move(wf) });
     }
-    auto align_up = [](size_t v) -> size_t { return (v + sizeof(void *) - 1) & ~(sizeof(void *) - 1); };
-    size_t total = align_up(sizeof(CRYPT_PROVIDER_REG_));
+    auto align_checked = [](size_t v, size_t *out_v) -> bool {
+        size_t tmp = 0;
+        if (!tt::checked_add(v, sizeof(void *) - 1, &tmp)) return false;
+        *out_v = tmp & ~(sizeof(void *) - 1);
+        return true;
+    };
+    auto add_arr = [&](size_t cur, size_t cnt, size_t elem, size_t *out_v) -> bool {
+        size_t prod = 0, sum = 0;
+        return tt::checked_mul(cnt, elem, &prod) && tt::checked_add(cur, prod, &sum) && align_checked(sum, out_v);
+    };
+    size_t total = 0;
+    if (!align_checked(sizeof(CRYPT_PROVIDER_REG_), &total)) return ST_NO_MEMORY;
     size_t off_aliases_ptrs = total;
-    total = align_up(total + w_aliases.size() * sizeof(WCHAR *));
+    if (!add_arr(total, w_aliases.size(), sizeof(WCHAR *), &total)) return ST_NO_MEMORY;
     size_t off_um = total;
     bool emit_um = (mode == CRYPT_UM_ || mode == CRYPT_MM_ || mode == CRYPT_ANY_);
-    size_t off_iface_ptrs = 0, off_iface_structs = 0;
+    size_t off_iface_ptrs = 0, off_iface_structs = 0, off_fn_ptrs_start = 0;
     if (emit_um) {
-        total = align_up(total + sizeof(CRYPT_IMAGE_REG_));
+        size_t tmp = 0;
+        if (!tt::checked_add(total, sizeof(CRYPT_IMAGE_REG_), &tmp) || !align_checked(tmp, &total)) return ST_NO_MEMORY;
         off_iface_ptrs = total;
-        total = align_up(total + w_ifaces.size() * sizeof(CRYPT_INTERFACE_REG_ *));
+        if (!add_arr(total, w_ifaces.size(), sizeof(CRYPT_INTERFACE_REG_ *), &total)) return ST_NO_MEMORY;
         off_iface_structs = total;
-        total = align_up(total + w_ifaces.size() * sizeof(CRYPT_INTERFACE_REG_));
+        if (!add_arr(total, w_ifaces.size(), sizeof(CRYPT_INTERFACE_REG_), &total)) return ST_NO_MEMORY;
+        off_fn_ptrs_start = total;
         for (const auto &wi : w_ifaces)
-            total = align_up(total + wi.second.size() * sizeof(WCHAR *));
+            if (!add_arr(total, wi.second.size(), sizeof(WCHAR *), &total)) return ST_NO_MEMORY;
     }
     size_t off_strings = total;
-    for (const auto &wa : w_aliases) total += wa.size() * sizeof(WCHAR);
+    auto add_wstr_bytes = [&](size_t wlen) -> bool {
+        size_t wb = 0;
+        return tt::checked_mul(wlen, sizeof(WCHAR), &wb) && tt::checked_add(total, wb, &total);
+    };
+    for (const auto &wa : w_aliases) if (!add_wstr_bytes(wa.size())) return ST_NO_MEMORY;
     if (emit_um) {
-        total += w_img.size() * sizeof(WCHAR);
+        if (!add_wstr_bytes(w_img.size())) return ST_NO_MEMORY;
         for (const auto &wi : w_ifaces)
-            for (const auto &wf : wi.second) total += wf.size() * sizeof(WCHAR);
+            for (const auto &wf : wi.second) if (!add_wstr_bytes(wf.size())) return ST_NO_MEMORY;
     }
     if (total > 0x7FFFFFFFu) return ST_NO_MEMORY;
     CRYPT_PROVIDER_REG_ *dst = *buffer;
@@ -1845,7 +1861,7 @@ static WINAPI NTSTATUS_ tt_BCryptQueryProviderRegistration(const WCHAR *provider
             CRYPT_INTERFACE_REG_ **ip = (CRYPT_INTERFACE_REG_ **)(base + off_iface_ptrs);
             CRYPT_INTERFACE_REG_ *is = (CRYPT_INTERFACE_REG_ *)(base + off_iface_structs);
             um->rgpInterfaces = ip;
-            size_t fn_ptr_off = align_up(off_iface_structs + w_ifaces.size() * sizeof(CRYPT_INTERFACE_REG_));
+            size_t fn_ptr_off = off_fn_ptrs_start;
             for (size_t i = 0; i < w_ifaces.size(); i++) {
                 ip[i] = &is[i];
                 is[i].dwInterface = w_ifaces[i].first;
@@ -1859,7 +1875,7 @@ static WINAPI NTSTATUS_ tt_BCryptQueryProviderRegistration(const WCHAR *provider
                         memcpy(strp, w_ifaces[i].second[j].data(), w_ifaces[i].second[j].size() * sizeof(WCHAR));
                         strp += w_ifaces[i].second[j].size();
                     }
-                    fn_ptr_off = align_up(fn_ptr_off + w_ifaces[i].second.size() * sizeof(WCHAR *));
+                    add_arr(fn_ptr_off, w_ifaces[i].second.size(), sizeof(WCHAR *), &fn_ptr_off);
                 }
             }
         }
@@ -2179,22 +2195,39 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
                 }
                 if (!(flags & CRYPT_ALL_FUNCTIONS_) && !out.empty()) break;
             }
+            if (!(flags & CRYPT_ALL_FUNCTIONS_) && !out.empty()) break;
         }
     }
     if (out.empty()) return ST_NOT_FOUND;
-    auto align_up = [](size_t v) -> size_t { return (v + sizeof(void *) - 1) & ~(sizeof(void *) - 1); };
+    auto align_checked = [](size_t v, size_t *out_v) -> bool {
+        size_t tmp = 0;
+        if (!tt::checked_add(v, sizeof(void *) - 1, &tmp)) return false;
+        *out_v = tmp & ~(sizeof(void *) - 1);
+        return true;
+    };
+    auto add_arr = [&](size_t cur, size_t cnt, size_t elem, size_t *out_v) -> bool {
+        size_t prod = 0, sum = 0;
+        return tt::checked_mul(cnt, elem, &prod) && tt::checked_add(cur, prod, &sum) && align_checked(sum, out_v);
+    };
     size_t n = out.size();
-    size_t off_ptrs = align_up(sizeof(CRYPT_PROVIDER_REFS_));
-    size_t off_refs = align_up(off_ptrs + n * sizeof(CRYPT_PROVIDER_REF_ *));
-    size_t off_imgs = align_up(off_refs + n * sizeof(CRYPT_PROVIDER_REF_));
-    size_t off_strs = align_up(off_imgs + n * sizeof(CRYPT_IMAGE_REF_));
+    size_t off_ptrs = 0, off_refs = 0, off_imgs = 0, off_strs = 0;
+    if (!align_checked(sizeof(CRYPT_PROVIDER_REFS_), &off_ptrs) ||
+        !add_arr(off_ptrs, n, sizeof(CRYPT_PROVIDER_REF_ *), &off_refs) ||
+        !add_arr(off_refs, n, sizeof(CRYPT_PROVIDER_REF_), &off_imgs) ||
+        !add_arr(off_imgs, n, sizeof(CRYPT_IMAGE_REF_), &off_strs))
+        return ST_NO_MEMORY;
     size_t total = off_strs;
     std::vector<std::vector<WCHAR>> w_fn(n), w_pr(n), w_im(n);
     for (size_t i = 0; i < n; i++) {
         w_fn[i] = cr::u2w(out[i].func);
         w_pr[i] = cr::u2w(out[i].prov);
         w_im[i] = cr::u2w(out[i].img);
-        total += (w_fn[i].size() + w_pr[i].size() + w_im[i].size()) * sizeof(WCHAR);
+        size_t chars = 0, bytes = 0;
+        if (!tt::checked_add(w_fn[i].size(), w_pr[i].size(), &chars) ||
+            !tt::checked_add(chars, w_im[i].size(), &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &bytes) ||
+            !tt::checked_add(total, bytes, &total))
+            return ST_NO_MEMORY;
     }
     if (total > 0x7FFFFFFFu) return ST_NO_MEMORY;
     CRYPT_PROVIDER_REFS_ *dst = *buffer;
@@ -2357,7 +2390,10 @@ struct nc_stream {
     PFN_NCRYPT_STREAM_OUT_ cb = nullptr;
     void *cb_ctx = nullptr;
     std::vector<BYTE> accum;
-    ~nc_stream() { pthread_mutex_destroy(&lock); }
+    ~nc_stream() {
+        if (!accum.empty()) OPENSSL_cleanse(accum.data(), accum.size());
+        pthread_mutex_destroy(&lock);
+    }
 };
 struct nc_key_prot {
     DWORD magic = NC_KP_MAGIC;
@@ -2405,13 +2441,29 @@ template <class T> bool dng_close(void *h, DWORD magic)
     return true;
 }
 
+constexpr size_t kDngMaxPayload = 64u * 1024u * 1024u;
+
+bool dng_validate_alloc_para(const NCRYPT_ALLOC_PARA_ *mp)
+{
+    if (!mp) return true;
+    return tt_mem_readable(mp, sizeof(*mp)) && mp->cbSize >= sizeof(*mp);
+}
+
 void *dng_alloc(const NCRYPT_ALLOC_PARA_ *mp, size_t n)
 {
-    if (mp) {
-        if (!tt_mem_readable(mp, sizeof(*mp)) || mp->cbSize < sizeof(*mp)) return nullptr;
-        if (mp->pfnAlloc) return mp->pfnAlloc(n);
-    }
+    if (mp && mp->pfnAlloc) return mp->pfnAlloc(n);
     return tt_local_alloc(n, true);
+}
+
+bool dng_parse_header(const BYTE *blob, size_t nblob, std::string &rule_out, size_t *hdr_len_out)
+{
+    if (!blob || nblob < 12 || memcmp(blob, "TDNG1\0\0\0", 8) != 0) return false;
+    uint32_t rlen = 0;
+    memcpy(&rlen, blob + 8, 4);
+    if (rlen > 65536 || 12u + rlen > nblob) return false;
+    rule_out.assign((const char *)(blob + 12), rlen);
+    if (hdr_len_out) *hdr_len_out = 12u + rlen;
+    return true;
 }
 
 /* Wire format: "TDNG1\0\0\0" (8) + u32(rule_len) (4) + rule_utf8 (rule_len) + cr::dpapi_seal(plain, aad=header) */
@@ -2434,12 +2486,8 @@ bool dng_seal(const std::string &rule, const BYTE *plain, size_t nplain, std::ve
 
 bool dng_unseal(const BYTE *blob, size_t nblob, std::string &rule_out, std::vector<BYTE> &plain_out)
 {
-    if (!blob || nblob < 12 || memcmp(blob, "TDNG1\0\0\0", 8) != 0) return false;
-    uint32_t rlen = 0;
-    memcpy(&rlen, blob + 8, 4);
-    if (rlen > 65536 || 12u + rlen > nblob) return false;
-    size_t hdr_len = 12u + rlen;
-    rule_out.assign((const char *)(blob + 12), rlen);
+    size_t hdr_len = 0;
+    if (!dng_parse_header(blob, nblob, rule_out, &hdr_len)) return false;
     return cr::dpapi_open(blob + hdr_len, nblob - hdr_len, plain_out, blob, hdr_len);
 }
 }
@@ -2448,8 +2496,9 @@ static WINAPI LONG tt_NCryptRegisterProtectionDescriptorName(const WCHAR *name, 
 {
     constexpr DWORD NCRYPT_MACHINE_KEY_ = 0x20u;
     if (flags & ~NCRYPT_MACHINE_KEY_) return NTE_BAD_FLAGS__;
-    std::string name_s;
+    std::string name_s, desc_s;
     if (!cng_read_wstr(name, name_s)) return NTE_INVALID_PARAMETER__;
+    if (desc && !cng_read_wstr(desc, desc_s, 4096)) return NTE_INVALID_PARAMETER__;
     std::string key = std::string((flags & NCRYPT_MACHINE_KEY_) ? "m:" : "u:") + cng_upper(name_s);
     auto &st = dpapi_ng();
     tt::ScopedLock lk(st.lock);
@@ -2457,8 +2506,6 @@ static WINAPI LONG tt_NCryptRegisterProtectionDescriptorName(const WCHAR *name, 
         st.named_descs.erase(key);
         return 0;
     }
-    std::string desc_s;
-    if (!cng_read_wstr(desc, desc_s, 4096)) return NTE_INVALID_PARAMETER__;
     st.named_descs[key] = std::move(desc_s);
     return 0;
 }
@@ -2536,6 +2583,7 @@ static WINAPI LONG tt_NCryptGetProtectionDescriptorInfo(void *h_desc, const NCRY
     constexpr DWORD NCRYPT_PROTECTION_INFO_TYPE_DESCRIPTOR_STRING_ = 1u;
     if (!ppv_info || !tt_mem_writable(ppv_info, sizeof(*ppv_info))) return NTE_INVALID_PARAMETER__;
     *ppv_info = nullptr;
+    if (!dng_validate_alloc_para(mem_para)) return NTE_INVALID_PARAMETER__;
     if (info_type != NCRYPT_PROTECTION_INFO_TYPE_DESCRIPTOR_STRING_) return NTE_NOT_SUPPORTED__;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
     if (!d) return NTE_INVALID_HANDLE__;
@@ -2543,7 +2591,7 @@ static WINAPI LONG tt_NCryptGetProtectionDescriptorInfo(void *h_desc, const NCRY
     dng_put(d);
     size_t nbytes = w.size() * sizeof(WCHAR);
     void *buf = dng_alloc(mem_para, nbytes);
-    if (!buf) return mem_para ? NTE_INVALID_PARAMETER__ : NTE_NO_MEMORY__;
+    if (!buf) return NTE_NO_MEMORY__;
     memcpy(buf, w.data(), nbytes);
     *ppv_info = buf;
     return 0;
@@ -2560,7 +2608,9 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
         return NTE_INVALID_PARAMETER__;
     *ppb_blob = nullptr;
     *pcb_blob = 0;
-    if (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data))) return NTE_INVALID_PARAMETER__;
+    if (!dng_validate_alloc_para(mem_para)) return NTE_INVALID_PARAMETER__;
+    if (cb_data > kDngMaxPayload || (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data))))
+        return NTE_INVALID_PARAMETER__;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
     if (!d) return NTE_INVALID_HANDLE__;
     std::string rule = d->rule;
@@ -2569,7 +2619,7 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
     static const BYTE empty = 0;
     if (!dng_seal(rule, cb_data ? data : &empty, cb_data, blob)) return NTE_FAIL__;
     BYTE *out = (BYTE *)dng_alloc(mem_para, blob.size());
-    if (!out) return mem_para ? NTE_INVALID_PARAMETER__ : NTE_NO_MEMORY__;
+    if (!out) return NTE_NO_MEMORY__;
     memcpy(out, blob.data(), blob.size());
     *ppb_blob = out;
     *pcb_blob = (ULONG)blob.size();
@@ -2581,22 +2631,49 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
                                            BYTE **ppb_data, ULONG *pcb_data)
 {
     (void)hwnd;
-    constexpr DWORD ALLOWED = NCRYPT_SILENT | NCRYPT_MACHINE_KEY | 0x41u /* UNPROTECT_NO_DECRYPT / SILENT */;
+    constexpr DWORD NCRYPT_UNPROTECT_NO_DECRYPT_ = 0x1u;
+    constexpr DWORD ALLOWED = NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_UNPROTECT_NO_DECRYPT_;
     if (flags & ~ALLOWED) return NTE_BAD_FLAGS__;
-    if (!ppb_data || !pcb_data || !tt_mem_writable(ppb_data, sizeof(*ppb_data)) || !tt_mem_writable(pcb_data, sizeof(*pcb_data)))
-        return NTE_INVALID_PARAMETER__;
+    bool no_decrypt = (flags & NCRYPT_UNPROTECT_NO_DECRYPT_) != 0;
+    if (!no_decrypt) {
+        if (!ppb_data || !pcb_data || !tt_mem_writable(ppb_data, sizeof(*ppb_data)) || !tt_mem_writable(pcb_data, sizeof(*pcb_data)))
+            return NTE_INVALID_PARAMETER__;
+    } else {
+        if (ppb_data && !tt_mem_writable(ppb_data, sizeof(*ppb_data))) return NTE_INVALID_PARAMETER__;
+        if (pcb_data && !tt_mem_writable(pcb_data, sizeof(*pcb_data))) return NTE_INVALID_PARAMETER__;
+    }
     if (ph_desc && !tt_mem_writable(ph_desc, sizeof(*ph_desc))) return NTE_INVALID_PARAMETER__;
-    *ppb_data = nullptr;
-    *pcb_data = 0;
+    if (ppb_data) *ppb_data = nullptr;
+    if (pcb_data) *pcb_data = 0;
     if (ph_desc) *ph_desc = nullptr;
-    if (!blob || cb_blob == 0 || !tt_mem_readable(blob, cb_blob)) return NTE_INVALID_PARAMETER__;
+    if (!dng_validate_alloc_para(mem_para)) return NTE_INVALID_PARAMETER__;
+    if (!blob || cb_blob == 0 || cb_blob > kDngMaxPayload || !tt_mem_readable(blob, cb_blob))
+        return NTE_INVALID_PARAMETER__;
     std::string rule;
+    if (no_decrypt) {
+        if (!dng_parse_header(blob, cb_blob, rule, nullptr)) return NTE_BAD_DATA___;
+        if (ph_desc) {
+            auto *d = new nc_prot_desc();
+            d->rule = std::move(rule);
+            auto &st = dpapi_ng();
+            tt::ScopedLock lk(st.lock);
+            st.handles.insert(d);
+            *ph_desc = d;
+        }
+        return 0;
+    }
     std::vector<BYTE> plain;
     if (!dng_unseal(blob, cb_blob, rule, plain)) return NTE_BAD_DATA___;
     size_t alloc_sz = plain.empty() ? 1 : plain.size();
     BYTE *out = (BYTE *)dng_alloc(mem_para, alloc_sz);
-    if (!out) return mem_para ? NTE_INVALID_PARAMETER__ : NTE_NO_MEMORY__;
-    if (!plain.empty()) memcpy(out, plain.data(), plain.size());
+    if (!out) {
+        if (!plain.empty()) OPENSSL_cleanse(plain.data(), plain.size());
+        return NTE_NO_MEMORY__;
+    }
+    if (!plain.empty()) {
+        memcpy(out, plain.data(), plain.size());
+        OPENSSL_cleanse(plain.data(), plain.size());
+    }
     *ppb_data = out;
     *pcb_data = (ULONG)plain.size();
     if (ph_desc) {
@@ -2691,6 +2768,8 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
                     if (!dng_unseal(s->accum.data(), s->accum.size(), rule, out_buf))
                         rc = NTE_BAD_DATA___;
                 }
+                if (!s->accum.empty()) OPENSSL_cleanse(s->accum.data(), s->accum.size());
+                s->accum.clear();
                 if (rc == 0) {
                     cb = s->cb;
                     cb_ctx = s->cb_ctx;
@@ -2703,6 +2782,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
         static const BYTE empty = 0;
         rc = cb(cb_ctx, out_buf.empty() ? &empty : out_buf.data(), (SIZE_T)out_buf.size(), TRUE);
     }
+    if (!out_buf.empty()) OPENSSL_cleanse(out_buf.data(), out_buf.size());
     dng_put(s);
     return rc;
 }
@@ -2763,7 +2843,7 @@ static WINAPI LONG tt_NCryptProtectKey(void *h_kp, const BYTE *pb_key, ULONG cb_
 {
     (void)flags; (void)reserved;
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (!pb_key || cb_key == 0 || !tt_mem_readable(pb_key, cb_key)) return NTE_INVALID_PARAMETER__;
+    if (!pb_key || cb_key == 0 || cb_key > kDngMaxPayload || !tt_mem_readable(pb_key, cb_key)) return NTE_INVALID_PARAMETER__;
     nc_key_prot *kp = dng_get<nc_key_prot>(h_kp, NC_KP_MAGIC);
     if (!kp) return NTE_INVALID_HANDLE__;
     std::string desc = kp->desc;
@@ -2783,7 +2863,7 @@ static WINAPI LONG tt_NCryptUnprotectKey(void *h_kp, const BYTE *pb_in, ULONG cb
 {
     (void)flags;
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (!pb_in || cb_in == 0 || !tt_mem_readable(pb_in, cb_in)) return NTE_INVALID_PARAMETER__;
+    if (!pb_in || cb_in == 0 || cb_in > kDngMaxPayload || !tt_mem_readable(pb_in, cb_in)) return NTE_INVALID_PARAMETER__;
     nc_key_prot *kp = dng_get<nc_key_prot>(h_kp, NC_KP_MAGIC);
     if (!kp) return NTE_INVALID_HANDLE__;
     dng_put(kp);
@@ -2791,9 +2871,12 @@ static WINAPI LONG tt_NCryptUnprotectKey(void *h_kp, const BYTE *pb_in, ULONG cb
     std::vector<BYTE> plain;
     if (!dng_unseal(pb_in, cb_in, rule, plain)) return NTE_BAD_DATA___;
     *pcb_res = (ULONG)plain.size();
-    if (!pb_out) return 0;
-    if (cb_out < plain.size()) return NTE_BUFFER_TOO_SMALL__;
-    if (!plain.empty() && !tt_mem_writable(pb_out, plain.size())) return NTE_INVALID_PARAMETER__;
-    if (!plain.empty()) memcpy(pb_out, plain.data(), plain.size());
-    return 0;
+    LONG rc = 0;
+    if (pb_out) {
+        if (cb_out < plain.size()) rc = NTE_BUFFER_TOO_SMALL__;
+        else if (!plain.empty() && !tt_mem_writable(pb_out, plain.size())) rc = NTE_INVALID_PARAMETER__;
+        else if (!plain.empty()) memcpy(pb_out, plain.data(), plain.size());
+    }
+    if (!plain.empty()) OPENSSL_cleanse(plain.data(), plain.size());
+    return rc;
 }
