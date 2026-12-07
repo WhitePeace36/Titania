@@ -850,7 +850,8 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
     constexpr size_t srgb_len = sizeof(srgb) / sizeof(srgb[0]);
     auto fill_profile = [&](WCHAR *buf, DWORD cch) -> bool {
         if (!buf || !cch) return true;
-        if (!tt_probe_write_range(buf, (size_t)cch * sizeof(WCHAR), &st)) return false;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_probe_write_range(buf, bytes, &st)) return false;
         if (buf[0] == 0 && cch >= srgb_len) memcpy(buf, srgb, sizeof(srgb));
         return true;
     };

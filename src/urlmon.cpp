@@ -321,6 +321,11 @@ struct IHlinkFrame_ : tt::IUnknown {
     virtual HRESULT WINAPI UpdateHlink(ULONG uHLID, ttcom::IMoniker *pimkTarget, const WCHAR *pwzLocation, const WCHAR *pwzFriendlyName) = 0;
 };
 
+struct IMediaTypeClassBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetClass(const char *mime, const GUID *clsid) = 0;
+    virtual HRESULT WINAPI GetClass(const char *mime, GUID *clsid) = 0;
+};
+
 /* Forward declarations of internal exports used across sections */
 static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void *buf, DWORD size, const WCHAR *proposed, DWORD flags, WCHAR **out, DWORD reserved);
 static WINAPI HRESULT tt_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR dwReserved, IUri_ **ppURI);
@@ -365,6 +370,7 @@ TT_GUID(IID_IInternetZoneManagerEx_, 0xA4C23339, 0x8E06, 0x431E, 0x9B, 0xF4, 0x7
 TT_GUID(IID_IInternetZoneManagerEx2_, 0xEDC17559, 0xDD5D, 0x4846, 0x8E, 0xEF, 0x8B, 0xEC, 0xBA, 0x5A, 0x4A, 0xBF);
 TT_GUID(CLSID_InternetSecurityManager_, 0x7B8A2D94, 0x0AC9, 0x11D1, 0x89, 0x6C, 0x00, 0xC0, 0x4F, 0xB6, 0xBF, 0xC4);
 TT_GUID(CLSID_InternetZoneManager_, 0x7B8A2D95, 0x0AC9, 0x11D1, 0x89, 0x6C, 0x00, 0xC0, 0x4F, 0xB6, 0xBF, 0xC4);
+TT_GUID(IID_IMediaTypeClassBag_, 0x79EAC9F9, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x76);
 
 constexpr HRESULT E_FAIL_ = (HRESULT)0x80004005;
 constexpr HRESULT E_INVALIDARG_ = (HRESULT)0x80070057;
@@ -5015,7 +5021,7 @@ static_assert(sizeof(HIT_LOGGING_INFO_) == (TT_64 ? 56 : 44));
 
 static pthread_mutex_t g_urlmon_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<std::string, WORD> g_media_type_cf;
-static std::map<std::pair<void *, std::string>, GUID> g_media_type_cls;
+static std::map<std::string, GUID> g_media_type_cls_global;
 struct SoftDistAdState {
     DWORD ad_state = 0;
     DWORD ver_ms = 0;
@@ -5032,9 +5038,58 @@ static std::string to_lower_ascii_str(const std::string &s)
     return out;
 }
 
+class MediaTypeClassBagImpl final : public tt::Com<MediaTypeClassBagImpl, IMediaTypeClassBag_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::string, GUID> map_;
+public:
+    ~MediaTypeClassBagImpl() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IMediaTypeClassBag_) {
+            AddRef();
+            *out = static_cast<IMediaTypeClassBag_ *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetClass(const char *mime, const GUID *clsid) override
+    {
+        if (!mime || !clsid) return E_INVALIDARG_;
+        pthread_mutex_lock(&mu_);
+        if (map_.size() >= 1024 && !map_.count(mime))
+            map_.erase(map_.begin());
+        map_[mime] = *clsid;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetClass(const char *mime, GUID *clsid) override
+    {
+        if (!mime || !clsid) return E_INVALIDARG_;
+        pthread_mutex_lock(&mu_);
+        auto it = map_.find(mime);
+        if (it == map_.end()) {
+            pthread_mutex_unlock(&mu_);
+            return E_FAIL_;
+        }
+        *clsid = it->second;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+static bool probe_bindctx(ttcom::IBindCtx *pBC)
+{
+    if (!pBC || !tt_mem_readable(pBC, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, pBC, sizeof vt);
+    return vt && tt_mem_readable(vt, 13 * sizeof(void *));
+}
+
 static WINAPI HRESULT tt_RegisterMediaTypes(UINT ctypes, const char *const *rgszTypes, WORD *rgcfTypes)
 {
-    if (ctypes == 0 || !rgszTypes || !rgcfTypes) return E_INVALIDARG_;
+    if (ctypes == 0 || ctypes > 4096 || !rgszTypes || !rgcfTypes) return E_INVALIDARG_;
     size_t ptr_bytes = 0, cf_bytes = 0;
     if (!tt::checked_mul((size_t)ctypes, sizeof(const char *), &ptr_bytes) || !tt_mem_readable(rgszTypes, ptr_bytes))
         return E_POINTER;
@@ -5052,8 +5107,11 @@ static WINAPI HRESULT tt_RegisterMediaTypes(UINT ctypes, const char *const *rgsz
         if (!cf) return E_FAIL_;
         WORD w = (WORD)cf;
         memcpy(rgcfTypes + i, &w, sizeof w);
+        std::string low = to_lower_ascii_str(name_s);
         pthread_mutex_lock(&g_urlmon_ext_lock);
-        g_media_type_cf[to_lower_ascii_str(name_s)] = w;
+        if (g_media_type_cf.size() >= 4096 && !g_media_type_cf.count(low))
+            g_media_type_cf.erase(g_media_type_cf.begin());
+        g_media_type_cf[low] = w;
         pthread_mutex_unlock(&g_urlmon_ext_lock);
     }
     return S_OK;
@@ -5084,6 +5142,8 @@ static WINAPI HRESULT tt_FindMediaType(const char *rgszTypes, WORD *rgcfTypes)
     WORD w = (WORD)cf;
     memcpy(rgcfTypes, &w, sizeof w);
     pthread_mutex_lock(&g_urlmon_ext_lock);
+    if (g_media_type_cf.size() >= 4096 && !g_media_type_cf.count(low))
+        g_media_type_cf.erase(g_media_type_cf.begin());
     g_media_type_cf[low] = w;
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_OK;
@@ -5092,7 +5152,8 @@ static WINAPI HRESULT tt_FindMediaType(const char *rgszTypes, WORD *rgcfTypes)
 static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctypes, const char *const *rgszTypes,
                                                 const GUID *rgclsID, DWORD reserved)
 {
-    if (reserved != 0 || ctypes == 0 || !rgszTypes || !rgclsID) return E_INVALIDARG_;
+    if (reserved != 0 || ctypes == 0 || ctypes > 4096 || !rgszTypes || !rgclsID) return E_INVALIDARG_;
+    if (pBC && !probe_bindctx(pBC)) return E_POINTER;
     size_t ptr_bytes = 0, cls_bytes = 0;
     if (!tt::checked_mul((size_t)ctypes, sizeof(const char *), &ptr_bytes) || !tt_mem_readable(rgszTypes, ptr_bytes))
         return E_POINTER;
@@ -5110,9 +5171,31 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
         memcpy(&g, rgclsID + i, sizeof g);
         items.emplace_back(to_lower_ascii_str(s), g);
     }
+    if (pBC) {
+        static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
+        tt::IUnknown *unk = nullptr;
+        IMediaTypeClassBag_ *bag = nullptr;
+        if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)kBagKey, &unk)) && unk) {
+            unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag);
+            unk->Release();
+        }
+        if (!bag) {
+            MediaTypeClassBagImpl *nb = new (std::nothrow) MediaTypeClassBagImpl();
+            if (!nb) return E_OUTOFMEMORY_;
+            HRESULT hr = pBC->RegisterObjectParam((WCHAR *)kBagKey, nb);
+            if (FAILED(hr)) { nb->Release(); return hr; }
+            bag = nb;
+        }
+        for (const auto &it : items) bag->SetClass(it.first.c_str(), &it.second);
+        bag->Release();
+        return S_OK;
+    }
     pthread_mutex_lock(&g_urlmon_ext_lock);
-    for (const auto &it : items)
-        g_media_type_cls[{ (void *)pBC, it.first }] = it.second;
+    for (const auto &it : items) {
+        if (g_media_type_cls_global.size() >= 1024 && !g_media_type_cls_global.count(it.first))
+            g_media_type_cls_global.erase(g_media_type_cls_global.begin());
+        g_media_type_cls_global[it.first] = it.second;
+    }
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_OK;
 }
@@ -5120,17 +5203,34 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
 static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *szType, GUID *pclsID, DWORD reserved)
 {
     if (reserved != 0 || !szType || !pclsID) return E_INVALIDARG_;
+    if (pBC && !probe_bindctx(pBC)) return E_POINTER;
     if (!tt_mem_writable(pclsID, sizeof(GUID))) return E_POINTER;
     memset(pclsID, 0, sizeof(GUID));
     std::string type_s;
     if (!read_guest_astr(szType, type_s) || type_s.empty()) return E_INVALIDARG_;
     std::string low = to_lower_ascii_str(type_s);
+    if (pBC) {
+        static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
+        tt::IUnknown *unk = nullptr;
+        if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)kBagKey, &unk)) && unk) {
+            IMediaTypeClassBag_ *bag = nullptr;
+            if (SUCCEEDED(unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag)) && bag) {
+                GUID g = {};
+                HRESULT hr = bag->GetClass(low.c_str(), &g);
+                bag->Release();
+                if (SUCCEEDED(hr)) {
+                    unk->Release();
+                    memcpy(pclsID, &g, sizeof g);
+                    return S_OK;
+                }
+            }
+            unk->Release();
+        }
+    }
     {
         pthread_mutex_lock(&g_urlmon_ext_lock);
-        auto it = g_media_type_cls.find({ (void *)pBC, low });
-        if (it == g_media_type_cls.end() && pBC != nullptr)
-            it = g_media_type_cls.find({ nullptr, low });
-        if (it != g_media_type_cls.end()) {
+        auto it = g_media_type_cls_global.find(low);
+        if (it != g_media_type_cls_global.end()) {
             GUID g = it->second;
             pthread_mutex_unlock(&g_urlmon_ext_lock);
             memcpy(pclsID, &g, sizeof g);
@@ -5386,6 +5486,8 @@ static WINAPI HRESULT tt_SetSoftwareUpdateAdvertisementState(const WCHAR *szDist
     std::u16string unit;
     if (!read_guest_wstr(szDistUnit, unit) || unit.empty()) return E_INVALIDARG_;
     pthread_mutex_lock(&g_urlmon_ext_lock);
+    if (g_softdist_ads.size() >= 4096 && !g_softdist_ads.count(unit))
+        g_softdist_ads.erase(g_softdist_ads.begin());
     g_softdist_ads[unit] = SoftDistAdState{ dwAdState, dwAdvertisedVersionMS, dwAdvertisedVersionLS };
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_OK;

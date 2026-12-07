@@ -840,8 +840,13 @@ static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
         return;
     }
     tt::ScopedLock l(gdi_ext_lock);
-    if (owner) g_obj_owners[obj] = owner;
-    else g_obj_owners.erase(obj);
+    if (owner) {
+        if (g_obj_owners.size() >= 4096 && !g_obj_owners.count(obj))
+            g_obj_owners.erase(g_obj_owners.begin());
+        g_obj_owners[obj] = owner;
+    } else {
+        g_obj_owners.erase(obj);
+    }
 }
 
 static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_res, DWORD horz_size, DWORD vert_size)

@@ -4220,6 +4220,8 @@ static WINAPI void tt_SE_DllLoaded(void *pLdrEntry)
 {
     if (!pLdrEntry || !tt_mem_readable(pLdrEntry, sizeof(void *))) return;
     pthread_mutex_lock(&se_lock);
+    if (g_se_loaded_entries.size() >= 4096 && !g_se_loaded_entries.count(pLdrEntry))
+        g_se_loaded_entries.erase(g_se_loaded_entries.begin());
     g_se_loaded_entries.insert(pLdrEntry);
     pthread_mutex_unlock(&se_lock);
 }
@@ -4280,26 +4282,30 @@ static WINAPI BOOL tt_SE_IsShimDll(void *pBase)
     return is_shim ? TRUE : FALSE;
 }
 
+extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
+
 static CDECL BOOL tt_ShimDbgPrint(DWORD level, LPCSTR fn, LPCSTR fmt, ...)
 {
-    if (!fmt || !tt_mem_readable(fmt, 1)) return FALSE;
-    if (fn && !tt_mem_readable(fn, 1)) return FALSE;
+    if (!fmt) return FALSE;
+    char fn_buf[257] = {};
+    if (fn) {
+        size_t fn_len = 0;
+        if (!tt_safe_strnlen(fn, 1, 256, &fn_len) || fn_len >= 256) return FALSE;
+        memcpy(fn_buf, fn, fn_len);
+        fn_buf[fn_len] = '\0';
+    }
     char msg[512] = {};
-    typedef int (CDECL *vsn_t)(char *, size_t, const char *, void *);
-    static void *slot_;
-    auto pVsn = (vsn_t)tt_cached_builtin(&slot_, "msvcrt", "_vsnprintf");
     tt_va_list ap;
     tt_va_start(ap, fmt);
-    if (pVsn) {
-        pVsn(msg, sizeof(msg) - 1, fmt, (void *)ap);
-        msg[sizeof(msg) - 1] = '\0';
-    }
+    int r = tt_dbg_vsnprintf(msg, sizeof(msg), fmt, (const void *)ap);
     tt_va_end(ap);
+    if (r == -3) return FALSE;
+    msg[sizeof(msg) - 1] = '\0';
     pthread_mutex_lock(&se_lock);
     DWORD dbg_lvl = g_debug_level;
     pthread_mutex_unlock(&se_lock);
     if (level <= dbg_lvl || dbg_lvl > 0)
-        TT_TRACE("apphelp[L%u] %s: %s\n", (unsigned)level, fn ? fn : "", msg);
+        TT_TRACE("apphelp[L%u] %s: %s\n", (unsigned)level, fn_buf, msg);
     return TRUE;
 }
 

@@ -1773,7 +1773,7 @@ static WINAPI UINT32 tt_Tbsi_FilterLog(const BYTE *pabInLog, UINT32 cbInLog, UIN
     }
     if (!tt_mem_writable(pabOutLog, cbInLog))
         return TBS_E_BAD_PARAMETER_;
-    memcpy(pabOutLog, pabInLog, cbInLog);
+    memmove(pabOutLog, pabInLog, cbInLog);
     *pcbOutLog = cbInLog;
     return TBS_SUCCESS_;
 }

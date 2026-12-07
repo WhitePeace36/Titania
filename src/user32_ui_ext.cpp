@@ -1217,6 +1217,14 @@ static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e,
         return FALSE;
     }
     tt::ScopedLock l(uext_lock);
+    if (g_delegated_input.size() >= 4096) {
+        for (auto it = g_delegated_input.begin(); it != g_delegated_input.end();) {
+            if (!tt_window_get(it->first) || !tt_window_get(it->second)) it = g_delegated_input.erase(it);
+            else ++it;
+        }
+        if (g_delegated_input.size() >= 4096 && !g_delegated_input.count(src))
+            g_delegated_input.erase(g_delegated_input.begin());
+    }
     g_delegated_input[src] = dst;
     return TRUE;
 }
@@ -1239,14 +1247,15 @@ static WINAPI BOOL tt_UndelegateInput(void *a, void *b)
     return FALSE;
 }
 
-struct DRAGINFO_U32_ {
+struct DROPSTRUCT_U32_ {
     HWND hwndSource;
     HWND hwndSink;
-    WORD wFmt;
+    DWORD wFmt;
     ULONG_PTR dwData;
-    POINT pt;
-    BOOL bDrop;
+    POINT ptDrop;
+    DWORD dwControlData;
 };
+static_assert(sizeof(DROPSTRUCT_U32_) == (TT_64 ? 48 : 28), "DROPSTRUCT ABI size");
 
 static WINAPI DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULONG_PTR data, HCURSOR hcur)
 {
@@ -1261,15 +1270,14 @@ static WINAPI DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULON
     auto pGcp = u_fn<gcp_t>(&s1, "user32", "GetCursorPos");
     auto pSm = u_fn<sm_t>(&s2, "user32", "SendMessageW");
     HWND target = hwndParent ? hwndParent : hwndFrom;
-    DRAGINFO_U32_ di = {};
+    DROPSTRUCT_U32_ di = {};
     di.hwndSource = hwndFrom;
     di.hwndSink = target;
-    di.wFmt = (WORD)fmt;
+    di.wFmt = fmt;
     di.dwData = data;
-    if (pGcp) pGcp(&di.pt);
+    if (pGcp) pGcp(&di.ptDrop);
     LRESULT q = pSm ? pSm(target, 0x022B /* WM_QUERYDROPOBJECT */, (WPARAM)0, (LPARAM)&di) : 0;
     if (!q) return 0;
-    di.bDrop = TRUE;
     LRESULT d = pSm(target, 0x022A /* WM_DROPOBJECT */, (WPARAM)0, (LPARAM)&di);
     return d ? (DWORD)d : (DWORD)q;
 }
@@ -1405,6 +1413,8 @@ static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
+    if (g_sys_thread_flags.size() >= 4096 && !g_sys_thread_flags.count(tid))
+        g_sys_thread_flags.erase(g_sys_thread_flags.begin());
     g_sys_thread_flags[tid] = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
 }
 static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); return TRUE; }
@@ -1464,6 +1474,8 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
+    if (g_msg_queue_size.size() >= 4096 && !g_msg_queue_size.count(tid))
+        g_msg_queue_size.erase(g_msg_queue_size.begin());
     g_msg_queue_size[tid] = cMessagesMax ? cMessagesMax : 8;
     return TRUE;
 }
@@ -1477,7 +1489,6 @@ static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
 
 static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pBrushes, ULONG_PTR n)
 {
-    (void)pBrushes;
     typedef DWORD (WINAPI *gsc_t)(int);
     typedef BOOL (WINAPI *ssc_t)(int, const int *, const DWORD *);
     static void *s1, *s2;
@@ -1512,6 +1523,13 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if (pBrushes) {
+        size_t bbytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(HBRUSH), &bbytes) || !tt_mem_readable(pBrushes, bbytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
     std::vector<DWORD> backup((size_t)n), apply((size_t)n);
     std::vector<int> idx((size_t)n);
     memcpy(apply.data(), pPens, bytes);
@@ -1521,6 +1539,8 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
     }
     if (pSsc) pSsc((int)n, idx.data(), apply.data());
     tt::ScopedLock l(uext_lock);
+    if (g_saved_sys_colors.size() >= 256)
+        g_saved_sys_colors.erase(g_saved_sys_colors.begin());
     ULONG_PTR handle = ++g_next_syscolor_handle;
     g_saved_sys_colors[handle] = std::move(backup);
     return handle;

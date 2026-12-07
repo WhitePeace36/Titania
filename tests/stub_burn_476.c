@@ -672,6 +672,314 @@ static void test_apphelp_gdi_kernel_misc_stubs(void)
     }
 }
 
+/* ================================================================== Round 2 Regressions (C1-C3, H1-H6, M1-M4, L1) */
+
+typedef struct {
+    HWND hwndSource;
+    HWND hwndSink;
+    DWORD wFmt;
+    ULONG_PTR dwData;
+    POINT ptDrop;
+    DWORD dwControlData;
+} DROPSTRUCT_T476;
+
+static DWORD g_drag_seen_fmt = 0;
+static DWORD g_drag_seen_ctrl = 0;
+
+static LRESULT CALLBACK drag_test_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == 0x022B /* WM_QUERYDROPOBJECT */) {
+        DROPSTRUCT_T476 *ds = (DROPSTRUCT_T476 *)lParam;
+        if (ds && ds->wFmt == 0x454C4946u) {
+            ds->dwControlData = 0xCAFEBABEu;
+            return 1;
+        }
+        return 0;
+    }
+    if (msg == 0x022A /* WM_DROPOBJECT */) {
+        DROPSTRUCT_T476 *ds = (DROPSTRUCT_T476 *)lParam;
+        if (ds) {
+            g_drag_seen_fmt = ds->wFmt;
+            g_drag_seen_ctrl = ds->dwControlData;
+        }
+        return 77;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+typedef struct IMapView_vtbl_476 IMapView_vtbl_476;
+typedef struct IMapView_476 { IMapView_vtbl_476 *lpVtbl; } IMapView_476;
+struct IMapView_vtbl_476 {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IMapView_476 *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IMapView_476 *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IMapView_476 *);
+    HRESULT (STDMETHODCALLTYPE *GetIids)(IMapView_476 *, ULONG *, GUID **);
+    HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(IMapView_476 *, void **);
+    HRESULT (STDMETHODCALLTYPE *GetTrustLevel)(IMapView_476 *, int *);
+    HRESULT (STDMETHODCALLTYPE *Lookup)(IMapView_476 *, void *, IUnknown **);
+    HRESULT (STDMETHODCALLTYPE *get_Size)(IMapView_476 *, UINT32 *);
+    HRESULT (STDMETHODCALLTYPE *HasKey)(IMapView_476 *, void *, BOOLEAN *);
+    HRESULT (STDMETHODCALLTYPE *Split)(IMapView_476 *, IMapView_476 **, IMapView_476 **);
+};
+
+typedef struct IMap_vtbl_476 IMap_vtbl_476;
+typedef struct IMap_476 { IMap_vtbl_476 *lpVtbl; } IMap_476;
+struct IMap_vtbl_476 {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IMap_476 *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IMap_476 *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IMap_476 *);
+    HRESULT (STDMETHODCALLTYPE *GetIids)(IMap_476 *, ULONG *, GUID **);
+    HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(IMap_476 *, void **);
+    HRESULT (STDMETHODCALLTYPE *GetTrustLevel)(IMap_476 *, int *);
+    HRESULT (STDMETHODCALLTYPE *Lookup)(IMap_476 *, void *, IUnknown **);
+    HRESULT (STDMETHODCALLTYPE *get_Size)(IMap_476 *, UINT32 *);
+    HRESULT (STDMETHODCALLTYPE *HasKey)(IMap_476 *, void *, BOOLEAN *);
+    HRESULT (STDMETHODCALLTYPE *GetView)(IMap_476 *, IMapView_476 **);
+    HRESULT (STDMETHODCALLTYPE *Insert)(IMap_476 *, void *, IUnknown *, BOOLEAN *);
+    HRESULT (STDMETHODCALLTYPE *Remove)(IMap_476 *, void *);
+    HRESULT (STDMETHODCALLTYPE *Clear)(IMap_476 *);
+};
+
+typedef struct IPropSer_vtbl_476 IPropSer_vtbl_476;
+typedef struct IPropSer_476 { IPropSer_vtbl_476 *lpVtbl; } IPropSer_476;
+struct IPropSer_vtbl_476 {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IPropSer_476 *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IPropSer_476 *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IPropSer_476 *);
+    HRESULT (STDMETHODCALLTYPE *GetIids)(IPropSer_476 *, ULONG *, GUID **);
+    HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(IPropSer_476 *, void **);
+    HRESULT (STDMETHODCALLTYPE *GetTrustLevel)(IPropSer_476 *, int *);
+    HRESULT (STDMETHODCALLTYPE *Serialize)(IPropSer_476 *, IUnknown *, void **);
+    HRESULT (STDMETHODCALLTYPE *Deserialize)(IPropSer_476 *, IUnknown *, void *);
+};
+
+static void test_r2_regressions(void)
+{
+    /* Allocate 3 pages: 2 RW pages followed by 1 PAGE_NOACCESS guard page */
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    DWORD pg = si.dwPageSize ? si.dwPageSize : 4096;
+    BYTE *guard_block = (BYTE *)VirtualAlloc(NULL, (SIZE_T)pg * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard_block != NULL, "VirtualAlloc guard_block");
+    DWORD old_prot = 0;
+    if (guard_block) {
+        CHECK(VirtualProtect(guard_block + (SIZE_T)pg * 2, pg, PAGE_NOACCESS, &old_prot), "VirtualProtect PAGE_NOACCESS");
+    }
+
+    /* C1 + M1: ImmGetConversionListW/A guard-page unterminated 4096-char input & GCL_REVERSE_LENGTH */
+    HMODULE imm = GetModuleHandleA("imm32.dll");
+    if (imm && guard_block) {
+        DWORD (WINAPI *pConvW)(void *, void *, LPCWSTR, void *, DWORD, UINT) = (void *)GetProcAddress(imm, "ImmGetConversionListW");
+        DWORD (WINAPI *pConvA)(void *, void *, LPCSTR, void *, DWORD, UINT) = (void *)GetProcAddress(imm, "ImmGetConversionListA");
+        void *(WINAPI *pCreateCtx)(void) = (void *)GetProcAddress(imm, "ImmCreateContext");
+        BOOL  (WINAPI *pDestCtx)(void *) = (void *)GetProcAddress(imm, "ImmDestroyContext");
+        void *himc = pCreateCtx ? pCreateCtx() : NULL;
+        if (himc) {
+            /* 4096 non-NUL WCHARs (8192 bytes) abutting the NOACCESS guard page */
+            WCHAR *untermW = (WCHAR *)(guard_block + (SIZE_T)pg * 2 - 4096 * sizeof(WCHAR));
+            for (int i = 0; i < 4096; i++) untermW[i] = L'A';
+            BYTE dst[16384];
+            CHECK(pConvW(NULL, himc, untermW, dst, sizeof dst, 1) == 0, "C1 ImmGetConversionListW rejects unterminated 4096 WCHARs at guard page");
+            /* 4096 non-NUL chars (4096 bytes) abutting the NOACCESS guard page */
+            char *untermA = (char *)(guard_block + (SIZE_T)pg * 2 - 4096);
+            memset(untermA, 'B', 4096);
+            CHECK(pConvA(NULL, himc, untermA, dst, sizeof dst, 1) == 0, "C1 ImmGetConversionListA rejects unterminated 4096 chars at guard page");
+            /* M1: GCL_REVERSE_LENGTH returns character/byte length, not CANDIDATELIST byte size */
+            CHECK(pConvW(NULL, himc, L"hello", NULL, 0, 3) == 5, "M1 ImmGetConversionListW GCL_REVERSE_LENGTH == 5");
+            CHECK(pConvA(NULL, himc, "hello", NULL, 0, 3) == 5, "M1 ImmGetConversionListA GCL_REVERSE_LENGTH == 5");
+            pDestCtx(himc);
+        }
+    }
+
+    /* C2 + M2 + M4: RoPropertySetImpl::GetView -> real IMapView + Split + QI, RoIsApiContractPresent guard page, RoPropertySetSerializer probe */
+    HMODULE wt = GetModuleHandleA("wintypes.dll");
+    HMODULE cb = GetModuleHandleA("combase.dll");
+    if (wt && cb) {
+        HRESULT (WINAPI *pPropSet)(IMap_476 **) = (void *)GetProcAddress(wt, "RoCreateNonAgilePropertySet");
+        HRESULT (WINAPI *pSer)(IPropSer_476 **) = (void *)GetProcAddress(wt, "RoCreatePropertySetSerializer");
+        HRESULT (WINAPI *pContract)(LPCWSTR, USHORT, USHORT, BOOL *) = (void *)GetProcAddress(wt, "RoIsApiContractPresent");
+        HRESULT (WINAPI *pWCS)(LPCWSTR, UINT32, void **) = (void *)GetProcAddress(cb, "WindowsCreateString");
+        HRESULT (WINAPI *pWDS)(void *) = (void *)GetProcAddress(cb, "WindowsDeleteString");
+
+        IMap_476 *ps = NULL;
+        CHECK(pPropSet(&ps) == S_OK && ps != NULL, "C2 RoCreateNonAgilePropertySet");
+        if (ps) {
+            void *k1 = NULL, *k2 = NULL, *k3 = NULL;
+            pWCS(L"alpha", 5, &k1); pWCS(L"beta", 4, &k2); pWCS(L"gamma", 5, &k3);
+            BOOLEAN rep = 0;
+            CHECK(ps->lpVtbl->Insert(ps, k1, (IUnknown *)ps, &rep) == S_OK && !rep, "C2 Insert k1");
+            CHECK(ps->lpVtbl->Insert(ps, k2, (IUnknown *)ps, &rep) == S_OK && !rep, "C2 Insert k2");
+            CHECK(ps->lpVtbl->Insert(ps, k3, (IUnknown *)ps, &rep) == S_OK && !rep, "C2 Insert k3");
+
+            IMapView_476 *view = NULL;
+            CHECK(ps->lpVtbl->GetView(ps, &view) == S_OK && view != NULL && (void *)view != (void *)ps, "C2 GetView returns dedicated IMapView");
+            if (view) {
+                static const GUID kIID_IMapView = { 0xBB78502A, 0xF79D, 0x54FA, { 0x92, 0xC9, 0x90, 0xC5, 0x03, 0x9F, 0xDF, 0x7E } };
+                IUnknown *qv = NULL;
+                CHECK(view->lpVtbl->QueryInterface(view, &kIID_IMapView, (void **)&qv) == S_OK && qv != NULL, "C2 view QI IID_IMapView");
+                if (qv) qv->lpVtbl->Release(qv);
+                /* Clear parent to verify snapshot immutability */
+                CHECK(ps->lpVtbl->Clear(ps) == S_OK, "C2 parent Clear");
+                UINT32 vsz = 0;
+                CHECK(view->lpVtbl->get_Size(view, &vsz) == S_OK && vsz == 3, "C2 view snapshot size remains 3");
+                IMapView_476 *first = NULL, *second = NULL;
+                CHECK(view->lpVtbl->Split(view, &first, &second) == S_OK && first != NULL && second != NULL, "C2 IMapView::Split");
+                if (first && second) {
+                    UINT32 s1 = 0, s2 = 0;
+                    CHECK(first->lpVtbl->get_Size(first, &s1) == S_OK && second->lpVtbl->get_Size(second, &s2) == S_OK && s1 + s2 == 3 && s1 >= 1 && s2 >= 1, "C2 Split halves sum to 3");
+                    first->lpVtbl->Release(first);
+                    second->lpVtbl->Release(second);
+                }
+                view->lpVtbl->Release(view);
+            }
+            pWDS(k1); pWDS(k2); pWDS(k3);
+            ps->lpVtbl->Release(ps);
+        }
+        /* M2: unterminated 512 WCHARs at guard page -> E_INVALIDARG */
+        if (guard_block) {
+            WCHAR *unterm512 = (WCHAR *)(guard_block + (SIZE_T)pg * 2 - 512 * sizeof(WCHAR));
+            for (int i = 0; i < 512; i++) unterm512[i] = L'W';
+            BOOL pres = TRUE;
+            CHECK(pContract(unterm512, 1, 0, &pres) == E_INVALIDARG, "M2 RoIsApiContractPresent rejects unterminated 512 WCHARs");
+        }
+        /* M4: RoPropertySetSerializer rejects bogus guest COM pointer cleanly */
+        IPropSer_476 *ser = NULL;
+        if (pSer(&ser) == S_OK && ser) {
+            void *buf = NULL;
+            CHECK(ser->lpVtbl->Serialize(ser, (IUnknown *)(ULONG_PTR)0x1234, &buf) == E_POINTER, "M4 Serialize probes bogus COM ptr");
+            ser->lpVtbl->Release(ser);
+        }
+    }
+
+    /* C3: SetupColorMatchingW i386 0x80000000*2 wraparound */
+    HMODULE icm = LoadLibraryA("icmui.dll");
+    if (icm && guard_block) {
+        BOOL (WINAPI *pScmW)(void *) = (void *)GetProcAddress(icm, "SetupColorMatchingW");
+        if (pScmW) {
+            struct {
+                DWORD dwSize, dwVersion, dwFlags;
+                HWND hwndOwner;
+                LPCWSTR pSourceName, pDisplayName, pPrinterName;
+                DWORD dwRenderIntent, dwProofingIntent;
+                LPWSTR pMonitorProfile; DWORD ccMonitorProfile;
+                LPWSTR pPrinterProfile; DWORD ccPrinterProfile;
+                LPWSTR pTargetProfile;  DWORD ccTargetProfile;
+                void *lpfnHook; LPARAM lParam;
+                void *lpfnApplyCallback; LPARAM lParamApplyCallback;
+            } cms;
+            memset(&cms, 0, sizeof cms);
+            cms.dwSize = (DWORD)sizeof cms;
+            cms.dwVersion = 0x0200u;
+            cms.pMonitorProfile = (LPWSTR)(guard_block + (SIZE_T)pg * 2); /* NOACCESS page */
+            cms.ccMonitorProfile = 0x80000000u;
+            SetLastError(0);
+            CHECK(pScmW(&cms) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "C3 SetupColorMatchingW rejects 0x80000000 wrap");
+        }
+    }
+
+    /* H1: ShimDbgPrint via tt_dbg_vsnprintf (bad %s arg + guard-page fmt/fn) */
+    HMODULE ah = GetModuleHandleA("apphelp.dll");
+    if (ah && guard_block) {
+        BOOL (__cdecl *pDbg)(DWORD, LPCSTR, LPCSTR, ...) = (void *)GetProcAddress(ah, "ShimDbgPrint");
+        if (pDbg) {
+            CHECK(pDbg(0, "fn", "bad=%s", (const char *)(ULONG_PTR)0x1234) == FALSE, "H1 ShimDbgPrint rejects bad %s ptr safely");
+            char *unterm_fn = (char *)(guard_block + (SIZE_T)pg * 2 - 256);
+            memset(unterm_fn, 'F', 256);
+            CHECK(pDbg(0, unterm_fn, "ok") == FALSE, "H1 ShimDbgPrint rejects unterminated fn at guard page");
+            CHECK(pDbg(0, "fn", (LPCSTR)(guard_block + (SIZE_T)pg * 2)) == FALSE, "H1 ShimDbgPrint rejects NOACCESS fmt");
+        }
+    }
+
+    /* H2: SetFirmwareEnvironmentVariableA/W with guard-page unterminated strings */
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32 && guard_block) {
+        BOOL (WINAPI *pSetFwW)(LPCWSTR, LPCWSTR, void *, DWORD) = (void *)GetProcAddress(k32, "SetFirmwareEnvironmentVariableW");
+        BOOL (WINAPI *pSetFwA)(LPCSTR, LPCSTR, void *, DWORD) = (void *)GetProcAddress(k32, "SetFirmwareEnvironmentVariableA");
+        BYTE fwv = 1;
+        WCHAR *badW = (WCHAR *)(guard_block + (SIZE_T)pg * 2 - 64);
+        for (int i = 0; i < 32; i++) badW[i] = L'X';
+        char *badA = (char *)(guard_block + (SIZE_T)pg * 2 - 64);
+        memset(badA, 'Y', 64);
+        CHECK(!pSetFwW(badW, L"{00000000-0000-0000-0000-000000000000}", &fwv, 1), "H2 SetFirmwareEnvironmentVariableW guard-page safe");
+        CHECK(!pSetFwA(badA, "{00000000-0000-0000-0000-000000000000}", &fwv, 1), "H2 SetFirmwareEnvironmentVariableA guard-page safe");
+    }
+
+    /* H3: OleUIPromptUserA/W 2-arg call does not clobber LastError by reading garbage 3rd vararg */
+    HMODULE oldlg = GetModuleHandleA("oledlg.dll");
+    if (oldlg) {
+        int (__cdecl *pPA2)(int, HWND) = (void *)GetProcAddress(oldlg, "OleUIPromptUserA");
+        int (__cdecl *pPW2)(int, HWND) = (void *)GetProcAddress(oldlg, "OleUIPromptUserW");
+        SetLastError(0x12345);
+        CHECK(pPA2(1, NULL) == IDCANCEL && GetLastError() == 0x12345, "H3 OleUIPromptUserA 2-arg preserves LastError");
+        SetLastError(0x12345);
+        CHECK(pPW2(1, NULL) == IDCANCEL && GetLastError() == 0x12345, "H3 OleUIPromptUserW 2-arg preserves LastError");
+    }
+
+    /* H4: RegisterMediaTypeClass huge ctypes + IBindCtx-scoped lifetime */
+    HMODULE um = GetModuleHandleA("urlmon.dll");
+    if (um) {
+        HRESULT (WINAPI *pRegMTC)(IBindCtx *, UINT, const LPCSTR *, const GUID *, DWORD) = (void *)GetProcAddress(um, "RegisterMediaTypeClass");
+        HRESULT (WINAPI *pFindMTC)(IBindCtx *, LPCSTR, GUID *, DWORD) = (void *)GetProcAddress(um, "FindMediaTypeClass");
+        const char *mt = "application/x-bc-scoped-476";
+        GUID g_bc = { 0xAABBCCDD, 0x1122, 0x3344, { 9, 8, 7, 6, 5, 4, 3, 2 } }, g_out = { 0 };
+        CHECK(pRegMTC(NULL, 0x100000u, &mt, &g_bc, 0) == E_INVALIDARG, "H4 RegisterMediaTypeClass rejects huge ctypes");
+        IBindCtx *bc = NULL;
+        if (CreateBindCtx(0, &bc) == S_OK && bc) {
+            CHECK(pRegMTC(bc, 1, &mt, &g_bc, 0) == S_OK, "H4 RegisterMediaTypeClass on IBindCtx");
+            CHECK(pFindMTC(bc, mt, &g_out, 0) == S_OK && memcmp(&g_bc, &g_out, sizeof g_bc) == 0, "H4 FindMediaTypeClass on IBindCtx");
+            CHECK(pFindMTC(NULL, mt, &g_out, 0) != S_OK, "H4 IBindCtx-scoped type not leaked globally");
+            bc->lpVtbl->Release(bc);
+        }
+    }
+
+    /* H5: OleRevokeClientDoc cleans up g_olecli_srv_locks */
+    HMODULE ocli = GetModuleHandleA("olecli32.dll");
+    if (ocli) {
+        LONG (WINAPI *pRegDoc)(const char *, const char *, LONG, LONG_PTR *) = (void *)GetProcAddress(ocli, "OleRegisterClientDoc");
+        LONG (WINAPI *pRevDoc)(LONG_PTR) = (void *)GetProcAddress(ocli, "OleRevokeClientDoc");
+        LONG (WINAPI *pCreateInv)(const char *, void *, const char *, LONG_PTR, const char *, void **, LONG, UINT, BOOL) = (void *)GetProcAddress(ocli, "OleCreateInvisible");
+        LONG (WINAPI *pLockSrv)(void *, LONG_PTR *) = (void *)GetProcAddress(ocli, "OleLockServer");
+        LONG (WINAPI *pUnlockSrv)(LONG_PTR) = (void *)GetProcAddress(ocli, "OleUnlockServer");
+        LONG_PTR doc = 0, srv = 0;
+        void *obj = NULL;
+        CHECK(pRegDoc("AppH5", "DocH5", 0, &doc) == 0 && pCreateInv("StdFileEditing", NULL, "Paint", doc, "O", &obj, 0, 0, FALSE) == 0, "H5 setup");
+        CHECK(pLockSrv(obj, &srv) == 0 && srv > 0, "H5 OleLockServer");
+        CHECK(pRevDoc(doc) == 0, "H5 OleRevokeClientDoc");
+        CHECK(pUnlockSrv(srv) != 0, "H5 OleUnlockServer fails after OleRevokeClientDoc");
+    }
+
+    /* H6 + M3: DragObject 32-bit wFmt & preserved dwControlData; SetSysColorsTemp bad pBrushes */
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32) {
+        DWORD (WINAPI *pDrag)(HWND, HWND, UINT, ULONG_PTR, HCURSOR) = (void *)GetProcAddress(u32, "DragObject");
+        ULONG_PTR (WINAPI *pSysClr)(const DWORD *, const HBRUSH *, ULONG_PTR) = (void *)GetProcAddress(u32, "SetSysColorsTemp");
+        WNDCLASSW wc; memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = drag_test_wndproc;
+        wc.lpszClassName = L"TitaniaDrag476";
+        RegisterClassW(&wc);
+        HWND hw = CreateWindowExW(0, L"TitaniaDrag476", L"D", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+        if (hw) {
+            g_drag_seen_fmt = 0; g_drag_seen_ctrl = 0;
+            DWORD r = pDrag(hw, hw, 0x454C4946u /* DO_DROPFILE */, 0x1234, NULL);
+            CHECK(r == 77 && g_drag_seen_fmt == 0x454C4946u && g_drag_seen_ctrl == 0xCAFEBABEu, "H6 DragObject DROPSTRUCT DWORD wFmt & dwControlData preserved");
+            DestroyWindow(hw);
+        }
+        DWORD clrs[1] = { 0 };
+        CHECK(pSysClr(clrs, (const HBRUSH *)(ULONG_PTR)0x1234, 1) == 0, "M3 SetSysColorsTemp rejects unreadable pBrushes");
+    }
+
+    /* L1: Tbsi_FilterLog overlapping in-place buffer */
+    HMODULE tbs = GetModuleHandleA("tbs.dll");
+    if (tbs) {
+        UINT32 (WINAPI *pFlt)(const BYTE *, UINT32, UINT32, BYTE *, UINT32 *, UINT32) = (void *)GetProcAddress(tbs, "Tbsi_FilterLog");
+        BYTE buf[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+        UINT32 outsz = 6;
+        CHECK(pFlt(buf, 6, 0, buf + 2, &outsz, 0) == 0 && buf[2] == 10 && buf[7] == 60, "L1 Tbsi_FilterLog overlapping memmove");
+    }
+
+    if (guard_block) VirtualFree(guard_block, 0, MEM_RELEASE);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -681,6 +989,7 @@ int main(void)
     test_urlmon();
     test_user32_and_imm_stubs();
     test_apphelp_gdi_kernel_misc_stubs();
+    test_r2_regressions();
     CoUninitialize();
 
     if (g_failures) {

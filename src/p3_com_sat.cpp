@@ -1,11 +1,12 @@
 /*
- * P3-3 COM Satellite DLLs (10 isolated builtins, 60 REAL-Wine exports):
- *   - olecli32 (15): 4 OLE2 forwarders to ole32 + 11 OLE 1.0 client library APIs
- *   - coml2    (12): COM Structured Storage forwarders to ole32
- *   - olesvr32  (9): OLE 1.0 server & server-document registration/blocking APIs
+ * P3-3 COM Satellite DLLs (10 isolated builtins, 110 REAL-Wine exports):
+ *   - olecli32 (56): 4 OLE2 forwarders to ole32 + 52 OLE 1.0 client library APIs
+ *   - coml2    (22): COM Structured Storage forwarders to ole32
+ *   - olesvr32 (12): OLE 1.0 server & server-document registration/blocking APIs
  *   - iprop     (8): Property storage & PropVariant forwarders to ole32
  *   - olepro32  (7): OLE property/font/picture/cursor/color forwarders to oleaut32
- *   - wintypes  (3): RoIsApiContractMajorVersionPresent, RoParseTypeName, RoResolveNamespace
+ *   - wintypes  (8): RoIsApiContract*, RoParseTypeName, RoResolveNamespace, RoGetMetaDataFile,
+ *                    RoGetBufferMarshaler, RoCreateNonAgilePropertySet, RoCreatePropertySetSerializer
  *   - xolehlp   (3): DtcGetTransactionManager[ExA/ExW] (CDECL) with real COM ITransactionDispenser
  *   - actxprxy  (1): GetProxyDllInfo
  *   - mtxdm     (1): GetDispenserManager (CDECL) with real COM IDispenserManager / IHolder
@@ -172,11 +173,18 @@ struct IMarshal_wt_ : tt::IUnknown {
     virtual HRESULT WINAPI DisconnectObject(DWORD dwReserved) = 0;
 };
 
+struct IMapView_PropertySet_wt_ : tt::IInspectable {
+    virtual HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_Size(UINT32 *size) = 0;
+    virtual HRESULT WINAPI HasKey(HSTRING key, BOOLEAN *found) = 0;
+    virtual HRESULT WINAPI Split(IMapView_PropertySet_wt_ **first, IMapView_PropertySet_wt_ **second) = 0;
+};
+
 struct IMap_PropertySet_wt_ : tt::IInspectable {
     virtual HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **value) = 0;
     virtual HRESULT WINAPI get_Size(UINT32 *size) = 0;
     virtual HRESULT WINAPI HasKey(HSTRING key, BOOLEAN *found) = 0;
-    virtual HRESULT WINAPI GetView(void **view) = 0;
+    virtual HRESULT WINAPI GetView(IMapView_PropertySet_wt_ **view) = 0;
     virtual HRESULT WINAPI Insert(HSTRING key, tt::IInspectable *value, BOOLEAN *replaced) = 0;
     virtual HRESULT WINAPI Remove(HSTRING key) = 0;
     virtual HRESULT WINAPI Clear() = 0;
@@ -199,6 +207,7 @@ using tt_com_sat::IDispenserManager_;
 using tt_com_sat::IMetaDataImport_;
 using tt_com_sat::IMetaDataDispenserEx_;
 using tt_com_sat::IMarshal_wt_;
+using tt_com_sat::IMapView_PropertySet_wt_;
 using tt_com_sat::IMap_PropertySet_wt_;
 using tt_com_sat::IPropertySetSerializer_wt_;
 
@@ -485,6 +494,10 @@ static WINAPI LONG tt_OleRevokeClientDoc(LONG_PTR lhDoc)
             } else {
                 ++oit;
             }
+        }
+        for (auto lit = g_olecli_srv_locks.begin(); lit != g_olecli_srv_locks.end();) {
+            if (!lit->second || lit->second->lh_doc == lhDoc) lit = g_olecli_srv_locks.erase(lit);
+            else ++lit;
         }
     }
     for (OleCliObj *o : to_delete) delete o;
@@ -1284,7 +1297,7 @@ static WINAPI HRESULT tt_coml2_StgSetTimes(const WCHAR *name, const void *c, con
     return fn ? fn(name, c, a, m) : E_NOTIMPL;
 }
 
-/* ================================================================== olesvr32 (9 exports) */
+/* ================================================================== olesvr32 (12 exports) */
 
 struct OleServerEntry {
     LONG_PTR handle;
@@ -1489,7 +1502,7 @@ static WINAPI HRESULT tt_olepro_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD 
     return fn ? fn(clr, hpal, out) : E_NOTIMPL;
 }
 
-/* ================================================================== wintypes (3 exports) */
+/* ================================================================== wintypes (8 exports) */
 
 constexpr HRESULT RO_E_METADATA_NAME_NOT_FOUND_      = (HRESULT)0x8000000F;
 constexpr HRESULT RO_E_METADATA_INVALID_TYPE_FORMAT_ = (HRESULT)0x80000018;
@@ -1753,13 +1766,22 @@ TT_GUID(IID_IMarshal_wt_,               0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 
 TT_GUID(CLSID_RoBufferMarshaler_wt_,    0x88378355, 0x6280, 0x4C3D, 0xB8, 0x60, 0x5E, 0x2F, 0xAF, 0x56, 0xF3, 0x66);
 TT_GUID(IID_IPropertySet_wt_,           0x8A43ED9F, 0xF4E6, 0x4421, 0xAC, 0xF9, 0x1D, 0xAB, 0x29, 0x86, 0x82, 0x0C);
 TT_GUID(IID_IMap_HSTRING_Object_wt_,    0x1B0D3570, 0x0877, 0x5EC2, 0x8A, 0x2C, 0x3B, 0x95, 0x39, 0x50, 0x6A, 0xCA);
+TT_GUID(IID_IMapView_HSTRING_Object_wt_,0xBB78502A, 0xF79D, 0x54FA, 0x92, 0xC9, 0x90, 0xC5, 0x03, 0x9F, 0xDF, 0x7E);
 TT_GUID(IID_IPropertySetSerializer_wt_, 0x6E8E1C19, 0x196F, 0x492D, 0x98, 0x10, 0xC2, 0xB2, 0xD5, 0xF5, 0xB0, 0x5C);
+
+static bool probe_com_vtable(const void *obj, size_t min_slots)
+{
+    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, obj, sizeof vt);
+    return vt && tt_mem_readable(vt, min_slots * sizeof(void *));
+}
 
 static WINAPI HRESULT tt_RoIsApiContractPresent(const WCHAR *name, uint16_t majorVersion, uint16_t minorVersion, BOOL *present)
 {
     if (!name || !present || !tt_mem_writable(present, sizeof(*present))) return E_INVALIDARG;
     size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen == 0) return E_INVALIDARG;
+    if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen == 0 || nlen >= 512) return E_INVALIDARG;
     *present = FALSE;
     static const struct { const char *contract; uint16_t max_major; uint16_t max_minor; } known[] = {
         { "Windows.Foundation.UniversalApiContract", 15, 0 },
@@ -1833,6 +1855,10 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
         const WCHAR *fbuf = tt_hstring_buffer(chosen, &flen);
         IMetaDataDispenserEx_ *disp = metaDataDispenser;
         bool own_disp = false;
+        if (disp && !probe_com_vtable(disp, 5)) {
+            tt_hstring_delete(chosen);
+            return E_POINTER;
+        }
         if (!disp) {
             auto mdd = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("rometadata", "MetaDataGetDispenser");
             static const GUID kClsid = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89, 0xCE, 0x00, 0x80, 0xC7, 0x92, 0xE5, 0xD8 } };
@@ -1857,7 +1883,13 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
     }
     if (metaDataFilePath) *metaDataFilePath = chosen;
     else tt_hstring_delete(chosen);
-    if (typeDefToken) *typeDefToken = 0x02000001u; /* mdtTypeDef | 1 */
+    if (typeDefToken && metaDataImport && *metaDataImport) {
+        uint32_t tok = 0;
+        if ((*metaDataImport)->FindTypeDefByName(full.c_str(), 0, &tok) == S_OK && tok != 0)
+            *typeDefToken = tok;
+        else
+            *typeDefToken = 0x02000001u; /* mdtTypeDef | 1 fallback for stub scope */
+    }
     return S_OK;
 }
 
@@ -1911,9 +1943,100 @@ static WINAPI HRESULT tt_RoGetBufferMarshaler(IMarshal_wt_ **bufferMarshaler)
     return S_OK;
 }
 
+struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
+    LONG refs = 1;
+    std::map<std::u16string, tt::IInspectable *> entries;
+    explicit RoPropertySetViewImpl(std::map<std::u16string, tt::IInspectable *> snap)
+        : entries(std::move(snap)) {}
+    ~RoPropertySetViewImpl()
+    {
+        for (auto &kv : entries) if (kv.second) kv.second->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IMapView_HSTRING_Object_wt_) {
+            AddRef(); *out = static_cast<IMapView_PropertySet_wt_ *>(this); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
+    {
+        return tt_winrt_iids(count, iids, { &IID_IMapView_HSTRING_Object_wt_ });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
+    {
+        if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+        return tt_hstring_create(u"Windows.Foundation.Collections.IMapView`2<String, Object>", name);
+    }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = nullptr;
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(key, &len);
+        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+        auto it = entries.find(k);
+        if (it == entries.end()) return E_BOUNDS;
+        if (it->second) it->second->AddRef();
+        *value = it->second;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Size(UINT32 *size) override
+    {
+        if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
+        *size = (UINT32)entries.size();
+        return S_OK;
+    }
+    HRESULT WINAPI HasKey(HSTRING key, BOOLEAN *found) override
+    {
+        if (!found || !tt_mem_writable(found, sizeof(*found))) return E_POINTER;
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(key, &len);
+        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+        *found = entries.count(k) ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Split(IMapView_PropertySet_wt_ **first, IMapView_PropertySet_wt_ **second) override
+    {
+        if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
+        if (!second || !tt_mem_writable(second, sizeof(*second))) return E_POINTER;
+        *first = nullptr;
+        *second = nullptr;
+        if (entries.size() < 2) return S_OK;
+        size_t mid = entries.size() / 2;
+        std::map<std::u16string, tt::IInspectable *> left, right;
+        size_t idx = 0;
+        for (const auto &kv : entries) {
+            if (kv.second) kv.second->AddRef();
+            if (idx < mid) left.emplace(kv.first, kv.second);
+            else right.emplace(kv.first, kv.second);
+            idx++;
+        }
+        RoPropertySetViewImpl *v1 = new (std::nothrow) RoPropertySetViewImpl(std::move(left));
+        RoPropertySetViewImpl *v2 = new (std::nothrow) RoPropertySetViewImpl(std::move(right));
+        if (!v1 || !v2) {
+            if (v1) v1->Release();
+            if (v2) v2->Release();
+            return E_OUTOFMEMORY;
+        }
+        *first = v1;
+        *second = v2;
+        return S_OK;
+    }
+};
+
 struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     LONG refs = 1;
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     std::map<std::u16string, tt::IInspectable *> entries;
     ~RoPropertySetImpl()
     {
@@ -1981,11 +2104,21 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         *found = entries.count(k) ? 1 : 0;
         return S_OK;
     }
-    HRESULT WINAPI GetView(void **view) override
+    HRESULT WINAPI GetView(IMapView_PropertySet_wt_ **view) override
     {
         if (!view || !tt_mem_writable(view, sizeof(*view))) return E_POINTER;
-        AddRef();
-        *view = static_cast<IMap_PropertySet_wt_ *>(this);
+        *view = nullptr;
+        std::map<std::u16string, tt::IInspectable *> snap;
+        {
+            tt::ScopedLock l(lock);
+            for (const auto &kv : entries) {
+                if (kv.second) kv.second->AddRef();
+                snap.emplace(kv.first, kv.second);
+            }
+        }
+        RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(snap));
+        if (!v) return E_OUTOFMEMORY;
+        *view = v;
         return S_OK;
     }
     HRESULT WINAPI Insert(HSTRING key, tt::IInspectable *value, BOOLEAN *replaced) override
@@ -2084,6 +2217,7 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
         if (!buffer || !tt_mem_writable(buffer, sizeof(*buffer))) return E_POINTER;
         *buffer = nullptr;
         if (!propertySet) return E_INVALIDARG;
+        if (!probe_com_vtable(propertySet, 3)) return E_POINTER;
         void *ps = nullptr;
         HRESULT hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps);
         if (hr < 0 || !ps) return E_INVALIDARG;
@@ -2093,6 +2227,7 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
     HRESULT WINAPI Deserialize(tt::IInspectable *propertySet, void *buffer) override
     {
         if (!propertySet || !buffer) return E_INVALIDARG;
+        if (!probe_com_vtable(propertySet, 3)) return E_POINTER;
         void *ps = nullptr;
         HRESULT hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps);
         if (hr < 0 || !ps) return E_INVALIDARG;
@@ -2610,7 +2745,7 @@ static WINAPI HRESULT tt_MetaDataGetDispenser(const GUID *rclsid, const GUID *ri
 
 } // namespace
 
-/* ================================================================== Isolated Export Tables (10 DLLs, 60 exports) */
+/* ================================================================== Isolated Export Tables (10 DLLs, 110 exports) */
 
 TT_EXPORTS("olecli32", olecli32,
     { "WEP", (void *)tt_olecli_WEP },

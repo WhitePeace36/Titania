@@ -113,14 +113,7 @@ static CDECL int tt_OleUIPromptUserA(int nTemplate, HWND hwndParent, ...)
             return IDCANCEL_;
         }
     }
-    tt_va_list ap;
-    tt_va_start(ap, hwndParent);
-    const char *title = __builtin_va_arg(ap, const char *);
-    tt_va_end(ap);
-    if (title && !tt_mem_readable(title, 1)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return IDCANCEL_;
-    }
+    /* Variadic arguments depend on nTemplate; do not read unvalidated varargs on 2-arg calls. */
     return IDCANCEL_;
 }
 
@@ -139,14 +132,7 @@ static CDECL int tt_OleUIPromptUserW(int nTemplate, HWND hwndParent, ...)
             return IDCANCEL_;
         }
     }
-    tt_va_list ap;
-    tt_va_start(ap, hwndParent);
-    const WCHAR *title = __builtin_va_arg(ap, const WCHAR *);
-    tt_va_end(ap);
-    if (title && !tt_mem_readable(title, sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return IDCANCEL_;
-    }
+    /* Variadic arguments depend on nTemplate; do not read unvalidated varargs on 2-arg calls. */
     return IDCANCEL_;
 }
 

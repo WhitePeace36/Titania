@@ -1022,11 +1022,14 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     if (uFlag != 1 /* GCL_CONVERSION */ && uFlag != 2 /* GCL_REVERSECONVERSION */ && uFlag != 3 /* GCL_REVERSE_LENGTH */)
         return 0;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(lpSrc, 4096, &len) || len == 0) return 0;
+    if (!tt_safe_wcsnlen(lpSrc, 4096, &len) || len == 0 || len >= 4096) return 0;
+    if (uFlag == 3 /* GCL_REVERSE_LENGTH */) return (DWORD)len;
     size_t str_bytes = (len + 1) * sizeof(WCHAR);
     DWORD need = (DWORD)(sizeof(CANDIDATELIST_IMM_) + str_bytes);
-    if (uFlag == 3 /* GCL_REVERSE_LENGTH */ || dwBufLen == 0) return need;
+    if (dwBufLen == 0) return need;
     if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
+    std::u16string copy(len, 0);
+    memcpy(copy.data(), lpSrc, len * sizeof(WCHAR));
     CANDIDATELIST_IMM_ hdr = {};
     hdr.dwSize = need;
     hdr.dwStyle = 1 /* IME_CAND_READ */;
@@ -1036,7 +1039,9 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     hdr.dwPageSize = 1;
     hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
     memcpy(lpDst, &hdr, sizeof hdr);
-    memcpy((BYTE *)lpDst + sizeof hdr, lpSrc, str_bytes);
+    memcpy((BYTE *)lpDst + sizeof hdr, copy.data(), len * sizeof(WCHAR));
+    WCHAR nul = 0;
+    memcpy((BYTE *)lpDst + sizeof hdr + len * sizeof(WCHAR), &nul, sizeof nul);
     return need;
 }
 static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc, void *lpDst, DWORD dwBufLen, UINT uFlag)
@@ -1046,11 +1051,14 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     if (!c || !lpSrc) return 0;
     if (uFlag != 1 && uFlag != 2 && uFlag != 3) return 0;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpSrc, 1, 4096, &len) || len == 0) return 0;
+    if (!tt_safe_strnlen(lpSrc, 1, 4096, &len) || len == 0 || len >= 4096) return 0;
+    if (uFlag == 3 /* GCL_REVERSE_LENGTH */) return (DWORD)len;
     size_t str_bytes = len + 1;
     DWORD need = (DWORD)(sizeof(CANDIDATELIST_IMM_) + str_bytes);
-    if (uFlag == 3 || dwBufLen == 0) return need;
+    if (dwBufLen == 0) return need;
     if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
+    std::string copy(len, '\0');
+    memcpy(copy.data(), lpSrc, len);
     CANDIDATELIST_IMM_ hdr = {};
     hdr.dwSize = need;
     hdr.dwStyle = 1;
@@ -1060,7 +1068,8 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     hdr.dwPageSize = 1;
     hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
     memcpy(lpDst, &hdr, sizeof hdr);
-    memcpy((BYTE *)lpDst + sizeof hdr, lpSrc, str_bytes);
+    memcpy((BYTE *)lpDst + sizeof hdr, copy.data(), len);
+    ((BYTE *)lpDst)[sizeof hdr + len] = 0;
     return need;
 }
 
@@ -1227,8 +1236,11 @@ static WINAPI BOOL tt_ImmActivateLayout(void *hkl)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    DWORD tid = current_tid();
     tt::ScopedLock l(imm_lock);
-    active_ime_layouts[current_tid()] = hkl;
+    if (active_ime_layouts.size() >= 4096 && !active_ime_layouts.count(tid))
+        active_ime_layouts.erase(active_ime_layouts.begin());
+    active_ime_layouts[tid] = hkl;
     return TRUE;
 }
 static WINAPI BOOL tt_ImmFreeLayout(DWORD dwFlags)
