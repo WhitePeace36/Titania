@@ -1095,7 +1095,93 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
     return TRUE;
 }
 
+static WINAPI BOOL tt_CertDllVerifyCTLUsage(DWORD dwEncodingType, DWORD dwSubjectType, void *pvSubject,
+                                            const void *pSubjectUsage, DWORD dwFlags,
+                                            void *pVerifyUsagePara, void *pVerifyUsageStatus)
+{
+    (void)dwEncodingType; (void)dwSubjectType; (void)pSubjectUsage; (void)dwFlags; (void)pVerifyUsagePara;
+    if (!pvSubject || !pVerifyUsageStatus || !tt_mem_writable(pVerifyUsageStatus, sizeof(DWORD) * 4))
+        return fail(E_INVALIDARG_);
+    DWORD *st = (DWORD *)pVerifyUsageStatus;
+    st[1] = 0x80092004u; /* CRYPT_E_NOT_FOUND */
+    return fail(0x80092004u);
+}
+
+static WINAPI BOOL tt_LdapProvOpenStore(const char *lpszStoreProvider, DWORD dwEncodingType,
+                                        ULONG_PTR hCryptProv, DWORD dwFlags, const void *pvPara,
+                                        void *hCertStore, void *pStoreProvInfo)
+{
+    (void)lpszStoreProvider; (void)dwEncodingType; (void)hCryptProv; (void)dwFlags;
+    (void)pvPara; (void)hCertStore; (void)pStoreProvInfo;
+    return fail(ERROR_NOT_SUPPORTED);
+}
+
+static WINAPI void tt_CryptnetWlxLogoffEvent(void *pInfo)
+{
+    (void)pInfo;
+}
+
+static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, void *pfnEnumCallback, void *pvArg, void *pvReserved)
+{
+    (void)dwFlags; (void)pvArg; (void)pvReserved;
+    if (!pfnEnumCallback) return fail(ERROR_INVALID_PARAMETER);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptNetGetHostNameFromUrl(const WCHAR *pwszUrl, DWORD cchHostName, WCHAR *pwszHostName)
+{
+    if (!pwszUrl || !pwszHostName || !cchHostName) return fail(ERROR_INVALID_PARAMETER);
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)cchHostName, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(pwszHostName, out_bytes))
+        return fail(ERROR_INVALID_PARAMETER);
+    size_t ulen = 0;
+    if (!tt_safe_wcsnlen(pwszUrl, 4096, &ulen) || ulen == 0 || ulen >= 4096)
+        return fail(ERROR_INVALID_PARAMETER);
+    std::u16string u((const char16_t *)pwszUrl, ulen);
+    size_t sep = u.find(u"://");
+    size_t start = (sep == std::u16string::npos) ? 0 : sep + 3;
+    if (start >= u.size()) return fail(ERROR_INVALID_PARAMETER);
+    /* Strip optional userinfo@ */
+    size_t slash = u.find(u'/', start);
+    size_t auth_end = (slash == std::u16string::npos) ? u.size() : slash;
+    size_t at = u.find(u'@', start);
+    if (at != std::u16string::npos && at < auth_end) start = at + 1;
+    size_t host_end = auth_end;
+    if (start < auth_end && u[start] == u'[') {
+        size_t rb = u.find(u']', start + 1);
+        if (rb != std::u16string::npos && rb < auth_end) { start++; host_end = rb; }
+    } else {
+        size_t colon = u.find(u':', start);
+        if (colon != std::u16string::npos && colon < auth_end) host_end = colon;
+    }
+    if (host_end <= start) return fail(ERROR_INVALID_PARAMETER);
+    size_t hlen = host_end - start;
+    if (hlen >= (size_t)cchHostName) return fail(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(pwszHostName, u.data() + start, hlen * sizeof(WCHAR));
+    pwszHostName[hlen] = 0;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptNetGetUserDsStoreUrl(WCHAR *pwszUserAttribute, WCHAR **ppwszUrl)
+{
+    if (!pwszUserAttribute || !ppwszUrl || !tt_mem_writable(ppwszUrl, sizeof *ppwszUrl))
+        return fail(ERROR_INVALID_PARAMETER);
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pwszUserAttribute, 1024, &n) || n == 0 || n >= 1024)
+        return fail(ERROR_INVALID_PARAMETER);
+    *ppwszUrl = nullptr;
+    return fail(1355u /* ERROR_NO_SUCH_DOMAIN */);
+}
+
+static WINAPI BOOL tt_I_CryptNetIsConnected(void)
+{
+    return TRUE;
+}
+
 TT_EXPORTS("cryptnet", cryptnet,
     TT_X(CryptGetObjectUrl), TT_X(CryptRetrieveObjectByUrlA), TT_X(CryptRetrieveObjectByUrlW),
     TT_X(CryptInstallCancelRetrieval), TT_X(CryptUninstallCancelRetrieval), TT_X(CryptCancelAsyncRetrieval),
-    TT_X(CryptGetTimeValidObject), TT_X(CryptFlushTimeValidObject), TT_X(CertDllVerifyRevocation))
+    TT_X(CryptGetTimeValidObject), TT_X(CryptFlushTimeValidObject), TT_X(CertDllVerifyRevocation),
+    TT_X(CertDllVerifyCTLUsage), TT_X(LdapProvOpenStore), TT_X(CryptnetWlxLogoffEvent),
+    TT_X(I_CryptNetEnumUrlCacheEntry), TT_X(I_CryptNetGetHostNameFromUrl),
+    TT_X(I_CryptNetGetUserDsStoreUrl), TT_X(I_CryptNetIsConnected))

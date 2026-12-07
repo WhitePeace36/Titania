@@ -437,6 +437,71 @@ WINAPI BOOL tt_DiUninstallDevice(HWND parent, void *dev_info_set, void *dev_info
     return FALSE;
 }
 
+WINAPI void tt_DeviceInternetSettingUiW(HWND parent, HANDLE hinst, const WCHAR *cmdline, int show)
+{
+    (void)parent; (void)hinst; (void)cmdline; (void)show;
+    tt_set_last_error(ND_ERR_ACCESS_DENIED);
+}
+
+WINAPI BOOL tt_InstallWindowsUpdateDriver(HWND parent, const WCHAR *hw_id, DWORD flags, BOOL *reboot)
+{
+    (void)parent; (void)flags;
+    if (!validate_reboot_bool(reboot)) return FALSE;
+    if (hw_id) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(hw_id, 4096, &len) || len == 0 || len >= 4096) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    if (!is_admin_token()) {
+        tt_set_last_error(ND_ERR_ACCESS_DENIED);
+        return FALSE;
+    }
+    tt_set_last_error(ND_ERR_NO_SUCH_DEVINST);
+    return FALSE;
+}
+
+WINAPI BOOL tt_SetInternetPolicies(DWORD flags)
+{
+    (void)flags;
+    if (!is_admin_token()) {
+        tt_set_last_error(ND_ERR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+WINAPI DWORD tt_pDiDeviceInstallActionW(HWND parent, HANDLE hinst, const WCHAR *cmdline, int show)
+{
+    (void)parent; (void)hinst; (void)cmdline; (void)show;
+    return is_admin_token() ? ND_ERR_NO_SUCH_DEVINST : ND_ERR_ACCESS_DENIED;
+}
+
+WINAPI DWORD tt_pDiDeviceInstallNotificationW(HWND parent, HANDLE hinst, const WCHAR *cmdline, int show)
+{
+    (void)parent; (void)hinst; (void)cmdline; (void)show;
+    return is_admin_token() ? ND_ERR_NO_SUCH_DEVINST : ND_ERR_ACCESS_DENIED;
+}
+
+WINAPI BOOL tt_pDiDoDeviceInstallAsAdmin(HWND parent, void *dev_info_set, void *dev_info_data,
+                                         void *drv_info_data, DWORD flags, BOOL *reboot)
+{
+    return tt_DiInstallDevice(parent, dev_info_set, dev_info_data, drv_info_data, flags, reboot);
+}
+
+WINAPI BOOL tt_pDiDoFinishInstallAsAdmin(HWND parent, void *dev_info_set, void *dev_info_data,
+                                         DWORD flags, BOOL *reboot)
+{
+    return tt_DiShowUpdateDevice(parent, dev_info_set, dev_info_data, flags, reboot);
+}
+
+WINAPI BOOL tt_pDiDoNullDriverInstall(void *dev_info_set, void *dev_info_data,
+                                      DWORD flags, BOOL *reboot)
+{
+    return tt_DiUninstallDevice(nullptr, dev_info_set, dev_info_data, flags, reboot);
+}
+
 } // namespace
 
 TT_EXPORTS("newdev", newdev,
@@ -445,4 +510,9 @@ TT_EXPORTS("newdev", newdev,
     TT_X(InstallNewDevice), TT_X(InstallSelectedDriver),
     TT_X(DiInstallDevice), TT_X(DiRollbackDriver),
     TT_X(DiShowUpdateDevice), TT_X(DiUninstallDevice),
-    TT_X(DiUninstallDriverA), TT_X(DiUninstallDriverW))
+    TT_X(DiUninstallDriverA), TT_X(DiUninstallDriverW),
+    TT_X(DeviceInternetSettingUiW), TT_X(InstallWindowsUpdateDriver),
+    TT_X(SetInternetPolicies),
+    TT_X(pDiDeviceInstallActionW), TT_X(pDiDeviceInstallNotificationW),
+    TT_X(pDiDoDeviceInstallAsAdmin), TT_X(pDiDoFinishInstallAsAdmin),
+    TT_X(pDiDoNullDriverInstall))

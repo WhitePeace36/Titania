@@ -43,6 +43,7 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1058,9 +1059,11 @@ struct HttpQueue {
     bool enabled = true;
     ULONG max_queue_len = 1000;
     ULONG verbosity_503 = 0;
+    HTTP_TIMEOUT_LIMIT_INFO_ timeouts = {};
     std::vector<HttpUrlReg *> v1_urls;
     std::deque<HttpConn *> queued_conns;
     std::deque<PendingOp *> recv_ops;
+    std::unordered_map<std::string, std::string> fragment_cache;
 };
 
 struct HttpServerSession;
@@ -1070,12 +1073,16 @@ struct HttpUrlGroup {
     HttpServerSession *session = nullptr;
     HttpQueue *queue = nullptr;
     bool enabled = true;
+    ULONG verbosity_503 = 0;
+    HTTP_TIMEOUT_LIMIT_INFO_ timeouts = {};
     std::vector<HttpUrlReg *> urls;
 };
 
 struct HttpServerSession {
     uint64_t id = 0;
     bool enabled = true;
+    ULONG verbosity_503 = 0;
+    HTTP_TIMEOUT_LIMIT_INFO_ timeouts = {};
     std::vector<HttpUrlGroup *> groups;
 };
 
@@ -2987,17 +2994,24 @@ static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG p
     if (!tt_mem_readable(info, len)) return ERR_NOACCESS;
     HTTP_STATE_INFO_ si = {};
     HTTP_QOS_SETTING_INFO_ qi = {};
+    HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
+    ULONG uval = 0;
     if (prop == PropState) {
         if (len < sizeof si) return ERR_INVALID_PARAMETER;
         memcpy(&si, info, sizeof si);
         if (si.State > 1) return ERR_INVALID_PARAMETER;
     } else if (prop == PropTimeouts) {
         if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INVALID_PARAMETER;
+        memcpy(&ti, info, sizeof ti);
     } else if (prop == PropQos) {
         if (len < sizeof qi) return ERR_INVALID_PARAMETER;
         memcpy(&qi, info, sizeof qi);
         if (qi.QosType > 2) return ERR_INVALID_PARAMETER;
-    } else if (prop != PropAuthentication && prop != PropLogging && prop != Prop503Verbosity &&
+    } else if (prop == Prop503Verbosity) {
+        if (len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+        memcpy(&uval, info, sizeof uval);
+        if (uval > 2) return ERR_INVALID_PARAMETER;
+    } else if (prop != PropAuthentication && prop != PropLogging &&
                prop != PropExtendedAuthentication && prop != PropChannelBind) {
         return ERR_INVALID_PARAMETER;
     }
@@ -3013,7 +3027,53 @@ static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG p
         return ERR_INVALID_PARAMETER;
     }
     if (prop == PropState) s->enabled = (si.Flags & 1) ? (si.State == 0) : true;
+    else if (prop == PropTimeouts) s->timeouts = ti;
+    else if (prop == Prop503Verbosity) s->verbosity_503 = uval;
     pthread_mutex_unlock(&g_mu);
+    return NO_ERROR;
+}
+
+static WINAPI ULONG tt_HttpQueryServerSessionProperty(uint64_t session_id, ULONG prop, void *info, ULONG len, ULONG *ret_len)
+{
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (info && len && !tt_mem_writable(info, len)) return ERR_NOACCESS;
+    if (!info && !ret_len) return ERR_INVALID_PARAMETER;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpServerSession *s = find_session_locked(session_id);
+    if (!s) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_PARAMETER;
+    }
+    bool enabled = s->enabled;
+    HTTP_TIMEOUT_LIMIT_INFO_ ti = s->timeouts;
+    ULONG v503 = s->verbosity_503;
+    pthread_mutex_unlock(&g_mu);
+
+    ULONG need = 0;
+    BYTE tmp[sizeof(HTTP_TIMEOUT_LIMIT_INFO_)] = {};
+    if (prop == PropState) {
+        HTTP_STATE_INFO_ si{};
+        si.Flags = 1;
+        si.State = enabled ? 0u : 1u;
+        need = sizeof si;
+        memcpy(tmp, &si, need);
+    } else if (prop == PropTimeouts) {
+        need = sizeof ti;
+        memcpy(tmp, &ti, need);
+    } else if (prop == Prop503Verbosity) {
+        need = sizeof v503;
+        memcpy(tmp, &v503, need);
+    } else {
+        return ERR_INVALID_PARAMETER;
+    }
+    if (ret_len) *ret_len = need;
+    if (!info || len < need) return ERR_MORE_DATA;
+    memcpy(info, tmp, need);
     return NO_ERROR;
 }
 
@@ -3150,6 +3210,8 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
     bool bind_null_handle = false;
     HTTP_STATE_INFO_ si = {};
     HTTP_QOS_SETTING_INFO_ qi = {};
+    HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
+    ULONG uval = 0;
 
     switch (prop) {
     case PropBinding: {
@@ -3170,15 +3232,20 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
         break;
     case PropTimeouts:
         if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INVALID_PARAMETER;
+        memcpy(&ti, info, sizeof ti);
         break;
     case PropQos:
         if (len < sizeof qi) return ERR_INVALID_PARAMETER;
         memcpy(&qi, info, sizeof qi);
         if (qi.QosType > 2) return ERR_INVALID_PARAMETER;
         break;
+    case Prop503Verbosity:
+        if (len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+        memcpy(&uval, info, sizeof uval);
+        if (uval > 2) return ERR_INVALID_PARAMETER;
+        break;
     case PropAuthentication:
     case PropLogging:
-    case Prop503Verbosity:
     case PropExtendedAuthentication:
     case PropChannelBind:
         break;
@@ -3212,9 +3279,64 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
         }
     } else if (prop == PropState) {
         g->enabled = (si.Flags & 1) ? (si.State == 0) : true;
+    } else if (prop == PropTimeouts) {
+        g->timeouts = ti;
+    } else if (prop == Prop503Verbosity) {
+        g->verbosity_503 = uval;
     }
     pthread_mutex_unlock(&g_mu);
     return r;
+}
+
+static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, void *info, ULONG len, ULONG *ret_len)
+{
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (info && len && !tt_mem_writable(info, len)) return ERR_NOACCESS;
+    if (!info && !ret_len) return ERR_INVALID_PARAMETER;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpUrlGroup *g = find_group_locked(group_id);
+    if (!g) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_PARAMETER;
+    }
+    bool enabled = g->enabled;
+    bool has_q = (g->queue != nullptr);
+    HTTP_TIMEOUT_LIMIT_INFO_ ti = g->timeouts;
+    ULONG v503 = g->verbosity_503;
+    pthread_mutex_unlock(&g_mu);
+
+    ULONG need = 0;
+    BYTE tmp[sizeof(HTTP_TIMEOUT_LIMIT_INFO_)] = {};
+    if (prop == PropState) {
+        HTTP_STATE_INFO_ si{};
+        si.Flags = 1;
+        si.State = enabled ? 0u : 1u;
+        need = sizeof si;
+        memcpy(tmp, &si, need);
+    } else if (prop == PropBinding) {
+        HTTP_BINDING_INFO_ bi{};
+        bi.Flags = has_q ? 1u : 0u;
+        bi.RequestQueueHandle = nullptr;
+        need = sizeof bi;
+        memcpy(tmp, &bi, need);
+    } else if (prop == PropTimeouts) {
+        need = sizeof ti;
+        memcpy(tmp, &ti, need);
+    } else if (prop == Prop503Verbosity) {
+        need = sizeof v503;
+        memcpy(tmp, &v503, need);
+    } else {
+        return ERR_INVALID_PARAMETER;
+    }
+    if (ret_len) *ret_len = need;
+    if (!info || len < need) return ERR_MORE_DATA;
+    memcpy(info, tmp, need);
+    return NO_ERROR;
 }
 
 static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *name, void *sa, ULONG flags, HANDLE *out_handle)
@@ -3360,6 +3482,7 @@ static WINAPI ULONG tt_HttpSetRequestQueueProperty(HANDLE queue, ULONG prop, voi
     ULONG uval = 0;
     HTTP_STATE_INFO_ si = {};
     HTTP_QOS_SETTING_INFO_ qi = {};
+    HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
     switch (prop) {
     case PropQueueLength:
         if (len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
@@ -3378,6 +3501,7 @@ static WINAPI ULONG tt_HttpSetRequestQueueProperty(HANDLE queue, ULONG prop, voi
         break;
     case PropTimeouts:
         if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INVALID_PARAMETER;
+        memcpy(&ti, info, sizeof ti);
         break;
     case PropQos:
         if (len < sizeof qi) return ERR_INVALID_PARAMETER;
@@ -3401,7 +3525,59 @@ static WINAPI ULONG tt_HttpSetRequestQueueProperty(HANDLE queue, ULONG prop, voi
     if (prop == PropQueueLength) q->max_queue_len = uval;
     else if (prop == PropState) q->enabled = (si.Flags & 1) ? (si.State == 0) : true;
     else if (prop == Prop503Verbosity) q->verbosity_503 = uval;
+    else if (prop == PropTimeouts) q->timeouts = ti;
     pthread_mutex_unlock(&g_mu);
+    return NO_ERROR;
+}
+
+static WINAPI ULONG tt_HttpQueryRequestQueueProperty(HANDLE queue, ULONG prop, void *info, ULONG len, ULONG r1, ULONG *ret_len, void *r2)
+{
+    if (r1 || r2) return ERR_INVALID_PARAMETER;
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (info && len && !tt_mem_writable(info, len)) return ERR_NOACCESS;
+    if (!info && !ret_len) return ERR_INVALID_PARAMETER;
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    ULONG max_q = q->max_queue_len;
+    bool enabled = q->enabled;
+    ULONG v503 = q->verbosity_503;
+    HTTP_TIMEOUT_LIMIT_INFO_ ti = q->timeouts;
+    pthread_mutex_unlock(&g_mu);
+
+    ULONG need = 0;
+    BYTE tmp[sizeof(HTTP_TIMEOUT_LIMIT_INFO_)] = {};
+    if (prop == PropQueueLength) {
+        need = sizeof max_q;
+        memcpy(tmp, &max_q, need);
+    } else if (prop == PropState) {
+        HTTP_STATE_INFO_ si{};
+        si.Flags = 1;
+        si.State = enabled ? 0u : 1u;
+        need = sizeof si;
+        memcpy(tmp, &si, need);
+    } else if (prop == Prop503Verbosity) {
+        need = sizeof v503;
+        memcpy(tmp, &v503, need);
+    } else if (prop == PropTimeouts) {
+        need = sizeof ti;
+        memcpy(tmp, &ti, need);
+    } else {
+        return ERR_INVALID_PARAMETER;
+    }
+    if (ret_len) *ret_len = need;
+    if (!info || len < need) return ERR_MORE_DATA;
+    memcpy(info, tmp, need);
     return NO_ERROR;
 }
 
@@ -4058,6 +4234,278 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     return op.sync_err;
 }
 
+static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_prefix, void *data_chunk, void *cache_policy, void *ov)
+{
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    if (!url_prefix || !data_chunk) return ERR_INVALID_PARAMETER;
+    if (!probe_wstr_readable(url_prefix, MAX_URL_BYTES)) return ERR_NOACCESS;
+    if (cache_policy && !tt_mem_readable(cache_policy, sizeof(HTTP_CACHE_POLICY_))) return ERR_NOACCESS;
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
+
+    char *u8 = tt_w2u(url_prefix, -1);
+    if (!u8) return ERR_OUTOFMEMORY;
+    std::string key = to_lower_ascii(u8);
+    free(u8);
+    if (key.empty()) return ERR_INVALID_PARAMETER;
+
+    std::string body;
+    ULONG ge = gather_data_chunks(1, data_chunk, body);
+    if (ge != NO_ERROR) return ge;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    if (q->fragment_cache.size() >= 1024 && q->fragment_cache.find(key) == q->fragment_cache.end()) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_NOT_ENOUGH_MEMORY;
+    }
+    q->fragment_cache[key] = std::move(body);
+    pthread_mutex_unlock(&g_mu);
+
+    if (ov) {
+        tt_overlapped_start(ov);
+        tt_overlapped_complete(qobj.get(), ov, 0, 0, true);
+    }
+    return NO_ERROR;
+}
+
+static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_prefix, void *byte_range,
+                                                 void *buf, ULONG buf_len, ULONG *bytes_read, void *ov)
+{
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    if (!url_prefix) return ERR_INVALID_PARAMETER;
+    if (!probe_wstr_readable(url_prefix, MAX_URL_BYTES)) return ERR_NOACCESS;
+    if (bytes_read && !tt_mem_writable(bytes_read, sizeof *bytes_read)) return ERR_NOACCESS;
+    if (buf && buf_len && !tt_mem_writable(buf, buf_len)) return ERR_NOACCESS;
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
+
+    HTTP_BYTE_RANGE_ br{ 0, HTTP_BYTE_RANGE_TO_EOF_ };
+    if (byte_range) {
+        if (!tt_mem_readable(byte_range, sizeof br)) return ERR_NOACCESS;
+        memcpy(&br, byte_range, sizeof br);
+    }
+
+    char *u8 = tt_w2u(url_prefix, -1);
+    if (!u8) return ERR_OUTOFMEMORY;
+    std::string key = to_lower_ascii(u8);
+    free(u8);
+
+    std::string data;
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    auto it = q->fragment_cache.find(key);
+    if (it == q->fragment_cache.end()) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_FILE_NOT_FOUND;
+    }
+    data = it->second;
+    pthread_mutex_unlock(&g_mu);
+
+    if (br.StartingOffset >= data.size()) {
+        if (bytes_read) *bytes_read = 0;
+        return ERR_HANDLE_EOF;
+    }
+    uint64_t avail = data.size() - br.StartingOffset;
+    uint64_t want = (br.Length == HTTP_BYTE_RANGE_TO_EOF_ || br.Length > avail) ? avail : br.Length;
+    if (want > UINT32_MAX) want = UINT32_MAX;
+    ULONG need = (ULONG)want;
+    if (!buf || buf_len < need) {
+        if (bytes_read) *bytes_read = need;
+        return ERR_MORE_DATA;
+    }
+    if (need > 0) memcpy(buf, data.data() + br.StartingOffset, need);
+    if (bytes_read) *bytes_read = need;
+    if (ov) {
+        tt_overlapped_start(ov);
+        tt_overlapped_complete(qobj.get(), ov, 0, need, true);
+    }
+    return NO_ERROR;
+}
+
+static WINAPI ULONG tt_HttpFlushResponseCache(HANDLE queue, const WCHAR *url_prefix, ULONG flags, void *ov)
+{
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    if (!url_prefix) return ERR_INVALID_PARAMETER;
+    if (!probe_wstr_readable(url_prefix, MAX_URL_BYTES)) return ERR_NOACCESS;
+    if (flags & ~1u) return ERR_INVALID_PARAMETER;
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
+
+    char *u8 = tt_w2u(url_prefix, -1);
+    if (!u8) return ERR_OUTOFMEMORY;
+    std::string key = to_lower_ascii(u8);
+    free(u8);
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    if (flags & 1u) {
+        for (auto it = q->fragment_cache.begin(); it != q->fragment_cache.end(); ) {
+            if (it->first.size() >= key.size() && it->first.compare(0, key.size(), key) == 0)
+                it = q->fragment_cache.erase(it);
+            else
+                ++it;
+        }
+    } else {
+        q->fragment_cache.erase(key);
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    if (ov) {
+        tt_overlapped_start(ov);
+        tt_overlapped_complete(qobj.get(), ov, 0, 0, true);
+    }
+    return NO_ERROR;
+}
+
+static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_id, ULONG flags,
+                                                    void *cert_info, ULONG cert_info_size,
+                                                    ULONG *bytes_received, void *ov)
+{
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    if (conn_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
+    if (flags & ~1u) return ERR_INVALID_PARAMETER;
+    if (bytes_received && !tt_mem_writable(bytes_received, sizeof *bytes_received)) return ERR_NOACCESS;
+    if (cert_info && cert_info_size && !tt_mem_writable(cert_info, cert_info_size)) return ERR_NOACCESS;
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    bool found = false;
+    for (HttpConn *c : g_conns) {
+        if (c && c->conn_id == conn_id) { found = true; break; }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (!found) return ERR_CONNECTION_INVALID;
+    if (bytes_received) *bytes_received = 0;
+    return ERR_FILE_NOT_FOUND;
+}
+
+static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
+{
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    if (!q->v2) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_PARAMETER;
+    }
+    if (q->shutdown) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_OPERATION_ABORTED;
+    }
+    bool has_queued = !q->queued_conns.empty();
+    pthread_mutex_unlock(&g_mu);
+    if (has_queued) {
+        if (ov) {
+            tt_overlapped_start(ov);
+            tt_overlapped_complete(qobj.get(), ov, 0, 0, true);
+        }
+        return NO_ERROR;
+    }
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, ULONG reserved, void *ov)
+{
+    if (reserved) return ERR_INVALID_PARAMETER;
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    if (conn_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    HttpQueue *q = queue_of(qobj.get());
+    if (!q || q->closed) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_HANDLE;
+    }
+    if (q->shutdown) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_OPERATION_ABORTED;
+    }
+    bool alive = false;
+    for (HttpConn *c : g_conns) {
+        if (c && c->conn_id == conn_id && !c->closing) { alive = true; break; }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (!alive) return ERR_CONNECTION_INVALID;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpWaitForDisconnect(HANDLE queue, uint64_t conn_id, void *ov)
+{
+    return tt_HttpWaitForDisconnectEx(queue, conn_id, 0, ov);
+}
+
+static WINAPI ULONG tt_HttpControlService(HANDLE control_channel, ULONG op_code, void *buf, ULONG buf_len, ULONG *ret_len)
+{
+    (void)control_channel; (void)op_code;
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (buf && buf_len && !tt_mem_readable(buf, buf_len)) return ERR_NOACCESS;
+    if (ret_len) *ret_len = 0;
+    return ERR_ACCESS_DENIED;
+}
+
+static WINAPI ULONG tt_HttpGetCounters(HANDLE control_channel, ULONG group, ULONG *blocks, void *buf, ULONG buf_len, ULONG *ret_len)
+{
+    (void)control_channel; (void)group;
+    if (blocks && !tt_mem_writable(blocks, sizeof *blocks)) return ERR_NOACCESS;
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (buf && buf_len && !tt_mem_writable(buf, buf_len)) return ERR_NOACCESS;
+    if (blocks) *blocks = 0;
+    if (ret_len) *ret_len = 0;
+    return NO_ERROR;
+}
+
 TT_EXPORTS("httpapi", httpapi,
     TT_X(HttpInitialize),
     TT_X(HttpTerminate),
@@ -4070,17 +4518,29 @@ TT_EXPORTS("httpapi", httpapi,
     TT_X(HttpCreateServerSession),
     TT_X(HttpCloseServerSession),
     TT_X(HttpSetServerSessionProperty),
+    TT_X(HttpQueryServerSessionProperty),
     TT_X(HttpCreateUrlGroup),
     TT_X(HttpCloseUrlGroup),
     TT_X(HttpAddUrlToUrlGroup),
     TT_X(HttpRemoveUrlFromUrlGroup),
     TT_X(HttpSetUrlGroupProperty),
+    TT_X(HttpQueryUrlGroupProperty),
     TT_X(HttpCreateRequestQueue),
     TT_X(HttpCloseRequestQueue),
     TT_X(HttpSetRequestQueueProperty),
+    TT_X(HttpQueryRequestQueueProperty),
     TT_X(HttpShutdownRequestQueue),
     TT_X(HttpCancelHttpRequest),
     TT_X(HttpReceiveHttpRequest),
     TT_X(HttpReceiveRequestEntityBody),
     TT_X(HttpSendHttpResponse),
-    TT_X(HttpSendResponseEntityBody))
+    TT_X(HttpSendResponseEntityBody),
+    TT_X(HttpAddFragmentToCache),
+    TT_X(HttpReadFragmentFromCache),
+    TT_X(HttpFlushResponseCache),
+    TT_X(HttpReceiveClientCertificate),
+    TT_X(HttpWaitForDemandStart),
+    TT_X(HttpWaitForDisconnect),
+    TT_X(HttpWaitForDisconnectEx),
+    TT_X(HttpControlService),
+    TT_X(HttpGetCounters))

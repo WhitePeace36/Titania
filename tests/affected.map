@@ -350,3 +350,4 @@ src/licensing.cpp       ^(eat_sparse_p0_467|licensing|export_parity|builtin)\b
 src/dbgeng.cpp          ^(eat_sparse_p0_467|ntdll_ext_433|export_parity|builtin)\b
 src/mpr.cpp             ^(eat_sparse_p0_467|p2_sec_439|export_parity|builtin)\b
 src/shell_ext.cpp       ^(eat_sparse_p0_467|shelllink|export_parity|builtin)\b
+tests/eat_sparse_p1_468.c ^eat_sparse_p1_468\b

@@ -265,6 +265,65 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
     return TRUE;
 }
 
+static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
+                                             DWORD dwEncodingType, DWORD *pdwIndex,
+                                             DWORD cbSignedDataMsg, BYTE *pbSignedDataMsg)
+{
+    (void)dwEncodingType;
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+        !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
+        !cbSignedDataMsg || !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo, DWORD dwIndex)
+{
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(dwIndex != 0 ? CRYPT_E_NO_MATCH_ : TRUST_E_NOSIGNATURE_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
+                                               DWORD *pcbIndirectData, void *pIndirectData)
+{
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+        !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pIndirectData && *pcbIndirectData && !tt_mem_writable(pIndirectData, *pcbIndirectData)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *pcbIndirectData = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo, void *pIndirectData)
+{
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+        !pIndirectData || !tt_mem_readable(pIndirectData, sizeof(DWORD) * 4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<uint8_t> bytes;
+    bool loaded = false;
+    if (pSubjectInfo->hFile && pSubjectInfo->hFile != (HANDLE)(intptr_t)-1)
+        loaded = read_file_by_handle(pSubjectInfo->hFile, bytes);
+    if (!loaded && pSubjectInfo->pwsFileName)
+        loaded = read_file_by_wname(pSubjectInfo->pwsFileName, bytes);
+    tt_set_last_error(loaded ? TRUST_E_NOSIGNATURE_ : ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
 static WINAPI HRESULT tt_msisip_DllRegisterServer(void)
 {
     typedef BOOL (WINAPI *add_fn)(MSISIP_ADD_NEWPROVIDER *);
@@ -303,5 +362,9 @@ static WINAPI HRESULT tt_msisip_DllUnregisterServer(void)
 TT_EXPORTS("msisip", msisip,
     TT_X(MsiSIPIsMyTypeOfFile),
     TT_X(MsiSIPGetSignedDataMsg),
+    TT_X(MsiSIPPutSignedDataMsg),
+    TT_X(MsiSIPRemoveSignedDataMsg),
+    TT_X(MsiSIPCreateIndirectData),
+    TT_X(MsiSIPVerifyIndirectData),
     { "DllRegisterServer", (void *)tt_msisip_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_msisip_DllUnregisterServer })

@@ -70,6 +70,14 @@ struct CREDUI_INFO_W_ {
     HANDLE       hbmBanner;
 };
 
+struct CREDUI_INFO_A_ {
+    DWORD       cbSize;
+    HWND        hwndParent;
+    const char *pszMessageText;
+    const char *pszCaptionText;
+    HANDLE      hbmBanner;
+};
+
 struct PendingCred {
     std::u16string target;
     std::u16string username;
@@ -261,6 +269,34 @@ static WINAPI DWORD tt_CredUIParseUserNameW(const WCHAR *pszUserName, WCHAR *psz
     pszUser[user.size()] = 0;
     if (!dom.empty()) memcpy(pszDomain, dom.data(), dom.size() * sizeof(WCHAR));
     pszDomain[dom.size()] = 0;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_CredUIParseUserNameA(const char *pszUserName, char *pszUser, ULONG ulMaxUserChars,
+                                            char *pszDomain, ULONG ulMaxDomainChars)
+{
+    if (!pszUserName || !pszUser || !ulMaxUserChars || !pszDomain || !ulMaxDomainChars)
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pszUser, ulMaxUserChars) || !tt_mem_writable(pszDomain, ulMaxDomainChars))
+        return ERROR_INVALID_PARAMETER;
+
+    std::u16string input;
+    if (!read_guest_astr_u16(pszUserName, input, 1024)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string user, dom;
+    DWORD rc = parse_username_core(input, user, dom);
+    if (rc != ERROR_SUCCESS) return rc;
+
+    int un = user.empty() ? 0 : tt_utf16_to_acp((const WCHAR *)user.data(), (int)user.size(), nullptr, 0);
+    int dn = dom.empty() ? 0 : tt_utf16_to_acp((const WCHAR *)dom.data(), (int)dom.size(), nullptr, 0);
+    if (un < 0 || dn < 0) return ERROR_INVALID_PARAMETER;
+    if ((ULONG)un >= ulMaxUserChars || (ULONG)dn >= ulMaxDomainChars)
+        return ERROR_INSUFFICIENT_BUFFER;
+
+    if (un > 0) tt_utf16_to_acp((const WCHAR *)user.data(), (int)user.size(), pszUser, un);
+    pszUser[un] = '\0';
+    if (dn > 0) tt_utf16_to_acp((const WCHAR *)dom.data(), (int)dom.size(), pszDomain, dn);
+    pszDomain[dn] = '\0';
     return ERROR_SUCCESS;
 }
 
@@ -494,6 +530,17 @@ static WINAPI DWORD tt_CredUIConfirmCredentialsW(const WCHAR *pszTargetName, BOO
     return rc;
 }
 
+static WINAPI DWORD tt_CredUIConfirmCredentialsA(const char *pszTargetName, BOOL bConfirm)
+{
+    if (!pszTargetName) return ERROR_INVALID_PARAMETER;
+    std::u16string target;
+    if (!read_guest_astr_u16(pszTargetName, target, 1024) || target.empty())
+        return ERROR_INVALID_PARAMETER;
+    std::vector<WCHAR> tw(target.begin(), target.end());
+    tw.push_back(0);
+    return tt_CredUIConfirmCredentialsW(tw.data(), bConfirm);
+}
+
 static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *pszUsername,
                                            const WCHAR *pszPassword, BOOL bPersist)
 {
@@ -635,6 +682,68 @@ static WINAPI DWORD tt_CredUIPromptForCredentialsW(CREDUI_INFO_W_ *pUiInfo, cons
     return ERR_CANCELLED_;
 }
 
+static WINAPI DWORD tt_CredUIPromptForCredentialsA(CREDUI_INFO_A_ *pUiInfo, const char *pszTargetName,
+                                                   void *pContext, DWORD dwAuthError,
+                                                   char *pszUserName, ULONG ulUserNameBufferSize,
+                                                   char *pszPassword, ULONG ulPasswordBufferSize,
+                                                   BOOL *pfSave, DWORD dwFlags)
+{
+    (void)pContext; (void)dwAuthError; (void)dwFlags;
+    if (pUiInfo) {
+        if (!tt_mem_readable(pUiInfo, sizeof(CREDUI_INFO_A_)) || pUiInfo->cbSize < sizeof(CREDUI_INFO_A_))
+            return ERROR_INVALID_PARAMETER;
+    }
+    if (!pszTargetName || !pszUserName || !ulUserNameBufferSize || !pszPassword || !ulPasswordBufferSize)
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pszUserName, ulUserNameBufferSize) || !tt_mem_writable(pszPassword, ulPasswordBufferSize))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string target;
+    if (!read_guest_astr_u16(pszTargetName, target, 1024) || target.empty())
+        return ERROR_INVALID_PARAMETER;
+    if (pfSave && !tt_mem_writable(pfSave, sizeof(*pfSave))) return ERROR_INVALID_PARAMETER;
+    if (pfSave) *pfSave = FALSE;
+    return ERR_CANCELLED_;
+}
+
+static WINAPI DWORD tt_CredUICmdLinePromptForCredentialsW(const WCHAR *pszTargetName, void *pContext,
+                                                          DWORD dwAuthError, WCHAR *pszUserName,
+                                                          ULONG ulUserNameBufferSize, WCHAR *pszPassword,
+                                                          ULONG ulPasswordBufferSize, BOOL *pfSave, DWORD dwFlags)
+{
+    (void)pContext; (void)dwAuthError; (void)dwFlags;
+    if (!pszTargetName || !pszUserName || !ulUserNameBufferSize || !pszPassword || !ulPasswordBufferSize)
+        return ERROR_INVALID_PARAMETER;
+    size_t ubytes = 0, pbytes = 0;
+    if (!tt::checked_mul((size_t)ulUserNameBufferSize, sizeof(WCHAR), &ubytes) ||
+        !tt::checked_mul((size_t)ulPasswordBufferSize, sizeof(WCHAR), &pbytes) ||
+        !tt_mem_writable(pszUserName, ubytes) || !tt_mem_writable(pszPassword, pbytes))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string target;
+    if (!read_guest_wstr(pszTargetName, target, 1024) || target.empty())
+        return ERROR_INVALID_PARAMETER;
+    if (pfSave && !tt_mem_writable(pfSave, sizeof(*pfSave))) return ERROR_INVALID_PARAMETER;
+    if (pfSave) *pfSave = FALSE;
+    return ERR_CANCELLED_;
+}
+
+static WINAPI DWORD tt_CredUICmdLinePromptForCredentialsA(const char *pszTargetName, void *pContext,
+                                                          DWORD dwAuthError, char *pszUserName,
+                                                          ULONG ulUserNameBufferSize, char *pszPassword,
+                                                          ULONG ulPasswordBufferSize, BOOL *pfSave, DWORD dwFlags)
+{
+    (void)pContext; (void)dwAuthError; (void)dwFlags;
+    if (!pszTargetName || !pszUserName || !ulUserNameBufferSize || !pszPassword || !ulPasswordBufferSize)
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pszUserName, ulUserNameBufferSize) || !tt_mem_writable(pszPassword, ulPasswordBufferSize))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string target;
+    if (!read_guest_astr_u16(pszTargetName, target, 1024) || target.empty())
+        return ERROR_INVALID_PARAMETER;
+    if (pfSave && !tt_mem_writable(pfSave, sizeof(*pfSave))) return ERROR_INVALID_PARAMETER;
+    if (pfSave) *pfSave = FALSE;
+    return ERR_CANCELLED_;
+}
+
 static WINAPI DWORD tt_CredUIPromptForWindowsCredentialsW(CREDUI_INFO_W_ *pUiInfo, DWORD dwAuthError,
                                                           ULONG *pulAuthPackage, const void *pvInAuthBuffer,
                                                           ULONG ulInAuthBufferSize, void **ppvOutAuthBuffer,
@@ -691,14 +800,19 @@ static WINAPI ULONG tt_SspiPromptForCredentialsW(const WCHAR *pszTargetName, voi
 TT_EXPORTS("credui", credui,
     TT_X(CredPackAuthenticationBufferW),
     TT_X(CredUnPackAuthenticationBufferW),
+    TT_X(CredUIParseUserNameA),
     TT_X(CredUIParseUserNameW),
+    TT_X(CredUIConfirmCredentialsA),
     TT_X(CredUIConfirmCredentialsW),
     TT_X(CredUIStoreSSOCredW),
     TT_X(CredUIStoreSSOCredA),
     TT_X(CredUIReadSSOCredW),
     TT_X(CredUIReadSSOCredA),
     TT_X(CredUIInitControls),
+    TT_X(CredUIPromptForCredentialsA),
     TT_X(CredUIPromptForCredentialsW),
+    TT_X(CredUICmdLinePromptForCredentialsA),
+    TT_X(CredUICmdLinePromptForCredentialsW),
     TT_X(CredUIPromptForWindowsCredentialsW),
     TT_X(SspiPromptForCredentialsW)
 )

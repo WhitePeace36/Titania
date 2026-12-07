@@ -1235,10 +1235,342 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
     return ok;
 }
 
+static WINAPI LONG tt_ACUIProviderInvokeUI(void *pInvokeInfo)
+{
+    if (!pInvokeInfo || !tt_mem_readable(pInvokeInfo, sizeof(DWORD))) return (LONG)0x80070057u; /* E_INVALIDARG */
+    return (LONG)0x800B0100u; /* TRUST_E_NOSIGNATURE / non-interactive cancel */
+}
+
+static WINAPI const void *tt_CryptUIDlgSelectCA(const void *pSelectCAInfo)
+{
+    if (!pSelectCAInfo || !tt_mem_readable(pSelectCAInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    tt_set_last_error(1223u /* ERROR_CANCELLED */);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_CryptUIDlgFreeCAContext(const void *pCAContext)
+{
+    if (!pCAContext) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL cryptui_view_struct_cancel(const void *info)
+{
+    if (!info || !tt_mem_readable(info, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD sz = 0;
+    memcpy(&sz, info, sizeof sz);
+    if (sz < sizeof(DWORD) * 4 || !tt_mem_readable(info, sz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(1223u /* ERROR_CANCELLED */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewCRLA(const void *pViewCRLInfo) { return cryptui_view_struct_cancel(pViewCRLInfo); }
+static WINAPI BOOL tt_CryptUIDlgViewCRLW(const void *pViewCRLInfo) { return cryptui_view_struct_cancel(pViewCRLInfo); }
+static WINAPI BOOL tt_CryptUIDlgViewCTLA(const void *pViewCTLInfo) { return cryptui_view_struct_cancel(pViewCTLInfo); }
+static WINAPI BOOL tt_CryptUIDlgViewCTLW(const void *pViewCTLInfo) { return cryptui_view_struct_cancel(pViewCTLInfo); }
+
+static WINAPI BOOL tt_CryptUIDlgViewCertificatePropertiesA(const void *pInfo, BOOL *pfPropertiesChanged)
+{
+    if (pfPropertiesChanged) {
+        if (!tt_mem_writable(pfPropertiesChanged, sizeof *pfPropertiesChanged)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *pfPropertiesChanged = FALSE;
+    }
+    return cryptui_view_struct_cancel(pInfo);
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewCertificatePropertiesW(const void *pInfo, BOOL *pfPropertiesChanged)
+{
+    return tt_CryptUIDlgViewCertificatePropertiesA(pInfo, pfPropertiesChanged);
+}
+
+static WINAPI BOOL tt_CryptUIGetCertificatePropertiesPagesA(const void *pInfo, BOOL *pfPropertiesChanged,
+                                                            void **ppPages, DWORD *pcPages)
+{
+    if (!ppPages || !tt_mem_writable(ppPages, sizeof *ppPages) ||
+        !pcPages || !tt_mem_writable(pcPages, sizeof *pcPages)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pfPropertiesChanged) {
+        if (!tt_mem_writable(pfPropertiesChanged, sizeof *pfPropertiesChanged)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *pfPropertiesChanged = FALSE;
+    }
+    *ppPages = nullptr;
+    *pcPages = 0;
+    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIGetCertificatePropertiesPagesW(const void *pInfo, BOOL *pfPropertiesChanged,
+                                                            void **ppPages, DWORD *pcPages)
+{
+    return tt_CryptUIGetCertificatePropertiesPagesA(pInfo, pfPropertiesChanged, ppPages, pcPages);
+}
+
+static WINAPI BOOL tt_CryptUIFreeCertificatePropertiesPagesA(const void *pInfo, void *pPages, DWORD cPages)
+{
+    (void)pInfo; (void)pPages;
+    if (cPages == 0) return TRUE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptUIFreeCertificatePropertiesPagesW(const void *pInfo, void *pPages, DWORD cPages)
+{
+    return tt_CryptUIFreeCertificatePropertiesPagesA(pInfo, pPages, cPages);
+}
+
+static WINAPI BOOL tt_CryptUIGetViewSignaturesPagesA(const void *pInfo, void **ppPages, DWORD *pcPages)
+{
+    if (!ppPages || !tt_mem_writable(ppPages, sizeof *ppPages) ||
+        !pcPages || !tt_mem_writable(pcPages, sizeof *pcPages)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *ppPages = nullptr;
+    *pcPages = 0;
+    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIGetViewSignaturesPagesW(const void *pInfo, void **ppPages, DWORD *pcPages)
+{
+    return tt_CryptUIGetViewSignaturesPagesA(pInfo, ppPages, pcPages);
+}
+
+static WINAPI BOOL tt_CryptUIFreeViewSignaturesPagesA(void *pPages, DWORD cPages)
+{
+    (void)pPages; (void)cPages;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptUIFreeViewSignaturesPagesW(void *pPages, DWORD cPages)
+{
+    return tt_CryptUIFreeViewSignaturesPagesA(pPages, cPages);
+}
+
+static WINAPI void tt_CryptUIStartCertMgr(HWND hwnd, HANDLE hinst, char *cmdline, int show)
+{
+    (void)hwnd; (void)hinst; (void)cmdline; (void)show;
+    tt_set_last_error(1223u /* ERROR_CANCELLED */);
+}
+
+static WINAPI BOOL tt_CryptUIWizBuildCTL(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
+                                         const void *pSrc, const void *pDest, const void **ppCTLContext)
+{
+    (void)dwFlags; (void)hwndParent; (void)pwszWizardTitle; (void)pSrc; (void)pDest;
+    if (ppCTLContext) {
+        if (!tt_mem_writable(ppCTLContext, sizeof *ppCTLContext)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *ppCTLContext = nullptr;
+    }
+    tt_set_last_error(1223u /* ERROR_CANCELLED */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIWizCertRequest(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
+                                            const void *pCertRequestInfo, const void **ppCertContext, DWORD *pCAdwStatus)
+{
+    (void)dwFlags; (void)hwndParent; (void)pwszWizardTitle;
+    if (ppCertContext) {
+        if (!tt_mem_writable(ppCertContext, sizeof *ppCertContext)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *ppCertContext = nullptr;
+    }
+    if (pCAdwStatus) {
+        if (!tt_mem_writable(pCAdwStatus, sizeof *pCAdwStatus)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *pCAdwStatus = 0;
+    }
+    if (!pCertRequestInfo || !tt_mem_readable(pCertRequestInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void *pCertRequestInfo, void **ppRequestContext)
+{
+    (void)dwFlags;
+    if (!ppRequestContext || !tt_mem_writable(ppRequestContext, sizeof *ppRequestContext)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *ppRequestContext = nullptr;
+    if (!pCertRequestInfo || !tt_mem_readable(pCertRequestInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIWizFreeCertRequestNoDS(void *pRequestContext)
+{
+    if (!pRequestContext) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptUIWizQueryCertRequestNoDS(void *pRequestContext, DWORD *pdwStatus)
+{
+    if (!pRequestContext || !pdwStatus || !tt_mem_writable(pdwStatus, sizeof *pdwStatus)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *pdwStatus = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIWizSubmitCertRequestNoDS(void *pRequestContext, DWORD *pdwStatus, const void **ppCertContext)
+{
+    if (pdwStatus) {
+        if (!tt_mem_writable(pdwStatus, sizeof *pdwStatus)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *pdwStatus = 0;
+    }
+    if (ppCertContext) {
+        if (!tt_mem_writable(ppCertContext, sizeof *ppCertContext)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *ppCertContext = nullptr;
+    }
+    if (!pRequestContext) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI LONG tt_EnrollmentCOMObjectFactory_getInstance(const void *rclsid, const void *riid, void **ppv)
+{
+    (void)rclsid; (void)riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return (LONG)0x80070057u;
+    *ppv = nullptr;
+    return (LONG)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI BOOL tt_I_CryptUIProtect(void *pProtectInfo, DWORD dwFlags, void *pvReserved)
+{
+    (void)dwFlags; (void)pvReserved;
+    if (!pProtectInfo || !tt_mem_readable(pProtectInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_I_CryptUIProtectFailure(void *pProtectInfo, DWORD dwFlags, void *pvReserved)
+{
+    return tt_I_CryptUIProtect(pProtectInfo, dwFlags, pvReserved);
+}
+
+static WINAPI LONG tt_LocalEnroll(DWORD dwFlags, const WCHAR *pRequestString, void *pReserved,
+                                  BOOL fKeyService, DWORD dwPurpose, BOOL fConfirmation,
+                                  HWND hwndParent, const WCHAR *pwszConfirmTitle, UINT idsConfirmTitle,
+                                  const WCHAR *pwszCALocation, const WCHAR *pwszCAName,
+                                  void *pCertBlob, void *pHashBlob, void *pStoreBlob,
+                                  void *pExtBlob, void *pAttrBlob, const WCHAR *pwszFriendlyName,
+                                  const WCHAR *pwszDescription, const WCHAR *pwszUsageOID,
+                                  const WCHAR *pwszCertType, void *pKeyProvInfo, DWORD dwKeySpec,
+                                  DWORD dwGenKeyFlags, void *pCryptProv, const WCHAR *pwszStoreName,
+                                  void *pStore, void *pCertContext, void *pRequestId)
+{
+    (void)dwFlags; (void)pRequestString; (void)pReserved; (void)fKeyService; (void)dwPurpose;
+    (void)fConfirmation; (void)hwndParent; (void)pwszConfirmTitle; (void)idsConfirmTitle;
+    (void)pwszCALocation; (void)pwszCAName; (void)pCertBlob; (void)pHashBlob; (void)pStoreBlob;
+    (void)pExtBlob; (void)pAttrBlob; (void)pwszFriendlyName; (void)pwszDescription;
+    (void)pwszUsageOID; (void)pwszCertType; (void)pKeyProvInfo; (void)dwKeySpec;
+    (void)dwGenKeyFlags; (void)pCryptProv; (void)pwszStoreName; (void)pStore;
+    (void)pCertContext; (void)pRequestId;
+    return (LONG)0x80004001u; /* E_NOTIMPL */
+}
+
+static WINAPI LONG tt_LocalEnrollNoDS(DWORD dwFlags, const WCHAR *pRequestString, void *pReserved,
+                                      BOOL fKeyService, DWORD dwPurpose, BOOL fConfirmation,
+                                      HWND hwndParent, const WCHAR *pwszConfirmTitle, UINT idsConfirmTitle,
+                                      const WCHAR *pwszCALocation, const WCHAR *pwszCAName,
+                                      void *pCertBlob, void *pHashBlob, void *pStoreBlob,
+                                      void *pExtBlob, void *pAttrBlob, const WCHAR *pwszFriendlyName,
+                                      const WCHAR *pwszDescription, const WCHAR *pwszUsageOID,
+                                      const WCHAR *pwszCertType, void *pKeyProvInfo, DWORD dwKeySpec,
+                                      DWORD dwGenKeyFlags, void *pCryptProv, const WCHAR *pwszStoreName,
+                                      void *pStore, void *pCertContext, void *pRequestId)
+{
+    return tt_LocalEnroll(dwFlags, pRequestString, pReserved, fKeyService, dwPurpose, fConfirmation,
+                          hwndParent, pwszConfirmTitle, idsConfirmTitle, pwszCALocation, pwszCAName,
+                          pCertBlob, pHashBlob, pStoreBlob, pExtBlob, pAttrBlob, pwszFriendlyName,
+                          pwszDescription, pwszUsageOID, pwszCertType, pKeyProvInfo, dwKeySpec,
+                          dwGenKeyFlags, pCryptProv, pwszStoreName, pStore, pCertContext, pRequestId);
+}
+
+static WINAPI LONG tt_RetrievePKCS7FromCA(const WCHAR *pwszCALocation, const WCHAR *pwszCAName,
+                                          const WCHAR *pwszCertType, void *pCertBlob)
+{
+    (void)pwszCALocation; (void)pwszCAName; (void)pwszCertType;
+    if (!pCertBlob || !tt_mem_writable(pCertBlob, sizeof(DWORD) + sizeof(void *)))
+        return (LONG)0x80070057u;
+    return (LONG)0x80004001u; /* E_NOTIMPL */
+}
+
+static WINAPI void tt_WizardFree(void *pv)
+{
+    (void)pv;
+}
+
 TT_EXPORTS("cryptui", cryptui,
+    TT_X(ACUIProviderInvokeUI),
     TT_X(CryptUIDlgCertMgr),
+    TT_X(CryptUIDlgFreeCAContext),
+    TT_X(CryptUIDlgSelectCA),
     TT_X(CryptUIDlgViewCertificateW),
     TT_X(CryptUIDlgViewCertificateA),
+    TT_X(CryptUIDlgViewCertificatePropertiesA),
+    TT_X(CryptUIDlgViewCertificatePropertiesW),
+    TT_X(CryptUIDlgViewCRLA),
+    TT_X(CryptUIDlgViewCRLW),
+    TT_X(CryptUIDlgViewCTLA),
+    TT_X(CryptUIDlgViewCTLW),
     TT_X(CryptUIDlgViewContext),
     TT_X(CryptUIDlgSelectCertificateW),
     TT_X(CryptUIDlgSelectCertificateA),
@@ -1247,8 +1579,30 @@ TT_EXPORTS("cryptui", cryptui,
     TT_X(CryptUIDlgSelectStoreA),
     TT_X(CryptUIDlgViewSignerInfoA),
     TT_X(CryptUIDlgViewSignerInfoW),
+    TT_X(CryptUIFreeCertificatePropertiesPagesA),
+    TT_X(CryptUIFreeCertificatePropertiesPagesW),
+    TT_X(CryptUIFreeViewSignaturesPagesA),
+    TT_X(CryptUIFreeViewSignaturesPagesW),
+    TT_X(CryptUIGetCertificatePropertiesPagesA),
+    TT_X(CryptUIGetCertificatePropertiesPagesW),
+    TT_X(CryptUIGetViewSignaturesPagesA),
+    TT_X(CryptUIGetViewSignaturesPagesW),
+    TT_X(CryptUIStartCertMgr),
+    TT_X(CryptUIWizBuildCTL),
+    TT_X(CryptUIWizCertRequest),
+    TT_X(CryptUIWizCreateCertRequestNoDS),
+    TT_X(CryptUIWizFreeCertRequestNoDS),
+    TT_X(CryptUIWizQueryCertRequestNoDS),
+    TT_X(CryptUIWizSubmitCertRequestNoDS),
     TT_X(CryptUIWizImport),
     TT_X(CryptUIWizExport),
     TT_X(CryptUIWizDigitalSign),
-    TT_X(CryptUIWizFreeDigitalSignContext)
+    TT_X(CryptUIWizFreeDigitalSignContext),
+    TT_X(EnrollmentCOMObjectFactory_getInstance),
+    TT_X(I_CryptUIProtect),
+    TT_X(I_CryptUIProtectFailure),
+    TT_X(LocalEnroll),
+    TT_X(LocalEnrollNoDS),
+    TT_X(RetrievePKCS7FromCA),
+    TT_X(WizardFree)
 )

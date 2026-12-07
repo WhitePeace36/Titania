@@ -1957,6 +1957,8 @@ enum EnumKind {
     ENUM_PROVIDER_CONTEXT,
     ENUM_NET_EVENT,
     ENUM_IPSEC_SA_CONTEXT,
+    ENUM_IPSEC_SA,
+    ENUM_IKEEXT_SA,
 };
 
 struct EnumRec {
@@ -5574,6 +5576,444 @@ static WINAPI DWORD tt_IPsecSaContextDestroyEnumHandle0(HANDLE engineHandle, HAN
     return generic_enum_destroy(engineHandle, enumHandle, ENUM_IPSEC_SA_CONTEXT);
 }
 
+static WINAPI DWORD tt_IPsecSaContextExpire0(HANDLE engineHandle, UINT64 id)
+{
+    return tt_IPsecSaContextDeleteById0(engineHandle, id);
+}
+
+static WINAPI DWORD tt_IPsecSaContextGetById0(HANDLE engineHandle, UINT64 id, IPSEC_SA_CONTEXT0_W **saContext)
+{
+    if (DWORD e = probe_write_out(saContext)) return e;
+    *saContext = nullptr;
+    SaContextRec found;
+    bool ok = false;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        for (const auto &ctx : eng.sa_contexts) {
+            if (ctx.sa_context_id == id) { found = ctx; ok = true; break; }
+        }
+    }
+    if (!ok) return FWP_E_NOT_FOUND_;
+    return marshal_single(found, saContext, write_sa_context);
+}
+
+static WINAPI DWORD tt_IPsecSaContextGetSpi0(HANDLE engineHandle, UINT64 id, const void *getSpi, UINT32 *inboundSpi)
+{
+    if (!getSpi || !tt_mem_readable(getSpi, sizeof(UINT32) * 4)) return FWP_E_INVALID_PARAMETER_;
+    if (DWORD e = probe_write_out(inboundSpi)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    for (const auto &ctx : eng.sa_contexts) {
+        if (ctx.sa_context_id == id) {
+            static std::atomic<UINT32> spi_seq{ 0x1000u };
+            UINT32 spi = spi_seq.fetch_add(1, std::memory_order_relaxed);
+            if (spi < 256u) spi = 256u;
+            *inboundSpi = spi;
+            return 0;
+        }
+    }
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IPsecSaCreateEnumHandle0(HANDLE engineHandle, const void *enumTemplate, HANDLE *enumHandle)
+{
+    if (DWORD e = probe_write_out(enumHandle)) return e;
+    *enumHandle = nullptr;
+    if (enumTemplate && !tt_mem_readable(enumTemplate, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    return create_enum(engineHandle, ENUM_IPSEC_SA, enumHandle, [](FwpEngine &, const DbSnapshot &, EnumRec &) {});
+}
+
+static WINAPI DWORD tt_IPsecSaEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
+                                    void ***entries, UINT32 *numEntriesReturned)
+{
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntriesReturned)) return e;
+    return generic_enum_next(engineHandle, enumHandle, ENUM_IPSEC_SA, numEntriesRequested,
+        entries, numEntriesReturned,
+        [](EnumRec &, UINT32, void ***, UINT32 *got) -> DWORD { *got = 0; return 0; });
+}
+
+static WINAPI DWORD tt_IPsecSaDestroyEnumHandle0(HANDLE engineHandle, HANDLE enumHandle)
+{
+    return generic_enum_destroy(engineHandle, enumHandle, ENUM_IPSEC_SA);
+}
+
+static WINAPI DWORD tt_IPsecSaDbGetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                 void **sidOwner, void **sidGroup, void **dacl,
+                                                 void **sacl, void **securityDescriptor)
+{
+    return tt_FwpmEngineGetSecurityInfo0(engineHandle, securityInfo, sidOwner, sidGroup, dacl, sacl, securityDescriptor);
+}
+
+static WINAPI DWORD tt_IPsecSaDbSetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                 void *sidOwner, void *sidGroup, void *dacl, void *sacl)
+{
+    return tt_FwpmEngineSetSecurityInfo0(engineHandle, securityInfo, sidOwner, sidGroup, dacl, sacl);
+}
+
+static WINAPI DWORD tt_IPsecSaInitiateAsync0(HANDLE engineHandle, void *traffic, void *eventHandle, void *saContext)
+{
+    (void)eventHandle;
+    if (saContext && !tt_mem_writable(saContext, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
+    if (traffic && !tt_mem_readable(traffic, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_IPsecKeyModuleAdd0(HANDLE engineHandle, const void *keyModule, void *sd)
+{
+    (void)sd;
+    if (!keyModule || !tt_mem_readable(keyModule, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+static WINAPI DWORD tt_IPsecKeyModuleDelete0(HANDLE engineHandle, const void *keyModuleId)
+{
+    if (!keyModuleId || !tt_mem_readable(keyModuleId, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+static WINAPI DWORD tt_IPsecKeyModuleCompleteAcquire0(HANDLE engineHandle, UINT64 acquireId, const void *saContext)
+{
+    (void)acquireId; (void)saContext;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+/* ---- IKEEXT APIs ---- */
+
+static WINAPI DWORD tt_IkeextGetConfigParameters0(void *configParams)
+{
+    if (!configParams || !tt_mem_writable(configParams, sizeof(UINT32) * 4)) return FWP_E_INVALID_PARAMETER_;
+    memset(configParams, 0, sizeof(UINT32) * 4);
+    return 0;
+}
+
+static WINAPI DWORD tt_IkeextSetConfigParameters0(const void *configParams)
+{
+    if (!configParams || !tt_mem_readable(configParams, sizeof(UINT32) * 4)) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+static WINAPI DWORD tt_IkeextGetStatistics0(HANDLE engineHandle, void *ikeextStatistics)
+{
+    /* IKEEXT_STATISTICS0 is 216 bytes on both x86 and x64 */
+    constexpr size_t IKEEXT_STATS_SZ = 216;
+    if (!ikeextStatistics || !tt_mem_writable(ikeextStatistics, IKEEXT_STATS_SZ)) return FWP_E_INVALID_PARAMETER_;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    }
+    memset(ikeextStatistics, 0, IKEEXT_STATS_SZ);
+    return 0;
+}
+
+static WINAPI DWORD tt_IkeextSaCreateEnumHandle0(HANDLE engineHandle, const void *enumTemplate, HANDLE *enumHandle)
+{
+    if (DWORD e = probe_write_out(enumHandle)) return e;
+    *enumHandle = nullptr;
+    if (enumTemplate && !tt_mem_readable(enumTemplate, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    return create_enum(engineHandle, ENUM_IKEEXT_SA, enumHandle, [](FwpEngine &, const DbSnapshot &, EnumRec &) {});
+}
+
+static WINAPI DWORD tt_IkeextSaEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
+                                     void ***entries, UINT32 *numEntriesReturned)
+{
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntriesReturned)) return e;
+    return generic_enum_next(engineHandle, enumHandle, ENUM_IKEEXT_SA, numEntriesRequested,
+        entries, numEntriesReturned,
+        [](EnumRec &, UINT32, void ***, UINT32 *got) -> DWORD { *got = 0; return 0; });
+}
+
+static WINAPI DWORD tt_IkeextSaDestroyEnumHandle0(HANDLE engineHandle, HANDLE enumHandle)
+{
+    return generic_enum_destroy(engineHandle, enumHandle, ENUM_IKEEXT_SA);
+}
+
+static WINAPI DWORD tt_IkeextSaGetById0(HANDLE engineHandle, UINT64 id, void **sa)
+{
+    (void)id;
+    if (DWORD e = probe_write_out(sa)) return e;
+    *sa = nullptr;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IkeextSaDeleteById0(HANDLE engineHandle, UINT64 id)
+{
+    (void)id;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IkeextSaDbGetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                  void **sidOwner, void **sidGroup, void **dacl,
+                                                  void **sacl, void **securityDescriptor)
+{
+    return tt_FwpmEngineGetSecurityInfo0(engineHandle, securityInfo, sidOwner, sidGroup, dacl, sacl, securityDescriptor);
+}
+
+static WINAPI DWORD tt_IkeextSaDbSetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                  void *sidOwner, void *sidGroup, void *dacl, void *sacl)
+{
+    return tt_FwpmEngineSetSecurityInfo0(engineHandle, securityInfo, sidOwner, sidGroup, dacl, sacl);
+}
+
+/* ---- FWPM / FWPS diagnostics, event provider, user-mode classify ---- */
+
+static WINAPI DWORD tt_FwpmDiagnoseNetFailure0(HANDLE engineHandle, const void *failureInfo, void **result)
+{
+    if (result) {
+        if (DWORD e = probe_write_out(result)) return e;
+        *result = nullptr;
+    }
+    if (!failureInfo || !tt_mem_readable(failureInfo, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_FwpmEventProviderCreate0(const void *providerKey, HANDLE *providerHandle)
+{
+    if (!providerKey || !tt_mem_readable(providerKey, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
+    if (DWORD e = probe_write_out(providerHandle)) return e;
+    static std::atomic<uintptr_t> ep_seq{ 0x46575001u };
+    *providerHandle = (HANDLE)ep_seq.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmEventProviderDestroy0(HANDLE providerHandle)
+{
+    if (!providerHandle) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmEventProviderFireNetEvent0(HANDLE providerHandle, UINT32 eventType, const void *eventData, void *reserved)
+{
+    (void)eventType; (void)reserved;
+    if (!providerHandle || !eventData || !tt_mem_readable(eventData, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmEventProviderIsNetEventTypeEnabled0(HANDLE providerHandle, UINT32 eventType, BOOL *enabled)
+{
+    (void)eventType;
+    if (!providerHandle || !enabled || !tt_mem_writable(enabled, sizeof(BOOL))) return FWP_E_INVALID_PARAMETER_;
+    *enabled = FALSE;
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmTraceRestoreDefaults0(void)
+{
+    return 0;
+}
+
+static WINAPI void tt_FwpsFreeMemory0(void **p)
+{
+    tt_FwpmFreeMemory0(p);
+}
+
+static WINAPI DWORD tt_FwpsClassifyUser0(HANDLE engineHandle, UINT16 layerId, const void *inValues,
+                                         const void *inMetaValues, void *layerData, const void *classifyContext,
+                                         void *classifyOut)
+{
+    (void)layerId; (void)inMetaValues; (void)layerData; (void)classifyContext;
+    if (!inValues || !tt_mem_readable(inValues, sizeof(UINT32)) ||
+        !classifyOut || !tt_mem_writable(classifyOut, sizeof(UINT32) * 4))
+        return FWP_E_INVALID_PARAMETER_;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    /* FWP_ACTION_PERMIT = 0x00001002 */
+    UINT32 *co = (UINT32 *)classifyOut;
+    memset(co, 0, sizeof(UINT32) * 4);
+    co[0] = 0x00001002u;
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpsAleExplicitCredentialsQuery0(HANDLE engineHandle, UINT32 flags, const void *query, void **creds)
+{
+    (void)flags; (void)query;
+    if (DWORD e = probe_write_out(creds)) return e;
+    *creds = nullptr;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_FwpsGetInProcReplicaOffset0(UINT32 *offset)
+{
+    if (!offset || !tt_mem_writable(offset, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    *offset = 0;
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **replica)
+{
+    (void)layerId;
+    if (DWORD e = probe_write_out(replica)) return e;
+    *replica = nullptr;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_FwpsLayerReleaseInProcReplica0(UINT16 layerId, void *replica)
+{
+    (void)layerId; (void)replica;
+    return 0;
+}
+
+/* ---- Winsock Secure Socket Extensions (hosted by fwpuclnt.dll) ---- */
+
+static WINAPI int tt_WSASetSocketSecurity(ULONG_PTR sock, const void *secSettings, ULONG secSettingsLen,
+                                          void *overlapped, void *completionRoutine)
+{
+    (void)overlapped; (void)completionRoutine;
+    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
+    if (secSettings && secSettingsLen && !tt_mem_readable(secSettings, secSettingsLen)) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    return 0;
+}
+
+static WINAPI int tt_WSAQuerySocketSecurity(ULONG_PTR sock, const void *tmpl, ULONG tmplLen,
+                                            void *info, ULONG *infoLen, void *overlapped, void *completionRoutine)
+{
+    (void)overlapped; (void)completionRoutine;
+    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
+    if (tmpl && tmplLen && !tt_mem_readable(tmpl, tmplLen)) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    if (!infoLen || !tt_mem_writable(infoLen, sizeof(ULONG))) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    constexpr ULONG MIN_INFO = 16; /* SOCKET_SECURITY_QUERY_INFO header */
+    if (!info || *infoLen < MIN_INFO) {
+        *infoLen = MIN_INFO;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return -1;
+    }
+    if (!tt_mem_writable(info, MIN_INFO)) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    memset(info, 0, MIN_INFO);
+    *infoLen = MIN_INFO;
+    return 0;
+}
+
+static WINAPI int tt_WSASetSocketPeerTargetName(ULONG_PTR sock, const void *peerTargetName, ULONG peerTargetNameLen,
+                                                void *overlapped, void *completionRoutine)
+{
+    (void)overlapped; (void)completionRoutine;
+    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
+    if (!peerTargetName || !peerTargetNameLen || !tt_mem_readable(peerTargetName, peerTargetNameLen)) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    return 0;
+}
+
+static WINAPI int tt_WSADeleteSocketPeerTargetName(ULONG_PTR sock, const void *peerAddr, ULONG peerAddrLen,
+                                                   void *overlapped, void *completionRoutine)
+{
+    (void)overlapped; (void)completionRoutine;
+    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
+    if (peerAddr && peerAddrLen && !tt_mem_readable(peerAddr, peerAddrLen)) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    return 0;
+}
+
+static WINAPI int tt_WSAImpersonateSocketPeer(ULONG_PTR sock, const void *peerAddr, ULONG peerAddrLen)
+{
+    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
+    if (peerAddr && peerAddrLen && !tt_mem_readable(peerAddr, peerAddrLen)) {
+        tt_set_last_error(10014 /* WSAEFAULT */);
+        return -1;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return -1;
+}
+
+static WINAPI int tt_WSARevertImpersonation(void)
+{
+    return 0;
+}
+
+/* ---- Internal WFP helper exports ---- */
+
+static WINAPI void tt_WfpClearIpsecProposal(void *proposal)
+{
+    if (proposal && tt_mem_writable(proposal, sizeof(UINT32)))
+        memset(proposal, 0, sizeof(UINT32));
+}
+
+static WINAPI DWORD tt_WfpFillIkeProposal(void *a1, void *a2, void *a3)
+{
+    (void)a1; (void)a2; (void)a3;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_WfpFillIpsecProposal(void *a1, void *a2, void *a3)
+{
+    (void)a1; (void)a2; (void)a3;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI void tt_WfpFilterListDestroy(void *list)
+{
+    (void)list;
+}
+
+static WINAPI DWORD tt_WfpFilterListIpsecTransportV4Create(void *a1, void *a2, void *a3, void *a4)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_WfpFilterListIpsecTransportV6Create(void *a1, void *a2, void *a3, void *a4)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_WfpGetV4TransportSaSelectors(void *a1, void *a2, void *a3)
+{
+    (void)a1; (void)a2; (void)a3;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
+{
+    (void)argc; (void)argv;
+    return 0;
+}
+
 } // extern "C"
 
 TT_EXPORTS("fwpuclnt", fwpuclnt,
@@ -5665,13 +6105,61 @@ TT_EXPORTS("fwpuclnt", fwpuclnt,
     TT_X(FwpmNetEventDestroyEnumHandle0),
     TT_X(FwpmIPsecTunnelAdd0),
     TT_X(FwpmIPsecTunnelDeleteByKey0),
+    TT_X(FwpmDiagnoseNetFailure0),
+    TT_X(FwpmEventProviderCreate0),
+    TT_X(FwpmEventProviderDestroy0),
+    TT_X(FwpmEventProviderFireNetEvent0),
+    TT_X(FwpmEventProviderIsNetEventTypeEnabled0),
+    TT_X(FwpmTraceRestoreDefaults0),
     TT_X(FwpsOpenToken0),
+    TT_X(FwpsFreeMemory0),
+    TT_X(FwpsClassifyUser0),
+    TT_X(FwpsAleExplicitCredentialsQuery0),
+    TT_X(FwpsGetInProcReplicaOffset0),
+    TT_X(FwpsLayerCreateInProcReplica0),
+    TT_X(FwpsLayerReleaseInProcReplica0),
     TT_X(IPsecGetStatistics0),
+    TT_X(IPsecKeyModuleAdd0),
+    TT_X(IPsecKeyModuleCompleteAcquire0),
+    TT_X(IPsecKeyModuleDelete0),
     TT_X(IPsecSaContextCreate0),
     TT_X(IPsecSaContextAddInbound0),
     TT_X(IPsecSaContextAddOutbound0),
     TT_X(IPsecSaContextDeleteById0),
+    TT_X(IPsecSaContextExpire0),
+    TT_X(IPsecSaContextGetById0),
+    TT_X(IPsecSaContextGetSpi0),
     TT_X(IPsecSaContextCreateEnumHandle0),
     TT_X(IPsecSaContextEnum0),
     TT_X(IPsecSaContextDestroyEnumHandle0),
+    TT_X(IPsecSaCreateEnumHandle0),
+    TT_X(IPsecSaEnum0),
+    TT_X(IPsecSaDestroyEnumHandle0),
+    TT_X(IPsecSaDbGetSecurityInfo0),
+    TT_X(IPsecSaDbSetSecurityInfo0),
+    TT_X(IPsecSaInitiateAsync0),
+    TT_X(IkeextGetConfigParameters0),
+    TT_X(IkeextSetConfigParameters0),
+    TT_X(IkeextGetStatistics0),
+    TT_X(IkeextSaCreateEnumHandle0),
+    TT_X(IkeextSaEnum0),
+    TT_X(IkeextSaDestroyEnumHandle0),
+    TT_X(IkeextSaGetById0),
+    TT_X(IkeextSaDeleteById0),
+    TT_X(IkeextSaDbGetSecurityInfo0),
+    TT_X(IkeextSaDbSetSecurityInfo0),
+    TT_X(WSASetSocketSecurity),
+    TT_X(WSAQuerySocketSecurity),
+    TT_X(WSASetSocketPeerTargetName),
+    TT_X(WSADeleteSocketPeerTargetName),
+    TT_X(WSAImpersonateSocketPeer),
+    TT_X(WSARevertImpersonation),
+    TT_X(WfpClearIpsecProposal),
+    TT_X(WfpFillIkeProposal),
+    TT_X(WfpFillIpsecProposal),
+    TT_X(WfpFilterListDestroy),
+    TT_X(WfpFilterListIpsecTransportV4Create),
+    TT_X(WfpFilterListIpsecTransportV6Create),
+    TT_X(WfpGetV4TransportSaSelectors),
+    TT_X(wfpdiagW),
     TT_X(FwpmGetAppIdFromFileName0))

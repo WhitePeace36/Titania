@@ -502,6 +502,113 @@ static WINAPI DWORD tt_ReportFault(void *pep, DWORD dwOpt)
 
 static WINAPI HRESULT tt_faultrep_DllCanUnloadNow(void) { return S_OK; }
 
+static WINAPI BOOL tt_CreateMinidumpW(DWORD dwPid, const WCHAR *wszPath, void *pep)
+{
+    u16str pw;
+    if (!dwPid || !probe_wstr(wszPath, pw) || pw.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pep && !tt_mem_readable(pep, 2 * sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CreateMinidumpA(DWORD dwPid, const char *szPath, void *pep)
+{
+    std::string pa;
+    if (!dwPid || !probe_astr(szPath, pa) || pa.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    u16str pw = ansi_to_u16(pa);
+    return tt_CreateMinidumpW(dwPid, (const WCHAR *)pw.c_str(), pep);
+}
+
+static WINAPI DWORD tt_ReportEREvent(DWORD dwType, const WCHAR *wszAppName, void *pEventInfo)
+{
+    (void)dwType;
+    u16str app;
+    if (wszAppName && !probe_wstr(wszAppName, app)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 3 /* frrvErr */;
+    }
+    if (pEventInfo && !tt_mem_readable(pEventInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 3 /* frrvErr */;
+    }
+    return 0 /* frrvOk */;
+}
+
+static WINAPI DWORD tt_ReportEREventDW(DWORD dwType, const WCHAR *wszAppName, void *pEventInfo)
+{
+    return tt_ReportEREvent(dwType, wszAppName, pEventInfo);
+}
+
+static WINAPI DWORD tt_ReportFaultDWM(void *pep, DWORD dwOpt, void *pReserved1, void *pReserved2)
+{
+    (void)pReserved1; (void)pReserved2;
+    return tt_ReportFault(pep, dwOpt);
+}
+
+static WINAPI DWORD tt_ReportFaultFromQueue(const WCHAR *wszDir, const WCHAR *wszManifest, const WCHAR *wszDump, DWORD dwFlags)
+{
+    (void)dwFlags;
+    u16str d, m, f;
+    if ((wszDir && !probe_wstr(wszDir, d)) ||
+        (wszManifest && !probe_wstr(wszManifest, m)) ||
+        (wszDump && !probe_wstr(wszDump, f))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 3 /* frrvErr */;
+    }
+    return 0 /* frrvOk */;
+}
+
+static WINAPI DWORD tt_ReportFaultToQueue(void *pep, DWORD dwOpt, const WCHAR *wszDir)
+{
+    u16str d;
+    if (wszDir && !probe_wstr(wszDir, d)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 3 /* frrvErr */;
+    }
+    return tt_ReportFault(pep, dwOpt);
+}
+
+static WINAPI HRESULT tt_ReportHang(DWORD dwPid, DWORD dwTid, DWORD dwFlags, HANDLE hEvent)
+{
+    (void)dwTid; (void)dwFlags; (void)hEvent;
+    if (!dwPid) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI DWORD tt_ReportKernelFaultW(const WCHAR *wszDumpPath)
+{
+    u16str p;
+    if (!probe_wstr(wszDumpPath, p) || p.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 3 /* frrvErr */;
+    }
+    return 0 /* frrvOk */;
+}
+
+static WINAPI DWORD tt_ReportKernelFaultA(const char *szDumpPath)
+{
+    std::string pa;
+    if (!probe_astr(szDumpPath, pa) || pa.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 3 /* frrvErr */;
+    }
+    return 0 /* frrvOk */;
+}
+
+static WINAPI DWORD tt_ReportKernelFaultDWW(const WCHAR *wszDumpPath)
+{
+    return tt_ReportKernelFaultW(wszDumpPath);
+}
+
 /* ==================================================================
  * 2. wimgapi.dll
  * ================================================================== */
@@ -565,8 +672,23 @@ struct WimHandleObj {
     DWORD compression = 0;
     WIM_HEADER_ hdr = {};
     std::vector<WimCallbackEntry> callbacks;
+    std::vector<uint8_t> custom_xml;
+    std::vector<u16str> ref_files;
     ~WimHandleObj() { if (fd >= 0) close(fd); }
 };
+
+struct WIM_INFO_ {
+    WCHAR  WimPath[MAX_PATH];
+    GUID   Guid;
+    DWORD  ImageCount;
+    DWORD  CompressionType;
+    USHORT PartNumber;
+    USHORT TotalParts;
+    DWORD  BootIndex;
+    DWORD  WimAttributes;
+    DWORD  WimFlagsAndAttr;
+};
+static_assert(sizeof(WIM_INFO_) == 560, "WIM_INFO ABI size");
 
 pthread_mutex_t wim_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, std::unique_ptr<WimHandleObj>> wim_handles;
@@ -837,13 +959,17 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
             return FALSE;
         }
         const WIM_HEADER_ &h = it->second->hdr;
-        uint64_t xsz = wim_reshdr_size(h.rhXmlData);
-        if (xsz > 0 && xsz <= 16u * 1024u * 1024u &&
-            h.rhXmlData.Offset >= sizeof(WIM_HEADER_) && h.rhXmlData.Offset <= (uint64_t)INT64_MAX - xsz) {
-            xml.resize((size_t)xsz);
-            ssize_t rn;
-            do { rn = pread(it->second->fd, xml.data(), xml.size(), (off_t)h.rhXmlData.Offset); } while (rn < 0 && errno == EINTR);
-            if (rn != (ssize_t)xml.size()) xml.clear();
+        if (!it->second->custom_xml.empty()) {
+            xml = it->second->custom_xml;
+        } else {
+            uint64_t xsz = wim_reshdr_size(h.rhXmlData);
+            if (xsz > 0 && xsz <= 16u * 1024u * 1024u &&
+                h.rhXmlData.Offset >= sizeof(WIM_HEADER_) && h.rhXmlData.Offset <= (uint64_t)INT64_MAX - xsz) {
+                xml.resize((size_t)xsz);
+                ssize_t rn;
+                do { rn = pread(it->second->fd, xml.data(), xml.size(), (off_t)h.rhXmlData.Offset); } while (rn < 0 && errno == EINTR);
+                if (rn != (ssize_t)xml.size()) xml.clear();
+            }
         }
     }
     if (xml.empty()) {
@@ -879,6 +1005,408 @@ static WINAPI BOOL tt_WIMSetTemporaryPath(HANDLE wim, const WCHAR *path)
     }
     it->second->temp_path = pw;
     return TRUE;
+}
+
+static WINAPI BOOL tt_WIMSetTemporaryFile(HANDLE wim, const WCHAR *path)
+{
+    return tt_WIMSetTemporaryPath(wim, path);
+}
+
+static bool wim_handle_exists(HANDLE h)
+{
+    if (!h) return false;
+    tt::ScopedLock l(wim_lock);
+    return wim_handles.find((uintptr_t)h) != wim_handles.end();
+}
+
+static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_info)
+{
+    if (!info || cb_info < sizeof(WIM_INFO_) || !tt_mem_writable(info, sizeof(WIM_INFO_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)wim);
+    if (it == wim_handles.end()) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    WIM_INFO_ out{};
+    size_t n = std::min<size_t>(it->second->path.size(), MAX_PATH - 1);
+    if (n) memcpy(out.WimPath, it->second->path.data(), n * sizeof(WCHAR));
+    out.WimPath[n] = 0;
+    out.Guid = it->second->hdr.gWIMGuid;
+    out.ImageCount = it->second->hdr.dwImageCount;
+    out.CompressionType = it->second->compression;
+    out.PartNumber = it->second->hdr.usPartNumber;
+    out.TotalParts = it->second->hdr.usTotalParts;
+    out.BootIndex = it->second->hdr.dwBootIndex;
+    out.WimAttributes = it->second->hdr.dwFlags;
+    out.WimFlagsAndAttr = it->second->flags;
+    memcpy(info, &out, sizeof(out));
+    tt_set_last_error(0);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_info)
+{
+    if (!info || cb_info < 2 || cb_info > 16u * 1024u * 1024u || !tt_mem_readable(info, cb_info)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)wim);
+    if (it == wim_handles.end()) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    it->second->custom_xml.assign((const uint8_t *)info, (const uint8_t *)info + cb_info);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMSetReferenceFile(HANDLE wim, const WCHAR *path, DWORD flags)
+{
+    (void)flags;
+    u16str pw;
+    if (!probe_wstr(path, pw) || pw.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)wim);
+    if (it == wim_handles.end()) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    it->second->ref_files.push_back(std::move(pw));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMSetBootImage(HANDLE wim, DWORD index)
+{
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)wim);
+    if (it == wim_handles.end()) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (index > it->second->hdr.dwImageCount) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    it->second->hdr.dwBootIndex = index;
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_WIMLoadImage(HANDLE wim, DWORD index)
+{
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)wim);
+    if (it == wim_handles.end()) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    if (index == 0 || index > it->second->hdr.dwImageCount) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags)
+{
+    (void)flags;
+    u16str pw;
+    if (!probe_wstr(path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI HANDLE tt_WIMCaptureImage(HANDLE wim, const WCHAR *path, DWORD flags)
+{
+    (void)flags;
+    u16str pw;
+    if (!probe_wstr(path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_WIMCommitImageHandle(HANDLE image, DWORD flags, HANDLE *new_image)
+{
+    (void)flags;
+    if (new_image) {
+        if (!tt_mem_writable(new_image, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *new_image = nullptr;
+    }
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void *cb, void *data, BOOL *cancel, DWORD flags)
+{
+    (void)cb; (void)data; (void)flags;
+    u16str s, d;
+    if (!probe_wstr(existing, s) || s.empty() || !probe_wstr(dest, d) || d.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (cancel && !tt_mem_readable(cancel, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, DWORD desired_access, DWORD creation_disp, DWORD flags)
+{
+    (void)desired_access; (void)creation_disp; (void)flags;
+    u16str pw;
+    if (!probe_wstr(file_path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMDeleteImage(HANDLE wim, DWORD index)
+{
+    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!index) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMDeleteImageMounts(DWORD flags)
+{
+    (void)flags;
+    tt_set_last_error(0);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb, void *data)
+{
+    (void)enum_file; (void)data;
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMExportImage(HANDLE image, HANDLE dst_wim, DWORD flags)
+{
+    (void)flags;
+    if (!wim_handle_exists(image) || !wim_handle_exists(dst_wim)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMExtractImagePath(HANDLE image, const WCHAR *image_path, const WCHAR *dest_path, DWORD flags)
+{
+    (void)flags;
+    u16str ip, dp;
+    if (!probe_wstr(image_path, ip) || ip.empty() || !probe_wstr(dest_path, dp) || dp.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI HANDLE tt_WIMFindFirstImageFile(HANDLE image, const WCHAR *file_path, void *find_data)
+{
+    u16str fp;
+    if (!probe_wstr(file_path, fp) || !find_data || !tt_mem_writable(find_data, sizeof(DWORD) * 4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_WIMFindNextImageFile(HANDLE find_handle, void *find_data)
+{
+    if (!find_handle || !find_data || !tt_mem_writable(find_data, sizeof(DWORD) * 4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(18 /* ERROR_NO_MORE_FILES */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMGetMountedImageHandle(const WCHAR *mount_path, DWORD flags, HANDLE *ph_wim, HANDLE *ph_image)
+{
+    (void)flags;
+    u16str mp;
+    if (!probe_wstr(mount_path, mp) || mp.empty() ||
+        !ph_wim || !tt_mem_writable(ph_wim, sizeof(HANDLE)) ||
+        !ph_image || !tt_mem_writable(ph_image, sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *ph_wim = nullptr;
+    *ph_image = nullptr;
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMGetMountedImageInfo(int level, DWORD *count, void *buf, DWORD cb_buf, DWORD *ret_len)
+{
+    (void)level;
+    if (!count || !tt_mem_writable(count, sizeof(DWORD)) ||
+        !ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (buf && cb_buf && !tt_mem_writable(buf, cb_buf)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *count = 0;
+    *ret_len = 0;
+    tt_set_last_error(0);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMGetMountedImageInfoFromFile(const WCHAR *mount_path, int level, void *buf, DWORD cb_buf, DWORD *ret_len)
+{
+    (void)level;
+    u16str mp;
+    if (!probe_wstr(mount_path, mp) || mp.empty() || !ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (buf && cb_buf && !tt_mem_writable(buf, cb_buf)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *ret_len = 0;
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMInitFileIOCallbacks(void *callbacks)
+{
+    if (callbacks && !tt_mem_readable(callbacks, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMSetFileIOCallbackTemporaryPath(const WCHAR *path)
+{
+    u16str pw;
+    if (!probe_wstr(path, pw) || pw.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMMountImage(const WCHAR *mount_path, const WCHAR *wim_file, DWORD index, const WCHAR *temp_path)
+{
+    u16str mp, wf, tp;
+    if (!probe_wstr(mount_path, mp) || mp.empty() || !probe_wstr(wim_file, wf) || wf.empty() || !index) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (temp_path && !probe_wstr(temp_path, tp)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMMountImageHandle(HANDLE image, const WCHAR *mount_path, DWORD flags)
+{
+    (void)flags;
+    u16str mp;
+    if (!probe_wstr(mount_path, mp) || mp.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMUnmountImage(const WCHAR *mount_path, const WCHAR *wim_file, DWORD index, BOOL commit)
+{
+    (void)commit; (void)index;
+    u16str mp, wf;
+    if (!probe_wstr(mount_path, mp) || mp.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (wim_file && !probe_wstr(wim_file, wf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMUnmountImageHandle(HANDLE image, DWORD flags)
+{
+    (void)flags;
+    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMRemountImage(const WCHAR *mount_path, DWORD flags)
+{
+    (void)flags;
+    u16str mp;
+    if (!probe_wstr(mount_path, mp) || mp.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMReadImageFile(HANDLE file, void *buf, DWORD to_read, DWORD *read_out, void *ov)
+{
+    (void)ov;
+    if (!read_out || !tt_mem_writable(read_out, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (to_read && (!buf || !tt_mem_writable(buf, to_read))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *read_out = 0;
+    if (!wim_handle_exists(file)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_WIMRegisterLogFile(const WCHAR *log_file, DWORD flags)
+{
+    (void)flags;
+    u16str lf;
+    if (!probe_wstr(log_file, lf) || lf.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMUnregisterLogFile(const WCHAR *log_file)
+{
+    u16str lf;
+    if (log_file && !probe_wstr(log_file, lf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *part_size, DWORD flags)
+{
+    (void)flags;
+    u16str pp;
+    if (!probe_wstr(part_path, pp) || pp.empty() || !part_size || !tt_mem_writable(part_size, sizeof(int64_t))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 /* ==================================================================
@@ -2191,6 +2719,89 @@ static WINAPI HRESULT tt_mstask_DllCanUnloadNow(void)
 static WINAPI HRESULT tt_mstask_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_mstask_DllUnregisterServer(void) { return S_OK; }
 
+u16str mstask_ns_account;
+std::map<u16str, u16str> mstask_job_accounts;
+
+static HRESULT copy_u16_to_guest_buf(const u16str &src, DWORD cc_buf, WCHAR *out_buf)
+{
+    if (!out_buf || !cc_buf) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cc_buf, sizeof(WCHAR), &bytes) || !tt_mem_writable(out_buf, bytes))
+        return E_INVALIDARG;
+    if (src.size() >= (size_t)cc_buf) return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    if (!src.empty()) memcpy(out_buf, src.data(), src.size() * sizeof(WCHAR));
+    out_buf[src.size()] = 0;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ConvertAtJobsToTasks(void)
+{
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SetNetScheduleAccountInformation(const WCHAR *server, const WCHAR *account, const WCHAR *password)
+{
+    u16str srv, acc, pwd;
+    if (server && !probe_wstr(server, srv)) return E_INVALIDARG;
+    if (account && !probe_wstr(account, acc)) return E_INVALIDARG;
+    if (password && !probe_wstr(password, pwd)) return E_INVALIDARG;
+    tt::ScopedLock l(mstask_lock);
+    mstask_ns_account = std::move(acc);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetNetScheduleAccountInformation(const WCHAR *server, DWORD cc_account, WCHAR *wsz_account)
+{
+    u16str srv;
+    if (server && !probe_wstr(server, srv)) return E_INVALIDARG;
+    u16str acc;
+    {
+        tt::ScopedLock l(mstask_lock);
+        acc = mstask_ns_account;
+    }
+    return copy_u16_to_guest_buf(acc, cc_account, wsz_account);
+}
+
+static WINAPI HRESULT tt_SASetNSAccountInformation(const WCHAR *server, const WCHAR *account, const WCHAR *password)
+{
+    return tt_SetNetScheduleAccountInformation(server, account, password);
+}
+
+static WINAPI HRESULT tt_SAGetNSAccountInformation(const WCHAR *server, DWORD cc_account, WCHAR *wsz_account)
+{
+    return tt_GetNetScheduleAccountInformation(server, cc_account, wsz_account);
+}
+
+static WINAPI HRESULT tt_SASetAccountInformation(const WCHAR *server, const WCHAR *job_name,
+                                                 const WCHAR *account, const WCHAR *password, DWORD flags)
+{
+    (void)flags;
+    u16str srv, job, acc, pwd;
+    if (server && !probe_wstr(server, srv)) return E_INVALIDARG;
+    if (!probe_wstr(job_name, job) || job.empty()) return E_INVALIDARG;
+    if (account && !probe_wstr(account, acc)) return E_INVALIDARG;
+    if (password && !probe_wstr(password, pwd)) return E_INVALIDARG;
+    tt::ScopedLock l(mstask_lock);
+    mstask_job_accounts[job] = std::move(acc);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SAGetAccountInformation(const WCHAR *server, const WCHAR *job_name,
+                                                 DWORD cc_account, WCHAR *wsz_account)
+{
+    u16str srv, job;
+    if (server && !probe_wstr(server, srv)) return E_INVALIDARG;
+    if (!probe_wstr(job_name, job) || job.empty()) return E_INVALIDARG;
+    u16str acc;
+    {
+        tt::ScopedLock l(mstask_lock);
+        auto it = mstask_job_accounts.find(job);
+        if (it == mstask_job_accounts.end()) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+        acc = it->second;
+    }
+    return copy_u16_to_guest_buf(acc, cc_account, wsz_account);
+}
+
 /* ==================================================================
  * 5. mspatcha.dll (PA19 delta + LZXD + PE normalization + signatures)
  * ================================================================== */
@@ -3185,19 +3796,64 @@ static WINAPI int tt_NormalizeFileForPatchSignature(void *buf, ULONG fsize, ULON
 TT_EXPORTS("faultrep", faultrep,
     TT_X(AddERExcludedApplicationA),
     TT_X(AddERExcludedApplicationW),
+    TT_X(CreateMinidumpA),
+    TT_X(CreateMinidumpW),
+    TT_X(ReportEREvent),
+    TT_X(ReportEREventDW),
     TT_X(ReportFault),
+    TT_X(ReportFaultDWM),
+    TT_X(ReportFaultFromQueue),
+    TT_X(ReportFaultToQueue),
+    TT_X(ReportHang),
+    TT_X(ReportKernelFaultA),
+    TT_X(ReportKernelFaultDWW),
+    TT_X(ReportKernelFaultW),
     { "DllCanUnloadNow", (void *)tt_faultrep_DllCanUnloadNow })
 
 TT_EXPORTS("wimgapi", wimgapi,
-    TT_X(WIMCreateFile),
+    TT_X(WIMApplyImage),
+    TT_X(WIMCaptureImage),
     TT_X(WIMCloseHandle),
-    TT_X(WIMGetMountedImages),
-    TT_X(WIMRegisterMessageCallback),
-    TT_X(WIMUnregisterMessageCallback),
-    TT_X(WIMGetMessageCallbackCount),
+    TT_X(WIMCommitImageHandle),
+    TT_X(WIMCopyFile),
+    TT_X(WIMCreateFile),
+    TT_X(WIMCreateImageFile),
+    TT_X(WIMDeleteImage),
+    TT_X(WIMDeleteImageMounts),
+    TT_X(WIMEnumImageFiles),
+    TT_X(WIMExportImage),
+    TT_X(WIMExtractImagePath),
+    TT_X(WIMFindFirstImageFile),
+    TT_X(WIMFindNextImageFile),
+    TT_X(WIMGetAttributes),
     TT_X(WIMGetImageCount),
     TT_X(WIMGetImageInformation),
-    TT_X(WIMSetTemporaryPath))
+    TT_X(WIMGetMessageCallbackCount),
+    TT_X(WIMGetMountedImageHandle),
+    TT_X(WIMGetMountedImageInfo),
+    TT_X(WIMGetMountedImageInfoFromFile),
+    TT_X(WIMGetMountedImages),
+    TT_X(WIMInitFileIOCallbacks),
+    TT_X(WIMLoadImage),
+    TT_X(WIMMountImage),
+    TT_X(WIMMountImageHandle),
+    TT_X(WIMReadImageFile),
+    TT_X(WIMRegisterLogFile),
+    TT_X(WIMRegisterMessageCallback),
+    TT_X(WIMRemountImage),
+    TT_X(WIMSetBootImage),
+    TT_X(WIMSetFileIOCallbackTemporaryPath),
+    TT_X(WIMSetImageInformation),
+    TT_X(WIMSetReferenceFile),
+    TT_X(WIMSetTemporaryFile),
+    TT_X(WIMSetTemporaryPath),
+    TT_X(WIMSplitFile),
+    TT_X(WIMUnmountImage),
+    TT_X(WIMUnmountImageHandle),
+    { "WIMUmountImage", (void *)tt_WIMUnmountImage },
+    { "WIMUmountImageHandle", (void *)tt_WIMUnmountImageHandle },
+    TT_X(WIMUnregisterLogFile),
+    TT_X(WIMUnregisterMessageCallback))
 
 TT_EXPORTS("sxs", sxs,
     TT_X(CreateAssemblyCache),
@@ -3206,10 +3862,24 @@ TT_EXPORTS("sxs", sxs,
     TT_X(SxspGenerateManifestPathOnAssemblyIdentity))
 
 TT_EXPORTS("mstask", mstask,
+    TT_X(ConvertAtJobsToTasks),
+    TT_X(GetNetScheduleAccountInformation),
+    TT_X(SetNetScheduleAccountInformation),
+    TT_X(SAGetAccountInformation),
+    TT_X(SASetAccountInformation),
+    TT_X(SAGetNSAccountInformation),
+    TT_X(SASetNSAccountInformation),
     TT_X(NetrJobAdd),
     TT_X(NetrJobDel),
     TT_X(NetrJobEnum),
     TT_X(NetrJobGetInfo),
+    { "_ConvertAtJobsToTasks@0",             (void *)tt_ConvertAtJobsToTasks },
+    { "_GetNetScheduleAccountInformation@12",(void *)tt_GetNetScheduleAccountInformation },
+    { "_SetNetScheduleAccountInformation@12",(void *)tt_SetNetScheduleAccountInformation },
+    { "_SAGetAccountInformation@16",         (void *)tt_SAGetAccountInformation },
+    { "_SASetAccountInformation@20",         (void *)tt_SASetAccountInformation },
+    { "_SAGetNSAccountInformation@12",       (void *)tt_SAGetNSAccountInformation },
+    { "_SASetNSAccountInformation@12",       (void *)tt_SAGetNSAccountInformation },
     { "_NetrJobAdd@12",          (void *)tt_NetrJobAdd },
     { "_NetrJobDel@12",          (void *)tt_NetrJobDel },
     { "_NetrJobEnum@20",         (void *)tt_NetrJobEnum },

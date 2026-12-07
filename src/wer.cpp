@@ -135,14 +135,90 @@ struct WerReport {
     std::u16string ui_options[WER_UI_MAX_];
     std::vector<WerFileEntry> files;
     std::vector<WerDumpEntry> dumps;
+    std::vector<std::pair<std::u16string, std::u16string>> sec_params;
+    std::unordered_map<std::u16string, std::u16string> dyn_params;
+    std::unordered_map<std::u16string, std::u16string> texts;
+    std::u16string appcompat_data;
+    std::u16string upload_token;
+    DWORD flags = 0;
+    int final_consent = WER_CONSENT_DENIED_;
+    uint64_t report_time = 0;
+    uint64_t upload_time = 0;
+    void *callback = nullptr;
+    void *callback_ctx = nullptr;
     bool submitted = false;
+    bool cancelled = false;
 
     ~WerReport() { pthread_mutex_destroy(&lock); }
 };
 
+struct WerStoreObj {
+    DWORD store_type = 0; /* 0=UserQueue, 1=UserArchive, 2=MachineQueue, 3=MachineArchive */
+    DWORD enum_idx = 0;
+};
+
+struct WerStringObj {
+    std::u16string data;
+};
+
 pthread_mutex_t wer_table_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, std::shared_ptr<WerReport>> wer_table;
+std::unordered_map<uintptr_t, std::shared_ptr<WerStoreObj>> wer_store_table;
+std::unordered_map<uintptr_t, std::unique_ptr<WerStringObj>> wer_string_table;
 uint64_t wer_next_id = 1;
+
+HANDLE alloc_wer_string(const std::u16string &s)
+{
+    auto obj = std::make_unique<WerStringObj>();
+    obj->data = s;
+    pthread_mutex_lock(&wer_table_lock);
+    uintptr_t hval = 0;
+    for (;;) {
+        uint64_t id = wer_next_id++;
+        if (id == 0) id = wer_next_id++;
+        uintptr_t cand = (uintptr_t)((id << 4) | 0xBu);
+        if (cand != 0 && wer_string_table.find(cand) == wer_string_table.end()) {
+            hval = cand;
+            wer_string_table.emplace(hval, std::move(obj));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&wer_table_lock);
+    return (HANDLE)hval;
+}
+
+std::shared_ptr<WerStoreObj> lookup_wer_store(HANDLE h)
+{
+    if (!h) return nullptr;
+    pthread_mutex_lock(&wer_table_lock);
+    auto it = wer_store_table.find((uintptr_t)h);
+    std::shared_ptr<WerStoreObj> st;
+    if (it != wer_store_table.end()) st = it->second;
+    pthread_mutex_unlock(&wer_table_lock);
+    return st;
+}
+
+LONG open_wer_store(DWORD store_type, HANDLE *phStore)
+{
+    if (!phStore || !tt_mem_writable(phStore, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    auto st = std::make_shared<WerStoreObj>();
+    st->store_type = store_type;
+    pthread_mutex_lock(&wer_table_lock);
+    uintptr_t hval = 0;
+    for (;;) {
+        uint64_t id = wer_next_id++;
+        if (id == 0) id = wer_next_id++;
+        uintptr_t cand = (uintptr_t)((id << 4) | 0x3u);
+        if (cand != 0 && wer_store_table.find(cand) == wer_store_table.end()) {
+            hval = cand;
+            wer_store_table.emplace(hval, std::move(st));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&wer_table_lock);
+    *phStore = (HANDLE)hval;
+    return WER_S_OK;
+}
 
 std::shared_ptr<WerReport> lookup_wer_report(HANDLE h)
 {
@@ -446,6 +522,633 @@ static WINAPI LONG tt_WerRemoveExcludedApplication(const WCHAR *pwzExeName, BOOL
     return hresult_from_win32(r);
 }
 
+/* ---- Sysprep / Setup ---- */
+
+static WINAPI LONG tt_WerSysprepCleanup(void)    { return WER_S_OK; }
+static WINAPI LONG tt_WerSysprepGeneralize(void) { return WER_S_OK; }
+static WINAPI LONG tt_WerSysprepSpecialize(void) { return WER_S_OK; }
+static WINAPI LONG tt_WerUnattendedSetup(void)   { return WER_S_OK; }
+
+/* ---- WerString helpers ---- */
+
+static WINAPI const WCHAR *tt_WerpGetWerStringData(HANDLE hStr)
+{
+    if (!hStr) return nullptr;
+    pthread_mutex_lock(&wer_table_lock);
+    auto it = wer_string_table.find((uintptr_t)hStr);
+    const WCHAR *res = (it != wer_string_table.end()) ? (const WCHAR *)it->second->data.c_str() : nullptr;
+    pthread_mutex_unlock(&wer_table_lock);
+    return res;
+}
+
+static WINAPI LONG tt_WerpDestroyWerString(HANDLE hStr)
+{
+    if (!hStr) return WER_E_INVALIDARG;
+    std::unique_ptr<WerStringObj> doomed;
+    pthread_mutex_lock(&wer_table_lock);
+    auto it = wer_string_table.find((uintptr_t)hStr);
+    if (it != wer_string_table.end()) {
+        doomed = std::move(it->second);
+        wer_string_table.erase(it);
+    }
+    pthread_mutex_unlock(&wer_table_lock);
+    return doomed ? WER_S_OK : WER_E_INVALIDARG;
+}
+
+/* ---- Store APIs ---- */
+
+static WINAPI LONG tt_WerpCreateMachineStore(void) { return WER_S_OK; }
+
+static WINAPI LONG tt_WerpOpenUserQueue(DWORD flags, HANDLE *phStore)      { (void)flags; return open_wer_store(0, phStore); }
+static WINAPI LONG tt_WerpOpenUserArchive(DWORD flags, HANDLE *phStore)    { (void)flags; return open_wer_store(1, phStore); }
+static WINAPI LONG tt_WerpOpenMachineQueue(DWORD flags, HANDLE *phStore)   { (void)flags; return open_wer_store(2, phStore); }
+static WINAPI LONG tt_WerpOpenMachineArchive(DWORD flags, HANDLE *phStore) { (void)flags; return open_wer_store(3, phStore); }
+
+static WINAPI LONG tt_WerpCloseStore(HANDLE hStore)
+{
+    if (!hStore) return WER_E_INVALIDARG;
+    std::shared_ptr<WerStoreObj> doomed;
+    pthread_mutex_lock(&wer_table_lock);
+    auto it = wer_store_table.find((uintptr_t)hStore);
+    if (it != wer_store_table.end()) {
+        doomed = std::move(it->second);
+        wer_store_table.erase(it);
+    }
+    pthread_mutex_unlock(&wer_table_lock);
+    return doomed ? WER_S_OK : WER_E_INVALIDARG;
+}
+
+static WINAPI LONG tt_WerpGetStoreType(HANDLE hStore, DWORD *pType)
+{
+    auto st = lookup_wer_store(hStore);
+    if (!st || !pType || !tt_mem_writable(pType, sizeof(DWORD))) return WER_E_INVALIDARG;
+    *pType = st->store_type;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetStoreLocation(HANDLE hStore, WCHAR *buf, DWORD *pcchBuf)
+{
+    auto st = lookup_wer_store(hStore);
+    if (!st || !pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD))) return WER_E_INVALIDARG;
+    const char16_t *loc = (st->store_type == 0 || st->store_type == 2)
+        ? u"C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"
+        : u"C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive";
+    std::u16string s(loc);
+    DWORD need = (DWORD)(s.size() + 1);
+    if (!buf || *pcchBuf < need) {
+        *pcchBuf = need;
+        return hresult_from_win32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return WER_E_INVALIDARG;
+    memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
+    buf[s.size()] = 0;
+    *pcchBuf = need;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpEnumerateStoreStart(HANDLE hStore)
+{
+    auto st = lookup_wer_store(hStore);
+    if (!st) return WER_E_INVALIDARG;
+    st->enum_idx = 0;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpEnumerateStoreNext(HANDLE hStore, WCHAR **ppwszReportKey)
+{
+    auto st = lookup_wer_store(hStore);
+    if (!st || !ppwszReportKey || !tt_mem_writable(ppwszReportKey, sizeof(WCHAR *))) return WER_E_INVALIDARG;
+    *ppwszReportKey = nullptr;
+    return hresult_from_win32(18 /* ERROR_NO_MORE_FILES */);
+}
+
+static WINAPI LONG tt_WerpDeleteReport(HANDLE hStore, const WCHAR *pwszReportKey)
+{
+    auto st = lookup_wer_store(hStore);
+    std::u16string key;
+    if (!st || !read_guest_wstr(pwszReportKey, 260, key, nullptr) || key.empty()) return WER_E_INVALIDARG;
+    return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+}
+
+static WINAPI LONG tt_WerpLoadReport(HANDLE hStore, const WCHAR *pwszReportKey, DWORD flags, HANDLE *phReport)
+{
+    (void)flags;
+    if (phReport) {
+        if (!tt_mem_writable(phReport, sizeof(HANDLE))) return WER_E_INVALIDARG;
+        *phReport = nullptr;
+    }
+    auto st = lookup_wer_store(hStore);
+    std::u16string key;
+    if (!st || !phReport || !read_guest_wstr(pwszReportKey, 260, key, nullptr) || key.empty()) return WER_E_INVALIDARG;
+    return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+}
+
+static WINAPI LONG tt_WerpArchiveReport(HANDLE hReport, DWORD flags, void *pReserved1, void *pReserved2, void *pReserved3)
+{
+    (void)flags; (void)pReserved1; (void)pReserved2; (void)pReserved3;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSubmitReportFromStore(HANDLE hStore, const WCHAR *key, DWORD flags,
+                                                void *pCallback, void *pCtx, int *pResult, void *pReserved)
+{
+    (void)flags; (void)pCallback; (void)pCtx; (void)pReserved;
+    auto st = lookup_wer_store(hStore);
+    std::u16string k;
+    if (!st || !read_guest_wstr(key, 260, k, nullptr) || k.empty()) return WER_E_INVALIDARG;
+    if (pResult) {
+        if (!tt_mem_writable(pResult, sizeof(int))) return WER_E_INVALIDARG;
+        *pResult = WER_SUBMIT_DISABLED_;
+    }
+    return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+}
+
+static WINAPI LONG tt_WerpSvcReportFromMachineQueue(const WCHAR *key, DWORD flags)
+{
+    (void)flags;
+    std::u16string k;
+    if (key && !read_guest_wstr(key, 260, k, nullptr)) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+/* ---- Internal Report Mutation & Query APIs ---- */
+
+static WINAPI LONG tt_WerpAddAppCompatData(HANDLE hReport, const WCHAR *pwzType, const WCHAR *pwzData)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string t, d;
+    if (!rep || !read_guest_wstr(pwzType, 260, t, nullptr) || !read_guest_wstr(pwzData, 4096, d, nullptr))
+        return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->appcompat_data = std::move(d);
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpAddFile(HANDLE hReport, const WCHAR *pwzPath, int repFileType, DWORD dwFileFlags,
+                                  void *pReserved1, void *pReserved2)
+{
+    (void)pReserved1; (void)pReserved2;
+    return tt_WerReportAddFile(hReport, pwzPath, repFileType, dwFileFlags);
+}
+
+static WINAPI LONG tt_WerpAddMemoryBlock(HANDLE hReport, void *pvAddress, DWORD dwSize)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pvAddress || !dwSize || !tt_mem_readable(pvAddress, dwSize)) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpAddRegisteredDataToReport(HANDLE hReport, HANDLE hProcess)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !hProcess) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpAddSecondaryParameter(HANDLE hReport, const WCHAR *pwzName, const WCHAR *pwzValue)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string n, v;
+    if (!rep || !read_guest_wstr(pwzName, 260, n, nullptr) || !read_guest_wstr(pwzValue, 1024, v, nullptr))
+        return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->sec_params.emplace_back(std::move(n), std::move(v));
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpAddTextToReport(HANDLE hReport, const WCHAR *pwzKey, const WCHAR *pwzValue)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string k, v;
+    if (!rep || !read_guest_wstr(pwzKey, 260, k, nullptr) || !read_guest_wstr(pwzValue, 4096, v, nullptr))
+        return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->texts[std::move(k)] = std::move(v);
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetTextFromReport(HANDLE hReport, const WCHAR *pwzKey, HANDLE *phStr)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string k;
+    if (!rep || !phStr || !tt_mem_writable(phStr, sizeof(HANDLE)) || !read_guest_wstr(pwzKey, 260, k, nullptr))
+        return WER_E_INVALIDARG;
+    *phStr = nullptr;
+    std::u16string val;
+    bool found = false;
+    pthread_mutex_lock(&rep->lock);
+    auto it = rep->texts.find(k);
+    if (it != rep->texts.end()) { val = it->second; found = true; }
+    pthread_mutex_unlock(&rep->lock);
+    if (!found) return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+    *phStr = alloc_wer_string(val);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetEventType(HANDLE hReport, HANDLE *phStr)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !phStr || !tt_mem_writable(phStr, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    std::u16string ev;
+    pthread_mutex_lock(&rep->lock);
+    ev = rep->event_type;
+    pthread_mutex_unlock(&rep->lock);
+    *phStr = alloc_wer_string(ev);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetEventName(HANDLE hReport, const WCHAR *pwzEventName)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string ev;
+    if (!rep || !read_guest_wstr(pwzEventName, WER_MAX_EVENT_NAME_LEN, ev, nullptr) || ev.empty())
+        return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->event_type = std::move(ev);
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetNumFiles(HANDLE hReport, DWORD *pCount)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pCount || !tt_mem_writable(pCount, sizeof(DWORD))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    *pCount = (DWORD)rep->files.size();
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetNumSecParams(HANDLE hReport, DWORD *pCount)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pCount || !tt_mem_writable(pCount, sizeof(DWORD))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    *pCount = (DWORD)rep->sec_params.size();
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetNumSigParams(HANDLE hReport, DWORD *pCount)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pCount || !tt_mem_writable(pCount, sizeof(DWORD))) return WER_E_INVALIDARG;
+    DWORD cnt = 0;
+    pthread_mutex_lock(&rep->lock);
+    for (DWORD i = 0; i < WER_MAX_PARAM_COUNT_; i++) if (rep->params[i].set) cnt++;
+    pthread_mutex_unlock(&rep->lock);
+    *pCount = cnt;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetFileByIndex(HANDLE hReport, DWORD idx, HANDLE *phPath, int *pType, DWORD *pFlags, void *pReserved)
+{
+    (void)pReserved;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !phPath || !tt_mem_writable(phPath, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    if (pType && !tt_mem_writable(pType, sizeof(int))) return WER_E_INVALIDARG;
+    if (pFlags && !tt_mem_writable(pFlags, sizeof(DWORD))) return WER_E_INVALIDARG;
+    *phPath = nullptr;
+    WerFileEntry e;
+    pthread_mutex_lock(&rep->lock);
+    if (idx >= rep->files.size()) { pthread_mutex_unlock(&rep->lock); return WER_E_INVALIDARG; }
+    e = rep->files[idx];
+    pthread_mutex_unlock(&rep->lock);
+    *phPath = alloc_wer_string(e.path);
+    if (pType) *pType = e.type;
+    if (pFlags) *pFlags = e.flags;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetFilePathByIndex(HANDLE hReport, DWORD idx, HANDLE *phPath)
+{
+    return tt_WerpGetFileByIndex(hReport, idx, phPath, nullptr, nullptr, nullptr);
+}
+
+static WINAPI LONG tt_WerpGetSecParamByIndex(HANDLE hReport, DWORD idx, HANDLE *phName, HANDLE *phVal)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !phName || !tt_mem_writable(phName, sizeof(HANDLE)) ||
+        !phVal || !tt_mem_writable(phVal, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    *phName = nullptr; *phVal = nullptr;
+    std::pair<std::u16string, std::u16string> kv;
+    pthread_mutex_lock(&rep->lock);
+    if (idx >= rep->sec_params.size()) { pthread_mutex_unlock(&rep->lock); return WER_E_INVALIDARG; }
+    kv = rep->sec_params[idx];
+    pthread_mutex_unlock(&rep->lock);
+    *phName = alloc_wer_string(kv.first);
+    *phVal = alloc_wer_string(kv.second);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetSigParamByIndex(HANDLE hReport, DWORD idx, HANDLE *phName, HANDLE *phVal)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || idx >= WER_MAX_PARAM_COUNT_ ||
+        !phName || !tt_mem_writable(phName, sizeof(HANDLE)) ||
+        !phVal || !tt_mem_writable(phVal, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    *phName = nullptr; *phVal = nullptr;
+    WerParam p;
+    pthread_mutex_lock(&rep->lock);
+    p = rep->params[idx];
+    pthread_mutex_unlock(&rep->lock);
+    if (!p.set) return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+    *phName = alloc_wer_string(p.name);
+    *phVal = alloc_wer_string(p.value);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetUIParamByIndex(HANDLE hReport, DWORD idx, HANDLE *phVal)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || idx >= WER_UI_MAX_ || !phVal || !tt_mem_writable(phVal, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    std::u16string v;
+    pthread_mutex_lock(&rep->lock);
+    v = rep->ui_options[idx];
+    pthread_mutex_unlock(&rep->lock);
+    *phVal = alloc_wer_string(v);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetDynamicParameter(HANDLE hReport, const WCHAR *pwzName, WCHAR *buf, DWORD *pcchBuf)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string n;
+    if (!rep || !pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD)) || !read_guest_wstr(pwzName, 260, n, nullptr))
+        return WER_E_INVALIDARG;
+    std::u16string val;
+    bool found = false;
+    pthread_mutex_lock(&rep->lock);
+    auto it = rep->dyn_params.find(n);
+    if (it != rep->dyn_params.end()) { val = it->second; found = true; }
+    pthread_mutex_unlock(&rep->lock);
+    if (!found) return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+    DWORD need = (DWORD)(val.size() + 1);
+    if (!buf || *pcchBuf < need) { *pcchBuf = need; return hresult_from_win32(ERROR_INSUFFICIENT_BUFFER); }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return WER_E_INVALIDARG;
+    memcpy(buf, val.data(), val.size() * sizeof(WCHAR));
+    buf[val.size()] = 0;
+    *pcchBuf = need;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetDynamicParameter(HANDLE hReport, const WCHAR *pwzName, const WCHAR *pwzValue, DWORD flags)
+{
+    (void)flags;
+    auto rep = lookup_wer_report(hReport);
+    std::u16string n, v;
+    if (!rep || !read_guest_wstr(pwzName, 260, n, nullptr) || !read_guest_wstr(pwzValue, 1024, v, nullptr))
+        return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->dyn_params[std::move(n)] = std::move(v);
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetReportFlags(HANDLE hReport, DWORD *pFlags)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pFlags || !tt_mem_writable(pFlags, sizeof(DWORD))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    *pFlags = rep->flags;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetReportFlags(HANDLE hReport, DWORD flags)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->flags = flags;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetReportInformation(HANDLE hReport, WER_REPORT_INFORMATION_ *pInfo)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pInfo || !tt_mem_writable(pInfo, sizeof(WER_REPORT_INFORMATION_))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    memcpy(pInfo, &rep->info, sizeof(WER_REPORT_INFORMATION_));
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetReportInformation(HANDLE hReport, WER_REPORT_INFORMATION_ *pInfo)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pInfo || !tt_mem_readable(pInfo, sizeof(WER_REPORT_INFORMATION_))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    memcpy(&rep->info, pInfo, sizeof(WER_REPORT_INFORMATION_));
+    rep->has_info = true;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetReportTime(HANDLE hReport, uint64_t *pTime)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pTime || !tt_mem_writable(pTime, sizeof(uint64_t))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    *pTime = rep->report_time;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetReportTime(HANDLE hReport, const uint64_t *pTime)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pTime || !tt_mem_readable(pTime, sizeof(uint64_t))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    memcpy(&rep->report_time, pTime, sizeof(uint64_t));
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetReportType(HANDLE hReport, int *pType)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pType || !tt_mem_writable(pType, sizeof(int))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    *pType = rep->report_type;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetUploadTime(HANDLE hReport, uint64_t *pTime)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pTime || !tt_mem_writable(pTime, sizeof(uint64_t))) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    *pTime = rep->upload_time;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetReportUploadContextToken(HANDLE hReport, const WCHAR *pwzToken)
+{
+    auto rep = lookup_wer_report(hReport);
+    std::u16string tok;
+    if (!rep || !read_guest_wstr(pwzToken, 1024, tok, nullptr)) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->upload_token = std::move(tok);
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetBucketId(HANDLE hReport, DWORD *pBucketId)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pBucketId || !tt_mem_writable(pBucketId, sizeof(DWORD))) return WER_E_INVALIDARG;
+    *pBucketId = 0;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetResponseId(HANDLE hReport, WCHAR *buf, DWORD *pcchBuf)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD))) return WER_E_INVALIDARG;
+    if (buf && *pcchBuf) {
+        if (!tt_mem_writable(buf, sizeof(WCHAR))) return WER_E_INVALIDARG;
+        buf[0] = 0;
+    }
+    *pcchBuf = 0;
+    return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+}
+
+static WINAPI LONG tt_WerpGetResponseUrl(HANDLE hReport, HANDLE *phStr)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !phStr || !tt_mem_writable(phStr, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    *phStr = nullptr;
+    return hresult_from_win32(ERROR_FILE_NOT_FOUND);
+}
+
+static WINAPI LONG tt_WerpGetReportConsent(HANDLE hReport, int consent, int *pResult)
+{
+    (void)consent;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pResult || !tt_mem_writable(pResult, sizeof(int))) return WER_E_INVALIDARG;
+    *pResult = WER_CONSENT_DENIED_;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpGetReportFinalConsent(HANDLE hReport, int *pConsent)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pConsent || !tt_mem_writable(pConsent, sizeof(int))) return WER_E_INVALIDARG;
+    *pConsent = rep->final_consent;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpSetCallBack(HANDLE hReport, void *pCallback, void *pCtx)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->callback = pCallback;
+    rep->callback_ctx = pCtx;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpReportCancel(HANDLE hReport)
+{
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    pthread_mutex_lock(&rep->lock);
+    rep->cancelled = true;
+    pthread_mutex_unlock(&rep->lock);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpCancelUpload(HANDLE hReport)           { return tt_WerpReportCancel(hReport); }
+static WINAPI LONG tt_WerpCancelResponseDownload(HANDLE hReport) { return tt_WerpReportCancel(hReport); }
+
+static WINAPI LONG tt_WerpDownloadResponse(HANDLE hReport, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    return hresult_from_win32(ERROR_NOT_SUPPORTED);
+}
+
+static WINAPI LONG tt_WerpDownloadResponseTemplate(HANDLE hReport, void *a2, void *a3)
+{
+    (void)a2; (void)a3;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    return hresult_from_win32(ERROR_NOT_SUPPORTED);
+}
+
+static WINAPI LONG tt_WerpExtractReportFiles(HANDLE hReport, const WCHAR *destDir, DWORD flags)
+{
+    (void)flags;
+    auto rep = lookup_wer_report(hReport);
+    std::u16string d;
+    if (!rep || !read_guest_wstr(destDir, 260, d, nullptr) || d.empty()) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpIsDisabled(DWORD *pDisabled, void *pReserved)
+{
+    (void)pReserved;
+    if (!pDisabled || !tt_mem_writable(pDisabled, sizeof(DWORD))) return WER_E_INVALIDARG;
+    *pDisabled = 1;
+    return WER_S_OK;
+}
+
+static WINAPI BOOL tt_WerpIsTransportAvailable(void) { return FALSE; }
+
+static WINAPI LONG tt_WerpRestartApplication(HANDLE hProcess, DWORD dwFlags, const WCHAR *pwzCmdLine, DWORD dwTimeout, void *pReserved)
+{
+    (void)dwFlags; (void)pwzCmdLine; (void)dwTimeout; (void)pReserved;
+    if (!hProcess) return WER_E_INVALIDARG;
+    return hresult_from_win32(ERROR_NOT_SUPPORTED);
+}
+
+static WINAPI LONG tt_WerpShowNXNotification(void *pInfo)
+{
+    (void)pInfo;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpShowSecondLevelConsent(HANDLE hReport, HWND hwnd, int *pConsent)
+{
+    (void)hwnd;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pConsent || !tt_mem_writable(pConsent, sizeof(int))) return WER_E_INVALIDARG;
+    *pConsent = WER_CONSENT_DENIED_;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpShowUpsellUI(HANDLE hReport, HWND hwnd)
+{
+    (void)hwnd;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerpPromtUser(HANDLE hReport, HWND hwnd, DWORD flags, int *pResult)
+{
+    (void)hwnd; (void)flags;
+    auto rep = lookup_wer_report(hReport);
+    if (!rep || !pResult || !tt_mem_writable(pResult, sizeof(int))) return WER_E_INVALIDARG;
+    *pResult = WER_SUBMIT_CANCELLED_;
+    return WER_S_OK;
+}
+
 TT_EXPORTS("wer", wer,
     TT_X(WerReportCreate),
     TT_X(WerReportSetParameter),
@@ -455,4 +1158,72 @@ TT_EXPORTS("wer", wer,
     TT_X(WerReportSubmit),
     TT_X(WerReportCloseHandle),
     TT_X(WerAddExcludedApplication),
-    TT_X(WerRemoveExcludedApplication))
+    TT_X(WerRemoveExcludedApplication),
+    TT_X(WerSysprepCleanup),
+    TT_X(WerSysprepGeneralize),
+    TT_X(WerSysprepSpecialize),
+    TT_X(WerUnattendedSetup),
+    TT_X(WerpAddAppCompatData),
+    TT_X(WerpAddFile),
+    TT_X(WerpAddMemoryBlock),
+    TT_X(WerpAddRegisteredDataToReport),
+    TT_X(WerpAddSecondaryParameter),
+    TT_X(WerpAddTextToReport),
+    TT_X(WerpArchiveReport),
+    TT_X(WerpCancelResponseDownload),
+    TT_X(WerpCancelUpload),
+    TT_X(WerpCloseStore),
+    TT_X(WerpCreateMachineStore),
+    TT_X(WerpDeleteReport),
+    TT_X(WerpDestroyWerString),
+    TT_X(WerpDownloadResponse),
+    TT_X(WerpDownloadResponseTemplate),
+    TT_X(WerpEnumerateStoreNext),
+    TT_X(WerpEnumerateStoreStart),
+    TT_X(WerpExtractReportFiles),
+    TT_X(WerpGetBucketId),
+    TT_X(WerpGetDynamicParameter),
+    TT_X(WerpGetEventType),
+    TT_X(WerpGetFileByIndex),
+    TT_X(WerpGetFilePathByIndex),
+    TT_X(WerpGetNumFiles),
+    TT_X(WerpGetNumSecParams),
+    TT_X(WerpGetNumSigParams),
+    TT_X(WerpGetReportConsent),
+    TT_X(WerpGetReportFinalConsent),
+    TT_X(WerpGetReportFlags),
+    TT_X(WerpGetReportInformation),
+    TT_X(WerpGetReportTime),
+    TT_X(WerpGetReportType),
+    TT_X(WerpGetResponseId),
+    TT_X(WerpGetResponseUrl),
+    TT_X(WerpGetSecParamByIndex),
+    TT_X(WerpGetSigParamByIndex),
+    TT_X(WerpGetStoreLocation),
+    TT_X(WerpGetStoreType),
+    TT_X(WerpGetTextFromReport),
+    TT_X(WerpGetUIParamByIndex),
+    TT_X(WerpGetUploadTime),
+    TT_X(WerpGetWerStringData),
+    TT_X(WerpIsDisabled),
+    TT_X(WerpIsTransportAvailable),
+    TT_X(WerpLoadReport),
+    TT_X(WerpOpenMachineArchive),
+    TT_X(WerpOpenMachineQueue),
+    TT_X(WerpOpenUserArchive),
+    TT_X(WerpOpenUserQueue),
+    TT_X(WerpPromtUser),
+    TT_X(WerpReportCancel),
+    TT_X(WerpRestartApplication),
+    TT_X(WerpSetCallBack),
+    TT_X(WerpSetDynamicParameter),
+    TT_X(WerpSetEventName),
+    TT_X(WerpSetReportFlags),
+    TT_X(WerpSetReportInformation),
+    TT_X(WerpSetReportTime),
+    TT_X(WerpSetReportUploadContextToken),
+    TT_X(WerpShowNXNotification),
+    TT_X(WerpShowSecondLevelConsent),
+    TT_X(WerpShowUpsellUI),
+    TT_X(WerpSubmitReportFromStore),
+    TT_X(WerpSvcReportFromMachineQueue))

@@ -197,8 +197,119 @@ static WINAPI BOOL tt_FormatVerisignExtension(DWORD dwCertEncodingType, DWORD dw
     return TRUE;
 }
 
+static WINAPI BOOL tt_CertSelectCertificateW(void *pCertSelectInfo)
+{
+    if (!pCertSelectInfo || !tt_mem_readable(pCertSelectInfo, sizeof(DWORD)))
+        return fail(ERROR_INVALID_PARAMETER);
+    DWORD sz = 0;
+    memcpy(&sz, pCertSelectInfo, sizeof sz);
+    if (sz < sizeof(DWORD) * 4 || !tt_mem_readable(pCertSelectInfo, sz))
+        return fail(ERROR_INVALID_PARAMETER);
+    return fail(ERROR_CANCELLED_);
+}
+
+static WINAPI BOOL tt_CertSelectCertificateA(void *pCertSelectInfo)
+{
+    return tt_CertSelectCertificateW(pCertSelectInfo);
+}
+
+static WINAPI BOOL tt_CertConfigureTrustW(void *pConfigInfo)
+{
+    if (pConfigInfo && !tt_mem_readable(pConfigInfo, sizeof(DWORD)))
+        return fail(ERROR_INVALID_PARAMETER);
+    return fail(ERROR_CANCELLED_);
+}
+
+static WINAPI BOOL tt_CertConfigureTrustA(void *pConfigInfo)
+{
+    return tt_CertConfigureTrustW(pConfigInfo);
+}
+
+static WINAPI LONG tt_CertModifyCertificatesToTrust(int cCertStore, void *rgCerts, const char *szPurpose,
+                                                    HWND hwnd, void *hcertstoreTrust)
+{
+    (void)szPurpose; (void)hwnd; (void)hcertstoreTrust;
+    if (cCertStore < 0) return (LONG)E_INVALIDARG_;
+    if (cCertStore == 0) return 0; /* S_OK */
+    if (!rgCerts || !tt_mem_readable(rgCerts, (size_t)cCertStore * sizeof(void *)))
+        return (LONG)E_INVALIDARG_;
+    return (LONG)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
+}
+
+static WINAPI BOOL tt_EncodeAttrSequence(DWORD dwCertEncodingType, const char *lpszStructType,
+                                         const void *pvStructInfo, BYTE *pbEncoded, DWORD *pcbEncoded)
+{
+    (void)dwCertEncodingType; (void)lpszStructType;
+    if (!pvStructInfo || !pcbEncoded || !tt_mem_writable(pcbEncoded, sizeof *pcbEncoded))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (pbEncoded && *pcbEncoded && !tt_mem_writable(pbEncoded, *pcbEncoded))
+        return fail(ERROR_INVALID_PARAMETER);
+    /* Minimal empty DER SEQUENCE: 0x30 0x00 */
+    static const BYTE empty_seq[2] = { 0x30, 0x00 };
+    if (!pbEncoded) { *pcbEncoded = 2; return TRUE; }
+    if (*pcbEncoded < 2) { *pcbEncoded = 2; return fail(ERROR_MORE_DATA); }
+    memcpy(pbEncoded, empty_seq, 2);
+    *pcbEncoded = 2;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DecodeAttrSequence(DWORD dwCertEncodingType, const char *lpszStructType,
+                                         const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+                                         void *pvStructInfo, DWORD *pcbStructInfo)
+{
+    (void)dwCertEncodingType; (void)lpszStructType; (void)dwFlags;
+    if (!pbEncoded || !cbEncoded || !tt_mem_readable(pbEncoded, cbEncoded) ||
+        !pcbStructInfo || !tt_mem_writable(pcbStructInfo, sizeof *pcbStructInfo))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (pbEncoded[0] != 0x30) return fail(E_ASN1_BADTAG);
+    DWORD need = sizeof(DWORD) + sizeof(void *);
+    if (!pvStructInfo) { *pcbStructInfo = need; return TRUE; }
+    if (*pcbStructInfo < need) { *pcbStructInfo = need; return fail(ERROR_MORE_DATA); }
+    if (!tt_mem_writable(pvStructInfo, need)) return fail(ERROR_INVALID_PARAMETER);
+    memset(pvStructInfo, 0, need);
+    *pcbStructInfo = need;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EncodeRecipientID(DWORD dwCertEncodingType, const char *lpszStructType,
+                                        const void *pvStructInfo, BYTE *pbEncoded, DWORD *pcbEncoded)
+{
+    return tt_EncodeAttrSequence(dwCertEncodingType, lpszStructType, pvStructInfo, pbEncoded, pcbEncoded);
+}
+
+static WINAPI BOOL tt_DecodeRecipientID(DWORD dwCertEncodingType, const char *lpszStructType,
+                                        const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+                                        void *pvStructInfo, DWORD *pcbStructInfo)
+{
+    return tt_DecodeAttrSequence(dwCertEncodingType, lpszStructType, pbEncoded, cbEncoded, dwFlags, pvStructInfo, pcbStructInfo);
+}
+
+static WINAPI BOOL tt_FormatPKIXEmailProtection(DWORD dwCertEncodingType, DWORD dwFormatType, DWORD dwFormatStrType,
+                                                void *pFormatStruct, const char *lpszStructType, const BYTE *pbEncoded,
+                                                DWORD cbEncoded, void *pbFormat, DWORD *pcbFormat)
+{
+    (void)dwCertEncodingType; (void)dwFormatType; (void)dwFormatStrType;
+    (void)pFormatStruct; (void)lpszStructType;
+    if (!pbEncoded || !cbEncoded || !pcbFormat || !tt_mem_readable(pbEncoded, cbEncoded) ||
+        !tt_mem_writable(pcbFormat, sizeof *pcbFormat))
+        return fail(E_INVALIDARG_);
+    static const char16_t txt[] = u"Secure Email";
+    DWORD need = (DWORD)sizeof(txt);
+    if (!pbFormat) { *pcbFormat = need; return TRUE; }
+    if (*pcbFormat < need) { *pcbFormat = need; return fail(ERROR_MORE_DATA); }
+    if (!tt_mem_writable(pbFormat, need)) return fail(E_INVALIDARG_);
+    memcpy(pbFormat, txt, need);
+    *pcbFormat = need;
+    return TRUE;
+}
+
 TT_EXPORTS("cryptdlg", cryptdlg,
     TT_X(GetFriendlyNameOfCertA), TT_X(GetFriendlyNameOfCertW),
     TT_X(CertViewPropertiesA), TT_X(CertViewPropertiesW),
+    TT_X(CertSelectCertificateA), TT_X(CertSelectCertificateW),
+    TT_X(CertConfigureTrustA), TT_X(CertConfigureTrustW),
+    TT_X(CertModifyCertificatesToTrust),
     TT_X(CertTrustInit), TT_X(CertTrustCertPolicy), TT_X(CertTrustFinalPolicy), TT_X(CertTrustCleanup),
-    TT_X(FormatVerisignExtension))
+    TT_X(EncodeAttrSequence), TT_X(DecodeAttrSequence),
+    TT_X(EncodeRecipientID), TT_X(DecodeRecipientID),
+    TT_X(FormatVerisignExtension), TT_X(FormatPKIXEmailProtection))
