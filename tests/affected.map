@@ -422,3 +422,4 @@ tests/vk_keyed_mutex_xproc_503.c ^vk_keyed_mutex_xproc_503\b
 tests/realgame_run15_507.c ^realgame_run15_507\b
 tests/kmt_keyed_mutex_shm_506.c ^kmt_keyed_mutex_shm_506\b
 tests/keyed_event_probe_508.c ^keyed_event_probe_508\b
+tests/seh_noaccess_unwind_509.c ^seh_noaccess_unwind_509\b

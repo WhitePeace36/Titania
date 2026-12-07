@@ -51,7 +51,9 @@ extern char tt___chkstk_u1[], tt___chkstk_u2[], tt___chkstk_u3[], tt___chkstk_en
 static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
 {
     tt_thread *t = tt_current();
-    if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, *(uintptr_t *)((char *)buf + 0x10));   /* the saved Rsp */
+    size_t saved_rsp = 0;
+    if ((t->sock_pins || (t->sio & 3)) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp))
+        tt_sock_unwound(t, saved_rsp);   /* the saved Rsp */
     tt_longjmp_raw(buf, v);
 }
 
@@ -129,8 +131,11 @@ static RUNTIME_FUNCTION *search_dyn_table(const dyn_table *d, DWORD n, DWORD rva
 {
     if (!d->table || !n) return NULL;
     if (!d->unsorted) return search_table(d->table, n, rva);
-    for (DWORD i = 0; i < n; i++)
-        if (rva >= d->table[i].BeginAddress && rva < d->table[i].EndAddress) return &d->table[i];
+    for (DWORD i = 0; i < n; i++) {
+        uint32_t beg = 0, end = 0;
+        if (!tt_peek_u32(&d->table[i].BeginAddress, &beg) || !tt_peek_u32(&d->table[i].EndAddress, &end)) return NULL;
+        if (rva >= beg && rva < end) return &d->table[i];
+    }
     return NULL;
 }
 
@@ -178,12 +183,18 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
         RUNTIME_FUNCTION *f = module_pdata(m, &tab, &ntab) ? search_table(tab, ntab, (DWORD)(pc - mod_base)) : NULL;
-        for (int hops = 0; f && (f->UnwindData & 1) && hops < 32; hops++) {
-            DWORD rva = f->UnwindData & ~1u;
+        for (int hops = 0; f && hops < 32; hops++) {
+            uint32_t uw = 0;
+            if (!tt_peek_u32(&f->UnwindData, &uw)) { f = NULL; break; }
+            if (!(uw & 1u)) break;
+            DWORD rva = uw & ~1u;
             if (rva > m->size || m->size - rva < sizeof(RUNTIME_FUNCTION)) { f = NULL; break; }
             f = (RUNTIME_FUNCTION *)(mod_base + rva);
         }
-        if (f && (f->UnwindData & 1)) f = NULL;
+        if (f) {
+            uint32_t uw = 0;
+            if (!tt_peek_u32(&f->UnwindData, &uw) || (uw & 1u)) f = NULL;
+        }
         return f;
     };
     RUNTIME_FUNCTION *fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
@@ -215,9 +226,16 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
                 if (fe) { *base = cbs[i].base; break; }
             }
         }
-        for (int hops = 0; fe && (fe->UnwindData & 1) && hops < 32; hops++)
-            fe = (RUNTIME_FUNCTION *)(*base + (fe->UnwindData & ~1u));
-        if (fe && (fe->UnwindData & 1)) fe = NULL;
+        for (int hops = 0; fe && hops < 32; hops++) {
+            uint32_t uw = 0;
+            if (!tt_peek_u32(&fe->UnwindData, &uw)) { fe = NULL; break; }
+            if (!(uw & 1u)) break;
+            fe = (RUNTIME_FUNCTION *)(*base + (uw & ~1u));
+        }
+        if (fe) {
+            uint32_t uw = 0;
+            if (!tt_peek_u32(&fe->UnwindData, &uw) || (uw & 1u)) fe = NULL;
+        }
     }
     return fe;
 }
@@ -283,8 +301,10 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
 static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
 {
     (void)hist; bool k;
-    *base = 0;
-    return lookup_entry(pc, base, &k);
+    DWORD64 b = 0;
+    RUNTIME_FUNCTION *fe = lookup_entry(pc, &b, &k);
+    if (base) *base = b;
+    return fe;
 }
 
 static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD64 base)
@@ -294,21 +314,28 @@ static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD
     if (!d) return FALSE;
     d->table = t; d->count = n; d->base = base;
     DWORD min_begin = 0, max_end = 0;
+    DWORD prev_begin = 0, prev_end = 0;
     bool has_range = false, unsorted = false;
     for (DWORD i = 0; i < n; i++) {
-        if (i > 0 && (t[i].BeginAddress < t[i - 1].BeginAddress || t[i].BeginAddress < t[i - 1].EndAddress))
+        uint32_t beg = 0, end = 0;
+        if (!tt_peek_u32(&t[i].BeginAddress, &beg) || !tt_peek_u32(&t[i].EndAddress, &end)) {
+            free(d);
+            return FALSE;
+        }
+        if (i > 0 && (beg < prev_begin || beg < prev_end))
             unsorted = true;
-        if (t[i].EndAddress <= t[i].BeginAddress) {
+        prev_begin = beg; prev_end = end;
+        if (end <= beg) {
             unsorted = true;
             continue;
         }
         if (!has_range) {
-            min_begin = t[i].BeginAddress;
-            max_end = t[i].EndAddress;
+            min_begin = beg;
+            max_end = end;
             has_range = true;
         } else {
-            if (t[i].BeginAddress < min_begin) min_begin = t[i].BeginAddress;
-            if (t[i].EndAddress > max_end) max_end = t[i].EndAddress;
+            if (beg < min_begin) min_begin = beg;
+            if (end > max_end) max_end = end;
         }
     }
     d->start = has_range ? base + min_begin : base;
@@ -376,12 +403,40 @@ static WINAPI void tt_RtlDeleteGrowableFunctionTable(void *h)
 typedef union { struct { BYTE CodeOffset; BYTE UnwindOp : 4; BYTE OpInfo : 4; }; USHORT FrameOffset; } UNWIND_CODE;
 typedef struct { BYTE Version : 3; BYTE Flags : 5; BYTE SizeOfProlog; BYTE CountOfCodes; BYTE FrameRegister : 4; BYTE FrameOffset : 4; UNWIND_CODE codes[]; } UNWIND_INFO;
 
+static inline bool peek_u64(const void *a, DWORD64 *out)
+{
+    int64_t v = 0;
+    if (!tt_peek_i64(a, &v)) return false;
+    *out = (DWORD64)v;
+    return true;
+}
+static inline bool peek_rf(const RUNTIME_FUNCTION *p, RUNTIME_FUNCTION *out)
+{
+    return p && tt_peek_u32(&p->BeginAddress, &out->BeginAddress) &&
+                tt_peek_u32(&p->EndAddress, &out->EndAddress) &&
+                tt_peek_u32(&p->UnwindData, &out->UnwindData);
+}
+
 static DWORD64 *int_reg(CONTEXT *c, int r) { return &c->Rax + r; }   /* Rax..R15 are consecutive in register-number order */
 /* KNONVOLATILE_CONTEXT_POINTERS: where each restored register was saved (CoreCLR's stack walker
  * uses them to restore a parent frame's registers when it resumes after a catch) */
 struct ctx_ptrs { M128A *FloatingContext[16]; DWORD64 *IntegerContext[16]; };
-static void restore_int(CONTEXT *c, ctx_ptrs *p, int r, DWORD64 *at) { *int_reg(c, r) = *at; if (p) p->IntegerContext[r] = at; }
-static void restore_xmm(CONTEXT *c, ctx_ptrs *p, int r, void *at) { memcpy(&c->FltSave.XmmRegisters[r], at, 16); if (p) p->FloatingContext[r] = (M128A *)at; }
+static bool restore_int(CONTEXT *c, ctx_ptrs *p, int r, DWORD64 *at)
+{
+    DWORD64 v = 0;
+    if (!peek_u64(at, &v)) return false;
+    *int_reg(c, r) = v;
+    if (p) p->IntegerContext[r] = at;
+    return true;
+}
+static bool restore_xmm(CONTEXT *c, ctx_ptrs *p, int r, void *at)
+{
+    DWORD64 tmp[2] = { 0, 0 };
+    if (!peek_u64(at, &tmp[0]) || !peek_u64((const uint8_t *)at + 8, &tmp[1])) return false;
+    memcpy(&c->FltSave.XmmRegisters[r], tmp, 16);
+    if (p) p->FloatingContext[r] = (M128A *)at;
+    return true;
+}
 
 static int opcode_slots(UNWIND_CODE c)
 {
@@ -395,29 +450,52 @@ static int opcode_slots(UNWIND_CODE c)
 }
 
 /* Epilogs (x64 ABI): "add rsp, imm" or "lea rsp, [reg+disp]" (REX.W), then pops, then ret or a
- * jmp (tail call / shared epilog). A pc inside one is unwound by executing the rest of it. */
-static bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION *fe)
+ * jmp (tail call / shared epilog). A pc inside one is unwound by executing the rest of it.
+ * Every guest code read uses tt_peek_* so PAGE_NOACCESS / on-demand decrypted code pages never fault in host code. */
+static bool in_epilog(const uint8_t *pc, DWORD64 base, DWORD fe_beg, DWORD fe_end)
 {
-    if ((pc[0] & 0xF8) == 0x48) {
-        if (pc[1] == 0x81 && pc[0] == 0x48 && pc[2] == 0xC4) pc += 7;          /* add rsp, imm32 */
-        else if (pc[1] == 0x83 && pc[0] == 0x48 && pc[2] == 0xC4) pc += 4;     /* add rsp, imm8 */
-        else if (pc[1] == 0x8D) {                                               /* lea rsp, [reg+disp] */
-            if ((pc[0] & 0x06) || ((pc[2] >> 3) & 7) != 4 || (pc[2] & 7) == 4) return false;
-            if ((pc[2] >> 6) == 1) pc += 4;
-            else if ((pc[2] >> 6) == 2) pc += 7;
+    uint8_t b0 = 0, b1 = 0, b2 = 0;
+    if (!tt_peek_u8(pc, &b0)) return false;
+    if ((b0 & 0xF8) == 0x48) {
+        if (!tt_peek_u8(pc + 1, &b1)) return false;
+        if ((b1 == 0x81 || b1 == 0x83) && b0 == 0x48) {
+            if (!tt_peek_u8(pc + 2, &b2)) return false;
+            if (b2 == 0xC4) pc += (b1 == 0x81) ? 7 : 4;                         /* add rsp, imm32 / imm8 */
+        } else if (b1 == 0x8D) {                                                /* lea rsp, [reg+disp] */
+            if (!tt_peek_u8(pc + 2, &b2)) return false;
+            if ((b0 & 0x06) || ((b2 >> 3) & 7) != 4 || (b2 & 7) == 4) return false;
+            if ((b2 >> 6) == 1) pc += 4;
+            else if ((b2 >> 6) == 2) pc += 7;
             else return false;
         }
     }
     for (int guard = 0; guard < 64; guard++) {
-        if ((*pc & 0xF0) == 0x40) pc++;                                         /* REX */
-        switch (*pc) {
+        uint8_t op = 0;
+        if (!tt_peek_u8(pc, &op)) return false;
+        if ((op & 0xF0) == 0x40) {                                              /* REX */
+            pc++;
+            if (!tt_peek_u8(pc, &op)) return false;
+        }
+        switch (op) {
         case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: pc++; continue;   /* pop */
         case 0xC2: case 0xC3: return true;                                      /* ret */
-        case 0xF3: return pc[1] == 0xC3;                                        /* rep ret */
+        case 0xF3: {
+            uint8_t nxt = 0;
+            return tt_peek_u8(pc + 1, &nxt) && nxt == 0xC3;                     /* rep ret */
+        }
         case 0xE9: case 0xEB: {                                                 /* jmp: inside the function means a shared epilog */
-            const uint8_t *t = *pc == 0xE9 ? pc + 5 + *(const int32_t *)(pc + 1) : pc + 2 + (int8_t)pc[1];
+            const uint8_t *t;
+            if (op == 0xE9) {
+                uint32_t rel = 0;
+                if (!tt_peek_u32(pc + 1, &rel)) return false;
+                t = pc + 5 + (int32_t)rel;
+            } else {
+                uint8_t rel8 = 0;
+                if (!tt_peek_u8(pc + 1, &rel8)) return false;
+                t = pc + 2 + (int8_t)rel8;
+            }
             DWORD64 rva = (DWORD64)t - base;
-            if (rva >= fe->BeginAddress && rva < fe->EndAddress) { pc = t; continue; }
+            if (rva >= fe_beg && rva < fe_end) { pc = t; continue; }
             return true;                                                        /* a tail call ends the epilog */
         }
         default: return false;
@@ -425,100 +503,212 @@ static bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION *f
     }
     return false;
 }
-static void run_epilog(const uint8_t *pc, CONTEXT *ctx, DWORD64 base, const RUNTIME_FUNCTION *fe, ctx_ptrs *ptrs)
+static bool run_epilog(const uint8_t *pc, CONTEXT *ctx, DWORD64 base, DWORD fe_beg, DWORD fe_end, ctx_ptrs *ptrs)
 {
     for (int guard = 0; guard < 64; guard++) {
         BYTE rex = 0;
-        if ((*pc & 0xF0) == 0x40) rex = *pc++ & 0x0F;
-        switch (*pc) {
-        case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
-            restore_int(ctx, ptrs, (*pc - 0x58) + (rex & 1) * 8, (DWORD64 *)ctx->Rsp); ctx->Rsp += 8; pc++; continue;
-        case 0x81: ctx->Rsp += *(const int32_t *)(pc + 2); pc += 6; continue;
-        case 0x83: ctx->Rsp += (int8_t)pc[2]; pc += 3; continue;
-        case 0x8D:
-            if ((pc[1] >> 6) == 1) { ctx->Rsp = *int_reg(ctx, (pc[1] & 7) + (rex & 1) * 8) + (int8_t)pc[2]; pc += 3; }
-            else { ctx->Rsp = *int_reg(ctx, (pc[1] & 7) + (rex & 1) * 8) + *(const int32_t *)(pc + 2); pc += 6; }
-            continue;
-        case 0xC2: ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8 + *(const uint16_t *)(pc + 1); return;
-        case 0xC3: case 0xF3: ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; return;
-        case 0xE9: case 0xEB: {
-            const uint8_t *t = *pc == 0xE9 ? pc + 5 + *(const int32_t *)(pc + 1) : pc + 2 + (int8_t)pc[1];
-            DWORD64 rva = (DWORD64)t - base;
-            if (rva >= fe->BeginAddress && rva < fe->EndAddress) { pc = t; continue; }   /* a shared epilog */
-            ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8;   /* a tail call: our frame is gone, unwind like ret */
-            return;
+        uint8_t op = 0;
+        if (!tt_peek_u8(pc, &op)) return false;
+        if ((op & 0xF0) == 0x40) {
+            rex = op & 0x0F;
+            pc++;
+            if (!tt_peek_u8(pc, &op)) return false;
         }
-        default: return;
+        switch (op) {
+        case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+            if (!restore_int(ctx, ptrs, (op - 0x58) + (rex & 1) * 8, (DWORD64 *)ctx->Rsp)) return false;
+            ctx->Rsp += 8; pc++; continue;
+        case 0x81: {
+            uint32_t imm = 0;
+            if (!tt_peek_u32(pc + 2, &imm)) return false;
+            ctx->Rsp += (int32_t)imm; pc += 6; continue;
+        }
+        case 0x83: {
+            uint8_t imm = 0;
+            if (!tt_peek_u8(pc + 2, &imm)) return false;
+            ctx->Rsp += (int8_t)imm; pc += 3; continue;
+        }
+        case 0x8D: {
+            uint8_t modrm = 0;
+            if (!tt_peek_u8(pc + 1, &modrm)) return false;
+            if ((modrm >> 6) == 1) {
+                uint8_t disp8 = 0;
+                if (!tt_peek_u8(pc + 2, &disp8)) return false;
+                ctx->Rsp = *int_reg(ctx, (modrm & 7) + (rex & 1) * 8) + (int8_t)disp8; pc += 3;
+            } else {
+                uint32_t disp32 = 0;
+                if (!tt_peek_u32(pc + 2, &disp32)) return false;
+                ctx->Rsp = *int_reg(ctx, (modrm & 7) + (rex & 1) * 8) + (int32_t)disp32; pc += 6;
+            }
+            continue;
+        }
+        case 0xC2: {
+            DWORD64 rip = 0;
+            uint16_t imm16 = 0;
+            if (!peek_u64((const void *)ctx->Rsp, &rip) || !tt_peek_u16(pc + 1, &imm16)) return false;
+            ctx->Rip = rip; ctx->Rsp += 8 + imm16; return true;
+        }
+        case 0xC3: case 0xF3: {
+            DWORD64 rip = 0;
+            if (!peek_u64((const void *)ctx->Rsp, &rip)) return false;
+            ctx->Rip = rip; ctx->Rsp += 8; return true;
+        }
+        case 0xE9: case 0xEB: {
+            const uint8_t *t;
+            if (op == 0xE9) {
+                uint32_t rel = 0;
+                if (!tt_peek_u32(pc + 1, &rel)) return false;
+                t = pc + 5 + (int32_t)rel;
+            } else {
+                uint8_t rel8 = 0;
+                if (!tt_peek_u8(pc + 1, &rel8)) return false;
+                t = pc + 2 + (int8_t)rel8;
+            }
+            DWORD64 rva = (DWORD64)t - base;
+            if (rva >= fe_beg && rva < fe_end) { pc = t; continue; }   /* a shared epilog */
+            DWORD64 rip = 0;
+            if (!peek_u64((const void *)ctx->Rsp, &rip)) return false;
+            ctx->Rip = rip; ctx->Rsp += 8;   /* a tail call: our frame is gone, unwind like ret */
+            return true;
+        }
+        default: return false;
         }
     }
+    return false;
 }
 
-static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL, bool *out_mach_frame = NULL)
+static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL, bool *out_mach_frame = NULL, bool *out_ok = NULL)
 {
-    UNWIND_INFO *info;
-    DWORD64 frame = ctx->Rsp;
-    bool mach_frame = false, chained = false;
-    *data = NULL;
-    *frame_ret = ctx->Rsp;
+    if (out_ok) *out_ok = false;
+    if (data) *data = NULL;
     if (out_mach_frame) *out_mach_frame = false;
-    for (;;) {
-        info = (UNWIND_INFO *)(base + fe->UnwindData);
+    if (!ctx) { if (frame_ret) *frame_ret = 0; return NULL; }
+    DWORD64 frame = ctx->Rsp;
+    if (frame_ret) *frame_ret = frame;
+    RUNTIME_FUNCTION cur_fe = {};
+    if (!peek_rf(fe, &cur_fe)) return NULL;
+    bool mach_frame = false, chained = false;
+    const uint8_t *info_ptr = NULL;
+    uint8_t flags = 0, prolog = 0, ncodes = 0;
+    for (int chain = 0; ; chain++) {
+        if (chain >= 64) return NULL;   /* cap cyclic UNW_FLAG_CHAININFO chains */
+        for (int hops = 0; (cur_fe.UnwindData & 1u) && hops < 32; hops++) {
+            const RUNTIME_FUNCTION *ind = (const RUNTIME_FUNCTION *)(base + (cur_fe.UnwindData & ~1u));
+            if (!peek_rf(ind, &cur_fe)) return NULL;
+        }
+        if (cur_fe.UnwindData & 1u) return NULL;
+        info_ptr = (const uint8_t *)(base + cur_fe.UnwindData);
+        uint32_t hdr_raw = 0;
+        if (!tt_peek_u32(info_ptr, &hdr_raw)) return NULL;
+        uint8_t version = (uint8_t)(hdr_raw & 7u);
+        flags = (uint8_t)((hdr_raw >> 3) & 0x1Fu);
+        prolog = (uint8_t)((hdr_raw >> 8) & 0xFFu);
+        ncodes = (uint8_t)((hdr_raw >> 16) & 0xFFu);
+        uint8_t frame_reg = (uint8_t)((hdr_raw >> 24) & 0x0Fu);
+        uint8_t frame_off = (uint8_t)((hdr_raw >> 28) & 0x0Fu);
         /* in chained entries the pc is past their prolog: every code has been executed;
          * frame and *frame_ret track the current RSP when no FrameRegister is established */
         frame = ctx->Rsp;
-        *frame_ret = frame;
-        DWORD64 off = chained ? ~(DWORD64)0 : pc - base - fe->BeginAddress;
-        if (info->Version != 1 && info->Version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
-        if (info->FrameRegister) {
+        if (frame_ret) *frame_ret = frame;
+        DWORD64 off = chained ? ~(DWORD64)0 : pc - base - cur_fe.BeginAddress;
+        if (version != 1 && version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", version, (unsigned long long)pc); return NULL; }
+        UNWIND_CODE codes[256];
+        for (int i = 0; i < (int)ncodes; i++) {
+            uint16_t slot = 0;
+            if (!tt_peek_u16(info_ptr + 4 + (size_t)i * 2, &slot)) return NULL;
+            codes[i].FrameOffset = slot;
+        }
+        if (frame_reg) {
             /* is the frame register already established at this pc? (otherwise the frame is RSP) */
-            bool set = off >= info->SizeOfProlog;
+            bool set = off >= prolog;
             if (!set)
-                for (int i = 0; i < info->CountOfCodes; i += opcode_slots(info->codes[i]))
-                    if (info->codes[i].UnwindOp == 3 && off >= info->codes[i].CodeOffset) { set = true; break; }
-            if (set) { frame = *int_reg(ctx, info->FrameRegister) - info->FrameOffset * 16; *frame_ret = frame; }
+                for (int i = 0; i < (int)ncodes; i += opcode_slots(codes[i]))
+                    if (codes[i].UnwindOp == 3 && off >= codes[i].CodeOffset) { set = true; break; }
+            if (set) { frame = *int_reg(ctx, frame_reg) - frame_off * 16; if (frame_ret) *frame_ret = frame; }
         }
         /* an epilog of the primary function: finish it instead of reversing the prolog */
-        if (!chained && off >= info->SizeOfProlog && in_epilog((const uint8_t *)pc, base, fe)) {
-            run_epilog((const uint8_t *)pc, ctx, base, fe, ptrs);
+        if (!chained && off >= prolog && in_epilog((const uint8_t *)pc, base, cur_fe.BeginAddress, cur_fe.EndAddress)) {
+            bool ok = run_epilog((const uint8_t *)pc, ctx, base, cur_fe.BeginAddress, cur_fe.EndAddress, ptrs);
+            if (out_ok) *out_ok = ok;
             return NULL;
         }
-        for (int i = 0; i < info->CountOfCodes; i += opcode_slots(info->codes[i])) {
-            UNWIND_CODE c = info->codes[i];
-            if (off < info->SizeOfProlog && off < c.CodeOffset) continue;   /* not executed yet */
+        for (int i = 0; i < (int)ncodes; i += opcode_slots(codes[i])) {
+            UNWIND_CODE c = codes[i];
+            if (off < prolog && off < c.CodeOffset) continue;   /* not executed yet */
             switch (c.UnwindOp) {
-            case 0: restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)ctx->Rsp); ctx->Rsp += 8; break;
-            case 1: ctx->Rsp += c.OpInfo ? *(DWORD *)&info->codes[i + 1] : (DWORD)info->codes[i + 1].FrameOffset * 8; break;
+            case 0:
+                if (!restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)ctx->Rsp)) return NULL;
+                ctx->Rsp += 8;
+                break;
+            case 1:
+                if (c.OpInfo) {
+                    if (i + 2 >= (int)ncodes) return NULL;
+                    DWORD sz = 0; memcpy(&sz, &codes[i + 1], 4);
+                    ctx->Rsp += sz;
+                } else {
+                    if (i + 1 >= (int)ncodes) return NULL;
+                    ctx->Rsp += (DWORD)codes[i + 1].FrameOffset * 8;
+                }
+                break;
             case 2: ctx->Rsp += (c.OpInfo + 1) * 8; break;
             case 3: ctx->Rsp = frame; break;
-            case 4: restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + info->codes[i + 1].FrameOffset * 8)); break;
-            case 5: restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + *(DWORD *)&info->codes[i + 1])); break;
-            case 8: restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + info->codes[i + 1].FrameOffset * 16)); break;
-            case 9: restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + *(DWORD *)&info->codes[i + 1])); break;
+            case 4:
+                if (i + 1 >= (int)ncodes) return NULL;
+                if (!restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + codes[i + 1].FrameOffset * 8))) return NULL;
+                break;
+            case 5: {
+                if (i + 2 >= (int)ncodes) return NULL;
+                DWORD off32 = 0; memcpy(&off32, &codes[i + 1], 4);
+                if (!restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + off32))) return NULL;
+                break;
+            }
+            case 8:
+                if (i + 1 >= (int)ncodes) return NULL;
+                if (!restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + codes[i + 1].FrameOffset * 16))) return NULL;
+                break;
+            case 9: {
+                if (i + 2 >= (int)ncodes) return NULL;
+                DWORD off32 = 0; memcpy(&off32, &codes[i + 1], 4);
+                if (!restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + off32))) return NULL;
+                break;
+            }
             case 10: mach_frame = true; if (c.OpInfo) ctx->Rsp += 8; break;   /* PUSH_MACHFRAME */
             case 6: break;
             default: tt_log("unwind: unknown opcode %d\n", c.UnwindOp); break;
             }
         }
-        if (!(info->Flags & UNW_FLAG_CHAININFO)) break;
-        fe = (RUNTIME_FUNCTION *)&info->codes[(info->CountOfCodes + 1) & ~1];
+        if (!(flags & UNW_FLAG_CHAININFO)) break;
+        const RUNTIME_FUNCTION *chain_fe = (const RUNTIME_FUNCTION *)(info_ptr + 4 + ((size_t)(ncodes + 1) & ~1u) * 2);
+        if (!peek_rf(chain_fe, &cur_fe)) return NULL;
         chained = true;
     }
     if (out_mach_frame) *out_mach_frame = mach_frame;
     if (mach_frame) {
-        ctx->Rip = *(DWORD64 *)ctx->Rsp;
-        ctx->Rsp = *(DWORD64 *)(ctx->Rsp + 24);
+        DWORD64 new_rip = 0, new_rsp = 0;
+        if (!peek_u64((const void *)ctx->Rsp, &new_rip) || !peek_u64((const void *)(ctx->Rsp + 24), &new_rsp))
+            return NULL;
+        ctx->Rip = new_rip;
+        ctx->Rsp = new_rsp;
     } else {
-        ctx->Rip = *(DWORD64 *)ctx->Rsp;
+        DWORD64 new_rip = 0;
+        if (!peek_u64((const void *)ctx->Rsp, &new_rip)) return NULL;
+        ctx->Rip = new_rip;
         ctx->Rsp += 8;
     }
-    if (!(info->Flags & type)) return NULL;
+    if (out_ok) *out_ok = true;
+    if (!(flags & type)) return NULL;
     if (!chained) {
-        DWORD64 off = pc - base - fe->BeginAddress;
-        if (off < info->SizeOfProlog) return NULL;
+        DWORD64 off = pc - base - cur_fe.BeginAddress;
+        if (off < prolog) return NULL;
     }
-    DWORD *h = (DWORD *)&info->codes[(info->CountOfCodes + 1) & ~1];
-    *data = h + 1;
-    return (PEXCEPTION_ROUTINE)(base + *h);
+    const DWORD *h = (const DWORD *)(info_ptr + 4 + ((size_t)(ncodes + 1) & ~1u) * 2);
+    uint32_t h_rva = 0;
+    if (!tt_peek_u32(h, &h_rva)) {
+        if (out_ok) *out_ok = false;
+        return NULL;
+    }
+    if (data) *data = (void *)(h + 1);
+    return (PEXCEPTION_ROUTINE)(base + h_rva);
 }
 
 static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
@@ -604,8 +794,11 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
     if (!fe && (!stack_ok(ctx->Rsp) || !tt_peek_word((const size_t *)ctx->Rsp, &ret) || !ret)) return false;
     *out = *ctx;
     dc->ControlPc = pc; dc->ImageBase = base; dc->FunctionEntry = fe; dc->LanguageHandler = NULL; dc->HandlerData = NULL;
-    if (fe) dc->LanguageHandler = virtual_unwind(type, base, pc, fe, out, &dc->HandlerData, &dc->EstablisherFrame);
-    else { dc->EstablisherFrame = ctx->Rsp; out->Rip = ret; out->Rsp += 8; }   /* leaf */
+    if (fe) {
+        bool ok = false;
+        dc->LanguageHandler = virtual_unwind(type, base, pc, fe, out, &dc->HandlerData, &dc->EstablisherFrame, NULL, NULL, &ok);
+        if (!ok) return false;
+    } else { dc->EstablisherFrame = ctx->Rsp; out->Rip = ret; out->Rsp += 8; }   /* leaf */
     return true;
 }
 
@@ -1031,7 +1224,8 @@ static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 
          * guest callback: it holds uninitialized stack bytes or spilled arguments, never an enclosing
          * program frame's return address (which lies above that host function's frame). */
         for (DWORD64 a = (rsp & ~7ull) + 0x20; a < scan_end; a += 8) {
-            DWORD64 v = *(const DWORD64 *)a;
+            DWORD64 v = 0;
+            if (!peek_u64((const void *)a, &v)) return nullptr;
             if (program_return(v) && after_call(v)) {
                 static int logged;
                 if (!logged++) tt_log("tt_seh_guard: exception %#x passes program frames above an API call: not caught\n", rec->ExceptionCode);
@@ -1218,8 +1412,13 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                  * Framework's stubs that a managed fault is redirected through do this to put the faulting frame,
                  * with its registers, back on the walk (bug: the disposition was reported as invalid and the walk
                  * went on through the stub's own frames, so the catch resumed with the stub's registers). */
+                if (!dc.ContextRecord) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
                 next = *dc.ContextRecord;
-                if (dc.FunctionEntry) { void *hd; DWORD64 fr; virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr); }
+                if (dc.FunctionEntry) {
+                    void *hd; DWORD64 fr; bool ok = false;
+                    virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr, NULL, NULL, &ok);
+                    if (!ok) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+                }
                 else if (tt_peek_word((const size_t *)next.Rsp, (size_t *)&next.Rip)) next.Rsp += 8;   /* a leaf */
                 else { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }   /* (bug: the walk went on from the named frame's own context) */
                 /* the jump may leave nested dispatches below the named frame: their contexts are gone, as RtlRestoreContext
@@ -1351,8 +1550,14 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                 void *hd = NULL;
                 /* the handler's EstablisherFrame stays, as Windows' RtlUnwindEx keeps it (bug: the unwound one replaced it) */
                 DWORD64 fr;
-                if (dc.FunctionEntry) virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr);
-                else {
+                if (dc.FunctionEntry) {
+                    bool ok = false;
+                    virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr, NULL, NULL, &ok);
+                    if (!ok) {
+                        tt_log("RtlUnwindEx: collided frame unwind failed at pc %#llx rsp %#llx\n", (unsigned long long)dc.ControlPc, (unsigned long long)cur.Rsp);
+                        tt_exit_process((int)0xC0000028 /* STATUS_BAD_STACK */);
+                    }
+                } else {
                     size_t ret;
                     if (!tt_peek_word((const size_t *)cur.Rsp, &ret)) {   /* (bug: the unwind ended at the target with these registers) */
                         tt_log("RtlUnwindEx: collided frame's stack %#llx is not readable\n", (unsigned long long)cur.Rsp);
@@ -1400,32 +1605,47 @@ extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame); 
 static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
+    DWORD count = 0;
+    if (!t || !tt_peek_u32(&t->Count, &count)) return ExceptionContinueSearch;
     DWORD64 base = dc->ImageBase, pc = dc->ControlPc - base;
     if (tt_debug > 1) {
-        tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, t->Count, dc->ScopeIndex);
-        for (DWORD i = 0; i < t->Count; i++) tt_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, t->ScopeRecord[i].BeginAddress, t->ScopeRecord[i].EndAddress, t->ScopeRecord[i].HandlerAddress, t->ScopeRecord[i].JumpTarget);
+        tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, count, dc->ScopeIndex);
+        for (DWORD i = 0; i < count; i++) {
+            DWORD beg = 0, end = 0, hnd = 0, jmp = 0;
+            if (!tt_peek_u32(&t->ScopeRecord[i].BeginAddress, &beg) || !tt_peek_u32(&t->ScopeRecord[i].EndAddress, &end) ||
+                !tt_peek_u32(&t->ScopeRecord[i].HandlerAddress, &hnd) || !tt_peek_u32(&t->ScopeRecord[i].JumpTarget, &jmp)) break;
+            tt_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, beg, end, hnd, jmp);
+        }
     }
     tt_cxx_check_marks(rec, (ULONG64)frame);
     if (rec->ExceptionFlags & EXCEPTION_UNWIND) {
         DWORD64 target = dc->TargetIp - base;
-        for (DWORD i = dc->ScopeIndex; i < t->Count; i++) {
-            if (pc < t->ScopeRecord[i].BeginAddress || pc >= t->ScopeRecord[i].EndAddress) continue;
-            if (t->ScopeRecord[i].JumpTarget) {
-                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && target == t->ScopeRecord[i].JumpTarget) break;
+        for (DWORD i = dc->ScopeIndex; i < count; i++) {
+            DWORD beg = 0, end = 0, hnd = 0, jmp = 0;
+            if (!tt_peek_u32(&t->ScopeRecord[i].BeginAddress, &beg) || !tt_peek_u32(&t->ScopeRecord[i].EndAddress, &end) ||
+                !tt_peek_u32(&t->ScopeRecord[i].HandlerAddress, &hnd) || !tt_peek_u32(&t->ScopeRecord[i].JumpTarget, &jmp))
+                return ExceptionContinueSearch;
+            if (pc < beg || pc >= end) continue;
+            if (jmp) {
+                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && target == jmp) break;
                 continue;
             }
             dc->ScopeIndex = i + 1;
-            ((termination_fn)(base + t->ScopeRecord[i].HandlerAddress))(TRUE, (DWORD64)frame);
+            ((termination_fn)(base + hnd))(TRUE, (DWORD64)frame);
         }
         return ExceptionContinueSearch;
     }
-    for (DWORD i = dc->ScopeIndex; i < t->Count; i++) {
-        if (pc < t->ScopeRecord[i].BeginAddress || pc >= t->ScopeRecord[i].EndAddress || !t->ScopeRecord[i].JumpTarget) continue;
+    for (DWORD i = dc->ScopeIndex; i < count; i++) {
+        DWORD beg = 0, end = 0, hnd = 0, jmp = 0;
+        if (!tt_peek_u32(&t->ScopeRecord[i].BeginAddress, &beg) || !tt_peek_u32(&t->ScopeRecord[i].EndAddress, &end) ||
+            !tt_peek_u32(&t->ScopeRecord[i].HandlerAddress, &hnd) || !tt_peek_u32(&t->ScopeRecord[i].JumpTarget, &jmp))
+            return ExceptionContinueSearch;
+        if (pc < beg || pc >= end || !jmp) continue;
         LONG f;
-        if (t->ScopeRecord[i].HandlerAddress == 1) f = 1;   /* EXCEPTION_EXECUTE_HANDLER constant filter */
-        else { EXCEPTION_POINTERS ep = { rec, ctx }; f = ((filter_fn)(base + t->ScopeRecord[i].HandlerAddress))(&ep, (DWORD64)frame); }
+        if (hnd == 1) f = 1;   /* EXCEPTION_EXECUTE_HANDLER constant filter */
+        else { EXCEPTION_POINTERS ep = { rec, ctx }; f = ((filter_fn)(base + hnd))(&ep, (DWORD64)frame); }
         if (f < 0) return ExceptionContinueExecution;
-        if (f > 0) tt_RtlUnwindEx(frame, (void *)(base + t->ScopeRecord[i].JumpTarget), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
+        if (f > 0) tt_RtlUnwindEx(frame, (void *)(base + jmp), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
     }
     return ExceptionContinueSearch;
 }
@@ -2082,6 +2302,7 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
         if (!known) break;
         CONTEXT next; DISPATCHER_CONTEXT dc = {};
         if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc, false) || !next.Rip) break;
+        if (next.Rsp == ctx.Rsp && next.Rip == ctx.Rip) break;
         ctx = next;
     }
 }
@@ -2410,7 +2631,9 @@ extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, voi
         void *data = nullptr;
         RUNTIME_FUNCTION *fe = tt_RtlLookupFunctionEntry(pc, &base, nullptr);
         if (fe) {
-            tt_RtlVirtualUnwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
+            bool ok = false;
+            virtual_unwind(0, base, pc, fe, ctx, &data, &frame, nullptr, nullptr, &ok);
+            if (!ok) break;
         } else {
             if (ctx->Rsp < lo || ctx->Rsp > hi || hi - ctx->Rsp < 8) break;
             size_t ret_pc = 0;
@@ -2564,8 +2787,9 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
     if (ver != 1 && ver != 2) return (NTSTATUS)0xC00000FF; /* STATUS_BAD_FUNCTION_TABLE */
     void *hdata = nullptr;
     DWORD64 frame = 0;
-    bool mf = false;
-    PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, ctx, &hdata, &frame, (ctx_ptrs *)ctx_ptr, &mf);
+    bool mf = false, ok = false;
+    PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, ctx, &hdata, &frame, (ctx_ptrs *)ctx_ptr, &mf, &ok);
+    if (!ok) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     *frame_ret = frame;
     if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)(mf ? TRUE : FALSE), &pst)) return pst;
     if (data && !tt_probe_write_val(data, hdata, &pst)) return pst;

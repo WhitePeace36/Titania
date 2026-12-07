@@ -398,13 +398,13 @@ static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTI
     *(EXCEPTION_REGISTRATION_RECORD **)dc = ((nest_record *)frame)->frame;
     return ExceptionNestedException;
 }
-static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **dc)
+static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, const void *handler, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **dc)
 {
     nest_record n;
     n.r.Next = chain_head(); n.r.Handler = nested_handler; n.frame = f;
     chain_set(&n.r);
     const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)dc };
-    EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)tt_call_entry_n((const void *)f->Handler, TT_ENTRY_SEH, 4, a);   /* esp = 0 mod 16, as Proton 11 (bug: 12) */
+    EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)tt_call_entry_n(handler, TT_ENTRY_SEH, 4, a);   /* esp = 0 mod 16, as Proton 11 (bug: 12) */
     chain_set(((volatile nest_record *)&n)->r.Next);   /* the handler may have relinked it (see above) */
     return r;
 }
@@ -438,15 +438,22 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
     if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
-    for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
-        if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    for (int steps = 0; f && f != REG_END && steps < 4096; steps++) {
+        void *next_raw = nullptr, *handler_raw = nullptr;
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) {
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
         void *dispatcher = nullptr;
         dispatch_held = region.count;
-        EXCEPTION_DISPOSITION r = call_handler(f, rec, ctx, &dispatcher);
+        EXCEPTION_DISPOSITION r = call_handler(f, handler_raw, rec, ctx, &dispatcher);
         if (f == nested) { rec->ExceptionFlags &= ~EXCEPTION_NESTED_CALL; nested = nullptr; }
         if (r == ExceptionNestedException) {
             rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
             if ((uintptr_t)dispatcher > (uintptr_t)nested) nested = (EXCEPTION_REGISTRATION_RECORD *)dispatcher;
+            if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+            f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
             continue;
         }
         if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
@@ -458,7 +465,9 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             restore_context(ctx, &orig_fp);
         }
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)
-            tt_log("exception handler %p returned invalid disposition %d\n", (void *)f->Handler, r);
+            tt_log("exception handler %p returned invalid disposition %d\n", handler_raw, r);
+        if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
     unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
 }
@@ -513,8 +522,9 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     if (end) tt_seh_frames_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
     if (end) { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end); }   /* Winsock calls below the target end */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
-    while (f && f != REG_END && f != end) {
-        if (!frame_ok(f)) {
+    for (int steps = 0; f && f != REG_END && f != end && steps < 4096; steps++) {
+        void *next_raw = nullptr, *handler_raw = nullptr;
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) {
             EXCEPTION_RECORD nr = { 0xC0000026u, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
             tt_RtlRaiseException(&nr);
         }
@@ -522,8 +532,12 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         /* caller-relative, as Proton 11: its RtlUnwind keeps 8-byte alignment of the caller's stack (ctx->Esp after
          * "ret 16"), so the handler gets esp = 4 or 12 mod 16 (bug: always 12) */
         const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)&dispatcher };
-        tt_call_entry_n((const void *)f->Handler, ((ctx->Esp + 4) & 8) | 4, 4, a);
-        EXCEPTION_REGISTRATION_RECORD *next = f->Next;
+        tt_call_entry_n(handler_raw, ((ctx->Esp + 4) & 8) | 4, 4, a);
+        if (!tt_peek_ptr(&f->Next, &next_raw)) {
+            EXCEPTION_RECORD nr = { 0xC0000026u, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+            tt_RtlRaiseException(&nr);
+        }
+        EXCEPTION_REGISTRATION_RECORD *next = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
         chain_set(next);
         f = next;
     }
