@@ -1,6 +1,6 @@
 # What Titania still lacks for Windows parity
 
-Generated on Titania ce297d39 against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
+Generated on Titania 54dde1c5 against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
 
 ## Priorities
 
@@ -23,26 +23,26 @@ Generated on Titania ce297d39 against Windows' export lists (Wine's spec files, 
 
 | File | Functions missing | Stubs | Interfaces | Classes | Other tasks |
 |---|---:|---:|---:|---:|---:|
-| [P1 Gaming: graphics](p1-1-graphics.md) | 174 | 0 | 0 | 1 | 2 |
-| [P1 Gaming: audio](p1-2-audio.md) | 2 | 1 | 0 | 0 | 0 |
-| [P1 Gaming: input devices](p1-3-input.md) | 11 | 5 | 0 | 0 | 0 |
-| [P1 Gaming: video playback and cutscenes](p1-4-video.md) | 2 | 4 | 55 | 0 | 1 |
-| [P1 Gaming: networking and multiplayer](p1-5-network.md) | 229 | 14 | 0 | 2 | 0 |
+| [P1 Gaming: graphics](p1-1-graphics.md) | 174 | 0 | 0 | 0 | 2 |
+| [P1 Gaming: audio](p1-2-audio.md) | 0 | 0 | 0 | 0 | 0 |
+| [P1 Gaming: input devices](p1-3-input.md) | 0 | 0 | 0 | 0 | 0 |
+| [P1 Gaming: video playback and cutscenes](p1-4-video.md) | 0 | 0 | 55 | 0 | 1 |
+| [P1 Gaming: networking and multiplayer](p1-5-network.md) | 229 | 14 | 0 | 0 | 0 |
 | [P1 Gaming: anti-cheat, DRM and system calls](p1-6-anticheat-drm.md) | 351 | 4 | 0 | 0 | 6 |
 | [P1 Gaming: .NET, XNA and managed games](p1-7-dotnet.md) | 124 | 0 | 0 | 0 | 3 |
-| [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 2 | 41 | 0 | 0 | 18 |
-| [P2 Launchers: UI, 2D rendering, accessibility and shell objects](p2-1-launcher-ui.md) | 16 | 74 | 341 | 0 | 1 |
-| [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 256 | 3 | 60 | 51 | 0 |
-| [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 62 | 61 | 0 | 4 | 0 |
-| [P2 Launchers: sign-in, credentials and network security](p2-4-accounts-security.md) | 409 | 50 | 0 | 6 | 0 |
-| [P3 Core Windows: kernel32, kernelbase, ntdll and system information](p3-1-kernel.md) | 1009 | 218 | 0 | 0 | 0 |
+| [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 0 | 0 | 0 | 0 | 18 |
+| [P2 Launchers: UI, 2D rendering, accessibility and shell objects](p2-1-launcher-ui.md) | 0 | 73 | 341 | 0 | 1 |
+| [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 256 | 3 | 58 | 0 | 0 |
+| [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 62 | 61 | 0 | 0 | 0 |
+| [P2 Launchers: sign-in, credentials and network security](p2-4-accounts-security.md) | 409 | 50 | 0 | 0 | 0 |
+| [P3 Core Windows: kernel32, kernelbase, ntdll and system information](p3-1-kernel.md) | 1009 | 216 | 0 | 0 | 0 |
 | [P3 Core Windows: user32, gdi32 and common controls](p3-2-win32-ui.md) | 696 | 29 | 0 | 0 | 0 |
-| [P3 Core Windows: COM, OLE, automation and RPC](p3-3-com.md) | 345 | 55 | 0 | 17 | 0 |
-| [P3 Core Windows: shell and path functions](p3-4-shell.md) | 85 | 1 | 0 | 1 | 0 |
+| [P3 Core Windows: COM, OLE, automation and RPC](p3-3-com.md) | 345 | 55 | 0 | 0 | 0 |
+| [P3 Core Windows: shell and path functions](p3-4-shell.md) | 85 | 1 | 0 | 0 | 0 |
 | [P3 Core Windows: security, registry and crypto (advapi32, crypt32, bcrypt)](p3-5-security.md) | 208 | 1 | 0 | 0 | 0 |
 | [P3 Core Windows: C runtime of the OS (ucrtbase, msvcrt)](p3-6-crt.md) | 225 | 0 | 0 | 0 | 0 |
-| [P4 Everything else](p4-other.md) | 2690 | 601 | 0 | 50 | 0 |
-| **Total** | 6896 | 1162 | 456 | 132 | 31 |
+| [P4 Everything else](p4-other.md) | 2690 | 601 | 0 | 0 | 0 |
+| **Total** | 6863 | 1108 | 454 | 0 | 31 |
 
 ## Reading an item
 
