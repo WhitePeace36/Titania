@@ -300,15 +300,34 @@ typedef struct {
 } PEB_LDR_DATA;
 
 typedef struct {
+    USHORT Flags;
+    USHORT Length;
+    ULONG TimeStamp;
+    UNICODE_STRING DosPath;
+} RTL_DRIVE_LETTER_CURDIR;
+typedef struct {
     ULONG MaximumLength, Length, Flags, DebugFlags;
     HANDLE ConsoleHandle; ULONG ConsoleFlags; TT_PAD64(pad0)
     HANDLE StdInput, StdOutput, StdError;
     UNICODE_STRING CurrentDirectoryPath; HANDLE CurrentDirectoryHandle;
     UNICODE_STRING DllPath, ImagePathName, CommandLine;
     PVOID Environment;
+    ULONG StartingX, StartingY, CountX, CountY;
+    ULONG CountCharsX, CountCharsY, FillAttribute, WindowFlags, ShowWindowFlags;
+    TT_PAD64(pad1)
+    UNICODE_STRING WindowTitle, DesktopInfo, ShellInfo, RuntimeData;
+    RTL_DRIVE_LETTER_CURDIR CurrentDirectores[32];
+    ULONG_PTR EnvironmentSize;
+    ULONG_PTR EnvironmentVersion;
+    PVOID PackageDependencyData;
+    ULONG ProcessGroupId;
+    ULONG LoaderThreads;
 } RTL_USER_PROCESS_PARAMETERS;
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, ImagePathName) == (TT_64 ? 0x60 : 0x38), "RUPP.ImagePathName");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x70 : 0x40), "RUPP.CommandLine");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, Environment) == (TT_64 ? 0x80 : 0x48), "RUPP.Environment");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, EnvironmentSize) == (TT_64 ? 0x3F0 : 0x290), "RUPP.EnvironmentSize");
+static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "RUPP.size");
 
 /* PEB/TEB are accessed by raw offset: apps and CRTs read fixed offsets. */
 #define PEB_SIZE 0x1000
@@ -850,6 +869,7 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal);
 BOOL tt_free_library(HMODULE h);
 /* the process heap: HeapAlloc, LocalAlloc, GlobalAlloc, CoTaskMemAlloc, SysAllocString and the CRT
  * malloc all allocate here, so mixing them works as on Windows */
+HANDLE tt_get_process_heap(void);
 void *tt_heap_alloc(size_t n, bool zero);
 void *tt_heap_realloc(void *p, size_t n, bool zero_new);
 bool tt_heap_resize_in_place(void *p, size_t n);        /* without moving it; false when it would have to */

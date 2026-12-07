@@ -67,6 +67,14 @@ static std::string bundled_nvapi_layer;   /* dxvk-nvapi's Vulkan Reflex layer (h
 bool tt_proton_heap_zero, tt_proton_force_laa;
 
 static bool env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
+static bool env_on_win(const char *n)
+{
+    if (env_on(n)) return true;
+    char *v = tt_env_get(n);
+    bool r = v && *v && strcmp(v, "0");
+    free(v);
+    return r;
+}
 static bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
 static time_t mtime(const std::string &p) { struct stat st; return stat(p.c_str(), &st) ? 0 : st.st_mtime; }
 /* the directory holding lib/wine (Proton 5+: files/, older: dist/) */
@@ -383,7 +391,7 @@ void tt_proton_host_env_init(void)
 void tt_proton_process_init(void)
 {
     proton_init();
-    tt_proton_heap_zero = env_on("PROTON_HEAP_ZERO_MEMORY");
+    tt_proton_heap_zero = env_on_win("PROTON_HEAP_ZERO_MEMORY");
     tt_proton_force_laa = env_on("PROTON_FORCE_LARGE_ADDRESS_AWARE");
     bool force_nv = env_on("PROTON_FORCE_NVAPI");
     std::string cfg;

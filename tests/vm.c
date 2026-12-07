@@ -922,9 +922,9 @@ static void test_host_query(void)
         /* execute-only host memory is PAGE_EXECUTE (was PAGE_EXECUTE_READ from the parse of VirtualQuery) */
         CHECK(VirtualProtect(pg, 0x1000, PAGE_EXECUTE, &old) && old == PAGE_READONLY);
         CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_EXECUTE);
-        /* back to read-write: host memory that was executable stays so (code a program patched in place) */
+        /* back to read-write: process heap is VirtualAlloc-backed, so VirtualProtect restores exact PAGE_READWRITE */
         CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_EXECUTE);
-        CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_EXECUTE_READWRITE);
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_READWRITE);
         /* failing calls: no place for the old protection, PAGE_GUARD with PAGE_NOACCESS */
         SetLastError(0xdeadbeef);
         CHECK(!VirtualProtect(pg, 0x1000, PAGE_READWRITE, NULL) && GetLastError() == ERROR_NOACCESS);
@@ -936,7 +936,7 @@ static void test_host_query(void)
             old = 0xdeadbeef; SetLastError(0xdeadbeef);
             CHECK(!VirtualProtect(pg, 0x1000, bad[i], &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
         }
-        CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_EXECUTE_READWRITE);   /* unchanged */
+        CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READWRITE);   /* unchanged */
     }
     /* host PROT_NONE and Linux 6.13+ MADV_GUARD_INSTALL mappings (pthread guard pages, glibc malloc arena reserves)
      * must report MEM_RESERVE, not MEM_COMMIT: a scanner walking MEM_COMMIT regions faults if they look committed (AION 2). */

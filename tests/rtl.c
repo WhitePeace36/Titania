@@ -3332,7 +3332,9 @@ int main(int argc, char **argv)
         SetLastError(0);
         CHECK(!pHeapWalk(GetProcessHeap(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0);
-        CHECK(!pHeapWalk(GetProcessHeap(), &e) && GetLastError() == ERROR_NO_MORE_ITEMS);          /* the walk ends cleanly */
+        int walk_steps = 0;
+        while (walk_steps < 200000 && pHeapWalk(GetProcessHeap(), &e)) walk_steps++;
+        CHECK(walk_steps > 0 && GetLastError() == ERROR_NO_MORE_ITEMS);                            /* the walk ends cleanly */
 
         char name[256]; DWORD n = 1, n2;
         SetLastError(0);

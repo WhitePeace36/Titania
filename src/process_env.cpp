@@ -1040,6 +1040,69 @@ static void prefix_init(void)
 pthread_mutex_t tt_env_lock = PTHREAD_MUTEX_INITIALIZER;
 char **tt_env;      /* UTF-8 "NAME=value" */
 int tt_env_n;
+static bool peb_env_active;
+static void *peb_env_retired[8];
+static unsigned peb_env_retired_idx;
+
+/* Build a double-NUL-terminated UTF-16 environment block directly from tt_env[] into VirtualAlloc memory
+ * (caller holds tt_env_lock). Avoids any intermediate 8-bit env_block_u8() allocation. */
+static WCHAR *env_block_w_locked(size_t *out_alloc_bytes)
+{
+    size_t chars = tt_env_n ? 1 : 2;
+    for (int i = 0; i < tt_env_n; i++) {
+        int l = tt_utf8_to_utf16(tt_env[i], (int)strlen(tt_env[i]) + 1, NULL, 0);
+        if (l > 0) chars += (size_t)l;
+    }
+    size_t bytes = chars * sizeof(WCHAR);
+    size_t alloc_sz = (bytes + 0xFFFu) & ~(size_t)0xFFFu;
+    if (!alloc_sz) alloc_sz = 0x1000;
+    DWORD err = 0;
+    WCHAR *w = (WCHAR *)tt_virtual_alloc(NULL, alloc_sz, 0x3000 /* MEM_RESERVE | MEM_COMMIT */, 0x04 /* PAGE_READWRITE */, &err);
+    if (!w) {
+        if (out_alloc_bytes) *out_alloc_bytes = 0;
+        return NULL;
+    }
+    WCHAR *p = w;
+    for (int i = 0; i < tt_env_n; i++) {
+        int slen = (int)strlen(tt_env[i]) + 1;
+        int l = tt_utf8_to_utf16(tt_env[i], slen, p, (int)(chars - (size_t)(p - w)));
+        if (l > 0) p += l;
+    }
+    *p++ = 0;
+    if (!tt_env_n) *p = 0;
+    if (out_alloc_bytes) *out_alloc_bytes = alloc_sz;
+    return w;
+}
+
+/* Refresh PEB->ProcessParameters->Environment and EnvironmentSize (caller holds tt_env_lock).
+ * Previous blocks are retired through a bounded ring so lockless readers see an intact snapshot. */
+static void peb_env_sync_locked(void)
+{
+    if (!peb_env_active || !tt_peb) return;
+    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+    if (!pp) return;
+    size_t alloc_sz = 0;
+    WCHAR *w = env_block_w_locked(&alloc_sz);
+    if (!w) return;
+    void *old = __atomic_load_n(&pp->Environment, __ATOMIC_RELAXED);
+    pp->EnvironmentSize = alloc_sz;
+    pp->EnvironmentVersion++;
+    __atomic_store_n(&pp->Environment, (void *)w, __ATOMIC_RELEASE);
+    if (old) {
+        void *evict = peb_env_retired[peb_env_retired_idx];
+        peb_env_retired[peb_env_retired_idx] = old;
+        peb_env_retired_idx = (peb_env_retired_idx + 1u) & 7u;
+        if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
+    }
+}
+
+void tt_process::peb_env_sync(void)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    peb_env_active = true;
+    peb_env_sync_locked();
+    pthread_mutex_unlock(&tt_env_lock);
+}
 
 int tt_process::env_find(const char *name, size_t nl)
 {
@@ -1065,6 +1128,7 @@ void tt_process::env_set_locked(const char *name, size_t nl, const char *value)
         if (i >= 0) { free(tt_env[i]); tt_env[i] = e; }
         else { tt_env = ((char**)realloc(tt_env, sizeof(char *) * (tt_env_n + 2))); tt_env[tt_env_n++] = e; tt_env[tt_env_n] = NULL; }
     }
+    peb_env_sync_locked();
 }
 
 /* returns malloc'd copy or NULL */
@@ -1395,45 +1459,47 @@ static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
     return TRUE;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; } char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
-static LPSTR env_block_u8(void);
 static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 {
-    char *u = env_block_u8();
-    if (!u || tt_cp_is_utf8(tt_acp)) return u;
-    size_t len = 0; while (u[len] || u[len + 1]) len++;
-    len += 2;
-    int wl = tt_mb_to_utf16(65001, u, (int)len, NULL, 0);   /* the whole double-NUL block */
-    WCHAR *w = tt_a2w(u, (int)len, 65001);
-    free(u);
-    char *a = w ? tt_w2a(w, wl, tt_acp) : NULL;
-    free(w);
-    return a;
-}
-static LPSTR env_block_u8(void)
-{
-    pthread_mutex_lock(&tt_env_lock);
-    /* an empty environment block is still double-NUL terminated ("\0\0") */
-    size_t len = tt_env_n ? 1 : 2;
-    for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
-    char *b = ((char*)malloc(len)), *p = b;
-    if (b) {
-        for (int i = 0; i < tt_env_n; i++) { size_t l = strlen(tt_env[i]) + 1; memcpy(p, tt_env[i], l); p += l; }
-        *p++ = 0;
-        if (!tt_env_n) *p = 0;
+    if (tt_cp_is_utf8(tt_acp)) {
+        pthread_mutex_lock(&tt_env_lock);
+        size_t len = tt_env_n ? 1 : 2;
+        for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
+        size_t alloc_sz = (len + 0xFFFu) & ~(size_t)0xFFFu;
+        if (!alloc_sz) alloc_sz = 0x1000;
+        DWORD err = 0;
+        char *b = (char *)tt_virtual_alloc(NULL, alloc_sz, 0x3000 /* MEM_RESERVE | MEM_COMMIT */, 0x04 /* PAGE_READWRITE */, &err);
+        if (b) {
+            char *p = b;
+            for (int i = 0; i < tt_env_n; i++) { size_t l = strlen(tt_env[i]) + 1; memcpy(p, tt_env[i], l); p += l; }
+            *p++ = 0;
+            if (!tt_env_n) *p = 0;
+        }
+        pthread_mutex_unlock(&tt_env_lock);
+        return b;
     }
+    pthread_mutex_lock(&tt_env_lock);
+    WCHAR *w = env_block_w_locked(NULL);
     pthread_mutex_unlock(&tt_env_lock);
-    return b;
+    if (!w) return NULL;
+    size_t wlen = 0;
+    while (w[wlen] || w[wlen + 1]) wlen++;
+    wlen += 2;
+    int alen = tt_utf16_to_mb(tt_acp, w, (int)wlen, NULL, 0);
+    if (alen <= 0) { tt_virtual_free(w, 0, 0x8000); return NULL; }
+    size_t alloc_sz = ((size_t)alen + 0xFFFu) & ~(size_t)0xFFFu;
+    if (!alloc_sz) alloc_sz = 0x1000;
+    DWORD err = 0;
+    char *a = (char *)tt_virtual_alloc(NULL, alloc_sz, 0x3000 /* MEM_RESERVE | MEM_COMMIT */, 0x04 /* PAGE_READWRITE */, &err);
+    if (a) tt_utf16_to_mb(tt_acp, w, (int)wlen, a, alen);
+    tt_virtual_free(w, 0, 0x8000);
+    return a;
 }
 static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
 {
-    char *a = env_block_u8();
-    if (!a) return NULL;
-    size_t len = 0; while (a[len] || a[len + 1]) len++;
-    len += 2;
-    int n = tt_utf8_to_utf16(a, (int)len, NULL, 0);
-    WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    if (w) tt_utf8_to_utf16(a, (int)len, w, n);
-    free(a);
+    pthread_mutex_lock(&tt_env_lock);
+    WCHAR *w = env_block_w_locked(NULL);
+    pthread_mutex_unlock(&tt_env_lock);
     return w;
 }
 /* SetEnvironmentStringsW: the process environment becomes the block ("NAME=value\0...\0\0"). Every entry needs a '='
@@ -1475,6 +1541,7 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
     int old_n = tt_env_n;
     tt_env = next;
     tt_env_n = next_n;
+    peb_env_sync_locked();
     pthread_mutex_unlock(&tt_env_lock);
     for (int i = 0; i < old_n; i++) free(old[i]);
     free(old);
@@ -1494,8 +1561,21 @@ static WINAPI BOOL tt_SetEnvironmentStringsA(LPSTR env)
     wblock.push_back(0);
     return tt_SetEnvironmentStringsW(wblock.data());
 }
-static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p) { free(p); return TRUE; }
-static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p) { free(p); return TRUE; }
+static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p)
+{
+    if (p) tt_virtual_free(p, 0, 0x8000 /* MEM_RELEASE */);
+    return TRUE;
+}
+static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p)
+{
+    if (!p) return TRUE;
+    if (tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp && __atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE) == (void *)p) return TRUE;
+    }
+    tt_virtual_free(p, 0, 0x8000 /* MEM_RELEASE */);
+    return TRUE;
+}
 /* RtlExpandEnvironmentStrings: the size needed (with the NUL). What fits of the result is copied: text
  * up to count - 1 characters, a variable's value whole or not at all, with a NUL right after it (or
  * where it would start); an unknown %NAME% is copied verbatim, an unfinished one as text (Windows,

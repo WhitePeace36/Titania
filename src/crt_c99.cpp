@@ -185,7 +185,7 @@ static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
     if (al < sizeof(void *)) al = sizeof(void *);
     size_t hdr = 2 * sizeof(void *);
     if (n > (size_t)-1 - al - hdr - sizeof(void *) || al > (size_t)-1 - hdr - sizeof(void *)) { fail(12 /* ENOMEM */); return nullptr; }   /* size math would wrap */
-    uint8_t *base = (uint8_t *)malloc(n + al + hdr + sizeof(void *));
+    uint8_t *base = (uint8_t *)tt_heap_alloc(n + al + hdr + sizeof(void *), false);
     if (!base) { fail(12 /* ENOMEM */); return nullptr; }
     uintptr_t p = (uintptr_t)base + hdr + off;
     p = (p + al - 1) & ~(uintptr_t)(al - 1);
@@ -193,7 +193,7 @@ static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
     aligned_meta_put(r, base, n);
     return r;
 }
-static CDECL void tt__aligned_free(void *p) { if (p) free(aligned_meta_base(p)); }
+static CDECL void tt__aligned_free(void *p) { if (p) tt_heap_free(aligned_meta_base(p)); }
 /* a failed realloc (EINVAL, ENOMEM) leaves the old block as it was; size 0 frees it */
 static CDECL void *tt__aligned_offset_realloc(void *p, size_t n, size_t al, size_t off)
 {

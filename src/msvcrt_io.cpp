@@ -168,13 +168,18 @@ ioinfo *new_block(void)
     return b;
 }
 /* Block 0 comes from the CRT heap, as in msvcrt.dll and the UCRT: Python 2.7/3.3/3.4 take the size of
- * an ioinfo from _msize(__pioinfo[0]) / 32. It exists before tt_crt_inherit_fds runs. */
-__attribute__((constructor)) void ioinfo_static_init(void)
+ * an ioinfo from _msize(__pioinfo[0]) / 32. Initialized from peb_init() (after tt_address_space_init,
+ * so the process heap and block0 land below 8 TB on x86_64) and before tt_crt_inherit_fds runs. */
+static pthread_once_t block0_once = PTHREAD_ONCE_INIT;
+static void ioinfo_block0_init_once(void)
 {
     block0 = new_block();
     if (!block0) abort();
     tt_crt_pioinfo[0] = block0;
 }
+}
+extern "C" void tt_crt_ioinfo_init(void) { pthread_once(&block0_once, ioinfo_block0_init_once); }
+namespace {
 
 textmode get_textmode(const ioinfo *i) { return i->exflag & EF_UTF8 ? TM_UTF8 : i->exflag & EF_UTF16 ? TM_UTF16 : TM_ANSI; }
 void set_textmode(ioinfo *i, textmode m)
@@ -316,6 +321,7 @@ void init_std_streams(void)
  * (EF_CRIT_INIT), as msvcrt.dll does. */
 void io_init(void)
 {
+    tt_crt_ioinfo_init();
     for (int fd = 0; fd < 3; fd++) {
         ioinfo *i = &block0[fd];
         if ((i->wxflag & WX_OPEN) && i->handle != INVALID_H) continue;
@@ -1096,6 +1102,7 @@ std::vector<BYTE> tt_crt_fd_table(void)
 }
 extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size)
 {
+    tt_crt_ioinfo_init();
     if (!blob || size < sizeof(int)) return;
     unsigned count; memcpy(&count, blob, sizeof count);
     /* the handles follow all count flag bytes; only the entries the size covers are used */

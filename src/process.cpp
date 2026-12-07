@@ -270,6 +270,7 @@ static void set_gs(void *teb)
 }
 #endif
 
+extern "C" void tt_crt_ioinfo_init(void);
 static void peb_init(void)
 {
     tt_peb = ((uint8_t*)mmap(NULL, PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -280,8 +281,12 @@ static void peb_init(void)
     *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     tt_loader_publish_lock();
     tt_apiset_map_init();
-    *(HANDLE *)(tt_peb + PEB_ProcessHeap) = (HANDLE)0x10000;   /* see heap code */
-    RTL_USER_PROCESS_PARAMETERS *pp = ((RTL_USER_PROCESS_PARAMETERS*)calloc(1, sizeof *pp + 64));
+    *(HANDLE *)(tt_peb + PEB_ProcessHeap) = tt_get_process_heap();
+    tt_crt_ioinfo_init();   /* block0 on the <8 TB process heap before tt_crt_inherit_fds */
+    DWORD pp_err = 0;
+    RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)tt_virtual_alloc(
+        NULL, 0x1000, 0x3000 /* MEM_RESERVE | MEM_COMMIT */, 0x04 /* PAGE_READWRITE */, &pp_err);
+    if (!pp) pp = (RTL_USER_PROCESS_PARAMETERS *)calloc(1, sizeof *pp);
     pp->MaximumLength = pp->Length = sizeof *pp;
     *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) = pp;
 }
@@ -421,6 +426,7 @@ static void process_params_fill(void)
     pp->ImagePathName.Length = (USHORT)(tt_wcslen(ip) * 2);
     pp->ImagePathName.MaximumLength = pp->ImagePathName.Length + 2;
     pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
+    peb_env_sync();
 }
 
 void tt_thread_list_add(tt_thread *t)
