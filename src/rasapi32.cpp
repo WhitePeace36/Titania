@@ -178,6 +178,8 @@ struct ras_active_conn {
 
 pthread_mutex_t ras_conn_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ras_active_conn> ras_conns;
+HANDLE ras_global_notify_event = nullptr;
+DWORD ras_global_notify_flags = 0;
 
 template <typename C> void copy_wstr_to(C *dst, size_t cap, const WCHAR *src)
 {
@@ -198,7 +200,7 @@ template <typename C> void copy_wstr_to(C *dst, size_t cap, const WCHAR *src)
 DWORD ras_hangup(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    HANDLE ev = nullptr;
+    HANDLE ev = nullptr, gev = nullptr;
     pthread_mutex_lock(&ras_conn_lock);
     bool found = false;
     for (auto it = ras_conns.begin(); it != ras_conns.end(); ++it) {
@@ -210,12 +212,17 @@ DWORD ras_hangup(HANDLE h)
             break;
         }
     }
+    if (found && ras_global_notify_event && (ras_global_notify_flags & 2u /* RASCN_Disconnection */))
+        gev = ras_global_notify_event;
     pthread_mutex_unlock(&ras_conn_lock);
     if (!found) return ERROR_INVALID_HANDLE;
-    if (ev) {
+    if (ev || gev) {
         typedef BOOL (WINAPI *set_ev_t)(HANDLE);
         auto fn = (set_ev_t)tt_builtin_lookup("kernel32", "SetEvent");
-        if (fn) fn(ev);
+        if (fn) {
+            if (ev) fn(ev);
+            if (gev && gev != ev) fn(gev);
+        }
     }
     return 0; /* ERROR_SUCCESS */
 }
@@ -294,7 +301,7 @@ template <typename C> static DWORD conn_status(HANDLE h, rasconnstatus<C> *s)
             s->dwError = c.err;
             copy_wstr_to(s->szDeviceType, MAX_DEVTYPE + 1, c.device_type);
             copy_wstr_to(s->szDeviceName, MAX_DEVNAME + 1, c.device_name);
-            if (sz > offsetof(rasconnstatus<C>, szPhoneNumber))
+            if (sz >= offsetof(rasconnstatus<C>, szPhoneNumber) + sizeof(s->szPhoneNumber))
                 copy_wstr_to(s->szPhoneNumber, MAX_PHONE + 1, c.phone_number);
             pthread_mutex_unlock(&ras_conn_lock);
             return 0;
@@ -319,13 +326,31 @@ static WINAPI DWORD tt_RasGetProjectionInfoA(HANDLE h, DWORD proj, void *buf, DW
 static WINAPI DWORD tt_RasGetProjectionInfoEx(HANDLE h, void *buf, DWORD *cb) { (void)h; (void)buf; return cb ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
 static WINAPI DWORD tt_RasGetSubEntryHandleW(HANDLE h, DWORD sub, HANDLE *out) { (void)h; (void)sub; return out ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
 static WINAPI DWORD tt_RasGetSubEntryHandleA(HANDLE h, DWORD sub, HANDLE *out) { return tt_RasGetSubEntryHandleW(h, sub, out); }
-/* INVALID_HANDLE_VALUE: connections made or ended from now on (none ever are); another handle names no connection.
- * RASCN_BandwidthAdded/Removed concern one multilink connection; no flag registers nothing */
+/* INVALID_HANDLE_VALUE: global notification for any connection created/ended; otherwise look up active handle in
+ * ras_conns and record its notification event/flags. RASCN_BandwidthAdded/Removed require a specific connection. */
 static DWORD notification(HANDLE conn, HANDLE event, DWORD flags)
 {
     if (!event || !flags || (flags & ~0x7Fu)) return ERROR_INVALID_PARAMETER;
-    if (conn != INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    return flags & 0xC /* RASCN_BandwidthAdded | RASCN_BandwidthRemoved */ ? ERROR_INVALID_PARAMETER : 0;
+    if (conn == INVALID_HANDLE_VALUE) {
+        if (flags & 0xCu /* RASCN_BandwidthAdded | RASCN_BandwidthRemoved */) return ERROR_INVALID_PARAMETER;
+        pthread_mutex_lock(&ras_conn_lock);
+        ras_global_notify_event = event;
+        ras_global_notify_flags = flags;
+        pthread_mutex_unlock(&ras_conn_lock);
+        return 0;
+    }
+    if (!conn) return ERROR_INVALID_HANDLE;
+    pthread_mutex_lock(&ras_conn_lock);
+    for (auto &c : ras_conns) {
+        if (c.handle == conn) {
+            c.notify_event = event;
+            c.notify_flags = flags;
+            pthread_mutex_unlock(&ras_conn_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&ras_conn_lock);
+    return ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasConnectionNotificationW(HANDLE conn, HANDLE event, DWORD flags) { return notification(conn, event, flags); }
 static WINAPI DWORD tt_RasConnectionNotificationA(HANDLE conn, HANDLE event, DWORD flags) { return notification(conn, event, flags); }

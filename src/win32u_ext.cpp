@@ -8,6 +8,7 @@
  * and lock-free dispatch outside any guest callbacks.
  */
 #include "titania.h"
+#include "user.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,6 +19,7 @@
 #include <vector>
 
 extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code);
+namespace tt_user32 { tt_class *find_or_system_class(const void *name, bool unicode); }
 
 namespace {
 using HGDIOBJ = HANDLE;
@@ -146,7 +148,14 @@ struct W32_MAP_WIN_PTS_PARAMS { HWND hwnd_to; W32_POINT *points; UINT count; UIN
 struct W32_FREE_ICON_PARAMS { alignas(8) uint64_t callback; uint64_t param; };
 struct W32_PRIV_GET_PARAMS { UINT offset; UINT size; };
 struct W32_PRIV_SET_PARAMS { UINT offset; UINT size; alignas(8) int64_t value; };
-struct W32_CLIENT_MENU_NAME { WCHAR *nameW; char *nameA; };
+struct W32_DOCINFOW {
+    INT cbSize;
+    const WCHAR *lpszDocName;
+    const WCHAR *lpszOutput;
+    const WCHAR *lpszDatatype;
+    DWORD fwType;
+};
+static_assert(sizeof(W32_DOCINFOW) == (sizeof(void *) == 8 ? 40 : 20), "W32_DOCINFOW layout must match Windows");
 #pragma pack(push, 1)
 struct W32_FONTDIR {
     WORD num_of_resources, res_id, dfVersion;
@@ -181,8 +190,12 @@ constexpr NTSTATUS W32_ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS W32_ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005;
 
 /* GDI/User32 constants */
-constexpr UINT W32_OBJ_PEN = 1, W32_OBJ_BRUSH = 2, W32_OBJ_DC = 3, W32_OBJ_PAL = 5,
-               W32_OBJ_FONT = 6, W32_OBJ_BITMAP = 7, W32_OBJ_MEMDC = 10, W32_OBJ_EXTPEN = 11;
+constexpr UINT W32_OBJ_PEN = 1, W32_OBJ_BRUSH = 2, W32_OBJ_DC = 3, W32_OBJ_METADC = 4, W32_OBJ_PAL = 5,
+               W32_OBJ_FONT = 6, W32_OBJ_BITMAP = 7, W32_OBJ_MEMDC = 10, W32_OBJ_EXTPEN = 11, W32_OBJ_ENHMETADC = 12;
+static inline bool w32_is_dc_type(DWORD ot)
+{
+    return ot == W32_OBJ_DC || ot == W32_OBJ_MEMDC || ot == W32_OBJ_METADC || ot == W32_OBJ_ENHMETADC;
+}
 constexpr UINT W32_NTGDI_OBJ_SURF = 0x050000, W32_NTGDI_OBJ_PAL = 0x080000, W32_NTGDI_OBJ_BITMAP = 0x090000,
                W32_NTGDI_OBJ_FONT = 0x0a0000, W32_NTGDI_OBJ_BRUSH = 0x100000,
                W32_NTGDI_OBJ_PEN = 0x300000, W32_NTGDI_OBJ_EXTPEN = 0x500000;
@@ -241,8 +254,9 @@ static bool w32_probe_us(const UNICODE_STRING *us, bool allow_atom, std::u16stri
 }
 
 /* Safely copy a NUL-terminated UTF-16 string into a guest UNICODE_STRING output buffer. */
-static bool w32_write_us(UNICODE_STRING *dst, const WCHAR *src, size_t wlen)
+static bool w32_write_us_n(UNICODE_STRING *dst, const WCHAR *src, size_t wlen, size_t *copied_out)
 {
+    if (copied_out) *copied_out = 0;
     if (!dst) return true;
     UNICODE_STRING u{};
     if (!w32_read_val(dst, &u) || !w32_probe_w(dst, sizeof(u))) {
@@ -259,7 +273,97 @@ static bool w32_write_us(UNICODE_STRING *dst, const WCHAR *src, size_t wlen)
     if (max_chars && u.Buffer) u.Buffer[copy] = 0;
     u.Length = (USHORT)(copy * sizeof(WCHAR));
     dst->Length = u.Length;
+    if (copied_out) *copied_out = copy;
     return true;
+}
+
+static bool w32_write_us(UNICODE_STRING *dst, const WCHAR *src, size_t wlen)
+{
+    return w32_write_us_n(dst, src, wlen, nullptr);
+}
+
+/* Safely read a NUL-terminated guest WCHAR string up to max_chars. */
+static bool w32_probe_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 4096)
+{
+    out.clear();
+    if (!s) return true;
+    for (size_t i = 0; i < max_chars; i++) {
+        WCHAR ch = 0;
+        if (!w32_read_val(s + i, &ch)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return false;
+}
+
+/* Safely probe a guest BITMAPINFO / BITMAPCOREHEADER buffer (minimum biSize >= 12, honoring max_info). */
+static bool w32_probe_dib_info(const void *bmi, UINT max_info, bool writable)
+{
+    if (!bmi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    DWORD bi_size = 0;
+    if (!w32_read_val((const DWORD *)bmi, &bi_size)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    if (bi_size < 12u || bi_size > 4096u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    size_t need = bi_size;
+    if (max_info > need) need = max_info;
+    bool ok = writable ? w32_probe_w(const_cast<void *>(bmi), need) : w32_probe_r(bmi, need);
+    if (!ok) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    return true;
+}
+
+/* Safely probe a guest DEVMODEW input structure (header + declared dmSize + dmDriverExtra). */
+static bool w32_probe_devmode_r(const void *dm)
+{
+    if (!dm) return true;
+    if (!w32_probe_r(dm, 72)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    WORD dm_size = 0, dm_extra = 0;
+    if (!w32_read_val((const WORD *)((const BYTE *)dm + 68), &dm_size) ||
+        !w32_read_val((const WORD *)((const BYTE *)dm + 70), &dm_extra)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    size_t total = (size_t)dm_size + (size_t)dm_extra;
+    if (total > 72 && !w32_probe_r(dm, total)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    return true;
+}
+
+/* Compute the header + color table byte size of a packed DIB buffer (clamped to size). */
+static size_t w32_packed_dib_info_size(const BYTE *buf, size_t size, UINT coloruse)
+{
+    if (size < 12) return size;
+    DWORD bsz = 0;
+    memcpy(&bsz, buf, sizeof(bsz));
+    if (bsz == 12) {
+        WORD hdr[4] = {};
+        memcpy(hdr, buf + 4, sizeof(hdr));
+        unsigned bpp = hdr[3];
+        size_t colors = (bpp <= 8 && bpp > 0) ? (1u << bpp) : 0u;
+        size_t entry = (coloruse == 1) ? 2u : (coloruse == 2 ? 0u : 3u);
+        size_t total = 12u + colors * entry;
+        return total <= size ? total : size;
+    }
+    if (bsz >= 40 && size >= 40) {
+        WORD bpp = 0;
+        DWORD comp = 0, clr = 0;
+        memcpy(&bpp, buf + 14, sizeof(bpp));
+        memcpy(&comp, buf + 16, sizeof(comp));
+        memcpy(&clr, buf + 32, sizeof(clr));
+        size_t table = bsz;
+        if (comp == 6 && table < 56) table = 56;
+        else if (comp == 3 && table < 52) table = 52;
+        size_t colors = 0;
+        if (bpp <= 8 && bpp > 0) {
+            size_t mx = 1u << bpp;
+            colors = clr ? (clr < mx ? clr : mx) : mx;
+        }
+        size_t entry = (coloruse == 1) ? 2u : (coloruse == 2 ? 0u : 4u);
+        size_t total = table + colors * entry;
+        return total <= size ? total : size;
+    }
+    return bsz <= size ? bsz : size;
 }
 
 /* ---- Internal state tables (client GDI objects, window FNID/private data, IMM contexts, cursor/icon cache, DPI/input) ---- */
@@ -294,6 +398,19 @@ struct w32_icon_cache_entry {
     W32_POINT hotspot;
 };
 static std::unordered_map<uintptr_t, w32_icon_cache_entry> w32_icon_meta;
+
+struct w32_dib_brush_info {
+    std::vector<BYTE> info_bytes;
+    std::vector<BYTE> bits_bytes;
+    UINT usage;
+};
+static std::unordered_map<uintptr_t, w32_dib_brush_info> w32_dib_brushes;
+
+struct w32_sys_pen_entry {
+    HANDLE pen;
+    DWORD color;
+};
+static w32_sys_pen_entry w32_sys_pens[31];
 
 static DWORD w32_startup_flags = 0;
 static BOOL w32_touchpad_capable = FALSE;
@@ -422,8 +539,7 @@ static WINAPI BOOL tt_NtGdiComputeXformCoefficients(HDC hdc)
 {
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     if (!fn) return FALSE;
-    DWORD t = fn(hdc);
-    return (t == W32_OBJ_DC || t == W32_OBJ_MEMDC) ? TRUE : FALSE;
+    return w32_is_dc_type(fn(hdc)) ? TRUE : FALSE;
 }
 
 static WINAPI HANDLE tt_NtGdiCreateClientObj(ULONG type)
@@ -431,11 +547,17 @@ static WINAPI HANDLE tt_NtGdiCreateClientObj(ULONG type)
     pthread_mutex_lock(&w32_state_lock);
     uint32_t idx = w32_client_seq++;
     if (w32_client_seq >= 0xFFFFu) w32_client_seq = 1;
-    uintptr_t hval = (uintptr_t)((type & 0x007F0000u) | (idx & 0xFFFFu) | 0x40000000u);
-    while (w32_client_objs.find(hval) != w32_client_objs.end()) hval += 0x1000000u;
-    w32_client_objs[hval] = { type };
+    uintptr_t hval = (uintptr_t)((type & 0x007F0000u) | (idx & 0xFFFFu) | 0x80000000u);
+    bool placed = false;
+    for (unsigned attempt = 0; attempt < 256; attempt++) {
+        if (w32_client_objs.find(hval) == w32_client_objs.end()) { placed = true; break; }
+        uint32_t next_idx = ((uint32_t)hval + 1u) & 0xFFFFu;
+        if (!next_idx) next_idx = 1;
+        hval = (uintptr_t)((type & 0x007F0000u) | next_idx | 0x80000000u);
+    }
+    if (placed) w32_client_objs[hval] = { type };
     pthread_mutex_unlock(&w32_state_lock);
-    return (HANDLE)hval;
+    return placed ? (HANDLE)hval : nullptr;
 }
 
 static WINAPI BOOL tt_NtGdiDeleteClientObj(HGDIOBJ obj)
@@ -454,17 +576,26 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
     (void)is_8x8; (void)pen; (void)client;
     if (!data || size < 12 || !w32_probe_r(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     W32_FN(HANDLE, "gdi32", CreateDIBPatternBrushPt, const void *, UINT);
-    return fn ? fn(data, coloruse) : nullptr;
+    HANDLE h = fn ? fn(data, coloruse) : nullptr;
+    if (h) {
+        const BYTE *raw = (const BYTE *)data;
+        size_t info_sz = w32_packed_dib_info_size(raw, size, coloruse);
+        w32_dib_brush_info bi{};
+        bi.info_bytes.assign(raw, raw + info_sz);
+        if (info_sz < size) bi.bits_bytes.assign(raw + info_sz, raw + size);
+        bi.usage = coloruse;
+        pthread_mutex_lock(&w32_state_lock);
+        w32_dib_brushes[(uintptr_t)h] = std::move(bi);
+        pthread_mutex_unlock(&w32_state_lock);
+    }
+    return h;
 }
 
 static WINAPI HANDLE tt_NtGdiCreateDIBSection(HDC hdc, HANDLE section, DWORD offset, const void *bmi,
     UINT usage, UINT header_size, ULONG flags, ULONG_PTR color_space, void **bits)
 {
     (void)flags; (void)color_space;
-    if (!bmi || (header_size && !w32_probe_r(bmi, header_size)) || !w32_probe_r(bmi, 12)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
+    if (!w32_probe_dib_info(bmi, header_size, false)) return nullptr;
     if (bits && !w32_probe_w(bits, sizeof(void *))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     W32_FN(HANDLE, "gdi32", CreateDIBSection, HDC, const void *, UINT, void **, HANDLE, DWORD);
     return fn ? fn(hdc, bmi, usage, bits, section, offset) : nullptr;
@@ -474,8 +605,8 @@ static WINAPI HANDLE tt_NtGdiCreateDIBitmapInternal(HDC hdc, INT width, INT heig
     const void *bits, const void *data, UINT coloruse, UINT max_info, UINT max_bits, ULONG flags, HANDLE xform)
 {
     (void)flags; (void)xform;
-    if (data && max_info && !w32_probe_r(data, max_info)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    if (bits && max_bits && !w32_probe_r(bits, max_bits)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    if (data && !w32_probe_dib_info(data, max_info, false)) return nullptr;
+    if (bits && !w32_probe_r(bits, max_bits ? max_bits : 1)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     if (!data) {
         W32_FN(HANDLE, "gdi32", CreateCompatibleBitmap, HDC, INT, INT);
         return fn ? fn(hdc, width, height) : nullptr;
@@ -505,8 +636,12 @@ static WINAPI HDC tt_NtGdiCreateMetafileDC(HDC hdc)
 static WINAPI HANDLE tt_NtGdiCreatePaletteInternal(const W32_LOGPALETTE *palette, UINT count)
 {
     if (!palette || !w32_probe_r(palette, sizeof(WORD) * 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    WORD pal_num = 0;
+    if (!w32_read_val(&palette->palNumEntries, &pal_num)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    size_t nent = count > pal_num ? (size_t)count : (size_t)pal_num;
     size_t ent_bytes = 0;
-    if (!w32_mul_ok(count, sizeof(W32_PALETTEENTRY), &ent_bytes) ||
+    if (!w32_mul_ok(nent, sizeof(W32_PALETTEENTRY), &ent_bytes) ||
+        ent_bytes > SIZE_MAX - sizeof(WORD) * 2 ||
         !w32_probe_r(palette, sizeof(WORD) * 2 + ent_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
@@ -606,7 +741,7 @@ static WINAPI INT w32_enum_fonts_cb(const void *lf, const void *tm, DWORD type, 
         memset(&e, 0, sizeof(e));
         e.type = type;
         if (lf) memcpy(&e.lf, lf, sizeof(W32_ENUMLOGFONTEXW));
-        if (tm) memcpy(&e.tm, tm, sizeof(W32_NEWTEXTMETRICW));
+        if (tm) memcpy(&e.tm, tm, sizeof(W32_NEWTEXTMETRICEXW));
     }
     ctx->count++;
     return 1;
@@ -619,6 +754,11 @@ static WINAPI BOOL tt_NtGdiEnumFonts(HDC hdc, ULONG type, ULONG win32_compat, UL
     if (!count || !w32_probe_w(count, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ULONG in_bytes = *count;
     if (buf && in_bytes && !w32_probe_w(buf, in_bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    W32_FN2(DWORD, "gdi32", GetObjectType, HGDIOBJ);
+    if (!p_GetObjectType || !w32_is_dc_type(p_GetObjectType(hdc))) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     W32_LOGFONTW lf{};
     lf.lfCharSet = (BYTE)charset;
     if (face_name_len) {
@@ -633,7 +773,7 @@ static WINAPI BOOL tt_NtGdiEnumFonts(HDC hdc, ULONG type, ULONG win32_compat, UL
     W32_FN(INT, "gdi32", EnumFontFamiliesExW, HDC, W32_LOGFONTW *, INT (WINAPI *)(const void *, const void *, DWORD, LPARAM), LPARAM, DWORD);
     if (!fn) return FALSE;
     w32_enum_fonts_ctx ctx{ (W32_FONT_ENUM_ENTRY *)buf, in_bytes / (ULONG)sizeof(W32_FONT_ENUM_ENTRY), 0 };
-    fn(hdc, &lf, w32_enum_fonts_cb, (LPARAM)&ctx, 0);
+    if (!fn(hdc, &lf, w32_enum_fonts_cb, (LPARAM)&ctx, 0)) return FALSE;
     *count = ctx.count * (ULONG)sizeof(W32_FONT_ENUM_ENTRY);
     return buf ? (ctx.count <= ctx.cap ? TRUE : FALSE) : TRUE;
 }
@@ -710,7 +850,8 @@ static WINAPI BOOL tt_NtGdiExtTextOutW(HDC hdc, INT x, INT y, UINT flags, const 
         return FALSE;
     }
     size_t dbytes = 0;
-    if (dx && count && (!w32_mul_ok(count, sizeof(INT), &dbytes) || !w32_probe_r(dx, dbytes))) {
+    size_t dx_stride = (flags & 0x2000u /* ETO_PDY */) ? (2u * sizeof(INT)) : sizeof(INT);
+    if (dx && count && (!w32_mul_ok(count, dx_stride, &dbytes) || !w32_probe_r(dx, dbytes))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -747,7 +888,7 @@ static WINAPI BOOL tt_NtGdiGetDCDword(HDC hdc, UINT method, DWORD *result)
     if (!result || !w32_probe_w(result, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     DWORD ot = fn ? fn(hdc) : 0;
-    if (ot != W32_OBJ_DC && ot != W32_OBJ_MEMDC) return FALSE;
+    if (!w32_is_dc_type(ot)) return FALSE;
     switch (method) {
     case 0: { W32_FN(INT, "gdi32", GetArcDirection, HDC); *result = fn ? (DWORD)fn(hdc) : 1; return TRUE; }
     case 1: { W32_FN(DWORD, "gdi32", GetBkColor, HDC); *result = fn ? fn(hdc) : 0xFFFFFFu; return TRUE; }
@@ -770,7 +911,7 @@ static WINAPI BOOL tt_NtGdiGetAndSetDCDword(HDC hdc, UINT method, DWORD value, D
     if (result && !w32_probe_w(result, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     DWORD ot = fn ? fn(hdc) : 0;
-    if (ot != W32_OBJ_DC && ot != W32_OBJ_MEMDC) return FALSE;
+    if (!w32_is_dc_type(ot)) return FALSE;
     DWORD prev = 0;
     switch (method) {
     case 8:   { W32_FN(INT, "gdi32", SetMapMode, HDC, INT); if (!fn) return FALSE; prev = (DWORD)fn(hdc, (INT)value); break; }
@@ -791,7 +932,15 @@ static WINAPI BOOL tt_NtGdiGetAndSetDCDword(HDC hdc, UINT method, DWORD value, D
 static WINAPI BOOL tt_NtGdiGetCharABCWidthsW(HDC hdc, UINT first, UINT last, WCHAR *chars, ULONG flags, void *buffer)
 {
     if (!buffer) return FALSE;
-    UINT count = chars ? last : (last >= first ? last - first + 1 : 0);
+    bool by_idx = (flags & 0x02u /* NTGDI_GETCHARABCWIDTHS_INDICES */) != 0;
+    UINT count = 0;
+    if (chars || by_idx) {
+        count = last;
+    } else if (last >= first) {
+        uint64_t diff = (uint64_t)last - (uint64_t)first + 1u;
+        if (diff > 0xFFFFFFFFu) return FALSE;
+        count = (UINT)diff;
+    }
     if (!count) return FALSE;
     size_t elem = (flags & 0x01u) ? sizeof(W32_ABC) : sizeof(W32_ABCFLOAT);
     size_t bytes = 0;
@@ -829,7 +978,15 @@ static WINAPI BOOL tt_NtGdiGetCharABCWidthsW(HDC hdc, UINT first, UINT last, WCH
 static WINAPI BOOL tt_NtGdiGetCharWidthW(HDC hdc, UINT first_char, UINT last_char, WCHAR *chars, ULONG flags, void *buffer)
 {
     if (!buffer) return FALSE;
-    UINT count = chars ? last_char : (last_char >= first_char ? last_char - first_char + 1 : 0);
+    bool by_idx = (flags & 0x08u /* NTGDI_GETCHARWIDTH_INDICES */) != 0;
+    UINT count = 0;
+    if (chars || by_idx) {
+        count = last_char;
+    } else if (last_char >= first_char) {
+        uint64_t diff = (uint64_t)last_char - (uint64_t)first_char + 1u;
+        if (diff > 0xFFFFFFFFu) return FALSE;
+        count = (UINT)diff;
+    }
     if (!count) return FALSE;
     size_t bytes = 0;
     if (!w32_mul_ok(count, sizeof(INT), &bytes) || !w32_probe_w(buffer, bytes)) {
@@ -894,8 +1051,8 @@ static WINAPI BOOL tt_NtGdiGetDCPoint(HDC hdc, UINT method, W32_POINT *result)
 static WINAPI INT tt_NtGdiGetDIBitsInternal(HDC hdc, HANDLE hbitmap, UINT startscan, UINT lines,
     void *bits, void *info, UINT coloruse, UINT max_bits, UINT max_info)
 {
-    if (!info || !w32_probe_w(info, max_info ? max_info : 12)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (bits && max_bits && !w32_probe_w(bits, max_bits)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!w32_probe_dib_info(info, max_info, true)) return 0;
+    if (bits && !w32_probe_w(bits, max_bits ? max_bits : 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     W32_FN(INT, "gdi32", GetDIBits, HDC, HANDLE, UINT, UINT, void *, void *, UINT);
     return fn ? fn(hdc, hbitmap, startscan, lines, bits, info, coloruse) : 0;
 }
@@ -971,9 +1128,10 @@ static WINAPI BOOL tt_NtGdiGetTextMetricsW(HDC hdc, W32_TEXTMETRICW *metrics, UL
 
 static WINAPI BOOL tt_NtGdiGradientFill(HDC hdc, void *vert_array, ULONG nvert, void *grad_array, ULONG ngrad, ULONG mode)
 {
-    size_t vb = 0;
+    size_t vb = 0, gb = 0;
     if (nvert && (!vert_array || !w32_mul_ok(nvert, 16, &vb) || !w32_probe_r(vert_array, vb))) return FALSE;
-    if (ngrad && !grad_array) return FALSE;
+    size_t gelem = (mode == 2 /* GRADIENT_FILL_TRIANGLE */) ? 12u : 8u;
+    if (ngrad && (!grad_array || !w32_mul_ok(ngrad, gelem, &gb) || !w32_probe_r(grad_array, gb))) return FALSE;
     W32_FN(BOOL, "gdi32", GdiGradientFill, HDC, void *, ULONG, void *, ULONG, ULONG);
     return fn ? fn(hdc, vert_array, nvert, grad_array, ngrad, mode) : FALSE;
 }
@@ -994,17 +1152,38 @@ static WINAPI HANDLE tt_NtGdiHfontCreate(const void *logfont, ULONG size, ULONG 
 static WINAPI BOOL tt_NtGdiIcmBrushInfo(HDC hdc, HANDLE handle, void *info, void *bits,
     ULONG *bits_size, UINT *usage, BOOL *unk, UINT mode)
 {
-    (void)hdc; (void)unk;
+    (void)hdc;
     if (!handle || !info || !bits_size || !w32_probe_w(bits_size, sizeof(ULONG))) return FALSE;
+    if (usage && !w32_probe_w(usage, sizeof(UINT))) return FALSE;
+    if (unk && !w32_probe_w(unk, sizeof(BOOL))) return FALSE;
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     if (!fn || fn(handle) != W32_OBJ_BRUSH) return FALSE;
     if (mode != 0 /* IcmQueryBrush */) return FALSE;
-    W32_LOGBRUSH lb{};
-    W32_FN2(INT, "gdi32", GetObjectW, HGDIOBJ, INT, void *);
-    if (!p_GetObjectW || p_GetObjectW(handle, (INT)sizeof(lb), &lb) < (INT)sizeof(lb)) return FALSE;
-    if (lb.lbStyle != 5 /* BS_DIBPATTERN */ && lb.lbStyle != 6 /* BS_DIBPATTERNPT */) return FALSE;
-    if (usage && w32_probe_w(usage, sizeof(UINT))) *usage = (UINT)(lb.lbColor & 0xFFFFu);
-    if (bits && *bits_size && !w32_probe_w(bits, *bits_size)) return FALSE;
+    w32_dib_brush_info entry{};
+    bool found = false;
+    pthread_mutex_lock(&w32_state_lock);
+    auto it = w32_dib_brushes.find((uintptr_t)handle);
+    if (it != w32_dib_brushes.end()) { entry = it->second; found = true; }
+    pthread_mutex_unlock(&w32_state_lock);
+    if (!found || entry.info_bytes.empty()) return FALSE;
+    if (!w32_probe_w(info, entry.info_bytes.size())) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    memcpy(info, entry.info_bytes.data(), entry.info_bytes.size());
+    if (usage) *usage = entry.usage;
+    if (unk) *unk = FALSE;
+    ULONG req_bits = (ULONG)entry.bits_bytes.size();
+    if (!bits) {
+        *bits_size = req_bits;
+        return TRUE;
+    }
+    if (*bits_size < req_bits) {
+        *bits_size = req_bits;
+        return FALSE;
+    }
+    if (req_bits) {
+        if (!w32_probe_w(bits, req_bits)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        memcpy(bits, entry.bits_bytes.data(), req_bits);
+    }
+    *bits_size = req_bits;
     return TRUE;
 }
 
@@ -1093,7 +1272,7 @@ static WINAPI HDC tt_NtGdiOpenDCW(UNICODE_STRING *device, const void *devmode, U
     const WCHAR *dev_w = nullptr, *out_w = nullptr;
     if (!w32_probe_us(device, false, dev_buf, &dev_w)) return nullptr;
     if (!w32_probe_us(output, false, out_buf, &out_w)) return nullptr;
-    if (devmode && !w32_probe_r(devmode, 72)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    if (!w32_probe_devmode_r(devmode)) return nullptr;
     static const WCHAR disp_name[] = { 'D','I','S','P','L','A','Y',0 };
     const WCHAR *drv = (is_display && (!dev_w || !*dev_w)) ? disp_name : dev_w;
     W32_FN(HDC, "gdi32", CreateDCW, const WCHAR *, const WCHAR *, const WCHAR *, const void *);
@@ -1126,6 +1305,26 @@ static WINAPI ULONG tt_NtGdiPolyPolyDraw(HDC hdc, const W32_POINT *points, const
     if (!points || !counts || !count) return 0;
     size_t cb = 0;
     if (!w32_mul_ok(count, sizeof(ULONG), &cb) || !w32_probe_r(counts, cb)) return 0;
+    size_t total_pts = 0;
+    if (function == 3 || function == 4 || function == 5) {
+        total_pts = counts[0];
+    } else if (function == 1 || function == 2 || function == 6) {
+        bool signed_counts = (function == 1 || function == 6);
+        if (signed_counts && (INT)count < 0) return 0;
+        for (DWORD i = 0; i < count; i++) {
+            ULONG c = counts[i];
+            if (signed_counts && (INT)c < 0) return 0;
+            if (c > SIZE_MAX - total_pts) return 0;
+            total_pts += c;
+        }
+    } else {
+        return 0;
+    }
+    size_t pb = 0;
+    if (!w32_mul_ok(total_pts, sizeof(W32_POINT), &pb) || !w32_probe_r(points, pb)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     switch (function) {
     case 1: { /* NtGdiPolyPolygon */
         W32_FN(BOOL, "gdi32", PolyPolygon, HDC, const W32_POINT *, const INT *, INT);
@@ -1181,7 +1380,7 @@ static WINAPI BOOL tt_NtGdiRemoveFontResourceW(const WCHAR *str, ULONG size, ULO
 static WINAPI BOOL tt_NtGdiResetDC(HDC hdc, const void *devmode, BOOL *banding, void *driver_info, void *dev)
 {
     (void)driver_info; (void)dev;
-    if (devmode && !w32_probe_r(devmode, 72)) return FALSE;
+    if (!w32_probe_devmode_r(devmode)) return FALSE;
     if (banding && !w32_probe_w(banding, sizeof(BOOL))) return FALSE;
     W32_FN(HDC, "gdi32", ResetDCW, HDC, const void *);
     if (!fn || !fn(hdc, devmode)) return FALSE;
@@ -1254,8 +1453,8 @@ static WINAPI INT tt_NtGdiSetDIBitsToDeviceInternal(HDC hdc, INT x_dst, INT y_ds
     UINT coloruse, UINT max_bits, UINT max_info, BOOL xform_coords, HANDLE xform)
 {
     (void)xform_coords; (void)xform;
-    if (!bmi || !w32_probe_r(bmi, max_info ? max_info : 12)) return 0;
-    if (bits && max_bits && !w32_probe_r(bits, max_bits)) return 0;
+    if (!w32_probe_dib_info(bmi, max_info, false)) return 0;
+    if (bits && !w32_probe_r(bits, max_bits ? max_bits : 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     W32_FN(INT, "gdi32", SetDIBitsToDevice, HDC, INT, INT, DWORD, DWORD, INT, INT, UINT, UINT, const void *, const void *, UINT);
     return fn ? fn(hdc, x_dst, y_dst, cx, cy, x_src, y_src, startscan, lines, bits, bmi, coloruse) : 0;
 }
@@ -1303,8 +1502,8 @@ static WINAPI BOOL tt_NtGdiSetTextJustification(HDC hdc, INT extra, INT breaks)
 static WINAPI INT tt_NtGdiStartDoc(HDC hdc, const void *doc, BOOL *banding, INT job)
 {
     (void)job;
-    if (doc && !w32_probe_r(doc, sizeof(INT) + 3 * sizeof(void *))) return -1;
-    if (banding && !w32_probe_w(banding, sizeof(BOOL))) return -1;
+    if (doc && !w32_probe_r(doc, sizeof(W32_DOCINFOW))) { tt_set_last_error(ERROR_NOACCESS); return -1; }
+    if (banding && !w32_probe_w(banding, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS); return -1; }
     W32_FN(INT, "gdi32", StartDocW, HDC, const void *);
     INT r = fn ? fn(hdc, doc) : -1;
     if (r > 0 && banding) *banding = FALSE;
@@ -1330,8 +1529,8 @@ static WINAPI INT tt_NtGdiStretchDIBitsInternal(HDC hdc, INT x_dst, INT y_dst, I
     UINT coloruse, DWORD rop, UINT max_info, UINT max_bits, HANDLE xform)
 {
     (void)xform;
-    if (!bmi || !w32_probe_r(bmi, max_info ? max_info : 12)) return 0;
-    if (bits && max_bits && !w32_probe_r(bits, max_bits)) return 0;
+    if (!w32_probe_dib_info(bmi, max_info, false)) return 0;
+    if (bits && !w32_probe_r(bits, max_bits ? max_bits : 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     W32_FN(INT, "gdi32", StretchDIBits, HDC, INT, INT, INT, INT, INT, INT, INT, INT, const void *, const void *, UINT, DWORD);
     return fn ? fn(hdc, x_dst, y_dst, width_dst, height_dst, x_src, y_src, width_src, height_src, bits, bmi, coloruse, rop) : 0;
 }
@@ -1465,20 +1664,42 @@ static WINAPI UINT_PTR tt_NtUserQueryInputContext(HANDLE handle, UINT attr)
     return ret;
 }
 
+static bool w32_valid_icon(HANDLE h)
+{
+    if (!h) return false;
+    pthread_mutex_lock(&w32_state_lock);
+    bool cached = (w32_icon_meta.find((uintptr_t)h) != w32_icon_meta.end());
+    pthread_mutex_unlock(&w32_state_lock);
+    if (cached) return true;
+    W32_ICONINFO ii{};
+    W32_FN(BOOL, "user32", GetIconInfo, HANDLE, W32_ICONINFO *);
+    if (!fn || !fn(h, &ii)) return false;
+    W32_FN2(BOOL, "gdi32", DeleteObject, HGDIOBJ);
+    if (p_DeleteObject) {
+        if (ii.hbmMask) p_DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) p_DeleteObject(ii.hbmColor);
+    }
+    return true;
+}
+
 static WINAPI UINT tt_NtUserAssociateInputContext(HWND hwnd, HANDLE ctx, ULONG flags)
 {
     W32_FN(BOOL, "user32", IsWindow, HWND);
     if (!fn || !fn(hwnd)) return 2 /* AICR_FAILED */;
     HANDLE real_ctx = ctx;
-    pthread_mutex_lock(&w32_state_lock);
     if (ctx) {
+        pthread_mutex_lock(&w32_state_lock);
         auto it = w32_imcs.find((uintptr_t)ctx);
         if (it != w32_imcs.end() && it->second.real_himc) real_ctx = it->second.real_himc;
+        pthread_mutex_unlock(&w32_state_lock);
     }
-    w32_hwnd_imc[(uintptr_t)hwnd] = ctx;
-    pthread_mutex_unlock(&w32_state_lock);
     W32_FN2(BOOL, "imm32", ImmAssociateContextEx, HWND, HANDLE, DWORD);
-    if (p_ImmAssociateContextEx) p_ImmAssociateContextEx(hwnd, real_ctx, flags);
+    if (!p_ImmAssociateContextEx || !p_ImmAssociateContextEx(hwnd, real_ctx, flags))
+        return 2 /* AICR_FAILED */;
+    pthread_mutex_lock(&w32_state_lock);
+    if (flags & 0x0010u /* IACE_DEFAULT */) w32_hwnd_imc.erase((uintptr_t)hwnd);
+    else w32_hwnd_imc[(uintptr_t)hwnd] = ctx;
+    pthread_mutex_unlock(&w32_state_lock);
     return 0 /* AICR_OK */;
 }
 
@@ -1685,9 +1906,36 @@ static WINAPI ULONG_PTR tt_NtUserCallOneParam(ULONG_PTR arg, ULONG code)
         return fn ? (ULONG_PTR)fn((INT)arg) : 0;
     }
     case 8: { /* GetSysColorPen */
+        INT idx = (INT)arg;
+        if (idx < 0 || idx >= 31) return 0;
         W32_FN(DWORD, "user32", GetSysColor, INT);
         W32_FN2(HANDLE, "gdi32", CreatePen, INT, INT, DWORD);
-        return (fn && p_CreatePen) ? (ULONG_PTR)p_CreatePen(0, 1, fn((INT)arg)) : 0;
+        if (!fn || !p_CreatePen) return 0;
+        DWORD col = fn(idx);
+        pthread_mutex_lock(&w32_state_lock);
+        if (w32_sys_pens[idx].pen && w32_sys_pens[idx].color == col) {
+            HANDLE cached = w32_sys_pens[idx].pen;
+            pthread_mutex_unlock(&w32_state_lock);
+            return (ULONG_PTR)cached;
+        }
+        pthread_mutex_unlock(&w32_state_lock);
+        HANDLE np = p_CreatePen(0, 1, col);
+        if (!np) return 0;
+        HANDLE to_del = nullptr;
+        pthread_mutex_lock(&w32_state_lock);
+        if (w32_sys_pens[idx].pen && w32_sys_pens[idx].color == col) {
+            to_del = np;
+            np = w32_sys_pens[idx].pen;
+        } else {
+            w32_sys_pens[idx].pen = np;
+            w32_sys_pens[idx].color = col;
+        }
+        pthread_mutex_unlock(&w32_state_lock);
+        if (to_del) {
+            W32_FN2(BOOL, "gdi32", DeleteObject, HGDIOBJ);
+            if (p_DeleteObject) p_DeleteObject(to_del);
+        }
+        return (ULONG_PTR)np;
     }
     case 9: { /* GetSystemMetrics */
         W32_FN(INT, "user32", GetSystemMetrics, INT);
@@ -1740,7 +1988,10 @@ static WINAPI ULONG_PTR tt_NtUserCallTwoParam(ULONG_PTR arg1, ULONG_PTR arg2, UL
         return fn ? (ULONG_PTR)fn((HMENU)arg1, (void *)arg2) : 0;
     }
     case 2: { /* GetMonitorInfo */
-        if (!arg2 || !w32_probe_w((void *)arg2, 40)) return 0;
+        DWORD cb = 0;
+        if (!arg2 || !w32_read_val((const DWORD *)arg2, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (cb != 40u && cb != 104u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!w32_probe_w((void *)arg2, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         W32_FN(BOOL, "user32", GetMonitorInfoW, HANDLE, void *);
         return fn ? (ULONG_PTR)fn((HANDLE)arg1, (void *)arg2) : 0;
     }
@@ -1756,14 +2007,19 @@ static WINAPI ULONG_PTR tt_NtUserCallTwoParam(ULONG_PTR arg1, ULONG_PTR arg2, UL
     case 5: { /* SetIconParam */
         W32_FREE_ICON_PARAMS fp{};
         if (!arg2 || !w32_read_val((const W32_FREE_ICON_PARAMS *)arg2, &fp)) return 0;
+        if (!w32_valid_icon((HANDLE)arg1)) return 0;
         pthread_mutex_lock(&w32_state_lock);
         ULONG_PTR prev = w32_icon_param[(uintptr_t)arg1];
         w32_icon_param[(uintptr_t)arg1] = (ULONG_PTR)fp.param;
         pthread_mutex_unlock(&w32_state_lock);
         return prev;
     }
-    case 6: /* SetIMECompositionRect */
+    case 6: { /* SetIMECompositionRect */
+        W32_FN(BOOL, "user32", IsWindow, HWND);
+        if (!fn || !fn((HWND)arg1)) return 0;
+        if (!arg2 || !w32_probe_r((const void *)arg2, sizeof(W32_RECT))) return 0;
         return 1;
+    }
     case 7: { /* AdjustWindowRect */
         W32_ADJUST_RECT_PARAMS ap{};
         if (!arg1 || !arg2 || !w32_probe_w((void *)arg1, sizeof(W32_RECT)) ||
@@ -1899,7 +2155,8 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
     case 6: { W32_FN(WORD, "user32", GetClassWord, HWND, INT); return fn ? (ULONG_PTR)fn(hwnd, (INT)param) : 0; }
     case 7: { /* GetScrollInfo */
         W32_GET_SCROLL_PARAMS sp{};
-        if (!param || !w32_read_val((const W32_GET_SCROLL_PARAMS *)param, &sp) || !sp.info) return 0;
+        if (!param || !w32_read_val((const W32_GET_SCROLL_PARAMS *)param, &sp) ||
+            !sp.info || !w32_probe_w(sp.info, 28)) return 0;
         W32_FN(BOOL, "user32", GetScrollInfo, HWND, INT, void *);
         return fn ? (ULONG_PTR)fn(hwnd, sp.bar, sp.info) : 0;
     }
@@ -1944,8 +2201,10 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         W32_FN(INT, "user32", MapWindowPoints, HWND, HWND, W32_POINT *, UINT);
         return fn ? (ULONG_PTR)(LONG_PTR)fn(hwnd, mp.hwnd_to, mp.points, mp.count) : 0;
     }
-    case 21: /* MirrorRgn */
-        return 1;
+    case 21: { /* MirrorRgn */
+        W32_FN(BOOL, "gdi32", MirrorRgn, HWND, HANDLE);
+        return fn ? (ULONG_PTR)fn(hwnd, (HANDLE)param) : 0;
+    }
     case 22: { W32_FN(HANDLE, "user32", MonitorFromWindow, HWND, DWORD); return fn ? (ULONG_PTR)fn(hwnd, (DWORD)param) : 0; }
     case 23: { /* ScreenToClient */
         if (!param || !w32_probe_w((void *)param, sizeof(W32_POINT))) return 0;
@@ -1953,12 +2212,16 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         return fn ? (ULONG_PTR)fn(hwnd, (W32_POINT *)param) : 0;
     }
     case 24: { /* SetDialogInfo */
+        W32_FN(BOOL, "user32", IsWindow, HWND);
+        if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
         w32_hwnd_dlginfo[(uintptr_t)hwnd] = (void *)param;
         pthread_mutex_unlock(&w32_state_lock);
         return 0;
     }
     case 25: { /* SetMDIClientInfo */
+        W32_FN(BOOL, "user32", IsWindow, HWND);
+        if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
         w32_hwnd_mdiinfo[(uintptr_t)hwnd] = (void *)param;
         pthread_mutex_unlock(&w32_state_lock);
@@ -1984,6 +2247,8 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
     case 31: { /* SetPrivateData */
         W32_PRIV_SET_PARAMS sp{};
         if (!param || !w32_read_val((const W32_PRIV_SET_PARAMS *)param, &sp)) return 0;
+        W32_FN(BOOL, "user32", IsWindow, HWND);
+        if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
         int64_t prev = w32_hwnd_priv[(uintptr_t)hwnd][sp.offset];
         w32_hwnd_priv[(uintptr_t)hwnd][sp.offset] = sp.value;
@@ -2000,7 +2265,7 @@ static WINAPI LONG tt_NtUserChangeDisplaySettings(UNICODE_STRING *devname, void 
     std::u16string d;
     const WCHAR *dw = nullptr;
     if (!w32_probe_us(devname, false, d, &dw)) return -2 /* DISP_CHANGE_BADMODE */;
-    if (devmode && !w32_probe_r(devmode, 72)) return -2;
+    if (!w32_probe_devmode_r(devmode)) return -2;
     W32_FN(LONG, "user32", ChangeDisplaySettingsExW, const WCHAR *, void *, HWND, DWORD, void *);
     return fn ? fn(dw, devmode, hwnd, flags, lparam) : -1;
 }
@@ -2022,7 +2287,7 @@ static WINAPI HANDLE tt_NtUserCreateDesktopEx(void *attr, UNICODE_STRING *device
     std::u16string dev;
     const WCHAR *dev_w = nullptr;
     if (!w32_probe_us(device, false, dev, &dev_w)) return nullptr;
-    if (devmode && !w32_probe_r(devmode, 72)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    if (!w32_probe_devmode_r(devmode)) return nullptr;
     W32_FN(HANDLE, "user32", CreateDesktopW, const WCHAR *, const WCHAR *, void *, DWORD, DWORD, void *);
     return fn ? fn(oa.has_name ? (const WCHAR *)oa.name.c_str() : nullptr, dev_w, devmode, flags, access, nullptr) : nullptr;
 }
@@ -2086,6 +2351,9 @@ static WINAPI LRESULT tt_NtUserDispatchMessage(const W32_MSG *msg)
 static WINAPI NTSTATUS tt_NtUserDisplayConfigGetDeviceInfo(void *packet)
 {
     if (!packet || !w32_probe_w(packet, 20)) return W32_ST_INVALID_PARAM;
+    UINT hdr_size = 0;
+    if (!w32_read_val((const UINT *)((const BYTE *)packet + 4), &hdr_size)) return W32_ST_ACCESS_VIOLATION;
+    if (hdr_size < 20u || hdr_size > 65536u || !w32_probe_w(packet, hdr_size)) return W32_ST_INVALID_PARAM;
     W32_FN(LONG, "user32", DisplayConfigGetDeviceInfo, void *);
     if (!fn) return W32_ST_UNSUCCESSFUL;
     LONG err = fn(packet);
@@ -2126,7 +2394,11 @@ static WINAPI NTSTATUS tt_NtUserEnumDisplayDevices(UNICODE_STRING *device, DWORD
     std::u16string d;
     const WCHAR *dw = nullptr;
     if (!w32_probe_us(device, false, d, &dw)) return W32_ST_INVALID_PARAM;
-    if (!info || !w32_probe_w(info, sizeof(DWORD))) return W32_ST_INVALID_PARAM;
+    DWORD cb = 0;
+    if (!info || !w32_read_val((const DWORD *)info, &cb)) return W32_ST_INVALID_PARAM;
+    if (cb < 328u) return W32_ST_UNSUCCESSFUL;
+    size_t pbytes = cb >= 840u ? 840u : 328u;
+    if (!w32_probe_w(info, pbytes)) return W32_ST_ACCESS_VIOLATION;
     W32_FN(BOOL, "user32", EnumDisplayDevicesW, const WCHAR *, DWORD, void *, DWORD);
     return (fn && fn(dw, index, info, flags)) ? W32_ST_SUCCESS : W32_ST_UNSUCCESSFUL;
 }
@@ -2136,7 +2408,7 @@ static WINAPI BOOL tt_NtUserEnumDisplaySettings(UNICODE_STRING *device, DWORD mo
     std::u16string d;
     const WCHAR *dw = nullptr;
     if (!w32_probe_us(device, false, d, &dw)) return FALSE;
-    if (!dev_mode || !w32_probe_w(dev_mode, 72)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!dev_mode || !w32_probe_w(dev_mode, 220)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     W32_FN(BOOL, "user32", EnumDisplaySettingsExW, const WCHAR *, DWORD, void *, DWORD);
     return fn ? fn(dw, mode, dev_mode, flags) : FALSE;
 }
@@ -2161,7 +2433,9 @@ static WINAPI HANDLE tt_NtUserFindExistingCursorIcon(UNICODE_STRING *module, UNI
 
 static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
 {
-    if (!name || !w32_probe_r(name, sizeof(UNICODE_STRING))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    UNICODE_STRING u{};
+    if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (u.MaximumLength < sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     WCHAR tmp[256];
     W32_FN(UINT, "kernel32", GlobalGetAtomNameW, WORD, WCHAR *, INT);
     UINT n = fn ? fn(atom, tmp, 256) : 0;
@@ -2170,12 +2444,13 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         n = p_GetAtomNameW ? p_GetAtomNameW(atom, tmp, 256) : 0;
     }
     if (!n) return 0;
-    if (!w32_write_us(name, tmp, n)) return 0;
-    return n;
+    size_t copied = 0;
+    if (!w32_write_us_n(name, tmp, n, &copied)) return 0;
+    return (ULONG)copied;
 }
 
 static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *name, W32_WNDCLASSEXW *wc,
-    W32_CLIENT_MENU_NAME **menu_name, BOOL ansi)
+    void **menu_name, BOOL ansi)
 {
     if (!wc || !w32_probe_w(wc, sizeof(*wc))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (menu_name && !w32_probe_w(menu_name, sizeof(*menu_name))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
@@ -2183,20 +2458,29 @@ static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *n
     const WCHAR *nw = nullptr;
     bool is_atom = false;
     if (!w32_probe_us(name, true, nbuf, &nw, &is_atom)) return 0;
+    const WCHAR *orig_cls = wc->lpszClassName;
     if (menu_name) *menu_name = nullptr;
     if (ansi) {
         tt::A8 na(is_atom ? nullptr : nw);
         const char *na_p = is_atom ? (const char *)nw : na.c_str();
         W32_FN(BOOL, "user32", GetClassInfoExA, HINSTANCE, const char *, W32_WNDCLASSEXA *);
-        return (fn && fn(instance, na_p, (W32_WNDCLASSEXA *)wc)) ? 1 : 0;
+        if (!fn || !fn(instance, na_p, (W32_WNDCLASSEXA *)wc)) return 0;
+        wc->lpszClassName = orig_cls;
+        tt_class *c = tt_user32::find_or_system_class(na_p, false);
+        return c ? c->atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
     }
     W32_FN(BOOL, "user32", GetClassInfoExW, HINSTANCE, const WCHAR *, W32_WNDCLASSEXW *);
-    return (fn && fn(instance, nw, wc)) ? 1 : 0;
+    if (!fn || !fn(instance, nw, wc)) return 0;
+    wc->lpszClassName = orig_cls;
+    tt_class *c = tt_user32::find_or_system_class(nw, true);
+    return c ? c->atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
 }
 
 static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *name)
 {
-    if (!name || !w32_probe_r(name, sizeof(UNICODE_STRING))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    UNICODE_STRING u{};
+    if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (u.MaximumLength <= sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     WCHAR tmp[256];
     INT n = 0;
     if (real) {
@@ -2207,8 +2491,9 @@ static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *na
         n = fn ? fn(hwnd, tmp, 256) : 0;
     }
     if (n <= 0) return 0;
-    if (!w32_write_us(name, tmp, (size_t)n)) return 0;
-    return n;
+    size_t copied = 0;
+    if (!w32_write_us_n(name, tmp, (size_t)n, &copied)) return 0;
+    return (INT)copied;
 }
 
 static WINAPI HANDLE tt_NtUserGetClipboardData(UINT format, W32_GET_CLIPBOARD_PARAMS *params)
@@ -2347,25 +2632,33 @@ static WINAPI BOOL tt_NtUserGetPointerInfoList(UINT32 id, DWORD type, UINT_PTR u
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!size || type == 4 /* PT_MOUSE */ || type < 1 || type > 5) {
+    SIZE_T need_size = 0;
+    switch (type) {
+    case 1: /* PT_POINTER */  need_size = sizeof(void *) == 8 ? 96u : 88u; break;
+    case 2: /* PT_TOUCH */
+    case 5: /* PT_TOUCHPAD */ need_size = sizeof(void *) == 8 ? 144u : 136u; break;
+    case 3: /* PT_PEN */      need_size = sizeof(void *) == 8 ? 120u : 112u; break;
+    default:
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pointer_info && *entry_count && *pointer_count) {
-        size_t tot = 0, prod = 0;
-        if (!w32_mul_ok(*entry_count, *pointer_count, &prod) || !w32_mul_ok(prod, size, &tot) ||
-            !w32_probe_w(pointer_info, tot)) {
-            tt_set_last_error(ERROR_NOACCESS);
-            return FALSE;
-        }
+    if (size != need_size || !pointer_info || !*entry_count || !*pointer_count) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-    if (type == 1 /* PT_POINTER */ && pointer_info) {
+    size_t tot = 0, prod = 0;
+    if (!w32_mul_ok(*entry_count, *pointer_count, &prod) || !w32_mul_ok(prod, size, &tot) ||
+        tot < need_size || !w32_probe_w(pointer_info, tot)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (type == 1 /* PT_POINTER */) {
         W32_FN(BOOL, "user32", GetPointerInfo, UINT32, void *);
         if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
-    } else if (type == 2 /* PT_TOUCH */ && pointer_info) {
+    } else if (type == 2 /* PT_TOUCH */ || type == 5 /* PT_TOUCHPAD */) {
         W32_FN(BOOL, "user32", GetPointerTouchInfo, UINT32, void *);
         if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
-    } else if (type == 3 /* PT_PEN */ && pointer_info) {
+    } else if (type == 3 /* PT_PEN */) {
         W32_FN(BOOL, "user32", GetPointerPenInfo, UINT32, void *);
         if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
     }
@@ -2382,15 +2675,10 @@ static WINAPI BOOL tt_NtUserGetProcessDefaultLayout(ULONG *layout)
 
 static WINAPI ULONG tt_NtUserGetProcessDpiAwarenessContext(HANDLE process)
 {
-    if (process && process != (HANDLE)(intptr_t)-1) {
-        W32_FN(DWORD, "kernel32", GetProcessId, HANDLE);
-        W32_FN2(DWORD, "kernel32", GetCurrentProcessId, void);
-        if (!fn || !p_GetCurrentProcessId || fn(process) != p_GetCurrentProcessId())
-            return 0x6010u /* NTUSER_DPI_UNAWARE */;
-    }
-    W32_FN(HANDLE, "user32", GetThreadDpiAwarenessContext, void);
-    ULONG ctx = fn ? (ULONG)(uintptr_t)fn() : 0x6010u;
-    return ctx ? (ctx & ~0x80000000u) : 0x6010u;
+    W32_FN(HANDLE, "user32", GetDpiAwarenessContextForProcess, HANDLE);
+    if (!fn) return 0;
+    ULONG ctx = (ULONG)(uintptr_t)fn(process);
+    return ctx ? (ctx & ~0x80000000u) : 0;
 }
 
 static WINAPI HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
@@ -2506,6 +2794,9 @@ static WINAPI LRESULT tt_NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, L
     void *result_info, DWORD type, BOOL ansi)
 {
     switch (type) {
+    case 0x029a: /* NtUserScrollBarWndProc */
+    case 0x029c: /* NtUserPopupMenuWndProc */
+    case 0x029d: /* NtUserDesktopWindowProc */
     case 0x029e: { /* NtUserDefWindowProc */
         if (ansi) {
             W32_FN(LRESULT, "user32", DefWindowProcA, HWND, UINT, WPARAM, LPARAM);
@@ -2565,14 +2856,8 @@ static WINAPI LRESULT tt_NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, L
         W32_FN(BOOL, "user32", SendMessageCallbackW, HWND, UINT, WPARAM, LPARAM, void *, ULONG_PTR);
         return fn ? fn(hwnd, msg, wparam, lparam, cp.callback, cp.data) : 0;
     }
-    default: {
-        if (ansi) {
-            W32_FN(LRESULT, "user32", DefWindowProcA, HWND, UINT, WPARAM, LPARAM);
-            return fn ? fn(hwnd, msg, wparam, lparam) : 0;
-        }
-        W32_FN(LRESULT, "user32", DefWindowProcW, HWND, UINT, WPARAM, LPARAM);
-        return fn ? fn(hwnd, msg, wparam, lparam) : 0;
-    }
+    default:
+        return 0;
     }
 }
 
@@ -2651,6 +2936,11 @@ static WINAPI LONG tt_NtUserQueryDisplayConfig(UINT32 flags, UINT32 *paths_count
         !w32_probe_w(modes_count, sizeof(UINT32)))
         return ERROR_INVALID_PARAMETER;
     if (topology_id && !w32_probe_w(topology_id, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
+    size_t pb = 0, mb = 0;
+    if (paths && *paths_count && (!w32_mul_ok(*paths_count, 72u, &pb) || !w32_probe_w(paths, pb)))
+        return ERROR_NOACCESS;
+    if (modes && *modes_count && (!w32_mul_ok(*modes_count, 64u, &mb) || !w32_probe_w(modes, mb)))
+        return ERROR_NOACCESS;
     W32_FN(LONG, "user32", QueryDisplayConfig, UINT32, UINT32 *, void *, UINT32 *, void *, UINT32 *);
     return fn ? fn(flags, paths_count, paths, modes_count, modes, topology_id) : ERROR_NOT_SUPPORTED;
 }
@@ -2663,18 +2953,24 @@ static WINAPI HWND tt_NtUserRealChildWindowFromPoint(HWND parent, LONG x, LONG y
 }
 
 static WINAPI WORD tt_NtUserRegisterClassExWOW(const W32_WNDCLASSEXW *wc, UNICODE_STRING *name,
-    UNICODE_STRING *version, W32_CLIENT_MENU_NAME *menu_name, DWORD fnid, DWORD flags, DWORD *wow)
+    UNICODE_STRING *version, void *menu_name, DWORD fnid, DWORD flags, DWORD *wow)
 {
     (void)version; (void)fnid; (void)wow;
     if (!wc || !w32_probe_r(wc, sizeof(*wc))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    std::u16string nbuf;
+    std::u16string nbuf, mbuf;
     const WCHAR *nw = nullptr;
     if (name && !w32_probe_us(name, true, nbuf, &nw)) return 0;
     W32_WNDCLASSEXW copy = *wc;
     copy.cbSize = sizeof(copy);
     if (nw) copy.lpszClassName = nw;
-    if (menu_name && w32_probe_r(menu_name, sizeof(*menu_name)) && menu_name->nameW)
-        copy.lpszMenuName = menu_name->nameW;
+    if (menu_name) {
+        if ((uintptr_t)menu_name <= 0xFFFFu) {
+            copy.lpszMenuName = (const WCHAR *)menu_name;
+        } else {
+            if (!w32_probe_wstr((const WCHAR *)menu_name, mbuf)) return 0;
+            copy.lpszMenuName = (const WCHAR *)mbuf.c_str();
+        }
+    }
     bool ansi = (flags & 1u /* CSF_ANSIPROC */) != 0;
     if (ansi) {
         W32_WNDCLASSEXA wca{};
@@ -2759,34 +3055,48 @@ static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32
 {
     if (params && !w32_probe_w(params, sizeof(*params))) return W32_ST_ACCESS_VIOLATION;
     HANDLE h = handle;
+    bool allocated = false;
     if (!h && params && params->data && params->size) {
         if (!w32_probe_r(params->data, params->size)) return W32_ST_ACCESS_VIOLATION;
         W32_FN(HANDLE, "kernel32", GlobalAlloc, UINT, SIZE_T);
         W32_FN2(void *, "kernel32", GlobalLock, HANDLE);
         W32_FN2(BOOL, "kernel32", GlobalUnlock, HANDLE);
-        if (fn && p_GlobalLock) {
-            h = fn(0x0002 /* GMEM_MOVEABLE */, params->size);
-            if (h) {
-                void *dst = p_GlobalLock(h);
-                if (dst) {
-                    memcpy(dst, params->data, params->size);
-                    if (p_GlobalUnlock) p_GlobalUnlock(h);
-                }
-            }
+        if (!fn || !p_GlobalLock) return W32_ST_UNSUCCESSFUL;
+        h = fn(0x0002 /* GMEM_MOVEABLE */, params->size);
+        if (!h) return W32_ST_NO_MEMORY;
+        void *dst = p_GlobalLock(h);
+        if (!dst) {
+            W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
+            if (p_GlobalFree) p_GlobalFree(h);
+            return W32_ST_NO_MEMORY;
         }
+        memcpy(dst, params->data, params->size);
+        if (p_GlobalUnlock) p_GlobalUnlock(h);
+        allocated = true;
     }
     W32_FN2(HANDLE, "user32", SetClipboardData, UINT, HANDLE);
-    HANDLE r = p_SetClipboardData ? p_SetClipboardData(format, h) : nullptr;
-    if (!r && h != handle && h) {
-        W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
-        if (p_GlobalFree) p_GlobalFree(h);
+    if (!p_SetClipboardData) {
+        if (allocated && h) {
+            W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
+            if (p_GlobalFree) p_GlobalFree(h);
+        }
+        return W32_ST_UNSUCCESSFUL;
+    }
+    tt_set_last_error(0);
+    HANDLE r = p_SetClipboardData(format, h);
+    DWORD err = tt_get_last_error();
+    if (!r && (h || err != 0)) {
+        if (allocated && h) {
+            W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
+            if (p_GlobalFree) p_GlobalFree(h);
+        }
         return W32_ST_UNSUCCESSFUL;
     }
     if (params) {
         W32_FN2(DWORD, "user32", GetClipboardSequenceNumber, void);
         params->seqno = p_GetClipboardSequenceNumber ? p_GetClipboardSequenceNumber() : 0;
     }
-    return (r || !h) ? W32_ST_SUCCESS : W32_ST_UNSUCCESSFUL;
+    return W32_ST_SUCCESS;
 }
 
 static WINAPI BOOL tt_NtUserSetCursorIconData(HANDLE cursor, UNICODE_STRING *module, UNICODE_STRING *res_name,
@@ -2827,7 +3137,9 @@ static WINAPI BOOL tt_NtUserSetProcessDpiAwarenessContext(ULONG awareness, ULONG
 {
     (void)unknown;
     W32_FN(BOOL, "user32", SetProcessDpiAwarenessContext, HANDLE);
-    return fn ? fn((HANDLE)(uintptr_t)awareness) : FALSE;
+    int32_t s = (int32_t)awareness;
+    HANDLE h = (s < 0 && s >= -5) ? (HANDLE)(intptr_t)s : (HANDLE)(uintptr_t)awareness;
+    return fn ? fn(h) : FALSE;
 }
 
 static WINAPI BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
@@ -2932,23 +3244,33 @@ static WINAPI UINT tt_NtUserThunkedMenuItemInfo(HMENU menu, UINT pos, UINT flags
     std::u16string sbuf;
     const WCHAR *sw = nullptr;
     if (str && !w32_probe_us(str, false, sbuf, &sw)) return 0;
+    constexpr UINT mii_nt4 = (UINT)offsetof(W32_MENUITEMINFOW, hbmpItem);
+    constexpr UINT mii_full = (UINT)sizeof(W32_MENUITEMINFOW);
     switch (method) {
     case 0: { /* NtUserSetMenuItemInfo */
-        if (!info || !w32_probe_r(info, offsetof(W32_MENUITEMINFOW, hbmpItem))) return 0;
-        W32_MENUITEMINFOW copy = *info;
+        UINT cb = 0;
+        if (!info || !w32_read_val(&info->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (cb != mii_nt4 && cb != mii_full) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!w32_probe_r(info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        W32_MENUITEMINFOW copy{};
+        memcpy(&copy, info, cb);
         if (sw) { copy.dwTypeData = (WCHAR *)sw; copy.cch = (UINT)sbuf.size(); }
         W32_FN(BOOL, "user32", SetMenuItemInfoW, HMENU, UINT, BOOL, const W32_MENUITEMINFOW *);
         return (fn && fn(menu, pos, flags ? TRUE : FALSE, &copy)) ? 1 : 0;
     }
     case 1: { /* NtUserInsertMenuItem */
-        if (!info || !w32_probe_r(info, offsetof(W32_MENUITEMINFOW, hbmpItem))) return 0;
-        W32_MENUITEMINFOW copy = *info;
+        UINT cb = 0;
+        if (!info || !w32_read_val(&info->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (cb != mii_nt4 && cb != mii_full) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!w32_probe_r(info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        W32_MENUITEMINFOW copy{};
+        memcpy(&copy, info, cb);
         if (sw) { copy.dwTypeData = (WCHAR *)sw; copy.cch = (UINT)sbuf.size(); }
         W32_FN(BOOL, "user32", InsertMenuItemW, HMENU, UINT, BOOL, const W32_MENUITEMINFOW *);
         return (fn && fn(menu, pos, flags ? TRUE : FALSE, &copy)) ? 1 : 0;
     }
     case 2: { /* NtUserCheckMenuRadioItem */
-        if (!info || !w32_probe_r(info, offsetof(W32_MENUITEMINFOW, hbmpItem))) return 0;
+        if (!info || !w32_probe_r(info, mii_nt4)) return 0;
         W32_FN(BOOL, "user32", CheckMenuRadioItem, HMENU, UINT, UINT, UINT, UINT);
         return (fn && fn(menu, pos, info->cch, info->fMask, flags)) ? 1 : 0;
     }
@@ -2961,12 +3283,18 @@ static WINAPI UINT tt_NtUserThunkedMenuItemInfo(HMENU menu, UINT pos, UINT flags
         return fn ? fn(menu, (INT)pos) : (UINT)-1;
     }
     case 5: { /* NtUserGetMenuItemInfoA */
-        if (!info || !w32_probe_w(info, offsetof(W32_MENUITEMINFOW, hbmpItem))) return 0;
+        UINT cb = 0;
+        if (!info || !w32_read_val(&info->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (cb != mii_nt4 && cb != mii_full) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!w32_probe_w(info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         W32_FN(BOOL, "user32", GetMenuItemInfoA, HMENU, UINT, BOOL, void *);
         return (fn && fn(menu, pos, flags ? TRUE : FALSE, info)) ? 1 : 0;
     }
     case 6: { /* NtUserGetMenuItemInfoW */
-        if (!info || !w32_probe_w(info, offsetof(W32_MENUITEMINFOW, hbmpItem))) return 0;
+        UINT cb = 0;
+        if (!info || !w32_read_val(&info->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (cb != mii_nt4 && cb != mii_full) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!w32_probe_w(info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         W32_FN(BOOL, "user32", GetMenuItemInfoW, HMENU, UINT, BOOL, void *);
         return (fn && fn(menu, pos, flags ? TRUE : FALSE, info)) ? 1 : 0;
     }
@@ -2974,7 +3302,7 @@ static WINAPI UINT tt_NtUserThunkedMenuItemInfo(HMENU menu, UINT pos, UINT flags
         W32_FN(UINT, "user32", GetMenuState, HMENU, UINT, UINT);
         return fn ? fn(menu, pos, flags) : (UINT)-1;
     }
-    case 8: { /* NtUserGetSubMenu */
+    case 8: { /* NtUserGetSubMenu — Wine/Windows NtUserThunkedMenuItemInfo ABI returns 32-bit UINT */
         W32_FN(HMENU, "user32", GetSubMenu, HMENU, INT);
         return fn ? (UINT)(uintptr_t)fn(menu, (INT)pos) : 0;
     }
@@ -2991,7 +3319,7 @@ static WINAPI BOOL tt_NtUserTranslateMessage(const W32_MSG *msg, UINT flags)
     return fn ? fn(msg) : FALSE;
 }
 
-static WINAPI BOOL tt_NtUserUnregisterClass(UNICODE_STRING *name, HINSTANCE instance, W32_CLIENT_MENU_NAME **menu_name)
+static WINAPI BOOL tt_NtUserUnregisterClass(UNICODE_STRING *name, HINSTANCE instance, void **menu_name)
 {
     if (menu_name && !w32_probe_w(menu_name, sizeof(*menu_name))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::u16string nbuf;
@@ -3235,12 +3563,18 @@ static WINAPI ULONG_PTR tt_NtGdiDeleteObjectApp(ULONG_PTR a1)
     if (!obj) return 0;
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     DWORD ot = fn ? fn(obj) : 0;
-    if (ot == W32_OBJ_DC || ot == W32_OBJ_MEMDC) {
+    if (w32_is_dc_type(ot)) {
         W32_FN2(BOOL, "gdi32", DeleteDC, HDC);
         return p_DeleteDC ? (ULONG_PTR)p_DeleteDC((HDC)obj) : 0;
     }
     W32_FN2(BOOL, "gdi32", DeleteObject, HGDIOBJ);
-    return p_DeleteObject ? (ULONG_PTR)p_DeleteObject(obj) : 0;
+    BOOL ok = p_DeleteObject ? p_DeleteObject(obj) : FALSE;
+    if (ok && ot == W32_OBJ_BRUSH) {
+        pthread_mutex_lock(&w32_state_lock);
+        w32_dib_brushes.erase((uintptr_t)obj);
+        pthread_mutex_unlock(&w32_state_lock);
+    }
+    return (ULONG_PTR)ok;
 }
 static WINAPI ULONG_PTR tt_NtGdiDescribePixelFormat(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { W32_FN(ULONG_PTR, "gdi32", DescribePixelFormat, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiDrawStream(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GdiDrawStream, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
@@ -3319,7 +3653,22 @@ static WINAPI ULONG_PTR tt_NtUserDeleteMenu(ULONG_PTR a1, ULONG_PTR a2, ULONG_PT
 static WINAPI ULONG_PTR tt_NtUserDestroyAcceleratorTable(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", DestroyAcceleratorTable, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserDestroyCaret(void) { W32_FN(ULONG_PTR, "user32", DestroyCaret, void); return fn ? fn() : 0; }
 static WINAPI ULONG_PTR tt_NtUserDestroyMenu(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", DestroyMenu, ULONG_PTR); return fn ? fn(a1) : 0; }
-static WINAPI ULONG_PTR tt_NtUserDestroyWindow(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", DestroyWindow, ULONG_PTR); return fn ? fn(a1) : 0; }
+static WINAPI ULONG_PTR tt_NtUserDestroyWindow(ULONG_PTR a1)
+{
+    W32_FN(BOOL, "user32", DestroyWindow, HWND);
+    BOOL ok = fn ? fn((HWND)a1) : FALSE;
+    if (ok) {
+        uintptr_t key = (uintptr_t)a1;
+        pthread_mutex_lock(&w32_state_lock);
+        w32_hwnd_fnid.erase(key);
+        w32_hwnd_dlginfo.erase(key);
+        w32_hwnd_mdiinfo.erase(key);
+        w32_hwnd_priv.erase(key);
+        w32_hwnd_imc.erase(key);
+        pthread_mutex_unlock(&w32_state_lock);
+    }
+    return (ULONG_PTR)ok;
+}
 static WINAPI ULONG_PTR tt_NtUserDisableThreadIme(ULONG_PTR a1) { W32_FN(ULONG_PTR, "imm32", ImmDisableIme, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserDragObject(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) { W32_FN(ULONG_PTR, "user32", DragObject, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4, a5) : 0; }
 static WINAPI ULONG_PTR tt_NtUserDrawMenuBar(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", DrawMenuBar, ULONG_PTR); return fn ? fn(a1) : 0; }
