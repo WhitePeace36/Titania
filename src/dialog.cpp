@@ -703,6 +703,7 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
 static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
 {
     if (!dlg || !m || !is_window(dlg)) return FALSE;
+    if (tt_msg_filter(m, 0 /* MSGF_DIALOGBOX */)) return TRUE;   /* (message boxes run a dialog too) */
     if (m->hwnd != dlg && !is_child(dlg, m->hwnd)) return FALSE;
     FN("user32", BOOL (WINAPI *)(const MSG *), TranslateMessage);
     FN("user32", LRESULT (WINAPI *)(const MSG *), DispatchMessageW);

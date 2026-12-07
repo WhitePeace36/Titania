@@ -315,6 +315,7 @@ void track_bar(HWND h, int bar, POINT pt)
         if (get_capture() != h || !tt_window_get(h)) break;
         if (peek(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (m.message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)m.wParam); break; }
+            if (tt_msg_filter(&m, 5 /* MSGF_SCROLLBAR */)) continue;
             if (m.message == 0x0200 /* WM_MOUSEMOVE */ || m.message == 0x0202 /* WM_LBUTTONUP */) {
                 cur = { (short)UI_LOWORD(m.lParam) + cl, (short)UI_HIWORD(m.lParam) + ct };
                 if (m.hwnd != h) { POINT sp = { (short)UI_LOWORD(m.lParam), (short)UI_HIWORD(m.lParam) }; client_to_screen(m.hwnd, &sp); screen_to_client(h, &sp); cur = { sp.x + cl, sp.y + ct }; }

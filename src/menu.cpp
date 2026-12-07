@@ -1153,6 +1153,7 @@ bool run(tracker *t)
             continue;
         }
         if (m.message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)m.wParam); break; }
+        if (tt_msg_filter(&m, 2 /* MSGF_MENU */)) continue;
         if ((m.message >= 0x0200 && m.message <= 0x0209) || (m.message >= 0x00A0 && m.message <= 0x00A9)) { mouse(t, m.message, m.pt); continue; }
         if (m.message == 0x0100 || m.message == 0x0104) {   /* WM_KEYDOWN, WM_SYSKEYDOWN */
             /* the character keys go through TranslateMessage: their WM_CHAR picks the mnemonic (bug: not
