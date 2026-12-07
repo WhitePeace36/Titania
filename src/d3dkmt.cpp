@@ -4239,6 +4239,25 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         return nullptr;
     }
 
+    static constexpr uint32_t KMT_BF_ALL_MASK =
+        KMT_BF_HAS_RES | KMT_BF_HAS_MUTEX | KMT_BF_HAS_SYNC | KMT_BF_HAS_FENCE |
+        KMT_BF_FD_OPAQUE | KMT_BF_FD_SEM | KMT_BF_FD_FENCE | KMT_BF_FD_BLOB |
+        KMT_BF_RES_SHARED | KMT_BF_SYNC_SHARED | KMT_BF_MUTEX_ABAND | KMT_BF_RES_HAS_KM;
+    if ((hdr.flags & ~KMT_BF_ALL_MASK) != 0 ||
+        (!(hdr.flags & KMT_BF_HAS_RES) &&
+         (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.res_alloc_count || hdr.res_km_key ||
+          (hdr.flags & (KMT_BF_FD_OPAQUE | KMT_BF_RES_HAS_KM | KMT_BF_RES_SHARED)))) ||
+        (!(hdr.flags & KMT_BF_HAS_MUTEX) &&
+         (hdr.mutex_priv_size || hdr.mutex_current_key || hdr.mutex_fence_value ||
+          (hdr.flags & KMT_BF_MUTEX_ABAND))) ||
+        (!(hdr.flags & KMT_BF_HAS_SYNC) &&
+         (hdr.sync_type || hdr.sync_mutex_initial || hdr.sync_sem_max || hdr.sync_sem_initial ||
+          hdr.sync_fence_value || (hdr.flags & (KMT_BF_FD_SEM | KMT_BF_SYNC_SHARED)))) ||
+        (!(hdr.flags & KMT_BF_HAS_FENCE) && (hdr.flags & KMT_BF_FD_FENCE))) {
+        close_rx();
+        return nullptr;
+    }
+
     std::vector<BYTE> res_priv_rt, res_drv, mutex_priv;
     std::vector<std::vector<BYTE>> res_allocs;
     if (hdr.flags & KMT_BF_HAS_RES) res_allocs.resize(hdr.res_alloc_count);
@@ -4278,6 +4297,10 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         }
         size_t rem_after_hdrs = blob.size() - pos;
         if (rem_after_hdrs > hdr.mutex_priv_size) {
+            if (!(hdr.flags & KMT_BF_HAS_RES) || hdr.res_alloc_count != res_allocs.size()) {
+                close_rx();
+                return nullptr;
+            }
             size_t sz_table = (size_t)hdr.res_alloc_count * sizeof(uint32_t);
             if (sz_table > blob.size() - pos) { close_rx(); return nullptr; }
             std::vector<uint32_t> asizes(hdr.res_alloc_count);

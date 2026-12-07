@@ -2132,6 +2132,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
         } else if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV) {
             const auto *iw = (const VkImportMemoryWin32HandleInfoNV_ *)s;
             uint32_t ht = (uint32_t)iw->handleType;
+            if (ht == 0) continue; /* per VK_NV_external_memory_win32 spec: handleType == 0 is ignored */
             bool is_nt = ext_single_bit_in(ht, NV_MEM_NT_BITS);
             bool is_kmt = ext_single_bit_in(ht, NV_MEM_KMT_BITS);
             if ((!is_nt && !is_kmt) || !iw->handle || import_fd >= 0) {
@@ -2805,6 +2806,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
     if (!any_km)
         return real_fn(q, submitCount, subs.data(), fence);
 
+    VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < submitCount; i++) {
@@ -2814,18 +2816,18 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
         VkFence tmp_fence = VK_NULL_HANDLE;
         bool need_rel = !per_rels[i].empty();
-        if (need_rel && sub_fence == VK_NULL_HANDLE && dev != VK_NULL_HANDLE && cf) {
+        if (need_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
-            if (cf(dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
+            if (cf(fence_dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
         }
         VkResult sr = real_fn(q, 1, &subs[i], tmp_fence != VK_NULL_HANDLE ? tmp_fence : sub_fence);
         if (sr != VK_SUCCESS) {
-            if (tmp_fence != VK_NULL_HANDLE && dev != VK_NULL_HANDLE && df) df(dev, tmp_fence, NULL);
+            if (tmp_fence != VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && df) df(fence_dev, tmp_fence, NULL);
             submit_rollback_kms(per_acqs[i]);
             return sr;
         }
         if (need_rel) {
-            vk_wait_queue_for_km_release(q, dev, tmp_fence, false, real_fn, NULL);
+            vk_wait_queue_for_km_release(q, fence_dev, tmp_fence, false, real_fn, NULL);
             submit_release_kms(per_rels[i]);
         }
     }
@@ -2878,6 +2880,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
     if (!any_km)
         return real_fn(q, submitCount, subs.data(), fence);
 
+    VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < submitCount; i++) {
@@ -2887,18 +2890,18 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
         VkFence tmp_fence = VK_NULL_HANDLE;
         bool need_rel = !per_rels[i].empty();
-        if (need_rel && sub_fence == VK_NULL_HANDLE && dev != VK_NULL_HANDLE && cf) {
+        if (need_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
-            if (cf(dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
+            if (cf(fence_dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
         }
         VkResult sr = real_fn(q, 1, &subs[i], tmp_fence != VK_NULL_HANDLE ? tmp_fence : sub_fence);
         if (sr != VK_SUCCESS) {
-            if (tmp_fence != VK_NULL_HANDLE && dev != VK_NULL_HANDLE && df) df(dev, tmp_fence, NULL);
+            if (tmp_fence != VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && df) df(fence_dev, tmp_fence, NULL);
             submit_rollback_kms(per_acqs[i]);
             return sr;
         }
         if (need_rel) {
-            vk_wait_queue_for_km_release(q, dev, tmp_fence, true, NULL, real_fn);
+            vk_wait_queue_for_km_release(q, fence_dev, tmp_fence, true, NULL, real_fn);
             submit_release_kms(per_rels[i]);
         }
     }
