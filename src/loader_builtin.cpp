@@ -16,7 +16,7 @@ bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n,
 bool tt_loader::is_per_dll_export(const char *n)
 {
     static const char *const names[] = {
-        "DllGetClassObject", "DllCanUnloadNow", "DllRegisterServer", "DllUnregisterServer",
+        "DllGetClassObject", "DllGetActivationFactory", "DllCanUnloadNow", "DllRegisterServer", "DllUnregisterServer",
         "DllGetVersion", "DllInstall", "DllInitialize", "DriverProc", "ServiceMain", "CPlApplet",
     };
     if (!n) return false;
@@ -154,6 +154,25 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "msvdsp", "msvdsp" }, { "mfwmaaec", "mfwmaaec" }, { "msttsengine", "msttsengine" },
     { "objsel", "objsel" }, { "rtscom", "rtscom" }, { "msident", "msident" },
     { "dsuiext", "dsuiext" }, { "mmcndmgr", "mmcndmgr" }, { "sapi", "sapi" }, { "dx8vb", "dx8vb" },
+    /* Topic 488: WinRT runtime class closure (31 isolated WinRT DLLs) */
+    { "appxdeploymentclient", "appxdeploymentclient" }, { "capabilityaccessmanagerclient", "capabilityaccessmanagerclient" },
+    { "cryptowinrt", "cryptowinrt" }, { "geolocation", "geolocation" }, { "graphicscapture", "graphicscapture" },
+    { "threadpoolwinrt", "threadpoolwinrt" }, { "windows.applicationmodel", "windows.applicationmodel" },
+    { "windows.devices.bluetooth", "windows.devices.bluetooth" }, { "windows.devices.enumeration", "windows.devices.enumeration" },
+    { "windows.devices.radios", "windows.devices.radios" }, { "windows.devices.usb", "windows.devices.usb" },
+    { "windows.globalization", "windows.globalization" }, { "windows.graphics", "windows.graphics" },
+    { "windows.media", "windows.media" }, { "windows.media.mediacontrol", "windows.media.mediacontrol" },
+    { "windows.media.playback.backgroundmediaplayer", "windows.media.playback.backgroundmediaplayer" },
+    { "windows.media.playback.mediaplayer", "windows.media.playback.mediaplayer" },
+    { "windows.media.speech", "windows.media.speech" }, { "windows.perception.stub", "windows.perception.stub" },
+    { "windows.security.authentication.onlineid", "windows.security.authentication.onlineid" },
+    { "windows.security.credentials.ui.userconsentverifier", "windows.security.credentials.ui.userconsentverifier" },
+    { "windows.storage.applicationdata", "windows.storage.applicationdata" },
+    { "windows.system.profile.systemid", "windows.system.profile.systemid" },
+    { "windows.system.profile.systemmanufacturers", "windows.system.profile.systemmanufacturers" },
+    { "windows.ui", "windows.ui" }, { "windows.ui.core.textinput", "windows.ui.core.textinput" },
+    { "windows.ui.xaml", "windows.ui.xaml" }, { "windows.web", "windows.web" },
+    { "wpnapps", "wpnapps" }, { "dataexchange", "dataexchange" }, { "hvsimanagementapi", "hvsimanagementapi" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

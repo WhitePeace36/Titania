@@ -114,6 +114,15 @@ const char *const image_dlls[] = {
     "dxdiagn", "gameux", "wuapi", "msado15", "oledb32", "msdasql", "dhtmled.ocx",
     "msvdsp", "mfwmaaec", "msttsengine", "objsel", "rtscom", "msident", "dsuiext",
     "mmcndmgr", "sapi", "dx8vb",
+    "appxdeploymentclient", "capabilityaccessmanagerclient", "cryptowinrt", "geolocation", "graphicscapture",
+    "threadpoolwinrt", "windows.applicationmodel", "windows.devices.bluetooth", "windows.devices.enumeration",
+    "windows.devices.radios", "windows.devices.usb", "windows.globalization", "windows.graphics", "windows.media",
+    "windows.media.mediacontrol", "windows.media.playback.backgroundmediaplayer", "windows.media.playback.mediaplayer",
+    "windows.media.speech", "windows.perception.stub", "windows.security.authentication.onlineid",
+    "windows.security.credentials.ui.userconsentverifier", "windows.storage.applicationdata",
+    "windows.system.profile.systemid", "windows.system.profile.systemmanufacturers", "windows.ui",
+    "windows.ui.core.textinput", "windows.ui.xaml", "windows.web",
+    "wpnapps", "dataexchange", "hvsimanagementapi",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
