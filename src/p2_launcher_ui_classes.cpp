@@ -36,6 +36,7 @@
 #include "com.h"
 #include "winrt.h"
 #include "oleauto.h"
+#include "fingerprint.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -7945,8 +7946,26 @@ public:
     HRESULT WINAPI get_Id(GUID *value) override
     {
         if (!probe_write(value)) return E_POINTER;
-        static constexpr GUID kDevId = { 0x717a4840, 0x1022, 0x4e00, { 0x90, 0x45, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69 } };
-        *value = kDevId;
+        uint64_t h1 = tt_fp::machine_hash("eas-device-id-hi");
+        uint64_t h2 = tt_fp::machine_hash("eas-device-id-lo");
+        DWORD d1 = (DWORD)(h1 >> 32);
+        if (d1 == 0) d1 = 1;
+        GUID g = {
+            d1,
+            (WORD)((h1 >> 16) & 0xFFFFu),
+            (WORD)(((h1 & 0xFFFFu) & 0x0FFFu) | 0x4000u),
+            {
+                (BYTE)((((h2 >>  0) & 0xFFu) & 0x3Fu) | 0x80u),
+                (BYTE)((h2 >>  8) & 0xFFu),
+                (BYTE)((h2 >> 16) & 0xFFu),
+                (BYTE)((h2 >> 24) & 0xFFu),
+                (BYTE)((h2 >> 32) & 0xFFu),
+                (BYTE)((h2 >> 40) & 0xFFu),
+                (BYTE)((h2 >> 48) & 0xFFu),
+                (BYTE)((h2 >> 56) & 0xFFu),
+            }
+        };
+        *value = g;
         return S_OK;
     }
     HRESULT WINAPI get_OperatingSystem(HSTRING *v) override { return winrt_make_hstring_out(u"WINDOWS", v); }
@@ -7956,10 +7975,31 @@ public:
         DWORD sz = 128;
         auto fn = lookup_api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
         if (fn && fn(buf, &sz) && buf[0]) return winrt_make_hstring_out((const char16_t *)buf, v);
-        return winrt_make_hstring_out(u"TITANIA-PC", v);
+        std::string cn = tt_fp::computer_name();
+        if (!cn.empty()) {
+            tt::U16 w(cn.c_str());
+            return winrt_make_hstring_out((const char16_t *)w.c_str(), v);
+        }
+        return winrt_make_hstring_out(u"DESKTOP-PC", v);
     }
-    HRESULT WINAPI get_SystemManufacturer(HSTRING *v) override { return winrt_make_hstring_out(u"Titania", v); }
-    HRESULT WINAPI get_SystemProductName(HSTRING *v) override { return winrt_make_hstring_out(u"PC", v); }
+    HRESULT WINAPI get_SystemManufacturer(HSTRING *v) override
+    {
+        std::string m = tt_fp::dmi("sys_vendor");
+        if (!m.empty()) {
+            tt::U16 w(m.c_str());
+            return winrt_make_hstring_out((const char16_t *)w.c_str(), v);
+        }
+        return winrt_make_hstring_out(u"System manufacturer", v);
+    }
+    HRESULT WINAPI get_SystemProductName(HSTRING *v) override
+    {
+        std::string p = tt_fp::dmi("product_name");
+        if (!p.empty()) {
+            tt::U16 w(p.c_str());
+            return winrt_make_hstring_out((const char16_t *)w.c_str(), v);
+        }
+        return winrt_make_hstring_out(u"System Product Name", v);
+    }
     HRESULT WINAPI get_SystemSku(HSTRING *v) override { return winrt_make_hstring_out(u"", v); }
 };
 

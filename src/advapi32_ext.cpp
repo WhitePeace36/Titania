@@ -3,6 +3,7 @@
  * Trusted Domain, SAFER, EFS raw backup/restore, WCT, and SHA-1/MD4 APIs.
  */
 #include "security_internal.h"
+#include "fingerprint.h"
 #include <algorithm>
 #include <dirent.h>
 #include <errno.h>
@@ -113,7 +114,9 @@ static std::u16string get_computer_name_u16()
     DWORD n = 64;
     auto fn = api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
     if (fn && fn(buf, &n) && n > 0) return std::u16string((const char16_t *)buf, n);
-    return u"TITANIA";
+    std::string cn = tt_fp::computer_name();
+    if (!cn.empty()) return utf8_to_u16(cn.c_str());
+    return u"DESKTOP-PC";
 }
 
 static std::u16string get_user_name_u16()

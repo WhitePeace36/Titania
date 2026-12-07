@@ -1454,7 +1454,7 @@ static WINAPI BOOL tt_InitializeTouchInjection(UINT32 maxCount, DWORD dwMode)
     touch_inj_dev.options = 0;
     touch_inj_dev.cursorCount = 1;
     touch_inj_dev.synthetic = false;
-    copy_wstr(touch_inj_dev.product, 64, "Titania Touch Injection");
+    copy_wstr(touch_inj_dev.product, 64, "Microsoft Touch Injection");
     touch_inj_ready = true;
     pthread_mutex_unlock(&pointer_lock);
     return TRUE;
@@ -1548,8 +1548,8 @@ static HANDLE create_synthetic_device_common(DWORD pointerType, ULONG maxCount, 
     next_cursor_id += d.cursorCount;
     d.synthetic = true;
     copy_wstr(d.product, 64,
-              pointerType == PT_PEN_ ? "Titania Synthetic Pen" :
-              pointerType == PT_TOUCHPAD_ ? "Titania Synthetic Touchpad" : "Titania Synthetic Touch");
+              pointerType == PT_PEN_ ? "HID-compliant pen" :
+              pointerType == PT_TOUCHPAD_ ? "HID-compliant touch pad" : "HID-compliant touch screen");
     pointer_devices.push_back(d);
     HANDLE h = d.handle;
     pthread_mutex_unlock(&pointer_lock);

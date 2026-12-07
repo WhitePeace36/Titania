@@ -922,7 +922,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
         if (env->odbc_version == 0) {
-            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Titania ODBC Driver Manager] Function sequence error");
+            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
         }
         OdbcHandle *dbc = alloc_handle_locked(SQL_HANDLE_DBC_, env->self);
         *OutputHandlePtr = dbc->self;
@@ -998,13 +998,13 @@ static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handl
     if (!h) return SQL_INVALID_HANDLE_;
     clear_diags(h);
     if (HandleType == SQL_HANDLE_ENV_ && !h->children.empty()) {
-        return push_diag(h, SQL_ERROR_, "HY010", 0, u"[Titania ODBC Driver Manager] Function sequence error: active connections exist");
+        return push_diag(h, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error: active connections exist");
     }
     if (HandleType == SQL_HANDLE_DBC_ && (h->connected || !h->children.empty())) {
-        return push_diag(h, SQL_ERROR_, "HY010", 0, u"[Titania ODBC Driver Manager] Function sequence error: connection active or child handles open");
+        return push_diag(h, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error: connection active or child handles open");
     }
     if (HandleType == SQL_HANDLE_DESC_ && h->desc_alloc_type == SQL_DESC_ALLOC_AUTO_) {
-        return push_diag(h, SQL_ERROR_, "HY017", 0, u"[Titania ODBC Driver Manager] Invalid use of an automatically allocated descriptor handle");
+        return push_diag(h, SQL_ERROR_, "HY017", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of an automatically allocated descriptor handle");
     }
     destroy_handle_locked(Handle);
     return SQL_SUCCESS_;
@@ -1031,7 +1031,7 @@ static WINAPI SQLRETURN tt_SQLFreeStmt(SQLHSTMT StatementHandle, SQLUSMALLINT Op
         if (OdbcHandle *apd = find_handle_locked(SQL_HANDLE_DESC_, st->apd)) apd->desc_recs.clear();
         return SQL_SUCCESS_;
     default:
-        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
 }
 
@@ -1047,27 +1047,27 @@ static WINAPI SQLRETURN tt_SQLSetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
     switch (Attribute) {
     case SQL_ATTR_ODBC_VERSION_:
         if (!env->children.empty()) {
-            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Titania ODBC Driver Manager] Function sequence error");
+            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
         }
         if (v != 2 && v != 3 && v != 380) {
-            return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Titania ODBC Driver Manager] Invalid attribute value");
+            return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
         }
         env->odbc_version = static_cast<SQLINTEGER>(v);
         return SQL_SUCCESS_;
     case SQL_ATTR_CONNECTION_POOLING_:
-        if (v > 2) return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Titania ODBC Driver Manager] Invalid attribute value");
+        if (v > 2) return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
         env->conn_pooling = static_cast<SQLUINTEGER>(v);
         return SQL_SUCCESS_;
     case SQL_ATTR_CP_MATCH_:
-        if (v > 1) return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Titania ODBC Driver Manager] Invalid attribute value");
+        if (v > 1) return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
         env->cp_match = static_cast<SQLUINTEGER>(v);
         return SQL_SUCCESS_;
     case SQL_ATTR_OUTPUT_NTS_:
-        if (v != 1) return push_diag(env, SQL_ERROR_, "HYC00", 0, u"[Titania ODBC Driver Manager] Optional feature not implemented");
+        if (v != 1) return push_diag(env, SQL_ERROR_, "HYC00", 0, u"[Microsoft][ODBC Driver Manager] Optional feature not implemented");
         env->output_nts = 1;
         return SQL_SUCCESS_;
     default:
-        return push_diag(env, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(env, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
 }
 
@@ -1085,7 +1085,7 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
     case SQL_ATTR_CP_MATCH_: out = env->cp_match; break;
     case SQL_ATTR_OUTPUT_NTS_: out = static_cast<SQLUINTEGER>(env->output_nts); break;
     default:
-        return push_diag(env, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(env, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
     if (Value) {
         if (!probe_write(Value, sizeof(SQLUINTEGER))) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
@@ -1124,10 +1124,10 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (!is_known_conn_attr(Attribute)) {
-        return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
     if (Attribute == SQL_ATTR_CONNECTION_DEAD_) {
-        return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Attribute is read-only");
+        return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Attribute is read-only");
     }
     if (is_conn_str_attr(Attribute)) {
         std::u16string s;
@@ -1158,16 +1158,16 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (!is_known_conn_attr(Attribute)) {
-        return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
     if (is_conn_str_attr(Attribute)) {
         if (BufferLength < 0) {
-            return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+            return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
         }
         const std::u16string &s = dbc->str_attrs[Attribute];
         WriteStrRes r = write_u16_bytes_i32(static_cast<SQLWCHAR *>(Value), BufferLength, s, StringLength);
         if (r == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        if (r == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+        if (r == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
         return SQL_SUCCESS_;
     }
     bool is_ptr_attr = (Attribute == SQL_ATTR_QUIET_MODE_ || Attribute == SQL_ATTR_ENLIST_IN_DTC_);
@@ -1198,12 +1198,12 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGE
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (BufferLength < 0) {
-        return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+        return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
     std::string a = u16_to_a(dbc->str_attrs[Attribute]);
     WriteStrRes r = write_a_bytes_i32(static_cast<SQLCHAR *>(Value), BufferLength, a, StringLength);
     if (r == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (r == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (r == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -1259,10 +1259,10 @@ static WINAPI SQLRETURN tt_SQLSetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
     if (!is_known_stmt_attr(Attribute)) {
-        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
     if (Attribute == SQL_ATTR_IMP_ROW_DESC_ || Attribute == SQL_ATTR_IMP_PARAM_DESC_ || Attribute == SQL_ATTR_ROW_NUMBER_) {
-        return push_diag(st, SQL_ERROR_, "HY024", 0, u"[Titania ODBC Driver Manager] Cannot set read-only statement attribute");
+        return push_diag(st, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Cannot set read-only statement attribute");
     }
     if (Attribute == SQL_ATTR_APP_ROW_DESC_ || Attribute == SQL_ATTR_APP_PARAM_DESC_) {
         bool is_ard = (Attribute == SQL_ATTR_APP_ROW_DESC_);
@@ -1272,11 +1272,11 @@ static WINAPI SQLRETURN tt_SQLSetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
             SQLHANDLE dh = static_cast<SQLHANDLE>(Value);
             OdbcHandle *desc = find_handle_locked(SQL_HANDLE_DESC_, dh);
             if (!desc) {
-                return push_diag(st, SQL_ERROR_, "HY024", 0, u"[Titania ODBC Driver Manager] Invalid descriptor handle");
+                return push_diag(st, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid descriptor handle");
             }
             bool ok = (dh == imp) || (desc->desc_alloc_type == SQL_DESC_ALLOC_USER_ && desc->parent == st->parent);
             if (!ok) {
-                return push_diag(st, SQL_ERROR_, "HY024", 0, u"[Titania ODBC Driver Manager] Invalid descriptor handle");
+                return push_diag(st, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid descriptor handle");
             }
             target = dh;
         }
@@ -1302,7 +1302,7 @@ static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
     if (!is_known_stmt_attr(Attribute)) {
-        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Titania ODBC Driver Manager] Invalid attribute/option identifier");
+        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
     bool is_ptr_attr = (Attribute == SQL_ATTR_APP_ROW_DESC_ || Attribute == SQL_ATTR_APP_PARAM_DESC_ ||
                         Attribute == SQL_ATTR_IMP_ROW_DESC_ || Attribute == SQL_ATTR_IMP_PARAM_DESC_ ||
@@ -1562,7 +1562,7 @@ static WINAPI SQLRETURN tt_SQLDataSourcesW(
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
-        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Titania ODBC Driver Manager] Invalid retrieval code");
+        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Microsoft][ODBC Driver Manager] Invalid retrieval code");
     }
 
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
@@ -1579,13 +1579,13 @@ static WINAPI SQLRETURN tt_SQLDataSourcesW(
     }
     if (env->dsn_enum_idx >= env->dsn_enum.size()) return SQL_NO_DATA_;
     if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
     const auto &item = env->dsn_enum[env->dsn_enum_idx++];
     WriteStrRes r1 = write_u16_buf_s16(ServerName, BufferLength1, item.first, NameLength1Ptr);
     WriteStrRes r2 = write_u16_buf_s16(Description, BufferLength2, item.second, NameLength2Ptr);
     if (r1 == WriteStrRes::BadPtr || r2 == WriteStrRes::BadPtr) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -1600,7 +1600,7 @@ static WINAPI SQLRETURN tt_SQLDataSources(
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
-        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Titania ODBC Driver Manager] Invalid retrieval code");
+        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Microsoft][ODBC Driver Manager] Invalid retrieval code");
     }
 
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
@@ -1617,13 +1617,13 @@ static WINAPI SQLRETURN tt_SQLDataSources(
     }
     if (env->dsn_enum_idx >= env->dsn_enum.size()) return SQL_NO_DATA_;
     if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
     const auto &item = env->dsn_enum[env->dsn_enum_idx++];
     WriteStrRes r1 = write_a_buf_s16(ServerName, BufferLength1, u16_to_a(item.first), NameLength1Ptr);
     WriteStrRes r2 = write_a_buf_s16(Description, BufferLength2, u16_to_a(item.second), NameLength2Ptr);
     if (r1 == WriteStrRes::BadPtr || r2 == WriteStrRes::BadPtr) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -1645,7 +1645,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
-        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Titania ODBC Driver Manager] Invalid retrieval code");
+        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Microsoft][ODBC Driver Manager] Invalid retrieval code");
     }
 
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
@@ -1662,7 +1662,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     }
     if (env->drv_enum_idx >= env->drv_enum.size()) return SQL_NO_DATA_;
     if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
     const auto &item = env->drv_enum[env->drv_enum_idx++];
     WriteStrRes r1 = write_u16_buf_s16(DriverDescription, BufferLength1, item.first, DescriptionLengthPtr);
@@ -1686,7 +1686,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     } else if (total > 0) {
         t2 = true;
     }
-    if (t1 || t2) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (t1 || t2) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -1700,7 +1700,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
-        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Titania ODBC Driver Manager] Invalid retrieval code");
+        return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Microsoft][ODBC Driver Manager] Invalid retrieval code");
     }
 
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
@@ -1717,7 +1717,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
     }
     if (env->drv_enum_idx >= env->drv_enum.size()) return SQL_NO_DATA_;
     if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
     const auto &item = env->drv_enum[env->drv_enum_idx++];
     WriteStrRes r1 = write_a_buf_s16(DriverDescription, BufferLength1, u16_to_a(item.first), DescriptionLengthPtr);
@@ -1756,7 +1756,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
     } else if (total > 0) {
         t2 = true;
     }
-    if (t1 || t2) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (t1 || t2) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -1767,7 +1767,7 @@ static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLIN
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
-    if (!SupportedPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Titania ODBC Driver Manager] Invalid use of null pointer");
+    if (!SupportedPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
 
     /* ODBC 3.0 core function IDs supported by Driver Manager */
     static const SQLUSMALLINT kSupported[] = {
@@ -1820,13 +1820,13 @@ static SQLRETURN get_info_impl(
 
     auto ret_str = [&](const std::u16string &s) -> SQLRETURN {
         if (BufferLength < 0) {
-            return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+            return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
         }
         WriteStrRes wr = wide
             ? write_u16_bytes_s16(static_cast<SQLWCHAR *>(InfoValuePtr), BufferLength, s, StringLengthPtr)
             : write_a_buf_s16(static_cast<SQLCHAR *>(InfoValuePtr), BufferLength, u16_to_a(s), StringLengthPtr);
         if (wr == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+        if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
         return SQL_SUCCESS_;
     };
 
@@ -1851,11 +1851,11 @@ static SQLRETURN get_info_impl(
     }
     default:
         if (!dbc->connected) {
-            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Titania ODBC Driver Manager] Connection not open");
+            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
         }
-        if (InfoType == SQL_DBMS_NAME_) return ret_str(u"Titania ODBC");
+        if (InfoType == SQL_DBMS_NAME_) return ret_str(u"Microsoft ODBC");
         if (InfoType == SQL_DBMS_VER_) return ret_str(u"03.80.0000");
-        return push_diag(dbc, SQL_ERROR_, "HY096", 0, u"[Titania ODBC Driver Manager] Information type out of range");
+        return push_diag(dbc, SQL_ERROR_, "HY096", 0, u"[Microsoft][ODBC Driver Manager] Information type out of range");
     }
 }
 
@@ -1889,9 +1889,9 @@ static WINAPI SQLRETURN tt_SQLConnectW(
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (dbc->connected) {
-        return push_diag(dbc, SQL_ERROR_, "08002", 0, u"[Titania ODBC Driver Manager] Connection name in use");
+        return push_diag(dbc, SQL_ERROR_, "08002", 0, u"[Microsoft][ODBC Driver Manager] Connection name in use");
     }
-    return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Titania ODBC Driver Manager] Data source name not found and no default driver specified");
+    return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified");
 }
 
 static WINAPI SQLRETURN tt_SQLConnect(
@@ -1922,8 +1922,8 @@ static WINAPI SQLRETURN tt_SQLDriverConnectW(
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
-    if (dbc->connected) return push_diag(dbc, SQL_ERROR_, "08002", 0, u"[Titania ODBC Driver Manager] Connection name in use");
-    return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Titania ODBC Driver Manager] Data source name not found and no default driver specified");
+    if (dbc->connected) return push_diag(dbc, SQL_ERROR_, "08002", 0, u"[Microsoft][ODBC Driver Manager] Connection name in use");
+    return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified");
 }
 
 static WINAPI SQLRETURN tt_SQLDriverConnect(
@@ -1956,7 +1956,7 @@ static WINAPI SQLRETURN tt_SQLBrowseConnectW(
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
-    return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Titania ODBC Driver Manager] Data source name not found and no default driver specified");
+    return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified");
 }
 
 static WINAPI SQLRETURN tt_SQLBrowseConnect(
@@ -1978,7 +1978,7 @@ static WINAPI SQLRETURN tt_SQLDisconnect(SQLHDBC ConnectionHandle)
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (!dbc->connected) {
-        return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Titania ODBC Driver Manager] Connection not open");
+        return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
     }
     dbc->connected = false;
     dbc->int_attrs[SQL_ATTR_CONNECTION_DEAD_] = 1;
@@ -1993,7 +1993,7 @@ static WINAPI SQLRETURN tt_SQLEndTran(SQLSMALLINT HandleType, SQLHANDLE Handle, 
     if (!h) return SQL_INVALID_HANDLE_;
     clear_diags(h);
     if (CompletionType != 0 /* SQL_COMMIT */ && CompletionType != 1 /* SQL_ROLLBACK */) {
-        return push_diag(h, SQL_ERROR_, "HY012", 0, u"[Titania ODBC Driver Manager] Invalid transaction operation code");
+        return push_diag(h, SQL_ERROR_, "HY012", 0, u"[Microsoft][ODBC Driver Manager] Invalid transaction operation code");
     }
     return SQL_SUCCESS_;
 }
@@ -2014,11 +2014,11 @@ static WINAPI SQLRETURN tt_SQLNativeSqlW(
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
-    if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Titania ODBC Driver Manager] Connection not open");
-    if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+    if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     WriteStrRes wr = write_u16_chars_i32(szSqlStr, cbSqlStrMax, in_s, pcbSqlStr);
     if (wr == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2032,11 +2032,11 @@ static WINAPI SQLRETURN tt_SQLNativeSql(
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
-    if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Titania ODBC Driver Manager] Connection not open");
-    if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+    if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     WriteStrRes wr = write_a_bytes_i32(szSqlStr, cbSqlStrMax, in_s, pcbSqlStr);
     if (wr == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2103,7 +2103,7 @@ static WINAPI SQLRETURN tt_SQLSetDescFieldW(SQLHDESC DescriptorHandle, SQLSMALLI
         return SQL_SUCCESS_;
     }
     default:
-        return push_diag(d, SQL_ERROR_, "HY091", 0, u"[Titania ODBC Driver Manager] Invalid descriptor field identifier");
+        return push_diag(d, SQL_ERROR_, "HY091", 0, u"[Microsoft][ODBC Driver Manager] Invalid descriptor field identifier");
     }
 }
 
@@ -2167,13 +2167,13 @@ static WINAPI SQLRETURN tt_SQLGetDescFieldW(
     case SQL_DESC_INDICATOR_PTR_: return write_val(&rec.indicator_ptr, sizeof(void *));
     case SQL_DESC_OCTET_LENGTH_PTR_: return write_val(&rec.octet_length_ptr, sizeof(void *));
     case SQL_DESC_NAME_: {
-        if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+        if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
         WriteStrRes wr = write_u16_bytes_i32(static_cast<SQLWCHAR *>(Value), BufferLength, rec.name, StringLength);
         if (wr == WriteStrRes::BadPtr) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         return wr == WriteStrRes::Truncated ? push_diag(d, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
     }
     default:
-        return push_diag(d, SQL_ERROR_, "HY091", 0, u"[Titania ODBC Driver Manager] Invalid descriptor field identifier");
+        return push_diag(d, SQL_ERROR_, "HY091", 0, u"[Microsoft][ODBC Driver Manager] Invalid descriptor field identifier");
     }
 }
 
@@ -2186,7 +2186,7 @@ static WINAPI SQLRETURN tt_SQLGetDescField(
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
     clear_diags(d);
-    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     auto it = d->desc_recs.find(RecNumber);
     if (it == d->desc_recs.end()) return SQL_NO_DATA_;
     WriteStrRes wr = write_a_bytes_i32(static_cast<SQLCHAR *>(Value), BufferLength, u16_to_a(it->second.name), StringLength);
@@ -2226,7 +2226,7 @@ static WINAPI SQLRETURN tt_SQLGetDescRecW(
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
     clear_diags(d);
-    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     auto it = d->desc_recs.find(RecNumber);
     if (it == d->desc_recs.end()) return SQL_NO_DATA_;
     const DescRecData &r = it->second;
@@ -2250,7 +2250,7 @@ static WINAPI SQLRETURN tt_SQLGetDescRec(
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
     clear_diags(d);
-    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     auto it = d->desc_recs.find(RecNumber);
     if (it == d->desc_recs.end()) return SQL_NO_DATA_;
     const DescRecData &r = it->second;
@@ -2274,7 +2274,7 @@ static WINAPI SQLRETURN tt_SQLSetCursorNameW(SQLHSTMT StatementHandle, SQLWCHAR 
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
-    if (name.empty()) return push_diag(st, SQL_ERROR_, "34000", 0, u"[Titania ODBC Driver Manager] Invalid cursor name");
+    if (name.empty()) return push_diag(st, SQL_ERROR_, "34000", 0, u"[Microsoft][ODBC Driver Manager] Invalid cursor name");
     st->cursor_name = std::move(name);
     return SQL_SUCCESS_;
 }
@@ -2293,10 +2293,10 @@ static WINAPI SQLRETURN tt_SQLGetCursorNameW(SQLHSTMT StatementHandle, SQLWCHAR 
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
-    if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     WriteStrRes wr = write_u16_buf_s16(CursorName, BufferLength, st->cursor_name, NameLengthPtr);
     if (wr == WriteStrRes::BadPtr) return push_diag(st, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(st, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::Truncated) return push_diag(st, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2306,10 +2306,10 @@ static WINAPI SQLRETURN tt_SQLGetCursorName(SQLHSTMT StatementHandle, SQLCHAR *C
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
-    if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Titania ODBC Driver Manager] Invalid string or buffer length");
+    if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     WriteStrRes wr = write_a_buf_s16(CursorName, BufferLength, u16_to_a(st->cursor_name), NameLengthPtr);
     if (wr == WriteStrRes::BadPtr) return push_diag(st, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(st, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Titania ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::Truncated) return push_diag(st, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2384,7 +2384,7 @@ static SQLRETURN stmt_require_connected_or_err(SQLHSTMT hstmt, const char *state
     clear_diags(st);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, st->parent);
     if (!dbc || !dbc->connected) {
-        return push_diag(st, SQL_ERROR_, "08003", 0, u"[Titania ODBC Driver Manager] Connection not open");
+        return push_diag(st, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
     }
     return push_diag(st, SQL_ERROR_, state, 0, msg);
 }
@@ -2406,7 +2406,7 @@ static WINAPI SQLRETURN tt_SQLCloseCursor(SQLHSTMT hstmt)
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
     if (!st->cursor_open) {
-        return push_diag(st, SQL_ERROR_, "24000", 0, u"[Titania ODBC Driver Manager] Invalid cursor state");
+        return push_diag(st, SQL_ERROR_, "24000", 0, u"[Microsoft][ODBC Driver Manager] Invalid cursor state");
     }
     st->cursor_open = false;
     return SQL_SUCCESS_;
@@ -2416,82 +2416,82 @@ static WINAPI SQLRETURN tt_SQLPrepareW(SQLHSTMT hstmt, SQLWCHAR *szSqlStr, SQLIN
 {
     std::u16string sql;
     if (!read_guest_wstr(szSqlStr, static_cast<int>(cbSqlStr), sql)) return SQL_ERROR_;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLPrepare(SQLHSTMT hstmt, SQLCHAR *szSqlStr, SQLINTEGER cbSqlStr)
 {
     std::string sql;
     if (!read_guest_astr(reinterpret_cast<const char *>(szSqlStr), static_cast<int>(cbSqlStr), sql)) return SQL_ERROR_;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLExecDirectW(SQLHSTMT hstmt, SQLWCHAR *szSqlStr, SQLINTEGER cbSqlStr)
 {
     std::u16string sql;
     if (!read_guest_wstr(szSqlStr, static_cast<int>(cbSqlStr), sql)) return SQL_ERROR_;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLExecDirect(SQLHSTMT hstmt, SQLCHAR *szSqlStr, SQLINTEGER cbSqlStr)
 {
     std::string sql;
     if (!read_guest_astr(reinterpret_cast<const char *>(szSqlStr), static_cast<int>(cbSqlStr), sql)) return SQL_ERROR_;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
-static WINAPI SQLRETURN tt_SQLExecute(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error"); }
-static WINAPI SQLRETURN tt_SQLFetch(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error"); }
+static WINAPI SQLRETURN tt_SQLExecute(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error"); }
+static WINAPI SQLRETURN tt_SQLFetch(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error"); }
 static WINAPI SQLRETURN tt_SQLFetchScroll(SQLHSTMT hstmt, SQLSMALLINT FetchOrientation, SQLLEN FetchOffset)
 {
     (void)FetchOrientation; (void)FetchOffset;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLExtendedFetch(SQLHSTMT hstmt, SQLUSMALLINT fFetchType, SQLLEN irow, SQLULEN *pcrow, SQLUSMALLINT *rgfRowStatus)
 {
     (void)fFetchType; (void)irow; (void)pcrow; (void)rgfRowStatus;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLGetData(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLSMALLINT fCType, SQLPOINTER rgbValue, SQLLEN cbValueMax, SQLLEN *pcbValue)
 {
     (void)icol; (void)fCType; (void)rgbValue; (void)cbValueMax; (void)pcbValue;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLNumResultCols(SQLHSTMT hstmt, SQLSMALLINT *pccol)
 {
     if (pccol && probe_write(pccol, sizeof(SQLSMALLINT))) *pccol = 0;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLRowCount(SQLHSTMT hstmt, SQLLEN *pcrow)
 {
     if (pcrow && probe_write(pcrow, sizeof(SQLLEN))) *pcrow = 0;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLNumParams(SQLHSTMT hstmt, SQLSMALLINT *pcpar)
 {
     if (pcpar && probe_write(pcpar, sizeof(SQLSMALLINT))) *pcpar = 0;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLDescribeParam(SQLHSTMT hstmt, SQLUSMALLINT ipar, SQLSMALLINT *pfSqlType, SQLULEN *pcbColDef, SQLSMALLINT *pibScale, SQLSMALLINT *pfNullable)
 {
     (void)ipar; (void)pfSqlType; (void)pcbColDef; (void)pibScale; (void)pfNullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLDescribeColW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLWCHAR *szColName, SQLSMALLINT cbColNameMax, SQLSMALLINT *pcbColName, SQLSMALLINT *pfSqlType, SQLULEN *pcbColDef, SQLSMALLINT *pibScale, SQLSMALLINT *pfNullable)
 {
     (void)icol; (void)szColName; (void)cbColNameMax; (void)pcbColName; (void)pfSqlType; (void)pcbColDef; (void)pibScale; (void)pfNullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLDescribeCol(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLCHAR *szColName, SQLSMALLINT cbColNameMax, SQLSMALLINT *pcbColName, SQLSMALLINT *pfSqlType, SQLULEN *pcbColDef, SQLSMALLINT *pibScale, SQLSMALLINT *pfNullable)
 {
     (void)icol; (void)szColName; (void)cbColNameMax; (void)pcbColName; (void)pfSqlType; (void)pcbColDef; (void)pibScale; (void)pfNullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColAttributeW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLUSMALLINT field, SQLPOINTER charAttr, SQLSMALLINT bufLen, SQLSMALLINT *strLen, SQLLEN *numAttr)
 {
     (void)icol; (void)field; (void)charAttr; (void)bufLen; (void)strLen; (void)numAttr;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColAttribute(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLUSMALLINT field, SQLPOINTER charAttr, SQLSMALLINT bufLen, SQLSMALLINT *strLen, SQLLEN *numAttr)
 {
     (void)icol; (void)field; (void)charAttr; (void)bufLen; (void)strLen; (void)numAttr;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColAttributesW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLUSMALLINT fDescType, SQLPOINTER rgbDesc, SQLSMALLINT cbDescMax, SQLSMALLINT *pcbDesc, SQLLEN *pfDesc)
 {
@@ -2501,16 +2501,16 @@ static WINAPI SQLRETURN tt_SQLColAttributes(SQLHSTMT hstmt, SQLUSMALLINT icol, S
 {
     return tt_SQLColAttribute(hstmt, icol, fDescType, rgbDesc, cbDescMax, pcbDesc, pfDesc);
 }
-static WINAPI SQLRETURN tt_SQLMoreResults(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error"); }
+static WINAPI SQLRETURN tt_SQLMoreResults(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error"); }
 static WINAPI SQLRETURN tt_SQLParamData(SQLHSTMT hstmt, SQLPOINTER *prgbValue)
 {
     (void)prgbValue;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLPutData(SQLHSTMT hstmt, SQLPOINTER rgbValue, SQLLEN cbValue)
 {
     (void)rgbValue; (void)cbValue;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLParamOptions(SQLHSTMT hstmt, SQLULEN crow, SQLULEN *pirow)
 {
@@ -2525,12 +2525,12 @@ static WINAPI SQLRETURN tt_SQLParamOptions(SQLHSTMT hstmt, SQLULEN crow, SQLULEN
 static WINAPI SQLRETURN tt_SQLSetPos(SQLHSTMT hstmt, SQLSETPOSIROW irow, SQLUSMALLINT fOption, SQLUSMALLINT fLock)
 {
     (void)irow; (void)fOption; (void)fLock;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLBulkOperations(SQLHSTMT hstmt, SQLSMALLINT Operation)
 {
     (void)Operation;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLSetScrollOptions(SQLHSTMT hstmt, SQLUSMALLINT fConcurrency, SQLLEN crowKeyset, SQLUSMALLINT crowRowset)
 {
@@ -2548,69 +2548,69 @@ static WINAPI SQLRETURN tt_SQLSetScrollOptions(SQLHSTMT hstmt, SQLUSMALLINT fCon
 static WINAPI SQLRETURN tt_SQLGetTypeInfoW(SQLHSTMT hstmt, SQLSMALLINT fSqlType)
 {
     (void)fSqlType;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLGetTypeInfo(SQLHSTMT hstmt, SQLSMALLINT fSqlType) { return tt_SQLGetTypeInfoW(hstmt, fSqlType); }
 
 static WINAPI SQLRETURN tt_SQLTablesW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLWCHAR *typ, SQLSMALLINT typL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)typ; (void)typL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLTables(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLCHAR *typ, SQLSMALLINT typL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)typ; (void)typL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColumnsW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLWCHAR *col, SQLSMALLINT colL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColumns(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLCHAR *col, SQLSMALLINT colL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColumnPrivilegesW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLWCHAR *col, SQLSMALLINT colL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColumnPrivileges(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLCHAR *col, SQLSMALLINT colL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLSpecialColumnsW(SQLHSTMT hstmt, SQLUSMALLINT idType, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT scope, SQLUSMALLINT nullable)
 {
     (void)idType; (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)scope; (void)nullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLSpecialColumns(SQLHSTMT hstmt, SQLUSMALLINT idType, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT scope, SQLUSMALLINT nullable)
 {
     (void)idType; (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)scope; (void)nullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLStatisticsW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT unique, SQLUSMALLINT reserved)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)unique; (void)reserved;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLStatistics(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT unique, SQLUSMALLINT reserved)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)unique; (void)reserved;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLPrimaryKeysW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLPrimaryKeys(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLForeignKeysW(
     SQLHSTMT hstmt, SQLWCHAR *pkCat, SQLSMALLINT pkCatL, SQLWCHAR *pkSch, SQLSMALLINT pkSchL, SQLWCHAR *pkTbl, SQLSMALLINT pkTblL,
@@ -2618,7 +2618,7 @@ static WINAPI SQLRETURN tt_SQLForeignKeysW(
 {
     (void)pkCat; (void)pkCatL; (void)pkSch; (void)pkSchL; (void)pkTbl; (void)pkTblL;
     (void)fkCat; (void)fkCatL; (void)fkSch; (void)fkSchL; (void)fkTbl; (void)fkTblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLForeignKeys(
     SQLHSTMT hstmt, SQLCHAR *pkCat, SQLSMALLINT pkCatL, SQLCHAR *pkSch, SQLSMALLINT pkSchL, SQLCHAR *pkTbl, SQLSMALLINT pkTblL,
@@ -2626,37 +2626,37 @@ static WINAPI SQLRETURN tt_SQLForeignKeys(
 {
     (void)pkCat; (void)pkCatL; (void)pkSch; (void)pkSchL; (void)pkTbl; (void)pkTblL;
     (void)fkCat; (void)fkCatL; (void)fkSch; (void)fkSchL; (void)fkTbl; (void)fkTblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLProceduresW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *proc, SQLSMALLINT procL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLProcedures(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *proc, SQLSMALLINT procL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLProcedureColumnsW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *proc, SQLSMALLINT procL, SQLWCHAR *col, SQLSMALLINT colL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLProcedureColumns(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *proc, SQLSMALLINT procL, SQLCHAR *col, SQLSMALLINT colL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLTablePrivilegesW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLTablePrivileges(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL)
 {
     (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Titania ODBC Driver Manager] Function sequence error");
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 
 /* ==========================================================================

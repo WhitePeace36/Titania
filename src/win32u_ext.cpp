@@ -1212,7 +1212,7 @@ static WINAPI ULONG tt_NtGdiMakeFontDir(DWORD embed, BYTE *buffer, UINT size, co
     fd.num_of_resources = 1;
     fd.dfVersion = 0x200;
     fd.dfSize = (DWORD)offsetof(W32_FONTDIR, szFaceName[31]);
-    memcpy(fd.dfCopyright, "Titania fontdir", 16);
+    memcpy(fd.dfCopyright, "Microsoft Corp.", 16);
     fd.dfType = (WORD)(0x4003u | (embed ? 0x80u : 0u));
     fd.dfPoints = 100;
     fd.dfVertRes = 72;

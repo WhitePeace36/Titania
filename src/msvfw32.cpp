@@ -1117,7 +1117,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         info->dwVersionICM = ICVERSION_;
         char name[5] = { (char)(fcc & 0xFF), (char)((fcc >> 8) & 0xFF), (char)((fcc >> 16) & 0xFF), (char)((fcc >> 24) & 0xFF), 0 };
         copy_wstr_n(info->szName, 16, name);
-        copy_wstr_n(info->szDescription, 128, "Titania YUV Video Decoder");
+        copy_wstr_n(info->szDescription, 128, "Microsoft YUV Video Decoder");
         copy_wstr_n(info->szDriver, 128, "msvfw32.dll");
         return (LRESULT)sizeof(ICINFO_);
     }

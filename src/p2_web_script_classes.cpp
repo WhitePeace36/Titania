@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "fingerprint.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <regex.h>
@@ -3994,7 +3995,8 @@ public:
             *out_ComputerName = tt_SysAllocStringLen(buf, (UINT)sz);
             return *out_ComputerName ? S_OK : E_OUTOFMEMORY;
         }
-        *out_ComputerName = alloc_bstr(u"TITANIA");
+        std::string cn = tt_fp::computer_name();
+        *out_ComputerName = !cn.empty() ? alloc_bstr_utf8(cn) : alloc_bstr(u"DESKTOP-PC");
         return *out_ComputerName ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Organization(BSTR *out_Organization) override

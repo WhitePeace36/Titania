@@ -227,7 +227,7 @@ static CursorState g_cursors[3] = {
 static LOGCONTEXTW make_default_context(bool sys_ctx)
 {
     LOGCONTEXTW lc{};
-    const char *nm = sys_ctx ? "Titania System Tablet" : "Titania Tablet";
+    const char *nm = sys_ctx ? "System Tablet" : "Tablet";
     for (size_t i = 0; nm[i] && i + 1 < LCNAMELEN; i++) lc.lcName[i] = (WCHAR)(unsigned char)nm[i];
     lc.lcOptions = sys_ctx ? (CXO_SYSTEM | CXO_PEN | CXO_MESSAGES) : CXO_MESSAGES;
     lc.lcStatus = 0;
@@ -368,7 +368,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
     if (wCategory == WTI_INTERFACE) {
         if (nIndex == 0) {
             /* Packed WTI_INTERFACE block: WINTABID string + 2 WORDs + 7 UINTs */
-            const char *id = "Titania Wintab 1.4";
+            const char *id = "Wintab 1.4";
             size_t slen = strlen(id) + 1;
             std::vector<uint8_t> blk;
             if (wide) {
@@ -394,7 +394,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
             return wt_copy_raw(blk.data(), blk.size(), lpOutput);
         }
         switch (nIndex) {
-        case 1: return wt_copy_str(wide, "Titania Wintab 1.4", lpOutput); /* IFC_WINTABID */
+        case 1: return wt_copy_str(wide, "Wintab 1.4", lpOutput); /* IFC_WINTABID */
         case 2: return wt_copy_val<WORD>(0x0104, lpOutput);               /* IFC_SPECVERSION */
         case 3: return wt_copy_val<WORD>(0x0104, lpOutput);               /* IFC_IMPLVERSION */
         case 4: return wt_copy_val<UINT>(1, lpOutput);                    /* IFC_NDEVICES */
@@ -437,7 +437,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
             return wt_copy_val(a, lpOutput);
         }
         switch (nIndex) {
-        case 1: return wt_copy_str(wide, sys ? "Titania System Tablet" : "Titania Tablet", lpOutput);
+        case 1: return wt_copy_str(wide, sys ? "System Tablet" : "Tablet", lpOutput);
         case 2: return wt_copy_val(w.lcOptions, lpOutput);
         case 3: return wt_copy_val(w.lcStatus, lpOutput);
         case 4: return wt_copy_val(w.lcLocks, lpOutput);
@@ -476,7 +476,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
     }
     if (wCategory == WTI_DEVICES) {
         switch (nIndex) {
-        case 1: return wt_copy_str(wide, "Titania Virtual Tablet", lpOutput); /* DVC_NAME */
+        case 1: return wt_copy_str(wide, "HID-compliant pen", lpOutput); /* DVC_NAME */
         case 2: return wt_copy_val<UINT>(0x000Cu, lpOutput);                  /* HWC_HARDPROX | HWC_PHYSID_CURSORS */
         case 3: return wt_copy_val<UINT>(3, lpOutput);                        /* DVC_NCSRTYPES */
         case 4: return wt_copy_val<UINT>(0, lpOutput);                        /* DVC_FIRSTCSR */
@@ -494,7 +494,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
                    return wt_copy_raw(ax, sizeof(ax), lpOutput); }
         case 18: { AXIS ax[3] = { {-900, 900, TU_CIRCLE, 10u << 16}, {-900, 900, TU_CIRCLE, 10u << 16}, {0, 3599, TU_CIRCLE, 10u << 16} };
                    return wt_copy_raw(ax, sizeof(ax), lpOutput); }
-        case 19: return wt_copy_str(wide, "TITANIA_TAB_001", lpOutput);
+        case 19: return wt_copy_str(wide, "HID\\HID_DEVICE_UP:000D_U:0002", lpOutput);
         default: return 0;
         }
     }

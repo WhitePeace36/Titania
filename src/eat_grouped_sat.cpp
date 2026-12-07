@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "fingerprint.h"
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -1030,8 +1031,24 @@ static WINAPI NTSTATUS tt_GetSecurityUserInfo(const sat_luid *logon_id, ULONG fl
     DWORD ulen = 256, clen = 256;
     auto gun = SAT_API("advapi32", GetUserNameW, BOOL, WCHAR *, DWORD *);
     auto gcn = SAT_API("kernel32", GetComputerNameW, BOOL, WCHAR *, DWORD *);
-    if (!gun || !gun(user, &ulen) || ulen == 0) { memcpy(user, u"titania", sizeof(u"titania")); ulen = 8; }
-    if (!gcn || !gcn(comp, &clen) || clen == 0) { memcpy(comp, u"TITANIA-PC", sizeof(u"TITANIA-PC")); clen = 11; }
+    if (!gun || !gun(user, &ulen) || ulen == 0) {
+        const char *un = tt_user_name();
+        tt::U16 wu(un && *un ? un : "User");
+        size_t n = tt_wcslen(wu.c_str());
+        if (n >= 256) n = 255;
+        memcpy(user, wu.c_str(), n * sizeof(WCHAR));
+        user[n] = 0;
+        ulen = (DWORD)(n + 1);
+    }
+    if (!gcn || !gcn(comp, &clen) || clen == 0) {
+        std::string cn = tt_fp::computer_name();
+        tt::U16 wc(!cn.empty() ? cn.c_str() : "DESKTOP-PC");
+        size_t n = tt_wcslen(wc.c_str());
+        if (n >= 256) n = 255;
+        memcpy(comp, wc.c_str(), n * sizeof(WCHAR));
+        comp[n] = 0;
+        clen = (DWORD)(n + 1);
+    }
     size_t uc = tt_wcslen(user), cc = tt_wcslen(comp);
 
     /* Minimal standard local user SID S-1-5-21-1000-1000-1000-1000 (28 bytes) */
@@ -2730,8 +2747,8 @@ static WINAPI DWORD tt_GetServiceRegistryStateKey(HANDLE h_status, DWORD state_t
     auto rc = SAT_API("advapi32", RegCreateKeyExW, LONG, HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     if (!rc) return ERR_CALL_NOT_IMPL_;
     const WCHAR *sub = (const WCHAR *)(state_type == 0
-        ? u"SYSTEM\\CurrentControlSet\\Services\\TitaniaServiceState\\Parameters"
-        : u"SYSTEM\\CurrentControlSet\\Services\\TitaniaServiceState\\Security");
+        ? u"SYSTEM\\CurrentControlSet\\Services\\ServiceState\\Parameters"
+        : u"SYSTEM\\CurrentControlSet\\Services\\ServiceState\\Security");
     return (DWORD)rc((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, sub, 0, nullptr, 0,
                      access ? access : 0xF003Fu /* KEY_ALL_ACCESS */, nullptr, ph_key, nullptr);
 }

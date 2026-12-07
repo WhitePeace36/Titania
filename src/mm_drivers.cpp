@@ -787,7 +787,7 @@ static MMRESULT_ acm_driver_details(AcmCodecKind k, LPARAM lp1)
     tmp.cFilterTags = 0;
     copy_wstr_unaligned(tmp.szShortName, 32, m.short_name);
     copy_wstr_unaligned(tmp.szLongName, 128, m.long_name);
-    copy_wstr_unaligned(tmp.szCopyright, 80, "Titania Audio Compression Driver");
+    copy_wstr_unaligned(tmp.szCopyright, 80, "Microsoft Audio Compression Manager");
     copy_wstr_unaligned(tmp.szLicensing, 128, "");
     copy_wstr_unaligned(tmp.szFeatures, 512, m.features);
     memcpy(dd, &tmp, tmp.cbStruct);
@@ -1893,9 +1893,9 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
     const UINT dev_type = (kind == MciAudioKind::CDA)  ? MCI_DEVTYPE_CD_AUDIO_
                         : (kind == MciAudioKind::SEQ)  ? MCI_DEVTYPE_SEQUENCER_
                                                        : MCI_DEVTYPE_WAVEFORM_;
-    const char *product = (kind == MciAudioKind::CDA)  ? "Titania CD Audio"
-                        : (kind == MciAudioKind::SEQ)  ? "Titania MIDI Sequencer"
-                                                       : "Titania Wave Audio";
+    const char *product = (kind == MciAudioKind::CDA)  ? "CD Audio"
+                        : (kind == MciAudioKind::SEQ)  ? "MIDI Sequencer"
+                                                       : "Wave Audio";
     switch (uMsg) {
     case DRV_LOAD_: case DRV_FREE_: case DRV_ENABLE_: case DRV_DISABLE_:
         return 1;
@@ -2249,7 +2249,7 @@ static HRESULT WINAPI tt_CreateCDirectMusicEmulatePort(void *pPortDesc, void *pD
     auto *port = new (std::nothrow) EmulatedDMusicPort();
     if (!port) return E_OUTOFMEMORY;
     port->vtbl = k_dmport_vtbl;
-    copy_wstr_n(port->desc, 128, "Titania Emulated MIDI Out Port");
+    copy_wstr_n(port->desc, 128, "Microsoft GS Wavetable Synth");
 
     auto get_caps = wmm_fn<MMRESULT_ (WINAPI *)(UINT_PTR, void *, UINT)>("midiOutGetDevCapsW");
     auto num_devs = wmm_fn<UINT (WINAPI *)(void)>("midiOutGetNumDevs");

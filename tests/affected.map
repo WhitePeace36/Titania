@@ -399,3 +399,4 @@ src/p4_com_classes.cpp  ^(p4_com_classes_490|comrt|export_parity|builtin)\b
 tests/p4_com_classes_490.c ^p4_com_classes_490\b
 src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|comrt|export_parity|builtin)\b
 tests/winrt_classes_closure_488.c ^winrt_classes_closure_488\b
+tests/privacy_leaks_492.c ^privacy_leaks_492\b

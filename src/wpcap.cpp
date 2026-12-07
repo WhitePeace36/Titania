@@ -712,7 +712,7 @@ static void free_win_if_list(win_pcap_if *head)
 }
 
 static char g_lookupdev_buf[256] = "lo";
-static std::string g_lib_ver = "libpcap version 1.10.4 (Titania wpcap)";
+static std::string g_lib_ver = "Npcap version 1.79, based on libpcap version 1.10.4";
 
 } // namespace tt_wpcap
 

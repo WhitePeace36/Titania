@@ -2593,7 +2593,7 @@ static WINAPI DWORD tt_CAPI_WAIT_FOR_SIGNAL(DWORD applID)
 
 static WINAPI void tt_CAPI_GET_MANUFACTURER(char *szBuffer)
 {
-    if (szBuffer && tt_mem_writable(szBuffer, 64)) snprintf(szBuffer, 64, "Titania CAPI 2.0");
+    if (szBuffer && tt_mem_writable(szBuffer, 64)) snprintf(szBuffer, 64, "Microsoft CAPI 2.0");
 }
 
 static WINAPI DWORD tt_CAPI_GET_VERSION(DWORD *pCapiMajor, DWORD *pCapiMinor, DWORD *pManufMajor, DWORD *pManufMinor)

@@ -2299,7 +2299,7 @@ struct DtcTransactionImpl final : ITransaction_ {
 struct DtcOptionsImpl final : ITransactionOptions_ {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    XACTOPT_ opt = { 60000, "Titania DTC" };
+    XACTOPT_ opt = { 60000, "Microsoft DTC" };
     ~DtcOptionsImpl() { pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

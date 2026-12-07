@@ -1123,7 +1123,7 @@ static std::atomic<uint32_t> g_mci_vid_next_id{ 0x6000 };
 
 static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, UINT msg, LPARAM lp1, LPARAM lp2)
 {
-    const char *product = is_quartz ? "Titania DirectShow/Quartz MCI Video" : "Titania AVI MCI Video";
+    const char *product = is_quartz ? "Microsoft DirectShow MCI Video" : "Microsoft AVI Video";
     switch (msg) {
     case DRV_LOAD_: case DRV_FREE_: case DRV_ENABLE_: case DRV_DISABLE_:
         return 1;

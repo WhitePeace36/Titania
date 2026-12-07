@@ -17,6 +17,7 @@
  *   \Network Interface(<iface|*>)
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <algorithm>
 #include <ctype.h>
 #include <dirent.h>
@@ -771,7 +772,7 @@ std::string current_win_proc_name()
             n.resize(n.size() - 4);
         if (!n.empty()) return n;
     }
-    return "titania";
+    return "System";
 }
 
 bool read_single_proc(pid_t pid, proc_info &pi, bool count_fds)
@@ -2700,8 +2701,8 @@ static WINAPI PDH_STATUS tt_PdhEnumMachinesA(const char *src, char *list, DWORD 
     std::string s;
     if (!read_opt_guest_str_a(src, hs, s)) return PDH_INVALID_ARGUMENT_;
     if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
-    char host[128] = "TITANIA";
-    if (gethostname(host, sizeof(host) - 1) == 0 && host[0]) host[sizeof(host) - 1] = '\0';
+    std::string host = tt_fp::computer_name();
+    if (host.empty()) host = "DESKTOP-PC";
     std::vector<std::string> machines;
     machines.push_back(std::string("\\\\") + host);
     return copy_multistr_out_a(machines, list, pcch);
@@ -2713,8 +2714,8 @@ static WINAPI PDH_STATUS tt_PdhEnumMachinesW(const WCHAR *src, WCHAR *list, DWOR
     std::string s;
     if (!read_opt_guest_str_w(src, hs, s)) return PDH_INVALID_ARGUMENT_;
     if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
-    char host[128] = "TITANIA";
-    if (gethostname(host, sizeof(host) - 1) == 0 && host[0]) host[sizeof(host) - 1] = '\0';
+    std::string host = tt_fp::computer_name();
+    if (host.empty()) host = "DESKTOP-PC";
     std::vector<std::string> machines;
     machines.push_back(std::string("\\\\") + host);
     return copy_multistr_out_w(machines, list, pcch);

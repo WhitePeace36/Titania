@@ -393,7 +393,7 @@ struct pdf_writer {
     {
         fputs("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n", f);
         begin(3);
-        fputs("<< /Producer (Titania) /Title <FEFF", f);
+        fputs("<< /Producer (Microsoft: Print To PDF) /Title <FEFF", f);
         for (WCHAR c : title) fprintf(f, "%04X", (unsigned)c);
         time_t t = time(nullptr); struct tm tm; gmtime_r(&t, &tm);
         fprintf(f, "> /CreationDate (D:%04d%02d%02d%02d%02d%02dZ) >>\nendobj\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
@@ -530,7 +530,7 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         cups_queue q;
         if (!cups_queue_of(p.name.c_str(), &q)) { delete j; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return nullptr; }
         const char *tmp = getenv("TMPDIR");
-        std::string t = std::string(tmp && *tmp ? tmp : "/tmp") + "/titania-print-XXXXXX";
+        std::string t = std::string(tmp && *tmp ? tmp : "/tmp") + "/print-XXXXXX";
         int fd = mkostemp(&t[0], O_CLOEXEC);
         if (fd < 0) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
         unlink(t.c_str());   /* nothing left behind if the process dies mid-job */
@@ -1326,7 +1326,7 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
     if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     struct addjob_info_1 { void *Path; DWORD JobId; };
     const char *tmp = getenv("TMPDIR");
-    std::string spl = std::string(tmp && *tmp ? tmp : "/tmp") + "/titania-spool-XXXXXX.spl";
+    std::string spl = std::string(tmp && *tmp ? tmp : "/tmp") + "/spool-XXXXXX.spl";
     int fd = mkstemps(&spl[0], 4);
     if (fd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
     close(fd);
