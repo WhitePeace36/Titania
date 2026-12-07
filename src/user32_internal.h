@@ -261,7 +261,28 @@ namespace tt_user32 {
 extern uint32_t monitor_topology_id;
 /* defined in one file of the user32.cpp group and used by the others */
 int a2w_cut(const char *s, int n, WCHAR *out, int cap);
-LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp);
+/* window hooks (user32_hooks.cpp): a bit per type while one is installed anywhere in the process */
+enum { WH_MSGFILTER_ = -1, WH_KEYBOARD_ = 2, WH_GETMESSAGE_ = 3, WH_CALLWNDPROC_ = 4, WH_CBT_ = 5, WH_SYSMSGFILTER_ = 6, WH_MOUSE_ = 7,
+       WH_CALLWNDPROCRET_ = 12, WH_KEYBOARD_LL_ = 13, WH_MOUSE_LL_ = 14 };
+enum { HCBT_MOVESIZE_ = 0, HCBT_MINMAX_ = 1, HCBT_CREATEWND_ = 3, HCBT_DESTROYWND_ = 4, HCBT_ACTIVATE_ = 5, HCBT_CLICKSKIPPED_ = 6,
+       HCBT_KEYSKIPPED_ = 7, HCBT_SYSCOMMAND_ = 8, HCBT_SETFOCUS_ = 9 };
+constexpr uint32_t HOOK_BIT(int id) { return 1u << (id + 1); }
+constexpr uint32_t HOOK_LL_BUSY = 1u << 31;   /* input waits in the low-level hooks' queue (ll_defer) */
+extern uint32_t hook_mask;
+static inline bool hooked(int id) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(id), 0); }
+static inline bool sent_hooked(void) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_CALLWNDPROC_) | HOOK_BIT(WH_CALLWNDPROCRET_)), 0); }
+LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode = true);
+LRESULT call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread);
+bool cbt_refuses_activation(HWND h, bool mouse);   /* HCBT_ACTIVATE; callers test hooked(WH_CBT_) */
+void hooks_thread_exit(tt_thread *t);
+bool input_hook_eats(const MSG *m, bool remove, LPARAM extra);
+bool mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra);
+bool ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt);
+bool ll_mouse_eaten(UINT msg, POINT pt, WORD data);
+struct ll_event { void (*run)(const ll_event &e); tt_window *w; uint32_t a, b, c, d; double x, y; };
+enum ll_merge { LL_KEEP, LL_REPLACE, LL_ADD };   /* into the last waiting event of the same kind and window: not, its x/y, their sum */
+bool ll_defer(const ll_event &e, uint32_t mask, ll_merge merge = LL_KEEP);
+static inline bool ll_waits(uint32_t mask) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & mask, 0); }
 LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);
 LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp);
 __attribute__((noinline)) LRESULT call_wndproc_xlate(tt_window *w, WNDPROC p, UINT m, WPARAM wp, LPARAM lp, bool to, int slot);
@@ -300,7 +321,7 @@ void frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child);
 extern __thread MSG get_trail;
 bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
 void handle_internal(MSG *m);
-bool hit_test_input(MSG *m, bool remove, uint16_t input_src = 0);
+bool hit_test_input(MSG *m, bool remove, uint16_t input_src = 0, LPARAM extra = 0);
 void hotkeys_window_destroyed(HWND h);
 void pointer_window_destroyed(HWND h);
 void pointer_defwndproc_touch(LPARAM lp);
@@ -569,7 +590,7 @@ static inline bool takes_unicode(const tt_window *w, const void *p, bool unicode
     return runtime_proc(p) ? runtime_takes_unicode(w, p, unicode, m) : unicode;
 }
 static inline bool proc_is_handle(const void *p) { return ((uintptr_t)p >> 16) == 0xFFFF; }
-static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
+static inline LRESULT call_wndproc_from_nohook(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
 {
     if (!w || !w->proc) return 0;
     WNDPROC p = w->proc;
@@ -578,6 +599,11 @@ static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM 
         if (to != from_unicode) return call_wndproc_xlate(w, p, m, wp, lp, to, slot);
     }
     return call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
+}
+static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
+{
+    if (sent_hooked() && w && slot != MAP_DISPATCH) return call_wndproc_hooked(w, m, wp, lp, from_unicode ? 2 : 1, slot, true);
+    return call_wndproc_from_nohook(w, m, wp, lp, from_unicode, slot);
 }
 /* calls call(msg, wParam, lParam) (once, twice for a double-byte WM_CHAR to an ANSI procedure, or not at
  * all for a WM_CHAR lead byte) with the message in the receiver's kind (to_uni), and gives the result back

@@ -520,11 +520,24 @@ __thread DWORD tt_user32::last_msg_time;   /* GetMessageTime/GetMessagePos: the 
 static __thread POINT last_msg_pt;
 static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
 /* the test hook (TITANIA_TEST_HOOKS=1): a key from the compositor (evdev code), as wl_keyboard
- * delivers it to the active window; evdev 0 only says whether the hook is there */
+ * delivers it to the active window; evdev 0 only says whether the hook is there, | 0x10000: from a host thread, as the
+ * Wayland connection's is (the low-level hooks treat it apart) */
+struct test_key { UINT evdev; BOOL down; UINT utf32; };
+static void *test_key_thread(void *a)
+{
+    const test_key *k = (const test_key *)a;
+    tt_user_on_key(tt_window_get(active_hwnd), k->evdev, k->down, 0, k->utf32, false);
+    return nullptr;
+}
 static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return FALSE;
+    if (evdev & 0x10000) {
+        test_key k = { evdev & 0xFFFF, down, utf32 };
+        pthread_t t;
+        return !pthread_create(&t, nullptr, test_key_thread, &k) && !pthread_join(t, nullptr);
+    }
     if (evdev && !tt_wl_test_key(evdev, down)) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
     return TRUE;
 }
@@ -695,6 +708,19 @@ static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
 }
 
 #define TT_NOSP __attribute__((no_stack_protector))
+/* input seen with PM_NOREMOVE and dropped: that entry goes, not whatever comes first now (a window procedure or hook ran
+ * since and may have retrieved messages itself) */
+static void drop_input(const MSG *m)
+{
+    struct tt_msgq *q = my_queue();
+    tt::ScopedLock l(q->lock);
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+        const MSG &e = q->ring[i];
+        if ((q->qs[i] & (QS_POSTED_ | QS_INTERNAL_)) || e.hwnd != m->hwnd || e.message != m->message || e.wParam != m->wParam || e.lParam != m->lParam || e.time != m->time) continue;
+        remove_entry(q, i);
+        return;
+    }
+}
 static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
     for (;;) {
@@ -705,8 +731,14 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *m, HWND h,
         if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); handle_internal(m); continue; }
         if (m->message == TT_WM_CALL) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
-        if (hw && !hit_test_input(m, flags & PM_REMOVE, src)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); continue; }   /* nowhere to go: dropped */
+        MSG seen;
+        if (!(flags & PM_REMOVE)) seen = *m;
+        if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
+        uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
+        /* (src: input, not a message a program posted) */
+        if (__builtin_expect(hooks, 0) && src && !hw && input_hook_eats(m, flags & PM_REMOVE, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
         if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src); }
+        if (__builtin_expect(hooks, 0)) call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
         return TRUE;
     }
 }
@@ -953,7 +985,7 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
         return r;
     }
     uint32_t seq = paint_seq;
-    LRESULT r = call_wndproc(w, m->message, m->wParam, m->lParam);
+    LRESULT r = w->proc ? call_proc_in_ctx(w, w->proc, w->hwnd, m->message, m->wParam, m->lParam) : 0;
     if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
     return r;
 }

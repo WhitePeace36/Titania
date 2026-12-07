@@ -283,6 +283,7 @@ uint32_t tt_user32::proc_dpi_ctx;                 /* 0 until set (then never 0 a
 LRESULT tt_user32::call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
 {
     if (!w || !w->proc) return 0;
+    if (sent_hooked()) return call_wndproc_hooked(w, m, wp, lp, 0, MAP_SEND, true);
     return call_proc_in_ctx(w, w->proc, w->hwnd, m, wp, lp);
 }
 
@@ -793,101 +794,7 @@ void tt_user32::send_size_move(tt_window *w)
 }
 
 
-typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
-/* ------------------------------------------------------------------ window hooks
- * SetWindowsHookEx chains, newest first, filtered by thread (tid 0: every thread of the process).
- * Called today: WH_CBT (HCBT_CREATEWND before WM_NCCREATE - MFC attaches and subclasses its CWnd
- * there - and HCBT_DESTROYWND). Other types are recorded so CallNextHookEx/Unhook work. */
-struct tt_hook { int id; HOOKPROC_ fn; DWORD tid; bool dead; tt_hook *next; };
-static tt_hook *hook_list;
-static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread int hook_depth[16];
-static tt_hook *hook_next(tt_hook *from, int id, DWORD tid)
-{
-    for (tt_hook *h = from; h; h = h->next) if (!h->dead && h->id == id && (!h->tid || h->tid == tid)) return h;
-    return NULL;
-}
-LRESULT tt_user32::call_hooks(int id, int code, WPARAM wp, LPARAM lp)
-{
-    /* Allow nested hook calls up to Windows' recursion cap (~25) so modal loops opened from a hook still filter. */
-    constexpr int HOOK_MAX_DEPTH = 25;
-    if (!__atomic_load_n(&hook_list, __ATOMIC_ACQUIRE) || id < -1 || id > 14 || hook_depth[id + 1] >= HOOK_MAX_DEPTH) return 0;
-    DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *h = hook_next(hook_list, id, tid);
-    pthread_mutex_unlock(&hook_lock);
-    if (!h) return 0;
-    hook_depth[id + 1]++;
-    LRESULT r = h->fn(code, wp, lp);
-    hook_depth[id + 1]--;
-    return r;
-}
-static WINAPI HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid)
-{
-    (void)m;
-    if (!fn || id < -1 || id > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt_hook *h = (tt_hook *)calloc(1, sizeof *h);
-    h->id = id; h->fn = (HOOKPROC_)fn; h->tid = tid;
-    pthread_mutex_lock(&hook_lock);
-    h->next = hook_list;
-    __atomic_store_n(&hook_list, h, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&hook_lock);
-    TT_TRACE("SetWindowsHookEx(%d, tid %u) -> %p\n", id, tid, (void *)h);
-    return (HANDLE)h;
-}
-static WINAPI HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return tt_SetWindowsHookExW(id, fn, m, tid); }
-static WINAPI HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { (void)flags; return tt_SetWindowsHookExW(id, fn, m, tid); }
-/* unhooked entries stay in the list (marked dead): a chain may be running on another thread */
-static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
-{
-    pthread_mutex_lock(&hook_lock);
-    for (tt_hook *h = hook_list; h; h = h->next) if (h == (tt_hook *)hh && !h->dead) { h->dead = true; pthread_mutex_unlock(&hook_lock); return TRUE; }
-    pthread_mutex_unlock(&hook_lock);
-    tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */);
-    return FALSE;
-}
-static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
-{
-    tt_hook *cur = (tt_hook *)hh, *n = NULL;
-    DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    pthread_mutex_lock(&hook_lock);
-    for (tt_hook *h = hook_list; h; h = h->next) if (h == cur) { n = hook_next(h->next, h->id, tid); break; }
-    pthread_mutex_unlock(&hook_lock);
-    return n ? n->fn(c, w, l) : 0;
-}
-
-/* CallMsgFilter / NtUserCallMsgFilter: WH_SYSMSGFILTER hooks, then (if they return 0) WH_MSGFILTER ones; TRUE when a
- * hook returned non-zero. With no such hook returns FALSE without reading `msg`. A message number above WM_MAXIMUM
- * (0x1FFFF) is ERROR_INVALID_PARAMETER, and hooks get a copy; user32!CallMsgFilter(A/W) leaves caller's `*msg`
- * untouched, while win32u!NtUserCallMsgFilter writes hook modifications back to `*msg`. */
-static BOOL call_msg_filter(MSG *msg, int code, bool write_back)
-{
-    if (!__atomic_load_n(&hook_list, __ATOMIC_ACQUIRE)) return FALSE;
-    DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    pthread_mutex_lock(&hook_lock);
-    bool hooked = hook_next(hook_list, 6 /* WH_SYSMSGFILTER */, tid) || hook_next(hook_list, -1 /* WH_MSGFILTER */, tid);
-    pthread_mutex_unlock(&hook_lock);
-    if (!hooked) return FALSE;
-    if (!msg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(msg, sizeof *msg) || (write_back && !tt_mem_writable(msg, sizeof *msg))) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
-        return FALSE;
-    }
-    MSG copy;
-    memcpy(&copy, msg, sizeof copy);
-    if (copy.message & ~0x1FFFFu /* WM_MAXIMUM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BOOL r = tt_user32::call_hooks(6, code, 0, (LPARAM)&copy) != 0 ||
-             tt_user32::call_hooks(-1, code, 0, (LPARAM)&copy) != 0;
-    if (write_back) memcpy(msg, &copy, sizeof copy);
-    return r;
-}
-extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code) { return call_msg_filter((MSG *)msg, code, true); }
-static WINAPI BOOL tt_CallMsgFilterW(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
-static WINAPI BOOL tt_CallMsgFilterA(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
-static WINAPI BOOL tt_CallMsgFilter(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
-
 TT_EXPORTS("user32", user32, TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW),
     TT_X(UnregisterClassA), TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA),
     TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW), TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord),
-    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA), TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExAW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx),
-    TT_X(CallMsgFilterW), TT_X(CallMsgFilterA), TT_X(CallMsgFilter))
+    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA))

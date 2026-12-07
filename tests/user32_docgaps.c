@@ -289,7 +289,7 @@ int main(int argc, char **argv)
     msg.message = WM_APP;
     CHECK(CallMsgFilterW(&msg, MSGF_DIALOGBOX) && hook_hits == 1);
     CHECK(UnhookWindowsHookEx(hk));
-    FAILS_WITH(pSetWindowsHookExAW(WH_MSGFILTER, NULL, NULL, GetCurrentThreadId(), 0), ERROR_INVALID_PARAMETER);
+    FAILS_WITH(pSetWindowsHookExAW(WH_MSGFILTER, NULL, NULL, GetCurrentThreadId(), 0), ERROR_INVALID_FILTER_PROC);
     CHECK(pGetUnpredictedMessagePos() == GetMessagePos());
 
     MSGSRC src = { 7, 7 };

@@ -528,7 +528,7 @@ static void test_msg_filter(void)
     CHECK(!fw(&m, MSGF_DIALOGBOX) && !fw(NULL, 0) && !fw((MSG *)(ULONG_PTR)0x1234, 0));
     mf_hook = SetWindowsHookExW(WH_MSGFILTER, mf_proc, NULL, GetCurrentThreadId());
     mf_hook2 = SetWindowsHookExW(WH_MSGFILTER, mf_proc2, NULL, GetCurrentThreadId());   /* newest first: runs first */
-    mf_hook_sys = SetWindowsHookExW(WH_SYSMSGFILTER, mf_sys_proc, NULL, 0);
+    mf_hook_sys = SetWindowsHookExW(WH_SYSMSGFILTER, mf_sys_proc, GetModuleHandleW(NULL), 0);
     CHECK(mf_hook && mf_hook2 && mf_hook_sys);
     /* multi-hook WH_MSGFILTER chaining via CallNextHookEx: mf_proc2 short-circuits when non-zero, chains when 0 */
     mf_n = 0; mf_sys_ret = 0; mf_ret = 0; mf_ret2 = 7;

@@ -335,6 +335,7 @@ void tt_user_thread_exit(tt_thread *t)
     wehooks_thread_exit(t);   /* its WinEvent hooks */
     kbd_thread_exit(t);
     desktop_thread_exit(t);
+    hooks_thread_exit(t);
     reap_retired();
     for (;;) {
         struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
@@ -622,6 +623,7 @@ static void inject_key(const KEYBDINPUT_ &k)
      * RIDEV_NOLEGACY keyboard (bug: they queued WM_KEYDOWN/UP directly, past both) */
     if (k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) {       /* VK_PACKET carrying a UTF-16 unit */
         if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, !up);
+        if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xE7, k.wScan, false, !up, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
         if (!w || raw_nolegacy(raw_kbd_rt)) return;
         LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
         WCHAR ch = (WCHAR)k.wScan;
@@ -643,11 +645,13 @@ static void inject_key(const KEYBDINPUT_ &k)
         if (evdev >= 0 && tt_kbd_numpad_nav((uint32_t)evdev)) force_vk = (uint8_t)vk;   /* VK_NUMPADn or the navigation key, whatever Num Lock says */
     }
     if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
+        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, !up);
+        if (k.wVk && k.wVk < 256 && hooked(WH_KEYBOARD_LL_) &&
+            ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, !up, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
         if (k.wVk && k.wVk < 256) {
             if (up) __atomic_and_fetch(&key_state[k.wVk], (uint8_t)~0x80, __ATOMIC_RELAXED);
             else __atomic_or_fetch(&key_state[k.wVk], 0x80, __ATOMIC_RELAXED);
         }
-        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, !up);
         if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
         return;
     }
@@ -673,7 +677,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         LONG ddx = (f & 0x8000) ? nx - cur.x : m.dx, ddy = (f & 0x8000) ? ny - cur.y : m.dy;
         if (!w) { POINT np = { nx, ny }; w = tt_window_get(tt_GetAncestor(window_from_point(np), 2 /* GA_ROOT */)); }   /* the window under the cursor */
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
-        else {
+        else if (!(hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, { nx, ny }, 0))) {
             pthread_mutex_lock(&input_state_lock);
             vcur_x = nx; vcur_y = ny; clamp_clip();
             cursor_pos_store((LONG)vcur_x, (LONG)vcur_y);

@@ -1020,9 +1020,10 @@ static void send_parent_notify(tt_window *w, UINT event, POINT spt)
 }
 /* MA_ACTIVATE on a click into an inactive toplevel: it becomes the active window (WM_NCACTIVATE,
  * WM_ACTIVATE with WA_CLICKACTIVE); the compositor's focus event that follows finds it active */
-static void mouse_activate(tt_window *top)
+static bool mouse_activate(tt_window *top)   /* false: a WH_CBT hook refused it */
 {
-    if (!top || active_hwnd == top->hwnd) return;
+    if (!top || active_hwnd == top->hwnd) return true;
+    if (hooked(WH_CBT_) && (cbt_refuses_activation(top->hwnd, true) || top->destroyed)) return false;
     HWND prev = active_hwnd;
     tt_window *pw = tt_window_get(prev);
     set_active(top);
@@ -1030,6 +1031,7 @@ static void mouse_activate(tt_window *top)
     send_message(top->hwnd, WM_NCACTIVATE, TRUE, 0);
     send_message(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
     tt_wl_activate(top->wl);
+    return true;
 }
 /* the last button press of this thread, for double clicks */
 static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } last_click;
@@ -1040,13 +1042,16 @@ static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } 
  * and WM_MOUSEACTIVATE (MA_* decides about activation and whether the click is eaten), and every
  * message is preceded by WM_SETCURSOR(hwnd, MAKELONG(hit, message)). HTNOWHERE and HTERROR only get
  * WM_SETCURSOR. False: the input is dropped. */
-bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src)
+bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra)
 {
     UINT msg = m->message;
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return false;
-    if (tt_window *c = tt_window_get(capture_hwnd)) { retarget(m, c); return true; }   /* captured since it was queued */
+    if (tt_window *c = tt_window_get(capture_hwnd)) {   /* captured since it was queued */
+        retarget(m, c);
+        return !(hooked(WH_MOUSE_) && mouse_hook_eats(m, 1 /* HTCLIENT */, remove, extra));
+    }
     struct src_guard {
         uint32_t dev, org;
         src_guard(uint16_t s) : dev(cur_input_src_device), org(cur_input_src_origin)
@@ -1065,6 +1070,8 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src)
         break;
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
+        m->hwnd = w->hwnd;
+        if (hooked(WH_MOUSE_) && mouse_hook_eats(m, ht, remove, extra)) return false;
         send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
         return false;
     }
@@ -1090,6 +1097,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src)
         m->wParam = (WPARAM)(UINT)ht | (msg >= WM_XBUTTONDOWN ? (m->wParam & 0xFFFF0000) : 0);
         m->lParam = spt;
     }
+    if (hooked(WH_MOUSE_) && mouse_hook_eats(m, ht, remove, extra)) return false;
     if (!remove) return true;
     bool eat = false;
     if (press) {
@@ -1104,7 +1112,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src)
                 case 4: eat = true; break;                      /* MA_NOACTIVATEANDEAT */
                 case 3: break;                                  /* MA_NOACTIVATE */
                 case 2: eat = true; mouse_activate(top); break; /* MA_ACTIVATEANDEAT */
-                default: mouse_activate(top); break;            /* MA_ACTIVATE, 0 */
+                default: eat = !mouse_activate(top); break;     /* MA_ACTIVATE, 0 */
                 }
             }
         }

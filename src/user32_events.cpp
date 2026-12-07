@@ -42,7 +42,11 @@ static void clear_mouse_buttons(void)
     __atomic_and_fetch(&key_state[5], (uint8_t)~0x80, __ATOMIC_RELAXED);
     __atomic_and_fetch(&key_state[6], (uint8_t)~0x80, __ATOMIC_RELAXED);
 }
-void tt_user_on_pointer_buttons_lost(void) { clear_mouse_buttons(); }
+void tt_user_on_pointer_buttons_lost(void)
+{
+    if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &) { clear_mouse_buttons(); } }, HOOK_LL_BUSY)) return;
+    clear_mouse_buttons();
+}
 static tt_window *top_window(tt_window *w)
 {
     for (int d = 0; w && d < 64 && (tt_is_child(w)); d++) { tt_window *p = tt_window_get(w->parent); if (!p) break; w = p; }
@@ -51,6 +55,7 @@ static tt_window *top_window(tt_window *w)
 static HWND drag_capture;            /* drag_by_setwindowpos: the window that tracked the mouse */
 void tt_user_on_grab_end(tt_window *w)
 {
+    if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { tt_user_on_grab_end(e.w); }, w }, HOOK_LL_BUSY)) return;
     if (drag_capture) {   /* the application's own drag: the release it never got */
         HWND c = drag_capture; drag_capture = NULL;
         clear_mouse_buttons();
@@ -69,6 +74,10 @@ static void move_size_loop(HWND h, int wmsz)
     tt_window *top = top_window(w);
     if (!top || top != w || !top->wl || (wmsz && !(w->style & 0x00040000 /* WS_THICKFRAME */))) return;
     if (w->maximized || w->fullscreen) return;
+    if (hooked(WH_CBT_)) {
+        RECT r = w->rect;   /* (what a hook changes of it has no effect: the compositor places the window) */
+        if (call_hooks(WH_CBT_, HCBT_MOVESIZE_, (WPARAM)h, (LPARAM)&r) || w->destroyed) return;
+    }
     if (!tt_wl_begin_grab(top->wl, wmsz >= 1 && wmsz <= 8 ? edge_of_wmsz[wmsz] : 0)) return;
     send_message(h, 0x0231 /* WM_ENTERSIZEMOVE */, 0, 0);
     set_capture(h);
@@ -80,6 +89,7 @@ static void move_size_loop(HWND h, int wmsz)
         MSG m;
         if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
+            if (tt_msg_filter(&m, 4 /* MSGF_SIZE */)) continue;
             if ((m.message >= WM_MOUSEMOVE && m.message <= 0x020E) || (m.message >= 0x00A0 && m.message <= 0x00AD)) continue;   /* the compositor's drag */
             tt_TranslateMessage(&m);
             tt_DispatchMessageW(&m);
@@ -174,6 +184,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x007F /* WM_GETICON */: return w ? tt_wlhints_get_icon(w, wp) : 0;
     case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;
     case WM_SYSCOMMAND:
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SYSCOMMAND_, wp, lp == TT_SC_RESTORE_FOCUS ? 0 : lp)) return 0;
         switch (wp & 0xFFF0) {
         case 0xF060: tt_PostMessageW(h, WM_CLOSE, 0, 0); return 0;   /* SC_CLOSE */
         case 0xF020: tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
@@ -513,10 +524,20 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
 static WCHAR input_dead;     /* the dead key typed last, waiting for the next character */
 static bool altgr_ctrl;      /* the left Ctrl that AltGr pressed */
 static bool alt_alone;       /* Alt went down as WM_SYSKEYDOWN and no SYS key came since (post_key) */
+/* the compositor's focus has made a window active already: WH_CBT hooks are told (on its thread) and cannot refuse */
+static void cbt_focus_note(void *h)
+{
+    if (!hooked(WH_CBT_) || !tt_window_get((HWND)h)) return;
+    struct { BOOL mouse; HWND active; } a = { FALSE, NULL };
+    call_hooks(WH_CBT_, HCBT_ACTIVATE_, (WPARAM)h, (LPARAM)&a);
+    call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)focus_hwnd, 0);
+}
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
+    if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { tt_user_on_focus(e.w, e.a); }, w, focused }, HOOK_LL_BUSY)) return;
     if (focused) {
+        if (hooked(WH_CBT_) && active_hwnd != w->hwnd) tt_post_thread_call(w->thread, cbt_focus_note, w->hwnd);
         /* a child of the window that already has the focus keeps it (the program set it before the
          * compositor activated the window, or it had it when the window was deactivated) */
         tt_window *f = tt_window_get(focus_hwnd);
@@ -775,26 +796,32 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
             __atomic_and_fetch(&key_state[g], (uint8_t)~0x80, __ATOMIC_RELAXED);
     }
 }
+static bool alt_down(void) { return (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0; }
 /* WM_(SYS)KEYDOWN/UP for a key whose state is already updated, as Windows picks them (Wine's
  * Windows-verified user32 input tests): Alt goes down as WM_SYSKEYDOWN unless Ctrl is down and
  * comes up as WM_SYSKEYUP only when no other key was handled meanwhile; Ctrl comes up as
  * WM_SYSKEYUP while Alt is held; other keys are SYS with Alt and without Ctrl, F10 always.
  * KF_ALTDOWN is set whenever Alt is down. Returns whether it was a SYS message. */
-static bool key_is_sys(uint8_t vk, bool down)
+static bool key_would_be_sys(uint8_t vk, bool down)   /* (the key's own state does not matter: before or after it changed) */
 {
     uint8_t g = generic_vk(vk);
-    bool alt = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0, ctrl = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0, sys;
-    if (g == 0x12) {
-        if (down) { sys = !ctrl; if (sys) alt_alone = true; }
-        else { sys = alt_alone; alt_alone = false; }
-    } else if (g == 0x11) {
-        sys = !down && alt;
-        if (sys) alt_alone = false;
-    } else {
-        sys = (alt && !ctrl) || g == 0x79 /* F10 */;
-        if (sys) alt_alone = false;
-    }
+    bool ctrl = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
+    if (g == 0x12) return down ? !ctrl : alt_alone;
+    if (g == 0x11) return !down && alt_down();
+    return (alt_down() && !ctrl) || g == 0x79 /* F10 */;
+}
+static bool key_is_sys(uint8_t vk, bool down)
+{
+    bool sys = key_would_be_sys(vk, down);
+    if (generic_vk(vk) != 0x12) { if (sys) alt_alone = false; }
+    else if (!down) alt_alone = false;
+    else if (sys) alt_alone = true;
     return sys;
+}
+/* WH_KEYBOARD_LL, before the key changes anything */
+static bool key_eaten(uint8_t vk, DWORD scan, bool ext, bool down)
+{
+    return ll_key_eaten(vk, scan, ext, down, key_would_be_sys(vk, down), generic_vk(vk) == 0x12 ? down : alt_down());
 }
 static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was, bool sys, uint64_t xc)
 {
@@ -984,16 +1011,19 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
     if (vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : altgr_ctrl)) {
         bool cwas = (__atomic_load_n(&key_state[0xA2], __ATOMIC_RELAXED) & 0x80) != 0;
         if (!repeat) tt_dinput_keyboard(0x1D, down);
-        set_key_state(0xA2, down);
         altgr_ctrl = down;
         if (raw_on(raw_kbd_rt)) post_raw_key(0x1D, false, 0x11, down);
-        post_key(w, 0xA2, 0x1D, false, down, cwas);
+        if (!(hooked(WH_KEYBOARD_LL_) && key_eaten(0xA2, 0x21D /* Windows' scan code for it */, false, down))) {
+            set_key_state(0xA2, down);
+            post_key(w, 0xA2, 0x1D, false, down, cwas);
+        }
     }
     if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
     if (!vk) return;
     bool was = (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) != 0;
-    set_key_state(vk, down);
     if (raw_on(raw_kbd_rt)) post_raw_key(scan, ext, generic_vk(vk), down);
+    if (hooked(WH_KEYBOARD_LL_) && key_eaten(vk, scan, ext, down)) return;
+    set_key_state(vk, down);
     bool sys = key_is_sys(vk, down);   /* also for an eaten hot key: Alt was not pressed alone */
     if (down && hotkey_pressed(vk, repeat)) return;
     if (!w) return;
@@ -1003,11 +1033,14 @@ void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint3
 {
     note_input();
     (void)sym;
+    constexpr uint32_t ll = HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY;
+    if (ll_waits(ll) && ll_defer({ [](const ll_event &e) { key_input(e.w, e.a, e.b, e.c, e.d, 0); }, w, evdev, down, utf32, repeat }, ll)) return;
     key_input(w, evdev, down, utf32, repeat, 0);
 }
 /* the compositor's lock state and layout group (wl_keyboard.modifiers) */
 void tt_user_on_kb_locks(uint32_t group, bool caps, bool num)
 {
+    if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { tt_user_on_kb_locks(e.a, e.b, e.c); }, NULL, group, caps, num }, HOOK_LL_BUSY)) return;
     if (caps) __atomic_or_fetch(&key_state[0x14], 1, __ATOMIC_RELAXED); else __atomic_and_fetch(&key_state[0x14], (uint8_t)~1, __ATOMIC_RELAXED);
     if (num) __atomic_or_fetch(&key_state[0x90], 1, __ATOMIC_RELAXED); else __atomic_and_fetch(&key_state[0x90], (uint8_t)~1, __ATOMIC_RELAXED);
     if (HANDLE hkl = tt_kbd_set_group(group)) {   /* the user switched layouts */
@@ -1060,8 +1093,10 @@ void tt_user32::post_mouse(tt_window *w, UINT msg, WPARAM extra)
     queue_input(t->thread, t->hwnd, msg, mouse_keys() | extra, lp, hw);
 }
 
+constexpr uint32_t LL_MOUSE = HOOK_BIT(WH_MOUSE_LL_) | HOOK_LL_BUSY;
 void tt_user_on_pointer_enter(tt_window *w, bool entered)
 {
+    if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { tt_user_on_pointer_enter(e.w, e.a); }, w, entered }, HOOK_LL_BUSY)) return;
     pthread_mutex_lock(&input_state_lock);
     pointer_window = entered ? w : NULL;
     pthread_mutex_unlock(&input_state_lock);
@@ -1071,7 +1106,9 @@ void tt_user32::surface_origin(tt_window *w, LONG *x, LONG *y) { RECT r; tt_wind
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
 {
     note_input();
+    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { tt_user_on_pointer_motion(e.w, e.x, e.y); }, w, 0, 0, 0, 0, sx, sy }, LL_MOUSE, LL_REPLACE)) return;
     LONG ox, oy; surface_origin(w, &ox, &oy);   /* surface coordinates: the menu bar and scroll bars are on the surface too */
+    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, { (LONG)(ox + sx), (LONG)(oy + sy) }, 0)) return;
     pthread_mutex_lock(&input_state_lock);
     pointer_window = w;
     vcur_x = ox + sx; vcur_y = oy + sy;
@@ -1080,6 +1117,33 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
     pthread_mutex_unlock(&input_state_lock);
     post_mouse(w, WM_MOUSEMOVE, 0);
     track_motion();
+}
+/* the virtual cursor for games that warp the pointer (mouse-look) */
+static void locked_motion(double dx, double dy)
+{
+    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { locked_motion(e.x, e.y); }, NULL, 0, 0, 0, 0, dx, dy }, LL_MOUSE, LL_ADD)) return;
+    if (hooked(WH_MOUSE_LL_)) {
+        pthread_mutex_lock(&input_state_lock);
+        bool locked = pointer_locked && pointer_window;
+        POINT np = { (LONG)(vcur_x + dx), (LONG)(vcur_y + dy) }, old = cursor_pos_get();
+        pthread_mutex_unlock(&input_state_lock);
+        if (locked && (np.x != old.x || np.y != old.y) && ll_mouse_eaten(WM_MOUSEMOVE, np, 0)) return;
+    }
+    tt_window *pw = NULL;
+    pthread_mutex_lock(&input_state_lock);
+    if (pointer_locked && pointer_window) {
+        POINT old = cursor_pos_get();
+        vcur_x += dx; vcur_y += dy;
+        clamp_clip();
+        LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
+        if (nx != old.x || ny != old.y) {
+            cursor_pos_store(nx, ny);
+            locked_moved = true;
+            pw = pointer_window;
+        }
+    }
+    pthread_mutex_unlock(&input_state_lock);
+    if (pw) post_mouse(pw, WM_MOUSEMOVE, 0);
 }
 void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, bool absolute)
 {
@@ -1096,55 +1160,51 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, b
             post_raw(&ri);
         }
     }
-    tt_window *pw = NULL;
-    if (!absolute) {
-        pthread_mutex_lock(&input_state_lock);
-        if (pointer_locked && pointer_window) {
-            /* virtual cursor for games that warp the pointer (mouse-look) */
-            POINT old = cursor_pos_get();
-            vcur_x += dx; vcur_y += dy;
-            clamp_clip();
-            LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
-            if (nx != old.x || ny != old.y) {
-                cursor_pos_store(nx, ny);
-                locked_moved = true;
-                pw = pointer_window;
-            }
-        }
-        pthread_mutex_unlock(&input_state_lock);
-    }
-    if (pw) post_mouse(pw, WM_MOUSEMOVE, 0);
+    if (!absolute) locked_motion(dx, dy);
+}
+struct mouse_button { UINT msg; uint8_t vk; WORD x; USHORT raw; };
+static void pointer_button(tt_window *w, const mouse_button &b, bool down)
+{
+    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_button(e.w, { e.a, (uint8_t)e.b, (WORD)e.c, 0 }, e.d); }, w, b.msg, b.vk, b.x, down }, LL_MOUSE)) return;
+    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(b.msg, cursor_pos_get(), b.x)) return;
+    if (down) __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED);
+    else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
+    post_mouse(w, b.msg, (WPARAM)b.x << 16);
 }
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
 {
     note_input();
-    UINT msg; uint8_t vk; WPARAM extra = 0; USHORT raw_flag;
+    mouse_button b;
     switch (button) {
-    case 0x110: vk = 1; msg = down ? WM_LBUTTONDOWN : WM_LBUTTONUP; raw_flag = down ? 0x1 : 0x2; break;
-    case 0x111: vk = 2; msg = down ? WM_RBUTTONDOWN : WM_RBUTTONUP; raw_flag = down ? 0x4 : 0x8; break;
-    case 0x112: vk = 4; msg = down ? WM_MBUTTONDOWN : WM_MBUTTONUP; raw_flag = down ? 0x10 : 0x20; break;
-    case 0x113: vk = 5; msg = down ? WM_XBUTTONDOWN : WM_XBUTTONUP; extra = 1 << 16; raw_flag = down ? 0x40 : 0x80; break;
-    case 0x114: vk = 6; msg = down ? WM_XBUTTONDOWN : WM_XBUTTONUP; extra = 2 << 16; raw_flag = down ? 0x100 : 0x200; break;
+    case 0x110: b = { down ? (UINT)WM_LBUTTONDOWN : (UINT)WM_LBUTTONUP, 1, 0, (USHORT)(down ? 0x1 : 0x2) }; break;
+    case 0x111: b = { down ? (UINT)WM_RBUTTONDOWN : (UINT)WM_RBUTTONUP, 2, 0, (USHORT)(down ? 0x4 : 0x8) }; break;
+    case 0x112: b = { down ? (UINT)WM_MBUTTONDOWN : (UINT)WM_MBUTTONUP, 4, 0, (USHORT)(down ? 0x10 : 0x20) }; break;
+    case 0x113: b = { down ? (UINT)WM_XBUTTONDOWN : (UINT)WM_XBUTTONUP, 5, 1, (USHORT)(down ? 0x40 : 0x80) }; break;
+    case 0x114: b = { down ? (UINT)WM_XBUTTONDOWN : (UINT)WM_XBUTTONUP, 6, 2, (USHORT)(down ? 0x100 : 0x200) }; break;
     default: return;
     }
-    if (down) __atomic_or_fetch(&key_state[vk], 0x80, __ATOMIC_RELAXED);
-    else __atomic_and_fetch(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     tt_dinput_mouse_button((int)(button - 0x110), down);
-    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = raw_flag; post_raw(&ri); }
-    post_mouse(w, msg, extra);
+    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = b.raw; post_raw(&ri); }
+    pointer_button(w, b, down);
 }
-void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
+static void pointer_axis(tt_window *w, bool horizontal, int value120)
 {
-    note_input();
-    if (!horizontal) tt_dinput_mouse_wheel(value120);
-    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
+    if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_axis(e.w, e.a, (int)e.b); }, w, horizontal, (uint32_t)value120 }, LL_MOUSE)) return;
     POINT p = cursor_pos_get();
+    if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, p, (WORD)value120)) return;
     if (w && !raw_nolegacy(raw_mouse_rt) && tt_xembed_route_mouse(w->hwnd, p, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
                                                                   mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), false)) return;
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
     if (!t || raw_nolegacy(raw_mouse_rt)) return;
     LPARAM lp = (LPARAM)(((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF));   /* wheel uses screen coords */
     queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp);
+}
+void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
+{
+    note_input();
+    if (!horizontal) tt_dinput_mouse_wheel(value120);
+    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
+    pointer_axis(w, horizontal, value120);
 }
 
 TT_EXPORTS("user32", user32_events, TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), TT_X(CallWindowProcA), TT_X(RegisterHotKey),

@@ -256,6 +256,7 @@ static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repa
  * focus) and SetForegroundWindow flashes the task bar button (flash), once per focus loss. */
 static bool foreground(tt_window *w, bool flash)
 {
+    if (hooked(WH_CBT_) && active_hwnd != w->hwnd && (cbt_refuses_activation(w->hwnd, false) || w->destroyed)) return false;
     if (!tt_wl_available()) { set_active(w); tt_wnf_foreground(true); return true; }   /* no compositor to decide: the process is the foreground one */
     if (w->wl ? !tt_wl_activate(w->wl) : !tt_wl_may_activate()) {   /* (a window never shown: whether the process may) */
         if (flash && w->wl) tt_wl_demand_attention(w->wl);
@@ -330,6 +331,7 @@ static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
     HWND o = active_hwnd;
+    if (hooked(WH_CBT_) && h && h != o && tt_window_get(h) && cbt_refuses_activation(h, false)) return NULL;
     if (tt_window *w = tt_window_get(h)) set_active(w); else active_hwnd = h;
     return o;
 }
@@ -338,6 +340,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
     HWND o = focus_hwnd;
     if (o == h) return o;
+    if (hooked(WH_CBT_) && (!h || tt_window_get(h)) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)o)) return NULL;
     tt_window *ow = tt_window_get(o), *nw = tt_window_get(h);
     /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
      * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */

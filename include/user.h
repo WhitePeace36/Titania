@@ -346,6 +346,8 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
 /* posts WM_(SYS)(DEAD)CHAR for UTF-16 characters: in the ANSI code page (DBCS: lead byte first) when the
  * window's procedure is an ANSI application procedure, else UTF-16 (builtin controls are Unicode inside) */
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp);
+/* CallMsgFilter for Titania's modal loops (user32_hooks.cpp): a WH_MSGFILTER hook took the message */
+bool tt_msg_filter(MSG *m, int code);
 /* SendMessage without A/W translation, for Titania's controls that speak their window's own kind */
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l);
 DWORD tt_user_in_send_message_ex(void *reserved);

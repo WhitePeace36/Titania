@@ -452,7 +452,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
         tt_window *sw = tt_window_get(s->hwnd);
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         if (s->run) {
-            s->result = sw ? s->run(s) : 0;
+            s->result = sw || !s->hwnd ? s->run(s) : 0;   /* (no window: a low-level hook's call) */
         } else if (!sw) {
             s->result = 0;   /* destroyed meanwhile */
         } else {
@@ -460,8 +460,9 @@ void tt_user32::process_sent(struct tt_msgq *q)
                           s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
             sent_frame frame = { s, ismex, false, active_sent_frame };
             active_sent_frame = &frame;
-            LRESULT res = s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
-                                  : call_wndproc(sw, s->msg, s->w, s->l);
+            LRESULT res = sent_hooked() ? call_wndproc_hooked(sw, s->msg, s->w, s->l, s->from, MAP_SEND, false)
+                        : s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
+                        : call_wndproc(sw, s->msg, s->w, s->l);
             active_sent_frame = frame.prev;
             if (frame.replied) {
                 /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
