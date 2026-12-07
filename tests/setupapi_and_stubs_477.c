@@ -343,16 +343,62 @@ static void test_setupdi_apis(HMODULE sa)
     CHECK(!pSelOem(NULL, hset, &dev) && GetLastError() == ERROR_CANCELLED, "SetupDiSelectOEMDrv cancelled");
     CHECK(!pSelDev(hset, &dev) && GetLastError() == ERROR_CANCELLED, "SetupDiSelectDevice no drivers");
 
-    /* SetupDiGetClassDevPropertySheetsW */
+    /* SetupDiGetClassDevPropertySheetsW (M5: 72B x64 / 40B i386 minimum) */
     BYTE fake_psh[128];
     memset(fake_psh, 0, sizeof(fake_psh));
-    DWORD psh_cb = 64;
-    memcpy(fake_psh, &psh_cb, sizeof(psh_cb));
+    DWORD min_psh = (sizeof(void *) == 8) ? 72u : 40u;
+    DWORD too_small_psh = min_psh - 8u;
+    memcpy(fake_psh, &too_small_psh, sizeof(too_small_psh));
     DWORD ps_req = 99;
+    SetLastError(0);
+    CHECK(!pGcdpsW(hset, &dev, fake_psh, 0, &ps_req, DIGCDP_FLAG_BASIC) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+          "SetupDiGetClassDevPropertySheetsW rejects truncated header");
+    memcpy(fake_psh, &min_psh, sizeof(min_psh));
     CHECK(pGcdpsW(hset, &dev, fake_psh, 0, &ps_req, DIGCDP_FLAG_BASIC) && ps_req == 0,
-          "SetupDiGetClassDevPropertySheetsW");
+          "SetupDiGetClassDevPropertySheetsW valid header");
     CHECK(!pGcdpsW(hset, &dev, NULL, 0, &ps_req, DIGCDP_FLAG_BASIC),
           "SetupDiGetClassDevPropertySheetsW NULL psh");
+
+    /* H2: devinfo_node rejects unmapped non-NULL SP_DEVINFO_DATA* without crashing */
+    SP_DEVINFO_DATA *bad_dev = (SP_DEVINFO_DATA *)(ULONG_PTR)0x1000;
+    SetLastError(0);
+    CHECK(!pChangeState(hset, bad_dev) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+          "SetupDiChangeState bad SP_DEVINFO_DATA*");
+    SetLastError(0);
+    CHECK(!pUnremove(hset, bad_dev) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+          "SetupDiUnremoveDevice bad SP_DEVINFO_DATA*");
+    SetLastError(0);
+    CHECK(!pAskOem(hset, bad_dev) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+          "SetupDiAskForOEMDisk bad SP_DEVINFO_DATA*");
+    SetLastError(0);
+    CHECK(!pSde(0, hset, bad_dev) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+          "ShouldDeviceBeExcluded bad SP_DEVINFO_DATA*");
+
+    /* H1: guard-page unterminated input to SetupDiInstallClassExA/W does not fault */
+    typedef BOOL (WINAPI *ic_ex_a_t)(HWND, const char *, DWORD, HSPFILEQ, const GUID *, void *, void *);
+    ic_ex_a_t pIcExA = (ic_ex_a_t)GetProcAddress(sa, "SetupDiInstallClassExA");
+    {
+        SIZE_T total = 65536 + 4096;
+        BYTE *mem = (BYTE *)VirtualAlloc(NULL, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(mem != NULL, "VirtualAlloc guard page for H1");
+        if (mem) {
+            DWORD oldp = 0;
+            memset(mem, 'A', 65536);
+            VirtualProtect(mem + 65536, 4096, PAGE_NOACCESS, &oldp);
+            const char *unterm_a = (const char *)(mem + 65536 - 32768);
+            const WCHAR *unterm_w = (const WCHAR *)(mem); /* 32768 WCHARs of 0x4141 before guard page */
+            SetLastError(0);
+            CHECK(!pIcExA(NULL, unterm_a, 0, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+                  "SetupDiInstallClassExA rejects unterminated guard-page string");
+            SetLastError(0);
+            CHECK(!pIcExW(NULL, unterm_w, 0, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+                  "SetupDiInstallClassExW rejects unterminated guard-page string");
+            typedef const WCHAR *(WINAPI *ftitle_t)(const WCHAR *);
+            ftitle_t pTitle = (ftitle_t)GetProcAddress(sa, "MyGetFileTitle");
+            CHECK(pTitle && pTitle(unterm_w) == NULL, "MyGetFileTitle rejects unterminated guard-page string");
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    }
 
     /* SetupDiGetWizardPage */
     SP_INSTALLWIZARD_DATA wiz = { 0 };
@@ -589,6 +635,85 @@ static void test_cm_and_setup_inf_apis(HMODULE sa)
               "StringTableEnum enumerates entries and extra data");
         pStd(st);
     }
+
+    /* C1: TEXTFILE_READ_BUFFER exact 12B (i386) / 24B (x64) layout without stack smash + embedded NUL */
+    typedef struct {
+        const WCHAR *TextBuffer;
+        DWORD TextBufferSize;
+        HANDLE FileHandle;
+    } TEXTFILE_READ_BUFFER_TEST;
+    typedef DWORD (WINAPI *raut_t)(HANDLE, TEXTFILE_READ_BUFFER_TEST *);
+    typedef BOOL (WINAPI *dtfrb_t)(TEXTFILE_READ_BUFFER_TEST *);
+    raut_t pRaut = (raut_t)GetProcAddress(sa, "ReadAsciiOrUnicodeTextFile");
+    dtfrb_t pDtfrb = (dtfrb_t)GetProcAddress(sa, "DestroyTextFileReadBuffer");
+    CHECK(sizeof(TEXTFILE_READ_BUFFER_TEST) == (sizeof(void *) == 8 ? 24u : 12u), "TEXTFILE_READ_BUFFER ABI size");
+    if (pRaut && pDtfrb) {
+        WCHAR tf[MAX_PATH];
+        wsprintfW(tf, L"%s\\txt477.txt", tmp_dir);
+        HANDLE htf = CreateFileW(tf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (htf != INVALID_HANDLE_VALUE) {
+            static const char payload[7] = { 'A', 'B', '\0', 'C', 'D', 'E', 'F' };
+            DWORD w = 0;
+            WriteFile(htf, payload, sizeof(payload), &w, NULL);
+            CloseHandle(htf);
+        }
+        HANDLE hr = CreateFileW(tf, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hr != INVALID_HANDLE_VALUE) {
+            struct {
+                BYTE guard_before[16];
+                TEXTFILE_READ_BUFFER_TEST rb;
+                BYTE guard_after[16];
+            } frame;
+            memset(&frame, 0xA5, sizeof(frame));
+            DWORD rc = pRaut(hr, &frame.rb);
+            int intact = 1;
+            for (int i = 0; i < 16; i++) {
+                if (frame.guard_before[i] != 0xA5 || frame.guard_after[i] != 0xA5) intact = 0;
+            }
+            CHECK(rc == 0 && intact && frame.rb.TextBuffer != NULL && frame.rb.TextBufferSize == 7 &&
+                  frame.rb.TextBuffer[0] == L'A' && frame.rb.TextBuffer[2] == 0 && frame.rb.TextBuffer[6] == L'F',
+                  "ReadAsciiOrUnicodeTextFile exact struct size + embedded NUL");
+            CHECK(pDtfrb(&frame.rb) == TRUE, "DestroyTextFileReadBuffer");
+            for (int i = 0; i < 16; i++) {
+                if (frame.guard_before[i] != 0xA5 || frame.guard_after[i] != 0xA5) intact = 0;
+            }
+            CHECK(intact && frame.rb.TextBuffer == NULL, "DestroyTextFileReadBuffer preserves adjacent stack");
+            CloseHandle(hr);
+        }
+        DeleteFileW(tf);
+    }
+
+    /* H4: DelimStringToMultiSz compacts consecutive/leading delimiters and writes explicit double-NUL */
+    typedef DWORD (WINAPI *dsm_t)(WCHAR *, DWORD, WCHAR);
+    dsm_t pDsm = (dsm_t)GetProcAddress(sa, "DelimStringToMultiSz");
+    if (pDsm) {
+        WCHAR dbuf[16];
+        for (int i = 0; i < 16; i++) dbuf[i] = 0x5555;
+        lstrcpyW(dbuf, L";a;;bc;");
+        DWORD cnt = pDsm(dbuf, 16, L';');
+        /* Expected compacted MULTI_SZ: "a\0bc\0\0" */
+        CHECK(cnt == 2 && dbuf[0] == L'a' && dbuf[1] == 0 && dbuf[2] == L'b' &&
+              dbuf[3] == L'c' && dbuf[4] == 0 && dbuf[5] == 0,
+              "DelimStringToMultiSz compacts delimiters + double-NUL terminates");
+        WCHAR tiny[2] = { L'a', 0 };
+        CHECK(pDsm(tiny, 1, L';') == 0, "DelimStringToMultiSz rejects size < 2");
+        CHECK(pDsm(tiny, 2, L';') == 0, "DelimStringToMultiSz rejects buffer too small for double-NUL");
+    }
+
+    /* M1: pSetupMakeSurePathExists normalizes forward slashes and denies Z:\ host writes */
+    typedef DWORD (WINAPI *mspe_t)(const WCHAR *);
+    mspe_t pMspe = (mspe_t)GetProcAddress(sa, "pSetupMakeSurePathExists");
+    if (pMspe) {
+        CHECK(pMspe(L"Z:\\tmp\\must_not_create_477\\f.txt") == ERROR_ACCESS_DENIED,
+              "pSetupMakeSurePathExists denies Z:\\ write");
+        CHECK(pMspe(L"C:/windows/temp/mspe_477_fwd/sub/file.txt") == 0,
+              "pSetupMakeSurePathExists handles forward slashes on C:");
+        DWORD attr = GetFileAttributesW(L"C:\\windows\\temp\\mspe_477_fwd\\sub");
+        CHECK(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY),
+              "pSetupMakeSurePathExists created forward-slash directory");
+        RemoveDirectoryW(L"C:\\windows\\temp\\mspe_477_fwd\\sub");
+        RemoveDirectoryW(L"C:\\windows\\temp\\mspe_477_fwd");
+    }
 }
 
 static void test_part2_stubs_and_msacm(void)
@@ -614,10 +739,11 @@ static void test_part2_stubs_and_msacm(void)
         CHECK(pCsig(self) == TRUE, "CheckSignatureInFile on own PE succeeds");
         CHECK(pSf35("C:\\windows\\system32\\rsaenh.dll") == TRUE, "SystemFunction035 on system32 rsaenh.dll");
 
-        /* Non-PE garbage file fails with ERROR_INVALID_DATA; ASN.1 DER catalog succeeds */
-        char tdir[MAX_PATH], badf[MAX_PATH], catf[MAX_PATH];
+        /* Non-PE garbage & ASCII '0...' text fail with ERROR_INVALID_DATA; valid PKCS#7 DER succeeds */
+        char tdir[MAX_PATH], badf[MAX_PATH], zerof[MAX_PATH], catf[MAX_PATH];
         GetTempPathA(MAX_PATH, tdir);
         wsprintfA(badf, "%s\\bad477.bin", tdir);
+        wsprintfA(zerof, "%s\\zero477.txt", tdir);
         wsprintfA(catf, "%s\\ok477.cat", tdir);
         HANDLE hb = CreateFileA(badf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hb != INVALID_HANDLE_VALUE) {
@@ -625,19 +751,27 @@ static void test_part2_stubs_and_msacm(void)
         }
         SetLastError(0);
         CHECK(!pCsig(badf) && GetLastError() == ERROR_INVALID_DATA, "CheckSignatureInFile rejects garbage");
+        HANDLE hz = CreateFileA(zerof, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hz != INVALID_HANDLE_VALUE) {
+            DWORD w = 0; WriteFile(hz, "0123456789", 10, &w, NULL); CloseHandle(hz);
+        }
+        SetLastError(0);
+        CHECK(!pCsig(zerof) && GetLastError() == ERROR_INVALID_DATA, "CheckSignatureInFile rejects ASCII '0' text");
         HANDLE hc = CreateFileA(catf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hc != INVALID_HANDLE_VALUE) {
-            BYTE der[8] = { 0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00, 0x00 };
+            /* Minimal PKCS#7 ContentInfo DER SEQUENCE + OID 1.2.840.113549.1.7.2 (signedData) */
+            BYTE der[13] = { 0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02 };
             DWORD w = 0; WriteFile(hc, der, sizeof(der), &w, NULL); CloseHandle(hc);
         }
-        CHECK(pCsig(catf) == TRUE, "CheckSignatureInFile accepts ASN.1 DER catalog");
+        CHECK(pCsig(catf) == TRUE, "CheckSignatureInFile accepts valid PKCS#7 DER catalog");
         DeleteFileA(badf);
+        DeleteFileA(zerof);
         DeleteFileA(catf);
     }
 
-    /* QueryWindows31FilesMigration + SynchronizeWindows31FilesAndWindowsNTRegistry */
+    /* QueryWindows31FilesMigration + SynchronizeWindows31FilesAndWindowsNTRegistry (H3: DWORD_PTR) */
     typedef BOOL (WINAPI *qw31_t)(DWORD);
-    typedef BOOL (WINAPI *sw31_t)(DWORD, DWORD, DWORD, DWORD);
+    typedef BOOL (WINAPI *sw31_t)(DWORD, DWORD, DWORD_PTR, DWORD_PTR);
     qw31_t pQw31 = (qw31_t)GetProcAddress(adv, "QueryWindows31FilesMigration");
     sw31_t pSw31 = (sw31_t)GetProcAddress(adv, "SynchronizeWindows31FilesAndWindowsNTRegistry");
     CHECK(pQw31 && pSw31, "Win31 migration exports");
@@ -651,6 +785,25 @@ static void test_part2_stubs_and_msacm(void)
         SetLastError(0);
         CHECK(!pSw31(0xFFFF, 0, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "SyncWin31 invalid action");
         CHECK(pSw31(1, 0, 0, 0) == TRUE, "SyncWin31 valid args");
+        /* H3: opaque integer context and >4GiB 64-bit DWORD_PTR values must succeed */
+        DWORD_PTR hi_ctx = (sizeof(void *) == 8) ? (DWORD_PTR)0x123456789ULL : (DWORD_PTR)0x12345u;
+        CHECK(pSw31(1, 0, hi_ctx, (DWORD_PTR)0x42u) == TRUE, "SyncWin31 accepts DWORD_PTR + opaque context");
+    }
+
+    /* SaferiIsExecutableFileType guard-page unterminated wide string (scan-safe-strnlen.md) */
+    typedef BOOL (WINAPI *saferi_t)(const WCHAR *, BOOLEAN);
+    saferi_t pSaferi = (saferi_t)GetProcAddress(adv, "SaferiIsExecutableFileType");
+    if (pSaferi) {
+        BYTE *mem = (BYTE *)VirtualAlloc(NULL, 65536 + 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (mem) {
+            DWORD oldp = 0;
+            WCHAR *wp = (WCHAR *)mem;
+            for (int i = 0; i < 32767; i++) wp[i] = L'x';
+            wp[32767] = L'.'; /* ends with '.' abutting guard page */
+            VirtualProtect(mem + 65536, 4096, PAGE_NOACCESS, &oldp);
+            CHECK(pSaferi(wp, FALSE) == FALSE, "SaferiIsExecutableFileType guard-page unterminated '.' safe");
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
     }
 
     /* NotifyBootConfigStatus */

@@ -1826,6 +1826,7 @@ void fill_devinfo(SP_DEVINFO_DATA *d, int ni)
 int devinfo_node(const DevSet *s, const SP_DEVINFO_DATA *d)
 {
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (!tt_mem_readable(d, sizeof(*d))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return -1; }
     SP_DEVINFO_DATA copy; memcpy(&copy, d, sizeof copy);
     if (copy.cbSize != sizeof copy || copy.Reserved == 0 || copy.Reserved > (ULONG_PTR)INT_MAX) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1838,6 +1839,7 @@ int devinfo_node(const DevSet *s, const SP_DEVINFO_DATA *d)
 bool iface_lookup(const DevSet *s, const SP_DEVICE_INTERFACE_DATA *d, IfaceRef &out)
 {
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!tt_mem_readable(d, sizeof(*d))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return false; }
     SP_DEVICE_INTERFACE_DATA copy; memcpy(&copy, d, sizeof copy);
     if (copy.cbSize != sizeof copy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (std::find(s->deleted_ifaces.begin(), s->deleted_ifaces.end(), copy.Reserved) != s->deleted_ifaces.end()) {
@@ -3697,7 +3699,7 @@ static bool safe_probe_wstr(const WCHAR *p, std::string &out)
     out.clear();
     if (!p) return true;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, 32768, &len)) return false;
+    if (!tt_safe_wcsnlen(p, 32768, &len) || len >= 32768) return false;
     if (len == 0) return true;
     char *u = tt_w2u(p, (int)len);
     if (!u) return false;
@@ -3711,7 +3713,7 @@ static bool safe_probe_astr(const char *p, std::string &out)
     out.clear();
     if (!p) return true;
     size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, 32768, &len)) return false;
+    if (!tt_safe_strnlen(p, 1, 32768, &len) || len >= 32768) return false;
     if (len == 0) return true;
     char *u = tt_a2u(p, (int)len, tt_acp);
     if (!u) return false;
@@ -3751,7 +3753,7 @@ static WINAPI BOOL tt_SetupDiInstallClassExW(HWND hwnd, const WCHAR *inf, DWORD 
     if (!inf && !iface_cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (inf) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(inf, 32768, &len)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+        if (!tt_safe_wcsnlen(inf, 32768, &len) || len >= 32768) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         if (len == 0 && !iface_cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     if (iface_cls) {
@@ -3782,8 +3784,9 @@ static WINAPI BOOL tt_SetupDiInstallClassExA(HWND hwnd, const char *inf, DWORD f
     }
     if (!inf) return tt_SetupDiInstallClassExW(hwnd, NULL, flags, queue, iface_cls, NULL, NULL);
     size_t len = 0;
-    if (!tt_safe_strnlen(inf, 1, 32768, &len)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    WCHAR *wi = tt_acp2w(inf, -1);
+    if (!tt_safe_strnlen(inf, 1, 32768, &len) || len >= 32768) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    std::string inf_copy(inf, len);
+    WCHAR *wi = tt_acp2w(inf_copy.c_str(), (int)inf_copy.size());
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_SetupDiInstallClassExW(hwnd, wi, flags, queue, iface_cls, NULL, NULL);
     free(wi);
@@ -4218,7 +4221,8 @@ static BOOL get_class_dev_prop_sheets_impl(HANDLE h, SP_DEVINFO_DATA *dev, void 
     }
     DWORD cb = 0;
     memcpy(&cb, psh, sizeof(cb));
-    if (cb < 40 || !tt_mem_readable(psh, cb)) {
+    constexpr DWORD min_psh = sizeof(void *) == 8 ? 72u : 40u;
+    if (cb < min_psh || !tt_mem_readable(psh, cb)) {
         tt_set_last_error(ERROR_INVALID_USER_BUFFER);
         return FALSE;
     }

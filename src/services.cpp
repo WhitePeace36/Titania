@@ -1524,23 +1524,39 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
     return 0 /* ERROR_SUCCESS */;
 }
 
-/* Boot configuration acceptance tracking (Windows defaults to AutoAcceptBoot = accepted at logon;
- * record notification attempts and report ERROR_BOOT_ALREADY_ACCEPTED when already accepted). */
-static std::atomic<int> g_boot_config_state{ 1 }; /* 0=pending, 1=accepted, -1=rejected */
-static std::atomic<uint32_t> g_boot_notify_count{ 0 };
-static std::atomic<int> g_boot_last_acceptable{ 1 };
+/* Boot configuration status (Windows defaults to AutoAcceptBoot unless
+ * HKLM\SYSTEM\CurrentControlSet\Control\BootVerificationProgram\ImagePath is configured). */
+static std::atomic<int> g_boot_config_state{ 0 }; /* 0=not explicitly notified, 1=accepted, -1=rejected */
+
+static bool boot_verification_program_configured()
+{
+    typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rclose_t)(HANDLE);
+    auto ropen = adv<ropen_t>("RegOpenKeyExW");
+    auto rqv = adv<rqv_t>("RegQueryValueExW");
+    auto rclose = adv<rclose_t>("RegCloseKey");
+    if (!ropen || !rqv || !rclose) return false;
+    HANDLE hk = nullptr;
+    static const char16_t sub[] = u"SYSTEM\\CurrentControlSet\\Control\\BootVerificationProgram";
+    static const char16_t val[] = u"ImagePath";
+    if (ropen((HANDLE)(ULONG_PTR)0x80000002u /* HKLM */, (const WCHAR *)sub, 0, 0x20019 /* KEY_READ */, &hk) || !hk)
+        return false;
+    DWORD ty = 0, sz = 0;
+    bool has_prog = (!rqv(hk, (const WCHAR *)val, nullptr, &ty, nullptr, &sz) && (ty == 1 || ty == 2) && sz > 2);
+    rclose(hk);
+    return has_prog;
+}
 
 static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok)
 {
-    g_boot_notify_count.fetch_add(1, std::memory_order_relaxed);
-    g_boot_last_acceptable.store(ok ? 1 : 0, std::memory_order_relaxed);
-    int cur = g_boot_config_state.load(std::memory_order_acquire);
-    if (cur == 1) {
+    if (!boot_verification_program_configured()) {
         tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */);
         return FALSE;
     }
+    int expected = 0;
     int next = ok ? 1 : -1;
-    if (!g_boot_config_state.compare_exchange_strong(cur, next, std::memory_order_acq_rel)) {
+    if (!g_boot_config_state.compare_exchange_strong(expected, next, std::memory_order_acq_rel)) {
         tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */);
         return FALSE;
     }

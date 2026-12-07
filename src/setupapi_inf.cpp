@@ -4815,7 +4815,7 @@ WINAPI WCHAR *tt_DuplicateString(const WCHAR *src)
 WINAPI WCHAR *tt_MultiByteToUnicode(const char *src, UINT cp)
 {
     size_t alen = 0;
-    if (!src || !tt_safe_strnlen(src, 1, MAX_SETUP_STR, &alen)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    if (!src || !tt_safe_strnlen(src, 1, MAX_SETUP_STR, &alen) || alen >= MAX_SETUP_STR) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     auto mb2wc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
     int need = mb2wc(cp, 0, src, (int)alen + 1, nullptr, 0);
     if (need <= 0) return nullptr;
@@ -4833,7 +4833,7 @@ WINAPI WCHAR *tt_MultiByteToUnicode(const char *src, UINT cp)
 WINAPI char *tt_UnicodeToMultiByte(const WCHAR *src, UINT cp)
 {
     size_t wlen = 0;
-    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &wlen)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &wlen) || wlen >= MAX_SETUP_STR) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     auto wc2mb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
     int need = wc2mb(cp, 0, src, (int)wlen + 1, nullptr, 0, nullptr, nullptr);
     if (need <= 0) return nullptr;
@@ -4848,7 +4848,7 @@ WINAPI DWORD tt_CaptureStringArg(const WCHAR *src, WCHAR **dst)
     if (!dst || !tt_mem_writable(dst, sizeof(WCHAR *))) return ERR_INVALID_PARAMETER;
     *dst = nullptr;
     size_t len = 0;
-    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &len)) return ERR_INVALID_PARAMETER;
+    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &len) || len >= MAX_SETUP_STR) return ERR_INVALID_PARAMETER;
     WCHAR *copy = tt_DuplicateString(src);
     if (!copy) return ERR_NOT_ENOUGH_MEMORY;
     *dst = copy;
@@ -4860,7 +4860,7 @@ WINAPI DWORD tt_CaptureAndConvertAnsiArg(const char *src, WCHAR **dst)
     if (!dst || !tt_mem_writable(dst, sizeof(WCHAR *))) return ERR_INVALID_PARAMETER;
     *dst = nullptr;
     size_t len = 0;
-    if (!src || !tt_safe_strnlen(src, 1, MAX_SETUP_STR, &len)) return ERR_INVALID_PARAMETER;
+    if (!src || !tt_safe_strnlen(src, 1, MAX_SETUP_STR, &len) || len >= MAX_SETUP_STR) return ERR_INVALID_PARAMETER;
     WCHAR *copy = tt_MultiByteToUnicode(src, 0 /* CP_ACP */);
     if (!copy) return last_error() ? last_error() : ERR_NOT_ENOUGH_MEMORY;
     *dst = copy;
@@ -5240,7 +5240,7 @@ WINAPI DWORD tt_StringTableLookUpStringEx(void *h, const WCHAR *str, DWORD flags
 {
     if (!h || !str) return (DWORD)-1;
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen)) return (DWORD)-1;
+    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen) || slen >= MAX_SETUP_STR) return (DWORD)-1;
     if (extra && extra_size && !tt_mem_writable(extra, extra_size)) return (DWORD)-1;
     std::lock_guard<std::mutex> l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
@@ -5257,7 +5257,7 @@ WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, c
 {
     if (!h || !str) return (DWORD)-1;
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen)) return (DWORD)-1;
+    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen) || slen >= MAX_SETUP_STR) return (DWORD)-1;
     if (extra && extra_size && !tt_mem_readable(extra, extra_size)) return (DWORD)-1;
     std::lock_guard<std::mutex> l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
@@ -6453,7 +6453,7 @@ WINAPI const WCHAR *tt_MyGetFileTitle(const WCHAR *path)
 {
     if (!path) return nullptr;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(path, 32768, &len)) return nullptr;
+    if (!tt_safe_wcsnlen(path, 32768, &len) || len >= 32768) return nullptr;
     const WCHAR *last = path;
     for (size_t i = 0; i < len; i++) {
         if (path[i] == u'\\' || path[i] == u'/' || path[i] == u':')
@@ -6604,34 +6604,46 @@ WINAPI DWORD tt_pSetupMakeSurePathExists(const WCHAR *full_spec)
 {
     ustr p;
     if (!full_spec || !probe_wstr_in(full_spec, p) || p.empty()) return ERR_INVALID_PARAMETER;
+    p = full_path(p);
     ustr d = dir_of(p);
     if (d.empty()) return 0;
+    if (!in_drive_c(d)) return ERR_ACCESS_DENIED;
     if (!make_dirs(d)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
     return 0;
 }
 
 WINAPI DWORD tt_DelimStringToMultiSz(WCHAR *str, DWORD str_size, WCHAR delim)
 {
-    if (!str || str_size == 0) return 0;
+    if (!str || str_size < 2) return 0;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)str_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(str, bytes)) return 0;
-    DWORD count = 0;
-    bool in_tok = false;
-    for (DWORD i = 0; i < str_size; i++) {
-        if (str[i] == 0) {
-            if (in_tok) { count++; in_tok = false; }
-            break;
-        }
-        if (str[i] == delim) {
-            str[i] = 0;
-            if (in_tok) { count++; in_tok = false; }
-        } else {
-            in_tok = true;
-        }
+    /* Find input length bounded by str_size, then compact non-empty tokens with explicit trailing \0\0 */
+    DWORD in_len = 0;
+    while (in_len < str_size && str[in_len] != 0) in_len++;
+    DWORD r = 0, w = 0, count = 0;
+    while (r < in_len) {
+        while (r < in_len && str[r] == delim) r++;
+        if (r >= in_len) break;
+        DWORD tok_start = r;
+        while (r < in_len && str[r] != delim) r++;
+        DWORD tok_len = r - tok_start;
+        /* Need room for token + token NUL + final list NUL (tok_len + 2) */
+        if (tok_len > str_size - 2 - w) return 0;
+        if (w != tok_start) memmove(str + w, str + tok_start, (size_t)tok_len * sizeof(WCHAR));
+        w += tok_len;
+        str[w++] = 0;
+        count++;
     }
-    if (in_tok) count++;
+    if (w == 0) {
+        str[0] = 0;
+        str[1] = 0;
+    } else {
+        str[w] = 0;
+    }
     return count;
 }
+
+constexpr DWORD MAX_MULTISZ_BYTES_ = 16u * 1024u * 1024u;
 
 WINAPI BOOL tt_AppendStringToMultiSz(HANDLE key, const WCHAR *subkey, DWORD reserved,
                                      const WCHAR *val_name, const WCHAR *str, BOOL allow_dups)
@@ -6659,9 +6671,10 @@ WINAPI BOOL tt_AppendStringToMultiSz(HANDLE key, const WCHAR *subkey, DWORD rese
     }
     std::vector<ustr> items;
     DWORD ty = 0, sz = 0;
-    if (!rqv(target, val_name ? wc(vn) : nullptr, nullptr, &ty, nullptr, &sz) && ty == 7 && sz >= 2) {
+    if (!rqv(target, val_name ? wc(vn) : nullptr, nullptr, &ty, nullptr, &sz) && ty == 7 && sz >= 2 && sz <= MAX_MULTISZ_BYTES_) {
         std::vector<WCHAR> cur(sz / 2 + 2, 0);
-        if (!rqv(target, val_name ? wc(vn) : nullptr, nullptr, &ty, (BYTE *)cur.data(), &sz)) {
+        DWORD qsz = sz;
+        if (!rqv(target, val_name ? wc(vn) : nullptr, nullptr, &ty, (BYTE *)cur.data(), &qsz) && ty == 7) {
             const WCHAR *p = cur.data();
             while (*p) {
                 ustr item = wz(p);
@@ -6681,8 +6694,14 @@ WINAPI BOOL tt_AppendStringToMultiSz(HANDLE key, const WCHAR *subkey, DWORD rese
         msz.push_back(0);
     }
     msz.push_back(0);
+    size_t msz_bytes = 0;
+    if (!tt::checked_mul(msz.size(), sizeof(WCHAR), &msz_bytes) || msz_bytes > UINT32_MAX) {
+        if (close_target) rclose(target);
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     LONG r = rsetv(target, val_name ? wc(vn) : nullptr, 0, 7 /* REG_MULTI_SZ */,
-                   (const BYTE *)msz.data(), (DWORD)(msz.size() * sizeof(WCHAR)));
+                   (const BYTE *)msz.data(), (DWORD)msz_bytes);
     if (close_target) rclose(target);
     if (r) { set_error((DWORD)r); return FALSE; }
     set_error(0);
@@ -6736,9 +6755,22 @@ WINAPI DWORD tt_QueryMultiSzValueToArray(HANDLE root, const WCHAR *subkey, const
         if (close_hk) rclose(hk);
         return ERR_INVALID_DATA;
     }
-    std::vector<WCHAR> raw(sz / 2 + 2, 0);
-    if (sz > 0) rqv(hk, val_name ? wc(vn) : nullptr, nullptr, &ty, (BYTE *)raw.data(), &sz);
+    std::vector<WCHAR> raw;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (sz > MAX_MULTISZ_BYTES_) {
+            if (close_hk) rclose(hk);
+            return ERR_NOT_ENOUGH_MEMORY;
+        }
+        raw.assign((size_t)(sz / 2) + 2, 0);
+        if (sz == 0) { r = 0; break; }
+        DWORD qsz = sz;
+        r = rqv(hk, val_name ? wc(vn) : nullptr, nullptr, &ty, (BYTE *)raw.data(), &qsz);
+        if (r == 234 /* ERROR_MORE_DATA */) { sz = qsz; continue; }
+        if (r == 0 && ty != 7) r = ERR_INVALID_DATA;
+        break;
+    }
     if (close_hk) rclose(hk);
+    if (r) return (DWORD)r;
     std::vector<ustr> strs;
     const WCHAR *p = raw.data();
     while (*p) {
@@ -6754,7 +6786,12 @@ WINAPI DWORD tt_QueryMultiSzValueToArray(HANDLE root, const WCHAR *subkey, const
     if (!arr) return ERR_NOT_ENOUGH_MEMORY;
     memset(arr, 0, arr_bytes);
     for (size_t i = 0; i < strs.size(); i++) {
-        size_t sbytes = (strs[i].size() + 1) * sizeof(WCHAR);
+        size_t sbytes = 0;
+        if (!tt::checked_add(strs[i].size(), (size_t)1, &sbytes) ||
+            !tt::checked_mul(sbytes, sizeof(WCHAR), &sbytes) || sbytes > UINT32_MAX) {
+            tt_FreeStringArray(arr, (UINT)i);
+            return ERR_NOT_ENOUGH_MEMORY;
+        }
         arr[i] = (WCHAR *)tt_MyMalloc((DWORD)sbytes);
         if (!arr[i]) { tt_FreeStringArray(arr, (UINT)i); return ERR_NOT_ENOUGH_MEMORY; }
         memcpy(arr[i], strs[i].c_str(), sbytes);
@@ -6783,6 +6820,9 @@ WINAPI DWORD tt_SetArrayToMultiSzValue(HANDLE root, const WCHAR *subkey, const W
         }
     }
     msz.push_back(0);
+    size_t msz_bytes = 0;
+    if (!tt::checked_mul(msz.size(), sizeof(WCHAR), &msz_bytes) || msz_bytes > UINT32_MAX)
+        return ERR_NOT_ENOUGH_MEMORY;
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
@@ -6798,7 +6838,7 @@ WINAPI DWORD tt_SetArrayToMultiSzValue(HANDLE root, const WCHAR *subkey, const W
         close_hk = true;
     }
     LONG r = rsetv(hk, val_name ? wc(vn) : nullptr, 0, 7 /* REG_MULTI_SZ */,
-                   (const BYTE *)msz.data(), (DWORD)(msz.size() * sizeof(WCHAR)));
+                   (const BYTE *)msz.data(), (DWORD)msz_bytes);
     if (close_hk) rclose(hk);
     return (DWORD)r;
 }
@@ -6807,9 +6847,12 @@ struct TEXTFILE_READ_BUFFER_ {
     const WCHAR *TextBuffer;
     DWORD TextBufferSize;
     HANDLE FileHandle;
-    HANDLE MappingHandle;
-    void *ViewAddress;
 };
+#ifdef __x86_64__
+static_assert(sizeof(TEXTFILE_READ_BUFFER_) == 24, "TEXTFILE_READ_BUFFER_ x64");
+#else
+static_assert(sizeof(TEXTFILE_READ_BUFFER_) == 12, "TEXTFILE_READ_BUFFER_ i386");
+#endif
 
 WINAPI DWORD tt_ReadAsciiOrUnicodeTextFile(HANDLE hfile, TEXTFILE_READ_BUFFER_ *result)
 {
@@ -6821,28 +6864,57 @@ WINAPI DWORD tt_ReadAsciiOrUnicodeTextFile(HANDLE hfile, TEXTFILE_READ_BUFFER_ *
     auto gfs = k32<gfs_t>("GetFileSize");
     auto rf = k32<rf_t>("ReadFile");
     if (!gfs || !rf) return ERR_INVALID_FUNCTION;
+    set_error(0);
     DWORD hi = 0;
     DWORD lo = gfs(hfile, &hi);
     if (lo == 0xFFFFFFFFu && last_error() != 0) return last_error();
     if (hi != 0 || lo > 64u * 1024u * 1024u) return ERR_NOT_ENOUGH_MEMORY;
     std::string raw(lo, '\0');
-    DWORD got = 0;
-    if (lo > 0 && !rf(hfile, raw.data(), lo, &got, nullptr)) return last_error() ? last_error() : ERR_INVALID_DATA;
-    raw.resize(got);
-    ustr wide;
+    DWORD total_read = 0;
+    while (total_read < lo) {
+        DWORD got = 0;
+        if (!rf(hfile, raw.data() + total_read, lo - total_read, &got, nullptr))
+            return last_error() ? last_error() : ERR_INVALID_DATA;
+        if (got == 0) break;
+        total_read += got;
+    }
+    raw.resize(total_read);
+    WCHAR *buf = nullptr;
+    DWORD wlen = 0;
     if (raw.size() >= 2 && (BYTE)raw[0] == 0xFF && (BYTE)raw[1] == 0xFE) {
         size_t n = (raw.size() - 2) / 2;
-        wide.resize(n);
-        if (n) memcpy(wide.data(), raw.data() + 2, n * 2);
+        size_t wbytes = 0;
+        if (!tt::checked_add(n, (size_t)1, &wbytes) ||
+            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX)
+            return ERR_NOT_ENOUGH_MEMORY;
+        buf = (WCHAR *)tt_MyMalloc((DWORD)wbytes);
+        if (!buf) return ERR_NOT_ENOUGH_MEMORY;
+        if (n) memcpy(buf, raw.data() + 2, n * sizeof(WCHAR));
+        buf[n] = 0;
+        wlen = (DWORD)n;
+    } else if (raw.empty()) {
+        buf = (WCHAR *)tt_MyMalloc(sizeof(WCHAR));
+        if (!buf) return ERR_NOT_ENOUGH_MEMORY;
+        buf[0] = 0;
+        wlen = 0;
     } else {
-        wide = from_a(raw.c_str());
+        auto mb2wc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+        if (!mb2wc) return ERR_INVALID_FUNCTION;
+        int need = mb2wc(0 /* CP_ACP */, 0, raw.data(), (int)raw.size(), nullptr, 0);
+        if (need < 0) return ERR_INVALID_DATA;
+        size_t wbytes = 0;
+        if (!tt::checked_add((size_t)need, (size_t)1, &wbytes) ||
+            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX)
+            return ERR_NOT_ENOUGH_MEMORY;
+        buf = (WCHAR *)tt_MyMalloc((DWORD)wbytes);
+        if (!buf) return ERR_NOT_ENOUGH_MEMORY;
+        int conv = need > 0 ? mb2wc(0 /* CP_ACP */, 0, raw.data(), (int)raw.size(), buf, need) : 0;
+        if (need > 0 && conv <= 0) { tt_MyFree(buf); return ERR_INVALID_DATA; }
+        buf[conv] = 0;
+        wlen = (DWORD)conv;
     }
-    size_t wbytes = (wide.size() + 1) * sizeof(WCHAR);
-    WCHAR *buf = (WCHAR *)tt_MyMalloc((DWORD)wbytes);
-    if (!buf) return ERR_NOT_ENOUGH_MEMORY;
-    memcpy(buf, wide.c_str(), wbytes);
     result->TextBuffer = buf;
-    result->TextBufferSize = (DWORD)wide.size();
+    result->TextBufferSize = wlen;
     result->FileHandle = hfile;
     return 0;
 }
@@ -6872,8 +6944,10 @@ WINAPI DWORD tt_GetSetFileTimestamp(const WCHAR *filename, void *ft_create, void
     auto cf = k32<cf_t>("CreateFileW");
     auto ch = k32<ch_t>("CloseHandle");
     if (!cf || !ch) return ERR_INVALID_FUNCTION;
-    HANDLE hf = cf(wc(path), set_time ? 0x40000000u /* GENERIC_WRITE */ : 0x80000000u /* GENERIC_READ */,
-                   7u /* FILE_SHARE_READ|WRITE|DELETE */, nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
+    HANDLE hf = cf(wc(path),
+                   set_time ? 0x00000100u /* FILE_WRITE_ATTRIBUTES */ : 0x00000080u /* FILE_READ_ATTRIBUTES */,
+                   7u /* FILE_SHARE_READ|WRITE|DELETE */, nullptr, 3u /* OPEN_EXISTING */,
+                   0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
     if (hf == (HANDLE)(intptr_t)-1) return last_error() ? last_error() : ERR_FILE_NOT_FOUND;
     BOOL ok = FALSE;
     if (set_time) {
@@ -6908,12 +6982,14 @@ WINAPI BOOL tt_GetVersionInfoFromImage(const WCHAR *filename, uint64_t *version_
     if (!gvi(wc(path), 0, sz, buf.data())) return FALSE;
     void *ffi = nullptr;
     UINT flen = 0;
-    if (vqv(buf.data(), wc(u"\\"), &ffi, &flen) && ffi && flen >= 16) {
-        DWORD ms = 0, ls = 0;
-        memcpy(&ms, (const BYTE *)ffi + 8, 4);
-        memcpy(&ls, (const BYTE *)ffi + 12, 4);
-        if (version_out) *version_out = ((uint64_t)ms << 32) | ls;
+    if (!vqv(buf.data(), wc(u"\\"), &ffi, &flen) || !ffi || flen < 16) {
+        set_error(ERR_INVALID_DATA);
+        return FALSE;
     }
+    DWORD ms = 0, ls = 0;
+    memcpy(&ms, (const BYTE *)ffi + 8, 4);
+    memcpy(&ls, (const BYTE *)ffi + 12, 4);
+    if (version_out) *version_out = ((uint64_t)ms << 32) | ls;
     if (lang_out) {
         void *tr = nullptr;
         UINT tlen = 0;

@@ -328,13 +328,13 @@ static bool resolve_trustee_sid_w(const TRUSTEE_W_E *t, sid_buf &out)
         return false;
     }
     size_t wlen = 0;
-    if (!name || !tt_safe_wcsnlen(name, 256, &wlen) || wlen == 0) return false;
+    if (!name || !tt_safe_wcsnlen(name, 256, &wlen) || wlen == 0 || wlen >= 256) return false;
     std::u16string uname((const char16_t *)name, wlen);
     if (to_lower_u16(uname) == u"current_user") { out = user_sid(); return true; }
     DWORD sl = sizeof(out.b), dl = 64;
     WCHAR dom[64];
     int use = 0;
-    return tt_LookupAccountNameW(nullptr, name, out.b, &sl, dom, &dl, &use) != FALSE;
+    return tt_LookupAccountNameW(nullptr, (const WCHAR *)uname.c_str(), out.b, &sl, dom, &dl, &use) != FALSE;
 }
 
 static bool resolve_trustee_sid_a(const TRUSTEE_A_E *t, sid_buf &out)
@@ -356,8 +356,9 @@ static bool resolve_trustee_sid_a(const TRUSTEE_A_E *t, sid_buf &out)
         return false;
     }
     size_t slen = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &slen) || slen == 0) return false;
-    tt::A16 wname(name);
+    if (!name || !tt_safe_strnlen(name, 1, 256, &slen) || slen == 0 || slen >= 256) return false;
+    std::string aname(name, slen);
+    tt::A16 wname(aname.c_str());
     TRUSTEE_W_E tw{};
     tw.TrusteeForm = 1;
     tw.ptstrName = (WCHAR *)wname.c_str();
@@ -1014,14 +1015,14 @@ static WINAPI BOOL tt_LookupPrivilegeDisplayNameW(const WCHAR *sys, const WCHAR 
 {
     if (sys) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(sys, 260, &slen)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_safe_wcsnlen(sys, 260, &slen) || slen >= 260) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
         if (slen > 0 && !is_local_system_name_u16(std::u16string((const char16_t *)sys, slen))) {
             tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */);
             return FALSE;
         }
     }
     size_t nlen = 0;
-    if (!name || !tt_safe_wcsnlen(name, 256, &nlen) || !cch || !tt_mem_writable(cch, sizeof(DWORD)) ||
+    if (!name || !tt_safe_wcsnlen(name, 256, &nlen) || nlen >= 256 || !cch || !tt_mem_writable(cch, sizeof(DWORD)) ||
         !lang || !tt_mem_writable(lang, sizeof(DWORD))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
@@ -1046,9 +1047,10 @@ static WINAPI BOOL tt_LookupPrivilegeDisplayNameA(const char *sys, const char *n
 {
     if (sys) {
         size_t slen = 0;
-        if (!tt_safe_strnlen(sys, 1, 260, &slen)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_safe_strnlen(sys, 1, 260, &slen) || slen >= 260) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
         if (slen > 0) {
-            tt::A16 ws(sys);
+            std::string scopy(sys, slen);
+            tt::A16 ws(scopy.c_str());
             const WCHAR *wp = ws.c_str();
             std::u16string u16 = wp ? std::u16string((const char16_t *)wp, tt_wcslen(wp)) : std::u16string();
             if (!is_local_system_name_u16(u16)) {
@@ -1058,7 +1060,7 @@ static WINAPI BOOL tt_LookupPrivilegeDisplayNameA(const char *sys, const char *n
         }
     }
     size_t nlen = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &nlen) || !cch || !tt_mem_writable(cch, sizeof(DWORD)) ||
+    if (!name || !tt_safe_strnlen(name, 1, 256, &nlen) || nlen >= 256 || !cch || !tt_mem_writable(cch, sizeof(DWORD)) ||
         !lang || !tt_mem_writable(lang, sizeof(DWORD))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
@@ -1541,7 +1543,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
                                  DWORD action, fn_progress_t progress, int pis, void *args)
 {
     size_t nlen = 0;
-    if (!root_name || !tt_safe_wcsnlen(root_name, 32768, &nlen) || nlen == 0)
+    if (!root_name || !tt_safe_wcsnlen(root_name, 32768, &nlen) || nlen == 0 || nlen >= 32768)
         return ERR_INVALID_PARAMETER_;
     if (obj_type != 1 /* SE_FILE_OBJECT */ && obj_type != 4 /* SE_REGISTRY_KEY */)
         return ERR_INVALID_PARAMETER_;
@@ -1724,11 +1726,12 @@ static WINAPI BOOL tt_AccessCheckAndAuditAlarmA(const char *subsys, void *handle
                                                  DWORD *granted, BOOL *status, BOOL *gen_on_close)
 {
     size_t slen = 0;
-    if (!subsys || !tt_safe_strnlen(subsys, 1, 1024, &slen)) {
+    if (!subsys || !tt_safe_strnlen(subsys, 1, 1024, &slen) || slen >= 1024) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::A16 ws(subsys);
+    std::string scopy(subsys, slen);
+    tt::A16 ws(scopy.c_str());
     return tt_AccessCheckAndAuditAlarmW(ws.c_str(), handle_id, nullptr, nullptr, sd, desired, mapping,
                                         creation, granted, status, gen_on_close);
 }
@@ -3208,7 +3211,7 @@ static WINAPI BOOL tt_SaferiIsExecutableFileType(const WCHAR *path, BOOLEAN from
 {
     (void)from_shell;
     size_t len = 0;
-    if (!path || !tt_safe_wcsnlen(path, 32768, &len) || len == 0) return FALSE;
+    if (!path || !tt_safe_wcsnlen(path, 32768, &len) || len == 0 || len >= 32768) return FALSE;
     const WCHAR *dot = nullptr;
     for (size_t i = len; i > 0; i--) {
         WCHAR c = path[i - 1];
@@ -3253,8 +3256,8 @@ static WINAPI BOOL tt_EncryptFileW(const WCHAR *f)
 {
     if (!f) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     size_t len = 0;
-    if (!tt_safe_wcsnlen(f, 32768, &len)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    char *p = tt_w2u(f, -1);
+    if (!tt_safe_wcsnlen(f, 32768, &len) || len >= 32768) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    char *p = tt_w2u(f, (int)len);
     BOOL r = encrypt_file_utf8(p);
     free(p);
     return r;
@@ -3264,8 +3267,9 @@ static WINAPI BOOL tt_EncryptFileA(const char *f)
 {
     if (!f) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     size_t len = 0;
-    if (!tt_safe_strnlen(f, 1, 32768, &len)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    return encrypt_file_utf8(tt::AU(f, tt_file_cp()));
+    if (!tt_safe_strnlen(f, 1, 32768, &len) || len >= 32768) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    std::string fcopy(f, len);
+    return encrypt_file_utf8(tt::AU(fcopy.c_str(), tt_file_cp()));
 }
 
 static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
@@ -3304,8 +3308,8 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
 static WINAPI DWORD tt_OpenEncryptedFileRawW(const WCHAR *filename, ULONG flags, void **ctx_out)
 {
     size_t len = 0;
-    if (!filename || !tt_safe_wcsnlen(filename, 32768, &len)) return ERR_INVALID_PARAMETER_;
-    char *u = tt_w2u(filename, -1);
+    if (!filename || !tt_safe_wcsnlen(filename, 32768, &len) || len >= 32768) return ERR_INVALID_PARAMETER_;
+    char *u = tt_w2u(filename, (int)len);
     DWORD err = open_efs_raw_utf8(u, flags, ctx_out);
     free(u);
     return err;
@@ -3314,8 +3318,9 @@ static WINAPI DWORD tt_OpenEncryptedFileRawW(const WCHAR *filename, ULONG flags,
 static WINAPI DWORD tt_OpenEncryptedFileRawA(const char *filename, ULONG flags, void **ctx_out)
 {
     size_t len = 0;
-    if (!filename || !tt_safe_strnlen(filename, 1, 32768, &len)) return ERR_INVALID_PARAMETER_;
-    return open_efs_raw_utf8(tt::AU(filename, tt_file_cp()), flags, ctx_out);
+    if (!filename || !tt_safe_strnlen(filename, 1, 32768, &len) || len >= 32768) return ERR_INVALID_PARAMETER_;
+    std::string fcopy(filename, len);
+    return open_efs_raw_utf8(tt::AU(fcopy.c_str(), tt_file_cp()), flags, ctx_out);
 }
 
 typedef DWORD (WINAPI *fe_export_cb)(BYTE *pbData, void *pvCallbackContext, ULONG ulLength);
@@ -3653,21 +3658,16 @@ static WINAPI BOOL tt_QueryWindows31FilesMigration(DWORD flags)
 }
 
 static WINAPI BOOL tt_SynchronizeWindows31FilesAndWindowsNTRegistry(DWORD sync_action, DWORD flags,
-                                                                    DWORD reserved_or_app, DWORD reserved_or_cb)
+                                                                    DWORD_PTR app_or_reserved, DWORD_PTR ctx_or_reserved)
 {
     if ((sync_action & ~WIN31_SYNC_VALID_FLAGS_) != 0 || (flags & ~WIN31_SYNC_VALID_FLAGS_) != 0) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    /* Optional 3rd/4th arguments: allow 0, or if non-zero validate readable guest pointer */
-    if (reserved_or_app != 0 && !tt_mem_readable((const void *)(uintptr_t)reserved_or_app, 1)) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
-        return FALSE;
-    }
-    if (reserved_or_cb != 0 && !tt_mem_readable((const void *)(uintptr_t)reserved_or_cb, 1)) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
-        return FALSE;
-    }
+    /* Parameters 3 and 4 are full pointer-width (DWORD_PTR: 64-bit on x64, 32-bit @16 on i386) and
+     * may carry opaque caller context/cookie values or NULL; never truncate to 32-bit or reject valid cookies. */
+    (void)app_or_reserved;
+    (void)ctx_or_reserved;
     tt_set_last_error(0);
     return TRUE;
 }

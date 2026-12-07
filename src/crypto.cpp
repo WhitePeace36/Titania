@@ -1915,7 +1915,7 @@ static WINAPI NTSTATUS_ tt_SystemFunction032(sf_ustring *data, const sf_ustring 
 static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
 {
     size_t len = 0;
-    if (!file || !tt_safe_strnlen(file, 1, 32768, &len) || len == 0) {
+    if (!file || !tt_safe_strnlen(file, 1, 32768, &len) || len == 0 || len >= 32768) {
         tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
         return FALSE;
     }
@@ -1961,10 +1961,30 @@ static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
                 }
             }
         }
-        /* Valid ASN.1 DER catalog (PKCS#7 ContentInfo SEQUENCE tag 0x30) */
+        /* Valid ASN.1 DER PKCS#7 ContentInfo catalog: SEQUENCE (0x30) + valid DER length
+         * matching file bounds + inner OID tag (0x06) */
         if (hdr[0] == 0x30 && got >= 4) {
-            close(fd);
-            return true;
+            uint64_t content_len = 0;
+            size_t hdr_len = 0;
+            bool der_ok = false;
+            if (hdr[1] < 0x80u) {
+                content_len = hdr[1];
+                hdr_len = 2;
+                der_ok = (content_len >= 2);
+            } else if (hdr[1] >= 0x81u && hdr[1] <= 0x84u) {
+                size_t nlen = (size_t)(hdr[1] & 0x7Fu);
+                if ((size_t)got >= 2 + nlen + 2 && hdr[2] != 0) {
+                    for (size_t k = 0; k < nlen; k++)
+                        content_len = (content_len << 8) | hdr[2 + k];
+                    hdr_len = 2 + nlen;
+                    der_ok = (content_len >= 0x80u);
+                }
+            }
+            if (der_ok && hdr_len < (size_t)got && hdr[hdr_len] == 0x06 /* ASN.1 OID */ &&
+                hdr_len + content_len <= (uint64_t)st.st_size) {
+                close(fd);
+                return true;
+            }
         }
         close(fd);
         return false;
